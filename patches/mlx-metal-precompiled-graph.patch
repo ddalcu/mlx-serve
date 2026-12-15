@@ -23,27 +23,10 @@ index cccaad8a5..8786e9450 100644
            ${CMAKE_CURRENT_SOURCE_DIR}/quantized.cpp
            ${CMAKE_CURRENT_SOURCE_DIR}/normalization.cpp
 diff --git a/mlx/backend/metal/device.cpp b/mlx/backend/metal/device.cpp
-index 100b74ae4..00cfa806a 100644
+index 100b74ae4..7b901ddf7 100644
 --- a/mlx/backend/metal/device.cpp
 +++ b/mlx/backend/metal/device.cpp
-@@ -1,7 +1,16 @@
- // Copyright © 2023-2024 Apple Inc.
- 
-+#include <algorithm>
-+#include <atomic>
-+#include <cstdint>
-+#include <cstdio>
- #include <cstdlib>
-+#include <limits>
- #include <sstream>
-+#include <vector>
-+#if defined(__APPLE__)
-+#include <time.h>
-+#endif
- 
- #include <fmt/format.h>
- 
-@@ -18,6 +27,7 @@
+@@ -18,6 +18,7 @@
  #include "mlx/backend/metal/device.h"
  #include "mlx/backend/metal/event.h"
  #include "mlx/backend/metal/metal.h"
@@ -51,484 +34,7 @@ index 100b74ae4..00cfa806a 100644
  #include "mlx/backend/metal/utils.h"
  #include "mlx/utils.h"
  
-@@ -39,6 +49,467 @@ namespace {
- 
- constexpr const char* default_mtllib_path = METAL_PATH;
- 
-+int gpu_timeline_mode() {
-+  static const int mode = []() -> int {
-+    const char* env = std::getenv("MLX_METAL_GPU_TIMELINE");
-+    if (!env || env[0] == '\0') {
-+      return 0;
-+    }
-+    char* end = nullptr;
-+    long v = std::strtol(env, &end, 10);
-+    if (end == env || *end != '\0' || v <= 0) {
-+      return 0;
-+    }
-+    return static_cast<int>(std::min<long>(v, 3));
-+  }();
-+  return mode;
-+}
-+
-+size_t gpu_timeline_window_size() {
-+  static const size_t win = []() -> size_t {
-+    const char* env = std::getenv("MLX_METAL_GPU_TIMELINE_WINDOW");
-+    if (env && env[0] != '\0') {
-+      char* end = nullptr;
-+      long v = std::strtol(env, &end, 10);
-+      if (end != env && *end == '\0' && v >= 1 && v <= 4096) {
-+        return static_cast<size_t>(v);
-+      }
-+    }
-+    return 256;
-+  }();
-+  return win;
-+}
-+
-+inline double now_uptime_s() {
-+#if defined(__APPLE__)
-+  return static_cast<double>(clock_gettime_nsec_np(CLOCK_UPTIME_RAW)) * 1e-9;
-+#else
-+  return 0.0;
-+#endif
-+}
-+
-+struct GpuTimelineEntry {
-+  uint64_t seq{0};
-+  int stream_idx{0};
-+  int ops{0};
-+  bool is_pg{false};
-+  double cpu_commit_s{0.0};
-+  double kernel_start_s{0.0};
-+  double kernel_end_s{0.0};
-+  double gpu_start_s{0.0};
-+  double gpu_end_s{0.0};
-+};
-+
-+class GpuTimelineTracer {
-+ public:
-+  static constexpr size_t kMaxBuffered = 4096;
-+  static constexpr double kBurstGapThresholdS = 0.0008;  // 0.8 ms
-+  static constexpr double kRequestGapThresholdS = 0.250; // 250 ms
-+
-+  static GpuTimelineTracer& instance() {
-+    // Intentionally leaked so late Metal completion handlers during process
-+    // teardown never dereference a destroyed mutex.
-+    static GpuTimelineTracer* tracer = new GpuTimelineTracer();
-+    return *tracer;
-+  }
-+
-+  uint64_t next_seq() {
-+    return seq_.fetch_add(1, std::memory_order_relaxed) + 1;
-+  }
-+
-+  void record_completed(const GpuTimelineEntry& entry, int mode) {
-+    std::lock_guard<std::mutex> lk(mtx_);
-+
-+    if (entry.gpu_start_s <= 0.0 || entry.gpu_end_s <= entry.gpu_start_s) {
-+      window_empty_cbs_++;
-+      total_empty_cbs_++;
-+      return;
-+    }
-+
-+    if (first_ts_s_ == 0.0) {
-+      first_ts_s_ = entry.gpu_start_s;
-+    }
-+
-+    if (mode >= 3) {
-+      const double dur_ms = (entry.gpu_end_s - entry.gpu_start_s) * 1e3;
-+      const double sub2gpu_ms = (entry.gpu_start_s - entry.cpu_commit_s) * 1e3;
-+      const double k2gpu_ms = (entry.kernel_start_s > 0.0)
-+          ? (entry.gpu_start_s - entry.kernel_start_s) * 1e3
-+          : 0.0;
-+      std::fprintf(
-+          stderr,
-+          "[gpu-timeline-cb] seq=%llu s=%d ops=%d pg=%d start=%.3fms "
-+          "end=%.3fms dur=%.3fms sub2gpu=%.3fms k2gpu=%.3fms\n",
-+          static_cast<unsigned long long>(entry.seq),
-+          entry.stream_idx,
-+          entry.ops,
-+          entry.is_pg ? 1 : 0,
-+          (entry.gpu_start_s - first_ts_s_) * 1e3,
-+          (entry.gpu_end_s - first_ts_s_) * 1e3,
-+          dur_ms,
-+          sub2gpu_ms,
-+          k2gpu_ms);
-+    }
-+
-+    // Request-level idle pause (>250 ms): flush prior window and burst before
-+    // recording the new request so server idle doesn't distort utilization.
-+    if (!window_.empty() &&
-+        (entry.gpu_start_s - window_max_end_s_) > kRequestGapThresholdS) {
-+      if (!burst_.empty()) {
-+        flush_burst_locked(&entry);
-+      }
-+      flush_window_locked("pause", mode);
-+    } else if (
-+        !burst_.empty() &&
-+        (entry.gpu_start_s - burst_max_end_s_) > kBurstGapThresholdS) {
-+      flush_burst_locked(&entry);
-+    }
-+
-+    window_.push_back(entry);
-+    if (entry.gpu_end_s > window_max_end_s_) {
-+      window_max_end_s_ = entry.gpu_end_s;
-+    }
-+
-+    burst_.push_back(entry);
-+    if (entry.gpu_end_s > burst_max_end_s_) {
-+      burst_max_end_s_ = entry.gpu_end_s;
-+    }
-+
-+    if (burst_.size() >= kMaxBuffered) {
-+      flush_burst_locked(nullptr);
-+    }
-+    if (window_.size() >= window_size_) {
-+      flush_window_locked("window", mode);
-+    }
-+  }
-+
-+  void flush_atexit() {
-+    std::lock_guard<std::mutex> lk(mtx_);
-+    const int mode = gpu_timeline_mode();
-+    if (!burst_.empty()) {
-+      flush_burst_locked(nullptr);
-+    }
-+    if (!window_.empty() || window_empty_cbs_ > 0) {
-+      flush_window_locked("atexit", mode);
-+    }
-+    if (total_cbs_ > 0 || total_empty_cbs_ > 0) {
-+      const double util =
-+          total_wall_ms_ > 0.0 ? (100.0 * total_busy_ms_ / total_wall_ms_) : 0.0;
-+      const double avg_sub2gpu =
-+          total_cbs_ > 0 ? (total_sub2gpu_ms_ / total_cbs_) : 0.0;
-+      const double avg_k2gpu =
-+          total_k2gpu_cnt_ > 0 ? (total_k2gpu_ms_ / total_k2gpu_cnt_) : 0.0;
-+      std::fprintf(
-+          stderr,
-+          "[gpu-timeline-total] cbs=%zu(pg=%zu,empty=%zu) ops=%lld "
-+          "wall=%.3fms busy=%.3fms idle=%.3fms(cpu=%.3fms,gpu=%.3fms) "
-+          "util=%.1f%% gaps>0.1ms=%zu gaps>0.5ms=%zu max_gap=%.3fms "
-+          "avg_sub2gpu=%.3fms avg_k2gpu=%.3fms\n",
-+          total_cbs_,
-+          total_pg_cbs_,
-+          total_empty_cbs_,
-+          static_cast<long long>(total_ops_),
-+          total_wall_ms_,
-+          total_busy_ms_,
-+          total_idle_ms_,
-+          total_cpu_starve_ms_,
-+          total_gpu_stall_ms_,
-+          util,
-+          total_gaps_gt_0p1_,
-+          total_gaps_gt_0p5_,
-+          total_max_gap_ms_,
-+          avg_sub2gpu,
-+          avg_k2gpu);
-+      std::fflush(stderr);
-+    }
-+  }
-+
-+ private:
-+  GpuTimelineTracer() : window_size_(gpu_timeline_window_size()) {
-+    window_.reserve(window_size_);
-+    burst_.reserve(256);
-+    std::atexit([]() { GpuTimelineTracer::instance().flush_atexit(); });
-+  }
-+
-+  struct MergedInterval {
-+    double start_s{0.0};
-+    double end_s{0.0};
-+    GpuTimelineEntry first_entry;
-+    GpuTimelineEntry last_entry;
-+  };
-+
-+  struct WindowStats {
-+    size_t cbs{0};
-+    size_t pg_cbs{0};
-+    int64_t total_ops{0};
-+    double wall_ms{0.0};
-+    double busy_ms{0.0};
-+    double idle_ms{0.0};
-+    double cpu_starve_ms{0.0};
-+    double gpu_stall_ms{0.0};
-+    size_t gaps_gt_0p1{0};
-+    size_t gaps_gt_0p5{0};
-+    double max_gap_ms{0.0};
-+    double sum_sub2gpu_ms{0.0};
-+    double sum_k2gpu_ms{0.0};
-+    size_t k2gpu_cnt{0};
-+    double max_end_s{0.0};
-+    GpuTimelineEntry last_ending_entry;
-+  };
-+
-+  static const char* classify_gap(
-+      double gap_s,
-+      double cpu_starve_s) {
-+    if (cpu_starve_s <= 0.0) {
-+      return "GPU_STALL";
-+    }
-+    if (cpu_starve_s >= 0.5 * gap_s) {
-+      return "CPU_STARVE";
-+    }
-+    return "MIXED";
-+  }
-+
-+  static WindowStats analyze_entries(
-+      std::vector<GpuTimelineEntry>& entries,
-+      bool dump_gaps) {
-+    WindowStats st;
-+    if (entries.empty()) {
-+      return st;
-+    }
-+    std::sort(
-+        entries.begin(),
-+        entries.end(),
-+        [](const GpuTimelineEntry& a, const GpuTimelineEntry& b) {
-+          if (a.gpu_start_s != b.gpu_start_s) {
-+            return a.gpu_start_s < b.gpu_start_s;
-+          }
-+          return a.gpu_end_s < b.gpu_end_s;
-+        });
-+
-+    std::vector<MergedInterval> merged;
-+    merged.reserve(entries.size());
-+
-+    for (const auto& e : entries) {
-+      st.cbs++;
-+      if (e.is_pg) {
-+        st.pg_cbs++;
-+      }
-+      st.total_ops += e.ops;
-+      st.sum_sub2gpu_ms += (e.gpu_start_s - e.cpu_commit_s) * 1e3;
-+      if (e.kernel_start_s > 0.0) {
-+        st.sum_k2gpu_ms += (e.gpu_start_s - e.kernel_start_s) * 1e3;
-+        st.k2gpu_cnt++;
-+      }
-+
-+      if (merged.empty() || e.gpu_start_s > merged.back().end_s) {
-+        merged.push_back(MergedInterval{e.gpu_start_s, e.gpu_end_s, e, e});
-+      } else if (e.gpu_end_s > merged.back().end_s) {
-+        merged.back().end_s = e.gpu_end_s;
-+        merged.back().last_entry = e;
-+      }
-+    }
-+
-+    st.wall_ms = (merged.back().end_s - merged.front().start_s) * 1e3;
-+    st.max_end_s = merged.back().end_s;
-+    st.last_ending_entry = merged.back().last_entry;
-+
-+    double busy_s = 0.0;
-+    for (size_t i = 0; i < merged.size(); ++i) {
-+      busy_s += (merged[i].end_s - merged[i].start_s);
-+      if (i > 0) {
-+        const auto& prev = merged[i - 1];
-+        const auto& cur = merged[i];
-+        const double gap_s = cur.start_s - prev.end_s;
-+        const double gap_ms = gap_s * 1e3;
-+        if (gap_ms > st.max_gap_ms) {
-+          st.max_gap_ms = gap_ms;
-+        }
-+        if (gap_ms > 0.10) {
-+          st.gaps_gt_0p1++;
-+        }
-+        if (gap_ms > 0.50) {
-+          st.gaps_gt_0p5++;
-+        }
-+        const double sub_vs_end_s = cur.first_entry.cpu_commit_s - prev.end_s;
-+        const double cpu_starve_s = std::clamp(sub_vs_end_s, 0.0, gap_s);
-+        const double gpu_stall_s = gap_s - cpu_starve_s;
-+        st.cpu_starve_ms += cpu_starve_s * 1e3;
-+        st.gpu_stall_ms += gpu_stall_s * 1e3;
-+
-+        if (dump_gaps && gap_ms > 0.10) {
-+          const double cpu_dt_ms =
-+              (cur.first_entry.cpu_commit_s - prev.last_entry.cpu_commit_s) *
-+              1e3;
-+          const double sub2gpu_ms =
-+              (cur.first_entry.gpu_start_s - cur.first_entry.cpu_commit_s) *
-+              1e3;
-+          const double k2gpu_ms = (cur.first_entry.kernel_start_s > 0.0)
-+              ? (cur.first_entry.gpu_start_s - cur.first_entry.kernel_start_s) *
-+                  1e3
-+              : 0.0;
-+          std::fprintf(
-+              stderr,
-+              "[gpu-timeline-gap] seq=%llu->%llu s=%d->%d ops=%d->%d "
-+              "pg=%d->%d gap=%.3fms cpu_dt=%.3fms sub_vs_end=%+.3fms "
-+              "sub2gpu=%.3fms k2gpu=%.3fms cause=%s\n",
-+              static_cast<unsigned long long>(prev.last_entry.seq),
-+              static_cast<unsigned long long>(cur.first_entry.seq),
-+              prev.last_entry.stream_idx,
-+              cur.first_entry.stream_idx,
-+              prev.last_entry.ops,
-+              cur.first_entry.ops,
-+              prev.last_entry.is_pg ? 1 : 0,
-+              cur.first_entry.is_pg ? 1 : 0,
-+              gap_ms,
-+              cpu_dt_ms,
-+              sub_vs_end_s * 1e3,
-+              sub2gpu_ms,
-+              k2gpu_ms,
-+              classify_gap(gap_s, cpu_starve_s));
-+        }
-+      }
-+    }
-+    st.busy_ms = busy_s * 1e3;
-+    st.idle_ms = std::max(0.0, st.wall_ms - st.busy_ms);
-+    return st;
-+  }
-+
-+  void flush_burst_locked(const GpuTimelineEntry* next_entry) {
-+    if (burst_.empty()) {
-+      return;
-+    }
-+    WindowStats st = analyze_entries(burst_, /*dump_gaps=*/false);
-+    const double util =
-+        st.wall_ms > 0.0 ? (100.0 * st.busy_ms / st.wall_ms) : 0.0;
-+    if (next_entry != nullptr) {
-+      const double gap_s =
-+          std::max(0.0, next_entry->gpu_start_s - st.max_end_s);
-+      const double sub_vs_end_s = next_entry->cpu_commit_s - st.max_end_s;
-+      const double cpu_starve_s = std::clamp(sub_vs_end_s, 0.0, gap_s);
-+      std::fprintf(
-+          stderr,
-+          "[gpu-timeline-burst] cbs=%zu(pg=%zu) ops=%lld wall=%.3fms "
-+          "busy=%.3fms idle=%.3fms util=%.1f%% -> next_gap=%.3fms "
-+          "sub_vs_end=%+.3fms ops=%d->%d cause=%s\n",
-+          st.cbs,
-+          st.pg_cbs,
-+          static_cast<long long>(st.total_ops),
-+          st.wall_ms,
-+          st.busy_ms,
-+          st.idle_ms,
-+          util,
-+          gap_s * 1e3,
-+          sub_vs_end_s * 1e3,
-+          st.last_ending_entry.ops,
-+          next_entry->ops,
-+          classify_gap(gap_s, cpu_starve_s));
-+    } else {
-+      std::fprintf(
-+          stderr,
-+          "[gpu-timeline-burst] cbs=%zu(pg=%zu) ops=%lld wall=%.3fms "
-+          "busy=%.3fms idle=%.3fms util=%.1f%% (end)\n",
-+          st.cbs,
-+          st.pg_cbs,
-+          static_cast<long long>(st.total_ops),
-+          st.wall_ms,
-+          st.busy_ms,
-+          st.idle_ms,
-+          util);
-+    }
-+    std::fflush(stderr);
-+    burst_.clear();
-+    burst_max_end_s_ = 0.0;
-+  }
-+
-+  void flush_window_locked(const char* reason, int mode) {
-+    if (window_.empty()) {
-+      window_empty_cbs_ = 0;
-+      window_max_end_s_ = 0.0;
-+      return;
-+    }
-+    WindowStats st = analyze_entries(window_, /*dump_gaps=*/mode >= 2);
-+    const double util =
-+        st.wall_ms > 0.0 ? (100.0 * st.busy_ms / st.wall_ms) : 0.0;
-+    const double avg_sub2gpu =
-+        st.cbs > 0 ? (st.sum_sub2gpu_ms / st.cbs) : 0.0;
-+    const double avg_k2gpu =
-+        st.k2gpu_cnt > 0 ? (st.sum_k2gpu_ms / st.k2gpu_cnt) : 0.0;
-+
-+    std::fprintf(
-+        stderr,
-+        "[gpu-timeline] reason=%s cbs=%zu(pg=%zu,empty=%zu) ops=%lld "
-+        "wall=%.3fms busy=%.3fms idle=%.3fms(cpu=%.3fms,gpu=%.3fms) "
-+        "util=%.1f%% gaps>0.1ms=%zu gaps>0.5ms=%zu max_gap=%.3fms "
-+        "avg_sub2gpu=%.3fms avg_k2gpu=%.3fms\n",
-+        reason,
-+        st.cbs,
-+        st.pg_cbs,
-+        window_empty_cbs_,
-+        static_cast<long long>(st.total_ops),
-+        st.wall_ms,
-+        st.busy_ms,
-+        st.idle_ms,
-+        st.cpu_starve_ms,
-+        st.gpu_stall_ms,
-+        util,
-+        st.gaps_gt_0p1,
-+        st.gaps_gt_0p5,
-+        st.max_gap_ms,
-+        avg_sub2gpu,
-+        avg_k2gpu);
-+    std::fflush(stderr);
-+
-+    total_cbs_ += st.cbs;
-+    total_pg_cbs_ += st.pg_cbs;
-+    total_ops_ += st.total_ops;
-+    total_wall_ms_ += st.wall_ms;
-+    total_busy_ms_ += st.busy_ms;
-+    total_idle_ms_ += st.idle_ms;
-+    total_cpu_starve_ms_ += st.cpu_starve_ms;
-+    total_gpu_stall_ms_ += st.gpu_stall_ms;
-+    total_gaps_gt_0p1_ += st.gaps_gt_0p1;
-+    total_gaps_gt_0p5_ += st.gaps_gt_0p5;
-+    if (st.max_gap_ms > total_max_gap_ms_) {
-+      total_max_gap_ms_ = st.max_gap_ms;
-+    }
-+    total_sub2gpu_ms_ += st.sum_sub2gpu_ms;
-+    total_k2gpu_ms_ += st.sum_k2gpu_ms;
-+    total_k2gpu_cnt_ += st.k2gpu_cnt;
-+
-+    window_.clear();
-+    window_empty_cbs_ = 0;
-+    window_max_end_s_ = 0.0;
-+  }
-+
-+  std::atomic<uint64_t> seq_{0};
-+  std::mutex mtx_;
-+  size_t window_size_{256};
-+  double first_ts_s_{0.0};
-+
-+  std::vector<GpuTimelineEntry> window_;
-+  size_t window_empty_cbs_{0};
-+  double window_max_end_s_{0.0};
-+
-+  std::vector<GpuTimelineEntry> burst_;
-+  double burst_max_end_s_{0.0};
-+
-+  size_t total_cbs_{0};
-+  size_t total_pg_cbs_{0};
-+  size_t total_empty_cbs_{0};
-+  int64_t total_ops_{0};
-+  double total_wall_ms_{0.0};
-+  double total_busy_ms_{0.0};
-+  double total_idle_ms_{0.0};
-+  double total_cpu_starve_ms_{0.0};
-+  double total_gpu_stall_ms_{0.0};
-+  size_t total_gaps_gt_0p1_{0};
-+  size_t total_gaps_gt_0p5_{0};
-+  double total_max_gap_ms_{0.0};
-+  double total_sub2gpu_ms_{0.0};
-+  double total_k2gpu_ms_{0.0};
-+  size_t total_k2gpu_cnt_{0};
-+};
-+
- const std::string& metal_gpu_arch() {
-   static std::string gpu_arch_ = []() {
-     if (const char* str = std::getenv("MLX_METAL_GPU_ARCH")) {
-@@ -342,7 +813,7 @@ CommandEncoder::CommandEncoder(
-     Device& d,
-     int index,
-     ResidencySets& residency_sets)
--    : device_(d), residency_sets_(residency_sets) {
-+    : device_(d), stream_index_(index), residency_sets_(residency_sets) {
-   auto pool = new_scoped_memory_pool();
-   queue_ = NS::TransferPtr(device_.mtl_device()->newCommandQueue());
-   if (!queue_) {
-@@ -367,6 +838,11 @@ void CommandEncoder::set_buffer(
+@@ -367,6 +368,11 @@ void CommandEncoder::set_buffer(
      const MTL::Buffer* buf,
      int idx,
      int64_t offset /* = 0 */) {
@@ -540,7 +46,7 @@ index 100b74ae4..00cfa806a 100644
    // Record as both input and output to ensure synchronization between command
    // buffers
    all_inputs_.insert((void*)buf);
-@@ -374,10 +850,11 @@ void CommandEncoder::set_buffer(
+@@ -374,10 +380,11 @@ void CommandEncoder::set_buffer(
    get_command_encoder()->setBuffer(buf, offset, idx);
  }
  
@@ -554,7 +60,7 @@ index 100b74ae4..00cfa806a 100644
    if (all_inputs_.insert(a.buffer().ptr()).second) {
      buffer_sizes_ += a.data_size();
    }
-@@ -392,7 +869,18 @@ void CommandEncoder::set_input_array(
+@@ -392,7 +399,18 @@ void CommandEncoder::set_input_array(
    needs_barrier_ =
        needs_barrier_ | (prev_outputs_.find(r_buf) != prev_outputs_.end());
    auto a_buf = static_cast<const MTL::Buffer*>(a.buffer().ptr());
@@ -574,7 +80,7 @@ index 100b74ae4..00cfa806a 100644
  }
  
  void CommandEncoder::set_output_array(
-@@ -400,11 +888,17 @@ void CommandEncoder::set_output_array(
+@@ -400,11 +418,17 @@ void CommandEncoder::set_output_array(
      int idx,
      int64_t offset /* = 0 */) {
    // Add barriers before adding the output to the output set
@@ -594,7 +100,7 @@ index 100b74ae4..00cfa806a 100644
    all_outputs_.insert(a.buffer().ptr());
  #ifndef NDEBUG
    if (a.data_shared_ptr()->is_owned()) {
-@@ -420,6 +914,34 @@ void CommandEncoder::register_output_array(const array& a) {
+@@ -420,6 +444,26 @@ void CommandEncoder::register_output_array(const array& a) {
      needs_barrier_ =
          needs_barrier_ | (prev_inputs_.find(buf) != prev_inputs_.end());
    }
@@ -618,28 +124,20 @@ index 100b74ae4..00cfa806a 100644
 +    size_t length,
 +    int idx) {
 +  recorder_->record_threadgroup_memory_length(length, idx);
-+}
-+
-+void CommandEncoder::record_concurrent_begin_() {
-+  recorder_->record_concurrent_begin();
-+}
-+
-+void CommandEncoder::record_concurrent_end_() {
-+  recorder_->record_concurrent_end();
  }
  
  void CommandEncoder::add_temporary(array arr) {
-@@ -436,6 +958,9 @@ void CommandEncoder::add_temporaries(std::vector<array> arrays) {
+@@ -436,6 +480,9 @@ void CommandEncoder::add_temporaries(std::vector<array> arrays) {
  void CommandEncoder::maybeInsertBarrier() {
    if (needs_barrier_) {
      get_command_encoder()->memoryBarrier(MTL::BarrierScopeBuffers);
 +    if (recorder_) [[unlikely]] {
-+      recorder_->record_barrier(/*is_explicit=*/false);
++      recorder_->record_barrier();
 +    }
      needs_barrier_ = false;
      // Preserve the hash tables' buckets for reuse across barrier epochs.
      prev_inputs_.swap(next_inputs_);
-@@ -453,6 +978,9 @@ void CommandEncoder::dispatch_threadgroups(
+@@ -453,6 +500,9 @@ void CommandEncoder::dispatch_threadgroups(
      MTL::Size group_dims) {
    maybeInsertBarrier();
    buffer_ops_++;
@@ -649,7 +147,7 @@ index 100b74ae4..00cfa806a 100644
    get_command_encoder()->dispatchThreadgroups(grid_dims, group_dims);
  }
  
-@@ -461,14 +989,41 @@ void CommandEncoder::dispatch_threads(
+@@ -461,14 +511,25 @@ void CommandEncoder::dispatch_threads(
      MTL::Size group_dims) {
    maybeInsertBarrier();
    buffer_ops_++;
@@ -662,24 +160,8 @@ index 100b74ae4..00cfa806a 100644
  void CommandEncoder::barrier() {
    get_command_encoder()->memoryBarrier(MTL::BarrierScopeBuffers);
 +  if (recorder_) [[unlikely]] {
-+    recorder_->record_barrier(/*is_explicit=*/true);
++    recorder_->record_barrier();
 +  }
-+}
-+
-+void CommandEncoder::wait_for_fence(NS::SharedPtr<MTL::Fence> fence) {
-+  if (fence.get() == nullptr) {
-+    return;
-+  }
-+  if (std::find(waited_fences_.begin(), waited_fences_.end(), fence) !=
-+      waited_fences_.end()) {
-+    return;
-+  }
-+  auto* enc = get_command_encoder();
-+  if (fence == fence_) {
-+    return;
-+  }
-+  waited_fences_.push_back(std::move(fence));
-+  enc->waitForFence(waited_fences_.back().get());
  }
  
  void CommandEncoder::end_encoding(bool wait_in_flight) {
@@ -691,27 +173,7 @@ index 100b74ae4..00cfa806a 100644
    // Each command encoder has a unique fence. We also store a map of
    // all previous outputs of command encoders to their corresponding fence.
    // - The command encoder records its inputs and outputs.
-@@ -482,6 +1037,7 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
-   //   boundaries. These can be removed early from the encoders inputs and
-   //   outputs since they don't need synchronization.
-   if (!encoder_) {
-+    waited_fences_.clear();
-     return;
-   }
- 
-@@ -493,7 +1049,10 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
- 
-   // Keep references to the fences we waited on and put them in the completion
-   // handler so they are not prematurely released.
--  std::unordered_set<NS::SharedPtr<MTL::Fence>> waiting_on;
-+  std::unordered_set<NS::SharedPtr<MTL::Fence>> waiting_on(
-+      std::make_move_iterator(waited_fences_.begin()),
-+      std::make_move_iterator(waited_fences_.end()));
-+  waited_fences_.clear();
-   {
-     std::lock_guard lk(outputs_mtx_);
-     for (auto& in : all_inputs_) {
-@@ -553,18 +1112,31 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
+@@ -553,18 +614,31 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
  }
  
  void CommandEncoder::signal_event(Event event, uint64_t value) {
@@ -743,7 +205,7 @@ index 100b74ae4..00cfa806a 100644
    auto [max_ops, max_mb] = device_.get_default_max_ops_mb_per_buffer();
    max_ops = env::max_ops_per_buffer(max_ops);
    max_mb = env::max_mb_per_buffer(max_mb);
-@@ -572,6 +1144,11 @@ bool CommandEncoder::needs_commit() const {
+@@ -572,6 +646,11 @@ bool CommandEncoder::needs_commit() const {
  }
  
  void CommandEncoder::commit(std::function<void()> completion) {
@@ -755,50 +217,8 @@ index 100b74ae4..00cfa806a 100644
    // Metal locks a command buffer's residency at commit time, so attach any
    // sets created since the last commit first.
    residency_sets_.attach_new_sets(queue_.get(), sets_attached_);
-@@ -613,10 +1190,41 @@ void CommandEncoder::commit(std::function<void()> completion) {
-           }
-         }
-       });
-+  if (const int tl_mode = gpu_timeline_mode(); tl_mode > 0) [[unlikely]] {
-+    auto& tracer = GpuTimelineTracer::instance();
-+    const uint64_t seq = tracer.next_seq();
-+    const int stream_idx = stream_index_;
-+    const int real_ops = static_cast<int>(std::clamp<int64_t>(
-+        static_cast<int64_t>(buffer_ops_) - timeline_pg_weight_ +
-+            timeline_pg_ops_,
-+        0,
-+        static_cast<int64_t>(std::numeric_limits<int>::max())));
-+    const bool is_pg = (timeline_pg_ops_ > 0);
-+    const double cpu_commit_s = now_uptime_s();
-+    buffer_->addCompletedHandler(
-+        [&tracer, tl_mode, seq, stream_idx, real_ops, is_pg, cpu_commit_s](
-+            MTL::CommandBuffer* cbuf) {
-+          GpuTimelineEntry entry;
-+          entry.seq = seq;
-+          entry.stream_idx = stream_idx;
-+          entry.ops = real_ops;
-+          entry.is_pg = is_pg;
-+          entry.cpu_commit_s = cpu_commit_s;
-+          if (cbuf->status() == MTL::CommandBufferStatusCompleted) {
-+            entry.kernel_start_s = cbuf->kernelStartTime();
-+            entry.kernel_end_s = cbuf->kernelEndTime();
-+            entry.gpu_start_s = cbuf->GPUStartTime();
-+            entry.gpu_end_s = cbuf->GPUEndTime();
-+          }
-+          tracer.record_completed(entry, tl_mode);
-+        });
-+  }
-   buffer_->commit();
-   buffer_ = NS::RetainPtr(queue_->commandBufferWithUnretainedReferences());
-   buffer_ops_ = 0;
-   buffer_sizes_ = 0;
-+  timeline_pg_ops_ = 0;
-+  timeline_pg_weight_ = 0;
- }
- 
- void CommandEncoder::synchronize() {
 diff --git a/mlx/backend/metal/device.h b/mlx/backend/metal/device.h
-index c0ff6a3c5..f5bc3de5e 100644
+index c0ff6a3c5..88fcadbb9 100644
 --- a/mlx/backend/metal/device.h
 +++ b/mlx/backend/metal/device.h
 @@ -21,6 +21,11 @@ using MTLFCList =
@@ -813,23 +233,7 @@ index c0ff6a3c5..f5bc3de5e 100644
  
  class MLX_API CommandEncoder {
   public:
-@@ -33,9 +38,15 @@ class MLX_API CommandEncoder {
-   struct ConcurrentContext {
-     ConcurrentContext(CommandEncoder& enc) : enc(enc) {
-       enc.concurrent_ = true;
-+      if (enc.recorder_) [[unlikely]] {
-+        enc.record_concurrent_begin_();
-+      }
-     }
-     ~ConcurrentContext() {
-       enc.concurrent_ = false;
-+      if (enc.recorder_) [[unlikely]] {
-+        enc.record_concurrent_end_();
-+      }
-       enc.prev_outputs_.insert(
-           enc.concurrent_outputs_.begin(), enc.concurrent_outputs_.end());
-       enc.concurrent_outputs_.clear();
-@@ -58,6 +69,9 @@ class MLX_API CommandEncoder {
+@@ -58,6 +63,9 @@ class MLX_API CommandEncoder {
    void maybeInsertBarrier();
  
    void set_compute_pipeline_state(MTL::ComputePipelineState* kernel) {
@@ -839,7 +243,7 @@ index c0ff6a3c5..f5bc3de5e 100644
      get_command_encoder()->setComputePipelineState(kernel);
    }
  
-@@ -65,10 +79,10 @@ class MLX_API CommandEncoder {
+@@ -65,10 +73,10 @@ class MLX_API CommandEncoder {
    void set_vector_bytes(const Vec& vec, size_t nelems, int idx) {
      using T = typename Vec::value_type;
      if (nelems > 0) {
@@ -852,7 +256,7 @@ index c0ff6a3c5..f5bc3de5e 100644
      }
    }
    template <typename Vec, typename = std::enable_if_t<is_vector_v<Vec>>>
-@@ -78,15 +92,18 @@ class MLX_API CommandEncoder {
+@@ -78,15 +86,18 @@ class MLX_API CommandEncoder {
  
    template <typename T>
    void set_bytes(const T* v, int n, int idx) {
@@ -873,15 +277,7 @@ index c0ff6a3c5..f5bc3de5e 100644
      get_command_encoder()->setThreadgroupMemoryLength(length, idx);
    }
  
-@@ -95,6 +112,7 @@ class MLX_API CommandEncoder {
-   }
- 
-   void barrier();
-+  void wait_for_fence(NS::SharedPtr<MTL::Fence> fence);
-   void end_encoding(bool wait_in_flight = false);
-   void wait_event(Event event, uint64_t value);
-   void signal_event(Event event, uint64_t value);
-@@ -112,17 +130,48 @@ class MLX_API CommandEncoder {
+@@ -112,11 +123,37 @@ class MLX_API CommandEncoder {
      return buffer_.get();
    }
  
@@ -911,51 +307,19 @@ index c0ff6a3c5..f5bc3de5e 100644
 +  void record_pipeline_(MTL::ComputePipelineState* kernel);
 +  void record_bytes_(const void* data, size_t nbytes, int idx);
 +  void record_threadgroup_memory_length_(size_t length, int idx);
-+  void record_concurrent_begin_();
-+  void record_concurrent_end_();
  
    Device& device_;
-+  int stream_index_{0};
    bool exiting_{false};
 +  detail::GraphRecorder* recorder_{nullptr};
 +  bool suppress_auto_commit_{false};
  
    // Buffer that stores encoded commands.
    NS::SharedPtr<MTL::CommandQueue> queue_;
-   NS::SharedPtr<MTL::CommandBuffer> buffer_;
-   int buffer_ops_{0};
-   size_t buffer_sizes_{0};
-+  int64_t timeline_pg_ops_{0};
-+  int64_t timeline_pg_weight_{0};
- 
-   // The residency set and how many of its sets this queue has attached.
-   ResidencySets& residency_sets_;
-@@ -140,6 +189,7 @@ class MLX_API CommandEncoder {
-   // reset after calling end_encoding().
-   NS::SharedPtr<MTL::ComputeCommandEncoder> encoder_;
-   NS::SharedPtr<MTL::Fence> fence_;
-+  std::vector<NS::SharedPtr<MTL::Fence>> waited_fences_;
-   bool needs_barrier_{false};
-   bool concurrent_{false};
-   std::vector<array> temporaries_;
-diff --git a/mlx/backend/metal/eval.cpp b/mlx/backend/metal/eval.cpp
-index b53feaea4..4fabcf7f7 100644
---- a/mlx/backend/metal/eval.cpp
-+++ b/mlx/backend/metal/eval.cpp
-@@ -67,7 +67,7 @@ void eval(array& arr) {
-       scheduler::notify_task_completion(s);
-     });
-   } else {
--    command_buffer->addCompletedHandler(
-+    encoder.get_command_buffer()->addCompletedHandler(
-         [buffers = std::move(buffers)](MTL::CommandBuffer* cbuf) {});
-   }
- }
 diff --git a/mlx/backend/metal/no_metal.cpp b/mlx/backend/metal/no_metal.cpp
-index f5d0eed7d..9a058a60f 100644
+index f5d0eed7d..297aa0734 100644
 --- a/mlx/backend/metal/no_metal.cpp
 +++ b/mlx/backend/metal/no_metal.cpp
-@@ -3,11 +3,21 @@
+@@ -3,11 +3,22 @@
  #include <stdexcept>
  
  #include "mlx/backend/metal/metal.h"
@@ -965,6 +329,7 @@ index f5d0eed7d..9a058a60f 100644
  
  namespace metal {
  
++// Stub for non-Metal builds (e.g. CPU / future CUDA Graph backend).
 +std::shared_ptr<PrecompiledGraph::Impl> precompile_graph_metal(
 +    const std::function<std::vector<array>(const std::vector<array>&)>&,
 +    const std::vector<array>&,
@@ -979,10 +344,10 @@ index f5d0eed7d..9a058a60f 100644
  }
 diff --git a/mlx/backend/metal/precompiled_graph.cpp b/mlx/backend/metal/precompiled_graph.cpp
 new file mode 100644
-index 000000000..f285b3afe
+index 000000000..cb4d27723
 --- /dev/null
 +++ b/mlx/backend/metal/precompiled_graph.cpp
-@@ -0,0 +1,2272 @@
+@@ -0,0 +1,1427 @@
 +// Copyright © 2026 Apple Inc.
 +
 +#include "mlx/backend/metal/precompiled_graph.h"
@@ -1023,241 +388,6 @@ index 000000000..f285b3afe
 +  return (value + alignment - 1) & ~(alignment - 1);
 +}
 +
-+int resolve_early_kick_ops(int requested) {
-+  if (const char* env = std::getenv("MLX_PRECOMPILED_GRAPH_EARLY_KICK");
-+      env && env[0] != '\0') {
-+    char* end = nullptr;
-+    long val = std::strtol(env, &end, 10);
-+    if (end != env && *end == '\0' && val >= 0 &&
-+        val <= std::numeric_limits<int>::max()) {
-+      return static_cast<int>(val);
-+    }
-+  }
-+  return requested > 0 ? requested : 0;
-+}
-+
-+bool reuse_outputs_enabled() {
-+  static const bool enabled = []() {
-+    if (const char* env = std::getenv("MLX_PRECOMPILED_GRAPH_REUSE_OUTPUTS");
-+        env && env[0] != '\0') {
-+      if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
-+          std::strcmp(env, "FALSE") == 0 || std::strcmp(env, "False") == 0) {
-+        return false;
-+      }
-+    }
-+    return true;
-+  }();
-+  return enabled;
-+}
-+
-+bool env_flag_enabled(const char* name) {
-+  if (const char* env = std::getenv(name); env && env[0] != '\0') {
-+    return std::strcmp(env, "1") == 0 || std::strcmp(env, "true") == 0 ||
-+        std::strcmp(env, "TRUE") == 0 || std::strcmp(env, "True") == 0;
-+  }
-+  return false;
-+}
-+
-+bool bfs_barriers_enabled() {
-+  return env_flag_enabled("MLX_PRECOMPILED_GRAPH_BFS_BARRIERS");
-+}
-+
-+bool log_barriers_enabled() {
-+  return env_flag_enabled("MLX_PRECOMPILED_GRAPH_LOG_BARRIERS");
-+}
-+
-+struct BfsScheduleResult {
-+  size_t barriers_before{0};
-+  size_t barriers_after{0};
-+};
-+
-+BfsScheduleResult schedule_ops_bfs_wavefront(
-+    std::vector<detail::GraphRecorder::RecordedOp>& rec_ops) {
-+  BfsScheduleResult res;
-+  const size_t n = rec_ops.size();
-+  for (const auto& op : rec_ops) {
-+    if (op.barrier_before) {
-+      ++res.barriers_before;
-+    }
-+  }
-+  if (n <= 1) {
-+    res.barriers_after = res.barriers_before;
-+    return res;
-+  }
-+
-+  // Build exact RAW / WAR / WAW buffer dependency DAG across rec_ops[0..n-1].
-+  // Soundness invariants (100% 0-ULP bit-exact):
-+  // 1. Every edge (u -> v) satisfies u < v, so the graph is guaranteed acyclic
-+  //    and original capture order 0..n-1 is already a valid topological order.
-+  // 2. Any buffer bound with is_write (including set_output_array and
-+  //    register_output_array) is treated conservatively as read-write and
-+  //    conflicts with every earlier/later read OR write (RAW, WAR, WAW),
-+  //    EXCEPT pure write-only dispatches belonging to the same
-+  //    CommandEncoder::ConcurrentContext (e.g., concatenate_gpu disjoint
-+  //    slices) with no explicit barrier or intermediate reader between them.
-+  // 3. Any op with an explicit ce.barrier() (explicit_barrier_before == true)
-+  //    is a full scheduling fence: edges from all u < fence and to all v > fence.
-+  std::vector<std::vector<uint32_t>> adj(n);
-+  auto add_edge = [&](size_t u, size_t v) {
-+    if (u < v) {
-+      adj[u].push_back(static_cast<uint32_t>(v));
-+    }
-+  };
-+
-+  struct BufDepState {
-+    std::vector<size_t> last_writers;
-+    std::vector<size_t> pre_cg_deps;
-+    std::vector<size_t> readers_since_write;
-+    uint32_t last_writer_cg{0};
-+    uint32_t last_writer_fence_epoch{0};
-+  };
-+  std::unordered_map<const void*, BufDepState> dep_state;
-+  dep_state.reserve(n * 3);
-+
-+  uint32_t cur_fence_epoch = 0;
-+  int64_t last_fence = -1;
-+
-+  std::unordered_map<const void*, std::pair<bool, bool>> op_access;
-+
-+  for (size_t v = 0; v < n; ++v) {
-+    const auto& op = rec_ops[v];
-+
-+    if (op.explicit_barrier_before) {
-+      ++cur_fence_epoch;
-+      const size_t start =
-+          (last_fence >= 0) ? static_cast<size_t>(last_fence) : 0;
-+      for (size_t u = start; u < v; ++u) {
-+        add_edge(u, v);
-+      }
-+      last_fence = static_cast<int64_t>(v);
-+    } else if (last_fence >= 0) {
-+      add_edge(static_cast<size_t>(last_fence), v);
-+    }
-+
-+    op_access.clear();
-+    for (const auto& arg : op.buffers) {
-+      if (arg.buffer == nullptr) {
-+        continue;
-+      }
-+      auto& rw = op_access[arg.buffer];
-+      rw.first |= arg.is_read;
-+      rw.second |= arg.is_write;
-+    }
-+    for (const void* ptr : op.extra_writes) {
-+      if (ptr == nullptr) {
-+        continue;
-+      }
-+      auto& rw = op_access[ptr];
-+      rw.first = true;
-+      rw.second = true;
-+    }
-+
-+    for (const auto& [buf, rw] : op_access) {
-+      const bool v_reads = rw.first;
-+      const bool v_writes = rw.second;
-+      auto& st = dep_state[buf];
-+
-+      if (!v_writes) {
-+        for (size_t w : st.last_writers) {
-+          add_edge(w, v);
-+        }
-+        st.readers_since_write.push_back(v);
-+      } else {
-+        const bool can_join_cg =
-+            (op.concurrent_group != 0) && !v_reads &&
-+            st.readers_since_write.empty() && !st.last_writers.empty() &&
-+            (st.last_writer_cg == op.concurrent_group) &&
-+            (st.last_writer_fence_epoch == cur_fence_epoch);
-+
-+        if (can_join_cg) {
-+          for (size_t p : st.pre_cg_deps) {
-+            add_edge(p, v);
-+          }
-+          st.last_writers.push_back(v);
-+        } else {
-+          const auto& prev_deps = !st.readers_since_write.empty()
-+              ? st.readers_since_write
-+              : st.last_writers;
-+          for (size_t p : prev_deps) {
-+            add_edge(p, v);
-+          }
-+
-+          if (op.concurrent_group != 0 && !v_reads) {
-+            st.pre_cg_deps = prev_deps;
-+            st.last_writer_cg = op.concurrent_group;
-+          } else {
-+            st.pre_cg_deps.clear();
-+            st.last_writer_cg = 0;
-+          }
-+          st.last_writers.clear();
-+          st.last_writers.push_back(v);
-+          st.last_writer_fence_epoch = cur_fence_epoch;
-+          st.readers_since_write.clear();
-+        }
-+      }
-+    }
-+  }
-+
-+  // Compute exact ASAP topological wavefront level = longest path depth.
-+  std::vector<uint32_t> level(n, 0);
-+  for (size_t u = 0; u < n; ++u) {
-+    const uint32_t next_lvl = level[u] + 1;
-+    for (uint32_t v : adj[u]) {
-+      if (next_lvl > level[v]) {
-+        level[v] = next_lvl;
-+      }
-+    }
-+  }
-+
-+  // Deterministic ordering: (wavefront level, original capture index).
-+  std::vector<size_t> order(n);
-+  std::iota(order.begin(), order.end(), 0);
-+  std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-+    return level[a] < level[b];
-+  });
-+
-+  // Reorder rec_ops and emit exactly one barrier between consecutive levels.
-+  std::vector<detail::GraphRecorder::RecordedOp> reordered;
-+  reordered.reserve(n);
-+  for (size_t k = 0; k < n; ++k) {
-+    const size_t orig = order[k];
-+    reordered.push_back(std::move(rec_ops[orig]));
-+    bool need_barrier = false;
-+    if (k == 0) {
-+      need_barrier = reordered[0].explicit_barrier_before;
-+    } else {
-+      need_barrier = (level[orig] != level[order[k - 1]]) ||
-+          reordered[k].explicit_barrier_before;
-+    }
-+    reordered[k].barrier_before = need_barrier;
-+    if (need_barrier) {
-+      ++res.barriers_after;
-+    }
-+  }
-+  rec_ops = std::move(reordered);
-+  return res;
-+}
-+
-+int resolve_cb_op_weight(size_t num_ops) {
-+  static const int override_weight = []() -> int {
-+    if (const char* env = std::getenv("MLX_PRECOMPILED_GRAPH_CB_OP_WEIGHT");
-+        env && env[0] != '\0') {
-+      char* end = nullptr;
-+      long val = std::strtol(env, &end, 10);
-+      if (end != env && *end == '\0' && val >= 0 &&
-+          val <= std::numeric_limits<int>::max()) {
-+        return static_cast<int>(val);
-+      }
-+    }
-+    return -1;
-+  }();
-+  if (override_weight >= 0) {
-+    return override_weight;
-+  }
-+  return static_cast<int>(std::min<size_t>(
-+      num_ops, static_cast<size_t>(std::numeric_limits<int>::max())));
-+}
-+
 +void attach_shared_view(
 +    array& out,
 +    Dtype dtype,
@@ -1281,46 +411,17 @@ index 000000000..f285b3afe
 +      return;
 +    }
 +  }
-+  allocator::Data alias_data(
-+      buf, [keep = data_ptr](allocator::Buffer) {});
-+  out.set_data(
-+      std::move(alias_data), data_size, strides, flags, byte_offset);
++  allocator::Data alias_data(buf, [keep = data_ptr](allocator::Buffer) {});
++  out.set_data(std::move(alias_data), data_size, strides, flags, byte_offset);
 +}
 +
-+array make_shared_view(
-+    const Shape& shape,
-+    Dtype dtype,
-+    const Strides& strides,
-+    array::Flags flags,
-+    size_t data_size,
-+    int64_t byte_offset,
-+    const std::shared_ptr<array::Data>& data_ptr,
-+    allocator::Buffer buf,
-+    const array* other_array = nullptr) {
-+  array out(shape, dtype, nullptr, {});
-+  attach_shared_view(
-+      out,
-+      dtype,
-+      strides,
-+      flags,
-+      data_size,
-+      byte_offset,
-+      data_ptr,
-+      buf,
-+      other_array);
-+  return out;
-+}
-+
-+array make_probe_input(
-+    const array& src,
-+    CompiledPlan::InputSpec& spec) {
++array make_probe_input(const array& src, CompiledPlan::InputSpec& spec) {
 +  spec.shape = src.shape();
 +  spec.dtype = src.dtype();
 +  spec.strides = src.strides();
 +  spec.flags = src.flags();
 +  spec.data_size = src.data_size();
-+  spec.is_empty =
-+      (src.buffer().ptr() == nullptr) ||
++  spec.is_empty = (src.buffer().ptr() == nullptr) ||
 +      (src.size() == 0 && src.data_size() == 0);
 +  spec.min_rel_offset = 0;
 +  spec.max_rel_offset = 0;
@@ -1329,11 +430,7 @@ index 000000000..f285b3afe
 +    spec.min_tail_bytes = 0;
 +    array probe(src.shape(), src.dtype(), nullptr, {});
 +    probe.set_data(
-+        allocator::malloc(0),
-+        src.data_size(),
-+        src.strides(),
-+        src.flags(),
-+        0);
++        allocator::malloc(0), src.data_size(), src.strides(), src.flags(), 0);
 +    probe.set_status(array::Status::available);
 +    return probe;
 +  }
@@ -1387,7 +484,9 @@ index 000000000..f285b3afe
 +  return probe;
 +}
 +
-+bool flags_compatible(const array::Flags& actual, const array::Flags& expected) {
++bool flags_compatible(
++    const array::Flags& actual,
++    const array::Flags& expected) {
 +  if (actual.row_contiguous != expected.row_contiguous) {
 +    return false;
 +  }
@@ -1408,25 +507,16 @@ index 000000000..f285b3afe
 +    return false;
 +  }
 +  for (size_t d = 0; d < shape.size(); ++d) {
-+    // Dimensions with extent <= 1 only ever index coordinate 0 (0 * stride == 0),
-+    // so a sliced size-1 view (e.g. [1, 3, 8192] sliced from [1, 7, 8192]) has
-+    // identical physical element layout to a freshly allocated [1, 3, 8192].
++    // Dimensions with extent <= 1 only ever index coordinate 0 (0 * stride ==
++    // 0), so a sliced size-1 view (e.g. [1, 3, 8192] sliced from [1, 7, 8192])
++    // has identical physical element layout to a freshly allocated [1, 3,
++    // 8192].
 +    if (shape[d] > 1 && actual[d] != expected[d]) {
 +      return false;
 +    }
 +  }
 +  return true;
 +}
-+
-+struct ReplayKeepAlive {
-+  std::shared_ptr<const CompiledPlan> plan;
-+  std::vector<std::shared_ptr<array::Data>> input_data;
-+  std::vector<std::shared_ptr<array::Data>> output_data;
-+  NS::SharedPtr<MTL::Fence> fence;
-+  NS::SharedPtr<MTL::Fence> prev_fence;
-+  std::vector<NS::SharedPtr<MTL::Fence>> waiting_on;
-+  std::vector<const void*> registered_outputs;
-+};
 +
 +class PrecompiledGraphPrimitive final : public Primitive {
 + public:
@@ -1441,9 +531,8 @@ index 000000000..f285b3afe
 +        "on CPU.");
 +  }
 +
-+  void eval_gpu(
-+      const std::vector<array>& inputs,
-+      std::vector<array>& outputs) override {
++  void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
++      override {
 +    plan_->eval_into_encoder(inputs, outputs);
 +  }
 +
@@ -1684,15 +773,15 @@ index 000000000..f285b3afe
 +  for (int i = 0; i < kMaxBufferSlots; ++i) {
 +    const auto& s = cur_slots_[i];
 +    if (s.kind == SlotKind::Buffer) {
-+      op.buffers.push_back(RecordedBufferArg{
-+          static_cast<uint8_t>(i),
-+          s.buffer,
-+          s.offset,
-+          s.is_read,
-+          s.is_write});
++      op.buffers.push_back(
++          RecordedBufferArg{
++              static_cast<uint8_t>(i),
++              s.buffer,
++              s.offset,
++              s.is_read,
++              s.is_write});
 +    } else if (s.kind == SlotKind::Bytes) {
-+      op.bytes.push_back(
-+          RecordedBytesArg{static_cast<uint8_t>(i), s.bytes});
++      op.bytes.push_back(RecordedBytesArg{static_cast<uint8_t>(i), s.bytes});
 +    }
 +  }
 +  if (!cur_registered_outputs_.empty()) {
@@ -1730,8 +819,8 @@ index 000000000..f285b3afe
 +
 +} // namespace detail
 +
-+CompiledPlan::CompiledPlan(Stream stream, int early_kick_ops)
-+    : stream_(stream), early_kick_ops_(early_kick_ops) {}
++CompiledPlan::CompiledPlan(Stream stream, bool reuse_outputs)
++    : stream_(stream), reuse_outputs_(reuse_outputs) {}
 +
 +CompiledPlan::~CompiledPlan() {
 +  auto pool = new_scoped_memory_pool();
@@ -1753,7 +842,7 @@ index 000000000..f285b3afe
 +std::shared_ptr<array::Data> CompiledPlan::acquire_output_data(
 +    size_t out_idx,
 +    const OutputSpec& spec) const {
-+  if (!reuse_outputs_enabled() || spec.backing_bytes == 0) {
++  if (!reuse_outputs_ || spec.backing_bytes == 0) {
 +    return std::make_shared<array::Data>(allocator::malloc(spec.backing_bytes));
 +  }
 +  {
@@ -1850,8 +939,14 @@ index 000000000..f285b3afe
 +std::vector<array> CompiledPlan::run(
 +    const std::vector<array>& inputs,
 +    bool async) const {
-+  std::vector<array> outputs;
-+  execute_plan(inputs, outputs, /*is_run_into=*/false, async);
++  auto outputs = run_lazy(inputs);
++  if (!outputs.empty()) {
++    if (async) {
++      async_eval(outputs);
++    } else {
++      eval(outputs);
++    }
++  }
 +  return outputs;
 +}
 +
@@ -1895,13 +990,6 @@ index 000000000..f285b3afe
 +      out_dtypes,
 +      std::make_shared<PrecompiledGraphPrimitive>(stream_, shared_from_this()),
 +      inputs);
-+}
-+
-+void CompiledPlan::run_into(
-+    const std::vector<array>& inputs,
-+    std::vector<array>& outputs,
-+    bool async) const {
-+  execute_plan(inputs, outputs, /*is_run_into=*/true, async);
 +}
 +
 +void CompiledPlan::eval_into_encoder(
@@ -2001,11 +1089,7 @@ index 000000000..f285b3afe
 +      }
 +      case OutputKind::Empty: {
 +        outputs[j].set_data(
-+            allocator::malloc(0),
-+            spec.data_size,
-+            spec.strides,
-+            spec.flags,
-+            0);
++            allocator::malloc(0), spec.data_size, spec.strides, spec.flags, 0);
 +        break;
 +      }
 +    }
@@ -2037,8 +1121,7 @@ index 000000000..f285b3afe
 +  }
 +
 +  // 5. Open or reuse MLX's active MTL::ComputeCommandEncoder on this stream.
-+  const bool need_entry_barrier =
-+      (ce.encoder_.get() != nullptr) &&
++  const bool need_entry_barrier = (ce.encoder_.get() != nullptr) &&
 +      (ce.buffer_ops_ > 0 || ce.needs_barrier_ || !ce.prev_outputs_.empty() ||
 +       !ce.next_outputs_.empty() || !ce.prev_inputs_.empty() ||
 +       !ce.next_inputs_.empty());
@@ -2069,13 +1152,7 @@ index 000000000..f285b3afe
 +
 +  register_encoder_buffers();
 +
-+  // 6. Tight dispatch replay loop directly onto enc (with optional early_kick).
-+  const size_t split_at =
-+      (early_kick_ops_ > 0 &&
-+       static_cast<size_t>(early_kick_ops_) < ops_.size())
-+      ? static_cast<size_t>(early_kick_ops_)
-+      : 0;
-+
++  // 6. Tight dispatch replay loop directly onto enc.
 +  const MTL::Buffer* arena_buf = arena_buf_;
 +  const auto* const_bufs = const_bufs_.data();
 +  const auto* buf_bindings = buf_bindings_.data();
@@ -2085,26 +1162,8 @@ index 000000000..f285b3afe
 +  MTL::ComputePipelineState* cur_pso = nullptr;
 +
 +  for (size_t op_idx = 0; op_idx < ops_.size(); ++op_idx) {
-+    if (split_at != 0 && op_idx == split_at) {
-+      auto split_fence = ce.fence_;
-+      ce.end_encoding();
-+      scheduler::notify_new_task(stream_);
-+      ce.timeline_pg_ops_ += static_cast<int64_t>(split_at);
-+      ce.commit([s = stream_,
-+                 plan = shared_from_this(),
-+                 in_keep,
-+                 out_keep]() {
-+        scheduler::notify_task_completion(s);
-+      });
-+      enc = ce.get_command_encoder();
-+      ce.wait_for_fence(std::move(split_fence));
-+      register_encoder_buffers();
-+      cur_pso = nullptr;
-+    }
-+
 +    const auto& op = ops_[op_idx];
-+    if (op.barrier_before && !(op_idx == 0 && need_entry_barrier) &&
-+        !(split_at != 0 && op_idx == split_at)) {
++    if (op.barrier_before && !(op_idx == 0 && need_entry_barrier)) {
 +      enc->memoryBarrier(MTL::BarrierScopeBuffers);
 +    }
 +    if (op.pipeline != cur_pso) {
@@ -2134,9 +1193,7 @@ index 000000000..f285b3afe
 +          break;
 +        case BufferSource::Constant:
 +          enc->setBuffer(
-+              const_bufs[b.index],
-+              static_cast<NS::UInteger>(b.offset),
-+              b.slot);
++              const_bufs[b.index], static_cast<NS::UInteger>(b.offset), b.slot);
 +          break;
 +        case BufferSource::Null:
 +          enc->setBuffer(nullptr, 0, b.slot);
@@ -2167,15 +1224,10 @@ index 000000000..f285b3afe
 +
 +  // 7. Update CommandEncoder barrier/op-count state for subsequent eager ops
 +  //    or chained PrecompiledGraph segments in the same encoder/CB.
-+  const size_t ops_in_cur_cb =
-+      (split_at != 0) ? (ops_.size() - split_at) : ops_.size();
-+  const int op_weight = resolve_cb_op_weight(ops_in_cur_cb);
 +  const int64_t next_ops =
-+      static_cast<int64_t>(ce.buffer_ops_) + static_cast<int64_t>(op_weight);
++      static_cast<int64_t>(ce.buffer_ops_) + static_cast<int64_t>(ops_.size());
 +  ce.buffer_ops_ = static_cast<int>(std::min<int64_t>(
 +      next_ops, static_cast<int64_t>(std::numeric_limits<int>::max())));
-+  ce.timeline_pg_ops_ += static_cast<int64_t>(ops_in_cur_cb);
-+  ce.timeline_pg_weight_ += static_cast<int64_t>(op_weight);
 +
 +  ce.prev_inputs_.clear();
 +  ce.prev_outputs_.clear();
@@ -2208,532 +1260,13 @@ index 000000000..f285b3afe
 +       out_keep = std::move(out_keep)](MTL::CommandBuffer*) {});
 +}
 +
-+void CompiledPlan::execute_plan(
-+    const std::vector<array>& inputs,
-+    std::vector<array>& outputs,
-+    bool is_run_into,
-+    bool async) const {
-+  // 1. Evaluate any unscheduled inputs so their buffers exist.
-+  {
-+    std::vector<array> unscheduled;
-+    for (const auto& in : inputs) {
-+      if (in.status() == array::Status::unscheduled) {
-+        unscheduled.push_back(in);
-+      }
-+    }
-+    if (!unscheduled.empty()) {
-+      if (ops_.empty() && !async) {
-+        eval(std::move(unscheduled));
-+      } else {
-+        async_eval(std::move(unscheduled));
-+      }
-+    }
-+  }
-+
-+  // 2. Validate inputs.
-+  validate_inputs(inputs);
-+
-+  // 3. Allocate or validate outputs.
-+  std::vector<std::shared_ptr<array::Data>> allocated_keep;
-+  if (!is_run_into) {
-+    outputs.clear();
-+    outputs.reserve(output_specs_.size());
-+    allocated_keep.reserve(output_specs_.size());
-+    for (size_t j = 0; j < output_specs_.size(); ++j) {
-+      const auto& spec = output_specs_[j];
-+      switch (spec.kind) {
-+        case OutputKind::Allocated: {
-+          auto data_ptr = acquire_output_data(j, spec);
-+          allocated_keep.push_back(data_ptr);
-+          array out(spec.shape, spec.dtype, nullptr, {});
-+          attach_shared_view(
-+              out,
-+              spec.dtype,
-+              spec.strides,
-+              spec.flags,
-+              spec.data_size,
-+              spec.offset,
-+              data_ptr,
-+              data_ptr->buffer(),
-+              nullptr);
-+          outputs.push_back(std::move(out));
-+          break;
-+        }
-+        case OutputKind::PassthroughInput: {
-+          const auto& src = inputs[spec.source_index];
-+          int64_t byte_off = src.offset() + spec.rel_offset;
-+          if (byte_off < 0) {
-+            throw std::invalid_argument(
-+                "[PrecompiledGraph] Passthrough output offset underflow.");
-+          }
-+          array out = make_shared_view(
-+              spec.shape,
-+              spec.dtype,
-+              spec.strides,
-+              spec.flags,
-+              spec.data_size,
-+              byte_off,
-+              src.data_shared_ptr(),
-+              src.buffer(),
-+              &src);
-+          if (src.is_available()) {
-+            out.set_status(array::Status::available);
-+          } else {
-+            if (src.event().valid()) {
-+              out.attach_event(src.event());
-+            }
-+            out.set_status(array::Status::evaluated);
-+          }
-+          outputs.push_back(std::move(out));
-+          break;
-+        }
-+        case OutputKind::AliasOutput: {
-+          const auto& primary = outputs[spec.source_index];
-+          int64_t byte_off = primary.offset() + spec.rel_offset;
-+          array out = make_shared_view(
-+              spec.shape,
-+              spec.dtype,
-+              spec.strides,
-+              spec.flags,
-+              spec.data_size,
-+              byte_off,
-+              primary.data_shared_ptr(),
-+              primary.buffer(),
-+              &primary);
-+          outputs.push_back(std::move(out));
-+          break;
-+        }
-+        case OutputKind::Constant: {
-+          const auto& cdata = constants_[spec.source_index];
-+          array out = make_shared_view(
-+              spec.shape,
-+              spec.dtype,
-+              spec.strides,
-+              spec.flags,
-+              spec.data_size,
-+              spec.rel_offset,
-+              cdata,
-+              cdata->buffer(),
-+              nullptr);
-+          out.set_status(array::Status::available);
-+          outputs.push_back(std::move(out));
-+          break;
-+        }
-+        case OutputKind::Empty: {
-+          array out(spec.shape, spec.dtype, nullptr, {});
-+          out.set_data(
-+              allocator::malloc(0),
-+              spec.data_size,
-+              spec.strides,
-+              spec.flags,
-+              0);
-+          out.set_status(array::Status::available);
-+          outputs.push_back(std::move(out));
-+          break;
-+        }
-+      }
-+    }
-+  } else {
-+    if (outputs.size() != output_specs_.size()) {
-+      std::ostringstream msg;
-+      msg << "[PrecompiledGraph::run_into] Expected " << output_specs_.size()
-+          << " outputs but got " << outputs.size() << ".";
-+      throw std::invalid_argument(msg.str());
-+    }
-+    std::unordered_set<const void*> in_buf_set;
-+    in_buf_set.reserve(inputs.size());
-+    for (const auto& in : inputs) {
-+      if (const void* p = in.buffer().ptr(); p != nullptr) {
-+        in_buf_set.insert(p);
-+      }
-+    }
-+    std::unordered_set<const void*> distinct_out_bufs;
-+    distinct_out_bufs.reserve(outputs.size());
-+
-+    for (size_t j = 0; j < outputs.size(); ++j) {
-+      const auto& out = outputs[j];
-+      const auto& spec = output_specs_[j];
-+      if (out.status() == array::Status::unscheduled) {
-+        throw std::invalid_argument(
-+            "[PrecompiledGraph::run_into] Output " + std::to_string(j) +
-+            " is unscheduled; outputs must be pre-allocated.");
-+      }
-+      if (out.shape() != spec.shape) {
-+        std::ostringstream msg;
-+        msg << "[PrecompiledGraph::run_into] Output " << j
-+            << " shape mismatch: expected " << spec.shape << ", got "
-+            << out.shape() << ".";
-+        throw std::invalid_argument(msg.str());
-+      }
-+      if (out.dtype() != spec.dtype) {
-+        std::ostringstream msg;
-+        msg << "[PrecompiledGraph::run_into] Output " << j
-+            << " dtype mismatch: expected " << spec.dtype << ", got "
-+            << out.dtype() << ".";
-+        throw std::invalid_argument(msg.str());
-+      }
-+      if (!strides_compatible(spec.shape, out.strides(), spec.strides)) {
-+        throw std::invalid_argument(
-+            "[PrecompiledGraph::run_into] Output " + std::to_string(j) +
-+            " strides mismatch.");
-+      }
-+      if (!flags_compatible(out.flags(), spec.flags)) {
-+        throw std::invalid_argument(
-+            "[PrecompiledGraph::run_into] Output " + std::to_string(j) +
-+            " contiguity flags mismatch.");
-+      }
-+      switch (spec.kind) {
-+        case OutputKind::Allocated: {
-+          const void* p = out.buffer().ptr();
-+          if (p == nullptr) {
-+            throw std::invalid_argument(
-+                "[PrecompiledGraph::run_into] Output " + std::to_string(j) +
-+                " has a null backing buffer.");
-+          }
-+          if (in_buf_set.count(p) != 0) {
-+            throw std::invalid_argument(
-+                "[PrecompiledGraph::run_into] Output " + std::to_string(j) +
-+                " aliases an input buffer.");
-+          }
-+          if (arena_buf_ != nullptr && p == arena_buf_) {
-+            throw std::invalid_argument(
-+                "[PrecompiledGraph::run_into] Output " + std::to_string(j) +
-+                " aliases internal scratch arena buffer.");
-+          }
-+          for (const auto* c_buf : const_bufs_) {
-+            if (c_buf != nullptr && p == c_buf) {
-+              throw std::invalid_argument(
-+                  "[PrecompiledGraph::run_into] Output " + std::to_string(j) +
-+                  " aliases a captured constant buffer.");
-+            }
-+          }
-+          if (!distinct_out_bufs.insert(p).second) {
-+            throw std::invalid_argument(
-+                "[PrecompiledGraph::run_into] Distinct output " +
-+                std::to_string(j) + " aliases another output buffer.");
-+          }
-+          int64_t base_shift = out.offset() - spec.offset;
-+          if (base_shift < 0 || out.offset() + spec.min_rel_offset < 0) {
-+            throw std::invalid_argument(
-+                "[PrecompiledGraph::run_into] Output " + std::to_string(j) +
-+                " offset is incompatible with compiled bindings.");
-+          }
-+          if (static_cast<size_t>(base_shift) + spec.backing_bytes >
-+              out.buffer_size()) {
-+            throw std::invalid_argument(
-+                "[PrecompiledGraph::run_into] Output " + std::to_string(j) +
-+                " backing buffer is smaller than required (" +
-+                std::to_string(spec.backing_bytes) + " bytes).");
-+          }
-+          break;
-+        }
-+        case OutputKind::AliasOutput: {
-+          const auto& primary = outputs[spec.source_index];
-+          if (out.buffer().ptr() != primary.buffer().ptr() ||
-+              (out.offset() - primary.offset()) != spec.rel_offset) {
-+            throw std::invalid_argument(
-+                "[PrecompiledGraph::run_into] Output " + std::to_string(j) +
-+                " must alias output " + std::to_string(spec.source_index) +
-+                " with matching relative offset.");
-+          }
-+          break;
-+        }
-+        case OutputKind::PassthroughInput:
-+        case OutputKind::Constant: {
-+          throw std::invalid_argument(
-+              "[PrecompiledGraph::run_into] Cannot use run_into with "
-+              "passthrough or constant outputs; use run() instead.");
-+        }
-+        case OutputKind::Empty:
-+          break;
-+      }
-+    }
-+  }
-+
-+  // 4. Fast path for zero-op graphs (pure passthrough / constant / empty).
-+  if (ops_.empty()) {
-+    if (!async) {
-+      for (auto& out : outputs) {
-+        out.wait();
-+      }
-+    }
-+    return;
-+  }
-+
-+  // 5. Gather raw MTL::Buffer* and base byte offsets for hot loop.
-+  std::vector<const MTL::Buffer*> in_bufs(inputs.size(), nullptr);
-+  std::vector<int64_t> in_offsets(inputs.size(), 0);
-+  for (size_t i = 0; i < inputs.size(); ++i) {
-+    in_bufs[i] = static_cast<const MTL::Buffer*>(inputs[i].buffer().ptr());
-+    in_offsets[i] = inputs[i].offset();
-+  }
-+
-+  std::vector<const MTL::Buffer*> out_bufs(outputs.size(), nullptr);
-+  std::vector<int64_t> out_offsets(outputs.size(), 0);
-+  for (size_t j = 0; j < outputs.size(); ++j) {
-+    out_bufs[j] = static_cast<const MTL::Buffer*>(outputs[j].buffer().ptr());
-+    out_offsets[j] = outputs[j].offset();
-+  }
-+
-+  // 6. Prepare stream CommandEncoder and single AutoreleasePool.
-+  auto pool = new_scoped_memory_pool();
-+  auto& d = metal::device(stream_.device);
-+  auto& ce = metal::get_command_encoder(stream_);
-+
-+  ce.error_.check();
-+  ce.end_encoding();
-+
-+  // Wait for any cross-stream input/output events before opening our encoder.
-+  for (const auto& in : inputs) {
-+    if (in.event().valid()) {
-+      if (in.event().is_signaled()) {
-+        in.detach_event();
-+      } else if (in.event().stream() != stream_) {
-+        ce.wait_event(in.event(), in.event().value());
-+      }
-+    }
-+  }
-+  if (is_run_into) {
-+    for (const auto& out : outputs) {
-+      if (out.event().valid()) {
-+        if (out.event().is_signaled()) {
-+          out.detach_event();
-+        } else if (out.event().stream() != stream_) {
-+          ce.wait_event(out.event(), out.event().value());
-+        }
-+      }
-+    }
-+  }
-+
-+  // 7. Build ReplayKeepAlive and gather fence dependencies from prev_ce_outputs_.
-+  const size_t split_at =
-+      (early_kick_ops_ > 0 &&
-+       static_cast<size_t>(early_kick_ops_) < ops_.size())
-+      ? static_cast<size_t>(early_kick_ops_)
-+      : 0;
-+
-+  auto keepalive = std::make_shared<ReplayKeepAlive>();
-+  keepalive->plan = shared_from_this();
-+  keepalive->fence = NS::TransferPtr(d.mtl_device()->newFence());
-+  if (split_at != 0) {
-+    keepalive->prev_fence = NS::TransferPtr(d.mtl_device()->newFence());
-+  }
-+  keepalive->input_data.reserve(inputs.size());
-+  for (const auto& in : inputs) {
-+    if (in.data_shared_ptr()) {
-+      keepalive->input_data.push_back(in.data_shared_ptr());
-+    }
-+  }
-+  if (!is_run_into) {
-+    keepalive->output_data = std::move(allocated_keep);
-+  } else {
-+    keepalive->output_data.reserve(outputs.size());
-+    for (size_t j = 0; j < outputs.size(); ++j) {
-+      if (output_specs_[j].kind == OutputKind::Allocated &&
-+          outputs[j].data_shared_ptr()) {
-+        keepalive->output_data.push_back(outputs[j].data_shared_ptr());
-+      }
-+    }
-+  }
-+
-+  std::vector<const void*> wait_bufs;
-+  wait_bufs.reserve(inputs.size() + outputs.size() + 1);
-+  for (const auto* b : in_bufs) {
-+    if (b != nullptr) {
-+      wait_bufs.push_back(b);
-+    }
-+  }
-+  for (size_t j = 0; j < outputs.size(); ++j) {
-+    if (output_specs_[j].kind == OutputKind::Allocated &&
-+        out_bufs[j] != nullptr) {
-+      wait_bufs.push_back(out_bufs[j]);
-+      keepalive->registered_outputs.push_back(out_bufs[j]);
-+    }
-+  }
-+  if (arena_buf_ != nullptr) {
-+    wait_bufs.push_back(arena_buf_);
-+    keepalive->registered_outputs.push_back(arena_buf_);
-+  }
-+
-+  // Collect fence dependencies BEFORE opening the compute command encoder so
-+  // outputs_mtx_ is never held across Metal encoder calls and no throwing host
-+  // allocations happen while an encoder is open.
-+  {
-+    std::unordered_set<MTL::Fence*> seen_fences;
-+    std::lock_guard lk(ce.outputs_mtx_);
-+    if (is_run_into) {
-+      // Wait on all in-flight command encoders on this stream to prevent WAR
-+      // hazards on caller-supplied output buffers that an earlier async
-+      // encoder may still be reading.
-+      for (const auto& [_, fence] : ce.prev_ce_outputs_) {
-+        if (seen_fences.insert(fence.get()).second) {
-+          keepalive->waiting_on.push_back(fence);
-+        }
-+      }
-+    } else {
-+      for (const void* b : wait_bufs) {
-+        if (auto it = ce.prev_ce_outputs_.find(b);
-+            it != ce.prev_ce_outputs_.end()) {
-+          if (seen_fences.insert(it->second.get()).second) {
-+            keepalive->waiting_on.push_back(it->second);
-+          }
-+        }
-+      }
-+    }
-+  }
-+
-+  // Open first compute encoder directly on ce.buffer_.
-+  auto enc = NS::RetainPtr(
-+      ce.buffer_->computeCommandEncoder(MTL::DispatchTypeConcurrent));
-+  for (const auto& fence : keepalive->waiting_on) {
-+    enc->waitForFence(fence.get());
-+  }
-+
-+  // 8. Tight dispatch replay loop (with optional early_kick CB split).
-+  // Note: keepalive is immutable from this point onward.
-+  const MTL::Buffer* arena_buf = arena_buf_;
-+  const auto* const_bufs = const_bufs_.data();
-+  const auto* buf_bindings = buf_bindings_.data();
-+  const auto* bytes_bindings = bytes_bindings_.data();
-+  const auto* bytes_blob = bytes_blob_.data();
-+  const auto* tgmem_bindings = tgmem_bindings_.data();
-+  MTL::ComputePipelineState* cur_pso = nullptr;
-+
-+  for (size_t op_idx = 0; op_idx < ops_.size(); ++op_idx) {
-+    if (split_at != 0 && op_idx == split_at) {
-+      enc->updateFence(keepalive->prev_fence.get());
-+      enc->endEncoding();
-+      enc.reset();
-+
-+      ce.timeline_pg_ops_ += static_cast<int64_t>(split_at);
-+      ce.commit([ka = keepalive]() {});
-+
-+      enc = NS::RetainPtr(
-+          ce.buffer_->computeCommandEncoder(MTL::DispatchTypeConcurrent));
-+      enc->waitForFence(keepalive->prev_fence.get());
-+      cur_pso = nullptr;
-+    }
-+
-+    const auto& op = ops_[op_idx];
-+    if (op.barrier_before && !(split_at != 0 && op_idx == split_at)) {
-+      enc->memoryBarrier(MTL::BarrierScopeBuffers);
-+    }
-+    if (op.pipeline != cur_pso) {
-+      enc->setComputePipelineState(op.pipeline);
-+      cur_pso = op.pipeline;
-+    }
-+
-+    const auto* b_ptr = buf_bindings + op.buf_begin;
-+    for (uint16_t k = 0; k < op.buf_count; ++k) {
-+      const auto& b = b_ptr[k];
-+      switch (b.source) {
-+        case BufferSource::Input:
-+          enc->setBuffer(
-+              in_bufs[b.index],
-+              static_cast<NS::UInteger>(in_offsets[b.index] + b.offset),
-+              b.slot);
-+          break;
-+        case BufferSource::Output:
-+          enc->setBuffer(
-+              out_bufs[b.index],
-+              static_cast<NS::UInteger>(out_offsets[b.index] + b.offset),
-+              b.slot);
-+          break;
-+        case BufferSource::Arena:
-+          enc->setBuffer(
-+              arena_buf, static_cast<NS::UInteger>(b.offset), b.slot);
-+          break;
-+        case BufferSource::Constant:
-+          enc->setBuffer(
-+              const_bufs[b.index],
-+              static_cast<NS::UInteger>(b.offset),
-+              b.slot);
-+          break;
-+        case BufferSource::Null:
-+          enc->setBuffer(nullptr, 0, b.slot);
-+          break;
-+      }
-+    }
-+
-+    const auto* by_ptr = bytes_bindings + op.bytes_begin;
-+    for (uint16_t k = 0; k < op.bytes_count; ++k) {
-+      const auto& by = by_ptr[k];
-+      if (by.size > 0) {
-+        enc->setBytes(bytes_blob + by.data_offset, by.size, by.slot);
-+      }
-+    }
-+
-+    const auto* tg_ptr = tgmem_bindings + op.tgmem_begin;
-+    for (uint16_t k = 0; k < op.tgmem_count; ++k) {
-+      const auto& tg = tg_ptr[k];
-+      enc->setThreadgroupMemoryLength(tg.length, tg.slot);
-+    }
-+
-+    if (op.use_threadgroups) {
-+      enc->dispatchThreadgroups(op.grid_dims, op.group_dims);
-+    } else {
-+      enc->dispatchThreads(op.grid_dims, op.group_dims);
-+    }
-+  }
-+
-+  // 9. Close encoder, publish final fence in prev_ce_outputs_, signal Event, commit.
-+  enc->updateFence(keepalive->fence.get());
-+  enc->endEncoding();
-+  enc.reset();
-+
-+  {
-+    std::lock_guard lk(ce.outputs_mtx_);
-+    for (const void* out_ptr : keepalive->registered_outputs) {
-+      ce.prev_ce_outputs_[out_ptr] = keepalive->fence;
-+    }
-+  }
-+
-+  Event out_event{stream_};
-+  out_event.set_value(1);
-+  for (size_t j = 0; j < outputs.size(); ++j) {
-+    auto kind = output_specs_[j].kind;
-+    if (kind == OutputKind::Allocated || kind == OutputKind::AliasOutput) {
-+      outputs[j].attach_event(out_event);
-+      outputs[j].set_status(array::Status::evaluated);
-+    }
-+  }
-+
-+  ce.signal_event(out_event, 1);
-+  const size_t ops_in_final_cb =
-+      (split_at != 0) ? (ops_.size() - split_at) : ops_.size();
-+  ce.timeline_pg_ops_ += static_cast<int64_t>(ops_in_final_cb);
-+  ce.commit([&ce, ka = std::move(keepalive)]() mutable {
-+    std::lock_guard lk(ce.outputs_mtx_);
-+    for (const void* o : ka->registered_outputs) {
-+      if (auto it = ce.prev_ce_outputs_.find(o);
-+          it != ce.prev_ce_outputs_.end()) {
-+        if (it->second == ka->fence) {
-+          ce.prev_ce_outputs_.erase(it);
-+        }
-+      }
-+    }
-+  });
-+
-+  if (!async) {
-+    out_event.wait();
-+    for (size_t j = 0; j < outputs.size(); ++j) {
-+      auto kind = output_specs_[j].kind;
-+      if (kind == OutputKind::Allocated || kind == OutputKind::AliasOutput) {
-+        outputs[j].detach_event();
-+        outputs[j].set_status(array::Status::available);
-+      } else if (kind == OutputKind::PassthroughInput) {
-+        outputs[j].wait();
-+      }
-+    }
-+  }
-+}
-+
 +std::shared_ptr<PrecompiledGraph::Impl> precompile_graph_metal(
 +    const std::function<std::vector<array>(const std::vector<array>&)>& fun,
 +    const std::vector<array>& sample_inputs,
 +    Stream s,
 +    PrecompiledGraphOptions opts) {
-+  // 1. Evaluate sample inputs so all shapes, strides, and backing buffers exist.
++  // 1. Evaluate sample inputs so all shapes, strides, and backing buffers
++  // exist.
 +  std::vector<array> evaled_samples = sample_inputs;
 +  if (!evaled_samples.empty()) {
 +    eval(evaled_samples);
@@ -2743,8 +1276,7 @@ index 000000000..f285b3afe
 +  }
 +
 +  // 2. Construct unique probe inputs with use_count >= 2 so none are donatable.
-+  auto plan = std::make_shared<CompiledPlan>(
-+      s, resolve_early_kick_ops(opts.early_kick_ops));
++  auto plan = std::make_shared<CompiledPlan>(s, opts.reuse_outputs);
 +  plan->input_specs_.resize(evaled_samples.size());
 +
 +  std::vector<array> probe_inputs;
@@ -2754,7 +1286,8 @@ index 000000000..f285b3afe
 +        make_probe_input(evaled_samples[i], plan->input_specs_[i]));
 +  }
 +  // Extra copy guarantees probe_inputs[i].array_desc_.use_count() >= 2 and
-+  // data.use_count() >= 2 throughout tracing and capture (is_donatable == false).
++  // data.use_count() >= 2 throughout tracing and capture (is_donatable ==
++  // false).
 +  std::vector<array> probe_keepalive = probe_inputs;
 +
 +  // 3. Trace the graph on target GPU stream s.
@@ -2787,7 +1320,8 @@ index 000000000..f285b3afe
 +    capture_keepalive.push_back(o);
 +  }
 +
-+  // RAII guard ensures recorder is detached and stream flushed even on exception.
++  // RAII guard ensures recorder is detached and stream flushed even on
++  // exception.
 +  struct RecorderGuard {
 +    CommandEncoder& ce;
 +    Stream s;
@@ -2809,10 +1343,9 @@ index 000000000..f285b3afe
 +  ce.set_recorder(&recorder);
 +
 +  mlx::core::detail::eval_for_capture(
-+      trace_outputs,
-+      s,
-+      capture_keepalive,
-+      [&recorder]() { recorder.on_primitive_begin(); });
++      trace_outputs, s, capture_keepalive, [&recorder]() {
++        recorder.on_primitive_begin();
++      });
 +
 +  ce.set_recorder(nullptr);
 +  ce.set_suppress_auto_commit(false);
@@ -2825,34 +1358,7 @@ index 000000000..f285b3afe
 +    throw std::invalid_argument(recorder.error_message());
 +  }
 +
-+  // 4.5. Optional offline BFS wavefront barrier-minimizing scheduler.
-+  // Runs BEFORE barrier-epoch assignment & static arena interval coloring so
-+  // reordered ops get minimal wavefront barriers and valid arena lifetimes.
 +  auto& rec_ops = recorder.ops();
-+  if (bfs_barriers_enabled()) {
-+    const auto sched = schedule_ops_bfs_wavefront(rec_ops);
-+    if (log_barriers_enabled()) {
-+      std::fprintf(
-+          stderr,
-+          "[PrecompiledGraph] BFS barriers: %zu -> %zu (ops=%zu)\n",
-+          sched.barriers_before,
-+          sched.barriers_after,
-+          rec_ops.size());
-+    }
-+  } else if (log_barriers_enabled()) {
-+    size_t barriers_before = 0;
-+    for (const auto& op : rec_ops) {
-+      if (op.barrier_before) {
-+        ++barriers_before;
-+      }
-+    }
-+    std::fprintf(
-+        stderr,
-+        "[PrecompiledGraph] BFS barriers: %zu -> %zu (ops=%zu, disabled)\n",
-+        barriers_before,
-+        barriers_before,
-+        rec_ops.size());
-+  }
 +
 +  // 5. Assign barrier epochs and gather per-buffer access statistics.
 +  struct BufferStats {
@@ -2915,8 +1421,9 @@ index 000000000..f285b3afe
 +  const auto& spans = recorder.buffer_spans();
 +  for (auto& [ptr, st] : buf_stats) {
 +    if (auto sit = spans.find(ptr); sit != spans.end()) {
-+      st.required_bytes =
-+          sit->second.requires_full_buf ? st.length : sit->second.required_bytes;
++      st.required_bytes = sit->second.requires_full_buf
++          ? st.length
++          : sit->second.required_bytes;
 +    } else {
 +      st.required_bytes = st.length;
 +    }
@@ -2948,8 +1455,7 @@ index 000000000..f285b3afe
 +    } else {
 +      size_t elem_count =
 +          std::max<size_t>(out.data_size(), out.size() > 0 ? 1 : 0);
-+      size_t end_out =
-+          static_cast<size_t>(std::max<int64_t>(0, out.offset())) +
++      size_t end_out = static_cast<size_t>(std::max<int64_t>(0, out.offset())) +
 +          elem_count * out.itemsize();
 +      st.required_bytes =
 +          std::max(st.required_bytes, std::min(end_out, st.length));
@@ -2976,9 +1482,9 @@ index 000000000..f285b3afe
 +
 +  // Helper to deduplicate retained constant buffers.
 +  std::unordered_map<const void*, uint32_t> const_buf_to_idx;
-+  auto get_or_add_constant = [&](const void* ptr,
-+                                 const std::shared_ptr<array::Data>& data)
-+      -> uint32_t {
++  auto get_or_add_constant =
++      [&](const void* ptr,
++          const std::shared_ptr<array::Data>& data) -> uint32_t {
 +    if (auto it = const_buf_to_idx.find(ptr); it != const_buf_to_idx.end()) {
 +      return it->second;
 +    }
@@ -2989,7 +1495,8 @@ index 000000000..f285b3afe
 +    return idx;
 +  };
 +
-+  // 7. Classify external outputs (Empty, PassthroughInput, Constant, AliasOutput, Allocated).
++  // 7. Classify external outputs (Empty, PassthroughInput, Constant,
++  // AliasOutput, Allocated).
 +  std::unordered_map<const void*, uint32_t> output_buf_to_primary_idx;
 +  plan->output_specs_.resize(trace_outputs.size());
 +  plan->out_pool_.resize(trace_outputs.size());
@@ -3071,8 +1578,14 @@ index 000000000..f285b3afe
 +    } else if (!st.first_was_read) {
 +      size_t aligned =
 +          align_up(std::max<size_t>(st.required_bytes, 1), kArenaAlign);
-+      scratch_list.push_back(ScratchInfo{
-+          ptr, st.first_epoch, st.last_epoch, st.required_bytes, aligned, 0});
++      scratch_list.push_back(
++          ScratchInfo{
++              ptr,
++              st.first_epoch,
++              st.last_epoch,
++              st.required_bytes,
++              aligned,
++              0});
 +    } else {
 +      throw std::invalid_argument(
 +          "[precompile_graph] Non-IO buffer is read before its first GPU write "
@@ -3112,8 +1625,8 @@ index 000000000..f285b3afe
 +  for (auto& sc : scratch_list) {
 +    conflicts.clear();
 +    for (const auto& p : placed) {
-+      // Because scratch_list is sorted by first_epoch, p.first_epoch <= sc.first_epoch.
-+      // Intervals conflict iff p.last_epoch >= sc.first_epoch.
++      // Because scratch_list is sorted by first_epoch, p.first_epoch <=
++      // sc.first_epoch. Intervals conflict iff p.last_epoch >= sc.first_epoch.
 +      if (p.last_epoch >= sc.first_epoch) {
 +        conflicts.emplace_back(p.start, p.end);
 +      }
@@ -3132,7 +1645,8 @@ index 000000000..f285b3afe
 +    sc.arena_offset = candidate;
 +    placed.push_back(
 +        PlacedInterval{candidate, candidate + sc.aligned_bytes, sc.last_epoch});
-+    total_arena_bytes = std::max(total_arena_bytes, candidate + sc.aligned_bytes);
++    total_arena_bytes =
++        std::max(total_arena_bytes, candidate + sc.aligned_bytes);
 +  }
 +
 +  std::unordered_map<const void*, const ScratchInfo*> scratch_map;
@@ -3171,8 +1685,9 @@ index 000000000..f285b3afe
 +    cop.buf_begin = static_cast<uint32_t>(plan->buf_bindings_.size());
 +    for (const auto& arg : rop.buffers) {
 +      if (arg.buffer == nullptr) {
-+        plan->buf_bindings_.push_back(CompiledPlan::BufferBinding{
-+            arg.slot, CompiledPlan::BufferSource::Null, 0, 0});
++        plan->buf_bindings_.push_back(
++            CompiledPlan::BufferBinding{
++                arg.slot, CompiledPlan::BufferSource::Null, 0, 0});
 +      } else if (auto it = input_buf_to_idx.find(arg.buffer);
 +                 it != input_buf_to_idx.end()) {
 +        uint32_t in_idx = it->second;
@@ -3181,16 +1696,18 @@ index 000000000..f285b3afe
 +            std::min(plan->input_specs_[in_idx].min_rel_offset, rel);
 +        plan->input_specs_[in_idx].max_rel_offset =
 +            std::max(plan->input_specs_[in_idx].max_rel_offset, rel);
-+        plan->buf_bindings_.push_back(CompiledPlan::BufferBinding{
-+            arg.slot, CompiledPlan::BufferSource::Input, in_idx, rel});
++        plan->buf_bindings_.push_back(
++            CompiledPlan::BufferBinding{
++                arg.slot, CompiledPlan::BufferSource::Input, in_idx, rel});
 +      } else if (auto it = output_buf_to_primary_idx.find(arg.buffer);
 +                 it != output_buf_to_primary_idx.end()) {
 +        uint32_t out_idx = it->second;
 +        int64_t rel = arg.offset - trace_outputs[out_idx].offset();
 +        plan->output_specs_[out_idx].min_rel_offset =
 +            std::min(plan->output_specs_[out_idx].min_rel_offset, rel);
-+        plan->buf_bindings_.push_back(CompiledPlan::BufferBinding{
-+            arg.slot, CompiledPlan::BufferSource::Output, out_idx, rel});
++        plan->buf_bindings_.push_back(
++            CompiledPlan::BufferBinding{
++                arg.slot, CompiledPlan::BufferSource::Output, out_idx, rel});
 +      } else if (auto it = scratch_map.find(arg.buffer);
 +                 it != scratch_map.end()) {
 +        if (arg.offset < 0 ||
@@ -3200,19 +1717,21 @@ index 000000000..f285b3afe
 +        }
 +        int64_t abs_off =
 +            static_cast<int64_t>(it->second->arena_offset) + arg.offset;
-+        plan->buf_bindings_.push_back(CompiledPlan::BufferBinding{
-+            arg.slot, CompiledPlan::BufferSource::Arena, 0, abs_off});
++        plan->buf_bindings_.push_back(
++            CompiledPlan::BufferBinding{
++                arg.slot, CompiledPlan::BufferSource::Arena, 0, abs_off});
 +      } else if (auto it = const_buf_to_idx.find(arg.buffer);
 +                 it != const_buf_to_idx.end()) {
 +        if (arg.offset < 0) {
 +          throw std::invalid_argument(
 +              "[precompile_graph] Constant buffer binding offset is negative.");
 +        }
-+        plan->buf_bindings_.push_back(CompiledPlan::BufferBinding{
-+            arg.slot,
-+            CompiledPlan::BufferSource::Constant,
-+            it->second,
-+            arg.offset});
++        plan->buf_bindings_.push_back(
++            CompiledPlan::BufferBinding{
++                arg.slot,
++                CompiledPlan::BufferSource::Constant,
++                it->second,
++                arg.offset});
 +      } else {
 +        throw std::runtime_error(
 +            "[precompile_graph] Unclassified buffer encountered during "
@@ -3234,8 +1753,9 @@ index 000000000..f285b3afe
 +      uint32_t data_off = static_cast<uint32_t>(plan->bytes_blob_.size());
 +      plan->bytes_blob_.insert(
 +          plan->bytes_blob_.end(), by.data.begin(), by.data.end());
-+      plan->bytes_bindings_.push_back(CompiledPlan::BytesBinding{
-+          by.slot, data_off, static_cast<uint32_t>(by.data.size())});
++      plan->bytes_bindings_.push_back(
++          CompiledPlan::BytesBinding{
++              by.slot, data_off, static_cast<uint32_t>(by.data.size())});
 +    }
 +    cop.bytes_count =
 +        static_cast<uint16_t>(plan->bytes_bindings_.size() - cop.bytes_begin);
@@ -3257,10 +1777,10 @@ index 000000000..f285b3afe
 +} // namespace mlx::core::metal
 diff --git a/mlx/backend/metal/precompiled_graph.h b/mlx/backend/metal/precompiled_graph.h
 new file mode 100644
-index 000000000..432f8d3e1
+index 000000000..8f3adb4eb
 --- /dev/null
 +++ b/mlx/backend/metal/precompiled_graph.h
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,290 @@
 +// Copyright © 2026 Apple Inc.
 +
 +#pragma once
@@ -3348,11 +1868,8 @@ index 000000000..432f8d3e1
 +
 +  void on_primitive_begin();
 +  void record_pipeline(MTL::ComputePipelineState* pso);
-+  void record_array(
-+      const array& a,
-+      int idx,
-+      int64_t byte_offset,
-+      bool is_output);
++  void
++  record_array(const array& a, int idx, int64_t byte_offset, bool is_output);
 +  void record_register_output(const array& a);
 +  void record_bytes(const void* data, size_t nbytes, int idx);
 +  void record_threadgroup_memory_length(size_t length, int idx);
@@ -3386,10 +1903,8 @@ index 000000000..432f8d3e1
 + private:
 +  void clear_active_slots();
 +  void clear_slots_older_than(uint64_t min_gen);
-+  void track_array_span(
-+      const array& a,
-+      int64_t total_offset,
-+      bool has_bound_offset);
++  void
++  track_array_span(const array& a, int64_t total_offset, bool has_bound_offset);
 +
 +  MTL::ComputePipelineState* cur_pso_{nullptr};
 +  bool dispatched_since_pso_{false};
@@ -3484,21 +1999,16 @@ index 000000000..432f8d3e1
 +    size_t backing_bytes{0};
 +    int64_t min_rel_offset{0};
 +    uint32_t source_index{0}; // input idx, primary output idx, or constant idx
-+    int64_t rel_offset{0};    // byte delta relative to source
++    int64_t rel_offset{0}; // byte delta relative to source
 +  };
 +
-+  explicit CompiledPlan(Stream stream, int early_kick_ops);
++  explicit CompiledPlan(Stream stream, bool reuse_outputs = true);
 +  ~CompiledPlan() override;
 +
 +  std::vector<array> run(const std::vector<array>& inputs, bool async)
 +      const override;
 +
 +  std::vector<array> run_lazy(const std::vector<array>& inputs) const override;
-+
-+  void run_into(
-+      const std::vector<array>& inputs,
-+      std::vector<array>& outputs,
-+      bool async) const override;
 +
 +  void eval_into_encoder(
 +      const std::vector<array>& inputs,
@@ -3533,14 +2043,9 @@ index 000000000..432f8d3e1
 +  std::shared_ptr<array::Data> acquire_output_data(
 +      size_t out_idx,
 +      const OutputSpec& spec) const;
-+  void execute_plan(
-+      const std::vector<array>& inputs,
-+      std::vector<array>& outputs,
-+      bool is_run_into,
-+      bool async) const;
 +
 +  Stream stream_;
-+  int early_kick_ops_{0};
++  bool reuse_outputs_{true};
 +
 +  std::vector<InputSpec> input_specs_;
 +  std::vector<OutputSpec> output_specs_;
@@ -3580,10 +2085,10 @@ index eda7333d5..6972926cc 100644
  #include "mlx/transforms.h"
 diff --git a/mlx/precompiled_graph.cpp b/mlx/precompiled_graph.cpp
 new file mode 100644
-index 000000000..509b32cd2
+index 000000000..afd4a1e5d
 --- /dev/null
 +++ b/mlx/precompiled_graph.cpp
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,69 @@
 +// Copyright © 2026 Apple Inc.
 +
 +#include "mlx/precompiled_graph.h"
@@ -3615,13 +2120,6 @@ index 000000000..509b32cd2
 +  return impl_->run_lazy(inputs);
 +}
 +
-+void PrecompiledGraph::run_into(
-+    const std::vector<array>& inputs,
-+    std::vector<array>& outputs,
-+    bool async) const {
-+  impl_->run_into(inputs, outputs, async);
-+}
-+
 +size_t PrecompiledGraph::num_ops() const {
 +  return impl_->num_ops();
 +}
@@ -3648,8 +2146,7 @@ index 000000000..509b32cd2
 +    StreamOrDevice s_or_d,
 +    PrecompiledGraphOptions opts) {
 +  if (!fun) {
-+    throw std::invalid_argument(
-+        "[precompile_graph] Function cannot be null.");
++    throw std::invalid_argument("[precompile_graph] Function cannot be null.");
 +  }
 +  Stream s = to_stream(s_or_d, Device::gpu);
 +  if (s.device != Device::gpu) {
@@ -3663,10 +2160,10 @@ index 000000000..509b32cd2
 +} // namespace mlx::core
 diff --git a/mlx/precompiled_graph.h b/mlx/precompiled_graph.h
 new file mode 100644
-index 000000000..acd4a94a8
+index 000000000..ce7976ee4
 --- /dev/null
 +++ b/mlx/precompiled_graph.h
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,51 @@
 +// Copyright © 2026 Apple Inc.
 +
 +#pragma once
@@ -3684,8 +2181,10 @@ index 000000000..acd4a94a8
 +namespace mlx::core {
 +
 +struct MLX_API PrecompiledGraphOptions {
-+  bool allow_fusion = false; // default false -> 100% 0-ULP bit-identical to eager
-+  int early_kick_ops = 0;    // 0 = single CB; >0 = optional CB split after N ops
++  bool allow_fusion =
++      false; // default false -> 100% 0-ULP bit-identical to eager
++  bool reuse_outputs =
++      true; // reuse Allocated output buffers when use_count() == 1
 +};
 +
 +class MLX_API PrecompiledGraph {
@@ -3694,16 +2193,10 @@ index 000000000..acd4a94a8
 +  explicit PrecompiledGraph(std::shared_ptr<Impl> impl);
 +  ~PrecompiledGraph();
 +
-+  std::vector<array> run(
-+      const std::vector<array>& inputs,
-+      bool async = true) const;
++  std::vector<array> run(const std::vector<array>& inputs, bool async = true)
++      const;
 +
 +  std::vector<array> run_lazy(const std::vector<array>& inputs) const;
-+
-+  void run_into(
-+      const std::vector<array>& inputs,
-+      std::vector<array>& outputs,
-+      bool async = true) const;
 +
 +  size_t num_ops() const;
 +  size_t num_barriers() const;
@@ -3724,10 +2217,10 @@ index 000000000..acd4a94a8
 +} // namespace mlx::core
 diff --git a/mlx/precompiled_graph_impl.h b/mlx/precompiled_graph_impl.h
 new file mode 100644
-index 000000000..93d13f3dd
+index 000000000..042a774c3
 --- /dev/null
 +++ b/mlx/precompiled_graph_impl.h
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,40 @@
 +// Copyright © 2026 Apple Inc.
 +
 +#pragma once
@@ -3744,17 +2237,11 @@ index 000000000..93d13f3dd
 +struct PrecompiledGraph::Impl {
 +  virtual ~Impl() = default;
 +
-+  virtual std::vector<array> run(
-+      const std::vector<array>& inputs,
-+      bool async) const = 0;
++  virtual std::vector<array> run(const std::vector<array>& inputs, bool async)
++      const = 0;
 +
 +  virtual std::vector<array> run_lazy(
 +      const std::vector<array>& inputs) const = 0;
-+
-+  virtual void run_into(
-+      const std::vector<array>& inputs,
-+      std::vector<array>& outputs,
-+      bool async) const = 0;
 +
 +  virtual size_t num_ops() const = 0;
 +  virtual size_t num_barriers() const = 0;
@@ -3998,10 +2485,10 @@ index 7005b119b..3c9acad68 100644
  if(TARGET jaccl)
 diff --git a/tests/precompiled_graph_tests.cpp b/tests/precompiled_graph_tests.cpp
 new file mode 100644
-index 000000000..132dc3f4a
+index 000000000..4aa1b1acf
 --- /dev/null
 +++ b/tests/precompiled_graph_tests.cpp
-@@ -0,0 +1,887 @@
+@@ -0,0 +1,586 @@
 +// Copyright © 2026 Apple Inc.
 +
 +#include "doctest/doctest.h"
@@ -4110,20 +2597,6 @@ index 000000000..132dc3f4a
 +    CHECK(bitwise_equal(actual, expected));
 +  }
 +
-+  // Verify early_kick_ops > 0 (multi-CB split) produces exact 0-ULP output.
-+  PrecompiledGraphOptions kick_opts;
-+  kick_opts.early_kick_ops = 2;
-+  auto kick_graph = precompile_graph(fn, {x0, sc0}, s, kick_opts);
-+  auto xk = random::normal({4, 64}, float32, 0.0f, 1.0f, random::key(301));
-+  auto sck = random::uniform(0.5f, 1.5f, {4, 1}, float32, random::key(302));
-+  eval(xk, sck);
-+  {
-+    auto expected = fn({xk, sck})[0];
-+    eval(expected);
-+    auto actual = kick_graph->run({xk, sck}, /*async=*/false)[0];
-+    CHECK(bitwise_equal(actual, expected));
-+  }
-+
 +  // Verify allow_fusion = true works cleanly.
 +  PrecompiledGraphOptions fused_opts;
 +  fused_opts.allow_fusion = true;
@@ -4180,8 +2653,10 @@ index 000000000..132dc3f4a
 +  CHECK_GE(graph->num_ops(), 4);
 +
 +  for (int trial = 0; trial < 3; ++trial) {
-+    auto xt = random::normal({64}, float32, 0.0f, 1.0f, random::key(50 + trial));
-+    auto yt = random::normal({64}, float32, 0.0f, 1.0f, random::key(60 + trial));
++    auto xt =
++        random::normal({64}, float32, 0.0f, 1.0f, random::key(50 + trial));
++    auto yt =
++        random::normal({64}, float32, 0.0f, 1.0f, random::key(60 + trial));
 +    eval(xt, yt);
 +
 +    auto expected = fn({xt, yt})[0];
@@ -4229,7 +2704,8 @@ index 000000000..132dc3f4a
 +  for (size_t i = 0; i < 5; ++i) {
 +    CHECK(bitwise_equal(actual[i], expected[i]));
 +  }
-+  // Passthrough outputs alias input buffer; aliased slices share one output buffer.
++  // Passthrough outputs alias input buffer; aliased slices share one output
++  // buffer.
 +  CHECK_EQ(actual[0].buffer().ptr(), x1.buffer().ptr());
 +  CHECK_EQ(actual[1].buffer().ptr(), x1.buffer().ptr());
 +  CHECK_EQ(actual[2].buffer().ptr(), actual[3].buffer().ptr());
@@ -4305,84 +2781,8 @@ index 000000000..132dc3f4a
 +  CHECK(bitwise_equal(in_flight, expected0));
 +}
 +
-+TEST_CASE("test precompiled graph run_into zero-alloc and alias rejection") {
-+  if (!metal::is_available()) {
-+    return;
-+  }
-+  auto s = default_stream(Device::gpu);
-+
-+  auto w = random::normal({32, 32}, float32, 0.0f, 0.25f, random::key(91));
-+  eval(w);
-+
-+  auto fn = [&](const std::vector<array>& ins) -> std::vector<array> {
-+    auto h = add(matmul(ins[0], w, s), ins[1], s);
-+    return {multiply(h, array(0.5f, float32), s)};
-+  };
-+
-+  auto a0 = random::normal({4, 32}, float32, 0.0f, 1.0f, random::key(92));
-+  auto b0 = random::normal({4, 32}, float32, 0.0f, 1.0f, random::key(93));
-+  eval(a0, b0);
-+
-+  auto graph = precompile_graph(fn, {a0, b0}, s);
-+
-+  auto out_buf = zeros({4, 32}, float32, s);
-+  eval(out_buf);
-+  const void* orig_ptr = out_buf.buffer().ptr();
-+
-+  std::vector<array> outs{out_buf};
-+  for (int trial = 0; trial < 3; ++trial) {
-+    auto at =
-+        random::normal({4, 32}, float32, 0.0f, 1.0f, random::key(900 + trial));
-+    auto bt =
-+        random::normal({4, 32}, float32, 0.0f, 1.0f, random::key(950 + trial));
-+    eval(at, bt);
-+
-+    auto expected = fn({at, bt})[0];
-+    eval(expected);
-+
-+    bool use_async = (trial % 2 == 1);
-+    graph->run_into({at, bt}, outs, use_async);
-+    CHECK_EQ(outs[0].buffer().ptr(), orig_ptr);
-+    CHECK(bitwise_equal(outs[0], expected));
-+  }
-+
-+  // Alias rejection: output aliases input or captured constant -> throws.
-+  std::vector<array> aliased_outs{a0};
-+  CHECK_THROWS_AS(
-+      graph->run_into({a0, b0}, aliased_outs, false), std::invalid_argument);
-+
-+  auto const_alias_fn = [&](const std::vector<array>& ins) -> std::vector<array> {
-+    return {add(ins[0], w, s)};
-+  };
-+  auto w_in0 = random::normal({32, 32}, float32, 0.0f, 1.0f, random::key(94));
-+  eval(w_in0);
-+  auto const_alias_graph = precompile_graph(const_alias_fn, {w_in0}, s);
-+  std::vector<array> const_aliased_outs{w};
-+  CHECK_THROWS_AS(
-+      const_alias_graph->run_into({w_in0}, const_aliased_outs, false),
-+      std::invalid_argument);
-+
-+  // Wrong output shape / count -> throws std::invalid_argument.
-+  auto wrong_out = zeros({2, 32}, float32, s);
-+  eval(wrong_out);
-+  std::vector<array> bad_outs{wrong_out};
-+  CHECK_THROWS_AS(
-+      graph->run_into({a0, b0}, bad_outs, false), std::invalid_argument);
-+
-+  std::vector<array> empty_outs;
-+  CHECK_THROWS_AS(
-+      graph->run_into({a0, b0}, empty_outs, false), std::invalid_argument);
-+
-+  // Passthrough graph rejects run_into.
-+  auto pass_graph = precompile_graph(
-+      [](const std::vector<array>& ins) { return std::vector<array>{ins[0]}; },
-+      {a0},
-+      s);
-+  CHECK_THROWS_AS(
-+      pass_graph->run_into({a0}, outs, false), std::invalid_argument);
-+}
-+
-+TEST_CASE("test precompiled graph fail-closed validation and cpu op rejection") {
++TEST_CASE(
++    "test precompiled graph fail-closed validation and cpu op rejection") {
 +  if (!metal::is_available()) {
 +    return;
 +  }
@@ -4436,7 +2836,8 @@ index 000000000..132dc3f4a
 +      std::invalid_argument);
 +}
 +
-+TEST_CASE("test precompiled graph quantize and dequantize on transposed input") {
++TEST_CASE(
++    "test precompiled graph quantize and dequantize on transposed input") {
 +  if (!metal::is_available()) {
 +    return;
 +  }
@@ -4444,9 +2845,11 @@ index 000000000..132dc3f4a
 +
 +  auto fn = [&](const std::vector<array>& ins) -> std::vector<array> {
 +    // Non-contiguous transpose forces copy_gpu inside quantize_impl before
-+    // binding quantize arguments and setting the quantize PSO (P0-1 regression).
++    // binding quantize arguments and setting the quantize PSO (P0-1
++    // regression).
 +    auto xt = transpose(ins[0], s);
-+    auto q = quantize(xt, /*group_size=*/64, /*bits=*/4, "affine", std::nullopt, s);
++    auto q =
++        quantize(xt, /*group_size=*/64, /*bits=*/4, "affine", std::nullopt, s);
 +    auto dq = dequantize(
 +        q[0],
 +        q[1],
@@ -4500,8 +2903,10 @@ index 000000000..132dc3f4a
 +    return {y, next_state};
 +  };
 +
-+  auto state0 = random::normal({1, 3, 16}, float32, 0.0f, 1.0f, random::key(1202));
-+  auto step0 = random::normal({1, 4, 16}, float32, 0.0f, 1.0f, random::key(1203));
++  auto state0 =
++      random::normal({1, 3, 16}, float32, 0.0f, 1.0f, random::key(1202));
++  auto step0 =
++      random::normal({1, 4, 16}, float32, 0.0f, 1.0f, random::key(1203));
 +  eval({state0, step0});
 +
 +  auto graph = precompile_graph(fn, {state0, step0}, s);
@@ -4510,8 +2915,8 @@ index 000000000..132dc3f4a
 +  // dim-0 stride is 7*16 (112) instead of 3*16 (48), even though shape[0] == 1.
 +  auto cur_state = state0;
 +  for (int r = 0; r < 4; ++r) {
-+    auto step = random::normal(
-+        {1, 4, 16}, float32, 0.0f, 1.0f, random::key(1210 + r));
++    auto step =
++        random::normal({1, 4, 16}, float32, 0.0f, 1.0f, random::key(1210 + r));
 +    eval(step);
 +
 +    auto expected = fn({cur_state, step});
@@ -4537,7 +2942,8 @@ index 000000000..132dc3f4a
 +
 +  auto w1 = random::normal({64, 96}, float32, 0.0f, 0.25f, random::key(1301));
 +  auto b1 = random::normal({96}, float32, 0.0f, 0.1f, random::key(1302));
-+  auto w_mid = random::normal({96, 64}, float32, 0.0f, 0.25f, random::key(1303));
++  auto w_mid =
++      random::normal({96, 64}, float32, 0.0f, 0.25f, random::key(1303));
 +  auto w2 = random::normal({64, 64}, float32, 0.0f, 0.25f, random::key(1304));
 +  auto norm_w = ones({64}, float32);
 +  eval(w1, b1, w_mid, w2, norm_w);
@@ -4587,7 +2993,8 @@ index 000000000..132dc3f4a
 +    CHECK(bitwise_equal(out, ref_out));
 +  }
 +
-+  // Verify nested PrecompiledGraph capture fails cleanly and leaves stream healthy.
++  // Verify nested PrecompiledGraph capture fails cleanly and leaves stream
++  // healthy.
 +  auto nested_fn = [&](const std::vector<array>& ins) -> std::vector<array> {
 +    return g1->run_lazy(ins);
 +  };
@@ -4597,7 +3004,8 @@ index 000000000..132dc3f4a
 +  CHECK_EQ(post_health.shape(), Shape{4, 64});
 +}
 +
-+TEST_CASE("test precompiled graph output buffer pool reuse and live-handle safety") {
++TEST_CASE(
++    "test precompiled graph output buffer pool reuse and live-handle safety") {
 +  if (!metal::is_available()) {
 +    return;
 +  }
@@ -4627,7 +3035,8 @@ index 000000000..132dc3f4a
 +  eval(expected1, expected2, expected3);
 +
 +  // Round 1: produce out1, capture its MTL::Buffer*, then release out1 and
-+  // drain Metal's command buffer completion handler so pool slot use_count()==1.
++  // drain Metal's command buffer completion handler so pool slot
++  // use_count()==1.
 +  const void* out1_buf_ptr = nullptr;
 +  {
 +    auto out1 = g->run_lazy({x1})[0];
@@ -4638,38 +3047,24 @@ index 000000000..132dc3f4a
 +  }
 +  synchronize(s);
 +
-+  bool expect_reuse = true;
-+  if (const char* env = std::getenv("MLX_PRECOMPILED_GRAPH_REUSE_OUTPUTS");
-+      env && env[0] != '\0') {
-+    if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
-+        std::strcmp(env, "FALSE") == 0 || std::strcmp(env, "False") == 0) {
-+      expect_reuse = false;
-+    }
-+  }
-+
 +  // Round 2: poll with bounded retries until Metal's completion handler
 +  // releases Round 1's keepalive (use_count() == 1) and the pool returns
-+  // the exact same MTL::Buffer* (unless reuse is explicitly disabled).
++  // the exact same MTL::Buffer*.
 +  array out_held = array(0.0f);
-+  if (expect_reuse) {
-+    bool reused = false;
-+    for (int attempt = 0; attempt < 40; ++attempt) {
-+      if (attempt > 0) {
-+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-+      }
-+      auto probe = g->run_lazy({x2})[0];
-+      eval(probe);
-+      if (probe.buffer().ptr() == out1_buf_ptr || attempt == 39) {
-+        out_held = std::move(probe);
-+        reused = (out_held.buffer().ptr() == out1_buf_ptr);
-+        break;
-+      }
++  bool reused = false;
++  for (int attempt = 0; attempt < 40; ++attempt) {
++    if (attempt > 0) {
++      std::this_thread::sleep_for(std::chrono::milliseconds(5));
 +    }
-+    CHECK(reused);
-+  } else {
-+    out_held = g->run_lazy({x2})[0];
-+    eval(out_held);
++    auto probe = g->run_lazy({x2})[0];
++    eval(probe);
++    if (probe.buffer().ptr() == out1_buf_ptr || attempt == 39) {
++      out_held = std::move(probe);
++      reused = (out_held.buffer().ptr() == out1_buf_ptr);
++      break;
++    }
 +  }
++  CHECK(reused);
 +  CHECK(bitwise_equal(out_held, expected2));
 +
 +  // Round 3: while out_held is STILL alive, out_pool_ slot use_count() >= 2,
@@ -4679,213 +3074,4 @@ index 000000000..132dc3f4a
 +  CHECK_NE(out3.buffer().ptr(), out_held.buffer().ptr());
 +  CHECK(bitwise_equal(out_held, expected2));
 +  CHECK(bitwise_equal(out3, expected3));
-+}
-+
-+TEST_CASE("test precompiled graph run_lazy with early_kick split") {
-+  if (!metal::is_available()) {
-+    return;
-+  }
-+  auto s = default_stream(Device::gpu);
-+
-+  auto w1 = random::normal({64, 128}, float32, 0.0f, 0.25f, random::key(1501));
-+  auto w2 = random::normal({128, 64}, float32, 0.0f, 0.25f, random::key(1502));
-+  auto b1 = random::normal({128}, float32, 0.0f, 0.1f, random::key(1503));
-+  auto norm_w = ones({64}, float32);
-+  eval(w1, w2, b1, norm_w);
-+
-+  auto fn = [&](const std::vector<array>& ins) -> std::vector<array> {
-+    auto x = ins[0];
-+    auto h = add(matmul(x, w1, s), b1, s);
-+    auto act = multiply(h, sigmoid(h, s), s);
-+    auto y = add(matmul(act, w2, s), x, s);
-+    return {fast::rms_norm(y, norm_w, 1e-5f, s)};
-+  };
-+
-+  auto x0 = random::normal({4, 64}, float32, 0.0f, 1.0f, random::key(1510));
-+  eval(x0);
-+
-+  PrecompiledGraphOptions kick_opts;
-+  kick_opts.early_kick_ops = 2;
-+  auto g = precompile_graph(fn, {x0}, s, kick_opts);
-+  CHECK_GT(g->num_ops(), 2);
-+
-+  for (int r = 0; r < 3; ++r) {
-+    auto xr =
-+        random::normal({4, 64}, float32, 0.0f, 1.0f, random::key(1520 + r));
-+    auto delta =
-+        random::normal({4, 64}, float32, 0.0f, 0.2f, random::key(1530 + r));
-+    eval(xr, delta);
-+
-+    auto ref_in = add(xr, delta, s);
-+    auto ref_out = add(fn({ref_in})[0], delta, s);
-+    eval(ref_out);
-+
-+    // Combine an eager pre-op, run_lazy with early_kick split, and eager post-op
-+    // in a single lazy eval() to verify mid-eval CB commit + completion handlers.
-+    auto lazy_in = add(xr, delta, s);
-+    auto lazy_mid = g->run_lazy({lazy_in})[0];
-+    auto lazy_out = add(lazy_mid, delta, s);
-+    eval(lazy_out);
-+
-+    CHECK(bitwise_equal(lazy_out, ref_out));
-+  }
-+}
-+
-+TEST_CASE("test precompiled graph bfs wavefront barrier scheduling") {
-+  if (!metal::is_available()) {
-+    return;
-+  }
-+  auto s = default_stream(Device::gpu);
-+
-+  struct ScopedEnvVar {
-+    std::string name;
-+    bool had_old{false};
-+    std::string old_val;
-+
-+    ScopedEnvVar(const char* var_name, const char* new_val) : name(var_name) {
-+      if (const char* cur = std::getenv(var_name); cur != nullptr) {
-+        had_old = true;
-+        old_val = cur;
-+      }
-+      if (new_val != nullptr) {
-+        setenv(var_name, new_val, 1);
-+      } else {
-+        unsetenv(var_name);
-+      }
-+    }
-+
-+    ~ScopedEnvVar() {
-+      if (had_old) {
-+        setenv(name.c_str(), old_val.c_str(), 1);
-+      } else {
-+        unsetenv(name.c_str());
-+      }
-+    }
-+  };
-+
-+  auto step_k = fast::metal_kernel(
-+      "pg_bfs_diamond_step",
-+      {"inp"},
-+      {"out"},
-+      R"(
-+        uint elem = thread_position_in_grid.x;
-+        uint n = inp_shape[0];
-+        if (elem < n) {
-+          out[elem] = out[elem] + inp[elem * inp_strides[0]] * 0.75f;
-+        }
-+      )");
-+
-+  auto run_step = [&](const array& inp, float init_val) -> array {
-+    return step_k(
-+        {inp},
-+        {inp.shape()},
-+        {float32},
-+        {static_cast<int>(inp.size()), 1, 1},
-+        {64, 1, 1},
-+        {},
-+        init_val,
-+        false,
-+        s)[0];
-+  };
-+
-+  // Part 1: 2-branch diamond graph:
-+  // Branch A: a1 -> a2 -> a3, Branch B: b1 -> b2 -> b3, merged by a3 + b3.
-+  // Each step dispatches fill_gpu(out) + step_k(inp, out) (WAW + in-place RMW).
-+  auto diamond_fn = [&](const std::vector<array>& ins) -> std::vector<array> {
-+    auto a1 = run_step(ins[0], 0.25f);
-+    auto a2 = run_step(a1, 0.50f);
-+    auto a3 = run_step(a2, 0.75f);
-+
-+    auto b1 = run_step(ins[1], -0.25f);
-+    auto b2 = run_step(b1, -0.50f);
-+    auto b3 = run_step(b2, -0.75f);
-+
-+    return {add(a3, b3, s)};
-+  };
-+
-+  auto x0 = random::normal({64}, float32, 0.0f, 1.0f, random::key(1601));
-+  auto y0 = random::normal({64}, float32, 0.0f, 1.0f, random::key(1602));
-+  eval(x0, y0);
-+
-+  std::shared_ptr<PrecompiledGraph> dfs_graph;
-+  {
-+    ScopedEnvVar env("MLX_PRECOMPILED_GRAPH_BFS_BARRIERS", "0");
-+    dfs_graph = precompile_graph(diamond_fn, {x0, y0}, s);
-+  }
-+
-+  std::shared_ptr<PrecompiledGraph> bfs_graph;
-+  {
-+    ScopedEnvVar env("MLX_PRECOMPILED_GRAPH_BFS_BARRIERS", "1");
-+    bfs_graph = precompile_graph(diamond_fn, {x0, y0}, s);
-+  }
-+
-+  CHECK_EQ(bfs_graph->num_ops(), dfs_graph->num_ops());
-+  CHECK_GT(dfs_graph->num_barriers(), 0);
-+  CHECK_LT(bfs_graph->num_barriers(), dfs_graph->num_barriers());
-+
-+  for (int r = 0; r < 3; ++r) {
-+    auto xr =
-+        random::normal({64}, float32, 0.0f, 1.0f, random::key(1610 + r * 2));
-+    auto yr =
-+        random::normal({64}, float32, 0.0f, 1.0f, random::key(1611 + r * 2));
-+    eval(xr, yr);
-+
-+    auto expected = diamond_fn({xr, yr})[0];
-+    eval(expected);
-+
-+    auto dfs_out = dfs_graph->run({xr, yr}, /*async=*/false)[0];
-+    auto bfs_out = bfs_graph->run({xr, yr}, /*async=*/false)[0];
-+    auto bfs_lazy_out = bfs_graph->run_lazy({xr, yr})[0];
-+    eval(bfs_lazy_out);
-+
-+    CHECK(bitwise_equal(dfs_out, expected));
-+    CHECK(bitwise_equal(bfs_out, expected));
-+    CHECK(bitwise_equal(bfs_lazy_out, expected));
-+  }
-+
-+  // Part 2: WAW / WAR reuse chain + overlapping slice_update + ConcurrentContext
-+  // concatenate to verify buffer dependency edges are never violated.
-+  auto waw_fn = [&](const std::vector<array>& ins) -> std::vector<array> {
-+    auto x = ins[0];
-+    auto y = ins[1];
-+    auto upd1 = slice(y, {0}, {32}, s);
-+    auto upd2 = multiply(slice(x, {16}, {48}, s), array(2.0f, float32), s);
-+    auto upd3 = add(slice(x, {8}, {40}, s), array(0.5f, float32), s);
-+
-+    // Overlapping slice_update chain: each slice_update writes out twice (WAW),
-+    // and u2 overwrites [16..32) previously written by u1.
-+    auto u1 = slice_update(x, upd1, {0}, {32}, s);
-+    auto u2 = slice_update(u1, upd2, {16}, {48}, s);
-+
-+    // Parallel branch combining in-place RMW custom kernel and slice_update.
-+    auto b1 = run_step(y, 1.25f);
-+    auto b2 = slice_update(b1, upd3, {8}, {40}, s);
-+
-+    // Exercise ConcurrentContext disjoint-slice concatenate + downstream read.
-+    auto cat = concatenate({u2, b2}, 0, s);
-+    auto scaled = multiply(cat, array(0.5f, float32), s);
-+    auto final_out = add(scaled, concatenate({b2, u2}, 0, s), s);
-+    return {final_out};
-+  };
-+
-+  std::shared_ptr<PrecompiledGraph> waw_bfs_graph;
-+  {
-+    ScopedEnvVar env("MLX_PRECOMPILED_GRAPH_BFS_BARRIERS", "1");
-+    waw_bfs_graph = precompile_graph(waw_fn, {x0, y0}, s);
-+  }
-+  CHECK_GT(waw_bfs_graph->num_ops(), 0);
-+
-+  for (int r = 0; r < 3; ++r) {
-+    auto xr =
-+        random::normal({64}, float32, 0.0f, 1.0f, random::key(1630 + r * 2));
-+    auto yr =
-+        random::normal({64}, float32, 0.0f, 1.0f, random::key(1631 + r * 2));
-+    eval(xr, yr);
-+
-+    auto expected = waw_fn({xr, yr})[0];
-+    eval(expected);
-+
-+    auto actual = waw_bfs_graph->run({xr, yr}, /*async=*/false)[0];
-+    CHECK(bitwise_equal(actual, expected));
-+  }
 +}
