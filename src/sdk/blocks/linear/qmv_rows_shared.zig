@@ -24,7 +24,7 @@ const ROWS_PER_SLICE: c_int = 4;
 pub var msv_qmv_shr_kernel: ?mlx.mlx_fast_metal_kernel = null;
 const MsvQmvShrCfgKey = struct { nrows: c_int, n: c_int, k: c_int, bits: u32, gs: u32, dtype: mlx.mlx_dtype };
 pub var msv_qmv_shr_cfgs = KernelCfgCache(MsvQmvShrCfgKey, 1, 16){};
-var msv_qmv_shr_logged = false;
+var msv_qmv_shr_logged: [9]bool = @splat(false);
 
 fn getMsvQmvShrKernel() !mlx.mlx_fast_metal_kernel {
     if (msv_qmv_shr_kernel) |k| return k;
@@ -147,8 +147,8 @@ pub fn msvQmvShared(
     defer _ = mlx.mlx_vector_array_free(outputs_vec);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs_vec, kernel, inputs_vec, config, s));
     if (mlx.mlx_vector_array_size(outputs_vec) != 1) return error.MetalKernelBadOutputCount;
-    if (!msv_qmv_shr_logged) {
-        msv_qmv_shr_logged = true;
+    if (bits < msv_qmv_shr_logged.len and !msv_qmv_shr_logged[bits]) {
+        msv_qmv_shr_logged[bits] = true;
         log.info("[qmv_shr] shared-weight rows engaged: rows={d} K={d} N={d} bits={d} gs={d}\n", .{ nrows, K, Nout, bits, group_size });
     }
     var y2 = mlx.mlx_array_new();
