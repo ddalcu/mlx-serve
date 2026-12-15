@@ -1205,17 +1205,16 @@ pub fn shutdown() void {
     // The stopped workers post no more receives: a later message (the model's unload) would wait forever.
     p.ready = false;
     // Every worker gets its stop, even past one it did not reach.
-    var stopped: u32 = 0;
-    for (1..p.link.size) |k| {
-        sendMsg(&p.link, .{ OP_STOP, 0, 0, 0, 0, 0, 0, 0 }, @intCast(k)) catch |err| {
-            var eb: [512]u8 = undefined;
-            log.warn("[dist] the stop did not reach worker rank {d} ({s}: {s})\n", .{ k, @errorName(err), mlx.takeError(&eb) orelse "" });
-            continue;
-        };
-        stopped += 1;
-    }
+    const stopped = sendEach(p.link.size, LinkStop{ .link = &p.link });
     if (stopped > 0) log.info("[dist] {d} of {d} workers released\n", .{ stopped, p.link.size - 1 });
 }
+
+const LinkStop = struct {
+    link: *const Link,
+    fn send(self: LinkStop, rank: u32) !void {
+        return sendMsg(self.link, .{ OP_STOP, 0, 0, 0, 0, 0, 0, 0 }, rank);
+    }
+};
 
 /// Rank 0, on the inference thread, when the group's model unloads here: every worker frees its
 /// part too and waits for the next plan, which the model's next load sends.
@@ -1230,21 +1229,25 @@ pub fn release() void {
     p.shard = null;
     p.spans = @splat(.{ .start = 0, .end = 0, .total = 0 });
     p.peer_pos = 0;
-    const released = releaseEach(p.link.size, LinkRelease{ .link = &p.link });
+    const released = sendEach(p.link.size, LinkRelease{ .link = &p.link });
     log.info("[dist] {s} unloaded: {d} of {d} workers released their part\n", .{ std.fs.path.basename(p.model), released, p.link.size - 1 });
 }
 
-/// Tells every worker to release its part, past any it cannot reach; returns how many it reached.
-fn releaseEach(size: u32, sender: anytype) u32 {
-    var released: u32 = 0;
+/// Sends `sender`'s message to every worker, past any it cannot reach; returns how many it reached. A worker that left
+/// (`watchWorker`) is skipped: a send to it waits inside JACCL for a receive that never comes, which held rank 0's
+/// shutdown past SIGTERM.
+fn sendEach(size: u32, sender: anytype) u32 {
+    const lost = cluster().lost_rank.load(.acquire);
+    var reached: u32 = 0;
     for (1..size) |k| {
+        if (k == lost) continue;
         sender.send(@intCast(k)) catch |err| {
-            log.warn("[dist] the release did not reach worker rank {d} ({s})\n", .{ k, @errorName(err) });
+            log.warn("[dist] the message did not reach worker rank {d} ({s})\n", .{ k, @errorName(err) });
             continue;
         };
-        released += 1;
+        reached += 1;
     }
-    return released;
+    return reached;
 }
 
 const LinkRelease = struct {
@@ -3864,8 +3867,22 @@ test "dist N-rank: an unload tells every worker to release, past one it cannot r
         }
     };
     var tried: [max_ranks]bool = @splat(false);
-    try std.testing.expectEqual(@as(u32, 2), releaseEach(4, Sender{ .tried = &tried }));
+    try std.testing.expectEqual(@as(u32, 2), sendEach(4, Sender{ .tried = &tried }));
     try std.testing.expect(!tried[0] and tried[1] and tried[2] and tried[3]);
+}
+
+test "dist: a worker that left is sent neither the stop nor the release, so rank 0's SIGTERM is not held by it" {
+    const Sender = struct {
+        tried: *[max_ranks]bool,
+        fn send(self: @This(), rank: u32) !void {
+            self.tried[rank] = true;
+        }
+    };
+    cluster().lost_rank.store(2, .release);
+    defer cluster().lost_rank.store(0, .release);
+    var tried: [max_ranks]bool = @splat(false);
+    try std.testing.expectEqual(@as(u32, 2), sendEach(4, Sender{ .tried = &tried }));
+    try std.testing.expect(tried[1] and !tried[2] and tried[3]);
 }
 
 test "dist N-rank: a plan kept past a failed load refuses a load that wants other DSpark stages" {
