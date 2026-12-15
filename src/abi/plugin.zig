@@ -761,7 +761,8 @@ pub const Forward = extern struct {
     media: Array = .{},
     media_offset: u32 = 0,
     /// A prompt chunk's M-RoPE angles, cos and sin stacked `[2, 1, 1, rows, rope_dims]` (built from `Parsed.mrope`);
-    /// null = 1-D positions, which then carry the slot's M-RoPE delta.
+    /// null = 1-D positions, which then carry the slot's M-RoPE delta. For a Qwen4 trunk's single prefill at
+    /// offset zero, pass the whole prompt's contiguous, host-readable int32 positions `[3, rows]` in `[0, rows)`.
     mrope: Array = .{},
     /// How the forward reads and writes `caches`; null = a forward that keeps no state (an encoder).
     cache_ops: ?*const CacheOps = null,

@@ -82,8 +82,9 @@ pub const bases = struct {
         pub const sliding = @import("sdk/bases/blocks/sliding.zig");
     };
 };
-/// The prompt pass's memory bill a model plugin reports in `Bill.prefill_bytes`.
+/// Media load estimates and the prompt pass's memory bill a model plugin reports in `Bill.prefill_bytes`.
 pub const bill = struct {
+    pub const media = @import("sdk/media/bill.zig");
     pub const prefill = @import("sdk/bill/prefill.zig");
 };
 /// A model plugin's side of an outside quant plugin's pack: its stored projections, resident experts and the bank's fit.
@@ -117,6 +118,7 @@ pub const quant = struct {
     };
 };
 pub const weights = struct {
+    pub const pack_index = @import("sdk/weights/pack_index.zig");
     pub const resident = @import("sdk/weights/resident.zig");
     pub const load = @import("sdk/weights/load.zig");
     pub const lora = @import("sdk/weights/lora.zig");
@@ -129,6 +131,10 @@ pub const config = struct {
     pub const rope_scaling = @import("sdk/config/rope_scaling.zig");
     pub const sliding_ring = @import("sdk/config/sliding_ring.zig");
 };
+pub const decision = struct {
+    pub const json = @import("sdk/decision/json.zig");
+    pub const trunk = @import("sdk/decision/trunk.zig");
+};
 pub const tokenizer = @import("sdk/tokenizer/tokenizer.zig");
 pub const spec = struct {
     pub const mtp_acceptance = @import("sdk/spec/mtp_acceptance.zig");
@@ -136,6 +142,7 @@ pub const spec = struct {
     pub const rounds = @import("sdk/spec/rounds.zig");
 };
 pub const vision = struct {
+    pub const mrope = @import("sdk/vision/mrope.zig");
     pub const qwen_vision = @import("sdk/vision/qwen_vision.zig");
 };
 /// The kernel contract (`sdk/testing/kernel_contract/REGISTERING.md`): a plugin registers its own kernels' specs and runs

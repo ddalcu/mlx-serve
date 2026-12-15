@@ -349,19 +349,21 @@ fn batchOps(d: device.Device, positions: []const u32) i32 {
 pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
     if (!abi.declaresMode(m.caps, f.mode)) return Verdict.refuse(.unsupported, "qwen4_exp: forward mode not declared");
-    // Pooled QSA keys rope at block starts off the slot's whole M-RoPE table, which only the engine's context carries.
-    if (f.mrope.ctx != null and engineCtx().* == null) return Verdict.refuse(.unsupported, "qwen4_exp: M-RoPE needs the slot's position table");
     if (f.rows == 0) return Verdict.refuse(.failed, "qwen4_exp: a forward of no rows");
     const slots = @max(f.positions.len, 1);
     if (f.mode != .batched_rows and slots != 1) return Verdict.refuse(.unsupported, "qwen4_exp: one slot's rows at a time outside batched rows");
     if (f.ids.ctx == null) for (f.tokens.slice()) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "qwen4_exp: token id past the vocabulary");
+    const axes = if (f.mrope.ctx != null and engineCtx().* == null)
+        promptAxes(f) orelse return Verdict.refuse(.unsupported, "qwen4_exp: M-RoPE needs the slot's position table")
+    else
+        null;
     // The armed vector steers only a `+glp` request's forward; the engine's direct trunk calls carry plain rows.
     m.trunk.glp_on = f.steered();
     defer m.trunk.glp_on = false;
     const batched_decode = device.naxAvailable() and f.mode == .batched_rows and f.rows == 1 and slots >= 2;
     m.split.target_ops = if (batched_decode) batchOps(device.device(), f.positions.slice()) else 0;
     m.split.follow(batched_decode);
-    const r = if (f.mode == .batched_rows) runBatched(m, f, out) else runOne(m, f, out);
+    const r = if (f.mode == .batched_rows) runBatched(m, f, out) else runOne(m, f, out, axes);
     r catch |e| {
         // The verdict text is static; the cause is only named here.
         log.err("[qwen4_exp] {s} forward failed: {s} (slots={d} rows={d}, mlx latch: {s})\n", .{ @tagName(f.mode), @errorName(e), slots, f.rows, mlx.peekErrorName() orelse "none" });
@@ -391,7 +393,20 @@ fn shapeLogits(m: *Model, logits: Array, all: bool) !Array {
     return out;
 }
 
-fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
+// Pooled QSA keys need positions at block starts, which a chunk's precomputed angles cannot supply.
+fn promptAxes(f: *const abi.Forward) ?[]const i32 {
+    if (f.mode != .prefill or (f.positions.len != 0 and f.positions.slice()[0] != 0)) return null;
+    const a = Array{ .ctx = f.mrope.ctx };
+    const shape = mlx.getShape(a);
+    if (mlx.mlx_array_dtype(a) != .int32 or shape.len != 2 or shape[0] != 3 or shape[1] != f.rows) return null;
+    const strides = mlx.arrayStridesIfAvailable(a) orelse return null;
+    if (strides[0] != f.rows or strides[1] != 1) return null;
+    const pos = (mlx.mlx_array_data_int32(a) orelse return null)[0 .. 3 * @as(usize, f.rows)];
+    for (pos) |v| if (v < 0 or v >= f.rows) return null;
+    return pos;
+}
+
+fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut, axes: ?[]const i32) !void {
     const sc = try slotCaches(m, f, 0);
     const ids = try tokenArray(f, 1);
     defer _ = mlx.mlx_array_free(ids);
@@ -432,6 +447,11 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
         .ple_defer = f.defer_host,
         .ple_pending = r.pending,
     };
+    if (axes) |pos| {
+        ctx.mrope_pos = pos;
+        ctx.mrope_total = f.rows;
+        ctx.mrope_delta = std.mem.max(i32, pos) + 1 - @as(i32, @intCast(f.rows));
+    }
     r.pending = null;
     defer {
         r.pending = ctx.ple_pending;

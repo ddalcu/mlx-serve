@@ -879,3 +879,36 @@ test "qwen4_exp tensor split: rank 0's experts plus every other rank's, summed o
       }
     }
 }
+
+test "qwen4_exp outside trunk: a whole prompt's axis positions match the engine's M-RoPE table" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const t = try Twin.open(try fixture.filesWith(arena.allocator(), 53, .bf16, .{ .vision = true }));
+    defer t.close();
+    const ids = [_]u32{ 3, 5, 8, 2, 4, 6, 12, 14, 3, 1, 7, 9 };
+    const axes = [_]i32{ 0, 1, 2, 2, 2, 2, 4, 5, 6, 7, 8, 9 } ++
+        [_]i32{ 0, 1, 2, 2, 3, 3, 4, 5, 6, 7, 8, 9 } ++
+        [_]i32{ 0, 1, 2, 3, 2, 3, 4, 5, 6, 7, 8, 9 };
+    const pos = mlx.mlx_array_new_data(&axes, &.{ 3, ids.len }, 2, .int32);
+    defer _ = mlx.mlx_array_free(pos);
+    var f: abi.Forward = .{ .mode = .prefill, .rows = ids.len, .tokens = .of(&ids), .logits = .none, .want_hidden = true, .mrope = .{ .ctx = pos.ctx } };
+    var out: abi.ForwardOut = .{};
+    defer q4.table.release_slot.?(t.m, 0);
+    f.rows -= 1;
+    try testing.expect(!q4.table.forward(t.m, &f, &out).isOk());
+    f.rows += 1;
+    try testing.expect(q4.table.forward(t.m, &f, &out).isOk());
+    const got = Array{ .ctx = out.hidden.ctx };
+    defer _ = mlx.mlx_array_free(got);
+    q4.table.release_slot.?(t.m, 0);
+    var off: usize = 0;
+    var ctx: ForwardCtx = .{ .cache = undefined, .ssm_entries = null, .moe_seq_offset = &off, .capture_hidden = null, .vision_embeddings = null, .mrope_pos = &axes, .mrope_total = ids.len, .mrope_delta = -2 };
+    q4.engineCtx().* = &ctx;
+    defer q4.engineCtx().* = null;
+    f.mrope = .{};
+    out = .{};
+    try testing.expect(q4.table.forward(t.m, &f, &out).isOk());
+    defer _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+    try ops.expectBitEqual(got, .{ .ctx = out.hidden.ctx });
+}
