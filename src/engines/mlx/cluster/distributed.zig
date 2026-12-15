@@ -558,7 +558,7 @@ fn parseCoordinator(text: []const u8) !Coordinator {
 // ── Wire protocol: fixed int32[8] control messages, then any payload tensor ──
 
 pub const MAGIC = wire.MAGIC;
-const VERSION: i32 = 8;
+const VERSION: i32 = 9;
 pub const Msg = wire.Msg;
 const OP_FORWARD: i32 = 1;
 pub const OP_STOP = wire.OP_STOP;
@@ -656,6 +656,12 @@ fn recvMsg(link: *const Link, src: u32) !Msg {
 
 fn mib(b: u64) i32 {
     return @intCast(@min(b >> 20, std.math.maxInt(i32)));
+}
+
+/// `OP_FORWARD`'s header: the hidden rows' shape, the position they start at, their dtype, and whether the last rank
+/// sends the result back to rank 0 (field 7: 1 = it does not).
+fn forwardHeader(sh: []const c_int, offset: usize, dtype: mlx.mlx_dtype, returns: bool) Msg {
+    return .{ OP_FORWARD, sh[0], sh[1], @intCast(offset & 0x7fffffff), @intCast(offset >> 31), sh[2], @backingInt(dtype), @intFromBool(!returns) };
 }
 
 /// What a worker reports on joining: its memory, then its host name (`name_len` bytes).
@@ -915,6 +921,18 @@ pub const Peer = struct {
     /// final output stream. Every worker's TCP bell rings before its RDMA hop; rank 1's header + tensor
     /// are chained async ahead of rank 0's receive from the last rank (`prevRank`).
     pub fn hop(self: *Peer, h: mlx.mlx_array, offset: usize) !mlx.mlx_array {
+        try self.feed(h, offset, true);
+        return self.recvLike(h);
+    }
+
+    /// The same hop with no return: the last rank sends nothing back and rank 0 waits for nothing. A prompt chunk that
+    /// only fills the caches (the result of `hop` would be dropped) leaves rank 0 free to run the next chunk's layers
+    /// while the workers run this one's.
+    pub fn feedOnly(self: *Peer, h: mlx.mlx_array, offset: usize) !void {
+        try self.feed(h, offset, false);
+    }
+
+    fn feed(self: *Peer, h: mlx.mlx_array, offset: usize, returns: bool) !void {
         if (!self.ready) try self.awaitReady();
         const sh = mlx.getShape(h);
         log.debug("[dist] hop at {d}: {d}x{d} rows (worker holds {d})\n", .{ offset, sh[0], sh[1], self.peer_pos });
@@ -922,13 +940,12 @@ pub const Peer = struct {
             log.err("[dist] forward at {d} but the worker holds {d} tokens: its caches cannot follow this reuse\n", .{ offset, self.peer_pos });
             return error.DistPeerDiverged;
         }
-        const hdr: Msg = .{ OP_FORWARD, sh[0], sh[1], @intCast(offset & 0x7fffffff), @intCast(offset >> 31), sh[2], @backingInt(mlx.mlx_array_dtype(h)), 0 };
+        const hdr = forwardHeader(sh, offset, mlx.mlx_array_dtype(h), returns);
         // Wake ranks 2..size-1 first so each posts its RDMA recv from `rank - 1` before rank 1's hop arrives.
         for (2..self.link.size) |k| try sendMsg(&self.link, hdr, @intCast(k));
         try self.sendOrdered(self.link.nextRank(), hdr, &.{h});
         self.peer_pos = offset + @as(usize, @intCast(sh[1]));
         self.exchanges += 1;
-        return self.recvLike(h);
     }
 
     /// Receives a tensor shaped like `x` from the previous rank in the ring (`1` in a pair, `size - 1` on rank 0).
@@ -2532,7 +2549,7 @@ fn servePluginPipeline(io: std.Io, allocator: std.mem.Allocator, link: *const Li
             OP_STOP => break,
             OP_RELEASE => return true,
             OP_FORWARD => {
-                if (m[1] != 1 or m[2] <= 0 or m[3] < 0 or m[4] < 0 or m[5] <= 0) return error.DistBadMessage;
+                if (m[1] != 1 or m[2] <= 0 or m[3] < 0 or m[4] < 0 or m[5] <= 0 or m[7] < 0 or m[7] > 1) return error.DistBadMessage;
                 const offset: usize = @as(usize, @intCast(m[3])) | (@as(usize, @intCast(m[4])) << 31);
                 const pos_u32 = std.math.cast(u32, offset) orelse return error.DistBadMessage;
                 const dtype = std.enums.fromInt(mlx.mlx_dtype, m[6]) orelse return error.DistBadMessage;
@@ -2598,9 +2615,12 @@ fn servePluginPipeline(io: std.Io, allocator: std.mem.Allocator, link: *const Li
                     try mlx.check(mlx.mlx_astype(&cast, raw, dtype, s));
                     wire_out = cast;
                 }
-                const sent = try link.send(wire_out, link.nextRank());
-                defer _ = mlx.mlx_array_free(sent);
-                try evalOne(sent);
+                // A cache-only chunk's result is not wanted back: the last rank ends the chunk here.
+                if (m[7] == 0 or link.nextRank() != 0) {
+                    const sent = try link.send(wire_out, link.nextRank());
+                    defer _ = mlx.mlx_array_free(sent);
+                    try evalOne(sent);
+                } else try evalOne(raw);
                 off += rows;
                 forwards += 1;
                 if (m[1] * m[2] > 1 or forwards % 256 == 0) log.info("[dist] worker rank {d}: forward {d}: {d}x{d} rows, now at {d} tokens\n", .{ link.rank, forwards, m[1], m[2], off });
@@ -3883,6 +3903,15 @@ test "dist: a worker that left is sent neither the stop nor the release, so rank
     var tried: [max_ranks]bool = @splat(false);
     try std.testing.expectEqual(@as(u32, 2), sendEach(4, Sender{ .tried = &tried }));
     try std.testing.expect(tried[1] and !tried[2] and tried[3]);
+}
+
+test "dist: a cache-only forward header tells the last rank to keep its result" {
+    const sh = [_]c_int{ 1, 2048, 2560 };
+    const back = forwardHeader(&sh, 4096, .bfloat16, true);
+    const only = forwardHeader(&sh, 4096, .bfloat16, false);
+    try std.testing.expectEqual(@as(i32, 0), back[7]);
+    try std.testing.expectEqual(@as(i32, 1), only[7]);
+    try std.testing.expectEqualSlices(i32, back[0..7], only[0..7]);
 }
 
 test "dist N-rank: a plan kept past a failed load refuses a load that wants other DSpark stages" {
