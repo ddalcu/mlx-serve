@@ -17,16 +17,22 @@ const qmvBatchLimit = @import("qmatmul.zig").qmvBatchLimit;
 
 pub const MSV_QMV_SHR_SOURCE = kernelSource("kernels/linear/qmv_rows_shared.metal");
 
-/// Rows folded per slice. Measured on M1 Ultra (metal-xray pick, K=2048
-/// N=6144): the `x_thread[R][vpt]` + `result[R][4]` register arrays halve
-/// threadgroup occupancy by R=4 and spill at R=6+, so only R=2 beats the
-/// per-row path (0.90x at R=2, 1.01x at R=3, 1.13x at R=4, 4.2x at R=6).
-/// Rows 1-3 keep a single slice (R=3 is break-even and saves a dispatch);
-/// rows 4+ fold in R=2 slices. On Ultra the mma gate keeps this kernel at
-/// rows <=3 anyway; the slices matter for mma-uncovered shapes (small n,
-/// n%16!=0, nk<2M) where up to 16 rows arrive.
-fn sliceRows(nrows: c_int) c_int {
-    return if (nrows >= 4) 2 else nrows;
+/// Rows folded per slice. The `x_thread[R][vpt]` + `result[R][4]` register
+/// arrays set the occupancy cliff: pipeline occupancy on M1 Ultra tracks the
+/// R*vpt register footprint, collapsing past ~32 values/thread.
+///   vpt=16 (bits 3-5): R2 640 / R3 512 / R4 384 / R6 spilled -> cap 2.
+///     Timed (metal-xray pick, K=2048 N=6144): only R2 beats the per-row
+///     path (0.90x at R2, 1.01x at R3, 1.13x at R4, 4.2x at R6).
+///   vpt=8 (bits 6,8):  R2 832 / R4 576 / R5 448 / R6 384 -> cap 4; the
+///     R*vpt=32 footprint keeps R4 slices near the vpt=16 R2 sweet spot.
+///   vpt=32 (bits 2): cap 1, one row per slice.
+/// Rows 1-3 keep a single slice regardless (R3 is break-even and saves a
+/// dispatch). On Ultra the mma gate keeps this kernel at rows <=3 anyway;
+/// the slices matter for mma-uncovered shapes (small n, n%16!=0, nk<2M)
+/// where up to 16 rows arrive.
+fn sliceRows(nrows: c_int, vpt: c_int) c_int {
+    const cap: c_int = @max(1, @divTrunc(32, vpt));
+    return if (nrows >= 4) @min(nrows, cap) else nrows;
 }
 
 pub var msv_qmv_shr_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -125,7 +131,7 @@ pub fn msvQmvShared(
         try mlx.check(mlx.mlx_reshape(&x2, x, &[_]c_int{ nrows, K }, 2, s));
     }
 
-    const r = sliceRows(nrows);
+    const r = sliceRows(nrows, vpt);
     const slices = @divTrunc(nrows + r - 1, r);
     const key = MsvQmvShrCfgKey{ .nrows = nrows, .n = Nout, .k = K, .bits = bits, .gs = group_size, .dtype = xd };
     const config = blk: {
