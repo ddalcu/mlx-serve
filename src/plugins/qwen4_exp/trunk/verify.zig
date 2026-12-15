@@ -457,7 +457,7 @@ pub fn forwardRowAxisVerify(
         }
         for (ctxs) |ctx| {
             ctx.capture_ssm_seq = true;
-            ctx.ple_defer = true;
+            ctx.ple_defer = !self.hasStreamedExperts();
         }
         touched = token_rows.len;
         {
@@ -482,7 +482,7 @@ pub fn forwardRowAxisVerify(
             // Per-position SSM capture lets a partial accept roll back without a re-forward; the deferred PLE leaf
             // keeps the host gather out of the graph build.
             ctx.capture_ssm_seq = ctx.ssm_entries != null;
-            ctx.ple_defer = true;
+            ctx.ple_defer = !self.hasStreamedExperts();
             const logits = self.forwardWithCaptureAll(ctx, row, &last, &all) catch |e| {
                 ctx.ple_defer = false;
                 ctx.capture_ssm_seq = false;
@@ -496,6 +496,11 @@ pub fn forwardRowAxisVerify(
             out_last[i] = last;
             out_all[i] = all;
             built = i + 1;
+            // Independent per-slot forwards share no graph edge across slots: materialize and settle streamed expert
+            // slots before slot `i + 1` calls `fetch()` and overwrites still-unevaluated slot buffers.
+            if (self.hasStreamedExperts()) {
+                try self.evalAndSettleStreamed(&.{ out_logits[i], out_last[i], out_all[i] });
+            }
             const row_build_ns = lap.read();
             self.verify_laps.build_ns += row_build_ns;
             lap.reset();
@@ -509,6 +514,12 @@ pub fn forwardRowAxisVerify(
         const ple_ns = lap.read();
         self.verify_laps.ple_ns = ple_ns;
         if (row_ns) |ns| ns[0] += ple_ns;
+    }
+    if (self.hasStreamedExperts()) {
+        try self.evalAndSettleStreamedGroups(
+            &.{ out_logits[0..token_rows.len], out_last[0..token_rows.len], out_all[0..token_rows.len] },
+            self.verify_joined_logits,
+        );
     }
     if (rollback_out) |out| {
         @memcpy(out[0..n_rollback], rollback[0..n_rollback]);
