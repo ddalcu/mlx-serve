@@ -551,6 +551,14 @@ pub fn ssdFirstEnabled() bool {
     return ssd_first_override orelse true;
 }
 
+/// Test override for `arcEnabled()`. Null = read the environment.
+pub var arc_override: ?bool = null;
+
+/// ARC picks RAM capacity victims; off, the victim is the LRU entry.
+pub fn arcEnabled() bool {
+    return arc_override orelse env.notOff(.MLX_SERVE_PREFIX_CACHE_ARC);
+}
+
 /// Test/bench override for `restoreMoveEnabled()`. Null = read the environment.
 pub var restore_move_override: ?bool = null;
 
@@ -4799,7 +4807,7 @@ pub const HotPrefixCache = struct {
     }
 
     fn evictCapacityAt(self: *HotPrefixCache, idx: usize, reason: []const u8, cancellation: ?kv_disk_cache.DiskTier.ModuleCancellation) void {
-        if (!self.ssd_first and self.max_entries > 0) self.recordArcGhost(&self.entries.items[idx]);
+        if (!self.ssd_first and self.max_entries > 0 and arcEnabled()) self.recordArcGhost(&self.entries.items[idx]);
         self.evictAtWithCancellation(idx, reason, cancellation);
     }
 
@@ -5149,7 +5157,7 @@ pub const HotPrefixCache = struct {
             }
         }
         if (best != null) return best;
-        const use_arc = allow_arc and !self.ssd_first;
+        const use_arc = allow_arc and !self.ssd_first and arcEnabled();
         var recent: u64 = 0;
         var arc_best = [_]?usize{ null, null };
         for (self.entries.items, 0..) |*e, i| {
@@ -13839,6 +13847,51 @@ test "prefix_cache ARC adapts to recent and frequent entries that return after e
     }
     try testing.expect(cache.findModuleMatch(binding, &ids[0], false, &.{}, null, dense) != null);
     try testing.expect(cache.findModuleMatch(binding, &ids[3], false, &.{}, null, dense) == null);
+}
+
+const ArcColdBurst = struct { new: [4]bool, old: [2]bool };
+
+/// Six slots: four entries reused once, then four new ones; which of the new ones stay findable, and old 0 and 1.
+fn testArcColdBurst(arc: ?bool) !ArcColdBurst {
+    const saved = arc_override;
+    arc_override = arc;
+    defer arc_override = saved;
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const dense = kv_quant.KVQuantConfig.dense;
+    var cache = HotPrefixCache.init(testing.allocator, 6);
+    defer cache.deinit();
+    var ids: [8][3]u32 = undefined;
+    var snaps: [8]ModuleFake.Snap = undefined;
+    for (&ids, &snaps, 0..) |*tokens, *snap, i| {
+        const base: u32 = @intCast(10 * i + 1);
+        tokens.* = .{ base, base + 1, 9 };
+        snap.* = ModuleDiskTest.snap(&fake, tokens[0..2]);
+    }
+    for (snaps[0..4]) |*snap| _ = try snap.put(&cache, binding, &.{});
+    for (ids[0..4]) |*tokens| {
+        const hit = cache.findModuleMatch(binding, tokens, false, &.{}, null, dense) orelse return error.TestExpectedHit;
+        try testing.expectEqual(@as(usize, 2), cache.restoreModule(binding, hit.entry_id, 0));
+    }
+    for (snaps[4..]) |*snap| _ = try snap.put(&cache, binding, &.{});
+    var out: ArcColdBurst = undefined;
+    for (&out.new, ids[4..]) |*found, *tokens| found.* = cache.findModuleMatch(binding, tokens, false, &.{}, null, dense) != null;
+    for (&out.old, ids[0..2]) |*found, *tokens| found.* = cache.findModuleMatch(binding, tokens, false, &.{}, null, dense) != null;
+    return out;
+}
+
+test "prefix_cache ARC off evicts the LRU entry, not a fresh one, under a burst of new prefixes" {
+    const arc = try testArcColdBurst(true);
+    try testing.expectEqual([4]bool{ false, false, true, true }, arc.new);
+    try testing.expectEqual([2]bool{ true, true }, arc.old);
+    const lru = try testArcColdBurst(false);
+    try testing.expectEqual([4]bool{ true, true, true, true }, lru.new);
+    try testing.expectEqual([2]bool{ false, false }, lru.old);
+    const restore = env.override(.MLX_SERVE_PREFIX_CACHE_ARC, "0");
+    defer restore.restore();
+    try testing.expectEqual(lru, try testArcColdBurst(null));
 }
 
 test "prefix_cache ARC protects a growing native prefix from its own capacity eviction" {
