@@ -27,7 +27,7 @@ var grouped_bf16_env_cached: ?bool = null;
 
 // MLX gates even the BF16 tensor-op tile on TF32.
 fn groupedBf16Device(cc: [2]u8, tf32: ?[]const u8) bool {
-    return cc[0] == 12 and cc[1] == 1 and device.tf32ValueOn(tf32 orelse "1");
+    return cc[0] == 12 and device.tf32ValueOn(tf32 orelse "1");
 }
 
 fn groupedBf16Stride(rows: c_int, ws: []const c_int) ?usize {
@@ -844,11 +844,11 @@ test "gatherExpertMm nvfp4 matches per-expert dequantized reference" {
     }
 }
 
-test "moe_cuda: gatherExpertMm requires sm_121 and TF32 for grouped bf16" {
+test "moe_cuda: gatherExpertMm requires Blackwell and TF32 for grouped bf16" {
     try testing.expect(groupedBf16Device(.{ 12, 1 }, null));
     try testing.expect(groupedBf16Device(.{ 12, 1 }, "1"));
     try testing.expect(!groupedBf16Device(.{ 12, 1 }, "0"));
-    try testing.expect(!groupedBf16Device(.{ 12, 0 }, "1"));
+    try testing.expect(groupedBf16Device(.{ 12, 0 }, "1"));
     try testing.expect(!groupedBf16Device(.{ 6, 1 }, null));
 }
 
@@ -889,7 +889,7 @@ test "moe_cuda: gatherExpertMm groups sorted bf16 rows with a singleton axis and
         // Only a packed bank has the expert stride assumed by CUDA's grouped GEMM.
         var expected = mlx.mlx_array_new();
         const cc = device.device().cuda_cc;
-        const grouped = i == 0 and cc[0] == 12 and cc[1] == 1 and device.tf32ValueOn(env.span(.MLX_ENABLE_TF32) orelse "1");
+        const grouped = i == 0 and groupedBf16Device(cc, env.span(.MLX_ENABLE_TF32));
         _ = try sc.res(mlx.mlx_gather_mm(&expected, x, w, .{}, rhs, grouped, s), &expected);
         const strided = try sc.slice(try sc.concat(&.{ x, x }, 1), 1, 0, 1);
         for ([_]mlx.mlx_array{ x, strided }) |input| {
