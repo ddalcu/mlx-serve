@@ -3,6 +3,7 @@
 //! head) runs `forwardQwen4With` and the batched GDN tick on each slot's caches.
 
 const std = @import("std");
+const KVQuantConfig = @import("../../sdk/blocks/attention/kv_quant.zig").KVQuantConfig;
 const abi = @import("../../abi/plugin.zig");
 const quant_abi = @import("../../abi/quant.zig");
 const sdk = @import("../../sdk/root.zig");
@@ -226,13 +227,11 @@ fn headMxfp8Setting(settings_json: []const u8) ?bool {
 
 fn kvBitsSetting(settings_json: []const u8) u64 {
     if (settings_json.len == 0) return 16;
-    const S = struct { kv_quant: ?[]const u8 = null };
+    const S = struct { kv_quant: ?std.json.Value = null };
     const parsed = std.json.parseFromSlice(S, gpa, settings_json, .{ .ignore_unknown_fields = true }) catch return 16;
     defer parsed.deinit();
-    const raw = parsed.value.kv_quant orelse return 16;
-    if (std.mem.eql(u8, raw, "4")) return 4;
-    if (std.mem.eql(u8, raw, "8")) return 8;
-    return 16;
+    const kv = KVQuantConfig.fromJsonValue(parsed.value.kv_quant orelse return 16) orelse return 16;
+    return if (kv.isQuant()) kv.bits else 16;
 }
 
 /// The trunk module keeps the loader's whole map (folds and n-gram shards included): the engine's own when the
