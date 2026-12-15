@@ -54,6 +54,26 @@ pub fn mtpBatchedExactGraph(
     return mtpBatchedAcceptGraph(probs_all, draft_arrs, q_probs, m, sampling, s);
 }
 
+fn concatDraftIds2d(draft_arrs: []const mlx.mlx_array, m: u32, s: mlx.mlx_stream) !mlx.mlx_array {
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    const one = [_]c_int{1};
+    for (draft_arrs[0..m]) |arr| {
+        var r1 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(r1);
+        try mlx.check(mlx.mlx_reshape(&r1, arr, &one, 1, s));
+        try mlx.check(mlx.mlx_vector_array_append_value(vec, r1));
+    }
+    var flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(flat);
+    try mlx.check(mlx.mlx_concatenate_axis(&flat, vec, 0, s));
+    var ids_2d = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(ids_2d);
+    const id2_shape = [_]c_int{ @intCast(m), 1 };
+    try mlx.check(mlx.mlx_reshape(&ids_2d, flat, &id2_shape, 2, s));
+    return ids_2d;
+}
+
 pub fn mtpBatchedAcceptGraph(
     probs_all: mlx.mlx_array,
     draft_arrs: []const mlx.mlx_array,
@@ -70,18 +90,8 @@ pub fn mtpBatchedAcceptGraph(
     const p2d = try verifyRows2d(probs_all, m, s);
     defer _ = mlx.mlx_array_free(p2d);
 
-    var ids_2d = mlx.mlx_array_new();
+    const ids_2d = try concatDraftIds2d(draft_arrs, m, s);
     defer _ = mlx.mlx_array_free(ids_2d);
-    {
-        const vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(vec);
-        for (draft_arrs[0..m]) |arr| _ = mlx.mlx_vector_array_append_value(vec, arr);
-        var flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(flat);
-        try mlx.check(mlx.mlx_concatenate_axis(&flat, vec, 0, s));
-        const id2_shape = [_]c_int{ mi, 1 };
-        try mlx.check(mlx.mlx_reshape(&ids_2d, flat, &id2_shape, 2, s));
-    }
 
     // Draft-position rows [m, V] and the bonus row [1, V] (slice views).
     var p_rows = mlx.mlx_array_new();
@@ -220,18 +230,8 @@ pub fn mtpBatchedLossyGraph(
     const p2d = try verifyRows2d(probs_all, m, s);
     defer _ = mlx.mlx_array_free(p2d);
 
-    var ids_2d = mlx.mlx_array_new();
+    const ids_2d = try concatDraftIds2d(draft_arrs, m, s);
     defer _ = mlx.mlx_array_free(ids_2d);
-    {
-        const vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(vec);
-        for (draft_arrs[0..m]) |arr| _ = mlx.mlx_vector_array_append_value(vec, arr);
-        var flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(flat);
-        try mlx.check(mlx.mlx_concatenate_axis(&flat, vec, 0, s));
-        const id2_shape = [_]c_int{ mi, 1 };
-        try mlx.check(mlx.mlx_reshape(&ids_2d, flat, &id2_shape, 2, s));
-    }
 
     var p_rows = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(p_rows);
@@ -757,5 +757,39 @@ test "batched corrections: NaN in proposal does not emit token 0 and falls back 
     try testing.expectEqual(@as(i32, 2), corr[0]);
     try testing.expectEqual(@as(i32, 3), corr[1]);
     try testing.expectEqual(@as(i32, 1), corr[2]);
+}
+
+test "batched graphs: mixed [1] and [1, 1] draft ids gather accept_p without rank mismatch" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const p_data = [_]f32{
+        0.1, 0.7, 0.2, 0.0,
+        0.05, 0.15, 0.8, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    };
+    const probs_all = mlx.mlx_array_new_data(&p_data, &[_]c_int{ 1, 3, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(probs_all);
+
+    const d0_val: i32 = 1;
+    const d1_val: i32 = 2;
+    const d0 = mlx.mlx_array_new_data(&d0_val, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(d0);
+    const d1 = mlx.mlx_array_new_data(&d1_val, &[_]c_int{ 1, 1 }, 2, .int32);
+    defer _ = mlx.mlx_array_free(d1);
+    const drafts = [_]mlx.mlx_array{ d0, d1 };
+
+    var g_typ = try mtpBatchedLossyGraph(.typical, probs_all, &drafts, null, 2, .{ .value = 0.2, .eps = 1.0 }, .{ .seed = 7 }, s);
+    defer g_typ.deinit();
+    try mlx.check(mlx.mlx_array_eval(g_typ.accept_p));
+    const tp = mlx.mlx_array_data_float32(g_typ.accept_p) orelse return error.InvalidDtype;
+    try testing.expectApproxEqAbs(@as(f32, 0.7), tp[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.8), tp[1], 1e-5);
+
+    var g_ex = try Generator.mtpBatchedAcceptGraph(probs_all, &drafts, null, 2, .{ .seed = 7 }, s);
+    defer g_ex.deinit();
+    try mlx.check(mlx.mlx_array_eval(g_ex.accept_p));
+    const ep = mlx.mlx_array_data_float32(g_ex.accept_p) orelse return error.InvalidDtype;
+    try testing.expectApproxEqAbs(@as(f32, 0.7), ep[0], 1e-5);
+    try testing.expectApproxEqAbs(@as(f32, 0.8), ep[1], 1e-5);
 }
 
