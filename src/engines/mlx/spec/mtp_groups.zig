@@ -33,6 +33,9 @@ const Slot = @import("../slot.zig").Slot;
 const specTickMode = @import("wiring.zig").specTickMode;
 const publishSpeculativeBlock = @import("wiring.zig").publishSpeculativeBlock;
 const loopGuardTick = @import("../loop_stop.zig").loopGuardTick;
+const ssmGroupMaxRows = @import("../ssm/group.zig").ssmGroupMaxRows;
+const prefillHeadroomNow = @import("../admission/prefill_chunk.zig").prefillHeadroomNow;
+const pool = @import("../../../mlx/pool.zig");
 const ssmGroupDeferSsmRollback = @import("../ssm/group.zig").ssmGroupDeferSsmRollback;
 const ssmGroupFlushVerifyRollback = @import("../ssm/group.zig").ssmGroupFlushVerifyRollback;
 
@@ -356,6 +359,14 @@ fn plannerOwn(xfm: *Transformer, gen: *Generator) void {
     gen.mtp_planner_owned = true;
 }
 
+/// Rows a speculative group may hold: its rotating recurrent state must fit beside the batch's KV, and
+/// rows past that decode as a plain batch. The warm pool a live group already parked counts as headroom,
+/// so a fitting group never shrinks its own allowance.
+fn groupMaxRows(xfm: *const Transformer) usize {
+    const headroom = prefillHeadroomNow(&xfm.config, 0) +| pool.warmPoolReserveBytes();
+    return ssmGroupMaxRows(xfm.config.ssmCheckpointBytes(), headroom);
+}
+
 pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
     if (!Planner.enabled() or active.len == 0 or active.len > Planner.MAX_ROWS) return false;
     const xfm = active[0].model.transformer orelse return false;
@@ -383,6 +394,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         rows[i] = .{ .history = &gen.mtp_planner_history, .cap = @intCast(cap), .latency_ms = latency_ms };
     }
     if (!has_mtp) return false;
+    if (active.len > 1 and active.len > groupMaxRows(xfm)) return false;
     if (active.len > 1) {
         var lenses: [Planner.MAX_ROWS]u32 = undefined;
         var caches_buf: [Planner.MAX_ROWS]*const KVCache = undefined;
@@ -556,7 +568,7 @@ pub fn mtpCrowdThresholdFor(slot: *const Slot) usize {
     if (slot.model.transformer) |t| {
         if (!t.hasRecurrentLayers()) return 2;
         if (mtpRoundsStaySolo(slot)) return 3;
-        if (t.qwen4Trunk()) |qt| if (qt.qwen4_mtp != null) return MAX_BATCH_GROUP + 1;
+        if (t.qwen4Trunk()) |qt| if (qt.qwen4_mtp != null) return @max(2, @min(MAX_BATCH_GROUP, groupMaxRows(t))) + 1;
     }
     return if (mtpRoundsStaySolo(slot)) 3 else mtpCrowdThreshold();
 }

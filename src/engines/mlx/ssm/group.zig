@@ -401,13 +401,25 @@ fn ssmGroupAdopt(
     ssmGroupRaisePoolCap(group);
 }
 
+/// Copies of a group's recurrent state alive at once: two rotating generations of `ssm_state` plus
+/// `spec_state_seq` (up to depth 3).
+const SSM_GROUP_GENERATIONS: u64 = 8;
+
+/// Most rows a speculative group may hold in `headroom`, each holding `row_ssm_bytes` of recurrent state.
+/// Half of the headroom is left for the batch's own KV and verify transients: a group past that thrashes a
+/// small-RAM Mac (36 GB at N=32 ran 20x slower than plain batched decode).
+pub fn ssmGroupMaxRows(row_ssm_bytes: u64, headroom: u64) usize {
+    if (row_ssm_bytes == 0) return std.math.maxInt(usize);
+    return @intCast(headroom / (row_ssm_bytes *| SSM_GROUP_GENERATIONS *| 2));
+}
+
 /// Pure sizing for a live batched recurrent group's MLX buffer pool: holds two rotating
 /// generations of `ssm_state` + `spec_state_seq` (up to depth 3) plus headroom, capped at RAM/4
 /// and remaining GPU working-set headroom (`ws - active`).
 pub fn ssmGroupPoolTargetBytes(ssm_bytes: u64, total_ram: u64, ws_headroom: ?u64) u64 {
     if (ssm_bytes == 0 or total_ram == 0) return 0;
     const GB: u64 = 1 << 30;
-    const needed = ssm_bytes *| 8 +| (2 * GB);
+    const needed = ssm_bytes *| SSM_GROUP_GENERATIONS +| (2 * GB);
     const cap = @min(needed, total_ram / 4);
     return if (ws_headroom) |room| @min(cap, room) else cap;
 }
@@ -2627,6 +2639,15 @@ pub fn ssmBindBatched(self: *Transformer, ctxs: []const *ForwardCtx, kinds: []co
         }
         try ssmSplitAll(self.s, bind.merged, ctxs, kinds);
     }
+}
+
+test "ssmGroupMaxRows: a 190 GB headroom holds 64 rows of 63 MB state, a 36 GB Mac's 10 GB holds 10" {
+    const GB: u64 = 1 << 30;
+    const row: u64 = 63 << 20;
+    try std.testing.expect(ssmGroupMaxRows(row, 190 * GB) >= 64);
+    try std.testing.expectEqual(@as(usize, 10), ssmGroupMaxRows(row, 10 * GB));
+    try std.testing.expectEqual(@as(usize, 0), ssmGroupMaxRows(row, 0));
+    try std.testing.expectEqual(std.math.maxInt(usize), ssmGroupMaxRows(0, 0));
 }
 
 test "ssmGroupPoolTargetBytes: sizes for rotating GDN verify buffers and caps at RAM/4 and headroom" {
