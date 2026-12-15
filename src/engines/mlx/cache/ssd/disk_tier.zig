@@ -1654,16 +1654,16 @@ pub const DiskTier = struct {
         else
             &.{ "k", "v", "ks", "kb", "vs", "vb" };
 
-        // Per-layer per-kind accumulation vectors. Layers absent from chunk 0
-        // stay uninitialized — the GatedDeltaNet layers of a hybrid arch have
-        // no KV (their state rides the SSM checkpoints), so only the
-        // full-attention layers appear in the chunks.
+        // Each chunk writes into one preallocated destination per layer (`slice_update` donates it in
+        // place), so a restore never holds every chunk next to a concatenated copy.
         const n_layers = cache.entries.len;
-        const vecs = try self.allocator.alloc(mlx.mlx_vector_array, n_layers * kinds.len);
-        for (vecs) |*v| v.* = mlx.mlx_vector_array_new();
+        const dst_bufs = try self.allocator.alloc(mlx.mlx_array, n_layers * kinds.len);
+        @memset(dst_bufs, .{ .ctx = null });
         defer {
-            for (vecs) |v| _ = mlx.mlx_vector_array_free(v);
-            self.allocator.free(vecs);
+            for (dst_bufs) |arr| {
+                if (arr.ctx != null) _ = mlx.mlx_array_free(arr);
+            }
+            self.allocator.free(dst_bufs);
         }
         const present = try self.allocator.alloc(bool, n_layers);
         defer self.allocator.free(present);
@@ -1672,6 +1672,7 @@ pub const DiskTier = struct {
         defer self.allocator.free(loaded);
         @memset(loaded, 0);
 
+        const su_strides = [_]c_int{ 1, 1, 1, 1 };
         var chunk_i: u32 = 0;
         while (chunk_i < n_chunks) : (chunk_i += 1) {
             const c0: u64 = @as(u64, chunk_i) * self.chunk_tokens;
@@ -1684,15 +1685,23 @@ pub const DiskTier = struct {
             var meta_map = mlx.mlx_map_string_to_string_new();
             defer _ = mlx.mlx_map_string_to_string_free(meta_map);
             try mlx.check(mlx.mlx_load_safetensors(&tensor_map, &meta_map, @ptrCast(path.ptr), load_s));
-            // A lazy load holds its file open until eval, so each chunk is evaluated before the
-            // next opens; one eval at the end needed a descriptor per chunk.
-            const chunk_arrays = mlx.mlx_vector_array_new();
-            defer _ = mlx.mlx_vector_array_free(chunk_arrays);
+            // A lazy load holds its file open until eval, so each chunk's destination
+            // updates evaluate before the next chunk opens (closing the fd and freeing
+            // the chunk's staging buffers before allocating the next chunk).
+            const eval_vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(eval_vec);
 
             for (0..n_layers) |li| {
                 const ring_layer = if (e.ring) |r| r.holds(li) else false;
                 const lo: u64 = if (ring_layer) ring_start -| c0 else 0;
                 if (lo >= need) continue;
+                const write_len: u64 = need - lo;
+                const write_off: u64 = loaded[li];
+                const total_rows: u64 = limit - (if (ring_layer) ring_start else 0);
+                // Leave the first grow's room up front so the slot's next append writes
+                // into this buffer in place instead of copying the restored cache.
+                const cap: c_int = @intCast(KVCache.nextCapacity(total_rows, total_rows + 1));
+                var layer_hit = false;
                 for (kinds, 0..) |kind, ki| {
                     const key = try std.fmt.allocPrint(self.allocator, "l{d}.{s}\x00", .{ li, kind });
                     defer self.allocator.free(key);
@@ -1702,46 +1711,65 @@ pub const DiskTier = struct {
                         if (ki == 0 and !ring_layer) break; // layer absent from this chunk
                         return error.DiskCacheCorruptChunk;
                     }
+                    errdefer _ = mlx.mlx_array_free(arr);
                     if (ki == 0) {
                         present[li] = true;
-                        loaded[li] += need - lo;
+                        layer_hit = true;
                     }
                     // Crash-tolerance: a chunk file may hold MORE positions
                     // than meta.json committed to (rewrite raced a crash).
                     // Slice down to the committed range; never trust the file.
                     const shape = mlx.getShape(arr);
-                    if (shape.len != 4) {
-                        _ = mlx.mlx_array_free(arr);
-                        return error.DiskCacheCorruptChunk;
-                    }
+                    if (shape.len != 4) return error.DiskCacheCorruptChunk;
                     const have: u64 = @intCast(shape[2]);
-                    if (have < need) {
-                        _ = mlx.mlx_array_free(arr);
-                        return error.DiskCacheCorruptChunk;
-                    }
+                    if (have < need) return error.DiskCacheCorruptChunk;
                     if (lo > 0 or have > need) {
                         var sliced = mlx.mlx_array_new();
                         const st = [_]c_int{ 0, 0, @intCast(lo), 0 };
                         const sp = [_]c_int{ shape[0], shape[1], @intCast(need), shape[3] };
-                        const sd = [_]c_int{ 1, 1, 1, 1 };
-                        const rc = mlx.mlx_slice(&sliced, arr, &st, 4, &sp, 4, &sd, 4, s);
+                        const rc = mlx.mlx_slice(&sliced, arr, &st, 4, &sp, 4, &su_strides, 4, s);
                         _ = mlx.mlx_array_free(arr);
+                        arr = .{ .ctx = null };
                         try mlx.check(rc);
                         arr = sliced;
                     }
-                    _ = mlx.mlx_vector_array_append_value(vecs[li * kinds.len + ki], arr);
-                    _ = mlx.mlx_vector_array_append_value(chunk_arrays, arr);
+                    const slot = &dst_bufs[li * kinds.len + ki];
+                    const arr_shape = mlx.getShape(arr);
+                    const dst_start = [_]c_int{ 0, 0, @intCast(write_off), 0 };
+                    const dst_stop = [_]c_int{ arr_shape[0], arr_shape[1], @intCast(write_off + write_len), arr_shape[3] };
+                    if (slot.ctx == null) {
+                        if (write_off + write_len > @as(u64, @intCast(cap))) return error.DiskCacheCorruptChunk;
+                        var zeros = mlx.mlx_array_new();
+                        defer _ = mlx.mlx_array_free(zeros);
+                        try mlx.check(mlx.mlx_zeros(&zeros, &[_]c_int{ arr_shape[0], arr_shape[1], cap, arr_shape[3] }, 4, mlx.mlx_array_dtype(arr), s));
+                        var updated = mlx.mlx_array_new();
+                        errdefer _ = mlx.mlx_array_free(updated);
+                        try mlx.check(mlx.mlx_slice_update(&updated, zeros, arr, &dst_start, 4, &dst_stop, 4, &su_strides, 4, s));
+                        slot.* = updated;
+                    } else {
+                        const dsh = mlx.getShape(slot.*);
+                        if (dsh.len != 4 or dsh[0] != arr_shape[0] or dsh[1] != arr_shape[1] or dsh[3] != arr_shape[3] or
+                            write_off + write_len > @as(u64, @intCast(dsh[2])))
+                        {
+                            return error.DiskCacheCorruptChunk;
+                        }
+                        var updated = mlx.mlx_array_new();
+                        errdefer _ = mlx.mlx_array_free(updated);
+                        try mlx.check(mlx.mlx_slice_update(&updated, slot.*, arr, &dst_start, 4, &dst_stop, 4, &su_strides, 4, s));
+                        _ = mlx.mlx_array_free(slot.*);
+                        slot.* = updated;
+                    }
                     _ = mlx.mlx_array_free(arr);
+                    arr = .{ .ctx = null };
+                    _ = mlx.mlx_vector_array_append_value(eval_vec, slot.*);
                 }
+                if (layer_hit) loaded[li] += write_len;
             }
-            try mlx.check(mlx.mlx_eval(chunk_arrays));
+            if (mlx.mlx_vector_array_size(eval_vec) > 0) {
+                try mlx.check(mlx.mlx_eval(eval_vec));
+            }
         }
 
-        // Install per-layer concatenations as the cache's storage buffers.
-        // Mirrors `KVCache.restore`: views stay empty, offset/initialized set,
-        // step = kv_len.
-        // A grow is not in place: leave the room the first grow would add, so the slot's next
-        // append writes into this buffer instead of copying the whole restored cache.
         // A layer some chunk lacks would restore short of `limit`.
         for (present, loaded, 0..) |p, n, li| {
             const ring_layer = if (e.ring) |r| r.holds(li) else false;
@@ -1752,17 +1780,26 @@ pub const DiskTier = struct {
             if (!present[li]) continue;
             const ring: ?RingMeta = if (e.ring) |r| (if (r.holds(li)) r else null) else null;
             const first: usize = if (ring != null) @intCast(ring_start) else 0;
-            const rows: usize = limit - first;
-            const room: c_int = @intCast(KVCache.nextCapacity(rows, rows + 1) - rows);
             const base = li * kinds.len;
-            for (0..kinds.len) |ki| try appendRoom(vecs[base + ki], room, s);
-            try concatInto(&dst.keys, vecs[base + 0], s);
-            try concatInto(&dst.values, vecs[base + 1], s);
+            _ = mlx.mlx_array_free(dst.keys);
+            dst.keys = dst_bufs[base + 0];
+            dst_bufs[base + 0] = .{ .ctx = null };
+            _ = mlx.mlx_array_free(dst.values);
+            dst.values = dst_bufs[base + 1];
+            dst_bufs[base + 1] = .{ .ctx = null };
             if (quant.scheme != .off) {
-                try concatInto(&dst.keys_scales, vecs[base + 2], s);
-                try concatInto(&dst.keys_biases, vecs[base + 3], s);
-                try concatInto(&dst.values_scales, vecs[base + 4], s);
-                try concatInto(&dst.values_biases, vecs[base + 5], s);
+                _ = mlx.mlx_array_free(dst.keys_scales);
+                dst.keys_scales = dst_bufs[base + 2];
+                dst_bufs[base + 2] = .{ .ctx = null };
+                _ = mlx.mlx_array_free(dst.keys_biases);
+                dst.keys_biases = dst_bufs[base + 3];
+                dst_bufs[base + 3] = .{ .ctx = null };
+                _ = mlx.mlx_array_free(dst.values_scales);
+                dst.values_scales = dst_bufs[base + 4];
+                dst_bufs[base + 4] = .{ .ctx = null };
+                _ = mlx.mlx_array_free(dst.values_biases);
+                dst.values_biases = dst_bufs[base + 5];
+                dst_bufs[base + 5] = .{ .ctx = null };
             }
             dst.offset = limit;
             dst.initialized = true;
@@ -1773,26 +1810,6 @@ pub const DiskTier = struct {
             }
         }
         cache.step = limit;
-        // Materialize with a CHECKED eval: a corrupt chunk surfaces its MLX
-        // error HERE (lazy Load reads data at eval), so the caller's catch
-        // resets the cache and falls back to cold prefill instead of running
-        // a forward over poisoned buffers.
-        {
-            const vec = mlx.mlx_vector_array_new();
-            defer _ = mlx.mlx_vector_array_free(vec);
-            for (cache.entries) |*entry| {
-                if (!entry.initialized) continue;
-                _ = mlx.mlx_vector_array_append_value(vec, entry.keys);
-                _ = mlx.mlx_vector_array_append_value(vec, entry.values);
-                if (quant.scheme != .off) {
-                    _ = mlx.mlx_vector_array_append_value(vec, entry.keys_scales);
-                    _ = mlx.mlx_vector_array_append_value(vec, entry.keys_biases);
-                    _ = mlx.mlx_vector_array_append_value(vec, entry.values_scales);
-                    _ = mlx.mlx_vector_array_append_value(vec, entry.values_biases);
-                }
-            }
-            try mlx.check(mlx.mlx_eval(vec));
-        }
     }
 
     /// Load a persisted SSM checkpoint file into a transient `SSMCheckpoint`
@@ -1921,25 +1938,6 @@ pub const DiskTier = struct {
             if (count > 0) try mlx.check(mlx.mlx_eval(vec));
         }
         return cp;
-    }
-
-    /// Zero rows after the restored ones, in the dtype and head shape of the stored chunks.
-    fn appendRoom(vec: mlx.mlx_vector_array, room: c_int, s: mlx.mlx_stream) !void {
-        var first = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(first);
-        try mlx.check(mlx.mlx_vector_array_get(&first, vec, 0));
-        const sh = mlx.getShape(first);
-        var z = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(z);
-        try mlx.check(mlx.mlx_zeros(&z, &[_]c_int{ sh[0], sh[1], room, sh[3] }, 4, mlx.mlx_array_dtype(first), s));
-        try mlx.check(mlx.mlx_vector_array_append_value(vec, z));
-    }
-
-    fn concatInto(dst: *mlx.mlx_array, vec: mlx.mlx_vector_array, s: mlx.mlx_stream) !void {
-        var out = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 2, s));
-        _ = mlx.mlx_array_free(dst.*);
-        dst.* = out;
     }
 
     // ── Commit ──
@@ -10373,4 +10371,64 @@ test "DiskTier chunk share: thinning a checkpoint the donor still links keeps th
         defer tier3.deinit();
         try testing.expectEqual(tier3.total_bytes, tier.total_bytes);
     }
+}
+
+test "DiskTier restoreKvInto: incremental chunk restore stays well below 2x KV peak" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    const n_layers: u32 = 8;
+    const total_toks: usize = 1024;
+    const chunk_toks: u32 = 128;
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-m1-peak", 0, chunk_toks);
+    defer tier.deinit();
+    tier.armTestSpace(1024 * 1024 * 1024, 2048 * 1024 * 1024);
+
+    var toks: [total_toks]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(100 + i);
+    {
+        var src = try KVCache.init(testing.allocator, n_layers);
+        defer src.deinit();
+        try fillCache(&src, s, n_layers, total_toks, 128, 1.0, .bfloat16);
+        // Re-shape with 8 heads (fillCache uses 1 head): build 8-head bf16 arrays directly.
+        for (src.entries, 0..) |*e, li| {
+            transformer_mod.resetKVEntry(e);
+            const sh = [_]c_int{ 1, 8, total_toks, 128 };
+            const val = mlx.mlx_array_new_float(@as(f32, @floatFromInt(li + 1)));
+            defer _ = mlx.mlx_array_free(val);
+            try mlx.check(mlx.mlx_full(&e.keys, &sh, 4, val, .bfloat16, s));
+            try mlx.check(mlx.mlx_full(&e.values, &sh, 4, val, .bfloat16, s));
+            e.offset = total_toks;
+            e.initialized = true;
+            try mlx.check(mlx.mlx_array_eval(e.keys));
+            try mlx.check(mlx.mlx_array_eval(e.values));
+        }
+        src.step = total_toks;
+        _ = try tier.appendCommit(src.entries, src.step, src.config, &toks, false, null, s);
+    }
+
+    _ = mlx.mlx_clear_cache();
+    var active_before: usize = 0;
+    try mlx.check(mlx.mlx_get_active_memory(&active_before));
+    try mlx.check(mlx.mlx_reset_peak_memory());
+
+    var dst = try KVCache.init(testing.allocator, n_layers);
+    defer dst.deinit();
+    const restored_n = try tier.restoreInto(&dst, 0, s);
+    try testing.expectEqual(@as(u32, @intCast(total_toks)), restored_n);
+    try testing.expectEqual(total_toks, dst.step);
+
+    var peak_after: usize = 0;
+    try mlx.check(mlx.mlx_get_peak_memory(&peak_after));
+    const dst_bytes: usize = @intCast(dst.residentBytes());
+    const peak_delta: usize = peak_after -| active_before;
+    const chunk_bytes: usize = dst_bytes / 10; // 128 / 1280 = 1/10 of dst capacity (4 MiB)
+    // The bar: the destination plus a few chunks, where a full concat holds every chunk at once.
+    try testing.expect(dst_bytes >= 38 * 1024 * 1024);
+    try testing.expect(peak_delta < dst_bytes + 3 * chunk_bytes);
 }
