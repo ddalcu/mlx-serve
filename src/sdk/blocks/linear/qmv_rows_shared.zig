@@ -56,8 +56,8 @@ fn qmvMmaRows(gen: u32, dual_die: bool, m: c_int, k: c_int, n: c_int, bits: u32)
     if (m < min_rows or @mod(k, 128) != 0 or bits < 2 or bits > 8 or bits == 7) return false;
     if (gen >= 15 and dual_die) return n >= 4096 and k >= 4096 and @mod(n, 16) == 0;
     const nk: i64 = @as(i64, n) * k;
-    return n >= 512 and k >= 512 and @mod(n, 16) == 0 and
-        nk >= (@as(i64, 1) << @intCast(if (gen >= 15) 20 else 21));
+    const nk_min: i64 = if (gen >= 15) 1 << 20 else 1 << 21;
+    return n >= 512 and k >= 512 and @mod(n, 16) == 0 and nk >= nk_min;
 }
 
 /// Row-exact shared-weight qmv for 2..16 rows stock MLX would send through
