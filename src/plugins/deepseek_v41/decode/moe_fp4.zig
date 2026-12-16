@@ -14,13 +14,18 @@ const A = mlx.mlx_array;
 
 pub const UP_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_up.metal");
 pub const DOWN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_down.metal");
+pub const UP_PACKED_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_up_packed.metal");
+pub const DOWN_PACKED_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_down_packed.metal");
 pub const HEADER = moe_up.HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_header.metal");
+pub const PACKED_HEADER = HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_packed_header.metal");
 /// Rows the two launches take: a tensor rank's whole decode batch (`region_rows`, `moeFused`, its group's cap); one Mac
 /// stops at a verify block (`decode.max_rows`, `ffnDecode`), where its chain runs compiled.
 pub const max_rows = dsv41.region_rows;
 
 pub const UP_INS = [_][*:0]const u8{ "x", "w", "scales", "sw", "sscales", "inds", "wts", "lim" };
 pub const DOWN_INS = [_][*:0]const u8{ "x", "w", "scales", "sw", "sscales", "inds", "res", "post", "comb" };
+pub const UP_PACKED_INS = [_][*:0]const u8{ "x", "w", "codes", "lut", "offsets", "escapes", "sw", "sscales", "inds", "wts", "lim" };
+pub const DOWN_PACKED_INS = [_][*:0]const u8{ "x", "w", "codes", "lut", "offsets", "escapes", "sw", "sscales", "inds", "res", "post", "comb" };
 
 /// Threads a threadgroup of the gate/up launch: two simdgroups.
 const up_threads = 64;
@@ -29,11 +34,15 @@ const up_threads = 64;
 pub const Kernels = struct {
     up: mlx.mlx_fast_metal_kernel,
     down: mlx.mlx_fast_metal_kernel,
+    up_packed: mlx.mlx_fast_metal_kernel,
+    down_packed: mlx.mlx_fast_metal_kernel,
     lim: A,
 
     pub fn deinit(self: Kernels) void {
         _ = mlx.mlx_fast_metal_kernel_free(self.up);
         _ = mlx.mlx_fast_metal_kernel_free(self.down);
+        _ = mlx.mlx_fast_metal_kernel_free(self.up_packed);
+        _ = mlx.mlx_fast_metal_kernel_free(self.down_packed);
         _ = mlx.mlx_array_free(self.lim);
     }
 };
@@ -42,7 +51,11 @@ pub fn build(limit: f32) !Kernels {
     const up = try dsv41.buildKernel("dsv41_dec_moe_fp4_up", &UP_INS, &.{"out"}, UP_SOURCE, HEADER);
     errdefer _ = mlx.mlx_fast_metal_kernel_free(up);
     const down = try dsv41.buildKernel("dsv41_dec_moe_fp4_down", &DOWN_INS, &.{"out"}, DOWN_SOURCE, HEADER);
-    return .{ .up = up, .down = down, .lim = mlx.mlx_array_new_data(&[_]f32{limit}, &[_]c_int{1}, 1, .float32) };
+    errdefer _ = mlx.mlx_fast_metal_kernel_free(down);
+    const up_packed = try dsv41.buildKernel("dsv41_dec_moe_fp4_up_packed", &UP_PACKED_INS, &.{"out"}, UP_PACKED_SOURCE, PACKED_HEADER);
+    errdefer _ = mlx.mlx_fast_metal_kernel_free(up_packed);
+    const down_packed = try dsv41.buildKernel("dsv41_dec_moe_fp4_down_packed", &DOWN_PACKED_INS, &.{"out"}, DOWN_PACKED_SOURCE, PACKED_HEADER);
+    return .{ .up = up, .down = down, .up_packed = up_packed, .down_packed = down_packed, .lim = mlx.mlx_array_new_data(&[_]f32{limit}, &[_]c_int{1}, 1, .float32) };
 }
 
 fn ci(v: usize) c_int {
@@ -60,7 +73,8 @@ fn dims(a: A, axis: usize) usize {
 pub fn moeUp(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *const dsv41.Layer, h2: A, idx: A, wts: A) !?A {
     const gu = ly.experts.gu orelse return null;
     const sgu = ly.shared_gu orelse return null;
-    if (!mlx.streamIsGpu(sc.s) or gu.s.ctx == null or gu.b.ctx != null or sgu.s.ctx == null) return null;
+    const has_packed = gu.packed_s != null;
+    if (!mlx.streamIsGpu(sc.s) or (!has_packed and gu.s.ctx == null) or gu.b.ctx != null or sgu.s.ctx == null) return null;
     if (mlx.getShape(h2).len != 2 or mlx.getShape(idx).len != 2 or mlx.getShape(gu.w).len != 3) return null;
     const rows = dims(h2, 0);
     const k = dims(h2, 1);
@@ -68,17 +82,26 @@ pub fn moeUp(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *c
     const n2 = dims(gu.w, 1);
     if (rows < 1 or rows > max_rows or topk < 1 or topk > 16 or k == 0 or k % 1024 != 0 or n2 % 2 != 0) return null;
     if (dims(idx, 0) != rows or !std.mem.eql(c_int, mlx.getShape(idx), mlx.getShape(wts))) return null;
-    if (gu.qp.mode != .mxfp4 or gu.qp.bits != 4 or gu.qp.group_size != 32 or dims(gu.w, 2) != k / 8 or dims(gu.s, 1) != n2 or dims(gu.s, 2) != k / 32) return null;
+    if (gu.qp.mode != .mxfp4 or gu.qp.bits != 4 or gu.qp.group_size != 32 or dims(gu.w, 2) != k / 8) return null;
+    if (gu.packed_s) |ps| {
+        if (ps.n_experts != dims(gu.w, 0) or ps.rows != n2 or ps.groups != k / 32) return null;
+    } else {
+        if (dims(gu.s, 1) != n2 or dims(gu.s, 2) != k / 32 or mlx.mlx_array_dtype(gu.s) != .uint8) return null;
+    }
     if (sgu.qp.mode != .mxfp8 or sgu.qp.bits != 8 or sgu.qp.group_size != 32) return null;
     const n = n2 / 2;
     if (mlx.mlx_array_dtype(h2) != .bfloat16 or h2.ctx == null or m.act != .bfloat16) return null;
-    if (mlx.mlx_array_dtype(gu.w) != .uint32 or mlx.mlx_array_dtype(gu.s) != .uint8) return null;
+    if (mlx.mlx_array_dtype(gu.w) != .uint32) return null;
     if (mlx.mlx_array_dtype(idx) != .uint32 or mlx.mlx_array_dtype(wts) != .float32) return null;
     const sw = mlx.getShape(sgu.w);
     const ss = mlx.getShape(sgu.s);
     if (sw.len != 2 or ss.len != 2 or sw[0] != ci(n2) or sw[1] != ci(k / 4) or ss[0] != ci(n2) or ss[1] != ci(k / 32)) return null;
     if (mlx.mlx_array_dtype(sgu.w) != .uint32 or mlx.mlx_array_dtype(sgu.s) != .uint8) return null;
     const vgu = if (ly.experts.views) |v| v[0] else gu;
+    if (gu.packed_s) |ps| {
+        const vps = vgu.packed_s orelse ps;
+        return try runUpPacked(sc, kern, rows, k, n, topk, h2, vgu.w, vps, sgu.w, sgu.s, idx, wts);
+    }
     return try runUp(sc, kern, rows, k, n, topk, h2, vgu.w, vgu.s, sgu.w, sgu.s, idx, wts);
 }
 
@@ -101,6 +124,26 @@ pub fn runUp(sc: *dsv41.Scope, kern: Kernels, rows: usize, k: usize, n: usize, t
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
 
+/// The packed-scale gate/up launch over arrays already checked.
+pub fn runUpPacked(sc: *dsv41.Scope, kern: Kernels, rows: usize, k: usize, n: usize, topk: usize, x: A, w: A, ps: dsv41.e8m0_pack.PackedScales, sw: A, sscales: A, idx: A, wts: A) !A {
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(rows), ci(topk + 1), ci(n) }, 3, .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(32 * n * (topk * rows + 1)), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, up_threads, 1, 1));
+    inline for (.{ .{ "R", rows }, .{ "K", k }, .{ "N", n }, .{ "TOPK", topk }, .{ "EXPERT_CODE_BYTES", ps.expert_code_bytes }, .{ "BLOCKS_PER_EXPERT", ps.blocks_per_expert } }) |t|
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
+    const ins = [_]A{ x, w, ps.codes, ps.lut, ps.offsets, ps.escapes, sw, sscales, idx, wts, kern.lim };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern.up_packed, iv, cfg, sc.s));
+    var o = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
+}
+
 /// Output columns a down threadgroup takes: the fewest whose lanes split a row's K / 32 units evenly (32 / NC lanes a
 /// column), else 8; null where N or the combine's lanes (NC x hc) do not fit.
 pub fn downCols(k: usize, n: usize, hc: usize) ?usize {
@@ -117,9 +160,10 @@ pub fn downCols(k: usize, n: usize, hc: usize) ?usize {
 /// mxfp4 group 32, the shared is not mxfp8, the stream is not bf16, or K is not a multiple of 32.
 pub fn moeDown(sc: *dsv41.Scope, kern: Kernels, ly: *const dsv41.Layer, act: A, idx: A, x1: A, sp: *const dsv41.Split) !?A {
     if (!mlx.streamIsGpu(sc.s)) return null;
-    const down = if (ly.experts.views) |v| &v[1] else &ly.experts.down;
+    const full = &ly.experts.down;
+    const down = if (ly.experts.views) |v| &v[1] else full;
     const shared = &ly.shared[2];
-    if (mlx.getShape(act).len != 3 or mlx.getShape(x1).len != 3 or mlx.getShape(idx).len != 2 or down.w.ctx == null or shared.w.ctx == null) return null;
+    if (mlx.getShape(act).len != 3 or mlx.getShape(x1).len != 3 or mlx.getShape(idx).len != 2 or full.w.ctx == null or shared.w.ctx == null) return null;
     const R = dims(act, 0);
     const K = dims(act, 2);
     const N = dims(x1, 2);
@@ -127,14 +171,24 @@ pub fn moeDown(sc: *dsv41.Scope, kern: Kernels, ly: *const dsv41.Layer, act: A, 
     const topk = dims(idx, 1);
     if (R < 1 or R > max_rows or dims(act, 1) != topk + 1 or dims(x1, 0) != R or dims(idx, 0) != R or topk < 1 or topk > 16 or hc < 1 or hc > 32) return null;
     if (K == 0 or K % 32 != 0 or sp.post.ctx == null or sp.comb.ctx == null) return null;
-    if (down.qp.mode != .mxfp4 or down.qp.bits != 4 or down.qp.group_size != 32 or down.s.ctx == null or down.b.ctx != null) return null;
+    const has_packed = full.packed_s != null;
+    if (full.qp.mode != .mxfp4 or full.qp.bits != 4 or full.qp.group_size != 32 or (!has_packed and full.s.ctx == null) or full.b.ctx != null) return null;
     if (shared.qp.mode != .mxfp8 or shared.qp.bits != 8 or shared.qp.group_size != 32 or shared.s.ctx == null) return null;
     if (mlx.mlx_array_dtype(act) != .bfloat16 or mlx.mlx_array_dtype(x1) != .bfloat16 or mlx.mlx_array_dtype(idx) != .uint32) return null;
-    if (mlx.mlx_array_dtype(down.w) != .uint32 or mlx.mlx_array_dtype(down.s) != .uint8 or mlx.mlx_array_dtype(shared.w) != .uint32 or mlx.mlx_array_dtype(shared.s) != .uint8) return null;
+    if (mlx.mlx_array_dtype(full.w) != .uint32 or mlx.mlx_array_dtype(shared.w) != .uint32 or mlx.mlx_array_dtype(shared.s) != .uint8) return null;
     if (mlx.mlx_array_dtype(sp.post) != .float32 or mlx.mlx_array_dtype(sp.comb) != .float32 or mlx.mlx_array_size(sp.post) != R * hc or mlx.mlx_array_size(sp.comb) != R * hc * hc) return null;
-    if (mlx.getShape(down.w).len != 3 or mlx.getShape(down.s).len != 3 or dims(down.w, 1) != N or dims(down.w, 2) != K / 8 or dims(down.s, 1) != N or dims(down.s, 2) != K / 32) return null;
+    if (mlx.getShape(full.w).len != 3 or dims(full.w, 1) != N or dims(full.w, 2) != K / 8) return null;
+    if (full.packed_s) |ps| {
+        if (ps.n_experts != dims(full.w, 0) or ps.rows != N or ps.groups != K / 32) return null;
+    } else {
+        if (mlx.mlx_array_dtype(full.s) != .uint8 or mlx.getShape(full.s).len != 3 or dims(full.s, 1) != N or dims(full.s, 2) != K / 32) return null;
+    }
     if (mlx.getShape(shared.w).len != 2 or mlx.getShape(shared.s).len != 2 or dims(shared.w, 0) != N or dims(shared.w, 1) != K / 4 or dims(shared.s, 0) != N or dims(shared.s, 1) != K / 32) return null;
     const nc = downCols(K, N, hc) orelse return null;
+    if (full.packed_s) |ps| {
+        const vps = down.packed_s orelse ps;
+        return try runDownPacked(sc, kern, R, K, N, hc, nc, topk, act, down.w, vps, shared.w, shared.s, idx, x1, sp.post, sp.comb);
+    }
     return try runDown(sc, kern, R, K, N, hc, nc, topk, act, down.w, down.s, shared.w, shared.s, idx, x1, sp.post, sp.comb);
 }
 
@@ -155,6 +209,28 @@ pub fn runDown(sc: *dsv41.Scope, kern: Kernels, R: usize, K: usize, N: usize, hc
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern.down, iv, cfg, sc.s));
+    var o = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
+}
+
+/// The packed-scale down launch over arrays already checked, `nc` from `downCols`.
+pub fn runDownPacked(sc: *dsv41.Scope, kern: Kernels, R: usize, K: usize, N: usize, hc: usize, nc: usize, topk: usize, act: A, w: A, ps: dsv41.e8m0_pack.PackedScales, sw: A, sscales: A, idx: A, x1: A, post: A, comb: A) !A {
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const shape = [_]c_int{ ci(R), ci(hc), ci(N) };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, shape.len, .bfloat16));
+    const tg = 32 * (topk + 1);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(N / nc * tg), ci(R), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(tg), 1, 1));
+    inline for (.{ .{ "K", K }, .{ "N", N }, .{ "TOPK", topk }, .{ "HC", hc }, .{ "NC", nc }, .{ "EXPERT_CODE_BYTES", ps.expert_code_bytes }, .{ "BLOCKS_PER_EXPERT", ps.blocks_per_expert } }) |t|
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
+    const ins = [_]A{ act, w, ps.codes, ps.lut, ps.offsets, ps.escapes, sw, sscales, idx, x1, post, comb };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern.down_packed, iv, cfg, sc.s));
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
@@ -187,6 +263,95 @@ fn depth(s: Shape) usize {
 
 const up_l = cv.launch("dsv41_dec_moe_fp4_up", &UP_INS, &.{"out"}, UP_SOURCE, HEADER, 0, up_threads, false);
 const down_l = cv.launch("dsv41_dec_moe_fp4_down", &DOWN_INS, &.{"out"}, DOWN_SOURCE, HEADER, 4 * (TOPK + 1), 32 * (TOPK + 1), false);
+const up_packed_l = cv.launch("dsv41_dec_moe_fp4_up_packed", &UP_PACKED_INS, &.{"out"}, UP_PACKED_SOURCE, PACKED_HEADER, 0, up_threads, false);
+const down_packed_l = cv.launch("dsv41_dec_moe_fp4_down_packed", &DOWN_PACKED_INS, &.{"out"}, DOWN_PACKED_SOURCE, PACKED_HEADER, 4 * (TOPK + 1), 32 * (TOPK + 1), false);
+const unpack_l = cv.launch("dsv41_e8m0_unpack", &dsv41.e8m0_pack.UNPACK_INS, &.{"out"}, dsv41.e8m0_pack.UNPACK_SOURCE, "", 0, 256, false);
+
+fn depthOne(_: Shape) usize {
+    return 1;
+}
+
+/// Independent host lookup of one scale from packed contract inputs (no Metal code shared).
+fn packedScaleAt(
+    codes: []const f64,
+    lut: []const f64,
+    offsets: []const f64,
+    escapes: []const f64,
+    expert: usize,
+    p: usize,
+    expert_code_bytes: usize,
+    blocks_per_expert: usize,
+) u8 {
+    const lv: u32 = @intFromFloat(lut[expert]);
+    if ((lv & dsv41.e8m0_pack.lut_flag_raw) != 0) {
+        const raw_base: usize = @intFromFloat(offsets[expert * blocks_per_expert]);
+        const word: u32 = @intFromFloat(escapes[raw_base + (p >> 2)]);
+        return @intCast((word >> @as(u5, @intCast((p & 3) * 8))) & 0xFF);
+    }
+    const byte: u8 = @intFromFloat(codes[expert * expert_code_bytes + (p >> 2)]);
+    const code: u5 = @intCast((byte >> @as(u3, @intCast((p & 3) * 2))) & 3);
+    if (code < 3) return @intCast((lv >> (code * 8)) & 0xFF);
+    const blk = expert * blocks_per_expert + (p >> dsv41.e8m0_pack.block_shift);
+    var lo: usize = @intFromFloat(offsets[blk]);
+    var hi: usize = @intFromFloat(offsets[blk + 1]);
+    const want: u32 = @intCast(p & dsv41.e8m0_pack.block_mask);
+    while (lo < hi) {
+        const mid = lo + ((hi - lo) >> 1);
+        const entry: u32 = @intFromFloat(escapes[mid]);
+        const pos = entry >> 8;
+        if (pos == want) return @intCast(entry & 0xFF);
+        if (pos < want) lo = mid + 1 else hi = mid;
+    }
+    return 0;
+}
+
+/// Fill packed scale inputs (`codes`, `lut`, `offsets`, `escapes`) from raw `uint8` scales.
+fn addPackedScaleInputs(k: anytype, raw: []const u8, experts: usize, rows: usize, groups: usize) !void {
+    const a = k.scratch();
+    var enc = try dsv41.e8m0_pack.encodeHost(a, raw, @intCast(experts), @intCast(rows), @intCast(groups));
+    defer enc.deinit(a);
+    const codes = try k.add(.uint8, &.{ experts, enc.expert_code_bytes });
+    const lut = try k.add(.uint32, &.{experts});
+    const offsets = try k.add(.uint32, &.{enc.offsets.len});
+    const escapes = try k.add(.uint32, &.{@max(1, enc.escapes.len)});
+    for (codes, enc.codes) |*d, v| d.* = @floatFromInt(v);
+    for (lut, enc.lut) |*d, v| d.* = @floatFromInt(v);
+    for (offsets, enc.offsets) |*d, v| d.* = @floatFromInt(v);
+    if (enc.escapes.len == 0) {
+        escapes[0] = 0;
+    } else {
+        for (escapes, enc.escapes) |*d, v| d.* = @floatFromInt(v);
+    }
+}
+
+/// Pack `w` words and synthesize E8M0 bytes (dominant top-3 + escapes on `.random`/`.nonfinite`, unit 127 on `.stress`).
+fn fillRoutedPacked(k: anytype, f: Fill, rng: std.Random, experts: usize, rows: usize, K: usize, perm: []const usize) !void {
+    const scratch = k.scratch();
+    const w = try k.add(.uint32, &.{ experts, rows, K / 8 });
+    const groups = K / 32;
+    const raw_s = try scratch.alloc(u8, experts * rows * groups);
+    defer scratch.free(raw_s);
+    const dummy_s = try scratch.alloc(f64, raw_s.len);
+    defer scratch.free(dummy_s);
+    const fp4: Fp4 = .{ .w = w, .s = dummy_s, .k = K };
+    switch (f) {
+        .random, .nonfinite => {
+            try fp4.random(rng, scratch);
+            for (raw_s, 0..) |*e, i| {
+                // Realistic dominant 3 exponents + ~1% escapes spanning 0x00 and higher exponents.
+                e.* = if (i % 97 == 0)
+                    @intCast(117 + rng.uintLessThan(u32, 9))
+                else
+                    @intCast(120 + rng.uintLessThan(u32, 3));
+            }
+        },
+        .stress => {
+            try fp4.mirrored(rng, perm, scratch);
+            @memset(raw_s, 127);
+        },
+    }
+    try addPackedScaleInputs(k, raw_s, experts, rows, groups);
+}
 
 /// e2m1 magnitudes by code bits 0..2; bit 3 is the sign.
 const e2m1 = [8]f64{ 0, 0.5, 1, 1.5, 2, 3, 4, 6 };
@@ -577,7 +742,359 @@ pub fn register(set: *kc.Set) !void {
         .tiles = .{ .{}, .{}, .{ .size = 32, .step = 32, .min = 32 } },
         .served = &.{ .{ .rows = 1, .n = 64, .k = 2304 }, .{ .rows = max_rows, .n = 64, .k = 2304 }, .{ .rows = 2, .n = 32, .k = 32 } },
     });
+    try kit.add(set, UpPackedK, &up_packed_l, .{}, .{
+        .name = "dsv41 dec moe_fp4 up packed (2-bit+escape e8m0 scales)",
+        .accum = .f32,
+        .depth = depth,
+        .ops = 8,
+        .mids = 1,
+        .out = .bf16,
+        .tiles = .{ .{}, .{}, .{ .size = 1024, .step = 1024, .min = 1024 } },
+        .served = &.{ .{ .rows = 1, .n = 64, .k = 5120 }, .{ .rows = 3, .n = 17, .k = 5120 }, .{ .rows = max_rows, .n = 64, .k = 5120 } },
+        .sums = .{ .f16 = 30, .bf16 = 30, .why = "a wrong sum's activation tends to 0, so a miss tops out near 1 / the bound" },
+    });
+    try kit.add(set, DownPackedK, &down_packed_l, .{}, .{
+        .name = "dsv41 dec moe_fp4 down packed (2-bit+escape e8m0 scales, hc expand)",
+        .accum = .f32,
+        .depth = depth,
+        .ops = 4,
+        .mids = 1,
+        .out = .bf16,
+        .tiles = .{ .{}, .{}, .{ .size = 32, .step = 32, .min = 32 } },
+        .served = &.{ .{ .rows = 1, .n = 64, .k = 2304 }, .{ .rows = max_rows, .n = 64, .k = 2304 }, .{ .rows = 2, .n = 32, .k = 32 } },
+    });
+    try kit.add(set, UnpackK, &unpack_l, .{}, .{
+        .name = "dsv41 e8m0 unpack (2-bit+escape scales -> uint8)",
+        .accum = .none,
+        .depth = depthOne,
+        .out = .i8,
+        .nan = .{ .stated = "integer E8M0 bytes in, integer E8M0 bytes out: no non-finite value exists; extreme bytes (0x00, 0xFF, dense escapes) unpack byte-exact" },
+        .served = &.{ .{ .rows = 17, .n = 1, .k = 9 }, .{ .rows = 128, .n = 1, .k = 72 }, .{ .rows = 64, .n = 1, .k = 160 } },
+    });
 }
+
+const UpPackedK = struct {
+    pub const Params = UpK.Params;
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        var g = UpK.geometry(p, s) orelse return null;
+        const expert_scales = 2 * s.n * (s.k / 32);
+        const expert_code_bytes = (expert_scales + 3) / 4;
+        const blocks_per_expert = (expert_scales + dsv41.e8m0_pack.block_scales - 1) / dsv41.e8m0_pack.block_scales;
+        // Re-order template args to match runUpPacked: R, K, N, TOPK, EXPERT_CODE_BYTES, BLOCKS_PER_EXPERT, T.
+        g = .{ .grid = g.grid, .tg = g.tg };
+        g.out(&.{ ci(s.rows), TOPK + 1, ci(s.n) }, adt);
+        g.int("R", s.rows);
+        g.int("K", s.k);
+        g.int("N", s.n);
+        g.int("TOPK", TOPK);
+        g.int("EXPERT_CODE_BYTES", expert_code_bytes);
+        g.int("BLOCKS_PER_EXPERT", blocks_per_expert);
+        g.dtype("T", adt);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const p = k.p;
+        const R = k.shape.rows;
+        const N = k.shape.n;
+        const K = k.shape.k;
+        const perm = try k.scratch().alloc(usize, K / 2);
+        defer k.scratch().free(perm);
+        const x = try k.add(adt, &.{ R, K });
+        switch (f) {
+            .random, .nonfinite => {
+                kit.uniform(rng, x, -2, 2);
+                if (f == .nonfinite) kit.plantRows(x, R, K);
+            },
+            .stress => {
+                cv.mirroredX(rng, x[0..K], perm);
+                for (1..R) |row| UpK.mirrorRow(rng, x[row * K ..][0..K], perm);
+            },
+        }
+        try fillRoutedPacked(k, f, rng, p.experts, 2 * N, K, perm);
+        const sw = try k.add(.uint32, &.{ 2 * N, K / 4 });
+        const ss = try k.add(.uint8, &.{ 2 * N, K / 32 });
+        const inds = try k.add(.uint32, &.{ R, TOPK });
+        const wts = try k.add(.float32, &.{ R, TOPK });
+        const lim = try k.add(.float32, &.{1});
+        kit.uniform(rng, wts, 0.05, 0.5);
+        lim[0] = p.lim;
+        for (0..R) |row| {
+            var pool: [64]usize = undefined;
+            for (pool[0..p.experts], 0..) |*e, i| e.* = i;
+            rng.shuffle(usize, pool[0..p.experts]);
+            for (0..TOPK) |j| inds[row * TOPK + j] = @floatFromInt(pool[j]);
+        }
+        try fillShared(rng, sw, ss, 2 * N, K, f, perm, k.scratch());
+    }
+
+    pub fn count(p: Params, s: Shape) usize {
+        return UpK.count(p, s);
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const p = k.p;
+        const R = k.shape.rows;
+        const N = k.shape.n;
+        const K = k.shape.k;
+        const groups = K / 32;
+        const expert_scales = 2 * N * groups;
+        const expert_code_bytes = (expert_scales + 3) / 4;
+        const blocks_per_expert = (expert_scales + dsv41.e8m0_pack.block_scales - 1) / dsv41.e8m0_pack.block_scales;
+        const scratch = k.scratch();
+        const raw_s = try scratch.alloc(f64, p.experts * expert_scales);
+        defer scratch.free(raw_s);
+        for (0..p.experts) |e| for (0..expert_scales) |pos| {
+            raw_s[e * expert_scales + pos] = @floatFromInt(packedScaleAt(k.in(2), k.in(3), k.in(4), k.in(5), e, pos, expert_code_bytes, blocks_per_expert));
+        };
+        const routed: Fp4 = .{ .w = k.in(1), .s = raw_s, .k = K };
+        const t = try scratch.alloc(f64, K);
+        defer scratch.free(t);
+        const lim = k.in(10)[0];
+        for (0..R) |row| for (0..TOPK + 1) |j| for (0..N) |c| {
+            const x = k.in(0)[row * K ..][0..K];
+            var g: [2]f64 = undefined;
+            var up: [2]f64 = undefined;
+            var wt: f64 = 1;
+            if (j < TOPK) {
+                const e: usize = @intFromFloat(k.in(8)[row * TOPK + j]);
+                g = routed.dot(e * 2 * N + c, x, sum, t);
+                up = routed.dot(e * 2 * N + N + c, x, sum, t);
+                wt = k.in(9)[row * TOPK + j];
+            } else {
+                var sm0: f64 = 0;
+                for (0..K) |i| {
+                    const w = sharedAt(k.in(6), k.in(7), c, i, K);
+                    t[i] = x[i] * w;
+                    sm0 += @abs(t[i]);
+                }
+                g = .{ sum.of(t[0..K]), sm0 };
+                var sm1: f64 = 0;
+                for (0..K) |i| {
+                    const w = sharedAt(k.in(6), k.in(7), N + c, i, K);
+                    t[i] = x[i] * w;
+                    sm1 += @abs(t[i]);
+                }
+                up = .{ sum.of(t[0..K]), sm1 };
+            }
+            const gt = bf(g[0]);
+            const ut = bf(up[0]);
+            const gc = kit.minN(gt, lim);
+            const uc = if (std.math.isNan(ut)) kit.nan else std.math.clamp(ut, -lim, lim);
+            const sig = 1 / (1 + @exp(-gc));
+            const o = (row * (TOPK + 1) + j) * N + c;
+            out[o] = gc * sig * uc * wt;
+            const slope_g = @abs(sig * (1 + gc * (1 - sig)) * uc * wt);
+            mag[o] = (g[1] + @abs(g[0]) * 0x1p-8 / spec.gamma(@floatFromInt(K), u)) * slope_g * 2 + (up[1] + @abs(up[0]) * 0x1p-8 / spec.gamma(@floatFromInt(K), u)) * @abs(gc * sig * wt) * 2;
+        };
+    }
+};
+
+const DownPackedK = struct {
+    pub const Params = DownK.Params;
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        const base = DownK.geometry(p, s) orelse return null;
+        const nc = downCols(s.k, s.n, HC) orelse return null;
+        const expert_scales = s.n * (s.k / 32);
+        const expert_code_bytes = (expert_scales + 3) / 4;
+        const blocks_per_expert = (expert_scales + dsv41.e8m0_pack.block_scales - 1) / dsv41.e8m0_pack.block_scales;
+        var g = metal.Geometry{ .grid = base.grid, .tg = base.tg };
+        g.out(&.{ ci(s.rows), HC, ci(s.n) }, adt);
+        g.int("K", s.k);
+        g.int("N", s.n);
+        g.int("TOPK", TOPK);
+        g.int("HC", HC);
+        g.int("NC", nc);
+        g.int("EXPERT_CODE_BYTES", expert_code_bytes);
+        g.int("BLOCKS_PER_EXPERT", blocks_per_expert);
+        g.dtype("T", adt);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const p = k.p;
+        const R = k.shape.rows;
+        const N = k.shape.n;
+        const K = k.shape.k;
+        const perm = try k.scratch().alloc(usize, K / 2);
+        defer k.scratch().free(perm);
+        const x = try k.add(adt, &.{ R, TOPK + 1, K });
+        switch (f) {
+            .random, .nonfinite => {
+                kit.uniform(rng, x, -2, 2);
+                if (f == .nonfinite) kit.plantRows(x, R * (TOPK + 1), K);
+            },
+            .stress => {
+                cv.mirroredX(rng, x[0..K], perm);
+                for (1..R * (TOPK + 1)) |i| @memcpy(x[i * K ..][0..K], x[0..K]);
+            },
+        }
+        try fillRoutedPacked(k, f, rng, p.experts, N, K, perm);
+        const sw = try k.add(.uint32, &.{ N, K / 4 });
+        const ss = try k.add(.uint8, &.{ N, K / 32 });
+        const inds = try k.add(.uint32, &.{ R, TOPK });
+        const res = try k.add(adt, &.{ R, HC, N });
+        const post = try k.add(.float32, &.{ R, HC });
+        const comb = try k.add(.float32, &.{ R, HC, HC });
+        kit.uniform(rng, res, -3, 3);
+        if (f == .stress) {
+            @memset(post, 1);
+            @memset(comb, 0);
+        } else {
+            kit.uniform(rng, post, 0, 2);
+            kit.uniform(rng, comb, 0, 0.5);
+        }
+        for (0..R) |r| {
+            var used: [64]bool = @splat(false);
+            for (inds[r * TOPK ..][0..TOPK]) |*v| {
+                var e = rng.uintLessThan(usize, p.experts);
+                while (used[e]) e = (e + 1) % p.experts;
+                used[e] = true;
+                v.* = @floatFromInt(e);
+            }
+        }
+        try fillShared(rng, sw, ss, N, K, f, perm, k.scratch());
+    }
+
+    pub fn count(p: Params, s: Shape) usize {
+        return DownK.count(p, s);
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const p = k.p;
+        const R = k.shape.rows;
+        const N = k.shape.n;
+        const K = k.shape.k;
+        const groups = K / 32;
+        const expert_scales = N * groups;
+        const expert_code_bytes = (expert_scales + 3) / 4;
+        const blocks_per_expert = (expert_scales + dsv41.e8m0_pack.block_scales - 1) / dsv41.e8m0_pack.block_scales;
+        const scratch = k.scratch();
+        const raw_s = try scratch.alloc(f64, p.experts * expert_scales);
+        defer scratch.free(raw_s);
+        for (0..p.experts) |e| for (0..expert_scales) |pos| {
+            raw_s[e * expert_scales + pos] = @floatFromInt(packedScaleAt(k.in(2), k.in(3), k.in(4), k.in(5), e, pos, expert_code_bytes, blocks_per_expert));
+        };
+        const routed: Fp4 = .{ .w = k.in(1), .s = raw_s, .k = K };
+        const t = try scratch.alloc(f64, K);
+        defer scratch.free(t);
+        const flip = 0x1p-8 / spec.gamma(@floatFromInt(K), u);
+        var parts: [TOPK + 1]f64 = undefined;
+        for (0..R) |r| for (0..N) |d| {
+            var m: f64 = 0;
+            for (0..TOPK) |s| {
+                const e: usize = @intFromFloat(k.in(8)[r * TOPK + s]);
+                const q = routed.dot(e * N + d, k.in(0)[(r * (TOPK + 1) + s) * K ..][0..K], sum, t);
+                parts[s] = q[0];
+                m += q[1];
+            }
+            const xs = k.in(0)[(r * (TOPK + 1) + TOPK) * K ..][0..K];
+            var sm: f64 = 0;
+            for (0..K) |i| {
+                const term = xs[i] * sharedAt(k.in(6), k.in(7), d, i, K);
+                t[i] = term;
+                sm += @abs(term);
+            }
+            parts[TOPK] = sum.of(t[0..K]);
+            m += sm;
+            const tot = sum.of(&parts);
+            const y = bf(tot);
+            m += (@abs(tot) + @abs(y)) * flip;
+            for (0..HC) |i| {
+                const po = k.in(10)[r * HC + i];
+                var acc = po * y;
+                var cm: f64 = 0;
+                for (0..HC) |j| {
+                    const term = k.in(11)[(r * HC + j) * HC + i] * k.in(9)[(r * HC + j) * N + d];
+                    acc += term;
+                    cm += @abs(term);
+                }
+                out[(r * HC + i) * N + d] = acc;
+                mag[(r * HC + i) * N + d] = @abs(po) * m + cm;
+            }
+        };
+    }
+};
+
+const UnpackK = struct {
+    pub const Params = struct { experts: usize = 4 };
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.k == 0 or p.experts == 0) return null;
+        const expert_scales = s.rows * s.k;
+        const expert_code_bytes = (expert_scales + 3) / 4;
+        const blocks_per_expert = (expert_scales + dsv41.e8m0_pack.block_scales - 1) / dsv41.e8m0_pack.block_scales;
+        const grid_x = (expert_code_bytes + 255) / 256 * 256;
+        var g = metal.Geometry{ .grid = .{ ci(grid_x), ci(p.experts), 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ ci(p.experts), ci(s.rows), ci(s.k) }, .uint8);
+        g.int("E", p.experts);
+        g.int("EXPERT_SCALES", expert_scales);
+        g.int("EXPERT_CODE_BYTES", expert_code_bytes);
+        g.int("BLOCKS_PER_EXPERT", blocks_per_expert);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const p = k.p;
+        const raw = try k.scratch().alloc(u8, p.experts * k.shape.rows * k.shape.k);
+        defer k.scratch().free(raw);
+        for (raw, 0..) |*b, i| {
+            b.* = switch (f) {
+                .stress => @as(u8, switch (i % 3) {
+                    0 => 0x00,
+                    1 => 127,
+                    else => 0xFF,
+                }),
+                .nonfinite => if (i % 5 == 0)
+                    @intCast(rng.uintLessThan(u32, 256))
+                else
+                    @as(u8, switch (i % 3) {
+                        0 => 0x00,
+                        1 => 127,
+                        else => 0xFF,
+                    }),
+                .random => if (i % 17 == 0)
+                    @intCast(rng.uintLessThan(u32, 256))
+                else
+                    @intCast(120 + rng.uintLessThan(u32, 3)),
+            };
+        }
+        try addPackedScaleInputs(k, raw, p.experts, k.shape.rows, k.shape.k);
+    }
+
+    pub fn count(p: Params, s: Shape) usize {
+        return p.experts * s.rows * s.k;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, _: Sum) !void {
+        const p = k.p;
+        const expert_scales = k.shape.rows * k.shape.k;
+        const expert_code_bytes = (expert_scales + 3) / 4;
+        const blocks_per_expert = (expert_scales + dsv41.e8m0_pack.block_scales - 1) / dsv41.e8m0_pack.block_scales;
+        for (0..p.experts) |e| for (0..expert_scales) |pos| {
+            const v = packedScaleAt(k.in(0), k.in(1), k.in(2), k.in(3), e, pos, expert_code_bytes, blocks_per_expert);
+            const idx = e * expert_scales + pos;
+            out[idx] = @floatFromInt(@as(i8, @bitCast(v)));
+            mag[idx] = 0;
+        };
+    }
+
+    pub fn check(k: anytype, _: spec.Gate) !?[]const u8 {
+        const p = k.p;
+        const expert_scales = k.shape.rows * k.shape.k;
+        const expert_code_bytes = (expert_scales + 3) / 4;
+        const blocks_per_expert = (expert_scales + dsv41.e8m0_pack.block_scales - 1) / dsv41.e8m0_pack.block_scales;
+        const out = k.outBytes();
+        if (out.len != p.experts * expert_scales) return "output byte length mismatch";
+        for (0..p.experts) |e| for (0..expert_scales) |pos| {
+            const want = packedScaleAt(k.in(0), k.in(1), k.in(2), k.in(3), e, pos, expert_code_bytes, blocks_per_expert);
+            if (out[e * expert_scales + pos] != want) return "unpacked E8M0 byte differs from host reference";
+        };
+        return null;
+    }
+};
 
 // ── tests ──
 
@@ -604,7 +1121,9 @@ fn todaysUp(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer
     const k = dims(h2, 1);
     const n = dims(ly.experts.gu.?.w, 1) / 2;
     const xe = try moe_up.reshape(sc, h2, &.{ ci(rows), 1, 1, ci(k) });
-    const gt, const up = try dsv41.gateUp(sc, &ly.experts, xe, none, idx, false);
+    var mat = ly.experts;
+    if (mat.gu) |*gu| gu.* = try dsv41.materializeScales(sc, m, gu);
+    const gt, const up = try dsv41.gateUp(sc, &mat, xe, none, idx, false);
     const routed = try moe_up.astype(sc, try moe_up.mul(sc, try dsv41.clampedSwiglu(sc, gt, up, m.cfg.dsv4_swiglu_limit), try moe_up.reshape(sc, wts, &.{ ci(rows), ci(topk), 1, 1 })), m.act);
     var y = mlx.mlx_array_new();
     const sy = try moe_up.own(sc, mlx.mlx_quantized_matmul(&y, h2, sgu.w, sgu.s, none, true, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", sc.s), y);
@@ -621,7 +1140,7 @@ fn dequantF32(sc: *dsv41.Scope, w: A, s: A, bits: usize, mode: [*:0]const u8) !A
 /// The gate/up activations from the dequantized banks (each expert against every row in f32, the picks and the SwiGLU
 /// after): `[R, k + 1, N]`.
 fn truthUp(gpa: std.mem.Allocator, sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, h2: A, ids: []const u32, wts: []const f32) ![]f32 {
-    const gu = ly.experts.gu.?;
+    const gu = try dsv41.materializeScales(sc, m, &ly.experts.gu.?);
     const sgu = ly.shared_gu.?;
     const rows = dims(h2, 0);
     const topk = ids.len / rows;
@@ -713,7 +1232,8 @@ fn todaysDown(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Lay
     const d = dims(x1, 2);
     var rt = mlx.mlx_array_new();
     const routed_act = try moe_up.reshape(sc, try moe_up.own(sc, mlx.mlx_slice(&rt, act, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ ci(rows), ci(topk), ci(k) }, 3, &[_]c_int{ 1, 1, 1 }, 3, sc.s), rt), &.{ ci(rows), ci(topk), 1, ci(k) });
-    const dn = try dsv41.gatherMm(sc, routed_act, &ly.experts.down, none, try moe_up.astype(sc, idx, .uint32), false);
+    const dn_bank = try dsv41.materializeScales(sc, m, &ly.experts.down);
+    const dn = try dsv41.gatherMm(sc, routed_act, &dn_bank, none, try moe_up.astype(sc, idx, .uint32), false);
     const routed_sum = try sc.sum(try moe_up.astype(sc, try moe_up.reshape(sc, dn, &.{ ci(rows), ci(topk), ci(d) }), .float32), 1, false);
     var st = mlx.mlx_array_new();
     const shared_act = try moe_up.reshape(sc, try moe_up.own(sc, mlx.mlx_slice(&st, act, &[_]c_int{ 0, ci(topk), 0 }, 3, &[_]c_int{ ci(rows), ci(topk + 1), ci(k) }, 3, &[_]c_int{ 1, 1, 1 }, 3, sc.s), st), &.{ ci(rows), ci(k) });
@@ -722,7 +1242,7 @@ fn todaysDown(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Lay
 }
 
 /// The stream the down half makes from the dequantized banks, summed in float64: `[R, hc, N]`.
-fn truthDown(gpa: std.mem.Allocator, sc: *dsv41.Scope, ly: *const dsv41.Layer, act: A, ids: []const u32, x1: A, sp: *const dsv41.Split) ![]f32 {
+fn truthDown(gpa: std.mem.Allocator, sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, act: A, ids: []const u32, x1: A, sp: *const dsv41.Split) ![]f32 {
     const rows = dims(act, 0);
     const topk = dims(act, 1) - 1;
     const k = dims(act, 2);
@@ -736,7 +1256,8 @@ fn truthDown(gpa: std.mem.Allocator, sc: *dsv41.Scope, ly: *const dsv41.Layer, a
     defer gpa.free(post);
     const comb = try dsv41.hostF32(sp.comb);
     defer gpa.free(comb);
-    const bank = try dsv41.hostF32(try dequantF32(sc, ly.experts.down.w, ly.experts.down.s, 4, "mxfp4")); // [E, N, K]
+    const dn_bank = try dsv41.materializeScales(sc, m, &ly.experts.down);
+    const bank = try dsv41.hostF32(try dequantF32(sc, dn_bank.w, dn_bank.s, 4, "mxfp4")); // [E, N, K]
     defer gpa.free(bank);
     const sbank = try dsv41.hostF32(try dequantF32(sc, ly.shared[2].w, ly.shared[2].s, 8, "mxfp8")); // [N, K]
     defer gpa.free(sbank);
@@ -790,7 +1311,7 @@ test "dsv41 dec moe_fp4: down over mxfp4 experts, rows 1 to a decode batch, agai
         const sp: dsv41.Split = .{ .pre = none, .post = try sc.keep(try fx.uniform(&.{ ci(rows), ci(hc) }, 0.05, 1.5)), .comb = try sc.keep(try fx.uniform(&.{ ci(rows), ci(hc), ci(hc) }, -0.5, 0.5)) };
         const got = (try moeDown(&sc, kern, ly, act, idx, x1, &sp)).?;
         const want = try todaysDown(&sc, m, ly, act, idx, x1, &sp);
-        const tr = try truthDown(gpa, &sc, ly, act, ids[0 .. rows * topk], x1, &sp);
+        const tr = try truthDown(gpa, &sc, m, ly, act, ids[0 .. rows * topk], x1, &sp);
         defer gpa.free(tr);
         const g = try dsv41.hostF32(got);
         defer gpa.free(g);
@@ -918,7 +1439,7 @@ test "dsv41 dec moe_fp4: the declared launches are the wrappers', byte for byte"
             defer a.free(mine);
             var sc = dsv41.Scope.init(a, c.rig.stream());
             defer sc.deinit();
-            const theirs = try runUp(&sc, .{ .up = kern.up, .down = kern.down, .lim = c.args[7] }, rows, 2048, 9, TOPK, c.args[0], c.args[1], c.args[2], c.args[3], c.args[4], c.args[5], c.args[6]);
+            const theirs = try runUp(&sc, .{ .up = kern.up, .down = kern.down, .up_packed = kern.up_packed, .down_packed = kern.down_packed, .lim = c.args[7] }, rows, 2048, 9, TOPK, c.args[0], c.args[1], c.args[2], c.args[3], c.args[4], c.args[5], c.args[6]);
             try testing.expectEqualSlices(u8, try c.rig.bytesOf(&.{theirs}), mine);
         }
         {
@@ -940,6 +1461,100 @@ test "dsv41 dec moe_fp4: the declared launches are the wrappers', byte for byte"
             const got = (try moeDown(&sc, kern, &ly, c.args[0], c.args[5], c.args[6], &.{ .pre = none, .post = c.args[7], .comb = c.args[8] })) orelse return error.Declined;
             try testing.expectEqualSlices(u8, try c.rig.bytesOf(&.{got}), mine);
         }
+        {
+            const c = try a.create(kit.Case(UpPackedK));
+            defer {
+                c.deinit();
+                a.destroy(c);
+            }
+            c.* = .init(a, &up_packed_l, .{});
+            try testing.expect(try c.prepare(.{ .rows = rows, .n = 9, .k = 2048 }, .random, 7));
+            try c.run();
+            const mine = try a.dupe(u8, c.rig.outputBytes());
+            defer a.free(mine);
+            var sc = dsv41.Scope.init(a, c.rig.stream());
+            defer sc.deinit();
+            const expert_scales: u32 = 2 * 9 * (2048 / 32);
+            const ps: dsv41.e8m0_pack.PackedScales = .{
+                .codes = c.args[2],
+                .lut = c.args[3],
+                .offsets = c.args[4],
+                .escapes = c.args[5],
+                .n_experts = 8,
+                .rows = 18,
+                .groups = 2048 / 32,
+                .expert_scales = expert_scales,
+                .expert_code_bytes = (expert_scales + 3) / 4,
+                .blocks_per_expert = (expert_scales + dsv41.e8m0_pack.block_scales - 1) / dsv41.e8m0_pack.block_scales,
+                .total_escapes = @intCast(mlx.mlx_array_size(c.args[5])),
+            };
+            const theirs = try runUpPacked(&sc, .{ .up = kern.up, .down = kern.down, .up_packed = kern.up_packed, .down_packed = kern.down_packed, .lim = c.args[10] }, rows, 2048, 9, TOPK, c.args[0], c.args[1], ps, c.args[6], c.args[7], c.args[8], c.args[9]);
+            try testing.expectEqualSlices(u8, try c.rig.bytesOf(&.{theirs}), mine);
+        }
+        {
+            const c = try a.create(kit.Case(DownPackedK));
+            defer {
+                c.deinit();
+                a.destroy(c);
+            }
+            c.* = .init(a, &down_packed_l, .{});
+            try testing.expect(try c.prepare(.{ .rows = rows, .n = 64, .k = 256 }, .random, 7));
+            try c.run();
+            const mine = try a.dupe(u8, c.rig.outputBytes());
+            defer a.free(mine);
+            var sc = dsv41.Scope.init(a, c.rig.stream());
+            defer sc.deinit();
+            const expert_scales: u32 = 64 * (256 / 32);
+            const ps: dsv41.e8m0_pack.PackedScales = .{
+                .codes = c.args[2],
+                .lut = c.args[3],
+                .offsets = c.args[4],
+                .escapes = c.args[5],
+                .n_experts = 8,
+                .rows = 64,
+                .groups = 256 / 32,
+                .expert_scales = expert_scales,
+                .expert_code_bytes = (expert_scales + 3) / 4,
+                .blocks_per_expert = (expert_scales + dsv41.e8m0_pack.block_scales - 1) / dsv41.e8m0_pack.block_scales,
+                .total_escapes = @intCast(mlx.mlx_array_size(c.args[5])),
+            };
+            var ly: dsv41.Layer = undefined;
+            ly.experts = .{ .gate = .{ .w = none }, .up = .{ .w = none }, .down = .{ .w = c.args[1], .s = none, .b = none, .packed_s = ps, .qp = .{ .bits = 4, .group_size = 32, .mode = .mxfp4 } } };
+            ly.shared[2] = .{ .w = c.args[6], .s = c.args[7], .qp = .{ .bits = 8, .group_size = 32, .mode = .mxfp8 } };
+            const got = (try moeDown(&sc, kern, &ly, c.args[0], c.args[8], c.args[9], &.{ .pre = none, .post = c.args[10], .comb = c.args[11] })) orelse return error.Declined;
+            try testing.expectEqualSlices(u8, try c.rig.bytesOf(&.{got}), mine);
+        }
+    }
+    {
+        const ukern = try dsv41.e8m0_pack.buildUnpack();
+        defer _ = mlx.mlx_fast_metal_kernel_free(ukern);
+        const c = try a.create(kit.Case(UnpackK));
+        defer {
+            c.deinit();
+            a.destroy(c);
+        }
+        c.* = .init(a, &unpack_l, .{});
+        try testing.expect(try c.prepare(.{ .rows = 128, .n = 1, .k = 72 }, .random, 7));
+        try c.run();
+        const mine = try a.dupe(u8, c.rig.outputBytes());
+        defer a.free(mine);
+        const expert_scales: u32 = 128 * 72;
+        const ps: dsv41.e8m0_pack.PackedScales = .{
+            .codes = c.args[0],
+            .lut = c.args[1],
+            .offsets = c.args[2],
+            .escapes = c.args[3],
+            .n_experts = 4,
+            .rows = 128,
+            .groups = 72,
+            .expert_scales = expert_scales,
+            .expert_code_bytes = (expert_scales + 3) / 4,
+            .blocks_per_expert = (expert_scales + dsv41.e8m0_pack.block_scales - 1) / dsv41.e8m0_pack.block_scales,
+            .total_escapes = @intCast(mlx.mlx_array_size(c.args[3])),
+        };
+        const got = try dsv41.e8m0_pack.unpackToArray(ukern, ps, c.rig.stream());
+        defer _ = mlx.mlx_array_free(got);
+        try testing.expectEqualSlices(u8, try c.rig.bytesOf(&.{got}), mine);
     }
 }
 
@@ -1239,4 +1854,353 @@ test "dsv41 dec moe_fp4: ubench, rows 1 to a decode batch on one rank of two, th
         }
         std.debug.print("[dec-ubench] moe_fp4 rows R={d} (rank 0 of 2, 384 experts; dependency op {d:.1} us taken off, first launches {d:.0} ms): launches {d:.1} us, routed chain {d:.1} us ({d:.2}x)\n", .{ rows, dep_us, first_ms, f_us, c_us, c_us / f_us });
     }
+}
+
+test "dsv41 dec moe_fp4: packed scales match raw scales bit for bit across R=1..max_rows, routed, and prefill" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fx = try fp4Fixture(gpa);
+    defer fx.deinit();
+    const m = fx.m;
+    const base_ly = fx.layer(20).*;
+    const kern = try build(m.cfg.dsv4_swiglu_limit);
+    defer kern.deinit();
+
+    var mat_sc = dsv41.Scope.init(gpa, m.s);
+    defer mat_sc.deinit();
+
+    // Build explicit raw and packed views of the same weights (independent of whether fuseExperts auto-packed them).
+    var ly_raw = base_ly;
+    ly_raw.experts.gu = try dsv41.materializeScales(&mat_sc, m, &base_ly.experts.gu.?);
+    ly_raw.experts.down = try dsv41.materializeScales(&mat_sc, m, &base_ly.experts.down);
+    ly_raw.experts.views = null;
+
+    var ly_packed = ly_raw;
+    const gu_ps = (try dsv41.e8m0_pack.packArray(gpa, ly_raw.experts.gu.?.s, m.s, false)) orelse return error.ExpectedPacked;
+    defer gu_ps.free();
+    const dn_ps = (try dsv41.e8m0_pack.packArray(gpa, ly_raw.experts.down.s, m.s, false)) orelse return error.ExpectedPacked;
+    defer dn_ps.free();
+    ly_packed.experts.gu.?.s = none;
+    ly_packed.experts.gu.?.packed_s = gu_ps;
+    ly_packed.experts.down.s = none;
+    ly_packed.experts.down.packed_s = dn_ps;
+    const gu_view = try gu_ps.oneExpertView(m.s);
+    defer gu_view.free();
+    const dn_view = try dn_ps.oneExpertView(m.s);
+    defer dn_view.free();
+    if (base_ly.experts.views) |v| {
+        var pv = v;
+        pv[0].s = none;
+        pv[0].packed_s = gu_view;
+        pv[1].s = none;
+        pv[1].packed_s = dn_view;
+        ly_packed.experts.views = pv;
+    }
+
+    // Bar: unmaterialized packed bank must fail closed in gatherMm rather than treating null scales as dense.
+    {
+        var gsc = dsv41.Scope.init(gpa, m.s);
+        defer gsc.deinit();
+        const x1 = try gsc.keep(try fx.normal(&.{ 1, 1, 1, ci(m.cfg.hidden_size) }, .bfloat16, 0, 1));
+        const id1 = try gsc.keep(mlx.mlx_array_new_data(&[_]u32{0}, &[_]c_int{ 1, 1 }, 2, .uint32));
+        try testing.expectError(error.PackedScalesUnmaterialized, dsv41.gatherMm(&gsc, x1, &ly_packed.experts.gu.?, none, id1, false));
+    }
+
+    var prng = std.Random.DefaultPrng.init(42);
+    // Bar: packed decode up, down, and routed fallback must be bit-identical to raw uint8 across single-row, verify, and max_rows batches.
+    for ([_]usize{ 1, 2, decode.max_rows, max_rows }) |rows| {
+        var sc = dsv41.Scope.init(gpa, m.s);
+        defer sc.deinit();
+        var ids: [max_rows * TOPK]u32 = undefined;
+        var ws: [max_rows * TOPK]f32 = undefined;
+        moe_up.route(prng.random(), .random, rows, TOPK, 16, &ids, &ws);
+        const h = try sc.keep(try fx.normal(&.{ ci(rows), ci(m.cfg.hidden_size) }, .bfloat16, 0, 1));
+        const x1 = try sc.keep(try fx.normal(&.{ ci(rows), ci(HC), ci(m.cfg.hidden_size) }, .bfloat16, 0, 1));
+        const post = try sc.keep(try fx.normal(&.{ ci(rows), ci(HC) }, .float32, 0.5, 0.2));
+        const comb = try sc.keep(try fx.normal(&.{ ci(rows), ci(HC), ci(HC) }, .float32, 0.25, 0.1));
+        const idx = try sc.keep(mlx.mlx_array_new_data(&ids, &[_]c_int{ ci(rows), TOPK }, 2, .uint32));
+        const wts = try sc.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ ci(rows), TOPK }, 2, .float32));
+        const sp: dsv41.Split = .{ .pre = none, .post = post, .comb = comb };
+
+        const act_raw = (try moeUp(&sc, m, kern, &ly_raw, h, idx, wts)) orelse return error.Declined;
+        const act_pk = (try moeUp(&sc, m, kern, &ly_packed, h, idx, wts)) orelse return error.Declined;
+        const y_raw = (try moeDown(&sc, kern, &ly_raw, act_raw, idx, x1, &sp)) orelse return error.Declined;
+        const y_pk = (try moeDown(&sc, kern, &ly_packed, act_pk, idx, x1, &sp)) orelse return error.Declined;
+        const r_raw = try dsv41.routed(&sc, m, &ly_raw, h, idx, wts);
+        const r_pk = try dsv41.routed(&sc, m, &ly_packed, h, idx, wts);
+
+        try mlx.check(mlx.mlx_array_eval(act_raw));
+        try mlx.check(mlx.mlx_array_eval(act_pk));
+        try mlx.check(mlx.mlx_array_eval(y_raw));
+        try mlx.check(mlx.mlx_array_eval(y_pk));
+        try mlx.check(mlx.mlx_array_eval(r_raw));
+        try mlx.check(mlx.mlx_array_eval(r_pk));
+
+        const act_n = mlx.mlx_array_size(act_raw);
+        const y_n = mlx.mlx_array_size(y_raw);
+        const r_n = mlx.mlx_array_size(r_raw);
+        try testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(act_raw).?[0..act_n], mlx.mlx_array_data_bfloat16(act_pk).?[0..act_n]);
+        try testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(y_raw).?[0..y_n], mlx.mlx_array_data_bfloat16(y_pk).?[0..y_n]);
+        try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(r_raw).?[0..r_n], mlx.mlx_array_data_float32(r_pk).?[0..r_n]);
+    }
+
+    // Bar: wide prefill (R > region_rows -> moePrefill) must be bit-identical between raw and packed scales.
+    {
+        defer m.layers[20] = base_ly;
+        var sc = dsv41.Scope.init(gpa, m.s);
+        defer sc.deinit();
+        const h_wide = try sc.keep(try fx.normal(&.{ ci(max_rows + 1), ci(m.cfg.hidden_size) }, .bfloat16, 0, 1));
+        m.layers[20] = ly_raw;
+        const p_raw = try dsv41.moe(&sc, m, 20, h_wide, none);
+        try mlx.check(mlx.mlx_array_eval(p_raw));
+        m.layers[20] = ly_packed;
+        const p_pk = try dsv41.moe(&sc, m, 20, h_wide, none);
+        try mlx.check(mlx.mlx_array_eval(p_pk));
+        const p_n = mlx.mlx_array_size(p_raw);
+        try testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(p_raw).?[0..p_n], mlx.mlx_array_data_bfloat16(p_pk).?[0..p_n]);
+    }
+
+    // Bar: mixed banks (only GU packed or only Down packed) and non-4-divisible TP down tails (g=18, 9) match raw bit-for-bit.
+    {
+        var sc = dsv41.Scope.init(gpa, m.s);
+        defer sc.deinit();
+        var ids: [TOPK]u32 = .{ 0, 1, 2, 3, 4, 5 };
+        var ws: [TOPK]f32 = @splat(1.0 / 6.0);
+        const h = try sc.keep(try fx.normal(&.{ 1, ci(m.cfg.hidden_size) }, .bfloat16, 0, 1));
+        const x1 = try sc.keep(try fx.normal(&.{ 1, ci(HC), ci(m.cfg.hidden_size) }, .bfloat16, 0, 1));
+        const post = try sc.keep(try fx.normal(&.{ 1, ci(HC) }, .float32, 0.5, 0.2));
+        const comb = try sc.keep(try fx.normal(&.{ 1, ci(HC), ci(HC) }, .float32, 0.25, 0.1));
+        const idx = try sc.keep(mlx.mlx_array_new_data(&ids, &[_]c_int{ 1, TOPK }, 2, .uint32));
+        const wts = try sc.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ 1, TOPK }, 2, .float32));
+        const sp: dsv41.Split = .{ .pre = none, .post = post, .comb = comb };
+
+        var ly_mix_gu = ly_raw;
+        ly_mix_gu.experts.gu = ly_packed.experts.gu;
+        var ly_mix_dn = ly_raw;
+        ly_mix_dn.experts.down = ly_packed.experts.down;
+        const a_ref = (try moeUp(&sc, m, kern, &ly_raw, h, idx, wts)) orelse return error.Declined;
+        const y_ref = (try moeDown(&sc, kern, &ly_raw, a_ref, idx, x1, &sp)) orelse return error.Declined;
+        const a_m1 = (try moeUp(&sc, m, kern, &ly_mix_gu, h, idx, wts)) orelse return error.Declined;
+        const y_m1 = (try moeDown(&sc, kern, &ly_mix_gu, a_m1, idx, x1, &sp)) orelse return error.Declined;
+        const a_m2 = (try moeUp(&sc, m, kern, &ly_mix_dn, h, idx, wts)) orelse return error.Declined;
+        const y_m2 = (try moeDown(&sc, kern, &ly_mix_dn, a_m2, idx, x1, &sp)) orelse return error.Declined;
+        try dsv41.evalAll(&.{ y_ref, y_m1, y_m2 });
+        const yn = mlx.mlx_array_size(y_ref);
+        try testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(y_ref).?[0..yn], mlx.mlx_array_data_bfloat16(y_m1).?[0..yn]);
+        try testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(y_ref).?[0..yn], mlx.mlx_array_data_bfloat16(y_m2).?[0..yn]);
+
+        for ([_]usize{ 18, 9 }) |groups| {
+            const k_tp = groups * 32;
+            const n_tp: usize = 64;
+            const nc_tp = downCols(k_tp, n_tp, HC) orelse return error.Declined;
+            const w_tp = try sc.keep(try moe_up.randomBits(&.{ 8, ci(n_tp), ci(k_tp / 8) }, 4, 700 + groups));
+            const s_tp = try sc.keep(try benchScales(&.{ 8, ci(n_tp), ci(groups) }, 800 + groups));
+            const sw_tp = try sc.keep(try benchE4m3(&.{ ci(n_tp), ci(k_tp / 4) }, 900 + groups));
+            const ss_tp = try sc.keep(try benchScales(&.{ ci(n_tp), ci(groups) }, 950 + groups));
+            const act_tp = try sc.keep(try fx.normal(&.{ 1, TOPK + 1, ci(k_tp) }, .bfloat16, 0, 1));
+            const x1_tp = try sc.keep(try fx.normal(&.{ 1, ci(HC), ci(n_tp) }, .bfloat16, 0, 1));
+            const ps_tp = (try dsv41.e8m0_pack.packArray(gpa, s_tp, m.s, false)) orelse return error.ExpectedPacked;
+            defer ps_tp.free();
+            const yr = try runDown(&sc, kern, 1, k_tp, n_tp, HC, nc_tp, TOPK, act_tp, w_tp, s_tp, sw_tp, ss_tp, idx, x1_tp, post, comb);
+            const yp = try runDownPacked(&sc, kern, 1, k_tp, n_tp, HC, nc_tp, TOPK, act_tp, w_tp, ps_tp, sw_tp, ss_tp, idx, x1_tp, post, comb);
+            try dsv41.evalAll(&.{ yr, yp });
+            const n_out = mlx.mlx_array_size(yr);
+            try testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(yr).?[0..n_out], mlx.mlx_array_data_bfloat16(yp).?[0..n_out]);
+        }
+    }
+}
+
+test "dsv41 dec moe_fp4: ubench packed vs raw scales on release shape (DSV41_DEC_UBENCH)" {
+    if (!decode.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const s = mlx.gpuStream();
+    const d: usize = 5120;
+    const inter: usize = 2304;
+    const n_exp: usize = 384;
+    const steps: usize = 32;
+    const kern = try build(10);
+    defer kern.deinit();
+    const ukern = try dsv41.e8m0_pack.buildUnpack();
+    defer _ = mlx.mlx_fast_metal_kernel_free(ukern);
+
+    // Release-shape MXFP4 routed banks (5120 x 2304 x 384) + MXFP8 shared expert.
+    const gu_w = try moe_up.randomBits(&.{ ci(n_exp), ci(2 * inter), ci(d / 8) }, 4, 101);
+    defer _ = mlx.mlx_array_free(gu_w);
+    const dn_w = try moe_up.randomBits(&.{ ci(n_exp), ci(d), ci(inter / 8) }, 4, 102);
+    defer _ = mlx.mlx_array_free(dn_w);
+    const sgu_w = try moe_up.randomBits(&.{ ci(2 * inter), ci(d / 4) }, 4, 103);
+    defer _ = mlx.mlx_array_free(sgu_w);
+    const sgu_s = try benchScales(&.{ ci(2 * inter), ci(d / 32) }, 104);
+    defer _ = mlx.mlx_array_free(sgu_s);
+    const sdn_w = try moe_up.randomBits(&.{ ci(d), ci(inter / 4) }, 4, 105);
+    defer _ = mlx.mlx_array_free(sdn_w);
+    const sdn_s = try benchScales(&.{ ci(d), ci(inter / 32) }, 106);
+    defer _ = mlx.mlx_array_free(sdn_s);
+
+    // Dominant-3 E8M0 distribution on experts 0..382 and a high-escape outlier on expert 383.
+    const gu_sc_len = n_exp * 2 * inter * (d / 32);
+    const dn_sc_len = n_exp * d * (inter / 32);
+    const gu_raw_buf = try gpa.alloc(u8, gu_sc_len);
+    defer gpa.free(gu_raw_buf);
+    const dn_raw_buf = try gpa.alloc(u8, dn_sc_len);
+    defer gpa.free(dn_raw_buf);
+    var prng = std.Random.DefaultPrng.init(2026);
+    const rng = prng.random();
+    const gu_per = 2 * inter * (d / 32);
+    const dn_per = d * (inter / 32);
+    for (0..n_exp) |e| {
+        const is_outlier = (e == n_exp - 1);
+        const gu_esc_mod: usize = if (is_outlier) 24 else 4300;
+        const dn_esc_mod: usize = if (is_outlier) 9 else 4300;
+        for (gu_raw_buf[e * gu_per ..][0..gu_per], 0..) |*b, i| {
+            b.* = if (i % gu_esc_mod == 0) @intCast(114 + rng.uintLessThan(u32, 16)) else @intCast(120 + rng.uintLessThan(u32, 3));
+        }
+        for (dn_raw_buf[e * dn_per ..][0..dn_per], 0..) |*b, i| {
+            b.* = if (i % dn_esc_mod == 0) @intCast(114 + rng.uintLessThan(u32, 16)) else @intCast(120 + rng.uintLessThan(u32, 3));
+        }
+    }
+    const gu_s_raw = mlx.mlx_array_new_data(gu_raw_buf.ptr, &[_]c_int{ ci(n_exp), ci(2 * inter), ci(d / 32) }, 3, .uint8);
+    defer _ = mlx.mlx_array_free(gu_s_raw);
+    const dn_s_raw = mlx.mlx_array_new_data(dn_raw_buf.ptr, &[_]c_int{ ci(n_exp), ci(d), ci(inter / 32) }, 3, .uint8);
+    defer _ = mlx.mlx_array_free(dn_s_raw);
+    const gu_ps = (try dsv41.e8m0_pack.packArray(gpa, gu_s_raw, s, true)) orelse return error.ExpectedPacked;
+    defer gu_ps.free();
+    const dn_ps = (try dsv41.e8m0_pack.packArray(gpa, dn_s_raw, s, true)) orelse return error.ExpectedPacked;
+    defer dn_ps.free();
+    const gu_pv = try gu_ps.oneExpertView(s);
+    defer gu_pv.free();
+    const dn_pv = try dn_ps.oneExpertView(s);
+    defer dn_pv.free();
+    var gu_w_v = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_slice(&gu_w_v, gu_w, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, ci(2 * inter), ci(d / 8) }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    defer _ = mlx.mlx_array_free(gu_w_v);
+    var dn_w_v = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_slice(&dn_w_v, dn_w, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, ci(d), ci(inter / 8) }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    defer _ = mlx.mlx_array_free(dn_w_v);
+    var gu_s_v = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_slice(&gu_s_v, gu_s_raw, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, ci(2 * inter), ci(d / 32) }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    defer _ = mlx.mlx_array_free(gu_s_v);
+    var dn_s_v = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_slice(&dn_s_v, dn_s_raw, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, ci(d), ci(inter / 32) }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    defer _ = mlx.mlx_array_free(dn_s_v);
+    try dsv41.evalAll(&.{ gu_w, dn_w, sgu_w, sgu_s, sdn_w, sdn_s, gu_s_raw, dn_s_raw, gu_ps.codes, gu_ps.lut, gu_ps.offsets, gu_ps.escapes, dn_ps.codes, dn_ps.lut, dn_ps.offsets, dn_ps.escapes });
+
+    const nc = downCols(inter, d, HC).?;
+    const raw_mib = (@as(f64, @floatFromInt(gu_sc_len + dn_sc_len))) / (1024.0 * 1024.0);
+    const pk_mib = (@as(f64, @floatFromInt(gu_ps.packedBytes() + dn_ps.packedBytes()))) / (1024.0 * 1024.0);
+    std.debug.print("[e8m0-ubench] 1 full layer scales: raw {d:.2} MiB -> packed {d:.2} MiB (-{d:.2} MiB, -{d:.2}%)\n", .{
+        raw_mib,
+        pk_mib,
+        raw_mib - pk_mib,
+        100.0 * (raw_mib - pk_mib) / raw_mib,
+    });
+
+    // Measure warm unpack latency for full layer (405 MiB raw).
+    {
+        const w_gu = try dsv41.e8m0_pack.unpackToArray(ukern, gu_ps, s);
+        const w_dn = try dsv41.e8m0_pack.unpackToArray(ukern, dn_ps, s);
+        try dsv41.evalAll(&.{ w_gu, w_dn });
+        _ = mlx.mlx_array_free(w_gu);
+        _ = mlx.mlx_array_free(w_dn);
+        const t0 = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io());
+        for (0..6) |_| {
+            const unp_gu = try dsv41.e8m0_pack.unpackToArray(ukern, gu_ps, s);
+            const unp_dn = try dsv41.e8m0_pack.unpackToArray(ukern, dn_ps, s);
+            try dsv41.evalAll(&.{ unp_gu, unp_dn });
+            _ = mlx.mlx_array_free(unp_gu);
+            _ = mlx.mlx_array_free(unp_dn);
+        }
+        const dt_ms = @as(f64, @floatFromInt(t0.untilNow(std.Io.Threaded.global_single_threaded.io(), .awake).toNanoseconds())) / 6e6;
+        std.debug.print("[e8m0-ubench] full-layer Metal unpack (GU+Down 405 MiB): {d:.2} ms/layer\n", .{dt_ms});
+    }
+
+    const Mode = enum { typical, outlier };
+    for ([_]Mode{ .typical, .outlier }) |mode| for ([_]usize{ 1, 6 }) |rows| {
+        var sc = dsv41.Scope.init(gpa, s);
+        defer sc.deinit();
+        var idx: [steps]A = undefined;
+        var wts: [steps]A = undefined;
+        for (&idx, &wts) |*ia, *wa| {
+            var ids: [6 * TOPK]u32 = undefined;
+            var ws: [6 * TOPK]f32 = undefined;
+            if (mode == .outlier) {
+                @memset(ids[0 .. rows * TOPK], @intCast(n_exp - 1));
+                @memset(ws[0 .. rows * TOPK], 1.0 / @as(f32, @floatFromInt(TOPK)));
+            } else {
+                moe_up.route(rng, .random, rows, TOPK, n_exp - 1, &ids, &ws);
+            }
+            ia.* = try sc.keep(mlx.mlx_array_new_data(&ids, &[_]c_int{ ci(rows), TOPK }, 2, .uint32));
+            wa.* = try sc.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ ci(rows), TOPK }, 2, .float32));
+        }
+        var x_arr = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_random_normal(&x_arr, &[_]c_int{ ci(rows), ci(d) }, 2, .bfloat16, 0.0, 0.5, none, s));
+        const x = try sc.keep(x_arr);
+        var x1_arr = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_random_normal(&x1_arr, &[_]c_int{ ci(rows), ci(HC), ci(d) }, 3, .bfloat16, 0.0, 0.5, none, s));
+        const x1 = try sc.keep(x1_arr);
+        var post_arr = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_ones(&post_arr, &[_]c_int{ ci(rows), ci(HC) }, 2, .float32, s));
+        const post = try sc.keep(post_arr);
+        var comb_arr = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_zeros(&comb_arr, &[_]c_int{ ci(rows), ci(HC), ci(HC) }, 3, .float32, s));
+        const comb = try sc.keep(comb_arr);
+        try dsv41.evalAll(&.{ x, x1, post, comb });
+
+        // Warmup + verify bit-exact parity before timing.
+        {
+            const a0 = try runUp(&sc, kern, rows, d, inter, TOPK, x, gu_w_v, gu_s_v, sgu_w, sgu_s, idx[0], wts[0]);
+            const a1 = try runUpPacked(&sc, kern, rows, d, inter, TOPK, x, gu_w_v, gu_pv, sgu_w, sgu_s, idx[0], wts[0]);
+            const y0 = try runDown(&sc, kern, rows, inter, d, HC, nc, TOPK, a0, dn_w_v, dn_s_v, sdn_w, sdn_s, idx[0], x1, post, comb);
+            const y1 = try runDownPacked(&sc, kern, rows, inter, d, HC, nc, TOPK, a1, dn_w_v, dn_pv, sdn_w, sdn_s, idx[0], x1, post, comb);
+            try dsv41.evalAll(&.{ a0, a1, y0, y1 });
+            const n_y = mlx.mlx_array_size(y0);
+            try testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(y0).?[0..n_y], mlx.mlx_array_data_bfloat16(y1).?[0..n_y]);
+        }
+
+        // Interleaved A/B/B/A/A/B timing (3 replicates per arm).
+        const order = [_]u8{ 0, 1, 1, 0, 0, 1 };
+        var raw_us: [3]f64 = undefined;
+        var pk_us: [3]f64 = undefined;
+        var ri: usize = 0;
+        var pi: usize = 0;
+        for (order) |arm| {
+            var tsc = dsv41.Scope.init(gpa, s);
+            defer tsc.deinit();
+            const t0 = std.Io.Clock.awake.now(std.Io.Threaded.global_single_threaded.io());
+            var last: A = x1;
+            for (0..steps) |st| {
+                const a = if (arm == 0)
+                    try runUp(&tsc, kern, rows, d, inter, TOPK, x, gu_w_v, gu_s_v, sgu_w, sgu_s, idx[st], wts[st])
+                else
+                    try runUpPacked(&tsc, kern, rows, d, inter, TOPK, x, gu_w_v, gu_pv, sgu_w, sgu_s, idx[st], wts[st]);
+                last = if (arm == 0)
+                    try runDown(&tsc, kern, rows, inter, d, HC, nc, TOPK, a, dn_w_v, dn_s_v, sdn_w, sdn_s, idx[st], last, post, comb)
+                else
+                    try runDownPacked(&tsc, kern, rows, inter, d, HC, nc, TOPK, a, dn_w_v, dn_pv, sdn_w, sdn_s, idx[st], last, post, comb);
+            }
+            try mlx.check(mlx.mlx_array_eval(last));
+            const us = @as(f64, @floatFromInt(t0.untilNow(std.Io.Threaded.global_single_threaded.io(), .awake).toNanoseconds())) / @as(f64, @floatFromInt(steps)) / 1000.0;
+            if (arm == 0) {
+                raw_us[ri] = us;
+                ri += 1;
+            } else {
+                pk_us[pi] = us;
+                pi += 1;
+            }
+        }
+        std.mem.sort(f64, &raw_us, {}, std.sort.asc(f64));
+        std.mem.sort(f64, &pk_us, {}, std.sort.asc(f64));
+        const delta_pct = (pk_us[1] - raw_us[1]) / raw_us[1] * 100.0;
+        const sign: []const u8 = if (delta_pct >= 0.0) "+" else "";
+        std.debug.print("[e8m0-ubench] {s} R={d}: raw med={d:.1} us (min {d:.1}), packed med={d:.1} us (min {d:.1}), delta={s}{d:.2}%\n", .{
+            @tagName(mode),
+            rows,
+            raw_us[1],
+            raw_us[0],
+            pk_us[1],
+            pk_us[0],
+            sign,
+            delta_pct,
+        });
+    };
 }
