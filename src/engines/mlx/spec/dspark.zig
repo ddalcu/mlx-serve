@@ -631,17 +631,13 @@ pub fn dsparkCopyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv4
 }
 
 fn verifyCosts(flash: bool, plain_ms: f32) dflash_policy.Costs {
-    return if (flash) dflash_policy.dsv41Costs(plain_ms) else dflash_policy.priorCosts(plain_ms);
+    const base = dflash_policy.priorCosts(plain_ms);
+    return if (flash) dsv41_mod.fusedVerifyCosts(base, plain_ms) else base;
 }
 
-// Every prefix, including t1 alone, pays the whole stage forward. Scale its measured
-// share with the plain step so timing noise cannot change the selected verify width.
 fn stageCosts(flash: bool, plain_ms: f32) dflash_policy.Costs {
-    var costs = verifyCosts(flash, plain_ms);
-    if (flash) for (costs[1..]) |*ms| {
-        ms.* += 0.18 * plain_ms;
-    };
-    return costs;
+    const base = dflash_policy.priorCosts(plain_ms);
+    return if (flash) dsv41_mod.fusedStageCosts(base, plain_ms) else base;
 }
 
 /// The copied drafts worth verifying: each priced at the copy's measured survival (`CopyStats`) against the verify

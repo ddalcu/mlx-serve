@@ -666,11 +666,13 @@ pub const Table = struct {
         const bi = try gpa.alignedAlloc(u8, .@"4", if (self.mode == .affine) n * self.slen else 0);
         errdefer gpa.free(bi);
         var job: Job = .{ .t = self, .ids = ids, .w = w, .s = sc, .b = bi };
-        if (builtin.os.tag.isDarwin() and n <= GCD_ROWS) {
-            // a decode token's or verify's rows wait at the first Engram layer while the GPU idles: the
-            // rows the LRU holds copied out of it, the others read on its pool.
-            try self.readHeld(&job, cached_only);
-            return .{ .w = w, .s = sc, .b = bi };
+        if (comptime builtin.os.tag.isDarwin()) {
+            if (n <= GCD_ROWS) {
+                // a decode token's or verify's rows wait at the first Engram layer while the GPU idles: the
+                // rows the LRU holds copied out of it, the others read on its pool.
+                try self.readHeld(&job, cached_only);
+                return .{ .w = w, .s = sc, .b = bi };
+            }
         }
         // A DSpark verify's 6 x 24 rows wait at the first Engram layer: 16 rows per thread, this one included.
         // A direct read takes the drive's thread count (`PAR_THREADS_DIRECT`), a page-cache one `PAR_THREADS`.
@@ -710,10 +712,12 @@ pub const Table = struct {
     /// `ids`' rows read on a GCD worker into the LRU, for the verify that reads them next
     /// (engram_decode.zig `early`, the table's own slot `slot`); returns at once.
     pub fn readEarly(self: *const Table, slot: usize, ids: []const u32) void {
+        if (comptime !builtin.os.tag.isDarwin()) return;
         edec.early(slot, self, readInto, self.fd, self.wlen, self.slen, if (self.mode == .affine) self.slen else 0, ids);
     }
     /// `ids`' rows into `w`, `s` and `b` (`Table.read`'s layout), a row a GCD work item; false on a failed read.
     fn readInto(ctx: *const anyopaque, ids: []const u32, w: []u8, s: []u8, b: []u8) bool {
+        if (comptime !builtin.os.tag.isDarwin()) return false;
         const self: *const Table = @ptrCast(@alignCast(ctx));
         var job: Job = .{ .t = self, .ids = ids, .w = w, .s = s, .b = b };
         dispatch_apply_f(ids.len, dispatch_get_global_queue(qos_user_initiated, 0), &job, Job.applyOne);
@@ -944,14 +948,16 @@ pub const Prefetch = struct {
         self.* = .{ .gpa = gpa, .tables = own_tables, .grids = grids, .span = span, .nc = nc, .across = across };
         // A hot verify can hand its rows straight to the caller. On the first miss
         // leave that table and the rest to the reader, keeping the completed prefix.
-        if (builtin.os.tag.isDarwin() and !across and grids.len == 1 and grids[0].len <= @min(span, 6) and grids[0].len * nc <= GCD_ROWS) {
-            for (tables, grids[0].items, 0..) |table, *item, layer| {
-                item.raw = self.readSpan(&grids[0], table, layer, 0, true) catch |err| switch (err) {
-                    error.CacheMiss => break,
-                    else => return err,
-                };
-                item.state.store(done, .release);
-            } else return self;
+        if (comptime builtin.os.tag.isDarwin()) {
+            if (!across and grids.len == 1 and grids[0].len <= @min(span, 6) and grids[0].len * nc <= GCD_ROWS) {
+                for (tables, grids[0].items, 0..) |table, *item, layer| {
+                    item.raw = self.readSpan(&grids[0], table, layer, 0, true) catch |err| switch (err) {
+                        error.CacheMiss => break,
+                        else => return err,
+                    };
+                    item.state.store(done, .release);
+                } else return self;
+            }
         }
         self.thread = try std.Thread.spawn(.{}, run, .{self});
         return self;

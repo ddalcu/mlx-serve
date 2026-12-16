@@ -362,7 +362,10 @@ from Sushi commit 908cf679. The `TokenBytes` SoA and contiguous `probe_bytes` la
 `src/sdk/grammar/{token_mask,protocol}.zig` is adapted from Sushi commits 0e1c0c5c and
 f6ec4c46. The vectorized RGBA composite, placeholder scan, and M-RoPE row fills in
 `src/host/media/{decode,encode,placeholders}.zig` and `src/sdk/vision/mrope.zig` are adapted
-from Sushi commit 9fd0c37b.
+from Sushi commit 9fd0c37b. The INT8 NAX affine prefill kernels and hyper-connection mix kernel
+in `src/plugins/deepseek_v41/kernels/{trunk_int8,trunk_int8_header,trunk_int8_quant,hc_mix_nax}.metal`
+and `src/sdk/blocks/moe/gather_qmm_int8_nax.zig` (with its kernels under `src/kernels/moe/gather_qmm_int8_*.metal`)
+are adapted from Sushi's `affine_int8_nax` and `sushi_hc_mix_nax` under the MIT License.
 
 --------------------------------------------------------------------------------
 mlx-stream

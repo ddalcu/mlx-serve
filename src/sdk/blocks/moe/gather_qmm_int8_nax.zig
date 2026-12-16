@@ -183,3 +183,128 @@ test "dsv41 int8 routed prefill accepts only the served formats and keeps short 
     for ([_]c_int{ 1, 6, 128, 596, 1024, 8191 }) |m| try std.testing.expect(!takes(m, m * 6, 384));
     try std.testing.expect(takes(8192, 49152, 384));
 }
+
+test "gather_qmm_int8_nax: agrees with bf16 gather_qmm + clampedSwiGLU on cosine and rms" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const w8a8 = @import("../dit/w8a8.zig");
+    const clampedSwiGLU = @import("../mlp/activations.zig").clampedSwiGLU;
+    const s = mlx.gpuStream();
+    var g = ops.Graph.init(std.testing.allocator, s);
+    defer g.deinit();
+
+    const experts: c_int = 4;
+    const tokens: c_int = 128;
+    const topk: c_int = 2;
+    const m: c_int = tokens * topk;
+    const k: c_int = 256;
+    const inter: c_int = 128;
+
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 8192));
+    var xf = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(xf);
+    try mlx.check(mlx.mlx_random_normal(&xf, &[_]c_int{ tokens, 1, k }, 3, .float32, 0.0, 1.0, key, s));
+    const x = try g.call(mlx.mlx_astype, .{ xf, .bfloat16 });
+
+    var gu_key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gu_key);
+    try mlx.check(mlx.mlx_random_key(&gu_key, 8193));
+    var gu_f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gu_f);
+    try mlx.check(mlx.mlx_random_normal(&gu_f, &[_]c_int{ experts, 2 * inter, k }, 3, .float32, 0.0, 0.1, gu_key, s));
+    const gu_bf = try g.call(mlx.mlx_astype, .{ gu_f, .bfloat16 });
+
+    var dn_key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dn_key);
+    try mlx.check(mlx.mlx_random_key(&dn_key, 8194));
+    var dn_f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(dn_f);
+    try mlx.check(mlx.mlx_random_normal(&dn_f, &[_]c_int{ experts, k, inter }, 3, .float32, 0.0, 0.1, dn_key, s));
+    const dn_bf = try g.call(mlx.mlx_astype, .{ dn_f, .bfloat16 });
+
+    var rows_buf: [tokens * topk]u32 = undefined;
+    var ids_buf: [tokens * topk]u32 = undefined;
+    var wt_buf: [tokens * topk]f32 = undefined;
+    var pos: usize = 0;
+    for (0..@as(usize, @intCast(experts))) |e| {
+        for (0..@as(usize, @intCast(m / experts))) |j| {
+            rows_buf[pos] = @intCast((e * 31 + j) % @as(usize, @intCast(tokens)));
+            ids_buf[pos] = @intCast(e);
+            wt_buf[pos] = 0.25 + 0.01 * @as(f32, @floatFromInt(j % 50));
+            pos += 1;
+        }
+    }
+    const rows = try g.keep(mlx.mlx_array_new_data(&rows_buf, &[_]c_int{m}, 1, .uint32));
+    const ids = try g.keep(mlx.mlx_array_new_data(&ids_buf, &[_]c_int{m}, 1, .uint32));
+    const wt = try g.keep(mlx.mlx_array_new_data(&wt_buf, &[_]c_int{m}, 1, .float32));
+    const wt3 = try g.call(mlx.mlx_reshape, .{ wt, &[_]c_int{ m, 1, 1 }, 3 });
+    const x_sorted = try g.call(mlx.mlx_take_axis, .{ x, rows, 0 });
+
+    for ([_]Format{
+        .{ .bits = 2, .group = 64 },
+        .{ .bits = 3, .group = 64 },
+        .{ .bits = 3, .group = 128 },
+        .{ .bits = 4, .group = 64 },
+    }) |fmt| {
+        var guv = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(guv);
+        try mlx.check(mlx.mlx_quantize(&guv, gu_bf, mlx.mlx_optional_int.some(@intCast(fmt.group)), mlx.mlx_optional_int.some(@intCast(fmt.bits)), "affine", .{ .ctx = null }, s));
+        const gu: Bank = .{
+            .w = try g.call(mlx.mlx_vector_array_get, .{ guv, 0 }),
+            .scales = try g.call(mlx.mlx_vector_array_get, .{ guv, 1 }),
+            .biases = try g.call(mlx.mlx_vector_array_get, .{ guv, 2 }),
+            .fmt = fmt,
+        };
+
+        var dnv = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(dnv);
+        try mlx.check(mlx.mlx_quantize(&dnv, dn_bf, mlx.mlx_optional_int.some(@intCast(fmt.group)), mlx.mlx_optional_int.some(@intCast(fmt.bits)), "affine", .{ .ctx = null }, s));
+        const down: Bank = .{
+            .w = try g.call(mlx.mlx_vector_array_get, .{ dnv, 0 }),
+            .scales = try g.call(mlx.mlx_vector_array_get, .{ dnv, 1 }),
+            .biases = try g.call(mlx.mlx_vector_array_get, .{ dnv, 2 }),
+            .fmt = fmt,
+        };
+
+        const got = try g.keep(try run(x, rows, ids, wt, gu, down, 7, s));
+
+        const gu_ref = try g.call(mlx.mlx_gather_qmm, .{
+            x_sorted,
+            gu.w,
+            gu.scales,
+            gu.biases,
+            mlx.mlx_array{ .ctx = null },
+            ids,
+            true,
+            mlx.mlx_optional_int.some(@intCast(fmt.group)),
+            mlx.mlx_optional_int.some(@intCast(fmt.bits)),
+            "affine",
+            mlx.mlx_array{ .ctx = null },
+            true,
+        });
+        const gate = try g.call(mlx.mlx_slice, .{ gu_ref, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ m, 1, inter }, 3, &[_]c_int{ 1, 1, 1 }, 3 });
+        const up = try g.call(mlx.mlx_slice, .{ gu_ref, &[_]c_int{ 0, 0, inter }, 3, &[_]c_int{ m, 1, 2 * inter }, 3, &[_]c_int{ 1, 1, 1 }, 3 });
+        const act_f = try g.keep(try clampedSwiGLU(s, gate, up, 7.0));
+        const act_w = try g.call(mlx.mlx_multiply, .{ try g.call(mlx.mlx_astype, .{ act_f, .float32 }), wt3 });
+        const act = try g.call(mlx.mlx_astype, .{ act_w, .bfloat16 });
+        const want = try g.call(mlx.mlx_gather_qmm, .{
+            act,
+            down.w,
+            down.scales,
+            down.biases,
+            mlx.mlx_array{ .ctx = null },
+            ids,
+            true,
+            mlx.mlx_optional_int.some(@intCast(fmt.group)),
+            mlx.mlx_optional_int.some(@intCast(fmt.bits)),
+            "affine",
+            mlx.mlx_array{ .ctx = null },
+            true,
+        });
+
+        const ag = try w8a8.agreement(got, want, s);
+        try std.testing.expect(ag.cos > 0.998);
+        try std.testing.expect(@abs(ag.rms_ratio - 1.0) < 0.015);
+    }
+}

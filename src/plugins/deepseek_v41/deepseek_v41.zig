@@ -35,6 +35,7 @@ const dsv4 = @import("../deepseek_v4/deepseek_v4.zig");
 const streamed = @import("../../sdk/weights/streamed.zig");
 const dkern = @import("decode/decode.zig");
 const device = @import("../../mlx/device.zig");
+const spec_rounds = @import("../../sdk/spec/rounds.zig");
 /// A pack an outside quant plugin reads: its linears and resident banks run on the plugin.
 const outside = @import("../../sdk/quant/outside.zig");
 /// the embed_pread.zig (the embedding pread): the embedding table read from the pack per lookup.
@@ -8673,10 +8674,47 @@ pub fn fusedVerify(m: *const Dsv41Model) bool {
         m.streamed == null and compiledAt(m, dkern.max_rows);
 }
 
+/// Resident Flash verifies share the dense projections across rows. Scale the
+/// relative costs to the observed plain step and keep tail increments past 6 rows.
+pub const fused_verify_ratio = [_]f32{ 0, 1, 1.23, 1.48, 1.71, 1.88, 1.99 };
+/// Stage-draft share of one plain step on resident Flash trunks.
+pub const fused_stage_share: f32 = 0.18;
+
+pub fn fusedVerifyCosts(base: spec_rounds.Costs, plain_ms: f32) spec_rounds.Costs {
+    var out = base;
+    const last = fused_verify_ratio.len - 1;
+    const offset = out[last] - plain_ms * fused_verify_ratio[last];
+    for (out[last + 1 ..]) |*v| v.* -= offset;
+    for (out[0..fused_verify_ratio.len], fused_verify_ratio) |*v, scale| v.* = plain_ms * scale;
+    return out;
+}
+
+/// Every prefix, including t1 alone, pays the stage forward on resident Flash trunks.
+pub fn fusedStageCosts(base: spec_rounds.Costs, plain_ms: f32) spec_rounds.Costs {
+    var out = fusedVerifyCosts(base, plain_ms);
+    for (out[1..]) |*ms| ms.* += fused_stage_share * plain_ms;
+    return out;
+}
+
 /// Keep the full suffix match for copy admission, then fit t1 and its continuation in blockFused.
 /// Grouped verifies use a separate batched forward with its own row budget.
 pub fn singleCopyDrafts(m: *const Dsv41Model, matched: usize) usize {
     return if (fusedVerify(m)) @min(matched, dkern.max_rows - 1) else matched;
+}
+
+test "dsv41 fused verify costs keep a likely continuation past the fourth row" {
+    var base: spec_rounds.Costs = undefined;
+    base[0] = 0;
+    for (1..spec_rounds.MAX_ROWS + 1) |r| base[r] = 10.0 + @as(f32, @floatFromInt(r - 1)) * 4.5;
+    const p = [_]f32{ 0.90, 0.85, 0.82, 0.75, 0.65 };
+    const c = fusedVerifyCosts(base, 10);
+    try testing.expectEqual(@as(f32, 10), c[1]);
+    try testing.expectApproxEqAbs(@as(f32, 19.9), c[6], 0.01);
+    for (c[1..], c[0..spec_rounds.MAX_ROWS]) |hi, lo| try testing.expect(hi > lo);
+    try testing.expectEqual(@as(u32, 6), spec_rounds.chooseRows(&p, &c).rows);
+    try testing.expectEqual(@as(u32, 4), spec_rounds.chooseRows(&.{ 0.90, 0.85, 0.82, 0.01, 0.99 }, &c).rows);
+    const st = fusedStageCosts(base, 10);
+    for (st[1..], c[1..]) |s, v| try testing.expectApproxEqAbs(v + 1.8, s, 1e-4);
 }
 
 fn verifyDraftsFor(decode_ids: ?usize, top_k: usize) usize {
