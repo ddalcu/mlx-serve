@@ -1102,8 +1102,9 @@ fn sameValues(g: *ops.Graph, x: Array, y: Array) !bool {
 }
 
 /// DSpark rounds through the generator (the fixture's peaked head makes drafts agree: rounds accept none, some and
-/// all) on `machine`: each round's tokens, accepted drafts, next token and position equal the legacy shell's (the
-/// tape); at least `min_accepted` drafts accepted over the run.
+/// all) on `machine`: each round's tokens, accepted drafts, next token and position equal the tape; at least
+/// `min_accepted` drafts accepted over the run. The greedy tapes are the legacy shell's. The seeded-sampling tapes
+/// come from the served path: the Gumbel-Max verify draws differently from the legacy CPU acceptance chain.
 fn expectDspark(comptime P: type, machine: std.Io, files: []const sdk.fixture.File, sampling: SamplingParams, min_accepted: u64, tape: []const u8) !void {
     if (mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
