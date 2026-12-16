@@ -238,9 +238,9 @@ pub const MOE_TOPK_MAX: c_int = 16;
 pub const MoeTopKCli = struct {
     topk: ?c_int = null,
     token_alpha: ?bool = null,
-    warned: bool = false,
-    warned_w8a8: bool = false,
-    ignored_arch_logged: bool = false,
+    warned: std.atomic.Value(bool) = .init(false),
+    warned_w8a8: std.atomic.Value(bool) = .init(false),
+    ignored_arch_logged: std.atomic.Value(bool) = .init(false),
 };
 
 /// Process-wide under `-Dunits` (`sdk/util/shared.zig`): one copy in the host so CLI flags
@@ -273,10 +273,8 @@ pub const MoeTopKPolicy = struct {
     token_alpha: bool,
 };
 
-/// Resolve the active MoE top-k width and Watch Your Norms Eq. 4 denominator for a loaded model.
-/// Driven by `supported` (`Caps.moe_topk_override`) so SDK code never compares `model_type` strings.
-/// Per-model `override` (`model-settings.json`) outranks the process CLI flags; preserves `k_train`
-/// and canonicalizes `req == k_train` (or explicit `0`) to the stock path (`overridden = false`).
+/// Resolve active MoE top-k width and Eq. 4 norm denominator (`supported` = `Caps.moe_topk_override`).
+/// Per-model `override` outranks CLI flags; unset or `req == k_train` canonicalizes to stock (`overridden = false`).
 pub fn resolveMoeTopK(supported: bool, num_experts_per_tok: u32, num_experts: u32, override: MoeTopKOverride) MoeTopKPolicy {
     const k_train: c_int = std.math.cast(c_int, num_experts_per_tok) orelse {
         return .{ .k_train = 0, .k = 0, .k_norm = 0, .overridden = false, .token_alpha = false };
@@ -287,8 +285,7 @@ pub fn resolveMoeTopK(supported: bool, num_experts_per_tok: u32, num_experts: u3
         return .{ .k_train = k_train, .k = k_train, .k_norm = k_train, .overridden = false, .token_alpha = false };
     }
     if (!supported) {
-        if (!cli.ignored_arch_logged) {
-            cli.ignored_arch_logged = true;
+        if (!cli.ignored_arch_logged.swap(true, .acq_rel)) {
             log.warn("[moe] ignoring moe_topk={d} (model plugin does not support moe_topk_override)\n", .{req});
         }
         return .{ .k_train = k_train, .k = k_train, .k_norm = k_train, .overridden = false, .token_alpha = false };
@@ -299,8 +296,7 @@ pub fn resolveMoeTopK(supported: bool, num_experts_per_tok: u32, num_experts: u3
     const experts_c: c_int = std.math.cast(c_int, num_experts) orelse MOE_TOPK_MAX;
     const max_k: c_int = @min(MOE_TOPK_MAX, experts_c);
     if (req < 0 or req > max_k) {
-        if (!cli.warned) {
-            cli.warned = true;
+        if (!cli.warned.swap(true, .acq_rel)) {
             log.warn("[moe] ignoring invalid top-k override {d} (valid range 1..{d}); keeping k_train={d}\n", .{ req, max_k, k_train });
         }
         return .{ .k_train = k_train, .k = k_train, .k_norm = k_train, .overridden = false, .token_alpha = false };
@@ -453,6 +449,7 @@ pub fn moeRouterTopKCalibrated(
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "TOPKG", topk_group));
         }
         const scale_arr = mlx.mlx_array_new_float(route_scale);
+        if (scale_arr.ctx == null) return error.OutOfMemory;
         if (slot.cfg.ctx != null) _ = mlx.mlx_fast_metal_kernel_config_free(slot.cfg);
         if (slot.scale_arr.ctx != null) _ = mlx.mlx_array_free(slot.scale_arr);
         slot.* = .{ .cfg = config, .key = key, .scale_arr = scale_arr };

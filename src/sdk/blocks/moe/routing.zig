@@ -16,9 +16,7 @@ pub fn moeRoutingChain(router_logits: mlx.mlx_array, k: c_int, s: mlx.mlx_stream
     return moeRoutingChainCalibrated(router_logits, k, k, s);
 }
 
-/// Softmax top-k routing with optional Watch Your Norms Eq. 4 per-token norm calibration:
-/// selects the top `k` experts and divides their probabilities by the probability mass of the
-/// top `k_norm` experts (`p_i / M_{k_norm} = (p_i / M_k) * (M_k / M_{k_norm})`).
+/// Softmax top-k routing with optional Eq. 4 per-token norm calibration (`k_norm` mass in denominator).
 /// When `k_norm <= 0` or `k_norm == k`, runs standard top-k renormalization.
 pub fn moeRoutingChainCalibrated(router_logits: mlx.mlx_array, k: c_int, k_norm_in: c_int, s: mlx.mlx_stream) !MoeRouting {
     const k_norm: c_int = if (k_norm_in > 0) k_norm_in else k;

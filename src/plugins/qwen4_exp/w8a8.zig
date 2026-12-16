@@ -32,8 +32,7 @@ pub fn requested(c: *const Config, settings: []const u8) Mode {
     const pol = rk.resolveMoeTopK(c.num_experts > 0, c.num_experts_per_tok, c.num_experts, rk.moeTopKFromSettings(settings));
     if (pol.overridden) {
         const cli = rk.moeTopKCli();
-        if (!cli.warned_w8a8) {
-            cli.warned_w8a8 = true;
+        if (!cli.warned_w8a8.swap(true, .acq_rel)) {
             log.warn("[qwen4-w8a8] ignoring {s}: incompatible with moe_topk={d} (k_train={d})\n", .{ @tagName(mode), pol.k, pol.k_train });
         }
         return .off;

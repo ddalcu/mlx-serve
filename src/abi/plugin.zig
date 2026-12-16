@@ -1549,9 +1549,7 @@ test "abi plugin: caps fit one word with the generic defaults" {
     try testing.expect(c.prefix_cache and c.batch_per_slot_attn and c.batch_pads_kv and !c.batches_decode);
 }
 
-// Bar: `folds_prompt_tail` follows `lora`, `batches_prefill` follows it, `glp` follows that, and
-// `moe_topk_override` follows `glp`, so a caps word from a plugin built before them reads them unset,
-// and no bit after them is a cap.
+// Bar: `moe_topk_override` follows `glp` (which follows `batches_prefill`, `folds_prompt_tail`, `lora`), so older plugins read it unset.
 test "abi plugin: an older plugin's caps word ends at lora, and reads folds_prompt_tail unset" {
     try testing.expectEqual(@bitOffsetOf(Caps, "lora") + 1, @bitOffsetOf(Caps, "folds_prompt_tail"));
     try testing.expectEqual(@bitOffsetOf(Caps, "folds_prompt_tail") + 1, @bitOffsetOf(Caps, "batches_prefill"));

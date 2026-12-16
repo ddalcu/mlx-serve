@@ -15,6 +15,7 @@ pub const Known = error{
     GpuTimeout,
     InsufficientMemory,
     DistWorkerNotJoined,
+    MoeTopKOnPair,
     LoadFailed,
     NoDefaultModel,
     NotEnoughMemory,
@@ -69,6 +70,7 @@ test "err_name: a known name comes back as the same error; an unknown one keeps 
     try std.testing.expectEqual(error.EngineFailed, toError("InvalidQwen4Indexer"));
     // The engine's load tells a missing tower (vision off) from a failed load, across the module unit too.
     try std.testing.expectEqual(error.MissingVisionWeights, toError("MissingVisionWeights"));
+    try std.testing.expectEqual(error.MoeTopKOnPair, toError("MoeTopKOnPair"));
     try std.testing.expectEqualStrings("InvalidQwen4Indexer", last());
     try check(null);
 }

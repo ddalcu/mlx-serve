@@ -3,6 +3,7 @@
 //! head) runs `forwardQwen4With` and the batched GDN tick on each slot's caches.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const KVQuantConfig = @import("../../sdk/blocks/attention/kv_quant.zig").KVQuantConfig;
 const abi = @import("../../abi/plugin.zig");
 const quant_abi = @import("../../abi/quant.zig");
@@ -245,6 +246,13 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     errdefer m.scratch.deinit();
     m.cfg = try toModelConfig(gpa, config.of(ctx.parsed), ctx.model_dir.slice());
     errdefer m.cfg.deinit(gpa);
+    const moe_topk_ov = router_kernel.moeTopKFromSettings(ctx.settings_json.slice());
+    if ((distributed.serves(ctx.model_dir.slice()) or ctx.tp_size > 1) and
+        router_kernel.resolveMoeTopK(m.cfg.num_experts > 0, m.cfg.num_experts_per_tok, m.cfg.num_experts, moe_topk_ov).overridden)
+    {
+        log.err("[moe] qwen4_exp: moe_topk override is not served on a Thunderbolt pair\n", .{});
+        return error.MoeTopKOnPair;
+    }
     const taken = if (ctx.weights) |src| Resident.take(src) else null;
     m.weights = taken orelse try model.loadModelWeights(io, gpa, ctx.model_dir.slice(), &m.cfg, false);
     errdefer m.weights.deinit();
@@ -252,7 +260,6 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     // same plan here (the plugin's own load applies it itself).
     const armed = glp_stack.launchFor(ctx.model_dir.slice());
     defer if (armed) |a| glp_stack.releaseVector(a.vector);
-    const moe_topk_ov = router_kernel.moeTopKFromSettings(ctx.settings_json.slice());
     if (taken != null) if (try distributed.planFor(ctx.model_dir.slice(), &m.cfg)) |part| {
         // Each Mac of a pair loads under its own launch: a vector armed here would steer this Mac's part alone.
         if (armed != null) {
@@ -695,6 +702,50 @@ test "qwen4_exp resident bill: an embedded n-gram table's payload is not residen
     c.embedded_ngram = false;
     try std.testing.expect(residentBytes(&.{ .private = &c }, .of(dir), .{}, 1000, &out).isOk());
     try std.testing.expectEqual(@as(u64, 1000), out);
+}
+
+test "qwen4_exp load refuses moe_topk override on a Thunderbolt pair with named MoeTopKOnPair verdict" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    try td.dir.writeFile(io, .{ .sub_path = "config.json", .data = fixture.config_json });
+    try td.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = "0123" });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path[0..try td.dir.realPath(io, &path)];
+
+    const mem: sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = fixture.config_json }} };
+    const pd = mem.packDir();
+    var parsed: abi.Parsed = .{};
+    try std.testing.expect(table.parse(&pd, .of(fixture.config_json), .{}, null, false, &parsed).isOk());
+    defer table.free_parsed(&parsed);
+
+    var res = Resident.adopt(model.Weights.init(gpa));
+    defer res.deinit();
+    const src = res.source();
+
+    distributed.cluster_shared.get().group = .{ .io = io, .allocator = std.testing.allocator, .mode = .pipeline, .model = dir, .split = null };
+    defer distributed.cluster_shared.get().group = null;
+    distributed.cluster_shared.get().joined.store(false, .release);
+
+    var load_why: abi.Verdict = .{};
+    const lctx: abi.LoadCtx = .{
+        .parsed = &parsed,
+        .dir = &pd,
+        .model_dir = .of(dir),
+        .settings_json = .of("{\"moe_topk\":1}"),
+        .weights = &src,
+    };
+    try std.testing.expect(table.load(&lctx, &load_why) == null);
+    try std.testing.expectEqualStrings("MoeTopKOnPair", load_why.why.slice());
+    // Also refuses direct plugin loads with absent resident weights or independent tp_size > 1.
+    distributed.cluster_shared.get().group = null;
+    var tp_why: abi.Verdict = .{};
+    var tp_ctx = lctx;
+    tp_ctx.weights = null;
+    tp_ctx.tp_size = 2;
+    try std.testing.expect(table.load(&tp_ctx, &tp_why) == null);
+    try std.testing.expectEqualStrings("MoeTopKOnPair", tp_why.why.slice());
 }
 
 test "qwen4_exp tokenArray: a tensor rank's host ids for a prompt chunk wider than 4096 rows are one [1, n] array" {

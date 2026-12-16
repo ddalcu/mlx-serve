@@ -114,6 +114,8 @@ pub const Subject = struct {
     /// The widest block a speculative round verifies (`warmup.zig`).
     verify_rows: u32,
     kv_bits: u32,
+    moe_topk: u32 = 0,
+    moe_k_norm: u32 = 0,
 };
 
 extern "c" fn confstr(name: c_int, buf: ?[*]u8, len: usize) usize;
@@ -136,6 +138,7 @@ pub fn markerPath(buf: []u8, dir: []const u8, build: []const u8, os: []const u8,
         h.update("\x00");
     }
     h.update(std.mem.asBytes(&[_]u32{ s.verify_rows, s.kv_bits, FULL.len, LONGEST }));
+    if (s.moe_topk != 0 or s.moe_k_norm != 0) h.update(std.mem.asBytes(&[_]u32{ s.moe_topk, s.moe_k_norm }));
     return std.fmt.bufPrintSentinel(buf, "{s}mlx-serve-warm/{x:0>16}.{s}", .{ dir, h.final(), @tagName(kind) }, 0) catch null;
 }
 
@@ -615,6 +618,13 @@ test "markerPath: one marker a build, an OS build and a subject" {
     try testing.expect(!std.mem.eql(u8, base, markerPath(&bufs[4], "/cache/", "build-2", "27A1", s, .full).?));
     try testing.expect(!std.mem.eql(u8, base, markerPath(&bufs[5], "/cache/", "build-1", "27B2", s, .full).?));
     try testing.expect(!std.mem.eql(u8, base, markerPath(&bufs[5], "/cache/", "build-1", "27A1", s, .minimal).?));
+    other = s;
+    other.moe_topk = 6;
+    other.moe_k_norm = 6;
+    const k6_uncal = markerPath(&bufs[5], "/cache/", "build-1", "27A1", other, .full).?;
+    try testing.expect(!std.mem.eql(u8, base, k6_uncal));
+    other.moe_k_norm = 8;
+    try testing.expect(!std.mem.eql(u8, k6_uncal, markerPath(&bufs[4], "/cache/", "build-1", "27A1", other, .full).?));
 }
 
 test "remember: a marker written is a load that owes nothing" {

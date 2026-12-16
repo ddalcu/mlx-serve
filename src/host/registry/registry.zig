@@ -1363,12 +1363,13 @@ pub const ModelRegistry = struct {
     /// Merge note: this arm came from the branch's
     /// `scheduler.loadErrorFor`, which this function replaced — the name-based
     /// half survived the refactor, the second name did not.
-    pub fn loadErrorFromName(name: ?[]const u8) error{ LoadFailed, InsufficientMemory, DistWorkerNotJoined, GpuTimeout } {
+    pub fn loadErrorFromName(name: ?[]const u8) error{ LoadFailed, InsufficientMemory, DistWorkerNotJoined, GpuTimeout, MoeTopKOnPair } {
         if (name) |n| {
             if (std.mem.eql(u8, n, "GpuTimeout")) return error.GpuTimeout;
             if (std.mem.eql(u8, n, "InsufficientMemory")) return error.InsufficientMemory;
             if (std.mem.eql(u8, n, "OutOfMemory")) return error.InsufficientMemory;
             if (std.mem.eql(u8, n, "DistWorkerNotJoined")) return error.DistWorkerNotJoined;
+            if (std.mem.eql(u8, n, "MoeTopKOnPair")) return error.MoeTopKOnPair;
         }
         return error.LoadFailed;
     }
@@ -1384,6 +1385,8 @@ pub const ModelRegistry = struct {
         try std.testing.expectEqual(error.DistWorkerNotJoined, loadErrorFromName("DistWorkerNotJoined"));
         // So does a GPU timeout: the load is retried once memory settles.
         try std.testing.expectEqual(error.GpuTimeout, loadErrorFromName("GpuTimeout"));
+        // So does a Thunderbolt-pair moe_topk refusal: surfaced as a named 400.
+        try std.testing.expectEqual(error.MoeTopKOnPair, loadErrorFromName("MoeTopKOnPair"));
         // Everything else stays a load failure — guessing a diagnosis is worse
         // than reporting the honest generic one.
         try std.testing.expectEqual(error.LoadFailed, loadErrorFromName("FileNotFound"));

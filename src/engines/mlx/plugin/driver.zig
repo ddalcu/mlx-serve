@@ -1190,7 +1190,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
             return error.InsufficientMemory;
         }
         log.err("[plugin] {s}: load failed: {s}\n", .{ b.table.name.slice(), why.why.slice() });
-        return if (std.mem.eql(u8, why.why.slice(), "MissingWeight")) error.MissingWeight else error.PluginLoadFailed;
+        return pluginLoadError(why);
     };
     errdefer b.table.unload(m);
     if (config.served) |r| {
@@ -2728,7 +2728,20 @@ test "plugin driver: the load settings decline a plugin's accelerators only wher
     c = .{ .lm_head_mxfp8_override = false, .mtp_override = false, .int8_prefill_override = false, .qwen4_w8a8_override = .experts, .moe_topk_override = std.math.maxInt(u32), .moe_token_alpha_override = true, .stream_experts_override = .{ .rows = std.math.maxInt(u32) }, .ctx_override = std.math.maxInt(u32), .accel_declined = true };
     const full = loadSettings(&buf, &c);
     try std.testing.expect(std.mem.indexOf(u8, full, "\"accel\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, full, "\"moe_topk\":") != null);
     try std.testing.expect(std.mem.indexOf(u8, full, "\"moe_token_alpha\":true") != null);
+}
+
+fn pluginLoadError(why: abi.Verdict) anyerror {
+    if (std.mem.eql(u8, why.why.slice(), "MissingWeight")) return error.MissingWeight;
+    if (std.mem.eql(u8, why.why.slice(), "MoeTopKOnPair")) return error.MoeTopKOnPair;
+    return error.PluginLoadFailed;
+}
+
+test "plugin driver: pluginLoadError preserves MissingWeight and MoeTopKOnPair" {
+    try std.testing.expectEqual(error.MissingWeight, pluginLoadError(abi.Verdict.named(.failed, "MissingWeight")));
+    try std.testing.expectEqual(error.MoeTopKOnPair, pluginLoadError(abi.Verdict.named(.failed, "MoeTopKOnPair")));
+    try std.testing.expectEqual(error.PluginLoadFailed, pluginLoadError(abi.Verdict.named(.failed, "Other")));
 }
 
 test "driver: a DeepSeek-V4.1 pack's vision, aligner and image rows move to the tower; its trunk stays" {

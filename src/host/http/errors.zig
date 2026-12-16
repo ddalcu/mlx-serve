@@ -329,6 +329,9 @@ pub const gpu_context_lost_message =
 pub const gpu_timeout_load_message =
     "The GPU timed out while loading the model, as it can while macOS makes room in memory. Retry the request; the next one loads it again.";
 
+pub const moe_topk_on_pair_message =
+    "MoE top-k overrides (--moe-topk / moe_topk) are not supported on a Thunderbolt pair: remove the override or set moe_topk to 0 / k_train.";
+
 /// Body text for a context-overflow 400, in a caller-owned buffer.
 ///
 /// The COUNTS are the point. "Prompt exceeds maximum context length" tells a
@@ -382,6 +385,7 @@ pub fn sendEnsureLoadedError(allocator: std.mem.Allocator, stream: *Conn, sched:
         error.DistWorkerNotJoined => try sendErrorResponse(allocator, stream, "503 Service Unavailable", "worker_not_joined", "This model is served with a second Mac that has not joined: start `mlx-serve worker` there, then retry", 503),
         error.GpuContextLost => try sendErrorResponse(allocator, stream, "503 Service Unavailable", "gpu_context_lost", gpu_context_lost_message, 503),
         error.GpuTimeout => try sendErrorResponse(allocator, stream, "503 Service Unavailable", "gpu_timeout", gpu_timeout_load_message, 503),
+        error.MoeTopKOnPair => try sendErrorResponse(allocator, stream, "400 Bad Request", "moe_topk_on_pair", moe_topk_on_pair_message, 400),
         // Other errors (CPU-side preload failures like FileNotFound on a
         // missing tokenizer.json, JSON parse errors on a malformed
         // config.json, etc.) bubble out of `preloadCpuState`. Surface a
@@ -814,4 +818,33 @@ test "a wrong-model 400 after an unknown-id fallback names the id, not the defau
     // An id too long for the buffer still gets the default's own message rather than none.
     const long: [1024]u8 = @splat('x');
     try t.expectEqualStrings(own, wrongModelMessage(&buf, &long, own));
+}
+
+test "sendEnsureLoadedError sends an actionable 400 body for error.MoeTopKOnPair" {
+    const t = std.testing;
+    var sv: [2]std.posix.fd_t = undefined;
+    try t.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+    var s0_open = true;
+    defer if (s0_open) {
+        _ = std.c.close(sv[0]);
+    };
+    defer _ = std.c.close(sv[1]);
+
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = undefined } }, t.io);
+    try sendEnsureLoadedError(t.allocator, &conn, undefined, "model-id", error.MoeTopKOnPair);
+    _ = std.c.close(sv[0]);
+    s0_open = false;
+
+    var buf: [1024]u8 = undefined;
+    var total: usize = 0;
+    while (total < buf.len) {
+        const n = std.c.read(sv[1], buf[total..].ptr, buf.len - total);
+        if (n <= 0) break;
+        total += @intCast(n);
+    }
+    const wire = buf[0..total];
+    try t.expect(std.mem.indexOf(u8, wire, "HTTP/1.1 400 Bad Request") != null);
+    try t.expect(std.mem.indexOf(u8, wire, "\"type\":\"moe_topk_on_pair\"") != null);
+    try t.expect(std.mem.indexOf(u8, wire, "Thunderbolt pair") != null);
 }

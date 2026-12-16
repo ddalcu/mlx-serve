@@ -52,7 +52,6 @@ const gatherQmvGateUpEnabled = gather_qmv.gatherQmvGateUpEnabled;
 const router_kernel = @import("../../../sdk/blocks/moe/router_kernel.zig");
 const RouterGate = router_kernel.RouterGate;
 const moeRouterFusedEnabled = router_kernel.moeRouterFusedEnabled;
-const moeRouterTopK = router_kernel.moeRouterTopK;
 const moeRouterTopKCalibrated = router_kernel.moeRouterTopKCalibrated;
 const routing = @import("../../../sdk/blocks/moe/routing.zig");
 const MoeRouting = routing.MoeRouting;

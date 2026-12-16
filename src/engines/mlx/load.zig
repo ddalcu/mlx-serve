@@ -1,6 +1,11 @@
 //! MLX model load on the inference thread.
 
 const std = @import("std");
+const builtin = @import("builtin");
+const abi = @import("../../abi/plugin.zig");
+const plugin_config = @import("plugin/config.zig");
+const Tokenizer = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer;
+const ChatConfig = @import("../../host/chat/chat.zig").ChatConfig;
 const modules = @import("modules/call.zig");
 const env = @import("../../env.zig");
 const mlx = @import("../../mlx/ffi.zig");
@@ -107,6 +112,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         try doLoadGenOnInferenceThread(sch, params, modality);
         return;
     }
+    try refusePairMoeTopk(params.model_dir, params.config);
     const model_bytes = try fitAccel(sch, params, params.resident_model_bytes orelse blk: {
         const scanned = try residentModelDiskBytes(sch.allocator, sch.io, params.model_dir, params.config);
         break :blk residentGateBytes(scanned, params.entry.bytes_on_disk, .mlx_text).?;
@@ -203,19 +209,6 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // Weights — first mlx call. Binds the stream on this thread.
     const weights_ptr = try sch.allocator.create(Weights);
     errdefer sch.allocator.destroy(weights_ptr);
-    // Refuse incompatible per-launch/model MoE top-k overrides before `planFor` asks Thunderbolt workers to load shards.
-    if (params.config.plugin != null and distributed.serves(params.model_dir)) {
-        const moe_pol = router_kernel.resolveMoeTopK(
-            params.config.caps().moe_topk_override,
-            params.config.num_experts_per_tok,
-            params.config.num_experts,
-            .{ .topk = params.config.moe_topk_override, .token_alpha = params.config.moe_token_alpha_override },
-        );
-        if (moe_pol.overridden) {
-            log.err("[moe] {s}: moe_topk override is not served on a Thunderbolt pair\n", .{params.model_dir});
-            return error.MoeTopKOnPair;
-        }
-    }
     // A Thunderbolt pair plans the model before it loads (a type with no multi-Mac path is refused by name there).
     if (params.config.plugin != null) _ = try distributed.planFor(params.model_dir, params.config);
     // A served plugin reads the pack's tensors itself (`plugin/driver.zig`): the entry's map holds only the vision
@@ -840,11 +833,19 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         else
             0;
         verify_rows = @max(8, sidecar_rows, head_rows) + 1;
+        const warm_moe = router_kernel.resolveMoeTopK(
+            params.config.caps().moe_topk_override,
+            params.config.num_experts_per_tok,
+            params.config.num_experts,
+            .{ .topk = params.config.moe_topk_override, .token_alpha = params.config.moe_token_alpha_override },
+        );
         warm_marker = warm_requests.owed(&warm_marker_buf, if (params.warmup_full) .full else .minimal, .{
             .model_path = params.entry.path,
             .model_type = params.config.model_type,
             .verify_rows = verify_rows,
             .kv_bits = kv_quant_config.bits,
+            .moe_topk = if (warm_moe.overridden) @intCast(warm_moe.k) else 0,
+            .moe_k_norm = if (warm_moe.overridden) @intCast(warm_moe.k_norm) else 0,
         });
         // The sweep runs here only ahead of the full plan; the minimal one runs it once the model is ready.
         xfm_ptr.warmup(if (params.warmup_full and warm_marker != null) verify_rows else 0) catch |err| {
@@ -1229,6 +1230,21 @@ fn configuredPackFiles(a: std.mem.Allocator, names: *std.ArrayList([]const u8), 
     }
 }
 
+/// Refuse incompatible MoE top-k overrides on a Thunderbolt pair before `distributed.planFor` messages workers.
+pub fn refusePairMoeTopk(model_dir: []const u8, config: *const model_mod.ModelConfig) !void {
+    if (config.plugin == null or !distributed.serves(model_dir)) return;
+    const moe_pol = router_kernel.resolveMoeTopK(
+        config.caps().moe_topk_override,
+        config.num_experts_per_tok,
+        config.num_experts,
+        .{ .topk = config.moe_topk_override, .token_alpha = config.moe_token_alpha_override },
+    );
+    if (moe_pol.overridden) {
+        log.err("[moe] {s}: moe_topk override is not served on a Thunderbolt pair\n", .{model_dir});
+        return error.MoeTopKOnPair;
+    }
+}
+
 /// The towers of a plugin that declares media hooks, over its loaded model.
 fn pluginMedia(a: std.mem.Allocator, config: *const model_mod.ModelConfig, xfm: *const Transformer) ?plugin_media.PluginMedia {
     if (!config.plugin_media) return null;
@@ -1361,7 +1377,6 @@ test "module pack identity follows selected weights and token map precedence" {
 // Bar: a load whose accelerators do not fit as memory stands declines them and unloads no idle model for them; the
 // idle model's residency is the registry's, and the load is billed without the accelerators.
 test "fitAccel: a load whose accelerators do not fit declines them, and no idle model is unloaded for them" {
-    const abi = @import("../../abi/plugin.zig");
     const system = @import("../../sdk/util/system.zig");
     const T = struct {
         fn accel(_: *const abi.Parsed, _: abi.Str, settings_json: abi.Str, shards: u64, out: *u64) callconv(.c) abi.Verdict {
@@ -1378,7 +1393,7 @@ test "fitAccel: a load whose accelerators do not fit declines them, and no idle 
     const dir = buf[0..try tmp.dir.realPath(io, &buf)];
     const hooks: abi.WeightHooks = .{ .resident_bytes = &T.accel };
     const table: abi.ModelTable = .{ .name = .of("t"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = undefined, .weights = &hooks };
-    var binding: @import("plugin/config.zig").Binding = .{ .table = &table };
+    var binding: plugin_config.Binding = .{ .table = &table };
     var config: model_mod.ModelConfig = .{ .num_hidden_layers = 2, .hidden_size = 64, .plugin = &binding };
     const billed = try residentModelDiskBytes(a, io, dir, &config);
     try testing.expectEqual(@as(u64, 4 << 40), billed);
@@ -1474,4 +1489,68 @@ test "installRetainedCpuState: persists DFlash drafter_ctx_bytes_per_token acros
     cfg3.drafter_ctx_bytes_per_token = expected;
     installRetainedCpuState(&entry, .{ .config = cfg3, .tok = null, .chat_config = null }, null);
     try testing.expectEqual(@as(u64, 0), entry.config.?.drafter_ctx_bytes_per_token);
+}
+
+test "doLoadOnInferenceThread refuses moe_topk override on a Thunderbolt pair before planFor" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = "0123456789" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    const hooks: abi.WeightHooks = .{};
+    const T = struct {
+        fn bill(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
+            out.* = .{};
+        }
+    };
+    const table: abi.ModelTable = .{ .name = .of("t"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = &T.bill, .load = undefined, .unload = undefined, .forward = undefined, .cache = undefined, .weights = &hooks };
+    var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .moe_topk_override = true } } };
+    var config: model_mod.ModelConfig = .{
+        .num_hidden_layers = 2,
+        .hidden_size = 64,
+        .num_attention_heads = 4,
+        .num_key_value_heads = 2,
+        .head_dim = 32,
+        .num_experts = 4,
+        .num_experts_per_tok = 2,
+        .max_position_embeddings = 1024,
+        .moe_topk_override = 1,
+        .plugin = &binding,
+    };
+
+    var sch: Scheduler = undefined;
+    sch.allocator = a;
+    sch.io = io;
+    sch.registry = try model_registry_mod.ModelRegistry.init(a, io, null, 4, 0, null);
+    defer sch.registry.deinit();
+    sch.warm_queue = .empty;
+    sch.hot_prefix_cache = null;
+    const entry = try sch.registry.registerStub("pair-moe", dir, 10);
+
+    const saved_skip = scheduler_mod.skip_mem_preflight;
+    scheduler_mod.skip_mem_preflight = true;
+    defer scheduler_mod.skip_mem_preflight = saved_skip;
+
+    distributed.cluster_shared.get().group = .{ .io = io, .allocator = a, .mode = .pipeline, .model = dir, .split = null };
+    defer distributed.cluster_shared.get().group = null;
+    distributed.cluster_shared.get().joined.store(false, .release);
+
+    var tok: Tokenizer = undefined;
+    var chat_cfg: ChatConfig = undefined;
+    const load_params: scheduler_mod.LoadParams = .{
+        .registry = sch.registry,
+        .entry = entry,
+        .config = &config,
+        .tok = &tok,
+        .chat_config = &chat_cfg,
+        .model_dir = dir,
+        .resident_model_bytes = 10,
+        .no_drafter = true,
+        .mtp_enabled = false,
+    };
+    try testing.expectError(error.MoeTopKOnPair, doLoadOnInferenceThread(&sch, load_params));
 }

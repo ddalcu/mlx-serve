@@ -163,11 +163,11 @@ fn loadFailureCause(err: anyerror, had_error: bool) anyerror {
     return err;
 }
 
-/// A refusal the user fixes outside the pack (free memory, start the worker Mac) or a GPU timeout leaves
-/// the entry `.unloaded`: in `.error_state` every retry would fail fast until a server restart.
+/// A refusal the user fixes outside the pack (free memory, start the worker Mac, edit model-settings.json)
+/// or a GPU timeout leaves the entry `.unloaded`: in `.error_state` retries would fail fast until restart.
 fn failureRetries(name: []const u8) bool {
     return switch (model_registry_mod.ModelRegistry.loadErrorFromName(name)) {
-        error.InsufficientMemory, error.DistWorkerNotJoined, error.GpuTimeout => true,
+        error.InsufficientMemory, error.DistWorkerNotJoined, error.GpuTimeout, error.MoeTopKOnPair => true,
         error.LoadFailed => false,
     };
 }
@@ -242,6 +242,7 @@ test "a load refused for memory or an absent worker Mac is retried by the next r
     try std.testing.expect(!failureRetries("MissingWeight"));
     try std.testing.expect(!failureRetries("DistWorkerMissingModel"));
     try std.testing.expect(failureRetries("GpuTimeout"));
+    try std.testing.expect(failureRetries("MoeTopKOnPair"));
     try std.testing.expect(!failureRetries("PluginLoadFailed"));
 }
 

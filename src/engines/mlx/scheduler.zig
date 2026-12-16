@@ -70,6 +70,7 @@ const io_util = @import("../../sdk/util/io_util.zig");
 const status = @import("../../host/status.zig");
 const dsv41_mod = @import("../../plugins/deepseek_v41/deepseek_v41.zig");
 const sleep_inhibit = @import("runtime/sleep_inhibit.zig");
+const load_mod = @import("load.zig");
 
 const Transformer = transformer_mod.Transformer;
 const KVCache = transformer_mod.KVCache;
@@ -893,6 +894,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     const media_peak = mediaPeakFor(self, entry);
     const engine_bills = owned.gguf == null and @import("../../host/plugins/loader.zig").engineServes(entry.path);
     const mlx_text = owned.gguf == null and gen_mod.modalityFromType(owned.config.model_type) == null and !engine_bills;
+    if (mlx_text) try load_mod.refusePairMoeTopk(entry.path, owned.config);
     const validated_model_bytes: ?u64 = if (mlx_text)
         residentModelDiskBytes(self.allocator, self.io, entry.path, owned.config) catch |err| {
             self.registry.mutex.lockUncancelable(self.io);

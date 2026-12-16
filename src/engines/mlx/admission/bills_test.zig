@@ -1063,8 +1063,7 @@ test "prefillFfnWidth: a declared MoE width beats the struct default, which is o
     bare.shared_expert_intermediate_size = 0;
     try t.expectEqual(@as(u64, 15360), prefillFfnWidth(&bare));
 
-    // When Qwen4 MoE expands active experts (--moe-topk 16 on k_train=8), prefill bills the larger width;
-    // when reducing (--moe-topk 4), it stays conservative at k_train.
+    // Expanding top-k bills the expanded width; reducing stays conservative at k_train.
     const prev_cli = rk.moeTopKCli().*;
     defer rk.moeTopKCli().* = prev_cli;
     var qwen4 = bare;

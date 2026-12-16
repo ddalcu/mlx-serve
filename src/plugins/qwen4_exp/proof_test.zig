@@ -21,6 +21,9 @@ const q4 = @import("plugin.zig");
 const fixture = @import("fixture.zig");
 const Oracle = @import("oracle_test.zig").Oracle;
 const weights_util = @import("../../engines/mlx/load/weights.zig");
+const gguf_core = @import("../../sdk/quant/gguf/core.zig");
+const gguf_kernels = @import("../../sdk/quant/gguf/kernels.zig");
+const QuantParams = @import("../../sdk/quant/params.zig").QuantParams;
 
 const testing = std.testing;
 const Array = mlx.mlx_array;
@@ -520,7 +523,7 @@ test "qwen4_exp plugin: a per-expert gate scale equals the gate projection scale
     }
 }
 
-test "qwen4_exp plugin: moe_topk=1 single-token decode works on sorted gate-scale and unsorted paths" {
+test "qwen4_exp plugin: moe_topk=1 single-token decode works on sorted gate-scale, unsorted, and ggufSwiGLU paths" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -531,7 +534,8 @@ test "qwen4_exp plugin: moe_topk=1 single-token decode works on sorted gate-scal
     {
         const t = try Twin.open(try fixture.filesWith(arena.allocator(), 64, .bf16, .{ .gate_expert_scale = 2.0 }));
         defer t.close();
-        t.inner().moe_topk_override = .{ .topk = 1 };
+        t.xfm.moe_topk_override = .{ .topk = 1 };
+        try testing.expectEqual(@as(c_int, 1), t.xfm.effectiveMoeTopK().k);
         const mw = &t.xfm.moe_layers[0].mlp.moe;
         const bound = mw.*;
         const doubled = try scaled(mw.switch_gate_w, 2.0);
@@ -545,6 +549,73 @@ test "qwen4_exp plugin: moe_topk=1 single-token decode works on sorted gate-scal
         const want = try folded;
         defer _ = mlx.mlx_array_free(want);
         try testing.expect(try relErr(with, want) < 1e-2);
+    }
+
+    // Plain bf16 (no gate_expert_scale, no switch_gate_s) runs the unsorted [B, S, K] arm (moe.zig:812-858).
+    {
+        const t = try Twin.open(try fixture.files(arena.allocator(), 65, .bf16));
+        defer t.close();
+        const mw = &t.xfm.moe_layers[0].mlp.moe;
+        try testing.expect(mw.gate_expert_scale.ctx == null and mw.switch_gate_s.ctx == null);
+        const ones_f32 = [_]f32{ 1.0, 1.0, 1.0, 1.0 };
+        const ones32 = mlx.mlx_array_new_data(&ones_f32, &[_]c_int{4}, 1, .float32);
+        defer _ = mlx.mlx_array_free(ones32);
+        var id_scale = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(id_scale);
+        try mlx.check(mlx.mlx_astype(&id_scale, ones32, .bfloat16, mlx.gpuStream()));
+        for ([_]bool{ false, true }) |alpha| {
+            t.xfm.moe_topk_override = .{ .topk = 1, .token_alpha = alpha };
+            const pol = t.xfm.effectiveMoeTopK();
+            try testing.expectEqual(@as(c_int, 1), pol.k);
+            try testing.expectEqual(@as(c_int, if (alpha) 2 else 1), pol.k_norm);
+            const unsorted_out = try routedOut(&t.xfm, x);
+            defer _ = mlx.mlx_array_free(unsorted_out);
+            const bound = mw.*;
+            mw.gate_expert_scale = id_scale;
+            const sorted_res = routedOut(&t.xfm, x);
+            mw.* = bound;
+            const sorted_out = try sorted_res;
+            defer _ = mlx.mlx_array_free(sorted_out);
+            try ops.expectBitEqual(unsorted_out, sorted_out);
+        }
+
+        // GGUF sorted SwiGLU at N=1 preserves [1, inter] instead of collapsing to 1-D.
+        if (mlx.metalKernelsAvailable()) {
+            const ty = gguf_core.quants.GgmlType.iq4_nl;
+            const n_exp: c_int = 4;
+            const n_rows: c_int = 32;
+            const in_dim: c_int = @intCast(ty.blockElems());
+            const rbytes: c_int = @intCast(gguf_kernels.rowBytes(ty, @intCast(in_dim)));
+            const bank_bytes = try testing.allocator.alloc(u8, @intCast(n_exp * n_rows * rbytes));
+            defer testing.allocator.free(bank_bytes);
+            @memset(bank_bytes, 0);
+            const w = mlx.mlx_array_new_data(bank_bytes.ptr, &[_]c_int{ n_exp, n_rows, rbytes }, 3, .uint8);
+            defer _ = mlx.mlx_array_free(w);
+            const tag: [1]bool = .{false};
+            const tag_len: c_int = @as(c_int, @intCast(@backingInt(ty))) + 1;
+            const sc_buf = try testing.allocator.alloc(bool, @intCast(tag_len));
+            defer testing.allocator.free(sc_buf);
+            @memcpy(sc_buf[0..1], &tag);
+            @memset(sc_buf[1..], false);
+            const sc = mlx.mlx_array_new_data(sc_buf.ptr, &[_]c_int{tag_len}, 1, .bool_);
+            defer _ = mlx.mlx_array_free(sc);
+            var gguf_mw = mw.*;
+            gguf_mw.switch_gate_w = w;
+            gguf_mw.switch_gate_s = sc;
+            gguf_mw.switch_up_w = w;
+            gguf_mw.switch_up_s = sc;
+            var x_slice = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x_slice);
+            try mlx.check(mlx.mlx_slice(&x_slice, x, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, 1, in_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, mlx.gpuStream()));
+            const idx_v: [1]u32 = .{0};
+            const idx = mlx.mlx_array_new_data(&idx_v, &[_]c_int{1}, 1, .uint32);
+            defer _ = mlx.mlx_array_free(idx);
+            const qp = QuantParams{ .bits = 4, .group_size = @intCast(in_dim), .mode = .gguf };
+            const act = (try t.inner().ggufSwiGLU(x_slice, &gguf_mw, qp, qp, idx)) orelse return error.TestUnexpectedResult;
+            defer _ = mlx.mlx_array_free(act);
+            try mlx.check(mlx.mlx_array_eval(act));
+            try testing.expectEqualSlices(c_int, &.{ 1, n_rows }, mlx.getShape(act));
+        }
     }
 }
 
