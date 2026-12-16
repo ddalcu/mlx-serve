@@ -27,6 +27,8 @@ const flash_attn = @import("prompt/flash_attn.zig");
 const scratch_attn = @import("prompt/scratch_attn.zig");
 const numerics = @import("numerics.zig");
 const ablation = @import("ablation.zig");
+const glp_stack = @import("../../sdk/weights/glp.zig");
+const dsv41_glp = @import("glp.zig");
 pub const config = @import("config.zig");
 
 pub const plugin = config.plugin;
@@ -326,8 +328,15 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     const probe_path = ablation.parseProbePath(env.span(.DSV41_PROBE));
     const tap_dir_on = if (env.span(.DSV41_TAP_DIR)) |setting| tapDir(setting) != null else false;
     const dspark_on = if ((tap_dir_on and tap_mode.capturesDecode()) or probe_path != null) false else dsv41.dsparkWanted(&m.cfg, pair, mtpSetting(ctx.settings_json.slice()));
+    const armed = glp_stack.launchFor(ctx.model_dir.slice());
+    defer if (armed) |a| glp_stack.releaseVector(a.vector);
+    if (armed != null and pair != null) {
+        std.log.err("[glp] deepseek_v41: a GLP vector is not served on a Thunderbolt pair", .{});
+        return error.GlpOnPair;
+    }
     m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dspark_on, .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
     errdefer m.mdl.deinit();
+    if (armed) |a| try dsv41_glp.arm(m.mdl, a);
     // The fused Markov chain's kernels compiled now, not in the first draft; a sharded draft holds only its rows of the
     // Markov head, which the fused chain's shape check refuses, and runs its own chain.
     if (m.mdl.dspark) |*w| if (!m.mdl.draft_shard) try @import("spec/markov.zig").warm(m.mdl.s, w.markov_embed, w.markov_head, w.conf, m.mdl.act, m.mdl.ds_block, m.mdl.cfg.hidden_size, true);
@@ -858,7 +867,7 @@ const aux_hooks = abi.AuxHooks{
 fn auxSettingsKey(mp: *anyopaque) callconv(.c) u64 {
     const m: *Model = @ptrCast(@alignCast(mp));
     const tp_size: usize = if (m.mdl.tp) |tp| tp.size else 0;
-    return numerics.key(m.flash_mode, numerics.tpSumFor(tp_size, m.mdl.tp_sum));
+    return numerics.key(m.flash_mode, numerics.tpSumFor(tp_size, m.mdl.tp_sum), m.mdl.trunk_bits);
 }
 
 fn auxEnabled(mp: *anyopaque) callconv(.c) bool {
@@ -1067,6 +1076,10 @@ fn auxImportArrays(mp: *anyopaque, ids: abi.Span(u32), header: abi.Str, arrays: 
 /// (`dsv41.residentDiskBytes`); the `mtp` setting decides the DSpark stages.
 fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings_json: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
     out.* = dsv41.residentDiskBytes(gpa, model_dir.slice(), config.of(p), mtpSetting(settings_json.slice()), shards) catch |e| return Verdict.named(.failed, @errorName(e));
+    if (glp_stack.launchFor(model_dir.slice())) |armed| {
+        defer glp_stack.releaseVector(armed.vector);
+        out.* += dsv41_glp.residentBytes(armed);
+    }
     return .ok;
 }
 
@@ -1231,5 +1244,6 @@ test {
     _ = @import("contract.zig");
     _ = @import("decode/decode.zig");
     _ = @import("ablation_test.zig");
+    _ = @import("glp.zig");
     _ = ablation.probe;
 }

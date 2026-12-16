@@ -247,6 +247,7 @@ fn unpackTokenMap(map: []u32, raw: []const u8) !void {
 /// records (code bytes, then one e8m0 scale per 32), or an MLX affine
 /// table inside a safetensors shard (weight / scales / biases tensors).
 pub const Table = struct {
+    uploads: [6]Upload = @splat(.{}),
     fd: c_int,
     rows: u64,
     head_dim: u32,
@@ -262,7 +263,7 @@ pub const Table = struct {
     b_off: u64 = 0,
     /// The table sits in a shard the preflight bills (`preflight.modelDiskBytes`), so `shardBytes` takes it back out.
     in_shards: bool = false,
-    /// A prompt grid's rows read whole and past the page cache (`readDirect`); else span by span through it.
+    /// A streamed bank's grid reads the entire table selection past the page cache.
     direct: bool = false,
     /// The codes' own descriptor, which reads past the page cache (`openCodes`); -1: none.
     cfd: c_int = -1,
@@ -289,6 +290,26 @@ pub const Table = struct {
         self.past_cache.store(on and self.cfd >= 0, .release);
     }
 
+    /// Sample the longest n-grams across the chunk before deciding whether to overlap reads
+    /// with an extra encoder pass. A miss changes only the schedule, never the gathered rows.
+    pub fn promptWarm(self: *const Table, h: *const Hash, map: []const u32, ids: []const u32) bool {
+        if (self.cfd < 0 or self.mode != .mxfp8 or self.wlen != 256 or self.slen != 8 or ids.len < grid_rows) return false;
+        var sample: [16]u32 = undefined;
+        for (&sample, 0..) |*id, i| {
+            const end = (2 * i + 1) * ids.len / (2 * sample.len);
+            var comp: [MAX_NGRAM]u32 = undefined;
+            for (ids[end - h.max_ngram .. end], 0..) |t, j| comp[j] = if (t < map.len) map[t] else return false;
+            var rows: [MAX_LAYERS * MAX_COLS]u32 = undefined;
+            const last = h.max_ngram - 1;
+            h.rows(comp[0..last], comp[last..][0..1], rows[0 .. h.n_layers * h.cols()]);
+            id.* = rows[h.cols() - 1];
+        }
+        var w: [sample.len * 256]u8 = undefined;
+        var s: [sample.len * 8]u8 = undefined;
+        var held: [sample.len]bool = undefined;
+        return edec.take(self.fd, &sample, 256, 8, 0, &w, &s, &.{}, &held) == sample.len;
+    }
+
     fn wfd(self: *const Table) c_int {
         return if (self.past_cache.load(.acquire)) self.cfd else self.fd;
     }
@@ -300,7 +321,21 @@ pub const Table = struct {
         self.direct = true;
     }
 
+    const Upload = struct {
+        w: mlx.mlx_array = .{ .ctx = null },
+        s: mlx.mlx_array = .{ .ctx = null },
+    };
+
+    pub fn dropUploads(self: *Table) void {
+        for (&self.uploads) |*u| {
+            if (u.w.ctx != null) _ = mlx.mlx_array_free(u.w);
+            if (u.s.ctx != null) _ = mlx.mlx_array_free(u.s);
+            u.* = .{};
+        }
+    }
+
     pub fn close(self: *Table) void {
+        self.dropUploads();
         // the LRU let go of (its early reads in flight waited for).
         edec.forget(self.fd);
         // The direct Engram reads: the descriptor's block registration dropped with it.
@@ -524,20 +559,30 @@ pub const Table = struct {
     pub fn read(self: *const Table, gpa: std.mem.Allocator, ids: []const u32) !Raw {
         // A prompt's spans repeat rows (common n-grams): each distinct row is read once.
         if (ids.len > GCD_ROWS) if (try self.readDistinct(gpa, ids)) |r| return r;
-        return self.readAll(gpa, ids);
+        return self.readAll(gpa, ids, false);
     }
 
     /// `read` of the distinct ids, copied out to every position; null when no id repeats.
     fn readDistinct(self: *const Table, gpa: std.mem.Allocator, ids: []const u32) !?Raw {
         const n = ids.len;
-        const order = try gpa.alloc(u64, n);
-        defer gpa.free(order);
-        for (order, ids, 0..) |*o, id, i| o.* = (@as(u64, id) << 32) | i;
-        radixSortAsc(u64, 32, gpa, order);
         const uniq = try gpa.alloc(u32, n);
         defer gpa.free(uniq);
-        const slot = try gpa.alloc(u32, n);
+        const slot = try gpa.dupe(u32, ids);
         defer gpa.free(slot);
+        const nu = try distinctSlots(gpa, slot, uniq);
+        if (nu == n) return null;
+        const u = try self.readAll(gpa, uniq[0..nu], false);
+        defer u.deinit(gpa);
+        return try Prefetch.spanRows(gpa, self, u, slot);
+    }
+
+    /// Replace each id with its index in the sorted unique rows, so copying spans needs no binary searches.
+    fn distinctSlots(gpa: std.mem.Allocator, slot: []u32, uniq: []u32) !usize {
+        const n = slot.len;
+        const order = try gpa.alloc(u64, n);
+        defer gpa.free(order);
+        for (order, slot, 0..) |*o, id, i| o.* = (@as(u64, id) << 32) | i;
+        radixSortAsc(u64, 32, gpa, order);
         var nu: usize = 0;
         for (order) |o| {
             const id: u32 = @intCast(o >> 32);
@@ -547,37 +592,28 @@ pub const Table = struct {
             }
             slot[@as(u32, @truncate(o))] = @intCast(nu - 1);
         }
-        if (nu == n) return null;
-        const u = try self.readAll(gpa, uniq[0..nu]);
-        defer u.deinit(gpa);
-        const w = try gpa.alignedAlloc(u8, .@"4", n * self.wlen);
-        errdefer gpa.free(w);
-        const sc = try gpa.alignedAlloc(u8, .@"4", n * self.slen);
-        errdefer gpa.free(sc);
-        const bi = try gpa.alignedAlloc(u8, .@"4", if (self.mode == .affine) n * self.slen else 0);
-        for (slot, 0..) |k, i| {
-            @memcpy(w[i * self.wlen ..][0..self.wlen], u.w[k * self.wlen ..][0..self.wlen]);
-            @memcpy(sc[i * self.slen ..][0..self.slen], u.s[k * self.slen ..][0..self.slen]);
-            if (bi.len > 0) @memcpy(bi[i * self.slen ..][0..self.slen], u.b[k * self.slen ..][0..self.slen]);
-        }
-        return .{ .w = w, .s = sc, .b = bi };
+        return nu;
     }
 
-    /// The direct Engram reads: `ids` (sorted, distinct) read past the cache on up to `PAR_THREADS_DIRECT` threads,
-    /// each a contiguous run of them: a row's codes through the blocks that hold them, its scales (and biases) from the
-    /// block the run read last when it holds them, so neighbouring rows' scales cost one read. Rows in `ids`'s order.
-    /// `cap`: the threads the read may run on (at most `GRID_THREADS`).
+    /// Sorted distinct ids. Each worker takes a contiguous run so neighbours can share a scale block.
     fn readSorted(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, cap: usize) !Raw {
         const n = ids.len;
+        if (n > 0 and ids[n - 1] >= self.rows) return error.EngramRead;
         const w = try gpa.alignedAlloc(u8, .@"4", n * self.wlen);
         errdefer gpa.free(w);
         const sc = try gpa.alignedAlloc(u8, .@"4", n * self.slen);
         errdefer gpa.free(sc);
         const bi = try gpa.alignedAlloc(u8, .@"4", if (self.mode == .affine) n * self.slen else 0);
         errdefer gpa.free(bi);
+        const held = try gpa.alloc(bool, n);
+        defer gpa.free(held);
+        const bl = if (self.mode == .affine) self.slen else 0;
+        const hits = edec.take(self.fd, ids, self.wlen, self.slen, bl, w, sc, bi, held);
+        if (hits == n) return .{ .w = w, .s = sc, .b = bi };
         const Runs = struct {
             t: *const Table,
             ids: []const u32,
+            held: []const bool,
             w: []u8,
             s: []u8,
             b: []u8,
@@ -588,6 +624,7 @@ pub const Table = struct {
                 const tb = r.t;
                 const rec = tb.records();
                 for (first..last) |i| {
+                    if (r.held[i]) continue;
                     const row: u64 = r.ids[i];
                     if (rec) {
                         // a repacked table: the row's record, its codes then its scales, in one read
@@ -608,18 +645,19 @@ pub const Table = struct {
                 }
             }
         };
-        var runs: Runs = .{ .t = self, .ids = ids, .w = w, .s = sc, .b = bi };
-        const parts = std.math.clamp(n / PAR_ROWS_PER_THREAD, 1, @min(cap, @as(usize, GRID_THREADS)));
-        var threads: [GRID_THREADS]?std.Thread = @splat(null);
+        var runs: Runs = .{ .t = self, .ids = ids, .held = held, .w = w, .s = sc, .b = bi };
+        const parts = std.math.clamp((n - hits) / PAR_ROWS_PER_THREAD, 1, @min(cap, @as(usize, edec.pool_threads)));
+        var threads: [edec.pool_threads]?std.Thread = @splat(null);
         for (threads[1..parts], 1..) |*slot, k| slot.* = std.Thread.spawn(.{}, Runs.go, .{ &runs, k * n / parts, (k + 1) * n / parts }) catch null;
         runs.go(0, n / parts);
         for (threads[1..parts], 1..) |th, k| {
             if (th) |thread| thread.join() else runs.go(k * n / parts, (k + 1) * n / parts);
         }
         if (runs.bad.load(.acquire)) return error.EngramRead;
+        edec.putMisses(self.fd, ids, held, self.wlen, self.slen, bl, w, sc, bi);
         return .{ .w = w, .s = sc, .b = bi };
     }
-    fn readAll(self: *const Table, gpa: std.mem.Allocator, ids: []const u32) !Raw {
+    fn readAll(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, cached_only: bool) !Raw {
         const n = ids.len;
         const w = try gpa.alignedAlloc(u8, .@"4", n * self.wlen);
         errdefer gpa.free(w);
@@ -628,11 +666,13 @@ pub const Table = struct {
         const bi = try gpa.alignedAlloc(u8, .@"4", if (self.mode == .affine) n * self.slen else 0);
         errdefer gpa.free(bi);
         var job: Job = .{ .t = self, .ids = ids, .w = w, .s = sc, .b = bi };
-        if (builtin.os.tag.isDarwin() and n <= GCD_ROWS) {
-            // a decode token's or verify's rows wait at the first Engram layer while the GPU idles: the
-            // rows the LRU holds copied out of it, the others read on its pool.
-            try self.readHeld(&job);
-            return .{ .w = w, .s = sc, .b = bi };
+        if (comptime builtin.os.tag.isDarwin()) {
+            if (n <= GCD_ROWS) {
+                // a decode token's or verify's rows wait at the first Engram layer while the GPU idles: the
+                // rows the LRU holds copied out of it, the others read on its pool.
+                try self.readHeld(&job, cached_only);
+                return .{ .w = w, .s = sc, .b = bi };
+            }
         }
         // A DSpark verify's 6 x 24 rows wait at the first Engram layer: 16 rows per thread, this one included.
         // A direct read takes the drive's thread count (`PAR_THREADS_DIRECT`), a page-cache one `PAR_THREADS`.
@@ -651,7 +691,7 @@ pub const Table = struct {
 
     /// `job`'s rows (at most `GCD_ROWS`) the LRU holds copied out of it, the others read on the LRU's
     /// pool, each read (a repacked table's record, else a row's codes, scales or biases) a work item, then put in the LRU.
-    fn readHeld(self: *const Table, job: *Job) !void {
+    fn readHeld(self: *const Table, job: *Job, cached_only: bool) !void {
         const n = job.ids.len;
         const bl: usize = if (self.mode == .affine) self.slen else 0;
         const parts: usize = if (self.records()) 1 else if (self.mode == .affine) 3 else 2;
@@ -659,6 +699,7 @@ pub const Table = struct {
         var pos: [GCD_ROWS]u32 = undefined;
         var np: usize = 0;
         if (edec.take(self.fd, job.ids, self.wlen, self.slen, bl, job.w, job.s, job.b, held[0..n]) == n) return;
+        if (cached_only) return error.CacheMiss;
         for (held[0..n], 0..) |h, i| if (!h) {
             pos[np] = @intCast(i);
             np += 1;
@@ -671,15 +712,40 @@ pub const Table = struct {
     /// `ids`' rows read on a GCD worker into the LRU, for the verify that reads them next
     /// (engram_decode.zig `early`, the table's own slot `slot`); returns at once.
     pub fn readEarly(self: *const Table, slot: usize, ids: []const u32) void {
+        if (comptime !builtin.os.tag.isDarwin()) return;
         edec.early(slot, self, readInto, self.fd, self.wlen, self.slen, if (self.mode == .affine) self.slen else 0, ids);
     }
     /// `ids`' rows into `w`, `s` and `b` (`Table.read`'s layout), a row a GCD work item; false on a failed read.
     fn readInto(ctx: *const anyopaque, ids: []const u32, w: []u8, s: []u8, b: []u8) bool {
+        if (comptime !builtin.os.tag.isDarwin()) return false;
         const self: *const Table = @ptrCast(@alignCast(ctx));
         var job: Job = .{ .t = self, .ids = ids, .w = w, .s = s, .b = b };
         dispatch_apply_f(ids.len, dispatch_get_global_queue(qos_user_initiated, 0), &job, Job.applyOne);
         return !job.bad.load(.acquire);
     }
+    /// Only a synchronous greedy verify may borrow these shared buffers. Its argmax
+    /// consumes every Engram row before the next verify can overwrite the inputs.
+    pub fn decodeRows(self: *Table, raw: Raw, n: usize, width: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+        if (width == 0 or width > self.uploads.len or self.mode != .mxfp8) return self.dequant(raw, n, s);
+        const u = &self.uploads[width - 1];
+        if (u.w.ctx == null) {
+            const rows: c_int = @intCast(n);
+            u.w = mlx.mlx_array_new_data(raw.w.ptr, &[_]c_int{ rows, @intCast(self.wlen / 4) }, 2, .uint32);
+            u.s = mlx.mlx_array_new_data(raw.s.ptr, &[_]c_int{ rows, @intCast(self.slen) }, 2, .uint8);
+            if (u.w.ctx == null or u.s.ctx == null) {
+                self.dropUploads();
+                return error.OutOfMemory;
+            }
+        } else {
+            if (mlx.mlx_array_size(u.w) != n * self.wlen / 4) return self.dequant(raw, n, s);
+            const w = @constCast(mlx.mlx_array_data_uint32(u.w) orelse return error.NoData);
+            const scales = @constCast(mlx.mlx_array_data_uint8(u.s) orelse return error.NoData);
+            @memcpy(std.mem.sliceAsBytes(w[0 .. n * self.wlen / 4]), raw.w[0 .. n * self.wlen]);
+            @memcpy(scales[0 .. n * self.slen], raw.s[0 .. n * self.slen]);
+        }
+        return self.dequantArrays(u.w, u.s, .{ .ctx = null }, s);
+    }
+
     /// The first `n` rows of `raw` dequantized: f32 `[n, head_dim]` (caller frees).
     pub fn dequant(self: *const Table, raw: Raw, n: usize, s: mlx.mlx_stream) !mlx.mlx_array {
         if (self.mode == .gguf) {
@@ -705,6 +771,10 @@ pub const Table = struct {
         defer if (ba.ctx != null) {
             _ = mlx.mlx_array_free(ba);
         };
+        return self.dequantArrays(wa, sa, ba, s);
+    }
+
+    fn dequantArrays(self: *const Table, wa: mlx.mlx_array, sa: mlx.mlx_array, ba: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
         var out = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(out);
         try mlx.check(mlx.mlx_dequantize(&out, wa, sa, ba, mlx.mlx_optional_int.some(@intCast(self.group_size)), mlx.mlx_optional_int.some(@intCast(self.bits)), self.mode.cstr(), .{ .ctx = null }, .{ .value = .float32, .has_value = true }, s));
@@ -876,6 +946,19 @@ pub const Prefetch = struct {
             made += 1;
         }
         self.* = .{ .gpa = gpa, .tables = own_tables, .grids = grids, .span = span, .nc = nc, .across = across };
+        // A hot verify can hand its rows straight to the caller. On the first miss
+        // leave that table and the rest to the reader, keeping the completed prefix.
+        if (comptime builtin.os.tag.isDarwin()) {
+            if (!across and grids.len == 1 and grids[0].len <= @min(span, 6) and grids[0].len * nc <= GCD_ROWS) {
+                for (tables, grids[0].items, 0..) |table, *item, layer| {
+                    item.raw = self.readSpan(&grids[0], table, layer, 0, true) catch |err| switch (err) {
+                        error.CacheMiss => break,
+                        else => return err,
+                    };
+                    item.state.store(done, .release);
+                } else return self;
+            }
+        }
         self.thread = try std.Thread.spawn(.{}, run, .{self});
         return self;
     }
@@ -892,8 +975,7 @@ pub const Prefetch = struct {
         } else for (self.grids) |*g| for (0..self.tables.len) |layer| if (!self.readGrid(g, layer)) return;
     }
 
-    /// Every span of `layer` in `g`; false once stopped. A prompt grid's table read whole (its distinct rows once, past
-    /// the cache); a decode token's span by span.
+    /// Every span of `layer` in `g`, false once stopped.
     fn readGrid(self: *Prefetch, g: *Grid, layer: usize) bool {
         const n_spans = g.items.len / self.tables.len;
         if (self.stop.load(.acquire)) return false;
@@ -904,85 +986,66 @@ pub const Prefetch = struct {
         for (0..n_spans) |k| {
             if (self.stop.load(.acquire)) return false;
             const item = &g.items[layer * n_spans + k];
-            item.raw = self.readSpan(g, self.tables[layer], layer, k) catch null;
+            if (item.state.load(.acquire) == done) continue;
+            item.raw = self.readSpan(g, self.tables[layer], layer, k, false) catch null;
             item.state.store(if (item.raw != null) done else failed, .release);
         }
         return true;
     }
 
-    /// Whether a grid of `len` tokens reads `table` whole, its distinct rows once: past the page cache (a streamed
-    /// bank's table, or a resident pack's codes while RAM is tight) a row recurring across spans would be read again
-    /// from the drive.
+    /// Resident MXFP8 grids reuse the same row cache whether or not the OS has room for code pages.
     fn readsWhole(len: usize, table: *const Table) bool {
-        return len >= grid_rows and (table.direct or table.past_cache.load(.acquire));
+        return len >= grid_rows and (table.direct or table.past_cache.load(.acquire) or (table.mode == .mxfp8 and table.cfd >= 0));
     }
 
-    /// The direct Engram reads: table `layer`'s rows of the whole grid: its ids sorted and made distinct, read once
-    /// (`Table.readSorted`), then each span's rows copied out of them; every span of the table done together (the layer
-    /// reads them all before its eval). A failed read fails every span of the table, as a failed span read fails that
-    /// span.
+    /// The layer needs every span before eval, so a failed read fails the entire grid for that layer.
     fn readGridTable(self: *Prefetch, g: *Grid, table: *const Table, layer: usize, n_spans: usize) void {
         const nc = self.nc;
         const nt = self.tables.len;
         const all = self.gpa.alloc(u32, g.len * nc) catch return failTable(g, layer, n_spans);
         defer self.gpa.free(all);
         for (0..g.len) |tok| @memcpy(all[tok * nc ..][0..nc], g.ids[(tok * nt + layer) * nc ..][0..nc]);
-        const uniq = self.gpa.dupe(u32, all) catch return failTable(g, layer, n_spans);
+        const uniq = self.gpa.alloc(u32, all.len) catch return failTable(g, layer, n_spans);
         defer self.gpa.free(uniq);
-        radixSortAsc(u32, 0, self.gpa, uniq);
-        var nu: usize = 0;
-        for (0..uniq.len) |i| {
-            if (nu == 0 or uniq[nu - 1] != uniq[i]) {
-                uniq[nu] = uniq[i];
-                nu += 1;
-            }
-        }
-        // the table on up to `GRID_THREADS` threads.
-        const u = table.readSorted(self.gpa, uniq[0..nu], GRID_THREADS) catch return failTable(g, layer, n_spans);
+        const nu = Table.distinctSlots(self.gpa, all, uniq) catch return failTable(g, layer, n_spans);
+        // Resident tables on the bypass descriptor issue independent code reads alongside cached scales.
+        const cap = if (table.mode == .mxfp8 and table.past_cache.load(.acquire)) @as(usize, edec.pool_threads) else GRID_THREADS;
+        const u = table.readSorted(self.gpa, uniq[0..nu], cap) catch return failTable(g, layer, n_spans);
         defer u.deinit(self.gpa);
         for (0..n_spans) |k| {
             const lo = k * self.span;
             const hi = @min(g.len, lo + self.span);
             const item = &g.items[layer * n_spans + k];
-            item.raw = spanRows(self.gpa, table, uniq[0..nu], u, all[lo * nc .. hi * nc]) catch null;
+            item.raw = spanRows(self.gpa, table, u, all[lo * nc .. hi * nc]) catch null;
             item.state.store(if (item.raw != null) done else failed, .release);
         }
-        // the grid's distinct rows into the LRU, once its spans are handed over.
-        edec.keep(table.fd, table.wlen, table.slen, if (table.mode == .affine) table.slen else 0, uniq[0..nu], u.w, u.s, u.b);
     }
     fn failTable(g: *Grid, layer: usize, n_spans: usize) void {
         for (0..n_spans) |k| g.items[layer * n_spans + k].state.store(failed, .release);
     }
-    /// The rows of `ids` (each one of `uniq`, sorted) copied out of `u` (`uniq`'s rows in order): a new `Raw` the
-    /// caller frees, laid out as `Table.read` lays out `ids`'s.
-    fn spanRows(gpa: std.mem.Allocator, table: *const Table, uniq: []const u32, u: Table.Raw, ids: []const u32) !Table.Raw {
-        const n = ids.len;
+    /// Scatter the distinct rows back into prompt order.
+    fn spanRows(gpa: std.mem.Allocator, table: *const Table, u: Table.Raw, slots: []const u32) !Table.Raw {
+        const n = slots.len;
         const w = try gpa.alignedAlloc(u8, .@"4", n * table.wlen);
         errdefer gpa.free(w);
         const sc = try gpa.alignedAlloc(u8, .@"4", n * table.slen);
         errdefer gpa.free(sc);
         const bi = try gpa.alignedAlloc(u8, .@"4", if (table.mode == .affine) n * table.slen else 0);
         errdefer gpa.free(bi);
-        for (ids, 0..) |id, i| {
-            var lo: usize = 0;
-            var hi: usize = uniq.len;
-            while (lo < hi) {
-                const mid = lo + (hi - lo) / 2;
-                if (uniq[mid] < id) lo = mid + 1 else hi = mid;
-            }
-            if (lo == uniq.len or uniq[lo] != id) return error.EngramRead;
+        for (slots, 0..) |lo, i| {
             @memcpy(w[i * table.wlen ..][0..table.wlen], u.w[lo * table.wlen ..][0..table.wlen]);
             @memcpy(sc[i * table.slen ..][0..table.slen], u.s[lo * table.slen ..][0..table.slen]);
             if (bi.len > 0) @memcpy(bi[i * table.slen ..][0..table.slen], u.b[lo * table.slen ..][0..table.slen]);
         }
         return .{ .w = w, .s = sc, .b = bi };
     }
-    fn readSpan(self: *Prefetch, g: *const Grid, table: *const Table, layer: usize, k: usize) !Table.Raw {
+    fn readSpan(self: *Prefetch, g: *const Grid, table: *const Table, layer: usize, k: usize, cached_only: bool) !Table.Raw {
         const lo = k * self.span;
         const hi = @min(g.len, lo + self.span);
         const mine = try self.gpa.alloc(u32, (hi - lo) * self.nc);
         defer self.gpa.free(mine);
         for (lo..hi) |t| @memcpy(mine[(t - lo) * self.nc ..][0..self.nc], g.ids[(t * self.tables.len + layer) * self.nc ..][0..self.nc]);
+        if (cached_only) return table.readAll(self.gpa, mine, true);
         return table.read(self.gpa, mine);
     }
 
@@ -1275,7 +1338,7 @@ fn writeDs4Fixture(io: std.Io, dir: std.Io.Dir) !void {
     try b.appendSlice(a, "GGUF" ++ std.mem.toBytes(@as(u32, 3)) ++ std.mem.toBytes(@as(u64, 2)) ++ std.mem.toBytes(@as(u64, 0)));
     const tensors = [_]struct { []const u8, []const u64, u32, u64 }{
         .{ "x", &.{8}, 0, 0 },
-        .{ "blk.1." ++ ds41_gguf.engram_leaf, &.{ 66, 4 }, @intFromEnum(ds41_gguf.engram_row_type), 32 },
+        .{ "blk.1." ++ ds41_gguf.engram_leaf, &.{ 66, 4 }, @backingInt(ds41_gguf.engram_row_type), 32 },
     };
     for (tensors) |t| {
         try b.appendSlice(a, &std.mem.toBytes(@as(u64, t[0].len)));
@@ -1416,6 +1479,56 @@ test "dsv41 engram: a read split over threads lands every row where one thread p
     try testing.expectError(error.EngramRead, t.read(testing.allocator, &ids));
 }
 
+test "dsv41 dec engram: upload ubench" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable() or !@import("decode/decode.zig").ubenchOn()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var table = Table.mxfp8Records(-1, 1024, 256, 0);
+    defer table.dropUploads();
+    var w: [5 * 24 * 256]u8 align(4) = @splat(0x39);
+    var sc: [5 * 24 * 8]u8 align(4) = @splat(127);
+    const raw: Table.Raw = .{ .w = &w, .s = &sc, .b = &.{} };
+    const io = std.Io.Threaded.global_single_threaded.io();
+    for ([_]bool{ false, true }) |reuse| {
+        var times: [101]i64 = undefined;
+        for (0..times.len + 8) |i| {
+            const t = std.Io.Timestamp.now(io, .awake).toNanoseconds();
+            const got = if (reuse) try table.decodeRows(raw, 120, 5, s) else try table.dequant(raw, 120, s);
+            defer _ = mlx.mlx_array_free(got);
+            if (i >= 8) times[i - 8] = @intCast(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t);
+            try mlx.check(mlx.mlx_array_eval(got));
+        }
+        std.mem.sort(i64, &times, {}, std.sort.asc(i64));
+        std.debug.print("Engram upload CPU reuse={} p50={d} ns p95={d} ns\n", .{ reuse, times[50], times[95] });
+    }
+}
+
+test "dsv41 dec engram: repeated verifies reuse the uploads and see the new codes and scales" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var table = Table.mxfp8Records(-1, 1024, 256, 0);
+    defer table.dropUploads();
+    var w: [6 * 24 * 256]u8 align(4) = undefined;
+    var sc: [6 * 24 * 8]u8 align(4) = undefined;
+    var first: ?*anyopaque = null;
+    for ([_]usize{ 5, 1, 6, 5 }, 0..) |width, i| {
+        const n = width * 24;
+        @memset(&w, @intCast(0x38 + i));
+        @memset(&sc, @intCast(126 + i));
+        const raw: Table.Raw = .{ .w = w[0 .. n * 256], .s = sc[0 .. n * 8], .b = &.{} };
+        const want = try table.dequant(raw, n, s);
+        defer _ = mlx.mlx_array_free(want);
+        const got = try table.decodeRows(raw, n, width, s);
+        defer _ = mlx.mlx_array_free(got);
+        try mlx.check(mlx.mlx_array_eval(got));
+        try mlx.check(mlx.mlx_array_eval(want));
+        try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(want).?[0 .. n * 256], mlx.mlx_array_data_float32(got).?[0 .. n * 256]);
+        const slot = table.uploads[width - 1];
+        try testing.expect(slot.w.ctx != null and slot.s.ctx != null);
+        if (i == 0) first = slot.w.ctx;
+        if (i == 3) try testing.expectEqual(first, slot.w.ctx);
+    }
+}
+
 test "dsv41 engram: a prefetch hands each span's rows as a gather of the same ids would" {
     const io = std.Io.Threaded.global_single_threaded.io();
     var td = testing.tmpDir(.{});
@@ -1450,6 +1563,15 @@ test "dsv41 engram: a prefetch hands each span's rows as a gather of the same id
         const n = (hi - lo) * 2 * 64;
         try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(want).?[0..n], mlx.mlx_array_data_float32(got).?[0..n]);
     };
+    // With both layers resident, decode needs no reader thread.
+    if (builtin.os.tag.isDarwin()) {
+        const hit = try Prefetch.start(testing.allocator, &tables, &.{.{ .at = 0, .len = 2, .ids = ids[0..8] }}, 2, 2);
+        defer hit.finish();
+        try testing.expect(hit.thread == null);
+        const cached = try hit.take(0, 1, 0);
+        defer cached.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 4 * t.wlen), cached.w.len);
+    }
     // The lookahead grid is the same rows as a gather of its ids; the grid that was not asked for is freed unread.
     const ahead = try pf.take(5, 1, 0);
     defer ahead.deinit(testing.allocator);
@@ -1540,7 +1662,7 @@ test "dsv41 engram: a resident table read past the cache reads a prompt grid who
     var past = try Table.open(testing.allocator, dir, 0, 1, 4, 64);
     defer past.close();
     past.openCodes();
-    try testing.expect(!Prefetch.readsWhole(grid_rows, &past));
+    try testing.expect(Prefetch.readsWhole(grid_rows, &past));
     past.pastCache(true);
     try testing.expect(Prefetch.readsWhole(grid_rows, &past) and !Prefetch.readsWhole(grid_rows - 1, &past));
     try testing.expect(!Prefetch.readsWhole(grid_rows, &plain));
@@ -1558,6 +1680,44 @@ test "dsv41 engram: a resident table read past the cache reads a prompt grid who
         try testing.expectEqualSlices(u8, a.w, b.w);
         try testing.expectEqualSlices(u8, a.s, b.s);
     }
+}
+
+test "dsv41 engram: sorted prompt reads only fetch missing rows" {
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeRawFp8Fixture(std.Io.Threaded.global_single_threaded.io(), td.dir);
+    var buf: [512]u8 = undefined;
+    var t = try Table.open(a, buf[0..try td.dir.realPath(std.Io.Threaded.global_single_threaded.io(), &buf)], 0, 1, 4, 64);
+    defer t.close();
+    t.openCodes();
+    // A held row has no readable backing bytes. The other two still come from disk.
+    edec.keep(t.fd, 64, 2, 0, &.{4}, &@as([64]u8, @splat(42)), &.{ 7, 8 }, &.{});
+    t.rows = 5;
+    const got = try t.readSorted(a, &.{ 0, 2, 4 }, GRID_THREADS);
+    defer got.deinit(a);
+    try testing.expectEqualSlices(u8, &.{ 127, 126, 129, 126, 7, 8 }, got.s);
+    try testing.expect(std.mem.allEqual(u8, got.w[128..], 42));
+    try testing.expectError(error.EngramRead, t.readSorted(a, &.{5}, GRID_THREADS));
+}
+
+test "dsv41 engram: the lead is unnecessary when the first table holds the prompt's n-grams" {
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const cfg = releaseConfig();
+    const h = try Hash.init(&cfg, 2);
+    const t = Table{ .fd = -1, .cfd = 1, .rows = cfg.dsv41_engram_rows[0], .head_dim = 256, .mode = .mxfp8, .bits = 8, .group_size = 32, .w_off = 0, .w_stride = 256, .wlen = 256, .s_off = 0, .s_stride = 8, .slen = 8 };
+    defer edec.forget(t.fd);
+    const map = [_]u32{ 11, 22 };
+    const ids: [4096]u32 = @splat(0);
+    try testing.expect(!t.promptWarm(&h, &map, &ids));
+    var rows: [48]u32 = undefined;
+    h.rows(&.{ 11, 11, 11 }, &.{11}, &rows);
+    edec.keep(t.fd, 256, 8, 0, rows[0..24], &@as([24 * 256]u8, @splat(0)), &@as([24 * 8]u8, @splat(0)), &.{});
+    try testing.expect(t.promptWarm(&h, &map, &ids));
+    var changed = ids;
+    @memset(changed[2048..], 1);
+    try testing.expect(!t.promptWarm(&h, &map, &changed));
 }
 
 test "dsv41 engram: a pack with no token map (oMLX's) gets V4.1's own tokenizer's" {

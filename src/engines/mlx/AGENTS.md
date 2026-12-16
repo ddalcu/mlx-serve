@@ -249,6 +249,8 @@ Kernels + numerics:
 - **A one-row dense matmul wants the checkpoint's `[out, in]` weight** (`x @ W.T`, MLX's `gemv`): over a pre-transposed `[in, out]` one it is `gemv_t`, several times the latency; prompt-width GEMM is the same either way.
 - **A few-row f32 product (a router, a gate) wants its own kernel or the one-row path**: on NAX, MLX's f32 matmul past one row is TF32 (~1e-3 relative) at ~7x a row's latency; its one-row `gemv` is exact.
 - **Partials crossing threadgroups in ONE dispatch go by atomic store/load** (`hcPre`): plain loads read a stale L1 even after a device fence.
+- **A cross-threadgroup arrival counter belongs to ONE dispatch** (zeroed per launch: `sc.zeros`, or by the stage before, `ffn_in`): MLX
+  runs dispatches with no data edge together; DSV4.1's shared `wo_a` counter interleaved two into NaN logits. Guard: `dsv41 dec wo_a: launches in flight together`.
 - **A cache row no op in this forward reads is never computed** (decode evals token + logits only): tie it to the output (`mlx_depends`; GLM's indexer below its budget).
 - **An ablation that leaves an output unwritten measures NaN ROUTING, not cost** (garbage activations send every MoE layer to the same cached experts): ablate with sane values.
 - **A decode kernel keyed on `batch*seq == 1` declines verify rows AND batched slots** — the grid carries the rows (`HC_FUSED_MAX_ROWS`/`GDN_FUSED_MAX_ROWS` 16).

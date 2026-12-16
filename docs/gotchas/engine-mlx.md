@@ -1467,6 +1467,9 @@ the out-of-table `<|audio|>` id for a stand-in in `f.tokens`, but the engine sen
 (`Forward.ids`) and leaves `tokens` empty, so the swap never ran, the splice never matched and the rows were dropped.
 Fix: the swap covers both forms. Rule: a plugin that reads or rewrites ids handles `f.ids` as well as `f.tokens`.
 Guard: the splice proof runs the same prefill through host tokens and through a device array and demands equal logits.
+The MTP head gathers the shifted prompt again when appending history. Letting it read the out-of-table ID produced
+only zero drafts on a quantized pack. Both gathers now use the same substitution. The MTP proof compares the cached
+keys for an audio token and its stand-in, using distinct in-range IDs so a missed swap fails safely.
 
 ### An embeddings request killed a DeepSeek-V4.1 server
 Defect: `POST /v1/embeddings` against a loaded DeepSeek-V4.1 logged `[mlx] expected a non-empty mlx_array` twice, then
@@ -1831,6 +1834,16 @@ waiter spun, and it passed on an M5 Ultra (bit-equal, two concurrent launches co
 test never returned: the process sat in `Event::wait` at 0% CPU. Cause: the forward-progress argument assumes running
 threadgroups always finish and device writes become visible to spinning reads; Metal guarantees neither. It was also
 flat on the Ultra. Fix: dropped; the two launches stay. Rule in `src/engines/mlx/AGENTS.md`.
+
+### Two `wo_a` dispatches shared one arrival counter and a prompt answered NaN
+Defect: DeepSeek-V4.1 now and then answered a cached-prefix prompt with `<｜begin▁of▁sentence｜>` and null logprobs.
+Cause: the decode `wo_a` kernel reduces across threadgroups (the last of a tile's heads to bump its counter word adds
+the partials) and every dispatch used one counter the model zeroed at load, counting modulo the heads, which holds only
+while dispatches never overlap. A prompt crossing its snapshot runs as a head and a 1-row tail evaluated together; the
+tail's `wo_a` depends on the head's KV write, not on the head's `wo_a`, so MLX ran both at once. Their arrivals
+interleaved: one tile reduced early, another never wrote its output, which kept a recycled buffer's bytes (with MLX's
+buffer cache off it was a zero page, and nothing showed). Fix: each dispatch takes its own zeroed counter. Rule in
+`src/engines/mlx/AGENTS.md`. Guard: `dsv41 dec wo_a: launches in flight together give the answers they give alone`.
 
 ### A CPU f16 addmm read past its output
 Defect: an f16 `addmm` on the CPU stream could fault with SIGBUS when its output ended just before an unreadable page.

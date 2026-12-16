@@ -1059,6 +1059,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             if (!chat or warm_requests.run(sch, entry)) warm_requests.remember(marker);
             warm_marker = null;
         }
+        if (chat) warmDsv41Full(sch, entry) catch |err| log.warn("[dsv41] full warmup failed ({s})\n", .{@errorName(err)});
         warm_requests.timeRounds(sch, entry);
     }
     // Everything the load serves itself has run: what follows is served to whoever asks.
@@ -1228,7 +1229,67 @@ fn pluginMedia(a: std.mem.Allocator, config: *const model_mod.ModelConfig, xfm: 
     return .{ .hooks = hooks, .model = bound.model, .parsed = &b.parsed, .a = a };
 }
 
+// The full ladder may stop on budget or be skipped on a marker hit. A cold Engram grid splits its first chunk.
+fn warmDsv41Full(sch: *Scheduler, entry: *model_registry_mod.LoadedModel) !void {
+    const cfg = entry.config orelse return;
+    if (!cfg.isDsv41() or cfg.caps().streamed_weights or cfg.stream_experts_override != null or
+        cfg.dist_dsv41 != null or cfg.dist_shard != null or cfg.pinned_prefill_chunk != 8192) return;
+    const dev = @import("../../mlx/device.zig").device();
+    if (!dev.nax or dev.gen != 17 or dev.dies != 2) return;
+    const cap = context_mod.getEffectiveContextLength(cfg);
+    var ids: [8789]u32 = undefined;
+    if (cap != 0 and cap < ids.len + 1) return;
+    const prompts = dsv41WarmIds(&ids, cfg.vocab_size);
+    const sw = io_util.Stopwatch.init(sch.io);
+    for (prompts) |prompt| {
+        const slot = try scheduler_mod.submitNow(sch, .{
+            .model = entry,
+            .prompt_ids = prompt,
+            .sampling = .{ .temperature = 0 },
+            .eos_token_ids = &.{},
+            .max_tokens = 1,
+        });
+        defer {
+            scheduler_mod.complete(sch, slot);
+            while (scheduler_mod.loop.drainSideQueues(sch)) {}
+        }
+        slot.metrics_recorded = true;
+        slot.warm = true;
+        serving: while (true) {
+            while (slot.waitNextTimeout(0)) |next| switch (next) {
+                .token => {},
+                .done => break :serving,
+                .err => return error.WarmRequestFailed,
+            };
+            if (sw.read() > 120 * std.time.ns_per_s) return error.WarmRequestTimedOut;
+            if (scheduler_mod.step.chatPass(sch, .yield) == .shutdown) return error.Shutdown;
+        }
+    }
+    log.info("[dsv41] full warmup served {d} + {d} tokens in {d} ms\n", .{ prompts[0].len, prompts[1].len, sw.read() / std.time.ns_per_ms });
+}
+
+// The first request exercises the cold 4096 + 4096 split. Its rotated repeat misses the
+// prompt prefix cache but hits Engram, exercising the unsplit 8192-row specialization.
+fn dsv41WarmIds(ids: *[8789]u32, vocab: u32) [2][]const u32 {
+    var period: [8]u32 = undefined;
+    warm_requests.promptIds(&period, vocab, 68);
+    for (ids, 0..) |*id, i| id.* = period[(i + 1) % period.len];
+    return .{ ids[1..], ids };
+}
+
 // ── tests ──
+
+test "dsv41 full warmup covers both CED shapes without restoring a prompt prefix" {
+    var ids: [8789]u32 = undefined;
+    const cold, const hot = dsv41WarmIds(&ids, 129280);
+    try testing.expect(cold.len == 8788 and hot.len == 8789);
+    try testing.expect(cold[0] != hot[0]);
+    for (0..16) |i| {
+        const end = (2 * i + 1) * 8192 / 32;
+        try testing.expect(std.mem.find(u32, cold[0..4096], hot[end - 16 .. end]) != null);
+    }
+    for (ids) |id| try testing.expect(id >= 1000 and id < 20000);
+}
 
 test "module pack identity follows selected weights and token map precedence" {
     var tmp = testing.tmpDir(.{ .iterate = true });

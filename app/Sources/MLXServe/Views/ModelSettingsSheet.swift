@@ -66,10 +66,10 @@ enum ModelSettingsApply {
         modelType == "inkling2_loop"
     }
 
-    /// The packs whose plugin declares `Caps.glp`: today qwen4_exp alone, so this is its `model_types`
-    /// (`src/plugins/qwen4_exp/config.zig`). Keep the two equal, and add a plugin here when it gains `Caps.glp`.
+    /// The packs whose plugin declares `Caps.glp` (`qwen4_exp` and `deepseek_v41`).
+    /// Keep equal to their `model_types`, and add a plugin here when it gains `Caps.glp`.
     static func hasGlpRoute(modelType: String?) -> Bool {
-        ["qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text"].contains(modelType ?? "")
+        ["qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text", "deepseek_v41"].contains(modelType ?? "")
     }
 }
 
@@ -157,6 +157,13 @@ struct ModelSettingsSheet: View {
     private var int8PrefillByDefault: Bool { ModelSettingsApply.int8PrefillByDefault(modelType: modelType) }
 
     private var hasLoopCdRoute: Bool { ModelSettingsApply.hasLoopCdRoute(modelType: modelType) }
+
+    /// Shown only where the server's row reports an expert bank (`stream_experts`).
+    private var expertPlan: ExpertStreamPlan? {
+        guard !isGguf, let bank = live?.expertBank, let pack = live?.bytesOnDisk else { return nil }
+        return ExpertStreamPlan(bank: bank, packBytes: pack, memory: .current())
+    }
+
     private var rows: (mtp: Bool, acceptance: Bool) {
         if isGguf { return (false, false) }
         return ModelSettingsApply.mtpRows(available: mtpAvailable, mtp: override.mtp, dflash: bindsDflash)
@@ -336,6 +343,9 @@ struct ModelSettingsSheet: View {
                     Text("Default").tag("").font(.app(.body))
                     ForEach(KvQuantChoice.allCases, id: \.rawValue) { Text(L10n.text($0.label)).tag($0.rawValue) }
                 }
+                }
+                if let expertPlan {
+                    ExpertStreamingSection(setting: $override.streamExperts, plan: expertPlan)
                 }
                 if !isGguf {
                     Section("Speculation") {

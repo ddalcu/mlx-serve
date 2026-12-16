@@ -22,6 +22,16 @@ pub const cell_bytes: u64 = 9;
 /// past 64k the wide scan outweighs the grouped `all_gather` + eval sync on 2-rank TB5 TP.
 pub const sp_auto_p0: usize = 65536;
 
+/// Keep the 5120 × 1024 pool projection on the Ultra's split-K path and its reduction order.
+pub fn compressSpans(span: usize, rows: usize, p0: usize, ratio: usize) usize {
+    return if (span == 256 and rows >= 1024 and rows % 1024 == 0 and p0 % 2 == 0 and ratio == 2) 4 else 1;
+}
+
+/// The 3328-row lead has three full groups and one original span. Clip the final run at the chunk end.
+pub fn compressRun(span: usize, rows: usize, p0: usize, ratio: usize) usize {
+    return compressSpans(span, if (rows == 3328) 3072 else rows, p0, ratio);
+}
+
 /// The spans of `n_spans` (each `span` rows, `nb` compressed positions their indexer scores) a wide layer builds before it
 /// evaluates their picks.
 pub fn groupSpans(n_spans: usize, span: usize, nb: usize) usize {
@@ -246,4 +256,19 @@ test "idx_group: TP row shards partition every row once with identical padded sh
     try testing.expect(!gatherWideOn(65536, 0, 2048, 512));
     try testing.expect(!gatherWideOn(65536, 0, 2048, 0));
     try testing.expect(!gatherWideOn(100, std.math.maxInt(u32), std.math.maxInt(u32), 512));
+}
+
+test "idx_group: group complete ratio-two compression spans without crossing a partial group" {
+    const expect = std.testing.expectEqual;
+    try expect(@as(usize, 4), compressSpans(256, 8192, 0, 2));
+    try expect(@as(usize, 4), compressSpans(256, 4096, 2048, 2));
+    try expect(@as(usize, 1), compressSpans(256, 3328, 0, 2));
+    try expect(@as(usize, 4), compressRun(256, 3328, 0, 2));
+    try expect(@as(usize, 4), compressRun(256, 3328, 3328, 2));
+    try expect(@as(usize, 1), compressRun(256, 3328, 1, 2));
+    try expect(@as(usize, 1), compressRun(256, 3327, 0, 2));
+    try expect(@as(usize, 1), compressSpans(256, 8191, 0, 2));
+    try expect(@as(usize, 1), compressSpans(256, 8192, 1, 2));
+    try expect(@as(usize, 1), compressSpans(128, 8192, 0, 2));
+    try expect(@as(usize, 1), compressSpans(256, 8192, 0, 1));
 }

@@ -181,7 +181,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     // The Hadamard format claims a block beside the config's `modules`.
     const config_json = if (rotated) try std.fmt.bufPrint(&modules, "{{\"modules\":[{{\"block\":{d}}}]}}", .{c.hadamard_block}) else "{}";
     var r: ld.Reader = undefined;
-    try r.openIn(src, c.block_json, config_json, ld.probePrefix(src, if (c.next) "model" else "language_model.model") orelse return error.MissingWeight, s);
+    try r.openIn(src, c.block_json, config_json, ld.probePrefix(src, if (c.next) "model" else "language_model.model", "embed_tokens.weight") orelse return error.MissingWeight, s);
     defer r.close();
     const act: mlx.mlx_dtype = if (rotated) .float16 else .bfloat16;
 
