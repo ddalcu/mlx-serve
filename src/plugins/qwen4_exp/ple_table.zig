@@ -586,21 +586,36 @@ pub fn writeBf16Fixture(td: *std.testing.TmpDir) !void {
     try writeSafetensors(td, "b.safetensors", "{\"" ++ p ++ "1.weight\":{\"dtype\":\"BF16\",\"shape\":[1,4],\"data_offsets\":[0,8]}}", bytes[16..24]);
 }
 
+const Fp8Scale = struct {
+    key: []const u8 = "weight_scale",
+    dtype: []const u8 = "BF16",
+    shape: []const u8 = "[1]",
+    bytes: []const u8,
+};
+
+fn writeFp8FixtureWithScale(td: *std.testing.TmpDir, nan: bool, scale: Fp8Scale) !void {
+    std.debug.assert(scale.bytes.len <= 4);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const p = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.";
+    var ibuf: [512]u8 = undefined;
+    const index = try std.fmt.bufPrint(&ibuf, "{{\"weight_map\":{{\"{s}shard_0.weight\":\"a.safetensors\",\"{s}shard_1.weight\":\"b.safetensors\",\"{s}{s}\":\"a.safetensors\"}}}}", .{ p, p, p, scale.key });
+    try td.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = index });
+    const f8 = [_]u8{ 0x38, 0xb8, 0x30, 0x40, 0x44, 0x28, 0xb0, 0x48, 0x34, 0x3c, 0xc0, 0x50 };
+    var bytes: [12]u8 = undefined;
+    @memcpy(bytes[0..8], if (nan) [1]u8{0x7f} ++ f8[1..8] else f8[0..8]);
+    @memcpy(bytes[8..][0..scale.bytes.len], scale.bytes);
+    var hbuf: [512]u8 = undefined;
+    const header_a = try std.fmt.bufPrint(&hbuf, "{{\"{s}shard_0.weight\":{{\"dtype\":\"F8_E4M3\",\"shape\":[2,4],\"data_offsets\":[0,8]}},\"{s}{s}\":{{\"dtype\":\"{s}\",\"shape\":{s},\"data_offsets\":[8,{d}]}}}}", .{ p, p, scale.key, scale.dtype, scale.shape, 8 + scale.bytes.len });
+    try writeSafetensors(td, "a.safetensors", header_a, bytes[0 .. 8 + scale.bytes.len]);
+    try writeSafetensors(td, "b.safetensors", "{\"" ++ p ++ "shard_1.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[1,4],\"data_offsets\":[0,4]}}", f8[8..12]);
+}
+
 /// Community FP8 packs: the same `shard_N.weight` table stored as F8_E4M3 elements with one
 /// file-level BF16 `weight_scale` scalar (0.5). Rows 0-1 in shard 0, row 2 in shard 1, dim 4:
 /// [1,-1,0.5,2], [3,0.25,-0.5,4], [0.75,1.5,-2,8]. `nan = true` puts e4m3's NaN code in row 0.
 pub fn writeFp8Fixture(td: *std.testing.TmpDir, nan: bool) !void {
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const p = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.";
-    try td.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"" ++ p ++ "shard_0.weight\":\"a.safetensors\",\"" ++ p ++ "shard_1.weight\":\"b.safetensors\",\"" ++ p ++ "weight_scale\":\"a.safetensors\"}}" });
-    const f8 = [_]u8{ 0x38, 0xb8, 0x30, 0x40, 0x44, 0x28, 0xb0, 0x48, 0x34, 0x3c, 0xc0, 0x50 };
-    var bytes: [10]u8 = undefined;
-    @memcpy(bytes[0..8], if (nan) [1]u8{0x7f} ++ f8[1..8] else f8[0..8]);
-    std.mem.writeInt(u16, bytes[8..10], 0x3f00, .little);
-    var row2: [4]u8 = undefined;
-    @memcpy(&row2, f8[8..12]);
-    try writeSafetensors(td, "a.safetensors", "{\"" ++ p ++ "shard_0.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[2,4],\"data_offsets\":[0,8]},\"" ++ p ++ "weight_scale\":{\"dtype\":\"BF16\",\"shape\":[1],\"data_offsets\":[8,10]}}", &bytes);
-    try writeSafetensors(td, "b.safetensors", "{\"" ++ p ++ "shard_1.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[1,4],\"data_offsets\":[0,4]}}", &row2);
+    const bf16_half = std.mem.toBytes(std.mem.nativeToLittle(u16, 0x3f00));
+    return writeFp8FixtureWithScale(td, nan, .{ .bytes = &bf16_half });
 }
 
 /// A two-shard F8_E4M3 pack of `rows` x `dim` codes plus a BF16 `weight_scale` of `scale` (bf16 bits; any
@@ -817,22 +832,16 @@ test "embedded PLE accepts F32 global weight scale on F8_E4M3 tables and rejects
     const spec: EmbeddedSpec = .{ .rows = 3, .dim = 4, .shards = 2 };
     const io = std.Io.Threaded.global_single_threaded.io();
     const p = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.";
-    const f8 = [_]u8{ 0x38, 0xb8, 0x30, 0x40, 0x44, 0x28, 0xb0, 0x48, 0x34, 0x3c, 0xc0, 0x50 };
     // ModelOpt FP8 tables store weight_scale as F32 with shape [1] or []; all 32 bits must survive.
     const want_scale: f32 = 0.3;
-    inline for (.{ "[1]", "[]" }) |shape| {
+    const want_bytes = std.mem.toBytes(std.mem.nativeToLittle(u32, @bitCast(want_scale)));
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    for ([_][]const u8{ "[1]", "[]" }) |shape| {
         var td = std.testing.tmpDir(.{});
         defer td.cleanup();
-        try td.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"" ++ p ++ "shard_0.weight\":\"a.safetensors\",\"" ++ p ++ "shard_1.weight\":\"b.safetensors\",\"" ++ p ++ "weight_scale\":\"a.safetensors\"}}" });
-        var bytes: [12]u8 = undefined;
-        @memcpy(bytes[0..8], f8[0..8]);
-        std.mem.writeInt(u32, bytes[8..12], @bitCast(want_scale), .little);
-        try writeSafetensors(&td, "a.safetensors", "{\"" ++ p ++ "shard_0.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[2,4],\"data_offsets\":[0,8]},\"" ++ p ++ "weight_scale\":{\"dtype\":\"F32\",\"shape\":" ++ shape ++ ",\"data_offsets\":[8,12]}}", &bytes);
-        try writeSafetensors(&td, "b.safetensors", "{\"" ++ p ++ "shard_1.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[1,4],\"data_offsets\":[0,4]}}", f8[8..12]);
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        try writeFp8FixtureWithScale(&td, false, .{ .dtype = "F32", .shape = shape, .bytes = &want_bytes });
         const path = path_buf[0..try td.dir.realPath(io, &path_buf)];
-        const info = (try inspectEmbedded(path, spec)).?;
-        try std.testing.expectEqual(@as(u64, 16), info.payload_bytes);
+        try std.testing.expectEqual(@as(u64, 16), (try inspectEmbedded(path, spec)).?.payload_bytes);
         var table = (try openEmbedded(path, spec)).?;
         defer table.close();
         try std.testing.expectEqual(Format.fp8, table.fmt);
@@ -843,41 +852,23 @@ test "embedded PLE accepts F32 global weight scale on F8_E4M3 tables and rejects
     {
         var td = std.testing.tmpDir(.{});
         defer td.cleanup();
-        try td.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"" ++ p ++ "shard_0.weight\":\"a.safetensors\",\"" ++ p ++ "shard_1.weight\":\"b.safetensors\",\"" ++ p ++ "weight_scale\":\"a.safetensors\"}}" });
-        var bytes: [10]u8 = undefined;
-        @memcpy(bytes[0..8], f8[0..8]);
-        std.mem.writeInt(u16, bytes[8..10], 0x3800, .little);
-        try writeSafetensors(&td, "a.safetensors", "{\"" ++ p ++ "shard_0.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[2,4],\"data_offsets\":[0,8]},\"" ++ p ++ "weight_scale\":{\"dtype\":\"F16\",\"shape\":[1],\"data_offsets\":[8,10]}}", &bytes);
-        try writeSafetensors(&td, "b.safetensors", "{\"" ++ p ++ "shard_1.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[1,4],\"data_offsets\":[0,4]}}", f8[8..12]);
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path = path_buf[0..try td.dir.realPath(io, &path_buf)];
-        try std.testing.expectError(error.EmbeddedPleDtype, openEmbedded(path, spec));
+        const f16_half = std.mem.toBytes(std.mem.nativeToLittle(u16, 0x3800));
+        try writeFp8FixtureWithScale(&td, false, .{ .dtype = "F16", .bytes = &f16_half });
+        try std.testing.expectError(error.EmbeddedPleDtype, openEmbedded(path_buf[0..try td.dir.realPath(io, &path_buf)], spec));
     }
     // Non-positive or non-finite F32 weight_scale is refused.
     for ([_]f32{ 0.0, -1.0, std.math.nan(f32), std.math.inf(f32) }) |bad| {
         var td = std.testing.tmpDir(.{});
         defer td.cleanup();
-        try td.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"" ++ p ++ "shard_0.weight\":\"a.safetensors\",\"" ++ p ++ "shard_1.weight\":\"b.safetensors\",\"" ++ p ++ "weight_scale\":\"a.safetensors\"}}" });
-        var bytes: [12]u8 = undefined;
-        @memcpy(bytes[0..8], f8[0..8]);
-        std.mem.writeInt(u32, bytes[8..12], @bitCast(bad), .little);
-        try writeSafetensors(&td, "a.safetensors", "{\"" ++ p ++ "shard_0.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[2,4],\"data_offsets\":[0,8]},\"" ++ p ++ "weight_scale\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[8,12]}}", &bytes);
-        try writeSafetensors(&td, "b.safetensors", "{\"" ++ p ++ "shard_1.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[1,4],\"data_offsets\":[0,4]}}", f8[8..12]);
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const path = path_buf[0..try td.dir.realPath(io, &path_buf)];
-        try std.testing.expectError(error.EmbeddedPleWeightScale, openEmbedded(path, spec));
+        const bad_bytes = std.mem.toBytes(std.mem.nativeToLittle(u32, @bitCast(bad)));
+        try writeFp8FixtureWithScale(&td, false, .{ .dtype = "F32", .bytes = &bad_bytes });
+        try std.testing.expectError(error.EmbeddedPleWeightScale, openEmbedded(path_buf[0..try td.dir.realPath(io, &path_buf)], spec));
     }
     // NVFP4-only weight_scale_2 is refused on an FP8 table, as is a duplicate global scale.
     {
         var td = std.testing.tmpDir(.{});
         defer td.cleanup();
-        try td.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"" ++ p ++ "shard_0.weight\":\"a.safetensors\",\"" ++ p ++ "shard_1.weight\":\"b.safetensors\",\"" ++ p ++ "weight_scale_2\":\"a.safetensors\"}}" });
-        var bytes: [12]u8 = undefined;
-        @memcpy(bytes[0..8], f8[0..8]);
-        std.mem.writeInt(u32, bytes[8..12], @bitCast(want_scale), .little);
-        try writeSafetensors(&td, "a.safetensors", "{\"" ++ p ++ "shard_0.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[2,4],\"data_offsets\":[0,8]},\"" ++ p ++ "weight_scale_2\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[8,12]}}", &bytes);
-        try writeSafetensors(&td, "b.safetensors", "{\"" ++ p ++ "shard_1.weight\":{\"dtype\":\"F8_E4M3\",\"shape\":[1,4],\"data_offsets\":[0,4]}}", f8[8..12]);
-        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        try writeFp8FixtureWithScale(&td, false, .{ .key = "weight_scale_2", .dtype = "F32", .bytes = &want_bytes });
         const path = path_buf[0..try td.dir.realPath(io, &path_buf)];
         try std.testing.expectError(error.EmbeddedPleIndex, openEmbedded(path, spec));
         try td.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"" ++ p ++ "shard_0.weight\":\"a.safetensors\",\"" ++ p ++ "shard_1.weight\":\"b.safetensors\",\"" ++ p ++ "weight_scale\":\"a.safetensors\",\"" ++ p ++ "weight_scale_2\":\"a.safetensors\"}}" });
