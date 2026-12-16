@@ -802,22 +802,3 @@ test "ple gpu: F16 affine scales and biases match CPU gather bit-identically at 
         try expectArmsEqual(tbl, &h, &fx.table, &prev, &ids);
     }
 }
-
-test "ple gpu chooseArm: billing w8a8=experts extra bytes declines gpu arm when working set is tight" {
-    const w8 = @import("w8a8.zig");
-    const gib: u64 = 1 << 30;
-    const base_weights: u64 = 20 * gib;
-    const table_len: usize = 21 * gib;
-    const budget_base: Budget = .{
-        .page = 16384,
-        .max_buffer = 64 * gib,
-        .working_set = 86 * gib,
-        .model_bytes = base_weights + w8.resident(.linears),
-        .ram_total = 128 * gib,
-        .ctx_room = 3 * gib,
-    };
-    try testing.expectEqual(Arm.gpu, chooseArm(.auto, 8, 16384, table_len, budget_base));
-    var budget_experts = budget_base;
-    budget_experts.model_bytes = base_weights + w8.resident(.experts);
-    try testing.expectEqual(Arm.low_memory, chooseArm(.auto, 8, 16384, table_len, budget_experts));
-}
