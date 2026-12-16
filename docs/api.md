@@ -80,6 +80,7 @@ A streaming `/v1/chat/completions` request may set `"return_progress": true`. Wh
 - `time_ms` is prompt-PROCESSING time, stamped when this request's prefill starts — queue wait and tokenization are excluded, llama.cpp-style.
 - Cadence: the engine publishes once per prefill chunk (a batched multi-slot prefill moves a whole slot's row at once); the connection thread renders at most one frame a second. A mostly-cached prompt forwards little and its frames are brief.
 - Opt-in and streaming-only: without the flag the prefill path executes no extra instruction and no frame ever appears. Non-streaming requests, `/v1/completions`, `/v1/messages` and `/v1/responses` ignore the field.
+- Reporting engines: frames come from the MLX engine's prefill loop. Models served through the ds4 or llama.cpp GGUF engines, and proxied providers, ignore `return_progress` — no frames arrive; treat that silence as "not reported", not "stuck".
 
 Guard: `tests/test_return_progress.sh`.
 
