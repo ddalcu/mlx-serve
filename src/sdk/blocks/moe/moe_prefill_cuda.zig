@@ -131,9 +131,12 @@ pub fn affineWidth(bits: u32, group: u32) bool {
     return (bits >= 2 and bits <= 6 or bits == 8) and (group == 32 or group == 64 or group == 128);
 }
 
+// Other CUDA families have not been checked bit for bit against MLX's reduction order for the partial-tile mat-vec.
+pub const tail_targets = [_]usize{ 120, 121 };
+
 fn affineTails() bool {
-    // Other CUDA families have not been checked bit for bit against MLX's reduction order for this kernel.
-    return mlx.cudaComputeCapability(.major) == 12 and mlx.cudaComputeCapability(.minor) == 1;
+    const sm = mlx.cudaComputeCapability(.major) * 10 + mlx.cudaComputeCapability(.minor);
+    return std.mem.indexOfScalar(usize, &tail_targets, sm) != null;
 }
 
 /// `gather_qmm(x, w, s, z, rhs_indices=inds, sorted)` over an affine bank for bf16 rows: x [R, 1, K] or [R, K], w

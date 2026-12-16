@@ -2838,13 +2838,16 @@ fn registerStream(set: *kc.Set) !void {
 pub fn register(set: *kc.Set) !void {
     // Gates 1-4 require the Metal rig, so CUDA can register only launch limits here.
     // The CUDA mat-vec shares only the expert range and fits even at the register limit.
-    const sm = kc.limits.target(121).?;
-    const tail = kc.limits.CudaLaunch{ .name = "msv_moe_prefill_affine", .threads = @import("moe_prefill_cuda.zig").THREADS };
+    const cuda = @import("moe_prefill_cuda.zig");
+    const tail = kc.limits.CudaLaunch{ .name = "msv_moe_prefill_affine", .threads = cuda.THREADS };
     var issues: std.ArrayList(u8) = .empty;
     defer issues.deinit(set.a);
-    if (try kc.limits.cuda(tail, .{ .regs = sm.regs_thread, .static = @sizeOf([2]c_int) }, sm, &issues, set.a) != 0) {
-        std.debug.print("{s}", .{issues.items});
-        return error.CudaLaunchLimit;
+    for (cuda.tail_targets) |target| {
+        const sm = kc.limits.target(@intCast(target)).?;
+        if (try kc.limits.cuda(tail, .{ .regs = sm.regs_thread, .static = @sizeOf([2]c_int) }, sm, &issues, set.a) != 0) {
+            std.debug.print("{s}", .{issues.items});
+            return error.CudaLaunchLimit;
+        }
     }
 
     try registerGathers(set);
