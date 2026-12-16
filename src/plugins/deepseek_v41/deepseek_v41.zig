@@ -2560,19 +2560,19 @@ pub fn engramSizesAt(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config
 
 /// The Engram LRU size a load takes: the setting where named (refused by name where bad), else
 /// the auto size the bill used (`edec.autoMb`), so the plan and the allocation agree.
-pub fn engramLruMb(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config, mtp: ?bool, shards: u64) !u32 {
+pub fn engramLruMb(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config, mtp: ?bool, shards: u64, budget: u64) !u32 {
     if (env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB)) |s| {
         if (s.len != 0) return edec.parseMb(s);
     }
     const sizes = try engramSizes(gpa, dir, cfg, mtp, shards);
-    return edec.autoMb(sizes.resident_no_lru, sizes.table_bytes, system.getTotalMemBytes());
+    return edec.autoMb(sizes.resident_no_lru, sizes.table_bytes, system.getTotalMemBytes(), budget);
 }
 
-pub fn residentDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config, mtp: ?bool, shards: u64) !u64 {
+pub fn residentDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config, mtp: ?bool, shards: u64, budget: u64) !u64 {
     const sizes = try engramSizes(gpa, dir, cfg, mtp, shards);
     var total = sizes.resident_no_lru;
     // Its rows' LRU (`MLX_SERVE_DSV41_ENGRAM_LRU_MB`, else auto-sized to the headroom) fills on every load.
-    if (cfg.dsv41_n_engram_layers > 0) total +|= edec.billBytesAuto(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB), sizes.resident_no_lru, sizes.table_bytes, system.getTotalMemBytes());
+    if (cfg.dsv41_n_engram_layers > 0) total +|= edec.billBytesAuto(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB), sizes.resident_no_lru, sizes.table_bytes, system.getTotalMemBytes(), budget);
     return total;
 }
 
@@ -4698,6 +4698,7 @@ pub fn moeKernel(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, sh
 }
 
 pub fn routed(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A) !A {
+    if (ly.experts.ext) |*e| return routedOutside(sc, m, e, x, idx, wts); // #1809, uncommitted here
     const L = dim(x, 0);
     const k = dim(idx, 1);
     const d = dim(x, 1);
@@ -5084,8 +5085,7 @@ fn routedPrefill(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x3: A, row
         break :blk try flatKernel(sc, m.moe_act_kernel, &.{ try sc.reshape(y, &.{ ci(n), ci(2 * inter) }), w_sorted, lim }, &.{ ci(n), 1, ci(inter) }, dt, n * inter, &.{.{ .name = "N", .v = ci(inter) }});
     };
     const dn_bank = try materializeScales(sc, m, &e.down);
-    const dn = try sortedBank(sc, act, null, &dn_bank, sidx); // [n, 1, d]
-    return flatKernel(sc, m.moe_combine_kernel, &.{ try sc.reshape(dn, &.{ ci(n), ci(d) }), inv, try sc.astype(sh, dt) }, &.{ ci(L), ci(d) }, dt, L * d, &.{ .{ .name = "D", .v = ci(d) }, .{ .name = "K", .v = ci(k) } });
+    return sortedBank(sc, act, null, &dn_bank, sidx);
 }
 
 pub const Routes = struct { idx: A, wts: A };

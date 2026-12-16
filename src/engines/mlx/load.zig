@@ -106,7 +106,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         return;
     }
     const model_bytes = try fitAccel(sch, params, params.resident_model_bytes orelse blk: {
-        const scanned = try residentModelDiskBytes(sch.allocator, sch.io, params.model_dir, params.config);
+        const scanned = try residentModelDiskBytes(sch.allocator, sch.io, params.model_dir, params.config, sch.registry.max_resident_mem);
         break :blk residentGateBytes(scanned, params.entry.bytes_on_disk, true).?;
     });
     const declined = ane_declined or (params.gguf == null and engines_served.aneWanted(params.config, params.ane));
@@ -252,7 +252,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     const xfm_ptr = try sch.allocator.create(Transformer);
     errdefer sch.allocator.destroy(xfm_ptr);
     xfm_ptr.* = if (served)
-        try plugin_driver.loadWith(sch.io, sch.allocator, params.config, params.model_dir, mlx.gpuStream(), if (params.load_vision) weights_ptr else null)
+        try plugin_driver.loadWithBudget(sch.io, sch.allocator, params.config, params.model_dir, mlx.gpuStream(), if (params.load_vision) weights_ptr else null, sch.registry.max_resident_mem)
     else
         try Transformer.init(sch.io, sch.allocator, params.config.*);
     errdefer xfm_ptr.deinit();
@@ -1086,12 +1086,12 @@ fn fitAccel(sch: *Scheduler, params: anytype, billed: u64) !u64 {
     const b = params.config.plugin orelse return billed;
     if (params.config.accel_declined or b.table.weights.resident_bytes == null) return billed;
     if (@import("runtime/preflight.zig").accelOverCap(sch.io, params.config, billed, sch.registry.max_resident_mem))
-        return (try declineAccel(sch.allocator, sch.io, params.model_dir, params.config, billed)) orelse billed;
+        return (try declineAccel(sch.allocator, sch.io, params.model_dir, params.config, billed, sch.registry.max_resident_mem)) orelse billed;
     if (scheduler_mod.skip_mem_preflight) return billed;
     const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
     const with = billed + mtp_bytes + coarse_bytes;
     if (!memInsufficientForLoad(with, availForLoad(sch.io, with))) return billed;
-    return (try declineAccel(sch.allocator, sch.io, params.model_dir, params.config, billed)) orelse billed;
+    return (try declineAccel(sch.allocator, sch.io, params.model_dir, params.config, billed, sch.registry.max_resident_mem)) orelse billed;
 }
 
 /// The preflight's MTP terms beside the weights: the head's sidecar and its coarse shortlist head.
@@ -1359,7 +1359,7 @@ test "fitAccel: a load whose accelerators do not fit declines them, and no idle 
     const table: abi.ModelTable = .{ .name = .of("t"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = undefined, .weights = &hooks };
     var binding: @import("plugin/config.zig").Binding = .{ .table = &table };
     var config: model_mod.ModelConfig = .{ .num_hidden_layers = 2, .hidden_size = 64, .plugin = &binding };
-    const billed = try residentModelDiskBytes(a, io, dir, &config);
+    const billed = try residentModelDiskBytes(a, io, dir, &config, 0);
     try testing.expectEqual(@as(u64, 4 << 40), billed);
 
     // An idle model that would make room for them, and a reading of free memory that holds only the lean load.

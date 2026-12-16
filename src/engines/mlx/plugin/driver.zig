@@ -1082,26 +1082,40 @@ test "driver: a module-owned streamed plugin receives the configured KV precisio
 
 /// Loads the served pack at `model_dir` (`config.plugin` set) and returns the shell that forwards through it.
 pub fn load(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir: []const u8, s: mlx.mlx_stream) !Transformer {
-    return loadWithDist(io, a, config, model_dir, s, null);
+    return loadBudget(io, a, config, model_dir, s, 0);
+}
+
+/// `load` sizing a plugin's optional caches (the Engram LRU) to the host's resident budget (`max_resident_mem`; 0 = none).
+pub fn loadBudget(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir: []const u8, s: mlx.mlx_stream, budget: u64) !Transformer {
+    return loadWithDistBudget(io, a, config, model_dir, s, null, budget);
 }
 
 /// `load` with explicit tensor-parallel collective hooks (`dist_ops`) for a worker rank.
 pub fn loadWithDist(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir: []const u8, s: mlx.mlx_stream, dist_ops: ?*const abi.DistOps) !Transformer {
+    return loadWithDistBudget(io, a, config, model_dir, s, dist_ops, 0);
+}
+
+fn loadWithDistBudget(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir: []const u8, s: mlx.mlx_stream, dist_ops: ?*const abi.DistOps, budget: u64) !Transformer {
     if (config.plugin == null) return error.NotPluginServed;
     if (!distributed.serves(model_dir) and dist_ops == null and !keepsAny(io, a, config.plugin.?, model_dir))
-        return loadTensors(io, a, config, model_dir, s, model.Weights.init(a), false, dist_ops);
-    return loadTensors(io, a, config, model_dir, s, try loadSplit(io, a, model_dir, config, null), true, dist_ops);
+        return loadTensors(io, a, config, model_dir, s, model.Weights.init(a), false, dist_ops, budget);
+    return loadTensors(io, a, config, model_dir, s, try loadSplit(io, a, model_dir, config, null), true, dist_ops, budget);
 }
 
 /// `load`; with `tower`, the vision tower's tensors load too and move into it (the engine's encoder reads them, the
 /// plugin never sees them).
 pub fn loadWith(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir: []const u8, s: mlx.mlx_stream, tower: ?*model.Weights) !Transformer {
+    return loadWithBudget(io, a, config, model_dir, s, tower, 0);
+}
+
+/// `loadWith` sizing a plugin's optional caches (the Engram LRU) to the host's resident budget (`max_resident_mem`; 0 = none).
+pub fn loadWithBudget(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir: []const u8, s: mlx.mlx_stream, tower: ?*model.Weights, budget: u64) !Transformer {
     if (config.plugin == null) return error.NotPluginServed;
     // A table that keeps none of the pack's tensors reads its own (`LoadCtx.weights` null). A pack the cluster serves
     // still loads here: the load plans its split.
     if (tower == null and !distributed.serves(model_dir) and !keepsAny(io, a, config.plugin.?, model_dir))
-        return loadTensors(io, a, config, model_dir, s, model.Weights.init(a), false, null);
-    return loadTensors(io, a, config, model_dir, s, try loadSplit(io, a, model_dir, config, tower), true, null);
+        return loadTensors(io, a, config, model_dir, s, model.Weights.init(a), false, null, budget);
+    return loadTensors(io, a, config, model_dir, s, try loadSplit(io, a, model_dir, config, tower), true, null, budget);
 }
 
 /// Whether `b`'s table keeps a tensor the pack's index names (`WeightHooks.keep_key`); no hook or no index: it does.
@@ -1128,7 +1142,7 @@ pub fn loadMap(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
 }
 
 /// `lend`: the plugin is handed `map` (`LoadCtx.weights`), else null.
-fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir: []const u8, s: mlx.mlx_stream, map: model.Weights, lend: bool, worker_dist: ?*const abi.DistOps) !Transformer {
+fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir: []const u8, s: mlx.mlx_stream, map: model.Weights, lend: bool, worker_dist: ?*const abi.DistOps, budget: u64) !Transformer {
     const b = config.plugin.?;
     var res = Resident.adopt(map);
     // The model holds its own references: the map's go once the plugin has read it.
@@ -1181,6 +1195,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         .served_ask = ask.ask,
         .grant = &grant,
         .dist = load_dist,
+        .resident_budget = budget,
     }, &why) orelse {
         if (why.code == .too_large) {
             log.warn("[plugin] {s}: load refused: {s}\n", .{ b.table.name.slice(), why.why.slice() });

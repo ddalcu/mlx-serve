@@ -894,7 +894,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     const mlx_text = owned.gguf == null and gen_mod.modalityFromType(owned.config.model_type) == null and
         !@import("../../host/plugins/loader.zig").engineServes(entry.path);
     const validated_model_bytes: ?u64 = if (mlx_text)
-        residentModelDiskBytes(self.allocator, self.io, entry.path, owned.config) catch |err| {
+        residentModelDiskBytes(self.allocator, self.io, entry.path, owned.config, self.registry.max_resident_mem) catch |err| {
             self.registry.mutex.lockUncancelable(self.io);
             if (entry.state == .unloaded) self.registry.markErrorLocked(entry, @errorName(err));
             self.registry.mutex.unlock(self.io);
@@ -906,7 +906,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     var resident_model_bytes = residentGateBytes(validated_model_bytes, discovered_bytes, mlx_text);
     // A plugin's accelerators that alone break the resident cap are declined, not the load (`declineAccel`).
     if (validated_model_bytes) |billed| if (@import("runtime/preflight.zig").accelOverCap(self.io, owned.config, billed, self.registry.max_resident_mem)) {
-        if (declineAccel(self.allocator, self.io, entry.path, owned.config, billed) catch null) |lean| resident_model_bytes = lean;
+        if (declineAccel(self.allocator, self.io, entry.path, owned.config, billed, self.registry.max_resident_mem) catch null) |lean| resident_model_bytes = lean;
     };
     // A Neural Engine load holds int8 copies of the pack's 4- to 8-bit weights, and its KV.
     const ane_bytes: ?u64 = if (mlx_text and engines_served.aneWanted(owned.config, self.ane))

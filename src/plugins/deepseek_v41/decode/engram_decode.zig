@@ -64,23 +64,25 @@ pub fn billBytes(setting: ?[]const u8) u64 {
 }
 
 /// The LRU size a load with no setting takes: the tables held resident where they fit comfortably —
-/// total memory less the weights and the one headroom reserve (`headroom`, the room past weights +
+/// the room the host plans in (its resident budget `budget` where one is set, the machine's memory
+/// otherwise) less the weights and the one headroom reserve (`headroom`, the room past weights +
 /// table for KV, transients and the buffer pool) — else the default, streaming rows past the page
-/// cache as before. Sized from inputs that do not move (total, resident, table bytes), so the bill
+/// cache as before. Sized from inputs that do not move (room, resident, table bytes), so the bill
 /// (`residentDiskBytes`) and the load (`configureLoad`) agree.
-pub fn autoMb(resident_no_lru: u64, table_bytes: u64, total_mem: u64) u32 {
+pub fn autoMb(resident_no_lru: u64, table_bytes: u64, total_mem: u64, budget: u64) u32 {
     if (table_bytes == 0) return default_mb;
-    const avail = total_mem -| resident_no_lru -| headroom;
+    const room = if (budget == 0) total_mem else @min(total_mem, budget);
+    const avail = room -| resident_no_lru -| headroom;
     const cap_mb: u64 = @min(@as(u64, max_mb), (table_bytes >> 20) + 1);
     return @intCast(@min(@max(avail >> 20, @as(u64, default_mb)), cap_mb));
 }
 
 /// The LRU bill with the setting where named, else the auto size (`autoMb`).
-pub fn billBytesAuto(setting: ?[]const u8, resident_no_lru: u64, table_bytes: u64, total_mem: u64) u64 {
+pub fn billBytesAuto(setting: ?[]const u8, resident_no_lru: u64, table_bytes: u64, total_mem: u64, budget: u64) u64 {
     if (setting) |s| {
         if (s.len != 0) return billBytes(setting);
     }
-    return @as(u64, autoMb(resident_no_lru, table_bytes, total_mem)) << 20;
+    return @as(u64, autoMb(resident_no_lru, table_bytes, total_mem, budget)) << 20;
 }
 
 /// A pthread mutex: the LRU's users are the prefetch threads, GCD workers and the model's thread, with no `Io` among them.
@@ -482,13 +484,17 @@ test "engram decode setting: the LRU's MiB (unset 256; 1 to 262144), anything el
 test "engram decode LRU auto size: the floor, the headroom and the table cap at fixed figures" {
     const gib: u64 = 1 << 30;
     // Weights fill RAM past the headroom: the default floor.
-    try testing.expectEqual(default_mb, autoMb(500 * gib, 160 * gib, 512 * gib));
+    try testing.expectEqual(default_mb, autoMb(500 * gib, 160 * gib, 512 * gib, 0));
     // The headroom beside the weights, under the table's own size (512 - 350 - 16 = 146 GiB).
-    try testing.expectEqual(@as(u32, 146 * 1024), autoMb(350 * gib, 200 * gib, 512 * gib));
+    try testing.expectEqual(@as(u32, 146 * 1024), autoMb(350 * gib, 200 * gib, 512 * gib, 0));
     // The table cap: a 10 GiB table bills at most its own MiB + 1.
-    try testing.expectEqual(@as(u32, (10 << 10) + 1), autoMb(100 * gib, 10 * gib, 512 * gib));
+    try testing.expectEqual(@as(u32, (10 << 10) + 1), autoMb(100 * gib, 10 * gib, 512 * gib, 0));
     // No table: the default.
-    try testing.expectEqual(default_mb, autoMb(100 * gib, 0, 512 * gib));
+    try testing.expectEqual(default_mb, autoMb(100 * gib, 0, 512 * gib, 0));
+    // A resident budget caps the room: 200 - 100 - 16 = 84 GiB, under the table's 200.
+    try testing.expectEqual(@as(u32, 84 * 1024), autoMb(100 * gib, 200 * gib, 512 * gib, 200 * gib));
+    // A budget past the machine's memory changes nothing.
+    try testing.expectEqual(@as(u32, 146 * 1024), autoMb(350 * gib, 200 * gib, 512 * gib, 1 << 40));
 }
 
 test "engram decode LRU: a grid's rows taken by id across tables, the least recently used giving way, a used row kept" {

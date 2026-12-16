@@ -518,11 +518,19 @@ pub const LoadCtx = extern struct {
     /// Tensor-parallel collectives for a `ModelTable.dist` plugin loaded on a `--dist tensor` group; null otherwise.
     /// Read through `distOps()` so older hosts that predate this field read null.
     dist: ?*const DistOps = null,
+    /// The host's resident-model budget (`max_resident_mem`; 0 = none): what a plugin's optional caches (the Engram
+    /// LRU) may fill up to. Read through `residentBudget` so older hosts read 0.
+    resident_budget: u64 = 0,
 
     /// The decode phase's room: `stream_room_decode`, or `stream_room` from a host that sets none or predates it.
     pub fn decodeRoom(c: *const LoadCtx) u64 {
         if (c.size < @offsetOf(LoadCtx, "stream_room_decode") + @sizeOf(u64) or c.stream_room_decode == 0) return c.stream_room;
         return c.stream_room_decode;
+    }
+    /// `resident_budget`, or 0 from a host that predates it.
+    pub fn residentBudget(c: *const LoadCtx) u64 {
+        if (c.size < @offsetOf(LoadCtx, "resident_budget") + @sizeOf(u64)) return 0;
+        return c.resident_budget;
     }
     /// `gpu_ceiling_bytes`, or 0 from a host that predates it.
     pub fn gpuCeiling(c: *const LoadCtx) u64 {
@@ -1439,7 +1447,7 @@ pub const WeightHooks = extern struct {
     layer_weight: ?*const fn (m: *anyopaque, layer: u32, which: LayerWeight, out: *quant.Weight) callconv(.c) Verdict = null,
     /// The bytes a load of the pack at `model_dir` holds resident, from `shards` (the safetensors bytes its index
     /// names) and the load's `settings_json` (`LoadCtx.settings_json`); null = `shards`.
-    resident_bytes: ?*const fn (p: *const Parsed, model_dir: Str, settings_json: Str, shards: u64, out: *u64) callconv(.c) Verdict = null,
+    resident_bytes: ?*const fn (p: *const Parsed, model_dir: Str, settings_json: Str, shards: u64, budget: u64, out: *u64) callconv(.c) Verdict = null,
 };
 
 // ── The table ──

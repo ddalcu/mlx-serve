@@ -139,9 +139,10 @@ fn streamRefused() error{StreamExpertsUnsupported} {
 }
 
 /// A ModelOpt pack also bills the banks' decoded scales, which are smaller on disk.
-pub fn residentModelDiskBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, config: *const model_mod.ModelConfig) !u64 {
+/// `resident_bytes` of the plugin under the host's resident budget (`max_resident_mem`; 0 = none).
+pub fn residentModelDiskBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, config: *const model_mod.ModelConfig, budget: u64) !u64 {
     const dist = @import("../cluster/distributed.zig");
-    return residentModelDiskBytesCore(allocator, io, model_dir, config, dist.pipelineHostSpan(model_dir, config), null);
+    return residentModelDiskBytesCore(allocator, io, model_dir, config, dist.pipelineHostSpan(model_dir, config), null, budget);
 }
 
 const GroupShare = struct {
@@ -156,6 +157,7 @@ fn residentModelDiskBytesCore(
     config: *const model_mod.ModelConfig,
     pipeline_span: ?@import("../cluster/distributed.zig").LayerSpan,
     group_share: ?GroupShare,
+    budget: u64,
 ) !u64 {
     const dist = @import("../cluster/distributed.zig");
     if (config.dist_span == null) {
@@ -171,6 +173,7 @@ fn residentModelDiskBytesCore(
                     span,
                     plugin_driver.loadSettings(&settings, config),
                     raw_shards,
+                    budget,
                 )) |rank0_bytes| {
                     const bank_extra: u64 = if (config.modelopt and span.total > 0)
                         @intCast(@as(u128, modelopt_pack.bankExpansionBytes(model_dir)) * span.len() / span.total)
@@ -181,7 +184,7 @@ fn residentModelDiskBytesCore(
             }
         };
     }
-    const shards = try shardResidentBytes(allocator, io, model_dir, config);
+    const shards = try shardResidentBytes(allocator, io, model_dir, config, budget);
     const whole = if (config.modelopt) shards +| modelopt_pack.bankExpansionBytes(model_dir) else shards;
     return if (group_share) |gs| dist.shareForRanks(gs.group, config, whole, gs.avail) else dist.hostShare(model_dir, config, whole);
 }
@@ -198,13 +201,13 @@ fn baseShardBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u
     return shards;
 }
 
-fn shardResidentBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, config: *const model_mod.ModelConfig) !u64 {
+fn shardResidentBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, config: *const model_mod.ModelConfig, budget: u64) !u64 {
     const shards = try baseShardBytes(allocator, io, model_dir, config);
     const b = config.plugin orelse return shards;
     const f = b.table.weights.resident_bytes orelse return shards;
     var settings: [256]u8 = undefined;
     var out = shards;
-    const v = f(&b.parsed, .of(model_dir), .of(plugin_driver.loadSettings(&settings, config)), shards, &out);
+    const v = f(&b.parsed, .of(model_dir), .of(plugin_driver.loadSettings(&settings, config)), shards, budget, &out);
     if (!v.isOk()) {
         log.err("[preflight] {s}: {s}\n", .{ b.table.name.slice(), v.why.slice() });
         return error.ResidentBytesRefused;
@@ -222,11 +225,11 @@ pub fn accelOverCap(io: std.Io, config: *const model_mod.ModelConfig, billed: u6
 /// The weight bill of a load that declines its plugin's accelerators, which `billed` holds and which do not fit: its
 /// `resident_bytes` under `"accel":false` (`config.accel_declined`), logged by name. Null, nothing declined, where
 /// the plugin bills no less without them: the caller keeps `billed`.
-pub fn declineAccel(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, config: *model_mod.ModelConfig, billed: u64) !?u64 {
+pub fn declineAccel(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, config: *model_mod.ModelConfig, billed: u64, budget: u64) !?u64 {
     const b = config.plugin orelse return null;
     if (config.accel_declined or b.table.weights.resident_bytes == null) return null;
     config.accel_declined = true;
-    const lean = residentModelDiskBytes(allocator, io, model_dir, config) catch |e| {
+    const lean = residentModelDiskBytes(allocator, io, model_dir, config, budget) catch |e| {
         config.accel_declined = false;
         return e;
     };
@@ -452,9 +455,9 @@ test "residentModelDiskBytes: a ModelOpt pack is billed its decoded expert banks
     defer a.free(path);
     const on_disk = modelDiskBytes(io, path);
     var config: model_mod.ModelConfig = .{ .model_type = "glm5_next" };
-    try std.testing.expectEqual(on_disk, try residentModelDiskBytes(a, io, path, &config));
+    try std.testing.expectEqual(on_disk, try residentModelDiskBytes(a, io, path, &config, 0));
     config.modelopt = true;
-    try std.testing.expectEqual(on_disk + 18 * 18, try residentModelDiskBytes(a, io, path, &config));
+    try std.testing.expectEqual(on_disk + 18 * 18, try residentModelDiskBytes(a, io, path, &config, 0));
 }
 
 test "GGUF and unavailable media peak retain discovery bytes at the eviction gate" {
@@ -501,14 +504,14 @@ test "residentModelDiskBytes: a served pack is billed by its plugin's resident_b
     const table: abi.ModelTable = .{ .name = .of("t"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = undefined, .weights = &.{ .resident_bytes = &T.resident } };
     var binding: @import("../plugin/config.zig").Binding = .{ .table = &table };
     var config: model_mod.ModelConfig = .{ .num_hidden_layers = 2, .hidden_size = 64 };
-    try std.testing.expectEqual(@as(u64, 10), try residentModelDiskBytes(std.testing.allocator, io, dir, &config));
+    try std.testing.expectEqual(@as(u64, 10), try residentModelDiskBytes(std.testing.allocator, io, dir, &config, 0));
     config.plugin = &binding;
-    const snapshot = try residentModelDiskBytes(std.testing.allocator, io, dir, &config);
+    const snapshot = try residentModelDiskBytes(std.testing.allocator, io, dir, &config, 0);
     try std.testing.expectEqual(@as(u64, 3), snapshot);
     try std.testing.expectEqual(snapshot, committedTextBytes(snapshot, &config));
     try std.testing.expectEqual(snapshot + snapshot / 10, gateEstimateBytes(0, snapshot, config.num_hidden_layers, config.hidden_size));
     config.mtp_override = false;
-    try std.testing.expectError(error.ResidentBytesRefused, residentModelDiskBytes(std.testing.allocator, io, dir, &config));
+    try std.testing.expectError(error.ResidentBytesRefused, residentModelDiskBytes(std.testing.allocator, io, dir, &config, 0));
 }
 
 test "declineAccel: a plugin's resident_bytes bills its accelerators, and a load that declines them bills it without" {
@@ -536,22 +539,22 @@ test "declineAccel: a plugin's resident_bytes bills its accelerators, and a load
     // Declared: billed with the pack, and without them once declined, the decline in the load settings.
     var binding: @import("../plugin/config.zig").Binding = .{ .table = &tables[0] };
     var config: model_mod.ModelConfig = .{ .num_hidden_layers = 2, .hidden_size = 64, .plugin = &binding };
-    const billed = try residentModelDiskBytes(a, io, dir, &config);
+    const billed = try residentModelDiskBytes(a, io, dir, &config, 0);
     try std.testing.expectEqual(@as(u64, 15), billed);
-    try std.testing.expectEqual(@as(?u64, 10), try declineAccel(a, io, dir, &config, billed));
+    try std.testing.expectEqual(@as(?u64, 10), try declineAccel(a, io, dir, &config, billed, 0));
     try std.testing.expect(config.accel_declined);
-    try std.testing.expectEqual(@as(u64, 10), try residentModelDiskBytes(a, io, dir, &config));
-    try std.testing.expectEqual(@as(?u64, null), try declineAccel(a, io, dir, &config, billed));
+    try std.testing.expectEqual(@as(u64, 10), try residentModelDiskBytes(a, io, dir, &config, 0));
+    try std.testing.expectEqual(@as(?u64, null), try declineAccel(a, io, dir, &config, billed, 0));
     // None declared, or no hook: the bill is the pack's, and nothing is declined.
     var plain: @import("../plugin/config.zig").Binding = .{ .table = &tables[1] };
     config = .{ .num_hidden_layers = 2, .hidden_size = 64, .plugin = &plain };
-    try std.testing.expectEqual(@as(u64, 10), try residentModelDiskBytes(a, io, dir, &config));
-    try std.testing.expectEqual(@as(?u64, null), try declineAccel(a, io, dir, &config, 10));
+    try std.testing.expectEqual(@as(u64, 10), try residentModelDiskBytes(a, io, dir, &config, 0));
+    try std.testing.expectEqual(@as(?u64, null), try declineAccel(a, io, dir, &config, 10, 0));
     try std.testing.expect(!config.accel_declined);
     const bare: abi.ModelTable = .{ .name = .of("t"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = undefined, .weights = &.{} };
     var hookless: @import("../plugin/config.zig").Binding = .{ .table = &bare };
     config = .{ .num_hidden_layers = 2, .hidden_size = 64, .plugin = &hookless };
-    try std.testing.expectEqual(@as(?u64, null), try declineAccel(a, io, dir, &config, 10));
+    try std.testing.expectEqual(@as(?u64, null), try declineAccel(a, io, dir, &config, 10, 0));
     try std.testing.expect(!config.accel_declined);
 }
 
@@ -893,20 +896,20 @@ test "residentModelDiskBytes: with stream_experts a pack whose plugin streams th
     var binding: @import("../plugin/config.zig").Binding = .{ .table = &table };
     var config: model_mod.ModelConfig = .{ .num_experts = @import("../../../sdk/weights/streamed/mlx_pack_test.zig").E, .stream_experts_override = .{ .rows = 2 } };
     // A model whose load does not stream its experts would hold them all beside a bill of slot rows.
-    try std.testing.expectError(error.StreamExpertsUnsupported, residentModelDiskBytes(std.testing.allocator, io, dir, &config));
+    try std.testing.expectError(error.StreamExpertsUnsupported, residentModelDiskBytes(std.testing.allocator, io, dir, &config, 0));
     config.plugin = &binding;
-    try std.testing.expectError(error.StreamExpertsUnsupported, residentModelDiskBytes(std.testing.allocator, io, dir, &config));
+    try std.testing.expectError(error.StreamExpertsUnsupported, residentModelDiskBytes(std.testing.allocator, io, dir, &config, 0));
     binding.parsed.caps.experts_stream = true;
     const b = try streamed.Streamed.packBytes(std.testing.allocator, dir, .{ .rows = 2 });
-    try std.testing.expectEqual(modelDiskBytes(io, dir) - b.experts + b.slots, try residentModelDiskBytes(std.testing.allocator, io, dir, &config));
+    try std.testing.expectEqual(modelDiskBytes(io, dir) - b.experts + b.slots, try residentModelDiskBytes(std.testing.allocator, io, dir, &config, 0));
     // A plugin's adapted config names no expert count: the bank's own sizes the rows.
     config.num_experts = 0;
     config.stream_experts_override = .on;
     const on = try streamed.Streamed.packBytes(std.testing.allocator, dir, .on);
     try std.testing.expect(on.slots > 0);
-    try std.testing.expectEqual(modelDiskBytes(io, dir) - on.experts + on.slots, try residentModelDiskBytes(std.testing.allocator, io, dir, &config));
+    try std.testing.expectEqual(modelDiskBytes(io, dir) - on.experts + on.slots, try residentModelDiskBytes(std.testing.allocator, io, dir, &config, 0));
     config.stream_experts_override = null;
-    try std.testing.expectEqual(modelDiskBytes(io, dir), try residentModelDiskBytes(std.testing.allocator, io, dir, &config));
+    try std.testing.expectEqual(modelDiskBytes(io, dir), try residentModelDiskBytes(std.testing.allocator, io, dir, &config, 0));
 }
 
 test "the preflight bills the MTP bind's coarse head where the load carries a head, and nothing where it does not" {

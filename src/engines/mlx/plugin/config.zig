@@ -433,6 +433,7 @@ pub fn spannedResidentBytes(
     span: shard_mod.LayerSpan,
     settings_json: []const u8,
     shards: u64,
+    budget: u64,
 ) !?u64 {
     const f = b.table.weights.resident_bytes orelse return null;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -454,7 +455,7 @@ pub fn spannedResidentBytes(
     if (!pv.isOk()) return error.DistLayerSpanMismatch;
     defer b.table.free_parsed(&spanned);
     var out = shards;
-    const rv = f(&spanned, .of(model_dir), .of(settings_json), shards, &out);
+    const rv = f(&spanned, .of(model_dir), .of(settings_json), shards, budget, &out);
     if (!rv.isOk()) {
         log.err("[preflight] {s}: {s}\n", .{ b.table.name.slice(), rv.why.slice() });
         return error.ResidentBytesRefused;

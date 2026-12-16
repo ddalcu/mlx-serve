@@ -266,7 +266,7 @@ fn configureLoad(ctx: *const abi.LoadCtx, c: *const config.Config) !void {
     }
     if (setting == null or setting.?.len == 0) {
         const shards = try dsv41.safetensorsBytes(ctx.model_dir.slice());
-        engram_decode.ps().lru_mb = try dsv41.engramLruMb(gpa, ctx.model_dir.slice(), c, mtpSetting(ctx.settings_json.slice()), shards);
+        engram_decode.ps().lru_mb = try dsv41.engramLruMb(gpa, ctx.model_dir.slice(), c, mtpSetting(ctx.settings_json.slice()), shards, ctx.residentBudget());
         std.log.info("deepseek_v41: engram lru auto-sized to {d} MiB beside the weights", .{engram_decode.ps().lru_mb});
     }
     flash_attn.ps().mode = .off;
@@ -1074,8 +1074,8 @@ fn auxImportArrays(mp: *anyopaque, ids: abi.Span(u32), header: abi.Str, arrays: 
 
 /// The load reads its Engram tables from disk per lookup and drops the tensors it never loads
 /// (`dsv41.residentDiskBytes`); the `mtp` setting decides the DSpark stages.
-fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings_json: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
-    out.* = dsv41.residentDiskBytes(gpa, model_dir.slice(), config.of(p), mtpSetting(settings_json.slice()), shards) catch |e| return Verdict.named(.failed, @errorName(e));
+fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings_json: abi.Str, shards: u64, budget: u64, out: *u64) callconv(.c) Verdict {
+    out.* = dsv41.residentDiskBytes(gpa, model_dir.slice(), config.of(p), mtpSetting(settings_json.slice()), shards, budget) catch |e| return Verdict.named(.failed, @errorName(e));
     if (glp_stack.launchFor(model_dir.slice())) |armed| {
         defer glp_stack.releaseVector(armed.vector);
         out.* += dsv41_glp.residentBytes(armed);
@@ -1101,7 +1101,7 @@ fn engramResident(dir: []const u8, settings_json: []const u8, shards: u64) !u64 
     c.dsv41_engram_layers[0] = 1;
     c.dsv41_engram_rows[0] = 4;
     var out: u64 = 0;
-    const v = residentBytes(&.{ .private = &c }, .of(dir), .of(settings_json), shards, &out);
+    const v = residentBytes(&.{ .private = &c }, .of(dir), .of(settings_json), shards, 0, &out);
     if (!v.isOk()) return error.Refused;
     return out;
 }
@@ -1197,9 +1197,9 @@ test "deepseek_v41 resident bill: fixed figures at a pinned 512 GiB" {
     try std.testing.expectEqual(shards - 288, sizes.resident_no_lru);
     try std.testing.expectEqual(@as(u64, 288), sizes.table_bytes);
     // The LRU takes the table's own MiB + 1 (far under the headroom), billed exactly.
-    try std.testing.expectEqual(@as(u64, ((288 >> 20) + 1) << 20), @import("decode/engram_decode.zig").billBytesAuto(null, shards - 288, 288, total));
+    try std.testing.expectEqual(@as(u64, ((288 >> 20) + 1) << 20), @import("decode/engram_decode.zig").billBytesAuto(null, shards - 288, 288, total, 0));
     // The bill and the load size from the same inputs to the same figure.
-    const auto_mb = try dsv41.engramLruMb(std.testing.allocator, dir, &c, null, shards);
+    const auto_mb = try dsv41.engramLruMb(std.testing.allocator, dir, &c, null, shards, 0);
     try std.testing.expectEqual(shards - 288 + (@as(u64, auto_mb) << 20), try engramResident(dir, "", shards));
 }
 
