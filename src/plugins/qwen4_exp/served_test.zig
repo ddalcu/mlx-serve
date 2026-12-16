@@ -5,6 +5,8 @@
 //! counts and logits the legacy path recorded on the tapes, with the host and the GPU n-gram gather.
 
 const std = @import("std");
+const abi = @import("../../abi/plugin.zig");
+const sdk = @import("../../sdk/root.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const ops = @import("../../mlx/ops.zig");
 const model = @import("../../sdk/config/model.zig");
@@ -1312,4 +1314,63 @@ test "qwen4_exp served: stream_experts matches resident across greedy, MTP, grou
     const m: *qwen4.Model = @ptrCast(@alignCast(live.served.plugin.?.model));
     const st = m.experts.?.src.stats();
     try testing.expect(st.expert_cache_evictions > 0 and st.expert_cache_hits > 0);
+}
+
+test "qwen4_exp served: load refuses stream_experts on a tensor split" {
+    // Bar: tp_size > 1 or distOps() with stream_experts returns an unsupported verdict naming stream_experts.
+    if (!streamed.built or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const files = try fixture.filesWith(arena.allocator(), 43, .q4, .{});
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (files) |f| try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    const mem: sdk.fixture.MemDir = .{ .files = files };
+    const pd = mem.packDir();
+    var parsed: abi.Parsed = .{};
+    try testing.expect(qwen4.table.parse(&pd, .of(files[0].bytes), .{}, null, false, &parsed).isOk());
+    defer qwen4.table.free_parsed(&parsed);
+
+    const DummyDist = struct {
+        fn allSum(_: ?*anyopaque, _: abi.Array, _: *abi.Array) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        fn allGather(_: ?*anyopaque, _: abi.Array, _: *abi.Array) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+    };
+    const dist_ops: abi.DistOps = .{ .rank = 0, .world_size = 2, .all_sum = DummyDist.allSum, .all_gather = DummyDist.allGather };
+    const cases = [_]abi.LoadCtx{
+        .{
+            .model_dir = .of(dir),
+            .dir = &pd,
+            .parsed = &parsed,
+            .settings_json = .of("{\"stream_experts\":3}"),
+            .stream = .{ .ctx = mlx.gpuStream().ctx },
+            .tp_rank = 0,
+            .tp_size = 2,
+        },
+        .{
+            .model_dir = .of(dir),
+            .dir = &pd,
+            .parsed = &parsed,
+            .settings_json = .of("{\"stream_experts\":3}"),
+            .stream = .{ .ctx = mlx.gpuStream().ctx },
+            .dist = &dist_ops,
+        },
+    };
+    for (cases) |ctx| {
+        var why: abi.Verdict = .{};
+        if (qwen4.table.load(&ctx, &why)) |mp| {
+            qwen4.table.unload(mp);
+            return error.TestUnexpectedResult;
+        }
+        try testing.expectEqual(abi.Verdict.Code.unsupported, why.code);
+        try testing.expect(std.mem.indexOf(u8, why.why.slice(), "stream_experts") != null);
+    }
 }

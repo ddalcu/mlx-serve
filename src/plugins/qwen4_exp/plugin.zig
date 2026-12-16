@@ -221,7 +221,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     return loadModel(ctx) catch |e| {
         out.* = switch (e) {
             error.OutOfMemory => Verdict.refuse(.failed, "qwen4_exp: out of memory"),
-            error.Qwen4PairStreamedExperts => Verdict.refuse(.unsupported, "qwen4_exp: stream_experts does not run on a Thunderbolt pair; turn it off"),
+            error.Qwen4PairStreamedExperts => Verdict.refuse(.unsupported, "qwen4_exp: stream_experts does not run on a Thunderbolt pair or tensor split; turn it off"),
             error.Qwen4OutsideStreamedExperts => Verdict.refuse(.unsupported, "qwen4_exp: stream_experts does not run on an outside expert quant pack; turn it off"),
             error.StreamedExpertScales => Verdict.refuse(.unsupported, "qwen4_exp: stream_experts does not support per-expert projection scales"),
             else => Verdict.named(.failed, @errorName(e)),
