@@ -42,11 +42,14 @@ pub const Shares = struct {
 /// row count, and two tilings round differently: one over `mine` rows runs as over the `whole` sequence
 /// (`matmulAsWhole`), so every Mac's rows come out as one Mac's do.
 pub const Share = struct { mine: usize, whole: usize };
-pub var share: ?Share = null;
+pub const share_shared = @import("../../util/shared.zig").Shared(?Share, "dit_row_split_share", null, @This());
+pub inline fn share() *?Share {
+    return share_shared.get();
+}
 
 /// The row count a kernel over `rows` rows picks its path by.
 pub fn judged(rows: usize) usize {
-    const sh = share orelse return rows;
+    const sh = share().* orelse return rows;
     return if (rows == sh.mine) sh.whole else rows;
 }
 
