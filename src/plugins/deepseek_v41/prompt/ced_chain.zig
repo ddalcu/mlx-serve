@@ -33,7 +33,8 @@ pub fn compress(sc: *d.Scope, m: *d.Dsv41Model, st: *d.State, li: usize, xs: []c
     var hs: [4]A = undefined;
     std.debug.assert(xs.len % hs.len == 0);
     for (xs, pres, 0..) |x, pre, k| {
-        hs[k % hs.len] = (try d.hcNorm(sc, m, z, x, pre, ly.attn_norm, eps)).h;
+        const sx = if (li > 0) try d.glp.steerFold(sc, m, li - 1, x) else x;
+        hs[k % hs.len] = (try d.hcNorm(sc, m, z, sx, pre, ly.attn_norm, eps)).h;
         if ((k + 1) % hs.len == 0)
             try d.compress(sc, m, st, li, &ly.comp.?, try sc.concat(&hs, 0), (k + 1 - hs.len) * width);
     }
