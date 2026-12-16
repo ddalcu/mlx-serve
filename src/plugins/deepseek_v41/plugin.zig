@@ -1136,9 +1136,8 @@ test "deepseek_v41 resident bill: the Engram tables it preads bill their LRU, no
     try @import("engram.zig").writeAffineFixture(io, td.dir, "");
     var buf: [512]u8 = undefined;
     const dir = buf[0..try td.dir.realPath(io, &buf)];
-    const resident_no_lru: u64 = 10_000 - 288;
-    const expected: u64 = resident_no_lru + (@as(u64, @import("decode/engram_decode.zig").autoMb(resident_no_lru, 288, @import("../../sdk/util/system.zig").getTotalMemBytes())) << 20);
-    try std.testing.expectEqual(expected, try engramResident(dir, "", 10_000));
+    // A 288-byte table caps the LRU at its own MiB + 1, whatever the machine's RAM.
+    try std.testing.expectEqual(@as(u64, 10_000 - 288 + (1 << 20)), try engramResident(dir, "", 10_000));
 }
 
 test "deepseek_v41 resident bill: neither the vision tower nor DSpark stages that will not load" {
@@ -1161,12 +1160,11 @@ test "deepseek_v41 resident bill: neither the vision tower nor DSpark stages tha
         "\"language_model.mtp.0.norm.weight\":\"model-00002.safetensors\"}}" });
     var buf: [512]u8 = undefined;
     const dir = buf[0..try td.dir.realPath(io, &buf)];
-    // The stages load by default; the tower never does. The table arms GPU-resident where it fits
-    // (billed resident, no LRU); streamed it bills its auto LRU instead.
-    const want1: u64 = 10_000 - 288 - 32 + (@as(u64, @import("decode/engram_decode.zig").autoMb(10_000 - 288 - 32, 288, @import("../../sdk/util/system.zig").getTotalMemBytes())) << 20);
-    try std.testing.expectEqual(want1, try engramResident(dir, "", 10_000));
-    const want2: u64 = 10_000 - 288 - 32 - 64 + (@as(u64, @import("decode/engram_decode.zig").autoMb(10_000 - 288 - 32 - 64, 288, @import("../../sdk/util/system.zig").getTotalMemBytes())) << 20);
-    try std.testing.expectEqual(want2, try engramResident(dir, "{\"mtp\":false}", 10_000));
+    // The stages load by default; the tower never does. The table stays on disk and bills
+    // its auto LRU.
+    // The 288-byte table caps the LRU at 1 MiB, so both figures are exact.
+    try std.testing.expectEqual(@as(u64, 10_000 - 288 - 32 + (1 << 20)), try engramResident(dir, "", 10_000));
+    try std.testing.expectEqual(@as(u64, 10_000 - 288 - 32 - 64 + (1 << 20)), try engramResident(dir, "{\"mtp\":false}", 10_000));
 }
 
 
@@ -1182,11 +1180,14 @@ test "deepseek_v41 resident bill: fixed figures at a pinned 512 GiB" {
     c.dsv41_engram_rows[0] = 4;
     const total: u64 = 512 << 30;
     const shards: u64 = 10 << 30;
-    const sizes = try dsv41.engramSizesAt(std.testing.allocator, dir, &c, null, shards, total);
+    const sizes = try dsv41.engramSizesAt(std.testing.allocator, dir, &c, null, shards);
     try std.testing.expectEqual(shards - 288, sizes.resident_no_lru);
     try std.testing.expectEqual(@as(u64, 288), sizes.table_bytes);
     // The LRU takes the table's own MiB + 1 (far under the headroom), billed exactly.
     try std.testing.expectEqual(@as(u64, ((288 >> 20) + 1) << 20), @import("decode/engram_decode.zig").billBytesAuto(null, shards - 288, 288, total));
+    // The bill and the load size from the same inputs to the same figure.
+    const auto_mb = try dsv41.engramLruMb(std.testing.allocator, dir, &c, null, shards);
+    try std.testing.expectEqual(shards - 288 + (@as(u64, auto_mb) << 20), try engramResident(dir, "", shards));
 }
 
 test "deepseek_v41 tap: a diag value that names no directory is off, not a directory in the server's cwd" {

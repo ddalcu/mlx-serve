@@ -2451,11 +2451,11 @@ pub fn safetensorsBytes(dir_path: []const u8) !u64 {
 const engramSizesResult = struct { resident_no_lru: u64, table_bytes: u64 };
 
 fn engramSizes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config, mtp: ?bool, shards: u64) !engramSizesResult {
-    return engramSizesAt(gpa, dir, cfg, mtp, shards, system.getTotalMemBytes());
+    return engramSizesAt(gpa, dir, cfg, mtp, shards);
 }
 
-/// `engramSizes` at a fixed total RAM: the tests pin it so every figure is exact.
-pub fn engramSizesAt(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config, mtp: ?bool, shards: u64, total_mem: u64) !engramSizesResult {
+/// The resident figures of a load: its shards less the Engram tables it preads and the tensors it drops.
+pub fn engramSizesAt(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config, mtp: ?bool, shards: u64) !engramSizesResult {
     const total0 = shards -| try droppedBytes(gpa, dir, dsparkWanted(cfg, null, mtp), cfg.has_vision);
     var all_tables: u64 = 0;
     for (cfg.dsv41_engram_layers[0..cfg.dsv41_n_engram_layers], 0..) |l, k| {
@@ -2463,7 +2463,6 @@ pub fn engramSizesAt(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config
         defer t.close();
         all_tables += t.shardBytes();
     }
-    _ = total_mem;
     return .{ .resident_no_lru = total0 -| all_tables, .table_bytes = all_tables };
 }
 
