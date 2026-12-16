@@ -239,9 +239,11 @@ check "phase C: no prompt_progress in a non-stream body" \
 
 # ════════════════════════════════════════════════════════════════════════════
 # Phase D: two flagged streams overlap mid-prefill — each must show its OWN
-#          counters. The big (~20k) goes first; the small (~8k, distinct random
-#          filler so neither shares a cached prefix) starts one second later and
-#          is admitted WHILE the big prefill runs — the batched/boundary path.
+#          counters. Both prompts are FRESH random fillers every run: a warm
+#          prefix prefills in one step, beats the first render wake, and the
+#          case would prove nothing. The big (~20k) goes first; the small (~8k)
+#          starts one second later and is admitted WHILE the big prefills —
+#          the batched/boundary path.
 #          Rendered frames stop near the first content token, so "ending at its
 #          own total" is pinned as "never exceeds its own total AND strictly
 #          separated from the other stream's range".
@@ -249,20 +251,25 @@ check "phase C: no prompt_progress in a non-stream body" \
 echo ""
 echo "── Phase D: concurrent flagged streams (cold ~20k + cold ~8k) ──"
 
-python3 - > "$TMP/prompt_small.txt" <<'PYEOF'
-import random
+gen_filler() { # <outfile> <words>
+    python3 - "$2" > "$1" <<'PYEOF'
+import random, sys
 random.seed()
 words = ['quartz','velvet','harbor','cinder','meadow','thistle','copper','willow',
          'granite','feather','orchid','basalt','saddle','drift','ember','summit']
 out = []
-while len(out) < 6000:
+while len(out) < int(sys.argv[1]):
     w = random.choice(words)
     if not out or out[-1] != w:
         out.append(w)
 print(' '.join(out))
 PYEOF
+}
 
-make_body true '{"return_progress": true}' > "$TMP/d_big.json"
+gen_filler "$TMP/prompt_d_big.txt" 17000
+gen_filler "$TMP/prompt_small.txt" 6000
+
+make_body true '{"return_progress": true}' "$TMP/prompt_d_big.txt" > "$TMP/d_big.json"
 make_body true '{"return_progress": true}' "$TMP/prompt_small.txt" > "$TMP/d_small.json"
 
 curl -sN -m 300 -H 'Content-Type: application/json' -d @"$TMP/d_big.json" \
