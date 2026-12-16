@@ -679,4 +679,3 @@ test "dspark group backoff: cold start keeping zero drafts on round 0 backs off 
     for (simulateGroup(&zero_accept, &own_g, 200, 3, 0)) |n| try testing.expect(n <= 12);
     try testing.expectEqual(Drafting.MAX_PERIOD, zero_accept.period);
 }
-

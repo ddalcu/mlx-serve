@@ -242,6 +242,7 @@ pub const blocks = struct {
         pub const down_reduce = @import("sdk/blocks/moe/down_reduce.zig");
         pub const expert_sum = @import("sdk/blocks/moe/expert_sum.zig");
         pub const experts = @import("sdk/blocks/moe/experts.zig");
+        pub const gather_qmm_int8_nax = @import("sdk/blocks/moe/gather_qmm_int8_nax.zig");
         pub const gather_qmm_nax = @import("sdk/blocks/moe/gather_qmm_nax.zig");
         pub const gather_qmv = @import("sdk/blocks/moe/gather_qmv.zig");
         pub const gather_qmv_rows = @import("sdk/blocks/moe/gather_qmv_rows.zig");

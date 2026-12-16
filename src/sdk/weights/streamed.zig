@@ -1,8 +1,8 @@
 //! The streamed weight source: routed experts read from SSD into slot rows, for a trunk whose MoE reads them through
 //! `Routed`. The stream is `streamed/expert.zig` (slot pools, the residency policy, the read pool in `streamed/csrc/`);
-//! the in-tree source is a standard MLX pack's affine experts as downloaded (`openPack`, `streamed/mlx_pack.zig`). A
-//! plugin's own bank format streams over the same stream (the kit ships it). macOS only: elsewhere opening refuses by
-//! name.
+//! the in-tree source is a standard MLX pack's affine or MXFP4 experts as downloaded (`openPack`,
+//! `streamed/mlx_pack.zig`). A plugin's own bank format streams over the same stream (the kit ships it). macOS only:
+//! elsewhere opening refuses by name.
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
@@ -60,13 +60,13 @@ pub fn expertTensor(key: []const u8) bool {
 }
 
 pub const Streamed = struct {
-    const Pack = if (built) mlx_pack.Source else void;
+    const Pack = if (built) mlx_pack.AnySource else void;
 
-    src: *Pack,
+    src: Pack,
 
-    /// The routed experts of the MLX pack in `dir` (`switch_mlp` stacked or one tensor per expert, affine), `rows`
-    /// slot rows per layer (null: every expert), slot arrays on GPU stream `s` (a CPU stream would read slot rows
-    /// before their reads land).
+    /// The routed experts of the MLX pack in `dir` (`switch_mlp` stacked or one tensor per expert, affine or MXFP4),
+    /// `rows` slot rows per layer (null: every expert), slot arrays on GPU stream `s` (a CPU stream would read slot
+    /// rows before their reads land).
     pub fn openPack(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream, rows: ?u32) !Streamed {
         if (comptime !built) return error.StreamedWeightsUnsupported;
         if (!mlx.streamIsGpu(s)) return error.StreamedNeedsGpuStream;
@@ -86,9 +86,11 @@ pub const Streamed = struct {
     /// adapted config may name none).
     pub fn packBytes(a: std.mem.Allocator, dir: []const u8, s: Setting) !struct { experts: u64, slots: u64 } {
         if (comptime !built) return error.StreamedWeightsUnsupported;
-        var b = try mlx_pack.Bank.open(a, dir);
+        var b = try mlx_pack.AnyBank.open(a, dir);
         defer b.deinit();
-        return .{ .experts = b.expert_bytes, .slots = b.slotBytes(s.slotRows(b.n_experts)) };
+        return switch (b) {
+            inline else => |x| .{ .experts = x.expert_bytes, .slots = x.slotBytes(s.slotRows(x.n_experts)) },
+        };
     }
 
     pub fn close(self: *Streamed) void {
@@ -98,17 +100,23 @@ pub const Streamed = struct {
     /// The pack's routed layer whose tensors sit under `prefix` (`<...>.layers.<i>.mlp`); null when it has none.
     pub fn layerOf(self: *const Streamed, prefix: []const u8) ?u32 {
         if (comptime !built) return null;
-        return self.src.bank.layerOf(prefix);
+        return self.src.layerOf(prefix);
     }
 
     pub fn routedSource(self: *Streamed) Routed {
         if (comptime !built) unreachable;
+        return switch (self.src) {
+            inline else => |x| routedOf(@TypeOf(x.*), x),
+        };
+    }
+
+    fn routedOf(comptime P: type, source: *P) Routed {
         const C = struct {
             fn fetch(ctx: *anyopaque, layer: u32, ids: []const u16, _: []const f32) routed.Ret(Fetched) {
                 return .of(fetchOf(ctx, layer, ids));
             }
             fn fetchOf(ctx: *anyopaque, layer: u32, ids: []const u16) !Fetched {
-                const src: *Pack = @ptrCast(@alignCast(ctx));
+                const src: *P = @ptrCast(@alignCast(ctx));
                 const got = try src.fetch(layer, ids);
                 var banks: [3]?Banks = @splat(null);
                 for (got.banks, &banks) |b, *o| if (b) |x| {
@@ -120,11 +128,11 @@ pub const Streamed = struct {
                 return .{ .w = p.w, .scales = p.scales, .biases = p.biases };
             }
             fn settle(ctx: *anyopaque) routed.Ret(void) {
-                const src: *Pack = @ptrCast(@alignCast(ctx));
+                const src: *P = @ptrCast(@alignCast(ctx));
                 return .of(src.settle());
             }
         };
-        return .{ .ctx = self.src, .math = .{ .trunk = C.fetch }, .settle_fn = C.settle, .decode_ids = mlx_pack.S.max_route_ids };
+        return .{ .ctx = source, .math = .{ .trunk = C.fetch }, .settle_fn = C.settle, .decode_ids = mlx_pack.max_route_ids };
     }
 };
 

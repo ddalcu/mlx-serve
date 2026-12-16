@@ -157,6 +157,13 @@ struct ModelSettingsSheet: View {
     private var int8PrefillByDefault: Bool { ModelSettingsApply.int8PrefillByDefault(modelType: modelType) }
 
     private var hasLoopCdRoute: Bool { ModelSettingsApply.hasLoopCdRoute(modelType: modelType) }
+
+    /// Shown only where the server's row reports an expert bank (`stream_experts`).
+    private var expertPlan: ExpertStreamPlan? {
+        guard !isGguf, let bank = live?.expertBank, let pack = live?.bytesOnDisk else { return nil }
+        return ExpertStreamPlan(bank: bank, packBytes: pack, memory: .current())
+    }
+
     private var rows: (mtp: Bool, acceptance: Bool) {
         if isGguf { return (false, false) }
         return ModelSettingsApply.mtpRows(available: mtpAvailable, mtp: override.mtp, dflash: bindsDflash)
@@ -336,6 +343,9 @@ struct ModelSettingsSheet: View {
                     Text("Default").tag("").font(.app(.body))
                     ForEach(KvQuantChoice.allCases, id: \.rawValue) { Text(L10n.text($0.label)).tag($0.rawValue) }
                 }
+                }
+                if let expertPlan {
+                    ExpertStreamingSection(setting: $override.streamExperts, plan: expertPlan)
                 }
                 if !isGguf {
                     Section("Speculation") {

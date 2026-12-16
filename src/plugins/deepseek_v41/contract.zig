@@ -670,11 +670,18 @@ const HcSplit = struct {
 };
 
 const HcMix = struct {
-    pub const Params = struct { tg: usize = 1024, cols: usize = 6 };
+    pub const Params = struct { tg: usize = 1024, cols: usize = 6, nax: bool = false };
     const R = 4;
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or MIX % p.cols != 0) return null;
+        if (p.nax) {
+            if (s.n != DIM or s.k != HC * DIM) return null;
+            const tg = hcf.mix_nax_threads;
+            var g = metal.Geometry{ .grid = .{ ci((s.rows + 15) / 16 * tg), 1, 1 }, .tg = .{ tg, 1, 1 } };
+            g.out(&.{ ci(s.rows), MIX }, .float32);
+            return g;
+        }
         var g = metal.Geometry{ .grid = .{ ci(MIX / p.cols * p.tg), ci((s.rows + R - 1) / R), 1 }, .tg = .{ ci(p.tg), 1, 1 } };
         g.out(&.{ ci(s.rows), MIX }, .float32);
         g.int("TG", p.tg);
@@ -1328,6 +1335,7 @@ const HcMixNorm = struct {
         m.cfg.dsv4_hc_mult = HC;
         m.cfg.dsv4_hc_sinkhorn_iters = ITERS;
         m.hc_tg = k.p.tg;
+        m.hc_mix_nax_kernel = null;
         m.hc_mix_kernel = try v41.buildKernel("dsv41_hc_mix", &.{ "x", "fn", "scale", "base", "eps" }, &.{"z"}, v41.HC_MIX_SOURCE, "");
         defer _ = mlx.mlx_fast_metal_kernel_free(m.hc_mix_kernel);
         m.hc_norm_kernel = try v41.buildKernel("dsv41_hc_norm", &.{ "z", "x", "cpre", "w", "eps" }, &.{ "pre", "post", "comb", "h_out" }, v41.HC_NORM_SOURCE, "");
@@ -4285,6 +4293,7 @@ const route_l = launch("dsv41_route", &.{ "logits", "bias", "scal" }, &.{ "idx",
 const topk_l = launch("dsv41_topk", &.{"x"}, &.{"out"}, v41.TOPK_SOURCE, v41.TOPK_HEADER, 4 * (256 + 2 + TopK.TG / 32), 1024, false);
 const split_l = launch("dsv41_hc_split", &.{ "z", "eps" }, &.{ "pre", "post", "comb" }, v41.HC_SPLIT_SOURCE, "", 0, 1024, false);
 const mix_l = launch("dsv41_hc_mix", &.{ "x", "fn", "scale", "base", "eps" }, &.{"z"}, v41.HC_MIX_SOURCE, "", 4 * (4 * 6 + 4) * 32, 1024, true);
+const mix_nax_l = metal.Launch{ .name = "dsv41_hc_mix_nax", .inputs = mix_l.inputs, .outputs = mix_l.outputs, .source = hcf.mix_nax_source, .header = v41.MPP_HEADER, .tg_bytes = 4 * 16 * (MIX + 1) * (hcf.mix_nax_threads / 32), .offline = false, .min_gen = 17 };
 const norm_l = launch("dsv41_hc_norm", &.{ "z", "x", "cpre", "w", "eps" }, &.{ "pre", "post", "comb", "h_out" }, v41.HC_NORM_SOURCE, "", 4 * 32, 1024, true);
 const stage_l = launch("dsv41_hc_stage", hc_stage_ins, &.{ "h_out", "z" }, v41.HC_STAGE_SOURCE, "", 2 * 4 * 32, 1024, true);
 const stage_x_l = launch("dsv41_hc_stage_x", hc_stage_x_ins, &.{ "h_out", "z", "x1" }, v41.HC_STAGE_X_SOURCE, "", 2 * 4 * 32, 1024, true);
@@ -4336,9 +4345,166 @@ const short_sums: spec.Sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "fo
 const softmax_sums: spec.Sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "positive exp terms: the sum cannot cancel" };
 const swiglu_nan: spec.Known = .{ .gate = .nonfinite, .finding = "a NaN gate sum becomes the clip limit: metal::min drops NaN where MLX's minimum (the composed chain) propagates it" };
 
+const tq = @import("prompt/trunk_int8.zig");
+
+const TrunkQuant = struct {
+    pub const Params = struct {};
+
+    fn codes(s: Shape) usize {
+        return tq.padded(s.rows) * s.k;
+    }
+    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.k == 0 or s.k % 64 != 0) return null;
+        const tx = ci(tq.quantThreads(s.k));
+        const rows = ci(tq.padded(s.rows));
+        var g = metal.Geometry{ .grid = .{ tx, rows, 1 }, .tg = .{ @min(tx, 256), 1, 1 } };
+        g.out(&.{ rows, ci(s.k) }, .int8);
+        g.out(&.{ rows, ci(s.k / 32) }, .float32);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const x = try k.add(act, &.{ k.shape.rows, k.shape.k });
+        kit.uniform(rng, x, -2, 2);
+        // Exact powers of two for the maxima avoid half-way rounding ambiguity.
+        for (0..x.len / 64) |g| x[g * 64] = 2;
+        if (x.len >= 128) @memset(x[64..128], 0);
+        if (x.len >= 192) for (x[128..192]) |*v| {
+            v.* *= 0x1p-119;
+        };
+        if (f == .nonfinite) kit.plantRows(x, k.shape.rows, k.shape.k);
+    }
+
+    fn metadata(s: Shape) usize {
+        return codes(s) / 32;
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return codes(s) + metadata(s);
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, _: Sum) !void {
+        @memset(out, 0);
+        @memset(mag, 0);
+        const kg = k.shape.k / 64;
+        const xs = out[codes(k.shape)..];
+        for (0..k.shape.rows * kg) |g| {
+            const x = k.in(0)[g * 64 ..][0..64];
+            var peak: f64 = 0;
+            for (x) |v| {
+                if (std.math.isNan(v)) {
+                    peak = nan;
+                    break;
+                }
+                peak = @max(peak, @abs(v));
+            }
+            const j = g / kg * 2 * kg + g % kg;
+            xs[j] = if (peak < 0x1p-99) -peak * 0x1p64 / 127 else peak / 127;
+            mag[codes(k.shape) + j] = @abs(xs[j]);
+            for (x, 0..) |v, i| {
+                var q: f64 = 0;
+                if (std.math.isInf(peak) and std.math.isInf(v)) q = if (v < 0) -127 else 127;
+                if (peak > 0 and std.math.isFinite(peak)) {
+                    const r = 127 * v / peak;
+                    const lo = @floor(r);
+                    q = if (r - lo == 0.5 and @mod(lo, 2) == 0) lo else @round(r);
+                }
+                out[g * 64 + i] = q;
+                xs[j + kg] += q;
+            }
+            if (std.math.isNan(peak)) xs[j + kg] = nan;
+        }
+    }
+};
+
+const TrunkMm = struct {
+    pub const Params = struct { bits: u32 };
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.n == 0 or s.n % 64 != 0 or s.k == 0 or s.k % 64 != 0) return null;
+        var g = metal.Geometry{ .grid = .{ ci(s.n * 2), ci(tq.padded(s.rows) / 64), 1 }, .tg = .{ 128, 1, 1 } };
+        g.out(&.{ ci(s.rows), ci(s.n) }, act);
+        g.int("BITS", p.bits);
+        return g;
+    }
+
+    pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
+        const s = k.shape;
+        const rows = tq.padded(s.rows);
+        const x = try k.add(.int8, &.{ rows, s.k });
+        const xs = try k.add(.float32, &.{ rows, s.k / 32 });
+        const bank = try Bank.add(k, &.{s.n}, k.p.bits, 64, s.k);
+        (try k.add(.int32, &.{}))[0] = @floatFromInt(s.rows);
+        if (f == .stress) {
+            const perm = try k.scratch().alloc(usize, s.k / 2);
+            defer k.scratch().free(perm);
+            mirroredX(rng, x[0..s.k], perm);
+            try bank.mirrored(rng, perm, k.scratch());
+            for (1..rows) |r| @memcpy(x[r * s.k ..][0..s.k], x[0..s.k]);
+        } else {
+            try bank.random(rng, k.scratch());
+            for (x) |*v| v.* = @floatFromInt(rng.intRangeAtMost(i32, -127, 127));
+        }
+        const kg = s.k / 64;
+        for (0..s.rows * kg) |g| {
+            const j = g / kg * 2 * kg + g % kg;
+            xs[j] = if (f == .stress) 1 else (0.5 + rng.float(f64)) / 127;
+            for (x[g * 64 ..][0..64]) |v| xs[j + kg] += v;
+        }
+        if (f == .nonfinite) xs[0] = nan;
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * s.n;
+    }
+
+    pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const s = k.shape;
+        const bank = Bank{ .w = k.in(2), .s = k.in(3), .b = k.in(4), .bits = k.p.bits, .gs = 64, .k = s.k };
+        const x = try k.scratch().alloc(f64, s.k);
+        defer k.scratch().free(x);
+        const t = try k.scratch().alloc(f64, s.k);
+        defer k.scratch().free(t);
+        for (0..s.rows) |r| {
+            for (x, 0..) |*v, i| v.* = k.in(0)[r * s.k + i] * k.in(1)[r * (s.k / 32) + i / 64];
+            for (0..s.n) |j| {
+                const dot = bank.dot(j, x, sum, t);
+                out[r * s.n + j] = dot[0];
+                mag[r * s.n + j] = dot[1];
+            }
+        }
+    }
+};
+
+const trunk_q_l = metal.Launch{ .name = tq.q_name, .inputs = &.{"x"}, .outputs = &.{ "xq", "xs" }, .source = tq.q_source, .tg_bytes = 0, .offline = false, .min_gen = 17 };
+const trunk_mm_l = metal.Launch{ .name = tq.mm_name, .inputs = &tq.mm_in, .outputs = &.{"y"}, .source = tq.mm_source, .header = tq.header, .tg_bytes = 2 * 64 * (80 + 4), .offline = false, .min_gen = 17 };
+
+fn registerTrunk(set: *kc.Set) !void {
+    try kit.add(set, TrunkQuant, &trunk_q_l, .{}, .{
+        .name = "dsv41 trunk INT8 activation quantization",
+        .accum = .none,
+        .depth = kc.host.depthOne,
+        .ops = 2,
+        .out = .i8,
+        .outs = &.{ .{ .elem = .i8, .count = TrunkQuant.codes }, .{ .elem = .f32, .count = TrunkQuant.metadata } },
+        .nax = true,
+        .served = &.{ .{ .rows = 17, .n = 1, .k = 256 }, .{ .rows = 64, .n = 1, .k = 1280 } },
+    });
+    inline for (.{ 4, 5, 6 }) |bits| try kit.add(set, TrunkMm, &trunk_mm_l, .{ .bits = bits }, .{
+        .name = std.fmt.comptimePrint("dsv41 trunk INT8 affine {d}-bit g64", .{bits}),
+        .accum = .f32,
+        .depth = depthK,
+        .ops = 6,
+        .out = .bf16,
+        .nax = true,
+        .tiles = .{ .{ .size = 64 }, .{}, .{} },
+        .served = &.{ .{ .rows = 75, .n = 64, .k = 256 }, .{ .rows = 4, .n = 64, .k = 8192 } },
+    });
+}
+
 /// Served shapes cut the independent axes (heads, bank rows) to a few where the float64 reference would run for
 /// seconds: each runs the same code at its own index; the reduction axis and the row widths stay the release's.
 pub fn register(set: *kc.Set) !void {
+    try registerTrunk(set);
     try @import("decode/decode.zig").register(set);
     try registerStreamed(set);
     try kit.add(set, Gate, &gate_l, .{}, .{
@@ -4391,6 +4557,16 @@ pub fn register(set: *kc.Set) !void {
         .out = .f32,
         .tiles = .{ .{ .size = 4 }, .{}, .{} },
         .served = &.{ .{ .rows = 17, .n = DIM, .k = HC * DIM }, .{ .rows = 64, .n = DIM, .k = HC * DIM } },
+    });
+    try kit.add(set, HcMix, &mix_nax_l, .{ .nax = true }, .{
+        .name = "dsv41 hc_mix_nax (split-weight wide mixes)",
+        .nax = true,
+        .accum = .f32,
+        .depth = depthK,
+        .ops = 4,
+        .out = .f32,
+        .tiles = .{ .{ .size = 16 }, .{}, .{} },
+        .served = &.{ .{ .rows = 17, .n = DIM, .k = HC * DIM }, .{ .rows = 256, .n = DIM, .k = HC * DIM } },
     });
     try kit.add(set, HcNorm, &norm_l, .{}, .{
         .name = "dsv41 hc_norm (split + normed collapse)",
@@ -4754,6 +4930,7 @@ const Shell = struct {
         m.topk_tg = 1024;
         m.dense_f32x_kernel = try b("dsv41_dense_f32x", &.{ "x", "w" }, &.{"out"}, v41.DENSE_F32X_SOURCE, "");
         m.route_kernel = try b("dsv41_route", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, v41.ROUTE_SOURCE, "");
+        m.hc_mix_nax_kernel = null;
         m.hc_mix_kernel = try b("dsv41_hc_mix", &.{ "x", "fn", "scale", "base", "eps" }, &.{"z"}, v41.HC_MIX_SOURCE, "");
         m.hc_norm_kernel = try b("dsv41_hc_norm", &.{ "z", "x", "cpre", "w", "eps" }, &.{ "pre", "post", "comb", "h_out" }, v41.HC_NORM_SOURCE, "");
         m.hc_stage_kernel = try b("dsv41_hc_stage", &v41.HC_STAGE_INS, &v41.HC_STAGE_OUTS, v41.HC_STAGE_SOURCE, "");
@@ -5144,6 +5321,32 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
         const r = try ours(HcNorm, a, &norm_l, .{}, .{ .rows = 2, .n = 300, .k = HC });
         const n = try v41.hcNorm(&sc, m, r.c.args[0], r.c.args[1], r.c.args[2], r.c.args[3], r.c.args[4]);
         try Expect.same(r.c, r.bytes, &.{ n.sp.pre, n.sp.post, n.sp.comb, n.h });
+    }
+    if (hcf.mixNaxDevice()) {
+        const rows = 257;
+        const r = try ours(HcMix, a, &mix_nax_l, .{ .nax = true }, .{ .rows = rows, .n = DIM, .k = HC * DIM });
+        var truth: [rows * MIX]f64 = undefined;
+        var mag: [rows * MIX]f64 = undefined;
+        try r.c.reference(&truth, &mag);
+        var peak: f64 = 0;
+        var worst: f64 = 0;
+        for (truth, 0..) |v, i| {
+            const got = spec.read(.f32, r.bytes, i);
+            try std.testing.expect(std.math.isFinite(got));
+            peak = @max(peak, @abs(v));
+            worst = @max(worst, @abs(v - got));
+        }
+        try std.testing.expect(worst <= 2e-6 * peak);
+        const hc: v41.Hc = .{ .fn_w = r.c.args[1], .scale = r.c.args[2], .base = r.c.args[3] };
+        m.trace = null;
+        m.stream_tap = null;
+        m.ablation = null;
+        m.hc_mix_nax_kernel = try v41.buildHcMixNax();
+        defer {
+            _ = mlx.mlx_fast_metal_kernel_free(m.hc_mix_nax_kernel.?);
+            m.hc_mix_nax_kernel = null;
+        }
+        try Expect.same(r.c, r.bytes, &.{try v41.hcMixWide(&sc, m, r.c.args[0], &hc, r.c.args[4])});
     }
     {
         // The wide mixes: our mix launch, then our norm launch on its z, against `hcPreNormWide`.
