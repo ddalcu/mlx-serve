@@ -6,6 +6,7 @@
 - **Dense BF16 MoE prefill is faster on NVIDIA Blackwell (GB10, RTX 5060 Ti)**; its different reduction order can change generated text.
 - Linux can build the plugin kit and load trusted `.so` plugins when enabled, with the signer recorded as `unknown` and no quarantine prompt.
 - **A GLP control vector steers Qwen4 at launch (`--glp`) or from Model Settings.** A GGUF of per-layer directions (the [GLP spec](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md)) is projected out of each layer's output on every request — Model Settings keeps one vector per model, `--glp-alpha` sets the launch strength and `/props` reports what is armed — and a file the reader cannot apply as written, or a model that cannot take it, is refused by name instead of steered another way or served unsteered.
+- **A MiniMax-H3 pack that cannot stay loaded between jobs splits its video steps across a Thunderbolt pair too.** The 4-bit FL2VA pack on two 36 GB Macs used to run each job on the host alone.
 - **A GGUF tensor whose byte size overflows is refused as corrupt.** It used to come back as zero bytes of data, to fail somewhere further into the load.
 
 ---

@@ -1,7 +1,6 @@
 //! engines/mlx/methods/moe: `Transformer` methods (aliased from engines/mlx/transformer.zig).
 //! Owns moeRouterLogits, moeSharedDown, moeSharedProject, moeSharedGateTail, ungatedSharedA4, moeAddUngatedShared, and 10 more.
 
-const distributed_mod = @import("../cluster/distributed.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const gather_qmm_nax = @import("../../../sdk/blocks/moe/gather_qmm_nax.zig");
 const log = @import("../../../sdk/util/log.zig");
@@ -166,27 +165,6 @@ pub fn moeAddSharedDown(self: *Transformer, expert_sum: mlx.mlx_array, expert_x:
 
 pub fn moeMLP(self: *Transformer, x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
     return self.moeMLP2(x, x, mw);
-}
-
-/// Tensor-parallel MoE: this rank's slice of every expert plus the worker's, both
-/// routed by the logits computed here so the two halves pick the same experts.
-pub fn moeTensorParallel(self: *Transformer, tp: *distributed_mod.Peer, x: mlx.mlx_array, mw: *const MoeMlpWeights, layer: u32) !mlx.mlx_array {
-    const logits = try self.moeRouterLogits(x, mw);
-    defer _ = mlx.mlx_array_free(logits);
-    try tp.sendMoe(x, logits, layer);
-    const mine = try self.moeMLP2WithRouter(x, x, mw, logits, false);
-    defer _ = mlx.mlx_array_free(mine);
-    const theirs = try tp.recvLike(x);
-    defer _ = mlx.mlx_array_free(theirs);
-    var out = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_add(&out, mine, theirs, self.s));
-    return out;
-}
-
-/// The worker's half of `moeTensorParallel`: its expert slices under rank 0's routing.
-pub fn moeExpertsRouted(self: *Transformer, x: mlx.mlx_array, layer: u32, logits: mlx.mlx_array) !mlx.mlx_array {
-    const mw = &self.moe_layers.?[layer].mlp.moe;
-    return self.moeMLP2WithRouter(x, x, mw, logits, false);
 }
 
 pub fn moeMLP2WithRouter(self: *Transformer, router_x: mlx.mlx_array, expert_x_in: mlx.mlx_array, mw: *const MoeMlpWeights, router_override: ?mlx.mlx_array, skip_shared: bool) !mlx.mlx_array {
