@@ -71,7 +71,16 @@ pub const Options = struct {
     expert_quant: bool = false,
     /// Active KV bit width (`16` = dense bf16, `8`/`4` = affine quantized KV) for `ple_gpu.autoCtxRoom`.
     kv_bits: u64 = 16,
+    /// Resident bytes reserved for opt-in W8A8 prefill copies built immediately after trunk load.
+    w8a8_extra_bytes: u64 = 0,
 };
+
+/// Resident weight bytes billed to `ple_gpu.load`: include the opt-in W8A8 prefill bank on a
+/// single Mac (`w8a8.Bank.init` refuses distributed ranks).
+fn pleGpuModelBytes(config: *const model.ModelConfig, weights_bytes: usize, w8a8_extra_bytes: u64) u64 {
+    const w8a8_extra = if (config.dist_span != null or config.dist_shard != null) 0 else w8a8_extra_bytes;
+    return @as(u64, weights_bytes) +| w8a8_extra;
+}
 
 /// `config` is borrowed for the trunk's life; `weights` must outlive it.
 pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, weights: *model.Weights, opts: Options) !Trunk {
@@ -281,7 +290,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         _ = mlx.mlx_get_active_memory(&weights_bytes);
         // A pipeline rank without the PLE layer never reads the table; every tensor rank runs the whole trunk.
         if (config.pleLocalLayer() != null) {
-            st.gpu = ple_gpu.load(table, ple_gpu.pleGpu().mode, weights_bytes, ple_gpu.autoCtxRoom(config, opts.kv_bits));
+            st.gpu = ple_gpu.load(table, ple_gpu.pleGpu().mode, pleGpuModelBytes(config, weights_bytes, opts.w8a8_extra_bytes), ple_gpu.autoCtxRoom(config, opts.kv_bits));
             if (st.gpu == null) table.calibrateArm();
             // The weights load just evicted the table from page cache; an embedded pack's GPU arm holds its own copy.
             if (st.gpu == null or table.embedded == null) table.startWarm();
@@ -519,4 +528,35 @@ test "qwen4_exp trunk: an expert_quant pack binds its experts' trellis leaves, w
         bound += 1;
     };
     try testing.expect(bound > 0);
+}
+
+test "qwen4_exp trunk: pleGpuModelBytes bills w8a8 bank on single Mac and zeroes it on distributed ranks" {
+    const testing = std.testing;
+    const w8 = @import("w8a8.zig");
+    const gib: u64 = 1 << 30;
+    const base_weights: usize = 20 * gib;
+    const table_len: usize = 21 * gib;
+    const base_cfg: model.ModelConfig = .{};
+
+    const budget_linears: ple_gpu.Budget = .{
+        .page = 16384,
+        .max_buffer = 64 * gib,
+        .working_set = 86 * gib,
+        .model_bytes = pleGpuModelBytes(&base_cfg, base_weights, w8.resident(.linears)),
+        .ram_total = 128 * gib,
+        .ctx_room = 3 * gib,
+    };
+    try testing.expectEqual(ple_gpu.Arm.gpu, ple_gpu.chooseArm(.auto, 8, 16384, table_len, budget_linears));
+
+    var budget_experts = budget_linears;
+    budget_experts.model_bytes = pleGpuModelBytes(&base_cfg, base_weights, w8.resident(.experts));
+    try testing.expectEqual(ple_gpu.Arm.low_memory, ple_gpu.chooseArm(.auto, 8, 16384, table_len, budget_experts));
+
+    var span_cfg = base_cfg;
+    span_cfg.dist_span = .{ .start = 0, .end = 20, .total = 40 };
+    try testing.expectEqual(@as(u64, base_weights), pleGpuModelBytes(&span_cfg, base_weights, w8.resident(.experts)));
+
+    var shard_cfg = base_cfg;
+    shard_cfg.dist_shard = .{ .rank = 0, .size = 2 };
+    try testing.expectEqual(@as(u64, base_weights), pleGpuModelBytes(&shard_cfg, base_weights, w8.resident(.experts)));
 }
