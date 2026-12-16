@@ -513,8 +513,6 @@ pub const ModelConfig = struct {
     measured_resident: u64 = 0,
     /// A hash of the model's whole `model-settings.json` entry (`applyModelSettings`): part of its load key.
     settings_key: u64 = 0,
-    /// `keep_resident` from `model-settings.json`: the registry entry copies it at ready.
-    keep_resident: bool = false,
 
     /// Per-model settings from `model-settings.json`, set at the load
     /// construction site. `ctx_override` 0 = the process `--ctx-size`/auto;

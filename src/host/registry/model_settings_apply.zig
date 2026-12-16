@@ -25,16 +25,18 @@ pub fn applyModelSettings(config: *ModelConfig, chat_config: *ChatConfig, o: *mo
     config.ane_override = o.aneChoice();
     config.stream_experts_override = o.stream_experts;
     config.drafter_override = o.drafter;
-    config.keep_resident = o.keep_resident orelse false;
     o.drafter = null;
     chat_config.chat_template_kwargs = o.chat_template_kwargs;
     o.chat_template_kwargs = null;
 }
 
 /// The model's whole settings entry as one hash: every field, so a setting added later joins the load key.
+/// `keep_resident` is left out: the load never reads it, so pinning a model re-decides nothing.
 pub fn settingsKey(o: model_settings.Override) u64 {
+    var keyed = o;
+    keyed.keep_resident = null;
     var h = std.hash.Wyhash.init(0);
-    @import("served_context.zig").hashAll(&h, o);
+    @import("served_context.zig").hashAll(&h, keyed);
     return h.final();
 }
 

@@ -274,8 +274,8 @@ pub const LoadedModel = struct {
 
     // ── Bookkeeping. Updated under `ModelRegistry.mutex`. ──
 
-    /// `keep_resident` in model-settings.json, read at load: no automatic eviction (caps, idle sweep, RAM
-    /// preflight) picks this model; an explicit unload still does.
+    /// `keep_resident` in model-settings.json, set by the load that claims the entry: no automatic eviction
+    /// (caps, idle sweep, RAM preflight) picks this model once `.ready`; an explicit unload still does.
     keep_resident: bool = false,
     /// Number of in-flight callers holding a borrowed pointer. Incremented
     /// by `ensureLoaded`, decremented by `release`. Eviction is blocked
@@ -1156,7 +1156,6 @@ pub const ModelRegistry = struct {
         generations().last_unload.consume(bytes_resident);
         entry.state = .ready;
         entry.error_name = null;
-        entry.keep_resident = if (entry.config) |c| c.keep_resident else false;
         self.lru_clock += 1;
         entry.last_used_ns = self.lru_clock;
         // A model loaded and never used still has an idle window: without this

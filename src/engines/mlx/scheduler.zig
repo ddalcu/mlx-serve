@@ -942,6 +942,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
 
         // Claim the slot.
         std.debug.assert(self.registry.tryBeginLoadLocked(entry));
+        entry.keep_resident = settings.keep_resident orelse false;
         // From the claim: while victims unload or the queue waits, not the last load's numbers.
         entry.load_progress.start(io_util.nowMsMonotonic(self.io));
         _ = entry.refcount.fetchAdd(1, .acq_rel);

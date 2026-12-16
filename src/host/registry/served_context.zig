@@ -332,7 +332,7 @@ test "begin: a reload under the same key serves the remembered record; a key cha
     try testing.expectEqual(@as(u32, 2), slot.epoch);
 }
 
-test "keyOf: every launch flag and every per-model setting field moves the key" {
+test "keyOf: every launch flag and every per-model setting field but keep_resident moves the key" {
     const Settings = @import("model_settings.zig").Override;
     const settingsKey = @import("model_settings_apply.zig").settingsKey;
     const base_key = keyOf("/m/a", settingsKey(.{}), .{});
@@ -363,7 +363,8 @@ test "keyOf: every launch flag and every per-model setting field moves the key" 
     inline for (@typeInfo(Settings).@"struct".field_names) |name| {
         var s: Settings = .{};
         @field(s, name) = @field(one, name);
-        try testing.expect(keyOf("/m/a", settingsKey(s), .{}) != base_key);
+        const pin = comptime std.mem.eql(u8, name, "keep_resident");
+        try testing.expectEqual(!pin, keyOf("/m/a", settingsKey(s), .{}) != base_key);
     }
     try testing.expect(keyOf("/m/b", settingsKey(.{}), .{}) != base_key);
 }
