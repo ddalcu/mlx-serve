@@ -802,6 +802,7 @@ const ArcKey = struct {
 
 const ArcServed = struct {
     workload: u64,
+    module_key: ?u64,
     has_tools: bool,
     len: usize,
     hash: u64,
@@ -819,7 +820,7 @@ const ArcGhost = struct {
 pub const HotPrefixCache = struct {
     entries: std.ArrayList(Entry),
     arc_ghosts: std.ArrayList(ArcGhost) = .empty,
-    /// Prefixes a token lookup restored whose request has not committed yet. Its commit was served from the cache,
+    /// Prefixes a lookup restored whose request has not committed yet. Its commit was served from the cache,
     /// so a ghost it meets is no miss even when another commit's eviction took the entry in between.
     arc_served: std.ArrayList(ArcServed) = .empty,
     arc_recent_target: u64 = 0,
@@ -2150,6 +2151,7 @@ pub const HotPrefixCache = struct {
             e.last_used = self.bumpCounter();
             e.touched_ms = crt.monotonicMs();
             e.arc_list = .frequent;
+            self.arcNoteServed(e, payload.n);
             // Evicting the entry this request runs on frees nothing while the slot shares it.
             self.last_restored_used = e.last_used;
             return payload.n;
@@ -2176,7 +2178,10 @@ pub const HotPrefixCache = struct {
             }
             e.last_used = self.bumpCounter();
             e.touched_ms = crt.monotonicMs();
-            if (arcReuse(n, e.tokens.len)) e.arc_list = .frequent;
+            if (arcReuse(n, e.tokens.len)) {
+                e.arc_list = .frequent;
+                self.arcNoteServed(e, n);
+            }
             self.last_restored_used = e.last_used;
             return n;
         }
@@ -2854,6 +2859,11 @@ pub const HotPrefixCache = struct {
             if (m.prefix_key != variantKey(prefix_key, binding.variant) or !ModuleBinding.same(m.binding, binding)) continue;
             if (e.has_tools != has_tools or !std.meta.eql(e.quant_config, quant_config) or e.media.len != eff_media.len) continue;
             resident_shared = @max(resident_shared, std.mem.indexOfDiff(u32, e.tokens, ids) orelse @min(e.tokens.len, ids.len));
+        }
+        if (tail_from == 0 and eff_media.len == 0) {
+            const served = self.arcTakeServed(cache_key, variantKey(prefix_key, binding.variant), has_tools, ids);
+            if (served > 0) reused = true;
+            resident_shared = @max(resident_shared, served);
         }
         const arc_incoming: ?ArcList = if (!over and tail_from == 0)
             self.arcReadmit(
@@ -3657,7 +3667,7 @@ pub const HotPrefixCache = struct {
             resident_shared = @max(resident_shared, shared);
         }
         if (eff_media.len == 0) {
-            const served = self.arcTakeServed(cache_key, has_tools, eff_tokens);
+            const served = self.arcTakeServed(cache_key, null, has_tools, eff_tokens);
             if (served > 0) reused_resident = true;
             resident_shared = @max(resident_shared, served);
         }
@@ -4862,10 +4872,11 @@ pub const HotPrefixCache = struct {
     }
 
     fn arcNoteServed(self: *HotPrefixCache, e: *const Entry, len: usize) void {
-        if (self.ssd_first or self.max_entries == 0 or !arcEnabled() or e.module != null or e.media.len != 0) return;
+        if (self.ssd_first or self.max_entries == 0 or !arcEnabled() or e.media.len != 0 or len > e.tokens.len) return;
         while (self.arc_served.items.len >= self.max_entries) _ = self.arc_served.orderedRemove(0);
         self.arc_served.append(self.allocator, .{
             .workload = e.cache_key,
+            .module_key = if (e.module) |m| m.prefix_key else null,
             .has_tools = e.has_tools,
             .len = len,
             .hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(e.tokens[0..len])),
@@ -4873,12 +4884,12 @@ pub const HotPrefixCache = struct {
     }
 
     /// The longest served prefix `tokens` continues past; every such record is consumed.
-    fn arcTakeServed(self: *HotPrefixCache, workload: u64, has_tools: bool, tokens: []const u32) usize {
+    fn arcTakeServed(self: *HotPrefixCache, workload: u64, module_key: ?u64, has_tools: bool, tokens: []const u32) usize {
         var longest: usize = 0;
         var i: usize = 0;
         while (i < self.arc_served.items.len) {
             const r = self.arc_served.items[i];
-            if (r.workload == workload and r.has_tools == has_tools and r.len < tokens.len and
+            if (r.workload == workload and std.meta.eql(r.module_key, module_key) and r.has_tools == has_tools and r.len < tokens.len and
                 std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(tokens[0..r.len])) == r.hash)
             {
                 longest = @max(longest, r.len);
@@ -14338,6 +14349,66 @@ test "prefix_cache ARC: a module ghost whose conversation is resident in a newer
     try testing.expectEqual(r.start, r.target);
     try testing.expectEqual([5]bool{ true, true, true, true, true }, r.found);
     try testing.expectEqual([5]bool{ false, true, true, true, true }, (try testArcModuleBurstTurns(false)).found);
+}
+
+/// The module burst with each round's restores and commits in the orders of the token burst above, each turn 800 MB
+/// larger so every round outgrows the budget: a commit's eviction can take the rung another conversation was restored
+/// from before that conversation commits.
+fn testArcModuleBurstServed() !ArcBurstTurns {
+    var fake: ModuleFake = .{ .text_key = 7 };
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const dense = kv_quant.KVQuantConfig.dense;
+    var ids: [8][512]u32 = undefined;
+    var snaps: [8][4]ModuleFake.Snap = undefined;
+    var round: [5][321]u32 = undefined;
+    var round_snaps: [5]ModuleFake.Snap = undefined;
+    var cache = HotPrefixCache.initWithMem(testing.allocator, 32, 49152);
+    defer cache.deinit();
+    for (&ids, 0..) |*conv, c| {
+        for (conv, 0..) |*t, i| t.* = @intCast(1_000_000 * (c + 1) + i);
+    }
+    const lookups = [4][8]u8{
+        .{ 0, 1, 2, 3, 4, 5, 6, 7 },
+        .{ 5, 2, 1, 7, 4, 6, 3, 0 },
+        .{ 7, 3, 4, 5, 6, 1, 2, 0 },
+        .{ 5, 2, 4, 6, 3, 0, 1, 7 },
+    };
+    const commits = [4][8]u8{
+        .{ 0, 1, 2, 3, 4, 5, 6, 7 },
+        .{ 1, 5, 7, 2, 4, 6, 3, 0 },
+        .{ 5, 4, 6, 3, 7, 1, 2, 0 },
+        .{ 6, 4, 2, 5, 3, 0, 1, 7 },
+    };
+    for (0..4) |turn| {
+        if (turn > 0) for (lookups[turn]) |c| {
+            const prompt = ids[c][0 .. 320 + 64 * turn];
+            const hit = cache.findModuleMatch(binding, prompt, false, &.{}, null, dense) orelse return error.TestExpectedHit;
+            try testing.expectEqual(prompt.len - 64, cache.restoreModule(binding, hit.entry_id, 0));
+        };
+        for (commits[turn]) |c| {
+            snaps[c][turn] = .{ .owner = &fake, .ids = ids[c][0 .. 320 + 64 * turn], .key = 7, .bytes = 4357 + 800 * turn };
+            _ = try snaps[c][turn].put(&cache, binding, &.{});
+            try testing.expect(cache.residentBytes() <= 49152);
+        }
+    }
+    const target = cache.arc_recent_target;
+    for (&round, &round_snaps, 0..) |*prompt, *snap, k| {
+        for (prompt, 0..) |*t, i| t.* = @intCast(20_000_000 + k * 100_000 + i);
+        snap.* = .{ .owner = &fake, .ids = prompt[0..320], .key = 7, .bytes = 6909 };
+        _ = try snap.put(&cache, binding, &.{});
+        try testing.expect(cache.residentBytes() <= 49152);
+    }
+    var found: [5]bool = undefined;
+    for (&found, &round) |*f, *prompt| f.* = cache.findModuleMatch(binding, prompt, false, &.{}, null, dense) != null;
+    return .{ .start = cache.arcStartTarget(), .target = target, .found = found };
+}
+
+test "prefix_cache ARC: a module ghost met by a commit its restore served is no miss, though the budget evicted the rung" {
+    const r = try testArcModuleBurstServed();
+    try testing.expectEqual(r.start, r.target);
+    try testing.expectEqual([5]bool{ true, true, true, true, true }, r.found);
 }
 
 test "prefix_cache ARC protects a growing native prefix from its own capacity eviction" {
