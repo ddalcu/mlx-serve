@@ -419,8 +419,9 @@ pub fn prefillWriteThroughCb(opaque_ctx: *anyopaque, abs_kv_pos: usize, cps: []c
     };
 }
 
-/// The write-through hook's per-call flush bound: one byte, so the chunk loop stops after the first chunk it writes.
-pub const WRITE_THROUGH_FLUSH_BOUND_BYTES: u64 = 1;
+/// The write-through hook's per-call flush bound: covers an 8192-token prefill chunk of quantized KV
+/// (~85 MB) asynchronously inside the 1 GiB background-writer permit so SSD write-through keeps pace.
+pub const WRITE_THROUGH_FLUSH_BOUND_BYTES: u64 = 96 * 1024 * 1024;
 
 pub const WriteThroughCtx = struct {
     slot: *Slot,

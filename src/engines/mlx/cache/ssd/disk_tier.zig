@@ -3615,9 +3615,11 @@ pub const DiskTier = struct {
     fn deleteSsmFile(self: *DiskTier, id: u64, pos: u32) void {
         const path = self.ssmPath(id, pos) orelse return;
         defer self.allocator.free(path);
-        // A staged checkpoint may still be in the writer's queue; fence it before deleting, or
-        // the write lands a file no index names.
-        if (self.writer) |w| w.fence(path);
+        // Drop any queued write for `path` and hand off to the background writer if `path` is mid-write,
+        // without blocking prefill on unrelated in-flight writes.
+        if (self.writer) |w| {
+            if (w.unlinkAsync(path)) return;
+        }
         std.Io.Dir.deleteFileAbsolute(self.io, path) catch {};
     }
 
