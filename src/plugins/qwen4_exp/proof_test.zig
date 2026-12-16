@@ -914,6 +914,17 @@ test "qwen4_exp outside trunk: a whole prompt's axis positions match the engine'
     f.ids.ctx = short.ctx;
     try testing.expectEqual(.unsupported, q4.table.forward(t.m, &f, &out).code);
     f.ids.ctx = device_ids.ctx;
+
+    var lazy = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(lazy);
+    try mlx.check(mlx.mlx_copy(&lazy, pos, mlx.gpuStream()));
+    f.mrope.ctx = lazy.ctx;
+    const refusal = q4.table.forward(t.m, &f, &out);
+    try testing.expectEqual(.unsupported, refusal.code);
+    try testing.expectEqualStrings("qwen4_exp: M-RoPE needs the slot's position table", refusal.why.slice());
+    try testing.expect(!mlx.arrayIsAvailable(lazy));
+
+    try mlx.check(mlx.mlx_array_eval(lazy));
     try testing.expect(q4.table.forward(t.m, &f, &out).isOk());
     const got = Array{ .ctx = out.hidden.ctx };
     defer _ = mlx.mlx_array_free(got);
