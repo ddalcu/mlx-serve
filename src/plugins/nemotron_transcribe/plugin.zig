@@ -153,6 +153,8 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
 fn withAudioIds(comptime run: @TypeOf(nh.table.forward), mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
     var swapped_forward = f.*;
+    // Device ids cannot be searched without a sync, so that arm rewrites every chunk where the host arm
+    // skips an audio-free one.
     if (f.ids.ctx != null) {
         var g = ops.Graph.init(gpa, m.tower.s);
         defer g.deinit();
