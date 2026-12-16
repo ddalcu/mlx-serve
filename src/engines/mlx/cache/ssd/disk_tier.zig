@@ -265,6 +265,8 @@ pub const SpecMeta = struct {
     /// v5, qwen4_exp MTP head only: the head's QSA aux half in the same sidecar. Null = a
     /// head-only miss at restore; the trunk entry is unaffected.
     head: ?SpecHeadMeta = null,
+    /// MTP decode-end hidden row (`{prefix}tail`) paired with `step == matched - 1`.
+    tail_width: u32 = 0,
 };
 
 /// v5 head half of a `SpecMeta`: the scalars the head's position bookkeeping needs.
@@ -292,6 +294,7 @@ pub const SpecCommit = struct {
     head_aux: ?*const transformer_mod.SSMCacheEntrySnapshot = null,
     head_pos_base: c_int = 0,
     head_marks: []const transformer_mod.QsaHeadMark = &.{},
+    tail_hidden: ?mlx.mlx_array = null,
 };
 
 /// What a commit actually achieved on disk. The old bool meant "nothing more to write", and
@@ -2503,14 +2506,15 @@ pub const DiskTier = struct {
     /// spec is never "updated" at the same tokens — same tokens, same
     /// committed state.
     fn specWorkPending(e: *const IndexEntry, dflash: ?SpecCommit, mtp: ?SpecCommit) bool {
-        return (dflash != null and e.spec_dflash == null) or
-            (mtp != null and e.spec_mtp == null) or
-            // v5 upgrade: an entry persisted with a KV-only MTP snap gains the head's QSA half.
-            (mtp != null and mtp.?.head_aux != null and
-                (e.spec_mtp == null or e.spec_mtp.?.head == null)) or
-            // A sidecar written under another KV scheme is declined at restore, so it
-            // must be rewritten or the entry would draft blind forever.
-            (mtp != null and e.spec_mtp != null and !std.meta.eql(e.spec_mtp.?.quant, mtp.?.config));
+        if (dflash != null and e.spec_dflash == null) return true;
+        const incoming = mtp orelse return false;
+        const stored = e.spec_mtp orelse return true;
+        if (!std.meta.eql(stored.quant, incoming.config)) return true;
+        if (incoming.head_aux != null and stored.head == null) return true;
+        // Rewriting the whole sidecar for a carry must not discard a longer history or a saved head.
+        const tail = incoming.tail_hidden orelse return false;
+        return stored.tail_width == 0 and stored.base == incoming.base_pos and stored.step == incoming.step and
+            stored.head == null and e.spec_dflash == null and specTailWidth(tail) > 0;
     }
 
     /// Write (or delete) the entry's ONE spec sidecar from this commit's
@@ -2547,13 +2551,13 @@ pub const DiskTier = struct {
         const affine = sc.config.scheme != .off;
         for (sc.entries, 0..) |*entry, li| {
             if (!entry.initialized) continue;
-            try self.insertSpecSlice(map, prefix, li, "k", entry.keys, limit, s);
-            try self.insertSpecSlice(map, prefix, li, "v", entry.values, limit, s);
+            try self.insertSpecSlice(map, prefix, li, "k", try splitRows(entry.prefix_keys, entry.keys, @intCast(entry.prefix_len), 0, limit, s));
+            try self.insertSpecSlice(map, prefix, li, "v", try splitRows(entry.prefix_values, entry.values, @intCast(entry.prefix_len), 0, limit, s));
             if (affine) {
-                try self.insertSpecSlice(map, prefix, li, "ks", entry.keys_scales, limit, s);
-                try self.insertSpecSlice(map, prefix, li, "kb", entry.keys_biases, limit, s);
-                try self.insertSpecSlice(map, prefix, li, "vs", entry.values_scales, limit, s);
-                try self.insertSpecSlice(map, prefix, li, "vb", entry.values_biases, limit, s);
+                try self.insertSpecSlice(map, prefix, li, "ks", try sliceRows(entry.keys_scales, 0, limit, s));
+                try self.insertSpecSlice(map, prefix, li, "kb", try sliceRows(entry.keys_biases, 0, limit, s));
+                try self.insertSpecSlice(map, prefix, li, "vs", try sliceRows(entry.values_scales, 0, limit, s));
+                try self.insertSpecSlice(map, prefix, li, "vb", try sliceRows(entry.values_biases, 0, limit, s));
             }
         }
         // v5 head half: the QSA raw-key history and pooled bank go in whole.
@@ -2591,12 +2595,15 @@ pub const DiskTier = struct {
                 head = hm;
             }
         }
+        const tail_width = if (sc.tail_hidden) |h| specTailWidth(h) else 0;
+        if (tail_width > 0) try self.insertSpecArray(map, prefix, "tail", sc.tail_hidden.?);
         return .{
             .base = sc.base_pos,
             .step = limit,
             .layers = @intCast(sc.entries.len),
             .quant = sc.config,
             .head = head,
+            .tail_width = tail_width,
         };
     }
 
@@ -2606,15 +2613,7 @@ pub const DiskTier = struct {
         try mlx.check(mlx.mlx_map_string_to_array_insert(map, @ptrCast(key.ptr), arr));
     }
 
-    fn insertSpecSlice(self: *DiskTier, map: mlx.mlx_map_string_to_array, prefix: []const u8, layer: usize, kind: []const u8, buf: mlx.mlx_array, limit: u32, s: mlx.mlx_stream) !void {
-        const shape = mlx.getShape(buf);
-        if (shape.len != 4) return error.DiskCacheBadShape;
-        if (shape[2] < limit) return error.DiskCacheBadShape;
-        var sliced = mlx.mlx_array_new();
-        const st = [_]c_int{ 0, 0, 0, 0 };
-        const sp = [_]c_int{ shape[0], shape[1], @intCast(limit), shape[3] };
-        const sd = [_]c_int{ 1, 1, 1, 1 };
-        try mlx.check(mlx.mlx_slice(&sliced, buf, &st, 4, &sp, 4, &sd, 4, s));
+    fn insertSpecSlice(self: *DiskTier, map: mlx.mlx_map_string_to_array, prefix: []const u8, layer: usize, kind: []const u8, sliced: mlx.mlx_array) !void {
         defer _ = mlx.mlx_array_free(sliced);
         const key = try std.fmt.allocPrint(self.allocator, "{s}{d}.{s}\x00", .{ prefix, layer, kind });
         defer self.allocator.free(key);
@@ -2642,6 +2641,8 @@ pub const DiskTier = struct {
         /// v8: the head's checkpoint-position leftovers. Empty on a v5..v7 sidecar, which
         /// clamps as it does today (a mid-block warm clamp declines, head starts blind).
         head_marks: transformer_mod.QsaHeadMarkSet = .{},
+        /// Decode-end carry row (`{prefix}tail`), or null when absent or unreadable.
+        tail_hidden: ?mlx.mlx_array = null,
     } {
         if (idx >= self.entries.items.len or self.entries.items[idx].kind != .kv) return null;
         const e = &self.entries.items[idx];
@@ -2655,6 +2656,9 @@ pub const DiskTier = struct {
             return null;
         }
 
+        // A broken optional sidecar is a miss. Keep its MLX error out of the next forward.
+        const had_error = mlx.errorPending();
+        defer mlx.dropLatchedErrorUnless(had_error);
         const load_s = mlx.weightLoadStream();
         defer _ = mlx.mlx_stream_free(load_s);
         const path = std.fmt.allocPrint(self.allocator, "{s}/e{d}/spec.safetensors\x00", .{ self.root, e.id }) catch return null;
@@ -2802,7 +2806,27 @@ pub const DiskTier = struct {
                 head_marks.put(pos, arr);
             }
         }
-        return .{ .snap = snap, .base = meta.base, .head_aux = head_aux, .head_pos_base = head_pos_base, .head_marks = head_marks };
+        const tail_hidden = if (which == .mtp and meta.tail_width > 0) self.loadSpecTail(tensor_map, prefix, meta.tail_width) else null;
+        return .{ .snap = snap, .base = meta.base, .head_aux = head_aux, .head_pos_base = head_pos_base, .head_marks = head_marks, .tail_hidden = tail_hidden };
+    }
+
+    fn specTailWidth(tail: mlx.mlx_array) u32 {
+        if (tail.ctx == null) return 0;
+        const shape = mlx.getShape(tail);
+        if (shape.len != 3 or shape[0] != 1 or shape[1] != 1 or shape[2] <= 0) return 0;
+        return switch (mlx.mlx_array_dtype(tail)) {
+            .bfloat16, .float16, .float32 => @intCast(shape[2]),
+            else => 0,
+        };
+    }
+
+    fn loadSpecTail(self: *DiskTier, map: mlx.mlx_map_string_to_array, prefix: []const u8, width: u32) ?mlx.mlx_array {
+        const tail = getSpecArray(map, self.allocator, prefix, "tail") orelse return null;
+        if (specTailWidth(tail) == width) {
+            if (mlx.check(mlx.mlx_array_eval(tail))) return tail else |_| {}
+        }
+        _ = mlx.mlx_array_free(tail);
+        return null;
     }
 
     /// One optional non-layer tensor out of the loaded sidecar map (+1 handle), or null.
@@ -2857,19 +2881,13 @@ pub const DiskTier = struct {
             if (entry.base > c0) return error.SlidingRowsDropped;
             const r0: u32 = c0 - @as(u32, @intCast(entry.base));
             const r1: u32 = c1 - @as(u32, @intCast(entry.base));
-            if (entry.prefix_len > 0) {
-                const pl: u32 = @intCast(entry.prefix_len);
-                try self.appendSplitSlice(&list, li, "k", entry.prefix_keys, entry.keys, pl, r0, r1, s);
-                try self.appendSplitSlice(&list, li, "v", entry.prefix_values, entry.values, pl, r0, r1, s);
-            } else {
-                try self.appendSlice(&list, li, "k", entry.keys, r0, r1, s);
-                try self.appendSlice(&list, li, "v", entry.values, r0, r1, s);
-            }
+            try self.appendSlice(&list, li, "k", try splitRows(entry.prefix_keys, entry.keys, @intCast(entry.prefix_len), r0, r1, s));
+            try self.appendSlice(&list, li, "v", try splitRows(entry.prefix_values, entry.values, @intCast(entry.prefix_len), r0, r1, s));
             if (affine) {
-                try self.appendSlice(&list, li, "ks", entry.keys_scales, r0, r1, s);
-                try self.appendSlice(&list, li, "kb", entry.keys_biases, r0, r1, s);
-                try self.appendSlice(&list, li, "vs", entry.values_scales, r0, r1, s);
-                try self.appendSlice(&list, li, "vb", entry.values_biases, r0, r1, s);
+                try self.appendSlice(&list, li, "ks", try sliceRows(entry.keys_scales, r0, r1, s));
+                try self.appendSlice(&list, li, "kb", try sliceRows(entry.keys_biases, r0, r1, s));
+                try self.appendSlice(&list, li, "vs", try sliceRows(entry.values_scales, r0, r1, s));
+                try self.appendSlice(&list, li, "vb", try sliceRows(entry.values_biases, r0, r1, s));
             }
         }
 
@@ -2900,59 +2918,37 @@ pub const DiskTier = struct {
         return fileSize(self.io, path) orelse 0;
     }
 
-    fn appendSplitSlice(
-        self: *DiskTier,
-        list: *std.ArrayList(NamedTensor),
-        layer: usize,
-        kind: []const u8,
-        prefix: mlx.mlx_array,
-        tail: mlx.mlx_array,
-        plen: u32,
-        c0: u32,
-        c1: u32,
-        s: mlx.mlx_stream,
-    ) !void {
-        if (c1 <= plen) return self.appendSlice(list, layer, kind, prefix, c0, c1, s);
-        if (c0 >= plen) return self.appendSlice(list, layer, kind, tail, c0 - plen, c1 - plen, s);
-        const psh = mlx.getShape(prefix);
-        const tsh = mlx.getShape(tail);
-        if (psh.len != 4 or tsh.len != 4) return error.DiskCacheBadShape;
-        const sd = [_]c_int{ 1, 1, 1, 1 };
-        var ps = mlx.mlx_array_new();
+    fn splitRows(prefix: mlx.mlx_array, tail: mlx.mlx_array, plen: u32, c0: u32, c1: u32, s: mlx.mlx_stream) !mlx.mlx_array {
+        if (c0 >= plen) return sliceRows(tail, c0 - plen, c1 - plen, s);
+        if (c1 <= plen) return sliceRows(prefix, c0, c1, s);
+        const ps = try sliceRows(prefix, c0, plen, s);
         defer _ = mlx.mlx_array_free(ps);
-        var ts = mlx.mlx_array_new();
+        const ts = try sliceRows(tail, 0, c1 - plen, s);
         defer _ = mlx.mlx_array_free(ts);
-        try mlx.check(mlx.mlx_slice(&ps, prefix, &[_]c_int{ 0, 0, @intCast(c0), 0 }, 4, &[_]c_int{ psh[0], psh[1], @intCast(plen), psh[3] }, 4, &sd, 4, s));
-        try mlx.check(mlx.mlx_slice(&ts, tail, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ tsh[0], tsh[1], @intCast(c1 - plen), tsh[3] }, 4, &sd, 4, s));
         const parts = [_]mlx.mlx_array{ ps, ts };
         const vec = mlx.mlx_vector_array_new_data(&parts, 2);
         defer _ = mlx.mlx_vector_array_free(vec);
         var joined = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(joined);
         try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 2, s));
-        const key = try std.fmt.allocPrint(self.allocator, "l{d}.{s}", .{ layer, kind });
-        errdefer self.allocator.free(key);
-        try list.append(self.allocator, .{ .key = key, .arr = joined });
+        return joined;
     }
 
-    fn appendSlice(
-        self: *DiskTier,
-        list: *std.ArrayList(NamedTensor),
-        layer: usize,
-        kind: []const u8,
-        buf: mlx.mlx_array,
-        c0: u32,
-        c1: u32,
-        s: mlx.mlx_stream,
-    ) !void {
+    fn sliceRows(buf: mlx.mlx_array, c0: u32, c1: u32, s: mlx.mlx_stream) !mlx.mlx_array {
+        if (buf.ctx == null) return error.DiskCacheBadShape;
         const shape = mlx.getShape(buf);
-        if (shape.len != 4) return error.DiskCacheBadShape;
+        if (shape.len != 4 or shape[2] < c1) return error.DiskCacheBadShape;
         var sliced = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(sliced);
         const st = [_]c_int{ 0, 0, @intCast(c0), 0 };
         const sp = [_]c_int{ shape[0], shape[1], @intCast(c1), shape[3] };
         const sd = [_]c_int{ 1, 1, 1, 1 };
         try mlx.check(mlx.mlx_slice(&sliced, buf, &st, 4, &sp, 4, &sd, 4, s));
+        return sliced;
+    }
+
+    fn appendSlice(self: *DiskTier, list: *std.ArrayList(NamedTensor), layer: usize, kind: []const u8, sliced: mlx.mlx_array) !void {
+        errdefer _ = mlx.mlx_array_free(sliced);
         const key = try std.fmt.allocPrint(self.allocator, "l{d}.{s}", .{ layer, kind });
         errdefer self.allocator.free(key);
         try list.append(self.allocator, .{ .key = key, .arr = sliced });
@@ -4624,6 +4620,7 @@ fn writeSpecMetaJson(a: std.mem.Allocator, w: *std.ArrayList(u8), name: []const 
         }
         try w.appendSlice(a, "}");
     }
+    if (sm.tail_width > 0) try w.print(a, ",\"tail_width\":{d}", .{sm.tail_width});
     try w.appendSlice(a, "}");
 }
 
@@ -4660,7 +4657,8 @@ fn parseSpecMeta(obj: std.json.ObjectMap, key: []const u8) ?SpecMeta {
         }
         head = hm;
     }
-    return .{ .base = base, .step = step, .layers = layers, .quant = quant, .head = head };
+    const tail_width = jsonInt(u32, o, "tail_width") orelse 0;
+    return .{ .base = base, .step = step, .layers = layers, .quant = quant, .head = head, .tail_width = tail_width };
 }
 
 // ── Tests ──
@@ -7086,6 +7084,20 @@ test "DiskTier: a head snap with no raw-history tensor drops the head half and a
     defer loaded.snap.deinit();
     try testing.expectEqual(@as(usize, 600), loaded.snap.step);
     try testing.expect(loaded.head_aux == null);
+
+    // A pooled-only head cannot replace an existing raw history during a carry upgrade.
+    var stored = tier2.entries.items[m.idx];
+    stored.spec_mtp.?.head = .{ .pos_base = 1, .ratio = 4, .pooled = true, .rows = 600 };
+    const tail = try filledArray(&.{ 1, 1, 8 }, 1.0, s);
+    defer _ = mlx.mlx_array_free(tail);
+    try testing.expect(!DiskTier.specWorkPending(&stored, null, .{
+        .entries = mtp.entries,
+        .step = mtp.step,
+        .config = mtp.config,
+        .base_pos = 0,
+        .tail_hidden = tail,
+        .head_aux = &head_snap,
+    }));
 }
 
 test "DiskTier: a swallowed commit failure drops the latch it raised and keeps a foreign one" {
@@ -7541,7 +7553,7 @@ test "DiskTier: the staged encoder carries __metadata__, and refuses a value it 
 
     var list = std.ArrayList(DiskTier.NamedTensor).empty;
     defer tier.freeNamed(&list);
-    try tier.appendSlice(&list, 0, "k", cache.entries[0].keys, 0, 128, s);
+    try tier.appendSlice(&list, 0, "k", try DiskTier.sliceRows(cache.entries[0].keys, 0, 128, s));
 
     const meta = [_]DiskTier.MetaPair{
         .{ .key = "layers", .value = "3" },
@@ -8131,12 +8143,12 @@ test "DiskTier: the staged serializer evals ONCE per chunk, byte-identically to 
     for ([_]*std.ArrayList(DiskTier.NamedTensor){ &a, &b }) |list| {
         for (cache.entries, 0..) |*e, li| {
             try testing.expect(e.initialized);
-            try tier.appendSlice(list, li, "k", e.keys, 0, 128, s);
-            try tier.appendSlice(list, li, "v", e.values, 0, 128, s);
-            try tier.appendSlice(list, li, "ks", e.keys_scales, 0, 128, s);
-            try tier.appendSlice(list, li, "kb", e.keys_biases, 0, 128, s);
-            try tier.appendSlice(list, li, "vs", e.values_scales, 0, 128, s);
-            try tier.appendSlice(list, li, "vb", e.values_biases, 0, 128, s);
+            try tier.appendSlice(list, li, "k", try DiskTier.sliceRows(e.keys, 0, 128, s));
+            try tier.appendSlice(list, li, "v", try DiskTier.sliceRows(e.values, 0, 128, s));
+            try tier.appendSlice(list, li, "ks", try DiskTier.sliceRows(e.keys_scales, 0, 128, s));
+            try tier.appendSlice(list, li, "kb", try DiskTier.sliceRows(e.keys_biases, 0, 128, s));
+            try tier.appendSlice(list, li, "vs", try DiskTier.sliceRows(e.values_scales, 0, 128, s));
+            try tier.appendSlice(list, li, "vb", try DiskTier.sliceRows(e.values_biases, 0, 128, s));
         }
     }
     try testing.expectEqual(@as(usize, 18), a.items.len);
@@ -10431,4 +10443,85 @@ test "DiskTier restoreKvInto: incremental chunk restore stays well below 2x KV p
     // The bar: the destination plus a few chunks, where a full concat holds every chunk at once.
     try testing.expect(dst_bytes >= 38 * 1024 * 1024);
     try testing.expect(peak_delta < dst_bytes + 3 * chunk_bytes);
+}
+
+test "SSD spec sidecar: a restored prefix and its new tail survive a restart" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+    var trunk = try KVCache.init(testing.allocator, 1);
+    defer trunk.deinit();
+    try fillCache(&trunk, s, 1, 600, 8, 0, .float32);
+    var hist = try KVCache.init(testing.allocator, 1);
+    defer hist.deinit();
+    try fillCache(&hist, s, 1, 512, 8, 1.5, .float32);
+    var snap = try hist.snapshot();
+    defer snap.deinit();
+    try hist.restore(&snap);
+    hist.split_prefix_enabled = true;
+    hist.min_split_prefix = 512;
+    try fillCacheSpan(&hist, s, 1, 512, 600, 8, 1.5, .float32, null);
+    try testing.expectEqual(512, hist.entries[0].prefix_len);
+
+    var tokens: [600]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i);
+    {
+        var tier = try DiskTier.init(testing.allocator, io, base, "split", 0, 128);
+        defer tier.deinit();
+        _ = try tier.appendCommitWithSpec(trunk.entries, trunk.step, trunk.config, &tokens, false, &.{}, null, .{ .entries = hist.entries, .step = 500, .config = hist.config, .base_pos = 0 }, .{ .entries = hist.entries, .step = 590, .config = hist.config, .base_pos = 0 }, s);
+    }
+    var tier = try DiskTier.init(testing.allocator, io, base, "split", 0, 128);
+    defer tier.deinit();
+    const m = tier.bestMatch(&tokens, false, trunk.config, &.{}).?;
+    var dst = try KVCache.init(testing.allocator, 1);
+    defer dst.deinit();
+    for ([_]SpecKind{ .dflash, .mtp }, [_]u32{ 500, 590 }) |kind, step| {
+        var loaded = tier.loadSpecSnap(m.idx, kind, 1, hist.config) orelse return error.TestExpectedSpecSnap;
+        defer loaded.snap.deinit();
+        try dst.restore(&loaded.snap);
+        try testing.expectEqual(step, dst.step);
+        for ([_]u32{ 0, 499, 511, 512, 589 }) |pos| {
+            if (pos >= step) continue;
+            const want: f32 = @as(f32, @floatFromInt(pos * 8 + 3)) + 1.5;
+            try testing.expectEqual(want, try cacheValueAt(&dst, 0, pos, 3, s));
+            try testing.expectEqual(-want, try cacheBufValueAt(&dst, 0, pos, 3, s, true));
+        }
+    }
+}
+
+test "SSD spec sidecar: corrupt spec.safetensors returns null without leaking MLX error latch" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-spec-corrupt-latch", 0, 128);
+    defer tier.deinit();
+
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try fillCache(&cache, s, 1, 600, 8, 0.0, .float32);
+    var tokens: [600]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 300);
+    const mtp = SpecCommit{ .entries = cache.entries, .step = 599, .config = cache.config, .base_pos = 0 };
+    _ = try tier.appendCommitWithSpec(cache.entries, cache.step, cache.config, &tokens, false, &.{}, null, null, mtp, s);
+
+    const eid = tier.entries.items[0].id;
+    const corrupt_path = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/spec.safetensors", .{ tier.root, eid });
+    defer testing.allocator.free(corrupt_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = corrupt_path, .data = "NOT-VALID-SAFETENSORS" });
+
+    mlx.installErrorHandler();
+    try testing.expect(!mlx.errorPending());
+    defer mlx.dropLatchedErrorUnless(false);
+    const loaded = tier.loadSpecSnap(0, .mtp, 1, kv_quant.KVQuantConfig.dense);
+    try testing.expect(loaded == null);
+    try testing.expect(!mlx.errorPending());
 }
