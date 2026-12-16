@@ -132,6 +132,7 @@ pub fn affineWidth(bits: u32, group: u32) bool {
 }
 
 fn affineTails() bool {
+    // Other CUDA families have not been checked bit for bit against MLX's reduction order for this kernel.
     return mlx.cudaComputeCapability(.major) == 12 and mlx.cudaComputeCapability(.minor) == 1;
 }
 
