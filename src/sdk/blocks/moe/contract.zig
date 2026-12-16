@@ -2836,6 +2836,7 @@ fn registerStream(set: *kc.Set) !void {
 }
 
 pub fn register(set: *kc.Set) !void {
+    // Gates 1-4 require the Metal rig, so CUDA can register only launch limits here.
     // The CUDA mat-vec shares only the expert range and fits even at the register limit.
     const sm = kc.limits.target(121).?;
     const tail = kc.limits.CudaLaunch{ .name = "msv_moe_prefill_affine", .threads = @import("moe_prefill_cuda.zig").THREADS };
