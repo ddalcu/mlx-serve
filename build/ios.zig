@@ -9,6 +9,7 @@
 //! whose versions are pinned identical by verifyBrewDeps.
 
 const std = @import("std");
+const config = @import("config.zig");
 const libs = @import("libs.zig");
 
 /// `ios-lib`, `ios-lib-sim`.
@@ -32,6 +33,7 @@ fn addLib(b: *std.Build, version: []const u8, ios_include: []const u8, slice: Sl
 
     const ios_options = b.addOptions();
     ios_options.addOption([]const u8, "version", version);
+    ios_options.addOption(i32, "wire_id", config.readWireId(b));
     ios_options.addOption(bool, "ios", true);
     ios_options.addOption(bool, "units", false);
     // Mirror the build options the shared engine sources read (server.zig,

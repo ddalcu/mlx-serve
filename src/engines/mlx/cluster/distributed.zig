@@ -558,30 +558,30 @@ fn parseCoordinator(text: []const u8) !Coordinator {
 // ── Wire protocol: fixed int32[8] control messages, then any payload tensor ──
 
 pub const MAGIC = wire.MAGIC;
-const VERSION: i32 = 7;
+const WIRE_ID = @import("build_options").wire_id;
 pub const Msg = wire.Msg;
-const OP_FORWARD: i32 = 1;
+const OP_FORWARD = wire.OP_FORWARD;
 pub const OP_STOP = wire.OP_STOP;
-const OP_MOE: i32 = 3;
+const OP_MOE = wire.OP_MOE;
 pub const OP_H3_JOB = wire.OP_H3_JOB;
 pub const OP_H3_STEP = wire.OP_H3_STEP;
 pub const OP_H3_END = wire.OP_H3_END;
-const OP_DSV41: i32 = 7;
-const OP_DSV41_TP: i32 = 9;
+const OP_DSV41 = wire.OP_DSV41;
+const OP_DSV41_TP = wire.OP_DSV41_TP;
 /// Tensor parallel: one batched step over several states, then the states' positions and ids.
-const OP_DSV41_TP_BATCH: i32 = 10;
+const OP_DSV41_TP_BATCH = wire.OP_DSV41_TP_BATCH;
 /// Tensor parallel: rank 0 dropped a state; the others drop theirs.
-const OP_DSV41_TP_FREE: i32 = 11;
+const OP_DSV41_TP_FREE = wire.OP_DSV41_TP_FREE;
 /// Tensor parallel: what rank 0 did with a prefix-cache snapshot (`dsv41.SnapOp`), for the others' copies.
-const OP_DSV41_TP_SNAP: i32 = 12;
+const OP_DSV41_TP_SNAP = wire.OP_DSV41_TP_SNAP;
 /// Tensor parallel: a snapshot rank 0 read from disk (`dsv41.tpLoadPlan`'s tensors), the worker's copy of its cache.
-const OP_DSV41_TP_LOAD: i32 = 13;
+const OP_DSV41_TP_LOAD = wire.OP_DSV41_TP_LOAD;
 /// Tensor parallel, a sharded DSpark draft: its states' gens, positions and first tokens (`dsv41.tpWorkerDraft`).
-const OP_DSV41_TP_DRAFT: i32 = 14;
+const OP_DSV41_TP_DRAFT = wire.OP_DSV41_TP_DRAFT;
 /// Never sent: what a worker's `recvMsg` returns for a `Bell.pipe_byte` (`dsv41.tpWorkerPipe`).
-const OP_DSV41_TP_PIPE: i32 = 15;
+const OP_DSV41_TP_PIPE = wire.OP_DSV41_TP_PIPE;
 /// Tensor parallel for a `ModelTable.dist` plugin: one lockstep forward step (rows, pos, mode, logits, tok0/ids).
-const OP_PLUGIN_TP: i32 = 17;
+const OP_PLUGIN_TP = wire.OP_PLUGIN_TP;
 pub const OP_RELEASE = wire.OP_RELEASE;
 
 /// `link` as a plugin's split job talks over it (`sdk/util/wire.zig`).
@@ -681,18 +681,17 @@ const Hello = struct {
         return .{ .avail_mib = mib(status.getAvailableMemBytes()), .total_mib = mib(status.getTotalMemBytes()), .name_len = @intCast(name_len) };
     }
     fn msg(h: Hello) Msg {
-        return .{ MAGIC, VERSION, h.avail_mib, h.total_mib, h.name_len, 0, 0, 0 };
+        return .{ MAGIC, WIRE_ID, h.avail_mib, h.total_mib, h.name_len, 0, 0, 0 };
     }
     fn parse(m: Msg) !Hello {
-        if (m[0] != MAGIC or m[1] != VERSION) return error.DistProtocolMismatch;
+        if (m[0] != MAGIC or m[1] != WIRE_ID) return error.DistProtocolMismatch;
         if (m[4] < 0 or m[4] > 64) return error.DistBadMessage;
         return .{ .avail_mib = m[2], .total_mib = m[3], .name_len = m[4] };
     }
 };
 
-/// The wire VERSION of a worker's hello when it is not this server's, for the refusal's log line.
-fn otherVersion(m: Msg) ?i32 {
-    return if (m[0] == MAGIC and m[1] != VERSION) m[1] else null;
+fn otherWireId(m: Msg) ?i32 {
+    return if (m[0] == MAGIC and m[1] != WIRE_ID) m[1] else null;
 }
 
 /// What rank 0 asks a worker to load: the model by folder name, then its `modelIdentity`,
@@ -1479,7 +1478,10 @@ fn join() !*Peer {
             try link.bells[k].ring();
             const r = &p.remotes[k];
             const m = try recvMsg(link, @intCast(k));
-            if (otherVersion(m)) |v| log.err("[dist] worker rank {d} speaks wire version {d} and this server {d}: run the same mlx-serve on every Mac\n", .{ k, v, VERSION });
+            if (otherWireId(m)) |id| log.err(
+                "[dist] worker rank {d} has wire ID 0x{x:0>8} and this server has 0x{x:0>8}. Run the same mlx-serve on every Mac\n",
+                .{ k, @as(u32, @bitCast(id)), @as(u32, WIRE_ID) },
+            );
             r.hello = try Hello.parse(m);
             if (r.hello.name_len > 0) try recvBytes(link, r.name_buf[0..@intCast(r.hello.name_len)], @intCast(k));
             r.name_len = @intCast(r.hello.name_len);
@@ -3832,10 +3834,22 @@ test "dist N-rank: the join names every rank that has not joined, and refuses a 
     try std.testing.expect(firstRefusal(&.{ 0, -1, 0, 0 }, 4) == null);
 }
 
-test "dist: a hello of another wire version names that version" {
-    try std.testing.expectEqual(@as(?i32, VERSION + 1), otherVersion(.{ MAGIC, VERSION + 1, 100, 128, 3, 0, 0, 0 }));
-    try std.testing.expectEqual(@as(?i32, null), otherVersion(.{ MAGIC, VERSION, 100, 128, 3, 0, 0, 0 }));
-    try std.testing.expectEqual(@as(?i32, null), otherVersion(.{ 0x2d74612d, 0x2d63616d, 0, 0, 0, 0, 0, 0 }));
+test "dist: hello accepts our wire identity and refuses other identities and legacy versions" {
+    const t = std.testing;
+    const here: Hello = .{ .avail_mib = 100, .total_mib = 128, .name_len = 3 };
+    var m = here.msg();
+    try t.expectEqual(WIRE_ID, m[1]);
+    try t.expectEqual(here, try Hello.parse(m));
+    try t.expectEqual(null, otherWireId(m));
+    for ([_]i32{ 7, 8, 9, 10, m[1] ^ 1 }) |id| {
+        m[1] = id;
+        try t.expectError(error.DistProtocolMismatch, Hello.parse(m));
+        try t.expectEqual(id, otherWireId(m).?);
+    }
+    m[0] = 0;
+    try t.expectEqual(null, otherWireId(m));
+    m[1] = WIRE_ID;
+    try t.expectError(error.DistProtocolMismatch, Hello.parse(m));
 }
 
 test "dist N-rank: /props lists every worker of a four-Mac group" {
