@@ -74,7 +74,7 @@ pub const Mamba2 = struct {
     fn fused(w: *const Weights, c: *Ctx, proj: Array) !?Array {
         const g = c.g;
         const geo = w.geo;
-        if (mamba2_cuda.supported(g.s, geo, ops.dtype(proj)))
+        if (mamba2_cuda.supported(g.s, geo, c.rows, ops.dtype(proj)))
             return try chain(w, c, proj, true);
         const conv_in = (try kv.state(c, .conv)) orelse try g.zeros(&.{ 1, geo.kernel - 1, geo.convDim() }, ops.dtype(proj));
         const scan = (try kv.state(c, .ssm)) orelse try g.zeros(&.{ 1, geo.heads, geo.head_dim, geo.state }, .float32);
@@ -214,12 +214,21 @@ fn sample(g: *Graph, sh: []const c_int, seed: u64, dt: mlx.mlx_dtype) !Array {
 
 test "mamba2_cuda: gated rows and every rollback state equal the MLX scan bit for bit" {
     if (!mamba2_cuda.supportedDevice()) return error.SkipZigTest;
-    try checkScan(64, 64, 8, 128);
-    try checkScan(128, 64, 8, 128);
-    try checkScan(4, 32, 2, 32);
+    try checkScan(64, 64, 8, 128, .cuda);
+    try checkScan(128, 64, 8, 128, .cuda);
+    try checkScan(4, 32, 2, 32, .cuda);
+    try checkScan(12, 48, 4, 96, .cuda);
+    try checkScan(3, 4, 1, 4, .cuda);
 }
 
-fn checkScan(heads: c_int, dim: c_int, groups: c_int, state: c_int) !void {
+test "mamba2_cuda: partial lanes, oversized states and incomplete blocks fall back to MLX" {
+    if (!mamba2_cuda.supportedDevice()) return error.SkipZigTest;
+    try checkScan(4, 32, 2, 30, .mlx);
+    try checkScan(4, 32, 2, 132, .mlx);
+    try checkScan(3, 34, 1, 32, .mlx);
+}
+
+fn checkScan(heads: c_int, dim: c_int, groups: c_int, state: c_int, path: enum { cuda, mlx }) !void {
     const cache = @import("../../testing/cache_ops.zig");
     const a = std.testing.allocator;
     const geo = Mamba2.Geo{ .heads = heads, .groups = groups, .head_dim = dim, .state = state, .kernel = 4, .dt_min = 0, .dt_max = std.math.inf(f32) };
@@ -264,7 +273,9 @@ fn checkScan(heads: c_int, dim: c_int, groups: c_int, state: c_int) !void {
         try ops.eval(want);
         c.caches = &.{got.handle()};
         try kv.setState(&c, .ssm, init);
-        const y = (try Mamba2.fused(&w, &c, proj)) orelse return error.KernelDeclined;
+        const fused = try Mamba2.fused(&w, &c, proj);
+        try std.testing.expectEqual(path == .cuda, fused != null);
+        const y = fused orelse try Mamba2.chain(&w, &c, proj, false);
         try ops.expectBitEqual(y, want);
         try ops.expectBitEqual(got.layers[0].ssm, ref.layers[0].ssm);
         try ops.expectBitEqual(got.layers[0].conv, ref.layers[0].conv);
