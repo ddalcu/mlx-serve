@@ -71,6 +71,8 @@ pub const Options = struct {
     expert_quant: bool = false,
     /// Active KV bit width (`16` = dense bf16, `8`/`4` = affine quantized KV) for `ple_gpu.autoCtxRoom`.
     kv_bits: u64 = 16,
+    /// Resident bytes reserved for opt-in W8A8 prefill copies built immediately after trunk load.
+    w8a8_extra_bytes: u64 = 0,
 };
 
 /// `config` is borrowed for the trunk's life; `weights` must outlive it.
@@ -276,7 +278,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         _ = mlx.mlx_get_active_memory(&weights_bytes);
         // A pipeline rank without the PLE layer, or a tensor worker, never reads the table.
         if (config.pleLocalLayer() != null and !(if (config.dist_shard) |sh| sh.rank != 0 else false)) {
-            st.gpu = ple_gpu.load(table, ple_gpu.pleGpu().mode, weights_bytes, ple_gpu.autoCtxRoom(config, opts.kv_bits));
+            st.gpu = ple_gpu.load(table, ple_gpu.pleGpu().mode, weights_bytes +| opts.w8a8_extra_bytes, ple_gpu.autoCtxRoom(config, opts.kv_bits));
             if (st.gpu == null) table.calibrateArm();
             // The weights load just evicted the table from page cache; an embedded pack's GPU arm holds its own copy.
             if (st.gpu == null or table.embedded == null) table.startWarm();
