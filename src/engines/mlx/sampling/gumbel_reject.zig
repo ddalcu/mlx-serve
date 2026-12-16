@@ -159,11 +159,46 @@ pub fn typicalVerify(
     keys: []const [2]u32,
     s: mlx.mlx_stream,
 ) !TypicalVerifyOut {
+    return typicalVerifyImpl(v_logits, draft_ids_1d, m, sp, delta, eps, keys, false, s);
+}
+
+/// Single-kernel GPU exact point-mass verifier over `v_logits` `[1+m, V]`: draws one masked/filtered
+/// Gumbel-Max token per row (`[1+m]` int32) for point-mass exact MTP and prompt-lookup rounds.
+pub fn exactPointMassVerify(
+    v_logits: mlx.mlx_array,
+    m: u32,
+    sp: SamplingParams,
+    keys: []const [2]u32,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (m == 0 or 1 + @as(usize, m) > MAX_ROWS) return error.InvalidShape;
+    const zeros: [MAX_ROWS]i32 = @splat(0);
+    const dummy = mlx.mlx_array_new_data(&zeros, &[_]c_int{@intCast(m)}, 1, .int32);
+    defer _ = mlx.mlx_array_free(dummy);
+    const out = try typicalVerifyImpl(v_logits, dummy, m, sp, 0.0, 1.0, keys, true, s);
+    _ = mlx.mlx_array_free(out.accept_p);
+    _ = mlx.mlx_array_free(out.accept_floor);
+    return out.corr_samples;
+}
+
+fn typicalVerifyImpl(
+    v_logits: mlx.mlx_array,
+    draft_ids_1d: mlx.mlx_array,
+    m: u32,
+    sp: SamplingParams,
+    delta: f32,
+    eps: f32,
+    keys: []const [2]u32,
+    skip_typical: bool,
+    s: mlx.mlx_stream,
+) !TypicalVerifyOut {
     const sh = mlx.getShape(v_logits);
     if (sh.len < 2 or m == 0) return error.InvalidShape;
     const vocab = sh[sh.len - 1];
     const rows: c_int = @intCast(1 + m);
-    if (rows < 2 or @as(usize, @intCast(rows)) > MAX_ROWS or keys.len != @as(usize, @intCast(rows))) return error.InvalidShape;
+    if (vocab <= 0 or rows < 2 or @as(usize, @intCast(rows)) > MAX_ROWS or keys.len != @as(usize, @intCast(rows))) return error.InvalidShape;
+    if (mlx.mlx_array_size(v_logits) != @as(usize, @intCast(rows)) * @as(usize, @intCast(vocab))) return error.InvalidShape;
+    if (mlx.mlx_array_size(draft_ids_1d) != m) return error.InvalidShape;
 
     var v_flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(v_flat);
@@ -198,12 +233,13 @@ pub fn typicalVerify(
     const min_p = sp.min_p orelse 0.0;
     const do_m: u32 = if (min_p > 0.0) 1 else 0;
     const lmp: f32 = if (do_m != 0) @log(@max(min_p, 1e-38)) else -std.math.inf(f32);
+    const flags: u32 = has_mask | (if (skip_typical) @as(u32, 2) else 0);
 
     const fparams_v = [_]f32{ inv_t, sp.top_p, lmp, delta, eps };
     const fparams = mlx.mlx_array_new_data(&fparams_v, &[_]c_int{5}, 1, .float32);
     defer _ = mlx.mlx_array_free(fparams);
 
-    const uparams_v = [_]u32{ sp.top_k, do_m, has_mask, m };
+    const uparams_v = [_]u32{ sp.top_k, do_m, flags, m };
     const uparams = mlx.mlx_array_new_data(&uparams_v, &[_]c_int{4}, 1, .uint32);
     defer _ = mlx.mlx_array_free(uparams);
 
@@ -916,4 +952,124 @@ test "typicalVerify: non-finite logits produce finite probs/floors and valid tok
         try testing.expect(std.math.isFinite(ap[r]) and ap[r] >= 0.0 and ap[r] <= 1.0);
         try testing.expect(std.math.isFinite(af[r]) and af[r] >= 0.0 and af[r] <= 1.0);
     }
+}
+
+test "typicalVerify and exactPointMassVerify: route-0 unfiltered, route-2 flat/min_p, mask, and edge cases" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    const s = mlx.gpuStream();
+    const V: usize = 8192;
+    const m: u32 = 3;
+    const rows: usize = 1 + m;
+
+    const logits = try alloc.alloc(f32, rows * V);
+    defer alloc.free(logits);
+    var prng = std.Random.DefaultPrng.init(0x7091_CAFE);
+    const rng = prng.random();
+    for (0..rows) |r| {
+        const row = logits[r * V ..][0..V];
+        for (row, 0..) |*x, i| {
+            // Row 0: flat high-entropy (forces route-2 radix); row 1: peaked; row 2: min_p tail; row 3: bonus.
+            x.* = if (r == 0)
+                rng.float(f32) * 0.2
+            else
+                rng.floatNorm(f32) * 2.0 - 3.0 + @as(f32, if (i % 997 == 0) 7.5 else 0.0);
+        }
+    }
+    const mask_buf = try alloc.alloc(bool, V);
+    defer alloc.free(mask_buf);
+    @memset(mask_buf, false);
+    mask_buf[0] = true;
+    mask_buf[997] = true;
+    mask_buf[V - 1] = true;
+    const mask_arr = mlx.mlx_array_new_data(mask_buf.ptr, &[_]c_int{@intCast(V)}, 1, .bool_);
+    defer _ = mlx.mlx_array_free(mask_arr);
+
+    // Include masked draft id (0) and negative/out-of-range draft id (-1) to verify safe handling.
+    const draft_ids = [_]i32{ 0, 1994, -1 };
+    const draft_arr = mlx.mlx_array_new_data(&draft_ids, &[_]c_int{m}, 1, .int32);
+    defer _ = mlx.mlx_array_free(draft_arr);
+    const keys = [_][2]u32{ .{ 101, 202 }, .{ 303, 404 }, .{ 505, 606 }, .{ 707, 808 } };
+
+    const v_f32 = mlx.mlx_array_new_data(logits.ptr, &[_]c_int{ @intCast(rows), @intCast(V) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(v_f32);
+    var v_bf16 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(v_bf16);
+    try mlx.check(mlx.mlx_astype(&v_bf16, v_f32, .bfloat16, s));
+    var v_bf16_rt = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(v_bf16_rt);
+    try mlx.check(mlx.mlx_astype(&v_bf16_rt, v_bf16, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(v_bf16_rt));
+    const bf16_host = (mlx.mlx_array_data_float32(v_bf16_rt) orelse return error.MlxArrayDataNull)[0 .. rows * V];
+
+    const cases = [_]SamplingParams{
+        .{ .temperature = 1.0, .top_p = 1.0, .top_k = 0, .suppress_mask = mask_arr }, // Route 0 unfiltered + mask
+        .{ .temperature = 1.0, .top_p = 1.0, .top_k = 0, .min_p = 0.05 }, // Route 2 min_p-only
+        .{ .temperature = 2.0, .top_p = 0.99, .top_k = 0, .suppress_mask = mask_arr }, // Route 2 flat radix + mask
+        .{ .temperature = 0.8, .top_p = 0.95, .top_k = 20, .suppress_mask = mask_arr }, // Route 1 shortlist + mask
+    };
+    const inputs = [_]struct { arr: mlx.mlx_array, host: []const f32 }{
+        .{ .arr = v_f32, .host = logits },
+        .{ .arr = v_bf16, .host = bf16_host },
+    };
+
+    for (inputs) |inp| {
+        for (cases) |sp| {
+            var tv = try typicalVerify(inp.arr, draft_arr, m, sp, 0.2, 1.0, &keys, s);
+            defer tv.deinit();
+            const pm = try exactPointMassVerify(inp.arr, m, sp, &keys, s);
+            defer _ = mlx.mlx_array_free(pm);
+            try mlx.check(mlx.mlx_array_eval(tv.corr_samples));
+            try mlx.check(mlx.mlx_array_eval(tv.accept_p));
+            try mlx.check(mlx.mlx_array_eval(tv.accept_floor));
+            try mlx.check(mlx.mlx_array_eval(pm));
+            const corr = mlx.mlx_array_data_int32(tv.corr_samples) orelse return error.MlxArrayDataNull;
+            const ap = mlx.mlx_array_data_float32(tv.accept_p) orelse return error.MlxArrayDataNull;
+            const af = mlx.mlx_array_data_float32(tv.accept_floor) orelse return error.MlxArrayDataNull;
+            const pm_corr = mlx.mlx_array_data_int32(pm) orelse return error.MlxArrayDataNull;
+            const mk_opt: ?[]const bool = if (sp.suppress_mask != null) mask_buf else null;
+            for (0..rows) |r| {
+                const raw_did = if (r < m) draft_ids[r] else 0;
+                const did: u32 = if (raw_did >= 0) @intCast(raw_did) else std.math.maxInt(u32);
+                const ref = try cpuReferenceTypicalVerify(alloc, inp.host[r * V ..][0..V], mk_opt, did, r < m, sp, 0.2, 1.0, keys[r][0], keys[r][1]);
+                try testing.expectEqual(@as(i32, @intCast(ref.tok)), corr[r]);
+                try testing.expectEqual(@as(i32, @intCast(ref.tok)), pm_corr[r]);
+                if (sp.suppress_mask != null) try testing.expect(!mask_buf[@intCast(pm_corr[r])]);
+                if (r < m) {
+                    try testing.expectApproxEqAbs(ref.accept_p, ap[r], 1e-4);
+                    try testing.expectApproxEqAbs(ref.accept_floor, af[r], 1e-4);
+                    if (raw_did < 0) try testing.expectEqual(@as(f32, 0.0), ap[r]);
+                }
+            }
+        }
+    }
+
+    // All-masked row + +Inf beating FLT_MAX + InvalidShape validation.
+    var all_mask: [64]bool = @splat(true);
+    const all_mask_arr = mlx.mlx_array_new_data(&all_mask, &[_]c_int{64}, 1, .bool_);
+    defer _ = mlx.mlx_array_free(all_mask_arr);
+    var small_logits: [2 * 64]f32 = @splat(0.0);
+    small_logits[0] = std.math.floatMax(f32);
+    small_logits[1] = std.math.inf(f32);
+    const small_arr = mlx.mlx_array_new_data(&small_logits, &[_]c_int{ 2, 64 }, 2, .float32);
+    defer _ = mlx.mlx_array_free(small_arr);
+    const one_d = [_]i32{0};
+    const one_d_arr = mlx.mlx_array_new_data(&one_d, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(one_d_arr);
+    const two_keys = [_][2]u32{ .{ 1, 2 }, .{ 3, 4 } };
+
+    var all_masked_out = try typicalVerify(small_arr, one_d_arr, 1, .{ .temperature = 1.0, .suppress_mask = all_mask_arr }, 0.2, 1.0, &two_keys, s);
+    defer all_masked_out.deinit();
+    try mlx.check(mlx.mlx_array_eval(all_masked_out.corr_samples));
+    try mlx.check(mlx.mlx_array_eval(all_masked_out.accept_p));
+    try testing.expectEqual(@as(i32, 0), (mlx.mlx_array_data_int32(all_masked_out.corr_samples) orelse return error.MlxArrayDataNull)[0]);
+    try testing.expectEqual(@as(f32, 0.0), (mlx.mlx_array_data_float32(all_masked_out.accept_p) orelse return error.MlxArrayDataNull)[0]);
+
+    const inf_pm = try exactPointMassVerify(small_arr, 1, .{ .temperature = 1.0, .top_k = 1 }, &two_keys, s);
+    defer _ = mlx.mlx_array_free(inf_pm);
+    try mlx.check(mlx.mlx_array_eval(inf_pm));
+    try testing.expectEqual(@as(i32, 1), (mlx.mlx_array_data_int32(inf_pm) orelse return error.MlxArrayDataNull)[0]);
+
+    // Wrong total element count must fail cleanly with InvalidShape.
+    try testing.expectError(error.InvalidShape, exactPointMassVerify(small_arr, 2, .{ .temperature = 1.0 }, &[_][2]u32{ .{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 } }, s));
 }

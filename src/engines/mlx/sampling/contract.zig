@@ -405,18 +405,20 @@ const TypicalVerify = struct {
     launch: *const metal.Launch,
     sp: SamplingParams,
     dt: mlx.mlx_dtype,
+    has_mask: bool = false,
     delta: f32 = 0.2,
     eps: f32 = 1.0,
     arena: std.heap.ArenaAllocator,
     shape: Shape = undefined,
     logits: []f64 = &.{},
+    mask_host: []bool = &.{},
     draft_ids: []u32 = &.{},
     keys: [][2]u32 = &.{},
     args: [6]mlx.mlx_array = undefined,
     msg: [160]u8 = undefined,
 
-    fn init(a: std.mem.Allocator, sp: SamplingParams, dt: mlx.mlx_dtype) TypicalVerify {
-        return .{ .rig = metal.Rig.init(a), .launch = &typical_launch, .sp = sp, .dt = dt, .arena = .init(a) };
+    fn init(a: std.mem.Allocator, sp: SamplingParams, dt: mlx.mlx_dtype, has_mask: bool) TypicalVerify {
+        return .{ .rig = metal.Rig.init(a), .launch = &typical_launch, .sp = sp, .dt = dt, .has_mask = has_mask, .arena = .init(a) };
     }
 
     pub fn deinit(self: *TypicalVerify) void {
@@ -478,11 +480,26 @@ const TypicalVerify = struct {
             host.rt(.float32, self.delta),
             host.rt(.float32, self.eps),
         };
-        const uparams = [_]f64{ @floatFromInt(self.sp.top_k), @floatFromInt(do_m), 0, @floatFromInt(m) };
+        const mask_arr = if (self.has_mask) blk: {
+            self.mask_host = try a.alloc(bool, v);
+            @memset(self.mask_host, false);
+            if (v > 3) {
+                self.mask_host[0] = true;
+                self.mask_host[1] = true;
+                self.mask_host[v - 1] = true;
+            }
+            const raw = try a.alloc(u8, v);
+            for (self.mask_host, raw) |mv, *o| o.* = @intFromBool(mv);
+            break :blk try rig.inputRaw(.bool_, &.{@intCast(v)}, raw);
+        } else blk: {
+            self.mask_host = &.{};
+            break :blk try rig.inputRaw(.bool_, &.{1}, &[_]u8{0});
+        };
+        const uparams = [_]f64{ @floatFromInt(self.sp.top_k), @floatFromInt(do_m), @floatFromInt(@as(u32, @intFromBool(self.has_mask))), @floatFromInt(m) };
         self.args = .{
             try rig.input(self.dt, &.{ @intCast(rows), @intCast(v) }, self.logits),
             try rig.input(.int32, &.{@intCast(m)}, dids),
-            try rig.inputRaw(.bool_, &.{1}, &[_]u8{0}),
+            mask_arr,
             try rig.input(.float32, &.{5}, &fparams),
             try rig.input(.uint32, &.{4}, &uparams),
             try rig.input(.uint32, &.{@intCast(rows * 2)}, keys),
@@ -496,7 +513,9 @@ const TypicalVerify = struct {
 
     pub fn wrapper(self: *TypicalVerify) ![]const u8 {
         const m: u32 = @intCast(self.shape.rows - 1);
-        var out = try gr.typicalVerify(self.args[0], self.args[1], m, self.sp, self.delta, self.eps, self.keys, self.rig.stream());
+        var sp = self.sp;
+        if (self.has_mask) sp.suppress_mask = self.args[2];
+        var out = try gr.typicalVerify(self.args[0], self.args[1], m, sp, self.delta, self.eps, self.keys, self.rig.stream());
         defer out.deinit();
         return self.rig.bytesOf(&.{ out.corr_samples, out.accept_p, out.accept_floor });
     }
@@ -532,26 +551,25 @@ const TypicalVerify = struct {
             if (gate == .nonfinite) {
                 const row = self.logits[r * v ..][0..v];
                 const lv = row[tok];
-                if (std.math.isNan(lv) or lv == -std.math.inf(f64)) {
-                    var any_valid = false;
-                    for (row) |x| {
-                        if (!std.math.isNan(x) and x != -std.math.inf(f64)) {
-                            any_valid = true;
-                            break;
-                        }
-                    }
-                    if (any_valid) return std.fmt.bufPrint(&self.msg, "row {d}: drew nonfinite tok {d}", .{ r, tok }) catch "nonfinite tok";
+                const masked_tok = self.has_mask and self.mask_host[tok];
+                var any_valid = false;
+                var has_inf = false;
+                for (row, 0..) |x, idx| {
+                    if (self.has_mask and self.mask_host[idx]) continue;
+                    if (!std.math.isNan(x) and x != -std.math.inf(f64)) any_valid = true;
+                    if (x == std.math.inf(f64)) has_inf = true;
                 }
-                const has_inf = for (row) |y| {
-                    if (y == std.math.inf(f64)) break true;
-                } else false;
-                if (has_inf and lv != std.math.inf(f64)) {
+                if ((masked_tok or std.math.isNan(lv) or lv == -std.math.inf(f64)) and any_valid) {
+                    return std.fmt.bufPrint(&self.msg, "row {d}: drew masked/nonfinite tok {d}", .{ r, tok }) catch "nonfinite tok";
+                }
+                if (has_inf and (masked_tok or lv != std.math.inf(f64))) {
                     return std.fmt.bufPrint(&self.msg, "row {d}: holds +Inf but drew {d}", .{ r, lv }) catch "missed +Inf";
                 }
             } else {
                 for (self.logits[r * v .. (r + 1) * v], row_f32) |x, *o| o.* = @floatCast(x);
                 const did: u32 = if (r < m) self.draft_ids[r] else 0;
-                const ref = gr.cpuReferenceTypicalVerify(a, row_f32, null, did, r < m, self.sp, self.delta, self.eps, self.keys[r][0], self.keys[r][1]) catch return "ref oom";
+                const mk: ?[]const bool = if (self.has_mask) self.mask_host else null;
+                const ref = gr.cpuReferenceTypicalVerify(a, row_f32, mk, did, r < m, self.sp, self.delta, self.eps, self.keys[r][0], self.keys[r][1]) catch return "ref oom";
                 if (tok != ref.tok) return std.fmt.bufPrint(&self.msg, "row {d}: tok got {d} want {d}", .{ r, tok, ref.tok }) catch "tok mismatch";
                 if (r < m) {
                     if (@abs(ap - ref.accept_p) > 2e-4) return std.fmt.bufPrint(&self.msg, "row {d}: accept_p got {d} want {d}", .{ r, ap, ref.accept_p }) catch "accept_p mismatch";
@@ -1205,8 +1223,10 @@ pub fn register(set: *kc.Set) !void {
     try set.add(OneRowHist, .init(a, .{ .temperature = 1.0, .top_p = 0.95, .top_k = 0 }, .float32), sampleSpec("gumbel_1row_hist f32 (64-TG nat hist)", one_row_dsv41), null);
     try set.add(OneRowGather, .init(a, .{ .temperature = 1.0, .top_p = 0.95, .top_k = 0 }, .float32), sampleSpec("gumbel_1row_gather f32 (64-TG shortlist)", one_row_dsv41), null);
     try set.add(OneRowFinal, .init(a, .{ .temperature = 1.0, .top_p = 0.95, .top_k = 0 }, .float32), sampleSpec("gumbel_1row_final f32 (64-TG 1-row draw)", one_row_dsv41), null);
-    try set.add(TypicalVerify, .init(a, .{ .temperature = 0.8, .top_p = 0.95, .top_k = 20 }, .bfloat16), sampleSpec("typical_verify bf16 (T 0.8, top_k 20, top_p 0.95, V=248320)", qwen35_verify), null);
-    try set.add(TypicalVerify, .init(a, .{ .temperature = 1.0, .top_p = 0.95, .top_k = 0, .min_p = 0.05 }, .float32), sampleSpec("typical_verify f32 (T 1, top_p 0.95, min_p 0.05, V=129280)", dsv41_verify), null);
+    try set.add(TypicalVerify, .init(a, .{ .temperature = 0.8, .top_p = 0.95, .top_k = 20 }, .bfloat16, false), sampleSpec("typical_verify bf16 (T 0.8, top_k 20, top_p 0.95, V=248320)", qwen35_verify), null);
+    try set.add(TypicalVerify, .init(a, .{ .temperature = 1.0, .top_p = 0.95, .top_k = 0, .min_p = 0.05 }, .float32, false), sampleSpec("typical_verify f32 (T 1, top_p 0.95, min_p 0.05, V=129280)", dsv41_verify), null);
+    try set.add(TypicalVerify, .init(a, .{ .temperature = 1.0, .top_p = 1.0, .top_k = 0 }, .bfloat16, true), sampleSpec("typical_verify bf16 (T 1, unfiltered + mask, V=248320)", qwen35_verify), null);
+    try set.add(TypicalVerify, .init(a, .{ .temperature = 2.0, .top_p = 0.99, .top_k = 0 }, .bfloat16, false), sampleSpec("typical_verify bf16 (T 2, top_p 0.99 radix, V=129280)", dsv41_verify), null);
 }
 
 // ── tests ──
@@ -1242,7 +1262,7 @@ test "kernel contract sampling: each declared launch is the shipped wrapper's, b
         defer a.free(ours);
         try std.testing.expectEqualSlices(u8, try t.wrapper(), ours);
     }
-    for (set.kernels.items[10..12]) |k| {
+    for (set.kernels.items[10..14]) |k| {
         const t: *TypicalVerify = @ptrCast(@alignCast(k.ctx));
         try std.testing.expect(try t.prepare(k.spec.served[1], .random, 7));
         try t.run();
