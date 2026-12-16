@@ -278,7 +278,9 @@ pub const MoeTopKPolicy = struct {
 /// Per-model `override` (`model-settings.json`) outranks the process CLI flags; preserves `k_train`
 /// and canonicalizes `req == k_train` (or explicit `0`) to the stock path (`overridden = false`).
 pub fn resolveMoeTopK(supported: bool, num_experts_per_tok: u32, num_experts: u32, override: MoeTopKOverride) MoeTopKPolicy {
-    const k_train: c_int = @intCast(num_experts_per_tok);
+    const k_train: c_int = std.math.cast(c_int, num_experts_per_tok) orelse {
+        return .{ .k_train = 0, .k = 0, .k_norm = 0, .overridden = false, .token_alpha = false };
+    };
     const cli = moeTopKCli();
     const req: c_int = if (override.topk) |k| std.math.cast(c_int, k) orelse -1 else cli.topk orelse 0;
     if (req == 0 or num_experts == 0 or num_experts_per_tok == 0) {
@@ -294,7 +296,8 @@ pub fn resolveMoeTopK(supported: bool, num_experts_per_tok: u32, num_experts: u3
     if (req == k_train) {
         return .{ .k_train = k_train, .k = k_train, .k_norm = k_train, .overridden = false, .token_alpha = false };
     }
-    const max_k: c_int = @min(MOE_TOPK_MAX, @as(c_int, @intCast(num_experts)));
+    const experts_c: c_int = std.math.cast(c_int, num_experts) orelse MOE_TOPK_MAX;
+    const max_k: c_int = @min(MOE_TOPK_MAX, experts_c);
     if (req < 0 or req > max_k) {
         if (!cli.warned) {
             cli.warned = true;
@@ -422,9 +425,8 @@ pub fn moeRouterTopKCalibrated(
     };
     const slot = &router_cfg_cache[@backingInt(mode)];
     if (slot.cfg.ctx == null or !std.meta.eql(slot.key, key)) {
-        if (slot.cfg.ctx != null) _ = mlx.mlx_fast_metal_kernel_config_free(slot.cfg);
-        if (slot.scale_arr.ctx != null) _ = mlx.mlx_array_free(slot.scale_arr);
         const config = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(config);
         // Outputs keep the caller's leading dims with the expert axis replaced by K.
         var out_shape: [4]c_int = undefined;
         for (lsh[0 .. lsh.len - 1], 0..) |d, i| out_shape[i] = d;
@@ -450,7 +452,10 @@ pub fn moeRouterTopKCalibrated(
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "GSZ", @divExact(num_experts, n_group)));
             try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(config, "TOPKG", topk_group));
         }
-        slot.* = .{ .cfg = config, .key = key, .scale_arr = mlx.mlx_array_new_float(route_scale) };
+        const scale_arr = mlx.mlx_array_new_float(route_scale);
+        if (slot.cfg.ctx != null) _ = mlx.mlx_fast_metal_kernel_config_free(slot.cfg);
+        if (slot.scale_arr.ctx != null) _ = mlx.mlx_array_free(slot.scale_arr);
+        slot.* = .{ .cfg = config, .key = key, .scale_arr = scale_arr };
     }
     const config = slot.cfg;
 
@@ -1318,4 +1323,12 @@ test "resolveMoeTopK enforces range, capability scope, per-model precedence, and
     try testing.expectEqual(@as(?u32, 6), parsed.topk);
     try testing.expectEqual(@as(?bool, true), parsed.token_alpha);
     try testing.expectEqual(@as(?u32, null), moeTopKFromSettings("{bad").topk);
+
+    // Malformed u32 > INT_MAX counts never panic on @intCast.
+    try testing.expect(!resolveMoeTopK(false, std.math.maxInt(u32), 256, .{}).overridden);
+    cli.* = .{ .topk = 6 };
+    const large_e = resolveMoeTopK(true, 8, std.math.maxInt(u32), .{});
+    try testing.expect(large_e.overridden);
+    try testing.expectEqual(@as(c_int, 6), large_e.k);
+    try testing.expect(!resolveMoeTopK(true, 8, 256, .{ .topk = std.math.maxInt(u32) }).overridden);
 }

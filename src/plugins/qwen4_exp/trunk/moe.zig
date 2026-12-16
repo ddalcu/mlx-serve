@@ -309,6 +309,14 @@ pub fn moeTensorParallel(self: *Trunk, tp: abi.DistOps, x: mlx.mlx_array, mw: *c
     return .{ .ctx = out.ctx };
 }
 
+fn squeezeExpertAxis(dest: *mlx.mlx_array, src: mlx.mlx_array, dims: []const c_int, s: mlx.mlx_stream) !void {
+    const sh = mlx.getShape(src);
+    var target: [4]c_int = undefined;
+    @memcpy(target[0..dims.len], dims);
+    target[dims.len] = sh[sh.len - 1];
+    try mlx.check(mlx.mlx_reshape(dest, src, &target, dims.len + 1, s));
+}
+
 pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx.mlx_array, mw: *const MoeMlpWeights, router_override: ?mlx.mlx_array, skip_shared: bool) !mlx.mlx_array {
     const cfg = &self.config;
     // DIAGNOSTIC (diag dispatch-probe=N): inject N extra small
@@ -704,7 +712,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             if (!use_mapped_gate) try gatherExpertMm(&gate_out_3d, x_rep, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, projection_lhs, sorted_inds, gate_qp.bits, gate_qp.group_size, gate_qp.mode, true, self.s);
             var gate_out = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(gate_out);
-            try mlx.check(mlx.mlx_squeeze(&gate_out, gate_out_3d, self.s));
+            try squeezeExpertAxis(&gate_out, gate_out_3d, &.{total_inds}, self.s);
             try self.scaleExperts(&gate_out, mw.gate_expert_scale, sorted_inds);
 
             const use_mapped_up = mapped_up != null;
@@ -714,7 +722,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             if (!use_mapped_up) try gatherExpertMm(&up_out_3d, x_rep, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, projection_lhs, sorted_inds, up_qp.bits, up_qp.group_size, up_qp.mode, true, self.s);
             var up_out = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(up_out);
-            try mlx.check(mlx.mlx_squeeze(&up_out, up_out_3d, self.s));
+            try squeezeExpertAxis(&up_out, up_out_3d, &.{total_inds}, self.s);
             try self.scaleExperts(&up_out, mw.up_expert_scale, sorted_inds);
 
             break :blk try self.computeGeglu(gate_out, up_out);
@@ -756,7 +764,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         } else try gatherExpertMm(&down_3d, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, no_idx, sorted_inds, down_qp.bits, down_qp.group_size, down_qp.mode, true, self.s);
         var down_squeezed = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(down_squeezed);
-        try mlx.check(mlx.mlx_squeeze(&down_squeezed, down_3d, self.s)); // [N, hidden]
+        try squeezeExpertAxis(&down_squeezed, down_3d, &.{total_inds}, self.s); // [N, hidden]
 
         const verify_reduce = self.verifyFeatureEnabled(.down_reduce, skip_shared, B, S);
         const fused_sum = if (verify_reduce)
@@ -814,14 +822,14 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             try gatherExpertMm(&gate_out_5d, x_exp, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, no_idx, inds, gate_qp.bits, gate_qp.group_size, gate_qp.mode, false, self.s);
             var gate_out = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(gate_out);
-            try mlx.check(mlx.mlx_squeeze(&gate_out, gate_out_5d, self.s));
+            try squeezeExpertAxis(&gate_out, gate_out_5d, &.{ B, S, K }, self.s);
 
             var up_out_5d = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(up_out_5d);
             try gatherExpertMm(&up_out_5d, x_exp, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, no_idx, inds, up_qp.bits, up_qp.group_size, up_qp.mode, false, self.s);
             var up_out = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(up_out);
-            try mlx.check(mlx.mlx_squeeze(&up_out, up_out_5d, self.s));
+            try squeezeExpertAxis(&up_out, up_out_5d, &.{ B, S, K }, self.s);
 
             break :blk try self.computeGeglu(gate_out, up_out);
         };
@@ -847,7 +855,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             var down_5d = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(down_5d);
             try gatherExpertMm(&down_5d, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, no_idx, inds, down_qp.bits, down_qp.group_size, down_qp.mode, false, self.s);
-            try mlx.check(mlx.mlx_squeeze(&down_out, down_5d, self.s)); // [B, S, K, hidden]
+            try squeezeExpertAxis(&down_out, down_5d, &.{ B, S, K }, self.s); // [B, S, K, hidden]
         }
     }
 
@@ -1272,7 +1280,7 @@ pub fn ggufSwiGLU(self: *Trunk, x: mlx.mlx_array, mw: *const MoeMlpWeights, gate
     defer _ = mlx.mlx_array_free(y);
     var act = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(act);
-    try mlx.check(mlx.mlx_squeeze(&act, y, self.s));
+    try squeezeExpertAxis(&act, y, &.{mlx.getShape(y)[0]}, self.s);
     return act;
 }
 

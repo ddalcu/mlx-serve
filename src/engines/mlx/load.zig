@@ -203,6 +203,19 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // Weights — first mlx call. Binds the stream on this thread.
     const weights_ptr = try sch.allocator.create(Weights);
     errdefer sch.allocator.destroy(weights_ptr);
+    // Refuse incompatible per-launch/model MoE top-k overrides before `planFor` asks Thunderbolt workers to load shards.
+    if (params.config.plugin != null and distributed.serves(params.model_dir)) {
+        const moe_pol = router_kernel.resolveMoeTopK(
+            params.config.caps().moe_topk_override,
+            params.config.num_experts_per_tok,
+            params.config.num_experts,
+            .{ .topk = params.config.moe_topk_override, .token_alpha = params.config.moe_token_alpha_override },
+        );
+        if (moe_pol.overridden) {
+            log.err("[moe] {s}: moe_topk override is not served on a Thunderbolt pair\n", .{params.model_dir});
+            return error.MoeTopKOnPair;
+        }
+    }
     // A Thunderbolt pair plans the model before it loads (a type with no multi-Mac path is refused by name there).
     if (params.config.plugin != null) _ = try distributed.planFor(params.model_dir, params.config);
     // A served plugin reads the pack's tensors itself (`plugin/driver.zig`): the entry's map holds only the vision

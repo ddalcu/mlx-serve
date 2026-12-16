@@ -520,6 +520,34 @@ test "qwen4_exp plugin: a per-expert gate scale equals the gate projection scale
     }
 }
 
+test "qwen4_exp plugin: moe_topk=1 single-token decode works on sorted gate-scale and unsorted paths" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var prng = std.Random.DefaultPrng.init(0x7091);
+    const x = try randRows(prng.random(), 1);
+    defer _ = mlx.mlx_array_free(x);
+
+    {
+        const t = try Twin.open(try fixture.filesWith(arena.allocator(), 64, .bf16, .{ .gate_expert_scale = 2.0 }));
+        defer t.close();
+        t.inner().moe_topk_override = .{ .topk = 1 };
+        const mw = &t.xfm.moe_layers[0].mlp.moe;
+        const bound = mw.*;
+        const doubled = try scaled(mw.switch_gate_w, 2.0);
+        defer _ = mlx.mlx_array_free(doubled);
+        const with = try routedOut(&t.xfm, x);
+        defer _ = mlx.mlx_array_free(with);
+        mw.gate_expert_scale = .{ .ctx = null };
+        mw.switch_gate_w = doubled;
+        const folded = routedOut(&t.xfm, x);
+        mw.* = bound;
+        const want = try folded;
+        defer _ = mlx.mlx_array_free(want);
+        try testing.expect(try relErr(with, want) < 1e-2);
+    }
+}
+
 /// `rows` random bf16 hidden rows `[1, rows, 64]`.
 fn randRows(r: std.Random, rows: c_int) !Array {
     var buf: [9 * 64]f32 = undefined;
