@@ -23,6 +23,9 @@ const mtpRetained = @import("round.zig").mtpRetained;
 const mtpStopPrefix = @import("round.zig").mtpStopPrefix;
 const probsAllPositions = @import("../../sampling/spec_sampling.zig").probsAllPositions;
 const guardedResidualRows = @import("../../sampling/spec_sampling.zig").guardedResidualRows;
+const gumbel_reject = @import("../../sampling/gumbel_reject.zig");
+const concatDraftIds1d = @import("batched_graph.zig").concatDraftIds1d;
+const typicalVerifyKeys = @import("batched_graph.zig").typicalVerifyKeys;
 const seedKey = @import("../../sampling/lazy.zig").seedKey;
 const verifyArgmax = @import("../verify.zig").verifyArgmax;
 const RoundBoundary = struct {
@@ -164,22 +167,53 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         var live_logits = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(live_logits);
         try mlx.check(mlx.mlx_slice(&live_logits, verify_logits, &.{ 0, 0, 0 }, 3, &.{ vl_shape[0], @intCast(1 + m), vl_shape[2] }, 3, &.{ 1, 1, 1 }, 3, s));
-        const probs_all = try probsAllPositions(live_logits, self.sampling, s);
-        defer _ = mlx.mlx_array_free(probs_all);
-        const bg = try self.acceptGraphFor(chain.lookup)(
-            probs_all,
-            draft_arrs[0..m],
-            if (q_probs) |qs| qs[0..m] else null,
-            m,
-            self.mtp_accept_param,
-            self.mtpSamplingDraw(self.sampling),
-            s,
-        );
-        corr_batch = bg.corr_samples;
-        _ = mlx.mlx_array_free(accept_p_vec);
-        accept_p_vec = bg.accept_p;
-        accept_q_vec = bg.accept_q;
-        accept_defer_vec = bg.accept_defer;
+        const use_fused_typical = self.acceptPrefixFor(chain.lookup) == mtp_acceptance.typicalPrefix and
+            1 + m <= gumbel_reject.MAX_ROWS and
+            mlx.streamIsGpu(s) and !mlx.virtualGpu() and mlx.metalKernelsAvailable();
+        if (use_fused_typical) {
+            const draft_1d = try concatDraftIds1d(draft_arrs, m, s);
+            defer _ = mlx.mlx_array_free(draft_1d);
+            var tv_keys: [gumbel_reject.MAX_ROWS][2]u32 = undefined;
+            typicalVerifyKeys(&self.prng, self.mtpSamplingDraw(self.sampling), tv_keys[0 .. 1 + m]);
+            const tv = try gumbel_reject.typicalVerify(
+                live_logits,
+                draft_1d,
+                m,
+                self.sampling,
+                self.mtp_accept_param.value,
+                self.mtp_accept_param.eps,
+                tv_keys[0 .. 1 + m],
+                s,
+            );
+            corr_batch = tv.corr_samples;
+            _ = mlx.mlx_array_free(accept_p_vec);
+            accept_p_vec = tv.accept_p;
+            accept_q_vec = tv.accept_floor;
+            const Once = struct {
+                var logged = false;
+            };
+            if (!Once.logged) {
+                Once.logged = true;
+                log.info("[mtp-accept] fused typical verify kernel engaged\n", .{});
+            }
+        } else {
+            const probs_all = try probsAllPositions(live_logits, self.sampling, s);
+            defer _ = mlx.mlx_array_free(probs_all);
+            const bg = try self.acceptGraphFor(chain.lookup)(
+                probs_all,
+                draft_arrs[0..m],
+                if (q_probs) |qs| qs[0..m] else null,
+                m,
+                self.mtp_accept_param,
+                self.mtpSamplingDraw(self.sampling),
+                s,
+            );
+            corr_batch = bg.corr_samples;
+            _ = mlx.mlx_array_free(accept_p_vec);
+            accept_p_vec = bg.accept_p;
+            accept_q_vec = bg.accept_q;
+            accept_defer_vec = bg.accept_defer;
+        }
     } else if (stochastic) {
         const slice_strides = [_]c_int{ 1, 1, 1 };
         // Filtered + softmaxed target probs for ALL 1+m positions in one

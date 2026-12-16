@@ -7,6 +7,8 @@ const Generator = @import("../../generate/generator.zig").Generator;
 const SamplingParams = @import("../../sampling/params.zig").SamplingParams;
 const deinit = @import("../../generate/generator.zig").Generator.deinit;
 const seedKey = @import("../../sampling/lazy.zig").seedKey;
+const gumbel_reject = @import("../../sampling/gumbel_reject.zig");
+const probsAllPositions = @import("../../sampling/spec_sampling.zig").probsAllPositions;
 const verifyRows2d = @import("../../sampling/spec_sampling.zig").verifyRows2d;
 const guardedResidualRows = @import("../../sampling/spec_sampling.zig").guardedResidualRows;
 
@@ -54,7 +56,7 @@ pub fn mtpBatchedExactGraph(
     return mtpBatchedAcceptGraph(probs_all, draft_arrs, q_probs, m, sampling, s);
 }
 
-fn concatDraftIds2d(draft_arrs: []const mlx.mlx_array, m: u32, s: mlx.mlx_stream) !mlx.mlx_array {
+pub fn concatDraftIds1d(draft_arrs: []const mlx.mlx_array, m: u32, s: mlx.mlx_stream) !mlx.mlx_array {
     const vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(vec);
     const one = [_]c_int{1};
@@ -65,13 +67,40 @@ fn concatDraftIds2d(draft_arrs: []const mlx.mlx_array, m: u32, s: mlx.mlx_stream
         try mlx.check(mlx.mlx_vector_array_append_value(vec, r1));
     }
     var flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(flat);
+    errdefer _ = mlx.mlx_array_free(flat);
     try mlx.check(mlx.mlx_concatenate_axis(&flat, vec, 0, s));
+    return flat;
+}
+
+fn concatDraftIds2d(draft_arrs: []const mlx.mlx_array, m: u32, s: mlx.mlx_stream) !mlx.mlx_array {
+    const flat = try concatDraftIds1d(draft_arrs, m, s);
+    defer _ = mlx.mlx_array_free(flat);
     var ids_2d = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(ids_2d);
     const id2_shape = [_]c_int{ @intCast(m), 1 };
     try mlx.check(mlx.mlx_reshape(&ids_2d, flat, &id2_shape, 2, s));
     return ids_2d;
+}
+
+fn splitmix64(x_in: u64) u64 {
+    var z = x_in +% 0x9E3779B97F4A7C15;
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+    return z ^ (z >> 31);
+}
+
+/// Per-row Gumbel keys for `gumbel_reject.typicalVerify`: deterministic when `sp.seed` is set.
+pub fn typicalVerifyKeys(prng: *std.Random.DefaultPrng, sp: SamplingParams, out: [][2]u32) void {
+    if (sp.seed) |sd| {
+        const base = sd ^ (@as(u64, sp.draw) *% 0x9E3779B97F4A7C15);
+        for (out, 0..) |*k, r| {
+            const h = splitmix64(base +% @as(u64, @intCast(r)));
+            k.* = .{ @truncate(h), @truncate(h >> 32) };
+        }
+        return;
+    }
+    const rng = prng.random();
+    for (out) |*k| k.* = .{ rng.int(u32), rng.int(u32) };
 }
 
 pub fn mtpBatchedAcceptGraph(
@@ -791,5 +820,68 @@ test "batched graphs: mixed [1] and [1, 1] draft ids gather accept_p without ran
     const ep = mlx.mlx_array_data_float32(g_ex.accept_p) orelse return error.InvalidDtype;
     try testing.expectApproxEqAbs(@as(f32, 0.7), ep[0], 1e-5);
     try testing.expectApproxEqAbs(@as(f32, 0.8), ep[1], 1e-5);
+}
+
+test "typicalVerify parity: matches probsAllPositions + mtpBatchedTypicalGraph with suppress_mask" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const V: usize = 64;
+    const m: u32 = 2;
+    const rows: usize = 3;
+    var logits_data: [rows * V]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0xBEEF_1234);
+    const rng = prng.random();
+    for (&logits_data, 0..) |*x, i| {
+        x.* = rng.floatNorm(f32) * 1.8 - 2.0 + @as(f32, if (i % 17 == 0) 4.0 else 0.0);
+    }
+    var mask_data: [V]bool = @splat(false);
+    mask_data[0] = true;
+    mask_data[17] = true;
+    const mask_arr = mlx.mlx_array_new_data(&mask_data, &[_]c_int{V}, 1, .bool_);
+    defer _ = mlx.mlx_array_free(mask_arr);
+
+    const logits = mlx.mlx_array_new_data(&logits_data, &[_]c_int{ 1, rows, V }, 3, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+    const d0_val: i32 = 0; // masked -> accept_p must be 0
+    const d1_val: i32 = 34; // unmasked peak
+    const d0 = mlx.mlx_array_new_data(&d0_val, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(d0);
+    const d1 = mlx.mlx_array_new_data(&d1_val, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(d1);
+    const drafts = [_]mlx.mlx_array{ d0, d1 };
+
+    const sp: SamplingParams = .{ .temperature = 0.8, .top_p = 0.95, .top_k = 20, .suppress_mask = mask_arr, .seed = 99, .draw = 3 };
+    const probs_all = try probsAllPositions(logits, sp, s);
+    defer _ = mlx.mlx_array_free(probs_all);
+    var ref = try mtpBatchedTypicalGraph(probs_all, &drafts, null, m, .{ .value = 0.2, .eps = 1.0 }, sp, s);
+    defer ref.deinit();
+    try mlx.check(mlx.mlx_array_eval(ref.accept_p));
+    try mlx.check(mlx.mlx_array_eval(ref.accept_q));
+
+    const draft_1d = try concatDraftIds1d(&drafts, m, s);
+    defer _ = mlx.mlx_array_free(draft_1d);
+    var keys: [rows][2]u32 = undefined;
+    typicalVerifyKeys(&prng, sp, &keys);
+    var got = try gumbel_reject.typicalVerify(logits, draft_1d, m, sp, 0.2, 1.0, &keys, s);
+    defer got.deinit();
+    try mlx.check(mlx.mlx_array_eval(got.accept_p));
+    try mlx.check(mlx.mlx_array_eval(got.accept_floor));
+    try mlx.check(mlx.mlx_array_eval(got.corr_samples));
+
+    const ref_p = mlx.mlx_array_data_float32(ref.accept_p) orelse return error.InvalidDtype;
+    const ref_q = mlx.mlx_array_data_float32(ref.accept_q) orelse return error.InvalidDtype;
+    const got_p = mlx.mlx_array_data_float32(got.accept_p) orelse return error.InvalidDtype;
+    const got_q = mlx.mlx_array_data_float32(got.accept_floor) orelse return error.InvalidDtype;
+    const got_c = mlx.mlx_array_data_int32(got.corr_samples) orelse return error.InvalidDtype;
+    for (0..m) |r| {
+        try testing.expectApproxEqAbs(ref_p[r], got_p[r], 1e-4);
+        try testing.expectApproxEqAbs(ref_q[r], got_q[r], 1e-4);
+    }
+    try testing.expectEqual(@as(f32, 0.0), got_p[0]);
+    for (0..rows) |r| {
+        const tok = got_c[r];
+        try testing.expect(tok >= 0 and tok < V);
+        try testing.expect(!mask_data[@intCast(tok)]);
+    }
 }
 

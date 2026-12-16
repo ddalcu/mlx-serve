@@ -10,6 +10,10 @@ const model_mod = @import("../../../../sdk/config/model.zig");
 const log = @import("../../../../sdk/util/log.zig");
 const io_util = @import("../../../../sdk/util/io_util.zig");
 const mtp_mod = @import("../../../../sdk/spec/mtp/mtp.zig");
+const mtp_acceptance = @import("../../../../sdk/spec/mtp_acceptance.zig");
+const gumbel_reject = @import("../../sampling/gumbel_reject.zig");
+const concatDraftIds1d = @import("batched_graph.zig").concatDraftIds1d;
+const typicalVerifyKeys = @import("batched_graph.zig").typicalVerifyKeys;
 const round_cost = @import("../round_cost.zig");
 const group_planner = @import("../mtp_group_planner.zig");
 const Transformer = transformer_mod.Transformer;
@@ -659,6 +663,43 @@ pub fn mtpGroupSampledAccept(
         k += 1;
     }
     if (k == 0 or !mtpGroupAcceptBatchable(params[0..k])) return;
+
+    // Fused GPU typical verification skips the joined full-vocab f32 softmax block.
+    const all_fused_typical = mlx.streamIsGpu(s) and !mlx.virtualGpu() and mlx.metalKernelsAvailable() and blk: {
+        for (rows[0..k]) |i| {
+            if (gens[i].acceptPrefixFor(states[i].chain.lookup) != mtp_acceptance.typicalPrefix or
+                states[i].verify_len > gumbel_reject.MAX_ROWS) break :blk false;
+        }
+        break :blk true;
+    };
+    if (all_fused_typical) {
+        for (rows[0..k]) |i| {
+            const gen = gens[i];
+            const st = states[i];
+            const m = st.chain.m;
+            const draft_1d = try concatDraftIds1d(st.chain.draft_arrs, m, s);
+            defer _ = mlx.mlx_array_free(draft_1d);
+            var tv_keys: [gumbel_reject.MAX_ROWS][2]u32 = undefined;
+            typicalVerifyKeys(&gen.prng, gen.mtpSamplingDraw(gen.sampling), tv_keys[0 .. 1 + m]);
+            const tv = try gumbel_reject.typicalVerify(
+                st.verify_logits,
+                draft_1d,
+                m,
+                gen.sampling,
+                gen.mtp_accept_param.value,
+                gen.mtp_accept_param.eps,
+                tv_keys[0 .. 1 + m],
+                s,
+            );
+            st.accept_p = tv.accept_p;
+            st.accept_q = tv.accept_floor;
+            st.corr = tv.corr_samples;
+            _ = mlx.mlx_vector_array_append_value(eval_vec, st.accept_p);
+            _ = mlx.mlx_vector_array_append_value(eval_vec, st.accept_q);
+            _ = mlx.mlx_vector_array_append_value(eval_vec, st.corr);
+        }
+        return;
+    }
 
     // Offsets of each sampled row in the block, ascending: the projection's
     // own `offset += row.seq` walk, which is why the joined array can stand
