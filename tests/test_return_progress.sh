@@ -6,6 +6,9 @@
 #   Phase B: flag off -> not one frame, stream identical (the prefill path pays
 #                        nothing without the ask).
 #   Phase C: non-streaming with the flag -> answered normally, field ignored.
+#   Phase D: two flagged streams overlap (cold ~20k + cold ~8k) -> each shows its
+#                        own monotonic, bounded series, strictly separated from the
+#                        other's range: the counters are per-request under batched prefill.
 #
 # Usage: ./tests/test_return_progress.sh [model_dir] [port]
 #   Starts its own servers. Default model: Gemma 4 E4B 8-bit.
@@ -55,7 +58,8 @@ sys.stdout.write(line * 900)
 
 # make_body <stream:true|false> <extra-json-fragment> > body.json
 make_body() {
-    python3 - "$1" "$2" "$TMP/prompt.txt" <<'PYEOF'
+    local prompt_file="${3:-$TMP/prompt.txt}"
+    python3 - "$1" "$2" "$prompt_file" <<'PYEOF'
 import json, sys
 stream, frag, prompt_path = sys.argv[1] == "true", sys.argv[2], sys.argv[3]
 body = {
@@ -139,6 +143,48 @@ else:
 PYEOF
 }
 
+# validate_concurrent <big-sse> <small-sse>: one "ok<TAB>description" line per assertion.
+validate_concurrent() {
+    python3 - "$1" "$2" <<'PYEOF'
+import json, sys
+
+def frames(path):
+    out = []
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            line = line.rstrip("\n")
+            if not line.startswith("data: ") or line == "data: [DONE]":
+                continue
+            try:
+                obj = json.loads(line[6:])
+            except Exception:
+                continue
+            if obj.get("prompt_progress") is not None:
+                pp = obj["prompt_progress"]
+                out.append((pp.get("total", 0), pp.get("cache", 0), pp.get("processed", 0), obj.get("choices")))
+    return out
+
+big = frames(sys.argv[1])
+small = frames(sys.argv[2])
+
+def out(ok, desc):
+    print(("1" if ok else "0") + "\t" + desc)
+
+out(len(big) >= 1 and len(small) >= 1, f"phase D: both streams rendered frames (big={len(big)} small={len(small)})")
+out(all(f[3] == [] for f in big + small), "phase D: every progress frame carries an EMPTY choices array")
+bp = [f[2] for f in big]; sp = [f[2] for f in small]
+bmax = max(bp) if bp else -1; smax = max(sp) if sp else -1
+out(all(b >= a for a, b in zip(bp, bp[1:])), "phase D: big stream processed monotonic")
+out(all(b >= a for a, b in zip(sp, sp[1:])), "phase D: small stream processed monotonic")
+out(all(t > 0 and 0 <= c <= p <= t for (t, c, p, _) in big + small),
+    "phase D: counts bounded (0<=cache<=processed<=total) in both streams")
+bt = big[-1][0] if big else 0; st = small[-1][0] if small else 0
+out(bt > st, f"phase D: distinct totals per stream (big={bt} small={st})")
+out(bmax > st, f"phase D: big runs past the small stream's total (max={bmax} > {st}) - counters are per-request")
+out(smax >= 0 and smax <= st, "phase D: small stays within its own total")
+PYEOF
+}
+
 srv_preclean "$PORT"
 sleep 1
 
@@ -190,6 +236,50 @@ check "phase C: response carries choices" \
     "$(python3 -c "import json; d = json.load(open('$TMP/c.json')); print(1 if d.get('choices') else 0)" 2>/dev/null || echo 0)"
 check "phase C: no prompt_progress in a non-stream body" \
     "$(grep -q prompt_progress "$TMP/c.json" && echo 0 || echo 1)"
+
+# ════════════════════════════════════════════════════════════════════════════
+# Phase D: two flagged streams overlap mid-prefill — each must show its OWN
+#          counters. The big (~20k) goes first; the small (~8k, distinct random
+#          filler so neither shares a cached prefix) starts one second later and
+#          is admitted WHILE the big prefill runs — the batched/boundary path.
+#          Rendered frames stop near the first content token, so "ending at its
+#          own total" is pinned as "never exceeds its own total AND strictly
+#          separated from the other stream's range".
+# ════════════════════════════════════════════════════════════════════════════
+echo ""
+echo "── Phase D: concurrent flagged streams (cold ~20k + cold ~8k) ──"
+
+python3 - > "$TMP/prompt_small.txt" <<'PYEOF'
+import random
+random.seed()
+words = ['quartz','velvet','harbor','cinder','meadow','thistle','copper','willow',
+         'granite','feather','orchid','basalt','saddle','drift','ember','summit']
+out = []
+while len(out) < 6000:
+    w = random.choice(words)
+    if not out or out[-1] != w:
+        out.append(w)
+print(' '.join(out))
+PYEOF
+
+make_body true '{"return_progress": true}' > "$TMP/d_big.json"
+make_body true '{"return_progress": true}' "$TMP/prompt_small.txt" > "$TMP/d_small.json"
+
+curl -sN -m 300 -H 'Content-Type: application/json' -d @"$TMP/d_big.json" \
+    "$BASE/v1/chat/completions" > "$TMP/d_big.sse" &
+BIG_CURL=$!
+sleep 1
+curl -sN -m 300 -H 'Content-Type: application/json' -d @"$TMP/d_small.json" \
+    "$BASE/v1/chat/completions" > "$TMP/d_small.sse" &
+SMALL_CURL=$!
+wait "$BIG_CURL"; wait "$SMALL_CURL"
+
+check "phase D: both streams ran to [DONE]" \
+    "$(grep -q '^data: \[DONE\]$' "$TMP/d_big.sse" && grep -q '^data: \[DONE\]$' "$TMP/d_small.sse" && echo 1 || echo 0)"
+
+while IFS=$'\t' read -r ok desc; do
+    [ -n "$desc" ] && check "$desc" "$ok"
+done < <(validate_concurrent "$TMP/d_big.sse" "$TMP/d_small.sse")
 
 kill "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null || true
 srv_preclean "$PORT"
