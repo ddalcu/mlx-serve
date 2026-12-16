@@ -166,7 +166,10 @@ fn readyCapsJson(allocator: std.mem.Allocator, c: ReadyCaps) !std.ArrayList(u8) 
 
 /// OpenRouter's `supported_parameters` for a chat row, a projection of its `capabilities` (chat, tool_use,
 /// json_schema, reasoning). Fields an engine's `Caps` decides (penalties, logit_bias, logprobs) are left out:
-/// an unloaded row cannot know its engine.
+/// an unloaded row cannot know its engine. The tool entries ride that pairing: `readyCapsJson` advertises
+/// `tool_use` and `json_schema` for every chat row (the same `has_chat` gate), so a chat row always lists
+/// `tools`, `tool_choice`, `response_format` and `structured_outputs`; if the pairing changes, this list
+/// changes with it.
 fn supportedParamsPart(has_chat: bool, has_reasoning: bool) []const u8 {
     const chat =
         \\,"supported_parameters":["max_tokens","temperature","top_p","top_k","min_p","stop","seed","tools","tool_choice","response_format","structured_outputs"
