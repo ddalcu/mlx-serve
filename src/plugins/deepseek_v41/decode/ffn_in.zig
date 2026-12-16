@@ -133,8 +133,8 @@ fn gridB(p: Dims) usize {
 fn aTargs(p: Dims, nax: bool, q: Trunk) [9]TArg {
     return .{
         .{ .name = "R", .v = p.rows }, .{ .name = "NSG", .v = a_nsg }, .{ .name = "NR", .v = aCols(p.rows, nax) }, .{ .name = "U", .v = a_unroll },
-        .{ .name = "K", .v = p.k },    .{ .name = "D", .v = p.d },     .{ .name = "HC", .v = hc },
-        .{ .name = "BITS", .v = q.bits }, .{ .name = "GS", .v = q.gs },
+        .{ .name = "K", .v = p.k },    .{ .name = "D", .v = p.d },     .{ .name = "HC", .v = hc },                 .{ .name = "BITS", .v = q.bits },
+        .{ .name = "GS", .v = q.gs },
     };
 }
 
@@ -1150,7 +1150,7 @@ test "dsv41 dec ffn_in: affine trunk wo_b matches the chain against float64 trut
         defer fx.deinit();
         const ly = fx.layer(21);
         try std.testing.expect(ly.wo_b.qp.mode == .affine and ly.wo_b.qp.bits == bits and ly.wo_b.qp.group_size == 64);
-        for ([_]usize{ 1, 5, 6 }) |rows| try equivalence(std.testing.allocator, fx, ks, ly, weightsOf(ly), rows);
+        for (1..decode.max_rows + 1) |rows| try equivalence(std.testing.allocator, fx, ks, ly, weightsOf(ly), rows);
     }
 }
 

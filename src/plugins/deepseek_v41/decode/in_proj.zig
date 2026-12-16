@@ -1052,7 +1052,7 @@ test "dsv41 dec in_proj: affine trunk q_kv matches the chain against f32 truth" 
         defer fx.deinit();
         const q = fx.layer(20).q_kv orelse return error.Declined;
         try testing.expect(q.qp.mode == .affine and q.qp.bits == bits and q.qp.group_size == 64);
-        for ([_]usize{ 1, 5, 6 }) |rows| try expectLayer(testing.allocator, fx, &k, 20, rows);
+        for (1..decode.max_rows + 1) |rows| try expectLayer(testing.allocator, fx, &k, 20, rows);
     }
 }
 

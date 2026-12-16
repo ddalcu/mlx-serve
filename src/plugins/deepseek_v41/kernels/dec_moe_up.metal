@@ -4,7 +4,7 @@ const uint lane = thread_index_in_simdgroup;
 const uint sg = thread_position_in_grid.x / 32;
 constexpr bool WIDE = R == 1 && (SBITS == 0 || SBITS == 8);
 constexpr uint WIDTH = WIDE ? 8 : 32;
-constexpr uint TILE = R >= 5 || N % WIDTH != 0 ? N : WIDTH;
+constexpr uint TILE = R >= 4 || N % WIDTH != 0 ? N : WIDTH;
 constexpr uint PICKS = TOPK * R;
 constexpr uint SLOTS = PICKS + 1;
 const uint block = sg / (TILE * SLOTS);
@@ -27,9 +27,9 @@ if (offset < TILE) {
 // Remove the shared tiles from the linear index. For large batches, start
 // at the last pick so repeated picks retire before their leader finishes.
 const uint routed = sg - (block + 1) * TILE;
-constexpr uint STRIPE = R > 2 && R < 5 && N % 6 == 0 ? N / 3 : N;
+constexpr uint STRIPE = R == 3 && N % 6 == 0 ? N / 3 : N;
 const uint tile = routed / STRIPE;
-const uint p = R >= 5 ? PICKS - 1 - tile : tile % PICKS;
+const uint p = R >= 4 ? PICKS - 1 - tile : tile % PICKS;
 const uint n_col = tile / PICKS * STRIPE + routed % STRIPE;
 const uint e = inds[p];
 ulong others = 0;

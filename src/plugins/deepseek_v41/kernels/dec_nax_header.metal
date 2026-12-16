@@ -116,12 +116,16 @@ METAL_FUNC dsv41_affine_chunk dsv41_load(const device uint* words, const device 
 }
 
 template <int Bits>
-METAL_FUNC float4 dsv41_affine4(const thread dsv41_affine_chunk& chunk, int t) {
+METAL_FUNC uint4 dsv41_codes4(const thread dsv41_affine_chunk& chunk, int t) {
   const int bit = t * 4 * Bits, wi = bit >> 5, shift = bit & 31;
   uint packed = chunk.q[wi] >> shift;
   if (shift + 4 * Bits > 32) packed |= chunk.q[wi + 1] << (32 - shift);
-  const uint4 codes = (uint4(packed) >> uint4(0, Bits, 2 * Bits, 3 * Bits)) & ((1u << Bits) - 1u);
-  return metal::fma(float4(codes), float4(float(chunk.sb.x)), float4(float(chunk.sb.y)));
+  return (uint4(packed) >> uint4(0, Bits, 2 * Bits, 3 * Bits)) & ((1u << Bits) - 1u);
+}
+
+template <int Bits>
+METAL_FUNC float4 dsv41_affine4(const thread dsv41_affine_chunk& chunk, int t) {
+  return metal::fma(float4(dsv41_codes4<Bits>(chunk, t)), float4(float(chunk.sb.x)), float4(float(chunk.sb.y)));
 }
 
 // in_proj keeps eight activations per lane. Neighbors load adjacent
@@ -143,13 +147,14 @@ METAL_FUNC void dsv41_load_pair(const device uint* words, const device bfloat* s
 }
 
 // MLX use_qmv_mma switches to bf16 weight fragments at four rows for
-// 4-bit and six for the other affine widths. Below that crossover, keep
-// the residual to approximate the vector path's fp32 dequantization.
-constexpr bool dsv41_keep_low(int bits, int rows) { return rows < (bits == 4 ? 4 : 6); }
+// 4-bit and six for the other affine widths. Below it, match the
+// vector path's fp32 dequantization.
+constexpr bool dsv41_fp32_affine(int bits, int rows) { return rows < (bits == 4 ? 4 : 6); }
 
-// The residual fragment competes with the next tile for registers.
-// Only wo_b has room to prefetch with both fragments live.
-template <int Bits, int Group, int Width, int Split, int Rows, bool Ahead = !dsv41_keep_low(Bits, Rows), typename XP>
+// Each 64-wide step is one complete g64 group. Below the bf16 crossover,
+// contract centered integer codes once and fold the scale and bias in fp32.
+// Other group sizes need a residual fragment for fp32 dequantization.
+template <int Bits, int Group, int Width, int Split, int Rows, bool Ahead = Group == 64 || !dsv41_fp32_affine(Bits, Rows), typename XP>
 METAL_FUNC void dsv41_nax_affine(thread float (&acc)[16], const device uint* words,
     const device bfloat* scales, const device bfloat* biases, XP x, uint row, uint k, bool live) {
   constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
@@ -157,8 +162,13 @@ METAL_FUNC void dsv41_nax_affine(thread float (&acc)[16], const device uint* wor
   auto a = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
   auto b = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
   auto c = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a)>, metal::remove_addrspace_t<decltype(b)>, float>();
-  constexpr bool keep_low = dsv41_keep_low(Bits, Rows);
-  for (short i = 0; i < 16; ++i) c[i] = 0.0f;
+  constexpr bool fold = Group == 64 && dsv41_fp32_affine(Bits, Rows);
+  constexpr bool keep_low = Group != 64 && dsv41_fp32_affine(Bits, Rows);
+  constexpr float mid = float((1 << Bits) / 2);
+  for (short i = 0; i < 16; ++i) {
+    if constexpr (fold) acc[i] = 0.0f;
+    else c[i] = 0.0f;
+  }
   for (short i = 0; i < 8; ++i) a[i] = bfloat(0.0f);
   constexpr uint step = 64 * Split;
   dsv41_affine_chunk cur[4];
@@ -176,6 +186,19 @@ METAL_FUNC void dsv41_nax_affine(thread float (&acc)[16], const device uint* wor
       for (int j = 0; j < 4; ++j)
         cur[j] = dsv41_load<Bits, Group>(words, scales, biases, (row + 8 * j) * Width + base);
     }
+    float xs = 0.0f;
+    bool special = false;
+    if constexpr (fold) {
+      if (live) for (int t = 0; t < 16; t += 4) {
+        const uint p = base + t;
+        xs += (float(x[p]) + float(x[p + 1])) + (float(x[p + 2]) + float(x[p + 3]));
+      }
+      xs += metal::simd_shuffle_xor(xs, 1);
+      xs += metal::simd_shuffle_xor(xs, 8);
+      // A split affine contribution can turn infinity into inf - inf.
+      special = metal::simd_any(!metal::isfinite(xs));
+      for (int i = 0; i < 16; ++i) c[i] = 0.0f;
+    }
     #pragma unroll
     for (int t = 0; t < 4; ++t) {
       const uint col = base + 4 * t;
@@ -183,7 +206,8 @@ METAL_FUNC void dsv41_nax_affine(thread float (&acc)[16], const device uint* wor
       bfloat residual[16];
       #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        const float4 v = dsv41_affine4<Bits>(cur[j], t);
+        const float4 v = fold && !special ? float4(dsv41_codes4<Bits>(cur[j], t)) - mid
+                                         : dsv41_affine4<Bits>(cur[j], t);
         for (int i = 0; i < 4; ++i) {
           const bfloat hi = bfloat(v[i]);
           b[4 * j + i] = hi;
@@ -199,9 +223,25 @@ METAL_FUNC void dsv41_nax_affine(thread float (&acc)[16], const device uint* wor
         op.run(a, b, c);
       }
     }
+    if constexpr (fold) {
+      // B is distributed by weight row, C by groups of four columns.
+      // Lanes differing in bits 0 and 3 hold identical scale/bias pairs.
+      const uint f4 = (k >> 4) & 3;
+      #pragma unroll
+      for (int block = 0; block < 2; ++block) {
+        const uint meta = as_type<uint>(cur[2 * block + (f4 >> 1)].sb);
+        #pragma unroll
+        for (int t = 0; t < 4; ++t) {
+          const ushort src = ((f4 & 2) << 2) | ((f4 & 1) << 4) | (t << 1);
+          const float2 sb = float2(as_type<bfloat2>(metal::simd_shuffle(meta, src)));
+          const int i = 8 * block + t;
+          acc[i] += special ? c[i] : metal::fma(sb.x, c[i], (sb.x * mid + sb.y) * xs);
+        }
+      }
+    }
     if constexpr (Ahead) {
       if (base + step < Width) for (int j = 0; j < 4; ++j) cur[j] = next[j];
     }
   }
-  for (short i = 0; i < 16; ++i) acc[i] = c[i];
+  if constexpr (!fold) for (short i = 0; i < 16; ++i) acc[i] = c[i];
 }

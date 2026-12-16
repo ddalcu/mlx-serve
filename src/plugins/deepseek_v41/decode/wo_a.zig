@@ -42,16 +42,15 @@ fn ci(v: usize) c_int {
 }
 
 /// Simdgroups of a threadgroup and the weight rows each streams: a threadgroup owns NSG * NR outputs. The matrix units
-/// take 32 rows a simdgroup, from `nax_rows` activation rows on (below, the vector units' one pass over the weights is
-/// the cheaper); they exist on M5 and newer.
+/// take 32 rows a simdgroup. Larger tiles amortize the split merge sooner when there are more splits.
 const NSG = 8;
 const NR = 8;
 const NAX_NSG = 4;
 const NAX_NR = 32;
-const nax_rows = 3;
 
 fn useNax(rows: c_int, splits: c_int) bool {
-    return (rows >= nax_rows + @as(c_int, @intFromBool(splits <= 4))) and device.naxAvailable();
+    const threshold: c_int = if (splits == 8) 2 else if (splits > 4) 3 else 4;
+    return rows >= threshold and device.naxAvailable();
 }
 
 /// One dispatch from the shapes: the grid, the threadgroup, the outputs and the template ints; null where the kernel
@@ -355,7 +354,8 @@ const served = [_]Shape{
     .{ .rows = 3, .n = 256, .k = HPG * HD },
 };
 const served_nax = [_]Shape{
-    .{ .rows = nax_rows, .n = 256, .k = HPG * HD },
+    .{ .rows = 2, .n = 256, .k = HPG * HD },
+    .{ .rows = 3, .n = 256, .k = HPG * HD },
     .{ .rows = decode.max_rows, .n = 256, .k = HPG * HD },
 };
 
@@ -542,7 +542,7 @@ test "dsv41 dec wo_a: 1 to 6 rows are no further from the float64 truth than tod
     defer gpa.free(periods);
 
     const p0: usize = 3001;
-    for ([_][2]usize{ .{ 1, 4 }, .{ 2, 4 }, .{ 3, 2 }, .{ 4, 4 }, .{ 5, 8 }, .{ 6, 4 }, .{ 1, 8 }, .{ 6, 1 } }) |rs| {
+    for ([_][2]usize{ .{ 1, 4 }, .{ 2, 4 }, .{ 3, 2 }, .{ 4, 4 }, .{ 5, 8 }, .{ 6, 4 }, .{ 1, 8 }, .{ 2, 8 }, .{ 6, 1 } }) |rs| {
         const R, const S = rs;
         const parts = try makeParts(gpa, 100 + R, R, 64, S, HD);
         defer gpa.free(parts.pacc);

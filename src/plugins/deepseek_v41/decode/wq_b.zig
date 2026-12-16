@@ -919,7 +919,7 @@ test "dsv41 dec wq_b: affine trunk with MXFP8 and affine indexers matches f32 tr
         try testing.expect(ly.wq_b.qp.mode == .affine and ly.wq_b.qp.bits == bits and ly.wq_b.qp.group_size == 64);
         try testing.expect(if (affine_idx) ly.idx.?.wq_b.qp.mode == .affine else ly.idx.?.wq_b.qp.mode == .mxfp8);
         try testing.expect(servesLayer(fx.m, ly));
-        for ([_]usize{ 1, 5, 6 }) |rows| try expectProjection(fx, kern, ly, 20, rows);
+        for (1..decode.max_rows + 1) |rows| try expectProjection(fx, kern, ly, 20, rows);
         if (bits == 6 and !affine_idx) {
             var plain = ly.*;
             plain.idx = null;

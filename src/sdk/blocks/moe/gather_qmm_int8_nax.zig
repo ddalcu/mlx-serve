@@ -58,10 +58,10 @@ const Kernel = enum {
     quant,
     mm,
 
-    var handles: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
+    var kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
 
     fn get(comptime self: Kernel) !mlx.mlx_fast_metal_kernel {
-        const handle = &handles[@backingInt(self)];
+        const handle = &kernels[@backingInt(self)];
         if (handle.*) |k| return k;
         const is_mm = self == .mm;
         const ins: []const [*:0]const u8 = if (is_mm) &mm_in else &quant_in;

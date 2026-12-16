@@ -612,7 +612,7 @@ pub fn dsparkCopyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv4
     const found = idx.matchBest(t1, @intCast(dsv41_mod.maxVerifyDrafts(mdl)));
     const longest = dsparkCopyLen(found, self.max_tokens -| self.completion_tokens -| 1, dsv41_mod.copyBlock(mdl));
     if (longest == 0) return null;
-    const n = sizedCopyLen(self, longest, found.?.suffix, flashVerify(mdl));
+    const n = sizedCopyLen(self, dsv41_mod.singleCopyDrafts(mdl, longest), found.?.suffix, dsv41_mod.fusedVerify(mdl));
     if (n == 0) return null;
     const ids = try allocator.alloc(u32, n + 1);
     ids[0] = t1;
@@ -630,14 +630,18 @@ pub fn dsparkCopyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *dsv4
     return self.commitDsparkRound(allocator, round, st.n);
 }
 
-// The short-row ladder is calibrated on the Flash trunk with fused Metal
-// attention. Smaller and portable trunks keep their original verify prices.
-fn flashVerify(mdl: *const dsv41_mod.Dsv41Model) bool {
-    return mdl.dec.attn != null and mdl.cfg.hidden_size == 5120 and mdl.cfg.head_dim == 512;
-}
-
 fn verifyCosts(flash: bool, plain_ms: f32) dflash_policy.Costs {
     return if (flash) dflash_policy.dsv41Costs(plain_ms) else dflash_policy.priorCosts(plain_ms);
+}
+
+// Every prefix, including t1 alone, pays the whole stage forward. Scale its measured
+// share with the plain step so timing noise cannot change the selected verify width.
+fn stageCosts(flash: bool, plain_ms: f32) dflash_policy.Costs {
+    var costs = verifyCosts(flash, plain_ms);
+    if (flash) for (costs[1..]) |*ms| {
+        ms.* += 0.18 * plain_ms;
+    };
+    return costs;
 }
 
 /// The copied drafts worth verifying: each priced at the copy's measured survival (`CopyStats`) against the verify
@@ -716,7 +720,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     if (pol.pin_rows > 0) {
         d.len = @min(d.len, pol.pin_rows - 1);
     } else {
-        const costs = verifyCosts(flashVerify(mdl), pol.plain.ms);
+        const costs = stageCosts(dsv41_mod.fusedVerify(mdl), pol.plain.ms);
         d.len = dsparkVerifyDrafts(d.confidence[0..d.len], &pol.calib, tail, &costs);
     }
     // An exact verify stays within the decode-width rows (`maxVerifyDrafts`; the block itself otherwise).
@@ -744,7 +748,7 @@ pub fn sigmoid(x: f32) f32 {
 }
 
 /// Drafts a DeepSeek-V4.1 DSpark round verifies: the prefix whose calibrated acceptance (the confidence head's logits through
-/// `calib`) buys the most tokens per ms of verify, on the verify ladder scaled to this request's plain step.
+/// `calib`) buys the most tokens per ms of the round, including the shared draft cost.
 pub fn dsparkVerifyDrafts(
     conf_logits: []const f32,
     calib_head: *const dflash_policy.Calibration,
@@ -1483,6 +1487,16 @@ test "dsv4: stochastic dspark engages at sampled temperature and keeps the exit 
     try testing.expect(gen2.dspark_attempted >= 4);
     try testing.expectEqual(intree.dsv4(&xfm2).?.dec_state.?.n, gen2.ctx.cache.step);
     std.debug.print("dsv4 stochastic dspark (b==0 gate): {d} single-token rounds\n", .{n2});
+}
+
+test "dspark stage costs share the draft across prefixes and leave copies and portable prices alone" {
+    const plain = 13.25;
+    const copy = verifyCosts(true, plain);
+    const stage = stageCosts(true, plain);
+    for (stage[1..], copy[1..]) |total, verify| try testing.expectApproxEqAbs(verify + 0.18 * plain, total, 0.001);
+    try testing.expectEqual(@as(u32, 1), dflash_policy.chooseRows(&.{0.24}, &copy).rows);
+    try testing.expectEqual(@as(u32, 2), dflash_policy.chooseRows(&.{0.24}, &stage).rows);
+    try testing.expectEqual(verifyCosts(false, plain), stageCosts(false, plain));
 }
 
 test "dsparkVerifyDrafts: V4.1 buys the sixth row for both a confident draft and a strong copy" {

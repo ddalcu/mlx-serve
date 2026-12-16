@@ -451,6 +451,7 @@ pub const DsparkW = struct {
     norm: A, // the last stage's
     markov_embed: A, // [vocab, rank]
     markov_head: A, // [vocab, rank] in the activation dtype: a draft step reads all of it
+    markov_pin: A,
     conf: A, // f32 [1, dim + rank]
 };
 
@@ -474,6 +475,11 @@ pub const Dsv41Model = struct {
     vocab: usize,
     n_mtp: usize = 0,
     ds_block: usize = 0,
+    hc_eps: A = none,
+    router_scale: A = none,
+    kv_eps: A = none,
+    onehot_pre: [dkern.max_rows]A = @splat(none),
+    neg_inf: A = none,
     /// Rows per attention span (tests narrow it to drive several spans).
     span: usize = SPAN,
     /// Rows per MoE call: spans whose rows fit are routed and run together.
@@ -2145,6 +2151,16 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_act_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_combine_kernel);
     }
+    if (flashShape(cfg)) {
+        m.hc_eps = try m.own(newHcEps(cfg));
+        m.router_scale = try m.own(newScalar(cfg.router_scaling_factor));
+        m.kv_eps = try m.own(newScalar(cfg.rms_norm_eps));
+        if (cfg.dsv4_hc_mult == 4 and device.naxAvailable() and mlx.streamIsGpu(s))
+            for (&m.onehot_pre, 1..) |*pre, rows| {
+                pre.* = try m.own(newOnehot(rows));
+            };
+    }
+    m.neg_inf = try m.own(mlx.mlx_array_new_float(-std.math.inf(f32)));
     if (device.naxAvailable() and mlx.metalKernelsAvailable()) {
         m.idx_nax_kernel = try buildIdxNaxKernel();
         m.idx_nax_wide_kernel = try buildIdxNaxWideKernel();
@@ -2230,6 +2246,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         const targets = cfg.dsv4_n_dspark_target_layers;
         const rank = cfg.dsv4_dspark_markov_rank;
         m.dspark = .{
+            .markov_pin = try m.own(markov.initialPin()),
             .main_proj = try getLin(m, w, cfg.hidden_size * targets, "mtp.0.main_proj", .{}),
             .main_norm = try ownCast(m, try getW(w, "mtp.0.main_norm.weight", .{}), m.act),
             .norm = try ownCast(m, try getW(w, "mtp.{d}.norm.weight", .{last}), m.act),
@@ -2944,8 +2961,25 @@ fn probeHcOnce(gpa: std.mem.Allocator, m: *const Dsv41Model) !void {
     try evalAll(&.{ wide.h, wide.sp.comb, plain.h, plain.sp.comb, expand.h, expand.x1, expand.sp.comb });
 }
 
+fn flashShape(cfg: *const Config) bool {
+    return cfg.hidden_size == 5120 and cfg.head_dim == 512;
+}
+
+fn newScalar(value: f32) A {
+    return mlx.mlx_array_new_data(&value, &[_]c_int{1}, 1, .float32);
+}
+
+fn newHcEps(cfg: *const Config) A {
+    return mlx.mlx_array_new_data(&[_]f32{ cfg.rms_norm_eps, cfg.dsv4_hc_eps }, &[_]c_int{2}, 1, .float32);
+}
+
+// Keep separate MLX handles in the graph scope, sharing the model's immutable Metal storage.
 pub fn hcEps(sc: *Scope, m: *const Dsv41Model) !A {
-    return sc.keep(mlx.mlx_array_new_data(&[_]f32{ m.cfg.rms_norm_eps, m.cfg.dsv4_hc_eps }, &[_]c_int{2}, 1, .float32));
+    return sc.keep(if (flashShape(&m.cfg)) sc.out(m.hc_eps) else newHcEps(&m.cfg));
+}
+
+fn routerScale(sc: *Scope, m: *const Dsv41Model) !A {
+    return sc.keep(if (flashShape(&m.cfg)) sc.out(m.router_scale) else newScalar(m.cfg.router_scaling_factor));
 }
 
 /// `in_region`: `x1` is the published x1 region (the region within its cap).
@@ -4046,7 +4080,7 @@ pub fn ropeProj(sc: *Scope, m: *Dsv41Model, ly: *const Layer, periods: A, rows: 
 pub fn kvRow(sc: *Scope, m: *Dsv41Model, ly: *const Layer, periods: A, kv: A, pos: A) !A {
     const L = dim(kv, 0);
     const D = dim(kv, 1);
-    const eps = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.rms_norm_eps}, &[_]c_int{1}, 1, .float32));
+    const eps = try sc.keep(if (flashShape(&m.cfg)) sc.out(m.kv_eps) else newScalar(m.cfg.rms_norm_eps));
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(D) }, 2, mlx.mlx_array_dtype(kv)));
@@ -4941,7 +4975,7 @@ pub fn routeFrom(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, logits: A, 
     const E = dim(ly.gate_w, 0);
     const K = ly.top_k;
     const bias = if (img.ctx != null and ly.gate_bias_vl != null) try sc.where(try sc.expand(img, -1), ly.gate_bias_vl.?, ly.gate_bias) else ly.gate_bias;
-    const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.router_scaling_factor}, &[_]c_int{1}, 1, .float32));
+    const scal = try routerScale(sc, m);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(K) }, 2, .uint32));
@@ -5628,7 +5662,7 @@ fn ffnInFused(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, oa: A, x: A, s
         return .{ .x1 = pf.x1, .h2 = pf.h, .sf = pf.sp, .idx = rt.idx, .wts = rt.wts };
     }
     const dims: dkern.ffn_in.Dims = .{ .rows = dim(x, 0), .d = c.hidden_size, .k = dim(oa, 1), .e = dim(ly.gate_w, 0), .top_k = ly.top_k, .iters = c.dsv4_hc_sinkhorn_iters, .norm = c.moe_route_norm and ly.top_k > 1 };
-    const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{c.router_scaling_factor}, &[_]c_int{1}, 1, .float32));
+    const scal = try routerScale(sc, m);
     return dkern.ffn_in.launch(sc, k, dims, dkern.ffn_in.weightsOf(ly), oa, x, sa, try hcEps(sc, m), scal);
 }
 
@@ -5653,11 +5687,17 @@ pub fn blockAttn(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: A
     return .{ .x1 = pf.x1, .sf = pf.sp, .h = pf.h };
 }
 
+fn newOnehot(n: usize) A {
+    const rows: [dkern.max_rows][4]f32 = @splat(.{ 1, 0, 0, 0 });
+    return mlx.mlx_array_new_data(&rows, &[_]c_int{ ci(n), 4 }, 2, .float32);
+}
+
 pub fn onehotPre(sc: *Scope, m: *const Dsv41Model, L: usize) !A {
     const hc = m.cfg.dsv4_hc_mult;
     if (hc == 4 and L <= dkern.max_rows and device.naxAvailable() and mlx.streamIsGpu(sc.s)) {
-        const rows: [dkern.max_rows][4]f32 = @splat(.{ 1, 0, 0, 0 });
-        return sc.keep(mlx.mlx_array_new_data(&rows, &[_]c_int{ ci(L), 4 }, 2, .float32));
+        if (L > 0 and flashShape(&m.cfg) and m.onehot_pre[L - 1].ctx != null)
+            return sc.keep(sc.out(m.onehot_pre[L - 1]));
+        return sc.keep(newOnehot(L));
     }
     const first = try sc.op2(mlx.mlx_equal, try sc.arange(0, hc), try sc.i(0));
     return sc.broadcast(try sc.astype(first, .float32), &.{ ci(L), ci(hc) });
@@ -8089,9 +8129,10 @@ fn commitMain(sc: *Scope, m: *Dsv41Model, st: *State, mh: A, p0: usize) !void {
     if (st.mh.ctx != null) _ = mlx.mlx_array_free(st.mh);
     st.mh = sc.out(try sc.slice(mh, 0, n - 1, n));
     const main_x = try sc.rms(try ds.main_proj.apply(sc, mh), ds.main_norm, m.cfg.rms_norm_eps);
+    const pos = try sc.i(ci(p0));
     for (st.ds, 0..) |*ring, si| {
         const st_ly = &m.layers[m.n_layers + si];
-        const kv = try kvRow(sc, m, st_ly, m.rope_plain.fwd, try st_ly.wkv.apply(sc, main_x), try sc.i(ci(p0)));
+        const kv = try kvRow(sc, m, st_ly, m.rope_plain.fwd, try st_ly.wkv.apply(sc, main_x), pos);
         try ring.write(kv, p0, sc.s);
     }
 }
@@ -8238,7 +8279,7 @@ fn draftGraph(sc: *Scope, m: *Dsv41Model, st: *State, t1: u32, keep_logits: bool
     const want_conf = m.ds_want_conf or std.math.isFinite(m.ds_conf_thr);
     // The fused chain (`markov.chain`: the op chain's bytes in B + 1 launches), null for a draft it does not take (the op
     // chain below).
-    const fused: ?markov.Out = try markov.chain(sc.s, .{ .logits = logits, .hout = hout, .t1 = cur, .emb = ds.markov_embed, .mh = ds.markov_head, .cw = ds.conf, .want_conf = want_conf, .keep = keep_logits });
+    const fused: ?markov.Out = try markov.chain(sc.s, .{ .logits = logits, .hout = hout, .t1 = cur, .emb = ds.markov_embed, .mh = ds.markov_head, .cw = ds.conf, .want_conf = want_conf, .keep = keep_logits, .pin = ds.markov_pin });
     if (fused) |f| {
         _ = try sc.keep(f.toks);
         if (f.conf) |fc| _ = try sc.keep(fc);
@@ -8627,9 +8668,47 @@ pub fn copyBlock(m: *const Dsv41Model) usize {
     return if (exactServes(m)) @min(m.ds_block, maxVerifyDrafts(m) -| 1) else m.ds_block;
 }
 
+pub fn fusedVerify(m: *const Dsv41Model) bool {
+    return flashShape(&m.cfg) and m.dec.attn != null and m.dec.in_proj != null and m.dec.wq_b != null and
+        m.streamed == null and compiledAt(m, dkern.max_rows);
+}
+
+/// Keep the full suffix match for copy admission, then fit t1 and its continuation in blockFused.
+/// Grouped verifies use a separate batched forward with its own row budget.
+pub fn singleCopyDrafts(m: *const Dsv41Model, matched: usize) usize {
+    return if (fusedVerify(m)) @min(matched, dkern.max_rows - 1) else matched;
+}
+
 fn verifyDraftsFor(decode_ids: ?usize, top_k: usize) usize {
     const ids = decode_ids orelse return VERIFY_MAX_DRAFTS;
     return @min(VERIFY_MAX_DRAFTS, ids / top_k -| 1);
+}
+
+test "dsv41 DSpark fused verify reuses model inputs across scopes" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const fx = try @import("decode/fixture.zig").Fixture.init(testing.allocator, .{ .hi = 21, .ctx = 0, .fused = true });
+    defer fx.deinit();
+    const m = fx.m;
+    try testing.expectEqual(dkern.max_rows - 1, singleCopyDrafts(m, 10));
+    try testing.expectEqual(@as(usize, 2), singleCopyDrafts(m, 2));
+    var outer = Scope.init(testing.allocator, m.s);
+    defer outer.deinit();
+    const first = try hcEps(&outer, m);
+    for (1..dkern.max_rows + 1) |rows| {
+        var sc = Scope.init(testing.allocator, m.s);
+        defer sc.deinit();
+        const eps = try hcEps(&sc, m);
+        try testing.expect(eps.ctx != first.ctx);
+        try testing.expect(mlx.mlx_array_data_float32(first) == mlx.mlx_array_data_float32(eps));
+        const pre = try onehotPre(&sc, m, rows);
+        const next = try onehotPre(&outer, m, rows);
+        const data = mlx.mlx_array_data_float32(pre).?;
+        try testing.expect(data == mlx.mlx_array_data_float32(next).?);
+        for (0..rows) |i| try testing.expectEqualSlices(f32, &.{ 1, 0, 0, 0 }, data[4 * i ..][0..4]);
+    }
+    try testing.expectEqualSlices(f32, &.{ m.cfg.rms_norm_eps, m.cfg.dsv4_hc_eps }, mlx.mlx_array_data_float32(first).?[0..2]);
+    m.dec.deinit();
+    try testing.expectEqual(@as(usize, 10), singleCopyDrafts(m, 10));
 }
 
 test "dsv41 streamed phase: a call wider than a decode-phase call's routed ids runs the prompt phase" {
@@ -8795,9 +8874,7 @@ pub fn dsparkRoundWith(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, t1: u
     var masked = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(masked);
     const vl = if (exactServes(m) and m.exact.argmax and m.suppress.ctx != null) blk: {
-        const neg_inf = mlx.mlx_array_new_float(-std.math.inf(f32));
-        defer _ = mlx.mlx_array_free(neg_inf);
-        try mlx.check(mlx.mlx_where(&masked, m.suppress, neg_inf, pending.vl_g, m.s));
+        try mlx.check(mlx.mlx_where(&masked, m.suppress, m.neg_inf, pending.vl_g, m.s));
         break :blk masked;
     } else pending.vl_g;
     try mlx.check(mlx.mlx_argmax_axis(&am, vl, -1, false, m.s));

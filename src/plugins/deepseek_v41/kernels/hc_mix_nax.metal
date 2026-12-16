@@ -73,4 +73,3 @@ for (int i = int(thread_index_in_threadgroup); i < 16 * M; i += 32 * NSG) {
     z[first * M + i] = (dot * (1.0f / 32.0f)) * metal::precise::rsqrt(sq / float(K) + eps[0]) * scale[j] + base[j];
   }
 }
-

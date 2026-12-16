@@ -25,7 +25,7 @@ const LADDER = [_][2]f32{ .{ 1, 17.7 }, .{ 2, 25.5 }, .{ 3, 29.6 }, .{ 4, 33.6 }
 /// relative costs to the observed plain step. Beyond the fused width retain
 /// the existing per-row increments for longer suffix copies.
 pub fn dsv41Costs(plain_ms: f32) Costs {
-    const ratio = [_]f32{ 0, 1, 1.28, 1.51, 1.66, 1.90, 2.05 };
+    const ratio = [_]f32{ 0, 1, 1.23, 1.48, 1.71, 1.88, 1.99 };
     var out = priorCosts(plain_ms);
     const last = ratio.len - 1;
     const offset = out[last] - plain_ms * ratio[last];
@@ -317,10 +317,19 @@ fn approx(a: f32, b: f32) !void {
     try testing.expectApproxEqAbs(b, a, 0.02);
 }
 
+test "dspark dsv41 costs keep a likely continuation past the fourth verify row" {
+    const p = [_]f32{ 0.90, 0.85, 0.82, 0.75, 0.65 };
+    for ([_]f32{ 13.25, 26.5 }) |plain| {
+        const costs = dsv41Costs(plain);
+        try testing.expectEqual(@as(u32, 6), chooseRows(&p, &costs).rows);
+        try testing.expectEqual(@as(u32, 4), chooseRows(&.{ 0.90, 0.85, 0.82, 0.01, 0.99 }, &costs).rows);
+    }
+}
+
 test "priorCosts: DSpark prices a six-row verify independently of GLM" {
     const c = dsv41Costs(10);
     try testing.expectEqual(@as(f32, 10), c[1]);
-    try testing.expectApproxEqAbs(@as(f32, 20.5), c[6], 0.01);
+    try testing.expectApproxEqAbs(@as(f32, 19.9), c[6], 0.01);
     for (c[1..], c[0..MAX_ROWS]) |hi, lo| try testing.expect(hi > lo);
     const p = [_]f32{0.4};
     const glm = priorCosts(10);
