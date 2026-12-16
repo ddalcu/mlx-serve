@@ -4891,6 +4891,7 @@ pub fn moe(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, img: A) !A {
         if (dim(x, 0) > region_rows) return slotPrefill(sc, m, &sl, x, r.wts, try shared(sc, m, ly, x));
         return withShared(sc, m, ly, x, try rowSum(sc, try slotRows(sc, m, &sl, x, r.wts, null)));
     };
+    if (ly.experts.ext) |*e| return withShared(sc, m, ly, x, try routedOutside(sc, m, e, x, r.idx, r.wts));
     const y = try moePartial(sc, m, ly, x, r.idx, r.wts);
     return if (li < m.n_layers or m.draft_shard) tpSum(sc, m, y) else sc.astype(y, m.act);
 }
@@ -9460,7 +9461,7 @@ const RoutedToy = struct {
     const table: routedToyAbi.QuantTable = .{ .name = .of("toy"), .claims = &claims, .validate = &validate, .bill = &bill, .open = &open, .close = &close, .load_tensor = &load, .load_bank = &load, .release = &releaseRun, .matmul = &matmul, .moe = &moeRun, .swiglu = &swigluRun };
 };
 
-test "dsv41 routed: an ext-expert layer runs through the outside table, not the empty dense banks" {
+test "dsv41 routed: an ext-expert layer runs through the outside table, not the empty dense banks, at decode and prompt width" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     const f = try FfnFixture.init(gpa, 16, 512, 384, 4, .affine);
@@ -9489,6 +9490,26 @@ test "dsv41 routed: an ext-expert layer runs through the outside table, not the 
     const want = try hostF32(h);
     defer gpa.free(want);
     try testing.expectEqualSlices(f32, want, gv);
+
+    // A prompt's rows through moe(): past region_rows moePartial takes the dense sorted-gather prefill, so the ext
+    // layer must leave before it. The routed sum is again the identity: moe() gives the rows plus the shared expert.
+    f.m.route_kernel = try buildKernel("dsv41_route", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, ROUTE_SOURCE, "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(f.m.route_kernel);
+    f.m.layers = (&f.ly)[0..1];
+    f.m.n_layers = 1;
+    f.m.streamed = null;
+    f.m.tp = null;
+    f.m.draft_shard = false;
+    f.ly.gate_w = try bfRandom(sc, 12, &.{ 16, 512 }, 0, 0.02);
+    f.ly.gate_bias = try sc.astype(try bfRandom(sc, 13, &.{ 1, 16 }, 0, 0.1), .float32);
+    f.ly.gate_bias_vl = null;
+    f.ly.top_k = 6;
+    const hp = try bfRandom(sc, 14, &.{ region_rows * 2, 512 }, 0, 1);
+    const pv = try hostF32(try moe(sc, &f.m, 0, hp, none));
+    defer gpa.free(pv);
+    const pw = try hostF32(try withShared(sc, &f.m, &f.ly, hp, try sc.astype(hp, .float32)));
+    defer gpa.free(pw);
+    try testing.expectEqualSlices(f32, pw, pv);
 }
 
 test "dsv41 ffn prefill: the sorted-gather MoE with its activation and combine kernels is no further from f32 truth than the composed path at 2048 rows, every routed width" {
