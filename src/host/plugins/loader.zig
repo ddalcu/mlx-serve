@@ -7,6 +7,8 @@
 const std = @import("std");
 const env = @import("../../env.zig");
 const builtin = @import("builtin");
+const linux = @import("linux.zig");
+const on_linux = builtin.os.tag == .linux;
 const common = @import("../../abi/common.zig");
 const dylib_abi = @import("../../abi/dylib.zig");
 const model_abi = @import("../../abi/plugin.zig");
@@ -17,8 +19,9 @@ const FsPackDir = @import("../registry/pack_dir.zig").FsPackDir;
 const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 
-/// Outside plugins load on the macOS CLI and app; the Mac App Store build and iOS stay static (sandbox).
-pub const supported = builtin.os.tag == .macos and !@import("build_options").mas;
+/// The Mac App Store build and iOS stay static (sandbox).
+pub const supported = on_linux or (builtin.os.tag == .macos and !@import("build_options").mas);
+pub const suffix = if (on_linux) ".so" else ".dylib";
 
 /// `~/.mlx-serve/plugins.json`: the Settings switch (off unless the user turned it on), the plugins turned off, and
 /// each plugin's option values (`{"<plugin>": {"<variable>": "<value>"}}`).
@@ -35,13 +38,26 @@ pub const Settings = struct {
 };
 
 /// `plugins.json` at `path`; a missing or broken file is the default (off).
-pub fn readSettings(io: std.Io, a: Allocator, path: []const u8) Settings {
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(1 << 20)) catch return .{};
+pub fn readSettings(io: std.Io, a: Allocator, path: []const u8) !Settings {
+    const bytes = readFile(io, a, .cwd(), path, .limited(1 << 20), .settings) catch |e| {
+        if (on_linux and e != error.FileNotFound) return e;
+        return .{};
+    };
     return std.json.parseFromSliceLeaky(Settings, a, bytes, .{ .ignore_unknown_fields = true }) catch .{};
+}
+
+pub fn readFile(io: std.Io, a: Allocator, dir: std.Io.Dir, path: []const u8, limit: std.Io.Limit, comptime role: linux.Role) ![]u8 {
+    if (!on_linux) return dir.readFileAlloc(io, path, a, limit);
+    const file = try linux.openFile(a, dir, path, role);
+    defer file.close(io);
+    var reader = file.reader(io, &.{});
+    return reader.interface.allocRemaining(a, limit);
 }
 
 /// What `plugin install` records beside `<name>.dylib` as `<name>.json` (the app's Settings lists these).
 pub const Receipt = struct {
+    pub const max_bytes = 64 * 1024;
+
     name: []const u8,
     kind: []const u8,
     /// The plugin's own version (its root's `version`), "" when it declares none.
@@ -182,6 +198,15 @@ pub const Set = struct {
     /// One entry per plugin, in `plugins` order.
     entries: std.ArrayList(sdk_plugin.Entry) = .empty,
 
+    fn refuse(self: *Set, a: Allocator, path: []const u8, why: []const u8) !void {
+        const row = try self.refused.addOne(a);
+        errdefer _ = self.refused.pop();
+        row.path = try a.dupe(u8, path);
+        errdefer a.free(row.path);
+        row.why = try a.dupe(u8, why);
+        row.rebuild = false;
+    }
+
     /// Frees the lists and their text; the dylibs stay loaded.
     pub fn deinit(self: *Set, a: Allocator) void {
         for (self.plugins.items) |p| {
@@ -232,15 +257,36 @@ pub const Opened = union(enum) {
     stale: []const u8,
 };
 
-/// Opens the dylib at `path` (now: every mlx-c symbol it names must exist in this process) and negotiates its
-/// manifest against this build's MLX `host_mlx`. `sha256` is the file's, checked by the caller.
-pub fn open(a: Allocator, path: []const u8, sha256: [Sha256.digest_length * 2]u8, host_mlx: []const u8) !Opened {
+pub const Library = struct {
+    sha256: [Sha256.digest_length * 2]u8,
+    file: ?std.Io.File = null,
+
+    pub fn read(io: std.Io, a: Allocator, dir: std.Io.Dir, path: []const u8, comptime role: linux.Role) !Library {
+        if (!on_linux) {
+            const bytes = try dir.readFileAlloc(io, path, a, .limited(1 << 30));
+            defer a.free(bytes);
+            return .{ .sha256 = sha256Hex(bytes) };
+        }
+        const file = try linux.openFile(a, dir, path, role);
+        errdefer file.close(io);
+        return .{ .sha256 = try linux.hash(io, file), .file = file };
+    }
+
+    pub fn close(self: Library, io: std.Io) void {
+        if (self.file) |file| file.close(io);
+    }
+};
+
+/// Linux loads the descriptor that supplied the hash. Keep the installed path for status and logs.
+pub fn open(a: Allocator, path: []const u8, lib: *Library, host_mlx: []const u8) !Opened {
     if (!supported) return .{ .refused = try a.dupe(u8, "does not load: outside plugins are unsupported on this build") };
-    const z = try a.dupeSentinel(u8, path, 0);
+    const z = if (on_linux) try std.fmt.allocPrintSentinel(a, "/proc/self/fd/{d}", .{lib.file.?.handle}, 0) else try a.dupeSentinel(u8, path, 0);
     defer a.free(z);
     const mode: std.c.RTLD = if (builtin.os.tag == .macos) .{ .NOW = true, .LOCAL = true } else .{ .NOW = true };
     const handle = std.c.dlopen(z, mode) orelse
         return .{ .refused = try std.fmt.allocPrint(a, "does not load: {s}", .{if (std.c.dlerror()) |e| std.mem.span(e) else "dlopen failed"}) };
+    // dlopen caches by pathname. Keep the CLOEXEC fd for the mapping's lifetime, even if negotiation refuses it.
+    lib.file = null;
     const sym = std.c.dlsym(handle, dylib_abi.symbol) orelse
         return .{ .refused = try a.dupe(u8, "exports no `" ++ dylib_abi.symbol ++ "` (not built with the plugin kit)") };
     const m: *const dylib_abi.Manifest = @ptrCast(@alignCast(sym));
@@ -249,14 +295,17 @@ pub fn open(a: Allocator, path: []const u8, sha256: [Sha256.digest_length * 2]u8
         const why = try a.dupe(u8, v.why.slice());
         return if (v.code == .unsupported) .{ .stale = why } else .{ .refused = why };
     }
-    return .{ .ok = .{ .path = try a.dupe(u8, path), .manifest = m, .sha256 = sha256 } };
+    return .{ .ok = .{ .path = try a.dupe(u8, path), .manifest = m, .sha256 = lib.sha256 } };
 }
 
 /// Loads every installed dylib in `dir` that `settings` leaves on. Plugins load in name order.
 pub fn loadDir(io: std.Io, a: Allocator, dir_path: []const u8, settings: Settings, host_mlx: []const u8) !Set {
     var set: Set = .{};
     errdefer set.deinit(a);
-    var dir = std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return set;
+    var dir = if (on_linux) linux.openDir(io, dir_path, false) catch |e| {
+        if (e != error.FileNotFound) try set.refuse(a, dir_path, linux.reason(e, .directory));
+        return set;
+    } else std.Io.Dir.cwd().openDir(io, dir_path, .{ .iterate = true }) catch return set;
     defer dir.close(io);
     var names: std.ArrayList([]const u8) = .empty;
     defer {
@@ -264,14 +313,14 @@ pub fn loadDir(io: std.Io, a: Allocator, dir_path: []const u8, settings: Setting
         names.deinit(a);
     }
     var it = dir.iterate();
-    while (try it.next(io)) |e| if (e.kind != .directory and std.mem.endsWith(u8, e.name, ".dylib")) try names.append(a, try a.dupe(u8, e.name));
+    while (try it.next(io)) |e| if ((on_linux or e.kind != .directory) and std.mem.endsWith(u8, e.name, suffix)) try names.append(a, try a.dupe(u8, e.name));
     std.mem.sort([]const u8, names.items, {}, struct {
         fn lt(_: void, x: []const u8, y: []const u8) bool {
             return std.mem.lessThan(u8, x, y);
         }
     }.lt);
     for (names.items) |file| {
-        const stem = file[0 .. file.len - ".dylib".len];
+        const stem = file[0 .. file.len - suffix.len];
         if (settings.isDisabled(stem)) continue;
         const path = try std.fs.path.join(a, &.{ dir_path, file });
         defer a.free(path);
@@ -293,16 +342,20 @@ fn loadInstalled(io: std.Io, a: Allocator, dir: std.Io.Dir, stem: []const u8, pa
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const aa = arena.allocator();
-    const receipt_bytes = dir.readFileAlloc(io, try std.fmt.allocPrint(aa, "{s}.json", .{stem}), aa, .limited(1 << 16)) catch
+    // allocRemaining on Linux includes the limit. Dir.readFileAlloc on macOS excludes it.
+    const limit = if (on_linux) Receipt.max_bytes else Receipt.max_bytes + 1;
+    const receipt_bytes = readFile(io, aa, dir, try std.fmt.allocPrint(aa, "{s}.json", .{stem}), .limited(limit), .installed) catch |e| {
+        if (on_linux and e != error.FileNotFound) return .{ .refused = try std.fmt.allocPrint(a, "install receipt: {s}", .{linux.reason(e, .installed)}) };
         return .{ .refused = try a.dupe(u8, "has no install receipt: install it with `mlx-serve plugin install`") };
+    };
     const receipt = std.json.parseFromSliceLeaky(Receipt, aa, receipt_bytes, .{ .ignore_unknown_fields = true }) catch
         return .{ .refused = try a.dupe(u8, "its install receipt does not parse") };
-    const bytes = dir.readFileAlloc(io, try std.fmt.allocPrint(aa, "{s}.dylib", .{stem}), aa, .limited(1 << 30)) catch
-        return .{ .refused = try a.dupe(u8, "cannot be read") };
-    const hash = sha256Hex(bytes);
-    if (!std.mem.eql(u8, &hash, receipt.sha256)) return .{ .refused = try a.dupe(u8, "changed since it was installed (hash differs from its receipt)") };
+    var lib = Library.read(io, aa, dir, std.fs.path.basename(path), .installed) catch |e|
+        return .{ .refused = try a.dupe(u8, if (on_linux) linux.reason(e, .installed) else "cannot be read") };
+    defer lib.close(io);
+    if (!std.mem.eql(u8, &lib.sha256, receipt.sha256)) return .{ .refused = try a.dupe(u8, "changed since it was installed (hash differs from its receipt)") };
     const applied = try applyOptions(a, stem, receipt.options, settings, earlier);
-    var got = open(a, path, hash, host_mlx) catch |e| {
+    var got = open(a, path, &lib, host_mlx) catch |e| {
         undoApplied(a, applied);
         return e;
     };
@@ -434,10 +487,12 @@ pub fn ownerOf(table: *const anyopaque) ?*const Plugin {
 /// `~/.mlx-serve/<rel>`.
 pub fn homePath(a: Allocator, rel: []const u8) ![]u8 {
     const home = std.mem.span(env.get(.HOME) orelse return error.NoHome);
+    if (on_linux and !std.fs.path.isAbsolute(home)) return error.NoHome;
     return std.fs.path.join(a, &.{ home, ".mlx-serve", rel });
 }
 
 fn fileStem(path: []const u8) []const u8 {
+    if (on_linux and std.mem.eql(u8, std.fs.path.basename(path), "plugins.json")) return "plugins.json";
     return std.fs.path.stem(std.fs.path.basename(path));
 }
 
@@ -481,24 +536,36 @@ pub fn rebuildHint(a: Allocator, refused: []const Refusal) !?[]u8 {
     return try out.toOwnedSlice(a);
 }
 
+fn refuseDiscovery(a: Allocator, path: []const u8, e: anyerror, comptime role: linux.Role) void {
+    if (!on_linux) return;
+    const why = linux.reason(e, role);
+    log.warn("[plugins] refused {s}: {s}\n", .{ path, why });
+    process.get().set.refuse(a, path, why) catch {};
+}
+
 /// At startup: publishes the process's `Host` table, which every model load hands its plugin, then loads the installed
 /// plugins when `plugins.json` switches them on and `--no-plugins` was not given, logging each plugin loaded or refused
 /// and each built-in an outside plugin replaces.
 pub fn loadAtStartup(io: std.Io, a: Allocator, builtins: []const sdk_plugin.Entry, cli_off: bool, host_mlx: []const u8) void {
     _ = @import("../plugin_host_impl.zig").processHost();
     if (!supported) return;
+    if (on_linux and cli_off) {
+        log.debug("[plugins] outside plugins off (--no-plugins)\n", .{});
+        return;
+    }
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
-    const settings_path = homePath(arena.allocator(), "plugins.json") catch return;
-    const settings = readSettings(io, arena.allocator(), settings_path);
+    const settings_path = homePath(arena.allocator(), "plugins.json") catch |e| return refuseDiscovery(a, "HOME", e, .directory);
+    const settings = readSettings(io, arena.allocator(), settings_path) catch |e| return refuseDiscovery(a, settings_path, e, .settings);
     if (!settings.enabled or cli_off) {
         log.debug("[plugins] outside plugins off ({s})\n", .{if (cli_off) "--no-plugins" else "plugins.json"});
         return;
     }
-    const dir = homePath(arena.allocator(), "plugins") catch return;
+    const dir = homePath(arena.allocator(), "plugins") catch |e| return refuseDiscovery(a, "HOME", e, .directory);
     const st = process.get();
     st.builtins = builtins;
     st.set = loadDir(io, a, dir, settings, host_mlx) catch |e| {
+        if (on_linux) return refuseDiscovery(a, dir, e, .directory);
         log.warn("[plugins] {s}: {t}\n", .{ dir, e });
         return;
     };
@@ -519,7 +586,8 @@ const fixture = @import("../../sdk/testing/fixture.zig");
 
 test "outside plugins: open refuses unsupported builds before loading a library" {
     if (supported) return error.SkipZigTest;
-    const result = try open(testing.allocator, "missing.dylib", @splat(0), "pin");
+    var lib = Library{ .sha256 = @splat(0) };
+    const result = try open(testing.allocator, "missing.dylib", &lib, "pin");
     switch (result) {
         .refused, .stale => |why| {
             defer testing.allocator.free(why);
@@ -592,11 +660,12 @@ test "outside plugins: settings default off; a broken file is off; disabled name
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = buf[0..try tmp.dir.realPath(testing.io, &buf)];
     const path = try std.fs.path.join(a, &.{ root, "plugins.json" });
-    try testing.expect(!readSettings(testing.io, a, path).enabled);
+    try testing.expect(!(try readSettings(testing.io, a, path)).enabled);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "plugins.json", .data = "{\"enabled\":" });
-    try testing.expect(!readSettings(testing.io, a, path).enabled);
+    if (on_linux) try tmp.dir.setFilePermissions(testing.io, "plugins.json", .fromMode(0o600), .{});
+    try testing.expect(!(try readSettings(testing.io, a, path)).enabled);
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "plugins.json", .data = "{\"enabled\":true,\"disabled\":[\"toy\"],\"later\":1}" });
-    const s = readSettings(testing.io, a, path);
+    const s = try readSettings(testing.io, a, path);
     try testing.expect(s.enabled and s.isDisabled("toy") and !s.isDisabled("toy2"));
 }
 
@@ -635,18 +704,27 @@ test "outside plugins: each option a receipt declares is set from plugins.json, 
 }
 
 test "outside plugins: a dylib without a receipt, with a changed hash, or not a plugin is refused by name" {
-    var tmp = testing.tmpDir(.{});
+    var tmp = testing.tmpDir(.{ .iterate = on_linux });
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = buf[0..try tmp.dir.realPath(testing.io, &buf)];
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.dylib", .data = "not a dylib" });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "b.dylib", .data = "not a dylib" });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "b.json", .data = "{\"name\":\"b\",\"kind\":\"model\",\"sha256\":\"00\"}" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a" ++ suffix, .data = "not a dylib" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "b" ++ suffix, .data = "not a dylib" });
+    // A receipt at the byte limit must reach the hash check.
+    var full: [Receipt.max_bytes]u8 = @splat(' ');
+    const json = "{\"name\":\"b\",\"kind\":\"model\",\"sha256\":\"00\"}";
+    @memcpy(full[0..json.len], json);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "b.json", .data = &full });
     const h = sha256Hex("not a dylib");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "c.dylib", .data = "not a dylib" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "c" ++ suffix, .data = "not a dylib" });
     var receipt_buf: [256]u8 = undefined;
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "c.json", .data = try std.fmt.bufPrint(&receipt_buf, "{{\"name\":\"c\",\"kind\":\"model\",\"sha256\":\"{s}\",\"options\":[{{\"name\":\"C_SET\",\"kind\":\"text\"}},{{\"name\":\"C_NEW\",\"kind\":\"text\"}}]}}", .{h}) });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "d.dylib", .data = "off" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "d" ++ suffix, .data = "off" });
+    if (on_linux) {
+        try tmp.dir.setPermissions(testing.io, .fromMode(0o700));
+        var files = tmp.dir.iterate();
+        while (try files.next(testing.io)) |f| try tmp.dir.setFilePermissions(testing.io, f.name, .fromMode(0o600), .{});
+    }
     // A plugin refused after its options were set leaves the shell's values as they were.
     try testing.expect(env.setForeign("C_SET", "from the shell"));
     env.unsetForeign("C_NEW");
@@ -665,6 +743,18 @@ test "outside plugins: a dylib without a receipt, with a changed hash, or not a 
     try testing.expect(std.mem.startsWith(u8, set.refused.items[2].why, "does not load: "));
     try testing.expectEqualStrings("from the shell", std.mem.span(env.byName("C_SET").?));
     try testing.expect(env.byName("C_NEW") == null);
+    if (builtin.os.tag == .linux) {
+        try tmp.dir.deleteFile(testing.io, "b.so");
+        try tmp.dir.symLink(testing.io, "a.so", "b.so", .{});
+        var link = try loadDir(testing.io, testing.allocator, root, settings, "pin");
+        defer link.deinit(testing.allocator);
+        try testing.expect(std.mem.indexOf(u8, link.refused.items[1].why, "symlink") != null);
+        try tmp.dir.setPermissions(testing.io, .fromMode(0o770));
+        var unsafe_dir = try loadDir(testing.io, testing.allocator, root, settings, "pin");
+        defer unsafe_dir.deinit(testing.allocator);
+        try testing.expectEqual(@as(usize, 1), unsafe_dir.refused.items.len);
+        try testing.expectEqualStrings(root, unsafe_dir.refused.items[0].path);
+    }
 }
 
 test "plugin signature: codesign's report reads as its first authority, ad-hoc or unsigned" {

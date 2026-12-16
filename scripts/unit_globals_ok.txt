@@ -22,6 +22,9 @@
 # A Shared global's pointer to the host's copy (its storage is never in a unit).
 ~^sdk\.util\.shared\.Shared\(.*\)\.cached$
 
+# Unseeded sampling keys: a unit counts its own draws; the clock reading mixed into each key decorrelates the units.
+engines.mlx.sampling.lazy.unseeded_draw_ctr
+
 # Named: device probes, load-time counters each unit logs itself, test-only state.
 engines.mlx.diag.profile.dispatch_probe_cached
 engines.mlx.kv.cache.KVCache.kv_cap_buf_grows

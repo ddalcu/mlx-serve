@@ -21,7 +21,6 @@ const qsaEntrySatisfiesForward = @import("checkpoint.zig").qsaEntrySatisfiesForw
 const qsaHistoryRows = @import("checkpoint.zig").qsaHistoryRows;
 const qsaBatchedGatherEnabled = @import("gather.zig").qsaBatchedGatherEnabled;
 const qsaBatchedGatherOn = @import("gather.zig").qsaBatchedGatherOn;
-const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
 const QSA_RING_ROWS = @import("history.zig").QSA_RING_ROWS;
 const capBufAppend = @import("history.zig").capBufAppend;
 const seedCapBuf = @import("history.zig").seedCapBuf;
@@ -337,7 +336,7 @@ pub fn qsaSlotEntry(sc: *ForwardCtx, layer: u32) *SSMCacheEntry {
 /// Whether a decode row (S=1, B=1, dense KV, no MTP head placement) hands sorted
 /// block picks straight to `qsa_decode` at every sparse kv (`kv > budget + ratio - 1`)
 /// instead of waiting for `qsaGatherMinKv` and building a dense bool mask.
-/// On NAX, batched decode rows share this path whenever batched gather is live so
+/// Batched decode rows share this path whenever batched gather is live so
 /// 4K-8K groups avoid a padded `[N, 1, 1, kv_max]` mask and full-KV stacked copy.
 pub fn qsaDecodeRowUsesBlocks(
     solo: bool,
@@ -347,11 +346,11 @@ pub fn qsaDecodeRowUsesBlocks(
     has_head_place: bool,
     is_quant: bool,
 ) bool {
-    const batched_dec_row = !solo and naxAvailable() and has_qwen4 and qsaBatchedGatherOn(1);
+    const batched_dec_row = !solo and has_qwen4 and qsaBatchedGatherOn(1);
     return (solo or batched_dec_row) and batch == 1 and seq_len == 1 and !has_head_place and !is_quant;
 }
 
-test "qsaDecodeRowUsesBlocks: dense batched S=1 follows NAX + batched gather kill switches" {
+test "qsaDecodeRowUsesBlocks: dense batched S=1 follows the batched gather kill switches" {
     const transformer = @import("../../../engines/mlx/transformer.zig");
     const prev_b = transformer.qsa_batched_gather_override;
     const prev_d = transformer.qsa_decode_gather_override;
@@ -364,8 +363,8 @@ test "qsaDecodeRowUsesBlocks: dense batched S=1 follows NAX + batched gather kil
 
     // Solo dense S=1 always uses block picks regardless of NAX.
     try std.testing.expect(qsaDecodeRowUsesBlocks(true, true, 1, 1, false, false));
-    // Batched dense S=1 on qwen4 follows naxAvailable().
-    try std.testing.expectEqual(naxAvailable(), qsaDecodeRowUsesBlocks(false, true, 1, 1, false, false));
+    // Batched dense S=1 on qwen4 follows the batched-gather switch on every arch.
+    try std.testing.expect(qsaDecodeRowUsesBlocks(false, true, 1, 1, false, false));
     // Quantized KV, S > 1, placed MTP head, or non-qwen4 decline.
     try std.testing.expect(!qsaDecodeRowUsesBlocks(false, true, 1, 1, false, true));
     try std.testing.expect(!qsaDecodeRowUsesBlocks(false, true, 1, 2, false, false));

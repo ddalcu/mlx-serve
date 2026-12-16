@@ -26,6 +26,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const strip = b.option(bool, "strip", "Omit debug info and Zig symbols from the mlx-serve executable");
 
     const version = b.option([]const u8, "version", "Version string") orelse config.readAppVersion(b) orelse "0.0.0-dev";
+    if (!windows and builtin.os.tag == .linux) @import("kit.zig").add(b, version, optimize, &.{});
     const mlx_c_version = b.option([]const u8, "mlx-c-version", "Pinned mlx-c version") orelse config.readMlxcPin(b) orelse "unknown";
 
     const build_options = b.addOptions();
@@ -108,7 +109,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     // Warm-run trade-off: `linker_allow_shlib_undefined` skips transitive CUDA/BLAS shared-lib
     // resolution in libmlx.so at link time; CI verifies direct DT_NEEDED/RUNPATH via `readelf -d`
     // on every run and runs `ldd` on cold builds.
-    if (!windows) exe.linker_allow_shlib_undefined = true;
+    if (!windows) {
+        exe.linker_allow_shlib_undefined = true;
+        exportPluginSymbols(b, exe);
+    }
     const units_step = b.step("units", "Compile every unit (-Dunits: host, engine, plugin groups) without linking");
     if (units) {
         addUnits(b, mods[0], target, optimize, strip, plugin_names, units_step);
@@ -138,6 +142,14 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     // Rerun every time when filtered, as on macOS (env-gated tests).
     if (test_filter != null) run_unit_tests.has_side_effects = true;
     test_step.dependOn(&run_unit_tests.step);
+}
+
+/// Expose plugin imports without interposing the executable's C++ runtime on other libraries.
+pub fn exportPluginSymbols(b: *std.Build, exe: *std.Build.Step.Compile) void {
+    exe.rdynamic = true;
+    exe.use_llvm = true; // The default x86_64 Debug backend cannot link with LLD.
+    exe.use_lld = true;
+    exe.setLinkerScript(b.addWriteFiles().add("plugins.ld", "VERSION { { global: mlx_serve_shared_*; mlx_serve_kernels_resolve; local: *; }; }"));
 }
 
 /// `-Dunits`: the host, the MLX engine, the module archs and the plugin groups become objects of their own, compiled in

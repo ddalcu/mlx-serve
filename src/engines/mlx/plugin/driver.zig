@@ -23,6 +23,7 @@ const Resident = @import("../../../sdk/weights/resident.zig").Resident;
 const mtp_nax_profile = @import("../spec/mtp_nax_profile.zig");
 const firstRowExactMiss = @import("../../../sdk/quant/ternary.zig").firstRowExactMiss;
 const FsPackDir = @import("../../../host/registry/pack_dir.zig").FsPackDir;
+const configuredKvQuantFor = @import("../../../host/http/server.zig").configuredKvQuantFor;
 const moduleShell = @import("../modules/shell.zig").moduleShell;
 const dsv41VisionKey = @import("../../../sdk/weights/load.zig").dsv41VisionKey;
 const KVCache = @import("../kv/cache.zig").KVCache;
@@ -172,8 +173,8 @@ pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
     }
     const ctx = @import("../admission/context.zig").manualServed(config);
     if (ctx > 0) w.print("{s}\"ctx_size\":{d}", .{ if (w.end > 1) "," else "", ctx }) catch unreachable;
-    if (config.caps().owns_decode_state and config.caps().streamed_weights) {
-        const kv = @import("../../../host/http/server.zig").configuredKvQuantFor(config);
+    const kv = configuredKvQuantFor(config);
+    if (kv.scheme != .off or (config.caps().owns_decode_state and config.caps().streamed_weights)) {
         w.print("{s}\"kv_quant\":\"{s}\"", .{ if (w.end > 1) "," else "", kv.wireName() }) catch unreachable;
     }
     w.writeByte('}') catch unreachable;

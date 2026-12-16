@@ -76,9 +76,14 @@ pub fn drainPipelineForBatch(self: *Generator, allocator: std.mem.Allocator) !?u
 /// Resolve the deferred pending token: eval the lazy array and extract the u32 value.
 /// This is called at the START of each iteration, giving the GPU maximum time
 /// to compute since the async_eval at the END of the previous iteration.
+/// Single owner of the per-slot draw counter for both lazy sampling and collective greedy verify.
+pub fn noteSampleDraw(self: *Generator) void {
+    self.sampling.draw +%= 1;
+}
+
 /// The ONE lazy sampler for a slot's own draws: advances the seed draw index.
 pub fn sampleLazy(self: *Generator, logits: mlx.mlx_array) mlx.mlx_array {
-    defer self.sampling.draw +%= 1;
+    defer self.noteSampleDraw();
     var pen: mlx.mlx_array = .{ .ctx = null };
     defer if (pen.ctx != null) {
         _ = mlx.mlx_array_free(pen);

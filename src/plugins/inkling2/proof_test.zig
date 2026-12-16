@@ -5940,3 +5940,44 @@ test "inkling2 kernels: compact-bias single-row slotsReadNax matches dense bias 
     const ours = try kernels.slotsReadNax(&g, q_scaled, &.{k}, &.{v}, bias_r, sinks_f32, 0, p_long.gate);
     try testing.expect((try parity.maxAbsDiffF32(ours, ref, s)) <= 2e-2);
 }
+
+// Bar: multi-pass sequence() drops overwritten depth-attention stacks and loop banks across plain, LoopCD .hidden, and LoopCD .logits forwards while keeping logits finite and byte-identical.
+test "inkling2 depth stack: multi-pass forward bounds parent graph handles across plain and LoopCD modes" {
+    const a = testing.allocator;
+    const Case = struct { settings: []const u8, max_handles: usize };
+    const cases = [_]Case{
+        .{ .settings = "", .max_handles = 30 },
+        .{ .settings = "{\"loopcd\":{\"mode\":\"hidden\",\"omega\":0.5,\"ref_pass\":1}}", .max_handles = 30 },
+        .{ .settings = "{\"loopcd\":{\"mode\":\"logits\",\"omega\":0.5,\"ref_pass\":1}}", .max_handles = 59 },
+    };
+    var ids_i32: [prompt.len]i32 = undefined;
+    for (prompt, &ids_i32) |tok, *dst| dst.* = @intCast(tok);
+    for (cases) |tc| {
+        var s = try Setup.initWith(a, false, tc.settings);
+        defer s.deinit(a);
+        const m: *plugin.Loaded = @ptrCast(@alignCast(s.pack.model));
+        var cache = try test_cache.TestCache.init(a, s.pack.parsed.shell.num_hidden_layers);
+        defer cache.deinit();
+        var handles = [_]abi.Handle{cache.handle()};
+        const positions = [_]u32{0};
+        var g = ops.Graph.init(a, m.base.s);
+        defer g.deinit();
+        const ids = try g.fromSlice(i32, &ids_i32, &.{ 1, @intCast(prompt.len) });
+        const r: run.Run = .{
+            .mode = .prefill,
+            .rows = @intCast(prompt.len),
+            .positions = &positions,
+            .caches = &handles,
+            .cache_ops = &test_cache.ops,
+            .logits = .all_rows,
+            .eval_every = 4,
+        };
+        const out = try plugin.Model.forward(&m.base.weights, &m.base.shared, &g, ids, r);
+        const live_handles = g.owned.n + g.owned.heap.items.len;
+        const got = try conformance.consumeF32(a, .{ .ctx = g.escape(out.logits).ctx });
+        defer a.free(got);
+        for (got) |v| try testing.expect(std.math.isFinite(v));
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(s.whole), std.mem.sliceAsBytes(got));
+        try testing.expect(live_handles <= tc.max_handles);
+    }
+}

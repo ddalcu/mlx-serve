@@ -208,9 +208,12 @@ struct TerminalSessionList: Equatable, Decodable {
         sessions.last { $0.label == label && $0.isActive }?.id
     }
 
-    /// True when closing would kill something — a preparing or live session.
+    /// Pause/End only matters for the last active sandbox session: it alone
+    /// decides whether the shared VM keeps its memory. Host sessions have no
+    /// VM, and other sandbox tabs close silently while one still holds it.
     func closeNeedsConfirmation(_ id: UUID) -> Bool {
-        session(id)?.isActive ?? false
+        guard let s = session(id), s.kind == .sandbox, s.isActive else { return false }
+        return !sessions.contains { $0.id != id && $0.kind == .sandbox && $0.isActive }
     }
 
     /// Honest per-session exit notice; nil unless the session actually exited.

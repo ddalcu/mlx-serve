@@ -274,7 +274,7 @@ pub fn qsaBatchedGatherAttn(
         if (b.ctx == null or (i < masks.len and masks[i].ctx != null)) break false;
     } else true;
     if (n >= 2 and seq_len == 1 and all_blocks and !standin_sdpa) {
-        const chunk_max: usize = if (views[0].has_quant_triple) 4 else if (device.naxAvailable()) sparse_attn.QSA_ATTN_DSLOTS_MAX else 1;
+        const chunk_max: usize = if (views[0].has_quant_triple) 4 else sparse_attn.QSA_ATTN_DSLOTS_MAX;
         if (chunk_max > 1) {
             if (n <= chunk_max) {
                 if (try qsaSparseAttnFloor(s, q_rope, views, blocks, ratio, attn_scale, fused_min_s)) |out| {
@@ -1286,13 +1286,9 @@ test "qsa batched gather S=1 dense bf16: slot-batched kernel matches solo dsplit
 
         if (n <= sparse_attn.QSA_ATTN_DSLOTS_MAX) {
             const direct = try qsaSparseAttnFloor(s, qn, views[0..n], blks[0..n], ratio, scale, 1);
-            if (device.naxAvailable()) {
-                const got_direct = direct orelse return error.DenseSlotsDeclined;
-                defer _ = mlx.mlx_array_free(got_direct);
-                try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(got_direct, want, s));
-            } else {
-                try std.testing.expect(direct == null);
-            }
+            const got_direct = direct orelse return error.DenseSlotsDeclined;
+            defer _ = mlx.mlx_array_free(got_direct);
+            try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(got_direct, want, s));
         } else {
             // Past QSA_ATTN_DSLOTS_MAX, direct qsaSparseAttnFloor declines cleanly.
             try std.testing.expect((try qsaSparseAttnFloor(s, qn, views[0..n], blks[0..n], ratio, scale, 1)) == null);
