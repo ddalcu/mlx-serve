@@ -9,14 +9,18 @@ static_assert(!PAIR || NSG == 2, "a paired threadgroup is one simdgroup a query"
 static_assert(!PAIR || BK % RATIO == 0, "a paired tile holds whole blocks");
 
 const int qL = q_shape[2];
-#ifdef QSA_TWO_SEG
+#ifdef QSA_QUANT
+const int kL = kq_shape[2];
+const int Hk = kq_shape[1];
+#elif defined(QSA_TWO_SEG)
 const int pL = pk_shape[2];
 const int kL = pL + k_shape[2];
+const int Hk = k_shape[1];
 #else
 const int kL = k_shape[2];
+const int Hk = k_shape[1];
 #endif
 const int Hq = q_shape[1];
-const int Hk = k_shape[1];
 const int gqa = Hq / Hk;
 const int KB = blocks_shape[2];
 
@@ -42,12 +46,21 @@ const int tail_start = complete * RATIO;
 int L = sel_len + (p + 1 - tail_start);
 
 const device int* blk = blocks + (long)bb * blocks_strides[0] + (long)s * blocks_strides[1];
+#ifdef QSA_QUANT
+const long kq_base = (long)bb * kq_strides[0] + (long)hk * kq_strides[1];
+const long ksc_base = (long)bb * ksc_strides[0] + (long)hk * ksc_strides[1];
+const long kbi_base = (long)bb * kbi_strides[0] + (long)hk * kbi_strides[1];
+const long vq_base = (long)bb * vq_strides[0] + (long)hk * vq_strides[1];
+const long vsc_base = (long)bb * vsc_strides[0] + (long)hk * vsc_strides[1];
+const long vbi_base = (long)bb * vbi_strides[0] + (long)hk * vbi_strides[1];
+#else
 #ifdef QSA_TWO_SEG
 const device T* PKp = pk + bb * pk_strides[0] + hk * pk_strides[1];
 const device T* PVp = pv + bb * pv_strides[0] + hk * pv_strides[1];
 #endif
 const device T* Kp = k + bb * k_strides[0] + hk * k_strides[1];
 const device T* Vp = v + bb * v_strides[0] + hk * v_strides[1];
+#endif
 
 // K and V tiles both sit key-major ([BK][LDV], one 16-byte store a gathered row); the K read transposes.
 threadgroup T KVs[BK * LDV];
@@ -179,6 +192,34 @@ for (int t0 = 0; t0 < L; t0 += BK) {
   for (int i = tix; i < BK * (BD / 8); i += NT) {
     const int r = i >> 5;
     const int c8 = i & 31;
+#ifdef QSA_QUANT
+    const int cb = c8 * 8;
+    T ev[8];
+    if (r < rows_k && key_seen(t0 + r)) {
+      const int pos = key_pos(t0 + r);
+      const long wrow = kq_base + (long)pos * kq_strides[2];
+      const int g = cb / GS;
+      const float sj = float(ksc[ksc_base + (long)pos * ksc_strides[2] + (long)g]);
+      const float bj = float(kbi[kbi_base + (long)pos * kbi_strides[2] + (long)g]);
+      if (BITS == 8) {
+        const uint w0 = uint(kq[wrow + (long)(cb >> 2)]);
+        const uint w1 = uint(kq[wrow + (long)(cb >> 2) + 1]);
+        for (int u = 0; u < 4; ++u) {
+          ev[u] = T(float((w0 >> (u * 8)) & 0xFFu) * sj + bj);
+          ev[4 + u] = T(float((w1 >> (u * 8)) & 0xFFu) * sj + bj);
+        }
+      } else if (BITS == 4) {
+        const uint w0 = uint(kq[wrow + (long)(cb >> 3)]);
+        for (int u = 0; u < 8; ++u) ev[u] = T(float((w0 >> (u * 4)) & 0xFu) * sj + bj);
+      } else {
+        const uint w0 = uint(kq[wrow + (long)(cb >> 4)]) >> ((cb & 15) * 2);
+        for (int u = 0; u < 8; ++u) ev[u] = T(float((w0 >> (u * 2)) & 0x3u) * sj + bj);
+      }
+    } else {
+      for (int j = 0; j < 8; ++j) ev[j] = T(0.0f);
+    }
+    for (int j = 0; j < 8; ++j) Ks[r * LDV + cb + j] = ev[j];
+#else
     uint4 w = uint4(0);
     if (r < rows_k && key_seen(t0 + r)) {
       const int pos = key_pos(t0 + r);
@@ -191,6 +232,7 @@ for (int t0 = 0; t0 < L; t0 += BK) {
 #endif
     }
     *((threadgroup uint4*)(Ks + r * LDV) + c8) = w;
+#endif
   }
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 
@@ -216,6 +258,34 @@ for (int t0 = 0; t0 < L; t0 += BK) {
   for (int i = tix; i < BK * (BD / 8); i += NT) {
     const int r = i >> 5;
     const int c8 = i & 31;
+#ifdef QSA_QUANT
+    const int cb = c8 * 8;
+    T ev[8];
+    if (r < rows_k && key_seen(t0 + r)) {
+      const int pos = key_pos(t0 + r);
+      const long wrow = vq_base + (long)pos * vq_strides[2];
+      const int g = cb / GS;
+      const float sj = float(vsc[vsc_base + (long)pos * vsc_strides[2] + (long)g]);
+      const float bj = float(vbi[vbi_base + (long)pos * vbi_strides[2] + (long)g]);
+      if (BITS == 8) {
+        const uint w0 = uint(vq[wrow + (long)(cb >> 2)]);
+        const uint w1 = uint(vq[wrow + (long)(cb >> 2) + 1]);
+        for (int u = 0; u < 4; ++u) {
+          ev[u] = T(float((w0 >> (u * 8)) & 0xFFu) * sj + bj);
+          ev[4 + u] = T(float((w1 >> (u * 8)) & 0xFFu) * sj + bj);
+        }
+      } else if (BITS == 4) {
+        const uint w0 = uint(vq[wrow + (long)(cb >> 3)]);
+        for (int u = 0; u < 8; ++u) ev[u] = T(float((w0 >> (u * 4)) & 0xFu) * sj + bj);
+      } else {
+        const uint w0 = uint(vq[wrow + (long)(cb >> 4)]) >> ((cb & 15) * 2);
+        for (int u = 0; u < 8; ++u) ev[u] = T(float((w0 >> (u * 2)) & 0x3u) * sj + bj);
+      }
+    } else {
+      for (int j = 0; j < 8; ++j) ev[j] = T(0.0f);
+    }
+    for (int j = 0; j < 8; ++j) Vs[r * LDV + cb + j] = ev[j];
+#else
     uint4 w = uint4(0);
     if (r < rows_k && key_seen(t0 + r)) {
       const int pos = key_pos(t0 + r);
@@ -228,6 +298,7 @@ for (int t0 = 0; t0 < L; t0 += BK) {
 #endif
     }
     *((threadgroup uint4*)(Vs + r * LDV) + c8) = w;
+#endif
   }
 
   float new_max = max_score;

@@ -14,6 +14,7 @@ const kc = @import("../../sdk/testing/kernel_contract/root.zig");
 const host = @import("../../sdk/testing/kernel_contract/host.zig");
 const gather = @import("qsa/gather.zig");
 const device = @import("../../mlx/device.zig");
+const DenseKVView = @import("../../sdk/blocks/attention/kv_view.zig").DenseKVView;
 
 const spec = kc.spec;
 const metal = kc.metal;
@@ -22,7 +23,18 @@ const Shape = spec.Shape;
 const BD = 256;
 const HK = 2;
 const RATIO = 4;
+const GS = 64;
 const SCALE: f32 = 1.0 / 16.0;
+
+const Kv = enum { dense, q8, q4 };
+
+fn bitsOf(kv: Kv) u32 {
+    return switch (kv) {
+        .dense => 16,
+        .q8 => 8,
+        .q4 => 4,
+    };
+}
 const LOG2E: f64 = 1.44269504088896340736;
 const SENTINEL: f64 = std.math.maxInt(i32);
 /// A score's chain: the 256 products' f32 sums in any order, then the f32 scale (two roundings and the constant's).
@@ -149,6 +161,53 @@ const launches_2seg = [_]metal.Launch{
     },
 };
 
+const launches_quant = [_]metal.Launch{
+    .{
+        .name = "msv_attn_qsa256_q",
+        .inputs = &.{ "q", "kq", "ksc", "kbi", "vq", "vsc", "vbi", "scl", "blocks" },
+        .outputs = &.{"out"},
+        .source = gather.ATTN_QSA256_KERNEL_SOURCE,
+        .header = gather.ATTN_QSA256_QUANT_HEADER,
+        .contiguous = false,
+        .tg_bytes = gather.qsaGatherTileBytes(@as(c_int, BK)),
+        .m1 = 832,
+        .m2 = 832,
+    },
+    .{
+        .name = "msv_attn_qsa256_q",
+        .inputs = &.{ "q", "kq", "ksc", "kbi", "vq", "vsc", "vbi", "scl", "blocks" },
+        .outputs = &.{"out"},
+        .source = gather.ATTN_QSA256_KERNEL_SOURCE,
+        .header = gather.ATTN_QSA256_QUANT_HEADER,
+        .contiguous = false,
+        .tg_bytes = gather.qsa_pair_tg_bytes,
+        .m1 = 512,
+        .m2 = 512,
+    },
+    .{
+        .name = "msv_qsa_nax_precise_q",
+        .inputs = &.{ "q", "kq", "ksc", "kbi", "vq", "vsc", "vbi", "scl", "blocks" },
+        .outputs = &.{"out"},
+        .source = gather.QSA_NAX_SOURCE,
+        .header = gather.QSA_NAX_QUANT_HEADER,
+        .contiguous = false,
+        .tg_bytes = 2 * 8 * 32 * 4,
+        .offline = false,
+        .min_gen = 17,
+    },
+    .{
+        .name = "msv_qsa_nax_precise_q",
+        .inputs = &.{ "q", "kq", "ksc", "kbi", "vq", "vsc", "vbi", "scl", "blocks" },
+        .outputs = &.{"out"},
+        .source = gather.QSA_NAX_SOURCE,
+        .header = gather.QSA_NAX_QUANT_HEADER,
+        .contiguous = false,
+        .tg_bytes = gather.qsa_nax_pair_tg_bytes,
+        .offline = false,
+        .min_gen = 17,
+    },
+};
+
 /// Which kernel serves: the stock kernel one token a threadgroup, the stock kernel two tokens a threadgroup (GQA 8),
 /// or the NAX kernel (which pairs at GQA 8 by itself).
 const Arm = enum { stock, pair, nax, range, range_bad };
@@ -158,6 +217,7 @@ const Gather = struct {
     launch: *const metal.Launch,
     arm: Arm,
     hq: usize,
+    kv: Kv = .dense,
     two_seg: bool = false,
     arena: std.heap.ArenaAllocator,
     shape: Shape = undefined,
@@ -171,9 +231,9 @@ const Gather = struct {
     rows: []usize = &.{},
     t: []f64 = &.{},
     dt: []f64 = &.{},
-    args: [7]mlx.mlx_array = undefined,
+    args: [9]mlx.mlx_array = undefined,
     n_args: usize = 5,
-    views: [4]mlx.mlx_array = @splat(.{ .ctx = null }),
+    views: [6]mlx.mlx_array = @splat(.{ .ctx = null }),
     msg: [256]u8 = undefined,
 
     fn init(a: std.mem.Allocator, arm: Arm, hq: usize) Gather {
@@ -184,6 +244,16 @@ const Gather = struct {
             else => &launches[if (nax_pair) 3 else if (arm == .nax) 2 else @intFromBool(arm == .pair)],
         };
         return .{ .rig = metal.Rig.init(a), .launch = l, .arm = arm, .hq = hq, .arena = .init(a) };
+    }
+
+    fn initQuant(a: std.mem.Allocator, arm: Arm, hq: usize, kv: Kv) Gather {
+        const nax_pair = arm == .nax and gather.qsaNaxPaired(@intCast(hq / HK));
+        const l: *const metal.Launch = switch (arm) {
+            .range => &range_combine_launch,
+            .range_bad => &range_combine_bad_launch,
+            else => &launches_quant[if (nax_pair) 3 else if (arm == .nax) 2 else @intFromBool(arm == .pair)],
+        };
+        return .{ .rig = metal.Rig.init(a), .launch = l, .arm = arm, .hq = hq, .kv = kv, .arena = .init(a) };
     }
 
     fn isRange(self: *const Gather) bool {
@@ -284,6 +354,10 @@ const Gather = struct {
         g.int("RATIO", RATIO);
         if (self.nax()) g.int("GQA", @as(c_int, @intCast(self.gqa())));
         g.int("PAIR", @intFromBool(self.paired()));
+        if (self.kv != .dense) {
+            g.int("BITS", bitsOf(self.kv));
+            g.int("GS", GS);
+        }
         return g;
     }
 
@@ -330,9 +404,36 @@ const Gather = struct {
         self.q = try a.alloc(f64, self.hq * shape.rows * BD);
         self.k = try a.alloc(f64, HK * self.cap() * BD);
         self.v = try a.alloc(f64, HK * self.cap() * BD);
-        for ([_][]f64{ self.q, self.k, self.v }) |x| for (x) |*e| {
-            e.* = host.rt(.bfloat16, rng.floatNorm(f64));
-        };
+        var k_codes: []u8 = &.{};
+        var k_scales: []f64 = &.{};
+        var k_biases: []f64 = &.{};
+        var v_codes: []u8 = &.{};
+        var v_scales: []f64 = &.{};
+        var v_biases: []f64 = &.{};
+        for (self.q) |*e| e.* = host.rt(.bfloat16, rng.floatNorm(f64));
+        if (self.kv == .dense) {
+            for ([_][]f64{ self.k, self.v }) |x| for (x) |*e| {
+                e.* = host.rt(.bfloat16, rng.floatNorm(f64));
+            };
+        } else {
+            const top: f64 = @floatFromInt((@as(u32, 1) << @intCast(bitsOf(self.kv))) - 1);
+            const n = HK * self.cap() * BD;
+            k_codes = try a.alloc(u8, n);
+            k_scales = try a.alloc(f64, n / GS);
+            k_biases = try a.alloc(f64, n / GS);
+            v_codes = try a.alloc(u8, n);
+            v_scales = try a.alloc(f64, n / GS);
+            v_biases = try a.alloc(f64, n / GS);
+            for ([_][]u8{ k_codes, v_codes }) |cs| for (cs) |*c| {
+                c.* = @intCast(rng.uintAtMost(u32, @intFromFloat(top)));
+            };
+            for ([_][2][]f64{ .{ k_scales, k_biases }, .{ v_scales, v_biases } }) |pair| {
+                for (pair[0], pair[1]) |*sc, *bi| {
+                    sc.* = host.rt(.bfloat16, (4 / top) * (0.5 + rng.float(f64)));
+                    bi.* = host.rt(.bfloat16, -2 + rng.float(f64));
+                }
+            }
+        }
         self.blocks = try a.alloc(f64, shape.rows * shape.k);
         @memset(self.blocks, SENTINEL);
         const pool = try a.alloc(usize, shape.n / RATIO + 1);
@@ -349,22 +450,62 @@ const Gather = struct {
         if (fill == .stress) {
             @memset(self.q, 0);
             const half = @min(2048, self.cap()) / 2;
-            for (0..HK) |g| for (0..BD) |d| {
-                const col = self.v[g * self.cap() * BD + d ..];
-                for (0..self.cap()) |r| col[r * BD] = 3;
-                for (0..half) |i| {
-                    // Sixteen of these overflow fp16 together; they and an offset of 32 are on bf16's grid.
-                    const big: f64 = @floatFromInt(32 * (128 + rng.uintLessThan(u32, 128)));
-                    col[i * BD] = big;
-                    col[(half + i) * BD] = -big + @as(f64, if (i % 5 == 0) 32 else 0);
+            if (self.kv == .dense) {
+                for (0..HK) |g| for (0..BD) |d| {
+                    const col = self.v[g * self.cap() * BD + d ..];
+                    for (0..self.cap()) |r| col[r * BD] = 3;
+                    for (0..half) |i| {
+                        // Sixteen of these overflow fp16 together; they and an offset of 32 are on bf16's grid.
+                        const big: f64 = @floatFromInt(32 * (128 + rng.uintLessThan(u32, 128)));
+                        col[i * BD] = big;
+                        col[(half + i) * BD] = -big + @as(f64, if (i % 5 == 0) 32 else 0);
+                    }
+                };
+            } else {
+                const bits = bitsOf(self.kv);
+                const step: f64 = if (bits == 4) 512 else 64;
+                const base: f64 = 8192;
+                for (0..HK) |g| {
+                    const row0 = g * self.cap();
+                    for (0..self.cap()) |r| {
+                        const big = r < half;
+                        const neg = r >= half and r < 2 * half;
+                        const off: f64 = if (neg and (r - half) % 5 == 0) 64 else 0;
+                        for (0..BD / GS) |grp| {
+                            const gi = (row0 + r) * (BD / GS) + grp;
+                            v_scales[gi] = if (big) step else if (neg) -step else 0;
+                            v_biases[gi] = if (big) base else if (neg) -base + off else 3;
+                        }
+                        for (0..BD) |d| {
+                            const idx = (row0 + r) * BD + d;
+                            v_codes[idx] = if (neg) v_codes[(row0 + r - half) * BD + d] else @intCast(rng.uintLessThan(u32, if (bits == 4) 16 else 128));
+                        }
+                    }
                 }
-            };
+            }
         }
         if (fill == .nonfinite) {
             const own = self.visibleRows(0);
             self.q[3] = std.math.nan(f64);
-            self.k[(1 * self.cap() + own[0]) * BD + 7] = std.math.inf(f64);
-            self.v[(0 * self.cap() + own[own.len - 1]) * BD + 11] = -std.math.inf(f64);
+            const kat = (1 * self.cap() + own[0]) * BD + 7;
+            const vat = (0 * self.cap() + own[own.len - 1]) * BD + 11;
+            if (self.kv == .dense) {
+                self.k[kat] = std.math.inf(f64);
+                self.v[vat] = -std.math.inf(f64);
+            } else {
+                k_scales[kat / GS] = std.math.nan(f64);
+                v_biases[vat / GS] = -std.math.inf(f64);
+            }
+        }
+        if (self.kv != .dense) {
+            for (self.k, k_codes, 0..) |*x, qv, i| {
+                const f: f32 = @floatCast(@as(f64, @floatFromInt(qv)) * k_scales[i / GS] + k_biases[i / GS]);
+                x.* = host.rt(.bfloat16, f);
+            }
+            for (self.v, v_codes, 0..) |*x, qv, i| {
+                const f: f32 = @floatCast(@as(f64, @floatFromInt(qv)) * v_scales[i / GS] + v_biases[i / GS]);
+                x.* = host.rt(.bfloat16, f);
+            }
         }
         const total = self.off[shape.rows];
         self.t = try a.alloc(f64, self.hq * total);
@@ -384,7 +525,29 @@ const Gather = struct {
         const q_in = try self.rig.input(.bfloat16, &.{ 1, @intCast(self.hq), @intCast(shape.rows), BD }, self.q);
         const scl_in = try self.rig.input(.float32, &.{1}, &.{SCALE});
         const blk_in = try self.rig.input(.int32, &.{ 1, @intCast(shape.rows), @intCast(shape.k) }, self.blocks);
-        if (self.two_seg) {
+        if (self.kv != .dense) {
+            const bits = bitsOf(self.kv);
+            const wpr: c_int = @intCast(BD * bits / 32);
+            const capc: c_int = @intCast(self.cap());
+            const kvn: c_int = @intCast(shape.n);
+            const kw = try host.packAffine(a, k_codes, HK * self.cap(), BD, bits);
+            const vw = try host.packAffine(a, v_codes, HK * self.cap(), BD, bits);
+            const full = [6]mlx.mlx_array{
+                try self.rig.input(.uint32, &.{ 1, HK, capc, wpr }, kw),
+                try self.rig.input(.bfloat16, &.{ 1, HK, capc, BD / GS }, k_scales),
+                try self.rig.input(.bfloat16, &.{ 1, HK, capc, BD / GS }, k_biases),
+                try self.rig.input(.uint32, &.{ 1, HK, capc, wpr }, vw),
+                try self.rig.input(.bfloat16, &.{ 1, HK, capc, BD / GS }, v_scales),
+                try self.rig.input(.bfloat16, &.{ 1, HK, capc, BD / GS }, v_biases),
+            };
+            const widths = [6]c_int{ wpr, BD / GS, BD / GS, wpr, BD / GS, BD / GS };
+            for (full, widths, self.views[0..6]) |f, w, *view| {
+                view.* = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_slice(view, f, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, HK, kvn, w }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, st));
+            }
+            self.args = .{ q_in, self.views[0], self.views[1], self.views[2], self.views[3], self.views[4], self.views[5], scl_in, blk_in };
+            self.n_args = 9;
+        } else if (self.two_seg) {
             const tl: usize = @max(@as(usize, 17), @min(shape.n / 4, @as(usize, 67)));
             const pl = shape.n - tl;
             const pcap = pl + SPARE;
@@ -405,7 +568,7 @@ const Gather = struct {
                 self.views[2 + ki] = mlx.mlx_array_new();
                 try mlx.check(mlx.mlx_slice(&self.views[2 + ki], tf, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, HK, @intCast(tl), BD }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, st));
             }
-            self.args = .{ q_in, self.views[0], self.views[1], self.views[2], self.views[3], scl_in, blk_in };
+            self.args[0..7].* = .{ q_in, self.views[0], self.views[1], self.views[2], self.views[3], scl_in, blk_in };
             self.n_args = 7;
         } else {
             const full = [2]mlx.mlx_array{
@@ -435,9 +598,14 @@ const Gather = struct {
             sg.dtype("PT", .bfloat16);
             sg.int("PV_TERMS", 2);
             sg.int("NSPLIT", 4);
+            if (self.kv != .dense) {
+                sg.int("BITS", bitsOf(self.kv));
+                sg.int("GS", GS);
+            }
             var srig = metal.Rig.init(self.rig.a);
             defer srig.deinit();
-            try srig.launch(if (self.two_seg) &range_launch_2seg else &range_launch, sg, self.args[0..self.n_args]);
+            const r_launch: *const metal.Launch = if (self.kv != .dense) &range_launch_quant else if (self.two_seg) &range_launch_2seg else &range_launch;
+            try srig.launch(r_launch, sg, self.args[0..self.n_args]);
             const comb_ins = [_]mlx.mlx_array{ srig.output(0), srig.output(1) };
             try self.rig.launch(self.launch, self.geometry(self.shape).?, &comb_ins);
             return;
@@ -592,7 +760,23 @@ const Gather = struct {
         }
         gather.qsa_nax_override = self.nax();
         gather.qsa_pair_override = self.arm == .pair;
-        const out = if (self.two_seg)
+        const out = if (self.kv != .dense) blk: {
+            const view: DenseKVView = .{
+                .k = .{ .ctx = null },
+                .v = .{ .ctx = null },
+                .owned = false,
+                .k_triple_q = self.args[1],
+                .k_triple_scales = self.args[2],
+                .k_triple_biases = self.args[3],
+                .v_triple_q = self.args[4],
+                .v_triple_scales = self.args[5],
+                .v_triple_biases = self.args[6],
+                .has_quant_triple = true,
+                .bits = @intCast(bitsOf(self.kv)),
+                .group_size = GS,
+            };
+            break :blk (try gather.gatherQsa256Quant(self.rig.stream(), self.args[0], &view, SCALE, self.args[8], RATIO)) orelse return error.Declined;
+        } else if (self.two_seg)
             (try gather.gatherQsa256TwoSeg(self.rig.stream(), self.args[0], self.args[1], self.args[2], self.args[3], self.args[4], SCALE, self.args[6], RATIO)) orelse return error.Declined
         else
             (try gather.gatherQsa256(self.rig.stream(), self.args[0], self.args[1], self.args[2], SCALE, self.args[4], RATIO)) orelse return error.Declined;
@@ -647,6 +831,14 @@ const range_launch_2seg: metal.Launch = blk: {
     break :blk launch;
 };
 
+const range_launch_quant: metal.Launch = blk: {
+    var launch = range_launch;
+    launch.name = "msv_qsa_nax_range_q";
+    launch.inputs = &.{ "q", "kq", "ksc", "kbi", "vq", "vsc", "vbi", "scl", "blocks" };
+    launch.header = gather.QSA_NAX_RANGE_QUANT_HEADER;
+    break :blk launch;
+};
+
 const range_combine_launch: metal.Launch = .{
     .name = "msv_qsa_nax_range_combine",
     .inputs = &.{ "pacc", "pml" },
@@ -686,6 +878,22 @@ fn registerRange(set: *kc.Set) !void {
         k.two_seg = two_seg;
         try set.add(Gather, k, .{
             .name = if (two_seg) "qsa_nax_range_2seg bf16, 16 heads (shared-prefix QSA prefill, NAX)" else "qsa_nax_range bf16, 16 heads (SLC range-sliced QSA prefill, NAX)",
+            .accum = .f32,
+            .depth = depth,
+            .ops = 3,
+            .out = .bf16,
+            .served = range_served,
+            .known = inf_nan,
+            .nax = true,
+        }, null);
+    }
+    inline for (.{ Kv.q8, Kv.q4 }) |kv| {
+        try set.add(Gather, .initQuant(set.a, .range, 16, kv), .{
+            .name = "qsa_nax_range_q " ++ switch (kv) {
+                .q8 => "8-bit (g64)",
+                .q4 => "4-bit (g64)",
+                .dense => unreachable,
+            } ++ ", 16 heads (SLC range-sliced QSA prefill, NAX)",
             .accum = .f32,
             .depth = depth,
             .ops = 3,
@@ -750,6 +958,30 @@ pub fn register(set: *kc.Set) !void {
             .nax = is_nax,
         }, null);
     }
+    inline for (.{ Kv.q8, Kv.q4 }) |kv| {
+        inline for ([_]struct { hq: usize, arm: Arm }{
+            .{ .hq = 16, .arm = .stock },
+            .{ .hq = 16, .arm = .pair },
+            .{ .hq = 16, .arm = .nax },
+        }) |c| {
+            const is_nax = c.arm == .nax;
+            try set.add(Gather, .initQuant(set.a, c.arm, c.hq, kv), .{
+                .name = std.fmt.comptimePrint("{s}_q {d}-bit (g64), {d} heads (quantized QSA prefill{s})", .{ if (is_nax) "qsa_nax_precise" else "attn_qsa256", comptime bitsOf(kv), c.hq, switch (c.arm) {
+                    .stock => "",
+                    .pair => ", paired",
+                    .nax => ", NAX",
+                    .range, .range_bad => unreachable,
+                } }),
+                .accum = .f32,
+                .depth = depth,
+                .ops = 2,
+                .out = .bf16,
+                .served = if (c.arm == .stock) served else pair_served,
+                .known = if (is_nax) inf_nan else null,
+                .nax = is_nax,
+            }, null);
+        }
+    }
 }
 
 // ── tests ──
@@ -763,7 +995,7 @@ test "kernel contract qwen4_exp: qsa_nax_range passes device gates, catches cont
     try registerRange(&set);
     var tally = kc.gates.Tally{};
     try kc.gates.runAll(a, set.kernels.items, 0x51C_0004, &tally);
-    try std.testing.expectEqual(@as(usize, 2), tally.passed);
+    try std.testing.expectEqual(@as(usize, 4), tally.passed);
     try std.testing.expectEqual(@as(usize, 1), tally.caught);
     try std.testing.expectEqual(@as(usize, 0), tally.problems());
 
@@ -779,6 +1011,21 @@ test "kernel contract qwen4_exp: qsa_nax_range passes device gates, catches cont
             defer a.free(ours);
             const qs = mlx.getShape(k.args[0]);
             const theirs_arr = try gather.qsaNaxRangeSplit(k.rig.stream(), k.args[0..k.n_args], qs, HK, 8, 4);
+            defer _ = mlx.mlx_array_free(theirs_arr);
+            const theirs = try k.rig.bytesOf(&.{theirs_arr});
+            try std.testing.expectEqualSlices(u8, theirs, ours);
+        }
+    }
+    inline for (.{ Kv.q8, Kv.q4 }) |kv| {
+        var k = Gather.initQuant(a, .range, 16, kv);
+        defer k.deinit();
+        for (range_served) |shape| {
+            try std.testing.expect(try k.prepare(shape, .random, 19 + bitsOf(kv)));
+            try k.run();
+            const ours = try a.dupe(u8, k.rig.outputBytes());
+            defer a.free(ours);
+            const qs = mlx.getShape(k.args[0]);
+            const theirs_arr = try gather.qsaNaxRangeSplitQuant(k.rig.stream(), k.args[0..k.n_args], qs, HK, 8, 4, @intCast(bitsOf(kv)), GS);
             defer _ = mlx.mlx_array_free(theirs_arr);
             const theirs = try k.rig.bytesOf(&.{theirs_arr});
             try std.testing.expectEqualSlices(u8, theirs, ours);
@@ -815,4 +1062,21 @@ test "kernel contract qwen4_exp: the declared gathered-attention launches are th
             try std.testing.expectEqualSlices(u8, try k.wrapper(), ours);
         }
     };
+    inline for (.{ Kv.q8, Kv.q4 }) |kv| {
+        inline for ([_]struct { hq: usize, arm: Arm }{
+            .{ .hq = 16, .arm = .stock },
+            .{ .hq = 16, .arm = .pair },
+            .{ .hq = 16, .arm = .nax },
+        }) |c| if (c.arm != .nax or (gather.qsaNaxEnabled() and device.naxAvailable())) {
+            var k = Gather.initQuant(a, c.arm, c.hq, kv);
+            defer k.deinit();
+            for (if (c.arm == .stock) served else pair_served) |shape| {
+                try std.testing.expect(try k.prepare(shape, .random, 24 + bitsOf(kv)));
+                try k.run();
+                const ours = try a.dupe(u8, k.rig.outputBytes());
+                defer a.free(ours);
+                try std.testing.expectEqualSlices(u8, try k.wrapper(), ours);
+            }
+        };
+    }
 }

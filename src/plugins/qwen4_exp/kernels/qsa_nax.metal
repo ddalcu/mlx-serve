@@ -36,7 +36,9 @@
     const short fm = (qid & 4) | ((lane >> 1) & 3);
     const short fn = ((qid & 2) | (lane & 1)) * 4;
 
-#ifdef QSA_TWO_SEG
+#ifdef QSA_QUANT
+    const int qL = q_shape[2], kL = kq_shape[2];
+#elif defined(QSA_TWO_SEG)
     const int pL = pk_shape[2];
     const int qL = q_shape[2], kL = pL + k_shape[2];
 #else
@@ -67,8 +69,44 @@
     // feeds both fragments. Q and K share the permutation (only the Q K^T
     // summation order changes); O undoes V's at the store.
     const int64_t sqh = q_strides[1], sql = q_strides[2];
-    const int64_t skl = k_strides[2], svl = v_strides[2];
     const short fcol = 2 * fn;
+#ifdef QSA_QUANT
+    const int64_t kq_base = bb * kq_strides[0] + kvh * kq_strides[1];
+    const int64_t ksc_base = bb * ksc_strides[0] + kvh * ksc_strides[1];
+    const int64_t kbi_base = bb * kbi_strides[0] + kvh * kbi_strides[1];
+    const int64_t vq_base = bb * vq_strides[0] + kvh * vq_strides[1];
+    const int64_t vsc_base = bb * vsc_strides[0] + kvh * vsc_strides[1];
+    const int64_t vbi_base = bb * vbi_strides[0] + kvh * vbi_strides[1];
+    const int64_t kq_s2 = kq_strides[2], ksc_s2 = ksc_strides[2], kbi_s2 = kbi_strides[2];
+    const int64_t vq_s2 = vq_strides[2], vsc_s2 = vsc_strides[2], vbi_s2 = vbi_strides[2];
+    auto load_q8 = [](const device uint* qp, const device bfloat* sp, const device bfloat* bp,
+                      int64_t qrow, int64_t srow, int64_t brow, int dim) -> vec<bfloat, 8> {
+      const int g = dim / GS;
+      const float sc = float(sp[srow + g]);
+      const float bi = float(bp[brow + g]);
+      vec<bfloat, 8> res;
+      if (BITS == 8) {
+        const uint w0 = qp[qrow + (dim >> 2)];
+        const uint w1 = qp[qrow + (dim >> 2) + 1];
+        UNROLL for (short u = 0; u < 4; ++u) {
+          res[u] = bfloat(float((w0 >> (u * 8)) & 0xFFu) * sc + bi);
+          res[4 + u] = bfloat(float((w1 >> (u * 8)) & 0xFFu) * sc + bi);
+        }
+      } else if (BITS == 4) {
+        const uint w0 = qp[qrow + (dim >> 3)];
+        UNROLL for (short u = 0; u < 8; ++u) {
+          res[u] = bfloat(float((w0 >> (u * 4)) & 0xFu) * sc + bi);
+        }
+      } else {
+        const uint w0 = qp[qrow + (dim >> 4)] >> ((dim & 15) * 2);
+        UNROLL for (short u = 0; u < 8; ++u) {
+          res[u] = bfloat(float((w0 >> (u * 2)) & 0x3u) * sc + bi);
+        }
+      }
+      return res;
+    };
+#else
+    const int64_t skl = k_strides[2], svl = v_strides[2];
 #ifdef QSA_TWO_SEG
     const int64_t pskl = pk_strides[2], psvl = pv_strides[2];
     const device bfloat* pkb = (const device bfloat*)pk + bb * pk_strides[0] + kvh * pk_strides[1] + dh * 128 + fcol;
@@ -76,6 +114,7 @@
 #endif
     const device bfloat* kb = (const device bfloat*)k + bb * k_strides[0] + kvh * k_strides[1] + dh * 128 + fcol;
     const device bfloat* vb = (const device bfloat*)v + bb * v_strides[0] + kvh * v_strides[1] + dh * 128 + fcol;
+#endif
     const device bfloat* qp0 = (const device bfloat*)q + bb * q_strides[0] + h0 * sqh + t0 * sql + dh * 128 + fcol;
     const device bfloat* qp1 = (const device bfloat*)q + bb * q_strides[0] + h1 * sqh + t1 * sql + dh * 128 + fcol;
     const device int* blk = blocks + bb * blocks_strides[0] + t0 * blocks_strides[1];
@@ -284,15 +323,21 @@
       // The tail block can extend up to three rows past kL: those keys are
       // masked, but P = 0 must never meet unwritten V (0 * NaN = NaN), so
       // they re-read the last valid row instead.
+#ifdef QSA_QUANT
+      int kpos[4];
+#else
       const device bfloat* kp[4];
       const device bfloat* vp[4];
+#endif
       const uint tok = uint(fm & 3);
       uint vlen[4];
       UNROLL for (short r = 0; r < 4; ++r) {
         const uint e = nrow_b[r];
         const int pos = min(int(PAIR ? e & 0xFFFFFFu : e) * 4 + (fm & 3), kL - 1);
         if (PAIR) vlen[r] = e >> 24;
-#ifdef QSA_TWO_SEG
+#ifdef QSA_QUANT
+        kpos[r] = pos;
+#elif defined(QSA_TWO_SEG)
         if (pos < pL) {
           kp[r] = pkb + int64_t(pos) * pskl;
           vp[r] = pvb + int64_t(pos) * psvl;
@@ -327,10 +372,18 @@
       UNROLL for (short jj = 0; jj < TDH / 2; ++jj) {
         const vec<bfloat, 8> qa = *(const device vec<bfloat, 8>*)(qp0 + 32 * jj);
         const vec<bfloat, 8> qb = r1_ok ? *(const device vec<bfloat, 8>*)(qp1 + 32 * jj) : vec<bfloat, 8>(0);
+#ifdef QSA_QUANT
+        const int kdim = dh * 128 + 32 * jj + fcol;
+        const vec<bfloat, 8> a0 = load_q8(kq, ksc, kbi, kq_base + int64_t(kpos[0]) * kq_s2, ksc_base + int64_t(kpos[0]) * ksc_s2, kbi_base + int64_t(kpos[0]) * kbi_s2, kdim);
+        const vec<bfloat, 8> a1 = load_q8(kq, ksc, kbi, kq_base + int64_t(kpos[1]) * kq_s2, ksc_base + int64_t(kpos[1]) * ksc_s2, kbi_base + int64_t(kpos[1]) * kbi_s2, kdim);
+        const vec<bfloat, 8> a2 = load_q8(kq, ksc, kbi, kq_base + int64_t(kpos[2]) * kq_s2, ksc_base + int64_t(kpos[2]) * ksc_s2, kbi_base + int64_t(kpos[2]) * kbi_s2, kdim);
+        const vec<bfloat, 8> a3 = load_q8(kq, ksc, kbi, kq_base + int64_t(kpos[3]) * kq_s2, ksc_base + int64_t(kpos[3]) * ksc_s2, kbi_base + int64_t(kpos[3]) * kbi_s2, kdim);
+#else
         const vec<bfloat, 8> a0 = *(const device vec<bfloat, 8>*)(kp[0] + 32 * jj);
         const vec<bfloat, 8> a1 = *(const device vec<bfloat, 8>*)(kp[1] + 32 * jj);
         const vec<bfloat, 8> a2 = *(const device vec<bfloat, 8>*)(kp[2] + 32 * jj);
         const vec<bfloat, 8> a3 = *(const device vec<bfloat, 8>*)(kp[3] + 32 * jj);
+#endif
         UNROLL for (short j = 0; j < 4; ++j) {
           qa_ct[j] = qa[j];
           qa_ct[4 + j] = qb[j];
@@ -433,8 +486,14 @@
         const bool shared_a = tok < min(na & 7u, na >> 3);
         const bool shared_b = tok < min(nb & 7u, nb >> 3);
         UNROLL for (short id = 0; id < TDH; id += 2) {
+#ifdef QSA_QUANT
+          const int vdim = dh * 128 + 16 * id + fcol;
+          const vec<bfloat, 8> ra = load_q8(vq, vsc, vbi, vq_base + int64_t(kpos[2 * f]) * vq_s2, vsc_base + int64_t(kpos[2 * f]) * vsc_s2, vbi_base + int64_t(kpos[2 * f]) * vbi_s2, vdim);
+          const vec<bfloat, 8> rb = load_q8(vq, vsc, vbi, vq_base + int64_t(kpos[2 * f + 1]) * vq_s2, vsc_base + int64_t(kpos[2 * f + 1]) * vsc_s2, vbi_base + int64_t(kpos[2 * f + 1]) * vbi_s2, vdim);
+#else
           const vec<bfloat, 8> ra = *(const device vec<bfloat, 8>*)(vp[2 * f] + 16 * id);
           const vec<bfloat, 8> rb = *(const device vec<bfloat, 8>*)(vp[2 * f + 1] + 16 * id);
+#endif
           thread auto& of = id == 0 ? of0 : id == 2 ? of1 : id == 4 ? of2 : of3;
           const bool mask_v = PAIR && simd_any((!shared_a && nonfinite_v(ra)) || (!shared_b && nonfinite_v(rb)));
           if (!mask_v) set_v(ra, rb);

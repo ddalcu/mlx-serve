@@ -83,6 +83,18 @@ const nax_split_2seg_launch: metal.Launch = .{
     .min_gen = 17,
 };
 
+const nax_split_quant_launch: metal.Launch = .{
+    .name = "msv_qsa_nax_split_q",
+    .inputs = &.{ "q", "kq", "ksc", "kbi", "vq", "vsc", "vbi", "scl", "blocks" },
+    .outputs = &.{ "pacc", "pml" },
+    .source = gather.QSA_NAX_SOURCE,
+    .header = sparse.QSA_NAX_SPLIT_QUANT_HEADER,
+    .contiguous = false,
+    .tg_bytes = sparse.qsa_nax_split_tg_bytes,
+    .offline = false,
+    .min_gen = 17,
+};
+
 const dsplit_2seg_launch: metal.Launch = .{
     .name = "msv_attn_qsa256_dsplit_2seg",
     .inputs = &.{ "q", "scl", "blocks", "kq", "vq", "pk", "pv" },
@@ -183,6 +195,10 @@ const Split = struct {
         return .{ .rig = metal.Rig.init(a), .launch = &nax_split_launch, .kv = .dense, .nax = true, .arena = .init(a) };
     }
 
+    fn initNaxQuant(a: std.mem.Allocator, kv: Kv) Split {
+        return .{ .rig = metal.Rig.init(a), .launch = &nax_split_quant_launch, .kv = kv, .nax = true, .arena = .init(a) };
+    }
+
     fn initDenseTwoSeg(a: std.mem.Allocator, nax: bool) Split {
         return .{ .rig = metal.Rig.init(a), .launch = if (nax) &nax_split_2seg_launch else &dsplit_2seg_launch, .kv = .dense, .nax = nax, .two_seg = true, .arena = .init(a) };
     }
@@ -225,6 +241,10 @@ const Split = struct {
             g.int("GQA", GQA);
             g.int("PAIR", 0);
             g.int("NSPLIT", nsp);
+            if (self.kv != .dense) {
+                g.int("BITS", bitsOf(self.kv));
+                g.int("GS", GS);
+            }
             return g;
         }
         var g = metal.Geometry{ .grid = .{ s * 32, HK * NSG, nsp }, .tg = .{ 32, NSG, 1 } };
@@ -469,7 +489,9 @@ const Split = struct {
 
     pub fn run(self: *Split) !void {
         if (self.nax) {
-            if (self.two_seg) {
+            if (self.kv != .dense) {
+                try self.rig.launch(self.launch, self.geometry(self.shape).?, &.{ self.args[0], self.args[3], self.args[4], self.args[5], self.args[6], self.args[7], self.args[8], self.args[1], self.args[2] });
+            } else if (self.two_seg) {
                 try self.rig.launch(self.launch, self.geometry(self.shape).?, &.{ self.args[0], self.args[5], self.args[6], self.args[3], self.args[4], self.args[1], self.args[2] });
             } else {
                 try self.rig.launch(self.launch, self.geometry(self.shape).?, &.{ self.args[0], self.args[3], self.args[4], self.args[1], self.args[2] });
@@ -1057,6 +1079,21 @@ pub fn register(set: *kc.Set) !void {
         .known = nan_split,
         .nax = true,
     }, null);
+    inline for (.{ Kv.q8, Kv.q4 }) |kv| {
+        try set.add(Split, .initNaxQuant(set.a, kv), .{
+            .name = "qsa_nax_split_q " ++ switch (kv) {
+                .q8 => "8-bit cache (g64)",
+                .q4 => "4-bit cache (g64)",
+                .dense => unreachable,
+            } ++ " (verify widths, NAX split-K)",
+            .accum = .f32,
+            .depth = noDepth,
+            .out = .f32,
+            .served = nax_split_served,
+            .known = nan_split,
+            .nax = true,
+        }, null);
+    }
     try set.add(Split, .initDenseTwoSeg(set.a, true), .{
         .name = "qsa_nax_split_2seg bf16 cache (verify widths, shared-prefix NAX split-K)",
         .accum = .f32,
@@ -1192,6 +1229,19 @@ test "kernel contract qwen4_exp: the qsa_attn launches, chained over strided cac
             const got = (try sparse.qsaSparseAttn(s, p.args[0], &dv, p.args[2], RATIO, SCALE)) orelse return error.Declined;
             defer _ = mlx.mlx_array_free(got);
             try std.testing.expectEqualSlices(u8, try m.bytesOf(&.{got}), ours);
+        }
+        inline for (.{ Kv.q8, Kv.q4 }) |kv| {
+            for ([_]Shape{
+                .{ .rows = 3, .n = 4096, .k = 512 },
+                .{ .rows = 8, .n = 9000, .k = 512 },
+            }) |shape| {
+                var pq = Split.initNaxQuant(a, kv);
+                defer pq.deinit();
+                try std.testing.expect(try pq.prepare(shape, .random, shape.n + shape.rows + bitsOf(kv)));
+                const got = try pq.chained();
+                defer a.free(got[0]);
+                try std.testing.expectEqualSlices(u8, got[1], got[0]);
+            }
         }
     }
     inline for (.{ Kv.q8, Kv.q4 }) |kv| {
