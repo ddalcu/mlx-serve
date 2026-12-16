@@ -134,7 +134,7 @@ fn Format(comptime mx: bool) type {
             /// scratch at each geometry.
             pub fn slotBytes(b: *const Bank, rows: u32) u64 {
                 var n: u64 = 0;
-                var geoms: [2]?*const Layer = .{ null, null };
+                var geoms: [S.max_geoms]?*const Layer = @splat(null);
                 for (b.layers) |*l| {
                     n += @as(u64, rows) * l.logical_bytes;
                     for (&geoms) |*g| {

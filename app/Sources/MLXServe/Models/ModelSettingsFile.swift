@@ -175,9 +175,10 @@ struct ModelOverride: Equatable {
     /// Held as the text the sheet edits, canonicalized by `ConfigOverrides`.
     var configOverrides: String?
     var generationDefaults = GenerationDefaults()
-    /// `glp`: this model's GLP vector `{path, alpha?}`, applied at load; a nil alpha is the file's own.
+    /// `glp`: this model's GLP vector `{path, alpha?, enabled?}`, applied at load; a nil alpha is the file's own.
     var glpPath: String?
     var glpAlpha: Double?
+    var glpEnabled: Bool = true
     var extra: [String: Any] = [:]
 
     init(ctxSize: Int? = nil, kvQuant: KvQuantChoice? = nil, mtp: Bool? = nil,
@@ -242,6 +243,7 @@ struct ModelOverride: Equatable {
         if let g = rest["glp"] as? [String: Any], let path = g["path"] as? String, !path.isEmpty {
             glpPath = path
             glpAlpha = (g["alpha"] as? NSNumber)?.doubleValue
+            glpEnabled = (g["enabled"] as? Bool) ?? true
             rest.removeValue(forKey: "glp")
         }
         extra = rest
@@ -284,7 +286,12 @@ struct ModelOverride: Equatable {
         if !templateKwargs.isEmpty { out["chat_template_kwargs"] = templateKwargs }
         if let c = configOverrides, let o = ConfigOverrides.object(c) { out["config_overrides"] = o }
         if !generationDefaults.rules.isEmpty { out["generation_defaults"] = generationDefaults.json }
-        if let glpPath { out["glp"] = glpAlpha.map { ["path": glpPath, "alpha": $0] } ?? ["path": glpPath] }
+        if let glpPath {
+            var g: [String: Any] = ["path": glpPath]
+            if let glpAlpha { g["alpha"] = glpAlpha }
+            if !glpEnabled { g["enabled"] = false }
+            out["glp"] = g
+        }
         return out
     }
 
@@ -319,7 +326,7 @@ struct ModelOverride: Equatable {
             && a.int8Prefill == b.int8Prefill && a.ane == b.ane && a.engine == b.engine && a.streamExperts == b.streamExperts && (a.loopCd as? NSObject) == (b.loopCd as? NSObject) && a.generationDefaults == b.generationDefaults
             && a.qwen4Mode == b.qwen4Mode && a.configOverrides == b.configOverrides
             && NSDictionary(dictionary: a.templateKwargs).isEqual(to: b.templateKwargs)
-            && a.glpPath == b.glpPath && a.glpAlpha == b.glpAlpha
+            && a.glpPath == b.glpPath && a.glpAlpha == b.glpAlpha && (a.glpPath == nil || a.glpEnabled == b.glpEnabled)
             && NSDictionary(dictionary: a.extra).isEqual(to: b.extra)
     }
 }

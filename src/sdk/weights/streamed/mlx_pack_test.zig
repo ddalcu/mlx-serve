@@ -277,3 +277,73 @@ test "mlx pack: a pack opened on a CPU stream is refused by name (its reads land
     defer _ = mlx.mlx_stream_free(s);
     try std.testing.expectError(error.StreamedNeedsGpuStream, streamed.Streamed.openPack(std.testing.allocator, dir, s, 2));
 }
+
+test "mlx pack: three distinct expert geometries stream bit-exact and bill every geometry's scratch" {
+    if (!streamed.built or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+    var p = fixture.Pack.init(0x5a4);
+    defer p.deinit();
+    // Three layers with three distinct bit/group geometries (mirrors DeepSeek-V4.1 R205-T6).
+    const specs = [3][2]struct { bits: c_int, gs: c_int }{
+        .{ .{ .bits = 3, .gs = 64 }, .{ .bits = 3, .gs = 64 } },
+        .{ .{ .bits = 2, .gs = 64 }, .{ .bits = 3, .gs = 64 } },
+        .{ .{ .bits = 4, .gs = 64 }, .{ .bits = 4, .gs = 64 } },
+    };
+    var nb: [128]u8 = undefined;
+    for (specs, 0..) |sp, layer| for ([_][]const u8{ "w1", "w3", "w2" }, 0..) |w, pi| {
+        const shape: [3]c_int = if (pi == 2) .{ E, H, I } else .{ E, I, H };
+        const q = if (pi == 2) sp[1] else sp[0];
+        try p.affine(try std.fmt.bufPrint(&nb, "language_model.layers.{d}.ffn.experts.{s}", .{ layer, w }), &shape, q.bits, q.gs);
+    };
+    var file_buf: [600]u8 = undefined;
+    const file = try std.fmt.bufPrintSentinel(&file_buf, "{s}/model.safetensors", .{dir}, 0);
+    const meta = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(meta);
+    try mlx.check(mlx.mlx_save_safetensors(file.ptr, p.map, meta));
+
+    var map = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(map);
+    {
+        const cpu = mlx.mlx_default_cpu_stream_new();
+        defer _ = mlx.mlx_stream_free(cpu);
+        var mt = mlx.mlx_map_string_to_string_new();
+        defer _ = mlx.mlx_map_string_to_string_free(mt);
+        try mlx.check(mlx.mlx_load_safetensors(&map, &mt, file.ptr, cpu));
+    }
+
+    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2);
+    defer sw.close();
+    var g = ops.Graph.init(testing.allocator, fixture.stream());
+    defer g.deinit();
+    const r = sw.routedSource();
+    // 5 distinct experts against 2 persistent rows forces transient spills across all three geometries.
+    for ([_][]const u16{ &.{ 0, 5, 3, 1, 4 }, &.{ 2, 0, 4 } }) |ids| for (0..3) |layer| {
+        const f = try r.math.trunk(r.ctx, @intCast(layer), ids, &.{}).get();
+        for (ids, f.kind, f.row) |e, k, row| {
+            const bk = f.banks[k].?;
+            for ([_]streamed.Proj{ bk.gate, bk.up, bk.down }, [_][]const u8{ "w1", "w3", "w2" }) |pr, w| {
+                for ([_]mlx.mlx_array{ pr.w, pr.scales, pr.biases }, parts) |arr, part| {
+                    var want = mlx.mlx_array_new();
+                    try testing.expectEqual(@as(c_int, 0), mlx.mlx_map_string_to_array_get(&want, map, try std.fmt.bufPrintSentinel(&nb, "language_model.layers.{d}.ffn.experts.{s}.{s}", .{ layer, w, part }, 0)));
+                    const one = try g.take(try g.adopt(want), try g.fromSlice(u32, &.{e}, &.{1}), 0);
+                    try ops.expectBitEqual(try g.take(arr, try g.fromSlice(u32, &.{row}, &.{1}), 0), one);
+                }
+            }
+        }
+        try r.settle();
+    };
+
+    const bill = try streamed.Streamed.packBytes(testing.allocator, dir, .{ .rows = 2 });
+    var recs: u64 = 0;
+    for (0..3) |layer| for ([_][]const u8{ "w1", "w3", "w2" }) |w| for (parts) |part| {
+        var v = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v);
+        try testing.expectEqual(@as(c_int, 0), mlx.mlx_map_string_to_array_get(&v, map, try std.fmt.bufPrintSentinel(&nb, "language_model.layers.{d}.ffn.experts.{s}.{s}", .{ layer, w, part }, 0)));
+        recs += mlx.mlx_array_size(v) * mlx.mlx_array_itemsize(v) / E;
+    };
+    try testing.expectEqual(E * recs, bill.experts);
+    try testing.expectEqual((2 + 48) * recs, bill.slots);
+}
