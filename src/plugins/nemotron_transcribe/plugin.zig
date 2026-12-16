@@ -71,6 +71,8 @@ fn headRelease(mp: *anyopaque, slot: u32) callconv(.c) void {
     trunk_head.release(trunkOf(mp), slot);
 }
 fn headForward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
+    // A one-row history append also arrives as decode.
+    if (f.logits == .none and !f.want_hidden) return withAudioIds(trunk_head.forward, mp, f, out);
     return trunk_head.forward(trunkOf(mp), f, out);
 }
 fn headTruncate(mp: *anyopaque, slot: u32, len: u64) callconv(.c) void {
@@ -142,12 +144,14 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 }
 
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
+    if (f.mode == .decode) return nh.table.forward(trunkOf(mp), f, out);
+    return withAudioIds(nh.table.forward, mp, f, out);
+}
+
+// Both the trunk and the draft history gather embeddings. The tokenizer's audio id lies one past
+// the table, so gather the in-table splice id even when only the draft K/V will be kept.
+fn withAudioIds(comptime run: @TypeOf(nh.table.forward), mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
-    // The prompt's rows are `<|audio|>`, id `vocab_size`: one past the embedding table. The splice overwrites those
-    // rows, so the gather reads a stand-in token (`splice_id`) there instead. The engine hands its ids as a device
-    // array (`Forward.ids`, `tokens` empty); a direct caller hands host tokens. Device ids cannot be searched without
-    // a sync, so that arm rewrites every prompt chunk (a few tiny ops) where the host arm skips an audio-free one.
-    if (f.mode == .decode) return nh.table.forward(m.trunk, f, out);
     var swapped_forward = f.*;
     if (f.ids.ctx != null) {
         var g = ops.Graph.init(gpa, m.tower.s);
@@ -156,15 +160,15 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
         const hit = g.equal(ids, g.scalarLike(ids, @floatFromInt(m.audio_id)) catch return oom()) catch return oom();
         const swapped = g.where(hit, g.scalarLike(ids, @floatFromInt(m.splice_id)) catch return oom(), ids) catch return oom();
         swapped_forward.ids = .{ .ctx = swapped.ctx };
-        return nh.table.forward(m.trunk, &swapped_forward, out);
+        return run(m.trunk, &swapped_forward, out);
     }
     const ids = f.tokens.slice();
-    if (std.mem.indexOfScalar(u32, ids, m.audio_id) == null) return nh.table.forward(m.trunk, f, out);
+    if (std.mem.indexOfScalar(u32, ids, m.audio_id) == null) return run(m.trunk, f, out);
     const swapped = gpa.alloc(u32, ids.len) catch return oom();
     defer gpa.free(swapped);
     for (swapped, ids) |*s, id| s.* = if (id == m.audio_id) m.splice_id else id;
     swapped_forward.tokens = .of(swapped);
-    return nh.table.forward(m.trunk, &swapped_forward, out);
+    return run(m.trunk, &swapped_forward, out);
 }
 
 fn oom() Verdict {
