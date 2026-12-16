@@ -1902,6 +1902,16 @@ struct MusicModelPreset: Identifiable, Hashable {
     /// list in the instruction). Music 3 names both fields a 400. Gates the
     /// mode control AND every field it brings.
     var supportsSourceAudio: Bool { family == .acestep }
+    /// Tasks offered in the Music pane's mode picker.
+    var availableTasks: [MusicTask] {
+        switch family {
+        case .acestep: return MusicTask.allCases
+        case .acemusic: return [.text2music, .cover]
+        default: return [.text2music]
+        }
+    }
+    /// ACE-Music-V1-Flash: optional ABC score planning (`use_abc`) and symbolic ABC cover (`task: "cover"` + `abc`).
+    var supportsAceMusicScore: Bool { family == .acemusic }
 
     /// ACE-Step v1.5 XL Turbo, 8-bit — 4B-class DiT, 8-step distilled.
     /// Published converted repo (DiT+encoders, Oobleck VAE, Qwen3-Embedding
@@ -2972,6 +2982,8 @@ struct MusicGenRequest {
     /// `supportsScore`.
     var plan: MusicPlan = .full
     var score: String = ""
+    /// ACE-Music: plan an ABC score before music tokens (`use_abc: true`) on Text to music.
+    var useAbc: Bool = false
     /// Max-quality opt-out of the server's fast recipe ("fast": false — every
     /// forward dense, ~2.8x slower at 768p, "just a smidge better").
     var bestQuality: Bool = false

@@ -111,12 +111,22 @@ def dit(out: Path, model: Path):
     dump(out, "dit_latents.f32", latents.astype(mx.float32), np.float32)
 
 
+def abc_cover(out: Path, ref: Path):
+    from acemusic.lm import contract
+    from acemusic.options import score_metas
+
+    score = "X:1\nT:\nM:4/4\nL:1/16\nQ:1/4=120\nK:Bb\nV: Vocal\n\"Bb\"B2c2c2c2c4E2F2-|\n"
+    user = contract.prepare_user_prompt(CAPTION, LYRICS)
+    write_text(out, "lm_chat_abc.txt", contract.build_chat_prompt(user + "\n\n# Reference\nnone\nuse_abc: true"))
+    write_text(out, "abc_metas.txt", str(score_metas(score)))
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ref", type=Path, required=True)
     ap.add_argument("--model", type=Path, required=True)
     ap.add_argument("--out", type=Path, default=Path("/tmp/acemusic_fixtures"))
-    ap.add_argument("--only", choices=["dec", "lm", "dit"], default=None)
+    ap.add_argument("--only", choices=["dec", "lm", "dit", "abc"], default=None)
     args = ap.parse_args()
     sys.path.insert(0, str(args.ref))
     args.out.mkdir(parents=True, exist_ok=True)
@@ -127,6 +137,8 @@ def main():
         lm(args.out, args.model, args.ref)
     if args.only in (None, "dit"):
         dit(args.out, args.model)
+    if args.only in (None, "abc"):
+        abc_cover(args.out, args.ref)
 
 
 if __name__ == "__main__":

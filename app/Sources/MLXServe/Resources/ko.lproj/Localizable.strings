@@ -2544,3 +2544,10 @@
 "Couldn't unload %@." = "%@ 모델을 언로드할 수 없습니다.";
 "Couldn't unload %@: %@" = "%@ 모델을 언로드할 수 없습니다: %@";
 "Skipped unloading %@ because they are currently serving requests. Wait for them to finish and retry." = "%@ 모델이 현재 요청을 처리 중이어서 언로드를 건너뛰었습니다. 완료될 때까지 기다린 뒤 다시 시도하세요.";
+"Renders a new arrangement from an ABC score: melody and harmony follow the score while the prompt and lyrics decide the style." = "ABC 악보를 바탕으로 새 편곡을 만듭니다. 멜로디와 화성은 악보를 따르고, 스타일과 가사는 프롬프트가 결정합니다.";
+"ABC score" = "ABC 악보";
+"Paste ABC notation (needs a K: header and at least one bar), or click Use last score." = "ABC 기보를 붙여넣거나(K: 헤더와 최소 1마디 필요) 마지막 악보 사용을 클릭하세요.";
+"Tempo, key and time signature default from the score headers unless overridden in Advanced options." = "고급 옵션에서 덮어쓰지 않으면 템포, 조성, 박자는 악보 헤더 값을 기본으로 사용합니다.";
+"Plan ABC score before rendering" = "렌더링 전에 ABC 악보 계획";
+"Writes an intermediate ABC score and saves it beside the WAV so you can edit and re-render in Cover mode." = "중간 ABC 악보를 작성해 WAV 옆에 저장하므로 커버 모드에서 수정해 다시 렌더링할 수 있습니다.";
+"Cover needs an ABC score." = "커버 모드에는 ABC 악보가 필요합니다.";

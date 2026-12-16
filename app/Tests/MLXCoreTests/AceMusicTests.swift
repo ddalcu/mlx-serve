@@ -20,6 +20,8 @@ final class AceMusicTests: XCTestCase {
         XCTAssertFalse(am.endsOwnSong)
         XCTAssertFalse(am.supportsReferenceAudio)
         XCTAssertFalse(am.supportsSourceAudio)
+        XCTAssertEqual(am.availableTasks, [.text2music, .cover])
+        XCTAssertTrue(am.supportsAceMusicScore)
         XCTAssertFalse(am.supportsScore)
         XCTAssertFalse(am.supportsSampling)
         XCTAssertEqual(am.durationRange, 5...600)
@@ -87,5 +89,35 @@ final class AceMusicTests: XCTestCase {
         let gem = AceMusicDrafter.gem(repo: am.repo)
         XCTAssertEqual(gem.subfolder, "drafter")
         XCTAssertEqual(gem.repo, am.repo)
+    }
+
+    func testCoverRequestSendsSymbolicAbcAndDropsAudioFields() {
+        let abc = "X:1\nM:4/4\nK:C\nC4D4E4F4|"
+        var req = MusicGenRequest(model: am, prompt: "warm acoustic jazz", seed: 9)
+        req.task = .cover
+        req.score = "  \(abc)\n"
+        let body = MusicGenService.requestBody(req, modelName: "acemusic", refAudioB64: "AAAA", srcAudioB64: "BBBB")
+        XCTAssertEqual(body["task"] as? String, "cover")
+        XCTAssertEqual(body["abc"] as? String, abc)
+        for key in ["src_audio", "ref_audio", "cover_strength", "cover_noise_strength", "track_classes", "use_abc"] {
+            XCTAssertNil(body[key], "\(key) must not travel on ACE-Music symbolic cover")
+        }
+        let settings = MusicGenService.settingsText(req, resolvedSeed: 9, modelName: "acemusic")
+        XCTAssertTrue(settings.contains("task: cover"))
+        XCTAssertTrue(settings.contains("score_source: edited"))
+    }
+
+    func testTextToMusicUseAbcOptInOmitsLeftoverCoverScore() {
+        var req = MusicGenRequest(model: am, prompt: "lofi piano", seed: 11)
+        req.task = .text2music
+        req.useAbc = true
+        req.score = "X:1\nM:4/4\nK:C\nC4D4E4F4|"
+        let body = MusicGenService.requestBody(req, modelName: "acemusic")
+        XCTAssertEqual(body["use_abc"] as? Bool, true)
+        XCTAssertNil(body["task"])
+        XCTAssertNil(body["abc"])
+        let settings = MusicGenService.settingsText(req, resolvedSeed: 11, modelName: "acemusic")
+        XCTAssertTrue(settings.contains("use_abc: true"))
+        XCTAssertFalse(settings.contains("task: cover"))
     }
 }
