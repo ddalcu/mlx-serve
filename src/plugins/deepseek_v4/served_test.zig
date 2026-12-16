@@ -1132,7 +1132,10 @@ fn expectDspark(comptime P: type, machine: std.Io, files: []const sdk.fixture.Fi
     defer gen.deinit(a);
     try testing.expect(gen.dspark_enabled);
     // The tapes' rounds were recorded under the logistic calibration prior.
-    if (gen.dspark_pol) |*pol| pol.calib.head = false;
+    if (gen.dspark_pol) |*pol| {
+        pol.calib.head = false;
+        pol.calib_tail.head = false;
+    }
     // Each round as `[tokens..., accepted drafts, next token, position]`.
     var rec: [16]u32 = undefined;
     for (0..16) |_| {
