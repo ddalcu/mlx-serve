@@ -256,6 +256,10 @@ pub fn handleConnection(
     allocator: std.mem.Allocator,
     stream: *Conn,
 ) !void {
+    return routeRequest(allocator, stream, handleTranscriptions);
+}
+
+fn routeRequest(allocator: std.mem.Allocator, stream: *Conn, comptime transcribe: anytype) !void {
     // Plan 05: resolve which model this request targets. The registry was
     // set up in `serve()`; per-POST routing happens after we read the body
     // and parse out the optional `"model"` field. For Phase C we use the
@@ -579,13 +583,7 @@ pub fn handleConnection(
         try handleLanProxy(allocator, stream, http_server.g_lan.?, method, raw_path, request_body, body_model, requested_model_id);
         return;
     }
-    // Counted from here to the response's end: a burst's requests decide their spec mode before any reaches the
-    // engine, so the engine's own count misses them (`request_options.requestHasCompany`).
     const text_gen = isTextGenRoute(method, path);
-    if (text_gen) _ = request_options.text_gen_live.fetchAdd(1, .monotonic);
-    defer if (text_gen) {
-        _ = request_options.text_gen_live.fetchSub(1, .monotonic);
-    };
     // A `+glp` id names its base model, steered; every submit surface reads the flag off the conn.
     stream.glp = false;
     if (request_model.glpBase(requested_model_id, path)) |base| {
@@ -677,34 +675,25 @@ pub fn handleConnection(
         }
     }
     const status_read = isStatusRoute(method, path);
-    const queue = if (!status_read and http_server.model_queues.count() != 0) blk: {
+    const websocket = std.mem.eql(u8, method, "GET") and isRoute(path, "/v1/responses") and ws_mod.isUpgrade(request[0..header_end_pos]);
+    const limited = !status_read and !websocket and http_server.model_queues.count() != 0;
+    if (limited and (requested_model_id.len == 0 or std.mem.eql(u8, requested_model_id, "mlx-serve"))) {
         // A headless server can promote a different default while we wait. Load the id we admitted.
-        if (requested_model_id.len == 0 or std.mem.eql(u8, requested_model_id, "mlx-serve")) {
-            registry.mutex.lockUncancelable(stream.io);
-            requested_model_id = registry.default_id;
-            registry.mutex.unlock(stream.io);
-            if (requested_model_id.len == 0)
-                return sendEnsureLoadedError(allocator, stream, scheduler, requested_model_id, error.NoDefaultModel);
-        }
-        break :blk http_server.model_queues.getPtr(requested_model_id);
-    } else null;
-    if (queue) |q| switch (q.acquire(stream)) {
-        .admitted => {},
+        registry.mutex.lockUncancelable(stream.io);
+        requested_model_id = registry.default_id;
+        registry.mutex.unlock(stream.io);
+        if (requested_model_id.len == 0)
+            return sendEnsureLoadedError(allocator, stream, scheduler, requested_model_id, error.NoDefaultModel);
+    }
+    const permit: model_queue.Permit = if (status_read or websocket) .{} else switch (try model_queue.admit(allocator, stream, requested_model_id, text_gen)) {
+        .admitted => |slot| slot,
         .cancelled => return,
-        .full, .timeout => |result| {
-            @import("errors.zig").countRejected();
-            const full = result == .full;
-            const message = try std.fmt.allocPrint(allocator, "Model {s} has a concurrency limit {d}. The request queue {s}.", .{
-                requested_model_id, q.limit, if (full) "is full" else "timed out",
-            });
-            defer allocator.free(message);
-            return @import("errors.zig").sendErrorResponseWithReason(allocator, stream, "429 Too Many Requests", "rate_limit_error", message, 429, if (full) "queue_full" else "queue_timeout");
+        .refused => |e| {
+            defer allocator.free(e.message);
+            return sendAdmissionError(allocator, stream, path, e.code, e.reason, e.message);
         },
     };
-    defer if (queue) |q| {
-        stream.flush() catch {};
-        q.release(stream.io);
-    };
+    defer permit.finish(stream);
     const lm = scheduler.ensureLoaded(requested_model_id) catch |err| {
         // Headless gen-only boot (media models resident, no default chat
         // model): /props keeps answering with the live memory counters —
@@ -718,6 +707,9 @@ pub fn handleConnection(
     };
     // A status read must not look like use — see `isStatusRoute`.
     defer if (status_read) scheduler.releaseStatus(lm) else scheduler.release(lm);
+    // Even a literal id of "mlx-serve" is resolved as the current default by ensureLoaded.
+    if (limited and !std.mem.eql(u8, requested_model_id, lm.id))
+        return sendAdmissionError(allocator, stream, path, 503, "default_model_changed", "The default model changed. Retry the request.");
 
     // ── Phase C: handlers take `lm` directly and extract their own
     //    locals. handleConnection only needs one decision for every
@@ -731,7 +723,7 @@ pub fn handleConnection(
     // Detect Upgrade: websocket BEFORE the regular route dispatch so the
     // GET method (used for the upgrade handshake) doesn't fall through to
     // the 404 branch.
-    if (std.mem.eql(u8, method, "GET") and isRoute(path, "/v1/responses") and ws_mod.isUpgrade(request[0..header_end_pos])) {
+    if (websocket) {
         if (text_gen_reject) |reason| {
             try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
             return;
@@ -827,7 +819,7 @@ pub fn handleConnection(
         }
         const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
         const ct = findHeaderValue(request[0..header_end], "content-type") orelse "";
-        try handleTranscriptions(allocator, stream, request[header_end + 4 .. total_read], ct, lm);
+        try transcribe(allocator, stream, request[header_end + 4 .. total_read], ct, lm);
     } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/audio/speech")) {
         const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
         const body = request[header_end + 4 .. total_read];
@@ -985,6 +977,17 @@ fn glpServed(registry: *ModelRegistry, io: std.Io, id: []const u8) bool {
     registry.mutex.lockUncancelable(io);
     defer registry.mutex.unlock(io);
     return request_model.glpOffered(io, &request_model.g_model_aliases, registry.peekLocked(id) orelse return false);
+}
+
+fn sendAdmissionError(allocator: std.mem.Allocator, stream: *Conn, path: []const u8, code: u32, reason: []const u8, message: []const u8) !void {
+    stream.retry_after = true;
+    const busy = code == 429;
+    const status = if (busy) "429 Too Many Requests" else "503 Service Unavailable";
+    if (isRoute(path, "/v1/messages"))
+        return anthropic_api.sendAnthropicErrorWithReason(allocator, stream, if (busy) "rate_limit_error" else "api_error", message, code, reason);
+    if (std.mem.startsWith(u8, path, "/api/"))
+        return sendOllamaError(allocator, stream, status, message);
+    return @import("errors.zig").sendErrorResponseWithReason(allocator, stream, status, if (busy) "rate_limit_error" else "server_error", message, code, reason);
 }
 
 /// `--strict-model-ids`: the 404 in the calling API's own error shape, so its SDK raises its not-found error.
@@ -1443,11 +1446,176 @@ test "--strict-model-ids answers 404 in each API's error shape and fallback obey
         try std.testing.expect(std.mem.indexOf(u8, out, "\"type\":\"rate_limit_error\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, out, "queue_full") != null);
     }
+    const shapes = [_][2][]const u8{
+        .{ "/v1/messages", "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"" },
+        .{ "/api/chat", "{\"error\":\"Model m" },
+    };
+    for (shapes) |shape| {
+        const out = try ask.reply(shape[0], &resp);
+        try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 429 "));
+        try std.testing.expect(std.mem.indexOf(u8, out, "\r\nRetry-After: 1\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, shape[1]) != null);
+    }
     queues.getPtr("m").?.capacity = 1;
     const expired = try ask.reply("/v1/embeddings", &resp);
     try std.testing.expect(std.mem.startsWith(u8, expired, "HTTP/1.1 429 "));
     try std.testing.expect(std.mem.indexOf(u8, expired, "\r\nRetry-After: 1\r\n") != null);
     try std.testing.expect(std.mem.indexOf(u8, expired, "queue_timeout") != null);
+}
+
+const QueueClient = struct {
+    conn: Conn = undefined,
+    peer: std.posix.fd_t = undefined,
+
+    fn open(self: *@This(), request: []const u8) !void {
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        self.conn.init(.{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } }, std.testing.io);
+        self.peer = sv[1];
+        try self.send(request);
+    }
+
+    fn send(self: *@This(), data: []const u8) !void {
+        try std.testing.expect(std.c.send(self.peer, data.ptr, data.len, 0) == data.len);
+    }
+
+    fn run(self: *@This()) void {
+        defer self.conn.stream.close(std.testing.io);
+        handleConnection(std.testing.allocator, &self.conn) catch {};
+    }
+
+    fn expectReply(self: *@This(), needles: []const []const u8) !void {
+        var buf: [1024]u8 = undefined;
+        var used: usize = 0;
+        for (needles) |needle| {
+            while (std.mem.indexOf(u8, buf[0..used], needle) == null) {
+                if (!try http_server.socketReadable(self.peer, 2000)) return error.MissingReply;
+                const n = std.c.recv(self.peer, buf[used..].ptr, buf.len - used, 0);
+                if (n <= 0) return error.MissingReply;
+                used += @intCast(n);
+            }
+        }
+    }
+};
+
+fn checkQueueRoute(comptime check: anytype) !void {
+    const a = std.testing.allocator;
+    var reg = try ModelRegistry.init(a, std.testing.io, null, 1, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("m", "/nonexistent/m", 1);
+    try reg.setDefault("m");
+    var engine: @import("../engines/served.zig").Served = undefined;
+    entry.engine = &engine;
+    entry.state = .ready;
+    defer entry.engine = null;
+    var sch: @import("../gpu_thread/scheduler.zig").Scheduler = undefined;
+    sch.registry = reg;
+    const prev = .{ http_server.global_registry, http_server.launch().global_scheduler };
+    http_server.global_registry = reg;
+    http_server.launch().global_scheduler = &sch;
+    defer {
+        http_server.global_registry = prev[0];
+        http_server.launch().global_scheduler = prev[1];
+    }
+    defer http_server.model_queues.clearAndFree(a);
+    try model_queue.configure(a, "m=1:1:5");
+    try check(http_server.model_queues.getPtr("m").?);
+}
+
+test "model queue: waiting chat is not company and receives 503 on shutdown" {
+    try checkQueueRoute(struct {
+        fn check(q: *model_queue.Queue) !void {
+            var c: QueueClient = .{};
+            try c.open("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
+            defer _ = std.c.close(c.peer);
+            try std.testing.expectEqual(.admitted, q.acquire(&c.conn));
+            defer q.release(std.testing.io);
+            defer http_server.shutdown_requested.store(false, .release);
+            const t = try std.Thread.spawn(.{}, QueueClient.run, .{&c});
+            defer t.join();
+            try q.waitForDepth(1);
+            const live = request_options.text_gen_live.load(.monotonic);
+            http_server.shutdown_requested.store(true, .release);
+            try std.testing.expectEqual(0, live);
+            try c.expectReply(&.{ "HTTP/1.1 503 ", "Retry-After: 1", "server_shutting_down" });
+        }
+    }.check);
+}
+
+test "model queue: a default named mlx-serve cannot send a queued request to a newly promoted model" {
+    try checkQueueRoute(struct {
+        fn check(_: *model_queue.Queue) !void {
+            const reg = http_server.global_registry.?;
+            _ = try reg.registerStub("mlx-serve", "/other", 1);
+            try reg.setDefault("mlx-serve");
+            try model_queue.configure(std.testing.allocator, "mlx-serve=1:1:5");
+            const q = http_server.model_queues.getPtr("mlx-serve").?;
+            var c: QueueClient = .{};
+            try c.open("GET /tokenize HTTP/1.1\r\n\r\n");
+            defer _ = std.c.close(c.peer);
+            try std.testing.expectEqual(.admitted, q.acquire(&c.conn));
+            const t = try std.Thread.spawn(.{}, QueueClient.run, .{&c});
+            defer t.join();
+            try q.waitForDepth(1);
+            try reg.setDefault("m");
+            q.release(std.testing.io);
+            try c.expectReply(&.{ "HTTP/1.1 503 ", "default_model_changed" });
+        }
+    }.check);
+}
+
+test "model queue: idle WebSocket is free and a busy turn gets a WebSocket error" {
+    try checkQueueRoute(struct {
+        fn check(q: *model_queue.Queue) !void {
+            defer @import("../api/responses/store.zig").deinitGlobalResponseStore();
+            q.capacity = 0;
+            var c: QueueClient = .{};
+            try c.open("GET /v1/responses?model=m HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: test\r\n\r\n");
+            const t = try std.Thread.spawn(.{}, QueueClient.run, .{&c});
+            defer t.join();
+            defer _ = std.c.close(c.peer);
+            try c.expectReply(&.{"\r\n\r\n"});
+            try std.testing.expectEqual(0, request_options.text_gen_live.load(.monotonic));
+            const msg = "{\"type\":\"response.create\",\"previous_response_id\":\"missing\"}";
+            const frame = &[_]u8{ 0x81, 0x80 | msg.len, 0, 0, 0, 0 } ++ msg;
+            try c.send(frame);
+            try c.expectReply(&.{"\"status\":404"});
+            try c.send("\x89\x80\x00\x00\x00\x00");
+            try c.expectReply(&.{"\x8a\x00"});
+            try std.testing.expectEqual(.admitted, q.acquire(&c.conn));
+            defer q.release(std.testing.io);
+            try c.send(frame);
+            try c.expectReply(&.{"\"status\":429"});
+        }
+    }.check);
+}
+
+test "model queue: transcription owns the slot between pieces through the final write" {
+    try checkQueueRoute(struct {
+        fn transcribe(a: std.mem.Allocator, stream: *Conn, _: []const u8, _: []const u8, lm: *@import("../registry/registry.zig").LoadedModel) !void {
+            const q = http_server.model_queues.getPtr(lm.id).?;
+            var timeline = @import("../api/audio/transcription.zig").Timeline{};
+            defer timeline.deinit(a);
+            try std.testing.expectEqual(1, request_options.text_gen_live.load(.monotonic));
+            try timeline.add(a, "first", null, 0, 1, null, null, 0);
+            try std.testing.expectEqual(.full, q.acquire(stream));
+            try timeline.add(a, "second", null, 1, 1, null, null, 0);
+            try sendResponse(stream, "200 OK", "text/plain", timeline.text.items);
+            try std.testing.expectEqual(.full, q.acquire(stream));
+        }
+
+        fn check(q: *model_queue.Queue) !void {
+            q.capacity = 0;
+            var c: QueueClient = .{};
+            try c.open("POST /v1/audio/transcriptions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
+            defer _ = std.c.close(c.peer);
+            defer c.conn.stream.close(std.testing.io);
+            try routeRequest(std.testing.allocator, &c.conn, transcribe);
+            try c.expectReply(&.{"first second"});
+            try std.testing.expectEqual(.admitted, q.acquire(&c.conn));
+            q.release(std.testing.io);
+        }
+    }.check);
 }
 
 test "POST /v1/unload-model with if_idle refuses busy or loading models with 409 and unloads idle models" {
@@ -1645,4 +1813,37 @@ test {
     _ = @import("../../plugins/qwen3_5/minicpm_media.zig");
     _ = @import("../../plugins/qwen4_exp/bill.zig");
     _ = @import("../media/qwen_mrope.zig");
+}
+
+test "model queue: discovery and rescan warn until the exact id is registered" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [512]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
+    var path_buf: [600]u8 = undefined;
+    try log.openFile(try std.fmt.bufPrint(&path_buf, "{s}/queue.log", .{root}), 0);
+    defer log.closeFile();
+
+    var reg = try ModelRegistry.init(a, std.testing.io, null, 2, 0, null);
+    defer reg.deinit();
+    const prev = http_server.global_registry;
+    http_server.global_registry = reg;
+    defer http_server.global_registry = prev;
+    defer http_server.model_queues.clearAndFree(a);
+    try model_queue.configure(a, "org/Speech=1");
+    try model_queue.configure(a, "org/speech=2");
+    _ = try reg.registerStub("org/Speech", "/m", 1);
+    model_queue.warnUnmatched(reg);
+    var c: QueueClient = .{};
+    try c.open("");
+    defer _ = std.c.close(c.peer);
+    defer c.conn.stream.close(std.testing.io);
+    try handleModelsRescan(a, &c.conn);
+    _ = try reg.registerStub("org/speech", "/other", 1);
+    try handleModelsRescan(a, &c.conn);
+    const logged = try tmp.dir.readFileAlloc(std.testing.io, "queue.log", a, .limited(4096));
+    defer a.free(logged);
+    try std.testing.expectEqual(2, std.mem.count(u8, logged, "--model-max-concurrent: no registered model 'org/speech'"));
+    try std.testing.expect(std.mem.indexOf(u8, logged, "org/Speech") == null);
 }

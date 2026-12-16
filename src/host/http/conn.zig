@@ -75,6 +75,7 @@ pub const Conn = struct {
     /// True once this connection has written a response head with a `Content-Length`: the body
     /// ends by its length, not at the close, so `close` need not wait for the peer.
     length_framed: bool = false,
+    retry_after: bool = false,
     /// Non-null while an Ollama /api/* handler runs an inner /v1 handler:
     /// every write the inner handler makes is fed to the sink (SSE → NDJSON
     /// re-framing) instead of the socket. The sink writes its translated
@@ -120,6 +121,7 @@ pub const Conn = struct {
         c.ollama_sink = null;
         c.sse_headers_sent = false;
         c.length_framed = false;
+        c.retry_after = false;
         c.session_key = 0;
         c.fallback_from = null;
         c.cache_deadline_ms = null;

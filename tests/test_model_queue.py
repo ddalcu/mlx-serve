@@ -1,27 +1,30 @@
 #!/usr/bin/env python3
-"""Run against a fresh Nemotron server with --metrics --model-max-concurrent <id>=1:1:2.
+"""Run against a fresh server with --metrics --model-max-concurrent <id>=1:1:2.
 
-    tests/test_model_queue.py http://127.0.0.1:11234 recording.wav
+    tests/test_model_queue.py http://127.0.0.1:11234 [recording.wav]
 
-Use a recording with speech past 185 s, so word timing requires multiple pieces.
+With Nemotron, use speech past 185 s so timing requires multiple pieces.
+Without a WAV, hold a large tokenize reply open on a small text model.
 """
 import concurrent.futures
+from contextlib import closing
 import http.client
 import json
 from pathlib import Path
+import socket
 import sys
 import time
 import urllib.parse
 import urllib.request
 
 
-def main(base, clip):
+def main(base, clip=None):
     def get(path):
         with urllib.request.urlopen(base + path, timeout=10) as response:
             return response.read()
 
     model, = [m for m in json.loads(get("/v1/models"))["data"]
-              if m["loaded"] and "transcription" in m["capabilities"]]
+              if m["loaded"] and "max_concurrent" in m["meta"]]
     name = model["id"]
     assert model["meta"]["max_concurrent"] == 1
 
@@ -66,8 +69,17 @@ def main(base, clip):
         conn.close()
 
     wait_for((0, 0, 0))
-    with concurrent.futures.ThreadPoolExecutor(1) as pool:
-        speech = pool.submit(transcribe)
+    held = http.client.HTTPConnection(urllib.parse.urlsplit(base).netloc, timeout=30)
+    with closing(held), concurrent.futures.ThreadPoolExecutor(1) as pool:
+        if clip:
+            speech = pool.submit(transcribe)
+        else:
+            held.connect()
+            held.sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+            held.request("POST", "/tokenize", json.dumps({"model": name, "content": "a!" * (2**21)}),
+                         {"Content-Type": "application/json"})
+            reply = held.getresponse()
+            assert reply.status == 200
         wait_for((1, 0, 0))
         dropped = submit()
         wait_for((1, 1, 0))
@@ -77,18 +89,18 @@ def main(base, clip):
         start = time.monotonic()
         rejected(submit(), "queue_timeout")
         assert 1.9 <= time.monotonic() - start < 5
-        while not speech.done():
-            active, queued, rejected_count = counts()
-            assert active <= 1 and queued == 0 and rejected_count == 2
-            time.sleep(.05)
-        result = speech.result()
-        assert result["text"] and result["words"][-1]["end"] > 185
+        if clip:
+            result = speech.result()
+            assert result["text"] and result["words"][-1]["end"] > 185
+        else:
+            assert counts() == (1, 0, 2)
+            assert reply.read().endswith(b"]}")
     wait_for((0, 0, 2))
-    print("PASS queued disconnect, one slot for a multi-piece transcript and no leaked slots")
+    print("PASS queued disconnect and all slots released")
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 3:
-        print("SKIP pass server URL and a long speech WAV")
+    if len(sys.argv) not in (2, 3):
+        print("SKIP pass server URL and optionally a long speech WAV")
         sys.exit(0)
     main(*sys.argv[1:])

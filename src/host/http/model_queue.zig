@@ -4,6 +4,7 @@ const Conn = @import("conn.zig").Conn;
 const server = @import("server.zig");
 const nowMs = @import("../../sdk/util/io_util.zig").nowMsMonotonic;
 const testing = std.testing;
+const text_gen_live = &@import("../api/request_options.zig").text_gen_live;
 
 pub const Queue = struct {
     limit: u32,
@@ -13,8 +14,8 @@ pub const Queue = struct {
     waiters: std.DoublyLinkedList = .{},
     counts: Counts = .{},
 
-    const Counts = struct { in_flight: u32 = 0, queued: u32 = 0, rejected: u64 = 0 };
-    const Result = enum { admitted, full, timeout, cancelled };
+    const Counts = struct { in_flight: u32 = 0, queued: u32 = 0, rejected_total: u64 = 0 };
+    const Result = enum { admitted, full, timeout, cancelled, stopping };
     const Waiter = struct {
         node: std.DoublyLinkedList.Node = .{},
         ready: std.Io.Condition = .init,
@@ -24,12 +25,13 @@ pub const Queue = struct {
         const io = stream.io;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        if (server.shutdown_requested.load(.acquire)) return .stopping;
         if (self.waiters.first == null and self.counts.in_flight < self.limit) {
             self.counts.in_flight += 1;
             return .admitted;
         }
         if (self.counts.queued == self.capacity) {
-            self.counts.rejected += 1;
+            self.counts.rejected_total += 1;
             return .full;
         }
 
@@ -43,10 +45,11 @@ pub const Queue = struct {
             self.wakeNext(io);
         }
         while (true) {
-            if (server.shutdown_requested.load(.acquire) or stream.peerClosed()) return .cancelled;
+            if (server.shutdown_requested.load(.acquire)) return .stopping;
+            if (stream.peerClosed()) return .cancelled;
             const left = deadline - nowMs(io);
             if (left <= 0) {
-                self.counts.rejected += 1;
+                self.counts.rejected_total += 1;
                 return .timeout;
             }
             if (self.waiters.first == &waiter.node and self.counts.in_flight < self.limit) {
@@ -77,6 +80,14 @@ pub const Queue = struct {
         self.wakeNext(io);
     }
 
+    pub fn waitForDepth(q: *Queue, queued: usize) !void {
+        const end = nowMs(testing.io) + 2000;
+        while (q.snapshot(testing.io).queued != queued) {
+            if (nowMs(testing.io) >= end) return error.WrongQueueDepth;
+            @import("../../sdk/util/crt.zig").sleepMs(1);
+        }
+    }
+
     fn snapshot(self: *Queue, io: std.Io) Counts {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -102,18 +113,74 @@ pub fn configure(allocator: std.mem.Allocator, spec: []const u8) !void {
     try server.model_queues.put(allocator, id, .{ .limit = limit, .capacity = capacity, .timeout_ms = @as(i64, seconds) * 1000 });
 }
 
+pub fn warnUnmatched(registry: *@import("../registry/registry.zig").ModelRegistry) void {
+    var ids = server.model_queues.keyIterator();
+    while (ids.next()) |id| {
+        if (registry.peek(id.*) == null)
+            @import("../../sdk/util/log.zig").warn("--model-max-concurrent: no registered model '{s}'\n", .{id.*});
+    }
+}
+
+pub const Permit = struct {
+    queue: ?*Queue = null,
+    text_gen: bool = false,
+
+    pub fn finish(self: Permit, stream: *Conn) void {
+        if (self.queue != null) stream.flush() catch {};
+        if (self.text_gen) _ = text_gen_live.fetchSub(1, .monotonic);
+        if (self.queue) |q| q.release(stream.io);
+    }
+};
+
+const Admission = union(enum) {
+    admitted: Permit,
+    cancelled,
+    refused: struct { code: u32, reason: []const u8, message: []u8 },
+};
+
+pub fn admit(allocator: std.mem.Allocator, stream: *Conn, id: []const u8, text_gen: bool) !Admission {
+    const queue = server.model_queues.getPtr(id);
+    const result: Queue.Result = if (queue) |q| q.acquire(stream) else if (server.shutdown_requested.load(.acquire)) .stopping else .admitted;
+    switch (result) {
+        .admitted => {
+            // Speculation counts company before submit, but a parked request cannot join a batch.
+            if (text_gen) _ = text_gen_live.fetchAdd(1, .monotonic);
+            return .{ .admitted = .{ .queue = queue, .text_gen = text_gen } };
+        },
+        .cancelled => return .cancelled,
+        .stopping => return .{ .refused = .{
+            .code = 503,
+            .reason = "server_shutting_down",
+            .message = try allocator.dupe(u8, "The server is shutting down."),
+        } },
+        .full, .timeout => {
+            @import("errors.zig").countRejected();
+            const full = result == .full;
+            return .{ .refused = .{
+                .code = 429,
+                .reason = if (full) "queue_full" else "queue_timeout",
+                .message = try std.fmt.allocPrint(allocator, "Model {s} has a concurrency limit {d}. The request queue {s}.", .{
+                    id, queue.?.limit, if (full) "is full" else "timed out",
+                }),
+            } };
+        },
+    }
+}
+
 pub fn renderPrometheus(io: std.Io, out: *std.Io.Writer) !void {
     if (server.model_queues.count() == 0) return;
-    try out.writeAll("# TYPE mlx_serve:model_requests_in_flight gauge\n" ++
-        "# TYPE mlx_serve:model_requests_queued gauge\n" ++
-        "# TYPE mlx_serve:model_requests_rejected_total counter\n");
-    var it = server.model_queues.iterator();
-    while (it.next()) |entry| {
-        const id = std.json.fmt(entry.key_ptr.*, .{});
-        const counts = entry.value_ptr.snapshot(io);
-        try out.print("mlx_serve:model_requests_in_flight{{model={f}}} {d}\n" ++
-            "mlx_serve:model_requests_queued{{model={f}}} {d}\n" ++
-            "mlx_serve:model_requests_rejected_total{{model={f}}} {d}\n", .{ id, counts.in_flight, id, counts.queued, id, counts.rejected });
+    inline for (.{
+        .{ "in_flight", "gauge", "Requests holding a model slot." },
+        .{ "queued", "gauge", "Requests waiting for a model slot." },
+        .{ "rejected_total", "counter", "Requests refused on queue overflow or timeout." },
+    }) |family| {
+        const name = "mlx_serve:model_requests_" ++ family[0];
+        try out.writeAll("# HELP " ++ name ++ " " ++ family[2] ++ "\n# TYPE " ++ name ++ " " ++ family[1] ++ "\n");
+        var it = server.model_queues.iterator();
+        while (it.next()) |entry| {
+            const counts = entry.value_ptr.snapshot(io);
+            try out.print(name ++ "{{model={f}}} {d}\n", .{ std.json.fmt(entry.key_ptr.*, .{}), @field(counts, family[0]) });
+        }
     }
 }
 
@@ -127,14 +194,6 @@ test "model queue: concurrent clients enter in FIFO order and a disconnected wai
             if (q.acquire(&self.conn) == .admitted) {
                 defer q.release(self.conn.io);
                 self.rank = sequence.fetchAdd(1, .monotonic);
-            }
-        }
-
-        fn waitFor(q: *Queue, queued: usize) !void {
-            const end = nowMs(testing.io) + 2000;
-            while (q.snapshot(testing.io).queued != queued) {
-                if (nowMs(testing.io) >= end) return error.WrongQueueDepth;
-                @import("../../sdk/util/crt.zig").sleepMs(1);
             }
         }
     };
@@ -162,18 +221,18 @@ test "model queue: concurrent clients enter in FIFO order and a disconnected wai
         for (&threads, clients[2..], 0..) |*t, *client, i| {
             t.* = try std.Thread.spawn(.{}, Client.run, .{ client, &q, &sequence });
             started += 1;
-            try Client.waitFor(&q, i + 1);
+            try q.waitForDepth(i + 1);
         }
         try testing.expectEqual(.full, q.acquire(&clients[0].conn));
         _ = std.c.shutdown(clients[3].peer, 1);
-        try Client.waitFor(&q, 3);
+        try q.waitForDepth(3);
         try testing.expectEqual(2, q.snapshot(testing.io).in_flight);
     }
     try testing.expectEqual(0, clients[2].rank.?);
     try testing.expectEqual(null, clients[3].rank);
     try testing.expectEqual(1, clients[4].rank.?);
     try testing.expectEqual(2, clients[5].rank.?);
-    try testing.expectEqual(Queue.Counts{ .in_flight = 1, .rejected = 1 }, q.snapshot(testing.io));
+    try testing.expectEqual(Queue.Counts{ .in_flight = 1, .rejected_total = 1 }, q.snapshot(testing.io));
 }
 
 test "model queue: metrics cover only configured models and escape their names" {
@@ -187,9 +246,18 @@ test "model queue: metrics cover only configured models and escape their names" 
         .limit = 2,
         .capacity = 8,
         .timeout_ms = 1000,
-        .counts = .{ .in_flight = 2, .queued = 3, .rejected = 5 },
+        .counts = .{ .in_flight = 2, .queued = 3, .rejected_total = 5 },
     });
+    try configure(testing.allocator, "other=1");
     try renderPrometheus(testing.io, &out.writer);
+    var lines = std.mem.tokenizeScalar(u8, out.written(), '\n');
+    inline for (.{ "in_flight", "queued", "rejected_total" }, 0..) |name, i| {
+        const metric = "mlx_serve:model_requests_" ++ name;
+        try testing.expect(std.mem.startsWith(u8, lines.next().?, "# HELP " ++ metric ++ " "));
+        try testing.expectEqualStrings("# TYPE " ++ metric ++ (if (i == 2) " counter" else " gauge"), lines.next().?);
+        for (0..2) |_| try testing.expect(std.mem.startsWith(u8, lines.next().?, metric ++ "{model="));
+    }
+    try testing.expect(lines.next() == null);
     for ([_][]const u8{
         \\mlx_serve:model_requests_in_flight{model="org/\"a\\b"} 2
         ,
@@ -215,4 +283,14 @@ test "model queue: the flag is per id with bounded defaults and explicit overloa
         try testing.expectError(error.InvalidModelLimit, configure(testing.allocator, bad));
     }
     try testing.expectEqual(2, queues.count());
+}
+
+test "model queue: SIGTERM refuses an immediately available slot" {
+    var q: Queue = .{ .limit = 1, .capacity = 0, .timeout_ms = 1 };
+    var stream: Conn = undefined;
+    stream.io = testing.io;
+    server.shutdown_requested.store(true, .release);
+    defer server.shutdown_requested.store(false, .release);
+    try testing.expectEqual(.stopping, q.acquire(&stream));
+    try testing.expectEqual(Queue.Counts{}, q.snapshot(testing.io));
 }

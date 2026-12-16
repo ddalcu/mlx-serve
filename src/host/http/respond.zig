@@ -38,7 +38,7 @@ pub fn sendResponseFramed(stream: *Conn, status: []const u8, content_type: []con
         status,
         content_type,
         body.len,
-        if (std.mem.startsWith(u8, status, "429 ")) "Retry-After: 1\r\n" else "",
+        if (stream.retry_after) "Retry-After: 1\r\n" else "",
         stream.ablationHeader(),
     }) catch return error.Overflow;
     try stream.writeAll(hdr);

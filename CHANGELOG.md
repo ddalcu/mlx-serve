@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `--model-max-concurrent` limits active requests per local model and queues excess requests in order, returning HTTP 429 when the queue fills or the wait expires.
 - **`/v1/models` chat rows list OpenRouter-style `supported_parameters`** (`tools`, `tool_choice`, `response_format`, sampling fields, `reasoning_effort`), so clients that pick a model by that list find the tool-capable ones.
 - **`"keep_resident": true` in a model's `model-settings.json` entry keeps it loaded**: once loaded, the resident caps, `--idle-evict-secs` and the free-RAM unload of idle models never pick it; an explicit unload still does.
 - **A streaming chat request can ask for live prefill progress.** Setting `return_progress: true` makes `/v1/chat/completions` interleave llama.cpp/vLLM-compatible `prompt_progress` frames while the prompt forwards, so clients can tell a slow prefill from a hang.

@@ -551,6 +551,7 @@ pub fn serve(
     // any value unless `--no-batched-decode` holds each model to one. Whether
     // concurrent requests share ONE forward is the model's answer, printed at
     // every value so a default-1 boot does not read as "one at a time".
+    @import("model_queue.zig").warnUnmatched(load_params.registry);
     if (load_params.no_batched_decode) {
         log.info("Concurrency: --max-concurrent={d}, --no-batched-decode: one request decodes at a time\n", .{max_concurrent});
     } else if (mlx_engine.api().batches_decode(config)) {
@@ -749,15 +750,10 @@ pub fn serve(
         sch.cancelAllInFlight();
     }
     @import("../api/cache_rdma.zig").quiesceGlobal(io);
-    {
-        var waited_ms: u64 = 0;
-        while (active_conn_threads.load(.acquire) > 0 and waited_ms < 30_000) {
-            crt.sleepMs(20);
-            waited_ms += 20;
-        }
-        const remaining = active_conn_threads.load(.acquire);
-        if (remaining > 0)
-            log.warn("shutdown: {d} connection thread(s) still active after {d}ms — proceeding\n", .{ remaining, waited_ms });
+    if (!drainConnections(30_000)) {
+        // Detached handlers may still borrow the scheduler, queue map and argv keys.
+        log.warn("Connection drain timed out. Exiting without freeing live request state.\n", .{});
+        std.process.exit(0);
     }
     @import("../api/cache_rdma.zig").quiesceGlobal(io);
 
@@ -771,6 +767,15 @@ pub fn serve(
 pub fn armShutdownDeadline(slot: *std.atomic.Value(i64), now_ms: i64, secs: u32) void {
     if (secs == 0) return;
     _ = slot.cmpxchgStrong(0, now_ms + @as(i64, secs) * 1000, .acq_rel, .acquire);
+}
+
+fn drainConnections(timeout_ms: u64) bool {
+    var waited_ms: u64 = 0;
+    while (active_conn_threads.load(.acquire) > 0 and waited_ms < timeout_ms) {
+        crt.sleepMs(20);
+        waited_ms += 20;
+    }
+    return active_conn_threads.load(.acquire) == 0;
 }
 
 /// Poll interval for the idle-eviction sweep, given the configured window.
@@ -978,4 +983,12 @@ test "idleEvictTickMs: sweeps well inside the window without spinning" {
     try testing.expectEqual(@as(i64, 1000), idleEvictTickMs(2000));
     try testing.expectEqual(@as(i64, 30_000), idleEvictTickMs(28_800_000));
     try testing.expect(idleEvictTickMs(0) >= 1000);
+}
+
+test "model queue: drain timeout does not permit teardown while a handler is alive" {
+    active_conn_threads.store(1, .release);
+    defer active_conn_threads.store(0, .release);
+    try std.testing.expect(!drainConnections(0));
+    active_conn_threads.store(0, .release);
+    try std.testing.expect(drainConnections(0));
 }

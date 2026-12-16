@@ -786,6 +786,7 @@ pub fn handleModelsRescan(allocator: std.mem.Allocator, stream: *Conn) !void {
         try sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "Model rescan failed", 500);
         return;
     };
+    @import("../http/model_queue.zig").warnUnmatched(registry);
     if (added > 0) log.info("[registry] rescan added {d} model(s)\n", .{added});
     const body = try std.fmt.allocPrint(allocator, "{{\"added\":{d}}}", .{added});
     defer allocator.free(body);

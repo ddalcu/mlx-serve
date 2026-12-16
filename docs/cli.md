@@ -43,9 +43,13 @@ mlx-serve --model ~/models/Qwen3.5-4B-Q4_K_M.gguf --serve
 
 ### Limit requests for a model
 
-Use the local model's `id` from `GET /v1/models`. For example, `--model-max-concurrent local/Nemotron-3.5-Transcribe-30B-A4B-8bit=16` allows 16 active requests and 64 waiting for up to 120 seconds. Use `=16:32:60` for 32 waiting and a 60-second timeout, or `=16:0` for immediate rejection when all slots are busy. Repeat the flag for other IDs.
+Use the local base model's exact `id` from `GET /v1/models`. Aliases and LoRA adapters share its limit. The server warns about unmatched IDs at startup and after each rescan. A limit takes effect when the model is registered.
 
-After reading the body and resolving aliases, the server admits requests in FIFO order before loading the model. A slot covers the entire HTTP response, including all transcription pieces or streamed events. Waiting clients retain their request bodies and leave the queue on disconnect. Status and model management calls stay available. A full queue or an expired wait returns HTTP 429 with `Retry-After: 1` and an error reason of `queue_full` or `queue_timeout`.
+For example, `--model-max-concurrent local/Nemotron-3.5-Transcribe-30B-A4B-8bit=16` allows 16 active requests. By default, up to four times that many requests (64) can wait for up to 120 seconds each. Use `=16:32:60` for 32 waiting and a 60-second timeout, or `=16:0` to reject immediately when busy.
+
+The server reads the body, resolves the model and admits HTTP requests in arrival order before loading. A slot covers the whole response, including all transcription pieces or streamed events. On a Responses WebSocket each `response.create` takes its own slot. Idle sockets, status calls and model management use none.
+
+Waiting clients retain a connection thread and their upload until admission, timeout or disconnect. Size the queue for the largest uploads you expect. A full queue or expired wait returns HTTP 429 with `Retry-After: 1`. OpenAI and Anthropic errors include `queue_full` or `queue_timeout` as the reason. Ollama returns an error string. WebSocket turns receive an error frame.
 
 Check `meta.max_concurrent` in `/v1/models`. With `--metrics`, each configured ID has a `model` label on `mlx_serve:model_requests_in_flight`, `mlx_serve:model_requests_queued` and `mlx_serve:model_requests_rejected_total`.
 
