@@ -2826,9 +2826,16 @@ pub const HotPrefixCache = struct {
         // Allocate before removing any donor; OOM leaves the resident history intact.
         try self.entries.ensureUnusedCapacity(self.allocator, 1);
         const boundary_key = boundary_mod.id(variantKey(prefix_key, binding.variant), ids, eff_media, has_tools, quant_config);
-        const reused = for (self.entries.items) |*e| {
-            if (e.cache_key == cache_key and moduleRungOf(e, binding, ids, eff_media, has_tools, quant_config)) break true;
-        } else false;
+        var reused = false;
+        var resident_shared: usize = 0;
+        for (self.entries.items) |*e| {
+            if (e.cache_key != cache_key) continue;
+            const m = e.module orelse continue;
+            if (moduleRungOf(e, binding, ids, eff_media, has_tools, quant_config)) reused = true;
+            if (m.prefix_key != variantKey(prefix_key, binding.variant) or !ModuleBinding.same(m.binding, binding)) continue;
+            if (e.has_tools != has_tools or !std.meta.eql(e.quant_config, quant_config) or e.media.len != eff_media.len) continue;
+            resident_shared = @max(resident_shared, std.mem.indexOfDiff(u32, e.tokens, ids) orelse @min(e.tokens.len, ids.len));
+        }
         const arc_incoming: ?ArcList = if (!over and tail_from == 0)
             self.arcReadmit(
                 .{ .boundary = boundary_key, .workload = cache_key, .module = true },
@@ -2837,6 +2844,7 @@ pub const HotPrefixCache = struct {
                 eff_media,
                 has_tools,
                 quant_config,
+                resident_shared,
             )
         else
             null;
@@ -3620,12 +3628,15 @@ pub const HotPrefixCache = struct {
             });
         }
 
-        const reused_resident = for (self.entries.items) |*e| {
+        var reused_resident = false;
+        var resident_shared: usize = 0;
+        for (self.entries.items) |*e| {
             if (e.module != null or e.cache_key != cache_key or e.has_tools != has_tools or !std.meta.eql(e.quant_config, quant_config)) continue;
             if (e.media.len != eff_media.len) continue;
             const shared = std.mem.indexOfDiff(u32, e.tokens, eff_tokens) orelse @min(e.tokens.len, eff_tokens.len);
-            if (arcReuse(shared, e.tokens.len)) break true;
-        } else false;
+            if (arcReuse(shared, e.tokens.len)) reused_resident = true;
+            resident_shared = @max(resident_shared, shared);
+        }
         const arc_incoming: ?ArcList = if (self.arc_ghosts.items.len > 0)
             self.arcReadmit(
                 .{
@@ -3638,6 +3649,7 @@ pub const HotPrefixCache = struct {
                 eff_media,
                 has_tools,
                 quant_config,
+                resident_shared,
             )
         else
             null;
@@ -4787,6 +4799,7 @@ pub const HotPrefixCache = struct {
         media: []const MediaSpan,
         has_tools: bool,
         quant_config: kv_quant.KVQuantConfig,
+        resident_shared: usize,
     ) ?ArcList {
         var counts = [_]u64{ 0, 0 };
         var exact_hit: ?usize = null;
@@ -4810,6 +4823,9 @@ pub const HotPrefixCache = struct {
         }
         const hit = exact_hit orelse prefix_hit orelse return null;
         const ghost = self.arc_ghosts.orderedRemove(hit);
+        // A superseded turn whose conversation a resident entry still holds: the entry returns, but it was no miss.
+        const covered = if (exact_hit != null) tokens.len else ghost.anchor_len;
+        if (covered > 0 and resident_shared >= covered) return ghost.list;
         const list = @backingInt(ghost.list);
         const step = self.arcCost(ghost.bytes) *| @max(1, counts[1 - list] / counts[list]);
         self.arc_recent_target = switch (ghost.list) {
@@ -12847,6 +12863,8 @@ const ModuleFake = struct {
     slot: u32 = 0,
     key_ids_len: usize = 0,
     fail_key_at: usize = 0,
+    /// A text-only model's key: the same for every prefix of a conversation.
+    text_key: ?u64 = null,
     exports: usize = 0,
     fail_export: bool = false,
     large_export: bool = false,
@@ -12899,7 +12917,11 @@ const ModuleFake = struct {
             return plugin_abi.Verdict.refuse(.failed, "fake key failed");
         }
         var key: u64 = 0;
-        for (ids.slice()) |id| key += id;
+        if (f.text_key) |k| {
+            key = k;
+        } else for (ids.slice()) |id| {
+            key += id;
+        }
         if (rows.ctx) |ctx| {
             const r: *const Rows = @ptrCast(@alignCast(ctx));
             if (r.start < ids.len) key += r.key;
@@ -13925,6 +13947,138 @@ test "prefix_cache ARC starts the recent target at half the capacity, so a burst
     const arc = try testArcColdBurst(true, null);
     try testing.expectEqual([4]bool{ true, true, true, true }, arc.new);
     try testing.expectEqual([2]bool{ false, false }, arc.old);
+}
+
+const ArcBurstTurns = struct { start: u64, target: u64, found: [5]bool };
+
+fn testArcTurnCommit(cache: *HotPrefixCache, s: mlx.mlx_stream, tokens: []const u32) !void {
+    var src = try KVCache.init(testing.allocator, 1);
+    defer src.deinit();
+    try testFillCache(&src, s, 1, @intCast(tokens.len));
+    _ = try cache.commit(&src, tokens, false);
+}
+
+/// The 48 GiB burst in the order a hybrid model's hot cache logged it, one token per logged MB: two small entries,
+/// eight 4357-token conversations over four turns, then a round of five new 6909-token prompts. Each turn re-renders
+/// the last answer, so its commit leaves the previous turn's entry behind; the budget evicts that one, and the next
+/// turn's prompt meets its ghost while the newer turn is resident. The recent target before the round, and which of
+/// the five stay findable for their next turn.
+fn testArcBurstTurns() !ArcBurstTurns {
+    const s = mlx.gpuStream();
+    const a = testing.allocator;
+    const per_token = blk: {
+        var probe = HotPrefixCache.initWithMem(a, 1, 0);
+        defer probe.deinit();
+        var ids: [4096]u32 = undefined;
+        for (&ids, 0..) |*t, i| t.* = @intCast(i + 1);
+        try testArcTurnCommit(&probe, s, &ids);
+        break :blk (try testEntryFor(&probe, &ids)).kv_bytes / @as(u64, ids.len);
+    };
+    var cache = HotPrefixCache.initWithMem(a, 32, 49152 * per_token);
+    defer cache.deinit();
+    const dense = kv_quant.KVQuantConfig.dense;
+
+    for ([_]u32{ 227, 254 }, 0..) |len, k| {
+        const ids = try a.alloc(u32, len);
+        defer a.free(ids);
+        for (ids, 0..) |*t, i| t.* = @intCast(9_000_000 + k * 10_000 + i);
+        try testArcTurnCommit(&cache, s, ids);
+    }
+
+    var entries: [8]std.ArrayList(u32) = @splat(.empty);
+    defer for (&entries) |*e| e.deinit(a);
+    var prompts: [8]std.ArrayList(u32) = @splat(.empty);
+    defer for (&prompts) |*p| p.deinit(a);
+    for (0..4) |turn| {
+        for (&entries, &prompts, 0..) |*entry, *prompt, c| {
+            const fresh: u32 = @intCast(1_000_000 * (c + 1) + 100_000 * turn);
+            const keep = if (turn == 0) 0 else entry.items.len - @as(usize, if (turn == 1) 2 else 20);
+            const gen: usize = if (turn == 0) 1 else 20;
+            const target = 4357 + 176 * turn;
+            prompt.clearRetainingCapacity();
+            try prompt.appendSlice(a, entry.items[0..keep]);
+            while (prompt.items.len < target - gen) try prompt.append(a, fresh + @as(u32, @intCast(prompt.items.len)));
+            if (turn == 0) continue;
+            var dst = try KVCache.init(a, 1);
+            defer dst.deinit();
+            var off: usize = 0;
+            const hit = try cache.lookupAndRestore(&dst, &off, null, s, prompt.items, false, &.{}, null, null);
+            try testing.expectEqual(keep, hit.matched);
+        }
+        for (&entries, &prompts, 0..) |*entry, *prompt, c| {
+            const gen: usize = if (turn == 0) 1 else 20;
+            entry.clearRetainingCapacity();
+            try entry.appendSlice(a, prompt.items);
+            for (0..gen) |j| try entry.append(a, @intCast(1_000_000 * (c + 1) + 100_000 * turn + 90_000 + j));
+            try testArcTurnCommit(&cache, s, entry.items);
+            try testing.expect(cache.residentBytes() <= cache.max_kv_bytes);
+        }
+    }
+    const target = cache.arc_recent_target;
+
+    var round: [5][6909]u32 = undefined;
+    for (&round, 0..) |*ids, k| {
+        for (ids, 0..) |*t, i| t.* = @intCast(20_000_000 + k * 100_000 + i);
+        try testArcTurnCommit(&cache, s, ids);
+        try testing.expect(cache.residentBytes() <= cache.max_kv_bytes);
+    }
+    var found: [5]bool = undefined;
+    for (&found, &round) |*f, *ids| f.* = cache.peekMatchedTokens(ids[0 .. ids.len - 2], false, dense, false) > ids.len / 2;
+    return .{ .start = cache.arcStartTarget(), .target = target, .found = found };
+}
+
+test "prefix_cache ARC: a ghost whose conversation is resident in a newer turn does not move the recent target" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const r = try testArcBurstTurns();
+    try testing.expectEqual(r.start, r.target);
+    // The half-capacity target alone lets the round evict its oldest member.
+    try testing.expectEqual([5]bool{ false, true, true, true, true }, r.found);
+}
+
+/// The same burst through module snapshots, in MB: eight conversations whose prompt each turn extends, over four
+/// turns, then a round of five new prompts. The budget evicts a conversation's older rungs, and its next turn meets
+/// their ghosts while its newest rung is resident.
+fn testArcModuleBurstTurns() !ArcBurstTurns {
+    var fake: ModuleFake = .{ .text_key = 7 };
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const dense = kv_quant.KVQuantConfig.dense;
+    var ids: [8][512]u32 = undefined;
+    var snaps: [8][4]ModuleFake.Snap = undefined;
+    var round: [5][321]u32 = undefined;
+    var round_snaps: [5]ModuleFake.Snap = undefined;
+    var cache = HotPrefixCache.initWithMem(testing.allocator, 32, 49152);
+    defer cache.deinit();
+    for (&ids, 0..) |*conv, c| {
+        for (conv, 0..) |*t, i| t.* = @intCast(1_000_000 * (c + 1) + i);
+    }
+    for (0..4) |turn| for (&ids, &snaps) |*conv, *turns| {
+        const prompt = conv[0 .. 320 + 64 * turn];
+        if (turn > 0) {
+            const hit = cache.findModuleMatch(binding, prompt, false, &.{}, null, dense) orelse return error.TestExpectedHit;
+            try testing.expectEqual(prompt.len - 64, cache.restoreModule(binding, hit.entry_id, 0));
+        }
+        turns[turn] = .{ .owner = &fake, .ids = prompt, .key = 7, .bytes = 4357 + 176 * turn };
+        _ = try turns[turn].put(&cache, binding, &.{});
+        try testing.expect(cache.residentBytes() <= 49152);
+    };
+    const target = cache.arc_recent_target;
+    for (&round, &round_snaps, 0..) |*prompt, *snap, k| {
+        for (prompt, 0..) |*t, i| t.* = @intCast(20_000_000 + k * 100_000 + i);
+        snap.* = .{ .owner = &fake, .ids = prompt[0..320], .key = 7, .bytes = 6909 };
+        _ = try snap.put(&cache, binding, &.{});
+        try testing.expect(cache.residentBytes() <= 49152);
+    }
+    var found: [5]bool = undefined;
+    for (&found, &round) |*f, *prompt| f.* = cache.findModuleMatch(binding, prompt, false, &.{}, null, dense) != null;
+    return .{ .start = cache.arcStartTarget(), .target = target, .found = found };
+}
+
+test "prefix_cache ARC: a module ghost whose conversation is resident in a newer rung does not move the recent target" {
+    const r = try testArcModuleBurstTurns();
+    try testing.expectEqual(r.start, r.target);
+    try testing.expectEqual([5]bool{ false, true, true, true, true }, r.found);
 }
 
 test "prefix_cache ARC protects a growing native prefix from its own capacity eviction" {
