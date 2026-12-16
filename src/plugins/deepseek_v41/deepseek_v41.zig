@@ -537,6 +537,8 @@ pub const Dsv41Model = struct {
     moe_act_kernel: mlx.mlx_fast_metal_kernel,
     moe_combine_kernel: mlx.mlx_fast_metal_kernel,
     e8m0_unpack_kernel: mlx.mlx_fast_metal_kernel = .{ .ctx = null },
+    /// Exact unified-memory bytes freed by lossless E8M0 scale packing across loaded trunk banks.
+    packed_scale_saved_bytes: u64 = 0,
     /// The fused decode kernels (`decode/`).
     dec: Dec = .{},
     /// One-token decode's routed-gather input indices (what `gather_qmm` builds
@@ -599,6 +601,11 @@ pub const Dsv41Model = struct {
     fn dropAhead(self: *Dsv41Model) void {
         if (self.ahead) |a| a.finish();
         self.ahead = null;
+    }
+
+    /// Exact resident bytes freed by E8M0 scale packing on this loaded model.
+    pub fn packedScaleSavedBytes(self: *const Dsv41Model) u64 {
+        return self.packed_scale_saved_bytes;
     }
 
     pub fn deinit(self: *Dsv41Model) void {
@@ -2260,11 +2267,12 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
             }
         }
         if (packed_banks > 0) {
+            m.packed_scale_saved_bytes = raw_bytes -| packed_bytes;
             log.info("deepseek_v41: packed MXFP4 E8M0 scales on {d} banks ({d} MiB -> {d} MiB, -{d} MiB lossless)\n", .{
                 packed_banks,
                 raw_bytes >> 20,
                 packed_bytes >> 20,
-                (raw_bytes -| packed_bytes) >> 20,
+                m.packed_scale_saved_bytes >> 20,
             });
         }
     }
