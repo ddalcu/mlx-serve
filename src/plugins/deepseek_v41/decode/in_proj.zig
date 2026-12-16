@@ -18,7 +18,8 @@ const MAIN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_in_proj.metal
 const STAGE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_in_proj_stage.metal");
 /// bf16 pairs from a word, and the mxfp8 e4m3 pair decode.
 const HEADER = mxfp8_qmv.HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_in_proj_header.metal");
-const MAIN_INS = [_][*:0]const u8{ "x", "cpre", "attn_w", "eps", "hin", "fn_w", "scale", "base", "wq", "wsc", "wp", "cw" };
+const MAIN_HEADER = HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_nax_header.metal");
+const MAIN_INS = [_][*:0]const u8{ "x", "cpre", "attn_w", "eps", "hin", "fn_w", "scale", "base", "wq", "wsc", "wp", "cw", "qb" };
 const MAIN_OUTS = [_][*:0]const u8{ "h", "qa", "kv", "iw", "comp", "z" };
 const STAGE_INS = [_][*:0]const u8{ "x", "cpre", "w", "eps" };
 const STAGE_OUTS = [_][*:0]const u8{"h"};
@@ -28,7 +29,7 @@ const STAGE_OUTS = [_][*:0]const u8{"h"};
 const first_gen = 15;
 /// The most rows whose stream every threadgroup re-reads and collapses: past two the re-reads cost more than the stage launch.
 const fuse_rows = 2;
-/// Output rows a threadgroup: q_kv's mxfp8 rows, and the bf16 rows of weights_proj and the compressor.
+/// Output rows a threadgroup: q_kv's quantized rows, and the bf16 rows of weights_proj and the compressor.
 const rt = 4;
 /// The stream's copies, and the hc mixes the layer makes (`(2 + hc) * hc`).
 const hc = 4;
@@ -39,7 +40,7 @@ pub const Kernels = struct {
     stage: mlx.mlx_fast_metal_kernel,
 
     pub fn build() !Kernels {
-        const main = try v41.buildKernel("dsv41_dec_in_proj", &MAIN_INS, &MAIN_OUTS, MAIN_SOURCE, HEADER);
+        const main = try v41.buildKernel("dsv41_dec_in_proj", &MAIN_INS, &MAIN_OUTS, MAIN_SOURCE, MAIN_HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(main);
         return .{ .main = main, .stage = try v41.buildKernel("dsv41_dec_in_proj_stage", &STAGE_INS, &STAGE_OUTS, STAGE_SOURCE, HEADER) };
     }
@@ -47,6 +48,39 @@ pub const Kernels = struct {
     pub fn deinit(k: Kernels) void {
         _ = mlx.mlx_fast_metal_kernel_free(k.main);
         _ = mlx.mlx_fast_metal_kernel_free(k.stage);
+    }
+};
+
+/// Zero selects MXFP8. Affine 8-bit still needs its own bias and bf16 group scales.
+pub const Trunk = struct {
+    bits: u32 = 0,
+    gs: u32 = 32,
+
+    pub fn of(l: *const v41.Lin, n: usize, k: usize) ?Trunk {
+        if (l.ext != null or l.w.ctx == null or l.s.ctx == null) return null;
+        const q = l.qp;
+        if (q.mode == .mxfp8) {
+            if (q.bits != 8 or q.group_size != 32 or l.b.ctx != null) return null;
+        } else if (q.mode == .affine) {
+            if (!supports(q.bits, q.group_size) or l.b.ctx == null) return null;
+        } else return null;
+        if (k % q.group_size != 0 or !is(l.w, .uint32, &.{ n, k / 32 * q.bits })) return null;
+        const sh = [_]usize{ n, k / q.group_size };
+        if (q.mode == .mxfp8) return if (is(l.s, .uint8, &sh)) .{} else null;
+        if (!is(l.s, .bfloat16, &sh) or !is(l.b, .bfloat16, &sh)) return null;
+        return .{ .bits = q.bits, .gs = q.group_size };
+    }
+
+    pub fn supports(bits: u32, gs: u32) bool {
+        return (bits == 4 or bits == 5 or bits == 6 or bits == 8) and (gs == 32 or gs == 64 or gs == 128);
+    }
+
+    pub fn words(q: Trunk, k: usize) usize {
+        return k / 32 * (if (q.bits == 0) @as(u32, 8) else q.bits);
+    }
+
+    pub fn scaleType(q: Trunk) mlx.mlx_dtype {
+        return if (q.bits == 0) .uint8 else .bfloat16;
     }
 };
 
@@ -63,23 +97,30 @@ pub const Plan = struct {
     comp_f32: bool = false,
     /// Every threadgroup collapses the stream itself (up to `fuse_rows` rows); else `dec_in_proj_stage.metal` makes h first.
     fuse: bool = true,
+    q: Trunk = .{},
+    nax: bool = false,
+
+    fn stripes(p: Plan) usize {
+        // Two strips keep the affine vector arm inside pre-M3 pipeline limits.
+        return if (p.q.bits != 0 and !p.nax and !p.fuse and p.dim % 512 == 0) 2 else 1;
+    }
 
     fn compDtype(p: Plan) mlx.mlx_dtype {
         return if (p.comp_f32) .float32 else .bfloat16;
     }
 
     fn threads(p: Plan) usize {
-        return p.dim / 8;
+        return p.dim / 8 / p.stripes();
     }
 
     /// q_kv, weights_proj and compressor threadgroups, then one per hc mix.
     fn groups(p: Plan) usize {
-        return (p.nq + p.nw + p.nc) / rt + n_mix;
+        return p.nq / (if (p.nax) @as(usize, 32) else rt) + (p.nw + p.nc) / rt + n_mix;
     }
 };
 
 /// Every array a launch reads (`wp`, `cw`: null where the layer has no such rows).
-pub const Args = struct { x: A, cpre: A, attn_w: A, eps: A, fn_w: A, scale: A, base: A, wq: A, wsc: A, wp: ?A = null, cw: ?A = null };
+pub const Args = struct { x: A, cpre: A, attn_w: A, eps: A, fn_w: A, scale: A, base: A, wq: A, wsc: A, qb: A = none, wp: ?A = null, cw: ?A = null };
 
 pub const Out = struct {
     /// rms(collapse(x, cpre), attn_norm) `[R, D]`.
@@ -125,17 +166,20 @@ pub fn plan(m: *const v41.Dsv41Model, ly: *const v41.Layer, x: A) ?Plan {
 
 /// `plan` for `rows` rows of a bf16 stream of the model's width: what the layer's formats and the config allow.
 pub fn planRows(m: *const v41.Dsv41Model, ly: *const v41.Layer, rows: usize) ?Plan {
-    if (device.deviceGeneration().gen < first_gen) return null;
+    const gen = device.deviceGeneration().gen;
+    if (gen < 13) return null;
+    const early = gen < first_gen;
     const c = &m.cfg;
     const d: usize = c.hidden_size;
-    if (rows < 1 or rows > decode.max_rows or c.dsv4_hc_mult != hc or d % 256 != 0 or d > 8192) return null;
+    if (rows < 1 or rows > decode.max_rows or c.dsv4_hc_mult != hc or d == 0 or d % 256 != 0 or d > 8192) return null;
     const q = ly.q_kv orelse return null;
-    if (q.qp.mode != .mxfp8 or q.qp.bits != 8 or q.qp.group_size != 32 or q.b.ctx != null) return null;
     const nq: usize = c.dsv4_q_lora_rank + c.head_dim;
-    if (nq % rt != 0 or !is(q.w, .uint32, &.{ nq, d / 4 }) or !is(q.s, .uint8, &.{ nq, d / 32 })) return null;
+    const fmt = Trunk.of(&q, nq, d) orelse return null;
+    if (nq % rt != 0 or (early and (fmt.bits == 0 or d % 512 != 0))) return null;
     const f = ly.hc_attn;
     if (!is(f.fn_w, .float32, &.{ n_mix, hc * d }) or !is(f.scale, .float32, &.{n_mix}) or !is(f.base, .float32, &.{n_mix}) or !is(ly.attn_norm, .bfloat16, &.{d})) return null;
-    var p: Plan = .{ .rows = rows, .dim = d, .nq = nq, .qa = c.dsv4_q_lora_rank, .fuse = rows <= fuse_rows };
+    var p: Plan = .{ .rows = rows, .dim = d, .nq = nq, .qa = c.dsv4_q_lora_rank, .fuse = !early and rows <= fuse_rows, .q = fmt };
+    p.nax = fmt.bits != 0 and !p.fuse and nq % 32 == 0 and device.naxAvailable();
     if (ly.idx) |*iw| p.nw = bf16Rows(&iw.weights_proj, d) orelse return null;
     if (ly.comp) |*cw| {
         p.nc = bf16Rows(&cw.wkv, d) orelse return null;
@@ -157,6 +201,7 @@ pub fn argsOf(ly: *const v41.Layer, x: A, cpre: A, eps: A) Args {
         .base = ly.hc_attn.base,
         .wq = q.w,
         .wsc = q.s,
+        .qb = q.b,
         .wp = if (ly.idx) |iw| iw.weights_proj.w else null,
         .cw = if (ly.comp) |cw| cw.wkv.w else null,
     };
@@ -200,7 +245,12 @@ fn launchGeometry(p: Plan) kc.metal.Geometry {
     g.out(&.{ r, @max(ci(p.nc), 1) }, p.compDtype());
     g.out(&.{ r, n_mix }, .float32);
     inline for (.{ .{ "R", p.rows }, .{ "RT", rt }, .{ "NQ", p.nq }, .{ "QA", p.qa }, .{ "NW", p.nw }, .{ "NC", p.nc }, .{ "D", p.dim } }) |t| g.int(t[0], t[1]);
+    g.int("BITS", p.q.bits);
+    g.int("GS", p.q.gs);
+    g.int("STRIPES", p.stripes());
+    g.flag("NAX", p.nax);
     g.flag("FUSE", p.fuse);
+    g.flag("MIX_FIRST", !p.fuse and p.nc > 0 and device.naxAvailable());
     g.dtype("CT", p.compDtype());
     // The outputs the plan does not make are never written.
     g.unread = @as(u8, if (p.fuse) 0 else 1) | @as(u8, if (p.nw == 0) 8 else 0) | @as(u8, if (p.nc == 0) 16 else 0);
@@ -209,7 +259,8 @@ fn launchGeometry(p: Plan) kc.metal.Geometry {
 
 /// The stage kernel's dispatch: a threadgroup a row.
 fn stageGeometry(p: Plan) kc.metal.Geometry {
-    var g: kc.metal.Geometry = .{ .grid = .{ ci(p.rows * p.threads()), 1, 1 }, .tg = .{ ci(p.threads()), 1, 1 } };
+    const threads = p.dim / 8;
+    var g: kc.metal.Geometry = .{ .grid = .{ ci(p.rows * threads), 1, 1 }, .tg = .{ ci(threads), 1, 1 } };
     g.out(&.{ ci(p.rows), ci(p.dim) }, .bfloat16);
     g.int("D", p.dim);
     return g;
@@ -253,7 +304,7 @@ fn project(sc: *v41.Scope, k: *const Kernels, p: Plan, a: Args, hin: ?A) !Out {
     std.debug.assert((hin == null) == p.fuse);
     var o: [6]A = undefined;
     // An input the launch does not read is the stream (bf16, like the rows it stands in for).
-    try dispatch(sc, k.main, launchGeometry(p), &.{ a.x, a.cpre, a.attn_w, a.eps, hin orelse a.x, a.fn_w, a.scale, a.base, a.wq, a.wsc, a.wp orelse a.x, a.cw orelse a.x }, &o);
+    try dispatch(sc, k.main, launchGeometry(p), &.{ a.x, a.cpre, a.attn_w, a.eps, hin orelse a.x, a.fn_w, a.scale, a.base, a.wq, a.wsc, a.wp orelse a.x, a.cw orelse a.x, if (p.q.bits != 0) a.qb else a.x }, &o);
     return .{ .h = hin orelse o[0], .qa = o[1], .kv = o[2], .iw = if (p.nw > 0) o[3] else null, .comp = if (p.nc > 0) o[4] else null, .z = o[5] };
 }
 
@@ -289,12 +340,24 @@ const main_l: metal.Launch = .{
     .inputs = &MAIN_INS,
     .outputs = &MAIN_OUTS,
     .source = MAIN_SOURCE,
-    .header = HEADER,
+    .header = MAIN_HEADER,
     .tg_bytes = 4 * (rt + 2) * decode.max_rows * (DIM / 8 / 32),
     // M1 and M2 compile 6 rows with bf16 rows for 576 threads: the wrapper declines them (`first_gen`).
     .m1 = 576,
     .m2 = 576,
     .min_gen = first_gen,
+};
+const vector_l = blk: {
+    var l = main_l;
+    l.min_gen = 13;
+    break :blk l;
+};
+const nax_l = blk: {
+    var l = main_l;
+    l.min_gen = 17;
+    l.offline = false;
+    l.tg_bytes = 4 * 32 * decode.max_rows * (DIM / 256);
+    break :blk l;
 };
 const stage_l: metal.Launch = .{
     .name = "dsv41_dec_in_proj_stage",
@@ -305,7 +368,6 @@ const stage_l: metal.Launch = .{
     .tg_bytes = 4 * (DIM / 8 / 32),
     .m1 = 1024,
     .m2 = 1024,
-    .min_gen = first_gen,
 };
 
 fn bf(v: f64) f64 {
@@ -427,16 +489,19 @@ fn depthNorm(s: Shape) usize {
 /// weights_proj rows and `nc` compressor rows (f32 when `cf32`).
 fn Main(comptime fuse: bool, comptime nw: usize, comptime nc: usize, comptime cf32: bool) type {
     return struct {
-        pub const Params = struct {};
+        pub const Params = struct { q: Trunk = .{}, nax: bool = false };
         const comp_elem: spec.Elem = if (cf32) .f32 else .bf16;
 
         fn planOf(s: Shape) Plan {
             return .{ .rows = s.rows, .dim = s.k, .nq = NQ, .qa = QA, .nw = nw, .nc = nc, .comp_f32 = cf32, .fuse = fuse };
         }
 
-        pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+        pub fn geometry(params: Params, s: Shape) ?metal.Geometry {
             if (s.rows < 1 or s.rows > decode.max_rows or s.k != DIM) return null;
-            return launchGeometry(planOf(s));
+            var p = planOf(s);
+            p.q = params.q;
+            p.nax = params.nax;
+            return launchGeometry(p);
         }
 
         /// The outputs in the kernel's order: h (this arm makes it), q_kv's two halves and weights_proj in bf16, then the
@@ -469,6 +534,7 @@ fn Main(comptime fuse: bool, comptime nw: usize, comptime nc: usize, comptime cf
         /// Weight row `i` of the dots as values.
         fn weightRow(k: anytype, i: usize, w: []f64) void {
             const d = k.shape.k;
+            if (i < NQ and k.p.q.bits != 0) return fixture.affineRow(k, k.p.q, k.in(8), k.in(9), k.in(12), i, w);
             if (i < NQ) mxRow(k.in(8), k.in(9), i, w) else if (i < NQ + nw) @memcpy(w, k.in(10)[(i - NQ) * d ..][0..d]) else @memcpy(w, k.in(11)[(i - NQ - nw) * d ..][0..d]);
         }
 
@@ -484,10 +550,12 @@ fn Main(comptime fuse: bool, comptime nw: usize, comptime nc: usize, comptime cf
             const fnw = try k.add(.float32, &.{ n_mix, n });
             const scale = try k.add(.float32, &.{n_mix});
             const base = try k.add(.float32, &.{n_mix});
-            const wq = try k.add(.uint32, &.{ NQ, d / 4 });
-            const wsc = try k.add(.uint8, &.{ NQ, d / 32 });
+            const fmt = k.p.q;
+            const wq = try k.add(.uint32, &.{ NQ, fmt.words(d) });
+            const wsc = try k.add(fmt.scaleType(), &.{ NQ, d / fmt.gs });
             const wp = try k.add(.bfloat16, if (nw > 0) &[_]usize{ nw, d } else &[_]usize{16});
             const cw = try k.add(.bfloat16, if (nc > 0) &[_]usize{ nc, d } else &[_]usize{16});
+            const qb = try k.add(.bfloat16, &.{ NQ, d / fmt.gs });
             kit.uniform(rng, x, -3, 3);
             kit.uniform(rng, cpre, 0.05, 0.45);
             kit.uniform(rng, aw, 0.5, 1.5);
@@ -499,9 +567,13 @@ fn Main(comptime fuse: bool, comptime nw: usize, comptime nc: usize, comptime cf
             kit.uniform(rng, base, -0.5, 0.5);
             const codes = try k.scratch().alloc(u8, NQ * d);
             defer k.scratch().free(codes);
-            for (codes) |*c| c.* = (if (rng.boolean()) @as(u8, 0x80) else 0) | rng.intRangeAtMost(u8, 1, 10) << 3 | rng.intRangeAtMost(u8, 0, 7);
-            packCodes(codes, wq);
-            for (wsc) |*v| v.* = @floatFromInt(rng.intRangeAtMost(u8, 118, 121));
+            if (fmt.bits != 0) {
+                fixture.affineWeights(rng, fmt, wq, wsc, qb, null);
+            } else {
+                for (codes) |*c| c.* = (if (rng.boolean()) @as(u8, 0x80) else 0) | rng.intRangeAtMost(u8, 1, 10) << 3 | rng.intRangeAtMost(u8, 0, 7);
+                packCodes(codes, wq);
+                for (wsc) |*v| v.* = @floatFromInt(rng.intRangeAtMost(u8, 118, 121));
+            }
             kit.uniform(rng, wp, -0.05, 0.05);
             kit.uniform(rng, cw, -0.05, 0.05);
             switch (f) {
@@ -528,9 +600,13 @@ fn Main(comptime fuse: bool, comptime nw: usize, comptime nc: usize, comptime cf
                         cpre[r * hc + j] = if (j == 0) 1 else 0;
                     };
                     if (fuse) @memcpy(aw, pat) else for (0..rows) |r| @memcpy(hin[r * d ..][0..d], pat);
-                    for (codes, wr[0 .. NQ * d]) |*c, v| c.* = e4m3Int(v);
-                    packCodes(codes, wq);
-                    @memset(wsc, 127);
+                    if (fmt.bits != 0) {
+                        fixture.affineWeights(rng, fmt, wq, wsc, qb, wr[0 .. NQ * d]);
+                    } else {
+                        for (codes, wr[0 .. NQ * d]) |*c, v| c.* = e4m3Int(v);
+                        packCodes(codes, wq);
+                        @memset(wsc, 127);
+                    }
                     if (nw > 0) @memcpy(wp, wr[NQ * d ..][0 .. nw * d]);
                     if (nc > 0) @memcpy(cw, wr[(NQ + nw) * d ..][0 .. nc * d]);
                 },
@@ -691,9 +767,11 @@ const nan_rule: spec.Nan = .{ .stated = "classes as float64 gives them; the norm
 const fused_shapes: []const Shape = &.{ .{ .rows = 1, .n = NQ, .k = DIM }, .{ .rows = fuse_rows, .n = NQ, .k = DIM } };
 const staged_shapes: []const Shape = &.{ .{ .rows = fuse_rows + 1, .n = NQ, .k = DIM }, .{ .rows = decode.max_rows, .n = NQ, .k = DIM } };
 
-fn addMain(set: *kc.Set, comptime fuse: bool, comptime nw: usize, comptime nc: usize, comptime cf32: bool, comptime name: []const u8) !void {
+fn addMain(set: *kc.Set, comptime fuse: bool, comptime nw: usize, comptime nc: usize, comptime cf32: bool, comptime name: []const u8, comptime q: Trunk, comptime nax: bool) !void {
     const T = Main(fuse, nw, nc, cf32);
-    try kit.add(set, T, &main_l, .{}, .{
+    const launch_spec = if (nax) &nax_l else if (q.bits != 0 and !fuse) &vector_l else &main_l;
+    try kit.add(set, T, launch_spec, .{ .q = q, .nax = nax }, .{
+        .nax = nax,
         .name = name,
         .accum = .f32,
         .depth = depthMixes,
@@ -702,17 +780,24 @@ fn addMain(set: *kc.Set, comptime fuse: bool, comptime nw: usize, comptime nc: u
         .out = .bf16,
         .outs = &.{ .{ .elem = .bf16, .count = T.bf16s }, .{ .elem = T.comp_elem, .count = T.comps }, .{ .elem = .f32, .count = T.mixes } },
         .nan = nan_rule,
-        .served = if (fuse) fused_shapes else staged_shapes,
+        .served = if (q.bits != 0) fixture.affineShapes(nax, if (fuse) 1 else 5, NQ, DIM) else if (fuse) fused_shapes else staged_shapes,
     });
 }
 
 pub fn register(set: *kc.Set) !void {
-    try addMain(set, true, 0, 0, false, "dsv41 dec in_proj, 1..2 rows (q_kv, hc mixes)");
-    try addMain(set, true, 8, 16, true, "dsv41 dec in_proj, 1..2 rows (+ weights_proj, f32 compressor)");
-    try addMain(set, true, 8, 16, false, "dsv41 dec in_proj, 1..2 rows (+ weights_proj, bf16 compressor)");
-    try addMain(set, false, 0, 0, false, "dsv41 dec in_proj, 3..6 rows (q_kv, hc mixes)");
-    try addMain(set, false, 8, 16, true, "dsv41 dec in_proj, 3..6 rows (+ weights_proj, f32 compressor)");
-    try addMain(set, false, 8, 16, false, "dsv41 dec in_proj, 3..6 rows (+ weights_proj, bf16 compressor)");
+    try addMain(set, true, 0, 0, false, "dsv41 dec in_proj, 1..2 rows (q_kv, hc mixes)", .{}, false);
+    try addMain(set, true, 8, 16, true, "dsv41 dec in_proj, 1..2 rows (+ weights_proj, f32 compressor)", .{}, false);
+    try addMain(set, true, 8, 16, false, "dsv41 dec in_proj, 1..2 rows (+ weights_proj, bf16 compressor)", .{}, false);
+    try addMain(set, false, 0, 0, false, "dsv41 dec in_proj, 3..6 rows (q_kv, hc mixes)", .{}, false);
+    try addMain(set, false, 8, 16, true, "dsv41 dec in_proj, 3..6 rows (+ weights_proj, f32 compressor)", .{}, false);
+    try addMain(set, false, 8, 16, false, "dsv41 dec in_proj, 3..6 rows (+ weights_proj, bf16 compressor)", .{}, false);
+    inline for (fixture.widths) |bits| inline for (fixture.groups) |gs| {
+        const q = Trunk{ .bits = bits, .gs = gs };
+        const name = std.fmt.comptimePrint("dsv41 dec in_proj affine {d}b g{d}", .{ bits, gs });
+        try addMain(set, true, 8, 16, true, name ++ " fused", q, false);
+        try addMain(set, false, 8, 16, false, name ++ " staged", q, false);
+        try addMain(set, false, 8, 16, true, name ++ " matrix units", q, true);
+    };
     try kit.add(set, Stage, &stage_l, .{}, .{
         .name = "dsv41 dec in_proj_stage (normed collapse)",
         .accum = .f32,
@@ -728,7 +813,7 @@ pub fn register(set: *kc.Set) !void {
 
 test "dsv41 dec in_proj: the declared launches are the shipped wrapper's, byte for byte" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    if (device.deviceGeneration().gen < first_gen) return error.SkipZigTest; // the wrapper declines there
+    if (device.deviceGeneration().gen < first_gen) return error.SkipZigTest; // MXFP8 needs the larger group.
     const gpa = testing.allocator;
     const kn = try Kernels.build();
     defer kn.deinit();
@@ -876,9 +961,7 @@ fn joinRows(gpa: std.mem.Allocator, qa: []const f32, kv: []const f32, rows: usiz
 }
 
 fn dequantHost(sc: *v41.Scope, l: *const v41.Lin) ![]f32 {
-    var d = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_dequantize(&d, l.w, l.s, none, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", none, .{ .value = .float32, .has_value = true }, sc.s));
-    return host(try keep(sc, d));
+    return host(try l.dense(sc, .float32));
 }
 
 fn expectLayer(gpa: std.mem.Allocator, fx: *fixture.Fixture, k: *const Kernels, li: usize, rows: usize) !void {
@@ -960,7 +1043,20 @@ fn expectLayer(gpa: std.mem.Allocator, fx: *fixture.Fixture, k: *const Kernels, 
     } else try testing.expect(out.comp == null);
 }
 
-test "dsv41 dec in_proj: layers 20..25 and 2..4 (KV sources, index sources, plain) match today's chain at R = 1, 2, 4, 6" {
+test "dsv41 dec in_proj: affine trunk q_kv matches the chain against f32 truth" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const k = try Kernels.build();
+    defer k.deinit();
+    for ([_]u32{ 4, 5, 6, 8 }) |bits| {
+        const fx = try fixture.Fixture.init(testing.allocator, .{ .hi = 21, .ctx = 0, .trunk_affine = bits });
+        defer fx.deinit();
+        const q = fx.layer(20).q_kv orelse return error.Declined;
+        try testing.expect(q.qp.mode == .affine and q.qp.bits == bits and q.qp.group_size == 64);
+        for ([_]usize{ 1, 5, 6 }) |rows| try expectLayer(testing.allocator, fx, &k, 20, rows);
+    }
+}
+
+test "dsv41 dec in_proj: layers 20..25 and 2..4 (KV sources, index sources, plain) match today's chain at R = 1..6" {
     if (mlx.virtualGpu()) return error.SkipZigTest;
     if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (device.deviceGeneration().gen < first_gen) return error.SkipZigTest; // the wrapper declines there
@@ -970,7 +1066,7 @@ test "dsv41 dec in_proj: layers 20..25 and 2..4 (KV sources, index sources, plai
     for ([_][2]usize{ .{ 20, 25 }, .{ 2, 4 } }) |rg| {
         const fx = try fixture.Fixture.init(gpa, .{ .lo = rg[0], .hi = rg[1], .ctx = 0 });
         defer fx.deinit();
-        for (rg[0]..rg[1]) |li| for ([_]usize{ 1, 2, 4, 6 }) |rows| try expectLayer(gpa, fx, &k, li, rows);
+        for (rg[0]..rg[1]) |li| for (1..decode.max_rows + 1) |rows| try expectLayer(gpa, fx, &k, li, rows);
     }
 }
 
@@ -1125,7 +1221,7 @@ test "dsv41 dec in_proj: ubench against its byte floor and the chain it replaces
         }
         const m = fx.?.m;
         const ly = fx.?.layer(kind.li);
-        for ([_]usize{ 1, 2, 4, 6 }) |rows| {
+        for (1..decode.max_rows + 1) |rows| {
             const x = try fx.?.stream(rows);
             defer _ = mlx.mlx_array_free(x);
             const cpre = try fx.?.cpre(rows);

@@ -47,6 +47,28 @@ inline float4 dsv41_wqb_unbf(ushort4 v) {
   return float4(as_type<float>(uint(v.x) << 16), as_type<float>(uint(v.y) << 16), as_type<float>(uint(v.z) << 16), as_type<float>(uint(v.w) << 16));
 }
 
+template <int Bits, int Group, int Rows, int Pairs>
+METAL_FUNC void dsv41_wqb_affine(const device uint* w, const device bfloat* scales,
+    const device bfloat* biases, const threadgroup ushort4* xs, uint lane, uint row,
+    thread float (&acc)[Pairs][Rows]) {
+  const uint j = lane & 15;
+  for (int p = 0; p < Pairs; ++p) {
+    const uint start = (row + 2 * p + (lane >> 4)) * 1280 + j * 16;
+    for (int r = 0; r < Rows; ++r) acc[p][r] = 0.0f;
+    for (int s = 0; s < 5; ++s) {
+      const auto chunk = dsv41_load<Bits, Group>(w, scales, biases, start + 256 * s);
+      #pragma unroll
+      for (int t = 0; t < 4; ++t) {
+        const float4 v = dsv41_affine4<Bits>(chunk, t);
+        for (int r = 0; r < Rows; ++r) {
+          const float4 x = dsv41_wqb_unbf(xs[((r * 5 + s) * 4 + t) * 16 + j]);
+          acc[p][r] += metal::dot(x, v);
+        }
+      }
+    }
+  }
+}
+
 // Those rows against R rows of x, held as chunks of four bf16: chunk (r, s, t, j) at ((r * 5 + s) * 4 + t) * 16 + j for
 // k = 256 s + 16 j + 4 t, so the 16 lanes of a half read consecutive chunks.
 template <int R, int NP>

@@ -21,6 +21,19 @@ pub const CopyStats = spec_rounds.CopyStats;
 /// GLM-5.3-Flash verify ladder on an M5 Ultra at 1k context (ms by rows, linear between).
 const LADDER = [_][2]f32{ .{ 1, 17.7 }, .{ 2, 25.5 }, .{ 3, 29.6 }, .{ 4, 33.6 }, .{ 5, 36.8 }, .{ 6, 42.4 }, .{ 7, 44.8 }, .{ 8, 47.9 }, .{ 9, 51.1 }, .{ 12, 60.5 }, .{ 16, 69.1 } };
 
+/// DSpark's short verifies reuse the dense projections across rows. Scale the
+/// relative costs to the observed plain step. Beyond the fused width retain
+/// the existing per-row increments for longer suffix copies.
+pub fn dsv41Costs(plain_ms: f32) Costs {
+    const ratio = [_]f32{ 0, 1, 1.28, 1.51, 1.66, 1.90, 2.05 };
+    var out = priorCosts(plain_ms);
+    const last = ratio.len - 1;
+    const offset = out[last] - plain_ms * ratio[last];
+    for (out[last + 1 ..]) |*v| v.* -= offset;
+    for (out[0..ratio.len], ratio) |*v, scale| v.* = plain_ms * scale;
+    return out;
+}
+
 /// The ladder scaled so one row costs `plain_ms`: a faster or slower machine moves it whole.
 pub fn priorCosts(plain_ms: f32) Costs {
     var out: Costs = undefined;
@@ -302,6 +315,17 @@ const testing = std.testing;
 
 fn approx(a: f32, b: f32) !void {
     try testing.expectApproxEqAbs(b, a, 0.02);
+}
+
+test "priorCosts: DSpark prices a six-row verify independently of GLM" {
+    const c = dsv41Costs(10);
+    try testing.expectEqual(@as(f32, 10), c[1]);
+    try testing.expectApproxEqAbs(@as(f32, 20.5), c[6], 0.01);
+    for (c[1..], c[0..MAX_ROWS]) |hi, lo| try testing.expect(hi > lo);
+    const p = [_]f32{0.4};
+    const glm = priorCosts(10);
+    try testing.expectEqual(@as(u32, 1), chooseRows(&p, &glm).rows);
+    try testing.expectEqual(@as(u32, 2), chooseRows(&p, &c).rows);
 }
 
 test "priorCosts: scaled to the measured plain step, never cheaper for more rows" {
@@ -679,4 +703,3 @@ test "dspark group backoff: cold start keeping zero drafts on round 0 backs off 
     for (simulateGroup(&zero_accept, &own_g, 200, 3, 0)) |n| try testing.expect(n <= 12);
     try testing.expectEqual(Drafting.MAX_PERIOD, zero_accept.period);
 }
-

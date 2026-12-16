@@ -48,10 +48,10 @@ const NSG = 8;
 const NR = 8;
 const NAX_NSG = 4;
 const NAX_NR = 32;
-const nax_rows = 4;
+const nax_rows = 3;
 
-fn useNax(rows: c_int) bool {
-    return rows >= nax_rows and device.naxAvailable();
+fn useNax(rows: c_int, splits: c_int) bool {
+    return (rows >= nax_rows + @as(c_int, @intFromBool(splits <= 4))) and device.naxAvailable();
 }
 
 /// One dispatch from the shapes: the grid, the threadgroup, the outputs and the template ints; null where the kernel
@@ -79,11 +79,11 @@ pub fn plan(rows: c_int, heads: c_int, splits: c_int, dim: c_int, groups: c_int,
         .out = .{ rows, groups * out_rank },
         .parts = .{ @divExact(heads, groups), rows, groups * out_rank },
         .ints = .{
-            .{ .name = "R", .v = rows },      .{ .name = "S", .v = splits },
-            .{ .name = "H", .v = heads },     .{ .name = "D", .v = dim },
-            .{ .name = "RD", .v = ci(rd) },   .{ .name = "HPG", .v = @divExact(heads, groups) },
-            .{ .name = "OL", .v = out_rank }, .{ .name = "OW", .v = groups * out_rank },
-            .{ .name = "NSG", .v = nsg },     .{ .name = "NR", .v = nr },
+            .{ .name = "R", .v = rows },                .{ .name = "S", .v = splits },
+            .{ .name = "H", .v = heads },               .{ .name = "D", .v = dim },
+            .{ .name = "RD", .v = ci(rd) },             .{ .name = "HPG", .v = @divExact(heads, groups) },
+            .{ .name = "OL", .v = out_rank },           .{ .name = "OW", .v = groups * out_rank },
+            .{ .name = "NSG", .v = nsg },               .{ .name = "NR", .v = nr },
             .{ .name = "NAX", .v = @intFromBool(nax) },
         },
     };
@@ -100,7 +100,7 @@ pub fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, rd: usize, odt: mlx.m
     if (ps.len != 4 or ws.len != 3) return null;
     const dts = [_]mlx.mlx_dtype{ .float32, .float32, .float32, .float32, .int32, .float32, .uint32, .uint8 };
     for (ins, dts) |x, dt| if (mlx.mlx_array_dtype(x) != dt) return null;
-    const p = plan(ps[0], ps[1], ps[2], ps[3], ws[0], ws[1], rd, useNax(ps[0])) orelse return null;
+    const p = plan(ps[0], ps[1], ps[2], ps[3], ws[0], ws[1], rd, useNax(ps[0], ps[2])) orelse return null;
     if (mlx.mlx_array_size(ins[3]) != ps[1] or mlx.mlx_array_size(ins[5]) != rd / 2 or ws[2] * 4 != p.ints[5].v * ps[3]) return null;
     const c = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
@@ -126,10 +126,10 @@ pub fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, rd: usize, odt: mlx.m
 /// The layer's `attnOutRoped` input from the splits: `oa` [R, 8192] in the model's activation dtype, what wo_b reads.
 /// Null (the old path runs) off the GPU, where wo_a is not the release's 8-bit mxfp8 of group 32, or past the rows,
 /// splits or head width `plan` declines.
-pub fn apply(sc: *Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, kern: mlx.mlx_fast_metal_kernel, inv: A, meta: A, pacc: A, pm: A, pl: A) !?A {
+pub fn apply(sc: *Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, kern: mlx.mlx_fast_metal_kernel, inv: A, meta: A, pacc: A, pm: A, pl: A, counter: ?A) !?A {
     const wo = &ly.wo_a;
     if (!mlx.streamIsGpu(sc.s) or wo.s.ctx == null or wo.qp.mode != .mxfp8 or wo.qp.bits != 8 or wo.qp.group_size != 32) return null;
-    return launch(sc, kern, m.cfg.dsv4_rope_head_dim, m.act, .{ pacc, pm, pl, ly.sink, meta, inv, wo.w, wo.s }, try sc.zeros(&.{counter_words}, .uint32), null);
+    return launch(sc, kern, m.cfg.dsv4_rope_head_dim, m.act, .{ pacc, pm, pl, ly.sink, meta, inv, wo.w, wo.s }, counter orelse try sc.zeros(&.{counter_words}, .uint32), null);
 }
 
 // ── the kernel contract ──
@@ -559,12 +559,12 @@ test "dsv41 dec wo_a: 1 to 6 rows are no further from the float64 truth than tod
         defer gpa.free(t);
         const w32 = try dsv41.hostF32(want);
         defer gpa.free(w32);
-        const got = (try apply(&sc, fx.m, ly, kern, inv, meta, pacc, pm, pl)) orelse return error.Declined;
+        const got = (try apply(&sc, fx.m, ly, kern, inv, meta, pacc, pm, pl, null)) orelse return error.Declined;
         try testing.expectEqual(@as(c_int, ci(8 * OL)), mlx.getShape(got)[1]);
         const g32 = try dsv41.hostF32(got);
         defer gpa.free(g32);
         // Again: the same inputs give the same bytes.
-        const again = (try apply(&sc, fx.m, ly, kern, inv, meta, pacc, pm, pl)) orelse return error.Declined;
+        const again = (try apply(&sc, fx.m, ly, kern, inv, meta, pacc, pm, pl, null)) orelse return error.Declined;
         const a32 = try dsv41.hostF32(again);
         defer gpa.free(a32);
         try testing.expectEqualSlices(f32, g32, a32);
@@ -603,7 +603,7 @@ test "dsv41 dec wo_a: launches in flight together give the answers they give alo
             try sc.keep(upload(parts.pl, &.{ ci(R), 64, S })),
             try sc.ints(&.{ @intCast(3001 + 7 * k), @intCast(R), 512, 128, 144, 0 }, &.{6}),
         };
-        const y = (try apply(&sc, fx.m, ly, kern, inv, ins[k][3], ins[k][0], ins[k][1], ins[k][2])) orelse return error.Declined;
+        const y = (try apply(&sc, fx.m, ly, kern, inv, ins[k][3], ins[k][0], ins[k][1], ins[k][2], null)) orelse return error.Declined;
         alone[k] = try dsv41.hostF32(y);
         n_alone += 1;
     }
@@ -612,7 +612,7 @@ test "dsv41 dec wo_a: launches in flight together give the answers they give alo
         var rs = Scope.init(gpa, mlx.gpuStream());
         defer rs.deinit();
         var ys: [K]A = undefined;
-        for (0..K) |k| ys[k] = (try apply(&rs, fx.m, ly, kern, inv, ins[k][3], ins[k][0], ins[k][1], ins[k][2])) orelse return error.Declined;
+        for (0..K) |k| ys[k] = (try apply(&rs, fx.m, ly, kern, inv, ins[k][3], ins[k][0], ins[k][1], ins[k][2], null)) orelse return error.Declined;
         const vec = mlx.mlx_vector_array_new_data(&ys, K);
         defer _ = mlx.mlx_vector_array_free(vec);
         try mlx.check(mlx.mlx_eval(vec));
@@ -654,7 +654,7 @@ test "dsv41 dec wo_a: the declared launches are the wrapper's, byte for byte" {
             a.destroy(c);
         }
         c.* = .init(a, if (nax) &decl_nax else &decl, .{ .nax = nax });
-        try testing.expect(try c.prepare(.{ .rows = if (nax) 6 else 3, .n = 128, .k = HPG * HD }, .random, 7));
+        try testing.expect(try c.prepare(.{ .rows = if (nax) 6 else 2, .n = 128, .k = HPG * HD }, .random, 7));
         try c.run();
         const mine = try a.dupe(u8, c.rig.outputBytes());
         defer a.free(mine);
@@ -730,7 +730,7 @@ test "dsv41 dec wo_a: ubench" {
     const G = 8;
     const H = 64;
     const KW = 1024;
-    const S = 4;
+    const S = 8;
     const bytes: f64 = @floatFromInt(G * OL * KW * 4 + G * OL * KW / 8);
     const copies = try randomCopies(gpa, 64, G, KW);
     defer {
@@ -755,7 +755,7 @@ test "dsv41 dec wo_a: ubench" {
     const per = try sc.keep(upload(&periods, &.{RD / 2}));
     const seed = try sc.keep(upload(&sink, &.{H}));
 
-    for ([_]usize{ 1, 2, 4, decode.max_rows }) |R| {
+    for (1..decode.max_rows + 1) |R| {
         const parts = try makeParts(gpa, 5, R, H, S, HD);
         defer gpa.free(parts.pacc);
         defer gpa.free(parts.pm);

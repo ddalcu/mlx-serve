@@ -2,6 +2,7 @@
 //! column's hc expand and collapse. Launch 2: the FFN's 24 hc mixes with their Sinkhorn split, the rms-normed collapse
 //! and the router with its top K. Rows 1..6, every weight read once whatever the rows.
 
+const device = @import("../../../mlx/device.zig");
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const kc = @import("../../../sdk/testing/kernel_contract/root.zig");
@@ -12,6 +13,7 @@ const dsv41 = @import("../deepseek_v41.zig");
 const contract = @import("../contract.zig");
 const decode = @import("decode.zig");
 
+const Trunk = decode.in_proj.Trunk;
 const A = mlx.mlx_array;
 const none: A = .{ .ctx = null };
 const act: mlx.mlx_dtype = .bfloat16;
@@ -20,9 +22,9 @@ const mixes = (2 + hc) * hc;
 
 const A_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_ffn_in.metal");
 const B_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_ffn_in_post.metal");
-const HEADER = mxfp8_qmv.HEADER;
+const HEADER = mxfp8_qmv.HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_nax_header.metal");
 
-const A_INS = [_][*:0]const u8{ "oa", "w_q", "scales", "x", "spre", "spost", "scomb" };
+const A_INS = [_][*:0]const u8{ "oa", "w_q", "scales", "x", "spre", "spost", "scomb", "wo_bias" };
 /// `ctr`, `parts` and `scores` are launch 2's scratch: launch 1 zeroes the counters and writes neither of the others.
 const A_OUTS = [_][*:0]const u8{ "x1", "hv", "ctr", "parts", "logits" };
 const B_INS = [_][*:0]const u8{ "x1", "hv", "fn", "scale", "base", "w", "gate_w", "bias", "scal", "eps", "ctr", "parts", "logits" };
@@ -55,10 +57,15 @@ fn ci(v: usize) c_int {
 /// reads outweigh the weights.
 const a_nsg: usize = 8;
 const a_unroll: usize = 2;
-fn aCols(rows: usize) usize {
+pub fn useNax(rows: usize) bool {
+    return rows >= 3 and device.naxAvailable();
+}
+
+fn aCols(rows: usize, nax: bool) usize {
+    if (nax) return 4;
     return if (rows > 4) 2 else 1;
 }
-/// Launch 2: columns a mix slice, experts a router threadgroup (two simdgroups an expert), threads a threadgroup.
+/// Launch 2: columns a mix slice, experts a router threadgroup, threads a threadgroup.
 const slice_cols: usize = 128;
 const experts_tg: usize = 4;
 const b_threads: usize = 256;
@@ -76,26 +83,21 @@ pub const Dims = struct {
 
 pub const TArg = struct { name: [*:0]const u8, v: usize };
 
-fn servesA(p: Dims) bool {
-    return p.rows >= 1 and p.rows <= decode.max_rows and p.d % (a_nsg * aCols(p.rows)) == 0 and p.d >= slice_cols and p.k % (512 * a_unroll) == 0;
-}
-
-/// Floats of threadgroup memory launch 2 uses: a router threadgroup's h2 rows, the slices' partials with the reduced
-/// mixes, or the scores with their biased values.
-fn bWords(p: Dims) usize {
-    return @max(@max(rowsTg(p) * (p.d / 2 + 16), p.rows * (slices(p) + 1) * (mixes + 1)), 2 * p.rows * p.e);
+fn servesA(p: Dims, nax: bool) bool {
+    return p.rows >= 1 and p.rows <= decode.max_rows and p.d % (a_nsg * aCols(p.rows, nax)) == 0 and p.d >= slice_cols and p.k % (512 * a_unroll) == 0;
 }
 
 fn servesB(p: Dims) bool {
     if (p.rows < 1 or p.rows > decode.max_rows or p.d % 512 != 0 or p.d > 6144) return false;
     if (p.top_k < 1 or p.top_k > 32 or p.e < p.top_k) return false;
-    return 4 * bWords(p) + 16 <= 32 * 1024;
+    // The portable mix reduction stages every partial. Bound the per-lane top-k candidates too.
+    return p.rows * (slices(p) + 1) * (mixes + 1) <= 8188 and p.e <= 1024;
 }
 
 /// Whether the launches take `p` (rows 1..6, D a multiple of 512 up to 6144, K a multiple of 1024); otherwise the caller
 /// keeps today's chain.
 pub fn serves(p: Dims) bool {
-    return servesA(p) and servesB(p);
+    return servesA(p, useNax(p.rows)) and servesB(p);
 }
 
 fn slices(p: Dims) usize {
@@ -120,33 +122,33 @@ fn partsLen(p: Dims) usize {
     return p.rows * slices(p) * (mixes + 1);
 }
 
-fn gridA(p: Dims) usize {
-    return p.d / aCols(p.rows) * 32;
+fn gridA(p: Dims, nax: bool) usize {
+    return p.d / aCols(p.rows, nax) * 32;
 }
 
 fn gridB(p: Dims) usize {
     return (slices(p) + routerTgs(p)) * b_threads;
 }
 
-fn aTargs(p: Dims) [7]TArg {
+fn aTargs(p: Dims, nax: bool, q: Trunk) [9]TArg {
     return .{
-        .{ .name = "R", .v = p.rows }, .{ .name = "NSG", .v = a_nsg }, .{ .name = "NR", .v = aCols(p.rows) }, .{ .name = "U", .v = a_unroll },
+        .{ .name = "R", .v = p.rows }, .{ .name = "NSG", .v = a_nsg }, .{ .name = "NR", .v = aCols(p.rows, nax) }, .{ .name = "U", .v = a_unroll },
         .{ .name = "K", .v = p.k },    .{ .name = "D", .v = p.d },     .{ .name = "HC", .v = hc },
+        .{ .name = "BITS", .v = q.bits }, .{ .name = "GS", .v = q.gs },
     };
 }
 
-fn bTargs(p: Dims) [10]TArg {
+fn bTargs(p: Dims, nax: bool) [11]TArg {
     return .{
-        .{ .name = "R", .v = p.rows },                  .{ .name = "D", .v = p.d },         .{ .name = "E", .v = p.e },       .{ .name = "TOPK", .v = p.top_k },
-        .{ .name = "HC", .v = hc },                     .{ .name = "ITERS", .v = p.iters }, .{ .name = "P", .v = slices(p) }, .{ .name = "G", .v = routerGroups(p) },
-        .{ .name = "NORM", .v = @intFromBool(p.norm) }, .{ .name = "RG", .v = rowsTg(p) },
+        .{ .name = "R", .v = p.rows },                  .{ .name = "D", .v = p.d },         .{ .name = "E", .v = p.e },                 .{ .name = "TOPK", .v = p.top_k },
+        .{ .name = "HC", .v = hc },                     .{ .name = "ITERS", .v = p.iters }, .{ .name = "P", .v = slices(p) },           .{ .name = "G", .v = routerGroups(p) },
+        .{ .name = "NORM", .v = @intFromBool(p.norm) }, .{ .name = "RG", .v = rowsTg(p) },  .{ .name = "NAX", .v = @intFromBool(nax) },
     };
 }
 
 pub const Weights = struct {
-    /// wo_b: e4m3 words `[D, K/4]` u32 and e8m0 scales `[D, K/32]` u8.
-    wo_w: A,
-    wo_s: A,
+    /// Packed wo_b and its group parameters.
+    wo: dsv41.Lin,
     /// The FFN's hc mixes: f32 `[24, 4 D]`, `[24]`, `[24]`.
     fn_w: A,
     fn_scale: A,
@@ -194,13 +196,15 @@ fn run(comptime n: usize, sc: *dsv41.Scope, kern: mlx.mlx_fast_metal_kernel, ins
 /// Launch 1 for `p.rows` rows: wo_b over `oa` `[R, K]`, then each output column's hc expand with `x` `[R, 4, D]` and `sa`
 /// (the attention's split), and the collapse; it also zeroes launch 2's counters and sizes its scratch.
 pub fn launchA(sc: *dsv41.Scope, ks: Kernels, p: Dims, w: Weights, oa: A, x: A, sa: *const dsv41.Split) !AOut {
-    const a = try run(5, sc, ks.a, &.{ oa, w.wo_w, w.wo_s, x, sa.pre, sa.post, sa.comb }, .{
+    const nax = useNax(p.rows);
+    const fmt = Trunk.of(&w.wo, p.d, p.k) orelse return error.UnsupportedTrunk;
+    const a = try run(5, sc, ks.a, &.{ oa, w.wo.w, w.wo.s, x, sa.pre, sa.post, sa.comb, if (fmt.bits != 0) w.wo.b else oa }, .{
         .{ .shape = &.{ ci(p.rows), hc, ci(p.d) }, .dt = act },
         .{ .shape = &.{ ci(p.rows), ci(p.d) }, .dt = act },
         .{ .shape = &.{16}, .dt = .uint32 },
         .{ .shape = &.{ci(partsLen(p))}, .dt = .float32 },
         .{ .shape = &.{ ci(p.rows), ci(p.e) }, .dt = .float32 },
-    }, gridA(p), a_nsg * 32, &aTargs(p));
+    }, gridA(p, nax), a_nsg * 32, &aTargs(p, nax, fmt));
     return .{ .x1 = a[0], .hv = a[1], .ctr = a[2], .parts = a[3], .logits = a[4] };
 }
 
@@ -214,14 +218,17 @@ pub fn launchB(sc: *dsv41.Scope, ks: Kernels, p: Dims, w: Weights, a: AOut, eps:
         .{ .shape = &.{ ci(p.rows), hc, hc }, .dt = .float32 },
         .{ .shape = &.{ ci(p.rows), ci(p.top_k) }, .dt = .uint32 },
         .{ .shape = &.{ ci(p.rows), ci(p.top_k) }, .dt = .float32 },
-    }, gridB(p), b_threads, &bTargs(p));
+    }, gridB(p), b_threads, &bTargs(p, device.naxAvailable()));
     return .{ .h2 = b[0], .sf = .{ .pre = b[1], .post = b[2], .comb = b[3] }, .idx = b[4], .wts = b[5] };
 }
 
 /// wo_b, the hc expand, the FFN norm and mixes, the router and its top K; null where `serves` says no.
 pub fn launch(sc: *dsv41.Scope, ks: Kernels, p: Dims, w: Weights, oa: A, x: A, sa: *const dsv41.Split, eps: A, scal: A) !?Out {
     if (!serves(p)) return null;
-    const a = try launchA(sc, ks, p, w, oa, x, sa);
+    const a = launchA(sc, ks, p, w, oa, x, sa) catch |err| switch (err) {
+        error.UnsupportedTrunk => return null,
+        else => return err,
+    };
     const b = try launchB(sc, ks, p, w, a, eps, scal);
     return .{ .x1 = a.x1, .h2 = b.h2, .sf = b.sf, .idx = b.idx, .wts = b.wts };
 }
@@ -285,23 +292,24 @@ fn depthB(s: Shape) usize {
 
 /// wo_b over the attention output, then each column's expand and collapse. Shape: rows, D columns, K.
 const FfnA = struct {
-    pub const Params = struct {};
+    pub const Params = struct { nax: bool = false, q: Trunk = .{} };
 
     fn dims(s: Shape) Dims {
         return .{ .rows = s.rows, .d = s.n, .k = s.k };
     }
 
-    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+    pub fn geometry(params: Params, s: Shape) ?metal.Geometry {
         const p = dims(s);
-        if (!servesA(p)) return null;
+        const nax = params.nax;
+        if (!servesA(p, nax)) return null;
         // The counters, partials and scores are launch 2's scratch (launch 1 writes only the counters).
-        var g = metal.Geometry{ .grid = .{ ci(gridA(p)), 1, 1 }, .tg = .{ ci(a_nsg * 32), 1, 1 }, .unread = 0b11100 };
+        var g = metal.Geometry{ .grid = .{ ci(gridA(p, nax)), 1, 1 }, .tg = .{ ci(a_nsg * 32), 1, 1 }, .unread = 0b11100 };
         g.out(&.{ ci(p.rows), hc, ci(p.d) }, act);
         g.out(&.{ ci(p.rows), ci(p.d) }, act);
         g.out(&.{16}, .uint32);
         g.out(&.{ci(partsLen(p))}, .float32);
         g.out(&.{ ci(p.rows), ci(p.e) }, .float32);
-        for (aTargs(p)) |t| g.int(t.name, t.v);
+        for (aTargs(p, nax, params.q)) |t| g.int(t.name, t.v);
         g.dtype("T", act);
         return g;
     }
@@ -311,25 +319,31 @@ const FfnA = struct {
         const D = k.shape.n;
         const K = k.shape.k;
         const oa = try k.add(act, &.{ R, K });
-        const words = try k.add(.uint32, &.{ D, K / 4 });
-        const exps = try k.add(.uint8, &.{ D, K / 32 });
+        const fmt = k.p.q;
+        const words = try k.add(.uint32, &.{ D, fmt.words(K) });
+        const exps = try k.add(fmt.scaleType(), &.{ D, K / fmt.gs });
         const x = try k.add(act, &.{ R, hc, D });
         const pre = try k.add(.float32, &.{ R, hc });
         const post = try k.add(.float32, &.{ R, hc });
         const comb = try k.add(.float32, &.{ R, hc, hc });
+        const biases = try k.add(act, &.{ D, K / fmt.gs });
         kit.uniform(rng, oa, -1, 1);
         kit.uniform(rng, x, -3, 3);
         kit.uniform(rng, pre, 0, 1);
         kit.uniform(rng, post, 0, 2);
         kit.uniform(rng, comb, 0, 0.5);
-        for (exps) |*e| e.* = @floatFromInt(rng.intRangeAtMost(u8, 117, 121));
-        for (words) |*wd| {
-            var b: [4]u8 = undefined;
-            rng.bytes(&b);
-            for (&b) |*q| if (q.* & 0x7f == 0x7f) {
-                q.* -= 1;
-            };
-            wd.* = @floatFromInt(std.mem.readInt(u32, &b, .little));
+        if (fmt.bits != 0) {
+            fixture.affineWeights(rng, fmt, words, exps, biases, null);
+        } else {
+            for (exps) |*e| e.* = @floatFromInt(rng.intRangeAtMost(u8, 117, 121));
+            for (words) |*wd| {
+                var b: [4]u8 = undefined;
+                rng.bytes(&b);
+                for (&b) |*q| if (q.* & 0x7f == 0x7f) {
+                    q.* -= 1;
+                };
+                wd.* = @floatFromInt(std.mem.readInt(u32, &b, .little));
+            }
         }
         switch (f) {
             .random => {},
@@ -343,19 +357,25 @@ const FfnA = struct {
                 // every x1 stream and hv is that total.
                 const wf = try k.scratch().alloc(f64, D * K);
                 defer k.scratch().free(wf);
-                try contract.stressDot(rng, oa[0..K], wf, D, K, 64, 7, k.scratch());
+                // Short affine fixtures need larger cancelling terms. Even the
+                // incremented 256 is exact in bf16 and the sum fits in fp32.
+                try contract.stressDot(rng, oa[0..K], wf, D, K, if (fmt.bits == 0) 64 else 255, 7, k.scratch());
                 for (1..R) |r| @memcpy(oa[r * K ..][0..K], oa[0..K]);
-                var table: [8]u8 = undefined;
-                for (&table, 0..) |*t, c| t.* = intByte(@intCast(c));
-                for (words, 0..) |*wd, i| {
-                    var b: [4]u8 = undefined;
-                    for (&b, 0..) |*q, j| {
-                        const c = wf[4 * i + j];
-                        q.* = table[@intFromFloat(@abs(c))] | @as(u8, if (c < 0) 0x80 else 0);
+                if (fmt.bits != 0) {
+                    fixture.affineWeights(rng, fmt, words, exps, biases, wf);
+                } else {
+                    var table: [8]u8 = undefined;
+                    for (&table, 0..) |*t, c| t.* = intByte(@intCast(c));
+                    for (words, 0..) |*wd, i| {
+                        var b: [4]u8 = undefined;
+                        for (&b, 0..) |*q, j| {
+                            const c = wf[4 * i + j];
+                            q.* = table[@intFromFloat(@abs(c))] | @as(u8, if (c < 0) 0x80 else 0);
+                        }
+                        wd.* = @floatFromInt(std.mem.readInt(u32, &b, .little));
                     }
-                    wd.* = @floatFromInt(std.mem.readInt(u32, &b, .little));
+                    @memset(exps, 127);
                 }
-                @memset(exps, 127);
                 @memset(x, 0);
                 @memset(post, 1);
                 @memset(comb, 0);
@@ -373,6 +393,14 @@ const FfnA = struct {
     fn dot(k: anytype, r: usize, n: usize, t: []f64) f64 {
         const K = k.shape.k;
         var mg: f64 = 0;
+        if (k.p.q.bits != 0) {
+            fixture.affineRow(k, k.p.q, k.in(1), k.in(2), k.in(7), n, t);
+            for (t, k.in(0)[r * K ..][0..K]) |*v, x| {
+                v.* *= x;
+                mg += @abs(v.*);
+            }
+            return mg;
+        }
         for (0..K / 32) |g| {
             const sc = std.math.pow(f64, 2, k.in(2)[n * (K / 32) + g] - 127);
             for (0..32) |q| {
@@ -520,13 +548,13 @@ fn pickKey(v: f64) f64 {
 
 /// The FFN's mixes and split, the rms-normed collapse and the router. Shape: rows, D, E.
 const FfnB = struct {
-    pub const Params = struct {};
+    pub const Params = struct { nax: bool };
 
     fn dims(s: Shape) Dims {
         return .{ .rows = s.rows, .d = s.n, .e = s.k };
     }
 
-    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+    pub fn geometry(params: Params, s: Shape) ?metal.Geometry {
         const p = dims(s);
         if (!servesB(p)) return null;
         var g = metal.Geometry{ .grid = .{ ci(gridB(p)), 1, 1 }, .tg = .{ ci(b_threads), 1, 1 } };
@@ -536,7 +564,7 @@ const FfnB = struct {
         g.out(&.{ ci(p.rows), hc, hc }, .float32);
         g.out(&.{ ci(p.rows), ci(p.top_k) }, .uint32);
         g.out(&.{ ci(p.rows), ci(p.top_k) }, .float32);
-        for (bTargs(p)) |t| g.int(t.name, t.v);
+        for (bTargs(p, params.nax)) |t| g.int(t.name, t.v);
         g.dtype("T", act);
         return g;
     }
@@ -801,31 +829,55 @@ const launch_a = metal.Launch{
     .m1 = 512,
     .m2 = 512,
 };
+const launch_nax = blk: {
+    var l = launch_a;
+    l.tg_bytes = 4 * decode.max_rows * a_nsg * 32;
+    l.offline = false;
+    l.min_gen = 17;
+    break :blk l;
+};
 const launch_b = metal.Launch{
     .name = "dsv41_dec_ffn_in_post",
     .inputs = &B_INS,
     .outputs = &B_OUTS,
     .source = B_SOURCE,
-    .tg_bytes = 4 * 7728 + 4,
+    .tg_bytes = 4 * 7350 + 4,
     .m1 = 704,
     .m2 = 704,
 };
 
+const launch_b_nax = blk: {
+    var l = launch_b;
+    l.tg_bytes = 4 * decode.max_rows * (mixes + 1) + 4;
+    l.min_gen = 17;
+    l.offline = false;
+    break :blk l;
+};
+
 const nan_rule: spec.Nan = .{ .stated = "classes as float64 gives them; every output within the intervals of its roundings, the picks by the stated rule (a NaN score is picked last, lowest index first)" };
 
-pub fn register(set: *kc.Set) !void {
-    try kit.add(set, FfnA, &launch_a, .{}, .{
-        .name = "dsv41 dec ffn_in A (wo_b, expand, collapse)",
+fn addA(set: *kc.Set, comptime q: Trunk, comptime name: []const u8) !void {
+    inline for (.{ false, true }) |nax| try kit.add(set, FfnA, if (nax) &launch_nax else &launch_a, .{ .nax = nax, .q = q }, .{
+        .nax = nax,
+        .name = name ++ (if (nax) " (matrix units)" else " (wo_b, expand, collapse)"),
         .accum = .f32,
         .depth = depthA,
         .mids = 1,
         .out = .bf16,
         .nan = nan_rule,
         .tiles = .{ .{ .size = 3 }, .{ .size = 128, .step = 128, .min = 128 }, .{ .size = 1024, .step = 1024, .min = 1024 } },
-        .served = &.{ .{ .rows = 1, .n = 256, .k = 8192 }, .{ .rows = 6, .n = 256, .k = 8192 }, .{ .rows = 1, .n = 5120, .k = 8192 } },
+        .served = if (q.bits != 0) fixture.affineShapes(nax, 1, 128, 1024) else &.{ .{ .rows = 1, .n = 256, .k = 8192 }, .{ .rows = 6, .n = 256, .k = 8192 }, .{ .rows = 1, .n = 5120, .k = 8192 } },
     });
-    try kit.add(set, FfnB, &launch_b, .{}, .{
-        .name = "dsv41 dec ffn_in B (mixes, split, norm, router)",
+}
+
+pub fn register(set: *kc.Set) !void {
+    try addA(set, .{}, "dsv41 dec ffn_in A");
+    inline for (fixture.widths) |bits| inline for (fixture.groups) |gs| {
+        try addA(set, .{ .bits = bits, .gs = gs }, std.fmt.comptimePrint("dsv41 dec ffn_in A affine {d}b g{d}", .{ bits, gs }));
+    };
+    inline for (.{ false, true }) |nax| try kit.add(set, FfnB, if (nax) &launch_b_nax else &launch_b, .{ .nax = nax }, .{
+        .nax = nax,
+        .name = if (nax) "dsv41 dec ffn_in B (direct mix reduction)" else "dsv41 dec ffn_in B (mixes, split, norm, router)",
         .accum = .f32,
         .depth = depthB,
         .ops = split_ops,
@@ -848,17 +900,21 @@ pub fn register(set: *kc.Set) !void {
 
 // ── tests ──
 
-const Fixture = @import("fixture.zig").Fixture;
+const fixture = @import("fixture.zig");
+const Fixture = fixture.Fixture;
+
+pub fn servesWo(wo: *const dsv41.Lin, d: usize, k: usize) bool {
+    return Trunk.of(wo, d, k) != null;
+}
 
 pub fn weightsOf(ly: *const dsv41.Layer) Weights {
-    return .{ .wo_w = ly.wo_b.w, .wo_s = ly.wo_b.s, .fn_w = ly.hc_ffn.fn_w, .fn_scale = ly.hc_ffn.scale, .fn_base = ly.hc_ffn.base, .norm_w = ly.ffn_norm, .gate_w = ly.gate_w, .gate_bias = ly.gate_bias };
+    return .{ .wo = ly.wo_b, .fn_w = ly.hc_ffn.fn_w, .fn_scale = ly.hc_ffn.scale, .fn_base = ly.hc_ffn.base, .norm_w = ly.ffn_norm, .gate_w = ly.gate_w, .gate_bias = ly.gate_bias };
 }
 
 /// `ly` with `w` in the places today's chain reads them.
 fn layerWith(ly: *const dsv41.Layer, w: Weights) dsv41.Layer {
     var l = ly.*;
-    l.wo_b.w = w.wo_w;
-    l.wo_b.s = w.wo_s;
+    l.wo_b = w.wo;
     l.hc_ffn = .{ .fn_w = w.fn_w, .scale = w.fn_scale, .base = w.fn_base };
     l.ffn_norm = w.norm_w;
     l.gate_w = w.gate_w;
@@ -1026,9 +1082,7 @@ fn equivalence(gpa: std.mem.Allocator, fx: *Fixture, ks: Kernels, ly: *const dsv
     const out = (try launch(&sc, ks, p, w, oa, x, &sa, eps, scal)) orelse return error.Declined;
     try dsv41.evalAll(&.{ pf.x1, pf.h, pf.sp.pre, pf.sp.post, pf.sp.comb, rt.idx, rt.wts, out.x1, out.h2, out.sf.pre, out.sf.post, out.sf.comb, out.idx, out.wts });
     // Float64 truth over the dequantized wo_b.
-    var wd = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(wd);
-    try mlx.check(mlx.mlx_dequantize(&wd, w.wo_w, w.wo_s, none, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", none, .{ .value = .float32, .has_value = true }, s));
+    const wd = try ly.wo_b.dense(&sc, .float32);
     var hosts: [12][]f32 = undefined;
     const srcs = [_]A{ wd, oa, x, sa.pre, sa.post, sa.comb, w.fn_w, w.fn_scale, w.fn_base, w.norm_w, w.gate_w, w.gate_bias };
     for (srcs, &hosts) |a, *hs| hs.* = try dsv41.hostF32(a);
@@ -1087,14 +1141,27 @@ fn equivalence(gpa: std.mem.Allocator, fx: *Fixture, ks: Kernels, ly: *const dsv
     try std.testing.expect(differ <= 1);
 }
 
-test "dsv41 dec ffn_in: R = 1, 2, 4, 6 on layers 20..25 match today's wo_b, expand, norm, mixes and router, no further from float64" {
+test "dsv41 dec ffn_in: affine trunk wo_b matches the chain against float64 truth" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const ks = try build();
+    defer free(ks);
+    for ([_]u32{ 4, 5, 6, 8 }) |bits| {
+        const fx = try Fixture.init(std.testing.allocator, .{ .lo = 21, .hi = 22, .ctx = 0, .trunk_affine = bits });
+        defer fx.deinit();
+        const ly = fx.layer(21);
+        try std.testing.expect(ly.wo_b.qp.mode == .affine and ly.wo_b.qp.bits == bits and ly.wo_b.qp.group_size == 64);
+        for ([_]usize{ 1, 5, 6 }) |rows| try equivalence(std.testing.allocator, fx, ks, ly, weightsOf(ly), rows);
+    }
+}
+
+test "dsv41 dec ffn_in: R = 1..6 on layers 20..25 match today's wo_b, expand, norm, mixes and router, no further from float64" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const fx = try Fixture.init(gpa, .{ .ctx = 8 });
     defer fx.deinit();
     const ks = try build();
     defer free(ks);
-    for ([_]usize{ 21, 23 }) |li| for ([_]usize{ 1, 2, 4, 6 }) |rows| {
+    for ([_]usize{ 21, 23 }) |li| for (1..decode.max_rows + 1) |rows| {
         const ly = fx.layer(li);
         try equivalence(gpa, fx, ks, ly, weightsOf(ly), rows);
     };
@@ -1125,8 +1192,7 @@ fn normal(seed: u64, shape: []const c_int, dt: mlx.mlx_dtype, mean: f32, std_: f
 fn randomWeights(seed: u64) !Weights {
     const q = try quant(try normal(seed, &.{ 5120, 8192 }, act, 0, 0.008));
     return .{
-        .wo_w = q[0],
-        .wo_s = q[1],
+        .wo = .{ .w = q[0], .s = q[1], .qp = .{ .mode = .mxfp8, .bits = 8, .group_size = 32 } },
         .fn_w = try normal(seed + 1, &.{ mixes, hc * 5120 }, .float32, 0, 0.01),
         .fn_scale = try normal(seed + 2, &.{mixes}, .float32, 0.5, 0.1),
         .fn_base = try normal(seed + 3, &.{mixes}, .float32, 0, 0.5),
@@ -1137,10 +1203,10 @@ fn randomWeights(seed: u64) !Weights {
 }
 
 fn freeWeights(w: Weights) void {
-    for ([_]A{ w.wo_w, w.wo_s, w.fn_w, w.fn_scale, w.fn_base, w.norm_w, w.gate_w, w.gate_bias }) |a| _ = mlx.mlx_array_free(a);
+    for ([_]A{ w.wo.w, w.wo.s, w.fn_w, w.fn_scale, w.fn_base, w.norm_w, w.gate_w, w.gate_bias }) |a| _ = mlx.mlx_array_free(a);
 }
 
-test "dsv41 dec ffn_in: R = 1 and 6 at the release's 384 experts match today's chain, no further from float64" {
+test "dsv41 dec ffn_in: R = 1..6 at the release's 384 experts match today's chain, no further from float64" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     const fx = try Fixture.init(gpa, .{ .ctx = 8 });
@@ -1150,7 +1216,7 @@ test "dsv41 dec ffn_in: R = 1 and 6 at the release's 384 experts match today's c
     const w = try randomWeights(77);
     defer freeWeights(w);
     const ly = layerWith(fx.layer(21), w);
-    for ([_]usize{ 1, 6 }) |rows| try equivalence(gpa, fx, ks, &ly, w, rows);
+    for (1..decode.max_rows + 1) |rows| try equivalence(gpa, fx, ks, &ly, w, rows);
 }
 
 /// `a` and `b` hold the same bytes.
@@ -1168,26 +1234,39 @@ test "dsv41 dec ffn_in: the contract's launches write the shipped wrapper's byte
     defer free(ks);
     var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
-    var ca = kit.Case(FfnA).init(gpa, &launch_a, .{});
+    const nax = useNax(3);
+    var ca = kit.Case(FfnA).init(gpa, if (nax) &launch_nax else &launch_a, .{ .nax = nax });
     defer ca.deinit();
     try std.testing.expect(try ca.prepare(.{ .rows = 3, .n = 256, .k = 8192 }, .random, 7));
     try ca.run();
     const pa: Dims = .{ .rows = 3, .d = 256 };
     const sa: dsv41.Split = .{ .pre = ca.args[4], .post = ca.args[5], .comb = ca.args[6] };
-    const wa: Weights = .{ .wo_w = ca.args[1], .wo_s = ca.args[2], .fn_w = none, .fn_scale = none, .fn_base = none, .norm_w = none, .gate_w = none, .gate_bias = none };
+    const wa: Weights = .{ .wo = .{ .w = ca.args[1], .s = ca.args[2], .qp = .{ .mode = .mxfp8, .bits = 8, .group_size = 32 } }, .fn_w = none, .fn_scale = none, .fn_base = none, .norm_w = none, .gate_w = none, .gate_bias = none };
     const a = try launchA(&sc, ks, pa, wa, ca.args[0], ca.args[3], &sa);
     try std.testing.expect(try sameBytes(&ca.rig, a.x1, ca.rig.output(0)));
     try std.testing.expect(try sameBytes(&ca.rig, a.hv, ca.rig.output(1)));
-    var cb = kit.Case(FfnB).init(gpa, &launch_b, .{});
+    var cb = kit.Case(FfnB).init(gpa, &launch_b, .{ .nax = nax });
     defer cb.deinit();
     try std.testing.expect(try cb.prepare(.{ .rows = 3, .n = 5120, .k = 384 }, .random, 9));
     try cb.run();
     const pb: Dims = .{ .rows = 3 };
-    const wb: Weights = .{ .wo_w = none, .wo_s = none, .fn_w = cb.args[2], .fn_scale = cb.args[3], .fn_base = cb.args[4], .norm_w = cb.args[5], .gate_w = cb.args[6], .gate_bias = cb.args[7] };
+    const wb: Weights = .{ .wo = .{ .w = none }, .fn_w = cb.args[2], .fn_scale = cb.args[3], .fn_base = cb.args[4], .norm_w = cb.args[5], .gate_w = cb.args[6], .gate_bias = cb.args[7] };
     const ab: AOut = .{ .x1 = cb.args[0], .hv = cb.args[1], .ctr = cb.args[10], .parts = cb.args[11], .logits = cb.args[12] };
     const b = try launchB(&sc, ks, pb, wb, ab, cb.args[9], cb.args[8]);
     const got = [_]A{ b.h2, b.sf.pre, b.sf.post, b.sf.comb, b.idx, b.wts };
     for (got, 0..) |g, i| try std.testing.expect(try sameBytes(&cb.rig, g, cb.rig.output(i)));
+}
+
+test "dsv41 dec ffn_in: vector and matrix dispatches pass kernel contract gates 1-4" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const testing = std.testing;
+    var set = kc.Set.init(testing.allocator);
+    defer set.deinit();
+    try register(&set);
+    var tally: kc.gates.Tally = .{};
+    try kc.gates.runAll(testing.allocator, set.kernels.items, 0xc0de, &tally);
+    try testing.expectEqual(@as(usize, 0), tally.problems());
+    try testing.expectEqual(set.kernels.items.len, tally.kernels + tally.skipped);
 }
 
 // ── ubench ──
@@ -1298,7 +1377,7 @@ const Bench = struct {
     }
 };
 
-test "dsv41 dec ffn_in: ubench, R = 1 and 6 against today's chain over 2.3 GB of distinct weights" {
+test "dsv41 dec ffn_in: ubench, R = 1..6 against today's chain over 2.3 GB of distinct weights" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     if (!decode.ubenchOn()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
@@ -1320,7 +1399,7 @@ test "dsv41 dec ffn_in: ubench, R = 1 and 6 against today's chain over 2.3 GB of
     const eps = try dsv41.hcEps(&sc, fx.m);
     const scal = mlx.mlx_array_new_data(&[_]f32{fx.m.cfg.router_scaling_factor}, &[_]c_int{1}, 1, .float32);
     try sc.items.append(sc.a, scal);
-    for ([_]usize{ 1, 6 }) |rows| {
+    for (1..decode.max_rows + 1) |rows| {
         const x = try fx.stream(rows);
         defer _ = mlx.mlx_array_free(x);
         const cpre = try fx.cpre(rows);

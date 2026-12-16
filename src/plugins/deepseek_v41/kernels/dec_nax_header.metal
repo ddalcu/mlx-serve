@@ -25,7 +25,7 @@ METAL_FUNC dsv41_nax_first dsv41_nax_head(const thread dsv41_nax_rows& r) {
 
 // Chunk c of the lane's weights is at `w[j][WSTEP c]` (uint4), its scale at `s[j][SSTEP c]`, its 16 activations (two uint4
 // of bf16) at `x[XSTEP c]` and the next one.
-template <int NCH, int WSTEP, int SSTEP, int XSTEP, typename XP>
+template <int NCH, int WSTEP, int SSTEP, int XSTEP, bool Ahead = true, typename XP>
 METAL_FUNC void dsv41_nax_mxfp8(thread float (&acc)[16], const thread dsv41_nax_rows& r, const thread dsv41_nax_first& f, XP x, bool live) {
   constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc, metal::execution_simdgroup> op;
@@ -42,7 +42,7 @@ METAL_FUNC void dsv41_nax_mxfp8(thread float (&acc)[16], const thread dsv41_nax_
   for (int c = 0; c < NCH; ++c) {
     uint4 qn[4], xn[2];
     uint en[4];
-    if (c + 1 < NCH) {
+    if (Ahead && c + 1 < NCH) {
       for (int j = 0; j < 4; ++j) { qn[j] = r.w[j][WSTEP * (c + 1)]; en[j] = uint(r.s[j][SSTEP * (c + 1)]); }
       xn[0] = x[XSTEP * (c + 1)];
       xn[1] = x[XSTEP * (c + 1) + 1];
@@ -73,10 +73,135 @@ METAL_FUNC void dsv41_nax_mxfp8(thread float (&acc)[16], const thread dsv41_nax_
       op.run(ct_a, ct_b, ct_c);
     }
     if (c + 1 < NCH) {
-      for (int j = 0; j < 4; ++j) { q[j] = qn[j]; e[j] = en[j]; }
-      xv[0] = xn[0];
-      xv[1] = xn[1];
+      if constexpr (Ahead) {
+        for (int j = 0; j < 4; ++j) { q[j] = qn[j]; e[j] = en[j]; }
+        xv[0] = xn[0];
+        xv[1] = xn[1];
+      } else {
+        for (int j = 0; j < 4; ++j) { q[j] = r.w[j][WSTEP * (c + 1)]; e[j] = uint(r.s[j][SSTEP * (c + 1)]); }
+        xv[0] = x[XSTEP * (c + 1)];
+        xv[1] = x[XSTEP * (c + 1) + 1];
+      }
     }
   }
   for (short i = 0; i < 16; ++i) acc[i] = ct_c[i];
+}
+
+// A lane owns 16 consecutive codes.
+// Every chunk fits a single quant group. Realign odd 5-bit chunks from
+// the high half of the first word, never reading beyond the last word.
+struct dsv41_affine_chunk {
+  uint4 q;
+  bfloat2 sb;
+};
+
+template <int Bits, int Group>
+METAL_FUNC dsv41_affine_chunk dsv41_load(const device uint* words, const device bfloat* scales,
+                                        const device bfloat* biases, uint at) {
+  const device uint* p = words + ((at / 16 * Bits) >> 1);
+  uint4 q;
+  if constexpr (Bits == 8) {
+    q = *(const device uint4*)p;
+  } else if constexpr (Bits == 4) {
+    q = uint4(*(const device uint2*)p, 0u, 0u);
+  } else {
+    const uint3 v = uint3(*(const device packed_uint3*)p);
+    q = uint4(v, 0u);
+    if constexpr (Bits == 5) {
+      const uint3 odd = (v >> 16) | (uint3(v.yz, 0u) << 16);
+      q.xyz = metal::select(v, odd, bool3((at & 16u) != 0));
+    }
+  }
+  return {q, bfloat2(scales[at / Group], biases[at / Group])};
+}
+
+template <int Bits>
+METAL_FUNC float4 dsv41_affine4(const thread dsv41_affine_chunk& chunk, int t) {
+  const int bit = t * 4 * Bits, wi = bit >> 5, shift = bit & 31;
+  uint packed = chunk.q[wi] >> shift;
+  if (shift + 4 * Bits > 32) packed |= chunk.q[wi + 1] << (32 - shift);
+  const uint4 codes = (uint4(packed) >> uint4(0, Bits, 2 * Bits, 3 * Bits)) & ((1u << Bits) - 1u);
+  return metal::fma(float4(codes), float4(float(chunk.sb.x)), float4(float(chunk.sb.y)));
+}
+
+// in_proj keeps eight activations per lane. Neighbors load adjacent
+// output rows, then exchange the packed half each needs from the other.
+template <int Bits, int Group, int Width>
+METAL_FUNC void dsv41_load_pair(const device uint* words, const device bfloat* scales,
+    const device bfloat* biases, uint row, uint t, thread dsv41_affine_chunk* dst) {
+  const bool odd = t & 1u;
+  const auto chunk = dsv41_load<Bits, Group>(words, scales, biases, (row + (t & 1u)) * Width + (t >> 1) * 16);
+  const uint2 lo = chunk.q.xy;
+  uint2 hi;
+  if constexpr (Bits == 8) hi = chunk.q.zw;
+  else if constexpr (Bits == 4 || Bits == 0) hi = chunk.q.yz;
+  else hi = (chunk.q.yz >> (8 * Bits - 32)) | (chunk.q.zw << (64 - 8 * Bits));
+  const uint2 peer = metal::simd_shuffle_xor(odd ? lo : hi, 1);
+  const bfloat2 sb = as_type<bfloat2>(metal::simd_shuffle_xor(as_type<uint>(chunk.sb), 1));
+  dst[0] = {uint4(odd ? peer : lo, 0u, 0u), odd ? sb : chunk.sb};
+  dst[1] = {uint4(odd ? hi : peer, 0u, 0u), odd ? chunk.sb : sb};
+}
+
+// MLX use_qmv_mma switches to bf16 weight fragments at four rows for
+// 4-bit and six for the other affine widths. Below that crossover, keep
+// the residual to approximate the vector path's fp32 dequantization.
+constexpr bool dsv41_keep_low(int bits, int rows) { return rows < (bits == 4 ? 4 : 6); }
+
+// The residual fragment competes with the next tile for registers.
+// Only wo_b has room to prefetch with both fragments live.
+template <int Bits, int Group, int Width, int Split, int Rows, bool Ahead = !dsv41_keep_low(Bits, Rows), typename XP>
+METAL_FUNC void dsv41_nax_affine(thread float (&acc)[16], const device uint* words,
+    const device bfloat* scales, const device bfloat* biases, XP x, uint row, uint k, bool live) {
+  constexpr auto desc = matmul2d_descriptor(16, 32, 16, false, true, true, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc, metal::execution_simdgroup> op;
+  auto a = op.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto b = op.template get_right_input_cooperative_tensor<bfloat, bfloat, float>();
+  auto c = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a)>, metal::remove_addrspace_t<decltype(b)>, float>();
+  constexpr bool keep_low = dsv41_keep_low(Bits, Rows);
+  for (short i = 0; i < 16; ++i) c[i] = 0.0f;
+  for (short i = 0; i < 8; ++i) a[i] = bfloat(0.0f);
+  constexpr uint step = 64 * Split;
+  dsv41_affine_chunk cur[4];
+  if constexpr (Ahead) {
+    for (int j = 0; j < 4; ++j)
+      cur[j] = dsv41_load<Bits, Group>(words, scales, biases, (row + 8 * j) * Width + k);
+  }
+  #pragma clang loop unroll(disable)
+  for (uint base = k; base < Width; base += step) {
+    dsv41_affine_chunk next[4];
+    if constexpr (Ahead) {
+      if (base + step < Width) for (int j = 0; j < 4; ++j)
+        next[j] = dsv41_load<Bits, Group>(words, scales, biases, (row + 8 * j) * Width + base + step);
+    } else {
+      for (int j = 0; j < 4; ++j)
+        cur[j] = dsv41_load<Bits, Group>(words, scales, biases, (row + 8 * j) * Width + base);
+    }
+    #pragma unroll
+    for (int t = 0; t < 4; ++t) {
+      const uint col = base + 4 * t;
+      if (live) for (int i = 0; i < 4; ++i) a[i] = x[col + i];
+      bfloat residual[16];
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        const float4 v = dsv41_affine4<Bits>(cur[j], t);
+        for (int i = 0; i < 4; ++i) {
+          const bfloat hi = bfloat(v[i]);
+          b[4 * j + i] = hi;
+          if constexpr (keep_low) residual[4 * j + i] = bfloat(v[i] - float(hi));
+        }
+      }
+      op.run(a, b, c);
+      if constexpr (keep_low) {
+        // Nonfinite inputs have already contributed with the weight's sign.
+        // A zero or opposite-signed residual must not turn infinity into NaN.
+        for (int i = 0; i < 4; ++i) if (!metal::isfinite(float(a[i]))) a[i] = bfloat(0.0f);
+        for (int i = 0; i < 16; ++i) b[i] = residual[i];
+        op.run(a, b, c);
+      }
+    }
+    if constexpr (Ahead) {
+      if (base + step < Width) for (int j = 0; j < 4; ++j) cur[j] = next[j];
+    }
+  }
+  for (short i = 0; i < 16; ++i) acc[i] = c[i];
 }
