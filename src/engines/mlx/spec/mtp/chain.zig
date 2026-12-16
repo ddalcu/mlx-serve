@@ -1050,7 +1050,11 @@ const LazyRig = struct {
         g.max_tokens = max_tokens;
         var ids: std.ArrayList(u32) = .empty;
         errdefer ids.deinit(a);
+        // A perfect copy can use lookup for every round. Exercise a head round first.
+        const lookup = mtp_lookup_override;
+        defer mtp_lookup_override = lookup;
         while (!g.done and g.completion_tokens < max_tokens) {
+            mtp_lookup_override = if (ids.items.len == 0) false else lookup;
             const r = (try g.nextMtp(a)) orelse break;
             defer a.free(r.tokens);
             try ids.appendSlice(a, r.tokens);
@@ -1113,6 +1117,9 @@ test "lazy predraft: a failure after the lazy dispatch leaves the head committed
     depth_bounds.active = .{ .min = 3, .max = 3 };
     mtp_lazy_predraft_override = true;
     defer mtp_lazy_predraft_override = null;
+    // The injected error needs a lazy head dispatch, which a lookup round skips.
+    mtp_lookup_override = false;
+    defer mtp_lookup_override = null;
     var buf: [192]u32 = undefined;
     const slot = try MtpChainTestSlot.init(a, io, &rig.xfm, &rig.tok, LazyRig.prompt(&buf), 3);
     defer slot.deinit(a);
