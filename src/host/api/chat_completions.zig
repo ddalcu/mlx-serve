@@ -786,9 +786,7 @@ pub fn handleChatCompletions(
 
     var max_tokens_desc_buf: [MAX_TOKENS_DESC_LEN]u8 = undefined;
     log.info("POST /v1/chat/completions ({d} msgs, max_tokens={s}, temp={d:.2}, top_p={d:.2}, top_k={d}, stream={}, thinking={}, sys={d}b, user={d}b, tools={d}b, tool_msgs={d}) \n", .{ messages.items.len, describeMaxTokens(&max_tokens_desc_buf, max_tokens, max_tokens_origin), temperature, top_p, top_k, is_stream, enable_thinking, system_chars, user_chars, tools_len, tool_msg_count });
-    var preview_buf: [80]u8 = undefined;
-    const preview = log.sanitizePreview(&preview_buf, last_msg.content);
-    log.info("  > \"{s}{s}\"\n", .{ preview, if (last_msg.content.len > preview_buf.len) "..." else "" });
+    log.promptPreview(last_msg.content);
 
     const cache_key = requestCacheKey(root);
     if (export_mode) {

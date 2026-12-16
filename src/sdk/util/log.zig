@@ -272,8 +272,9 @@ pub fn atLevel(level: Level, comptime fmt: []const u8, args: anytype) void {
 }
 
 /// Copy up to `dst.len` bytes of `src` for a single-line log preview without splitting a trailing
-/// UTF-8 sequence. Maps `\r`/`\n`/`\t` to `' '` and any other control byte (`< 0x20` or `0x7f`)
-/// to `'?'` so NUL bytes and ANSI escapes never corrupt log files or terminals.
+/// UTF-8 sequence. Maps `\r`/`\n`/`\t` to `' '` and any other ASCII control byte (`< 0x20` or
+/// `0x7f`) or UTF-8 C1 control (`U+0080`–`U+009F`) to `'?'` so NUL bytes and terminal escapes
+/// never corrupt log files or terminals.
 pub fn sanitizePreview(dst: []u8, src: []const u8) []const u8 {
     var n = @min(dst.len, src.len);
     if (n < src.len and n > 0 and (src[n] & 0xC0) == 0x80) {
@@ -283,14 +284,32 @@ pub fn sanitizePreview(dst: []u8, src: []const u8) []const u8 {
             n = back - 1;
         }
     }
-    for (src[0..n], 0..) |b, i| {
-        dst[i] = switch (b) {
+    var out: usize = 0;
+    var i: usize = 0;
+    while (i < n) {
+        const b = src[i];
+        if (b == 0xC2 and i + 1 < n and src[i + 1] >= 0x80 and src[i + 1] <= 0x9F) {
+            dst[out] = '?';
+            out += 1;
+            i += 2;
+            continue;
+        }
+        dst[out] = switch (b) {
             '\r', '\n', '\t' => ' ',
             0x00...0x08, 0x0b...0x0c, 0x0e...0x1f, 0x7f => '?',
             else => b,
         };
+        out += 1;
+        i += 1;
     }
-    return dst[0..n];
+    return dst[0..out];
+}
+
+/// Log a sanitized single-line prompt preview (at most 80 bytes, with `...` when truncated).
+pub fn promptPreview(src: []const u8) void {
+    var buf: [80]u8 = undefined;
+    const preview = sanitizePreview(&buf, src);
+    info("  > \"{s}{s}\"\n", .{ preview, if (src.len > buf.len) "..." else "" });
 }
 
 // ── Tests ──
@@ -465,18 +484,23 @@ test "enabled/atLevel: the level check a caller can ask BEFORE building its argu
     atLevel(.info, "written {d}\n", .{2});
 }
 
-test "sanitizePreview strips NUL, ANSI escapes, control bytes, and respects UTF-8 boundaries" {
+test "sanitizePreview strips NUL, ANSI escapes, C0/C1 controls, and respects UTF-8 boundaries" {
     var buf: [80]u8 = undefined;
 
     try testing.expectEqualStrings("", sanitizePreview(&buf, ""));
     try testing.expectEqualStrings("a?b?c d e f?", sanitizePreview(&buf, "a\x00b\x1bc\rd\ne\tf\x7f"));
     try testing.expectEqualStrings("?[31mred?[0m", sanitizePreview(&buf, "\x1b[31mred\x1b[0m"));
+    // UTF-8 C1 controls (U+0080..U+009F, e.g. CSI \xc2\x9b) map to '?', while U+00A0+ stay intact.
+    try testing.expectEqualStrings("?31mred??", sanitizePreview(&buf, "\xc2\x9b31mred\xc2\x80\xc2\x9f"));
+    try testing.expectEqualStrings("\xc2\xa0\xc2\xa9", sanitizePreview(&buf, "\xc2\xa0\xc2\xa9"));
 
     // Multi-byte UTF-8 sequence straddling the buffer cap is dropped intact instead of split.
     var small: [2]u8 = undefined;
     try testing.expectEqualStrings("a", sanitizePreview(&small, "a\xc3\xa9"));
+    try testing.expectEqualStrings("a", sanitizePreview(&small, "a\xc2\x9b"));
     var exact: [3]u8 = undefined;
     try testing.expectEqualStrings("a\xc3\xa9", sanitizePreview(&exact, "a\xc3\xa9"));
+    try testing.expectEqualStrings("a?", sanitizePreview(&exact, "a\xc2\x9b"));
     var emoji_cut: [3]u8 = undefined;
     try testing.expectEqualStrings("a", sanitizePreview(&emoji_cut, "a\xf0\x9f\x98\x80"));
 }
