@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+"""Run against a fresh Nemotron server with --metrics --model-max-concurrent <id>=1:1:2.
+
+    tests/test_model_queue.py http://127.0.0.1:11234 recording.wav
+
+Use a recording with speech past 185 s, so word timing requires multiple pieces.
+"""
+import concurrent.futures
+import http.client
+import json
+from pathlib import Path
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+
+def main(base, clip):
+    def get(path):
+        with urllib.request.urlopen(base + path, timeout=10) as response:
+            return response.read()
+
+    model, = [m for m in json.loads(get("/v1/models"))["data"]
+              if m["loaded"] and "transcription" in m["capabilities"]]
+    name = model["id"]
+    assert model["meta"]["max_concurrent"] == 1
+
+    def counts():
+        lines = dict(line.split() for line in get("/metrics").decode().splitlines()
+                     if line.startswith("mlx_serve:model_requests_"))
+        return tuple(int(lines[f'mlx_serve:model_requests_{key}{{model="{name}"}}'])
+                     for key in ("in_flight", "queued", "rejected_total"))
+
+    def wait_for(expected):
+        end = time.monotonic() + 5
+        while (actual := counts()) != expected:
+            assert time.monotonic() < end, (actual, expected)
+            time.sleep(.02)
+
+    def transcribe():
+        fields = {"model": name, "temperature": "0", "response_format": "verbose_json",
+                  "timestamp_granularities[]": "word"}
+        data = b"".join(f'--audio\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+                        for k, v in fields.items())
+        data += (b'--audio\r\nContent-Disposition: form-data; name="file"; filename="clip.wav"\r\n'
+                 b'Content-Type: audio/wav\r\n\r\n' + Path(clip).read_bytes() + b'\r\n--audio--\r\n')
+        req = urllib.request.Request(base + "/v1/audio/transcriptions", data,
+                                     {"Content-Type": "multipart/form-data; boundary=audio"})
+        with urllib.request.urlopen(req, timeout=600) as response:
+            return json.load(response)
+
+    def submit():
+        conn = http.client.HTTPConnection(urllib.parse.urlsplit(base).netloc, timeout=10)
+        conn.request("POST", "/v1/chat/completions",
+                     json.dumps({"model": name, "messages": [{"role": "user", "content": "Hi"}]}),
+                     {"Content-Type": "application/json"})
+        return conn
+
+    def rejected(conn, reason):
+        with conn.getresponse() as response:
+            assert response.status == 429 and int(response.getheader("Retry-After")) >= 1
+            error = json.load(response)["error"]
+            assert error["type"] == "rate_limit_error" and error["reason"] == reason, error
+            assert name in error["message"] and "limit 1" in error["message"], error
+            print("PASS", reason, error["message"])
+        conn.close()
+
+    wait_for((0, 0, 0))
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        speech = pool.submit(transcribe)
+        wait_for((1, 0, 0))
+        dropped = submit()
+        wait_for((1, 1, 0))
+        rejected(submit(), "queue_full")
+        dropped.close()
+        wait_for((1, 0, 1))
+        start = time.monotonic()
+        rejected(submit(), "queue_timeout")
+        assert 1.9 <= time.monotonic() - start < 5
+        while not speech.done():
+            active, queued, rejected_count = counts()
+            assert active <= 1 and queued == 0 and rejected_count == 2
+            time.sleep(.05)
+        result = speech.result()
+        assert result["text"] and result["words"][-1]["end"] > 185
+    wait_for((0, 0, 2))
+    print("PASS queued disconnect, one slot for a multi-piece transcript and no leaked slots")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 3:
+        print("SKIP pass server URL and a long speech WAV")
+        sys.exit(0)
+    main(*sys.argv[1:])

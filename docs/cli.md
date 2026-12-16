@@ -41,6 +41,14 @@ mlx-serve --model ~/models/Qwen3.5-4B-Q4_K_M.gguf --serve
 
 `mlx-serve --help` lists every flag. Defaults are `--host 0.0.0.0 --port 11234`.
 
+### Limit requests for a model
+
+Use the local model's `id` from `GET /v1/models`. For example, `--model-max-concurrent local/Nemotron-3.5-Transcribe-30B-A4B-8bit=16` allows 16 active requests and 64 waiting for up to 120 seconds. Use `=16:32:60` for 32 waiting and a 60-second timeout, or `=16:0` for immediate rejection when all slots are busy. Repeat the flag for other IDs.
+
+After reading the body and resolving aliases, the server admits requests in FIFO order before loading the model. A slot covers the entire HTTP response, including all transcription pieces or streamed events. Waiting clients retain their request bodies and leave the queue on disconnect. Status and model management calls stay available. A full queue or an expired wait returns HTTP 429 with `Retry-After: 1` and an error reason of `queue_full` or `queue_timeout`.
+
+Check `meta.max_concurrent` in `/v1/models`. With `--metrics`, each configured ID has a `model` label on `mlx_serve:model_requests_in_flight`, `mlx_serve:model_requests_queued` and `mlx_serve:model_requests_rejected_total`.
+
 ## One-shot, without a server
 
 ```bash
@@ -100,6 +108,7 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--llama-ubatch N` | libllama's 512 | llama.cpp prefill batch in tokens; 1024-2048 prefill faster, mostly on MoE, for more scratch memory |
 | `--tokenize-cache-entries N` | `4` | Chat-template + tokenize cache size |
 | `--max-concurrent N` | `1` | Sizes the request queue (N + 32 wait before a new one blocks) and caps how many decoders a long prefill admits a newcomer beside; concurrent requests batch-decode either way |
+| `--model-max-concurrent ID=N[:QUEUE[:TIMEOUT_SECS]]` | unlimited | [Limit HTTP requests for a local model](#limit-requests-for-a-model), independently of the shared queue. Repeat once per ID. |
 | `--prefill-decode-share S` | `0.25` | Wall-time fraction (0..0.9) decoding streams keep during another request's prefill; the prefill runs 1024-token chunks meanwhile and admits small newcomers at its chunk boundaries (`X-MLX-Priority: high` requests from this machine up to 8192 uncached tokens). `0` = the old schedule. |
 | `--prefix-cache-entries N` | `32` | Shared-prefix KV cache entry cap (`0` disables prefix reuse) |
 | `--prefix-cache-mem N{KB,MB,GB}` | `2 GB`, or one session at the working context on hybrid (Qwen3.5+, GLM-5.3-Flash, Nemotron-H, LFM2, Ling), sliding-ring (Laguna, gpt-oss, Gemma 4) and qwen4_exp models when larger | Shared-prefix KV cache memory cap |

@@ -48,6 +48,8 @@ pub var active_conn_threads = std.atomic.Value(u32).init(0);
 /// otherwise. Gates the gauge-sampler thread and the /metrics + /metrics.json
 /// routes. When null, `/metrics*` return 503, which the console reads as "metrics off".
 pub var g_metrics: ?*instr.Metrics = null;
+/// Built once from argv. Queue addresses are stable for the lifetime of the server.
+pub var model_queues: std.StringHashMapUnmanaged(@import("model_queue.zig").Queue) = .empty;
 /// Optional global API key (`--api-key`). When set, every NON-LOOPBACK request
 /// (i.e. from another machine over the network) except the `/health` probe and
 /// CORS preflight requires the key — the OpenAI/Anthropic/Ollama APIs AND the

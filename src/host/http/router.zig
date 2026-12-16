@@ -11,6 +11,7 @@ const lan_mod = @import("../lan/lan.zig");
 const multipart = @import("multipart.zig");
 const ws_mod = @import("ws.zig");
 const http_server = @import("server.zig");
+const model_queue = @import("model_queue.zig");
 const request_model = @import("../api/request_model.zig");
 
 const Conn = @import("conn.zig").Conn;
@@ -387,6 +388,7 @@ pub fn handleConnection(
             var out: std.Io.Writer.Allocating = .init(allocator);
             defer out.deinit();
             try instr.renderPrometheus(m, &out.writer);
+            try model_queue.renderPrometheus(stream.io, &out.writer);
             // Quiet: don't dump the ~3 KB scrape body every 2 s at debug level.
             try sendResponseQuiet(stream, "200 OK", "text/plain; version=0.0.4; charset=utf-8", out.written());
         } else {
@@ -674,6 +676,35 @@ pub fn handleConnection(
             return;
         }
     }
+    const status_read = isStatusRoute(method, path);
+    const queue = if (!status_read and http_server.model_queues.count() != 0) blk: {
+        // A headless server can promote a different default while we wait. Load the id we admitted.
+        if (requested_model_id.len == 0 or std.mem.eql(u8, requested_model_id, "mlx-serve")) {
+            registry.mutex.lockUncancelable(stream.io);
+            requested_model_id = registry.default_id;
+            registry.mutex.unlock(stream.io);
+            if (requested_model_id.len == 0)
+                return sendEnsureLoadedError(allocator, stream, scheduler, requested_model_id, error.NoDefaultModel);
+        }
+        break :blk http_server.model_queues.getPtr(requested_model_id);
+    } else null;
+    if (queue) |q| switch (q.acquire(stream)) {
+        .admitted => {},
+        .cancelled => return,
+        .full, .timeout => |result| {
+            @import("errors.zig").countRejected();
+            const full = result == .full;
+            const message = try std.fmt.allocPrint(allocator, "Model {s} has a concurrency limit {d}. The request queue {s}.", .{
+                requested_model_id, q.limit, if (full) "is full" else "timed out",
+            });
+            defer allocator.free(message);
+            return @import("errors.zig").sendErrorResponseWithReason(allocator, stream, "429 Too Many Requests", "rate_limit_error", message, 429, if (full) "queue_full" else "queue_timeout");
+        },
+    };
+    defer if (queue) |q| {
+        stream.flush() catch {};
+        q.release(stream.io);
+    };
     const lm = scheduler.ensureLoaded(requested_model_id) catch |err| {
         // Headless gen-only boot (media models resident, no default chat
         // model): /props keeps answering with the live memory counters —
@@ -686,7 +717,6 @@ pub fn handleConnection(
         return;
     };
     // A status read must not look like use — see `isStatusRoute`.
-    const status_read = isStatusRoute(method, path);
     defer if (status_read) scheduler.releaseStatus(lm) else scheduler.release(lm);
 
     // ── Phase C: handlers take `lm` directly and extract their own
@@ -1312,7 +1342,7 @@ test "POST /tokenize on an evicted model reloads via ensureLoaded before touchin
     try std.testing.expect(std.mem.indexOf(u8, out, "model_load_failed") != null);
 }
 
-test "--strict-model-ids answers an unknown model id 404 in each API's error shape" {
+test "--strict-model-ids answers 404 in each API's error shape and fallback obeys the default model queue" {
     const mlx_engine = @import("../engines/mlx.zig");
     const cpu_state = @import("../registry/cpu_state.zig");
     const a = std.testing.allocator;
@@ -1357,7 +1387,7 @@ test "--strict-model-ids answers an unknown model id 404 in each API's error sha
             try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
             var conn: Conn = undefined;
             Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } }, std.testing.io);
-            const body = "{\"model\":\"gpt-4o\",\"max_tokens\":1,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+            const body = "{\"model\":\"gpt-4o\",\"max_tokens\":1,\"prompt\":\"hi\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
             var req_buf: [512]u8 = undefined;
             const req = try std.fmt.bufPrint(&req_buf, "POST {s} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ route, body.len, body });
             _ = std.c.send(sv[1], req.ptr, req.len, 0);
@@ -1401,6 +1431,23 @@ test "--strict-model-ids answers an unknown model id 404 in each API's error sha
     const fallback = try ask.reply("/v1/chat/completions", &resp);
     try std.testing.expect(std.mem.indexOf(u8, fallback, "model_load_failed") != null);
     try std.testing.expectEqual(@as(u64, 1), metrics.model_fallback_total.load());
+
+    // Refuse at the HTTP boundary even when the model would fail to load.
+    const queues = &http_server.model_queues;
+    defer queues.clearAndFree(a);
+    try queues.put(a, "m", .{ .limit = 1, .capacity = 0, .timeout_ms = 5, .counts = .{ .in_flight = 1 } });
+    for ([_][]const u8{ "/v1/chat/completions", "/v1/completions", "/v1/audio/transcriptions", "/v1/decisions", "/v1/embeddings" }) |route| {
+        const out = try ask.reply(route, &resp);
+        try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 429 Too Many Requests\r\n"));
+        try std.testing.expect(std.mem.indexOf(u8, out, "\r\nRetry-After: 1\r\n") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "\"type\":\"rate_limit_error\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "queue_full") != null);
+    }
+    queues.getPtr("m").?.capacity = 1;
+    const expired = try ask.reply("/v1/embeddings", &resp);
+    try std.testing.expect(std.mem.startsWith(u8, expired, "HTTP/1.1 429 "));
+    try std.testing.expect(std.mem.indexOf(u8, expired, "\r\nRetry-After: 1\r\n") != null);
+    try std.testing.expect(std.mem.indexOf(u8, expired, "queue_timeout") != null);
 }
 
 test "POST /v1/unload-model with if_idle refuses busy or loading models with 409 and unloads idle models" {
