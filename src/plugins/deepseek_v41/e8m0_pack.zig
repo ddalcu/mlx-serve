@@ -168,30 +168,18 @@ fn top3(hist: *const [256]u32) [3]u8 {
     return best_v;
 }
 
-/// Losslessly encode a contiguous `[n_experts, rows, groups]` E8M0 byte slice.
-pub fn encodeHost(a: std.mem.Allocator, raw: []const u8, n_experts: u32, rows: u32, groups: u32) !Encoded {
-    if (n_experts == 0 or rows == 0 or groups == 0) return error.InvalidScaleShape;
-    const expert_scales_u64 = @as(u64, rows) * groups;
-    if (expert_scales_u64 > std.math.maxInt(u32)) return error.ScaleShapeOverflow;
-    const total_u64 = @as(u64, n_experts) * expert_scales_u64;
-    if (raw.len != total_u64) return error.InvalidScaleLength;
+const max_encode_workers: usize = 16;
 
-    const expert_scales: u32 = @intCast(expert_scales_u64);
-    const expert_code_bytes: u32 = @intCast((expert_scales_u64 + 3) / 4);
-    const blocks_per_expert: u32 = @intCast((expert_scales_u64 + block_scales - 1) / block_scales);
-    const total_blocks_u64 = @as(u64, n_experts) * blocks_per_expert;
-    if (total_blocks_u64 >= std.math.maxInt(u32)) return error.ScaleShapeOverflow;
-
-    const codes = try a.alloc(u8, @as(usize, n_experts) * expert_code_bytes);
-    errdefer a.free(codes);
-    const lut = try a.alloc(u32, n_experts);
-    errdefer a.free(lut);
-    const offsets = try a.alloc(u32, @intCast(total_blocks_u64 + 1));
-    errdefer a.free(offsets);
-
-    // Pass 1: per-expert histogram, LUT (or raw fallback for high-escape outliers), and exact payload size.
-    var total_escapes: u64 = 0;
-    for (0..n_experts) |e| {
+fn encodePass1Range(
+    raw: []const u8,
+    lut: []u32,
+    esc_words: []u32,
+    expert_scales: u32,
+    expert_code_bytes: u32,
+    e_start: usize,
+    e_end: usize,
+) void {
+    for (e_start..e_end) |e| {
         const src = raw[e * expert_scales ..][0..expert_scales];
         var hist: [256]u32 = @splat(0);
         for (src) |b| hist[b] += 1;
@@ -202,24 +190,33 @@ pub fn encodeHost(a: std.mem.Allocator, raw: []const u8, n_experts: u32, rows: u
         const esc_count: u32 = expert_scales - covered;
         if (expert_scales >= raw_min_scales and @as(u64, esc_count) * raw_escape_den > @as(u64, expert_scales) * raw_escape_num) {
             lut[e] = lut_flag_raw;
-            total_escapes += expert_code_bytes;
+            esc_words[e] = expert_code_bytes;
         } else {
             lut[e] = @as(u32, t[0]) | (@as(u32, t[1]) << 8) | (@as(u32, t[2]) << 16);
-            total_escapes += esc_count;
+            esc_words[e] = esc_count;
         }
     }
-    if (total_escapes > std.math.maxInt(u32)) return error.ScaleShapeOverflow;
+}
 
-    const escapes = try a.alloc(u32, @intCast(total_escapes));
-    errdefer a.free(escapes);
-
-    // Pass 2: pack 2-bit codes and sorted per-block escape entries (or raw words for outlier experts).
-    var esc_at: u32 = 0;
-    for (0..n_experts) |e| {
+fn encodePass2Range(
+    raw: []const u8,
+    codes: []u8,
+    lut: []const u32,
+    offsets: []u32,
+    escapes: []u32,
+    esc_bases: []const u32,
+    expert_scales: u32,
+    expert_code_bytes: u32,
+    blocks_per_expert: u32,
+    e_start: usize,
+    e_end: usize,
+) void {
+    for (e_start..e_end) |e| {
         const src = raw[e * expert_scales ..][0..expert_scales];
         const dst = codes[e * expert_code_bytes ..][0..expert_code_bytes];
         const lv = lut[e];
         const blk_base = e * blocks_per_expert;
+        var esc_at: u32 = esc_bases[e];
         if ((lv & lut_flag_raw) != 0) {
             @memset(dst, 0);
             const raw_base = esc_at;
@@ -310,8 +307,96 @@ pub fn encodeHost(a: std.mem.Allocator, raw: []const u8, n_experts: u32, rows: u
             p = end;
         }
     }
-    offsets[offsets.len - 1] = esc_at;
-    std.debug.assert(esc_at == escapes.len);
+}
+
+/// Losslessly encode a contiguous `[n_experts, rows, groups]` E8M0 byte slice.
+pub fn encodeHost(a: std.mem.Allocator, raw: []const u8, n_experts: u32, rows: u32, groups: u32) !Encoded {
+    const workers: usize = if (n_experts >= 8 and raw.len >= 512 * 1024)
+        @min(@min(n_experts, max_encode_workers), @max(1, std.Thread.getCpuCount() catch 1))
+    else
+        1;
+    return encodeHostWorkers(a, raw, n_experts, rows, groups, workers);
+}
+
+fn encodeHostWorkers(a: std.mem.Allocator, raw: []const u8, n_experts: u32, rows: u32, groups: u32, req_workers: usize) !Encoded {
+    if (n_experts == 0 or rows == 0 or groups == 0) return error.InvalidScaleShape;
+    const expert_scales_u64 = @as(u64, rows) * groups;
+    if (expert_scales_u64 > std.math.maxInt(u32)) return error.ScaleShapeOverflow;
+    const total_u64 = @as(u64, n_experts) * expert_scales_u64;
+    if (raw.len != total_u64) return error.InvalidScaleLength;
+
+    const expert_scales: u32 = @intCast(expert_scales_u64);
+    const expert_code_bytes: u32 = @intCast((expert_scales_u64 + 3) / 4);
+    const blocks_per_expert: u32 = @intCast((expert_scales_u64 + block_scales - 1) / block_scales);
+    const total_blocks_u64 = @as(u64, n_experts) * blocks_per_expert;
+    if (total_blocks_u64 >= std.math.maxInt(u32)) return error.ScaleShapeOverflow;
+
+    const codes = try a.alloc(u8, @as(usize, n_experts) * expert_code_bytes);
+    errdefer a.free(codes);
+    const lut = try a.alloc(u32, n_experts);
+    errdefer a.free(lut);
+    const offsets = try a.alloc(u32, @intCast(total_blocks_u64 + 1));
+    errdefer a.free(offsets);
+
+    const esc_words = try a.alloc(u32, n_experts);
+    defer a.free(esc_words);
+    const esc_bases = try a.alloc(u32, n_experts);
+    defer a.free(esc_bases);
+
+    const workers: usize = @min(@min(@as(usize, n_experts), max_encode_workers), @max(1, req_workers));
+    const chunk: usize = (n_experts + workers - 1) / workers;
+
+    // Pass 1: per-expert histogram, LUT (or raw fallback for high-escape outliers), and exact payload size.
+    if (workers <= 1) {
+        encodePass1Range(raw, lut, esc_words, expert_scales, expert_code_bytes, 0, n_experts);
+    } else {
+        var threads: [max_encode_workers]?std.Thread = @splat(null);
+        var w: usize = 0;
+        while (w + 1 < workers) : (w += 1) {
+            const lo = w * chunk;
+            if (lo >= n_experts) break;
+            const hi = @min(lo + chunk, n_experts);
+            threads[w] = std.Thread.spawn(.{}, encodePass1Range, .{ raw, lut, esc_words, expert_scales, expert_code_bytes, lo, hi }) catch blk: {
+                encodePass1Range(raw, lut, esc_words, expert_scales, expert_code_bytes, lo, hi);
+                break :blk null;
+            };
+        }
+        const tail_lo = (workers - 1) * chunk;
+        if (tail_lo < n_experts) encodePass1Range(raw, lut, esc_words, expert_scales, expert_code_bytes, tail_lo, n_experts);
+        for (threads) |maybe_t| if (maybe_t) |t| t.join();
+    }
+
+    var total_escapes: u64 = 0;
+    for (0..n_experts) |e| {
+        if (total_escapes > std.math.maxInt(u32)) return error.ScaleShapeOverflow;
+        esc_bases[e] = @intCast(total_escapes);
+        total_escapes += esc_words[e];
+    }
+    if (total_escapes > std.math.maxInt(u32)) return error.ScaleShapeOverflow;
+
+    const escapes = try a.alloc(u32, @intCast(total_escapes));
+    errdefer a.free(escapes);
+
+    // Pass 2: pack 2-bit codes and sorted per-block escape entries (or raw words for outlier experts).
+    if (workers <= 1) {
+        encodePass2Range(raw, codes, lut, offsets, escapes, esc_bases, expert_scales, expert_code_bytes, blocks_per_expert, 0, n_experts);
+    } else {
+        var threads: [max_encode_workers]?std.Thread = @splat(null);
+        var w: usize = 0;
+        while (w + 1 < workers) : (w += 1) {
+            const lo = w * chunk;
+            if (lo >= n_experts) break;
+            const hi = @min(lo + chunk, n_experts);
+            threads[w] = std.Thread.spawn(.{}, encodePass2Range, .{ raw, codes, lut, offsets, escapes, esc_bases, expert_scales, expert_code_bytes, blocks_per_expert, lo, hi }) catch blk: {
+                encodePass2Range(raw, codes, lut, offsets, escapes, esc_bases, expert_scales, expert_code_bytes, blocks_per_expert, lo, hi);
+                break :blk null;
+            };
+        }
+        const tail_lo = (workers - 1) * chunk;
+        if (tail_lo < n_experts) encodePass2Range(raw, codes, lut, offsets, escapes, esc_bases, expert_scales, expert_code_bytes, blocks_per_expert, tail_lo, n_experts);
+        for (threads) |maybe_t| if (maybe_t) |t| t.join();
+    }
+    offsets[offsets.len - 1] = @intCast(total_escapes);
 
     return .{
         .n_experts = n_experts,
@@ -523,6 +608,36 @@ test "dsv41 e8m0_pack: malformed escape offsets or missing escape entry are reje
     try testing.expectEqualSlices(u8, mix_raw, mix_dec);
     mix_enc.offsets[mix_enc.blocks_per_expert] = @intCast(mix_enc.escapes.len);
     try testing.expectError(error.CorruptPackedScales, decodeHost(&mix_enc, mix_dec));
+}
+
+test "dsv41 e8m0_pack: parallel worker encoding is bit-identical to single-threaded encoding" {
+    const a = testing.allocator;
+    const n_exp: u32 = 17;
+    const rows: u32 = 257;
+    const groups: u32 = 18;
+    const per: usize = @as(usize, rows) * groups;
+    const raw = try a.alloc(u8, @as(usize, n_exp) * per);
+    defer a.free(raw);
+    for (0..n_exp) |e| {
+        const dst = raw[e * per ..][0..per];
+        for (dst, 0..) |*b, i| {
+            b.* = if (e % 5 == 0 and i % 11 == 0)
+                @intCast((i * 13 + e * 7) & 0xFF)
+            else if (i % 701 == 0)
+                @intCast(100 + (e % 20))
+            else
+                @intCast(120 + ((i + e) % 3));
+        }
+    }
+    // Bar: multi-worker encode matches 1-worker encode byte for byte across mixed compressed and raw-outlier experts.
+    var s1 = try encodeHostWorkers(a, raw, n_exp, rows, groups, 1);
+    defer s1.deinit(a);
+    var s4 = try encodeHostWorkers(a, raw, n_exp, rows, groups, 4);
+    defer s4.deinit(a);
+    try testing.expectEqualSlices(u8, s1.codes, s4.codes);
+    try testing.expectEqualSlices(u32, s1.lut, s4.lut);
+    try testing.expectEqualSlices(u32, s1.offsets, s4.offsets);
+    try testing.expectEqualSlices(u32, s1.escapes, s4.escapes);
 }
 
 test "dsv41 e8m0_pack: packArray declines incompressible banks when require_savings is set" {

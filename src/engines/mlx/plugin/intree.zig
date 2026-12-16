@@ -47,6 +47,11 @@ pub fn dsv41(xfm: *const Transformer) ?*v41plugin.Module {
     return if (served(b.table, @import("../../../plugins/deepseek_v41/config.zig").plugin.name)) v41plugin.moduleOf(b.model) else null;
 }
 
+/// Exact resident weight bytes saved by in-RAM packing after load (0 for models without packed scales).
+pub fn packedScaleSavedBytes(xfm: *const Transformer) u64 {
+    return if (dsv41(xfm)) |m| m.packedScaleSavedBytes() else 0;
+}
+
 /// The DeepSeek-V4.1 live state of each slot behind `ctxs` and its identity, for a DSpark group round
 /// (`spec/dspark_group.zig`); false where the module runs no batch or a slot has none.
 pub fn dsv41States(xfm: *const Transformer, ctxs: []const *ForwardCtx, states: []*v41plugin.State, gens: []u64) bool {

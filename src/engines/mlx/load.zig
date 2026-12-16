@@ -29,6 +29,7 @@ const json_text = @import("../../sdk/util/json_text.zig");
 const status = @import("../../host/status.zig");
 const Transformer = transformer_mod.Transformer;
 const plugin_driver = @import("plugin/driver.zig");
+const intree = @import("plugin/intree.zig");
 const distributed = @import("cluster/distributed.zig");
 const plugin_head = @import("plugin/head.zig");
 const plugin_media = @import("plugin/media.zig");
@@ -263,13 +264,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // leaks in — then re-pin and re-decide so the hot-cache clamp and the forward read the
     // measured width.
     const resident_delta = mlxActiveBytes() -| live_before;
-    // Lazy weights under-read the delta (unmaterialized arrays hold nothing yet): a non-streamed pack's
-    // resident can never come out under its on-disk bytes, so floor there. A streamed bank is exempt —
-    // resident under the pack's size is its whole point.
-    params.config.measured_resident = if (params.config.caps().streamed_weights)
-        resident_delta
-    else
-        @max(resident_delta, model_bytes);
+    const streamed_weights = params.config.caps().streamed_weights;
+    const outside_plugin = if (params.config.plugin) |pb| pb.outside else false;
+    const packed_saved: u64 = if (streamed_weights or outside_plugin) 0 else intree.packedScaleSavedBytes(xfm_ptr);
+    params.config.measured_resident = measuredResidentBytes(streamed_weights, resident_delta, model_bytes, packed_saved);
     params.config.pinned_prefill_chunk = 0;
     // The served bound re-decides only when this load decided it: a remembered record keeps
     // its number — a reload's context never moves with the memory of that moment (#1365).
@@ -1100,6 +1098,14 @@ fn mtpBill(sch: *Scheduler, params: anytype) struct { u64, u64 } {
     return .{ mtp_bytes, coarse_bytes };
 }
 
+/// Post-load resident bytes billed to `measured_resident`: streamed banks keep `resident_delta` directly;
+/// non-streamed packs floor at `model_bytes -| packed_saved_bytes` so lazy loads do not under-bill while
+/// exact in-RAM packing savings remain spendable by `sizedResident` and `decideServedContext`.
+pub fn measuredResidentBytes(streamed: bool, resident_delta: u64, model_bytes: u64, packed_saved_bytes: u64) u64 {
+    if (streamed) return resident_delta;
+    return @max(resident_delta, model_bytes -| packed_saved_bytes);
+}
+
 /// The served context of an MLX load, before the plugin opens: from static inputs (the model's own resident bill
 /// under the context ceiling), the remembered record when the key holds. A streamed bank's is its grant at load.
 /// `declined`: the Neural Engine was wanted and the GPU serves it instead.
@@ -1455,4 +1461,18 @@ test "installRetainedCpuState: persists DFlash drafter_ctx_bytes_per_token acros
     cfg3.drafter_ctx_bytes_per_token = expected;
     installRetainedCpuState(&entry, .{ .config = cfg3, .tok = null, .chat_config = null }, null);
     try testing.expectEqual(@as(u64, 0), entry.config.?.drafter_ctx_bytes_per_token);
+}
+
+test "load: measuredResidentBytes credits exact packed scale savings while keeping lazy-load floor" {
+    const model_bytes: u64 = 300 << 30;
+    const saved: u64 = 12 << 30;
+    // Bar: non-streamed load with no packing still floors at full on-disk model_bytes.
+    try testing.expectEqual(model_bytes, measuredResidentBytes(false, 100 << 30, model_bytes, 0));
+    // Bar: exact post-pack savings lower the floor so sizedResident credits the freed unified memory.
+    try testing.expectEqual(model_bytes - saved, measuredResidentBytes(false, model_bytes - saved, model_bytes, saved));
+    try testing.expectEqual(model_bytes - saved, measuredResidentBytes(false, 100 << 30, model_bytes, saved));
+    // Bar: if live delta exceeds the lowered floor, the higher measured delta is preserved.
+    try testing.expectEqual(model_bytes - (saved / 2), measuredResidentBytes(false, model_bytes - (saved / 2), model_bytes, saved));
+    // Bar: streamed packs remain exempt from the disk-size floor.
+    try testing.expectEqual(@as(u64, 40 << 30), measuredResidentBytes(true, 40 << 30, model_bytes, saved));
 }
