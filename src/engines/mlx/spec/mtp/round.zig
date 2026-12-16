@@ -96,6 +96,8 @@ pub const MtpRoundState = struct {
     accept_q: mlx.mlx_array = .{ .ctx = null },
     accept_defer: mlx.mlx_array = .{ .ctx = null },
     corr: mlx.mlx_array = .{ .ctx = null },
+    /// Prepared via `gumbel_reject.exactPointMassVerify` (`corr` holds `[1+m]` exact target draws).
+    exact_pm_fused: bool = false,
 
     pub fn deinit(self: *MtpRoundState, allocator: std.mem.Allocator) void {
         self.chain.deinit(allocator);
@@ -121,6 +123,7 @@ pub const MtpRoundState = struct {
 
     /// Drop the group-prepared Phase-4 terms, so the row's finish builds its own.
     pub fn releasePreparedAccept(self: *MtpRoundState) void {
+        self.exact_pm_fused = false;
         inline for (.{ &self.accept_p, &self.accept_q, &self.accept_defer, &self.corr }) |slot| {
             if (slot.ctx != null) {
                 _ = mlx.mlx_array_free(slot.*);
@@ -639,80 +642,97 @@ pub fn mtpGroupAcceptBatchable(params: []const SamplingParams) bool {
     return sampleRowsHomogeneous(params) and !sampleRowsAnySeed(params);
 }
 
-/// Phase 4 for the sampled rows of a group, built together: ONE
-/// `probsAllPositions` over their joined verify logits — the block the
-/// lm_head already projected in one go — and each row's accept graph on the
-/// group's single async eval, instead of a build-wait-build staircase per
-/// row. Declines (every row then builds its own in `mtpRoundFinish`) when
-/// the rows do not share one sampler, any row is seeded, or a row was
-/// padded past `1 + m`.
+/// Phase 4 for the sampled rows of a group, built together: fused Metal
+/// typical / exact point-mass rows prepare independently (even with differing
+/// samplers, seeds, or group padding), and any remaining sampled rows share
+/// ONE `groupProbsBlock` when homogeneous, unseeded, and unpadded.
 pub fn mtpGroupSampledAccept(
     gens: []const *Generator,
     states: []const *MtpRoundState,
     eval_vec: mlx.mlx_vector_array,
     s: mlx.mlx_stream,
 ) !void {
-    var rows: [MTP_GROUP_ROWS_MAX]usize = undefined;
-    var params: [MTP_GROUP_ROWS_MAX]SamplingParams = undefined;
-    var k: usize = 0;
+    const fused_gpu_ok = mlx.streamIsGpu(s) and !mlx.virtualGpu() and mlx.metalKernelsAvailable();
+    var rem_rows: [MTP_GROUP_ROWS_MAX]usize = undefined;
+    var rem_params: [MTP_GROUP_ROWS_MAX]SamplingParams = undefined;
+    var rem_k: usize = 0;
+
+    // Pass 1: per-row fused GPU verification has no homogeneous/unseeded/unpadded restriction.
     for (gens, states, 0..) |gen, st, i| {
         if (gen.sampling.temperature <= 0.01 or gen.mtp_serial_accept) continue;
-        if (st.chain.m == 0 or st.verify_len != 1 + st.chain.m) return;
-        rows[k] = i;
-        params[k] = gen.sampling;
-        k += 1;
-    }
-    if (k == 0 or !mtpGroupAcceptBatchable(params[0..k])) return;
-
-    // Fused GPU typical verification skips the joined full-vocab f32 softmax block.
-    const all_fused_typical = mlx.streamIsGpu(s) and !mlx.virtualGpu() and mlx.metalKernelsAvailable() and blk: {
-        for (rows[0..k]) |i| {
-            if (gens[i].acceptPrefixFor(states[i].chain.lookup) != mtp_acceptance.typicalPrefix or
-                states[i].verify_len > gumbel_reject.MAX_ROWS) break :blk false;
-        }
-        break :blk true;
-    };
-    if (all_fused_typical) {
-        for (rows[0..k]) |i| {
-            const gen = gens[i];
-            const st = states[i];
-            const m = st.chain.m;
-            const draft_1d = try concatDraftIds1d(st.chain.draft_arrs, m, s);
-            defer _ = mlx.mlx_array_free(draft_1d);
+        const m = st.chain.m;
+        if (m == 0) continue;
+        const accept_fn = gen.acceptPrefixFor(st.chain.lookup);
+        const can_typical = fused_gpu_ok and accept_fn == mtp_acceptance.typicalPrefix and 1 + m <= gumbel_reject.MAX_ROWS;
+        const can_exact_pm = fused_gpu_ok and accept_fn == mtp_acceptance.exactPrefix and st.chain.q_probs == null and 1 + m <= gumbel_reject.MAX_ROWS;
+        if (can_typical or can_exact_pm) {
+            var sliced_logits: mlx.mlx_array = .{ .ctx = null };
+            defer if (sliced_logits.ctx != null) {
+                _ = mlx.mlx_array_free(sliced_logits);
+            };
+            const live_logits = if (st.verify_len != 1 + m) blk: {
+                const vsh = mlx.getShape(st.verify_logits);
+                sliced_logits = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_slice(&sliced_logits, st.verify_logits, &.{ 0, 0, 0 }, 3, &.{ vsh[0], @intCast(1 + m), vsh[2] }, 3, &.{ 1, 1, 1 }, 3, s));
+                break :blk sliced_logits;
+            } else st.verify_logits;
             var tv_keys: [gumbel_reject.MAX_ROWS][2]u32 = undefined;
             typicalVerifyKeys(&gen.prng, gen.mtpSamplingDraw(gen.sampling), tv_keys[0 .. 1 + m]);
-            const tv = try gumbel_reject.typicalVerify(
-                st.verify_logits,
-                draft_1d,
-                m,
-                gen.sampling,
-                gen.mtp_accept_param.value,
-                gen.mtp_accept_param.eps,
-                tv_keys[0 .. 1 + m],
-                s,
-            );
-            st.accept_p = tv.accept_p;
-            st.accept_q = tv.accept_floor;
-            st.corr = tv.corr_samples;
-            _ = mlx.mlx_vector_array_append_value(eval_vec, st.accept_p);
-            _ = mlx.mlx_vector_array_append_value(eval_vec, st.accept_q);
-            _ = mlx.mlx_vector_array_append_value(eval_vec, st.corr);
+            if (can_typical) {
+                const draft_1d = try concatDraftIds1d(st.chain.draft_arrs, m, s);
+                defer _ = mlx.mlx_array_free(draft_1d);
+                const tv = try gumbel_reject.typicalVerify(
+                    live_logits,
+                    draft_1d,
+                    m,
+                    gen.sampling,
+                    gen.mtp_accept_param.value,
+                    gen.mtp_accept_param.eps,
+                    tv_keys[0 .. 1 + m],
+                    s,
+                );
+                st.accept_p = tv.accept_p;
+                st.accept_q = tv.accept_floor;
+                st.corr = tv.corr_samples;
+                _ = mlx.mlx_vector_array_append_value(eval_vec, st.accept_p);
+                _ = mlx.mlx_vector_array_append_value(eval_vec, st.accept_q);
+                _ = mlx.mlx_vector_array_append_value(eval_vec, st.corr);
+            } else {
+                st.corr = try gumbel_reject.exactPointMassVerify(
+                    live_logits,
+                    m,
+                    gen.sampling,
+                    tv_keys[0 .. 1 + m],
+                    s,
+                );
+                st.exact_pm_fused = true;
+                _ = mlx.mlx_vector_array_append_value(eval_vec, st.corr);
+            }
+            continue;
         }
-        return;
+        rem_rows[rem_k] = i;
+        rem_params[rem_k] = gen.sampling;
+        rem_k += 1;
     }
 
-    // Offsets of each sampled row in the block, ascending: the projection's
+    if (rem_k == 0) return;
+    for (rem_rows[0..rem_k]) |i| {
+        if (states[i].verify_len != 1 + states[i].chain.m) return;
+    }
+    if (!mtpGroupAcceptBatchable(rem_params[0..rem_k])) return;
+
+    // Offsets of each remaining sampled row in the block, ascending: the projection's
     // own `offset += row.seq` walk, which is why the joined array can stand
     // in for the concatenation whenever every row of it is sampled.
     var offs: [MTP_GROUP_ROWS_MAX]c_int = undefined;
     var total: c_int = 0;
-    for (rows[0..k], 0..) |i, j| {
+    for (rem_rows[0..rem_k], 0..) |i, j| {
         offs[j] = total;
         total += @intCast(states[i].verify_len);
     }
 
     const joined = states[0].group_logits;
-    const use_joined = k == gens.len and joined.ctx != null and
+    const use_joined = rem_k == gens.len and joined.ctx != null and
         mlx.getShape(joined).len == 3 and mlx.getShape(joined)[1] == total;
     var block = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(block);
@@ -720,15 +740,15 @@ pub fn mtpGroupSampledAccept(
         try mlx.check(mlx.mlx_array_set(&block, joined));
     } else {
         var parts: [MTP_GROUP_ROWS_MAX]mlx.mlx_array = undefined;
-        for (rows[0..k], 0..) |i, j| parts[j] = states[i].verify_logits;
-        const vec = mlx.mlx_vector_array_new_data(&parts, k);
+        for (rem_rows[0..rem_k], 0..) |i, j| parts[j] = states[i].verify_logits;
+        const vec = mlx.mlx_vector_array_new_data(&parts, rem_k);
         defer _ = mlx.mlx_vector_array_free(vec);
         try mlx.check(mlx.mlx_concatenate_axis(&block, vec, 1, s));
     }
 
-    const probs = try groupProbsBlock(block, params[0], s);
+    const probs = try groupProbsBlock(block, rem_params[0], s);
     defer _ = mlx.mlx_array_free(probs);
-    for (rows[0..k], 0..) |i, j| {
+    for (rem_rows[0..rem_k], 0..) |i, j| {
         const st = states[i];
         const row_probs = try groupProbsRow(probs, offs[j], st.verify_len, s);
         defer _ = mlx.mlx_array_free(row_probs);
@@ -1736,4 +1756,105 @@ test "cold grouped MTP rounds detach and resume exactly like solo heads" {
         try MtpChainTestSlot.equal(rg.mtp_hist_stash.?.ids, bg.mtp_hist_stash.?.ids, xfm.s, "cold resumed stash ids");
         try MtpChainTestSlot.equal(rg.mtp_hist_stash.?.hidden, bg.mtp_hist_stash.?.hidden, xfm.s, "cold resumed stash hidden");
     }
+}
+
+test "mtpGroupSampledAccept: prepares heterogeneous, seeded, padded typical and exact-PM rows on one eval_vec" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const V: usize = 32;
+
+    var g0: Generator = undefined;
+    var g1: Generator = undefined;
+    g0.penalty_counts = .{};
+    g1.penalty_counts = .{};
+    g0.sampling = .{ .temperature = 0.7, .top_p = 0.95, .top_k = 20 };
+    g1.sampling = .{ .temperature = 0.9, .top_p = 0.95, .top_k = 20, .seed = 42, .draw = 1 };
+    g0.mtp_serial_accept = false;
+    g1.mtp_serial_accept = false;
+    g0.mtp_accept_prefix = mtp_acceptance.typicalPrefix;
+    g1.mtp_accept_prefix = mtp_acceptance.exactPrefix;
+    g0.mtp_accept_param = .{ .value = 0.2, .eps = 1.0 };
+    g1.mtp_accept_param = .{};
+    g0.prng = std.Random.DefaultPrng.init(11);
+    g1.prng = std.Random.DefaultPrng.init(22);
+
+    // Row 0: typical, m=1 padded to verify_len=3 (pad row puts huge logit at id=31 which must not leak).
+    // Row 1: exact point-mass (q_probs == null), m=2, verify_len=3.
+    var l0_data: [3 * V]f32 = @splat(-10.0);
+    l0_data[0 * V + 5] = 8.0;
+    l0_data[1 * V + 9] = 8.0;
+    l0_data[2 * V + 31] = 20.0; // pad row
+    var l1_data: [3 * V]f32 = @splat(-10.0);
+    l1_data[0 * V + 3] = 8.0;
+    l1_data[1 * V + 7] = 8.0;
+    l1_data[2 * V + 11] = 8.0;
+
+    const l0 = mlx.mlx_array_new_data(&l0_data, &[_]c_int{ 1, 3, V }, 3, .float32);
+    defer _ = mlx.mlx_array_free(l0);
+    const l1 = mlx.mlx_array_new_data(&l1_data, &[_]c_int{ 1, 3, V }, 3, .float32);
+    defer _ = mlx.mlx_array_free(l1);
+
+    const d0_v: i32 = 5;
+    const d1a_v: i32 = 3;
+    const d1b_v: i32 = 7;
+    var d0_arr = [_]mlx.mlx_array{mlx.mlx_array_new_data(&d0_v, &[_]c_int{1}, 1, .int32)};
+    defer _ = mlx.mlx_array_free(d0_arr[0]);
+    var d1_arr = [_]mlx.mlx_array{
+        mlx.mlx_array_new_data(&d1a_v, &[_]c_int{1}, 1, .int32),
+        mlx.mlx_array_new_data(&d1b_v, &[_]c_int{1}, 1, .int32),
+    };
+    defer for (d1_arr) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+
+    var st0: MtpRoundState = undefined;
+    st0.chain.m = 1;
+    st0.chain.lookup = false;
+    st0.chain.draft_arrs = &d0_arr;
+    st0.chain.q_probs = null;
+    st0.verify_len = 3; // padded past 1 + m = 2
+    st0.verify_logits = l0;
+    st0.group_logits = .{ .ctx = null };
+    st0.accept_p = .{ .ctx = null };
+    st0.accept_q = .{ .ctx = null };
+    st0.accept_defer = .{ .ctx = null };
+    st0.corr = .{ .ctx = null };
+    st0.exact_pm_fused = false;
+    defer st0.releasePreparedAccept();
+
+    var st1: MtpRoundState = undefined;
+    st1.chain.m = 2;
+    st1.chain.lookup = false;
+    st1.chain.draft_arrs = &d1_arr;
+    st1.chain.q_probs = null;
+    st1.verify_len = 3;
+    st1.verify_logits = l1;
+    st1.group_logits = .{ .ctx = null };
+    st1.accept_p = .{ .ctx = null };
+    st1.accept_q = .{ .ctx = null };
+    st1.accept_defer = .{ .ctx = null };
+    st1.corr = .{ .ctx = null };
+    st1.exact_pm_fused = false;
+    defer st1.releasePreparedAccept();
+
+    const eval_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(eval_vec);
+    try mtpGroupSampledAccept(&.{ &g0, &g1 }, &.{ &st0, &st1 }, eval_vec, s);
+    try testing.expect(st0.accept_p.ctx != null and st0.accept_q.ctx != null and st0.corr.ctx != null);
+    try testing.expect(!st0.exact_pm_fused);
+    try testing.expect(st1.exact_pm_fused and st1.corr.ctx != null and st1.accept_p.ctx == null);
+    try mlx.check(mlx.mlx_eval(eval_vec));
+
+    const c0 = mlx.mlx_array_data_int32(st0.corr) orelse return error.MlxArrayDataNull;
+    const ap0 = mlx.mlx_array_data_float32(st0.accept_p) orelse return error.MlxArrayDataNull;
+    try testing.expectEqualSlices(c_int, &.{2}, mlx.getShape(st0.corr));
+    try testing.expectEqual(@as(i32, 5), c0[0]);
+    try testing.expectEqual(@as(i32, 9), c0[1]);
+    try testing.expect(ap0[0] > 0.99);
+
+    const c1 = mlx.mlx_array_data_int32(st1.corr) orelse return error.MlxArrayDataNull;
+    try testing.expectEqualSlices(c_int, &.{3}, mlx.getShape(st1.corr));
+    try testing.expectEqual(@as(i32, 3), c1[0]);
+    try testing.expectEqual(@as(i32, 7), c1[1]);
+    try testing.expectEqual(@as(i32, 11), c1[2]);
 }

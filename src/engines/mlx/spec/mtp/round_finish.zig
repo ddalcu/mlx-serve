@@ -22,11 +22,9 @@ const mtpLazyPredraftAllowedFor = @import("chain.zig").mtpLazyPredraftAllowedFor
 const mtpRetained = @import("round.zig").mtpRetained;
 const mtpStopPrefix = @import("round.zig").mtpStopPrefix;
 const probsAllPositions = @import("../../sampling/spec_sampling.zig").probsAllPositions;
-const guardedResidualRows = @import("../../sampling/spec_sampling.zig").guardedResidualRows;
 const gumbel_reject = @import("../../sampling/gumbel_reject.zig");
 const concatDraftIds1d = @import("batched_graph.zig").concatDraftIds1d;
 const typicalVerifyKeys = @import("batched_graph.zig").typicalVerifyKeys;
-const seedKey = @import("../../sampling/lazy.zig").seedKey;
 const verifyArgmax = @import("../verify.zig").verifyArgmax;
 const RoundBoundary = struct {
     accepted: u32,
@@ -120,12 +118,6 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     const stochastic = self.sampling.temperature > 0.01 and !self.mtp_serial_accept;
     const vl_shape = mlx.getShape(verify_logits);
 
-    var per_pos_probs: ?[]mlx.mlx_array = null;
-    var per_pos_probs_n: usize = 0;
-    defer if (per_pos_probs) |slots| {
-        for (slots[0..per_pos_probs_n]) |arr| _ = mlx.mlx_array_free(arr);
-        allocator.free(slots);
-    };
     var accept_p_vec = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(accept_p_vec);
     var accept_q_vec: mlx.mlx_array = .{ .ctx = null };
@@ -136,14 +128,7 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     defer if (accept_defer_vec.ctx != null) {
         _ = mlx.mlx_array_free(accept_defer_vec);
     };
-    var corr_samples: ?[]mlx.mlx_array = null;
-    var corr_samples_n: usize = 0;
-    defer if (corr_samples) |slots| {
-        for (slots[0..corr_samples_n]) |arr| _ = mlx.mlx_array_free(arr);
-        allocator.free(slots);
-    };
-    // Batched-corrections path: ONE [1+m] pre-sampled correction array
-    // instead of the per-position corr_samples slots.
+    // Pre-sampled [1+m] correction/target-draw array.
     var corr_batch: mlx.mlx_array = .{ .ctx = null };
     defer if (corr_batch.ctx != null) {
         _ = mlx.mlx_array_free(corr_batch);
@@ -151,10 +136,13 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
 
     // The group already built and dispatched this row's Phase 4 with the rest
     // of the round (`mtpGroupSampledAccept`); nothing here but the handover.
-    const prepared = stochastic and st.accept_p.ctx != null;
+    const prepared = stochastic and (st.accept_p.ctx != null or (st.exact_pm_fused and st.corr.ctx != null));
+    var exact_pm_fused = prepared and st.exact_pm_fused;
     if (prepared) {
-        _ = mlx.mlx_array_free(accept_p_vec);
-        accept_p_vec = st.accept_p;
+        if (st.accept_p.ctx != null) {
+            _ = mlx.mlx_array_free(accept_p_vec);
+            accept_p_vec = st.accept_p;
+        }
         accept_q_vec = st.accept_q;
         accept_defer_vec = st.accept_defer;
         corr_batch = st.corr;
@@ -162,14 +150,17 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         st.accept_q = .{ .ctx = null };
         st.accept_defer = .{ .ctx = null };
         st.corr = .{ .ctx = null };
+        st.exact_pm_fused = false;
     } else if (stochastic) {
         // A group-padded row filters only the 1+m positions it reads.
         var live_logits = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(live_logits);
         try mlx.check(mlx.mlx_slice(&live_logits, verify_logits, &.{ 0, 0, 0 }, 3, &.{ vl_shape[0], @intCast(1 + m), vl_shape[2] }, 3, &.{ 1, 1, 1 }, 3, s));
-        const use_fused_typical = self.acceptPrefixFor(chain.lookup) == mtp_acceptance.typicalPrefix and
-            1 + m <= gumbel_reject.MAX_ROWS and
+        const fused_gpu_ok = 1 + m <= gumbel_reject.MAX_ROWS and
             mlx.streamIsGpu(s) and !mlx.virtualGpu() and mlx.metalKernelsAvailable();
+        const accept_fn_p4 = self.acceptPrefixFor(chain.lookup);
+        const use_fused_typical = fused_gpu_ok and accept_fn_p4 == mtp_acceptance.typicalPrefix;
+        const use_fused_exact_pm = fused_gpu_ok and accept_fn_p4 == mtp_acceptance.exactPrefix and q_probs == null;
         if (use_fused_typical) {
             const draft_1d = try concatDraftIds1d(draft_arrs, m, s);
             defer _ = mlx.mlx_array_free(draft_1d);
@@ -196,6 +187,24 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
                 Once.logged = true;
                 log.info("[mtp-accept] fused typical verify kernel engaged\n", .{});
             }
+        } else if (use_fused_exact_pm) {
+            var tv_keys: [gumbel_reject.MAX_ROWS][2]u32 = undefined;
+            typicalVerifyKeys(&self.prng, self.mtpSamplingDraw(self.sampling), tv_keys[0 .. 1 + m]);
+            corr_batch = try gumbel_reject.exactPointMassVerify(
+                live_logits,
+                m,
+                self.sampling,
+                tv_keys[0 .. 1 + m],
+                s,
+            );
+            exact_pm_fused = true;
+            const Once = struct {
+                var logged = false;
+            };
+            if (!Once.logged) {
+                Once.logged = true;
+                log.info("[mtp-accept] fused exact point-mass verify kernel engaged\n", .{});
+            }
         } else {
             const probs_all = try probsAllPositions(live_logits, self.sampling, s);
             defer _ = mlx.mlx_array_free(probs_all);
@@ -213,116 +222,6 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
             accept_p_vec = bg.accept_p;
             accept_q_vec = bg.accept_q;
             accept_defer_vec = bg.accept_defer;
-        }
-    } else if (stochastic) {
-        const slice_strides = [_]c_int{ 1, 1, 1 };
-        // Filtered + softmaxed target probs for ALL 1+m positions in one
-        // batched kernel set, then per-position slice VIEWS (no copies).
-        const probs_all = try probsAllPositions(verify_logits, self.sampling, s);
-        defer _ = mlx.mlx_array_free(probs_all);
-        const slots = try allocator.alloc(mlx.mlx_array, 1 + m);
-        per_pos_probs = slots;
-        for (slots, 0..) |*slot, idx| {
-            slot.* = mlx.mlx_array_new();
-            per_pos_probs_n = idx + 1;
-            const start = [_]c_int{ 0, @intCast(idx), 0 };
-            const stop = [_]c_int{ vl_shape[0], @as(c_int, @intCast(idx)) + 1, vl_shape[2] };
-            try mlx.check(mlx.mlx_slice(slot, probs_all, &start, 3, &stop, 3, &slice_strides, 3, s));
-        }
-
-        // accept_p_vec[k] = target_p[k][draft_k], gathered with the LAZY
-        // draft id array → [m] f32 after one eval.
-        {
-            const taken = try allocator.alloc(mlx.mlx_array, m);
-            var taken_n: usize = 0;
-            defer {
-                for (taken[0..taken_n]) |arr| _ = mlx.mlx_array_free(arr);
-                allocator.free(taken);
-            }
-            for (0..m) |k| {
-                taken[k] = mlx.mlx_array_new();
-                taken_n = k + 1;
-                try mlx.check(mlx.mlx_take_axis(&taken[k], slots[k], draft_arrs[k], -1, s));
-            }
-            const vec = mlx.mlx_vector_array_new();
-            defer _ = mlx.mlx_vector_array_free(vec);
-            for (taken) |arr| _ = mlx.mlx_vector_array_append_value(vec, arr);
-            var cat = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(cat);
-            try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 0, s));
-            try mlx.check(mlx.mlx_astype(&accept_p_vec, cat, .float32, s));
-        }
-
-        // accept_q_vec[k] = q_k[draft_k] — the proposal's own density at
-        // the sampled draft, for the Leviathan ratio (sharp drafts only).
-        if (q_probs) |qslots| {
-            const taken = try allocator.alloc(mlx.mlx_array, m);
-            var taken_n: usize = 0;
-            defer {
-                for (taken[0..taken_n]) |arr| _ = mlx.mlx_array_free(arr);
-                allocator.free(taken);
-            }
-            for (0..m) |k| {
-                taken[k] = mlx.mlx_array_new();
-                taken_n = k + 1;
-                try mlx.check(mlx.mlx_take_axis(&taken[k], qslots[k], draft_arrs[k], -1, s));
-            }
-            const vec = mlx.mlx_vector_array_new();
-            defer _ = mlx.mlx_vector_array_free(vec);
-            for (taken) |arr| _ = mlx.mlx_vector_array_append_value(vec, arr);
-            var cat = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(cat);
-            try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 0, s));
-            accept_q_vec = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_astype(&accept_q_vec, cat, .float32, s));
-        }
-
-        // Candidate correction for every possible reject position a<m
-        // (residual sample) plus the full-accept bonus at a=m. Only the
-        // one at the realized `accepted` is read; the rest are a few
-        // vocab-length ops of throwaway GPU work — far cheaper than a
-        // second synchronous softmax+categorical round-trip.
-        var indices = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(indices);
-        try mlx.check(mlx.mlx_arange(&indices, 0, @as(f64, @floatFromInt(vl_shape[2])), 1, .int32, s));
-
-        const corrs = try allocator.alloc(mlx.mlx_array, 1 + m);
-        corr_samples = corrs;
-        for (corrs, 0..) |*slot, a| {
-            slot.* = mlx.mlx_array_new();
-            corr_samples_n = a + 1;
-            if (a < m) {
-                // residual = max(target_p − proposal, 0): the proposal is
-                // the FULL sharpened q distribution under sharp drafts
-                // (exact Leviathan residual), the one-hot of the lazy
-                // draft id under greedy drafts (arange == id).
-                var residual: mlx.mlx_array = undefined;
-                if (q_probs) |qslots| {
-                    residual = try guardedResidualRows(per_pos_probs.?[a], qslots[a], s);
-                } else {
-                    var onehot_b = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(onehot_b);
-                    try mlx.check(mlx.mlx_equal(&onehot_b, indices, draft_arrs[a], s));
-                    var onehot = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(onehot);
-                    try mlx.check(mlx.mlx_astype(&onehot, onehot_b, .float32, s));
-                    residual = try guardedResidualRows(per_pos_probs.?[a], onehot, s);
-                }
-                defer _ = mlx.mlx_array_free(residual);
-                var log_res = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(log_res);
-                try mlx.check(mlx.mlx_log(&log_res, residual, s));
-                const key = seedKey(self.mtpSamplingDraw(self.sampling));
-                defer _ = mlx.mlx_array_free(key);
-                try mlx.check(mlx.mlx_random_categorical(slot, log_res, -1, key, s));
-            } else {
-                var log_p = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(log_p);
-                try mlx.check(mlx.mlx_log(&log_p, per_pos_probs.?[m], s));
-                const key = seedKey(self.mtpSamplingDraw(self.sampling));
-                defer _ = mlx.mlx_array_free(key);
-                try mlx.check(mlx.mlx_random_categorical(slot, log_p, -1, key, s));
-            }
         }
     }
 
@@ -351,14 +250,10 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
         defer _ = mlx.mlx_vector_array_free(eval_vec);
         for (draft_arrs[0..m]) |arr| _ = mlx.mlx_vector_array_append_value(eval_vec, arr);
         if (stochastic) {
-            _ = mlx.mlx_vector_array_append_value(eval_vec, accept_p_vec);
+            if (!exact_pm_fused) _ = mlx.mlx_vector_array_append_value(eval_vec, accept_p_vec);
             if (accept_q_vec.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, accept_q_vec);
             if (accept_defer_vec.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, accept_defer_vec);
-            if (corr_batch.ctx != null) {
-                _ = mlx.mlx_vector_array_append_value(eval_vec, corr_batch);
-            } else {
-                for (corr_samples.?) |arr| _ = mlx.mlx_vector_array_append_value(eval_vec, arr);
-            }
+            _ = mlx.mlx_vector_array_append_value(eval_vec, corr_batch);
         } else {
             _ = mlx.mlx_vector_array_append_value(eval_vec, verify_argmax.lazy());
         }
@@ -379,11 +274,13 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     };
     const accept_fn = self.acceptPrefixFor(chain.lookup);
     const stochastic_typical = accept_fn == mtp_acceptance.typicalPrefix and accept_q_vec.ctx != null;
-    const stochastic_lazy_ok = stochastic and corr_batch.ctx != null and accept_defer_vec.ctx == null and (accept_fn == mtp_acceptance.exactPrefix or stochastic_typical);
+    const stochastic_lazy_ok = stochastic and corr_batch.ctx != null and accept_defer_vec.ctx == null and (exact_pm_fused or accept_fn == mtp_acceptance.exactPrefix or stochastic_typical);
     if (mtpLazyPredraftAllowedFor(self.mtpLazyGate(st, !stochastic or stochastic_lazy_ok, group_argmax or prepared))) {
         const lazy_lap = SubLap.start(tracing, self.timer.io);
         lazy_planned = true;
-        lazy = if (stochastic_typical)
+        lazy = if (exact_pm_fused)
+            try self.mtpLazyPreDraft(allocator, chain, corr_batch, verify_hidden_all)
+        else if (stochastic_typical)
             try self.mtpLazyPreDraftTypical(allocator, chain, accept_p_vec, accept_q_vec, corr_batch, verify_hidden_all)
         else if (stochastic)
             try self.mtpLazyPreDraftStochastic(allocator, chain, accept_p_vec, accept_q_vec, corr_batch, verify_hidden_all)
@@ -418,7 +315,16 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     var accepted: u32 = 0;
     var greedy_next_pending: u32 = 0;
     var greedy_raw: u32 = 0;
-    if (stochastic) {
+    if (exact_pm_fused) {
+        try mlx.check(mlx.mlx_array_eval(corr_batch));
+        const d = mlx.mlx_array_data_int32(corr_batch) orelse return error.MlxArrayDataNull;
+        greedy_raw = mtpGreedyPrefix(d[0 .. 1 + m], drafts[0..m]);
+        accepted = capAcceptedForTokenBudget(
+            greedy_raw,
+            self.completion_tokens,
+            self.max_tokens,
+        );
+    } else if (stochastic) {
         // Sharp drafts: full Leviathan ratio min(1, p/q) against the
         // proposal's own density. Greedy-forced drafts keep the exact
         // one-hot rule min(1, target_p).
@@ -463,20 +369,12 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     const next_pending: u32 = blk: {
         if (boundary_token) |tok_id| break :blk tok_id;
         if (stochastic) {
-            if (corr_batch.ctx != null) {
-                // Pre-sampled [1+m] batch; index at the realized accept.
-                try mlx.check(mlx.mlx_array_eval(corr_batch));
-                const d = mlx.mlx_array_data_int32(corr_batch) orelse {
-                    return error.MlxArrayDataNull;
-                };
-                break :blk @intCast(d[accepted]);
-            }
-            // Pre-sampled in the round batch; realized already.
-            const corr = corr_samples.?[accepted];
-            try mlx.check(mlx.mlx_array_eval(corr));
-            var v: i32 = 0;
-            try mlx.check(mlx.mlx_array_item_int32(&v, corr));
-            break :blk @intCast(v);
+            // Pre-sampled [1+m] batch; index at the realized accept.
+            try mlx.check(mlx.mlx_array_eval(corr_batch));
+            const d = mlx.mlx_array_data_int32(corr_batch) orelse {
+                return error.MlxArrayDataNull;
+            };
+            break :blk @intCast(d[accepted]);
         } else {
             break :blk greedy_next_pending;
         }

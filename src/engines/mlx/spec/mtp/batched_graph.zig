@@ -885,3 +885,75 @@ test "typicalVerify parity: matches probsAllPositions + mtpBatchedTypicalGraph w
     }
 }
 
+test "exactPointMassVerify + mtpLazyVerdict: matches host prefix, exact acceptance rate, and suppress_mask" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const V: usize = 8;
+    const m: u32 = 2;
+    const rows: usize = 3;
+
+    // Row 0: p = [0(masked), 0.5, 0.5, 0...]; Row 1: 1-hot at 4; Bonus: 1-hot at 6.
+    // Drafts = [1, 4]: row 0 accepts with p=0.5 (reject emits 2, never 1 or 0), row 1 always accepts, bonus emits 6.
+    var logits_data: [rows * V]f32 = @splat(-30.0);
+    logits_data[0 * V + 0] = 20.0; // suppressed!
+    logits_data[0 * V + 1] = 0.0;
+    logits_data[0 * V + 2] = 0.0;
+    logits_data[1 * V + 4] = 10.0;
+    logits_data[2 * V + 6] = 10.0;
+    var mask_data: [V]bool = @splat(false);
+    mask_data[0] = true;
+    const mask_arr = mlx.mlx_array_new_data(&mask_data, &[_]c_int{V}, 1, .bool_);
+    defer _ = mlx.mlx_array_free(mask_arr);
+    const logits = mlx.mlx_array_new_data(&logits_data, &[_]c_int{ 1, rows, V }, 3, .float32);
+    defer _ = mlx.mlx_array_free(logits);
+
+    const d0_val: i32 = 1;
+    const d1_val: i32 = 4;
+    const d0 = mlx.mlx_array_new_data(&d0_val, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(d0);
+    const d1 = mlx.mlx_array_new_data(&d1_val, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(d1);
+    const drafts = [_]mlx.mlx_array{ d0, d1 };
+    const drafts_host = [_]u32{ 1, 4 };
+
+    var vh_data: [rows * 4]f32 = undefined;
+    for (&vh_data, 0..) |*x, idx| x.* = @floatFromInt(idx + 1);
+    const vh = mlx.mlx_array_new_data(&vh_data, &[_]c_int{ 1, rows, 4 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(vh);
+
+    var prng = std.Random.DefaultPrng.init(0xACED_2026);
+    var acc_count: usize = 0;
+    var rej_count: usize = 0;
+    const trials: usize = 80;
+    for (0..trials) |t| {
+        const sp: SamplingParams = .{ .temperature = 1.0, .top_p = 1.0, .top_k = 0, .suppress_mask = mask_arr, .seed = 12345, .draw = t };
+        var keys: [rows][2]u32 = undefined;
+        typicalVerifyKeys(&prng, sp, &keys);
+        const corr = try gumbel_reject.exactPointMassVerify(logits, m, sp, &keys, s);
+        defer _ = mlx.mlx_array_free(corr);
+        var lv = try @import("chain.zig").mtpLazyVerdict(s, corr, &drafts, vh);
+        defer lv.deinit();
+        try mlx.check(mlx.mlx_array_eval(corr));
+        try mlx.check(mlx.mlx_array_eval(lv.a));
+        try mlx.check(mlx.mlx_array_eval(lv.t1));
+        const c = mlx.mlx_array_data_int32(corr) orelse return error.InvalidDtype;
+        const want_a = @import("round.zig").mtpGreedyPrefix(c[0..rows], &drafts_host);
+        var got_a: i32 = -1;
+        var got_t1: i32 = -1;
+        try mlx.check(mlx.mlx_array_item_int32(&got_a, lv.a));
+        try mlx.check(mlx.mlx_array_item_int32(&got_t1, lv.t1));
+        try testing.expectEqual(@as(i32, @intCast(want_a)), got_a);
+        try testing.expectEqual(c[want_a], got_t1);
+        try testing.expect(got_t1 != 0); // suppressed token never emitted
+        if (want_a == 2) {
+            acc_count += 1;
+            try testing.expectEqual(@as(i32, 6), got_t1);
+        } else {
+            rej_count += 1;
+            try testing.expectEqual(@as(i32, 0), got_a);
+            try testing.expectEqual(@as(i32, 2), got_t1); // exact residual: only non-draft unmasked token
+        }
+    }
+    try testing.expect(acc_count > 20 and rej_count > 20);
+}
+
