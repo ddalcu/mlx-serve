@@ -124,8 +124,8 @@ pub const Engine = struct {
             .keyscale = req.keyscale,
             .timesignature = req.timesignature,
             .vocal_language = req.vocal_language,
-            .use_abc = req.use_abc or req.abc != null,
-            .score = req.abc,
+            .use_abc = req.use_abc or req.task == .cover,
+            .score = if (req.task == .cover) req.abc else null,
         }, .{ .ctx = &report, .step = Report.lm });
         defer song.deinit(a);
         const t_music = now(io);

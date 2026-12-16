@@ -22,6 +22,8 @@ pub const MAX_DURATION_SECONDS = 600;
 pub const MIN_AUTOMATIC_SECONDS = 30;
 pub const PLAN_LIMIT = 1024;
 pub const ABC_LIMIT = 8192;
+/// Byte bound derived from `ABC_LIMIT` so oversized scores are rejected before tokenization.
+pub const MAX_ABC_BYTES: usize = ABC_LIMIT * 4;
 pub const PLAN_TRIES = 5;
 /// A plan cut and continued at a given field more often than this is given up on.
 pub const MAX_FORCED = 12;
@@ -144,6 +146,14 @@ pub fn chatPrompt(a: std.mem.Allocator, user: []const u8, use_abc: bool) ![]u8 {
 }
 
 // ── ABC score helpers ──
+
+/// Rejects tags that would close the `<abc>` block or chat turn inside a caller-supplied score.
+pub fn forbiddenAbcTag(text: []const u8) ?[]const u8 {
+    inline for (.{ "</abc>", "<|im_end|>" }) |tag| {
+        if (std.mem.indexOf(u8, text, tag) != null) return tag;
+    }
+    return null;
+}
 
 /// `stages.completed_abc_prefix`: slice through the last complete measure separator after the `K:` header,
 /// ignoring comment/header lines and quoted chord symbols. Returns empty when no `K:` header or playable bar exists.
@@ -866,7 +876,11 @@ const Stop = enum { token, text, limit };
 
 /// Checks whether the decoded suffix of `ids` contains `needle` (bounded to the last 8 tokens).
 fn endsWithStopText(m: *const lm_mod.Lm, a: std.mem.Allocator, ids: []const u32, needle: []const u8) !bool {
-    if (ids.len == 0) return false;
+    if (ids.len == 0 or needle.len == 0) return false;
+    // Skip decoding when the latest token cannot end `needle`.
+    if (m.tok.id_to_token.get(ids[ids.len - 1])) |piece| {
+        if (std.mem.indexOfScalar(u8, piece, needle[needle.len - 1]) == null) return false;
+    }
     const tail = ids[ids.len -| 8..];
     const s = try m.tok.decode(a, tail, false);
     defer a.free(s);
@@ -1199,8 +1213,12 @@ pub fn compose(m: *const lm_mod.Lm, a: std.mem.Allocator, req: Request, tick: Ti
     if (req.score) |raw| {
         const trimmed = strip(raw);
         if (trimmed.len > 0) {
+            if (trimmed.len > MAX_ABC_BYTES) return error.ScoreTooLong;
+            if (forbiddenAbcTag(trimmed) != null) return error.BadScore;
             const complete = completedAbcPrefix(trimmed);
             if (complete.len == 0) return error.BadScore;
+            const score_ids = try m.tok.encode(arena, complete);
+            if (score_ids.len > ABC_LIMIT) return error.ScoreTooLong;
             given_score = complete;
             score_meta = try scoreMetas(arena, complete);
         }
@@ -1408,7 +1426,8 @@ test "acemusic stages: endsWithStopText detects </abc> across token boundaries" 
     defer m.deinit();
 
     const partial = try m.tok.encode(arena.allocator(), "C4D4|</ab");
-    try testing.expect(!try endsWithStopText(m, testing.allocator, partial, "</abc>"));
+    var no_alloc = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expect(!try endsWithStopText(m, no_alloc.allocator(), partial, "</abc>"));
     const closed = try m.tok.encode(arena.allocator(), "X:1\nK:C\nC4D4|</abc>");
     try testing.expect(try endsWithStopText(m, testing.allocator, closed, "</abc>"));
 }
@@ -1455,6 +1474,26 @@ test "acemusic stages: compose runs given score with header defaults and planned
     try testing.expect(std.mem.indexOf(u8, overridden.caption, "- bpm: 132\n") != null);
     try testing.expect(std.mem.indexOf(u8, overridden.caption, "- timesignature: 4\n") != null);
     try testing.expect(std.mem.indexOf(u8, overridden.caption, "- keyscale: D minor\n") != null);
+
+    // A score exceeding ABC_LIMIT tokens or containing a closing tag is refused before any forward.
+    var over: std.ArrayList(u8) = .empty;
+    defer over.deinit(testing.allocator);
+    try over.appendSlice(testing.allocator, "X:1\nK:C\n");
+    for (0..(ABC_LIMIT / 3) + 2) |_| try over.appendSlice(testing.allocator, "C4|");
+    try testing.expectError(error.ScoreTooLong, compose(m, testing.allocator, .{
+        .caption = "warm jazz",
+        .lyrics = "",
+        .seed = 3,
+        .duration = 5,
+        .score = over.items,
+    }, .{}));
+    try testing.expectError(error.BadScore, compose(m, testing.allocator, .{
+        .caption = "warm jazz",
+        .lyrics = "",
+        .seed = 3,
+        .duration = 5,
+        .score = "X:1\nK:C\nC4|</abc>\nD4|",
+    }, .{}));
 
     // Planned use_abc without a given score emits the "abc" stage tick and completes cleanly.
     const Seen = struct {

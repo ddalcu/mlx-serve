@@ -27,9 +27,11 @@ published repo as is (`ACE-Music/ACE-Music-V1-Flash`), claimed by its root `conf
 ## Request contract
 `prompt` (required), `lyrics`, `instrumental`, `vocal_language` ("en"), `bpm` [30, 300], `keyscale`,
 `timesignature`, `duration_seconds` [5, 600] (omit it and the model picks, at least 30 s), `steps` [1, 100], `seed`
-(42), `task` (`text2music` | `cover`), `use_abc` (`bool`), `abc` (validated ABC score for a cover or edited score).
-`complete`, `src_audio`, `ref_audio`, `cover_strength`, `cover_noise_strength` and `track_classes` are named refusals.
-Streamed `complete` carries `,"abc":"..."` via `MediaTable.extras` whenever a score was planned or used.
+(42), `task` (`text2music` | `cover`), `use_abc` (`bool`, plan an ABC score on `text2music`), `abc` (validated ABC
+score for `task: "cover"` only; refused under `text2music`, capped at 32 KiB / 8192 tokens, must not contain `</abc>`
+or `<|im_end|>`). `complete`, `src_audio`, `ref_audio`, `cover_strength`, `cover_noise_strength` and `track_classes`
+are named refusals. Streamed `complete` carries `,"abc":"..."` via `MediaTable.extras` whenever a score was planned or
+used.
 
 ## Rules
 - Given fields are FORCED into the plan, as the reference does: the plan is cut at the first given field's line and
