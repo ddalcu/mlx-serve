@@ -300,6 +300,8 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
         // A released module head is another slot's to read now; the history stopped
         // growing at the switch anyway.
         if (gen_ptr.mtpModuleHeadReleased()) break :blk null;
+        const had_error = mlx.errorPending();
+        defer mlx.dropLatchedErrorUnless(had_error);
         if (gen_ptr.mtp_hist_stash) |st| {
             if (mtpStashSettleWanted(gen_ptr.mtp_position_base, st.off0, st.n, total_len, gen_ptr.mtp != null, gen_ptr.has_last_hidden)) {
                 gen_ptr.mtpApplyStash() catch |err| {

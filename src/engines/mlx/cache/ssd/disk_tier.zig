@@ -2699,6 +2699,8 @@ pub const DiskTier = struct {
         /// Decode-end carry row (`{prefix}tail`), or null when absent or unreadable.
         tail_hidden: ?mlx.mlx_array = null,
     } {
+        const had_error = mlx.errorPending();
+        defer mlx.dropLatchedErrorUnless(had_error);
         if (idx >= self.entries.items.len or self.entries.items[idx].kind != .kv) return null;
         const e = &self.entries.items[idx];
         const meta = (switch (which) {
@@ -10722,4 +10724,51 @@ test "DiskTier: MTP tail_hidden persists and reloads across reopen" {
     var lb = tier2.loadSpecSnap(mb.idx, .mtp, 1, kv_quant.KVQuantConfig.dense) orelse return error.TestExpectedSpecSnap;
     defer lb.snap.deinit();
     try testing.expect(lb.tail_hidden == null);
+}
+
+test "DiskTier: corrupt spec.safetensors returns null without leaking MLX error latch" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    var tier = try DiskTier.init(testing.allocator, io, base, "fp-spec-corrupt-latch", 0, 128);
+    defer tier.deinit();
+
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try fillCache(&cache, s, 1, 600, 8, 0.0, .float32);
+    var mtp = try KVCache.init(testing.allocator, 1);
+    defer mtp.deinit();
+    try fillCache(&mtp, s, 1, 599, 8, 1.0, .float32);
+
+    var tokens: [600]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 300);
+    _ = try tier.appendCommitWithSpec(
+        cache.entries,
+        cache.step,
+        cache.config,
+        &tokens,
+        false,
+        &.{},
+        null,
+        null,
+        .{ .entries = mtp.entries, .step = 599, .config = mtp.config, .base_pos = 0 },
+        s,
+    );
+
+    const eid = tier.entries.items[0].id;
+    const corrupt_path = try std.fmt.allocPrint(testing.allocator, "{s}/e{d}/spec.safetensors", .{ tier.root, eid });
+    defer testing.allocator.free(corrupt_path);
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = corrupt_path, .data = "NOT-VALID-SAFETENSORS" });
+
+    mlx.installErrorHandler();
+    mlx.dropLatchedErrorUnless(false);
+    try testing.expect(!mlx.errorPending());
+    const loaded = tier.loadSpecSnap(0, .mtp, 1, kv_quant.KVQuantConfig.dense);
+    try testing.expect(loaded == null);
+    try testing.expect(!mlx.errorPending());
 }
