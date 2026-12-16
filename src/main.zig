@@ -314,8 +314,9 @@ fn printUsage(io: std.Io) void {
         \\  --moe-topk <N>      Override Qwen4 MoE active experts per token (1..16;
         \\                        0 = checkpoint default, e.g. 6 for speed or 12/16).
         \\                        A model's "moe_topk" in model-settings.json outranks it.
-        \\  --moe-token-alpha   Enable Watch Your Norms Eq. 4 per-token top-k norm
-        \\                        calibration (--no-moe-token-alpha disables).
+        \\  --moe-token-alpha   Watch Your Norms Eq. 4 per-token top-k norm calibration
+        \\                        (default on when k < k_train, off when k > k_train;
+        \\                        --no-moe-token-alpha disables).
         \\                        A model's "moe_token_alpha" in model-settings.json outranks it.
         \\  --ane-split <f>     Force the media offload's ANE share (0..1) instead
         \\                        of calibrating it per model.

@@ -302,7 +302,8 @@ pub fn resolveMoeTopK(supported: bool, num_experts_per_tok: u32, num_experts: u3
         }
         return .{ .k_train = k_train, .k = k_train, .k_norm = k_train, .overridden = false, .token_alpha = false };
     }
-    const cal = override.token_alpha orelse (cli.token_alpha orelse false);
+    const default_alpha = req < k_train;
+    const cal = override.token_alpha orelse (cli.token_alpha orelse default_alpha);
     return .{
         .k_train = k_train,
         .k = req,
@@ -582,6 +583,7 @@ fn routerRefRow(keys: []const f64, k: usize, out_ids: []usize) void {
 }
 
 test "fused MoE router reproduces the softmax routing chain's top-K and beats its weights" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     // Selection is discrete: a different expert set is a different model, so
     // the ids are asserted EXACTLY against an fp64 host reference. The weights
     // follow the kernel rule — no worse than the fp64 reference, never
@@ -689,6 +691,7 @@ test "fused MoE router reproduces the softmax routing chain's top-K and beats it
 }
 
 test "fused softmax router folds the shared-expert gate's logit: routing unchanged, the logit within a bf16 ulp of the f64 dot" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x6A7E10);
@@ -759,6 +762,7 @@ test "fused softmax router folds the shared-expert gate's logit: routing unchang
 }
 
 test "fused softmax router: a router with no spare simdgroup routes without the gate logit" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x6A7E11);
     const rnd = prng.random();
@@ -790,7 +794,7 @@ test "fused softmax router: a router with no spare simdgroup routes without the 
 }
 
 test "fused GROUPED MoE router reproduces groupLimitedRouting at the SHIPPED 512/8/4/8 geometry" {
-    if (mlx.cudaAvailable()) return error.SkipZigTest; // the sigmoid arms are Metal-only
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or mlx.cudaAvailable()) return error.SkipZigTest; // the sigmoid arms are Metal-only
     // Bit equality with the composed chain is the bar, not "close enough": the
     // first live A/B of the plain fused router computed a cleaner softmax and
     // diverged on gemma4-26B-A4B at token ~80 (the INT4 near-tie class,
@@ -923,7 +927,7 @@ test "fused GROUPED MoE router reproduces groupLimitedRouting at the SHIPPED 512
 }
 
 test "fused MoE router reproduces the hy3 sigmoid+bias routing chain" {
-    if (mlx.cudaAvailable()) return error.SkipZigTest; // the sigmoid arms are Metal-only
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or mlx.cudaAvailable()) return error.SkipZigTest; // the sigmoid arms are Metal-only
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x5EED2026);
@@ -1024,7 +1028,7 @@ test "fused MoE router reproduces the hy3 sigmoid+bias routing chain" {
 }
 
 test "fused MoE router reproduces the kolibri1 logit+bias routing chain" {
-    if (mlx.cudaAvailable()) return error.SkipZigTest; // the sigmoid arms are Metal-only
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or mlx.cudaAvailable()) return error.SkipZigTest; // the sigmoid arms are Metal-only
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x4B011B21);
@@ -1261,6 +1265,21 @@ test "resolveMoeTopK enforces range, capability scope, per-model precedence, and
     try testing.expectEqual(@as(c_int, 8), stock.k);
     try testing.expectEqual(@as(c_int, 8), stock.k_norm);
 
+    // Reduction defaults Watch Your Norms Eq. 4 ON; CLI or per-model opt-out disables it cleanly.
+    cli.* = .{ .topk = 6 };
+    const red_def = resolveMoeTopK(true, 8, 256, .{});
+    try testing.expect(red_def.overridden);
+    try testing.expectEqual(@as(c_int, 6), red_def.k);
+    try testing.expectEqual(@as(c_int, 8), red_def.k_norm);
+    try testing.expect(red_def.token_alpha);
+
+    const red_opt_out = resolveMoeTopK(true, 8, 256, .{ .token_alpha = false });
+    try testing.expectEqual(@as(c_int, 6), red_opt_out.k_norm);
+    try testing.expect(!red_opt_out.token_alpha);
+
+    cli.* = .{ .topk = 6, .token_alpha = false };
+    try testing.expect(!resolveMoeTopK(true, 8, 256, .{}).token_alpha);
+
     cli.* = .{ .topk = 6, .token_alpha = true };
     const red = resolveMoeTopK(true, 8, 256, .{});
     try testing.expect(red.overridden);
@@ -1276,13 +1295,15 @@ test "resolveMoeTopK enforces range, capability scope, per-model precedence, and
     try testing.expect(!resolveMoeTopK(true, 8, 256, .{ .topk = 0 }).overridden);
     try testing.expect(!resolveMoeTopK(true, 8, 256, .{ .topk = 8 }).overridden);
 
+    // Expansion leaves token_alpha OFF by default unless explicitly opted in.
     const exp = blk: {
-        cli.* = .{ .topk = 16, .token_alpha = false };
+        cli.* = .{ .topk = 16 };
         break :blk resolveMoeTopK(true, 8, 256, .{});
     };
     try testing.expect(exp.overridden);
     try testing.expectEqual(@as(c_int, 16), exp.k);
     try testing.expectEqual(@as(c_int, 16), exp.k_norm);
+    try testing.expect(!exp.token_alpha);
 
     cli.* = .{ .topk = 8, .token_alpha = true };
     try testing.expect(!resolveMoeTopK(true, 8, 256, .{}).overridden);

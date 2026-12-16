@@ -252,11 +252,16 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     // same plan here (the plugin's own load applies it itself).
     const armed = glp_stack.launchFor(ctx.model_dir.slice());
     defer if (armed) |a| glp_stack.releaseVector(a.vector);
+    const moe_topk_ov = router_kernel.moeTopKFromSettings(ctx.settings_json.slice());
     if (taken != null) if (try distributed.planFor(ctx.model_dir.slice(), &m.cfg)) |part| {
         // Each Mac of a pair loads under its own launch: a vector armed here would steer this Mac's part alone.
         if (armed != null) {
             log.err("[glp] qwen4_exp: a GLP vector is not served on a Thunderbolt pair\n", .{});
             return error.GlpOnPair;
+        }
+        if (router_kernel.resolveMoeTopK(m.cfg.num_experts > 0, m.cfg.num_experts_per_tok, m.cfg.num_experts, moe_topk_ov).overridden) {
+            log.err("[moe] qwen4_exp: moe_topk override is not served on a Thunderbolt pair\n", .{});
+            return error.MoeTopKOnPair;
         }
         switch (part) {
             .span => |sp| try m.cfg.applyLayerSpan(sp),
@@ -274,7 +279,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         .expert_quant = config.of(ctx.parsed).expert_quant,
         .kv_bits = kvBitsSetting(ctx.settings_json.slice()),
         .w8a8_extra_bytes = prompt_int8.resident(requested),
-        .moe_topk = router_kernel.moeTopKFromSettings(ctx.settings_json.slice()),
+        .moe_topk = moe_topk_ov,
     });
     errdefer m.trunk.deinit();
     if (requested != .off) {

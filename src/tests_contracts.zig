@@ -99,6 +99,7 @@ test {
     _ = @import("sdk/blocks/norms/add_norm.zig");
     _ = @import("sdk/blocks/project_out.zig");
     _ = @import("sdk/blocks/moe/moe_fp4.zig");
+    _ = @import("sdk/blocks/moe/router_kernel.zig");
     _ = @import("sdk/quant/fp8_rows.zig");
     _ = @import("sdk/quant/outside_model.zig");
     _ = @import("sdk/quant/bank_fit_key.zig");
