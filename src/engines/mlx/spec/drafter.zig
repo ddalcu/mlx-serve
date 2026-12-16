@@ -74,6 +74,45 @@ pub fn correctionDraw(self: *const Generator, accepted: u32) SamplingParams {
     return sp;
 }
 
+const SampledVerdict = struct { accepted: u32, next: u32 };
+
+/// The sampled verify (Leviathan et al.) over the target rows `rows`, one per draft plus the bonus row: a draft is
+/// a one-hot proposal kept with probability `min(1, p[draft])`, the count is capped to the token budget, and the
+/// correction is drawn at row `accepted` (the residual past a rejection, the bonus past every draft).
+fn sampledVerify(self: *Generator, rows: []const mlx.mlx_array, drafts: []const u32, s: mlx.mlx_stream) !SampledVerdict {
+    const m: u32 = @intCast(drafts.len);
+    // The rejected row's distribution is the correction's, unless the budget cap moves `accepted` below it.
+    var rejected: ?mlx.mlx_array = null;
+    defer if (rejected) |p| {
+        _ = mlx.mlx_array_free(p);
+    };
+    var k: u32 = 0;
+    while (k < m) : (k += 1) {
+        const p = try probsAtLastPos(rows[k], self.sampling, s);
+        errdefer _ = mlx.mlx_array_free(p);
+        const accept_prob: f32 = @min(1.0, try probAt(p, drafts[k], s));
+        if (self.prng.random().float(f32) >= accept_prob) {
+            rejected = p;
+            break;
+        }
+        _ = mlx.mlx_array_free(p);
+    }
+    const accepted = capAcceptedForTokenBudget(k, self.completion_tokens, self.max_tokens);
+    const probs = blk: {
+        if (rejected) |p| if (accepted == k) {
+            rejected = null;
+            break :blk p;
+        };
+        break :blk try probsAtLastPos(rows[accepted], self.sampling, s);
+    };
+    defer _ = mlx.mlx_array_free(probs);
+    const draw = self.correctionDraw(accepted);
+    if (accepted == m) return .{ .accepted = m, .next = try sampleFromProbs(probs, draw, s) };
+    const onehot = try pldOneHotRow(drafts[accepted], mlx.getShape(rows[accepted])[2], s);
+    defer _ = mlx.mlx_array_free(onehot);
+    return .{ .accepted = accepted, .next = try sampleResidual(probs, onehot, draw, s) };
+}
+
 pub fn nextDrafter(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
     if (self.done) return null;
     std.debug.assert(self.drafter != null);
@@ -319,36 +358,16 @@ pub fn nextDrafter(self: *Generator, allocator: std.mem.Allocator) !?DrafterStep
         try mlx.check(mlx.mlx_array_eval(verify_argmax.lazy()));
     }
 
-    // The rejected position's distribution, kept for the correction below:
-    // the same deterministic function of the same row, so recomputing it is
-    // pure tax. Reused only while no later position was evaluated after it.
-    var saved_p: mlx.mlx_array = .{ .ctx = null };
-    defer if (saved_p.ctx != null) {
-        _ = mlx.mlx_array_free(saved_p);
-    };
-    var saved_k: u32 = 0;
+    // Sample the next pending token from the verify output at position
+    // `accepted`: on a full accept position m predicts the bonus token one
+    // past the last draft; on a partial accept position `accepted` predicts
+    // the model's replacement for the rejected draft.
     var accepted: u32 = 0;
+    var next_pending: u32 = 0;
     if (stochastic) {
-        // Stochastic verify (Leviathan et al. probability-ratio test).
-        // The drafted token came from argmax of the drafter's masked LM
-        // head, so we treat it as a one-hot proposal: accept with
-        // probability `min(1, target_p[draft[i]])`, otherwise stop and
-        // sample from the residual at the rejected position.
-        var k: u32 = 0;
-        while (k < m) : (k += 1) {
-            const target_p = try probsAtLastPos(per_pos_logits.?[k], self.sampling, s);
-            errdefer _ = mlx.mlx_array_free(target_p);
-            const p_draft = try probAt(target_p, drafts[k], s);
-            const accept_prob: f32 = @min(1.0, p_draft);
-            const u: f32 = self.prng.random().float(f32);
-            if (u >= accept_prob) {
-                saved_p = target_p;
-                saved_k = k;
-                break;
-            }
-            _ = mlx.mlx_array_free(target_p);
-            accepted += 1;
-        }
+        const v = try sampledVerify(self, per_pos_logits.?, drafts, s);
+        accepted = v.accepted;
+        next_pending = v.next;
     } else {
         // Bulk-read the [1, 1+m] argmax indices and scan for first
         // mismatch in CPU. No more GPU syncs in this branch.
@@ -359,52 +378,10 @@ pub fn nextDrafter(self: *Generator, allocator: std.mem.Allocator) !?DrafterStep
             if (target_argmax != drafts[k]) break;
             accepted += 1;
         }
+        accepted = capAcceptedForTokenBudget(accepted, self.completion_tokens, self.max_tokens);
+        // Position `accepted`'s argmax is already read: no extra GPU work.
+        next_pending = @intCast(argmax_data[accepted]);
     }
-
-    accepted = capAcceptedForTokenBudget(
-        accepted,
-        self.completion_tokens,
-        self.max_tokens,
-    );
-
-    // Sample the next pending token from the verify output at position
-    // `accepted`:
-    //   - full accept (accepted == m): position m predicts the bonus
-    //     token one past the last draft.
-    //   - partial accept: position `accepted` predicts the model's
-    //     replacement for the rejected draft.
-    // For greedy, position `accepted`'s argmax is already in
-    // `argmax_data[accepted]` — no extra GPU work. For stochastic, we
-    // need the actual probability distribution at that position, so we
-    // sample from `per_pos_logits[accepted]` (with residual correction
-    // on partial accept per Leviathan et al).
-    const next_pending: u32 = blk: {
-        if (stochastic) {
-            // The rejection row already holds this exact distribution
-            // unless the token budget moved `accepted` below it.
-            const probs = reuse: {
-                if (saved_p.ctx != null and saved_k == accepted) {
-                    const reused = saved_p;
-                    saved_p = .{ .ctx = null };
-                    break :reuse reused;
-                }
-                break :reuse try probsAtLastPos(per_pos_logits.?[accepted], self.sampling, s);
-            };
-            defer _ = mlx.mlx_array_free(probs);
-            if (accepted < m) {
-                const onehot = try pldOneHotRow(drafts[accepted], vl_shape[2], s);
-                defer _ = mlx.mlx_array_free(onehot);
-                break :blk try sampleResidual(probs, onehot, self.correctionDraw(accepted), s);
-            } else {
-                break :blk try sampleFromProbs(probs, self.correctionDraw(accepted), s);
-            }
-        } else {
-            // Greedy: reuse the bulk-read argmax row. Already eval'd in
-            // the single async eval above; no GPU sync here.
-            const argmax_data = try verify_argmax.ids(1 + m);
-            break :blk @intCast(argmax_data[accepted]);
-        }
-    };
 
     // ── Phase 5: commit / rollback ──
     if (accepted == m) {
@@ -490,4 +467,73 @@ pub fn nextDrafter(self: *Generator, allocator: std.mem.Allocator) !?DrafterStep
         .tokens = tokens,
         .accepted_tokens = accepted,
     };
+}
+
+/// The sampled verify as it ran before the rejected row was kept: every row's distribution built where it is read.
+fn recomputedVerify(self: *Generator, rows: []const mlx.mlx_array, drafts: []const u32, s: mlx.mlx_stream) !SampledVerdict {
+    const m: u32 = @intCast(drafts.len);
+    var accepted: u32 = 0;
+    while (accepted < m) : (accepted += 1) {
+        const p = try probsAtLastPos(rows[accepted], self.sampling, s);
+        defer _ = mlx.mlx_array_free(p);
+        const accept_prob: f32 = @min(1.0, try probAt(p, drafts[accepted], s));
+        if (self.prng.random().float(f32) >= accept_prob) break;
+    }
+    accepted = capAcceptedForTokenBudget(accepted, self.completion_tokens, self.max_tokens);
+    const probs = try probsAtLastPos(rows[accepted], self.sampling, s);
+    defer _ = mlx.mlx_array_free(probs);
+    if (accepted == m) return .{ .accepted = m, .next = try sampleFromProbs(probs, self.correctionDraw(accepted), s) };
+    const onehot = try pldOneHotRow(drafts[accepted], mlx.getShape(rows[accepted])[2], s);
+    defer _ = mlx.mlx_array_free(onehot);
+    return .{ .accepted = accepted, .next = try sampleResidual(probs, onehot, self.correctionDraw(accepted), s) };
+}
+
+test "sampledVerify: a rejection, the budget cap and a full accept draw what the recomputed rows draw" {
+    // Bar: the same accepted count, correction token and draw count as recomputing each row, seeded.
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const V = 16;
+    const cases = [_]struct { drafts: [3]u32, room: u32, want: u32 }{
+        .{ .drafts = .{ 5, 9, 3 }, .room = 100, .want = 1 }, // rejected at row 1: its row is the correction's
+        .{ .drafts = .{ 5, 9, 3 }, .room = 1, .want = 0 }, // the cap pulls `accepted` below the rejection
+        .{ .drafts = .{ 5, 2, 3 }, .room = 100, .want = 3 }, // full accept: the bonus row
+    };
+    for (cases) |tc| {
+        // Rows 0 and 2 hold all their mass on their drafts (kept); row 1 none on draft 9 (rejected), all on draft 2
+        // in the full-accept case.
+        var host: [4 * V]f32 = undefined;
+        for (&host, 0..) |*x, i| x.* = @as(f32, @floatFromInt(i % 7)) * 0.4;
+        host[0 * V + 5] = 60;
+        host[1 * V + 9] = -1e9;
+        if (tc.drafts[1] == 2) host[1 * V + 2] = 60;
+        host[2 * V + 3] = 60;
+        const logits = mlx.mlx_array_new_data(&host, &[_]c_int{ 1, 4, V }, 3, .float32);
+        defer _ = mlx.mlx_array_free(logits);
+        var rows: [4]mlx.mlx_array = undefined;
+        var n: usize = 0;
+        defer for (rows[0..n]) |r| {
+            _ = mlx.mlx_array_free(r);
+        };
+        for (&rows, 0..) |*r, i| {
+            r.* = mlx.mlx_array_new();
+            n += 1;
+            const c: c_int = @intCast(i);
+            try mlx.check(mlx.mlx_slice(r, logits, &.{ 0, c, 0 }, 3, &.{ 1, c + 1, V }, 3, &.{ 1, 1, 1 }, 3, s));
+        }
+        var gens: [2]Generator = undefined;
+        for (&gens) |*g| {
+            g.sampling = .{ .temperature = 1.0, .seed = 1234 };
+            g.prng = .init(77);
+            g.generated_ids = .empty;
+            g.completion_tokens = 10;
+            g.max_tokens = 10 + tc.room;
+        }
+        const got = try sampledVerify(&gens[0], &rows, &tc.drafts, s);
+        const want = try recomputedVerify(&gens[1], &rows, &tc.drafts, s);
+        try t.expectEqual(tc.want, got.accepted);
+        try t.expectEqual(want, got);
+        try t.expectEqual(gens[1].prng.random().int(u64), gens[0].prng.random().int(u64));
+    }
 }
