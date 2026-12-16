@@ -190,8 +190,8 @@ sleep 1
 
 "$BINARY" --model "$MODEL" --serve --port "$PORT" --no-pld --ctx-size 32768 --log-level warn > "$LOG" 2>&1 &
 SERVER_PID=$!
-trap 'kill "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null || true' EXIT
-srv_wait_health "$BASE" 90 || { echo "FAIL: server never became healthy on port $PORT"; exit 1; }
+trap 'srv_stop "$SERVER_PID"' EXIT
+srv_wait_health "$BASE" 90 1 "$SERVER_PID" || { echo "FAIL: server never became healthy on port $PORT"; tail -5 "$LOG"; exit 1; }
 
 # ════════════════════════════════════════════════════════════════════════════
 # Phase A: the flag on — frames flow during the cold prefill
@@ -281,7 +281,7 @@ while IFS=$'\t' read -r ok desc; do
     [ -n "$desc" ] && check "$desc" "$ok"
 done < <(validate_concurrent "$TMP/d_big.sse" "$TMP/d_small.sse")
 
-kill "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null || true
+srv_stop "$SERVER_PID"
 srv_preclean "$PORT"
 
 echo ""
