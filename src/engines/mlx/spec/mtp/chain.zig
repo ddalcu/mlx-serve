@@ -334,37 +334,39 @@ pub fn mtpLookupIndex(self: *Generator, allocator: std.mem.Allocator) !*mtp_look
     return &self.mtp_lookup_idx.?;
 }
 
-/// A chain of the context's continuation after `t1`, or null when the gate
-/// prefers the MTP head. Single-stream rounds only.
-/// How many context-continuation drafts the lookup gate takes after `t1`; 0 = the MTP head.
-pub fn mtpLookupDrafts(self: *Generator, allocator: std.mem.Allocator, plan: MtpRoundPlan, t1: u32) !u32 {
-    if (!mtpLookupEnabled() or self.mtp_batch_head) return 0;
-    if (group_planner.enabled() and self.mtp_planner_owned) return 0;
+/// The winning continuation borrows the committed index until it is copied into the chain.
+pub fn mtpLookupDrafts(self: *Generator, allocator: std.mem.Allocator, plan: MtpRoundPlan, t1: u32) !?mtp_lookup.Match {
+    if (!mtpLookupEnabled() or self.mtp_batch_head) return null;
+    if (group_planner.enabled() and self.mtp_planner_owned) return null;
     const idx = try self.mtpLookupIndex(allocator);
     const remaining: u32 = @intCast(self.max_tokens -| self.completion_tokens -| 1);
     const lookup_cap = depth_bounds.lookupCap(mtp_lookup.MAX_DRAFT_STRONG, depth_bounds.active);
-    const got = idx.match(t1, lookup_cap);
-    return mtp_lookup.gate(got, remaining, self.mtp_lookup_ema, self.mtp_round_ema, plan.m_lo, self.mtp_lookup_streak, self.mtpLookupCosts(plan.m_lo));
+    const got = idx.match(t1, lookup_cap) orelse return null;
+    const k = mtp_lookup.gate(got, remaining, self.mtp_lookup_ema, self.mtp_round_ema, plan.m_lo, self.mtp_lookup_streak, self.mtpLookupCosts(plan.m_lo));
+    if (k == 0) return null;
+    return .{ .draft = got.draft[0..k], .suffix = got.suffix };
 }
 
 pub fn mtpLookupChain(self: *Generator, allocator: std.mem.Allocator, plan: MtpRoundPlan, t1: u32) !?MtpPreDraft {
-    const k = try self.mtpLookupDrafts(allocator, plan, t1);
-    const lookup_cap = depth_bounds.lookupCap(mtp_lookup.MAX_DRAFT_STRONG, depth_bounds.active);
-    if (k == 0 or k < depth_bounds.floorFor(depth_bounds.active, lookup_cap)) return null;
-    const got = (try self.mtpLookupIndex(allocator)).match(t1, lookup_cap);
+    const got = try self.mtpLookupDrafts(allocator, plan, t1) orelse return null;
+    return try lookupChainFromMatch(self, allocator, plan, t1, got);
+}
+
+fn lookupChainFromMatch(self: *Generator, allocator: std.mem.Allocator, plan: MtpRoundPlan, t1: u32, got: mtp_lookup.Match) !MtpPreDraft {
+    const k: u32 = @intCast(got.draft.len);
     const Once = struct {
         var logged = false;
     };
     if (!Once.logged) {
         Once.logged = true;
-        log.info("[mtp] prompt-lookup drafts engaged: k={d} suffix={d}\n", .{ k, got.?.suffix });
+        log.info("[mtp] prompt-lookup drafts engaged: k={d} suffix={d}\n", .{ k, got.suffix });
     }
     // No MTP chain consumes the stash this round; left pending, it would grow
     // across lookup rounds into one oversized head forward.
     try self.mtpApplyStash();
     const drafts = try allocator.alloc(u32, k);
     errdefer allocator.free(drafts);
-    @memcpy(drafts, got.?.draft[0..k]);
+    @memcpy(drafts, got.draft);
     const draft_arrs = try allocator.alloc(mlx.mlx_array, k);
     errdefer allocator.free(draft_arrs);
     const one = [_]c_int{1};
@@ -732,15 +734,15 @@ pub fn mtpPreDraftResolve(self: *Generator, allocator: std.mem.Allocator, lazy: 
     const plan = (lazy.* orelse return self.mtpMaybePreDraft(allocator)).plan;
     const keeps = self.mtpLazyKeeps(exact);
     // Before taking the chain: on error the round's errdefer still owns and rolls it back.
-    const lookup = keeps and try self.mtpLookupDrafts(allocator, plan, self.next_token_id) > 0;
-    const discard = !keeps or lookup or mtp_lazy_force_discard;
+    const lookup = if (keeps) try self.mtpLookupDrafts(allocator, plan, self.next_token_id) else null;
+    const discard = !keeps or lookup != null or mtp_lazy_force_discard;
     var chain = lazy.*.?;
     lazy.* = null;
     const st = &self.mtp_hist_stash.?;
     if (discard) {
         chain.deinit(allocator);
         try self.mtp_cache.?.truncate(st.off0, self.xfm.s);
-        if (lookup) self.mtp_pre_draft = try self.mtpLookupChain(allocator, plan, self.next_token_id);
+        if (lookup) |got| self.mtp_pre_draft = try lookupChainFromMatch(self, allocator, plan, self.next_token_id, got);
         return;
     }
     chain.t1 = self.next_token_id;

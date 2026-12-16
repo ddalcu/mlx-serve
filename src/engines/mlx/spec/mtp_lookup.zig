@@ -4,6 +4,7 @@
 //! beats the MTP chain. Only committed tokens are indexed.
 
 const std = @import("std");
+const depth_bounds = @import("mtp_depth_bounds.zig");
 
 pub const NGRAM: usize = 4;
 /// Shorter context matches land too few drafts to pay for their verify.
@@ -170,7 +171,9 @@ pub fn gate(m: ?Match, remaining: u32, lookup_ema: f32, mtp_ema: f32, mtp_width:
     const cap = if (got.suffix >= STRONG_SUFFIX) MAX_DRAFT_STRONG else MAX_DRAFT;
     const sized: u32 = if (streak) cap else @as(u32, @intFromFloat(@ceil(@max(lookup_ema, 0)))) + 2;
     const k = @min(@min(cap, sized), @min(@as(u32, @intCast(got.draft.len)), remaining));
-    if (k == 0) return 0;
+    // A positive result can already discard the lazy head chain.
+    const limit = depth_bounds.lookupCap(MAX_DRAFT_STRONG, depth_bounds.active);
+    if (k < depth_bounds.floorFor(depth_bounds.active, limit)) return 0;
     const kf: f32 = @floatFromInt(k);
     const lookup_fit = verifyCost(k + 1);
     const mtp_fit = mtpFitCost(mtp_width);
@@ -285,4 +288,18 @@ test "lookup: the committed tail's agreement with an earlier occurrence that goe
     try std.testing.expectEqual(@as(u32, 4), idx.tailAgreement());
     try idx.extend(&.{7});
     try std.testing.expectEqual(@as(u32, 5), idx.tailAgreement());
+}
+
+test "lookup gate: a candidate below the depth floor cannot displace a lazy chain" {
+    const saved = depth_bounds.active;
+    defer depth_bounds.active = saved;
+
+    const full = Match{ .draft = &.{ 10, 11, 12, 13 }, .suffix = STRONG_SUFFIX };
+    const short = Match{ .draft = &.{10}, .suffix = STRONG_SUFFIX };
+    depth_bounds.active = .{ .min = 2, .max = 4 };
+    try testing.expectEqual(@as(u32, 0), gate(full, 1, 4, 0, 2, true, .{}));
+    try testing.expectEqual(@as(u32, 0), gate(short, 4, 4, 0, 2, true, .{}));
+    try testing.expectEqual(@as(u32, 2), gate(full, 2, 4, 0, 2, true, .{}));
+    depth_bounds.active = .{};
+    try testing.expectEqual(@as(u32, 1), gate(short, 4, 4, 0, 2, true, .{}));
 }
