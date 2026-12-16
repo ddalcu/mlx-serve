@@ -26,6 +26,7 @@ const physicalMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig
 const currentGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").currentGpuMemoryCeiling;
 const safeContextForBudget = @import("context.zig").safeContextForBudget;
 const defaultKvBits = @import("bills.zig").defaultKvBits;
+const warmForwardRows = @import("bills.zig").warmForwardRows;
 const prefillTransientReserve = @import("bills.zig").prefillTransientReserve;
 const prefillTransientReserveAtKv = @import("bills.zig").prefillTransientReserveAtKv;
 const qsaMaskBytes = @import("../../../plugins/qwen4_exp/bill.zig").qsaMaskBytes;
@@ -287,8 +288,9 @@ pub fn prefillNeededAtChunk(
     if (config.isDsv41()) return dsv41PrefillMemoryNeeded(config, seq, chunk);
     const drafter: u64 = (seq +| @min(@as(u64, max_tokens), transformer_mod.KVCache.RESERVE_GEN_HEADROOM)) *| config.drafter_ctx_bytes_per_token;
     if (config.isGlm5()) return glm5PrefillMemoryNeeded(config, seq, max_tokens, kv_bits, chunk, warm) +| drafter;
+    const fwd_rows = warmForwardRows(seq, warm.matched_tokens);
     return prefillMemoryNeeded(seq, heads, kv_heads, config.kvBytesPerToken(), hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, chunk, config.prefillAttnKeys(seq), prefillStreamBytesPerToken(config), prefillDequantWeightBytes(config), prefillRequestTerms(config, seq, max_tokens, kv_bits, chunk, warm)) +
-        qsaMaskBytes(config, @min(chunk, @max(seq, 1)), seq) +
+        qsaMaskBytes(config, @min(chunk, fwd_rows), seq) +
         drafter;
 }
 
@@ -1788,7 +1790,7 @@ test "a WARM turn is not billed for the prefix it is about to SHARE (786,707 @ 1
 
     // The verdict flips: admitted outright, no eviction pass. Under-crediting is the safe direction.
     try t.expect(warm < available);
-    try t.expect(warm / mb > 6_500 and warm / mb < 8_500);
+    try t.expect(warm / mb > 3_500 and warm / mb < 6_500);
 
     // A cold prompt on the same box keeps the old refusal.
     try t.expect(prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, chunk, .{}) > available);

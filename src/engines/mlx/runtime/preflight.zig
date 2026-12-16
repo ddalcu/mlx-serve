@@ -17,6 +17,7 @@ const mlx_gguf = @import("../../../sdk/quant/gguf/claim.zig");
 const status = @import("../../../host/status.zig");
 const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
 const streamed = @import("../../../sdk/weights/streamed.zig");
+const defaultKvBits = @import("../admission/bills.zig").defaultKvBits;
 const testing = std.testing;
 
 /// A load whose own bill exceeds the memory cap is refused whatever else is resident.
@@ -94,7 +95,8 @@ pub fn pleTableBill(io: std.Io, config: *const model_mod.ModelConfig, model_byte
         const st = std.Io.Dir.cwd().statFile(io, p, .{}) catch return 0;
         break :blk @intCast(st.size);
     };
-    if (mode == .auto and !ple_gpu.autoWouldEnable(model_bytes, bytes, ple_gpu.autoCtxRoom(config))) return 0;
+    const kv_bits = defaultKvBits(config);
+    if (mode == .auto and !ple_gpu.autoWouldEnable(model_bytes, bytes, ple_gpu.autoCtxRoom(config, kv_bits))) return 0;
     return bytes;
 }
 

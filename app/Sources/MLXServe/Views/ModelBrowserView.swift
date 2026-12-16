@@ -798,17 +798,23 @@ private struct MyModelsPane: View {
             .foregroundStyle(.secondary)
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(.quaternary.opacity(0.3))
+            .background(.quaternary.opacity(ModelBrowserMetrics.headerOpacity))
 
             Divider()
 
             ScrollView {
                 LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
-                    ForEach(groups) { group in
+                    let stripes = ModelBrowserMetrics.stripedRows(groupSizes: groups.map { $0.models.count })
+                    ForEach(Array(groups.enumerated()), id: \.element.id) { groupIndex, group in
                         Section {
-                            ForEach(group.models) { model in
-                                LocalModelRow(model: model, showsSettings: showsSettings)
-                                Divider().padding(.horizontal, 12)
+                            ForEach(Array(group.models.enumerated()), id: \.element.id) { index, model in
+                                VStack(spacing: 0) {
+                                    LocalModelRow(model: model, showsSettings: showsSettings)
+                                    Divider().padding(.horizontal, 12)
+                                }
+                                .background(stripes[groupIndex][index]
+                                    ? AnyShapeStyle(.quaternary.opacity(ModelBrowserMetrics.stripeOpacity))
+                                    : AnyShapeStyle(.clear))
                             }
                         } header: {
                             Text(L10n.text(group.title))

@@ -124,4 +124,13 @@ final class ModelBrowserMetricsTests: XCTestCase {
             fullDetail + ModelBrowserMetrics.sidebarIdealWidth
         )
     }
+
+    /// Every group starts unstriped again, so a group header never sits above a tinted first row.
+    func testStripesRestartInEveryGroup() {
+        XCTAssertEqual(
+            ModelBrowserMetrics.stripedRows(groupSizes: [3, 2, 4]),
+            [[false, true, false], [false, true], [false, true, false, true]]
+        )
+        XCTAssertEqual(ModelBrowserMetrics.stripedRows(groupSizes: [0, 1]), [[], [false]])
+    }
 }

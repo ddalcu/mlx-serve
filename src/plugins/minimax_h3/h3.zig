@@ -4148,6 +4148,31 @@ pub fn bindLoras(allocator: std.mem.Allocator, stack: *lora_mod.Stack, model: *M
     }
 }
 
+/// Whether the 4-bit pack's wide passes stay on `quantized_matmul`: on NAX it matches dq-gemm bit for bit and runs
+/// faster; the dq-gemm floor stays for the other packs and for GPUs without NAX.
+fn qmmBeatsDqGemm(model: *const Model) bool {
+    if (model.blocks.len == 0) return false;
+    const ml = switch (model.blocks[0].attn.qkv) {
+        .fused => |l| l,
+        .split => |p| switch (p[0]) {
+            .full => |l| l,
+            .low => |lr| lr.down,
+        },
+    };
+    return qmmWins(@import("../../mlx/device.zig").naxAvailable(), ml.quantized, ml.bits);
+}
+
+fn qmmWins(nax: bool, quantized: bool, bits: u32) bool {
+    return nax and quantized and bits == 4;
+}
+
+test "h3: the dq-gemm floor is dropped for a 4-bit pack on NAX only" {
+    try testing.expect(qmmWins(true, true, 4));
+    try testing.expect(!qmmWins(false, true, 4));
+    try testing.expect(!qmmWins(true, true, 8));
+    try testing.expect(!qmmWins(true, false, 0));
+}
+
 /// The DiT, with its weights map freed as soon as the model owns the arrays: a map that outlived
 /// `Model.load` would hold +1 refs on every raw file-backed array, so anything the model later
 /// frees (the 13 GB of AdaLN under precompute) would stay resident.
@@ -4618,6 +4643,7 @@ fn generateOne(
             model_local = try loadDit(allocator, paths.dit, req.geometry.dit, dt, s);
             break :lb &model_local.?;
         };
+        if (qmmBeatsDqGemm(model)) mage_flow.mf_dq_gemm_override = null;
         if (req.resident) |r| {
             if (r.lora_bound and r.stack.matches(want_paths[0..want_n], want_scales[0..want_n])) {
                 log.info("[minimax-h3] lora: resident hit ({d} adapters)\n", .{want_n});

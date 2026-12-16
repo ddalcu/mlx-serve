@@ -302,7 +302,7 @@ fn ungatedHotCacheAsk(config: *const model_mod.ModelConfig, requested: u64, expl
 }
 
 pub fn legacyPrefixCacheAsk() u64 {
-    if (http_server.launch().prefix_cache_capacity == 0) return 0;
+    if (http_server.launch().prefix_cache_capacity == 0 or !http_server.launch().prefix_cache_ram_enabled) return 0;
     return http_server.launch().prefix_cache_mem_bytes; // legacy_ask_read
 }
 

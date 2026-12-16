@@ -33,6 +33,7 @@ const scheduler = @import("../../engines/mlx/scheduler.zig");
 const RequestSlot = @import("../../engines/mlx/slot.zig").Slot;
 const registry = @import("../../host/registry/registry.zig");
 const metrics_mod = @import("../../host/metrics/metrics.zig");
+const log = @import("../../sdk/util/log.zig");
 
 const testing = std.testing;
 const Array = mlx.mlx_array;
@@ -946,8 +947,16 @@ test "deepseek_v41 served: restored state is discarded once when only cold prefi
     Guard.refuse_cold = false;
     Guard.mdl = intree.dsv41(&p.xfm).?;
     Guard.cache = h.entry.prefix_cache.?;
+    var root_buf: [512]u8 = undefined;
+    var log_buf: [600]u8 = undefined;
+    const root = root_buf[0..try p.tmp.dir.realPath(h.sch.io, &root_buf)];
+    try log.openFile(try std.fmt.bufPrint(&log_buf, "{s}/drop.log", .{root}), 0);
+    defer log.closeFile();
     const next = try h.prefill(&prompt);
     defer next.deinit();
+    const text = try p.tmp.dir.readFileAlloc(testing.io, "drop.log", testing.allocator, .limited(1 << 16));
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "dropped for admission; prefilling 8 tokens cold") != null);
     try testing.expectEqual(@as(u32, 0), next.cached_tokens);
     try testing.expectEqual(@as(usize, prompt.len), next.cache.step);
     try testing.expect(Guard.calls <= 7);

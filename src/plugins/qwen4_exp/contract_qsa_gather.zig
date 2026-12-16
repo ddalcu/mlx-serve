@@ -617,7 +617,6 @@ const served: []const Shape = &.{ .{ .rows = 8, .n = 2100, .k = 512 }, .{ .rows 
 const pair_served: []const Shape = &.{ .{ .rows = 16, .n = 2100, .k = 512 }, .{ .rows = 16, .n = 700, .k = 512 }, .{ .rows = 17, .n = 2100, .k = 512 }, .{ .rows = 17, .n = 8192, .k = 512 } };
 
 const inf_nan: spec.Known = .{ .gate = .nonfinite, .finding = "P reaches the tensor unit as two half pieces summing to it; a weight exact in half leaves a zero second piece, and zero times an infinite value is NaN: an infinite value comes out NaN where float64 gives the infinity" };
-const pair_inf_nan: spec.Known = .{ .gate = .nonfinite, .finding = "PAIR walks the union of two tokens' block lists and masks the peer's exclusive keys with weight 0: when a peer's exclusive V entry is infinite, 0 * inf produces NaN where float64 skips it" };
 
 /// Flash Next's 24 query heads and Qwen4's 16, each over 2 kv heads; the stock kernel pairs Qwen4's.
 const cases = [_]struct { hq: usize, arm: Arm }{
@@ -747,7 +746,7 @@ pub fn register(set: *kc.Set) !void {
             .ops = 2,
             .out = .bf16,
             .served = if (c.arm == .stock) served else pair_served,
-            .known = if (is_nax) inf_nan else if (c.arm == .pair) pair_inf_nan else null,
+            .known = if (is_nax) inf_nan else null,
             .nax = is_nax,
         }, null);
     }
