@@ -19,7 +19,8 @@ assert usage == {"input_tokens": n, "output_tokens": 0}
 assert decide(max_length=n, truncate=False) == full
 cut = json.loads(decide(max_length=n - 3))
 assert cut["usage"] == {"input_tokens": n - 3, "output_tokens": 0, "truncated_tokens": 3}
-for fields, reason in [(dict(max_length=n - 3, truncate=False), f"{n - 3}-token"),
+for fields, reason in [(dict(max_length=n - 3, truncate=False), f"exceed the {n - 3}-token context limit"),
+                       (dict(max_length=16385), "max_length must be an integer from 1 to"),
                        (dict(max_length=0), "max_length"), (dict(max_length=1), "1-token")]:
     try:
         decide(**fields)

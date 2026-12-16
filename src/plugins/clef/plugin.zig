@@ -12,13 +12,15 @@ pub const config = @import("config.zig");
 
 pub const plugin = config.plugin;
 
-fn maxLength(value: ?std.json.Value, ceiling: usize) !usize {
-    const v = value orelse return @min(clef.DEFAULT_MAX_LENGTH, ceiling);
+fn setMaxLength(limits: *decision.Limits, max_positions: u32, value: ?std.json.Value) !void {
+    limits.max_input_tokens = @min(clef.MAX_LENGTH, limits.max_input_tokens);
+    if (max_positions != 0) limits.max_input_tokens = @min(max_positions, limits.max_input_tokens);
+    const v = value orelse return;
     // Decision JSON preserves numeric literals as text.
     if (v != .number_string) return error.BadMaxLength;
     const n = std.fmt.parseInt(usize, v.number_string, 10) catch return error.BadMaxLength;
-    if (n == 0 or n > ceiling) return error.BadMaxLength;
-    return n;
+    if (n == 0 or n > limits.max_input_tokens) return error.BadMaxLength;
+    limits.max_input_tokens = n;
 }
 
 const Backend = struct {
@@ -40,9 +42,9 @@ const Backend = struct {
         a.free(x.images);
     }
 
-    pub fn predict(e: *Engine, a: std.mem.Allocator, model_id: []const u8, body: *const decision.Body, qs: *const clef.Questions, x: Extra, max_input_tokens: usize) ![]u8 {
-        const limit = try maxLength(body.get("max_length"), max_input_tokens);
-        return e.predict(a, model_id, body.state, qs, limit, x.truncate, x.images);
+    pub fn predict(e: *Engine, a: std.mem.Allocator, model_id: []const u8, body: *const decision.Body, qs: *const clef.Questions, x: Extra, limits: *decision.Limits) ![]u8 {
+        try setMaxLength(limits, e.config.max_position_embeddings, body.get("max_length"));
+        return e.predict(a, model_id, body.state, qs, limits.max_input_tokens, x.truncate, x.images);
     }
 
     fn message(err: anyerror) ?[]const u8 {
@@ -51,14 +53,7 @@ const Backend = struct {
 
     pub fn refusal(req: *const abi.Request, l: decision.Limits, err: anyerror) abi.Verdict {
         if (err == error.BadMaxLength) return req.refuseFmt(.unsupported, "invalid max_length", "max_length must be an integer from 1 to {d}", .{l.max_input_tokens});
-        if (err == error.TooManyInputTokens) {
-            // Single passes only the server limits to refusal. Recover the override on this error path.
-            const fallback = "Clef schema and state exceed the context limit";
-            const body = json.parseRequestJson(std.heap.c_allocator, req.body.slice()) catch return abi.Verdict.refuse(.unsupported, fallback);
-            defer body.deinit();
-            const limit = maxLength(body.value.object.get("max_length"), l.max_input_tokens) catch return abi.Verdict.refuse(.unsupported, fallback);
-            return req.refuseFmt(.unsupported, fallback, "Clef schema and state exceed the {d}-token context limit", .{limit});
-        }
+        if (err == error.TooManyInputTokens) return req.refuseFmt(.unsupported, "Clef schema and state exceed the context limit", "Clef schema and state exceed the {d}-token context limit", .{l.max_input_tokens});
         return decision.refusal(req, l, err, message);
     }
 };
@@ -192,23 +187,39 @@ test "clef plugin: a cut counts only dropped state tokens and truncate false ref
     try testing.expect((try pack.run(strict)) == .refused);
 }
 
-test "clef plugin: max_length rejects non-integers and values outside the server limit" {
+test "clef plugin: max_length rejects non-integers and values outside the pack's context" {
     if (@import("../../mlx/ffi.zig").virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     var pack = try MediaPack.open(a);
     defer pack.close();
-    for ([_][]const u8{ "0", "-1", "3.5", "1e2", "32769", "18446744073709551616", "\"64\"", "null", "true" }) |value| {
+    for ([_][]const u8{ "0", "-1", "3.5", "1e2", "4097", "16385", "32769", "18446744073709551616", "\"64\"", "null", "true" }) |value| {
         const body = try std.fmt.allocPrint(a, "{{\"max_length\":{s},{s}", .{ value, pack.fx.body[1..] });
         try testing.expect((try pack.run(body)) == .refused);
     }
 }
 
-test "clef max_length can exceed the default but must fit the server limit" {
-    const t = std.testing;
-    try t.expectEqual(16384, try maxLength(null, 32768));
-    try t.expectEqual(1024, try maxLength(null, 1024));
-    try t.expectEqual(24576, try maxLength(.{ .number_string = "24576" }, 32768));
-    try t.expectEqual(32768, try maxLength(.{ .number_string = "32768" }, 32768));
+test "clef max_length respects the joint head's training window and a lower server limit" {
+    for ([_]u32{ 262144, 0 }) |positions| {
+        var defaults: decision.Limits = .{};
+        try setMaxLength(&defaults, positions, null);
+        try testing.expectEqual(16384, defaults.max_input_tokens);
+        var exact: decision.Limits = .{};
+        try setMaxLength(&exact, positions, .{ .number_string = "16384" });
+        var over: decision.Limits = .{};
+        try testing.expectError(error.BadMaxLength, setMaxLength(&over, positions, .{ .number_string = "16385" }));
+        try testing.expectEqual(16384, over.max_input_tokens);
+    }
+    var lower: decision.Limits = .{ .max_input_tokens = 1024 };
+    try testing.expectError(error.BadMaxLength, setMaxLength(&lower, 262144, .{ .number_string = "1025" }));
+    try testing.expectEqual(1024, lower.max_input_tokens);
+}
+
+test "clef refusal names the effective limit without a request body" {
+    var buf: [128]u8 = undefined;
+    var len: usize = 0;
+    const req: abi.Request = .{ .body = .{}, .message = .{ .ptr = &buf, .cap = buf.len, .len = &len } };
+    _ = Backend.refusal(&req, .{ .max_input_tokens = 523 }, error.TooManyInputTokens);
+    try testing.expectEqualStrings("Clef schema and state exceed the 523-token context limit", buf[0..len]);
 }

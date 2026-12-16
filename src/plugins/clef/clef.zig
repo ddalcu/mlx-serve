@@ -25,7 +25,8 @@ const free = dtrunk.free;
 const V = std.json.Value;
 const Allocator = std.mem.Allocator;
 
-pub const DEFAULT_MAX_LENGTH = 16384;
+// The Clef and Clef-Flash joint heads were trained at 16k despite the backbone's longer context.
+pub const MAX_LENGTH = 16384;
 const MAX_OPTIONS = 255;
 const MAX_RENDER_BYTES = 1 << 20;
 const system_prompt = "Read the complete state and schema. Decide every field jointly. Each answer must be exactly one of that field's allowed options.";
@@ -1013,9 +1014,9 @@ test "clef: live joint head agrees with the published MLX loader" {
     defer p.deinit();
     var qs = try Questions.init(a, p.value.object.get("questions").?, 64);
     defer qs.deinit(a);
-    var enc = try encode(a, &engine.tok, p.value.object.get("state").?, qs.qs, &.{}, DEFAULT_MAX_LENGTH, true);
+    var enc = try encode(a, &engine.tok, p.value.object.get("state").?, qs.qs, &.{}, MAX_LENGTH, true);
     defer enc.deinit(a);
-    var empty = try encode(a, &engine.tok, .{ .string = "" }, qs.qs, &.{}, DEFAULT_MAX_LENGTH, true);
+    var empty = try encode(a, &engine.tok, .{ .string = "" }, qs.qs, &.{}, MAX_LENGTH, true);
     defer empty.deinit(a);
     var truncated = try encode(a, &engine.tok, p.value.object.get("state").?, qs.qs, &.{}, empty.ids.len, true);
     defer truncated.deinit(a);
@@ -1051,7 +1052,7 @@ test "clef: live joint head agrees with the published MLX loader" {
     const oracle = try std.json.parseFromSlice(V, a, oracle_bytes, .{});
     defer oracle.deinit();
     const expected = oracle.value.object.get(std.fs.path.basename(dir)) orelse return error.MissingReference;
-    const response = try engine.predict(a, "clef", p.value.object.get("state").?, &qs, DEFAULT_MAX_LENGTH, true, &.{});
+    const response = try engine.predict(a, "clef", p.value.object.get("state").?, &qs, MAX_LENGTH, true, &.{});
     defer a.free(response);
     const result = try std.json.parseFromSlice(V, a, response, .{});
     defer result.deinit();
@@ -1068,7 +1069,7 @@ test "clef: live joint head agrees with the published MLX loader" {
     defer image_req.deinit();
     var image_qs = try Questions.init(a, image_req.value.object.get("questions").?, 64);
     defer image_qs.deinit(a);
-    const image_response = try engine.predict(a, "clef", image_req.value.object.get("state").?, &image_qs, DEFAULT_MAX_LENGTH, true, &.{image});
+    const image_response = try engine.predict(a, "clef", image_req.value.object.get("state").?, &image_qs, MAX_LENGTH, true, &.{image});
     defer a.free(image_response);
     const image_result = try std.json.parseFromSlice(V, a, image_response, .{});
     defer image_result.deinit();
