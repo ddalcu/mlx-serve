@@ -6,9 +6,25 @@ const Geo = @import("../../bases/blocks/mamba2.zig").Mamba2.Geo;
 const Array = ops.Array;
 pub const threads = 128;
 
+// Other CUDA families have not been checked against MLX's reduction order.
+pub const targets = [_]u32{ 120, 121 };
+
+pub fn supportedDevice() bool {
+    if (!mlx.cudaAvailable()) return false;
+    const major = mlx.cudaComputeCapability(.major);
+    const minor = mlx.cudaComputeCapability(.minor);
+    for (targets) |sm| if (major == sm / 10 and minor == sm % 10) return true;
+    return false;
+}
+
 pub fn supported(s: mlx.mlx_stream, geo: Geo, dt: mlx.mlx_dtype) bool {
-    return geo.heads == 64 and geo.head_dim == 64 and geo.groups == 8 and geo.state == 128 and dt == .bfloat16 and
-        mlx.cudaAvailable() and mlx.streamOnGpuDevice(s) and mlx.cudaComputeCapability(.major) == 12 and mlx.cudaComputeCapability(.minor) == 1;
+    if (dt != .bfloat16) return false;
+    const tested = switch (geo.heads) {
+        64, 128 => geo.head_dim == 64 and geo.groups == 8 and geo.state == 128,
+        4 => geo.head_dim == 32 and geo.groups == 2 and geo.state == 32,
+        else => false,
+    };
+    return tested and supportedDevice() and mlx.streamOnGpuDevice(s);
 }
 
 var kernel: ?mlx.mlx_fast_cuda_kernel = null;
@@ -38,10 +54,9 @@ pub fn scan(g: *ops.Graph, geo: Geo, conv: Array, dt: Array, decay: Array, initi
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(cfg, threads, 1, 1));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(cfg, "HEADS", geo.heads));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(cfg, "HEAD_DIM", geo.head_dim));
-    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(cfg, "HEADS_PER_GROUP", @divExact(geo.heads, geo.groups)));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(cfg, "GROUPS", geo.groups));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(cfg, "STATE", geo.state));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(cfg, "INNER", geo.inner()));
-    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(cfg, "BC_DIM", geo.groups * geo.state));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(cfg, "CONV_DIM", geo.convDim()));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(cfg, "SAVE", @intFromBool(save)));
     const args = [_]Array{ conv, dt, decay, initial };

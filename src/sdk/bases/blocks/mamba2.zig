@@ -213,10 +213,16 @@ fn sample(g: *Graph, sh: []const c_int, seed: u64, dt: mlx.mlx_dtype) !Array {
 }
 
 test "mamba2_cuda: gated rows and every rollback state equal the MLX scan bit for bit" {
-    if (!mlx.cudaAvailable() or mlx.cudaComputeCapability(.major) != 12 or mlx.cudaComputeCapability(.minor) != 1) return error.SkipZigTest;
+    if (!mamba2_cuda.supportedDevice()) return error.SkipZigTest;
+    try checkScan(64, 64, 8, 128);
+    try checkScan(128, 64, 8, 128);
+    try checkScan(4, 32, 2, 32);
+}
+
+fn checkScan(heads: c_int, dim: c_int, groups: c_int, state: c_int) !void {
     const cache = @import("../../testing/cache_ops.zig");
     const a = std.testing.allocator;
-    const geo = Mamba2.Geo{ .heads = 64, .groups = 8, .head_dim = 64, .state = 128, .kernel = 4, .dt_min = 0, .dt_max = std.math.inf(f32) };
+    const geo = Mamba2.Geo{ .heads = heads, .groups = groups, .head_dim = dim, .state = state, .kernel = 4, .dt_min = 0, .dt_max = std.math.inf(f32) };
     const cd = geo.convDim();
     var g = Graph.init(a, mlx.gpuStream());
     defer g.deinit();
@@ -227,11 +233,11 @@ test "mamba2_cuda: gated rows and every rollback state equal the MLX scan bit fo
         .norm = .{},
         .conv_w = try sample(&g, &.{ cd, 4, 1 }, 1, .bfloat16),
         .conv_b = try sample(&g, &.{cd}, 2, .bfloat16),
-        .A_log = try sample(&g, &.{64}, 3, .float32),
-        .D = try sample(&g, &.{64}, 4, .float32),
-        .dt_bias = try sample(&g, &.{64}, 5, .float32),
+        .A_log = try sample(&g, &.{geo.heads}, 3, .float32),
+        .D = try sample(&g, &.{geo.heads}, 4, .float32),
+        .dt_bias = try sample(&g, &.{geo.heads}, 5, .float32),
     };
-    const init = try sample(&g, &.{ 1, 64, 64, 128 }, 6, .float32);
+    const init = try sample(&g, &.{ 1, geo.heads, geo.head_dim, geo.state }, 6, .float32);
     var shared = block.Shared.init(1e-5, 1e-5);
     defer shared.deinit();
     for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 375, 2048 }) |rows| {
