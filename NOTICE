@@ -48,12 +48,6 @@ nemo/collections/speechlm2/parts/ctc_timestamp_utils.py (speaker mapping, anchor
 refinement), and the CTC head in src/plugins/nemotron_transcribe/perception.zig follows its TransformerCTCDecoder.
 tests/dump_ctc_align_fixtures.py executes NVIDIA's functions to make the fixtures the Zig tests demand.
 
-The confidence test in ctc_align.zig follows NVIDIA NeMo's entropy_tsallis_exp and CTC word aggregation
-(nemo/collections/asr/parts/utils/asr_confidence_utils.py and submodules/ctc_decoding.py).
-https://github.com/NVIDIA-NeMo/NeMo
-Copyright (c) 2022, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-Licensed under the Apache License, Version 2.0.
-
 --------------------------------------------------------------------------------
 Cloudflare Clef and mlx-community Clef MLX
 https://huggingface.co/Cloudflare/clef

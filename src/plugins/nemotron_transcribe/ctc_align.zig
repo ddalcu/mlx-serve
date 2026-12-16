@@ -613,15 +613,6 @@ fn segments(w: std.mem.Allocator, s: Speakers, col: usize) ![]Interval {
 
 const testing = std.testing;
 
-// NeMo's entropy_tsallis_exp uses every class including blank in the entropy of a nonblank frame.
-fn nemoFrame(row: []const f64) f64 {
-    const alpha = 0.33;
-    var sum: f64 = 0;
-    for (row) |lp| sum += @exp(alpha * lp);
-    const floor = @exp((1 - std.math.pow(f64, @floatFromInt(row.len), 1 - alpha)) / (1 - alpha));
-    return std.math.clamp((@exp((1 - sum) / (1 - alpha)) - floor) / (1 - floor), 0, 1);
-}
-
 const Fixture = struct {
     name: []const u8,
     frames: usize,
@@ -724,28 +715,18 @@ test "acoustic confidence: the written label even against a confident rival, zer
     try testing.expectEqual(0, failed[0].confidence);
 }
 
-test "acoustic confidence: NeMo float64 and forced posteriors across repeated labels and blanks" {
+test "acoustic confidence: forced posteriors across repeated labels and blanks" {
     const a = testing.allocator;
     const fixture = try std.json.parseFromSlice(struct {
         log_probs: [9][4]f64,
-        frame: [9]f64,
-        entropy: [3]f64,
         posterior: [3]f64,
-        uniform: f64,
     }, a, @embedFile("fixtures/ctc_confidence.json"), .{});
     defer fixture.deinit();
     const f = fixture.value;
     var lp: [9 * 4]f32 = undefined;
-    var entropy = [_]f64{ 1, 1, 1 };
-    const owners = [_]usize{ 0, 0, 0, 0, 1, 1, 2, 2, 2 };
-    for (f.log_probs, f.frame, owners, 0..) |row, want, word, i| {
+    for (f.log_probs, 0..) |row, i| {
         for (row, 0..) |x, j| lp[i * 4 + j] = @floatCast(x);
-        const score = nemoFrame(&row);
-        try testing.expectApproxEqAbs(want, score, 1e-12);
-        if (argmax(lp[i * 4 ..][0..4]) != 0) entropy[word] = @min(entropy[word], score);
     }
-    const uniform: [4]f64 = @splat(-@log(4.0));
-    try testing.expectApproxEqAbs(f.uniform, nemoFrame(&uniform), 1e-12);
     const words = [_]Word{
         .{ .tag = -1, .tokens = &.{ 1, 2 } },
         .{ .tag = -1, .tokens = &.{2} },
@@ -753,8 +734,7 @@ test "acoustic confidence: NeMo float64 and forced posteriors across repeated la
     };
     const timed = try alignWords(a, &lp, 9, 4, &words, null, 0.04, .{});
     defer a.free(timed);
-    for (timed, entropy, 0..) |t, score, i| {
-        try testing.expectApproxEqAbs(f.entropy[i], score, 1e-12);
-        try testing.expectApproxEqAbs(f.posterior[i], t.confidence, 1e-7);
+    for (timed, f.posterior) |t, want| {
+        try testing.expectApproxEqAbs(want, t.confidence, 1e-7);
     }
 }
