@@ -677,7 +677,9 @@ test "kit shared state: a dylib whose cell layout the server lacks is refused at
     const a = arena.allocator();
     // The probe built in the other optimize mode: its int8 owner set has another layout (a hash map's safety lock).
     const path = try std.fmt.allocPrint(a, "{s}/_outside_probe_other_mode/lib/lib_outside_probe.dylib", .{built});
-    switch (try loader.open(a, path, @splat('0'), @import("mlx_stamp").bytes)) {
+    var lib = try loader.Library.read(testing.io, a, .cwd(), path, .source);
+    defer lib.close(testing.io);
+    switch (try loader.open(a, path, &lib, @import("mlx_stamp").bytes)) {
         .refused => |why| {
             try testing.expect(std.mem.startsWith(u8, why, "does not load: "));
             try testing.expect(std.mem.indexOf(u8, why, "_mlx_serve_shared_lane_qmm_int8_owners_") != null);

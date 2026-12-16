@@ -139,6 +139,8 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_ane_prefill.sh`, `test_ane_engine.sh` Neural Engine · `test_mlx_staged_nax.sh` **H** NAX-enabled mlx stage
 - `test_phase2_forward_equivalence.sh` forward pinned vs a baseline · `test_decode_graph_dump.sh` graph dump guard
 - `test_plugin_kit.sh` **H** the kit builds `_example` and `_example_engine` from itself; `plugin new|check|fixture|install`; a kit-built dylib serves its pack, the engine its named folder
+- `test_plugin_trust_linux.sh` Linux loader, file permissions and ELF exports without MLX. Pass a server path to check its exports alone.
+- `test_plugin_kit_linux.sh` **H** Linux/CUDA server, native kit and probe, install, startup refusals, pathname swap and conformance under either `umask 022` or `002`
 
 **Architectures (live)**
 - `test_qwen4_w8a8.sh` **E** Qwen4-35B on NAX, packed decode and optional prompt projections with and without routed experts

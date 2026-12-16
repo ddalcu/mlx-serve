@@ -1075,6 +1075,7 @@ pub const HotPrefixCache = struct {
             .head_aux = loaded.head_aux,
             .head_pos_base = loaded.head_pos_base,
             .head_marks = loaded.head_marks,
+            .tail_hidden = loaded.tail_hidden,
         };
         defer snap.deinit();
         return restoreSpecSnap(&snap, target, matched, s, switch (which) {
@@ -1233,6 +1234,9 @@ pub const HotPrefixCache = struct {
             }
             total += snap.head_marks.bytes();
         }
+        if (snap.tail_hidden) |h| if (h.ctx != null) {
+            total += @as(u64, mlx.mlx_array_size(h)) * @as(u64, mlx.mlx_array_itemsize(h));
+        };
         return total;
     }
 
@@ -3914,6 +3918,7 @@ pub const HotPrefixCache = struct {
                     .head_aux = if (m2.head) |h| transformer_mod.ssmSnapshot(h) else null,
                     .head_pos_base = m2.head_pos_base,
                     .head_marks = transformer_mod.QsaHeadMarkSet.share(m2.head_marks),
+                    .tail_hidden = if (m2.tail_hidden) |h| shareArray(h) else null,
                 };
             } else |_| {}
         }
@@ -3944,6 +3949,7 @@ pub const HotPrefixCache = struct {
                 .head_aux = if (mm.head_aux) |*a| a else null,
                 .head_pos_base = mm.head_pos_base,
                 .head_marks = mm.head_marks.slice(),
+                .tail_hidden = mm.tail_hidden,
             } else null,
         };
     }
@@ -16176,4 +16182,58 @@ test "HotPrefixCache module: claimCovering checks session tip even when older bo
         try testing.expectEqual(@as(?ModuleCommit, null), hc.claimCovering(other_variant, ids[0..512], &.{}, false, dense, 7));
         try testing.expectEqual(tip_before.seq, hc.sessionTip(7).?.seq);
     }
+}
+
+test "SSD spec sidecar: decode-end MTP restores the missing row after restart" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    var tokens: [600]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i);
+    const row = [_]f32{ 1.25, -3.5, 2, 7 };
+    // Upgrade a legacy sidecar only with a carry for the same history.
+    for ([_]u32{ 600, 550, 600 }, 0..) |len, pass| {
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+        defer hc.deinit();
+        hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, root, "carry", 0, 128);
+        var trunk = try KVCache.init(testing.allocator, 1);
+        defer trunk.deinit();
+        try testFillCache(&trunk, s, 1, len);
+        var hist = try KVCache.init(testing.allocator, 1);
+        defer hist.deinit();
+        try testFillCache(&hist, s, 1, len - 1);
+        const tail = mlx.mlx_array_new_data(&row, &[_]c_int{ 1, 1, 4 }, 3, .float32);
+        defer _ = mlx.mlx_array_free(tail);
+        _ = try hc.commitWithSsm(&trunk, tokens[0..len], false, null, null, .{ .cache = &hist, .base_pos = 0, .tail_hidden = if (pass == 0) null else tail });
+        hc.flushPendingDisk(s);
+        try testing.expect(!hc.disk_dirty);
+        try testing.expectEqual(599, hc.disk.?.entries.items[0].spec_mtp.?.step);
+    }
+    var tier = try kv_disk_cache.DiskTier.init(testing.allocator, io, root, "carry", 0, 128);
+    defer tier.deinit();
+    var dst = try KVCache.init(testing.allocator, 1);
+    defer dst.deinit();
+    var base: usize = 99;
+    var tail: mlx.mlx_array = .{ .ctx = null };
+    defer if (tail.ctx != null) {
+        _ = mlx.mlx_array_free(tail);
+    };
+    const idx = tier.bestMatch(&tokens, false, dst.config, &.{}).?.idx;
+    const target = DflashTarget{ .cache = &dst, .base_pos = &base, .tail_hidden = &tail };
+    try testing.expectEqual(@as(?usize, 0), HotPrefixCache.diskRestoreSpec(&tier, idx, target, 600, s, .mtp));
+    try testing.expectEqual(599, dst.step);
+    try testing.expect(tail.ctx != null);
+    try testing.expectEqualSlices(c_int, &.{ 1, 1, 4 }, mlx.getShape(tail));
+    const got = mlx.mlx_array_data_float32(tail) orelse return error.NoData;
+    try testing.expectEqualSlices(f32, &row, got[0..row.len]);
+
+    _ = mlx.mlx_array_free(tail);
+    tail = .{ .ctx = null };
+    tier.entries.items[idx].spec_mtp.?.tail_width += 1;
+    try testing.expectEqual(@as(?usize, null), HotPrefixCache.diskRestoreSpec(&tier, idx, target, 600, s, .mtp));
+    try testing.expectEqual(@as(?usize, 0), HotPrefixCache.diskRestoreSpec(&tier, idx, target, 599, s, .mtp));
 }
