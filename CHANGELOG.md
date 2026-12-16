@@ -2,7 +2,10 @@
 
 ## Unreleased
 
-- **A streaming chat request can ask for live prefill progress (`return_progress: true`).** `/v1/chat/completions` interleaves the llama.cpp/vLLM `prompt_progress` object — absolute `processed`/`cache`/`total` counts and a processing-time `time_ms` stamped when the request's prefill starts, so queue wait stays out — about once a second while the prompt forwards, letting a client tell a long prefill from a hang. The engine publishes once per chunk into a cell the request's own stream owns (refcounted: a cancelled request's last store cannot outrun its memory), and a request that does not ask pays nothing: no seed, no store, no frame. Guard: `tests/test_return_progress.sh`.
+- **A streaming chat request can ask for live prefill progress.** Setting `return_progress: true` makes `/v1/chat/completions` interleave llama.cpp/vLLM-compatible `prompt_progress` frames while the prompt forwards, so clients can tell a slow prefill from a hang.
+- **EmbeddingGemma 2 processes bf16 batches faster on GB10 and the RTX 5060 Ti** — compiling four NVRTC modules increases first-load time to `/health` from about 0.8 s to 3.9 s, and restarts read them from the disk cache.
+- **Dense BF16 MoE prefill is faster on NVIDIA Blackwell (GB10, RTX 5060 Ti)**; its different reduction order can change generated text.
+- Linux can build the plugin kit and load trusted `.so` plugins when enabled, with the signer recorded as `unknown` and no quarantine prompt.
 - **A GLP control vector steers Qwen4 at launch (`--glp`) or from Model Settings.** A GGUF of per-layer directions (the [GLP spec](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md)) is projected out of each layer's output on every request — Model Settings keeps one vector per model, `--glp-alpha` sets the launch strength and `/props` reports what is armed — and a file the reader cannot apply as written, or a model that cannot take it, is refused by name instead of steered another way or served unsteered.
 - **A GGUF tensor whose byte size overflows is refused as corrupt.** It used to come back as zero bytes of data, to fail somewhere further into the load.
 

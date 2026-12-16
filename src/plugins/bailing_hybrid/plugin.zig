@@ -75,7 +75,7 @@ fn residentBytes(p: *const abi.Parsed, _: abi.Str, _: abi.Str, shards: u64, out:
 /// past the prompt, no warm restore credited; the bank's slot rows are its plugin's bill, apart), priced from
 /// `sdk/bill/prefill.zig` so the plugin's closure stays in sdk/. `bill_test.zig` pins it to the engine's
 /// `prefillNeededAtChunk` of the same config.
-pub fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, kv_bits: u8, _: u64) callconv(.c) u64 {
+pub fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, kv_bits: u8, warm: u64) callconv(.c) u64 {
     const c = config.of(p);
     const mla = c.mla_kv_lora_rank > 0;
     const qk: u64 = @as(u64, c.mla_qk_nope_head_dim) + c.mla_qk_rope_head_dim;
@@ -96,7 +96,10 @@ pub fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, kv_bits: u8, _: 
         stream += cadence * @max(@as(u64, c.num_experts_per_tok), 1) * 2 * (@as(u64, c.hidden_size) + c.moe_intermediate_size) * 2;
     // bills.prefillDequantWeightBytes.
     const dq: u64 = if (c.quant_bits == 0 or c.quant_mode != .affine or !dq_gemm.prefillDqGemmEnabled()) 0 else 3 * ffn * c.hidden_size * 2;
-    return sdk_bill.prefillMemoryNeeded(seq, c.num_attention_heads, c.num_key_value_heads, kv_per_tok, c.head_dim, if (mla) qk else c.head_dim, c.hidden_size, ffn, kv_bits, chunk, seq, stream, dq, .{ .dq_min_rows = dq_gemm.prefillDqGemmMinRows(c.quant_bits) });
+    return sdk_bill.prefillMemoryNeeded(seq, c.num_attention_heads, c.num_key_value_heads, kv_per_tok, c.head_dim, if (mla) qk else c.head_dim, c.hidden_size, ffn, kv_bits, chunk, seq, stream, dq, .{
+        .dq_min_rows = dq_gemm.prefillDqGemmMinRows(c.quant_bits),
+        .fwd_rows = sdk_bill.warmForwardRows(seq, warm),
+    });
 }
 
 /// The trunk, then the launch's `--lora` adapter on it (`lora.zig`); an adapter that does not fit fails the load.

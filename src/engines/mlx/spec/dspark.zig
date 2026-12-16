@@ -22,6 +22,8 @@ const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
 const modules = @import("../modules/call.zig");
 const plugin_settle = @import("../plugin/settle.zig");
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
+const applySuppressMask = @import("../sampling/params.zig").applySuppressMask;
+const gumbel_reject = @import("../sampling/gumbel_reject.zig");
 const capAcceptedForTokenBudget = @import("verify.zig").capAcceptedForTokenBudget;
 const dsparkCopyLen = @import("verify.zig").dsparkCopyLen;
 const mtp_lookup = @import("mtp_lookup.zig");
@@ -674,7 +676,7 @@ pub fn dsparkPlainPipelined(self: *Generator, allocator: std.mem.Allocator) !?Dr
 /// A DSpark request's round policy: `plain` is the model's own `dspark_plain`, seeded from this machine's first
 /// steps (`PlainCost.seeded`).
 pub fn dsparkPolicy(plain: dflash_policy.PlainCost, pin_rows: u32) DflashPol {
-    return .{ .calib = .{ .head = true }, .plain = plain, .pin_rows = pin_rows };
+    return .{ .calib = .{ .head = true }, .calib_tail = .{ .head = true }, .plain = plain, .pin_rows = pin_rows };
 }
 
 /// A plain step's cost, learned per model: the next request starts from it instead of the prior.
@@ -697,7 +699,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     const t1 = self.next_token_id;
     var d = try dsv41_mod.dsparkDraft(mdl, allocator, st, t1);
     defer d.deinit(allocator);
-    d.len = if (pol.pin_rows > 0) @min(d.len, pol.pin_rows - 1) else dsparkVerifyDrafts(d.confidence[0..d.len], &pol.calib, pol.plain.ms);
+    d.len = if (pol.pin_rows > 0) @min(d.len, pol.pin_rows - 1) else dsparkVerifyDrafts(d.confidence[0..d.len], &pol.calib, &pol.calib_tail, pol.plain.ms);
     // An exact verify stays within the decode-width rows (`maxVerifyDrafts`; the block itself otherwise).
     d.len = @min(d.len, dsv41_mod.maxVerifyDrafts(mdl));
     const cap = capAcceptedForTokenBudget(std.math.maxInt(u32), self.completion_tokens, self.max_tokens);
@@ -710,7 +712,7 @@ pub fn dsparkPolicyStep(self: *Generator, allocator: std.mem.Allocator, mdl: *ds
     if (d.len == 0) samplePlainMs(self, verify_ms);
     for (d.confidence[0..d.len], 0..) |c, k| {
         if (k > round.accepted) break;
-        pol.calib.observe(sigmoid(c), k < round.accepted);
+        if (k == 0) pol.calib.observe(sigmoid(c), k < round.accepted) else pol.calib_tail.observe(sigmoid(c), k < round.accepted);
     }
     self.dspark_stats.record(@intCast(d.len), round.accepted);
     pol.drafting.record(@as(f32, @floatFromInt(round.tokens.len)) * pol.plain.ms, msSince(&watch));
@@ -723,10 +725,18 @@ pub fn sigmoid(x: f32) f32 {
 
 /// Drafts a DSpark round verifies: the prefix whose calibrated acceptance (the confidence head's logits through
 /// `calib`) buys the most tokens per ms of verify, on the verify ladder scaled to this request's plain step.
-pub fn dsparkVerifyDrafts(conf_logits: []const f32, calib: *const dflash_policy.Calibration, plain_ms: f32) usize {
+pub fn dsparkVerifyDrafts(
+    conf_logits: []const f32,
+    calib_head: *const dflash_policy.Calibration,
+    calib_tail: *const dflash_policy.Calibration,
+    plain_ms: f32,
+) usize {
     var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
     const n = @min(conf_logits.len, p.len);
-    for (conf_logits[0..n], p[0..n]) |c, *o| o.* = calib.probability(sigmoid(c));
+    for (conf_logits[0..n], p[0..n], 0..) |c, *o, k| {
+        const cal = if (k == 0) calib_head else calib_tail;
+        o.* = cal.probability(sigmoid(c));
+    }
     const costs = dflash_policy.priorCosts(plain_ms);
     return dflash_policy.chooseRows(p[0..n], &costs).rows - 1;
 }
@@ -802,6 +812,35 @@ pub fn stopPending(v: Verdict, ids: []const u32, stops: []const u32) Verdict {
 /// row's floor, no uniform drawn, and the first reject is a draw from p itself.
 pub fn stochasticVerdict(self: *Generator, vl_g: mlx.mlx_array, verify: []const u32, vocab: usize, accepted_cap: u32, law: ?mlx.mlx_array, rule: Rule) !Verdict {
     if (env.on(.MLX_SERVE_KEYED_SAMPLING) and keyedSerial(self.sampling)) return serialVerdict(self, vl_g, verify, vocab, accepted_cap);
+    if (rule == .exact and law == null and verify.len > 1 and verify.len <= gumbel_reject.MAX_ROWS and mlx.streamIsGpu(self.xfm.s) and !mlx.virtualGpu()) {
+        const sp = self.nextDraw();
+        const s = self.xfm.s;
+        var suppressed: mlx.mlx_array = .{ .ctx = null };
+        defer if (suppressed.ctx != null) {
+            _ = mlx.mlx_array_free(suppressed);
+        };
+        const logits_in = if (sp.suppress_mask) |m| blk: {
+            suppressed = mlx.mlx_array_new();
+            try applySuppressMask(&suppressed, vl_g, m, s);
+            break :blk suppressed;
+        } else vl_g;
+        var draft_ids: [gumbel_reject.MAX_ROWS]u32 = undefined;
+        var keys: [gumbel_reject.MAX_ROWS][6]u32 = undefined;
+        const rng = self.prng.random();
+        for (0..verify.len) |r| {
+            draft_ids[r] = if (r + 1 < verify.len) verify[r + 1] else 0;
+            for (0..6) |k| keys[r][k] = rng.int(u32);
+        }
+        const out = try gumbel_reject.reject(logits_in, null, draft_ids[0..verify.len], 0, sp, keys[0..verify.len], s);
+        defer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_eval(out));
+        const data = mlx.mlx_array_data_uint32(out) orelse return error.MlxArrayDataNull;
+        var accepted: u32 = 0;
+        const b: u32 = @intCast(verify.len - 1);
+        while (accepted < b and data[accepted * 2] != 0) : (accepted += 1) {}
+        accepted = @min(accepted, accepted_cap);
+        return .{ .accepted = accepted, .next_token = data[accepted * 2 + 1] };
+    }
     if (verify.len > 1) {
         var p = try acceptStart(self, vl_g, verify, vocab, law, rule);
         defer p.deinit();
@@ -1427,13 +1466,24 @@ test "dsv4: stochastic dspark engages at sampled temperature and keeps the exit 
 test "dsparkVerifyDrafts: a sure head verifies the block, an unsure one t1 alone, a doubt mid-block cuts there" {
     const G = Generator;
     var calib = dflash_policy.Calibration{};
-    try testing.expectEqual(@as(usize, 5), G.dsparkVerifyDrafts(&.{ 9, 9, 9, 9, 9 }, &calib, 17.6));
-    try testing.expectEqual(@as(usize, 0), G.dsparkVerifyDrafts(&.{ 0, 0, 0, 0, 0 }, &calib, 17.6));
-    try testing.expectEqual(@as(usize, 2), G.dsparkVerifyDrafts(&.{ 9, 9, -4, 9, 9 }, &calib, 17.6));
-    try testing.expectEqual(@as(usize, 0), G.dsparkVerifyDrafts(&.{}, &calib, 17.6));
+    try testing.expectEqual(@as(usize, 5), G.dsparkVerifyDrafts(&.{ 9, 9, 9, 9, 9 }, &calib, &calib, 17.6));
+    try testing.expectEqual(@as(usize, 0), G.dsparkVerifyDrafts(&.{ 0, 0, 0, 0, 0 }, &calib, &calib, 17.6));
+    try testing.expectEqual(@as(usize, 2), G.dsparkVerifyDrafts(&.{ 9, 9, -4, 9, 9 }, &calib, &calib, 17.6));
+    try testing.expectEqual(@as(usize, 0), G.dsparkVerifyDrafts(&.{}, &calib, &calib, 17.6));
     // A head that keeps claiming certainty the trunk rejects stops buying rows.
     for (0..40) |_| calib.observe(G.sigmoid(9), false);
-    try testing.expectEqual(@as(usize, 0), G.dsparkVerifyDrafts(&.{ 9, 9, 9, 9, 9 }, &calib, 17.6));
+    try testing.expectEqual(@as(usize, 0), G.dsparkVerifyDrafts(&.{ 9, 9, 9, 9, 9 }, &calib, &calib, 17.6));
+}
+
+test "dsparkVerifyDrafts: tail positions are priced by their own calibration, not the first position's" {
+    const G = Generator;
+    const sure = dflash_policy.Calibration{};
+    var tail_misses = dflash_policy.Calibration{};
+    for (0..40) |_| tail_misses.observe(G.sigmoid(9), false);
+    const shared = G.dsparkVerifyDrafts(&.{ 9, 9, 9, 9, 9 }, &sure, &sure, 17.6);
+    const split = G.dsparkVerifyDrafts(&.{ 9, 9, 9, 9, 9 }, &sure, &tail_misses, 17.6);
+    try testing.expectEqual(@as(usize, 5), shared);
+    try testing.expect(split < shared);
 }
 
 test "dspark drafting backoff: prose rounds that lose to the plain step are skipped, copy-like rounds are not" {

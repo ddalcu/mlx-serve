@@ -551,6 +551,14 @@ pub fn ssdFirstEnabled() bool {
     return ssd_first_override orelse true;
 }
 
+/// Test override for `arcEnabled()`. Null = read the environment.
+pub var arc_override: ?bool = null;
+
+/// ARC picks RAM capacity victims; off, the victim is the LRU entry.
+pub fn arcEnabled() bool {
+    return arc_override orelse env.notOff(.MLX_SERVE_PREFIX_CACHE_ARC);
+}
+
 /// Test/bench override for `restoreMoveEnabled()`. Null = read the environment.
 pub var restore_move_override: ?bool = null;
 
@@ -912,7 +920,7 @@ pub const HotPrefixCache = struct {
     }
 
     pub fn initWithMem(allocator: std.mem.Allocator, max_entries: u32, max_kv_bytes: u64) HotPrefixCache {
-        return .{
+        var hc: HotPrefixCache = .{
             .entries = std.ArrayList(Entry).empty,
             .max_entries = max_entries,
             .ram_enabled = max_entries > 0,
@@ -920,6 +928,8 @@ pub const HotPrefixCache = struct {
             .current_kv_bytes = 0,
             .allocator = allocator,
         };
+        hc.arc_recent_target = hc.arcStartTarget();
+        return hc;
     }
 
     /// An empty RAM-only cache with this one's retention rules: what the load's warm requests run against, so this
@@ -1065,6 +1075,7 @@ pub const HotPrefixCache = struct {
             .head_aux = loaded.head_aux,
             .head_pos_base = loaded.head_pos_base,
             .head_marks = loaded.head_marks,
+            .tail_hidden = loaded.tail_hidden,
         };
         defer snap.deinit();
         return restoreSpecSnap(&snap, target, matched, s, switch (which) {
@@ -1223,6 +1234,9 @@ pub const HotPrefixCache = struct {
             }
             total += snap.head_marks.bytes();
         }
+        if (snap.tail_hidden) |h| if (h.ctx != null) {
+            total += @as(u64, mlx.mlx_array_size(h)) * @as(u64, mlx.mlx_array_itemsize(h));
+        };
         return total;
     }
 
@@ -3904,6 +3918,7 @@ pub const HotPrefixCache = struct {
                     .head_aux = if (m2.head) |h| transformer_mod.ssmSnapshot(h) else null,
                     .head_pos_base = m2.head_pos_base,
                     .head_marks = transformer_mod.QsaHeadMarkSet.share(m2.head_marks),
+                    .tail_hidden = if (m2.tail_hidden) |h| shareArray(h) else null,
                 };
             } else |_| {}
         }
@@ -3934,6 +3949,7 @@ pub const HotPrefixCache = struct {
                 .head_aux = if (mm.head_aux) |*a| a else null,
                 .head_pos_base = mm.head_pos_base,
                 .head_marks = mm.head_marks.slice(),
+                .tail_hidden = mm.tail_hidden,
             } else null,
         };
     }
@@ -4681,9 +4697,9 @@ pub const HotPrefixCache = struct {
         const shrank = budgetShrinks(self.max_kv_bytes, max_kv_bytes);
         if (shrank and self.squeezed_from == 0) self.squeezed_from = self.max_kv_bytes;
         if (max_kv_bytes == 0 or max_kv_bytes >= self.squeezed_from / 4 * 3) self.squeezed_from = 0;
-        if ((self.max_kv_bytes == 0) != (max_kv_bytes == 0)) self.arc_recent_target = 0;
+        const unit_changed = (self.max_kv_bytes == 0) != (max_kv_bytes == 0);
         self.max_kv_bytes = max_kv_bytes;
-        self.arc_recent_target = @min(self.arc_recent_target, self.arcCapacity());
+        self.arc_recent_target = if (unit_changed) self.arcStartTarget() else @min(self.arc_recent_target, self.arcCapacity());
         if (!shrank) return;
         _ = self.evictModuleBytesToFit(max_kv_bytes, "budget revised", null, null);
         self.shedCheckpointsToFit();
@@ -4754,6 +4770,11 @@ pub const HotPrefixCache = struct {
         return if (self.max_kv_bytes == 0) self.max_entries else self.max_kv_bytes;
     }
 
+    /// Half the capacity, so a burst of new entries before any ghost returns evicts idle reused entries, not its own.
+    fn arcStartTarget(self: *const HotPrefixCache) u64 {
+        return self.arcCapacity() / 2;
+    }
+
     fn arcCost(self: *const HotPrefixCache, bytes: u64) u64 {
         return if (self.max_kv_bytes == 0) 1 else @max(1, bytes);
     }
@@ -4799,7 +4820,7 @@ pub const HotPrefixCache = struct {
     }
 
     fn evictCapacityAt(self: *HotPrefixCache, idx: usize, reason: []const u8, cancellation: ?kv_disk_cache.DiskTier.ModuleCancellation) void {
-        if (!self.ssd_first and self.max_entries > 0) self.recordArcGhost(&self.entries.items[idx]);
+        if (!self.ssd_first and self.max_entries > 0 and arcEnabled()) self.recordArcGhost(&self.entries.items[idx]);
         self.evictAtWithCancellation(idx, reason, cancellation);
     }
 
@@ -5149,7 +5170,7 @@ pub const HotPrefixCache = struct {
             }
         }
         if (best != null) return best;
-        const use_arc = allow_arc and !self.ssd_first;
+        const use_arc = allow_arc and !self.ssd_first and arcEnabled();
         var recent: u64 = 0;
         var arc_best = [_]?usize{ null, null };
         for (self.entries.items, 0..) |*e, i| {
@@ -5225,7 +5246,7 @@ pub const HotPrefixCache = struct {
         if (self.disk) |*d| d.invalidateAll();
         self.syncModuleLosses();
         self.disk_dirty = false;
-        self.arc_recent_target = 0;
+        self.arc_recent_target = self.arcStartTarget();
         self.arc_ghosts.clearRetainingCapacity();
         self.dropPendingSnapshots();
         if (self.entries.items.len == 0) return;
@@ -13818,6 +13839,7 @@ test "prefix_cache ARC adapts to recent and frequent entries that return after e
     const binding = fake.bind(&bound, &xfm);
     const dense = kv_quant.KVQuantConfig.dense;
     var cache = HotPrefixCache.init(testing.allocator, 2);
+    cache.arc_recent_target = 0;
     const ids = [_][3]u32{ .{ 1, 2, 9 }, .{ 3, 4, 9 }, .{ 5, 6, 9 }, .{ 10, 11, 9 }, .{ 12, 13, 9 } };
     const trace = [_]usize{ 0, 1, 2, 1, 0, 3, 4 };
     var snaps: [trace.len]ModuleFake.Snap = undefined;
@@ -13839,6 +13861,70 @@ test "prefix_cache ARC adapts to recent and frequent entries that return after e
     }
     try testing.expect(cache.findModuleMatch(binding, &ids[0], false, &.{}, null, dense) != null);
     try testing.expect(cache.findModuleMatch(binding, &ids[3], false, &.{}, null, dense) == null);
+}
+
+const ArcColdBurst = struct { new: [4]bool, old: [2]bool };
+
+/// Six slots: four entries reused once, then four new ones; which of the new ones stay findable, and old 0 and 1.
+fn testArcColdBurst(arc: ?bool, recent_target: ?u64) !ArcColdBurst {
+    const saved = arc_override;
+    arc_override = arc;
+    defer arc_override = saved;
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    const dense = kv_quant.KVQuantConfig.dense;
+    var cache = HotPrefixCache.init(testing.allocator, 6);
+    defer cache.deinit();
+    if (recent_target) |t| cache.arc_recent_target = t;
+    var ids: [8][3]u32 = undefined;
+    var snaps: [8]ModuleFake.Snap = undefined;
+    for (&ids, &snaps, 0..) |*tokens, *snap, i| {
+        const base: u32 = @intCast(10 * i + 1);
+        tokens.* = .{ base, base + 1, 9 };
+        snap.* = ModuleDiskTest.snap(&fake, tokens[0..2]);
+    }
+    for (snaps[0..4]) |*snap| _ = try snap.put(&cache, binding, &.{});
+    for (ids[0..4]) |*tokens| {
+        const hit = cache.findModuleMatch(binding, tokens, false, &.{}, null, dense) orelse return error.TestExpectedHit;
+        try testing.expectEqual(@as(usize, 2), cache.restoreModule(binding, hit.entry_id, 0));
+    }
+    for (snaps[4..]) |*snap| _ = try snap.put(&cache, binding, &.{});
+    var out: ArcColdBurst = undefined;
+    for (&out.new, ids[4..]) |*found, *tokens| found.* = cache.findModuleMatch(binding, tokens, false, &.{}, null, dense) != null;
+    for (&out.old, ids[0..2]) |*found, *tokens| found.* = cache.findModuleMatch(binding, tokens, false, &.{}, null, dense) != null;
+    return out;
+}
+
+test "prefix_cache ARC off evicts the LRU entry, not a fresh one, under a burst of new prefixes" {
+    const arc = try testArcColdBurst(true, 0);
+    try testing.expectEqual([4]bool{ false, false, true, true }, arc.new);
+    try testing.expectEqual([2]bool{ true, true }, arc.old);
+    const lru = try testArcColdBurst(false, 0);
+    try testing.expectEqual([4]bool{ true, true, true, true }, lru.new);
+    try testing.expectEqual([2]bool{ false, false }, lru.old);
+    const restore = env.override(.MLX_SERVE_PREFIX_CACHE_ARC, "0");
+    defer restore.restore();
+    try testing.expectEqual(lru, try testArcColdBurst(null, 0));
+}
+
+test "prefix_cache ARC starts the recent target at half the capacity, so a burst of new prefixes evicts idle reused entries" {
+    var count = HotPrefixCache.init(testing.allocator, 6);
+    defer count.deinit();
+    try testing.expectEqual(@as(u64, 3), count.arc_recent_target);
+    count.arc_recent_target = 0;
+    count.invalidateAll("test");
+    try testing.expectEqual(@as(u64, 3), count.arc_recent_target);
+    count.setBudget(1000);
+    try testing.expectEqual(@as(u64, 500), count.arc_recent_target);
+    var bytes = HotPrefixCache.initWithMem(testing.allocator, 6, 1000);
+    defer bytes.deinit();
+    try testing.expectEqual(@as(u64, 500), bytes.arc_recent_target);
+
+    const arc = try testArcColdBurst(true, null);
+    try testing.expectEqual([4]bool{ true, true, true, true }, arc.new);
+    try testing.expectEqual([2]bool{ false, false }, arc.old);
 }
 
 test "prefix_cache ARC protects a growing native prefix from its own capacity eviction" {
@@ -13880,6 +13966,7 @@ test "prefix_cache ARC readmits a native ghost through a resident shorter prefix
 
     var hc = HotPrefixCache.init(testing.allocator, 2);
     defer hc.deinit();
+    hc.arc_recent_target = 0;
     for (&tokens) |*ids| _ = try hc.commit(&source, ids[0..64], false);
     _ = try hc.commit(&source, tokens[0][0..32], false);
     _ = try hc.commit(&source, tokens[0][0..64], false);
@@ -16095,4 +16182,58 @@ test "HotPrefixCache module: claimCovering checks session tip even when older bo
         try testing.expectEqual(@as(?ModuleCommit, null), hc.claimCovering(other_variant, ids[0..512], &.{}, false, dense, 7));
         try testing.expectEqual(tip_before.seq, hc.sessionTip(7).?.seq);
     }
+}
+
+test "SSD spec sidecar: decode-end MTP restores the missing row after restart" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const io = testing.io;
+    const s = mlx.gpuStream();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    var tokens: [600]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i);
+    const row = [_]f32{ 1.25, -3.5, 2, 7 };
+    // Upgrade a legacy sidecar only with a carry for the same history.
+    for ([_]u32{ 600, 550, 600 }, 0..) |len, pass| {
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+        defer hc.deinit();
+        hc.disk = try kv_disk_cache.DiskTier.init(testing.allocator, io, root, "carry", 0, 128);
+        var trunk = try KVCache.init(testing.allocator, 1);
+        defer trunk.deinit();
+        try testFillCache(&trunk, s, 1, len);
+        var hist = try KVCache.init(testing.allocator, 1);
+        defer hist.deinit();
+        try testFillCache(&hist, s, 1, len - 1);
+        const tail = mlx.mlx_array_new_data(&row, &[_]c_int{ 1, 1, 4 }, 3, .float32);
+        defer _ = mlx.mlx_array_free(tail);
+        _ = try hc.commitWithSsm(&trunk, tokens[0..len], false, null, null, .{ .cache = &hist, .base_pos = 0, .tail_hidden = if (pass == 0) null else tail });
+        hc.flushPendingDisk(s);
+        try testing.expect(!hc.disk_dirty);
+        try testing.expectEqual(599, hc.disk.?.entries.items[0].spec_mtp.?.step);
+    }
+    var tier = try kv_disk_cache.DiskTier.init(testing.allocator, io, root, "carry", 0, 128);
+    defer tier.deinit();
+    var dst = try KVCache.init(testing.allocator, 1);
+    defer dst.deinit();
+    var base: usize = 99;
+    var tail: mlx.mlx_array = .{ .ctx = null };
+    defer if (tail.ctx != null) {
+        _ = mlx.mlx_array_free(tail);
+    };
+    const idx = tier.bestMatch(&tokens, false, dst.config, &.{}).?.idx;
+    const target = DflashTarget{ .cache = &dst, .base_pos = &base, .tail_hidden = &tail };
+    try testing.expectEqual(@as(?usize, 0), HotPrefixCache.diskRestoreSpec(&tier, idx, target, 600, s, .mtp));
+    try testing.expectEqual(599, dst.step);
+    try testing.expect(tail.ctx != null);
+    try testing.expectEqualSlices(c_int, &.{ 1, 1, 4 }, mlx.getShape(tail));
+    const got = mlx.mlx_array_data_float32(tail) orelse return error.NoData;
+    try testing.expectEqualSlices(f32, &row, got[0..row.len]);
+
+    _ = mlx.mlx_array_free(tail);
+    tail = .{ .ctx = null };
+    tier.entries.items[idx].spec_mtp.?.tail_width += 1;
+    try testing.expectEqual(@as(?usize, null), HotPrefixCache.diskRestoreSpec(&tier, idx, target, 600, s, .mtp));
+    try testing.expectEqual(@as(?usize, 0), HotPrefixCache.diskRestoreSpec(&tier, idx, target, 599, s, .mtp));
 }

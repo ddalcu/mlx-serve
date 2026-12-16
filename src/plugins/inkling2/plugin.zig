@@ -373,9 +373,19 @@ pub const Model = struct {
                     loop_blocks = n_blocks;
                 } else {
                     // Materialize the axis-2 slice once per pass so `pre_kernel` sees a dense bank on every visit.
-                    bank = try g.contiguous(try g.sliceAxis(blocks.?, 2, loop_blocks + 1, n_blocks));
-                    bank_partial = try layers.passOutput(g, &w.body, h);
+                    const old_bank = bank;
+                    const old_bank_partial = bank_partial;
+                    const old_blocks = blocks;
+                    {
+                        var bg = g.scope();
+                        defer bg.deinit();
+                        bank = try g.keep(try bg.contiguous(try bg.sliceAxis(blocks.?, 2, loop_blocks + 1, n_blocks)));
+                        bank_partial = try g.keep(try layers.passOutput(&bg, &w.body, h));
+                    }
+                    if (old_bank.ctx != null) g.drop(old_bank);
+                    if (old_bank_partial.ctx != null) g.drop(old_bank_partial);
                     if (h.ctx != loop_in.ctx) g.drop(h);
+                    if (old_blocks) |ob| if (loop_stack == null or ob.ctx != loop_stack.?.ctx) g.drop(ob);
                     h = loop_in;
                     blocks = loop_stack;
                     n_blocks = loop_blocks;
@@ -399,8 +409,10 @@ pub const Model = struct {
             const old = h;
             h = try g.keep(out.h);
             if (out.blocks) |stack| {
+                const old_blocks = blocks;
                 blocks = try g.keep(stack);
                 n_blocks += 1;
+                if (old_blocks) |ob| if (loop_stack == null or ob.ctx != loop_stack.?.ctx) g.drop(ob);
             }
             if (old.ctx != loop_in.ctx) g.drop(old);
             try run.capture(g, @intCast(v), h);
@@ -408,21 +420,55 @@ pub const Model = struct {
                 if (at.pass == lc.ref_pass - 1) {
                     ref_h = try g.keep(h);
                     if (lc.mode == .hidden) {
-                        if (n_blocks > loop_blocks + 1) ref_bank = try g.keep(try g.sliceAxis(blocks.?, 2, loop_blocks + 1, n_blocks));
+                        if (n_blocks > loop_blocks + 1) {
+                            var rg = g.scope();
+                            defer rg.deinit();
+                            ref_bank = try g.keep(try rg.sliceAxis(blocks.?, 2, loop_blocks + 1, n_blocks));
+                        }
                     } else if (blocks) |bk| {
                         ref_blocks = try g.keep(bk);
                     }
                 }
-                if (lc.mode == .hidden and lc.omega > 0 and at.pass == cfg.passes - 1) {
-                    const old_h = h;
-                    h = try loopcdHidden(g, h, ref_h, lc.omega);
-                    if (old_h.ctx != loop_in.ctx) g.drop(old_h);
-                    if (ref_bank.ctx != null and n_blocks > loop_blocks + 1) {
-                        const prefix = try g.sliceAxis(blocks.?, 2, 0, loop_blocks + 1);
-                        const cur_bank = try g.sliceAxis(blocks.?, 2, loop_blocks + 1, n_blocks);
-                        const guided_bank = try layers.passOutput(g, &w.body, try loopcdExtrapolateF32(g, cur_bank, ref_bank, lc.omega));
-                        blocks = try g.concat(&.{ prefix, guided_bank }, 2);
+                if (lc.mode == .hidden and at.pass == cfg.passes - 1) {
+                    if (lc.omega > 0) {
+                        const old_h = h;
+                        {
+                            var hg = g.scope();
+                            defer hg.deinit();
+                            h = try g.keep(try loopcdHidden(&hg, h, ref_h, lc.omega));
+                        }
+                        if (old_h.ctx != loop_in.ctx) g.drop(old_h);
+                        if (ref_bank.ctx != null and n_blocks > loop_blocks + 1) {
+                            const old_blocks = blocks;
+                            {
+                                var cg = g.scope();
+                                defer cg.deinit();
+                                const prefix = try cg.sliceAxis(blocks.?, 2, 0, loop_blocks + 1);
+                                const cur_bank = try cg.sliceAxis(blocks.?, 2, loop_blocks + 1, n_blocks);
+                                const guided_bank = try layers.passOutput(&cg, &w.body, try loopcdExtrapolateF32(&cg, cur_bank, ref_bank, lc.omega));
+                                blocks = try g.keep(try cg.concat(&.{ prefix, guided_bank }, 2));
+                            }
+                            if (old_blocks) |ob| if (loop_stack == null or ob.ctx != loop_stack.?.ctx) g.drop(ob);
+                        }
                     }
+                    if (ref_h.ctx != null) {
+                        g.drop(ref_h);
+                        ref_h = .{};
+                    }
+                    if (ref_bank.ctx != null) {
+                        g.drop(ref_bank);
+                        ref_bank = .{};
+                    }
+                }
+            }
+            if (cfg.core() > 0 and at.layer == cfg.core_end - 1 and at.pass == cfg.passes - 1) {
+                if (bank.ctx != null) {
+                    g.drop(bank);
+                    bank = .{};
+                }
+                if (bank_partial.ctx != null) {
+                    g.drop(bank_partial);
+                    bank_partial = .{};
                 }
             }
             try run.cadence(v, cfg.cacheEntries(), h);
@@ -463,7 +509,11 @@ pub const Model = struct {
                 c.g = g;
                 const old_r = rh;
                 rh = try g.keep(post.h);
-                if (post.blocks) |stack| rblocks = try g.keep(stack);
+                if (post.blocks) |stack| {
+                    const old_rblocks = rblocks;
+                    rblocks = try g.keep(stack);
+                    if (old_rblocks) |ob| g.drop(ob);
+                }
                 g.drop(old_r);
                 try run.cadence(v_ref, cfg.cacheEntries(), rh);
             }
