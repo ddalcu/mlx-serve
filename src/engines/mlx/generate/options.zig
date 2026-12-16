@@ -225,10 +225,8 @@ pub const InitOptions = struct {
     /// as `prefill_progress`), published once; null on the bypass engines.
     prefill_expected: ?*std.atomic.Value(u64) = null,
 
-    /// A `return_progress` request's own cell (the request Stream embeds it):
-    /// the chunk loop stores the ABSOLUTE position — restored prefix plus
-    /// forwarded — once per chunk, beside the scheduler gauge. Null on every
-    /// other request; the store is one predictable branch, like the two above.
+    /// This request's progress cell: absolute position once per chunk, beside
+    /// the scheduler gauge; null unless `return_progress` was set.
     progress_cell: ?*params_mod.PrefillProgress = null,
 
     /// Called once per completed prefill chunk boundary (chunk state

@@ -159,12 +159,9 @@ pub const LoadParams = struct {
     ctx_size: u32 = 0,
 };
 
-/// A `return_progress` request's live prefill progress. Running.submit embeds
-/// one in the request's Stream and hands its address to the engine through
-/// SubmitParams.progress; the prefill chunk loop publishes absolute positions
-/// into it once per chunk, and the connection thread reads it between idle
-/// wakeups to render prompt-progress frames. Atomics only — no allocation, no
-/// lock — and nothing touches it unless the request asked for progress.
+/// One request's live prefill progress: absolute token counts plus the
+/// processing-start stamp, written by the prefill loop and read by the
+/// connection thread. Inert unless the request asked for progress.
 pub const PrefillProgress = struct {
     /// Absolute position: the restored prefix plus everything forwarded so far.
     processed: std.atomic.Value(u64) = .init(0),
@@ -172,10 +169,8 @@ pub const PrefillProgress = struct {
     total: std.atomic.Value(u64) = .init(0),
     /// Prefix-cache tokens restored before forwarding began.
     cached: std.atomic.Value(u64) = .init(0),
-    /// Boot-clock nanoseconds stamped when forwarding began; 0 until the seed
-    /// runs, which doubles as the reader's "nothing published yet" gate. It is
-    /// stored LAST with release ordering, so an acquire load of it orders the
-    /// three counts above.
+    /// Boot-clock ns when forwarding began; 0 = unpublished. Stored LAST with
+    /// release ordering, so an acquire load orders the three counts.
     start_ns: std.atomic.Value(u64) = .init(0),
 };
 
@@ -191,13 +186,11 @@ pub const SubmitParams = struct {
     /// `prompt_ids` (PLD's lookup table = full_prompt + generated).
     full_prompt: ?[]const u32 = null,
     cached_tokens: u32 = 0,
-    /// `return_progress: true` on a streaming request: Running.submit resolves
-    /// it to `progress`, the cell wired to the request Stream. The engine reads
-    /// the pointer, never this flag.
+    /// `return_progress: true` on a streaming request; the engine reads the
+    /// resolved `progress` pointer, never this flag.
     return_progress: bool = false,
     /// The request's progress cell (see PrefillProgress); null unless
-    /// `return_progress` asked for one. Wired by Running.submit, written by the
-    /// engine's chunk loop, read by the connection thread.
+    /// `return_progress` asked for one.
     progress: ?*PrefillProgress = null,
     has_tools: bool = false,
     /// The server's final resolved thinking mode after request overrides and

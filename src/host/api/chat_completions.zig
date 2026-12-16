@@ -398,10 +398,8 @@ pub fn handleChatCompletions(
     const max_tokens_origin = maxTokensOrigin(requested_max_tokens, launchMaxTokensDefault());
 
     const is_stream = if (root.get("stream")) |v| v == .bool and v.bool else false;
-    // `return_progress`: stream `prompt_progress` frames while the prompt
-    // forwards (the llama.cpp/vLLM convention a progress bar renders from).
-    // Only the streaming chat arm consumes it; every other surface ignores
-    // the field, and its absence costs nothing.
+    // `return_progress`: opt in to prompt_progress frames on the streaming
+    // chat arm only; every other surface ignores the field.
     const return_progress = if (root.get("return_progress")) |v| v == .bool and v.bool else false;
     if (export_mode and cache_transfer.speechAsked(root)) {
         try sendErrorResponse(allocator, stream, "422 Unprocessable Entity", "invalid_request_error", "Cache export does not support speech output", 422);

@@ -163,11 +163,8 @@ pub const StreamingTokenStream = struct {
 /// share it, so a frame lands about once a second through a long prefill.
 const PROGRESS_POLL_MS: i64 = 1000;
 
-/// One `prompt_progress` frame for a `return_progress` request, at most once
-/// per PROGRESS_POLL_MS. Reads the cell the engine published into this
-/// request's stream: absolute processed position, restored cache, total, and
-/// the processing clock stamped at prefill start (`time_ms` excludes queue
-/// wait and tokenization, llama.cpp-style). Silent until the seed runs, so a
+/// Emit one `prompt_progress` frame from the request's progress cell, at most
+/// once per PROGRESS_POLL_MS. Silent until the engine seeds the cell, so a
 /// refused or failed prefill draws nothing.
 fn emitPrefillProgress(
     allocator: std.mem.Allocator,
@@ -238,9 +235,8 @@ pub fn handleStreamingGeneration(
     /// usage SSE chunk so streaming clients see the same metric as
     /// non-streaming.
     tokenize_ns: u64,
-    /// `return_progress: true`: render `prompt_progress` frames from the
-    /// request's progress cell while the prompt forwards. False leaves every
-    /// wait, write and branch below untouched.
+    /// Render `prompt_progress` frames from the request's cell while prefilling;
+    /// false disables the whole path.
     return_progress: bool,
 ) !void {
     // Vision array ownership: held by this handler on entry, transfers to
@@ -370,8 +366,7 @@ pub fn handleStreamingGeneration(
     defer token_lens.deinit(allocator);
     var stopped = false;
     var client_gone = false;
-    // `return_progress` state: the first token ends the bar's story, and the
-    // throttle keeps emitted frames about a second apart.
+    // Progress-frame state: throttle spacing; rendering ends at the first token.
     var gen_started = false;
     var last_prog_ms: i64 = 0;
 

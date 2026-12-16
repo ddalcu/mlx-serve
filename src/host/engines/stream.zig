@@ -57,11 +57,8 @@ pub const Stream = struct {
     prompt_tokens: u32 = 0,
     completion_tokens: u32 = 0,
     cached_tokens: u32 = 0,
-    /// This request's prefill-progress cell, wired by Running.submit when the
-    /// request set `return_progress`. The engine writes through the pointer the
-    /// slot holds; the connection thread reads it here between idle wakeups.
-    /// Embedded so the cell's lifetime IS the stream's refcounted one — a
-    /// cancelled request's final store cannot outrun its memory.
+    /// This request's prefill-progress cell (inert unless `return_progress`).
+    /// Embedded so the cell cannot outlive the stream it belongs to.
     prefill_cell: params_mod.PrefillProgress = .{},
     /// Monotonic arrival time: anchors the time to first token.
     request_start_ts: std.Io.Timestamp,

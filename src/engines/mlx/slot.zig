@@ -128,9 +128,7 @@ pub const Slot = struct {
     kv_attn_fused: bool,
     kv_attn_verify_fused: bool,
     cached_tokens: u32,
-    /// `return_progress` wiring (SubmitParams.progress): the host's cell for
-    /// this request, published by the chunk loop. Null unless asked for — every
-    /// publish site is one null check.
+    /// The request's prefill-progress cell; null unless `return_progress` was set.
     progress: ?*params_mod.PrefillProgress = null,
     logprobs_n: u32,
     /// A spoken reply (`SubmitParams.speech`).

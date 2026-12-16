@@ -379,10 +379,8 @@ pub const Running = struct {
         var q = p;
         q.sink = stream.sink();
         if (q.return_progress) {
-            // Resolve the intent to the cell living in this stream: the engine
-            // publishes through the slot's copy of the pointer, the connection
-            // thread reads stream.prefill_cell, and the stream's refcount is
-            // the cell's lifetime.
+            // Wire the request's flag to its embedded cell; the engine publishes
+            // through the slot's pointer copy.
             q.progress = &stream.prefill_cell;
         }
         stream.prompt_len = (p.full_prompt orelse p.prompt_ids).len;

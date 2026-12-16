@@ -605,11 +605,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // Everything above can still refuse and `releaseCheckout` then hands the entry back whole;
     // nothing between here and `initWithOptions` may fail.
     if (slot.prefix_cache) |hc| hc.donateCheckout(@intFromPtr(slot));
-    // `return_progress`: seed the request's cell so its first frame shows the
-    // cache hit as the baseline, and stamp the processing clock HERE — queue
-    // wait and tokenization stay out of `time_ms`, matching llama.cpp's
-    // prompt-processing semantics. Counts first, `start_ns` last with release
-    // ordering: a reader that acquires the stamp sees all three.
+    // Seed the progress cell: time_ms starts HERE (queue wait and tokenization
+    // excluded, llama.cpp semantics); counts before start_ns, release-ordered.
     if (slot.progress) |pc| {
         pc.total.store(@intCast(hot_matched + prefill_tokens.len), .release);
         pc.cached.store(@intCast(hot_matched), .release);
