@@ -190,20 +190,21 @@ fn engineIs(lm: *const LoadedModel, kind: PropsEngine) bool {
     return e.kind == kind;
 }
 
-/// Effective sampling defaults for an omitted request field, using the same precedence
-/// as `sampling.resolveSampling`: generation-settings rules > launch flags > model
-/// `generation_config.json` > hardcoded fallback (null on no-model when unset).
+/// Effective sampling defaults for an omitted request field. The loaded arm calls
+/// `sampling.resolveSampling` with an empty request body so the fallback chain cannot drift;
+/// the no-model arm has no `ModelConfig`, so it resolves global rules over launch flags only.
 pub fn resolveSamplingDefaults(
     gen: generation_settings.Profile,
-    cfg: http_server.ServerConfig,
     config: ?*const model_mod.ModelConfig,
 ) SamplingDefaults {
+    const cfg = http_server.serverState().server_config;
     if (config) |mc| {
+        const s = sampling.resolveSampling(gen, .empty, mc);
         return .{
-            .temperature = gen.resolve(f32, .temperature, null, cfg.default_temperature orelse mc.gen_temperature orelse 1.0),
-            .thinking_temperature = gen.resolveOpt(f32, .thinking_temperature, null, cfg.default_thinking_temperature),
-            .top_p = gen.resolve(f32, .top_p, null, cfg.default_top_p orelse mc.gen_top_p orelse 1.0),
-            .top_k = gen.resolve(u32, .top_k, null, cfg.default_top_k orelse mc.gen_top_k orelse 0),
+            .temperature = s.temperature,
+            .thinking_temperature = s.thinking_temperature,
+            .top_p = s.top_p,
+            .top_k = s.top_k,
             .max_tokens = gen.resolve(u32, .max_tokens, null, cfg.default_max_tokens),
         };
     }
@@ -247,7 +248,7 @@ pub fn noModelPropsSettings(gen: generation_settings.Profile) PropsSettings {
         .prefill_decode_share = es.prefill_decode_share,
         .ctx_size = cfg.max_context_size,
         .request_timeout_sec = cfg.request_timeout_sec,
-        .sampling_defaults = resolveSamplingDefaults(gen, cfg, null),
+        .sampling_defaults = resolveSamplingDefaults(gen, null),
     };
 }
 
@@ -255,7 +256,6 @@ pub fn mlxPropsSettingsWithProfile(lm: *LoadedModel, gen: generation_settings.Pr
     const config = lm.config.?;
     const kv = configuredKvQuantFor(config);
     const mp = mlx_engine.modelProps(lm);
-    const cfg = http_server.serverState().server_config;
     var out = noModelPropsSettings(gen);
     out.engine = "mlx";
     out.kv_quant = if (engineIs(lm, .llama)) @tagName(http_server.llama_settings.kv_quant) else if (kv.isQuant()) (if (kv.bits == 4) "4" else "8") else "off";
@@ -267,7 +267,7 @@ pub fn mlxPropsSettingsWithProfile(lm: *LoadedModel, gen: generation_settings.Pr
     out.mtp_depth = lm.mtp_depth;
     out.mtp_adaptive = true;
     out.drafter = if (lm.dflash != null) "dflash" else if (lm.drafter != null) "assistant" else "none";
-    out.sampling_defaults = resolveSamplingDefaults(gen, cfg, config);
+    out.sampling_defaults = resolveSamplingDefaults(gen, config);
     return out;
 }
 
@@ -892,37 +892,46 @@ test "settingsPropsJson emits launch ctx_size, request_timeout_sec, and sampling
     try testing.expectEqual(@as(i64, 2048), sd.get("max_tokens").?.integer);
 }
 
-test "resolveSamplingDefaults follows generation_settings > launch flags > model generation_config" {
+test "resolveSamplingDefaults delegates loaded arm to sampling.resolveSampling" {
+    const prev_cfg = http_server.serverState().server_config;
+    defer http_server.serverState().server_config = prev_cfg;
+
     var global = generation_settings.Profile{};
     global.set(.temperature, .{ .number = 0.6 }, false);
     global.set(.max_tokens, .{ .number = 1024 }, false);
-    const launch_cfg: http_server.ServerConfig = .{
+    http_server.serverState().server_config = .{
         .default_temperature = 0.8,
         .default_top_p = 0.9,
         .default_max_tokens = 512,
     };
 
     // No-model arm: global generation-settings rules outrank launch flags; unset fields stay null.
-    const no_model = resolveSamplingDefaults(global, launch_cfg, null);
+    const no_model = resolveSamplingDefaults(global, null);
     try testing.expectApproxEqAbs(@as(f32, 0.6), no_model.temperature.?, 1e-4);
     try testing.expectApproxEqAbs(@as(f32, 0.9), no_model.top_p.?, 1e-4);
     try testing.expectEqual(@as(?u32, null), no_model.top_k);
     try testing.expectEqual(@as(u32, 1024), no_model.max_tokens);
 
     // Loaded arm: model generation_config fills fields omitted by rules and launch flags.
+    http_server.serverState().server_config = .{};
     var mc = model_mod.ModelConfig{};
     mc.gen_temperature = 0.7;
     mc.gen_top_p = 0.95;
     mc.gen_top_k = 20;
-    const loaded_from_cfg = resolveSamplingDefaults(.{}, .{}, &mc);
+    const loaded_from_cfg = resolveSamplingDefaults(.{}, &mc);
     try testing.expectApproxEqAbs(@as(f32, 0.7), loaded_from_cfg.temperature.?, 1e-4);
     try testing.expectApproxEqAbs(@as(f32, 0.95), loaded_from_cfg.top_p.?, 1e-4);
     try testing.expectEqual(@as(?u32, 20), loaded_from_cfg.top_k);
 
-    // Model generation_defaults overlay replaces global rules field by field.
+    // Model generation_defaults overlay replaces global rules field by field, above launch flags.
+    http_server.serverState().server_config = .{
+        .default_temperature = 0.8,
+        .default_top_p = 0.9,
+        .default_max_tokens = 512,
+    };
     var model_rules = generation_settings.Profile{};
     model_rules.set(.temperature, .{ .number = 0.3 }, false);
-    const overlaid = resolveSamplingDefaults(.overlay(global, model_rules), launch_cfg, &mc);
+    const overlaid = resolveSamplingDefaults(.overlay(global, model_rules), &mc);
     try testing.expectApproxEqAbs(@as(f32, 0.3), overlaid.temperature.?, 1e-4);
     try testing.expectApproxEqAbs(@as(f32, 0.9), overlaid.top_p.?, 1e-4);
     try testing.expectEqual(@as(?u32, 20), overlaid.top_k);
