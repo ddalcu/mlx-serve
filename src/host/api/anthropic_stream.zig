@@ -429,13 +429,9 @@ pub fn handleAnthropicStreaming(
                         // Complete think block — split once: thinking block
                         // first, then the visible remainder as text. Reasoning
                         // ships regardless of the request's thinking flag.
-                        const held = token_slab.items;
-                        const split_norm = if (split_thinking and !(think_closed and dialect == .bare_think))
-                            try chat_mod.normalizeEmbeddedThinkBlocksFor(allocator, held, dialect)
-                        else
-                            null;
-                        defer if (split_norm) |n| allocator.free(n);
-                        const split = chat_mod.splitThinkBlockFor(split_norm orelse held, split_thinking, opens_think and !think_closed, dialect);
+                        const held = try splitHeldThinkSlab(allocator, token_slab.items, split_thinking, opens_think, think_closed, dialect);
+                        defer held.deinit(allocator);
+                        const split = held.split;
                         if (!budget_exhausted) {
                             if (split.reasoning_content) |rc| {
                                 while (chat_mod.nextUnstreamedCleanReasoningFor(rc, &reasoning_streamed, dialect)) |rest| {
@@ -779,13 +775,10 @@ pub fn handleAnthropicStreaming(
             }
         } else {
             {
-                const flush_norm = if (split_thinking and !(think_closed and dialect == .bare_think))
-                    try chat_mod.normalizeEmbeddedThinkBlocksFor(allocator, token_slab.items, dialect)
-                else
-                    null;
-                defer if (flush_norm) |n| allocator.free(n);
-                const flush_text: []const u8 = flush_norm orelse token_slab.items;
-                const think_split = chat_mod.splitThinkBlockFor(flush_text, split_thinking, opens_think and !think_closed, dialect);
+                const held = try splitHeldThinkSlab(allocator, token_slab.items, split_thinking, opens_think, think_closed, dialect);
+                defer held.deinit(allocator);
+                const flush_text = held.text;
+                const think_split = held.split;
                 const end_rc = if (budget_exhausted or (think_closed and dialect == .bare_think)) "" else think_split.reasoning_content orelse "";
                 while (chat_mod.nextUnstreamedCleanReasoningFor(end_rc, &reasoning_streamed, dialect)) |reasoning| {
                     try sendAnthropicThinking(allocator, stream, &block_index, &thinking_block_open, &text_block_open, reasoning);
@@ -973,20 +966,35 @@ fn sendAnthropicThinking(allocator: std.mem.Allocator, stream: *Conn, index: *u3
     try emitAnthropicThinkingDelta(allocator, stream, index.*, thinking);
 }
 
-/// Split only the held tail bytes at the end of `buf`: text before them already went out as text_delta.
-fn splitHeldThinkBytes(buf: []const u8, held_len: usize, opens_think: bool, think_closed: bool) chat_mod.ThinkSplit {
-    return splitHeldThinkBytesFor(buf, held_len, true, opens_think, think_closed, .any);
-}
+const HeldThinkSplit = struct {
+    norm: ?[]u8,
+    text: []const u8,
+    split: chat_mod.ThinkSplit,
 
-fn splitHeldThinkBytesFor(buf: []const u8, held_len: usize, thinking: bool, opens_think: bool, think_closed: bool, dialect: chat_mod.SplitDialect) chat_mod.ThinkSplit {
-    return chat_mod.splitThinkBlockFor(buf[buf.len - held_len ..], thinking, opens_think and !think_closed, dialect);
-}
+    fn deinit(self: HeldThinkSplit, allocator: std.mem.Allocator) void {
+        if (self.norm) |n| allocator.free(n);
+    }
+};
 
-/// Split only the held tokens at the end of `buf`: text before them already went out as text_delta.
-fn splitHeldThink(buf: []const u8, held_tokens: []const []const u8, opens_think: bool, think_closed: bool) chat_mod.ThinkSplit {
-    var held: usize = 0;
-    for (held_tokens) |t| held += t.len;
-    return splitHeldThinkBytes(buf, held, opens_think, think_closed);
+/// Normalize and split the held `token_slab` bytes; text before them already went out as text_delta.
+fn splitHeldThinkSlab(
+    allocator: std.mem.Allocator,
+    held: []const u8,
+    split_thinking: bool,
+    opens_think: bool,
+    think_closed: bool,
+    dialect: chat_mod.SplitDialect,
+) !HeldThinkSplit {
+    const norm = if (split_thinking and !(think_closed and dialect == .bare_think))
+        try chat_mod.normalizeEmbeddedThinkBlocksFor(allocator, held, dialect)
+    else
+        null;
+    const text = norm orelse held;
+    return .{
+        .norm = norm,
+        .text = text,
+        .split = chat_mod.splitThinkBlockFor(text, split_thinking, opens_think and !think_closed, dialect),
+    };
 }
 
 /// Close the thinking block if one is open and move past its index.
@@ -1090,10 +1098,21 @@ test "Anthropic streaming: a thought after visible text opens its own block" {
 }
 
 test "Anthropic streaming: a re-opened thought splits only the held tokens" {
-    const held = [_][]const u8{ "<think>", "R", "</think>", "Rest" };
-    const split = splitHeldThink("Visible text <think>R</think>Rest", &held, true, true);
-    try testing.expectEqualStrings("R", split.reasoning_content.?);
-    try testing.expectEqualStrings("Rest", split.content);
+    const a = testing.allocator;
+    const re_bare = try splitHeldThinkSlab(a, "<think>R</think>Rest", true, true, true, .any);
+    defer re_bare.deinit(a);
+    try testing.expectEqualStrings("R", re_bare.split.reasoning_content.?);
+    try testing.expectEqualStrings("Rest", re_bare.split.content);
+
+    const re_gemma = try splitHeldThinkSlab(a, "<|channel>thought\nR<channel|>Rest", true, false, true, .any);
+    defer re_gemma.deinit(a);
+    try testing.expectEqualStrings("R", re_gemma.split.reasoning_content.?);
+    try testing.expectEqualStrings("Rest", re_gemma.split.content);
+
+    const bare_foreign = try splitHeldThinkSlab(a, "<|channel>thought\nR<channel|>Rest", true, true, true, .bare_think);
+    defer bare_foreign.deinit(a);
+    try testing.expect(bare_foreign.split.reasoning_content == null);
+    try testing.expectEqualStrings("<|channel>thought\nR<channel|>Rest", bare_foreign.split.content);
 }
 
 test "Anthropic streaming: ensureAnthropicThinkingOpen closes text before re-opening thinking" {
