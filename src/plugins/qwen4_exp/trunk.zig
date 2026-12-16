@@ -64,6 +64,8 @@ pub const Trunk = struct {
 
     /// Run the residual streams in f32 (the fixture oracle's tighter bar).
     qwen4_stream_f32: bool = false,
+    /// The launch's GLP vector, steered out of each layer's post-layer stream (`glp.zig`); null = none armed.
+    glp: ?@import("glp.zig").Glp = null,
     qsa_consts: QsaBlockConsts = .{},
     qsa_pooled_rope: QsaPooledRope = .{},
     /// Bumped by every forward entry that can reach QSA; keys the per-forward QSA scratch.
@@ -84,15 +86,18 @@ pub const Trunk = struct {
     compiled_hc_write: ?mlx.mlx_closure = null,
     compiled_ple_gvn: ?mlx.mlx_closure = null,
     compiled_ple_tail: ?mlx.mlx_closure = null,
+    compiled_moe_shared_tail: ?mlx.mlx_closure = null,
     gdn_ones_w: ?mlx.mlx_array = null,
     gdn_q_scale: ?mlx.mlx_array = null,
     gdn_k_scale: ?mlx.mlx_array = null,
     gdn_eps: ?mlx.mlx_array = null,
     /// A verify forward in flight: the recurrent layers keep each row's state for the partial-accept rollback.
     spec_capture_ssm: bool = false,
+    solo_decode: bool = false,
     bits_cache: BitsCache = .{},
     /// Decode-only int8/nvfp4 copies of dense attention projections, by the weight's pointer (null = ineligible).
     attn_dq: std.AutoHashMapUnmanaged(usize, ?AttnDqCopy) = .empty,
+    w8a8: @import("w8a8.zig").Bank = .{},
     qk_angle_cache: [2]QkAngleSlot = .{ .{}, .{} },
     /// The round-cost tracer's per-forward arm bits.
     cost_trace_active: bool = false,
@@ -318,6 +323,8 @@ pub const Trunk = struct {
     pub const discardDeferredPle = @import("ple.zig").discardDeferredPle;
     pub const mergeSsmAcrossSlots = @import("trunk/batched.zig").mergeSsmAcrossSlots;
     pub const splitSsmToSlots = @import("trunk/batched.zig").splitSsmToSlots;
+    // glp.zig
+    pub const armGlp = @import("glp.zig").armGlp;
     // trunk/warmup.zig
     pub const warmupSpecVerify = @import("trunk/warmup.zig").warmupSpecVerify;
 
@@ -380,9 +387,10 @@ pub const Trunk = struct {
     }
 
     pub fn deinit(self: *Trunk) void {
+        self.w8a8.deinit(self.allocator);
         if (self.verify_joined_logits.ctx != null) _ = mlx.mlx_array_free(self.verify_joined_logits);
         lane_qmm.release(@intFromPtr(self));
-        inline for (.{ self.compiled_moe_routing, self.compiled_gdn_gate, self.compiled_hc_silu, self.compiled_hc_mix, self.compiled_hc_inj, self.compiled_hc_write, self.compiled_ple_gvn, self.compiled_ple_tail }) |c| {
+        inline for (.{ self.compiled_moe_routing, self.compiled_gdn_gate, self.compiled_hc_silu, self.compiled_hc_mix, self.compiled_hc_inj, self.compiled_hc_write, self.compiled_ple_gvn, self.compiled_ple_tail, self.compiled_moe_shared_tail }) |c| {
             if (c) |cl| _ = mlx.mlx_closure_free(cl);
         }
         inline for (.{ self.gdn_ones_w, self.gdn_q_scale, self.gdn_k_scale, self.gdn_eps, self.rope_freqs_yarn, self.yarn_mscale }) |a| {
@@ -392,6 +400,7 @@ pub const Trunk = struct {
         _ = mlx.mlx_array_free(self.ones_hidden);
         _ = mlx.mlx_array_free(self.one);
         _ = mlx.mlx_array_free(self.rms_eps_arr);
+        if (self.glp) |*g| g.deinit();
         self.qsa_consts.deinit();
         self.qsa_pooled_rope.deinit();
         self.yarn_mscale_cast.deinit();

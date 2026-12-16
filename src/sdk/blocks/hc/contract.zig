@@ -1199,6 +1199,12 @@ test "kernel contract hc: hc_decode2_nd multi-row outputs match row-by-row singl
             const multi = try a.dupe(u8, nd.rig.outputBytes());
             defer a.free(multi);
 
+            // Neighboring threadgroups read the same weights for different tokens.
+            var adjacent = nd.geometryWith(.{ .rows = case.rows, .n = R, .k = K }, false).?;
+            adjacent.grid = .{ 256 * case.rows, adjacent.grid[1], 1 };
+            try nd.rig.launch(case.launch, adjacent, &nd.args);
+            try std.testing.expectEqualSlices(u8, multi, nd.rig.outputBytes());
+
             // Re-run each row independently with ROWS = 1 using the exact same weights.
             const geo1 = nd.geometry(.{ .rows = 1, .n = R, .k = K }).?;
             const row_elems: usize = switch (part) {

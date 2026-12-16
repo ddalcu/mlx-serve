@@ -239,11 +239,6 @@ trap 'kill "$ENGINE_PID" 2>/dev/null || true' ERR
 
 # ── Phase 1: Build Swift app ──
 echo "→ Compiling Swift..."
-# SwiftPM owns each target's language mode. MLXCore's 5.9 manifest keeps the app
-# in Swift 5 mode, while modern dependencies (swift-sdk 0.12.x, SwaTex 0.5.x)
-# compile in the mode their own manifests declare. A global `-swift-version 5`
-# override reaches the whole graph and makes SwaTex's Swift 6.1 source invalid.
-#
 # The configuration is the single biggest lever in this script: `-c release`
 # turns on Whole Module Optimization, so touching one file recompiles the whole
 # module (and SwiftUI's type-checker is what makes that minutes, not seconds —
@@ -256,12 +251,6 @@ else
     SWIFT_CONFIG=release
 fi
 SWIFT_BUILD_FLAGS=(-c "$SWIFT_CONFIG" ${SWIFT_MODE_FLAGS[@]+"${SWIFT_MODE_FLAGS[@]}"})
-# SwaTexRender's generated `Bundle.module` looks for its KaTeX fonts beside the
-# .app, which codesign refuses to seal — so it can never find them in a bundle
-# we assemble by hand and traps on the first equation (issue #233). Patch the
-# lookup before compiling; the script is idempotent and fails loudly.
-swift package resolve
-bash "$PROJECT_ROOT/scripts/patch-swatex-font-lookup.sh" "$SCRIPT_DIR/.build/checkouts/SwaTex"
 # No test step here, and never add one: this script is also the FAST_DEV
 # iteration loop (build, look, adjust — about two seconds when nothing
 # changed), and the Swift suite costs ~30s. Run `bash app/test.sh`
@@ -286,13 +275,8 @@ swift build "${SWIFT_BUILD_FLAGS[@]}" 2>&1 | tee "$SWIFT_LOG" \
 echo "  Swift build done in $((SECONDS - SWIFT_START))s"
 SWIFT_BIN_DIR="$(swift build "${SWIFT_BUILD_FLAGS[@]}" --show-bin-path)"
 SWIFT_BIN="$SWIFT_BIN_DIR/MLXCore"
-SWATEX_RESOURCE_BUNDLE="$SWIFT_BIN_DIR/SwaTex_SwaTexRender.bundle"
 if [ ! -f "$SWIFT_BIN" ]; then
     echo "ERROR: Swift build failed"
-    exit 1
-fi
-if [ ! -d "$SWATEX_RESOURCE_BUNDLE" ]; then
-    echo "ERROR: SwaTex font resource bundle missing"
     exit 1
 fi
 echo "  Swift binary: $(du -h "$SWIFT_BIN" | cut -f1)"
@@ -366,10 +350,6 @@ cp -R "$PROJECT_ROOT/skills/mlx-serve" "$CONTENTS/Resources/agent-skills/"
 # The codex current-contract instructions (AgentConfigs.codexInstructionsText); the CLI embeds the same file.
 mkdir -p "$CONTENTS/Resources/codex"
 cp "$PROJECT_ROOT/src/assets/codex_model_instructions.md" "$CONTENTS/Resources/codex/model-instructions.md"
-
-# SwiftPM does not embed resource bundles when we assemble the .app by hand.
-# SwaTex loads its KaTeX fonts from this bundle at runtime.
-cp -R "$SWATEX_RESOURCE_BUNDLE" "$CONTENTS/Resources/"
 
 # License + third-party attributions. The bundled mlx-serve binary links
 # Apache-2.0 code (MTPLX/dflash/oMLX Metal kernels) whose section 4

@@ -1957,13 +1957,14 @@ fn stablePack(a: std.mem.Allocator, ids: []const f64, topk: usize) ![3][]u32 {
     return .{ inverse, sorted, lhs };
 }
 
-const RouteKind = enum { pack, hist, scan, scatter };
+const RouteKind = enum { pack, hist, scan, scatter, decode };
 
-const route_launches = [4]metal.Launch{
+const route_launches = [5]metal.Launch{
     .{ .name = "verify_route_pack", .inputs = &.{"ids"}, .outputs = &.{ "inverse", "sorted", "lhs" }, .source = vk.VERIFY_ROUTE_PACK_SOURCE, .tg_bytes = 320 * 4, .m1 = 1024, .m2 = 1024 },
     .{ .name = "prefill_route_hist", .inputs = &.{"ids"}, .outputs = &.{"counts"}, .source = vk.PREFILL_ROUTE_HIST_SOURCE, .tg_bytes = 1024 * 4, .m1 = 1024, .m2 = 1024 },
     .{ .name = "prefill_route_scan", .inputs = &.{"counts"}, .outputs = &.{"offsets"}, .source = vk.PREFILL_ROUTE_SCAN_SOURCE, .tg_bytes = 1024 * 4, .m1 = 1024, .m2 = 1024 },
     .{ .name = "prefill_route_scatter", .inputs = &.{ "ids", "offsets" }, .outputs = &.{ "inverse", "sorted", "lhs" }, .source = vk.PREFILL_ROUTE_SCATTER_SOURCE, .tg_bytes = 256 * 4, .m1 = 1024, .m2 = 1024 },
+    .{ .name = "decode_route", .inputs = &.{"ids"}, .outputs = &.{ "inverse", "sorted", "lhs", "tiles", "tile_count" }, .source = vk.DECODE_ROUTE_SOURCE, .tg_bytes = (17 * 256 + 9) * 4, .m1 = 1024, .m2 = 1024, .min_gen = 17 },
 };
 
 /// The routed-id sorts: verify's all-pairs rank (`verify_route_pack`) and prefill's counting sort in three
@@ -2014,6 +2015,15 @@ const Route = struct {
                 for (0..3) |_| g.out(&.{ni}, .uint32);
                 return g;
             },
+            .decode => {
+                // The nonfinite gate runs eight rows. The 16-slot crossover belongs to dispatch.
+                if (shape.k != 8 or n > 512) return null;
+                g = .{ .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 } };
+                for (0..3) |_| g.out(&.{ni}, .uint32);
+                g.out(&.{@intCast(4 * naxMaxTiles(n, self.ne, 32))}, .uint32);
+                g.out(&.{1}, .uint32);
+                return g;
+            },
             .hist, .scatter => g = .{ .grid = .{ @intCast(blocks(shape) * BLOCK), 1, 1 }, .tg = .{ 256, 1, 1 } },
             .scan => g = .{ .grid = .{ 256, 1, 1 }, .tg = .{ 256, 1, 1 } },
         }
@@ -2057,7 +2067,7 @@ const Route = struct {
         rig.reset();
         const ni: c_int = @intCast(n);
         switch (self.kind) {
-            .pack, .hist => {
+            .pack, .hist, .decode => {
                 self.args[0] = try rig.input(.uint32, &.{ni}, self.ids);
                 self.n_args = 1;
             },
@@ -2099,6 +2109,7 @@ const Route = struct {
     }
 
     pub fn count(self: *const Route) usize {
+        if (self.kind == .decode) return 3 * total(self.shape) + 4 * naxMaxTiles(total(self.shape), self.ne, 32) + 1;
         return if (self.kind == .pack or self.kind == .scatter) 3 * total(self.shape) else self.counts.len;
     }
 
@@ -2110,11 +2121,18 @@ const Route = struct {
     fn want(self: *Route) ![]u32 {
         const a = self.rig.a;
         switch (self.kind) {
-            .pack, .scatter => {
+            .pack, .scatter, .decode => {
                 const p = try stablePack(a, self.ids, self.shape.k);
                 defer for (p) |v| a.free(v);
-                const out = try a.alloc(u32, 3 * self.ids.len);
+                const out = try a.alloc(u32, self.count());
                 for (p, 0..) |v, i| @memcpy(out[i * self.ids.len ..][0..self.ids.len], v);
+                if (self.kind == .decode) {
+                    const sorted = try a.alloc(f64, self.ids.len);
+                    defer a.free(sorted);
+                    for (sorted, p[1]) |*v, id| v.* = @floatFromInt(id);
+                    const tiles = out[3 * self.ids.len .. out.len - 1];
+                    out[out.len - 1] = hostTiles(sorted, self.ne, 32, tiles.len / 4, tiles);
+                }
                 return out;
             },
             .hist => return a.dupe(u32, self.counts),
@@ -2176,6 +2194,7 @@ fn registerVerify(set: *kc.Set) !void {
     const argsort = "argsort -> argsort (inverse), take, floor_divide (MLX, stable)";
     try set.add(Route, .init(a, .pack, 512), routeSpec("verify_route_pack (top-10, 2..32 tokens)", &.{ .{ .rows = 2, .n = 1, .k = 10 }, .{ .rows = 8, .n = 1, .k = 10 }, .{ .rows = 32, .n = 1, .k = 10 } }, argsort), null);
     const prefill: []const Shape = &.{ .{ .rows = 33, .n = 1, .k = 8 }, .{ .rows = 1000, .n = 1, .k = 8 } };
+    try set.add(Route, .init(a, .decode, 256), routeSpec("gather_qmm_nax decode_route (256 experts, top-8, BM32)", &.{ .{ .rows = 16, .n = 1, .k = 8 }, .{ .rows = 33, .n = 1, .k = 8 }, .{ .rows = 64, .n = 1, .k = 8 } }, null), null);
     try set.add(Route, .init(a, .hist, 256), routeSpec("prefill_route_hist (256 experts, top-8)", prefill, null), null);
     try set.add(Route, .init(a, .scan, 256), routeSpec("prefill_route_scan (256 experts, top-8)", prefill, null), null);
     try set.add(Route, .init(a, .scatter, 256), routeSpec("prefill_route_scatter (256 experts, top-8)", prefill, argsort), null);
@@ -3107,6 +3126,18 @@ test "kernel contract moe: each verify launch is its wrapper's bytes, the prefil
             _ = mlx.mlx_array_free(x);
         };
         try std.testing.expectEqualSlices(u8, try t.rig.bytesOf(&.{ got.inverse, got.sorted, got.lhs }), ours);
+    }
+    if (hw) {
+        var t = Route.init(a, .decode, 256);
+        defer t.deinit();
+        try std.testing.expect(try t.prepare(.{ .rows = 33, .n = 1, .k = 8 }, .random, 7));
+        try t.run();
+        const ours = try a.dupe(u8, t.rig.outputBytes());
+        defer a.free(ours);
+        var got = (try vk.moeBatchedRoutePack(t.rig.stream(), t.args[0], 8, 256)) orelse return error.Declined;
+        defer got.deinit();
+        const tiles = got.tiles orelse return error.Declined;
+        try std.testing.expectEqualSlices(u8, try t.rig.bytesOf(&.{ got.inverse, got.sorted, got.lhs, tiles.tiles, tiles.count }), ours);
     }
     {
         // hist -> scan -> scatter through the declared launches, against moePrefillRoutePack.

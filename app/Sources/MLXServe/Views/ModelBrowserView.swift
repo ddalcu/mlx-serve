@@ -798,17 +798,23 @@ private struct MyModelsPane: View {
             .foregroundStyle(.secondary)
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(.quaternary.opacity(0.3))
+            .background(.quaternary.opacity(ModelBrowserMetrics.headerOpacity))
 
             Divider()
 
             ScrollView {
                 LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
-                    ForEach(groups) { group in
+                    let stripes = ModelBrowserMetrics.stripedRows(groupSizes: groups.map { $0.models.count })
+                    ForEach(Array(groups.enumerated()), id: \.element.id) { groupIndex, group in
                         Section {
-                            ForEach(group.models) { model in
-                                LocalModelRow(model: model, showsSettings: showsSettings)
-                                Divider().padding(.horizontal, 12)
+                            ForEach(Array(group.models.enumerated()), id: \.element.id) { index, model in
+                                VStack(spacing: 0) {
+                                    LocalModelRow(model: model, showsSettings: showsSettings)
+                                    Divider().padding(.horizontal, 12)
+                                }
+                                .background(stripes[groupIndex][index]
+                                    ? AnyShapeStyle(.quaternary.opacity(ModelBrowserMetrics.stripeOpacity))
+                                    : AnyShapeStyle(.clear))
                             }
                         } header: {
                             Text(L10n.text(group.title))
@@ -2049,9 +2055,10 @@ private struct LocalModelRow: View {
         let socket = model.quantFile == nil
             ? DrafterGems.badge(override, modelDir: model.path, hasMtpHead: model.hasMtpHead, options: appState.serverOptions)
             : SocketBadge(stone: nil, skull: false)
-        settingBadges = ModelOverrideBadges.badges(override, modelType: model.modelType,
-                                                   engines: ModelSettingsApply.row(for: model.path, in: appState.server.allModels)?.engines,
-                                                   socket: socket)
+        let live = ModelSettingsApply.row(for: model.path, in: server.allModels)
+        settingBadges = ModelOverrideBadges.badges(override, modelType: model.modelType, engines: live?.engines,
+                                                   socket: socket, qwen4: model.supportsQwen4Prefill && AnePrefillAdvice.liveIsM5Family,
+                                                   loadedPrefill: live?.qwen4Prefill)
     }
 
     private func revealInFinder() {
@@ -2338,6 +2345,7 @@ private struct LocalModelRow: View {
         .sheet(item: $card) { ModelDetailSheet(request: $0) }
         .sheet(item: $settings, onDismiss: refreshOverrides) { ModelSettingsSheet(request: $0).environmentObject(appState).environmentObject(server).environmentObject(downloads) }
         .onAppear(perform: refreshOverrides)
+        .onChange(of: ModelSettingsApply.row(for: model.path, in: server.allModels)?.qwen4Prefill) { refreshOverrides() }
         .contextMenu {
             if model.isChatPickable, useState == .idle {
                 Button {

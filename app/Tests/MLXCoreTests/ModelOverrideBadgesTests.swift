@@ -45,6 +45,18 @@ final class ModelOverrideBadgesTests: XCTestCase {
         XCTAssertEqual(badges(o, type: "prism_hadamard_qwen35"), [])
     }
 
+    func testQwen4PrefillModes() {
+        var o = ModelOverride()
+        o.qwen4Choice = .experts
+        let b = ModelOverrideBadges.badges(o, modelType: "qwen4_moe", engines: ["mlx"], socket: none, qwen4: true)
+        XCTAssertEqual(b.map(\.text), ["INT8 + Experts"])
+        XCTAssertTrue(b[0].lossy)
+        XCTAssertTrue(badges(o).isEmpty)
+        let fallback = ModelOverrideBadges.badges(o, modelType: "qwen4_moe", engines: ["mlx"], socket: none, qwen4: true, loadedPrefill: .off)
+        XCTAssertEqual(fallback.map(\.text), ["Exact"])
+        XCTAssertFalse(fallback[0].lossy)
+    }
+
     func testKvCacheAndContextShareOneBadge() {
         var o = ModelOverride()
         o.kvQuant = .bits4

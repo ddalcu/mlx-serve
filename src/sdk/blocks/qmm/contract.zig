@@ -170,7 +170,7 @@ const rq_down_launch = metal.Launch{ .name = "msv_rowqmv_expert_down", .inputs =
 const rq_router_launch = metal.Launch{ .name = "msv_rowqmv_router", .inputs = &.{ "x", "w", "rows" }, .outputs = &.{"y"}, .source = rowqmv.ROUTER_SOURCE, .header = rowqmv.HEADER, .tg_bytes = rowqmv.MAX_ROWS * 8 * 4, .m1 = 1024, .m2 = 1024 };
 
 const RqKind = enum { plain, relu2, up, down };
-const RqCfg = struct { kind: RqKind, bits: u32, gs: usize };
+const RqCfg = struct { kind: RqKind, bits: u32, gs: usize, narrow: bool = false };
 const TOPK = 6;
 const EXPERTS = 8;
 
@@ -212,6 +212,9 @@ const Rq = struct {
     pub fn geometry(self: *const Rq, shape: Shape) ?metal.Geometry {
         const c = self.cfg;
         if (shape.rows < 1 or shape.rows > rowqmv.MAX_ROWS or shape.k % 64 != 0 or shape.k % c.gs != 0 or shape.n % 8 != 0) return null;
+        // Gate 1 stacks independent rows to plant both finite and non-finite inputs.
+        if (c.narrow and shape.k % 512 != 0) return null;
+        const rps: usize = if (c.narrow) 1 else 4;
         const n = cInt(shape.n);
         var g: metal.Geometry = undefined;
         if (self.routed()) {
@@ -220,13 +223,13 @@ const Rq = struct {
             g.out(&.{ pairs, n }, .bfloat16);
         } else {
             const r = cInt(shape.rows);
-            g = .{ .grid = .{ 32 * r, @divExact(n, 4), 1 }, .tg = .{ 32 * r, if (shape.rows <= 8) 2 else 1, 1 } };
+            g = .{ .grid = .{ 32 * r, @divExact(n, cInt(rps)), 1 }, .tg = .{ 32 * r, if (shape.rows <= 8) 2 else 1, 1 } };
             g.out(&.{ r, n }, .bfloat16);
         }
         g.int("K", shape.k);
         g.int("N", shape.n);
         g.int("GS", c.gs);
-        g.int("RPS", 4);
+        g.int("RPS", rps);
         if (self.routed()) g.int("SG", 2);
         g.int("BITS", c.bits);
         switch (c.kind) {
@@ -357,7 +360,9 @@ const Rq = struct {
     fn wrapper(self: *Rq) ![]const u8 {
         const s = self.rig.stream();
         const c = self.cfg;
-        const got = switch (c.kind) {
+        const got = if (c.narrow)
+            (try rowqmv.solo(self.args[0], self.args[1], self.args[2], self.args[3], c.bits, @intCast(c.gs), s)) orelse return error.Declined
+        else switch (c.kind) {
             .plain, .relu2 => (try rowqmv.qmvAct(self.args[0], self.args[1], self.args[2], self.args[3], c.bits, @intCast(c.gs), c.kind == .relu2, s)) orelse return error.Declined,
             .up, .down => try rowqmv.expertLaunch(c.kind == .up, self.args[0], self.args[1], self.args[2], self.args[3], self.args[4], cInt(self.shape.rows * TOPK), TOPK, .{ c.bits, @intCast(c.gs) }, s),
         };
@@ -371,6 +376,7 @@ const Router = struct {
     rig: metal.Rig,
     launch: *const metal.Launch,
     arena: std.heap.ArenaAllocator,
+    solo: bool = false,
     shape: Shape = undefined,
     x: []f64 = &.{},
     w: []f64 = &.{},
@@ -385,18 +391,23 @@ const Router = struct {
         self.arena.deinit();
     }
 
-    pub fn geometry(_: *const Router, shape: Shape) ?metal.Geometry {
+    pub fn geometry(self: *const Router, shape: Shape) ?metal.Geometry {
         if (shape.rows < 1 or shape.rows > rowqmv.MAX_ROWS or shape.k % 32 != 0 or shape.n == 0) return null;
-        var g = metal.Geometry{ .grid = .{ 256, cInt(shape.n), 1 }, .tg = .{ 256, 1, 1 } };
+        if (self.solo and (shape.rows != 1 or shape.k != 2048 or shape.n != 256)) return null;
+        const sg: usize = if (self.solo) 1 else 8;
+        var g = metal.Geometry{ .grid = .{ cInt(sg * 32), cInt(shape.n), 1 }, .tg = .{ cInt(sg * 32), 1, 1 } };
         g.out(&.{ cInt(shape.rows), cInt(shape.n) }, .bfloat16);
         g.int("D", shape.k);
         g.int("E", shape.n);
-        g.int("SG", 8);
+        g.int("SG", sg);
         g.int("MAX_ROWS", rowqmv.MAX_ROWS);
         return g;
     }
 
-    pub fn prepare(self: *Router, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+    pub fn prepare(self: *Router, requested: Shape, fill: spec.Fill, seed: u64) !bool {
+        // The nonfinite gate requests five rows. The solo path has one, so plant by expert instead.
+        var shape = requested;
+        if (self.solo) shape.rows = 1;
         if (self.geometry(shape) == null) return false;
         self.shape = shape;
         _ = self.arena.reset(.retain_capacity);
@@ -407,7 +418,7 @@ const Router = struct {
         self.w = try host.uniform(a, rng, shape.n * shape.k, -0.05, 0.05, .bfloat16);
         switch (fill) {
             .random => {},
-            .nonfinite => host.plant(self.x, shape.rows, shape.k),
+            .nonfinite => if (self.solo) host.plant(self.w, shape.n, shape.k) else host.plant(self.x, shape.rows, shape.k),
             .stress => {
                 const codes = try a.alloc(u32, shape.n * shape.k);
                 stressCodes(rng, codes, shape.n, shape.k, 0, 15, false);
@@ -453,7 +464,17 @@ const Router = struct {
     }
 
     fn wrapper(self: *Router) ![]const u8 {
-        const got = (try rowqmv.router(self.args[0], self.args[1], self.rig.stream())) orelse return error.Declined;
+        const s = self.rig.stream();
+        const got = if (self.solo) blk: {
+            var x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_reshape(&x, self.args[0], &.{ 1, cInt(self.shape.rows), cInt(self.shape.k) }, 3, s));
+            var wt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(wt);
+            try mlx.check(mlx.mlx_transpose(&wt, self.args[1], s));
+            try mlx.check(mlx.mlx_array_eval(wt));
+            break :blk (try rowqmv.soloRouter(x, wt, s)) orelse return error.Declined;
+        } else (try rowqmv.router(self.args[0], self.args[1], s)) orelse return error.Declined;
         defer _ = mlx.mlx_array_free(got);
         return self.rig.bytesOf(&.{got});
     }
@@ -2058,6 +2079,9 @@ const one_row_qmm = "MLX quantized_matmul, one call per input row";
 /// 2688 and 1856 take the tail pass, which is not stock's bits (seen at 4, 6 and 8 bits), so those are held to
 /// float64.
 const rq_registrations = .{
+    .{ "msv_rowqmv solo (4-bit, group 128)", RqCfg{ .kind = .plain, .bits = 4, .gs = 128, .narrow = true }, &[_]Shape{shp(1, 512, 2048)}, true },
+    .{ "msv_rowqmv solo (6-bit, group 64)", RqCfg{ .kind = .plain, .bits = 6, .gs = 64, .narrow = true }, &[_]Shape{shp(1, 512, 2048)}, true },
+    .{ "msv_rowqmv solo (8-bit, group 64)", RqCfg{ .kind = .plain, .bits = 8, .gs = 64, .narrow = true }, &[_]Shape{ shp(1, 512, 512), shp(1, 512, 4096) }, true },
     .{ "msv_rowqmv bf16 (4-bit, group 64, whole passes)", RqCfg{ .kind = .plain, .bits = 4, .gs = 64 }, &[_]Shape{ shp(1, 512, 5120), shp(16, 264, 4096), shp(3, 136, 17408) }, true },
     .{ "msv_rowqmv bf16 (4-bit, group 64)", RqCfg{ .kind = .plain, .bits = 4, .gs = 64 }, &[_]Shape{ shp(1, 512, 2688), shp(16, 264, 4096), shp(7, 136, 1856) }, false },
     .{ "msv_rowqmv bf16 (4-bit, group 128, whole passes)", RqCfg{ .kind = .plain, .bits = 4, .gs = 128 }, &[_]Shape{ shp(1, 512, 5120), shp(16, 264, 4096) }, true },
@@ -2212,6 +2236,7 @@ pub fn register(set: *kc.Set) !void {
         // Bit equality holds at whole passes only: those registrations keep k at its served values.
         var tiles = rqTiles(r[1].bits, r[1].gs);
         if (r[3]) tiles[2] = .{};
+        if (r[1].narrow) tiles[0] = .{};
         try set.add(Rq, .init(a, &rq_launch, r[1]), affineSpec(r[0], .bf16, r[2], tiles, if (r[3]) one_row_qmm else null), null);
     }
     inline for (rq_expert_registrations) |r| try set.add(Rq, .init(a, r[2], r[1]), affineSpec(r[0], .bf16, r[3], .{ .{}, .{}, .{} }, null), null);
@@ -2242,6 +2267,9 @@ pub fn register(set: *kc.Set) !void {
         try set.add(Int8, .init(a, r[1], r[2]), sp, null);
     }
     try set.add(Router, .init(a), affineSpec("msv_rowqmv_router bf16", .bf16, comptime &.{ shp(1, 128, 2688), shp(16, 128, 2688) }, .{ .{ .size = 8, .step = 1, .min = 1 }, .{}, .{} }, null), null);
+    var solo_router = Router.init(a);
+    solo_router.solo = true;
+    try set.add(Router, solo_router, affineSpec("msv_rowqmv_router solo bf16", .bf16, comptime &.{shp(1, 256, 2048)}, .{ .{}, .{}, .{} }, null), null);
     try set.add(Iq, .init(a, false), iqSpec("msv_int8_quant f16", 128), null);
     try set.add(Iq, .init(a, true), iqSpec("msv_int8_rotate_quant f16", 1024), null);
     inline for (.{ 4, 6, 8 }, &lane_int8_launches) |bits, *l| {
@@ -2264,7 +2292,7 @@ test "kernel contract qmm: each declared launch is the shipped wrapper's, byte f
     defer set.deinit();
     try register(&set);
     var at: usize = 0;
-    inline for (.{ .{ Rq, rq_registrations.len + rq_expert_registrations.len }, .{ Q2, q2_registrations.len }, .{ Fp8, 2 }, .{ Sq, sq_registrations.len * 3 - 4 }, .{ Lane, lane_registrations.len }, .{ Nax2, 2 }, .{ Int8, 2 }, .{ Router, 1 }, .{ Iq, 2 }, .{ LaneInt8, 3 }, .{ LaneQuant, 2 } }) |fam| {
+    inline for (.{ .{ Rq, rq_registrations.len + rq_expert_registrations.len }, .{ Q2, q2_registrations.len }, .{ Fp8, 2 }, .{ Sq, sq_registrations.len * 3 - 4 }, .{ Lane, lane_registrations.len }, .{ Nax2, 2 }, .{ Int8, 2 }, .{ Router, 2 }, .{ Iq, 2 }, .{ LaneInt8, 3 }, .{ LaneQuant, 2 } }) |fam| {
         for (set.kernels.items[at..][0..fam[1]]) |k| {
             const t: *fam[0] = @ptrCast(@alignCast(k.ctx));
             // simd_qmm's prep rides the frag chain; the tensor-unit kernels need NAX.

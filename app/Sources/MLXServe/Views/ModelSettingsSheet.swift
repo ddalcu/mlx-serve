@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ModelSettingsRequest: Identifiable {
     let path: String
@@ -63,6 +64,12 @@ enum ModelSettingsApply {
     /// LoopCD contrasts the passes of a looped model (Inkling 2 Mini).
     static func hasLoopCdRoute(modelType: String?) -> Bool {
         modelType == "inkling2_loop"
+    }
+
+    /// The packs whose plugin declares `Caps.glp`: today qwen4_exp alone, so this is its `model_types`
+    /// (`src/plugins/qwen4_exp/config.zig`). Keep the two equal, and add a plugin here when it gains `Caps.glp`.
+    static func hasGlpRoute(modelType: String?) -> Bool {
+        ["qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text"].contains(modelType ?? "")
     }
 }
 
@@ -134,14 +141,18 @@ struct ModelSettingsSheet: View {
 
     /// llama.cpp reads only the context size from model-settings.json.
     private var isGguf: Bool {
-        request.path.hasSuffix(".gguf") || appState.localModels.first { $0.path == request.path }?.quantFile != nil
+        request.path.hasSuffix(".gguf") || local?.quantFile != nil
     }
 
     private var engineChoices: [String] {
         ModelSettingsApply.engineChoices(engines: live?.engines ?? [], stored: override.engineChoice)
     }
 
-    private var modelType: String? { appState.localModels.first { $0.path == request.path }?.modelType }
+    private var local: LocalModel? { appState.localModels.first { $0.path == request.path } }
+    private var modelType: String? { local?.modelType }
+    private var hasQwen4Prefill: Bool {
+        !isGguf && local?.supportsQwen4Prefill == true && AnePrefillAdvice.liveIsM5Family
+    }
     private var hasInt8PrefillRoute: Bool { ModelSettingsApply.hasInt8PrefillRoute(modelType: modelType) }
     private var int8PrefillByDefault: Bool { ModelSettingsApply.int8PrefillByDefault(modelType: modelType) }
 
@@ -171,7 +182,7 @@ struct ModelSettingsSheet: View {
 
     private var formHeight: CGFloat {
         var n = isGguf ? 2 : 3
-        if hasInt8PrefillRoute { n += 1 }
+        if hasInt8PrefillRoute || hasQwen4Prefill { n += 1 }
         if hasLoopCdRoute { n += 1 }
         if !engineChoices.isEmpty { n += 1 }
         if !isGguf { n += 2 + (specLine == nil ? 0 : 1) }
@@ -179,6 +190,7 @@ struct ModelSettingsSheet: View {
         if live?.loaded == true { n += 1 }
         if !isGguf { n += 2 } // the config_overrides box and its explainer
         if !isGguf { n += 2 + override.templateKwargs.count + (addingCustom ? 1 : 0) }
+        if ModelSettingsApply.hasGlpRoute(modelType: modelType) { n += 3 }
         return min(650, CGFloat(44 * n + 50 + 10 * 72))
     }
 
@@ -213,6 +225,31 @@ struct ModelSettingsSheet: View {
         }
     }
 
+    @ViewBuilder
+    private var qwen4PrefillPicker: some View {
+        let memory = SystemMemoryInfo.current()
+        let cap = appState.serverOptions.maxResidentMemGB
+        let resident = live?.bytesResident ?? 0
+        let extra = live?.qwen4Prefill?.extraBytes ?? 0
+        let bytes = resident > extra ? resident - extra : UInt64(max(0, local?.sizeBytes ?? 0))
+        Picker("Prefill acceleration", selection: $override.qwen4Choice) {
+            Text("Server default (normally Exact)").tag(Qwen4Prefill?.none)
+            ForEach(Qwen4Prefill.allCases, id: \.self) { mode in
+                let fits = mode.fits(modelBytes: bytes, memory: memory, capGB: cap)
+                let size = String(format: "%.2f GiB", Double(mode.extraBytes) / 1_073_741_824)
+                let label = mode == .off ? mode.label : "\(mode.label)  +\(size)"
+                Text(fits ? label : label + " · " + L10n.text("Insufficient memory"))
+                    .tag(Optional(mode)).disabled(!fits)
+            }
+        }
+        .help("INT8 accelerates prompt chunks of 256+ tokens. Routed experts need 2,048+. The server checks available memory again at load.")
+        Text("Both INT8 modes are lossy and may change answers. Decode keeps the original weights.")
+            .font(.app(.caption)).foregroundStyle(.secondary)
+        if let mode = live?.qwen4Prefill {
+            Text(mode.status(requested: initialOverride.qwen4Choice)).font(.app(.caption))
+        }
+    }
+
     private func commitCustom() {
         let key = customKey.trimmingCharacters(in: .whitespaces)
         guard !key.isEmpty, let v = TemplateKwargs.parse(customValue) else { return }
@@ -225,6 +262,45 @@ struct ModelSettingsSheet: View {
         case .saveOnly: return "Generation defaults apply to the next request. Load settings apply when the model loads."
         case .reload: return "Applied when the model loads; the resident model is reloaded now."
         case .restart: return "Applied when the model loads; the server is restarted now."
+        }
+    }
+
+    private var glpSection: some View {
+        Section {
+            HStack {
+                TextField(text: Binding(
+                    get: { override.glpPath ?? "" },
+                    set: {
+                        let t = $0.trimmingCharacters(in: .whitespaces)
+                        override.glpPath = t.isEmpty ? nil : t
+                        if t.isEmpty { override.glpAlpha = nil }
+                    }),
+                          prompt: Text("none")) { Text("Vector").font(.app(.body)) }
+                    .font(.app(.body))
+                Button("Choose…") { pickGlpVector() }
+            }
+            HStack {
+                Slider(value: Binding(get: { override.glpAlpha ?? 1 }, set: { override.glpAlpha = $0 }), in: 0...8, step: 0.25) {
+                    Text("Alpha").font(.app(.body))
+                }
+                Text(override.glpAlpha.map { String(format: "%.2f", $0) } ?? "file default")
+                    .font(.app(.callout).monospacedDigit()).foregroundStyle(.secondary)
+            }
+            .disabled(override.glpPath == nil)
+        } header: {
+            Text("GLP steering").font(.app(.body))
+        } footer: {
+            Text("A GLP control vector (.gguf) applied when this model loads; requests cannot change it.")
+                .font(.app(.caption)).foregroundStyle(.secondary)
+        }
+    }
+
+    private func pickGlpVector() {
+        let panel = OpenPanel.make()
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [UTType(filenameExtension: "gguf") ?? .data]
+        AppActivation.beginPanel(panel) { response in
+            if response == .OK, let url = panel.url { override.glpPath = url.path }
         }
     }
 
@@ -288,6 +364,7 @@ struct ModelSettingsSheet: View {
                 }
                 .help("Sampled requests draft only the first MTP token from the sampler and take the head's argmax after it. Pays with Typical acceptance.")
                 }
+                if hasQwen4Prefill { qwen4PrefillPicker }
                 if hasInt8PrefillRoute {
                 Picker("Int8 prefill (lossy)", selection: Binding(
                     get: { override.int8Prefill.map { $0 ? 1 : 0 } ?? -1 },
@@ -348,6 +425,9 @@ struct ModelSettingsSheet: View {
                     } footer: {
                         Text(L10n.text("A JSON object the server deep-merges into this model's config.json at load — the per-model form of --config-overrides. A rope the model was not trained with reads as one-token answers: state it here as rope_parameters (rope_type yarn, its factor and original_max_position_embeddings) and raise max_position_embeddings with it. A launch --config-overrides wins a key both name.")).font(.app(.body))
                     }
+                }
+                if ModelSettingsApply.hasGlpRoute(modelType: modelType) {
+                    glpSection
                 }
                 Section("Generation defaults") {
                     if override.extra["generation_defaults"] != nil {

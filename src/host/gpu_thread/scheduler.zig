@@ -374,7 +374,7 @@ pub const Scheduler = struct {
     /// The batch the inference thread took out of `pending` and is prefilling (`queue_mu`): in
     /// neither queue, so `cancelAllInFlight` reads it here or SIGTERM waits out the whole prefill.
     /// Live entries are `[prefilling_from, n_prefilling)`; each holds `in_pass` while listed.
-    prefilling: [16]*Slot = undefined,
+    prefilling: [MAX_BATCH_GROUP]*Slot = undefined,
     prefilling_from: usize = 0,
     n_prefilling: usize = 0,
     started: std.atomic.Value(bool),

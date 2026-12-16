@@ -23,6 +23,7 @@ const Resident = @import("../../../sdk/weights/resident.zig").Resident;
 const mtp_nax_profile = @import("../spec/mtp_nax_profile.zig");
 const firstRowExactMiss = @import("../../../sdk/quant/ternary.zig").firstRowExactMiss;
 const FsPackDir = @import("../../../host/registry/pack_dir.zig").FsPackDir;
+const configuredKvQuantFor = @import("../../../host/http/server.zig").configuredKvQuantFor;
 const moduleShell = @import("../modules/shell.zig").moduleShell;
 const dsv41VisionKey = @import("../../../sdk/weights/load.zig").dsv41VisionKey;
 const KVCache = @import("../kv/cache.zig").KVCache;
@@ -72,6 +73,8 @@ pub const Bound = struct {
     /// What a native drafter's rounds cost here, timed once after the load (`rounds.Timing`); null until then, and
     /// for good where the timing request (`ladder_asked`) could not time them: the drafter stays off.
     ladder: ?rounds.Ladder = null,
+    /// The cells an interrupted timing request left priced: the next idle request resumes the sweep from them.
+    timing: ?rounds.Timing = null,
     ladder_asked: bool = false,
     /// Each layer's kind (`CacheHooks.layout`), `.full` past the layout or without one.
     kinds: [128]abi.LayerKind = @splat(.full),
@@ -159,6 +162,7 @@ pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
     if (headMxfp8Setting(config)) |on| w.print("\"lm_head_mxfp8\":{s}", .{if (on) "true" else "false"}) catch unreachable;
     if (config.mtp_override) |on| w.print("{s}\"mtp\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.int8_prefill_override) |on| w.print("{s}\"int8_prefill\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
+    if (config.qwen4_w8a8_override) |mode| w.print("{s}\"qwen4_w8a8\":\"{s}\"", .{ if (w.end > 1) "," else "", @tagName(mode) }) catch unreachable;
     if (config.accel_declined) w.print("{s}\"accel\":false", .{if (w.end > 1) "," else ""}) catch unreachable;
     if (config.stream_experts_override) |st| {
         if (w.end > 1) w.writeByte(',') catch unreachable;
@@ -169,8 +173,8 @@ pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
     }
     const ctx = @import("../admission/context.zig").manualServed(config);
     if (ctx > 0) w.print("{s}\"ctx_size\":{d}", .{ if (w.end > 1) "," else "", ctx }) catch unreachable;
-    if (config.caps().owns_decode_state and config.caps().streamed_weights) {
-        const kv = @import("../../../host/http/server.zig").configuredKvQuantFor(config);
+    const kv = configuredKvQuantFor(config);
+    if (kv.scheme != .off or (config.caps().owns_decode_state and config.caps().streamed_weights)) {
         w.print("{s}\"kv_quant\":\"{s}\"", .{ if (w.end > 1) "," else "", kv.wireName() }) catch unreachable;
     }
     w.writeByte('}') catch unreachable;
@@ -1201,6 +1205,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     errdefer xfm.deinit();
     xfm.cache.deinit();
     xfm.cache = try KVCache.init(a, config.num_hidden_layers);
+    xfm.cache.split_prefix_enabled = config.indexer_budget > 0;
     // A drafter embedding through the trunk's table re-applies its scale (`Transformer.emb_scale`, freed by deinit).
     // bf16, as the legacy load builds it: an f32 scalar promotes every bf16 row it multiplies.
     if (b.parsed.spec.embed_scale > 0) xfm.emb_scale = bf16Scalar(b.parsed.spec.embed_scale, s);
@@ -2169,8 +2174,8 @@ pub fn nativeStepGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, t1s: []cons
     }
 }
 
-/// The most slots one group round carries (the plugin's `max_open`).
-pub const max_native_group = 16;
+/// The most slots one group round carries (the plugin's `max_open`; matches `MAX_BATCH_ROWS = 64`).
+pub const max_native_group = 64;
 
 /// Whether the served drafter opens the verifies of several slots as one forward (`NativeDrafter.verify_group`), on this
 /// load: a drafter whose group carries one slot (`group_width` 1: a load whose module batches no verify) runs solo rounds.

@@ -213,7 +213,9 @@ fn supportsVideo(lm: *const LoadedModel) bool {
 }
 
 fn facts(lm: *const LoadedModel, out: *host.Facts) void {
+    const trunk = if (lm.transformer) |xfm| xfm.qwen4Trunk() else null;
     out.* = .{
+        .qwen4_w8a8 = if (trunk) |t| t.w8a8.mode else null,
         .has_mtp = lm.mtp != null,
         .has_transformer = lm.transformer != null,
         .module_owned = if (lm.transformer) |t| t.ownsModuleDecodeState() else false,

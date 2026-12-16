@@ -23,7 +23,7 @@ const LoadedModel = model_registry_mod.LoadedModel;
 const testing = std.testing;
 
 const BudgetRevise = @import("../cache/budget.zig").BudgetRevise;
-const scheduler_mod = @import("../scheduler.zig");
+const scheduler_mod = @import("server_root").mlx_scheduler;
 
 pub const LlamaSettings = @import("../../../sdk/quant/gguf/llama_settings.zig").Settings;
 const GgufRoute = @import("../runtime/thread.zig").GgufRoute;

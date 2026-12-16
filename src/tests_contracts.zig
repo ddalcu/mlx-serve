@@ -3,6 +3,8 @@
 pub const mlx = @import("mlx/ffi.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
 pub const log = @import("sdk/util/log.zig");
+pub const http_routes = @import("host/http/router.zig");
+pub const mlx_scheduler = @import("engines/mlx/scheduler.zig");
 pub const env = @import("env.zig");
 comptime {
     _ = @import("plugins/registry_test_stubs.zig");
@@ -95,6 +97,7 @@ test {
     _ = @import("sdk/blocks/qmm/lane_qmm.zig");
     _ = @import("sdk/blocks/attention/lane_attn.zig");
     _ = @import("sdk/blocks/norms/add_norm.zig");
+    _ = @import("sdk/blocks/project_out.zig");
     _ = @import("sdk/blocks/moe/moe_fp4.zig");
     _ = @import("sdk/quant/fp8_rows.zig");
     _ = @import("sdk/quant/outside_model.zig");
@@ -118,5 +121,6 @@ test {
     _ = @import("sdk/quant/gguf/engine_pick.zig");
     _ = @import("sdk/blocks/dit/w8a8_bill.zig");
     _ = @import("sdk/weights/lora.zig");
+    _ = @import("sdk/weights/glp.zig");
     _ = @import("sdk/weights/load.zig");
 }

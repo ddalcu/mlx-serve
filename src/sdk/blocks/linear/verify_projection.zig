@@ -20,8 +20,8 @@ const verifyQmmEnabled = @import("verify_qmm.zig").verifyQmmEnabled;
 const naxMinMForBits = @import("verify_qmm_nax.zig").naxMinMForBits;
 const verifyQmmNaxAvailable = @import("verify_qmm_nax.zig").verifyQmmNaxAvailable;
 
-pub const SingleVerifyFeature = enum { routing, down_reduce };
-pub var single_verify_test_features: [2]bool = @splat(true);
+pub const SingleVerifyFeature = enum { routing, down_reduce, solo };
+pub var single_verify_test_features: [@typeInfo(SingleVerifyFeature).@"enum".field_names.len]bool = @splat(true);
 
 pub var mtp_verify_shared_rows_calls: u64 = 0;
 pub var mtp_coarse_pair_dispatches: u64 = 0;
@@ -175,21 +175,41 @@ pub fn verifySharedHardware() bool {
 // Same subchunk and shuffle reduction as Apple's MLX qmv_wide_impl (MIT).
 pub const VERIFY_WIDE_SOURCE = kernelSource("kernels/linear/verify_wide.metal");
 var verify_wide_kernel: ?mlx.mlx_fast_metal_kernel = null;
-const VerifyWideKey = struct { m: c_int, n: c_int, k: c_int, nv: c_int };
+const VerifyWideKey = struct { m: c_int, n: c_int, k: c_int, nv: c_int, gs: c_int };
 var verify_wide_configs = QsaCfgCache(VerifyWideKey, 1){};
 
 pub fn verifyWideProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, nv: c_int) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s) or !verifySharedHardware() or (nv != 4 and nv != 6 and nv != 8 and nv != 12)) return null;
+    return wideProjection(s, x, w, sc, bi, nv, 64, false);
+}
+
+pub fn soloWideProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, group_size: u32) !?mlx.mlx_array {
+    if (!mlx.streamIsGpu(s) or (group_size != 64 and group_size != 128)) return null;
+    return wideProjection(s, x, w, sc, bi, 0, @intCast(group_size), true);
+}
+
+pub fn wideParts(solo: bool, n: c_int, k: c_int) c_int {
+    return if (solo and (n <= 512 or k == 4096)) 4 else 1;
+}
+
+fn wideProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, tile: c_int, gs: c_int, comptime solo: bool) !?mlx.mlx_array {
     if (x.ctx == null or w.ctx == null or sc.ctx == null or bi.ctx == null) return null;
     if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .uint32 or mlx.mlx_array_dtype(sc) != .bfloat16 or mlx.mlx_array_dtype(bi) != .bfloat16) return null;
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
     const ss = mlx.getShape(sc);
-    if (xs.len != 3 or xs[0] != 1 or xs[1] < 6 or xs[1] > 12 or ws.len != 2 or ss.len != 2) return null;
+    if (xs.len != 3 or xs[0] != 1 or ws.len != 2 or ss.len != 2) return null;
     const m = xs[1];
     const k = xs[2];
     const n = ws[0];
-    if ((k != 512 and k != 640 and k != 2048 and k != 2560 and k != 4096 and k != 6144) or n < 8 or @mod(n, 8) != 0 or ws[1] != @divExact(k, 4) or ss[0] != n or ss[1] != @divExact(k, 64) or !std.mem.eql(c_int, ss, mlx.getShape(bi))) return null;
+    if ((k != 512 and k != 640 and k != 2048 and k != 2560 and k != 4096 and k != 6144) or n < 8 or @mod(n, 8) != 0 or ws[1] != @divExact(k, 4) or ss[0] != n or ss[1] != @divExact(k, gs) or !std.mem.eql(c_int, ss, mlx.getShape(bi))) return null;
+    const nv = if (solo) blk: {
+        if (m == 8 and k == 512 and n == 2048 and verifyQmmNaxAvailable()) {
+            return @import("verify_qmm_nax.zig").runVerifyQmmNax(s, x, w, sc, bi, 8, @intCast(gs), m, m, k, n, .bfloat16, xs);
+        }
+        if (m < 2 or (m > 5 and !(k == 512 and n == 2048 and m <= 7)) or n > 8192 or n < 32 or (k != 512 and k != 2048 and k != 4096)) return null;
+        break :blk if (n < 512) @as(c_int, 1) else if (n == 512) @as(c_int, 2) else m;
+    } else if (m >= 6 and m <= 12) tile else return null;
     const kernel = blk: {
         if (verify_wide_kernel) |value| break :blk value;
         const ins = [_][*:0]const u8{ "x", "w", "sc", "bi" };
@@ -203,16 +223,17 @@ pub fn verifyWideProjection(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_arra
         verify_wide_kernel = value;
         break :blk value;
     };
-    const key = VerifyWideKey{ .m = m, .n = n, .k = k, .nv = nv };
+    const parts = wideParts(solo, n, k);
+    const key = VerifyWideKey{ .m = m, .n = n, .k = k, .nv = nv, .gs = gs };
     const config = blk: {
         if (verify_wide_configs.get(key)) |hit| break :blk hit[0];
         const value = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(value);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(value, &.{ 1, m, n }, 3, .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(value, @intCast(@divTrunc(m + nv - 1, nv) * 32), @intCast(@divExact(n, 8) * 2), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(value, @intCast(@divTrunc(m + nv - 1, nv) * 32), @intCast(@divExact(n, 8) * 2 * parts), 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(value, 32, 2, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(value, "T", .bfloat16));
-        inline for (.{ "M", "N", "K", "NV" }, .{ m, n, k, nv }) |name, number| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(value, name, number));
+        inline for (.{ "M", "N", "K", "NV", "GS", "PARTS" }, .{ m, n, k, nv, gs, parts }) |name, number| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(value, name, number));
         verify_wide_configs.put(key, .{value});
         break :blk value;
     };

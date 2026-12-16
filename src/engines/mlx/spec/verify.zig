@@ -5,7 +5,6 @@ const mtp_lookup = @import("mtp_lookup.zig");
 const testing = std.testing;
 const Constraint = @import("../grammar/constraint.zig").Constraint;
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
-const scalarLike = @import("../sampling/params.zig").scalarLike;
 const tokenStops = @import("../../../sdk/request/stops.zig").tokenStops;
 
 
@@ -42,19 +41,11 @@ pub const CommittedArgmax = struct {
 /// path that could commit a flagged special or a padding row past the defined
 /// vocabulary — ids the serial sampler can never draw.
 pub fn verifyArgmax(logits: mlx.mlx_array, mask: ?mlx.mlx_array, s: mlx.mlx_stream) !CommittedArgmax {
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    if (mask) |m| {
-        const neg_inf = try scalarLike(-std.math.inf(f32), logits, s);
-        defer _ = mlx.mlx_array_free(neg_inf);
-        var masked = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(masked);
-        try mlx.check(mlx.mlx_where(&masked, m, neg_inf, logits, s));
-        try mlx.check(mlx.mlx_argmax_axis(&out, masked, 2, false, s));
-    } else {
-        try mlx.check(mlx.mlx_argmax_axis(&out, logits, 2, false, s));
-    }
-    return .{ .arr = out };
+    var g = @import("../../../mlx/ops.zig").Graph.init(std.heap.page_allocator, s);
+    defer g.deinit();
+    const x = if (mask) |m| try g.where(m, try g.scalarLike(logits, -std.math.inf(f32)), logits) else logits;
+    const fast = try @import("../../../sdk/spec/mtp/mtp.zig").greedyTop1(s, x);
+    return .{ .arr = fast orelse g.escape(try g.argmax(x, 2, false)) };
 }
 
 /// A speculative decode step (PLD / drafter / MTP) cannot honor a grammar
@@ -92,6 +83,42 @@ pub fn dsparkCopyLen(found: ?mtp_lookup.Match, remaining: u32, block: usize) usi
 
 // ── tests ──
 
+test "verifyArgmax: large vocabulary preserves first ties, suppressed winners and NaNs across blocks" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const v = 248320;
+    const scores = try testing.allocator.alloc(u16, 4 * v);
+    defer testing.allocator.free(scores);
+    @memset(scores, 0xff80);
+    scores[511] = 0x4000;
+    scores[512] = 0x4000;
+    scores[v - 1] = 0x4080;
+    scores[2 * v - 2] = 0xbf80;
+    scores[2 * v + 612] = 0x7fc0;
+    scores[3 * v - 3] = 0x7fc0;
+    const flags = try testing.allocator.alloc(bool, v);
+    defer testing.allocator.free(flags);
+    @memset(flags, false);
+    flags[v - 1] = true;
+    const logits = mlx.mlx_array_new_data(scores.ptr, &.{ 1, 4, v }, 3, .bfloat16);
+    defer _ = mlx.mlx_array_free(logits);
+    const mask = mlx.mlx_array_new_data(flags.ptr, &.{v}, 1, .bool_);
+    defer _ = mlx.mlx_array_free(mask);
+    for ([_]?mlx.mlx_array{ mask, null }) |m| {
+        var result = try verifyArgmax(logits, m, s);
+        defer result.deinit();
+        try mlx.check(mlx.mlx_array_eval(result.lazy()));
+        try testing.expectEqualSlices(c_int, &.{ 1, 4 }, mlx.getShape(result.lazy()));
+        try testing.expectEqualSlices(i32, &.{ if (m != null) 511 else v - 1, v - 2, 612, 0 }, try result.ids(4));
+    }
+    // The plain greedy sampler widens the masked row to f32.
+    const first = mlx.mlx_array_new_data(scores.ptr, &.{ 1, 1, v }, 3, .bfloat16);
+    defer _ = mlx.mlx_array_free(first);
+    const lazy = @import("../sampling/lazy.zig").sampleTokenLazy(first, .{ .temperature = 0, .suppress_mask = mask }, s);
+    defer _ = mlx.mlx_array_free(lazy);
+    try mlx.check(mlx.mlx_array_eval(lazy));
+    try testing.expectEqual(@as(i32, 511), mlx.mlx_array_data_int32(lazy).?[0]);
+}
 
 test "capAcceptedForTokenBudget keeps speculative commits inside max_tokens" {
     try std.testing.expectEqual(@as(u32, 15), capAcceptedForTokenBudget(15, 0, 400));

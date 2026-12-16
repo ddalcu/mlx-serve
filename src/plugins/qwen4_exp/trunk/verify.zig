@@ -25,19 +25,22 @@ pub const AttnVerifyInputs = struct {
     q: mlx.mlx_array = .{},
     k: mlx.mlx_array = .{},
     v: mlx.mlx_array = .{},
+    idx_qk: mlx.mlx_array = .{},
 
-    fn deinit(self: *AttnVerifyInputs) void {
-        inline for (.{ "q", "k", "v" }) |name| {
+    pub fn deinit(self: *AttnVerifyInputs) void {
+        inline for (.{ "q", "k", "v", "idx_qk" }) |name| {
             if (@field(self, name).ctx != null) _ = mlx.mlx_array_free(@field(self, name));
         }
     }
 
-    fn slice(self: *const AttnVerifyInputs, s: mlx.mlx_stream, start: c_int, width: c_int) !AttnVerifyInputs {
+    pub fn slice(self: *const AttnVerifyInputs, s: mlx.mlx_stream, start: c_int, width: c_int) !AttnVerifyInputs {
         var result: AttnVerifyInputs = .{};
         errdefer result.deinit();
-        inline for (.{ "q", "k", "v" }) |name| {
+        inline for (.{ "q", "k", "v", "idx_qk" }) |name| {
             const value = @field(self, name);
-            try mlx.check(mlx.mlx_slice(&@field(result, name), value, &.{ 0, start, 0 }, 3, &.{ 1, start + width, mlx.getShape(value)[2] }, 3, &.{ 1, 1, 1 }, 3, s));
+            if (value.ctx != null) {
+                try mlx.check(mlx.mlx_slice(&@field(result, name), value, &.{ 0, start, 0 }, 3, &.{ 1, start + width, mlx.getShape(value)[2] }, 3, &.{ 1, 1, 1 }, 3, s));
+            }
         }
         return result;
     }
@@ -181,13 +184,13 @@ pub const GdnVerifyInputs = struct {
     a: mlx.mlx_array = .{},
     b: mlx.mlx_array = .{},
 
-    fn deinit(self: *GdnVerifyInputs) void {
+    pub fn deinit(self: *GdnVerifyInputs) void {
         inline for (.{ "qkv", "z", "a", "b" }) |name| {
             if (@field(self, name).ctx != null) _ = mlx.mlx_array_free(@field(self, name));
         }
     }
 
-    fn slice(self: *const GdnVerifyInputs, s: mlx.mlx_stream, start: c_int, width: c_int) !GdnVerifyInputs {
+    pub fn slice(self: *const GdnVerifyInputs, s: mlx.mlx_stream, start: c_int, width: c_int) !GdnVerifyInputs {
         var result: GdnVerifyInputs = .{};
         errdefer result.deinit();
         inline for (.{ "qkv", "z", "a", "b" }) |name| {

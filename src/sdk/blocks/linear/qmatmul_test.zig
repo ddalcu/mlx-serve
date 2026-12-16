@@ -513,8 +513,10 @@ test "spec-verify width sweep µbench (diag verify-width-ubench)" {
     }
 }
 
-test "simd_qmm decode rows: from 8 where the verify lanes stop at 7, off beside a tile" {
-    try testing.expectEqual(@as(c_int, 8), simdQmmDecodeMinRows(.off));
-    try testing.expectEqual(@as(c_int, 0), simdQmmDecodeMinRows(.nax));
-    try testing.expectEqual(@as(c_int, 0), simdQmmDecodeMinRows(.shader));
+test "simd_qmm decode rows: from 8 where the verify lanes stop at 7, off beside a tile or on G13" {
+    try testing.expectEqual(@as(c_int, 8), simdQmmDecodeMinRows(.off, 15));
+    try testing.expectEqual(@as(c_int, 8), simdQmmDecodeMinRows(.off, 14));
+    try testing.expectEqual(@as(c_int, 0), simdQmmDecodeMinRows(.off, 13));
+    try testing.expectEqual(@as(c_int, 0), simdQmmDecodeMinRows(.nax, 17));
+    try testing.expectEqual(@as(c_int, 0), simdQmmDecodeMinRows(.shader, 16));
 }

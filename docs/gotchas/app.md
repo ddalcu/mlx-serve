@@ -283,13 +283,6 @@ leaked a scheduled task until the pool starved. Fix: both losing paths call `cli
 running" comment is a smell; `sample <pid>` catches a thread still inside a one-shot call hours later. Guard:
 `MCPConnectLeakTests`.
 
-### MLX Core crashed on every equation: a SwiftPM resource bundle no signed .app can hold (#233)
-Defect: any chat with math killed the app (`fatalError` in `Bundle.module`). Cause: SwiftPM's accessor looks at the
-.app root and a CI build path; only `Contents/` may live in a bundle root (codesign rejects anything else); Xcode
-emits a different accessor. Fix: `scripts/patch-swatex-font-lookup.sh` rewrites the dependency's call site before
-`swift build` (idempotent, refuses when upstream changes); `LaTeXFonts.isAvailable` renders source when fonts are
-missing. A packaging guard asserts the path the code reads, not that a copy happens.
-
 ### A dropped frame is a failed mux (#170)
 Defect: long H3 renders intermittently produced a ~28 KB mp4 of black frames reported as success. Cause: a nil pixel
 buffer was skipped with `continue` and `adaptor.append`'s Bool discarded. Fix: either is a failed mux, surfaced as an

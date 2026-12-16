@@ -1,5 +1,9 @@
 import Foundation
 
+enum PleGather: String, Codable, CaseIterable {
+    case auto, gpu, host
+}
+
 /// The voice backend for hands-free mode.
 enum VoiceEngine: String, Codable, CaseIterable, Sendable {
     /// macOS `AVSpeechSynthesizer`. No download, no GPU, but robotic.
@@ -161,10 +165,9 @@ struct ServerOptions: Codable, Equatable {
     var aneSlots: Int = 1
 
     // Performance (server-launch flags)
-    /// Continuous batching: max in-flight chat requests batched through one
-    /// forward pass. 1 = serial (default). Hybrid SSM / MoE models clamp to 1
-    /// regardless. Pure-attention dense models pick up ~1.6× at 4-way.
+    /// Sizes the queue and limits admission during prefill. Decode batches independently.
     var maxConcurrent: Int = 1
+    static let concurrentRequestRange = 1...64
     /// KV-cache quantization scheme. `off` = dense bf16. `int4` / `int8` apply
     /// affine quant.
     var kvQuant: KVQuant = .off
@@ -174,14 +177,12 @@ struct ServerOptions: Codable, Equatable {
     /// Hot prefix cache entry count. Used only while RAM retention is enabled. The launcher
     /// RAM-clamps the emitted value via `ramCappedPrefixCacheEntries`.
     var prefixCacheEntries: Int = 8
+    static let prefixEntryRange = 1...64
     /// Hot prefix cache memory budget. `2GB`, `512MB`, etc. `0` or `off`
     /// disables the byte cap (count cap still applies). Empty = server default
     /// (2GB, or one session at the working context on qwen4_exp when larger).
     var prefixCacheMem: String = ""
-    /// `--no-ple-gpu`: Qwen3.8-Flash-Next reads its ~30 GB n-gram table's rows from the mmapped
-    /// file. OFF matches the server default (auto: the GPU gather only when the Mac has room
-    /// for the table plus a 256k-token context).
-    var pleGpuHostRead: Bool = false
+    var pleGather: PleGather = .auto
     /// SSD tier for the prefix cache. OFF by default because it can persist
     /// gigabytes of KV under ~/.mlx-serve/kv-cache. When on, seen prefixes
     /// survive restarts + RAM evictions (turns a cold 30-50 s long-context
@@ -582,7 +583,7 @@ struct ServerOptions: Codable, Equatable {
         hotPrefixCacheEnabled == other.hotPrefixCacheEnabled &&
         prefixCacheEntries == other.prefixCacheEntries &&
         prefixCacheMem == other.prefixCacheMem &&
-        pleGpuHostRead == other.pleGpuHostRead &&
+        pleGather == other.pleGather &&
         enablePrefixCacheDisk == other.enablePrefixCacheDisk &&
         prefixCacheDisk == other.prefixCacheDisk &&
         maxResidentMemGB == other.maxResidentMemGB &&
@@ -780,7 +781,11 @@ struct ServerOptions: Codable, Equatable {
         if !trimmedPrefixMem.isEmpty {
             args += ["--prefix-cache-mem", trimmedPrefixMem]
         }
-        if pleGpuHostRead { args += ["--no-ple-gpu"] }
+        switch pleGather {
+        case .auto: break
+        case .host: args.append("--no-ple-gpu")
+        case .gpu: args.append("--ple-gpu")
+        }
         // ALWAYS emit — the SSD tier can persist gigabytes of KV, so the app is
         // authoritative: `off` when the toggle is off (regardless of any server
         // default), the chosen size when on. Mirrors the prefix-cache-entries
@@ -921,6 +926,9 @@ extension ServerOptions {
     private enum LegacyDecodeAttnQuantKey: String, CodingKey {
         case decodeAttnQuant
     }
+    private enum LegacyPleKey: String, CodingKey {
+        case pleGpuHostRead
+    }
     private enum LegacyOsMemoryReserveKey: String, CodingKey {
         case osMemoryReserve
     }
@@ -985,7 +993,11 @@ extension ServerOptions {
         }
         if let v = storedPrefixEntries { prefixCacheEntries = max(v, 1) }
         if let v = try c.decodeIfPresent(String.self, forKey: .prefixCacheMem) { prefixCacheMem = v }
-        if let v = try c.decodeIfPresent(Bool.self, forKey: .pleGpuHostRead) { pleGpuHostRead = v }
+        if let value = try c.decodeIfPresent(String.self, forKey: .pleGather) {
+            pleGather = PleGather(rawValue: value) ?? .auto
+        } else if try decoder.container(keyedBy: LegacyPleKey.self).decodeIfPresent(Bool.self, forKey: .pleGpuHostRead) == true {
+            pleGather = .host
+        }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .enablePrefixCacheDisk) { enablePrefixCacheDisk = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .prefixCacheDisk) { prefixCacheDisk = v }
         if !c.contains(.hotPrefixCacheEnabled) && storedPrefixEntries == 0 { enablePrefixCacheDisk = false }
@@ -1246,7 +1258,7 @@ extension ServerOptions {
             needsRestart: true),
         "maxConcurrent": .init(
             title: "Concurrent requests",
-            explainer: "How many requests the server works on at once.",
+            explainer: "Larger values let more requests queue and more short prompts start during a long prompt. Even at 1, replies can be generated together.",
             needsRestart: true),
         "decodeAttnQuant": .init(
             title: "Fast decode for bf16-attention models (recommended)",
@@ -1262,17 +1274,17 @@ extension ServerOptions {
             needsRestart: true),
         "prefixCacheEntries": .init(
             title: "Prefix cache entries",
-            explainer: "How many conversations to keep in memory.",
+            explainer: "Maximum number of saved prefixes. The memory cap can limit how many fit.",
             needsRestart: true),
         "prefixCacheMem": .init(
             title: "Prefix cache memory cap",
             explainer: "The most memory the conversation cache may use; leave blank to choose automatically.",
             needsRestart: true),
-        "pleGpuHostRead": .init(
-            title: "Read n-gram table from disk (Qwen3.8-Flash-Next)",
-            explainer: "Saves about 30 GB while Qwen3.8 Flash Next is loaded. Off means automatic: the server keeps the table on the GPU only when your Mac has room for it and a full-length conversation.",
+        "pleGather": .init(
+            title: "N-gram table (PLE)",
+            explainer: "For Qwen3.8-Flash-Next and Qwen4 models with an n-gram table. Auto uses the GPU when there’s room for the table and a long context. GPU prioritizes the table when it fits. Host reads rows on demand.",
             needsRestart: true,
-            cost: "Memory: about 30 GB more while Qwen3.8-Flash-Next is loaded."),
+            cost: "GPU keeps the entire table in memory. Its size depends on the model."),
         "enablePrefixCacheDisk": .init(
             title: "SSD prefix cache",
             explainer: "Save conversations to disk so they pick up quickly after a restart.",

@@ -503,6 +503,13 @@ pub const ModelConfig = struct {
     /// The bytes this model's load bills as resident (`committedTextBytes`): what the static sizers price beside the
     /// ceiling, never a live reading. Stamped at load.
     resident_bill: u64 = 0,
+    /// The bytes this model's own weight load added to MLX's active memory — the delta the load measures from
+    /// `live_before` to post-transformer, never a process-wide read, so a second resident model cannot leak in.
+    /// Stamped once at load so the prefill pin is a reload-stable live fact instead of the static bill's worst case
+    /// (the #1651 regression). 0 = no reading yet (a test, a headless path, or the pre-weights pin); the sizers then
+    /// fall back to `resident_bill`. The window can bill init-live allocations that are not the pack's weights, so
+    /// the sizers clamp it at `resident_bill` — a measured resident only ever widens the pin, never narrows it.
+    measured_resident: u64 = 0,
     /// A hash of the model's whole `model-settings.json` entry (`applyModelSettings`): part of its load key.
     settings_key: u64 = 0,
 
@@ -519,6 +526,7 @@ pub const ModelConfig = struct {
     mtp_greedy_tail_override: ?bool = null,
     /// null = off (the route changes numerics).
     int8_prefill_override: ?bool = null,
+    qwen4_w8a8_override: ?model_settings.Qwen4Mode = null,
     /// The load declined its plugin's accelerators, which did not fit (`"accel":false` in the load settings).
     accel_declined: bool = false,
     /// LOSSY MXFP8 copy of a dense head; null = `--lm-head-mxfp8`, else the integrated-CUDA default.
@@ -1304,6 +1312,16 @@ pub const ModelConfig = struct {
     /// The model's caps: its plugin's when served, else what the legacy parse declares.
     pub fn caps(self: *const ModelConfig) abi.Caps {
         return if (self.plugin) |b| b.parsed.caps else self.legacy.caps;
+    }
+
+    /// The resident a sizer bills: the measured delta where it is lower, the static bill elsewhere — and the
+    /// static bill when no measurement exists. Both sizers (chunk pin, context limit) must bill the SAME
+    /// resident, or a widened chunk's reserve pairs with the static figure and the re-decided context
+    /// shrinks (#1694).
+    pub fn sizedResident(self: *const ModelConfig) u64 {
+        if (self.measured_resident == 0) return self.resident_bill;
+        if (self.resident_bill == 0) return self.measured_resident;
+        return @min(self.measured_resident, self.resident_bill);
     }
 
     /// True when the full-attention layers are Multi-head Latent Attention

@@ -30,6 +30,7 @@ const computeMaxSafeContext = @import("admission.zig").computeMaxSafeContext;
 const sendResponse = @import("../http/respond.zig").sendResponse;
 const jsonEscape = @import("format.zig").jsonEscape;
 const lora_stack = @import("../../sdk/weights/lora.zig");
+const glp_stack = @import("../../sdk/weights/glp.zig");
 
 /// Pure body-builder for `GET /props`. Split out from `handleProps` so it
 /// can be unit-tested without standing up a real `LoadedModel`. Caller owns
@@ -280,6 +281,16 @@ pub fn loraPropsJson(allocator: std.mem.Allocator, adapters: []const lora_stack.
     return out.toOwnedSlice(allocator);
 }
 
+/// The loaded model's GLP control vector (its launch flag or saved setting): the file's name, the layers it steers and
+/// the alpha, never a path. Empty when nothing armed it.
+pub fn glpPropsJson(allocator: std.mem.Allocator, armed: ?glp_stack.Armed) ![]u8 {
+    const a = armed orelse return allocator.dupe(u8, "");
+    const v = a.vector;
+    const name = try jsonEscape(allocator, v.name);
+    defer allocator.free(name);
+    return std.fmt.allocPrint(allocator, ",\"glp\":{{\"name\":{s},\"layers\":{d},\"first_layer\":{d},\"last_layer\":{d},\"alpha\":{d:.4}}}", .{ name, v.layers.len, v.layers[0], v.layers[v.layers.len - 1], a.alpha });
+}
+
 pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel) !void {
     const config = lm.config.?;
     const ctx_len = getEffectiveContextLength(config);
@@ -323,10 +334,14 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     defer allocator.free(cluster_json);
     const plugins_json = try plugin_loader.processStatusJson(allocator, auth.peerIsLoopback(stream));
     defer allocator.free(plugins_json);
+    const glp_armed = glp_stack.launchFor(lm.path);
+    defer if (glp_armed) |armed| glp_stack.releaseVector(armed.vector);
+    const glp_json = try glpPropsJson(allocator, glp_armed);
+    defer allocator.free(glp_json);
     const ct_enabled = http_server.g_cache_transfer.enabled();
     const cache_transfer_json = try cacheTransferPropsJson(allocator, ct_enabled, ct_enabled and cache_rdma.isAvailable());
     defer allocator.free(cache_transfer_json);
-    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s},\"server_version\":\"{s}\",\"plugins\":{s},\"registry_generation\":{d}", .{ engine_json, batching_json, settings_json, cluster_json, cache_transfer_json, build_options.version, plugins_json, registryGeneration() });
+    const extra_json = try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}{s}{s},\"server_version\":\"{s}\",\"plugins\":{s},\"registry_generation\":{d}", .{ engine_json, batching_json, settings_json, cluster_json, cache_transfer_json, glp_json, build_options.version, plugins_json, registryGeneration() });
     defer allocator.free(extra_json);
 
     const kv_cache_mem: u64 = if (http_server.launch().global_scheduler) |sch|
@@ -496,6 +511,30 @@ test "loraPropsJson: the /props lora object names identity, never a path" {
     try testing.expect(std.mem.indexOf(u8, body, "/Users") == null);
     // No adapters: no object, and the body stays valid JSON.
     const empty = try loraPropsJson(testing.allocator, &.{});
+    defer testing.allocator.free(empty);
+    try testing.expectEqual(@as(usize, 0), empty.len);
+}
+
+test "glpPropsJson: the /props glp object names the vector, never its path" {
+    const layers = [_]u32{ 1, 2 };
+    const directions = [_]f32{ 1, 0, 0, 1 };
+    const v: glp_stack.Vector = .{ .width = 2, .layers = &layers, .directions = &directions, .alpha_default = 1, .name = "qwen4 \"refusal\"" };
+    const frag = try glpPropsJson(testing.allocator, .{ .vector = &v, .alpha = 4 });
+    defer testing.allocator.free(frag);
+    var config = model_mod.ModelConfig{};
+    config.model_type = "qwen4_exp";
+    const body = try renderPropsBody(testing.allocator, &config, "4096", 1, 2, 3, 4, 5, 0, 0, frag);
+    defer testing.allocator.free(body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    defer parsed.deinit();
+    const glp = parsed.value.object.get("glp") orelse return error.MissingGlp;
+    try testing.expectEqualStrings("qwen4 \"refusal\"", glp.object.get("name").?.string);
+    try testing.expectEqual(@as(i64, 2), glp.object.get("layers").?.integer);
+    try testing.expectEqual(@as(i64, 1), glp.object.get("first_layer").?.integer);
+    try testing.expectEqual(@as(i64, 2), glp.object.get("last_layer").?.integer);
+    try testing.expectEqual(@as(f64, 4), glp.object.get("alpha").?.float);
+    // Nothing armed: no object.
+    const empty = try glpPropsJson(testing.allocator, null);
     defer testing.allocator.free(empty);
     try testing.expectEqual(@as(usize, 0), empty.len);
 }

@@ -185,6 +185,10 @@ pub fn decode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: B
 /// reuses `moe_affine4_gateup.metal`'s 8-byte coalesced dot16 loads while pairing with `down_reduce`'s parallel
 /// multi-simdgroup reduction for verify and batched-decode widths. Null outside the kernel's set.
 pub fn gateupRows(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, views: ?Views, inds: mlx.mlx_array, sigtab: mlx.mlx_array, group_size: u32) !?mlx.mlx_array {
+    return gateupRowsForDecode(s, x, gate, up, views, inds, sigtab, group_size, false);
+}
+
+pub fn gateupRowsForDecode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, views: ?Views, inds: mlx.mlx_array, sigtab: mlx.mlx_array, group_size: u32, solo_verify: bool) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s)) return null;
     if (group_size < 16 or group_size % 16 != 0) return null;
     const dt = mlx.mlx_array_dtype(x);
@@ -203,7 +207,7 @@ pub fn gateupRows(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, vie
     const gs: c_int = @intCast(group_size);
     if (rows <= 0 or rows > GATEUP_ROWS_MAX or hidden <= 0 or inter <= 0 or @rem(gsh[2] * 32, hidden) != 0) return null;
     const bits: c_int = @divExact(gsh[2] * 32, hidden);
-    const row_tile: c_int = if (rows >= 3 and @rem(inter, 2 * SGS) == 0) 2 else ROWS;
+    const row_tile = gateUpTile(rows, inter, bits, solo_verify);
     if (!servesBits(bits) or @rem(hidden, gs) != 0 or @rem(inter, row_tile * SGS) != 0 or @rem(hidden, 16) != 0) return null;
     const ish = mlx.getShape(inds);
     if (ish.len != 2 or ish[0] != rows or ish[1] <= 0) return null;
@@ -217,7 +221,19 @@ pub fn gateupRows(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, vie
     return try apply(gateup_kernel.?, &.{ x, gbind.w, gbind.s, gbind.b, ubind.w, ubind.s, ubind.b, inds, sigtab, gbind.w, gbind.s, gbind.b, ubind.w, ubind.s, ubind.b }, &.{ rows, topk, inter }, dt, .{ 32, @divExact(inter, row_tile), rows * topk }, row_tile, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SE", 0 }, .{ "BITS", bits } }, s);
 }
 
+fn gateUpTile(rows: c_int, inter: c_int, bits: c_int, solo_dual_nax: bool) c_int {
+    if (solo_dual_nax and bits == 8) return ROWS;
+    return if (rows >= 3 and @rem(inter, 2 * SGS) == 0) 2 else ROWS;
+}
+
 const testing = std.testing;
+
+test "gateUpTile: only solo 8-bit verify narrows on dual NAX" {
+    try testing.expectEqual(1, gateUpTile(5, 512, 8, true));
+    try testing.expectEqual(2, gateUpTile(5, 512, 8, false));
+    try testing.expectEqual(2, gateUpTile(5, 512, 4, true));
+    try testing.expectEqual(1, gateUpTile(3, 514, 4, true));
+}
 
 fn randBf16(rnd: std.Random, shape: []const c_int, scale: f32, s: mlx.mlx_stream) !mlx.mlx_array {
     var n: usize = 1;

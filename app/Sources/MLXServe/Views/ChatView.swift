@@ -2,7 +2,6 @@ import SwiftUI
 import PDFKit
 import UniformTypeIdentifiers
 import AppKit
-import SwaTexRender
 
 /// A tool-call awaiting user approval. The agent loop suspends on
 /// `continuation` while the SwiftUI sheet shows the request; the sheet's
@@ -6646,8 +6645,6 @@ struct MarkdownText: View {
 }
 
 /// A complete display equation is its own horizontally scrollable surface.
-/// SwaTex's MathView performs all parsing/layout/drawing; malformed model
-/// output falls back to the exact delimiters and TeX the model streamed.
 fileprivate struct DisplayLaTeXView: View {
     let latex: String
     let raw: String
@@ -6656,11 +6653,10 @@ fileprivate struct DisplayLaTeXView: View {
     private var fontSize: CGFloat { ChatMetrics.transcriptFontSize + 4 }
 
     var body: some View {
-        if DisplayLaTeXRenderer.canRender(latex, theme: theme, fontSize: fontSize) {
+        if let math = LaTeXRenderer.render(latex, theme: theme, fontSize: fontSize, display: true) {
             ScrollView(.horizontal) {
-                MathView(latex)
-                    .font(size: fontSize)
-                    .mathColor(SwiftUI.Color.primary)
+                Image(nsImage: math.image)
+                    .accessibilityLabel(Text(verbatim: latex))
                     .padding(.vertical, 2)
             }
             .frame(maxWidth: .infinity, alignment: .leading)

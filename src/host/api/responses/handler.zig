@@ -82,7 +82,6 @@ const countRejected = @import("../../http/errors.zig").countRejected;
 const contextOverflowMessage = @import("../../http/errors.zig").contextOverflowMessage;
 const sendErrorResponse = @import("../../http/errors.zig").sendErrorResponse;
 const utf8TrailingIncomplete = @import("../format.zig").utf8TrailingIncomplete;
-const thinkHoldBackLen = @import("../format.zig").thinkHoldBackLen;
 const cachedFormatChat = @import("../format.zig").cachedFormatChat;
 const jsonEscape = @import("../format.zig").jsonEscape;
 const formatTimingsObject = @import("../format.zig").formatTimingsObject;
@@ -1003,8 +1002,8 @@ fn handleResponsesInner(
         var think_buf = std.ArrayList(u8).empty;
         defer think_buf.deinit(allocator);
         var skipped_think_open = false;
-        // Inkling thinking message seen — its close is <|end_message|>.
-        var inkling_think = false;
+        var saw_think_open = false;
+        var think_close_tag: []const u8 = "</think>";
         var live_output_index: u32 = 0;
         var tool_thought_open = active_has_tools;
         var tool_think_scan: chat_mod.ThinkScan = .{ .dialect = dialect };
@@ -1078,16 +1077,14 @@ fn handleResponsesInner(
                     if (!streamed_reasoning_started) {
                         streamed_reasoning_id = try responses_mod.makeId(stream.io, allocator, "rs");
                         streamed_reasoning_index = live_output_index;
+                        live_output_index += 1;
                         try emitResponsesReasoningStart(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?);
                         streamed_reasoning_started = true;
                     }
                     try emitResponsesReasoningDelta(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?, em.reasoning);
                     tool_reasoning_streamed = atomic_stream.reasoning_streamed;
                 }
-                if (em.thought_closed) {
-                    stream_atomic_closed = true;
-                    if (streamed_reasoning_started) live_output_index += 1;
-                }
+                if (em.thought_closed) stream_atomic_closed = true;
                 if (!em.non_content) {
                     var content_tok = em.content;
                     if (stop_sequences.items.len > 0) {
@@ -1102,6 +1099,7 @@ fn handleResponsesInner(
                             if (!streamed_message_started) {
                                 streamed_message_id = try responses_mod.makeId(stream.io, allocator, "msg");
                                 streamed_message_index = live_output_index;
+                                live_output_index += 1;
                                 try emitResponsesMessageStart(allocator, stream, seq_num, streamed_message_index, streamed_message_id.?);
                                 streamed_message_started = true;
                             }
@@ -1145,15 +1143,15 @@ fn handleResponsesInner(
                     tool_thought_open = gate == .hold_thinking;
                     if (gate != .flush_text) if (tool_reasoning_scan.reasoning(raw_buf.items, opens_think)) |rc| {
                         const ready = if (tool_thought_open) chat_mod.streamableReasoning(rc) else rc;
-                        if (chat_mod.unstreamedReasoning(ready, tool_reasoning_streamed)) |fresh| {
+                        while (chat_mod.nextUnstreamedCleanReasoningFor(ready, &tool_reasoning_streamed, dialect)) |fresh| {
                             if (!streamed_reasoning_started) {
                                 streamed_reasoning_id = try responses_mod.makeId(stream.io, allocator, "rs");
                                 streamed_reasoning_index = live_output_index;
+                                live_output_index += 1;
                                 try emitResponsesReasoningStart(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?);
                                 streamed_reasoning_started = true;
                             }
                             try emitResponsesReasoningDelta(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?, fresh);
-                            tool_reasoning_streamed = ready.len;
                         }
                     };
                 }
@@ -1169,119 +1167,118 @@ fn handleResponsesInner(
             if (in_think_block) {
                 try think_buf.appendSlice(allocator, token_text);
 
-                // Skip a literal think opener if the template did not pre-inject one.
-                if (!skipped_think_open and (think_buf.items.len >= 7 or chat_mod.cannotOpenThink(think_buf.items))) {
-                    if (chat_mod.thinkOpenTagLenAt(think_buf.items)) |olen| {
-                        var skip: usize = olen;
-                        while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
-                        consumePrefix(&think_buf, skip);
-                        skipped_think_open = true;
-                    } else if (std.mem.startsWith(u8, think_buf.items, "<|content_thinking|>")) {
-                        // Inkling thinking message — closes at <|end_message|>.
-                        var skip: usize = "<|content_thinking|>".len;
-                        while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
-                        consumePrefix(&think_buf, skip);
-                        skipped_think_open = true;
-                        inkling_think = true;
-                    } else if (think_buf.items.len >= 17 and std.mem.startsWith(u8, think_buf.items, "<|channel>thought")) {
-                        var skip: usize = 17;
-                        while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
-                        consumePrefix(&think_buf, skip);
-                        skipped_think_open = true;
-                    } else if (think_buf.items.len < 17 and std.mem.startsWith(u8, "<|channel>thought", think_buf.items)) {
-                        // partial prefix of channel-thought tag; wait for more
+                while (in_think_block) {
+                    if (!skipped_think_open) {
+                        if (chat_mod.stripLeadingThinkOpenerStepFor(&think_buf, &think_close_tag, &saw_think_open, dialect) == .stripped) {
+                            skipped_think_open = true;
+                        }
+                    }
+
+                    if (chat_mod.findPlainThinkCloseFor(think_buf.items, think_close_tag, dialect)) |m| {
+                        const before = think_buf.items[0..m.pos];
+                        if (before.len > 0) {
+                            var cur: usize = 0;
+                            while (chat_mod.nextCleanReasoningChunkFor(before, &cur, dialect)) |chunk| {
+                                if (!streamed_reasoning_started) {
+                                    streamed_reasoning_id = try responses_mod.makeId(stream.io, allocator, "rs");
+                                    streamed_reasoning_index = live_output_index;
+                                    live_output_index += 1;
+                                    try emitResponsesReasoningStart(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?);
+                                    streamed_reasoning_started = true;
+                                }
+                                try emitResponsesReasoningDelta(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?, chunk);
+                            }
+                        }
+
+                        const after = m.pos + m.len;
+                        const trimmed_after = std.mem.trimStart(u8, think_buf.items[after..], "\n ");
+                        switch (chat_mod.classifyCloseChannelAfterFor(trimmed_after, dialect)) {
+                            .reopen_thought => |tail| {
+                                const off = @intFromPtr(tail.ptr) - @intFromPtr(think_buf.items.ptr);
+                                chat_mod.consumePrefix(&think_buf, off);
+                                skipped_think_open = false;
+                                saw_think_open = true;
+                                think_close_tag = "<channel|>";
+                                continue;
+                            },
+                            .arm_channel => {
+                                think_buf.clearRetainingCapacity();
+                                in_think_block = false;
+                                skipped_think_open = false;
+                                channel_armed = true;
+                                think_close_tag = if (m.is_channel) "<channel|>" else "</think>";
+                                break;
+                            },
+                            .content => |c| {
+                                var content_after = chat_mod.stripPostCloseMarkersFor(c, dialect);
+                                if (std.mem.indexOf(u8, content_after, "<|eot|>")) |et| content_after = content_after[0..et];
+                                if (std.mem.indexOf(u8, content_after, chat_mod.CTRL_TURN_END)) |ce| content_after = content_after[0..ce];
+                                content_after = std.mem.trimStart(u8, content_after, "\n ");
+                                if (content_after.len > 0) {
+                                    if (!streamed_message_started) {
+                                        streamed_message_id = try responses_mod.makeId(stream.io, allocator, "msg");
+                                        streamed_message_index = live_output_index;
+                                        live_output_index += 1;
+                                        try emitResponsesMessageStart(allocator, stream, seq_num, streamed_message_index, streamed_message_id.?);
+                                        streamed_message_started = true;
+                                    }
+                                    try emitResponsesMessageDelta(allocator, stream, seq_num, streamed_message_index, streamed_message_id.?, content_after);
+                                }
+                                think_buf.clearRetainingCapacity();
+                                in_think_block = false;
+                                skipped_think_open = false;
+                                plain_think_closed = true;
+                                think_close_tag = if (m.is_channel) "<channel|>" else "</think>";
+                                break;
+                            },
+                        }
+                    } else if (skipped_think_open) {
+                        const safe_len = chat_mod.thinkFlushSafeLenFor(think_buf.items, dialect);
+                        if (safe_len > 0) {
+                            var cur: usize = 0;
+                            while (chat_mod.nextCleanReasoningChunkFor(think_buf.items[0..safe_len], &cur, dialect)) |chunk| {
+                                if (!streamed_reasoning_started) {
+                                    streamed_reasoning_id = try responses_mod.makeId(stream.io, allocator, "rs");
+                                    streamed_reasoning_index = live_output_index;
+                                    live_output_index += 1;
+                                    try emitResponsesReasoningStart(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?);
+                                    streamed_reasoning_started = true;
+                                }
+                                try emitResponsesReasoningDelta(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?, chunk);
+                            }
+                            chat_mod.consumePrefix(&think_buf, safe_len);
+                        }
+                        break;
                     } else {
-                        skipped_think_open = true;
-                    }
-                }
-
-                // Detect close tag (</think>, <ctrl2>, <channel|>, or Inkling's
-                // <|end_message|>; a leading <|content_text|> is a DIRECT
-                // Inkling answer — close immediately with empty reasoning).
-                const tp = if (dialect == .any or dialect == .bare_think) chat_mod.indexOfThinkCloseTag(think_buf.items, 0) else null;
-                const cp = if (dialect == .any or dialect == .gemma) std.mem.indexOf(u8, think_buf.items, "<channel|>") else null;
-                const close_match: ?struct { pos: usize, len: usize } = blk: {
-                    if ((dialect == .any or dialect == .inkling) and std.mem.startsWith(u8, think_buf.items, "<|content_text|>")) break :blk .{ .pos = 0, .len = "<|content_text|>".len };
-                    if (inkling_think) {
-                        if (std.mem.indexOf(u8, think_buf.items, "<|end_message|>")) |p| break :blk .{ .pos = p, .len = "<|end_message|>".len };
-                    }
-                    if (tp == null and cp == null) break :blk null;
-                    if (tp == null) break :blk .{ .pos = cp.?, .len = "<channel|>".len };
-                    if (cp == null) break :blk .{ .pos = tp.?.pos, .len = tp.?.len };
-                    if (tp.?.pos <= cp.?) break :blk .{ .pos = tp.?.pos, .len = tp.?.len };
-                    break :blk .{ .pos = cp.?, .len = "<channel|>".len };
-                };
-
-                if (close_match) |m| {
-                    const before = think_buf.items[0..m.pos];
-                    if (before.len > 0) {
-                        if (!streamed_reasoning_started) {
-                            streamed_reasoning_id = try responses_mod.makeId(stream.io, allocator, "rs");
-                            streamed_reasoning_index = live_output_index;
-                            try emitResponsesReasoningStart(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?);
-                            streamed_reasoning_started = true;
-                        }
-                        try emitResponsesReasoningDelta(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?, before);
-                    }
-                    if (streamed_reasoning_started) live_output_index += 1;
-
-                    const after = m.pos + m.len;
-                    var content_after = std.mem.trimStart(u8, think_buf.items[after..], "\n ");
-                    if (std.mem.startsWith(u8, content_after, "<|channel>\n")) {
-                        content_after = content_after[11..];
-                    } else if (std.mem.startsWith(u8, content_after, "<|channel>")) {
-                        content_after = content_after[10..];
-                    }
-                    if (std.mem.startsWith(u8, content_after, "<|message_model|>")) content_after = content_after["<|message_model|>".len..];
-                    if (std.mem.startsWith(u8, content_after, "<|content_text|>")) content_after = content_after["<|content_text|>".len..];
-                    if (std.mem.indexOf(u8, content_after, "<|end_message|>")) |em| content_after = content_after[0..em];
-                    if (std.mem.indexOf(u8, content_after, chat_mod.CTRL_TURN_END)) |ce| content_after = content_after[0..ce];
-                    content_after = std.mem.trimStart(u8, content_after, "\n ");
-                    if (content_after.len > 0) {
-                        if (!streamed_message_started) {
-                            streamed_message_id = try responses_mod.makeId(stream.io, allocator, "msg");
-                            streamed_message_index = live_output_index;
-                            try emitResponsesMessageStart(allocator, stream, seq_num, streamed_message_index, streamed_message_id.?);
-                            streamed_message_started = true;
-                        }
-                        try emitResponsesMessageDelta(allocator, stream, seq_num, streamed_message_index, streamed_message_id.?, content_after);
-                    }
-                    think_buf.clearRetainingCapacity();
-                    in_think_block = false;
-                    plain_think_closed = true;
-                } else if (skipped_think_open) {
-                    const safe_len = thinkHoldBackLen(think_buf.items);
-                    if (safe_len > 0) {
-                        if (!streamed_reasoning_started) {
-                            streamed_reasoning_id = try responses_mod.makeId(stream.io, allocator, "rs");
-                            streamed_reasoning_index = live_output_index;
-                            try emitResponsesReasoningStart(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?);
-                            streamed_reasoning_started = true;
-                        }
-                        try emitResponsesReasoningDelta(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?, think_buf.items[0..safe_len]);
-                        consumePrefix(&think_buf, safe_len);
+                        break;
                     }
                 }
             } else {
-                // Skip Gemma 4 channel tags that may leak after the thinking block.
-                // A think block the MODEL opens: seeded like a template-injected one.
-                // Checked before the marker skip, which would swallow a bare `<think>`.
+                // Skip Gemma 4 channel tags and re-latch `<|channel>thought` even mid-turn.
                 const first_plain = !seen_plain_token;
                 seen_plain_token = true;
-                if (!streamed_message_started and !(dialect == .bare_think and plain_think_closed) and (first_plain or split_thinking)) if (chat_mod.modelThinkOpenerFor(channel_armed, token_text, dialect)) |opener| {
+                const can_open_think = if (dialect == .bare_think)
+                    (!streamed_message_started and !plain_think_closed and (first_plain or split_thinking))
+                else
+                    (dialect == .gemma or dialect == .any or !streamed_message_started);
+                if (can_open_think) if (chat_mod.modelThinkOpenerFor(channel_armed, token_text, dialect)) |opener| {
                     channel_armed = false;
                     in_think_block = true;
+                    skipped_think_open = false;
+                    saw_think_open = true;
                     try think_buf.appendSlice(allocator, opener);
                     continue;
                 };
-                if (split_thinking and !(dialect == .bare_think and plain_think_closed) and chat_mod.isChannelMarkerTokenFor(token_text, dialect)) {
-                    channel_armed = !streamed_message_started and (dialect == .any or dialect == .gemma) and std.mem.eql(u8, token_text, "<|channel>");
+                const can_skip_marker = if (dialect == .bare_think) (split_thinking and !plain_think_closed) else true;
+                if (can_skip_marker and chat_mod.isChannelMarkerTokenFor(token_text, dialect)) {
+                    channel_armed = (dialect == .any or dialect == .gemma) and std.mem.eql(u8, token_text, "<|channel>");
                     continue;
                 }
                 channel_armed = false;
                 if (!streamed_message_started) {
                     streamed_message_id = try responses_mod.makeId(stream.io, allocator, "msg");
                     streamed_message_index = live_output_index;
+                    live_output_index += 1;
                     try emitResponsesMessageStart(allocator, stream, seq_num, streamed_message_index, streamed_message_id.?);
                     streamed_message_started = true;
                 }
@@ -1303,6 +1300,7 @@ fn handleResponsesInner(
                 if (!streamed_reasoning_started) {
                     streamed_reasoning_id = try responses_mod.makeId(stream.io, allocator, "rs");
                     streamed_reasoning_index = live_output_index;
+                    live_output_index += 1;
                     try emitResponsesReasoningStart(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?);
                     streamed_reasoning_started = true;
                 }
@@ -1315,6 +1313,7 @@ fn handleResponsesInner(
                     if (!streamed_message_started) {
                         streamed_message_id = try responses_mod.makeId(stream.io, allocator, "msg");
                         streamed_message_index = live_output_index;
+                        live_output_index += 1;
                         try emitResponsesMessageStart(allocator, stream, seq_num, streamed_message_index, streamed_message_id.?);
                         streamed_message_started = true;
                     }
@@ -1327,14 +1326,19 @@ fn handleResponsesInner(
         }
 
         // Flush any remaining think buffer (no close tag found) as reasoning.
-        if (!client_gone and in_think_block and think_buf.items.len > 0 and !active_has_tools) {
-            if (!streamed_reasoning_started) {
-                streamed_reasoning_id = try responses_mod.makeId(stream.io, allocator, "rs");
-                streamed_reasoning_index = live_output_index;
-                try emitResponsesReasoningStart(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?);
-                streamed_reasoning_started = true;
+        if (!client_gone and !atomic.active() and chat_mod.streamTailIsReasoning(in_think_block, opens_think, saw_think_open) and think_buf.items.len > 0 and !active_has_tools) {
+            const tail_rc = if (!skipped_think_open) chat_mod.stripLeadingThinkOpenerForEosFor(think_buf.items, dialect) else think_buf.items;
+            var cur: usize = 0;
+            while (chat_mod.nextCleanReasoningChunkFor(tail_rc, &cur, dialect)) |chunk| {
+                if (!streamed_reasoning_started) {
+                    streamed_reasoning_id = try responses_mod.makeId(stream.io, allocator, "rs");
+                    streamed_reasoning_index = live_output_index;
+                    live_output_index += 1;
+                    try emitResponsesReasoningStart(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?);
+                    streamed_reasoning_started = true;
+                }
+                try emitResponsesReasoningDelta(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?, chunk);
             }
-            try emitResponsesReasoningDelta(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?, think_buf.items);
         }
 
         ts.finalize();
@@ -1444,13 +1448,30 @@ fn handleResponsesInner(
         emitted_tool_calls.deinit(allocator);
     }
 
+    const has_any_tool_call = blk_tc: {
+        if (tool_calls) |tcs| for (tcs) |tc| {
+            if (!responsesToolExists(root.get("tools"), tc.name, &namespace_aliases)) continue;
+            if (!isJsonObjectString(allocator, tc.arguments)) continue;
+            break :blk_tc true;
+        };
+        break :blk_tc false;
+    };
+    const emit_msg_first = is_stream and !has_any_tool_call and streamed_message_started and streamed_reasoning_started and streamed_message_index < streamed_reasoning_index;
+    if (emit_msg_first) {
+        if (emitted > 0) try out_buf.append(allocator, ',');
+        try responses_mod.appendOutputTextMessage(allocator, &out_buf, streamed_message_id.?, visible_text);
+        try emitResponsesMessageEnd(allocator, stream, seq_num, streamed_message_index, streamed_message_id.?, visible_text);
+        emitted += 1;
+        output_index += 1;
+    }
+
     if (reasoning_text) |rt| if (rt.len > 0) {
         if (emitted > 0) try out_buf.append(allocator, ',');
         if (is_stream and streamed_reasoning_started) {
             // Live deltas already streamed; emit just the closing events with
             // the canonical reasoning text from splitThinkBlock.
             try responses_mod.appendReasoningItem(allocator, &out_buf, streamed_reasoning_id.?, rt);
-            if (active_has_tools) if (chat_mod.unstreamedReasoning(rt, tool_reasoning_streamed)) |rest| {
+            if (active_has_tools) while (chat_mod.nextUnstreamedCleanReasoningFor(rt, &tool_reasoning_streamed, dialect)) |rest| {
                 try emitResponsesReasoningDelta(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?, rest);
             };
             try emitResponsesReasoningEnd(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?, rt);
@@ -1501,7 +1522,7 @@ fn handleResponsesInner(
     };
 
     const has_tool_calls = emitted_tool_calls.items.len > 0;
-    if (!has_tool_calls) {
+    if (!has_tool_calls and !emit_msg_first) {
         if (emitted > 0) try out_buf.append(allocator, ',');
         if (is_stream and streamed_message_started) {
             // Live deltas already streamed; emit just the closing events.
@@ -1591,11 +1612,6 @@ fn handleResponsesInner(
 /// The `response.completed` SSE payload. A non-empty `timings` object (the
 /// one the envelope nests under `response`) is repeated at the top level,
 /// where rate-metering proxies read it; with none, the key is left out.
-fn consumePrefix(buf: *std.ArrayList(u8), n: usize) void {
-    const rem = buf.items.len - n;
-    if (rem > 0) std.mem.copyForwards(u8, buf.items[0..rem], buf.items[n..]);
-    buf.shrinkRetainingCapacity(rem);
-}
 
 fn completedEventPayload(allocator: std.mem.Allocator, envelope: []const u8, timings: []const u8) ![]u8 {
     if (timings.len == 0) return std.fmt.allocPrint(allocator, "{{\"type\":\"response.completed\",\"response\":{s}}}", .{envelope});
@@ -1725,4 +1741,11 @@ test "completedEventPayload leaves timings out when there are none" {
     defer parsed.deinit();
     try testing.expect(parsed.value.object.get("timings") == null);
     try testing.expectEqualStrings("response.completed", parsed.value.object.get("type").?.string);
+}
+
+test "Responses EOS tail strip drops bare opener and preserves re-opened thought text" {
+    try testing.expectEqualStrings("", chat_mod.stripLeadingThinkOpenerForEos("<|channel>thought\n"));
+    try testing.expectEqualStrings("Second.", chat_mod.stripLeadingThinkOpenerForEos("<|channel>thought\nSecond."));
+    try testing.expect(chat_mod.streamTailIsReasoning(true, false, true));
+    try testing.expect(!chat_mod.streamTailIsReasoning(false, true, true));
 }

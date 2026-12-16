@@ -94,7 +94,7 @@ enum SettingsReset {
                 f("hotPrefixCacheEnabled") { $0.hotPrefixCacheEnabled = $1.hotPrefixCacheEnabled },
                 f("prefixCacheEntries") { $0.prefixCacheEntries = $1.prefixCacheEntries },
                 f("prefixCacheMem") { $0.prefixCacheMem = $1.prefixCacheMem },
-                f("pleGpuHostRead") { $0.pleGpuHostRead = $1.pleGpuHostRead },
+                f("pleGather") { $0.pleGather = $1.pleGather },
             ]
 
         // One section, so one reset: the universal knob and the MLX-only ones.

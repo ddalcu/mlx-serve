@@ -21,14 +21,15 @@ const mlx_engine = @import("../engines/mlx.zig");
 const request_model = @import("request_model.zig");
 
 const Conn = @import("../http/conn.zig").Conn;
-const isRoute = @import("../http/router.zig").isRoute;
+const routes = @import("server_root").http_routes;
+const isRoute = routes.isRoute;
 const resolveRequestModelId = @import("request_model.zig").resolveRequestModelId;
 const ChatConfig = @import("../chat/types.zig").ChatConfig;
 const loadChatConfig = @import("../chat/template_load.zig").loadChatConfig;
 const getEffectiveContextLength = @import("admission.zig").getEffectiveContextLength;
 const handleEmbeddings = @import("embeddings.zig").handleEmbeddings;
-const handleChatCompletions = @import("chat_completions.zig").handleChatCompletions;
-const handleCompletions = @import("completions.zig").handleCompletions;
+const handleChatCompletions = routes.chat_completions_api.handleChatCompletions;
+const handleCompletions = routes.completions_api.handleCompletions;
 const sendResponse = @import("../http/respond.zig").sendResponse;
 
 /// Sink output path: writes translated bytes DIRECTLY through the Conn's

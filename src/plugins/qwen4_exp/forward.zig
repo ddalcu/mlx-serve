@@ -16,8 +16,11 @@ const layerCap = @import("../../engines/mlx/diag/profile.zig").layerCap;
 const env = @import("../../env.zig");
 const profileFwdOn = @import("prof.zig").profileFwdOn;
 const PREFILL_EVAL_CADENCE_DEFAULT = @import("../../engines/mlx/eval_cadence.zig").PREFILL_EVAL_CADENCE_DEFAULT;
+/// The trunk width the single-stream verify kernels and ladder were tuned and measured at (Qwen4-35B-A3B);
+/// other widths keep the stock path until measured.
+pub const SOLO_HIDDEN = 2048;
 const evalCadencePoint = @import("../../engines/mlx/eval_cadence.zig").evalCadencePoint;
-const ladderStepMulti = @import("../../engines/mlx/eval_cadence.zig").ladderStepMulti;
+const submitLadder = @import("../../engines/mlx/eval_cadence.zig").submitLadder;
 const prefillEvalCadenceApplies = @import("../../engines/mlx/eval_cadence.zig").prefillEvalCadenceApplies;
 const prefillEvalCadenceFor = @import("../../engines/mlx/eval_cadence.zig").prefillEvalCadenceFor;
 const MoeLayerWeights = @import("../../engines/mlx/layer_weights.zig").MoeLayerWeights;
@@ -25,6 +28,7 @@ const CaptureLayers = @import("../../engines/mlx/forward_ctx.zig").CaptureLayers
 const ForwardCtx = @import("../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
 const testing = @import("../../engines/mlx/kv/cache.zig").testing;
+const glp = @import("glp.zig");
 const SSMCacheEntry = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
 const ssmFreeSpecCapture = @import("../../engines/mlx/ssm/entry.zig").ssmFreeSpecCapture;
 const ssmRollbackFromCapture = @import("../../engines/mlx/ssm/entry.zig").ssmRollbackFromCapture;
@@ -43,6 +47,8 @@ const qwen4CompareTied = @import("../../sdk/testing/parity.zig").qwen4CompareTie
 const qwen4ReadF32 = @import("../../sdk/testing/parity.zig").qwen4ReadF32;
 const HcRead = @import("hc.zig").HcRead;
 const HcPending = @import("hc_fused.zig").HcPending;
+const AttnVerifyInputs = @import("trunk/verify.zig").AttnVerifyInputs;
+const GdnVerifyInputs = @import("trunk/verify.zig").GdnVerifyInputs;
 const Qwen4Trace = @import("mtp.zig").Qwen4Trace;
 const PleArmFixture = @import("ple.zig").PleArmFixture;
 const expectPleHistoryEqual = @import("ple.zig").expectPleHistoryEqual;
@@ -247,6 +253,7 @@ pub fn forwardQwen4VerifyRows(
             self.fwd_gen = row.generation;
             try self.hcWriteOrDefer(&row.h, value, read.inj, 1, row.seq, .{ .ctx = null }, &row.pending);
         }
+        for (rows[0..initialized]) |*row| try glp.steer(self, layer_idx, &row.h, 1, row.seq, &row.pending);
     }
 
     var join_lmhead = true;
@@ -345,11 +352,13 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
     var gens: [MAX_BATCH_ROWS]u64 = undefined;
     var offsets: [MAX_BATCH_ROWS]usize = undefined;
     var total: c_int = 0;
+    var max_seq: c_int = 0;
     var kv_end: u64 = 0;
     for (token_rows, ctxs, 0..) |tokens, ctx, i| {
         seqs[i] = mlx.getShape(tokens)[1];
         starts[i] = total;
         total += seqs[i];
+        max_seq = @max(max_seq, seqs[i]);
         offsets[i] = ctx.moe_seq_offset.*;
         kv_end = @max(kv_end, offsets[i] + @as(u64, @intCast(seqs[i])));
         self.fwd_gen +%= 1;
@@ -373,7 +382,9 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
         _ = mlx.mlx_array_free(h);
         h = h32;
     }
-    const eval_cadence = prefillEvalCadenceFor(PREFILL_EVAL_CADENCE_DEFAULT, cfg, @intCast(total), kv_end, ctxs[0].cache.config.scheme != .off);
+    // Size the score transient against the widest single row (each row attends its own KV).
+    const eval_cadence = prefillEvalCadenceFor(PREFILL_EVAL_CADENCE_DEFAULT, cfg, @intCast(max_seq), kv_end, ctxs[0].cache.config.scheme != .off);
+    const batch_proj = self.outside == null and n >= 2;
     var pending: ?HcPending = null;
     defer if (pending) |*pd| pd.deinit();
     var parts: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
@@ -405,21 +416,81 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
 
         var pre = try self.hcReadPending(&h, &lw.hc_attn.?, 1, total, &pending);
         defer pre.deinit();
-        for (0..n) |i| {
-            self.fwd_gen = gens[i];
-            const x = try tokenSlice(self.s, pre.mixed, starts[i], seqs[i]);
-            defer _ = mlx.mlx_array_free(x);
-            const entry = &ctxs[i].ssm_entries.?[layer_idx];
-            parts[i] = switch (lw.attn) {
-                .linear => |la| try self.gatedDeltaNet(x, &la, entry, layer_idx, 1, seqs[i], true),
-                .full => |fa| try self.qwen4AttnWith(ctxs[i], x, &fa, entry, @intCast(layer_idx), @intCast(offsets[i]), 0, 1, seqs[i], true),
-            };
-            made += 1;
-        }
-        const attn_out = try concatTokens(self.s, parts[0..n]);
+        const attn_out = switch (lw.attn) {
+            .linear => |la| blk: {
+                if (batch_proj and !la.combined_proj) {
+                    var gdn_in: GdnVerifyInputs = .{};
+                    defer gdn_in.deinit();
+                    gdn_in.qkv = try self.qmatmul(pre.mixed, la.qkv_w, la.qkv_s, la.qkv_b);
+                    gdn_in.z = try self.qmatmul(pre.mixed, la.z_w, la.z_s, la.z_b);
+                    gdn_in.a = try self.qmatmul(pre.mixed, la.a_w, la.a_s, la.a_b);
+                    gdn_in.b = try self.qmatmul(pre.mixed, la.b_w, la.b_s, la.b_b);
+                    for (0..n) |i| {
+                        self.fwd_gen = gens[i];
+                        const x = try tokenSlice(self.s, pre.mixed, starts[i], seqs[i]);
+                        defer _ = mlx.mlx_array_free(x);
+                        const vals = try gdn_in.slice(self.s, starts[i], seqs[i]);
+                        parts[i] = try self.gatedDeltaNetProjected(x, &la, &ctxs[i].ssm_entries.?[layer_idx], layer_idx, 1, seqs[i], true, vals, true);
+                        made += 1;
+                    }
+                    const joined_flat = try concatTokens(self.s, parts[0..n]);
+                    defer _ = mlx.mlx_array_free(joined_flat);
+                    for (parts[0..made]) |p| _ = mlx.mlx_array_free(p);
+                    made = 0;
+                    break :blk try self.qmatmul(joined_flat, la.out_w, la.out_s, la.out_b);
+                }
+                for (0..n) |i| {
+                    self.fwd_gen = gens[i];
+                    const x = try tokenSlice(self.s, pre.mixed, starts[i], seqs[i]);
+                    defer _ = mlx.mlx_array_free(x);
+                    parts[i] = try self.gatedDeltaNet(x, &la, &ctxs[i].ssm_entries.?[layer_idx], layer_idx, 1, seqs[i], true);
+                    made += 1;
+                }
+                const out_cat = try concatTokens(self.s, parts[0..n]);
+                for (parts[0..made]) |p| _ = mlx.mlx_array_free(p);
+                made = 0;
+                break :blk out_cat;
+            },
+            .full => |fa| blk: {
+                const layer_u32: u32 = @intCast(layer_idx);
+                if (batch_proj) {
+                    var attn_in: AttnVerifyInputs = .{};
+                    defer attn_in.deinit();
+                    attn_in.q = try self.attnProj(pre.mixed, fa.q_w, fa.q_s, fa.q_b, true, layer_u32);
+                    attn_in.k = try self.attnProj(pre.mixed, fa.k_w, fa.k_s, fa.k_b, true, layer_u32);
+                    attn_in.v = try self.attnProj(pre.mixed, fa.v_w, fa.v_s, fa.v_b, true, layer_u32);
+                    if (fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa) {
+                        attn_in.idx_qk = try self.qmatmul(pre.mixed, fa.idx_qk_w, fa.idx_qk_s, fa.idx_qk_b);
+                    }
+                    for (0..n) |i| {
+                        self.fwd_gen = gens[i];
+                        const x = try tokenSlice(self.s, pre.mixed, starts[i], seqs[i]);
+                        defer _ = mlx.mlx_array_free(x);
+                        var vals = try attn_in.slice(self.s, starts[i], seqs[i]);
+                        defer vals.deinit();
+                        parts[i] = try self.qwen4AttnProjected(ctxs[i], x, &fa, &ctxs[i].ssm_entries.?[layer_idx], layer_u32, @intCast(offsets[i]), 0, 1, seqs[i], true, &vals, true);
+                        made += 1;
+                    }
+                    const joined_flat = try concatTokens(self.s, parts[0..n]);
+                    defer _ = mlx.mlx_array_free(joined_flat);
+                    for (parts[0..made]) |p| _ = mlx.mlx_array_free(p);
+                    made = 0;
+                    break :blk try self.attnProj(joined_flat, fa.o_w, fa.o_s, fa.o_b, true, layer_u32);
+                }
+                for (0..n) |i| {
+                    self.fwd_gen = gens[i];
+                    const x = try tokenSlice(self.s, pre.mixed, starts[i], seqs[i]);
+                    defer _ = mlx.mlx_array_free(x);
+                    parts[i] = try self.qwen4AttnWith(ctxs[i], x, &fa, &ctxs[i].ssm_entries.?[layer_idx], layer_u32, @intCast(offsets[i]), 0, 1, seqs[i], true);
+                    made += 1;
+                }
+                const out_cat = try concatTokens(self.s, parts[0..n]);
+                for (parts[0..made]) |p| _ = mlx.mlx_array_free(p);
+                made = 0;
+                break :blk out_cat;
+            },
+        };
         defer _ = mlx.mlx_array_free(attn_out);
-        for (parts[0..made]) |p| _ = mlx.mlx_array_free(p);
-        made = 0;
         try self.hcWriteOrDefer(&h, attn_out, pre.inj, 1, total, lw.hc_mlp.?.inject_flat, &pending);
 
         var pre2 = try self.hcReadPending(&h, &lw.hc_mlp.?, 1, total, &pending);
@@ -430,6 +501,7 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
         };
         defer _ = mlx.mlx_array_free(mlp_out);
         try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, 1, total, if (layer_idx + 1 < n_layers) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null }, &pending);
+        try glp.steer(self, layer_idx, &h, 1, total, &pending);
         if (prefillEvalCadenceApplies(total) and ((layer_idx + 1) % eval_cadence == 0 or layer_idx + 1 == n_layers)) {
             // One sync for every row: `evalCadencePoint`'s reason to name each conv_state holds per row.
             const vec = mlx.mlx_vector_array_new();
@@ -481,6 +553,19 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
         try mlx.check(mlx.mlx_slice(&out_logits[i], logits, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, vocab }, 3, &.{ 1, 1, 1 }, 3, self.s));
         done += 1;
     }
+}
+
+const CadenceAction = enum { skip, submit, wait };
+
+// Overlap graph construction with GPU work on short, single-stream verification passes.
+fn verifyLadder(seq: c_int, verify: bool, captures: bool, dual_nax: bool) u32 {
+    if (!dual_nax or !verify or seq < 2 or seq > 8) return 0;
+    return if (captures) 0 else 8;
+}
+
+fn prefillCheckpoint(seq: c_int, done: usize, layers: usize, cadence: u32, dual_nax: bool) CadenceAction {
+    if (!prefillEvalCadenceApplies(seq) or (done != layers and done % cadence != 0)) return .skip;
+    return if (dual_nax and cadence > 1 and done != layers) .submit else .wait;
 }
 
 /// `x[:, start:start+len]` of a `[1, T, D]` array.
@@ -553,6 +638,9 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         _ = mlx.mlx_array_free(h);
         h = h32;
     }
+    if (self.w8a8.mode != .off and ctx.batch_slots == null and mlx.mlx_array_dtype(h) == .bfloat16)
+        self.w8a8.begin(batch, seq_len, self.spec_capture_ssm);
+    defer if (self.w8a8.active != .off) self.w8a8.end();
     // M-RoPE chunk tables: read by every full-attn layer AND the QSA
     // indexer's queries (its pooled block keys take a strided build).
     try self.beginMropeChunk(ctx, @intCast(offset), @intCast(seq_len), mlx.mlx_array_dtype(h));
@@ -574,7 +662,20 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     var pending: ?HcPending = null;
     defer if (pending) |*pd| pd.deinit();
 
-    const ladder = if (ctx.batch_slots != null) self.decode_async_ladder_qwen4 else self.decode_async_ladder;
+    const dual_nax = if (ctx.batch_slots == null and self.dist_peer == null and mlx.streamIsGpu(self.s)) blk: {
+        const gpu = @import("../../mlx/device.zig").device();
+        break :blk gpu.nax and gpu.dies == 2;
+    } else false;
+    const solo = dual_nax and batch == 1 and cfg.hidden_size == SOLO_HIDDEN and
+        (!@import("builtin").is_test or verify_projection.single_verify_test_features[@backingInt(verify_projection.SingleVerifyFeature.solo)]);
+    const ladder = if (is_prefill)
+        verifyLadder(seq_len, ctx.spec_verify, ctx.capture_layers != null, solo)
+    else if (ctx.batch_slots != null)
+        self.decode_async_ladder_qwen4
+    else
+        self.decode_async_ladder;
+    self.solo_decode = solo and (!is_prefill or ladder != 0);
+    defer self.solo_decode = false;
     var ladder_blocked = false;
     for (0..layerCap(cfg.num_hidden_layers)) |layer_idx| {
         const li: u32 = @intCast(layer_idx);
@@ -633,9 +734,10 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         };
         if (si.hc) h = try self.hcWrite(h, mlp_out, pre2.inj, batch, seq_len) else try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, batch, seq_len, if (layer_idx + 1 < layerCap(cfg.num_hidden_layers)) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null }, &pending);
         if (prof.timing) try self.hcFlush(&h, batch, seq_len, &pending);
+        try glp.steer(self, layer_idx, &h, batch, seq_len, &pending);
         try prof.lap(h, .hc_write);
         prof.endLayer(if (lw.ple != null) .ple else if (lw.attn == .linear) .gdn else .attn);
-        if (ladder != 0 and seq_len == 1 and (layer_idx + 1) % ladder == 0 and !ladder_blocked) {
+        if (ladder != 0 and (layer_idx + 1) % ladder == 0 and !ladder_blocked) {
             // A host-filled PLE leaf reads as zeros until `flushDeferredPle`, so fill it before the first early
             // eval; while its ids are still a lazy sample, skip the ladder for this forward rather than sync.
             if (ctx.ple_pending) |pp| if (!pp.gpu) {
@@ -643,7 +745,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                 if (mlx._mlx_array_is_available(&ids_avail, pp.token_ids) == 0 and ids_avail) try self.flushDeferredPle(ctx) else ladder_blocked = true;
             };
             // `mlp_out` rides along: the HC write that folds it into `h` is deferred to the next read.
-            if (!ladder_blocked) ladderStepMulti(&.{ h, mlp_out }, ladder, layer_idx, seq_len);
+            if (!ladder_blocked) submitLadder(&.{ h, mlp_out }, ladder);
         }
 
         if (!self.config.dflash_bound) if (ctx.capture_layers) |cl| {
@@ -654,9 +756,11 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                 }
             }
         };
-        if (is_prefill and prefillEvalCadenceApplies(seq_len) and ((layer_idx + 1) % eval_cadence == 0 or layer_idx + 1 == layerCap(cfg.num_hidden_layers))) {
-            try evalCadencePoint(h, ctx.ssm_entries);
-        }
+        if (is_prefill) switch (prefillCheckpoint(seq_len, layer_idx + 1, layerCap(cfg.num_hidden_layers), eval_cadence, dual_nax)) {
+            .skip => {},
+            .submit => try @import("../../engines/mlx/eval_cadence.zig").submitCadencePoint(h, ctx.ssm_entries, true),
+            .wait => try evalCadencePoint(h, ctx.ssm_entries),
+        };
         dt.layer(h, layer_idx);
     }
 
@@ -2346,6 +2450,17 @@ fn expectLogitBitsEqual(want: []const f32, got: []const f32) !void {
     return error.TestExpectedEqual;
 }
 
+test "qwen4 verify ladder overlaps short MTP rounds only on dual NAX" {
+    try testing.expectEqual(0, verifyLadder(4, true, true, true));
+    try testing.expectEqual(0, verifyLadder(4, false, true, true));
+    try testing.expect(verifyLadder(4, true, false, true) > 0);
+    try testing.expectEqual(0, verifyLadder(4, true, true, false));
+    try testing.expect(verifyLadder(2, true, false, true) > 0);
+    try testing.expect(verifyLadder(8, true, false, true) > 0);
+    try testing.expectEqual(0, verifyLadder(1, true, false, true));
+    try testing.expectEqual(0, verifyLadder(9, true, false, true));
+}
+
 test "qwen4 decode ladder: serial decode keeps the default off; an explicit stride fills host ids first, skips lazy ones" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     standin.qwen4_standin_override = .{ .gdn = true, .attn = true, .mlp = true, .hc = true };
@@ -2440,4 +2555,14 @@ test "qwen4 decode ladder: batched N=2 decode fills the PLE leaf first, logits a
             }
         }
     }
+}
+
+test "qwen4 prefill submits intermediate checkpoints but waits at the last layer and under memory pressure" {
+    try std.testing.expectEqual(CadenceAction.skip, prefillCheckpoint(1, 4, 40, 4, true));
+    try std.testing.expectEqual(CadenceAction.skip, prefillCheckpoint(7, 40, 40, 4, true));
+    try std.testing.expectEqual(CadenceAction.skip, prefillCheckpoint(4096, 3, 40, 4, true));
+    try std.testing.expectEqual(CadenceAction.wait, prefillCheckpoint(4096, 4, 40, 1, true));
+    try std.testing.expectEqual(CadenceAction.wait, prefillCheckpoint(4096, 4, 40, 4, false));
+    try std.testing.expectEqual(CadenceAction.wait, prefillCheckpoint(4096, 39, 39, 4, true));
+    try std.testing.expectEqual(CadenceAction.submit, prefillCheckpoint(4096, 4, 40, 4, true));
 }

@@ -13,7 +13,7 @@ const http_server = @import("../http/server.zig");
 const request_model = @import("../api/request_model.zig");
 
 const Conn = @import("../http/conn.zig").Conn;
-const isRoute = @import("../http/router.zig").isRoute;
+const isRoute = @import("server_root").http_routes.isRoute;
 const resolveRequestModelId = @import("../api/request_model.zig").resolveRequestModelId;
 const parseModelFromRequest = @import("../api/request_model.zig").parseModelFromRequest;
 const sendResponse = @import("../http/respond.zig").sendResponse;

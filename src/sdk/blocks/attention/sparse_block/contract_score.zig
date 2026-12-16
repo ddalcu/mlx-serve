@@ -22,8 +22,8 @@ const launch: metal.Launch = .{
     .outputs = &.{"OUT"},
     .source = score.QSA_SCORE_KERNEL_SOURCE,
     .header = score.QSA_SCORE_KERNEL_HEADER,
-    // Direct-tensor cooperative matmul2d uses no threadgroup memory.
-    .tg_bytes = 0,
+    // The joined tile holds all four heads before reducing them.
+    .tg_bytes = 32 * 64 * @sizeOf(f32),
     .offline = false,
     .min_gen = 17,
 };
@@ -96,7 +96,8 @@ pub const Score = struct {
             // `gates.nonfinite` probes `small(spec, 5, 8)` (rows = 5); the kernel template accepts any
             // small SVAL while the production wrapper `qsaScoreNarrow` gates at QSA_SCORE_NARROW_MAX_ROWS (4).
             if (rows > 8) return null;
-            const blocks_per_tg = score.QSA_SCORE_NARROW_NSG * 2 * score.QSA_SCORE_NARROW_BPS;
+            const bps = score.narrowBlocksPerStep(@import("../../../../mlx/device.zig").device());
+            const blocks_per_tg = score.QSA_SCORE_NARROW_NSG * 2 * bps;
             const ntg = @divTrunc(nb + blocks_per_tg - 1, blocks_per_tg);
             var g = metal.Geometry{
                 .grid = .{ ntg * score.QSA_SCORE_NARROW_NSG * 32, 1, 1 },
@@ -105,7 +106,7 @@ pub const Score = struct {
             g.out(&.{ 1, rows, nb }, .float32);
             g.int("NSG", score.QSA_SCORE_NARROW_NSG);
             g.int("SVAL", rows);
-            g.int("BPS", score.QSA_SCORE_NARROW_BPS);
+            g.int("BPS", bps);
             return g;
         }
         const layout = score.qsaScoreLayoutFor(rows);
@@ -117,7 +118,7 @@ pub const Score = struct {
         var g = metal.Geometry{ .grid = .{ nsh * nsg * 32, ngrp, 1 }, .tg = .{ nsg * 32, 1, 1 } };
         g.out(&.{ 1, rows, nb }, .float32);
         g.int("NSGVAL", nsg);
-        g.int("USEH4VAL", @intFromBool(layout == .h4));
+        g.int("LAYOUT", @backingInt(layout));
         g.int("SLABVAL", score.QSA_SCORE_SLAB_BLOCKS);
         return g;
     }

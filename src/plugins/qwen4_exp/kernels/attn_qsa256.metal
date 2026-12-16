@@ -9,7 +9,12 @@ static_assert(!PAIR || NSG == 2, "a paired threadgroup is one simdgroup a query"
 static_assert(!PAIR || BK % RATIO == 0, "a paired tile holds whole blocks");
 
 const int qL = q_shape[2];
+#ifdef QSA_TWO_SEG
+const int pL = pk_shape[2];
+const int kL = pL + k_shape[2];
+#else
 const int kL = k_shape[2];
+#endif
 const int Hq = q_shape[1];
 const int Hk = k_shape[1];
 const int gqa = Hq / Hk;
@@ -37,6 +42,10 @@ const int tail_start = complete * RATIO;
 int L = sel_len + (p + 1 - tail_start);
 
 const device int* blk = blocks + (long)bb * blocks_strides[0] + (long)s * blocks_strides[1];
+#ifdef QSA_TWO_SEG
+const device T* PKp = pk + bb * pk_strides[0] + hk * pk_strides[1];
+const device T* PVp = pv + bb * pv_strides[0] + hk * pv_strides[1];
+#endif
 const device T* Kp = k + bb * k_strides[0] + hk * k_strides[1];
 const device T* Vp = v + bb * v_strides[0] + hk * v_strides[1];
 
@@ -171,7 +180,16 @@ for (int t0 = 0; t0 < L; t0 += BK) {
     const int r = i >> 5;
     const int c8 = i & 31;
     uint4 w = uint4(0);
-    if (r < rows_k && key_seen(t0 + r)) w = *((const device uint4*)(Kp + (long)key_pos(t0 + r) * k_strides[2]) + c8);
+    if (r < rows_k && key_seen(t0 + r)) {
+      const int pos = key_pos(t0 + r);
+#ifdef QSA_TWO_SEG
+      w = (pos < pL)
+          ? *((const device uint4*)(PKp + (long)pos * pk_strides[2]) + c8)
+          : *((const device uint4*)(Kp + (long)(pos - pL) * k_strides[2]) + c8);
+#else
+      w = *((const device uint4*)(Kp + (long)pos * k_strides[2]) + c8);
+#endif
+    }
     *((threadgroup uint4*)(Ks + r * LDV) + c8) = w;
   }
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
@@ -199,7 +217,16 @@ for (int t0 = 0; t0 < L; t0 += BK) {
     const int r = i >> 5;
     const int c8 = i & 31;
     uint4 w = uint4(0);
-    if (r < rows_k && key_seen(t0 + r)) w = *((const device uint4*)(Vp + (long)key_pos(t0 + r) * v_strides[2]) + c8);
+    if (r < rows_k && key_seen(t0 + r)) {
+      const int pos = key_pos(t0 + r);
+#ifdef QSA_TWO_SEG
+      w = (pos < pL)
+          ? *((const device uint4*)(PVp + (long)pos * pv_strides[2]) + c8)
+          : *((const device uint4*)(Vp + (long)(pos - pL) * v_strides[2]) + c8);
+#else
+      w = *((const device uint4*)(Vp + (long)pos * v_strides[2]) + c8);
+#endif
+    }
     *((threadgroup uint4*)(Vs + r * LDV) + c8) = w;
   }
 
@@ -215,11 +242,16 @@ for (int t0 = 0; t0 < L; t0 += BK) {
   sum_score = sum_score * factor + rowsum;
   for (int i = 0; i < BD / 8; ++i) Ofrag[i] *= factor;
 
+  // Paired, a key this simdgroup's query did not select adds exactly nothing, even where its value row (staged for
+  // the other query) is not finite: zero times infinity would be NaN.
+  bool vrow[KT];
+  for (int kt = 0; kt < KT; ++kt) vrow[kt] = !PAIR || key_vis(t0 + kt * 8 + sm);
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
   for (int id = 0; id < BD / 8; ++id) {
     const int vbase = Vs_off + id * 8;
     for (int kt = 0; kt < KT; ++kt) {
-      const float2 vf = float2(float(Vs[vbase + kt * 8 * LDV]), float(Vs[vbase + kt * 8 * LDV + 1]));
+      float2 vf = float2(float(Vs[vbase + kt * 8 * LDV]), float(Vs[vbase + kt * 8 * LDV + 1]));
+      if (!vrow[kt]) vf = float2(0.0f);
       msv_mma(Ofrag[id], Sfrag[kt], vf);
     }
   }

@@ -2024,6 +2024,7 @@ class DownloadManager: ObservableObject {
             contextLength: meta.contextLength,
             numExperts: meta.numExperts,
             activeExperts: meta.activeExperts,
+            supportsQwen4Prefill: meta.supportsQwen4Prefill,
             hasMtpHead: dirHasMtpHead(atDir: resolved),
             sizeBytes: Int64(size),
             defect: defect,
@@ -2134,6 +2135,7 @@ class DownloadManager: ObservableObject {
         var contextLength: Int? = nil
         var numExperts: Int? = nil
         var activeExperts: Int? = nil
+        var supportsQwen4Prefill = false
     }
 
     /// Parse the subset of `config.json` the Downloaded tab surfaces. `nonisolated`
@@ -2143,6 +2145,7 @@ class DownloadManager: ObservableObject {
         var meta = ConfigMetadata()
         guard let data = FileManager.default.contents(atPath: configPath),
               let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return meta }
+        meta.supportsQwen4Prefill = Qwen4Prefill.supports(cfg)
         if let mt = cfg["model_type"] as? String {
             meta.modelType = mt
             meta.lacksMediaMarkers = !mediaMarkersHold(modelType: mt, config: cfg)

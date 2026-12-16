@@ -8,6 +8,14 @@ const BARE_THINK_OPENER = @import("muse.zig").BARE_THINK_OPENER;
 const INKLING_THINKING_TAG = @import("inkling.zig").INKLING_THINKING_TAG;
 const splitThinkBlock = @import("split.zig").splitThinkBlock;
 const nextThinkOpenFor = @import("split.zig").nextThinkOpenFor;
+const cannotOpenThink = @import("split.zig").cannotOpenThink;
+const endsWithPartialThinkOpenFor = @import("stream_gate.zig").endsWithPartialThinkOpenFor;
+const harmonyThinkOpenerAt = @import("harmony.zig").harmonyThinkOpenerAt;
+const stripHarmonySegmentHeader = @import("harmony.zig").stripHarmonySegmentHeader;
+const museThinkOpenerAt = @import("muse.zig").museThinkOpenerAt;
+const HARMONY_END_TAG = @import("harmony.zig").HARMONY_END_TAG;
+const HARMONY_RETURN_TAG = @import("harmony.zig").HARMONY_RETURN_TAG;
+const MUSE_EOM_TAG = @import("muse.zig").MUSE_EOM_TAG;
 const INKLING_MODEL_TAG = @import("inkling.zig").INKLING_MODEL_TAG;
 const INKLING_TEXT_TAG = @import("inkling.zig").INKLING_TEXT_TAG;
 const INKLING_END_TAG = @import("inkling.zig").INKLING_END_TAG;
@@ -232,18 +240,260 @@ fn thinkCloseIsToolCallPayload(text: []const u8, pos: usize) bool {
 /// matches and the stream stays "inside thinking" forever (tag bytes leak
 /// into reasoning_content). 0 = safe to flush everything.
 pub fn partialThinkCloseSuffixLen(buf: []const u8) usize {
-    // Any real close tag is well under 32 bytes; a longer '<'-run is prose.
+    return partialThinkCloseSuffixLenFor(buf, .any);
+}
+
+pub fn partialThinkCloseSuffixLenFor(buf: []const u8, dialect: SplitDialect) usize {
+    const allow_think = dialect == .any or dialect == .bare_think;
+    const allow_gemma = dialect == .any or dialect == .gemma;
+    if (allow_gemma) {
+        var end = buf.len;
+        while (end > 0 and buf[end - 1] == '\n') end -= 1;
+        if (std.mem.endsWith(u8, buf[0..end], "<|channel>thought")) {
+            return buf.len - (end - "<|channel>thought".len);
+        }
+    }
+    // Any real close or partial opener tag is well under 32 bytes; a longer '<'-run is prose.
     const window_start = if (buf.len > 32) buf.len - 32 else 0;
     var i = buf.len;
     while (i > window_start) {
         i -= 1;
         if (buf[i] != '<') continue;
         const tail = buf[i..];
-        if (isPartialSuffixedTag(tail, "</think")) return tail.len;
-        if (tail.len < "<channel|>".len and std.mem.startsWith(u8, "<channel|>", tail)) return tail.len;
-        if (tail.len < CTRL_THINK_CLOSE.len and std.mem.startsWith(u8, CTRL_THINK_CLOSE, tail)) return tail.len;
+        if (allow_think and isPartialSuffixedTag(tail, "</think")) return tail.len;
+        if (allow_gemma and tail.len < "<channel|>".len and std.mem.startsWith(u8, "<channel|>", tail)) return tail.len;
+        if (allow_gemma and tail.len < "<|channel>thought".len and std.mem.startsWith(u8, "<|channel>thought", tail)) return tail.len;
+        if (allow_think and tail.len < CTRL_THINK_CLOSE.len and std.mem.startsWith(u8, CTRL_THINK_CLOSE, tail)) return tail.len;
     }
     return 0;
+}
+
+/// Safe prefix length of a streamed think buffer to emit now: holds back
+/// partial close tags, partial or newline-trailing `<|channel>thought`, and
+/// any split UTF-8 codepoint at the cut.
+pub fn thinkFlushSafeLen(buf: []const u8) usize {
+    return thinkFlushSafeLenFor(buf, .any);
+}
+
+pub fn thinkFlushSafeLenFor(buf: []const u8, dialect: SplitDialect) usize {
+    var safe_len = buf.len - partialThinkCloseSuffixLenFor(buf, dialect);
+    while (safe_len > 0 and safe_len < buf.len and (buf[safe_len] & 0xC0) == 0x80) safe_len -= 1;
+    return safe_len;
+}
+
+/// Next reasoning segment in `buf` starting at `cursor.*`, skipping any
+/// interior `<|channel>thought` re-openers and their trailing newlines.
+pub fn nextCleanReasoningChunk(buf: []const u8, cursor: *usize) ?[]const u8 {
+    return nextCleanReasoningChunkFor(buf, cursor, .any);
+}
+
+pub fn nextCleanReasoningChunkFor(buf: []const u8, cursor: *usize, dialect: SplitDialect) ?[]const u8 {
+    if (dialect != .any and dialect != .gemma) {
+        if (cursor.* >= buf.len) return null;
+        const chunk = buf[cursor.*..];
+        cursor.* = buf.len;
+        return chunk;
+    }
+    while (cursor.* < buf.len) {
+        if (std.mem.startsWith(u8, buf[cursor.*..], "<|channel>thought")) {
+            var k = cursor.* + "<|channel>thought".len;
+            while (k < buf.len and buf[k] == '\n') k += 1;
+            cursor.* = k;
+            continue;
+        }
+        const next = std.mem.indexOfPos(u8, buf, cursor.*, "<|channel>thought") orelse buf.len;
+        const chunk = buf[cursor.*..next];
+        var after = next;
+        if (after < buf.len) {
+            after += "<|channel>thought".len;
+            while (after < buf.len and buf[after] == '\n') after += 1;
+        }
+        cursor.* = after;
+        if (chunk.len > 0) return chunk;
+    }
+    return null;
+}
+
+pub const CloseContentAfter = union(enum) {
+    content: []const u8,
+    arm_channel,
+    reopen_thought: []const u8,
+};
+
+/// Classify trimmed post-close text: strips Gemma's `<|channel>` content tag,
+/// holds a bare `<|channel>` to arm a potential thought re-open, or re-latches
+/// `<|channel>thought` directly into reasoning instead of leaking "thought".
+pub fn classifyCloseChannelAfter(trimmed_after: []const u8) CloseContentAfter {
+    return classifyCloseChannelAfterFor(trimmed_after, .any);
+}
+
+pub fn classifyCloseChannelAfterFor(trimmed_after: []const u8, dialect: SplitDialect) CloseContentAfter {
+    if (dialect != .any and dialect != .gemma) return .{ .content = trimmed_after };
+    if (std.mem.startsWith(u8, trimmed_after, "<|channel>thought")) {
+        return .{ .reopen_thought = trimmed_after };
+    }
+    if (std.mem.eql(u8, trimmed_after, "<|channel>")) return .arm_channel;
+    if (std.mem.startsWith(u8, trimmed_after, "<|channel>\n")) {
+        return .{ .content = trimmed_after[11..] };
+    }
+    if (std.mem.startsWith(u8, trimmed_after, "<|channel>")) {
+        return .{ .content = trimmed_after[10..] };
+    }
+    return .{ .content = trimmed_after };
+}
+
+pub fn consumePrefix(buf: *std.ArrayList(u8), n: usize) void {
+    const rem = buf.items.len - n;
+    if (rem > 0) std.mem.copyForwards(u8, buf.items[0..rem], buf.items[n..]);
+    buf.shrinkRetainingCapacity(rem);
+}
+
+/// Strip an unconsumed leading think opener (plus trailing newlines) before
+/// flushing residual think_buf at EOS.
+pub fn stripLeadingThinkOpenerForEos(buf: []const u8) []const u8 {
+    return stripLeadingThinkOpenerForEosFor(buf, .any);
+}
+
+pub fn stripLeadingThinkOpenerForEosFor(buf: []const u8, dialect: SplitDialect) []const u8 {
+    var skip: usize = 0;
+    if ((dialect == .any or dialect == .bare_think) and thinkOpenTagLenAt(buf) != null) {
+        skip = thinkOpenTagLenAt(buf).?;
+    } else if ((dialect == .any or dialect == .inkling) and std.mem.startsWith(u8, buf, INKLING_THINKING_TAG)) {
+        skip = INKLING_THINKING_TAG.len;
+    } else if ((dialect == .any or dialect == .gemma) and std.mem.startsWith(u8, buf, "<|channel>thought")) {
+        skip = "<|channel>thought".len;
+    } else return buf;
+    while (skip < buf.len and buf[skip] == '\n') skip += 1;
+    return buf[skip..];
+}
+
+pub const PlainOpenerStep = enum { waiting, stripped };
+
+/// Consume a leading think/channel opener from `think_buf` (once enough bytes
+/// have arrived to resolve it), updating close tag and `saw_think_open`.
+pub fn stripLeadingThinkOpenerStep(
+    think_buf: *std.ArrayList(u8),
+    think_close_tag: *[]const u8,
+    saw_think_open: *bool,
+) PlainOpenerStep {
+    return stripLeadingThinkOpenerStepFor(think_buf, think_close_tag, saw_think_open, .any);
+}
+
+pub fn stripLeadingThinkOpenerStepFor(
+    think_buf: *std.ArrayList(u8),
+    think_close_tag: *[]const u8,
+    saw_think_open: *bool,
+    dialect: SplitDialect,
+) PlainOpenerStep {
+    if (think_buf.items.len < 7 and !cannotOpenThink(think_buf.items)) return .waiting;
+    const allow_think = dialect == .any or dialect == .bare_think;
+    const allow_inkling = dialect == .any or dialect == .inkling;
+    const allow_harmony = dialect == .any or dialect == .harmony;
+    const allow_muse = dialect == .any or dialect == .muse;
+    const allow_gemma = dialect == .any or dialect == .gemma;
+    var skip: usize = 0;
+    if (allow_think and thinkOpenTagLenAt(think_buf.items) != null) {
+        saw_think_open.* = true;
+        skip = thinkOpenTagLenAt(think_buf.items).?;
+    } else if (allow_inkling and std.mem.startsWith(u8, think_buf.items, INKLING_THINKING_TAG)) {
+        saw_think_open.* = true;
+        think_close_tag.* = INKLING_END_TAG;
+        skip = INKLING_THINKING_TAG.len;
+    } else if (allow_harmony and harmonyThinkOpenerAt(think_buf.items) == .analysis) {
+        saw_think_open.* = true;
+        think_close_tag.* = HARMONY_END_TAG;
+        skip = switch (harmonyThinkOpenerAt(think_buf.items)) {
+            .analysis => |hl| hl,
+            else => unreachable,
+        };
+    } else if (allow_harmony and harmonyThinkOpenerAt(think_buf.items) == .growing) {
+        return .waiting;
+    } else if (allow_muse and museThinkOpenerAt(think_buf.items) == .self_opened) {
+        saw_think_open.* = true;
+        think_close_tag.* = MUSE_EOM_TAG;
+        skip = switch (museThinkOpenerAt(think_buf.items)) {
+            .self_opened => |hl| hl,
+            else => unreachable,
+        };
+    } else if (allow_muse and museThinkOpenerAt(think_buf.items) == .growing) {
+        return .waiting;
+    } else if (allow_gemma and think_buf.items.len >= 17 and std.mem.startsWith(u8, think_buf.items, "<|channel>thought")) {
+        saw_think_open.* = true;
+        think_close_tag.* = "<channel|>";
+        skip = "<|channel>thought".len;
+    } else if (allow_gemma and think_buf.items.len < 17 and std.mem.startsWith(u8, "<|channel>thought", think_buf.items)) {
+        return .waiting;
+    } else if (think_buf.items.len < 32 and endsWithPartialThinkOpenFor(think_buf.items, std.mem.lastIndexOfScalar(u8, think_buf.items, '<'), dialect)) {
+        return .waiting;
+    } else {
+        // Prompt template opened the block; close tag detection handles the end.
+        return .stripped;
+    }
+    while (skip < think_buf.items.len and think_buf.items[skip] == '\n') skip += 1;
+    consumePrefix(think_buf, skip);
+    return .stripped;
+}
+
+pub const PlainCloseMatch = struct { pos: usize, len: usize, is_channel: bool };
+
+/// Locate the earliest active think/channel close marker inside `buf`.
+pub fn findPlainThinkClose(buf: []const u8, think_close_tag: []const u8) ?PlainCloseMatch {
+    return findPlainThinkCloseFor(buf, think_close_tag, .any);
+}
+
+pub fn findPlainThinkCloseFor(buf: []const u8, think_close_tag: []const u8, dialect: SplitDialect) ?PlainCloseMatch {
+    if ((dialect == .any or dialect == .harmony) and std.mem.eql(u8, think_close_tag, HARMONY_END_TAG)) {
+        if (std.mem.indexOf(u8, buf, HARMONY_END_TAG)) |q|
+            return .{ .pos = q, .len = HARMONY_END_TAG.len, .is_channel = false };
+        if (std.mem.indexOf(u8, buf, HARMONY_RETURN_TAG)) |q|
+            return .{ .pos = q, .len = HARMONY_RETURN_TAG.len, .is_channel = false };
+    }
+    if (dialect == .any or dialect == .muse) {
+        switch (museThinkOpenerAt(buf)) {
+            .direct => |hl| return .{ .pos = 0, .len = hl, .is_channel = false },
+            else => {},
+        }
+        if (std.mem.eql(u8, think_close_tag, MUSE_EOM_TAG)) {
+            if (std.mem.indexOf(u8, buf, MUSE_EOM_TAG)) |p|
+                return .{ .pos = p, .len = MUSE_EOM_TAG.len, .is_channel = false };
+        }
+    }
+    if (dialect == .any or dialect == .inkling) {
+        if (std.mem.startsWith(u8, buf, INKLING_TEXT_TAG)) {
+            return .{ .pos = 0, .len = INKLING_TEXT_TAG.len, .is_channel = false };
+        }
+        if (std.mem.eql(u8, think_close_tag, INKLING_END_TAG)) {
+            if (std.mem.indexOf(u8, buf, INKLING_END_TAG)) |p|
+                return .{ .pos = p, .len = INKLING_END_TAG.len, .is_channel = false };
+        }
+    }
+    const tp = if (dialect == .any or dialect == .bare_think) indexOfThinkCloseTag(buf, 0) else null;
+    const cp = if (dialect == .any or dialect == .gemma) std.mem.indexOf(u8, buf, "<channel|>") else null;
+    if (tp == null and cp == null) return null;
+    if (tp == null) return .{ .pos = cp.?, .len = "<channel|>".len, .is_channel = true };
+    if (cp == null) return .{ .pos = tp.?.pos, .len = tp.?.len, .is_channel = false };
+    if (tp.?.pos <= cp.?) return .{ .pos = tp.?.pos, .len = tp.?.len, .is_channel = false };
+    return .{ .pos = cp.?, .len = "<channel|>".len, .is_channel = true };
+}
+
+/// Strip Inkling/Harmony segment markers that immediately follow a think close.
+pub fn stripPostCloseMarkers(raw: []const u8) []const u8 {
+    return stripPostCloseMarkersFor(raw, .any);
+}
+
+pub fn stripPostCloseMarkersFor(raw: []const u8, dialect: SplitDialect) []const u8 {
+    var s = raw;
+    if (dialect == .any or dialect == .inkling) {
+        if (std.mem.startsWith(u8, s, INKLING_MODEL_TAG)) s = s[INKLING_MODEL_TAG.len..];
+        if (std.mem.startsWith(u8, s, INKLING_TEXT_TAG)) s = s[INKLING_TEXT_TAG.len..];
+    }
+    if (dialect == .any or dialect == .harmony) {
+        s = stripHarmonySegmentHeader(s);
+    }
+    if (dialect == .any or dialect == .inkling) {
+        if (std.mem.indexOf(u8, s, INKLING_END_TAG)) |em| s = s[0..em];
+    }
+    return s;
 }
 
 /// Tag length when `text` ENDS with a complete think-close tag.
@@ -558,4 +808,30 @@ test "dialectForTemplate classifies each template family and scopes model opener
     try testing.expect(modelThinkOpenerFor(false, "<think>", .gemma) == null);
     try testing.expectEqualStrings("<think>", modelThinkOpenerFor(false, "<think>", .bare_think).?);
     try testing.expectEqualStrings("<|channel>thought", modelThinkOpenerFor(true, "thought", .gemma).?);
+}
+
+test "thinkFlushSafeLen, nextCleanReasoningChunk, and classifyCloseChannelAfter re-latch channel thoughts" {
+    const t = std.testing;
+    // UTF-8 safe and holds partial/trailing `<|channel>thought` even past 32 bytes.
+    try t.expectEqual(@as(usize, 0), thinkFlushSafeLen("<|channel>thought\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n"));
+    try t.expectEqual("h\xc3\xa9llo ".len, thinkFlushSafeLen("h\xc3\xa9llo <|channel>thought\n"));
+    try t.expectEqual("\xe4\xb8\xad".len, thinkFlushSafeLen("\xe4\xb8\xad<|channel>"));
+
+    // Strips interior `<|channel>thought\n*` without copying.
+    var cur: usize = 0;
+    const raw = "First.\n<|channel>thought\n\nSecond.<|channel>thought\n";
+    try t.expectEqualStrings("First.\n", nextCleanReasoningChunk(raw, &cur).?);
+    try t.expectEqualStrings("Second.", nextCleanReasoningChunk(raw, &cur).?);
+    try t.expect(nextCleanReasoningChunk(raw, &cur) == null);
+
+    // Non-Gemma dialects preserve literal `<|channel>thought` in reasoning and post-close text.
+    var bare_cur: usize = 0;
+    try t.expectEqualStrings(raw, nextCleanReasoningChunkFor(raw, &bare_cur, .bare_think).?);
+    try t.expect(nextCleanReasoningChunkFor(raw, &bare_cur, .bare_think) == null);
+    try t.expectEqualStrings("<|channel>thought\nmore", classifyCloseChannelAfterFor("<|channel>thought\nmore", .bare_think).content);
+
+    // Post-close classification keeps `<|channel>thought` out of content.
+    try t.expectEqual(CloseContentAfter.arm_channel, classifyCloseChannelAfter("<|channel>"));
+    try t.expectEqualStrings("hi", classifyCloseChannelAfter("<|channel>\nhi").content);
+    try t.expectEqualStrings("<|channel>thought\nmore", classifyCloseChannelAfter("<|channel>thought\nmore").reopen_thought);
 }

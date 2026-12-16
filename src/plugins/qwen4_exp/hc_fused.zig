@@ -573,7 +573,7 @@ test "hc prefill: pending write, normalized streams, fused inject projection and
     const s = mlx.gpuStream();
     var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator });
     xfm.compileQwen4Hc();
-    defer inline for (.{ xfm.compiled_hc_silu, xfm.compiled_hc_mix, xfm.compiled_hc_inj, xfm.compiled_hc_write, xfm.compiled_ple_gvn, xfm.compiled_ple_tail }) |slot| {
+    defer inline for (.{ xfm.compiled_hc_silu, xfm.compiled_hc_mix, xfm.compiled_hc_inj, xfm.compiled_hc_write, xfm.compiled_ple_gvn, xfm.compiled_ple_tail, xfm.compiled_moe_shared_tail }) |slot| {
         if (slot) |closure| _ = mlx.mlx_closure_free(closure);
     };
     try testing.expect(xfm.compiled_hc_write != null and xfm.compiled_hc_mix != null);
@@ -652,7 +652,7 @@ test "hc prefill on CUDA: the fused write, norm and mix are bit-identical to the
     const s = mlx.gpuStream();
     var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator });
     xfm.compileQwen4Hc();
-    defer inline for (.{ xfm.compiled_hc_silu, xfm.compiled_hc_mix, xfm.compiled_hc_inj, xfm.compiled_hc_write, xfm.compiled_ple_gvn, xfm.compiled_ple_tail }) |slot| {
+    defer inline for (.{ xfm.compiled_hc_silu, xfm.compiled_hc_mix, xfm.compiled_hc_inj, xfm.compiled_hc_write, xfm.compiled_ple_gvn, xfm.compiled_ple_tail, xfm.compiled_moe_shared_tail }) |slot| {
         if (slot) |closure| _ = mlx.mlx_closure_free(closure);
     };
     try testing.expect(xfm.compiled_hc_write != null and xfm.compiled_hc_mix != null);
@@ -710,9 +710,11 @@ test "hc prefill: unsupported configuration and coalesced chunk bounds decline" 
     try testing.expect(hp.eligible(2, 4351, 4, 128, inject, .bfloat16));
     try testing.expect(!hp.eligible(2, 4352, 4, 128, inject, .bfloat16));
     const nax = @import("../../mlx/device.zig").naxAvailable();
+    try testing.expectEqual(nax, hp.eligible(8, 1, 4, 2048, inject, .bfloat16));
+    try testing.expectEqual(nax, hp.eligible(16, 1, 4, 2048, inject, .bfloat16));
     try testing.expectEqual(nax, hp.eligible(32, 1, 4, 2048, inject, .bfloat16));
     try testing.expectEqual(nax, hp.eligible(64, 1, 4, 2048, inject, .bfloat16));
-    try testing.expect(!hp.eligible(16, 1, 4, 2048, inject, .bfloat16));
+    try testing.expect(!hp.eligible(7, 1, 4, 2048, inject, .bfloat16));
     try testing.expect(!hp.eligible(65, 1, 4, 2048, inject, .bfloat16));
     for ([_][4]u32{ .{ 0, 17, 4, 2560 }, .{ 3, 17, 4, 2560 }, .{ 1, 16, 4, 2560 }, .{ 1, 8704, 4, 2560 }, .{ 1, 17, 0, 2560 }, .{ 1, 17, 9, 2560 }, .{ 1, 17, 4, 64 }, .{ 1, 17, 4, 4097 }, .{ 1, 17, 4, 129 } }) |shape| {
         try testing.expect(!hp.eligible(@intCast(shape[0]), @intCast(shape[1]), shape[2], shape[3], inject, .bfloat16));
@@ -871,7 +873,7 @@ test "hc prefill: B=32 and B=64 S=1 batched decode match unfused hcGroupNorm + m
     const eps = mlx.mlx_array_new_float(1e-6);
     defer _ = mlx.mlx_array_free(eps);
 
-    for ([_]c_int{ 32, 64 }) |B| {
+    for ([_]c_int{ 8, 16, 32, 64 }) |B| {
         const x = try attn256RandBf16(rnd, &.{ B, 1, HC * H }, s);
         defer _ = mlx.mlx_array_free(x);
         const up = try attn256RandBf16(rnd, &.{ B, 1, HC * H }, s);

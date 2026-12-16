@@ -21,7 +21,6 @@ const qsaEntrySatisfiesForward = @import("checkpoint.zig").qsaEntrySatisfiesForw
 const qsaHistoryRows = @import("checkpoint.zig").qsaHistoryRows;
 const qsaBatchedGatherEnabled = @import("gather.zig").qsaBatchedGatherEnabled;
 const qsaBatchedGatherOn = @import("gather.zig").qsaBatchedGatherOn;
-const naxAvailable = @import("../../../mlx/device.zig").naxAvailable;
 const QSA_RING_ROWS = @import("history.zig").QSA_RING_ROWS;
 const capBufAppend = @import("history.zig").capBufAppend;
 const seedCapBuf = @import("history.zig").seedCapBuf;
@@ -337,7 +336,7 @@ pub fn qsaSlotEntry(sc: *ForwardCtx, layer: u32) *SSMCacheEntry {
 /// Whether a decode row (S=1, B=1, dense KV, no MTP head placement) hands sorted
 /// block picks straight to `qsa_decode` at every sparse kv (`kv > budget + ratio - 1`)
 /// instead of waiting for `qsaGatherMinKv` and building a dense bool mask.
-/// On NAX, batched decode rows share this path whenever batched gather is live so
+/// Batched decode rows share this path whenever batched gather is live so
 /// 4K-8K groups avoid a padded `[N, 1, 1, kv_max]` mask and full-KV stacked copy.
 pub fn qsaDecodeRowUsesBlocks(
     solo: bool,
@@ -347,11 +346,11 @@ pub fn qsaDecodeRowUsesBlocks(
     has_head_place: bool,
     is_quant: bool,
 ) bool {
-    const batched_dec_row = !solo and naxAvailable() and has_qwen4 and qsaBatchedGatherOn(1);
+    const batched_dec_row = !solo and has_qwen4 and qsaBatchedGatherOn(1);
     return (solo or batched_dec_row) and batch == 1 and seq_len == 1 and !has_head_place and !is_quant;
 }
 
-test "qsaDecodeRowUsesBlocks: dense batched S=1 follows NAX + batched gather kill switches" {
+test "qsaDecodeRowUsesBlocks: dense batched S=1 follows the batched gather kill switches" {
     const transformer = @import("../../../engines/mlx/transformer.zig");
     const prev_b = transformer.qsa_batched_gather_override;
     const prev_d = transformer.qsa_decode_gather_override;
@@ -364,8 +363,8 @@ test "qsaDecodeRowUsesBlocks: dense batched S=1 follows NAX + batched gather kil
 
     // Solo dense S=1 always uses block picks regardless of NAX.
     try std.testing.expect(qsaDecodeRowUsesBlocks(true, true, 1, 1, false, false));
-    // Batched dense S=1 on qwen4 follows naxAvailable().
-    try std.testing.expectEqual(naxAvailable(), qsaDecodeRowUsesBlocks(false, true, 1, 1, false, false));
+    // Batched dense S=1 on qwen4 follows the batched-gather switch on every arch.
+    try std.testing.expect(qsaDecodeRowUsesBlocks(false, true, 1, 1, false, false));
     // Quantized KV, S > 1, placed MTP head, or non-qwen4 decline.
     try std.testing.expect(!qsaDecodeRowUsesBlocks(false, true, 1, 1, false, true));
     try std.testing.expect(!qsaDecodeRowUsesBlocks(false, true, 1, 2, false, false));
@@ -798,13 +797,14 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     defer _ = mlx.mlx_array_free(k_raw);
     try mlx.check(mlx.mlx_slice(&k_raw, qk, &[_]c_int{ 0, 0, n_idx * idx_hd }, 3, &[_]c_int{ batch, seq_len, (n_idx + 1) * idx_hd }, 3, &strides3, 3, self.s));
 
-    const kv: c_int = offset + seq_len;
+    const scratch_placed = ctx.head_place != null and ctx.head_place.?.scratch_active;
+    const kv: c_int = if (scratch_placed) offset else offset + seq_len;
     entry.qsa_ratio = ratio;
     if (!qsaEntrySatisfiesForward(entry, offset)) return error.QsaHistoryGap;
     if (env.onCached(&prof_mod.qwen4_no_pooled_env, .QWEN4_NO_POOLED)) return error.QsaPooledRequired;
-    const nb: c_int = @divTrunc(kv, ratio);
     const nb_cached: c_int = if (entry.qsa_pooled.ctx != null) mlx.getShape(entry.qsa_pooled)[1] else 0;
-    if (nb > nb_cached) {
+    const nb: c_int = if (scratch_placed) nb_cached else @divTrunc(kv, ratio);
+    if (!scratch_placed and nb > nb_cached) {
         const leftover_n = offset - nb_cached * ratio;
         if (leftover_n < 0) return error.QsaHistoryGap;
         const held: c_int = if (entry.aux_state.ctx != null) mlx.getShape(entry.aux_state)[1] else 0;
@@ -841,7 +841,7 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
         try self.qsaAppendPooled(entry, new3, nb_cached);
     }
 
-    try self.qsaAppendKeys(entry, k_raw, offset);
+    if (!scratch_placed) try self.qsaAppendKeys(entry, k_raw, offset);
     var keys = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(keys);
     try mlx.check(mlx.mlx_array_set(&keys, entry.aux_state));
@@ -919,8 +919,8 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     // over dense KV (top-k blocks below `floor(live_end / ratio)`), avoiding a full-KV mask and SDPA.
     const want_blocks = qsaWantsBlocks(batch, kv, seq_len, ctx.cache.config.scheme == .affine) and ctx.head_place == null;
     const dec_row = qsaDecodeRowUsesBlocks(solo, self.qwen4 != null, batch, seq_len, ctx.head_place != null, ctx.cache.config.isQuant());
-    const placed_dec_row = solo and batch == 1 and seq_len == 1 and ctx.head_place != null and !ctx.cache.config.isQuant() and
-        nb > block_topk and qsaSelectKernelEnabled() and mlx.streamIsGpu(self.s);
+    const placed_dec_row = solo and batch == 1 and seq_len == 1 and ctx.head_place != null and
+        (ctx.head_place.?.scratch_active or (!ctx.cache.config.isQuant() and nb > block_topk and qsaSelectKernelEnabled() and mlx.streamIsGpu(self.s)));
     if (want_blocks or dec_row or placed_dec_row) {
         // Prefill: sorted per-row block indices for the gather kernel;
         // the dense [S, kv] mask is never built. Decode (S==1): the same

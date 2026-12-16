@@ -8,6 +8,8 @@ const dylib_abi = @import("../../abi/dylib.zig");
 const sdk_dylib = @import("../../sdk/dylib.zig");
 const conformance = @import("../../sdk/testing/conformance.zig");
 const loader = @import("loader.zig");
+const linux = @import("linux.zig");
+const on_linux = builtin.os.tag == .linux;
 const log = @import("../../sdk/util/log.zig");
 const common = @import("../../abi/common.zig");
 const model_abi = @import("../../abi/plugin.zig");
@@ -17,23 +19,33 @@ const FsPackDir = @import("../registry/pack_dir.zig").FsPackDir;
 
 const Allocator = std.mem.Allocator;
 
-pub const usage =
+pub const usage = std.fmt.comptimePrint(
     \\usage: mlx-serve plugin new <name> [--media|--quant|--engine] [--kit <dir>] [--dir <parent>]
-    \\       mlx-serve plugin check <file.dylib | plugin folder> [--model <dir>]
-    \\       mlx-serve plugin fixture <file.dylib | plugin folder> <dir>
-    \\       mlx-serve plugin install <file.dylib> [--yes]
+    \\       mlx-serve plugin check <file{[suffix]s} | plugin folder> [--model <dir>]
+    \\       mlx-serve plugin fixture <file{[suffix]s} | plugin folder> <dir>
+    \\       mlx-serve plugin install <file{[suffix]s}> [--yes]
     \\
     \\  new      A plugin folder from the kit's example (model, or --media / --quant / --engine). The kit is the
     \\           release's mlx-serve-plugin-kit tarball, extracted to --kit, $MLX_SERVE_KIT or ~/.mlx-serve/kit.
-    \\  check    Loads the dylib (a folder: its zig-out/lib/*.dylib) and runs the conformance suite on its fixture;
+    \\  check    Loads the {[library]s} (a folder: its zig-out/lib/*{[suffix]s}) and runs the conformance suite on its fixture;
     \\           with --model, also has it claim and parse the pack in <dir> (an engine: probe it), the pack
     \\           alone when it has no fixture.
     \\  fixture  Writes the plugin's own tiny pack (its conformance fixture) into <dir>, to serve.
-    \\  install  Copies it into ~/.mlx-serve/plugins/ with a receipt of its hash and signature. A downloaded
-    \\           (quarantined) file installs only once you confirm (--yes confirms). Plugins load at startup once
-    \\           Settings (~/.mlx-serve/plugins.json) switches them on.
+    \\{[install]s}
     \\
-;
+, .{
+    .suffix = loader.suffix,
+    .library = if (builtin.os.tag == .linux) "library" else "dylib",
+    .install = if (builtin.os.tag == .linux)
+        \\  install  Copies it into ~/.mlx-serve/plugins/ with a receipt of its hash. Only install trusted code.
+        \\           Linux has no quarantine prompt. Set "enabled": true in ~/.mlx-serve/plugins.json to load at startup.
+        \\           Keep settings private: run chmod go-w ~/.mlx-serve/plugins.json after creating it.
+    else
+        \\  install  Copies it into ~/.mlx-serve/plugins/ with a receipt of its hash and signature. A downloaded
+        \\           (quarantined) file installs only once you confirm (--yes confirms). Plugins load at startup once
+        \\           Settings (~/.mlx-serve/plugins.json) switches them on.
+    ,
+});
 
 /// The MLX this binary runs: a plugin built against another is refused.
 fn hostMlx() []const u8 {
@@ -60,9 +72,12 @@ pub fn cmdPlugin(gpa: Allocator, io: std.Io, args: []const []const u8) !void {
                 parent = args[i];
             } else return fail("plugin new: unknown argument '{s}'\n{s}", .{ args[i], usage });
         }
-        const kit_dir = kit orelse if (env.get(.MLX_SERVE_KIT)) |k| std.mem.span(k) else try loader.homePath(a, "kit");
+        const kit_dir = kit orelse if (env.get(.MLX_SERVE_KIT)) |k| std.mem.span(k) else loader.homePath(a, "kit") catch |e| {
+            if (on_linux) return fail("plugin new: {s}", .{linux.reason(e, .source)});
+            return e;
+        };
         const dest = new(io, a, args[1], kind, kit_dir, parent) catch |e| return fail("plugin new: {s}", .{newError(e)});
-        try out(io, "created {s}: `zig build` there writes zig-out/lib/lib{s}.dylib; `mlx-serve plugin check {s}` tests it\n", .{ dest, args[1], dest });
+        try out(io, "created {s}: `zig build` there writes zig-out/lib/lib{s}" ++ loader.suffix ++ "; `mlx-serve plugin check {s}` tests it\n", .{ dest, args[1], dest });
     } else if (std.mem.eql(u8, cmd, "check")) {
         var model: ?[]const u8 = null;
         var i: usize = 2;
@@ -95,8 +110,11 @@ pub fn cmdPlugin(gpa: Allocator, io: std.Io, args: []const []const u8) !void {
         for (args[2..]) |arg| {
             if (std.mem.eql(u8, arg, "--yes")) yes = true else return fail("plugin install: unknown argument '{s}'\n{s}", .{ arg, usage });
         }
-        const dir = try loader.homePath(a, "plugins");
-        const got = install(io, a, args[1], dir, if (yes) &confirmed else &askUser) catch |e| return fail("plugin install: {s}: {t}", .{ args[1], e });
+        const dir = loader.homePath(a, "plugins") catch |e| {
+            if (on_linux) return fail("plugin install: {s}", .{linux.reason(e, .directory)});
+            return e;
+        };
+        const got = install(io, a, args[1], dir, if (yes) &confirmed else &askUser) catch |e| return fail("plugin install: {s}: {s}", .{ args[1], fileError(e) });
         switch (got) {
             .ok => |r| try out(io, "installed {s} {s} ({s}) into {s}\n  sha256    {s}\n  signature {s}\nit loads at the next start once Settings switches plugins on\n", .{ r.name, r.version, r.kind, dir, r.sha256, r.signature }),
             .refused => |why| return fail("plugin install: {s}: {s}", .{ args[1], why }),
@@ -106,11 +124,15 @@ pub fn cmdPlugin(gpa: Allocator, io: std.Io, args: []const []const u8) !void {
 
 /// The dylib at `path` (or a plugin folder's), opened and negotiated, or the command's failure.
 fn opened(io: std.Io, a: Allocator, comptime cmd: []const u8, path: []const u8) !loader.Plugin {
-    const got = openForCheck(io, a, path) catch |e| return fail("plugin " ++ cmd ++ ": {s}: {t}", .{ path, e });
+    const got = openForCheck(io, a, path) catch |e| return fail("plugin " ++ cmd ++ ": {s}: {s}", .{ path, fileError(e) });
     return switch (got) {
         .ok => |p| p,
         .refused, .stale => |why| fail("plugin " ++ cmd ++ ": {s}: {s}", .{ path, why }),
     };
+}
+
+fn fileError(e: anyerror) []const u8 {
+    return if (on_linux) linux.reason(e, .source) else @errorName(e);
 }
 
 fn fail(comptime fmt: []const u8, args: anytype) error{PluginCommand} {
@@ -208,21 +230,21 @@ fn zon(a: Allocator, io: std.Io, name: []const u8, kit_rel: []const u8) ![]const
 
 /// `path` (a dylib, or a plugin folder holding one in zig-out/lib/), opened and negotiated; no receipt needed.
 fn openForCheck(io: std.Io, a: Allocator, path: []const u8) !loader.Opened {
-    const file = if (std.mem.endsWith(u8, path, ".dylib")) path else blk: {
+    const file = if (std.mem.endsWith(u8, path, loader.suffix)) path else blk: {
         const lib = try std.fs.path.join(a, &.{ path, "zig-out", "lib" });
         var dir = try std.Io.Dir.cwd().openDir(io, lib, .{ .iterate = true });
         defer dir.close(io);
         var it = dir.iterate();
         var found: ?[]const u8 = null;
-        while (try it.next(io)) |e| if (std.mem.endsWith(u8, e.name, ".dylib")) {
+        while (try it.next(io)) |e| if (std.mem.endsWith(u8, e.name, loader.suffix)) {
             if (found != null) return error.SeveralDylibs;
             found = try std.fs.path.join(a, &.{ lib, e.name });
         };
         break :blk found orelse return error.NoDylibBuilt;
     };
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, file, a, .limited(1 << 30));
-    defer a.free(bytes);
-    return loader.open(a, file, loader.sha256Hex(bytes), hostMlx());
+    var lib = try loader.Library.read(io, a, .cwd(), file, .source);
+    defer lib.close(io);
+    return loader.open(a, file, &lib, hostMlx());
 }
 
 /// The conformance suite on an opened plugin's own fixture.
@@ -356,26 +378,32 @@ pub const Installed = union(enum) { ok: loader.Receipt, refused: []const u8 };
 /// `<name>.json`, its receipt. A quarantined `src` is confirmed (`confirm`) before anything of it is opened. `a`
 /// should be an arena.
 pub fn install(io: std.Io, a: Allocator, src: []const u8, dir: []const u8, confirm: Confirm) !Installed {
-    if (!std.mem.endsWith(u8, src, ".dylib")) return .{ .refused = "not a .dylib" };
-    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, src, a, .limited(1 << 30));
+    if (!std.mem.endsWith(u8, src, loader.suffix)) return .{ .refused = "not a " ++ loader.suffix };
+    const bytes = try loader.readFile(io, a, .cwd(), src, .limited(1 << 30), .source);
     const hash = loader.sha256Hex(bytes);
     const signature = loader.signatureOf(io, a, src);
     if (quarantined(a, src) and !confirm(io, .{ .path = src, .sha256 = &hash, .signature = signature }))
         return .{ .refused = "is quarantined (downloaded) and was not confirmed: check where it came from, then rerun with --yes" };
-    var plugins = try std.Io.Dir.cwd().createDirPathOpen(io, dir, .{});
+    var plugins = if (on_linux) linux.openDir(io, dir, true) catch |e|
+        return .{ .refused = try std.fmt.allocPrint(a, "{s}: {s}", .{ dir, linux.reason(e, .directory) }) }
+    else
+        try std.Io.Dir.cwd().createDirPathOpen(io, dir, .{});
     defer plugins.close(io);
     var rnd: [8]u8 = undefined;
     io.random(&rnd);
-    const tmp_name = try std.fmt.allocPrint(a, ".install-{x}.dylib", .{std.mem.readInt(u64, &rnd, .little)});
-    try plugins.writeFile(io, .{ .sub_path = tmp_name, .data = bytes });
-    const p = switch (try loader.open(a, try std.fs.path.join(a, &.{ dir, tmp_name }), hash, hostMlx())) {
+    const tmp_name = try std.fmt.allocPrint(a, ".install-{x}" ++ (if (on_linux) "" else loader.suffix), .{std.mem.readInt(u64, &rnd, .little)});
+    var lib: loader.Library = .{ .sha256 = hash };
+    if (on_linux) {
+        lib.file = try linux.stage(io, plugins, tmp_name, bytes, hash);
+    } else {
+        try plugins.writeFile(io, .{ .sub_path = tmp_name, .data = bytes });
+    }
+    defer lib.close(io);
+    defer plugins.deleteFile(io, tmp_name) catch {};
+    const p = switch (try loader.open(a, try std.fs.path.join(a, &.{ dir, tmp_name }), &lib, hostMlx())) {
         .ok => |p| p,
-        .refused, .stale => |why| {
-            plugins.deleteFile(io, tmp_name) catch {};
-            return .{ .refused = why };
-        },
+        .refused, .stale => |why| return .{ .refused = why },
     };
-    try plugins.rename(tmp_name, plugins, try std.fmt.allocPrint(a, "{s}.dylib", .{p.name()}), io);
     var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
     const source = if (std.Io.Dir.cwd().realPathFile(io, src, &abs_buf)) |n| abs_buf[0..n] else |_| src;
     const types = try a.alloc([]const u8, p.manifest.claims.len);
@@ -385,7 +413,24 @@ pub fn install(io: std.Io, a: Allocator, src: []const u8, dir: []const u8, confi
     const options = try a.alloc(loader.ReceiptOption, p.manifest.declaredOptions().len);
     for (p.manifest.declaredOptions(), options) |o, *r| r.* = .{ .name = o.name.slice(), .kind = o.kind, .default = o.default_value.slice(), .help = o.help.slice() };
     const receipt: loader.Receipt = .{ .name = p.name(), .kind = @tagName(p.manifest.kind), .version = p.version(), .sha256 = try a.dupe(u8, &hash), .signature = signature, .source = try a.dupe(u8, source), .model_types = types, .models = models, .options = options };
-    try plugins.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}.json", .{p.name()}), .data = try std.json.Stringify.valueAlloc(a, receipt, .{}) });
+    return publish(io, a, plugins, tmp_name, receipt);
+}
+
+fn publish(io: std.Io, a: Allocator, plugins: std.Io.Dir, tmp_name: []const u8, receipt: loader.Receipt) !Installed {
+    const name = receipt.name;
+    const json = try std.json.Stringify.valueAlloc(a, receipt, .{});
+    if (json.len > loader.Receipt.max_bytes) return .{ .refused = try std.fmt.allocPrint(
+        a,
+        "install receipt exceeds the {d}-byte limit ({d} bytes). Shorten option defaults or help text and rebuild the plugin",
+        .{ loader.Receipt.max_bytes, json.len },
+    ) };
+    if (on_linux) {
+        linux.publish(io, a, plugins, tmp_name, name, json) catch |e|
+            return .{ .refused = try std.fmt.allocPrint(a, "cannot publish library and receipt: {s}", .{linux.reason(e, .installed)}) };
+    } else {
+        try plugins.rename(tmp_name, plugins, try std.fmt.allocPrint(a, "{s}" ++ loader.suffix, .{name}), io);
+        try plugins.writeFile(io, .{ .sub_path = try std.fmt.allocPrint(a, "{s}.json", .{name}), .data = json });
+    }
     return .{ .ok = receipt };
 }
 
@@ -428,15 +473,20 @@ test "plugin install: a file that is not a plugin is refused and leaves nothing 
     defer tmp.cleanup();
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const root = buf[0..try tmp.dir.realPath(testing.io, &buf)];
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "junk.dylib", .data = "junk" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "junk" ++ loader.suffix, .data = "junk" });
     const dir = try std.fs.path.join(a, &.{ root, "plugins" });
-    const got = try install(testing.io, a, try std.fs.path.join(a, &.{ root, "junk.dylib" }), dir, &confirmed);
+    const src = try std.fs.path.join(a, &.{ root, "junk" ++ loader.suffix });
+    if (on_linux) {
+        try tmp.dir.setFilePermissions(testing.io, "junk.so", .fromMode(0o775), .{});
+        try testing.expect(std.mem.startsWith(u8, (try openForCheck(testing.io, a, src)).refused, "does not load: "));
+    }
+    const got = try install(testing.io, a, src, dir, &confirmed);
     try testing.expect(std.mem.startsWith(u8, got.refused, "does not load: "));
     var plugins = try tmp.dir.openDir(testing.io, "plugins", .{ .iterate = true });
     defer plugins.close(testing.io);
     var it = plugins.iterate();
     try testing.expect(try it.next(testing.io) == null);
-    try testing.expectEqualStrings("not a .dylib", (try install(testing.io, a, root, dir, &confirmed)).refused);
+    try testing.expectEqualStrings("not a " ++ loader.suffix, (try install(testing.io, a, root, dir, &confirmed)).refused);
 }
 
 test "plugin install: a quarantined file the user declines is refused before it is copied or opened" {
@@ -459,4 +509,27 @@ test "plugin install: a quarantined file the user declines is refused before it 
     try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "plugins", .{}));
     // Confirmed, it goes on to be opened (and this one is not a plugin).
     try testing.expect(std.mem.startsWith(u8, (try install(testing.io, a, src, dir, &confirmed)).refused, "does not load: "));
+}
+
+test "plugin install: an oversized receipt leaves the installed library and receipt intact" {
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const lib = "toy" ++ loader.suffix;
+    const original: loader.Receipt = .{ .name = "toy", .kind = "model", .sha256 = &loader.sha256Hex("original") };
+    const before = try std.json.Stringify.valueAlloc(a, original, .{});
+    try tmp.dir.writeFile(io, .{ .sub_path = lib, .data = "original" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "toy.json", .data = before });
+    try tmp.dir.writeFile(io, .{ .sub_path = "staged", .data = "update" });
+    const value: [1024]u8 = @splat('x');
+    var options: [64]loader.ReceiptOption = undefined;
+    for (&options, 0..) |*o, i| o.* = .{ .name = try std.fmt.allocPrint(a, "TOY_{d}", .{i}), .kind = .text, .default = &value };
+    const result = try publish(io, a, tmp.dir, "staged", .{ .name = "toy", .kind = "model", .sha256 = &loader.sha256Hex("update"), .options = &options });
+    try testing.expect(result == .refused);
+    try testing.expect(std.mem.indexOf(u8, result.refused, "receipt exceeds") != null);
+    try testing.expectEqualStrings("original", try tmp.dir.readFileAlloc(io, lib, a, .unlimited));
+    try testing.expectEqualStrings(before, try tmp.dir.readFileAlloc(io, "toy.json", a, .unlimited));
 }

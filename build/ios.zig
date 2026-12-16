@@ -80,6 +80,7 @@ fn addLib(b: *std.Build, version: []const u8, ios_include: []const u8, slice: Sl
 
     const c_modules: libs.CModules = .init(b, ios_target, .ReleaseFast);
     mod.addIncludePath(.{ .cwd_relative = ios_include });
+    mod.addImport("server_root", mod);
     mod.addImport("stb", c_modules.stb);
     mod.addImport("webp", c_modules.webp);
     libs.addVendoredSources(b, mod);

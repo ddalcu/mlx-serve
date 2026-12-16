@@ -34,6 +34,18 @@ export PATH="$PWD/.zig-toolchain:$PATH"
 zig build -Doptimize=ReleaseFast                     # always ReleaseFast; Debug is 2-4x slower
 ```
 
+### Incremental builds on macOS
+
+Run `zig build check` for a type check of the server and tests without LLVM code generation.
+Use `zig build -Doptimize=ReleaseFast --summary all` for a runnable server.
+Look for `success` beside a compiled object and `cached` beside reused ones.
+
+macOS builds the host, MLX engine, engine modules and plugin groups separately by default.
+Zig rebuilds every object that imports a changed file, including through a test block.
+Keep the build flags and cache directory the same between runs.
+`-Dunit-groups=N` caps plugin groups. The default selects up to eight groups, or twelve on Macs with at least 12 cores and 48 GiB of RAM.
+Use `-Dunits=false` to compare with a single compilation unit.
+
 ## Linux and Windows (NVIDIA)
 
 Every release attaches `mlx-serve-linux-x64-cuda13.tar.gz` (RTX 20 to 50 series) and `mlx-serve-linux-arm64-cuda13.tar.gz` (GH200, Jetson Thor, DGX Spark). They need an NVIDIA driver 580 or newer, the CUDA 13 toolkit, cuDNN 9, OpenBLAS/LAPACKE, libwebp and the Avahi dns_sd compat library. Unpack into an empty folder (the tarball has no top-level directory) and run `zig-out/bin/mlx-serve`; it finds its libraries next to itself.

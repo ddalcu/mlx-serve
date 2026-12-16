@@ -230,12 +230,12 @@ jobs:
           echo "ver=$(xcodebuild -version | tr ' \n' '--')" >> "$GITHUB_OUTPUT"
           echo "sdk=$(xcrun --show-sdk-build-version)" >> "$GITHUB_OUTPUT"
 
-      # Dependencies (NIO, MCP, SwaTex) are most of a cold Swift
+      # Dependencies (NIO, MCP) are most of a cold Swift
       # build and only change with Package.resolved / Package.swift. Our own
       # sources get fresh mtimes from checkout, so MLXCore always recompiles.
       - name: SwiftPM cache key
         id: swiftkey
-        run: echo "key=swiftpm-ci-${{ hashFiles('app/Package.resolved', 'scripts/patch-swatex-font-lookup.sh') }}-${{ steps.xcode.outputs.ver }}-${{ steps.xcode.outputs.sdk }}-${{ hashFiles('app/Package.swift') }}" >> "$GITHUB_OUTPUT"
+        run: echo "key=swiftpm-ci-${{ hashFiles('app/Package.resolved') }}-${{ steps.xcode.outputs.ver }}-${{ steps.xcode.outputs.sdk }}-${{ hashFiles('app/Package.swift') }}" >> "$GITHUB_OUTPUT"
 
       - name: Restore SwiftPM build
         id: swiftpm
@@ -244,10 +244,10 @@ jobs:
           path: app/.build
           key: ${{ steps.swiftkey.outputs.key }}
           restore-keys: |
-            swiftpm-ci-${{ hashFiles('app/Package.resolved', 'scripts/patch-swatex-font-lookup.sh') }}-${{ steps.xcode.outputs.ver }}
+            swiftpm-ci-${{ hashFiles('app/Package.resolved') }}-${{ steps.xcode.outputs.ver }}
 
       # Do not force one Swift language mode through the dependency graph.
-      # Each package's manifest owns its mode (SwaTex requires Swift 6.1).
+      # Each package's manifest owns its mode.
       # Debug build only; the release build is release.yml's.
       - name: Build Swift app and tests
         id: compile
@@ -255,19 +255,7 @@ jobs:
         env:
           CACHE_MATCHED: ${{ steps.swiftpm.outputs.cache-matched-key }}
         run: |
-          # Catch a drifted SwaTex font-lookup patch here rather than at release
-          # time (issue #233). Mirrors app/build.sh.
-          RESOLVED_OK=false
           if [ -n "$CACHE_MATCHED" ] && python3 ../scripts/swiftpm_checkouts_match.py; then
-            RESOLVED_OK=true
-          fi
-          if [ "$RESOLVED_OK" = "true" ]; then
-            echo "SwiftPM checkouts match Package.resolved; skipping swift package resolve"
-          else
-            swift package resolve
-          fi
-          bash ../scripts/patch-swatex-font-lookup.sh .build/checkouts/SwaTex
-          if [ "$RESOLVED_OK" = "true" ]; then
             swift build --build-tests --skip-update
           else
             swift build --build-tests

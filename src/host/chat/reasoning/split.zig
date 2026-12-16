@@ -8,6 +8,7 @@ const thinkOpenTagLenAt = @import("think_tags.zig").thinkOpenTagLenAt;
 const indexOfThinkOpenTag = @import("think_tags.zig").indexOfThinkOpenTag;
 const indexOfThinkCloseTag = @import("think_tags.zig").indexOfThinkCloseTag;
 const indexOfChannelCloseTag = @import("think_tags.zig").indexOfChannelCloseTag;
+const nextCleanReasoningChunk = @import("think_tags.zig").nextCleanReasoningChunk;
 const trimLeakedToolMarkup = @import("../tools/markup_trim.zig").trimLeakedToolMarkup;
 const trimTrailingThinkClosersFor = @import("think_tags.zig").trimTrailingThinkClosersFor;
 const stripTrailingThinkOpenFor = @import("think_tags.zig").stripTrailingThinkOpenFor;
@@ -37,6 +38,19 @@ pub fn splitThinkBlockFor(text: []const u8, thinking: bool, opened_by_template: 
         break :blk if (t.len > 0) t else null;
     } else null;
     return .{ .reasoning_content = reasoning, .content = trimLeakedToolMarkup(split.content) };
+}
+
+/// Content slice for a gated-stream EOS flush: restores leading whitespace
+/// trimmed by `splitThinkBlock` when visible content already started and
+/// nothing but whitespace preceded `split.content` in `flush_text`.
+pub fn streamTailContent(flush_text: []const u8, split: ThinkSplit, content_started: bool) []const u8 {
+    if (!content_started or split.content.len == 0) return split.content;
+    const base = @intFromPtr(flush_text.ptr);
+    const cur = @intFromPtr(split.content.ptr);
+    if (cur <= base or cur > base + flush_text.len) return split.content;
+    const lead = flush_text[0 .. cur - base];
+    if (std.mem.trim(u8, lead, "\n ").len != 0) return split.content;
+    return flush_text[0 .. (cur - base) + split.content.len];
 }
 
 /// First match of a client stop string at or after `from` that the split delivers as
@@ -247,6 +261,7 @@ pub fn normalizeEmbeddedThinkBlocksFor(allocator: std.mem.Allocator, text: []con
     var style_set = false;
     var closed_blocks: usize = 0;
     var first_block_leading = false;
+    var has_interior_channel_thought = false;
     var pos: usize = 0;
 
     // Template-opened leading block: a close tag BEFORE any opener (Qwen
@@ -255,7 +270,9 @@ pub fn normalizeEmbeddedThinkBlocksFor(allocator: std.mem.Allocator, text: []con
     if (nextThinkCloseFor(text, 0, dialect)) |lc| {
         const open_pos = if (nextThinkOpenFor(text, 0, dialect)) |o| o.pos else text.len;
         if (lc.pos < open_pos) {
-            try reasoning_parts.append(allocator, std.mem.trim(u8, text[0..lc.pos], "\n "));
+            const part = std.mem.trim(u8, text[0..lc.pos], "\n ");
+            if (std.mem.indexOf(u8, part, "<|channel>thought") != null) has_interior_channel_thought = true;
+            try reasoning_parts.append(allocator, part);
             style = lc.style;
             style_set = true;
             closed_blocks += 1;
@@ -275,13 +292,29 @@ pub fn normalizeEmbeddedThinkBlocksFor(allocator: std.mem.Allocator, text: []con
             .ctrl => CTRL_THINK_CLOSE,
         };
         const close_pos = std.mem.indexOfPos(u8, text, o.after, close_tag) orelse {
-            // Unclosed trailing opener — leave verbatim for the trailing-strip
-            // logic in splitThinkBlock.
+            // An unclosed thought block containing nested `<|channel>thought`
+            // markers gets only those interior markers stripped; otherwise keep
+            // the trailing unclosed opener verbatim for trailing-strip logic.
+            if (closed_blocks == 0 and o.style == .channel and
+                std.mem.indexOfPos(u8, text, o.after, "<|channel>thought") != null)
+            {
+                var out = std.ArrayList(u8).empty;
+                errdefer out.deinit(allocator);
+                try out.appendSlice(allocator, text[0..o.after]);
+                var cur: usize = 0;
+                const tail = text[o.after..];
+                while (nextCleanReasoningChunk(tail, &cur)) |chunk| {
+                    try out.appendSlice(allocator, chunk);
+                }
+                return try out.toOwnedSlice(allocator);
+            }
             try content_parts.append(allocator, text[pos..]);
             break;
         };
         try content_parts.append(allocator, text[pos..o.pos]);
-        try reasoning_parts.append(allocator, std.mem.trim(u8, text[o.after..close_pos], "\n "));
+        const part = std.mem.trim(u8, text[o.after..close_pos], "\n ");
+        if (std.mem.indexOf(u8, part, "<|channel>thought") != null) has_interior_channel_thought = true;
+        try reasoning_parts.append(allocator, part);
         if (!style_set) {
             style = o.style;
             style_set = true;
@@ -291,9 +324,9 @@ pub fn normalizeEmbeddedThinkBlocksFor(allocator: std.mem.Allocator, text: []con
         pos = if (o.style == .channel) skipContentChannelTag(text, close_pos + close_tag.len) else close_pos + close_tag.len;
     }
 
-    // Rewrite only when a closed block exists beyond the single leading one.
+    // Rewrite only when merging blocks or cleaning interior `<|channel>thought`.
     if (closed_blocks == 0) return null;
-    if (closed_blocks == 1 and first_block_leading) return null;
+    if (closed_blocks == 1 and first_block_leading and !has_interior_channel_thought) return null;
 
     var out = std.ArrayList(u8).empty;
     errdefer out.deinit(allocator);
@@ -306,7 +339,10 @@ pub fn normalizeEmbeddedThinkBlocksFor(allocator: std.mem.Allocator, text: []con
     for (reasoning_parts.items) |r| {
         if (r.len == 0) continue;
         if (!first) try out.appendSlice(allocator, "\n\n");
-        try out.appendSlice(allocator, r);
+        var cur: usize = 0;
+        while (nextCleanReasoningChunk(r, &cur)) |chunk| {
+            try out.appendSlice(allocator, chunk);
+        }
         first = false;
     }
     try out.appendSlice(allocator, switch (style) {
@@ -829,4 +865,47 @@ test "splitThinkBlockFor: dialect scoping blocks foreign splitters and thinking=
     const bare_split = splitThinkBlockKeepingMarkupFor(bare_reopen, true, true, .bare_think);
     try testing.expectEqualStrings("plan", bare_split.reasoning_content.?);
     try testing.expectEqualStrings("Use <think> and </think>", bare_split.content);
+}
+
+test "normalizeEmbeddedThinkBlocks strips interior <|channel>thought re-opened inside reasoning" {
+    const a = testing.allocator;
+    {
+        const raw = "<|channel>thought\nFirst step.\n<|channel>thought\nSecond step.<channel|>The answer is 42.";
+        const norm = (try normalizeEmbeddedThinkBlocks(a, raw)) orelse return error.ExpectedNormalization;
+        defer a.free(norm);
+        const split = splitThinkBlock(norm, true, false);
+        try testing.expectEqualStrings("The answer is 42.", split.content);
+        try testing.expect(std.mem.indexOf(u8, split.reasoning_content.?, "<|channel>thought") == null);
+        try testing.expectEqualStrings("First step.\nSecond step.", split.reasoning_content.?);
+    }
+    {
+        const raw = "I'll start.\n<|channel>thought\nNeed context.\n<|channel>thought\nCheck directory.";
+        const norm = (try normalizeEmbeddedThinkBlocks(a, raw)) orelse return error.ExpectedNormalization;
+        defer a.free(norm);
+        const split = splitThinkBlock(norm, true, false);
+        try testing.expectEqualStrings("I'll start.", split.content);
+        try testing.expect(std.mem.indexOf(u8, split.reasoning_content.?, "<|channel>thought") == null);
+        try testing.expectEqualStrings("Need context.\nCheck directory.", split.reasoning_content.?);
+    }
+}
+
+test "streamTailContent preserves mid-stream leading whitespace only when nothing preceded content" {
+    // Mid-stream held prose keeps its leading space or newline.
+    const spaced = " <function=search> starts a call.";
+    try testing.expectEqualStrings(spaced, streamTailContent(spaced, splitThinkBlock(spaced, true, false), true));
+    // Start of turn still trims leading whitespace to match non-stream splitThinkBlock.
+    try testing.expectEqualStrings("<function=search> starts a call.", streamTailContent(spaced, splitThinkBlock(spaced, true, false), false));
+
+    const nl = "\n<function=search> y";
+    try testing.expectEqualStrings(nl, streamTailContent(nl, splitThinkBlock(nl, true, false), true));
+
+    // Leading think block or channel opener is never restored as whitespace.
+    const after_think = "<think>plan</think>\nanswer";
+    try testing.expectEqualStrings("answer", streamTailContent(after_think, splitThinkBlock(after_think, true, false), true));
+    const after_chan = " <|channel>\nanswer";
+    try testing.expectEqualStrings("answer", streamTailContent(after_chan, splitThinkBlock(after_chan, true, false), true));
+
+    // Empty content (e.g. scrubbed markup) never flushes dangling leading whitespace.
+    const scrubbed = " <function=Write></function>";
+    try testing.expectEqualStrings("", streamTailContent(scrubbed, splitThinkBlock(scrubbed, true, false), true));
 }
