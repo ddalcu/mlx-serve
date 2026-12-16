@@ -4,8 +4,8 @@ name: Linux
 # same one-shot script a developer runs:
 #   x64:   RTX 20-50 series (Turing sm_75, Ampere/Ada sm_86, Blackwell sm_120)
 #   arm64: GH200 (sm_90), Jetson Thor (sm_110), DGX Spark / GB10 (sm_121)
-# GitHub's runners have no GPU, so this
-# is a compile-and-link gate plus a downloadable build, not a runtime test.
+# GitHub's runners have no GPU. CUDA builds check linking and exports.
+# The Linux plugin loader tests run separately with libc alone.
 #
 # Every slow input is cached by what produced it: the stage scripts stamp their
 # outputs with the same inputs the cache keys hash, so a hit skips the stage
@@ -49,6 +49,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       zig: ${{ steps.scope.outputs.zig }}
+      plugins: ${{ steps.scope.outputs.plugins }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -62,10 +63,20 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           if [ "$EVENT" != "pull_request" ] || ! git rev-parse --verify -q HEAD^2 > /dev/null; then
-            echo "zig=true" | tee -a "$GITHUB_OUTPUT"
+            printf 'zig=true\nplugins=true\n' | tee -a "$GITHUB_OUTPUT"
             exit 0
           fi
           git diff --name-only HEAD^1 HEAD | tee /dev/stderr | bash scripts/ci-changes.sh | tee -a "$GITHUB_OUTPUT"
+
+  plugin-trust:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.plugins == 'true') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/fetch-zig.sh
+      - run: bash tests/test_plugin_trust_linux.sh
 
   cuda:
     needs: changes
@@ -182,6 +193,10 @@ jobs:
 
       - name: Build
         run: ./scripts/build-linux.sh
+
+      - name: Check outside plugin exports
+        if: needs.changes.outputs.plugins == 'true'
+        run: bash tests/test_plugin_trust_linux.sh zig-out/bin/mlx-serve
 
       # Warm-run trade-off: linker_allow_shlib_undefined skips transitive CUDA shared-lib resolution at link time,
       # so readelf -d verifies direct DT_NEEDED + RUNPATH on every run while ldd checks transitive deps on cold runs.

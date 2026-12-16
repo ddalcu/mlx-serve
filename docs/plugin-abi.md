@@ -2274,7 +2274,7 @@ One setting (`Manifest.options`).
 
 | Field | Type | Default | |
 |---|---|---|---|
-| `name` | `Str` |  | The plugin's name upper-cased, `_`, then [A-Z0-9_] (`optionNameOk`), never `MLX_`, `MTL_`, `METAL_` or `DYLD_`. Two plugins whose names nest (`foo`, `foo_bar`) can still declare one name: the loader sets it for the first. |
+| `name` | `Str` |  | The plugin's name upper-cased, `_`, then [A-Z0-9_] (`optionNameOk`). Reserved prefixes are `MLX_`, `MTL_`, `METAL_` and `DYLD_`. Linux also reserves the prefixes `LD_`, `CUDA_`, `NCCL_` and the exact names `GLIBC_TUNABLES`, `GCONV_PATH` and `LOCPATH`. The first plugin to set a shared option wins. |
 | `kind` | `OptionKind` |  |  |
 | `default_value` | `Str` | `.{}` | The plugin's own value when none is set ("" when it names none), else a value of `kind` (`valueOk`). |
 | `help` | `Str` | `.{}` | One line the app shows under the name. |
