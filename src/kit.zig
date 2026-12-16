@@ -186,6 +186,7 @@ pub const blocks = struct {
         pub const int8_attn = @import("sdk/blocks/dit/int8_attn.zig");
         pub const w8a8 = @import("sdk/blocks/dit/w8a8.zig");
         pub const w8a8_bill = @import("sdk/blocks/dit/w8a8_bill.zig");
+        pub const row_split = @import("sdk/blocks/dit/row_split.zig");
     };
     pub const embedding = @import("sdk/blocks/embedding.zig");
     pub const linear = struct {

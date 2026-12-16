@@ -1,4 +1,4 @@
-//! A two-Mac group's wire protocol (fixed int32[8] control messages, then any payload tensor) and the link a plugin's
+//! A Thunderbolt group's wire protocol (fixed int32[8] control messages, then any payload tensor) and the link a plugin's
 //! split job talks over, as the engine's cluster hands it (`engines/mlx/cluster/distributed.zig`).
 
 const mlx = @import("../../mlx/ffi.zig");
@@ -12,26 +12,32 @@ pub const OP_H3_END: i32 = 6;
 /// The host unloaded the pair's model: the worker frees its part and waits for the next plan.
 pub const OP_RELEASE: i32 = 8;
 
-/// The other rank of a two-Mac group.
+/// A plugin's view of the group: control messages and tensors between rank 0 and each worker.
 pub const Link = struct {
     ctx: *const anyopaque,
     vt: *const VTable,
+    rank: u32,
+    size: u32,
 
     pub const VTable = struct {
-        send_op: *const fn (ctx: *const anyopaque, m: Msg) anyerror!void,
-        recv_op: *const fn (ctx: *const anyopaque) anyerror!Msg,
+        send_op: *const fn (ctx: *const anyopaque, m: Msg, dst: u32) anyerror!void,
+        recv_op: *const fn (ctx: *const anyopaque, src: u32) anyerror!Msg,
         send_now: *const fn (ctx: *const anyopaque, x: mlx.mlx_array, dst: u32) anyerror!void,
         recv_now: *const fn (ctx: *const anyopaque, shape: []const c_int, dtype: mlx.mlx_dtype, src: u32) anyerror!mlx.mlx_array,
-        all_gather: *const fn (ctx: *const anyopaque, x: mlx.mlx_array) anyerror!mlx.mlx_array,
     };
 
-    /// A control message to the other rank.
-    pub fn sendOp(self: *const Link, m: Msg) !void {
-        return self.vt.send_op(self.ctx, m);
+    /// A control message to rank `dst`.
+    pub fn sendOp(self: *const Link, m: Msg, dst: u32) !void {
+        return self.vt.send_op(self.ctx, m, dst);
     }
 
-    pub fn recvOp(self: *const Link) !Msg {
-        return self.vt.recv_op(self.ctx);
+    /// Rank 0: `m` to every worker.
+    pub fn sendOpAll(self: *const Link, m: Msg) !void {
+        for (1..self.size) |k| try self.sendOp(m, @intCast(k));
+    }
+
+    pub fn recvOp(self: *const Link, src: u32) !Msg {
+        return self.vt.recv_op(self.ctx, src);
     }
 
     /// `x` sent and complete before this returns.
@@ -41,10 +47,5 @@ pub const Link = struct {
 
     pub fn recvNow(self: *const Link, shape: []const c_int, dtype: mlx.mlx_dtype, src: u32) !mlx.mlx_array {
         return self.vt.recv_now(self.ctx, shape, dtype, src);
-    }
-
-    /// Every rank's `x` stacked on axis 0 in rank order; the shapes must match.
-    pub fn allGather(self: *const Link, x: mlx.mlx_array) !mlx.mlx_array {
-        return self.vt.all_gather(self.ctx, x);
     }
 };

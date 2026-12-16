@@ -2,7 +2,11 @@
 
 ## Unreleased
 
+- **EmbeddingGemma 2 processes bf16 batches faster on GB10 and the RTX 5060 Ti** — compiling four NVRTC modules increases first-load time to `/health` from about 0.8 s to 3.9 s, and restarts read them from the disk cache.
+- **Dense BF16 MoE prefill is faster on NVIDIA Blackwell (GB10, RTX 5060 Ti)**; its different reduction order can change generated text.
+- Linux can build the plugin kit and load trusted `.so` plugins when enabled, with the signer recorded as `unknown` and no quarantine prompt.
 - **A GLP control vector steers Qwen4 at launch (`--glp`) or from Model Settings.** A GGUF of per-layer directions (the [GLP spec](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md)) is projected out of each layer's output on every request — Model Settings keeps one vector per model, `--glp-alpha` sets the launch strength and `/props` reports what is armed — and a file the reader cannot apply as written, or a model that cannot take it, is refused by name instead of steered another way or served unsteered.
+- **A MiniMax-H3 pack that cannot stay loaded between jobs splits its video steps across a Thunderbolt pair too.** The 4-bit FL2VA pack on two 36 GB Macs used to run each job on the host alone.
 - **`stream_experts` streams DeepSeek-V4.1's release experts (MXFP4) as shipped.** A pack whose routed experts kept the release's MXFP4 weights used to refuse the setting (`StreamedPackDtype`), so the lossless pack could only load whole.
 - **DeepSeek-V4.1 no longer answers the odd cached-prefix prompt with NaN logits.** Two of its decode kernels in flight together shared one arrival counter, so about one request in a thousand that resumed from the prefix cache returned `<｜begin▁of▁sentence｜>` with null logprobs.
 - **`/v1/completions` logprobs keep every alternative that is part of a character.** Fragments of a multi-byte character (Hindi, Korean, emoji) all read `\ufffd`, so `top_logprobs` repeated the key and a client kept only the last one; they are now spelled `bytes:\xNN`, as OpenAI does.

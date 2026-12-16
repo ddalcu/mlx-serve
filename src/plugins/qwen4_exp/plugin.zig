@@ -3,6 +3,7 @@
 //! head) runs `forwardQwen4With` and the batched GDN tick on each slot's caches.
 
 const std = @import("std");
+const KVQuantConfig = @import("../../sdk/blocks/attention/kv_quant.zig").KVQuantConfig;
 const abi = @import("../../abi/plugin.zig");
 const quant_abi = @import("../../abi/quant.zig");
 const sdk = @import("../../sdk/root.zig");
@@ -224,6 +225,15 @@ fn headMxfp8Setting(settings_json: []const u8) ?bool {
     return parsed.value.lm_head_mxfp8;
 }
 
+fn kvBitsSetting(settings_json: []const u8) u64 {
+    if (settings_json.len == 0) return 16;
+    const S = struct { kv_quant: ?std.json.Value = null };
+    const parsed = std.json.parseFromSlice(S, gpa, settings_json, .{ .ignore_unknown_fields = true }) catch return 16;
+    defer parsed.deinit();
+    const kv = KVQuantConfig.fromJsonValue(parsed.value.kv_quant orelse return 16) orelse return 16;
+    return if (kv.isQuant()) kv.bits else 16;
+}
+
 /// The trunk module keeps the loader's whole map (folds and n-gram shards included): the engine's own when the
 /// driver loaded it with this config (`Resident.take`), else read here. The vision tower stays the engine's.
 fn loadModel(ctx: *const abi.LoadCtx) !*Model {
@@ -249,16 +259,18 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         }
         switch (part) {
             .span => |sp| try m.cfg.applyLayerSpan(sp),
-            .shard => |sh| try m.cfg.applyShard(sh),
-            .remote => {},
+            .shard, .remote => {},
         }
     };
+    // A tensor rank's map holds its slice of every expert, on rank 0 and on a worker alike.
+    if (taken != null and ctx.tp_size > 1) try m.cfg.applyShard(.{ .rank = ctx.tp_rank, .size = ctx.tp_size });
     model.resolveWeightPrefix(&m.cfg, &m.weights);
     m.trunk = try trunk_load.load(io, gpa, &m.cfg, &m.weights, .{
         .head_mxfp8 = lmHeadMxfp8On(headMxfp8Setting(ctx.settings_json.slice()), null, mlx.cudaIntegrated(), true, m.cfg.quant_bits),
         .ctx = ctx,
         .trunk_quant = config.of(ctx.parsed).trunk_quant,
         .expert_quant = config.of(ctx.parsed).expert_quant,
+        .kv_bits = kvBitsSetting(ctx.settings_json.slice()),
     });
     errdefer m.trunk.deinit();
     const requested = prompt_int8.requested(config.of(ctx.parsed), ctx.settings_json.slice());
@@ -317,11 +329,14 @@ fn tokenArray(f: *const abi.Forward, slots: usize) !Array {
         try mlx.check(mlx.mlx_array_set(&a, .{ .ctx = f.ids.ctx }));
         return a;
     }
-    var buf: [4096]i32 = undefined;
+    // A tensor split's ranks pass host ids for every chunk, prompt chunks wider than the stack buffer included.
+    var stack: [4096]i32 = undefined;
     const t = f.tokens.slice();
-    if (t.len > buf.len or t.len != slots * f.rows) return error.TokenCount;
-    for (t, 0..) |id, k| buf[k] = @intCast(id);
-    return mlx.mlx_array_new_data(&buf, &[_]c_int{ @intCast(slots), @intCast(f.rows) }, 2, .int32);
+    if (t.len != slots * f.rows) return error.TokenCount;
+    const buf = if (t.len <= stack.len) stack[0..t.len] else try gpa.alloc(i32, t.len);
+    defer if (t.len > stack.len) gpa.free(buf);
+    for (t, buf) |id, *b| b.* = @intCast(id);
+    return mlx.mlx_array_new_data(buf.ptr, &[_]c_int{ @intCast(slots), @intCast(f.rows) }, 2, .int32);
 }
 
 fn batchOps(d: device.Device, positions: []const u32) i32 {
@@ -671,6 +686,18 @@ test "qwen4_exp resident bill: an embedded n-gram table's payload is not residen
     try std.testing.expectEqual(@as(u64, 1000), out);
 }
 
+test "qwen4_exp tokenArray: a tensor rank's host ids for a prompt chunk wider than 4096 rows are one [1, n] array" {
+    var toks: [5119]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i);
+    const f: abi.Forward = .{ .mode = .prefill, .rows = toks.len, .tokens = .of(&toks) };
+    const ids = try tokenArray(&f, 1);
+    defer _ = mlx.mlx_array_free(ids);
+    try std.testing.expectEqualSlices(c_int, &.{ 1, toks.len }, mlx.getShape(ids));
+    try mlx.check(mlx.mlx_array_eval(ids));
+    const got = (mlx.mlx_array_data_int32(ids) orelse return error.TestUnexpectedResult)[0..toks.len];
+    for (got, 0..) |id, i| try std.testing.expectEqual(@as(i32, @intCast(i)), id);
+}
+
 test {
     _ = config;
     _ = bill_mod;
@@ -858,4 +885,15 @@ test "qwen4 W8A8 retains packed weights and honors accelerator refusal in the re
     c.hidden_size = 2560;
     try t.expect(residentBytes(&p, .{}, .{}, 137, &bytes).isOk());
     try t.expectEqual(137, bytes);
+}
+
+test "qwen4 kvBitsSetting: parses active kv_quant wire names" {
+    // Bar: wire names "4" and "8" select quantized bit widths; "off", absent, or invalid fall back to 16.
+    const t = std.testing;
+    try t.expectEqual(@as(u64, 16), kvBitsSetting(""));
+    try t.expectEqual(@as(u64, 16), kvBitsSetting("{}"));
+    try t.expectEqual(@as(u64, 16), kvBitsSetting("{\"kv_quant\":\"off\"}"));
+    try t.expectEqual(@as(u64, 8), kvBitsSetting("{\"kv_quant\":\"8\"}"));
+    try t.expectEqual(@as(u64, 4), kvBitsSetting("{\"kv_quant\":\"4\"}"));
+    try t.expectEqual(@as(u64, 16), kvBitsSetting("{\"kv_quant\":\"bogus\"}"));
 }

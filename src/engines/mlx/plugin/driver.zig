@@ -23,6 +23,7 @@ const Resident = @import("../../../sdk/weights/resident.zig").Resident;
 const mtp_nax_profile = @import("../spec/mtp_nax_profile.zig");
 const firstRowExactMiss = @import("../../../sdk/quant/ternary.zig").firstRowExactMiss;
 const FsPackDir = @import("../../../host/registry/pack_dir.zig").FsPackDir;
+const configuredKvQuantFor = @import("../../../host/http/server.zig").configuredKvQuantFor;
 const moduleShell = @import("../modules/shell.zig").moduleShell;
 const dsv41VisionKey = @import("../../../sdk/weights/load.zig").dsv41VisionKey;
 const KVCache = @import("../kv/cache.zig").KVCache;
@@ -172,8 +173,8 @@ pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
     }
     const ctx = @import("../admission/context.zig").manualServed(config);
     if (ctx > 0) w.print("{s}\"ctx_size\":{d}", .{ if (w.end > 1) "," else "", ctx }) catch unreachable;
-    if (config.caps().owns_decode_state and config.caps().streamed_weights) {
-        const kv = @import("../../../host/http/server.zig").configuredKvQuantFor(config);
+    const kv = configuredKvQuantFor(config);
+    if (kv.scheme != .off or (config.caps().owns_decode_state and config.caps().streamed_weights)) {
         w.print("{s}\"kv_quant\":\"{s}\"", .{ if (w.end > 1) "," else "", kv.wireName() }) catch unreachable;
     }
     w.writeByte('}') catch unreachable;
@@ -1150,7 +1151,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     var grant: abi.ContextGrant = .{};
     const abi_span: abi.LayerSpan = if (config.dist_span) |sp| .{ .first = sp.start, .count = sp.len() } else .{};
     const tp_peer: ?*distributed.Peer = if (worker_dist == null and config.dist_shard != null and
-        plugin_config.supportsTensor(config, config.dist_shard.?.size) and distributed.serves(model_dir))
+        distributed.lockstepTensor(config, config.dist_shard.?.size) and distributed.serves(model_dir))
         if (distributed.peer()) |p| (if (p.mode == .tensor) p else null) else null
     else
         null;
@@ -1470,6 +1471,16 @@ fn forwardDistPipeline(
         log.err("[plugin] {s}: dist pre-hop forward returned no 3-D hidden rows\n", .{table.name.slice()});
         return error.PluginForwardFailed;
     }
+    // Nothing reads this chunk's result: the workers fill their caches and rank 0 goes on to the next chunk.
+    if (f.logits == .none and !f.want_hidden and f.mode == .prefill and f.capture_layers.len == 0) {
+        defer _ = mlx.mlx_array_free(h_pre);
+        hopper.feedOnly(h_pre, offset) catch |err| {
+            freeOut(&empty_out, captured);
+            return err;
+        };
+        out.owed = out_pre.owed;
+        return;
+    }
     const h_back = blk: {
         defer _ = mlx.mlx_array_free(h_pre);
         break :blk hopper.hop(h_pre, offset) catch |err| {
@@ -1545,6 +1556,8 @@ fn forwardDistTensor(
     var f_tp = f.*;
     f_tp.tokens = .of(toks);
     f_tp.ids = .{};
+    // The drain below evaluates the step at once: host work deferred past it would land after its reads.
+    f_tp.defer_host = false;
     if (f_tp.logits == .none) f_tp.want_hidden = true;
     const v = table.forward(m, &f_tp, out);
     if (!v.isOk()) {
@@ -1628,7 +1641,9 @@ fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ab
     // The ANE prefill programs (`--ane-prefill`) serve prompt chunks only.
     row.offload = if (mode == .prefill and xfm.ane_prefill != null) xfm.aneOffload() else null;
     const want_hidden = !head or ctx.capture_hidden != null or ctx.capture_hidden_all != null;
-    const drop_logits = head and ctx.no_logits and module and !capture and !ctx.spec_verify and !want_hidden;
+    // A pipeline's cache-only chunk never reads its result, so it never waits for the ring's return (`forwardDistPipeline`).
+    const pipelined = if (b.dist_peer) |p| p.mode == .pipeline else false;
+    const drop_logits = head and ctx.no_logits and (module or pipelined) and !capture and !ctx.spec_verify and !want_hidden;
     row.*.rows = rows;
     row.base = base;
     row.head = head;
@@ -3554,6 +3569,13 @@ test "plugin driver: dist pipeline runs Stage 1 -> hop -> Stage 3 with clean own
         last_offset: usize = 0,
         fail: bool = false,
 
+        feeds: u32 = 0,
+
+        fn feedOnly(self: *@This(), _: Array, offset: usize) !void {
+            self.feeds += 1;
+            self.last_offset = offset;
+        }
+
         fn hop(self: *@This(), h: Array, offset: usize) !Array {
             self.calls += 1;
             self.last_offset = offset;
@@ -3599,6 +3621,23 @@ test "plugin driver: dist pipeline runs Stage 1 -> hop -> Stage 3 with clean own
         const hidden: Array = .{ .ctx = out.hidden.ctx };
         try mlx.check(mlx.mlx_array_eval(hidden));
         try t.expectApproxEqAbs(@as(f32, 12.0), mlx.mlx_array_data_float32(hidden).?[0], 1e-6);
+    }
+
+    // A cache-only chunk feeds the ring and returns: no hop, no Stage 3, nothing for the caller to settle.
+    {
+        var mm: MockModel = .{};
+        var hopper: MockHopper = .{};
+        var out: abi.ForwardOut = .{};
+        var f = base_f;
+        f.logits = .none;
+        f.want_hidden = false;
+        try forwardDistPipeline(&MockModel.table, &mm, &MockModel.dist_hooks, &f, 9, &hopper, &out, &.{});
+        try t.expectEqual(@as(u32, 1), mm.stage1_calls);
+        try t.expectEqual(@as(u32, 1), hopper.feeds);
+        try t.expectEqual(@as(u32, 0), hopper.calls);
+        try t.expectEqual(@as(u32, 0), mm.stage3_calls);
+        try t.expectEqual(@as(usize, 9), hopper.last_offset);
+        try t.expect(out.logits.ctx == null and out.hidden.ctx == null);
     }
 
     // Stage 1 failure skips hop and Stage 3.

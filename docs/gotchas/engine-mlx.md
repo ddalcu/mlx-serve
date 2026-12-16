@@ -1467,6 +1467,9 @@ the out-of-table `<|audio|>` id for a stand-in in `f.tokens`, but the engine sen
 (`Forward.ids`) and leaves `tokens` empty, so the swap never ran, the splice never matched and the rows were dropped.
 Fix: the swap covers both forms. Rule: a plugin that reads or rewrites ids handles `f.ids` as well as `f.tokens`.
 Guard: the splice proof runs the same prefill through host tokens and through a device array and demands equal logits.
+The MTP head gathers the shifted prompt again when appending history. Letting it read the out-of-table ID produced
+only zero drafts on a quantized pack. Both gathers now use the same substitution. The MTP proof compares the cached
+keys for an audio token and its stand-in, using distinct in-range IDs so a missed swap fails safely.
 
 ### An embeddings request killed a DeepSeek-V4.1 server
 Defect: `POST /v1/embeddings` against a loaded DeepSeek-V4.1 logged `[mlx] expected a non-empty mlx_array` twice, then

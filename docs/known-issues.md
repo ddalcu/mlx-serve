@@ -61,8 +61,6 @@ Declared today:
 - **`gpt_oss` YaRN `truncate: false`** is ignored; check against mlx-lm.
 - **A loop cut inside a buffered tool call delivers nothing** on a tools request (the cut lands before the call
   resolves).
-- **Streaming gate gaps**: a bare Hermes `<function=` opener with no `<tool_call>` can leak through the stream gate,
-  and a re-opened `<|channel>thought` inside reasoning is not re-latched.
 - **K2-Horizon** with a JSON schema keeps thinking off.
 - **A sliding ring drops rows past window + 2048** (`laguna`, `flint`, `gpt_oss`, `gemma4`): a
   prefix-cache hit restores only where the entry still holds the window behind the match (`ringFloor`); on the SSD

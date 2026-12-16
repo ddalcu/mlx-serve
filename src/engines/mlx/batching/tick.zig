@@ -89,6 +89,10 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
             slot.markError("no_generator");
             continue;
         };
+        if (gen.done or gen.step >= gen.max_tokens) {
+            finishSlot(sch, slot, if (gen.done) gen.finish_reason else "length");
+            continue;
+        }
         if (gen.has_pending_logits or gen.has_pending_token) {
             const emitted = gen.drainPipelineForBatch(slot.allocator) catch |err| {
                 slot.markError(@errorName(err));

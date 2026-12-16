@@ -207,7 +207,7 @@ pub fn gdnVerifyRows(self: *Trunk, inputs: []const mlx.mlx_array, entries: []con
 }
 
 fn qwen4MergedVerifyWidth(self: *const Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx) ?c_int {
-    if (self.dist_tp != null or self.qwen4 == null or !mlx.streamIsGpu(self.s)) return null;
+    if (self.tp != null or self.qwen4 == null or !mlx.streamIsGpu(self.s)) return null;
     if (token_rows.len < 2 or token_rows.len > MAX_BATCH_ROWS or token_rows.len != ctxs.len) return null;
     const w0 = mlx.getShape(token_rows[0]);
     if (w0.len != 2 or w0[0] != 1 or w0[1] < 2) return null;
