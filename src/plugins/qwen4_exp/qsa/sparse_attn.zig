@@ -527,8 +527,8 @@ pub fn qsaSparseAttn(
 }
 
 /// `qsaSparseAttn` under an explicit width floor (the batched decode floor for S=1 rows of a batch).
-/// One view and block list per q batch row: 2..4 quantized or 2..12 dense (NAX) S=1 slots share one
-/// launch, exactly as N solo launches.
+/// One view and block list per q batch row: 2..4 quantized or 2..12 dense (NAX) slots share
+/// one launch, exactly as N solo launches, at decode (S=1) and verify (S<15) widths alike.
 pub fn qsaSparseAttnFloor(
     s: mlx.mlx_stream,
     q_rope: mlx.mlx_array,
@@ -551,7 +551,7 @@ pub fn qsaSparseAttnFloor(
     // `min_s` keeps a lone decode row on `qsaDecodeGatherAttn` (a batched step lowers it);
     // prefill keeps `gatherQsa256`; a dense cache follows `qsaAttnDenseEnabled`.
     if (!qsaSparseAttnServes(kv_view.has_quant_triple, seq_len, min_s)) return null;
-    if (qs[0] != n or qs[3] != 256 or (n > 1 and seq_len != 1)) return null;
+    if (qs[0] != n or qs[3] != 256) return null;
     if (mlx.mlx_array_dtype(q_rope) != .bfloat16) return null;
     if (mlx.mlx_array_dtype(blocks[0]) != .int32) return null;
     const bs = mlx.getShape(blocks[0]);
@@ -580,7 +580,7 @@ pub fn qsaSparseAttnFloor(
         if (dense and v.has_split_prefix) return null;
         const kin = (if (dense) (if (v.has_quant_triple) null else qsaAttnDenseInputs(v)) else qsaAttnQuantInputs(v)) orelse return null;
         if (blk.ctx == null or mlx.mlx_array_dtype(blk) != .int32 or !std.mem.eql(c_int, mlx.getShape(blk), bs)) return null;
-        if (kin.bits != kvin.bits or kin.gs != kvin.gs or kin.h_kv != h_kv or kin.kv < 1 or v.kv_cap < kin.kv) return null;
+        if (kin.bits != kvin.bits or kin.gs != kvin.gs or kin.h_kv != h_kv or kin.kv < seq_len or v.kv_cap < kin.kv) return null;
         for (kin.arrays[0..kin.n], kvin.arrays[0..kvin.n]) |x, x0| if (mlx.mlx_array_size(x) < 8 or mlx.mlx_array_dtype(x) != mlx.mlx_array_dtype(x0)) return null;
         if (dense) for (kin.arrays[0..2]) |x| {
             if (mlx.arrayStridesIfAvailable(x)) |st| {
@@ -697,7 +697,7 @@ pub fn qsaSparseAttnFloor(
         _ = mlx.mlx_array_free(meta_arr);
     };
     if (n > 1) {
-        // The kernel computes the q and block offsets itself: q [N, Hq, 1, 256] and blocks [N, 1, KB], contiguous.
+        // The kernel computes the q and block offsets itself: q [N, Hq, S, 256] and blocks [N, S, KB], contiguous.
         try mlx.check(mlx.mlx_contiguous(&qc, q_rope, false, s));
         const bvec = mlx.mlx_vector_array_new_data(blocks.ptr, n);
         defer _ = mlx.mlx_vector_array_free(bvec);

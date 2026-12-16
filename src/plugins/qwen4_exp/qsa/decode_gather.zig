@@ -269,16 +269,17 @@ pub fn qsaBatchedGatherAttn(
     if (out_arms.len != 0 and out_arms.len != n) return error.QsaBatchedGatherLen;
     const fused_min_s = if (n >= 2 and seq_len == 1) qsaAttnBatchedMinS() else qsaAttnMinS();
     const standin_sdpa = qwen4Standin().attn_sdpa;
-    // S=1 slots on block lists share one fused launch; a decline falls through to the per-slot arms.
+    // Slots on block lists share one fused launch at decode and verify widths; a decline falls
+    // through to the per-slot arms.
     const all_blocks = for (blocks, 0..) |b, i| {
         if (b.ctx == null or (i < masks.len and masks[i].ctx != null)) break false;
     } else true;
-    if (n >= 2 and seq_len == 1 and all_blocks and !standin_sdpa) {
+    if (n >= 2 and all_blocks and !standin_sdpa) {
         const chunk_max: usize = if (views[0].has_quant_triple) 4 else sparse_attn.QSA_ATTN_DSLOTS_MAX;
         if (chunk_max > 1) {
             if (n <= chunk_max) {
                 if (try qsaSparseAttnFloor(s, q_rope, views, blocks, ratio, attn_scale, fused_min_s)) |out| {
-                    for (out_arms) |*a| a.* = .decode_gather;
+                    for (out_arms) |*a| a.* = if (seq_len == 1) .decode_gather else .verify_gather;
                     return out;
                 }
             } else {
@@ -322,7 +323,7 @@ pub fn qsaBatchedGatherAttn(
                     errdefer _ = mlx.mlx_array_free(stacked);
                     try mlx.check(mlx.mlx_concatenate_axis(&stacked, vec, 0, s));
                     for (chunks[0..built_c]) |c| _ = mlx.mlx_array_free(c);
-                    for (out_arms) |*a| a.* = .decode_gather;
+                    for (out_arms) |*a| a.* = if (seq_len == 1) .decode_gather else .verify_gather;
                     return stacked;
                 }
                 for (chunks[0..built_c]) |c| _ = mlx.mlx_array_free(c);
@@ -773,6 +774,86 @@ test "qsa batched gather S=1: two or more slots take the fused kernel exactly as
         const lone = try qsaBatchedGatherAttn(ta, s, qs[0], views[0..1], blks[0..1], &.{}, ratio, scale, &.{});
         defer _ = mlx.mlx_array_free(lone);
         try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(lone, lone_ref, s));
+    }
+}
+
+test "qsa batched gather S=2 and S=4 packed: N=2..4 slots share one fused launch, bit-identical to solo fused" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const ta = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x51_0B48);
+    const rnd = prng.random();
+    const ratio: c_int = 4;
+    const kb: c_int = 64;
+    const kvs = [_]c_int{ 3004, 3002, 3777, 3333 };
+    const scale: f32 = 1.0 / 16.0;
+    const qcfg = kv_quant.KVQuantConfig.affine(8);
+
+    for ([_]c_int{ 2, 4 }) |seq| {
+        var ks: [4]mlx.mlx_array = undefined;
+        var vs: [4]mlx.mlx_array = undefined;
+        var qviews: [4]DenseKVView = undefined;
+        var caches: [4]KVCache = undefined;
+        var qviews4: [4]DenseKVView = undefined;
+        var caches4: [4]KVCache = undefined;
+        var blks: [4]mlx.mlx_array = undefined;
+        var hosts: [4][]i32 = undefined;
+        var qs: [4]mlx.mlx_array = undefined;
+        for (0..4) |i| {
+            ks[i] = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kvs[i], 256 }, s);
+            vs[i] = try attn256RandBf16(rnd, &[_]c_int{ 1, 2, kvs[i], 256 }, s);
+            caches[i] = try KVCache.initWithConfig(ta, 1, qcfg);
+            qviews[i] = try qsaAttnCacheFixture(ta, s, ks[i], vs[i], kvs[i], @divTrunc(kvs[i], 2), qcfg, &caches[i]);
+            caches4[i] = try KVCache.initWithConfig(ta, 1, kv_quant.KVQuantConfig.affine(4));
+            qviews4[i] = try qsaAttnCacheFixture(ta, s, ks[i], vs[i], kvs[i], @divTrunc(kvs[i], 2), kv_quant.KVQuantConfig.affine(4), &caches4[i]);
+            hosts[i] = try qsaVerifyBlocksHost(ta, rnd, seq, kvs[i], kb, ratio);
+            blks[i] = mlx.mlx_array_new_data(hosts[i].ptr, &[_]c_int{ 1, seq, kb }, 3, .int32);
+            qs[i] = try attn256RandBf16(rnd, &[_]c_int{ 1, 24, seq, 256 }, s);
+        }
+        defer for (0..4) |i| {
+            _ = mlx.mlx_array_free(ks[i]);
+            _ = mlx.mlx_array_free(vs[i]);
+            qviews[i].deinit();
+            caches[i].deinit();
+            qviews4[i].deinit();
+            caches4[i].deinit();
+            _ = mlx.mlx_array_free(blks[i]);
+            ta.free(hosts[i]);
+            _ = mlx.mlx_array_free(qs[i]);
+        };
+        for (qviews, qviews4, kvs) |v, v4, kv| try std.testing.expect(v.kv_cap > kv and v4.kv_cap > kv);
+
+        for ([_]*const [4]DenseKVView{ &qviews, &qviews4 }) |views| {
+            for ([_]c_int{ 16, 8, 1 }) |nsp| {
+                sparse_attn.qsa_attn_nsplit_override = nsp;
+                defer sparse_attn.qsa_attn_nsplit_override = null;
+                var solos: [4]mlx.mlx_array = undefined;
+                for (0..4) |i| solos[i] = (try qsaSparseAttnFloor(s, qs[i], views[i..][0..1], blks[i..][0..1], ratio, scale, 1)) orelse return error.SparseAttnDeclined;
+                defer for (solos) |o| {
+                    _ = mlx.mlx_array_free(o);
+                };
+                for (2..5) |n| {
+                    var qn = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(qn);
+                    const qvec = mlx.mlx_vector_array_new_data(&qs, n);
+                    defer _ = mlx.mlx_vector_array_free(qvec);
+                    try mlx.check(mlx.mlx_concatenate_axis(&qn, qvec, 0, s));
+                    var want = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(want);
+                    const wvec = mlx.mlx_vector_array_new_data(&solos, n);
+                    defer _ = mlx.mlx_vector_array_free(wvec);
+                    try mlx.check(mlx.mlx_concatenate_axis(&want, wvec, 0, s));
+                    // One packed launch builds one new config; a per-slot fallback would reuse (+0).
+                    const builds = qsaAttnCfgBuilds();
+                    var arms: [4]QsaArm = @splat(.mask);
+                    const got = try qsaBatchedGatherAttn(ta, s, qn, views[0..n], blks[0..n], &.{}, ratio, scale, arms[0..n]);
+                    defer _ = mlx.mlx_array_free(got);
+                    try std.testing.expectEqual(builds + 1, qsaAttnCfgBuilds());
+                    try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(got, want, s));
+                    for (arms[0..n]) |a| try std.testing.expectEqual(QsaArm.verify_gather, a);
+                }
+            }
+        }
     }
 }
 

@@ -349,6 +349,17 @@ Defect: (measured null) wider blocks raise acceptance and lose throughput. Measu
 TFLOP/s. Lifting the fused GDN row cap from 9 changed output bytes (the fused `beta` differs from `mlx_sigmoid` by one
 bf16 ulp on rare inputs), so "bit-identical at S 1..9" there is a sampling result, not a proof.
 
+### Merged verify is warmup-only on qwen4; every live verify round is solo by policy
+Defect: (measured null) S>1 `qsaMaskBatched` calls reading a tail-length `cache_len` (~24) and declining block
+production looked like the merged verify dropping `qsa_blocks` while solo calls got full frames. Measured (2026-12-16
+M1 Ultra, 8x ~7.7k-token MTP streams): every batched-mask call precedes Model ready (spec-warmup on ~22-token
+synthetic ctxs, where `kv<=budget -> dense` is correct); post-ready all 2545 `qsaMaskFromQk` calls are `batch=1` at
+the absolute `cache_len` with full-frame blocks. Cause: `spec.policy.mtp_group_solo` sends every qwen4_exp MTP slot
+to `runSingleDecodeTick`, and `qwen4MergedVerifyWidth` declines width>1 to row-axis regardless, so `ctx.batch_slots`
+(the S>1 batched mask stage) is unreachable. Fix: the dslots/slots kernel preludes read `qL = q_shape[2]` and the
+`n>=2 seq_len==1` gate is lifted, so block-listed verify rows pack into one launch (bit-identical to N solos,
+`qsa batched gather S=2 and S=4 packed`); re-enabling grouped verify still needs a fresh grouped-vs-solo measure.
+
 ### A sampled draft proposal must use the shortlist the rerank built
 Defect: at temperature 1 on Flash Next the greedy proposal accepted 0.50/0.22/0.09 per index on prose; the sampled
 proposal lifted acceptance 7-12 points and netted zero because it dropped the coarse shortlist for the full 675 MB
