@@ -478,6 +478,7 @@ fn stepSpec(comptime name: []const u8, part: Part, served: []const Shape, tiled:
 }
 
 pub fn register(set: *kc.Set) !void {
+    // Gates 1-4 require the Metal rig, so CUDA can register only launch limits here.
     // The CUDA scan uses no shared memory and fits even at the register limit.
     const sm = kc.limits.target(121).?;
     const scan = kc.limits.CudaLaunch{ .name = "msv_mamba2_scan", .threads = @import("mamba2_cuda.zig").threads };

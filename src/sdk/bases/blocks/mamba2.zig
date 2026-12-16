@@ -36,10 +36,10 @@ pub const Mamba2 = struct {
         dt_min: f32,
         dt_max: f32,
 
-        fn inner(geo: Geo) c_int {
+        pub fn inner(geo: Geo) c_int {
             return geo.heads * geo.head_dim;
         }
-        fn convDim(geo: Geo) c_int {
+        pub fn convDim(geo: Geo) c_int {
             return geo.inner() + 2 * geo.groups * geo.state;
         }
     };
@@ -74,7 +74,7 @@ pub const Mamba2 = struct {
     fn fused(w: *const Weights, c: *Ctx, proj: Array) !?Array {
         const g = c.g;
         const geo = w.geo;
-        if (mamba2_cuda.supported(g.s, geo.heads, geo.head_dim, geo.groups, geo.state, ops.dtype(proj)))
+        if (mamba2_cuda.supported(g.s, geo, ops.dtype(proj)))
             return try chain(w, c, proj, true);
         const conv_in = (try kv.state(c, .conv)) orelse try g.zeros(&.{ 1, geo.kernel - 1, geo.convDim() }, ops.dtype(proj));
         const scan = (try kv.state(c, .ssm)) orelse try g.zeros(&.{ 1, geo.heads, geo.head_dim, geo.state }, .float32);
@@ -136,7 +136,7 @@ pub const Mamba2 = struct {
         const D = try g.expandDims(w.D, 1);
 
         if (cuda_scan) {
-            const out = try mamba2_cuda.scan(g, conv_out, dt, try g.exp(try g.mul(A, dt)), scan, c.capture_spec);
+            const out = try mamba2_cuda.scan(g, geo, conv_out, dt, try g.exp(try g.mul(A, dt)), scan, c.capture_spec);
             try saveStates(c, out.states, geo);
             const y = try g.add(out.y, try g.mul(x_h, D));
             return gated(g, gate, try g.reshape(y, &.{ 1, s, inner }), ops.dtype(x_h));
