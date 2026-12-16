@@ -21,8 +21,8 @@ pub fn continueFinalMessageRequested(root: std.json.ObjectMap, messages: []const
 
 /// Why this model cannot serve a continuation, or null when it can.
 ///
-/// ds4 renders through the embedded engine's OWN template, which lives inside
-/// the engine and is unreachable from this process — there is nowhere to append
+/// An engine that owns its template (`Caps.owns_template`) renders through it
+/// inside the engine and is unreachable from this process — there is nowhere to append
 /// the partial reply, so a continuation there would silently render it as
 /// history and open a second assistant turn.
 ///
@@ -140,7 +140,7 @@ test "continuationRejectReason names the embedded engine, and only it" {
     // An MLX checkpoint renders through our own Jinja, so the prefill has
     // somewhere to go.
     try std.testing.expect(continuationRejectReason(false) == null);
-    // ds4 does not, and the refusal has to SAY so — the reason is what a
+    // An engine-owned template does not, and the refusal has to SAY so — the reason is what a
     // client reads instead of the answer it asked for.
     const reason = continuationRejectReason(true) orelse return error.NoReason;
     try std.testing.expect(std.mem.indexOf(u8, reason, "continue_final_message") != null);

@@ -279,18 +279,17 @@ pub fn isMmprojGgufBasename(basename: []const u8) bool {
 /// the Swift `DownloadManager.isGgufSidecar` — the macOS app lists every quant
 /// in a folder as a separately selectable model, so the two must agree on which
 /// files are models or the app offers one the server can't load.
-/// True for an MTP draft-head GGUF — the llama.cpp / ds4 speculative-decode
-/// sidecar (e.g. `DeepSeek-V4-Flash-MTP-Q4K-Q8_0-F32.gguf`). NOT loadable as a
-/// chat model: it's a dependency of the main quant, loaded beside it by the ds4
-/// engine for a faster decode. Matched as a delimited `-MTP-` token so a real
+/// True for an MTP draft-head GGUF — a speculative-decode sidecar
+/// (e.g. `DeepSeek-V4-Flash-MTP-Q4K-Q8_0-F32.gguf`). NOT loadable as a
+/// chat model: it's a dependency of the main quant, loaded beside it for a
+/// faster decode. Matched as a delimited `-MTP-` token so a real
 /// model that merely contains the letters "mtp" isn't caught.
 pub fn isMtpGgufBasename(basename: []const u8) bool {
     if (!std.mem.endsWith(u8, basename, ".gguf")) return false;
     // Delimited tokens only, so a chat quant whose scheme name merely
     // contains the letters can't match. Covers the legacy MTP draft head
     // (`…-MTP-….gguf`) AND the 0731 DSpark stage bundle
-    // (`DeepSeek-V4-Flash-DSpark-support.gguf`) — ds4 loads either via the
-    // same --mtp slot and classifies by tensors. Swift mirror:
+    // (`DeepSeek-V4-Flash-DSpark-support.gguf`). Swift mirror:
     // DownloadManager.isGgufSidecar — keep in sync.
     return std.ascii.startsWithIgnoreCase(basename, "mtp-") or // llama.cpp convert --mtp
         std.ascii.startsWithIgnoreCase(basename, "dspark-") or // Unsloth's DeepSeek-V4.1 stage bundle
@@ -319,7 +318,7 @@ pub fn firstMtpGgufIn(io: std.Io, allocator: std.mem.Allocator, dir_path: []cons
     return firstGgufIn(io, allocator, dir_path, skip, isMtpGgufBasename);
 }
 
-/// True for a vision tower GGUF shipped beside a language model: an `mmproj-*` file, or ds4's `*-Vision.gguf`
+/// True for a vision tower GGUF shipped beside a language model: an `mmproj-*` file, or the DS4 converter's `*-Vision.gguf`
 /// (a suffix only: `Llama-3.2-11B-Vision-Instruct-Q4_K_M.gguf` is a model).
 pub fn isVisionGgufBasename(basename: []const u8) bool {
     const tail = "-vision.gguf";

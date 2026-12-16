@@ -36,6 +36,10 @@ pub fn prefillEvalCadenceApplies(seq_len: c_int) bool {
 /// not in the residual's graph, so `mlx_array_eval(h)` alone would leave it lazy
 /// and still holding its chunk parent. Re-appending an evaluated array is free.
 pub fn evalCadencePoint(h: mlx.mlx_array, ssm_entries: ?[]SSMCacheEntry) !void {
+    return submitCadencePoint(h, ssm_entries, false);
+}
+
+pub fn submitCadencePoint(h: mlx.mlx_array, ssm_entries: ?[]SSMCacheEntry, enqueue: bool) !void {
     const vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(vec);
     _ = mlx.mlx_vector_array_append_value(vec, h);
@@ -53,7 +57,7 @@ pub fn evalCadencePoint(h: mlx.mlx_array, ssm_entries: ?[]SSMCacheEntry) !void {
         return;
     }
     checkpoint.cadence_conv_eval_count += extra;
-    try mlx.check(mlx.mlx_eval(vec));
+    try mlx.check(if (enqueue) mlx.mlx_async_eval(vec) else mlx.mlx_eval(vec));
 }
 
 /// Decode-side intra-step async-eval ladder.
@@ -80,8 +84,7 @@ pub fn evalCadencePoint(h: mlx.mlx_array, ssm_entries: ?[]SSMCacheEntry) !void {
 /// 512-token prompt / 128 decode steps, medians of 2:
 ///   off 39.88 | stride 8 40.22 | 4 40.37 | 2 41.08 | 1 41.49 ms/token
 /// Monotonically worse as the stride tightens, so it ships off (`Transformer.decode_async_ladder` 0) except on
-/// qwen4_exp batched decode (`QWEN4_DECODE_ASYNC_LADDER_DEFAULT`). Only decode-width forwards ladder: a spec-verify
-/// or prefill forward already has enough GPU work per layer to keep the device busy.
+/// qwen4_exp batched decode and short single-stream verification on dual-die NAX.
 
 // A PREFILL-side async-eval ladder (mlxfast-challenge prefillLadder:
 // asyncEval every 3rd-4th layer at seq >= 512) was ported and measured
@@ -97,9 +100,10 @@ pub fn ladderStep(self: *Transformer, h: mlx.mlx_array, layer_idx: usize, seq_le
 }
 
 pub fn ladderStepMulti(arrs: []const mlx.mlx_array, stride: u32, layer_idx: usize, seq_len: c_int) void {
-    if (seq_len != 1) return;
-    if (stride == 0) return;
-    if ((layer_idx + 1) % stride != 0) return;
+    if (seq_len == 1 and stride != 0 and (layer_idx + 1) % stride == 0) submitLadder(arrs, stride);
+}
+
+pub fn submitLadder(arrs: []const mlx.mlx_array, stride: u32) void {
     const vec = mlx.mlx_vector_array_new_data(arrs.ptr, arrs.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     // Best-effort: a failed async eval is a missed overlap, never a wrong

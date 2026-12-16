@@ -98,8 +98,7 @@ WITHOUT_PLD="$(edit_task)"
 assert_contains "edit task answers" 'result' "$WITH_PLD"
 if [ "$WITH_PLD" = "$WITHOUT_PLD" ]; then ok "PLD output equals --no-pld"; else bad "PLD output equals --no-pld" "$(diff <(echo "$WITH_PLD") <(echo "$WITHOUT_PLD") | head -5)"; fi
 
-# 6. --engine llama turns the MLX engine off for the same file: not for the ds4-only archs, which llama.cpp cannot
-#    open (`engine_pick.preferredEngine`; a split set of them has no embedded engine at all).
+# 6. --engine llama turns the MLX engine off for the same file: not for the archs llama.cpp cannot open.
 stop
 ARCH="$(python3 -I - "$MODEL" <<'PY'
 import struct, sys

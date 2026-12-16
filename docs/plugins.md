@@ -118,7 +118,7 @@ The deeper the seam, the less of our stack the model gets for free. Use the shal
 | Speech output (`abi.SpeechHooks`, `Parsed.speech`) | a frame of codes from the trunk's last hidden row, a frame's input rows (`Forward.embeds`), a streaming codec | the text/speech/interleaved slot machine (`engines/mlx/generate/speech.zig`), sampling windows, `.audio` events, OpenAI `modalities`, `/v1/audio/speech` + transcriptions | LFM3-Audio, Omni (`src/plugins/lfm3/speech.zig`) |
 
 Deepest of all, an **engine plugin** (`plugin new --engine`, the kit's `_example_engine`, [plugin-engine.md](plugin-engine.md)) is a whole engine of its own behind
-`abi/engine.zig`, the table ds4 (raw Metal), llama.cpp and the Neural Engine sit behind: it owns the weights, KV,
+`abi/engine.zig`, the table llama.cpp and the Neural Engine sit behind: it owns the weights, KV,
 batching, sampling and its GPU runtime, and never calls MLX (its MLX pin is not read). The host keeps HTTP and every API
 surface, the template, tool calls, reasoning and stops (unless the engine declares `owns_tokenizer` / `owns_template`),
 queueing and admission (its `load_bytes` is the bill). It serves only the model folders its manifest names
@@ -139,7 +139,7 @@ file stands in for a model directory.
   `kernels`, over `src/mlx/ffi.zig`; `format.zig` is its quant table.
 - **Glue.** `src/sdk/quant/gguf/claim.zig` holds four entry points:
   - `servablePath` takes a `.gguf` only when its arch, tokenizer, tensor types and tensor names are all known.
-    Anything else stays with llama.cpp or ds4.
+    Anything else stays with llama.cpp.
   - `sidecar(which)` returns the `config.json` / `tokenizer.json` / `tokenizer_config.json` /
     `generation_config.json` a model directory would hold. `parseConfig`, `loadTokenizer` and `loadChatConfig` read
     it.

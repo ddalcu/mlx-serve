@@ -36,7 +36,7 @@ const CacheImportRequest = requests.CacheImportRequest;
 const CacheImportOutcome = requests.CacheImportOutcome;
 
 /// Most slots one batched decode tick advances.
-pub const MAX_BATCH_GROUP = 32;
+pub const MAX_BATCH_GROUP = @import("../../sdk/bases/run.zig").MAX_BATCH_ROWS;
 
 /// Why a slot decodes serially beside company (`decode_serial_total{reason}`).
 pub const BatchVerdict = enum {
@@ -193,12 +193,6 @@ pub const Scheduler = struct {
     mtp_head_kv_quant: bool,
     mtp_depth: u32,
     llama: LlamaSettings,
-    /// Launch-flag ds4 speculative settings, retained for cold loads (same
-    /// class as `mtp_enabled` above — `--no-ds4-mtp` / `--dspark` must
-    /// survive an on-demand GGUF load, not just the `--model` primary).
-    ds4_mtp: bool,
-    ds4_dspark: bool,
-    ds4_ssd_streaming: bool,
     /// `--ane-prefill`, retained for cold loads (same class as `mtp_enabled`).
     ane_prefill: bool,
     ane: bool,
@@ -380,7 +374,7 @@ pub const Scheduler = struct {
     /// The batch the inference thread took out of `pending` and is prefilling (`queue_mu`): in
     /// neither queue, so `cancelAllInFlight` reads it here or SIGTERM waits out the whole prefill.
     /// Live entries are `[prefilling_from, n_prefilling)`; each holds `in_pass` while listed.
-    prefilling: [16]*Slot = undefined,
+    prefilling: [MAX_BATCH_GROUP]*Slot = undefined,
     prefilling_from: usize = 0,
     n_prefilling: usize = 0,
     started: std.atomic.Value(bool),
@@ -434,6 +428,10 @@ pub const Scheduler = struct {
 
     pub fn unloadModelIfIdle(self: *Scheduler, id: []const u8, window_ms: ?i64) !void {
         return mlx_engine.unloadModelIfIdle(self, id, window_ms);
+    }
+
+    pub fn unloadModelOnlyIfIdle(self: *Scheduler, id: []const u8) !void {
+        return mlx_engine.unloadModelOnlyIfIdle(self, id);
     }
 
     /// Runs a media job on the GPU thread; returns when it is done.

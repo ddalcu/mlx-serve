@@ -55,10 +55,8 @@ const jsonEscape = @import("format.zig").jsonEscape;
 
 /// Which backend serves this entry — surfaced as `meta.engine` in /v1/models
 /// so the app's engine-aware Settings UI never has to INFER it from
-/// `architecture`: a NATIVE deepseek_v4 safetensors dir and a DeepSeek GGUF
-/// on the embedded ds4 engine report the SAME model_type. "gguf" = an
-/// unloaded GGUF stub whose engine (llama vs ds4) is only known once the
-/// header is read at load time.
+/// `architecture`. "gguf" = an unloaded GGUF stub (llama.cpp unless
+/// `--mlx-gguf` claims it at load).
 fn modelEngineName(engine: ?EngineKind, mlx_gguf_served: bool, path: []const u8, arch_hint: []const u8) []const u8 {
     if (engine) |k| return @tagName(k);
     if (@import("../plugins/loader.zig").engineServes(path)) return "plugin";
@@ -114,7 +112,7 @@ const ReadyCaps = struct {
 };
 
 /// Chat capability for a READY entry. Template presence is NOT the gate for
-/// embedded-engine (ds4/llama) models: a GGUF without a chat_template in its
+/// embedded-engine (llama.cpp) models: a GGUF without a chat_template in its
 /// header still serves chat via fallback formatting, and gating on the
 /// template made a loaded DSV4-Flash advertise capabilities:[] — LAN clients
 /// hid the peer's model as "no chat models" while chatting on it (live
@@ -223,6 +221,9 @@ pub fn renderModelEntry(
             entry.engineBacked(),
         );
         const mf = mlx_engine.facts(entry);
+        const prefill = if (mf.qwen4_w8a8) |mode| switch (mode) {
+            inline else => |m| ",\"qwen4_w8a8\":\"" ++ @tagName(m) ++ "\"",
+        } else "";
         const has_vision = mf.images;
         const has_audio = mf.audio;
         var caps = try readyCapsJson(allocator, .{
@@ -300,11 +301,11 @@ pub fn renderModelEntry(
 
         // The rope recipe the plugin advertises for this pack: a client renders it instead of deciding
         // which arch scales and by how much. Absent when the plugin offers none.
-        const yarn_str = if (config.scalingRecipe()) |sc|
-            try std.fmt.allocPrint(allocator, ",\"yarn\":{{\"overrides\":{s},\"window\":{d}}}", .{ sc.overrides.slice(), sc.window })
+        const extra_meta: ?[]u8 = if (config.scalingRecipe()) |sc|
+            try std.fmt.allocPrint(allocator, "{s},\"yarn\":{{\"overrides\":{s},\"window\":{d}}}", .{ prefill, sc.overrides.slice(), sc.window })
         else
-            "";
-        defer if (yarn_str.len > 0) allocator.free(yarn_str);
+            null;
+        defer if (extra_meta) |meta| allocator.free(meta);
 
         return std.fmt.allocPrint(allocator,
             \\{{"id":{s},"object":"model","created":{d},"owned_by":"mlx-serve","loaded":true,"state":"ready","bytes_resident":{d},"bytes_on_disk":{s},"context_length":{s},"max_model_len":{s},"batched_decode":{s},"capabilities":{s},"input_modalities":{s}{s}{s},"meta":{{"architecture":"{s}","engine":"{s}","vocab_size":{d},"hidden_size":{d},"num_layers":{d},"quantization":{s},"context_length":{s},{s}"model_max_tokens":{d},"embedding_max_length":{s},"is_moe":{s},"drafter_loaded":{s},"drafter_path":{s},"mtp_loaded":{s},"mtp_available":{s},"spec_exact":{s},"kv_quant":"{s}","gen_temperature":{s},"gen_top_p":{s},"gen_top_k":{s}{s}}}}}
@@ -344,7 +345,7 @@ pub fn renderModelEntry(
             gen_temp_str,
             gen_top_p_str,
             gen_top_k_str,
-            yarn_str,
+            extra_meta orelse prefill,
         });
     }
 
@@ -389,7 +390,7 @@ pub fn renderModelEntry(
     const stub_has_embedding = (sm.found and sm.has_embedding) or
         model_mod.poolingFromDirName(std.fs.path.basename(entry.path), entry.arch_hint) != null;
     // GGUF discovery stub (issue #59): no config.json to read StubMeta from,
-    // but the embedded llama/ds4 engines always serve chat (the GGUF's own
+    // but the embedded llama.cpp engine always serves chat (the GGUF's own
     // template is adopted at load), so advertise the chat capability set the
     // ready path would.
     const is_gguf_stub = std.mem.eql(u8, entry.arch_hint, "gguf");
@@ -472,8 +473,8 @@ pub fn renderModelEntry(
     defer if (arch_part.len > 0) allocator.free(arch_part);
 
     // Unloaded entries have no engine attached yet — "mlx-gguf" where the
-    // MLX GGUF engine would claim the file, else "gguf" (undetermined
-    // llama-vs-ds4) for GGUF paths/stubs, "mlx" for everything else.
+    // MLX GGUF engine would claim the file, else "gguf" (llama.cpp)
+    // for GGUF paths/stubs, "mlx" for everything else.
     const engine_part = try std.fmt.allocPrint(allocator, "\"engine\":\"{s}\",", .{
         modelEngineName(null, mlxGgufClaims(io, entry), entry.path, entry.arch_hint),
     });
@@ -911,6 +912,12 @@ fn unloadBodyNamesNoModel(obj: std.json.ObjectMap) bool {
     return true;
 }
 
+fn parseUnloadIfIdle(obj: std.json.ObjectMap) error{InvalidIfIdle}!bool {
+    const raw = obj.get("if_idle") orelse return false;
+    if (raw != .bool) return error.InvalidIfIdle;
+    return raw.bool;
+}
+
 /// `POST /v1/unload-model` `{"model": id}`. Frees the model's resident GPU
 /// state (the stub stays registered so it can reload). Idempotent. Returns a
 /// small status payload confirming the model is unloaded.
@@ -923,21 +930,31 @@ pub fn handleUnloadModelStrict(allocator: std.mem.Allocator, stream: *Conn, requ
     // the same way /v1/load-model does), then reduce an absolute path to its
     // basename — the registry keys media + by-path models by dir basename.
     var requested_id: []const u8 = "";
+    var if_idle = false;
     var parsed_body: ?std.json.Parsed(std.json.Value) = null;
     defer if (parsed_body) |*p| p.deinit();
-    if (std.json.parseFromSlice(std.json.Value, allocator, request_body, .{})) |parsed| {
+    const trimmed_body = std.mem.trim(u8, request_body, " \t\r\n");
+    if (trimmed_body.len > 0) {
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed_body, .{}) catch {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Invalid JSON body", 400);
+            return;
+        };
         parsed_body = parsed;
-        if (parsed.value == .object) {
-            if (unloadBodyNamesNoModel(parsed.value.object)) {
-                try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Unload requires the model id as a string under the \"model\" key", 400);
-                return;
-            }
-            if (parsed.value.object.get("model")) |m| {
-                if (m == .string) requested_id = m.string;
-            }
+        if (parsed.value != .object) {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Unload body must be a JSON object", 400);
+            return;
         }
-    } else |_| {
-        requested_id = parseModelFromBody(request_body) orelse "";
+        if (unloadBodyNamesNoModel(parsed.value.object)) {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Unload requires the model id as a string under the \"model\" key", 400);
+            return;
+        }
+        if_idle = parseUnloadIfIdle(parsed.value.object) catch {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "\"if_idle\" must be a boolean", 400);
+            return;
+        };
+        if (parsed.value.object.get("model")) |m| {
+            if (m == .string) requested_id = m.string;
+        }
     }
     if (std.mem.startsWith(u8, requested_id, "/")) {
         var trimmed = requested_id;
@@ -959,7 +976,15 @@ pub fn handleUnloadModelStrict(allocator: std.mem.Allocator, stream: *Conn, requ
         return;
     }
 
-    scheduler.unloadModel(requested_id) catch |err| switch (err) {
+    const unload_res = if (if_idle)
+        scheduler.unloadModelOnlyIfIdle(requested_id)
+    else
+        scheduler.unloadModel(requested_id);
+    unload_res catch |err| switch (err) {
+        error.ModelBusy => {
+            try sendErrorResponse(allocator, stream, "409 Conflict", "model_busy", "Model is currently serving a request", 409);
+            return;
+        },
         error.UnknownModelId => {
             try sendErrorResponse(allocator, stream, "404 Not Found", "model_not_found", "Unknown model id", 404);
             return;
@@ -1130,11 +1155,31 @@ test "an unload body naming an unrecognised key is a 400, not the default model"
         // A present-but-unusable `model` took the same silent path.
         .{ .body = "{\"model\":123}", .rejected = true },
         .{ .body = "{\"model\":null}", .rejected = true },
+        .{ .body = "{\"model\":\"org/repo\",\"if_idle\":true}", .rejected = false },
+        .{ .body = "{\"if_idle\":true}", .rejected = true },
     }) |c| {
         const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, c.body, .{});
         defer parsed.deinit();
         try testing.expectEqual(c.rejected, unloadBodyNamesNoModel(parsed.value.object));
     }
+}
+
+test "parseUnloadIfIdle accepts omitted or boolean and rejects other types" {
+    const ok_true = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"model\":\"m\",\"if_idle\":true}", .{});
+    defer ok_true.deinit();
+    try testing.expect(try parseUnloadIfIdle(ok_true.value.object));
+
+    const ok_false = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"model\":\"m\",\"if_idle\":false}", .{});
+    defer ok_false.deinit();
+    try testing.expect(!(try parseUnloadIfIdle(ok_false.value.object)));
+
+    const ok_absent = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"model\":\"m\"}", .{});
+    defer ok_absent.deinit();
+    try testing.expect(!(try parseUnloadIfIdle(ok_absent.value.object)));
+
+    const bad = try std.json.parseFromSlice(std.json.Value, testing.allocator, "{\"model\":\"m\",\"if_idle\":\"yes\"}", .{});
+    defer bad.deinit();
+    try testing.expectError(error.InvalidIfIdle, parseUnloadIfIdle(bad.value.object));
 }
 
 test "appendAliasedRow: the alias rides the row, the id stays canonical" {
@@ -1213,7 +1258,7 @@ fn inputModalities(a: std.mem.Allocator, vision: bool, video: bool, audio: bool)
     });
 }
 
-test "GGUF accounting: an unloaded catalog row exposes the trained context without config.json" {
+test "GGUF accounting: an unloaded catalog row exposes the trained context and what llama.cpp opens, without config.json" {
     const a = testing.allocator;
     const io = testing.io;
     const pick = @import("../../sdk/quant/gguf/engine_pick.zig");
@@ -1239,42 +1284,14 @@ test "GGUF accounting: an unloaded catalog row exposes the trained context witho
         const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
         defer parsed.deinit();
         const row = parsed.value.object;
-        try testing.expectEqual(@as(i64, 131072), (row.get("context_length") orelse return error.TestUnexpectedResult).integer);
-        try testing.expectEqual(@as(i64, 131072), row.get("max_model_len").?.integer);
-        try testing.expectEqual(@as(i64, 131072), row.get("meta").?.object.get("context_length").?.integer);
-        try testing.expectEqual(@as(i64, 131072), row.get("agent_budget").?.object.get("context").?.integer);
+        try testing.expectEqual(@as(i64, 131072), row.get("meta").?.object.get("model_max_tokens").?.integer);
+        // The served context is what llama.cpp opens with none asked: its own 8192.
+        if (@import("../engines/served.zig").table(.llama) == null) continue;
+        try testing.expectEqual(@as(i64, 8192), (row.get("context_length") orelse return error.TestUnexpectedResult).integer);
+        try testing.expectEqual(@as(i64, 8192), row.get("max_model_len").?.integer);
+        try testing.expectEqual(@as(i64, 8192), row.get("meta").?.object.get("context_length").?.integer);
+        try testing.expectEqual(@as(i64, 8192), row.get("agent_budget").?.object.get("context").?.integer);
     }
-}
-
-test "GGUF accounting: a zero header context shows the session ds4 opens, not a config.json beside it" {
-    const a = testing.allocator;
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const header = try engine_pick.buildHeader(a, &.{
-        .{ .key = "general.architecture", .value = .{ .str = "glm-dsa" } },
-        .{ .key = "glm-dsa.context_length", .value = .{ .u32_v = 0 } },
-    });
-    defer a.free(header);
-    try tmp.dir.writeFile(io, .{ .sub_path = "model.gguf", .data = header });
-    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"llama\",\"max_position_embeddings\":24576}" });
-    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
-    const reg = try ModelRegistry.init(a, io, null, 1, 0, null);
-    defer reg.deinit();
-    const entry = try reg.registerStubWithArch("stub", path, 0, "gguf");
-    try refreshStubs(a, io, reg);
-    const json = try renderModelEntry(a, io, entry, null);
-    defer a.free(json);
-    const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
-    defer parsed.deinit();
-    const row = parsed.value.object;
-    if (@import("../engines/served.zig").table(.ds4) == null) return error.SkipZigTest;
-    const opens: i64 = @import("../../engines/ds4/bridge.zig").clampSessionCtx(0);
-    try testing.expectEqual(opens, row.get("context_length").?.integer);
-    try testing.expectEqual(opens, row.get("max_model_len").?.integer);
-    try testing.expectEqual(opens, row.get("meta").?.object.get("context_length").?.integer);
-    try testing.expectEqual(opens, row.get("agent_budget").?.object.get("context").?.integer);
 }
 
 test "an unloaded pack that sees and hears lists both, as its loaded row does" {
@@ -1632,14 +1649,12 @@ test "readyHasChat: embedded-engine GGUF without a chat template still advertise
 
 test "modelEngineName: native dsv4 reports mlx, embedded engines report themselves" {
     // Loaded entries: the attached engine pointer decides.
-    try testing.expectEqualStrings("ds4", modelEngineName(.ds4, false, "/m/DeepSeek-V4-Flash.gguf", ""));
     try testing.expectEqualStrings("llama", modelEngineName(.llama, false, "/m/qwen.gguf", ""));
     try testing.expectEqualStrings("ane", modelEngineName(.ane, false, "/m/Qwen3.8-27B-MLX-Serve-4bit", "qwen3_5"));
     // A GGUF on the MLX path (src/sdk/quant/gguf) is its own engine: the app
     // reads "gguf" as llama.cpp.
     try testing.expectEqualStrings("mlx-gguf", modelEngineName(null, true, "/m/qwen.gguf", ""));
-    // NATIVE deepseek_v4 (safetensors dir): architecture alone can't
-    // distinguish it from the ds4 GGUF — meta.engine must.
+    // NATIVE deepseek_v4 (safetensors dir).
     try testing.expectEqualStrings("mlx", modelEngineName(null, false, "/m/ddalcu/DeepSeek-V4-Flash-MLX-Serve", "deepseek_v4"));
     // Unloaded GGUF stubs: engine undetermined until the header is read.
     try testing.expectEqualStrings("gguf", modelEngineName(null, false, "/m/x.gguf", ""));

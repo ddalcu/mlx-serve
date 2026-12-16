@@ -13,8 +13,9 @@ pub const Graph = struct {
     host: config.Host,
     version: []const u8,
     units: bool,
-    /// The server's module (`src/main.zig`; `src/exe.zig` under `-Dunits`) and the unit tests' modules.
+    /// The server's module (`src/single.zig`; `src/exe.zig` under `-Dunits`) and the unit tests' modules.
     exe_mod: *std.Build.Module,
+    check: *std.Build.Step,
     test_mod: *std.Build.Module,
     test_core_mod: *std.Build.Module,
     test_llm_mod: *std.Build.Module,
@@ -39,13 +40,10 @@ pub const Graph = struct {
         // that have NO runtime query API (MLX + ggml report themselves at runtime):
         //   --mlx-c-version  pinned mlx-c submodule version; defaults from the
         //                    lib/mlx/.version stamp (written by scripts/build-mlx.sh)
-        //   --ds4-commit     pinned ds4 submodule short commit; defaults from its checked-out
-        //                    commit (readDs4Commit), so the release build reports it too
         //   --llama-tag      llama.cpp release tag; defaults from lib/llama/.version
         //                    (written by scripts/fetch-llama.sh) so a plain dev build
-        //                    still reports it. app/build.sh passes all three.
+        //                    still reports it. app/build.sh passes both.
         const mlx_c_version = b.option([]const u8, "mlx-c-version", "Pinned mlx-c version") orelse config.readMlxcPin(b) orelse "unknown";
-        const ds4_commit = b.option([]const u8, "ds4-commit", "Pinned ds4 submodule short commit") orelse config.readDs4Commit(b) orelse "unknown";
         const llama_tag = b.option([]const u8, "llama-tag", "llama.cpp release tag (bNNNN)") orelse config.readLlamaTag(b) orelse "unknown";
 
         const git_sha = b.option([]const u8, "git-sha", "Engine build id for the round-cost table: a release sha stands for the executable bytes, which are then not hashed; the MLX dylib and metallib fingerprints are always mixed in") orelse "";
@@ -54,37 +52,28 @@ pub const Graph = struct {
             .version = version,
             .mas = mas,
             .mlx_c_version = mlx_c_version,
-            .ds4_commit = ds4_commit,
             .llama_tag = llama_tag,
             .git_sha = git_sha,
             .units = units,
             .slow_tests = slow_tests,
         };
-        const build_options = addBuildOptions(b, opt_inputs, true, true);
-        const build_options_mlx = addBuildOptions(b, opt_inputs, false, false);
+        const build_options = addBuildOptions(b, opt_inputs, true);
+        const build_options_mlx = addBuildOptions(b, opt_inputs, false);
 
         const shared: Shared = .{
             .build_options = build_options,
             .build_options_mlx = build_options_mlx,
             .mlx_stamp = config.mlxStampModule(b, "lib/mlx/.version"),
-            // ds4 Metal kernel sources embedded via @embedFile and exposed as a
-            // named module so src/engines/ds4/bridge.zig can import them with `@import("ds4_metal_sources")`
-            // without traversing the project root.
-            .ds4_metal_sources = b.createModule(.{
-                .root_source_file = b.path("lib/ds4_metal_sources.zig"),
-                .target = target,
-                .optimize = optimize,
-            }),
             .embedded = .init(b, target, optimize),
             .c_modules = .init(b, target, optimize),
         };
         const strip = b.option(bool, "strip", "Omit debug info and Zig symbols from mlx-serve and its main test binary");
-        const exe_mod = shared.engineModule(b, target, optimize, host, "src/main.zig", .{});
+        const exe_mod = shared.engineModule(b, target, optimize, host, "src/single.zig", .{});
         const test_mod = shared.engineModule(b, target, optimize, host, "src/tests.zig", .{});
         const test_core_mod = shared.engineModule(b, target, optimize, host, "src/tests_core.zig", .{ .mesh = false });
-        const test_llm_mod = shared.engineModule(b, target, optimize, host, "src/tests_llm.zig", .{ .ds4 = false, .llama = false, .mesh = false });
-        const test_media_mod = shared.engineModule(b, target, optimize, host, "src/tests_media.zig", .{ .ds4 = false, .llama = false, .ane = false });
-        const test_contracts_mod = shared.engineModule(b, target, optimize, host, "src/tests_contracts.zig", .{ .ds4 = false, .llama = false, .ane = false, .mesh = false });
+        const test_llm_mod = shared.engineModule(b, target, optimize, host, "src/tests_llm.zig", .{ .llama = false, .mesh = false });
+        const test_media_mod = shared.engineModule(b, target, optimize, host, "src/tests_media.zig", .{ .llama = false, .ane = false });
+        const test_contracts_mod = shared.engineModule(b, target, optimize, host, "src/tests_contracts.zig", .{ .llama = false, .ane = false, .mesh = false });
         // CI and release strip mlx-serve because ReleaseFast debug info can exceed the macOS runner's 7 GB.
         // Tests keep Zig frames in failure traces unless the caller opts into stripping.
         exe_mod.strip = strip;
@@ -101,6 +90,7 @@ pub const Graph = struct {
             .version = version,
             .units = units,
             .exe_mod = exe_mod,
+            .check = b.step("check", "Type-check everything, emitting no binary"),
             .test_mod = test_mod,
             .test_core_mod = test_core_mod,
             .test_llm_mod = test_llm_mod,
@@ -114,25 +104,22 @@ const BuildOptionInputs = struct {
     version: []const u8,
     mas: bool,
     mlx_c_version: []const u8,
-    ds4_commit: []const u8,
     llama_tag: []const u8,
     git_sha: []const u8,
     units: bool,
     slow_tests: bool,
 };
 
-fn addBuildOptions(b: *std.Build, in: BuildOptionInputs, ds4_engine: bool, llama_engine: bool) *std.Build.Step.Options {
+fn addBuildOptions(b: *std.Build, in: BuildOptionInputs, llama_engine: bool) *std.Build.Step.Options {
     const opts = b.addOptions();
     opts.addOption([]const u8, "version", in.version);
     opts.addOption(bool, "mas", in.mas);
     opts.addOption([]const u8, "mlx_c_version", in.mlx_c_version);
-    opts.addOption([]const u8, "ds4_commit", in.ds4_commit);
     opts.addOption([]const u8, "llama_tag", in.llama_tag);
     opts.addOption([]const u8, "git_sha", in.git_sha);
     opts.addOption(bool, "ios", false);
     opts.addOption(bool, "units", in.units);
-    // True when the embedded engines (ds4, libllama) are actually linked; host leaves their tables out when false.
-    opts.addOption(bool, "ds4_engine", ds4_engine);
+    // True when libllama is actually linked; the host leaves its table out when false.
     opts.addOption(bool, "llama_engine", llama_engine);
     opts.addOption(bool, "slow_tests", in.slow_tests);
     return opts;
@@ -140,7 +127,6 @@ fn addBuildOptions(b: *std.Build, in: BuildOptionInputs, ds4_engine: bool, llama
 
 /// Optional native C/ObjC library groups linked into an engine/test module.
 const ModuleDeps = struct {
-    ds4: bool = true,
     llama: bool = true,
     ane: bool = true,
     mesh: bool = true,
@@ -151,12 +137,11 @@ const Shared = struct {
     build_options: *std.Build.Step.Options,
     build_options_mlx: *std.Build.Step.Options,
     mlx_stamp: *std.Build.Module,
-    ds4_metal_sources: *std.Build.Module,
     embedded: libs.Embedded,
     c_modules: libs.CModules,
 
     fn engineModule(s: Shared, b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, host: config.Host, root: []const u8, deps: ModuleDeps) *std.Build.Module {
-        const opts = if (deps.ds4 and deps.llama) s.build_options else s.build_options_mlx;
+        const opts = if (deps.llama) s.build_options else s.build_options_mlx;
         const mod = b.createModule(.{
             .root_source_file = b.path(root),
             .target = target,
@@ -165,7 +150,6 @@ const Shared = struct {
             .imports = &.{
                 .{ .name = "build_options", .module = opts.createModule() },
                 .{ .name = "mlx_stamp", .module = s.mlx_stamp },
-                .{ .name = "ds4_metal_sources", .module = s.ds4_metal_sources },
                 .{ .name = "mlx_steel_sources", .module = s.embedded.mlx_steel_sources },
                 .{ .name = "agent_skills", .module = s.embedded.agent_skills },
                 .{ .name = "stb", .module = s.c_modules.stb },
@@ -173,17 +157,10 @@ const Shared = struct {
             },
         });
 
+        // Resolve imports through this compile root, including tests whose Zig root is the runner.
+        mod.addImport("server_root", mod);
         libs.addImageVendorSources(b, mod);
         if (deps.mesh) libs.addMeshVendorSources(b, mod);
-
-        // ds4 inference engine for DSV4-Flash (Metal backend, macOS only). See
-        // `lib/ds4/` submodule pinned at 9139e2a and `src/engines/ds4/bridge.zig`. Kernel
-        // sources are embedded via `lib/ds4_metal_sources.zig` and extracted at
-        // runtime to ~/.mlx-serve/ds4-metal/<hash>/.
-        if (deps.ds4) {
-            libs.addDs4Sources(b, mod);
-            mod.addIncludePath(b.path("lib/ds4"));
-        }
 
         // ANE prefill-MLP offload (perf-plan-aug-17 P5): objc bridge to the
         // private AppleNeuralEngine framework (dlopen'd at runtime — the probe
@@ -237,32 +214,18 @@ pub fn addServer(g: *const Graph, plugin_names: []const []const u8) void {
     // Taken before any unit joins `mod`: an added object becomes one of its include sources, which would chain the units.
     const unit_includes = b.allocator.dupe(std.Build.Module.IncludeDir, mod.include_dirs.items) catch @panic("OOM");
     if (g.units) {
-        // The host is an object too, so it compiles beside the units; the exe's root only calls into it.
-        const host_obj = b.addObject(.{ .name = "host", .root_module = unitModule(g, unit_includes, "src/host_unit.zig") });
-        mod.addObject(host_obj);
-        units_step.dependOn(&b.addInstallFile(host_obj.getEmittedBin(), "units/host.o").step);
-        check_run.addFileArg(host_obj.getEmittedBin());
-        // The MLX engine (the host reaches it only through its table, `host/engines/mlx.zig`), and the module archs it
-        // calls through tables (`engines/mlx/modules/split.zig`).
-        for ([_][2][]const u8{ .{ "engine-mlx", "src/engine_unit.zig" }, .{ "engine-modules", "src/modules_unit.zig" } }) |u| {
-            const obj = b.addObject(.{ .name = u[0], .root_module = unitModule(g, unit_includes, u[1]) });
-            mod.addObject(obj);
-            units_step.dependOn(&b.addInstallFile(obj.getEmittedBin(), b.fmt("units/{s}.o", .{u[0]})).step);
-            check_run.addFileArg(obj.getEmittedBin());
-        }
+        const units: Units = .{ .g = g, .includes = unit_includes, .install = units_step, .globals = check_run };
+        units.add("host", "src/host_unit.zig", "host");
+        units.add("engine-mlx", "src/engine_unit.zig", "engine-mlx");
+        units.add("engine-modules", "src/modules_unit.zig", "engine-modules");
         mod.root_source_file = b.path("src/exe.zig");
-        // Plugins in at most `unit-groups` objects (`plugins.unitGroups`): added after host/engine because Zig's
-        // build runner starts dependencies LIFO, so the heavier plugin objects launch in wave 1.
         const cores = std.Thread.getCpuCount() catch 8;
-        const default_groups = std.math.clamp(cores, 2, 8);
-        const max_groups = b.option(usize, "unit-groups", "Most plugin objects under -Dunits (default: one per core, 2 to 8)") orelse default_groups;
+        const gib = (std.process.totalSystemMemory() catch 0) >> 30;
+        const default_groups = std.math.clamp(cores, 2, @as(usize, if (gib >= 48) 12 else 8));
+        const max_groups = b.option(usize, "unit-groups", "Most plugin objects under -Dunits (default: up to 8, or 12 with 48+ GiB)") orelse default_groups;
         const groups = plugins.unitGroups(b.allocator, plugin_names, max_groups, g.optimize) catch @panic("OOM");
         for (plugins.writeUnitRoots(b, groups), 0..) |root, gi| {
-            const um = unitModule(g, unit_includes, root);
-            const obj = b.addObject(.{ .name = b.fmt("unit-{d}", .{gi}), .root_module = um });
-            mod.addObject(obj);
-            units_step.dependOn(&b.addInstallFile(obj.getEmittedBin(), b.fmt("units/{d}.o", .{gi})).step);
-            check_run.addFileArg(obj.getEmittedBin());
+            units.add(b.fmt("unit-{d}", .{gi}), root, b.fmt("{d}", .{gi}));
         }
     }
 
@@ -279,13 +242,31 @@ pub fn addServer(g: *const Graph, plugin_names: []const []const u8) void {
     run_step.dependOn(&run_cmd.step);
 }
 
+const Units = struct {
+    g: *const Graph,
+    includes: []const std.Build.Module.IncludeDir,
+    install: *std.Build.Step,
+    globals: *std.Build.Step.Run,
+
+    fn add(u: Units, name: []const u8, root: []const u8, file: []const u8) void {
+        const b = u.g.b;
+        const mod = unitModule(u.g, u.includes, root);
+        const obj = b.addObject(.{ .name = name, .root_module = mod });
+        u.g.exe_mod.addObject(obj);
+        u.install.dependOn(&b.addInstallFile(obj.getEmittedBin(), b.fmt("units/{s}.o", .{file})).step);
+        u.globals.addFileArg(obj.getEmittedBin());
+        // A separate compile step shares the module without requesting its emitted object.
+        u.g.check.dependOn(&b.addObject(.{ .name = name, .root_module = mod }).step);
+    }
+};
+
 /// A `-Dunits` object's module rooted at `root`: the exe module's imports and include dirs, and no C sources (the exe
 /// links those once).
 fn unitModule(g: *const Graph, includes: []const std.Build.Module.IncludeDir, root: []const u8) *std.Build.Module {
     const b = g.b;
     const m = b.createModule(.{ .root_source_file = b.path(root), .target = g.target, .optimize = g.optimize, .link_libcpp = true, .strip = g.exe_mod.strip });
     var it = g.exe_mod.import_table.iterator();
-    while (it.next()) |e| m.addImport(e.key_ptr.*, e.value_ptr.*);
+    while (it.next()) |e| m.addImport(e.key_ptr.*, if (e.value_ptr.* == g.exe_mod) m else e.value_ptr.*);
     m.include_dirs.appendSlice(b.allocator, includes) catch @panic("OOM");
     libs.addMlxLib(b, m);
     return m;
@@ -530,15 +511,12 @@ fn defaultShards() u32 {
     return @intCast(std.math.clamp((gib -| 16) / 16, 1, 8));
 }
 
-/// `zig build check`: type-check the engine and its tests without generating
-/// code. The build system passes `-fno-emit-bin` when no step asks for the
-/// binary, so this is AstGen + Sema alone — the whole tree in seconds, where
-/// emitting it costs minutes (LLVM, single-threaded, ~4x more again at
-/// ReleaseFast). For the edit loop; a real build still gates every change.
+/// The linked module pulls every emitted object into its dependencies, even under -fno-emit-bin.
 pub fn addCheck(g: *const Graph, plugin_names: []const []const u8) void {
     const b = g.b;
-    const check = b.step("check", "Type-check everything, emitting no binary");
-    check.dependOn(&b.addExecutable(.{ .name = "mlx-serve", .root_module = g.exe_mod }).step);
+    const check = g.check;
+    const root = if (g.units) unitModule(g, &.{}, "src/exe.zig") else g.exe_mod;
+    check.dependOn(&b.addExecutable(.{ .name = "mlx-serve", .root_module = root }).step);
     if (g.units) {
         const pure_media = plugins.pureMediaNames(b, plugin_names);
         check.dependOn(&b.addTest(.{ .name = "test-core", .root_module = g.test_core_mod, .filters = coreTestFilters() }).step);

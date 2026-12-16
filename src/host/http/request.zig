@@ -10,10 +10,11 @@ const system = @import("../../sdk/util/system.zig");
 const memory_ceiling = @import("../registry/memory_ceiling.zig");
 
 const Conn = @import("conn.zig").Conn;
-const max_request_bytes = @import("router.zig").max_request_bytes;
-const maxRequestBytesFor = @import("router.zig").maxRequestBytesFor;
-const payloadTooLargeMessage = @import("router.zig").payloadTooLargeMessage;
-const handleConnection = @import("router.zig").handleConnection;
+const routes = @import("server_root").http_routes;
+const max_request_bytes = routes.max_request_bytes;
+const maxRequestBytesFor = routes.maxRequestBytesFor;
+const payloadTooLargeMessage = routes.payloadTooLargeMessage;
+const handleConnection = routes.handleConnection;
 const logSafePath = @import("respond.zig").logSafePath;
 const sendErrorResponse = @import("errors.zig").sendErrorResponse;
 const sendErrorResponseWithReason = @import("errors.zig").sendErrorResponseWithReason;
@@ -202,11 +203,11 @@ pub fn readBody(allocator: std.mem.Allocator, stream: *Conn, head: *RequestHead,
         }
     }
     const content_bytes = head.content_length;
-    const transfer_body_too_large = cache_import and content_bytes > @import("router.zig").max_cache_transfer_body_bytes;
+    const transfer_body_too_large = cache_import and content_bytes > routes.max_cache_transfer_body_bytes;
     if (total_size > max_request_size or transfer_body_too_large) {
         var msg_buf: [128]u8 = undefined;
         const got = if (transfer_body_too_large) content_bytes else total_size;
-        const cap = if (transfer_body_too_large) @import("router.zig").max_cache_transfer_body_bytes else max_request_size;
+        const cap = if (transfer_body_too_large) routes.max_cache_transfer_body_bytes else max_request_size;
         const msg = payloadTooLargeMessage(&msg_buf, got, cap);
         log.warn("[http] 413 {s}: {s}\n", .{ logSafePath(req_path), msg });
         if (cache_import) {

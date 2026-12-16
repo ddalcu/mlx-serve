@@ -8,6 +8,7 @@ const CTRL_TOOL_OPEN = @import("../reasoning/think_tags.zig").CTRL_TOOL_OPEN;
 const CTRL_TOOL_CLOSE = @import("../reasoning/think_tags.zig").CTRL_TOOL_CLOSE;
 const CTRL_TURN_END = @import("../reasoning/think_tags.zig").CTRL_TURN_END;
 const parseToolCalls = @import("parse.zig").parseToolCalls;
+const classifyHermesOpener = @import("hermes.zig").classifyHermesOpener;
 const inklingIsNameChar = @import("inkling.zig").inklingIsNameChar;
 const BARE_INVOKE = @import("invoke.zig").BARE_INVOKE;
 const FUNCTION_CALLS_TAG = @import("invoke.zig").FUNCTION_CALLS_TAG;
@@ -61,6 +62,11 @@ pub fn invokeOpenerHoldsForTools(buf: []const u8) bool {
         if (after >= buf.len or std.ascii.isWhitespace(buf[after])) return true;
         scan = after;
     }
+    return invokeTailHoldsForTools(buf);
+}
+
+/// The `invokeOpenerHoldsForTools` arm that reads only the tail: a growing prefix of either opener.
+pub fn invokeTailHoldsForTools(buf: []const u8) bool {
     inline for (.{ FUNCTION_CALLS_TAG, BARE_INVOKE.invoke }) |marker| {
         var k: usize = 2;
         while (k < marker.len) : (k += 1) if (std.mem.endsWith(u8, buf, marker[0..k])) return true;
@@ -100,6 +106,22 @@ fn miniCpm5MarkupCut(text: []const u8) ?usize {
     return null;
 }
 
+/// Earliest index of bare Hermes `<function=NAME>` markup, or null.
+/// Requires structural `<parameter=` or `</function>` evidence so ordinary
+/// prose citing a tag stays intact.
+fn bareHermesMarkupCut(text: []const u8) ?usize {
+    if (std.mem.indexOf(u8, text, "<parameter=") == null and
+        std.mem.indexOf(u8, text, "</function>") == null) return null;
+    var scan: usize = 0;
+    while (std.mem.indexOfPos(u8, text, scan, "<function=")) |p| {
+        switch (classifyHermesOpener(text, p + "<function=".len)) {
+            .unresolved, .named => return p,
+            .empty => |end_pos| scan = end_pos,
+        }
+    }
+    return null;
+}
+
 /// Cut visible text at the first unparsed tool-call marker. Returns a prefix
 /// slice (no alloc); text with no marker is returned untouched.
 pub fn trimLeakedToolMarkup(text: []const u8) []const u8 {
@@ -117,6 +139,12 @@ pub fn trimLeakedToolMarkup(text: []const u8) []const u8 {
     // dialect is `<function` + whitespace + a `name=` attribute, so prose words
     // beginning `<function…` are left alone.
     if (miniCpm5MarkupCut(text)) |p| {
+        if (p < cut) {
+            cut = p;
+            is_inkling = false;
+        }
+    }
+    if (bareHermesMarkupCut(text)) |p| {
         if (p < cut) {
             cut = p;
             is_inkling = false;
@@ -268,4 +296,21 @@ test "minicpm5 COMBINED: parser and scrubber agree on the same bytes" {
             };
         }
     }
+}
+
+test "trimLeakedToolMarkup: bare Hermes <function= cuts leaked markup and preserves prose" {
+    const streamShouldBufferForTools = @import("../reasoning/stream_gate.zig").streamShouldBufferForTools;
+    try testing.expectEqualStrings("Done.", trimLeakedToolMarkup("Done.\n<function=bash>\n<parameter=command>ls</parameter>\n</function>"));
+    try testing.expectEqualStrings("", trimLeakedToolMarkup("<function=write_file>\n<parameter=path>a.txt</parameter>"));
+    try testing.expectEqualStrings("Wait.", trimLeakedToolMarkup("Wait.\n<function=Write>\n</function>"));
+    // Malformed bare Hermes (</function> with no <parameter=): gate holds, parser skips, scrubber strips.
+    const malformed = "Wait.\n<function=Write></function>";
+    try testing.expect(streamShouldBufferForTools(malformed));
+    try testing.expect((try parseToolCalls(testing.allocator, malformed)) == null);
+    try testing.expectEqualStrings("Wait.", trimLeakedToolMarkup(malformed));
+    const prose = "The tag <function=x> in HTML prose stays untouched.";
+    try testing.expect(streamShouldBufferForTools(prose));
+    try testing.expect(!streamShouldBufferForTools("The syntax <function=> in HTML prose stays untouched."));
+    try testing.expect((try parseToolCalls(testing.allocator, prose)) == null);
+    try testing.expectEqualStrings(prose, trimLeakedToolMarkup(prose));
 }

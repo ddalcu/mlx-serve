@@ -347,7 +347,7 @@ METAL_FUNC void gather_mapped_db(
     loader.fetch(0);
     loader.store(Ws);
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  db_barrier<G>();
   for (int kb = 0; kb < K_it; kb++) {
     const bool more = kb + 1 < K_it;
     if (more && loads) {
@@ -394,7 +394,7 @@ METAL_FUNC void gather_mapped_db(
     if (more && loads) {
       loader.store(Ws + ((kb + 1) & 1) * kTile);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    db_barrier<G>();
   }
 
   if constexpr (kPair) {

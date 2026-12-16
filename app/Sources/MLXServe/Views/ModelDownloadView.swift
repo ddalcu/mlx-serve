@@ -96,7 +96,7 @@ struct ModelDownloadRow: View {
         .padding(.vertical, 3)
     }
 
-    /// Kick off a download, picking the GGUF single-file path for ds4-backed
+    /// Kick off a download, picking the GGUF single-file path for GGUF
     /// entries and the standard safetensors-tree path for everything else.
     /// The tracked-task wrappers handle cancellation; `refreshModels` runs
     /// after completion, failure, or cancel so the picker stays in sync.

@@ -17,10 +17,13 @@
 ~(engaged|_logged|logged_|\.logged$|_warned|warned|late_fold_mu$|_once$|once_|\.Once$|announced$|_said$|tried$|_hits$|_calls$|launches$|_dispatches$|_evals$|_graphs$|_seeds$|_appends$|_allocs$|_grows$|_read$|_used(_\w+)?$|unmaps$|syncs$)
 
 # test and diagnostic overrides (never set in a server)
-~(_override$|override$|_test_force$|disabled_for_test$|standin|qwen4_trace|Qwen4AttnProf|_prof_ns$|dsv4_trace|trace_\w+$|dtype_trace_seen$|_build_failed$|_state$|_obj$|decline_bits$|dump_\w+$)
+~(_override$|override$|_test_force$|disabled_for_test$|standin|qwen4_trace|Qwen4AttnProf|_prof_ns$|dsv4_trace|trace_\w+$|dtype_trace_seen$|_build_failed$|_obj$|decline_bits$|dump_\w+$)
 
 # A Shared global's pointer to the host's copy (its storage is never in a unit).
 ~^sdk\.util\.shared\.Shared\(.*\)\.cached$
+
+# Unseeded sampling keys: a unit counts its own draws; the clock reading mixed into each key decorrelates the units.
+engines.mlx.sampling.lazy.unseeded_draw_ctr
 
 # Named: device probes, load-time counters each unit logs itself, test-only state.
 engines.mlx.diag.profile.dispatch_probe_cached
@@ -40,6 +43,7 @@ mlx.ffi.no_gpu_backend_cache
 mlx.ffi.op_count
 mlx.ffi.virtual_gpu_cache
 plugins.deepseek_v4.deepseek_v4.dec_chain_cfg_cache
+plugins.deepseek_v4.deepseek_v4.dec_chain_state
 plugins.deepseek_v4.deepseek_v4.emit_cfg_cache
 plugins.glm5_next.glm5_next.hc_pre_probed
 plugins.glm5_next.glm5_next.hc_pre_tpg
@@ -71,10 +75,12 @@ plugins.qwen4_exp.qsa_mask.env_enabled
 plugins.qwen_image.qwen_image.band_budget_bytes
 sdk.ane.offload.chip_brand_buf
 sdk.ane.offload.chip_brand_len
+sdk.ane.offload.chip_brand_state
 sdk.blocks.attention.attn256.fused256_last_dispatch_count
 sdk.blocks.attention.decode_attn_quant.attn_dq_requant_cached
 sdk.blocks.attention.lane_attn.chain_cache
 sdk.blocks.attention.sdpa.nax_sdpa_avail_cache
+sdk.blocks.attention.sparse_block.decode.zero_place_arr
 sdk.blocks.dit.w8a8.signs_cache
 sdk.blocks.gdn.decode.k1_cache
 sdk.blocks.gdn.decode.k1f_cache
@@ -94,6 +100,7 @@ engines.mlx.methods.moe.moeMLP2WithRouter.Once.logged.4
 plugins.qwen4_exp.trunk.moe.moeMLP2WithRouter.Once.logged.2
 plugins.qwen4_exp.trunk.moe.moeMLP2WithRouter.Once.logged.3
 plugins.qwen4_exp.trunk.moe.moeMLP2WithRouter.Once.logged.4
+plugins.qwen4_exp.trunk.moe.moeMLP2WithRouter.Once.logged.5
 sdk.blocks.moe.moe_cuda.env_enabled
 sdk.blocks.moe.moe_prefill_cuda.env_enabled
 sdk.blocks.qmm.lane_qmm.mdims_cache
@@ -125,6 +132,10 @@ plugins.deepseek_v41.ablation.tap_tie
 ~^plugins\.ming_tts\.fused\.(enabled_cache|k_\w+)$
 plugins.ming_tts.model.act_cls
 plugins.ming_tts.model.act_stream
+
+# Each launch can rebuild its config from MmKey. Only the local decoder attention tests read the fire count.
+sdk.blocks.moe.gather_qmm_nax.mm_configs
+sdk.blocks.rope.qk_norm_rope.qk_fused_fires
 
 # Constant zero-weight placeholder array (same class as `no_bias`) and deterministic engine build-id cache
 sdk.blocks.moe.gather_qmm_nax.no_wt

@@ -99,7 +99,7 @@ fn run(kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_config,
     }
 }
 
-const Key = struct { hc: c_int, h: c_int, r: c_int, inj: c_int, wr: c_int, bits: u32, gs: c_int, dtype: mlx.mlx_dtype, rows: c_int };
+const Key = struct { hc: c_int, h: c_int, r: c_int, inj: c_int, wr: c_int, bits: u32, gs: c_int, dtype: mlx.mlx_dtype, rows: c_int, solo: bool };
 const Armed = struct { key: Key, nd: mlx.mlx_fast_metal_kernel_config, up: mlx.mlx_fast_metal_kernel_config, upv: ?mlx.mlx_fast_metal_kernel_config };
 var nd_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var up_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -179,7 +179,9 @@ pub fn read(
     const wr: c_int = @intFromBool(pend != null);
     if (rows < 1 or mlx.mlx_array_size(x) != @as(usize, @intCast(rows * K)) or mlx.mlx_array_size(nw) != @as(usize, @intCast(K))) return null;
 
-    const key = Key{ .hc = hc, .h = hidden, .r = R, .inj = inj, .wr = wr, .bits = bits, .gs = gs, .dtype = dt, .rows = rows };
+    const shape = mlx.getShape(x);
+    const solo = shape.len >= 3 and shape[0] == 1 and shape[1] == rows;
+    const key = Key{ .solo = solo, .hc = hc, .h = hidden, .r = R, .inj = inj, .wr = wr, .bits = bits, .gs = gs, .dtype = dt, .rows = rows };
     if (nd_kernel == null) {
         const ins = [_][*:0]const u8{ "x_in", "nw", "iw", "eps", "wo_in", "wi_in", "dw_q", "dw_s", "dw_b" };
         const outs = [_][*:0]const u8{ "xn_out", "parts_out", "xs_out" };
@@ -200,12 +202,11 @@ pub fn read(
         if (a != null and std.meta.eql(a.?.key, key)) break a.?;
     } else blk: {
         const groups = @divExact(R, ROWS_TG) + inj;
-        // Reuse `down_w` across rows in-threadgroup on M5+ (NAX); on M1–M4 keep `grid.z = rows`
-        // for the extra threadgroup parallelism older GPUs need to hide DRAM latency.
-        const loop_rows = @import("../../../mlx/device.zig").naxAvailable();
-        const nd_grid_z: c_int = if (loop_rows) 1 else rows;
-        const nd_rows_tmpl: c_int = if (loop_rows) rows else 1;
-        const nd = try config(&.{ .{ rows * K, dt }, .{ rows * hc * pr, .float32 }, .{ if (wr == 1) rows * K else 1, dt } }, .{ 256, groups * hc, nd_grid_z }, 256, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "WR", wr }, .{ "RPS", RPS }, .{ "ROWS_TG", ROWS_TG }, .{ "ROWS", nd_rows_tmpl } }, dt);
+        const gpu = @import("../../../mlx/device.zig").device();
+        const adjacent = adjacentDownRows(gpu, key);
+        const grid = [3]c_int{ if (adjacent) 256 * rows else 256, groups * hc, if (gpu.nax) 1 else rows };
+        const nd_rows_tmpl: c_int = if (gpu.nax and !adjacent) rows else 1;
+        const nd = try config(&.{ .{ rows * K, dt }, .{ rows * hc * pr, .float32 }, .{ if (wr == 1) rows * K else 1, dt } }, grid, 256, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "WR", wr }, .{ "RPS", RPS }, .{ "ROWS_TG", ROWS_TG }, .{ "ROWS", nd_rows_tmpl } }, dt);
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(nd);
         const up = try config(&.{ .{ rows * hidden, dt }, .{ rows * hc, dt } }, .{ 32 * COLS_TG, @divExact(hidden, COLS_TG), rows }, 32 * COLS_TG, &.{ .{ "HC", hc }, .{ "H", hidden }, .{ "R", R }, .{ "GS", gs }, .{ "BITS", @intCast(bits) }, .{ "INJ", inj }, .{ "COLS", COLS_TG } }, dt);
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(up);
@@ -255,4 +256,27 @@ pub fn read(
     }
     served += 1;
     return .{ .mixed = upmix[0], .inj = inj_out, .stream = stream };
+}
+
+// With just 132 groups on two dies, spreading rows beats reusing each weight in a loop.
+fn adjacentDownRows(d: @import("../../../mlx/device.zig").Device, key: Key) bool {
+    return key.solo and d.nax and d.dies == 2 and key.hc == 4 and key.h == 2048 and key.r == 256 and
+        key.bits == 8 and key.gs == 64 and key.rows >= 2 and key.rows <= 8;
+}
+
+test "HC down row parallelism on dual-die NAX for short Qwen4 reads" {
+    const gpu = @import("../../../mlx/device.zig").Device{ .nax = true, .dies = 2 };
+    const key = Key{ .hc = 4, .h = 2048, .r = 256, .inj = 1, .wr = 1, .bits = 8, .gs = 64, .dtype = .bfloat16, .rows = 5, .solo = true };
+    try std.testing.expect(adjacentDownRows(gpu, key));
+    try std.testing.expect(!adjacentDownRows(.{ .nax = true }, key));
+    try std.testing.expect(!adjacentDownRows(.{}, key));
+    var other = key;
+    other.solo = false;
+    try std.testing.expect(!adjacentDownRows(gpu, other));
+    other = key;
+    other.bits = 4;
+    try std.testing.expect(!adjacentDownRows(gpu, other));
+    other = key;
+    other.rows = 16;
+    try std.testing.expect(!adjacentDownRows(gpu, other));
 }

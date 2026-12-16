@@ -1,6 +1,6 @@
 #!/bin/bash
 # test_format_matrix.sh — live format matrix: 7 format-family representatives (Qwen think tags, Gemma 4 channel tags,
-# Qwen MoE raw JSON, Gemma 3 fallback, GGUF/llama.cpp, DSV4-Flash/ds4) x 7 checks, one model at a time on port 11297.
+# Qwen MoE raw JSON, Gemma 3 fallback, GGUF/llama.cpp) x 7 checks, one model at a time on port 11297.
 #
 #   FORMAT_MODELS=qwen36,gemma4-e4b ./tests/test_format_matrix.sh   # csv of logical names; gemma4-e4b ~3 min
 #
@@ -37,10 +37,8 @@ MODELS=(
     "qwen3-coder|Qwen3-Coder 30B-A3B (qwen3_moe flat-brace quirks)|mlx-community/Qwen3-Coder-30B-A3B-Instruct-8bit|mlx|no"
     "gemma3-12b|Gemma 3 12B (fallback chat format)|mlx-community/gemma-3-12b-it-qat-4bit,mlx-community/gemma-3-12b-it-4bit|mlx|no"
     "e4b-gguf|Gemma 4 E4B GGUF (embedded llama.cpp engine)|lmstudio-community/gemma-4-E4B-it-GGUF/gemma-4-E4B-it-Q4_K_M.gguf|gguf|no"
-    "ds4-flash|DeepSeek-V4-Flash GGUF (embedded ds4 engine)|antirez/deepseek-v4-gguf/DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2.gguf|gguf|no"
     "qwen38-27b|Qwen 3.8 27B dense (think tags + XML tools)|ddalcu/Qwen3.8-27B-MLX-Serve-4bit,ddalcu/Qwen3.8-27B-MLX-Serve-iQ-MLX-3.8bpw|mlx|yes"
     "gemma4-26b-gguf|Gemma 4 26B-A4B GGUF (embedded llama.cpp engine)|gemma-4-26B-A4B-it-GGUF/gemma-4-26B-A4B-it-Q4_K_M.gguf|gguf|no"
-    "flashnext-gguf|Qwen 3.8 Flash Next GGUF (embedded ds4 engine)|antirez/qwen3.8-flash-next-gguf/Qwen3.8-Flash-Next-Q2.gguf|gguf|yes"
 )
 
 # FORMAT_MODELS=csv filter of logical names. Unknown names simply match

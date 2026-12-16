@@ -15,6 +15,7 @@ const peer_wire = @import("peer_wire.zig");
 const peer_kv = @import("peer_kv.zig");
 const lane_qmm = @import("../../../sdk/blocks/qmm/lane_qmm.zig");
 const lora_stack = @import("../../../sdk/weights/lora.zig");
+const glp = @import("../../../sdk/weights/glp.zig");
 const prefill_mod = @import("../prefill.zig");
 const pack_identity_mod = @import("pack_identity.zig");
 const env_vars = @import("../../../env.zig");
@@ -97,10 +98,15 @@ pub fn modelSettingsKey(lm: *const LoadedModel, cfg: *const ModelConfig, xfm: *c
     }
     std.hash.autoHash(&h, plugin_driver.auxSettingsKey(xfm));
     // What the SSD tier namespaces its entries by: int8 prefill writes other K/V, a launch adapter other weights.
-    std.hash.autoHash(&h, if (xfm.plugin) |b| lane_qmm.int8Armed(@intFromPtr(b.model)) else false);
+    std.hash.autoHash(&h, if (xfm.plugin) |b| lane_qmm.prefillMode(@intFromPtr(b.model)) else lane_qmm.PrefillMode.off);
     var ids_buf: [64]u8 = undefined;
     if (lora_stack.launchNamespace(&ids_buf, lm.path)) |ns| {
         h.update("\x01");
+        h.update(ns);
+    }
+    var glp_buf: [64]u8 = undefined;
+    if (glp.launchNamespace(&glp_buf, lm.path)) |ns| {
+        h.update("\x02");
         h.update(ns);
     }
     std.hash.autoHash(&h, .{ env_vars.int(.LAYER_CAP, usize, 0), env_vars.on(.DSV4_SKIP_MOE), forceGpuFamilyFallback() });

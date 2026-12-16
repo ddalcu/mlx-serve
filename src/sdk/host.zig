@@ -4,6 +4,65 @@
 
 const std = @import("std");
 pub const abi = @import("../abi/host.zig");
+const Shared = @import("util/shared.zig").Shared;
+const log = @import("util/log.zig");
+
+const BufferSplitState = struct {
+    base_ops: i32 = 0,
+    active_ops: i32 = 0,
+    base_mb: i32 = 0,
+    active_mb: i32 = 0,
+    logged: bool = false,
+    logged_ops: bool = false,
+};
+
+pub const buffer_split_shared = Shared(BufferSplitState, "buffer_split", .{}, @This());
+
+/// Process-wide command-buffer split coordinator shared across loaded models (`qwen4_exp`,
+/// `inkling2`, etc.). Records the host's base value once while unlifted so loading a second model
+/// during an active lift never snapshots the lifted value as the base, and never lowers a higher
+/// host/user setting.
+pub const BufferSplit = struct {
+    gpu: ?*const abi.HostGpu = null,
+    target_mb: i32 = 0,
+    target_ops: i32 = 0,
+
+    pub fn of(raw: ?*const anyopaque, target_mb: i32) BufferSplit {
+        const h = Host.of(raw) catch return .{};
+        if (h.commandBufferLimits() == null) return .{};
+        return .{ .gpu = h.gpu(), .target_mb = target_mb };
+    }
+
+    pub fn follow(sp: *BufferSplit, lift: bool) void {
+        const g = sp.gpu orelse return;
+        const st = buffer_split_shared.get();
+        var ops_now: i32 = 0;
+        var mb_now: i32 = 0;
+        if (st.active_mb == 0) {
+            if (!lift or !g.command_buffer_limits(g.ctx, 0, 0, &ops_now, &mb_now).isOk()) return;
+            st.base_ops = ops_now;
+            st.base_mb = mb_now;
+        }
+        const ops = if (lift) @max(st.base_ops, sp.target_ops) else st.base_ops;
+        const mb = if (lift) @max(st.base_mb, sp.target_mb) else st.base_mb;
+        const restore = ops == st.base_ops and mb == st.base_mb;
+        if (st.active_mb == 0 and restore) return;
+        if (st.active_mb == mb and st.active_ops == ops) return;
+        if (g.command_buffer_limits(g.ctx, ops, mb, &ops_now, &mb_now).isOk()) {
+            st.active_mb = if (restore) 0 else mb;
+            st.active_ops = if (restore) 0 else ops;
+            if (!st.logged or (!st.logged_ops and ops > st.base_ops)) {
+                st.logged = true;
+                st.logged_ops = ops > st.base_ops;
+                log.info("[cmdbuf] command-buffer split: {d} ops, {d} MB -> {d} ops, {d} MB\n", .{ st.base_ops, st.base_mb, ops, mb });
+            }
+        }
+    }
+
+    pub fn resetForTest() void {
+        buffer_split_shared.get().* = .{};
+    }
+};
 
 pub const Host = struct {
     t: *const abi.Host,
@@ -210,4 +269,59 @@ test "sdk host: a log line is formatted only when its level is on, and cut at 4 
     const long: [5000]u8 = @splat('x');
     h.log(.warn, "{s}", .{long});
     try testing.expectEqual(@as(usize, 4096), fake.last().len);
+}
+
+test "sdk host BufferSplit: one process base across two models, never lowers higher host limit" {
+    const Limits = struct {
+        var mb: i32 = 50;
+        var ops: i32 = 50;
+        fn set(_: ?*anyopaque, new_ops: i32, new_mb: i32, prev_ops: *i32, prev_mb: *i32) callconv(.c) abi.Verdict {
+            prev_ops.* = ops;
+            if (new_ops > 0) ops = new_ops;
+            prev_mb.* = mb;
+            if (new_mb > 0) mb = new_mb;
+            return abi.Verdict.ok;
+        }
+    };
+    defer BufferSplit.resetForTest();
+    BufferSplit.resetForTest();
+    Limits.mb = 50;
+    var fake: FakeHost = undefined;
+    fake.init(.{});
+    fake.gpu_table.command_buffer_limits = Limits.set;
+
+    var model_a = BufferSplit.of(fake.host(), 512);
+    model_a.target_ops = 250;
+    model_a.follow(true);
+    try testing.expectEqual(@as(i32, 512), Limits.mb);
+    try testing.expectEqual(@as(i32, 250), Limits.ops);
+
+    // Model B loads while Model A is lifted: must NOT snapshot 512 as base.
+    var model_b = BufferSplit.of(fake.host(), 200);
+    model_b.follow(true);
+    try testing.expectEqual(@as(i32, 50), Limits.ops);
+    try testing.expectEqual(@as(i32, 200), Limits.mb);
+    model_b.follow(false);
+    try testing.expectEqual(@as(i32, 50), Limits.mb);
+
+    model_b.follow(true);
+    try testing.expectEqual(@as(i32, 200), Limits.mb);
+    model_a.follow(false);
+    try testing.expectEqual(@as(i32, 50), Limits.mb);
+
+    // Higher host/user limit is never lowered.
+    Limits.mb = 1024;
+    model_a.follow(true);
+    try testing.expectEqual(@as(i32, 250), Limits.ops);
+    try testing.expectEqual(@as(i32, 1024), Limits.mb);
+    model_a.target_ops = 0;
+    model_a.follow(true);
+    try testing.expectEqual(@as(i32, 50), Limits.ops);
+    Limits.ops = 500;
+    model_a.target_ops = 250;
+    model_a.follow(true);
+    try testing.expectEqual(@as(i32, 1024), Limits.mb);
+    model_a.follow(false);
+    try testing.expectEqual(@as(i32, 1024), Limits.mb);
+    try testing.expectEqual(@as(i32, 500), Limits.ops);
 }

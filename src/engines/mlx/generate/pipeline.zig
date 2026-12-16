@@ -8,7 +8,7 @@ const ssmSnapshot = transformer_mod.ssmSnapshot;
 const ssmSnapshotDeinit = transformer_mod.ssmSnapshotDeinit;
 const ssmRestore = transformer_mod.ssmRestore;
 const Generator = @import("generator.zig").Generator;
-const applyPenalties = @import("../sampling/filters.zig").applyPenalties;
+const applyPenaltiesCounted = @import("../sampling/filters.zig").applyPenaltiesCounted;
 const sampleTokenLazy = @import("../sampling/lazy.zig").sampleTokenLazy;
 const sampleTokenLazySplit = @import("../sampling/lazy.zig").sampleTokenLazySplit;
 
@@ -76,16 +76,21 @@ pub fn drainPipelineForBatch(self: *Generator, allocator: std.mem.Allocator) !?u
 /// Resolve the deferred pending token: eval the lazy array and extract the u32 value.
 /// This is called at the START of each iteration, giving the GPU maximum time
 /// to compute since the async_eval at the END of the previous iteration.
+/// Single owner of the per-slot draw counter for both lazy sampling and collective greedy verify.
+pub fn noteSampleDraw(self: *Generator) void {
+    self.sampling.draw +%= 1;
+}
+
 /// The ONE lazy sampler for a slot's own draws: advances the seed draw index.
 pub fn sampleLazy(self: *Generator, logits: mlx.mlx_array) mlx.mlx_array {
-    defer self.sampling.draw +%= 1;
+    defer self.noteSampleDraw();
     var pen: mlx.mlx_array = .{ .ctx = null };
     defer if (pen.ctx != null) {
         _ = mlx.mlx_array_free(pen);
     };
     const effective = if (self.sampling.penalized() and self.generated_ids.items.len > 0) blk: {
         pen = mlx.mlx_array_new();
-        if (applyPenalties(&pen, logits, self.generated_ids.items, self.sampling, self.xfm.s)) |_| {
+        if (applyPenaltiesCounted(&pen, logits, self.generated_ids.items, self.sampling, &self.penalty_counts, self.xfm.s)) |_| {
             break :blk pen;
         } else |err| {
             _ = mlx.mlx_array_free(pen);
@@ -320,6 +325,7 @@ test "Generator.sampleLazy: scripted think block samples first answer token at a
     var xfm: transformer_mod.Transformer = undefined;
     xfm.s = s;
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.xfm = &xfm;
     gen.sampling = .{ .temperature = 2.0, .thinking_temperature = 2.0, .think_bound = &tb, .seed = 41 };
     gen.answer_temperature = 0.0;

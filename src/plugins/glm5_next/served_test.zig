@@ -229,9 +229,10 @@ const ToyLing = struct {
 };
 
 // Bar: a Ling streaming pack loads through the table that claims it (its bank bound to every routed layer, one phase
-// before and one settle after each forward) and serves its NextN layer as the engine's MTP head; an MLX pack loads no
-// head. No legacy oracle exists for the head (the legacy path serves none).
-test "bailing_hybrid served: a streaming pack's bank takes each forward's phase and settle, and its NextN layer is its MTP head; an MLX pack has none" {
+// before and one settle after each forward) and serves its NextN layer as the engine's MTP head; an MLX pack serves
+// it too when its pack ships the layer's `eh_proj`, and loads headless without it. No legacy oracle exists for the
+// head (the legacy path serves none).
+test "bailing_hybrid served: a streaming pack's bank takes each forward's phase and settle, and its NextN layer is its MTP head; an MLX pack gets the head on `eh_proj` and none without it" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -243,6 +244,17 @@ test "bailing_hybrid served: a streaming pack's bank takes each forward's phase 
         defer p.deinit();
         var b = try both.Both.openAs(&ling.table, &p, files[0].bytes, false, .none);
         defer b.close();
+        // An MLX pack that ships the NextN layer's `eh_proj` gets the head like a streaming pack; the test frees it.
+        const served = plugin_head.load(io, a, &b.xfm, b.dir) orelse return error.TestHeadNotLoaded;
+        plugin_head.destroy(served, a);
+    }
+    {
+        const files = try fixture.lingMtpNoEhProjFiles(arena.allocator(), 11);
+        var p = try packOf(files);
+        defer p.deinit();
+        var b = try both.Both.openAs(&ling.table, &p, files[0].bytes, false, .none);
+        defer b.close();
+        // One that declares the layer but ships no `eh_proj` still loads, headless.
         try testing.expect(plugin_head.load(io, a, &b.xfm, b.dir) == null);
     }
     const saved = ToyLing.outside.tables.get().*;

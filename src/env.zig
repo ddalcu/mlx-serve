@@ -161,7 +161,7 @@ pub fn set(comptime name: @EnumLiteral(), value: [*:0]const u8) void {
     if (snapshot_taken) init();
 }
 
-/// Sets a variable another library reads (MLX's distributed rank, ds4's kernel sources); false when the C
+/// Sets a variable another library reads (MLX's distributed rank, a plugin's options); false when the C
 /// runtime refuses.
 pub fn setForeign(name: [*:0]const u8, value: [*:0]const u8) bool {
     return (if (is_windows) c._putenv_s(name, value) else c.setenv(name, value, 1)) == 0;
@@ -356,6 +356,7 @@ pub const vars = struct {
     pub const MLX_SERVE_KV_ATTN_MMA: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "sdk/blocks/attention", .since = "26.11.3", .doc = "packed-KV decode attention on the simdgroup-matrix kernel (=0: the block kernel, or matmul2d on M4/M5 past 16K keys)" };
     pub const MLX_SERVE_NATIVE_GROUPS: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "engines/mlx/spec", .since = "26.11.4", .doc = "a served drafter's slots, sampled or greedy, run their rounds as one group tick (=0: they decode plain in the batched group)" };
     pub const MLX_SERVE_KEYED_SAMPLING: Var = .{ .kind = .kill, .type = .flag, .default = "off (keyed only where the decode is row-exact)", .owner = "engines/mlx/sampling", .since = "26.11.2", .doc = "every clean sampled request draws through the keyed sampler (Gumbel-max keyed by seed, position and id; an unseeded request gets a seed), and DSpark's stochastic arm keeps a draft only while it equals the keyed draw at its position (the serial verdict): a drafted request emits what serial decoding draws from the same rows' logits, at the same acceptance law" };
+    pub const MLX_SERVE_PREFIX_CACHE_ARC: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "engines/mlx/cache", .since = "unreleased", .doc = "ARC picks the hot prefix cache's RAM capacity victims (=0: the LRU entry, as through 26.12.2)" };
     pub const MLX_SERVE_PREFIX_CACHE_PRESSURE: Var = .{ .kind = .kill, .type = .flag, .default = "on", .owner = "engines/mlx", .since = "unreleased", .doc = "a change in the macOS memory-pressure level re-clamps every hot-cache budget against free memory (=0: only a model load or unload does)" };
 
     // ── diagnostics ──
@@ -371,7 +372,10 @@ pub const vars = struct {
     pub const DISPATCH_PROBE: Var = .{ .kind = .diag, .type = .int, .default = "0", .owner = "engines/mlx/diag", .since = "26.7.12", .doc = "count the dispatches of N decode steps" };
     pub const DSPARK_PROFILE: Var = .{ .kind = .diag, .type = .flag, .default = "off", .owner = "plugins/deepseek_v4", .since = "26.7.12", .doc = "DeepSeek-V4 DSpark per-round profile" };
     pub const DSPARK_TRACE: Var = .{ .kind = .diag, .type = .flag, .default = "off", .owner = "plugins/deepseek_v4", .since = "26.7.12", .doc = "DeepSeek-V4 DSpark draft trace" };
-    pub const DSV41_TAP_DIR: Var = .{ .kind = .diag, .type = .text, .default = "unset (no tap)", .owner = "plugins/deepseek_v41", .since = "unreleased", .doc = "calibration tap directory for the built-in DeepSeek-V4.1 ablation stream tap: each prompt forward's per-layer stream means (its last rows) as tap-<stamp>.npy beside its .json sidecar, the dir 0700, the files 0600; a bare token or =0 leaves it off" };
+    pub const DSV41_PROBE: Var = .{ .kind = .diag, .type = .text, .default = "unset (no probe)", .owner = "plugins/deepseek_v41", .since = "unreleased", .doc = "path to a config-digest-pinned DeepSeek-V4.1 linear residual probe JSON file scored on decode steps; a bare token or =0 leaves it off" };
+    pub const DSV41_TAP_DIR: Var = .{ .kind = .diag, .type = .text, .default = "unset (no tap)", .owner = "plugins/deepseek_v41", .since = "unreleased", .doc = "calibration tap directory for the built-in DeepSeek-V4.1 ablation stream tap: each captured forward's per-layer stream means (phase set by dsv41-tap-mode) as tap-<stamp>.npy beside its .json sidecar, the dir 0700, the files 0600; a bare token or =0 leaves it off" };
+    pub const DSV41_TAP_LAYERS: Var = .{ .kind = .diag, .type = .text, .default = "all", .owner = "plugins/deepseek_v41", .since = "unreleased", .doc = "colon-separated layer/site indices for the DeepSeek-V4.1 stream tap (for example 30:32:34:40); unset or =all records every site" };
+    pub const DSV41_TAP_MODE: Var = .{ .kind = .diag, .type = .text, .default = "prompt", .owner = "plugins/deepseek_v41", .since = "unreleased", .doc = "which forwards the DeepSeek-V4.1 stream tap captures: prompt, decode, or all" };
     pub const DSV4_SKIP_MOE: Var = .{ .kind = .diag, .type = .flag, .default = "off", .owner = "plugins/deepseek_v4", .since = "26.8.1", .doc = "set: DeepSeek-V4 decode skips the MoE (timing only, garbage output)" };
     pub const DSV4_TRACE: Var = .{ .kind = .diag, .type = .flag, .default = "off", .owner = "plugins/deepseek_v4", .since = "26.8.1", .doc = "DeepSeek-V4 decode trace (exactly 1)" };
     pub const DUMP_RESTORE: Var = .{ .kind = .diag, .type = .text, .default = "unset", .owner = "engines/mlx/cache", .since = "26.9.3", .doc = "dir: dump restored prefix-cache state" };
@@ -419,6 +423,19 @@ pub const vars = struct {
     pub const VQMM_UBENCH: Var = .{ .kind = .diag, .type = .flag, .default = "off", .owner = "sdk/blocks/linear", .since = "26.7.7", .doc = "verifyQmm µbench: kernel vs stock per 27B shape" };
 
     // ── test inputs ──
+    pub const ACEMUSIC_DEC_AUDIO: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: FP16 decode of three chunks matches reference" };
+    pub const ACEMUSIC_DEC_AUDIO32: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: FP32 decode of one chunk matches reference" };
+    pub const ACEMUSIC_DEC_LAT: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: FP16 decode of three chunks matches reference" };
+    pub const ACEMUSIC_DEC_LAT32: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: FP32 decode of one chunk matches reference" };
+    pub const ACEMUSIC_DIT_CAPTION: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: 4 AB3 steps match reference latents" };
+    pub const ACEMUSIC_DIT_CODES: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: 4 AB3 steps match reference latents" };
+    pub const ACEMUSIC_DIT_LATENTS: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: 4 AB3 steps match reference latents" };
+    pub const ACEMUSIC_DIT_LYRICS: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: 4 AB3 steps match reference latents" };
+    pub const ACEMUSIC_LM_CHAT: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: chat prompt matches reference bytes" };
+    pub const ACEMUSIC_LM_IDS: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: tokenizer and last-row logits match reference" };
+    pub const ACEMUSIC_LM_LOGITS: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: tokenizer and last-row logits match reference" };
+    pub const ACEMUSIC_LM_TEXT: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "acemusic oracle: tokenizer and last-row logits match reference" };
+    pub const ACEMUSIC_TEST_MODEL: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the tests skip", .owner = "plugins/acemusic", .since = "26.12.1", .doc = "ACE-Music-V1-Flash pack for the live engine tests" };
     pub const ACESTEP_COND: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acestep", .since = "26.7.2", .doc = "acestep oracle: condition encoder matches reference" };
     pub const ACESTEP_COVER_COND: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acestep", .since = "26.8.10", .doc = "acestep oracle: cover DiT velocity matches reference" };
     pub const ACESTEP_COVER_E2E_LATENTS: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/acestep", .since = "26.8.10", .doc = "acestep oracle: cover e2e denoise matches reference" };
@@ -719,7 +736,6 @@ pub const vars = struct {
     pub const MLX_SERVE_PRESSURE_OVERRIDE: Var = .{ .kind = .fixture, .type = .text, .default = "unset", .owner = "sdk/util", .since = "unreleased", .doc = "file whose memory-pressure level (1/2/4 or normal/warning/critical) `PressureGauge` reads in place of the kernel's" };
     pub const MLX_SERVE_TAPE_RECORD: Var = .{ .kind = .fixture, .type = .text, .default = "unset: tapes are compared", .owner = "sdk/testing", .since = "26.11.2", .doc = "dir: proof tapes record this run as <sha256 of the played tape>.tape instead of comparing (re-baseline after an MLX bump)" };
     pub const MLX_SERVE_TEST_ANE_MODEL: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "engines/ane", .since = "unreleased", .doc = "test input read by `realPack`" };
-    pub const MLX_SERVE_TEST_DS4_GGUF: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "engines/ds4", .since = "unreleased", .doc = "test input read by `realGguf`" };
     pub const MLX_SERVE_TEST_LLAMA_GGUF: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "engines/llama", .since = "unreleased", .doc = "test input read by `realGguf`" };
     pub const MLX_SERVE_TEST_MEDIA_PLUGINS: Var = .{ .kind = .fixture, .type = .text, .default = "unset: empty", .owner = "build/test_runner.zig", .since = "unreleased", .doc = "comma-separated pure-SDK media plugin names owned by the `media` split test suite" };
     pub const MLX_SERVE_TEST_SHARD: Var = .{ .kind = .fixture, .type = .text, .default = "unset: every test", .owner = "build/test_runner.zig", .since = "unreleased", .doc = "k/n: this test process runs every n-th test from k; a `sharded:` test splits its own work the same way" };

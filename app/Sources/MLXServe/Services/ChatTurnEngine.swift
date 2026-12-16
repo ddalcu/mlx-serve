@@ -664,7 +664,6 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         guard ContinueReply.isEligible(session(sessionId)?.messages ?? [],
                                        serverRunning: server.status == .running,
                                        busy: composerState(for: sessionId) != .idle,
-                                       engine: server.chatModelInfo?.engine,
                                        apple: appState.useAppleModel)
         else { return }
         stop(sessionId: sessionId)

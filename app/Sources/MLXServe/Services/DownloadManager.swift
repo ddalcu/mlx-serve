@@ -156,8 +156,6 @@ class DownloadManager: ObservableObject {
     /// True iff a filename is a GGUF mlx-serve can serve — i.e. a language-model
     /// quant, not one of the SIDECARS a GGUF folder ships beside it. As of the
     /// embedded llama.cpp engine that's ANY `.gguf` except `isGgufSidecar`.
-    /// DeepSeek-V4-Flash routes to the ds4 engine, everything else to llama.cpp
-    /// (server-side, by `ggufModelType`).
     nonisolated static func isSupportedGguf(_ filename: String) -> Bool {
         let lower = filename.lowercased()
         guard lower.hasSuffix(".gguf") else { return false }
@@ -173,7 +171,7 @@ class DownloadManager: ObservableObject {
     /// - `*tokenizer*.gguf` — audio/speech tokenizers shipped beside a TTS model
     ///   (live: `qwen3-tts-tokenizer-f16.gguf`, 341 MB, sitting next to
     ///   `qwen3-tts-0.6b-f16.gguf`).
-    /// - `*-MTP-*.gguf` — the speculative-decode DRAFT HEAD (llama.cpp / ds4
+    /// - `*-MTP-*.gguf` — the speculative-decode DRAFT HEAD (llama.cpp
     ///   convention; live: `DeepSeek-V4-Flash-MTP-Q4K-Q8_0-F32.gguf` in
     ///   antirez/deepseek-v4-gguf). Not loadable as a chat model — it's a
     ///   dependency of the main quant, downloaded alongside it.
@@ -206,13 +204,10 @@ class DownloadManager: ObservableObject {
         return lower.hasSuffix(".gguf") && lower.hasPrefix("mmproj")
     }
 
-    /// Classify a GGUF filename into the `modelType` the server reports / routes
-    /// on: `deepseek_v4` for DeepSeek-V4-Flash (ds4 engine), `gguf` for any other
-    /// `.gguf` (llama.cpp engine), or nil when it isn't a GGUF. Mirrors the Zig
-    /// `model_discovery.isDs4GgufBasename` split so client and server agree.
+    /// The `modelType` the server reports for a GGUF filename: `gguf` (the
+    /// llama.cpp engine), or nil when it isn't a GGUF.
     nonisolated static func ggufModelType(forBasename filename: String) -> String? {
-        guard filename.lowercased().hasSuffix(".gguf") else { return nil }
-        return filename.lowercased().hasPrefix("deepseek-v4-flash") ? "deepseek_v4" : "gguf"
+        filename.lowercased().hasSuffix(".gguf") ? "gguf" : nil
     }
 
     /// Short, human-friendly label for a GGUF file in the quant picker: surfaces a
@@ -375,6 +370,7 @@ class DownloadManager: ObservableObject {
         case "minimax_music3": return "vocoder.safetensors"
         case "yue2": return "vae.safetensors"
         case "heartmula": return "codec.safetensors"
+        case "acemusic": return "dit/weights.safetensors"
         case "acestep": return "text_encoder/model.safetensors"
         case "stable_audio3": return "t5gemma-b-b-ul2/model.safetensors"
         case "moss_image", "bailingmm_moe_v2_lite": return "vae/diffusion_pytorch_model.safetensors"
@@ -403,6 +399,7 @@ class DownloadManager: ObservableObject {
         if isD1Config(atPath: (dir as NSString).appendingPathComponent("config.json")) { return "d1" }
         if isStableAudio3Config(atPath: (dir as NSString).appendingPathComponent("model_config.json")) { return "stable_audio3" }
         if isIdolConfig(atPath: (dir as NSString).appendingPathComponent("config.json")) { return "idol" }
+        if isAceMusicConfig(atPath: (dir as NSString).appendingPathComponent("config.json")) { return "acemusic" }
         if isPixal3dPipeline(inDir: dir) { return "pixal3d" }
         if isTrellis2Pipeline(atPath: (dir as NSString).appendingPathComponent("pipeline.json")) { return "trellis2" }
         if qwen3AsrThinker(dir) == "qwen3_forced_aligner" { return "qwen3_forced_aligner" }
@@ -447,6 +444,14 @@ class DownloadManager: ObservableObject {
               let flowData = FileManager.default.contents(atPath: (dir as NSString).appendingPathComponent(ss + ".json")),
               let flow = try? JSONSerialization.jsonObject(with: flowData) as? [String: Any] else { return false }
         return (flow["args"] as? [String: Any])?["image_attn_mode"] as? String == "proj"
+    }
+
+    /// ACE Music's published repo: its root config.json names the model, not a `model_type`. Twin of the acemusic
+    /// plugin's `claims`.
+    nonisolated static func isAceMusicConfig(atPath path: String) -> Bool {
+        guard let data = FileManager.default.contents(atPath: path),
+              let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return cfg["model"] as? String == "ace-music-v1-flash"
     }
 
     /// A stable-audio-tools inpainting model conditioned on T5Gemma: the
@@ -750,7 +755,7 @@ class DownloadManager: ObservableObject {
 
     /// Check if a model has all required files for loading.
     /// Verifies: config.json, tokenizer files, chat template, and ALL safetensors shards.
-    /// For GGUF-backed models (ds4 engine) the check is just "directory contains
+    /// For GGUF-backed models the check is just "directory contains
     /// at least one non-trivial .gguf" — they ship a single artifact, not the
     /// MLX safetensors tree.
     func isReady(_ repoId: String) -> Bool {
@@ -759,8 +764,7 @@ class DownloadManager: ObservableObject {
 
         // GGUF fast-path. Check BEFORE the safetensors gate so a dir that
         // legitimately has no config.json still resolves as ready. Any COMPLETE
-        // quant makes the repo ready (ds4 for DSV4-Flash, llama.cpp for the
-        // rest). Grouping is shard-aware: a single-file quant is one complete
+        // quant makes the repo ready. Grouping is shard-aware: a single-file quant is one complete
         // group; a sharded quant is ready only once every shard has landed (an
         // interrupted split download must read as not-ready → resume).
         let quantPaths = Self.ggufQuantPaths(inDir: modelDir)
@@ -1485,7 +1489,7 @@ class DownloadManager: ObservableObject {
         activeGgufShards[repoId] = quant.allFiles
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            let files = await self.resolveGgufDownloadFiles(repoId: repoId, quant: quant)
+            let files = quant.allFiles
             self.activeGgufShards[repoId] = files
             await self.downloadGguf(repoId: repoId, files: files)
             self.finalizeIfCancelledGguf(repoId: repoId, shards: files)
@@ -1494,40 +1498,6 @@ class DownloadManager: ObservableObject {
             onFinish()
         }
         activeTasks[repoId] = task
-    }
-
-    /// The full file list to fetch for a GGUF quant: the quant's own shard(s)
-    /// PLUS, for a DeepSeek-V4 (ds4) quant, the repo's MTP draft head — the
-    /// speculative-decode dependency the ds4 engine auto-loads for a faster
-    /// decode. Non-ds4 quants (llama.cpp) don't use an MTP head, so nothing
-    /// extra is pulled.
-    private func resolveGgufDownloadFiles(repoId: String, quant: GgufQuant) async -> [String] {
-        var files = quant.allFiles
-        let primaryBase = (quant.filename as NSString).lastPathComponent
-        guard Self.ggufModelType(forBasename: primaryBase) == "deepseek_v4" else { return files }
-        if let mtp = await repoMtpSidecar(repoId: repoId), !files.contains(mtp) {
-            files.append(mtp)
-        }
-        return files
-    }
-
-    /// Fetch the repo's full tree (NO sidecar filter — the MTP head is filtered
-    /// out of the selectable-quant lists) and return the MTP draft-head path.
-    private func repoMtpSidecar(repoId: String) async -> String? {
-        guard let url = Self.hubURL("/api/models/\(repoId)/tree/main?recursive=true") else { return nil }
-        guard let (data, response) = try? await DownloadSession.shared.data(for: Self.hfApiRequest(url)),
-              let http = response as? HTTPURLResponse, http.statusCode == 200,
-              let entries = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
-        return Self.mtpSidecarPath(in: entries.compactMap { $0["path"] as? String })
-    }
-
-    /// The MTP draft-head path in a repo's file list, if any — the ds4
-    /// speculative-decode dependency (`*-MTP-*.gguf`). Pure + testable.
-    nonisolated static func mtpSidecarPath(in files: [String]) -> String? {
-        files.first { path in
-            let base = (path as NSString).lastPathComponent.lowercased()
-            return base.hasSuffix(".gguf") && (base.contains("-mtp-") || base.contains("-mtp."))
-        }
     }
 
     // MARK: - Multi-variant MLX repos
@@ -1565,7 +1535,7 @@ class DownloadManager: ObservableObject {
     }
 
     /// Convenience for callers that name a single-file quant directly (the
-    /// built-in ds4/GGUF catalog entries). Wraps it as a one-file shard group.
+    /// built-in GGUF catalog entries). Wraps it as a one-file shard group.
     func startGguf(repoId: String, ggufFilename: String, onFinish: @escaping @MainActor () -> Void) {
         startGguf(
             repoId: repoId,
@@ -1745,10 +1715,8 @@ class DownloadManager: ObservableObject {
     }
 
     /// Download a GGUF quant's files from a HuggingFace repo. `files` is one
-    /// repo-relative path for a single-file quant (the ds4-backed entries, e.g.
-    /// DeepSeek-V4-Flash, and single-file GGUF picks), a sharded quant's ordered
-    /// shard list (large GGUFs HF splits over ~50 GB), and/or any auto-download
-    /// dependency (the ds4 MTP draft head). Mirrors `download(repoId:)`'s
+    /// repo-relative path for a single-file quant, or a sharded quant's ordered
+    /// shard list (large GGUFs HF splits over ~50 GB). Mirrors `download(repoId:)`'s
     /// resume/retry/disk-space shape, looped over each file; progress is
     /// `fileIndex/fileCount` and byte progress spans them all. A nested subfolder
     /// (`<quant>/<quant>-00001-of-…`) is created as needed, mirroring HF's layout.
@@ -2056,6 +2024,7 @@ class DownloadManager: ObservableObject {
             contextLength: meta.contextLength,
             numExperts: meta.numExperts,
             activeExperts: meta.activeExperts,
+            supportsQwen4Prefill: meta.supportsQwen4Prefill,
             hasMtpHead: dirHasMtpHead(atDir: resolved),
             sizeBytes: Int64(size),
             defect: defect,
@@ -2166,6 +2135,7 @@ class DownloadManager: ObservableObject {
         var contextLength: Int? = nil
         var numExperts: Int? = nil
         var activeExperts: Int? = nil
+        var supportsQwen4Prefill = false
     }
 
     /// Parse the subset of `config.json` the Downloaded tab surfaces. `nonisolated`
@@ -2175,6 +2145,7 @@ class DownloadManager: ObservableObject {
         var meta = ConfigMetadata()
         guard let data = FileManager.default.contents(atPath: configPath),
               let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return meta }
+        meta.supportsQwen4Prefill = Qwen4Prefill.supports(cfg)
         if let mt = cfg["model_type"] as? String {
             meta.modelType = mt
             meta.lacksMediaMarkers = !mediaMarkersHold(modelType: mt, config: cfg)

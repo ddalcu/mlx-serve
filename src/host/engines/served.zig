@@ -1,4 +1,4 @@
-//! The engines beside MLX (ds4, llama.cpp, the Neural Engine, an outside engine plugin), each behind its
+//! The engines beside MLX (llama.cpp, the Neural Engine, an outside engine plugin), each behind its
 //! `abi/engine.zig` table: which one serves a model, and one opened model on its registry entry. Requests reach it
 //! through `requests.zig`.
 
@@ -6,21 +6,20 @@ const std = @import("std");
 const build_options = @import("build_options");
 const abi = @import("../../abi/engine.zig");
 const engine_pick = @import("../../sdk/quant/gguf/engine_pick.zig");
-const discovery = @import("../registry/discovery.zig");
 const load_progress = @import("../registry/load_progress.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const log = @import("../../sdk/util/log.zig");
+const glp = @import("../../sdk/weights/glp.zig");
 const metrics_mod = @import("../metrics/metrics.zig");
 
 /// Which engine serves an opened model: the Model Settings `engine` spellings, and `plugin` (an outside engine plugin,
 /// for the models it names; never a setting). `.mlx` has no table here.
-pub const Kind = enum { mlx, ane, ds4, llama, plugin };
+pub const Kind = enum { mlx, ane, llama, plugin };
 
 /// The table serving `kind`; null for MLX, an outside plugin's (`loader.engineFor`) and an engine this build leaves out.
 pub fn table(kind: Kind) ?*const abi.Engine {
     return switch (kind) {
         .mlx, .plugin => null,
-        .ds4 => if (build_options.ds4_engine) &@import("../../engines/ds4/engine.zig").table else null,
         .llama => if (build_options.llama_engine) &@import("../../engines/llama/engine.zig").table else null,
         .ane => &@import("../../engines/ane/engine.zig").table,
     };
@@ -30,44 +29,14 @@ pub fn table(kind: Kind) ?*const abi.Engine {
 pub fn displayName(kind: Kind) []const u8 {
     return switch (kind) {
         .mlx => "MLX",
-        .ds4 => "the embedded ds4 engine (GGUF)",
         .llama => "the embedded llama.cpp engine (GGUF)",
         .ane => "the Neural Engine",
         .plugin => "an outside engine plugin",
     };
 }
 
-/// The engine a `.gguf` at `path` (the file, or a dir holding one) goes to: `forced` (the model's engine setting, else
-/// `--engine`), else its header (`engine_pick.preferredEngine`); a file or header that cannot be read goes to llama.cpp.
-pub fn ggufEngine(io: std.Io, gpa: std.mem.Allocator, path: []const u8, forced: ?engine_pick.Engine) engine_pick.Engine {
-    if (forced) |e| {
-        log.info("[gguf] engine: {s} (forced by the model's engine setting or --engine)\n", .{@tagName(e)});
-        return e;
-    }
-    const file = discovery.resolveGgufFile(io, gpa, path) catch |err| {
-        log.warn("[gguf] route: cannot resolve gguf file ({s}); defaulting to llama\n", .{@errorName(err)});
-        return .llama;
-    };
-    defer gpa.free(file);
-    var info = engine_pick.readFromFile(io, gpa, file) catch |err| {
-        log.warn("[gguf] route: metadata read failed ({s}); defaulting to llama\n", .{@errorName(err)});
-        return .llama;
-    };
-    defer info.deinit(gpa);
-    const e = engine_pick.preferredEngine(info);
-    log.info("[gguf] engine: {s} (arch={s}, ds4-lora={}, ds4-unloadable={}, shards={d})\n", .{
-        @tagName(e),
-        info.architecture orelse "?",
-        info.has_ds4_lora_rank,
-        info.ds4_unloadable,
-        info.split_count,
-    });
-    return e;
-}
-
 pub fn fromGguf(e: engine_pick.Engine) Kind {
     return switch (e) {
-        .ds4 => .ds4,
         .llama => .llama,
     };
 }
@@ -114,6 +83,12 @@ pub const Served = struct {
 
     /// `open` on table `t`; an outside plugin's (`.plugin`) runs its own runtime on its own thread, or is refused.
     pub fn openTable(gpa: std.mem.Allocator, kind: Kind, t: *const abi.Engine, spec: Spec, progress: *load_progress.Progress, gauges: *Gauges, metrics: ?*metrics_mod.Metrics) !*Served {
+        // A launch's GLP vector is never dropped: an engine beside MLX steers nothing, so the model is refused by name.
+        if (glp.launchFor(spec.model_dir)) |armed| {
+            defer glp.releaseVector(armed.vector);
+            log.err("[glp] {s}: {s} applies no GLP vector; serve the model on the MLX path or drop --glp\n", .{ spec.model_dir, displayName(kind) });
+            return error.GlpUnsupported;
+        }
         const s = try gpa.create(Served);
         errdefer gpa.destroy(s);
         s.* = .{
@@ -211,7 +186,7 @@ pub const Served = struct {
 };
 
 /// The errors the engines' opens name: a load failure keeps its name on the entry and in the 503.
-pub const OpenError = error{ EngineOpenFailed, SplitGgufUnsupported, SessionCreateFailed, KernelExtractionFailed, OutOfMemory, AneUnavailable, UnsupportedArch, LoadFailed, InvalidSettings };
+pub const OpenError = error{ EngineOpenFailed, SplitGgufUnsupported, SessionCreateFailed, KernelExtractionFailed, OutOfMemory, AneUnavailable, UnsupportedArch, LoadFailed, InvalidSettings, GlpUnsupported };
 
 fn openError(why: []const u8) OpenError {
     inline for (@typeInfo(OpenError).error_set.error_names.?) |name| if (std.mem.eql(u8, why, name)) return @field(OpenError, name);
@@ -262,44 +237,6 @@ fn hostProgress(ctx: *anyopaque, what: abi.Progress, n: i64) callconv(.c) void {
 
 const testing = std.testing;
 
-/// A GGUF header file `name` in `tmp` with `kvs`; returns its absolute path in `buf`.
-fn writeGguf(tmp: *std.testing.TmpDir, buf: []u8, name: []const u8, kvs: []const engine_pick.KV) ![]const u8 {
-    const header = try engine_pick.buildHeader(testing.allocator, kvs);
-    defer testing.allocator.free(header);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = name, .data = header });
-    var root: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = root[0..try tmp.dir.realPath(testing.io, &root)];
-    return std.fmt.bufPrint(buf, "{s}/{s}", .{ dir, name });
-}
-
-test "ggufEngine: a ds4 header goes to ds4, any other or a split one to llama.cpp, an unreadable one to llama.cpp, a forced engine wins" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var b1: [std.fs.max_path_bytes]u8 = undefined;
-    var b2: [std.fs.max_path_bytes]u8 = undefined;
-    var b3: [std.fs.max_path_bytes]u8 = undefined;
-    const ds4 = try writeGguf(&tmp, &b1, "ds4.gguf", &.{
-        .{ .key = "general.architecture", .value = .{ .str = "deepseek4" } },
-        .{ .key = "deepseek4.attention.output_lora_rank", .value = .{ .u32_v = 1024 } },
-    });
-    const qwen = try writeGguf(&tmp, &b2, "qwen.gguf", &.{.{ .key = "general.architecture", .value = .{ .str = "qwen3" } }});
-    const split = try writeGguf(&tmp, &b3, "split.gguf", &.{
-        .{ .key = "general.architecture", .value = .{ .str = "deepseek41" } },
-        .{ .key = "split.count", .value = .{ .u32_v = 3 } },
-    });
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "junk.gguf", .data = "not a gguf" });
-    const junk = try std.fmt.allocPrint(testing.allocator, "{s}/junk.gguf", .{std.fs.path.dirname(qwen).?});
-    defer testing.allocator.free(junk);
-    const io = testing.io;
-    const a = testing.allocator;
-    try testing.expectEqual(engine_pick.Engine.ds4, ggufEngine(io, a, ds4, null));
-    try testing.expectEqual(engine_pick.Engine.llama, ggufEngine(io, a, qwen, null));
-    try testing.expectEqual(engine_pick.Engine.llama, ggufEngine(io, a, split, null));
-    try testing.expectEqual(engine_pick.Engine.llama, ggufEngine(io, a, junk, null));
-    try testing.expectEqual(engine_pick.Engine.llama, ggufEngine(io, a, ds4, .llama));
-    try testing.expectEqual(engine_pick.Engine.ds4, ggufEngine(io, a, qwen, .ds4));
-}
-
 test "aneWanted: the model's setting wins over --ane" {
     const Cfg = struct { ane_override: ?bool };
     try testing.expect(aneWanted(Cfg{ .ane_override = null }, true));
@@ -314,10 +251,23 @@ test "openTable: an outside engine that wants the host's GPU thread is refused b
     try std.testing.expectError(error.EngineNotOwnThread, Served.openTable(std.testing.allocator, .plugin, &@import("../../testing/fake_engine.zig").host_gpu_thread, .{ .model_dir = "/m" }, &progress, &gauges, null));
 }
 
+test "openTable: a launch's GLP vector is never dropped on an engine beside MLX" {
+    var progress: load_progress.Progress = .{};
+    var gauges: Gauges = .{};
+    const fake = &@import("../../testing/fake_engine.zig").own_thread;
+    const layers = [_]u32{1};
+    const directions = [_]f32{1};
+    const v: glp.Vector = .{ .width = 1, .layers = &layers, .directions = &directions, .alpha_default = 1, .name = "t" };
+    const opened = try Served.openTable(std.testing.allocator, .llama, fake, .{ .model_dir = "/m.gguf" }, &progress, &gauges, null);
+    opened.close();
+    glp.setLaunch("/m.gguf", .{ .vector = &v, .alpha = 1 });
+    defer glp.setLaunch("", null);
+    try testing.expectError(error.GlpUnsupported, Served.openTable(std.testing.allocator, .llama, fake, .{ .model_dir = "/m.gguf" }, &progress, &gauges, null));
+}
+
 test "table: each engine this build carries; MLX has none" {
     try testing.expect(table(.mlx) == null);
     try testing.expect(table(.ane) != null);
-    try testing.expectEqual(build_options.ds4_engine, table(.ds4) != null);
     try testing.expectEqual(build_options.llama_engine, table(.llama) != null);
 }
 

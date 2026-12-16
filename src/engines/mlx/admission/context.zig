@@ -114,7 +114,7 @@ fn memoryLimitAt(config: *const model_mod.ModelConfig, pinned_chunk: u32) u32 {
         pinned_chunk,
     )));
     const ceiling = contextCeiling();
-    const resident = config.resident_bill;
+    const resident = config.sizedResident();
     const transient = prefillTransientReserve(config, kv_bits, chunk);
     return safeAutoContext(safeContextForBudget(
         ceiling,
@@ -225,7 +225,7 @@ pub fn computeMemoryContext(config: *const model_mod.ModelConfig) u32 {
 /// The cache reserve the context sizer bills. Gated: the ask-independent constant. Ungated:
 /// the raw `--prefix-cache-mem`. Both load-time wrappers must pass the same value.
 pub fn ctxSizingCacheReserve(config: *const model_mod.ModelConfig) u64 {
-    if (http_server.launch().prefix_cache_capacity == 0) return 0;
+    if (http_server.launch().prefix_cache_capacity == 0 or !http_server.launch().prefix_cache_ram_enabled) return 0;
     return if (config.longCtxGated()) CTX_SIZING_CACHE_RESERVE else legacyPrefixCacheAsk();
 }
 
@@ -313,6 +313,39 @@ test "the static memory limit prices the model's own resident bill under the sta
     try testing.expect(heavy < light);
     // The same inputs give the same number, whatever else the box holds.
     try testing.expectEqual(heavy, memoryLimitAt(&cfg, 2048));
+}
+
+test "the re-decided served context never shrinks under a lower measured resident (#1694)" {
+    const orig_reserve = system_vars.osReserveOverride().*;
+    defer system_vars.osReserveOverride().* = orig_reserve;
+    system_vars.osReserveOverride().* = 0;
+    const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
+    const saved_overrides = memory_ceiling.overrides().*;
+    defer memory_ceiling.overrides().* = saved_overrides;
+    // A fixed ceiling so the rungs the pin crosses don't depend on the box: the device reading
+    // too, or `deviceWorkingSet`'s min binds the CI runner's real Metal working set below it.
+    memory_ceiling.overrides().device_working_set = 64 << 30;
+    memory_ceiling.overrides().static_ceiling = 64 << 30;
+    var cfg = model_mod.ModelConfig{};
+    cfg.max_position_embeddings = 131072;
+    cfg.num_attention_heads = 8;
+    cfg.num_hidden_layers = 42;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 256;
+    // 32G billed against 64G: an 8G reserve cap sits under this fixture's 8.2G 8192-reserve but
+    // over its 4.4G 4096-reserve, so the first decide pins 4096.
+    cfg.resident_bill = 32 << 30;
+    const pinned1 = pinPrefillChunk(&cfg);
+    const limit1 = memoryLimitAt(&cfg, pinned1);
+    // The post-weights re-decide: the measured delta halves the resident, so the pin widens —
+    // and the wider chunk's reserve must be priced against the measured resident, never the
+    // static bill, or the served context would shrink on the very measurement meant to free it.
+    cfg.measured_resident = cfg.resident_bill / 2;
+    cfg.pinned_prefill_chunk = 0;
+    const pinned2 = pinPrefillChunk(&cfg);
+    try testing.expect(pinned2 > pinned1);
+    const limit2 = memoryLimitAt(&cfg, pinned2);
+    try testing.expect(limit2 >= limit1);
 }
 
 test "getEffectiveContextLength uses ctx_size override" {
@@ -490,3 +523,23 @@ test "ctxSizingCacheReserve: the advertised context is unchanged on every other 
     const big = safeContextForBudget(ceiling, active, 40 * GiB +| transient, per_tok, 0);
     try t.expect(big < small);
 }
+
+test "ctxSizingCacheReserve: --no-prefix-cache-ram reserves zero bytes even with nonzero capacity" {
+    const t = std.testing;
+    const saved_cap = http_server.launch().prefix_cache_capacity;
+    const saved_ram = http_server.launch().prefix_cache_ram_enabled;
+    defer {
+        http_server.launch().prefix_cache_capacity = saved_cap;
+        http_server.launch().prefix_cache_ram_enabled = saved_ram;
+    }
+    http_server.launch().prefix_cache_capacity = 32;
+    http_server.launch().prefix_cache_ram_enabled = false;
+    var q4 = longCtxTestConfig();
+    var other = longCtxTestConfig();
+    other.model_type = "qwen3_5_moe";
+    other.legacy.caps.long_ctx = false;
+    try t.expectEqual(@as(u64, 0), ctxSizingCacheReserve(&q4));
+    try t.expectEqual(@as(u64, 0), ctxSizingCacheReserve(&other));
+    try t.expectEqual(@as(u64, 0), legacyPrefixCacheAsk());
+}
+

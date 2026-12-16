@@ -1,5 +1,5 @@
-//! A chat prompt for a GGUF engine (`Caps.owns_tokenizer`): rendered by the engine's own template where it owns one
-//! (ds4), else by the host's Jinja over the GGUF's embedded template (llama.cpp), tokenized by the engine.
+//! A chat prompt for a GGUF engine (`Caps.owns_tokenizer`): rendered by the engine's own template where it owns one,
+//! else by the host's Jinja over the GGUF's embedded template (llama.cpp), tokenized by the engine.
 
 const std = @import("std");
 const log = @import("../../sdk/util/log.zig");

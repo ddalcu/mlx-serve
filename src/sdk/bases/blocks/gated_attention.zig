@@ -184,6 +184,19 @@ fn mix(w: *const GatedAttention.Weights, c: *Ctx, x: Array) !Array {
         };
         k_rope = try g.adopt(pair[1]);
     }
+    // The hd-128 wide sibling serves verify widths; YaRN's factor rides the SCALED mscale table as at s==1.
+    if (q_rope == null and fusable and hd == 128 and s <= 32) blk: {
+        const tree_rows: ?c_int = if (c.tree) |t| t.attn.max_depth + 1 else null;
+        var ang = qk_rope.angles(c, w.angles, family, rd, geo.base(), geo.yarn_freqs, off, tree_rows orelse s, 1.0, geo.rope_scale) catch break :blk;
+        if (c.tree) |t| ang = try g.reshape(try g.take(try g.reshape(ang, &.{ tree_rows.?, rd }), t.attn.depth, 0), &.{s * rd});
+        const ms: ?Array = if (geo.yarn_mscale.ctx != null) geo.yarn_mscale else null;
+        const pair = (qk_norm_rope.fusedQkNormRope128Wide(g.s, queries, k_r, w.q_norm, w.k_norm, ang, ms, c.shared.eps_arr, h, kvh, s, rd) catch null) orelse break :blk;
+        q_rope = g.adopt(pair[0]) catch |e| {
+            _ = mlx.mlx_array_free(pair[1]);
+            return e;
+        };
+        k_rope = try g.adopt(pair[1]);
+    }
     // The hd-256 kernel serves decode and verify widths; YaRN's factor rides the angle rows. A tree row sits at the
     // slot's position + its depth.
     if (q_rope == null and fusable and hd == 256 and s <= 32) blk: {

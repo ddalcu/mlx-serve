@@ -60,6 +60,7 @@ const SsmPatchFields = packed struct {
 pub const PersistentSsmGroup = struct {
     allocator: std.mem.Allocator = undefined,
     n: usize = 0,
+    n_live: usize = 0,
     keys: []usize = &.{},
     gens: []u64 = &.{},
     member_entries: [][]SSMCacheEntry = &.{},
@@ -68,7 +69,7 @@ pub const PersistentSsmGroup = struct {
     live: bool = false,
 
     pub fn matches(self: *const PersistentSsmGroup, ctxs: []const *ForwardCtx) bool {
-        if (!self.live or self.n != ctxs.len) return false;
+        if (!self.live or self.n != ctxs.len or self.n_live != self.n) return false;
         for (ctxs, 0..) |c, i| {
             const entries = c.ssm_entries orelse return false;
             if (self.keys[i] != @intFromPtr(entries.ptr)) return false;
@@ -92,6 +93,7 @@ pub const PersistentSsmGroup = struct {
         self.member_entries = &.{};
         self.kinds = &.{};
         self.n = 0;
+        self.n_live = 0;
         self.live = false;
     }
 
@@ -102,19 +104,29 @@ pub const PersistentSsmGroup = struct {
 
 pub const ssmConcatAxis0 = @import("../../../mlx/array.zig").concatAxis0;
 
-fn ssmRowView(s: mlx.mlx_stream, arr: mlx.mlx_array, i: usize) !mlx.mlx_array {
+fn ssmRowRangeView(s: mlx.mlx_stream, arr: mlx.mlx_array, from: usize, to: usize) !mlx.mlx_array {
     const shape = mlx.getShape(arr);
     if (shape.len > 8) return error.SsmRankTooHigh;
+    if (from == 0 and to == @as(usize, @intCast(shape[0]))) {
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_set(&out, arr));
+        return out;
+    }
     var start: [8]c_int = @splat(0);
     var stop: [8]c_int = @splat(0);
     const strides: [8]c_int = @splat(1);
-    start[0] = @intCast(i);
-    stop[0] = @intCast(i + 1);
+    start[0] = @intCast(from);
+    stop[0] = @intCast(to);
     for (1..shape.len) |d| stop[d] = shape[d];
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_slice(&out, arr, &start, @intCast(shape.len), &stop, @intCast(shape.len), &strides, @intCast(shape.len), s));
     return out;
+}
+
+fn ssmRowView(s: mlx.mlx_stream, arr: mlx.mlx_array, i: usize) !mlx.mlx_array {
+    return ssmRowRangeView(s, arr, i, i + 1);
 }
 
 pub fn ssmFreeMergedLayer(m: *SSMCacheEntry) void {
@@ -248,6 +260,7 @@ fn ssmGroupAdopt(
     group.kinds = kinds_copy;
     group.layers = merged;
     group.n = n;
+    group.n_live = n;
     group.live = true;
     for (ctxs) |c| {
         if (c.ssm_entries) |entries| {
@@ -329,6 +342,7 @@ fn ssmExportRow(s: mlx.mlx_stream, group: *PersistentSsmGroup, row: usize) !void
 }
 
 fn ssmFindOldRow(group: *const PersistentSsmGroup, key: usize, gen: u64) ?usize {
+    if (key == 0) return null;
     for (group.keys, 0..) |k, i| {
         if (k == key and group.gens[i] == gen) return i;
     }
@@ -361,6 +375,54 @@ fn ssmSliceUpdateRow(s: mlx.mlx_stream, parent: *mlx.mlx_array, row: usize, upda
     parent.* = updated;
 }
 
+/// Repacks one layer field (`conv_state`, `ssm_state`, or `aux_state`) across `members`,
+/// coalescing contiguous surviving runs from `old_arr` into single range slices.
+fn ssmRepackField(
+    s: mlx.mlx_stream,
+    old_arr: mlx.mlx_array,
+    old_rows: []const ?usize,
+    members: []const SsmGroupMember,
+    layer: usize,
+    comptime field: []const u8,
+) !mlx.mlx_array {
+    var parts: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
+    var views: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
+    var n_parts: usize = 0;
+    var n_views: usize = 0;
+    defer for (views[0..n_views]) |v| {
+        _ = mlx.mlx_array_free(v);
+    };
+
+    var j: usize = 0;
+    while (j < members.len) {
+        if (old_rows[j]) |run_start| {
+            var run_end = run_start + 1;
+            j += 1;
+            while (j < members.len) : (j += 1) {
+                const next_old = old_rows[j] orelse break;
+                if (next_old != run_end) break;
+                run_end += 1;
+            }
+            const view = try ssmRowRangeView(s, old_arr, run_start, run_end);
+            views[n_views] = view;
+            n_views += 1;
+            parts[n_parts] = view;
+            n_parts += 1;
+        } else {
+            parts[n_parts] = @field(members[j].entries[layer], field);
+            n_parts += 1;
+            j += 1;
+        }
+    }
+    if (n_parts == 1) {
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_set(&out, parts[0]));
+        return out;
+    }
+    return ssmConcatAxis0(s, parts[0..n_parts]);
+}
+
 /// Builds the next generation for a new membership: survivors keep their rows,
 /// joiners are imported, leavers are exported. The old `kinds` is duplicated and
 /// the replacement descriptor is allocated before anything old is freed; on a
@@ -372,11 +434,17 @@ fn ssmRepackMembers(
     members: []const SsmGroupMember,
     kinds: []const SsmMergeKind,
 ) !void {
+    const n = members.len;
+    var old_rows_buf: [MAX_BATCH_ROWS]?usize = undefined;
+    for (members, 0..) |mem, j| old_rows_buf[j] = ssmFindOldRow(group, mem.key, mem.gen);
+    const old_rows = old_rows_buf[0..n];
+
     var i: usize = 0;
     while (i < group.n) : (i += 1) {
+        if (group.keys[i] == 0) continue;
         var found = false;
-        for (members) |m| {
-            if (ssmFindOldRow(group, m.key, m.gen) == i) {
+        for (old_rows) |r| {
+            if (r == i) {
                 found = true;
                 break;
             }
@@ -391,57 +459,18 @@ fn ssmRepackMembers(
         for (new_layers[0..built]) |*m| ssmFreeMergedLayer(m);
         alloc.free(new_layers);
     }
-    const n = members.len;
     for (new_layers, 0..) |*m, l| {
         m.* = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = kinds_local[l].linear };
         if (!kinds_local[l].linear and !kinds_local[l].ple) {
             built = l + 1;
             continue;
         }
-        var parts: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
-        // conv + ssm + aux per row.
-        var views: [3 * MAX_BATCH_ROWS]mlx.mlx_array = undefined;
-        var n_views: usize = 0;
-        defer {
-            var v: usize = 0;
-            while (v < n_views) : (v += 1) _ = mlx.mlx_array_free(views[v]);
-        }
         if (kinds_local[l].linear) {
-            for (members, 0..) |mem, j| {
-                if (ssmFindOldRow(group, mem.key, mem.gen)) |old| {
-                    const view = try ssmRowView(s, group.layers[l].conv_state, old);
-                    views[n_views] = view;
-                    n_views += 1;
-                    parts[j] = view;
-                } else {
-                    parts[j] = mem.entries[l].conv_state;
-                }
-            }
-            m.conv_state = try ssmConcatAxis0(s, parts[0..n]);
-            for (members, 0..) |mem, j| {
-                if (ssmFindOldRow(group, mem.key, mem.gen)) |old| {
-                    const view = try ssmRowView(s, group.layers[l].ssm_state, old);
-                    views[n_views] = view;
-                    n_views += 1;
-                    parts[j] = view;
-                } else {
-                    parts[j] = mem.entries[l].ssm_state;
-                }
-            }
-            m.ssm_state = try ssmConcatAxis0(s, parts[0..n]);
+            m.conv_state = try ssmRepackField(s, group.layers[l].conv_state, old_rows, members, l, "conv_state");
+            m.ssm_state = try ssmRepackField(s, group.layers[l].ssm_state, old_rows, members, l, "ssm_state");
         }
         if (kinds_local[l].ple) {
-            for (members, 0..) |mem, j| {
-                if (ssmFindOldRow(group, mem.key, mem.gen)) |old| {
-                    const view = try ssmRowView(s, group.layers[l].aux_state, old);
-                    views[n_views] = view;
-                    n_views += 1;
-                    parts[j] = view;
-                } else {
-                    parts[j] = mem.entries[l].aux_state;
-                }
-            }
-            m.aux_state = try ssmConcatAxis0(s, parts[0..n]);
+            m.aux_state = try ssmRepackField(s, group.layers[l].aux_state, old_rows, members, l, "aux_state");
         }
         built = l + 1;
     }
@@ -468,6 +497,7 @@ fn ssmRepackMembers(
     group.member_entries = new_entries;
     group.kinds = kinds_local;
     group.n = n;
+    group.n_live = n;
     group.live = true;
     for (old_layers) |*m| ssmFreeMergedLayer(m);
     alloc.free(old_layers);
@@ -485,7 +515,18 @@ fn ssmRepackMembers(
     }
 }
 
-pub fn ssmGroupDropMember(group: *PersistentSsmGroup, s: mlx.mlx_stream, entries: []SSMCacheEntry) !void {
+/// Tombstones row `r` in O(1) without repacking the remaining members; the next
+/// `ssmBindTickState` compacts all drops/releases and joiners in one pass, and
+/// dropping the final live member frees the group immediately.
+fn ssmTombstoneRow(group: *PersistentSsmGroup, r: usize) void {
+    group.keys[r] = 0;
+    group.gens[r] = 0;
+    group.member_entries[r] = &.{};
+    group.n_live -= 1;
+    if (group.n_live == 0) group.clear();
+}
+
+pub fn ssmGroupDropMember(group: *PersistentSsmGroup, entries: []SSMCacheEntry) !void {
     if (!group.live) return;
     const key = @intFromPtr(entries.ptr);
     var row: ?usize = null;
@@ -497,30 +538,7 @@ pub fn ssmGroupDropMember(group: *PersistentSsmGroup, s: mlx.mlx_stream, entries
     }
     const r = row orelse return;
     ssmUnbindEntries(group, entries);
-    if (group.n == 1) {
-        group.clear();
-        return;
-    }
-    var keep: [MAX_BATCH_ROWS]SsmGroupMember = undefined;
-    var n_keep: usize = 0;
-    for (0..group.n) |i| {
-        if (i == r) continue;
-        keep[n_keep] = .{ .key = group.keys[i], .gen = group.gens[i], .entries = group.member_entries[i] };
-        n_keep += 1;
-    }
-    ssmRepackMembers(group.allocator, s, group, keep[0..n_keep], group.kinds) catch |err| {
-        var export_err: ?anyerror = null;
-        for (0..group.n) |i| {
-            if (i == r) continue;
-            ssmExportRow(s, group, i) catch |e| {
-                export_err = e;
-            };
-        }
-        ssmUnbindAll(group);
-        group.clear();
-        if (export_err) |e| return e;
-        return err;
-    };
+    ssmTombstoneRow(group, r);
 }
 
 pub fn ssmGroupReleaseCtx(group: *PersistentSsmGroup, s: mlx.mlx_stream, ctx: *ForwardCtx) !void {
@@ -535,21 +553,9 @@ pub fn ssmGroupReleaseCtx(group: *PersistentSsmGroup, s: mlx.mlx_stream, ctx: *F
         }
     }
     const r = row orelse return;
-    if (group.n == 1) {
-        try ssmExportRow(s, group, r);
-        if (entries.len > 0) ctx.ssm_member_gen = entries[0].member_gen;
-        group.clear();
-        return;
-    }
-    var keep: [MAX_BATCH_ROWS]SsmGroupMember = undefined;
-    var n_keep: usize = 0;
-    for (0..group.n) |i| {
-        if (i == r) continue;
-        keep[n_keep] = .{ .key = group.keys[i], .gen = group.gens[i], .entries = group.member_entries[i] };
-        n_keep += 1;
-    }
-    try ssmRepackMembers(group.allocator, s, group, keep[0..n_keep], group.kinds);
+    try ssmExportRow(s, group, r);
     if (entries.len > 0) ctx.ssm_member_gen = entries[0].member_gen;
+    ssmTombstoneRow(group, r);
 }
 
 /// The tick's bind: a stable membership returns the group's layers with no concat,
@@ -632,7 +638,7 @@ pub fn ssmLiveAux(e: *const SSMCacheEntry) mlx.mlx_array {
 }
 
 pub fn ssmGroupDrop(self: *Transformer, entries: []SSMCacheEntry) void {
-    ssmGroupDropMember(&self.ssm_group, self.s, entries) catch {};
+    ssmGroupDropMember(&self.ssm_group, entries) catch {};
 }
 
 /// Called at the entry of EVERY non-group forward (serial decode, prefill, the
@@ -989,7 +995,7 @@ test "persistent group: a member released from a full 16-row group owns a single
     try std.testing.expectEqual(@as(c_int, 1), mlx.getShape(e.ssm_state)[0]);
     try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(e.conv_state, expect_conv, s));
     try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(e.ssm_state, expect_ssm, s));
-    try std.testing.expectEqual(@as(usize, n - 1), group.n);
+    try std.testing.expectEqual(@as(usize, n - 1), group.n_live);
 }
 
 test "persistent group: merge/split op counts at N=2/4/8 after the first tick are zero" {
@@ -1054,7 +1060,7 @@ test "persistent group: drop a member does not free kinds the adopt still reads"
     try ssmTickBind(alloc, s, &xfm.ssm_group, &ctxs, kinds, true);
     xfm.ssmGroupDrop(slots[0].entries);
     try std.testing.expect(xfm.ssm_group.live);
-    try std.testing.expectEqual(@as(usize, 1), xfm.ssm_group.n);
+    try std.testing.expectEqual(@as(usize, 1), xfm.ssm_group.n_live);
     try std.testing.expect(xfm.ssm_group.kinds.len == kinds.len);
     try std.testing.expect(xfm.ssm_group.kinds[0].linear);
     try std.testing.expect(xfm.ssm_group.kinds[1].ple);
@@ -1450,7 +1456,7 @@ test "persistent group: export then a failed repack invalidates matches" {
     try std.testing.expect(!xfm.ssm_group.matches(&ctxs));
 }
 
-test "persistent group: drop failure exports survivor rows" {
+test "persistent group: tombstone drop preserves survivor rows even when later repack fails" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const s = mlx.gpuStream();
@@ -1471,12 +1477,14 @@ test "persistent group: drop failure exports survivor rows" {
     try ssmTickBumpMerged(s, xfm.ssm_group.layers, kinds);
     const want = try ssmMaterializeLive(s, &slots[1].entries[0], xfm.ssm_group.layers[0].conv_state);
     defer _ = mlx.mlx_array_free(want);
-    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 2 });
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     const drop_alloc = xfm.ssm_group.allocator;
     xfm.ssm_group.allocator = failing.allocator();
     xfm.ssmGroupDrop(slots[0].entries);
     xfm.ssm_group.allocator = drop_alloc;
-    try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(slots[1].entries[0].conv_state, want, s));
+    const survivor = try ssmMaterializeLive(s, &slots[1].entries[0], xfm.ssm_group.layers[0].conv_state);
+    defer _ = mlx.mlx_array_free(survivor);
+    try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(survivor, want, s));
 }
 
 test "persistent group: a full-width group repacks when a member leaves" {
@@ -1600,6 +1608,62 @@ test "persistent group: a row remap between bind and rollback matches the old pa
     try ssmRollbackFromCapture(&o_slots[0].entries[0], 1, @intCast(t_len), s);
     try ssmTickCompareRow(s, &p_slots[0].entries[0], &o_slots[0].entries[0], kinds[0]);
     try ssmTickCompareRow(s, &p_slots[1].entries[0], &o_slots[1].entries[0], kinds[0]);
+}
+
+test "persistent group: batch drops tombstone in O(1) with zero ops until next bind and free on final drop" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const s = mlx.gpuStream();
+    var cache = try KVCache.init(alloc, 1);
+    defer cache.deinit();
+    const kinds = try ssmTickKinds(alloc, 4);
+    defer alloc.free(kinds);
+
+    var slots: [8]SsmTickSlot = undefined;
+    var ctxs: [8]*ForwardCtx = undefined;
+    for (0..8) |i| {
+        slots[i] = try SsmTickSlot.init(alloc, s, kinds, &cache, @as(f32, @floatFromInt(i + 1)));
+        slots[i].bind();
+        ctxs[i] = &slots[i].ctx;
+    }
+    defer for (&slots) |*sl| sl.deinit(alloc);
+
+    var xfm = ssmTickStubXfm(alloc, s, true);
+    defer xfm.ssm_group.deinit();
+    try ssmTickBindXfm(&xfm, &ctxs, kinds);
+    try ssmTickBumpMerged(s, xfm.ssm_group.layers, kinds);
+
+    // Snapshot surviving rows 2..6 before dropping 0, 1, 6, 7.
+    var want: [4]mlx.mlx_array = undefined;
+    for (0..4) |j| {
+        want[j] = try ssmMaterializeLive(s, &slots[j + 2].entries[0], xfm.ssm_group.layers[0].conv_state);
+    }
+    defer for (want) |w| {
+        _ = mlx.mlx_array_free(w);
+    };
+
+    const ops0 = mlx.op_count.load(.monotonic);
+    xfm.ssmGroupDrop(slots[0].entries);
+    xfm.ssmGroupDrop(slots[1].entries);
+    xfm.ssmGroupDrop(slots[6].entries);
+    xfm.ssmGroupDrop(slots[7].entries);
+    try std.testing.expectEqual(@as(u64, 0), mlx.op_count.load(.monotonic) - ops0);
+    try std.testing.expectEqual(@as(usize, 4), xfm.ssm_group.n_live);
+
+    // Next bind compacts contiguous survivors [2..6) in one slice without losing values.
+    try ssmTickBindXfm(&xfm, ctxs[2..6], kinds);
+    try std.testing.expectEqual(@as(usize, 4), xfm.ssm_group.n);
+    try std.testing.expectEqual(@as(usize, 4), xfm.ssm_group.n_live);
+    for (0..4) |j| {
+        const got = try ssmMaterializeLive(s, &slots[j + 2].entries[0], xfm.ssm_group.layers[0].conv_state);
+        defer _ = mlx.mlx_array_free(got);
+        try std.testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(got, want[j], s));
+    }
+
+    // Dropping the remaining members clears the group immediately on the last drop.
+    for (2..6) |i| xfm.ssmGroupDrop(slots[i].entries);
+    try std.testing.expect(!xfm.ssm_group.live);
+    try std.testing.expectEqual(@as(usize, 0), xfm.ssm_group.n_live);
 }
 
 /// Concatenate every slot's `[1, …]` GDN state for one layer into a single

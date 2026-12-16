@@ -15,12 +15,6 @@ const getEffectiveContextLength = @import("../admission/context.zig").getEffecti
 const verify_rows_max = @import("init.zig").verify_rows_max;
 
 
-/// `--prefill-chunk` for an embedded engine's u32 chunk (ds4): 0 = the engine's default.
-pub fn explicitPrefillChunkU32() u32 {
-    if (!generate_mod.prefillCli().explicit) return 0;
-    return std.math.cast(u32, generate_mod.prefillCli().override) orelse std.math.maxInt(u32);
-}
-
 /// THIS model's greedy tail: its `mtp_greedy_tail` outranks `--mtp-greedy-tail`.
 pub fn mtpGreedyTailFor(override: ?bool) bool {
     return override orelse generate_mod.mtp_greedy_tail_default;
@@ -292,6 +286,9 @@ pub fn nextChunkEnd(
 /// (the final forward pays its full weight sweep for ONE token anyway).
 /// Warm restores re-forward ≤ backoff+1 tokens.
 pub const SSM_SNAPSHOT_BACKOFF: usize = 30;
+/// A batched-prefill row's warm-restored suffix up to this long runs as one span: it already sits past the
+/// shared prefix checkpoint and captures a decode-end checkpoint at finish, so a mid-suffix one buys nothing.
+pub const SSM_ROWS_ONE_SPAN_MAX: usize = 256;
 
 /// How many trailing prompt tokens the final (logits) forward covers: the
 /// held-back snapshot window plus the last token itself. Pure so the
@@ -1161,21 +1158,6 @@ test "reservedPrefillTokens: every arch reserves its prompt; only qwen4_exp pre-
     defer cache.deinit();
     cache.reserve(0);
     try t.expectEqual(@as(usize, 0), cache.reserve_tokens);
-}
-
-test "explicitPrefillChunkU32: unset is 0, a flag past u32 clamps instead of overflowing" {
-    const saved = .{ generate_mod.prefillCli().explicit, generate_mod.prefillCli().override };
-    defer {
-        generate_mod.prefillCli().explicit = saved[0];
-        generate_mod.prefillCli().override = saved[1];
-    }
-    generate_mod.prefillCli().explicit = false;
-    try std.testing.expectEqual(@as(u32, 0), explicitPrefillChunkU32());
-    generate_mod.prefillCli().explicit = true;
-    generate_mod.prefillCli().override = 256;
-    try std.testing.expectEqual(@as(u32, 256), explicitPrefillChunkU32());
-    generate_mod.prefillCli().override = 5_000_000_000;
-    try std.testing.expectEqual(std.math.maxInt(u32), explicitPrefillChunkU32());
 }
 
 test "wholePromptPlan: a whole-prompt prefill's spans are the chunk loop's ends then the prompt's end, its checkpoints the loop's" {

@@ -6,6 +6,7 @@ const std = @import("std");
 
 pub const cells = [_]struct { []const u8, []const u8 }{
     .{ "ane_offload", "sdk/ane/offload.zig" },
+    .{ "buffer_split", "sdk/host.zig" },
     .{ "cluster_state", "engines/mlx/cluster/distributed.zig" },
     .{ "decode_attn_quant_cli", "sdk/blocks/attention/decode_attn_quant.zig" },
     .{ "decode_profile", "engines/mlx/diag/profile.zig" },
@@ -21,6 +22,7 @@ pub const cells = [_]struct { []const u8, []const u8 }{
     .{ "err_name_last", "sdk/util/err_name.zig" },
     .{ "gen_yield", "sdk/media/progress.zig" },
     .{ "gguf_claim", "sdk/quant/gguf/claim.zig" },
+    .{ "glp_launch", "sdk/weights/glp.zig" },
     .{ "h3_cluster", "plugins/minimax_h3/cluster.zig" },
     .{ "h3_residents", "plugins/minimax_h3/h3.zig" },
     .{ "hot_cache_mem_resolved", "engines/mlx/admission/hot_cache_plan.zig" },
@@ -46,6 +48,10 @@ pub const cells = [_]struct { []const u8, []const u8 }{
     .{ "plugin_host_published", "sdk/host_process.zig" },
     .{ "plugin_host_table", "sdk/host_process.zig" },
     .{ "prefill_cli", "engines/mlx/generate.zig" },
+    .{ "qsa_batched_slots_probe", "plugins/qwen4_exp/qsa/batched_slots.zig" },
+    .{ "qsa_nax_probe", "plugins/qwen4_exp/qsa/gather.zig" },
+    .{ "qsa_nax_range_failed", "plugins/qwen4_exp/qsa/gather.zig" },
+    .{ "qsa_score_probe", "sdk/blocks/attention/sparse_block/score.zig" },
     .{ "qwen4_engine_batch", "plugins/qwen4_exp/plugin.zig" },
     .{ "qwen4_engine_ctx", "plugins/qwen4_exp/plugin.zig" },
     .{ "qwen4_warm", "plugins/qwen4_exp/qwen4_exp.zig" },

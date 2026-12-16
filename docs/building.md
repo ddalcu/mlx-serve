@@ -27,12 +27,24 @@ open "app/MLX-Serve.app"
 ## Server only
 
 ```bash
-git submodule update --init                          # mlx, mlx-c, ds4 and the absorbed libraries
+git submodule update --init                          # mlx, mlx-c and the absorbed libraries
 ./scripts/fetch-zig.sh                               # stages the pinned Zig at .zig-toolchain/
 export PATH="$PWD/.zig-toolchain:$PATH"
 ./scripts/fetch-llama.sh && ./scripts/build-mlx.sh   # once, and again on a pin bump
 zig build -Doptimize=ReleaseFast                     # always ReleaseFast; Debug is 2-4x slower
 ```
+
+### Incremental builds on macOS
+
+Run `zig build check` for a type check of the server and tests without LLVM code generation.
+Use `zig build -Doptimize=ReleaseFast --summary all` for a runnable server.
+Look for `success` beside a compiled object and `cached` beside reused ones.
+
+macOS builds the host, MLX engine, engine modules and plugin groups separately by default.
+Zig rebuilds every object that imports a changed file, including through a test block.
+Keep the build flags and cache directory the same between runs.
+`-Dunit-groups=N` caps plugin groups. The default selects up to eight groups, or twelve on Macs with at least 12 cores and 48 GiB of RAM.
+Use `-Dunits=false` to compare with a single compilation unit.
 
 ## Linux and Windows (NVIDIA)
 

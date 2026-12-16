@@ -37,7 +37,7 @@ struct ChatErrorNotice: Codable, Equatable {
     ]
 
     static func from(_ error: Error) -> ChatErrorNotice {
-        guard case let APIError.badStatus(code, detail) = error else {
+        guard case let APIError.badStatus(code, detail, _) = error else {
             return ChatErrorNotice(kind: .generic, message: error.localizedDescription,
                                    neededTokens: nil, contextLength: nil)
         }

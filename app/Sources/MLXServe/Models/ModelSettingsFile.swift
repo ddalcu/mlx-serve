@@ -1,5 +1,55 @@
 import Foundation
 
+enum Qwen4Prefill: String, CaseIterable {
+    case off, linears, experts
+
+    var label: String {
+        switch self {
+        case .off: L10n.text("Exact")
+        case .linears: "INT8"
+        case .experts: L10n.text("INT8 + Experts")
+        }
+    }
+
+    // Same additional weight copies as qwen4_exp/w8a8.zig resident().
+    var extraBytes: UInt64 {
+        switch self {
+        case .off: 0
+        case .linears: 1_407_754_240
+        case .experts: 33_745_838_080
+        }
+    }
+
+    func fits(modelBytes: UInt64, memory: SystemMemoryInfo, capGB: Int) -> Bool {
+        guard self != .off else { return true }
+        let budget = capGB > 0 ? min(memory.usableBytes, UInt64(capGB) << 30) : memory.usableBytes
+        return modelBytes <= budget && extraBytes <= budget - modelBytes
+    }
+
+    func status(requested: Self?) -> String {
+        if let requested, requested != self {
+            return L10n.format("Loaded %@. Requested %@ was unavailable.", label, requested.label)
+        }
+        return L10n.format("Loaded prefill mode: %@", label)
+    }
+
+    static func supports(_ config: [String: Any]) -> Bool {
+        guard let type = config["model_type"] as? String,
+              ["qwen4_moe", "qwen4_moe_text", "qwen4", "qwen4_text", "qwen4_exp", "qwen4_exp_text"].contains(type),
+              (config["quantization_config"] as? [String: Any])?["quant_method"] as? String != "modelopt",
+              let q = config["quantization"] as? [String: Any], (q["mode"] as? String ?? "affine") == "affine",
+              let bits = q["bits"] as? Int, [2, 3, 4, 5, 6, 8].contains(bits) else { return false }
+        let text = config["text_config"] as? [String: Any] ?? config
+        guard config["trunk_quant"] == nil, config["expert_quant"] == nil else { return false }
+        let required = ["hidden_size": 2048, "num_hidden_layers": 40, "num_experts": 256, "num_experts_per_tok": 8,
+                        "full_attention_interval": 4, "num_key_value_heads": 2, "linear_num_key_heads": 16,
+                        "linear_num_value_heads": 32, "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512]
+        let defaults = ["num_attention_heads": 16, "head_dim": 256, "linear_key_head_dim": 128, "linear_value_head_dim": 128]
+        return required.allSatisfy { text[$0.key] as? Int == $0.value }
+            && defaults.allSatisfy { text[$0.key] == nil || text[$0.key] as? Int == $0.value }
+    }
+}
+
 /// KV-cache width vocabulary of the server's `kv_quant` field.
 enum KvQuantChoice: String, CaseIterable {
     case off
@@ -65,10 +115,19 @@ struct ModelOverride: Equatable {
     var drafter: String?
     /// `int8_prefill`: LOSSY int8-activation prefill (opt-in on Prism packs, default on for dense Qwen3.5/3.8).
     var int8Prefill: Bool?
+    private var qwen4Mode: Qwen4Prefill?
+    var qwen4Choice: Qwen4Prefill? {
+        get { int8Prefill == false ? .off : qwen4Mode }
+        set {
+            int8Prefill = nil
+            extra.removeValue(forKey: "qwen4_w8a8")
+            qwen4Mode = newValue
+        }
+    }
     /// `ane`: serve the model on the Neural Engine instead of the GPU. Read for
     /// files written before `engine`; the engine picker clears it.
     var ane: Bool?
-    /// `engine`: what serves the model ("mlx", "ane", "ds4", "llama"; the row's
+    /// `engine`: what serves the model ("mlx", "ane", "llama"; the row's
     /// `engines` lists the choices). nil leaves it to the server.
     var engine: String?
     /// `loopcd` as stored: a mode name (`LoopCdChoice`) or a tuned `{mode, omega, ref_pass}` object, kept as written.
@@ -81,6 +140,9 @@ struct ModelOverride: Equatable {
     /// Held as the text the sheet edits, canonicalized by `ConfigOverrides`.
     var configOverrides: String?
     var generationDefaults = GenerationDefaults()
+    /// `glp`: this model's GLP vector `{path, alpha?}`, applied at load; a nil alpha is the file's own.
+    var glpPath: String?
+    var glpAlpha: Double?
     var extra: [String: Any] = [:]
 
     init(ctxSize: Int? = nil, kvQuant: KvQuantChoice? = nil, mtp: Bool? = nil,
@@ -119,6 +181,10 @@ struct ModelOverride: Equatable {
         if let i = rest.removeValue(forKey: "int8_prefill") {
             if let b = i as? Bool { int8Prefill = b }
         }
+        if let raw = rest["qwen4_w8a8"] as? String, let mode = Qwen4Prefill(rawValue: raw) {
+            qwen4Mode = mode
+            rest.removeValue(forKey: "qwen4_w8a8")
+        }
         if let a = rest.removeValue(forKey: "ane") {
             if let b = a as? Bool { ane = b }
         }
@@ -136,6 +202,11 @@ struct ModelOverride: Equatable {
            let parsed = try? JSONDecoder().decode(GenerationDefaults.self, from: data) {
             generationDefaults = parsed
             rest.removeValue(forKey: "generation_defaults")
+        }
+        if let g = rest["glp"] as? [String: Any], let path = g["path"] as? String, !path.isEmpty {
+            glpPath = path
+            glpAlpha = (g["alpha"] as? NSNumber)?.doubleValue
+            rest.removeValue(forKey: "glp")
         }
         extra = rest
     }
@@ -155,7 +226,7 @@ struct ModelOverride: Equatable {
     /// True when any field the sheet edits is set.
     var hasSettings: Bool {
         alias != nil || ctxSize != nil || kvQuant != nil || mtp != nil || mtpAcceptance != nil || mtpGreedyTail != nil || drafter != nil || int8Prefill != nil || ane != nil || engine != nil || loopCd != nil
-            || !templateKwargs.isEmpty || configOverrides != nil || !generationDefaults.rules.isEmpty
+            || qwen4Mode != nil || !templateKwargs.isEmpty || configOverrides != nil || !generationDefaults.rules.isEmpty || glpPath != nil
     }
     var sortedKwargKeys: [String] { templateKwargs.keys.sorted() }
 
@@ -169,12 +240,14 @@ struct ModelOverride: Equatable {
         if let mtpGreedyTail { out["mtp_greedy_tail"] = mtpGreedyTail }
         if let drafter { out["drafter"] = drafter }
         if let int8Prefill { out["int8_prefill"] = int8Prefill }
+        if let qwen4Mode { out["qwen4_w8a8"] = qwen4Mode.rawValue }
         if let ane { out["ane"] = ane }
         if let engine { out["engine"] = engine }
         if let loopCd { out["loopcd"] = loopCd }
         if !templateKwargs.isEmpty { out["chat_template_kwargs"] = templateKwargs }
         if let c = configOverrides, let o = ConfigOverrides.object(c) { out["config_overrides"] = o }
         if !generationDefaults.rules.isEmpty { out["generation_defaults"] = generationDefaults.json }
+        if let glpPath { out["glp"] = glpAlpha.map { ["path": glpPath, "alpha": $0] } ?? ["path": glpPath] }
         return out
     }
 
@@ -207,8 +280,9 @@ struct ModelOverride: Equatable {
     static func == (a: ModelOverride, b: ModelOverride) -> Bool {
         a.alias == b.alias && a.ctxSize == b.ctxSize && a.kvQuant == b.kvQuant && a.mtp == b.mtp && a.mtpAcceptance == b.mtpAcceptance && a.mtpGreedyTail == b.mtpGreedyTail && a.drafter == b.drafter
             && a.int8Prefill == b.int8Prefill && a.ane == b.ane && a.engine == b.engine && (a.loopCd as? NSObject) == (b.loopCd as? NSObject) && a.generationDefaults == b.generationDefaults
-            && a.configOverrides == b.configOverrides
+            && a.qwen4Mode == b.qwen4Mode && a.configOverrides == b.configOverrides
             && NSDictionary(dictionary: a.templateKwargs).isEqual(to: b.templateKwargs)
+            && a.glpPath == b.glpPath && a.glpAlpha == b.glpAlpha
             && NSDictionary(dictionary: a.extra).isEqual(to: b.extra)
     }
 }

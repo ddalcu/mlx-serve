@@ -1,0 +1,40 @@
+import XCTest
+@testable import MLXCore
+
+/// GLP in Model Settings: the `{path, alpha?}` round trip, what it leaves alone, and reload detection.
+final class GlpControlTests: XCTestCase {
+
+    func testTheGlpVectorRoundTripsAndAnUnreadableValueIsKept() {
+        let original = ModelOverride(json: ["glp": ["path": "/v/a.gguf", "alpha": 1.5], "unknown_future_key": true])
+        XCTAssertEqual(original.glpPath, "/v/a.gguf")
+        XCTAssertEqual(original.glpAlpha, 1.5)
+        XCTAssertTrue(original.hasSettings)
+        XCTAssertEqual(ModelOverride(json: original.json), original)
+
+        let fileAlpha = ModelOverride(json: ["glp": ["path": "/v/a.gguf"]])
+        XCTAssertNil(fileAlpha.glpAlpha)
+        XCTAssertNil((fileAlpha.json["glp"] as? [String: Any])?["alpha"])
+
+        let list = ModelOverride(json: ["glp": [["path": "/v/a.gguf"]]])
+        XCTAssertNil(list.glpPath)
+        XCTAssertNotNil(list.json["glp"], "a value the app cannot read must not be silently dropped")
+    }
+
+    func testChangingGlpNeedsAReloadButAnAliasDoesNot() {
+        var a = ModelOverride()
+        a.glpPath = "/v/a.gguf"
+        var b = a
+        b.glpAlpha = 0.5
+        XCTAssertTrue(a.changesLoad(from: b))
+        b = a
+        b.alias = "another-name"
+        XCTAssertFalse(a.changesLoad(from: b))
+    }
+
+    func testOnlyQwen4PacksOfferTheGlpSection() {
+        XCTAssertTrue(ModelSettingsApply.hasGlpRoute(modelType: "qwen4_exp"))
+        XCTAssertTrue(ModelSettingsApply.hasGlpRoute(modelType: "qwen4_moe_text"))
+        XCTAssertFalse(ModelSettingsApply.hasGlpRoute(modelType: "qwen3_5"))
+        XCTAssertFalse(ModelSettingsApply.hasGlpRoute(modelType: nil))
+    }
+}

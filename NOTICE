@@ -421,30 +421,6 @@ host runtime (`scripts/qwen38_coreai_model.py`, `scripts/qwen38_kv_cache.py`): t
 masks, the DeltaNet state ping-pong, the KV commits, the speculative cycle and the selector walk.
 
 --------------------------------------------------------------------------------
-SwaTex
-https://github.com/PhraseHQ/SwaTex
-Copyright (c) 2026 Phrase (https://phrase.so) and SwaTex contributors
-Licensed under the MIT License.
-
-Used by the MLX Core app to parse, lay out, and natively render LaTeX in
-assistant chat responses. SwaTex includes work derived from:
-
-  * RaTeX (https://github.com/erweixin/RaTeX), Copyright (c) erweixin,
-    licensed under the MIT License. SwaTex's engine architecture, layout
-    mathematics, generated tables, and golden corpus derive from RaTeX.
-  * KaTeX (https://katex.org), Copyright (c) 2013-2020 Khan Academy and other
-    contributors, licensed under the MIT License. Font metrics, symbols,
-    stretchy-SVG geometry, macros, and layout rules derive from KaTeX.
-  * mhchem for KaTeX, Copyright (c) Martin Hensel, licensed under the MIT
-    License. The chemistry command state machine reaches SwaTex through
-    RaTeX's Rust port.
-
-The KaTeX_*.ttf fonts bundled in SwaTexRender use the SIL Open Font License
-1.1. SwaTex_SwaTexRender.bundle includes the upstream OFL.txt and
-FONT_NOTICE.txt alongside those fonts, and the entire bundle is copied into the
-app's Resources directory by every packaging path.
-
---------------------------------------------------------------------------------
 MLX
 https://github.com/ml-explore/mlx
 Copyright (c) 2023 Apple Inc.
@@ -562,16 +538,6 @@ in ggml/src/ggml-quants.c, and `fixtures/*.bin` hold ggml's own dequant output
 `matvec_*_dp4a.cu` port the `vec_dot_*_q8_1` arithmetic from
 ggml/src/ggml-cuda/vecdotq.cuh, whose `get_int_from_table_16` (the __byte_perm
 codebook lookup) is reproduced in `cuda/common_header.cu`.
-
---------------------------------------------------------------------------------
-ds4.c
-https://github.com/antirez/ds4
-Copyright (c) 2026 The ds4.c authors
-Copyright (c) 2023-2026 The ggml authors
-
-Pinned submodule at `lib/ds4`, compiled into the mlx-serve binary as the
-DeepSeek-V4-Flash GGUF engine. Unmodified; mlx-serve supplies its own Metal
-kernel staging and FFI bridge in `src/engines/ds4/bridge.zig`.
 
 --------------------------------------------------------------------------------
 mlxfast-challenge
@@ -871,6 +837,9 @@ and they are listed because they made that work possible.
     per-group activation codes quantized with the rotation) and the factored
     ternary epilogue. Written as a JIT `metal_kernel` here, not shipped as their
     source.
+  * ddalcu/itherm (MIT, Copyright (c) 2026 David Dalcu), the source of the app's
+    embedded terminal: its VT/xterm parser and grid, pty and CPU renderer, in
+    `app/Sources/MLXServe/{Models/TerminalScreen,Services/TerminalPTY,Views/CPUTerminalView}.swift`.
   * filipstrand/mflux (MIT), the reference for stacking several LoRA adapters
     at once — summing per-adapter deltas at forward time rather than merging
     them into the base weight, the `lora_paths`/`lora_scales` request shape,
@@ -881,6 +850,13 @@ and they are listed because they made that work possible.
     alias assignment and readout groups, and `api.py`'s answer shapes. Written
     in Zig here, not shipped as their source; the checkpoint is downloaded at
     runtime and not redistributed.
+  * ACE-Music/ace-music-v1-flash (Apache-2.0, https://github.com/ACE-Music/ace-music-v1-flash),
+    by ACE Music (https://acemusic.ai), the reference for `src/plugins/acemusic/`:
+    the looped LM and its stages (prompt bytes, plan parsing, sampling), the DiT
+    and its sampler, the audio decoder and the listening master in
+    `audio_output.py`. Written in Zig here, not shipped as their source; the
+    ACE-Music-V1-Flash weights carry the ACE Music v1 Flash Community License
+    and are downloaded at runtime, not redistributed.
 
 Model weights downloaded at runtime carry their own licenses from their
 publishers. mlx-serve does not redistribute them.

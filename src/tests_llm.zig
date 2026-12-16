@@ -3,6 +3,8 @@
 pub const mlx = @import("mlx/ffi.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
 pub const log = @import("sdk/util/log.zig");
+pub const http_routes = @import("host/http/router.zig");
+pub const mlx_scheduler = @import("engines/mlx/scheduler.zig");
 pub const env = @import("env.zig");
 comptime {
     _ = @import("plugins/registry_test_core.zig");

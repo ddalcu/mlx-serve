@@ -3,6 +3,8 @@
 pub const mlx = @import("mlx/ffi.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
 pub const log = @import("sdk/util/log.zig");
+pub const http_routes = @import("host/http/router.zig");
+pub const mlx_scheduler = @import("engines/mlx/scheduler.zig");
 pub const env = @import("env.zig");
 const stub_mlx_api = @import("testing/stub_mlx_api.zig");
 
@@ -73,6 +75,12 @@ test {
     _ = @import("sdk/mesh/glb.zig");
     _ = @import("plugins/hunyuan3d/hunyuan3d.zig");
     _ = @import("plugins/acestep/acestep.zig");
+    _ = @import("plugins/acemusic/stages.zig");
+    _ = @import("plugins/acemusic/output.zig");
+    _ = @import("plugins/acemusic/decoder.zig");
+    _ = @import("plugins/acemusic/dit.zig");
+    _ = @import("plugins/acemusic/lm.zig");
+    _ = @import("plugins/acemusic/qwen35.zig");
     _ = @import("plugins/music3/music3.zig");
     _ = @import("plugins/stable_audio3/stable_audio.zig");
     _ = @import("plugins/yue2/yue2.zig");

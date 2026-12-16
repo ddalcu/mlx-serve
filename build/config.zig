@@ -78,22 +78,6 @@ pub fn readAppVersion(b: *std.Build) ?[]const u8 {
     return if (v.len > 0) b.dupe(v) else null;
 }
 
-/// The ds4 submodule's checked-out commit, short, read without git: its `.git` file names the
-/// git dir, whose detached HEAD holds the commit.
-pub fn readDs4Commit(b: *std.Build) ?[]const u8 {
-    const root = buildRootHandle(b);
-    const link = root.readFileAlloc(b.graph.io, "lib/ds4/.git", b.allocator, .limited(512)) catch return null;
-    const line = std.mem.trim(u8, link, " \t\r\n");
-    const prefix = "gitdir: ";
-    if (!std.mem.startsWith(u8, line, prefix)) return null;
-    const git_dir = line[prefix.len..];
-    const head_path = b.pathJoin(&.{ if (std.fs.path.isAbsolute(git_dir)) git_dir else b.pathJoin(&.{ "lib/ds4", git_dir }), "HEAD" });
-    const head = root.readFileAlloc(b.graph.io, head_path, b.allocator, .limited(256)) catch return null;
-    const sha = std.mem.trim(u8, head, " \t\r\n");
-    if (sha.len < 7 or std.mem.startsWith(u8, sha, "ref:")) return null;
-    return b.dupe(sha[0..7]);
-}
-
 /// The pinned mlx-c revision from lib/mlx/.version (written by
 /// scripts/build-mlx.sh as "mlx=<sha> mlxc=<sha> target=<ver>"), surfaced in
 /// `mlx-serve --version`. Returns null (→ "unknown") when not staged yet.

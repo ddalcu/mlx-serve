@@ -142,19 +142,6 @@ pub const LoadParams = struct {
     /// `config`/`tok`/`chat_config` are stubs (the engine owns the real tokenizer + chat template); they still move
     /// onto the entry so server-side reads of `lm.config.?` keep working.
     gguf: ?GgufRoute = null,
-    /// SSD weight-streaming for the ds4 engine (issue #39): stream experts from
-    /// disk instead of requiring the full model resident in RAM.
-    ds4_ssd_streaming: bool = false,
-    /// Auto-load the ds4 MTP draft head (found beside the model) for speculative
-    /// decode. Default on; forced off when `ds4_ssd_streaming` (ds4 refuses the
-    /// combination). `--no-ds4-mtp` disables it.
-    ds4_mtp: bool = true,
-    /// Select ds4's DSpark runtime when the auto-found support GGUF carries
-    /// DSpark stages (`--dspark`, the same flag that opts the NATIVE dsv4
-    /// engine into its draft stages). Off by default — the engine loads the
-    /// stages but keeps target-only decode. Requires `ds4_mtp` (the sidecar
-    /// is the support model).
-    ds4_dspark: bool = false,
     /// Headless boot: skip the startup load entirely and run the inference
     /// loop idle. The registry holds discovery stubs (or nothing); the first
     /// model — chat or media — loads on demand via `/v1/load-model`. `entry`/
@@ -167,7 +154,7 @@ pub const LoadParams = struct {
     /// The --ctx-size launch flag (0 = unset). Cold-loaded GGUF entries have
     /// no config.json to size their context from, so `preloadCpuState` sizes
     /// the stub config with this — same rule as the startup GGUF paths
-    /// (llama: ctx or 8192; ds4: clampSessionCtx). MLX cold loads read their
+    /// (llama: ctx or 8192). MLX cold loads read their
     /// own config.json and ignore it.
     ctx_size: u32 = 0,
 };

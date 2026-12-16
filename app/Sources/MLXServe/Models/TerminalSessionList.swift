@@ -43,6 +43,9 @@ struct TerminalSessionList: Equatable, Decodable {
         var isInOwnWindow = false
         /// Launches continue the agent's last conversation (a restored row).
         var resumes = false
+        /// Set by `suspend` in this run (not persisted) so a popped-out window
+        /// dismisses on pause while a relaunch-restored window still resumes.
+        var pausedByUser = false
         /// Its sidebar group (nil = the root) and dragged position (`SidebarChatRows.Placement`).
         var groupId: UUID? = nil
         var position: Int? = nil
@@ -53,6 +56,10 @@ struct TerminalSessionList: Equatable, Decodable {
             case .suspended, .exited, .failed: return false
             }
         }
+
+        /// Only a live session can be paused; pausing `.preparing` would race
+        /// with the in-flight boot and block on `bootLock`.
+        var canSuspend: Bool { phase == .live }
 
         /// What is stored (`SidebarStore.terminalColumns`); the rest is this run's.
         enum CodingKeys: String, CodingKey, CaseIterable {
@@ -167,6 +174,7 @@ struct TerminalSessionList: Equatable, Decodable {
         switch sessions[i].phase {
         case .failed, .suspended:
             sessions[i].phase = .preparing
+            sessions[i].pausedByUser = false
             return true
         case .preparing, .live, .exited:
             return false
@@ -177,6 +185,22 @@ struct TerminalSessionList: Equatable, Decodable {
         sessions.removeAll { $0.id == id }
     }
 
+    /// Move a live session to `.suspended` (keeping the row and `resumes = true`)
+    /// so the VM can be stopped to free memory and the user can resume later.
+    @discardableResult
+    mutating func suspend(_ id: UUID) -> Bool {
+        guard let i = sessions.firstIndex(where: { $0.id == id }), sessions[i].canSuspend else { return false }
+        sessions[i].phase = .suspended
+        sessions[i].resumes = true
+        sessions[i].isInOwnWindow = false
+        sessions[i].pausedByUser = true
+        return true
+    }
+
+    var hasActiveSandboxSession: Bool {
+        sessions.contains { $0.kind == .sandbox && $0.isActive }
+    }
+
     func displayName(_ id: UUID) -> String { session(id)?.displayName ?? "" }
 
     /// The newest preparing/live session for an agent label.
@@ -184,9 +208,12 @@ struct TerminalSessionList: Equatable, Decodable {
         sessions.last { $0.label == label && $0.isActive }?.id
     }
 
-    /// True when closing would kill something — a preparing or live session.
+    /// Pause/End only matters for the last active sandbox session: it alone
+    /// decides whether the shared VM keeps its memory. Host sessions have no
+    /// VM, and other sandbox tabs close silently while one still holds it.
     func closeNeedsConfirmation(_ id: UUID) -> Bool {
-        session(id)?.isActive ?? false
+        guard let s = session(id), s.kind == .sandbox, s.isActive else { return false }
+        return !sessions.contains { $0.id != id && $0.kind == .sandbox && $0.isActive }
     }
 
     /// Honest per-session exit notice; nil unless the session actually exited.

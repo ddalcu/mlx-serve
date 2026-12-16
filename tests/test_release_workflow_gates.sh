@@ -8,7 +8,7 @@
 # ReleaseFast default, `-Doptimize=Debug` only under the ZIG_DEBUG gate, which is FAST_DEV-only and refused by name,
 # signing skipped only with the staging that invalidates it, the FAST_DEV exit after signing and before notarizing).
 # ci.yml, linux.yml, windows.yml and the two one-shot build scripts: only a pull request builds below ReleaseFast or
-# strips the test binary, and only main saves Actions caches (the MLX and ds4 stages aside).
+# strips the test binary, and only main saves Actions caches (the MLX stage aside).
 #
 #   ./tests/test_release_workflow_gates.sh   # hermetic: PyYAML parse, no runners (ci.yml's `gates` job runs it)
 
@@ -495,16 +495,16 @@ check(len(test_runs) == 1 and STRIP_ON_PR in test_runs[0]
       and "-Dstrip" not in test_runs[0].replace(STRIP_ON_PR, ""),
       "ci.yml strips the test binary on pull requests only")
 
-# ── The 10 GB Actions cache cap: only main saves. The MLX and ds4 stages take an hour to rebuild, so a pull request
-# that changes their inputs keeps its own copy.
-PR_MAY_SAVE = {"Cache MLX stage", "Cache ds4 stage", "Save MLX stage"}
+# ── The 10 GB Actions cache cap: only main saves. The MLX stage takes an hour to rebuild, so a pull request
+# that changes its inputs keeps its own copy.
+PR_MAY_SAVE = {"Cache MLX stage", "Save MLX stage"}
 MAIN_ONLY = "github.ref == 'refs/heads/main'"
 for name, cwf in workflows.items():
     cache_steps = [s for j in cwf["jobs"].values() for s in j["steps"]
                    if str(s.get("uses", "")).startswith(("actions/cache@", "actions/cache/save@"))
                    and s.get("name") not in PR_MAY_SAVE]
     check(all(s["uses"].startswith("actions/cache/save@") for s in cache_steps),
-          f"{name} saves caches only through actions/cache/save steps, MLX and ds4 stages aside")
+          f"{name} saves caches only through actions/cache/save steps, the MLX stage aside")
     for s in cache_steps:
         cond = str(s.get("if", ""))
         check(MAIN_ONLY in cond and "||" not in cond, f"{name}: '{s.get('name')}' saves from main only")

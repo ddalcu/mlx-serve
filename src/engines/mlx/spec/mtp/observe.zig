@@ -127,6 +127,7 @@ test "specObserveRound: a warm-up's round teaches the model's round-cost table n
     var xfm: Transformer = undefined;
     xfm.round_cost = .{};
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.xfm = &xfm;
     gen.prompt_ids_owned = &.{};
     gen.generated_ids = .empty;

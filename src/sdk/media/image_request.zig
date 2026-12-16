@@ -271,7 +271,7 @@ pub fn resolveEditTargetSize(src_w: u32, src_h: u32, budget_w: u32, budget_h: u3
 pub fn canvasRefusal(req: *const abi.Request, w: u32, h: u32, need: u64, room: u64) ?Verdict {
     if (need <= room) return null;
     const gb = 1024.0 * 1024.0 * 1024.0;
-    return req.refuseFmt(.unsupported, "this canvas needs more GPU memory than is free: shrink 'size'", "{d}x{d} needs ~{d:.1} GB of GPU memory but {d:.1} GB is free: shrink 'size' or unload another model", .{
+    return req.refuseFmt(.too_large, "this canvas needs more GPU memory than is free: shrink 'size'", "{d}x{d} needs ~{d:.1} GB of GPU memory but {d:.1} GB is free: shrink 'size' or unload another model", .{
         w, h, @as(f64, @floatFromInt(need)) / gb, @as(f64, @floatFromInt(room)) / gb,
     });
 }
@@ -358,7 +358,7 @@ test "image request: a canvas past the headroom is refused with its size and bot
     const req: abi.Request = .{ .body = .of(""), .message = .{ .ptr = &buf, .cap = buf.len, .len = &len } };
     try testing.expect(canvasRefusal(&req, 64, 64, 1 << 30, 1 << 30) == null);
     const v = canvasRefusal(&req, 2048, 1024, 3 << 30, 1 << 30).?;
-    try testing.expect(v.code == .unsupported);
+    try testing.expect(v.code == .too_large);
     try testing.expectEqualStrings("2048x1024 needs ~3.0 GB of GPU memory but 1.0 GB is free: shrink 'size' or unload another model", buf[0..len]);
 }
 

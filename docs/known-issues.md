@@ -46,23 +46,21 @@ Declared today:
 - **Concurrent**: archs that batch decode (B > 1) are not row-exact across batch widths; serial archs (`qwen3_next`,
   `laguna`, `bailing_hybrid`, `gpt_oss`, `nemotron_h`, `lfm2`) and the single-flight
   `deepseek_v4`/`deepseek_v41` are equal to solo by construction but no guard checks it. `--no-batched-decode` decodes one request at a time per model, deterministic on the MLX path (embedded engines keep their own session books); guard: the arm in `tests/test_batched_equivalence.sh`.
-- **Embedded engines** (`ds4`, `llama`, `ane`): every contract unverified. The adapters ignore `Request.no_drafts` and
-  `CacheHint.cold`, and ds4 reports `Stats.drafted = 0`, so a drafted check could not see a draft.
+- **Embedded engines** (`llama`, `ane`): every contract unverified. The adapters ignore `Request.no_drafts` and
+  `CacheHint.cold`.
 - Embedding, decision and media plugins have no token decode loop; their bar is seeded outputs identical.
 
 ## Correctness
 
-- **Special-token injection on GGUF and ds4**: a literal control token in user, system or tool content becomes a real
-  special token. Fixed for the MLX chat path; libllama tokenizes the rendered string with `parse_special=true`, ds4
-  renders its own prompt, and control tokens inside the `tools` JSON are not marked.
+- **Special-token injection on GGUF**: a literal control token in user, system or tool content becomes a real
+  special token. Fixed for the MLX chat path; libllama tokenizes the rendered string with `parse_special=true`, and
+  control tokens inside the `tools` JSON are not marked.
 - **Mistral-7B-Instruct-v0.3**: the streamed reply starts with a space the non-streamed one trims (stream and
   non-stream must be the same bytes); tools render through the `default` template as injected text, not the pack's
   named `tool_use` template (`[AVAILABLE_TOOLS]`, which transformers picks but which drops the system turn).
 - **`gpt_oss` YaRN `truncate: false`** is ignored; check against mlx-lm.
 - **A loop cut inside a buffered tool call delivers nothing** on a tools request (the cut lands before the call
   resolves).
-- **Streaming gate gaps**: a bare Hermes `<function=` opener with no `<tool_call>` can leak through the stream gate,
-  and a re-opened `<|channel>thought` inside reasoning is not re-latched.
 - **K2-Horizon** with a JSON schema keeps thinking off.
 - **A sliding ring drops rows past window + 2048** (`laguna`, `flint`, `gpt_oss`, `gemma4`): a
   prefix-cache hit restores only where the entry still holds the window behind the match (`ringFloor`); on the SSD
@@ -113,7 +111,6 @@ classes the composed chain treats differently):
 ## Not served yet
 
 - Quant blocks we ignore are not refused by name (bitsandbytes, compressed-tensors FP8, a modelopt_fp4 drafter).
-- ds4 reasoning budget on the plain path (refused by name).
 - EmbeddingGemma 2 audio; Muse's MoVA; the EigenLabs Nemotron-3.5-Bolt IQ2 pack (`iq2_xxs` is refused).
 - Gemma 3's SigLIP tower (`vision_tower.vision_model.*`, e.g. mlx-community/gemma-3-12b-it-4bit): the plugin has no
   media hooks, the legacy encoder probes Gemma 4's names, so the pack logs `Vision weights missing` and serves text only.
@@ -126,10 +123,7 @@ classes the composed chain treats differently):
   iOS root).
 - CUDA: the FLUX fault that made chat-beside-media unsafe has no root cause yet (chat does not interleave with media
   on CUDA).
-- Build times miss their targets: a one-line plugin edit rebuilds in ~55 s Debug under `-Dunits` (three units of
-  ~40 s in parallel plus an 8 s link; target 30 s), a clean ReleaseFast takes ~3:40 at full parallelism (target 1:30),
-  and the host unit is still the largest compile (~10 GB peak). `-Dunits` stays opt-in.
+- A change to a shared SDK file or model type can still trigger multiple LLVM compiles. Use `zig build -Doptimize=ReleaseFast --summary all` to see which objects rebuilt.
 - A multi-cable `--dist-device` (`rdma_en3+rdma_en4`) is checked on each Mac alone: a different cable count or order
   on the other Mac passes startup and hangs the first message of 512 KB or more.
-- `clef` and `qwen4_exp` still import engine internals (`zig build unit-closure` lists them as exceptions): an edit
-  there rebuilds the host.
+- `clef` and `qwen4_exp` still import engine internals (`zig build unit-closure` lists them as exceptions): changes to shared types such as the Qwen4 trunk can rebuild the host, engine, modules and plugin group together.

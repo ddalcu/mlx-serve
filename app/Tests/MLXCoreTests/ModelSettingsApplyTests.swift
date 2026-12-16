@@ -5,6 +5,41 @@ import XCTest
 /// `--max-resident-mem` and 503s); other resident models hot-reload; nothing
 /// resident = save only.
 final class ModelSettingsApplyTests: XCTestCase {
+    func testQwen4PrefillDiscovery() {
+        let text = ["hidden_size": 2048, "num_hidden_layers": 40, "num_experts": 256, "num_experts_per_tok": 8,
+                    "full_attention_interval": 4, "num_key_value_heads": 2, "linear_num_key_heads": 16,
+                    "linear_num_value_heads": 32, "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512]
+        var config: [String: Any] = ["model_type": "qwen4_moe", "text_config": text, "quantization": ["mode": "affine", "bits": 4]]
+        XCTAssertTrue(Qwen4Prefill.supports(config))
+        config["quantization"] = ["mode": "mxfp4"]
+        XCTAssertFalse(Qwen4Prefill.supports(config))
+        config["quantization"] = ["bits": 8]
+        XCTAssertTrue(Qwen4Prefill.supports(config))
+        config["quantization_config"] = ["quant_method": "modelopt"]
+        XCTAssertFalse(Qwen4Prefill.supports(config))
+        config.removeValue(forKey: "quantization_config")
+        config["expert_quant"] = ["format": "external"]
+        XCTAssertFalse(Qwen4Prefill.supports(config))
+        config.removeValue(forKey: "expert_quant")
+        config["text_config"] = text.merging(["linear_num_value_heads": 16]) { _, new in new }
+        XCTAssertFalse(Qwen4Prefill.supports(config))
+        config["text_config"] = ["num_experts": 256, "hidden_size": 2560]
+        XCTAssertFalse(Qwen4Prefill.supports(config))
+    }
+
+    func testQwen4PrefillModes() {
+        let memory = SystemMemoryInfo(totalBytes: 96 << 30, usableBytes: 80 << 30)
+        XCTAssertTrue(Qwen4Prefill.linears.fits(modelBytes: 35 << 30, memory: memory, capGB: 45))
+        XCTAssertFalse(Qwen4Prefill.experts.fits(modelBytes: 35 << 30, memory: memory, capGB: 45))
+        XCTAssertTrue(Qwen4Prefill.experts.fits(modelBytes: 35 << 30, memory: memory, capGB: 0))
+        XCTAssertFalse(Qwen4Prefill.experts.fits(modelBytes: 60 << 30, memory: memory, capGB: 0))
+        XCTAssertTrue(Qwen4Prefill.off.fits(modelBytes: 60 << 30, memory: memory, capGB: 45))
+        let live = APIClient.parseModelInfo(["id": "a", "loaded": true, "meta": ["qwen4_w8a8": "off"]])
+        XCTAssertEqual(live.qwen4Prefill, .off)
+        XCTAssertNil(APIClient.parseModelInfo(["id": "a"]).qwen4Prefill)
+        XCTAssertTrue(Qwen4Prefill.off.status(requested: .experts).contains("Exact"))
+    }
+
     func testStartupModelRestarts() {
         XCTAssertEqual(ModelSettingsApply.plan(serverRunning: true, loaded: true, isStartupModel: true), .restart)
     }

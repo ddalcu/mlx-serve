@@ -6,7 +6,8 @@ const testing = std.testing;
 const LogprobResult = @import("logprobs.zig").LogprobResult;
 const SamplingParams = @import("params.zig").SamplingParams;
 const applyMinP = @import("filters.zig").applyMinP;
-const applyPenalties = @import("filters.zig").applyPenalties;
+const applyPenaltiesCounted = @import("filters.zig").applyPenaltiesCounted;
+const PenaltyCounts = @import("filters.zig").PenaltyCounts;
 const applySuppressMask = @import("params.zig").applySuppressMask;
 const argmax = @import("filters.zig").argmax;
 const computeLogprobs = @import("logprobs.zig").computeLogprobs;
@@ -22,7 +23,10 @@ const SampleResult = struct {
 /// Sample a token from the last position's logits.
 /// temperature <= 0.01: greedy argmax. Otherwise: scale logits, apply top_p, and sample.
 /// If logprobs_n > 0, also computes logprobs for the sampled token and top N alternatives.
-pub fn sampleToken(allocator: std.mem.Allocator, logits: mlx.mlx_array, sampling: SamplingParams, generated_ids: ?[]const u32, logprobs_n: u32, s: mlx.mlx_stream) !SampleResult {
+/// What a penalized draw reads: the ids so far and the request's tables over them.
+pub const PenaltyHistory = struct { ids: []const u32, counts: *PenaltyCounts };
+
+pub fn sampleToken(allocator: std.mem.Allocator, logits: mlx.mlx_array, sampling: SamplingParams, history: ?PenaltyHistory, logprobs_n: u32, s: mlx.mlx_stream) !SampleResult {
     const shape = mlx.getShape(logits);
     const seq_len = shape[1];
 
@@ -71,9 +75,9 @@ pub fn sampleToken(allocator: std.mem.Allocator, logits: mlx.mlx_array, sampling
     };
 
     if (sampling.penalized()) {
-        if (generated_ids) |ids| {
-            if (ids.len > 0) {
-                try applyPenalties(&penalized, current, ids, sampling, s);
+        if (history) |h| {
+            if (h.ids.len > 0) {
+                try applyPenaltiesCounted(&penalized, current, h.ids, sampling, h.counts, s);
                 current = penalized;
                 penalized_owned = true;
             }

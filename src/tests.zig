@@ -4,6 +4,8 @@
 pub const mlx = @import("mlx/ffi.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
 pub const log = @import("sdk/util/log.zig");
+pub const http_routes = @import("host/http/router.zig");
+pub const mlx_scheduler = @import("engines/mlx/scheduler.zig");
 pub const env = @import("env.zig");
 comptime {
     // Every plugin compiled in, exporting the tables `plugins/registry.zig` takes by name under `-Dunits`.
@@ -92,9 +94,9 @@ test {
     _ = @import("plugins/flint/proof_test.zig");
     _ = @import("plugins/llama/proof_test.zig");
     _ = @import("engines/mlx/kv/cache_ops.zig");
-    _ = @import("engines/ds4/engine.zig");
     _ = @import("plugins/registry.zig");
     _ = @import("host/plugins/loader.zig");
+    _ = @import("host/plugins/kit_test.zig");
     _ = @import("sdk/util/log.zig");
     _ = @import("host/plugin_host_impl.zig");
     _ = @import("host/plugin_ane.zig");
@@ -225,6 +227,7 @@ test {
     _ = @import("sdk/blocks/qmm/lane_qmm.zig");
     _ = @import("sdk/blocks/attention/lane_attn.zig");
     _ = @import("sdk/blocks/norms/add_norm.zig");
+    _ = @import("sdk/blocks/project_out.zig");
     _ = @import("sdk/blocks/moe/moe_fp4.zig");
     _ = @import("sdk/quant/fp8_rows.zig");
     _ = @import("sdk/quant/outside_model.zig");
@@ -243,6 +246,7 @@ test {
     _ = @import("sdk/blocks/gdn/decode.zig");
     _ = @import("sdk/blocks/attention/row_attn.zig");
     _ = @import("engines/mlx/sampling/keyed_sample.zig");
+    _ = @import("engines/mlx/sampling/gumbel_reject.zig");
     _ = @import("sdk/blocks/qmm/qmv_nax2.zig");
     _ = @import("sdk/blocks/moe/gather_qmm_nax.zig");
     _ = @import("sdk/blocks/qmm/qmm_int8.zig");
@@ -256,6 +260,7 @@ test {
     _ = @import("host/api/responses/model.zig");
     _ = @import("host/http/ws.zig");
     _ = @import("sdk/spec/pld_index.zig");
+    _ = @import("sdk/util/token_scan.zig");
     _ = @import("sdk/spec/rounds.zig");
     _ = @import("sdk/blocks/attention/kv_quant.zig");
     _ = @import("host/registry/model_settings.zig");
@@ -315,10 +320,6 @@ test {
     _ = @import("sdk/quant/gguf/engine_pick.zig");
     _ = @import("host/registry/registry.zig");
     _ = @import("engines/mlx/scheduler.zig");
-    if (@import("build_options").ds4_engine) {
-        _ = @import("engines/ds4/ffi.zig");
-        _ = @import("engines/ds4/bridge.zig");
-    }
     if (@import("build_options").llama_engine) {
         _ = @import("engines/llama/ffi.zig");
         _ = @import("engines/llama/bridge.zig");
@@ -349,6 +350,7 @@ test {
     _ = @import("plugins/qwen_image/edit.zig");
     _ = @import("plugins/moss_image/moss_image.zig");
     _ = @import("sdk/weights/lora.zig");
+    _ = @import("sdk/weights/glp.zig");
     _ = @import("sdk/weights/load.zig");
     _ = @import("sdk/ane/offload.zig");
     _ = @import("engines/ane/dflash.zig");
@@ -377,6 +379,12 @@ test {
     _ = @import("sdk/mesh/glb.zig");
     _ = @import("plugins/hunyuan3d/hunyuan3d.zig");
     _ = @import("plugins/acestep/acestep.zig");
+    _ = @import("plugins/acemusic/stages.zig");
+    _ = @import("plugins/acemusic/output.zig");
+    _ = @import("plugins/acemusic/decoder.zig");
+    _ = @import("plugins/acemusic/dit.zig");
+    _ = @import("plugins/acemusic/lm.zig");
+    _ = @import("plugins/acemusic/qwen35.zig");
     _ = @import("plugins/music3/music3.zig");
     _ = @import("plugins/stable_audio3/stable_audio.zig");
     _ = @import("host/media_jobs/plugin/http.zig");

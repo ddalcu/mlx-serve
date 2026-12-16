@@ -26,7 +26,6 @@ const dflash_policy = @import("../spec/dflash/policy.zig");
 const group_cost = @import("../spec/mtp_group_cost.zig");
 const group_planner = @import("../spec/mtp_group_planner.zig");
 const ane_mod = @import("../../../sdk/ane/offload.zig");
-const scheduler_mod = @import("../scheduler.zig");
 const recall_mod = @import("../spec/recall.zig");
 
 const Transformer = transformer_mod.Transformer;
@@ -52,6 +51,7 @@ const LogprobResult = @import("../sampling/logprobs.zig").LogprobResult;
 const MtpCacheRef = @import("../spec/mtp_head_ref.zig").MtpCacheRef;
 const MtpHeadRef = @import("../spec/mtp_head_ref.zig").MtpHeadRef;
 const SamplingParams = @import("../sampling/params.zig").SamplingParams;
+const PenaltyCounts = @import("../sampling/filters.zig").PenaltyCounts;
 const SpecDisableReason = @import("prefill_chunk.zig").SpecDisableReason;
 const SsmLag = @import("pipeline.zig").SsmLag;
 const StallClock = @import("../../../sdk/request/stops.zig").StallClock;
@@ -87,6 +87,10 @@ pub const Generator = struct {
     done: bool,
     eos_token_ids: []const u32,
     generated_ids: std.ArrayList(u32),
+    /// The penalty tables over `generated_ids`, built on the first penalized draw.
+    /// Append-only between draws: a truncation rebuilds them, and rewriting the last counted id is caught
+    /// by the tables' own last-id check — rewriting any earlier id in place would not be.
+    penalty_counts: PenaltyCounts = .{},
     /// Degenerate-tail detection must not reconsider a reasoning loop after
     /// its boundary has activated the final-answer grammar. The scheduler
     /// scans only this suffix; a later loop in the answer is still handled by
@@ -257,6 +261,8 @@ pub const Generator = struct {
     dflash_mtp_rounds: u64 = 0,
     /// Rounds elapsed in the current MTP fallback stretch (lets MTP's depth planner settle before sampling).
     dflash_mtp_stretch_rounds: u32 = 0,
+    /// The standby MTP head lost its own gate under DFlash: no more fallback stretches this request.
+    dflash_mtp_retired: bool = false,
     /// Tree rounds that verified a context copy: consecutive ones that kept
     /// none of it, and rounds left without copies after four of those.
     dflash_copy_misses: u8 = 0,
@@ -742,6 +748,7 @@ pub const Generator = struct {
         if (self.ring_tail) |*t| t.deinit();
         self.ring_tail = null;
         self.generated_ids.deinit(allocator);
+        self.penalty_counts.deinit();
     }
 
     /// Transfer ownership of accumulated SSM checkpoints to the caller.
@@ -761,6 +768,7 @@ pub const Generator = struct {
         return out;
     }
     pub const drainPipelineForBatch = @import("pipeline.zig").drainPipelineForBatch;
+    pub const noteSampleDraw = @import("pipeline.zig").noteSampleDraw;
     pub const sampleLazy = @import("pipeline.zig").sampleLazy;
     pub const upcomingToken = @import("pipeline.zig").upcomingToken;
     pub const resolvePendingToken = @import("pipeline.zig").resolvePendingToken;
@@ -1145,6 +1153,7 @@ test "Generator: syncThinkingTemperature switches temperature on think close and
         .in_think = true,
     };
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.sampling = .{ .temperature = 0.9, .thinking_temperature = 0.9, .think_bound = &tb };
     gen.answer_temperature = 0.6;
     gen.generated_ids = .empty;

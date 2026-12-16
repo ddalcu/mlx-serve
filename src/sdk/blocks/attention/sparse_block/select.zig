@@ -102,8 +102,8 @@ fn getQsaSelectKernel() !mlx.mlx_fast_metal_kernel {
 }
 
 /// Minimum pooled block count where early threadgroup compaction engages on NAX 11-bit
-/// prefill sheets (~160K context at block size 4, where the f32 score sheet spills L2).
-pub const QSA_SELECT_COMPACT_MIN_NB: c_int = 40960;
+/// prefill sheets (~98K context at block size 4, where the f32 score sheet spills L2).
+pub const QSA_SELECT_COMPACT_MIN_NB: c_int = 24576;
 
 pub fn qsaSelectCompactFor(rows: c_int, nb: c_int, nax: bool) c_int {
     return if (nax and qsaSelectDigitBits(rows) != 8 and nb >= QSA_SELECT_COMPACT_MIN_NB) 1 else 0;
@@ -315,6 +315,12 @@ pub fn selectPicks(a: std.mem.Allocator, s: mlx.mlx_stream, b: Blocks, scores: m
 // live, +4% at 40k blocks and +18% serial at 200k); 2*G*K <= nb (16k blocks at G=16) keeps
 // the candidate list smaller than the row it replaces and is the design's hard minimum.
 pub const QSA_SELECT_SPLIT_MIN_NB: c_int = 24576;
+/// Batched decode sheets (`rows >= QSA_SELECT_SPLIT_BATCHED_MIN_ROWS`) on NAX already occupy
+/// multiple GPU clusters with one threadgroup per row, so the 2-pass 16-way split only beats
+/// single-pass 8-bit radix select once rows exceed this larger block floor (~196K tokens).
+/// Solo MTP/DFlash verify widths (`rows < 8`) and non-NAX Macs keep `QSA_SELECT_SPLIT_MIN_NB`.
+pub const QSA_SELECT_SPLIT_BATCHED_MIN_ROWS: c_int = 8;
+pub const QSA_SELECT_SPLIT_BATCHED_MIN_NB: c_int = 49152;
 pub const QSA_SELECT_SPLIT_MAX_ROWS: c_int = 15;
 pub const QSA_SELECT_SPLIT_G: c_int = 16;
 
@@ -335,7 +341,8 @@ pub fn qsaSelectSplitEnabled() bool {
 
 pub fn qsaSelectSplitServes(rows: c_int, nb: c_int, kb: c_int) bool {
     if (rows < 1 or rows > QSA_SELECT_SPLIT_MAX_ROWS) return false;
-    if (nb < QSA_SELECT_SPLIT_MIN_NB) return false;
+    const min_nb: c_int = if (naxAvailable() and rows >= QSA_SELECT_SPLIT_BATCHED_MIN_ROWS) QSA_SELECT_SPLIT_BATCHED_MIN_NB else QSA_SELECT_SPLIT_MIN_NB;
+    if (nb < min_nb) return false;
     if (kb <= 0 or kb > nb) return false;
     const span = std.math.mul(c_int, kb, QSA_SELECT_SPLIT_G) catch return false;
     const twice = std.math.mul(c_int, span, 2) catch return false;
@@ -934,7 +941,12 @@ test "qsa select split: declines above the width floor and below the nb floor" {
     try testing.expect(!qsaSelectSplitServes(32, 262144, k));
     try testing.expect(!qsaSelectSplitServes(1, 24575, k));
     try testing.expect(qsaSelectSplitServes(1, 24576, k));
+    try testing.expect(qsaSelectSplitServes(7, 24576, k));
     try testing.expect(qsaSelectSplitServes(1, 32768, k));
+    try testing.expectEqual(!naxAvailable(), qsaSelectSplitServes(8, 28604, k));
+    try testing.expectEqual(!naxAvailable(), qsaSelectSplitServes(12, 49151, k));
+    try testing.expect(qsaSelectSplitServes(8, 49152, k));
+    try testing.expect(qsaSelectSplitServes(12, 49152, k));
     try testing.expect(!qsaSelectSplitServes(15, 2048, k));
     try testing.expect(!qsaSelectSplitServes(0, 65536, k));
     try testing.expect(!qsaSelectSplitServes(-1, 65536, k));
@@ -975,6 +987,10 @@ test "qsa select split: declines above the width floor and below the nb floor" {
     try Run.once(s, ta, 1, 2048);
     try testing.expect(!qsa_select_used_split);
     try Run.once(s, ta, 1, 24576);
+    try testing.expect(qsa_select_used_split);
+    try Run.once(s, ta, 8, 28604);
+    try testing.expectEqual(!naxAvailable(), qsa_select_used_split);
+    try Run.once(s, ta, 8, 49152);
     try testing.expect(qsa_select_used_split);
 }
 
@@ -1281,17 +1297,17 @@ test "qsa select tg policy: a pure function of rows, forced width wins" {
     try testing.expectEqual(@as(c_int, 256), qsaSelectTgFor(256));
     try testing.expectEqual(@as(c_int, 512), qsaSelectTgFor(255));
     try testing.expectEqual(@as(c_int, 512), qsaSelectTgFor(64));
-    // Compact mode and 512-thread long-context width require both NAX and nb >= 40960.
-    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(256, 40959, true));
-    try testing.expectEqual(@as(c_int, 1), qsaSelectCompactFor(256, 40960, true));
-    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(256, 40960, false));
+    // Compact mode and 512-thread long-context width require both NAX and nb >= QSA_SELECT_COMPACT_MIN_NB.
+    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(256, QSA_SELECT_COMPACT_MIN_NB - 1, true));
+    try testing.expectEqual(@as(c_int, 1), qsaSelectCompactFor(256, QSA_SELECT_COMPACT_MIN_NB, true));
+    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(256, QSA_SELECT_COMPACT_MIN_NB, false));
     try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(8, 65536, true));
-    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(256, 40959, true));
-    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(512, 40959, true));
-    try testing.expectEqual(@as(c_int, 512), qsaSelectTgForSheet(256, 40960, true));
-    try testing.expectEqual(@as(c_int, 512), qsaSelectTgForSheet(512, 40960, true));
-    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(1024, 40960, true));
-    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(256, 40960, false));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(256, QSA_SELECT_COMPACT_MIN_NB - 1, true));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(512, QSA_SELECT_COMPACT_MIN_NB - 1, true));
+    try testing.expectEqual(@as(c_int, 512), qsaSelectTgForSheet(256, QSA_SELECT_COMPACT_MIN_NB, true));
+    try testing.expectEqual(@as(c_int, 512), qsaSelectTgForSheet(512, QSA_SELECT_COMPACT_MIN_NB, true));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(1024, QSA_SELECT_COMPACT_MIN_NB, true));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(256, QSA_SELECT_COMPACT_MIN_NB, false));
     try testing.expectEqual(@as(c_int, 1024), qsaSelectTgFor(63));
     try testing.expectEqual(@as(c_int, 1024), qsaSelectTgFor(16));
     try testing.expectEqual(@as(c_int, 1024), qsaSelectTgFor(1));

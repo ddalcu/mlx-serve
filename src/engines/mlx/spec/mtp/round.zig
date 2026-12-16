@@ -990,6 +990,7 @@ test "batched MTP draft rows stop at their own depth and allocation" {
 
 test "batched MTP draft rows stop without touching inactive generators" {
     var gens: [2]Generator = undefined;
+    for (&gens) |*x| x.penalty_counts = .{};
     var ptrs = [_]*Generator{ &gens[0], &gens[1] };
     var chains: [2]Generator.MtpPreDraft = undefined;
     chains[0].m = 4;
@@ -1015,6 +1016,7 @@ test "MTP continuation releases its owned chain when drafting fails" {
     trunk.qwen4_mtp = null;
     var state: Qwen4MtpState = undefined;
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.xfm = &xfm;
     gen.mtp = .{ .qwen4 = &trunk };
     gen.mtp_cache = .{ .qwen4 = .{ .t = &trunk, .st = &state, .allocator = allocator } };
@@ -1370,6 +1372,7 @@ test "selected depth bypasses legacy planning and keeps acceptance private" {
     var xfm: Transformer = undefined;
     xfm.mtp_group_calibration = .{};
     var gen: Generator = undefined;
+    gen.penalty_counts = .{};
     gen.xfm = &xfm;
     gen.warm = false;
     gen.mtp_planner_width = 2;
@@ -1417,6 +1420,7 @@ test "MTP detaching a pre-draft preserves the committed head boundary" {
             xfm.rht = null;
             xfm.s = stream;
             var gen: Generator = undefined;
+            gen.penalty_counts = .{};
             gen.xfm = &xfm;
             gen.mtp_planner_owned = owned;
             gen.mtp_cache = .{ .qwen = try KVCache.init(allocator, 0) };

@@ -14,7 +14,7 @@ const testing = std.testing;
 
 const slotSingleFlight = @import("batching/verdict.zig").slotSingleFlight;
 const runDecodeTick = @import("decode.zig").runDecodeTick;
-const Scheduler = @import("scheduler.zig").Scheduler;
+const Scheduler = @import("../../host/gpu_thread/scheduler.zig").Scheduler;
 const adaptiveChunkWidthFor = @import("scheduler/params.zig").adaptiveChunkWidthFor;
 const Slot = @import("slot.zig").Slot;
 const mtpCrowdThresholdFor = @import("spec/mtp_groups.zig").mtpCrowdThresholdFor;
@@ -26,7 +26,7 @@ const slotSpecMode = @import("spec/wiring.zig").slotSpecMode;
 const prefillAdmitted = @import("step.zig").prefillAdmitted;
 const AdmitOutcome = @import("step.zig").AdmitOutcome;
 const publishLiveKvResidency = @import("step.zig").publishLiveKvResidency;
-const scheduler_mod = @import("scheduler.zig");
+const scheduler_mod = @import("server_root").mlx_scheduler;
 
 /// Allocate the slot's KVCache state (already done in Slot.init), construct
 /// the per-slot Generator via `Generator.initWithOptions(.{ .ctx = slot.ctx,
@@ -115,27 +115,14 @@ pub fn companyPrefillChunk(chunk: u32, decoding: usize) u32 {
     return if (chunk == 0) COMPANY_PREFILL_CHUNK else @min(chunk, COMPANY_PREFILL_CHUNK);
 }
 
-/// Largest accepted decode share: at 0.9 the decoders own nine times each chunk's time.
-pub const PREFILL_DECODE_SHARE_MAX: f32 = 0.9;
+const flags = @import("../../host/engines/mlx.zig");
+pub const PREFILL_DECODE_SHARE_MAX = flags.PREFILL_DECODE_SHARE_MAX;
+pub const DEFAULT_DECODE_SHARE = flags.DEFAULT_DECODE_SHARE;
+pub const parseDecodeShare = flags.parseDecodeShare;
+pub const resolveDecodeShare = flags.resolveDecodeShare;
+
 /// Prefill width while a decode share is live and someone decodes.
 pub const DECODE_SHARE_PREFILL_CHUNK: u32 = 1024;
-
-/// `--prefill-decode-share` / MLX_SERVE_PREFILL_DECODE_SHARE text to a share in [0, 0.9].
-/// Above 0.9 clamps; anything that is not a number >= 0 is an error.
-pub fn parseDecodeShare(text: []const u8) error{InvalidDecodeShare}!f32 {
-    const v = std.fmt.parseFloat(f32, text) catch return error.InvalidDecodeShare;
-    if (std.math.isNan(v) or v < 0) return error.InvalidDecodeShare;
-    return @min(v, PREFILL_DECODE_SHARE_MAX);
-}
-
-/// The decode share a server runs with when nothing names one: the boundary admission and the
-/// smallest-tail-first batch only engage under a share, and without it a quick question waited
-/// 90-120 s behind a 90k prefill (26.10.3 validation). `--prefill-decode-share 0` restores the old schedule.
-pub const DEFAULT_DECODE_SHARE: f32 = 0.25;
-
-pub fn resolveDecodeShare(flag: ?[]const u8) error{InvalidDecodeShare}!f32 {
-    return parseDecodeShare(flag orelse return DEFAULT_DECODE_SHARE);
-}
 
 /// An echo prefill ranks every row against the whole vocab: the top-k sort peaks at five
 /// [chunk, vocab] 4-byte arrays (1.25 GiB at 256 rows of Gemma's 262k vocab), beside the

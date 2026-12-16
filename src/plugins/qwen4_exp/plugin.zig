@@ -3,12 +3,15 @@
 //! head) runs `forwardQwen4With` and the batched GDN tick on each slot's caches.
 
 const std = @import("std");
+const KVQuantConfig = @import("../../sdk/blocks/attention/kv_quant.zig").KVQuantConfig;
 const abi = @import("../../abi/plugin.zig");
 const quant_abi = @import("../../abi/quant.zig");
 const sdk = @import("../../sdk/root.zig");
+const sdk_host = @import("../../sdk/host.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../../sdk/util/log.zig");
 const model = @import("../../sdk/config/model.zig");
+const device = @import("../../mlx/device.zig");
 const engine_cache_ops = @import("../../engines/mlx/kv/cache_ops.zig");
 const ForwardCtx = @import("../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const CaptureLayers = @import("../../engines/mlx/forward_ctx.zig").CaptureLayers;
@@ -18,7 +21,10 @@ const nextSsmMemberGen = @import("../../engines/mlx/ssm/group.zig").nextSsmMembe
 const ssmFreeQsaState = @import("qsa/history.zig").ssmFreeQsaState;
 const QsaArmCounts = @import("qsa/arms.zig").QsaArmCounts;
 const ple = @import("ple.zig");
+const prompt_int8 = @import("w8a8.zig");
+const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const Resident = @import("../../sdk/weights/resident.zig").Resident;
+const glp_stack = @import("../../sdk/weights/glp.zig");
 const MAX_BATCH_ROWS = @import("../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS;
 const bill_mod = @import("bill.zig");
 const fixture = @import("fixture.zig");
@@ -154,6 +160,13 @@ const Rec = struct {
     ssm: ?[]SSMCacheEntry = null,
 };
 
+/// MLX's command-buffer MB split during batched decode: at long contexts each slot's KV cache
+/// buffer is 68–268 MB, so MLX's 50 MB device default commits a separate Metal command buffer on
+/// every slot's `SliceUpdate`. Lifting to 512 MB via the process-wide `sdk_host.BufferSplit`
+/// keeps batched decode slots packed without interfering with other loaded models or non-batched ticks.
+pub const command_buffer_mb: i32 = 512;
+const BufferSplit = sdk_host.BufferSplit;
+
 pub const Model = struct {
     cfg: model.ModelConfig,
     weights: model.Weights,
@@ -161,6 +174,8 @@ pub const Model = struct {
     /// The cache a settle-only context names (it reads no cache).
     scratch: KVCache,
     caps: abi.Caps,
+    /// The host's command-buffer split, moved per forward (`BufferSplit`).
+    split: BufferSplit = .{},
     own: std.ArrayList(OwnSlot) = .empty,
     recs: std.AutoHashMapUnmanaged(u32, Rec) = .empty,
     meter_buf: [192]u8 = undefined,
@@ -210,6 +225,15 @@ fn headMxfp8Setting(settings_json: []const u8) ?bool {
     return parsed.value.lm_head_mxfp8;
 }
 
+fn kvBitsSetting(settings_json: []const u8) u64 {
+    if (settings_json.len == 0) return 16;
+    const S = struct { kv_quant: ?std.json.Value = null };
+    const parsed = std.json.parseFromSlice(S, gpa, settings_json, .{ .ignore_unknown_fields = true }) catch return 16;
+    defer parsed.deinit();
+    const kv = KVQuantConfig.fromJsonValue(parsed.value.kv_quant orelse return 16) orelse return 16;
+    return if (kv.isQuant()) kv.bits else 16;
+}
+
 /// The trunk module keeps the loader's whole map (folds and n-gram shards included): the engine's own when the
 /// driver loaded it with this config (`Resident.take`), else read here. The vision tower stays the engine's.
 fn loadModel(ctx: *const abi.LoadCtx) !*Model {
@@ -225,10 +249,19 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     errdefer m.weights.deinit();
     // The driver's load planned a Thunderbolt pair on the engine's config, and its map holds this Mac's part: the
     // same plan here (the plugin's own load applies it itself).
-    if (taken != null) if (try distributed.planFor(ctx.model_dir.slice(), &m.cfg)) |part| switch (part) {
-        .span => |sp| try m.cfg.applyLayerSpan(sp),
-        .shard => |sh| try m.cfg.applyShard(sh),
-        .remote => {},
+    const armed = glp_stack.launchFor(ctx.model_dir.slice());
+    defer if (armed) |a| glp_stack.releaseVector(a.vector);
+    if (taken != null) if (try distributed.planFor(ctx.model_dir.slice(), &m.cfg)) |part| {
+        // Each Mac of a pair loads under its own launch: a vector armed here would steer this Mac's part alone.
+        if (armed != null) {
+            log.err("[glp] qwen4_exp: a GLP vector is not served on a Thunderbolt pair\n", .{});
+            return error.GlpOnPair;
+        }
+        switch (part) {
+            .span => |sp| try m.cfg.applyLayerSpan(sp),
+            .shard => |sh| try m.cfg.applyShard(sh),
+            .remote => {},
+        }
     };
     model.resolveWeightPrefix(&m.cfg, &m.weights);
     m.trunk = try trunk_load.load(io, gpa, &m.cfg, &m.weights, .{
@@ -236,13 +269,32 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         .ctx = ctx,
         .trunk_quant = config.of(ctx.parsed).trunk_quant,
         .expert_quant = config.of(ctx.parsed).expert_quant,
+        .kv_bits = kvBitsSetting(ctx.settings_json.slice()),
     });
+    errdefer m.trunk.deinit();
+    const requested = prompt_int8.requested(config.of(ctx.parsed), ctx.settings_json.slice());
+    if (requested != .off) {
+        m.trunk.w8a8 = prompt_int8.Bank.init(&m.trunk, requested) catch |e| blk: {
+            log.warn("[qwen4-w8a8] keeping packed weights: {s}\n", .{@errorName(e)});
+            break :blk .{};
+        };
+        if (m.trunk.w8a8.mode != .off) {
+            try lane_qmm.setPrefillMode(@intFromPtr(m), if (requested == .experts) .w8a8_experts else .w8a8);
+            log.info("[qwen4-w8a8] lossy prefill armed ({s}, extra_bytes={d})\n", .{ @tagName(requested), m.trunk.w8a8.bytes });
+        }
+    } else if (@import("../../sdk/blocks/dit/w8a8.zig").w8a8State().qwen4 != .off) {
+        log.info("[qwen4-w8a8] declined by model layout, device, settings or memory budget\n", .{});
+    }
     m.trunk.prepare();
+    m.split = BufferSplit.of(ctx.host, command_buffer_mb);
+    if (armed) |a| try m.trunk.armGlp(a);
     return m;
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
+    if (m.trunk.w8a8.mode != .off) lane_qmm.setInt8Prefill(@intFromPtr(m), false);
+    m.split.follow(false);
     var it = m.recs.iterator();
     while (it.next()) |e| if (e.value_ptr.pending) |p| ple.releasePlePending(p);
     m.recs.deinit(gpa);
@@ -283,6 +335,12 @@ fn tokenArray(f: *const abi.Forward, slots: usize) !Array {
     return mlx.mlx_array_new_data(&buf, &[_]c_int{ @intCast(slots), @intCast(f.rows) }, 2, .int32);
 }
 
+fn batchOps(d: device.Device, positions: []const u32) i32 {
+    // Short per-slot attention reads hit the op cap before the byte cap.
+    if (!d.nax or d.dies != 2 or positions.len < 32) return 0;
+    return if (std.mem.max(u32, positions) < 1024) 250 else 0;
+}
+
 pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
     if (!abi.declaresMode(m.caps, f.mode)) return Verdict.refuse(.unsupported, "qwen4_exp: forward mode not declared");
@@ -292,6 +350,9 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     const slots = @max(f.positions.len, 1);
     if (f.mode != .batched_rows and slots != 1) return Verdict.refuse(.unsupported, "qwen4_exp: one slot's rows at a time outside batched rows");
     if (f.ids.ctx == null) for (f.tokens.slice()) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "qwen4_exp: token id past the vocabulary");
+    const batched_decode = device.naxAvailable() and f.mode == .batched_rows and f.rows == 1 and slots >= 2;
+    m.split.target_ops = if (batched_decode) batchOps(device.device(), f.positions.slice()) else 0;
+    m.split.follow(batched_decode);
     const r = if (f.mode == .batched_rows) runBatched(m, f, out) else runOne(m, f, out);
     r catch |e| {
         // The verdict text is static; the cause is only named here.
@@ -578,17 +639,22 @@ fn meters(mp: *anyopaque, slot: u32, out: *abi.Str) callconv(.c) void {
     out.* = abi.Str.of(line);
 }
 
-/// An n-gram table embedded in the shards is read from disk per lookup: never resident.
-fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, _: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
-    out.* = shards;
+/// An n-gram table embedded in the shards is read from disk per lookup, never resident; the launch's GLP vector is
+/// resident.
+fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
     const c = config.of(p);
+    out.* = shards +| prompt_int8.resident(prompt_int8.requested(c, settings.slice()));
+    if (glp_stack.launchFor(model_dir.slice())) |armed| {
+        defer glp_stack.releaseVector(armed.vector);
+        out.* += @import("glp.zig").residentBytes(armed);
+    }
     if (!c.embedded_ngram) return .ok;
     var mc = toModelConfig(gpa, c, null) catch |e| return Verdict.named(.failed, @errorName(e));
     defer mc.deinit(gpa);
     const spec = model.qwen4EmbeddedSpec(&mc) catch |e| return Verdict.named(.failed, @errorName(e));
     const info = (@import("qwen4_exp.zig").inspectEmbedded(model_dir.slice(), spec) catch |e| return Verdict.named(.failed, @errorName(e))) orelse return .ok;
     if (info.payload_bytes > shards) return Verdict.named(.failed, "InvalidEmbeddedNgramTable");
-    out.* = shards - info.payload_bytes;
+    out.* -= info.payload_bytes;
     return .ok;
 }
 
@@ -624,6 +690,7 @@ test {
     _ = @import("proof_test.zig");
     _ = @import("contract.zig");
     _ = @import("served_test.zig");
+    _ = @import("glp.zig");
     _ = @import("oracle_test.zig");
     _ = @import("cost_profile.zig");
     _ = @import("trunk.zig");
@@ -685,4 +752,132 @@ test "qwen4_exp trunk_weight: a head quantized away from the model default resol
     const later = m.trunk.quantParamsHinted(w, s, hidden);
     try std.testing.expectEqual(@as(u32, 8), later.bits);
     try std.testing.expectEqual(@as(u32, 128), later.group_size);
+}
+
+test "qwen4_exp BufferSplit: lifts MB limit on batched decode, restores on non-batched and unload, never lowers higher host limit" {
+    const fake_host = @import("../../sdk/testing/fake_host.zig");
+    const State = struct {
+        var cur_mb: i32 = 50;
+        var calls: usize = 0;
+        fn set(_: ?*anyopaque, _: i32, mb: i32, prev_ops: *i32, prev_mb: *i32) callconv(.c) Verdict {
+            calls += 1;
+            prev_ops.* = 50;
+            prev_mb.* = cur_mb;
+            if (mb > 0) cur_mb = mb;
+            return .ok;
+        }
+    };
+
+    var fh: fake_host.FakeHost = undefined;
+    fh.init(.{});
+    fh.gpu_table.command_buffer_limits = State.set;
+
+    // Default 50 MB host: lifts to 512 MB on batched decode, no-ops on repeat, restores to 50 MB on prefill/unload.
+    State.cur_mb = 50;
+    State.calls = 0;
+    defer BufferSplit.resetForTest();
+    BufferSplit.resetForTest();
+    var sp = BufferSplit.of(fh.host(), command_buffer_mb);
+    try std.testing.expectEqual(@as(usize, 0), State.calls);
+
+    sp.follow(true);
+    try std.testing.expectEqual(command_buffer_mb, State.cur_mb);
+    try std.testing.expectEqual(@as(usize, 2), State.calls);
+
+    // Steady-state consecutive batched decode ticks do not re-call the host.
+    sp.follow(true);
+    try std.testing.expectEqual(@as(usize, 2), State.calls);
+
+    // Non-batched forward or unload restores the host's previous MB limit.
+    sp.follow(false);
+    try std.testing.expectEqual(@as(i32, 50), State.cur_mb);
+    try std.testing.expectEqual(@as(usize, 3), State.calls);
+
+    // Higher host/user MB setting (e.g. 1024 MB) is never lowered.
+    State.cur_mb = 1024;
+    State.calls = 0;
+    BufferSplit.resetForTest();
+    var sp_hi = BufferSplit.of(fh.host(), command_buffer_mb);
+    sp_hi.follow(true);
+    try std.testing.expectEqual(@as(i32, 1024), State.cur_mb);
+    try std.testing.expectEqual(@as(usize, 1), State.calls);
+    sp_hi.follow(false);
+    try std.testing.expectEqual(@as(i32, 1024), State.cur_mb);
+
+    // Null host handle is a clean no-op.
+    var sp_null = BufferSplit.of(null, command_buffer_mb);
+    sp_null.follow(true);
+    sp_null.follow(false);
+    try std.testing.expect(sp_null.gpu == null);
+}
+
+test "qwen4_exp BufferSplit: only wide short-context batches on dual-die NAX raise the op limit" {
+    const ultra = device.Device{ .nax = true, .dies = 2 };
+    var positions: [64]u32 = @splat(127);
+    try std.testing.expectEqual(@as(i32, 0), batchOps(ultra, positions[0..31]));
+    try std.testing.expectEqual(@as(i32, 250), batchOps(ultra, positions[0..32]));
+    try std.testing.expectEqual(@as(i32, 0), batchOps(.{ .nax = true }, &positions));
+    try std.testing.expectEqual(@as(i32, 0), batchOps(.{ .dies = 2 }, &positions));
+    positions[63] = 1024;
+    try std.testing.expectEqual(@as(i32, 0), batchOps(ultra, &positions));
+}
+
+test "qwen4 W8A8 retains packed weights and honors accelerator refusal in the resident bill" {
+    const t = std.testing;
+    const w8 = @import("../../sdk/blocks/dit/w8a8.zig");
+    const old = w8.w8a8State().qwen4;
+    const nax = w8.nax_override;
+    defer {
+        w8.w8a8State().qwen4 = old;
+        w8.nax_override = nax;
+    }
+    var c = config.Config{
+        .num_hidden_layers = 40,
+        .hidden_size = 2048,
+        .num_experts = 256,
+        .num_experts_per_tok = 8,
+        .moe_intermediate_size = 512,
+        .shared_expert_intermediate_size = 512,
+        .quant_bits = 4,
+        .full_attention_interval = 4,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .linear_num_key_heads = 16,
+        .linear_num_value_heads = 32,
+    };
+    const p: abi.Parsed = .{ .private = &c };
+    var bytes: u64 = 0;
+    w8.nax_override = true;
+    w8.w8a8State().qwen4 = .off;
+    for ([_][]const u8{ "{\"qwen4_w8a8\":\"linears\"}", "{\"qwen4_w8a8\":\"experts\"}" }, [_]u64{ 1_407_754_240, 33_745_838_080 }) |settings, extra| {
+        try t.expect(residentBytes(&p, .{}, .of(settings), 137, &bytes).isOk());
+        try t.expectEqual(137 + extra, bytes);
+    }
+    for ([_]w8.Qwen4Mode{ .off, .linears, .experts }, [_]u64{ 0, 1_407_754_240, 33_745_838_080 }) |mode, extra| {
+        w8.w8a8State().qwen4 = mode;
+        try t.expect(residentBytes(&p, .{}, .{}, 137, &bytes).isOk());
+        try t.expectEqual(137 + extra, bytes);
+    }
+    for ([_][]const u8{ "{\"accel\":false}", "{\"int8_prefill\":false}", "{\"qwen4_w8a8\":\"off\"}", "{\"qwen4_w8a8\":\"experts\",\"accel\":false}", "{\"qwen4_w8a8\":\"experts\",\"int8_prefill\":false}" }) |settings| {
+        try t.expect(residentBytes(&p, .{}, .of(settings), 137, &bytes).isOk());
+        try t.expectEqual(137, bytes);
+    }
+    w8.nax_override = false;
+    try t.expect(residentBytes(&p, .{}, .{}, 137, &bytes).isOk());
+    try t.expectEqual(137, bytes);
+    w8.nax_override = true;
+    c.hidden_size = 2560;
+    try t.expect(residentBytes(&p, .{}, .{}, 137, &bytes).isOk());
+    try t.expectEqual(137, bytes);
+}
+
+test "qwen4 kvBitsSetting: parses active kv_quant wire names" {
+    // Bar: wire names "4" and "8" select quantized bit widths; "off", absent, or invalid fall back to 16.
+    const t = std.testing;
+    try t.expectEqual(@as(u64, 16), kvBitsSetting(""));
+    try t.expectEqual(@as(u64, 16), kvBitsSetting("{}"));
+    try t.expectEqual(@as(u64, 16), kvBitsSetting("{\"kv_quant\":\"off\"}"));
+    try t.expectEqual(@as(u64, 8), kvBitsSetting("{\"kv_quant\":\"8\"}"));
+    try t.expectEqual(@as(u64, 4), kvBitsSetting("{\"kv_quant\":\"4\"}"));
+    try t.expectEqual(@as(u64, 16), kvBitsSetting("{\"kv_quant\":\"bogus\"}"));
 }
