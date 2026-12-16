@@ -12,6 +12,7 @@ pub const HEADER = kernelSource("kernels/sampling/gumbel_reject_header.metal");
 /// capped below 1024 on register pressure and fail the launch at eval.
 pub const HEADER_1024 = HEADER ++ kernels.tg1024_header;
 pub const SOURCE = kernelSource("kernels/sampling/gumbel_reject.metal") ++ kernels.tg1024_tail;
+pub const TYPICAL_SOURCE = kernelSource("kernels/sampling/typical_verify.metal") ++ kernels.tg1024_tail;
 pub const MAX_SOURCE = kernelSource("kernels/sampling/gumbel_1row_max.metal");
 pub const HIST_SOURCE = kernelSource("kernels/sampling/gumbel_1row_hist.metal");
 pub const GATHER_SOURCE = kernelSource("kernels/sampling/gumbel_1row_gather.metal");
@@ -111,8 +112,130 @@ pub const MAX_ROWS: usize = 16;
 const TG: c_int = 1024;
 
 var kernel: ?mlx.mlx_fast_metal_kernel = null;
+var typical_kernel: ?mlx.mlx_fast_metal_kernel = null;
 const CfgKey = struct { rows: c_int, vocab: c_int, dtype: mlx.mlx_dtype };
 var cfg_cache: std.AutoHashMapUnmanaged(CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+var typical_cfg_cache: std.AutoHashMapUnmanaged(CfgKey, mlx.mlx_fast_metal_kernel_config) = .{};
+
+fn typicalConfig(key: CfgKey) !mlx.mlx_fast_metal_kernel_config {
+    if (typical_cfg_cache.get(key)) |c| return c;
+    const c = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    const corr_shape = [_]c_int{key.rows};
+    const m_shape = [_]c_int{key.rows - 1};
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &corr_shape, 1, .int32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &m_shape, 1, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &m_shape, 1, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, TG * key.rows, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, TG, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", key.dtype));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "V", key.vocab));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TG", TG));
+    try typical_cfg_cache.put(std.heap.c_allocator, key, c);
+    return c;
+}
+
+pub const TypicalVerifyOut = struct {
+    corr_samples: mlx.mlx_array,
+    accept_p: mlx.mlx_array,
+    accept_floor: mlx.mlx_array,
+
+    pub fn deinit(self: *TypicalVerifyOut) void {
+        _ = mlx.mlx_array_free(self.corr_samples);
+        _ = mlx.mlx_array_free(self.accept_p);
+        _ = mlx.mlx_array_free(self.accept_floor);
+    }
+};
+
+/// Single-kernel GPU typical-acceptance verifier over `v_logits` `[1+m, V]` and lazy `draft_ids_1d` `[m]`.
+/// Eliminates `[1+m, V]` f32 softmax/filter/entropy materialization while keeping inline `suppress_mask`.
+pub fn typicalVerify(
+    v_logits: mlx.mlx_array,
+    draft_ids_1d: mlx.mlx_array,
+    m: u32,
+    sp: SamplingParams,
+    delta: f32,
+    eps: f32,
+    keys: []const [2]u32,
+    s: mlx.mlx_stream,
+) !TypicalVerifyOut {
+    const sh = mlx.getShape(v_logits);
+    if (sh.len < 2 or m == 0) return error.InvalidShape;
+    const vocab = sh[sh.len - 1];
+    const rows: c_int = @intCast(1 + m);
+    if (rows < 2 or @as(usize, @intCast(rows)) > MAX_ROWS or keys.len != @as(usize, @intCast(rows))) return error.InvalidShape;
+
+    var v_flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(v_flat);
+    try mlx.check(mlx.mlx_reshape(&v_flat, v_logits, &[_]c_int{ rows, vocab }, 2, s));
+    const dtype = mlx.mlx_array_dtype(v_flat);
+
+    var d_i32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(d_i32);
+    try mlx.check(mlx.mlx_astype(&d_i32, draft_ids_1d, .int32, s));
+    var d_flat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(d_flat);
+    try mlx.check(mlx.mlx_reshape(&d_flat, d_i32, &[_]c_int{@intCast(m)}, 1, s));
+
+    var mask_owned: mlx.mlx_array = .{ .ctx = null };
+    defer if (mask_owned.ctx != null) {
+        _ = mlx.mlx_array_free(mask_owned);
+    };
+    var has_mask: u32 = 0;
+    const mask_in: mlx.mlx_array = if (sp.suppress_mask) |sm| blk: {
+        if (mlx.mlx_array_dtype(sm) != .bool_ or mlx.mlx_array_size(sm) != @as(usize, @intCast(vocab))) return error.InvalidShape;
+        mask_owned = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_reshape(&mask_owned, sm, &[_]c_int{vocab}, 1, s));
+        has_mask = 1;
+        break :blk mask_owned;
+    } else blk: {
+        const dummy = [_]bool{false};
+        mask_owned = mlx.mlx_array_new_data(&dummy, &[_]c_int{1}, 1, .bool_);
+        break :blk mask_owned;
+    };
+
+    const inv_t: f32 = 1.0 / @max(sp.temperature, 1e-6);
+    const min_p = sp.min_p orelse 0.0;
+    const do_m: u32 = if (min_p > 0.0) 1 else 0;
+    const lmp: f32 = if (do_m != 0) @log(@max(min_p, 1e-38)) else -std.math.inf(f32);
+
+    const fparams_v = [_]f32{ inv_t, sp.top_p, lmp, delta, eps };
+    const fparams = mlx.mlx_array_new_data(&fparams_v, &[_]c_int{5}, 1, .float32);
+    defer _ = mlx.mlx_array_free(fparams);
+
+    const uparams_v = [_]u32{ sp.top_k, do_m, has_mask, m };
+    const uparams = mlx.mlx_array_new_data(&uparams_v, &[_]c_int{4}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(uparams);
+
+    const key_arr = mlx.mlx_array_new_data(@ptrCast(keys.ptr), &[_]c_int{rows * 2}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(key_arr);
+
+    const k = try makeKernel(
+        &typical_kernel,
+        "msv_typical_verify",
+        &.{ "v_logits", "draft_ids", "mask", "fparams", "uparams", "keys" },
+        &.{ "corr", "accept_p", "accept_floor" },
+        TYPICAL_SOURCE,
+        HEADER_1024,
+    );
+    const inputs = [_]mlx.mlx_array{ v_flat, d_flat, mask_in, fparams, uparams, key_arr };
+    const in_vec = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    var outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, k, in_vec, try typicalConfig(.{ .rows = rows, .vocab = vocab, .dtype = dtype }), s));
+
+    var corr = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(corr);
+    try mlx.check(mlx.mlx_vector_array_get(&corr, outs, 0));
+    var accept_p = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(accept_p);
+    try mlx.check(mlx.mlx_vector_array_get(&accept_p, outs, 1));
+    var accept_floor = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(accept_floor);
+    try mlx.check(mlx.mlx_vector_array_get(&accept_floor, outs, 2));
+    return .{ .corr_samples = corr, .accept_p = accept_p, .accept_floor = accept_floor };
+}
 
 fn config(key: CfgKey) !mlx.mlx_fast_metal_kernel_config {
     if (cfg_cache.get(key)) |c| return c;
@@ -408,6 +531,83 @@ pub fn cpuReferencePointMass(
     return .{ .accept = if (is_point_mass and best_id == d_id) 1 else 0, .tok = best_id };
 }
 
+pub const TypicalRowRef = struct { tok: u32, accept_p: f32, accept_floor: f32 };
+
+/// Exact float64 host reference for one row of `msv_typical_verify`.
+pub fn cpuReferenceTypicalVerify(
+    allocator: std.mem.Allocator,
+    logits: []const f32,
+    mask_opt: ?[]const bool,
+    d_id: u32,
+    is_draft: bool,
+    sp: SamplingParams,
+    delta: f32,
+    eps: f32,
+    bk0: u32,
+    bk1: u32,
+) !TypicalRowRef {
+    const V = logits.len;
+    const inv_t: f32 = 1.0 / @max(sp.temperature, 1e-6);
+    const min_p = sp.min_p orelse 0.0;
+    const lmp: f32 = if (min_p > 0.0) @log(@max(min_p, 1e-38)) else -std.math.inf(f32);
+
+    const Item = struct { v: f32, id: u32 };
+    const items = try allocator.alloc(Item, V);
+    defer allocator.free(items);
+    var m: f32 = -std.math.inf(f32);
+    for (logits, 0..) |x, i| {
+        const masked = if (mask_opt) |mk| mk[i] else false;
+        const v = if (masked) -std.math.inf(f32) else drawVal(x, inv_t);
+        items[i] = .{ .v = v, .id = @intCast(i) };
+        if (v > m) m = v;
+    }
+    if (!(m > -std.math.inf(f32))) {
+        const ok0 = is_draft and d_id == 0 and !(if (mask_opt) |mk| mk[0] else false);
+        return .{ .tok = 0, .accept_p = if (ok0) 1.0 else 0.0, .accept_floor = @min(eps, delta) };
+    }
+    std.mem.sort(Item, items, {}, struct {
+        fn lt(_: void, a: Item, b: Item) bool {
+            if (a.v != b.v) return a.v > b.v;
+            return a.id < b.id;
+        }
+    }.lt);
+
+    const k_lim: usize = if (sp.top_k > 0 and sp.top_k < V) sp.top_k else V;
+    var z_k: f64 = 0;
+    for (items[0..k_lim]) |it| {
+        if (it.v > -std.math.inf(f32)) z_k += @exp(@as(f64, it.v - m));
+    }
+    const p_lim: f64 = @as(f64, @max(sp.top_p, 1.17549435e-38)) * z_k;
+
+    var above: f64 = 0;
+    var z_kept: f64 = 0;
+    var ev_tot: f64 = 0;
+    var draft_e: f64 = 0;
+    var best_s: f32 = -std.math.inf(f32);
+    var best_id: u32 = items[0].id;
+    for (items[0..k_lim], 0..) |it, rank| {
+        if (!(it.v > -std.math.inf(f32))) break;
+        const e = @exp(@as(f64, it.v - m));
+        const keep = (rank == 0) or ((sp.top_p >= 1.0 or above < p_lim) and (min_p <= 0.0 or it.v - m >= lmp));
+        if (keep) {
+            z_kept += e;
+            const diff = @as(f64, it.v) - @as(f64, m);
+            if (e > 0.0 and std.math.isFinite(diff)) ev_tot += e * diff;
+            if (is_draft and it.id == d_id) draft_e = e;
+            const s = (it.v - m) + drawGumbel(it.id, bk0, bk1);
+            if (s > best_s or (s == best_s and it.id < best_id)) {
+                best_s = s;
+                best_id = it.id;
+            }
+        }
+        above += e;
+    }
+    const p_d: f32 = if (is_draft and z_kept > 0.0) @floatCast(draft_e / z_kept) else 0.0;
+    const neg_h: f64 = if (z_kept > 0.0) @min(0.0, ev_tot / z_kept - @log(z_kept)) else 0.0;
+    const floor: f32 = @floatCast(@min(@as(f64, eps), @as(f64, delta) * @exp(neg_h)));
+    return .{ .tok = best_id, .accept_p = p_d, .accept_floor = floor };
+}
+
 const testing = std.testing;
 
 test "gumbel_reject: V=129280 temp=1.0 top_p=0.95 top_k=0 route-1/route-2/suppress/bonus zero stray id=0" {
@@ -613,4 +813,107 @@ test "gumbel_reject: +Inf strictly beats FLT_MAX and -0.0 ties +0.0 by lower ID"
     try mlx.check(mlx.mlx_array_eval(o64_z));
     try testing.expectEqual(@as(u32, 0), (mlx.mlx_array_data_uint32(o1_z) orelse return error.MlxArrayDataNull)[0]);
     try testing.expectEqual(@as(u32, 0), (mlx.mlx_array_data_uint32(o64_z) orelse return error.MlxArrayDataNull)[0]);
+}
+
+test "typicalVerify: V=248320 route-1/route-2/min_p/suppress_mask matches CPU reference" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const alloc = testing.allocator;
+    const s = mlx.gpuStream();
+    const V: usize = 248_320;
+    const m: u32 = 3;
+    const rows: usize = 1 + m;
+
+    const logits = try alloc.alloc(f32, rows * V);
+    defer alloc.free(logits);
+    var prng = std.Random.DefaultPrng.init(0x5A17_BEEF);
+    const rng = prng.random();
+    for (0..rows) |r| {
+        const row = logits[r * V ..][0..V];
+        for (row, 0..) |*x, i| {
+            // Row 1 is flat high-entropy (exercises route-2 when top_k=0); others peaked (route-1).
+            x.* = if (r == 1)
+                (if (i < 4096) rng.float(f32) * 0.25 else -12.0)
+            else
+                rng.floatNorm(f32) * 2.0 - 4.0 + @as(f32, if (i % 9973 == 0) 9.0 else 0.0);
+        }
+    }
+    const mask_buf = try alloc.alloc(bool, V);
+    defer alloc.free(mask_buf);
+    @memset(mask_buf, false);
+    mask_buf[0] = true; // suppresses row 0's draft id 0
+    mask_buf[9973] = true;
+    const mask_arr = mlx.mlx_array_new_data(mask_buf.ptr, &[_]c_int{@intCast(V)}, 1, .bool_);
+    defer _ = mlx.mlx_array_free(mask_arr);
+
+    const draft_ids = [_]i32{ 0, 7, 19946 };
+    const draft_arr = mlx.mlx_array_new_data(&draft_ids, &[_]c_int{m}, 1, .int32);
+    defer _ = mlx.mlx_array_free(draft_arr);
+
+    const keys = [_][2]u32{ .{ 11, 22 }, .{ 33, 44 }, .{ 55, 66 }, .{ 77, 88 } };
+    const v_f32 = mlx.mlx_array_new_data(logits.ptr, &[_]c_int{ @intCast(rows), @intCast(V) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(v_f32);
+
+    const cases = [_]SamplingParams{
+        .{ .temperature = 0.8, .top_p = 0.95, .top_k = 20, .suppress_mask = mask_arr },
+        .{ .temperature = 1.0, .top_p = 0.95, .top_k = 0, .min_p = 0.05 },
+    };
+    for (cases) |sp| {
+        var out = try typicalVerify(v_f32, draft_arr, m, sp, 0.2, 1.0, &keys, s);
+        defer out.deinit();
+        try mlx.check(mlx.mlx_array_eval(out.corr_samples));
+        try mlx.check(mlx.mlx_array_eval(out.accept_p));
+        try mlx.check(mlx.mlx_array_eval(out.accept_floor));
+        const corr = mlx.mlx_array_data_int32(out.corr_samples) orelse return error.MlxArrayDataNull;
+        const ap = mlx.mlx_array_data_float32(out.accept_p) orelse return error.MlxArrayDataNull;
+        const af = mlx.mlx_array_data_float32(out.accept_floor) orelse return error.MlxArrayDataNull;
+        const mk_opt: ?[]const bool = if (sp.suppress_mask != null) mask_buf else null;
+        for (0..rows) |r| {
+            const did: u32 = if (r < m) @intCast(draft_ids[r]) else 0;
+            const ref = try cpuReferenceTypicalVerify(alloc, logits[r * V ..][0..V], mk_opt, did, r < m, sp, 0.2, 1.0, keys[r][0], keys[r][1]);
+            try testing.expectEqual(@as(i32, @intCast(ref.tok)), corr[r]);
+            if (r < m) {
+                try testing.expectApproxEqAbs(ref.accept_p, ap[r], 1e-4);
+                try testing.expectApproxEqAbs(ref.accept_floor, af[r], 1e-4);
+                if (sp.suppress_mask != null and r == 0) try testing.expectEqual(@as(f32, 0.0), ap[r]);
+            }
+        }
+    }
+}
+
+test "typicalVerify: non-finite logits produce finite probs/floors and valid tokens" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const V: usize = 1024;
+    const m: u32 = 2;
+    const rows: usize = 3;
+    var logits: [rows * V]f32 = @splat(-std.math.inf(f32));
+    // Row 0: NaN + finite + +Inf; Row 1: all -Inf; Row 2 (bonus): finite + NaN.
+    logits[0] = std.math.nan(f32);
+    logits[1] = 2.0;
+    logits[2] = std.math.inf(f32);
+    logits[2 * V + 5] = 1.5;
+    logits[2 * V + 6] = std.math.nan(f32);
+
+    const v_arr = mlx.mlx_array_new_data(&logits, &[_]c_int{ rows, V }, 2, .float32);
+    defer _ = mlx.mlx_array_free(v_arr);
+    const dids = [_]i32{ 2, 0 };
+    const d_arr = mlx.mlx_array_new_data(&dids, &[_]c_int{m}, 1, .int32);
+    defer _ = mlx.mlx_array_free(d_arr);
+    const keys = [_][2]u32{ .{ 1, 2 }, .{ 3, 4 }, .{ 5, 6 } };
+
+    var out = try typicalVerify(v_arr, d_arr, m, .{ .temperature = 0.8, .top_p = 0.95, .top_k = 20 }, 0.2, 1.0, &keys, s);
+    defer out.deinit();
+    try mlx.check(mlx.mlx_array_eval(out.corr_samples));
+    try mlx.check(mlx.mlx_array_eval(out.accept_p));
+    try mlx.check(mlx.mlx_array_eval(out.accept_floor));
+    const corr = mlx.mlx_array_data_int32(out.corr_samples) orelse return error.MlxArrayDataNull;
+    const ap = mlx.mlx_array_data_float32(out.accept_p) orelse return error.MlxArrayDataNull;
+    const af = mlx.mlx_array_data_float32(out.accept_floor) orelse return error.MlxArrayDataNull;
+    try testing.expectEqual(@as(i32, 2), corr[0]);
+    try testing.expectEqual(@as(i32, 0), corr[1]);
+    try testing.expectEqual(@as(i32, 5), corr[2]);
+    for (0..m) |r| {
+        try testing.expect(std.math.isFinite(ap[r]) and ap[r] >= 0.0 and ap[r] <= 1.0);
+        try testing.expect(std.math.isFinite(af[r]) and af[r] >= 0.0 and af[r] <= 1.0);
+    }
 }

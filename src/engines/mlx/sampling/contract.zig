@@ -234,8 +234,10 @@ fn sampleSpec(comptime name: []const u8, served: []const Shape) spec.Spec {
 }
 
 const qwen35: []const Shape = &.{ .{ .rows = 1, .n = 1, .k = 248320 }, .{ .rows = 4, .n = 1, .k = 248320 } };
+const qwen35_verify: []const Shape = &.{ .{ .rows = 2, .n = 1, .k = 248320 }, .{ .rows = 5, .n = 1, .k = 248320 } };
 const qwen3: []const Shape = &.{ .{ .rows = 1, .n = 1, .k = 151936 }, .{ .rows = 3, .n = 1, .k = 151936 } };
 const dsv41: []const Shape = &.{ .{ .rows = 1, .n = 1, .k = 129280 }, .{ .rows = 4, .n = 1, .k = 129280 } };
+const dsv41_verify: []const Shape = &.{ .{ .rows = 2, .n = 1, .k = 129280 }, .{ .rows = 4, .n = 1, .k = 129280 } };
 
 /// Threadgroup bytes: pu[32][32], pf[32][32], su[4], sf[2], pi[32], ck/ce/ci[1024].
 const reject_launch: metal.Launch = .{
@@ -380,6 +382,180 @@ const Reject = struct {
                 const ref = gr.cpuReferencePointMass(a, row_f32, self.draft_ids[r], r + 1 < rows, self.sp, self.keys[r][4], self.keys[r][5]) catch return "ref oom";
                 if (tok != ref.tok or acc != ref.accept) {
                     return std.fmt.bufPrint(&self.msg, "row {d}: got ({d},{d}) want ({d},{d})", .{ r, acc, tok, ref.accept, ref.tok }) catch "mismatch";
+                }
+            }
+        }
+        return null;
+    }
+};
+
+const typical_launch: metal.Launch = .{
+    .name = "msv_typical_verify",
+    .inputs = &.{ "v_logits", "draft_ids", "mask", "fparams", "uparams", "keys" },
+    .outputs = &.{ "corr", "accept_p", "accept_floor" },
+    .source = gr.TYPICAL_SOURCE,
+    .header = gr.HEADER_1024,
+    .tg_bytes = reject_launch.tg_bytes,
+    .m1 = 1024,
+    .m2 = 1024,
+};
+
+const TypicalVerify = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    sp: SamplingParams,
+    dt: mlx.mlx_dtype,
+    delta: f32 = 0.2,
+    eps: f32 = 1.0,
+    arena: std.heap.ArenaAllocator,
+    shape: Shape = undefined,
+    logits: []f64 = &.{},
+    draft_ids: []u32 = &.{},
+    keys: [][2]u32 = &.{},
+    args: [6]mlx.mlx_array = undefined,
+    msg: [160]u8 = undefined,
+
+    fn init(a: std.mem.Allocator, sp: SamplingParams, dt: mlx.mlx_dtype) TypicalVerify {
+        return .{ .rig = metal.Rig.init(a), .launch = &typical_launch, .sp = sp, .dt = dt, .arena = .init(a) };
+    }
+
+    pub fn deinit(self: *TypicalVerify) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(self: *const TypicalVerify, shape: Shape) ?metal.Geometry {
+        if (shape.rows < 2 or shape.rows > gr.MAX_ROWS) return null;
+        const m: c_int = @intCast(shape.rows - 1);
+        var g = metal.Geometry{ .grid = .{ 1024 * @as(c_int, @intCast(shape.rows)), 1, 1 }, .tg = .{ 1024, 1, 1 } };
+        g.out(&.{@intCast(shape.rows)}, .int32);
+        g.out(&.{m}, .float32);
+        g.out(&.{m}, .float32);
+        g.dtype("T", self.dt);
+        g.int("V", shape.k);
+        g.int("TG", 1024);
+        return g;
+    }
+
+    pub fn prepare(self: *TypicalVerify, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        self.shape = shape;
+        _ = self.arena.reset(.retain_capacity);
+        const a = self.arena.allocator();
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const rows = shape.rows;
+        const m = rows - 1;
+        const v = shape.k;
+        self.logits = try a.alloc(f64, rows * v);
+        for (self.logits) |*x| x.* = host.rt(self.dt, rng.floatNorm(f64) * 2 - 4 + @as(f64, if (rng.uintLessThan(u32, 1000) == 0) 8 else 0));
+        if (fill == .nonfinite) host.plant(self.logits, rows, v);
+        const rig = &self.rig;
+        rig.reset();
+        self.draft_ids = try a.alloc(u32, m);
+        self.keys = try a.alloc([2]u32, rows);
+        const dids = try a.alloc(f64, m);
+        const keys = try a.alloc(f64, rows * 2);
+        for (0..m) |r| {
+            const did: u32 = @intCast(r % v);
+            self.draft_ids[r] = did;
+            dids[r] = @floatFromInt(did);
+        }
+        for (0..rows) |r| {
+            for (0..2) |k| {
+                const kv = rng.int(u32);
+                self.keys[r][k] = kv;
+                keys[r * 2 + k] = @floatFromInt(kv);
+            }
+        }
+        const min_p = self.sp.min_p orelse 0.0;
+        const do_m: u32 = if (min_p > 0.0) 1 else 0;
+        const lmp: f64 = if (do_m != 0) @log(@max(min_p, 1e-38)) else -std.math.inf(f64);
+        const fparams = [_]f64{
+            host.rt(.float32, 1.0 / @max(self.sp.temperature, 1e-6)),
+            host.rt(.float32, self.sp.top_p),
+            host.rt(.float32, lmp),
+            host.rt(.float32, self.delta),
+            host.rt(.float32, self.eps),
+        };
+        const uparams = [_]f64{ @floatFromInt(self.sp.top_k), @floatFromInt(do_m), 0, @floatFromInt(m) };
+        self.args = .{
+            try rig.input(self.dt, &.{ @intCast(rows), @intCast(v) }, self.logits),
+            try rig.input(.int32, &.{@intCast(m)}, dids),
+            try rig.inputRaw(.bool_, &.{1}, &[_]u8{0}),
+            try rig.input(.float32, &.{5}, &fparams),
+            try rig.input(.uint32, &.{4}, &uparams),
+            try rig.input(.uint32, &.{@intCast(rows * 2)}, keys),
+        };
+        return true;
+    }
+
+    pub fn run(self: *TypicalVerify) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn wrapper(self: *TypicalVerify) ![]const u8 {
+        const m: u32 = @intCast(self.shape.rows - 1);
+        var out = try gr.typicalVerify(self.args[0], self.args[1], m, self.sp, self.delta, self.eps, self.keys, self.rig.stream());
+        defer out.deinit();
+        return self.rig.bytesOf(&.{ out.corr_samples, out.accept_p, out.accept_floor });
+    }
+
+    pub fn count(self: *const TypicalVerify) usize {
+        return self.shape.rows + 2 * (self.shape.rows - 1);
+    }
+
+    pub fn reference(_: *const TypicalVerify, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+    }
+
+    pub fn check(self: *TypicalVerify, gate: spec.Gate) ?[]const u8 {
+        const bytes = self.rig.outputBytes();
+        const rows = self.shape.rows;
+        const m = rows - 1;
+        const v = self.shape.k;
+        const ap_off = rows * 4;
+        const af_off = (rows + m) * 4;
+        const a = self.arena.allocator();
+        const row_f32 = a.alloc(f32, v) catch return "oom";
+        for (0..rows) |r| {
+            const tok_i = std.mem.readInt(i32, bytes[4 * r ..][0..4], .little);
+            if (tok_i < 0 or @as(usize, @intCast(tok_i)) >= v) return std.fmt.bufPrint(&self.msg, "row {d}: bad tok {d}", .{ r, tok_i }) catch "bad tok";
+            const tok: u32 = @intCast(tok_i);
+            const ap: f32 = if (r < m) @bitCast(std.mem.readInt(u32, bytes[ap_off + 4 * r ..][0..4], .little)) else 0.0;
+            const af: f32 = if (r < m) @bitCast(std.mem.readInt(u32, bytes[af_off + 4 * r ..][0..4], .little)) else 0.0;
+            if (r < m) {
+                if (!std.math.isFinite(ap) or ap < 0.0 or ap > 1.0001) return std.fmt.bufPrint(&self.msg, "row {d}: bad accept_p {d}", .{ r, ap }) catch "bad accept_p";
+                if (!std.math.isFinite(af) or af < 0.0 or af > self.eps + 1e-4) return std.fmt.bufPrint(&self.msg, "row {d}: bad accept_floor {d}", .{ r, af }) catch "bad accept_floor";
+            }
+            if (gate == .nonfinite) {
+                const row = self.logits[r * v ..][0..v];
+                const lv = row[tok];
+                if (std.math.isNan(lv) or lv == -std.math.inf(f64)) {
+                    var any_valid = false;
+                    for (row) |x| {
+                        if (!std.math.isNan(x) and x != -std.math.inf(f64)) {
+                            any_valid = true;
+                            break;
+                        }
+                    }
+                    if (any_valid) return std.fmt.bufPrint(&self.msg, "row {d}: drew nonfinite tok {d}", .{ r, tok }) catch "nonfinite tok";
+                }
+                const has_inf = for (row) |y| {
+                    if (y == std.math.inf(f64)) break true;
+                } else false;
+                if (has_inf and lv != std.math.inf(f64)) {
+                    return std.fmt.bufPrint(&self.msg, "row {d}: holds +Inf but drew {d}", .{ r, lv }) catch "missed +Inf";
+                }
+            } else {
+                for (self.logits[r * v .. (r + 1) * v], row_f32) |x, *o| o.* = @floatCast(x);
+                const did: u32 = if (r < m) self.draft_ids[r] else 0;
+                const ref = gr.cpuReferenceTypicalVerify(a, row_f32, null, did, r < m, self.sp, self.delta, self.eps, self.keys[r][0], self.keys[r][1]) catch return "ref oom";
+                if (tok != ref.tok) return std.fmt.bufPrint(&self.msg, "row {d}: tok got {d} want {d}", .{ r, tok, ref.tok }) catch "tok mismatch";
+                if (r < m) {
+                    if (@abs(ap - ref.accept_p) > 2e-4) return std.fmt.bufPrint(&self.msg, "row {d}: accept_p got {d} want {d}", .{ r, ap, ref.accept_p }) catch "accept_p mismatch";
+                    if (@abs(af - ref.accept_floor) > 2e-4) return std.fmt.bufPrint(&self.msg, "row {d}: floor got {d} want {d}", .{ r, af, ref.accept_floor }) catch "floor mismatch";
                 }
             }
         }
@@ -1029,6 +1205,8 @@ pub fn register(set: *kc.Set) !void {
     try set.add(OneRowHist, .init(a, .{ .temperature = 1.0, .top_p = 0.95, .top_k = 0 }, .float32), sampleSpec("gumbel_1row_hist f32 (64-TG nat hist)", one_row_dsv41), null);
     try set.add(OneRowGather, .init(a, .{ .temperature = 1.0, .top_p = 0.95, .top_k = 0 }, .float32), sampleSpec("gumbel_1row_gather f32 (64-TG shortlist)", one_row_dsv41), null);
     try set.add(OneRowFinal, .init(a, .{ .temperature = 1.0, .top_p = 0.95, .top_k = 0 }, .float32), sampleSpec("gumbel_1row_final f32 (64-TG 1-row draw)", one_row_dsv41), null);
+    try set.add(TypicalVerify, .init(a, .{ .temperature = 0.8, .top_p = 0.95, .top_k = 20 }, .bfloat16), sampleSpec("typical_verify bf16 (T 0.8, top_k 20, top_p 0.95, V=248320)", qwen35_verify), null);
+    try set.add(TypicalVerify, .init(a, .{ .temperature = 1.0, .top_p = 0.95, .top_k = 0, .min_p = 0.05 }, .float32), sampleSpec("typical_verify f32 (T 1, top_p 0.95, min_p 0.05, V=129280)", dsv41_verify), null);
 }
 
 // ── tests ──
@@ -1059,6 +1237,14 @@ test "kernel contract sampling: each declared launch is the shipped wrapper's, b
         const k = set.kernels.items[9];
         const t: *OneRowFinal = @ptrCast(@alignCast(k.ctx));
         try std.testing.expect(try t.prepare(k.spec.served[0], .random, 7));
+        try t.run();
+        const ours = try a.dupe(u8, t.rig.outputBytes());
+        defer a.free(ours);
+        try std.testing.expectEqualSlices(u8, try t.wrapper(), ours);
+    }
+    for (set.kernels.items[10..12]) |k| {
+        const t: *TypicalVerify = @ptrCast(@alignCast(k.ctx));
+        try std.testing.expect(try t.prepare(k.spec.served[1], .random, 7));
         try t.run();
         const ours = try a.dupe(u8, t.rig.outputBytes());
         defer a.free(ours);
