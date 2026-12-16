@@ -11,8 +11,27 @@ const dirMatches = @import("lora.zig").dirMatches;
 const os_mutex = @import("../util/os_mutex.zig");
 const Shared = @import("../util/shared.zig").Shared;
 
-/// The one site this server applies a vector at: a direction is one site's, applied at another it degrades silently.
+/// The hook sites this server applies a vector at: a direction belongs to one site, applied at another it degrades silently.
 pub const hook = "residual_stream_post_layer";
+pub const hook_hc_fold = "hc_fold_pre_engram";
+
+pub const Hook = enum {
+    residual_stream_post_layer,
+    hc_fold_pre_engram,
+
+    pub fn name(self: Hook) []const u8 {
+        return switch (self) {
+            .residual_stream_post_layer => hook,
+            .hc_fold_pre_engram => hook_hc_fold,
+        };
+    }
+
+    pub fn parse(s: []const u8) ?Hook {
+        if (std.mem.eql(u8, s, hook)) return .residual_stream_post_layer;
+        if (std.mem.eql(u8, s, hook_hc_fold)) return .hc_fold_pre_engram;
+        return null;
+    }
+};
 
 /// A rank-1 projective vector, read and checked.
 pub const Vector = struct {
@@ -25,6 +44,8 @@ pub const Vector = struct {
     alpha_default: f32,
     /// `general.name`, else the file's name.
     name: []const u8,
+    /// The hook site declared by `glp.hook_point`.
+    hook: Hook = .residual_stream_post_layer,
     allocator: ?std.mem.Allocator = null,
     refs: std.atomic.Value(usize) = .init(1),
 
@@ -67,9 +88,10 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, label: []const u8, why: []
     const mode = f.getString("glp.mode") orelse return refuse(why, "{s}: glp.mode is missing or not a string (an additive control vector and a projective one are different operations)", .{label});
     if (!std.mem.eql(u8, mode, "project")) return refuse(why, "{s}: glp.mode '{s}': this server applies projective vectors only", .{ label, clip(mode) });
     const hook_point = f.getString("glp.hook_point") orelse return refuse(why, "{s}: glp.hook_point is missing or not a string", .{label});
-    if (!std.mem.eql(u8, hook_point, hook)) return refuse(why, "{s}: glp.hook_point '{s}': this server applies GLP vectors at " ++ hook ++ " only", .{ label, clip(hook_point) });
+    const parsed_hook = Hook.parse(hook_point) orelse return refuse(why, "{s}: glp.hook_point '{s}': this server applies GLP vectors at " ++ hook ++ " or " ++ hook_hc_fold ++ " only", .{ label, clip(hook_point) });
     const spec_version = wholeMeta(&f, "glp.spec_version", 1) orelse return refuse(why, "{s}: glp.spec_version is not a whole number", .{label});
-    if (spec_version < 1 or spec_version > 2) return refuse(why, "{s}: glp.spec_version {d} is not implemented by this reader (1 and 2 are)", .{ label, spec_version });
+    if (spec_version < 1 or spec_version > 3) return refuse(why, "{s}: glp.spec_version {d} is not implemented by this reader (1, 2 and 3 are)", .{ label, spec_version });
+    if (parsed_hook == .hc_fold_pre_engram and spec_version < 3) return refuse(why, "{s}: glp.spec_version {d}: " ++ hook_hc_fold ++ " requires glp.spec_version 3", .{ label, spec_version });
     const rank = wholeMeta(&f, "glp.rank", 1) orelse return refuse(why, "{s}: glp.rank is not a whole number", .{label});
     if (rank != 1) return refuse(why, "{s}: glp.rank {d}: this server applies rank-1 vectors only", .{ label, rank });
     for ([_][2][]const u8{
@@ -105,6 +127,7 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, label: []const u8, why: []
         }
     }.lt);
     for (rows.items[1..], rows.items[0 .. rows.items.len - 1]) |x, y| if (x.layer == y.layer) return refuse(why, "{s}: direction.{d} appears twice", .{ label, x.layer });
+    if (parsed_hook == .hc_fold_pre_engram and rows.items[0].layer == 0) return refuse(why, "{s}: direction.0 is invalid at " ++ hook_hc_fold, .{label});
     if (f.kv.get("glp.layer_ids_zero_based")) |v| {
         if (v != .string) return refuse(why, "{s}: glp.layer_ids_zero_based is not a comma list of layer ids", .{label});
         var listed = std.mem.splitScalar(u8, v.string, ',');
@@ -151,6 +174,7 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, label: []const u8, why: []
         .directions = directions,
         .alpha_default = alpha_default,
         .name = try a.dupe(u8, f.getString("general.name") orelse label),
+        .hook = parsed_hook,
     };
 }
 
@@ -310,6 +334,7 @@ pub fn launchNamespace(buf: []u8, model_dir: []const u8) ?[]const u8 {
     const armed = launchFor(model_dir) orelse return null;
     defer releaseVector(armed.vector);
     var h = std.hash.Wyhash.init(0x676c_705f_6e73);
+    h.update(&.{@intFromEnum(armed.vector.hook)});
     h.update(&std.mem.toBytes(armed.alpha));
     h.update(std.mem.sliceAsBytes(armed.vector.layers));
     h.update(std.mem.sliceAsBytes(armed.vector.directions));
@@ -384,6 +409,11 @@ test "glp reader: a rank-1 projective vector reads as its layers, directions, al
     try testing.expectEqual(@as(f32, 1.0), b.alpha_default);
     try testing.expectEqualStrings("v.gguf", b.name);
     _ = try parse(a, try glp_file.bytes(a, try with(a, &bare, "glp.spec_version", .{ .uint = 2 }), &zero, 3), "v.gguf", &why_buf);
+    // Spec 3 hc_fold_pre_engram parses with its hook tag intact.
+    const fold_kvs = try with(a, try with(a, try goodKvs(a), "glp.spec_version", .{ .uint = 3 }), "glp.hook_point", .{ .str = hook_hc_fold });
+    const fv = try parse(a, try glp_file.bytes(a, fold_kvs, &good_dirs, 3), "fold.gguf", &why_buf);
+    try testing.expectEqual(Hook.hc_fold_pre_engram, fv.hook);
+    try testing.expectEqualSlices(u32, &.{ 1, 2, 3 }, fv.layers);
 }
 
 test "glp reader: each off-spec file is refused by name" {
@@ -411,8 +441,11 @@ test "glp reader: each off-spec file is refused by name" {
         .{ .says = "glp.hook_point", .kvs = try without(a, good, "glp.hook_point") },
         .{ .says = "glp.hook_point", .kvs = try with(a, good, "glp.hook_point", .{ .str = "ffn_out_pre_residual" }) },
         .{ .says = "glp.spec_version", .kvs = try with(a, good, "glp.spec_version", .{ .uint = 0 }) },
-        .{ .says = "glp.spec_version", .kvs = try with(a, good, "glp.spec_version", .{ .uint = 3 }) },
+        .{ .says = "glp.spec_version", .kvs = try with(a, good, "glp.spec_version", .{ .uint = 4 }) },
         .{ .says = "glp.spec_version", .kvs = try with(a, good, "glp.spec_version", .{ .str = "7" }) },
+        .{ .says = "glp.spec_version", .kvs = try with(a, try with(a, good, "glp.hook_point", .{ .str = hook_hc_fold }), "glp.spec_version", .{ .uint = 2 }) },
+        .{ .says = "glp.spec_version", .kvs = try without(a, try with(a, good, "glp.hook_point", .{ .str = hook_hc_fold }), "glp.spec_version") },
+        .{ .says = "direction.0", .kvs = try with(a, try with(a, plain, "glp.hook_point", .{ .str = hook_hc_fold }), "glp.spec_version", .{ .uint = 3 }), .dirs = &.{ .{ .name = "direction.0", .data = &d1 }, good_dirs[0] } },
         .{ .says = "glp.rank", .kvs = try with(a, good, "glp.rank", .{ .uint = 2 }) },
         .{ .says = "glp.dir_scales", .kvs = try with(a, good, "glp.dir_scales", .{ .str = "1" }) },
         .{ .says = "glp.layer_scales", .kvs = try with(a, good, "glp.layer_scales", .{ .str = "1:0.5" }) },

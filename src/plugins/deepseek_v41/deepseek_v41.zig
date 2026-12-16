@@ -82,6 +82,8 @@ const acore = @import("prompt/attn_core.zig");
 const fa = @import("prompt/flash_attn.zig");
 /// Directional ablation (ablation.zig): every write to the residual stream loses the direction of the pass's state.
 const abl = @import("ablation.zig");
+/// GLP v3 (`hc_fold_pre_engram` + companion `o_proj`) model-level steering (`--glp`).
+pub const glp = @import("glp.zig");
 const Shard = @import("../../sdk/weights/shard.zig").Shard;
 const array_util = @import("../../mlx/array.zig");
 
@@ -611,6 +613,8 @@ pub const Dsv41Model = struct {
     ablation: ?abl.Ablation = null,
     /// Calibration: the stream entering each layer of every prompt pass (`abl.StreamTap`), the plugin's; null = none.
     stream_tap: ?*abl.StreamTap = null,
+    /// Model-level GLP v3 (`hc_fold_pre_engram` + companion `o_proj`) steering (`glp.zig`); null = none.
+    glp: ?glp.Glp = null,
 
     fn dropAhead(self: *Dsv41Model) void {
         if (self.ahead) |a| a.finish();
@@ -620,6 +624,7 @@ pub const Dsv41Model = struct {
     pub fn deinit(self: *Dsv41Model) void {
         // scratch_x1.zig: the prompt's regions let go with the model.
         sx1.releaseAll();
+        if (self.glp) |*g| g.deinit();
         if (self.dec_state) |*st| st.deinit();
         self.dropAhead();
         self.gpa.free(self.prompt);
@@ -5382,7 +5387,7 @@ pub fn block(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
     if (sh.floor == null and sh.img.ctx == null and li < m.regions.len and compiledAt(m, dim(x, 0)) and fetchServes(m, dim(x, 0))) {
         var a: [4]A = undefined; // the attention's pre, post, comb; its input
         try runRegion(sc, m, li, .attn_in, &.{ x, pre.* }, &a);
-        const ao = try abl.ablate(sc, m, try attention(sc, m, st, li, a[3], p0, sh, null));
+        const ao = try glp.steerAttnOut(sc, m, li, try abl.ablate(sc, m, try attention(sc, m, st, li, a[3], p0, sh, null)));
         if (m.streamed) |src| {
             var p: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
             try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, a[0], a[1], a[2] }, &p);
@@ -5466,15 +5471,25 @@ fn blockTail(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
     if (m.dec.attn) |ka| if (m.dec.wo_a) |kw| if (try dkern.attn.partials(sc, ka, m, q, ls.win, comp_rows, topk, p0, scale)) |p| {
         oa = try dkern.wo_a.apply(sc, m, ly, kw, inv, p.meta, p.acc, p.m, p.l, p.counter);
     };
-    // `ffn_in` routes off wo_b's output, which a tensor split sums first and an ablation ablates before its expand.
-    if (m.tp == null and m.ablation == null) if (oa) |v| if (try ffnInFused(sc, m, ly, v, x, &sa)) |f| {
-        pre.* = f.sf.pre;
-        return try ffnDecode(sc, m, ly, f.h2, f.idx, f.wts, f.x1, &f.sf) orelse try hcExpand(sc, f.x1, try withShared(sc, m, ly, f.h2, try routed(sc, m, ly, f.h2, f.idx, f.wts)), &f.sf);
+    // `ffn_in` routes off wo_b's output, which a tensor split sums first and ablation/GLP project before its expand.
+    if (m.tp == null and m.ablation == null) if (oa) |v| {
+        if (!glp.has(m, li)) {
+            if (try ffnInFused(sc, m, ly, v, x, &sa)) |f| {
+                pre.* = f.sf.pre;
+                return try ffnDecode(sc, m, ly, f.h2, f.idx, f.wts, f.x1, &f.sf) orelse try hcExpand(sc, f.x1, try withShared(sc, m, ly, f.h2, try routed(sc, m, ly, f.h2, f.idx, f.wts)), &f.sf);
+            }
+        } else {
+            const y = try glp.steerAttnOut(sc, m, li, try ly.wo_b.apply(sc, v));
+            const pf = try hcExpandPreNorm(sc, m, x, y, &sa, sa.pre, &ly.hc_ffn, ly.ffn_norm);
+            const rt = try route(sc, m, ly, pf.h, none);
+            pre.* = pf.sp.pre;
+            return try ffnDecode(sc, m, ly, pf.h, rt.idx, rt.wts, pf.x1, &pf.sp) orelse try hcExpand(sc, pf.x1, try withShared(sc, m, ly, pf.h, try routed(sc, m, ly, pf.h, rt.idx, rt.wts)), &pf.sp);
+        }
     };
     var ao: [1]A = undefined;
     if (oa) |v| ao[0] = try ly.wo_b.apply(sc, v) else try runRegion(sc, m, li, .attn_out, &.{try attnDecode(sc, m, ly, q, ls.win, comp_rows, topk, p0, scale, inv)}, &ao);
-    if (m.tp != null) return try tpFfn(sc, m, li, x, try tpSum(sc, m, ao[0]), &sa, pre);
-    return try ffnStretch(sc, m, li, x, try abl.ablate(sc, m, ao[0]), &sa, pre);
+    if (m.tp != null) return try tpFfn(sc, m, li, x, try glp.steerAttnOut(sc, m, li, try tpSum(sc, m, ao[0])), &sa, pre);
+    return try ffnStretch(sc, m, li, x, try glp.steerAttnOut(sc, m, li, try abl.ablate(sc, m, ao[0])), &sa, pre);
 }
 
 /// Row `l`'s compressed rows and picks as the plain step at `p0 + l` reads them (`blockFusedRows`): none, none where it
@@ -5571,7 +5586,7 @@ fn blockFusedRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: 
     // Under an ablation the row-wise shortcut skips the residual writes' ablations (`blockRowsFfn` ablates nothing,
     // and its fallback's `.ffn` region does neither), so it declines and each row runs `blockTail`, the plain step's
     // tail, which ablates `ao` and expands through `ffnStretch`.
-    if (m.dec.attn == null and m.ablation == null) if (try blockRowsAttnOut(sc, m, st, li, p0, w, topk, tr)) |ao| {
+    if (m.dec.attn == null and m.ablation == null and !glp.has(m, li)) if (try blockRowsAttnOut(sc, m, st, li, p0, w, topk, tr)) |ao| {
         if (try blockRowsFfn(sc, m, li, x, ao, &w.sa)) |f| {
             pre.* = f[1];
             return f[0];
@@ -5682,7 +5697,7 @@ pub fn blockAttn(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: A
         try t.put("hc_comb_{d}", .{li}, sa.comb);
         try t.put("attn_in_{d}", .{li}, h);
     }
-    h = try abl.ablate(sc, m, try attention(sc, m, st, li, h, p0, sh, null));
+    h = try glp.steerAttnOut(sc, m, li, try abl.ablate(sc, m, try attention(sc, m, st, li, h, p0, sh, null)));
     if (m.trace) |t| try t.put("attn_{d}", .{li}, h);
     const pf = try hcExpandPreNorm(sc, m, x, h, &sa, sa.pre, &ly.hc_ffn, ly.ffn_norm);
     return .{ .x1 = pf.x1, .sf = pf.sp, .h = pf.h };
@@ -6150,14 +6165,21 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, given: Ids, w
     if (want == .last) {
         const k = sp.xs.len - 1;
         const rows = dim(sp.xs[k], 0);
-        h = try hcCollapse(&sc, try sc.slice(sp.xs[k], 0, rows - 1, rows), try sc.slice(sp.pres[k], 0, rows - 1, rows));
+        const x_last = try glp.steerFold(&sc, m, m.n_layers - 1, try sc.slice(sp.xs[k], 0, rows - 1, rows));
+        h = try hcCollapse(&sc, x_last, try sc.slice(sp.pres[k], 0, rows - 1, rows));
     } else {
         var parts: std.ArrayList(A) = .empty;
         defer parts.deinit(gpa);
         // An exact verify collapses each row on its own, as a plain step collapses its one row.
         for (0..sp.xs.len) |k| if (exact_head) {
-            for (0..dim(sp.xs[k], 0)) |r| try parts.append(gpa, try hcCollapse(&sc, try sc.slice(sp.xs[k], 0, r, r + 1), try sc.slice(sp.pres[k], 0, r, r + 1)));
-        } else try parts.append(gpa, try hcCollapse(&sc, sp.xs[k], sp.pres[k]));
+            for (0..dim(sp.xs[k], 0)) |r| {
+                const xr = try glp.steerFold(&sc, m, m.n_layers - 1, try sc.slice(sp.xs[k], 0, r, r + 1));
+                try parts.append(gpa, try hcCollapse(&sc, xr, try sc.slice(sp.pres[k], 0, r, r + 1)));
+            }
+        } else {
+            const xk = try glp.steerFold(&sc, m, m.n_layers - 1, sp.xs[k]);
+            try parts.append(gpa, try hcCollapse(&sc, xk, sp.pres[k]));
+        };
         h = try sc.concat(parts.items, 0);
     }
     const logits = if (exact_head) try headRows(&sc, m, h) else try headLogits(&sc, m, h);
@@ -6676,7 +6698,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     }
     const joined = try sc.concat(heads[0..n_heads], 0);
     const wo_input = if (join_groups) try sc.reshape(joined, &.{ ci(sp.L), -1 }) else joined;
-    const y = try abl.ablate(&sc, m, if (m.tp != null) wo_input else try prefill_int8.apply(&sc, m, &ly.wo_b, wo_input));
+    const y = try glp.steerAttnOut(&sc, m, li, try abl.ablate(&sc, m, if (m.tp != null) wo_input else try prefill_int8.apply(&sc, m, &ly.wo_b, wo_input)));
     // scratch_x1.zig: the streams after the attention into the prompt's x1 region (a streamed bank runs one MoE
     // group, so that group's output is the region's last reader's). Not under an ablation: the FFN's output is then
     // ablated against x1 after the call that would end the region's reads.
@@ -6934,7 +6956,8 @@ fn cedCompress(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Sp
     defer sc.deinit();
     if (sp.chain_ced) return @import("prompt/ced_chain.zig").compress(&sc, m, st, li, sp.xs, sp.pres);
     for (sp.xs, sp.pres, 0..) |x, pre, k| {
-        const pa = try hcPreNormWide(&sc, m, x, pre, &ly.hc_attn, ly.attn_norm);
+        const sx = if (li > 0) try glp.steerFold(&sc, m, li - 1, x) else x;
+        const pa = try hcPreNormWide(&sc, m, sx, pre, &ly.hc_attn, ly.attn_norm);
         try compress(&sc, m, st, li, &ly.comp.?, pa.h, sp.p0 + k * sp.span);
     }
 }
@@ -6992,7 +7015,7 @@ fn compactEngram(sc: *Scope, m: *const Dsv41Model, sp: *const Spans, ek: usize, 
 /// `spanIn` of an armed verify's span (`verify`), whose rows an exact verify projects one at a time (`Exact.engram`).
 pub fn spanInAt(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, li: usize, k: usize, verify: bool) !A {
     const lo, const hi = sp.bounds(k);
-    var x = sp.xs[k];
+    var x = if (li > 0) try glp.steerFold(sc, m, li - 1, sp.xs[k]) else sp.xs[k];
     for (m.engrams, 0..) |*e, ek| {
         if (e.layer != li) continue;
         const nc = sp.ncols;
@@ -7998,7 +8021,7 @@ fn extendBatchedUnder(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *S
     for (states, chunks) |st, ch| st.n += ch.len;
     const rows = try gpa.alloc(A, N);
     defer gpa.free(rows);
-    for (rows, 0..) |*h, k| h.* = try hcCollapse(&sc, sp.xs[k], sp.pres[k]);
+    for (rows, 0..) |*h, k| h.* = try hcCollapse(&sc, try glp.steerFold(&sc, m, m.n_layers - 1, sp.xs[k]), sp.pres[k]);
     const logits = try headLogits(&sc, m, try sc.concat(rows, 0));
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
@@ -8060,8 +8083,8 @@ fn batchedLayer(m: *Dsv41Model, gpa: std.mem.Allocator, states: []const *State, 
     try runRegion(&sc, m, li, .attn_out, &.{try sc.concat(heads, 0)}, &ao);
     var o: [2]A = undefined; // the new stream, the FFN's mix
     if (m.tp != null) {
-        o[0] = try tpFfn(&sc, m, li, x, try tpSum(&sc, m, ao[0]), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
-    } else o[0] = try ffnStretch(&sc, m, li, x, try abl.ablate(&sc, m, ao[0]), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
+        o[0] = try tpFfn(&sc, m, li, x, try glp.steerAttnOut(&sc, m, li, try tpSum(&sc, m, ao[0])), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
+    } else o[0] = try ffnStretch(&sc, m, li, x, try glp.steerAttnOut(&sc, m, li, try abl.ablate(&sc, m, ao[0])), &.{ .pre = a[0], .post = a[1], .comb = a[2] }, &o[1]);
     for (0..N) |k| {
         const lo, const hi = sp.bounds(k);
         hold(&sp.xs[k], try sc.slice(o[0], 0, lo, hi));
@@ -8111,7 +8134,7 @@ fn batchedFused(sc: *Scope, m: *Dsv41Model, states: []const *State, sp: *const S
     var ao: [1]A = undefined;
     try runRegion(sc, m, li, .attn_out, &.{try sc.concat(heads[0..states.len], 0)}, &ao);
     var pre = none;
-    const y = try tpFfn(sc, m, li, x, try tpSum(sc, m, ao[0]), &w.sa, &pre);
+    const y = try tpFfn(sc, m, li, x, try glp.steerAttnOut(sc, m, li, try tpSum(sc, m, ao[0])), &w.sa, &pre);
     for (0..states.len) |k| {
         const lo, const hi = sp.bounds(k);
         hold(&sp.xs[k], try sc.slice(y, 0, lo, hi));

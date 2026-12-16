@@ -66,10 +66,10 @@ enum ModelSettingsApply {
         modelType == "inkling2_loop"
     }
 
-    /// The packs whose plugin declares `Caps.glp`: today qwen4_exp alone, so this is its `model_types`
-    /// (`src/plugins/qwen4_exp/config.zig`). Keep the two equal, and add a plugin here when it gains `Caps.glp`.
+    /// The packs whose plugin declares `Caps.glp` (`qwen4_exp` and `deepseek_v41`).
+    /// Keep equal to their `model_types`, and add a plugin here when it gains `Caps.glp`.
     static func hasGlpRoute(modelType: String?) -> Bool {
-        ["qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text"].contains(modelType ?? "")
+        ["qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text", "deepseek_v41"].contains(modelType ?? "")
     }
 }
 
