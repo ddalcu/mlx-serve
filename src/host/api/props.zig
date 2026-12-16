@@ -31,6 +31,8 @@ const sendResponse = @import("../http/respond.zig").sendResponse;
 const jsonEscape = @import("format.zig").jsonEscape;
 const lora_stack = @import("../../sdk/weights/lora.zig");
 const glp_stack = @import("../../sdk/weights/glp.zig");
+const generation_settings = @import("generation_settings.zig");
+const sampling = @import("sampling.zig");
 
 /// Pure body-builder for `GET /props`. Split out from `handleProps` so it
 /// can be unit-tested without standing up a real `LoadedModel`. Caller owns
@@ -173,11 +175,12 @@ fn embeddedEngineSettings(st: PropsSettings, engine: PropsEngine, engine_mtp: bo
     return out;
 }
 
-fn propsSettingsFor(lm: *LoadedModel) PropsSettings {
+fn propsSettingsFor(io: std.Io, lm: *LoadedModel) PropsSettings {
     const engine: PropsEngine = if (lm.engine) |e| e.kind else .mlx;
     // The Neural Engine drafts with a DFlash drafter, not an MTP head.
     const engine_mtp = if (lm.engine) |e| e.kind != .ane and e.caps().drafts else false;
-    var out = embeddedEngineSettings(mlxPropsSettings(lm), engine, engine_mtp);
+    const gen = sampling.requestProfile(io, lm);
+    var out = embeddedEngineSettings(mlxPropsSettingsWithProfile(lm, gen), engine, engine_mtp);
     if (engine == .ane) out.kv_quant = "off";
     return out;
 }
@@ -187,8 +190,34 @@ fn engineIs(lm: *const LoadedModel, kind: PropsEngine) bool {
     return e.kind == kind;
 }
 
-/// Server-wide launch settings before any model is loaded (shared base for both `/props` arms).
-pub fn noModelPropsSettings() PropsSettings {
+/// Effective sampling defaults for an omitted request field, using the same precedence
+/// as `sampling.resolveSampling`: generation-settings rules > launch flags > model
+/// `generation_config.json` > hardcoded fallback (null on no-model when unset).
+pub fn resolveSamplingDefaults(
+    gen: generation_settings.Profile,
+    cfg: http_server.ServerConfig,
+    config: ?*const model_mod.ModelConfig,
+) SamplingDefaults {
+    if (config) |mc| {
+        return .{
+            .temperature = gen.resolve(f32, .temperature, null, cfg.default_temperature orelse mc.gen_temperature orelse 1.0),
+            .thinking_temperature = gen.resolveOpt(f32, .thinking_temperature, null, cfg.default_thinking_temperature),
+            .top_p = gen.resolve(f32, .top_p, null, cfg.default_top_p orelse mc.gen_top_p orelse 1.0),
+            .top_k = gen.resolve(u32, .top_k, null, cfg.default_top_k orelse mc.gen_top_k orelse 0),
+            .max_tokens = gen.resolve(u32, .max_tokens, null, cfg.default_max_tokens),
+        };
+    }
+    return .{
+        .temperature = gen.resolveOpt(f32, .temperature, null, cfg.default_temperature),
+        .thinking_temperature = gen.resolveOpt(f32, .thinking_temperature, null, cfg.default_thinking_temperature),
+        .top_p = gen.resolveOpt(f32, .top_p, null, cfg.default_top_p),
+        .top_k = gen.resolveOpt(u32, .top_k, null, cfg.default_top_k),
+        .max_tokens = gen.resolve(u32, .max_tokens, null, cfg.default_max_tokens),
+    };
+}
+
+/// Server-wide settings before any model is loaded (shared base for both `/props` arms).
+pub fn noModelPropsSettings(gen: generation_settings.Profile) PropsSettings {
     const launch = http_server.launch();
     const cfg = http_server.serverState().server_config;
     const es = mlx_engine.settings();
@@ -218,21 +247,16 @@ pub fn noModelPropsSettings() PropsSettings {
         .prefill_decode_share = es.prefill_decode_share,
         .ctx_size = cfg.max_context_size,
         .request_timeout_sec = cfg.request_timeout_sec,
-        .sampling_defaults = .{
-            .temperature = cfg.default_temperature,
-            .thinking_temperature = cfg.default_thinking_temperature,
-            .top_p = cfg.default_top_p,
-            .top_k = cfg.default_top_k,
-            .max_tokens = cfg.default_max_tokens,
-        },
+        .sampling_defaults = resolveSamplingDefaults(gen, cfg, null),
     };
 }
 
-pub fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
+pub fn mlxPropsSettingsWithProfile(lm: *LoadedModel, gen: generation_settings.Profile) PropsSettings {
     const config = lm.config.?;
     const kv = configuredKvQuantFor(config);
     const mp = mlx_engine.modelProps(lm);
-    var out = noModelPropsSettings();
+    const cfg = http_server.serverState().server_config;
+    var out = noModelPropsSettings(gen);
     out.engine = "mlx";
     out.kv_quant = if (engineIs(lm, .llama)) @tagName(http_server.llama_settings.kv_quant) else if (kv.isQuant()) (if (kv.bits == 4) "4" else "8") else "off";
     out.decode_attn_quant = mp.decode_attn_quant;
@@ -243,7 +267,12 @@ pub fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
     out.mtp_depth = lm.mtp_depth;
     out.mtp_adaptive = true;
     out.drafter = if (lm.dflash != null) "dflash" else if (lm.drafter != null) "assistant" else "none";
+    out.sampling_defaults = resolveSamplingDefaults(gen, cfg, config);
     return out;
+}
+
+pub fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
+    return mlxPropsSettingsWithProfile(lm, .{});
 }
 
 fn fmtOptF32(buf: []u8, v: ?f32) ![]const u8 {
@@ -397,7 +426,7 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     defer allocator.free(engine_json);
     const batching_json = try batchingPropsJson(allocator, batchVerdictFor(lm));
     defer allocator.free(batching_json);
-    const settings_json = try settingsPropsJson(allocator, propsSettingsFor(lm));
+    const settings_json = try settingsPropsJson(allocator, propsSettingsFor(stream.io, lm));
     defer allocator.free(settings_json);
     const cluster_json = mlx_engine.api().cluster_json(allocator) orelse return error.OutOfMemory;
     defer allocator.free(cluster_json);
@@ -467,7 +496,8 @@ pub fn handlePropsNoModel(allocator: std.mem.Allocator, stream: *Conn) !void {
     _ = mlx.mlx_get_active_memory(&active_mem);
     _ = mlx.mlx_get_peak_memory(&peak_mem);
     const available_mem = metrics.getAvailableMemBytes();
-    const settings_json = try settingsPropsJson(allocator, noModelPropsSettings());
+    const global_gen = sampling.g_generation_settings.generationDefaults(stream.io, null);
+    const settings_json = try settingsPropsJson(allocator, noModelPropsSettings(global_gen));
     defer allocator.free(settings_json);
     const cluster_json = mlx_engine.api().cluster_json(allocator) orelse return error.OutOfMemory;
     defer allocator.free(cluster_json);
@@ -860,4 +890,80 @@ test "settingsPropsJson emits launch ctx_size, request_timeout_sec, and sampling
     try testing.expectApproxEqAbs(@as(f64, 0.9), sd.get("top_p").?.float, 1e-4);
     try testing.expectEqual(@as(i64, 40), sd.get("top_k").?.integer);
     try testing.expectEqual(@as(i64, 2048), sd.get("max_tokens").?.integer);
+}
+
+test "resolveSamplingDefaults follows generation_settings > launch flags > model generation_config" {
+    var global = generation_settings.Profile{};
+    global.set(.temperature, .{ .number = 0.6 }, false);
+    global.set(.max_tokens, .{ .number = 1024 }, false);
+    const launch_cfg: http_server.ServerConfig = .{
+        .default_temperature = 0.8,
+        .default_top_p = 0.9,
+        .default_max_tokens = 512,
+    };
+
+    // No-model arm: global generation-settings rules outrank launch flags; unset fields stay null.
+    const no_model = resolveSamplingDefaults(global, launch_cfg, null);
+    try testing.expectApproxEqAbs(@as(f32, 0.6), no_model.temperature.?, 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 0.9), no_model.top_p.?, 1e-4);
+    try testing.expectEqual(@as(?u32, null), no_model.top_k);
+    try testing.expectEqual(@as(u32, 1024), no_model.max_tokens);
+
+    // Loaded arm: model generation_config fills fields omitted by rules and launch flags.
+    var mc = model_mod.ModelConfig{};
+    mc.gen_temperature = 0.7;
+    mc.gen_top_p = 0.95;
+    mc.gen_top_k = 20;
+    const loaded_from_cfg = resolveSamplingDefaults(.{}, .{}, &mc);
+    try testing.expectApproxEqAbs(@as(f32, 0.7), loaded_from_cfg.temperature.?, 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 0.95), loaded_from_cfg.top_p.?, 1e-4);
+    try testing.expectEqual(@as(?u32, 20), loaded_from_cfg.top_k);
+
+    // Model generation_defaults overlay replaces global rules field by field.
+    var model_rules = generation_settings.Profile{};
+    model_rules.set(.temperature, .{ .number = 0.3 }, false);
+    const overlaid = resolveSamplingDefaults(.overlay(global, model_rules), launch_cfg, &mc);
+    try testing.expectApproxEqAbs(@as(f32, 0.3), overlaid.temperature.?, 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 0.9), overlaid.top_p.?, 1e-4);
+    try testing.expectEqual(@as(?u32, 20), overlaid.top_k);
+    try testing.expectEqual(@as(u32, 1024), overlaid.max_tokens);
+}
+
+test "mlxPropsSettingsWithProfile overrides no-model defaults with loaded model settings" {
+    const prev_kv = http_server.launch().configured_kv_quant;
+    defer http_server.launch().configured_kv_quant = prev_kv;
+    http_server.launch().configured_kv_quant = .{ .scheme = .affine, .bits = 8, .group_size = 64 };
+
+    var mc = model_mod.ModelConfig{};
+    mc.gen_temperature = 0.7;
+    mc.gen_top_p = 0.85;
+    mc.gen_top_k = 30;
+    var lm: LoadedModel = undefined;
+    lm.config = &mc;
+    lm.transformer = null;
+    lm.engine = null;
+    lm.dflash = null;
+    lm.mtp_depth = 4;
+    // Non-null opaque handles simulate a loaded MTP head and assistant drafter.
+    lm.mtp = @ptrFromInt(8);
+    lm.drafter = @ptrFromInt(8);
+
+    const no_model = noModelPropsSettings(.{});
+    try testing.expectEqualStrings("none", no_model.engine);
+    try testing.expect(!no_model.mtp_adaptive);
+    try testing.expectEqualStrings("none", no_model.drafter);
+
+    var profile = generation_settings.Profile{};
+    profile.set(.thinking_temperature, .{ .number = 0.5 }, false);
+    const loaded = mlxPropsSettingsWithProfile(&lm, profile);
+    try testing.expectEqualStrings("mlx", loaded.engine);
+    try testing.expectEqualStrings("8", loaded.kv_quant);
+    try testing.expect(loaded.mtp_adaptive);
+    try testing.expectEqual(@as(u32, 4), loaded.mtp_depth);
+    try testing.expect(loaded.mtp_default_on);
+    try testing.expectEqualStrings("assistant", loaded.drafter);
+    try testing.expectApproxEqAbs(@as(f32, 0.7), loaded.sampling_defaults.temperature.?, 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 0.5), loaded.sampling_defaults.thinking_temperature.?, 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 0.85), loaded.sampling_defaults.top_p.?, 1e-4);
+    try testing.expectEqual(@as(?u32, 30), loaded.sampling_defaults.top_k);
 }
