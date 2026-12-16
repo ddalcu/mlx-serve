@@ -317,7 +317,7 @@ pub fn prefillStreamBytesPerTokenOn(config: *const model_mod.ModelConfig, nax: b
 /// and bills expanded `--moe-topk` widths (`k > k_train`) so admission never underestimates.
 fn effectiveMoePerTok(config: *const model_mod.ModelConfig) u64 {
     const k_train: u64 = @max(@as(u64, config.num_experts_per_tok), 1);
-    const pol = router_kernel.resolveMoeTopK(config.caps().moe_topk_override, config.num_experts_per_tok, config.num_experts);
+    const pol = router_kernel.resolveMoeTopK(config.caps().moe_topk_override, config.num_experts_per_tok, config.num_experts, .{ .topk = config.moe_topk_override, .token_alpha = config.moe_token_alpha_override });
     if (!pol.overridden) return k_train;
     return @max(k_train, @as(u64, @intCast(pol.k)));
 }

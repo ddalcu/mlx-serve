@@ -32,6 +32,7 @@ const ternaryKernelCandidate = @import("../../sdk/quant/ternary.zig").ternaryKer
 const firstNonTernaryBias = @import("../../sdk/quant/ternary.zig").firstNonTernaryBias;
 const plugin_abi = @import("../../abi/plugin.zig");
 const outside_mod = @import("outside.zig");
+const router_kernel = @import("../../sdk/blocks/moe/router_kernel.zig");
 const headPrefix = @import("mtp.zig").headPrefix;
 
 /// A config field or bound weight the trunk's forward never reads (its arms are another family's), named; null when
@@ -73,6 +74,8 @@ pub const Options = struct {
     kv_bits: u64 = 16,
     /// Resident bytes reserved for opt-in W8A8 prefill copies built immediately after trunk load.
     w8a8_extra_bytes: u64 = 0,
+    /// Per-model MoE top-k override parsed from `LoadCtx.settings_json`.
+    moe_topk: router_kernel.MoeTopKOverride = .{},
 };
 
 /// Resident weight bytes billed to `ple_gpu.load`: include the opt-in W8A8 prefill bank on a
@@ -343,6 +346,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         .lm_head_b = lm_head_b,
         .moe_layers = ml.moe_layers,
         .ternary_2bit = ternary_2bit,
+        .moe_topk_override = opts.moe_topk,
         .moe_owned_bf16 = try owned.toOwnedSlice(a),
         .qwen4_mixer = mixer,
         .qwen4 = st,

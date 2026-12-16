@@ -21,6 +21,8 @@ pub fn applyModelSettings(config: *ModelConfig, chat_config: *ChatConfig, o: *mo
     config.mtp_greedy_tail_override = o.mtp_greedy_tail;
     config.int8_prefill_override = o.int8_prefill;
     config.qwen4_w8a8_override = o.qwen4_w8a8;
+    config.moe_topk_override = o.moe_topk;
+    config.moe_token_alpha_override = o.moe_token_alpha;
     config.lm_head_mxfp8_override = o.lm_head_mxfp8;
     config.ane_override = o.aneChoice();
     config.stream_experts_override = o.stream_experts;
@@ -54,4 +56,13 @@ test "applyModelSettings: model MTP setting outranks the launch default" {
         applyModelSettings(&cfg, &cc, &o, c.flag);
         try testing.expectEqual(c.want, cfg.mtp_override);
     }
+}
+
+test "applyModelSettings: stamps per-model moe_topk and moe_token_alpha onto config" {
+    var cc = ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = testing.allocator };
+    var cfg = ModelConfig{};
+    var o = model_settings.Override{ .moe_topk = 6, .moe_token_alpha = true };
+    applyModelSettings(&cfg, &cc, &o, true);
+    try testing.expectEqual(@as(?u32, 6), cfg.moe_topk_override);
+    try testing.expectEqual(@as(?bool, true), cfg.moe_token_alpha_override);
 }

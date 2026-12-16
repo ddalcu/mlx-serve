@@ -26,6 +26,9 @@ const DtypeCastCache = @import("../../mlx/dtype.zig").DtypeCastCache;
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const Outside = @import("outside.zig").Outside;
 const outside_quant = @import("../../sdk/quant/outside.zig");
+const router_kernel = @import("../../sdk/blocks/moe/router_kernel.zig");
+const trunk_load = @import("trunk_load.zig");
+const log = @import("../../sdk/util/log.zig");
 
 pub const Trunk = struct {
     /// Borrowed: its owner (the plugin's model, or the engine's legacy shell) frees it after the trunk.
@@ -41,6 +44,8 @@ pub const Trunk = struct {
     lm_head_b: mlx.mlx_array,
     /// A ternary 2-bit pack: its projections read the 2-bit kernels (`trunk/linear.zig` `qmatmul`).
     ternary_2bit: bool = false,
+    /// Per-model MoE top-k override (`model-settings.json`); unset falls back to CLI flags.
+    moe_topk_override: router_kernel.MoeTopKOverride = .{},
     moe_layers: []MoeLayerWeights,
     /// Arrays the loader built (transposed bf16, folded hyper-connection weights): freed with the trunk.
     moe_owned_bf16: []mlx.mlx_array = &.{},
@@ -361,7 +366,9 @@ pub const Trunk = struct {
 
     /// The trunk over `weights` with `config` (both borrowed), the closures not compiled (`prepare`).
     pub fn init(io: std.Io, a: std.mem.Allocator, config: model.ModelConfig, weights: *model.Weights) !Trunk {
-        return @import("trunk_load.zig").load(io, a, &config, weights, .{});
+        return trunk_load.load(io, a, &config, weights, .{
+            .moe_topk = .{ .topk = config.moe_topk_override, .token_alpha = config.moe_token_alpha_override },
+        });
     }
 
     /// The outside quant plugin's weight bound as `w`; null for a linear the trunk runs itself.
@@ -386,7 +393,7 @@ pub const Trunk = struct {
     pub fn prepare(self: *Trunk) void {
         const pol = self.effectiveMoeTopK();
         if (pol.overridden) {
-            @import("../../sdk/util/log.zig").info(
+            log.info(
                 "[moe] qwen4 top-k override active: k_train={d} -> k={d}, k_norm={d} (token_alpha={})\n",
                 .{ pol.k_train, pol.k, pol.k_norm, pol.token_alpha },
             );

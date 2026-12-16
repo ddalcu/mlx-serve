@@ -371,6 +371,10 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         break :blk .{ .x = expert_x, .w = mw.shared_gate_vec };
     };
     const routed = try self.computeMoeRouting(router_logits, gate_fold);
+    var inds = routed.inds;
+    defer _ = mlx.mlx_array_free(inds);
+    var norm_scores = routed.norm_scores;
+    defer _ = mlx.mlx_array_free(norm_scores);
     defer if (routed.gate_logit.ctx != null) {
         _ = mlx.mlx_array_free(routed.gate_logit);
     };
@@ -380,10 +384,6 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     defer if (shared_down) |sd| {
         _ = mlx.mlx_array_free(sd);
     };
-    var inds = routed.inds;
-    defer _ = mlx.mlx_array_free(inds);
-    var norm_scores = routed.norm_scores;
-    defer _ = mlx.mlx_array_free(norm_scores);
     if (qwen4Standin().moe_router) {
         // Diagnostic: fixed experts 0..K-1, uniform scores (routing off the critical path).
         const ish = mlx.getShape(inds);
@@ -1331,7 +1331,7 @@ pub const MoeTopKPolicy = router_kernel.MoeTopKPolicy;
 /// Resolve the active MoE top-k width and optional Watch Your Norms Eq. 4 calibration denominator.
 /// Preserves `config.num_experts_per_tok` as `k_train`; canonicalizes unset or `r == k_train` to the stock path.
 pub fn effectiveMoeTopK(self: *const Trunk) MoeTopKPolicy {
-    return router_kernel.resolveMoeTopK(self.config.num_experts > 0, self.config.num_experts_per_tok, self.config.num_experts);
+    return router_kernel.resolveMoeTopK(self.config.num_experts > 0, self.config.num_experts_per_tok, self.config.num_experts, self.moe_topk_override);
 }
 
 /// Apply the compiled MoE routing closure if available, else fall back.

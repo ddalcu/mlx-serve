@@ -10,6 +10,7 @@ const scheduler_mod = @import("server_root").mlx_scheduler;
 const ane_mod = @import("../../../sdk/ane/offload.zig");
 const http_server = @import("../../../host/http/server.zig");
 const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
+const rk = @import("../../../sdk/blocks/moe/router_kernel.zig");
 
 const resolvedPrefixCacheMem = @import("hot_cache_plan.zig").resolvedPrefixCacheMem;
 const omittedMaxTokensDefault = @import("../../../host/api/sampling.zig").omittedMaxTokensDefault;
@@ -1064,7 +1065,6 @@ test "prefillFfnWidth: a declared MoE width beats the struct default, which is o
 
     // When Qwen4 MoE expands active experts (--moe-topk 16 on k_train=8), prefill bills the larger width;
     // when reducing (--moe-topk 4), it stays conservative at k_train.
-    const rk = @import("../../../sdk/blocks/moe/router_kernel.zig");
     const prev_cli = rk.moeTopKCli().*;
     defer rk.moeTopKCli().* = prev_cli;
     var qwen4 = bare;
@@ -1078,8 +1078,14 @@ test "prefillFfnWidth: a declared MoE width beats the struct default, which is o
     try t.expectEqual(@as(u64, 512 * 8 + 512), prefillFfnWidth(&qwen4));
     rk.moeTopKCli().* = .{ .topk = 16, .token_alpha = true };
     try t.expectEqual(@as(u64, 512 * 16 + 512), prefillFfnWidth(&qwen4));
+    // Per-model model-settings override beats CLI in both directions (resets back to stock 8, or overrides stock CLI).
+    qwen4.moe_topk_override = 8;
+    try t.expectEqual(@as(u64, 512 * 8 + 512), prefillFfnWidth(&qwen4));
+    qwen4.moe_topk_override = null;
     rk.moeTopKCli().* = .{ .topk = 4, .token_alpha = true };
     try t.expectEqual(@as(u64, 512 * 8 + 512), prefillFfnWidth(&qwen4));
+    qwen4.moe_topk_override = 12;
+    try t.expectEqual(@as(u64, 512 * 12 + 512), prefillFfnWidth(&qwen4));
 }
 
 /// The qwen4_exp shape of the live #353 report: Qwen3.8-Flash-Next mixed-4-8bit, `--ctx-size 1048576 --kv-quant 8`.

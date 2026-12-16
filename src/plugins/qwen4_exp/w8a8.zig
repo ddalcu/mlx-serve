@@ -8,6 +8,7 @@ const Trunk = @import("trunk.zig").Trunk;
 const Config = @import("config.zig").Config;
 const log = @import("../../sdk/util/log.zig");
 const gather = @import("../../sdk/blocks/moe/gather_qmm_nax.zig");
+const rk = @import("../../sdk/blocks/moe/router_kernel.zig");
 
 const h = 2048;
 const mid = 512;
@@ -28,13 +29,12 @@ pub fn requested(c: *const Config, settings: []const u8) Mode {
         mode = parsed.value.qwen4_w8a8 orelse mode;
     }
     if (mode == .off or !w8.nax()) return .off;
-    const rk = @import("../../sdk/blocks/moe/router_kernel.zig");
-    const pol = rk.resolveMoeTopK(c.num_experts > 0, c.num_experts_per_tok, c.num_experts);
+    const pol = rk.resolveMoeTopK(c.num_experts > 0, c.num_experts_per_tok, c.num_experts, rk.moeTopKFromSettings(settings));
     if (pol.overridden) {
         const cli = rk.moeTopKCli();
         if (!cli.warned_w8a8) {
             cli.warned_w8a8 = true;
-            log.warn("[qwen4-w8a8] ignoring {s}: incompatible with --moe-topk={d} (k_train={d})\n", .{ @tagName(mode), pol.k, pol.k_train });
+            log.warn("[qwen4-w8a8] ignoring {s}: incompatible with moe_topk={d} (k_train={d})\n", .{ @tagName(mode), pol.k, pol.k_train });
         }
         return .off;
     }

@@ -528,6 +528,8 @@ pub const ModelConfig = struct {
     /// null = off (the route changes numerics).
     int8_prefill_override: ?bool = null,
     qwen4_w8a8_override: ?model_settings.Qwen4Mode = null,
+    moe_topk_override: ?u32 = null,
+    moe_token_alpha_override: ?bool = null,
     /// The load declined its plugin's accelerators, which did not fit (`"accel":false` in the load settings).
     accel_declined: bool = false,
     /// LOSSY MXFP8 copy of a dense head; null = `--lm-head-mxfp8`, else the integrated-CUDA default.

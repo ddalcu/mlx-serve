@@ -32,6 +32,7 @@ const toModelConfig = @import("model_config.zig").toModelConfig;
 const trunk_load = @import("trunk_load.zig");
 const distributed = @import("../../engines/mlx/cluster/distributed.zig");
 const lmHeadMxfp8On = @import("../../sdk/quant/mxfp8.zig").lmHeadMxfp8On;
+const router_kernel = @import("../../sdk/blocks/moe/router_kernel.zig");
 pub const config = @import("config.zig");
 
 pub const plugin = config.plugin;
@@ -273,6 +274,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         .expert_quant = config.of(ctx.parsed).expert_quant,
         .kv_bits = kvBitsSetting(ctx.settings_json.slice()),
         .w8a8_extra_bytes = prompt_int8.resident(requested),
+        .moe_topk = router_kernel.moeTopKFromSettings(ctx.settings_json.slice()),
     });
     errdefer m.trunk.deinit();
     if (requested != .off) {
@@ -878,7 +880,7 @@ test "qwen4 W8A8 retains packed weights and honors accelerator refusal in the re
         try t.expect(residentBytes(&p, .{}, .{}, 137, &bytes).isOk());
         try t.expectEqual(137 + extra, bytes);
     }
-    for ([_][]const u8{ "{\"accel\":false}", "{\"int8_prefill\":false}", "{\"qwen4_w8a8\":\"off\"}", "{\"qwen4_w8a8\":\"experts\",\"accel\":false}", "{\"qwen4_w8a8\":\"experts\",\"int8_prefill\":false}" }) |settings| {
+    for ([_][]const u8{ "{\"accel\":false}", "{\"int8_prefill\":false}", "{\"qwen4_w8a8\":\"off\"}", "{\"qwen4_w8a8\":\"experts\",\"accel\":false}", "{\"qwen4_w8a8\":\"experts\",\"int8_prefill\":false}", "{\"qwen4_w8a8\":\"experts\",\"moe_topk\":6}" }) |settings| {
         try t.expect(residentBytes(&p, .{}, .of(settings), 137, &bytes).isOk());
         try t.expectEqual(137, bytes);
     }

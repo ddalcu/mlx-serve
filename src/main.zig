@@ -41,6 +41,7 @@ const cli_mod = @import("host/cli/cli.zig");
 const keyfile = @import("host/keyfile.zig");
 const lora_stack = @import("sdk/weights/lora.zig");
 const glp_stack = @import("sdk/weights/glp.zig");
+const router_kernel = @import("sdk/blocks/moe/router_kernel.zig");
 
 // codesign names an executable after its embedded Info.plist; without one it makes up a new name for
 // every build, and the Neural Engine keeps compiled programs per signing name: each app update
@@ -312,8 +313,10 @@ fn printUsage(io: std.Io) void {
         \\  --qwen4-w8a8=experts  Also convert routed experts (31.43 GiB total extra).
         \\  --moe-topk <N>      Override Qwen4 MoE active experts per token (1..16;
         \\                        0 = checkpoint default, e.g. 6 for speed or 12/16).
+        \\                        A model's "moe_topk" in model-settings.json outranks it.
         \\  --moe-token-alpha   Enable Watch Your Norms Eq. 4 per-token top-k norm
         \\                        calibration (--no-moe-token-alpha disables).
+        \\                        A model's "moe_token_alpha" in model-settings.json outranks it.
         \\  --ane-split <f>     Force the media offload's ANE share (0..1) instead
         \\                        of calibrating it per model.
         \\  --mtp               Draft with a loaded MTP head, dense or MoE. The default
@@ -1146,17 +1149,16 @@ pub fn main(init: std.process.Init) !void {
             @import("engines/mlx/transformer.zig").cli().lm_head_mxfp8_cli = false;
         } else if (std.mem.eql(u8, args[i], "--moe-topk") and i + 1 < args.len) {
             i += 1;
-            const rk = @import("sdk/blocks/moe/router_kernel.zig");
             const k = std.fmt.parseInt(c_int, args[i], 10) catch -1;
-            if (k < 0 or k > rk.MOE_TOPK_MAX) {
-                log.err("--moe-topk: expected an integer 0..{d}, got '{s}'\n", .{ rk.MOE_TOPK_MAX, args[i] });
+            if (k < 0 or k > router_kernel.MOE_TOPK_MAX) {
+                log.err("--moe-topk: expected an integer 0..{d}, got '{s}'\n", .{ router_kernel.MOE_TOPK_MAX, args[i] });
                 std.process.exit(1);
             }
-            rk.moeTopKCli().topk = k;
+            router_kernel.moeTopKCli().topk = k;
         } else if (std.mem.eql(u8, args[i], "--moe-token-alpha")) {
-            @import("sdk/blocks/moe/router_kernel.zig").moeTopKCli().token_alpha = true;
+            router_kernel.moeTopKCli().token_alpha = true;
         } else if (std.mem.eql(u8, args[i], "--no-moe-token-alpha")) {
-            @import("sdk/blocks/moe/router_kernel.zig").moeTopKCli().token_alpha = false;
+            router_kernel.moeTopKCli().token_alpha = false;
         } else if (std.mem.eql(u8, args[i], "--ane-image")) {
             ane_media.image = true;
         } else if (std.mem.eql(u8, args[i], "--ane-video")) {

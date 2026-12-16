@@ -19,6 +19,7 @@ const warm_requests = @import("warm_requests.zig");
 const kv_disk_cache = @import("cache/ssd/disk_tier.zig");
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const lora_stack = @import("../../sdk/weights/lora.zig");
+const router_kernel = @import("../../sdk/blocks/moe/router_kernel.zig");
 const glp = @import("../../sdk/weights/glp.zig");
 const glp_settings = @import("../../host/registry/glp_settings.zig");
 const tokenize_cache_mod = @import("../../host/tokenizer/cache.zig");
@@ -960,8 +961,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             var compose_buf: [224]u8 = undefined;
             var ids_buf: [64]u8 = undefined;
             const int8: lane_qmm.PrefillMode = if (xfm_ptr.plugin) |b| lane_qmm.prefillMode(@intFromPtr(b.model)) else .off;
-            const rk = @import("../../sdk/blocks/moe/router_kernel.zig");
-            const moe_pol = rk.resolveMoeTopK(params.config.caps().moe_topk_override, params.config.num_experts_per_tok, params.config.num_experts);
+            const moe_pol = router_kernel.resolveMoeTopK(params.config.caps().moe_topk_override, params.config.num_experts_per_tok, params.config.num_experts, .{ .topk = params.config.moe_topk_override, .token_alpha = params.config.moe_token_alpha_override });
             // A launch's adapters or GLP vector change what the stored K/V mean (runtime ones at least): their
             // ids join the layout namespace, so each launch gets its own SSD root beside `base`.
             const int8_ns = kv_disk_cache.int8PrefillNamespace(&ns_buf, params.config.cacheLayoutNamespace(), int8) catch break :attach;

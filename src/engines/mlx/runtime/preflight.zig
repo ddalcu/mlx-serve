@@ -162,7 +162,7 @@ fn residentModelDiskBytesCore(
         if (config.plugin) |b| if (b.table.weights.resident_bytes != null and dist.pluginHasDist(config)) {
             if (pipeline_span) |span| {
                 const raw_shards = try baseShardBytes(allocator, io, model_dir, config);
-                var settings: [256]u8 = undefined;
+                var settings: [384]u8 = undefined;
                 if (try @import("../plugin/config.zig").spannedResidentBytes(
                     io,
                     allocator,
@@ -202,7 +202,7 @@ fn shardResidentBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []con
     const shards = try baseShardBytes(allocator, io, model_dir, config);
     const b = config.plugin orelse return shards;
     const f = b.table.weights.resident_bytes orelse return shards;
-    var settings: [256]u8 = undefined;
+    var settings: [384]u8 = undefined;
     var out = shards;
     const v = f(&b.parsed, .of(model_dir), .of(plugin_driver.loadSettings(&settings, config)), shards, &out);
     if (!v.isOk()) {

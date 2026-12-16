@@ -155,7 +155,8 @@ fn headMxfp8Setting(config: *const ModelConfig) ?bool {
 }
 
 /// `LoadCtx.settings_json`: the load settings stated for this model (a plugin that serves them reads them): the lossy
-/// `lm_head_mxfp8`, the `mtp` head, the lossy `int8_prefill`, `stream_experts`, the model's `ctx_size` and a declined accelerator. `buf` holds 256 bytes.
+/// `lm_head_mxfp8`, the `mtp` head, the lossy `int8_prefill`, `qwen4_w8a8`, `moe_topk`/`moe_token_alpha`,
+/// `stream_experts`, the model's `ctx_size` and a declined accelerator. `buf` holds 384 bytes.
 pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
     w.writeByte('{') catch unreachable;
@@ -163,6 +164,8 @@ pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
     if (config.mtp_override) |on| w.print("{s}\"mtp\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.int8_prefill_override) |on| w.print("{s}\"int8_prefill\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.qwen4_w8a8_override) |mode| w.print("{s}\"qwen4_w8a8\":\"{s}\"", .{ if (w.end > 1) "," else "", @tagName(mode) }) catch unreachable;
+    if (config.moe_topk_override) |k| w.print("{s}\"moe_topk\":{d}", .{ if (w.end > 1) "," else "", k }) catch unreachable;
+    if (config.moe_token_alpha_override) |on| w.print("{s}\"moe_token_alpha\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.accel_declined) w.print("{s}\"accel\":false", .{if (w.end > 1) "," else ""}) catch unreachable;
     if (config.stream_experts_override) |st| {
         if (w.end > 1) w.writeByte(',') catch unreachable;
@@ -1141,7 +1144,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     var why: abi.Verdict = .{};
     // A placeholder only the tokenizer names (RADIO's `<image>`) comes from the engine config, which read it.
     if (b.parsed.caps.images and b.parsed.placeholder_ids.image == 0) b.parsed.placeholder_ids.image = config.image_token_id;
-    var settings_buf: [256]u8 = undefined;
+    var settings_buf: [384]u8 = undefined;
     const ceiling = @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling();
     // A streamed bank's calibration applies only under this server's key; a key that cannot be read is none.
     const fit_key: ?[]u8 = if (b.parsed.caps.streamed_weights) @import("fit_key.zig").hostKey(a, io, fs.root, config, &dir) catch null else null;
@@ -2716,14 +2719,16 @@ test "plugin driver: the load settings carry the model's lm_head_mxfp8 and mtp" 
 }
 
 test "plugin driver: the load settings decline a plugin's accelerators only where the load declined them" {
-    var buf: [256]u8 = undefined;
+    var buf: [384]u8 = undefined;
     var c: ModelConfig = .{};
     try std.testing.expectEqualStrings("{}", loadSettings(&buf, &c));
     c.accel_declined = true;
     try std.testing.expectEqualStrings("{\"accel\":false}", loadSettings(&buf, &c));
     // Every setting at once fits the buffers the load and the preflight hand it.
-    c = .{ .lm_head_mxfp8_override = false, .mtp_override = false, .int8_prefill_override = false, .stream_experts_override = .{ .rows = std.math.maxInt(u32) }, .ctx_override = std.math.maxInt(u32), .accel_declined = true };
-    try std.testing.expect(std.mem.indexOf(u8, loadSettings(&buf, &c), "\"accel\":false") != null);
+    c = .{ .lm_head_mxfp8_override = false, .mtp_override = false, .int8_prefill_override = false, .qwen4_w8a8_override = .experts, .moe_topk_override = std.math.maxInt(u32), .moe_token_alpha_override = true, .stream_experts_override = .{ .rows = std.math.maxInt(u32) }, .ctx_override = std.math.maxInt(u32), .accel_declined = true };
+    const full = loadSettings(&buf, &c);
+    try std.testing.expect(std.mem.indexOf(u8, full, "\"accel\":false") != null);
+    try std.testing.expect(std.mem.indexOf(u8, full, "\"moe_token_alpha\":true") != null);
 }
 
 test "driver: a DeepSeek-V4.1 pack's vision, aligner and image rows move to the tower; its trunk stays" {

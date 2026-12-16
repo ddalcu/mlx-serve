@@ -29,6 +29,7 @@ const requests = @import("../../../host/gpu_thread/requests.zig");
 const LoadedModel = @import("../../../host/registry/registry.zig").LoadedModel;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const http_server = @import("../../../host/http/server.zig");
+const router_kernel = @import("../../../sdk/blocks/moe/router_kernel.zig");
 
 const Transformer = transformer_mod.Transformer;
 const ModelConfig = model_mod.ModelConfig;
@@ -99,6 +100,8 @@ pub fn modelSettingsKey(lm: *const LoadedModel, cfg: *const ModelConfig, xfm: *c
     std.hash.autoHash(&h, plugin_driver.auxSettingsKey(xfm));
     // What the SSD tier namespaces its entries by: int8 prefill writes other K/V, a launch adapter other weights.
     std.hash.autoHash(&h, if (xfm.plugin) |b| lane_qmm.prefillMode(@intFromPtr(b.model)) else lane_qmm.PrefillMode.off);
+    const moe_pol = router_kernel.resolveMoeTopK(cfg.caps().moe_topk_override, cfg.num_experts_per_tok, cfg.num_experts, .{ .topk = cfg.moe_topk_override, .token_alpha = cfg.moe_token_alpha_override });
+    if (moe_pol.overridden) std.hash.autoHash(&h, .{ @as(u8, 1), moe_pol.k, moe_pol.k_norm, moe_pol.token_alpha });
     var ids_buf: [64]u8 = undefined;
     if (lora_stack.launchNamespace(&ids_buf, lm.path)) |ns| {
         h.update("\x01");
@@ -1637,4 +1640,30 @@ test "peer import: SSD retry with identical ids and different plugin prefix_key 
     try testing.expect(retry == .ok);
     try testing.expectEqual(tip_before.seq, h.hc.sessionTip(77).?.seq);
     try testing.expect(h.hc.hasSessionTail(77, tip_before.seq));
+}
+
+test "modelSettingsKey isolates overridden moe_topk and preserves stock keys" {
+    const testing = std.testing;
+    const h = try PeerBundleTest.Harness.init(testing.allocator, testing.io, 4);
+    defer h.deinit();
+    const prev_cli = router_kernel.moeTopKCli().*;
+    defer router_kernel.moeTopKCli().* = prev_cli;
+    router_kernel.moeTopKCli().* = .{};
+
+    var cfg = h.cfg;
+    cfg.legacy.caps.moe_topk_override = true;
+    cfg.num_experts = 256;
+    cfg.num_experts_per_tok = 8;
+    const stock = modelSettingsKey(h.lm, &cfg, &h.xfm);
+
+    cfg.moe_topk_override = 8;
+    try testing.expectEqual(stock, modelSettingsKey(h.lm, &cfg, &h.xfm));
+
+    cfg.moe_topk_override = 6;
+    cfg.moe_token_alpha_override = true;
+    const cal = modelSettingsKey(h.lm, &cfg, &h.xfm);
+    try testing.expect(cal != stock);
+
+    cfg.moe_token_alpha_override = false;
+    try testing.expect(modelSettingsKey(h.lm, &cfg, &h.xfm) != cal);
 }

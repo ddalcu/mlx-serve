@@ -349,6 +349,8 @@ test "keyOf: every launch flag and every per-model setting field moves the key" 
         .mtp_greedy_tail = true,
         .int8_prefill = true,
         .qwen4_w8a8 = .experts,
+        .moe_topk = 6,
+        .moe_token_alpha = true,
         .lm_head_mxfp8 = true,
         .ane = true,
         .stream_experts = .on,

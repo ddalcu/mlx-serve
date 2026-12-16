@@ -2,7 +2,6 @@
 //! Owns RouterMode, ROUTER_MAX_EXPERTS, moeRouterSource, ROUTER_SOURCES, ROUTER_NAMES, router_kernels, and 13 more.
 
 const std = @import("std");
-const env = @import("../../../env.zig");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../util/log.zig");
@@ -251,6 +250,21 @@ pub inline fn moeTopKCli() *MoeTopKCli {
     return moeTopKCli_shared.get();
 }
 
+pub const MoeTopKOverride = struct {
+    topk: ?u32 = null,
+    token_alpha: ?bool = null,
+};
+
+pub fn moeTopKFromSettings(settings_json: []const u8) MoeTopKOverride {
+    if (settings_json.len == 0) return .{};
+    const S = struct { moe_topk: ?u32 = null, moe_token_alpha: ?bool = null };
+    var fba_buf: [4096]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&fba_buf);
+    const parsed = std.json.parseFromSlice(S, fba.allocator(), settings_json, .{ .ignore_unknown_fields = true }) catch return .{};
+    defer parsed.deinit();
+    return .{ .topk = parsed.value.moe_topk, .token_alpha = parsed.value.moe_token_alpha };
+}
+
 pub const MoeTopKPolicy = struct {
     k_train: c_int,
     k: c_int,
@@ -261,18 +275,19 @@ pub const MoeTopKPolicy = struct {
 
 /// Resolve the active MoE top-k width and Watch Your Norms Eq. 4 denominator for a loaded model.
 /// Driven by `supported` (`Caps.moe_topk_override`) so SDK code never compares `model_type` strings.
-/// Preserves `k_train` and canonicalizes `req == k_train` to the stock path (`overridden = false`).
-pub fn resolveMoeTopK(supported: bool, num_experts_per_tok: u32, num_experts: u32) MoeTopKPolicy {
+/// Per-model `override` (`model-settings.json`) outranks the process CLI flags; preserves `k_train`
+/// and canonicalizes `req == k_train` (or explicit `0`) to the stock path (`overridden = false`).
+pub fn resolveMoeTopK(supported: bool, num_experts_per_tok: u32, num_experts: u32, override: MoeTopKOverride) MoeTopKPolicy {
     const k_train: c_int = @intCast(num_experts_per_tok);
     const cli = moeTopKCli();
-    const req = cli.topk orelse env.int(.MLX_SERVE_MOE_TOPK, c_int, 0);
+    const req: c_int = if (override.topk) |k| std.math.cast(c_int, k) orelse -1 else cli.topk orelse 0;
     if (req == 0 or num_experts == 0 or num_experts_per_tok == 0) {
         return .{ .k_train = k_train, .k = k_train, .k_norm = k_train, .overridden = false, .token_alpha = false };
     }
     if (!supported) {
         if (!cli.ignored_arch_logged) {
             cli.ignored_arch_logged = true;
-            log.warn("[moe] ignoring --moe-topk={d} (model plugin does not support moe_topk_override)\n", .{req});
+            log.warn("[moe] ignoring moe_topk={d} (model plugin does not support moe_topk_override)\n", .{req});
         }
         return .{ .k_train = k_train, .k = k_train, .k_norm = k_train, .overridden = false, .token_alpha = false };
     }
@@ -287,7 +302,7 @@ pub fn resolveMoeTopK(supported: bool, num_experts_per_tok: u32, num_experts: u3
         }
         return .{ .k_train = k_train, .k = k_train, .k_norm = k_train, .overridden = false, .token_alpha = false };
     }
-    const cal = cli.token_alpha orelse env.on(.MLX_SERVE_MOE_TOKEN_ALPHA);
+    const cal = override.token_alpha orelse (cli.token_alpha orelse false);
     return .{
         .k_train = k_train,
         .k = req,
@@ -1080,6 +1095,7 @@ test "moeRouterThreadGroup keeps a full simdgroup and caps at 256" {
 }
 
 test "moeRouterTopKCalibrated matches chain and float64 Eq. 4 across reduction and expansion" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or mlx.cudaAvailable()) return error.SkipZigTest;
     const allocator = testing.allocator;
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
@@ -1234,38 +1250,51 @@ test "moeRouterTopKCalibrated matches chain and float64 Eq. 4 across reduction a
     }
 }
 
-test "resolveMoeTopK enforces range, capability scope, and k_train preservation" {
+test "resolveMoeTopK enforces range, capability scope, per-model precedence, and k_train preservation" {
     const cli = moeTopKCli();
     const prev = cli.*;
     defer cli.* = prev;
 
     cli.* = .{};
-    const stock = resolveMoeTopK(true, 8, 256);
+    const stock = resolveMoeTopK(true, 8, 256, .{});
     try testing.expect(!stock.overridden);
     try testing.expectEqual(@as(c_int, 8), stock.k);
     try testing.expectEqual(@as(c_int, 8), stock.k_norm);
 
     cli.* = .{ .topk = 6, .token_alpha = true };
-    const red = resolveMoeTopK(true, 8, 256);
+    const red = resolveMoeTopK(true, 8, 256, .{});
     try testing.expect(red.overridden);
     try testing.expectEqual(@as(c_int, 8), red.k_train);
     try testing.expectEqual(@as(c_int, 6), red.k);
     try testing.expectEqual(@as(c_int, 8), red.k_norm);
 
+    // Per-model override outranks CLI flags in both directions (setting k=12 beside stock CLI, or resetting to stock).
+    const ov = resolveMoeTopK(true, 8, 256, .{ .topk = 12, .token_alpha = false });
+    try testing.expect(ov.overridden);
+    try testing.expectEqual(@as(c_int, 12), ov.k);
+    try testing.expectEqual(@as(c_int, 12), ov.k_norm);
+    try testing.expect(!resolveMoeTopK(true, 8, 256, .{ .topk = 0 }).overridden);
+    try testing.expect(!resolveMoeTopK(true, 8, 256, .{ .topk = 8 }).overridden);
+
     const exp = blk: {
         cli.* = .{ .topk = 16, .token_alpha = false };
-        break :blk resolveMoeTopK(true, 8, 256);
+        break :blk resolveMoeTopK(true, 8, 256, .{});
     };
     try testing.expect(exp.overridden);
     try testing.expectEqual(@as(c_int, 16), exp.k);
     try testing.expectEqual(@as(c_int, 16), exp.k_norm);
 
     cli.* = .{ .topk = 8, .token_alpha = true };
-    try testing.expect(!resolveMoeTopK(true, 8, 256).overridden);
+    try testing.expect(!resolveMoeTopK(true, 8, 256, .{}).overridden);
 
     cli.* = .{ .topk = 6, .token_alpha = true };
-    try testing.expect(!resolveMoeTopK(false, 8, 128).overridden);
+    try testing.expect(!resolveMoeTopK(false, 8, 128, .{}).overridden);
 
     cli.* = .{ .topk = 24, .token_alpha = true };
-    try testing.expect(!resolveMoeTopK(true, 8, 256).overridden);
+    try testing.expect(!resolveMoeTopK(true, 8, 256, .{}).overridden);
+
+    const parsed = moeTopKFromSettings("{\"moe_topk\":6,\"moe_token_alpha\":true}");
+    try testing.expectEqual(@as(?u32, 6), parsed.topk);
+    try testing.expectEqual(@as(?bool, true), parsed.token_alpha);
+    try testing.expectEqual(@as(?u32, null), moeTopKFromSettings("{bad").topk);
 }
