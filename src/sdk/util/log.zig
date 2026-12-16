@@ -271,6 +271,28 @@ pub fn atLevel(level: Level, comptime fmt: []const u8, args: anytype) void {
     if (enabled(level)) emit(fmt, args);
 }
 
+/// Copy up to `dst.len` bytes of `src` for a single-line log preview without splitting a trailing
+/// UTF-8 sequence. Maps `\r`/`\n`/`\t` to `' '` and any other control byte (`< 0x20` or `0x7f`)
+/// to `'?'` so NUL bytes and ANSI escapes never corrupt log files or terminals.
+pub fn sanitizePreview(dst: []u8, src: []const u8) []const u8 {
+    var n = @min(dst.len, src.len);
+    if (n < src.len and n > 0 and (src[n] & 0xC0) == 0x80) {
+        var back = n;
+        while (back > 0 and (src[back - 1] & 0xC0) == 0x80) back -= 1;
+        if (back > 0 and (src[back - 1] & 0xC0) == 0xC0) {
+            n = back - 1;
+        }
+    }
+    for (src[0..n], 0..) |b, i| {
+        dst[i] = switch (b) {
+            '\r', '\n', '\t' => ' ',
+            0x00...0x08, 0x0b...0x0c, 0x0e...0x1f, 0x7f => '?',
+            else => b,
+        };
+    }
+    return dst[0..n];
+}
+
 // ── Tests ──
 
 const testing = std.testing;
@@ -441,4 +463,20 @@ test "enabled/atLevel: the level check a caller can ask BEFORE building its argu
     sinks().current_level = .info;
     atLevel(.debug, "suppressed {d}\n", .{1});
     atLevel(.info, "written {d}\n", .{2});
+}
+
+test "sanitizePreview strips NUL, ANSI escapes, control bytes, and respects UTF-8 boundaries" {
+    var buf: [80]u8 = undefined;
+
+    try testing.expectEqualStrings("", sanitizePreview(&buf, ""));
+    try testing.expectEqualStrings("a?b?c d e f?", sanitizePreview(&buf, "a\x00b\x1bc\rd\ne\tf\x7f"));
+    try testing.expectEqualStrings("?[31mred?[0m", sanitizePreview(&buf, "\x1b[31mred\x1b[0m"));
+
+    // Multi-byte UTF-8 sequence straddling the buffer cap is dropped intact instead of split.
+    var small: [2]u8 = undefined;
+    try testing.expectEqualStrings("a", sanitizePreview(&small, "a\xc3\xa9"));
+    var exact: [3]u8 = undefined;
+    try testing.expectEqualStrings("a\xc3\xa9", sanitizePreview(&exact, "a\xc3\xa9"));
+    var emoji_cut: [3]u8 = undefined;
+    try testing.expectEqualStrings("a", sanitizePreview(&emoji_cut, "a\xf0\x9f\x98\x80"));
 }
