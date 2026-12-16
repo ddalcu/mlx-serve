@@ -800,6 +800,13 @@ const ArcKey = struct {
     module: bool,
 };
 
+const ArcServed = struct {
+    workload: u64,
+    has_tools: bool,
+    len: usize,
+    hash: u64,
+};
+
 const ArcGhost = struct {
     key: ArcKey,
     prefix_key: u64 = 0,
@@ -812,6 +819,9 @@ const ArcGhost = struct {
 pub const HotPrefixCache = struct {
     entries: std.ArrayList(Entry),
     arc_ghosts: std.ArrayList(ArcGhost) = .empty,
+    /// Prefixes a token lookup restored whose request has not committed yet. Its commit was served from the cache,
+    /// so a ghost it meets is no miss even when another commit's eviction took the entry in between.
+    arc_served: std.ArrayList(ArcServed) = .empty,
     arc_recent_target: u64 = 0,
     /// Until the first ghost returns after a reset (null from then on): the largest frequent list seen at a capacity
     /// eviction. The recent list keeps its entries while it holds less, so a round of new prefixes takes the room an
@@ -958,6 +968,7 @@ pub const HotPrefixCache = struct {
         }
         self.entries.deinit(self.allocator);
         self.arc_ghosts.deinit(self.allocator);
+        self.arc_served.deinit(self.allocator);
         self.session_tips.deinit(self.allocator);
         if (self.session_index) |*index| index.deinit();
         self.dropPendingSnapshots();
@@ -2652,7 +2663,10 @@ pub const HotPrefixCache = struct {
         // token id, so the match can never reach into it — discarding it is correct.
         try target_cache.truncate(final_len, s);
         // A hit on a shared system prompt does not identify a returning conversation.
-        if (arcReuse(effective_matched, e.tokens.len)) e.arc_list = .frequent;
+        if (arcReuse(effective_matched, e.tokens.len)) {
+            e.arc_list = .frequent;
+            self.arcNoteServed(e, effective_matched);
+        }
 
         const full_reuse = full_match and effective_matched > 1;
         const matched = if (full_reuse) effective_matched - 1 else effective_matched;
@@ -3641,6 +3655,11 @@ pub const HotPrefixCache = struct {
             const shared = std.mem.indexOfDiff(u32, e.tokens, eff_tokens) orelse @min(e.tokens.len, eff_tokens.len);
             if (arcReuse(shared, e.tokens.len)) reused_resident = true;
             resident_shared = @max(resident_shared, shared);
+        }
+        if (eff_media.len == 0) {
+            const served = self.arcTakeServed(cache_key, has_tools, eff_tokens);
+            if (served > 0) reused_resident = true;
+            resident_shared = @max(resident_shared, served);
         }
         const arc_incoming: ?ArcList = if (self.arc_ghosts.items.len > 0)
             self.arcReadmit(
@@ -4842,6 +4861,35 @@ pub const HotPrefixCache = struct {
         return ghost.list;
     }
 
+    fn arcNoteServed(self: *HotPrefixCache, e: *const Entry, len: usize) void {
+        if (self.ssd_first or self.max_entries == 0 or !arcEnabled() or e.module != null or e.media.len != 0) return;
+        while (self.arc_served.items.len >= self.max_entries) _ = self.arc_served.orderedRemove(0);
+        self.arc_served.append(self.allocator, .{
+            .workload = e.cache_key,
+            .has_tools = e.has_tools,
+            .len = len,
+            .hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(e.tokens[0..len])),
+        }) catch {};
+    }
+
+    /// The longest served prefix `tokens` continues past; every such record is consumed.
+    fn arcTakeServed(self: *HotPrefixCache, workload: u64, has_tools: bool, tokens: []const u32) usize {
+        var longest: usize = 0;
+        var i: usize = 0;
+        while (i < self.arc_served.items.len) {
+            const r = self.arc_served.items[i];
+            if (r.workload == workload and r.has_tools == has_tools and r.len < tokens.len and
+                std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(tokens[0..r.len])) == r.hash)
+            {
+                longest = @max(longest, r.len);
+                _ = self.arc_served.orderedRemove(i);
+                continue;
+            }
+            i += 1;
+        }
+        return longest;
+    }
+
     fn evictCapacityAt(self: *HotPrefixCache, idx: usize, reason: []const u8, cancellation: ?kv_disk_cache.DiskTier.ModuleCancellation) void {
         if (!self.ssd_first and self.max_entries > 0 and arcEnabled()) {
             if (self.arc_cold_floor) |floor| self.arc_cold_floor = @max(floor, self.arcListCost(.frequent));
@@ -5288,6 +5336,7 @@ pub const HotPrefixCache = struct {
         self.arc_recent_target = self.arcStartTarget();
         self.arc_cold_floor = 0;
         self.arc_ghosts.clearRetainingCapacity();
+        self.arc_served.clearRetainingCapacity();
         self.dropPendingSnapshots();
         if (self.entries.items.len == 0) return;
         log.info("  [hot-cache] invalidating all {d} entries: {s}\n", .{ self.entries.items.len, reason });
@@ -14147,6 +14196,100 @@ test "prefix_cache ARC: a ghost whose conversation is resident in a newer turn d
     try testing.expectEqual([5]bool{ true, true, true, true, true }, r.found);
     // Without the cold floor the half-capacity target alone lets the round evict its oldest member.
     try testing.expectEqual([5]bool{ false, true, true, true, true }, (try testArcBurstTurns(false)).found);
+}
+
+/// The same burst in the orders a loaded server logged it, one token per logged MB, the budget scaled to what a
+/// 6909-token test entry bills (a test entry bills its buffer, which grows in steps): a round looks up the eight conversations in one order and
+/// commits them in another, so a commit's budget eviction can take the entry another conversation was served from
+/// before that conversation commits. From the second turn on, a turn shares less with the last entry than that
+/// entry's ghost anchor, as a re-rendered 512-token answer does. The recent target before the round of five, and
+/// which of the five stay findable for their next turn.
+fn testArcBurstServed() !ArcBurstTurns {
+    const s = mlx.gpuStream();
+    const a = testing.allocator;
+    const budget = blk: {
+        var probe = HotPrefixCache.initWithMem(a, 1, 0);
+        defer probe.deinit();
+        var ids: [6909]u32 = undefined;
+        for (&ids, 0..) |*t, i| t.* = @intCast(i + 1);
+        try testArcTurnCommit(&probe, s, &ids);
+        break :blk (try testEntryFor(&probe, &ids)).kv_bytes * 49152 / ids.len;
+    };
+    var cache = HotPrefixCache.initWithMem(a, 32, budget);
+    defer cache.deinit();
+
+    for ([_]u32{ 227, 254 }, 0..) |len, k| {
+        const ids = try a.alloc(u32, len);
+        defer a.free(ids);
+        for (ids, 0..) |*t, i| t.* = @intCast(9_000_000 + k * 10_000 + i);
+        try testArcTurnCommit(&cache, s, ids);
+    }
+
+    const lookups = [4][8]u8{
+        .{ 0, 1, 2, 3, 4, 5, 6, 7 },
+        .{ 5, 2, 1, 7, 4, 6, 3, 0 },
+        .{ 7, 3, 4, 5, 6, 1, 2, 0 },
+        .{ 5, 2, 4, 6, 3, 0, 1, 7 },
+    };
+    const commits = [4][8]u8{
+        .{ 0, 1, 2, 3, 4, 5, 6, 7 },
+        .{ 1, 5, 7, 2, 4, 6, 3, 0 },
+        .{ 5, 4, 6, 3, 7, 1, 2, 0 },
+        .{ 6, 4, 2, 5, 3, 0, 1, 7 },
+    };
+    const sizes = [4]usize{ 4357, 4533, 4715, 4775 };
+    var entries: [8]std.ArrayList(u32) = @splat(.empty);
+    defer for (&entries) |*e| e.deinit(a);
+    var prompts: [8]std.ArrayList(u32) = @splat(.empty);
+    defer for (&prompts) |*p| p.deinit(a);
+    for (0..4) |turn| {
+        const gen: usize = if (turn == 0) 1 else 80;
+        for (lookups[turn]) |c| {
+            const entry = &entries[c];
+            const prompt = &prompts[c];
+            const fresh: u32 = @intCast(1_000_000 * (@as(usize, c) + 1) + 100_000 * turn);
+            const keep = switch (turn) {
+                0 => 0,
+                1 => entry.items.len - 2,
+                else => entry.items.len - 81,
+            };
+            prompt.clearRetainingCapacity();
+            try prompt.appendSlice(a, entry.items[0..keep]);
+            while (prompt.items.len < sizes[turn] - gen) try prompt.append(a, fresh + @as(u32, @intCast(prompt.items.len)));
+            if (turn == 0) continue;
+            var dst = try KVCache.init(a, 1);
+            defer dst.deinit();
+            var off: usize = 0;
+            const hit = try cache.lookupAndRestore(&dst, &off, null, s, prompt.items, false, &.{}, null, null);
+            try testing.expectEqual(keep, hit.matched);
+        }
+        for (commits[turn]) |c| {
+            const entry = &entries[c];
+            entry.clearRetainingCapacity();
+            try entry.appendSlice(a, prompts[c].items);
+            for (0..gen) |j| try entry.append(a, @intCast(1_000_000 * (@as(usize, c) + 1) + 100_000 * turn + 90_000 + j));
+            try testArcTurnCommit(&cache, s, entry.items);
+            try testing.expect(cache.residentBytes() <= cache.max_kv_bytes);
+        }
+    }
+    const target = cache.arc_recent_target;
+
+    var round: [5][6909]u32 = undefined;
+    for (&round, 0..) |*ids, k| {
+        for (ids, 0..) |*t, i| t.* = @intCast(20_000_000 + k * 100_000 + i);
+        try testArcTurnCommit(&cache, s, ids);
+        try testing.expect(cache.residentBytes() <= cache.max_kv_bytes);
+    }
+    var found: [5]bool = undefined;
+    for (&found, &round) |*f, *ids| f.* = cache.peekMatchedTokens(ids[0 .. ids.len - 2], false, kv_quant.KVQuantConfig.dense, false) > ids.len / 2;
+    return .{ .start = cache.arcStartTarget(), .target = target, .found = found };
+}
+
+test "prefix_cache ARC: a ghost met by a commit its lookup served is no miss, though the budget evicted the entry" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const r = try testArcBurstServed();
+    try testing.expectEqual(r.start, r.target);
+    try testing.expectEqual([5]bool{ true, true, true, true, true }, r.found);
 }
 
 /// The same burst through module snapshots, in MB: eight conversations whose prompt each turn extends, over four
