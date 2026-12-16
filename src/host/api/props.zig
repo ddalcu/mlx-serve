@@ -115,7 +115,16 @@ pub fn cacheTransferPropsJson(allocator: std.mem.Allocator, enabled: bool, rdma:
     return std.fmt.allocPrint(allocator, ",\"cache_transfer\":{{\"enabled\":{},\"http\":{},\"rdma\":{}}}", .{ enabled, enabled, enabled and rdma });
 }
 
-/// Effective per-model serving settings, resolved the way a request that sends no overrides sees them.
+/// Launch-level sampling defaults (`--temp`, `--top-p`, `--top-k`, `--max-tokens`); null = flag unset.
+pub const SamplingDefaults = struct {
+    temperature: ?f32 = null,
+    thinking_temperature: ?f32 = null,
+    top_p: ?f32 = null,
+    top_k: ?u32 = null,
+    max_tokens: u32 = 0,
+};
+
+/// Effective serving settings, resolved the way a request that sends no overrides sees them.
 const PropsSettings = struct {
     engine: []const u8,
     kv_quant: []const u8,
@@ -139,6 +148,11 @@ const PropsSettings = struct {
     prefix_cache_ram_enabled: bool = true,
     /// `--prefill-decode-share`: decode's target wall-time fraction during another slot's prefill.
     prefill_decode_share: f32 = 0,
+    /// `--ctx-size` (0 = unlimited / auto).
+    ctx_size: u32 = 0,
+    /// `--timeout` in seconds (0 = no timeout).
+    request_timeout_sec: u32 = 300,
+    sampling_defaults: SamplingDefaults = .{},
 };
 
 const PropsEngine = @import("../engines/served.zig").Kind;
@@ -173,32 +187,73 @@ fn engineIs(lm: *const LoadedModel, kind: PropsEngine) bool {
     return e.kind == kind;
 }
 
+/// Server-wide launch settings before any model is loaded (shared base for both `/props` arms).
+pub fn noModelPropsSettings() PropsSettings {
+    const launch = http_server.launch();
+    const cfg = http_server.serverState().server_config;
+    const es = mlx_engine.settings();
+    const kv_q: []const u8 = if (launch.configured_kv_quant) |kv|
+        (if (kv.isQuant()) (if (kv.bits == 4) "4" else "8") else "off")
+    else
+        "off";
+    return .{
+        .engine = "none",
+        .kv_quant = kv_q,
+        .kv_attn_mode = cfg.kv_attn_mode,
+        .decode_attn_quant = false,
+        .prefill_chunk = es.prefill_chunk,
+        .mtp_loaded = false,
+        .mtp_default_on = false,
+        .mtp_acceptance = .exact,
+        .mtp_greedy_tail = false,
+        .mtp_depth = 0,
+        .mtp_adaptive = false,
+        .max_mtp_ctx = es.max_mtp_ctx,
+        .drafter = "none",
+        .pld = .{ .enable = cfg.default_enable_pld, .draft_len = cfg.default_pld_draft_len, .key_len = cfg.default_pld_key_len },
+        .max_concurrent = http_server.max_concurrent,
+        .prefix_cache_mem_bytes = resolvedPrefixCacheMem(),
+        .prefix_cache_disk_bytes = launch.prefix_cache_disk_bytes,
+        .prefix_cache_ram_enabled = launch.prefix_cache_capacity > 0 and launch.prefix_cache_ram_enabled,
+        .prefill_decode_share = es.prefill_decode_share,
+        .ctx_size = cfg.max_context_size,
+        .request_timeout_sec = cfg.request_timeout_sec,
+        .sampling_defaults = .{
+            .temperature = cfg.default_temperature,
+            .thinking_temperature = cfg.default_thinking_temperature,
+            .top_p = cfg.default_top_p,
+            .top_k = cfg.default_top_k,
+            .max_tokens = cfg.default_max_tokens,
+        },
+    };
+}
+
 pub fn mlxPropsSettings(lm: *LoadedModel) PropsSettings {
     const config = lm.config.?;
     const kv = configuredKvQuantFor(config);
     const mp = mlx_engine.modelProps(lm);
-    const es = mlx_engine.settings();
-    return .{
-        .engine = "mlx",
-        .kv_quant = if (engineIs(lm, .llama)) @tagName(http_server.llama_settings.kv_quant) else if (kv.isQuant()) (if (kv.bits == 4) "4" else "8") else "off",
-        .kv_attn_mode = http_server.serverState().server_config.kv_attn_mode,
-        .decode_attn_quant = mp.decode_attn_quant,
-        .prefill_chunk = es.prefill_chunk,
-        .mtp_loaded = mp.mtp_loaded,
-        .mtp_default_on = defaultEnableMtp(lm.mtp != null, dsv4DraftStages(lm)),
-        .mtp_acceptance = mp.mtp_acceptance,
-        .mtp_greedy_tail = mp.mtp_greedy_tail,
-        .mtp_depth = lm.mtp_depth,
-        .mtp_adaptive = true,
-        .max_mtp_ctx = es.max_mtp_ctx,
-        .drafter = if (lm.dflash != null) "dflash" else if (lm.drafter != null) "assistant" else "none",
-        .pld = .{ .enable = http_server.serverState().server_config.default_enable_pld, .draft_len = http_server.serverState().server_config.default_pld_draft_len, .key_len = http_server.serverState().server_config.default_pld_key_len },
-        .max_concurrent = http_server.max_concurrent,
-        .prefix_cache_mem_bytes = resolvedPrefixCacheMem(),
-        .prefix_cache_disk_bytes = http_server.launch().prefix_cache_disk_bytes,
-        .prefix_cache_ram_enabled = http_server.launch().prefix_cache_capacity > 0 and http_server.launch().prefix_cache_ram_enabled,
-        .prefill_decode_share = es.prefill_decode_share,
-    };
+    var out = noModelPropsSettings();
+    out.engine = "mlx";
+    out.kv_quant = if (engineIs(lm, .llama)) @tagName(http_server.llama_settings.kv_quant) else if (kv.isQuant()) (if (kv.bits == 4) "4" else "8") else "off";
+    out.decode_attn_quant = mp.decode_attn_quant;
+    out.mtp_loaded = mp.mtp_loaded;
+    out.mtp_default_on = defaultEnableMtp(lm.mtp != null, dsv4DraftStages(lm));
+    out.mtp_acceptance = mp.mtp_acceptance;
+    out.mtp_greedy_tail = mp.mtp_greedy_tail;
+    out.mtp_depth = lm.mtp_depth;
+    out.mtp_adaptive = true;
+    out.drafter = if (lm.dflash != null) "dflash" else if (lm.drafter != null) "assistant" else "none";
+    return out;
+}
+
+fn fmtOptF32(buf: []u8, v: ?f32) ![]const u8 {
+    const val = v orelse return "null";
+    return std.fmt.bufPrint(buf, "{d:.4}", .{val});
+}
+
+fn fmtOptU32(buf: []u8, v: ?u32) ![]const u8 {
+    const val = v orelse return "null";
+    return std.fmt.bufPrint(buf, "{d}", .{val});
 }
 
 /// The /props "settings" object: leading-comma fragment spliced before the props root close.
@@ -214,15 +269,29 @@ pub fn settingsPropsJson(allocator: std.mem.Allocator, st: PropsSettings) ![]u8 
         try std.fmt.bufPrint(&mtp_buf, "{{\"loaded\":{},\"default_on\":{},\"acceptance\":\"{s}\",\"acceptance_param\":{s},\"greedy_tail\":{},\"depth\":{d},\"adaptive\":{},\"max_ctx\":{d}}}", .{
             st.mtp_loaded, st.mtp_default_on, mtp_acceptance_mod.name(st.mtp_acceptance), param, st.mtp_greedy_tail, st.mtp_depth, st.mtp_adaptive, st.max_mtp_ctx,
         });
-    return std.fmt.allocPrint(allocator, ",\"settings\":{{\"version\":\"{s}\",\"engine\":\"{s}\",\"kv_quant\":\"{s}\",\"kv_attn_mode\":\"{s}\",\"decode_attn_quant\":{},\"prefill_chunk\":{d},\"mtp\":{s},\"drafter\":\"{s}\",\"pld\":{{\"default_on\":{},\"draft_len\":{d},\"key_len\":{d}}},\"max_concurrent\":{d},\"prefill_decode_share\":{d:.2},\"prefix_cache\":{{\"ram_enabled\":{},\"mem_bytes\":{d},\"disk_bytes\":{d}}}}}", .{
+    var t_buf: [32]u8 = undefined;
+    var tt_buf: [32]u8 = undefined;
+    var tp_buf: [32]u8 = undefined;
+    var tk_buf: [32]u8 = undefined;
+    var samp_buf: [256]u8 = undefined;
+    const samp_json = try std.fmt.bufPrint(&samp_buf, "{{\"temperature\":{s},\"thinking_temperature\":{s},\"top_p\":{s},\"top_k\":{s},\"max_tokens\":{d}}}", .{
+        try fmtOptF32(&t_buf, st.sampling_defaults.temperature),
+        try fmtOptF32(&tt_buf, st.sampling_defaults.thinking_temperature),
+        try fmtOptF32(&tp_buf, st.sampling_defaults.top_p),
+        try fmtOptU32(&tk_buf, st.sampling_defaults.top_k),
+        st.sampling_defaults.max_tokens,
+    });
+    return std.fmt.allocPrint(allocator, ",\"settings\":{{\"version\":\"{s}\",\"engine\":\"{s}\",\"kv_quant\":\"{s}\",\"kv_attn_mode\":\"{s}\",\"decode_attn_quant\":{},\"prefill_chunk\":{d},\"mtp\":{s},\"drafter\":\"{s}\",\"pld\":{{\"default_on\":{},\"draft_len\":{d},\"key_len\":{d}}},\"max_concurrent\":{d},\"prefill_decode_share\":{d:.2},\"ctx_size\":{d},\"request_timeout_sec\":{d},\"sampling_defaults\":{s},\"prefix_cache\":{{\"ram_enabled\":{},\"mem_bytes\":{d},\"disk_bytes\":{d}}}}}", .{
         build_options.version,     st.engine,
         st.kv_quant,               @tagName(st.kv_attn_mode),
         st.decode_attn_quant,      st.prefill_chunk,
         mtp_json,                  st.drafter,
         st.pld.enable,             st.pld.draft_len,
         st.pld.key_len,            st.max_concurrent,
-        st.prefill_decode_share,   st.prefix_cache_ram_enabled,
-        st.prefix_cache_mem_bytes, st.prefix_cache_disk_bytes,
+        st.prefill_decode_share,   st.ctx_size,
+        st.request_timeout_sec,    samp_json,
+        st.prefix_cache_ram_enabled, st.prefix_cache_mem_bytes,
+        st.prefix_cache_disk_bytes,
     });
 }
 
@@ -370,16 +439,36 @@ fn residentWeightsBytes(io: std.Io) u64 {
     return reg.current_resident_bytes;
 }
 
-/// Memory-only `/props` for a boot with no default chat model (headless
-/// media-gen serving). Same `memory` object shape as `renderPropsBody` —
-/// `MemoryInfo.parse` client-side reads only that key — with the model
-/// fields omitted (there is no model config to describe).
+/// Pure body-builder for no-model `GET /props` so unit tests can pin its schema
+/// alongside `renderPropsBody`. Emits the same `settings` object before any load.
+fn renderPropsNoModelBody(
+    allocator: std.mem.Allocator,
+    active_mem: usize,
+    peak_mem: usize,
+    available_mem: u64,
+    weights_mem: u64,
+    settings_json: []const u8,
+    cluster_json: []const u8,
+    cache_transfer_json: []const u8,
+    plugins_json: []const u8,
+    reg_gen: u64,
+) ![]u8 {
+    return std.fmt.allocPrint(allocator,
+        \\{{"total_slots":1,"memory":{{"active_bytes":{d},"peak_bytes":{d},"available_bytes":{d},"max_safe_context":0,"weights_bytes":{d}}},"batching":{{"supported":false,"reason":"no_model","max_group":{d}}}{s}{s}{s},"server_version":"{s}","plugins":{s},"registry_generation":{d}}}
+    , .{ active_mem, peak_mem, available_mem, weights_mem, scheduler_mod.MAX_BATCH_GROUP, settings_json, cluster_json, cache_transfer_json, build_options.version, plugins_json, reg_gen });
+}
+
+/// `/props` for a boot with no default chat model (headless serving).
+/// Same `memory` and `settings` shapes as `renderPropsBody`, with the
+/// model-specific blocks omitted (there is no model config to describe).
 pub fn handlePropsNoModel(allocator: std.mem.Allocator, stream: *Conn) !void {
     var active_mem: usize = 0;
     var peak_mem: usize = 0;
     _ = mlx.mlx_get_active_memory(&active_mem);
     _ = mlx.mlx_get_peak_memory(&peak_mem);
     const available_mem = metrics.getAvailableMemBytes();
+    const settings_json = try settingsPropsJson(allocator, noModelPropsSettings());
+    defer allocator.free(settings_json);
     const cluster_json = mlx_engine.api().cluster_json(allocator) orelse return error.OutOfMemory;
     defer allocator.free(cluster_json);
     const plugins_json = try plugin_loader.processStatusJson(allocator, auth.peerIsLoopback(stream));
@@ -387,9 +476,18 @@ pub fn handlePropsNoModel(allocator: std.mem.Allocator, stream: *Conn) !void {
     const ct_enabled = http_server.g_cache_transfer.enabled();
     const cache_transfer_json = try cacheTransferPropsJson(allocator, ct_enabled, ct_enabled and cache_rdma.isAvailable());
     defer allocator.free(cache_transfer_json);
-    const body = try std.fmt.allocPrint(allocator,
-        \\{{"total_slots":1,"memory":{{"active_bytes":{d},"peak_bytes":{d},"available_bytes":{d},"max_safe_context":0,"weights_bytes":{d}}},"batching":{{"supported":false,"reason":"no_model","max_group":{d}}}{s}{s},"server_version":"{s}","plugins":{s},"registry_generation":{d}}}
-    , .{ active_mem, peak_mem, available_mem, residentWeightsBytes(stream.io), scheduler_mod.MAX_BATCH_GROUP, cluster_json, cache_transfer_json, build_options.version, plugins_json, registryGeneration() });
+    const body = try renderPropsNoModelBody(
+        allocator,
+        active_mem,
+        peak_mem,
+        available_mem,
+        residentWeightsBytes(stream.io),
+        settings_json,
+        cluster_json,
+        cache_transfer_json,
+        plugins_json,
+        registryGeneration(),
+    );
     defer allocator.free(body);
     try sendResponse(stream, "200 OK", "application/json", body);
 }
@@ -713,4 +811,53 @@ test "cacheTransferPropsJson advertises cache_transfer capability" {
             try testing.expectEqual(enabled and rdma, ct.get("rdma").?.bool);
         }
     }
+}
+
+test "settingsPropsJson emits launch ctx_size, request_timeout_sec, and sampling_defaults" {
+    const frag = try settingsPropsJson(testing.allocator, .{
+        .engine = "none",
+        .kv_quant = "8",
+        .kv_attn_mode = .auto,
+        .decode_attn_quant = false,
+        .prefill_chunk = 8192,
+        .mtp_loaded = false,
+        .mtp_default_on = false,
+        .mtp_acceptance = .exact,
+        .mtp_depth = 0,
+        .mtp_adaptive = false,
+        .max_mtp_ctx = 0,
+        .drafter = "none",
+        .pld = PldDefaults.off,
+        .max_concurrent = 4,
+        .prefix_cache_mem_bytes = 1024,
+        .prefix_cache_disk_bytes = 0,
+        .ctx_size = 32768,
+        .request_timeout_sec = 600,
+        .sampling_defaults = .{
+            .temperature = 0.7,
+            .thinking_temperature = null,
+            .top_p = 0.9,
+            .top_k = 40,
+            .max_tokens = 2048,
+        },
+    });
+    defer testing.allocator.free(frag);
+
+    const body = try renderPropsNoModelBody(testing.allocator, 10, 20, 30, 40, frag, "", ",\"cache_transfer\":{\"enabled\":false,\"http\":false,\"rdma\":false}", "[]", 7);
+    defer testing.allocator.free(body);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try testing.expectEqualStrings("no_model", root.get("batching").?.object.get("reason").?.string);
+    const st = (root.get("settings") orelse return error.MissingSettings).object;
+    try testing.expectEqualStrings("none", st.get("engine").?.string);
+    try testing.expectEqual(@as(i64, 32768), st.get("ctx_size").?.integer);
+    try testing.expectEqual(@as(i64, 600), st.get("request_timeout_sec").?.integer);
+    const sd = (st.get("sampling_defaults") orelse return error.MissingSamplingDefaults).object;
+    try testing.expectApproxEqAbs(@as(f64, 0.7), sd.get("temperature").?.float, 1e-4);
+    try testing.expect(sd.get("thinking_temperature").? == .null);
+    try testing.expectApproxEqAbs(@as(f64, 0.9), sd.get("top_p").?.float, 1e-4);
+    try testing.expectEqual(@as(i64, 40), sd.get("top_k").?.integer);
+    try testing.expectEqual(@as(i64, 2048), sd.get("max_tokens").?.integer);
 }
