@@ -1,5 +1,5 @@
 //! Engram rows kept across a conversation's turns in an LRU (`MLX_SERVE_DSV41_ENGRAM_LRU_MB`, read at load: its size in
-//! MiB, 1 to 16384; unset: 256), a decode read's misses read at high parallelism.
+//! MiB, 1 to 262144; unset: auto-sized to the headroom beside the weights, the 256 MiB default its floor), a decode read's misses read at high parallelism.
 //!
 //! A DSpark verify's 6 rows read 24 n-gram ids a table, past the page cache (the direct Engram reads; a pread a
 //! half-row in oMLX's layout, one a record in a repacked table), on a prefetch thread from the forward's start, a row a
@@ -32,7 +32,11 @@ pub inline fn ps() *State {
     return shared_state.get();
 }
 pub const default_mb: u32 = 256;
-pub const max_mb: u32 = 16384;
+pub const max_mb: u32 = 262144;
+const system = @import("../../../sdk/util/system.zig");
+
+/// Room kept past weights + table for KV, transients and the buffer pool (the fit check's one reserve).
+pub const headroom: u64 = 16 << 30;
 /// The decode reads' pool (the caller reads beside it).
 pub const pool_threads = 64;
 /// The most ids one early read takes (engram.zig's `MAX_COLS`), and the tables it may serve.
@@ -57,6 +61,26 @@ pub fn parseMb(value: ?[]const u8) Error!u32 {
 /// refuses it by name).
 pub fn billBytes(setting: ?[]const u8) u64 {
     return @as(u64, parseMb(setting) catch default_mb) << 20;
+}
+
+/// The LRU size a load with no setting takes: the tables held resident where they fit comfortably —
+/// total memory less the weights and the one headroom reserve (`engram_gpu.HEADROOM`, the room past
+/// weights + table for KV, transients and the buffer pool) — else the default, streaming rows past
+/// the page cache as before. Sized from inputs that do not move (total, resident, table bytes), so
+/// the bill (`residentDiskBytes`) and the load (`configureLoad`) agree.
+pub fn autoMb(resident_no_lru: u64, table_bytes: u64, total_mem: u64) u32 {
+    if (table_bytes == 0) return default_mb;
+    const avail = total_mem -| resident_no_lru -| headroom;
+    const cap_mb: u64 = @min(@as(u64, max_mb), (table_bytes >> 20) + 1);
+    return @intCast(@min(@max(avail >> 20, @as(u64, default_mb)), cap_mb));
+}
+
+/// The LRU bill with the setting where named, else the auto size (`autoMb`).
+pub fn billBytesAuto(setting: ?[]const u8, resident_no_lru: u64, table_bytes: u64, total_mem: u64) u64 {
+    if (setting) |s| {
+        if (s.len != 0) return billBytes(setting);
+    }
+    return @as(u64, autoMb(resident_no_lru, table_bytes, total_mem)) << 20;
 }
 
 /// A pthread mutex: the LRU's users are the prefetch threads, GCD workers and the model's thread, with no `Io` among them.
@@ -444,12 +468,12 @@ fn resetForTest() void {
     if (ps().lru.ready) _ = ps().lru.drop();
 }
 
-test "engram decode setting: the LRU's MiB (unset 256; 1 to 16384), anything else refused by name" {
+test "engram decode setting: the LRU's MiB (unset 256; 1 to 262144), anything else refused by name" {
     try testing.expectEqual(@as(u32, 256), try parseMb(null));
     try testing.expectEqual(@as(u32, 256), try parseMb(""));
     try testing.expectEqual(@as(u32, 1), try parseMb("1"));
-    try testing.expectEqual(@as(u32, 16384), try parseMb("16384"));
-    for ([_][]const u8{ "0", "16385", "-1", "256M", " 256", "1.5" }) |v| try testing.expectError(error.EngramLruSetting, parseMb(v));
+    try testing.expectEqual(@as(u32, 262144), try parseMb("262144"));
+    for ([_][]const u8{ "0", "262145", "-1", "256M", " 256", "1.5" }) |v| try testing.expectError(error.EngramLruSetting, parseMb(v));
     // Billed at the size its setting names, before a load sets `lru_mb`; a refused value bills the default.
     try testing.expectEqual(@as(u64, 300 << 20), billBytes("300"));
     try testing.expectEqual(@as(u64, default_mb) << 20, billBytes("lots"));

@@ -226,7 +226,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         return null;
     }
     const c = config.of(ctx.parsed);
-    configureLoad(c) catch |e| {
+    configureLoad(ctx, c) catch |e| {
         std.log.err("deepseek_v41: a DeepSeek-V4.1 setting is refused: {t}", .{e});
         out.* = Verdict.named(.unsupported, @errorName(e));
         return null;
@@ -252,9 +252,21 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
 
 /// The settings a load reads, each refused by name at a bad value. A plugin-streamed bank's own (flash attention by
 /// default) apply to it alone.
-fn configureLoad(c: *const config.Config) !void {
+fn configureLoad(ctx: *const abi.LoadCtx, c: *const config.Config) !void {
     const exl3 = c.dsv41_exl3_bank;
-    engram_decode.ps().lru_mb = try engram_decode.parseMb(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB));
+    // The Engram LRU: the setting where named, else auto-sized to the headroom beside the weights
+    // (`engramLruMb`, the same figure the bill used).
+    const setting = env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB);
+    if (setting) |sv| {
+        if (sv.len != 0) {
+            engram_decode.ps().lru_mb = try engram_decode.parseMb(sv);
+        }
+    }
+    if (setting == null or setting.?.len == 0) {
+        const shards = try dsv41.safetensorsBytes(ctx.model_dir.slice());
+        engram_decode.ps().lru_mb = try dsv41.engramLruMb(gpa, ctx.model_dir.slice(), c, mtpSetting(ctx.settings_json.slice()), shards);
+        std.log.info("deepseek_v41: engram lru auto-sized to {d} MiB beside the weights", .{engram_decode.ps().lru_mb});
+    }
     flash_attn.ps().mode = .off;
     flash_attn.ps().explicit = false;
     if (exl3 or env.span(.MLX_SERVE_DSV41_FLASH_ATTN) != null) try flash_attn.configure(env.span(.MLX_SERVE_DSV41_FLASH_ATTN));
@@ -1124,7 +1136,9 @@ test "deepseek_v41 resident bill: the Engram tables it preads bill their LRU, no
     try @import("engram.zig").writeAffineFixture(io, td.dir, "");
     var buf: [512]u8 = undefined;
     const dir = buf[0..try td.dir.realPath(io, &buf)];
-    try std.testing.expectEqual(10_000 - 288 + lru(), try engramResident(dir, "", 10_000));
+    const resident_no_lru: u64 = 10_000 - 288;
+    const expected: u64 = resident_no_lru + (@as(u64, @import("decode/engram_decode.zig").autoMb(resident_no_lru, 288, @import("../../sdk/util/system.zig").getTotalMemBytes())) << 20);
+    try std.testing.expectEqual(expected, try engramResident(dir, "", 10_000));
 }
 
 test "deepseek_v41 resident bill: neither the vision tower nor DSpark stages that will not load" {
@@ -1147,9 +1161,32 @@ test "deepseek_v41 resident bill: neither the vision tower nor DSpark stages tha
         "\"language_model.mtp.0.norm.weight\":\"model-00002.safetensors\"}}" });
     var buf: [512]u8 = undefined;
     const dir = buf[0..try td.dir.realPath(io, &buf)];
-    // The stages load by default; the tower never does.
-    try std.testing.expectEqual(10_000 - 288 - 32 + lru(), try engramResident(dir, "", 10_000));
-    try std.testing.expectEqual(10_000 - 288 - 32 - 64 + lru(), try engramResident(dir, "{\"mtp\":false}", 10_000));
+    // The stages load by default; the tower never does. The table arms GPU-resident where it fits
+    // (billed resident, no LRU); streamed it bills its auto LRU instead.
+    const want1: u64 = 10_000 - 288 - 32 + (@as(u64, @import("decode/engram_decode.zig").autoMb(10_000 - 288 - 32, 288, @import("../../sdk/util/system.zig").getTotalMemBytes())) << 20);
+    try std.testing.expectEqual(want1, try engramResident(dir, "", 10_000));
+    const want2: u64 = 10_000 - 288 - 32 - 64 + (@as(u64, @import("decode/engram_decode.zig").autoMb(10_000 - 288 - 32 - 64, 288, @import("../../sdk/util/system.zig").getTotalMemBytes())) << 20);
+    try std.testing.expectEqual(want2, try engramResident(dir, "{\"mtp\":false}", 10_000));
+}
+
+
+test "deepseek_v41 resident bill: fixed figures at a pinned 512 GiB" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = std.testing.tmpDir(.{});
+    defer td.cleanup();
+    try @import("engram.zig").writeAffineFixture(io, td.dir, "");
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+    var c: config.Config = .{ .model_type = "deepseek_v41", .dsv41_n_engram_layers = 1, .dsv41_engram_head_dim = 64 };
+    c.dsv41_engram_layers[0] = 1;
+    c.dsv41_engram_rows[0] = 4;
+    const total: u64 = 512 << 30;
+    const shards: u64 = 10 << 30;
+    const sizes = try dsv41.engramSizesAt(std.testing.allocator, dir, &c, null, shards, total);
+    try std.testing.expectEqual(shards - 288, sizes.resident_no_lru);
+    try std.testing.expectEqual(@as(u64, 288), sizes.table_bytes);
+    // The LRU takes the table's own MiB + 1 (far under the headroom), billed exactly.
+    try std.testing.expectEqual(@as(u64, ((288 >> 20) + 1) << 20), @import("decode/engram_decode.zig").billBytesAuto(null, shards - 288, 288, total));
 }
 
 test "deepseek_v41 tap: a diag value that names no directory is off, not a directory in the server's cwd" {

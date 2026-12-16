@@ -2355,17 +2355,57 @@ pub fn packShipsStages(io: std.Io, dir_path: []const u8) bool {
 /// What a load holds of the pack: its safetensors bytes less the Engram tables it preads and the tensors it
 /// drops (the vision tower on a text load; the DSpark stages when they do not load; a tensor's copy in a shard the
 /// index does not name for it).
-pub fn residentDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config, mtp: ?bool, shards: u64) !u64 {
-    var total = shards -| try droppedBytes(gpa, dir, dsparkWanted(cfg, null, mtp), cfg.has_vision);
+pub fn safetensorsBytes(dir_path: []const u8) !u64 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var dir = try std.Io.Dir.cwd().openDir(io, dir_path, .{});
+    defer dir.close(io);
+    var it = dir.iterate();
+    var total: u64 = 0;
+    while (try it.next(io)) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
+        const st = try dir.statFile(io, entry.name, .{});
+        total += st.size;
+    }
+    return total;
+}
+
+const engramSizesResult = struct { resident_no_lru: u64, table_bytes: u64 };
+
+fn engramSizes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config, mtp: ?bool, shards: u64) !engramSizesResult {
+    return engramSizesAt(gpa, dir, cfg, mtp, shards, system.getTotalMemBytes());
+}
+
+/// `engramSizes` at a fixed total RAM: the tests pin it so every figure is exact.
+pub fn engramSizesAt(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config, mtp: ?bool, shards: u64, total_mem: u64) !engramSizesResult {
+    const total0 = shards -| try droppedBytes(gpa, dir, dsparkWanted(cfg, null, mtp), cfg.has_vision);
+    var all_tables: u64 = 0;
     for (cfg.dsv41_engram_layers[0..cfg.dsv41_n_engram_layers], 0..) |l, k| {
         var t = try engram.Table.open(gpa, dir, k, l, cfg.dsv41_engram_rows[k], cfg.dsv41_engram_head_dim);
         defer t.close();
-        total -|= t.shardBytes();
+        all_tables += t.shardBytes();
     }
-    // Its rows' LRU (`MLX_SERVE_DSV41_ENGRAM_LRU_MB`) fills on every load.
-    if (cfg.dsv41_n_engram_layers > 0) total +|= edec.billBytes(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB));
+    _ = total_mem;
+    return .{ .resident_no_lru = total0 -| all_tables, .table_bytes = all_tables };
+}
+
+/// The Engram LRU size a load takes: the setting where named (refused by name where bad), else
+/// the auto size the bill used (`edec.autoMb`), so the plan and the allocation agree.
+pub fn engramLruMb(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config, mtp: ?bool, shards: u64) !u32 {
+    if (env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB)) |s| {
+        if (s.len != 0) return edec.parseMb(s);
+    }
+    const sizes = try engramSizes(gpa, dir, cfg, mtp, shards);
+    return edec.autoMb(sizes.resident_no_lru, sizes.table_bytes, system.getTotalMemBytes());
+}
+
+pub fn residentDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config, mtp: ?bool, shards: u64) !u64 {
+    const sizes = try engramSizes(gpa, dir, cfg, mtp, shards);
+    var total = sizes.resident_no_lru;
+    // Its rows' LRU (`MLX_SERVE_DSV41_ENGRAM_LRU_MB`, else auto-sized to the headroom) fills on every load.
+    if (cfg.dsv41_n_engram_layers > 0) total +|= edec.billBytesAuto(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB), sizes.resident_no_lru, sizes.table_bytes, system.getTotalMemBytes());
     return total;
 }
+
 
 fn droppedBytes(gpa: std.mem.Allocator, dir_path: []const u8, dspark: bool, vision: bool) !u64 {
     var arena = std.heap.ArenaAllocator.init(gpa);
