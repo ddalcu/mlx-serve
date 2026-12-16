@@ -2836,6 +2836,16 @@ fn registerStream(set: *kc.Set) !void {
 }
 
 pub fn register(set: *kc.Set) !void {
+    // The CUDA mat-vec shares only the expert range and fits even at the register limit.
+    const sm = kc.limits.target(121).?;
+    const tail = kc.limits.CudaLaunch{ .name = "msv_moe_prefill_affine", .threads = @import("moe_prefill_cuda.zig").THREADS };
+    var issues: std.ArrayList(u8) = .empty;
+    defer issues.deinit(set.a);
+    if (try kc.limits.cuda(tail, .{ .regs = sm.regs_thread, .static = @sizeOf([2]c_int) }, sm, &issues, set.a) != 0) {
+        std.debug.print("{s}", .{issues.items});
+        return error.CudaLaunchLimit;
+    }
+
     try registerGathers(set);
     try registerFp4(set);
     try registerRouter(set);
