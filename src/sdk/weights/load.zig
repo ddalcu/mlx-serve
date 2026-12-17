@@ -189,11 +189,11 @@ pub fn loadWeightsFromOpenDir(io: std.Io, allocator: std.mem.Allocator, dir: std
     defer scan_arena.deinit();
     var owners: ?Owners = indexOwners(io, scan_arena.allocator(), dir);
     var kept_shards: ?std.StringHashMapUnmanaged(void) = null;
-    if (opts.keep_key) |kk| if (owners) |o| {
+    if (referenced != null) if (owners) |o| {
         var ks: std.StringHashMapUnmanaged(void) = .empty;
         var oit = o.iterator();
         while (oit.next()) |e| {
-            if (kk.keep(kk.ctx, e.key_ptr.*)) try ks.put(scan_arena.allocator(), e.value_ptr.*, {});
+            if (keepsShardKey(e.key_ptr.*, opts)) try ks.put(scan_arena.allocator(), e.value_ptr.*, {});
         }
         kept_shards = ks;
     };
@@ -487,10 +487,7 @@ pub fn loadSafetensorsFile(
             _ = mlx.mlx_array_free(value);
             continue;
         }
-        if (!keepsTensor(key_str, opts) or (if (opts.skip) |skip| skip(key_str) else false) or
-            (if (opts.keep_key) |kk| !kk.keep(kk.ctx, key_str) else false) or
-            (opts.dsv41 and dsv41DropsKey(key_str, opts.vision)))
-        {
+        if (!keepsShardKey(key_str, opts)) {
             _ = mlx.mlx_array_free(value);
             continue;
         }
@@ -604,6 +601,14 @@ pub fn qwen4NormNeedsFold(key: []const u8) bool {
     };
     for (suffixes) |suffix| if (std.mem.endsWith(u8, key, suffix)) return true;
     return false;
+}
+
+fn keepsShardKey(key: []const u8, opts: LoadOpts) bool {
+    if (!keepsTensor(key, opts)) return false;
+    if (opts.skip) |skip| if (skip(key)) return false;
+    if (opts.keep_key) |kk| if (!kk.keep(kk.ctx, key)) return false;
+    if (opts.dsv41 and dsv41DropsKey(key, opts.vision)) return false;
+    return true;
 }
 
 /// `shouldKeepWeightKey`, plus Qwen3-ASR's `audio_tower.*` under the same media gate.
@@ -754,4 +759,39 @@ test "weights load: the page-cache gate follows pack bytes against free memory" 
     try std.testing.expect(!packBytesBeatCache(avail - 1, avail));
     try std.testing.expect(packBytesBeatCache(avail, avail));
     try std.testing.expect(packBytesBeatCache(std.math.maxInt(u64), avail));
+}
+
+test "loadWeightsFromOpenDir skips vision-only shards completely when vision is false" {
+    const testing = std.testing;
+    const io = testing.io;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const header = "{\"model.embed_tokens.weight\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
+    var shard_buf: [8 + header.len + 4]u8 = undefined;
+    std.mem.writeInt(u64, shard_buf[0..8], header.len, .little);
+    @memcpy(shard_buf[8..][0..header.len], header);
+    std.mem.writeInt(u32, shard_buf[8 + header.len ..][0..4], @bitCast(@as(f32, 3.25)), .little);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-text.safetensors", .data = &shard_buf });
+    // Corrupt bytes prove --no-vision skips opening a vision-only shard altogether.
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-vision.safetensors", .data = "NOT-SAFETENSORS" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"model.embed_tokens.weight\":\"model-text.safetensors\",\"model.visual.patch_embed.weight\":\"model-vision.safetensors\"}}",
+    });
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    var w = try loadWeightsOpt(io, a, dir_path, .{ .vision = false });
+    defer w.deinit();
+    try testing.expectEqual(@as(u32, 1), w.count());
+    try testing.expect(w.get("model.embed_tokens.weight") != null);
+    try testing.expect(w.get("model.visual.patch_embed.weight") == null);
+
+    try testing.expect(!mlx.errorPending());
+    try testing.expectError(error.MlxError, loadWeightsOpt(io, a, dir_path, .{ .vision = true }));
+    try testing.expect(mlx.takeErrorIf("[load_safetensors]"));
 }
