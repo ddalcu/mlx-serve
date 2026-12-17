@@ -10,6 +10,7 @@ const plugin_settle = @import("plugin/settle.zig");
 const plugin_abi = @import("../../abi/plugin.zig");
 const log = @import("../../sdk/util/log.zig");
 const Generator = generate_mod.Generator;
+const MtpCacheRef = @import("spec/mtp_head_ref.zig").MtpCacheRef;
 const testing = std.testing;
 
 const publishHotCacheResidency = @import("cache/budget.zig").publishHotCacheResidency;
@@ -23,6 +24,40 @@ fn dflashContextCoversPrefix(context_len: usize, prefix_len: usize) bool {
 /// Only an all-pad generation poisons the prefix; a zero-token one still holds a real prefill.
 fn commitDeclinesPadOnly(n_gen: usize, all_pad: bool) bool {
     return n_gen > 0 and all_pad;
+}
+
+/// PURE: settle the deferred MTP history stash at commit only when it reaches the
+/// committed end (or one row short with `last_hidden`), so decode-end restore adopts it.
+fn mtpStashSettleWanted(
+    base_pos: usize,
+    off0: usize,
+    n: usize,
+    total_len: usize,
+    has_mtp: bool,
+    has_last_hidden: bool,
+) bool {
+    if (!has_mtp or n == 0) return false;
+    const after_off = std.math.add(usize, base_pos, off0) catch return false;
+    const settled = std.math.add(usize, after_off, n) catch return false;
+    if (settled == total_len) return true;
+    if (!has_last_hidden) return false;
+    const with_tail = std.math.add(usize, settled, 1) catch return false;
+    return with_tail == total_len;
+}
+
+/// Materialize arrays written by `mtpApplyStash` so the cached snapshot does not pin
+/// the previous verify round's lazy graph.
+fn evalMtpCacheForCommit(mc: *MtpCacheRef) !void {
+    const eval_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(eval_vec);
+    mc.appendEvalArrays(eval_vec);
+    if (mc.head()) |t| {
+        if (t.qwen4_mtp) |*hm| {
+            if (hm.entry.aux_state.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, hm.entry.aux_state);
+            if (hm.entry.qsa_pooled.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, hm.entry.qsa_pooled);
+        }
+    }
+    if (mlx.mlx_vector_array_size(eval_vec) > 0) try mlx.check(mlx.mlx_eval(eval_vec));
 }
 
 /// Snapshot the live SSM state at the committed length so the next turn resumes after this
@@ -253,14 +288,9 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
             null
     else
         null;
-    // MTP committed history: unlike dflash there is no exact-coverage
-    // requirement — the restore clamps to the matched length and declines a
-    // history that ends short, so a partial history (the deferred-stash lag,
-    // a runtime disable) is still worth committing. What MUST hold is that
-    // only COMMITTED entries are snapshotted: truncate off the speculative
-    // draft tail first (offset-only, cheap).
-    // The last committed position's hidden pairs with the next prompt's first token: kept, a
-    // decode-end restore appends the head's missing row instead of drafting blind.
+    // MTP committed history: settle any pending last-round stash that reaches `total_len`
+    // (or one row short with `last_hidden`), truncate off any speculative draft tail, and
+    // pair `last_hidden` so the next turn's decode-end restore adopts the head history.
     var mtp_tail: mlx.mlx_array = .{ .ctx = null };
     defer if (mtp_tail.ctx != null) {
         _ = mlx.mlx_array_free(mtp_tail);
@@ -270,6 +300,23 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
         // A released module head is another slot's to read now; the history stopped
         // growing at the switch anyway.
         if (gen_ptr.mtpModuleHeadReleased()) break :blk null;
+        // Any failure in this optional commit block drops the MTP sidecar only; never leak a latched MLX error.
+        const had_error = mlx.errorPending();
+        defer mlx.dropLatchedErrorUnless(had_error);
+        if (gen_ptr.mtp_hist_stash) |st| {
+            if (mtpStashSettleWanted(gen_ptr.mtp_position_base, st.off0, st.n, total_len, gen_ptr.mtp != null, gen_ptr.has_last_hidden)) {
+                gen_ptr.mtpApplyStash() catch |err| {
+                    log.warn("[hot-cache] mtp stash settle failed: {s} — not committed\n", .{@errorName(err)});
+                    break :blk null;
+                };
+                if (mlx.errorPending()) break :blk null;
+                evalMtpCacheForCommit(mc) catch |err| {
+                    log.warn("[hot-cache] mtp stash eval failed: {s} — not committed\n", .{@errorName(err)});
+                    break :blk null;
+                };
+                if (mlx.errorPending()) break :blk null;
+            }
+        }
         const committed = gen_ptr.mtpCommittedHistoryLen();
         if (committed == 0) break :blk null;
         if (gen_ptr.has_last_hidden and gen_ptr.mtp_position_base + committed + 1 == total_len) {
@@ -627,4 +674,257 @@ test "commitModuleDecodeEnd: preserves whole snapshots across Phase 2 stop, DSpa
         var exp: plugin_abi.AuxExport = .{};
         try testing.expect(plugin_driver.auxExportArrays(binding.xfm, tail_snap, &exp).isOk());
     }
+}
+
+test "mtpStashSettleWanted: settles only when the stash lands on the committed prefix or its one-row tail" {
+    const max = std.math.maxInt(usize);
+    // Exact one-row tail (normal EOS / max_tokens / lookup ending with last_hidden).
+    try testing.expect(mtpStashSettleWanted(0, 100, 4, 105, true, true));
+    try testing.expect(!mtpStashSettleWanted(0, 100, 4, 105, true, false));
+    try testing.expect(!mtpStashSettleWanted(0, 100, 4, 105, false, true));
+    // Exact flush onto total_len (no tail row needed).
+    try testing.expect(mtpStashSettleWanted(0, 100, 4, 104, true, false));
+    try testing.expect(mtpStashSettleWanted(0, 100, 4, 104, true, true));
+    try testing.expect(!mtpStashSettleWanted(0, 100, 4, 104, false, true));
+    // Gap from an earlier serial block or probe: settling would not make the snap adoptable.
+    try testing.expect(!mtpStashSettleWanted(120800, 14099, 3, 134910, true, true));
+    try testing.expect(!mtpStashSettleWanted(166453, 20825, 3, 187315, true, true));
+    // Overshoot and empty stash.
+    try testing.expect(!mtpStashSettleWanted(0, 100, 5, 104, true, true));
+    try testing.expect(!mtpStashSettleWanted(0, 100, 0, 101, true, true));
+    // Overflow safety.
+    try testing.expect(!mtpStashSettleWanted(max, 1, 1, max, true, true));
+    try testing.expect(!mtpStashSettleWanted(1, max, 1, max, true, true));
+    try testing.expect(!mtpStashSettleWanted(0, max, 1, max, true, true));
+}
+
+test "mtpStashSettleWanted: settling a 1..6-token decode-end stash flips restore from skip to adopt" {
+    const Plan = std.meta;
+    for ([_]usize{ 0, 163616 }) |base_pos| {
+        const off0: usize = 2833;
+        for (1..7) |n| {
+            const total_len = base_pos + off0 + n + 1;
+            // Before settling, the snapshot ends n+1 short and decode-end restore skips it.
+            try testing.expect(!prefix_cache_mod.specCarriesOneRow(base_pos, off0, total_len, true));
+            try testing.expectEqual(
+                Plan.Tag(prefix_cache_mod.SpecAdopt).skip,
+                Plan.activeTag(prefix_cache_mod.specAdoptPlan(base_pos, off0, total_len, true, true)),
+            );
+            // Settling the stash lands one row before total_len so carry + adopt succeed.
+            try testing.expect(mtpStashSettleWanted(base_pos, off0, n, total_len, true, true));
+            const settled = off0 + n;
+            try testing.expectEqual(total_len, base_pos + settled + 1);
+            try testing.expect(prefix_cache_mod.specCarriesOneRow(base_pos, settled, total_len, true));
+            const adopted = prefix_cache_mod.specAdoptPlan(base_pos, settled, total_len - 1, true, true);
+            try testing.expectEqual(Plan.Tag(prefix_cache_mod.SpecAdopt).head, Plan.activeTag(adopted));
+            try testing.expectEqual(settled, adopted.head);
+        }
+    }
+}
+
+test "commitSlotIfApplicable: settles pending mtp_hist_stash for tail_hidden and drops swallowed MLX error latch" {
+    const cache_ops = @import("kv/cache_ops.zig");
+    const plugin_head = @import("plugin/head.zig");
+    const a = testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const FakeMtpHead = struct {
+        s: mlx.mlx_stream,
+        fail_with_latch: bool = false,
+        calls: usize = 0,
+        last_rows: u32 = 0,
+        last_pos: u32 = 0,
+
+        fn get(m: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(m));
+        }
+        fn forward(m: *anyopaque, f: *const plugin_abi.Forward, out: *plugin_abi.ForwardOut) callconv(.c) plugin_abi.Verdict {
+            const self = get(m);
+            self.calls += 1;
+            self.last_rows = f.rows;
+            self.last_pos = f.positions.slice()[0];
+            if (self.fail_with_latch) {
+                var src = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(src);
+                var bad = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(bad);
+                _ = mlx.mlx_zeros(&src, &[_]c_int{3}, 1, .float32, self.s);
+                _ = mlx.mlx_reshape(&bad, src, &[_]c_int{2}, 1, self.s);
+                return plugin_abi.Verdict.refuse(.failed, "injected_mtp_error");
+            }
+            const cs: *cache_ops.Slot = @ptrCast(@alignCast(f.caches.slice()[0].?));
+            var kv = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(kv);
+            if (mlx.mlx_zeros(&kv, &[_]c_int{ 1, 1, @intCast(f.rows), 4 }, 4, .float32, self.s) != 0)
+                return plugin_abi.Verdict.refuse(.failed, "zeros");
+            var dv = cs.kv.update(0, kv, kv, self.s, 0) catch return plugin_abi.Verdict.refuse(.failed, "kv_update");
+            dv.deinit();
+            var hid = mlx.mlx_array_new();
+            if (mlx.mlx_zeros(&hid, &[_]c_int{ 1, @intCast(f.rows), 4 }, 3, .float32, self.s) != 0) {
+                _ = mlx.mlx_array_free(hid);
+                return plugin_abi.Verdict.refuse(.failed, "hidden");
+            }
+            out.hidden = .{ .ctx = hid.ctx };
+            return .ok;
+        }
+
+        const head_hooks: plugin_abi.HeadHooks = .{
+            .load = undefined,
+            .activate = undefined,
+            .release = undefined,
+            .forward = &forward,
+            .truncate = undefined,
+            .adopt = undefined,
+            .mark = undefined,
+            .draft_select = undefined,
+            .bill = undefined,
+        };
+        const cache_hooks: plugin_abi.CacheHooks = .{};
+        const weights: plugin_abi.WeightHooks = .{};
+        const table: plugin_abi.ModelTable = .{
+            .name = .of("commit_mtp_fake"),
+            .claims = undefined,
+            .parse = undefined,
+            .free_parsed = undefined,
+            .bill = undefined,
+            .load = undefined,
+            .unload = undefined,
+            .forward = undefined,
+            .cache = &cache_hooks,
+            .weights = &weights,
+        };
+    };
+
+    const runCase = struct {
+        fn run(alloc: std.mem.Allocator, stream: mlx.mlx_stream, fail_with_latch: bool) !void {
+            var fake: FakeMtpHead = .{ .s = stream, .fail_with_latch = fail_with_latch };
+            var bound: plugin_driver.Bound = .{ .table = &FakeMtpHead.table, .model = &fake };
+            var head: plugin_head.Head = .{ .s = stream, .bound = &bound, .hooks = &FakeMtpHead.head_hooks };
+
+            var xfm: transformer_mod.Transformer = undefined;
+            xfm.s = stream;
+            xfm.plugin = null;
+            xfm.allocator = alloc;
+
+            var hc = prefix_cache_mod.HotPrefixCache.init(alloc, 4);
+            defer hc.deinit();
+
+            var sch: Scheduler = undefined;
+            sch.allocator = alloc;
+            sch.io = testing.io;
+            sch.hot_prefix_cache = null;
+            sch.metrics = null;
+            sch.digest_mu = .init;
+            sch.hot_cache_digests = &.{};
+            sch.digest_residency = 0;
+            sch.resident_hot_cache_bytes = .init(0);
+            sch.reclaimable_hot_cache_bytes = .init(0);
+            sch.hot_cache_parked_bytes = .init(0);
+            sch.hot_cache_checked_out_bytes = .init(0);
+
+            var prompt = [_]u32{ 1, 2, 3, 4 };
+            var trunk_kv = try transformer_mod.KVCache.init(alloc, 1);
+            defer trunk_kv.deinit();
+            {
+                var k = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(k);
+                try mlx.check(mlx.mlx_zeros(&k, &[_]c_int{ 1, 1, 7, 4 }, 4, .float32, stream));
+                var dv = try trunk_kv.update(0, k, k, stream, 0);
+                dv.deinit();
+            }
+
+            var mtp_ref: MtpCacheRef = .{ .plugin = try MtpCacheRef.PluginRef.init(alloc, 1) };
+            defer mtp_ref.deinit();
+            {
+                var k = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(k);
+                try mlx.check(mlx.mlx_zeros(&k, &[_]c_int{ 1, 1, 4, 4 }, 4, .float32, stream));
+                var dv = try mtp_ref.plugin.kv.update(0, k, k, stream, 0);
+                dv.deinit();
+            }
+
+            var stash_ids = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_zeros(&stash_ids, &[_]c_int{2}, 1, .int32, stream));
+            var stash_hid = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_zeros(&stash_hid, &[_]c_int{ 1, 2, 4 }, 3, .float32, stream));
+            var last_hid = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(last_hid);
+            try mlx.check(mlx.mlx_zeros(&last_hid, &[_]c_int{ 1, 1, 4 }, 3, .float32, stream));
+
+            var gen: Generator = undefined;
+            gen.xfm = &xfm;
+            gen.generated_ids = .empty;
+            defer gen.generated_ids.deinit(alloc);
+            try gen.generated_ids.appendSlice(alloc, &.{ 10, 11, 12 });
+            gen.unforwarded_tail = 0;
+            gen.forwarded_stop_len = 0;
+            gen.ssm_checkpoint_alloc = null;
+            gen.dflash_ctx = null;
+            gen.ring_tail = null;
+            gen.ctx.mrope_pos = null;
+            gen.mtp = .{ .plugin = &head };
+            gen.mtp_cache = mtp_ref;
+            gen.mtp_position_base = 0;
+            gen.mtp_head_released = false;
+            gen.has_last_hidden = true;
+            gen.last_hidden = last_hid;
+            gen.mtp_hist_stash = .{
+                .ids = stash_ids,
+                .hidden = stash_hid,
+                .n = 2,
+                .off0 = 4,
+            };
+            gen.mtp_hist_stash.?.host_ids[0] = 10;
+            gen.mtp_hist_stash.?.host_ids[1] = 11;
+
+            var lm: std.meta.Child(@TypeOf(@as(Slot, undefined).model)) = undefined;
+            lm.transformer = &xfm;
+
+            var slot: Slot = undefined;
+            slot.allocator = alloc;
+            slot.model = &lm;
+            slot.prefix_cache = &hc;
+            slot.error_code = null;
+            slot.was_pad_only = false;
+            slot.cache_variant = 0;
+            slot.full_prompt = &prompt;
+            slot.moe_seq_offset = 0;
+            slot.ssm_entries = null;
+            slot.has_tools = false;
+            slot.media = &.{};
+            slot.cache_key = 1;
+            slot.session = 1;
+            slot.cache = trunk_kv;
+            slot.legacy_gen = gen;
+            defer {
+                if (slot.legacy_gen.?.mtp_hist_stash) |*st| st.deinit();
+                slot.legacy_gen.?.generated_ids.deinit(alloc);
+                // Avoid double-deinit on the local `gen`/`trunk_kv`/`mtp_ref` copies.
+                gen.generated_ids = .empty;
+                trunk_kv = slot.cache;
+                mtp_ref = slot.legacy_gen.?.mtp_cache.?;
+            }
+
+            try testing.expect(!mlx.errorPending());
+            commitSlotIfApplicable(&sch, &slot);
+            try testing.expect(!mlx.errorPending());
+            try testing.expectEqual(@as(usize, 1), fake.calls);
+            try testing.expectEqual(@as(u32, 2), fake.last_rows);
+            try testing.expectEqual(@as(u32, 4), fake.last_pos);
+            try testing.expect(slot.legacy_gen.?.mtp_hist_stash == null);
+            try testing.expectEqual(@as(usize, 1), hc.entries.items.len);
+
+            if (fail_with_latch) {
+                try testing.expect(hc.entries.items[0].mtp == null);
+            } else {
+                const mtp = hc.entries.items[0].mtp orelse return error.TestUnexpectedResult;
+                try testing.expectEqual(@as(usize, 6), mtp.snapshot.step);
+                try testing.expect(mtp.tail_hidden != null);
+            }
+        }
+    }.run;
+
+    try runCase(a, s, false);
+    try runCase(a, s, true);
 }
