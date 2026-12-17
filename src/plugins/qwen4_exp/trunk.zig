@@ -67,6 +67,8 @@ pub const Trunk = struct {
     qwen4_stream_f32: bool = false,
     /// The launch's GLP vector, steered out of each layer's post-layer stream (`glp.zig`); null = none armed.
     glp: ?@import("glp.zig").Glp = null,
+    /// The forward running now is a `+glp` request's (`abi.Forward.steered`): only then does `glp` steer.
+    glp_on: bool = false,
     qsa_consts: QsaBlockConsts = .{},
     qsa_pooled_rope: QsaPooledRope = .{},
     /// Bumped by every forward entry that can reach QSA; keys the per-forward QSA scratch.

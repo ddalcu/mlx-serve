@@ -615,6 +615,8 @@ pub const Dsv41Model = struct {
     stream_tap: ?*abl.StreamTap = null,
     /// Model-level GLP v3 (`hc_fold_pre_engram` + companion `o_proj`) steering (`glp.zig`); null = none.
     glp: ?glp.Glp = null,
+    /// The pass running now is a `+glp` request's (`abi.Forward.steered`, a DSpark round's slot): only then does `glp` steer.
+    glp_on: bool = false,
 
     fn dropAhead(self: *Dsv41Model) void {
         if (self.ahead) |a| a.finish();

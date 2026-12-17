@@ -575,6 +575,7 @@ pub fn renderModelsBody(allocator: std.mem.Allocator, io: std.Io, lan_filtered: 
             defer allocator.free(json);
             try appendAliasedRow(allocator, &entries_buf, json, request_model.g_model_aliases.aliasForPath(io, .{ .path = entry.path, .real = entry.real_path }, &alias_buf));
             try appendLoraAliasRows(allocator, &entries_buf, entry, io);
+            try appendGlpRow(allocator, &entries_buf, entry, io);
         }
     }
 
@@ -681,6 +682,18 @@ fn appendLoraAliasRows(allocator: std.mem.Allocator, out: *std.ArrayList(u8), en
         try out.appendSlice(allocator, ",");
         try out.appendSlice(allocator, row);
     }
+}
+
+/// The `<id>+glp` row of an entry that serves its GLP-steered variant (`request_model.glpOffered`): the base row
+/// under that id, as an adapter alias row is.
+fn appendGlpRow(allocator: std.mem.Allocator, out: *std.ArrayList(u8), entry: *LoadedModel, io: std.Io) !void {
+    if (!request_model.glpOffered(io, &request_model.g_model_aliases, entry)) return;
+    const id = try std.mem.concat(allocator, u8, &.{ entry.id, request_model.glp_suffix });
+    defer allocator.free(id);
+    const row = try renderModelEntry(allocator, io, entry, id);
+    defer allocator.free(row);
+    try out.appendSlice(allocator, ",");
+    try out.appendSlice(allocator, row);
 }
 
 /// `/v1/models` responses carry the per-process LAN token
@@ -1126,6 +1139,48 @@ test "appendLoraAliasRows: an alias row names the alias as its id, and only unde
     try testing.expectEqualStrings("pi", rows[0].object.get("id").?.string);
     try testing.expectEqualStrings("mlx-serve", rows[0].object.get("owned_by").?.string);
     try testing.expectEqualStrings("base", rows[1].object.get("id").?.string);
+}
+
+test "appendGlpRow: a model with a vector armed lists its +glp row, one without lists none" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var e = model_registry_mod.LoadedModel{
+        .allocator = a,
+        .id = "qwen4",
+        .path = "/models/qwen4",
+        .bytes_on_disk = null,
+        .arch_hint = "",
+        .config = null,
+        .weights = null,
+        .transformer = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .unloaded,
+        .error_name = null,
+    };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try appendGlpRow(a, &out, &e, io);
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+
+    const glp = @import("../../sdk/weights/glp.zig");
+    const layers = [_]u32{1};
+    const directions = [_]f32{1};
+    var v: glp.Vector = .{ .width = 1, .layers = &layers, .directions = &directions, .alpha_default = 1, .name = "t" };
+    glp.setLaunch(e.path, .{ .vector = &v, .alpha = 1 });
+    defer glp.setLaunch("", null);
+    try appendGlpRow(a, &out, &e, io);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, out.items[1..], .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("qwen4+glp", parsed.value.object.get("id").?.string);
 }
 
 test "machineJson names the OS and the device model, as valid JSON" {

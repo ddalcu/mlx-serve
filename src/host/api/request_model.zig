@@ -3,6 +3,8 @@
 const std = @import("std");
 const model_registry_mod = @import("../registry/registry.zig");
 const ModelRegistry = model_registry_mod.ModelRegistry;
+const LoadedModel = model_registry_mod.LoadedModel;
+const glp = @import("../../sdk/weights/glp.zig");
 const multipart = @import("../http/multipart.zig");
 const model_settings_mod = @import("../registry/model_settings.zig");
 const lora_stack = @import("../../sdk/weights/lora.zig");
@@ -100,6 +102,31 @@ pub fn resolveRequestModelId(registry: *ModelRegistry, aliases: *model_settings_
     }
     if (ollama) if (ollamaResolveRegistryId(registry.io, registry, id)) |r| return .{ .id = r };
     return .unknown_name;
+}
+
+/// What a model id ends with to name the model's GLP-steered variant (`qwen4+glp`).
+pub const glp_suffix = "+glp";
+
+/// The model a `+glp` id names, null for any other id. An Ollama client tags the name it sends
+/// (`qwen4+glp:latest`), so on `/api/` the tag-stripped form names it too.
+pub fn glpBase(id: []const u8, path: []const u8) ?[]const u8 {
+    const untagged = if (std.mem.startsWith(u8, path, "/api/")) id[0 .. std.mem.lastIndexOfScalar(u8, id, ':') orelse id.len] else id;
+    for ([_][]const u8{ id, untagged }) |n| {
+        if (n.len > glp_suffix.len and std.mem.endsWith(u8, n, glp_suffix)) return n[0 .. n.len - glp_suffix.len];
+    }
+    return null;
+}
+
+/// Whether `entry` serves its `+glp` variant: the launch's `--glp` on it, or a saved vector that is enabled and on
+/// disk. A resident model only with the vector its load armed: one saved after the load arms on the next.
+pub fn glpOffered(io: std.Io, aliases: *model_settings_mod.Cache, entry: *const LoadedModel) bool {
+    const origin = glp.armedOrigin(entry.path);
+    if (origin == .launch) return true;
+    if (entry.state == .ready and origin == null) return false;
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = aliases.glpPathFor(io, .{ .path = entry.path, .real = entry.real_path }, &buf) orelse return false;
+    std.Io.Dir.cwd().access(io, path, .{}) catch return false;
+    return true;
 }
 
 /// The adapter a client string selects (`--lora-module` alias → its id, else 0).
@@ -224,6 +251,53 @@ test "resolveRequestModelId: a --lora-module alias resolves through its base, th
     // An alias whose base left the registry: unknown path, not the default model.
     lora_stack.setLaunch("/m/gone", null, &.{.{ .alias = "pi", .path = "/adapters/pi" }});
     try std.testing.expect(resolveRequestModelId(reg, &aliases, "pi", chat) == .unknown_path);
+}
+
+test "glpBase: a +glp id names its base, on /api/ under an Ollama tag too; any other id names none" {
+    const chat = "/v1/chat/completions";
+    try std.testing.expectEqualStrings("qwen4", glpBase("qwen4+glp", chat).?);
+    try std.testing.expectEqualStrings("org/Qwen4-8bit", glpBase("org/Qwen4-8bit+glp", chat).?);
+    try std.testing.expectEqualStrings("qwen4", glpBase("qwen4+glp:latest", "/api/chat").?);
+    try std.testing.expect(glpBase("qwen4+glp:latest", chat) == null);
+    try std.testing.expect(glpBase("qwen4", chat) == null);
+    try std.testing.expect(glpBase("+glp", chat) == null);
+}
+
+test "glpOffered: an enabled vector on disk or the launch's offers +glp; a resident model only the vector it armed" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const reg = try ModelRegistry.init(a, io, null, 8, 0, null);
+    defer reg.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "v.gguf", .data = "GGUF" });
+    var rbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = rbuf[0..try tmp.dir.realPath(io, &rbuf)];
+    const body = try std.fmt.allocPrint(a,
+        \\{{"/m/on": {{"glp": {{"path": "{s}/v.gguf"}}}}, "/m/off": {{"glp": {{"path": "{s}/v.gguf", "enabled": false}}}},
+        \\ "/m/gone": {{"glp": {{"path": "{s}/missing.gguf"}}}}}}
+    , .{ root, root, root });
+    defer a.free(body);
+    var aliases: model_settings_mod.Cache = .{ .path = "", .settings = try model_settings_mod.parse(a, body) };
+    defer aliases.deinit();
+    const on = try reg.registerStub("on", "/m/on", 1);
+    try std.testing.expect(glpOffered(io, &aliases, on));
+    for ([_][]const u8{ "/m/off", "/m/gone", "/m/bare" }, [_][]const u8{ "off", "gone", "bare" }) |path, id| {
+        try std.testing.expect(!glpOffered(io, &aliases, try reg.registerStub(id, path, 1)));
+    }
+    // Resident: only with the vector its load armed.
+    on.state = .ready;
+    try std.testing.expect(!glpOffered(io, &aliases, on));
+    const layers = [_]u32{1};
+    const directions = [_]f32{1};
+    var v: glp.Vector = .{ .width = 1, .layers = &layers, .directions = &directions, .alpha_default = 1, .name = "t" };
+    try std.testing.expect(glp.setSettings("/m/on", .{ .vector = &v, .alpha = 1 }));
+    defer glp.setLaunch("", null);
+    try std.testing.expect(glpOffered(io, &aliases, on));
+    // The launch's `--glp` offers it whatever the saved settings say.
+    v.refs.store(2, .monotonic);
+    glp.setLaunch("/m/bare", .{ .vector = &v, .alpha = 1 });
+    try std.testing.expect(glpOffered(io, &aliases, reg.peek("bare").?));
 }
 
 test "resolveRequestModelId: a path names its own entry, never the default model" {

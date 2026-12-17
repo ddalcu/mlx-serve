@@ -314,7 +314,7 @@ struct ModelSettingsSheet: View {
         } header: {
             Text("GLP steering").font(.app(.body))
         } footer: {
-            Text("A GLP control vector (.gguf) applied when this model loads; requests cannot change it.")
+            Text("A GLP control vector (.gguf) loaded with this model. Request \"<model>+glp\" to steer; the plain name stays unsteered.")
                 .font(.app(.caption)).foregroundStyle(.secondary)
         }
     }

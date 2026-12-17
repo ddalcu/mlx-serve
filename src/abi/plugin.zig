@@ -167,8 +167,9 @@ pub const Caps = packed struct(u64) {
     /// runs them as it likes (a batched trunk over the group). A prompt alone forwards as usual.
     batches_prefill: bool = false,
     /// The load applies its model dir's GLP control vector (`--glp` or the saved one, `sdk/weights/glp.zig` `launchFor`)
-    /// at its hook site (`residual_stream_post_layer` or `hc_fold_pre_engram`) and fails when it does not fit. Without
-    /// it the host refuses a model that has a vector armed, by name, before reading a weight: never served bare.
+    /// at its hook site (`residual_stream_post_layer` or `hc_fold_pre_engram`) and fails when it does not fit, and
+    /// steers only a forward that asks (`Forward.steered`). Without it the host refuses a model that has a vector
+    /// armed, by name, before reading a weight.
     glp: bool = false,
     _: u26 = 0,
 };
@@ -862,9 +863,16 @@ pub const Forward = extern struct {
     /// bidirectional prompt); recurrent layers stay causal. Read it only when `size` reaches it. Aligned past the
     /// older struct's end: in `mask_add_global_only`'s padding an older host's `size` would already reach it.
     bidirectional: bool align(8) = false,
+    /// The request named the model's `+glp` variant: steer with the GLP vector the load armed (`Caps.glp`); unset,
+    /// the forward runs unsteered. Read it through `steered`: aligned past an older host's end, as `bidirectional` is.
+    glp: bool align(8) = false,
 
     pub fn maskAddGlobalOnly(f: *const Forward) bool {
         return f.size >= @offsetOf(Forward, "mask_add_global_only") + @sizeOf(bool) and f.mask_add_global_only;
+    }
+
+    pub fn steered(f: *const Forward) bool {
+        return f.size >= @offsetOf(Forward, "glp") + @sizeOf(bool) and f.glp;
     }
 };
 
@@ -1559,6 +1567,15 @@ test "abi plugin: a Forward of an older size ends before bidirectional, which it
     // An older host's Forward ends at mask_add_global_only's padded end; the new field must lie past it.
     const older = std.mem.alignForward(usize, @offsetOf(Forward, "mask_add_global_only") + 1, @alignOf(Forward));
     try testing.expect(@offsetOf(Forward, "bidirectional") >= older);
+}
+
+test "abi plugin: a Forward of an older size ends before glp, which it reads unsteered" {
+    const older = std.mem.alignForward(usize, @offsetOf(Forward, "bidirectional") + 1, @alignOf(Forward));
+    try testing.expect(@offsetOf(Forward, "glp") >= older);
+    var f: Forward = .{ .mode = .decode, .rows = 1, .tokens = .{}, .glp = true };
+    try testing.expect(f.steered());
+    f.size = @intCast(older);
+    try testing.expect(!f.steered());
 }
 
 test "abi plugin: a Parsed of an older size ends before engine_config, which it reads unset" {
