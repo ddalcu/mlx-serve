@@ -117,14 +117,14 @@ pub fn glpBase(id: []const u8, path: []const u8) ?[]const u8 {
     return null;
 }
 
-/// Whether `entry` serves its `+glp` variant: the launch's `--glp` on it, or a saved vector that is enabled and on
-/// disk. A resident model only with the vector its load armed: one saved after the load arms on the next.
+/// Whether `entry` serves its `+glp` variant: the launch's `--glp` on it, or a saved vector that is enabled. A resident
+/// model needs the vector its load armed (one saved after the load arms on the next); an unloaded one, the file on disk.
 pub fn glpOffered(io: std.Io, aliases: *model_settings_mod.Cache, entry: *const LoadedModel) bool {
     const origin = glp.armedOrigin(entry.path);
     if (origin == .launch) return true;
-    if (entry.state == .ready and origin == null) return false;
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = aliases.glpPathFor(io, .{ .path = entry.path, .real = entry.real_path }, &buf) orelse return false;
+    if (entry.state == .ready) return origin != null;
     std.Io.Dir.cwd().access(io, path, .{}) catch return false;
     return true;
 }
@@ -263,7 +263,7 @@ test "glpBase: a +glp id names its base, on /api/ under an Ollama tag too; any o
     try std.testing.expect(glpBase("+glp", chat) == null);
 }
 
-test "glpOffered: an enabled vector on disk or the launch's offers +glp; a resident model only the vector it armed" {
+test "glpOffered: an enabled vector on disk or the launch's offers +glp; a resident model the enabled vector it armed" {
     const a = std.testing.allocator;
     const io = std.testing.io;
     const reg = try ModelRegistry.init(a, io, null, 8, 0, null);
@@ -294,6 +294,13 @@ test "glpOffered: an enabled vector on disk or the launch's offers +glp; a resid
     try std.testing.expect(glp.setSettings("/m/on", .{ .vector = &v, .alpha = 1 }));
     defer glp.setLaunch("", null);
     try std.testing.expect(glpOffered(io, &aliases, on));
+    // What it armed still steers when the file is gone; switched off, the row goes.
+    try tmp.dir.deleteFile(io, "v.gguf");
+    try std.testing.expect(glpOffered(io, &aliases, on));
+    const off = reg.peek("off").?;
+    off.state = .ready;
+    try std.testing.expect(glp.setSettings("/m/off", .{ .vector = &v, .alpha = 1 }));
+    try std.testing.expect(!glpOffered(io, &aliases, off));
     // The launch's `--glp` offers it whatever the saved settings say.
     v.refs.store(2, .monotonic);
     glp.setLaunch("/m/bare", .{ .vector = &v, .alpha = 1 });
