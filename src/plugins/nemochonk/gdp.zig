@@ -57,51 +57,30 @@ pub fn forward(
     const conv_dim = q_dim + k_dim + v_dim;
     const gate_dim = h * dv;
 
-    // 1. Projections (single fused matmul + zero-copy `qkv` slice when dense, else 6-way fallback).
-    var qkv: Array = undefined;
-    var gate_raw: Array = undefined;
+    // 1. Projections (single fused matmul + zero-copy strided slices when dense, else 6-way fallback).
+    var qkv_src: Array = undefined;
+    var gate_src: Array = undefined;
+    var gate_col_offset: c_int = 0;
     var decay_raw: Array = undefined;
     var beta_raw: Array = undefined;
     if (w.in_proj.w.ctx != null) {
         const all = try w.in_proj.forward(sc, x);
-        qkv = try sc.slice(all, 2, 0, conv_dim);
-        gate_raw = try sc.slice(all, 2, conv_dim, conv_dim + gate_dim);
+        qkv_src = all;
+        gate_src = all;
+        gate_col_offset = conv_dim;
         decay_raw = try sc.slice(all, 2, conv_dim + gate_dim, conv_dim + gate_dim + h);
         beta_raw = try sc.slice(all, 2, conv_dim + gate_dim + h, conv_dim + gate_dim + h + h * khh);
     } else {
         const q_raw = try w.wq.forward(sc, x);
         const k_raw = try w.wk.forward(sc, x);
         const v_raw = try w.wv.forward(sc, x);
-        qkv = try sc.concat(&.{ q_raw, k_raw, v_raw }, 2);
-        gate_raw = try w.wo_gate.forward(sc, x);
+        qkv_src = try sc.concat(&.{ q_raw, k_raw, v_raw }, 2);
+        gate_src = try w.wo_gate.forward(sc, x);
         decay_raw = try w.w_decay.forward(sc, x);
         beta_raw = try w.w_beta.forward(sc, x);
     }
 
-    // 2. Depthwise causal Conv1d (FP32 accumulation) + SiLU with `.conv` state `[1, W-1, conv_dim]`.
-    const prev_conv_raw = ops.state(cache, layer, .conv);
-    const prev_conv: Array = if (prev_conv_raw.ctx != null)
-        .{ .ctx = prev_conv_raw.ctx }
-    else
-        try sc.zeros(&.{ 1, k_w - 1, conv_dim }, act_dt);
-    const conv_in = try sc.concat(&.{ prev_conv, qkv }, 1);
-    const new_conv = try sc.slice(conv_in, 1, t, t + k_w - 1);
-    if (!ops.set_state(cache, layer, .conv, .{ .ctx = new_conv.ctx }).isOk()) return error.CacheOpFailed;
-    if (capture_verify) {
-        if (!ops.set_state(cache, layer, .conv_input, .{ .ctx = conv_in.ctx }).isOk()) return error.CacheOpFailed;
-    }
-
-    const conv_in_f32 = if (mlx.mlx_array_dtype(conv_in) == .float32) conv_in else try sc.astype(conv_in, .float32);
-    var conv_raw = mlx.mlx_array_new();
-    const conv_y = try sc.res(mlx.mlx_conv1d(&conv_raw, conv_in_f32, w.conv_w_f32, 1, 0, 1, conv_dim, sc.s), &conv_raw);
-    const conv_act = try sc.silu(conv_y);
-
-    // 3. Split post-conv Q/K/V (L2-norm & 1/sqrt(Dk) scale run inside `kernels.gdpHouseholder`).
-    const q_c = try sc.reshape(try sc.slice(conv_act, 2, 0, q_dim), &.{ 1, t, h, dk });
-    const k_c = try sc.reshape(try sc.slice(conv_act, 2, q_dim, q_dim + k_dim), &.{ 1, t, h, khh, dk });
-    const v_c = try sc.reshape(try sc.slice(conv_act, 2, q_dim + k_dim, conv_dim), &.{ 1, t, h, khh, dv });
-
-    // 4. Gates (`g`, `beta`) in FP32 (`w.exp_a` precomputed at load).
+    // 2. Gates (`g`, `beta`) in FP32 (`w.exp_a` precomputed at load).
     const decay_f32 = if (mlx.mlx_array_dtype(decay_raw) == .float32) decay_raw else try sc.astype(decay_raw, .float32);
     const u = try sc.add(decay_f32, w.dt_bias);
     const sp = try stableSoftplusF32(sc, u);
@@ -117,19 +96,48 @@ pub fn forward(
     const beta_f32 = if (mlx.mlx_array_dtype(beta_raw) == .float32) beta_raw else try sc.astype(beta_raw, .float32);
     const beta = try sc.reshape(try sc.sigmoid(beta_f32), &.{ 1, t, h, khh });
 
-    // 5. Fused native GDP Householder recurrence + optional verify `state_seq` capture in ONE dispatch.
+    // 3. Depthwise causal Conv1d + SiLU + L2-norm + K_hh Householder recurrence.
+    const prev_conv_raw = ops.state(cache, layer, .conv);
+    const prev_conv: Array = if (prev_conv_raw.ctx != null)
+        .{ .ctx = prev_conv_raw.ctx }
+    else
+        try sc.zeros(&.{ 1, k_w - 1, conv_dim }, act_dt);
     const prev_ssm_raw = ops.state(cache, layer, .ssm);
     const state_in: Array = if (prev_ssm_raw.ctx != null)
         .{ .ctx = prev_ssm_raw.ctx }
     else
         try sc.zeros(&.{ 1, h, dv, dk }, .float32);
-    const rec = try kernels.gdpHouseholder(sc, q_c, k_c, v_c, g_decay, beta, state_in, capture_verify);
+
+    const rec: kernels.GdpResult = if (!capture_verify) blk: {
+        // Fused zero-copy Conv1d+SiLU+L2Norm (reads `qkv_src` strided; skips concat / 3x FP32 buffers)
+        // + pre-normalized recurrence (blocked-SRAM prefill for T >= 16, fast decode for T < 16).
+        const conv = try kernels.gdpConvSiluL2(sc, prev_conv, qkv_src, w.conv_w_f32, h, dk, dv, khh);
+        if (!ops.set_state(cache, layer, .conv, .{ .ctx = conv.new_conv.ctx }).isOk()) return error.CacheOpFailed;
+        break :blk try kernels.gdpHouseholderPrefill(sc, conv.q_hat, conv.k_hat, conv.v_act, g_decay, beta, state_in);
+    } else blk: {
+        // Verify path (`Mode.verify`): also records `.conv_input` and `.state_seq` for partial-accept rollback.
+        const qkv = if (w.in_proj.w.ctx != null) try sc.slice(qkv_src, 2, 0, conv_dim) else qkv_src;
+        const conv_in = try sc.concat(&.{ prev_conv, qkv }, 1);
+        const new_conv = try sc.slice(conv_in, 1, t, t + k_w - 1);
+        if (!ops.set_state(cache, layer, .conv, .{ .ctx = new_conv.ctx }).isOk()) return error.CacheOpFailed;
+        if (!ops.set_state(cache, layer, .conv_input, .{ .ctx = conv_in.ctx }).isOk()) return error.CacheOpFailed;
+
+        const conv_in_f32 = if (mlx.mlx_array_dtype(conv_in) == .float32) conv_in else try sc.astype(conv_in, .float32);
+        var conv_raw = mlx.mlx_array_new();
+        const conv_y = try sc.res(mlx.mlx_conv1d(&conv_raw, conv_in_f32, w.conv_w_f32, 1, 0, 1, conv_dim, sc.s), &conv_raw);
+        const conv_act = try sc.silu(conv_y);
+
+        const q_c = try sc.reshape(try sc.slice(conv_act, 2, 0, q_dim), &.{ 1, t, h, dk });
+        const k_c = try sc.reshape(try sc.slice(conv_act, 2, q_dim, q_dim + k_dim), &.{ 1, t, h, khh, dk });
+        const v_c = try sc.reshape(try sc.slice(conv_act, 2, q_dim + k_dim, conv_dim), &.{ 1, t, h, khh, dv });
+        break :blk try kernels.gdpHouseholder(sc, q_c, k_c, v_c, g_decay, beta, state_in, true);
+    };
     if (!ops.set_state(cache, layer, .ssm, .{ .ctx = rec.state.ctx }).isOk()) return error.CacheOpFailed;
     if (capture_verify) {
         if (!ops.set_state(cache, layer, .state_seq, .{ .ctx = rec.state_seq.ctx }).isOk()) return error.CacheOpFailed;
     }
 
-    // 6. Fused gate-first RMSNormGated(norm_before_gate=False, silu) -> flat `[1, T, H*Dv]` -> `wo`.
-    const flat = try kernels.rmsNormGatedPost(sc, rec.y, gate_raw, w.o_norm_f32, cfg.rms_norm_eps, act_dt);
+    // 4. Fused strided gate-first RMSNormGated(norm_before_gate=False, silu) -> flat `[1, T, H*Dv]` -> `wo`.
+    const flat = try kernels.rmsNormGatedPostStrided(sc, rec.y, gate_src, gate_col_offset, w.o_norm_f32, cfg.rms_norm_eps, act_dt);
     return w.wo.forward(sc, flat);
 }

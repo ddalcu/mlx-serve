@@ -671,6 +671,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
             .moe = has_moe,
             .prefix_cache = true,
             .images = c.vision != null,
+            .prompt_last_row = true,
         },
         .placeholder_ids = .{
             .image = if (c.vision) |v| v.image_token_id else 0,
@@ -830,6 +831,7 @@ test "nemochonk config: real Nano 95B-A7B params.json parses all 72 sublayers in
     try testing.expectEqual(@as(f32, 0.005), p.shell.gen.min_p);
 
     try testing.expect(p.caps.images);
+    try testing.expect(p.caps.prompt_last_row);
     try testing.expectEqual(@as(u32, 10), p.placeholder_ids.image);
     const v = c.vision.?;
     try testing.expectEqual(@as(u32, 2048), v.hidden_size);

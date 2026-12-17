@@ -9,76 +9,66 @@ const std = @import("std");
 const abi = @import("../../abi/plugin.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const Scope = @import("../../mlx/scope.zig").Scope;
+const fusedSdpa256Prefill = @import("../../sdk/blocks/attention/attn256.zig").fusedSdpa256Prefill;
 const config = @import("config.zig");
 const weights = @import("weights.zig");
+const kernels = @import("kernels.zig");
 
 const Array = mlx.mlx_array;
+const INDEXER_Q_TILE: c_int = 512;
 
 /// Compute Lightning Indexer top-`k_top` causal token indices `[T, k_top]` (uint32) in FP32.
+/// Tiles query rows in blocks of `INDEXER_Q_TILE` so score buffers stay bounded (`<= 32 MB` at 16K ctx).
 fn selectIndexerTopk(
     sc: *Scope,
     cfg: *const config.Config,
     ix: *const weights.IndexerWeights,
     x: Array,
     wp_pre: ?Array,
-    k_idx_all: Array,
+    view_k: Array,
+    k_col_offset: c_int,
     offset: c_int,
     t: c_int,
-    t_all: c_int,
 ) !Array {
     const h_idx: c_int = @intCast(cfg.dsa_index_heads);
     const d_idx: c_int = @intCast(cfg.dsa_index_head_dim);
     const k_top: c_int = @intCast(cfg.dsa_topk);
 
-    // q_idx = wq_b(LayerNorm(x, q_input_norm, eps_idx)) -> [T, H_idx, D_idx] f32
+    // q_idx = wq_b(LayerNorm(x, q_input_norm, eps_idx)) -> [T, H_idx, D_idx]
     var qn_raw = mlx.mlx_array_new();
     const q_in = try sc.res(mlx.mlx_fast_layer_norm(&qn_raw, x, ix.q_input_norm_w, ix.q_input_norm_b, cfg.dsa_norm_eps, sc.s), &qn_raw);
     const q_proj = try ix.wq_b.forward(sc, q_in);
-    const q_f32 = if (mlx.mlx_array_dtype(q_proj) == .float32) q_proj else try sc.astype(q_proj, .float32);
-    const q_flat = try sc.reshape(q_f32, &.{ t * h_idx, d_idx });
+    const q_3d = try sc.reshape(q_proj, &.{ t, h_idx, d_idx });
 
-    // k_idx_all: [1, 1, T_all, D_idx] -> [D_idx, T_all] f32
-    const k_2d = try sc.reshape(
-        if (mlx.mlx_array_dtype(k_idx_all) == .float32) k_idx_all else try sc.astype(k_idx_all, .float32),
-        &.{ t_all, d_idx },
-    );
-    const k_t = try sc.transpose(k_2d, &.{ 1, 0 });
-
-    // weights = weights_proj(x) * (1 / sqrt(D_idx * H_idx)) -> [T, H_idx, 1] f32
+    // weights_proj(x) -> [1, T, H_idx]; fused kernel applies `1 / sqrt(D_idx * H_idx)` + causal mask.
     const wp = wp_pre orelse try ix.weights_proj.forward(sc, x);
-    const wp_f32 = if (mlx.mlx_array_dtype(wp) == .float32) wp else try sc.astype(wp, .float32);
     const w_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.dsa_index_head_dim * cfg.dsa_index_heads)));
-    const w_scaled = try sc.reshape(try sc.mulS(wp_f32, w_scale), &.{ t, h_idx, 1 });
 
-    // I[t, s] = sum_h w_scaled[t, h] * ReLU(dot(q[t, h], k[s])) -> [T, T_all] f32
-    const dots = try sc.reshape(try sc.matmul(q_flat, k_t), &.{ t, h_idx, t_all });
-    const acts = try sc.relu(dots);
-    const weighted = try sc.mul(w_scaled, acts);
-    var sum_raw = mlx.mlx_array_new();
-    const scores = try sc.res(mlx.mlx_sum_axis(&sum_raw, weighted, 1, false, sc.s), &sum_raw);
+    if (t <= INDEXER_Q_TILE) {
+        const scores = try kernels.dsaIndexerScores(sc, q_3d, view_k, k_col_offset, wp, w_scale, offset);
+        const neg_scores = try sc.neg(scores);
+        var part_raw = mlx.mlx_array_new();
+        const part = try sc.res(mlx.mlx_argpartition_axis(&part_raw, neg_scores, k_top - 1, -1, sc.s), &part_raw);
+        return sc.slice(part, 1, 0, k_top);
+    }
 
-    // Causal mask: mask positions s > offset + t to -inf.
-    var qp_raw = mlx.mlx_array_new();
-    const q_pos = try sc.reshape(
-        try sc.res(mlx.mlx_arange(&qp_raw, @floatFromInt(offset), @floatFromInt(offset + t), 1.0, .int32, sc.s), &qp_raw),
-        &.{ t, 1 },
-    );
-    var kp_raw = mlx.mlx_array_new();
-    const k_pos = try sc.reshape(
-        try sc.res(mlx.mlx_arange(&kp_raw, 0.0, @floatFromInt(t_all), 1.0, .int32, sc.s), &kp_raw),
-        &.{ 1, t_all },
-    );
-    var mask_raw = mlx.mlx_array_new();
-    const causal_ok = try sc.res(mlx.mlx_less_equal(&mask_raw, k_pos, q_pos, sc.s), &mask_raw);
-    const neg_inf = try sc.scalar(-std.math.inf(f32));
-    var masked_raw = mlx.mlx_array_new();
-    const scores_masked = try sc.res(mlx.mlx_where(&masked_raw, causal_ok, scores, neg_inf, sc.s), &masked_raw);
-
-    // Select top-k_top via argpartition on negated scores.
-    const neg_scores = try sc.neg(scores_masked);
-    var part_raw = mlx.mlx_array_new();
-    const part = try sc.res(mlx.mlx_argpartition_axis(&part_raw, neg_scores, k_top - 1, -1, sc.s), &part_raw);
-    return sc.slice(part, 1, 0, k_top);
+    const n_tiles: usize = @intCast(@divTrunc(t + INDEXER_Q_TILE - 1, INDEXER_Q_TILE));
+    const parts = try sc.a.alloc(Array, n_tiles);
+    defer sc.a.free(parts);
+    var q0: c_int = 0;
+    var ci: usize = 0;
+    while (q0 < t) : (ci += 1) {
+        const q1 = @min(q0 + INDEXER_Q_TILE, t);
+        const q_tile = try sc.slice(q_3d, 0, q0, q1);
+        const w_tile = try sc.slice(wp, 1, q0, q1);
+        const scores = try kernels.dsaIndexerScores(sc, q_tile, view_k, k_col_offset, w_tile, w_scale, offset + q0);
+        const neg_scores = try sc.neg(scores);
+        var part_raw = mlx.mlx_array_new();
+        const part = try sc.res(mlx.mlx_argpartition_axis(&part_raw, neg_scores, k_top - 1, -1, sc.s), &part_raw);
+        parts[ci] = try sc.slice(part, 1, 0, k_top);
+        q0 = q1;
+    }
+    return sc.concat(parts, 0);
 }
 
 /// Forward one DSA Sparse MQA layer for a single slot (`x` `[1, T, hidden]`).
@@ -98,7 +88,6 @@ pub fn forward(
 ) !Array {
     const sh = mlx.getShape(x);
     const t: c_int = sh[1];
-    const act_dt = mlx.mlx_array_dtype(x);
     const h_q: c_int = @intCast(cfg.num_attention_heads);
     const h_kv: c_int = @intCast(cfg.num_key_value_heads);
     const hd: c_int = @intCast(cfg.head_dim);
@@ -131,7 +120,6 @@ pub fn forward(
         v_raw = try w.wv.forward(sc, x);
     }
 
-    const q = try sc.transpose(try sc.reshape(q_raw, &.{ 1, t, h_q, hd }), &.{ 0, 2, 1, 3 });
     const k = try sc.transpose(try sc.reshape(k_raw, &.{ 1, t, h_kv, hd }), &.{ 0, 2, 1, 3 });
     const v = try sc.transpose(try sc.reshape(v_raw, &.{ 1, t, h_kv, hd }), &.{ 0, 2, 1, 3 });
 
@@ -154,23 +142,15 @@ pub fn forward(
     const view_k: Array = .{ .ctx = view.k.ctx };
     const view_v: Array = .{ .ctx = view.v.ctx };
     const t_all: c_int = mlx.getShape(view_k)[2];
-    const k_all = if (spec.dsa_sharing == .full) try sc.slice(view_k, 3, 0, hd) else view_k;
-    const k_idx_all: Array = if (spec.dsa_sharing == .full) try sc.slice(view_k, 3, hd, hd + d_idx) else .{};
 
     // 3. Attention: dense causal SDPA when `T_all <= topk` or `sharing == .off`; sparse top-k MQA otherwise.
     const use_sparse = spec.dsa_sharing != .off and t_all > @as(c_int, @intCast(cfg.dsa_topk));
-    const attn = if (!use_sparse) blk: {
-        if (spec.dsa_sharing == .full) {
-            if (shared_topk.*) |prev| _ = mlx.mlx_array_free(prev);
-            shared_topk.* = null;
-        }
-        var a_raw = mlx.mlx_array_new();
-        break :blk try sc.res(mlx.mlx_fast_scaled_dot_product_attention(&a_raw, q, k_all, view_v, sm_scale, if (t > 1) "causal" else "", none, none, false, sc.s), &a_raw);
-    } else blk: {
-        const k_top: c_int = @intCast(cfg.dsa_topk);
+    if (use_sparse and t > 1) {
+        // Fused sparse MQA prefill: zero k_sel/v_sel/logits/probs materialization, reads packed `view_k` directly.
+        if (h_kv != 1) return error.SparseMultiKvHeadUnsupported;
         const sel: Array = switch (spec.dsa_sharing) {
             .full => sblk: {
-                const idx = try selectIndexerTopk(sc, cfg, &w.indexer.?, x, wp_pre, k_idx_all, @intCast(offset), t, t_all);
+                const idx = try selectIndexerTopk(sc, cfg, &w.indexer.?, x, wp_pre, view_k, hd, @intCast(offset), t);
                 if (shared_topk.*) |prev| _ = mlx.mlx_array_free(prev);
                 shared_topk.* = sc.out(idx);
                 break :sblk idx;
@@ -178,49 +158,47 @@ pub fn forward(
             .shared => shared_topk.* orelse return error.MissingSharedIndexerTopk,
             .off => unreachable,
         };
+        const q_bthd = try sc.reshape(q_raw, &.{ 1, t, h_q, hd });
+        const out_bthd = try kernels.dsaSparseMqaPrefill(sc, q_bthd, view_k, view_v, sel, @intCast(offset), sm_scale);
+        const flat = try sc.reshape(out_bthd, &.{ 1, t, h_q * hd });
+        return w.wo.forward(sc, flat);
+    }
 
-        if (t == 1) {
-            // Decode fast path: gather `[1, h_kv, k_top, hd]` and attend with fused SDPA.
-            const idx_1d = try sc.reshape(sel, &.{k_top});
-            var ks_raw = mlx.mlx_array_new();
-            const k_sel = try sc.res(mlx.mlx_take_axis(&ks_raw, k_all, idx_1d, 2, sc.s), &ks_raw);
-            var vs_raw = mlx.mlx_array_new();
-            const v_sel = try sc.res(mlx.mlx_take_axis(&vs_raw, view_v, idx_1d, 2, sc.s), &vs_raw);
-            var a_raw = mlx.mlx_array_new();
-            break :blk try sc.res(mlx.mlx_fast_scaled_dot_product_attention(&a_raw, q, k_sel, v_sel, sm_scale, "", none, none, false, sc.s), &a_raw);
+    const q = try sc.transpose(try sc.reshape(q_raw, &.{ 1, t, h_q, hd }), &.{ 0, 2, 1, 3 });
+    const k_all = if (spec.dsa_sharing == .full) try sc.slice(view_k, 3, 0, hd) else view_k;
+    const attn = if (!use_sparse) blk: {
+        if (spec.dsa_sharing == .full) {
+            if (shared_topk.*) |prev| _ = mlx.mlx_array_free(prev);
+            shared_topk.* = null;
         }
-
-        // Prefill sparse MQA (O(T * K_top) memory/compute, causal-masked for early rows where pos_t + 1 < K_top).
-        if (h_kv != 1) return error.SparseMultiKvHeadUnsupported;
-        const sel_flat = try sc.reshape(sel, &.{t * k_top});
-        const k_2d = try sc.reshape(k_all, &.{ t_all, hd });
-        const v_2d = try sc.reshape(view_v, &.{ t_all, hd });
+        const k_stride_aligned = spec.dsa_sharing != .full or @rem(hd + d_idx, 8) == 0;
+        if (t > 1 and t_all == @as(c_int, @intCast(offset)) + t and k_stride_aligned) {
+            if (try fusedSdpa256Prefill(sc.s, q, k_all, view_v, sm_scale, 0)) |fa| {
+                break :blk try sc.keep(fa);
+            }
+        }
+        var a_raw = mlx.mlx_array_new();
+        break :blk try sc.res(mlx.mlx_fast_scaled_dot_product_attention(&a_raw, q, k_all, view_v, sm_scale, if (t > 1) "causal" else "", none, none, false, sc.s), &a_raw);
+    } else blk: {
+        // Decode fast path (`t == 1`): gather `[1, h_kv, k_top, hd]` and attend with fused SDPA.
+        const k_top: c_int = @intCast(cfg.dsa_topk);
+        const sel: Array = switch (spec.dsa_sharing) {
+            .full => sblk: {
+                const idx = try selectIndexerTopk(sc, cfg, &w.indexer.?, x, wp_pre, view_k, hd, @intCast(offset), t);
+                if (shared_topk.*) |prev| _ = mlx.mlx_array_free(prev);
+                shared_topk.* = sc.out(idx);
+                break :sblk idx;
+            },
+            .shared => shared_topk.* orelse return error.MissingSharedIndexerTopk,
+            .off => unreachable,
+        };
+        const idx_1d = try sc.reshape(sel, &.{k_top});
         var ks_raw = mlx.mlx_array_new();
-        const k_sel = try sc.astype(try sc.reshape(try sc.res(mlx.mlx_take_axis(&ks_raw, k_2d, sel_flat, 0, sc.s), &ks_raw), &.{ t, 1, k_top, hd }), .float32);
+        const k_sel = try sc.res(mlx.mlx_take_axis(&ks_raw, k_all, idx_1d, 2, sc.s), &ks_raw);
         var vs_raw = mlx.mlx_array_new();
-        const v_sel = try sc.astype(try sc.reshape(try sc.res(mlx.mlx_take_axis(&vs_raw, v_2d, sel_flat, 0, sc.s), &vs_raw), &.{ t, 1, k_top, hd }), .float32);
-
-        const q_t = try sc.astype(try sc.reshape(try sc.transpose(q, &.{ 0, 2, 1, 3 }), &.{ t, h_q, 1, hd }), .float32);
-        const logits = try sc.mulS(try sc.matmul(q_t, try sc.transpose(k_sel, &.{ 0, 1, 3, 2 })), sm_scale); // [T, H_q, 1, K_top]
-
-        // Causal guard: rows with offset + r < K_top - 1 may have future indices in `sel`; mask sel > offset + r.
-        var qp_raw = mlx.mlx_array_new();
-        const q_pos = try sc.reshape(
-            try sc.res(mlx.mlx_arange(&qp_raw, @floatFromInt(@as(c_int, @intCast(offset))), @floatFromInt(@as(c_int, @intCast(offset)) + t), 1.0, .int32, sc.s), &qp_raw),
-            &.{ t, 1, 1, 1 },
-        );
-        const sel_i32 = try sc.reshape(try sc.astype(sel, .int32), &.{ t, 1, 1, k_top });
-        var ok_raw = mlx.mlx_array_new();
-        const ok_mask = try sc.res(mlx.mlx_less_equal(&ok_raw, sel_i32, q_pos, sc.s), &ok_raw);
-        const neg_inf = try sc.scalar(-std.math.inf(f32));
-        var lm_raw = mlx.mlx_array_new();
-        const logits_masked = try sc.res(mlx.mlx_where(&lm_raw, ok_mask, logits, neg_inf, sc.s), &lm_raw);
-
-        var sm_raw = mlx.mlx_array_new();
-        const probs = try sc.res(mlx.mlx_softmax_axis(&sm_raw, logits_masked, -1, true, sc.s), &sm_raw);
-        const out_f32 = try sc.matmul(probs, v_sel); // [T, H_q, 1, hd]
-        const out_4d = try sc.transpose(try sc.reshape(out_f32, &.{ 1, t, h_q, hd }), &.{ 0, 2, 1, 3 });
-        break :blk if (act_dt == .float32) out_4d else try sc.astype(out_4d, act_dt);
+        const v_sel = try sc.res(mlx.mlx_take_axis(&vs_raw, view_v, idx_1d, 2, sc.s), &vs_raw);
+        var a_raw = mlx.mlx_array_new();
+        break :blk try sc.res(mlx.mlx_fast_scaled_dot_product_attention(&a_raw, q, k_sel, v_sel, sm_scale, "", none, none, false, sc.s), &a_raw);
     };
 
     const flat = try sc.reshape(try sc.transpose(attn, &.{ 0, 2, 1, 3 }), &.{ 1, t, h_q * hd });

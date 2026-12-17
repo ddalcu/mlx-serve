@@ -17,6 +17,7 @@ const config = @import("config.zig");
 const weights_mod = @import("weights.zig");
 const vision_mod = @import("vision.zig");
 const mtp_mod = @import("mtp.zig");
+const kernels = @import("kernels.zig");
 
 const testing = std.testing;
 const Array = mlx.mlx_array;
@@ -223,6 +224,304 @@ test "nemochonk forward: full prefill equals split prefill+decode past dsa.topk,
         try testing.expectApproxEqAbs(full_logits[6 * V + j], batch_logits[j], 1e-4);
         try testing.expectApproxEqAbs(serial1[j], batch_logits[V + j], 1e-4);
     }
+}
+
+test "nemochonk forward: prompt_last_row emits [1, V] logits and full [1, T, H] hidden for MTP" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var pack = try conformance.Pack(plugin_mod).open(a);
+    defer pack.close();
+    const m: *plugin_mod.Model = @ptrCast(@alignCast(pack.model));
+    try testing.expect(m.caps.prompt_last_row);
+
+    const tokens = [_]u32{ 3, 17, 5, 42, 9, 61, 12 };
+    const ops = &test_cache.ops;
+    const V: usize = m.cfg.vocab_size;
+    const H: usize = m.cfg.hidden_size;
+
+    var c_all = try test_cache.TestCache.init(a, m.cfg.num_blocks);
+    defer c_all.deinit();
+    var out_all: abi.ForwardOut = .{};
+    try testing.expect(plugin_mod.table.forward(pack.model, &.{
+        .mode = .prefill,
+        .logits = .all_rows,
+        .want_hidden = true,
+        .rows = tokens.len,
+        .tokens = .of(&tokens),
+        .slots = .of(&.{20}),
+        .positions = .of(&.{0}),
+        .caches = .of(&.{c_all.handle()}),
+        .cache_ops = ops,
+    }, &out_all).isOk());
+    const all_logits = try conformance.consumeF32(a, out_all.logits);
+    const all_hidden = try conformance.consumeF32(a, out_all.hidden);
+
+    var c_last = try test_cache.TestCache.init(a, m.cfg.num_blocks);
+    defer c_last.deinit();
+    var out_last: abi.ForwardOut = .{};
+    try testing.expect(plugin_mod.table.forward(pack.model, &.{
+        .mode = .prefill,
+        .logits = .last_row,
+        .want_hidden = true,
+        .rows = tokens.len,
+        .tokens = .of(&tokens),
+        .slots = .of(&.{21}),
+        .positions = .of(&.{0}),
+        .caches = .of(&.{c_last.handle()}),
+        .cache_ops = ops,
+    }, &out_last).isOk());
+    try testing.expectEqualSlices(c_int, &.{ 1, @intCast(V) }, mlx.getShape(.{ .ctx = out_last.logits.ctx }));
+    try testing.expectEqualSlices(c_int, &.{ 1, tokens.len, @intCast(H) }, mlx.getShape(.{ .ctx = out_last.hidden.ctx }));
+    const last_logits = try conformance.consumeF32(a, out_last.logits);
+    const last_hidden = try conformance.consumeF32(a, out_last.hidden);
+
+    for (0..V) |j| try testing.expectApproxEqAbs(all_logits[(tokens.len - 1) * V + j], last_logits[j], 1e-4);
+    for (0..tokens.len * H) |idx| try testing.expectApproxEqAbs(all_hidden[idx], last_hidden[idx], 1e-4);
+}
+
+test "nemochonk forward: tiled indexer (T=530 > 512) full prefill equals two-chunk prefill (520+10)" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var pack = try conformance.Pack(plugin_mod).open(a);
+    defer pack.close();
+    const m: *plugin_mod.Model = @ptrCast(@alignCast(pack.model));
+    const ops = &test_cache.ops;
+    const V: usize = m.cfg.vocab_size;
+
+    var tokens: [530]u32 = undefined;
+    for (&tokens, 0..) |*tok, i| tok.* = @intCast((i * 17 + 3) % V);
+
+    var c_full = try test_cache.TestCache.init(a, m.cfg.num_blocks);
+    defer c_full.deinit();
+    var out_full: abi.ForwardOut = .{};
+    try testing.expect(plugin_mod.table.forward(pack.model, &.{
+        .mode = .prefill,
+        .logits = .last_row,
+        .rows = tokens.len,
+        .tokens = .of(&tokens),
+        .slots = .of(&.{30}),
+        .positions = .of(&.{0}),
+        .caches = .of(&.{c_full.handle()}),
+        .cache_ops = ops,
+    }, &out_full).isOk());
+    const full_last = try conformance.consumeF32(a, out_full.logits);
+
+    var c_chk = try test_cache.TestCache.init(a, m.cfg.num_blocks);
+    defer c_chk.deinit();
+    var out_c0: abi.ForwardOut = .{};
+    try testing.expect(plugin_mod.table.forward(pack.model, &.{
+        .mode = .prefill,
+        .logits = .none,
+        .rows = 520,
+        .tokens = .of(tokens[0..520]),
+        .slots = .of(&.{31}),
+        .positions = .of(&.{0}),
+        .caches = .of(&.{c_chk.handle()}),
+        .cache_ops = ops,
+    }, &out_c0).isOk());
+    var out_c1: abi.ForwardOut = .{};
+    try testing.expect(plugin_mod.table.forward(pack.model, &.{
+        .mode = .prefill,
+        .logits = .last_row,
+        .rows = 10,
+        .tokens = .of(tokens[520..530]),
+        .slots = .of(&.{31}),
+        .positions = .of(&.{520}),
+        .caches = .of(&.{c_chk.handle()}),
+        .cache_ops = ops,
+    }, &out_c1).isOk());
+    const chk_last = try conformance.consumeF32(a, out_c1.logits);
+
+    for (0..V) |j| try testing.expectApproxEqAbs(full_last[j], chk_last[j], 2e-3);
+}
+
+test "nemochonk prefill kernels: gdpConvSiluL2 + gdpHouseholderPrefill + rmsNormGatedPostStrided match exact reference across T=1,4,64,256" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = mlx.gpuStream();
+
+    const H: c_int = 4;
+    const Dk: c_int = 128;
+    const Dv: c_int = 64;
+    const Khh: c_int = 3;
+    const W: c_int = 4;
+    const q_dim = H * Dk;
+    const k_dim = H * Khh * Dk;
+    const v_dim = H * Khh * Dv;
+    const conv_dim = q_dim + k_dim + v_dim;
+    const gate_dim = H * Dv;
+    const all_dim = conv_dim + gate_dim + H + H * Khh;
+
+    var prng = std.Random.DefaultPrng.init(0x5EED_6D9);
+    const rnd = prng.random();
+    const mkRand = struct {
+        fn f(al: std.mem.Allocator, r: std.Random, n: usize, sc_v: f32) ![]f32 {
+            const buf = try al.alloc(f32, n);
+            for (buf) |*x| x.* = (r.float(f32) * 2.0 - 1.0) * sc_v;
+            return buf;
+        }
+    }.f;
+
+    for ([_]c_int{ 1, 4, 64, 256 }) |T| {
+        var sc = Scope.init(testing.allocator, s);
+        defer sc.deinit();
+
+        const prev_f32 = try mkRand(a, rnd, @intCast((W - 1) * conv_dim), 0.4);
+        const all_f32 = try mkRand(a, rnd, @intCast(T * all_dim), 0.4);
+        const cw_f32 = try mkRand(a, rnd, @intCast(conv_dim * W), 0.25);
+        const g_f32 = try mkRand(a, rnd, @intCast(T * H), 0.15);
+        const b_f32 = try mkRand(a, rnd, @intCast(T * H * Khh), 0.4);
+        const st_f32 = try mkRand(a, rnd, @intCast(H * Dv * Dk), 0.3);
+        const nw_f32 = try mkRand(a, rnd, @intCast(H * Dv), 0.8);
+        for (g_f32) |*gv| gv.* = @exp(-@abs(gv.*));
+        for (b_f32) |*bv| bv.* = 1.0 / (1.0 + @exp(-bv.*));
+
+        const prev_conv = try sc.astype(try sc.keep(mlx.mlx_array_new_data(prev_f32.ptr, &[_]c_int{ 1, W - 1, conv_dim }, 3, .float32)), .bfloat16);
+        const all_proj = try sc.astype(try sc.keep(mlx.mlx_array_new_data(all_f32.ptr, &[_]c_int{ 1, T, all_dim }, 3, .float32)), .bfloat16);
+        const conv_w = try sc.keep(mlx.mlx_array_new_data(cw_f32.ptr, &[_]c_int{ conv_dim, W, 1 }, 3, .float32));
+        const g_dec = try sc.keep(mlx.mlx_array_new_data(g_f32.ptr, &[_]c_int{ 1, T, H }, 3, .float32));
+        const beta = try sc.keep(mlx.mlx_array_new_data(b_f32.ptr, &[_]c_int{ 1, T, H, Khh }, 4, .float32));
+        const state_in = try sc.keep(mlx.mlx_array_new_data(st_f32.ptr, &[_]c_int{ 1, H, Dv, Dk }, 4, .float32));
+        const o_norm = try sc.keep(mlx.mlx_array_new_data(nw_f32.ptr, &[_]c_int{ 1, 1, H, Dv }, 4, .float32));
+
+        // Fast prefill/decode fused path.
+        const conv = try kernels.gdpConvSiluL2(&sc, prev_conv, all_proj, conv_w, H, Dk, Dv, Khh);
+        const fast_rec = try kernels.gdpHouseholderPrefill(&sc, conv.q_hat, conv.k_hat, conv.v_act, g_dec, beta, state_in);
+        const fast_out = try kernels.rmsNormGatedPostStrided(&sc, fast_rec.y, all_proj, conv_dim, o_norm, 1e-5, .bfloat16);
+
+        // Exact reference path (concat -> mlx_conv1d -> silu -> gdpHouseholder -> rmsNormGatedPost).
+        const qkv = try sc.slice(all_proj, 2, 0, conv_dim);
+        const gate_raw = try sc.slice(all_proj, 2, conv_dim, conv_dim + gate_dim);
+        const conv_in = try sc.concat(&.{ prev_conv, qkv }, 1);
+        const ref_new_conv = try sc.slice(conv_in, 1, T, T + W - 1);
+        const conv_in_f32 = try sc.astype(conv_in, .float32);
+        var cr = mlx.mlx_array_new();
+        const conv_y = try sc.res(mlx.mlx_conv1d(&cr, conv_in_f32, conv_w, 1, 0, 1, conv_dim, s), &cr);
+        const conv_act = try sc.silu(conv_y);
+        const q_c = try sc.reshape(try sc.slice(conv_act, 2, 0, q_dim), &.{ 1, T, H, Dk });
+        const k_c = try sc.reshape(try sc.slice(conv_act, 2, q_dim, q_dim + k_dim), &.{ 1, T, H, Khh, Dk });
+        const v_c = try sc.reshape(try sc.slice(conv_act, 2, q_dim + k_dim, conv_dim), &.{ 1, T, H, Khh, Dv });
+        const ref_rec = try kernels.gdpHouseholder(&sc, q_c, k_c, v_c, g_dec, beta, state_in, false);
+        const ref_out = try kernels.rmsNormGatedPost(&sc, ref_rec.y, gate_raw, o_norm, 1e-5, .bfloat16);
+
+        const c_st = cosineAndMaxDiff(try readF32Slice(a, conv.new_conv, s), try readF32Slice(a, ref_new_conv, s));
+        const y_st = cosineAndMaxDiff(try readF32Slice(a, fast_rec.y, s), try readF32Slice(a, ref_rec.y, s));
+        const s_st = cosineAndMaxDiff(try readF32Slice(a, fast_rec.state, s), try readF32Slice(a, ref_rec.state, s));
+        const o_st = cosineAndMaxDiff(try readF32Slice(a, fast_out, s), try readF32Slice(a, ref_out, s));
+        try testing.expect(c_st.max_diff == 0.0);
+        try testing.expect(y_st.max_diff < 2e-3 and y_st.cos > 0.99999);
+        try testing.expect(s_st.max_diff < 2e-3 and s_st.cos > 0.99999);
+        try testing.expect(o_st.cos > 0.9999);
+    }
+}
+
+test "nemochonk prefill kernels: dsaSparseMqaPrefill and tiled dsaIndexerScores match exact FP32 reference past topk=2048" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = mlx.gpuStream();
+    var sc = Scope.init(testing.allocator, s);
+    defer sc.deinit();
+
+    // Exact Nano 95B DSA geometry past `dsa_topk = 2048`: T_chunk=64, T_all=2100, offset=2036 (early rows also test causal guard!).
+    const T: c_int = 64;
+    const T_all: c_int = 2100;
+    const offset: c_int = T_all - T;
+    const H_q: c_int = 16;
+    const D: c_int = 256;
+    const H_idx: c_int = 4;
+    const D_idx: c_int = 128;
+    const K_top: c_int = 2048;
+    const D_k_total: c_int = D + D_idx;
+    const sm_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D)));
+    const w_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(D_idx * H_idx)));
+
+    var prng = std.Random.DefaultPrng.init(0xD5A_2048);
+    const rnd = prng.random();
+    const mkRand = struct {
+        fn f(al: std.mem.Allocator, r: std.Random, n: usize, sc_v: f32) ![]f32 {
+            const buf = try al.alloc(f32, n);
+            for (buf) |*x| x.* = (r.float(f32) * 2.0 - 1.0) * sc_v;
+            return buf;
+        }
+    }.f;
+
+    const q_f32 = try mkRand(a, rnd, @intCast(T * H_q * D), 0.3);
+    const kf_f32 = try mkRand(a, rnd, @intCast(T_all * D_k_total), 0.3);
+    const v_f32 = try mkRand(a, rnd, @intCast(T_all * D), 0.3);
+    const qi_f32 = try mkRand(a, rnd, @intCast(T * H_idx * D_idx), 0.3);
+    const wi_f32 = try mkRand(a, rnd, @intCast(T * H_idx), 0.5);
+
+    const q_bf = try sc.astype(try sc.keep(mlx.mlx_array_new_data(q_f32.ptr, &[_]c_int{ 1, T, H_q, D }, 4, .float32)), .bfloat16);
+    const kf_bf = try sc.astype(try sc.keep(mlx.mlx_array_new_data(kf_f32.ptr, &[_]c_int{ 1, 1, T_all, D_k_total }, 4, .float32)), .bfloat16);
+    const v_bf = try sc.astype(try sc.keep(mlx.mlx_array_new_data(v_f32.ptr, &[_]c_int{ 1, 1, T_all, D }, 4, .float32)), .bfloat16);
+    const qi_bf = try sc.astype(try sc.keep(mlx.mlx_array_new_data(qi_f32.ptr, &[_]c_int{ T, H_idx, D_idx }, 3, .float32)), .bfloat16);
+    const wi_bf = try sc.astype(try sc.keep(mlx.mlx_array_new_data(wi_f32.ptr, &[_]c_int{ 1, T, H_idx }, 3, .float32)), .bfloat16);
+
+    // 1. Verify `dsaIndexerScores` against exact FP32 matmul + ReLU + weighted sum + causal mask.
+    const idx_scores = try kernels.dsaIndexerScores(&sc, qi_bf, kf_bf, D, wi_bf, w_scale, offset);
+    const k_idx_ref = try sc.reshape(try sc.astype(try sc.slice(kf_bf, 3, D, D_k_total), .float32), &.{ T_all, D_idx });
+    const q_idx_ref = try sc.reshape(try sc.astype(qi_bf, .float32), &.{ T * H_idx, D_idx });
+    const w_idx_ref = try sc.reshape(try sc.mulS(try sc.astype(wi_bf, .float32), w_scale), &.{ T, H_idx, 1 });
+    const dots = try sc.reshape(try sc.matmul(q_idx_ref, try sc.transpose(k_idx_ref, &.{ 1, 0 })), &.{ T, H_idx, T_all });
+    var sr = mlx.mlx_array_new();
+    const ref_raw_sc = try sc.res(mlx.mlx_sum_axis(&sr, try sc.mul(w_idx_ref, try sc.relu(dots)), 1, false, s), &sr);
+    var qpr = mlx.mlx_array_new();
+    const qp = try sc.reshape(try sc.res(mlx.mlx_arange(&qpr, @floatFromInt(offset), @floatFromInt(offset + T), 1.0, .int32, s), &qpr), &.{ T, 1 });
+    var kpr = mlx.mlx_array_new();
+    const kp = try sc.reshape(try sc.res(mlx.mlx_arange(&kpr, 0.0, @floatFromInt(T_all), 1.0, .int32, s), &kpr), &.{ 1, T_all });
+    var mr = mlx.mlx_array_new();
+    const cm = try sc.res(mlx.mlx_less_equal(&mr, kp, qp, s), &mr);
+    const ninf = try sc.scalar(-std.math.inf(f32));
+    var wr = mlx.mlx_array_new();
+    const ref_idx_sc = try sc.res(mlx.mlx_where(&wr, cm, ref_raw_sc, ninf, s), &wr);
+
+    const got_sc = try readF32Slice(a, idx_scores, s);
+    const want_sc = try readF32Slice(a, ref_idx_sc, s);
+    for (got_sc, want_sc) |g, w_v| {
+        if (std.math.isInf(w_v)) {
+            try testing.expect(std.math.isInf(g) and g < 0);
+        } else {
+            try testing.expectApproxEqAbs(w_v, g, 1e-3);
+        }
+    }
+
+    // 2. Select top-2048 indices and compare `dsaSparseMqaPrefill` against exact FP32 gathered reference!
+    var pr = mlx.mlx_array_new();
+    const part = try sc.res(mlx.mlx_argpartition_axis(&pr, try sc.neg(idx_scores), K_top - 1, -1, s), &pr);
+    const sel = try sc.slice(part, 1, 0, K_top); // [T, 2048]
+
+    const fast_attn = try kernels.dsaSparseMqaPrefill(&sc, q_bf, kf_bf, v_bf, sel, offset, sm_scale);
+
+    // Exact FP32 gathered reference.
+    const sel_flat = try sc.reshape(sel, &.{T * K_top});
+    const k_2d = try sc.reshape(try sc.slice(kf_bf, 3, 0, D), &.{ T_all, D });
+    const v_2d = try sc.reshape(v_bf, &.{ T_all, D });
+    var ksr = mlx.mlx_array_new();
+    const k_sel = try sc.astype(try sc.reshape(try sc.res(mlx.mlx_take_axis(&ksr, k_2d, sel_flat, 0, s), &ksr), &.{ T, 1, K_top, D }), .float32);
+    var vsr = mlx.mlx_array_new();
+    const v_sel = try sc.astype(try sc.reshape(try sc.res(mlx.mlx_take_axis(&vsr, v_2d, sel_flat, 0, s), &vsr), &.{ T, 1, K_top, D }), .float32);
+    const q_t = try sc.astype(try sc.reshape(q_bf, &.{ T, H_q, 1, D }), .float32);
+    const logits = try sc.mulS(try sc.matmul(q_t, try sc.transpose(k_sel, &.{ 0, 1, 3, 2 })), sm_scale);
+    const sel_i32 = try sc.reshape(try sc.astype(sel, .int32), &.{ T, 1, 1, K_top });
+    const qp4 = try sc.reshape(qp, &.{ T, 1, 1, 1 });
+    var okr = mlx.mlx_array_new();
+    const ok = try sc.res(mlx.mlx_less_equal(&okr, sel_i32, qp4, s), &okr);
+    var lmr = mlx.mlx_array_new();
+    const lm = try sc.res(mlx.mlx_where(&lmr, ok, logits, ninf, s), &lmr);
+    var smr = mlx.mlx_array_new();
+    const probs = try sc.res(mlx.mlx_softmax_axis(&smr, lm, -1, true, s), &smr);
+    const ref_attn = try sc.astype(try sc.reshape(try sc.matmul(probs, v_sel), &.{ 1, T, H_q, D }), .bfloat16);
+
+    const a_st = cosineAndMaxDiff(try readF32Slice(a, fast_attn, s), try readF32Slice(a, ref_attn, s));
+    try testing.expect(a_st.cos > 0.9999 and a_st.max_diff < 5e-3);
 }
 
 fn readF32Slice(a: std.mem.Allocator, arr: Array, s: mlx.mlx_stream) ![]f32 {

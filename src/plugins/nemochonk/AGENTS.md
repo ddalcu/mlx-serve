@@ -19,16 +19,21 @@ Flash 422B-A24B (text-only and multimodal Pixtral Vision).
   projected embeddings at `image_token_id` positions via `sdk/vision/splice.zig` before wide-residual stream init.
 - **Wide Residual (`wide_residual.zig`)**: `S = 3` streams; FP32 `sigmoid(read_logit)` readout before RMSNorm (`kernels.wideReadRms`);
   `2*sigmoid(write_logit)` write and `1 - max_forget * sigmoid(-retention_logit)` retention (`kernels.wideWrite`); optional `residual_in_fp32` (Flash).
-- **GDP (`gdp.zig`)**: 6-in-1 fused dense input projection (`in_proj`) + precomputed `exp(A_log)` at load time, FP32 depthwise causal
-  Conv1d (`W = 4`), native single-dispatch 3-step Householder recurrence + optional verify `state_seq` capture (`kernels.gdpHouseholder`),
-  and fused gate-first `RMSNormGated(norm_before_gate=false, silu)` (`kernels.rmsNormGatedPost`).
+- **GDP (`gdp.zig`)**: 6-in-1 fused dense input projection (`in_proj`) + precomputed `exp(A_log)` at load time, fused zero-copy
+  strided FP32 depthwise causal Conv1d (`W = 4`) + SiLU + L2-norm (`kernels.gdpConvSiluL2`), pre-normalized Householder recurrence
+  (`kernels.gdpHouseholderPrefill`, blocked-SRAM prefill for `T >= 16` + fast decode for `T < 16`; `kernels.gdpHouseholder` on
+  `Mode.verify` with `state_seq` capture), and fused strided multi-simdgroup gate-first `RMSNormGated(norm_before_gate=false, silu)`
+  (`kernels.rmsNormGatedPostStrided`).
 - **DSA (`dsa.zig`)**: NoPE Sparse MQA (`1` KV head, `head_dim = 256`) + Lightning Indexer (`q_input_norm` / `k_norm` LayerNorm with bias),
   5-in-1 fused dense input projection (`[wq|wk|wv|ix.wk|ix.weights_proj]`) at load time.
   Packs `[K, k_idx]` into `CacheOps.append` (`k_dim = head_dim + index_head_dim` on `.full` layers, `head_dim` on `.shared`/`.off`).
-  Runs fused causal SDPA when `T_all <= index_topk` or `sharing == .off`, and exact top-`index_topk` causal sparse MQA past it.
+  Runs `sdk/blocks/attention/attn256.zig:fusedSdpa256Prefill` (or fused causal SDPA) when `T_all <= index_topk` or `sharing == .off`,
+  and zero-materialization tiled `kernels.dsaIndexerScores` + `kernels.dsaSparseMqaPrefill` past `index_topk` (keeping `t == 1`
+  `take_axis` + SDPA decode fast path).
 - **FFN & Shortcut Latent MoE (`moe.zig`)**: non-gated `clamped_relu2(z, 16.0) = relu(16 * tanh(z / 16))^2` (`kernels.clampedRelu2`).
   Shortcut router reads pre-mixer `shortcut_in` in FP32 with `score` (Nano) or `logit` (Flash) bias space; weights always use unbiased `sigmoid(logits)`.
-- **Fused Metal Kernels (`kernels.zig`)**: `gdpHouseholder`, `wideReadRms`, `wideWrite`, `clampedRelu2`, `rmsNormGatedPost`, and
+- **Fused Metal Kernels (`kernels.zig`)**: `dsaSparseMqaPrefill`, `dsaIndexerScores`, `gdpConvSiluL2`, `gdpHouseholderPrefill`,
+  `gdpHouseholder`, `wideReadRms`, `wideWrite`, `clampedRelu2`, `rmsNormGatedPostStrided` / `rmsNormGatedPost`, and
   `lmHeadBf16F32` (reads `[V, K]` BF16 weights directly into FP32 logits without a 3.22 GB FP32 head copy), all with exact MLX-ops fallbacks.
 - **MTP (`mtp.zig`)**: implements `SpecHooks.head` (`abi.HeadHooks`) for in-checkpoint `mtp_*` speculative drafting
   (`depth = 3` sequential chaining on post-`mtp_norm` hidden state). Supports `megatron` (`mtp_norm_e`/`mtp_norm_h`) and
