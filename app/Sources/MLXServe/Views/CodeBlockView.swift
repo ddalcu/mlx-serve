@@ -78,11 +78,11 @@ enum CodeTheme {
 /// crosses, and no arithmetic that an emoji can shift.
 enum CodeBlockText {
 
-    static let font = NSFont.monospacedSystemFont(ofSize: CodeBlockLayout.fontSize, weight: .regular)
+    static var font: NSFont { NSFont.monospacedSystemFont(ofSize: CodeBlockLayout.fontSize, weight: .regular) }
 
-    /// The text system's own line height for `font`, resolved once. Every line
-    /// of a code block is this tall — one font, no attachments, no wrapping.
-    static let lineHeight: CGFloat = NSLayoutManager().defaultLineHeight(for: font)
+    /// The text system's own line height for `font`. Every line of a code
+    /// block is this tall — one font, no attachments, no wrapping.
+    static var lineHeight: CGFloat { NSLayoutManager().defaultLineHeight(for: font) }
 
     private static let paragraph: NSParagraphStyle = {
         let p = NSMutableParagraphStyle()
@@ -254,7 +254,7 @@ enum CodeBlockLayout {
     /// The code block's text, on the same ladder as everything else: the
     /// `callout` step, so a block reads at the same size as a chat bubble's
     /// secondary line instead of at a number of its own.
-    static let fontSize = AppType.pointSize(for: .callout)
+    static var fontSize: CGFloat { AppType.pointSize(for: .callout) }
     static let cornerRadius: CGFloat = 10
     static let lineSpacing: CGFloat = 2.5
 }

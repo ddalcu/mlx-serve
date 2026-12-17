@@ -86,9 +86,9 @@ private struct LoadRow: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            Text(verbatim: label).foregroundStyle(.secondary).frame(width: 28, alignment: .leading)
+            Text(verbatim: label).foregroundStyle(.secondary).frame(width: InterfaceTextScale.shared.width(28), alignment: .leading)
             LoadBar(fraction: SystemLoad.fraction(percent), tint: Self.tint(SystemLoad.level(percent)), height: 5)
-            Text(verbatim: value).monospacedDigit().frame(width: 70, alignment: .trailing)
+            Text(verbatim: value).monospacedDigit().frame(width: InterfaceTextScale.shared.width(70), alignment: .trailing)
         }
     }
 
