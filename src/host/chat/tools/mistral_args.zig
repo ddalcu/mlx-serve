@@ -94,7 +94,11 @@ pub fn parseMistralToolCalls(allocator: std.mem.Allocator, text: []const u8, cal
         }
 
         // Unbalanced/repaired JSON bounded by the next `[TOOL_CALLS]` or end of text.
-        const slice_end = if (next_open > after_off) next_open else text.len;
+        // Keep `next_open` even when `next_open == after_off` (empty args directly followed by the next call).
+        const slice_end = if (next_open >= after_off)
+            next_open
+        else
+            (std.mem.indexOfPos(u8, text, after_off, MISTRAL_TOOL_OPEN) orelse text.len);
         const bounded = std.mem.trim(u8, text[after_off..slice_end], " \t\r\n");
         if (bounded.len > 0) {
             if (try normalizeJsonArgs(allocator, bounded)) |args_owned| {
@@ -177,4 +181,74 @@ test "parseMistralToolCalls: truncated call salvages name with empty args" {
     try testing.expectEqual(@as(usize, 1), calls.len);
     try testing.expectEqualStrings("write_file", calls[0].name);
     try testing.expectEqualStrings("{}", calls[0].arguments);
+}
+
+test "parseMistralToolCalls: empty args immediately before next call preserves both calls" {
+    const allocator = testing.allocator;
+    {
+        const text = "[TOOL_CALLS]first[ARGS][TOOL_CALLS]second[ARGS]{}";
+        const calls = (try parseToolCalls(allocator, text)).?;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 2), calls.len);
+        try testing.expectEqualStrings("first", calls[0].name);
+        try testing.expectEqualStrings("{}", calls[0].arguments);
+        try testing.expectEqualStrings("second", calls[1].name);
+        try testing.expectEqualStrings("{}", calls[1].arguments);
+    }
+    {
+        const text = "[TOOL_CALLS]first[ARGS]   \n[TOOL_CALLS]second[ARGS][TOOL_CALLS]third[ARGS]{\"k\":1}";
+        const calls = (try parseToolCalls(allocator, text)).?;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 3), calls.len);
+        try testing.expectEqualStrings("first", calls[0].name);
+        try testing.expectEqualStrings("{}", calls[0].arguments);
+        try testing.expectEqualStrings("second", calls[1].name);
+        try testing.expectEqualStrings("{}", calls[1].arguments);
+        try testing.expectEqualStrings("third", calls[2].name);
+        try testing.expectEqualStrings("{\"k\":1}", calls[2].arguments);
+    }
+}
+
+test "parseToolCalls: forward and reverse dialect nesting between <tool_call> and [TOOL_CALLS]" {
+    const allocator = testing.allocator;
+    // Forward nesting: `<tool_call>` wrapping literal `[TOOL_CALLS]example[ARGS]{}` must not be stolen by Mistral.
+    {
+        const text = "<tool_call>{\"name\":\"write\",\"arguments\":{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}}</tool_call>";
+        const calls = (try parseToolCalls(allocator, text)).?;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("write", calls[0].name);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("[TOOL_CALLS]example[ARGS]{}", parsed.value.object.get("text").?.string);
+    }
+    // Reverse nesting: `[TOOL_CALLS]` wrapping literal `<tool_call>...</tool_call>` must not be stolen by XML/Hermes.
+    {
+        const text = "[TOOL_CALLS]write[ARGS]{\"text\":\"<tool_call>{\\\"name\\\":\\\"example\\\",\\\"arguments\\\":{}}</tool_call>\"}";
+        const calls = (try parseToolCalls(allocator, text)).?;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("write", calls[0].name);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("<tool_call>{\"name\":\"example\",\"arguments\":{}}</tool_call>", parsed.value.object.get("text").?.string);
+    }
+    {
+        const text = "[TOOL_CALLS]write[ARGS]{\"text\":\"<tool_call><function=example><parameter=a>1</parameter></function></tool_call>\"}";
+        const calls = (try parseToolCalls(allocator, text)).?;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("write", calls[0].name);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("<tool_call><function=example><parameter=a>1</parameter></function></tool_call>", parsed.value.object.get("text").?.string);
+    }
+    // Prose mentioning `<tool_call>` followed by a genuine Mistral call still parses via the deferred fallback.
+    {
+        const text = "Unlike <tool_call> tags, calling: [TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\"}";
+        const calls = (try parseToolCalls(allocator, text)).?;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("get_weather", calls[0].name);
+    }
 }

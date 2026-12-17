@@ -4,6 +4,7 @@ const std = @import("std");
 
 const PretokStyle = @import("tokenizer.zig").PretokStyle;
 const IsolatedRuns = @import("tokenizer.zig").IsolatedRuns;
+const unicode_cat = @import("unicode_cat.zig");
 
 /// HF applies the isolating Splits first and the main regex to each piece alone, so no
 /// pre-token crosses a run's edge: `"x  1"` keeps `"  "`, which Llama-3's combined regex splits.
@@ -39,7 +40,7 @@ fn styledPreTokenize(allocator: std.mem.Allocator, text: []const u8, style: Pret
         .gpt2 => gpt2PreTokenize(allocator, text, digit_group, words),
         .llama3 => casedPreTokenize(allocator, text, .llama3, words),
         .cased => casedPreTokenize(allocator, text, .cased, words),
-        .tekken => casedPreTokenize(allocator, text, .tekken, words),
+        .tekken => tekkenPreTokenize(allocator, text, words),
     };
 }
 
@@ -176,48 +177,181 @@ pub fn gpt2PreTokenize(allocator: std.mem.Allocator, text: []const u8, digit_gro
 /// checkpoint's traffic warrants it.
 /// `strict_punct` (`.cased`): branch 4 is ` ?[\p{P}\p{S}]+[\r\n]*`, and a `\p{C}` run no branch takes
 /// is one piece, as HF keeps an unmatched span.
-const CasedMode = enum { llama3, cased, tekken };
+const CasedMode = enum { llama3, cased };
 
 pub fn llama3PreTokenize(allocator: std.mem.Allocator, text: []const u8, strict_punct: bool, words: *std.ArrayList([]const u8)) !void {
     return casedPreTokenize(allocator, text, if (strict_punct) .cased else .llama3, words);
 }
 
+const TekkenCp = struct { cat: unicode_cat.Cat, len: usize };
+
+inline fn tekkenCatAt(text: []const u8, i: usize) TekkenCp {
+    const b = text[i];
+    if (b < 0x80) return .{ .cat = unicode_cat.category(b), .len = 1 };
+    if (decodeCodepoint(text, i)) |c| return .{ .cat = unicode_cat.category(c.cp), .len = c.len };
+    return .{ .cat = .other, .len = 1 };
+}
+
+inline fn isTekkenLetter(cat: unicode_cat.Cat) bool {
+    return cat == .upper or cat == .lower or cat == .caseless_letter;
+}
+
+inline fn isTekkenUpper(cat: unicode_cat.Cat) bool {
+    return cat == .upper or cat == .caseless_letter or cat == .mark;
+}
+
+inline fn isTekkenLower(cat: unicode_cat.Cat) bool {
+    return cat == .lower or cat == .caseless_letter or cat == .mark;
+}
+
+inline fn isTekkenShared(cat: unicode_cat.Cat) bool {
+    return cat == .caseless_letter or cat == .mark;
+}
+
+/// Branch 1: `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+`.
+fn tekkenMatchBranch1(text: []const u8, w0: usize) ?usize {
+    var i = w0;
+    var last_shared_end: ?usize = null;
+    while (i < text.len) {
+        const c = tekkenCatAt(text, i);
+        if (!isTekkenUpper(c.cat)) break;
+        i += c.len;
+        if (isTekkenShared(c.cat)) last_shared_end = i;
+    }
+    const u_end = i;
+    while (i < text.len) {
+        const c = tekkenCatAt(text, i);
+        if (!isTekkenLower(c.cat)) break;
+        i += c.len;
+    }
+    if (i > u_end) return i;
+    return last_shared_end;
+}
+
+/// Branch 2: `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*`.
+fn tekkenMatchBranch2(text: []const u8, w0: usize) ?usize {
+    var i = w0;
+    while (i < text.len) {
+        const c = tekkenCatAt(text, i);
+        if (!isTekkenUpper(c.cat)) break;
+        i += c.len;
+    }
+    if (i == w0) return null;
+    while (i < text.len) {
+        const c = tekkenCatAt(text, i);
+        if (!isTekkenLower(c.cat)) break;
+        i += c.len;
+    }
+    return i;
+}
+
+/// Exact Tekken v15 Branches 1|2 with optional leading `[^\r\n\p{L}\p{N}]?`.
+fn tekkenMatchWord(text: []const u8, start: usize) ?usize {
+    if (start >= text.len) return null;
+    const c0 = tekkenCatAt(text, start);
+    const can_opt = !isTekkenLetter(c0.cat) and c0.cat != .number and text[start] != '\r' and text[start] != '\n';
+    if (can_opt and start + c0.len < text.len) {
+        if (tekkenMatchBranch1(text, start + c0.len)) |end| return end;
+    }
+    if (tekkenMatchBranch1(text, start)) |end| return end;
+    if (can_opt and start + c0.len < text.len) {
+        if (tekkenMatchBranch2(text, start + c0.len)) |end| return end;
+    }
+    if (tekkenMatchBranch2(text, start)) |end| return end;
+    return null;
+}
+
+/// Branch 4: ` ?[^\s\p{L}\p{N}]+[\r\n/]*` using exact Unicode `\p{L}` / `\p{N}` categories.
+fn tekkenMatchPunct(text: []const u8, start: usize) ?usize {
+    if (start >= text.len) return null;
+    var i = if (text[start] == ' ') start + 1 else start;
+    const p_start = i;
+    while (i < text.len) {
+        if (wsAt(text, i)) break;
+        const c = tekkenCatAt(text, i);
+        if (isTekkenLetter(c.cat) or c.cat == .number) break;
+        i += c.len;
+    }
+    if (i == p_start) return null;
+    while (i < text.len and (text[i] == '\r' or text[i] == '\n' or text[i] == '/')) i += 1;
+    return i;
+}
+
+/// Exact Tekken v15 pre-tokenizer using full Unicode General Category tables (`Lu|Lt`, `Ll`, `Lm|Lo`, `M`, `N`)
+/// and single-pass O(n) right-to-left 3-digit grouping.
 pub fn tekkenPreTokenize(allocator: std.mem.Allocator, text: []const u8, words: *std.ArrayList([]const u8)) !void {
-    return casedPreTokenize(allocator, text, .tekken, words);
+    var i: usize = 0;
+    while (i < text.len) {
+        const start = i;
+        if (tekkenMatchWord(text, i)) |new_i| {
+            i = new_i;
+            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            continue;
+        }
+        if (tekkenCatAt(text, i).cat == .number) {
+            var run_end = i;
+            var total: usize = 0;
+            while (run_end < text.len) {
+                const c = tekkenCatAt(text, run_end);
+                if (c.cat != .number) break;
+                run_end += c.len;
+                total += 1;
+            }
+            const n_pieces = (total + 2) / 3;
+            try words.ensureUnusedCapacity(allocator, n_pieces);
+            var chunk_cps: usize = if (total % 3 == 0) 3 else total % 3;
+            while (i < run_end) {
+                const piece_start = i;
+                var taken: usize = 0;
+                while (taken < chunk_cps and i < run_end) : (taken += 1) {
+                    i += tekkenCatAt(text, i).len;
+                }
+                try words.append(allocator, try allocator.dupe(u8, text[piece_start..i]));
+                chunk_cps = 3;
+            }
+            continue;
+        }
+        if (tekkenMatchPunct(text, i)) |new_i| {
+            i = new_i;
+            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            continue;
+        }
+        if (matchWhitespaceWithNewline(text, i)) |new_i| {
+            i = new_i;
+            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            continue;
+        }
+        if (matchTrailingWhitespace(text, i)) |new_i| {
+            i = new_i;
+            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            continue;
+        }
+        if (matchWhitespaceRun(text, i)) |new_i| {
+            i = new_i;
+            try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+            continue;
+        }
+        i += 1;
+        try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+    }
 }
 
 fn casedPreTokenize(allocator: std.mem.Allocator, text: []const u8, mode: CasedMode, words: *std.ArrayList([]const u8)) !void {
     const strict_punct = mode == .cased;
-    const contractions = mode != .tekken;
     var i: usize = 0;
     var gap_end: ?usize = null;
     while (i < text.len) {
         const start = i;
 
         // ── Branches 1+2: optional non-LNN char + cased word (+ optional contraction) ──
-        if (llama3MatchWord(text, i, contractions)) |new_i| {
+        if (llama3MatchWord(text, i, true)) |new_i| {
             i = new_i;
             try words.append(allocator, try allocator.dupe(u8, text[start..i]));
             continue;
         }
 
-        // ── Branch 3: `\p{N}{1,3}` (or Tekken right-to-left `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}`) ──
+        // ── Branch 3: `\p{N}{1,3}` ──
         if (numAt(text, i)) {
-            if (mode == .tekken) {
-                var run_end = i;
-                var total: usize = 0;
-                while (run_end < text.len and numAt(text, run_end)) {
-                    run_end += cpLenAt(text, run_end);
-                    total += 1;
-                }
-                const first: usize = if (total % 3 == 0) 3 else total % 3;
-                var taken: usize = 0;
-                while (taken < first) : (taken += 1) {
-                    i += cpLenAt(text, i);
-                }
-                try words.append(allocator, try allocator.dupe(u8, text[start..i]));
-                continue;
-            }
             i += cpLenAt(text, i);
             var taken: u8 = 1;
             while (taken < 3) : (taken += 1) {
@@ -1005,5 +1139,89 @@ test "pretokenize: ASCII table, 16-byte SIMD run scanners, and truncated UTF-8 b
         for (words.items) |w| try joined.appendSlice(a, w);
         try testing.expectEqualStrings(sample, joined.items);
         try testing.expectEqualStrings(if (style == .gpt2) "aaaaaaaaaaaaaaaa" else "aaaaaaaaaaaaaaaa's", words.items[0]);
+    }
+}
+
+test "tekkenPreTokenize: right-to-left digit grouping for ASCII, multi-byte Unicode, and O(n) 96k run" {
+    const testing = std.testing;
+    const a = testing.allocator;
+
+    const Case = struct { input: []const u8, want: []const []const u8 };
+    const cases = [_]Case{
+        .{ .input = "1", .want = &.{"1"} },
+        .{ .input = "12", .want = &.{"12"} },
+        .{ .input = "123", .want = &.{"123"} },
+        .{ .input = "1234", .want = &.{ "1", "234" } },
+        .{ .input = "12345", .want = &.{ "12", "345" } },
+        .{ .input = "123456", .want = &.{ "123", "456" } },
+        .{ .input = "1234567", .want = &.{ "1", "234", "567" } },
+        .{ .input = "12345678", .want = &.{ "12", "345", "678" } },
+        .{ .input = "123456789", .want = &.{ "123", "456", "789" } },
+        // Multi-byte Unicode `\p{N}`: Arabic-Indic (2-byte UTF-8) and fullwidth (3-byte UTF-8)
+        .{ .input = "١٢٣٤٥", .want = &.{ "١٢", "٣٤٥" } },
+        .{ .input = "１２３４", .want = &.{ "１", "２３４" } },
+        .{ .input = "a1٢３4b", .want = &.{ "a", "1", "٢３4", "b" } },
+    };
+    for (cases) |tc| {
+        var words: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (words.items) |w| a.free(w);
+            words.deinit(a);
+        }
+        try tekkenPreTokenize(a, tc.input, &words);
+        try testing.expectEqual(tc.want.len, words.items.len);
+        for (tc.want, words.items) |w_want, w_got| {
+            try testing.expectEqualStrings(w_want, w_got);
+        }
+    }
+
+    // Large 96,000-digit run: verifies O(n) linear emission without quadratic rescanning.
+    const n_digits: usize = 96_000;
+    const big = try a.alloc(u8, n_digits);
+    defer a.free(big);
+    for (big, 0..) |*ch, idx| ch.* = @intCast('0' + (idx % 10));
+    var big_words: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (big_words.items) |w| a.free(w);
+        big_words.deinit(a);
+    }
+    try tekkenPreTokenize(a, big, &big_words);
+    try testing.expectEqual(@as(usize, n_digits / 3), big_words.items.len);
+    try testing.expectEqualStrings("012", big_words.items[0]);
+    try testing.expectEqualStrings("345", big_words.items[1]);
+    try testing.expectEqualStrings("789", big_words.items[big_words.items.len - 1]);
+}
+
+test "tekkenPreTokenize: exact Unicode case-class boundaries (Cyrillic, Greek, Latin-Ext, titlecase, combining marks)" {
+    const testing = std.testing;
+    const a = testing.allocator;
+
+    const Case = struct { input: []const u8, want: []const []const u8 };
+    const cases = [_]Case{
+        .{ .input = "МоскваРоссия", .want = &.{ "Москва", "Россия" } },
+        .{ .input = "книгаМосква", .want = &.{ "книга", "Москва" } },
+        .{ .input = "ПриветМир", .want = &.{ "Привет", "Мир" } },
+        .{ .input = "АБВгдеЁЖЗ", .want = &.{ "АБВгде", "ЁЖЗ" } },
+        .{ .input = "ΑθήναΕλλάδα", .want = &.{ "Αθήνα", "Ελλάδα" } },
+        .{ .input = "ÜberStraße", .want = &.{ "Über", "Straße" } },
+        .{ .input = "ŁódźWarszawa", .want = &.{ "Łódź", "Warszawa" } },
+        .{ .input = "ǅungla", .want = &.{"ǅungla"} },
+        .{ .input = "AB\u{0301}CD", .want = &.{ "AB\u{0301}", "CD" } },
+        .{ .input = "ABC中DEF", .want = &.{ "ABC中", "DEF" } },
+        .{ .input = "e\u{0301}A", .want = &.{ "e\u{0301}", "A" } },
+        .{ .input = "\u{0301}", .want = &.{"\u{0301}"} },
+        .{ .input = " \u{0301}", .want = &.{" \u{0301}"} },
+    };
+    for (cases) |tc| {
+        var words: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (words.items) |w| a.free(w);
+            words.deinit(a);
+        }
+        try tekkenPreTokenize(a, tc.input, &words);
+        try testing.expectEqual(tc.want.len, words.items.len);
+        for (tc.want, words.items) |w_want, w_got| {
+            try testing.expectEqualStrings(w_want, w_got);
+        }
     }
 }

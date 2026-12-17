@@ -37,7 +37,17 @@ fn dirModelType(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8)
     defer allocator.free(content);
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const mt = sdk_plugin.modelTypeOf(arena.allocator(), content) catch return null;
+    const val = json_text.parseValue(arena.allocator(), content) catch return null;
+    if (val != .object) return null;
+    const root = val.object;
+    var mt = sdk_plugin.modelTypeFromObject(root);
+    if (std.mem.eql(u8, mt, "pixtral")) {
+        if (root.get("text_config")) |tc| if (tc == .object) {
+            if (tc.object.get("model_type")) |tmt| if (tmt == .string and std.mem.eql(u8, tmt.string, "mistral_large5")) {
+                mt = tmt.string;
+            };
+        };
+    }
     return if (mt.len > 0) allocator.dupe(u8, mt) catch null else null;
 }
 
@@ -747,4 +757,37 @@ test "MISTRAL_V15_CHAT_TEMPLATE: renders image placeholders cleanly and sanitize
     try testing.expectEqual(@as(u32, 3), ids[1]);
     try testing.expectEqual(@as(u32, 10), ids[2]);
     try testing.expectEqual(@as(u32, 4), ids[ids.len - 1]);
+}
+
+test "loadChatConfig: pixtral wrapper with mistral_large5 text_config falls back to Mistral v15 template; other pixtral packs unaffected" {
+    const io = testing.io;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+
+    // 1. Pixtral wrapping `text_config.model_type = "mistral_large5"` without tokenizer_config.json -> Mistral v15 fallback.
+    try tmp.dir.createDirPath(io, "flash");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "flash/config.json",
+        .data = "{\"model_type\":\"pixtral\",\"text_config\":{\"model_type\":\"mistral_large5\",\"hidden_size\":64}}",
+    });
+    const flash_dir = try std.fmt.allocPrint(allocator, "{s}/flash", .{path_buf[0..root_len]});
+    defer allocator.free(flash_dir);
+    var cc = try loadChatConfig(io, allocator, flash_dir);
+    defer cc.deinit();
+    try testing.expectEqualStrings(MISTRAL_V15_CHAT_TEMPLATE, cc.chat_template);
+    try testing.expectEqualStrings("<s>", cc.bos_token.?);
+    try testing.expectEqualStrings("</s>", cc.eos_token.?);
+
+    // 2. Unrelated pixtral (`text_config.model_type = "mistral"`) without tokenizer_config.json -> FileNotFound (unaffected).
+    try tmp.dir.createDirPath(io, "other_pixtral");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "other_pixtral/config.json",
+        .data = "{\"model_type\":\"pixtral\",\"text_config\":{\"model_type\":\"mistral\",\"hidden_size\":64}}",
+    });
+    const other_dir = try std.fmt.allocPrint(allocator, "{s}/other_pixtral", .{path_buf[0..root_len]});
+    defer allocator.free(other_dir);
+    try testing.expectError(error.FileNotFound, loadChatConfig(io, allocator, other_dir));
 }

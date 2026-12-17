@@ -963,7 +963,13 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
     const embedding_gemma2_window: u32 = 8192;
     if (embedding_gemma2) meta.max_position_embeddings = if (meta.max_position_embeddings == 0) embedding_gemma2_window else @min(meta.max_position_embeddings, embedding_gemma2_window);
     // These packs ship no template, or one jinja.cpp cannot run; the loader embeds ours (chat.loadChatConfig).
-    const embeds_template = std.mem.eql(u8, mt, "deepseek_v41") or template_load.familyFallbackTemplate(mt) != null;
+    const chat_mt: []const u8 = if (std.mem.eql(u8, mt, "pixtral")) blk: {
+        if (text_cfg) |tc| {
+            if (tc.get("model_type")) |v| if (v == .string and std.mem.eql(u8, v.string, "mistral_large5")) break :blk v.string;
+        }
+        break :blk mt;
+    } else mt;
+    const embeds_template = std.mem.eql(u8, mt, "deepseek_v41") or template_load.familyFallbackTemplate(chat_mt) != null;
     meta.has_chat = (has_chat_template or embeds_template) and !meta.is_encoder;
     meta.has_embedding = meta.is_encoder;
     if (root.get("pooling_mode")) |v| {
@@ -2349,6 +2355,37 @@ test "readStubMeta: a template-less Qwen4 pack chats and thinks on the embedded 
         try std.testing.expectEqual(embedded, m.has_chat);
         try std.testing.expectEqual(embedded, m.has_thinking);
     }
+}
+
+test "readStubMeta: pixtral wrapper with mistral_large5 text_config gets has_chat and has_thinking; other pixtral does not" {
+    const io = std.testing.io;
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+
+    try tmp.dir.createDirPath(io, "flash");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "flash/config.json",
+        .data = "{\"model_type\":\"pixtral\",\"text_config\":{\"model_type\":\"mistral_large5\",\"hidden_size\":64}}",
+    });
+    const flash_dir = try std.fmt.allocPrint(allocator, "{s}/flash", .{path_buf[0..root_len]});
+    defer allocator.free(flash_dir);
+    const fm = readStubMeta(io, allocator, flash_dir);
+    try std.testing.expect(fm.has_chat);
+    try std.testing.expect(fm.has_thinking);
+
+    try tmp.dir.createDirPath(io, "other");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "other/config.json",
+        .data = "{\"model_type\":\"pixtral\",\"text_config\":{\"model_type\":\"mistral\",\"hidden_size\":64}}",
+    });
+    const other_dir = try std.fmt.allocPrint(allocator, "{s}/other", .{path_buf[0..root_len]});
+    defer allocator.free(other_dir);
+    const om = readStubMeta(io, allocator, other_dir);
+    try std.testing.expect(!om.has_chat);
+    try std.testing.expect(!om.has_thinking);
 }
 
 test "config discovery tolerates invalid roots and oversized metadata" {

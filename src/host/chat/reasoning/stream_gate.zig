@@ -233,11 +233,11 @@ pub const ReasoningScan = struct {
     /// Past every marker and the 32-byte partial-close window a stream holds back.
     const window: usize = 64;
 
-    /// No tag has whitespace, `=` or a digit after its `<`; `[` opens only `[THINK]`/`[/THINK]`/`[TOOL_CALLS]`/`[ARGS]`.
+    /// No tag has whitespace, `=` or a digit after its `<`; `[` opens only `[THINK]`/`[/THINK]`/`[TOOL_CALLS]`.
     fn noTagAt(buf: []const u8, lt: usize) bool {
         if (lt + 1 >= buf.len) return false;
         const c = buf[lt + 1];
-        if (buf[lt] == '[') return c != 'T' and c != '/' and c != 'A';
+        if (buf[lt] == '[') return c != 'T' and c != '/';
         return std.ascii.isWhitespace(c) or c == '=' or std.ascii.isDigit(c);
     }
 

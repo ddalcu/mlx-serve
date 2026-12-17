@@ -4,6 +4,8 @@
 
 const std = @import("std");
 const abi = @import("../../abi/plugin.zig");
+const quant_abi = @import("../../abi/quant.zig");
+const sdk_fixture = @import("../../sdk/testing/fixture.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const Scope = @import("../../mlx/scope.zig").Scope;
 const conformance = @import("../../sdk/testing/conformance.zig");
@@ -410,14 +412,14 @@ test "nemochonk prefill kernels: gdpConvSiluL2 + gdpHouseholderPrefill + rmsNorm
         const ref_rec = try kernels.gdpHouseholder(&sc, q_c, k_c, v_c, g_dec, beta, state_in, false);
         const ref_out = try kernels.rmsNormGatedPost(&sc, ref_rec.y, gate_raw, o_norm, 1e-5, .bfloat16);
 
-        const c_st = cosineAndMaxDiff(try readF32Slice(a, conv.new_conv, s), try readF32Slice(a, ref_new_conv, s));
-        const y_st = cosineAndMaxDiff(try readF32Slice(a, fast_rec.y, s), try readF32Slice(a, ref_rec.y, s));
-        const s_st = cosineAndMaxDiff(try readF32Slice(a, fast_rec.state, s), try readF32Slice(a, ref_rec.state, s));
-        const o_st = cosineAndMaxDiff(try readF32Slice(a, fast_out, s), try readF32Slice(a, ref_out, s));
+        const c_st = try cosineAndMaxDiff(try readF32Slice(a, conv.new_conv, s), try readF32Slice(a, ref_new_conv, s));
+        const y_st = try cosineAndMaxDiff(try readF32Slice(a, fast_rec.y, s), try readF32Slice(a, ref_rec.y, s));
+        const s_st = try cosineAndMaxDiff(try readF32Slice(a, fast_rec.state, s), try readF32Slice(a, ref_rec.state, s));
+        const o_st = try cosineAndMaxDiff(try readF32Slice(a, fast_out, s), try readF32Slice(a, ref_out, s));
         try testing.expect(c_st.max_diff == 0.0);
         try testing.expect(y_st.max_diff < 2e-3 and y_st.cos > 0.99999);
         try testing.expect(s_st.max_diff < 2e-3 and s_st.cos > 0.99999);
-        try testing.expect(o_st.cos > 0.9999);
+        try testing.expect(o_st.cos > 0.9999 and o_st.rel_l2 < 0.02);
     }
 }
 
@@ -520,8 +522,112 @@ test "nemochonk prefill kernels: dsaSparseMqaPrefill and tiled dsaIndexerScores 
     const probs = try sc.res(mlx.mlx_softmax_axis(&smr, lm, -1, true, s), &smr);
     const ref_attn = try sc.astype(try sc.reshape(try sc.matmul(probs, v_sel), &.{ 1, T, H_q, D }), .bfloat16);
 
-    const a_st = cosineAndMaxDiff(try readF32Slice(a, fast_attn, s), try readF32Slice(a, ref_attn, s));
-    try testing.expect(a_st.cos > 0.9999 and a_st.max_diff < 5e-3);
+    const a_st = try cosineAndMaxDiff(try readF32Slice(a, fast_attn, s), try readF32Slice(a, ref_attn, s));
+    try testing.expect(a_st.cos > 0.9999 and a_st.max_diff < 5e-3 and a_st.rel_l2 < 0.02);
+}
+
+test "nemochonk weights: partial MoE/GDP/DSA load failure unwinds cleanly without double-free" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const fx = try plugin_mod.conformanceFixture(a);
+    const mem: sdk_fixture.MemDir = .{ .files = fx.files };
+    const pd = mem.packDir();
+    var cfg_bytes: []const u8 = "";
+    var sf_bytes: []const u8 = "";
+    for (fx.files) |f| {
+        if (std.mem.eql(u8, f.name, "config.json")) cfg_bytes = f.bytes;
+        if (std.mem.eql(u8, f.name, "model.safetensors")) sf_bytes = f.bytes;
+    }
+
+    var parsed: abi.Parsed = .{};
+    try testing.expect(config.parse(&pd, .of(cfg_bytes), .{}, null, false, &parsed).isOk());
+    defer config.freeParsed(&parsed);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "model.safetensors", .data = sf_bytes });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const sf_len = try tmp.dir.realPathFile(testing.io, "model.safetensors", &path_buf);
+    const sf_path = path_buf[0..sf_len];
+
+    var wmap = try loadWeightsSingleFile(testing.allocator, sf_path);
+    var res = Resident.adopt(wmap);
+    defer res.deinit();
+    _ = &wmap;
+    const inner = res.source();
+
+    const DropCtx = struct {
+        inner: quant_abi.Source,
+        drop_key: []const u8,
+
+        fn get(ctx_p: ?*anyopaque, name: abi.Str) callconv(.c) abi.Array {
+            const self: *@This() = @ptrCast(@alignCast(ctx_p.?));
+            if (std.mem.eql(u8, name.slice(), self.drop_key)) return .{};
+            return self.inner.tensor(name.slice());
+        }
+    };
+
+    const s = if (mlx.noGpuBackend() or mlx.virtualGpu()) mlx.mlx_default_cpu_stream_new() else mlx.gpuStream();
+    defer if (mlx.noGpuBackend() or mlx.virtualGpu()) {
+        _ = mlx.mlx_stream_free(s);
+    };
+
+    inline for (.{
+        "layers.2.router_biases",
+        "layers.2.experts.3.w2.weight",
+        "layers.0.attention.o_norm.weight",
+        "layers.2.attention.indexer.weights_proj.weight",
+    }) |drop_key| {
+        var dctx: DropCtx = .{ .inner = inner, .drop_key = drop_key };
+        const filtered: quant_abi.Source = .{
+            .ctx = &dctx,
+            .get = &DropCtx.get,
+        };
+        const load_ctx: abi.LoadCtx = .{
+            .model_dir = .of("."),
+            .dir = &pd,
+            .parsed = &parsed,
+            .stream = .{ .ctx = s.ctx },
+            .weights = &filtered,
+            .stream_kind = abi.StreamKind.of(mlx.streamIsGpu(s)),
+        };
+        try testing.expectError(error.MissingWeight, plugin_mod.loadModel(&load_ctx));
+    }
+}
+
+test "nemochonk parity helper: rejects one-sided zeros, length mismatch, and non-finite values" {
+    const z = [_]f32{ 0.0, 0.0 };
+    const nz = [_]f32{ 1.0, 2.0 };
+
+    // Both zero: exact match.
+    const zz = try cosineAndMaxDiff(&z, &z);
+    try testing.expectEqual(@as(f64, 1.0), zz.cos);
+    try testing.expectEqual(@as(f64, 0.0), zz.rel_l2);
+    try testing.expectEqual(@as(f32, 0.0), zz.max_diff);
+
+    // One side all-zero: cos MUST be 0.0 so any cosine threshold fails loudly.
+    const z_nz = try cosineAndMaxDiff(&z, &nz);
+    try testing.expectEqual(@as(f64, 0.0), z_nz.cos);
+    try testing.expectApproxEqAbs(@as(f64, 1.0), z_nz.rel_l2, 1e-12);
+
+    const nz_z = try cosineAndMaxDiff(&nz, &z);
+    try testing.expectEqual(@as(f64, 0.0), nz_z.cos);
+    try testing.expect(std.math.isInf(nz_z.rel_l2) and nz_z.rel_l2 > 0);
+
+    // Non-finite values in either slice must error.
+    const has_nan = [_]f32{ 1.0, std.math.nan(f32) };
+    const has_inf = [_]f32{ 1.0, std.math.inf(f32) };
+    const has_ninf = [_]f32{ -std.math.inf(f32), 2.0 };
+    try testing.expectError(error.NonFiniteParityValue, cosineAndMaxDiff(&has_nan, &nz));
+    try testing.expectError(error.NonFiniteParityValue, cosineAndMaxDiff(&nz, &has_nan));
+    try testing.expectError(error.NonFiniteParityValue, cosineAndMaxDiff(&has_inf, &nz));
+    try testing.expectError(error.NonFiniteParityValue, cosineAndMaxDiff(&nz, &has_ninf));
+
+    // Length mismatch must error.
+    const short = [_]f32{1.0};
+    try testing.expectError(error.LengthMismatch, cosineAndMaxDiff(&short, &nz));
 }
 
 fn readF32Slice(a: std.mem.Allocator, arr: Array, s: mlx.mlx_stream) ![]f32 {
@@ -547,13 +653,17 @@ fn readI32Slice(a: std.mem.Allocator, arr: Array, s: mlx.mlx_stream) ![]i32 {
     return a.dupe(i32, src[0..n]);
 }
 
-fn cosineAndMaxDiff(got: []const f32, want: []const f32) struct { cos: f64, max_diff: f32, rel_l2: f64 } {
+const ParityStats = struct { cos: f64, max_diff: f32, rel_l2: f64 };
+
+fn cosineAndMaxDiff(got: []const f32, want: []const f32) !ParityStats {
+    if (got.len != want.len) return error.LengthMismatch;
     var dot: f64 = 0;
     var ng: f64 = 0;
     var nw: f64 = 0;
     var sq_err: f64 = 0;
     var md: f32 = 0;
     for (got, want) |g, w| {
+        if (!std.math.isFinite(g) or !std.math.isFinite(w)) return error.NonFiniteParityValue;
         dot += @as(f64, g) * @as(f64, w);
         ng += @as(f64, g) * @as(f64, g);
         nw += @as(f64, w) * @as(f64, w);
@@ -561,8 +671,18 @@ fn cosineAndMaxDiff(got: []const f32, want: []const f32) struct { cos: f64, max_
         sq_err += @as(f64, d) * @as(f64, d);
         md = @max(md, @abs(d));
     }
-    const cos = if (ng > 0 and nw > 0) dot / (@sqrt(ng) * @sqrt(nw)) else 1.0;
-    const rel = if (nw > 0) @sqrt(sq_err / nw) else @sqrt(sq_err);
+    const cos: f64 = if (ng > 0 and nw > 0)
+        dot / (@sqrt(ng) * @sqrt(nw))
+    else if (ng == 0 and nw == 0)
+        1.0
+    else
+        0.0;
+    const rel: f64 = if (nw > 0)
+        @sqrt(sq_err / nw)
+    else if (ng == 0)
+        0.0
+    else
+        std.math.inf(f64);
     return .{ .cos = cos, .max_diff = md, .rel_l2 = rel };
 }
 
@@ -676,29 +796,29 @@ fn verifyParityFixture(dir_path: []const u8, label: []const u8) !void {
         if (goldens.get(try std.fmt.bufPrint(&kb, "block_{d}_mixer_out", .{bi}))) |ref_m| {
             const m_got = try readF32Slice(a, mix_tr[bi], s);
             const m_ref = try readF32Slice(a, ref_m, s);
-            const st = cosineAndMaxDiff(m_got, m_ref);
+            const st = try cosineAndMaxDiff(m_got, m_ref);
             if (st.cos < 0.999) std.debug.print("{s} block {d} mixer: cos={d:.6} rel_l2={d:.6} max={d:.6}\n", .{ label, bi, st.cos, st.rel_l2, st.max_diff });
-            try testing.expect(st.cos > 0.999);
+            try testing.expect(st.cos > 0.999 and st.rel_l2 < 0.05);
         }
         if (ffn_tr[bi].ctx != null) if (goldens.get(try std.fmt.bufPrint(&kb, "block_{d}_ffn_out", .{bi}))) |ref_f| {
             const f_got = try readF32Slice(a, ffn_tr[bi], s);
             const f_ref = try readF32Slice(a, ref_f, s);
-            const st = cosineAndMaxDiff(f_got, f_ref);
+            const st = try cosineAndMaxDiff(f_got, f_ref);
             if (st.cos < 0.999) std.debug.print("{s} block {d} ffn: cos={d:.6} rel_l2={d:.6} max={d:.6}\n", .{ label, bi, st.cos, st.rel_l2, st.max_diff });
-            try testing.expect(st.cos > 0.999);
+            try testing.expect(st.cos > 0.999 and st.rel_l2 < 0.05);
         };
         if (str_tr[bi].ctx != null) if (goldens.get(try std.fmt.bufPrint(&kb, "block_{d}_streams", .{bi}))) |ref_s| {
             const s_got = try readF32Slice(a, str_tr[bi], s);
             const s_ref = try readF32Slice(a, ref_s, s);
-            const st = cosineAndMaxDiff(s_got, s_ref);
+            const st = try cosineAndMaxDiff(s_got, s_ref);
             if (st.cos < 0.9995) std.debug.print("{s} block {d} streams: cos={d:.6} rel_l2={d:.6} max={d:.6}\n", .{ label, bi, st.cos, st.rel_l2, st.max_diff });
-            try testing.expect(st.cos > 0.9995);
+            try testing.expect(st.cos > 0.9995 and st.rel_l2 < 0.05);
         };
     }
 
-    const h_stat = cosineAndMaxDiff(got_hidden, want_hidden);
+    const h_stat = try cosineAndMaxDiff(got_hidden, want_hidden);
     std.debug.print("[nemochonk parity {s}] final_hidden: cos={d:.6} rel_l2={d:.6} max_diff={d:.5}\n", .{ label, h_stat.cos, h_stat.rel_l2, h_stat.max_diff });
-    try testing.expect(h_stat.cos > 0.9995);
+    try testing.expect(h_stat.cos > 0.9995 and h_stat.rel_l2 < 0.05);
 
     // 2. Table forward: full prefill logits.
     var c_full2 = try test_cache.TestCache.init(a, m.cfg.num_blocks);
@@ -715,9 +835,9 @@ fn verifyParityFixture(dir_path: []const u8, label: []const u8) !void {
         .cache_ops = ops,
     }, &out_full).isOk());
     const got_full = try conformance.consumeF32(a, out_full.logits);
-    const full_stat = cosineAndMaxDiff(got_full, want_full);
+    const full_stat = try cosineAndMaxDiff(got_full, want_full);
     std.debug.print("[nemochonk parity {s}] logits_full:  cos={d:.6} rel_l2={d:.6} max_diff={d:.5}\n", .{ label, full_stat.cos, full_stat.rel_l2, full_stat.max_diff });
-    try testing.expect(full_stat.cos > 0.9995);
+    try testing.expect(full_stat.cos > 0.9995 and full_stat.rel_l2 < 0.05);
 
     // 3. Table forward: split prefill + multi-step decode vs `logits_step`.
     var c_step = try test_cache.TestCache.init(a, m.cfg.num_blocks);
@@ -755,10 +875,10 @@ fn verifyParityFixture(dir_path: []const u8, label: []const u8) !void {
         @memcpy(step_logits[pos * V ..][0..V], dl);
     }
 
-    const step_stat = cosineAndMaxDiff(step_logits, want_step);
-    const self_stat = cosineAndMaxDiff(step_logits, got_full);
+    const step_stat = try cosineAndMaxDiff(step_logits, want_step);
+    const self_stat = try cosineAndMaxDiff(step_logits, got_full);
     std.debug.print("[nemochonk parity {s}] logits_step:  cos={d:.6} rel_l2={d:.6} max_diff={d:.5} (self full-vs-step max={d:.5})\n", .{ label, step_stat.cos, step_stat.rel_l2, step_stat.max_diff, self_stat.max_diff });
-    try testing.expect(step_stat.cos > 0.9995);
+    try testing.expect(step_stat.cos > 0.9995 and step_stat.rel_l2 < 0.05);
     try testing.expect(self_stat.max_diff < 5e-2);
 
     // Verify top-1 argmax at every position with margin > 0.01 (and within golden top-2 on near-ties).
@@ -901,7 +1021,7 @@ test "nemochonk parity: Pixtral Vision multi-image (56x84 + 84x28) end-to-end ma
         // Verify normalized pixels match golden HWC.
         const got_px = try readF32Slice(a, .{ .ctx = item.pixels.ctx }, s);
         const want_px = try readF32Slice(a, goldens.get(try std.fmt.bufPrint(&kb, "image_{d}_pixels_hwc", .{img_i})).?, s);
-        const px_st = cosineAndMaxDiff(got_px, want_px);
+        const px_st = try cosineAndMaxDiff(got_px, want_px);
         try testing.expect(px_st.max_diff < 1e-5);
 
         // Verify grid & placeholder_rows match golden tokens.
@@ -919,19 +1039,19 @@ test "nemochonk parity: Pixtral Vision multi-image (56x84 + 84x28) end-to-end ma
         const proj_dbg = try m.vision.?.forwardWithDebug(.{ .ctx = item.pixels.ctx }, item.grid[1], item.grid[2], &vtr);
         defer _ = mlx.mlx_array_free(proj_dbg);
 
-        const vit_st = cosineAndMaxDiff(try readF32Slice(a, vtr.vit_out, s), try readF32Slice(a, goldens.get(try std.fmt.bufPrint(&kb, "vision_encoder_out_{d}", .{img_i})).?, s));
-        const mrg_st = cosineAndMaxDiff(try readF32Slice(a, vtr.merged_out, s), try readF32Slice(a, goldens.get(try std.fmt.bufPrint(&kb, "patch_merger_out_{d}", .{img_i})).?, s));
-        try testing.expect(vit_st.cos > 0.999);
-        try testing.expect(mrg_st.cos > 0.999);
+        const vit_st = try cosineAndMaxDiff(try readF32Slice(a, vtr.vit_out, s), try readF32Slice(a, goldens.get(try std.fmt.bufPrint(&kb, "vision_encoder_out_{d}", .{img_i})).?, s));
+        const mrg_st = try cosineAndMaxDiff(try readF32Slice(a, vtr.merged_out, s), try readF32Slice(a, goldens.get(try std.fmt.bufPrint(&kb, "patch_merger_out_{d}", .{img_i})).?, s));
+        try testing.expect(vit_st.cos > 0.999 and vit_st.rel_l2 < 0.05);
+        try testing.expect(mrg_st.cos > 0.999 and mrg_st.rel_l2 < 0.05);
 
         // Also exercise the C-ABI `MediaHooks.tower` entrypoint directly.
         var out_arr: abi.Array = .{};
         try testing.expect(plugin_mod.table.media.?.tower(mp, &item, &out_arr).isOk());
         proj_arrs[img_i] = .{ .ctx = out_arr.ctx };
 
-        const proj_st = cosineAndMaxDiff(try readF32Slice(a, proj_arrs[img_i], s), try readF32Slice(a, goldens.get(try std.fmt.bufPrint(&kb, "projected_image_embeds_{d}", .{img_i})).?, s));
+        const proj_st = try cosineAndMaxDiff(try readF32Slice(a, proj_arrs[img_i], s), try readF32Slice(a, goldens.get(try std.fmt.bufPrint(&kb, "projected_image_embeds_{d}", .{img_i})).?, s));
         std.debug.print("[nemochonk vision img {d}] vit cos={d:.6} merger cos={d:.6} proj cos={d:.6} rel_l2={d:.6}\n", .{ img_i, vit_st.cos, mrg_st.cos, proj_st.cos, proj_st.rel_l2 });
-        try testing.expect(proj_st.cos > 0.999);
+        try testing.expect(proj_st.cos > 0.999 and proj_st.rel_l2 < 0.05);
     }
 
     // 2. Concatenate both images' projected rows into `[1, 9, H]` and run full + chunked multimodal prefill + decode!
@@ -971,12 +1091,12 @@ test "nemochonk parity: Pixtral Vision multi-image (56x84 + 84x28) end-to-end ma
     }, &out_full).isOk());
     const got_hidden = try conformance.consumeF32(a, out_full.hidden);
     const got_full = try conformance.consumeF32(a, out_full.logits);
-    const h_st = cosineAndMaxDiff(got_hidden, want_hidden);
-    const full_st = cosineAndMaxDiff(got_full, want_full);
+    const h_st = try cosineAndMaxDiff(got_hidden, want_hidden);
+    const full_st = try cosineAndMaxDiff(got_full, want_full);
     std.debug.print("[nemochonk vision] final_hidden: cos={d:.6} rel_l2={d:.6}\n", .{ h_st.cos, h_st.rel_l2 });
     std.debug.print("[nemochonk vision] logits_full:  cos={d:.6} rel_l2={d:.6}\n", .{ full_st.cos, full_st.rel_l2 });
-    try testing.expect(h_st.cos > 0.999);
-    try testing.expect(full_st.cos > 0.999);
+    try testing.expect(h_st.cos > 0.999 and h_st.rel_l2 < 0.05);
+    try testing.expect(full_st.cos > 0.999 and full_st.rel_l2 < 0.05);
 
     // Arm B: chunked multimodal prefill (splitting INSIDE the multi-image span to test `media_offset`!) + 3 text decode steps.
     var c_step = try test_cache.TestCache.init(a, m.cfg.num_blocks);
@@ -1033,10 +1153,10 @@ test "nemochonk parity: Pixtral Vision multi-image (56x84 + 84x28) end-to-end ma
         @memcpy(step_logits[pos * V ..][0..V], try conformance.consumeF32(a, out_d.logits));
     }
 
-    const step_st = cosineAndMaxDiff(step_logits, want_step);
-    const self_st = cosineAndMaxDiff(step_logits, got_full);
+    const step_st = try cosineAndMaxDiff(step_logits, want_step);
+    const self_st = try cosineAndMaxDiff(step_logits, got_full);
     std.debug.print("[nemochonk vision] logits_step:  cos={d:.6} rel_l2={d:.6} (chunked+decode vs full max={d:.5})\n", .{ step_st.cos, step_st.rel_l2, self_st.max_diff });
-    try testing.expect(step_st.cos > 0.999);
+    try testing.expect(step_st.cos > 0.999 and step_st.rel_l2 < 0.05);
     try testing.expect(self_st.max_diff < 5e-2);
 
     for (0..tokens.len) |pos| {
@@ -1331,10 +1451,10 @@ test "nemochonk parity: MTP depth=3 drafting, verify rollback, and speculative v
     const got_tp_logits = try conformance.consumeF32(a, out_tp.logits);
     const got_tp_hidden = try readF32Slice(a, tp_hidden_arr, s);
 
-    const tp_h_st = cosineAndMaxDiff(got_tp_hidden, try readF32Slice(a, goldens.get("target_prefill_hidden").?, s));
-    const tp_l_st = cosineAndMaxDiff(got_tp_logits, try readF32Slice(a, goldens.get("target_prefill_logits").?, s));
-    try testing.expect(tp_h_st.cos > 0.9995);
-    try testing.expect(tp_l_st.cos > 0.9995);
+    const tp_h_st = try cosineAndMaxDiff(got_tp_hidden, try readF32Slice(a, goldens.get("target_prefill_hidden").?, s));
+    const tp_l_st = try cosineAndMaxDiff(got_tp_logits, try readF32Slice(a, goldens.get("target_prefill_logits").?, s));
+    try testing.expect(tp_h_st.cos > 0.9995 and tp_h_st.rel_l2 < 0.05);
+    try testing.expect(tp_l_st.cos > 0.9995 and tp_l_st.rel_l2 < 0.05);
     const y0 = argmaxSlice(got_tp_logits[(prompt.len - 1) * V ..][0..V]);
     try testing.expectEqual(@as(u32, @intCast((try readI32Slice(a, goldens.get("target_first_token").?, s))[0])), y0);
 
@@ -1351,10 +1471,14 @@ test "nemochonk parity: MTP depth=3 drafting, verify rollback, and speculative v
         defer sc.deinit();
         const ids_arr = try sc.keep(mlx.mlx_array_new_data(mtp_pre_ids.ptr, &[_]c_int{ 1, @intCast(mtp_pre_ids.len) }, 2, .uint32));
         const mh_all = try mtp_mod.forwardRows(&sc, m, &m.mtp.?, ids_arr, tp_hidden_arr, .{}, 0, ops, c_dbg.handle(), false, &mtr);
-        try testing.expect(cosineAndMaxDiff(try readF32Slice(a, mtr.proj_out, s), try readF32Slice(a, goldens.get("mtp_step0_proj_out").?, s)).cos > 0.999);
-        try testing.expect(cosineAndMaxDiff(try readF32Slice(a, mtr.attn_out, s), try readF32Slice(a, goldens.get("mtp_step0_attn_out").?, s)).cos > 0.999);
-        try testing.expect(cosineAndMaxDiff(try readF32Slice(a, mtr.ffn_out, s), try readF32Slice(a, goldens.get("mtp_step0_ffn_out").?, s)).cos > 0.999);
-        try testing.expect(cosineAndMaxDiff(try readF32Slice(a, mh_all, s), try readF32Slice(a, goldens.get("mtp_prefill_hidden").?, s)).cos > 0.999);
+        const mp_st = try cosineAndMaxDiff(try readF32Slice(a, mtr.proj_out, s), try readF32Slice(a, goldens.get("mtp_step0_proj_out").?, s));
+        const ma_st = try cosineAndMaxDiff(try readF32Slice(a, mtr.attn_out, s), try readF32Slice(a, goldens.get("mtp_step0_attn_out").?, s));
+        const mf_st = try cosineAndMaxDiff(try readF32Slice(a, mtr.ffn_out, s), try readF32Slice(a, goldens.get("mtp_step0_ffn_out").?, s));
+        const mh_st = try cosineAndMaxDiff(try readF32Slice(a, mh_all, s), try readF32Slice(a, goldens.get("mtp_prefill_hidden").?, s));
+        try testing.expect(mp_st.cos > 0.999 and mp_st.rel_l2 < 0.05);
+        try testing.expect(ma_st.cos > 0.999 and ma_st.rel_l2 < 0.05);
+        try testing.expect(mf_st.cos > 0.999 and mf_st.rel_l2 < 0.05);
+        try testing.expect(mh_st.cos > 0.999 and mh_st.rel_l2 < 0.05);
     }
 
     // Exercise C-ABI `HeadHooks.forward` for Round 0 prefill + depth=3 sequential drafting.
@@ -1393,11 +1517,11 @@ test "nemochonk parity: MTP depth=3 drafting, verify rollback, and speculative v
         const got_h = try readF32Slice(a, cur_h, s);
         const got_l = try readF32Slice(a, l_arr, s);
         var kb: [64]u8 = undefined;
-        const h_st = cosineAndMaxDiff(got_h, try readF32Slice(a, goldens.get(try std.fmt.bufPrint(&kb, "mtp_draft_step{d}_hidden", .{step_k})).?, s));
-        const l_st = cosineAndMaxDiff(got_l, try readF32Slice(a, goldens.get(try std.fmt.bufPrint(&kb, "mtp_draft_step{d}_logits", .{step_k})).?, s));
+        const h_st = try cosineAndMaxDiff(got_h, try readF32Slice(a, goldens.get(try std.fmt.bufPrint(&kb, "mtp_draft_step{d}_hidden", .{step_k})).?, s));
+        const l_st = try cosineAndMaxDiff(got_l, try readF32Slice(a, goldens.get(try std.fmt.bufPrint(&kb, "mtp_draft_step{d}_logits", .{step_k})).?, s));
         std.debug.print("[nemochonk mtp R0 step {d}] hidden cos={d:.6} logits cos={d:.6}\n", .{ step_k, h_st.cos, l_st.cos });
-        try testing.expect(h_st.cos > 0.999);
-        try testing.expect(l_st.cos > 0.999);
+        try testing.expect(h_st.cos > 0.999 and h_st.rel_l2 < 0.05);
+        try testing.expect(l_st.cos > 0.999 and l_st.rel_l2 < 0.05);
         r0_drafts[step_k] = argmaxSlice(got_l);
         try testing.expectEqual(@as(u32, @intCast(want_r0_drafts[step_k])), r0_drafts[step_k]);
     }
@@ -1419,8 +1543,10 @@ test "nemochonk parity: MTP depth=3 drafting, verify rollback, and speculative v
     const v_hid_arr: Array = .{ .ctx = out_v.hidden.ctx };
     defer _ = mlx.mlx_array_free(v_hid_arr);
     const got_v_logits = try conformance.consumeF32(a, out_v.logits);
-    try testing.expect(cosineAndMaxDiff(got_v_logits, try readF32Slice(a, goldens.get("target_verify_logits").?, s)).cos > 0.9995);
-    try testing.expect(cosineAndMaxDiff(try readF32Slice(a, v_hid_arr, s), try readF32Slice(a, goldens.get("target_verify_hidden").?, s)).cos > 0.9995);
+    const vl_st = try cosineAndMaxDiff(got_v_logits, try readF32Slice(a, goldens.get("target_verify_logits").?, s));
+    const vh_st = try cosineAndMaxDiff(try readF32Slice(a, v_hid_arr, s), try readF32Slice(a, goldens.get("target_verify_hidden").?, s));
+    try testing.expect(vl_st.cos > 0.9995 and vl_st.rel_l2 < 0.05);
+    try testing.expect(vh_st.cos > 0.9995 and vh_st.rel_l2 < 0.05);
 
     const accept_count: u32 = @intCast((try readI32Slice(a, goldens.get("round1_accept_count").?, s))[0]);
     const bonus_tok: u32 = @intCast((try readI32Slice(a, goldens.get("round1_bonus_token").?, s))[0]);
@@ -1466,11 +1592,11 @@ test "nemochonk parity: MTP depth=3 drafting, verify rollback, and speculative v
         const got_h = try readF32Slice(a, cur_h, s);
         const got_l = try readF32Slice(a, l_arr, s);
         var kb: [64]u8 = undefined;
-        const h_st = cosineAndMaxDiff(got_h, try readF32Slice(a, goldens.get(try std.fmt.bufPrint(&kb, "round1_draft_step{d}_hidden", .{step_k})).?, s));
-        const l_st = cosineAndMaxDiff(got_l, try readF32Slice(a, goldens.get(try std.fmt.bufPrint(&kb, "round1_draft_step{d}_logits", .{step_k})).?, s));
+        const h_st = try cosineAndMaxDiff(got_h, try readF32Slice(a, goldens.get(try std.fmt.bufPrint(&kb, "round1_draft_step{d}_hidden", .{step_k})).?, s));
+        const l_st = try cosineAndMaxDiff(got_l, try readF32Slice(a, goldens.get(try std.fmt.bufPrint(&kb, "round1_draft_step{d}_logits", .{step_k})).?, s));
         std.debug.print("[nemochonk mtp R1 step {d}] hidden cos={d:.6} logits cos={d:.6}\n", .{ step_k, h_st.cos, l_st.cos });
-        try testing.expect(h_st.cos > 0.999);
-        try testing.expect(l_st.cos > 0.999);
+        try testing.expect(h_st.cos > 0.999 and h_st.rel_l2 < 0.05);
+        try testing.expect(l_st.cos > 0.999 and l_st.rel_l2 < 0.05);
         r1_drafts[step_k] = argmaxSlice(got_l);
         try testing.expectEqual(@as(u32, @intCast(want_r1_drafts[step_k])), r1_drafts[step_k]);
     }

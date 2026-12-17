@@ -8,7 +8,6 @@ const CTRL_TOOL_OPEN = @import("../reasoning/think_tags.zig").CTRL_TOOL_OPEN;
 const CTRL_TOOL_CLOSE = @import("../reasoning/think_tags.zig").CTRL_TOOL_CLOSE;
 const CTRL_TURN_END = @import("../reasoning/think_tags.zig").CTRL_TURN_END;
 const MISTRAL_TOOL_OPEN = @import("../reasoning/think_tags.zig").MISTRAL_TOOL_OPEN;
-const MISTRAL_ARGS_SEP = @import("../reasoning/think_tags.zig").MISTRAL_ARGS_SEP;
 const parseToolCalls = @import("parse.zig").parseToolCalls;
 const classifyHermesOpener = @import("hermes.zig").classifyHermesOpener;
 const inklingIsNameChar = @import("inkling.zig").inklingIsNameChar;
@@ -36,7 +35,6 @@ const tool_markup_openers = [_][]const u8{
     CTRL_TOOL_CLOSE,
     CTRL_TURN_END,
     MISTRAL_TOOL_OPEN,
-    MISTRAL_ARGS_SEP,
 };
 
 /// Earliest index of Anthropic-style `<function_calls>` / `<invoke …>` markup, or null. Like MiniCPM5's,
@@ -317,4 +315,18 @@ test "trimLeakedToolMarkup: bare Hermes <function= cuts leaked markup and preser
     try testing.expect(!streamShouldBufferForTools("The syntax <function=> in HTML prose stays untouched."));
     try testing.expect((try parseToolCalls(testing.allocator, prose)) == null);
     try testing.expectEqualStrings(prose, trimLeakedToolMarkup(prose));
+}
+
+test "trimLeakedToolMarkup and stream gate: standalone [ARGS] prose stays intact while [TOOL_CALLS] is cut" {
+    const streamShouldBufferForTools = @import("../reasoning/stream_gate.zig").streamShouldBufferForTools;
+    const prose = "Usage: cmd [ARGS]... and flags";
+    try testing.expectEqualStrings(prose, trimLeakedToolMarkup(prose));
+    try testing.expect(!streamShouldBufferForTools(prose));
+    // Streaming chunk-by-chunk across `[ARGS]` must never hold or truncate prose.
+    var i: usize = 1;
+    while (i <= prose.len) : (i += 1) {
+        try testing.expect(!streamShouldBufferForTools(prose[0..i]));
+    }
+    try testing.expectEqualStrings("Prefix.", trimLeakedToolMarkup("Prefix.\n[TOOL_CALLS]broken_fn[ARGS]{"));
+    try testing.expect(streamShouldBufferForTools("Prefix.\n[TOOL_CALLS]broken_fn[ARGS]{"));
 }

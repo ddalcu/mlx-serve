@@ -916,16 +916,16 @@ test "tokenizerDir: the root's tokenizer.json, else tokenizer-compat/ when only 
 fn buildMiniTekkenJson(a: std.mem.Allocator) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(a);
-    try buf.appendSlice(a, "{\"config\":{\"version\":\"v15\",\"default_num_special_tokens\":1000,\"default_vocab_size\":1264},\"vocab\":[");
+    try buf.appendSlice(a, "{\"config\":{\"version\":\"v15\",\"default_num_special_tokens\":1000,\"default_vocab_size\":1269},\"vocab\":[");
     const enc = std.base64.standard.Encoder;
-    var b64: [16]u8 = undefined;
+    var b64: [32]u8 = undefined;
     for (0..256) |b| {
         if (b > 0) try buf.append(a, ',');
         const single = [_]u8{@intCast(b)};
         const s = enc.encode(&b64, &single);
         try buf.print(a, "{{\"rank\":{d},\"token_bytes\":\"{s}\"}}", .{ b, s });
     }
-    const extras = [_][]const u8{ "he", "ll", "lo", "llo", "hello", " world", "12", "345" };
+    const extras = [_][]const u8{ "he", "ll", "lo", "llo", "hello", " world", "12", "345", "Москва", "Россия", "книга", "Αθήνα", "Ελλάδα" };
     for (extras, 0..) |tok, idx| {
         const s = enc.encode(&b64, tok);
         try buf.print(a, ",{{\"rank\":{d},\"token_bytes\":\"{s}\"}}", .{ 256 + idx, s });
@@ -978,6 +978,18 @@ test "parseTekkenContent: ID offset, rank BPE, RTL digits, specials, and round-t
     const num = try tok.encode(a, "12345");
     defer a.free(num);
     try std.testing.expectEqualSlices(u32, &.{ 1262, 1263 }, num);
+
+    // Unicode General Category case boundaries: "МоскваРоссия" -> ["Москва"(1264), "Россия"(1265)],
+    // "книгаМосква" -> ["книга"(1266), "Москва"(1264)], "ΑθήναΕλλάδα" -> ["Αθήνα"(1267), "Ελλάδα"(1268)].
+    const ru1 = try tok.encode(a, "МоскваРоссия");
+    defer a.free(ru1);
+    try std.testing.expectEqualSlices(u32, &.{ 1264, 1265 }, ru1);
+    const ru2 = try tok.encode(a, "книгаМосква");
+    defer a.free(ru2);
+    try std.testing.expectEqualSlices(u32, &.{ 1266, 1264 }, ru2);
+    const gr = try tok.encode(a, "ΑθήναΕλλάδα");
+    defer a.free(gr);
+    try std.testing.expectEqualSlices(u32, &.{ 1267, 1268 }, gr);
 
     // Specials + round-trip decode
     const prompt = "<s>[INST]hello world[/INST][THINK]hell[/THINK][TOOL_CALLS]hello[ARGS]{}</s>";

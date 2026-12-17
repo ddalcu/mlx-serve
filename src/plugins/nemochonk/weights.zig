@@ -825,13 +825,15 @@ pub fn loadTrunk(ctx: *const abi.LoadCtx, cfg: *const config.Config) !TrunkWeigh
 
                     // Router gate weight kept as FP32 `[H, E]` (pre-transposed) for FP32 router compute.
                     const gk = r.findKey(&kb, ffn_prefixes, "gate.weight") catch try r.findKey(&kb, ffn_prefixes, "mlp.gate.weight");
-                    const gf = try r.shareF32(gk);
-                    defer _ = mlx.mlx_array_free(gf);
-                    var gt = mlx.mlx_array_new();
-                    errdefer _ = mlx.mlx_array_free(gt);
-                    try mlx.check(mlx.mlx_transpose_axes(&gt, gf, &[_]c_int{ 1, 0 }, 2, s));
-                    try mlx.check(mlx.mlx_array_eval(gt));
-                    mw.gate_f32_t = gt;
+                    mw.gate_f32_t = gblk: {
+                        const gf = try r.shareF32(gk);
+                        defer _ = mlx.mlx_array_free(gf);
+                        var gt = mlx.mlx_array_new();
+                        errdefer _ = mlx.mlx_array_free(gt);
+                        try mlx.check(mlx.mlx_transpose_axes(&gt, gf, &[_]c_int{ 1, 0 }, 2, s));
+                        try mlx.check(mlx.mlx_array_eval(gt));
+                        break :gblk gt;
+                    };
 
                     if (cfg.use_load_balancing_bias) {
                         const bk = r.findKey(&kb, ffn_prefixes, "router_biases") catch try r.findKey(&kb, ffn_prefixes, "mlp.router_biases");

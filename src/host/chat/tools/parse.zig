@@ -35,6 +35,49 @@ const parseHermesToolCall = @import("hermes.zig").parseHermesToolCall;
 const parseMiniCpm5ToolCalls = @import("minicpm5.zig").parseMiniCpm5ToolCalls;
 const parseCtrlToolCalls = @import("ctrl_tags.zig").parseCtrlToolCalls;
 const parseMistralToolCalls = @import("mistral_args.zig").parseMistralToolCalls;
+const MISTRAL_TOOL_OPEN = @import("../reasoning/think_tags.zig").MISTRAL_TOOL_OPEN;
+const CTRL_TOOL_OPEN = @import("../reasoning/think_tags.zig").CTRL_TOOL_OPEN;
+const FUNCTION_CALLS_TAG = @import("invoke.zig").FUNCTION_CALLS_TAG;
+
+/// Earliest offset in `text` of any non-Mistral tool-call opener, or null.
+/// Prevents `[TOOL_CALLS]` inside another dialect's payload from stealing the outer call
+/// while still letting an outer `[TOOL_CALLS]` call win over embedded `<tool_call>` text.
+fn earliestNonMistralOpener(text: []const u8) ?usize {
+    var best = earliestIndexOfAny(text, 0, &.{
+        "<|tool_call>",
+        "<|tool_call_start|>",
+        CTRL_TOOL_OPEN,
+        "<｜DSML｜",
+        "<atem:",
+        "<function=",
+        FUNCTION_CALLS_TAG,
+        INKLING_INVOKE_TAG,
+    });
+    var scan: usize = 0;
+    while (std.mem.indexOfPos(u8, text, scan, "<tool")) |p| {
+        const after = p + "<tool".len;
+        if (after < text.len) {
+            const c = text[after];
+            if (c == '>' or c == ' ' or c == '\t' or c == '\n' or c == '_' or c == '|') {
+                if (best == null or p < best.?) best = p;
+                break;
+            }
+        }
+        scan = after;
+    }
+    inline for (.{ "<function", BARE_INVOKE.invoke }) |tag| {
+        var s: usize = 0;
+        while (std.mem.indexOfPos(u8, text, s, tag)) |p| {
+            const after = p + tag.len;
+            if (after < text.len and std.ascii.isWhitespace(text[after])) {
+                if (best == null or p < best.?) best = p;
+                break;
+            }
+            s = after;
+        }
+    }
+    return best;
+}
 
 /// Parse tool calls from model output text.
 pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]ParsedToolCall {
@@ -97,21 +140,31 @@ pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]Parsed
     // DeepSeek-V4 native DSML (`<｜DSML｜invoke …>`): distinctive fullwidth-bar
     // marker no other family emits, and the generic `<tool` scan never sees
     // it (the byte before "tool_calls" is `｜`, not `<`).
-    try parseDsmlToolCalls(allocator, effective_text, &calls);
+    // Mistral v11+ / v15 (`[TOOL_CALLS]<name>[ARGS]{...}`): runs before other tag
+    // dialects only when `[TOOL_CALLS]` is the earliest opener; otherwise deferred
+    // until after outer tag dialects have run so embedded `[TOOL_CALLS]` text inside
+    // another dialect's JSON arguments cannot steal the call.
+    if (calls.items.len == 0) {
+        if (std.mem.indexOf(u8, effective_text, MISTRAL_TOOL_OPEN)) |mistral_pos| {
+            const other_pos = earliestNonMistralOpener(effective_text);
+            if (other_pos == null or mistral_pos < other_pos.?) {
+                try parseMistralToolCalls(allocator, effective_text, &calls);
+            }
+        }
+    }
+    if (calls.items.len == 0) try parseDsmlToolCalls(allocator, effective_text, &calls);
     // Control-tag JSON tool calls (`<ctrl3>{"name":...,"arguments":...}<ctrl4>`).
-    try parseCtrlToolCalls(allocator, effective_text, &calls);
-    // Mistral v11+ / v15 tool calls (`[TOOL_CALLS]<name>[ARGS]{...}`).
-    try parseMistralToolCalls(allocator, effective_text, &calls);
+    if (calls.items.len == 0) try parseCtrlToolCalls(allocator, effective_text, &calls);
     // LFM2.5 pythonic (`<|tool_call_start|>[fn(a='x')]<|tool_call_end|>`):
     // distinctive marker no other family emits, and the generic `<tool` scan
     // never sees it (the opener is `<|tool_call_start|>`, not `<|tool_call>`).
-    try parsePythonicToolCalls(allocator, effective_text, &calls);
+    if (calls.items.len == 0) try parsePythonicToolCalls(allocator, effective_text, &calls);
     // Hy3 (Hunyuan 3) SUFFIXED tag format is tried FIRST among the tag
     // families: its wrapper (`<tool_calls:opensource>`) would also trip the
     // generic `<tool` scan below, which would misread the non-JSON
     // arg_key/arg_value body. When it matched, the generic scans are skipped
     // but the shared safety net at the bottom still runs.
-    try parseHy3ToolCalls(allocator, effective_text, &calls);
+    if (calls.items.len == 0) try parseHy3ToolCalls(allocator, effective_text, &calls);
     var search_pos: usize = if (calls.items.len > 0) effective_text.len else 0;
     while (search_pos < effective_text.len) {
         const rel = std.mem.indexOf(u8, effective_text[search_pos..], "<tool") orelse break;
@@ -495,6 +548,8 @@ pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]Parsed
     // Anthropic's `<invoke>` is another family's dialect, so it runs after every native one:
     // inside one of their parameter values it is payload, never the call.
     if (calls.items.len == 0) try parseInvokeToolCalls(allocator, effective_text, &calls, BARE_INVOKE);
+    // Deferred Mistral fallback: fires when an earlier non-Mistral opener in prose failed to parse.
+    if (calls.items.len == 0) try parseMistralToolCalls(allocator, effective_text, &calls);
 
     // If no <tool_call> tags, try to find raw JSON tool call(s). Never on
     // text carrying the Inkling invoke marker: that format OWNED the parse,
