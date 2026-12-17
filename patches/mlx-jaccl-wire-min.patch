@@ -1,0 +1,15 @@
+diff --git a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h b/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
+index 5a9df2b..e753a26 100644
+--- a/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
++++ b/mlx/distributed/jaccl/lib/jaccl/mesh_impl.h
+@@ -14,7 +14,9 @@
+ constexpr int MESH_MAX_PEERS = 8;
+ constexpr int MESH_PIPELINE = 2;
+ constexpr int64_t MAX_BUFFER_SIZE = FRAME_SIZE * (1 << (BUFFER_SIZES - 1));
+-constexpr size_t MESH_MULTI_WIRE_MIN_BYTES = 512 * 1024;
++// Messages this size and up are split across every cable to a peer: mlx-serve keeps its 2.6 MB prompt span sums on
++// one cable and splits the 84 MB MoE sums.
++constexpr size_t MESH_MULTI_WIRE_MIN_BYTES = 4 * 1024 * 1024;
+ constexpr int WIDE_PIPELINE = 2;
+ constexpr size_t WIDE_CHUNK_BYTES = 1920 * 1024;
+ constexpr size_t WIDE_MIN_BYTES = 16 * 1024 * 1024;

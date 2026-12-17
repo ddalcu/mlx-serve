@@ -170,7 +170,13 @@ pub const Caps = packed struct(u64) {
     /// at its hook site (`residual_stream_post_layer` or `hc_fold_pre_engram`) and fails when it does not fit. Without
     /// it the host refuses a model that has a vector armed, by name, before reading a weight: never served bare.
     glp: bool = false,
-    _: u26 = 0,
+    /// On a tensor pair: re-pick the prefill chunk width at every chunk boundary (`prefill_interleave.companyWidth`).
+    /// Set it when each chunk reads all experts, so narrow chunks cost almost as much as wide ones.
+    prefill_width_follows_company: bool = false,
+    /// On a tensor pair: successive prompt chunks reuse the same MLX allocation sizes, so the pool stays between them and
+    /// through the last-token step.
+    prefill_keep_pool: bool = false,
+    _: u24 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -1538,15 +1544,21 @@ test "abi plugin: caps fit one word with the generic defaults" {
     try testing.expect(c.prefix_cache and c.batch_per_slot_attn and c.batch_pads_kv and !c.batches_decode);
 }
 
-// Bar: `folds_prompt_tail` follows `lora`, `batches_prefill` follows it, and `glp` follows both, so a caps word from a
-// plugin built before them reads them unset, and no bit after them is a cap.
+// A plugin built through lora leaves every later capability unset.
 test "abi plugin: an older plugin's caps word ends at lora, and reads folds_prompt_tail unset" {
     try testing.expectEqual(@bitOffsetOf(Caps, "lora") + 1, @bitOffsetOf(Caps, "folds_prompt_tail"));
     try testing.expectEqual(@bitOffsetOf(Caps, "folds_prompt_tail") + 1, @bitOffsetOf(Caps, "batches_prefill"));
     try testing.expectEqual(@bitOffsetOf(Caps, "batches_prefill") + 1, @bitOffsetOf(Caps, "glp"));
-    try testing.expectEqual(@bitOffsetOf(Caps, "glp") + 1, @bitOffsetOf(Caps, "_"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "glp") + 1, @bitOffsetOf(Caps, "prefill_width_follows_company"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "folds_prompt_tail")) - 1);
-    try testing.expect(older.lora and !older.folds_prompt_tail and !older.batches_prefill and !older.glp);
+    try testing.expect(older.lora and !older.folds_prompt_tail and !older.batches_prefill and !older.glp and !older.prefill_width_follows_company and !older.prefill_keep_pool);
+}
+
+test "abi plugin: an older plugin's caps word ends at glp, and reads the prefill width and pool caps unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "prefill_width_follows_company") + 1, @bitOffsetOf(Caps, "prefill_keep_pool"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "prefill_keep_pool") + 1, @bitOffsetOf(Caps, "_"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "prefill_width_follows_company")) - 1);
+    try testing.expect(older.glp and !older.prefill_width_follows_company and !older.prefill_keep_pool);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {

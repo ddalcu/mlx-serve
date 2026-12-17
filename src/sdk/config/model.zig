@@ -1,6 +1,7 @@
 const std = @import("std");
 const fp8_grid = @import("../quant/fp8_block128_gemv.zig");
 const env = @import("../../env.zig");
+const wide_tail = @import("wide_tail.zig");
 const builtin = @import("builtin");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../util/log.zig");
@@ -1031,11 +1032,55 @@ pub const ModelConfig = struct {
         return if (self.isDsv41()) 8192 else 0;
     }
 
-    /// `width` no wider than `prefillChunkMax`, an explicit `--prefill-chunk` included. A model that sizes its own
-    /// passes (`pass_rows`) runs its pinned pass.
-    pub fn cappedPrefillChunk(self: *const ModelConfig, width: usize) usize {
+    /// Only an explicit request can widen a chunk past the ladder cap: a DeepSeek-V4.1 tensor pair's to 65536 rows,
+    /// which its sequence split runs in halves of up to 32768 rows.
+    pub fn prefillChunkAskMax(self: *const ModelConfig) u32 {
+        return if (self.dsv41TensorPair()) 65536 else self.prefillChunkMax();
+    }
+
+    /// A tensor pair: the model split by `--dist tensor` across two Macs.
+    pub fn tensorPair(self: *const ModelConfig) bool {
+        return if (self.dist_shard) |sh| sh.size == 2 else false;
+    }
+
+    /// A DeepSeek-V4.1 tensor pair that takes the pair's prompt paths: only with NAX (`deepseek_v41.Line`).
+    pub fn dsv41TensorPair(self: *const ModelConfig) bool {
+        return self.isDsv41() and @import("../../plugins/deepseek_v41/deepseek_v41.zig").Line.here(if (self.dist_shard) |sh| sh.size else 0).pair;
+    }
+
+    /// A tensor pair that takes its model's pair prompt paths (DeepSeek-V4.1's: `dsv41TensorPair`).
+    fn pairPrompt(self: *const ModelConfig) bool {
+        return if (self.isDsv41()) self.dsv41TensorPair() else self.tensorPair();
+    }
+
+    /// The MLX buffer-pool cap a prompt's chunks keep their buffers under: a DeepSeek-V4.1 tensor pair's
+    /// (`mlx_state.pair_pool_bytes`) unless `MLX_SERVE_CACHE_LIMIT` names one; null: the process cap.
+    pub fn prefillPoolCap(self: *const ModelConfig) ?u64 {
+        if (!self.dsv41TensorPair() or env.get(.MLX_SERVE_CACHE_LIMIT) != null) return null;
+        return @import("../../mlx/state.zig").pair_pool_bytes;
+    }
+
+    /// The tail the chunk at `pos` absorbs as a prompt's last `chunk`-row one, beyond the engine's own bound
+    /// (`wide_tail.end`; 0: none): a DeepSeek-V4.1 tensor pair's first chunk past 16384 rows takes up to half a chunk,
+    /// so the tail's expert calls join it.
+    pub fn prefillTailMerge(self: *const ModelConfig, pos: usize, chunk: usize) usize {
+        if (chunk <= 16384 or !self.dsv41TensorPair()) return 0;
+        return wide_tail.Mode.first.bound(pos, chunk, self.prefillChunkAskMax());
+    }
+
+    /// The prompt tail the chunk loop runs as a chunk of its own under a wider chunk (`wide_tail.alone`; null: none),
+    /// as it does at `prefillChunkMax`-row chunks: a DeepSeek-V4.1 tensor pair's. The engine merges a tail under `merge`
+    /// rows into the chunk before it.
+    pub fn prefillTailAlone(self: *const ModelConfig, merge: usize) ?wide_tail.Alone {
+        if (!self.dsv41TensorPair()) return null;
+        return .of(self.prefillChunkMax(), merge, self.hidden_size);
+    }
+
+    /// `width` no wider than `prefillChunkMax`, or than `prefillChunkAskMax` when the launch's `--prefill-chunk` set it
+    /// (`explicit`). A model that sizes its own passes (`pass_rows`) runs its pinned pass.
+    pub fn cappedPrefillChunk(self: *const ModelConfig, width: usize, explicit: bool) usize {
         if (self.pass_rows > 0) return self.pass_rows;
-        const max = self.prefillChunkMax();
+        const max = if (explicit) self.prefillChunkAskMax() else self.prefillChunkMax();
         return if (max == 0) width else @min(width, max);
     }
 
@@ -1071,6 +1116,16 @@ pub const ModelConfig = struct {
         b.table.bill(&b.parsed, &.{ .context = seq }, &bill);
         const f = bill.prefill_bytes orelse return null;
         return f(&b.parsed, seq, std.math.cast(u32, chunk) orelse std.math.maxInt(u32), std.math.cast(u8, kv_bits) orelse 16, 0);
+    }
+
+    /// Re-pick the prefill chunk width at every chunk boundary (`Caps.prefill_width_follows_company`, on a tensor pair).
+    pub fn prefillWidthFollowsCompany(self: *const ModelConfig) bool {
+        return self.caps().prefill_width_follows_company and self.pairPrompt();
+    }
+
+    /// Keep MLX's buffer pool between prompt chunks (`Caps.prefill_keep_pool`, on a tensor pair).
+    pub fn prefillKeepsPool(self: *const ModelConfig) bool {
+        return self.caps().prefill_keep_pool and self.pairPrompt();
     }
 
     /// Rows a sliding layer keeps past its window on an arch that caches only the window
@@ -4677,6 +4732,20 @@ test "a V4.1 pair serves one request at a time: no per-slot state, no batched de
     try std.testing.expect(c.dist_dsv41 != null and !b.parsed.caps.slot_state and !b.parsed.caps.batches_decode);
 }
 
+test "prefillWidthFollowsCompany and prefillKeepsPool come from the plugin caps, on a tensor pair only" {
+    var b: plugin_config.Binding = .{ .table = undefined, .parsed = .{} };
+    const named: ModelConfig = .{ .plugin = &b, .model_type = "deepseek_v41", .dist_shard = .{ .rank = 0, .size = 2 } };
+    try std.testing.expect(!named.prefillWidthFollowsCompany() and !named.prefillKeepsPool());
+    b.parsed.caps.prefill_width_follows_company = true;
+    b.parsed.caps.prefill_keep_pool = true;
+    var other: ModelConfig = .{ .plugin = &b, .model_type = "qwen3_5", .dist_shard = .{ .rank = 1, .size = 2 } };
+    try std.testing.expect(other.prefillWidthFollowsCompany() and other.prefillKeepsPool());
+    other.dist_shard = null;
+    try std.testing.expect(!other.prefillWidthFollowsCompany() and !other.prefillKeepsPool());
+    other.dist_shard = .{ .rank = 0, .size = 4 };
+    try std.testing.expect(!other.prefillWidthFollowsCompany() and !other.prefillKeepsPool());
+}
+
 test "isNemoSpeech names the Transcribe plugin, not any Nemotron-H trunk that hears" {
     var table: abi.ModelTable = undefined;
     table.passes = null;
@@ -7306,6 +7375,71 @@ test "ModelConfig parses deepseek_v41 (DeepSeek-V4.1-Flash release)" {
     try testing.expectEqual(@as(u32, 65536), config.yarn_orig_max_pos);
     // A single-flight arch that never batches decode.
     try testing.expect(!config.supportsBatchedGdnDecode());
+}
+
+test "dsv41 wide chunk: an explicit --prefill-chunk reaches 65536 only on a tensor pair with NAX" {
+    const device = @import("../../mlx/device.zig");
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    var config = try parseConfigFromJson(testing.allocator, dsv41_release_config);
+    const Case = struct { ranks: u32, explicit: bool, want: usize, nax: bool = true };
+    for ([_]Case{
+        .{ .ranks = 2, .explicit = true, .want = 65536 },
+        // The ladder's widths and an unpinned default stay at the arch's cap.
+        .{ .ranks = 2, .explicit = false, .want = 8192 },
+        // The split runs on two ranks only, with NAX; one Mac has none.
+        .{ .ranks = 2, .explicit = true, .want = 8192, .nax = false },
+        .{ .ranks = 4, .explicit = true, .want = 8192 },
+        .{ .ranks = 0, .explicit = true, .want = 8192 },
+    }) |c| {
+        device.device_override = .{ .nax = c.nax };
+        config.dist_shard = null;
+        if (c.ranks > 0) config.dist_shard = .{ .rank = 0, .size = c.ranks };
+        try testing.expectEqual(c.want, config.cappedPrefillChunk(131072, c.explicit));
+        try testing.expectEqual(@min(c.want, 32768), config.cappedPrefillChunk(32768, c.explicit));
+        try testing.expectEqual(@min(c.want, 16384), config.cappedPrefillChunk(16384, c.explicit));
+        // A narrower ask stands, and the ladder's cap is the arch's whatever the split.
+        try testing.expectEqual(@as(usize, 4096), config.cappedPrefillChunk(4096, c.explicit));
+        try testing.expectEqual(@as(u32, 8192), config.prefillChunkMax());
+        // A pair's first chunk past 16384 rows absorbs a tail of up to half a chunk, within the 65536 rows the halves
+        // take.
+        const pair = c.ranks == 2 and c.nax;
+        try testing.expectEqual(@as(usize, if (pair) 16384 else 0), config.prefillTailMerge(0, 32768));
+        try testing.expectEqual(@as(usize, 0), config.prefillTailMerge(65536, 32768));
+        try testing.expectEqual(@as(usize, if (pair) 16384 else 0), config.prefillTailMerge(0, 49152));
+        try testing.expectEqual(@as(usize, 0), config.prefillTailMerge(0, 65536));
+        try testing.expectEqual(@as(usize, 0), config.prefillTailMerge(0, 16384));
+        // A tail runs alone only on a pair: 512 to 1706 rows past a multiple of 8192.
+        const want: ?wide_tail.Alone = if (pair) .{ .grid = 8192, .min = 512, .max = 1707 } else null;
+        try testing.expectEqual(want, config.prefillTailAlone(512));
+    }
+}
+
+test "a DeepSeek-V4.1 tensor pair without NAX keeps a single Mac's prompt rules; one with NAX takes the pair's" {
+    const device = @import("../../mlx/device.zig");
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    const cap = env.override(.MLX_SERVE_CACHE_LIMIT, null);
+    defer cap.restore();
+    const m5 = device.deviceFrom(.{ .arch = "applegpu_g17d", .os_ver = "26.2", .nax = true });
+    var b: plugin_config.Binding = .{ .table = undefined, .parsed = .{} };
+    b.parsed.caps.prefill_width_follows_company = true;
+    b.parsed.caps.prefill_keep_pool = true;
+    const Rules = struct { pair: bool, ask: u32, merge: usize, alone: ?wide_tail.Alone, pool: ?u64, follows: bool, keeps: bool };
+    const rules = struct {
+        fn of(c: *const ModelConfig) Rules {
+            return .{ .pair = c.dsv41TensorPair(), .ask = c.prefillChunkAskMax(), .merge = c.prefillTailMerge(0, 32768), .alone = c.prefillTailAlone(512), .pool = c.prefillPoolCap(), .follows = c.prefillWidthFollowsCompany(), .keeps = c.prefillKeepsPool() };
+        }
+    }.of;
+    var config: ModelConfig = .{ .plugin = &b, .model_type = "deepseek_v41", .hidden_size = 5120 };
+    device.device_override = m5;
+    const single = rules(&config);
+    config.dist_shard = .{ .rank = 0, .size = 2 };
+    device.device_override = device.deviceFrom(.{ .arch = "applegpu_g16d", .os_ver = "26.2" });
+    try testing.expectEqual(single, rules(&config));
+    device.device_override = m5;
+    const pair = rules(&config);
+    try testing.expect(pair.pair and pair.ask == 65536 and pair.merge == 16384 and pair.alone != null and pair.pool != null and pair.follows and pair.keeps);
 }
 
 test "deepseek_v41 bills its compressed caches per token, the window per slot" {

@@ -13,6 +13,7 @@ pub const PREFILL_CHUNK_FLOOR = @import("generate/prefill_chunk.zig").PREFILL_CH
 pub const boundedPrefillChunk = @import("generate/prefill_chunk.zig").boundedPrefillChunk;
 pub const effectivePrefillChunk = @import("generate/prefill_chunk.zig").effectivePrefillChunk;
 pub const decodeShareCapped = @import("generate/prefill_chunk.zig").decodeShareCapped;
+pub const promptChunk = @import("generate/prefill_chunk.zig").promptChunk;
 pub const MtpHeadRef = @import("spec/mtp_head_ref.zig").MtpHeadRef;
 pub const MtpCacheRef = @import("spec/mtp_head_ref.zig").MtpCacheRef;
 pub const MtpRestored = @import("spec/mtp_head_ref.zig").MtpRestored;

@@ -4,6 +4,9 @@ const depth_bounds = @import("../spec/mtp_depth_bounds.zig");
 const std = @import("std");
 const env = @import("../../../env.zig");
 const mlx = @import("../../../mlx/ffi.zig");
+const mlx_state = @import("../../../mlx/state.zig");
+const system = @import("../../../sdk/util/system.zig");
+const idleCacheGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").idleCacheGpuMemoryCeiling;
 const transformer_mod = @import("../transformer.zig");
 const tokenizer_mod = @import("../../../sdk/tokenizer/tokenizer.zig");
 const log = @import("../../../sdk/util/log.zig");
@@ -49,7 +52,9 @@ const mtpDepthCapFree = @import("../spec/mtp/ev_plan.zig").mtpDepthCapFree;
 const mtpDraftGreedyFor = @import("../spec/mtp/depth.zig").mtpDraftGreedyFor;
 const mtpEvCosts = @import("../spec/mtp/ev_costs.zig").mtpEvCosts;
 const nextChunkEnd = @import("prefill_chunk.zig").nextChunkEnd;
+const modelChunkEnd = @import("prefill_chunk.zig").modelChunkEnd;
 const pickLookupPromptSource = @import("../spec/pld.zig").pickLookupPromptSource;
+const promptChunk = @import("prefill_chunk.zig").promptChunk;
 const promptLogprobs = @import("../sampling/logprobs.zig").promptLogprobs;
 const reservedPrefillTokens = @import("prefill_chunk.zig").reservedPrefillTokens;
 const resolveMtpDepthCapForProfile = @import("../spec/mtp/ev_plan.zig").resolveMtpDepthCapForProfile;
@@ -80,6 +85,26 @@ fn finishGen(gen: Generator, options: InitOptions) Generator {
     var g = gen;
     g.recall_loopback = options.recall_loopback;
     return g;
+}
+
+/// Whether the prefill keeps MLX's buffer pool for its next chunk: spare buffers may use only RAM left above the OS
+/// reserve and below the GPU working set. A pool past its cap stays too: MLX recycles a freed buffer while the pool is
+/// under its cap, so the pool can end a chunk one buffer over, and MLX trims it back at its next allocation.
+fn prefillPoolHasRoom() bool {
+    const mem = system.memoryNow();
+    return mem.pool < idleCacheGpuMemoryCeiling(null, mem.active) -| mem.active;
+}
+
+fn clearPrefillPool() void {
+    _ = mlx.mlx_clear_cache();
+    if (@import("builtin").is_test) test_pool_clears += 1;
+}
+
+/// The cap of the buffer pool a prefill keeps between `config`'s chunks and past its last one, through the last-token
+/// step (the finished turn returns it); 0: it keeps none.
+fn prefillPoolLimit(config: *const model_mod.ModelConfig) u64 {
+    if (!config.prefillKeepsPool()) return 0;
+    return config.prefillPoolCap() orelse mlx_state.mlxCacheLimitFromEnv(env.span(.MLX_SERVE_CACHE_LIMIT), system.getTotalMemBytes());
 }
 
 pub fn initWithOptions(
@@ -252,15 +277,7 @@ pub fn initWithOptions(
     // A model that sizes its own prompt passes cuts the chunk loop's rows (the prompt less its logits row) at the width the
     // request was admitted at (`ModelTable.passes`).
     const PREFILL_CHUNK: usize = xfm.config.passPrefillChunk(decodeShareCapped(options.pinned_prefill_chunk, options.decode_share_width_cap), prompt_ids.len -| 1) orelse
-        decodeShareCapped(xfm.config.cappedPrefillChunk(effectivePrefillChunk(
-            xfm.config.prefillScoreHeadDim(),
-            xfm.config.num_attention_heads,
-            total_ctx_for_chunk,
-            xfm.config.has_sliding_window,
-            xfm.config.isMoe(),
-            xfm.config.longCtxGated(),
-            options.pinned_prefill_chunk,
-        )), options.decode_share_width_cap);
+        decodeShareCapped(promptChunk(&xfm.config, total_ctx_for_chunk, options.pinned_prefill_chunk), options.decode_share_width_cap);
     // Phase-level prefill instrumentation. Enabled at debug level OR via
     // diag prefill-trace (which forces the trace line at info).
     // Phase 0 of plan 04 — gives us a decomposed view of where cold prefill
@@ -415,6 +432,8 @@ pub fn initWithOptions(
         else
             ssmSnapshotBackoff(want_state_cp, prefix_len, ssm_cp_offset > 0);
         const loop_end = prefix_len - snapshot_backoff;
+        const pool_limit = prefillPoolLimit(&xfm.config);
+        errdefer if (pool_limit != 0) clearPrefillPool();
         final_start = loop_end;
         // Per-chunk adaptive width: the first chunk runs the admitted width; every boundary
         // after it re-asks the same estimator. `cap_adapt` is the widest this arch forwards
@@ -509,7 +528,7 @@ pub fn initWithOptions(
             // chunk-locally. Boundary alignment is in ABSOLUTE position
             // (pos + offset), so the saved snapshot list is correct for
             // the full prompt, not the truncated tail.
-            const end = nextChunkEnd(pos, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid);
+            const end = modelChunkEnd(&xfm.config, pos, loop_end, cur_chunk, nextChunkEnd(pos, loop_end, cur_chunk, want_ssm_cp, ssm_cp_stride, ssm_cp_offset, width_is_adaptive, dense_low_grid));
             if (fold_tail and end == loop_end) {
                 folded_at = loop_end;
                 break;
@@ -656,7 +675,17 @@ pub fn initWithOptions(
                 }
                 _ = mlx.mlx_eval(eval_vec);
             }
-            if (!from_prefill_rows) _ = mlx.mlx_clear_cache();
+            if (!from_prefill_rows) {
+                if (pool_limit != 0 and prefillPoolHasRoom()) {
+                    if (trace_enabled) log.info("[prefill] kept buffer pool after {d} rows\n", .{end});
+                } else {
+                    if (trace_enabled and end < loop_end and pool_limit != 0) {
+                        const mem = system.memoryNow();
+                        log.info("[prefill] cleared buffer pool after {d} rows: pool {d} MB, cap {d} MB, room {d} MB\n", .{ end, mem.pool >> 20, pool_limit >> 20, (idleCacheGpuMemoryCeiling(null, mem.active) -| mem.active) >> 20 });
+                    }
+                    clearPrefillPool();
+                }
+            }
             if (trace_enabled) eval_ns += prefill_sw.read() - eval_start_ns;
 
             // This chunk's latch, read before anything persists it, snapshots it or yields
@@ -703,14 +732,12 @@ pub fn initWithOptions(
             if (options.write_through_hook) |wt| {
                 wt.call(wt.ctx, pos + ssm_cp_offset, ssm_checkpoints.items);
             }
-            // The next chunk's width, re-priced at this boundary: after the `mlx_clear_cache`
-            // (steady state) and before the interleave tick (a co-tenant's decode is not this
-            // prefill's pressure). A step-down commits here; a widen is re-priced after the tick.
+            // Re-price after evaluating the chunk, before the interleave tick allocates for co-tenants.
             var pending_widen: u32 = 0;
             var widen_confirm: ?*const fn (*anyopaque, usize, u32) bool = null;
             var widen_ctx: ?*anyopaque = null;
             if (pos < loop_end) {
-                if (options.chunk_width_hook) |hk| {
+                if (options.chunk_width_hook) |hk| if (!hk.after_tick) {
                     const next_w = hk.call(hk.ctx, ssm_cp_offset + pos, @intCast(cur_chunk), cap_adapt, &adapt_state);
                     if (next_w != 0 and next_w != cur_chunk) {
                         if (next_w < cur_chunk) {
@@ -721,12 +748,17 @@ pub fn initWithOptions(
                             widen_ctx = hk.ctx;
                         }
                     }
-                }
+                };
             }
             // Yield to the scheduler between chunks — never after the
             // last (the post-prefill decode tick covers that boundary).
             if (pos < loop_end) {
                 if (options.interleave_hook) |hk| hk.call(hk.ctx);
+                // A width that follows who decodes is asked once the tick has admitted and finished streams.
+                if (options.chunk_width_hook) |hk| if (hk.after_tick) {
+                    const next_w = hk.call(hk.ctx, ssm_cp_offset + pos, @intCast(cur_chunk), cap_adapt, &adapt_state);
+                    if (next_w != 0 and next_w != cur_chunk) commitAdaptiveWidth(&cur_chunk, &adapt_state, next_w);
+                };
             }
             // The tick allocated for co-tenant slots; re-price the widen against what is left.
             if (pending_widen != 0) {
@@ -1354,6 +1386,73 @@ fn snapshotAt(allocator: std.mem.Allocator, ctx: *ForwardCtx, pos: usize, s: mlx
 
 const testing = std.testing;
 const model_mod = @import("../../../sdk/config/model.zig");
+threadlocal var test_pool_clears: usize = 0;
+
+test "prefill buffer pool stays past the final chunk while it has room, and clears on failure or cancellation" {
+    if (mlx.virtualGpu()) return error.SkipZigTest;
+    const Case = enum { ordinary, retained, tight, over_cap, over_cap_tight, uncapped, failed, cancelled };
+    const Tick = struct {
+        case: Case,
+        cancel: std.atomic.Value(bool) = .init(false),
+        clears: ?usize = null,
+
+        fn call(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.clears = test_pool_clears;
+            switch (self.case) {
+                .failed => mlx.latchErrorForTest("prefill buffer pool test"),
+                .cancelled => self.cancel.store(true, .release),
+                else => {},
+            }
+        }
+    };
+    var b: @import("../plugin/proof.zig").Served = undefined;
+    try b.open(.{}, 0x4550);
+    defer b.close();
+    const mem = system.memoryOverrides();
+    const saved = mem.*;
+    defer mem.* = saved;
+    var tok: Tokenizer = undefined;
+    var first: ?u32 = null;
+    for (std.enums.values(Case)) |case| {
+        try b.xfm.resetCache();
+        const cap = env.override(.MLX_SERVE_CACHE_LIMIT, if (case == .uncapped) "0" else "1048576");
+        defer cap.restore();
+        // A pool over its cap stays too, while the machine has room for it.
+        const over = case == .over_cap or case == .over_cap_tight;
+        b.xfm.config.plugin.?.parsed.caps.prefill_keep_pool = case != .ordinary;
+        // The cap holds on a tensor pair.
+        b.xfm.config.dist_shard = .{ .rank = 0, .size = 2 };
+        defer b.xfm.config.dist_shard = null;
+        mem.* = .{
+            .device_working_set = 1 << 30,
+            .machine_free = .{ .idle = if (case == .tight or case == .over_cap_tight) 0 else 1 << 30, .request = 1 << 30 },
+            .mlx = .{ .active = 1 << 20, .pool = if (over) (1 << 20) + 1 else 1 << 20 },
+        };
+        test_pool_clears = 0;
+        var tick: Tick = .{ .case = case };
+        const result = initWithOptions(testing.io, testing.allocator, &b.xfm, &tok, &.{ 3, 7, 1, 5, 6, 8, 2, 4, 9 }, 2, .{ .temperature = 0 }, &.{}, .{
+            .decode_share_width_cap = 4,
+            .adaptive_chunk_width = true,
+            .skip_lazy_preforward = true,
+            .interleave_hook = .{ .ctx = &tick, .call = Tick.call },
+            .cancel_flag = &tick.cancel,
+        });
+        switch (case) {
+            .failed => try testing.expectError(error.MlxFailure, result),
+            .cancelled => try testing.expectError(error.Cancelled, result),
+            else => {
+                var gen = try result;
+                defer gen.deinit(testing.allocator);
+                if (first) |id| try testing.expectEqual(id, gen.next_token_id) else first = gen.next_token_id;
+            },
+        }
+        // A kept pool stays past the last chunk; a failed or cancelled prompt returns it.
+        const kept = case == .retained or case == .over_cap or case == .failed or case == .cancelled;
+        try testing.expectEqual(@as(?usize, if (kept) 0 else 1), tick.clears);
+        try testing.expectEqual(@as(usize, if (case == .retained or case == .over_cap) 0 else if (kept) 1 else 2), test_pool_clears);
+    }
+}
 
 test "initWithOptions: suppress_cjk wires the CJK mask and fails without one" {
     if (mlx.noGpuBackend()) return;

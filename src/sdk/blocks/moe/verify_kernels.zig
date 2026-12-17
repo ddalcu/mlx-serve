@@ -259,7 +259,8 @@ var decode_route_configs = QsaCfgCache(c_int, 1){};
 
 fn decodeRoute(s: mlx.mlx_stream, ids: mlx.mlx_array, n: c_int) !VerifyRoutePack {
     const kernel = try prefillRouteKernel(3, "decode_route", &.{"ids"}, &.{ "inverse", "sorted", "lhs", "tiles", "tile_count" }, DECODE_ROUTE_SOURCE);
-    const cap = @divTrunc(n + 31, 32) + @min(n, 256);
+    const bm = 32;
+    const cap = Tiles.capacity(n, 256, bm);
     const cfg = blk: {
         if (decode_route_configs.get(n)) |hit| break :blk hit[0];
         const c = mlx.mlx_fast_metal_kernel_config_new();
@@ -274,6 +275,7 @@ fn decodeRoute(s: mlx.mlx_stream, ids: mlx.mlx_array, n: c_int) !VerifyRoutePack
         .tiles = mlx.mlx_array_new(),
         .count = mlx.mlx_array_new(),
         .max_tiles = cap,
+        .bm = bm,
     } };
     errdefer r.deinit();
     try prefillRouteApply(s, kernel, &.{ids}, cfg, &.{ &r.inverse, &r.sorted, &r.lhs, &r.tiles.?.tiles, &r.tiles.?.count });

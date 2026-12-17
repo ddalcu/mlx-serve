@@ -1363,12 +1363,13 @@ pub const ModelRegistry = struct {
     /// Merge note: this arm came from the branch's
     /// `scheduler.loadErrorFor`, which this function replaced — the name-based
     /// half survived the refactor, the second name did not.
-    pub fn loadErrorFromName(name: ?[]const u8) error{ LoadFailed, InsufficientMemory, DistWorkerNotJoined, GpuTimeout } {
+    pub fn loadErrorFromName(name: ?[]const u8) error{ LoadFailed, InsufficientMemory, DistWorkerNotJoined, DistLinkBroken, GpuTimeout } {
         if (name) |n| {
             if (std.mem.eql(u8, n, "GpuTimeout")) return error.GpuTimeout;
             if (std.mem.eql(u8, n, "InsufficientMemory")) return error.InsufficientMemory;
             if (std.mem.eql(u8, n, "OutOfMemory")) return error.InsufficientMemory;
             if (std.mem.eql(u8, n, "DistWorkerNotJoined")) return error.DistWorkerNotJoined;
+            if (std.mem.eql(u8, n, "DistLinkBroken")) return error.DistLinkBroken;
         }
         return error.LoadFailed;
     }
@@ -1382,6 +1383,8 @@ pub const ModelRegistry = struct {
         try std.testing.expectEqual(error.InsufficientMemory, loadErrorFromName("OutOfMemory"));
         // So does a worker Mac that has not joined: the user starts it and retries.
         try std.testing.expectEqual(error.DistWorkerNotJoined, loadErrorFromName("DistWorkerNotJoined"));
+        // So does a tensor group whose link broke: the user restarts its servers.
+        try std.testing.expectEqual(error.DistLinkBroken, loadErrorFromName("DistLinkBroken"));
         // So does a GPU timeout: the load is retried once memory settles.
         try std.testing.expectEqual(error.GpuTimeout, loadErrorFromName("GpuTimeout"));
         // Everything else stays a load failure — guessing a diagnosis is worse
@@ -1410,8 +1413,8 @@ pub const ModelRegistry = struct {
     }
 
     /// Mark an entry as `.error_state` and store `error_name` (duped).
-    /// Future `ensureLoaded` calls fail with `error.LoadFailed` until the
-    /// entry is reset to `.unloaded` (Phase D may add a retry path).
+    /// Future `ensureLoaded` calls fail with the error `loadErrorFromName`
+    /// gives for that name until the entry is reset to `.unloaded`.
     pub fn markErrorLocked(self: *ModelRegistry, entry: *LoadedModel, error_name: []const u8) void {
         self.releaseReservationLocked(entry);
         if (entry.error_name) |old| self.allocator.free(old);

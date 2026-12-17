@@ -256,7 +256,6 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
 /// default) apply to it alone.
 fn configureLoad(c: *const config.Config) !void {
     const exl3 = c.dsv41_exl3_bank;
-    engram_decode.ps().lru_mb = try engram_decode.parseMb(env.span(.MLX_SERVE_DSV41_ENGRAM_LRU_MB));
     flash_attn.ps().mode = .off;
     flash_attn.ps().explicit = false;
     if (exl3 or env.span(.MLX_SERVE_DSV41_FLASH_ATTN) != null) try flash_attn.configure(env.span(.MLX_SERVE_DSV41_FLASH_ATTN));
@@ -272,6 +271,15 @@ fn gpuOf(s: mlx.mlx_stream) ?mlx.mlx_stream {
 }
 
 /// The per-model `mtp` setting (`{"mtp": false}` keeps the DSpark stages off).
+/// The load settings' `tensor_pair` (the engine's `ModelConfig.dsv41TensorPair`): the load is one rank of a tensor pair.
+fn tensorPairSetting(settings_json: []const u8) bool {
+    if (settings_json.len == 0) return false;
+    const S = struct { tensor_pair: bool = false };
+    const parsed = std.json.parseFromSlice(S, gpa, settings_json, .{ .ignore_unknown_fields = true }) catch return false;
+    defer parsed.deinit();
+    return parsed.value.tensor_pair;
+}
+
 fn mtpSetting(settings_json: []const u8) ?bool {
     if (settings_json.len == 0) return null;
     const S = struct { mtp: ?bool = null };
@@ -322,7 +330,8 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
         std.log.err("[glp] deepseek_v41: a GLP vector is not served on a Thunderbolt pair", .{});
         return error.GlpOnPair;
     }
-    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dspark_on, .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
+    const line = dsv41.Line.here(ctx.tp_size);
+    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dspark_on, .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tensor = try dsv41.TpPlan.forLeader(line), .pair_line = line.pair, .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
     errdefer m.mdl.deinit();
     if (armed) |a| try dsv41_glp.arm(m.mdl, a);
     // The fused Markov chain's kernels compiled now, not in the first draft; a sharded draft holds only its rows of the
@@ -693,7 +702,7 @@ fn run(m: *Model, host_ids: []const u32, pos: usize, want_logits: abi.Logits, ro
         if (one[0] >= m.cfg.vocab_size) return error.TokenPastVocabulary;
         break :blk one[0..];
     } else host_ids;
-    if (pos == 0) try dsv41.reset(mdl, gpa);
+    if (pos == 0) try dsv41.resetForForward(mdl, gpa);
     if (mdl.dec_state) |*st| try ablation.stateArm(st, spec, m.cfg.hidden_size, m.s);
     // Calibration: a prompt forward records the stream at every layer (`ablation.StreamTap`), dumped once it is done.
     // The host's phase decides (`Forward.prefill`), not the mode: the split prefill's final-token span is one row and
@@ -855,7 +864,7 @@ const aux_hooks = abi.AuxHooks{
 fn auxSettingsKey(mp: *anyopaque) callconv(.c) u64 {
     const m: *Model = @ptrCast(@alignCast(mp));
     const tp_size: usize = if (m.mdl.tp) |tp| tp.size else 0;
-    return numerics.key(m.flash_mode, numerics.tpSumFor(tp_size, m.mdl.tp_sum), m.mdl.trunk_bits);
+    return numerics.key(.{ .flash = m.flash_mode, .tp_sum = numerics.tpSumFor(tp_size, m.mdl.tp_sum), .trunk_bits = m.mdl.trunk_bits, .tail_ride = m.mdl.tail_ride });
 }
 
 fn auxEnabled(mp: *anyopaque) callconv(.c) bool {
@@ -1063,7 +1072,7 @@ fn auxImportArrays(mp: *anyopaque, ids: abi.Span(u32), header: abi.Str, arrays: 
 /// The load reads its Engram tables from disk per lookup and drops the tensors it never loads
 /// (`dsv41.residentDiskBytes`); the `mtp` setting decides the DSpark stages.
 fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings_json: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
-    out.* = dsv41.residentDiskBytes(gpa, model_dir.slice(), config.of(p), mtpSetting(settings_json.slice()), shards) catch |e| return Verdict.named(.failed, @errorName(e));
+    out.* = dsv41.residentDiskBytes(gpa, model_dir.slice(), config.of(p), mtpSetting(settings_json.slice()), shards, tensorPairSetting(settings_json.slice())) catch |e| return Verdict.named(.failed, @errorName(e));
     if (glp_stack.launchFor(model_dir.slice())) |armed| {
         defer glp_stack.releaseVector(armed.vector);
         out.* += dsv41_glp.residentBytes(armed);
