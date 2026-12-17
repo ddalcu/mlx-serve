@@ -607,10 +607,18 @@ fn routeRequest(allocator: std.mem.Allocator, stream: *Conn, comptime transcribe
                 try sendUnknownModel(allocator, stream, path);
                 return;
             }
-            if (routeExists(path) and registry.default_id.len > 0) noteModelFallback(method, path, requested_model_id, registry.default_id);
             if (requested_model_id.len > 0) stream.fallback_from = requested_model_id;
             requested_model_id = "";
         },
+    }
+    // A headless server can promote a different default while a request waits, or between turns.
+    if (requested_model_id.len == 0 or std.mem.eql(u8, requested_model_id, "mlx-serve")) {
+        registry.mutex.lockUncancelable(stream.io);
+        requested_model_id = registry.default_id;
+        registry.mutex.unlock(stream.io);
+        if (stream.fallback_from) |from| {
+            if (routeExists(path) and requested_model_id.len > 0) noteModelFallback(method, path, from, requested_model_id);
+        }
     }
     if (stream.glp and !glpServed(registry, stream.io, requested_model_id)) {
         try sendBadRequest(allocator, stream, path, "No GLP vector for this model: enable one in its Model Settings (GET /v1/models lists the +glp variants)");
@@ -675,18 +683,16 @@ fn routeRequest(allocator: std.mem.Allocator, stream: *Conn, comptime transcribe
         }
     }
     const status_read = isStatusRoute(method, path);
-    const websocket = std.mem.eql(u8, method, "GET") and isRoute(path, "/v1/responses") and ws_mod.isUpgrade(request[0..header_end_pos]);
-    if (!status_read and !websocket) request_model.g_model_aliases.refreshNow(stream.io);
-    const limited = !status_read and !websocket and request_model.g_model_aliases.has_request_limits.load(.acquire);
-    if (limited and (requested_model_id.len == 0 or std.mem.eql(u8, requested_model_id, "mlx-serve"))) {
-        // A headless server can promote a different default while we wait. Load the id we admitted.
-        registry.mutex.lockUncancelable(stream.io);
-        requested_model_id = registry.default_id;
-        registry.mutex.unlock(stream.io);
-        if (requested_model_id.len == 0)
-            return sendEnsureLoadedError(allocator, stream, scheduler, requested_model_id, error.NoDefaultModel);
+    if (!status_read and requested_model_id.len == 0)
+        return sendEnsureLoadedError(allocator, stream, scheduler, requested_model_id, error.NoDefaultModel);
+    if (std.mem.eql(u8, method, "GET") and isRoute(path, "/v1/responses") and ws_mod.isUpgrade(request[0..header_end_pos])) {
+        if (http_server.shutdown_requested.load(.acquire))
+            return sendAdmissionError(allocator, stream, path, 503, "server_shutting_down", "The server is shutting down.");
+        return handleResponsesWebSocket(allocator, stream, request[0..header_end_pos], scheduler, requested_model_id);
     }
-    const permit: model_queue.Permit = if (status_read or websocket) .{} else switch (try model_queue.admit(allocator, stream, requested_model_id, text_gen)) {
+    if (!status_read) request_model.g_model_aliases.refreshNow(stream.io);
+    const limited = !status_read and request_model.g_model_aliases.has_request_limits.load(.acquire);
+    const permit: model_queue.Permit = if (status_read) .{} else switch (try model_queue.admit(allocator, stream, requested_model_id, text_gen)) {
         .admitted => |slot| slot,
         .cancelled => return,
         .refused => |e| {
@@ -719,19 +725,6 @@ fn routeRequest(allocator: std.mem.Allocator, stream: *Conn, comptime transcribe
     //    no transformer to run (the SIGSEGV class documented on
     //    textGenRejectReason).
     const text_gen_reject: ?[]const u8 = textGenRejectReason(textGenTargetOf(lm));
-
-    // ── WebSocket upgrade for /v1/responses ──
-    // Detect Upgrade: websocket BEFORE the regular route dispatch so the
-    // GET method (used for the upgrade handshake) doesn't fall through to
-    // the 404 branch.
-    if (websocket) {
-        if (text_gen_reject) |reason| {
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
-            return;
-        }
-        try handleResponsesWebSocket(allocator, stream, request[0..header_end_pos], lm);
-        return;
-    }
 
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/props")) {
         log.debug("GET  /props -> 200\n", .{});
@@ -1474,6 +1467,14 @@ const QueueClient = struct {
     conn: Conn = undefined,
     peer: std.posix.fd_t = undefined,
 
+    const msg = "{\"type\":\"response.create\",\"previous_response_id\":\"missing\"}";
+    const turn = &[_]u8{ 0x81, 0x80 | msg.len, 0, 0, 0, 0 } ++ msg;
+
+    fn upgrade(self: *@This(), comptime query: []const u8) !std.Thread {
+        try self.open("GET /v1/responses" ++ query ++ " HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: test\r\n\r\n");
+        return std.Thread.spawn(.{}, run, .{self});
+    }
+
     fn open(self: *@This(), request: []const u8) !void {
         var sv: [2]std.posix.fd_t = undefined;
         try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
@@ -1580,22 +1581,97 @@ test "model queue: idle WebSocket is free and a busy turn gets a WebSocket error
         fn check(q: *model_queue.Queue) !void {
             defer @import("../api/responses/store.zig").deinitGlobalResponseStore();
             var c: QueueClient = .{};
-            try c.open("GET /v1/responses?model=m HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: test\r\n\r\n");
-            const t = try std.Thread.spawn(.{}, QueueClient.run, .{&c});
+            const t = try c.upgrade("?model=m");
             defer t.join();
             defer _ = std.c.close(c.peer);
             try c.expectReply(&.{"\r\n\r\n"});
             try std.testing.expectEqual(0, request_options.text_gen_live.load(.monotonic));
-            const msg = "{\"type\":\"response.create\",\"previous_response_id\":\"missing\"}";
-            const frame = &[_]u8{ 0x81, 0x80 | msg.len, 0, 0, 0, 0 } ++ msg;
-            try c.send(frame);
+            const entry = http_server.global_registry.?.peek("m").?;
+            try std.testing.expectEqual(0, entry.refcount.load(.acquire));
+            try c.send(QueueClient.turn);
             try c.expectReply(&.{"\"status\":404"});
             try c.send("\x89\x80\x00\x00\x00\x00");
             try c.expectReply(&.{"\x8a\x00"});
+            try std.testing.expectEqual(0, entry.refcount.load(.acquire));
             try std.testing.expectEqual(.admitted, q.acquire(&c.conn));
             defer q.release(std.testing.io);
-            try c.send(frame);
+            try c.send(QueueClient.turn);
             try c.expectReply(&.{"\"status\":429"});
+        }
+    }.check);
+}
+
+test "model queue: a WebSocket snapshots the default even while it is evicting" {
+    try checkQueueRoute(true, struct {
+        fn check(q: *model_queue.Queue) !void {
+            defer @import("../api/responses/store.zig").deinitGlobalResponseStore();
+            const reg = http_server.global_registry.?;
+            const original = reg.peek("m").?;
+            const other = try reg.registerStub("other", "/other", 1);
+            other.state = .ready;
+            reg.mutex.lockUncancelable(reg.io);
+            reg.markEvictingLocked(original);
+            reg.mutex.unlock(reg.io);
+            var c: QueueClient = .{};
+            const t = try c.upgrade("");
+            defer t.join();
+            defer _ = std.c.close(c.peer);
+            {
+                defer {
+                    reg.mutex.lockUncancelable(reg.io);
+                    reg.unmarkEvictingLocked(original);
+                    reg.mutex.unlock(reg.io);
+                }
+                try c.expectReply(&.{ "HTTP/1.1 101", "\r\n\r\n" });
+                try reg.setDefault("other");
+                try std.testing.expectEqual(.admitted, q.acquire(&c.conn));
+                defer q.release(reg.io);
+                try c.send(QueueClient.turn);
+                try model_queue.Test.waitForDepth(q, 1);
+            }
+            try c.expectReply(&.{"\"status\":404"});
+        }
+    }.check);
+}
+
+test "model queue: a queued WebSocket answers Ping and unlinks on Close before the active request finishes" {
+    try checkQueueRoute(true, struct {
+        fn check(q: *model_queue.Queue) !void {
+            var c: QueueClient = .{};
+            const t = try c.upgrade("?model=m");
+            defer t.join();
+            defer _ = std.c.close(c.peer);
+            try c.expectReply(&.{"\r\n\r\n"});
+            try std.testing.expectEqual(.admitted, q.acquire(&c.conn));
+            defer q.release(std.testing.io);
+            try c.send(QueueClient.turn ++ "\x89\x82\x01\x02\x03\x04ni");
+            try model_queue.Test.waitForDepth(q, 1);
+            try c.expectReply(&.{"\x8a\x02ok"});
+            try c.send("\x88\x80\x00\x00\x00\x00");
+            try c.expectReply(&.{"\x88"});
+            try model_queue.Test.waitForDepth(q, 0);
+            try std.testing.expectEqual(0, request_options.text_gen_live.load(.monotonic));
+        }
+    }.check);
+}
+
+test "model queue: SIGTERM interrupts a partial WebSocket frame and refuses upgrades" {
+    try checkQueueRoute(true, struct {
+        fn check(_: *model_queue.Queue) !void {
+            defer http_server.shutdown_requested.store(false, .release);
+            var c: QueueClient = .{};
+            const t = try c.upgrade("");
+            defer t.join();
+            defer _ = std.c.close(c.peer);
+            try c.expectReply(&.{"\r\n\r\n"});
+            try c.send("\x81");
+            http_server.shutdown_requested.store(true, .release);
+            try c.expectReply(&.{"\x88\x02\x03\xe9"});
+            var late: QueueClient = .{};
+            const next = try late.upgrade("");
+            defer next.join();
+            defer _ = std.c.close(late.peer);
+            try late.expectReply(&.{ "HTTP/1.1 503", "server_shutting_down" });
         }
     }.check);
 }

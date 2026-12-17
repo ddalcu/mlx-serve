@@ -127,6 +127,13 @@ past `MAX_JSON_DEPTH` (4096). Guard: `jsonNestingDepth: brackets inside strings 
 
 ## Streams and sockets
 
+### An idle WebSocket can block a model unload
+
+An unconditional unload waited for a Responses socket's model reference. An HTTP caller held
+the permit while it waited for eviction, and the next socket turn needed that permit. Keep
+the ID chosen at upgrade, then acquire the permit and the model in that order on each turn.
+`tests/test_model_queue_ws.py` requires both HTTP calls and the next turn to finish on the same socket.
+
 ### Liveness is a property of the socket, not the generator
 Defect: a pi session lost two 5-minute `write` calls to undici's 300 s `bodyTimeout` (`TypeError: terminated`). Cause:
 the keepalive fired only while waiting for the first token; a buffered tool call wrote nothing for minutes. Fix:

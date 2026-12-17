@@ -3,8 +3,8 @@
 const std = @import("std");
 const log = @import("../../../sdk/util/log.zig");
 const responses_mod = @import("model.zig");
-const model_registry_mod = @import("../../registry/registry.zig");
-const LoadedModel = model_registry_mod.LoadedModel;
+const Scheduler = @import("../../gpu_thread/scheduler.zig").Scheduler;
+const media_gate = @import("../media_gate.zig");
 const ws_mod = @import("../../http/ws.zig");
 
 const handlers = @import("server_root").http_routes.responses;
@@ -24,37 +24,35 @@ const ablation = @import("../ablation.zig");
 /// and `sendAnthropicEvent` send the JSON payload as a single WS text frame
 /// instead of an HTTP body or SSE event line.
 pub const WsBridge = struct {
-    impl: *anyopaque,
-    sendTextFn: *const fn (impl: *anyopaque, data: []const u8) anyerror!void,
+    socket: *WsConnT,
     /// Captured response id from the first event seen this turn (for moving
     /// the entry between global and connection-local caches afterwards).
     /// Owned by `allocator`; freed by the WS handler at end of turn.
     captured_resp_id: ?[]u8 = null,
-    allocator: ?std.mem.Allocator = null,
+    allocator: std.mem.Allocator,
     /// Status emitted in the most recent `response.completed`-class event,
     /// or null if no terminal event was seen.
     captured_status: ?[]u8 = null,
 
     pub fn sendText(self: *WsBridge, data: []const u8) !void {
-        if (self.captured_resp_id == null) {
-            if (self.allocator) |a| {
-                if (extractResponseId(a, data)) |id| self.captured_resp_id = id;
-            }
+        if (self.captured_resp_id == null) self.captured_resp_id = extractResponseId(self.allocator, data);
+        if (extractCompletedStatus(self.allocator, data)) |st| {
+            if (self.captured_status) |old| self.allocator.free(old);
+            self.captured_status = st;
         }
-        if (self.allocator) |a| {
-            if (extractCompletedStatus(a, data)) |st| {
-                if (self.captured_status) |old| a.free(old);
-                self.captured_status = st;
-            }
-        }
-        try self.sendTextFn(self.impl, data);
+        try self.socket.writeText(data);
+    }
+
+    pub fn queuedAlive(self: *WsBridge) bool {
+        return self.socket.pollControls(self.allocator) catch |err| {
+            if (err == error.WsProtocol) self.socket.writeClose(1002, "protocol error") catch {};
+            return false;
+        };
     }
 
     pub fn reset(self: *WsBridge) void {
-        if (self.allocator) |a| {
-            if (self.captured_resp_id) |id| a.free(id);
-            if (self.captured_status) |st| a.free(st);
-        }
+        if (self.captured_resp_id) |id| self.allocator.free(id);
+        if (self.captured_status) |st| self.allocator.free(st);
         self.captured_resp_id = null;
         self.captured_status = null;
     }
@@ -132,11 +130,6 @@ fn orphanFunctionCallOutputId(
     return null;
 }
 
-fn wsBridgeSend(impl: *anyopaque, data: []const u8) anyerror!void {
-    const ws_conn: *WsConnT = @ptrCast(@alignCast(impl));
-    try ws_conn.writeText(data);
-}
-
 /// Send a JSON error frame for a single WS turn. The compliance suite's
 /// frame handler treats a `{"type":"error"}` text frame as terminal —
 /// emitting a trailing `[DONE]` would land in the *next* turn's bucket
@@ -160,15 +153,13 @@ fn wsSendErrorTurn(allocator: std.mem.Allocator, ws_conn: *WsConnT, status: u32,
 ///
 /// Each text frame is a `response.create`-shaped JSON message. We translate
 /// it into an HTTP-like body and reuse `handleResponses` (with a
-/// `Conn.ws_mode` bridge) so all SSE events become WS text frames. After
-/// each turn we emit `[DONE]` and wait for the next message on the same
-/// connection, supporting chained `response.create` calls and
-/// `previous_response_id` continuations.
+/// `Conn.ws_mode` bridge) so all SSE events become WS text frames.
 pub fn handleResponsesWebSocket(
     allocator: std.mem.Allocator,
     stream: *Conn,
     headers: []const u8,
-    lm: *LoadedModel,
+    scheduler: *Scheduler,
+    model_id: []const u8,
 ) !void {
     ws_mod.handshake(stream, headers) catch |err| {
         log.warn("WS handshake failed: {s}\n", .{@errorName(err)});
@@ -182,13 +173,19 @@ pub fn handleResponsesWebSocket(
     var local_cache: WsLocalCache = .{ .gpa = allocator };
     defer local_cache.deinit();
 
-    var bridge: WsBridge = .{ .impl = &ws_conn, .sendTextFn = &wsBridgeSend, .allocator = allocator };
+    var bridge: WsBridge = .{ .socket = &ws_conn, .allocator = allocator };
     defer bridge.reset();
+    stream.ws_mode = &bridge;
+    defer stream.ws_mode = null;
 
     // Frame loop — one iteration per inbound WS message.
     while (true) {
         const msg = ws_conn.readMessage(allocator) catch |err| switch (err) {
             error.WsClosed => return,
+            error.Shutdown => {
+                ws_conn.writeClose(1001, "") catch {};
+                return;
+            },
             error.WsProtocol => {
                 ws_conn.writeClose(1002, "protocol error") catch {};
                 return;
@@ -248,7 +245,7 @@ pub fn handleResponsesWebSocket(
         }
 
         @import("../request_model.zig").g_model_aliases.refreshNow(stream.io);
-        const permit = switch (try @import("../../http/model_queue.zig").admit(allocator, stream, lm.id, true)) {
+        const permit = switch (try @import("../../http/model_queue.zig").admit(allocator, stream, model_id, true)) {
             .admitted => |slot| slot,
             .cancelled => return,
             .refused => |e| {
@@ -259,6 +256,21 @@ pub fn handleResponsesWebSocket(
             },
         };
         defer permit.finish(stream);
+
+        // Eviction can be waiting on every model reference while an HTTP caller holds the permit.
+        const lm = scheduler.ensureLoaded(model_id) catch |err| {
+            try wsSendErrorTurn(allocator, &ws_conn, 503, "model_not_loaded", @errorName(err));
+            continue;
+        };
+        defer scheduler.release(lm);
+        if (!std.mem.eql(u8, model_id, lm.id)) {
+            try wsSendErrorTurn(allocator, &ws_conn, 503, "default_model_changed", "The default model changed. Reconnect.");
+            continue;
+        }
+        if (media_gate.textGenRejectReason(media_gate.textGenTargetOf(lm))) |reason| {
+            try wsSendErrorTurn(allocator, &ws_conn, 400, "invalid_request_error", reason);
+            continue;
+        }
 
         // ── Resolve previous_response_id against per-conn cache first.
         //    For store:false continuations on this connection, the chain
@@ -326,9 +338,6 @@ pub fn handleResponsesWebSocket(
         // (handleResponses owns its own seq_num, fresh each call.)
         var seq: u64 = 0;
         _ = &seq;
-
-        stream.ws_mode = &bridge;
-        defer stream.ws_mode = null;
 
         bridge.reset();
         handleResponses(allocator, stream, body, lm) catch |err| {

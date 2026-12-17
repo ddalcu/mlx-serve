@@ -232,11 +232,32 @@ pub const Conn = struct {
     /// Uses `readVec` because `readSliceShort` blocks until the buffer is full or EOF —
     /// wrong semantics for HTTP request parsing where we read until headers terminate.
     pub fn read(c: *Conn, buf: []u8) !usize {
+        if (c.ws_mode != null) {
+            while (!http_server.shutdown_requested.load(.acquire)) {
+                if (c.awaitReadable(250)) break;
+            } else return error.Shutdown;
+            const n = @min(buf.len, c.reader().bufferedLen());
+            if (n != 0) {
+                @memcpy(buf[0..n], try c.reader().take(n));
+                return n;
+            }
+        }
         var bufs: [1][]u8 = .{buf};
         return c.reader().readVec(&bufs) catch |err| switch (err) {
             error.EndOfStream => 0,
             else => |e| e,
         };
+    }
+
+    /// Peek without waiting for the rest of a partial frame. The reader can hold bytes
+    /// past the last message even when the kernel socket buffer is empty.
+    pub fn peekReady(c: *Conn, n: usize) !?[]const u8 {
+        const r = c.reader();
+        while (r.bufferedLen() < n) {
+            if (!try socketReadable(c.stream.socket.handle, 0)) return null;
+            _ = try r.peek(r.bufferedLen() + 1);
+        }
+        return try r.peek(n);
     }
 
     /// Waits up to `ms` for bytes to read; false when none came. Bytes the reader already

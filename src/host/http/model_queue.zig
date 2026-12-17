@@ -48,7 +48,12 @@ pub const Queue = struct {
         }
         while (true) {
             if (server.shutdown_requested.load(.acquire)) return .stopping;
-            if (stream.peerClosed()) return .cancelled;
+            // Stay linked for FIFO order, but never hold the queue lock across a Pong or Close.
+            self.mutex.unlock(io);
+            const alive = if (stream.ws_mode) |ws| ws.queuedAlive() else !stream.peerClosed();
+            self.mutex.lockUncancelable(io);
+            if (!alive) return .cancelled;
+            if (server.shutdown_requested.load(.acquire)) return .stopping;
             const left = deadline - nowMs(io);
             if (left <= 0) {
                 self.counts.rejected_total += 1;
