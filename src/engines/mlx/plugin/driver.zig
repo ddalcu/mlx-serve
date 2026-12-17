@@ -1686,6 +1686,7 @@ fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ab
         .adopt_slot = row.adopted,
         .adopt_len = if (ctx.prefill) ctx.adopt_len else 0,
         .adapter_id = ctx.adapter_id,
+        .glp = ctx.glp,
     };
 }
 
@@ -1917,6 +1918,7 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
         .suppress_mask = .{ .ctx = if (xfm.suppress_mask) |m| m.ctx else null },
         .ablation = try ablated.init(&.{ctx}),
         .adapter_id = ctx.adapter_id,
+        .glp = ctx.glp,
         .stop_ids = .of(ask.stops),
         .draft_ids = .of(ask.copy),
         .round_ms = .of(ask.round_ms),
@@ -2067,6 +2069,7 @@ pub fn nativeVerify(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk)
         .suppress_mask = .{ .ctx = if (xfm.suppress_mask) |m| m.ctx else null },
         .ablation = try ablated.init(&.{ctx}),
         .adapter_id = ctx.adapter_id,
+        .glp = ctx.glp,
         .stop_ids = .of(ask.stops),
         .draft_ids = .of(ask.copy),
         .draft_temperature = if (ask.law) |l| l.temperature else 0,
