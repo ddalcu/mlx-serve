@@ -2544,3 +2544,6 @@
 "Couldn't unload %@." = "%@ 모델을 언로드할 수 없습니다.";
 "Couldn't unload %@: %@" = "%@ 모델을 언로드할 수 없습니다: %@";
 "Skipped unloading %@ because they are currently serving requests. Wait for them to finish and retry." = "%@ 모델이 현재 요청을 처리 중이어서 언로드를 건너뛰었습니다. 완료될 때까지 기다린 뒤 다시 시도하세요.";
+"Agent Sandbox: the RAM its virtual machine is using." = "에이전트 샌드박스: 가상 머신이 사용 중인 RAM입니다.";
+"Stop the Agent Sandbox. Its terminal sessions end; the next sandboxed command starts it again." = "에이전트 샌드박스를 중지합니다. 터미널 세션이 종료되며, 다음 샌드박스 명령이 다시 시작합니다.";
+"Start the Agent Sandbox." = "에이전트 샌드박스를 시작합니다.";

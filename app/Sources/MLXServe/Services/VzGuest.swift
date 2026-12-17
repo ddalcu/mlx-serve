@@ -388,7 +388,7 @@ final class VzGuest {
             """
         }
         // Guest monitor: stream a once-a-second report to the host over the LAST
-        // console port — RAM (/proc/meminfo, feeds the tray readout) always,
+        // console port — RAM (/proc/meminfo: the VM row + balloon reclaim) always,
         // plus the guest IP + /proc/net/tcp(6) when networked (feeds the live
         // port map, SandboxPortForwarder). Framed with =EOS= so the host can
         // split complete snapshots. Runs detached so it never blocks anything.
@@ -397,7 +397,7 @@ final class VzGuest {
         let monitor = monitorDevice(transport: config.transport)
         s += "i=0; while [ ! -e \(monitor) ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done\n"
         s += "( while true; do\n"
-        s += "    grep -E '^(MemTotal|MemAvailable)' /proc/meminfo 2>/dev/null\n"
+        s += "    grep -E '^(MemTotal|MemFree|MemAvailable)' /proc/meminfo 2>/dev/null\n"
         if config.network {
             s += "    ip4=$(grep -B1 -F '32 host LOCAL' /proc/net/fib_trie 2>/dev/null | grep -oE '([0-9]{1,3}\\.){3}[0-9]{1,3}' | grep -v '^127\\.' | head -1)\n"
             s += "    printf '=IP=%s\\n' \"$ip4\"\n"
@@ -461,6 +461,9 @@ final class VzGuest {
     private var shellIn = Pipe(), shellOut = Pipe()
     private var netIn = Pipe(), netOut = Pipe()
 
+    /// The guest's RAM as booted (0 before `boot`).
+    private(set) var memoryBytes: UInt64 = 0
+
     /// Complete net-report snapshots from the guest's hvc2 monitor loop (raw
     /// text between =EOS= sentinels; parse with `GuestNetParser`). Set BEFORE
     /// `boot`; called on a dispatch-io thread.
@@ -497,6 +500,16 @@ final class VzGuest {
         let boot = bootConsole.text(from: 0)
         let shell = shellConsole.text(from: 0)
         return shell.isEmpty ? boot : boot + "\n--- shell channel ---\n" + shell.suffix(2000)
+    }
+
+    /// Ask the guest's balloon to leave it `bytes` of RAM: the guest hands the
+    /// pages above that back to the Mac, and takes them back when it is raised.
+    func setBalloonTarget(_ bytes: UInt64) {
+        guard let vm else { return }
+        vmQueue.async {
+            (vm.memoryBalloonDevices.first as? VZVirtioTraditionalMemoryBalloonDevice)?
+                .targetVirtualMachineMemorySize = bytes
+        }
     }
 
     /// Build a `VZMultipleDirectoryShare` from a slug→host-path map (the shared
@@ -567,6 +580,7 @@ final class VzGuest {
                                 min(cfg.cpuCount, ProcessInfo.processInfo.activeProcessorCount))
         vmConfig.memorySize = max(VZVirtualMachineConfiguration.minimumAllowedMemorySize,
                                   min(cfg.ramBytes, VZVirtualMachineConfiguration.maximumAllowedMemorySize))
+        memoryBytes = vmConfig.memorySize
         vmConfig.platform = VZGenericPlatformConfiguration()
 
         let bootLoader = VZLinuxBootLoader(kernelURL: URL(fileURLWithPath: cfg.kernelPath))
