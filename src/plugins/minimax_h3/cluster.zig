@@ -29,8 +29,8 @@ pub const RowSplit = struct {
 
     /// This Mac's rows round as one Mac's over the whole sequence do (`row_split.share`). Returns what to restore.
     pub fn judgeWhole(self: *const RowSplit) ?row_split.Share {
-        const prev = row_split.share;
-        row_split.share = .{ .mine = self.shares.count(self.ops.rank), .whole = self.shares.rows() };
+        const prev = row_split.share().*;
+        row_split.share().* = .{ .mine = self.shares.count(self.ops.rank), .whole = self.shares.rows() };
         return prev;
     }
 
