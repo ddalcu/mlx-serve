@@ -298,7 +298,7 @@ fn nativeSampledRound(self: *Generator, allocator: std.mem.Allocator, plan: Nati
 pub fn groupReady(self: *Generator) !bool {
     if (self.done or !self.dspark_enabled) return false;
     if (specDecodeUnsupported(self.sampling, self.logprobs_n)) return false;
-    if (self.has_pending_logits or self.has_pending_token or self.ctx.ablation != null or self.ctx.glp) return false;
+    if (self.has_pending_logits or self.has_pending_token or self.ctx.ablation != null) return false;
     if (env.on(.MLX_SERVE_KEYED_SAMPLING) and keyedSerial(self.sampling)) return false;
     const pol = if (self.dspark_pol) |*p| p else return false;
     if (pol.timing != null) return false;
