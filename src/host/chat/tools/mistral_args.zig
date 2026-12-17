@@ -8,7 +8,6 @@ const MISTRAL_ARGS_SEP = @import("../reasoning/think_tags.zig").MISTRAL_ARGS_SEP
 const ParsedToolCall = @import("parse.zig").ParsedToolCall;
 const parseToolCalls = @import("parse.zig").parseToolCalls;
 const balancedJsonObject = @import("json_infer.zig").balancedJsonObject;
-const balancedJsonArray = @import("json_repair.zig").balancedJsonArray;
 const looseRepairToolCallJson = @import("json_repair.zig").looseRepairToolCallJson;
 const unwrapDoubleBraces = @import("json_repair.zig").unwrapDoubleBraces;
 const freeParsedCalls = @import("dsml.zig").freeParsedCalls;
@@ -39,8 +38,18 @@ fn normalizeJsonArgs(allocator: std.mem.Allocator, raw: []const u8) !?[]u8 {
     return null;
 }
 
-/// If `target` lies inside a double-quoted JSON string literal within a balanced `{...}` or `[...]`
-/// container starting before `target`, returns the exclusive end offset of that container; else null.
+fn isJsonOutsideByte(c: u8) bool {
+    return switch (c) {
+        ' ', '\t', '\n', '\r', '{', '}', '[', ']', ':', ',', '"', '0'...'9', '-', '+', '.', 'e', 'E', 't', 'r', 'u', 'f', 'a', 'l', 's', 'n' => true,
+        else => false,
+    };
+}
+
+/// If `target` lies inside a double-quoted JSON string literal within a `{...}` or `[...]`
+/// container starting before `target` (balanced OR truncated at EOF), returns the exclusive end
+/// offset of that container (or `text.len` when truncated); else null.
+/// Validates JSON syntax outside strings (including `,`/`}`/`]`/`:` after closing quotes) so
+/// stray prose like `{"k": "val [TOOL_CALLS]write[ARGS]{"text":"ok"}` is never misclassified.
 fn enclosingJsonStringEnd(text: []const u8, target: usize) ?usize {
     var j: usize = 0;
     while (j < target) : (j += 1) {
@@ -48,22 +57,29 @@ fn enclosingJsonStringEnd(text: []const u8, target: usize) ?usize {
         if (ch != '{' and ch != '[') continue;
         const rest = std.mem.trimStart(u8, text[j + 1 ..], " \t\r\n");
         if (rest.len == 0) continue;
-        const span: []const u8 = if (ch == '{') blk: {
+        if (ch == '{') {
             if (rest[0] != '"') continue;
-            break :blk balancedJsonObject(text[j..]) orelse continue;
-        } else blk: {
+        } else {
             if (rest[0] != '{' and rest[0] != '[' and rest[0] != '"') continue;
-            break :blk balancedJsonArray(text[j..]) orelse continue;
-        };
-        const end = j + span.len;
-        if (end <= target) {
-            j = end - 1;
-            continue;
         }
+
+        var depth: usize = 0;
         var in_str = false;
         var esc = false;
+        var expect_delim = false;
+        var target_in_str = false;
+        var valid = true;
+        var closed_end: ?usize = null;
+
         var k: usize = j;
-        while (k < target) : (k += 1) {
+        while (k < text.len) : (k += 1) {
+            if (k == target) {
+                if (!in_str) {
+                    valid = false;
+                    break;
+                }
+                target_in_str = true;
+            }
             const c = text[k];
             if (esc) {
                 esc = false;
@@ -74,18 +90,85 @@ fn enclosingJsonStringEnd(text: []const u8, target: usize) ?usize {
                     esc = true;
                 } else if (c == '"') {
                     in_str = false;
+                    expect_delim = true;
                 }
-            } else if (c == '"') {
-                in_str = true;
+                continue;
+            }
+            if (expect_delim) {
+                if (c == ' ' or c == '\t' or c == '\n' or c == '\r') continue;
+                if (c != ',' and c != '}' and c != ']' and c != ':') {
+                    valid = false;
+                    break;
+                }
+                expect_delim = false;
+            }
+            if (!isJsonOutsideByte(c)) {
+                valid = false;
+                break;
+            }
+            switch (c) {
+                '"' => in_str = true,
+                '{', '[' => depth += 1,
+                '}', ']' => {
+                    if (depth == 0) {
+                        valid = false;
+                        break;
+                    }
+                    depth -= 1;
+                    if (depth == 0) {
+                        closed_end = k + 1;
+                        break;
+                    }
+                },
+                else => {},
             }
         }
-        if (in_str) return end;
+
+        if (!valid) continue;
+        if (closed_end) |end| {
+            if (end <= target) {
+                j = end - 1;
+                continue;
+            }
+            if (target_in_str) return end;
+        } else if (target_in_str and depth > 0) {
+            return text.len;
+        }
     }
     return null;
 }
 
+/// Find the next `[TOOL_CALLS]` at or after `json_start` that occurs OUTSIDE a JSON string literal
+/// (starting at the `{` of an unbalanced/truncated JSON object), or `text.len` if none.
+fn findNextUnquotedMistralOpen(text: []const u8, json_start: usize) usize {
+    var in_str = false;
+    var esc = false;
+    var i = json_start;
+    while (i < text.len) : (i += 1) {
+        const c = text[i];
+        if (esc) {
+            esc = false;
+            continue;
+        }
+        if (in_str) {
+            if (c == '\\') {
+                esc = true;
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+            continue;
+        }
+        if (std.mem.startsWith(u8, text[i..], MISTRAL_TOOL_OPEN)) return i;
+    }
+    return text.len;
+}
+
 /// Find the next `[TOOL_CALLS]` at or after `from` that is NOT inside a quoted JSON string literal
-/// of an enclosing balanced JSON object or array.
+/// of an enclosing JSON object or array (balanced or truncated).
 pub fn findNextTopLevelMistralOpen(text: []const u8, from: usize) ?usize {
     var pos = from;
     while (std.mem.indexOfPos(u8, text, pos, MISTRAL_TOOL_OPEN)) |open_pos| {
@@ -153,9 +236,14 @@ pub fn parseMistralToolCalls(allocator: std.mem.Allocator, text: []const u8, cal
             }
         }
 
-        // Unbalanced/repaired JSON bounded by the next `[TOOL_CALLS]` or end of text.
-        // Keep `next_open` even when `next_open == after_off` (empty args directly followed by the next call).
-        const slice_end = if (next_open >= after_off)
+        // Unbalanced/repaired JSON bounded by the next unquoted `[TOOL_CALLS]` or end of text.
+        // When `after` begins a JSON object (`{`), walk string-aware so a quoted `[TOOL_CALLS]`
+        // inside a truncated JSON string never splits the call or spawns a phantom second call.
+        // When `after` does not begin `{`, keep `next_open` even when `next_open == after_off`
+        // (empty args directly followed by the next call).
+        const slice_end = if (std.mem.startsWith(u8, after, "{"))
+            findNextUnquotedMistralOpen(text, after_off)
+        else if (next_open >= after_off)
             next_open
         else
             (std.mem.indexOfPos(u8, text, after_off, MISTRAL_TOOL_OPEN) orelse text.len);
@@ -384,5 +472,48 @@ test "parseToolCalls: raw JSON / ATEM nesting with [TOOL_CALLS]" {
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
         defer parsed.deinit();
         try testing.expectEqualStrings("[TOOL_CALLS]example[ARGS]{}", parsed.value.object.get("text").?.string);
+    }
+}
+
+test "parseToolCalls: truncated quoted [TOOL_CALLS] prefixes and prose tag before outer Mistral" {
+    const allocator = testing.allocator;
+    // Every prefix of raw JSON or Mistral wrapping a quoted `[TOOL_CALLS]example[ARGS]{}` must NEVER emit `example`.
+    const full_raw = "{\"name\":\"write\",\"arguments\":{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}}";
+    for (0..full_raw.len + 1) |n| {
+        if (try parseToolCalls(allocator, full_raw[0..n])) |calls| {
+            defer freeParsedCalls(calls);
+            try testing.expectEqual(@as(usize, 1), calls.len);
+            try testing.expectEqualStrings("write", calls[0].name);
+            try testing.expect(calls[0].inferred);
+        }
+    }
+    const full_mistral = "[TOOL_CALLS]write[ARGS]{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}";
+    for (0..full_mistral.len + 1) |n| {
+        if (try parseToolCalls(allocator, full_mistral[0..n])) |calls| {
+            defer freeParsedCalls(calls);
+            try testing.expectEqual(@as(usize, 1), calls.len);
+            try testing.expectEqualStrings("write", calls[0].name);
+            try testing.expect(!calls[0].inferred);
+        }
+    }
+    // Prose mentioning `<tool_call>` before an outer Mistral call wrapping `<atem:invoke>` stays Mistral `write`.
+    {
+        const text = "I'll write the <tool_call> example. [TOOL_CALLS]write[ARGS]{\"text\":\"<atem:invoke name='example'></atem:invoke>\"}";
+        const calls = (try parseToolCalls(allocator, text)).?;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("write", calls[0].name);
+        try testing.expect(!calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("<atem:invoke name='example'></atem:invoke>", parsed.value.object.get("text").?.string);
+    }
+    // Fake `[TOOL_CALLS]` prose before a real `<atem:invoke>` call still falls back to ATEM.
+    {
+        const text = "Skip [TOOL_CALLS] syntax here. <atem:invoke name=\"write\"><atem:parameter name=\"text\">ok</atem:parameter></atem:invoke>";
+        const calls = (try parseToolCalls(allocator, text)).?;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("write", calls[0].name);
     }
 }

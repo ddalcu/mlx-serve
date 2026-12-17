@@ -68,6 +68,8 @@ const cases = [_]Case{
     case("Jundot_Qwen3.8-Flash-Next-oQ4e-mtp"),
     pinned("glm5_next-mlx-community-4bit"),
     pinned("bailing_hybrid-ling-3.0-tiny-4bit"),
+    pinned("nemochonk"),
+    pinned("nemochonk-pixtral"),
     gemma("gemma-3-1b-it-4bit"),
     gemma("gemma-3-4b-it-4bit"),
     gemma("gemma-4-e4b-it-4bit"),

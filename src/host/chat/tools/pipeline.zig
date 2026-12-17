@@ -689,4 +689,119 @@ test "parseToolCallsForRequest: raw JSON, ATEM, and Mistral [TOOL_CALLS] nesting
         defer parsed.deinit();
         try std.testing.expectEqualStrings("[TOOL_CALLS]example[ARGS]{}", parsed.value.object.get("text").?.string);
     }
+
+    // 7. Prefix sweep: truncated raw JSON wrapping quoted `[TOOL_CALLS]` must NEVER emit `example` on any prefix.
+    {
+        const full = "{\"name\":\"write\",\"arguments\":{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}}";
+        for (0..full.len + 1) |n| {
+            if (try parseToolCallsForRequest(allocator, full[0..n], tools, true)) |calls| {
+                defer freeCalls(allocator, calls);
+                try std.testing.expectEqual(@as(usize, 1), calls.len);
+                try std.testing.expectEqualStrings("write", calls[0].name);
+                try std.testing.expect(calls[0].inferred);
+            }
+        }
+        const full_calls = (try parseToolCallsForRequest(allocator, full, tools, true)).?;
+        defer freeCalls(allocator, full_calls);
+        try std.testing.expectEqual(@as(usize, 1), full_calls.len);
+        try std.testing.expectEqualStrings("write", full_calls[0].name);
+        try std.testing.expect(full_calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, full_calls[0].arguments, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("[TOOL_CALLS]example[ARGS]{}", parsed.value.object.get("text").?.string);
+    }
+
+    // 8. Prefix sweep: truncated Mistral wrapping quoted `[TOOL_CALLS]` must NEVER emit `example` on any prefix.
+    {
+        const full = "[TOOL_CALLS]write[ARGS]{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}";
+        for (0..full.len + 1) |n| {
+            if (try parseToolCallsForRequest(allocator, full[0..n], tools, true)) |calls| {
+                defer freeCalls(allocator, calls);
+                try std.testing.expectEqual(@as(usize, 1), calls.len);
+                try std.testing.expectEqualStrings("write", calls[0].name);
+                try std.testing.expect(!calls[0].inferred);
+            }
+        }
+        const full_calls = (try parseToolCallsForRequest(allocator, full, tools, true)).?;
+        defer freeCalls(allocator, full_calls);
+        try std.testing.expectEqual(@as(usize, 1), full_calls.len);
+        try std.testing.expectEqualStrings("write", full_calls[0].name);
+        try std.testing.expect(!full_calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, full_calls[0].arguments, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("[TOOL_CALLS]example[ARGS]{}", parsed.value.object.get("text").?.string);
+    }
+
+    // 9. Prose tag mentions before an outer Mistral call wrapping ATEM / XML / Hermes / JSON stay Mistral `write`.
+    const prose_mistral_cases = [_]struct { text: []const u8, expected_text: []const u8 }{
+        .{
+            .text = "I'll write the <tool_call> example. [TOOL_CALLS]write[ARGS]{\"text\":\"<atem:invoke name='example'></atem:invoke>\"}",
+            .expected_text = "<atem:invoke name='example'></atem:invoke>",
+        },
+        .{
+            .text = "I'll write the <function=foo> example. [TOOL_CALLS]write[ARGS]{\"text\":\"<atem:invoke name='example'></atem:invoke>\"}",
+            .expected_text = "<atem:invoke name='example'></atem:invoke>",
+        },
+        .{
+            .text = "I'll write the <atem:invoke> example. [TOOL_CALLS]write[ARGS]{\"text\":\"<atem:invoke name='example'></atem:invoke>\"}",
+            .expected_text = "<atem:invoke name='example'></atem:invoke>",
+        },
+        .{
+            .text = "I'll write the <atem:invoke ...> example. [TOOL_CALLS]write[ARGS]{\"text\":\"<atem:invoke name='example'></atem:invoke>\"}",
+            .expected_text = "<atem:invoke name='example'></atem:invoke>",
+        },
+        .{
+            .text = "I'll write the <tool_call> example. [TOOL_CALLS]write[ARGS]{\"text\":\"<tool_call>{\\\"name\\\":\\\"example\\\",\\\"arguments\\\":{}}</tool_call>\"}",
+            .expected_text = "<tool_call>{\"name\":\"example\",\"arguments\":{}}</tool_call>",
+        },
+        .{
+            .text = "I'll write the <tool_call> example. [TOOL_CALLS]write[ARGS]{\"text\":\"<function=example><parameter=a>1</parameter></function>\"}",
+            .expected_text = "<function=example><parameter=a>1</parameter></function>",
+        },
+    };
+    for (prose_mistral_cases) |tc| {
+        const calls = (try parseToolCallsForRequest(allocator, tc.text, tools, true)).?;
+        defer freeCalls(allocator, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("write", calls[0].name);
+        try std.testing.expect(!calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(tc.expected_text, parsed.value.object.get("text").?.string);
+    }
+
+    // 10. Prose `<atem:invoke>` before `<tool_call>` wrapping `[TOOL_CALLS]` keeps `<tool_call>` `write`.
+    {
+        const text = "I'll mention <atem:invoke> in prose. <tool_call>{\"name\":\"write\",\"arguments\":{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}}</tool_call>";
+        const calls = (try parseToolCallsForRequest(allocator, text, tools, true)).?;
+        defer freeCalls(allocator, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("write", calls[0].name);
+        try std.testing.expect(!calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("[TOOL_CALLS]example[ARGS]{}", parsed.value.object.get("text").?.string);
+    }
+
+    // 11. Prose edge cases (`{x}`, `"[a]"`, unbalanced delimiters, prior JSON/array, stray `{"k": "val`) before real Mistral call.
+    const prose_prefixes = [_][]const u8{
+        "Note {x} here. ",
+        "Quote \"[a]\" here. ",
+        "Unbalanced { and [ and \" here. ",
+        "Prior {\"a\":\"x\\\"\"} done. ",
+        "Array [\"a\",\"b\"] done. ",
+        "Stray unclosed {\"k\": \"val ",
+    };
+    for (prose_prefixes) |prefix| {
+        const text = try std.fmt.allocPrint(allocator, "{s}[TOOL_CALLS]write[ARGS]{{\"text\":\"ok\"}}", .{prefix});
+        defer allocator.free(text);
+        const calls = (try parseToolCallsForRequest(allocator, text, tools, true)).?;
+        defer freeCalls(allocator, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("write", calls[0].name);
+        try std.testing.expect(!calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("ok", parsed.value.object.get("text").?.string);
+    }
 }
