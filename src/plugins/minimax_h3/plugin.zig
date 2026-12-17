@@ -227,7 +227,7 @@ fn videoFrames(frames: []const []u8, th: u32, tw: u32, stride: u32, cat_axis: c_
 
 /// The REF2VA references decoded into `out` in `resolveRefs` order; a reference the server cannot use is a named
 /// refusal, never dropped (the generation would succeed and ignore what the user asked it to follow).
-fn references(req: *const abi.Request, b: *const job.Body, gen_w: u32, gen_h: u32, gen_frames: u32, s: mlx.mlx_stream, out: *std.ArrayList(h3.RefMedia)) !?Verdict {
+fn references(req: *const abi.Request, b: *const job.Body, gen_w: u32, gen_h: u32, gen_frames: u32, chained: bool, s: mlx.mlx_stream, out: *std.ArrayList(h3.RefMedia)) !?Verdict {
     const mode: h3.RefImageSizing = blk: {
         const raw = b.str("ref_image_size") orelse break :blk .match;
         if (std.mem.eql(u8, raw, "match")) break :blk .match;
@@ -288,7 +288,7 @@ fn references(req: *const abi.Request, b: *const job.Body, gen_w: u32, gen_h: u3
     const in_a = try a.alloc(h3.RefInput, audios.items.len);
     for (audios.items, in_a) |pcm, *r| r.* = .{ .kind = .audio, .audio_samples = @intCast(pcm.len / 2) };
 
-    var res = switch (try h3.resolveRefs(gpa, in_i, in_v, in_a, gen_w, gen_h, mode)) {
+    var res = switch (try h3.resolveRefsChained(gpa, in_i, in_v, in_a, gen_w, gen_h, mode, chained)) {
         .ok => |r| r,
         .reject => |why| return Verdict.named(.unsupported, why.message()),
     };
@@ -315,6 +315,11 @@ fn references(req: *const abi.Request, b: *const job.Body, gen_w: u32, gen_h: u3
             },
             .audio => media.waveform = try planar(audios.items[r.src_index]),
         }
+        log.info("[video] minimax-h3 reference {s} #{d}: {d}x{d} {d}f, latent {d}x{d}x{d}, audio_t {d}\n", .{
+            @tagName(r.kind), r.ordinal,   r.canvas.w, r.canvas.h,
+            r.frames,        r.latent_t, r.latent_h, r.latent_w,
+            r.audio_t,
+        });
     }
     return null;
 }
@@ -472,10 +477,9 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     if (width % 32 != 0 or height % 32 != 0) return bad("width and height must be multiples of 32");
     if (turbo and steps < 4) return bad("turbo needs at least 4 steps (the distillation's own floor, and its default)");
 
-    // Chained windows ride FL2VA keyframe conditioning: `num_frames` is per window.
+    // Chained windows: FL2VA carries `.first` keyframes, REF2VA appends the previous window's tail; `num_frames` is per window.
     const chain_windows = u32Field(&b, "chain_windows", 1);
     if (chain_windows < 1 or chain_windows > 6) return bad("chain_windows must be 1-6");
-    if (chain_windows > 1 and e.supports_refs) return bad("chained windows ride FL2VA keyframe conditioning — the REF2VA pack cannot serve them; load an FL2VA checkpoint");
 
     // Snapped to the model's own ladder, and said so: a silently different length drifts the client's audio mux.
     const shape = h3.temporalShape(requested_frames);
@@ -495,7 +499,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     }
     const has_refs = fieldSet(&b, "ref_images") or fieldSet(&b, "ref_videos") or fieldSet(&b, "ref_audios");
     if (has_refs and !e.supports_refs) return bad("this MiniMax-H3 pack does not support references (it declares no 'ref2va' task) — load a REF2VA checkpoint");
-    if (has_refs) if (references(req, &b, width, height, shape.frame_count, s, &refs) catch |err| return job.failure(err, "MiniMax-H3 generation failed")) |v| return v;
+    if (has_refs) if (references(req, &b, width, height, shape.frame_count, chain_windows > 1, s, &refs) catch |err| return job.failure(err, "MiniMax-H3 generation failed")) |v| return v;
     if (e.supports_refs and !e.supports_t2va) {
         const visual = for (refs.items) |m| {
             if (m.ref.kind != .audio) break true;
@@ -527,11 +531,33 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const fast: ?bool = if (b.get("fast")) |v| (if (v == .bool) v.bool else null) else null;
     const speed = h3.resolveSpeed(fast, distilled);
     const bcast_row: u64 = if (speed.bcast_k > 0) @as(u64, e.geometry.dit.num_layers) * e.geometry.dit.hidden_size * 2 else 0;
-    const rows = config.requestRows(width, height, shape.frame_count, @intCast(kfs.n));
+    var ref_rows_buf: [h3.MAX_REF_TOTAL]config.RefRowItem = undefined;
+    for (refs.items, 0..) |m, ri| ref_rows_buf[ri] = .{
+        .is_image = m.ref.kind == .image,
+        .width = m.ref.canvas.w,
+        .height = m.ref.canvas.h,
+        .latent_t = m.ref.latent_t,
+        .audio_t = m.ref.audio_t,
+    };
+    const has_last_kf = for (kfs.buf[0..kfs.n]) |kf| {
+        if (kf.anchor == .last) break true;
+    } else false;
+    const has_audio_vae = dir.fileBytes("audio_vae.safetensors") > 0;
+    const rows = config.worstChainRows(width, height, shape.frame_count, @intCast(kfs.n), has_last_kf, chain_windows, e.supports_refs, ref_rows_buf[0..refs.items.len], has_audio_vae);
     const activations = config.activationBytes(rows, bcast_row);
     const mem = memNow(req);
     const vae_file = dir.fileBytes("video_vae.safetensors");
-    const encode_held = if (init.pixels != null) config.encodeHeldBytes(width, height, shape.frame_count) else h3.geometry.encodePassBytes();
+    var encode_held = if (init.pixels != null) config.encodeHeldBytes(width, height, shape.frame_count) else h3.geometry.encodePassBytes();
+    for (refs.items) |m| if (m.ref.kind != .audio) {
+        const nf: u32 = if (m.ref.kind == .image) 1 else m.ref.frames;
+        encode_held = @max(encode_held, config.encodeHeldBytes(m.ref.canvas.w, m.ref.canvas.h, nf));
+    };
+    if (chain_windows > 1 and e.supports_refs) {
+        const rc = h3.refVideoCanvas(width, height);
+        if (rc.w != width or rc.h != height) {
+            encode_held = @max(encode_held, config.encodeHeldBytes(rc.w, rc.h, h3.chainTailFrames(shape.frame_count)));
+        }
+    }
     const plan = config.plan(.{
         .sizes = .{
             .te = dir.fileBytes("text_encoder.safetensors"),
@@ -579,7 +605,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .text_encoder = e.path("text_encoder.safetensors") catch return job.failure(error.OutOfMemory, "out of memory"),
         .dit = e.path("transformer.safetensors") catch return job.failure(error.OutOfMemory, "out of memory"),
         .vae = e.path("video_vae.safetensors") catch return job.failure(error.OutOfMemory, "out of memory"),
-        .audio_vae = if (dir.fileBytes("audio_vae.safetensors") > 0) e.path("audio_vae.safetensors") catch null else null,
+        .audio_vae = if (has_audio_vae) e.path("audio_vae.safetensors") catch null else null,
         .turbo_lora = e.path("turbo_lora.safetensors") catch null,
     };
     defer for ([_]?[]const u8{ paths.text_encoder, paths.dit, paths.vae, paths.audio_vae, paths.turbo_lora }) |p| if (p) |x| gpa.free(x);
@@ -605,11 +631,13 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .lora_paths = paths_c[0..e.lora_n],
         .lora_scales = e.lora_scales[0..e.lora_n],
         .chain_windows = chain_windows,
+        .supports_refs = e.supports_refs,
         .keyframes = kfs.buf[0..kfs.n],
         .refs = refs.items,
         .init = init.clip(),
     }, job.progressOf(progress), s) catch |err| return switch (err) {
         error.Cancelled => job.client_left,
+        error.ChainRefCapExceeded => bad("too many references for chained windows"),
         // The LoRA failures are the user's to fix, each with its own remedy.
         error.LoraNoMatch => bad("a LoRA has no modules matching MiniMax-H3's DiT — wrong architecture for this adapter?"),
         error.BadLoraPath => bad("'lora_paths' must be absolute paths to .safetensors files"),
@@ -879,7 +907,7 @@ test "minimax_h3 plugin: a reference the server cannot use is refused by name, n
             out.deinit(gpa);
         }
         len = 0;
-        const v = (try references(&req, &b, 864, 480, 124, s, &out)) orelse return error.ExpectedRejection;
+        const v = (try references(&req, &b, 864, 480, 124, false, s, &out)) orelse return error.ExpectedRejection;
         const msg = if (len > 0) buf[0..len] else v.why.slice();
         testing.expect(std.mem.indexOf(u8, msg, c.needle) != null) catch |e| {
             std.debug.print("{s}: {s}\n", .{ c.body, msg });
@@ -891,7 +919,7 @@ test "minimax_h3 plugin: a reference the server cannot use is refused by name, n
     defer none_b.deinit();
     var none: std.ArrayList(h3.RefMedia) = .empty;
     defer none.deinit(gpa);
-    try testing.expect((try references(&req, &none_b, 864, 480, 124, s, &none)) == null);
+    try testing.expect((try references(&req, &none_b, 864, 480, 124, false, s, &none)) == null);
     try testing.expectEqual(@as(usize, 0), none.items.len);
 }
 
@@ -1146,6 +1174,95 @@ test "minimax_h3 plugin: an init_video run starts from the clip at init_step; a 
     try testing.expectEqual(no_init_32.len, first.len);
     try testing.expect(!std.mem.eql(u8, no_init_32, first));
     try testing.expectEqualStrings(first, (try pack.run(body)).ok);
+}
+
+fn refTasksFixture(a: std.mem.Allocator, with_encoder: bool, t2va: bool) !sdk.fixture.Fixture {
+    var fx = if (with_encoder) try EncoderPackRoot.conformanceFixture(a) else try conformanceFixture(a);
+    const files = try a.dupe(sdk.fixture.File, fx.files);
+    const tasks: []const u8 = if (t2va) "\"tasks\":[\"t2va\",\"ref2va\"]" else "\"tasks\":[\"ref2va\"]";
+    for (files) |*f| if (std.mem.eql(u8, f.name, "config.json")) {
+        const s1 = try std.mem.replaceOwned(u8, a, f.bytes, "\"partition\":\"fl2va\"", "\"partition\":\"ref2va\"");
+        f.bytes = try std.mem.replaceOwned(u8, a, s1, "\"tasks\":[\"t2va\",\"fl2va\"]", tasks);
+    };
+    fx.files = files;
+    return fx;
+}
+
+const RefChainPackRoot = struct {
+    pub const plugin = config.plugin;
+    pub const table = @import("plugin.zig").table;
+    pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
+        return refTasksFixture(a, false, true);
+    }
+};
+
+const OmniChainPackRoot = struct {
+    pub const plugin = config.plugin;
+    pub const table = @import("plugin.zig").table;
+    pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
+        return refTasksFixture(a, true, false);
+    }
+};
+
+test "minimax_h3 plugin: REF2VA pack admits chain_windows and bills continuation rows before loading" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try @import("../../sdk/testing/media_pack.zig").MediaPack(RefChainPackRoot).open(arena.allocator());
+    defer pack.close();
+
+    // Verify REF2VA chain_windows: 2 clears pre-load gating and bills target (2*4 + 2*8 = 24) + continuation (2*4 = 8) = 32 rows.
+    const m: abi.Machine = .{ .ram_total = 1 << 30, .ram_available = 1 << 20 };
+    var buf: [512]u8 = undefined;
+    var len: usize = 0;
+    const dir = pack.mem.packDir();
+    const req: abi.Request = .{ .body = .of("{\"prompt\":\"x\",\"width\":64,\"height\":64,\"num_frames\":5,\"steps\":2,\"chain_windows\":2}"), .machine = &m, .dir = &dir, .message = .{ .ptr = &buf, .cap = buf.len, .len = &len } };
+    const Quiet = struct {
+        fn report(_: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {}
+        fn boundary(_: ?*anyopaque) callconv(.c) bool {
+            return false;
+        }
+    };
+    const v = table.step(pack.engine, &req, &.{ .ctx = null, .report = Quiet.report, .boundary = Quiet.boundary });
+    try testing.expect(v.code == .too_large);
+    try testing.expect(std.mem.indexOf(u8, buf[0..len], "for 32 sequence rows") != null);
+}
+
+test "minimax_h3 plugin: ref-only Omni pack enforces chained ref caps and bills user refs + continuation" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try @import("../../sdk/testing/media_pack.zig").MediaPack(OmniChainPackRoot).open(a);
+    defer pack.close();
+    const five_fr = try testFrames(a, 5, 32, 32);
+    // Missing visual ref is still refused on a ref-only pack even when chaining.
+    const no_ref = try pack.run("{\"prompt\":\"x\",\"width\":32,\"height\":32,\"num_frames\":5,\"steps\":2,\"chain_windows\":2}");
+    try testing.expect(std.mem.indexOf(u8, no_ref.refused.why.slice(), "attach at least one image or video") != null);
+    // 3 ref_videos or 12 combined refs are refused with chain_windows > 1 because the continuation slot needs 1 video/total slot.
+    const three_vid_body = try std.fmt.allocPrint(a, "{{\"prompt\":\"x\",\"width\":32,\"height\":32,\"num_frames\":5,\"steps\":2,\"chain_windows\":2,\"ref_videos\":[{{\"frames\":{s}}},{{\"frames\":{s}}},{{\"frames\":{s}}}]}}", .{ five_fr, five_fr, five_fr });
+    const rv3 = try pack.run(three_vid_body);
+    try testing.expect(std.mem.indexOf(u8, rv3.refused.why.slice(), "at most 2") != null);
+    const wav_b64 = try testWav(a, 1600);
+    const nine_imgs = try testFrames(a, 9, 32, 32);
+    const twelve_total_body = try std.fmt.allocPrint(a, "{{\"prompt\":\"x\",\"width\":32,\"height\":32,\"num_frames\":5,\"steps\":2,\"chain_windows\":2,\"ref_images\":{s},\"ref_videos\":[{{\"frames\":{s}}},{{\"frames\":{s}}}],\"ref_audios\":[\"{s}\"]}}", .{ nine_imgs, five_fr, five_fr, wav_b64 });
+    const tot12 = try pack.run(twelve_total_body);
+    try testing.expect(std.mem.indexOf(u8, tot12.refused.why.slice(), "at most 11") != null);
+
+    // 2 ref_videos + chain_windows: 2 clears cap and ref decoding, billing target (2*1 + 2*8 = 18) + 2 ref_videos (4) + continuation (2) = 24 rows.
+    const two_vid_body = try std.fmt.allocPrint(a, "{{\"prompt\":\"<Video 1> moves\",\"width\":32,\"height\":32,\"num_frames\":5,\"steps\":2,\"chain_windows\":2,\"ref_videos\":[{{\"frames\":{s}}},{{\"frames\":{s}}}]}}", .{ five_fr, five_fr });
+    const m: abi.Machine = .{ .ram_total = 1 << 30, .ram_available = 1 << 20 };
+    var buf: [512]u8 = undefined;
+    var len: usize = 0;
+    const dir = pack.mem.packDir();
+    const req: abi.Request = .{ .body = .of(two_vid_body), .machine = &m, .dir = &dir, .message = .{ .ptr = &buf, .cap = buf.len, .len = &len } };
+    const Quiet = struct {
+        fn report(_: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {}
+        fn boundary(_: ?*anyopaque) callconv(.c) bool {
+            return false;
+        }
+    };
+    const v = table.step(pack.engine, &req, &.{ .ctx = null, .report = Quiet.report, .boundary = Quiet.boundary });
+    try testing.expect(v.code == .too_large);
+    try testing.expect(std.mem.indexOf(u8, buf[0..len], "for 24 sequence rows") != null);
 }
 
 const MediaPack = @import("../../sdk/testing/media_pack.zig").MediaPack(@This());
