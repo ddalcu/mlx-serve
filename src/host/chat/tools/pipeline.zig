@@ -592,3 +592,101 @@ test "parseToolCallsForRequest: bare <invoke> string params keep their bytes (pa
     try std.testing.expectEqualStrings("\"version\"", obj.get("old").?.string);
     try std.testing.expectEqual(true, obj.get("replace_all").?.bool);
 }
+
+test "parseToolCallsForRequest: raw JSON, ATEM, and Mistral [TOOL_CALLS] nesting with schema filter" {
+    const allocator = std.testing.allocator;
+    const tools =
+        \\[{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"text":{"type":"string"},"name":{"type":"string"},"arguments":{"type":"object"}}}}}]
+    ;
+    const freeCalls = struct {
+        fn free(a: std.mem.Allocator, calls: []chat_mod.ParsedToolCall) void {
+            for (calls) |tc| {
+                a.free(tc.name);
+                a.free(tc.arguments);
+            }
+            a.free(calls);
+        }
+    }.free;
+
+    // 1. Repro A: raw JSON object containing quoted `[TOOL_CALLS]` keeps outer `write` (`inferred=true`).
+    {
+        const text = "{\"name\":\"write\",\"arguments\":{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}}";
+        const calls = (try parseToolCallsForRequest(allocator, text, tools, true)).?;
+        defer freeCalls(allocator, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("write", calls[0].name);
+        try std.testing.expect(calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("[TOOL_CALLS]example[ARGS]{}", parsed.value.object.get("text").?.string);
+    }
+
+    // 2. Raw JSON array with Repro A + second call preserves BOTH outer calls (`inferred=true`).
+    {
+        const text = "[{\"name\":\"write\",\"arguments\":{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}},{\"name\":\"write\",\"arguments\":{\"text\":\"ok\"}}]";
+        const calls = (try parseToolCallsForRequest(allocator, text, tools, true)).?;
+        defer freeCalls(allocator, calls);
+        try std.testing.expectEqual(@as(usize, 2), calls.len);
+        try std.testing.expectEqualStrings("write", calls[0].name);
+        try std.testing.expect(calls[0].inferred);
+        try std.testing.expectEqualStrings("write", calls[1].name);
+        try std.testing.expect(calls[1].inferred);
+        const p0 = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer p0.deinit();
+        try std.testing.expectEqualStrings("[TOOL_CALLS]example[ARGS]{}", p0.value.object.get("text").?.string);
+        const p1 = try std.json.parseFromSlice(std.json.Value, allocator, calls[1].arguments, .{});
+        defer p1.deinit();
+        try std.testing.expectEqualStrings("ok", p1.value.object.get("text").?.string);
+    }
+
+    // 3. Repro B: Mistral wrapping `<atem:invoke>` stays Mistral `write` (`inferred=false`).
+    {
+        const text = "[TOOL_CALLS]write[ARGS]{\"text\":\"<atem:invoke name='example'></atem:invoke>\"}";
+        const calls = (try parseToolCallsForRequest(allocator, text, tools, true)).?;
+        defer freeCalls(allocator, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("write", calls[0].name);
+        try std.testing.expect(!calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("<atem:invoke name='example'></atem:invoke>", parsed.value.object.get("text").?.string);
+    }
+
+    // 4. Reverse ATEM wrapping `[TOOL_CALLS]` stays ATEM `write`.
+    {
+        const text = "<atem:invoke name=\"write\"><atem:parameter name=\"text\">[TOOL_CALLS]example[ARGS]{}</atem:parameter></atem:invoke>";
+        const calls = (try parseToolCallsForRequest(allocator, text, tools, true)).?;
+        defer freeCalls(allocator, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("write", calls[0].name);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("[TOOL_CALLS]example[ARGS]{}", parsed.value.object.get("text").?.string);
+    }
+
+    // 5. Legitimate Mistral wrapper whose args themselves contain `name`/`arguments` stays Mistral (`inferred=false`).
+    {
+        const text = "[TOOL_CALLS]write[ARGS]{\"name\":\"inner\",\"arguments\":{\"k\":1}}";
+        const calls = (try parseToolCallsForRequest(allocator, text, tools, true)).?;
+        defer freeCalls(allocator, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("write", calls[0].name);
+        try std.testing.expect(!calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("inner", parsed.value.object.get("name").?.string);
+    }
+
+    // 6. Deferred fallback: unparsed `<function=` prose + raw JSON containing quoted `[TOOL_CALLS]` keeps raw JSON `write` (`inferred=true`).
+    {
+        const text = "Do not use <function=foo> here: {\"name\":\"write\",\"arguments\":{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}}";
+        const calls = (try parseToolCallsForRequest(allocator, text, tools, true)).?;
+        defer freeCalls(allocator, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("write", calls[0].name);
+        try std.testing.expect(calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("[TOOL_CALLS]example[ARGS]{}", parsed.value.object.get("text").?.string);
+    }
+}

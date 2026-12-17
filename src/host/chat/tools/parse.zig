@@ -35,13 +35,13 @@ const parseHermesToolCall = @import("hermes.zig").parseHermesToolCall;
 const parseMiniCpm5ToolCalls = @import("minicpm5.zig").parseMiniCpm5ToolCalls;
 const parseCtrlToolCalls = @import("ctrl_tags.zig").parseCtrlToolCalls;
 const parseMistralToolCalls = @import("mistral_args.zig").parseMistralToolCalls;
-const MISTRAL_TOOL_OPEN = @import("../reasoning/think_tags.zig").MISTRAL_TOOL_OPEN;
+const findNextTopLevelMistralOpen = @import("mistral_args.zig").findNextTopLevelMistralOpen;
 const CTRL_TOOL_OPEN = @import("../reasoning/think_tags.zig").CTRL_TOOL_OPEN;
 const FUNCTION_CALLS_TAG = @import("invoke.zig").FUNCTION_CALLS_TAG;
 
 /// Earliest offset in `text` of any non-Mistral tool-call opener, or null.
 /// Prevents `[TOOL_CALLS]` inside another dialect's payload from stealing the outer call
-/// while still letting an outer `[TOOL_CALLS]` call win over embedded `<tool_call>` text.
+/// while still letting an outer `[TOOL_CALLS]` call win over embedded `<tool_call>`/`<atem:invoke>` text.
 fn earliestNonMistralOpener(text: []const u8) ?usize {
     var best = earliestIndexOfAny(text, 0, &.{
         "<|tool_call>",
@@ -52,6 +52,8 @@ fn earliestNonMistralOpener(text: []const u8) ?usize {
         "<function=",
         FUNCTION_CALLS_TAG,
         INKLING_INVOKE_TAG,
+        HARMONY_CHANNEL_TAG,
+        "to=functions.",
     });
     var scan: usize = 0;
     while (std.mem.indexOfPos(u8, text, scan, "<tool")) |p| {
@@ -121,37 +123,28 @@ pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]Parsed
     // inner `<tool…>` blocks get a chance — this is what makes the outer
     // `<tool_calls>` wrapper case work.
     //
-    // Inkling (inkling_mm_model) is tried FIRST: its calls are MESSAGES —
-    // `NAME<|content_invoke_tool_json|>{"name":…,"args":{…}}<|end_message|>` —
-    // whose distinctive marker no other family emits; the generic `<tool`
-    // scans never see the shape and other families never carry the marker.
-    try parseInklingToolCalls(allocator, text, &calls);
-    // Muse-Glimmer ATEM (`<atem:invoke name="X">`): distinctive namespace
-    // prefix no other family emits; the generic `<tool` scan never sees it
-    // (the bytes after `<` are `atem`, not `tool`). Runs on the FULL text —
-    // tool segments arrive wrapped in channel headers the think-strip above
-    // would misjudge.
-    try parseInvokeToolCalls(allocator, text, &calls, ATEM_INVOKE);
-    // gpt_oss / harmony (`to=functions.NAME<|channel|>commentary…<|message|>`):
-    // the name lives in the header, not the payload, so no generic scan can
-    // recover it. Runs on the FULL text for the same reason ATEM does — the
-    // call arrives wrapped in channel headers the think-strip would misjudge.
-    try parseHarmonyToolCalls(allocator, text, &calls);
-    // DeepSeek-V4 native DSML (`<｜DSML｜invoke …>`): distinctive fullwidth-bar
-    // marker no other family emits, and the generic `<tool` scan never sees
-    // it (the byte before "tool_calls" is `｜`, not `<`).
-    // Mistral v11+ / v15 (`[TOOL_CALLS]<name>[ARGS]{...}`): runs before other tag
-    // dialects only when `[TOOL_CALLS]` is the earliest opener; otherwise deferred
-    // until after outer tag dialects have run so embedded `[TOOL_CALLS]` text inside
-    // another dialect's JSON arguments cannot steal the call.
-    if (calls.items.len == 0) {
-        if (std.mem.indexOf(u8, effective_text, MISTRAL_TOOL_OPEN)) |mistral_pos| {
-            const other_pos = earliestNonMistralOpener(effective_text);
-            if (other_pos == null or mistral_pos < other_pos.?) {
-                try parseMistralToolCalls(allocator, effective_text, &calls);
-            }
+    // Mistral v11+ / v15 (`[TOOL_CALLS]<name>[ARGS]{...}`): runs FIRST only when a top-level
+    // `[TOOL_CALLS]` (not quoted inside an enclosing JSON object/array) precedes EVERY non-Mistral
+    // wrapper opener (including full-text Inkling/ATEM/Harmony headers). Otherwise deferred until
+    // after outer tag dialects run so embedded `[TOOL_CALLS]` text never steals another dialect's call.
+    if (findNextTopLevelMistralOpen(effective_text, 0)) |mistral_pos| {
+        const eff_offset = @intFromPtr(effective_text.ptr) - @intFromPtr(text.ptr);
+        const mistral_in_text = eff_offset + mistral_pos;
+        const other_in_text = earliestIndexOfAny(text, 0, &.{ INKLING_INVOKE_TAG, "<atem:", HARMONY_CHANNEL_TAG, "to=functions." });
+        const other_in_eff = earliestNonMistralOpener(effective_text);
+        const before_text_wrappers = other_in_text == null or mistral_in_text < other_in_text.?;
+        const before_eff_wrappers = other_in_eff == null or mistral_pos < other_in_eff.?;
+        if (before_text_wrappers and before_eff_wrappers) {
+            try parseMistralToolCalls(allocator, effective_text, &calls);
         }
     }
+    // Inkling (inkling_mm_model): `NAME<|content_invoke_tool_json|>{"name":…,"args":{…}}<|end_message|>`.
+    if (calls.items.len == 0) try parseInklingToolCalls(allocator, text, &calls);
+    // Muse-Glimmer ATEM (`<atem:invoke name="X">`): runs on full text (channel headers).
+    if (calls.items.len == 0) try parseInvokeToolCalls(allocator, text, &calls, ATEM_INVOKE);
+    // gpt_oss / harmony (`to=functions.NAME<|channel|>commentary…<|message|>`).
+    if (calls.items.len == 0) try parseHarmonyToolCalls(allocator, text, &calls);
+    // DeepSeek-V4 native DSML (`<｜DSML｜invoke …>`).
     if (calls.items.len == 0) try parseDsmlToolCalls(allocator, effective_text, &calls);
     // Control-tag JSON tool calls (`<ctrl3>{"name":...,"arguments":...}<ctrl4>`).
     if (calls.items.len == 0) try parseCtrlToolCalls(allocator, effective_text, &calls);

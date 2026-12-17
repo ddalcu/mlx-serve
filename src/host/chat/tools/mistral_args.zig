@@ -8,6 +8,7 @@ const MISTRAL_ARGS_SEP = @import("../reasoning/think_tags.zig").MISTRAL_ARGS_SEP
 const ParsedToolCall = @import("parse.zig").ParsedToolCall;
 const parseToolCalls = @import("parse.zig").parseToolCalls;
 const balancedJsonObject = @import("json_infer.zig").balancedJsonObject;
+const balancedJsonArray = @import("json_repair.zig").balancedJsonArray;
 const looseRepairToolCallJson = @import("json_repair.zig").looseRepairToolCallJson;
 const unwrapDoubleBraces = @import("json_repair.zig").unwrapDoubleBraces;
 const freeParsedCalls = @import("dsml.zig").freeParsedCalls;
@@ -38,12 +39,71 @@ fn normalizeJsonArgs(allocator: std.mem.Allocator, raw: []const u8) !?[]u8 {
     return null;
 }
 
+/// If `target` lies inside a double-quoted JSON string literal within a balanced `{...}` or `[...]`
+/// container starting before `target`, returns the exclusive end offset of that container; else null.
+fn enclosingJsonStringEnd(text: []const u8, target: usize) ?usize {
+    var j: usize = 0;
+    while (j < target) : (j += 1) {
+        const ch = text[j];
+        if (ch != '{' and ch != '[') continue;
+        const rest = std.mem.trimStart(u8, text[j + 1 ..], " \t\r\n");
+        if (rest.len == 0) continue;
+        const span: []const u8 = if (ch == '{') blk: {
+            if (rest[0] != '"') continue;
+            break :blk balancedJsonObject(text[j..]) orelse continue;
+        } else blk: {
+            if (rest[0] != '{' and rest[0] != '[' and rest[0] != '"') continue;
+            break :blk balancedJsonArray(text[j..]) orelse continue;
+        };
+        const end = j + span.len;
+        if (end <= target) {
+            j = end - 1;
+            continue;
+        }
+        var in_str = false;
+        var esc = false;
+        var k: usize = j;
+        while (k < target) : (k += 1) {
+            const c = text[k];
+            if (esc) {
+                esc = false;
+                continue;
+            }
+            if (in_str) {
+                if (c == '\\') {
+                    esc = true;
+                } else if (c == '"') {
+                    in_str = false;
+                }
+            } else if (c == '"') {
+                in_str = true;
+            }
+        }
+        if (in_str) return end;
+    }
+    return null;
+}
+
+/// Find the next `[TOOL_CALLS]` at or after `from` that is NOT inside a quoted JSON string literal
+/// of an enclosing balanced JSON object or array.
+pub fn findNextTopLevelMistralOpen(text: []const u8, from: usize) ?usize {
+    var pos = from;
+    while (std.mem.indexOfPos(u8, text, pos, MISTRAL_TOOL_OPEN)) |open_pos| {
+        if (enclosingJsonStringEnd(text, open_pos)) |json_end| {
+            pos = json_end;
+            continue;
+        }
+        return open_pos;
+    }
+    return null;
+}
+
 /// Parse `[TOOL_CALLS]<name>[ARGS]{...}` (and fallback `[TOOL_CALLS]<name>{...}`) tool calls from `text`.
 /// Uses string-aware brace balancing so literal `[TOOL_CALLS]` / `[ARGS]` inside JSON string arguments
 /// never split or truncate a call. Multiple parallel calls are concatenated back-to-back.
 pub fn parseMistralToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall)) !void {
     var pos: usize = 0;
-    while (std.mem.indexOfPos(u8, text, pos, MISTRAL_TOOL_OPEN)) |open_pos| {
+    while (findNextTopLevelMistralOpen(text, pos)) |open_pos| {
         const body_start = open_pos + MISTRAL_TOOL_OPEN.len;
         const next_open = std.mem.indexOfPos(u8, text, body_start, MISTRAL_TOOL_OPEN) orelse text.len;
 
@@ -250,5 +310,79 @@ test "parseToolCalls: forward and reverse dialect nesting between <tool_call> an
         defer freeParsedCalls(calls);
         try testing.expectEqual(@as(usize, 1), calls.len);
         try testing.expectEqualStrings("get_weather", calls[0].name);
+    }
+}
+
+test "parseToolCalls: raw JSON / ATEM nesting with [TOOL_CALLS]" {
+    const allocator = testing.allocator;
+    // Raw JSON object containing quoted `[TOOL_CALLS]` stays raw JSON (`inferred=true`).
+    {
+        const text = "{\"name\":\"write\",\"arguments\":{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}}";
+        const calls = (try parseToolCalls(allocator, text)).?;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("write", calls[0].name);
+        try testing.expect(calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("[TOOL_CALLS]example[ARGS]{}", parsed.value.object.get("text").?.string);
+    }
+    // Raw JSON array containing quoted `[TOOL_CALLS]` + second call preserves BOTH calls (`inferred=true`).
+    {
+        const text = "[{\"name\":\"write\",\"arguments\":{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}},{\"name\":\"write\",\"arguments\":{\"text\":\"second\"}}]";
+        const calls = (try parseToolCalls(allocator, text)).?;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 2), calls.len);
+        try testing.expectEqualStrings("write", calls[0].name);
+        try testing.expect(calls[0].inferred);
+        try testing.expectEqualStrings("write", calls[1].name);
+        try testing.expect(calls[1].inferred);
+    }
+    // Mistral wrapping `<atem:invoke>` stays Mistral `write` (`inferred=false`).
+    {
+        const text = "[TOOL_CALLS]write[ARGS]{\"text\":\"<atem:invoke name='example'></atem:invoke>\"}";
+        const calls = (try parseToolCalls(allocator, text)).?;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("write", calls[0].name);
+        try testing.expect(!calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("<atem:invoke name='example'></atem:invoke>", parsed.value.object.get("text").?.string);
+    }
+    // Reverse: ATEM wrapping `[TOOL_CALLS]` stays ATEM `write`.
+    {
+        const text = "<atem:invoke name=\"write\"><atem:parameter name=\"text\">[TOOL_CALLS]example[ARGS]{}</atem:parameter></atem:invoke>";
+        const calls = (try parseToolCalls(allocator, text)).?;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("write", calls[0].name);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("[TOOL_CALLS]example[ARGS]{}", parsed.value.object.get("text").?.string);
+    }
+    // Legitimate Mistral wrapper whose arguments contain `name`/`arguments` fields stays Mistral (`inferred=false`).
+    {
+        const text = "[TOOL_CALLS]write[ARGS]{\"name\":\"inner\",\"arguments\":{\"k\":1}}";
+        const calls = (try parseToolCalls(allocator, text)).?;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("write", calls[0].name);
+        try testing.expect(!calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("inner", parsed.value.object.get("name").?.string);
+    }
+    // Deferred fallback after unparsed `<function=` prose + raw JSON containing quoted `[TOOL_CALLS]` must NOT steal into Mistral.
+    {
+        const text = "Use <function=foo> or JSON: {\"name\":\"write\",\"arguments\":{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}}";
+        const calls = (try parseToolCalls(allocator, text)).?;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("write", calls[0].name);
+        try testing.expect(calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("[TOOL_CALLS]example[ARGS]{}", parsed.value.object.get("text").?.string);
     }
 }
