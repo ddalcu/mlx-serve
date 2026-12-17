@@ -751,9 +751,8 @@ pub fn serve(
     }
     @import("../api/cache_rdma.zig").quiesceGlobal(io);
     if (!drainConnections(30_000)) {
-        // Detached handlers may still borrow the scheduler and model queues.
-        log.warn("Connection drain timed out. Exiting without freeing live request state.\n", .{});
-        std.process.exit(0);
+        // Detached handlers may still borrow the scheduler and model queues. Skip native finalizers too.
+        _exit(1);
     }
     @import("../api/cache_rdma.zig").quiesceGlobal(io);
 
@@ -769,13 +768,18 @@ pub fn armShutdownDeadline(slot: *std.atomic.Value(i64), now_ms: i64, secs: u32)
     _ = slot.cmpxchgStrong(0, now_ms + @as(i64, secs) * 1000, .acq_rel, .acquire);
 }
 
+extern "c" fn _exit(code: c_int) noreturn;
+
 fn drainConnections(timeout_ms: u64) bool {
     var waited_ms: u64 = 0;
     while (active_conn_threads.load(.acquire) > 0 and waited_ms < timeout_ms) {
         crt.sleepMs(20);
         waited_ms += 20;
     }
-    return active_conn_threads.load(.acquire) == 0;
+    if (active_conn_threads.load(.acquire) == 0) return true;
+    log.warn("Connection drain timed out. Stopping inference without freeing live request state.\n", .{});
+    if (launch().global_scheduler) |sch| mlx_engine.api().stop_inference(sch);
+    return false;
 }
 
 /// Poll interval for the idle-eviction sweep, given the configured window.
@@ -991,4 +995,37 @@ test "model queue: drain timeout does not permit teardown while a handler is ali
     try std.testing.expect(!drainConnections(0));
     active_conn_threads.store(0, .release);
     try std.testing.expect(drainConnections(0));
+}
+
+test "model queue: a drain timeout waits for the inference loop's persistence step without freeing borrowed state" {
+    var sch: Scheduler = undefined;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.queue_cond = .init;
+    sch.submit_cond = .init;
+    sch.shutdown = .init(false);
+    sch.shutdown_deadline_ms = .init(0);
+    sch.inference_done = .init(false);
+    armShutdownDeadline(&sch.shutdown_deadline_ms, nowMsMonotonic(sch.io), 45);
+    const prev = launch().global_scheduler;
+    launch().global_scheduler = &sch;
+    defer launch().global_scheduler = prev;
+    active_conn_threads.store(1, .release);
+    defer active_conn_threads.store(0, .release);
+    sch.inference_thread = try std.Thread.spawn(.{}, struct {
+        fn run(s: *Scheduler) void {
+            s.queue_mu.lockUncancelable(s.io);
+            defer s.queue_mu.unlock(s.io);
+            if (!s.shutdown.load(.acquire)) s.queue_cond.waitTimeout(s.io, &s.queue_mu, .{ .duration = .{
+                .raw = .fromMilliseconds(1000),
+                .clock = .awake,
+            } }) catch return;
+            if (s.shutdown_deadline_ms.load(.acquire) != 0) s.inference_done.store(true, .release);
+        }
+    }.run, .{&sch});
+    defer sch.inference_thread.?.join();
+    try testing.expect(!drainConnections(0));
+    try testing.expect(sch.shutdown.load(.acquire));
+    try testing.expect(sch.inference_done.load(.acquire));
+    try testing.expectEqual(1, active_conn_threads.load(.acquire));
 }
