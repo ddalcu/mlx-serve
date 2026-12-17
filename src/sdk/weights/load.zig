@@ -65,7 +65,8 @@ pub const Carriers = std.StringHashMapUnmanaged(?[]const u8);
 
 /// tensor -> shard from the index's `weight_map`, strings owned by `arena`.
 pub fn indexOwners(io: std.Io, arena: std.mem.Allocator, dir: std.Io.Dir) ?Owners {
-    const raw = dir.readFileAlloc(io, "model.safetensors.index.json", arena, .limited(64 * 1024 * 1024)) catch return null;
+    const raw = dir.readFileAlloc(io, "model.safetensors.index.json", arena, .limited(64 * 1024 * 1024)) catch
+        dir.readFileAlloc(io, "consolidated.safetensors.index.json", arena, .limited(64 * 1024 * 1024)) catch return null;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch return null;
     if (parsed != .object) return null;
     const wm = parsed.object.get("weight_map") orelse return null;
@@ -657,7 +658,18 @@ pub fn shouldKeepWeightKey(key: []const u8, load_vision: bool) bool {
         std.mem.startsWith(u8, key, "vision_projection.") or
         // avlp12's Qwen3.8 "Alis" packs spell the Qwen3-VL tower
         // `model.visual.` (pure rename of `vision_tower.`).
-        std.mem.startsWith(u8, key, "model.visual."))) return false;
+        std.mem.startsWith(u8, key, "model.visual.") or
+        // Pixtral / Mistral 5 vision tower & projector (raw and `mm_embeddings.` trainer layout).
+        std.mem.startsWith(u8, key, "vision_encoder.") or
+        std.mem.startsWith(u8, key, "pre_mm_projector_norm.") or
+        std.mem.startsWith(u8, key, "patch_merger.") or
+        std.mem.startsWith(u8, key, "vision_language_adapter.") or
+        std.mem.startsWith(u8, key, "vision_language_projection.") or
+        std.mem.startsWith(u8, key, "mm_embeddings.vision_encoder.") or
+        std.mem.startsWith(u8, key, "mm_embeddings.pre_mm_projector_norm.") or
+        std.mem.startsWith(u8, key, "mm_embeddings.patch_merger.") or
+        std.mem.startsWith(u8, key, "mm_embeddings.vision_language_adapter.") or
+        std.mem.startsWith(u8, key, "mm_embeddings.vision_language_projection."))) return false;
     if (is_vision and !load_vision) return false;
     return true;
 }

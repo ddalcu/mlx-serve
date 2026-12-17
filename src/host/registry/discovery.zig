@@ -28,6 +28,7 @@ const outside_plugins = @import("../plugins/loader.zig");
 const pack_dir = @import("pack_dir.zig");
 const FsPackDir = pack_dir.FsPackDir;
 const registry = @import("../../plugins/registry.zig");
+const sdk_plugin = @import("../../sdk/plugin.zig");
 const template_load = @import("../chat/template_load.zig");
 
 /// The file whose presence makes a media pack of `model_type` COMPLETE (its plugin's `required_file`), or null. Every
@@ -50,11 +51,16 @@ pub fn isMediaModelType(model_type: []const u8) bool {
     return modality.fromType(model_type) != null;
 }
 
+/// A registered plugin claims `model_type` (with optional config bytes and pack dir for `.by_marker` claims).
+fn isSupportedModelTypeWith(model_type: []const u8, config_json: []const u8, dir: *const @import("../../abi/common.zig").PackDir) bool {
+    if (isMediaModelType(model_type)) return true;
+    for (registry.entries) |e| if (e.model) |t| if (t.claims(.of(model_type), .of(config_json), dir) != .no) return true;
+    return false;
+}
+
 /// A registered plugin claims `model_type` by its type alone.
 fn isSupportedModelType(model_type: []const u8) bool {
-    if (isMediaModelType(model_type)) return true;
-    for (registry.entries) |e| if (e.model) |t| if (t.claims(.of(model_type), .{}, &pack_dir.none) != .no) return true;
-    return false;
+    return isSupportedModelTypeWith(model_type, "", &pack_dir.none);
 }
 
 /// Quantization modes the MLX loader supports. Must stay in sync with
@@ -102,7 +108,8 @@ fn peekConfig(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, entry_n
     // A media pack is its plugin's, whatever its config.json says (a Kev pack carries its base model's) or when it
     // ships none.
     if (served_media.claimTypeIn(io, sub, allocator)) |mt| return .{ .supported = mt };
-    var file = sub.openFile(io, "config.json", .{}) catch return .missing_or_unparseable;
+    var file = sub.openFile(io, "config.json", .{}) catch
+        (sub.openFile(io, "params.json", .{}) catch return .missing_or_unparseable);
     defer file.close(io);
     var rbuf: [4096]u8 = undefined;
     var rs = file.reader(io, &rbuf);
@@ -114,7 +121,7 @@ fn peekConfig(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, entry_n
     const val = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), bytes, .{}) catch return .missing_or_unparseable;
     if (val != .object) return .missing_or_unparseable;
     const root = val.object;
-    const declared: []const u8 = if (root.get("model_type")) |v| (if (v == .string) v.string else "") else "";
+    const declared: []const u8 = sdk_plugin.modelTypeFromObject(root);
     // `/v1/models` writes the type unescaped.
     if (!plainModelType(declared)) return .missing_or_unparseable;
     // An engine plugin's model is its own: no MLX check applies.
@@ -124,18 +131,18 @@ fn peekConfig(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, entry_n
     // from its trunk family without this probe (one predicate, shared with
     // the loader's own detection).
     if (dflash.isDflashConfigJson(root)) return .drafter;
-    const mt_val = root.get("model_type") orelse return .missing_or_unparseable;
-    if (mt_val != .string) return .missing_or_unparseable;
+    if (declared.len == 0) return .missing_or_unparseable;
     const fs: FsPackDir = .{ .io = io, .root = sub };
-    if (!isSupportedModelType(mt_val.string) and outside_plugins.winner(mt_val.string, bytes, &fs.packDir()) == null) {
-        const dup = allocator.dupe(u8, mt_val.string) catch return .missing_or_unparseable;
+    const pd = fs.packDir();
+    if (!isSupportedModelTypeWith(declared, bytes, &pd) and outside_plugins.winner(declared, bytes, &pd) == null) {
+        const dup = allocator.dupe(u8, declared) catch return .missing_or_unparseable;
         return .{ .unsupported_arch = dup };
     }
     // Media models manage their own per-component quantization (the top-level
     // config may declare a mode the MLX loader doesn't, e.g. a DiT scheme), so
     // they bypass the LM quant gate below.
-    if (isMediaModelType(mt_val.string)) {
-        return .{ .supported = allocator.dupe(u8, mt_val.string) catch return .missing_or_unparseable };
+    if (isMediaModelType(declared)) {
+        return .{ .supported = allocator.dupe(u8, declared) catch return .missing_or_unparseable };
     }
     // Quantization gate: if a model declares a `quantization.mode`, accept
     // only the schemes the loader supports. Models without a quantization
@@ -150,7 +157,7 @@ fn peekConfig(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, entry_n
             }
         }
     }
-    const mt = if (isForcedAligner(root)) "qwen3_forced_aligner" else mt_val.string;
+    const mt = if (isForcedAligner(root)) "qwen3_forced_aligner" else declared;
     return .{ .supported = allocator.dupe(u8, mt) catch return .missing_or_unparseable };
 }
 
@@ -578,7 +585,8 @@ fn tryAddModel(
         // and left every downloaded MageFlow checkpoint invisible to `list`,
         // `/v1/models` and the app picker. Anything with neither file still
         // returns false below, via `.missing_or_unparseable`.
-        const has_config = if (sub.statFile(io, "config.json", .{})) |st| st.kind == .file else |_| false;
+        const has_config = (if (sub.statFile(io, "config.json", .{})) |st| st.kind == .file else |_| false) or
+            (if (sub.statFile(io, "params.json", .{})) |st| st.kind == .file else |_| false);
         if (!has_config and served_media.claimIn(io, sub) == null) return false;
 
         // Filter by supported model_type AND quantization scheme. Catches:
@@ -917,13 +925,16 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
     meta.is_moe = cfgU32(root, text_cfg, "num_experts") > 0 or
         cfgU32(root, text_cfg, "num_local_experts") > 0 or
         cfgU32(root, text_cfg, "n_routed_experts") > 0;
-    const mt: []const u8 = if (root.get("model_type")) |v|
-        (if (v == .string) v.string else "")
-    else
-        "";
-    // Vision: a `vision_config` block on a non-`_text` arch (the `_text` guard
-    // skips text-only quantized checkpoints with a vestigial block).
-    meta.has_vision = root.get("vision_config") != null and !std.mem.endsWith(u8, mt, "_text");
+    const mt: []const u8 = sdk_plugin.modelTypeFromObject(root);
+    // Vision: a `vision_config` block (HF) or `vision_encoder` / `multimodal.vision_encoder_args` (Mistral params.json)
+    // on a non-`_text` arch (the `_text` guard skips text-only quantized checkpoints with a vestigial block).
+    const has_vision_block = root.get("vision_config") != null or
+        (if (root.get("vision_encoder")) |ve| ve == .object else false) or
+        (if (root.get("multimodal")) |mm|
+            mm == .object and (if (mm.object.get("vision_encoder_args")) |va| va == .object else false)
+        else
+            false);
+    meta.has_vision = has_vision_block and !std.mem.endsWith(u8, mt, "_text");
     const nemotron = std.mem.eql(u8, mt, "nemotron_h") or std.mem.eql(u8, mt, "nemotron_h_puzzle") or std.mem.eql(u8, mt, "nemotron_h_omni");
     const radio = nemotron and hasRadioVision(root);
     if (nemotron) meta.has_vision = radio;
@@ -993,7 +1004,8 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
     var dir = parent_dir.openDir(io, base, .{}) catch return .{};
     defer dir.close(io);
 
-    var file = dir.openFile(io, "config.json", .{}) catch return .{};
+    var file = dir.openFile(io, "config.json", .{}) catch
+        (dir.openFile(io, "params.json", .{}) catch return .{});
     defer file.close(io);
     var rbuf: [4096]u8 = undefined;
     var rs = file.reader(io, &rbuf);
@@ -1025,6 +1037,7 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
 pub fn templateSupportsThinking(tmpl: []const u8) bool {
     return std.mem.indexOf(u8, tmpl, "enable_thinking") != null or
         std.mem.indexOf(u8, tmpl, "<think>") != null or
+        std.mem.indexOf(u8, tmpl, "[THINK]") != null or
         std.mem.indexOf(u8, tmpl, "<ifm|think") != null or
         std.mem.indexOf(u8, tmpl, "thought") != null or
         std.mem.indexOf(u8, tmpl, "<|channel>") != null;
@@ -2247,6 +2260,17 @@ test "readStubMeta: has_mtp follows the checkpoint's MTP head" {
         \\{"weight_map":{"language_model.mtp.fc_hidden.weight":"model-00002.safetensors"}}
     });
     try std.testing.expect(readStubMeta(io, allocator, model_dir).has_mtp);
+
+    // Raw Mistral 5 consolidated checkpoint with params.json + consolidated.safetensors.index.json.
+    try tmp.dir.createDirPath(io, "mistral");
+    try tmp.dir.writeFile(io, .{ .sub_path = "mistral/params.json", .data = "{\"hybrid_layer_pattern\":\"M-M*E\",\"gdp\":{\"n_qk_heads\":24}}" });
+    const mistral_dir = try std.fmt.allocPrint(allocator, "{s}/mistral", .{path_buf[0..root_len]});
+    defer allocator.free(mistral_dir);
+    try std.testing.expect(!readStubMeta(io, allocator, mistral_dir).has_mtp);
+    try tmp.dir.writeFile(io, .{ .sub_path = "mistral/consolidated.safetensors.index.json", .data =
+        \\{"weight_map":{"mtp_linear.weight":"consolidated-00004-of-00004.safetensors"}}
+    });
+    try std.testing.expect(readStubMeta(io, allocator, mistral_dir).has_mtp);
 }
 
 test "expertBank: experts per layer, one slot row and the scratch, so rows x row + scratch is the preflight's bill" {
@@ -2441,4 +2465,29 @@ test "discoverModels finds a split quant in its quant folder, and an org folder 
     try testing.expectEqualStrings("gguf", result.models[0].model_type);
     try testing.expectEqual(@as(?u64, 10), result.models[0].bytes_on_disk);
     try testing.expectEqualStrings("org2/flat-GGUF", result.models[1].id);
+}
+
+test "parseStubMeta: detects Mistral raw params.json vision_encoder and multimodal.vision_encoder_args" {
+    const a = testing.allocator;
+    {
+        const raw = "{\"hybrid_layer_pattern\":\"M-M*E\",\"gdp\":{\"n_qk_heads\":24},\"vision_encoder\":{\"hidden_size\":2048,\"patch_size\":14}}";
+        const m = parseStubMeta(a, raw, false);
+        try testing.expect(m.found);
+        try testing.expect(m.has_vision);
+        try testing.expect(m.has_chat);
+    }
+    {
+        const raw = "{\"hybrid_layer_pattern\":\"M-M*E\",\"gdp\":{\"n_qk_heads\":24},\"multimodal\":{\"vision_encoder_args\":{\"hidden_size\":2048}}}";
+        const m = parseStubMeta(a, raw, false);
+        try testing.expect(m.found);
+        try testing.expect(m.has_vision);
+        try testing.expect(m.has_chat);
+    }
+    {
+        const raw = "{\"hybrid_layer_pattern\":\"M-M*E\",\"gdp\":{\"n_qk_heads\":24},\"vision_encoder\":null}";
+        const m = parseStubMeta(a, raw, false);
+        try testing.expect(m.found);
+        try testing.expect(!m.has_vision);
+        try testing.expect(m.has_chat);
+    }
 }

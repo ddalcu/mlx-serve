@@ -587,10 +587,10 @@ pub fn mtpRoundFinish(self: *Generator, allocator: std.mem.Allocator, st: *MtpRo
     _ = mlx.mlx_array_free(new_hidden);
     new_hidden = .{ .ctx = null };
 
-    const gdn_captured = if (self.ctx.ssm_entries) |entries|
-        entries.len > 0 and entries[0].spec_state_seq.ctx != null
-    else
-        false;
+    const gdn_captured = if (self.ctx.ssm_entries) |entries| blk: {
+        for (entries) |e| if (e.spec_state_seq.ctx != null) break :blk true;
+        break :blk false;
+    } else false;
 
     var re_new_hidden = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(re_new_hidden);

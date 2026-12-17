@@ -7,6 +7,8 @@ const INKLING_INVOKE_TAG = @import("../reasoning/inkling.zig").INKLING_INVOKE_TA
 const CTRL_TOOL_OPEN = @import("../reasoning/think_tags.zig").CTRL_TOOL_OPEN;
 const CTRL_TOOL_CLOSE = @import("../reasoning/think_tags.zig").CTRL_TOOL_CLOSE;
 const CTRL_TURN_END = @import("../reasoning/think_tags.zig").CTRL_TURN_END;
+const MISTRAL_TOOL_OPEN = @import("../reasoning/think_tags.zig").MISTRAL_TOOL_OPEN;
+const MISTRAL_ARGS_SEP = @import("../reasoning/think_tags.zig").MISTRAL_ARGS_SEP;
 const parseToolCalls = @import("parse.zig").parseToolCalls;
 const classifyHermesOpener = @import("hermes.zig").classifyHermesOpener;
 const inklingIsNameChar = @import("inkling.zig").inklingIsNameChar;
@@ -33,6 +35,8 @@ const tool_markup_openers = [_][]const u8{
     CTRL_TOOL_OPEN,
     CTRL_TOOL_CLOSE,
     CTRL_TURN_END,
+    MISTRAL_TOOL_OPEN,
+    MISTRAL_ARGS_SEP,
 };
 
 /// Earliest index of Anthropic-style `<function_calls>` / `<invoke …>` markup, or null. Like MiniCPM5's,

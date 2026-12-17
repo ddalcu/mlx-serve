@@ -37,8 +37,9 @@ pub fn isolatedRunsPreTokenize(allocator: std.mem.Allocator, text: []const u8, s
 fn styledPreTokenize(allocator: std.mem.Allocator, text: []const u8, style: PretokStyle, digit_group: u8, words: *std.ArrayList([]const u8)) !void {
     return switch (style) {
         .gpt2 => gpt2PreTokenize(allocator, text, digit_group, words),
-        .llama3 => llama3PreTokenize(allocator, text, false, words),
-        .cased => llama3PreTokenize(allocator, text, true, words),
+        .llama3 => casedPreTokenize(allocator, text, .llama3, words),
+        .cased => casedPreTokenize(allocator, text, .cased, words),
+        .tekken => casedPreTokenize(allocator, text, .tekken, words),
     };
 }
 
@@ -175,21 +176,48 @@ pub fn gpt2PreTokenize(allocator: std.mem.Allocator, text: []const u8, digit_gro
 /// checkpoint's traffic warrants it.
 /// `strict_punct` (`.cased`): branch 4 is ` ?[\p{P}\p{S}]+[\r\n]*`, and a `\p{C}` run no branch takes
 /// is one piece, as HF keeps an unmatched span.
+const CasedMode = enum { llama3, cased, tekken };
+
 pub fn llama3PreTokenize(allocator: std.mem.Allocator, text: []const u8, strict_punct: bool, words: *std.ArrayList([]const u8)) !void {
+    return casedPreTokenize(allocator, text, if (strict_punct) .cased else .llama3, words);
+}
+
+pub fn tekkenPreTokenize(allocator: std.mem.Allocator, text: []const u8, words: *std.ArrayList([]const u8)) !void {
+    return casedPreTokenize(allocator, text, .tekken, words);
+}
+
+fn casedPreTokenize(allocator: std.mem.Allocator, text: []const u8, mode: CasedMode, words: *std.ArrayList([]const u8)) !void {
+    const strict_punct = mode == .cased;
+    const contractions = mode != .tekken;
     var i: usize = 0;
     var gap_end: ?usize = null;
     while (i < text.len) {
         const start = i;
 
-        // ── Branches 1+2: optional non-LNN char + cased word + contraction ──
-        if (llama3MatchWord(text, i)) |new_i| {
+        // ── Branches 1+2: optional non-LNN char + cased word (+ optional contraction) ──
+        if (llama3MatchWord(text, i, contractions)) |new_i| {
             i = new_i;
             try words.append(allocator, try allocator.dupe(u8, text[start..i]));
             continue;
         }
 
-        // ── Branch 3: `\p{N}{1,3}` ──
+        // ── Branch 3: `\p{N}{1,3}` (or Tekken right-to-left `\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}`) ──
         if (numAt(text, i)) {
+            if (mode == .tekken) {
+                var run_end = i;
+                var total: usize = 0;
+                while (run_end < text.len and numAt(text, run_end)) {
+                    run_end += cpLenAt(text, run_end);
+                    total += 1;
+                }
+                const first: usize = if (total % 3 == 0) 3 else total % 3;
+                var taken: usize = 0;
+                while (taken < first) : (taken += 1) {
+                    i += cpLenAt(text, i);
+                }
+                try words.append(allocator, try allocator.dupe(u8, text[start..i]));
+                continue;
+            }
             i += cpLenAt(text, i);
             var taken: u8 = 1;
             while (taken < 3) : (taken += 1) {
@@ -273,8 +301,8 @@ fn llama3LowerClass(cp: u21) bool {
     return isLetterOrMark(cp);
 }
 
-/// Branches 1+2 of the llama3 grammar. Returns the match end or null.
-fn llama3MatchWord(text: []const u8, start: usize) ?usize {
+/// Branches 1+2 of the llama3/tekken grammar. Returns the match end or null.
+fn llama3MatchWord(text: []const u8, start: usize, contractions: bool) ?usize {
     if (start >= text.len) return null;
     var i = start;
     const b0 = text[i];
@@ -290,8 +318,8 @@ fn llama3MatchWord(text: []const u8, start: usize) ?usize {
     i = scanRunEnd(.upper, text, i);
     i = scanRunEnd(.lower, text, i);
     if (i == word_start) return null;
-    // Optional (?i) contraction suffix.
-    if (i < text.len and text[i] == '\'' and i + 1 < text.len) {
+    // Optional (?i) contraction suffix (Llama-3 / Flint; absent in Tekken).
+    if (contractions and i < text.len and text[i] == '\'' and i + 1 < text.len) {
         const n1 = std.ascii.toLower(text[i + 1]);
         if (n1 == 's' or n1 == 't' or n1 == 'm' or n1 == 'd') {
             i += 2;

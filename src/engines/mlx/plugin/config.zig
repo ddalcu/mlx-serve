@@ -129,7 +129,7 @@ pub fn bindTableWith(io: std.Io, a: std.mem.Allocator, dir: []const u8, table: *
     const buf = try a.alloc(u8, 1 << 20);
     defer a.free(buf);
     var why: abi.Verdict = .{};
-    const raw = pd.readFile("config.json", buf, &why) orelse return error.ConfigUnreadable;
+    const raw = pd.readFile("config.json", buf, &why) orelse pd.readFile("params.json", buf, &why) orelse return error.ConfigUnreadable;
     const cfg = try model.mergeConfigJson(a, raw, overrides, "a trunk override");
     defer a.free(cfg);
     var pack = model_settings.settingsForPack(a, io, dir);

@@ -125,6 +125,11 @@ fn resolveThinkBoundMarkers(
     if (lm.chat_config) |cc| if (templateKind(cc.chat_template) == .gemma) if (gemmaThought(allocator, tok)) |m| {
         return .{ .opener = m.opener, .opener_next = m.next, .closer = m.closer };
     };
+    if (lm.chat_config) |cc| if (std.mem.indexOf(u8, cc.chat_template, chat_mod.MISTRAL_THINK_OPEN) != null) {
+        if (atomicTokenId(allocator, tok, chat_mod.MISTRAL_THINK_CLOSE)) |closer| {
+            return .{ .opener = atomicTokenId(allocator, tok, chat_mod.MISTRAL_THINK_OPEN), .closer = closer };
+        }
+    };
     const closer = promptOpenerMarkerCloser(allocator, lm, tok, prompt_ids) orelse
         atomicTokenId(allocator, tok, chat_mod.BARE_THINK_CLOSER) orelse return null;
     return .{ .opener = atomicTokenId(allocator, tok, chat_mod.BARE_THINK_OPENER), .closer = closer };
@@ -283,12 +288,21 @@ pub fn resolveReasoningProtocol(
                 proto.kind = .bare_think;
                 if (!proto.setCloser(chat_mod.CTRL_THINK_CLOSE)) return false;
             },
+            .mistral => {
+                proto.kind = .bare_think;
+                if (!proto.setCloser(chat_mod.MISTRAL_THINK_CLOSE)) return false;
+            },
             .none => {
-                const opener = templateThinkOpener(template) orelse return false;
-                proto.kind = if (std.mem.eql(u8, opener, rp_mod.BARE_THINK_OPENER)) .bare_think else .suffixed_think;
-                var closer_buf: [rp_mod.MAX_MARKER_BYTES]u8 = undefined;
-                const close = std.fmt.bufPrint(&closer_buf, "</{s}", .{opener[1..]}) catch return false;
-                if (!proto.setOpener(opener) or !proto.setCloser(close)) return false;
+                if (std.mem.indexOf(u8, template, chat_mod.MISTRAL_THINK_OPEN) != null and std.mem.indexOf(u8, template, chat_mod.MISTRAL_THINK_CLOSE) != null) {
+                    proto.kind = .bare_think;
+                    if (!proto.setOpener(chat_mod.MISTRAL_THINK_OPEN) or !proto.setCloser(chat_mod.MISTRAL_THINK_CLOSE)) return false;
+                } else {
+                    const opener = templateThinkOpener(template) orelse return false;
+                    proto.kind = if (std.mem.eql(u8, opener, rp_mod.BARE_THINK_OPENER)) .bare_think else .suffixed_think;
+                    var closer_buf: [rp_mod.MAX_MARKER_BYTES]u8 = undefined;
+                    const close = std.fmt.bufPrint(&closer_buf, "</{s}", .{opener[1..]}) catch return false;
+                    if (!proto.setOpener(opener) or !proto.setCloser(close)) return false;
+                }
             },
         }
     }

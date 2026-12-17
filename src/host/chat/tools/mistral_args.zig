@@ -1,0 +1,180 @@
+//! Mistral v11+ / v15 tool-call parser (`[TOOL_CALLS]<name>[ARGS]{...}`).
+
+const std = @import("std");
+const testing = std.testing;
+
+const MISTRAL_TOOL_OPEN = @import("../reasoning/think_tags.zig").MISTRAL_TOOL_OPEN;
+const MISTRAL_ARGS_SEP = @import("../reasoning/think_tags.zig").MISTRAL_ARGS_SEP;
+const ParsedToolCall = @import("parse.zig").ParsedToolCall;
+const parseToolCalls = @import("parse.zig").parseToolCalls;
+const balancedJsonObject = @import("json_infer.zig").balancedJsonObject;
+const looseRepairToolCallJson = @import("json_repair.zig").looseRepairToolCallJson;
+const unwrapDoubleBraces = @import("json_repair.zig").unwrapDoubleBraces;
+const freeParsedCalls = @import("dsml.zig").freeParsedCalls;
+
+fn isValidToolName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 128) return false;
+    for (name) |c| {
+        if (c == '\n' or c == '\r' or c == '<' or c == '>' or c == '[' or c == ']' or c == '{' or c == '}') return false;
+    }
+    return true;
+}
+
+/// Normalize a JSON object string (re-validating or applying loose repair) into owned bytes.
+fn normalizeJsonArgs(allocator: std.mem.Allocator, raw: []const u8) !?[]u8 {
+    const candidate = unwrapDoubleBraces(std.mem.trim(u8, raw, " \t\r\n"));
+    if (candidate.len == 0) return null;
+    if (std.json.parseFromSlice(std.json.Value, allocator, candidate, .{})) |p| {
+        defer p.deinit();
+        if (p.value == .object) return try allocator.dupe(u8, candidate);
+        return null;
+    } else |_| {}
+    const repaired = looseRepairToolCallJson(allocator, candidate) orelse return null;
+    defer allocator.free(repaired);
+    if (std.json.parseFromSlice(std.json.Value, allocator, repaired, .{})) |p| {
+        defer p.deinit();
+        if (p.value == .object) return try allocator.dupe(u8, repaired);
+    } else |_| {}
+    return null;
+}
+
+/// Parse `[TOOL_CALLS]<name>[ARGS]{...}` (and fallback `[TOOL_CALLS]<name>{...}`) tool calls from `text`.
+/// Uses string-aware brace balancing so literal `[TOOL_CALLS]` / `[ARGS]` inside JSON string arguments
+/// never split or truncate a call. Multiple parallel calls are concatenated back-to-back.
+pub fn parseMistralToolCalls(allocator: std.mem.Allocator, text: []const u8, calls: *std.ArrayList(ParsedToolCall)) !void {
+    var pos: usize = 0;
+    while (std.mem.indexOfPos(u8, text, pos, MISTRAL_TOOL_OPEN)) |open_pos| {
+        const body_start = open_pos + MISTRAL_TOOL_OPEN.len;
+        const next_open = std.mem.indexOfPos(u8, text, body_start, MISTRAL_TOOL_OPEN) orelse text.len;
+
+        // Locate `[ARGS]` separator, or fall back to `{` right after the function name (vLLM mistral.py).
+        const args_sep = std.mem.indexOfPos(u8, text[0..next_open], body_start, MISTRAL_ARGS_SEP);
+        const brace_sep = std.mem.indexOfScalarPos(u8, text[0..next_open], body_start, '{');
+
+        var name_end: usize = undefined;
+        var args_start: usize = undefined;
+        var has_explicit_args = false;
+        if (args_sep) |ap| {
+            if (brace_sep == null or ap < brace_sep.?) {
+                name_end = ap;
+                args_start = ap + MISTRAL_ARGS_SEP.len;
+                has_explicit_args = true;
+            } else {
+                name_end = brace_sep.?;
+                args_start = brace_sep.?;
+            }
+        } else if (brace_sep) |bp| {
+            name_end = bp;
+            args_start = bp;
+        } else {
+            pos = body_start;
+            continue;
+        }
+
+        const name = std.mem.trim(u8, text[body_start..name_end], " \t\r\n");
+        if (!isValidToolName(name)) {
+            pos = body_start;
+            continue;
+        }
+
+        const after = std.mem.trimStart(u8, text[args_start..], " \t\r\n");
+        const after_off = text.len - after.len;
+
+        if (std.mem.startsWith(u8, after, "{")) {
+            if (balancedJsonObject(after)) |obj| {
+                if (try normalizeJsonArgs(allocator, obj)) |args_owned| {
+                    errdefer allocator.free(args_owned);
+                    const name_owned = try allocator.dupe(u8, name);
+                    errdefer allocator.free(name_owned);
+                    try calls.append(allocator, .{ .name = name_owned, .arguments = args_owned, .inferred = false });
+                    pos = after_off + obj.len;
+                    continue;
+                }
+            }
+        }
+
+        // Unbalanced/repaired JSON bounded by the next `[TOOL_CALLS]` or end of text.
+        const slice_end = if (next_open > after_off) next_open else text.len;
+        const bounded = std.mem.trim(u8, text[after_off..slice_end], " \t\r\n");
+        if (bounded.len > 0) {
+            if (try normalizeJsonArgs(allocator, bounded)) |args_owned| {
+                errdefer allocator.free(args_owned);
+                const name_owned = try allocator.dupe(u8, name);
+                errdefer allocator.free(name_owned);
+                try calls.append(allocator, .{ .name = name_owned, .arguments = args_owned, .inferred = false });
+                pos = slice_end;
+                continue;
+            }
+        }
+
+        // Truncated call after `[ARGS]` (or unclosed `{`): salvage tool name with empty `{}` args.
+        if (has_explicit_args or std.mem.startsWith(u8, after, "{")) {
+            const name_owned = try allocator.dupe(u8, name);
+            errdefer allocator.free(name_owned);
+            const args_owned = try allocator.dupe(u8, "{}");
+            errdefer allocator.free(args_owned);
+            try calls.append(allocator, .{ .name = name_owned, .arguments = args_owned, .inferred = false });
+            pos = slice_end;
+            continue;
+        }
+
+        pos = body_start;
+    }
+}
+
+// ── tests ──
+
+test "parseMistralToolCalls: single and multiple parallel calls with reasoning" {
+    const allocator = testing.allocator;
+    {
+        const text = "[THINK]Checking weather.[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\"}";
+        const calls = (try parseToolCalls(allocator, text)).?;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("get_weather", calls[0].name);
+        try testing.expect(!calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("Paris", parsed.value.object.get("city").?.string);
+    }
+    {
+        const text = "[TOOL_CALLS]alpha[ARGS]{\"x\":1}[TOOL_CALLS]beta[ARGS]{\"y\":\"ok\"}";
+        const calls = (try parseToolCalls(allocator, text)).?;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 2), calls.len);
+        try testing.expectEqualStrings("alpha", calls[0].name);
+        try testing.expectEqualStrings("beta", calls[1].name);
+    }
+}
+
+test "parseMistralToolCalls: literal markers inside JSON string args and missing [ARGS] fallback" {
+    const allocator = testing.allocator;
+    {
+        const text = "[TOOL_CALLS]write_file[ARGS]{\"content\":\"[TOOL_CALLS]fake[ARGS]{} [/THINK]\"}";
+        const calls = (try parseToolCalls(allocator, text)).?;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("write_file", calls[0].name);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings("[TOOL_CALLS]fake[ARGS]{} [/THINK]", parsed.value.object.get("content").?.string);
+    }
+    {
+        const text = "[TOOL_CALLS]lookup{\"id\":42}";
+        const calls = (try parseToolCalls(allocator, text)).?;
+        defer freeParsedCalls(calls);
+        try testing.expectEqual(@as(usize, 1), calls.len);
+        try testing.expectEqualStrings("lookup", calls[0].name);
+        try testing.expectEqualStrings("{\"id\":42}", calls[0].arguments);
+    }
+}
+
+test "parseMistralToolCalls: truncated call salvages name with empty args" {
+    const allocator = testing.allocator;
+    const text = "[TOOL_CALLS]write_file[ARGS]{\"path\":\"/tmp/a\",\"content\":\"partial";
+    const calls = (try parseToolCalls(allocator, text)).?;
+    defer freeParsedCalls(calls);
+    try testing.expectEqual(@as(usize, 1), calls.len);
+    try testing.expectEqualStrings("write_file", calls[0].name);
+    try testing.expectEqualStrings("{}", calls[0].arguments);
+}

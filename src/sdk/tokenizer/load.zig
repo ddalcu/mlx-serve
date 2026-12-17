@@ -242,14 +242,201 @@ fn appendJsonEscapedTok(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), s
     };
 }
 
-/// Try the fast `tokenizer.json` format, falling back to slow vocab.json+merges.txt.
+/// Try `tokenizer.json`, then Mistral's `tekken.json`, then `tiktoken.model`, then slow vocab.json+merges.txt.
 pub fn loadTokenizerAny(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !Tokenizer {
     return loadTokenizer(io, allocator, model_dir) catch |e| {
         if (e != error.FileNotFound) return e;
-        return loadTiktokenPack(io, allocator, model_dir) catch |te| {
-            if (te == error.FileNotFound) return loadTokenizerSlow(io, allocator, model_dir);
-            return te;
+        return loadTekken(io, allocator, model_dir) catch |ke| {
+            if (ke != error.FileNotFound) return ke;
+            return loadTiktokenPack(io, allocator, model_dir) catch |te| {
+                if (te == error.FileNotFound) return loadTokenizerSlow(io, allocator, model_dir);
+                return te;
+            };
         };
+    };
+}
+
+/// Load a Mistral Tekken tokenizer (`tekken.json`, v15+).
+pub fn loadTekken(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !Tokenizer {
+    const file_alloc = large_page.scoped(allocator);
+    const path = try std.fmt.allocPrint(allocator, "{s}/tekken.json", .{model_dir});
+    defer allocator.free(path);
+    const content = try readFileAllocTok(io, file_alloc, path);
+    defer file_alloc.free(content);
+    return parseTekkenContent(io, allocator, content);
+}
+
+/// Parse a Mistral `tekken.json` document directly into a `Tokenizer` using rank-based byte-level BPE.
+/// Special tokens occupy IDs `0 .. default_num_special_tokens - 1`, and regular vocab entries map to
+/// `rank + default_num_special_tokens`.
+pub fn parseTekkenContent(io: std.Io, allocator: std.mem.Allocator, content: []const u8) !Tokenizer {
+    const parse_alloc = large_page.scoped(allocator);
+    var sw = io_util.Stopwatch.init(io);
+    const parsed = try std.json.parseFromSlice(std.json.Value, parse_alloc, content, .{});
+    defer parsed.deinit();
+    log.info("  parsed tekken tokenizer ({d} MB) in {d}ms\n", .{ content.len / (1024 * 1024), sw.read() / std.time.ns_per_ms });
+
+    if (parsed.value != .object) return error.BadTekken;
+    const root = parsed.value.object;
+    const cfg_val = root.get("config") orelse return error.BadTekken;
+    if (cfg_val != .object) return error.BadTekken;
+    const cfg = cfg_val.object;
+
+    const num_specials: u32 = blk: {
+        if (cfg.get("default_num_special_tokens")) |v| if (v == .integer and v.integer >= 0) {
+            break :blk std.math.cast(u32, v.integer) orelse return error.BadTekken;
+        };
+        break :blk 1000;
+    };
+    const default_vocab_size: ?u32 = blk: {
+        if (cfg.get("default_vocab_size")) |v| if (v == .integer and v.integer > 0) {
+            break :blk std.math.cast(u32, v.integer) orelse return error.BadTekken;
+        };
+        break :blk null;
+    };
+    const vocab_val = root.get("vocab") orelse return error.BadTekken;
+    if (vocab_val != .array) return error.BadTekken;
+    const vocab_items = vocab_val.array.items;
+    const max_vocab_count: usize = if (default_vocab_size) |dvs|
+        (if (dvs > num_specials) @min(vocab_items.len, dvs - num_specials) else 0)
+    else
+        vocab_items.len;
+
+    const specials_items: []const std.json.Value = if (root.get("special_tokens")) |sv|
+        (if (sv == .array) sv.array.items else return error.BadTekken)
+    else
+        &.{};
+
+    const b2u = buildBytesToUnicode();
+    const dec = std.base64.standard.Decoder;
+
+    // Pass 1: exact slab size for byte-level-encoded vocab tokens + special token strings.
+    var slab_bytes: usize = 0;
+    var flagged_count: usize = 0;
+    var scratch: std.ArrayList(u8) = .empty;
+    defer scratch.deinit(allocator);
+
+    for (vocab_items[0..max_vocab_count]) |item| {
+        if (item != .object) return error.BadTekken;
+        const b64_val = item.object.get("token_bytes") orelse return error.BadTekken;
+        if (b64_val != .string) return error.BadTekken;
+        const dec_len = dec.calcSizeForSlice(b64_val.string) catch return error.BadTekken;
+        try scratch.resize(allocator, dec_len);
+        dec.decode(scratch.items, b64_val.string) catch return error.BadTekken;
+        for (scratch.items) |b| {
+            slab_bytes += std.unicode.utf8CodepointSequenceLength(b2u[b]) catch unreachable;
+        }
+    }
+    for (specials_items) |item| {
+        if (item != .object) continue;
+        const rank_val = item.object.get("rank") orelse continue;
+        if (rank_val != .integer or rank_val.integer < 0) continue;
+        const id = std.math.cast(u32, rank_val.integer) orelse continue;
+        if (id >= num_specials) continue;
+        const s_val = item.object.get("token_str") orelse continue;
+        if (s_val != .string or s_val.string.len == 0) continue;
+        slab_bytes += s_val.string.len;
+        const is_ctrl = if (item.object.get("is_control")) |v| v == .bool and v.bool else false;
+        if (is_ctrl) flagged_count += 1;
+    }
+
+    const slab = try allocator.alloc(u8, slab_bytes);
+    errdefer allocator.free(slab);
+    var slab_pos: usize = 0;
+
+    var vocab = std.StringHashMap(u32).init(allocator);
+    errdefer vocab.deinit();
+    var id_to_token = std.AutoHashMap(u32, []const u8).init(allocator);
+    errdefer id_to_token.deinit();
+    const merge_ranks = @FieldType(Tokenizer, "merge_ranks").init(allocator);
+    var special_tokens = std.StringHashMap(u32).init(allocator);
+    errdefer special_tokens.deinit();
+    var unicode_to_byte = std.AutoHashMap(u21, u8).init(allocator);
+    errdefer unicode_to_byte.deinit();
+
+    try vocab.ensureTotalCapacity(@intCast(max_vocab_count));
+    try id_to_token.ensureTotalCapacity(@intCast(max_vocab_count + specials_items.len));
+    try special_tokens.ensureTotalCapacity(@intCast(specials_items.len));
+
+    for (b2u, 0..) |cp, b| {
+        try unicode_to_byte.put(cp, @intCast(b));
+    }
+
+    // Pass 2: populate vocab (rank + num_specials) and specials (0 .. num_specials - 1).
+    for (vocab_items[0..max_vocab_count]) |item| {
+        const rank_val = item.object.get("rank") orelse return error.BadTekken;
+        if (rank_val != .integer or rank_val.integer < 0) return error.BadTekken;
+        const rank = std.math.cast(u32, rank_val.integer) orelse return error.BadTekken;
+        const id = std.math.add(u32, rank, num_specials) catch return error.BadTekken;
+        const b64 = item.object.get("token_bytes").?.string;
+        const dec_len = dec.calcSizeForSlice(b64) catch return error.BadTekken;
+        try scratch.resize(allocator, dec_len);
+        dec.decode(scratch.items, b64) catch return error.BadTekken;
+        const start = slab_pos;
+        for (scratch.items) |b| {
+            var utf8: [4]u8 = undefined;
+            const n = std.unicode.utf8Encode(b2u[b], &utf8) catch unreachable;
+            @memcpy(slab[slab_pos .. slab_pos + n], utf8[0..n]);
+            slab_pos += n;
+        }
+        const tok_str = slab[start..slab_pos];
+        try vocab.put(tok_str, id);
+        try id_to_token.put(id, tok_str);
+    }
+
+    const flagged: []FlaggedSpecial = if (flagged_count > 0) try allocator.alloc(FlaggedSpecial, flagged_count) else &.{};
+    errdefer if (flagged.len > 0) allocator.free(flagged);
+    var flagged_pos: usize = 0;
+    var bos_id: ?u32 = null;
+    var eos_id: ?u32 = null;
+    var unk_id: ?u32 = null;
+
+    for (specials_items) |item| {
+        if (item != .object) continue;
+        const rank_val = item.object.get("rank") orelse continue;
+        if (rank_val != .integer or rank_val.integer < 0) continue;
+        const id = std.math.cast(u32, rank_val.integer) orelse continue;
+        if (id >= num_specials) continue;
+        const s_val = item.object.get("token_str") orelse continue;
+        if (s_val != .string or s_val.string.len == 0) continue;
+        const tok_str = slabCopy(slab, &slab_pos, s_val.string);
+        try special_tokens.put(tok_str, id);
+        try id_to_token.put(id, tok_str);
+        const is_ctrl = if (item.object.get("is_control")) |v| v == .bool and v.bool else false;
+        if (is_ctrl) {
+            flagged[flagged_pos] = .{ .id = id, .content = tok_str };
+            flagged_pos += 1;
+        }
+        if (std.mem.eql(u8, tok_str, "<s>")) bos_id = id;
+        if (std.mem.eql(u8, tok_str, "</s>")) eos_id = id;
+        if (std.mem.eql(u8, tok_str, "<unk>")) unk_id = id;
+    }
+
+    const special_index = try Tokenizer.SpecialIndex.init(allocator, &special_tokens);
+
+    log.info("  tekken tokenizer: {d} vocab + {d} specials (offset {d}, bos={?}, eos={?})\n", .{
+        vocab.count(), special_tokens.count(), num_specials, bos_id, eos_id,
+    });
+
+    return Tokenizer{
+        .vocab = vocab,
+        .id_to_token = id_to_token,
+        .merge_ranks = merge_ranks,
+        .allocator = allocator,
+        .special_tokens = special_tokens,
+        .tok_type = .byte_level_bpe,
+        .digit_group = 3,
+        .pretok_style = .tekken,
+        .ignore_merges = true,
+        .rank_bpe = true,
+        .unk_id = unk_id,
+        .byte_to_unicode = b2u,
+        .unicode_to_byte = unicode_to_byte,
+        .bos_id = bos_id,
+        .eos_id = eos_id,
+        .string_slab = slab,
+        .flagged_specials = flagged,
+        .special_index = special_index,
     };
 }
 
@@ -724,4 +911,122 @@ test "tokenizerDir: the root's tokenizer.json, else tokenizer-compat/ when only 
     const own = try tokenizerDir(io, a, root);
     defer a.free(own);
     try std.testing.expectEqualStrings(root, own);
+}
+
+fn buildMiniTekkenJson(a: std.mem.Allocator) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(a);
+    try buf.appendSlice(a, "{\"config\":{\"version\":\"v15\",\"default_num_special_tokens\":1000,\"default_vocab_size\":1264},\"vocab\":[");
+    const enc = std.base64.standard.Encoder;
+    var b64: [16]u8 = undefined;
+    for (0..256) |b| {
+        if (b > 0) try buf.append(a, ',');
+        const single = [_]u8{@intCast(b)};
+        const s = enc.encode(&b64, &single);
+        try buf.print(a, "{{\"rank\":{d},\"token_bytes\":\"{s}\"}}", .{ b, s });
+    }
+    const extras = [_][]const u8{ "he", "ll", "lo", "llo", "hello", " world", "12", "345" };
+    for (extras, 0..) |tok, idx| {
+        const s = enc.encode(&b64, tok);
+        try buf.print(a, ",{{\"rank\":{d},\"token_bytes\":\"{s}\"}}", .{ 256 + idx, s });
+    }
+    try buf.appendSlice(a,
+        \\],"special_tokens":[
+        \\{"rank":0,"token_str":"<unk>","is_control":true},
+        \\{"rank":1,"token_str":"<s>","is_control":true},
+        \\{"rank":2,"token_str":"</s>","is_control":true},
+        \\{"rank":3,"token_str":"[INST]","is_control":true},
+        \\{"rank":4,"token_str":"[/INST]","is_control":true},
+        \\{"rank":9,"token_str":"[TOOL_CALLS]","is_control":true},
+        \\{"rank":32,"token_str":"[ARGS]","is_control":true},
+        \\{"rank":34,"token_str":"[THINK]","is_control":false},
+        \\{"rank":35,"token_str":"[/THINK]","is_control":false},
+        \\{"rank":38,"token_str":"<SPECIAL_38>","is_control":true}
+        \\]}
+    );
+    return buf.toOwnedSlice(a);
+}
+
+test "parseTekkenContent: ID offset, rank BPE, RTL digits, specials, and round-trip" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    const raw = try buildMiniTekkenJson(a);
+    defer a.free(raw);
+
+    var tok = try parseTekkenContent(io, a, raw);
+    defer tok.deinit();
+
+    try std.testing.expectEqual(@as(?u32, 0), tok.unk_id);
+    try std.testing.expectEqual(@as(?u32, 1), tok.bos_id);
+    try std.testing.expectEqual(@as(?u32, 2), tok.eos_id);
+    try std.testing.expectEqual(@as(?u32, 34), tok.specialTokenId("[THINK]"));
+    try std.testing.expectEqual(@as(?u32, 35), tok.specialTokenId("[/THINK]"));
+    try std.testing.expectEqual(@as(?u32, 9), tok.specialTokenId("[TOOL_CALLS]"));
+    try std.testing.expectEqual(@as(?u32, 32), tok.specialTokenId("[ARGS]"));
+
+    // Whole-word vocab hit ("hello" = rank 260 -> id 1260; " world" = rank 261 -> id 1261)
+    const hw = try tok.encode(a, "hello world");
+    defer a.free(hw);
+    try std.testing.expectEqualSlices(u32, &.{ 1260, 1261 }, hw);
+
+    // Partial BPE merge ("hell" -> "he"(1256) + "ll"(1257), because "he" & "ll" exist in vocab)
+    const partial = try tok.encode(a, "hell");
+    defer a.free(partial);
+    try std.testing.expectEqualSlices(u32, &.{ 1256, 1257 }, partial);
+
+    // RTL 3-digit grouping: "12345" -> "12" (rank 262 -> 1262) + "345" (rank 263 -> 1263)
+    const num = try tok.encode(a, "12345");
+    defer a.free(num);
+    try std.testing.expectEqualSlices(u32, &.{ 1262, 1263 }, num);
+
+    // Specials + round-trip decode
+    const prompt = "<s>[INST]hello world[/INST][THINK]hell[/THINK][TOOL_CALLS]hello[ARGS]{}</s>";
+    const ids = try tok.encode(a, prompt);
+    defer a.free(ids);
+    try std.testing.expectEqual(@as(u32, 1), ids[0]);
+    try std.testing.expectEqual(@as(u32, 3), ids[1]);
+    try std.testing.expectEqual(@as(u32, 2), ids[ids.len - 1]);
+    const decoded = try tok.decode(a, ids, false);
+    defer a.free(decoded);
+    try std.testing.expectEqualStrings(prompt, decoded);
+
+    // `is_control: true` specials are flagged; `[THINK]`/`[/THINK]` (`is_control: false`) are not.
+    var has_special38 = false;
+    var has_think = false;
+    for (tok.flagged_specials) |fs| {
+        if (fs.id == 38) has_special38 = true;
+        if (fs.id == 34 or fs.id == 35) has_think = true;
+    }
+    try std.testing.expect(has_special38 and !has_think);
+}
+
+test "loadTokenizerAny: loads tekken.json when tokenizer.json is absent" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const raw = try buildMiniTekkenJson(a);
+    defer a.free(raw);
+    try tmp.dir.writeFile(io, .{ .sub_path = "tekken.json", .data = raw });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    var tok = try loadTokenizerAny(io, a, dir_path);
+    defer tok.deinit();
+    try std.testing.expectEqual(@as(?u32, 1), tok.bos_id);
+    try std.testing.expectEqual(@as(?u32, 2), tok.eos_id);
+}
+
+test "tekkenPreTokenize: RTL 3-digit grouping and no English contraction suffix" {
+    const a = std.testing.allocator;
+    const tekkenPreTokenize = @import("pretokenize.zig").tekkenPreTokenize;
+    var words: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (words.items) |w| a.free(w);
+        words.deinit(a);
+    }
+    try tekkenPreTokenize(a, "don't 1234 12345 123456", &words);
+    const want = [_][]const u8{ "don", "'t", " ", "1", "234", " ", "12", "345", " ", "123", "456" };
+    try std.testing.expectEqual(want.len, words.items.len);
+    for (want, words.items) |w, g| try std.testing.expectEqualStrings(w, g);
 }

@@ -34,6 +34,7 @@ const hermesSpecialOpenerRepair = @import("hermes.zig").hermesSpecialOpenerRepai
 const parseHermesToolCall = @import("hermes.zig").parseHermesToolCall;
 const parseMiniCpm5ToolCalls = @import("minicpm5.zig").parseMiniCpm5ToolCalls;
 const parseCtrlToolCalls = @import("ctrl_tags.zig").parseCtrlToolCalls;
+const parseMistralToolCalls = @import("mistral_args.zig").parseMistralToolCalls;
 
 /// Parse tool calls from model output text.
 pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]ParsedToolCall {
@@ -99,6 +100,8 @@ pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]Parsed
     try parseDsmlToolCalls(allocator, effective_text, &calls);
     // Control-tag JSON tool calls (`<ctrl3>{"name":...,"arguments":...}<ctrl4>`).
     try parseCtrlToolCalls(allocator, effective_text, &calls);
+    // Mistral v11+ / v15 tool calls (`[TOOL_CALLS]<name>[ARGS]{...}`).
+    try parseMistralToolCalls(allocator, effective_text, &calls);
     // LFM2.5 pythonic (`<|tool_call_start|>[fn(a='x')]<|tool_call_end|>`):
     // distinctive marker no other family emits, and the generic `<tool` scan
     // never sees it (the opener is `<|tool_call_start|>`, not `<|tool_call>`).

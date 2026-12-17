@@ -5,6 +5,8 @@ pub const isLetter = @import("pretokenize.zig").isLetter;
 pub const isDigit = @import("pretokenize.zig").isDigit;
 pub const isCjkExtended = @import("pretokenize.zig").isCjkExtended;
 pub const loadTokenizer = @import("load.zig").loadTokenizer;
+pub const loadTekken = @import("load.zig").loadTekken;
+pub const parseTekkenContent = @import("load.zig").parseTekkenContent;
 pub const loadTiktoken = @import("load.zig").loadTiktoken;
 pub const loadTokenizerAny = @import("load.zig").loadTokenizerAny;
 const isolatedRunsPreTokenize = @import("pretokenize.zig").isolatedRunsPreTokenize;
@@ -96,7 +98,8 @@ fn isAllWhitespace(bytes: []const u8) bool {
 /// BPE tokenizer supporting both SentencePiece (Gemma) and byte-level (GPT-2/Qwen3) modes.
 /// `.llama3` is Muse-Glimmer's CASED Llama-3 variant; the plain Llama-3 regex is `.gpt2`.
 /// `.cased` is Flint's: the same word branches, a punctuation tail of newlines only (no `/`).
-pub const PretokStyle = enum { gpt2, llama3, cased };
+/// `.tekken` is Mistral Tekken v15: cased words without English contractions, right-to-left 3-digit grouping.
+pub const PretokStyle = enum { gpt2, llama3, cased, tekken };
 
 /// Runs that a tokenizer.json Split entry of their own isolates before the main regex runs (DeepSeek-V4,
 /// Hunyuan, Spark-X2.5): `digits` = `\p{N}{1,3}`, `cjk` = their CJK class, U+4E00-9FA5 and U+3040-30FF.
@@ -139,6 +142,9 @@ pub const Tokenizer = struct {
     fuse_unk: bool = false,
     /// HF BPE `ignore_merges`: a word the vocab holds whole is that one token, before any merge.
     ignore_merges: bool = false,
+    /// Tiktoken / Tekken rank-based BPE: adjacent symbols merge iff their concatenation is in `vocab`,
+    /// ordered by ascending vocab token id (needs no `merge_ranks` table).
+    rank_bpe: bool = false,
     /// HF WordPiece `max_input_chars_per_word`: a longer word is one `[UNK]` (the greedy match is cubic in its length).
     wordpiece_max_chars: usize = 100,
     unk_id: ?u32 = null,
@@ -1037,6 +1043,10 @@ pub const Tokenizer = struct {
     const BpeHeap = std.PriorityQueue(BpeCand, void, BpeCand.order);
 
     fn bpePushCand(self: *const Tokenizer, allocator: std.mem.Allocator, heap: *BpeHeap, nodes: []const BpeNode, input: []const u8, l: u32, r: u32) !void {
+        if (self.rank_bpe) {
+            const id = self.vocab.get(input[nodes[l].start..nodes[r].end]) orelse return;
+            return heap.push(allocator, .{ .rank = id, .left = l, .right = r, .lver = nodes[l].ver, .rver = nodes[r].ver, .merged = id });
+        }
         if (self.id_merges) |m| {
             if (nodes[l].id == no_id or nodes[r].id == no_id) return;
             const got = m.get(@as(u64, nodes[l].id) << 32 | nodes[r].id) orelse return;
