@@ -120,6 +120,7 @@ test {
     _ = @import("sdk/weights/nocache_reader.zig");
     _ = @import("sdk/quant/gguf/engine_pick.zig");
     _ = @import("sdk/blocks/dit/w8a8_bill.zig");
+    _ = @import("sdk/blocks/dit/row_split.zig");
     _ = @import("sdk/weights/lora.zig");
     _ = @import("sdk/weights/glp.zig");
     _ = @import("sdk/weights/load.zig");

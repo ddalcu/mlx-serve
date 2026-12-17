@@ -259,20 +259,22 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         }
         switch (part) {
             .span => |sp| try m.cfg.applyLayerSpan(sp),
-            .shard => |sh| try m.cfg.applyShard(sh),
-            .remote => {},
+            .shard, .remote => {},
         }
     };
+    // A tensor rank's map holds its slice of every expert, on rank 0 and on a worker alike.
+    if (taken != null and ctx.tp_size > 1) try m.cfg.applyShard(.{ .rank = ctx.tp_rank, .size = ctx.tp_size });
     model.resolveWeightPrefix(&m.cfg, &m.weights);
+    const requested = prompt_int8.requested(config.of(ctx.parsed), ctx.settings_json.slice());
     m.trunk = try trunk_load.load(io, gpa, &m.cfg, &m.weights, .{
         .head_mxfp8 = lmHeadMxfp8On(headMxfp8Setting(ctx.settings_json.slice()), null, mlx.cudaIntegrated(), true, m.cfg.quant_bits),
         .ctx = ctx,
         .trunk_quant = config.of(ctx.parsed).trunk_quant,
         .expert_quant = config.of(ctx.parsed).expert_quant,
         .kv_bits = kvBitsSetting(ctx.settings_json.slice()),
+        .w8a8_extra_bytes = prompt_int8.resident(requested),
     });
     errdefer m.trunk.deinit();
-    const requested = prompt_int8.requested(config.of(ctx.parsed), ctx.settings_json.slice());
     if (requested != .off) {
         m.trunk.w8a8 = prompt_int8.Bank.init(&m.trunk, requested) catch |e| blk: {
             log.warn("[qwen4-w8a8] keeping packed weights: {s}\n", .{@errorName(e)});
@@ -328,11 +330,14 @@ fn tokenArray(f: *const abi.Forward, slots: usize) !Array {
         try mlx.check(mlx.mlx_array_set(&a, .{ .ctx = f.ids.ctx }));
         return a;
     }
-    var buf: [4096]i32 = undefined;
+    // A tensor split's ranks pass host ids for every chunk, prompt chunks wider than the stack buffer included.
+    var stack: [4096]i32 = undefined;
     const t = f.tokens.slice();
-    if (t.len > buf.len or t.len != slots * f.rows) return error.TokenCount;
-    for (t, 0..) |id, k| buf[k] = @intCast(id);
-    return mlx.mlx_array_new_data(&buf, &[_]c_int{ @intCast(slots), @intCast(f.rows) }, 2, .int32);
+    if (t.len != slots * f.rows) return error.TokenCount;
+    const buf = if (t.len <= stack.len) stack[0..t.len] else try gpa.alloc(i32, t.len);
+    defer if (t.len > stack.len) gpa.free(buf);
+    for (t, buf) |id, *b| b.* = @intCast(id);
+    return mlx.mlx_array_new_data(buf.ptr, &[_]c_int{ @intCast(slots), @intCast(f.rows) }, 2, .int32);
 }
 
 fn batchOps(d: device.Device, positions: []const u32) i32 {
@@ -680,6 +685,18 @@ test "qwen4_exp resident bill: an embedded n-gram table's payload is not residen
     c.embedded_ngram = false;
     try std.testing.expect(residentBytes(&.{ .private = &c }, .of(dir), .{}, 1000, &out).isOk());
     try std.testing.expectEqual(@as(u64, 1000), out);
+}
+
+test "qwen4_exp tokenArray: a tensor rank's host ids for a prompt chunk wider than 4096 rows are one [1, n] array" {
+    var toks: [5119]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i);
+    const f: abi.Forward = .{ .mode = .prefill, .rows = toks.len, .tokens = .of(&toks) };
+    const ids = try tokenArray(&f, 1);
+    defer _ = mlx.mlx_array_free(ids);
+    try std.testing.expectEqualSlices(c_int, &.{ 1, toks.len }, mlx.getShape(ids));
+    try mlx.check(mlx.mlx_array_eval(ids));
+    const got = (mlx.mlx_array_data_int32(ids) orelse return error.TestUnexpectedResult)[0..toks.len];
+    for (got, 0..) |id, i| try std.testing.expectEqual(@as(i32, @intCast(i)), id);
 }
 
 test {

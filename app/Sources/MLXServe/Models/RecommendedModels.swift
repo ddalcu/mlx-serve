@@ -392,10 +392,10 @@ extension RecommendedModelPick {
         activeParamsB: 27.0
     )
 
-    /// DeepSeek-V4.1-Flash in our iQ-MLX 3.0 bpw pack on the native
-    /// `deepseek_v41` arch: 224 GB of weights resident plus the 203 GB Engram
-    /// table, read from disk as it runs (427 GB download). The RAM gate is the
-    /// load's measured ~213 GB wired peak: a 256 GB Mac, not a 192 GB one.
+    /// DeepSeek-V4.1-Flash (1214) in our iQ-MLX 3.0 bpw pack on the native
+    /// `deepseek_v41` arch: 220 GB of weights resident plus the 203 GB Engram
+    /// table, read from disk as it runs (423 GB download). The RAM gate is the
+    /// load's measured ~215 GB wired peak: a 256 GB Mac, not a 192 GB one.
     ///
     /// `intelligence` is ESTIMATED (no index entry): the top of the scale, on
     /// the maintainer's call. `activeParamsB` is read off config.json (6 of
@@ -406,9 +406,9 @@ extension RecommendedModelPick {
         id: "deepseek-v41-flash",
         name: "DeepSeek-V4.1-Flash",
         tagline: "Our smartest model, for 256 GB",
-        blurb: "DeepSeek's newest frontier model, running natively on Apple Silicon through MLX, for top-tier reasoning, coding and agent work. It wakes only a fraction of itself per word (mixture of experts), holds around a million words of context, and reads images. This is our own iQ-MLX conversion at 3 bits per weight: about 224 GB that stays in memory plus a 203 GB lookup table read from disk as it runs, so it wants a Mac with 256 GB of memory and the 427 GB download on a fast SSD (raise the GPU wired limit and close other apps to fit a useful context).",
-        repoId: "ddalcu/DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-3.0bpw",
-        sizeGB: 427.3,
+        blurb: "DeepSeek's newest frontier model, running natively on Apple Silicon through MLX, for top-tier reasoning, coding and agent work. It wakes only a fraction of itself per word (mixture of experts), holds around a million words of context, and reads images. This is our own iQ-MLX conversion at 3 bits per weight: about 220 GB that stays in memory plus a 203 GB lookup table read from disk as it runs, so it wants a Mac with 256 GB of memory and the 423 GB download on a fast SSD (raise the GPU wired limit and close other apps to fit a useful context).",
+        repoId: "ddalcu/DeepSeek-V4.1-Flash-1214-MLX-Serve-iQ-MLX-3.0bpw",
+        sizeGB: 423.0,
         family: .largest,
         intelligence: 100,
         intelligenceIsEstimated: true,
@@ -419,23 +419,24 @@ extension RecommendedModelPick {
         ramOverrideGB: 215.0
     )
 
-    /// Our own MLX-Serve pack of the 3.6 35B-A3B with the MTP head in the
-    /// checkpoint. `speed` is the bench's MTP cell (259 tok/s on an M4 Max,
-    /// 26.9.2) — the fastest model in this list by a wide margin.
-    static let qwen36_35bA3b = RecommendedModelPick(
-        id: "qwen36-35b-a3b",
-        name: "Qwen 3.6 35B-A3B",
-        tagline: "The fastest model here",
-        blurb: "Qwen's mixture-of-experts model — 35 billion parameters in total, but like the Gemma mixture-of-experts model above, it only activates a few billion per word. It ships with a built-in speed trick that drafts and double-checks several words at once, which makes it the fastest model on this list by a wide margin. Excellent for demanding coding and reasoning work.",
-        repoId: "ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit",
-        sizeGB: 19.5,
+    /// Qwen4-35B-A3B in mlx-community's compact oQ4e build with its in-checkpoint MTP draft head.
+    /// 35.2 GB on disk, of which 12.8 GB is the mmapped n-gram table (~22.4 GB / 20.9 GiB resident),
+    /// so it fits a 32 GB Mac (ramOverrideGB 23.5) rather than needing 64 GB like the 8-bit pack.
+    static let qwen4_35bA3bOq4e = RecommendedModelPick(
+        id: "qwen4-35b-a3b-oq4e",
+        name: "Qwen4 35B-A3B",
+        tagline: "Fast, compact Qwen4",
+        blurb: "Qwen's newest generation: a mixture-of-experts model that wakes only 3 billion of its 35 billion parameters per word, reads images and video, and holds about a million words of context. Strong at coding, tool use and reasoning, with a built-in draft head for fast replies. This compact 4-bit (oQ4e) build is about 35 GB on disk, of which a 13 GB lookup table stays on disk while it runs, so it fits a Mac with 32 GB of memory.",
+        repoId: "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
+        sizeGB: 35.2,
         family: .qwen,
-        intelligence: 53,
-        intelligenceIsEstimated: false,
+        intelligence: qwen4_35bA3b8bit.intelligence,
+        intelligenceIsEstimated: true,
         speed: 100,
         speedIsWithMtp: true,
-        contextTokens: 262_144,
-        activeParamsB: 3.0
+        contextTokens: 1_048_576,
+        activeParamsB: 3.0,
+        ramOverrideGB: 23.5
     )
 
     /// Qwen4-35B-A3B in our 8-bit pack (mlx-lm layout, no MTP head). 60 GB on disk, but the 20 GB n-gram
@@ -445,7 +446,7 @@ extension RecommendedModelPick {
     /// M5 Ultra to M4 Max ratio (~0.54) to ~66 tok/s.
     static let qwen4_35bA3b8bit = RecommendedModelPick(
         id: "qwen4-35b-a3b-8bit",
-        name: "Qwen4 35B-A3B",
+        name: "Qwen4 35B-A3B (8-bit)",
         tagline: "Qwen's newest, at 8-bit",
         blurb: "Qwen's newest generation: a mixture-of-experts model that wakes only 3 billion of its 35 billion parameters per word, reads images and video, and holds about a million words of context. Strong at coding, tool use and reasoning. This is our 8-bit build, the closest to the original weights; part of the 60 GB download is a lookup table read from disk as it runs, so it fits a Mac with 64 GB of memory.",
         repoId: "ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit",
@@ -496,12 +497,11 @@ extension RecommendedModelPick {
         .gemmaE4B, .gemma12B, .gemma26bA4b, .gemma31B, .gemma26bA4b8bit,
     ]
 
-    /// Qwen picks, ascending by size — the Recommended pane's other family
-    /// section. The 6/8-bit and iQ variants of these checkpoints live in
-    /// Discover search instead, and the 3.6 27B MTP pack stays out on the
-    /// maintainer's call (the 3.8 is better for the same RAM).
+    /// Qwen picks, ascending by size — the Recommended pane's Qwen family
+    /// section: MiMo 9B, Bonsai 2 27B (16 GB), Qwen4 35B-A3B oQ4e (32 GB), and
+    /// Qwen4 35B-A3B 8-bit (64 GB).
     static let qwenCatalog: [RecommendedModelPick] = [
-        .mimo9b, .bonsai2_27b, .qwen38_27b, .qwen36_35bA3b, .qwen4_35bA3b8bit,
+        .mimo9b, .bonsai2_27b, .qwen4_35bA3bOq4e, .qwen4_35bA3b8bit,
     ]
 
     /// The largest models this app runs, ascending by on-disk size (the app's

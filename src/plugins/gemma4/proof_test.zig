@@ -418,7 +418,8 @@ fn drafterRun(xfm: *Transformer, dir: []const u8, tokens: *std.ArrayList(u32), a
         .drafter_block_size = 4,
     });
     defer gen.deinit(a);
-    while (!gen.done) {
+    // The budget's last token is never forwarded: no round follows for the drafter to read.
+    while (!gen.done and gen.step < gen.max_tokens) {
         const out = try drafter_mod.step(&dm, xfm, gen.ctx.cache, gen.next_token_id, gen.last_hidden, @intCast(gen.ctx.cache.step));
         _ = mlx.mlx_array_free(out.h_prev_next);
         try mlx.check(mlx.mlx_array_eval(out.logits));

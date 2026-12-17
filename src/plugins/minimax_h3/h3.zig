@@ -38,6 +38,7 @@ const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
 const int8_attn = @import("../../sdk/blocks/dit/int8_attn.zig");
 const h3_glue = @import("glue.zig");
 const h3_split = @import("cluster.zig");
+const row_split = @import("../../sdk/blocks/dit/row_split.zig");
 const h3_vsa = @import("vsa.zig");
 const add_norm = @import("../../sdk/blocks/norms/add_norm.zig");
 const ane = @import("../../sdk/ane/offload.zig");
@@ -2619,6 +2620,14 @@ pub const Model = struct {
         self.adaln_tables = .{ .allocator = a, .ts = ts_copy, .blocks = tables, .final = fmods };
     }
 
+    /// The time embedding a forward modulates from. Precomputed tables serve every row here, but a row split's worker
+    /// modulates from its own AdaLN weights: it gets every timestep the tables' mod_rows index
+    /// (`buildTimestepPlanGlobal`), so its rows modulate as this Mac's would.
+    fn stepTimeEmbedding(self: *const Model, plan: *const TimestepPlan, s: S) !?mlx.mlx_array {
+        if (self.adaln_tables) |*tt| return if (self.split != null) try self.timeEmbedAs(tt.ts, s) else null;
+        return try self.timeEmbedAs(plan.unique_t[0..plan.n_unique], s);
+    }
+
     /// Sinusoidal timestep embedding, fp32 throughout, COS BEFORE SIN.
     /// The concat order is not cosmetic: swapping the halves silently shifts
     /// every modulation the model produces.
@@ -2814,17 +2823,10 @@ pub const Model = struct {
         built = 0;
         errdefer _ = mlx.mlx_array_free(h);
 
-        // t_emb is only needed when modulation still runs from weights; with
-        // precomputed tables neither the embedder nor any AdalnW exists.
-        var t_emb = mlx.mlx_array{ .ctx = null };
+        const t_emb = try self.stepTimeEmbedding(plan, s) orelse mlx.mlx_array{ .ctx = null };
         defer if (t_emb.ctx != null) {
             _ = mlx.mlx_array_free(t_emb);
         };
-        if (self.adaln_tables == null) {
-            const t_emb32 = try self.timeEmbed(plan.unique_t[0..plan.n_unique], s);
-            defer _ = mlx.mlx_array_free(t_emb32);
-            t_emb = try astype(t_emb32, self.dtype, s);
-        }
 
         // The `.adaln` profile arm replaces every block's modulation with one
         // shared zero tensor (shift=scale=gate=0, rows cover any mod_row), so
@@ -2891,6 +2893,8 @@ pub const Model = struct {
     /// Every block over the rows in `h` (all of them, or one rank's run under a row split,
     /// whose attention then gathers the other rank's keys): `h` is replaced by the output.
     pub fn runBlocks(self: *const Model, h: *mlx.mlx_array, t_emb: mlx.mlx_array, zero_mods: mlx.mlx_array, runs: []const ModRun, rope: RopeTables, layout: ?*const PackedLayout, attn_bcast: ?*AttnBroadcast, attn_refresh: bool, s: S) !void {
+        const prev_share = if (self.split) |sp| sp.judgeWhole() else row_split.share().*;
+        defer row_split.share().* = prev_share;
         const a = self.allocator;
         const cfg = self.cfg;
         // Each block ends in a gated add that the NEXT norm absorbs (`gateNormMod`), so a branch
@@ -4695,7 +4699,7 @@ fn generateOne(
         defer if (attn_bcast) |*ab| ab.deinit();
 
         // A Thunderbolt cluster serving this pack splits each step's rows with its worker.
-        var job = try h3_split.begin(std.fs.path.dirname(paths.dit) orelse "", io, model, req.turbo, req.lora_paths.len, req.resident != null, layout.seq_len, bcast_k > 1, s);
+        var job = try h3_split.begin(std.fs.path.dirname(paths.dit) orelse "", io, model, req.turbo, req.lora_paths.len, layout.seq_len, bcast_k > 1, s);
         defer if (job) |*j| j.end();
         model.split = if (job) |*j| &j.split else null;
         defer model.split = null;
@@ -8027,6 +8031,42 @@ test "minimax h3: a two-time embedding moves from te(t) toward the endpoint embe
     const want = try addA(ge, kt, s);
     defer _ = mlx.mlx_array_free(want);
     try expectClose(got, want, 1e-5, s);
+}
+
+test "minimax h3: a staged job's row split hands its worker the embedding of every timestep the AdaLN tables index" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var m: Model = undefined;
+    m.cfg = .{ .timestep_input_dim = 8, .time_embed_hidden_size = 6, .time_embed_dim = 4 };
+    m.allocator = a;
+    m.dtype = .float32;
+    m.endpoint_embedder = null;
+    m.te_in_w = try randomNormal(&[_]c_int{ 6, 8 }, 1, .float32, s);
+    m.te_in_b = try randomNormal(&[_]c_int{6}, 2, .float32, s);
+    m.te_out_w = try randomNormal(&[_]c_int{ 4, 6 }, 3, .float32, s);
+    m.te_out_b = try randomNormal(&[_]c_int{4}, 4, .float32, s);
+    defer for ([_]mlx.mlx_array{ m.te_in_w, m.te_in_b, m.te_out_w, m.te_out_b }) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    // The whole schedule, as precompute keeps it; this step's own plan holds one of its timesteps, and its mod_rows
+    // index the schedule.
+    var ts = [_]TimePair{ .same(0.2), .same(0.6), .same(0.95) };
+    m.adaln_tables = .{ .allocator = a, .ts = &ts, .blocks = &.{}, .final = undefined };
+    var plan: TimestepPlan = .{ .unique_t = undefined, .n_unique = 1, .runs = &.{}, .allocator = a };
+    plan.unique_t[0] = ts[1];
+
+    m.split = null;
+    try testing.expectEqual(@as(?mlx.mlx_array, null), try m.stepTimeEmbedding(&plan, s));
+
+    var rs: h3_split.RowSplit = undefined;
+    m.split = &rs;
+    const got = (try m.stepTimeEmbedding(&plan, s)) orelse return error.TestUnexpectedResult;
+    defer _ = mlx.mlx_array_free(got);
+    const want = try m.timeEmbedAs(&ts, s);
+    defer _ = mlx.mlx_array_free(want);
+    try testing.expectEqualSlices(c_int, &.{ ts.len, 4 }, mlx.getShape(got));
+    try expectClose(got, want, 0, s);
 }
 
 // One DiT forward of a two-time pack against stable-diffusion.cpp's, on the reference's own inputs (written by

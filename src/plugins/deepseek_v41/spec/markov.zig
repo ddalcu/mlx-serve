@@ -52,6 +52,7 @@ pub const In = struct {
     want_conf: bool,
     /// the biased rows too (the sampled path's)
     keep: bool,
+    pin: ?A = null,
 };
 
 /// New arrays, the caller's to free: the tokens (int32 [B]), the confidence logits (f32 [B], `want_conf` and
@@ -123,6 +124,12 @@ fn ci(v: usize) c_int {
     return @intCast(v);
 }
 
+/// Position zero never reads its pin. Eight elements give it the same device address space as later pins.
+pub fn initialPin() A {
+    const zero8: [8]u32 = @splat(0);
+    return mlx.mlx_array_new_data(&zero8, &[_]c_int{8}, 1, .uint32);
+}
+
 /// The fused chain's arrays for one draft (lazy), or null where `plan.refusal` keeps the op chain.
 pub fn chain(s: mlx.mlx_stream, in: In) !?Out {
     const sh: plan.Shape = .{
@@ -147,10 +154,9 @@ pub fn chain(s: mlx.mlx_stream, in: In) !?Out {
     const nt = plan.step_groups;
     const act = mlx.mlx_array_dtype(in.mh);
     const edt = mlx.mlx_array_dtype(in.emb);
-    // position 0's pin, never read: 8 elements, so MLX binds it in the device address space as every later pin
-    const zero8: [8]u32 = @splat(0);
-    var pin = mlx.mlx_array_new_data(&zero8, &[_]c_int{8}, 1, .uint32);
+    var pin = if (in.pin != null) mlx.mlx_array_new() else initialPin();
     defer _ = mlx.mlx_array_free(pin);
+    if (in.pin) |first| try mlx.check(mlx.mlx_array_set(&pin, first));
     var rows: [plan.max_block]A = undefined;
     var n_rows: usize = 0;
     defer for (rows[0..n_rows]) |r| {

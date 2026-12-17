@@ -93,6 +93,8 @@ final class ModelSettingsEngineRowTests: XCTestCase {
                               contextLength: 1, modelMaxTokens: 1, engines: ["mlx", "ane"])]
         XCTAssertEqual(ModelSettingsApply.row(for: "/models/org/a", in: rows)?.engines, ["mlx", "ane"])
         XCTAssertNil(ModelSettingsApply.row(for: "/models/org/b", in: rows))
+        XCTAssertEqual(ModelSettingsApply.row(for: "/tmp/renamed-target", name: "org/a", in: rows)?.engines, ["mlx", "ane"],
+                       "a symlinked model whose target folder has another name still binds to its server row")
     }
 }
 

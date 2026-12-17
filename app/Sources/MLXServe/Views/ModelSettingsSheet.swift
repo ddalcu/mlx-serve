@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -26,9 +27,10 @@ enum ModelSettingsApply {
         return (show, show && mtp != false && !dflash)
     }
 
-    /// The running server's row for the model at `path` (its id is the path's org/repo tail).
-    static func row(for path: String, in models: [ModelInfo]) -> ModelInfo? {
-        models.first { path.hasSuffix("/" + $0.name) || $0.name == path }
+    /// The running server's row for the model at `path` (its id is the path's org/repo tail, or `name` when `path`
+    /// resolved a symlink whose target folder has another basename).
+    static func row(for path: String, name: String? = nil, in models: [ModelInfo]) -> ModelInfo? {
+        models.first { path.hasSuffix("/" + $0.name) || $0.name == path || (name != nil && $0.name == name) }
     }
 
     /// The engine picker's choices: Automatic ("") and what the server says can
@@ -66,11 +68,13 @@ enum ModelSettingsApply {
         modelType == "inkling2_loop"
     }
 
-    /// The packs whose plugin declares `Caps.glp`: today qwen4_exp alone, so this is its `model_types`
-    /// (`src/plugins/qwen4_exp/config.zig`). Keep the two equal, and add a plugin here when it gains `Caps.glp`.
+    /// The packs whose plugin declares `Caps.glp` (`qwen4_exp` and `deepseek_v41`).
+    /// Keep equal to their `model_types`, and add a plugin here when it gains `Caps.glp`.
     static func hasGlpRoute(modelType: String?) -> Bool {
-        ["qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text"].contains(modelType ?? "")
+        ["qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text", "deepseek_v41"].contains(modelType ?? "")
     }
+
+    static let glpBrowseURL = URL(string: "https://huggingface.co/models?library=gguf&sort=created&search=glp")!
 }
 
 struct ModelSettingsSheet: View {
@@ -100,7 +104,7 @@ struct ModelSettingsSheet: View {
     @State private var packDrafter: String?
 
     private var live: ModelInfo? {
-        ModelSettingsApply.row(for: request.path, in: server.allModels)
+        ModelSettingsApply.row(for: request.path, name: local?.name, in: server.allModels)
     }
 
     private var plan: ModelSettingsApply.Plan {
@@ -157,6 +161,13 @@ struct ModelSettingsSheet: View {
     private var int8PrefillByDefault: Bool { ModelSettingsApply.int8PrefillByDefault(modelType: modelType) }
 
     private var hasLoopCdRoute: Bool { ModelSettingsApply.hasLoopCdRoute(modelType: modelType) }
+
+    /// Shown only where the server's row reports an expert bank (`stream_experts`).
+    private var expertPlan: ExpertStreamPlan? {
+        guard !isGguf, let bank = live?.expertBank, let pack = live?.bytesOnDisk else { return nil }
+        return ExpertStreamPlan(bank: bank, packBytes: pack, memory: .current())
+    }
+
     private var rows: (mtp: Bool, acceptance: Bool) {
         if isGguf { return (false, false) }
         return ModelSettingsApply.mtpRows(available: mtpAvailable, mtp: override.mtp, dflash: bindsDflash)
@@ -267,17 +278,30 @@ struct ModelSettingsSheet: View {
 
     private var glpSection: some View {
         Section {
+            Toggle(isOn: Binding(
+                get: { override.glpPath != nil && override.glpEnabled },
+                set: { override.glpEnabled = $0 })) {
+                Text("Enable GLP steering").font(.app(.body))
+            }
+            .disabled(override.glpPath == nil)
             HStack {
                 TextField(text: Binding(
                     get: { override.glpPath ?? "" },
                     set: {
                         let t = $0.trimmingCharacters(in: .whitespaces)
+                        let wasNil = override.glpPath == nil
                         override.glpPath = t.isEmpty ? nil : t
-                        if t.isEmpty { override.glpAlpha = nil }
+                        if t.isEmpty {
+                            override.glpAlpha = nil
+                            override.glpEnabled = true
+                        } else if wasNil {
+                            override.glpEnabled = true
+                        }
                     }),
                           prompt: Text("none")) { Text("Vector").font(.app(.body)) }
                     .font(.app(.body))
                 Button("Choose…") { pickGlpVector() }
+                Button("Browse") { NSWorkspace.shared.open(ModelSettingsApply.glpBrowseURL) }
             }
             HStack {
                 Slider(value: Binding(get: { override.glpAlpha ?? 1 }, set: { override.glpAlpha = $0 }), in: 0...8, step: 0.25) {
@@ -286,7 +310,7 @@ struct ModelSettingsSheet: View {
                 Text(override.glpAlpha.map { String(format: "%.2f", $0) } ?? "file default")
                     .font(.app(.callout).monospacedDigit()).foregroundStyle(.secondary)
             }
-            .disabled(override.glpPath == nil)
+            .disabled(override.glpPath == nil || !override.glpEnabled)
         } header: {
             Text("GLP steering").font(.app(.body))
         } footer: {
@@ -300,7 +324,10 @@ struct ModelSettingsSheet: View {
         panel.canChooseDirectories = false
         panel.allowedContentTypes = [UTType(filenameExtension: "gguf") ?? .data]
         AppActivation.beginPanel(panel) { response in
-            if response == .OK, let url = panel.url { override.glpPath = url.path }
+            if response == .OK, let url = panel.url {
+                override.glpPath = url.path
+                override.glpEnabled = true
+            }
         }
     }
 
@@ -336,6 +363,9 @@ struct ModelSettingsSheet: View {
                     Text("Default").tag("").font(.app(.body))
                     ForEach(KvQuantChoice.allCases, id: \.rawValue) { Text(L10n.text($0.label)).tag($0.rawValue) }
                 }
+                }
+                if let expertPlan {
+                    ExpertStreamingSection(setting: $override.streamExperts, plan: expertPlan)
                 }
                 if !isGguf {
                     Section("Speculation") {

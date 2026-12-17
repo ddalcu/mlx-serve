@@ -82,12 +82,14 @@ pub fn testHost(b: *std.Build, m: *std.Build.Module, mlx_lib: []const u8) void {
     m.addRPath(.{ .cwd_relative = mlx_lib });
     m.linkSystemLibrary("mlxc", .{});
     m.linkSystemLibrary("mlx", .{});
+    if (m.resolved_target.?.result.os.tag != .macos) return;
     // The server's process links these; a test executable links them itself.
     for ([_][]const u8{ "CoreFoundation", "IOKit", "Metal", "Foundation" }) |f| m.linkFramework(f, .{});
 }
 
 /// The server's MLX shims (`HostGpu`'s one implementation over MLX's private headers, which the kit stages at its pin).
 fn hostShims(kit: *std.Build.Dependency, m: *std.Build.Module) void {
+    if (m.resolved_target.?.result.os.tag != .macos) return;
     const csrc = "src/sdk/weights/streamed/csrc";
     const cxx: []const []const u8 = &.{ "-std=c++20", "-O2", "-D_METAL_", "-DACCELERATE_NEW_LAPACK", "-fno-sanitize=all", "-Wall", "-Wno-unused-parameter", "-Wno-deprecated-declarations" };
     m.addCSourceFile(.{ .file = kit.path(csrc ++ "/mlx_event_shim.cpp"), .flags = cxx });

@@ -557,6 +557,8 @@ struct ModelInfo {
     /// `engines`: what can serve this pack ("mlx", "ane", "llama") — the
     /// Model Settings engine picker's choices. Empty on older servers.
     var engines: [String] = []
+    /// `stream_experts`: the routed experts Model Settings can stream from SSD; nil when the pack cannot.
+    var expertBank: ExpertBank? = nil
 
     /// Whether this LAN-mirrored entry serves `capability` — the tray
     /// empty-state and the "On Your Network" pickers count through this, not

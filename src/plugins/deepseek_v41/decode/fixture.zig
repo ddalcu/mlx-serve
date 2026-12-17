@@ -15,6 +15,51 @@ const Shard = @import("../../../sdk/weights/shard.zig").Shard;
 const A = mlx.mlx_array;
 const none: A = .{ .ctx = null };
 
+const Trunk = decode.in_proj.Trunk;
+const kc = @import("../../../sdk/testing/kernel_contract/root.zig");
+
+pub const widths = [_]u32{ 4, 5, 6, 8 };
+pub const groups = [_]u32{ 32, 64, 128 };
+
+/// Random raw words exercise every packing boundary. Stress rows are mirrored integers in [-7,7].
+pub fn affineWeights(rng: std.Random, q: Trunk, words: []f64, scales: []f64, biases: []f64, stress: ?[]const f64) void {
+    if (stress) |values| {
+        @memset(words, 0);
+        for (values, 0..) |v, i| kc.host.setCode(words, i, q.bits, @intFromFloat(v + 8));
+        @memset(scales, 1);
+        @memset(biases, -8);
+    } else {
+        for (words) |*v| v.* = @floatFromInt(rng.int(u32));
+        const mid: f64 = @floatFromInt(@as(u32, 1) << @intCast(q.bits - 1));
+        for (scales, biases) |*sc, *b| {
+            sc.* = (if (rng.boolean()) @as(f64, 1) else -1) * (1 + rng.float(f64)) / (32 * mid);
+            b.* = -mid * sc.* + rng.float(f64) / 128;
+        }
+    }
+}
+
+/// Float64 oracle reads across u32 words independently of the shader's byte loads.
+pub fn affineRow(k: anytype, q: Trunk, words: []const f64, scales: []const f64, biases: []const f64, n: usize, out: []f64) void {
+    // MLX affine_qmv_nax rounds the dequantized operand before the dot.
+    // The smaller-row qmv_wide keeps the scale and bias computation in f32.
+    const bf16_operand = k.p.nax and k.shape.rows >= (if (q.bits == 4) @as(usize, 4) else 6);
+    const mask = (@as(u32, 1) << @intCast(q.bits)) - 1;
+    for (out, 0..) |*v, i| {
+        const at = n * out.len + i;
+        const bit = at * q.bits;
+        const offset = bit % 32;
+        var code = @as(u32, @intFromFloat(words[bit / 32])) >> @intCast(offset);
+        if (offset + q.bits > 32) code |= @as(u32, @intFromFloat(words[bit / 32 + 1])) << @intCast(32 - offset);
+        const value = @as(f64, @floatFromInt(code & mask)) * scales[at / q.gs] + biases[at / q.gs];
+        v.* = if (bf16_operand) kc.spec.roundTo(.bf16, value) else value;
+    }
+}
+
+/// Check both sides of MLX's six-row affine crossover on the matrix path.
+pub fn affineShapes(comptime nax: bool, comptime rows: usize, comptime n: usize, comptime k: usize) []const kc.spec.Shape {
+    return if (nax) &.{ .{ .rows = 5, .n = n, .k = k }, .{ .rows = 6, .n = n, .k = k } } else &.{.{ .rows = rows, .n = n, .k = k }};
+}
+
 pub const Opts = struct {
     lo: usize = 20,
     hi: usize = 25,
@@ -31,9 +76,12 @@ pub const Opts = struct {
     experts_fp4: bool = false,
     /// This rank's slice of every expert and attention head, cut as the loader cuts it (`Shard.axis`).
     tp: ?Shard = null,
-    /// Every routed projection affine at this width over groups of 128 (the expert-pruned packs) instead of the iQ
-    /// pack's plan (gate/up 2 or 3 bits, down 3, groups of 64).
+    /// Override the mixed iQ plan with one format for every routed projection.
     experts_affine: ?u32 = null,
+    /// Trunk attention and shared experts use affine g64 while wo_a and normally the indexer stay MXFP8.
+    trunk_affine: ?u32 = null,
+    affine_indexer: bool = false,
+    affine_group: c_int = 128,
     /// The tensor MoE row cap rank 0's plan hands a worker (`InitOpts.tp_moe_rows`); null, this GPU's own.
     tp_moe_rows: ?usize = null,
 };
@@ -45,6 +93,8 @@ pub const DraftOpts = struct {
     /// Committed positions the stages' windows hold.
     ctx: usize = 1024,
     act: mlx.mlx_dtype = .bfloat16,
+    /// The iQ packs route their draft stages through affine 2-bit group-64 banks.
+    affine: bool = false,
     /// This rank's slice of the stages and its rows of the heads, the draft sharded (`InitOpts.draft_shard`).
     tp: ?Shard = null,
 };
@@ -57,14 +107,18 @@ pub const Fixture = struct {
     draws: u64 = 0,
     /// The routed experts' affine group.
     group: c_int = 64,
+    trunk: Fmt = .mxfp8,
+    affine_indexer: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, opts: Opts) !*Fixture {
         const fx = try gpa.create(Fixture);
         errdefer gpa.destroy(fx);
         var cfg = try releaseConfig();
         cfg.num_experts = opts.experts;
-        fx.* = .{ .gpa = gpa, .m = undefined, .w = resident.Weights.init(gpa), .seed = opts.seed, .group = if (opts.experts_affine != null) 128 else 64 };
+        fx.* = .{ .gpa = gpa, .m = undefined, .w = resident.Weights.init(gpa), .seed = opts.seed, .group = if (opts.experts_affine != null) opts.affine_group else 64 };
         errdefer fx.w.deinit();
+        if (opts.trunk_affine) |bits| fx.trunk = .{ .trunk_g64 = bits };
+        fx.affine_indexer = opts.affine_indexer;
         for (opts.lo..opts.hi) |li| try fx.putLayer(&cfg, "layers.{d}.", li, opts.experts, opts.experts_fp4, opts.experts_affine);
         if (opts.tp) |t| try fx.sliceShard(t);
         fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .pair = .{ .lo = opts.lo, .hi = opts.hi, .worker = true }, .act = opts.act, .tp = opts.tp, .tp_moe_rows = opts.tp_moe_rows });
@@ -98,12 +152,12 @@ pub const Fixture = struct {
         fx.* = .{ .gpa = gpa, .m = undefined, .w = resident.Weights.init(gpa), .seed = 1 };
         errdefer fx.w.deinit();
         try fx.putDraftHeads(&cfg);
-        for (0..cfg.dsparkStages()) |si| try fx.putLayer(&cfg, "mtp.{d}.", si, opts.experts, true, null);
+        for (0..cfg.dsparkStages()) |si| try fx.putLayer(&cfg, "mtp.{d}.", si, opts.experts, !opts.affine, if (opts.affine) 2 else null);
         if (opts.tp) |t| try fx.sliceShard(.{ .rank = t.rank, .size = t.size, .stages = true });
         const holds_nothing: dsv41.Pair = .{ .lo = 0, .hi = cfg.num_hidden_layers, .worker = false };
         fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .pair = holds_nothing, .act = opts.act, .dspark = true, .head_8bit = true, .tp = opts.tp, .draft_shard = opts.tp != null });
         errdefer fx.m.deinit();
-        fx.m.dec.deinit();
+        if (!opts.affine) fx.m.dec.deinit();
         fx.m.dec_state = try dsv41.initState(fx.m, gpa);
         try fx.fillWindows(fx.state(), opts.ctx);
         return fx;
@@ -277,9 +331,15 @@ pub const Fixture = struct {
                 try mlx.check(mlx.mlx_array_eval(d));
                 return fx.putNamed(base ++ ".weight", args, d);
             },
-            .mxfp8, .mxfp4, .affine => {
+            .mxfp8, .mxfp4, .affine, .trunk_g64 => {
                 defer _ = mlx.mlx_array_free(w);
-                const q = if (fmt == .mxfp8) try quantize(w, 32, 8, "mxfp8") else if (fmt == .mxfp4) try quantize(w, 32, 4, "mxfp4") else try quantize(w, fx.group, @intCast(fmt.affine), "affine");
+                const q = switch (fmt) {
+                    .mxfp8 => try quantize(w, 32, 8, "mxfp8"),
+                    .mxfp4 => try quantize(w, 32, 4, "mxfp4"),
+                    .affine => |bits| try quantize(w, fx.group, @intCast(bits), "affine"),
+                    .trunk_g64 => |bits| try quantize(w, 64, @intCast(bits), "affine"),
+                    else => unreachable,
+                };
                 try fx.putNamed(base ++ ".weight", args, q[0]);
                 try fx.putNamed(base ++ ".scales", args, q[1]);
                 if (q[2].ctx != null) try fx.putNamed(base ++ ".biases", args, q[2]);
@@ -320,11 +380,11 @@ pub const Fixture = struct {
             try fx.putVec(pfx ++ "hc_" ++ which ++ "_scale", .{li}, &.{3}, .float32, 0.5, 0.1);
             try fx.putVec(pfx ++ "hc_" ++ which ++ "_base", .{li}, &.{mix}, .float32, 0, 0.5);
         }
-        try fx.putLin(pfx ++ "attn.wq_a", .{li}, &.{ ql, d }, .mxfp8);
-        try fx.putLin(pfx ++ "attn.wq_b", .{li}, &.{ H * hd, ql }, .mxfp8);
-        try fx.putLin(pfx ++ "attn.wkv", .{li}, &.{ hd, d }, .mxfp8);
+        try fx.putLin(pfx ++ "attn.wq_a", .{li}, &.{ ql, d }, fx.trunk);
+        try fx.putLin(pfx ++ "attn.wq_b", .{li}, &.{ H * hd, ql }, fx.trunk);
+        try fx.putLin(pfx ++ "attn.wkv", .{li}, &.{ hd, d }, fx.trunk);
         try fx.putLin(pfx ++ "attn.wo_a", .{li}, &.{ og * ol, @divExact(H * hd, og) }, .fp8_exact);
-        try fx.putLin(pfx ++ "attn.wo_b", .{li}, &.{ d, og * ol }, .mxfp8);
+        try fx.putLin(pfx ++ "attn.wo_b", .{li}, &.{ d, og * ol }, fx.trunk);
         try fx.putVec(pfx ++ "attn.attn_sink", .{li}, &.{H}, .float32, 0, 1);
         if (kv_src) {
             try fx.putLin(pfx ++ "attn.compressor.wkv", .{li}, &.{ hd, d }, .bf16);
@@ -332,7 +392,7 @@ pub const Fixture = struct {
             try fx.putVec(pfx ++ "attn.compressor.norm.weight", .{li}, &.{hd}, .bfloat16, 1, 0.1);
         }
         if (ix_src) {
-            try fx.putLin(pfx ++ "attn.indexer.wq_b", .{li}, &.{ ih * ihd, ql }, .mxfp8);
+            try fx.putLin(pfx ++ "attn.indexer.wq_b", .{li}, &.{ ih * ihd, ql }, if (fx.affine_indexer) fx.trunk else .mxfp8);
             try fx.putLin(pfx ++ "attn.indexer.weights_proj", .{li}, &.{ ih, d }, .bf16);
             if (kv_src) {
                 try fx.putLin(pfx ++ "attn.indexer.wk", .{li}, &.{ ihd, hd }, .bf16);
@@ -342,9 +402,10 @@ pub const Fixture = struct {
         try fx.putLin(pfx ++ "ffn.gate", .{li}, &.{ e, d }, .bf16);
         try fx.putVec(pfx ++ "ffn.gate.bias", .{li}, &.{e}, .float32, 0, 0.05);
         try fx.putVec(pfx ++ "ffn.gate.bias_vl", .{li}, &.{e}, .float32, 0, 0.05);
-        try fx.putLin(pfx ++ "ffn.shared_experts.w1", .{li}, &.{ inter, d }, .mxfp8);
-        try fx.putLin(pfx ++ "ffn.shared_experts.w3", .{li}, &.{ inter, d }, .mxfp8);
-        try fx.putLin(pfx ++ "ffn.shared_experts.w2", .{li}, &.{ d, inter }, .mxfp8);
+        const shared: Fmt = if (fx.trunk == .trunk_g64) fx.trunk else .mxfp8;
+        try fx.putLin(pfx ++ "ffn.shared_experts.w1", .{li}, &.{ inter, d }, shared);
+        try fx.putLin(pfx ++ "ffn.shared_experts.w3", .{li}, &.{ inter, d }, shared);
+        try fx.putLin(pfx ++ "ffn.shared_experts.w2", .{li}, &.{ d, inter }, shared);
         // One tensor an expert (the loader stacks them), so a full 384-expert bank never exists in bf16.
         for (0..E) |x| {
             try fx.putLin(pfx ++ "ffn.experts.{d}.w1", .{ li, x }, &.{ inter, d }, if (fp4) .mxfp4 else .{ .affine = gu_bits });
@@ -354,7 +415,7 @@ pub const Fixture = struct {
     }
 };
 
-const Fmt = union(enum) { bf16, fp8_exact, mxfp8, mxfp4, affine: u32 };
+const Fmt = union(enum) { bf16, fp8_exact, mxfp8, mxfp4, affine: u32, trunk_g64: u32 };
 
 pub fn quantize(w: A, gs: c_int, bits: c_int, mode: [*:0]const u8) ![3]A {
     var qv = mlx.mlx_vector_array_new();

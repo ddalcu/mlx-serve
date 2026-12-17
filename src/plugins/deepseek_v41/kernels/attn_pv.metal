@@ -9,7 +9,7 @@ threadgroup T Vs[2][KS * DT];
 const int l = int(threadgroup_position_in_grid.y);
 const int dt = int(threadgroup_position_in_grid.x);
 const int wp = meta[0], W = meta[1], Wk = meta[2], K = meta[3];
-const int H = meta[4];
+constexpr int H = HS * 4;
 const int D = meta[5];
 const int NK = W + K;
 const uint lid = thread_index_in_threadgroup;
@@ -64,25 +64,28 @@ for (int ks = 0; ks < steps; ks++) {
 }
 if (GROUPED) {
   const int L = meta[7], G = meta[8];
-  const int hg = H / G;
-  const float pos = float(meta[6] + l);
-  const int head = D - RD;
+  auto store_heads = [&](int hg, bool rotate) {
+    const float pos = float(meta[6] + l);
+    const int head = D - RD;
 #pragma clang loop unroll(full)
-  for (uint16_t i = 0; i < cT.get_capacity(); i += 2) {
-    const auto ix = cT.get_multidimensional_index(i);
-    const int d = dt * DT + int(ix[0]);
-    const int h = int(sg) * HS + int(ix[1]);
-    float a = cT[i], b = cT[i + 1];
-    if (d >= head) {
-      const float theta = pos * (1.0f / periods[(d - head) / 2]);
-      const float cs = metal::fast::cos(theta), sn = metal::fast::sin(theta);
-      const float ra = a * cs - b * sn;
-      b = a * sn + b * cs;
-      a = ra;
+    for (uint16_t i = 0; i < cT.get_capacity(); i += 2) {
+      const auto ix = cT.get_multidimensional_index(i);
+      const int d = dt * DT + int(ix[0]);
+      const int h = int(sg) * HS + int(ix[1]);
+      float a = cT[i], b = cT[i + 1];
+      if (rotate && d >= head) {
+        const float theta = pos * (1.0f / periods[(d - head) / 2]);
+        const float cs = metal::fast::cos(theta), sn = metal::fast::sin(theta);
+        const float ra = a * cs - b * sn;
+        b = a * sn + b * cs;
+        a = ra;
+      }
+      device OT* dst = o + (size_t(h / hg) * L + l) * size_t(hg * D) + size_t(h % hg) * D + d;
+      *(device vec<OT, 2>*)dst = vec<OT, 2>(OT(a), OT(b));
     }
-    device OT* dst = o + (size_t(h / hg) * L + l) * size_t(hg * D) + size_t(h % hg) * D + d;
-    *(device vec<OT, 2>*)dst = vec<OT, 2>(OT(a), OT(b));
-  }
+  };
+  if (G == 8 && (dt + 1) * DT <= D - RD) store_heads(H / 8, false);
+  else store_heads(H / G, true);
 } else {
   auto oT = op.template get_destination_cooperative_tensor<decltype(p0), decltype(B0), OT>();
 #pragma clang loop unroll(full)

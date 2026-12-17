@@ -10,6 +10,7 @@ const generation = @import("../../sdk/config/generation.zig");
 const quant_config = @import("../../sdk/config/quantization_config.zig");
 const rope_scaling = @import("../../sdk/config/rope_scaling.zig");
 const json_read = @import("../../sdk/config/json.zig");
+const Span = @import("../../sdk/bases/span.zig").Span;
 
 pub const plugin = @import("../../sdk/plugin.zig").Plugin{
     .name = "qwen3",
@@ -48,6 +49,8 @@ pub const Config = struct {
     quant: abi.Quant = .{},
     /// `{"bits":..,"group_size":..,"mode":".."}` for the quant format's `open`.
     block_json: []const u8 = "{}",
+    /// The layers this process loads (`--dist pipeline`, dense only); `num_hidden_layers` is the checkpoint's.
+    span: Span = .{ .count = 0, .total = 0 },
 };
 
 pub const gpa = std.heap.c_allocator;
@@ -203,7 +206,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
 /// `thinker_config` (its `text_config`), the pack's quantization at the outer root, audio rows spliced at its
 /// `audio_token_id` (the engine runs the audio tower).
 pub fn parseAs(comptime asr: bool, dir: *const abi.PackDir, config_json: abi.Str, span: ?*const abi.LayerSpan, stub: bool, out: *abi.Parsed) abi.Verdict {
-    if (span != null) return unsupported(P, "a layer span (the cluster split)");
+    if (asr and span != null) return unsupported(P, "a layer span (the cluster split)");
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const d = doc(arena.allocator(), config_json.slice()) catch |e| return switch (e) {
@@ -285,6 +288,9 @@ pub fn parseAs(comptime asr: bool, dir: *const abi.PackDir, config_json: abi.Str
         if (field(cfg, "num_experts")) |v| if ((int(v) orelse 0) > 0) return unsupported(P, "experts on the dense layout");
     }
     c.quant = quantization(outer) catch return unsupported(P, "quantization");
+    // The MoE layout's loader streams and routes every layer's experts; only the dense trunk loads a span.
+    if (moe and span != null) return unsupported(P, "a layer span of the MoE layout");
+    c.span = Span.of(span, c.num_hidden_layers) catch return unsupported(P, "a layer span past the checkpoint");
 
     var p: abi.Parsed = .{ .caps = .{ .batches_decode = !moe and c.rope != .dynamic, .moe = moe, .dflash_capture = true, .experts_stream = moe } };
     const s = &p.shell;
@@ -292,7 +298,7 @@ pub fn parseAs(comptime asr: bool, dir: *const abi.PackDir, config_json: abi.Str
         .vocab_size = c.vocab_size,
         .hidden_size = c.hidden_size,
         .intermediate_size = c.intermediate_size,
-        .num_hidden_layers = c.num_hidden_layers,
+        .num_hidden_layers = c.span.count,
         .num_attention_heads = c.num_attention_heads,
         .num_key_value_heads = c.num_key_value_heads,
         .head_dim = c.head_dim,
@@ -383,6 +389,20 @@ test "qwen3 config: a Qwen3-30B-A3B pack is the MoE layout, serial, its expert f
     try testing.expectEqual(@as(u32, 8), p.shell.num_experts_per_tok);
     try testing.expectEqual(@as(u32, 128), of(&p).num_experts);
     try testing.expectEqualStrings("qwen3_moe", p.shell.model_type.slice());
+}
+
+test "qwen3 config: a dense pack parses a pipeline span to its own layers; the MoE layout and a span past the end are refused" {
+    const mem: fixture.MemDir = .{ .files = &.{} };
+    const dir = mem.packDir();
+    var p: abi.Parsed = .{};
+    try testing.expect(parse(&dir, .of(qwen3_8b), .{}, &.{ .first = 20, .count = 16 }, true, &p).isOk());
+    defer freeParsed(&p);
+    try testing.expectEqual(@as(u32, 16), p.shell.num_hidden_layers);
+    try testing.expect(!of(&p).span.keeps("model.embed_tokens.weight") and of(&p).span.keeps("model.layers.35.mlp.up_proj.weight"));
+    var past: abi.Parsed = .{};
+    try testing.expect(parse(&dir, .of(qwen3_8b), .{}, &.{ .first = 20, .count = 17 }, true, &past).code == .unsupported);
+    var moe: abi.Parsed = .{};
+    try testing.expect(parse(&dir, .of(qwen3_30b_a3b), .{}, &.{ .first = 0, .count = 24 }, true, &moe).code == .unsupported);
 }
 
 test "qwen3 config: shapes this plugin does not serve are refused unsupported, broken JSON failed" {
