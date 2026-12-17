@@ -247,6 +247,7 @@ pub fn handleResponsesWebSocket(
             continue;
         }
 
+        @import("../request_model.zig").g_model_aliases.refreshNow(stream.io);
         const permit = switch (try @import("../../http/model_queue.zig").admit(allocator, stream, lm.id, true)) {
             .admitted => |slot| slot,
             .cancelled => return,

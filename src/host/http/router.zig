@@ -676,7 +676,8 @@ fn routeRequest(allocator: std.mem.Allocator, stream: *Conn, comptime transcribe
     }
     const status_read = isStatusRoute(method, path);
     const websocket = std.mem.eql(u8, method, "GET") and isRoute(path, "/v1/responses") and ws_mod.isUpgrade(request[0..header_end_pos]);
-    const limited = !status_read and !websocket and http_server.model_queues.count() != 0;
+    if (!status_read and !websocket) request_model.g_model_aliases.refreshNow(stream.io);
+    const limited = !status_read and !websocket and request_model.g_model_aliases.has_request_limits.load(.acquire);
     if (limited and (requested_model_id.len == 0 or std.mem.eql(u8, requested_model_id, "mlx-serve"))) {
         // A headless server can promote a different default while we wait. Load the id we admitted.
         registry.mutex.lockUncancelable(stream.io);
@@ -1436,9 +1437,12 @@ test "--strict-model-ids answers 404 in each API's error shape and fallback obey
     try std.testing.expectEqual(@as(u64, 1), metrics.model_fallback_total.load());
 
     // Refuse at the HTTP boundary even when the model would fail to load.
-    const queues = &http_server.model_queues;
-    defer queues.clearAndFree(a);
-    try queues.put(a, "m", .{ .limit = 1, .capacity = 0, .timeout_ms = 5, .counts = .{ .in_flight = 1 } });
+    const saved = try model_queue.Test.install(
+        \\{"/nonexistent/strict-model":{"max_concurrent":1,"queue":0}}
+    );
+    defer model_queue.Test.restore(saved);
+    defer model_queue.deinit(a);
+    (try model_queue.Test.queue("m")).counts.in_flight = 1;
     for ([_][]const u8{ "/v1/chat/completions", "/v1/completions", "/v1/audio/transcriptions", "/v1/decisions", "/v1/embeddings" }) |route| {
         const out = try ask.reply(route, &resp);
         try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 429 Too Many Requests\r\n"));
@@ -1456,7 +1460,10 @@ test "--strict-model-ids answers 404 in each API's error shape and fallback obey
         try std.testing.expect(std.mem.indexOf(u8, out, "\r\nRetry-After: 1\r\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, out, shape[1]) != null);
     }
-    queues.getPtr("m").?.capacity = 1;
+    const full = try model_queue.Test.install(
+        \\{"/nonexistent/strict-model":{"max_concurrent":1,"queue":1,"queue_timeout_s":1}}
+    );
+    defer model_queue.Test.restore(full);
     const expired = try ask.reply("/v1/embeddings", &resp);
     try std.testing.expect(std.mem.startsWith(u8, expired, "HTTP/1.1 429 "));
     try std.testing.expect(std.mem.indexOf(u8, expired, "\r\nRetry-After: 1\r\n") != null);
@@ -1498,7 +1505,7 @@ const QueueClient = struct {
     }
 };
 
-fn checkQueueRoute(comptime check: anytype) !void {
+fn checkQueueRoute(comptime wait: bool, comptime check: anytype) !void {
     const a = std.testing.allocator;
     var reg = try ModelRegistry.init(a, std.testing.io, null, 1, 0, null);
     defer reg.deinit();
@@ -1517,13 +1524,18 @@ fn checkQueueRoute(comptime check: anytype) !void {
         http_server.global_registry = prev[0];
         http_server.launch().global_scheduler = prev[1];
     }
-    defer http_server.model_queues.clearAndFree(a);
-    try model_queue.configure(a, "m=1:1:5");
-    try check(http_server.model_queues.getPtr("m").?);
+    const saved = try model_queue.Test.install(if (wait)
+        \\{"/nonexistent/m":{"max_concurrent":1,"queue_timeout_s":5},"/other":{"max_concurrent":1,"queue_timeout_s":5}}
+    else
+        \\{"/nonexistent/m":{"max_concurrent":1,"queue":0}}
+    );
+    defer model_queue.Test.restore(saved);
+    defer model_queue.deinit(a);
+    try check(try model_queue.Test.queue("m"));
 }
 
 test "model queue: waiting chat is not company and receives 503 on shutdown" {
-    try checkQueueRoute(struct {
+    try checkQueueRoute(true, struct {
         fn check(q: *model_queue.Queue) !void {
             var c: QueueClient = .{};
             try c.open("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
@@ -1543,13 +1555,12 @@ test "model queue: waiting chat is not company and receives 503 on shutdown" {
 }
 
 test "model queue: a default named mlx-serve cannot send a queued request to a newly promoted model" {
-    try checkQueueRoute(struct {
+    try checkQueueRoute(true, struct {
         fn check(_: *model_queue.Queue) !void {
             const reg = http_server.global_registry.?;
             _ = try reg.registerStub("mlx-serve", "/other", 1);
             try reg.setDefault("mlx-serve");
-            try model_queue.configure(std.testing.allocator, "mlx-serve=1:1:5");
-            const q = http_server.model_queues.getPtr("mlx-serve").?;
+            const q = try model_queue.Test.queue("mlx-serve");
             var c: QueueClient = .{};
             try c.open("GET /tokenize HTTP/1.1\r\n\r\n");
             defer _ = std.c.close(c.peer);
@@ -1565,10 +1576,9 @@ test "model queue: a default named mlx-serve cannot send a queued request to a n
 }
 
 test "model queue: idle WebSocket is free and a busy turn gets a WebSocket error" {
-    try checkQueueRoute(struct {
+    try checkQueueRoute(false, struct {
         fn check(q: *model_queue.Queue) !void {
             defer @import("../api/responses/store.zig").deinitGlobalResponseStore();
-            q.capacity = 0;
             var c: QueueClient = .{};
             try c.open("GET /v1/responses?model=m HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: test\r\n\r\n");
             const t = try std.Thread.spawn(.{}, QueueClient.run, .{&c});
@@ -1591,21 +1601,20 @@ test "model queue: idle WebSocket is free and a busy turn gets a WebSocket error
 }
 
 test "model queue: transcription owns the slot between pieces through the final write" {
-    try checkQueueRoute(struct {
+    try checkQueueRoute(false, struct {
         fn transcribe(a: std.mem.Allocator, stream: *Conn, _: []const u8, _: []const u8, lm: *@import("../registry/registry.zig").LoadedModel) !void {
-            const q = http_server.model_queues.getPtr(lm.id).?;
+            const q = try model_queue.Test.queue(lm.id);
             var timeline = @import("../api/audio/transcription.zig").Timeline{};
             defer timeline.deinit(a);
             try std.testing.expectEqual(1, request_options.text_gen_live.load(.monotonic));
             try timeline.add(a, "first", null, 0, 1, null, null, 0);
-            try std.testing.expectEqual(.full, q.acquire(stream));
+            try std.testing.expect(q.acquire(stream) == .full);
             try timeline.add(a, "second", null, 1, 1, null, null, 0);
             try sendResponse(stream, "200 OK", "text/plain", timeline.text.items);
-            try std.testing.expectEqual(.full, q.acquire(stream));
+            try std.testing.expect(q.acquire(stream) == .full);
         }
 
         fn check(q: *model_queue.Queue) !void {
-            q.capacity = 0;
             var c: QueueClient = .{};
             try c.open("POST /v1/audio/transcriptions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
             defer _ = std.c.close(c.peer);
@@ -1813,37 +1822,4 @@ test {
     _ = @import("../../plugins/qwen3_5/minicpm_media.zig");
     _ = @import("../../plugins/qwen4_exp/bill.zig");
     _ = @import("../media/qwen_mrope.zig");
-}
-
-test "model queue: discovery and rescan warn until the exact id is registered" {
-    const a = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root_buf: [512]u8 = undefined;
-    const root = root_buf[0..try tmp.dir.realPath(std.testing.io, &root_buf)];
-    var path_buf: [600]u8 = undefined;
-    try log.openFile(try std.fmt.bufPrint(&path_buf, "{s}/queue.log", .{root}), 0);
-    defer log.closeFile();
-
-    var reg = try ModelRegistry.init(a, std.testing.io, null, 2, 0, null);
-    defer reg.deinit();
-    const prev = http_server.global_registry;
-    http_server.global_registry = reg;
-    defer http_server.global_registry = prev;
-    defer http_server.model_queues.clearAndFree(a);
-    try model_queue.configure(a, "org/Speech=1");
-    try model_queue.configure(a, "org/speech=2");
-    _ = try reg.registerStub("org/Speech", "/m", 1);
-    model_queue.warnUnmatched(reg);
-    var c: QueueClient = .{};
-    try c.open("");
-    defer _ = std.c.close(c.peer);
-    defer c.conn.stream.close(std.testing.io);
-    try handleModelsRescan(a, &c.conn);
-    _ = try reg.registerStub("org/speech", "/other", 1);
-    try handleModelsRescan(a, &c.conn);
-    const logged = try tmp.dir.readFileAlloc(std.testing.io, "queue.log", a, .limited(4096));
-    defer a.free(logged);
-    try std.testing.expectEqual(2, std.mem.count(u8, logged, "--model-max-concurrent: no registered model 'org/speech'"));
-    try std.testing.expect(std.mem.indexOf(u8, logged, "org/Speech") == null);
 }

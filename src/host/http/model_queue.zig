@@ -4,18 +4,19 @@ const Conn = @import("conn.zig").Conn;
 const server = @import("server.zig");
 const nowMs = @import("../../sdk/util/io_util.zig").nowMsMonotonic;
 const testing = std.testing;
+const settings = @import("../registry/model_settings.zig");
+const cache = &@import("../api/request_model.zig").g_model_aliases;
+const ModelRegistry = @import("../registry/registry.zig").ModelRegistry;
 const text_gen_live = &@import("../api/request_options.zig").text_gen_live;
 
 pub const Queue = struct {
-    limit: u32,
-    capacity: u32,
-    timeout_ms: i64,
+    model: settings.ModelPath,
     mutex: std.Io.Mutex = .init,
     waiters: std.DoublyLinkedList = .{},
     counts: Counts = .{},
 
     const Counts = struct { in_flight: u32 = 0, queued: u32 = 0, rejected_total: u64 = 0 };
-    const Result = enum { admitted, full, timeout, cancelled, stopping };
+    const Result = union(enum) { admitted, unlimited, full: u32, timeout: u32, cancelled, stopping };
     const Waiter = struct {
         node: std.DoublyLinkedList.Node = .{},
         ready: std.Io.Condition = .init,
@@ -26,16 +27,17 @@ pub const Queue = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (server.shutdown_requested.load(.acquire)) return .stopping;
-        if (self.waiters.first == null and self.counts.in_flight < self.limit) {
+        const limit = cache.requestLimit(io, self.model) orelse return .unlimited;
+        if (self.waiters.first == null and self.counts.in_flight < limit.max_concurrent) {
             self.counts.in_flight += 1;
             return .admitted;
         }
-        if (self.counts.queued == self.capacity) {
+        if (self.counts.queued >= limit.queue) {
             self.counts.rejected_total += 1;
-            return .full;
+            return .{ .full = limit.max_concurrent };
         }
 
-        const deadline = nowMs(io) + self.timeout_ms;
+        const deadline = nowMs(io) + @as(i64, limit.queue_timeout_s) * 1000;
         var waiter: Waiter = .{};
         self.waiters.append(&waiter.node);
         self.counts.queued += 1;
@@ -50,11 +52,15 @@ pub const Queue = struct {
             const left = deadline - nowMs(io);
             if (left <= 0) {
                 self.counts.rejected_total += 1;
-                return .timeout;
+                return .{ .timeout = limit.max_concurrent };
             }
-            if (self.waiters.first == &waiter.node and self.counts.in_flight < self.limit) {
-                self.counts.in_flight += 1;
-                return .admitted;
+            // The head follows changes even if nobody else arrives. Each waiter keeps its deadline.
+            if (self.waiters.first == &waiter.node) {
+                const current = cache.requestLimit(io, self.model) orelse return .unlimited;
+                if (self.counts.in_flight < current.max_concurrent) {
+                    self.counts.in_flight += 1;
+                    return .admitted;
+                }
             }
             // A release signals the head. Wake periodically even without a release to notice a closed socket.
             waiter.ready.waitTimeout(io, &self.mutex, .{ .duration = .{
@@ -68,7 +74,6 @@ pub const Queue = struct {
     }
 
     fn wakeNext(self: *Queue, io: std.Io) void {
-        if (self.counts.in_flight == self.limit) return;
         const first: *Waiter = @fieldParentPtr("node", self.waiters.first orelse return);
         first.ready.signal(io);
     }
@@ -87,30 +92,26 @@ pub const Queue = struct {
     }
 };
 
-fn number(text: []const u8) !u32 {
-    for (text) |c| if (!std.ascii.isDigit(c)) return error.InvalidModelLimit;
-    return std.fmt.parseInt(u32, text, 10) catch error.InvalidModelLimit;
+pub fn deinit(allocator: std.mem.Allocator) void {
+    var it = server.model_queues.valueIterator();
+    while (it.next()) |q| allocator.destroy(q.*);
+    server.model_queues.clearAndFree(allocator);
 }
 
-pub fn configure(allocator: std.mem.Allocator, spec: []const u8) !void {
-    const eq = std.mem.lastIndexOfScalar(u8, spec, '=') orelse return error.InvalidModelLimit;
-    const id = spec[0..eq];
-    if (id.len == 0 or !std.unicode.utf8ValidateSlice(id) or server.model_queues.contains(id)) return error.InvalidModelLimit;
-    for (id) |c| if (std.ascii.isControl(c)) return error.InvalidModelLimit;
-    var parts = std.mem.splitScalar(u8, spec[eq + 1 ..], ':');
-    const limit = try number(parts.first());
-    const capacity = if (parts.next()) |n| try number(n) else std.math.mul(u32, limit, 4) catch return error.InvalidModelLimit;
-    const seconds = if (parts.next()) |n| try number(n) else 120;
-    if (limit == 0 or seconds == 0 or parts.next() != null) return error.InvalidModelLimit;
-    try server.model_queues.put(allocator, id, .{ .limit = limit, .capacity = capacity, .timeout_ms = @as(i64, seconds) * 1000 });
-}
-
-pub fn warnUnmatched(registry: *@import("../registry/registry.zig").ModelRegistry) void {
-    var ids = server.model_queues.keyIterator();
-    while (ids.next()) |id| {
-        if (registry.peek(id.*) == null)
-            @import("../../sdk/util/log.zig").warn("--model-max-concurrent: no registered model '{s}'\n", .{id.*});
-    }
+fn queueFor(io: std.Io, id: []const u8) !?*Queue {
+    if (!cache.has_request_limits.load(.acquire)) return null;
+    const reg = server.global_registry orelse return null;
+    reg.mutex.lockUncancelable(io);
+    defer reg.mutex.unlock(io);
+    if (server.model_queues.get(id)) |q| return q;
+    const entry = reg.peekLocked(id) orelse return null;
+    const model = settings.ModelPath{ .path = entry.path, .real = entry.real_path };
+    if (cache.requestLimit(io, model) == null) return null;
+    const q = try reg.allocator.create(Queue);
+    errdefer reg.allocator.destroy(q);
+    q.* = .{ .model = model };
+    try server.model_queues.put(reg.allocator, entry.id, q);
+    return q;
 }
 
 pub const Permit = struct {
@@ -131,13 +132,13 @@ const Admission = union(enum) {
 };
 
 pub fn admit(allocator: std.mem.Allocator, stream: *Conn, id: []const u8, text_gen: bool) !Admission {
-    const queue = server.model_queues.getPtr(id);
-    const result: Queue.Result = if (queue) |q| q.acquire(stream) else if (server.shutdown_requested.load(.acquire)) .stopping else .admitted;
+    const queue = try queueFor(stream.io, id);
+    const result: Queue.Result = if (queue) |q| q.acquire(stream) else if (server.shutdown_requested.load(.acquire)) .stopping else .unlimited;
     switch (result) {
-        .admitted => {
+        .admitted, .unlimited => {
             // Speculation counts company before submit, but a parked request cannot join a batch.
             if (text_gen) _ = text_gen_live.fetchAdd(1, .monotonic);
-            return .{ .admitted = .{ .queue = queue, .text_gen = text_gen } };
+            return .{ .admitted = .{ .queue = if (result == .admitted) queue else null, .text_gen = text_gen } };
         },
         .cancelled => return .cancelled,
         .stopping => return .{ .refused = .{
@@ -145,14 +146,14 @@ pub fn admit(allocator: std.mem.Allocator, stream: *Conn, id: []const u8, text_g
             .reason = "server_shutting_down",
             .message = try allocator.dupe(u8, "The server is shutting down."),
         } },
-        .full, .timeout => {
+        .full, .timeout => |limit| {
             @import("errors.zig").countRejected();
             const full = result == .full;
             return .{ .refused = .{
                 .code = 429,
                 .reason = if (full) "queue_full" else "queue_timeout",
                 .message = try std.fmt.allocPrint(allocator, "Model {s} has a concurrency limit {d}. The request queue {s}.", .{
-                    id, queue.?.limit, if (full) "is full" else "timed out",
+                    id, limit, if (full) "is full" else "timed out",
                 }),
             } };
         },
@@ -160,7 +161,23 @@ pub fn admit(allocator: std.mem.Allocator, stream: *Conn, id: []const u8, text_g
 }
 
 pub fn renderPrometheus(io: std.Io, out: *std.Io.Writer) !void {
-    if (server.model_queues.count() == 0) return;
+    cache.refreshNow(io);
+    if (!cache.has_request_limits.load(.acquire)) return;
+    const reg = server.global_registry orelse return;
+    var rows: std.ArrayList(struct { id: []const u8, counts: Queue.Counts }) = .empty;
+    defer rows.deinit(reg.allocator);
+    {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        var it = reg.entries.valueIterator();
+        while (it.next()) |ptr| {
+            const entry = ptr.*;
+            if (cache.requestLimit(io, .{ .path = entry.path, .real = entry.real_path }) == null) continue;
+            const counts = if (server.model_queues.get(entry.id)) |q| q.snapshot(io) else Queue.Counts{};
+            try rows.append(reg.allocator, .{ .id = entry.id, .counts = counts });
+        }
+    }
+    if (rows.items.len == 0) return;
     inline for (.{
         .{ "in_flight", "gauge", "Requests holding a model slot." },
         .{ "queued", "gauge", "Requests waiting for a model slot." },
@@ -168,15 +185,67 @@ pub fn renderPrometheus(io: std.Io, out: *std.Io.Writer) !void {
     }) |family| {
         const name = "mlx_serve:model_requests_" ++ family[0];
         try out.writeAll("# HELP " ++ name ++ " " ++ family[2] ++ "\n# TYPE " ++ name ++ " " ++ family[1] ++ "\n");
-        var it = server.model_queues.iterator();
-        while (it.next()) |entry| {
-            const counts = entry.value_ptr.snapshot(io);
-            try out.print(name ++ "{{model={f}}} {d}\n", .{ std.json.fmt(entry.key_ptr.*, .{}), @field(counts, family[0]) });
-        }
+        for (rows.items) |row|
+            try out.print(name ++ "{{model={f}}} {d}\n", .{ std.json.fmt(row.id, .{}), @field(row.counts, family[0]) });
     }
 }
 
 pub const Test = if (@import("builtin").is_test) struct {
+    const Client = struct {
+        conn: Conn = undefined,
+        peer: std.posix.fd_t = undefined,
+        rank: ?usize = null,
+        permit: ?Permit = null,
+
+        fn open(c: *Client, io: std.Io) !void {
+            var sv: [2]std.posix.fd_t = undefined;
+            try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+            c.peer = sv[1];
+            c.conn.init(.{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } }, io);
+        }
+
+        fn close(c: *Client) void {
+            if (c.permit) |p| p.finish(&c.conn);
+            c.conn.stream.close(c.conn.io);
+            _ = std.c.close(c.peer);
+        }
+
+        fn takeTurn(c: *Client, q: *Queue, sequence: *std.atomic.Value(usize)) void {
+            if (q.acquire(&c.conn) == .admitted) {
+                defer q.release(c.conn.io);
+                c.rank = sequence.fetchAdd(1, .monotonic);
+            }
+        }
+
+        fn waitForPermit(c: *Client) void {
+            switch (admit(testing.allocator, &c.conn, "speech", false) catch return) {
+                .admitted => |slot| c.permit = slot,
+                .refused => |e| testing.allocator.free(e.message),
+                .cancelled => {},
+            }
+        }
+    };
+
+    fn save(dir: std.Io.Dir, body: []const u8) !void {
+        try dir.writeFile(testing.io, .{ .sub_path = "tmp", .data = body });
+        try dir.rename("tmp", dir, "model-settings.json", testing.io);
+    }
+
+    pub fn install(json: []const u8) !settings.Cache {
+        const saved = cache.*;
+        cache.* = .{ .path = "", .settings = try settings.parse(testing.allocator, json), .has_request_limits = .init(true) };
+        return saved;
+    }
+
+    pub fn restore(saved: settings.Cache) void {
+        cache.deinit();
+        cache.* = saved;
+    }
+
+    pub fn queue(id: []const u8) !*Queue {
+        return try queueFor(testing.io, id) orelse error.MissingModelLimit;
+    }
+
     pub fn waitForDepth(q: *Queue, queued: usize) !void {
         const end = nowMs(testing.io) + 2000;
         while (q.snapshot(testing.io).queued != queued) {
@@ -187,30 +256,14 @@ pub const Test = if (@import("builtin").is_test) struct {
 } else void;
 
 test "model queue: concurrent clients enter in FIFO order and a disconnected waiter leaves" {
-    const Client = struct {
-        conn: Conn,
-        peer: std.posix.fd_t,
-        rank: ?usize = null,
-
-        fn run(self: *@This(), q: *Queue, sequence: *std.atomic.Value(usize)) void {
-            if (q.acquire(&self.conn) == .admitted) {
-                defer q.release(self.conn.io);
-                self.rank = sequence.fetchAdd(1, .monotonic);
-            }
-        }
-    };
-    var q: Queue = .{ .limit = 2, .capacity = 4, .timeout_ms = 5000 };
-    var clients: [6]Client = undefined;
-    for (&clients) |*c| {
-        var sv: [2]std.posix.fd_t = undefined;
-        try testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
-        c.* = .{ .conn = undefined, .peer = sv[1] };
-        c.conn.init(.{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } }, testing.io);
-    }
-    defer for (&clients) |*c| {
-        c.conn.stream.close(testing.io);
-        _ = std.c.close(c.peer);
-    };
+    const saved = try Test.install(
+        \\{"/m":{"max_concurrent":2,"queue":4,"queue_timeout_s":5}}
+    );
+    defer Test.restore(saved);
+    var q: Queue = .{ .model = .{ .path = "/m" } };
+    var clients: [6]Test.Client = @splat(.{});
+    for (&clients) |*c| try c.open(testing.io);
+    defer for (&clients) |*c| c.close();
     try testing.expectEqual(.admitted, q.acquire(&clients[0].conn));
     defer q.release(testing.io);
     try testing.expectEqual(.admitted, q.acquire(&clients[1].conn));
@@ -221,11 +274,11 @@ test "model queue: concurrent clients enter in FIFO order and a disconnected wai
         defer for (threads[0..started]) |t| t.join();
         defer q.release(testing.io);
         for (&threads, clients[2..], 0..) |*t, *client, i| {
-            t.* = try std.Thread.spawn(.{}, Client.run, .{ client, &q, &sequence });
+            t.* = try std.Thread.spawn(.{}, Test.Client.takeTurn, .{ client, &q, &sequence });
             started += 1;
             try Test.waitForDepth(&q, i + 1);
         }
-        try testing.expectEqual(.full, q.acquire(&clients[0].conn));
+        try testing.expect(q.acquire(&clients[0].conn) == .full);
         _ = std.c.shutdown(clients[3].peer, 1);
         try Test.waitForDepth(&q, 3);
         try testing.expectEqual(2, q.snapshot(testing.io).in_flight);
@@ -238,19 +291,24 @@ test "model queue: concurrent clients enter in FIFO order and a disconnected wai
 }
 
 test "model queue: metrics cover only configured models and escape their names" {
-    const queues = &server.model_queues;
-    defer queues.clearAndFree(testing.allocator);
+    const reg = try ModelRegistry.init(testing.allocator, testing.io, null, 3, 0, null);
+    defer reg.deinit();
+    const prev = server.global_registry;
+    server.global_registry = reg;
+    defer server.global_registry = prev;
+    defer deinit(testing.allocator);
+    const speech = try reg.registerStub("org/\"a\\b", "/speech", 1);
+    _ = try reg.registerStub("other", "/other", 1);
+    _ = try reg.registerStub("chat", "/chat", 1);
     var out: std.Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
     try renderPrometheus(testing.io, &out.writer);
     try testing.expectEqualStrings("", out.written());
-    try queues.put(testing.allocator, "org/\"a\\b", .{
-        .limit = 2,
-        .capacity = 8,
-        .timeout_ms = 1000,
-        .counts = .{ .in_flight = 2, .queued = 3, .rejected_total = 5 },
-    });
-    try configure(testing.allocator, "other=1");
+    const saved = try Test.install(
+        \\{"/speech":{"max_concurrent":2},"/other":{"max_concurrent":1}}
+    );
+    defer Test.restore(saved);
+    (try Test.queue(speech.id)).counts = .{ .in_flight = 2, .queued = 3, .rejected_total = 5 };
     try renderPrometheus(testing.io, &out.writer);
     var lines = std.mem.tokenizeScalar(u8, out.written(), '\n');
     inline for (.{ "in_flight", "queued", "rejected_total" }, 0..) |name, i| {
@@ -270,25 +328,8 @@ test "model queue: metrics cover only configured models and escape their names" 
     }) |line| try testing.expect(std.mem.indexOf(u8, out.written(), line) != null);
 }
 
-test "model queue: the flag is per id with bounded defaults and explicit overload settings" {
-    const queues = &server.model_queues;
-    defer queues.clearAndFree(testing.allocator);
-    try configure(testing.allocator, "org/speech=16");
-    const speech = queues.getPtr("org/speech").?;
-    try testing.expectEqual(16, speech.limit);
-    try testing.expectEqual(64, speech.capacity);
-    try testing.expectEqual(120000, speech.timeout_ms);
-    try configure(testing.allocator, "other=1:0:2");
-    try testing.expectEqual(0, queues.getPtr("other").?.capacity);
-    try testing.expectEqual(2000, queues.getPtr("other").?.timeout_ms);
-    for ([_][]const u8{ "no-limit", "=3", "m=0", "m=1:-1", "m=2::1", "m=2:2:0", "m=2:1:5:3", "m=4294967296", "org/speech=8" }) |bad| {
-        try testing.expectError(error.InvalidModelLimit, configure(testing.allocator, bad));
-    }
-    try testing.expectEqual(2, queues.count());
-}
-
 test "model queue: SIGTERM refuses an immediately available slot" {
-    var q: Queue = .{ .limit = 1, .capacity = 0, .timeout_ms = 1 };
+    var q: Queue = .{ .model = .{ .path = "/m" } };
     var stream: Conn = undefined;
     stream.io = testing.io;
     server.shutdown_requested.store(true, .release);
@@ -298,7 +339,6 @@ test "model queue: SIGTERM refuses an immediately available slot" {
 }
 
 test "model queue: no limits take no locks, allocate nothing and return a no-op permit" {
-    const cache = &@import("../api/request_model.zig").g_model_aliases;
     var io = testing.io;
     var vtable = io.vtable.*;
     vtable.futexWaitUncancelable = struct {
@@ -307,7 +347,7 @@ test "model queue: no limits take no locks, allocate nothing and return a no-op 
         }
     }.failOnWait;
     io.vtable = &vtable;
-    const reg = try @import("../registry/registry.zig").ModelRegistry.init(testing.allocator, io, null, 1, 0, null);
+    const reg = try ModelRegistry.init(testing.allocator, io, null, 1, 0, null);
     defer reg.deinit();
     _ = try reg.registerStub("m", "/m", 1);
     const prev = server.global_registry;
@@ -326,4 +366,74 @@ test "model queue: no limits take no locks, allocate nothing and return a no-op 
     permit.finish(&stream);
     try testing.expect(!fail.has_induced_failure);
     try testing.expectEqual(0, server.model_queues.count());
+}
+
+test "model queue: edits preserve slots and deadlines, removing the limit admits waiters" {
+    const Clock = struct {
+        var advanced = std.atomic.Value(bool).init(false);
+
+        fn now(_: ?*anyopaque, which: std.Io.Clock) std.Io.Timestamp {
+            const t = std.Io.Timestamp.now(testing.io, which);
+            return if (which == .boot and advanced.load(.acquire)) t.addDuration(.fromSeconds(2)) else t;
+        }
+    };
+    var io = testing.io;
+    var vt = io.vtable.*;
+    vt.now = Clock.now;
+    io.vtable = &vt;
+    const a = testing.allocator;
+    const reg = try ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    _ = try reg.registerStub("speech", "/link", 1);
+    const prev = server.global_registry;
+    server.global_registry = reg;
+    defer server.global_registry = prev;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const file = try std.fs.path.join(a, &.{ dir, "model-settings.json" });
+    defer a.free(file);
+    const saved = cache.*;
+    cache.* = .{ .path = file, .alloc = a, .recheck_ms = 0 };
+    defer Test.restore(saved);
+    defer deinit(a);
+    var clients: [3]Test.Client = @splat(.{});
+    for (&clients) |*c| try c.open(io);
+    defer for (&clients) |*c| c.close();
+
+    try Test.save(tmp.dir,
+        \\{"/link/":{"max_concurrent":1,"queue":2,"queue_timeout_s":5}}
+    );
+    cache.refreshNow(io);
+    const first = (try admit(a, &clients[0].conn, "speech", false)).admitted;
+    clients[0].permit = first;
+    const q = first.queue orelse return error.MissingModelLimit;
+    {
+        const second = try std.Thread.spawn(.{}, Test.Client.waitForPermit, .{&clients[1]});
+        defer second.join();
+        try Test.waitForDepth(q, 1);
+        const third = try std.Thread.spawn(.{}, Test.Client.waitForPermit, .{&clients[2]});
+        defer third.join();
+        try Test.waitForDepth(q, 2);
+
+        // Both waiters have waited longer than the new timeout, but less than the original one.
+        Clock.advanced.store(true, .release);
+        try Test.save(tmp.dir,
+            \\{"/link":{"max_concurrent":2,"queue":0,"queue_timeout_s":1}}
+        );
+        try Test.waitForDepth(q, 1);
+        try testing.expectEqual(2, q.snapshot(io).in_flight);
+        try Test.save(tmp.dir,
+            \\{"/link":{"max_concurrent":1,"queue":0}}
+        );
+        try testing.expect(q.acquire(&clients[0].conn) == .full);
+        try testing.expectEqual(2, q.snapshot(io).in_flight);
+        try tmp.dir.deleteFile(io, "model-settings.json");
+        try Test.waitForDepth(q, 0);
+    }
+    try testing.expectEqual(q, clients[1].permit.?.queue.?);
+    try testing.expectEqual(Permit{}, clients[2].permit.?);
+    try testing.expectEqual(2, q.snapshot(io).in_flight);
+    try testing.expectEqual(Permit{}, (try admit(a, &clients[0].conn, "speech", false)).admitted);
 }

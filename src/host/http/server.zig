@@ -48,8 +48,8 @@ pub var active_conn_threads = std.atomic.Value(u32).init(0);
 /// otherwise. Gates the gauge-sampler thread and the /metrics + /metrics.json
 /// routes. When null, `/metrics*` return 503, which the console reads as "metrics off".
 pub var g_metrics: ?*instr.Metrics = null;
-/// Built once from argv. Queue addresses are stable for the lifetime of the server.
-pub var model_queues: std.StringHashMapUnmanaged(@import("model_queue.zig").Queue) = .empty;
+/// Guarded by the registry mutex. Permits outlive map growth, settings edits and unloads.
+pub var model_queues: std.StringHashMapUnmanaged(*@import("model_queue.zig").Queue) = .empty;
 /// Optional global API key (`--api-key`). When set, every NON-LOOPBACK request
 /// (i.e. from another machine over the network) except the `/health` probe and
 /// CORS preflight requires the key — the OpenAI/Anthropic/Ollama APIs AND the
@@ -502,6 +502,7 @@ pub fn serve(
 
     global_registry = scheduler.registry;
     defer global_registry = null;
+    defer @import("model_queue.zig").deinit(scheduler.registry.allocator);
     request_model.g_model_aliases.alloc = scheduler.registry.allocator;
     request_model.g_model_aliases.path = model_settings_mod.defaultPath(&request_model.g_model_aliases_path);
     scheduler.registry.pin_settings = &request_model.g_model_aliases;
@@ -551,7 +552,6 @@ pub fn serve(
     // any value unless `--no-batched-decode` holds each model to one. Whether
     // concurrent requests share ONE forward is the model's answer, printed at
     // every value so a default-1 boot does not read as "one at a time".
-    @import("model_queue.zig").warnUnmatched(load_params.registry);
     if (load_params.no_batched_decode) {
         log.info("Concurrency: --max-concurrent={d}, --no-batched-decode: one request decodes at a time\n", .{max_concurrent});
     } else if (mlx_engine.api().batches_decode(config)) {
@@ -751,7 +751,7 @@ pub fn serve(
     }
     @import("../api/cache_rdma.zig").quiesceGlobal(io);
     if (!drainConnections(30_000)) {
-        // Detached handlers may still borrow the scheduler, queue map and argv keys.
+        // Detached handlers may still borrow the scheduler and model queues.
         log.warn("Connection drain timed out. Exiting without freeing live request state.\n", .{});
         std.process.exit(0);
     }

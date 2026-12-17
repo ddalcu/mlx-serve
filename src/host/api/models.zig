@@ -212,8 +212,8 @@ pub fn renderModelEntry(
     id_override: ?[]const u8,
 ) ![]u8 {
     var limit_buf: [40]u8 = undefined;
-    const limit_meta = if (http_server.model_queues.getPtr(entry.id)) |q|
-        try std.fmt.bufPrint(&limit_buf, "\"max_concurrent\":{d},", .{q.limit})
+    const limit_meta = if (request_model.g_model_aliases.requestLimit(io, .{ .path = entry.path, .real = entry.real_path })) |limit|
+        try std.fmt.bufPrint(&limit_buf, "\"max_concurrent\":{d},", .{limit.max_concurrent})
     else
         "";
     var quant_buf: [16]u8 = undefined;
@@ -786,7 +786,6 @@ pub fn handleModelsRescan(allocator: std.mem.Allocator, stream: *Conn) !void {
         try sendErrorResponse(allocator, stream, "500 Internal Server Error", "internal_error", "Model rescan failed", 500);
         return;
     };
-    @import("../http/model_queue.zig").warnUnmatched(registry);
     if (added > 0) log.info("[registry] rescan added {d} model(s)\n", .{added});
     const body = try std.fmt.allocPrint(allocator, "{{\"added\":{d}}}", .{added});
     defer allocator.free(body);
@@ -1777,19 +1776,23 @@ test "supported_parameters: a loaded chat row lists tools and, when it thinks, r
 
 test "model queue: only the limited entry advertises a cap, loaded or not" {
     const a = testing.allocator;
-    const queues = &http_server.model_queues;
-    defer queues.clearAndFree(a);
+    const cache = &request_model.g_model_aliases;
+    const saved = cache.settings;
+    cache.settings = try model_settings_mod.parse(a,
+        \\{"/packs/speech/":{"max_concurrent":16},"/packs/chat":{"queue":1}}
+    );
+    defer {
+        cache.settings.deinit();
+        cache.settings = saved;
+    }
     var config = model_mod.ModelConfig{ .model_type = "llama" };
     var chat = chat_mod.ChatConfig{ .chat_template = "t", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
-    var entry = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "speech", .path = "", .state = .unloaded, .config = &config, .chat_config = &chat, .refcount = std.atomic.Value(u32).init(0) });
+    var entry = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "speech", .path = "/packs/chat", .state = .unloaded, .config = &config, .chat_config = &chat, .refcount = std.atomic.Value(u32).init(0) });
     const baseline = try renderModelEntry(a, testing.io, &entry, null);
     defer a.free(baseline);
     try testing.expect(std.mem.indexOf(u8, baseline, "max_concurrent") == null);
-    try queues.put(a, "other", .{ .limit = 2, .capacity = 8, .timeout_ms = 1000 });
-    const unchanged = try renderModelEntry(a, testing.io, &entry, null);
-    defer a.free(unchanged);
-    try testing.expectEqualStrings(baseline, unchanged);
-    try queues.put(a, entry.id, .{ .limit = 16, .capacity = 64, .timeout_ms = 1000 });
+    entry.path = "/link";
+    entry.real_path = "/packs/speech";
     for ([_]bool{ false, true }) |loaded| {
         if (loaded) entry.state = .ready;
         const row = try renderModelEntry(a, testing.io, &entry, null);

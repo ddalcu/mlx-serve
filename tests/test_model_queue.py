@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Run against a fresh server with --metrics --model-max-concurrent <id>=1:1:2.
+"""Run against a fresh server with --metrics and one model limited in
+~/.mlx-serve/model-settings.json. Use the model's absolute path, for example
+
+    {"/models/llama": {"max_concurrent": 1, "queue": 1, "queue_timeout_s": 2, "alias": "test"}}
 
     tests/test_model_queue.py http://127.0.0.1:11234 [recording.wav]
 
@@ -55,7 +58,7 @@ def main(base, clip=None):
     def submit():
         conn = http.client.HTTPConnection(urllib.parse.urlsplit(base).netloc, timeout=10)
         conn.request("POST", "/v1/chat/completions",
-                     json.dumps({"model": name, "messages": [{"role": "user", "content": "Hi"}]}),
+                     json.dumps({"model": model.get("alias", name), "messages": [{"role": "user", "content": "Hi"}]}),
                      {"Content-Type": "application/json"})
         return conn
 

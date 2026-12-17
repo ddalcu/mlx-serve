@@ -247,11 +247,6 @@ fn printUsage(io: std.Io) void {
         \\                        one blocks) and caps how many decoders a long
         \\                        prefill admits a newcomer beside (default: 1).
         \\                        Concurrent requests batch-decode either way.
-        \\  --model-max-concurrent <id>=<n>[:<queue>[:<timeout-secs>]]
-        \\                      Limit in-flight HTTP requests by model ID. Repeat
-        \\                        for each model (default: unlimited). FIFO holds
-        \\                        4*n by default, 0 to reject immediately. Full
-        \\                        or expired (default: 120s) returns HTTP 429.
         \\  --pld-draft-len <n> Max draft tokens per PLD step (default: 5).
         \\  --pld-key-len <n>   N-gram match key length for PLD (default: 3).
         \\  --drafter <dir>     Path to an assistant drafter checkpoint —
@@ -700,7 +695,6 @@ pub fn main(init: std.process.Init) !void {
         try args_list.append(allocator, try allocator.dupe(u8, arg));
     }
     const args = args_list.items;
-    defer server_mod.model_queues.clearAndFree(allocator);
 
     if (args.len == 1) {
         printUsage(io);
@@ -1348,12 +1342,6 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--max-concurrent") and i + 1 < args.len) {
             i += 1;
             server_mod.max_concurrent = std.fmt.parseInt(u32, args[i], 10) catch 1;
-        } else if (std.mem.eql(u8, args[i], "--model-max-concurrent") and i + 1 < args.len) {
-            i += 1;
-            @import("host/http/model_queue.zig").configure(allocator, args[i]) catch |err| {
-                log.err("--model-max-concurrent expects one <id>=<n>[:<queue>[:<timeout-secs>]] per model, got '{s}' ({s})\n", .{ args[i], @errorName(err) });
-                std.process.exit(1);
-            };
         } else if (std.mem.eql(u8, args[i], "--model-dir") and i + 1 < args.len) {
             // REPEATABLE. A user's library can live in more than one place (the
             // app's download folder, an external drive, an LM Studio tree), and
