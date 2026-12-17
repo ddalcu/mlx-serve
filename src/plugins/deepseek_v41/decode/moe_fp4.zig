@@ -1856,7 +1856,7 @@ test "dsv41 dec moe_fp4: ubench, rows 1 to a decode batch on one rank of two, th
     }
 }
 
-test "dsv41 dec moe_fp4: packed scales match raw scales bit for bit across R=1..max_rows, routed, and prefill" {
+test "dsv41 dec moe_fp4: packed scales match raw scales bit for bit across R={1,2,6,16}, routed, and prefill" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     const fx = try fp4Fixture(gpa);

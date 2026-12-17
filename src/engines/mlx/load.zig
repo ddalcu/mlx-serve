@@ -29,7 +29,6 @@ const json_text = @import("../../sdk/util/json_text.zig");
 const status = @import("../../host/status.zig");
 const Transformer = transformer_mod.Transformer;
 const plugin_driver = @import("plugin/driver.zig");
-const intree = @import("plugin/intree.zig");
 const distributed = @import("cluster/distributed.zig");
 const plugin_head = @import("plugin/head.zig");
 const plugin_media = @import("plugin/media.zig");
@@ -265,9 +264,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // measured width.
     const resident_delta = mlxActiveBytes() -| live_before;
     const streamed_weights = params.config.caps().streamed_weights;
-    const outside_plugin = if (params.config.plugin) |pb| pb.outside else false;
-    const packed_saved: u64 = if (streamed_weights or outside_plugin) 0 else intree.packedScaleSavedBytes(xfm_ptr);
-    params.config.measured_resident = measuredResidentBytes(streamed_weights, resident_delta, model_bytes, packed_saved);
+    const resident_floor = if (streamed_weights) 0 else plugin_driver.loadedResidentBytes(xfm_ptr, model_bytes);
+    params.config.measured_resident = measuredResidentBytes(streamed_weights, resident_delta, resident_floor);
     params.config.pinned_prefill_chunk = 0;
     // The served bound re-decides only when this load decided it: a remembered record keeps
     // its number — a reload's context never moves with the memory of that moment (#1365).
@@ -1099,11 +1097,11 @@ fn mtpBill(sch: *Scheduler, params: anytype) struct { u64, u64 } {
 }
 
 /// Post-load resident bytes billed to `measured_resident`: streamed banks keep `resident_delta` directly;
-/// non-streamed packs floor at `model_bytes -| packed_saved_bytes` so lazy loads do not under-bill while
+/// non-streamed packs floor at the plugin's post-load `resident_floor` so lazy loads do not under-bill while
 /// exact in-RAM packing savings remain spendable by `sizedResident` and `decideServedContext`.
-pub fn measuredResidentBytes(streamed: bool, resident_delta: u64, model_bytes: u64, packed_saved_bytes: u64) u64 {
+pub fn measuredResidentBytes(streamed: bool, resident_delta: u64, resident_floor: u64) u64 {
     if (streamed) return resident_delta;
-    return @max(resident_delta, model_bytes -| packed_saved_bytes);
+    return @max(resident_delta, resident_floor);
 }
 
 /// The served context of an MLX load, before the plugin opens: from static inputs (the model's own resident bill
@@ -1463,16 +1461,13 @@ test "installRetainedCpuState: persists DFlash drafter_ctx_bytes_per_token acros
     try testing.expectEqual(@as(u64, 0), entry.config.?.drafter_ctx_bytes_per_token);
 }
 
-test "load: measuredResidentBytes credits exact packed scale savings while keeping lazy-load floor" {
+test "load: measuredResidentBytes credits lowered plugin resident floor while keeping lazy-load floor" {
     const model_bytes: u64 = 300 << 30;
-    const saved: u64 = 12 << 30;
-    // Bar: non-streamed load with no packing still floors at full on-disk model_bytes.
-    try testing.expectEqual(model_bytes, measuredResidentBytes(false, 100 << 30, model_bytes, 0));
-    // Bar: exact post-pack savings lower the floor so sizedResident credits the freed unified memory.
-    try testing.expectEqual(model_bytes - saved, measuredResidentBytes(false, model_bytes - saved, model_bytes, saved));
-    try testing.expectEqual(model_bytes - saved, measuredResidentBytes(false, 100 << 30, model_bytes, saved));
-    // Bar: if live delta exceeds the lowered floor, the higher measured delta is preserved.
-    try testing.expectEqual(model_bytes - (saved / 2), measuredResidentBytes(false, model_bytes - (saved / 2), model_bytes, saved));
-    // Bar: streamed packs remain exempt from the disk-size floor.
-    try testing.expectEqual(@as(u64, 40 << 30), measuredResidentBytes(true, 40 << 30, model_bytes, saved));
+    const packed_floor: u64 = 288 << 30;
+    // Bar: non-streamed load floors at resident_floor (model_bytes or plugin post-load floor); streamed stays exempt.
+    try testing.expectEqual(model_bytes, measuredResidentBytes(false, 100 << 30, model_bytes));
+    try testing.expectEqual(packed_floor, measuredResidentBytes(false, packed_floor, packed_floor));
+    try testing.expectEqual(packed_floor, measuredResidentBytes(false, 100 << 30, packed_floor));
+    try testing.expectEqual(model_bytes - (6 << 30), measuredResidentBytes(false, model_bytes - (6 << 30), packed_floor));
+    try testing.expectEqual(@as(u64, 40 << 30), measuredResidentBytes(true, 40 << 30, packed_floor));
 }

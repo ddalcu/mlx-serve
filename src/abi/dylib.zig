@@ -167,7 +167,7 @@ pub fn negotiate(m: *const Manifest, host_mlx: []const u8) Verdict {
             if (nullWord(t, "cache") or nullWord(t, "weights"))
                 return Verdict.refuse(.failed, "model table has no cache or weight hook table: both are required, even empty");
             if (nullWord(t, "bill")) return Verdict.refuse(.failed, "model table has no bill: the host reads it where it binds the table");
-            if (!sized(model_abi.CacheHooks, t.cache) or !sized(model_abi.WeightHooks, t.weights) or
+            if (!sized(model_abi.CacheHooks, t.cache) or t.weights.size < model_abi.WeightHooks.min_size or
                 !sized(model_abi.SpecHooks, t.spec) or !sized(model_abi.MediaHooks, t.media) or
                 !sized(model_abi.EmbedHooks, t.embed) or !sized(model_abi.DistHooks, t.dist) or
                 !sized(model_abi.SpeechHooks, t.speech))
@@ -335,6 +335,19 @@ test "abi dylib: a model table with a hook table older than the host's is refuse
     const spec: model_abi.SpecHooks = .{ .size = 8 };
     t.spec = &spec;
     try testing.expect(!negotiate(&m, pin).isOk());
+    t.spec = null;
+    // Bar: WeightHooks built before loaded_resident_bytes (min_size) loads and defaults to shards; shorter is refused.
+    weights.loaded_resident_bytes = &struct {
+        fn less(_: *anyopaque, shards: u64) callconv(.c) u64 {
+            return shards -| 12;
+        }
+    }.less;
+    var dummy: u8 = 0;
+    weights.size = model_abi.WeightHooks.min_size;
+    try testing.expect(negotiate(&m, pin).isOk());
+    try testing.expectEqual(@as(u64, 100), weights.loadedResidentBytes(&dummy, 100));
+    weights.size = model_abi.WeightHooks.min_size - 8;
+    try testing.expectEqualStrings("a model hook table is older than this host's", negotiate(&m, pin).why.slice());
 }
 
 test "abi dylib: a model table without its cache or weight hook table is refused by name, never read" {
@@ -435,7 +448,7 @@ test "abi dylib: an engine plugin needs no MLX pin and names the models it serve
     m.table = &old;
     try testing.expectEqualStrings("engine table version is not this host's", negotiate(&m, "mlx=any").why.slice());
     m.table = &e;
-    m.kind = @enumFromInt(9);
+    m.kind = @fromBackingInt(@intCast(9));
     try testing.expectEqualStrings("plugin kind is not one this host serves: a newer mlx-serve may", negotiate(&m, "mlx=any").why.slice());
 }
 
@@ -465,7 +478,7 @@ test "abi dylib: an option is named after its plugin and its default is a value 
     opts[0].default_value = .of("a quarter");
     try testing.expectEqualStrings("an option's default is not a value of its kind", negotiate(&m, "mlx=any").why.slice());
     opts[0].default_value = .of("0.25");
-    opts[0].kind = @enumFromInt(7);
+    opts[0].kind = @fromBackingInt(@intCast(7));
     try testing.expectEqualStrings("an option's kind is not bool, number or text", negotiate(&m, "mlx=any").why.slice());
 }
 

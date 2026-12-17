@@ -47,7 +47,7 @@ pub const table = abi.ModelTable{
     .cache = &.{ .layout = &layout, .resume_prompt = &resumePrompt, .state_bytes = &stateBytes, .aux = &aux_hooks },
     .media = &.{ .tower = &media.tower, .prepare = &media.prepare, .placeholder_rows = &media.placeholderRows },
     .spec = &.{ .trunk_weight = &trunkWeight },
-    .weights = &.{ .resident_bytes = &residentBytes },
+    .weights = &.{ .resident_bytes = &residentBytes, .loaded_resident_bytes = &loadedResidentBytes },
 };
 
 const Verdict = abi.Verdict;
@@ -1071,6 +1071,12 @@ fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings_json: abi.St
     return .ok;
 }
 
+/// Post-load resident bytes after lossless E8M0 scale packing frees raw scale buffers.
+fn loadedResidentBytes(mp: *anyopaque, shards: u64) callconv(.c) u64 {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    return shards -| m.mdl.packedScaleSavedBytes();
+}
+
 /// The tiny pack the conformance suite runs: the oracle's pipe layout without Engram or DSpark.
 pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
     return .{ .files = try fixture.v41Files(a, 7) };
@@ -1197,6 +1203,16 @@ test "deepseek_v41 probe: paired final site n_layers is remote when pair ends at
     const all_remote: dsv41.Pair = .{ .lo = 0, .hi = 8, .worker = false };
     try std.testing.expect(probeLayerOnRemotePair(all_remote, 8, 0));
     try std.testing.expect(probeLayerOnRemotePair(all_remote, 8, 8));
+}
+
+test "deepseek_v41 loadedResidentBytes: credits packed scale savings through WeightHooks" {
+    var mdl: dsv41.Dsv41Model = undefined;
+    mdl.packed_scale_saved_bytes = 12 << 30;
+    var m: Model = undefined;
+    m.mdl = &mdl;
+    // Bar: WeightHooks.loadedResidentBytes subtracts the loaded module's packed scale savings and saturates at 0.
+    try std.testing.expectEqual(@as(u64, 288 << 30), table.weights.loadedResidentBytes(&m, 300 << 30));
+    try std.testing.expectEqual(@as(u64, 0), table.weights.loadedResidentBytes(&m, 4 << 30));
 }
 
 test {
