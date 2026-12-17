@@ -1,0 +1,447 @@
+//! Mistral 5 / NemoChonk (`mistral_large5`, Nano 95B-A7B & Flash 422B-A24B) in-tree model plugin:
+//! Wide Residual streams (S=3) + GDP Linear Attention (`M`) + NoPE DSA Sparse MQA (`*`) + Dense Clamped-ReLU² FFN (`-`)
+//! + Shortcut Latent MoE (`E`). Loads raw Mistral consolidated checkpoints (`params.json` + packed OCP MXFP4 experts)
+//! and adapted HF/MLX packs (`config.json`).
+
+const std = @import("std");
+const abi = @import("../../abi/plugin.zig");
+const quant_abi = @import("../../abi/quant.zig");
+const sdk = @import("../../sdk/root.zig");
+const mlx = @import("../../mlx/ffi.zig");
+const Scope = @import("../../mlx/scope.zig").Scope;
+const qmatmulBits = @import("../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
+const gatherQuantizedRows = @import("../../sdk/blocks/embedding.zig").gatherQuantizedRows;
+const spliceVisionRows = @import("../../sdk/vision/splice.zig").spliceVisionRows;
+const wide = @import("wide_residual.zig");
+const weights_mod = @import("weights.zig");
+const gdp = @import("gdp.zig");
+const dsa = @import("dsa.zig");
+const moe = @import("moe.zig");
+pub const vision = @import("vision.zig");
+pub const mtp = @import("mtp.zig");
+pub const kernels = @import("kernels.zig");
+pub const config = @import("config.zig");
+
+pub const plugin = config.plugin;
+
+pub const table = abi.ModelTable{
+    .name = abi.Str.of(plugin.name),
+    .claims = config.claims,
+    .parse = &config.parse,
+    .free_parsed = &config.freeParsed,
+    .bill = &config.bill,
+    .load = &load,
+    .unload = &unload,
+    .forward = &forward,
+    .cache = &.{ .layout = &config.layout },
+    .media = &.{ .tower = &vision.tower, .prepare = &vision.prepare, .placeholder_rows = &vision.placeholderRows },
+    .weights = &.{ .keep_key = &weights_mod.keepKey },
+    .spec = &.{ .trunk_weight = &trunkWeight, .head = &mtp.hooks },
+};
+
+const gpa = std.heap.c_allocator;
+const Verdict = abi.Verdict;
+const Array = mlx.mlx_array;
+
+pub const Model = struct {
+    cfg: config.Config,
+    caps: abi.Caps,
+    s: mlx.mlx_stream,
+    w: weights_mod.TrunkWeights,
+    /// Pre-transposed `[H, V]` dense head view when `lm_head` is dense.
+    lm_head_t: Array = .{},
+    vision: ?vision.VisionTower = null,
+    mtp: ?mtp.MtpHead = null,
+    mtp_ready: bool = false,
+
+    pub fn deinit(self: *Model) void {
+        if (self.mtp) |*h| h.deinit();
+        if (self.vision) |*v| v.deinit();
+        if (self.lm_head_t.ctx != null) _ = mlx.mlx_array_free(self.lm_head_t);
+        self.w.deinit();
+    }
+};
+
+fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
+    return loadModel(ctx) catch |e| {
+        out.* = .{ .code = .failed, .why = abi.Str.of(@errorName(e)) };
+        return null;
+    };
+}
+
+pub fn loadModel(ctx: *const abi.LoadCtx) !*Model {
+    const cfg = config.of(ctx.parsed).*;
+    const s: mlx.mlx_stream = .{ .ctx = ctx.stream.ctx };
+    var tw = try weights_mod.loadTrunk(ctx, &cfg);
+    errdefer tw.deinit();
+
+    // Prepare transposed dense LM head view when not taking the fused BF16->FP32 Metal kernel path
+    // (avoids allocating a 3.22 GB FP32 copy of `[262144, 3072]` BF16 weights on Nano 95B GPU loads).
+    const use_fused_bf16_head = tw.lm_head.s.ctx == null and cfg.unemb_logits_in_fp32 and
+        mlx.streamIsGpu(s) and mlx.mlx_array_dtype(tw.lm_head.w) == .bfloat16;
+    const lm_head_t: Array = if (tw.lm_head.s.ctx == null and !use_fused_bf16_head) blk: {
+        var ht = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(ht);
+        try mlx.check(mlx.mlx_transpose_axes(&ht, tw.lm_head.w, &[_]c_int{ 1, 0 }, 2, s));
+        if (cfg.unemb_logits_in_fp32 and mlx.mlx_array_dtype(ht) != .float32) {
+            var hf = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(hf);
+            try mlx.check(mlx.mlx_astype(&hf, ht, .float32, s));
+            try mlx.check(mlx.mlx_array_eval(hf));
+            _ = mlx.mlx_array_free(ht);
+            break :blk hf;
+        }
+        try mlx.check(mlx.mlx_array_eval(ht));
+        break :blk ht;
+    } else .{};
+    errdefer if (lm_head_t.ctx != null) {
+        _ = mlx.mlx_array_free(lm_head_t);
+    };
+
+    var vt = try vision.VisionTower.load(ctx, &cfg);
+    errdefer if (vt) |*v| v.deinit();
+
+    var mh = try mtp.MtpHead.load(ctx, &cfg);
+    errdefer if (mh) |*h| h.deinit();
+
+    const m = try gpa.create(Model);
+    m.* = .{ .cfg = cfg, .caps = ctx.parsed.caps, .s = s, .w = tw, .lm_head_t = lm_head_t, .vision = vt, .mtp = mh };
+    return m;
+}
+
+fn unload(mp: *anyopaque) callconv(.c) void {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    m.deinit();
+    gpa.destroy(m);
+}
+
+fn trunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *quant_abi.Weight) callconv(.c) Verdict {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    const l = switch (which) {
+        .embed => &m.w.embed,
+        .head => &m.w.lm_head,
+    };
+    if (l.w.ctx == null) return Verdict.refuse(.unsupported, "nemochonk: missing trunk weight");
+    out.* = .{ .w = .{ .ctx = l.w.ctx }, .scales = .{ .ctx = l.s.ctx }, .biases = .{ .ctx = l.b.ctx } };
+    if (l.s.ctx != null) {
+        out.bits = @intCast(l.bits);
+        out.group_size = l.group_size;
+    }
+    return .ok;
+}
+
+pub fn embedIds(sc: *Scope, m: *const Model, ids: Array) !Array {
+    if (m.w.embed.s.ctx != null) {
+        const y = try gatherQuantizedRows(sc.s, m.w.embed.w, m.w.embed.s, m.w.embed.b, ids, m.w.embed.group_size, m.w.embed.bits, m.w.embed.mode, .{}, .{ .value = m.w.act_dtype, .has_value = true });
+        return sc.keep(y);
+    }
+    return sc.take(m.w.embed.w, ids);
+}
+
+pub fn projectLmHead(sc: *Scope, m: *const Model, hidden_2d: Array) !Array {
+    if (m.w.lm_head.s.ctx != null) {
+        const y = try qmatmulBits(hidden_2d, m.w.lm_head.w, m.w.lm_head.s, m.w.lm_head.b, m.w.lm_head.bits, m.w.lm_head.group_size, m.w.lm_head.mode, sc.s);
+        const kept = try sc.keep(y);
+        return if (m.cfg.unemb_logits_in_fp32 and mlx.mlx_array_dtype(kept) != .float32) sc.astype(kept, .float32) else kept;
+    }
+    if (m.lm_head_t.ctx == null) {
+        return kernels.lmHeadBf16F32(sc, hidden_2d, m.w.lm_head.w);
+    }
+    const w_dt = mlx.mlx_array_dtype(m.lm_head_t);
+    const h_in = if (mlx.mlx_array_dtype(hidden_2d) == w_dt) hidden_2d else try sc.astype(hidden_2d, w_dt);
+    return sc.matmul(h_in, m.lm_head_t);
+}
+
+/// Optional per-block intermediate capture for parity tests.
+pub const DebugTrace = struct {
+    mixer_outs: []Array = &.{},
+    ffn_outs: []Array = &.{},
+    streams: []Array = &.{},
+};
+
+/// Run one slot's token window `[1, T]` through all `num_blocks` blocks and return final-normed hidden `[1, T, H]`.
+pub fn forwardSlot(
+    sc: *Scope,
+    m: *const Model,
+    ids_1t: Array,
+    ops: *const abi.CacheOps,
+    cache: abi.Handle,
+    offset: u32,
+    eval_every: u32,
+    media: Array,
+    media_offset: u32,
+    capture_verify: bool,
+    trace: ?*DebugTrace,
+) !Array {
+    const cfg = &m.cfg;
+    var emb = try embedIds(sc, m, ids_1t); // [1, T, H]
+    if (media.ctx != null) {
+        const img_id: u32 = if (cfg.vision) |v| v.image_token_id else return error.MissingVisionConfig;
+        const media_3d = blk: {
+            const msh = mlx.getShape(media);
+            if (msh.len == 2) break :blk try sc.reshape(media, &.{ 1, msh[0], msh[1] });
+            break :blk media;
+        };
+        const spliced = try spliceVisionRows(sc.out(emb), ids_1t, media_3d, img_id, 0, 0, media_offset, sc.s);
+        emb = try sc.keep(spliced);
+    }
+    var r_streams = try wide.initStreams(sc, emb, cfg.num_residual_streams, cfg.residual_in_fp32);
+
+    var shared_topk: ?Array = null;
+    defer if (shared_topk) |st| {
+        _ = mlx.mlx_array_free(st);
+    };
+
+    for (m.w.blocks, 0..) |*blk, bi| {
+        const spec = cfg.blocks[bi];
+        const li: u32 = @intCast(bi);
+
+        // 1. Pre-mixer read(s) from R (CRITICAL: Shortcut MoE reads pre-mixer R!).
+        const mixer_in = try wide.readNormed(sc, r_streams, &blk.attn_conn.readout, blk.attn_norm, cfg.rms_norm_eps);
+        const shortcut_in: ?Array = switch (blk.ffn) {
+            .moe => |*mw| try wide.readNormed(sc, r_streams, &mw.shortcut_read, mw.shortcut_norm, cfg.rms_norm_eps),
+            else => null,
+        };
+
+        // 2. Mixer (GDP or DSA Sparse MQA).
+        const mixer_out = switch (blk.mixer) {
+            .gdp => |*gw| try gdp.forward(sc, cfg, gw, mixer_in, ops, cache, li, capture_verify),
+            .dsa => |*dw| try dsa.forward(sc, cfg, spec, dw, mixer_in, ops, cache, li, offset, &shared_topk),
+        };
+        if (trace) |tr| if (bi < tr.mixer_outs.len) {
+            tr.mixer_outs[bi] = sc.out(mixer_out);
+        };
+
+        // 3. Mixer residual write.
+        r_streams = try wide.write(sc, r_streams, mixer_out, &blk.attn_conn);
+
+        // 4. Optional FFN (Dense or Shortcut Latent MoE).
+        switch (blk.ffn) {
+            .none => {},
+            .dense => |*df| {
+                const ffn_in = try wide.readNormed(sc, r_streams, &blk.ffn_conn.readout, blk.ffn_norm, cfg.rms_norm_eps);
+                const ffn_out = try moe.forwardDense(sc, df, ffn_in, cfg.activation_tanh_clamp_scale);
+                if (trace) |tr| if (bi < tr.ffn_outs.len) {
+                    tr.ffn_outs[bi] = sc.out(ffn_out);
+                };
+                r_streams = try wide.write(sc, r_streams, ffn_out, &blk.ffn_conn);
+            },
+            .moe => |*mw| {
+                const ffn_in = try wide.readNormed(sc, r_streams, &blk.ffn_conn.readout, blk.ffn_norm, cfg.rms_norm_eps);
+                const ffn_out = try moe.forwardMoe(sc, cfg, mw, shortcut_in.?, ffn_in);
+                if (trace) |tr| if (bi < tr.ffn_outs.len) {
+                    tr.ffn_outs[bi] = sc.out(ffn_out);
+                };
+                r_streams = try wide.write(sc, r_streams, ffn_out, &blk.ffn_conn);
+            },
+        }
+        if (trace) |tr| if (bi < tr.streams.len) {
+            tr.streams[bi] = sc.out(r_streams);
+        };
+
+        if (eval_every > 0 and ((bi + 1) % eval_every == 0 or bi + 1 == m.w.blocks.len)) {
+            const vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(vec);
+            _ = mlx.mlx_vector_array_append_value(vec, r_streams);
+            for (0..bi + 1) |k| {
+                const c = ops.state(cache, @intCast(k), .conv);
+                if (c.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, .{ .ctx = c.ctx });
+                const ss = ops.state(cache, @intCast(k), .ssm);
+                if (ss.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, .{ .ctx = ss.ctx });
+            }
+            try mlx.check(mlx.mlx_eval(vec));
+        }
+    }
+
+    return wide.readNormed(sc, r_streams, &m.w.final_read, m.w.final_norm, cfg.rms_norm_eps);
+}
+
+fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    if (!abi.declaresMode(m.caps, f.mode)) return Verdict.refuse(.unsupported, "nemochonk: forward mode not declared");
+    if (f.capture_layers.len > 0) return Verdict.refuse(.unsupported, "nemochonk: no layer capture");
+    const ops = f.cache_ops orelse return Verdict.refuse(.failed, "nemochonk: cache_ops required");
+    const slots = f.caches.len;
+    if (slots == 0 or f.rows == 0 or f.positions.len != slots) return Verdict.refuse(.failed, "nemochonk: invalid slot geometry");
+    if (f.ids.ctx == null) {
+        const toks = f.tokens.slice();
+        if (toks.len != f.rows * slots) return Verdict.refuse(.failed, "nemochonk: tokens are not rows x slots");
+        for (toks) |tid| if (tid >= m.cfg.vocab_size) return Verdict.refuse(.failed, "nemochonk: token id past vocabulary");
+    }
+    runForward(m, f, ops, out) catch |e| {
+        if (out.logits.ctx != null) {
+            _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
+            out.logits = .{};
+        }
+        if (out.hidden.ctx != null) {
+            _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
+            out.hidden = .{};
+        }
+        return .{ .code = .failed, .why = abi.Str.of(@errorName(e)) };
+    };
+    return .ok;
+}
+
+fn runForward(m: *const Model, f: *const abi.Forward, ops: *const abi.CacheOps, out: *abi.ForwardOut) !void {
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const rows: c_int = @intCast(f.rows);
+    const hidden_dim: c_int = @intCast(m.cfg.hidden_size);
+    const slots = f.caches.len;
+
+    const capture_verify = f.mode == .verify;
+    var h3d_stack: [16]Array = undefined;
+    var l_stack: [16]Array = undefined;
+    const slot_hiddens_3d = if (slots <= 16) h3d_stack[0..slots] else try gpa.alloc(Array, slots);
+    defer if (slots > 16) gpa.free(slot_hiddens_3d);
+    const slot_logits_in = if (slots <= 16) l_stack[0..slots] else try gpa.alloc(Array, slots);
+    defer if (slots > 16) gpa.free(slot_logits_in);
+
+    for (f.caches.slice(), f.positions.slice(), 0..) |cache, pos, si| {
+        const ids_1t = if (f.ids.ctx != null) blk: {
+            const dev: Array = .{ .ctx = f.ids.ctx };
+            const sh = mlx.getShape(dev);
+            if (sh.len == 2) {
+                break :blk try sc.slice(dev, 0, @intCast(si), @intCast(si + 1));
+            }
+            break :blk try sc.reshape(try sc.slice(dev, 0, @intCast(si * f.rows), @intCast((si + 1) * f.rows)), &.{ 1, rows });
+        } else blk: {
+            const toks = f.tokens.slice()[si * f.rows ..][0..f.rows];
+            break :blk try sc.keep(mlx.mlx_array_new_data(toks.ptr, &[_]c_int{ 1, rows }, 2, .uint32));
+        };
+
+        const slot_media: Array = if (slots == 1) .{ .ctx = f.media.ctx } else .{};
+        const slot_media_off: u32 = if (slots == 1) f.media_offset else 0;
+        const h_1th = try forwardSlot(&sc, m, ids_1t, ops, cache, pos, f.eval_every, slot_media, slot_media_off, capture_verify, null);
+        slot_hiddens_3d[si] = h_1th;
+        if (f.logits != .none) {
+            const h_th = try sc.reshape(h_1th, &.{ rows, hidden_dim });
+            slot_logits_in[si] = if (f.logits == .last_row)
+                try sc.slice(h_th, 0, rows - 1, rows)
+            else
+                h_th;
+        }
+    }
+
+    if (f.logits != .none) {
+        const l_in = if (slots == 1) slot_logits_in[0] else try sc.concat(slot_logits_in, 0);
+        const logits = try projectLmHead(&sc, m, l_in);
+        out.logits = .{ .ctx = sc.out(logits).ctx };
+    }
+    if (f.want_hidden) {
+        // `out.hidden` is always 3-D `[slots, rows, hidden]` (all `rows` even when `logits == .last_row`).
+        const h_out = if (slots == 1) slot_hiddens_3d[0] else try sc.concat(slot_hiddens_3d, 0);
+        out.hidden = .{ .ctx = sc.out(h_out).ctx };
+    }
+}
+
+/// Tiny synthetic consolidated NemoChonk pack for the plugin conformance suite:
+/// `hybrid_layer_pattern = "M-*E"` (2 blocks: GDP + Dense, DSA(full) + Shortcut Latent MoE with MXFP4 experts).
+pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
+    const V = 64;
+    const H = 64;
+    const INTER = 128;
+    const N_HEADS = 2;
+    const HD = 32;
+    const GDP_H = 2;
+    const GDP_DK = 32;
+    const GDP_DV = 16;
+    const KHH = 3;
+    const CONV_W = 4;
+    const IDX_H = 2;
+    const IDX_D = 32;
+    const E = 4;
+    const MOE_INTER = 32;
+    const LATENT = 32;
+    const S = 3;
+
+    var t = sdk.tensors.Tensors.init(a, 41);
+    try t.rand("tok_embeddings.weight", .{}, &.{ V, H }, .F32, 0.4);
+    try t.rand("output.weight", .{}, &.{ V, H }, .F32, 0.2);
+    try t.fill("norm.weight", .{}, &.{H}, .F32, 1.0);
+    try t.fill("wide_residual_readout.read_logit", .{}, &.{S}, .F32, 0.0);
+
+    // Block 0: sublayer 0 = M (GDP), sublayer 1 = - (Dense FFN)
+    try t.fill("layers.0.attention_norm.weight", .{}, &.{H}, .F32, 1.0);
+    try t.fill("layers.0.attention_connection.reader.read_logit", .{}, &.{S}, .F32, 0.0);
+    try t.fill("layers.0.attention_connection.writer.write_logit", .{}, &.{S}, .F32, 0.0);
+    try t.fill("layers.0.attention_connection.writer.discount.retention_logit", .{}, &.{S}, .F32, 1.0);
+    try t.rand("layers.0.attention.wq.weight", .{}, &.{ GDP_H * GDP_DK, H }, .F32, 0.1);
+    try t.rand("layers.0.attention.wk.weight", .{}, &.{ GDP_H * KHH * GDP_DK, H }, .F32, 0.1);
+    try t.rand("layers.0.attention.wv.weight", .{}, &.{ GDP_H * KHH * GDP_DV, H }, .F32, 0.1);
+    try t.rand("layers.0.attention.wo_gate.weight", .{}, &.{ GDP_H * GDP_DV, H }, .F32, 0.1);
+    try t.rand("layers.0.attention.wo.weight", .{}, &.{ H, GDP_H * GDP_DV }, .F32, 0.1);
+    try t.rand("layers.0.attention.w_decay.weight", .{}, &.{ GDP_H, H }, .F32, 0.1);
+    try t.rand("layers.0.attention.w_beta.weight", .{}, &.{ GDP_H * KHH, H }, .F32, 0.1);
+    try t.rand("layers.0.attention.q_conv1d.weight", .{}, &.{ GDP_H * GDP_DK, CONV_W }, .F32, 0.2);
+    try t.rand("layers.0.attention.k_conv1d.weight", .{}, &.{ GDP_H * KHH * GDP_DK, CONV_W }, .F32, 0.2);
+    try t.rand("layers.0.attention.v_conv1d.weight", .{}, &.{ GDP_H * KHH * GDP_DV, CONV_W }, .F32, 0.2);
+    try t.fill("layers.0.attention.decay.A_log", .{}, &.{GDP_H}, .F32, -1.0);
+    try t.fill("layers.0.attention.decay.dt_bias", .{}, &.{GDP_H}, .F32, 0.5);
+    try t.fill("layers.0.attention.o_norm.weight", .{}, &.{GDP_H * GDP_DV}, .F32, 1.0);
+
+    try t.fill("layers.1.ffn_norm.weight", .{}, &.{H}, .F32, 1.0);
+    try t.fill("layers.1.ffn_connection.reader.read_logit", .{}, &.{S}, .F32, 0.0);
+    try t.fill("layers.1.ffn_connection.writer.write_logit", .{}, &.{S}, .F32, 0.0);
+    try t.fill("layers.1.ffn_connection.writer.discount.retention_logit", .{}, &.{S}, .F32, 1.0);
+    try t.rand("layers.1.ffn.ffn.w1.weight", .{}, &.{ INTER, H }, .F32, 0.1);
+    try t.rand("layers.1.ffn.ffn.w2.weight", .{}, &.{ H, INTER }, .F32, 0.1);
+
+    // Block 1: sublayer 2 = * (DSA full), sublayer 3 = E (Shortcut Latent MoE, co-located under layers.2.*)
+    try t.fill("layers.2.attention_norm.weight", .{}, &.{H}, .F32, 1.0);
+    try t.fill("layers.2.attention_connection.reader.read_logit", .{}, &.{S}, .F32, 0.0);
+    try t.fill("layers.2.attention_connection.writer.write_logit", .{}, &.{S}, .F32, 0.0);
+    try t.fill("layers.2.attention_connection.writer.discount.retention_logit", .{}, &.{S}, .F32, 1.0);
+    try t.rand("layers.2.attention.wq.weight", .{}, &.{ N_HEADS * HD, H }, .F32, 0.1);
+    try t.rand("layers.2.attention.wk.weight", .{}, &.{ HD, H }, .F32, 0.1);
+    try t.rand("layers.2.attention.wv.weight", .{}, &.{ HD, H }, .F32, 0.1);
+    try t.rand("layers.2.attention.wo.weight", .{}, &.{ H, N_HEADS * HD }, .F32, 0.1);
+    try t.fill("layers.2.attention.indexer.q_input_norm.weight", .{}, &.{H}, .F32, 1.0);
+    try t.fill("layers.2.attention.indexer.q_input_norm.bias", .{}, &.{H}, .F32, 0.0);
+    try t.rand("layers.2.attention.indexer.wq_b.weight", .{}, &.{ IDX_H * IDX_D, H }, .F32, 0.1);
+    try t.rand("layers.2.attention.indexer.wk.weight", .{}, &.{ IDX_D, H }, .F32, 0.1);
+    try t.fill("layers.2.attention.indexer.k_norm.weight", .{}, &.{IDX_D}, .F32, 1.0);
+    try t.fill("layers.2.attention.indexer.k_norm.bias", .{}, &.{IDX_D}, .F32, 0.0);
+    try t.rand("layers.2.attention.indexer.weights_proj.weight", .{}, &.{ IDX_H, H }, .F32, 0.1);
+
+    try t.fill("layers.2.ffn_norm.weight", .{}, &.{H}, .F32, 1.0);
+    try t.fill("layers.2.ffn_connection.reader.read_logit", .{}, &.{S}, .F32, 0.0);
+    try t.fill("layers.2.ffn_connection.writer.write_logit", .{}, &.{S}, .F32, 0.0);
+    try t.fill("layers.2.ffn_connection.writer.discount.retention_logit", .{}, &.{S}, .F32, 1.0);
+    try t.fill("layers.2.shortcut_moe_pre_norm.weight", .{}, &.{H}, .F32, 1.0);
+    try t.fill("layers.2.shortcut_moe_reader.read_logit", .{}, &.{S}, .F32, 0.0);
+    try t.rand("layers.2.gate.weight", .{}, &.{ E, H }, .F32, 0.2);
+    try t.fill("layers.2.router_biases", .{}, &.{E}, .F32, 0.0);
+    try t.rand("layers.2.routed_expert_down_proj.weight", .{}, &.{ LATENT, H }, .F32, 0.1);
+    try t.fill("layers.2.routed_expert_norm.weight", .{}, &.{LATENT}, .F32, 1.0);
+    try t.rand("layers.2.routed_expert_up_proj.weight", .{}, &.{ H, LATENT }, .F32, 0.1);
+    try t.rand("layers.2.shared_experts.w1.weight", .{}, &.{ MOE_INTER, H }, .F32, 0.1);
+    try t.rand("layers.2.shared_experts.w2.weight", .{}, &.{ H, MOE_INTER }, .F32, 0.1);
+    for (0..E) |e| {
+        try t.rand("layers.2.experts.{d}.w1.weight", .{e}, &.{ MOE_INTER, LATENT }, .F32, 0.1);
+        try t.rand("layers.2.experts.{d}.w2.weight", .{e}, &.{ LATENT, MOE_INTER }, .F32, 0.1);
+    }
+
+    const cfg_json =
+        \\{"model_type":"mistral_large5","dim":64,"hidden_dim":128,"n_layers":4,"vocab_size":64,
+        \\"n_heads":2,"n_kv_heads":1,"head_dim":32,"norm_eps":1e-5,"max_position_embeddings":4096,
+        \\"tied_embeddings":false,"nope":"nope","layer_naming_convention":"megatron","ffn_type":"squared_relu",
+        \\"squared_relu_tanh_clamp_scale":16.0,"unemb_logits_in_fp32":true,"hybrid_layer_pattern":"M-*E",
+        \\"gdp":{"n_qk_heads":2,"n_v_heads":2,"qk_head_dim":32,"v_head_dim":16,"conv_kernel_size":4,"num_householder":3,"output_gate":"mamba2","decay":{"activation":"softplus","lower_bound":null}},
+        \\"dsa":{"topk":4,"n_heads":2,"head_dim":32,"norm_eps":1e-6,"sharing":"off,off,full,off"},
+        \\"moe":{"num_experts":4,"num_experts_per_tok":2,"expert_hidden_dim":32,"expert_latent_dim":32,"num_shared_experts":1,"routed_scale":3.16,"renorm_strategy":"NORMALIZED_SIGMOID","use_load_balancing_bias":true,"router_bias_space":"score","shortcut_moe_pos1":true,"expert_latent_rms_norm":true},
+        \\"residual":{"wide_residual":{"num_residuals":3,"retention":{"max_forget":0.1}}}}
+    ;
+    return .{ .files = try a.dupe(sdk.fixture.File, &.{
+        .{ .name = "config.json", .bytes = cfg_json },
+        .{ .name = "model.safetensors", .bytes = try t.bytes() },
+    }) };
+}
+
+// ── tests ──
+
+test {
+    _ = config;
+    _ = kernels;
+    _ = @import("proof_test.zig");
+}

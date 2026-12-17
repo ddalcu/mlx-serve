@@ -1,0 +1,863 @@
+//! NemoChonk weight loading: raw Mistral consolidated (`layers.<sublayer>.*`, packed OCP MXFP4 per-expert banks,
+//! mixed BF16 / OCP MXFP8 trunk) and adapted HF/MLX (`model.layers.<block>.*`, stacked `switch_mlp`) layouts.
+
+const std = @import("std");
+const abi = @import("../../abi/plugin.zig");
+const quant_abi = @import("../../abi/quant.zig");
+const mlx = @import("../../mlx/ffi.zig");
+const Scope = @import("../../mlx/scope.zig").Scope;
+const params = @import("../../sdk/quant/params.zig");
+const qmatmulBits = @import("../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
+const transposeBf16Weight = @import("../../mlx/array.zig").transposeBf16Weight;
+const config = @import("config.zig");
+const wide = @import("wide_residual.zig");
+
+const gpa = std.heap.c_allocator;
+const Array = mlx.mlx_array;
+const QuantMode = params.QuantMode;
+
+/// `WeightHooks.keep_key`: drop fake-quantizer and activation-scale tensors before they enter RAM.
+/// Vision tensors are kept when `p.caps.images` is set; `mtp_*` tensors are kept when `p.spec.mtp_layout != .none`.
+/// Always keeps `tok_embeddings.weight` and `mm_embeddings.tok_embeddings.weight`.
+pub fn keepKey(p: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
+    const k = key.slice();
+    if (std.mem.indexOf(u8, k, ".image_tokens_fake_quantizer") != null) return false;
+    if (std.mem.endsWith(u8, k, ".qscale_act")) return false;
+    if (p.spec.mtp_layout == .none and std.mem.startsWith(u8, k, "mtp_")) return false;
+    if (!p.caps.images) {
+        inline for (.{
+            "vision_encoder.",
+            "pre_mm_projector_norm.",
+            "patch_merger.",
+            "vision_language_adapter.",
+            "mm_embeddings.vision_encoder.",
+            "mm_embeddings.patch_merger.",
+            "mm_embeddings.pre_mm_projector_norm.",
+            "mm_embeddings.vision_language_projection.",
+            "vision_tower.",
+            "multi_modal_projector.",
+        }) |prefix| {
+            if (std.mem.startsWith(u8, k, prefix)) return false;
+        }
+    }
+    return true;
+}
+
+/// One trunk linear projection: either dense pre-transposed `[in, out]` (`s.ctx == null`) or MLX quantized `[out, packed]`.
+pub const Linear = struct {
+    w: Array = .{},
+    s: Array = .{},
+    b: Array = .{},
+    bits: u32 = 0,
+    group_size: u32 = 0,
+    mode: QuantMode = .affine,
+
+    pub fn deinit(self: *Linear) void {
+        inline for (.{ self.w, self.s, self.b }) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        self.* = .{};
+    }
+
+    /// `x @ W^T` (output kept in `sc`).
+    pub fn forward(self: *const Linear, sc: *Scope, x: Array) !Array {
+        if (self.s.ctx != null) {
+            return sc.keep(try qmatmulBits(x, self.w, self.s, self.b, self.bits, self.group_size, self.mode, sc.s));
+        }
+        const w_dt = mlx.mlx_array_dtype(self.w);
+        const x_in = if (mlx.mlx_array_dtype(x) == w_dt) x else try sc.astype(x, w_dt);
+        return sc.matmul(x_in, self.w);
+    }
+};
+
+/// Fuse dense same-dtype `[in, out_i]` NT views into one row-major `[sum(out_i), in]` buffer wrapped in a
+/// zero-copy `[in, sum(out_i)]` NT view (preserving Steel-GEMM NT layout for T=4 verify) and free the originals.
+/// Returns `null` (leaving `parts` untouched) when any projection is quantized or dtypes differ.
+pub fn tryFuseDenseLinears(s: mlx.mlx_stream, parts: []const *Linear) !?Linear {
+    if (parts.len == 0) return null;
+    const dt = if (parts[0].w.ctx != null and parts[0].s.ctx == null) mlx.mlx_array_dtype(parts[0].w) else return null;
+    for (parts[1..]) |p| {
+        if (p.w.ctx == null or p.s.ctx != null or mlx.mlx_array_dtype(p.w) != dt) return null;
+    }
+    var sc = Scope.init(gpa, s);
+    defer sc.deinit();
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    for (parts) |p| {
+        const row_major = try sc.transpose(p.w, &.{ 1, 0 });
+        _ = mlx.mlx_vector_array_append_value(vec, row_major);
+    }
+    var stacked = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(stacked);
+    try mlx.check(mlx.mlx_concatenate_axis(&stacked, vec, 0, s));
+    try mlx.check(mlx.mlx_array_eval(stacked));
+    const fused_nt = try transposeBf16Weight(stacked, s);
+    errdefer _ = mlx.mlx_array_free(fused_nt);
+    try mlx.check(mlx.mlx_array_eval(fused_nt));
+    for (parts) |p| p.deinit();
+    return .{ .w = fused_nt };
+}
+
+/// Stacked 3D routed expert bank `[E, out, packed]` (quantized) or `[E, in, out]` (dense pre-transposed).
+pub const ExpertBank = struct {
+    w: Array = .{},
+    s: Array = .{},
+    b: Array = .{},
+    bits: u32 = 0,
+    group_size: u32 = 0,
+    mode: QuantMode = .affine,
+
+    pub fn deinit(self: *ExpertBank) void {
+        inline for (.{ self.w, self.s, self.b }) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        self.* = .{};
+    }
+};
+
+pub const GdpWeights = struct {
+    /// Fused `[wq | wk | wv | wo_gate | w_decay | w_beta]` when all 6 are dense same-dtype; else empty.
+    in_proj: Linear = .{},
+    wq: Linear = .{},
+    wk: Linear = .{},
+    wv: Linear = .{},
+    wo_gate: Linear = .{},
+    wo: Linear = .{},
+    w_decay: Linear = .{},
+    w_beta: Linear = .{},
+    /// Concatenated `[q_conv1d, k_conv1d, v_conv1d]` reshaped to `[conv_dim, W, 1]`, f32 for FP32 conv accumulation.
+    conv_w_f32: Array = .{},
+    /// Precomputed `exp(A_log)` `[H_v]` f32.
+    exp_a: Array = .{},
+    /// `dt_bias` `[H_v]` f32.
+    dt_bias: Array = .{},
+    /// `o_norm.weight` reshaped `[1, 1, H_v, D_v]`, f32.
+    o_norm_f32: Array = .{},
+
+    pub fn deinit(self: *GdpWeights) void {
+        self.in_proj.deinit();
+        self.wq.deinit();
+        self.wk.deinit();
+        self.wv.deinit();
+        self.wo_gate.deinit();
+        self.wo.deinit();
+        self.w_decay.deinit();
+        self.w_beta.deinit();
+        inline for (.{ self.conv_w_f32, self.exp_a, self.dt_bias, self.o_norm_f32 }) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+    }
+};
+
+pub const IndexerWeights = struct {
+    q_input_norm_w: Array = .{},
+    q_input_norm_b: Array = .{},
+    wq_b: Linear = .{},
+    wk: Linear = .{},
+    k_norm_w: Array = .{},
+    k_norm_b: Array = .{},
+    weights_proj: Linear = .{},
+
+    pub fn deinit(self: *IndexerWeights) void {
+        self.wq_b.deinit();
+        self.wk.deinit();
+        self.weights_proj.deinit();
+        inline for (.{ self.q_input_norm_w, self.q_input_norm_b, self.k_norm_w, self.k_norm_b }) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+    }
+};
+
+pub const DsaWeights = struct {
+    /// Fused `[wq | wk | wv | (ix.wk | ix.weights_proj)]` when dense same-dtype; else empty.
+    qkv_proj: Linear = .{},
+    qkv_includes_idx: bool = false,
+    wq: Linear = .{},
+    wk: Linear = .{},
+    wv: Linear = .{},
+    wo: Linear = .{},
+    indexer: ?IndexerWeights = null,
+
+    pub fn deinit(self: *DsaWeights) void {
+        self.qkv_proj.deinit();
+        self.wq.deinit();
+        self.wk.deinit();
+        self.wv.deinit();
+        self.wo.deinit();
+        if (self.indexer) |*ix| ix.deinit();
+    }
+};
+
+/// Fuse DSA input projections reading raw `x` into `dw.qkv_proj` (all 5 including indexer `wk`/`weights_proj`
+/// when present and dense same-dtype, else 3 `[wq | wk | wv]`).
+pub fn fuseDsaInputs(dw: *DsaWeights, s: mlx.mlx_stream) !void {
+    if (dw.indexer) |*ix| {
+        if (try tryFuseDenseLinears(s, &.{ &dw.wq, &dw.wk, &dw.wv, &ix.wk, &ix.weights_proj })) |f5| {
+            dw.qkv_proj = f5;
+            dw.qkv_includes_idx = true;
+            return;
+        }
+    }
+    if (try tryFuseDenseLinears(s, &.{ &dw.wq, &dw.wk, &dw.wv })) |f3| {
+        dw.qkv_proj = f3;
+        dw.qkv_includes_idx = false;
+    }
+}
+
+pub const DenseFfnWeights = struct {
+    w1: Linear = .{},
+    w2: Linear = .{},
+
+    pub fn deinit(self: *DenseFfnWeights) void {
+        self.w1.deinit();
+        self.w2.deinit();
+    }
+};
+
+pub const MoeWeights = struct {
+    shortcut_read: wide.Readout = .{},
+    shortcut_norm: Array = .{},
+    /// Router weight `[H, E]` f32 (pre-transposed for FP32 compute).
+    gate_f32_t: Array = .{},
+    /// Router bias `[E]` f32 (optional if `!use_load_balancing_bias`).
+    router_biases: Array = .{},
+    down_proj: Linear = .{},
+    expert_norm: Array = .{},
+    up_proj: Linear = .{},
+    shared: ?DenseFfnWeights = null,
+    w1: ExpertBank = .{},
+    w2: ExpertBank = .{},
+
+    pub fn deinit(self: *MoeWeights) void {
+        self.shortcut_read.deinit();
+        inline for (.{ self.shortcut_norm, self.gate_f32_t, self.router_biases, self.expert_norm }) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        self.down_proj.deinit();
+        self.up_proj.deinit();
+        if (self.shared) |*sh| sh.deinit();
+        self.w1.deinit();
+        self.w2.deinit();
+    }
+};
+
+pub const MixerWeights = union(config.MixerKind) {
+    gdp: GdpWeights,
+    dsa: DsaWeights,
+
+    pub fn deinit(self: *MixerWeights) void {
+        switch (self.*) {
+            .gdp => |*g| g.deinit(),
+            .dsa => |*d| d.deinit(),
+        }
+    }
+};
+
+pub const FfnWeights = union(config.FfnKind) {
+    none: void,
+    dense: DenseFfnWeights,
+    moe: MoeWeights,
+
+    pub fn deinit(self: *FfnWeights) void {
+        switch (self.*) {
+            .none => {},
+            .dense => |*d| d.deinit(),
+            .moe => |*m| m.deinit(),
+        }
+    }
+};
+
+pub const BlockWeights = struct {
+    attn_conn: wide.Connection = .{},
+    attn_norm: Array = .{},
+    mixer: MixerWeights = .{ .gdp = .{} },
+    ffn_conn: wide.Connection = .{},
+    ffn_norm: Array = .{},
+    ffn: FfnWeights = .none,
+
+    pub fn deinit(self: *BlockWeights) void {
+        self.attn_conn.deinit();
+        if (self.attn_norm.ctx != null) _ = mlx.mlx_array_free(self.attn_norm);
+        self.mixer.deinit();
+        self.ffn_conn.deinit();
+        if (self.ffn_norm.ctx != null) _ = mlx.mlx_array_free(self.ffn_norm);
+        self.ffn.deinit();
+    }
+};
+
+pub const TrunkWeights = struct {
+    /// Kept in stored `[V, H]` layout (dense or MLX quantized) for `take_axis` embedding lookup.
+    embed: Linear = .{},
+    blocks: []BlockWeights = &.{},
+    final_read: wide.Readout = .{},
+    final_norm: Array = .{},
+    /// Kept in stored `[V, H]` layout (dense or MLX quantized); `lm_head_t` holds `[H, V]` for dense matmul.
+    lm_head: Linear = .{},
+    lm_head_tied: bool = false,
+    /// Activation dtype inferred from `embed_tokens` / `norm.weight` (bf16 on real packs, f32 on synthetic tests).
+    act_dtype: mlx.mlx_dtype = .bfloat16,
+
+    pub fn deinit(self: *TrunkWeights) void {
+        self.embed.deinit();
+        for (self.blocks) |*b| b.deinit();
+        if (self.blocks.len > 0) gpa.free(self.blocks);
+        self.final_read.deinit();
+        if (self.final_norm.ctx != null) _ = mlx.mlx_array_free(self.final_norm);
+        if (!self.lm_head_tied) self.lm_head.deinit();
+        self.* = .{};
+    }
+};
+
+pub const Reader = struct {
+    src: *const quant_abi.Source,
+    cfg: *const config.Config,
+    s: mlx.mlx_stream,
+    model_qp: params.QuantParams,
+
+    pub fn init(src: *const quant_abi.Source, cfg: *const config.Config, s: mlx.mlx_stream) Reader {
+        return .{
+            .src = src,
+            .cfg = cfg,
+            .s = s,
+            .model_qp = .{
+                .bits = cfg.quant.bits,
+                .group_size = if (cfg.quant.group_size > 0) cfg.quant.group_size else 64,
+                .mode = switch (cfg.quant.mode) {
+                    .nvfp4 => .nvfp4,
+                    .mxfp4 => .mxfp4,
+                    .mxfp8 => .mxfp8,
+                    else => .affine,
+                },
+            },
+        };
+    }
+
+    pub fn raw(self: *const Reader, name: []const u8) Array {
+        return .{ .ctx = self.src.tensor(name).ctx };
+    }
+
+    pub fn has(self: *const Reader, name: []const u8) bool {
+        return self.raw(name).ctx != null;
+    }
+
+    pub fn share(self: *const Reader, name: []const u8) !Array {
+        const a = self.raw(name);
+        if (a.ctx == null) return error.MissingWeight;
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_set(&out, a));
+        return out;
+    }
+
+    pub fn shareF32(self: *const Reader, name: []const u8) !Array {
+        const a = self.raw(name);
+        if (a.ctx == null) return error.MissingWeight;
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        if (mlx.mlx_array_dtype(a) == .float32) {
+            try mlx.check(mlx.mlx_array_set(&out, a));
+        } else {
+            try mlx.check(mlx.mlx_astype(&out, a, .float32, self.s));
+            try mlx.check(mlx.mlx_array_eval(out));
+        }
+        return out;
+    }
+
+    /// Resolve first existing key among candidate layer prefixes (`layers.<m>`, `layers.<f>`, `model.layers.<b>`, ...).
+    pub fn findKey(self: *const Reader, buf: []u8, prefixes: []const []const u8, leaf: []const u8) ![]const u8 {
+        for (prefixes) |p| {
+            const k = try std.fmt.bufPrint(buf, "{s}.{s}", .{ p, leaf });
+            if (self.has(k)) return k;
+        }
+        return error.MissingWeight;
+    }
+
+    pub fn findBase(self: *const Reader, buf: []u8, prefixes: []const []const u8, leaf_base: []const u8) ![]const u8 {
+        var kb: [320]u8 = undefined;
+        for (prefixes) |p| {
+            const wkey = try std.fmt.bufPrint(&kb, "{s}.{s}.weight", .{ p, leaf_base });
+            if (self.has(wkey)) return try std.fmt.bufPrint(buf, "{s}.{s}", .{ p, leaf_base });
+        }
+        return error.MissingWeight;
+    }
+
+    /// Convert FP32 power-of-two scale or E8M0 uint8 scale into E8M0 uint8.
+    fn toE8m0(self: *const Reader, sc: Array) !Array {
+        if (mlx.mlx_array_dtype(sc) == .uint8) {
+            var out = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(out);
+            try mlx.check(mlx.mlx_array_set(&out, sc));
+            return out;
+        }
+        var sc_scope = Scope.init(gpa, self.s);
+        defer sc_scope.deinit();
+        const f32_sc = if (mlx.mlx_array_dtype(sc) == .float32) sc else try sc_scope.astype(sc, .float32);
+        var contig = mlx.mlx_array_new();
+        const c_arr = try sc_scope.res(mlx.mlx_contiguous(&contig, f32_sc, false, self.s), &contig);
+        var u32_raw = mlx.mlx_array_new();
+        const bits = try sc_scope.res(mlx.mlx_view(&u32_raw, c_arr, .uint32, self.s), &u32_raw);
+        const s23: u32 = 23;
+        const shift = try sc_scope.keep(mlx.mlx_array_new_data(&s23, &[_]c_int{}, 0, .uint32));
+        var shifted_raw = mlx.mlx_array_new();
+        const shifted = try sc_scope.res(mlx.mlx_right_shift(&shifted_raw, bits, shift, self.s), &shifted_raw);
+        const mff: u32 = 0xFF;
+        const mask = try sc_scope.keep(mlx.mlx_array_new_data(&mff, &[_]c_int{}, 0, .uint32));
+        var masked_raw = mlx.mlx_array_new();
+        const masked = try sc_scope.res(mlx.mlx_bitwise_and(&masked_raw, shifted, mask, self.s), &masked_raw);
+        const u8_sc = try sc_scope.astype(masked, .uint8);
+        try mlx.check(mlx.mlx_array_eval(u8_sc));
+        return sc_scope.out(u8_sc);
+    }
+
+    /// Zero-copy `uint8 -> uint32` view (making contiguous first if needed) for OCP MXFP4/MXFP8 weights.
+    fn viewU8AsU32(self: *const Reader, w_u8: Array) !Array {
+        var sc = Scope.init(gpa, self.s);
+        defer sc.deinit();
+        var contig = mlx.mlx_array_new();
+        const c_arr = try sc.res(mlx.mlx_contiguous(&contig, w_u8, false, self.s), &contig);
+        var u32_raw = mlx.mlx_array_new();
+        const w_u32 = try sc.res(mlx.mlx_view(&u32_raw, c_arr, .uint32, self.s), &u32_raw);
+        try mlx.check(mlx.mlx_array_eval(w_u32));
+        return sc.out(w_u32);
+    }
+
+    /// Load a linear projection `[out, in]` (quantized or dense pre-transposed `[in, out]`).
+    pub fn loadLinear(self: *const Reader, base: []const u8, in_dim: u32) !Linear {
+        var kb: [320]u8 = undefined;
+        const w = self.raw(try std.fmt.bufPrint(&kb, "{s}.weight", .{base}));
+        if (w.ctx == null) return error.MissingWeight;
+
+        // 1. Standard MLX quantized triple (`scales` [+ `biases`]).
+        const sc_mlx = self.raw(try std.fmt.bufPrint(&kb, "{s}.scales", .{base}));
+        if (sc_mlx.ctx != null) {
+            const bi_mlx = self.raw(try std.fmt.bufPrint(&kb, "{s}.biases", .{base}));
+            const w_use = if (mlx.mlx_array_dtype(w) == .uint8) try self.viewU8AsU32(w) else blk: {
+                var r = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_array_set(&r, w));
+                break :blk r;
+            };
+            errdefer _ = mlx.mlx_array_free(w_use);
+            var sc_ref = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(sc_ref);
+            try mlx.check(mlx.mlx_array_set(&sc_ref, sc_mlx));
+            var bi_ref = mlx.mlx_array_new();
+            errdefer if (bi_ref.ctx != null) {
+                _ = mlx.mlx_array_free(bi_ref);
+            };
+            if (bi_mlx.ctx != null) try mlx.check(mlx.mlx_array_set(&bi_ref, bi_mlx));
+            const qp = params.computeQuantParams(self.model_qp, w_use, sc_ref, if (in_dim > 0) in_dim else null);
+            return .{ .w = w_use, .s = sc_ref, .b = bi_ref, .bits = qp.bits, .group_size = qp.group_size, .mode = qp.mode };
+        }
+
+        // 2. Raw Mistral OCP MXFP8 (`uint8` F8_E4M3 weight + `qscale_weight` / `weight_scale`).
+        if (mlx.mlx_array_dtype(w) == .uint8) {
+            const qsc = blk: {
+                const a = self.raw(try std.fmt.bufPrint(&kb, "{s}.qscale_weight", .{base}));
+                if (a.ctx != null) break :blk a;
+                break :blk self.raw(try std.fmt.bufPrint(&kb, "{s}.weight_scale", .{base}));
+            };
+            if (qsc.ctx == null) return error.MissingWeightScale;
+            const w_u32 = try self.viewU8AsU32(w);
+            errdefer _ = mlx.mlx_array_free(w_u32);
+            const sc_u8 = try self.toE8m0(qsc);
+            return .{ .w = w_u32, .s = sc_u8, .bits = 8, .group_size = 32, .mode = .mxfp8 };
+        }
+
+        // 3. Dense BF16/FP16/FP32 weight (including real Nano layers with BF16 weight + FP32 qscale_weight).
+        const wt = try transposeBf16Weight(w, self.s);
+        errdefer _ = mlx.mlx_array_free(wt);
+        try mlx.check(mlx.mlx_array_eval(wt));
+        return .{ .w = wt };
+    }
+
+    /// Load an embedding / untied head table kept in `[V, H]` layout (no transpose).
+    fn loadTable(self: *const Reader, base: []const u8, in_dim: u32) !Linear {
+        var kb: [320]u8 = undefined;
+        const w = self.raw(try std.fmt.bufPrint(&kb, "{s}.weight", .{base}));
+        if (w.ctx == null) return error.MissingWeight;
+        const sc_mlx = self.raw(try std.fmt.bufPrint(&kb, "{s}.scales", .{base}));
+        if (sc_mlx.ctx != null) return self.loadLinear(base, in_dim);
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_array_set(&out, w));
+        return .{ .w = out };
+    }
+
+    pub fn loadLinearAny(self: *const Reader, prefixes: []const []const u8, leaf_base: []const u8, in_dim: u32) !Linear {
+        var bb: [256]u8 = undefined;
+        const base = try self.findBase(&bb, prefixes, leaf_base);
+        return self.loadLinear(base, in_dim);
+    }
+
+    pub fn loadExpertBank(self: *const Reader, prefixes: []const []const u8, proj: []const u8, in_dim: u32) !ExpertBank {
+        const n_exp = self.cfg.num_experts;
+        var kb: [320]u8 = undefined;
+
+        // 1. Pre-stacked MLX bank (`switch_mlp.<proj>` or `experts.<proj>`).
+        for (prefixes) |p| {
+            inline for (.{ "switch_mlp", "mlp.switch_mlp", "experts", "mlp.experts" }) |sub| {
+                const wkey = try std.fmt.bufPrint(&kb, "{s}.{s}.{s}.weight", .{ p, sub, proj });
+                if (self.has(wkey)) {
+                    const base = try std.fmt.bufPrint(&kb, "{s}.{s}.{s}", .{ p, sub, proj });
+                    const lin = try self.loadLinear(base, in_dim);
+                    return .{ .w = lin.w, .s = lin.s, .b = lin.b, .bits = lin.bits, .group_size = lin.group_size, .mode = lin.mode };
+                }
+            }
+        }
+
+        // 2. Per-expert consolidated layout: `<p>.experts.<0..E-1>.<proj>.weight` (+ `.weight_scale` or `.scales`).
+        const exp_prefix: []const u8 = blk: {
+            for (prefixes) |p| {
+                inline for (.{ "experts", "mlp.experts" }) |sub| {
+                    const wkey = try std.fmt.bufPrint(&kb, "{s}.{s}.0.{s}.weight", .{ p, sub, proj });
+                    if (self.has(wkey)) break :blk try std.fmt.bufPrint(&kb, "{s}.{s}", .{ p, sub });
+                }
+            }
+            return error.MissingWeight;
+        };
+        var ep_buf: [256]u8 = undefined;
+        const ep = ep_buf[0..exp_prefix.len];
+        @memcpy(ep, exp_prefix);
+
+        const w0 = self.raw(try std.fmt.bufPrint(&kb, "{s}.0.{s}.weight", .{ ep, proj }));
+        const has_weight_scale = self.has(try std.fmt.bufPrint(&kb, "{s}.0.{s}.weight_scale", .{ ep, proj }));
+        const has_mlx_scales = self.has(try std.fmt.bufPrint(&kb, "{s}.0.{s}.scales", .{ ep, proj }));
+        const has_mlx_biases = self.has(try std.fmt.bufPrint(&kb, "{s}.0.{s}.biases", .{ ep, proj }));
+
+        const w_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(w_vec);
+        const s_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(s_vec);
+        const b_vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(b_vec);
+
+        for (0..n_exp) |e| {
+            const we = self.raw(try std.fmt.bufPrint(&kb, "{s}.{d}.{s}.weight", .{ ep, e, proj }));
+            if (we.ctx == null) return error.MissingWeight;
+            _ = mlx.mlx_vector_array_append_value(w_vec, we);
+            if (has_weight_scale) {
+                const se = self.raw(try std.fmt.bufPrint(&kb, "{s}.{d}.{s}.weight_scale", .{ ep, e, proj }));
+                if (se.ctx == null) return error.MissingWeight;
+                _ = mlx.mlx_vector_array_append_value(s_vec, se);
+            } else if (has_mlx_scales) {
+                const se = self.raw(try std.fmt.bufPrint(&kb, "{s}.{d}.{s}.scales", .{ ep, e, proj }));
+                if (se.ctx == null) return error.MissingWeight;
+                _ = mlx.mlx_vector_array_append_value(s_vec, se);
+                if (has_mlx_biases) {
+                    const be = self.raw(try std.fmt.bufPrint(&kb, "{s}.{d}.{s}.biases", .{ ep, e, proj }));
+                    if (be.ctx == null) return error.MissingWeight;
+                    _ = mlx.mlx_vector_array_append_value(b_vec, be);
+                }
+            }
+        }
+
+        // Packed OCP MXFP4 (`uint8 [N, K/2]` + `uint8 [N, K/32]` E8M0).
+        if (has_weight_scale and mlx.mlx_array_dtype(w0) == .uint8) {
+            var w_u8 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(w_u8);
+            try mlx.check(mlx.mlx_stack_axis(&w_u8, w_vec, 0, self.s));
+            var sc_u8 = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(sc_u8);
+            try mlx.check(mlx.mlx_stack_axis(&sc_u8, s_vec, 0, self.s));
+
+            var w_u32 = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(w_u32);
+            try mlx.check(mlx.mlx_view(&w_u32, w_u8, .uint32, self.s));
+            const eval_vec = mlx.mlx_vector_array_new_data(&[_]Array{ w_u32, sc_u8 }, 2);
+            defer _ = mlx.mlx_vector_array_free(eval_vec);
+            try mlx.check(mlx.mlx_eval(eval_vec));
+            return .{ .w = w_u32, .s = sc_u8, .bits = 4, .group_size = 32, .mode = .mxfp4 };
+        }
+
+        // Per-expert MLX quantized (`scales` [+ `biases`]).
+        if (has_mlx_scales) {
+            const w_use = blk: {
+                var w_raw = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(w_raw);
+                try mlx.check(mlx.mlx_stack_axis(&w_raw, w_vec, 0, self.s));
+                if (mlx.mlx_array_dtype(w_raw) == .uint8) {
+                    const u32_w = try self.viewU8AsU32(w_raw);
+                    _ = mlx.mlx_array_free(w_raw);
+                    break :blk u32_w;
+                }
+                break :blk w_raw;
+            };
+            errdefer _ = mlx.mlx_array_free(w_use);
+            var sc_st = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(sc_st);
+            try mlx.check(mlx.mlx_stack_axis(&sc_st, s_vec, 0, self.s));
+            var bi_st = mlx.mlx_array_new();
+            errdefer if (bi_st.ctx != null) {
+                _ = mlx.mlx_array_free(bi_st);
+            };
+            if (has_mlx_biases) try mlx.check(mlx.mlx_stack_axis(&bi_st, b_vec, 0, self.s));
+            try mlx.check(mlx.mlx_array_eval(w_use));
+            try mlx.check(mlx.mlx_array_eval(sc_st));
+            if (bi_st.ctx != null) try mlx.check(mlx.mlx_array_eval(bi_st));
+            const qp = params.computeQuantParams(self.model_qp, w_use, sc_st, if (in_dim > 0) in_dim else null);
+            return .{ .w = w_use, .s = sc_st, .b = bi_st, .bits = qp.bits, .group_size = qp.group_size, .mode = qp.mode };
+        }
+
+        // Dense BF16/FP32 per-expert weights -> stack `[E, out, in]` then transpose to `[E, in, out]`.
+        var stacked = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(stacked);
+        try mlx.check(mlx.mlx_stack_axis(&stacked, w_vec, 0, self.s));
+        var wt = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(wt);
+        try mlx.check(mlx.mlx_transpose_axes(&wt, stacked, &[_]c_int{ 0, 2, 1 }, 3, self.s));
+        try mlx.check(mlx.mlx_array_eval(wt));
+        return .{ .w = wt };
+    }
+};
+
+fn buildConvWeightF32(r: *const Reader, prefixes: []const []const u8, kernel: u32) !Array {
+    var kb: [256]u8 = undefined;
+    var sc = Scope.init(gpa, r.s);
+    defer sc.deinit();
+
+    var parts: [3]Array = undefined;
+    const alts = [_][]const u8{ "self_attn.q_conv1d.weight", "self_attn.k_conv1d.weight", "self_attn.v_conv1d.weight" };
+    for ([_][]const u8{ "attention.q_conv1d.weight", "attention.k_conv1d.weight", "attention.v_conv1d.weight" }, 0..) |leaf, idx| {
+        const k = r.findKey(&kb, prefixes, leaf) catch try r.findKey(&kb, prefixes, alts[idx]);
+        const raw = r.raw(k);
+        const f = if (mlx.mlx_array_dtype(raw) == .float32) raw else try sc.astype(raw, .float32);
+        const sh = mlx.getShape(f);
+        // Checkpoint stores 2D `[C, W]` (or defensive 3D `[C, 1, W]` / `[C, W, 1]`) -> reshape to `[C, W, 1]`.
+        const c_dim = sh[0];
+        parts[idx] = try sc.reshape(f, &.{ c_dim, @intCast(kernel), 1 });
+    }
+    const cat = try sc.concat(&parts, 0);
+    try mlx.check(mlx.mlx_array_eval(cat));
+    return sc.out(cat);
+}
+
+fn loadWideConn(r: *const Reader, prefixes: []const []const u8, comptime branch: []const u8, comptime hf_branch: []const u8) !wide.Connection {
+    var kb: [256]u8 = undefined;
+    const rl = r.findKey(&kb, prefixes, branch ++ "_connection.reader.read_logit") catch
+        try r.findKey(&kb, prefixes, hf_branch ++ "_wide_residual.read_logit");
+    const r_arr = r.raw(rl);
+    const wl = r.findKey(&kb, prefixes, branch ++ "_connection.writer.write_logit") catch
+        try r.findKey(&kb, prefixes, hf_branch ++ "_wide_residual.write_logit");
+    const w_arr = r.raw(wl);
+    const retl = r.findKey(&kb, prefixes, branch ++ "_connection.writer.discount.retention_logit") catch
+        try r.findKey(&kb, prefixes, hf_branch ++ "_wide_residual.retention_logit");
+    const ret_arr = r.raw(retl);
+    return wide.Connection.fromLogits(r_arr, w_arr, ret_arr, r.cfg.num_residual_streams, r.cfg.wide_residual_max_forget, r.s);
+}
+
+pub fn loadTrunk(ctx: *const abi.LoadCtx, cfg: *const config.Config) !TrunkWeights {
+    const src = ctx.weights orelse return error.NoWeightSource;
+    const s: mlx.mlx_stream = .{ .ctx = ctx.stream.ctx };
+    const r = Reader.init(src, cfg, s);
+
+    var tw: TrunkWeights = .{};
+    errdefer tw.deinit();
+
+    // Global embedding, final norm, final wide-residual readout, and LM head.
+    const embed_base: []const u8 = blk: {
+        inline for (.{ "tok_embeddings", "mm_embeddings.tok_embeddings", "model.embed_tokens", "language_model.model.embed_tokens" }) |cand| {
+            if (r.has(cand ++ ".weight")) break :blk cand;
+        }
+        return error.MissingWeight;
+    };
+    tw.embed = try r.loadTable(embed_base, cfg.hidden_size);
+
+    const norm_key: []const u8 = blk: {
+        inline for (.{ "norm.weight", "model.norm.weight", "language_model.model.norm.weight" }) |cand| {
+            if (r.has(cand)) break :blk cand;
+        }
+        return error.MissingWeight;
+    };
+    tw.final_norm = try r.share(norm_key);
+    tw.act_dtype = mlx.mlx_array_dtype(tw.final_norm);
+
+    const readout_key: []const u8 = blk: {
+        inline for (.{ "wide_residual_readout.read_logit", "model.wide_residual_readout.read_logit", "language_model.model.wide_residual_readout.read_logit" }) |cand| {
+            if (r.has(cand)) break :blk cand;
+        }
+        return error.MissingWeight;
+    };
+    tw.final_read = try wide.Readout.fromLogit(r.raw(readout_key), cfg.num_residual_streams, s);
+
+    const head_base_opt: ?[]const u8 = blk: {
+        inline for (.{ "output", "lm_head", "language_model.lm_head" }) |cand| {
+            if (r.has(cand ++ ".weight")) break :blk cand;
+        }
+        break :blk null;
+    };
+    if (head_base_opt) |hb| {
+        tw.lm_head = try r.loadTable(hb, cfg.hidden_size);
+        tw.lm_head_tied = false;
+    } else if (cfg.tie_word_embeddings) {
+        tw.lm_head = tw.embed;
+        tw.lm_head_tied = true;
+    } else return error.MissingWeight;
+
+    tw.blocks = try gpa.alloc(BlockWeights, cfg.num_blocks);
+    for (tw.blocks) |*b| b.* = .{};
+
+    var p0_buf: [64]u8 = undefined;
+    var p1_buf: [64]u8 = undefined;
+    var p2_buf: [64]u8 = undefined;
+    var p3_buf: [64]u8 = undefined;
+    var kb: [256]u8 = undefined;
+
+    for (tw.blocks, 0..) |*B, bi| {
+        const spec = cfg.blocks[bi];
+        const p_mix = try std.fmt.bufPrint(&p0_buf, "layers.{d}", .{spec.mixer_sublayer});
+        const p_hf = try std.fmt.bufPrint(&p1_buf, "model.layers.{d}", .{bi});
+        const p_lm = try std.fmt.bufPrint(&p2_buf, "language_model.model.layers.{d}", .{bi});
+        var mix_prefixes_buf = [_][]const u8{ p_mix, p_hf, p_lm };
+        const mix_prefixes: []const []const u8 = &mix_prefixes_buf;
+
+        var ffn_prefixes_buf: [4][]const u8 = undefined;
+        var ffn_prefixes: []const []const u8 = undefined;
+        if (spec.ffn_sublayer) |fs| {
+            const p_ffn = try std.fmt.bufPrint(&p3_buf, "layers.{d}", .{fs});
+            ffn_prefixes_buf = .{ p_ffn, p_mix, p_hf, p_lm };
+            ffn_prefixes = &ffn_prefixes_buf;
+        } else {
+            ffn_prefixes = mix_prefixes;
+        }
+
+        // Pre-mixer wide residual + norm.
+        B.attn_conn = try loadWideConn(&r, mix_prefixes, "attention", "attention");
+        const an_key = r.findKey(&kb, mix_prefixes, "attention_norm.weight") catch
+            try r.findKey(&kb, mix_prefixes, "input_layernorm.weight");
+        B.attn_norm = try r.share(an_key);
+
+        // Mixer weights.
+        switch (spec.mixer) {
+            .gdp => {
+                var gw: GdpWeights = .{};
+                errdefer gw.deinit();
+                const out_dim = cfg.gdp_num_heads * cfg.gdp_v_head_dim;
+                gw.wq = r.loadLinearAny(mix_prefixes, "attention.wq", cfg.hidden_size) catch try r.loadLinearAny(mix_prefixes, "self_attn.wq", cfg.hidden_size);
+                gw.wk = r.loadLinearAny(mix_prefixes, "attention.wk", cfg.hidden_size) catch try r.loadLinearAny(mix_prefixes, "self_attn.wk", cfg.hidden_size);
+                gw.wv = r.loadLinearAny(mix_prefixes, "attention.wv", cfg.hidden_size) catch try r.loadLinearAny(mix_prefixes, "self_attn.wv", cfg.hidden_size);
+                gw.wo_gate = r.loadLinearAny(mix_prefixes, "attention.wo_gate", cfg.hidden_size) catch try r.loadLinearAny(mix_prefixes, "self_attn.wo_gate", cfg.hidden_size);
+                gw.wo = r.loadLinearAny(mix_prefixes, "attention.wo", out_dim) catch try r.loadLinearAny(mix_prefixes, "self_attn.o_proj", out_dim);
+                gw.w_decay = r.loadLinearAny(mix_prefixes, "attention.w_decay", cfg.hidden_size) catch try r.loadLinearAny(mix_prefixes, "self_attn.w_decay", cfg.hidden_size);
+                gw.w_beta = r.loadLinearAny(mix_prefixes, "attention.w_beta", cfg.hidden_size) catch try r.loadLinearAny(mix_prefixes, "self_attn.w_beta", cfg.hidden_size);
+                if (try tryFuseDenseLinears(s, &.{ &gw.wq, &gw.wk, &gw.wv, &gw.wo_gate, &gw.w_decay, &gw.w_beta })) |fused| {
+                    gw.in_proj = fused;
+                }
+                gw.conv_w_f32 = try buildConvWeightF32(&r, mix_prefixes, cfg.gdp_conv_kernel);
+                const al_key = r.findKey(&kb, mix_prefixes, "attention.decay.A_log") catch try r.findKey(&kb, mix_prefixes, "self_attn.A_log");
+                gw.exp_a = blk: {
+                    const a_log = try r.shareF32(al_key);
+                    defer _ = mlx.mlx_array_free(a_log);
+                    var ea = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(ea);
+                    try mlx.check(mlx.mlx_exp(&ea, a_log, s));
+                    try mlx.check(mlx.mlx_array_eval(ea));
+                    break :blk ea;
+                };
+                const dt_key = r.findKey(&kb, mix_prefixes, "attention.decay.dt_bias") catch try r.findKey(&kb, mix_prefixes, "self_attn.dt_bias");
+                gw.dt_bias = try r.shareF32(dt_key);
+                const on_key = r.findKey(&kb, mix_prefixes, "attention.o_norm.weight") catch try r.findKey(&kb, mix_prefixes, "self_attn.o_norm.weight");
+                gw.o_norm_f32 = blk: {
+                    const on_f32 = try r.shareF32(on_key);
+                    defer _ = mlx.mlx_array_free(on_f32);
+                    var on_4d = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(on_4d);
+                    try mlx.check(mlx.mlx_reshape(&on_4d, on_f32, &[_]c_int{ 1, 1, @intCast(cfg.gdp_num_heads), @intCast(cfg.gdp_v_head_dim) }, 4, s));
+                    try mlx.check(mlx.mlx_array_eval(on_4d));
+                    break :blk on_4d;
+                };
+                B.mixer = .{ .gdp = gw };
+            },
+            .dsa => {
+                var dw: DsaWeights = .{};
+                errdefer dw.deinit();
+                const q_dim = cfg.num_attention_heads * cfg.head_dim;
+                dw.wq = r.loadLinearAny(mix_prefixes, "attention.wq", cfg.hidden_size) catch try r.loadLinearAny(mix_prefixes, "self_attn.wq", cfg.hidden_size);
+                dw.wk = r.loadLinearAny(mix_prefixes, "attention.wk", cfg.hidden_size) catch try r.loadLinearAny(mix_prefixes, "self_attn.wk", cfg.hidden_size);
+                dw.wv = r.loadLinearAny(mix_prefixes, "attention.wv", cfg.hidden_size) catch try r.loadLinearAny(mix_prefixes, "self_attn.wv", cfg.hidden_size);
+                dw.wo = r.loadLinearAny(mix_prefixes, "attention.wo", q_dim) catch try r.loadLinearAny(mix_prefixes, "self_attn.o_proj", q_dim);
+                if (spec.dsa_sharing == .full) {
+                    var ix: IndexerWeights = .{};
+                    errdefer ix.deinit();
+                    ix.q_input_norm_w = try r.share(r.findKey(&kb, mix_prefixes, "attention.indexer.q_input_norm.weight") catch try r.findKey(&kb, mix_prefixes, "self_attn.indexer.q_input_norm.weight"));
+                    ix.q_input_norm_b = try r.share(r.findKey(&kb, mix_prefixes, "attention.indexer.q_input_norm.bias") catch try r.findKey(&kb, mix_prefixes, "self_attn.indexer.q_input_norm.bias"));
+                    ix.wq_b = r.loadLinearAny(mix_prefixes, "attention.indexer.wq_b", cfg.hidden_size) catch try r.loadLinearAny(mix_prefixes, "self_attn.indexer.wq_b", cfg.hidden_size);
+                    ix.wk = r.loadLinearAny(mix_prefixes, "attention.indexer.wk", cfg.hidden_size) catch try r.loadLinearAny(mix_prefixes, "self_attn.indexer.wk", cfg.hidden_size);
+                    ix.k_norm_w = try r.share(r.findKey(&kb, mix_prefixes, "attention.indexer.k_norm.weight") catch try r.findKey(&kb, mix_prefixes, "self_attn.indexer.k_norm.weight"));
+                    ix.k_norm_b = try r.share(r.findKey(&kb, mix_prefixes, "attention.indexer.k_norm.bias") catch try r.findKey(&kb, mix_prefixes, "self_attn.indexer.k_norm.bias"));
+                    ix.weights_proj = r.loadLinearAny(mix_prefixes, "attention.indexer.weights_proj", cfg.hidden_size) catch try r.loadLinearAny(mix_prefixes, "self_attn.indexer.weights_proj", cfg.hidden_size);
+                    dw.indexer = ix;
+                }
+                try fuseDsaInputs(&dw, s);
+                B.mixer = .{ .dsa = dw };
+            },
+        }
+
+        // FFN / Shortcut Latent MoE weights.
+        if (spec.ffn != .none) {
+            B.ffn_conn = try loadWideConn(&r, ffn_prefixes, "ffn", "ffn");
+            const fn_key = r.findKey(&kb, ffn_prefixes, "ffn_norm.weight") catch
+                try r.findKey(&kb, ffn_prefixes, "post_attention_layernorm.weight");
+            B.ffn_norm = try r.share(fn_key);
+
+            switch (spec.ffn) {
+                .none => unreachable,
+                .dense => {
+                    var df: DenseFfnWeights = .{};
+                    errdefer df.deinit();
+                    df.w1 = r.loadLinearAny(ffn_prefixes, "ffn.ffn.w1", cfg.hidden_size) catch
+                        r.loadLinearAny(ffn_prefixes, "feed_forward.w1", cfg.hidden_size) catch
+                        try r.loadLinearAny(ffn_prefixes, "mlp.w1", cfg.hidden_size);
+                    df.w2 = r.loadLinearAny(ffn_prefixes, "ffn.ffn.w2", cfg.intermediate_size) catch
+                        r.loadLinearAny(ffn_prefixes, "feed_forward.w2", cfg.intermediate_size) catch
+                        try r.loadLinearAny(ffn_prefixes, "mlp.w2", cfg.intermediate_size);
+                    B.ffn = .{ .dense = df };
+                },
+                .moe => {
+                    var mw: MoeWeights = .{};
+                    errdefer mw.deinit();
+                    const sr_key = r.findKey(&kb, ffn_prefixes, "shortcut_moe_reader.read_logit") catch
+                        r.findKey(&kb, ffn_prefixes, "shortcut_moe_connection.reader.read_logit") catch
+                        try r.findKey(&kb, ffn_prefixes, "mlp.shortcut_wide_residual.read_logit");
+                    mw.shortcut_read = try wide.Readout.fromLogit(r.raw(sr_key), cfg.num_residual_streams, s);
+                    const sn_key = r.findKey(&kb, ffn_prefixes, "shortcut_moe_pre_norm.weight") catch
+                        try r.findKey(&kb, ffn_prefixes, "mlp.shortcut_norm.weight");
+                    mw.shortcut_norm = try r.share(sn_key);
+
+                    // Router gate weight kept as FP32 `[H, E]` (pre-transposed) for FP32 router compute.
+                    const gk = r.findKey(&kb, ffn_prefixes, "gate.weight") catch try r.findKey(&kb, ffn_prefixes, "mlp.gate.weight");
+                    const gf = try r.shareF32(gk);
+                    defer _ = mlx.mlx_array_free(gf);
+                    var gt = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(gt);
+                    try mlx.check(mlx.mlx_transpose_axes(&gt, gf, &[_]c_int{ 1, 0 }, 2, s));
+                    try mlx.check(mlx.mlx_array_eval(gt));
+                    mw.gate_f32_t = gt;
+
+                    if (cfg.use_load_balancing_bias) {
+                        const bk = r.findKey(&kb, ffn_prefixes, "router_biases") catch try r.findKey(&kb, ffn_prefixes, "mlp.router_biases");
+                        mw.router_biases = try r.shareF32(bk);
+                    }
+
+                    mw.down_proj = r.loadLinearAny(ffn_prefixes, "routed_expert_down_proj", cfg.hidden_size) catch try r.loadLinearAny(ffn_prefixes, "mlp.routed_expert_down_proj", cfg.hidden_size);
+                    mw.expert_norm = try r.share(r.findKey(&kb, ffn_prefixes, "routed_expert_norm.weight") catch try r.findKey(&kb, ffn_prefixes, "mlp.routed_expert_norm.weight"));
+                    mw.up_proj = r.loadLinearAny(ffn_prefixes, "routed_expert_up_proj", cfg.moe_latent_size) catch try r.loadLinearAny(ffn_prefixes, "mlp.routed_expert_up_proj", cfg.moe_latent_size);
+
+                    if (cfg.num_shared_experts > 0) {
+                        const shared_inter = cfg.moe_intermediate_size * cfg.num_shared_experts;
+                        var sh: DenseFfnWeights = .{};
+                        errdefer sh.deinit();
+                        sh.w1 = r.loadLinearAny(ffn_prefixes, "shared_experts.w1", cfg.hidden_size) catch try r.loadLinearAny(ffn_prefixes, "mlp.shared_experts.w1", cfg.hidden_size);
+                        sh.w2 = r.loadLinearAny(ffn_prefixes, "shared_experts.w2", shared_inter) catch try r.loadLinearAny(ffn_prefixes, "mlp.shared_experts.w2", shared_inter);
+                        mw.shared = sh;
+                    }
+
+                    mw.w1 = try r.loadExpertBank(ffn_prefixes, "w1", cfg.moe_latent_size);
+                    mw.w2 = try r.loadExpertBank(ffn_prefixes, "w2", cfg.moe_intermediate_size);
+                    B.ffn = .{ .moe = mw };
+                },
+            }
+        }
+    }
+
+    return tw;
+}

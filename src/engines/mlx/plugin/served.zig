@@ -58,6 +58,8 @@ pub const types = [_][]const u8{
     "glm5_next",
     "glm5_next_text",
     "bailing_hybrid",
+    "mistral_large5",
+    "pixtral",
 };
 
 /// Decoder types whose plugin serves the embedding arm too (a padded batch, no cache): a pack whose folder name makes
