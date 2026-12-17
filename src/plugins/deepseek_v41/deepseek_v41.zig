@@ -4568,6 +4568,7 @@ pub fn moeKernel(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, sh
 }
 
 pub fn routed(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A) !A {
+    if (ly.experts.ext) |*e| return routedOutside(sc, m, e, x, idx, wts);
     const L = dim(x, 0);
     const k = dim(idx, 1);
     const d = dim(x, 1);
@@ -5646,7 +5647,7 @@ fn ffnStretch(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, ao: A, sa: *con
     var p: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
     try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, sa.pre, sa.post, sa.comb }, &p);
     pre.* = p[1];
-    const ro = if (ly.experts.ext) |*e| try routedOutside(sc, m, e, p[4], p[5], p[6]) else try routed(sc, m, ly, p[4], p[5], p[6]);
+    const ro = try routed(sc, m, ly, p[4], p[5], p[6]);
     const y = try abl.ablate(sc, m, try withShared(sc, m, ly, p[4], ro));
     return hcExpand(sc, p[0], y, &.{ .pre = p[1], .post = p[2], .comb = p[3] });
 }
@@ -9880,6 +9881,99 @@ test "dsv41 ffn decode, GGUF experts: the two kernels are no further from f32 tr
             for (got, want) |a, b| try testing.expectEqual(@as(u32, @bitCast(b)), @as(u32, @bitCast(a)));
         }
     }
+}
+
+const routedToyAbi = @import("../../abi/quant.zig");
+
+/// A table whose every path refuses except swiglu, which copies x to out: enough for routed() to
+/// run through routedOutside without dense banks.
+const RoutedToy = struct {
+    fn claims(_: routedToyAbi.Str, _: routedToyAbi.Str) callconv(.c) routedToyAbi.Claim {
+        return .no;
+    }
+    fn validate(_: routedToyAbi.Str, _: routedToyAbi.Str, _: *const routedToyAbi.PackDir) callconv(.c) routedToyAbi.Verdict {
+        return routedToyAbi.Verdict.refuse(.unsupported, "toy");
+    }
+    fn bill(_: routedToyAbi.Str, _: routedToyAbi.Str, stored: u64) callconv(.c) u64 {
+        return stored;
+    }
+    fn open(_: *routedToyAbi.LoadCtx) callconv(.c) routedToyAbi.Verdict {
+        return .ok;
+    }
+    fn close(_: *routedToyAbi.LoadCtx) callconv(.c) void {}
+    fn load(_: *const routedToyAbi.LoadCtx, _: routedToyAbi.Str, _: u32, _: *routedToyAbi.Weight) callconv(.c) routedToyAbi.Verdict {
+        return routedToyAbi.Verdict.refuse(.failed, "toy");
+    }
+    fn releaseRun(w: *routedToyAbi.Weight) callconv(.c) void {
+        w.* = .{};
+    }
+    fn copy(x: routedToyAbi.Array, out: *routedToyAbi.Array) routedToyAbi.Verdict {
+        var h = mlx.mlx_array_new();
+        if (mlx.mlx_array_set(&h, .{ .ctx = x.ctx }) != 0) return routedToyAbi.Verdict.refuse(.failed, "toy copy");
+        out.* = .{ .ctx = h.ctx };
+        return .ok;
+    }
+    fn matmul(_: *const routedToyAbi.Weight, x: routedToyAbi.Array, _: routedToyAbi.Stream, out: *routedToyAbi.Array) callconv(.c) routedToyAbi.Verdict {
+        return copy(x, out);
+    }
+    fn moeRun(_: *const routedToyAbi.Weight, _: routedToyAbi.Array, _: routedToyAbi.Array, _: routedToyAbi.Array, _: bool, _: routedToyAbi.Stream, _: *routedToyAbi.Array) callconv(.c) routedToyAbi.Verdict {
+        return routedToyAbi.Verdict.refuse(.unsupported, "toy");
+    }
+    fn swigluRun(_: *const routedToyAbi.Weight, _: *const routedToyAbi.Weight, _: *const routedToyAbi.Weight, x: routedToyAbi.Array, _: routedToyAbi.Array, _: routedToyAbi.Array, _: *const routedToyAbi.Swiglu, _: routedToyAbi.Stream, out: *routedToyAbi.Array) callconv(.c) routedToyAbi.Verdict {
+        return copy(x, out);
+    }
+    const table: routedToyAbi.QuantTable = .{ .name = .of("toy"), .claims = &claims, .validate = &validate, .bill = &bill, .open = &open, .close = &close, .load_tensor = &load, .load_bank = &load, .release = &releaseRun, .matmul = &matmul, .moe = &moeRun, .swiglu = &swigluRun };
+};
+
+test "dsv41 routed: an ext-expert layer runs through the outside table, not the empty dense banks, at decode and prompt width" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const f = try FfnFixture.init(gpa, 16, 512, 384, 4, .affine);
+    defer f.deinit(gpa);
+    // An outside-quant pack's layer: ext set, dense banks unset (loadExperts' ext arm), no fused gu.
+    f.ly.experts.ext = .{ .{ .t = &RoutedToy.table, .w = .{} }, .{ .t = &RoutedToy.table, .w = .{} }, .{ .t = &RoutedToy.table, .w = .{} } };
+    f.ly.experts.gate.w = none;
+    f.ly.experts.up.w = none;
+    f.ly.experts.down.w = none;
+    f.ly.experts.gu = null;
+    f.ly.experts.views = null;
+    const sc = &f.sc;
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 11));
+    var hx = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_random_normal(&hx, &[_]c_int{ 1, 512 }, 2, .bfloat16, 0, 1, key, sc.s));
+    const h = try sc.keep(hx);
+    const idx = try sc.keep(mlx.mlx_array_new_data(&[_]u32{ 3, 0, 15, 12, 5, 9 }, &[_]c_int{ 1, 6 }, 2, .uint32));
+    const wts = try sc.keep(mlx.mlx_array_new_data(&[_]f32{ 0.9, 0.4, 0.31, 0.2, 0.12, 0.05 }, &[_]c_int{ 1, 6 }, 2, .float32));
+    // The toy table's swiglu is the identity on x, so routed() must return h itself (f32);
+    // on the unfixed tree it transposes the null bank weight and errors instead.
+    const got = try routed(sc, &f.m, &f.ly, h, idx, wts);
+    const gv = try hostF32(got);
+    defer gpa.free(gv);
+    const want = try hostF32(h);
+    defer gpa.free(want);
+    try testing.expectEqualSlices(f32, want, gv);
+
+    // A prompt's rows through moe(): past region_rows moePartial takes the dense sorted-gather prefill, so the ext
+    // layer must leave before it. The routed sum is again the identity: moe() gives the rows plus the shared expert.
+    f.m.route_kernel = try buildKernel("dsv41_route", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, ROUTE_SOURCE, "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(f.m.route_kernel);
+    f.m.layers = (&f.ly)[0..1];
+    f.m.n_layers = 1;
+    f.m.streamed = null;
+    f.m.tp = null;
+    f.m.draft_shard = false;
+    f.ly.gate_w = try bfRandom(sc, 12, &.{ 16, 512 }, 0, 0.02);
+    f.ly.gate_bias = try sc.astype(try bfRandom(sc, 13, &.{ 1, 16 }, 0, 0.1), .float32);
+    f.ly.gate_bias_vl = null;
+    f.ly.top_k = 6;
+    const hp = try bfRandom(sc, 14, &.{ region_rows * 2, 512 }, 0, 1);
+    const pv = try hostF32(try moe(sc, &f.m, 0, hp, none));
+    defer gpa.free(pv);
+    const pw = try hostF32(try withShared(sc, &f.m, &f.ly, hp, try sc.astype(hp, .float32)));
+    defer gpa.free(pw);
+    try testing.expectEqualSlices(f32, pw, pv);
 }
 
 test "dsv41 ffn prefill: the sorted-gather MoE with its activation and combine kernels is no further from f32 truth than the composed path at 2048 rows, every routed width" {
