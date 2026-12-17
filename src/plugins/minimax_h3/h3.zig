@@ -2893,8 +2893,8 @@ pub const Model = struct {
     /// Every block over the rows in `h` (all of them, or one rank's run under a row split,
     /// whose attention then gathers the other rank's keys): `h` is replaced by the output.
     pub fn runBlocks(self: *const Model, h: *mlx.mlx_array, t_emb: mlx.mlx_array, zero_mods: mlx.mlx_array, runs: []const ModRun, rope: RopeTables, layout: ?*const PackedLayout, attn_bcast: ?*AttnBroadcast, attn_refresh: bool, s: S) !void {
-        const prev_share = if (self.split) |sp| sp.judgeWhole() else row_split.share;
-        defer row_split.share = prev_share;
+        const prev_share = if (self.split) |sp| sp.judgeWhole() else row_split.share().*;
+        defer row_split.share().* = prev_share;
         const a = self.allocator;
         const cfg = self.cfg;
         // Each block ends in a gated add that the NEXT norm absorbs (`gateNormMod`), so a branch

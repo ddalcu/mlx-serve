@@ -1766,6 +1766,7 @@ test "dsparkStep forwards stop ids to module dsparkRound and dsparkStochasticRou
 
     var xfm: Transformer = undefined;
     xfm.s = s;
+    xfm.plugin = null;
     var gen: Generator = undefined;
     gen.penalty_counts = .{};
     gen.xfm = &xfm;

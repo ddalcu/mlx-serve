@@ -672,7 +672,6 @@ pub fn handleAnthropicMessages(
 
     // Log request
     const last_msg = messages.items[messages.items.len - 1];
-    const preview_len = @min(last_msg.content.len, 80);
     var tool_msg_count: usize = 0;
     for (messages.items) |msg| {
         if (std.mem.eql(u8, msg.role, "tool")) tool_msg_count += 1;
@@ -744,7 +743,7 @@ pub fn handleAnthropicMessages(
     log.info("POST /v1/messages ({d} msgs, max_tokens={s}, temp={d:.2}, top_p={d:.2}, top_k={d}, stream={}, thinking={}, sys={d}b, tools={d}b, tool_msgs={d})\n", .{
         messages.items.len, describeMaxTokens(&max_tokens_desc_buf, max_tokens, max_tokens_origin), temperature, top_p, top_k, is_stream, enable_thinking, system_chars, tools_len, tool_msg_count,
     });
-    log.info("  > \"{s}{s}\"\n", .{ last_msg.content[0..preview_len], if (last_msg.content.len > 80) "..." else "" });
+    log.promptPreview(last_msg.content);
 
     const cache_key = requestCacheKey(root);
     var mm: MultimodalPrompt = .{};

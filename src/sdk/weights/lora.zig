@@ -3878,9 +3878,9 @@ test "addTo over a row split's share: every row comes out as the whole sequence'
         try mlx.check(mlx.mlx_random_normal(&ref.bt, &[_]c_int{ 64, out }, 2, .bfloat16, 0, 0.02, key, s));
         const want = try addTo(y, x, &.{ref}, s);
         defer _ = mlx.mlx_array_free(want);
-        defer row_split.share = null;
+        defer row_split.share().* = null;
         for ([_][2]c_int{ .{ 0, cut }, .{ cut, whole } }) |b| {
-            row_split.share = .{ .mine = @intCast(b[1] - b[0]), .whole = @intCast(whole) };
+            row_split.share().* = .{ .mine = @intCast(b[1] - b[0]), .whole = @intCast(whole) };
             var part: [3]mlx.mlx_array = undefined;
             for (&part, [_]mlx.mlx_array{ x, y, want }) |*p, src| {
                 p.* = mlx.mlx_array_new();
