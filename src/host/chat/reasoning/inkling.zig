@@ -62,6 +62,16 @@ pub fn splitInklingChannels(text: []const u8) ?ThinkSplit {
         if (std.mem.indexOf(u8, body, INKLING_END_TAG)) |em| {
             const reasoning = std.mem.trim(u8, body[0..em], "\n ");
             var content = inklingStripMessageHead(body[em + INKLING_END_TAG.len ..]);
+            while (std.mem.startsWith(u8, content, INKLING_THINKING_TAG)) {
+                const next_body = content[INKLING_THINKING_TAG.len..];
+                const next_em = std.mem.indexOf(u8, next_body, INKLING_END_TAG) orelse {
+                    return .{
+                        .reasoning_content = if (reasoning.len > 0) reasoning else null,
+                        .content = "",
+                    };
+                };
+                content = inklingStripMessageHead(next_body[next_em + INKLING_END_TAG.len ..]);
+            }
             if (std.mem.startsWith(u8, content, INKLING_TEXT_TAG)) content = content[INKLING_TEXT_TAG.len..];
             return .{
                 .reasoning_content = if (reasoning.len > 0) reasoning else null,
@@ -127,4 +137,20 @@ test "an answer in a committed Inkling text message streams and splits as the sa
 test "an Inkling tool call message is left to the tool parser" {
     try testing.expect(splitInklingChannels("<|message_model|>get_time<|content_invoke_tool_json|>{\"args\":{},\"name\":\"get_time\"}<|end_message|>") == null);
     try testing.expect(splitInklingChannels("get_time<|content_invoke_tool_json|>{\"args\":{}}") == null);
+}
+
+test "splitInklingChannels: reopened thinking never leaks into visible content or drops the answer" {
+    // A second `<|content_thinking|>` block after closure is skipped so visible content keeps the real answer.
+    const reopened = "<|message_model|><|content_thinking|>first<|end_message|>" ++
+        "<|message_model|><|content_thinking|>second<|end_message|>" ++
+        "<|message_model|><|content_text|>42<|end_message|>";
+    const split = splitInklingChannels(reopened) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("first", split.reasoning_content.?);
+    try testing.expectEqualStrings("42", split.content);
+
+    const truncated = "<|message_model|><|content_thinking|>first<|end_message|>" ++
+        "<|message_model|><|content_thinking|>unclosed";
+    const split_trunc = splitInklingChannels(truncated) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("first", split_trunc.reasoning_content.?);
+    try testing.expectEqualStrings("", split_trunc.content);
 }
