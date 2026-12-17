@@ -963,8 +963,6 @@ test "routeExists answers endpoint existence without consulting the model" {
 }
 
 test "openapi.json covers every ROUTE_PATHS entry and shares summaries with routes.zig" {
-    _ = route_table;
-    _ = openapi_api;
     const a = std.testing.allocator;
     const body = try openapi_api.renderJson(a);
     defer a.free(body);
