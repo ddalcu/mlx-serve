@@ -65,10 +65,10 @@ const requestCacheKey = @import("../request_text.zig").requestCacheKey;
 const echoModelName = @import("../request_text.zig").echoModelName;
 const requestPld = @import("../request_options.zig").requestPld;
 const StopStream = @import("../../chat/stops.zig").StopStream;
-const answerStopCutFor = @import("../../chat/stops.zig").answerStopCutFor;
+const answerStopCut = @import("../../chat/stops.zig").answerStopCut;
 const nonStreamingViaScheduler = @import("../submit.zig").nonStreamingViaScheduler;
 const emitConstrainedResponses = @import("../chat_completions.zig").emitConstrainedResponses;
-const splitConstrainedResponseFor = @import("../chat_completions.zig").splitConstrainedResponseFor;
+const splitConstrainedResponse = @import("../chat_completions.zig").splitConstrainedResponse;
 const StreamingTokenStream = @import("../chat_stream.zig").StreamingTokenStream;
 const requestEnableDrafter = @import("../request_options.zig").requestEnableDrafter;
 const requestHasCompany = @import("../request_options.zig").requestHasCompany;
@@ -907,6 +907,7 @@ fn handleResponsesInner(
     const rp = resolveReasoningPolicy(allocator, lm, tok, prompt_ids, enable_thinking, constrained_proto);
     const opens_think = rp.opens_think;
     const dialect = rp.dialect;
+    const is_bare_think = chat_mod.isBareThinkDialect(dialect);
     const split_thinking = rp.split_thinking;
     const atomic = rp.atomic;
 
@@ -1143,7 +1144,7 @@ fn handleResponsesInner(
                     tool_thought_open = gate == .hold_thinking;
                     if (gate != .flush_text) if (tool_reasoning_scan.reasoning(raw_buf.items, opens_think)) |rc| {
                         const ready = if (tool_thought_open) chat_mod.streamableReasoning(rc) else rc;
-                        while (chat_mod.nextUnstreamedCleanReasoningFor(ready, &tool_reasoning_streamed, dialect)) |fresh| {
+                        while (chat_mod.nextUnstreamedCleanReasoning(ready, &tool_reasoning_streamed, dialect)) |fresh| {
                             if (!streamed_reasoning_started) {
                                 streamed_reasoning_id = try responses_mod.makeId(stream.io, allocator, "rs");
                                 streamed_reasoning_index = live_output_index;
@@ -1169,16 +1170,16 @@ fn handleResponsesInner(
 
                 while (in_think_block) {
                     if (!skipped_think_open) {
-                        if (chat_mod.stripLeadingThinkOpenerStepFor(&think_buf, &think_close_tag, &saw_think_open, dialect) == .stripped) {
+                        if (chat_mod.stripLeadingThinkOpenerStep(&think_buf, &think_close_tag, &saw_think_open, dialect) == .stripped) {
                             skipped_think_open = true;
                         }
                     }
 
-                    if (chat_mod.findPlainThinkCloseFor(think_buf.items, think_close_tag, dialect)) |m| {
+                    if (chat_mod.findPlainThinkClose(think_buf.items, think_close_tag, dialect)) |m| {
                         const before = think_buf.items[0..m.pos];
                         if (before.len > 0) {
                             var cur: usize = 0;
-                            while (chat_mod.nextCleanReasoningChunkFor(before, &cur, dialect)) |chunk| {
+                            while (chat_mod.nextCleanReasoningChunk(before, &cur, dialect)) |chunk| {
                                 if (!streamed_reasoning_started) {
                                     streamed_reasoning_id = try responses_mod.makeId(stream.io, allocator, "rs");
                                     streamed_reasoning_index = live_output_index;
@@ -1192,7 +1193,7 @@ fn handleResponsesInner(
 
                         const after = m.pos + m.len;
                         const trimmed_after = std.mem.trimStart(u8, think_buf.items[after..], "\n ");
-                        switch (chat_mod.classifyCloseChannelAfterFor(trimmed_after, dialect)) {
+                        switch (chat_mod.classifyCloseChannelAfter(trimmed_after, dialect)) {
                             .reopen_thought => |tail| {
                                 const off = @intFromPtr(tail.ptr) - @intFromPtr(think_buf.items.ptr);
                                 chat_mod.consumePrefix(&think_buf, off);
@@ -1210,7 +1211,7 @@ fn handleResponsesInner(
                                 break;
                             },
                             .content => |c| {
-                                var content_after = chat_mod.stripPostCloseMarkersFor(c, dialect);
+                                var content_after = chat_mod.stripPostCloseMarkers(c, dialect);
                                 if (std.mem.indexOf(u8, content_after, "<|eot|>")) |et| content_after = content_after[0..et];
                                 if (std.mem.indexOf(u8, content_after, chat_mod.CTRL_TURN_END)) |ce| content_after = content_after[0..ce];
                                 content_after = std.mem.trimStart(u8, content_after, "\n ");
@@ -1233,10 +1234,10 @@ fn handleResponsesInner(
                             },
                         }
                     } else if (skipped_think_open) {
-                        const safe_len = chat_mod.thinkFlushSafeLenFor(think_buf.items, dialect);
+                        const safe_len = chat_mod.thinkFlushSafeLen(think_buf.items, dialect);
                         if (safe_len > 0) {
                             var cur: usize = 0;
-                            while (chat_mod.nextCleanReasoningChunkFor(think_buf.items[0..safe_len], &cur, dialect)) |chunk| {
+                            while (chat_mod.nextCleanReasoningChunk(think_buf.items[0..safe_len], &cur, dialect)) |chunk| {
                                 if (!streamed_reasoning_started) {
                                     streamed_reasoning_id = try responses_mod.makeId(stream.io, allocator, "rs");
                                     streamed_reasoning_index = live_output_index;
@@ -1257,11 +1258,11 @@ fn handleResponsesInner(
                 // Skip Gemma 4 channel tags and re-latch `<|channel>thought` even mid-turn.
                 const first_plain = !seen_plain_token;
                 seen_plain_token = true;
-                const can_open_think = if (dialect == .bare_think)
+                const can_open_think = if (is_bare_think)
                     (!streamed_message_started and !plain_think_closed and (first_plain or split_thinking))
                 else
-                    (dialect == .gemma or dialect == .any or !streamed_message_started);
-                if (can_open_think) if (chat_mod.modelThinkOpenerFor(channel_armed, token_text, dialect)) |opener| {
+                    (dialect == .gemma or dialect == null or !streamed_message_started);
+                if (can_open_think) if (chat_mod.modelThinkOpener(channel_armed, token_text, dialect)) |opener| {
                     channel_armed = false;
                     in_think_block = true;
                     skipped_think_open = false;
@@ -1269,9 +1270,9 @@ fn handleResponsesInner(
                     try think_buf.appendSlice(allocator, opener);
                     continue;
                 };
-                const can_skip_marker = if (dialect == .bare_think) (split_thinking and !plain_think_closed) else true;
-                if (can_skip_marker and chat_mod.isChannelMarkerTokenFor(token_text, dialect)) {
-                    channel_armed = (dialect == .any or dialect == .gemma) and std.mem.eql(u8, token_text, "<|channel>");
+                const can_skip_marker = if (is_bare_think) (split_thinking and !plain_think_closed) else true;
+                if (can_skip_marker and chat_mod.isChannelMarkerToken(token_text, dialect)) {
+                    channel_armed = (dialect == null or dialect == .gemma) and std.mem.eql(u8, token_text, "<|channel>");
                     continue;
                 }
                 channel_armed = false;
@@ -1327,9 +1328,9 @@ fn handleResponsesInner(
 
         // Flush any remaining think buffer (no close tag found) as reasoning.
         if (!client_gone and !atomic.active() and chat_mod.streamTailIsReasoning(in_think_block, opens_think, saw_think_open) and think_buf.items.len > 0 and !active_has_tools) {
-            const tail_rc = if (!skipped_think_open) chat_mod.stripLeadingThinkOpenerForEosFor(think_buf.items, dialect) else think_buf.items;
+            const tail_rc = if (!skipped_think_open) chat_mod.stripLeadingThinkOpenerForEos(think_buf.items, dialect) else think_buf.items;
             var cur: usize = 0;
-            while (chat_mod.nextCleanReasoningChunkFor(tail_rc, &cur, dialect)) |chunk| {
+            while (chat_mod.nextCleanReasoningChunk(tail_rc, &cur, dialect)) |chunk| {
                 if (!streamed_reasoning_started) {
                     streamed_reasoning_id = try responses_mod.makeId(stream.io, allocator, "rs");
                     streamed_reasoning_index = live_output_index;
@@ -1398,12 +1399,12 @@ fn handleResponsesInner(
         final_text = ar.final_text;
         if (ar.matched_stop != null) finish_reason = "stop";
     } else {
-        if (answerStopCutFor(result.text, result.text.len, stop_sequences.items, opens_think and !constrained_proto, split_thinking, dialect)) |cut| {
+        if (answerStopCut(result.text, result.text.len, stop_sequences.items, opens_think and !constrained_proto, split_thinking, dialect)) |cut| {
             final_text = result.text[0..cut.index];
             finish_reason = "stop";
         }
         if (!constrained_proto and split_thinking) {
-            normalized_text = try chat_mod.normalizeEmbeddedThinkBlocksFor(allocator, final_text, dialect);
+            normalized_text = try chat_mod.normalizeEmbeddedThinkBlocks(allocator, final_text, dialect);
             if (normalized_text) |n| final_text = n;
         }
     }
@@ -1415,7 +1416,7 @@ fn handleResponsesInner(
     const think_split = if (atomic_res) |ar|
         ar.split
     else
-        try splitConstrainedResponseFor(allocator, &routed, sampling, final_text, result.constraint_payload_byte, !has_tools, opens_think, split_thinking, dialect);
+        try splitConstrainedResponse(allocator, &routed, sampling, final_text, result.constraint_payload_byte, !has_tools, opens_think, split_thinking, dialect);
     const reasoning_text: ?[]const u8 = think_split.reasoning_content;
     const visible_text: []const u8 = think_split.content;
 
@@ -1424,7 +1425,7 @@ fn handleResponsesInner(
         tool_calls = if (atomic_res) |ar|
             try parseToolCallsForRequestContent(allocator, ar.content_for_tools, active_tools_json, parallel_tool_calls_echo)
         else blk: {
-            const raw_split = chat_mod.splitThinkBlockKeepingMarkupFor(final_text, split_thinking, opens_think, dialect);
+            const raw_split = chat_mod.splitThinkBlockKeepingMarkup(final_text, split_thinking, opens_think, dialect);
             break :blk try parseToolCallsForDialect(allocator, final_text, raw_split.content, dialect, opens_think, active_tools_json, parallel_tool_calls_echo);
         };
     }
@@ -1471,7 +1472,7 @@ fn handleResponsesInner(
             // Live deltas already streamed; emit just the closing events with
             // the canonical reasoning text from splitThinkBlock.
             try responses_mod.appendReasoningItem(allocator, &out_buf, streamed_reasoning_id.?, rt);
-            if (active_has_tools) while (chat_mod.nextUnstreamedCleanReasoningFor(rt, &tool_reasoning_streamed, dialect)) |rest| {
+            if (active_has_tools) while (chat_mod.nextUnstreamedCleanReasoning(rt, &tool_reasoning_streamed, dialect)) |rest| {
                 try emitResponsesReasoningDelta(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?, rest);
             };
             try emitResponsesReasoningEnd(allocator, stream, seq_num, streamed_reasoning_index, streamed_reasoning_id.?, rt);
@@ -1744,8 +1745,8 @@ test "completedEventPayload leaves timings out when there are none" {
 }
 
 test "Responses EOS tail strip drops bare opener and preserves re-opened thought text" {
-    try testing.expectEqualStrings("", chat_mod.stripLeadingThinkOpenerForEos("<|channel>thought\n"));
-    try testing.expectEqualStrings("Second.", chat_mod.stripLeadingThinkOpenerForEos("<|channel>thought\nSecond."));
+    try testing.expectEqualStrings("", chat_mod.stripLeadingThinkOpenerForEos("<|channel>thought\n", null));
+    try testing.expectEqualStrings("Second.", chat_mod.stripLeadingThinkOpenerForEos("<|channel>thought\nSecond.", null));
     try testing.expect(chat_mod.streamTailIsReasoning(true, false, true));
     try testing.expect(!chat_mod.streamTailIsReasoning(false, true, true));
 }

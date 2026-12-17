@@ -67,10 +67,10 @@ const joinedTextParts = @import("request_text.zig").joinedTextParts;
 const requestCacheKey = @import("request_text.zig").requestCacheKey;
 const echoModelName = @import("request_text.zig").echoModelName;
 const requestPld = @import("request_options.zig").requestPld;
-const answerStopCutFor = @import("../chat/stops.zig").answerStopCutFor;
+const answerStopCut = @import("../chat/stops.zig").answerStopCut;
 const visibleToolPreamble = @import("../chat/stops.zig").visibleToolPreamble;
 const nonStreamingViaScheduler = @import("submit.zig").nonStreamingViaScheduler;
-const splitConstrainedResponseFor = @import("chat_completions.zig").splitConstrainedResponseFor;
+const splitConstrainedResponse = @import("chat_completions.zig").splitConstrainedResponse;
 const requestEnableDrafter = @import("request_options.zig").requestEnableDrafter;
 const requestHasCompany = @import("request_options.zig").requestHasCompany;
 const requestSpecModes = @import("request_options.zig").requestSpecModes;
@@ -979,12 +979,12 @@ fn handleAnthropicNonStreaming(
         final_text = ar.final_text;
         matched_stop_seq = ar.matched_stop;
     } else {
-        if (answerStopCutFor(result.text, result.text.len, stop_sequences, opens_think and !constrained_proto, split_thinking, dialect)) |cut| {
+        if (answerStopCut(result.text, result.text.len, stop_sequences, opens_think and !constrained_proto, split_thinking, dialect)) |cut| {
             final_text = result.text[0..cut.index];
             matched_stop_seq = cut.matched;
         }
         if (!constrained_proto and split_thinking) {
-            normalized_text = try chat_mod.normalizeEmbeddedThinkBlocksFor(allocator, final_text, dialect);
+            normalized_text = try chat_mod.normalizeEmbeddedThinkBlocks(allocator, final_text, dialect);
             if (normalized_text) |n| final_text = n;
         }
     }
@@ -1015,7 +1015,7 @@ fn handleAnthropicNonStreaming(
         const think_split = if (atomic_res) |ar|
             ar.split
         else
-            try splitConstrainedResponseFor(allocator, &routed, sampling, final_text, result.constraint_payload_byte, true, opens_think, split_thinking, dialect);
+            try splitConstrainedResponse(allocator, &routed, sampling, final_text, result.constraint_payload_byte, true, opens_think, split_thinking, dialect);
         // Reasoning is never fed back to the parser, so it is cut here.
         const split_reasoning: ?[]const u8 = if (think_split.reasoning_content) |r| blk: {
             const t = if (has_tools) chat_mod.trimLeakedToolMarkup(r) else r;

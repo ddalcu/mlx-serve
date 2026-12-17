@@ -2219,7 +2219,7 @@ test "format corpus: recorded model outputs across families" {
     for (corpus) |entry| {
         // ── Normalize first (mirrors the server: re-opened mid-text thought
         // channels merge into one leading block before any parse/split). ──
-        const normalized = try chat.normalizeEmbeddedThinkBlocks(allocator, entry.raw);
+        const normalized = try chat.normalizeEmbeddedThinkBlocks(allocator, entry.raw, null);
         defer if (normalized) |n| allocator.free(n);
         const raw: []const u8 = normalized orelse entry.raw;
 
@@ -2502,7 +2502,7 @@ test "format corpus: every surface's parse text drops a call sketched in a never
     const pipeline = @import("tools/pipeline.zig");
     const raw = "The user wants a clean tree. Plan: <tool_call>\n<function=bash>\n<parameter=command>\nrm -rf build\n</parameter>\n</function>\n</tool_call> but first I should che";
     var routed: ?@import("../../sdk/grammar/protocol.zig").Delivery = null;
-    const split = try @import("../api/chat_completions.zig").splitConstrainedResponse(a, &routed, .{}, raw, null, true, true);
+    const split = try @import("../api/chat_completions.zig").splitConstrainedResponse(a, &routed, .{}, raw, null, true, true, true, null);
     for ([_][]const u8{ pipeline.toolParseText(raw, true), split.content }) |text| {
         try testing.expect(try pipeline.parseToolCallsForRequest(a, text, bash_tool_schema, true) == null);
     }
@@ -2552,19 +2552,19 @@ test "format corpus: reasoning streamed mid-thought is a prefix of the delivered
             switch (chat.streamThinkGateScan(buf, entry.thinking, false, entry.opened_by_template, &scan)) {
                 .hold_thinking => if (!content_started) {
                     const rc = chat.streamableReasoning(chat.splitThinkBlock(buf, true, entry.opened_by_template).reasoning_content orelse continue);
-                    while (chat.nextUnstreamedCleanReasoning(rc, &streamed)) |fresh| {
+                    while (chat.nextUnstreamedCleanReasoning(rc, &streamed, null)) |fresh| {
                         try sent.appendSlice(allocator, fresh);
                     }
                 },
                 .split_think => {
-                    final_norm = try chat.normalizeEmbeddedThinkBlocks(allocator, buf);
+                    final_norm = try chat.normalizeEmbeddedThinkBlocks(allocator, buf, null);
                     final = chat.splitThinkBlock(final_norm orelse buf, true, entry.opened_by_template).reasoning_content;
                     break;
                 },
                 .flush_text => content_started = true,
             }
         }
-        const norm = try chat.normalizeEmbeddedThinkBlocks(allocator, entry.raw);
+        const norm = try chat.normalizeEmbeddedThinkBlocks(allocator, entry.raw, null);
         defer if (norm) |n| allocator.free(n);
         if (final == null) final = chat.splitThinkBlock(norm orelse entry.raw, true, entry.opened_by_template).reasoning_content;
         const got = std.mem.trimEnd(u8, sent.items, " \t\r\n");
@@ -2590,9 +2590,9 @@ test "format corpus: a stop string ends the answer, never the reasoning" {
     // stop inside a tool call breaks the call either way, so tool entries skip the answer half.
     const allocator = testing.allocator;
     for (corpus) |entry| {
-        const norm = try chat.normalizeEmbeddedThinkBlocks(allocator, entry.raw);
+        const norm = try chat.normalizeEmbeddedThinkBlocks(allocator, entry.raw, null);
         defer if (norm) |n| allocator.free(n);
-        const full = chat.splitThinkBlockKeepingMarkup(norm orelse entry.raw, true, entry.opened_by_template);
+        const full = chat.splitThinkBlockKeepingMarkup(norm orelse entry.raw, true, entry.opened_by_template, null);
         const reasoning = full.reasoning_content orelse "";
         const calls = try chat.parseToolCalls(allocator, norm orelse entry.raw);
         defer if (calls) |cs| {
@@ -2608,19 +2608,19 @@ test "format corpus: a stop string ends the answer, never the reasoning" {
         while (true) : (k += 1) {
             const stop = if (k < spaces.len) spaces[k] else words.next() orelse break;
             if (k >= spaces.len and (stop.len < 3 or inMarkup(entry.raw, stop))) continue;
-            const cut = chat.answerStopIndex(entry.raw, 0, stop, entry.opened_by_template);
+            const cut = chat.answerStopIndex(entry.raw, 0, stop, entry.opened_by_template, true, null);
 
             var streamed: ?usize = null;
             var i: usize = 0;
             while (i < entry.raw.len and streamed == null) {
                 const emitted = i;
                 i += specialMarkerLenAt(entry.raw[i..]) orelse 1;
-                streamed = chat.answerStopIndex(entry.raw[0..i], emitted -| (stop.len - 1), stop, entry.opened_by_template);
+                streamed = chat.answerStopIndex(entry.raw[0..i], emitted -| (stop.len - 1), stop, entry.opened_by_template, true, null);
             }
             if (streamed != cut) try fail(entry, "the stream cut at a different byte than the finished text", stop);
 
             const in_c = std.mem.indexOf(u8, full.content, stop);
-            const said_reasoning = if (cut) |at| chat.splitThinkBlockKeepingMarkup(entry.raw[0 .. at + stop.len], true, entry.opened_by_template).reasoning_content != null else false;
+            const said_reasoning = if (cut) |at| chat.splitThinkBlockKeepingMarkup(entry.raw[0 .. at + stop.len], true, entry.opened_by_template, null).reasoning_content != null else false;
             if (in_c == null) {
                 if (said_reasoning and std.mem.indexOf(u8, reasoning, stop) != null)
                     try fail(entry, "a stop inside the reasoning cut the output", stop);
@@ -2630,9 +2630,9 @@ test "format corpus: a stop string ends the answer, never the reasoning" {
             if (calls != null or (k < spaces.len and norm != null)) continue;
             const at = cut orelse return fail(entry, "a stop in the answer did not cut", stop);
             if (!said_reasoning and reasoning.len > 0) continue;
-            const cut_norm = try chat.normalizeEmbeddedThinkBlocks(allocator, entry.raw[0..at]);
+            const cut_norm = try chat.normalizeEmbeddedThinkBlocks(allocator, entry.raw[0..at], null);
             defer if (cut_norm) |n| allocator.free(n);
-            const head = chat.splitThinkBlockKeepingMarkup(cut_norm orelse entry.raw[0..at], true, entry.opened_by_template);
+            const head = chat.splitThinkBlockKeepingMarkup(cut_norm orelse entry.raw[0..at], true, entry.opened_by_template, null);
             if (!std.mem.startsWith(u8, reasoning, head.reasoning_content orelse "")) try fail(entry, "a cut in the answer garbled the reasoning", stop);
             if (!std.mem.startsWith(u8, full.content, head.content) or head.content.len > in_c.? or
                 std.mem.trim(u8, full.content[head.content.len..in_c.?], " \t\r\n").len != 0)
@@ -2842,7 +2842,7 @@ test "format corpus: bare Hermes <function= prose keeps whitespace at EOS stream
         }
         if (slab.items.len > 0) {
             try testing.expect((try chat.parseToolCalls(allocator, c.raw)) == null);
-            const flush_norm = try chat.normalizeEmbeddedThinkBlocks(allocator, slab.items);
+            const flush_norm = try chat.normalizeEmbeddedThinkBlocks(allocator, slab.items, null);
             defer if (flush_norm) |n| allocator.free(n);
             const flush_text: []const u8 = flush_norm orelse slab.items;
             const split = chat.splitThinkBlock(flush_text, true, false);
@@ -2858,7 +2858,7 @@ test "format corpus: re-opened <|channel>thought preserves gate and stream parit
     // 1. Single closed block with interior `<|channel>thought` re-open: byte-exact stream vs non-stream.
     {
         const raw = "<|channel>thought\nFirst step.\n<|channel>thought\nSecond step.<channel|>The answer is 42.";
-        const norm = try chat.normalizeEmbeddedThinkBlocks(allocator, raw);
+        const norm = try chat.normalizeEmbeddedThinkBlocks(allocator, raw, null);
         defer if (norm) |n| allocator.free(n);
         const expected = chat.splitThinkBlock(norm orelse raw, true, false);
         try testing.expect(std.mem.indexOf(u8, expected.reasoning_content.?, "<|channel>thought") == null);
@@ -2874,15 +2874,15 @@ test "format corpus: re-opened <|channel>thought preserves gate and stream parit
             switch (chat.streamThinkGateScan(slice, true, think_closed, false, &scan)) {
                 .hold_thinking => {
                     const rc = chat.streamableReasoning(chat.splitThinkBlock(slice, true, false).reasoning_content orelse continue);
-                    while (chat.nextUnstreamedCleanReasoning(rc, &reason_offset)) |fresh| {
+                    while (chat.nextUnstreamedCleanReasoning(rc, &reason_offset, null)) |fresh| {
                         try streamed_reason.appendSlice(allocator, fresh);
                     }
                 },
                 .split_think => {
-                    const s_norm = try chat.normalizeEmbeddedThinkBlocks(allocator, slice);
+                    const s_norm = try chat.normalizeEmbeddedThinkBlocks(allocator, slice, null);
                     defer if (s_norm) |n| allocator.free(n);
                     const split = chat.splitThinkBlock(s_norm orelse slice, true, false);
-                    while (chat.nextUnstreamedCleanReasoning(split.reasoning_content orelse "", &reason_offset)) |fresh| {
+                    while (chat.nextUnstreamedCleanReasoning(split.reasoning_content orelse "", &reason_offset, null)) |fresh| {
                         try streamed_reason.appendSlice(allocator, fresh);
                     }
                     think_closed = true;
@@ -2909,13 +2909,13 @@ test "format corpus: re-opened <|channel>thought preserves gate and stream parit
             switch (chat.streamThinkGateScan(slice, true, think_closed, false, &scan)) {
                 .hold_thinking => {
                     const rc = chat.streamableReasoning(chat.splitThinkBlock(slice, true, false).reasoning_content orelse continue);
-                    while (chat.nextUnstreamedCleanReasoning(rc, &reason_offset)) |fresh| {
+                    while (chat.nextUnstreamedCleanReasoning(rc, &reason_offset, null)) |fresh| {
                         try streamed_reason.appendSlice(allocator, fresh);
                     }
                 },
                 .split_think => {
                     const split = chat.splitThinkBlock(slice, true, false);
-                    while (chat.nextUnstreamedCleanReasoning(split.reasoning_content orelse "", &reason_offset)) |fresh| {
+                    while (chat.nextUnstreamedCleanReasoning(split.reasoning_content orelse "", &reason_offset, null)) |fresh| {
                         try streamed_reason.appendSlice(allocator, fresh);
                     }
                     start = i;
@@ -2952,15 +2952,15 @@ test "format corpus: re-opened <|channel>thought preserves gate and stream parit
                         try think_buf.appendSlice(alloc, tt);
                         while (in_think) {
                             if (!skipped_open) {
-                                if (chat.stripLeadingThinkOpenerStep(&think_buf, &think_close_tag, &saw_think_open) == .stripped) {
+                                if (chat.stripLeadingThinkOpenerStep(&think_buf, &think_close_tag, &saw_think_open, null) == .stripped) {
                                     skipped_open = true;
                                 }
                             }
-                            if (chat.findPlainThinkClose(think_buf.items, think_close_tag)) |m| {
+                            if (chat.findPlainThinkClose(think_buf.items, think_close_tag, null)) |m| {
                                 var cur: usize = 0;
-                                while (chat.nextCleanReasoningChunk(think_buf.items[0..m.pos], &cur)) |c| try reason_out.appendSlice(alloc, c);
+                                while (chat.nextCleanReasoningChunk(think_buf.items[0..m.pos], &cur, null)) |c| try reason_out.appendSlice(alloc, c);
                                 const trimmed = std.mem.trimStart(u8, think_buf.items[m.pos + m.len ..], "\n ");
-                                switch (chat.classifyCloseChannelAfter(trimmed)) {
+                                switch (chat.classifyCloseChannelAfter(trimmed, null)) {
                                     .reopen_thought => |tail| {
                                         const off = @intFromPtr(tail.ptr) - @intFromPtr(think_buf.items.ptr);
                                         chat.consumePrefix(&think_buf, off);
@@ -2978,7 +2978,7 @@ test "format corpus: re-opened <|channel>thought preserves gate and stream parit
                                         break;
                                     },
                                     .content => |c| {
-                                        const cleaned = std.mem.trimStart(u8, chat.stripPostCloseMarkers(c), "\n ");
+                                        const cleaned = std.mem.trimStart(u8, chat.stripPostCloseMarkers(c, null), "\n ");
                                         const vis = chat.streamContentLead(cleaned, content_started);
                                         if (vis.len > 0) {
                                             content_started = true;
@@ -2992,17 +2992,17 @@ test "format corpus: re-opened <|channel>thought preserves gate and stream parit
                                     },
                                 }
                             } else if (skipped_open) {
-                                const safe_len = chat.thinkFlushSafeLen(think_buf.items);
+                                const safe_len = chat.thinkFlushSafeLen(think_buf.items, null);
                                 if (safe_len > 0) {
                                     var cur: usize = 0;
-                                    while (chat.nextCleanReasoningChunk(think_buf.items[0..safe_len], &cur)) |c| try reason_out.appendSlice(alloc, c);
+                                    while (chat.nextCleanReasoningChunk(think_buf.items[0..safe_len], &cur, null)) |c| try reason_out.appendSlice(alloc, c);
                                     chat.consumePrefix(&think_buf, safe_len);
                                 }
                                 break;
                             } else break;
                         }
                     } else {
-                        if (chat.modelThinkOpener(channel_armed, tt)) |opener| {
+                        if (chat.modelThinkOpener(channel_armed, tt, null)) |opener| {
                             channel_armed = false;
                             in_think = true;
                             skipped_open = false;
@@ -3010,7 +3010,7 @@ test "format corpus: re-opened <|channel>thought preserves gate and stream parit
                             try think_buf.appendSlice(alloc, opener);
                             continue;
                         }
-                        if (chat.isChannelMarkerToken(tt)) {
+                        if (chat.isChannelMarkerToken(tt, null)) {
                             channel_armed = std.mem.eql(u8, tt, "<|channel>");
                             continue;
                         }
@@ -3023,9 +3023,9 @@ test "format corpus: re-opened <|channel>thought preserves gate and stream parit
                     }
                 }
                 if (chat.streamTailIsReasoning(in_think, false, saw_think_open) and think_buf.items.len > 0) {
-                    const tail_rc = if (!skipped_open) chat.stripLeadingThinkOpenerForEos(think_buf.items) else think_buf.items;
+                    const tail_rc = if (!skipped_open) chat.stripLeadingThinkOpenerForEos(think_buf.items, null) else think_buf.items;
                     var cur: usize = 0;
-                    while (chat.nextCleanReasoningChunk(tail_rc, &cur)) |c| try reason_out.appendSlice(alloc, c);
+                    while (chat.nextCleanReasoningChunk(tail_rc, &cur, null)) |c| try reason_out.appendSlice(alloc, c);
                 }
                 return .{ .reason = try reason_out.toOwnedSlice(alloc), .content = try content_out.toOwnedSlice(alloc) };
             }
@@ -3082,7 +3082,7 @@ test "format corpus: re-opened <|channel>thought preserves gate and stream parit
     // 4. Post-content `<|channel>thought` normalizes cleanly for split + tool parse + gated scan.
     {
         const raw = "Answer 1.<|channel>thought\nPlan 2.<channel|>Answer 2.";
-        const norm = (try chat.normalizeEmbeddedThinkBlocks(allocator, raw)) orelse return error.ExpectedNormalization;
+        const norm = (try chat.normalizeEmbeddedThinkBlocks(allocator, raw, null)) orelse return error.ExpectedNormalization;
         defer allocator.free(norm);
         const split = chat.splitThinkBlock(norm, true, false);
         try testing.expectEqualStrings("Plan 2.", split.reasoning_content.?);
@@ -3693,7 +3693,7 @@ test "format corpus: bare_think thinking=false and atomic routing preserve liter
         "Page 18: GPT-OSS uses <|end|><|start|>assistant<|channel|>final<|message|>hello.",
     };
     for (pages) |page| {
-        const s = chat.splitThinkBlockKeepingMarkupFor(page, false, false, .bare_think);
+        const s = chat.splitThinkBlockKeepingMarkup(page, false, false, .bare_think);
         try testing.expect(s.reasoning_content == null);
         try testing.expectEqualStrings(page, s.content);
     }

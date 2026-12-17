@@ -416,7 +416,7 @@ interleaved/re-emitted `reasoning_content` at stream end, or dropped tool calls;
 containing literal `<think>`, `</think>`, or Harmony `<|channel|>final<|message|>` truncated content. Cause: streaming
 discarded `token_id` before scanning UTF-8 for `</think>` and re-ran `normalizeEmbeddedThinkBlocks` + `splitThinkBlock`
 over post-split buffers, while `splitThinkBlockKeepingMarkup` ran every family's splitter unconditionally with
-`thinking=true`. Fix: scope splitters, normalizers, stop streams, and stream gates by `SplitDialect`
+`thinking=true`. Fix: scope splitters, normalizers, stop streams, and stream gates by `?protocol.Kind`
 (`dialectForTemplate` / `modelSplitDialect`), require a pos-0 opener for `.bare_think` when `thinking=false` and the
 prompt did not open a block, route atomic `.bare_think` models by `opener`/`closer` token ID in one pass
 (`AtomicThinkRouter` / `splitAtomicTokens` / `splitAtomicResponse`), and parse post-think tool calls through

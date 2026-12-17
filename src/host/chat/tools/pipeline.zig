@@ -49,7 +49,7 @@ pub fn shouldParseToolCalls(finish_details: ?[]const u8) bool {
 /// never closed is reasoning to its last byte, so a call written in it is not work, also when the generation
 /// ended on EOS (finish "stop"): a call inside the think block is never recovered (docs/gotchas/tool-calling.md).
 pub fn toolParseText(text: []const u8, opened_by_template: bool) []const u8 {
-    if (opened_by_template and chat_mod.splitThinkBlockKeepingMarkup(text, true, true).content.len == 0) return "";
+    if (opened_by_template and chat_mod.splitThinkBlockKeepingMarkup(text, true, true, null).content.len == 0) return "";
     return text;
 }
 
@@ -151,15 +151,15 @@ pub fn parseToolCallsForDialect(
     allocator: std.mem.Allocator,
     raw_text: []const u8,
     split_content: []const u8,
-    dialect: chat_mod.SplitDialect,
+    dialect: ?chat_mod.Dialect,
     opens_think: bool,
     tools_json: ?[]const u8,
     allow_parallel: bool,
 ) !?[]chat_mod.ParsedToolCall {
-    return switch (dialect) {
-        .bare_think, .gemma => parseToolCallsForRequestContent(allocator, split_content, tools_json, allow_parallel),
+    const d = dialect orelse return parseToolCallsForRequest(allocator, toolParseText(raw_text, opens_think), tools_json, allow_parallel);
+    return switch (d) {
+        .bare_think, .suffixed_think, .gemma => parseToolCallsForRequestContent(allocator, split_content, tools_json, allow_parallel),
         .harmony, .muse, .inkling => parseToolCallsForRequestContent(allocator, raw_text, tools_json, allow_parallel),
-        .any => parseToolCallsForRequest(allocator, toolParseText(raw_text, opens_think), tools_json, allow_parallel),
     };
 }
 
@@ -655,7 +655,7 @@ test "parseToolCallsForRequestContent: prose JSON after quoted </think> is not p
         \\[{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{}}}}]
     ;
     const raw = "<tool_call>{\"name\":\"write\",\"arguments\":{}}</tool_call> mention <channel|>";
-    const split = chat_mod.splitThinkBlockKeepingMarkupFor(raw, false, false, .bare_think);
+    const split = chat_mod.splitThinkBlockKeepingMarkup(raw, false, false, .bare_think);
     const calls = (try parseToolCallsForDialect(allocator, raw, split.content, .bare_think, false, write_tools, true)) orelse
         return error.TestExpectedEqual;
     defer {

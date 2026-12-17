@@ -123,7 +123,7 @@ fn resolveThinkBoundMarkers(
         const closer = atomicTokenId(allocator, tok, chat_mod.CTRL_THINK_CLOSE) orelse return null;
         return .{ .opener = atomicTokenId(allocator, tok, chat_mod.CTRL_THINK_OPEN), .closer = closer };
     }
-    if (lm.chat_config) |cc| if (templateKind(cc.chat_template) == .gemma) if (gemmaThought(allocator, tok)) |m| {
+    if (lm.chat_config) |cc| if (chat_mod.dialectForTemplate(cc.chat_template) == .gemma) if (gemmaThought(allocator, tok)) |m| {
         return .{ .opener = m.opener, .opener_next = m.next, .closer = m.closer };
     };
     const closer = promptOpenerMarkerCloser(allocator, lm, tok, prompt_ids) orelse
@@ -144,19 +144,9 @@ fn gemmaThought(allocator: std.mem.Allocator, tok: *const Tokenizer) ?ChannelTho
     return .{ .opener = channel, .next = ids[1], .closer = closer };
 }
 
-/// The reasoning dialect a chat template speaks, by the marker only that dialect's template carries.
-fn templateKind(template: []const u8) rp_mod.Kind {
-    return switch (chat_mod.dialectForTemplate(template)) {
-        .inkling => .inkling,
-        .harmony => .harmony,
-        .muse => .muse,
-        .gemma => .gemma,
-        .bare_think, .any => .bare_think,
-    };
-}
-
 /// Active reasoning dialect for a loaded model, used to scope tag splitting and stream gates.
-pub fn modelSplitDialect(lm: *const LoadedModel) chat_mod.SplitDialect {
+/// Null means unknown/generic (accepts any dialect).
+pub fn modelSplitDialect(lm: *const LoadedModel) ?rp_mod.Kind {
     if (lm.chat_config) |cc| {
         if (cc.chat_template.len > 0) return chat_mod.dialectForTemplate(cc.chat_template);
     }
@@ -167,17 +157,17 @@ pub fn modelSplitDialect(lm: *const LoadedModel) chat_mod.SplitDialect {
             .harmony => .harmony,
             .muse => .muse,
             .inkling, .content_thinking => .inkling,
-            .unset => .any,
+            .unset => null,
         };
     }
-    return .any;
+    return null;
 }
 
 /// Resolved once per request: reasoning dialect, prompt-open state, and atomic marker IDs.
 /// When `atomic.active()`, every unconstrained chat/messages/responses surface routes solely
 /// through `AtomicStream` / `splitAtomicResponse` and never enters the dialect-scoped text splitters.
 pub const ReasoningPolicy = struct {
-    dialect: chat_mod.SplitDialect,
+    dialect: ?rp_mod.Kind,
     opens_think: bool,
     split_thinking: bool,
     atomic: chat_mod.AtomicThink,
@@ -200,7 +190,7 @@ pub fn resolveReasoningPolicy(
     }
     const tail = tail_buf orelse "";
     const opens_think = chat_mod.promptTailOpensThink(tail);
-    const split_thinking = enable_thinking or opens_think or dialect != .bare_think;
+    const split_thinking = enable_thinking or opens_think or !chat_mod.isBareThinkDialect(dialect);
     const atomic = if (disable_atomic)
         chat_mod.AtomicThink{}
     else
@@ -213,13 +203,13 @@ pub fn resolveReasoningPolicy(
     };
 }
 
-/// Resolve atomic special-token IDs for `.bare_think` models with a single-token closer.
+/// Resolve atomic special-token IDs for bare-think models with a single-token closer.
 pub fn resolveAtomicThink(
     allocator: std.mem.Allocator,
     lm: *LoadedModel,
     tok: *const Tokenizer,
     prompt_ids: []const u32,
-    dialect: chat_mod.SplitDialect,
+    dialect: ?rp_mod.Kind,
     prompt_opened_think: bool,
 ) chat_mod.AtomicThink {
     var tail_buf: ?[]u8 = null;
@@ -231,57 +221,121 @@ pub fn resolveAtomicThink(
     return resolveAtomicThinkFromTail(allocator, lm, tok, prompt_ids, tail_buf orelse "", dialect, prompt_opened_think);
 }
 
+const BareThinkDelimiters = struct {
+    kind: rp_mod.Kind = .bare_think,
+    opener_buf: [rp_mod.MAX_MARKER_BYTES]u8 = undefined,
+    opener_len: usize = 0,
+    closer_buf: [rp_mod.MAX_MARKER_BYTES]u8 = undefined,
+    closer_len: usize = 0,
+    turn_end: ?[]const u8 = null,
+    k2_pair: ?MarkerPair = null,
+    from_prompt: bool = true,
+
+    fn setOpener(self: *BareThinkDelimiters, text: []const u8) bool {
+        if (text.len > self.opener_buf.len) return false;
+        @memcpy(self.opener_buf[0..text.len], text);
+        self.opener_len = text.len;
+        return true;
+    }
+
+    fn setCloser(self: *BareThinkDelimiters, text: []const u8) bool {
+        if (text.len > self.closer_buf.len) return false;
+        @memcpy(self.closer_buf[0..text.len], text);
+        self.closer_len = text.len;
+        return true;
+    }
+
+    fn openerText(self: *const BareThinkDelimiters) ?[]const u8 {
+        return if (self.opener_len > 0) self.opener_buf[0..self.opener_len] else null;
+    }
+
+    fn closerText(self: *const BareThinkDelimiters) []const u8 {
+        return self.closer_buf[0..self.closer_len];
+    }
+};
+
+/// Shared prompt-tail delimiter classifier for both `resolveAtomicThinkFromTail` and
+/// `resolveReasoningProtocol`. When `fallback_bare` is true, an unopened template without
+/// a literal `<think...>` tag still falls back to ctrl or bare `<think>`/`</think>`.
+fn resolveBareThinkDelimiters(
+    allocator: std.mem.Allocator,
+    lm: *LoadedModel,
+    tok: *const Tokenizer,
+    prompt_ids: []const u32,
+    tail: []const u8,
+    template: []const u8,
+    fallback_bare: bool,
+) ?BareThinkDelimiters {
+    var d: BareThinkDelimiters = .{};
+    const tail_class = if (tail.len > 0) chat_mod.promptThinkTailClass(tail) else @import("think_tags.zig").ThinkTailClass.none;
+    switch (tail_class) {
+        .ctrl => {
+            if (!d.setOpener(chat_mod.CTRL_THINK_OPEN) or !d.setCloser(chat_mod.CTRL_THINK_CLOSE)) return null;
+            d.turn_end = chat_mod.CTRL_TURN_END;
+        },
+        .suffixed => |suffix| {
+            d.kind = .suffixed_think;
+            const open_s = std.fmt.bufPrint(&d.opener_buf, "<think:{s}>", .{suffix}) catch return null;
+            const close_s = std.fmt.bufPrint(&d.closer_buf, "</think:{s}>", .{suffix}) catch return null;
+            d.opener_len = open_s.len;
+            d.closer_len = close_s.len;
+        },
+        .bare => {
+            if (promptOpenerMarkerPair(allocator, lm, tok, prompt_ids)) |pair| {
+                d.k2_pair = pair;
+                if (tok.id_to_token.get(pair.closer)) |text| {
+                    if (!d.setCloser(text)) return null;
+                } else if (!fallback_bare) {
+                    return null;
+                }
+            } else {
+                if (!d.setOpener(chat_mod.BARE_THINK_OPENER) or !d.setCloser(chat_mod.BARE_THINK_CLOSER)) return null;
+            }
+        },
+        .none => {
+            d.from_prompt = false;
+            if (templateThinkOpener(template)) |opener| {
+                d.kind = if (std.mem.eql(u8, opener, rp_mod.BARE_THINK_OPENER)) .bare_think else .suffixed_think;
+                if (!d.setOpener(opener)) return null;
+                const close_s = std.fmt.bufPrint(&d.closer_buf, "</{s}", .{opener[1..]}) catch return null;
+                d.closer_len = close_s.len;
+            } else {
+                if (!fallback_bare) return null;
+                if (std.mem.indexOf(u8, template, chat_mod.CTRL_THINK_OPEN) != null) {
+                    if (!d.setOpener(chat_mod.CTRL_THINK_OPEN) or !d.setCloser(chat_mod.CTRL_THINK_CLOSE)) return null;
+                    d.turn_end = chat_mod.CTRL_TURN_END;
+                } else {
+                    if (!d.setOpener(chat_mod.BARE_THINK_OPENER) or !d.setCloser(chat_mod.BARE_THINK_CLOSER)) return null;
+                }
+            }
+        },
+    }
+    return d;
+}
+
 fn resolveAtomicThinkFromTail(
     allocator: std.mem.Allocator,
     lm: *LoadedModel,
     tok: *const Tokenizer,
     prompt_ids: []const u32,
     tail: []const u8,
-    dialect: chat_mod.SplitDialect,
+    dialect: ?rp_mod.Kind,
     prompt_opened_think: bool,
 ) chat_mod.AtomicThink {
-    if (dialect != .bare_think) return .{};
+    if (!chat_mod.isBareThinkDialect(dialect)) return .{};
     if (lm.engine) |e| if (e.caps().owns_tokenizer) return .{};
 
-    const tail_class = if (tail.len > 0) chat_mod.promptThinkTailClass(tail) else @import("think_tags.zig").ThinkTailClass.none;
-    const res: chat_mod.AtomicThink = switch (tail_class) {
-        .ctrl => blk: {
-            const closer = tok.specialTokenId(chat_mod.CTRL_THINK_CLOSE) orelse return .{};
-            break :blk .{
-                .opener = tok.specialTokenId(chat_mod.CTRL_THINK_OPEN),
-                .closer = closer,
-                .turn_end = tok.specialTokenId(chat_mod.CTRL_TURN_END),
-            };
-        },
-        .suffixed => |suffix| blk: {
-            var open_buf: [80]u8 = undefined;
-            var close_buf: [80]u8 = undefined;
-            const open_s = std.fmt.bufPrint(&open_buf, "<think:{s}>", .{suffix}) catch return .{};
-            const close_s = std.fmt.bufPrint(&close_buf, "</think:{s}>", .{suffix}) catch return .{};
-            const closer = tok.specialTokenId(close_s) orelse return .{};
-            break :blk .{ .opener = tok.specialTokenId(open_s), .closer = closer };
-        },
-        .bare => blk: {
-            if (promptOpenerMarkerPair(allocator, lm, tok, prompt_ids)) |pair| {
-                break :blk .{ .opener = pair.opener, .closer = pair.closer };
-            }
-            const closer = tok.specialTokenId(chat_mod.BARE_THINK_CLOSER) orelse return .{};
-            break :blk .{ .opener = tok.specialTokenId(chat_mod.BARE_THINK_OPENER), .closer = closer };
-        },
-        .none => blk: {
-            if (lm.chat_config) |cc| {
-                if (std.mem.indexOf(u8, cc.chat_template, chat_mod.CTRL_THINK_OPEN) != null) {
-                    const closer = tok.specialTokenId(chat_mod.CTRL_THINK_CLOSE) orelse return .{};
-                    break :blk .{
-                        .opener = tok.specialTokenId(chat_mod.CTRL_THINK_OPEN),
-                        .closer = closer,
-                        .turn_end = tok.specialTokenId(chat_mod.CTRL_TURN_END),
-                    };
-                }
-            }
-            const closer = tok.specialTokenId(chat_mod.BARE_THINK_CLOSER) orelse return .{};
-            break :blk .{ .opener = tok.specialTokenId(chat_mod.BARE_THINK_OPENER), .closer = closer };
-        },
+    const template = if (lm.chat_config) |cc| cc.chat_template else "";
+    const d = resolveBareThinkDelimiters(allocator, lm, tok, prompt_ids, tail, template, true) orelse return .{};
+    const res: chat_mod.AtomicThink = if (d.k2_pair) |pair|
+        .{ .opener = pair.opener, .closer = pair.closer }
+    else blk: {
+        const closer = tok.specialTokenId(d.closerText()) orelse return .{};
+        break :blk .{
+            .opener = if (d.openerText()) |o| tok.specialTokenId(o) else null,
+            .closer = closer,
+            .turn_end = if (d.turn_end) |te| tok.specialTokenId(te) else null,
+        };
     };
     if (res.opener == null and !prompt_opened_think) return .{};
     return res;
@@ -473,44 +527,19 @@ pub fn resolveReasoningProtocol(
     const trimmed = std.mem.trimEnd(u8, tail, "\n\r\t ");
 
     const template = chat_config.chat_template;
-    const kind = templateKind(template);
+    const kind = chat_mod.dialectForTemplate(template) orelse .bare_think;
     proto_out.* = .{ .kind = kind };
     const proto = proto_out;
     if (kind != .bare_think) {
         proto.configureChannels();
         if (!proto.startFromPrompt(tail)) return false;
     } else {
-        switch (chat_mod.promptThinkTailClass(trimmed)) {
-            .bare => {
-                proto.kind = .bare_think;
-                if (!proto.setCloser(chat_mod.BARE_THINK_CLOSER)) return false;
-                // K2 decodes its openers as `<think>` (alias); the prompt's
-                // opener token names the pack's own closer, and only that
-                // spelling is the boundary (a literal `</think>` in the
-                // reasoning is text).
-                if (promptOpenerMarkerCloser(allocator, lm, tok, prompt_ids)) |id| {
-                    const text = tok.id_to_token.get(id) orelse return false;
-                    if (!proto.setCloser(text)) return false;
-                }
-            },
-            .suffixed => |suffix| {
-                proto.kind = .suffixed_think;
-                var closer_buf: [32]u8 = undefined;
-                const closer = std.fmt.bufPrint(&closer_buf, "</think:{s}>", .{suffix}) catch return false;
-                if (!proto.setCloser(closer)) return false;
-            },
-            .ctrl => {
-                proto.kind = .bare_think;
-                if (!proto.setCloser(chat_mod.CTRL_THINK_CLOSE)) return false;
-            },
-            .none => {
-                const opener = templateThinkOpener(template) orelse return false;
-                proto.kind = if (std.mem.eql(u8, opener, rp_mod.BARE_THINK_OPENER)) .bare_think else .suffixed_think;
-                var closer_buf: [rp_mod.MAX_MARKER_BYTES]u8 = undefined;
-                const close = std.fmt.bufPrint(&closer_buf, "</{s}", .{opener[1..]}) catch return false;
-                if (!proto.setOpener(opener) or !proto.setCloser(close)) return false;
-            },
+        const d = resolveBareThinkDelimiters(allocator, lm, tok, prompt_ids, trimmed, template, false) orelse return false;
+        proto.kind = d.kind;
+        if (!d.from_prompt) {
+            if (!proto.setOpener(d.openerText().?)) return false;
         }
+        if (!proto.setCloser(d.closerText())) return false;
     }
 
     var final_header: [rp_mod.MAX_MARKER_BYTES]u8 = undefined;
@@ -1061,9 +1090,9 @@ test "resolveAtomicThink and splitAtomicResponse: atomic boundaries, stops, doub
         .error_name = null,
     };
 
-    try std.testing.expectEqual(chat_mod.SplitDialect.bare_think, modelSplitDialect(&lm));
+    try std.testing.expectEqual(@as(?rp_mod.Kind, .bare_think), modelSplitDialect(&lm));
     const rp = resolveReasoningPolicy(a, &lm, &tok, &.{OPENER}, true, false);
-    try std.testing.expectEqual(chat_mod.SplitDialect.bare_think, rp.dialect);
+    try std.testing.expectEqual(@as(?rp_mod.Kind, .bare_think), rp.dialect);
     try std.testing.expect(rp.opens_think);
     try std.testing.expectEqual(@as(?u32, OPENER), rp.atomic.opener);
     try std.testing.expectEqual(@as(?u32, CLOSER), rp.atomic.closer);
