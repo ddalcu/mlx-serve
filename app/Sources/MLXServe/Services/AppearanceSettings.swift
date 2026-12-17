@@ -229,7 +229,14 @@ enum ChatTextSize: String, CaseIterable, Identifiable {
 enum InterfaceTextSize: String, CaseIterable, Identifiable {
     case small, medium, large, xlarge
     var id: String { rawValue }
-    var label: String { ChatTextSize(rawValue: rawValue)!.label }
+    var label: String {
+        switch self {
+        case .small: return "Small"
+        case .medium: return "Default"
+        case .large: return "Large"
+        case .xlarge: return "Extra Large"
+        }
+    }
     var factor: CGFloat {
         switch self {
         case .small: return 0.92

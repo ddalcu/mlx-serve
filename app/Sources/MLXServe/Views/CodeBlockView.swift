@@ -78,11 +78,11 @@ enum CodeTheme {
 /// crosses, and no arithmetic that an emoji can shift.
 enum CodeBlockText {
 
-    static let font = NSFont.monospacedSystemFont(ofSize: CodeBlockLayout.fontSize, weight: .regular)
+    static var font: NSFont { NSFont.monospacedSystemFont(ofSize: CodeBlockLayout.fontSize, weight: .regular) }
 
-    /// The text system's own line height for `font`, resolved once. Every line
-    /// of a code block is this tall — one font, no attachments, no wrapping.
-    static let lineHeight: CGFloat = NSLayoutManager().defaultLineHeight(for: font)
+    /// The text system's own line height for `font`. Every line of a code
+    /// block is this tall — one font, no attachments, no wrapping.
+    static var lineHeight: CGFloat { NSLayoutManager().defaultLineHeight(for: font) }
 
     private static let paragraph: NSParagraphStyle = {
         let p = NSMutableParagraphStyle()

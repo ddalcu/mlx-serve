@@ -1276,7 +1276,7 @@ struct TerminalLogTextView: NSViewRepresentable {
     let text: String
     let autoScroll: Bool
 
-    private static var textFont: NSFont { AppType.monospaced(.callout) }
+    static var textFont: NSFont { AppType.monospaced(.callout) }
     private static let textColor = NSColor(red: 0.86, green: 0.95, blue: 0.88, alpha: 1.0)
     private static let bg = NSColor.black
 

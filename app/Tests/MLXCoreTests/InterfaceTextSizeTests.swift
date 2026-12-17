@@ -31,6 +31,23 @@ final class InterfaceTextSizeTests: XCTestCase {
         XCTAssertGreaterThan(AppType.system(.body).pointSize, 13)
     }
 
+    /// Fonts built once and kept (the audio clock, code blocks, the log) must still change with the setting.
+    @MainActor func testKeptFontsFollowTheSetting() {
+        InterfaceTextScale.shared.size = .medium
+        let clock = ModernDrawing.timeFont.pointSize, code = CodeBlockText.font.pointSize
+        let line = CodeBlockText.lineHeight, log = TerminalLogTextView.textFont.pointSize
+        InterfaceTextScale.shared.size = .xlarge
+        XCTAssertGreaterThan(ModernDrawing.timeFont.pointSize, clock)
+        XCTAssertGreaterThan(CodeBlockText.font.pointSize, code)
+        XCTAssertEqual(CodeBlockText.font.pointSize, CodeBlockLayout.fontSize)
+        XCTAssertGreaterThan(CodeBlockText.lineHeight, line)
+        XCTAssertGreaterThan(TerminalLogTextView.textFont.pointSize, log)
+    }
+
+    func testEverySizeHasItsOwnLabel() {
+        XCTAssertEqual(InterfaceTextSize.allCases.map(\.label), ["Small", "Default", "Large", "Extra Large"])
+    }
+
     func testTheChoiceIsStoredAndAnUnknownValueReadsAsDefault() {
         let defaults = UserDefaults(suiteName: "InterfaceTextSizeTests")!
         defer { defaults.removePersistentDomain(forName: "InterfaceTextSizeTests") }
