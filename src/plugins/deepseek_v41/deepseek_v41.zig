@@ -1878,9 +1878,7 @@ pub const dec_batch_meta: usize = 8;
 
 /// `ROPE_TAIL_SOURCE` with a position a row (`off` `[L]` int32), where it ropes consecutive rows from one.
 pub const ROPE_ROWS_SOURCE = patched(ROPE_TAIL_SOURCE, "float(row + off)", "float(off[row])");
-/// `KV_ROW_SOURCE` with a position a row.
 pub const KV_ROWS_SOURCE = patched(KV_ROW_SOURCE, "float(l + off)", "float(off[l])");
-/// `ATTN_MERGE_SOURCE` with a position a row, the first int of the row's `dec_batch_meta` ints.
 pub const ATTN_MERGE_ROWS_SOURCE = patched(ATTN_MERGE_SOURCE, "meta[0] + i", "meta[8 * i]");
 
 /// `Dsv41Model.dec_batch`'s kernels. Each is an existing kernel's text with one position a row in place of one

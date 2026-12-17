@@ -1166,7 +1166,6 @@ pub fn rowPos(base: usize, l: usize) usize {
     return base + 517 * (l % 5) + l / 5;
 }
 
-/// Whether case `k` gives each row its own position: its params carry `rows` and set it.
 fn perRow(k: anytype) bool {
     return @hasField(@TypeOf(k.p), "rows") and k.p.rows;
 }
@@ -1235,7 +1234,6 @@ pub const RopeTail = struct {
         };
     }
 
-    /// A per-row launch's baseline: `rope_tail` on each row alone at the row's position.
     pub fn replaced(k: anytype) ![]const u8 {
         var sc = v41.Scope.init(k.rig.a, k.rig.stream());
         defer sc.deinit();
@@ -2276,7 +2274,6 @@ const KvRow = struct {
         }
     }
 
-    /// A per-row launch's baseline: `kv_row` on each row alone at the row's position.
     pub fn replaced(k: anytype) ![]const u8 {
         var sc = v41.Scope.init(k.rig.a, k.rig.stream());
         defer sc.deinit();
@@ -3182,7 +3179,6 @@ const AttnMerge = struct {
         return if (k.p.rows) @intFromFloat(k.in(4)[i * v41.dec_batch_meta]) else k.p.p0 + i;
     }
 
-    /// A per-row launch's baseline: `attn_merge` on each query alone at the query's position.
     pub fn replaced(k: anytype) ![]const u8 {
         var sc = v41.Scope.init(k.rig.a, k.rig.stream());
         defer sc.deinit();
@@ -5077,8 +5073,6 @@ fn depthNK(s: Shape) usize {
     return s.n + s.k;
 }
 
-/// The launches a batched decode call makes over its states' rows (`Dsv41Model.dec_batch`): each row's
-/// bytes are those of the launch it replaces on that row alone.
 fn registerBatch(set: *kc.Set) !void {
     try kit.add(set, RopeTail, &rope_rows_l, .{ .qk = .none, .off = 3001, .rows = true }, .{
         .name = "dsv41 rope_rows q (a position a row)",
@@ -5343,7 +5337,6 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
         try Expect.same(r.c, r.bytes, &.{y});
     }
     {
-        // `Dsv41Model.dec_batch`'s launches through its own wrappers.
         var batch = try v41.DecBatch.build();
         defer batch.deinit();
         {

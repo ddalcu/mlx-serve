@@ -630,7 +630,6 @@ test "dsv41 dec batch: 1, 2, 5 and 16 states at their own positions decode the l
     try std.testing.expectEqual(device.naxAvailable(), m.dec_batch != null);
     const batch = m.dec_batch orelse try dsv41.DecBatch.build();
     defer m.dec_batch = batch;
-    // With the matrix units the states' attention takes the batch's launch, not a launch a state.
     try std.testing.expectEqual(device.naxAvailable(), batch.attn != null and m.dec.attn != null);
     // Each state's prompt length. Some end inside the 128-row window and some past it. One is too short for a
     // compressed row, some have fewer than 512 of them, and some have 512 picks at both ratios.

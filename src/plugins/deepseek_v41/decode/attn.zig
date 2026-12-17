@@ -46,7 +46,6 @@ pub const USERS_SOURCE = dsv41.patched(
 );
 pub const USERS_INS = [_][*:0]const u8{"q"} ++ perUser("ring") ++ perUser("comp") ++ perUser("topk") ++ [_][*:0]const u8{ "meta", "scal" };
 
-/// `name0` .. `name7`: one input a state.
 fn perUser(comptime name: []const u8) [USERS][*:0]const u8 {
     var out: [USERS][*:0]const u8 = undefined;
     for (&out, 0..) |*o, u| o.* = std.fmt.comptimePrint("{s}{d}", .{ name, u });
@@ -148,7 +147,6 @@ pub const User = struct {
     p0: usize,
     rows: usize,
 
-    /// The picks a row carries into the attention: 0 without compressed rows.
     pub fn picks(u: User) usize {
         return if (u.comp.ctx != null) @intCast(dimOf(u.topk, 1)) else 0;
     }
@@ -304,7 +302,6 @@ const DecAttnUsers = struct {
         return .{ .first = u * (L / n) + @min(u, L % n), .rows = L / n + @intFromBool(u < L % n), .p0 = p.g.p0 + 517 * u, .nc = p.g.nc - 17 * u };
     }
 
-    /// The state query row `r` belongs to.
     fn stateOf(p: Params, L: usize, r: usize) usize {
         var u: usize = 0;
         while (r >= state(p, L, u).first + state(p, L, u).rows) u += 1;
@@ -406,7 +403,6 @@ const DecAttnUsers = struct {
         @memset(mag, 0);
     }
 
-    /// `contract.AttnSplit`'s rule on each query row's partials.
     pub fn check(k: anytype, at: kit.spec.Gate) !?[]const u8 {
         const L = k.shape.rows;
         const hs = k.shape.n * k.p.s;
@@ -424,7 +420,6 @@ const DecAttnUsers = struct {
         return null;
     }
 
-    /// `dec_attn` on each state's rows alone, the states stacked.
     pub fn replaced(k: anytype) ![]const u8 {
         var sc = Scope.init(k.rig.a, k.rig.stream());
         defer sc.deinit();
@@ -931,7 +926,6 @@ test "dsv41 dec attn: the declared launch is the wrapper's, byte for byte" {
         const counters = mlx.mlx_array_data_uint32(p.counter) orelse return error.NoData;
         try testing.expect(std.mem.allEqual(u32, counters[0..decode.wo_a.counter_words], 0));
     }
-    // The batch of states' launch through `usersPartials`.
     const users_kern = try buildUsers();
     defer _ = mlx.mlx_fast_metal_kernel_free(users_kern);
     inline for (.{ .{ 8, 5, 16, 512 }, .{ 4, 16, 16, 0 } }) |c| {
