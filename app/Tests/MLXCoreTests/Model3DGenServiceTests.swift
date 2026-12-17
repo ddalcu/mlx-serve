@@ -289,4 +289,56 @@ final class Model3DGenServiceTests: XCTestCase {
         let req = Model3DGenRequest(model: .hunyuan3d21_8bit, photoPath: "/tmp/x.png")
         XCTAssertFalse(req.keepResident)
     }
+
+    func testRefineSendsThePhotoTheMeshAndTheLevelOnly() throws {
+        let glb = Data("glTF....".utf8)
+        let json = Model3DGenService.refineJson(modelName: "Direct3D-V3", imageB64: "QUJD", glb: glb, level: .r1024)
+        XCTAssertEqual(Set(json.keys), ["model", "image", "mesh", "resolution"])
+        XCTAssertEqual(json["resolution"] as? Int, 1024)
+        XCTAssertEqual(Data(base64Encoded: try XCTUnwrap(json["mesh"] as? String)), glb)
+        XCTAssertEqual(Model3DGenService.refinedPath(for: "/a/b/2026_car.glb"), "/a/b/2026_car-refined.glb")
+    }
+
+    func testRefineIsOfferedForMeshesOnlyAndItsLevelsFitTheMacsMemory() {
+        XCTAssertFalse(Model3DFamily.idol.refinable)
+        for f in [Model3DFamily.hunyuan3d, .trellis2, .pixal3d] { XCTAssertTrue(f.refinable, "\(f)") }
+        XCTAssertEqual(Model3DRefine.offered(totalRAMGB: 1024), Model3DRefine.allCases)
+        XCTAssertFalse(Model3DRefine.offered(totalRAMGB: Model3DRefine.r1536.approxRAMGB - 1).contains(.r1536))
+        XCTAssertTrue(Model3DRefine.offered(totalRAMGB: 0).contains(.off))
+        // Each level adds the stage above it.
+        XCTAssertEqual(Model3DRefine.off.addedSeconds, 0)
+        XCTAssertLessThan(Model3DRefine.r512.addedSeconds, Model3DRefine.r1024.addedSeconds)
+        XCTAssertLessThan(Model3DRefine.r1024.addedSeconds, Model3DRefine.r1536.addedSeconds)
+    }
+
+    func testTheRefineEtaScalesTheTableToTheTimeAlreadySpent() {
+        let level = Model3DRefine.r1024
+        let total = Double(level.addedSeconds)
+        // On the table's pace: what is left of the table.
+        let setup = Double(Model3DRefine.setupSeconds)
+        XCTAssertEqual(level.secondsLeft(stage: 512, step: 0, total: 15, elapsed: setup), Int((total - setup).rounded()))
+        // Twice as slow so far: twice what is left.
+        let half = setup + Double(Model3DRefine.stageSeconds(512))
+        XCTAssertEqual(level.secondsLeft(stage: 1024, step: 0, total: 15, elapsed: 2 * half), Int((2 * (total - half)).rounded()))
+        XCTAssertEqual(Model3DRefine.stageResolution("direct3d-1536"), 1536)
+        XCTAssertNil(Model3DRefine.stageResolution("trellis-shape"))
+        XCTAssertEqual(Model3DRefine.clock(75), "1:15")
+    }
+
+    func testRefinePersistsAndOldSettingsLeaveItOff() throws {
+        var s = Model3DGenSettings()
+        s.refine = .r1536
+        let decoded = try JSONDecoder().decode(Model3DGenSettings.self, from: try JSONEncoder().encode(s))
+        XCTAssertEqual(decoded.refine, .r1536)
+        XCTAssertEqual(try JSONDecoder().decode(Model3DGenSettings.self, from: Data("{}".utf8)).refine, .off)
+    }
+
+    func testTheRefinerBundleReadsReadyOnlyWithEveryStageAndTheEncoder() {
+        let comp = Direct3DRefiner.bundle.components[0]
+        for marker in ["model_index.json", "dinov3/config.json", "dinov3/model.safetensors",
+                       "shape_transformers_512/model.safetensors", "shape_transformers_1024/model.safetensors",
+                       "shape_transformers_1536/model.safetensors"] {
+            XCTAssertTrue(comp.readyMarkers.contains(marker), "missing readyMarker \(marker)")
+        }
+    }
 }

@@ -37,6 +37,7 @@ struct Model3DGenView: View {
     @State private var decimationTarget: Int = 300_000
     @State private var textureSize: Int = 2048
     @State private var finish: Model3DFinish = .model
+    @State private var refine: Model3DRefine = .off
     @State private var showAdvanced: Bool = false
 
     @State private var showRAMWarning: Bool = false
@@ -77,6 +78,7 @@ struct Model3DGenView: View {
                 VStack(alignment: .leading, spacing: 14) {
                     modelSection
                     photoSection
+                    if model.family.refinable { refineSection }
                     advancedSection
                     // Generate stands apart from the settings it acts on.
                     actionRow.padding(.top, 14)
@@ -196,6 +198,35 @@ struct Model3DGenView: View {
         .mediaDrop(.image, isTargeted: $isDropTargeted) { urls in
             if let url = urls.first { photoURL = url }
         }
+    }
+
+    /// Direct3D-V3 after the mesh model: the levels this Mac's memory runs, each with the time it adds.
+    private var refineSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            segmentedRow("Refine", selection: $refine,
+                         options: Model3DRefine.offered(totalRAMGB: RAMChecker.totalGB).map { ($0, L10n.text($0.title)) },
+                         note: refine == .off
+                         ? "Rebuild the surface from the photo with Direct3D-V3 for sharper detail."
+                         : L10n.format("Rebuilds the surface from the photo at %lld for sharper detail: %@ on an M5 Ultra.",
+                                       refine.rawValue, "+" + Model3DRefine.clock(refine.addedSeconds)))
+            if refine != .off && !downloads.bundleReady(Direct3DRefiner.bundle) {
+                BundleDownloadBar(bundle: Direct3DRefiner.bundle, showsStartButton: false)
+            }
+        }
+        // Fetched on the pick, as Turbo's adapter is, so it downloads while the photo is chosen.
+        .onChange(of: refine) { _, level in fetchRefinerIfNeeded(level) }
+        .onAppear { fetchRefinerIfNeeded(refine) }
+    }
+
+    private func fetchRefinerIfNeeded(_ level: Model3DRefine) {
+        let bundle = Direct3DRefiner.bundle
+        guard level != .off, !downloads.bundleReady(bundle), !downloads.isBundleDownloading(bundle) else { return }
+        downloads.startBundle(bundle) { appState.refreshModels() }
+    }
+
+    /// The refiner is on this Mac, or not asked for.
+    private var refinerReady: Bool {
+        refine == .off || !model.family.refinable || downloads.bundleReady(Direct3DRefiner.bundle)
     }
 
     private var advancedSection: some View {
@@ -337,7 +368,7 @@ struct Model3DGenView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.return, modifiers: [.command])
-                .disabled(photoURL == nil || (lanModel == nil && !downloads.bundleReady(model.bundle)))
+                .disabled(photoURL == nil || (lanModel == nil && !downloads.bundleReady(model.bundle)) || !refinerReady)
             }
         }
     }
@@ -401,6 +432,14 @@ struct Model3DGenView: View {
                 if model.family == .idol {
                     Button { exportPLY(path) } label: { Image(systemName: "square.and.arrow.up") }
                         .buttonStyle(.borderless).help("Save as .ply, the format splat viewers open")
+                } else if let photoURL, refine != .off, refinerReady, !path.hasSuffix("-refined.glb") {
+                    Button {
+                        service.refine(glbPath: path, photoPath: photoURL.path, level: refine,
+                                       keepResident: keepResident, server: server)
+                    } label: { Image(systemName: "wand.and.stars") }
+                    .buttonStyle(.borderless)
+                    .help(L10n.format("Refine this model from the photo at %lld (%@)", refine.rawValue,
+                                      "+" + Model3DRefine.clock(refine.addedSeconds)))
                 }
                 Button {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
@@ -487,6 +526,7 @@ struct Model3DGenView: View {
         decimationTarget = s.decimationTarget
         textureSize = s.textureSize
         finish = s.finish
+        refine = s.refine
         splatSteps = s.splatSteps
         splatGuidance = s.splatGuidance
         splatGaussians = s.splatGaussians
@@ -511,6 +551,7 @@ struct Model3DGenView: View {
         s.decimationTarget = decimationTarget
         s.textureSize = textureSize
         s.finish = finish
+        s.refine = refine
         s.splatSteps = splatSteps
         s.splatGuidance = splatGuidance
         s.splatGaussians = splatGaussians
@@ -542,7 +583,8 @@ struct Model3DGenView: View {
             splatSteps: splatSteps,
             splatGuidance: splatGuidance,
             splatGaussians: splatGaussians,
-            splatPhoto: splatPhoto
+            splatPhoto: splatPhoto,
+            refine: model.family.refinable ? refine : .off
         )
         persist()
         let total = RAMChecker.totalGB

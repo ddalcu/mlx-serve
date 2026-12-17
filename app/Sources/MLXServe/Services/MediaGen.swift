@@ -1718,6 +1718,78 @@ enum Model3DFamily: Hashable {
 
     /// TRELLIS.2 and Pixal3D share one cascade and its request fields: resolution, faces, texture size, finish.
     var hasCascadeControls: Bool { self == .trellis2 || self == .pixal3d }
+
+    /// Direct3D-V3 refines a mesh; Idol makes a splat, which it cannot read.
+    var refinable: Bool { self != .idol }
+}
+
+/// Direct3D-V3's refinement of a generated mesh: off, or the last stage of its 512 -> 1024 -> 1536 cascade.
+enum Model3DRefine: Int, CaseIterable, Codable {
+    case off = 0, r512 = 512, r1024 = 1024, r1536 = 1536
+
+    var title: String { self == .off ? "Off" : "\(rawValue)" }
+
+    /// Seconds each part takes on an M5 Ultra, one figure at the default 15 steps: loading the refiner and reading
+    /// the photo, each stage, then the finish (decimation, UV unwrap and texture).
+    static let setupSeconds = 2
+    static let finishSeconds = 25
+    static func stageSeconds(_ res: Int) -> Int {
+        switch res {
+        case 512: 12
+        case 1024: 85
+        default: 337
+        }
+    }
+
+    private var stages: [Int] { [512, 1024, 1536].filter { $0 <= rawValue } }
+
+    /// What the refinement adds, M5 Ultra seconds.
+    var addedSeconds: Int {
+        self == .off ? 0 : Self.setupSeconds + stages.map(Self.stageSeconds).reduce(0, +) + Self.finishSeconds
+    }
+
+    /// Peak unified memory, GB: one stage's transformer and its activations (stages run one at a time).
+    var approxRAMGB: Int {
+        switch self {
+        case .off: 0
+        case .r512: 11
+        case .r1024: 20
+        case .r1536: 34
+        }
+    }
+
+    /// The levels this Mac can run.
+    static func offered(totalRAMGB: Int) -> [Model3DRefine] {
+        allCases.filter { $0.approxRAMGB <= totalRAMGB }
+    }
+
+    /// Seconds left at `step` of `total` in stage `res`, `elapsed` seconds in: the table's share still to run,
+    /// scaled by how this Mac kept up with the share already run.
+    func secondsLeft(stage res: Int, step: Int, total: Int, elapsed: Double) -> Int {
+        let all = Double(addedSeconds)
+        var done = Double(Self.setupSeconds)
+        for r in stages where r < res { done += Double(Self.stageSeconds(r)) }
+        done += Double(Self.stageSeconds(res)) * Double(step) / Double(max(total, 1))
+        return Int(((all - done) * elapsed / done).rounded())
+    }
+
+    /// The resolution in a progress event's `direct3d-<res>` stage.
+    static func stageResolution(_ stage: String?) -> Int? {
+        guard let stage, stage.hasPrefix("direct3d-") else { return nil }
+        return Int(stage.dropFirst("direct3d-".count))
+    }
+
+    /// M:SS.
+    static func clock(_ seconds: Int) -> String {
+        let s = max(seconds, 0)
+        return String(format: "%d:%02d", s / 60, s % 60)
+    }
+}
+
+/// Direct3D-V3-1.1, 8-bit: it refines another model's mesh from the same photo, so it is no pick of its own.
+enum Direct3DRefiner {
+    static let repo = "ddalcu/Direct3D-V3-1.1-MLX-Serve-8bit"
+    static let bundle = MediaBundle.direct3d(repo: repo, displayName: "Direct3D-V3 (8-bit)", sizeGB: 6.1)
 }
 
 /// What kind of picture Idol is given: the crop it leaves around the subject (the server's `mode`).
@@ -3059,6 +3131,8 @@ struct Model3DGenRequest {
     var splatGuidance: Double = 3.0
     var splatGaussians: Int = 262_144
     var splatPhoto: Model3DPhotoKind = .render
+    /// Refine the generated mesh with Direct3D-V3 from the same photo (`.off` keeps it as generated).
+    var refine: Model3DRefine = .off
 }
 
 // MARK: - RAM checks

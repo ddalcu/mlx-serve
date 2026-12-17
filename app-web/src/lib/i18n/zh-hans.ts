@@ -578,8 +578,8 @@ const ZH: Record<string, string> = {
   "How can I help you today?": "今天我能帮你做什么？",
   "How many of the steps follow the source. 1 keeps it all the way; lower lets the caption take over for the last steps.":
     "有多少步跟随源音频。1 表示全程跟随；数值更低时，最后几步由描述文本主导。",
-  "Hunyuan3D-2.1 · one photo → GLB mesh · optional PBR texturing":
-    "Hunyuan3D-2.1 · 一张照片 → GLB 网格 · 可选 PBR 贴图",
+  "One photo → GLB mesh · a photo + mesh → refined mesh (Direct3D-V3)":
+    "一张照片 → GLB 网格 · 照片 + 网格 → 精修网格（Direct3D-V3）",
   Idle: "空闲",
   Illustration: "插画",
   Image: "图像",

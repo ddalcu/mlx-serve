@@ -3130,3 +3130,11 @@
 "Couldn't unload %@." = "无法卸载 %@。";
 "Couldn't unload %@: %@" = "无法卸载 %@：%@";
 "Skipped unloading %@ because they are currently serving requests. Wait for them to finish and retry." = "已跳过卸载 %@，因为它们当前正在处理请求。请等待其完成后重试。";
+"Refine" = "精修";
+"Rebuild the surface from the photo with Direct3D-V3 for sharper detail." = "用 Direct3D-V3 根据照片重建表面，细节更清晰。";
+"Rebuilds the surface from the photo at %lld for sharper detail: %@ on an M5 Ultra." = "根据照片以 %lld 重建表面，细节更清晰：在 M5 Ultra 上 %@。";
+"Refine this model from the photo at %lld (%@)" = "根据照片以 %lld 精修此模型（%@）";
+"Loading refiner…" = "正在加载精修模型…";
+"Refining at %lld… about %@ left" = "正在以 %lld 精修… 约剩 %@";
+"Refinement failed." = "精修失败。";
+"The refiner returned no 3D model data." = "精修模型未返回 3D 模型数据。";

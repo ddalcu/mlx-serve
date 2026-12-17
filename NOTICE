@@ -652,6 +652,17 @@ through the camera into the DINOv3 features), the multi-view averaging and the
 per-block feature projection of the Pixal3D flows. The 8-bit pack we publish on
 Hugging Face repackages the released weights.
 
+--------------------------------------------------------------------------------
+Direct3D-V3 (DreamTechAI)
+https://github.com/DreamTechAI/Direct3D-V3
+https://huggingface.co/wushuang98/Direct3D-V3
+Copyright (c) 2026 Direct3D-V3 contributors.
+Licensed under the MIT License.
+
+`src/plugins/direct3d/` ports the Direct3D-V3 mesh refiner: the sparse windowed DiT and its
+per-voxel decoder, the x0 sampler, the patch voxelizer, the sparse marching cubes and the
+boundary-loop hole filler. Written in Zig against mlx-c, not shipped as their source.
+
 ================================================================================
 Other licenses
 ================================================================================

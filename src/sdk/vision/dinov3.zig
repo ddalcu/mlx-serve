@@ -273,6 +273,30 @@ pub const Encoder = struct {
     /// `image` `[1, H, W, 3]` f32, ImageNet-normalized, H and W multiples of the patch size.
     /// Returns `[1, 1 + registers + (H/patch)*(W/patch), hidden]` f32.
     pub fn forward(self: *const Encoder, sc: *Scope, image: A) !A {
+        var h = try self.blocks(sc, image, &.{}, &.{});
+        if (self.affine_final) {
+            const w = try scope_mod.getW(&self.w, "norm.weight", .{});
+            const b = try scope_mod.getW(&self.w, "norm.bias", .{});
+            h = try sc.layerNorm(h, try asLike(sc, w, h), try asLike(sc, b, h), self.cfg.eps);
+        }
+        return sc.layerNorm(try asDtype(sc, h, .float32), NONE, NONE, FINAL_LN_EPS);
+    }
+
+    /// The checkpoint's own final norm over the token states after each of the 1-based block `depths`, concatenated
+    /// on the channel axis: `[1, L, hidden * depths.len]` in the blocks' dtype (Direct3D-V3's conditioning).
+    pub fn forwardTaps(self: *const Encoder, sc: *Scope, image: A, depths: []const usize) !A {
+        const states = try sc.a.alloc(A, depths.len);
+        defer sc.a.free(states);
+        _ = try self.blocks(sc, image, depths, states);
+        const w = try scope_mod.getW(&self.w, "norm.weight", .{});
+        const b = try scope_mod.getW(&self.w, "norm.bias", .{});
+        for (states) |*x| x.* = try sc.layerNorm(x.*, try asLike(sc, w, x.*), try asLike(sc, b, x.*), self.cfg.eps);
+        return sc.concat(states, 2);
+    }
+
+    /// The patch embedding and every block over `image`; the states after the 1-based `depths` land in `states`
+    /// (kept in `sc`). Returns the last block's output.
+    fn blocks(self: *const Encoder, sc: *Scope, image: A, depths: []const usize, states: []A) !A {
         const sh = mlx.getShape(image);
         const hp: usize = @intCast(@divExact(sh[1], @as(c_int, @intCast(self.cfg.patch))));
         const wp: usize = @intCast(@divExact(sh[2], @as(c_int, @intCast(self.cfg.patch))));
@@ -290,23 +314,20 @@ pub const Encoder = struct {
         errdefer if (cur) |x| {
             _ = mlx.mlx_array_free(x);
         };
-        for (self.layers) |*ly| {
+        for (self.layers, 1..) |*ly, depth| {
             var bs = Scope.init(sc.a, sc.s);
             defer bs.deinit();
             const y = try self.block(&bs, ly, cur.?, cos, sin);
             try scope_mod.queue(y, cur.?);
             _ = mlx.mlx_array_free(cur.?);
             cur = bs.out(y);
+            for (depths, states) |want, *st| if (want == depth) {
+                st.* = try sc.keep(bs.out(y));
+            };
         }
         const last = cur.?;
         cur = null;
-        var h = try sc.keep(last);
-        if (self.affine_final) {
-            const w = try scope_mod.getW(&self.w, "norm.weight", .{});
-            const b = try scope_mod.getW(&self.w, "norm.bias", .{});
-            h = try sc.layerNorm(h, try asLike(sc, w, h), try asLike(sc, b, h), self.cfg.eps);
-        }
-        return sc.layerNorm(try asDtype(sc, h, .float32), NONE, NONE, FINAL_LN_EPS);
+        return sc.keep(last);
     }
 
     /// One pre-norm block on `h` `[1, L, hidden]`.

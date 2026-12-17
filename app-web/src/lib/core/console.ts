@@ -208,7 +208,7 @@ const apiReference = [
     method: "POST",
     path: "/v1/3d/generations",
     description: N(
-      "Hunyuan3D-2.1 \u00b7 one photo \u2192 GLB mesh \u00b7 optional PBR texturing",
+      "One photo \u2192 GLB mesh \u00b7 a photo + mesh \u2192 refined mesh (Direct3D-V3)",
     ),
   },
   {
