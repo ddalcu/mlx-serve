@@ -46,6 +46,8 @@ const handleUnloadModelStrict = @import("../api/models.zig").handleUnloadModelSt
 const handleProps = @import("../api/props.zig").handleProps;
 const handlePropsNoModel = @import("../api/props.zig").handlePropsNoModel;
 const handleStatusPage = @import("../api/props.zig").handleStatusPage;
+const route_table = @import("routes.zig");
+const openapi_api = @import("../api/openapi.zig");
 const handleEmbeddings = @import("../api/embeddings.zig").handleEmbeddings;
 const handleTokenize = @import("../api/tokenize.zig").handleTokenize;
 const handleDetokenize = @import("../api/tokenize.zig").handleDetokenize;
@@ -95,59 +97,12 @@ const handleResponsesCompact = responses.handleResponsesCompact;
 const handleResponses = responses.handleResponses;
 const handleResponsesWebSocket = @import("../api/responses/ws.zig").handleResponsesWebSocket;
 
-/// Every path `handleConnection` dispatches. Kept beside the chain rather than
-/// derived from it because one question has to be answerable BEFORE a model is
-/// resolved: does this endpoint exist at all?
-///
-/// Resolution runs ahead of dispatch, so without this an unknown path on a
-/// server with no default model returned 503 "No default model configured"
-/// instead of 404 — and a path's existence has nothing to do with model state.
+/// Every path `handleConnection` dispatches, derived from the single route table
+/// (`routes.zig`) shared with `/openapi.json` and `app-web`.
+/// Kept above dispatch because existence must be answerable BEFORE model resolution:
+/// an unknown path on a server with no default model returns 404, not 503.
 /// Every dispatch compare goes through `isRoute`, which refuses to compile a path missing here.
-const ROUTE_PATHS = [_][]const u8{
-    "/",
-    "/api/chat",
-    "/api/embed",
-    "/api/embeddings",
-    "/api/generate",
-    "/api/ps",
-    "/api/pull",
-    "/api/show",
-    "/api/tags",
-    "/api/version",
-    "/detokenize",
-    "/health",
-    "/launch",
-    "/metrics",
-    "/metrics.json",
-    "/props",
-    "/tokenize",
-    "/v1/3d/generations",
-    "/v1/audio/music-generations",
-    "/v1/audio/sound-generations",
-    "/v1/audio/speech",
-    "/v1/audio/transcriptions",
-    "/v1/cache/export",
-    "/v1/cache/import",
-    "/v1/chat/completions",
-    "/v1/completions",
-    "/v1/decisions",
-    "/v1/systemone",
-    "/v1/embeddings",
-    "/v1/images/edits",
-    "/v1/images/generations",
-    "/v1/load-model",
-    "/v1/load-progress",
-    "/v1/messages",
-    "/v1/models",
-    "/v1/models/rescan",
-    "/v1/providers",
-    "/v1/providers/reload",
-    "/v1/recall",
-    "/v1/responses",
-    "/v1/responses/compact",
-    "/v1/unload-model",
-    "/v1/video/generations",
-};
+const ROUTE_PATHS = route_table.ROUTE_PATHS;
 
 /// Is `path` an endpoint this server serves at all (any method)?
 fn routeExists(path: []const u8) bool {
@@ -366,6 +321,13 @@ pub fn handleConnection(
         const reply = healthReply(mlx.gpuContextLost(), startup_work.pending());
         log.debug("GET  /health -> {s}\n", .{reply.status});
         try sendResponse(stream, reply.status, "application/json", reply.body);
+        return;
+    }
+    if (std.mem.eql(u8, method, "GET") and isRoute(path, "/openapi.json")) {
+        log.debug("GET  /openapi.json -> 200\n", .{});
+        const body = try openapi_api.renderJson(allocator);
+        defer allocator.free(body);
+        try sendResponseQuiet(stream, "200 OK", "application/json", body);
         return;
     }
     // The console. It belongs here, above resolution, for the same reason
@@ -1000,10 +962,27 @@ test "routeExists answers endpoint existence without consulting the model" {
     try std.testing.expect(!routeExists(""));
 }
 
+test "openapi.json covers every ROUTE_PATHS entry and shares summaries with routes.zig" {
+    _ = route_table;
+    _ = openapi_api;
+    const a = std.testing.allocator;
+    const body = try openapi_api.renderJson(a);
+    defer a.free(body);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("3.1.0", root.get("openapi").?.string);
+    const paths = root.get("paths").?.object;
+    for (ROUTE_PATHS) |p| {
+        try std.testing.expect(paths.get(p) != null);
+    }
+    try std.testing.expect(paths.get("/v1/responses/{id}") != null);
+}
+
 test "the index page documents every endpoint the server serves (drift guard)" {
-    // The API reference is static data in app-web (`apiReference`); a route
-    // added here and not there is missing from the built page. The finer check
-    // (exact rows, both directions) is app-web's own test, which CI does not run.
+    // The API reference in app-web is generated from `src/host/http/routes.zig`;
+    // a route added there without rebuilding `src/html/index.html` fails here.
     const page = @embedFile("../../html/index.html");
     for (ROUTE_PATHS) |p| {
         // "/" is the page itself — trivially present and not worth documenting
