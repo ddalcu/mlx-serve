@@ -1317,6 +1317,8 @@ fn batchable(self: *const Scheduler, slot: *const Slot) bool {
 pub fn batchVerdict(self: *const Scheduler, slot: *const Slot) BatchVerdict {
     _ = self;
     if (slot.legacy_gen != null and slot.legacy_gen.?.speech != null) return .speech;
+    // Before `.spec_active`: every group round (batched, MTP, DSpark) forwards the trunk with plain rows only.
+    if (slot.ctx.glp) return .glp;
     if (!slotTicksRegular(slot)) return .spec_active;
     // A slot whose module-head release is armed but not landed still holds the head.
     if (slotReleasePending(slot)) return .head_release_pending;
@@ -1325,7 +1327,6 @@ pub fn batchVerdict(self: *const Scheduler, slot: *const Slot) BatchVerdict {
     if (slot.sampling.penalized()) return .penalty;
     // A runtime adapter is one per forward (`Forward.adapter_id`): it never joins a group.
     if (slot.ctx.adapter_id != 0) return .adapter;
-    if (slot.ctx.glp) return .glp;
     const cfg = slot.model.config orelse return .arch;
     // A DeepSeek-V4.1 model under MLX_SERVE_DSV41_EXACT=solo decodes every request alone: a batched row's bits depend
     // on its company, and the mode promises each request its solo plain decode's tokens.
@@ -1543,4 +1544,24 @@ test "cancelAllInFlight: a request being prefilled at a chunk boundary is cancel
     sch.boundary_slot = &slot;
     cancelAllInFlight(&sch);
     try testing.expect(slot.cancelled.load(.acquire));
+}
+
+test "batchVerdict: a +glp slot decodes serial even with speculation armed, so no group round carries it" {
+    var lm: LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    lm.prefix_cache = null;
+    var cfg: ModelConfig = .{};
+    cfg.num_hidden_layers = 0;
+    var params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1 };
+    const plain = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer plain.deinit();
+    params.glp = true;
+    const steered = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer steered.deinit();
+    plain.enable_mtp = true;
+    steered.enable_mtp = true;
+    var sch: Scheduler = undefined;
+    try testing.expectEqual(BatchVerdict.spec_active, batchVerdict(&sch, plain));
+    try testing.expectEqual(BatchVerdict.glp, batchVerdict(&sch, steered));
 }
