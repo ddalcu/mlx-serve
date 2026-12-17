@@ -956,7 +956,7 @@ test "kv_disk_writer: fence skips unrelated in-flight files and unlinkAsync drop
         _ = try tmp.dir.statFile(std.testing.io, "keep.bin", .{});
     }
 
-    // 3. When the exact path is currently in flight, unlinkAsync queues a background unlink and removes it on drain.
+    // 4. When the exact path is currently in flight, unlinkAsync queues a background unlink and removes it on drain.
     {
         try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "inflight.bin", .data = "old" });
         const path = try std.fmt.allocPrint(testing.allocator, "{s}/inflight.bin", .{root});
