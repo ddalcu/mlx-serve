@@ -265,15 +265,16 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     // A tensor rank's map holds its slice of every expert, on rank 0 and on a worker alike.
     if (taken != null and ctx.tp_size > 1) try m.cfg.applyShard(.{ .rank = ctx.tp_rank, .size = ctx.tp_size });
     model.resolveWeightPrefix(&m.cfg, &m.weights);
+    const requested = prompt_int8.requested(config.of(ctx.parsed), ctx.settings_json.slice());
     m.trunk = try trunk_load.load(io, gpa, &m.cfg, &m.weights, .{
         .head_mxfp8 = lmHeadMxfp8On(headMxfp8Setting(ctx.settings_json.slice()), null, mlx.cudaIntegrated(), true, m.cfg.quant_bits),
         .ctx = ctx,
         .trunk_quant = config.of(ctx.parsed).trunk_quant,
         .expert_quant = config.of(ctx.parsed).expert_quant,
         .kv_bits = kvBitsSetting(ctx.settings_json.slice()),
+        .w8a8_extra_bytes = prompt_int8.resident(requested),
     });
     errdefer m.trunk.deinit();
-    const requested = prompt_int8.requested(config.of(ctx.parsed), ctx.settings_json.slice());
     if (requested != .off) {
         m.trunk.w8a8 = prompt_int8.Bank.init(&m.trunk, requested) catch |e| blk: {
             log.warn("[qwen4-w8a8] keeping packed weights: {s}\n", .{@errorName(e)});
