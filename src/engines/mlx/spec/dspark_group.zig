@@ -388,6 +388,7 @@ test "dspark_group: groupAcceptAndCap caps both stochastic and greedy slots befo
 
     var xfm: @import("../transformer.zig").Transformer = undefined;
     xfm.s = s;
+    xfm.plugin = null;
     var g0: Generator = undefined;
     g0.penalty_counts = .{};
     g0.xfm = &xfm;
