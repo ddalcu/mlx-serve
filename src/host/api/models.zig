@@ -225,11 +225,12 @@ pub fn renderModelEntry(
         const prefill = if (mf.qwen4_w8a8) |mode| switch (mode) {
             inline else => |m| ",\"qwen4_w8a8\":\"" ++ @tagName(m) ++ "\"",
         } else "";
-        const moe_topk_part = if (mf.moe_topk) |mt|
+        const moe_topk_alloc: ?[]u8 = if (mf.moe_topk) |mt|
             try std.fmt.allocPrint(allocator, "{s},\"moe_topk\":{d},\"moe_token_alpha\":{}", .{ prefill, mt.k, mt.token_alpha })
         else
-            try allocator.dupe(u8, prefill);
-        defer allocator.free(moe_topk_part);
+            null;
+        defer if (moe_topk_alloc) |part| allocator.free(part);
+        const moe_topk_part: []const u8 = moe_topk_alloc orelse prefill;
         const has_vision = mf.images;
         const has_audio = mf.audio;
         var caps = try readyCapsJson(allocator, .{

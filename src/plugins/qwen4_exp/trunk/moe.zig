@@ -1338,7 +1338,7 @@ pub const MoeTopKPolicy = router_kernel.MoeTopKPolicy;
 /// Resolve the active MoE top-k width and optional Watch Your Norms Eq. 4 calibration denominator.
 /// Preserves `config.num_experts_per_tok` as `k_train`; canonicalizes unset or `r == k_train` to the stock path.
 pub fn effectiveMoeTopK(self: *const Trunk) MoeTopKPolicy {
-    return router_kernel.resolveMoeTopK(self.config.num_experts > 0, self.config.num_experts_per_tok, self.config.num_experts, self.moe_topk_override);
+    return router_kernel.resolveMoeTopK(self.config.caps().moe_topk_override, self.config.num_experts_per_tok, self.config.num_experts, self.moe_topk_override);
 }
 
 /// Apply the compiled MoE routing closure if available, else fall back.
@@ -1450,4 +1450,26 @@ test "qwen4MoeRowsArm: accepts merged multi-slot verify shapes up to 8 rows" {
     try t.expect(!qwen4MoeRowsArm(2, 3, 8, true));
     gather_qmv_rows.moe_rows_fused_override = false;
     try t.expect(!qwen4MoeRowsArm(2, 3, 8, false));
+}
+
+test "effectiveMoeTopK: gates on caps().moe_topk_override rather than num_experts alone" {
+    const t = std.testing;
+    const prev_ignored_logged = router_kernel.moeTopKCli().ignored_arch_logged.load(.acquire);
+    defer router_kernel.moeTopKCli().ignored_arch_logged.store(prev_ignored_logged, .release);
+    var xfm: Trunk = undefined;
+    xfm.config = .{ .num_experts = 16, .num_experts_per_tok = 4 };
+    xfm.moe_topk_override = .{ .topk = 2 };
+
+    xfm.config.legacy.caps.moe_topk_override = false;
+    const stock = xfm.effectiveMoeTopK();
+    try t.expect(!stock.overridden);
+    try t.expectEqual(@as(c_int, 4), stock.k);
+    try t.expectEqual(@as(c_int, 4), stock.k_norm);
+
+    xfm.config.legacy.caps.moe_topk_override = true;
+    const ov = xfm.effectiveMoeTopK();
+    try t.expect(ov.overridden);
+    try t.expectEqual(@as(c_int, 2), ov.k);
+    try t.expectEqual(@as(c_int, 4), ov.k_norm);
+    try t.expect(ov.token_alpha);
 }

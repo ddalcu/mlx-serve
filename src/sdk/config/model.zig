@@ -3130,6 +3130,7 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
         // Qwen4 and Qwen4-MoE are qwen4_exp's trunk (dense Qwen4: no PLE, a dense MLP).
         config.model_type = "qwen4_exp";
         config.legacy.caps.long_ctx = true;
+        config.legacy.caps.moe_topk_override = config.num_experts > 0;
         config.weight_prefix = "language_model.model";
         config.norm_has_offset = false;
         if (root.get("qwen4_norm_convention")) |v| {

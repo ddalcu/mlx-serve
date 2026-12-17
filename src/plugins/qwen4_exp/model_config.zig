@@ -27,6 +27,7 @@ pub fn toModelConfig(a: std.mem.Allocator, c: *const Config, dir: ?[]const u8) !
     }
     m.model_type = "qwen4_exp";
     m.legacy.caps.long_ctx = true;
+    m.legacy.caps.moe_topk_override = m.num_experts > 0;
     m.weight_prefix = "language_model.model";
     m.norm_has_offset = false;
     m.has_final_norm = false; // the hyper-connection mixer replaces model.norm
