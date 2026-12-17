@@ -41,6 +41,8 @@ const logKvAttnFusedEngaged = @import("../../../sdk/blocks/attention/kv_quant_at
 const qkvAttnDecodeKernel = @import("../../../sdk/blocks/attention/kv_quant_attn.zig").qkvAttnDecodeKernel;
 const qkvAttnVerifyKernel = @import("../../../sdk/blocks/attention/kv_quant_attn.zig").qkvAttnVerifyKernel;
 const DenseKVView = @import("../../../sdk/blocks/attention/kv_view.zig").DenseKVView;
+const qsa_ssd_offload = @import("../../../sdk/kv/qsa_ssd_offload.zig");
+const HeadPlace = @import("../mtp.zig").HeadPlace;
 const sdpaForceFused = @import("../../../sdk/blocks/attention/sdpa.zig").sdpaForceFused;
 const splitCausalSdpa = @import("../../../sdk/blocks/attention/sdpa.zig").splitCausalSdpa;
 
@@ -387,12 +389,44 @@ pub fn gatedFullAttnProjected(
             Qwen4AttnProf.sync(if (kv_view.has_split_prefix) kv_view.tail_v else full_v);
             Qwen4AttnProf.lap(q_rope, .proj);
         }
-        const served = try qsaSlotAttnWithPlace(self.s, q_rope, &kv_view, ctx.qsa_blocks, &ctx.qsa_mask, &ctx.qsa_arms, seq_len, ratio, attn_scale, ctx.head_place);
+        var compact_opt: ?qsa_ssd_offload.CompactView = null;
+        defer if (compact_opt) |*cv| cv.deinit();
+        var shifted_hp: HeadPlace = undefined;
+        var shifted_live_end: mlx.mlx_array = .{ .ctx = null };
+        defer if (shifted_live_end.ctx != null) {
+            _ = mlx.mlx_array_free(shifted_live_end);
+        };
+        const use_view: *const DenseKVView = if (cache.hasSsdLayerSpill(layer)) blk: {
+            if (ctx.qsa_blocks.ctx == null) return error.SsdOffloadMissingBlocks;
+            compact_opt = try cache.ssd_offload.?.gatherCompact(&cache.entries[layer], layer, ctx.qsa_blocks, @intCast(ratio), self.s);
+            break :blk &compact_opt.?.view;
+        } else &kv_view;
+        const use_blocks = if (compact_opt) |cv| cv.blocks else ctx.qsa_blocks;
+        const use_hp: ?*const HeadPlace = if (ctx.head_place) |hp| blk: {
+            if (compact_opt) |cv| if (cv.shift != 0) {
+                shifted_hp = hp.*;
+                shifted_hp.dead_end = hp.dead_end - cv.shift;
+                const sh_arr = mlx.mlx_array_new_int(cv.shift);
+                defer _ = mlx.mlx_array_free(sh_arr);
+                shifted_live_end = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_subtract(&shifted_live_end, hp.live_end, sh_arr, self.s));
+                shifted_hp.live_end = shifted_live_end;
+                break :blk &shifted_hp;
+            };
+            break :blk hp;
+        } else null;
+        const served = try qsaSlotAttnWithPlace(self.s, q_rope, use_view, use_blocks, &ctx.qsa_mask, &ctx.qsa_arms, seq_len, ratio, attn_scale, use_hp);
         if (Qwen4AttnProf.active) Qwen4AttnProf.lap(served.out, .qsa);
         if (self.cost_trace_active) self.cost_attention |= served.cost_bit;
         _ = mlx.mlx_array_free(attn_out);
         attn_out = served.out;
         kv_fused_done = true;
+        if (!scratch_kv and cache.ssd_offload_enabled) {
+            const spilled = try qsa_ssd_offload.maybeSpillLayer(cache, layer, @intCast(ratio), self.s, attn_out);
+            if (!spilled and compact_opt != null and compact_opt.?.ssd_k.ctx != null and seq_len >= 16) {
+                try mlx.check(mlx.mlx_array_eval(attn_out));
+            }
+        }
     } else if (ctx.kv_attn_fused and kvAttnFusedEligible(&kv_view, seq_len)) {
         if (try qkvAttnDecodeKernel(self.s, q_rope, &kv_view, attn_scale, sel_mode_moe, none_mask)) |fused| {
             logKvAttnFusedEngaged(&kv_view, q_rope, seq_len);

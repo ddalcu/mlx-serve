@@ -8,6 +8,7 @@ const decode_attn_quant = @import("../../sdk/blocks/attention/decode_attn_quant.
 const ane_mod = @import("../../sdk/ane/offload.zig");
 const qwen4_mod = @import("../../plugins/qwen4_exp/qwen4_exp.zig");
 const ple_gpu_mod = @import("../../plugins/qwen4_exp/ple_gpu.zig");
+const qsa_ssd_offload = @import("../../sdk/kv/qsa_ssd_offload.zig");
 const generate_mod = @import("generate.zig");
 const scheduler_mod = @import("scheduler.zig");
 const prefill_interleave = @import("prefill_interleave.zig");
@@ -103,6 +104,8 @@ pub fn apply(f: *const host.Flags) void {
     generate_mod.prefillCli().machine_cap = @import("admission/prefill_chunk.zig").autoPrefillChunkCap(@import("../../mlx/ffi.zig").cudaAvailable());
     scheduler_mod.prefill_decode_share = f.prefill_decode_share;
     @import("transformer.zig").cli().mtp_head_kv_quant = f.mtp_head_kv_quant;
+    qsa_ssd_offload.cli().enabled = f.kv_offload_ssd;
+    qsa_ssd_offload.cli().setDir(f.kv_offload_dir);
     generate_mod.mtp_acceptance_default = f.mtp_acceptance;
     // Recall: the launch flags become the store's Shared state, once, here.
     @import("spec/recall.zig").applyFlags(f);

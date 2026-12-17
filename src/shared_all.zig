@@ -43,6 +43,7 @@ pub const cells = .{
     @import("sdk/blocks/attention/nax_attention.zig").naxCli_shared,
     @import("sdk/blocks/attention/decode_attn_quant.zig").cli_shared,
     @import("sdk/blocks/attention/sparse_block/score.zig").qsa_score_probe_shared,
+    @import("sdk/kv/qsa_ssd_offload.zig").cli_shared,
     @import("sdk/blocks/dit/w8a8.zig").w8a8State_shared,
     @import("sdk/blocks/moe/gather_qmv_rows.zig").moeStats_shared,
     @import("sdk/quant/gguf/claim.zig").claimState_shared,

@@ -81,6 +81,7 @@ test {
     _ = @import("engines/mlx/admission/hot_cache_plan.zig");
     _ = @import("engines/mlx/admission/prefill_chunk.zig");
     _ = @import("sdk/kv/media_span.zig");
+    _ = @import("sdk/kv/qsa_ssd_offload.zig");
     _ = @import("sdk/quant/mxfp8.zig");
     _ = @import("host/api/generation_settings.zig");
     _ = @import("sdk/config/model.zig");

@@ -52,6 +52,7 @@ pub const cells = [_]struct { []const u8, []const u8 }{
     .{ "qsa_nax_probe", "plugins/qwen4_exp/qsa/gather.zig" },
     .{ "qsa_nax_range_failed", "plugins/qwen4_exp/qsa/gather.zig" },
     .{ "qsa_score_probe", "sdk/blocks/attention/sparse_block/score.zig" },
+    .{ "qsa_ssd_offload_cli", "sdk/kv/qsa_ssd_offload.zig" },
     .{ "qwen4_engine_batch", "plugins/qwen4_exp/plugin.zig" },
     .{ "qwen4_engine_ctx", "plugins/qwen4_exp/plugin.zig" },
     .{ "qwen4_warm", "plugins/qwen4_exp/qwen4_exp.zig" },

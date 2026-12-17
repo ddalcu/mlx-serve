@@ -379,6 +379,13 @@ fn printUsage(io: std.Io) void {
         \\                        off (default), 4, 8     — affine group quant.
         \\                          Per-request override via the `kv_quant`
         \\                          body field.
+        \\  --kv-offload-ssd    Qwen4 QSA: spill historical KV blocks to a temp
+        \\                        SSD file (F_NOCACHE) and keep only the recent
+        \\                        tail window in RAM; reads selected blocks
+        \\                        synchronously on demand.
+        \\  --kv-offload-dir <path>
+        \\                      Directory for `--kv-offload-ssd` temp spill files
+        \\                        (default: system temp dir).
         \\  --ablation-profiles <dir> --ablation-key-file <path>
         \\                      Per-request directional ablation (docs/api.md);
         \\                        the key file is 0600, at least 32 bytes.
@@ -1111,6 +1118,11 @@ pub fn main(init: std.process.Init) !void {
             mtp_forced = true;
         } else if (std.mem.eql(u8, args[i], "--mtp-head-kv-quant")) {
             mtp_head_kv_quant = true;
+        } else if (std.mem.eql(u8, args[i], "--kv-offload-ssd")) {
+            engine_flags.kv_offload_ssd = true;
+        } else if (std.mem.eql(u8, args[i], "--kv-offload-dir") and i + 1 < args.len) {
+            i += 1;
+            engine_flags.kv_offload_dir = args[i];
         } else if (std.mem.eql(u8, args[i], "--ple-gpu")) {
             engine_flags.ple_gpu = .on;
         } else if (std.mem.eql(u8, args[i], "--no-ple-gpu")) {

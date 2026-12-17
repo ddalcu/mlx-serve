@@ -727,7 +727,8 @@ fn qsaMaskBatchedFast(
                             _ = mlx.mlx_array_free(pick_i);
                         };
                         try mlx.check(mlx.mlx_slice(&pick_i, picks, &[_]c_int{ 0, b_c, 0 }, 3, &[_]c_int{ 1, b_c + 1, block_topk }, 3, &strides3, 3, self.s));
-                        if (qsaWantsBlocks(1, kv_lens[slot_i], 1, sc.cache.config.scheme == .affine) or
+                        if (sc.cache.hasSsdLayerSpill(layer) or
+                            qsaWantsBlocks(1, kv_lens[slot_i], 1, sc.cache.config.scheme == .affine) or
                             qsaDecodeRowUsesBlocks(false, self.qwen4 != null, 1, 1, sc.head_place != null, sc.cache.config.isQuant()))
                         {
                             if (sc.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(sc.qsa_blocks);
@@ -758,7 +759,8 @@ fn qsaMaskBatchedFast(
         const fused = qsaScoreFusedEligibleFrom(q_i, e.qsa_pooled) and
             qsaPooledRowContiguous(e.qsa_pooled) and mlx.streamIsGpu(self.s);
         const k32 = try self.qsaScoreOperand(e, 1, nbs[s_idx], idx_hd, fused);
-        if (qsaWantsBlocks(1, kv_lens[s_idx], 1, sc.cache.config.scheme == .affine) or
+        if (sc.cache.hasSsdLayerSpill(layer) or
+            qsaWantsBlocks(1, kv_lens[s_idx], 1, sc.cache.config.scheme == .affine) or
             qsaDecodeRowUsesBlocks(false, self.qwen4 != null, 1, 1, sc.head_place != null, sc.cache.config.isQuant()))
         {
             if (sc.qsa_blocks.ctx != null) _ = mlx.mlx_array_free(sc.qsa_blocks);
@@ -918,10 +920,11 @@ pub fn qsaMaskFromQk(self: *Trunk, ctx: *ForwardCtx, qk: mlx.mlx_array, fa: *con
     // A placed draft row past the block budget takes `qsa_select` + `qsa_decode.attendPlaced`
     // over dense KV (top-k blocks below `floor(live_end / ratio)`), avoiding a full-KV mask and SDPA.
     const want_blocks = qsaWantsBlocks(batch, kv, seq_len, ctx.cache.config.scheme == .affine) and ctx.head_place == null;
+    const ssd_blocks = ctx.cache.hasSsdLayerSpill(layer) and ctx.head_place == null;
     const dec_row = qsaDecodeRowUsesBlocks(solo, self.qwen4 != null, batch, seq_len, ctx.head_place != null, ctx.cache.config.isQuant());
     const placed_dec_row = solo and batch == 1 and seq_len == 1 and ctx.head_place != null and
-        (ctx.head_place.?.scratch_active or (!ctx.cache.config.isQuant() and nb > block_topk and qsaSelectKernelEnabled() and mlx.streamIsGpu(self.s)));
-    if (want_blocks or dec_row or placed_dec_row) {
+        (ctx.head_place.?.scratch_active or ctx.cache.hasSsdLayerSpill(layer) or (!ctx.cache.config.isQuant() and nb > block_topk and qsaSelectKernelEnabled() and mlx.streamIsGpu(self.s)));
+    if (want_blocks or ssd_blocks or dec_row or placed_dec_row) {
         // Prefill: sorted per-row block indices for the gather kernel;
         // the dense [S, kv] mask is never built. Decode (S==1): the same
         // single-row selection for the decode gatherer.

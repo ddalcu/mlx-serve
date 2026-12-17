@@ -10,6 +10,7 @@ const KVQuantConfig = kv_quant.KVQuantConfig;
 const log = @import("../util/log.zig");
 const materializedOwnedCopy = @import("../../mlx/array.zig").materializedOwnedCopy;
 const DenseKVView = @import("../blocks/attention/kv_view.zig").DenseKVView;
+const qsa_ssd_offload = @import("qsa_ssd_offload.zig");
 
 pub fn arrayBytes(arr: mlx.mlx_array) u64 {
     if (arr.ctx == null) return 0;
@@ -143,6 +144,17 @@ pub const KVCache = struct {
     split_prefix_enabled: bool = false,
     /// Per-cache threshold; null takes the GPU's (`splitPrefixMin`). Lowered in unit tests.
     min_split_prefix: ?usize = null,
+    /// Opt-in (`--kv-offload-ssd`) for QSA dense-KV models: spill historical blocks to a temp SSD file.
+    ssd_offload_enabled: bool = false,
+    ssd_offload: ?*qsa_ssd_offload.QsaSsdOffload = null,
+
+    pub fn hasSsdSpill(self: *const KVCache) bool {
+        return if (self.ssd_offload) |off| off.hasAnySpill() else false;
+    }
+
+    pub fn hasSsdLayerSpill(self: *const KVCache, layer: u32) bool {
+        return if (self.ssd_offload) |off| off.hasLayerSpill(layer) else false;
+    }
 
     pub fn init(allocator: std.mem.Allocator, num_layers: u32) !KVCache {
         return initWithConfig(allocator, num_layers, KVQuantConfig.dense);
@@ -158,6 +170,10 @@ pub const KVCache = struct {
     }
 
     pub fn deinit(self: *KVCache) void {
+        if (self.ssd_offload) |off| {
+            off.deinit();
+            self.ssd_offload = null;
+        }
         for (self.entries) |*e| {
             freeKVEntry(e);
         }
@@ -175,6 +191,7 @@ pub const KVCache = struct {
         var fresh = try initWithConfig(self.allocator, num_layers, config);
         fresh.split_prefix_enabled = self.split_prefix_enabled;
         fresh.min_split_prefix = self.min_split_prefix;
+        fresh.ssd_offload_enabled = self.ssd_offload_enabled and config.scheme == .off;
         self.deinit();
         self.* = fresh;
     }
@@ -217,6 +234,7 @@ pub const KVCache = struct {
     /// `*_view` fields are excluded because `update()` recreates them every
     /// call.
     pub fn snapshot(self: *const KVCache) !KVCacheSnapshot {
+        if (self.hasSsdSpill()) return error.SsdOffloadNotSnapshottable;
         const out = try self.allocator.alloc(KVCacheEntry, self.entries.len);
         var built: usize = 0;
         errdefer {
@@ -255,6 +273,7 @@ pub const KVCache = struct {
     /// `update()` will recreate `*_view` fields from the restored buffers.
     pub fn restore(self: *KVCache, snap: *const KVCacheSnapshot) !void {
         std.debug.assert(self.entries.len == snap.entries.len);
+        if (self.ssd_offload) |off| off.reset();
         for (self.entries, snap.entries) |*dst, src| {
             freeKVEntry(dst);
             dst.* = newEmptyKVEntry();
@@ -814,7 +833,7 @@ pub const KVCache = struct {
         const drop: usize = if (entry.initialized and entry.keep > 0 and rows > entry.keep) (rows - entry.keep) / ring_drop_align * ring_drop_align else 0;
         const kept: usize = if (entry.initialized) rows - drop else 0;
         const cur_cap = if (oversized) rows else if (entry.initialized) bufferCapacity(entry.keys) else 0;
-        const cap = if (entry.keep > 0) nextCapacity(cur_cap, kept + new_len) else self.nextCapacityReserved(cur_cap, kept + new_len);
+        const cap = if (entry.keep > 0 or self.ssd_offload_enabled) nextCapacity(cur_cap, kept + new_len) else self.nextCapacityReserved(cur_cap, kept + new_len);
         return .{ .cap = @intCast(cap), .drop = drop, .kept = kept };
     }
 
@@ -1350,6 +1369,9 @@ pub const KVCache = struct {
             if (entry.initialized and entry.base > 0 and len > 0 and len < entry.offset and len < entry.base + entry.window) return error.SlidingRowsDropped;
         }
         self.step = len;
+        if (len == 0) {
+            if (self.ssd_offload) |off| off.reset();
+        }
         for (self.entries) |*entry| {
             if (!entry.initialized) continue;
             if (len >= entry.offset) continue;

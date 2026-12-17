@@ -3362,6 +3362,7 @@ pub const HotPrefixCache = struct {
             }
         }
 
+        if (source_cache.hasSsdSpill()) return .declined;
         var new_snap = try source_cache.snapshot();
         // A tail the entry's own rings already restore is not worth its bytes.
         if (new_tail) |*t| if (ringRestores(&new_snap, t.step, t.step + 1)) {
@@ -3926,6 +3927,7 @@ pub const HotPrefixCache = struct {
             }
             self.pending_disk = null;
         }
+        if (source_cache.hasSsdSpill()) return;
         var snap = source_cache.snapshot() catch |err| {
             log.warn("  [disk-cache] live snapshot failed: {s} — flushing the RAM entry instead\n", .{@errorName(err)});
             return;

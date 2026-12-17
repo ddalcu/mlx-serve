@@ -346,6 +346,7 @@ pub fn loadQwen4Mtp(allocator: std.mem.Allocator, config: ModelConfig, weights: 
     const pnh = weights.get(try std.fmt.bufPrint(&pnh_buf, "{s}.pre_fc_norm_hidden.weight", .{mtp_prefix})) orelse return error.MissingWeight;
     var cache = try KVCache.init(allocator, config.num_hidden_layers + 1);
     cache.split_prefix_enabled = true;
+    cache.ssd_offload_enabled = @import("../../sdk/kv/qsa_ssd_offload.zig").cli().enabled;
     errdefer cache.deinit();
     log.info("[qwen4] MTP head loaded (1 hyper-connected QSA+MoE layer; drafts armed by --mtp)\n", .{});
     return .{
@@ -462,6 +463,7 @@ pub fn qwen4MtpStateNew(self: *Trunk) !Qwen4MtpState {
     entry.spec_ple_input = .{ .ctx = null };
     var cache = try KVCache.initWithConfig(self.allocator, self.config.num_hidden_layers + 1, m.cache.config);
     cache.split_prefix_enabled = true;
+    cache.ssd_offload_enabled = m.cache.config.scheme == .off and @import("../../sdk/kv/qsa_ssd_offload.zig").cli().enabled;
     return .{ .cache = cache, .entry = entry };
 }
 
