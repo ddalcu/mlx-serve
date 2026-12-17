@@ -618,23 +618,46 @@ pub const MtpModel = struct {
     /// Build the coarse 2-bit rerank head (see the draft-rerank section
     /// below). Infallible by design: any refusal keeps the draft-head path.
     pub fn maybeBuildDraftRerank(self: anytype, target: anytype) void {
+        const sw = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
         if (fp8_rows.isRowScaledFp8(target.lm_head_w, target.lm_head_s)) return; // e4m3 head: no affine rows to gather
+        if (comptime @hasField(@TypeOf(target.*), "rht")) {
+            if (target.rht != null) return;
+        }
         if (self.m5NaxCostProfile(target) != .generic) return;
         const w_shape = mlx.getShape(target.lm_head_w);
         if (w_shape.len != 2 or w_shape[0] < TOP32_MIN_ROWS) return;
-        if (target.lm_head_s.ctx != null and headQuantParams(&target.config, target.lm_head_w, target.lm_head_s).bits <= 2) return; // nothing coarser to gain
 
         // The built head carries its width from here on.
-        const rc = buildRerankCoarse(self.s, target, DRAFT_HEAD_BITS) orelse return;
-
-        if (self.draft_head) |*dh| {
-            dh.deinit();
-            self.draft_head = null;
-            self.draft_head_bits = 0;
-            self.draft_head_group = 0;
-        }
+        const rc: RerankCoarse = adopt: {
+            if (target.lm_head_s.ctx != null) {
+                const head_qp = headQuantParams(&target.config, target.lm_head_w, target.lm_head_s);
+                if (head_qp.mode == .gguf or DRAFT_HEAD_BITS >= head_qp.bits) return;
+                if (self.draft_head) |dh| {
+                    if (self.draft_head_bits == DRAFT_HEAD_BITS and self.draft_head_group == RERANK_COARSE_GROUP) {
+                        self.draft_head = null;
+                        self.draft_head_bits = 0;
+                        self.draft_head_group = 0;
+                        break :adopt .{
+                            .q = dh,
+                            .bits = DRAFT_HEAD_BITS,
+                            .group_size = RERANK_COARSE_GROUP,
+                            .rows = w_shape[0],
+                        };
+                    }
+                }
+            }
+            const built = buildRerankCoarse(self.s, target, DRAFT_HEAD_BITS) orelse return;
+            if (self.draft_head) |*dh| {
+                dh.deinit();
+                self.draft_head = null;
+                self.draft_head_bits = 0;
+                self.draft_head_group = 0;
+            }
+            break :adopt built;
+        };
         self.rerank_coarse = rc;
-        log.info("[mtp] draft rerank: coarse {d}-bit/gs{d} head built ({d} rows); greedy drafts re-rank through the trunk head\n", .{ rc.bits, rc.group_size, rc.rows });
+        const ms = @as(f64, @floatFromInt(sw.read())) / @as(f64, std.time.ns_per_ms);
+        log.info("[mtp] draft rerank: coarse {d}-bit/gs{d} head built ({d} rows, {d:.2} ms); greedy drafts re-rank through the trunk head\n", .{ rc.bits, rc.group_size, rc.rows, ms });
     }
 
     pub fn canRerankDrafts(self: *const MtpModel) bool {
@@ -5167,6 +5190,104 @@ test "mtpCtxWithinLimit: 0 is unlimited and the ceiling is inclusive" {
 test "mtp: the coarse head's bytes at 3 bits on GLM-5.3-Flash's and Ling-3.1-flash's heads" {
     try std.testing.expectEqual(@as(u64, 277_544_960), rerankCoarseBytes(154_880, 4096, DRAFT_HEAD_BITS));
     try std.testing.expectEqual(@as(u64, 281_673_728), rerankCoarseBytes(157_184, 4096, DRAFT_HEAD_BITS));
+}
+
+test "mtp maybeBuildDraftRerank: adopts matching draft_head without rebuilding, preserves dynamic calibrated profiles, and builds dense heads" {
+    // Generic affine heads transfer the already-built 3-bit/gs64 draft_head handles into rerank_coarse; dynamic calibrated profiles that require draft_head keep it; dense bf16 heads build rerank_coarse from scratch.
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const FakeCfg = struct {
+        hidden_size: u32 = 64,
+        quant_bits: u32 = 8,
+        quant_group_size: u32 = 64,
+        quant_mode: QuantMode = .affine,
+    };
+    const FakeTarget = struct {
+        config: FakeCfg = .{},
+        lm_head_w: mlx.mlx_array,
+        lm_head_s: mlx.mlx_array,
+        lm_head_b: mlx.mlx_array,
+        rht: ?u8 = null,
+    };
+    const FakeHead = struct {
+        s: mlx.mlx_stream,
+        calibrated_when_draft_built: bool,
+        draft_head: ?QLinear = null,
+        draft_head_bits: u32 = 0,
+        draft_head_group: u32 = 0,
+        rerank_coarse: ?RerankCoarse = null,
+
+        pub fn m5NaxCostProfile(self: *const @This(), _: anytype) MtpCostProfile {
+            if (self.calibrated_when_draft_built and self.draft_head != null and self.draft_head_bits == DRAFT_HEAD_BITS and self.draft_head_group == RERANK_COARSE_GROUP) {
+                return .g17_nax_q8_gs64;
+            }
+            return .generic;
+        }
+        fn deinit(self: *@This()) void {
+            if (self.draft_head) |*dh| dh.deinit();
+            if (self.rerank_coarse) |*rc| rc.deinit();
+        }
+    };
+
+    var w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w);
+    var sc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sc);
+    var bi = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bi);
+    try mlx.check(mlx.mlx_zeros(&w, &[_]c_int{ TOP32_MIN_ROWS, 16 }, 2, .uint32, s));
+    try mlx.check(mlx.mlx_zeros(&sc, &[_]c_int{ TOP32_MIN_ROWS, 1 }, 2, .bfloat16, s));
+    try mlx.check(mlx.mlx_zeros(&bi, &[_]c_int{ TOP32_MIN_ROWS, 1 }, 2, .bfloat16, s));
+    const affine_target = FakeTarget{ .lm_head_w = w, .lm_head_s = sc, .lm_head_b = bi };
+
+    // 1. Generic affine head: `maybeBuildDraftRerank` adopts the exact handles from `buildDraftHead` (no duplicate requantization).
+    {
+        var head = FakeHead{ .s = s, .calibrated_when_draft_built = false };
+        defer head.deinit();
+        try MtpModel.buildDraftHead(&head, &affine_target);
+        const dh = head.draft_head orelse return error.TestUnexpectedResult;
+        const w_ctx = dh.w.ctx;
+        const s_ctx = dh.s.ctx;
+        const b_ctx = dh.b.ctx;
+        MtpModel.maybeBuildDraftRerank(&head, &affine_target);
+        try testing.expect(head.draft_head == null);
+        try testing.expectEqual(@as(u32, 0), head.draft_head_bits);
+        try testing.expectEqual(@as(u32, 0), head.draft_head_group);
+        const rc = head.rerank_coarse orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(w_ctx, rc.q.w.ctx);
+        try testing.expectEqual(s_ctx, rc.q.s.ctx);
+        try testing.expectEqual(b_ctx, rc.q.b.ctx);
+        try testing.expectEqual(DRAFT_HEAD_BITS, rc.bits);
+        try testing.expectEqual(RERANK_COARSE_GROUP, rc.group_size);
+        try testing.expectEqual(TOP32_MIN_ROWS, rc.rows);
+    }
+
+    // 2. Dynamically calibrated M5 profile depending on `draft_head != null`: profile stays calibrated and `draft_head` is preserved.
+    {
+        var head = FakeHead{ .s = s, .calibrated_when_draft_built = true };
+        defer head.deinit();
+        try MtpModel.buildDraftHead(&head, &affine_target);
+        MtpModel.maybeBuildDraftRerank(&head, &affine_target);
+        try testing.expect(head.draft_head != null);
+        try testing.expect(head.rerank_coarse == null);
+        try testing.expectEqual(MtpCostProfile.g17_nax_q8_gs64, head.m5NaxCostProfile(&affine_target));
+    }
+
+    // 3. Dense bf16 head: `buildDraftHead` is a no-op and `maybeBuildDraftRerank` builds `rerank_coarse`.
+    {
+        var dw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(dw);
+        try mlx.check(mlx.mlx_zeros(&dw, &[_]c_int{ TOP32_MIN_ROWS, 64 }, 2, .bfloat16, s));
+        const dense_target = FakeTarget{ .lm_head_w = dw, .lm_head_s = .{}, .lm_head_b = .{} };
+        var head = FakeHead{ .s = s, .calibrated_when_draft_built = false };
+        defer head.deinit();
+        try MtpModel.buildDraftHead(&head, &dense_target);
+        try testing.expect(head.draft_head == null);
+        MtpModel.maybeBuildDraftRerank(&head, &dense_target);
+        try testing.expect(head.rerank_coarse != null);
+        try testing.expectEqual(DRAFT_HEAD_BITS, head.rerank_coarse.?.bits);
+    }
 }
 
 test "mtp: a head given as its dense rows builds the coarse head and an 8-bit re-score copy of the same rows" {
