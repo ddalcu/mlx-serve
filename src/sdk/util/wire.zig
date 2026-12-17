@@ -11,7 +11,6 @@ pub const OP_STOP = op("stop");
 pub const OP_H3_JOB = op("h3_job");
 pub const OP_H3_STEP = op("h3_step");
 pub const OP_H3_END = op("h3_end");
-pub const OP_DSV41_TP_ARM = op("dsv41_tp_arm");
 /// The host unloaded the pair's model: the worker frees its part and waits for the next plan.
 pub const OP_RELEASE = op("release");
 

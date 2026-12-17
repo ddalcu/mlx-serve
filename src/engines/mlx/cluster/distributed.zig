@@ -582,7 +582,7 @@ pub const OP_DSV41_TP_DRAFT = wire.op("dsv41_tp_draft");
 pub const OP_DSV41_TP_PIPE = wire.op("dsv41_tp_pipe");
 /// Tensor parallel: the ablation a state runs under (`dsv41.tpWorkerArm`), its write and read tables after the header;
 /// rows -1 = none.
-pub const OP_DSV41_TP_ARM = wire.OP_DSV41_TP_ARM;
+pub const OP_DSV41_TP_ARM = wire.op("dsv41_tp_arm");
 /// Tensor parallel for a `ModelTable.dist` plugin: one lockstep forward step (rows, pos, mode, logits, tok0/ids).
 pub const OP_PLUGIN_TP = wire.op("plugin_tp");
 pub const OP_RELEASE = wire.OP_RELEASE;
