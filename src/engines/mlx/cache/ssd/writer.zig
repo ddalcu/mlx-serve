@@ -44,7 +44,7 @@ pub const Writer = struct {
     queue: std.ArrayList(Blob) = .empty,
     pending_bytes: u64 = 0,
     inflight_bytes: u64 = 0,
-    /// Valid only while `inflight_bytes > 0`; the blob owns the memory.
+    /// Set while a blob (a write or an unlink) is in flight; the blob owns the memory.
     inflight_path: ?[]const u8 = null,
     permit_bytes: u64 = DEFAULT_PERMIT_BYTES,
     epoch: u64 = 1,
@@ -329,21 +329,21 @@ pub const Writer = struct {
         self.discardQueuedLocked(path_prefix);
     }
 
-    /// Caller holds the mutex. Discarding one prefix never changes the epoch.
+    /// Caller holds the mutex. Discarding one prefix never changes the epoch. A queued unlink
+    /// survives: dropping it would orphan a file no index names.
     fn discardQueuedLocked(self: *Writer, path_prefix: ?[]const u8) void {
         var i: usize = 0;
         while (i < self.queue.items.len) {
             const b = &self.queue.items[i];
-            const doomed = if (path_prefix) |pre| std.mem.startsWith(u8, b.path, pre) else true;
+            const doomed = b.kind == .write and if (path_prefix) |pre| std.mem.startsWith(u8, b.path, pre) else true;
             if (!doomed) {
                 i += 1;
                 continue;
             }
             self.pending_bytes -|= b.bytes.len;
             var owned = self.queue.orderedRemove(i);
-            const was_write = owned.kind == .write;
             self.freeBlob(&owned);
-            if (was_write) self.files_dropped += 1;
+            self.files_dropped += 1;
         }
         self.done.broadcast(self.io);
     }
@@ -474,9 +474,8 @@ pub const Writer = struct {
 
             var dropped = false;
             if (blob.kind == .unlink) {
-                if (blob.epoch == live_epoch) {
-                    std.Io.Dir.deleteFileAbsolute(self.io, blob.path) catch {};
-                }
+                // Not epoch-gated: the file is obsolete whatever a fence did since.
+                std.Io.Dir.deleteFileAbsolute(self.io, blob.path) catch {};
             } else if (blob.epoch != live_epoch) {
                 dropped = true;
             } else if (inject) {
@@ -980,4 +979,33 @@ test "kv_disk_writer: fence skips unrelated in-flight files and unlinkAsync drop
         try testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "inflight.bin", .{}));
         try testing.expectEqual(@as(u64, 0), w.writeErrorCount());
     }
+}
+
+test "kv_disk_writer: a global fence keeps a queued unlink and runs it" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "s0004096.safetensors", .data = "old" });
+    const path = try std.fmt.allocPrint(testing.allocator, "{s}/s0004096.safetensors", .{root});
+    defer testing.allocator.free(path);
+
+    var w = Writer.init(testing.allocator, std.testing.io);
+    try w.start();
+    defer w.deinit();
+    w.setPaused(true);
+    w.mutex.lockUncancelable(std.testing.io);
+    w.inflight_path = path;
+    w.inflight_bytes = 3;
+    w.mutex.unlock(std.testing.io);
+    try testing.expect(w.unlinkAsync(path));
+    w.mutex.lockUncancelable(std.testing.io);
+    w.inflight_path = null;
+    w.inflight_bytes = 0;
+    w.mutex.unlock(std.testing.io);
+
+    w.fence(null);
+    w.setPaused(false);
+    w.drain();
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "s0004096.safetensors", .{}));
 }
