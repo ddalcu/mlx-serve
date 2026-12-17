@@ -352,7 +352,7 @@ Settings that follow the MODEL instead of the process. The server reads the file
 
 ### Limit requests for a model
 
-In `~/.mlx-serve/model-settings.json`, set a positive integer `max_concurrent` under the model's absolute path. Aliases and LoRA adapters share the base model's slots. Models without a cap remain unlimited.
+In `~/.mlx-serve/model-settings.json`, set a positive integer `max_concurrent` under the model's absolute path. If you use `--model-dir`, pass an absolute path there too. Discovery keeps relative paths as given, so they miss absolute settings keys. Aliases and LoRA adapters share the base model's slots. Models without a cap remain unlimited.
 
 ```json
 {
