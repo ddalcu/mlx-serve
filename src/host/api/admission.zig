@@ -5,6 +5,7 @@ const std = @import("std");
 const abi = @import("../../abi/engine.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const KVQuantConfig = @import("../../sdk/blocks/attention/kv_quant.zig").KVQuantConfig;
+const ablation_req = @import("../../sdk/request/ablation.zig");
 const LoadedModel = @import("../registry/registry.zig").LoadedModel;
 const Conn = @import("../http/conn.zig").Conn;
 const errors = @import("../http/errors.zig");
@@ -46,7 +47,9 @@ pub fn checkAttentionMemory(allocator: std.mem.Allocator, stream: *Conn, prompt_
     if (!mlxMemoryGuardApplies(lm.engineBacked())) return true;
     const kv_bits: u8 = if (kv_override) |kv| (if (kv.isQuant()) kv.bits else 0) else abi.kv_configured;
     var bill: abi.Bill = .{};
-    if (table().admit(config, .of(lm.id), .of(prompt_ids), max_tokens, kv_bits, enable_mtp, media_bytes, &bill)) return true;
+    // The request's ablation tables are memory beside the prompt, as its media rows are.
+    const extra = media_bytes +| ablation_req.billBytes(stream.ablation);
+    if (table().admit(config, .of(lm.id), .of(prompt_ids), max_tokens, kv_bits, enable_mtp, extra, &bill)) return true;
     // A refusal quotes the numbers it compared, hot cache included; everything the cache holds
     // is evictable here by construction (the withheld case took the deferral arm).
     const msg = try errors.memoryRefusalMessage(allocator, prompt_ids.len, bill.needed / (1024 * 1024), bill.available / (1024 * 1024), bill);
