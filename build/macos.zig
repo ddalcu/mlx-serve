@@ -113,6 +113,7 @@ const BuildOptionInputs = struct {
 fn addBuildOptions(b: *std.Build, in: BuildOptionInputs, llama_engine: bool) *std.Build.Step.Options {
     const opts = b.addOptions();
     opts.addOption([]const u8, "version", in.version);
+    opts.addOption(i32, "wire_id", config.readWireId(b));
     opts.addOption(bool, "mas", in.mas);
     opts.addOption([]const u8, "mlx_c_version", in.mlx_c_version);
     opts.addOption([]const u8, "llama_tag", in.llama_tag);
