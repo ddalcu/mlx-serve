@@ -1533,7 +1533,7 @@ test "model queue: waiting chat is not company and receives 503 on shutdown" {
             defer http_server.shutdown_requested.store(false, .release);
             const t = try std.Thread.spawn(.{}, QueueClient.run, .{&c});
             defer t.join();
-            try q.waitForDepth(1);
+            try model_queue.Test.waitForDepth(q, 1);
             const live = request_options.text_gen_live.load(.monotonic);
             http_server.shutdown_requested.store(true, .release);
             try std.testing.expectEqual(0, live);
@@ -1556,7 +1556,7 @@ test "model queue: a default named mlx-serve cannot send a queued request to a n
             try std.testing.expectEqual(.admitted, q.acquire(&c.conn));
             const t = try std.Thread.spawn(.{}, QueueClient.run, .{&c});
             defer t.join();
-            try q.waitForDepth(1);
+            try model_queue.Test.waitForDepth(q, 1);
             try reg.setDefault("m");
             q.release(std.testing.io);
             try c.expectReply(&.{ "HTTP/1.1 503 ", "default_model_changed" });

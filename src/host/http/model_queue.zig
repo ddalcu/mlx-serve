@@ -80,14 +80,6 @@ pub const Queue = struct {
         self.wakeNext(io);
     }
 
-    pub fn waitForDepth(q: *Queue, queued: usize) !void {
-        const end = nowMs(testing.io) + 2000;
-        while (q.snapshot(testing.io).queued != queued) {
-            if (nowMs(testing.io) >= end) return error.WrongQueueDepth;
-            @import("../../sdk/util/crt.zig").sleepMs(1);
-        }
-    }
-
     fn snapshot(self: *Queue, io: std.Io) Counts {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -184,6 +176,16 @@ pub fn renderPrometheus(io: std.Io, out: *std.Io.Writer) !void {
     }
 }
 
+pub const Test = if (@import("builtin").is_test) struct {
+    pub fn waitForDepth(q: *Queue, queued: usize) !void {
+        const end = nowMs(testing.io) + 2000;
+        while (q.snapshot(testing.io).queued != queued) {
+            if (nowMs(testing.io) >= end) return error.WrongQueueDepth;
+            @import("../../sdk/util/crt.zig").sleepMs(1);
+        }
+    }
+} else void;
+
 test "model queue: concurrent clients enter in FIFO order and a disconnected waiter leaves" {
     const Client = struct {
         conn: Conn,
@@ -221,11 +223,11 @@ test "model queue: concurrent clients enter in FIFO order and a disconnected wai
         for (&threads, clients[2..], 0..) |*t, *client, i| {
             t.* = try std.Thread.spawn(.{}, Client.run, .{ client, &q, &sequence });
             started += 1;
-            try q.waitForDepth(i + 1);
+            try Test.waitForDepth(&q, i + 1);
         }
         try testing.expectEqual(.full, q.acquire(&clients[0].conn));
         _ = std.c.shutdown(clients[3].peer, 1);
-        try q.waitForDepth(3);
+        try Test.waitForDepth(&q, 3);
         try testing.expectEqual(2, q.snapshot(testing.io).in_flight);
     }
     try testing.expectEqual(0, clients[2].rank.?);
@@ -293,4 +295,35 @@ test "model queue: SIGTERM refuses an immediately available slot" {
     defer server.shutdown_requested.store(false, .release);
     try testing.expectEqual(.stopping, q.acquire(&stream));
     try testing.expectEqual(Queue.Counts{}, q.snapshot(testing.io));
+}
+
+test "model queue: no limits take no locks, allocate nothing and return a no-op permit" {
+    const cache = &@import("../api/request_model.zig").g_model_aliases;
+    var io = testing.io;
+    var vtable = io.vtable.*;
+    vtable.futexWaitUncancelable = struct {
+        fn failOnWait(_: ?*anyopaque, _: *const u32, _: u32) void {
+            @panic("unlimited admission waited for a lock");
+        }
+    }.failOnWait;
+    io.vtable = &vtable;
+    const reg = try @import("../registry/registry.zig").ModelRegistry.init(testing.allocator, io, null, 1, 0, null);
+    defer reg.deinit();
+    _ = try reg.registerStub("m", "/m", 1);
+    const prev = server.global_registry;
+    server.global_registry = reg;
+    defer server.global_registry = prev;
+
+    reg.mutex.lockUncancelable(io);
+    defer reg.mutex.unlock(io);
+    cache.mutex.lockUncancelable(io);
+    defer cache.mutex.unlock(io);
+    var stream: Conn = undefined;
+    stream.io = io;
+    var fail = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    const permit = (try admit(fail.allocator(), &stream, "m", false)).admitted;
+    try testing.expectEqual(Permit{}, permit);
+    permit.finish(&stream);
+    try testing.expect(!fail.has_induced_failure);
+    try testing.expectEqual(0, server.model_queues.count());
 }
