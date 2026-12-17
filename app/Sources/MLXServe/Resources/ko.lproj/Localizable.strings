@@ -2544,3 +2544,8 @@
 "Couldn't unload %@." = "%@ 모델을 언로드할 수 없습니다.";
 "Couldn't unload %@: %@" = "%@ 모델을 언로드할 수 없습니다: %@";
 "Skipped unloading %@ because they are currently serving requests. Wait for them to finish and retry." = "%@ 모델이 현재 요청을 처리 중이어서 언로드를 건너뛰었습니다. 완료될 때까지 기다린 뒤 다시 시도하세요.";
+"Monitoring" = "모니터링";
+"Server is not running" = "서버가 실행 중이 아닙니다";
+"Start the server to see its live metrics." = "실시간 지표를 보려면 서버를 시작하세요.";
+"Monitoring needs the API key" = "모니터링에는 API 키가 필요합니다";
+"With --api-key-strict this pane cannot sign in. Open the web console in a browser and enter the key there." = "--api-key-strict가 설정되어 있으면 이 창에서는 로그인할 수 없습니다. 브라우저에서 웹 콘솔을 열고 그곳에 키를 입력하세요.";

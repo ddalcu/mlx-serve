@@ -5,6 +5,8 @@ import Darwin
 @MainActor
 class ServerManager: ObservableObject {
     @Published var status: ServerStatus = .stopped
+    /// `--api-key-strict` with a key: this Mac must send the key too, which an embedded console cannot.
+    @Published var loopbackNeedsKey = false
     @Published var modelInfo: ModelInfo?
     /// Plan 05 Phase G — full registry snapshot, refreshed on the slow-poll
     /// loop. UI uses this for the "Loaded Models" section and the model
@@ -235,6 +237,7 @@ class ServerManager: ObservableObject {
         port = options.port
         api.host = options.host
         APIClient.localKey = options.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        loopbackNeedsKey = options.apiKeyStrictActive
         status = .starting
         lastError = ""
         clearServerLog()

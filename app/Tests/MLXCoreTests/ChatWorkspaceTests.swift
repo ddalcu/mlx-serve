@@ -177,6 +177,7 @@ final class ChatWorkspaceTests: XCTestCase {
                       // Models ▸ Plugins reads the download manager for its pack rows.
                       "Sources/MLXServe/Views/PluginsPane.swift",
                       "Sources/MLXServe/Views/TerminalPane.swift",
+                      "Sources/MLXServe/Views/MonitoringPane.swift",
                       "Sources/MLXServe/Views/TemplatesPane.swift"]
         let pattern = try NSRegularExpression(pattern: #"@EnvironmentObject\s+var\s+\w+\s*:\s*(\w+)"#)
         var types = Set<String>()

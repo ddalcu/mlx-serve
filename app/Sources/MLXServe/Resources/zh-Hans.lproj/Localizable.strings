@@ -3130,3 +3130,8 @@
 "Couldn't unload %@." = "无法卸载 %@。";
 "Couldn't unload %@: %@" = "无法卸载 %@：%@";
 "Skipped unloading %@ because they are currently serving requests. Wait for them to finish and retry." = "已跳过卸载 %@，因为它们当前正在处理请求。请等待其完成后重试。";
+"Monitoring" = "监控";
+"Server is not running" = "服务器未运行";
+"Start the server to see its live metrics." = "启动服务器以查看实时指标。";
+"Monitoring needs the API key" = "监控需要 API 密钥";
+"With --api-key-strict this pane cannot sign in. Open the web console in a browser and enter the key there." = "启用 --api-key-strict 时，此面板无法登录。请在浏览器中打开 Web 控制台并在那里输入密钥。";
