@@ -41,6 +41,7 @@ final class GuestMemoryReclaimTests: XCTestCase {
         XCTAssertNotNil(report(&r, used: 2.0, cache: 1.0, at: 1))
         XCTAssertNil(report(&r, used: 2.0, cache: 1.0, at: 5))
         XCTAssertEqual(report(&r, used: 2.0, cache: 1.0, at: 11), mem)
+        XCTAssertNil(report(&r, used: 2.0, cache: 1.0, at: 80), "nothing new touched since: no second pulse")
     }
 
     func testPulsesWaitOutTheCooldown() {

@@ -31,10 +31,13 @@ struct GuestMemoryReclaim {
 
         if let started = inflatedAt {
             // DEFLATE_ON_OOM keeps balloon pages counted in MemTotal, so "full" reads as nothing left to spare.
-            guard available <= keepBytes + minStepBytes || now.timeIntervalSince(started) >= holdTimeout else { return nil }
+            let full = available <= keepBytes + minStepBytes
+            guard full || now.timeIntervalSince(started) >= holdTimeout else { return nil }
             inflatedAt = nil
             lastPulse = now
-            baselineInUse = inUse > balloonBytes ? inUse - balloonBytes : 0
+            // A balloon let go on the timeout holds an unknown share of `inUse`: subtracting the whole target would
+            // read a near-empty guest and pulse it again every minute, so count all of it as the guest's own.
+            baselineInUse = inUse - (full ? min(balloonBytes, inUse) : 0)
             peakInUse = baselineInUse ?? 0
             return memoryBytes
         }
