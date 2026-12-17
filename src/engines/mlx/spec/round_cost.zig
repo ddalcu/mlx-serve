@@ -577,14 +577,22 @@ pub const Table = struct {
     }
 
     /// Probe block length for a width trial on `target` in `bucket`: once a NAX `.long`
-    /// (sparse long-context) table already trusts `target`'s `round_ms` and saw it within
-    /// `RESEED_GAP`, 1 round refreshes acceptance EMAs without paying 3-round block drag;
-    /// dense (`.legacy`) tables, non-NAX devices, and unmeasured/stale widths keep `EXPLORE_BLOCK`.
+    /// (sparse long-context) table already trusts `target`'s `round_ms`, saw it within
+    /// `RESEED_GAP`, and `target` is not degraded relative to `target - 1`, 1 round refreshes
+    /// acceptance EMAs without paying 3-round block drag; degraded, unmeasured, stale,
+    /// dense (`.legacy`), or non-NAX widths keep `EXPLORE_BLOCK` so the cell can re-measure.
     pub fn probeBlockFor(self: *const Table, target: u32, bucket: usize, allow_short: bool) u32 {
         if (allow_short and target <= MAX_WIDTH and bucket < nBuckets(self.layout) and
             self.measuredMs(target, bucket) != null and
             self.seq -| self.cells[target][bucket].last_seen < RESEED_GAP)
         {
+            if (target >= 2) {
+                if (self.measuredMs(target - 1, bucket)) |prev_ms| {
+                    if (self.cells[target][bucket].ms > prev_ms * IMPLAUSIBLE_WIDER or self.clearlyWorse(target, target - 1, bucket)) {
+                        return EXPLORE_BLOCK;
+                    }
+                }
+            }
             return 1;
         }
         return EXPLORE_BLOCK;
@@ -1724,4 +1732,29 @@ test "round_cost: a lookup spike is dropped, a stale lookup cell reseeds on its 
     i = 0;
     while (i <= RESEED_GAP) : (i += 1) _ = t.observeLookup(9, 1000, 33.0, 10.0, true);
     try testing.expectEqual(Verdict.reseeded, t.observeLookup(7, 1000, 60.0, 8.0, true));
+}
+
+test "round_cost: probeBlockFor uses EXPLORE_BLOCK when target cell is degraded relative to target-1" {
+    const kv: u32 = 131072;
+
+    // Healthy w5 (within IMPLAUSIBLE_WIDER of w4 and not clearlyWorse per token) keeps 1-round probe.
+    var healthy = Table{ .layout = .long };
+    const b = healthy.bucketOf(kv);
+    feed(&healthy, 4, kv, 22.0, 3.8);
+    feed(&healthy, 5, kv, 25.0, 4.4);
+    try testing.expectEqual(@as(u32, 1), healthy.probeBlockFor(5, b, true));
+
+    // Jitter-degraded w5 (> IMPLAUSIBLE_WIDER of w4 in round_ms) falls back to EXPLORE_BLOCK to re-measure.
+    var slow_ms = Table{ .layout = .long };
+    feed(&slow_ms, 4, kv, 22.0, 3.8);
+    feed(&slow_ms, 5, kv, 30.0, 4.4);
+    try testing.expectEqual(EXPLORE_BLOCK, slow_ms.probeBlockFor(5, b, true));
+
+    // Degraded per-token cost (clearlyWorse vs w4 even when round_ms <= IMPLAUSIBLE_WIDER) also uses EXPLORE_BLOCK.
+    var worse_mpt = Table{ .layout = .long };
+    feed(&worse_mpt, 4, kv, 22.0, 4.0);
+    feed(&worse_mpt, 5, kv, 27.0, 4.0);
+    try testing.expect(worse_mpt.cells[5][b].ms <= worse_mpt.cells[4][b].ms * IMPLAUSIBLE_WIDER);
+    try testing.expect(worse_mpt.clearlyWorse(5, 4, b));
+    try testing.expectEqual(EXPLORE_BLOCK, worse_mpt.probeBlockFor(5, b, true));
 }
