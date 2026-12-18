@@ -51,6 +51,7 @@ const requestCacheKey = @import("request_text.zig").requestCacheKey;
 const echoModelName = @import("request_text.zig").echoModelName;
 const requestPld = @import("request_options.zig").requestPld;
 const StopStream = @import("../chat/stops.zig").StopStream;
+const stopSequenceCut = @import("../chat/stops.zig").stopSequenceCut;
 const nonStreamingViaScheduler = @import("submit.zig").nonStreamingViaScheduler;
 const StreamingTokenStream = @import("chat_stream.zig").StreamingTokenStream;
 const requestEnableDrafter = @import("request_options.zig").requestEnableDrafter;
@@ -458,12 +459,9 @@ fn handleNonStreamingCompletion(
 
     var final_text: []const u8 = raw_text;
     var finish_reason = result.finish_reason;
-    for (stop_sequences) |stop_seq| {
-        if (std.mem.indexOf(u8, final_text, stop_seq)) |idx| {
-            final_text = final_text[0..idx];
-            finish_reason = "stop";
-            break;
-        }
+    if (stopSequenceCut(raw_text, raw_text.len, stop_sequences)) |cut| {
+        final_text = raw_text[0..cut.index];
+        finish_reason = "stop";
     }
 
     const elapsed_ms = timer.read() / std.time.ns_per_ms;
