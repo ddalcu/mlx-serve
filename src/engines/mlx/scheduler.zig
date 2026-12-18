@@ -914,6 +914,8 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     else
         null;
     const gate_model_bytes: ?u64 = if (ane_bytes) |b| @max(b, resident_model_bytes orelse 0) else resident_model_bytes;
+    // The caps' plan below picks victims by the resident models' current pins.
+    self.registry.refreshKeepResident();
 
     // ── Stage 1 (registry mutex): claim .loading, plan eviction.
     {
@@ -1152,6 +1154,7 @@ pub fn unloadModelOnlyIfIdle(self: *Scheduler, id_or_empty: []const u8) !void {
 
 fn unloadModelImpl(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64, refuse_busy: bool) !void {
     const entry = try self.registry.resolveEntry(id_or_empty);
+    if (idle_window_ms != null) self.registry.refreshKeepResident(); // `idleEvictable` below reads the pin
     {
         self.registry.mutex.lockUncancelable(self.io);
         wait: while (true) {
@@ -1210,6 +1213,7 @@ fn unloadModelImpl(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i
 /// The least recently used resident model nobody is holding, other than `keep`; its id
 /// outlives the unload (the entry stays registered as a stub).
 pub fn idleModelToUnload(self: *Scheduler, keep: []const u8) ?[]const u8 {
+    self.registry.refreshKeepResident();
     self.registry.mutex.lockUncancelable(self.io);
     defer self.registry.mutex.unlock(self.io);
     const entry = self.registry.pickLruEvictable(keep, false) orelse return null;

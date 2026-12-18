@@ -33,6 +33,7 @@ const gen_mod = @import("../media_jobs/gen.zig");
 const log = @import("../../sdk/util/log.zig");
 const handles = @import("../../abi/mlx_handles.zig");
 const mlx_engine = @import("../engines/mlx.zig");
+const model_settings = @import("model_settings.zig");
 
 /// Bumped every time a model becomes `.ready`; readers compare against the value they last acted on.
 pub const Generations = struct { load: std.atomic.Value(u64) = .init(0), last_unload: UnloadMark = .{} };
@@ -274,8 +275,9 @@ pub const LoadedModel = struct {
 
     // ── Bookkeeping. Updated under `ModelRegistry.mutex`. ──
 
-    /// `keep_resident` in model-settings.json, set by the load that claims the entry: no automatic eviction
-    /// (caps, idle sweep, RAM preflight) picks this model once `.ready`; an explicit unload still does.
+    /// `keep_resident` in model-settings.json, set by the load that claims the entry and re-read for a resident model by
+    /// `refreshKeepResident`: no automatic eviction (caps, idle sweep, RAM preflight) picks this model once `.ready`; an
+    /// explicit unload still does.
     keep_resident: bool = false,
     /// Number of in-flight callers holding a borrowed pointer. Incremented
     /// by `ensureLoaded`, decremented by `release`. Eviction is blocked
@@ -557,6 +559,9 @@ pub const ModelRegistry = struct {
     /// refcount == 0 whose `last_used_ms` is older than this window. Read
     /// there, not here — the registry only carries the setting.
     idle_evict_secs: ?u32,
+    /// The model-settings.json the request path keeps (`server.zig` sets it), for `refreshKeepResident`; null = a pin
+    /// changes only at a load.
+    pin_settings: ?*model_settings.Cache = null,
 
     mutex: std.Io.Mutex,
     /// Broadcast whenever an entry's `state` changes. Connection threads
@@ -1278,6 +1283,33 @@ pub const ModelRegistry = struct {
             const leaving = self.unloadInFlightLocked() orelse return null;
             while (leaving.state == .evicting) self.state_cond.waitUncancelable(self.io, &self.mutex);
         }
+    }
+
+    /// Re-reads `keep_resident` for every resident model, so pinning or unpinning a loaded model applies at the next
+    /// eviction decision instead of its next load. The file is read outside `mutex`, the pins are set under it.
+    pub fn refreshKeepResident(self: *ModelRegistry) void {
+        const cache = self.pin_settings orelse return;
+        if (cache.alloc == null) return; // not read yet: an empty file would unpin every model
+        var ready: [64]*LoadedModel = undefined;
+        var pins: [64]bool = undefined;
+        var n: usize = 0;
+        self.mutex.lockUncancelable(self.io);
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| if (e.*.state == .ready and n < ready.len) {
+            ready[n] = e.*;
+            n += 1;
+        };
+        self.mutex.unlock(self.io);
+        for (ready[0..n], pins[0..n]) |e, *pin| {
+            var o = cache.overrideFor(self.io, self.allocator, e.path);
+            defer o.deinit(self.allocator);
+            pin.* = o.keep_resident orelse false;
+        }
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (ready[0..n], pins[0..n]) |e, pin| if (e.state == .ready) {
+            e.keep_resident = pin;
+        };
     }
 
     /// An idle model the caps' planner would have picked but `keep_resident` holds, for a refusal to name.
@@ -2761,4 +2793,52 @@ test "keep_resident: no resident cap, idle sweep or RAM preflight unloads a pinn
     try testing.expectEqual(LoadState.ready, b.state);
     try testing.expectEqual(pinned, reg.keptResidentLocked().?);
     reg.markUnloadedLocked(c);
+}
+
+test "keep_resident: pinning and unpinning a resident model applies without a reload" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var reg = try ModelRegistry.init(testing.allocator, io, null, 1, 0, null);
+    defer reg.deinit();
+    const a = try makeReadyStub(reg, "a", 40); // oldest
+    const b = try makeReadyStub(reg, "b", 40);
+    const c = try beginLoad(reg, "c", 40);
+    defer {
+        reg.mutex.lockUncancelable(io);
+        reg.markUnloadedLocked(c);
+        reg.mutex.unlock(io);
+    }
+    var cache: model_settings.Cache = .{ .path = "", .alloc = testing.allocator };
+    defer cache.deinit();
+    reg.pin_settings = &cache;
+    a.last_used_ms.store(b.last_used_ms.load(.acquire) - 1_000, .release); // stubs made in one ms would tie
+    var buf: [16]*LoadedModel = undefined;
+    const far = b.last_used_ms.load(.acquire) + 900_000;
+
+    // Pinned in the file while `.ready`: no reload, and every automatic picker passes it over.
+    cache.settings = try model_settings.parse(testing.allocator, "{\"a\": {\"keep_resident\": true}}");
+    reg.refreshKeepResident();
+    {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        try testing.expectEqual(LoadState.ready, a.state);
+        try testing.expectEqual(b, reg.pickLruEvictable(c.id, false).?);
+        try testing.expectEqual(b, reg.pickIdleEvictable(far, 900_000).?);
+        try testing.expect(!ModelRegistry.idleEvictable(a, far, 900_000));
+        try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, 0, 80));
+    }
+
+    // Unpinned the same way: it is the oldest idle model again.
+    cache.settings.deinit();
+    cache.settings = try model_settings.parse(testing.allocator, "{\"a\": {\"keep_resident\": false}}");
+    reg.refreshKeepResident();
+    {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        try testing.expectEqual(a, reg.pickLruEvictable(c.id, false).?);
+        try testing.expectEqual(a, reg.pickIdleEvictable(far, 900_000).?);
+        try testing.expect(ModelRegistry.idleEvictable(a, far, 900_000));
+        const n = reg.planRamEvictionsLocked(c.id, &buf, 0, 80);
+        for (buf[0..n]) |v| reg.markUnloadedLocked(v);
+        try testing.expectEqual(@as(usize, 2), n);
+    }
 }

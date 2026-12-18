@@ -74,6 +74,7 @@ pub fn reclaimSqueezedCache(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCach
 /// media model is idle. One unload per squeeze: a shortage from outside the server must not take every media model.
 fn squeezedCacheVictim(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache) ?*LoadedModel {
     if (hc.squeezed_from == 0) return null;
+    sch.registry.refreshKeepResident();
     sch.registry.mutex.lockUncancelable(sch.io);
     defer sch.registry.mutex.unlock(sch.io);
     const victim = sch.registry.pickLruMedia() orelse return null;
