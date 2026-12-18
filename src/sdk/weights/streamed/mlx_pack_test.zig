@@ -200,7 +200,7 @@ test "mlx pack: an MXFP4 pack (DeepSeek V4's release experts) streams each exper
         var nb: [600]u8 = undefined;
         try mlx.check(mlx.mlx_load_safetensors(&map, &meta, try std.fmt.bufPrintSentinel(&nb, "{s}/model.safetensors", .{dir}, 0), cpu));
     }
-    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2);
+    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2, 0);
     defer sw.close();
     try testing.expectEqual(@as(?u32, 1), sw.layerOf("language_model.layers.1.ffn"));
     var g = ops.Graph.init(testing.allocator, fixture.stream());
@@ -314,7 +314,7 @@ test "mlx pack: three distinct expert geometries stream bit-exact and bill every
         try mlx.check(mlx.mlx_load_safetensors(&map, &mt, file.ptr, cpu));
     }
 
-    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2);
+    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2, 0);
     defer sw.close();
     var g = ops.Graph.init(testing.allocator, fixture.stream());
     defer g.deinit();
