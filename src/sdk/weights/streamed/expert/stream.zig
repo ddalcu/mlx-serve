@@ -565,7 +565,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             /// both phases' rows over one buffer (`BankPool`); null: each phase's rows
             /// allocated at its change, as before. MLX slot memory and the transient release only.
             bank_pool: ?PoolOptions = null,
-            /// The prefill shed (the PocketTitan prompt-cache shed): a `shrink` may take `prompt_rows` under
+            /// The prefill shed (the prompt-cache shed): a `shrink` may take `prompt_rows` under
             /// `base.rows`, each layer past `pin_layers` down to `shedRows`' bound — a long prompt's chunked
             /// prefill runs at the smaller cache, the pinned layers' residents untouched — and `grow` restores the
             /// decode rows. `.div = 0` (or under 2): no shed; `shrink` takes exactly `base.rows` as before.

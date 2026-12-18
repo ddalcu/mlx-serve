@@ -21,6 +21,11 @@ pub const Fetched = routed.Fetched;
 pub const max_call_ids = routed.max_call_ids;
 pub const Routed = routed.Routed;
 
+/// The prefill shed's bounds (`stream_shed`): `div` the shed divisor — a prompt pass's routed layers past the
+/// pinned ones keep `ceil(rows / div)` slot rows (2 halves the cache, under 2 sheds nothing) — and `pin_layers`
+/// the count of leading routed layers kept whole (1 keeps layer 0's experts resident through the prompt pass).
+pub const Shed = mlx_pack.Shed;
+
 /// The per-model `stream_experts` setting: on (a quarter of each routed layer's experts in slot rows), or the slot
 /// rows per layer.
 pub const Setting = union(enum) {
@@ -36,13 +41,41 @@ pub const Setting = union(enum) {
         };
     }
 
-    /// The setting in a load's settings JSON (`stream_experts`); null when off or absent.
-    pub fn parse(settings_json: []const u8) ?Setting {
+    /// The settings a load reads once (`stream_experts`, `stream_shed`); null when `stream_experts` is off or
+    /// absent. `stream_shed` is a divisor (`2`) or `{ "div": N, "pin_layers": K }`.
+    pub fn parse(settings_json: []const u8) ?Parsed {
         if (settings_json.len == 0) return null;
         const parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, settings_json, .{}) catch return null;
         defer parsed.deinit();
         if (parsed.value != .object) return null;
-        return of(parsed.value.object.get("stream_experts") orelse return null);
+        return .{
+            .setting = of(parsed.value.object.get("stream_experts") orelse return null) orelse return null,
+            .shed = shedOf(parsed.value.object.get("stream_shed")),
+        };
+    }
+
+    /// `stream_shed` as JSON: a divisor (`2` pins layer 0, the default) or `{ "div": N, "pin_layers": K }`; `.{}`
+    /// (the control) for anything else.
+    fn shedOf(v: ?std.json.Value) Shed {
+        const x = v orelse return .{};
+        return switch (x) {
+            .integer => |n| if (n > 0 and n <= std.math.maxInt(u32)) .{ .div = @intCast(n) } else .{},
+            .object => |o| blk: {
+                const d = switch (o.get("div") orelse break :blk .{}) {
+                    .integer => |n| if (n > 0 and n <= std.math.maxInt(u32)) n else break :blk .{},
+                    else => break :blk .{},
+                };
+                var s: Shed = .{ .div = @intCast(d) };
+                if (o.get("pin_layers")) |pv| switch (pv) {
+                    .integer => |n| if (n >= 0 and n <= std.math.maxInt(u32)) {
+                        s.pin_layers = @intCast(n);
+                    },
+                    else => {},
+                };
+                break :blk s;
+            },
+            else => .{},
+        };
     }
 
     /// Slot rows per routed layer of `n_experts`.
@@ -54,18 +87,11 @@ pub const Setting = union(enum) {
     }
 };
 
-/// The per-model `stream_shed` setting: the prefill shed's divisor — a prompt pass's routed layers past the
-/// pinned ones keep `ceil(rows / stream_shed)` slot rows (2 halves the cache). null when off or absent.
-pub fn shedOf(settings_json: []const u8) ?u32 {
-    if (settings_json.len == 0) return null;
-    const parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, settings_json, .{}) catch return null;
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    return switch (parsed.value.object.get("stream_shed") orelse return null) {
-        .integer => |n| if (n > 0 and n <= std.math.maxInt(u32)) @intCast(n) else null,
-        else => null,
-    };
-}
+/// `Setting.parse`'s result: the stream's `stream_experts` mode and the `stream_shed` bounds (`.{}`: no shed).
+pub const Parsed = struct {
+    setting: Setting,
+    shed: Shed = .{},
+};
 
 /// Whether pack tensor `key` is a routed expert's (a part `openPack` streams).
 pub fn expertTensor(key: []const u8) bool {
@@ -79,8 +105,8 @@ pub const Streamed = struct {
 
     /// The routed experts of the MLX pack in `dir` (`switch_mlp` stacked or one tensor per expert, affine or MXFP4),
     /// `rows` slot rows per layer (null: every expert), slot arrays on GPU stream `s` (a CPU stream would read slot
-    /// rows before their reads land), `shed` the prefill shed's divisor (`stream_shed`; 0 or 1: the control).
-    pub fn openPack(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream, rows: ?u32, shed: u32) !Streamed {
+    /// rows before their reads land), `shed` the prefill shed's bounds (`stream_shed`; `.{}` is the control).
+    pub fn openPack(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream, rows: ?u32, shed: Shed) !Streamed {
         if (comptime !built) return error.StreamedWeightsUnsupported;
         if (!mlx.streamIsGpu(s)) return error.StreamedNeedsGpuStream;
         return .{ .src = try Pack.open(a, dir, s, rows, shed) };
@@ -90,7 +116,7 @@ pub const Streamed = struct {
     /// (`stream_experts`); null = they stay in memory. Each layer binds through `moe.bindStreamed`.
     pub fn forLoad(a: std.mem.Allocator, ctx: *const plugin_abi.LoadCtx, n_experts: u32, s: mlx.mlx_stream) !?Streamed {
         const st = Setting.parse(ctx.settings_json.slice()) orelse return null;
-        return try openPack(a, ctx.model_dir.slice(), s, st.slotRows(n_experts), shedOf(ctx.settings_json.slice()) orelse 0);
+        return try openPack(a, ctx.model_dir.slice(), s, st.setting.slotRows(n_experts), st.shed);
     }
 
     /// What streaming the MLX pack in `dir` takes off its bill and puts on it: the routed experts' bytes in the pack,
@@ -160,14 +186,20 @@ pub const Streamed = struct {
 // ── tests ──
 
 test "streamed: the stream_experts setting is true or a row count, a quarter of the experts when true" {
-    try std.testing.expectEqual(@as(?Setting, .on), Setting.parse("{\"lm_head_mxfp8\":false,\"stream_experts\":true}"));
-    try std.testing.expectEqual(@as(?Setting, .{ .rows = 24 }), Setting.parse("{\"stream_experts\":24}"));
+    try std.testing.expectEqual(@as(Setting, .on), Setting.parse("{\"lm_head_mxfp8\":false,\"stream_experts\":true}").?.setting);
+    try std.testing.expectEqual(@as(Setting, .{ .rows = 24 }), Setting.parse("{\"stream_experts\":24}").?.setting);
     for ([_][]const u8{ "", "{}", "{\"stream_experts\":false}", "{\"stream_experts\":0}", "{\"stream_experts\":\"yes\"}", "[1]" }) |j|
-        try std.testing.expectEqual(@as(?Setting, null), Setting.parse(j));
+        try std.testing.expectEqual(@as(?Parsed, null), Setting.parse(j));
     try std.testing.expectEqual(@as(u32, 64), (Setting{ .on = {} }).slotRows(256));
     try std.testing.expectEqual(@as(u32, 1), (Setting{ .on = {} }).slotRows(2));
     try std.testing.expectEqual(@as(u32, 8), (Setting{ .rows = 300 }).slotRows(8));
-    try std.testing.expectEqual(@as(?u32, 2), shedOf("{\"stream_shed\":2}"));
-    try std.testing.expectEqual(@as(?u32, null), shedOf("{\"stream_experts\":true}"));
-    try std.testing.expectEqual(@as(?u32, null), shedOf("{\"stream_shed\":0}"));
+    const div2 = Setting.parse("{\"stream_experts\":true,\"stream_shed\":2}").?;
+    try std.testing.expectEqual(@as(u32, 2), div2.shed.div);
+    try std.testing.expectEqual(@as(u32, 1), div2.shed.pin_layers);
+    const obj = Setting.parse("{\"stream_experts\":true,\"stream_shed\":{\"div\":3,\"pin_layers\":2}}").?;
+    try std.testing.expectEqual(@as(u32, 3), obj.shed.div);
+    try std.testing.expectEqual(@as(u32, 2), obj.shed.pin_layers);
+    try std.testing.expectEqual(Shed{}, Setting.parse("{\"stream_experts\":true}").?.shed);
+    try std.testing.expectEqual(Shed{}, Setting.parse("{\"stream_experts\":true,\"stream_shed\":0}").?.shed);
+    try std.testing.expectEqual(Shed{}, Setting.parse("{\"stream_experts\":true,\"stream_shed\":{\"pin_layers\":2}}").?.shed);
 }

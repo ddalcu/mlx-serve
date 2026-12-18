@@ -165,25 +165,28 @@ fn Format(comptime mx: bool) type {
             row: [max_call_ids]u32 = undefined,
 
             /// The stream over `bank` (closed with the source, or here when the open fails) with `rows` slot rows per
-            /// layer (null: every expert), slot arrays on `s`, and the prefill shed's divisor `shed` (`stream_shed`;
-            /// 0 or 1: none; 2 halves the prompt-pass cache on every layer past the stream's pinned ones). Takes the
+            /// layer (null: every expert), slot arrays on `s`, and the prefill shed's bounds `shed` (`stream_shed`;
+            /// a `div` under 2: none; 2 halves the prompt-pass cache on every layer past `pin_layers` leading ones).
+            /// Takes the
             /// process's one expert reader (refused by name while another holds it).
-            fn open(a: std.mem.Allocator, bank: Bank, s: mlx.mlx_stream, rows: ?u32, shed: u32) !*Source {
+            fn open(a: std.mem.Allocator, bank: Bank, s: mlx.mlx_stream, rows: ?u32, shed: Shed) !*Source {
                 var b = bank;
                 errdefer b.deinit();
                 try expert.takeReader();
                 errdefer expert.giveReader();
                 const per_layer = rows orelse b.n_experts;
                 if (per_layer == 0 or per_layer > b.n_experts) return error.StreamedRows;
+                const row_slots = try a.alloc(u32, b.layers.len);
+                errdefer a.free(row_slots);
+                const shed_scratch = try a.alloc(u32, b.layers.len);
+                errdefer a.free(shed_scratch);
                 const self = try a.create(Source);
                 errdefer a.destroy(self);
-                self.* = .{ .a = a, .bank = b, .stream = undefined, .rows = try a.alloc(u32, b.layers.len), .shed_scratch = try a.alloc(u32, b.layers.len) };
-                errdefer a.free(self.rows);
-                errdefer a.free(self.shed_scratch);
+                self.* = .{ .a = a, .bank = b, .stream = undefined, .rows = row_slots, .shed_scratch = shed_scratch };
                 @memset(self.rows, per_layer);
                 self.stream = try S.Stream.init(a, &self.bank, .{
                     .rows = self.rows,
-                    .shed = .{ .div = shed, .pin_layers = 1 },
+                    .shed = .{ .div = shed.div, .pin_layers = shed.pin_layers },
                     .transient_rows = S.max_route_ids,
                     .records_per_part = 2,
                     .pool = .{ .workers = 4, .tickets = 512 },
@@ -284,7 +287,7 @@ pub const AnySource = union(enum) {
 
     /// The pack in `dir` with `rows` slot rows per layer (null: every expert), slot arrays on `s`, and `shed` the
     /// prefill shed's divisor (`stream_shed`; 0 or 1: none).
-    pub fn open(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream, rows: ?u32, shed: u32) !AnySource {
+    pub fn open(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream, rows: ?u32, shed: Shed) !AnySource {
         return switch (try AnyBank.open(a, dir)) {
             .affine => |b| .{ .affine = try Affine.Source.open(a, b, s, rows, shed) },
             .mxfp4 => |b| .{ .mxfp4 = try Mxfp4.Source.open(a, b, s, rows, shed) },
@@ -308,6 +311,13 @@ pub const AnySource = union(enum) {
             inline else => |x| x.stats(),
         };
     }
+};
+
+/// The prefill shed's bounds for a pack stream: `div` the shed divisor (under 2: no shed), `pin_layers` the
+/// leading routed layers kept whole.
+pub const Shed = struct {
+    div: u32 = 0,
+    pin_layers: u32 = 1,
 };
 
 /// The shards a pack's index names, opened, and their routed tensors, before a format reads its layers.
