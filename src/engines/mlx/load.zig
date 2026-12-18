@@ -292,7 +292,13 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // call covers any path that still touches `xfm.cache` directly (legacy
     // single-slot fallbacks, prompt-cache reuse).
     // Per-model settings (stamped on the config at BOTH construction sites) outrank the flags.
+    // model-settings.json's `kv_quant` vocabulary cannot restate the anchor policy — an override on
+    // an anchored launch would silently drop the per-layer formats, so it is refused by name.
+    if (params.kv_quant_config.anchored() and params.config.kv_quant_override != null)
+        return error.KVAnchorUnsupported;
     const kv_quant_config = params.config.kv_quant_override orelse params.kv_quant_config;
+    if (kv_quant_config.anchored() and (params.mtp_head_kv_quant or transformer_mod.Transformer.mtpHeadKvQuantEnabled()))
+        return error.KVAnchorUnsupported;
     const mtp_enabled = params.config.mtp_override orelse params.mtp_enabled;
     const tail_override = params.config.mtp_greedy_tail_override;
     if (mtp_enabled and (tail_override != null or generate_mod.mtp_greedy_tail_default)) log.info("[mtp] greedy tail {s} ({s})\n", .{

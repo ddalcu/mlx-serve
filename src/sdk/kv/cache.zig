@@ -458,15 +458,7 @@ pub const KVCache = struct {
     /// keep `anchor_bits` (0 = dense) while the middle serves the base
     /// scheme. Applies only to an affine base — a dense cache stays uniform.
     pub fn layerConfig(self: *const KVCache, layer: u32) KVQuantConfig {
-        const c = self.config;
-        if (c.scheme != .affine or c.anchor_layers == 0) return c;
-        const n: u32 = @intCast(self.entries.len);
-        const a: u32 = @min(@as(u32, c.anchor_layers), n);
-        if (layer < a or layer >= n - a) {
-            if (c.anchor_bits == 0) return KVQuantConfig.dense;
-            return .{ .scheme = .affine, .bits = c.anchor_bits, .group_size = c.group_size };
-        }
-        return c;
+        return self.config.layerConfig(layer, @intCast(self.entries.len));
     }
 
     pub fn update(self: *KVCache, layer: u32, new_k: mlx.mlx_array, new_v: mlx.mlx_array, s: mlx.mlx_stream, max_seq: u32) !DenseKVView {

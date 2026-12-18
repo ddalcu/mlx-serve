@@ -3140,6 +3140,9 @@ pub const HotPrefixCache = struct {
 
     fn registerModuleEntry(self: *HotPrefixCache, e: *Entry) void {
         const d = if (self.disk) |*dd| dd else return;
+        // --kv-anchor: the tier's record serializes one scheme per cache — an
+        // anchored entry stays RAM-only (`registerModule` refuses it by name).
+        if (e.quant_config.anchored()) return;
         if (d.module_context == null or e.tokens.len < kv_disk_cache.MIN_PERSIST_TOKENS) return;
         const had_error = mlx.errorPending();
         defer mlx.dropLatchedErrorUnless(had_error);
@@ -3885,6 +3888,9 @@ pub const HotPrefixCache = struct {
         specs: EntrySpecs,
     ) void {
         const d = if (self.disk) |*dd| dd else return;
+        // --kv-anchor: an anchored cache is RAM-only (`appendCommitWithSpec`
+        // refuses it by name) — no spill.
+        if (snap.config.anchored()) return;
         // SSD-first captured the live state as `pending_disk` before the trim; the
         // normal flush lands it under the writer's own readback bound.
         if (self.ssd_first) {
@@ -3928,6 +3934,9 @@ pub const HotPrefixCache = struct {
         dflash: ?DflashCommit,
         mtp: ?DflashCommit,
     ) void {
+        // --kv-anchor: the SSD tier serializes one scheme per cache; an
+        // anchored cache is RAM-only — never staged for a disk flush.
+        if (source_cache.config.anchored()) return;
         if (self.pending_disk) |p| if (p.module != null) {
             if (self.finishing_disk != null) return;
             self.finishing_disk = p;
@@ -4048,6 +4057,8 @@ pub const HotPrefixCache = struct {
             if (e.checked_out_by != null) continue;
             // Counted against the allowance before the vision skip: it occupies RAM either way.
             idle_bytes +|= e.kv_bytes;
+            // --kv-anchor: RAM-only — the tier refuses it by name; skip without a warn per pass.
+            if (e.snapshot.config.anchored()) continue;
             // v9: media entries spill too — the tier's record carries the spans,
             // so the media-keyed rows are no longer ambiguous on disk. The spec
             // payloads describe rows past the first item under NO media key

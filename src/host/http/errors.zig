@@ -132,6 +132,15 @@ pub fn mapGenerationError(err: anyerror, buf: []u8) GenErrorWire {
             .anthropic_type = "invalid_request_error",
             .message = PROMPT_LOGPROBS_UNAVAILABLE_MSG,
         },
+        // --kv-anchor: an override, transfer or tier that cannot carry per-layer
+        // formats is refused by name — the request's ask, a 400.
+        error.KVAnchorUnsupported => .{
+            .status_line = "400 Bad Request",
+            .code = 400,
+            .openai_type = "invalid_request_error",
+            .anthropic_type = "invalid_request_error",
+            .message = "this model runs a per-layer KV-anchor policy the requested operation cannot carry",
+        },
         // What the model's engine does not declare: refused by name, not silently ignored.
         error.EngineUnsupported => .{
             .status_line = "400 Bad Request",

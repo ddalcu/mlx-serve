@@ -71,6 +71,9 @@ pub fn batchedTickAction(cancelled: bool) BatchedTickAction {
 pub fn slotMtpGroupable(slot: *const Slot) bool {
     if (!slot.allow_batch_mtp) return false;
     const gen = if (slot.legacy_gen) |*g| g else return false;
+    // --kv-anchor: group costs and the shared trunk key on ONE cache format;
+    // an anchored slot keeps solo MTP rounds.
+    if (slot.cache.config.anchored()) return false;
     if (!slot.enable_mtp or gen.mtp == null or gen.mtp_cache == null or !gen.has_last_hidden) return false;
     if (gen.mtp.?.moduleOwned()) return false;
     if (gen.spec_disabled_runtime or gen.mtp_serial_left > 0 or gen.mtp_serial_exit != .none) return false;
@@ -557,6 +560,20 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
     return true;
 }
 
+/// Why this group cannot take the merged `[N, S]` verify forward, or null for a shape that
+/// may: a qwen4 trunk's batched sub-paths are decode-shaped and uncertified past width 1.
+pub fn mergedVerifyDeclineReason(has_qwen4: bool, width: u32) ?[]const u8 {
+    if (has_qwen4 and width > 1) return "qwen4 trunk past verify width 1";
+    return null;
+}
+
+pub const VerifyShape = enum { solo, row_axis, merged };
+
+pub fn verifyShapeFor(rows: usize, has_qwen4: bool, width: u32) VerifyShape {
+    if (rows <= 1) return .solo;
+    if (mergedVerifyDeclineReason(has_qwen4, width) != null) return .row_axis;
+    return .merged;
+}
 
 fn mtpRoundsStaySolo(slot: *const Slot) bool {
     const t = slot.model.transformer orelse return true;
