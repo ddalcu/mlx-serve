@@ -483,6 +483,11 @@ class TestServer {
         // This harness drives the same engine as the chat window, so it owns a
         // turn token like any other driver (see MediaTurnBudget).
         let mediaTurn = UUID()
+        var previews = AgentEngine.ImagePreviews()
+        var allowed = Set(AgentToolKind.allCases)
+        if !appState.server.chatIsLocal || appState.useAppleModel || !AgentComposer.seesImages(appState: appState) {
+            allowed.remove(.viewImage)
+        }
         let maxIterations = json["max_rounds"] as? Int ?? 10
         var padRetries = 0
         let maxPadRetries = 2
@@ -500,7 +505,11 @@ class TestServer {
             let history = AgentEngine.buildAgentHistory(
                 messages: session?.messages ?? [],
                 contextLength: contextLength,
-                maxTokens: appState.maxTokens
+                maxTokens: appState.maxTokens,
+                buildMultimodalContent: { text, msg in
+                    MultimodalContent.build(text: text, images: msg.images ?? [],
+                                            serverPreprocess: appState.chatEngine.wantsServerImagePreprocess)
+                }, previews: previews
             )
             let userContent = history.last { ($0["role"] as? String) == "user" }?["content"] as? String ?? ""
             let skills = AgentPrompt.skillManager.matchingSkills(for: userContent)
@@ -527,7 +536,7 @@ class TestServer {
                 maxTokens: appState.maxTokens,
                 temperature: 0.7,
                 enableThinking: enableThinking && iteration == 0,
-                toolsJSON: AgentPrompt.toolDefinitionsJSON
+                toolsJSON: AgentPrompt.toolDefinitionsJSON(allowing: allowed)
             )
 
             do {
@@ -620,7 +629,7 @@ class TestServer {
                             ?? "Error: media generation unavailable."
                     },
                     processRegistry: appState.processRegistry,
-                    sessionId: sessionId
+                    sessionId: sessionId, allowedTools: allowed
                 )
 
                 var resultMsg = ChatMessage(role: .assistant, content: "**\(result.name)** → \(String(result.output.prefix(500)))")
@@ -634,7 +643,10 @@ class TestServer {
                 toolMsg.toolCallId = result.id
                 toolMsg.toolName = result.name
                 var mediaRef: ChatMediaRef? = nil
-                if result.output.contains(AgentMediaInline.mediaRefMarker) {
+                if let images = result.images {
+                    previews.insert(images, for: toolMsg.id)
+                    toolMsg.content = result.output
+                } else if result.output.contains(AgentMediaInline.mediaRefMarker) {
                     let asked = tc.arguments["prompt"] ?? tc.arguments["text"] ?? ""
                     let (caption, ref) = AgentMediaInline.splitMediaRef(result.output, prompt: asked)
                     toolMsg.content = caption

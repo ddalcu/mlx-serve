@@ -13,6 +13,7 @@ enum ChatMode: String, Codable {
 enum AgentToolKind: String, Codable, CaseIterable, Sendable {
     case shell
     case readFile
+    case viewImage
     case writeFile
     case editFile
     case searchFiles
@@ -40,6 +41,7 @@ enum AgentToolKind: String, Codable, CaseIterable, Sendable {
         switch self {
         case .shell: "terminal"
         case .readFile: "doc.text"
+        case .viewImage: "photo.on.rectangle"
         case .writeFile: "doc.text.fill"
         case .editFile: "pencil"
         case .searchFiles: "magnifyingglass"
@@ -65,6 +67,7 @@ enum AgentToolKind: String, Codable, CaseIterable, Sendable {
         switch self {
         case .shell: "Shell"
         case .readFile: "Read File"
+        case .viewImage: "View Image"
         case .writeFile: "Write File"
         case .editFile: "Edit File"
         case .searchFiles: "Search Files"
@@ -124,7 +127,7 @@ enum AgentToolGroup: String, CaseIterable, Sendable {
 
     var tools: [AgentToolKind] {
         switch self {
-        case .files: [.readFile, .writeFile, .editFile, .searchFiles, .listFiles, .cwd]
+        case .files: [.readFile, .viewImage, .writeFile, .editFile, .searchFiles, .listFiles, .cwd]
         case .shell: [.shell, .listProcesses, .readProcessOutput, .killProcess]
         case .web: [.browse, .webSearch]
         case .media: [.generateImage, .generateSpeech, .generateMusic, .generateSound, .generateVideo]

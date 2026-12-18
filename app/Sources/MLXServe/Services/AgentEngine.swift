@@ -16,6 +16,21 @@ protocol MCPToolRouting {
 @MainActor
 enum AgentEngine {
 
+    /// Transient, scoped to one agent loop. Only the last two inspections
+    /// carry pixels. Older tool replies keep their captions and call IDs.
+    struct ImagePreviews {
+        private var entries: [(UUID, [ChatImage])] = []
+
+        mutating func insert(_ images: [ChatImage], for id: UUID) {
+            if entries.count == 2 { entries.removeFirst() }
+            entries.append((id, images))
+        }
+
+        subscript(id: UUID) -> [ChatImage]? {
+            entries.first { $0.0 == id }?.1
+        }
+    }
+
     // MARK: - Token Estimation
 
     /// Rough token estimation: ~4 bytes per token (no tokenizer needed).
@@ -94,7 +109,8 @@ enum AgentEngine {
         contextLength: Int,
         maxTokens: Int,
         buildMultimodalContent: ((String, ChatMessage) -> Any)? = nil,
-        historyImages: Bool = false
+        historyImages: Bool = false,
+        previews: ImagePreviews = ImagePreviews()
     ) -> [[String: Any]] {
 
         let allMessages = ContextCompaction.activeMessages(allMessages)
@@ -168,7 +184,8 @@ enum AgentEngine {
             if msg.failedRetry { continue }
             if msg.isLegacyFailure { continue }
 
-            let cost = tokenCostForMessage(msg, withImages: sendsImages)
+            let previewCount = buildMultimodalContent == nil ? 0 : (previews[msg.id]?.count ?? 0)
+            let cost = tokenCostForMessage(msg, withImages: sendsImages) + previewCount * imageTokenEstimate
             if cost > remainingBudget { break }
             remainingBudget -= cost
             includeStartIdx = i
@@ -242,11 +259,14 @@ enum AgentEngine {
                 // Cut only where the cut saves more than its marker adds, so a cut result is always shorter.
                 let dropped = msg.content.count - limit
                 let marker = Self.toolResultCutMarker(dropped: max(dropped, 0))
-                history.append([
-                    "role": "tool",
-                    "tool_call_id": callId,
-                    "content": dropped > marker.count ? String(msg.content.prefix(limit)) + marker : msg.content,
-                ])
+                let text = dropped > marker.count ? String(msg.content.prefix(limit)) + marker : msg.content
+                var content: Any = text
+                if let images = previews[msg.id], let multimodal = buildMultimodalContent {
+                    var preview = msg
+                    preview.images = images
+                    content = multimodal(text, preview)
+                }
+                history.append(["role": "tool", "tool_call_id": callId, "content": content])
                 continue
             }
             if msg.role == .system { continue }
@@ -521,6 +541,8 @@ enum AgentEngine {
         let id: String
         let name: String
         var output: String
+        /// Pixel previews returned by `viewImage` for the current agent loop.
+        var images: [ChatImage]? = nil
         /// Handle of a background process this call started/adopted (a `shell`
         /// with `run_in_background:"true"`, or the foreground backstop). Flows up
         /// to the chat tool-call card so it can show a kill X. nil otherwise.
@@ -752,6 +774,7 @@ enum AgentEngine {
         // Captures the handle of any background process the shell tool starts or
         // adopts this call, so it can ride back on ToolResult.backgroundHandle.
         let handleBox = ProcessHandleBox()
+        var images: [ChatImage]? = nil
         if repetition.isBlocked(name: tc.name, arguments: tc.arguments, iteration: iteration) {
             output = toolBlockMessage(for: tc.name)
         } else if let mcpRouter, mcpRouter.owns(toolName: tc.name) {
@@ -762,6 +785,29 @@ enum AgentEngine {
                 ? await mcpRouter.executeToolCall(
                     name: tc.name, arguments: tc.arguments, rawArguments: tc.rawArguments)
                 : mcpDisabledRefusal(name: tc.name)
+        } else if name == "viewImage" {
+            // Image inspection returns pixels alongside its caption, so it
+            // cannot use the string-only ToolHandler registry. Decode off the
+            // main actor so large images and overlays do not stall the UI.
+            let missing = missingRequiredParams(for: name, arguments: tc.arguments)
+            if !missing.isEmpty {
+                output = "Error: \(name) missing required params: \(missing.joined(separator: ", ")). Example: \(toolExample(for: name))"
+            } else {
+                let parameters = tc.arguments
+                let directory = workingDirectory
+                do {
+                    let inspection = try await Task.detached(priority: .userInitiated) {
+                        try ViewImageHandler().read(parameters: parameters, workingDirectory: directory)
+                    }.value
+                    output = inspection.caption
+                    images = inspection.images
+                } catch {
+                    let argsDesc = parameters.isEmpty
+                        ? "none"
+                        : parameters.map { "\($0.key)=\($0.value.prefix(30))" }.joined(separator: ", ")
+                    output = "Error: \(error.localizedDescription). You sent args: [\(argsDesc)]. Example: \(toolExample(for: name))"
+                }
+            }
         } else {
             output = await executeBuiltinTool(tc, name: name, workingDirectory: &workingDirectory,
                                               agentMemory: agentMemory, documentIndex: documentIndex,
@@ -772,7 +818,8 @@ enum AgentEngine {
         // Apply warning if near repetition threshold (raw name — see above).
         // No-ops on a "BLOCKED:" output, so blocked calls pass through unchanged.
         let warned = repetition.applyWarning(name: tc.name, arguments: tc.arguments, output: output)
-        return ToolResult(id: tc.id, name: name, output: warned, backgroundHandle: handleBox.handle)
+        return ToolResult(id: tc.id, name: name, output: warned,
+                          images: images, backgroundHandle: handleBox.handle)
     }
 
     /// Dispatch a built-in (non-MCP) tool: cwd, param validation, then the
@@ -1090,7 +1137,14 @@ enum AgentEngine {
     static func dumpDebugRequest(messages: [[String: Any]], maxTokens: Int) {
         do {
             let debugPath = NSString(string: "~/.mlx-serve/last-agent-request.json").expandingTildeInPath
-            let messagesData = try JSONSerialization.data(withJSONObject: messages, options: .prettyPrinted)
+            // Never persist workspace previews in the diagnostic request.
+            let safeMessages = messages.map { message in
+                guard message["role"] as? String == "tool", message["content"] is [[String: Any]] else { return message }
+                var copy = message
+                copy["content"] = "[image preview omitted]"
+                return copy
+            }
+            let messagesData = try JSONSerialization.data(withJSONObject: safeMessages, options: .prettyPrinted)
             let messagesStr = String(data: messagesData, encoding: .utf8) ?? "[]"
             let debugJSON = """
             {

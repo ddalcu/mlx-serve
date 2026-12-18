@@ -66,6 +66,7 @@ enum ToolCallDisplay {
         "cwd": "path",
         "writeFile": "path",
         "readFile": "path",
+        "viewImage": "path",
         "editFile": "path",
         "searchFiles": "pattern",
         "listFiles": "path",

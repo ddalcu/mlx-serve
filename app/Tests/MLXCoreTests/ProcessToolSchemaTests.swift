@@ -23,12 +23,12 @@ final class ProcessToolSchemaTests: XCTestCase {
     }
 
     func testToolCountIncludesNewProcessTools() {
-        // 11 base (shell, cwd, writeFile, readFile, editFile, searchFiles,
+        // 12 base (shell, cwd, writeFile, readFile, viewImage, editFile, searchFiles,
         // listFiles, browse, webSearch, saveMemory, createTask) + 3 process
         // (killProcess, readProcessOutput, listProcesses) + 5 media
         // (generate_image, generate_speech, generate_music, generate_sound,
-        // generate_video) = 19.
-        XCTAssertEqual(defs().count, 19)
+        // generate_video) = 20.
+        XCTAssertEqual(defs().count, 20)
     }
 
     /// The four media-generation tools, each with exactly one required argument

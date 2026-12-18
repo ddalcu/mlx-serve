@@ -23,7 +23,7 @@ enum ApprovalPolicy {
 
     /// Tools that only read/observe — safe to auto-allow at every autonomy level.
     static let readOnlyTools: Set<String> = [
-        "readFile", "searchFiles", "listFiles", "browse", "webSearch", "cwd",
+        "readFile", "viewImage", "searchFiles", "listFiles", "browse", "webSearch", "cwd",
         "searchDocuments", "listProcesses",
     ]
 

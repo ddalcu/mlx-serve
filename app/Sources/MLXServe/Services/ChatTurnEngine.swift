@@ -1042,6 +1042,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         // bound a model that just calls again next round. This token identifies
         // the turn for every round below.
         let mediaTurn = UUID()
+        var previews = AgentEngine.ImagePreviews()
         if mediaProgressSessionId == sessionId {
             mediaProgress = nil
             mediaProgressSessionId = nil
@@ -1068,7 +1069,12 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             try Task.checkCancellation()
             // Tools switched off mid-turn withdraw the OFFER; the system prompt
             // stays the turn's, so it never claims a folder that is not there.
-            let config = turnConfig.revokingTools(ledger.toolsRevoked(session: sessionId))
+            var enabled = turnConfig.revokingTools(ledger.toolsRevoked(session: sessionId))
+            // Keep workspace image previews on this Mac.
+            let canInspect = server.chatIsLocal && !appState.useAppleModel && AgentComposer.seesImages(appState: appState)
+            if !canInspect { enabled.tools.remove(.viewImage) }
+            let config = enabled
+            let currentPreviews = canInspect ? previews : AgentEngine.ImagePreviews()
 
             // Session deleted mid-turn → the turn is orphaned. Bail before
             // issuing another request: with the session gone every append
@@ -1096,7 +1102,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                         Self.buildMultimodalContent(text: text, images: msg.images ?? [], videos: msg.videos ?? [],
                                                     audio: msg.audio ?? [], serverPreprocess: useServerPreprocess)
                     },
-                    historyImages: useServerPreprocess
+                    historyImages: useServerPreprocess, previews: currentPreviews
                 )
             }
             let history = buildHistory(session(sessionId)?.messages ?? [])
@@ -1552,7 +1558,10 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                 // Produced tracks and clips ride a PATH, not bytes, for the same
                 // reason — see ChatMediaRef.
                 var pendingMediaRef: ChatMediaRef? = nil
-                if (result.name == "browse" || result.name == "generate_image")
+                if let images = result.images {
+                    previews.insert(images, for: toolMsg.id)
+                    toolMsg.content = result.output
+                } else if (result.name == "browse" || result.name == "generate_image")
                     && result.output.contains(AgentMediaInline.jpegDataURIMarker) {
                     let (_, jpeg) = AgentMediaInline.splitInlineImage(result.output)
                     let chatImage = jpeg.map { ChatImage(data: $0) }
