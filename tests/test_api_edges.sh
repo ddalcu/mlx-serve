@@ -142,6 +142,13 @@ want = raw[:raw.index(early)]
 for stops in ([late, early], [early, late]):
     ns, st = completions(stops, False), completions(stops, True)
     print(f"{'ok' if ns == st == want else 'bad'}|completions: stops {stops!r}, want {want!r}, non-stream {ns!r}, stream {st!r}")
+# A nested stop can finish on an earlier token even though the outer stop starts first.
+outer, inner = raw[:16], raw[1:3]
+want = completions(inner, True)
+assert want, f"expected a prefix before the nested stop {inner!r} in {raw!r}"
+for stops in ([outer, inner], [inner, outer]):
+    ns, st = completions(stops, False), completions(stops, True)
+    print(f"{'ok' if ns == st == want else 'bad'}|completions: nested stops {stops!r}, want {want!r}, non-stream {ns!r}, stream {st!r}")
 PY
 python3 "$WORK/stop_stream.py" "$BASE" > "$WORK/stop_stream.out" 2>&1 || bad "stop stream script" "$(tail -3 "$WORK/stop_stream.out")"
 while IFS='|' read -r verdict name; do

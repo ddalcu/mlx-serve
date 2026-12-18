@@ -457,11 +457,30 @@ fn handleNonStreamingCompletion(
     const raw_text = try decodeTokens(allocator, lm, tok, result.token_ids, false);
     defer allocator.free(raw_text);
 
+    var replay: std.ArrayList(u8) = .empty;
+    defer replay.deinit(allocator);
     var final_text: []const u8 = raw_text;
     var finish_reason = result.finish_reason;
     if (stopSequenceCut(raw_text, raw_text.len, stop_sequences)) |cut| {
         final_text = raw_text[0..cut.index];
         finish_reason = "stop";
+        // Only a stop nested strictly inside this one can start later but finish earlier.
+        // Resolve that race at token boundaries, just as the stream sees it.
+        for (stop_sequences) |stop| {
+            if (stop.len == 0 or stop.len + 2 > cut.matched.len or std.mem.indexOf(u8, cut.matched[1 .. cut.matched.len - 1], stop) == null) continue;
+            var emitted: usize = 0;
+            for (result.token_ids) |id| {
+                try decodeTokenAppend(allocator, lm, tok, id, &replay);
+                const end = replay.items.len - utf8TrailingIncomplete(replay.items[emitted..]);
+                if (end == emitted) continue;
+                if (stopSequenceCut(replay.items[0..end], end - emitted, stop_sequences)) |first| {
+                    final_text = replay.items[0..first.index];
+                    break;
+                }
+                emitted = end;
+            }
+            break;
+        }
     }
 
     const elapsed_ms = timer.read() / std.time.ns_per_ms;
