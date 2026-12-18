@@ -118,13 +118,22 @@ pub fn forward(
     var wp_pre: ?Array = null;
     if (w.qkv_proj.w.ctx != null) {
         const all = try w.qkv_proj.forward(sc, input);
-        q_raw = try sc.slice(all, 2, 0, q_dim);
-        k_raw = try sc.slice(all, 2, q_dim, q_dim + kv_dim);
-        v_raw = try sc.slice(all, 2, q_dim + kv_dim, q_dim + 2 * kv_dim);
+        // cuDNN reads 16 bytes at a time. The indexer's four BF16 weights leave alternate rows misaligned.
+        const qkv_end = q_dim + 2 * kv_dim;
+        const qkv = if (w.qkv_includes_idx and b * t > 1 and
+            mlx.cudaAvailable() and mlx.streamOnGpuDevice(sc.s) and
+            (@as(usize, @intCast(mlx.getShape(all)[2])) * mlx.mlx_array_itemsize(all)) % 16 != 0)
+        blk: {
+            const rows = try sc.slice(all, 2, 0, qkv_end);
+            var packed_rows = mlx.mlx_array_new();
+            break :blk try sc.res(mlx.mlx_contiguous(&packed_rows, rows, false, sc.s), &packed_rows);
+        } else all;
+        q_raw = try sc.slice(qkv, 2, 0, q_dim);
+        k_raw = try sc.slice(qkv, 2, q_dim, q_dim + kv_dim);
+        v_raw = try sc.slice(qkv, 2, q_dim + kv_dim, qkv_end);
         if (w.qkv_includes_idx) {
-            const o_ik = q_dim + 2 * kv_dim;
-            ik_raw_pre = try sc.slice(all, 2, o_ik, o_ik + d_idx);
-            wp_pre = try sc.slice(all, 2, o_ik + d_idx, o_ik + d_idx + h_idx);
+            ik_raw_pre = try sc.slice(all, 2, qkv_end, qkv_end + d_idx);
+            wp_pre = try sc.slice(all, 2, qkv_end + d_idx, qkv_end + d_idx + h_idx);
         }
     } else {
         q_raw = try w.wq.forward(sc, input);
