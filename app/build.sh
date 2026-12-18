@@ -209,6 +209,8 @@ build_engine() {
     # Stage libllama (llama.cpp GGUF engine) before the Zig build links against it.
     echo "→ Fetching libllama..."
     bash "$PROJECT_ROOT/scripts/fetch-llama.sh"
+    echo "→ Fetching Sushi's engine dylib..."
+    bash "$PROJECT_ROOT/scripts/fetch-sushi.sh"
     # Build the pinned mlx + mlx-c submodules into lib/mlx (NAX kernels enabled —
     # the brew bottle ships without them). Idempotent: no-op when the stage
     # matches the pinned SHAs. Needs full Xcode (Metal Toolchain), so it runs
@@ -419,6 +421,7 @@ if [ "$FAST_DEV" = "1" ] \
    && [ -f "$CONTENTS/Frameworks/mlx.metallib" ] \
    && [ ! "$MLX_STAGE_LIB/libmlxc.dylib" -nt "$CONTENTS/Frameworks/libmlxc.dylib" ] \
    && [ ! "$PROJECT_ROOT/lib/llama/lib/libllama.dylib" -nt "$CONTENTS/Frameworks/libllama.dylib" ] \
+   && [ ! "$PROJECT_ROOT/lib/sushi/libsushi_engine.dylib" -nt "$CONTENTS/Frameworks/libsushi_engine.dylib" ] \
    && codesign --verify "$CONTENTS/Frameworks/"*.dylib 2>/dev/null; then
     STAGE_FRAMEWORKS=0
     echo "→ Reusing bundled frameworks (FAST_DEV)"
@@ -445,6 +448,12 @@ if [ "$STAGE_FRAMEWORKS" = "1" ]; then
     # libllama (llama.cpp GGUF engine) — single self-contained dylib staged by
     # scripts/fetch-llama.sh. Bundled + signed exactly like the others.
     [ -f "$PROJECT_ROOT/lib/llama/lib/libllama.dylib" ] && cp "$PROJECT_ROOT/lib/llama/lib/libllama.dylib" "$CONTENTS/Frameworks/"
+
+    # Sushi's engine (scripts/fetch-sushi.sh), dlopened by mlx-serve for STQ packs. It finds sushi.metallib beside
+    # itself and loads the bundled libwebp from @loader_path. Re-signed with the others below.
+    for slib in libsushi_engine.dylib sushi.metallib; do
+        cp "$PROJECT_ROOT/lib/sushi/$slib" "$CONTENTS/Frameworks/"
+    done
 
     # SwiftOGG's binary deps: YbridOpus + YbridOgg dynamic frameworks (libopus +
     # libogg). VoicePreprocessor uses them to decode Telegram Ogg/Opus voice notes,

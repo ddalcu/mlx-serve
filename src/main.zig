@@ -164,9 +164,9 @@ fn printUsage(io: std.Io) void {
         \\                      Serve an adapter as its own model named <alias>
         \\                      beside the base (one resident base, repeatable;
         \\                      request model "<alias>")
-        \\  --glp <file>        Steer the model with a GLP control vector (a GGUF of
-        \\                      per-layer directions, project mode, applied at each
-        \\                      layer's output); needs --model
+        \\  --glp <file>        Arm a GLP control vector (a GGUF of per-layer
+        \\                      directions, project mode, applied at each layer's
+        \\                      output) for requests to "<model>+glp"; needs --model
         \\  --glp-alpha <x>     Override the vector's glp.alpha_default (needs --glp)
         \\  --serve             Start HTTP server mode (the default unless --prompt)
         \\  --host <ip>         IPv4 bind address or localhost (default: 0.0.0.0 —

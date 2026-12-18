@@ -190,6 +190,9 @@ jobs:
       - name: Fetch libllama (llama.cpp GGUF engine)
         run: bash scripts/fetch-llama.sh
 
+      - name: Fetch Sushi's engine dylib (STQ packs)
+        run: bash scripts/fetch-sushi.sh
+
       # Same key as ci.yml, so a tag build restores what main's CI already compiled.
       - name: Cache Zig build artifacts
         uses: actions/cache@v4
@@ -299,6 +302,10 @@ jobs:
           # libllama (llama.cpp GGUF engine) — single self-contained dylib staged
           # by scripts/fetch-llama.sh, install-name @rpath/libllama.dylib.
           [ -f "lib/llama/lib/libllama.dylib" ] && cp "lib/llama/lib/libllama.dylib" "$STAGING/lib/"
+
+          # Sushi's engine (scripts/fetch-sushi.sh), dlopened as @rpath/libsushi_engine.dylib for STQ packs; the
+          # binary's @executable_path/lib rpath finds it here, and it finds sushi.metallib and libwebp beside it.
+          cp lib/sushi/libsushi_engine.dylib lib/sushi/sushi.metallib "$STAGING/lib/"
 
           install_name_tool -change \
             @rpath/libmlxc.dylib \
@@ -427,6 +434,10 @@ jobs:
           # libllama (llama.cpp GGUF engine) — single self-contained dylib staged
           # by scripts/fetch-llama.sh, install-name @rpath/libllama.dylib.
           [ -f "lib/llama/lib/libllama.dylib" ] && cp "lib/llama/lib/libllama.dylib" "$CONTENTS/Frameworks/"
+
+          # Sushi's engine (scripts/fetch-sushi.sh), dlopened for STQ packs; signed with the Frameworks below.
+          # Mirrors app/build.sh.
+          cp lib/sushi/libsushi_engine.dylib lib/sushi/sushi.metallib "$CONTENTS/Frameworks/"
 
           # YbridOpus + YbridOgg dynamic frameworks (libopus/libogg) pulled by the
           # SwiftOGG SPM dep — VoicePreprocessor uses them to decode Telegram

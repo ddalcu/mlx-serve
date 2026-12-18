@@ -164,6 +164,9 @@ pub const Metrics = struct {
     /// Post-cache tail the in-flight prefill will forward, same scale as
     /// `prefill_tokens_live`; 0 when idle.
     prefill_tokens_expected: Gauge,
+    /// Server monotonic ms when the sampler last set the live token gauges: a client divides their change by this
+    /// clock's, not its own poll times, which alias against the 2 s sampler.
+    live_sampled_ms: Gauge,
     // Slots currently in prefill. Flips as soon as prefill starts, so the panel
     // can name the phase without waiting for the first chunk's token count.
     requests_prefilling: Gauge,
@@ -240,6 +243,7 @@ pub const Metrics = struct {
             .generation_tokens_live = Gauge.init(),
             .prefill_tokens_live = Gauge.init(),
             .prefill_tokens_expected = Gauge.init(),
+            .live_sampled_ms = Gauge.init(),
             .requests_prefilling = Gauge.init(),
             .mlx_active_bytes = Gauge.init(),
             .mlx_cache_bytes = Gauge.init(),
@@ -612,6 +616,7 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
             "\"gpu_utilization_pct\":{d}," ++
             "\"memory_mb\":{d}," ++
             "\"process_start_time_seconds\":{d}," ++
+            "\"live_sampled_ms\":{d}," ++
             "\"generation_tokens_live\":{d}," ++
             "\"prefill_tokens_live\":{d}," ++
             "\"prefill_tokens_expected\":{d}," ++
@@ -639,6 +644,7 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
             m.gpu_utilization_pct.load(),
             m.memory_mb.load(),
             m.process_start_time_seconds.load(),
+            m.live_sampled_ms.load(),
             m.generation_tokens_live.load(),
             m.prefill_tokens_live.load(),
             m.prefill_tokens_expected.load(),
@@ -1165,6 +1171,7 @@ test "renderJson emits valid JSON with correct structure" {
     m.requests_success_total.inc();
     m.prompt_tokens_total.add(100);
     m.generation_tokens_live.set(55);
+    m.live_sampled_ms.set(123_456);
     m.ttft_ns.observe(50_000_000); // 50ms
 
     var buf: [64 * 1024]u8 = undefined;
@@ -1182,6 +1189,7 @@ test "renderJson emits valid JSON with correct structure" {
     try testing.expect(std.mem.indexOf(u8, out, "\"requests_success_total\":1") != null);
     try testing.expect(std.mem.indexOf(u8, out, "\"prompt_tokens_total\":100") != null);
     try testing.expect(std.mem.indexOf(u8, out, "\"generation_tokens_live\":55") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "\"live_sampled_ms\":123456") != null);
     try testing.expect(std.mem.indexOf(u8, out, "\"time_to_first_token_seconds\"") != null);
     try testing.expect(std.mem.indexOf(u8, out, "\"bucket_counts\"") != null);
 }

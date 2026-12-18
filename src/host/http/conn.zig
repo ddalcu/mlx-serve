@@ -93,6 +93,8 @@ pub const Conn = struct {
     /// The current request's LoRA adapter (`--lora-module` alias named as the `model`, hashed at launch):
     /// stamped by the router off the raw client string, read by every submit surface. 0 = the base model.
     adapter_id: u64 = 0,
+    /// The current request named the model's `+glp` variant (`request_model.glpBase`), stamped by the router.
+    glp: bool = false,
     /// The id the current request named when the registry did not know it and the router fell back to the default,
     /// borrowed from the router's frame; null when the request named a registered model or none.
     fallback_from: ?[]const u8 = null,

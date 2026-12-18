@@ -253,6 +253,8 @@ pub const SubmitParams = struct {
     /// The request's LoRA adapter (`--lora-module` alias, `sdk/weights/lora.zig` `serverAdapterId`): the
     /// engine stamps it onto the plugin forward, and it keys the slot's cache variant. 0 = the base model.
     adapter_id: u64 = 0,
+    /// The request named the model's `+glp` variant: steered with the vector its load armed (`abi.Forward.glp`).
+    glp: bool = false,
     /// A spoken reply (the model's `SpeechFacts`); null = text only.
     speech: ?@import("../../sdk/request/speech.zig").Request = null,
     /// Wave 1.A: per-request override of the process-default KV-cache quant

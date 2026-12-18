@@ -9,6 +9,7 @@ const rp_mod = @import("../../sdk/grammar/protocol.zig");
 const drafter_mod = @import("../../plugins/gemma4/assistant_drafter.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const prefix_cache_mod = @import("cache/prefix_cache.zig");
+const glp = @import("../../sdk/weights/glp.zig");
 const metrics_mod = @import("../../host/metrics/metrics.zig");
 const params_mod = @import("../../host/gpu_thread/params.zig");
 const model_registry_mod = @import("../../host/registry/registry.zig");
@@ -398,7 +399,7 @@ pub const Slot = struct {
             .prompt_logprobs = params.prompt_logprobs,
             .prompt_logprobs_buf = .empty,
             .skip_prefix_cache = params.prompt_logprobs,
-            .cache_variant = if (params.ablation) |a| a.key else params.adapter_id,
+            .cache_variant = (if (params.ablation) |a| a.key else params.adapter_id) ^ (if (params.glp) glp.cache_variant else 0),
             .priority = params.priority,
         };
 
@@ -419,6 +420,7 @@ pub const Slot = struct {
             .kv_attn_verify_fused = params.kv_attn_verify_fused,
             .ablation = params.ablation,
             .adapter_id = params.adapter_id,
+            .glp = params.glp,
         };
 
         return slot;
@@ -778,4 +780,22 @@ test "a slot reads and writes its model's prefix cache, or the one its request b
     const none = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
     defer none.deinit();
     try testing.expect(none.prefix_cache == null);
+}
+
+test "a +glp request keys its own prefix-cache variant and asks its forwards to steer; a plain one does neither" {
+    const testing = std.testing;
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    lm.prefix_cache = null;
+    var cfg: ModelConfig = .{};
+    cfg.num_hidden_layers = 0;
+    var params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1 };
+    const plain = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer plain.deinit();
+    params.glp = true;
+    const steered = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer steered.deinit();
+    try testing.expect(!plain.ctx.glp and plain.cache_variant == 0);
+    try testing.expect(steered.ctx.glp and steered.cache_variant != 0);
 }

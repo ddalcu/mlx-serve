@@ -1,6 +1,6 @@
 //! The trunk's routed experts streamed from the pack as downloaded (the `stream_experts` setting: `Streamed.openPack`,
-//! the `Routed` trunk arm), over tiny packs (MXFP8 linears, affine 6-bit routed experts, BF16 embedding / head /
-//! compressor / indexer keys, F32 hyper-connections, no Engram, no DSpark), against the same experts held in memory.
+//! the `Routed` trunk arm), over tiny packs (MXFP8 linears, affine 6-bit or MXFP4 routed experts, BF16 embedding /
+//! head / compressor / indexer keys, F32 hyper-connections, no Engram, no DSpark), against the same experts in memory.
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
@@ -35,7 +35,7 @@ const Geo = struct { d: usize, inter: usize, ratios: []const u8, kv_sources: []c
 const tiny: Geo = .{ .d = 128, .inter = 128, .ratios = &.{ 0, 0, 2, 2, 2, 1, 1, 1 }, .kv_sources = &.{ 2, 5 }, .index_sources = &.{ 2, 5, 7 } };
 
 /// The tiny pack's tensors (the geometry of `fixture.v41Weights`, in the repack layout).
-fn repackWeights(a: std.mem.Allocator, seed: u64, geo: Geo, n_experts: u32) ![]u8 {
+fn repackWeights(a: std.mem.Allocator, seed: u64, geo: Geo, n_experts: u32, fp4: bool) ![]u8 {
     const d = geo.d;
     const hd = 64;
     const ql = 64;
@@ -94,9 +94,12 @@ fn repackWeights(a: std.mem.Allocator, seed: u64, geo: Geo, n_experts: u32) ![]u
         try p.mxfp8(try at(&buf, pfx, "ffn.shared_experts.w2"), &.{d}, inter);
         // The routed experts as mlx-lm stacks them, every expert's rows in one tensor: affine 6-bit at group 64, which the
         // in-memory decode's fused affine kernel (2, 3, 4 and 8 bits, `ffnDecode`, no streamed twin) declines.
-        try p.affine(try at(&buf, pfx, "ffn.experts.w1"), &.{ e, inter }, d, 6, 64);
-        try p.affine(try at(&buf, pfx, "ffn.experts.w3"), &.{ e, inter }, d, 6, 64);
-        try p.affine(try at(&buf, pfx, "ffn.experts.w2"), &.{ e, d }, inter, 6, 64);
+        // `fp4`: the release's MXFP4 experts instead.
+        for ([_][]const u8{ "ffn.experts.w1", "ffn.experts.w3", "ffn.experts.w2" }, 0..) |name, j| {
+            const out: u64 = if (j == 2) d else inter;
+            const in: u64 = if (j == 2) inter else d;
+            if (fp4) try p.mxfp4(try at(&buf, pfx, name), &.{ e, out }, in) else try p.affine(try at(&buf, pfx, name), &.{ e, out }, in, 6, 64);
+        }
     }
     return p.bytes();
 }
@@ -170,11 +173,16 @@ fn topOf(row: []const f32) u32 {
 test "deepseek_v41 streamed: the trunk with its experts streamed from the pack (stream_experts) is bit-equal to its in-memory banks" {
     if (!streamed_w.built or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     // 8 experts: the prompt's gathers take the sorted row-block kernels (60 pairs, 7 a row); 32: the per-pair ones.
-    try streamedParity(8);
-    try streamedParity(32);
+    try streamedParity(8, false);
+    try streamedParity(32, false);
 }
 
-fn streamedParity(n_experts: u32) !void {
+test "deepseek_v41 streamed: the release's MXFP4 experts streamed from the pack are bit-equal to its in-memory banks" {
+    if (!streamed_w.built or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    try streamedParity(8, true);
+}
+
+fn streamedParity(n_experts: u32, fp4: bool) !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -183,7 +191,7 @@ fn streamedParity(n_experts: u32) !void {
     defer tmp.cleanup();
     const cfg = try std.mem.replaceOwned(u8, a, config_json, "\"swiglu_limit\": 1.0", "\"swiglu_limit\": 10.0");
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = try std.mem.replaceOwned(u8, a, cfg, "\"n_routed_experts\": 8,", try std.fmt.allocPrint(a, "\"n_routed_experts\": {d},", .{n_experts})) });
-    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = try repackWeights(a, 41, tiny, n_experts) });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = try repackWeights(a, 41, tiny, n_experts, fp4) });
     var buf: [512]u8 = undefined;
     const dir = try a.dupe(u8, buf[0..try tmp.dir.realPath(io, &buf)]);
     const vocab = 96;

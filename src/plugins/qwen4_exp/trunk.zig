@@ -10,6 +10,7 @@ const model = @import("../../sdk/config/model.zig");
 const qwen4_mod = @import("qwen4_exp.zig");
 const mtp = @import("mtp.zig");
 const distributed_mod = @import("../../engines/mlx/cluster/distributed.zig");
+const abi = @import("../../abi/plugin.zig");
 const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
 const ForwardCtx = @import("../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const MoeLayerWeights = @import("../../engines/mlx/layer_weights.zig").MoeLayerWeights;
@@ -66,15 +67,18 @@ pub const Trunk = struct {
     qwen4_stream_f32: bool = false,
     /// The launch's GLP vector, steered out of each layer's post-layer stream (`glp.zig`); null = none armed.
     glp: ?@import("glp.zig").Glp = null,
+    /// The forward running now is a `+glp` request's (`abi.Forward.steered`): only then does `glp` steer.
+    glp_on: bool = false,
     qsa_consts: QsaBlockConsts = .{},
     qsa_pooled_rope: QsaPooledRope = .{},
     /// Bumped by every forward entry that can reach QSA; keys the per-forward QSA scratch.
     fwd_gen: u64 = 0,
     /// Test meter: how many times `qsaScoreBank` built or extended its transposed operand.
     qsa_score_bank_builds: usize = 0,
-    /// Pipeline rank 0: the worker holding the later layers; tensor rank 0: the worker holding the other expert slices.
+    /// Pipeline rank 0: the worker holding the later layers.
     dist_peer: ?*distributed_mod.Peer = null,
-    dist_tp: ?*distributed_mod.Peer = null,
+    /// Tensor split, every rank: the group's sum of each MoE layer's partial, taken in the graph (`moeTensorParallel`).
+    tp: ?abi.DistOps = null,
 
     compiled_moe_routing: ?mlx.mlx_closure = null,
     compiled_gdn_gate: ?mlx.mlx_closure = null,
@@ -290,7 +294,6 @@ pub const Trunk = struct {
     pub const moeVerifyRows = @import("trunk/moe.zig").moeVerifyRows;
     pub const moeMLP = @import("trunk/moe.zig").moeMLP;
     pub const moeTensorParallel = @import("trunk/moe.zig").moeTensorParallel;
-    pub const moeExpertsRouted = @import("trunk/moe.zig").moeExpertsRouted;
     pub const moeMLP2WithRouter = @import("trunk/moe.zig").moeMLP2WithRouter;
     pub const moeDecodeGatherQmv = @import("trunk/moe.zig").moeDecodeGatherQmv;
     pub const moeCudaDecode = @import("trunk/moe.zig").moeCudaDecode;

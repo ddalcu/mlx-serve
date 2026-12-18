@@ -6,6 +6,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../util/log.zig");
 const json_text = @import("../util/json_text.zig");
 const plugin_config = @import("../../engines/mlx/plugin/config.zig");
+const sdk_plugin = @import("../plugin.zig");
 const abi = @import("../../abi/plugin.zig");
 const mlx_gguf = @import("../quant/gguf/claim.zig");
 const glm_adapt = @import("../../engines/mlx/load/glm_adapt.zig");
@@ -1768,7 +1769,14 @@ fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
         const path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{model_dir});
         defer allocator.free(path);
 
-        const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
+        const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => open_params: {
+                const p_path = try std.fmt.allocPrint(allocator, "{s}/params.json", .{model_dir});
+                defer allocator.free(p_path);
+                break :open_params try std.Io.Dir.openFileAbsolute(io, p_path, .{});
+            },
+            else => return err,
+        };
         defer file.close(io);
 
         var read_buf: [4096]u8 = undefined;
@@ -2500,8 +2508,13 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
     const root = qwenAsrThinker(outer) orelse outer;
     var config = ModelConfig{};
 
-    // Detect model_type from top-level (always present)
-    var model_type: []const u8 = if (jsonField(root, "model_type")) |v| try jsonValue(.string, v) else "gemma3";
+    // Detect model_type from top-level (or inferred family markers such as raw Mistral params.json).
+    var model_type: []const u8 = if (jsonField(root, "model_type")) |v|
+        try jsonValue(.string, v)
+    else blk: {
+        const inferred = sdk_plugin.modelTypeFromObject(root);
+        break :blk if (inferred.len > 0) inferred else "gemma3";
+    };
 
     // Determine which object to read config from: text_config (nested) or root (flat).
     // Nemotron omni wraps the language tower in llm_config; the outer object has
@@ -10256,4 +10269,41 @@ test "loadModelWeights: .shard skips applyShard and enables nocache only for ten
     try std.testing.expectEqual(@as(?distributed.Shard, .{ .rank = 0, .size = 2 }), qcfg.dist_shard);
     try std.testing.expectEqual(@as(u32, 256), qcfg.moe_intermediate_size);
     try std.testing.expect(!pluginTensorNocache(&qcfg));
+}
+
+test "parseConfigWith: raw Mistral 5 params.json without model_type hands off to plugin facts instead of gemma3" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "params.json",
+        .data =
+        \\{
+        \\  "dim": 3072,
+        \\  "n_layers": 6,
+        \\  "head_dim": 256,
+        \\  "hidden_dim": 12288,
+        \\  "n_heads": 16,
+        \\  "n_kv_heads": 1,
+        \\  "vocab_size": 262144,
+        \\  "max_position_embeddings": 1048576,
+        \\  "hybrid_layer_pattern": "M-M*EM",
+        \\  "dsa": {"topk": 2048, "n_heads": 4, "head_dim": 128, "sharing": "off,off,off,full,off,off"},
+        \\  "moe": {"num_experts": 512, "num_experts_per_tok": 10, "expert_hidden_dim": 4096, "expert_latent_dim": 768},
+        \\  "gdp": {"n_qk_heads": 24, "n_v_heads": 24, "qk_head_dim": 128, "v_head_dim": 64, "conv_kernel_size": 4, "num_householder": 3}
+        \\}
+        ,
+    });
+    var pbuf: [512]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    var cfg = try parseConfig(io, a, pbuf[0..plen]);
+    defer cfg.deinit(a);
+    try std.testing.expectEqualStrings("mistral_large5", cfg.model_type);
+    try std.testing.expectEqual(@as(u32, 3072), cfg.hidden_size);
+    try std.testing.expectEqual(@as(u32, 262144), cfg.vocab_size);
+    try std.testing.expect(cfg.isMoe());
+    try std.testing.expectEqual(@as(u32, 10), cfg.num_experts_per_tok);
+    try std.testing.expectEqual(@as(?f32, 1.0), cfg.gen_temperature);
+    try std.testing.expect(cfg.plugin != null);
 }

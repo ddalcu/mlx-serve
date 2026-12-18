@@ -129,7 +129,7 @@ pub fn bindTableWith(io: std.Io, a: std.mem.Allocator, dir: []const u8, table: *
     const buf = try a.alloc(u8, 1 << 20);
     defer a.free(buf);
     var why: abi.Verdict = .{};
-    const raw = pd.readFile("config.json", buf, &why) orelse return error.ConfigUnreadable;
+    const raw = pd.readFile("config.json", buf, &why) orelse pd.readFile("params.json", buf, &why) orelse return error.ConfigUnreadable;
     const cfg = try model.mergeConfigJson(a, raw, overrides, "a trunk override");
     defer a.free(cfg);
     var pack = model_settings.settingsForPack(a, io, dir);
@@ -336,7 +336,7 @@ pub fn applyMedia(c: *ModelConfig, table: *const abi.ModelTable, p: *const abi.P
 pub fn tableDist(table: *const abi.ModelTable) ?*const abi.DistHooks {
     if (table.size < @offsetOf(abi.ModelTable, "dist") + @sizeOf(?*const abi.DistHooks)) return null;
     const d = table.dist orelse return null;
-    if (d.size < @offsetOf(abi.DistHooks, "serve") + @sizeOf(@FieldType(abi.DistHooks, "serve"))) return null;
+    if (d.size < abi.DistHooks.min_size) return null;
     return d;
 }
 
@@ -345,6 +345,13 @@ pub fn supportsTensor(config: *const ModelConfig, hosts: u32) bool {
     const b = config.plugin orelse return false;
     const d = tableDist(b.table) orelse return false;
     return d.supportsTensor(&b.parsed, hosts);
+}
+
+/// Whether `config` is served by a plugin that declares `ModelTable.dist` and supports `hosts`-way pipeline splitting.
+pub fn supportsPipeline(config: *const ModelConfig, hosts: u32) bool {
+    const b = config.plugin orelse return false;
+    const d = tableDist(b.table) orelse return false;
+    return d.supportsPipeline(&b.parsed, hosts);
 }
 
 /// The plugin's weight key filter (`WeightHooks.keep_key`), checking struct sizes safely; null when absent.
@@ -520,6 +527,18 @@ test "plugin claimant: a served type goes to its one claimant; an unserved type 
     try testing.expectEqual(@as(?*const abi.ModelTable, null), claimantIn(&one, "not_served", "{}", &dir));
     const two = [_]sdk_plugin.Entry{ .{ .plugin = .{ .name = "a", .kind = .model }, .model = &a }, .{ .plugin = .{ .name = "twin", .kind = .model }, .model = &twin } };
     try testing.expectEqual(@as(?*const abi.ModelTable, null), claimantIn(&two, "llama", "{}", &dir));
+}
+
+test "plugin claimant: every type a registered model plugin claims is served" {
+    // An arch hint inside a qwen3_asr pack, never a pack's root type.
+    const hints = [_][]const u8{"qwen3_forced_aligner"};
+    var missing: usize = 0;
+    for (registry.entries) |e| if (e.plugin.kind == .model) for (e.plugin.claims) |t| if (!served.serves(t)) {
+        if (for (hints) |h| (if (std.mem.eql(u8, h, t)) break true) else false) continue;
+        std.debug.print("{s} claims {s}, missing from served.types\n", .{ e.plugin.name, t });
+        missing += 1;
+    };
+    try testing.expectEqual(0, missing);
 }
 
 test "plugin config: the cache layout sets the sliding window, the global layers and KV sharing; embed_scale the scaling" {

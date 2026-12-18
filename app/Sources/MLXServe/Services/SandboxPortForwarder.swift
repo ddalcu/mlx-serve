@@ -33,8 +33,9 @@ enum GuestNetParser {
     struct Snapshot: Equatable {
         var ip: String?
         var ports: Set<UInt16> = []
-        /// From the guest's /proc/meminfo (kB) — feeds the tray RAM readout.
+        /// From the guest's /proc/meminfo (kB) — feeds the VM row and the balloon reclaim.
         var memTotalKB: Int?
+        var memFreeKB: Int?
         var memAvailableKB: Int?
     }
 
@@ -57,6 +58,10 @@ enum GuestNetParser {
             }
             if line.hasPrefix("MemTotal:") {
                 snap.memTotalKB = meminfoKB(line)
+                continue
+            }
+            if line.hasPrefix("MemFree:") {
+                snap.memFreeKB = meminfoKB(line)
                 continue
             }
             if line.hasPrefix("MemAvailable:") {
