@@ -579,7 +579,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     if (slot.model.config) |cfg| repro.logLine(cfg.repro_inputs, .{
         .planned = if (cfg.pinned_prefill_chunk > 0) cfg.pinned_prefill_chunk else req_prefill_chunk,
         .width = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch)),
-        .kv_bits = slot.cache.config.billBits(@intCast(slot.cache.entries.len)),
+        .kv_bits = @intCast(slot.cache.config.billBits(@intCast(slot.cache.entries.len))),
         .repeats = slot.sampling.repeats(),
         .seed = slot.sampling.seed,
         .spec = if (use_dflash) .dflash else if (use_mtp) .mtp else if (use_drafter) .drafter else if (use_pld) .pld else .off,
