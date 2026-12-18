@@ -37,6 +37,7 @@ const ssmLiveAux = @import("../../engines/mlx/ssm/group.zig").ssmLiveAux;
 const Trunk = @import("trunk.zig").Trunk;
 const attn256RandBf16 = @import("../../sdk/blocks/attention/attn256.zig").attn256RandBf16;
 const verifyLmHeadProjection = @import("../../sdk/blocks/linear/verify_projection.zig").verifyLmHeadProjection;
+const lora = @import("../../sdk/weights/lora.zig");
 const moeRouterFusedEnabled = @import("../../sdk/blocks/moe/router_kernel.zig").moeRouterFusedEnabled;
 const endMropeChunk = @import("../../engines/mlx/methods/mrope.zig").endMropeChunk;
 const qwen4Standin = @import("../../sdk/diag/standin.zig").qwen4Standin;
@@ -312,7 +313,14 @@ pub fn forwardQwen4VerifyRows(
         var joined = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(joined);
         try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 1, self.s));
-        if (try verifyLmHeadProjection(self.s, joined, self.lm_head_w, self.lm_head_s, self.lm_head_b, lmhead_widths[0..initialized])) |logits| {
+        if (try verifyLmHeadProjection(self.s, joined, self.lm_head_w, self.lm_head_s, self.lm_head_b, lmhead_widths[0..initialized])) |raw| {
+            // The `--lora` head delta is per row of the joined input, applied before the per-slot
+            // slices so every verify reads the same adjusted logits.
+            const logits = if (self.lm_head_lora.at.ctx == null) raw else blk: {
+                const adapted = try lora.addTo(raw, joined, &.{self.lm_head_lora}, self.s);
+                _ = mlx.mlx_array_free(raw);
+                break :blk adapted;
+            };
             // The block stays published for the accept side; `out_logits`
             // are views of it either way.
             self.verify_joined_logits = logits;
