@@ -1575,6 +1575,8 @@ pub const CLAMPED_RELU2_SOURCE: [:0]const u8 =
     \\  if (v > 0.0f) {
     \\    const float c = C * metal::precise::tanh(v * inv_C);
     \\    y = c * c;
+    \\  } else if (v != v) {
+    \\    y = v;
     \\  }
     \\  out[base + i] = OutT(y);
     \\}
