@@ -1382,7 +1382,11 @@ pub fn pluginSupportsTensor(config: *const model_mod.ModelConfig, size: u32) boo
 /// group's collectives (`makeDistOps`): a `ModelTable.dist` plugin, or Qwen4's expert split when `size` divides
 /// every expert evenly.
 pub fn lockstepTensor(config: *const model_mod.ModelConfig, size: u32) bool {
-    return pluginSupportsTensor(config, size) or (config.isQwen4() and config.shardUneven(size) == null);
+    if (pluginSupportsTensor(config, size)) return true;
+    if (!config.isQwen4()) return false;
+    // Rank 0 binds collectives after applyShard has validated and divided the expert widths.
+    if (config.dist_shard) |sh| return sh.size == size;
+    return config.shardUneven(size) == null;
 }
 
 /// Whether `config` supports N-rank pipeline parallelism (legacy Qwen4 or a `ModelTable.dist` plugin that serves it).
@@ -4462,4 +4466,21 @@ test "dist N-rank: ModelTable.dist plugin supports pipeline across 2, 4, 8 Macs 
     table.dist = null;
     try std.testing.expect(!pluginHasDist(&cfg) and !supportsPipeline(&cfg));
     try std.testing.expectEqual(whole, shareForRanks(g4, &cfg, whole, &.{ 256_000, 256_000, 256_000, 256_000 }));
+}
+
+test "dist N-rank: Qwen4 stays in lockstep after the host applies its expert shard" {
+    for ([_]u32{ 2, 4, 8 }) |size| {
+        var q: model_mod.ModelConfig = .{
+            .model_type = "qwen4_exp",
+            .num_experts = 256,
+            .moe_intermediate_size = 512,
+            .shared_expert_intermediate_size = 512,
+            .quant_group_size = 64,
+        };
+        try groupFits(.tensor, &q, size);
+        try std.testing.expect(lockstepTensor(&q, size));
+        try q.applyShard(try tensorPlanShard(&q, size));
+        try std.testing.expect(lockstepTensor(&q, size));
+        if (size != 2) try std.testing.expect(!lockstepTensor(&q, 2));
+    }
 }
