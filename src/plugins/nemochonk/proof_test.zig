@@ -2807,6 +2807,7 @@ test "nemochonk Shortcut Latent MoE MXFP4 sorted NAX path matches serial across 
         };
         break;
     }
+}
 
 test "nemochonk vision: Pixtral peak memory stays bounded as layers repeat" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
