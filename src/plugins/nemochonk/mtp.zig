@@ -16,6 +16,7 @@ const weights = @import("weights.zig");
 const dsa = @import("dsa.zig");
 const moe = @import("moe.zig");
 
+const MAX_LANES = @import("../../sdk/spec/mtp/mtp.zig").MAX_LANES;
 const gpa = std.heap.c_allocator;
 const Array = mlx.mlx_array;
 const Verdict = abi.Verdict;
@@ -217,10 +218,11 @@ pub fn forwardRows(
 ) !Array {
     const plugin_mod = @import("plugin.zig");
     const cfg = &m.cfg;
-    const t: c_int = mlx.getShape(ids)[1];
-    const hidden_dim: c_int = @intCast(cfg.hidden_size);
+    const ish = mlx.getShape(ids);
     const n = caches.len;
-    if (n == 0 or n > moe.UNSORTED_MAX_TOKENS) return error.MtpLaneCount;
+    if (n == 0 or ish.len != 2 or ish[0] != @as(c_int, @intCast(n)) or (n > 1 and media.ctx != null)) return error.MtpLaneCount;
+    const t: c_int = ish[1];
+    const hidden_dim: c_int = @intCast(cfg.hidden_size);
 
     // 1. Embed tokens (+ splice multimodal embeddings if present) and align `hidden_in` dtype/rank.
     var emb = try plugin_mod.embedIds(sc, m, ids);
@@ -256,15 +258,23 @@ pub fn forwardRows(
     else
         null;
 
-    var offsets: [moe.UNSORTED_MAX_TOKENS]u32 = undefined;
-    var parts: [offsets.len]Array = undefined;
-    var topk: [offsets.len]?Array = @splat(null);
-    defer for (topk[0..n]) |idx| {
+    var stack_offsets: [MAX_LANES]u32 = undefined;
+    var stack_parts: [MAX_LANES]Array = undefined;
+    var stack_topk: [MAX_LANES]?Array = undefined;
+    const offsets = if (n <= stack_offsets.len) stack_offsets[0..n] else try sc.a.alloc(u32, n);
+    defer if (n > stack_offsets.len) sc.a.free(offsets);
+    const parts = if (n <= stack_parts.len) stack_parts[0..n] else try sc.a.alloc(Array, n);
+    defer if (n > stack_parts.len) sc.a.free(parts);
+    const topk = if (n <= stack_topk.len) stack_topk[0..n] else try sc.a.alloc(?Array, n);
+    defer if (n > stack_topk.len) sc.a.free(topk);
+    @memset(topk, null);
+    defer for (topk) |idx| {
         if (idx) |st| _ = mlx.mlx_array_free(st);
     };
+    // NoPE DSA causal mask indexes the head's own KV cache length.
     for (caches, 0..) |cache, i| offsets[i] = @intCast(ops.len(cache, 0));
     const spec: config.BlockSpec = .{ .mixer = .dsa, .dsa_sharing = .full };
-    const attn_out = try dsa.forward(sc, &h.dsa_cfg, spec, &h.dsa_w, normed_attn, ops, caches, 0, offsets[0..n], topk[0..n], parts[0..n]);
+    const attn_out = try dsa.forward(sc, &h.dsa_cfg, spec, &h.dsa_w, normed_attn, ops, caches, 0, offsets, topk, parts);
     if (trace) |tr| tr.attn_out = sc.out(attn_out);
 
     const x1 = try sc.add(x, attn_out);
@@ -299,7 +309,7 @@ fn forwardHook(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     const ops = f.cache_ops orelse return Verdict.refuse(.unsupported, "nemochonk: MTP forward requires cache_ops");
     const lanes = f.mode == .batched_rows;
     const n = f.caches.len;
-    if (n == 0 or n > moe.UNSORTED_MAX_TOKENS or f.hidden_in.ctx == null or f.head != 0 or (!lanes and n != 1))
+    if (n == 0 or n > MAX_LANES or f.hidden_in.ctx == null or f.head != 0 or (!lanes and (n != 1 or f.rows == 0)))
         return Verdict.refuse(.unsupported, "nemochonk: invalid MTP geometry");
     if (lanes and (f.rows != 1 or f.ids.ctx == null or f.media.ctx != null or f.positions.len != n))
         return Verdict.refuse(.unsupported, "nemochonk: invalid MTP lanes");
@@ -313,6 +323,7 @@ fn forwardHook(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
             const sh = mlx.getShape(dev);
             if (lanes and !std.mem.eql(c_int, sh, &.{ @intCast(n), 1 })) return Verdict.refuse(.failed, "nemochonk: invalid MTP lane ids");
             if (sh.len == 2) break :blk dev;
+            if (sh.len != 1) return Verdict.refuse(.failed, "nemochonk: invalid MTP ids");
             break :blk sc.reshape(dev, &.{ 1, sh[0] }) catch |e| return Verdict.named(.failed, @errorName(e));
         }
         const toks = f.tokens.slice();
@@ -324,7 +335,11 @@ fn forwardHook(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     // The lane ABI packs hidden rows as [1, slots, H], while DSA expects [slots, 1, H].
     const dim: c_int = @intCast(m.cfg.hidden_size);
     var hidden: Array = .{ .ctx = f.hidden_in.ctx };
-    if (lanes) hidden = sc.reshape(hidden, &.{ @intCast(n), 1, dim }) catch |e| return Verdict.named(.failed, @errorName(e));
+    if (lanes) {
+        if (!std.mem.eql(c_int, mlx.getShape(hidden), &.{ 1, @intCast(n), dim }))
+            return Verdict.refuse(.failed, "nemochonk: invalid MTP lane hidden");
+        hidden = sc.reshape(hidden, &.{ @intCast(n), 1, dim }) catch |e| return Verdict.named(.failed, @errorName(e));
+    }
     const normed = forwardRows(
         &sc,
         m,

@@ -202,10 +202,12 @@ pub fn forwardRows(
     }
     var r_streams = try wide.initStreams(sc, emb, cfg.num_residual_streams, cfg.residual_in_fp32);
 
-    var stack: [decode_group]Array = undefined;
-    var topk_stack: [decode_group]?Array = undefined;
-    const parts = stack[0..caches.len];
-    const topk = topk_stack[0..caches.len];
+    var stack_parts: [64]Array = undefined;
+    var stack_topk: [64]?Array = undefined;
+    const parts = if (caches.len <= stack_parts.len) stack_parts[0..caches.len] else try sc.a.alloc(Array, caches.len);
+    defer if (caches.len > stack_parts.len) sc.a.free(parts);
+    const topk = if (caches.len <= stack_topk.len) stack_topk[0..caches.len] else try sc.a.alloc(?Array, caches.len);
+    defer if (caches.len > stack_topk.len) sc.a.free(topk);
     @memset(topk, null);
     defer for (topk) |idx| {
         if (idx) |st| _ = mlx.mlx_array_free(st);
@@ -282,6 +284,7 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     const ops = f.cache_ops orelse return Verdict.refuse(.failed, "nemochonk: cache_ops required");
     const slots = f.caches.len;
     if (slots == 0 or f.rows == 0 or f.positions.len != slots) return Verdict.refuse(.failed, "nemochonk: invalid slot geometry");
+    if (slots > 1 and f.media.ctx != null) return Verdict.refuse(.unsupported, "nemochonk: batched media unsupported");
     if (f.ids.ctx == null) {
         const toks = f.tokens.slice();
         if (toks.len != f.rows * slots) return Verdict.refuse(.failed, "nemochonk: tokens are not rows x slots");
@@ -301,9 +304,6 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     return .ok;
 }
 
-// Keep decode on unsorted expert GEMVs even when more requests share a tick.
-const decode_group = moe.UNSORTED_MAX_TOKENS;
-
 fn runForward(m: *const Model, f: *const abi.Forward, ops: *const abi.CacheOps, out: *abi.ForwardOut) !void {
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
@@ -314,22 +314,12 @@ fn runForward(m: *const Model, f: *const abi.Forward, ops: *const abi.CacheOps, 
     const shape = [_]c_int{ @intCast(slots), rows };
     const ids = if (f.ids.ctx != null) blk: {
         const dev: Array = .{ .ctx = f.ids.ctx };
-        break :blk if (mlx.mlx_array_ndim(dev) == 2) dev else try sc.reshape(dev, &shape);
+        break :blk if (std.mem.eql(c_int, mlx.getShape(dev), &shape)) dev else try sc.reshape(dev, &shape);
     } else try sc.keep(mlx.mlx_array_new_data(f.tokens.slice().ptr, &shape, 2, .uint32));
     const media: Array = if (slots == 1) .{ .ctx = f.media.ctx } else .{};
-    const count = @divCeil(slots, decode_group);
-    var stack: [16]Array = undefined;
-    const groups = if (count <= stack.len) stack[0..count] else try gpa.alloc(Array, count);
-    defer if (count > stack.len) gpa.free(groups);
     // The engine sends grouped verification as a multi-row batched forward.
     const capture = f.mode == .verify or (f.mode == .batched_rows and rows > 1);
-    for (groups, 0..) |*group, i| {
-        const start = i * decode_group;
-        const end = @min(slots, start + decode_group);
-        const tokens = if (count == 1) ids else try sc.slice(ids, 0, @intCast(start), @intCast(end));
-        group.* = try forwardRows(&sc, m, tokens, ops, f.caches.slice()[start..end], f.positions.slice()[start..end], f.eval_every, media, f.media_offset, capture, null);
-    }
-    const hidden = if (count == 1) groups[0] else try sc.concat(groups, 0);
+    const hidden = try forwardRows(&sc, m, ids, ops, f.caches.slice(), f.positions.slice(), f.eval_every, media, f.media_offset, capture, null);
     if (f.logits != .none) {
         const selected = if (f.logits == .last_row and rows > 1) try sc.slice(hidden, 1, rows - 1, rows) else hidden;
         const logits = try projectLmHead(&sc, m, try sc.reshape(selected, &.{ -1, hidden_dim }));

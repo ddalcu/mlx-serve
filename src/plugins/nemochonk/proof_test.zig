@@ -19,6 +19,7 @@ const config = @import("config.zig");
 const weights_mod = @import("weights.zig");
 const vision_mod = @import("vision.zig");
 const mtp_mod = @import("mtp.zig");
+const moe_mod = @import("moe.zig");
 const kernels = @import("kernels.zig");
 
 const testing = std.testing;
@@ -2362,5 +2363,360 @@ test "nemochonk batched verify: ragged histories roll back independently before 
     const got = try conformance.consumeF32(a, decoded.logits);
     for (want, 0..) |row, i| {
         for (row, got[i * row.len ..][0..row.len]) |expected, actual| try testing.expectApproxEqAbs(expected, actual, 1e-4);
+    }
+}
+
+test "nemochonk unified 24-slot batched decode matches serial decode across GDP, DSA, and MoE" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try conformance.Pack(plugin_mod).open(a);
+    defer pack.close();
+    const m: *plugin_mod.Model = @ptrCast(@alignCast(pack.model));
+
+    const slots = 24;
+    var caches: [slots]test_cache.TestCache = undefined;
+    var handles: [slots]abi.Handle = undefined;
+    var positions: [slots]u32 = undefined;
+    var slot_ids: [slots]u32 = undefined;
+    var ready: usize = 0;
+    defer for (caches[0..ready]) |*c| c.deinit();
+
+    var step0: [slots]u32 = undefined;
+    var step1: [slots]u32 = undefined;
+    for (0..slots) |i| {
+        caches[i] = try test_cache.TestCache.init(a, m.cfg.num_blocks);
+        ready += 1;
+        handles[i] = caches[i].handle();
+        positions[i] = 0;
+        slot_ids[i] = @intCast(i);
+        step0[i] = @intCast((i * 7 + 3) % m.cfg.vocab_size);
+        step1[i] = @intCast((i * 11 + 5) % m.cfg.vocab_size);
+    }
+
+    // Two batched decode ticks exercise both fresh-state and cached GDP/DSA state at 24 slots.
+    for ([_][]const u32{ &step0, &step1 }, 0..) |toks, step| {
+        @memset(&positions, @intCast(step));
+        const ids = mlx.mlx_array_new_data(toks.ptr, &.{ slots, 1 }, 2, .uint32);
+        defer _ = mlx.mlx_array_free(ids);
+        var out: abi.ForwardOut = .{};
+        try testing.expect(plugin_mod.table.forward(pack.model, &.{
+            .mode = .batched_rows,
+            .logits = if (step == 1) .last_row else .none,
+            .want_hidden = step == 1,
+            .rows = 1,
+            .tokens = .{},
+            .ids = .{ .ctx = ids.ctx },
+            .slots = .of(&slot_ids),
+            .positions = .of(&positions),
+            .caches = .of(&handles),
+            .cache_ops = &test_cache.ops,
+        }, &out).isOk());
+        if (step == 0) continue;
+        const got_logits = try conformance.consumeF32(a, out.logits);
+        const got_hidden = try conformance.consumeF32(a, out.hidden);
+        for (0..slots) |i| {
+            var scache = try test_cache.TestCache.init(a, m.cfg.num_blocks);
+            defer scache.deinit();
+            var o0: abi.ForwardOut = .{};
+            try testing.expect(plugin_mod.table.forward(pack.model, &.{
+                .mode = .decode,
+                .logits = .none,
+                .rows = 1,
+                .tokens = .of(step0[i..][0..1]),
+                .positions = .of(&.{0}),
+                .caches = .of(&.{scache.handle()}),
+                .cache_ops = &test_cache.ops,
+            }, &o0).isOk());
+            var o1: abi.ForwardOut = .{};
+            try testing.expect(plugin_mod.table.forward(pack.model, &.{
+                .mode = .decode,
+                .logits = .last_row,
+                .want_hidden = true,
+                .rows = 1,
+                .tokens = .of(step1[i..][0..1]),
+                .positions = .of(&.{1}),
+                .caches = .of(&.{scache.handle()}),
+                .cache_ops = &test_cache.ops,
+            }, &o1).isOk());
+            const want_logits = try conformance.consumeF32(a, o1.logits);
+            const want_hidden = try conformance.consumeF32(a, o1.hidden);
+            for (want_logits, got_logits[i * want_logits.len ..][0..want_logits.len]) |w, g| try testing.expectApproxEqAbs(w, g, 1e-4);
+            for (want_hidden, got_hidden[i * want_hidden.len ..][0..want_hidden.len]) |w, g| try testing.expectApproxEqAbs(w, g, 1e-4);
+        }
+    }
+}
+
+test "nemochonk MTP lanes past 8 (n=9) match independent drafts and validate lane contracts" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try conformance.Loaded.open(testing.io, a, plugin_mod.plugin.name, &plugin_mod.table, try mlxLmFixture(a, true));
+    defer pack.close();
+    const m: *plugin_mod.Model = @ptrCast(@alignCast(pack.model));
+    const head = plugin_mod.table.spec.?.head.?;
+    try testing.expect(head.load(pack.model, &.{
+        .model_dir = .{},
+        .dir = &pack.staged.dir,
+        .parsed = &pack.parsed,
+        .stream = .{ .ctx = m.s.ctx },
+    }).isOk());
+    const lanes = 9;
+
+    var caches: [lanes]test_cache.TestCache = undefined;
+    var handles: [lanes]abi.Handle = undefined;
+    var positions: [lanes]u32 = @splat(0);
+    var ready: usize = 0;
+    defer for (caches[0..ready]) |*c| c.deinit();
+    for (0..lanes) |i| {
+        caches[i] = try test_cache.TestCache.init(a, 1);
+        ready += 1;
+        handles[i] = caches[i].handle();
+    }
+
+    var sc = Scope.init(a, m.s);
+    defer sc.deinit();
+
+    var toks: [lanes]u32 = undefined;
+    var hv: [lanes * 64]f32 = undefined;
+    for (0..lanes) |i| {
+        toks[i] = @intCast((i * 5 + 3) % m.cfg.vocab_size);
+        for (0..64) |j| hv[i * 64 + j] = @sin(@as(f32, @floatFromInt(i * 64 + j)) * 0.37);
+    }
+    const ids = try sc.keep(mlx.mlx_array_new_data(&toks, &.{ lanes, 1 }, 2, .uint32));
+    const hidden = try sc.keep(mlx.mlx_array_new_data(&hv, &.{ 1, lanes, 64 }, 3, .float32));
+
+    var out: abi.ForwardOut = .{};
+    try testing.expect(head.forward_lanes.?(pack.model, &.{
+        .mode = .batched_rows,
+        .rows = 1,
+        .logits = .none,
+        .want_hidden = true,
+        .tokens = .{},
+        .ids = .{ .ctx = ids.ctx },
+        .hidden_in = .{ .ctx = hidden.ctx },
+        .positions = .of(&positions),
+        .caches = .of(&handles),
+        .cache_ops = &test_cache.ops,
+    }, &out).isOk());
+    try testing.expectEqualSlices(c_int, &.{ 1, lanes, 64 }, mlx.getShape(.{ .ctx = out.hidden.ctx }));
+    const got = try conformance.consumeF32(a, out.hidden);
+
+    for (0..lanes) |i| {
+        var solo_cache = try test_cache.TestCache.init(a, 1);
+        defer solo_cache.deinit();
+        const solo_h = try sc.keep(mlx.mlx_array_new_data(hv[i * 64 ..][0..64].ptr, &.{ 1, 1, 64 }, 3, .float32));
+        var solo_out: abi.ForwardOut = .{};
+        try testing.expect(head.forward(pack.model, &.{
+            .mode = .decode,
+            .rows = 1,
+            .want_hidden = true,
+            .tokens = .of(toks[i..][0..1]),
+            .positions = .of(&.{0}),
+            .caches = .of(&.{solo_cache.handle()}),
+            .cache_ops = &test_cache.ops,
+            .hidden_in = .{ .ctx = solo_h.ctx },
+        }, &solo_out).isOk());
+        const want = try conformance.consumeF32(a, solo_out.hidden);
+        for (want, got[i * 64 ..][0..64]) |w, g| try testing.expectApproxEqAbs(w, g, 1e-4);
+    }
+
+    // Reject transposed hidden_in `[lanes, 1, H]` and lane count > MAX_LANES (32).
+    const bad_hidden = try sc.keep(mlx.mlx_array_new_data(&hv, &.{ lanes, 1, 64 }, 3, .float32));
+    var bad_out: abi.ForwardOut = .{};
+    try testing.expect(!head.forward_lanes.?(pack.model, &.{
+        .mode = .batched_rows,
+        .rows = 1,
+        .want_hidden = true,
+        .tokens = .{},
+        .ids = .{ .ctx = ids.ctx },
+        .hidden_in = .{ .ctx = bad_hidden.ctx },
+        .positions = .of(&positions),
+        .caches = .of(&handles),
+        .cache_ops = &test_cache.ops,
+    }, &bad_out).isOk());
+    var too_many_handles: [33]abi.Handle = @splat(handles[0]);
+    var too_many_pos: [33]u32 = @splat(0);
+    try testing.expect(!head.forward_lanes.?(pack.model, &.{
+        .mode = .batched_rows,
+        .rows = 1,
+        .want_hidden = true,
+        .tokens = .{},
+        .ids = .{ .ctx = ids.ctx },
+        .hidden_in = .{ .ctx = hidden.ctx },
+        .positions = .of(&too_many_pos),
+        .caches = .of(&too_many_handles),
+        .cache_ops = &test_cache.ops,
+    }, &bad_out).isOk());
+}
+
+test "nemochonk batched verify at sorted-MoE width (3x3=9): all-reject, partial-accept, and all-accept match serial" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try conformance.Pack(plugin_mod).open(a);
+    defer pack.close();
+    const m: *plugin_mod.Model = @ptrCast(@alignCast(pack.model));
+
+    var c0 = try test_cache.TestCache.init(a, m.cfg.num_blocks);
+    defer c0.deinit();
+    var c1 = try test_cache.TestCache.init(a, m.cfg.num_blocks);
+    defer c1.deinit();
+    var c2 = try test_cache.TestCache.init(a, m.cfg.num_blocks);
+    defer c2.deinit();
+    const caches = [_]*test_cache.TestCache{ &c0, &c1, &c2 };
+    const prompts = [_][]const u32{ &.{ 3, 17, 5, 42 }, &.{ 8, 19 }, &.{ 11, 2, 31 } };
+    const draft = [_]u32{ 12, 7, 28, 33, 55, 24, 9, 41, 6 };
+    // Accepted counts: 1 (all-reject draft), 2 (partial), 3 (all-accept, no rollback).
+    const accepted = [_]usize{ 1, 2, 3 };
+    const next = [_]u32{ 23, 18, 51 };
+    var want: [3][]const f32 = undefined;
+    var offsets: [3]u32 = undefined;
+
+    for (caches, prompts, 0..) |cache, prompt, i| {
+        const seq = try std.mem.concat(a, u32, &.{ prompt, draft[i * 3 ..][0..accepted[i]], next[i..][0..1] });
+        const logits = try prefillLogits(a, pack.model, m.cfg.num_blocks, seq);
+        want[i] = logits[logits.len - m.cfg.vocab_size ..];
+        offsets[i] = @intCast(prompt.len);
+        var out: abi.ForwardOut = .{};
+        try testing.expect(plugin_mod.table.forward(pack.model, &.{
+            .mode = .prefill,
+            .logits = .none,
+            .rows = offsets[i],
+            .tokens = .of(prompt),
+            .positions = .of(&.{0}),
+            .caches = .of(&.{cache.handle()}),
+            .cache_ops = &test_cache.ops,
+        }, &out).isOk());
+    }
+
+    const handles = [_]abi.Handle{ c0.handle(), c1.handle(), c2.handle() };
+    const ids = mlx.mlx_array_new_data(&draft, &.{ 3, 3 }, 2, .uint32);
+    defer _ = mlx.mlx_array_free(ids);
+    var verify_out: abi.ForwardOut = .{};
+    try testing.expect(plugin_mod.table.forward(pack.model, &.{
+        .mode = .batched_rows,
+        .rows = 3,
+        .tokens = .{},
+        .ids = .{ .ctx = ids.ctx },
+        .logits = .all_rows,
+        .want_hidden = true,
+        .positions = .of(&offsets),
+        .caches = .of(&handles),
+        .cache_ops = &test_cache.ops,
+    }, &verify_out).isOk());
+    _ = mlx.mlx_array_free(.{ .ctx = verify_out.logits.ctx });
+    _ = mlx.mlx_array_free(.{ .ctx = verify_out.hidden.ctx });
+
+    for (caches, 0..) |cache, i| {
+        offsets[i] += @intCast(accepted[i]);
+        if (accepted[i] < 3) try rollbackTestCache(cache, offsets[i], @intCast(accepted[i] - 1), m.cfg.gdp_conv_kernel, m.s);
+    }
+
+    var dec_out: abi.ForwardOut = .{};
+    try testing.expect(plugin_mod.table.forward(pack.model, &.{
+        .mode = .batched_rows,
+        .rows = 1,
+        .tokens = .of(&next),
+        .logits = .last_row,
+        .positions = .of(&offsets),
+        .caches = .of(&handles),
+        .cache_ops = &test_cache.ops,
+    }, &dec_out).isOk());
+    const got = try conformance.consumeF32(a, dec_out.logits);
+    for (want, 0..) |row, i| {
+        for (row, got[i * row.len ..][0..row.len]) |expected, actual| try testing.expectApproxEqAbs(expected, actual, 1e-4);
+    }
+}
+
+test "nemochonk Shortcut Latent MoE MXFP4 sorted NAX path matches serial across B=9 and B=24" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = mlx.gpuStream();
+    var sc = Scope.init(a, s);
+    defer sc.deinit();
+
+    const H: c_int = 128;
+    const LATENT: c_int = 768;
+    const INTER: c_int = 256;
+    // E=32 covers both per_expert < 4 (B=9 -> 90/32 = 2, bm=32 prompt path) and >= 4 (B=24 -> 240/32 = 7, bm=64).
+    const E: c_int = 32;
+    const K: c_int = 10;
+    const cfg: config.Config = .{
+        .hidden_size = H,
+        .moe_latent_size = LATENT,
+        .moe_intermediate_size = INTER,
+        .num_experts = E,
+        .num_experts_per_tok = K,
+        .num_shared_experts = 0,
+        .routed_scaling_factor = 3.16,
+        .norm_topk_prob = true,
+        .use_load_balancing_bias = true,
+        .router_bias_space = .score,
+        .n_group = 1,
+        .topk_group = 1,
+        .activation_tanh_clamp_scale = 16.0,
+        .rms_norm_eps = 1e-5,
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x5A17_95B0);
+    const rng = prng.random();
+    const mkRandBf16 = struct {
+        fn f(alloc: std.mem.Allocator, r: std.Random, scope: *Scope, shape: []const c_int, scale: f32) !Array {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try alloc.alloc(f32, n);
+            for (buf) |*v| v.* = (r.float(f32) * 2.0 - 1.0) * scale;
+            return scope.astype(try scope.keep(mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float32)), .bfloat16);
+        }
+    }.f;
+    const mkMxBank = struct {
+        fn f(alloc: std.mem.Allocator, r: std.Random, scope: *Scope, shape: []const c_int) !weights_mod.ExpertBank {
+            const wf = try mkRandBf16(alloc, r, scope, shape, 0.25);
+            var q = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(q);
+            try mlx.check(mlx.mlx_quantize(&q, wf, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(4), "mxfp4", .{}, scope.s));
+            var qw = mlx.mlx_array_new();
+            var qs = mlx.mlx_array_new();
+            const w_kept = try scope.res(mlx.mlx_vector_array_get(&qw, q, 0), &qw);
+            const s_kept = try scope.res(mlx.mlx_vector_array_get(&qs, q, 1), &qs);
+            return .{ .w = w_kept, .s = s_kept, .bits = 4, .group_size = 32, .mode = .mxfp4 };
+        }
+    }.f;
+
+    const gate_buf = try a.alloc(f32, @intCast(H * E));
+    for (gate_buf) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.4;
+    const bias_buf = try a.alloc(f32, @intCast(E));
+    for (bias_buf, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i)) * 0.01 - 0.08;
+    const norm_buf = try a.alloc(f32, @intCast(LATENT));
+    @memset(norm_buf, 1.0);
+
+    const mw: weights_mod.MoeWeights = .{
+        .gate_f32_t = try sc.keep(mlx.mlx_array_new_data(gate_buf.ptr, &.{ H, E }, 2, .float32)),
+        .router_biases = try sc.keep(mlx.mlx_array_new_data(bias_buf.ptr, &.{E}, 1, .float32)),
+        .down_proj = .{ .w = try mkRandBf16(a, rng, &sc, &.{ H, LATENT }, 0.15) },
+        .expert_norm = try sc.astype(try sc.keep(mlx.mlx_array_new_data(norm_buf.ptr, &.{LATENT}, 1, .float32)), .bfloat16),
+        .up_proj = .{ .w = try mkRandBf16(a, rng, &sc, &.{ LATENT, H }, 0.15) },
+        .w1 = try mkMxBank(a, rng, &sc, &.{ E, INTER, LATENT }),
+        .w2 = try mkMxBank(a, rng, &sc, &.{ E, LATENT, INTER }),
+    };
+
+    for ([_]c_int{ 9, 24 }) |b| {
+        const x = try mkRandBf16(a, rng, &sc, &.{ b, 1, H }, 1.0);
+        const batched = try moe_mod.forwardMoe(&sc, &cfg, &mw, x, x);
+        const got = try readF32Slice(a, batched, s);
+        for (0..@intCast(b)) |i| {
+            const xi = try sc.slice(x, 0, @intCast(i), @intCast(i + 1));
+            const serial = try moe_mod.forwardMoe(&sc, &cfg, &mw, xi, xi);
+            const want = try readF32Slice(a, serial, s);
+            const st = try cosineAndMaxDiff(got[i * @as(usize, @intCast(H)) ..][0..@intCast(H)], want);
+            try testing.expect(st.cos > 0.999);
+            try testing.expect(st.max_diff < 5e-2);
+        }
     }
 }

@@ -12,6 +12,10 @@ const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const Scope = @import("../../mlx/scope.zig").Scope;
 const gatherExpertMm = @import("../../sdk/blocks/moe/experts.zig").gatherExpertMm;
+const gather_qmm_nax = @import("../../sdk/blocks/moe/gather_qmm_nax.zig");
+const router_kernel = @import("../../sdk/blocks/moe/router_kernel.zig");
+const verify_kernels = @import("../../sdk/blocks/moe/verify_kernels.zig");
+const verifyQmmNaxAvailable = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
 const config = @import("config.zig");
 const weights = @import("weights.zig");
 const kernels = @import("kernels.zig");
@@ -86,16 +90,17 @@ fn route(sc: *Scope, cfg: *const config.Config, w: *const weights.MoeWeights, s_
     const k: c_int = @intCast(cfg.num_experts_per_tok);
     const s_f32 = if (mlx.mlx_array_dtype(s_flat) == .float32) s_flat else try sc.astype(s_flat, .float32);
     const logits = try sc.matmul(s_f32, w.gate_f32_t);
-    if (n_tok <= 4 and n_exp == 512 and k == 10 and cfg.n_group == 1 and cfg.router_bias_space == .score and
-        cfg.use_load_balancing_bias and @import("../../mlx/device.zig").naxAvailable())
-    {
-        // Nano clamps the normalization denominator, while the shared router adds epsilon.
-        if (try @import("../../sdk/blocks/moe/router_kernel.zig").moeRouterTopK(sc.s, logits, w.router_biases, k, .sigmoid_bias, false, 1, .float32, 1, 1, null)) |r| {
+    if (cfg.n_group == 1 and cfg.use_load_balancing_bias and w.router_biases.ctx != null and (k > 1 or !cfg.norm_topk_prob)) {
+        const mode: router_kernel.RouterMode = switch (cfg.router_bias_space) {
+            .score => .sigmoid_bias,
+            .logit => .logit_bias,
+        };
+        if (try router_kernel.moeRouterTopK(sc.s, logits, w.router_biases, k, mode, cfg.norm_topk_prob, cfg.routed_scaling_factor, .float32, 1, 1, null)) |r| {
             const ids = sc.keep(r.inds) catch |err| {
                 _ = mlx.mlx_array_free(r.norm_scores);
                 return err;
             };
-            return normalize(sc, cfg, ids, try sc.keep(r.norm_scores));
+            return .{ .ids = ids, .weights = try sc.keep(r.norm_scores) };
         }
     }
     const scores = try sc.sigmoid(logits); // [N, E] f32
@@ -163,52 +168,91 @@ pub fn forwardMoe(
     else
         null;
 
-    // 2. FP32 router on pre-mixer `shortcut_in`.
+    // 2. FP32 router on pre-mixer `shortcut_in` (single batched matmul + fused top-k/norm).
     const s_flat = try sc.reshape(shortcut_in, &.{ n_tok, h });
-    // Keep the router dot and normalization reductions identical to single-slot decode.
-    const routed = if (b == 1) try route(sc, cfg, w, s_flat) else blk: {
-        var ids: [UNSORTED_MAX_TOKENS]Array = undefined;
-        var probs: [ids.len]Array = undefined;
-        const n: usize = @intCast(b);
-        for (0..n) |i| {
-            const start = @as(c_int, @intCast(i)) * t;
-            const r = try route(sc, cfg, w, try sc.slice(s_flat, 0, start, start + t));
-            ids[i] = r.ids;
-            probs[i] = r.weights;
-        }
-        break :blk Routes{ .ids = try sc.concat(ids[0..n], 0), .weights = try sc.concat(probs[0..n], 0) };
-    };
+    const routed = try route(sc, cfg, w, s_flat);
     const topk_ids = routed.ids;
     const topk_w = routed.weights;
     const topk_w3 = try sc.reshape(topk_w, &.{ n_tok, k, 1 }); // [N, K, 1] f32
 
-    // 3. Latent down-projection + 512 routed non-gated Clamped-ReLU² experts.
+    // 3. Latent down-projection + routed non-gated Clamped-ReLU² experts.
     const z = try sc.reshape(try w.down_proj.forward(sc, shortcut_in), &.{ n_tok, latent }); // [N, latent]
-    const y_experts = if (n_tok <= UNSORTED_MAX_TOKENS) blk: {
+    const total = n_tok * k;
+    const n_exp: c_int = @intCast(cfg.num_experts);
+    const nax_avail = mlx.streamIsGpu(sc.s) and verifyQmmNaxAvailable();
+    const nax_sorted = nax_avail and total >= 16 and w.w1.s.ctx != null and (w.w1.mode == .affine or w.w1.mode.isFp4());
+    // Off-NAX, stock `gather_qmm(..., sorted=true)` falls back to per-row `gather_qmv` below 4 rows/expert.
+    const y_experts = if (n_tok <= UNSORTED_MAX_TOKENS or (!nax_sorted and total < 4 * n_exp)) blk: {
         const x_rep = try sc.reshape(z, &.{ n_tok, 1, 1, latent });
         const h1 = try gatherBank(sc, x_rep, &w.w1, topk_ids, false);
         const h1_act = try clampedRelu2(sc, h1, cfg.activation_tanh_clamp_scale, act_dt);
         const y2 = try gatherBank(sc, h1_act, &w.w2, topk_ids, false);
         break :blk try sc.reshape(y2, &.{ n_tok, k, latent });
     } else blk: {
-        // Global sort by expert id so gather_qmm streams each expert's rows once.
-        const total = n_tok * k;
+        // Global sort by expert id so grouped NAX / sorted gather streams each active expert once.
         const flat_ids = try sc.reshape(topk_ids, &.{total});
-        var ord_raw = mlx.mlx_array_new();
-        const order = try sc.res(mlx.mlx_argsort_axis(&ord_raw, flat_ids, 0, sc.s), &ord_raw);
-        var inv_raw = mlx.mlx_array_new();
-        const inv_order = try sc.res(mlx.mlx_argsort_axis(&inv_raw, order, 0, sc.s), &inv_raw);
-        var sids_raw = mlx.mlx_array_new();
-        const sorted_ids = try sc.res(mlx.mlx_take_axis(&sids_raw, flat_ids, order, 0, sc.s), &sids_raw);
-        const k_sc = try sc.keep(mlx.mlx_array_new_int(k));
-        var tidx_raw = mlx.mlx_array_new();
-        const tok_idx = try sc.res(mlx.mlx_floor_divide(&tidx_raw, try sc.astype(order, .int32), k_sc, sc.s), &tidx_raw);
-        var xs_raw = mlx.mlx_array_new();
-        const x_sorted = try sc.reshape(try sc.res(mlx.mlx_take_axis(&xs_raw, z, tok_idx, 0, sc.s), &xs_raw), &.{ total, 1, latent });
+        const route_pack = (try verify_kernels.moeBatchedRoutePack(sc.s, flat_ids, k, n_exp)) orelse
+            try verify_kernels.moePrefillRoutePack(sc.s, flat_ids, k, n_exp);
+        var shared_tiles: ?gather_qmm_nax.Tiles = null;
+        var shared_tiles_bm: c_int = 0;
+        defer if (shared_tiles) |tiles| tiles.deinit();
 
-        const h1 = try gatherBank(sc, x_sorted, &w.w1, sorted_ids, true);
-        const h1_act = try clampedRelu2(sc, h1, cfg.activation_tanh_clamp_scale, act_dt);
-        const y_sorted = try sc.reshape(try gatherBank(sc, h1_act, &w.w2, sorted_ids, true), &.{ total, latent });
+        var inv_order: Array = undefined;
+        var sorted_ids: Array = undefined;
+        var tok_idx: Array = undefined;
+        if (route_pack) |packed_route| {
+            var rp = packed_route;
+            errdefer rp.deinit();
+            shared_tiles = rp.tiles;
+            rp.tiles = null;
+            shared_tiles_bm = if (shared_tiles != null) 32 else 0;
+            inv_order = try sc.keep(rp.inverse);
+            rp.inverse = .{};
+            sorted_ids = try sc.keep(rp.sorted);
+            rp.sorted = .{};
+            tok_idx = try sc.keep(rp.lhs);
+            rp.lhs = .{};
+        } else {
+            var ord_raw = mlx.mlx_array_new();
+            const order = try sc.res(mlx.mlx_argsort_axis(&ord_raw, flat_ids, 0, sc.s), &ord_raw);
+            var inv_raw = mlx.mlx_array_new();
+            inv_order = try sc.res(mlx.mlx_argsort_axis(&inv_raw, order, 0, sc.s), &inv_raw);
+            var sids_raw = mlx.mlx_array_new();
+            sorted_ids = try sc.res(mlx.mlx_take_axis(&sids_raw, flat_ids, order, 0, sc.s), &sids_raw);
+            const k_sc = try sc.keep(mlx.mlx_array_new_int(k));
+            var tidx_raw = mlx.mlx_array_new();
+            tok_idx = try sc.res(mlx.mlx_floor_divide(&tidx_raw, try sc.astype(order, .int32), k_sc, sc.s), &tidx_raw);
+        }
+
+        const y_sorted_raw = sorted_mm: {
+            if (nax_sorted) {
+                const x_tok = try sc.reshape(z, &.{ n_tok, 1, latent });
+                const row_map = if (mlx.mlx_array_dtype(tok_idx) == .uint32) tok_idx else try sc.astype(tok_idx, .uint32);
+                const w1_mx = w.w1.mode.isFp4();
+                if (shared_tiles == null and mlx.mlx_array_dtype(sorted_ids) == .uint32 and
+                    gather_qmm_nax.promptSupported(x_tok, w.w1.w, w.w1.s, w.w1.b, sorted_ids, w.w1.bits, w.w1.group_size, w1_mx, row_map))
+                {
+                    const w1_plan = gather_qmm_nax.plan(total, n_exp, latent, mlx.getShape(w.w1.w)[1], false);
+                    shared_tiles = try gather_qmm_nax.scanTiles(sorted_ids, total, n_exp, w1_plan.bm, sc.s);
+                    shared_tiles_bm = w1_plan.bm;
+                }
+                if (try gather_qmm_nax.sortedGatherMappedPromptWithTiles(x_tok, row_map, w.w1.w, w.w1.s, w.w1.b, sorted_ids, shared_tiles, shared_tiles_bm, w.w1.bits, w.w1.group_size, w1_mx, nax_avail, sc.s)) |h1_raw| {
+                    const h1 = try sc.keep(h1_raw);
+                    const h1_act = try clampedRelu2(sc, h1, cfg.activation_tanh_clamp_scale, act_dt);
+                    const y2_opt = if (w.w2.s.ctx != null and (w.w2.mode == .affine or w.w2.mode.isFp4()))
+                        try gather_qmm_nax.sortedGatherPromptWithTiles(h1_act, w.w2.w, w.w2.s, w.w2.b, sorted_ids, shared_tiles, shared_tiles_bm, w.w2.bits, w.w2.group_size, w.w2.mode.isFp4(), nax_avail, sc.s)
+                    else
+                        null;
+                    break :sorted_mm if (y2_opt) |y2_raw| try sc.keep(y2_raw) else try gatherBank(sc, h1_act, &w.w2, sorted_ids, true);
+                }
+            }
+            var xs_raw = mlx.mlx_array_new();
+            const x_sorted = try sc.reshape(try sc.res(mlx.mlx_take_axis(&xs_raw, z, tok_idx, 0, sc.s), &xs_raw), &.{ total, 1, latent });
+            const h1 = try gatherBank(sc, x_sorted, &w.w1, sorted_ids, true);
+            const h1_act = try clampedRelu2(sc, h1, cfg.activation_tanh_clamp_scale, act_dt);
+            break :sorted_mm try gatherBank(sc, h1_act, &w.w2, sorted_ids, true);
+        };
+        const y_sorted = try sc.reshape(y_sorted_raw, &.{ total, latent });
         var yu_raw = mlx.mlx_array_new();
         const y_unsorted = try sc.res(mlx.mlx_take_axis(&yu_raw, y_sorted, inv_order, 0, sc.s), &yu_raw);
         break :blk try sc.reshape(y_unsorted, &.{ n_tok, k, latent });
@@ -226,12 +270,10 @@ pub fn forwardMoe(
     return if (shared_out) |so| sc.add(routed_out, so) else routed_out;
 }
 
-test "nemochonk Nano fused router preserves ordered ids and FP32 weights at decode and verify widths" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
-    const router = @import("../../sdk/blocks/moe/router_kernel.zig");
-    const saved = router.moe_router_fused_override;
-    defer router.moe_router_fused_override = saved;
-    const cfg: config.Config = .{ .num_experts = 512, .num_experts_per_tok = 10, .routed_scaling_factor = 3.16 };
+test "nemochonk Nano fused router preserves ordered ids and FP32 weights across decode, verify, and 24-user widths" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or mlx.cudaAvailable()) return error.SkipZigTest;
+    const saved = router_kernel.moe_router_fused_override;
+    defer router_kernel.moe_router_fused_override = saved;
     const s = mlx.gpuStream();
     var sc = Scope.init(std.testing.allocator, s);
     defer sc.deinit();
@@ -244,18 +286,26 @@ test "nemochonk Nano fused router preserves ordered ids and FP32 weights at deco
         .gate_f32_t = try sc.keep(mlx.mlx_array_new_data(&gate, &.{ 1, 512 }, 2, .float32)),
         .router_biases = try sc.keep(mlx.mlx_array_new_data(&bias, &.{512}, 1, .float32)),
     };
-    const rows = [_]f32{ 1, 0, -0.5, 2 };
-    for (1..5) |m| {
-        const x = try sc.keep(mlx.mlx_array_new_data(&rows, &.{ @intCast(m), 1 }, 2, .float32));
-        router.moe_router_fused_override = false;
-        const before = sc.items.items.len;
-        const ref = try route(&sc, &cfg, &w, x);
-        router.moe_router_fused_override = true;
-        const start = sc.items.items.len;
-        const got = try route(&sc, &cfg, &w, x);
-        try std.testing.expect(sc.items.items.len - start < start - before);
-        inline for (.{ "ids", "weights" }) |field| {
-            try std.testing.expect(try @import("../../sdk/testing/parity.zig").qsaArraysAllEqual(@field(got, field), @field(ref, field), s));
+    var rows: [24]f32 = undefined;
+    rows[0] = 1.0;
+    rows[1] = 0.0;
+    rows[2] = -0.5;
+    rows[3] = 2.0;
+    for (rows[4..], 4..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i + 1)) * 0.73) * 2.0;
+    for ([_]config.RouterBiasSpace{ .score, .logit }) |space| {
+        const cfg: config.Config = .{ .num_experts = 512, .num_experts_per_tok = 10, .routed_scaling_factor = 3.16, .router_bias_space = space };
+        for ([_]c_int{ 1, 4, 8, 9, 24 }) |m| {
+            const x = try sc.keep(mlx.mlx_array_new_data(&rows, &.{ m, 1 }, 2, .float32));
+            router_kernel.moe_router_fused_override = false;
+            const before = sc.items.items.len;
+            const ref = try route(&sc, &cfg, &w, x);
+            router_kernel.moe_router_fused_override = true;
+            const start = sc.items.items.len;
+            const got = try route(&sc, &cfg, &w, x);
+            try std.testing.expect(sc.items.items.len - start < start - before);
+            inline for (.{ "ids", "weights" }) |field| {
+                try std.testing.expect(try @import("../../sdk/testing/parity.zig").qsaArraysAllEqual(@field(got, field), @field(ref, field), s));
+            }
         }
     }
 }
