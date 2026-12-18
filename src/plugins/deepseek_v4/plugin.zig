@@ -64,9 +64,11 @@ pub const Model = struct {
     /// other live slot's waits in `parked`.
     owner: u32 = 0,
     parked: std.AutoHashMapUnmanaged(u32, dsv4.Dsv4DecodeState) = .empty,
-    /// The armed prompt whose boundary capture waits for the slot's state
-    /// to exist (`auxBeginPrompt` before the position-0 forward creating it).
-    arm_prompt: []u32 = &.{},
+    /// Armed prompts whose boundary capture waits for that slot's state to
+    /// exist (`auxBeginPrompt` before the position-0 forward creating it).
+    /// Kept per slot: an arm for a stateless slot is not another slot's to
+    /// consume or lose.
+    armed: std.AutoHashMapUnmanaged(u32, []u32) = .empty,
 };
 
 fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
@@ -91,7 +93,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     m.caps = ctx.parsed.caps;
     m.owner = 0;
     m.parked = .empty;
-    m.arm_prompt = &.{};
+    m.armed = .empty;
     var dw = try dsv4.loadDsv4Weights(gpa, &m.cfg, &m.weights);
     errdefer dw.deinit();
     m.mdl = try gpa.create(dsv4.Dsv4Model);
@@ -105,7 +107,9 @@ fn unload(mp: *anyopaque) callconv(.c) void {
     var it = m.parked.valueIterator();
     while (it.next()) |st| dsv4.deinitDecodeState(st);
     m.parked.deinit(gpa);
-    gpa.free(m.arm_prompt);
+    var arms = m.armed.valueIterator();
+    while (arms.next()) |p| gpa.free(p.*);
+    m.armed.deinit(gpa);
     m.mdl.deinit();
     gpa.destroy(m.mdl);
     m.weights.deinit();
@@ -130,7 +134,7 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     // it: the run splits there, snapshots, and continues.
     const arm_at: ?usize = blk: {
         if (m.mdl.dec_state) |*st| break :blk st.snap_at;
-        break :blk if (m.arm_prompt.len > 0) m.arm_prompt.len - 1 else null;
+        break :blk if (m.armed.get(m.owner)) |p| p.len - 1 else null;
     };
     const split_logits: ?mlx.mlx_array = if (arm_at) |at| blk: {
         if (in.host.len == 0 or pos >= at or at >= pos + in.host.len) break :blk null;
@@ -138,8 +142,14 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
         const want = f.logits == .all_rows;
         const l1 = run(m, in.host[0..cut], pos, want, in.dev) catch return Verdict.refuse(.failed, "deepseek_v4: the forward failed");
         if (!want) _ = mlx.mlx_array_free(l1);
-        dsv4.auxSnapshotIfDue(m.mdl, &m.mdl.dec_state.?) catch return Verdict.refuse(.failed, "deepseek_v4: the boundary capture failed");
-        const l2 = run(m, in.host[cut..], at, want, .{}) catch return Verdict.refuse(.failed, "deepseek_v4: the forward failed");
+        const l2 = tail: {
+            errdefer {
+                if (want) _ = mlx.mlx_array_free(l1);
+            }
+            dsv4.auxSnapshotIfDue(m.mdl, &m.mdl.dec_state.?) catch return Verdict.refuse(.failed, "deepseek_v4: the boundary capture failed");
+            const t = run(m, in.host[cut..], at, want, .{}) catch return Verdict.refuse(.failed, "deepseek_v4: the forward failed");
+            break :tail t;
+        };
         if (!want) break :blk l2;
         defer _ = mlx.mlx_array_free(l1);
         defer _ = mlx.mlx_array_free(l2);
@@ -302,6 +312,7 @@ fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {
         var st = kv.value;
         deinitState(&st);
     }
+    if (m.armed.fetchRemove(slot)) |kv| gpa.free(kv.value);
 }
 
 fn activateSlot(mp: *anyopaque, slot: u32) callconv(.c) Verdict {
@@ -315,15 +326,17 @@ fn liveState(m: *Model, slot: u32) ?*dsv4.Dsv4DecodeState {
     return m.parked.getPtr(slot);
 }
 
-/// Moves the pending arm onto the live state (position-0 creation or a
-/// restored one) and fires the capture immediately when the state already
-/// stands at the boundary.
+/// Moves the live slot's pending arm onto its state (position-0 creation or
+/// a restored one) and fires the capture immediately when the state already
+/// stands at the boundary. With no state the arm stays parked by its slot.
 fn attachArm(m: *Model) !void {
-    if (m.arm_prompt.len == 0) return;
     const st = &(m.mdl.dec_state orelse return);
-    try dsv4.auxArmPrompt(m.mdl, st, m.arm_prompt, true);
-    gpa.free(m.arm_prompt);
-    m.arm_prompt = &.{};
+    const kv = m.armed.fetchRemove(m.owner) orelse return;
+    dsv4.auxArmPrompt(m.mdl, st, kv.value, true) catch |e| {
+        m.armed.put(gpa, m.owner, kv.value) catch gpa.free(kv.value);
+        return e;
+    };
+    gpa.free(kv.value);
 }
 
 /// `CacheHooks.resume_prompt`: with the auxiliary table on, prefix reuse runs
@@ -396,10 +409,13 @@ fn auxBeginPrompt(mp: *anyopaque, slot: u32, prompt: abi.Span(u32), _: abi.Array
         if (m.mdl.dec_state) |*st| deinitState(st);
         m.mdl.dec_state = null;
     }
-    gpa.free(m.arm_prompt);
-    m.arm_prompt = &.{};
+    if (m.armed.fetchRemove(slot)) |kv| gpa.free(kv.value);
     if (capture and prompt.len >= 2) {
-        m.arm_prompt = gpa.dupe(u32, prompt.slice()) catch |e| return Verdict.named(.failed, @errorName(e));
+        const p = gpa.dupe(u32, prompt.slice()) catch |e| return Verdict.named(.failed, @errorName(e));
+        m.armed.put(gpa, slot, p) catch |e| {
+            gpa.free(p);
+            return Verdict.named(.failed, @errorName(e));
+        };
         attachArm(m) catch |e| return Verdict.named(.failed, @errorName(e));
     }
     return .ok;
@@ -445,6 +461,21 @@ fn auxRestoreAt(mp: *anyopaque, slot: u32, handle: abi.Handle, pos: u64) callcon
     };
     if (m.mdl.dec_state) |*old| deinitState(old);
     m.mdl.dec_state = fresh;
+    if (m.armed.get(m.owner)) |p| {
+        // An arm whose boundary is exactly this restore adopts the snapshot
+        // it landed on instead of capturing the same rows a second time.
+        if (p.len - 1 == fresh.n and std.mem.eql(u32, p[0 .. p.len - 1], sn.ids)) {
+            const ids = fresh.alloc.dupe(u32, sn.ids) catch |e| return Verdict.named(.failed, @errorName(e));
+            _ = m.armed.fetchRemove(m.owner);
+            gpa.free(p);
+            fresh.snap_ids = ids;
+            fresh.snap_at = fresh.n;
+            sn.refs += 1;
+            fresh.snap = sn;
+            return .ok;
+        }
+    }
+    attachArm(m) catch |e| return Verdict.named(.failed, @errorName(e));
     return .ok;
 }
 

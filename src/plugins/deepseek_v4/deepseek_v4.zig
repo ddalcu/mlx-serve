@@ -4503,14 +4503,10 @@ fn cloneGpuRows(g: *const GpuRows, s: mlx.mlx_stream) !mlx.mlx_array {
     if (g.used == 0) return mlx.mlx_array_new();
     const v = try g.sliceRows(0, g.used, s);
     defer _ = mlx.mlx_array_free(v);
-    return materializedOwnedCopy(s, v);
-}
-
-/// Freshly-owned copy of an owned snapshot row block, so a snapshot survives
-/// being restored by more than one request at once.
-fn dupAuxArray(x: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
-    if (x.ctx == null) return mlx.mlx_array_new();
-    return materializedOwnedCopy(s, x);
+    const o = try materializedOwnedCopy(s, v);
+    errdefer _ = mlx.mlx_array_free(o);
+    try mlx.check(mlx.mlx_array_eval(o));
+    return o;
 }
 
 pub const AuxSnap = struct {
@@ -4519,6 +4515,8 @@ pub const AuxSnap = struct {
     layers: []LayerAuxSnap,
     /// One owned [used, head_dim] block per DSpark stage's main_kv ring.
     dspark: []mlx.mlx_array = &.{},
+    /// Snapshot handles and restores all run on the engine's inference
+    /// thread (serial, single-flight), so the count needs no atomicity.
     refs: usize = 1,
     alloc: std.mem.Allocator,
 
@@ -4650,16 +4648,30 @@ pub fn stateFromAux(m: *const Dsv4Model, sn: *const AuxSnap, alloc: std.mem.Allo
     return st;
 }
 
-/// A GpuRows holding an owned copy of `rows`' content as its buffer.
+/// A GpuRows holding an owned copy of `rows`' content as its buffer, sized by
+/// `ensure`'s growth policy so the first decode append does not re-allocate.
 fn installAuxRows(g: *GpuRows, rows: mlx.mlx_array, s: mlx.mlx_stream) !void {
     if (rows.ctx == null) return;
     const used: usize = @intCast(mlx.mlx_array_shape(rows)[0]);
     std.debug.assert(@as(usize, @intCast(mlx.mlx_array_shape(rows)[1])) == g.width);
-    const buf = try dupAuxArray(rows, s);
+    // Sized the way `ensure` would grow a full buffer on its next append, so
+    // the first decode row does not re-allocate the whole cache.
+    const cap = @max(64, used + used / 4);
+    const shape = [_]c_int{ @intCast(cap), @intCast(g.width) };
+    var zeros = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(zeros);
+    try mlx.check(mlx.mlx_zeros(&zeros, &shape, 2, .float32, s));
+    const start = [_]c_int{ 0, 0 };
+    const stop = [_]c_int{ @intCast(used), @intCast(g.width) };
+    const strides = [_]c_int{ 1, 1 };
+    var updated = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(updated);
+    try mlx.check(mlx.mlx_slice_update(&updated, zeros, rows, &start, 2, &stop, 2, &strides, 2, s));
+    try mlx.check(mlx.mlx_array_eval(updated));
     _ = mlx.mlx_array_free(g.buf);
-    g.buf = buf;
+    g.buf = updated;
     g.used = used;
-    g.cap = used;
+    g.cap = cap;
 }
 
 fn installAuxPend(dst: *?CompDecState, snap: ?AuxSnap.PendSnap) !void {
