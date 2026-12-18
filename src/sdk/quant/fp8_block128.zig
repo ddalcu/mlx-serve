@@ -20,7 +20,7 @@ const claim = @import("fp8_block128_claim.zig");
 pub const block_rows: u32 = claim.block_rows;
 pub const block_cols: u32 = claim.block_cols;
 
-const header = @import("fp4.zig").SCALE_HEADER ++ kernelSource("kernels/linear/fp8_block128_header.metal");
+pub const header = @import("fp4.zig").SCALE_HEADER ++ kernelSource("kernels/linear/fp8_block128_header.metal");
 const gemv_source = kernelSource("kernels/linear/fp8_block128_gemv.metal");
 const dequant_source = kernelSource("kernels/linear/fp8_block128_dequant.metal");
 
@@ -35,20 +35,20 @@ fn kernelsTake(sc: mlx.mlx_array, s: mlx.mlx_stream) bool {
 var gemv_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var dequant_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
-fn kernel(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, ins: []const [*:0]const u8, out: [*:0]const u8, source: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
+pub fn kernel(slot: *?mlx.mlx_fast_metal_kernel, name: [*:0]const u8, ins: []const [*:0]const u8, out: [*:0]const u8, source: [*:0]const u8, prefix: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
     if (slot.*) |k| return k;
     const in_vec = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
     defer _ = mlx.mlx_vector_string_free(in_vec);
     const outs = [_][*:0]const u8{out};
     const out_vec = mlx.mlx_vector_string_new_data(&outs, 1);
     defer _ = mlx.mlx_vector_string_free(out_vec);
-    const k = mlx.mlx_fast_metal_kernel_new(name, in_vec, out_vec, source, header, true, false);
+    const k = mlx.mlx_fast_metal_kernel_new(name, in_vec, out_vec, source, prefix, true, false);
     if (k.ctx == null) return error.Fp8Block128Kernel;
     slot.* = k;
     return k;
 }
 
-fn applyKernel(k: mlx.mlx_fast_metal_kernel, c: mlx.mlx_fast_metal_kernel_config, ins: []const mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
+pub fn applyKernel(k: mlx.mlx_fast_metal_kernel, c: mlx.mlx_fast_metal_kernel_config, ins: []const mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
     const in_vec = mlx.mlx_vector_array_new_data(ins.ptr, ins.len);
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var outs = mlx.mlx_vector_array_new();
@@ -81,7 +81,7 @@ pub fn linear(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, s: mlx.mlx_
     var x2 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(x2);
     try mlx.check(mlx.mlx_reshape(&x2, x, &[_]c_int{ m, ws[1] }, 2, s));
-    const y = try applyKernel(try kernel(&gemv_kernel, "fp8_block128_gemv", &.{ "x", "w", "scales" }, "y", gemv_source), c, &.{ x2, w, sc }, s);
+    const y = try applyKernel(try kernel(&gemv_kernel, "fp8_block128_gemv", &.{ "x", "w", "scales" }, "y", gemv_source, header), c, &.{ x2, w, sc }, s);
     if (xs.len == 2) return y;
     defer _ = mlx.mlx_array_free(y);
     var shape: [8]c_int = undefined;
@@ -157,7 +157,7 @@ pub fn dequantize(codes: mlx.mlx_array, scales: mlx.mlx_array, s: mlx.mlx_stream
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N", sh[0]));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", sh[1]));
-        return applyKernel(try kernel(&dequant_kernel, "fp8_block128_dequant", &.{ "w", "scales" }, "wb", dequant_source), c, &.{ codes, scales }, s);
+        return applyKernel(try kernel(&dequant_kernel, "fp8_block128_dequant", &.{ "w", "scales" }, "wb", dequant_source, header), c, &.{ codes, scales }, s);
     }
     var f = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(f);

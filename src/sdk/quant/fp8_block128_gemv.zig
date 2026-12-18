@@ -9,6 +9,24 @@ const std = @import("std");
 /// The release's scale grid: one f32 per 64 output rows x 128 input columns.
 pub const scale_rows: u32 = 64;
 pub const scale_cols: u32 = 128;
+
+/// Whole 128 x 128 tiles. An expert axis is present even on a one-expert bank.
+pub const Grid = struct {
+    n: c_int,
+    k: c_int,
+    experts: ?c_int = null,
+
+    pub fn of(w: []const c_int, s: []const c_int) ?Grid {
+        if ((w.len != 2 and w.len != 3) or s.len != w.len) return null;
+        const i = w.len - 2;
+        if (i == 1 and (w[0] <= 0 or s[0] != w[0])) return null;
+        for (w[i..], s[i..]) |d, tiles| {
+            if (d <= 0 or @rem(d, scale_cols) != 0 or @divExact(d, scale_cols) != tiles) return null;
+        }
+        return .{ .n = w[i], .k = w[i + 1], .experts = if (i == 1) w[0] else null };
+    }
+};
+
 /// A projection's `quantization` entry naming e4m3 on the 64 x 128 scale grid.
 pub fn isEntry(o: std.json.ObjectMap) bool {
     const mode = o.get("mode") orelse return false;
@@ -142,4 +160,16 @@ test "fp8_block128 gemv: the site plans of MiMo's FP8 projections, and the per-w
     try testing.expectEqual(@as(c_int, 2), planAt(plan(768, 4096).?, 768, 4096, 4).r);
     try testing.expectEqual(@as(c_int, 1), planAt(plan(12288, 4096).?, 12288, 4096, 5).r);
     try testing.expect(plan(12288, 4000) == null and plan(12290, 4096) == null and plan(96, 4096) == null);
+}
+
+test "fp8 dynamic: exact dense and expert grids, distinct from row scales and 64x128" {
+    try testing.expectEqual(Grid{ .n = 8192, .k = 1536 }, Grid.of(&.{ 8192, 1536 }, &.{ 64, 12 }).?);
+    try testing.expectEqual(Grid{ .experts = 288, .n = 1024, .k = 4096 }, Grid.of(&.{ 288, 1024, 4096 }, &.{ 288, 8, 32 }).?);
+    try testing.expect(Grid.of(&.{ 288, 4096, 1024 }, &.{ 288, 32, 8 }) != null);
+    for ([_][]const c_int{ &.{ 8, 32 }, &.{ 287, 8, 32 }, &.{ 288, 32, 8 }, &.{ 288, 16, 32 }, &.{ 288, 1024, 32 } }) |s|
+        try testing.expect(Grid.of(&.{ 288, 1024, 4096 }, s) == null);
+    try testing.expect(Grid.of(&.{ 128, 128 }, &.{ 2, 1 }) == null);
+    try testing.expect(Grid.of(&.{ 129, 128 }, &.{ 1, 1 }) == null);
+    try testing.expect(Grid.of(&.{ 128, 127 }, &.{ 1, 1 }) == null);
+    try testing.expect(Grid.of(&.{ 0, 128, 128 }, &.{ 0, 1, 1 }) == null);
 }

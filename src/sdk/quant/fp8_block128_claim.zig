@@ -18,3 +18,10 @@ pub fn isBlockScaled(w: mlx.mlx_array, sc: mlx.mlx_array) bool {
     return ws.len == 2 and ss.len == 2 and ws[0] > 1 and
         ss[0] == @divFloor(ws[0] + block_rows - 1, block_rows) and ss[1] == @divFloor(ws[1] + block_cols - 1, block_cols);
 }
+
+/// Dynamic E4M3 uses whole 128 x 128 tiles on either a projection or a bank.
+pub fn grid128(w: mlx.mlx_array, sc: mlx.mlx_array) ?plan.Grid {
+    if (w.ctx == null or sc.ctx == null) return null;
+    if (mlx.mlx_array_dtype(w) != .uint8 or mlx.mlx_array_dtype(sc) != .float32) return null;
+    return plan.Grid.of(mlx.getShape(w), mlx.getShape(sc));
+}
