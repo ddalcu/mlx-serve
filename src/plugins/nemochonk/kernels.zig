@@ -1974,7 +1974,10 @@ test "nemochonk kernels: gdpHouseholder matches exact FP32 ops across T=1,4,16 a
             const state_in = try sc.keep(mlx.mlx_array_new_data(st_buf.ptr, &[_]c_int{ 1, H, Dv, Dk }, 4, .float32));
 
             const got = try gdpHouseholder(&sc, q, k, v, g, beta, state_in, cap);
-            const ref = try gdpHouseholderOps(&sc, q, k, v, g, beta, state_in, cap);
+            // The reference runs on the CPU: on NAX GPUs MLX's fp32 matmul rounds to ~1e-4, the kernel does not.
+            var sc_ref = Scope.init(a, mlx.mlx_default_cpu_stream_new());
+            defer sc_ref.deinit();
+            const ref = try gdpHouseholderOps(&sc_ref, q, k, v, g, beta, state_in, cap);
 
             const got_y = try hostF32(a, got.y, s);
             defer a.free(got_y);
