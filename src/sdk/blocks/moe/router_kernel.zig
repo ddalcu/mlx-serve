@@ -350,6 +350,10 @@ pub fn moeRouterTopK(
         // that arm is the NAX matmul, so multi-row parity is proven only off-NAX.
         // A single row compares against gemv_t on every GPU.
         if (xr > 1 and naxAvailable()) return null;
+        // One row spreads the same GEMV over slice threadgroups instead of gemv_t's
+        // N/32 grid, so on a quiet non-NAX GPU it costs more than the dispatch it
+        // saves. It engages only where dispatch overhead dominates.
+        if (xr == 1 and !naxAvailable()) return null;
         const ne = wsh[1];
         const fh = wsh[0];
         if (ne < k or ne < 4 or ne >= 1024 or ne > ROUTER_MAX_EXPERTS or fh < 256 or fh >= 16 * ne) return null;
