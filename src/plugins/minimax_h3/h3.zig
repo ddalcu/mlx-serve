@@ -38,6 +38,7 @@ const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
 const int8_attn = @import("../../sdk/blocks/dit/int8_attn.zig");
 const h3_glue = @import("glue.zig");
 const h3_split = @import("cluster.zig");
+const row_split = @import("../../sdk/blocks/dit/row_split.zig");
 const h3_vsa = @import("vsa.zig");
 const add_norm = @import("../../sdk/blocks/norms/add_norm.zig");
 const ane = @import("../../sdk/ane/offload.zig");
@@ -659,16 +660,21 @@ pub const PackedLayout = struct {
         // text_len; the ref2va branch advances it per reference block.
         var cursor: f64 = @floatFromInt(text_len);
 
+        // Keyframes pack before the references but sit on the TARGET timeline,
+        // which starts after every reference block's span.
+        var target_origin: f64 = cursor;
+        for (refs) |b| target_origin += refTSpan(b);
+
         // fl2va keyframe condition rows, sharing the target spatial grid.
         for (keyframes) |anchor| {
             const cond_t: f64 = switch (anchor) {
-                .first => cursor,
+                .first => target_origin,
                 // The last keyframe sits at the START of the final latent
                 // frame's span, i.e. one FRAME_RESCALE unit back from the end.
                 .last => blk: {
                     var spans: f64 = 0;
                     for (0..latent_t) |k| spans += videoTSpan(k);
-                    break :blk cursor + spans - FRAME_RESCALE;
+                    break :blk target_origin + spans - FRAME_RESCALE;
                 },
             };
             try segments.append(allocator, .{ .start = row, .end = row + frame_rows, .kind = .cond });
@@ -699,7 +705,6 @@ pub const PackedLayout = struct {
                         img_row += 1;
                     }
                     row += g.rows;
-                    cursor += 1.0;
                 },
                 .audio => {
                     if (b.audio_t > 0) {
@@ -714,7 +719,6 @@ pub const PackedLayout = struct {
                         }
                         row += n;
                     }
-                    cursor += @floatFromInt(b.audio_t);
                 },
                 .video => {
                     var g = try RefGrid.init(allocator, b);
@@ -744,12 +748,12 @@ pub const PackedLayout = struct {
                         img_row += 1;
                     }
                     row += n_rows;
-                    var spans: f64 = 0;
-                    for (0..b.latent_t) |k| spans += videoTSpan(k);
-                    cursor += @max(@as(f64, @floatFromInt(b.audio_t)), spans);
                 },
             }
+            cursor += refTSpan(b);
         }
+        // The keyframes were anchored on this origin before the loop reached it.
+        std.debug.assert(cursor == target_origin);
 
         // Target audio, then target video — always the last two segments.
         try segments.append(allocator, .{ .start = row, .end = row + n_audio_rows, .kind = .audio });
@@ -830,6 +834,20 @@ pub const PackedLayout = struct {
 /// Rows one latent frame of a reference block contributes.
 fn refFrameRows(b: RefBlock) u32 {
     return (b.latent_h / PATCH_H) * (b.latent_w / PATCH_W);
+}
+
+/// Time-axis span a reference block takes ahead of the target streams: the
+/// amount `initFull`'s reference loop advances the cursor by.
+fn refTSpan(b: RefBlock) f64 {
+    return switch (b.kind) {
+        .image => 1.0,
+        .audio => @floatFromInt(b.audio_t),
+        .video => blk: {
+            var spans: f64 = 0;
+            for (0..b.latent_t) |k| spans += videoTSpan(k);
+            break :blk @max(@as(f64, @floatFromInt(b.audio_t)), spans);
+        },
+    };
 }
 
 /// A reference block's OWN area-normalized position axes. Every reference keeps
@@ -2619,6 +2637,14 @@ pub const Model = struct {
         self.adaln_tables = .{ .allocator = a, .ts = ts_copy, .blocks = tables, .final = fmods };
     }
 
+    /// The time embedding a forward modulates from. Precomputed tables serve every row here, but a row split's worker
+    /// modulates from its own AdaLN weights: it gets every timestep the tables' mod_rows index
+    /// (`buildTimestepPlanGlobal`), so its rows modulate as this Mac's would.
+    fn stepTimeEmbedding(self: *const Model, plan: *const TimestepPlan, s: S) !?mlx.mlx_array {
+        if (self.adaln_tables) |*tt| return if (self.split != null) try self.timeEmbedAs(tt.ts, s) else null;
+        return try self.timeEmbedAs(plan.unique_t[0..plan.n_unique], s);
+    }
+
     /// Sinusoidal timestep embedding, fp32 throughout, COS BEFORE SIN.
     /// The concat order is not cosmetic: swapping the halves silently shifts
     /// every modulation the model produces.
@@ -2814,17 +2840,10 @@ pub const Model = struct {
         built = 0;
         errdefer _ = mlx.mlx_array_free(h);
 
-        // t_emb is only needed when modulation still runs from weights; with
-        // precomputed tables neither the embedder nor any AdalnW exists.
-        var t_emb = mlx.mlx_array{ .ctx = null };
+        const t_emb = try self.stepTimeEmbedding(plan, s) orelse mlx.mlx_array{ .ctx = null };
         defer if (t_emb.ctx != null) {
             _ = mlx.mlx_array_free(t_emb);
         };
-        if (self.adaln_tables == null) {
-            const t_emb32 = try self.timeEmbed(plan.unique_t[0..plan.n_unique], s);
-            defer _ = mlx.mlx_array_free(t_emb32);
-            t_emb = try astype(t_emb32, self.dtype, s);
-        }
 
         // The `.adaln` profile arm replaces every block's modulation with one
         // shared zero tensor (shift=scale=gate=0, rows cover any mod_row), so
@@ -2891,6 +2910,8 @@ pub const Model = struct {
     /// Every block over the rows in `h` (all of them, or one rank's run under a row split,
     /// whose attention then gathers the other rank's keys): `h` is replaced by the output.
     pub fn runBlocks(self: *const Model, h: *mlx.mlx_array, t_emb: mlx.mlx_array, zero_mods: mlx.mlx_array, runs: []const ModRun, rope: RopeTables, layout: ?*const PackedLayout, attn_bcast: ?*AttnBroadcast, attn_refresh: bool, s: S) !void {
+        const prev_share = if (self.split) |sp| sp.judgeWhole() else row_split.share().*;
+        defer row_split.share().* = prev_share;
         const a = self.allocator;
         const cfg = self.cfg;
         // Each block ends in a gated add that the NEXT norm absorbs (`gateNormMod`), so a branch
@@ -4148,6 +4169,31 @@ pub fn bindLoras(allocator: std.mem.Allocator, stack: *lora_mod.Stack, model: *M
     }
 }
 
+/// Whether the 4-bit pack's wide passes stay on `quantized_matmul`: on NAX it matches dq-gemm bit for bit and runs
+/// faster; the dq-gemm floor stays for the other packs and for GPUs without NAX.
+fn qmmBeatsDqGemm(model: *const Model) bool {
+    if (model.blocks.len == 0) return false;
+    const ml = switch (model.blocks[0].attn.qkv) {
+        .fused => |l| l,
+        .split => |p| switch (p[0]) {
+            .full => |l| l,
+            .low => |lr| lr.down,
+        },
+    };
+    return qmmWins(@import("../../mlx/device.zig").naxAvailable(), ml.quantized, ml.bits);
+}
+
+fn qmmWins(nax: bool, quantized: bool, bits: u32) bool {
+    return nax and quantized and bits == 4;
+}
+
+test "h3: the dq-gemm floor is dropped for a 4-bit pack on NAX only" {
+    try testing.expect(qmmWins(true, true, 4));
+    try testing.expect(!qmmWins(false, true, 4));
+    try testing.expect(!qmmWins(true, true, 8));
+    try testing.expect(!qmmWins(true, false, 0));
+}
+
 /// The DiT, with its weights map freed as soon as the model owns the arrays: a map that outlived
 /// `Model.load` would hold +1 refs on every raw file-backed array, so anything the model later
 /// frees (the 13 GB of AdaLN under precompute) would stay resident.
@@ -4618,6 +4664,7 @@ fn generateOne(
             model_local = try loadDit(allocator, paths.dit, req.geometry.dit, dt, s);
             break :lb &model_local.?;
         };
+        if (qmmBeatsDqGemm(model)) mage_flow.mf_dq_gemm_override = null;
         if (req.resident) |r| {
             if (r.lora_bound and r.stack.matches(want_paths[0..want_n], want_scales[0..want_n])) {
                 log.info("[minimax-h3] lora: resident hit ({d} adapters)\n", .{want_n});
@@ -4669,7 +4716,7 @@ fn generateOne(
         defer if (attn_bcast) |*ab| ab.deinit();
 
         // A Thunderbolt cluster serving this pack splits each step's rows with its worker.
-        var job = try h3_split.begin(std.fs.path.dirname(paths.dit) orelse "", io, model, req.turbo, req.lora_paths.len, req.resident != null, layout.seq_len, bcast_k > 1, s);
+        var job = try h3_split.begin(std.fs.path.dirname(paths.dit) orelse "", io, model, req.turbo, req.lora_paths.len, layout.seq_len, bcast_k > 1, s);
         defer if (job) |*j| j.end();
         model.split = if (job) |*j| &j.split else null;
         defer model.split = null;
@@ -5307,6 +5354,18 @@ fn jsonU32(v: std.json.Value) u32 {
     };
 }
 
+/// One anchor per "cond" segment, first then last, as the reference emits them.
+fn fixtureAnchors(case: std.json.ObjectMap, buf: *[2]KeyframeAnchor) []const KeyframeAnchor {
+    var n: usize = 0;
+    for (case.get("segments").?.array.items) |seg| {
+        if (std.mem.eql(u8, seg.array.items[2].string, "cond")) {
+            buf[n] = if (n == 0) .first else .last;
+            n += 1;
+        }
+    }
+    return buf[0..n];
+}
+
 // Live end-to-end generation. Env-gated like the other weight-dependent
 // oracles in this repo (DSV4_TEST_MODEL, MAGEFLOW_*), because it needs ~115 GB
 // of checkpoints staged on disk and takes minutes.
@@ -5902,6 +5961,22 @@ test "minimax h3: an image layout is text, one t slot per reference, then the ta
     try testing.expectEqual(ModRun{ .start = 10, .end = 14, .mod_row = 0 }, p.runs[2]);
 }
 
+test "minimax h3: a first keyframe beside an image reference sits on the target's first t" {
+    // Bar: after 4 text rows and one image reference (t 4) the target starts at t 5, and its first keyframe with it.
+    const a = testing.allocator;
+    const refs = [_]RefBlock{.{ .kind = .image, .latent_h = 4, .latent_w = 6 }};
+    var l = try PackedLayout.initFull(a, 4, 2, 4, 4, 0, &.{.first}, 5, &refs);
+    defer l.deinit();
+    const cond = for (l.segments) |sg| {
+        if (sg.kind == .cond) break sg;
+    } else return error.NoCondRows;
+    const video = for (l.segments) |sg| {
+        if (sg.kind == .video) break sg;
+    } else return error.NoVideoRows;
+    try testing.expectEqual(@as(f64, 5), l.position_ids[video.start * 3]);
+    for (cond.start..cond.end) |r| try testing.expectEqual(@as(f64, 5), l.position_ids[r * 3]);
+}
+
 test "minimax h3: the final layer reads the target's own timestep when the text span splits" {
     const a = testing.allocator;
     const refs = [_]RefBlock{.{ .kind = .image, .latent_h = 4, .latent_w = 4 }};
@@ -6045,18 +6120,7 @@ test "minimax h3: packed layout matches the reference segment table" {
         const o = item.object;
         const name = o.get("name").?.string;
 
-        // The fixture's keyframe set is implied by its segment table: the
-        // reference emits one "cond" segment per anchored keyframe, first then
-        // last. Deriving it here keeps the test honest about what it feeds in.
         var anchors: [2]KeyframeAnchor = undefined;
-        var n_anchors: usize = 0;
-        for (o.get("segments").?.array.items) |seg| {
-            if (std.mem.eql(u8, seg.array.items[2].string, "cond")) {
-                anchors[n_anchors] = if (n_anchors == 0) .first else .last;
-                n_anchors += 1;
-            }
-        }
-
         var layout = try PackedLayout.init(
             a,
             jsonU32(o.get("text_len").?),
@@ -6064,7 +6128,7 @@ test "minimax h3: packed layout matches the reference segment table" {
             jsonU32(o.get("latent_h").?),
             jsonU32(o.get("latent_w").?),
             jsonU32(o.get("audio_t").?),
-            anchors[0..n_anchors],
+            fixtureAnchors(o, &anchors),
             jsonU32(o.get("frame_count").?),
         );
         defer layout.deinit();
@@ -6532,6 +6596,8 @@ test "minimax h3: ref2va block layout matches the reference" {
             };
         }
 
+        // Hybrid cases add first/last guides beside the references.
+        var anchors: [2]KeyframeAnchor = undefined;
         var layout = try PackedLayout.initFull(
             a,
             jsonU32(o.get("text_len").?),
@@ -6539,7 +6605,7 @@ test "minimax h3: ref2va block layout matches the reference" {
             jsonU32(o.get("latent_h").?),
             jsonU32(o.get("latent_w").?),
             jsonU32(o.get("audio_t").?),
-            &.{},
+            fixtureAnchors(o, &anchors),
             jsonU32(o.get("frame_count").?),
             refs,
         );
@@ -8001,6 +8067,42 @@ test "minimax h3: a two-time embedding moves from te(t) toward the endpoint embe
     const want = try addA(ge, kt, s);
     defer _ = mlx.mlx_array_free(want);
     try expectClose(got, want, 1e-5, s);
+}
+
+test "minimax h3: a staged job's row split hands its worker the embedding of every timestep the AdaLN tables index" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var m: Model = undefined;
+    m.cfg = .{ .timestep_input_dim = 8, .time_embed_hidden_size = 6, .time_embed_dim = 4 };
+    m.allocator = a;
+    m.dtype = .float32;
+    m.endpoint_embedder = null;
+    m.te_in_w = try randomNormal(&[_]c_int{ 6, 8 }, 1, .float32, s);
+    m.te_in_b = try randomNormal(&[_]c_int{6}, 2, .float32, s);
+    m.te_out_w = try randomNormal(&[_]c_int{ 4, 6 }, 3, .float32, s);
+    m.te_out_b = try randomNormal(&[_]c_int{4}, 4, .float32, s);
+    defer for ([_]mlx.mlx_array{ m.te_in_w, m.te_in_b, m.te_out_w, m.te_out_b }) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    // The whole schedule, as precompute keeps it; this step's own plan holds one of its timesteps, and its mod_rows
+    // index the schedule.
+    var ts = [_]TimePair{ .same(0.2), .same(0.6), .same(0.95) };
+    m.adaln_tables = .{ .allocator = a, .ts = &ts, .blocks = &.{}, .final = undefined };
+    var plan: TimestepPlan = .{ .unique_t = undefined, .n_unique = 1, .runs = &.{}, .allocator = a };
+    plan.unique_t[0] = ts[1];
+
+    m.split = null;
+    try testing.expectEqual(@as(?mlx.mlx_array, null), try m.stepTimeEmbedding(&plan, s));
+
+    var rs: h3_split.RowSplit = undefined;
+    m.split = &rs;
+    const got = (try m.stepTimeEmbedding(&plan, s)) orelse return error.TestUnexpectedResult;
+    defer _ = mlx.mlx_array_free(got);
+    const want = try m.timeEmbedAs(&ts, s);
+    defer _ = mlx.mlx_array_free(want);
+    try testing.expectEqualSlices(c_int, &.{ ts.len, 4 }, mlx.getShape(got));
+    try expectClose(got, want, 0, s);
 }
 
 // One DiT forward of a two-time pack against stable-diffusion.cpp's, on the reference's own inputs (written by

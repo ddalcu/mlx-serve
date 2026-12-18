@@ -17,6 +17,15 @@
 const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 
+pub const mix_nax_source = kernelSource("plugins/deepseek_v41/kernels/hc_mix_nax.metal");
+pub const mix_nax_threads = 512;
+pub const prefill_key = "hc_mix_nax+trunk_int8_g64_t6_lt8192";
+
+pub fn mixNaxDevice() bool {
+    const dev = @import("../../../mlx/device.zig").device();
+    return dev.nax and dev.gen == 17 and dev.dies == 2;
+}
+
 /// The attention side's launch (hc_mix's threadgroups, then each row group's hc_norm threadgroup).
 pub const mix_norm_source = kernelSource("plugins/deepseek_v41/kernels/hc_mix_norm.metal");
 /// The FFN side's launch; the header picks where the new stream goes.

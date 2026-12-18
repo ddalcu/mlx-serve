@@ -4,7 +4,6 @@
 const std = @import("std");
 const verify_gather = @import("verify_gather.zig");
 const qwen4_mod = @import("../qwen4_exp.zig");
-const device = @import("../../../mlx/device.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const kv_quant = @import("../../../engines/mlx/cache/kv_quant.zig");
 const log = @import("../../../sdk/util/log.zig");
@@ -275,7 +274,7 @@ pub fn qsaBatchedGatherAttn(
     } else true;
     const slot_arm: QsaArm = if (seq_len > 1) .verify_gather else .decode_gather;
     if (n >= 2 and seq_len >= 1 and seq_len < FUSED256_MIN_Q_LEN and all_blocks and !standin_sdpa) {
-        const chunk_max: usize = if (views[0].has_quant_triple) 4 else if (device.naxAvailable()) sparse_attn.QSA_ATTN_DSLOTS_MAX else 1;
+        const chunk_max: usize = if (views[0].has_quant_triple) 4 else sparse_attn.QSA_ATTN_DSLOTS_MAX;
         if (chunk_max > 1) {
             if (n <= chunk_max) {
                 if (try qsaSparseAttnFloor(s, q_rope, views, blocks, ratio, attn_scale, fused_min_s)) |out| {
@@ -343,7 +342,7 @@ pub fn qsaBatchedGatherAttn(
         const qsa_ok = blocks[i].ctx != null and slot_mask.ctx == null and !standin_sdpa;
         // Group contiguous block-list runs in mixed-length batches so they share one multi-slot launch.
         if (qsa_ok and seq_len >= fused_min_s and seq_len < FUSED256_MIN_Q_LEN and !(views[i].has_split_prefix and !views[i].has_quant_triple)) {
-            const chunk_max: usize = if (views[i].has_quant_triple) 4 else if (device.naxAvailable()) sparse_attn.QSA_ATTN_DSLOTS_MAX else 1;
+            const chunk_max: usize = if (views[i].has_quant_triple) 4 else sparse_attn.QSA_ATTN_DSLOTS_MAX;
             if (chunk_max > 1) {
                 var run_end = i + 1;
                 while (run_end < n and run_end - i < chunk_max) : (run_end += 1) {
@@ -1331,13 +1330,9 @@ test "qsa batched gather S=1 dense bf16: slot-batched kernel matches solo dsplit
 
         if (n <= sparse_attn.QSA_ATTN_DSLOTS_MAX) {
             const direct = try qsaSparseAttnFloor(s, qn, views[0..n], blks[0..n], ratio, scale, 1);
-            if (device.naxAvailable()) {
-                const got_direct = direct orelse return error.DenseSlotsDeclined;
-                defer _ = mlx.mlx_array_free(got_direct);
-                try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(got_direct, want, s));
-            } else {
-                try std.testing.expect(direct == null);
-            }
+            const got_direct = direct orelse return error.DenseSlotsDeclined;
+            defer _ = mlx.mlx_array_free(got_direct);
+            try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(got_direct, want, s));
         } else {
             // Past QSA_ATTN_DSLOTS_MAX, direct qsaSparseAttnFloor declines cleanly.
             try std.testing.expect((try qsaSparseAttnFloor(s, qn, views[0..n], blks[0..n], ratio, scale, 1)) == null);

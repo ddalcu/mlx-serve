@@ -11,6 +11,8 @@ const qwen4 = @import("qwen4_exp.zig");
 const qwen4_ple = @import("ple_table.zig");
 const MAX_BATCH_ROWS = @import("../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS;
 const system = @import("../../sdk/util/system.zig");
+const ModelConfig = @import("../../sdk/config/model.zig").ModelConfig;
+const kvBytesPerTokenAtBits = @import("../../sdk/bill/prefill.zig").kvBytesPerTokenAtBits;
 
 /// Why the loader picked its arm. Everything but `.gpu` serves the host gather.
 pub const Arm = enum { gpu, off, bits, misaligned, too_large, low_memory, auto_tight };
@@ -68,10 +70,11 @@ fn autoFits(ram: u64, model_bytes: u64, table_bytes: u64, ctx_room: u64) bool {
     return model_bytes +| table_bytes +| HEADROOM +| ctx_room <= ram;
 }
 
-/// The KV bytes the auto arm must leave free: the model's own context, at most `AUTO_CTX_TOKENS`.
-pub fn autoCtxRoom(config: *const @import("../../sdk/config/model.zig").ModelConfig) u64 {
+/// The KV bytes the auto arm must leave free: the model's own context, at most `AUTO_CTX_TOKENS`,
+/// billed at the active KV precision (`kv_bits`, 16 for dense bf16).
+pub fn autoCtxRoom(config: *const ModelConfig, kv_bits: u64) u64 {
     const ctx: u64 = @min(config.contextCap(), AUTO_CTX_TOKENS);
-    return config.kvBytesPerToken() *| ctx;
+    return kvBytesPerTokenAtBits(config.kvBytesPerToken(), kv_bits) *| ctx;
 }
 
 /// The auto arm's host-RAM room test alone (no GPU gates), so the load-time bill can predict
@@ -658,6 +661,24 @@ test "ple gpu arm gate: --no-ple-gpu, a width the kernel lacks, a misaligned bas
     try testing.expectEqual(Arm.gpu, chooseArm(.on, 4, 16384 * 7, len, ram_tight));
     ram_tight.ram_total += 1;
     try testing.expectEqual(Arm.gpu, chooseArm(.auto, 4, 16384 * 7, len, ram_tight));
+}
+
+test "ple gpu autoCtxRoom: scales KV reserve with active --kv-quant bit width" {
+    var cfg: ModelConfig = .{
+        .model_type = "qwen4_exp",
+        .num_hidden_layers = 40,
+        .num_key_value_heads = 2,
+        .head_dim = 256,
+        .max_position_embeddings = 262_144,
+    };
+    const dense = autoCtxRoom(&cfg, 16);
+    const q8 = autoCtxRoom(&cfg, 8);
+    const q4 = autoCtxRoom(&cfg, 4);
+    try testing.expect(dense > 0);
+    try testing.expectEqual(kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), 8) * AUTO_CTX_TOKENS, q8);
+    try testing.expectEqual(kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), 4) * AUTO_CTX_TOKENS, q4);
+    try testing.expect(q8 < dense);
+    try testing.expect(q4 < q8);
 }
 
 test "ple gpu wrap: the buffer IS the mapping, and a misaligned base never reaches MLX" {

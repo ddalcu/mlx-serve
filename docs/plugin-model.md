@@ -13,8 +13,9 @@ zig build kit                       # in the mlx-serve checkout: zig-out/kit/mlx
 mlx-serve plugin new nanbeige --kit zig-out/kit/mlx-serve-plugin-kit-<version> --dir ~/work
 ```
 
-Release users get the same kit as the `mlx-serve-plugin-kit` tarball (extract it to `~/.mlx-serve/kit` and skip
-`--kit`). The folder has `config.zig` (claim and parse), `plugin.zig` (load, bill, forward, test fixture), `build.zig`.
+On Linux, stage the kit from the checkout and MLX build used for your server. On macOS you can also extract
+the release's `mlx-serve-plugin-kit` tarball to `~/.mlx-serve/kit` and skip `--kit`.
+The folder has `config.zig` (claim and parse), `plugin.zig` (load, bill, forward, test fixture), `build.zig`.
 It is a small Llama decoder in mlx-lm's weight names, f32, tied head, dense weights.
 
 ## 2. Claim the pack
@@ -112,7 +113,8 @@ read `src/plugins/<similar family>/AGENTS.md` in the repo and consider
 ## 4. Check, then run on the real pack
 
 ```
-cd ~/work/nanbeige && zig build test && zig build        # zig-out/lib/libnanbeige.dylib
+cd ~/work
+(cd nanbeige && zig build test && zig build -Doptimize=ReleaseFast)
 mlx-serve plugin check ./nanbeige                         # conformance suite on the plugin's tiny fixture
 mlx-serve plugin check ./nanbeige --model <pack dir>      # also: does it claim and parse this pack?
 ```
@@ -120,7 +122,7 @@ mlx-serve plugin check ./nanbeige --model <pack dir>      # also: does it claim 
 `plugin check` passing proves the contract, not the numerics. Serve the real pack twice and diff greedy output:
 
 ```
-mlx-serve plugin install nanbeige/zig-out/lib/libnanbeige.dylib
+mlx-serve plugin install nanbeige/zig-out/lib/libnanbeige.so      # .dylib on macOS
 mlx-serve --serve --port 18082 --model <pack dir>                 # plugin on
 mlx-serve --serve --port 18083 --model <pack dir> --no-plugins    # built-in
 ```
@@ -132,10 +134,12 @@ The log line `[plugin] nanbeige serves llama (52 layers)` shows who served the p
 
 - **Plugins load only when `~/.mlx-serve/plugins.json` says `"enabled": true`.** The Mac app owns that file and writes
   it back, so test under a throwaway `HOME` (copy `plugins/nanbeige.*` and write the JSON there) and leave the app alone.
+  On Linux, run `chmod go-w ~/.mlx-serve/plugins.json` if you created it under `umask 002`.
 - A reinstall changes the dylib hash; install again so the receipt matches or the load is refused.
 - A dylib is never unloaded; restart the server after reinstalling.
 - A plugin built against another MLX pin is refused at load, with the reason in the log.
-- Outside plugins are macOS only.
+- Outside plugins use `.so` on Linux and `.dylib` on macOS. Match the server's build mode when compiling the plugin
+  (for example, `zig build -Doptimize=ReleaseFast`) so both sides agree on shared state.
 
 Other kinds: [media](plugin-media.md), [quant](plugin-quant.md), [engine](plugin-engine.md). In-tree model plugins (a folder under
 `src/plugins/`, full SDK blocks, kernels, proofs): [recipes/add-a-model.md](recipes/add-a-model.md).

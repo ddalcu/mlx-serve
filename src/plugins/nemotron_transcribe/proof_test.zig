@@ -240,3 +240,52 @@ test "nemotron_transcribe proof: the CTC head times each word inside the clip, i
 test {
     _ = perception;
 }
+
+test "nemotron_transcribe: MTP history gathers the stand-in for audio on the device" {
+    const ops = @import("../../mlx/ops.zig");
+    const a = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var pack = try open(arena.allocator());
+    defer pack.close();
+    const m: *plugin.Loaded = @ptrCast(@alignCast(pack.model));
+    var g = ops.Graph.init(a, m.tower.s);
+    defer g.deinit();
+    // Use an in-table audio id so a missed substitution reads a different row safely.
+    m.audio_id = 5;
+    const table = m.trunk.base.weights.embed.table.w;
+    const norm = try g.ones(&.{64}, ops.dtype(table));
+    var head: @TypeOf(m.trunk.head.?.*) = undefined;
+    head.enorm = norm;
+    head.hnorm = norm;
+    head.attn_norm = norm;
+    head.eh_proj = .{ .w = try g.concat(&.{ table, table }, 0) };
+    head.k = .{ .w = table };
+    head.v = head.k;
+    head.kv_heads = 2;
+    head.head_dim = 32;
+    head.shared = m.trunk.base.shared;
+    m.trunk.head = &head;
+    defer m.trunk.head = null;
+
+    var cache = try test_cache.TestCache.init(a, 1);
+    defer cache.deinit();
+    const handles = [_]abi.Handle{cache.handle()};
+    const ids = try g.fromSlice(i32, &.{ @intCast(m.audio_id), @intCast(m.splice_id) }, &.{ 1, 2 });
+    const hidden = try g.zeros(&.{ 1, 2, 64 }, ops.dtype(table));
+    const f: abi.Forward = .{
+        .mode = .prefill,
+        .logits = .none,
+        .rows = 2,
+        .tokens = .{},
+        .ids = .{ .ctx = ids.ctx },
+        .positions = .of(&.{0}),
+        .caches = .of(&handles),
+        .cache_ops = &test_cache.ops,
+        .hidden_in = .{ .ctx = hidden.ctx },
+    };
+    var out: abi.ForwardOut = .{};
+    try testing.expect(pack.table.spec.?.head.?.forward(pack.model, &f, &out).isOk());
+    const k = cache.layers[0].k;
+    try ops.expectBitEqual(try g.sliceAxis(k, 2, 0, 1), try g.sliceAxis(k, 2, 1, 2));
+}

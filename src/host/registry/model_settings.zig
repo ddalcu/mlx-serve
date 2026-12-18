@@ -47,10 +47,12 @@ pub const Override = struct {
     drafter: ?[]const u8 = null,
     /// A looped model's LoopCD decoding, as its plugin's parse reads it: the entry's JSON value. Owned.
     loopcd: ?[]const u8 = null,
+    /// A model's GLP vector as a JSON `{path, alpha?}` object, armed at load. Owned.
+    glp: ?[]const u8 = null,
 
     pub fn isEmpty(o: Override) bool {
         return o.ctx_size == null and o.kv_quant == null and o.mtp == null and o.mtp_acceptance == null and
-            o.mtp_greedy_tail == null and o.int8_prefill == null and o.qwen4_w8a8 == null and o.lm_head_mxfp8 == null and o.ane == null and o.stream_experts == null and o.engine == null and o.chat_template_kwargs == null and o.config_overrides == null and o.drafter == null and o.loopcd == null;
+            o.mtp_greedy_tail == null and o.int8_prefill == null and o.qwen4_w8a8 == null and o.lm_head_mxfp8 == null and o.ane == null and o.stream_experts == null and o.engine == null and o.chat_template_kwargs == null and o.config_overrides == null and o.drafter == null and o.loopcd == null and o.glp == null;
     }
 
     /// Whether the model runs on the Neural Engine: the engine setting's choice, else the `ane` switch.
@@ -75,6 +77,8 @@ pub const Override = struct {
         if (o.config_overrides) |c| alloc.free(c);
         if (o.drafter) |d| alloc.free(d);
         if (o.loopcd) |l| alloc.free(l);
+        if (o.glp) |g| alloc.free(g);
+        o.glp = null;
         o.chat_template_kwargs = null;
         o.config_overrides = null;
         o.drafter = null;
@@ -130,6 +134,18 @@ pub const Settings = struct {
             if (best == null or std.mem.lessThan(u8, p, best.?)) best = p;
         }
         return best;
+    }
+
+    /// The path of `model_path`'s saved GLP vector unless it is switched off (`"enabled": false`), borrowed from the
+    /// parsed file.
+    pub fn glpPath(self: *const Settings, model_path: []const u8) ?[]const u8 {
+        const e = self.entry(model_path) orelse return null;
+        if (e != .object) return null;
+        const g = e.object.get("glp") orelse return null;
+        if (g != .object) return null;
+        if (g.object.get("enabled")) |on| if (on == .bool and !on.bool) return null;
+        const path = g.object.get("path") orelse return null;
+        return if (path == .string) path.string else null;
     }
 
     /// The valid alias set for `model_path`, borrowed from the parsed file.
@@ -259,6 +275,9 @@ fn fromValue(alloc: std.mem.Allocator, v: std.json.Value) Override {
         o.config_overrides = std.json.Stringify.valueAlloc(alloc, c, .{}) catch null;
     };
     if (obj.get("loopcd")) |l| o.loopcd = std.json.Stringify.valueAlloc(alloc, l, .{}) catch null;
+    if (obj.get("glp")) |value| {
+        if (value == .object) o.glp = std.json.Stringify.valueAlloc(alloc, value, .{}) catch null;
+    }
     return o;
 }
 
@@ -339,6 +358,14 @@ pub const Cache = struct {
         defer self.mutex.unlock(io);
         self.refresh(io);
         return copyInto(buf, self.settings.aliasForPath(self.settings.keyOf(model)));
+    }
+
+    /// The path of `model`'s saved, enabled GLP vector, copied into `buf`.
+    pub fn glpPathFor(self: *Cache, io: std.Io, model: ModelPath, buf: []u8) ?[]const u8 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.refresh(io);
+        return copyInto(buf, self.settings.glpPath(self.settings.keyOf(model)));
     }
 
     /// The `ctx_size` pinned for `model`, 0 when none: the window a load
@@ -508,6 +535,16 @@ test "model_settings: parse + lookup with and without trailing slash" {
     try std.testing.expectEqual(@as(u8, 4), b.kv_quant.?.bits);
     try std.testing.expectEqual(@as(?bool, null), b.mtp);
     try std.testing.expect(s.lookup(t, "/m/c").isEmpty());
+}
+
+test "glpPath: a saved vector's path unless switched off; none for a malformed or a missing one" {
+    var s = try parse(std.testing.allocator,
+        \\{"/m/a": {"glp": {"path": "/v/a.gguf", "alpha": 0.5}}, "/m/b": {"glp": {"path": "/v/b.gguf", "enabled": false}},
+        \\ "/m/c": {"glp": "/v/c.gguf"}, "/m/d": {"glp": {"alpha": 1}}, "/m/e": {"ctx_size": 8}}
+    );
+    defer s.deinit();
+    try std.testing.expectEqualStrings("/v/a.gguf", s.glpPath("/m/a/").?);
+    for ([_][]const u8{ "/m/b", "/m/c", "/m/d", "/m/e", "/m/none" }) |m| try std.testing.expect(s.glpPath(m) == null);
 }
 
 test "ctxSize: the pin; 0 for absent, zero, non-integer, over-u32, or a non-object entry" {
@@ -875,6 +912,19 @@ test "model_settings: the alias cache rereads the file only after it changes, at
     try std.testing.expectEqualStrings("/m/bb", c.pathForAlias(io, "q", &buf).?);
     try std.testing.expectEqualStrings("q", c.aliasForPath(io, .{ .path = "/m/bb/" }, &buf).?);
     try std.testing.expect(c.aliasForPath(io, .{ .path = "/m/a" }, &buf) == null);
+}
+
+test "model_settings: a GLP vector survives lookup and deinit" {
+    var s = try parse(std.testing.allocator,
+        \\{"/m/a": {"glp": {"path": "/tmp/v.gguf", "alpha": 1.5}}}
+    );
+    defer s.deinit();
+    var o = lookupPack(&s, std.testing.allocator, std.testing.io, "/m/a");
+    defer o.deinit(std.testing.allocator);
+    try std.testing.expect(o.glp != null);
+    try std.testing.expect(std.mem.indexOf(u8, o.glp.?, "/tmp/v.gguf") != null);
+    try std.testing.expect(std.mem.indexOf(u8, o.glp.?, "1.5") != null);
+    try std.testing.expect(!o.isEmpty());
 }
 
 test "model_settings: an alias two models claim is named with both paths" {

@@ -97,7 +97,7 @@ pub const Tensor = struct {
 
     pub fn elems(self: Tensor) u64 {
         var n: u64 = 1;
-        for (self.dims[0..self.n_dims]) |d| n *= d;
+        for (self.dims[0..self.n_dims]) |d| n = std.math.mul(u64, n, d) catch return std.math.maxInt(u64);
         return n;
     }
 };
@@ -307,8 +307,12 @@ pub const File = struct {
             p.offset = try r.num(u64);
         }
 
+        if (f.kv.get("general.alignment")) |v| {
+            // Negative, zero, or longer than the file itself: no tensor could ever sit on it.
+            const stated = std.math.cast(u64, v.asInt() orelse 32) orelse return error.BadTensor;
+            if (stated == 0 or stated > bytes.len) return error.BadTensor;
+        }
         const alignment: u64 = if (f.kv.get("general.alignment")) |v| @intCast(v.asInt() orelse 32) else 32;
-        if (alignment == 0) return error.BadTensor;
         const data_start = (r.pos + alignment - 1) / alignment * alignment;
 
         for (pending) |p| {
@@ -318,11 +322,14 @@ pub const File = struct {
             // type blocked the load, and `locate` one an arch reads in place itself (DeepSeek-V4.1's I8 Engram rows).
             if (t.ty.supported()) {
                 if (t.dims[0] % t.ty.blockElems() != 0) return error.BadTensor;
-                const size = t.elems() / t.ty.blockElems() * t.ty.blockBytes();
+                const size = std.math.mul(u64, t.elems() / t.ty.blockElems(), t.ty.blockBytes()) catch return error.BadTensor;
                 if (start > bytes.len or size > bytes.len - start) return error.Truncated;
                 t.data = bytes[@intCast(start)..][0..@intCast(size)];
             } else if (start <= bytes.len) t.data = bytes[@intCast(start)..][0..0];
-            try f.tensors.put(a, p.name, t);
+            // Last one winning would drop a direction of a file the operator handed over, silently.
+            const gop = try f.tensors.getOrPut(a, p.name);
+            if (gop.found_existing) return error.DuplicateKey;
+            gop.value_ptr.* = t;
         }
         return f;
     }
@@ -452,6 +459,55 @@ test "parse keeps a tensor of a type we do not serve at its offset, with no data
     try std.testing.expectEqual(@as(usize, 0), raw.data.len);
     try std.testing.expectEqual(@intFromPtr(w.buf.items.ptr) + data_start + 64, @intFromPtr(raw.data.ptr));
     try std.testing.expectEqualStrings("raw", f.firstUnsupportedTensor().?);
+}
+
+test "parse refuses a tensor whose byte count overflows, rather than hand back an empty one" {
+    var w = TestWriter{};
+    defer w.buf.deinit(w.a);
+    try w.buf.appendSlice(w.a, "GGUF");
+    try w.num(@as(u32, 3));
+    try w.num(@as(u64, 1));
+    try w.num(@as(u64, 0));
+    try w.str("direction.1");
+    try w.num(@as(u32, 1));
+    try w.num(@as(u64, 1 << 62));
+    try w.num(@as(u32, 0));
+    try w.num(@as(u64, 0));
+    try std.testing.expectError(error.BadTensor, File.parse(std.testing.allocator, w.buf.items));
+}
+
+test "parse refuses a tensor named twice, as it refuses a key twice" {
+    var w = TestWriter{};
+    defer w.buf.deinit(w.a);
+    try w.buf.appendSlice(w.a, "GGUF");
+    try w.num(@as(u32, 3));
+    try w.num(@as(u64, 2));
+    try w.num(@as(u64, 0));
+    for (0..2) |_| {
+        try w.str("direction.1");
+        try w.num(@as(u32, 1));
+        try w.num(@as(u64, 4));
+        try w.num(@as(u32, 0));
+        try w.num(@as(u64, 0));
+    }
+    while (w.buf.items.len % 32 != 0) try w.buf.append(w.a, 0);
+    try w.buf.appendNTimes(w.a, 0, 16);
+    try std.testing.expectError(error.DuplicateKey, File.parse(std.testing.allocator, w.buf.items));
+}
+
+test "parse refuses an alignment that is negative or too large to align anything" {
+    for ([_]i64{ -32, std.math.maxInt(i64) }) |alignment| {
+        var w = TestWriter{};
+        defer w.buf.deinit(w.a);
+        try w.buf.appendSlice(w.a, "GGUF");
+        try w.num(@as(u32, 3));
+        try w.num(@as(u64, 0));
+        try w.num(@as(u64, 1));
+        try w.str("general.alignment");
+        try w.num(@as(u32, 11));
+        try w.num(alignment);
+        try std.testing.expectError(error.BadTensor, File.parse(std.testing.allocator, w.buf.items));
+    }
 }
 
 test "parse rejects a file cut short anywhere" {

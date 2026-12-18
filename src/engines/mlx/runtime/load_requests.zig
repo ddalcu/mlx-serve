@@ -5,6 +5,7 @@ const mlx = @import("../../../mlx/ffi.zig");
 const pool = @import("../../../mlx/pool.zig");
 const model_registry_mod = @import("../../../host/registry/registry.zig");
 const log = @import("../../../sdk/util/log.zig");
+const glp = @import("../../../sdk/weights/glp.zig");
 const io_util = @import("../../../sdk/util/io_util.zig");
 const LoadedModel = model_registry_mod.LoadedModel;
 
@@ -36,6 +37,7 @@ fn evictResident(sch: *Scheduler, victims: []const *LoadedModel) void {
         warm_requests.forget(sch, victim);
         cache_budget.persistForUnload(sch, victim, deadline_ms);
         victim.unloadResident();
+        _ = glp.setSettings(victim.path, null);
         sch.registry.mutex.lockUncancelable(sch.io);
         sch.registry.accountEvictedLocked(victim_bytes);
         sch.registry.finalizeEvictionLocked(victim);
@@ -207,6 +209,7 @@ pub fn unloadEntry(sch: *Scheduler, entry: *LoadedModel) void {
     warm_requests.forget(sch, entry);
     cache_budget.persistForUnload(sch, entry, cache_budget.unloadPersistDeadline(sch.io));
     entry.unloadResident();
+    _ = glp.setSettings(entry.path, null);
     // unloadResident freed the arrays into MLX's allocator cache — clear it
     // so the unload actually returns the memory to the OS (the whole point
     // of the load→generate→unload flow).

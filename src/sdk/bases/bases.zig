@@ -4,6 +4,8 @@
 pub const block = @import("block.zig");
 pub const kv = @import("kv.zig");
 pub const run = @import("run.zig");
+pub const tp = @import("tp.zig");
+pub const span = @import("span.zig");
 pub const Decoder = @import("decoder.zig").Decoder;
 pub const Hybrid = @import("hybrid.zig").Hybrid;
 pub const Encoder = @import("encoder.zig").Encoder;
@@ -12,6 +14,7 @@ pub const Ctx = block.Ctx;
 pub const Shared = block.Shared;
 pub const Either = block.Either;
 pub const Model = run.Model;
+pub const Tp = tp.Tp;
 
 pub const blocks = struct {
     pub const linear = @import("blocks/linear.zig");
@@ -43,5 +46,7 @@ test {
     _ = block;
     _ = blocks.decoder_attention;
     _ = @import("reader.zig");
+    _ = @import("tp_test.zig");
+    _ = span;
     _ = @import("../testing/cache_ops.zig");
 }

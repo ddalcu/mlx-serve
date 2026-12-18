@@ -20,6 +20,7 @@ const gguf_meta = @import("../../sdk/quant/gguf/engine_pick.zig");
 // dflash.zig's mlx FFI out of this filesystem-only module.
 const dflash = @import("../../sdk/spec/dflash_contract.zig");
 const mtp = @import("../../sdk/spec/mtp/mtp.zig");
+const streamed = @import("../../sdk/weights/streamed.zig");
 const served_media = @import("../media_jobs/plugin/served.zig");
 const modality = @import("modality.zig");
 const mlx_engine = @import("../engines/mlx.zig");
@@ -117,7 +118,7 @@ fn peekConfig(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, entry_n
     // `/v1/models` writes the type unescaped.
     if (!plainModelType(declared)) return .missing_or_unparseable;
     // An engine plugin's model is its own: no MLX check applies.
-    if (outside_plugins.engineFor(entry_name) != null) return .{ .supported = allocator.dupe(u8, declared) catch return .missing_or_unparseable };
+    if (outside_plugins.engineFor(entry_name) != null or @import("../engines/sushi.zig").claims(root)) return .{ .supported = allocator.dupe(u8, declared) catch return .missing_or_unparseable };
     // The DFlash contract outranks model_type: v1 assistants at least carry a
     // `*_assistant` suffix, but a DFlash2 sidecar is config-indistinguishable
     // from its trunk family without this probe (one predicate, shared with
@@ -796,6 +797,8 @@ pub const StubMeta = struct {
     /// A served pack whose weights stream (`Caps.streamed_weights`), or that can on `stream_experts`.
     streamed: bool = false,
     experts_stream: bool = false,
+    /// The routed experts `stream_experts` would stream; null when the pack cannot.
+    expert_bank: ?ExpertBank = null,
     quant_bits: u32 = 0,
     is_moe: bool = false,
     /// The dir ships an MTP head (sidecar or in-checkpoint) the server can load.
@@ -824,6 +827,21 @@ pub const StubMeta = struct {
     /// site via `model.poolingFromDirName` (one shared rule, no copy here).
     has_embedding: bool = false,
 };
+
+/// A pack's routed experts as `stream_experts` streams them: with `rows` per layer in RAM the load bills
+/// `scratch_bytes + rows * row_bytes` in place of the `experts * row_bytes` the experts take on disk.
+pub const ExpertBank = struct { experts: u32, row_bytes: u64, scratch_bytes: u64 };
+
+/// The bank of the MLX pack at `dir`, read off the preflight's own bill (`Streamed.packBytes`, linear in the rows);
+/// null when the stream cannot read its experts.
+pub fn expertBank(a: std.mem.Allocator, dir: []const u8) ?ExpertBank {
+    const none = streamed.Streamed.packBytes(a, dir, .{ .rows = 0 }) catch return null;
+    const one = streamed.Streamed.packBytes(a, dir, .{ .rows = 1 }) catch return null;
+    const row = one.slots -| none.slots;
+    if (row == 0) return null;
+    const experts = std.math.cast(u32, none.experts / row) orelse return null;
+    return .{ .experts = experts, .row_bytes = row, .scratch_bytes = none.slots };
+}
 
 fn jsonU32(obj: std.json.ObjectMap, key: []const u8) u32 {
     if (obj.get(key)) |v| {
@@ -987,6 +1005,7 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
     const sniff = sniffChatTemplate(io, allocator, dir);
     var meta = parseStubMeta(allocator, bytes, sniff.present);
     if (mlx_engine.api().plugin_stub(io, allocator, trimmed, bytes)) |st| applyServedStub(&meta, st);
+    if (meta.experts_stream) meta.expert_bank = expertBank(allocator, trimmed);
     // A chat pack with no template of its own runs the embedded one, and each of those thinks.
     meta.has_thinking = meta.has_chat and (sniff.thinking or !sniff.present);
     meta.has_mtp = mtp.dirAdvertisesMtp(io, allocator, dir);
@@ -2228,6 +2247,45 @@ test "readStubMeta: has_mtp follows the checkpoint's MTP head" {
         \\{"weight_map":{"language_model.mtp.fc_hidden.weight":"model-00002.safetensors"}}
     });
     try std.testing.expect(readStubMeta(io, allocator, model_dir).has_mtp);
+}
+
+test "expertBank: experts per layer, one slot row and the scratch, so rows x row + scratch is the preflight's bill" {
+    if (!streamed.built) return error.SkipZigTest;
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // One shard: an embedding and two routed layers of 4 stacked affine experts at two widths.
+    var hdr: std.Io.Writer.Allocating = .init(a);
+    defer hdr.deinit();
+    try hdr.writer.writeAll("{\"model.embed_tokens.weight\":{\"dtype\":\"BF16\",\"shape\":[4,4],\"data_offsets\":[0,32]}");
+    var off: u64 = 32;
+    for ([_]u64{ 2, 4 }, 0..) |rows, layer| for ([_][]const u8{ "gate", "up", "down" }) |proj| for ([_][]const u8{ "weight", "scales", "biases" }) |part| {
+        const w = std.mem.eql(u8, part, "weight");
+        const len = 4 * rows * @as(u64, if (w) 16 else 2);
+        try hdr.writer.print(",\"model.layers.{d}.mlp.switch_mlp.{s}_proj.{s}\":{{\"dtype\":\"{s}\",\"shape\":[4,{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ layer, proj, part, if (w) "U32" else "BF16", rows, @as(u64, if (w) 4 else 1), off, off + len });
+        off += len;
+    };
+    try hdr.writer.writeAll("}");
+    const h = hdr.written();
+    const file = try a.alloc(u8, 8 + h.len + off);
+    defer a.free(file);
+    @memset(file, 0);
+    std.mem.writeInt(u64, file[0..8], h.len, .little);
+    @memcpy(file[8..][0..h.len], h);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = file });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    // An expert's record: 3 x (weight + scales + biases) = 120 B at the narrow layer, 240 B at the wide one.
+    const bank = expertBank(a, dir).?;
+    try std.testing.expectEqual(ExpertBank{ .experts = 4, .row_bytes = 360, .scratch_bytes = 48 * 360 }, bank);
+    for ([_]u32{ 1, 3 }) |rows| {
+        const bill = try streamed.Streamed.packBytes(a, dir, .{ .rows = rows });
+        try std.testing.expectEqual(bank.scratch_bytes + rows * bank.row_bytes, bill.slots);
+        try std.testing.expectEqual(bank.experts * bank.row_bytes, bill.experts);
+    }
+    try std.testing.expectEqual(@as(?ExpertBank, null), expertBank(a, "/nonexistent-pack"));
 }
 
 test "readStubMeta: has_thinking reads the template on disk" {

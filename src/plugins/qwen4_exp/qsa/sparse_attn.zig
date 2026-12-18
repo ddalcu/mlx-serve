@@ -543,7 +543,7 @@ pub fn qsaSparseAttnFloor(
     const n = views.len;
     if (n == 0 or blocks.len != n) return null;
     const kv_view = &views[0];
-    const max_n: usize = if (kv_view.has_quant_triple) 4 else if (device.naxAvailable()) QSA_ATTN_DSLOTS_MAX else 1;
+    const max_n: usize = if (kv_view.has_quant_triple) 4 else QSA_ATTN_DSLOTS_MAX;
     if (n > max_n) return null;
     if (mlx.mlx_array_ndim(q_rope) != 4 or mlx.mlx_array_ndim(blocks[0]) != 3) return null;
     const qs = mlx.getShape(q_rope);

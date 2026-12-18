@@ -751,6 +751,15 @@ const corpus = [_]Expect{
             "<channel|><channel|><channel|><channel|><channel|>",
         .content_contains = "running glob",
     },
+    .{
+        // Re-opened `<|channel>thought` inside an active closed thought block.
+        .family = "gemma4",
+        .name = "re-opened <|channel>thought inside reasoning never leaks",
+        .raw = "<|channel>thought\nFirst step.\n<|channel>thought\nSecond step.<channel|>The answer is 42.",
+        .thinking = true,
+        .content_exact = "The answer is 42.",
+        .reasoning_contains = "Second step.",
+    },
     // ── Gemma 3 (no native tool syntax — markdown-fenced JSON) ──────────────
     .{
         // Verbatim capture from gemma-3-12b-it-qat-4bit on the live matrix
@@ -965,6 +974,24 @@ const corpus = [_]Expect{
         .tool_name = "read_file",
         .tool_arg_key = "path",
         .tool_arg_value = "./notes.md",
+    },
+    .{
+        // Bare Hermes `<function=` with no `<tool_call>` wrapper.
+        .family = "hermes",
+        .name = "bare <function=> without <tool_call> parses and never leaks",
+        .raw = "\n\n<function=Write>\n<parameter=file_path>\n/tmp/index.html\n</parameter>\n<parameter=content>\n<h1>hi</h1>\n</parameter>\n</function>",
+        .tool_name = "Write",
+        .tool_arg_key = "file_path",
+        .tool_arg_value = "/tmp/index.html",
+    },
+    .{
+        // Bare Hermes `<function=` with a non-adjacent `<parameter=`.
+        .family = "hermes",
+        .name = "bare <function=> with non-adjacent <parameter= holds and parses",
+        .raw = "Plan.\n<function=ls>\n<path>\npresidents\n</parameter>\n<parameter=pattern>\n*.md\n</parameter>\n</function>",
+        .tool_name = "ls",
+        .tool_arg_key = "pattern",
+        .tool_arg_value = "*.md",
     },
     // ── Schema-declared argument types (value-spelling inference class) ──────
     // Class: the tag formats carry NO type information, so the parser infers it
@@ -2178,6 +2205,7 @@ const reasoning_leak_tags = [_][]const u8{
     "<tool_calls:",
     "<|content_invoke_tool_json|>",
     "<atem:",
+    "<|channel>thought",
 };
 
 fn fail(entry: Expect, comptime what: []const u8, got: []const u8) !void {
@@ -2356,20 +2384,8 @@ test "format corpus: recorded model outputs across families" {
             }
         }
 
-        // …and reasoning_content never carries TOOL-CALL markup. Reasoning is
-        // not an internal scratch field: clients render it AND round-trip it
-        // into the next request's history (assistant-history reasoning rule),
-        // so a call block the parser skipped — one the model emitted inside
-        // its think block — re-enters every later prompt and teaches the model
-        // to keep calling tools from inside thinking (live, DSV4
-        // agent session).
-        //
-        // KNOWN GAP: a re-opened `<|channel>thought` marker can still sit
-        // INSIDE reasoning (the "multiple unclosed thought openers" entry
-        // below). Removing an interior marker needs an allocation the
-        // alloc-free ThinkSplit contract doesn't have, and Gemma's template
-        // strips history reasoning, so it is a rendering wart rather than a
-        // prompt contaminant.
+        // …and reasoning_content never carries TOOL-CALL markup or raw channel
+        // openers. Reasoning is round-tripped by clients into later history.
         for (reasoning_leak_tags) |tag| {
             if (split.reasoning_content) |r| {
                 if (std.mem.indexOf(u8, r, tag) != null) {
@@ -2524,6 +2540,8 @@ test "format corpus: reasoning streamed mid-thought is a prefix of the delivered
         defer sent.deinit(allocator);
         var scan: chat.ThinkScan = .{};
         var streamed: usize = 0;
+        var final_norm: ?[]u8 = null;
+        defer if (final_norm) |n| allocator.free(n);
         var final: ?[]const u8 = null;
         var content_started = false;
         var i: usize = 0;
@@ -2534,13 +2552,13 @@ test "format corpus: reasoning streamed mid-thought is a prefix of the delivered
             switch (chat.streamThinkGateScan(buf, entry.thinking, false, entry.opened_by_template, &scan)) {
                 .hold_thinking => if (!content_started) {
                     const rc = chat.streamableReasoning(chat.splitThinkBlock(buf, true, entry.opened_by_template).reasoning_content orelse continue);
-                    if (chat.unstreamedReasoning(rc, streamed)) |fresh| {
+                    while (chat.nextUnstreamedCleanReasoning(rc, &streamed)) |fresh| {
                         try sent.appendSlice(allocator, fresh);
-                        streamed = rc.len;
                     }
                 },
                 .split_think => {
-                    final = chat.splitThinkBlock(buf, true, entry.opened_by_template).reasoning_content;
+                    final_norm = try chat.normalizeEmbeddedThinkBlocks(allocator, buf);
+                    final = chat.splitThinkBlock(final_norm orelse buf, true, entry.opened_by_template).reasoning_content;
                     break;
                 },
                 .flush_text => content_started = true,
@@ -2695,15 +2713,9 @@ test "format corpus: no flush boundary lands inside a tool-call opener, any fami
     // INDEPENDENT of the ladder it checks — a rung deleted from production
     // fails here even though nothing in this file was edited.
     //
-    // What it does NOT do, stated plainly so nobody trusts it further than it
-    // goes: `gate_split_markers` below is itself hand-authored, so a dialect
-    // added later inherits NOTHING until its marker is added here — this is a
-    // decorrelated second list, not an automatic one. And it walks only the
-    // INTERIOR bytes of each marker, so a gap in what follows a COMPLETED
-    // marker is out of its reach (the bare Hermes `<function=` split lives one
-    // byte past `<function` and is NOT covered anywhere — a documented known
-    // gap, see docs/gotchas/tool-calling.md). Adding a dialect means adding its marker here AND giving it a
-    // full-call prefix replay there.
+    // What it does NOT do: `gate_split_markers` is a hand-authored second list
+    // covering interior bytes of split openers; each dialect also needs a
+    // full-call prefix replay covering bytes past its completed opener.
     //
     // Invariant: for a marker occurrence in an entry that really does carry a
     // tool call, the gate must HOLD at every interior byte offset. Equivalently
@@ -2726,7 +2738,7 @@ test "format corpus: no flush boundary lands inside a tool-call opener, any fami
     const gate_split_markers = [_][]const u8{
         "<tool_call", "<|tool_call", "<atem:",
         "<｜DSML｜",
-        "<function",  "<invoke",
+        "<function=", "<function",   "<invoke",
     };
     var checked: usize = 0;
     for (corpus) |entry| {
@@ -2750,6 +2762,336 @@ test "format corpus: no flush boundary lands inside a tool-call opener, any fami
     }
     // The guard is worthless if it silently matched nothing.
     try std.testing.expect(checked > 0);
+}
+
+test "format corpus: bare Hermes <function=> call never flushes at any prefix past the opener" {
+    var checked: usize = 0;
+    for (corpus) |entry| {
+        if (entry.tool_name == null) continue;
+        if (std.mem.indexOf(u8, entry.raw, "<tool_call") != null) continue;
+        const at = std.mem.indexOf(u8, entry.raw, "<function=") orelse continue;
+        var scan: chat.ToolScan = .{};
+        var i: usize = 1;
+        while (i <= entry.raw.len) : (i += 1) {
+            const held = chat.streamShouldBufferForTools(entry.raw[0..i]);
+            try testing.expectEqual(held, scan.holds(entry.raw[0..i]));
+            if (i >= at + 2) {
+                checked += 1;
+                if (!held) try fail(entry, "stream gate flushed inside bare Hermes <function= call", entry.raw[0..i]);
+            }
+        }
+    }
+    try testing.expect(checked > 0);
+}
+
+test "format corpus: bare Hermes <function= prose keeps whitespace at EOS stream parity" {
+    const allocator = testing.allocator;
+    const Case = struct {
+        raw: []const u8,
+        tokens: []const []const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .raw = "x <function=search> y",
+            .tokens = &.{ "x", " <", "function", "=search", ">", " y" },
+        },
+        .{
+            .raw = "The opener <function=search> starts a call.",
+            .tokens = &.{ "The", " opener", " <function", "=search>", " starts", " a call." },
+        },
+        .{
+            .raw = "Line 1.\n<function=search> starts a call.",
+            .tokens = &.{ "Line 1.", "\n<", "function=search>", " starts a call." },
+        },
+        .{
+            .raw = "  <function=search> starts a call.",
+            .tokens = &.{ "  <", "function=search>", " starts a call." },
+        },
+    };
+    for (cases) |c| {
+        const expected = chat.splitThinkBlock(c.raw, true, false).content;
+        var slab = std.ArrayList(u8).empty;
+        defer slab.deinit(allocator);
+        var lens = std.ArrayList(usize).empty;
+        defer lens.deinit(allocator);
+        var out = std.ArrayList(u8).empty;
+        defer out.deinit(allocator);
+        var tool_scan: chat.ToolScan = .{};
+        var think_scan: chat.ThinkScan = .{};
+        var content_started = false;
+        for (c.tokens) |tt| {
+            try slab.appendSlice(allocator, tt);
+            try lens.append(allocator, tt.len);
+            if (!tool_scan.holds(slab.items)) {
+                if (chat.streamThinkGateScan(slab.items, false, false, false, &think_scan) == .flush_text) {
+                    var off: usize = 0;
+                    for (lens.items) |tlen| {
+                        const tok = slab.items[off .. off + tlen];
+                        off += tlen;
+                        const vis = chat.streamContentLead(tok, content_started);
+                        if (vis.len == 0) continue;
+                        content_started = true;
+                        try out.appendSlice(allocator, vis);
+                    }
+                    slab.clearRetainingCapacity();
+                    lens.clearRetainingCapacity();
+                    tool_scan.reset();
+                    think_scan.reset();
+                }
+            }
+        }
+        if (slab.items.len > 0) {
+            try testing.expect((try chat.parseToolCalls(allocator, c.raw)) == null);
+            const flush_norm = try chat.normalizeEmbeddedThinkBlocks(allocator, slab.items);
+            defer if (flush_norm) |n| allocator.free(n);
+            const flush_text: []const u8 = flush_norm orelse slab.items;
+            const split = chat.splitThinkBlock(flush_text, true, false);
+            const tail = chat.streamTailContent(flush_text, split, content_started);
+            try out.appendSlice(allocator, tail);
+        }
+        try testing.expectEqualStrings(expected, out.items);
+    }
+}
+
+test "format corpus: re-opened <|channel>thought preserves gate and stream parity" {
+    const allocator = testing.allocator;
+    // 1. Single closed block with interior `<|channel>thought` re-open: byte-exact stream vs non-stream.
+    {
+        const raw = "<|channel>thought\nFirst step.\n<|channel>thought\nSecond step.<channel|>The answer is 42.";
+        const norm = try chat.normalizeEmbeddedThinkBlocks(allocator, raw);
+        defer if (norm) |n| allocator.free(n);
+        const expected = chat.splitThinkBlock(norm orelse raw, true, false);
+        try testing.expect(std.mem.indexOf(u8, expected.reasoning_content.?, "<|channel>thought") == null);
+
+        var scan: chat.ThinkScan = .{};
+        var streamed_reason = std.ArrayList(u8).empty;
+        defer streamed_reason.deinit(allocator);
+        var reason_offset: usize = 0;
+        var think_closed = false;
+        for (1..raw.len + 1) |i| {
+            const slice = raw[0..i];
+            if (chat.streamShouldBufferForTools(slice)) continue;
+            switch (chat.streamThinkGateScan(slice, true, think_closed, false, &scan)) {
+                .hold_thinking => {
+                    const rc = chat.streamableReasoning(chat.splitThinkBlock(slice, true, false).reasoning_content orelse continue);
+                    while (chat.nextUnstreamedCleanReasoning(rc, &reason_offset)) |fresh| {
+                        try streamed_reason.appendSlice(allocator, fresh);
+                    }
+                },
+                .split_think => {
+                    const s_norm = try chat.normalizeEmbeddedThinkBlocks(allocator, slice);
+                    defer if (s_norm) |n| allocator.free(n);
+                    const split = chat.splitThinkBlock(s_norm orelse slice, true, false);
+                    while (chat.nextUnstreamedCleanReasoning(split.reasoning_content orelse "", &reason_offset)) |fresh| {
+                        try streamed_reason.appendSlice(allocator, fresh);
+                    }
+                    think_closed = true;
+                    break;
+                },
+                .flush_text => {},
+            }
+        }
+        try testing.expect(std.mem.indexOf(u8, streamed_reason.items, "<|channel>thought") == null);
+        try testing.expectEqualStrings(expected.reasoning_content.?, std.mem.trimEnd(u8, streamed_reason.items, " \t\r\n"));
+    }
+    // 2. Multi-block `<|channel>thought` across `<channel|>` re-latches in both gates and drops no reasoning.
+    {
+        const raw = "<|channel>thought\nPlan A.<channel|>\n<|channel>thought\nPlan B.<channel|>Done.";
+        var scan: chat.ThinkScan = .{};
+        var streamed_reason = std.ArrayList(u8).empty;
+        defer streamed_reason.deinit(allocator);
+        var reason_offset: usize = 0;
+        var start: usize = 0;
+        var think_closed = false;
+        for (1..raw.len + 1) |i| {
+            const slice = raw[start..i];
+            if (chat.streamShouldBufferForTools(slice)) continue;
+            switch (chat.streamThinkGateScan(slice, true, think_closed, false, &scan)) {
+                .hold_thinking => {
+                    const rc = chat.streamableReasoning(chat.splitThinkBlock(slice, true, false).reasoning_content orelse continue);
+                    while (chat.nextUnstreamedCleanReasoning(rc, &reason_offset)) |fresh| {
+                        try streamed_reason.appendSlice(allocator, fresh);
+                    }
+                },
+                .split_think => {
+                    const split = chat.splitThinkBlock(slice, true, false);
+                    while (chat.nextUnstreamedCleanReasoning(split.reasoning_content orelse "", &reason_offset)) |fresh| {
+                        try streamed_reason.appendSlice(allocator, fresh);
+                    }
+                    start = i;
+                    scan.reset();
+                    reason_offset = 0;
+                    think_closed = true;
+                },
+                .flush_text => {},
+            }
+        }
+        try testing.expect(std.mem.indexOf(u8, streamed_reason.items, "<|channel>thought") == null);
+        try testing.expect(std.mem.indexOf(u8, streamed_reason.items, "Plan A.") != null);
+        try testing.expect(std.mem.indexOf(u8, streamed_reason.items, "Plan B.") != null);
+    }
+    // 3. Plain-arm token stream drives shared helpers across re-opened, multi-close, and EOS tails.
+    {
+        const PlainResult = struct { reason: []u8, content: []u8 };
+        const runPlainStream = struct {
+            fn run(alloc: std.mem.Allocator, tokens: []const []const u8) !PlainResult {
+                var think_buf = std.ArrayList(u8).empty;
+                defer think_buf.deinit(alloc);
+                var reason_out = std.ArrayList(u8).empty;
+                errdefer reason_out.deinit(alloc);
+                var content_out = std.ArrayList(u8).empty;
+                errdefer content_out.deinit(alloc);
+                var in_think = false;
+                var skipped_open = false;
+                var saw_think_open = false;
+                var channel_armed = false;
+                var content_started = false;
+                var think_close_tag: []const u8 = "</think>";
+                for (tokens) |tt| {
+                    if (in_think) {
+                        try think_buf.appendSlice(alloc, tt);
+                        while (in_think) {
+                            if (!skipped_open) {
+                                if (chat.stripLeadingThinkOpenerStep(&think_buf, &think_close_tag, &saw_think_open) == .stripped) {
+                                    skipped_open = true;
+                                }
+                            }
+                            if (chat.findPlainThinkClose(think_buf.items, think_close_tag)) |m| {
+                                var cur: usize = 0;
+                                while (chat.nextCleanReasoningChunk(think_buf.items[0..m.pos], &cur)) |c| try reason_out.appendSlice(alloc, c);
+                                const trimmed = std.mem.trimStart(u8, think_buf.items[m.pos + m.len ..], "\n ");
+                                switch (chat.classifyCloseChannelAfter(trimmed)) {
+                                    .reopen_thought => |tail| {
+                                        const off = @intFromPtr(tail.ptr) - @intFromPtr(think_buf.items.ptr);
+                                        chat.consumePrefix(&think_buf, off);
+                                        skipped_open = false;
+                                        saw_think_open = true;
+                                        think_close_tag = "<channel|>";
+                                        continue;
+                                    },
+                                    .arm_channel => {
+                                        think_buf.clearRetainingCapacity();
+                                        in_think = false;
+                                        skipped_open = false;
+                                        channel_armed = true;
+                                        think_close_tag = if (m.is_channel) "<channel|>" else "</think>";
+                                        break;
+                                    },
+                                    .content => |c| {
+                                        const cleaned = std.mem.trimStart(u8, chat.stripPostCloseMarkers(c), "\n ");
+                                        const vis = chat.streamContentLead(cleaned, content_started);
+                                        if (vis.len > 0) {
+                                            content_started = true;
+                                            try content_out.appendSlice(alloc, vis);
+                                        }
+                                        think_buf.clearRetainingCapacity();
+                                        in_think = false;
+                                        skipped_open = false;
+                                        think_close_tag = if (m.is_channel) "<channel|>" else "</think>";
+                                        break;
+                                    },
+                                }
+                            } else if (skipped_open) {
+                                const safe_len = chat.thinkFlushSafeLen(think_buf.items);
+                                if (safe_len > 0) {
+                                    var cur: usize = 0;
+                                    while (chat.nextCleanReasoningChunk(think_buf.items[0..safe_len], &cur)) |c| try reason_out.appendSlice(alloc, c);
+                                    chat.consumePrefix(&think_buf, safe_len);
+                                }
+                                break;
+                            } else break;
+                        }
+                    } else {
+                        if (chat.modelThinkOpener(channel_armed, tt)) |opener| {
+                            channel_armed = false;
+                            in_think = true;
+                            skipped_open = false;
+                            saw_think_open = true;
+                            try think_buf.appendSlice(alloc, opener);
+                            continue;
+                        }
+                        if (chat.isChannelMarkerToken(tt)) {
+                            channel_armed = std.mem.eql(u8, tt, "<|channel>");
+                            continue;
+                        }
+                        channel_armed = false;
+                        const vis = chat.streamContentLead(tt, content_started);
+                        if (vis.len > 0) {
+                            content_started = true;
+                            try content_out.appendSlice(alloc, vis);
+                        }
+                    }
+                }
+                if (chat.streamTailIsReasoning(in_think, false, saw_think_open) and think_buf.items.len > 0) {
+                    const tail_rc = if (!skipped_open) chat.stripLeadingThinkOpenerForEos(think_buf.items) else think_buf.items;
+                    var cur: usize = 0;
+                    while (chat.nextCleanReasoningChunk(tail_rc, &cur)) |c| try reason_out.appendSlice(alloc, c);
+                }
+                return .{ .reason = try reason_out.toOwnedSlice(alloc), .content = try content_out.toOwnedSlice(alloc) };
+            }
+        }.run;
+
+        const r1 = try runPlainStream(allocator, &.{
+            "<|channel>", "thought", "\n", "R1.\n", "<|channel>", "thought", "\n", "R2.",
+            "<channel|>", "\n", "<|channel>", "\n", "C1.", "<|channel>", "thought", "\n", "R3.", "<channel|>", "C2.",
+        });
+        defer {
+            allocator.free(r1.reason);
+            allocator.free(r1.content);
+        }
+        try testing.expectEqualStrings("R1.\nR2.R3.", r1.reason);
+        try testing.expectEqualStrings("C1.C2.", r1.content);
+
+        // Close + re-opened thought + second close + answer in a single chunk.
+        const r_multi = try runPlainStream(allocator, &.{
+            "<|channel>", "thought", "\n", "R1.", "<channel|>\n<|channel>thought\nR2.<channel|>Ans",
+        });
+        defer {
+            allocator.free(r_multi.reason);
+            allocator.free(r_multi.content);
+        }
+        try testing.expectEqualStrings("R1.R2.", r_multi.reason);
+        try testing.expectEqualStrings("Ans", r_multi.content);
+
+        // Literal openers right before EOS never leak.
+        for ([_][]const []const u8{
+            &.{"<think>"},
+            &.{chat.CTRL_THINK_OPEN},
+            &.{ "<|channel>", "thought", "\n" },
+        }) |eos_tokens| {
+            const reos = try runPlainStream(allocator, eos_tokens);
+            defer {
+                allocator.free(reos.reason);
+                allocator.free(reos.content);
+            }
+            try testing.expectEqualStrings("", reos.reason);
+            try testing.expectEqualStrings("", reos.content);
+        }
+
+        // Re-opened thought before EOS with trailing text flushes cleanly as reasoning.
+        const r_tail = try runPlainStream(allocator, &.{
+            "<|channel>", "thought", "\n", "R1.", "<channel|>\n<|channel>thought\nSecond.",
+        });
+        defer {
+            allocator.free(r_tail.reason);
+            allocator.free(r_tail.content);
+        }
+        try testing.expectEqualStrings("R1.Second.", r_tail.reason);
+        try testing.expectEqualStrings("", r_tail.content);
+    }
+    // 4. Post-content `<|channel>thought` normalizes cleanly for split + tool parse + gated scan.
+    {
+        const raw = "Answer 1.<|channel>thought\nPlan 2.<channel|>Answer 2.";
+        const norm = (try chat.normalizeEmbeddedThinkBlocks(allocator, raw)) orelse return error.ExpectedNormalization;
+        defer allocator.free(norm);
+        const split = chat.splitThinkBlock(norm, true, false);
+        try testing.expectEqualStrings("Plan 2.", split.reasoning_content.?);
+        try testing.expectEqualStrings("Answer 1.\nAnswer 2.", split.content);
+        try testing.expect((try chat.parseToolCalls(allocator, norm)) == null);
+        for (leak_tags) |tag| try testing.expect(std.mem.indexOf(u8, split.content, tag) == null);
+        var scan: chat.ThinkScan = .{};
+        try testing.expectEqual(chat.StreamThinkGate.split_think, chat.streamThinkGateScan(norm, true, false, false, &scan));
+    }
 }
 
 test "format corpus: history round-trip serialization survives any byte content" {

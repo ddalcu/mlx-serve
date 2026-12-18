@@ -36,6 +36,9 @@ pub fn predict(io: std.Io, a: std.mem.Allocator, path: []const u8, gguf: bool, o
         const t: *const abi.Engine = @ptrCast(@alignCast(p.manifest.table));
         in.runtime = .outside;
         in.runtime_limit = engineAnswer(t, path, asked);
+    } else if (@import("../engines/sushi.zig").serves(path)) {
+        in.runtime = .outside;
+        in.runtime_limit = null;
     } else if (gguf) {
         const file = gguf_files.resolveGgufFile(io, a, path) catch return null;
         defer a.free(file);

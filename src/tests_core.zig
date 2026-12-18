@@ -26,6 +26,7 @@ test {
     _ = @import("sdk/vision/splice_test.zig");
     _ = @import("engines/mlx/kv/cache_ops.zig");
     _ = @import("host/plugins/loader.zig");
+    _ = @import("host/registry/glp_settings.zig");
     _ = @import("host/plugins/kit_test.zig");
     _ = @import("sdk/util/log.zig");
     _ = @import("host/plugin_host_impl.zig");
@@ -45,6 +46,7 @@ test {
     _ = @import("host/chat/chat.zig");
     _ = @import("engines/llama/engine.zig");
     _ = @import("host/engines/served.zig");
+    _ = @import("host/engines/sushi.zig");
     _ = @import("engines/mlx/runtime/offload.zig");
     _ = @import("host/engines/stream.zig");
     _ = @import("host/engines/refusal.zig");
@@ -94,6 +96,7 @@ test {
     _ = @import("engines/mlx/plugin/fit_key.zig");
     _ = @import("engines/mlx/load/glm_adapt.zig");
     _ = @import("engines/mlx/sampling/keyed_sample.zig");
+    _ = @import("engines/mlx/sampling/gumbel_reject.zig");
     _ = @import("sdk/tokenizer/regex.zig");
     _ = @import("sdk/grammar/json_schema.zig");
     _ = @import("sdk/grammar/json_grammar.zig");

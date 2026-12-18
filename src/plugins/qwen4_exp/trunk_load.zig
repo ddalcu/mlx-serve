@@ -1,6 +1,6 @@
 //! Builds the trunk from a pack's loaded map: the embedding and head, the layers (the engine's MoE layer binder),
-//! the final mixer, the n-gram state and table, the MTP head, the YaRN tables, then an eval of every weight, a
-//! layer at a time. The map stays the caller's (the trunk borrows its arrays).
+//! the YaRN tables, the final mixer, an eval of every trunk weight, a layer at a time, then the n-gram state and
+//! table and the MTP head. The map stays the caller's (the trunk borrows its arrays).
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
@@ -69,7 +69,18 @@ pub const Options = struct {
     trunk_quant: bool = false,
     /// The pack names `expert_quant` (`Config.expert_quant`): only the outside plugin claiming it reads its experts.
     expert_quant: bool = false,
+    /// Active KV bit width (`16` = dense bf16, `8`/`4` = affine quantized KV) for `ple_gpu.autoCtxRoom`.
+    kv_bits: u64 = 16,
+    /// Resident bytes reserved for opt-in W8A8 prefill copies built immediately after trunk load.
+    w8a8_extra_bytes: u64 = 0,
 };
+
+/// Resident weight bytes billed to `ple_gpu.load`: include the opt-in W8A8 prefill bank on a
+/// single Mac (`w8a8.Bank.init` refuses distributed ranks).
+fn pleGpuModelBytes(config: *const model.ModelConfig, weights_bytes: usize, w8a8_extra_bytes: u64) u64 {
+    const w8a8_extra = if (config.dist_span != null or config.dist_shard != null) 0 else w8a8_extra_bytes;
+    return @as(u64, weights_bytes) +| w8a8_extra;
+}
 
 /// `config` is borrowed for the trunk's life; `weights` must outlive it.
 pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, weights: *model.Weights, opts: Options) !Trunk {
@@ -219,8 +230,14 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         log.info("[rope] YaRN: factor {d:.4} (window {d} -> {d}), rotary {d} dims, ramp [{d:.0}, {d:.0}], mscale {d:.6}\n", .{ config.yarn_factor, config.yarn_orig_max_pos, config.contextCap(), rotary_dim, cr.low, cr.high, config.yarn_attention_factor });
     }
 
+    // The final hyper-connection read.
+    var mb: [160]u8 = undefined;
+    const mixer = try loadHcWeights(weights, std.fmt.bufPrint(&mb, "{s}.hyper_connection_mixer", .{prefix}) catch unreachable, false, config.hc_count, config.hidden_size, &owned, a, s);
+
     // Every weight the trunk reads, evaluated a layer at a time: one eval of all ~70 GB can outlast Metal's
-    // GPU watchdog while macOS makes room for it.
+    // GPU watchdog while macOS makes room for it. None may stay a lazy load: a load runs on the CPU stream, and
+    // after a tensor split's in-graph sums MLX waits on that stream before committing the GPU work they wait
+    // on, so the first step would hang.
     {
         const eval_start = std.Io.Timestamp.now(io, .awake);
         const head_vec = mlx.mlx_vector_array_new();
@@ -228,6 +245,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         inline for (.{ emb_w, emb_s, emb_b, lm_head_w, lm_head_s, lm_head_b }) |arr| {
             if (arr.ctx != null) _ = mlx.mlx_vector_array_append_value(head_vec, arr);
         }
+        weights_util.appendStructArrays(head_vec, &mixer);
         try mlx.check(mlx.mlx_eval(head_vec));
         for (ml.moe_layers) |lw| {
             const layer_vec = mlx.mlx_vector_array_new();
@@ -246,9 +264,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         log.info("Eval all weights, a layer at a time: {d}ms\n", .{eval_ms});
     }
 
-    // The final hyper-connection read and the module-owned n-gram hash + mmapped table.
-    var mb: [160]u8 = undefined;
-    const mixer = try loadHcWeights(weights, std.fmt.bufPrint(&mb, "{s}.hyper_connection_mixer", .{prefix}) catch unreachable, false, config.hc_count, config.hidden_size, &owned, a, s);
+    // The module-owned n-gram hash + mmapped table.
     // The `0` is the PLE's ordinal among the config's injection points, not `ple_layer_idx`.
     try checkQsaCompressRatio(config.indexer_compress_ratio);
     const st = try a.create(qwen4_mod.Qwen4State);
@@ -272,16 +288,17 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         if (table.fmt == .trellis) try trellisHeadBias(table, weights, st.hash.n_heads);
         var weights_bytes: usize = 0;
         _ = mlx.mlx_get_active_memory(&weights_bytes);
-        // A pipeline rank without the PLE layer, or a tensor worker, never reads the table.
-        if (config.pleLocalLayer() != null and !(if (config.dist_shard) |sh| sh.rank != 0 else false)) {
-            st.gpu = ple_gpu.load(table, ple_gpu.pleGpu().mode, weights_bytes, ple_gpu.autoCtxRoom(config));
+        // A pipeline rank without the PLE layer never reads the table; every tensor rank runs the whole trunk.
+        if (config.pleLocalLayer() != null) {
+            st.gpu = ple_gpu.load(table, ple_gpu.pleGpu().mode, pleGpuModelBytes(config, weights_bytes, opts.w8a8_extra_bytes), ple_gpu.autoCtxRoom(config, opts.kv_bits));
             if (st.gpu == null) table.calibrateArm();
             // The weights load just evicted the table from page cache; an embedded pack's GPU arm holds its own copy.
             if (st.gpu == null or table.embedded == null) table.startWarm();
         }
     }
-    // A pipeline split's head would read the last layer's stream, which lives on the worker.
-    var head = if (config.dist_span != null) null else try loadQwen4Mtp(a, config.*, weights, &name_buf, s);
+    // A pipeline split's head would read the last layer's stream, which lives on the worker; a tensor worker's
+    // recurrent state follows rank 0 only forward, so a rejected draft would leave it past rank 0's.
+    var head = if (config.dist_span != null or config.dist_shard != null) null else try loadQwen4Mtp(a, config.*, weights, &name_buf, s);
     errdefer if (head) |*h| h.deinit(a);
     if (ext) |o| {
         if (head) |*h| if (h.layer.mlp == .moe) {
@@ -337,7 +354,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         .yarn_mscale = yarn_mscale,
         .yarn_inv_freq = yarn_inv_freq,
         .dist_peer = if (config.dist_span) |sp| if (sp.first()) distributed_mod.peer() else null else null,
-        .dist_tp = if (config.dist_shard) |sh| if (sh.rank == 0) distributed_mod.peer() else null else null,
+        .tp = if (opts.ctx) |c| if (c.distOps()) |o| o.* else null else null,
         .mtp_uniform_affine_trunk = calibrated and uniform_bits and mtp_nax_profile.mtpNaxUniformAffineTrunkFrom(config, ml.moe_layers),
         .mtp_oqe_affine_trunk = calibrated and config.quant_bits == 4 and mtp_nax_profile.mtpNaxOqeAffineTrunkFrom(config, ml.moe_layers),
         .outside = ext,
@@ -511,4 +528,35 @@ test "qwen4_exp trunk: an expert_quant pack binds its experts' trellis leaves, w
         bound += 1;
     };
     try testing.expect(bound > 0);
+}
+
+test "qwen4_exp trunk: pleGpuModelBytes bills w8a8 bank on single Mac and zeroes it on distributed ranks" {
+    const testing = std.testing;
+    const w8 = @import("w8a8.zig");
+    const gib: u64 = 1 << 30;
+    const base_weights: usize = 20 * gib;
+    const table_len: usize = 21 * gib;
+    const base_cfg: model.ModelConfig = .{};
+
+    const budget_linears: ple_gpu.Budget = .{
+        .page = 16384,
+        .max_buffer = 64 * gib,
+        .working_set = 86 * gib,
+        .model_bytes = pleGpuModelBytes(&base_cfg, base_weights, w8.resident(.linears)),
+        .ram_total = 128 * gib,
+        .ctx_room = 3 * gib,
+    };
+    try testing.expectEqual(ple_gpu.Arm.gpu, ple_gpu.chooseArm(.auto, 8, 16384, table_len, budget_linears));
+
+    var budget_experts = budget_linears;
+    budget_experts.model_bytes = pleGpuModelBytes(&base_cfg, base_weights, w8.resident(.experts));
+    try testing.expectEqual(ple_gpu.Arm.low_memory, ple_gpu.chooseArm(.auto, 8, 16384, table_len, budget_experts));
+
+    var span_cfg = base_cfg;
+    span_cfg.dist_span = .{ .start = 0, .end = 20, .total = 40 };
+    try testing.expectEqual(@as(u64, base_weights), pleGpuModelBytes(&span_cfg, base_weights, w8.resident(.experts)));
+
+    var shard_cfg = base_cfg;
+    shard_cfg.dist_shard = .{ .rank = 0, .size = 2 };
+    try testing.expectEqual(@as(u64, base_weights), pleGpuModelBytes(&shard_cfg, base_weights, w8.resident(.experts)));
 }

@@ -1,5 +1,6 @@
 //! k2 `wq_b` (`~/plans/dsv41-decode-kernels-spec.md`): q_norm, then wq_b (and the indexer's) with the rope tails, the window row and the attention split.
 
+const device = @import("../../../mlx/device.zig");
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
@@ -10,11 +11,12 @@ const decode = @import("decode.zig");
 const fixture = @import("fixture.zig");
 
 const A = mlx.mlx_array;
+const Trunk = decode.in_proj.Trunk;
 const none: A = .{ .ctx = null };
 
 pub const SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_wq_b.metal");
-pub const HEADER = dsv41.FP8_HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_wq_b_header.metal");
-pub const INS = [_][*:0]const u8{ "qa", "qn", "w_q", "s_q", "w_i", "s_i", "kv", "kvn", "periods", "periods_i", "pos", "z", "eps" };
+pub const HEADER = dsv41.FP8_HEADER ++ "\n" ++ kernelSource("plugins/deepseek_v41/kernels/dec_nax_header.metal") ++ "\n" ++ kernelSource("plugins/deepseek_v41/kernels/dec_wq_b_header.metal");
+pub const INS = [_][*:0]const u8{ "qa", "qn", "w_q", "s_q", "w_i", "s_i", "kv", "kvn", "periods", "periods_i", "pos", "z", "eps", "prev_kv", "b_q", "b_i" };
 pub const OUTS = [_][*:0]const u8{ "q", "q_idx", "kv_row", "pre", "post", "comb" };
 
 /// The query latent's width and the kv row's.
@@ -31,6 +33,10 @@ pub const Out = struct { q: A, q_idx: ?A, kv_row: A, sa: dsv41.Split };
 /// cores are unknown).
 const SGS = 8;
 
+fn useNax(rows: usize, idx_n: usize) bool {
+    return (if (idx_n == 0) rows >= 4 else rows >= 3) and idx_n % 128 == 0 and device.naxAvailable();
+}
+
 pub fn groups() usize {
     const cores = system.gpuCoreCount();
     return if (cores > 0) 2 * cores else 160;
@@ -44,19 +50,11 @@ fn dim(x: A, axis: usize) usize {
     return @intCast(mlx.getShape(x)[axis]);
 }
 
-fn mxfp8Rows(l: dsv41.Lin, n: usize) bool {
-    if (l.qp.mode != .mxfp8 or l.qp.bits != 8 or l.qp.group_size != 32) return false;
-    if (mlx.mlx_array_dtype(l.w) != .uint32 or mlx.mlx_array_dtype(l.s) != .uint8) return false;
-    const ws = mlx.getShape(l.w);
-    const ss = mlx.getShape(l.s);
-    return ws.len == 2 and ss.len == 2 and ws[0] == n and ss[0] == n and ws[1] * 4 == K and ss[1] * 32 == K;
-}
-
 /// Rows at positions `pos` (int32 `[rows]`, `rowsAt` for one state's run; a batch's states each at their own): `qa`
 /// and `kv` `[rows, K]`, `[rows, 512]` bf16 (the `q_kv` GEMV's), `z` `[rows, 24]` f32 (this stage's hc mixes). Null where the shape or the
 /// weights' format is not served.
 pub fn run(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: mlx.mlx_fast_metal_kernel, ly: *const dsv41.Layer, li: usize, qa: A, kv: A, z: A, pos: A) !?Out {
-    return launch(sc, m, kern, ly, li, qa, kv, z, pos, groups());
+    return launch(sc, m, kern, ly, li, qa, kv, z, pos, groups(), null);
 }
 
 /// Whether `launch` serves layer `ly` at all: its formats and the config, before any rows (`Dsv41Model.exact`'s check).
@@ -65,10 +63,10 @@ pub fn servesLayer(m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer) bool {
     if (m.qat_off or m.act != .bfloat16) return false;
     const heads = c.num_attention_heads;
     if (c.head_dim != KV or c.dsv4_rope_head_dim != 64 or c.dsv4_hc_mult != 4) return false;
-    if (c.dsv4_q_lora_rank != K or !mxfp8Rows(ly.wq_b, heads * c.head_dim)) return false;
+    if (c.dsv4_q_lora_rank != K or Trunk.of(&ly.wq_b, heads * c.head_dim, K) == null) return false;
     if (ly.idx) |iw| {
         const idx_n = c.dsv4_index_n_heads * c.dsv4_index_head_dim;
-        if (c.dsv4_index_head_dim != 128 or idx_n % 32 != 0 or !mxfp8Rows(iw.wq_b, idx_n)) return false;
+        if (c.dsv4_index_head_dim != 128 or idx_n % 32 != 0 or Trunk.of(&iw.wq_b, idx_n, K) == null) return false;
     }
     return heads * c.head_dim % (SGS * 2) == 0;
 }
@@ -80,19 +78,24 @@ pub fn rowsAt(sc: *dsv41.Scope, p0: usize, rows: usize) !A {
     return sc.ints(v[0..rows], &.{ci(rows)});
 }
 
-/// `run` with `g` threadgroups walking the units.
-pub fn launch(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: mlx.mlx_fast_metal_kernel, ly: *const dsv41.Layer, li: usize, qa: A, kv: A, z: A, pos: A, g: usize) !?Out {
+/// With a previous single-state window, return the entire updated window in
+/// kv_row. Batches and draft layers consume the individual rows instead.
+pub fn launch(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: mlx.mlx_fast_metal_kernel, ly: *const dsv41.Layer, li: usize, qa: A, kv: A, z: A, pos: A, g: usize, prior: ?A) !?Out {
     const c = &m.cfg;
     if (m.qat_off or m.act != .bfloat16 or !mlx.streamIsGpu(sc.s)) return null;
     const rows = dim(qa, 0);
+    const cap = if (prior) |w| dim(w, 0) else 0;
+    if (prior) |w| if (cap < rows or dim(w, 1) != KV or mlx.mlx_array_dtype(w) != .bfloat16) return null;
     const heads = c.num_attention_heads;
     const hd = c.head_dim;
     const hc = c.dsv4_hc_mult;
     if (rows < 1 or rows > decode.max_rows or dim(qa, 1) != K or hd != KV or c.dsv4_rope_head_dim != 64 or hc != 4) return null;
     if (mlx.getShape(pos).len != 1 or dim(pos, 0) != rows or mlx.mlx_array_dtype(pos) != .int32) return null;
-    if (c.dsv4_q_lora_rank != K or !mxfp8Rows(ly.wq_b, heads * hd)) return null;
+    if (c.dsv4_q_lora_rank != K) return null;
+    const qfmt = Trunk.of(&ly.wq_b, heads * hd, K) orelse return null;
     const idx_n = if (ly.idx != null) c.dsv4_index_n_heads * c.dsv4_index_head_dim else 0;
-    if (ly.idx) |iw| if (c.dsv4_index_head_dim != 128 or idx_n % 32 != 0 or !mxfp8Rows(iw.wq_b, idx_n)) return null;
+    if (ly.idx != null and (c.dsv4_index_head_dim != 128 or idx_n % 32 != 0)) return null;
+    const ifmt = if (ly.idx) |*iw| Trunk.of(&iw.wq_b, idx_n, K) orelse return null else qfmt;
     if (heads * hd % (SGS * 2) != 0 or g < rows + 1) return null;
     const iw_q = if (ly.idx) |iw| iw.wq_b else ly.wq_b;
 
@@ -104,7 +107,7 @@ pub fn launch(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: mlx.mlx_fast_m
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(rows), ci(c.dsv4_index_n_heads), ci(c.dsv4_index_head_dim) }, 3, .float32))
     else
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{1}, 1, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(rows), KV }, 2, act));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(@max(rows, cap)), KV }, 2, act));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(rows), ci(hc) }, 2, .float32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(rows), ci(hc) }, 2, .float32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(rows), ci(hc), ci(hc) }, 3, .float32));
@@ -112,6 +115,12 @@ pub fn launch(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: mlx.mlx_fast_m
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(SGS * 32), 1, 1));
     inline for (.{
         .{ "R", rows },
+        .{ "CAP", cap },
+        .{ "BITS", qfmt.bits },
+        .{ "GS", qfmt.gs },
+        .{ "IBITS", ifmt.bits },
+        .{ "IGS", ifmt.gs },
+        .{ "NAX", @intFromBool(useNax(rows, idx_n)) },
         .{ "SGS", SGS },
         .{ "G", g },
         .{ "NQ", heads * hd },
@@ -122,7 +131,7 @@ pub fn launch(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: mlx.mlx_fast_m
     }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", act));
     const eps = try dsv41.hcEps(sc, m);
-    const iv = mlx.mlx_vector_array_new_data(&[_]A{ qa, ly.q_norm, ly.wq_b.w, ly.wq_b.s, iw_q.w, iw_q.s, kv, ly.kv_norm, dsv41.ropeFor(m, li).fwd, m.rope_yarn.fwd, pos, z, eps }, INS.len);
+    const iv = mlx.mlx_vector_array_new_data(&[_]A{ qa, ly.q_norm, ly.wq_b.w, ly.wq_b.s, iw_q.w, iw_q.s, kv, ly.kv_norm, dsv41.ropeFor(m, li).fwd, m.rope_yarn.fwd, pos, z, eps, prior orelse kv, if (qfmt.bits != 0) ly.wq_b.b else qa, if (ifmt.bits != 0) iw_q.b else qa }, INS.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
@@ -182,8 +191,10 @@ fn e4m3(b: u8) f64 {
     return if (b & 0x80 != 0) -v else v;
 }
 
-/// Row `c` of the mxfp8 linear at inputs `at` (words) and `at + 1` (exponents), dequantized in float64.
+/// Row `c` of either projection, dequantized in float64.
 fn weightRow(k: anytype, at: usize, c: usize, out: []f64) void {
+    const fmt = if (at == I.wq) k.p.q else k.p.idx;
+    if (fmt.bits != 0) return fixture.affineRow(k, fmt, k.in(at), k.in(at + 1), k.in(if (at == I.wq) 14 else 15), c, out);
     const words = k.in(at)[c * (K / 4) ..][0 .. K / 4];
     const exps = k.in(at + 1)[c * (K / 32) ..][0 .. K / 32];
     for (out, 0..) |*o, j| {
@@ -323,7 +334,7 @@ fn combN(s: Shape) usize {
 /// Contract shapes: `rows` the step's rows, `n` the q rows (heads x 512), `k` the indexer's rows (0: none); the
 /// latent is always K = 1280 wide. `g`: threadgroups that walk the units.
 const Wqb = struct {
-    pub const Params = struct { g: usize };
+    pub const Params = struct { g: usize, nax: bool, q: Trunk = .{}, idx: Trunk = .{} };
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows < 1 or s.rows > decode.max_rows or s.n == 0 or s.n % KV != 0 or s.k % cx.IHD != 0 or p.g < s.rows + 1) return null;
@@ -339,7 +350,12 @@ const Wqb = struct {
         g.out(&.{ ci(s.rows), cx.HC }, .float32);
         g.out(&.{ ci(s.rows), cx.HC }, .float32);
         g.out(&.{ ci(s.rows), cx.HC, cx.HC }, .float32);
-        inline for (.{ .{ "R", s.rows }, .{ "SGS", SGS }, .{ "G", p.g }, .{ "NQ", s.n }, .{ "NI", s.k }, .{ "HC", cx.HC }, .{ "ITERS", cx.ITERS }, .{ "RD", cx.RD } }) |t| g.int(t[0], t[1]);
+        inline for (.{ .{ "R", s.rows }, .{ "NAX", @intFromBool(p.nax) }, .{ "SGS", SGS }, .{ "G", p.g }, .{ "NQ", s.n }, .{ "NI", s.k }, .{ "HC", cx.HC }, .{ "ITERS", cx.ITERS }, .{ "RD", cx.RD } }) |t| g.int(t[0], t[1]);
+        g.int("CAP", 0);
+        g.int("BITS", p.q.bits);
+        g.int("GS", p.q.gs);
+        g.int("IBITS", p.idx.bits);
+        g.int("IGS", p.idx.gs);
         g.dtype("T", cx.act);
         return g;
     }
@@ -350,11 +366,12 @@ const Wqb = struct {
         const ni = k.shape.k;
         const qa = try k.add(cx.act, &.{ R, K });
         const qn = try k.add(cx.act, &.{K});
-        const wq = try k.add(.uint32, &.{ nq, K / 4 });
-        const sq = try k.add(.uint8, &.{ nq, K / 32 });
-        // Without the indexer the kernel is still bound a (never read) pair.
-        const wi = try k.add(.uint32, &.{ @max(ni, 1), K / 4 });
-        const si = try k.add(.uint8, &.{ @max(ni, 1), K / 32 });
+        const q = k.p.q;
+        const idx = k.p.idx;
+        const wq = try k.add(.uint32, &.{ nq, q.words(K) });
+        const sq = try k.add(q.scaleType(), &.{ nq, K / q.gs });
+        const wi = try k.add(.uint32, &.{ @max(ni, 1), idx.words(K) });
+        const si = try k.add(idx.scaleType(), &.{ @max(ni, 1), K / idx.gs });
         const kv = try k.add(cx.act, &.{ R, KV });
         const kvn = try k.add(cx.act, &.{KV});
         const periods = try k.add(.float32, &.{cx.RD / 2});
@@ -362,6 +379,11 @@ const Wqb = struct {
         const pos = try k.add(.int32, &.{R});
         const z = try k.add(.float32, &.{ R, cx.MIX });
         const eps = try k.add(.float32, &.{2});
+        // Match the unused window binding in a row-only launch. MLX binds
+        // one-element inputs in the constant address space.
+        @memset(try k.add(cx.act, &.{ R, KV }), 0);
+        const bq = try k.add(cx.act, &.{ nq, K / q.gs });
+        const bi = try k.add(cx.act, &.{ @max(ni, 1), K / idx.gs });
         kit.uniform(rng, qa, -3, 3);
         kit.uniform(rng, qn, 0.5, 1.5);
         kit.uniform(rng, kv, -3, 3);
@@ -374,8 +396,8 @@ const Wqb = struct {
         for (pos, 0..) |*v, r| v.* = @floatFromInt(3001 + 37 * r);
         eps[0] = cx.EPS_RMS;
         eps[1] = cx.EPS_HC;
-        randomWeights(rng, wq, sq);
-        randomWeights(rng, wi, si);
+        if (q.bits != 0) fixture.affineWeights(rng, q, wq, sq, bq, null) else randomWeights(rng, wq, sq);
+        if (idx.bits != 0) fixture.affineWeights(rng, idx, wi, si, bi, null) else randomWeights(rng, wi, si);
         switch (f) {
             .random => {},
             .nonfinite => {
@@ -392,11 +414,19 @@ const Wqb = struct {
                 const a = k.scratch();
                 const w = try a.alloc(f64, (nq + ni) * K);
                 defer a.free(w);
-                try cx.stressDot(rng, qn, w, nq + ni, K, 255, 15, a);
-                packCodes(w[0 .. nq * K], wq);
-                packCodes(w[nq * K ..], wi[0 .. ni * K / 4]);
-                @memset(sq, 127);
-                @memset(si, 127);
+                try cx.stressDot(rng, qn, w, nq + ni, K, 255, if (q.bits != 0 or idx.bits != 0) 7 else 15, a);
+                if (q.bits != 0) {
+                    fixture.affineWeights(rng, q, wq, sq, bq, w[0 .. nq * K]);
+                } else {
+                    packCodes(w[0 .. nq * K], wq);
+                    @memset(sq, 127);
+                }
+                if (idx.bits != 0) {
+                    fixture.affineWeights(rng, idx, wi, si, bi, w[nq * K ..]);
+                } else {
+                    packCodes(w[nq * K ..], wi[0 .. ni * K / 4]);
+                    @memset(si, 127);
+                }
                 @memset(periods, kit.inf);
                 @memset(periods_i, kit.inf);
                 for (kv) |*v| v.* = if (rng.boolean()) 32 else -32;
@@ -527,9 +557,18 @@ const Wqb = struct {
     }
 };
 
-pub fn register(set: *kc.Set) !void {
-    try kit.add(set, Wqb, &wq_b_l, .{ .g = 9 }, .{
-        .name = "dsv41 dec wq_b (rms, wq_b + rope, indexer q fp4, window row fp8, attention split)",
+const wq_b_nax = blk: {
+    var l = wq_b_l;
+    l.tg_bytes += 4 * (SGS / 2) * decode.max_rows * 32;
+    l.offline = false;
+    l.min_gen = 17;
+    break :blk l;
+};
+
+fn addWqb(set: *kc.Set, comptime q: Trunk, comptime idx: Trunk, comptime name: []const u8) !void {
+    inline for (.{ false, true }) |nax| try kit.add(set, Wqb, if (nax) &wq_b_nax else &wq_b_l, .{ .g = 9, .nax = nax, .q = q, .idx = idx }, .{
+        .nax = nax,
+        .name = name ++ (if (nax) " (matrix units)" else " (rms, wq_b + rope, indexer q fp4, window row fp8, attention split)"),
         .accum = .f32,
         .depth = depthWqb,
         .ops = cx.sinkhorn_ops,
@@ -538,8 +577,18 @@ pub fn register(set: *kc.Set) !void {
         .nan = cx.quant_nan,
         .known = cx.nan_code,
         .tiles = .{ .{ .size = 4 }, .{}, .{ .size = cx.IHD, .step = cx.IHD, .min = cx.IHD } },
-        .served = &.{ .{ .rows = 1, .n = 2 * KV, .k = 2 * cx.IHD }, .{ .rows = 6, .n = KV, .k = cx.IHD }, .{ .rows = 1, .n = KV, .k = 0 }, .{ .rows = 6, .n = 2 * KV, .k = 0 } },
+        .served = if (q.bits != 0) fixture.affineShapes(nax, 1, KV, cx.IHD) else &.{ .{ .rows = 1, .n = 2 * KV, .k = 2 * cx.IHD }, .{ .rows = 6, .n = KV, .k = cx.IHD }, .{ .rows = 1, .n = KV, .k = 0 }, .{ .rows = 6, .n = 2 * KV, .k = 0 } },
     });
+}
+
+pub fn register(set: *kc.Set) !void {
+    try addWqb(set, .{}, .{}, "dsv41 dec wq_b");
+    inline for (fixture.widths) |bits| inline for (fixture.groups) |gs| {
+        const q = Trunk{ .bits = bits, .gs = gs };
+        const name = std.fmt.comptimePrint("dsv41 dec wq_b affine {d}b g{d}", .{ bits, gs });
+        try addWqb(set, q, .{}, name ++ " MXFP8 indexer");
+        try addWqb(set, q, q, name ++ " affine indexer");
+    };
 }
 
 // ── tests ──
@@ -698,7 +747,7 @@ const Steps = struct {
         var ly = s.b.layers[i % s.b.layers.len];
         if (!s.with_idx) ly.idx = null;
         if (i == 0) s.kv = s.kv0;
-        const out: Out = if (s.replaced) try chain(&s.sc, s.b.fx.m, &ly, s.b.li, s.qa, s.kv, s.z, s.pos) else (try launch(&s.sc, s.b.fx.m, s.kern, &ly, s.b.li, s.qa, s.kv, s.z, s.rows_pos, s.g)).?;
+        const out: Out = if (s.replaced) try chain(&s.sc, s.b.fx.m, &ly, s.b.li, s.qa, s.kv, s.z, s.pos) else (try launch(&s.sc, s.b.fx.m, s.kern, &ly, s.b.li, s.qa, s.kv, s.z, s.rows_pos, s.g, null)).?;
         var deps: [5]A = .{ out.q, out.sa.pre, out.sa.post, out.sa.comb, none };
         const n: usize = if (out.q_idx) |qi| blk: {
             deps[4] = qi;
@@ -784,7 +833,7 @@ test "dsv41 dec wq_b: bit-equal to the chain where every sum is exact (small int
             const pos = try scalar(&sc, @intCast(3001 + 17 * rows));
             const want = try chain(&sc, fx.m, &l, 20, qa, kv, z, pos);
             for (test_groups) |g| {
-                const got = (try launch(&sc, fx.m, kern, &l, 20, qa, kv, z, try rowsAt(&sc, 3001 + 17 * rows, rows), if (g == 0) groups() else g)) orelse return error.Declined;
+                const got = (try launch(&sc, fx.m, kern, &l, 20, qa, kv, z, try rowsAt(&sc, 3001 + 17 * rows, rows), if (g == 0) groups() else g, null)) orelse return error.Declined;
                 try testing.expectEqual(@as(usize, 0), try differing(got.q, want.q));
                 if (with_idx) try testing.expectEqual(@as(usize, 0), try differing(got.q_idx.?, want.q_idx.?));
                 try testing.expectEqual(@as(usize, 0), try differing(got.kv_row, want.kv_row));
@@ -803,8 +852,7 @@ fn f32Of(sc: *dsv41.Scope, a: A) !A {
 
 /// `x [rows, K]` against the dequantized rows of `l`, in f32.
 fn denseDot(sc: *dsv41.Scope, x: A, l: dsv41.Lin) !A {
-    var w = mlx.mlx_array_new();
-    const wd = try sc.res(mlx.mlx_dequantize(&w, l.w, l.s, none, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", none, .{ .value = .float32, .has_value = true }, sc.s), &w);
+    const wd = try l.dense(sc, .float32);
     var t = mlx.mlx_array_new();
     const wt = try sc.res(mlx.mlx_transpose(&t, wd, sc.s), &t);
     var o = mlx.mlx_array_new();
@@ -835,6 +883,53 @@ fn noWorse(label: []const u8, got: A, ch: A, tr: A) !void {
     try decode.expectNoWorse(label, g, w, t);
 }
 
+fn expectProjection(fx: *fixture.Fixture, kern: mlx.mlx_fast_metal_kernel, ly: *const dsv41.Layer, li: usize, rows: usize) !void {
+    var sc = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    const qa = try randn(&sc, 41 + rows, &.{ ci(rows), K }, .bfloat16, 2);
+    const kv = try randn(&sc, 51 + rows, &.{ ci(rows), KV }, .bfloat16, 2);
+    const z = try randn(&sc, 61 + rows, &.{ ci(rows), 24 }, .float32, 1.5);
+    const pos = try scalar(&sc, @intCast(3001 + 13 * rows));
+    const want = try chain(&sc, fx.m, ly, li, qa, kv, z, pos);
+    const tr = try truth(&sc, fx.m, ly, li, qa, pos);
+    const got = (try run(&sc, fx.m, kern, ly, li, qa, kv, z, try rowsAt(&sc, 3001 + 13 * rows, rows))) orelse return error.Declined;
+    var label_buf: [64]u8 = undefined;
+    const nq = try differing(got.q, want.q);
+    std.debug.print("[wq_b] layer {d}, rows {d}: q differs in {d} of {d}", .{ li, rows, nq, rows * 32768 });
+    try noWorse(try std.fmt.bufPrint(&label_buf, "layer {d} rows {d} q", .{ li, rows }), got.q, want.q, tr.q);
+    if (ly.idx != null) {
+        const ni = try differing(got.q_idx.?, want.q_idx.?);
+        std.debug.print("; q_idx differs in {d} of {d}\n", .{ ni, rows * 4096 });
+        try noWorse(try std.fmt.bufPrint(&label_buf, "layer {d} rows {d} q_idx", .{ li, rows }), got.q_idx.?, want.q_idx.?, tr.q_idx.?);
+        try testing.expect(ni <= rows * 4096 / 500);
+    } else try testing.expect(got.q_idx == null);
+    try testing.expect(nq <= rows * 32768 / 500);
+    try testing.expectEqual(@as(usize, 0), try differing(got.kv_row, want.kv_row));
+    try testing.expectEqual(@as(usize, 0), try differing(got.sa.pre, want.sa.pre) + try differing(got.sa.post, want.sa.post) + try differing(got.sa.comb, want.sa.comb));
+}
+
+test "dsv41 dec wq_b: affine trunk with MXFP8 and affine indexers matches f32 truth" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const kern = try build();
+    defer _ = mlx.mlx_fast_metal_kernel_free(kern);
+    for ([_]u32{ 4, 5, 6, 8 }) |bits| for ([_]bool{ false, true }) |affine_idx| {
+        const fx = try fixture.Fixture.init(testing.allocator, .{ .hi = 21, .ctx = 0, .trunk_affine = bits, .affine_indexer = affine_idx });
+        defer fx.deinit();
+        const ly = fx.layer(20);
+        try testing.expect(ly.wq_b.qp.mode == .affine and ly.wq_b.qp.bits == bits and ly.wq_b.qp.group_size == 64);
+        try testing.expect(if (affine_idx) ly.idx.?.wq_b.qp.mode == .affine else ly.idx.?.wq_b.qp.mode == .mxfp8);
+        try testing.expect(servesLayer(fx.m, ly));
+        for (1..decode.max_rows + 1) |rows| try expectProjection(fx, kern, ly, 20, rows);
+        if (bits == 6 and !affine_idx) {
+            var plain = ly.*;
+            plain.idx = null;
+            for ([_]usize{ 1, 5 }) |rows| try expectProjection(fx, kern, &plain, 20, rows);
+            plain.wq_b.b = none;
+            try testing.expect(!servesLayer(fx.m, &plain));
+        }
+    };
+}
+
 test "dsv41 dec wq_b: no further from f32 truth than the chain on the fixture's layers, 1, 2, 4 and 6 rows; kv row and split equal" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const kern = try build();
@@ -845,29 +940,8 @@ test "dsv41 dec wq_b: no further from f32 truth than the chain on the fixture's 
         for (range[0]..range[1]) |li| {
             if (li == 22 or li == 23) continue;
             const ly = fx.layer(li);
-            for ([_]usize{ 1, 2, 4, 6 }) |rows| {
-                var sc = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
-                defer sc.deinit();
-                const qa = try randn(&sc, 41 + rows, &.{ ci(rows), K }, .bfloat16, 2);
-                const kv = try randn(&sc, 51 + rows, &.{ ci(rows), KV }, .bfloat16, 2);
-                const z = try randn(&sc, 61 + rows, &.{ ci(rows), 24 }, .float32, 1.5);
-                const pos = try scalar(&sc, @intCast(3001 + 13 * rows));
-                const want = try chain(&sc, fx.m, ly, li, qa, kv, z, pos);
-                const tr = try truth(&sc, fx.m, ly, li, qa, pos);
-                const got = (try run(&sc, fx.m, kern, ly, li, qa, kv, z, try rowsAt(&sc, 3001 + 13 * rows, rows))) orelse return error.Declined;
-                var label_buf: [64]u8 = undefined;
-                const nq = try differing(got.q, want.q);
-                std.debug.print("[wq_b] layer {d}, rows {d}: q differs in {d} of {d}", .{ li, rows, nq, rows * 32768 });
-                try noWorse(try std.fmt.bufPrint(&label_buf, "layer {d} rows {d} q", .{ li, rows }), got.q, want.q, tr.q);
-                if (ly.idx != null) {
-                    const ni = try differing(got.q_idx.?, want.q_idx.?);
-                    std.debug.print("; q_idx differs in {d} of {d}\n", .{ ni, rows * 4096 });
-                    try noWorse(try std.fmt.bufPrint(&label_buf, "layer {d} rows {d} q_idx", .{ li, rows }), got.q_idx.?, want.q_idx.?, tr.q_idx.?);
-                    try testing.expect(ni <= rows * 4096 / 500);
-                } else try testing.expect(got.q_idx == null);
-                try testing.expect(nq <= rows * 32768 / 500);
-                try testing.expectEqual(@as(usize, 0), try differing(got.kv_row, want.kv_row));
-                try testing.expectEqual(@as(usize, 0), try differing(got.sa.pre, want.sa.pre) + try differing(got.sa.post, want.sa.post) + try differing(got.sa.comb, want.sa.comb));
+            for (1..decode.max_rows + 1) |rows| {
+                try expectProjection(fx, kern, ly, li, rows);
             }
         }
     }
@@ -878,7 +952,7 @@ test "dsv41 dec wq_b: the declared launch is the wrapper's dispatch, with and wi
     var set = kc.Set.init(testing.allocator);
     defer set.deinit();
     try register(&set);
-    try testing.expectEqual(@as(usize, 1), set.kernels.items.len);
+    try testing.expectEqual(2 * (1 + 2 * fixture.widths.len * fixture.groups.len), set.kernels.items.len);
     const fx = try fixture.Fixture.init(testing.allocator, .{ .lo = 20, .hi = 21, .experts = 2, .ctx = 0 });
     defer fx.deinit();
     var sc = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
@@ -888,18 +962,19 @@ test "dsv41 dec wq_b: the declared launch is the wrapper's dispatch, with and wi
     var rig = metal.Rig.init(testing.allocator);
     defer rig.deinit();
     const eps = try dsv41.hcEps(&sc, fx.m);
-    for ([_]bool{ true, false }) |with_idx| for ([_]usize{ 1, 6 }) |rows| {
+    for ([_]bool{ true, false }) |with_idx| for (1..decode.max_rows + 1) |rows| {
         var ly = fx.layer(20).*;
         if (!with_idx) ly.idx = null;
         const qa = try randn(&sc, 71 + rows, &.{ ci(rows), K }, .bfloat16, 2);
         const kv = try randn(&sc, 81 + rows, &.{ ci(rows), KV }, .bfloat16, 2);
         const z = try randn(&sc, 91 + rows, &.{ ci(rows), 24 }, .float32, 1.5);
         const pos = try rowsAt(&sc, 3001, rows);
-        const got = (try launch(&sc, fx.m, kern, &ly, 20, qa, kv, z, pos, 9)) orelse return error.Declined;
+        const got = (try launch(&sc, fx.m, kern, &ly, 20, qa, kv, z, pos, 9, null)) orelse return error.Declined;
         const iw = if (ly.idx) |i| i.wq_b else ly.wq_b;
-        const args = [_]A{ qa, ly.q_norm, ly.wq_b.w, ly.wq_b.s, iw.w, iw.s, kv, ly.kv_norm, dsv41.ropeFor(fx.m, 20).fwd, fx.m.rope_yarn.fwd, pos, z, eps };
+        const args = [_]A{ qa, ly.q_norm, ly.wq_b.w, ly.wq_b.s, iw.w, iw.s, kv, ly.kv_norm, dsv41.ropeFor(fx.m, 20).fwd, fx.m.rope_yarn.fwd, pos, z, eps, kv, qa, qa };
         const shape = Shape{ .rows = rows, .n = 32768, .k = if (with_idx) 4096 else 0 };
-        try rig.launch(&wq_b_l, Wqb.geometry(.{ .g = 9 }, shape).?, &args);
+        const nax = useNax(rows, shape.k);
+        try rig.launch(if (nax) &wq_b_nax else &wq_b_l, Wqb.geometry(.{ .g = 9, .nax = nax }, shape).?, &args);
         const declared = try testing.allocator.dupe(u8, rig.outputBytes());
         defer testing.allocator.free(declared);
         var outs: [6]A = undefined;
@@ -909,6 +984,12 @@ test "dsv41 dec wq_b: the declared launch is the wrapper's dispatch, with and wi
             n += 1;
         };
         try testing.expectEqualSlices(u8, try rig.bytesOf(outs[0..n]), declared);
+        // The window wraps after its first update. All untouched slots survive.
+        const prior = try randn(&sc, 130 + rows, &.{ 11, KV }, .bfloat16, 1);
+        const updated = (try launch(&sc, fx.m, kern, &ly, 20, qa, kv, z, try rowsAt(&sc, 10, rows), 9, prior)) orelse return error.Declined;
+        const flat = (try run(&sc, fx.m, kern, &ly, 20, qa, kv, z, try rowsAt(&sc, 10, rows))) orelse return error.Declined;
+        const expected = try sc.concat(&.{ try sc.slice(flat.kv_row, 0, 1, rows), try sc.slice(prior, 0, rows - 1, 10), try sc.slice(flat.kv_row, 0, 0, 1) }, 0);
+        try testing.expectEqual(@as(usize, 0), try differing(updated.kv_row, expected));
     };
 }
 
@@ -960,7 +1041,7 @@ test "dsv41 dec wq_b: ubench" {
     defer _ = mlx.mlx_fast_metal_kernel_free(kern);
     // The GPU's clocks settle under load.
     for (0..4) |_| _ = try chainTime(b, kern, groups(), 1, true, false);
-    for ([_]bool{ false, true }) |with_idx| for ([_]usize{ 1, 2, 4, 6 }) |rows| {
+    for ([_]bool{ false, true }) |with_idx| for (1..decode.max_rows + 1) |rows| {
         const bytes: f64 = if (with_idx) 48_660_480 else 43_253_760;
         const us = try chainTime(b, kern, groups(), rows, with_idx, false);
         const ch = try chainTime(b, kern, groups(), rows, with_idx, true);

@@ -62,6 +62,7 @@ TARGETS=(
     "gemma4-26b-a4b-moe-qat-4bit|mlx-community/gemma-4-26B-A4B-it-qat-4bit"
     "qwen36-35b-a3b|ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit"
     "qwen4-35b-a3b|ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit"
+    "qwen4-oq4e|mlx-community/Qwen4-35B-A3B-oQ4e-mtp"
     "qwen38-27b|ddalcu/Qwen3.8-27B-MLX-Serve-4bit"
     "qwen38-flash-next-iq|ddalcu/Qwen3.8-Flash-Next-MLX-Serve-iQ-MLX-4.7bpw"
     "glm53-flash|TensorFold/GLM-5.3-Flash-MLX-oQ4-MTP"

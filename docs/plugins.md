@@ -24,27 +24,30 @@ in at a seam below it; its section closes this page. mlx-stream's expert streame
 - **Units.** `-Dunits=true` builds each plugin as its own object (`zig build units-check -Dunits=true` for host
   globals; AGENTS.md "Building").
 
-## Outside plugins (dylibs)
+## Outside plugins (shared libraries)
 
 Step-by-step guides: [model](plugin-model.md), [media](plugin-media.md), [quant](plugin-quant.md). Every table, struct
 and field: [plugin-abi.md](plugin-abi.md) (generated from `src/abi/`).
 
 - **The kit.** `zig build kit` stages `zig-out/kit/mlx-serve-plugin-kit-<version>/` and its tarball: `build/kit/`,
   `src/kit.zig`'s import closure, mlx-c's headers, the MLX pin and the example plugins (`src/plugins/_example*`).
-  `zig build test` builds every example from the staged kit, so the kit and the server cannot drift.
+  On macOS, `zig build test` builds every example from the staged kit. On a Linux NVIDIA host, run
+  `tests/test_plugin_kit_linux.sh` against a ReleaseFast server to check a generated plugin and the shared state probe.
   Its `checks/` folder holds test-only plugins the same tests build from the kit (`blocks`, every public function of the
   kit's blocks; `outside_probe`, a model plugin that reaches the host's quant tables): they are not examples, and
   `plugin new` never copies them.
 - **The kit** also carries `include/mlx_serve_plugin.h` (C/C++/Rust layouts, size-asserted; `src/kit_header.zig`) and
   `scripts/fetch-zig.sh` for the pinned Zig.
 - **The CLI** (`src/host/plugins/cli.zig`): `mlx-serve plugin new <name> [--media|--quant|--engine]` copies the kit's
-  example; `plugin check <dylib> [--model <pack>]` runs the conformance suite (`src/sdk/testing/conformance.zig`) on its
+  example. `plugin check <library> [--model <pack>]` runs the conformance suite (`src/sdk/testing/conformance.zig`) on its
   fixture and, with `--model`, checks it claims and parses that pack (an engine: its probe takes it; that pack alone
-  when the plugin has no fixture);
-  `plugin fixture <dylib> <dir>` writes its tiny pack;
-  `plugin install` shows the file's hash and signer (`codesign`), asks before a quarantined file (`--yes` confirms),
-  and copies it into `~/.mlx-serve/plugins/` with a receipt (name, kind, version, sha256, signer, model types, an
-  engine's model folders, options).
+  when the plugin has no fixture). `plugin fixture <library> <dir>` writes its tiny pack.
+  `plugin install` copies the library into `~/.mlx-serve/plugins/` with a receipt (name, kind, version, sha256,
+  signer, model types, an engine's model folders, options). If the JSON receipt exceeds 64 KiB, install leaves
+  the previous library and receipt intact. macOS reports the signer via `codesign` and asks
+  before installing a quarantined file (`--yes` confirms). Linux records `unknown` and has no quarantine prompt.
+  Only check or install libraries you trust. Both commands run native code with your permissions. On Linux an
+  explicit source may be a symlink, a shared build or a system library, provided it resolves to a regular file.
 - **Loading** (`src/host/plugins/loader.zig`): at startup, when `plugins.json` says `"enabled": true`. Each dylib must
   match its receipt's hash, is negotiated (`src/abi/dylib.zig`: a plugin built against another MLX is refused) and
   joins the claims (a same-name plugin replaces a built-in; higher rank wins; a built-in wins a tie). A refusal names
@@ -54,11 +57,17 @@ and field: [plugin-abi.md](plugin-abi.md) (generated from `src/abi/`).
   `/v1/models` marks a pack an outside plugin serves with `"plugin": "<name>"`. The app's Models ▸ Plugins installs a
   catalog plugin after one approval of the fetched commit (build, install, switch on in `plugins.json`) and offers a
   server restart to load it.
-  macOS only, never in the Mac App Store build.
+  Linux loads `.so` files and macOS loads `.dylib` files. The Mac App Store build disables outside plugins.
+- **Linux** requires an absolute `HOME` for install and discovery and `/proc/self/fd` to load the checked file.
+  The plugins directory, `plugins.json`, installed libraries and receipts must belong to the current user, with no
+  group or world write access. These entries cannot be symlinks or special files. Install creates the directory
+  with mode 0700 and replaces the library and receipt with private files (0600). If your shell creates settings
+  with mode 0664, run `chmod go-w ~/.mlx-serve/plugins.json` before restarting.
 - **Options** (`Manifest.options`, `sdk.Plugin.options`): the settings a plugin reads from its environment (`getenv`,
   or the Host table's `lever`), each a name, a kind (`bool` = `0`/`1`, `number`, `text`), a default and one line of
   help. A name is the plugin's name upper-cased, `_`, then [A-Z0-9_] (`turboexl3_ds41` → `TURBOEXL3_DS41_FRAC`),
-  never `MLX_`, `MTL_`, `METAL_` or `DYLD_`; negotiation refuses any other, and the server sets no name `env.zig`
+  never starting with `MLX_`, `MTL_`, `METAL_` or `DYLD_`. Linux also reserves the prefixes `LD_`, `CUDA_`, `NCCL_`
+  and the exact names `GLIBC_TUNABLES`, `GCONV_PATH` and `LOCPATH`. The server also skips any name `env.zig`
   registers (`HF_TOKEN` for a plugin named `hf`). Two plugins whose names nest (`foo`, `foo_bar`) can
   declare one name: the first loaded sets it, the other is told by name. The app draws them on the
   plugin's page and saves values in `plugins.json` (`"options": {"<plugin>": {"<NAME>": "<value>"}}`); at startup the
