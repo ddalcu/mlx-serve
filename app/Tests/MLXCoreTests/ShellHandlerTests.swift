@@ -7,7 +7,7 @@ import XCTest
 final class ShellHandlerTests: XCTestCase {
 
     func testEchoSucceeds() async throws {
-        let out = try await ShellHandler(hostShellAllowed: true, sandboxEnabled: { false }).execute(parameters: ["command": "echo hello"], workingDirectory: nil)
+        let out = try await ShellHandler(hostShellAllowed: true, sandboxEnabled: { false }).execute(parameters: ["command": "echo hello"], workingDirectory: nil).caption
         XCTAssertTrue(out.contains("hello"), out)
         XCTAssertFalse(out.contains("timed out"), out)
         XCTAssertFalse(out.contains("exit code"), out)
@@ -16,7 +16,7 @@ final class ShellHandlerTests: XCTestCase {
     func testChildStdinIsEmpty() async throws {
         // Contract: the child's stdin is /dev/null, so a command that consumes
         // stdin sees zero bytes (and an interactive prompt would hit EOF).
-        let out = try await ShellHandler(hostShellAllowed: true, sandboxEnabled: { false }).execute(parameters: ["command": "wc -c"], workingDirectory: nil)
+        let out = try await ShellHandler(hostShellAllowed: true, sandboxEnabled: { false }).execute(parameters: ["command": "wc -c"], workingDirectory: nil).caption
         // `wc -c` over /dev/null prints 0.
         XCTAssertTrue(out.contains("0"), out)
         XCTAssertFalse(out.contains("timed out"), out)
@@ -25,14 +25,14 @@ final class ShellHandlerTests: XCTestCase {
     func testShortOutputCommandsNeverDropStdoutOnCleanExit() async throws {
         let handler = ShellHandler(hostShellAllowed: true, sandboxEnabled: { false })
         for i in 0..<25 {
-            let out = try await handler.execute(parameters: ["command": "echo burst-\(i)"], workingDirectory: nil)
+            let out = try await handler.execute(parameters: ["command": "echo burst-\(i)"], workingDirectory: nil).caption
             XCTAssertTrue(out.contains("burst-\(i)"), "dropped stdout on iteration \(i): \(out)")
         }
     }
 
     func testTimeoutKillsHangingCommandQuickly() async throws {
         let start = Date()
-        let out = try await ShellHandler(timeoutSeconds: 0.25, hostShellAllowed: true, sandboxEnabled: { false }).execute(parameters: ["command": "sleep 20"], workingDirectory: nil)
+        let out = try await ShellHandler(timeoutSeconds: 0.25, hostShellAllowed: true, sandboxEnabled: { false }).execute(parameters: ["command": "sleep 20"], workingDirectory: nil).caption
         let elapsed = Date().timeIntervalSince(start)
         XCTAssertTrue(out.contains("timed out"), out)
         // Must be bounded by the timeout, not the 20s sleep.
@@ -40,13 +40,13 @@ final class ShellHandlerTests: XCTestCase {
     }
 
     func testNonZeroExitReported() async throws {
-        let out = try await ShellHandler(hostShellAllowed: true, sandboxEnabled: { false }).execute(parameters: ["command": "exit 7"], workingDirectory: nil)
+        let out = try await ShellHandler(hostShellAllowed: true, sandboxEnabled: { false }).execute(parameters: ["command": "exit 7"], workingDirectory: nil).caption
         XCTAssertTrue(out.contains("[exit code: 7]"), out)
     }
 
     func testRunsInWorkingDirectory() async throws {
         let tmp = NSTemporaryDirectory()
-        let out = try await ShellHandler(hostShellAllowed: true, sandboxEnabled: { false }).execute(parameters: ["command": "pwd"], workingDirectory: tmp)
+        let out = try await ShellHandler(hostShellAllowed: true, sandboxEnabled: { false }).execute(parameters: ["command": "pwd"], workingDirectory: tmp).caption
         let resolved = (tmp as NSString).standardizingPath
         XCTAssertTrue(out.contains(resolved) || out.contains(tmp), out)
     }
@@ -70,7 +70,7 @@ final class ShellHandlerTests: XCTestCase {
         defer { reg.killAll() }
         let start = Date()
         let out = try await ShellHandler(registry: reg, hostShellAllowed: true, sandboxEnabled: { false }).execute(
-            parameters: ["command": "sleep 5", "run_in_background": "true"], workingDirectory: nil)
+            parameters: ["command": "sleep 5", "run_in_background": "true"], workingDirectory: nil).caption
         let elapsed = Date().timeIntervalSince(start)
         XCTAssertLessThan(elapsed, 2, "background start must return promptly (elapsed \(elapsed)s)")
         XCTAssertTrue(out.contains("bg1"), out)
@@ -81,7 +81,7 @@ final class ShellHandlerTests: XCTestCase {
     /// orphaned process.
     func testRunInBackgroundWithoutRegistryIsGraceful() async throws {
         let out = try await ShellHandler(hostShellAllowed: true, sandboxEnabled: { false }).execute(
-            parameters: ["command": "sleep 1", "run_in_background": "true"], workingDirectory: nil)
+            parameters: ["command": "sleep 1", "run_in_background": "true"], workingDirectory: nil).caption
         XCTAssertTrue(out.lowercased().contains("background"), out)
         XCTAssertFalse(out.contains("bg1"), out)
     }
@@ -93,7 +93,7 @@ final class ShellHandlerTests: XCTestCase {
         let reg = ProcessRegistry()
         defer { reg.killAll() }
         let out = try await ShellHandler(timeoutSeconds: 0.25, registry: reg, hostShellAllowed: true, sandboxEnabled: { false }).execute(
-            parameters: ["command": "sleep 30"], workingDirectory: nil)
+            parameters: ["command": "sleep 30"], workingDirectory: nil).caption
         XCTAssertTrue(out.contains("managed in the background"), out)
         XCTAssertTrue(out.contains("NOT killed"), out)
         XCTAssertFalse(out.contains("timed out"), out)
@@ -123,7 +123,7 @@ final class ShellHandlerTests: XCTestCase {
         defer { reg.killAll() }
         let start = Date()
         let out = try await ShellHandler(registry: reg, hostShellAllowed: true, sandboxEnabled: { false }).execute(
-            parameters: ["command": "sleep 30", "run_in_background": "1"], workingDirectory: nil)
+            parameters: ["command": "sleep 30", "run_in_background": "1"], workingDirectory: nil).caption
         XCTAssertLessThan(Date().timeIntervalSince(start), 3, "run_in_background:1 must background, not block")
         XCTAssertTrue(out.contains("bg1"), out)
         XCTAssertTrue(reg.isAlive(handle: "bg1"))
@@ -155,7 +155,7 @@ final class ShellHandlerTests: XCTestCase {
         defer { reg.killAll() }
         let start = Date()
         let out = try await ShellHandler(registry: reg, hostShellAllowed: true, sandboxEnabled: { false }).execute(
-            parameters: ["command": "sleep 30 &"], workingDirectory: nil)
+            parameters: ["command": "sleep 30 &"], workingDirectory: nil).caption
         XCTAssertLessThan(Date().timeIntervalSince(start), 3, "auto-background should return promptly")
         XCTAssertTrue(out.contains("bg1"), out)
         XCTAssertTrue(reg.isAlive(handle: "bg1"),
@@ -169,7 +169,7 @@ final class ShellHandlerTests: XCTestCase {
         let reg = ProcessRegistry()
         defer { reg.killAll() }
         let out = try await ShellHandler(registry: reg, hostShellAllowed: true, sandboxEnabled: { false }).execute(
-            parameters: ["command": "sleep 30 &", "run_in_background": "true"], workingDirectory: nil)
+            parameters: ["command": "sleep 30 &", "run_in_background": "true"], workingDirectory: nil).caption
         XCTAssertTrue(out.contains("bg1"), out)
         XCTAssertTrue(reg.isAlive(handle: "bg1"), "redundant & must not orphan the tracked process")
     }

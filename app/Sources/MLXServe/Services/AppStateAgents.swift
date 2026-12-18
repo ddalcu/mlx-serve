@@ -47,6 +47,7 @@ extension AppState {
             // The chat tab's own Tools menu. Surfaces without one (tasks,
             // Telegram, the tray) pass nothing and are unaffected.
             disabledTools: disabledTools,
+            canInspectImages: AgentComposer.canInspectImages(appState: self),
             workingDirectory: workingDirectory,
             // nil = whatever model is selected right now. A surface with its own
             // pin (a scheduled task) passes it here and the agent's pin overrides.

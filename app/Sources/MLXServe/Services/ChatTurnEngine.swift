@@ -1069,12 +1069,10 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             try Task.checkCancellation()
             // Tools switched off mid-turn withdraw the OFFER; the system prompt
             // stays the turn's, so it never claims a folder that is not there.
-            var enabled = turnConfig.revokingTools(ledger.toolsRevoked(session: sessionId))
-            // Keep workspace image previews on this Mac.
-            let canInspect = server.chatIsLocal && !appState.useAppleModel && AgentComposer.seesImages(appState: appState)
-            if !canInspect { enabled.tools.remove(.viewImage) }
-            let config = enabled
-            let currentPreviews = canInspect ? previews : AgentEngine.ImagePreviews()
+            let config = turnConfig.revokingTools(ledger.toolsRevoked(session: sessionId))
+            let currentPreviews = config.dispatchTools.contains(.viewImage)
+                ? previews
+                : AgentEngine.ImagePreviews()
 
             // Session deleted mid-turn → the turn is orphaned. Bail before
             // issuing another request: with the session gone every append

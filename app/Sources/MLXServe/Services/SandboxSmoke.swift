@@ -135,7 +135,7 @@ enum SandboxSmoke {
                 let routed = syncAwait {
                     (try? await handler.execute(
                         parameters: ["command": "echo ROUTED_$((3*4)); uname -s; pwd"],
-                        workingDirectory: share)) ?? "<threw>"
+                        workingDirectory: share))?.caption ?? "<threw>"
                 }
                 log("[smoke] routed output:\n\(routed)")
                 // Clean output (no timeout / escape garbage) proves the sentinel
@@ -151,7 +151,7 @@ enum SandboxSmoke {
                 if realProvision {
                     func probe(_ label: String, _ cmd: String, _ needle: String) {
                         let out = syncAwait {
-                            (try? await handler.execute(parameters: ["command": cmd], workingDirectory: share)) ?? "<threw>"
+                            (try? await handler.execute(parameters: ["command": cmd], workingDirectory: share))?.caption ?? "<threw>"
                         }
                         // Reject timed-out output — a needle can otherwise match in
                         // the partial garbage of a stalled exec (false positive).
@@ -201,7 +201,7 @@ enum SandboxSmoke {
                     let curl = syncAwait {
                         (try? await handler.execute(
                             parameters: ["command": "curl -sS -m 15 -o /dev/null -w NET_%{http_code} https://example.com || echo NET_FAIL"],
-                            workingDirectory: share)) ?? "<threw>"
+                            workingDirectory: share))?.caption ?? "<threw>"
                     }
                     if curl.contains("NET_200") { log("[smoke]   ✓ outbound HTTPS from the guest") }
                     else { log("[smoke]   ✗ outbound network failed: \(curl.trimmingCharacters(in: .whitespacesAndNewlines).prefix(120))"); ok = false }
@@ -213,7 +213,7 @@ enum SandboxSmoke {
                     _ = syncAwait {
                         (try? await handler.execute(
                             parameters: ["command": "mkdir -p /tmp/smokeweb && echo PORTMAP_OK > /tmp/smokeweb/index.html && (cd /tmp/smokeweb && (python3 -m http.server \(port) >/tmp/smokeweb.log 2>&1 &)) && echo started"],
-                            workingDirectory: share)) ?? "<threw>"
+                            workingDirectory: share))?.caption ?? "<threw>"
                     }
                     var mapped = false
                     let mapDeadline = Date().addingTimeInterval(15)

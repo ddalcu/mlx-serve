@@ -215,4 +215,34 @@ final class AgentResolutionTests: XCTestCase {
         XCTAssertTrue(r.tools.contains(.searchDocuments))
         XCTAssertFalse(r.toolsEnabled)
     }
+
+    func testImageCapabilitySubtractsViewImageForDefaultAndAgentTools() {
+        var defaults = defaults()
+        defaults.canInspectImages = false
+
+        let plain = AgentResolution.resolve(agent: nil, defaults: defaults)
+        XCTAssertFalse(plain.tools.contains(.viewImage))
+        XCTAssertTrue(plain.tools.contains(.readFile))
+
+        let a = agent { $0.capabilities = AgentCapabilities(tools: true, mcp: false, web: false) }
+        let resolved = AgentResolution.resolve(agent: a, defaults: defaults)
+        XCTAssertFalse(resolved.tools.contains(.viewImage))
+        XCTAssertTrue(resolved.tools.contains(.readFile))
+    }
+
+    func testRemovingTheOnlyToolDisablesTheLoop() {
+        var defaults = AppDefaultsSnapshot(
+            toolsEnabled: true,
+            tools: [.viewImage],
+            canInspectImages: false
+        )
+        XCTAssertFalse(AgentResolution.resolve(agent: nil, defaults: defaults).toolsEnabled)
+
+        defaults.tools = []
+        defaults.canInspectImages = true
+        XCTAssertTrue(
+            AgentResolution.resolve(agent: nil, defaults: defaults).toolsEnabled,
+            "MCP-only turns preserve the surface's loop flag when no tool was removed"
+        )
+    }
 }

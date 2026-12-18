@@ -25,7 +25,7 @@ final class WriteFileHandlerTests: XCTestCase {
         _ = try await WriteFileHandler().execute(
             parameters: ["path": "doc.html", "content": "<!DOCTYPE html>\n<body>\n"], workingDirectory: dir)
         let out = try await WriteFileHandler().execute(
-            parameters: ["path": "doc.html", "content": "</body>\n", "append": "true"], workingDirectory: dir)
+            parameters: ["path": "doc.html", "content": "</body>\n", "append": "true"], workingDirectory: dir).caption
         XCTAssertTrue(out.lowercased().contains("append"), "append result should say so: \(out)")
         XCTAssertEqual(try read(dir, "doc.html"), "<!DOCTYPE html>\n<body>\n</body>\n")
     }

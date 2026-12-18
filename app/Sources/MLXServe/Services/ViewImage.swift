@@ -5,7 +5,7 @@ import ImageIO
 import UniformTypeIdentifiers
 
 /// Reads one or two workspace raster images into lossless PNG previews.
-struct ViewImageHandler: Sendable {
+struct ViewImageHandler: ToolHandler {
     var gate = FileToolSandboxGate()
 
     private static let maxFileBytes: Int64 = 64 * 1024 * 1024
@@ -14,9 +14,18 @@ struct ViewImageHandler: Sendable {
     private static let minMaxEdge = 128
     private static let maxMaxEdge = 2048
 
+    func execute(parameters: [String: String], workingDirectory: String?) async throws -> ToolOutput {
+        let gate = self.gate
+        return try await Task.detached(priority: .userInitiated) {
+            try ViewImageHandler(gate: gate).read(
+                parameters: parameters, workingDirectory: workingDirectory
+            )
+        }.value
+    }
+
     func read(
         parameters: [String: String], workingDirectory: String?
-    ) throws -> (caption: String, images: [ChatImage]) {
+    ) throws -> ToolOutput {
         try gate.check(workingDirectory: workingDirectory)
 
         guard let path = parameters["path"],
@@ -68,7 +77,7 @@ struct ViewImageHandler: Sendable {
         let caption = Self.caption(
             previews: previews, region: region, maskPath: maskPath
         )
-        return (caption, images)
+        return ToolOutput(caption, images: images)
     }
 
     // MARK: - Parameters
@@ -147,11 +156,8 @@ struct ViewImageHandler: Sendable {
         let resolved = try resolveAndConfine(
             requestedPath, workingDirectory: workingDirectory
         )
-        let canonical = try canonicalWorkspacePath(
-            resolved, requestedPath: requestedPath, workingDirectory: workingDirectory
-        )
 
-        let fd = canonical.withCString {
+        let fd = resolved.withCString {
             Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         }
         guard fd >= 0 else {
@@ -255,27 +261,6 @@ struct ViewImageHandler: Sendable {
         return nil
     }
 
-    private static func canonicalWorkspacePath(
-        _ resolved: String, requestedPath: String, workingDirectory: String?
-    ) throws -> String {
-        guard let workingDirectory else {
-            throw ToolError.executionFailed(workspaceRequiredMessage)
-        }
-        let root = canonicalPath(workingDirectory)
-        let target = canonicalPath(resolved)
-        let prefix = root.hasSuffix("/") ? root : root + "/"
-        guard target == root || target.hasPrefix(prefix) else {
-            throw ToolError.executionFailed(
-                "Access denied: path '\(requestedPath)' resolves outside the workspace '\(root)' through a symbolic link"
-            )
-        }
-        return target
-    }
-
-    private static func canonicalPath(_ path: String) -> String {
-        URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
-    }
-
     // MARK: - Image rendering
 
     private static func render(
@@ -285,14 +270,22 @@ struct ViewImageHandler: Sendable {
                                      height: region?.height ?? input.orientedHeight, maxEdge: maxEdge)
         func pixels(_ item: ViewImageInput) throws -> [UInt8] {
             try autoreleasepool {
-                let edge = region == nil ? maxEdge : max(item.orientedWidth, item.orientedHeight)
-                let image = try thumbnail(item, maxEdge: edge)
-                // Crop in top-left, EXIF-normalized pixel coordinates. Scaling
-                // the whole frame first would discard fine repair details.
+                let image = try thumbnail(item, maxEdge: decodeMaxPixelSize(
+                    orientedWidth: item.orientedWidth,
+                    orientedHeight: item.orientedHeight,
+                    region: region,
+                    maxEdge: maxEdge
+                ))
                 let selected: CGImage
                 if let r = region {
-                    guard image.width == item.orientedWidth, image.height == item.orientedHeight,
-                          let crop = image.cropping(to: CGRect(x: r.x, y: r.y, width: r.width, height: r.height)) else {
+                    let scaled = scaledCropRect(
+                        r,
+                        orientedWidth: item.orientedWidth,
+                        orientedHeight: item.orientedHeight,
+                        decodedWidth: image.width,
+                        decodedHeight: image.height
+                    )
+                    guard let crop = image.cropping(to: scaled) else {
                         throw ToolError.executionFailed("Could not crop image: \(item.requestedPath)")
                     }
                     selected = crop
@@ -306,6 +299,36 @@ struct ViewImageHandler: Sendable {
         if let mask { try overlayRedMask(base: &base, mask: pixels(mask)) }
         let data = try encodePNG(pixels: base, width: size.width, height: size.height)
         return ViewImagePreview(data: data, width: size.width, height: size.height)
+    }
+
+    static func decodeMaxPixelSize(
+        orientedWidth: Int, orientedHeight: Int,
+        region: ViewImageRegion?, maxEdge: Int
+    ) -> Int {
+        let longest = max(orientedWidth, orientedHeight)
+        guard let region else { return min(longest, maxEdge) }
+        let cropLongest = max(region.width, region.height)
+        let needed = Int64(maxEdge) * Int64(longest) / Int64(cropLongest)
+        return Int(min(Int64(longest), needed))
+    }
+
+    static func scaledCropRect(
+        _ region: ViewImageRegion,
+        orientedWidth: Int, orientedHeight: Int,
+        decodedWidth: Int, decodedHeight: Int
+    ) -> CGRect {
+        let scaleX = Double(decodedWidth) / Double(orientedWidth)
+        let scaleY = Double(decodedHeight) / Double(orientedHeight)
+        let minX = floor(Double(region.x) * scaleX)
+        let minY = floor(Double(region.y) * scaleY)
+        let maxX = ceil(Double(region.x + region.width) * scaleX)
+        let maxY = ceil(Double(region.y + region.height) * scaleY)
+        return CGRect(
+            x: max(0, minX),
+            y: max(0, minY),
+            width: max(1, maxX) - max(0, minX),
+            height: max(1, maxY) - max(0, minY)
+        ).intersection(CGRect(x: 0, y: 0, width: decodedWidth, height: decodedHeight))
     }
 
     private static func thumbnail(
@@ -469,7 +492,7 @@ struct ViewImageHandler: Sendable {
     }
 }
 
-private struct ViewImageRegion {
+struct ViewImageRegion {
     let x: Int
     let y: Int
     let width: Int

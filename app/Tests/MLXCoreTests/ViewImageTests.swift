@@ -154,19 +154,20 @@ final class ViewImageTests: XCTestCase {
             "maxEdge": "200",
         ], workingDirectory: root.path)
 
-        XCTAssertEqual(result.images.count, 2)
-        let first = try decodePNG(result.images[0].data)
-        let second = try decodePNG(result.images[1].data)
-        XCTAssertTrue(result.images[0].data.starts(with: [0x89, 0x50, 0x4E, 0x47]))
+        let images = try XCTUnwrap(result.images)
+        XCTAssertEqual(images.count, 2)
+        let first = try decodePNG(images[0].data)
+        let second = try decodePNG(images[1].data)
+        XCTAssertTrue(images[0].data.starts(with: [0x89, 0x50, 0x4E, 0x47]))
 
         XCTAssertEqual(first.width, 200)
         XCTAssertEqual(first.height, 100)
         XCTAssertEqual(second.width, 200)
         XCTAssertEqual(second.height, 100)
-        assertColor(pixel(first, x: 0, y: 0), [255, 255, 0, 255])
-        assertColor(pixel(first, x: 199, y: 99), [0, 0, 255, 255])
-        assertColor(pixel(first, x: 199, y: 0), [255, 0, 0, 255])
-        assertColor(pixel(second, x: 5, y: 5), [0, 255, 255, 255])
+        assertColor(pixel(first, x: 6, y: 6), [255, 255, 0, 255])
+        assertColor(pixel(first, x: 195, y: 95), [0, 0, 255, 255])
+        assertColor(pixel(first, x: 100, y: 50), [255, 0, 0, 255])
+        assertColor(pixel(second, x: 100, y: 50), [0, 255, 255, 255])
 
         let caption = result.caption
         XCTAssertTrue(caption.contains("1. primary"))
@@ -178,6 +179,82 @@ final class ViewImageTests: XCTestCase {
             try XCTUnwrap(caption.range(of: "1. primary")?.lowerBound),
             try XCTUnwrap(caption.range(of: "2. compare")?.lowerBound)
         )
+    }
+
+    func testCropDecodeUsesTheScaleThePreviewNeeds() {
+        let region = ViewImageRegion(x: 0, y: 0, width: 1000, height: 500)
+        XCTAssertEqual(
+            ViewImageHandler.decodeMaxPixelSize(
+                orientedWidth: 4000, orientedHeight: 3000, region: region, maxEdge: 200
+            ),
+            800
+        )
+        XCTAssertEqual(
+            ViewImageHandler.decodeMaxPixelSize(
+                orientedWidth: 4000, orientedHeight: 3000, region: nil, maxEdge: 200
+            ),
+            200
+        )
+        let small = ViewImageRegion(x: 0, y: 0, width: 100, height: 100)
+        XCTAssertEqual(
+            ViewImageHandler.decodeMaxPixelSize(
+                orientedWidth: 4000, orientedHeight: 3000, region: small, maxEdge: 200
+            ),
+            4000
+        )
+        XCTAssertEqual(
+            ViewImageHandler.scaledCropRect(
+                region,
+                orientedWidth: 4000, orientedHeight: 3000,
+                decodedWidth: 800, decodedHeight: 600
+            ),
+            CGRect(x: 0, y: 0, width: 200, height: 100)
+        )
+    }
+
+    func testHandlerReturnsCaptionAndImages() async throws {
+        let root = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("pixel.png")
+        try writeImage(
+            makeImage(width: 2, height: 2, pixels: fill(width: 2, height: 2, color: [10, 20, 30, 255])),
+            to: url, type: .png
+        )
+
+        let result = try await ViewImageHandler().execute(
+            parameters: ["path": url.path], workingDirectory: root.path
+        )
+
+        XCTAssertTrue(result.caption.contains("Preview dimensions: 2x2"))
+        XCTAssertEqual(result.images?.count, 1)
+    }
+
+    @MainActor
+    func testAgentDispatcherReturnsViewImagePixels() async throws {
+        let root = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("pixel.png")
+        try writeImage(
+            makeImage(width: 2, height: 2, pixels: fill(width: 2, height: 2, color: [10, 20, 30, 255])),
+            to: url, type: .png
+        )
+        var workingDirectory: String? = root.path
+        let call = APIClient.ToolCall(
+            id: "view-1", name: "viewImage",
+            arguments: ["path": url.path], rawArguments: ""
+        )
+
+        let result = await AgentEngine.executeToolCall(
+            call,
+            workingDirectory: &workingDirectory,
+            repetition: AgentEngine.RepetitionTracker(),
+            iteration: 0,
+            agentMemory: AgentMemory(),
+            allowedTools: [.viewImage]
+        )
+
+        XCTAssertTrue(result.output.contains("Preview dimensions: 2x2"))
+        XCTAssertEqual(result.images?.count, 1)
     }
 
     func testRedMaskOverlayOnlyTouchesFirstImage() throws {
@@ -207,9 +284,10 @@ final class ViewImageTests: XCTestCase {
             "maxEdge": "128",
         ], workingDirectory: root.path)
 
-        XCTAssertEqual(result.images.count, 2)
-        let first = try decodePNG(result.images[0].data)
-        let second = try decodePNG(result.images[1].data)
+        let images = try XCTUnwrap(result.images)
+        XCTAssertEqual(images.count, 2)
+        let first = try decodePNG(images[0].data)
+        let second = try decodePNG(images[1].data)
         let tinted = pixel(first, x: 0, y: 0)
         XCTAssertGreaterThan(tinted[0], 250)
         XCTAssertTrue((120...135).contains(Int(tinted[1])), "masked white should be translucent red: \(tinted)")
@@ -244,7 +322,7 @@ final class ViewImageTests: XCTestCase {
             "path": primaryURL.path,
             "maskPath": maskURL.path,
         ], workingDirectory: root.path)
-        let preview = try decodePNG(result.images[0].data)
+        let preview = try decodePNG(try XCTUnwrap(result.images)[0].data)
 
         assertColor(pixel(preview, x: 0, y: 0), [128, 0, 0, 128])
         assertColor(pixel(preview, x: 1, y: 0), [192, 64, 64, 192])
@@ -284,8 +362,9 @@ final class ViewImageTests: XCTestCase {
             "maxEdge": "128",
         ], workingDirectory: root.path)
 
-        let first = try decodePNG(result.images[0].data)
-        let second = try decodePNG(result.images[1].data)
+        let images = try XCTUnwrap(result.images)
+        let first = try decodePNG(images[0].data)
+        let second = try decodePNG(images[1].data)
         XCTAssertEqual(first.width, 3)
         XCTAssertEqual(first.height, 2)
         XCTAssertEqual(second.width, 3)
@@ -340,14 +419,14 @@ final class ViewImageTests: XCTestCase {
         let maximum = try ViewImageHandler().read(
             parameters: ["path": wideURL.path, "maxEdge": "9999"], workingDirectory: root.path
         )
-        let maxPreview = try decodePNG(maximum.images[0].data)
+        let maxPreview = try decodePNG(try XCTUnwrap(maximum.images)[0].data)
         XCTAssertEqual(maxPreview.width, 2048)
         XCTAssertEqual(maxPreview.height, 82)
 
         let minimum = try ViewImageHandler().read(
             parameters: ["path": wideURL.path, "maxEdge": "1"], workingDirectory: root.path
         )
-        let minPreview = try decodePNG(minimum.images[0].data)
+        let minPreview = try decodePNG(try XCTUnwrap(minimum.images)[0].data)
         XCTAssertEqual(minPreview.width, 128)
         XCTAssertEqual(minPreview.height, 5)
 

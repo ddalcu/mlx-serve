@@ -687,6 +687,7 @@ enum AgentEngine {
         [
             .shell: ShellHandler(),
             .readFile: ReadFileHandler(),
+            .viewImage: ViewImageHandler(),
             .writeFile: WriteFileHandler(),
             .editFile: EditFileHandler(),
             .searchFiles: SearchFilesHandler(),
@@ -785,34 +786,13 @@ enum AgentEngine {
                 ? await mcpRouter.executeToolCall(
                     name: tc.name, arguments: tc.arguments, rawArguments: tc.rawArguments)
                 : mcpDisabledRefusal(name: tc.name)
-        } else if name == "viewImage" {
-            // Image inspection returns pixels alongside its caption, so it
-            // cannot use the string-only ToolHandler registry. Decode off the
-            // main actor so large images and overlays do not stall the UI.
-            let missing = missingRequiredParams(for: name, arguments: tc.arguments)
-            if !missing.isEmpty {
-                output = "Error: \(name) missing required params: \(missing.joined(separator: ", ")). Example: \(toolExample(for: name))"
-            } else {
-                let parameters = tc.arguments
-                let directory = workingDirectory
-                do {
-                    let inspection = try await Task.detached(priority: .userInitiated) {
-                        try ViewImageHandler().read(parameters: parameters, workingDirectory: directory)
-                    }.value
-                    output = inspection.caption
-                    images = inspection.images
-                } catch {
-                    let argsDesc = parameters.isEmpty
-                        ? "none"
-                        : parameters.map { "\($0.key)=\($0.value.prefix(30))" }.joined(separator: ", ")
-                    output = "Error: \(error.localizedDescription). You sent args: [\(argsDesc)]. Example: \(toolExample(for: name))"
-                }
-            }
         } else {
-            output = await executeBuiltinTool(tc, name: name, workingDirectory: &workingDirectory,
-                                              agentMemory: agentMemory, documentIndex: documentIndex,
-                                              processRegistry: processRegistry, sessionId: sessionId,
-                                              handleBox: handleBox)
+            let result = await executeBuiltinTool(tc, name: name, workingDirectory: &workingDirectory,
+                                                  agentMemory: agentMemory, documentIndex: documentIndex,
+                                                  processRegistry: processRegistry, sessionId: sessionId,
+                                                  handleBox: handleBox)
+            output = result.caption
+            images = result.images
         }
 
         // Apply warning if near repetition threshold (raw name — see above).
@@ -823,8 +803,8 @@ enum AgentEngine {
     }
 
     /// Dispatch a built-in (non-MCP) tool: cwd, param validation, then the
-    /// registered handler. Returns the raw output; the shared repetition guard
-    /// and warning are applied by the caller (`executeToolCall`).
+    /// registered handler. Returns its caption and optional images; the shared
+    /// repetition guard and warning are applied by the caller (`executeToolCall`).
     private static func executeBuiltinTool(
         _ tc: APIClient.ToolCall,
         name: String,
@@ -834,7 +814,7 @@ enum AgentEngine {
         processRegistry: ProcessRegistry? = nil,
         sessionId: UUID? = nil,
         handleBox: ProcessHandleBox? = nil
-    ) async -> String {
+    ) async -> ToolOutput {
         let tool = AgentToolKind(rawValue: name)
 
         // Smart fallback: editFile with content but no find → writeFile
@@ -853,7 +833,7 @@ enum AgentEngine {
         if effectiveTool == .cwd {
             // Change working directory for subsequent calls
             guard let path = tc.arguments["path"] else {
-                return "Error: cwd requires a path parameter. Example: {\"path\": \"myproject\"}"
+                return ToolOutput("Error: cwd requires a path parameter. Example: {\"path\": \"myproject\"}")
             }
             let resolved: String
             if path.hasPrefix("/") || path.hasPrefix("~") {
@@ -867,9 +847,9 @@ enum AgentEngine {
             var isDir: ObjCBool = false
             if FileManager.default.fileExists(atPath: normalized, isDirectory: &isDir), isDir.boolValue {
                 workingDirectory = normalized
-                return "Changed working directory to \(normalized)"
+                return ToolOutput("Changed working directory to \(normalized)")
             }
-            return "Error: '\(normalized)' is not a directory"
+            return ToolOutput("Error: '\(normalized)' is not a directory")
         }
 
         // Validate required parameters
@@ -881,25 +861,25 @@ enum AgentEngine {
                 // before execution, so reaching here means the body was misplaced or
                 // omitted — most often crammed into `append`. Steer the model to the
                 // right field instead of falsely claiming its output was cut off.
-                return "Error: \(name) was called with no text in the `content` parameter, so nothing was written. Put the full file body in `content` — `append` is only a \"true\"/\"false\" flag and must never hold the text. For a long file, write the first part, then call again with `append`:\"true\" for each remaining chunk. Example: {\"path\": \"jfk.txt\", \"content\": \"<the text>\", \"append\": \"true\"}"
+                return ToolOutput("Error: \(name) was called with no text in the `content` parameter, so nothing was written. Put the full file body in `content` — `append` is only a \"true\"/\"false\" flag and must never hold the text. For a long file, write the first part, then call again with `append`:\"true\" for each remaining chunk. Example: {\"path\": \"jfk.txt\", \"content\": \"<the text>\", \"append\": \"true\"}")
             }
-            return "Error: \(name) missing required params: \(missing.joined(separator: ", ")). Example: \(toolExample(for: name))"
+            return ToolOutput("Error: \(name) missing required params: \(missing.joined(separator: ", ")). Example: \(toolExample(for: name))")
         }
 
         // Document search is stateful (the per-session index), so it dispatches
         // here instead of through the stateless handler registry.
         if effectiveTool == .searchDocuments {
             guard let documentIndex else {
-                return "Error: no document folder is attached to this chat. Ask the user to attach one via the paperclip menu (Attach Folder for Q&A)."
+                return ToolOutput("Error: no document folder is attached to this chat. Ask the user to attach one via the paperclip menu (Attach Folder for Q&A).")
             }
-            return await documentIndex.search(query: tc.arguments["query"] ?? "")
+            return ToolOutput(await documentIndex.search(query: tc.arguments["query"] ?? ""))
         }
 
         // Background-process management — registry-backed, so dispatched inline
         // (like cwd/searchDocuments) rather than through the stateless handlers.
         if effectiveTool == .listProcesses || effectiveTool == .readProcessOutput || effectiveTool == .killProcess {
-            return await processToolOutput(effectiveTool!, arguments: tc.arguments,
-                                           registry: processRegistry, sessionId: sessionId)
+            return ToolOutput(await processToolOutput(effectiveTool!, arguments: tc.arguments,
+                                                      registry: processRegistry, sessionId: sessionId))
         }
 
         // Shell gets a fresh handler with the registry injected (the static
@@ -913,8 +893,8 @@ enum AgentEngine {
             if let cmd = tc.arguments["command"],
                let reroute = processToolFromShellCommand(cmd) {
                 let args = reroute.handle.map { ["handle": $0] } ?? [:]
-                return await processToolOutput(reroute.tool, arguments: args,
-                                               registry: processRegistry, sessionId: sessionId)
+                return ToolOutput(await processToolOutput(reroute.tool, arguments: args,
+                                                          registry: processRegistry, sessionId: sessionId))
             }
             let handler = ShellHandler(registry: processRegistry, sessionId: sessionId, handleBox: handleBox)
             do {
@@ -923,12 +903,12 @@ enum AgentEngine {
                 return output
             } catch {
                 let argsDesc = tc.arguments.isEmpty ? "none" : tc.arguments.map { "\($0.key)=\($0.value.prefix(30))" }.joined(separator: ", ")
-                return "Error: \(error.localizedDescription). You sent args: [\(argsDesc)]. Example: \(toolExample(for: name))"
+                return ToolOutput("Error: \(error.localizedDescription). You sent args: [\(argsDesc)]. Example: \(toolExample(for: name))")
             }
         }
 
         guard let effectiveTool, let handler = toolHandlers[effectiveTool] else {
-            return "Error: Unknown tool '\(name)'"
+            return ToolOutput("Error: Unknown tool '\(name)'")
         }
         do {
             let output = try await handler.execute(parameters: args, workingDirectory: workingDirectory)
@@ -938,7 +918,7 @@ enum AgentEngine {
             return output
         } catch {
             let argsDesc = args.isEmpty ? "none" : args.map { "\($0.key)=\($0.value.prefix(30))" }.joined(separator: ", ")
-            return "Error: \(error.localizedDescription). You sent args: [\(argsDesc)]. Example: \(toolExample(for: name))"
+            return ToolOutput("Error: \(error.localizedDescription). You sent args: [\(argsDesc)]. Example: \(toolExample(for: name))")
         }
     }
 

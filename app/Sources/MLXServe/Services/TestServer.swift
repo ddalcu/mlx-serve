@@ -484,10 +484,12 @@ class TestServer {
         // turn token like any other driver (see MediaTurnBudget).
         let mediaTurn = UUID()
         var previews = AgentEngine.ImagePreviews()
-        var allowed = Set(AgentToolKind.allCases)
-        if !appState.server.chatIsLocal || appState.useAppleModel || !AgentComposer.seesImages(appState: appState) {
-            allowed.remove(.viewImage)
-        }
+        let resolved = appState.resolvedAgentSettings(
+            agentId: appState.agent(forSession: sessionId)?.id,
+            toolsEnabled: true,
+            mcpEnabled: false,
+            workingDirectory: workDir)
+        let allowed = resolved.tools
         let maxIterations = json["max_rounds"] as? Int ?? 10
         var padRetries = 0
         let maxPadRetries = 2

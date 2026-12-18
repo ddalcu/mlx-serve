@@ -54,6 +54,11 @@ enum AgentComposer {
             ?? false
     }
 
+    /// Whether this chat can return local workspace previews to its model.
+    static func canInspectImages(appState: AppState) -> Bool {
+        appState.server.chatIsLocal && !appState.useAppleModel && seesImages(appState: appState)
+    }
+
     /// Same request, every stage as it arrives. `image` rides the user turn.
     static func events(userText: String, systemPrompt: String, images: [Data] = [], appState: AppState,
                        maxTokens: Int = 512, reasoningEffort: String? = nil) -> AsyncThrowingStream<Event, Error> {

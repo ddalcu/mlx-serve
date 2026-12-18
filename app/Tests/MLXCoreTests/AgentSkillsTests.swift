@@ -81,7 +81,7 @@ final class AgentSkillsTests: XCTestCase {
         let handler = ReadFileHandler(gate: gate, readableRoots: [skills])
 
         let out = try await handler.execute(parameters: ["path": skills + "/SKILL.md"], workingDirectory: workspace)
-        XCTAssertTrue(out.contains("SKILL-BODY"))
+        XCTAssertTrue(out.caption.contains("SKILL-BODY"))
         do {
             _ = try await handler.execute(parameters: ["path": skills + "/../x"], workingDirectory: workspace)
             XCTFail("a path escaping the skills dir must stay confined")

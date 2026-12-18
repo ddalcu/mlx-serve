@@ -25,6 +25,8 @@ struct AppDefaultsSnapshot: Sendable, Equatable {
     /// forbid, and so no surface can forget to apply it — same reason the whole
     /// resolution is one chokepoint. Empty = today's behaviour, unchanged.
     var disabledTools: Set<AgentToolKind> = []
+    /// Whether the answering model can receive local workspace image previews.
+    var canInspectImages: Bool = true
     var workingDirectory: String?
     /// nil = whatever model is selected right now.
     var modelPath: String?
@@ -101,6 +103,13 @@ enum AgentResolution {
         return allowed.subtracting(disabled.subtracting([.searchDocuments]))
     }
 
+    private static func resolvedTools(_ defaults: AppDefaultsSnapshot,
+                                      allowed: Set<AgentToolKind>) -> Set<AgentToolKind> {
+        var tools = applying(defaults.disabledTools, to: allowed)
+        if !defaults.canInspectImages { tools.remove(.viewImage) }
+        return tools
+    }
+
     /// The loop only runs if it has a real tool left to offer. Advertising
     /// nothing while still looping is a dead offer — the turn is plain chat.
     /// `searchDocuments` doesn't count: it is folder-gated, not a capability.
@@ -110,12 +119,13 @@ enum AgentResolution {
 
     nonisolated static func resolve(agent: Agent?, defaults: AppDefaultsSnapshot) -> ResolvedAgentSettings {
         guard let agent else {
-            let tools = applying(defaults.disabledTools, to: defaults.tools)
+            let tools = resolvedTools(defaults, allowed: defaults.tools)
+            let removedViewImage = !defaults.canInspectImages && defaults.tools.contains(.viewImage)
             return ResolvedAgentSettings(
                 agentId: nil,
                 systemPromptPrefix: "",
                 tools: tools,
-                toolsEnabled: defaults.disabledTools.isEmpty
+                toolsEnabled: defaults.disabledTools.isEmpty && !removedViewImage
                     ? defaults.toolsEnabled
                     : loopRuns(defaults.toolsEnabled, tools: tools),
                 mcpEnabled: defaults.mcpEnabled,
@@ -141,7 +151,7 @@ enum AgentResolution {
         // capability toggle (docs-only mode has Tools off and still needs it).
         // The chat's own switches then subtract from what the agent allowed —
         // they can take away, never add.
-        let capabilityTools = applying(defaults.disabledTools, to: agent.capabilities.resolvedTools())
+        let capabilityTools = resolvedTools(defaults, allowed: agent.capabilities.resolvedTools())
 
         return ResolvedAgentSettings(
             agentId: agent.id,
