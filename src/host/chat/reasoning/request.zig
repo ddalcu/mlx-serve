@@ -244,24 +244,6 @@ pub fn resolveReasoningPolicy(
     };
 }
 
-/// Resolve atomic special-token IDs for bare-think models with a single-token closer.
-pub fn resolveAtomicThink(
-    allocator: std.mem.Allocator,
-    lm: *LoadedModel,
-    tok: *const Tokenizer,
-    prompt_ids: []const u32,
-    dialect: ?rp_mod.Kind,
-    prompt_opened_think: bool,
-) chat_mod.AtomicThink {
-    var tail_buf: ?[]u8 = null;
-    defer if (tail_buf) |t| allocator.free(t);
-    if (prompt_ids.len > 0) {
-        const n = @min(prompt_ids.len, 8);
-        tail_buf = decodeTokens(allocator, lm, tok, prompt_ids[prompt_ids.len - n ..], false) catch null;
-    }
-    return resolveAtomicThinkFromTail(allocator, lm, tok, prompt_ids, tail_buf orelse "", dialect, prompt_opened_think);
-}
-
 const BareThinkDelimiters = struct {
     kind: rp_mod.Kind = .bare_think,
     opener_buf: [rp_mod.MAX_MARKER_BYTES]u8 = undefined,
@@ -526,6 +508,7 @@ pub fn splitNonStreamResponse(
     stop_sequences: []const []const u8,
     enable_thinking: bool,
     rp: ReasoningPolicy,
+    has_tools: bool,
     keep_markup: bool,
 ) !SplitResponse {
     if (rp.atomic.active()) {
@@ -535,7 +518,7 @@ pub fn splitNonStreamResponse(
             .enable_thinking = enable_thinking,
             .prompt_opened_think = rp.opens_think,
             .split_thinking = rp.split_thinking,
-            .has_tools = !keep_markup,
+            .has_tools = has_tools,
             .hold_content = true,
             .keep_reasoning_buf = true,
             .keep_raw_buf = true,
@@ -1293,9 +1276,9 @@ test "resolveAtomicThink and splitNonStreamResponse: atomic boundaries, stops, d
     try std.testing.expectEqual(@as(?u32, OPENER), rp.atomic.opener);
     try std.testing.expectEqual(@as(?u32, CLOSER), rp.atomic.closer);
     // Foreign dialect declines atomic bare_think routing.
-    try std.testing.expect(!resolveAtomicThink(a, &lm, &tok, &.{OPENER}, .gemma, false).active());
+    try std.testing.expect(!resolveAtomicThinkFromTail(a, &lm, &tok, &.{OPENER}, "<think>", .gemma, false).active());
     // Ctrl prompt resolves turn_end alongside opener/closer.
-    const at_ctrl = resolveAtomicThink(a, &lm, &tok, &.{CTRL_OPEN}, .bare_think, true);
+    const at_ctrl = resolveAtomicThinkFromTail(a, &lm, &tok, &.{CTRL_OPEN}, "<ctrl1>", .bare_think, true);
     try std.testing.expectEqual(@as(?u32, CTRL_CLOSE), at_ctrl.closer);
     try std.testing.expectEqual(@as(?u32, CTRL_END), at_ctrl.turn_end);
 
@@ -1304,7 +1287,7 @@ test "resolveAtomicThink and splitNonStreamResponse: atomic boundaries, stops, d
     const text = try tok.decode(a, &ids, false);
     defer a.free(text);
     const stops = [_][]const u8{"ST"};
-    var res = try splitNonStreamResponse(a, &lm, &tok, text, &ids, true, .{}, null, &stops, true, rp, true);
+    var res = try splitNonStreamResponse(a, &lm, &tok, text, &ids, true, .{}, null, &stops, true, rp, false, true);
     defer res.deinit(a);
     try std.testing.expectEqualStrings("r</think>ST", res.split.reasoning_content.?);
     try std.testing.expectEqualStrings("hi</think>!", res.split.content);
@@ -1316,7 +1299,7 @@ test "resolveAtomicThink and splitNonStreamResponse: atomic boundaries, stops, d
     // Loop-trimmed prefix (`emittedIds()`) splits directly without decoding search.
     const trimmed_text = try tok.decode(a, ids[0..3], false);
     defer a.free(trimmed_text);
-    var res2 = try splitNonStreamResponse(a, &lm, &tok, trimmed_text, ids[0..3], false, .{}, null, &.{}, true, rp, true);
+    var res2 = try splitNonStreamResponse(a, &lm, &tok, trimmed_text, ids[0..3], false, .{}, null, &.{}, true, rp, false, true);
     defer res2.deinit(a);
     try std.testing.expectEqualStrings("r</think>S", res2.split.reasoning_content.?);
     try std.testing.expectEqualStrings("", res2.split.content);
@@ -1339,7 +1322,7 @@ test "resolveAtomicThink and splitNonStreamResponse: atomic boundaries, stops, d
 
         const full = try tok.decode(a, seq.items, false);
         defer a.free(full);
-        var ns = try splitNonStreamResponse(a, &lm, &tok, full, seq.items, false, .{}, null, &.{}, true, rp, false);
+        var ns = try splitNonStreamResponse(a, &lm, &tok, full, seq.items, false, .{}, null, &.{}, true, rp, true, false);
         defer ns.deinit(a);
         try std.testing.expectEqualStrings("plan", ns.split.reasoning_content.?);
 
@@ -1408,7 +1391,7 @@ test "resolveAtomicThink and splitNonStreamResponse: atomic boundaries, stops, d
 
         const full = try tok.decode(a, seq.items, false);
         defer a.free(full);
-        var ns = try splitNonStreamResponse(a, &lm, &tok, full, seq.items, false, .{}, null, &.{}, true, rp, false);
+        var ns = try splitNonStreamResponse(a, &lm, &tok, full, seq.items, false, .{}, null, &.{}, true, rp, true, false);
         defer ns.deinit(a);
         var g = chat_mod.ReasoningGate.init(.{
             .dialect = rp.dialect,
@@ -1432,6 +1415,47 @@ test "resolveAtomicThink and splitNonStreamResponse: atomic boundaries, stops, d
         try std.testing.expectEqualStrings(ns.content_for_tools, plan.text);
         try std.testing.expect(try pipeline.parseToolCallsFromSplit(a, ns, rp.dialect, rp.opens_think, read_tools, true) == null);
         try std.testing.expect(try pipeline.parseToolCallsFromPlan(a, plan, rp.dialect, rp.opens_think, read_tools, true) == null);
+    }
+
+    // Channel-header dialects (Harmony, Muse, Inkling) with `keep_markup=true` (Anthropic non-stream
+    // shape) parse their tool calls through `parseToolCallsFromSplit` using the raw headered text.
+    const channel_cases = [_]struct { dialect: rp_mod.Kind, text: []const u8, want_name: []const u8, want_arg: []const u8 }{
+        .{
+            .dialect = .harmony,
+            .text = "<|channel|>analysis<|message|>Need file<|end|><|start|>assistant<|channel|>commentary to=functions.read_file <|constrain|>json<|message|>{\"path\":\"a.txt\"}<|call|>",
+            .want_name = "read_file",
+            .want_arg = "{\"path\":\"a.txt\"}",
+        },
+        .{
+            .dialect = .muse,
+            .text = "<|start|>assistant to=self<|message|>Need file<|eom|><|start|>assistant to=read_file<|message|><atem:invoke name=\"read_file\"><atem:parameter name=\"path\">a.txt</atem:parameter></atem:invoke><|eom|>",
+            .want_name = "read_file",
+            .want_arg = "{\"path\":\"a.txt\"}",
+        },
+        .{
+            .dialect = .inkling,
+            .text = "<|message_model|><|content_thinking|>Need file<|end_message|><|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"path\":\"a.txt\"}}<|end_message|>",
+            .want_name = "read_file",
+            .want_arg = "{\"path\":\"a.txt\"}",
+        },
+    };
+    for (channel_cases) |tc| {
+        const ch_rp = ReasoningPolicy{ .dialect = tc.dialect, .opens_think = false, .split_thinking = true, .atomic = .{} };
+        var sp = try splitNonStreamResponse(a, &lm, &tok, tc.text, &.{}, false, .{}, null, &.{}, true, ch_rp, true, true);
+        defer sp.deinit(a);
+        try std.testing.expectEqualStrings("Need file", sp.split.reasoning_content.?);
+        const calls = (try pipeline.parseToolCallsFromSplit(a, sp, ch_rp.dialect, ch_rp.opens_think, read_tools, true)) orelse
+            return error.TestExpectedEqual;
+        defer {
+            for (calls) |c| {
+                a.free(c.name);
+                a.free(c.arguments);
+            }
+            a.free(calls);
+        }
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings(tc.want_name, calls[0].name);
+        try std.testing.expectEqualStrings(tc.want_arg, calls[0].arguments);
     }
 }
 

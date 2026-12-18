@@ -45,7 +45,7 @@ const MAX_TOKENS_DESC_LEN = @import("sampling.zig").MAX_TOKENS_DESC_LEN;
 const describeMaxTokens = @import("sampling.zig").describeMaxTokens;
 const toolCallFinishReason = @import("../chat/tools/pipeline.zig").toolCallFinishReason;
 const shouldParseToolCalls = @import("../chat/tools/pipeline.zig").shouldParseToolCalls;
-const parseToolCallsForRequestContent = @import("../chat/tools/pipeline.zig").parseToolCallsForRequestContent;
+const parseToolCallsFromSplit = @import("../chat/tools/pipeline.zig").parseToolCallsFromSplit;
 const getEffectiveContextLength = @import("admission.zig").getEffectiveContextLength;
 const logStreamError = @import("../http/errors.zig").logStreamError;
 const sendGenerationError = @import("../http/errors.zig").sendGenerationError;
@@ -959,7 +959,7 @@ fn handleAnthropicNonStreaming(
     // as stop_reason "stop_sequence" + the echoed `stop_sequence` field).
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
     const rp = resolveReasoningPolicy(allocator, lm, tok, prompt_ids, enable_thinking, constrained_proto);
-    var resp_split = try splitNonStreamResponse(allocator, lm, tok, result.text, result.emittedIds(), false, sampling, result.constraint_payload_byte, stop_sequences, enable_thinking, rp, true);
+    var resp_split = try splitNonStreamResponse(allocator, lm, tok, result.text, result.emittedIds(), false, sampling, result.constraint_payload_byte, stop_sequences, enable_thinking, rp, has_tools, true);
     defer resp_split.deinit(allocator);
     const matched_stop_seq = resp_split.matched_stop;
     var finish_reason = try anthropicRunFinish(false, matched_stop_seq != null, result.finish_reason);
@@ -1011,9 +1011,9 @@ fn handleAnthropicNonStreaming(
     }
     const final_text: []const u8 = think_split.content;
 
-    // Check for tool calls (`final_text` is already post-think `think_split.content`).
+    // Check for tool calls through the shared dialect-aware chokepoint.
     if (has_tools and shouldParseToolCalls(result.finish_details)) {
-        const found_calls = try parseToolCallsForRequestContent(allocator, final_text, tools_json, allow_parallel_tools);
+        const found_calls = try parseToolCallsFromSplit(allocator, resp_split, rp.dialect, rp.opens_think, tools_json, allow_parallel_tools);
         if (found_calls) |tool_calls| {
             defer {
                 for (tool_calls) |tc| {

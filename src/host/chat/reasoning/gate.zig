@@ -1289,6 +1289,307 @@ test "ReasoningGate text mode: Gemma mid-turn re-open, bare_think foreign immuni
     }
 }
 
+test "ReasoningGate text mode: dialect=null plain, Responses hold_content, trim_after_close, and Anthropic hold_reopened_thought" {
+    const a = testing.allocator;
+
+    // 1. Plain streaming with `dialect = null` (models without a think dialect):
+    //    suppresses all-whitespace lead, skips bare channel markers, handles bare `<think>` and EOS tails.
+    {
+        var g = ReasoningGate.init(.{ .dialect = null, .enable_thinking = false, .split_thinking = true });
+        defer g.deinit(a);
+        const out = try collectGateText(a, &g, &.{
+            .{ 1, "\n  " },
+            .{ 2, "Hello" },
+            .{ 3, " world" },
+        }, &.{});
+        defer a.free(out.reasoning);
+        defer a.free(out.content);
+        try testing.expectEqualStrings("", out.reasoning);
+        try testing.expectEqualStrings("Hello world", out.content);
+    }
+    {
+        var g = ReasoningGate.init(.{ .dialect = null, .enable_thinking = true, .split_thinking = true });
+        defer g.deinit(a);
+        const out = try collectGateText(a, &g, &.{
+            .{ 1, "<think>" },
+            .{ 2, "\nStep 1" },
+            .{ 3, "</thi" },
+            .{ 4, "nk>\n\n" },
+            .{ 5, "Answer." },
+        }, &.{});
+        defer a.free(out.reasoning);
+        defer a.free(out.content);
+        try testing.expectEqualStrings("Step 1", out.reasoning);
+        try testing.expectEqualStrings("Answer.", out.content);
+        try testing.expect(out.closed);
+    }
+    // `dialect = null` with bare unclosed opener at EOS flushes nothing as reasoning or content.
+    {
+        var g = ReasoningGate.init(.{ .dialect = null, .enable_thinking = true, .split_thinking = true });
+        defer g.deinit(a);
+        const out = try collectGateText(a, &g, &.{ .{ 1, "<think>" }, .{ 2, "\n" } }, &.{});
+        defer a.free(out.reasoning);
+        defer a.free(out.content);
+        try testing.expectEqualStrings("", out.reasoning);
+        try testing.expectEqualStrings("", out.content);
+    }
+
+    // 2. Responses `hold_content = true` (tools active): streams leading reasoning deltas live,
+    //    emits zero live content deltas, and retains unbroken `raw_buf` + `reasoning_streamed`.
+    {
+        var g = ReasoningGate.init(.{
+            .dialect = .gemma,
+            .enable_thinking = true,
+            .split_thinking = true,
+            .gated = true,
+            .has_tools = true,
+            .hold_content = true,
+            .keep_reasoning_buf = true,
+            .keep_raw_buf = true,
+            .lead_mode = .trim_after_close,
+        });
+        defer g.deinit(a);
+        const out = try collectGateText(a, &g, &.{
+            .{ 1, "<|channel>thought\n" },
+            .{ 2, "Check weather " },
+            .{ 3, "for Tokyo." },
+            .{ 4, "<channel|>\n" },
+            .{ 5, "<|tool_call>call:get_weather{city:<|\"|>Tokyo<|\"|>}<tool_call|>" },
+        }, &.{});
+        defer a.free(out.reasoning);
+        defer a.free(out.content);
+        try testing.expectEqualStrings("Check weather for Tokyo.", out.reasoning);
+        try testing.expectEqualStrings("", out.content);
+        try testing.expectEqual(out.reasoning.len, g.reasoning_streamed);
+        try testing.expect(std.mem.indexOf(u8, g.raw_buf.items, "<|tool_call>call:get_weather") != null);
+    }
+
+    // 3. `lead_mode = .trim_after_close`: trims leading `\n ` prefix on the first visible chunk
+    //    after a closed thought (both text and atomic), while preserving leading whitespace with no thought.
+    {
+        var g = ReasoningGate.init(.{
+            .dialect = .bare_think,
+            .enable_thinking = true,
+            .prompt_opened_think = true,
+            .split_thinking = true,
+            .lead_mode = .trim_after_close,
+        });
+        defer g.deinit(a);
+        const out = try collectGateText(a, &g, &.{
+            .{ 1, "plan" },
+            .{ 2, "</think>" },
+            .{ 3, "\n\n  Answer" },
+        }, &.{});
+        defer a.free(out.reasoning);
+        defer a.free(out.content);
+        try testing.expectEqualStrings("plan", out.reasoning);
+        try testing.expectEqualStrings("Answer", out.content);
+    }
+    {
+        var g = ReasoningGate.init(.{
+            .dialect = .bare_think,
+            .enable_thinking = false,
+            .split_thinking = false,
+            .lead_mode = .trim_after_close,
+        });
+        defer g.deinit(a);
+        const out = try collectGateText(a, &g, &.{
+            .{ 1, "  indented" },
+        }, &.{});
+        defer a.free(out.reasoning);
+        defer a.free(out.content);
+        try testing.expectEqualStrings("  indented", out.content);
+    }
+    {
+        var g = ReasoningGate.init(.{
+            .dialect = .bare_think,
+            .atomic = .{ .opener = OPENER, .closer = CLOSER },
+            .enable_thinking = true,
+            .prompt_opened_think = true,
+            .lead_mode = .trim_after_close,
+        });
+        defer g.deinit(a);
+        const out = try collectGateText(a, &g, &.{
+            .{ 10, "plan" },
+            .{ CLOSER, "</think>" },
+            .{ 11, "\n\nHi" },
+        }, &.{});
+        defer a.free(out.reasoning);
+        defer a.free(out.content);
+        try testing.expectEqualStrings("plan", out.reasoning);
+        try testing.expectEqualStrings("Hi", out.content);
+    }
+
+    // 4. Anthropic `hold_reopened_thought = true`: after visible content starts, a re-opened
+    //    thought holds back incremental reasoning deltas until its closer arrives, then splits cleanly.
+    {
+        var g = ReasoningGate.init(.{
+            .dialect = .gemma,
+            .enable_thinking = true,
+            .split_thinking = true,
+            .gated = true,
+            .has_tools = true,
+            .hold_reopened_thought = true,
+        });
+        defer g.deinit(a);
+
+        // First block + visible answer flushes normally.
+        for ([_][]const u8{ "<|channel>thought\nFirst<channel|>", "Hello. " }) |tok| {
+            _ = try g.step(a, 1, tok, &.{}, 0);
+        }
+        try testing.expect(g.think_closed and g.content_started);
+
+        // Re-opened thought before its closer must emit ZERO reasoning or content deltas while held.
+        for ([_][]const u8{ "<|channel>thought\n", "Second ", "thought" }) |tok| {
+            const evs = try g.step(a, 2, tok, &.{}, 0);
+            for (evs) |ev| switch (ev) {
+                .reasoning, .reasoning_bulk, .content => return error.TestUnexpectedResult,
+                else => {},
+            };
+        }
+
+        // Once `<channel|>` closes the re-opened thought, reasoning and trailing content emit cleanly.
+        var got_r: std.ArrayList(u8) = .empty;
+        defer got_r.deinit(a);
+        var got_c: std.ArrayList(u8) = .empty;
+        defer got_c.deinit(a);
+        for (try g.step(a, 3, "<channel|>Done.", &.{}, 0)) |ev| switch (ev) {
+            .reasoning, .reasoning_bulk => |s| try got_r.appendSlice(a, s),
+            .content => |s| try got_c.appendSlice(a, s),
+            else => {},
+        };
+        try testing.expectEqualStrings("Second thought", got_r.items);
+        try testing.expectEqualStrings("Done.", got_c.items);
+    }
+}
+
+test "ReasoningGate handler-config table across dialect families (chat, anthropic, responses)" {
+    const a = testing.allocator;
+    const Surface = enum { chat, anthropic, responses };
+    const Case = struct {
+        name: []const u8,
+        dialect: ?Dialect,
+        opens_think: bool,
+        gated: bool,
+        muse_skip: bool = false,
+        tokens: []const []const u8,
+        want_r: []const u8,
+        want_c: []const u8,
+    };
+    const cases = [_]Case{
+        .{
+            .name = "null plain",
+            .dialect = null,
+            .opens_think = false,
+            .gated = false,
+            .tokens = &.{ "<think>", "\nPlan", "</think>", "\n", "42" },
+            .want_r = "Plan",
+            .want_c = "42",
+        },
+        .{
+            .name = "bare_think template-opened gated",
+            .dialect = .bare_think,
+            .opens_think = true,
+            .gated = true,
+            .tokens = &.{ "Think ", "step", "</think>", "\n", "Result" },
+            .want_r = "Think step",
+            .want_c = "Result",
+        },
+        .{
+            .name = "gemma channel plain",
+            .dialect = .gemma,
+            .opens_think = false,
+            .gated = false,
+            .tokens = &.{ "<|channel>", "thought", "\nReason", "<channel|>", "\n", "<|channel>", "\n", "Hi" },
+            .want_r = "Reason",
+            .want_c = "Hi",
+        },
+        .{
+            .name = "harmony gated",
+            .dialect = .harmony,
+            .opens_think = false,
+            .gated = true,
+            .tokens = &.{ "<|channel|>analysis<|message|>", "Plan", "<|end|>", "<|start|>assistant<|channel|>final<|message|>", "Done" },
+            .want_r = "Plan",
+            .want_c = "Done",
+        },
+        .{
+            .name = "muse plain",
+            .dialect = .muse,
+            .opens_think = false,
+            .gated = false,
+            .muse_skip = true,
+            .tokens = &.{ " to=self", "<|message|>", "Plan", "<|eom|>", "<|start|>", "assistant to=user", "<|message|>", "Hi" },
+            .want_r = "Plan",
+            .want_c = "Hi",
+        },
+        .{
+            .name = "inkling plain",
+            .dialect = .inkling,
+            .opens_think = false,
+            .gated = false,
+            .tokens = &.{ "<|message_model|>", "<|content_thinking|>", "Plan", "<|end_message|>", "<|message_model|>", "<|content_text|>", "Ok", "<|end_message|>" },
+            .want_r = "Plan",
+            .want_c = "Ok",
+        },
+    };
+
+    for (cases) |tc| {
+        for ([_]Surface{ .chat, .anthropic, .responses }) |surf| {
+            // Responses never enters gated mode without tools (`hold_content = gated`).
+            const hold_content = surf == .responses and tc.gated;
+            var g = ReasoningGate.init(.{
+                .dialect = tc.dialect,
+                .enable_thinking = true,
+                .prompt_opened_think = tc.opens_think,
+                .split_thinking = true,
+                .gated = tc.gated,
+                .has_tools = tc.gated,
+                .hold_content = hold_content,
+                .hold_reopened_thought = surf == .anthropic,
+                .keep_reasoning_buf = surf == .responses,
+                .keep_raw_buf = surf == .responses,
+                .muse_skip_header = tc.muse_skip,
+                .lead_mode = if (surf == .responses) .trim_after_close else .whole_token,
+            });
+            defer g.deinit(a);
+
+            var r: std.ArrayList(u8) = .empty;
+            defer r.deinit(a);
+            var c: std.ArrayList(u8) = .empty;
+            defer c.deinit(a);
+            for (tc.tokens, 0..) |tok, i| {
+                for (try g.step(a, @intCast(i + 1), tok, &.{}, 0)) |ev| switch (ev) {
+                    .reasoning, .reasoning_bulk => |s| try r.appendSlice(a, s),
+                    .content => |s| try c.appendSlice(a, s),
+                    else => {},
+                };
+            }
+            for (try g.finish(a)) |ev| switch (ev) {
+                .reasoning, .reasoning_bulk => |s| try r.appendSlice(a, s),
+                .content => |s| try c.appendSlice(a, s),
+                else => {},
+            };
+            if (tc.gated and !hold_content) {
+                const tail = try g.endTail(a);
+                defer tail.deinit(a);
+                while (nextUnstreamedCleanReasoning(tail.reasoning, &g.reasoning_streamed, tc.dialect)) |rest| {
+                    try r.appendSlice(a, rest);
+                }
+                try c.appendSlice(a, tail.content);
+            }
+            try testing.expectEqualStrings(tc.want_r, r.items);
+            if (hold_content) {
+                try testing.expectEqualStrings("", c.items);
+                const split = splitThinkBlockFor(g.raw_buf.items, true, tc.opens_think, tc.dialect);
+                try testing.expectEqualStrings(tc.want_c, split.content);
+            } else {
+                try testing.expectEqualStrings(tc.want_c, c.items);
+            }
+        }
+    }
+}
+
 test "endReasoning: what followed a closed thought is never resent as reasoning" {
     const plan = "1. call the tool<channel|><|tool_call>call:f{}<tool_call|>";
     try testing.expectEqualStrings("", endReasoning(plan, "1. call the tool", false, true, null));

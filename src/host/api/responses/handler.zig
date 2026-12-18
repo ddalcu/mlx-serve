@@ -1119,7 +1119,9 @@ fn handleResponsesInner(
             stream_split = try splitFromStreamGate(allocator, &gate, !has_tools);
         }
         result = ts.generationResult(
-            try gate.raw_buf.toOwnedSlice(allocator),
+            // Unconstrained streams already moved text into `stream_split`; only the constrained
+            // fallback reads `result.text` via `splitNonStreamResponse` below.
+            if (constrained_proto) try gate.raw_buf.toOwnedSlice(allocator) else try allocator.alloc(u8, 0),
             try token_ids_buf.toOwnedSlice(allocator),
             if (gate.stopped) "stop" else ts.finish_reason,
             if (delivery) |d| d.payload_byte else null,
@@ -1145,7 +1147,7 @@ fn handleResponsesInner(
     // ── apply stop sequences & split thinking ──
     var finish_reason = result.finish_reason;
     var owned_split: ?SplitResponse = if (stream_split == null)
-        try splitNonStreamResponse(allocator, lm, tok, result.text, result.emittedIds(), false, sampling, result.constraint_payload_byte, stop_sequences.items, enable_thinking, rp, !has_tools)
+        try splitNonStreamResponse(allocator, lm, tok, result.text, result.emittedIds(), false, sampling, result.constraint_payload_byte, stop_sequences.items, enable_thinking, rp, active_has_tools, !has_tools)
     else
         null;
     defer if (owned_split) |*sp| sp.deinit(allocator);

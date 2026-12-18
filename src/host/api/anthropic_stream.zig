@@ -829,52 +829,56 @@ test "Anthropic SSE emitters: zero heap allocations on normal tokens, bit-exact 
 test "Anthropic streaming: EOS tail flush handles unconsumed opener and re-opened thought" {
     const a = testing.allocator;
     const capture = @import("../media_jobs/plugin/test_conn.zig").capture;
+    const drive = struct {
+        fn run(conn: *Conn, al: std.mem.Allocator, tokens: []const []const u8) !void {
+            var idx: u32 = 0;
+            var thinking_open = false;
+            var text_open = false;
+            var g = chat_mod.ReasoningGate.init(.{
+                .dialect = null,
+                .enable_thinking = true,
+                .split_thinking = true,
+            });
+            defer g.deinit(al);
+            for (tokens, 0..) |tok, i| {
+                for (try g.step(al, @intCast(i + 1), tok, &.{}, 0)) |ev| switch (ev) {
+                    .reasoning, .reasoning_bulk => |r| try sendAnthropicThinking(al, conn, &idx, &thinking_open, &text_open, r),
+                    .thought_closed, .budget_exhausted => try endAnthropicThinking(al, conn, &idx, &thinking_open),
+                    .content => |c| {
+                        if (!text_open) {
+                            try openAnthropicTextBlock(conn, idx);
+                            text_open = true;
+                        }
+                        try emitAnthropicTextDelta(al, conn, idx, c);
+                    },
+                    .lps_sent, .lps_drop_pending, .lps_skip_to_content => {},
+                };
+            }
+            for (try g.finish(al)) |ev| switch (ev) {
+                .reasoning, .reasoning_bulk => |r| try sendAnthropicThinking(al, conn, &idx, &thinking_open, &text_open, r),
+                .thought_closed, .budget_exhausted => try endAnthropicThinking(al, conn, &idx, &thinking_open),
+                .content => |c| {
+                    if (!text_open) {
+                        try openAnthropicTextBlock(conn, idx);
+                        text_open = true;
+                    }
+                    try emitAnthropicTextDelta(al, conn, idx, c);
+                },
+                .lps_sent, .lps_drop_pending, .lps_skip_to_content => {},
+            };
+        }
+    }.run;
 
     // 1. Bare re-opened opener before EOS flushes nothing and never opens a thinking block.
     {
-        const raw = try capture(a, struct {
-            fn run(conn: *Conn, al: std.mem.Allocator) !void {
-                var idx: u32 = 0;
-                var thinking_open = false;
-                var text_open = false;
-                const buf = "<|channel>thought\n";
-                if (chat_mod.streamTailIsReasoning(true, false, true)) {
-                    const tail_rc = chat_mod.stripLeadingThinkOpenerForEos(buf, null);
-                    var cur: usize = 0;
-                    while (chat_mod.nextCleanReasoningChunk(tail_rc, &cur, null)) |chunk| {
-                        try ensureAnthropicThinkingOpen(al, conn, &idx, &thinking_open, &text_open);
-                        try emitAnthropicThinkingDelta(al, conn, idx, chunk);
-                    }
-                }
-                if (thinking_open) try closeAnthropicThinkingBlock(al, conn, idx);
-            }
-        }.run, .{a});
+        const raw = try capture(a, drive, .{ a, &[_][]const u8{ "<|channel>", "thought", "\n" } });
         defer a.free(raw);
         try testing.expectEqualStrings("", raw);
     }
 
-    // 2. `.reopen_thought` tail with reasoning before EOS closes text block and flushes thinking cleanly.
+    // 2. Re-opened thought tail with reasoning before EOS closes text block and flushes thinking cleanly.
     {
-        const raw = try capture(a, struct {
-            fn run(conn: *Conn, al: std.mem.Allocator) !void {
-                var idx: u32 = 0;
-                var thinking_open = false;
-                var text_open = false;
-                try openAnthropicTextBlock(conn, idx);
-                text_open = true;
-                try emitAnthropicTextDelta(al, conn, idx, "Answer 1.");
-                const buf = "<|channel>thought\nSecond.";
-                if (chat_mod.streamTailIsReasoning(true, false, true)) {
-                    const tail_rc = chat_mod.stripLeadingThinkOpenerForEos(buf, null);
-                    var cur: usize = 0;
-                    while (chat_mod.nextCleanReasoningChunk(tail_rc, &cur, null)) |chunk| {
-                        try ensureAnthropicThinkingOpen(al, conn, &idx, &thinking_open, &text_open);
-                        try emitAnthropicThinkingDelta(al, conn, idx, chunk);
-                    }
-                }
-                if (thinking_open) try closeAnthropicThinkingBlock(al, conn, idx);
-            }
-        }.run, .{a});
+        const raw = try capture(a, drive, .{ a, &[_][]const u8{ "Answer 1.", "<|channel>", "thought", "\nSecond." } });
         defer a.free(raw);
         try testing.expect(std.mem.indexOf(u8, raw, "<|channel>thought") == null);
         try testing.expect(std.mem.indexOf(u8, raw, "\"thinking\":\"Second.\"") != null);

@@ -23,7 +23,7 @@ src/host/api/chat_stream.zig	parseToolCallsFromPlan(allocator, tool_plan, dialec
 src/host/api/anthropic_stream.zig	parseToolCallsFromPlan(allocator, tool_plan, dialect, rp.opens_think and !gate.think_closed,	every surface parses tool calls from the text left after a template-opened thought, never the raw generation
 src/host/api/chat_completions.zig	parseToolCallsFromSplit(allocator, resp_split, rp.dialect, rp.opens_think,	every surface parses tool calls from the text left after a template-opened thought, never the raw generation
 src/host/api/responses/handler.zig	parseToolCallsFromSplit(allocator, resp_split, dialect, opens_think,	every surface parses tool calls from the text left after a template-opened thought, never the raw generation
-src/host/api/anthropic.zig	const final_text: []const u8 = think_split.content;	every surface parses tool calls from the text left after a template-opened thought, never the raw generation
+src/host/api/anthropic.zig	parseToolCallsFromSplit(allocator, resp_split, rp.dialect, rp.opens_think,	every surface parses tool calls from the text left after a template-opened thought, never the raw generation
 src/host/api/*.zig	!parseToolCallsForRequest(allocator, gen_text,	every surface parses tool calls from the text left after a template-opened thought, never the raw generation
 src/engines/mlx/*.zig	sleep_inhibit.setActive(holdsSleepWhileParked(sch));	the inference loop drops the sleep assertion before it parks
 src/engines/mlx/scheduler.zig	coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path)	the cold-load LoadRequest re-applies the retained launch settings

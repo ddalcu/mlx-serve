@@ -1131,7 +1131,7 @@ fn handleNonStreamingGeneration(
     // still shows up here is real work the client gets to see.
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
     const rp = resolveReasoningPolicy(allocator, lm, tok, prompt_ids, enable_thinking, constrained_proto or speech != null);
-    var resp_split = try splitNonStreamResponse(allocator, lm, tok, result.text, result.emittedIds(), result.logprobs != null, sampling, result.constraint_payload_byte, stop_sequences, enable_thinking, rp, !has_tools);
+    var resp_split = try splitNonStreamResponse(allocator, lm, tok, result.text, result.emittedIds(), result.logprobs != null, sampling, result.constraint_payload_byte, stop_sequences, enable_thinking, rp, has_tools, !has_tools);
     defer resp_split.deinit(allocator);
 
     const final_text: []const u8 = resp_split.final_text;
