@@ -1094,7 +1094,7 @@ test "StreamingTokenStream.finalize: a cancelled stream reports the timings the 
         fn run(st: *Stream) void {
             crt.sleepMs(20);
             const stats: abi.Stats = .{ .prefill_ns = 5_000_000, .decode_ns = 40_000_000 };
-            const sk = st.sink();
+            const sk = st.sink(null);
             _ = sk.event(sk.ctx, 0, &abi.Event{ .kind = .finished, .reason = .cancelled, .stats = &stats });
         }
     }.run, .{s});

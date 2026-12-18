@@ -377,7 +377,7 @@ pub const Running = struct {
         const stream = try Stream.create(sch.allocator, sch.io);
         errdefer stream.release();
         var q = p;
-        q.sink = stream.sink();
+        q.sink = stream.sink(if (sch.metrics) |m| &m.generation_tokens_decoded_total else null);
         if (q.return_progress) {
             // Wire the request's flag to its embedded cell; the engine publishes
             // through the slot's pointer copy.

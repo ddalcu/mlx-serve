@@ -64,7 +64,7 @@ pub fn parseGemma4ToolCall(allocator: std.mem.Allocator, content: []const u8, in
     // Convert Gemma 4 custom format to JSON:
     // {key:<|"|>value<|"|>,key2:<|"|>value2<|"|>} → {"key":"value","key2":"value2"}
     const json = convertGemma4ArgsToJson(allocator, args_str, input_truncated) orelse {
-        log.info("  [tool-parse] convertGemma4ArgsToJson FAILED for: {s}\n", .{args_str[0..@min(args_str.len, 200)]});
+        log.debug("  [tool-parse] convertGemma4ArgsToJson FAILED for: {s}\n", .{args_str[0..@min(args_str.len, 200)]});
         return null;
     };
     return .{

@@ -7,6 +7,7 @@ const std = @import("std");
 const abi = @import("../../abi/engine.zig");
 const logprob = @import("../../sdk/request/logprob.zig");
 const ConstraintSpan = @import("../../sdk/grammar/protocol.zig").ConstraintSpan;
+const Counter = @import("../metrics/metrics.zig").Counter;
 const crt = @import("../../sdk/util/crt.zig");
 const params_mod = @import("../gpu_thread/params.zig");
 
@@ -56,6 +57,7 @@ pub const Stream = struct {
     prompt_len: usize = 0,
     prompt_tokens: u32 = 0,
     completion_tokens: u32 = 0,
+    decoded_counter: ?*Counter = null,
     cached_tokens: u32 = 0,
     /// This request's prefill-progress cell (inert unless `return_progress`).
     /// Embedded so the cell cannot outlive the stream it belongs to.
@@ -108,8 +110,9 @@ pub const Stream = struct {
     }
 
     /// The sink an engine fills this stream through.
-    pub fn sink(self: *Stream) abi.Sink {
-        return .{ .ctx = self, .event = onEvent };
+    pub fn sink(self: *Stream, decoded: ?*Counter) abi.Sink {
+        self.decoded_counter = decoded;
+        return .{ .ctx = self, .event = if (decoded != null) onMeteredEvent else onEvent };
     }
 
     /// Record the reasoning→payload boundary, visible no later than the token that carries it.
@@ -273,6 +276,15 @@ pub const Stream = struct {
     }
 };
 
+// Select this sink once at submit so metrics-off requests do no accounting on the token path.
+fn onMeteredEvent(ctx: *anyopaque, request: u64, ev: *const abi.Event) callconv(.c) abi.Action {
+    if (ev.kind == .tokens) {
+        const s: *Stream = @ptrCast(@alignCast(ctx));
+        s.decoded_counter.?.add(ev.tokens.len);
+    }
+    return onEvent(ctx, request, ev);
+}
+
 /// The engine's thread: writes the event into the stream. `prefilled` and `tokens` before `finished`, which is last.
 pub fn onEvent(ctx: *anyopaque, _: u64, ev: *const abi.Event) callconv(.c) abi.Action {
     const s: *Stream = @ptrCast(@alignCast(ctx));
@@ -425,4 +437,21 @@ test "stream: awaitFinished waits for a cancelled request's finished and its tim
     defer c.release();
     c.cancel();
     try testing.expect(!c.awaitFinished(10));
+}
+
+test "stream: decoded tokens count before finish and survive cancellation or failure" {
+    var decoded = Counter.init();
+    for ([_]abi.Reason{ .length, .cancelled, .failed }) |reason| {
+        const s = try Stream.create(testing.allocator, testing.io);
+        defer s.release();
+        s.engineHolds();
+        const sk = s.sink(&decoded);
+        const before = decoded.load();
+        _ = sk.event(sk.ctx, 0, &.{ .kind = .prefilled, .prompt_tokens = 7 });
+        _ = sk.event(sk.ctx, 0, &.{ .kind = .tokens, .tokens = abi.span(u32, &.{ 4, 5 }) });
+        try testing.expectEqual(before + 2, decoded.load());
+        if (reason == .cancelled) s.cancel();
+        _ = sk.event(sk.ctx, 0, &.{ .kind = .finished, .reason = reason });
+        try testing.expectEqual(before + s.completion_tokens, decoded.load());
+    }
 }
