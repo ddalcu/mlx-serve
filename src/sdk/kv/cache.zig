@@ -820,7 +820,7 @@ pub const KVCache = struct {
     /// `keep` rows (up to one drop block more) across and ignores the request's reservation, which sizes a full buffer.
     fn planGrow(self: *const KVCache, entry: *const KVCacheEntry, new_len: usize) ?Grow {
         const rows = entry.offset - entry.base;
-        const oversized = self.restoredOversized(entry, new_len);
+        const oversized = restoredOversized(entry);
         if (entry.initialized and !oversized and rows + new_len <= bufferCapacity(entry.keys)) return null;
         const drop: usize = if (entry.initialized and entry.keep > 0 and rows > entry.keep) (rows - entry.keep) / ring_drop_align * ring_drop_align else 0;
         const kept: usize = if (entry.initialized) rows - drop else 0;
