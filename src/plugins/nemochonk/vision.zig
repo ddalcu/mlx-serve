@@ -386,6 +386,8 @@ pub const VisionTower = struct {
             const up = try L.w3.forward(&sc, f_in);
             const ff = try L.w2.forward(&sc, try sc.mul(g1_act, up));
             x = try sc.add(x, ff);
+            // The lazy graph owns its inputs. Extra handles pin every block's buffers at eval.
+            sc.releaseExcept(&.{ x, rope.cos, rope.sin });
         }
 
         if (trace) |tr| {
