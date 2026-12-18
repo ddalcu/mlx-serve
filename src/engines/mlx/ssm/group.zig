@@ -153,6 +153,24 @@ pub const PersistentSsmGroup = struct {
         return self.live and self.verify_phase == .deferred_ssm and self.deferred_rollback_idx.ctx != null;
     }
 
+    /// Bytes currently held by this group's transient speculative verify captures (`spec_state_seq`,
+    /// `spec_conv_input`, `spec_ple_input`). Already counted in `active_mem`, so `groupMaxRows` adds
+    /// them back before sizing rotating state to avoid flapping after each verify round.
+    pub fn liveSpecCaptureBytes(self: *const PersistentSsmGroup) u64 {
+        if (!self.live) return 0;
+        var total: u64 = 0;
+        for (self.layers) |*m| {
+            inline for (.{ m.spec_state_seq, m.spec_conv_input, m.spec_ple_input }) |arr| {
+                if (arr.ctx != null) total +|= @as(u64, mlx.mlx_array_size(arr)) * @as(u64, mlx.mlx_array_itemsize(arr));
+            }
+        }
+        return total;
+    }
+
+    pub fn raiseSpecPoolCap(self: *PersistentSsmGroup) void {
+        ssmGroupRaisePoolCap(self);
+    }
+
     pub fn matches(self: *const PersistentSsmGroup, ctxs: []const *ForwardCtx) bool {
         if (!self.live or self.n != ctxs.len or self.n_live != self.n) return false;
         for (ctxs, 0..) |c, i| {
@@ -398,7 +416,6 @@ fn ssmGroupAdopt(
         }
     }
     ssmBindSlotRefs(group, ctxs);
-    ssmGroupRaisePoolCap(group);
 }
 
 /// Copies of a group's recurrent state alive at once: two rotating generations of `ssm_state` plus
@@ -1010,6 +1027,7 @@ fn ssmRepackMembers(
         new_gens[j] = mem.gen;
         new_entries[j] = mem.entries;
     }
+    const old_n = group.n;
     const old_layers = group.layers;
     const old_keys = group.keys;
     const old_gens = group.gens;
@@ -1038,7 +1056,9 @@ fn ssmRepackMembers(
             e.member_gen = mem.gen;
         }
     }
-    ssmGroupRaisePoolCap(group);
+    if (group.pool_cap_held) {
+        if (n <= old_n) ssmGroupRaisePoolCap(group) else group.releasePoolCap();
+    }
 }
 
 /// Tombstones row `r` in O(1) without repacking the remaining members; the next
@@ -2902,9 +2922,13 @@ test "persistent group drain releases pool cap to pre-burst level, serves solo +
     var group_b: PersistentSsmGroup = .{};
     defer group_b.deinit();
 
-    // Burst 1: bind 4 slots into group_a; cap raises, and a concurrent 10-token request still fits.
+    // Burst 1: plain S=1 bind leaves the pool cap alone; raising for speculative verify holds it
+    // while a concurrent 10-token request still fits.
     const all4 = [_]*ForwardCtx{ &slots_a[0].ctx, &slots_a[1].ctx, &slots_a[2].ctx, &slots_a[3].ctx };
     _ = try ssmBindTickState(alloc, s, &group_a, &all4, kinds, true);
+    try std.testing.expect(!group_a.pool_cap_held);
+    try std.testing.expectEqual(@as(u64, 0), pool.warmPoolReserveBytes());
+    group_a.raiseSpecPoolCap();
     try std.testing.expect(group_a.pool_cap_held);
     try std.testing.expect(capNow.read() > pre_burst_cap);
     try std.testing.expect(pool.warmPoolReserveBytes() > 0);
@@ -2932,6 +2956,7 @@ test "persistent group drain releases pool cap to pre-burst level, serves solo +
     const burst2_bill = admit.prefillAdmissionBill(&cfg, 256, 256, null, null, .{});
     try std.testing.expect(burst2_bill.fits());
     _ = try ssmBindTickState(alloc, s, &group_a, &all4, kinds, true);
+    group_a.raiseSpecPoolCap();
     try std.testing.expect(group_a.pool_cap_held);
     try std.testing.expect(capNow.read() > pre_burst_cap);
     try std.testing.expect(pool.warmPoolReserveBytes() > 0);
@@ -2939,6 +2964,7 @@ test "persistent group drain releases pool cap to pre-burst level, serves solo +
     // Multi-owner: bind sibling group_b, then drain group_a to 0 via releaseCtx; group_b stays raised.
     const pair_b = [_]*ForwardCtx{ &slots_b[0].ctx, &slots_b[1].ctx };
     _ = try ssmBindTickState(alloc, s, &group_b, &pair_b, kinds, true);
+    group_b.raiseSpecPoolCap();
     try std.testing.expect(group_b.pool_cap_held);
     for (0..4) |i| try ssmGroupReleaseCtx(&group_a, s, &slots_a[i].ctx);
     try std.testing.expect(!group_a.live);
@@ -2952,4 +2978,20 @@ test "persistent group drain releases pool cap to pre-burst level, serves solo +
     try std.testing.expect(!group_b.pool_cap_held);
     try std.testing.expectEqual(pre_burst_cap, capNow.read());
     try std.testing.expectEqual(@as(u64, 0), pool.warmPoolReserveBytes());
+
+    // Growing a raised group via a plain repack (2 -> 4 rows) drops the verify pool raise.
+    const pair_a = [_]*ForwardCtx{ &slots_a[0].ctx, &slots_a[1].ctx };
+    _ = try ssmBindTickState(alloc, s, &group_a, &pair_a, kinds, true);
+    group_a.raiseSpecPoolCap();
+    try std.testing.expect(group_a.pool_cap_held);
+    _ = try ssmBindTickState(alloc, s, &group_a, &all4, kinds, true);
+    try std.testing.expect(!group_a.pool_cap_held);
+    try std.testing.expectEqual(@as(u64, 0), pool.warmPoolReserveBytes());
+
+    // liveSpecCaptureBytes reports transient verify captures on the live group and 0 when cleared.
+    try std.testing.expectEqual(@as(u64, 0), group_a.liveSpecCaptureBytes());
+    group_a.layers[0].spec_state_seq = try ssmTickDummyArr(s, 1.0, 4);
+    try std.testing.expectEqual(@as(u64, 1 * 2 * 2 * 2 * 4), group_a.liveSpecCaptureBytes());
+    group_a.clear();
+    try std.testing.expectEqual(@as(u64, 0), group_a.liveSpecCaptureBytes());
 }

@@ -875,6 +875,7 @@ fn gdnDecodeFoldParityCase(s: mlx.mlx_stream, dt: mlx.mlx_dtype, st: mlx.mlx_dty
 
 test "gdn_decode: recurSeqFold and recurSeq decline inputs whose width the kernel would misread" {
     if (!mlx.metalKernelsAvailable()) return error.SkipZigTest; // Metal fusions
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0xDEC1);
     const rnd = prng.random();

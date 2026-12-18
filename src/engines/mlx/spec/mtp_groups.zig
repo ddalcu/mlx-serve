@@ -35,7 +35,6 @@ const publishSpeculativeBlock = @import("wiring.zig").publishSpeculativeBlock;
 const loopGuardTick = @import("../loop_stop.zig").loopGuardTick;
 const ssmGroupMaxRows = @import("../ssm/group.zig").ssmGroupMaxRows;
 const prefillHeadroomNow = @import("../admission/prefill_chunk.zig").prefillHeadroomNow;
-const pool = @import("../../../mlx/pool.zig");
 const ssmGroupDeferSsmRollback = @import("../ssm/group.zig").ssmGroupDeferSsmRollback;
 const ssmGroupFlushVerifyRollback = @import("../ssm/group.zig").ssmGroupFlushVerifyRollback;
 
@@ -359,12 +358,18 @@ fn plannerOwn(xfm: *Transformer, gen: *Generator) void {
     gen.mtp_planner_owned = true;
 }
 
+/// Pure row bound for a speculative group: `headroom_now` (`ceiling - active`) already includes
+/// MLX's reclaimable pool, so we only add back the live group's own transient verify captures
+/// (`spec_state_seq` etc.) sitting in `active` between rounds to prevent per-tick flapping.
+pub fn specGroupMaxRows(row_ssm_bytes: u64, headroom_now: u64, spec_live_bytes: u64) usize {
+    return ssmGroupMaxRows(row_ssm_bytes, headroom_now +| spec_live_bytes);
+}
+
 /// Rows a speculative group may hold: its rotating recurrent state must fit beside the batch's KV, and
-/// rows past that decode as a plain batch. The warm pool a live group already parked counts as headroom,
-/// so a fitting group never shrinks its own allowance.
+/// rows past that decode as a plain batch.
 fn groupMaxRows(xfm: *const Transformer) usize {
-    const headroom = prefillHeadroomNow(&xfm.config, 0) +| pool.warmPoolReserveBytes();
-    return ssmGroupMaxRows(xfm.config.ssmCheckpointBytes(), headroom);
+    const spec_live: u64 = if (xfm.qwen4Trunk()) |qt| qt.ssm_group.liveSpecCaptureBytes() else xfm.ssm_group.liveSpecCaptureBytes();
+    return specGroupMaxRows(xfm.config.ssmCheckpointBytes(), prefillHeadroomNow(&xfm.config, 0), spec_live);
 }
 
 pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
@@ -568,7 +573,7 @@ pub fn mtpCrowdThresholdFor(slot: *const Slot) usize {
     if (slot.model.transformer) |t| {
         if (!t.hasRecurrentLayers()) return 2;
         if (mtpRoundsStaySolo(slot)) return 3;
-        if (t.qwen4Trunk()) |qt| if (qt.qwen4_mtp != null) return @max(2, @min(MAX_BATCH_GROUP, groupMaxRows(t))) + 1;
+        if (t.qwen4Trunk()) |qt| if (qt.qwen4_mtp != null) return @max(1, @min(MAX_BATCH_GROUP, groupMaxRows(t))) + 1;
     }
     return if (mtpRoundsStaySolo(slot)) 3 else mtpCrowdThreshold();
 }
@@ -1263,6 +1268,7 @@ test "mtpCrowdThresholdFor: Qwen4 with MTP head lifts the crowd cap while preser
     };
     var q4_model: qwen4_plugin.Model = undefined;
     q4_model.trunk.qwen4_mtp = @as(Qwen4Mtp, undefined);
+    q4_model.trunk.ssm_group = .{};
     var bound: plugin_driver.Bound = .{
         .table = &qwen4_plugin.table,
         .model = &q4_model,
@@ -1272,8 +1278,40 @@ test "mtpCrowdThresholdFor: Qwen4 with MTP head lifts the crowd cap while preser
     xfm.config.plugin = &q4_binding;
     try testing.expectEqual(@as(usize, MAX_BATCH_GROUP + 1), mtpCrowdThresholdFor(&slot));
 
+    // Under tight memory (`groupMaxRows <= 1`), the crowd threshold drops to 2 so pairs stay plain.
+    const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
+    const saved_ovr = memory_ceiling.overrides().*;
+    defer memory_ceiling.overrides().* = saved_ovr;
+    const saved_cfg = xfm.config;
+    defer xfm.config = saved_cfg;
+    xfm.config.num_hidden_layers = 40;
+    xfm.config.full_attention_interval = 4;
+    xfm.config.linear_num_key_heads = 16;
+    xfm.config.linear_num_value_heads = 32;
+    xfm.config.linear_key_head_dim = 128;
+    xfm.config.linear_value_head_dim = 128;
+    xfm.config.linear_conv_kernel_dim = 4;
+    xfm.config.ssm_state_f32 = true;
+    memory_ceiling.overrides().* = .{
+        .device_working_set = 22 << 30,
+        .static_ceiling = 22 << 30,
+        .machine_free = .{ .request = 0, .idle = 0 },
+    };
+    try testing.expectEqual(@as(usize, 2), mtpCrowdThresholdFor(&slot));
+
     q4_model.trunk.qwen4_mtp = null;
     try testing.expectEqual(mtpCrowdThreshold(), mtpCrowdThresholdFor(&slot));
+}
+
+test "specGroupMaxRows stays invariant when live verify captures sit in active memory" {
+    const GB: u64 = 1 << 30;
+    const row: u64 = 63 << 20;
+    const base_headroom: u64 = 8 * GB;
+    const spec_capture: u64 = 2 * GB;
+    // Before verify: 8 GB headroom -> 8 rows. After verify allocates 2 GB of spec_state_seq,
+    // headroom_now drops to 6 GB, and adding back only `spec_capture` keeps the bound at 8.
+    try testing.expectEqual(@as(usize, 8), specGroupMaxRows(row, base_headroom, 0));
+    try testing.expectEqual(@as(usize, 8), specGroupMaxRows(row, base_headroom - spec_capture, spec_capture));
 }
 
 test "group cost geometry rejects partial rounds and keeps complete cache formats" {
