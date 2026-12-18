@@ -2236,14 +2236,18 @@ test "nemochonk vision: Pixtral peak memory stays bounded as layers repeat" {
     for ([_]usize{ 4, layers.len }, &peaks) |depth, *peak| {
         tower.layers = layers[0..depth];
         _ = mlx.mlx_array_free(try tower.forward(pixels, 32, 32));
+        _ = mlx.mlx_synchronize(s);
+        _ = mlx.mlx_clear_cache();
         var base: usize = 0;
         try mlx.check(mlx.mlx_get_active_memory(&base));
         try mlx.check(mlx.mlx_reset_peak_memory());
         const out = try tower.forward(pixels, 32, 32);
         defer _ = mlx.mlx_array_free(out);
+        _ = mlx.mlx_synchronize(s);
         try mlx.check(mlx.mlx_get_peak_memory(peak));
         peak.* -|= base;
     }
     std.debug.print("[pixtral] peak bytes: 4 layers {d}, 24 layers {d}\n", .{ peaks[0], peaks[1] });
+    try testing.expect(peaks[0] > 0);
     try testing.expect(peaks[1] < 3 * peaks[0]);
 }
