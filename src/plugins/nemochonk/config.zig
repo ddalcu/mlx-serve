@@ -684,7 +684,6 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
             .mtp_default_depth = @intCast(mc.depth),
             .mtp_layout = .in_checkpoint,
             .head_reads_final_norm = true,
-            .policy = .{ .mtp_group_solo = true },
         } else .{},
         .chat = .{
             .thinking_default = .on,

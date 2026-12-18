@@ -63,10 +63,6 @@ pub const Linear = struct {
     pub fn forward(self: *const Linear, sc: *Scope, x: Array) !Array {
         if (self.s.ctx != null) {
             const sh = mlx.getShape(x);
-            if (sh.len == 3 and sh[0] > 1 and sh[1] == 1 and self.mode == .affine) {
-                const rowqmv = @import("../../sdk/blocks/qmm/rowqmv.zig");
-                if (try rowqmv.qmv(x, self.w, self.s, self.b, self.bits, self.group_size, sc.s)) |y| return sc.keep(y);
-            }
             const solo = self.bits == 8 and self.group_size == 64 and soloLatent(device.device(), sh, mlx.getShape(self.w)[0]);
             return sc.keep(try qmatmulProjected(x, self.w, self.s, self.b, self.bits, self.group_size, self.mode, solo, sc.s));
         }

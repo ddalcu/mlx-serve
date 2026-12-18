@@ -661,56 +661,60 @@ const MxUp = struct {
     }
 };
 
-/// Shape: rows the tokens (8 a launch), n the vocabulary rows, k the hidden size.
-const LmHead = struct {
-    pub const Params = struct {};
+/// Shape: rows the tokens (1..8 small or 9..24 wide a launch), n the vocabulary rows, k the hidden size.
+fn LmHead(comptime wide: bool) type {
+    return struct {
+        pub const Params = struct {};
 
-    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
-        if (s.rows == 0 or s.rows > 8 or s.n == 0 or s.k < 8 or s.k % 4 != 0) return null;
-        var g = metal.Geometry{ .grid = .{ 256, ci((s.n + 15) / 16), 1 }, .tg = .{ 256, 1, 1 } };
-        g.out(&.{ ci(s.rows), ci(s.n) }, .float32);
-        g.dtype("XT", act);
-        g.int("M", s.rows);
-        g.int("K", s.k);
-        return g;
-    }
-
-    pub fn fill(c: anytype, f: Fill, rng: std.Random) !void {
-        const k = c.shape.k;
-        const x = try c.add(act, &.{ c.shape.rows, k });
-        const w = try c.add(.bfloat16, &.{ c.shape.n, k });
-        (try c.add(.int32, &.{}))[0] = @floatFromInt(c.shape.n);
-        kit.uniform(rng, x, -2, 2);
-        kit.uniform(rng, w, -0.05, 0.05);
-        switch (f) {
-            .random => {},
-            .nonfinite => kit.plantRows(x, c.shape.rows, k),
-            .stress => {
-                try v41.stressDot(rng, x[0..k], w, c.shape.n, k, 64, 7, c.scratch());
-                for (1..c.shape.rows) |r| @memcpy(x[r * k ..][0..k], x[0..k]);
-            },
+        pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+            const max_r: usize = if (wide) 24 else 8;
+            const tile_n: usize = if (wide) 8 else 16;
+            if (s.rows == 0 or s.rows > max_r or s.n == 0 or s.k < 8 or s.k % 4 != 0) return null;
+            var g = metal.Geometry{ .grid = .{ 256, ci((s.n + tile_n - 1) / tile_n), 1 }, .tg = .{ 256, 1, 1 } };
+            g.out(&.{ ci(s.rows), ci(s.n) }, .float32);
+            g.dtype("XT", act);
+            g.int("M", s.rows);
+            g.int("K", s.k);
+            return g;
         }
-    }
 
-    pub fn count(_: Params, s: Shape) usize {
-        return s.rows * s.n;
-    }
+        pub fn fill(c: anytype, f: Fill, rng: std.Random) !void {
+            const k = c.shape.k;
+            const x = try c.add(act, &.{ c.shape.rows, k });
+            const w = try c.add(.bfloat16, &.{ c.shape.n, k });
+            (try c.add(.int32, &.{}))[0] = @floatFromInt(c.shape.n);
+            kit.uniform(rng, x, -2, 2);
+            kit.uniform(rng, w, -0.05, 0.05);
+            switch (f) {
+                .random => {},
+                .nonfinite => kit.plantRows(x, c.shape.rows, k),
+                .stress => {
+                    try v41.stressDot(rng, x[0..k], w, c.shape.n, k, 64, 7, c.scratch());
+                    for (1..c.shape.rows) |r| @memcpy(x[r * k ..][0..k], x[0..k]);
+                },
+            }
+        }
 
-    pub fn compute(c: anytype, out: []f64, mag: []f64, sum: Sum) !void {
-        const k = c.shape.k;
-        const t = try c.scratch().alloc(f64, k);
-        defer c.scratch().free(t);
-        for (0..c.shape.rows) |m| for (0..c.shape.n) |v| {
-            for (t, 0..) |*p, i| p.* = c.in(0)[m * k + i] * c.in(1)[v * k + i];
-            out[m * c.shape.n + v] = sum.of(t);
-            for (t) |p| mag[m * c.shape.n + v] += @abs(p);
-        };
-    }
+        pub fn count(_: Params, s: Shape) usize {
+            return s.rows * s.n;
+        }
 
-    pub fn shipped(c: anytype, sc: *Scope, o: *Outs) !void {
-        o.add(try kernels.lmHeadBf16F32(sc, c.args[0], c.args[1]));
-    }
-};
+        pub fn compute(c: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+            const k = c.shape.k;
+            const t = try c.scratch().alloc(f64, k);
+            defer c.scratch().free(t);
+            for (0..c.shape.rows) |m| for (0..c.shape.n) |v| {
+                for (t, 0..) |*p, i| p.* = c.in(0)[m * k + i] * c.in(1)[v * k + i];
+                out[m * c.shape.n + v] = sum.of(t);
+                for (t) |p| mag[m * c.shape.n + v] += @abs(p);
+            };
+        }
+
+        pub fn shipped(c: anytype, sc: *Scope, o: *Outs) !void {
+            o.add(try kernels.lmHeadBf16F32(sc, c.args[0], c.args[1]));
+        }
+    };
+}
 
 /// A lane's fma chain (four products an iteration, a stride of 128), then the 32-lane tree.
 fn depthLm(s: Shape) usize {
@@ -953,6 +957,7 @@ const write_l = launch("nemochonk_wide_write", &.{ "r_streams", "u", "ret", "w_w
 const relu2_l = launch("nemochonk_clamped_relu2", &.{ "z", "params", "N_elem" }, &.{"out"}, kernels.CLAMPED_RELU2_SOURCE, "", true, 0, 1024);
 const mx_up_l = launch("nemochonk_mx_up", &.{ "x", "w", "s", "ids" }, &.{"out"}, kernels.MX_UP_SOURCE, "", true, 0, 1024);
 const lm_l = launch("nemochonk_lm_head_bf16_f32", &.{ "x", "w", "V_dim" }, &.{"out"}, kernels.LM_HEAD_BF16_F32_SOURCE, "", true, 0, 768);
+const lm_wide_l = launch("nemochonk_lm_head_bf16_f32_wide", &.{ "x", "w", "V_dim" }, &.{"out"}, kernels.LM_HEAD_BF16_F32_WIDE_SOURCE, "", true, 0, 512);
 // Ks [D_idx][BS + 8] in KT (bf16).
 const idx_l = launch("nemochonk_dsa_indexer_scores", &.{ "q_idx", "k_full", "w_idx", "k_col_offset", "weights_scale", "offset" }, &.{"out"}, kernels.DSA_INDEXER_SCORES_SOURCE, kernels.MMA_HEADER, false, 2 * D_IDX * 40, 1024);
 // KVs: the larger of Ks [D][BK + 2] and Vs [BK][D + 2] in T (bf16), and pos_s [BK].
@@ -1031,13 +1036,21 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 1, .n = FF, .k = 1 }, .{ .rows = 64, .n = FF, .k = 1 } },
         .known = relu2_nan,
     });
-    try kit.add(set, LmHead, &lm_l, .{}, .{
+    try kit.add(set, LmHead(false), &lm_l, .{}, .{
         .name = "nemochonk lm_head_bf16_f32",
         .accum = .f32,
         .depth = depthLm,
         .out = .f32,
         .tiles = .{ .{}, .{ .size = 16 }, .{ .size = 128, .step = 4, .min = 4 } },
         .served = &.{ .{ .rows = 1, .n = 1029, .k = HID }, .{ .rows = 8, .n = 1029, .k = HID } },
+    });
+    try kit.add(set, LmHead(true), &lm_wide_l, .{}, .{
+        .name = "nemochonk lm_head_bf16_f32_wide",
+        .accum = .f32,
+        .depth = depthLm,
+        .out = .f32,
+        .tiles = .{ .{}, .{ .size = 8 }, .{ .size = 128, .step = 4, .min = 4 } },
+        .served = &.{ .{ .rows = 9, .n = 1029, .k = HID }, .{ .rows = 24, .n = 1029, .k = HID } },
     });
     try kit.add(set, Indexer, &idx_l, .{}, .{
         .name = "nemochonk dsa_indexer_scores",
@@ -1100,7 +1113,8 @@ test "kernel contract nemochonk: each declared launch is the shipped wrapper's, 
     try expectWrapper(WideRead, &read_l, .{ .rt = .bfloat16 }, .{ .rows = 2, .n = HID, .k = S });
     try expectWrapper(WideWrite, &write_l, .{ .rt = .float32 }, .{ .rows = 2, .n = HID, .k = S });
     try expectWrapper(Relu2, &relu2_l, .{}, .{ .rows = 3, .n = FF, .k = 1 });
-    try expectWrapper(LmHead, &lm_l, .{}, .{ .rows = 5, .n = 1029, .k = HID });
+    try expectWrapper(LmHead(false), &lm_l, .{}, .{ .rows = 5, .n = 1029, .k = HID });
+    try expectWrapper(LmHead(true), &lm_wide_l, .{}, .{ .rows = 24, .n = 1029, .k = HID });
     try expectWrapper(Indexer, &idx_l, .{}, .{ .rows = 16, .n = 80, .k = D_IDX });
     try expectWrapper(Sparse, &sparse_l, .{}, .{ .rows = HQ, .n = 16, .k = 64 });
 }

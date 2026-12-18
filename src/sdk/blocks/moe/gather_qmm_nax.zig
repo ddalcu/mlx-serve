@@ -599,20 +599,26 @@ fn mappedKey(x: mlx.mlx_array, w: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, 
 }
 
 pub fn sortedGatherMapped(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return sortedGatherMappedAt(x, row_map, w, sc, bi, idx, bits, group, mx, nax_available, false, s);
+    return sortedGatherMappedAt(x, row_map, w, sc, bi, idx, null, 0, bits, group, mx, nax_available, false, s);
 }
 
 /// `sortedGatherMapped` for a prompt's rows (`sortedGatherPrompt`).
 pub fn sortedGatherMappedPrompt(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return sortedGatherMappedAt(x, row_map, w, sc, bi, idx, bits, group, mx, nax_available, true, s);
+    return sortedGatherMappedAt(x, row_map, w, sc, bi, idx, null, 0, bits, group, mx, nax_available, true, s);
 }
 
-fn sortedGatherMappedAt(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, nax_available: bool, prompt: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
+/// `sortedGatherMappedPrompt` reusing pre-scanned expert tiles when `pre_tiles` matches the chosen `plan.bm`.
+pub fn sortedGatherMappedPromptWithTiles(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, pre_bm: c_int, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
+    return sortedGatherMappedAt(x, row_map, w, sc, bi, idx, pre_tiles, pre_bm, bits, group, mx, nax_available, true, s);
+}
+
+fn sortedGatherMappedAt(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, pre_bm: c_int, bits: u32, group: u32, mx: bool, nax_available: bool, prompt: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (!nax_available or !mlx.streamIsGpu(s)) return null;
     if (!supported(x, w, sc, bi, idx, bits, group, mx, row_map, prompt)) return null;
     const key = mappedKey(x, w, idx, bits, group, mx, false);
     if (!armed(key, s) or !armedMapped(key, false, false, s)) return null;
-    const out = try launchMapped(x, row_map, w, sc, bi, idx, null, bits, group, mx, key.plan, s);
+    const use_tiles = if (pre_tiles != null and pre_bm == key.plan.bm) pre_tiles else null;
+    const out = try launchMappedWithTiles(x, row_map, w, sc, bi, idx, null, use_tiles, bits, group, mx, key.plan, s);
     if (!mapped_engaged_logged) {
         mapped_engaged_logged = true;
         log.info("[gather-nax] row map engaged: M={d} E={d} N={d} K={d} {s}\n", .{ mlx.getShape(idx)[0], mlx.getShape(w)[0], mlx.getShape(w)[1], mlx.getShape(x)[2], modeName(mx, group) });
