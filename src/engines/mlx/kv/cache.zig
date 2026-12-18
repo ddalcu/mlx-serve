@@ -644,6 +644,162 @@ test "KVCache snapshot then more updates does not corrupt the snapshot" {
     try testing.expectEqual(@as(usize, 2), cache.step);
 }
 
+test "split prefix: a short share of a longer donor never freezes the donor's buffer (#1865)" {
+    // A 131072-token donor entry; the request keeps only its first 16384 tokens.
+    // Splitting would pin (and bill) the donor's whole buffer as the read-only
+    // prefix — the flat path's restoredOversized regrow must take it instead.
+    const s = mlx.gpuStream();
+    const mk = struct {
+        fn f(str: mlx.mlx_stream, len: c_int) !mlx.mlx_array {
+            const shape = [_]c_int{ 1, 2, len, 64 };
+            var a = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_ones(&a, &shape, 4, .bfloat16, str));
+            return a;
+        }
+    }.f;
+
+    var donor = try KVCache.init(testing.allocator, 1);
+    defer donor.deinit();
+    {
+        const k = try mk(s, 131072);
+        defer _ = mlx.mlx_array_free(k);
+        var dv = try donor.update(0, k, k, s, 0);
+        dv.deinit();
+    }
+    var snap = try donor.snapshot();
+    defer snap.deinit();
+
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    cache.split_prefix_enabled = true;
+    try cache.restore(&snap);
+    try cache.truncate(16384, s);
+    {
+        const k = try mk(s, 4);
+        defer _ = mlx.mlx_array_free(k);
+        var dv = try cache.update(0, k, k, s, 0);
+        dv.deinit();
+    }
+    const e = cache.entries[0];
+    try testing.expectEqual(@as(usize, 0), e.prefix_len);
+    try testing.expectEqual(@as(usize, 16388), e.offset);
+    try testing.expect(KVCache.bufferCapacity(e.keys) <= 20480);
+}
+
+test "split prefix: a near-full share still freezes the donor buffer read-only" {
+    // Donor 16384, kept 16000 — the kept prefix is nearly the whole entry, so the
+    // retained buffer is not oversized and the zero-copy split still engages.
+    const s = mlx.gpuStream();
+    const mk = struct {
+        fn f(str: mlx.mlx_stream, len: c_int) !mlx.mlx_array {
+            const shape = [_]c_int{ 1, 2, len, 64 };
+            var a = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_ones(&a, &shape, 4, .bfloat16, str));
+            return a;
+        }
+    }.f;
+
+    var donor = try KVCache.init(testing.allocator, 1);
+    defer donor.deinit();
+    {
+        const k = try mk(s, 16384);
+        defer _ = mlx.mlx_array_free(k);
+        var dv = try donor.update(0, k, k, s, 0);
+        dv.deinit();
+    }
+    var snap = try donor.snapshot();
+    defer snap.deinit();
+
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    cache.split_prefix_enabled = true;
+    try cache.restore(&snap);
+    try cache.truncate(16000, s);
+    {
+        const k = try mk(s, 4);
+        defer _ = mlx.mlx_array_free(k);
+        var dv = try cache.update(0, k, k, s, 0);
+        dv.deinit();
+    }
+    const e = cache.entries[0];
+    try testing.expectEqual(@as(usize, 16000), e.prefix_len);
+    try testing.expectEqual(@as(usize, 16384), KVCache.bufferCapacity(e.prefix_keys));
+    try testing.expectEqual(@as(usize, 16004), e.offset);
+}
+
+test "split prefix: rewinds inside a split donor's segments drop dead capacity (#1865)" {
+    const s = mlx.gpuStream();
+    const mk = struct {
+        fn f(str: mlx.mlx_stream, len: c_int) !mlx.mlx_array {
+            const shape = [_]c_int{ 1, 2, len, 64 };
+            var a = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_ones(&a, &shape, 4, .bfloat16, str));
+            return a;
+        }
+    }.f;
+
+    // A split donor: restore a 16384-token entry whole, then append a 32768-token tail.
+    var donor_a = try KVCache.init(testing.allocator, 1);
+    defer donor_a.deinit();
+    {
+        const k = try mk(s, 16384);
+        defer _ = mlx.mlx_array_free(k);
+        var dv = try donor_a.update(0, k, k, s, 0);
+        dv.deinit();
+    }
+    var snap_a = try donor_a.snapshot();
+    defer snap_a.deinit();
+
+    var donor = try KVCache.init(testing.allocator, 1);
+    defer donor.deinit();
+    donor.split_prefix_enabled = true;
+    try donor.restore(&snap_a);
+    {
+        const k = try mk(s, 4);
+        defer _ = mlx.mlx_array_free(k);
+        var dv = try donor.update(0, k, k, s, 0);
+        dv.deinit();
+    }
+    try testing.expectEqual(@as(usize, 16384), donor.entries[0].prefix_len);
+    {
+        const k = try mk(s, 32768);
+        defer _ = mlx.mlx_array_free(k);
+        var dv = try donor.update(0, k, k, s, 0);
+        dv.deinit();
+    }
+    var snap = try donor.snapshot();
+    defer snap.deinit();
+
+    // A rewind that stays inside the tail keeps 616 rows of the donor's 32772-row
+    // tail: the first write must regrow a right-sized buffer, not privatize the
+    // donor tail at capacity.
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    cache.split_prefix_enabled = true;
+    try cache.restore(&snap);
+    try cache.truncate(17000, s);
+    {
+        const k = try mk(s, 4);
+        defer _ = mlx.mlx_array_free(k);
+        var dv = try cache.update(0, k, k, s, 0);
+        dv.deinit();
+    }
+    var e = cache.entries[0];
+    try testing.expectEqual(@as(usize, 16384), e.prefix_len);
+    try testing.expect(KVCache.bufferCapacity(e.keys) <= 1024);
+    try testing.expectEqual(@as(usize, 17004), e.offset);
+
+    // A rewind inside the prefix compacts the retained segment to the kept rows.
+    var cache2 = try KVCache.init(testing.allocator, 1);
+    defer cache2.deinit();
+    cache2.split_prefix_enabled = true;
+    try cache2.restore(&snap);
+    try cache2.truncate(12544, s);
+    e = cache2.entries[0];
+    try testing.expectEqual(@as(usize, 12544), e.prefix_len);
+    try testing.expectEqual(@as(usize, 12544), KVCache.bufferCapacity(e.prefix_keys));
+}
+
 test "KVCache: an append after a short restore sizes its copy from the prefix, not the donor (#492)" {
     // A 4k "hi" session restored from an 80k agent session's entry kept an 80k-capacity copy,
     // and its commit evicted the agent session to fit the budget.
