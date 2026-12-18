@@ -11,6 +11,7 @@ pub const cells = .{
     @import("engines/mlx/spec/recall.zig").worker_state,
     @import("sdk/weights/streamed/expert.zig").expertState_shared,
     @import("host/plugins/loader.zig").process,
+    @import("host/engines/sushi.zig").process,
     @import("sdk/quant/outside.zig").tables,
     @import("plugins/deepseek_v41/decode/engram_decode.zig").shared_state,
     @import("plugins/deepseek_v41/prompt/engram_direct.zig").shared_state,

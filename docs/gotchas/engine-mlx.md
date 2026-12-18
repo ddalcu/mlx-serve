@@ -1951,3 +1951,11 @@ Metal's ~5 s watchdog kills the buffer and Metal then ignores the process. Fix: 
 (`patches/mlx-gpu-waits-for-reads.patch`): before it encodes GPU work, `eval` waits on the host for the reads it has
 issued, so no command buffer waits on a disk. Reads stay lazy and parallel, decode issues none. Guard: `a GPU op on a
 tensor read slower than Metal's ~5 s watchdog waits for the read on the host` (`-Dslow-tests`).
+
+### Sushi hosted in the app ran at half the speed of Sushi alone
+Defect: an STQ pack on the bundled Sushi engine took 709 ms to a first token and decoded at 121 tok/s through the app,
+218 ms and 136 tok/s standalone. Cause: the host forwarded the app's launch `--ctx-size 1048576` to Sushi as an explicit
+context, which Sushi reserves up front: its expert cache fell from 384 to 288 slots a layer, so experts streamed from
+SSD every forward. Our MLX engine allocates KV as it goes, so the same flag costs it nothing. Fix:
+`engine_load.openContext` hands Sushi only a per-model `ctx_size`; the launch flag stays the host's cap, clamped to
+what Sushi opens. Guard: `Sushi opens at its own window unless the model's ctx_size asks for one`.

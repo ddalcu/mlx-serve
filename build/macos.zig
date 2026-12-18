@@ -174,6 +174,8 @@ const Shared = struct {
         // Staged by `scripts/fetch-llama.sh` into lib/llama/ (a single self-contained
         // dylib + headers extracted from the pinned XCFramework). See src/engines/llama/bridge.zig.
         if (deps.llama) libs.addLlamaLib(b, mod);
+        // Sushi's engine dylib, dlopened as @rpath/libsushi_engine.dylib (`host/engines/sushi.zig`): the build tree's copy.
+        mod.addRPath(.{ .cwd_relative = "@loader_path/../../lib/sushi" });
         libs.addStreamSources(b, mod, std.mem.startsWith(u8, root, "src/tests"));
         if (std.mem.eql(u8, root, "src/tests.zig") or std.mem.eql(u8, root, "src/tests_core.zig")) mod.addImport("jinja_conformance", config.jinjaConformanceModule(b));
 

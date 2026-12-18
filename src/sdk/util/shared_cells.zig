@@ -44,6 +44,7 @@ pub const cells = [_]struct { []const u8, []const u8 }{
     .{ "nax_attention_cli", "sdk/blocks/attention/nax_attention.zig" },
     .{ "os_reserve_override", "sdk/util/system.zig" },
     .{ "outside_plugins", "host/plugins/loader.zig" },
+    .{ "sushi_engine", "host/engines/sushi.zig" },
     .{ "outside_quant_tables", "sdk/quant/outside.zig" },
     .{ "ple_gpu", "plugins/qwen4_exp/ple_gpu.zig" },
     .{ "plugin_host_published", "sdk/host_process.zig" },

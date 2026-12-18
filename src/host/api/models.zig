@@ -59,6 +59,7 @@ const jsonEscape = @import("format.zig").jsonEscape;
 /// `--mlx-gguf` claims it at load).
 fn modelEngineName(engine: ?EngineKind, mlx_gguf_served: bool, path: []const u8, arch_hint: []const u8) []const u8 {
     if (engine) |k| return @tagName(k);
+    if (@import("../engines/sushi.zig").serves(path)) return "sushi";
     if (@import("../plugins/loader.zig").engineServes(path)) return "plugin";
     if (mlx_gguf_served) return "mlx-gguf";
     if (std.mem.endsWith(u8, path, ".gguf") or std.mem.eql(u8, arch_hint, "gguf")) return "gguf";

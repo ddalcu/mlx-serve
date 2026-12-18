@@ -891,8 +891,8 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     // Peeked OUTSIDE the registry mutex — it stats the model dir, and no
     // other load should block on our filesystem.
     const media_peak = mediaPeakFor(self, entry);
-    const mlx_text = owned.gguf == null and gen_mod.modalityFromType(owned.config.model_type) == null and
-        !@import("../../host/plugins/loader.zig").engineServes(entry.path);
+    const engine_bills = owned.gguf == null and @import("../../host/plugins/loader.zig").engineServes(entry.path);
+    const mlx_text = owned.gguf == null and gen_mod.modalityFromType(owned.config.model_type) == null and !engine_bills;
     const validated_model_bytes: ?u64 = if (mlx_text)
         residentModelDiskBytes(self.allocator, self.io, entry.path, owned.config) catch |err| {
             self.registry.mutex.lockUncancelable(self.io);
@@ -903,7 +903,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     else
         null;
     const discovered_bytes = entry.bytes_on_disk;
-    var resident_model_bytes = residentGateBytes(validated_model_bytes, discovered_bytes, mlx_text);
+    var resident_model_bytes = residentGateBytes(validated_model_bytes, discovered_bytes, if (mlx_text) .mlx_text else if (engine_bills) .engine else .disk);
     // A plugin's accelerators that alone break the resident cap are declined, not the load (`declineAccel`).
     if (validated_model_bytes) |billed| if (@import("runtime/preflight.zig").accelOverCap(self.io, owned.config, billed, self.registry.max_resident_mem)) {
         if (declineAccel(self.allocator, self.io, entry.path, owned.config, billed) catch null) |lean| resident_model_bytes = lean;

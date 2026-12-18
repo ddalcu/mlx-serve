@@ -118,7 +118,7 @@ fn peekConfig(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir, entry_n
     // `/v1/models` writes the type unescaped.
     if (!plainModelType(declared)) return .missing_or_unparseable;
     // An engine plugin's model is its own: no MLX check applies.
-    if (outside_plugins.engineFor(entry_name) != null) return .{ .supported = allocator.dupe(u8, declared) catch return .missing_or_unparseable };
+    if (outside_plugins.engineFor(entry_name) != null or @import("../engines/sushi.zig").claims(root)) return .{ .supported = allocator.dupe(u8, declared) catch return .missing_or_unparseable };
     // The DFlash contract outranks model_type: v1 assistants at least carry a
     // `*_assistant` suffix, but a DFlash2 sidecar is config-indistinguishable
     // from its trunk family without this probe (one predicate, shared with
