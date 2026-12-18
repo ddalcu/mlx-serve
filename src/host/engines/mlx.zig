@@ -377,7 +377,7 @@ pub const Running = struct {
         const stream = try Stream.create(sch.allocator, sch.io);
         errdefer stream.release();
         var q = p;
-        q.sink = stream.sink();
+        q.sink = stream.sink(if (sch.metrics) |m| &m.generation_tokens_decoded_total else null);
         stream.prompt_len = (p.full_prompt orelse p.prompt_ids).len;
         stream.engineHolds();
         var out: ?*Slot = null;
