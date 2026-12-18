@@ -424,12 +424,12 @@ test "EmbeddingGemma 2: a tower missing a tensor is a load error, a missing towe
         var fx = try Eg2Tiny.openWithVision(testing.allocator, io);
         defer fx.deinit();
         fx.weights.remove("vision_tower.encoder.layers.1.self_attn.k_proj.linear.weight");
-        try testing.expectError(error.MissingWeight, vision_mod.VisionEncoder.init(testing.allocator, fx.config, &fx.weights));
+        try @import("../../sdk/testing/expect.zig").expectError(error.MissingWeight, vision_mod.VisionEncoder.init(testing.allocator, fx.config, &fx.weights));
     }
     {
         var fx = try Eg2Tiny.open(testing.allocator, io);
         defer fx.deinit();
-        try testing.expectError(error.MissingVisionWeights, vision_mod.VisionEncoder.init(testing.allocator, fx.config, &fx.weights));
+        try @import("../../sdk/testing/expect.zig").expectError(error.MissingVisionWeights, vision_mod.VisionEncoder.init(testing.allocator, fx.config, &fx.weights));
     }
 }
 
