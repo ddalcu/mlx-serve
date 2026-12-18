@@ -43,9 +43,9 @@ pub const process = @import("../../sdk/util/shared.zig").Shared(State, "sushi_en
 pub fn table() ?*const abi.Engine {
     const st = process.get();
     if (st.table) |t| return t;
-    // Linux RTLD has no LOCAL field: local is its default.
-    const mode: std.c.RTLD = if (builtin.os.tag == .macos) .{ .NOW = true, .LOCAL = true } else .{ .NOW = true };
-    const h = std.c.dlopen(lib_path, mode) orelse {
+    // Sushi ships only as a macOS dylib; elsewhere there is nothing to load (and Windows has no dlopen).
+    if (comptime builtin.os.tag != .macos) return null;
+    const h = std.c.dlopen(lib_path, .{ .NOW = true, .LOCAL = true }) orelse {
         log.err("[sushi] {s} does not load: {s}\n", .{ lib_path, if (std.c.dlerror()) |e| std.mem.span(e) else "dlopen failed" });
         return null;
     };
