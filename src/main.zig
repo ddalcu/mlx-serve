@@ -383,6 +383,8 @@ fn printUsage(io: std.Io) void {
         \\                        the first and last <n> attention layers store
         \\                        <b> bits (0 = dense), the middle keeps the
         \\                        --kv-quant base. Requires --kv-quant 4|8.
+        \\                        Refused with --prefix-cache-disk, --cache-transfer
+        \\                        and --mtp-head-kv-quant (one-scheme boundaries).
         \\  --ablation-profiles <dir> --ablation-key-file <path>
         \\                      Per-request directional ablation (docs/api.md);
         \\                        the key file is 0600, at least 32 bytes.
@@ -1811,6 +1813,20 @@ pub fn main(init: std.process.Init) !void {
     if (kv_quant_config.anchor_layers > 0) {
         if (kv_quant_config.scheme != .affine) {
             log.err("--kv-anchor requires an affine --kv-quant base (4 or 8)\n", .{});
+            std.process.exit(1);
+        }
+        // Every boundary that still treats the cache as ONE scheme refuses the
+        // anchor policy by name until it carries per-layer formats.
+        if (server_mod.launch().prefix_cache_disk_bytes > 0) {
+            log.err("--kv-anchor is unsupported with --prefix-cache-disk: the SSD tier serializes one scheme per cache\n", .{});
+            std.process.exit(1);
+        }
+        if (cache_transfer_loopback or cache_transfer_key_file != null) {
+            log.err("--kv-anchor is unsupported with --cache-transfer: the peer wire encodes one scheme per cache\n", .{});
+            std.process.exit(1);
+        }
+        if (mtp_head_kv_quant) {
+            log.err("--kv-anchor is unsupported with --mtp-head-kv-quant: the head KV would inherit a per-layer policy it cannot serve\n", .{});
             std.process.exit(1);
         }
         log.info("[args] kv-anchor: first+last {d} layers at {s} (Allotrope anchor policy)\n", .{

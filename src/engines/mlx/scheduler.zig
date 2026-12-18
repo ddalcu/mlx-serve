@@ -559,6 +559,11 @@ fn submitWaiting(self: *Scheduler, params: SubmitParams, wait: bool) !*Slot {
     }
     // Every decode path reads the prompt's last token; `""` on a BOS-less vocab encodes to none.
     if (params.prompt_ids.len == 0) return error.EmptyPrompt;
+    // A per-request `kv_quant` cannot restate the anchor policy (the wire
+    // vocabulary is off/4/8): overriding an anchored model's config would
+    // silently drop the per-layer formats — refused by name.
+    const model_kv = slot_config.kv_quant_override orelse self.kv_quant_config;
+    if (params.kv_quant_config != null and model_kv.anchored()) return error.KVAnchorUnsupported;
     const eff_kv_quant = params.kv_quant_config orelse slot_config.kv_quant_override orelse self.kv_quant_config;
     const slot = try Slot.init(self.allocator, self.io, slot_config, params, eff_kv_quant);
     errdefer slot.deinit();

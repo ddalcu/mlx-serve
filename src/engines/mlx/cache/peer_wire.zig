@@ -263,6 +263,9 @@ pub fn writeEnvelopePrefix(out: []u8, in: EnvelopeInput) !usize {
     const total_len = std.math.add(usize, meta_len, std.math.cast(usize, payload_bytes) orelse return error.BadTensorOffsets) catch return error.BadTensorOffsets;
     if (out.len != total_len) return error.BadEnvelope;
 
+    // --kv-anchor: the envelope carries ONE scheme per cache; per-layer anchor
+    // formats cannot be represented — refused by name rather than misread.
+    if (in.quant_config.anchored()) return error.KVAnchorUnsupported;
     const scheme_byte: u8 = switch (in.quant_config.scheme) {
         .off => 0,
         .affine => 1,
