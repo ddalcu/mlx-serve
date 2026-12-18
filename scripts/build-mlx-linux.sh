@@ -136,6 +136,12 @@ if [[ "$MLX_BACKEND" == cuda ]]; then
   else
     git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-cuda-custom-kernel-disk-cache.patch"
   fi
+  echo "== patch mlx: CUDA quantized matmul prefetch stays inside a short K"
+  if grep -q 'never multiplied' "$MLX_SOURCE/mlx/backend/cuda/device/qmm_sm80.cuh"; then
+    echo "   short-K prefetch: already applied"
+  else
+    git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-cuda-qmm-short-k-prefetch.patch"
+  fi
 fi
 
 # The omarchy tree carries this merged already; only the pinned upstream source needs it.

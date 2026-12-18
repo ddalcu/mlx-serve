@@ -34,84 +34,98 @@ const hermesSpecialOpenerRepair = @import("hermes.zig").hermesSpecialOpenerRepai
 const parseHermesToolCall = @import("hermes.zig").parseHermesToolCall;
 const parseMiniCpm5ToolCalls = @import("minicpm5.zig").parseMiniCpm5ToolCalls;
 const parseCtrlToolCalls = @import("ctrl_tags.zig").parseCtrlToolCalls;
+const parseMistralToolCalls = @import("mistral_args.zig").parseMistralToolCalls;
+const findNextTopLevelMistralOpen = @import("mistral_args.zig").findNextTopLevelMistralOpen;
+const CTRL_TOOL_OPEN = @import("../reasoning/think_tags.zig").CTRL_TOOL_OPEN;
+const FUNCTION_CALLS_TAG = @import("invoke.zig").FUNCTION_CALLS_TAG;
 
-/// Parse tool calls from model output text.
-pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]ParsedToolCall {
-    // Strip thinking blocks if present
-    var effective_text = text;
-    if (indexOfChannelCloseTag(text, 0)) |end| {
-        effective_text = std.mem.trimStart(u8, text[end + 10 ..], "\n ");
-    } else if (indexOfThinkCloseTag(text, 0)) |close| {
-        effective_text = std.mem.trimStart(u8, text[close.pos + close.len ..], "\n ");
-    }
+fn hasOpenerBefore(haystack: []const u8, limit: ?usize, needles: []const []const u8) bool {
+    const scope = if (limit) |l| haystack[0..l] else haystack;
+    return earliestIndexOfAny(scope, 0, needles) != null;
+}
 
-    var calls = std.ArrayList(ParsedToolCall).empty;
-    errdefer {
-        for (calls.items) |tc| {
-            allocator.free(tc.name);
-            allocator.free(tc.arguments);
+fn hasInvokeWithNameBefore(haystack: []const u8, limit: ?usize, tag: []const u8) bool {
+    const scope = if (limit) |l| haystack[0..l] else haystack;
+    var s: usize = 0;
+    while (std.mem.indexOfPos(u8, scope, s, tag)) |p| {
+        const after = p + tag.len;
+        if (after < scope.len and std.ascii.isWhitespace(scope[after])) {
+            const close = std.mem.indexOfScalarPos(u8, scope, after, '>') orelse scope.len;
+            if (std.mem.indexOf(u8, scope[after..close], "name=") != null) return true;
         }
-        calls.deinit(allocator);
+        s = after;
     }
+    return false;
+}
 
-    // Look for `<tool…>…</tool…>` patterns. DSV4-Flash hallucinates the
-    // spec aggressively; we accept the entire training-bias family:
-    //   • `<tool_call>JSON</tool_call>`                      (canonical Hermes)
-    //   • `<tool_call name="X">JSON</tool_call>`             (attribute style)
-    //   • `<tool_call …>JSON</tool_request>`                 (mismatched close)
-    //   • `<tool_calls>JSON</tool_calls>`                    (plural form)
-    //   • `<tool_calls name="X">{args}</tool_calls>`         (plural + attr)
-    //   • `<tool name="X">{args}</tool_calls>`               (bare-tool open, plural close — nested wrappers)
-    //   • `<tool>{json}</tool>`                              (bare tag, body has name+args)
-    //   • `<tool name="X" arguments="{...}"/>`               (SELF-CLOSING — DSV4 emits this routinely;
-    //                                                          parseSelfClosingToolTag handles broken-quote
-    //                                                          variants like `…"}'/>` too)
-    // Approach: search for the prefix `<tool` (5 chars). Skip the Gemma 4
-    // close marker `<tool_call|>`. Try the self-closing form first (cheap
-    // attribute scan + balanced-JSON extraction; tolerates the model's
-    // mismatched quotes). If that doesn't match, fall through to the
-    // open/close-marker path: scan to the next `>`, optionally capturing
-    // `name="X"` / `name='X'`, then locate the earliest of `</tool>`,
-    // `</tool_call>`, `</tool_calls>`, `</tool_request>`, `</tool_requests>`.
-    // When the body fails to parse, advance only past the OPENING `>` so any
-    // inner `<tool…>` blocks get a chance — this is what makes the outer
-    // `<tool_calls>` wrapper case work.
-    //
-    // Inkling (inkling_mm_model) is tried FIRST: its calls are MESSAGES —
-    // `NAME<|content_invoke_tool_json|>{"name":…,"args":{…}}<|end_message|>` —
-    // whose distinctive marker no other family emits; the generic `<tool`
-    // scans never see the shape and other families never carry the marker.
-    try parseInklingToolCalls(allocator, text, &calls);
-    // Muse-Glimmer ATEM (`<atem:invoke name="X">`): distinctive namespace
-    // prefix no other family emits; the generic `<tool` scan never sees it
-    // (the bytes after `<` are `atem`, not `tool`). Runs on the FULL text —
-    // tool segments arrive wrapped in channel headers the think-strip above
-    // would misjudge.
-    try parseInvokeToolCalls(allocator, text, &calls, ATEM_INVOKE);
-    // gpt_oss / harmony (`to=functions.NAME<|channel|>commentary…<|message|>`):
-    // the name lives in the header, not the payload, so no generic scan can
-    // recover it. Runs on the FULL text for the same reason ATEM does — the
-    // call arrives wrapped in channel headers the think-strip would misjudge.
-    try parseHarmonyToolCalls(allocator, text, &calls);
-    // DeepSeek-V4 native DSML (`<｜DSML｜invoke …>`): distinctive fullwidth-bar
-    // marker no other family emits, and the generic `<tool` scan never sees
-    // it (the byte before "tool_calls" is `｜`, not `<`).
-    try parseDsmlToolCalls(allocator, effective_text, &calls);
+fn hasGenericToolTagBefore(haystack: []const u8, limit: ?usize) bool {
+    const scope = if (limit) |l| haystack[0..l] else haystack;
+    var scan: usize = 0;
+    while (std.mem.indexOfPos(u8, scope, scan, "<tool")) |p| {
+        const after = p + "<tool".len;
+        if (after < scope.len) {
+            const c = scope[after];
+            if (c == '>' or c == ' ' or c == '\t' or c == '\n' or c == '_' or c == '|') return true;
+        }
+        scan = after;
+    }
+    return false;
+}
+
+/// Run all non-Mistral tag/structured tool-call dialects in canonical priority order.
+/// When `text_limit` / `eff_limit` are non-null (a top-level `[TOOL_CALLS]` exists at that offset),
+/// only dialects whose opener appears BEFORE `[TOOL_CALLS]` are eligible so tags embedded inside
+/// Mistral's arguments can never steal the outer call even if another tag appeared in earlier prose.
+fn parseNonMistralTagDialects(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    effective_text: []const u8,
+    text_limit: ?usize,
+    eff_limit: ?usize,
+    calls: *std.ArrayList(ParsedToolCall),
+) !void {
+    // Inkling (inkling_mm_model): `NAME<|content_invoke_tool_json|>{"name":…,"args":{…}}<|end_message|>`.
+    if (calls.items.len == 0 and (text_limit == null or hasOpenerBefore(text, text_limit, &.{INKLING_INVOKE_TAG}))) {
+        try parseInklingToolCalls(allocator, text, calls);
+    }
+    // Muse-Glimmer ATEM (`<atem:invoke name="X">`): runs on full text (channel headers).
+    if (calls.items.len == 0 and (text_limit == null or hasInvokeWithNameBefore(text, text_limit, ATEM_INVOKE.invoke))) {
+        try parseInvokeToolCalls(allocator, text, calls, ATEM_INVOKE);
+    }
+    // gpt_oss / harmony (`to=functions.NAME<|channel|>commentary…<|message|>`).
+    if (calls.items.len == 0 and (text_limit == null or hasOpenerBefore(text, text_limit, &.{ HARMONY_CHANNEL_TAG, "to=functions." }))) {
+        try parseHarmonyToolCalls(allocator, text, calls);
+    }
+    // DeepSeek-V4 native DSML (`<｜DSML｜invoke …>`).
+    if (calls.items.len == 0 and (eff_limit == null or hasOpenerBefore(effective_text, eff_limit, &.{"<｜DSML｜"}))) {
+        try parseDsmlToolCalls(allocator, effective_text, calls);
+    }
     // Control-tag JSON tool calls (`<ctrl3>{"name":...,"arguments":...}<ctrl4>`).
-    try parseCtrlToolCalls(allocator, effective_text, &calls);
+    if (calls.items.len == 0 and (eff_limit == null or hasOpenerBefore(effective_text, eff_limit, &.{CTRL_TOOL_OPEN}))) {
+        try parseCtrlToolCalls(allocator, effective_text, calls);
+    }
     // LFM2.5 pythonic (`<|tool_call_start|>[fn(a='x')]<|tool_call_end|>`):
     // distinctive marker no other family emits, and the generic `<tool` scan
     // never sees it (the opener is `<|tool_call_start|>`, not `<|tool_call>`).
-    try parsePythonicToolCalls(allocator, effective_text, &calls);
+    if (calls.items.len == 0 and (eff_limit == null or hasOpenerBefore(effective_text, eff_limit, &.{"<|tool_call_start|>"}))) {
+        try parsePythonicToolCalls(allocator, effective_text, calls);
+    }
     // Hy3 (Hunyuan 3) SUFFIXED tag format is tried FIRST among the tag
     // families: its wrapper (`<tool_calls:opensource>`) would also trip the
     // generic `<tool` scan below, which would misread the non-JSON
     // arg_key/arg_value body. When it matched, the generic scans are skipped
     // but the shared safety net at the bottom still runs.
-    try parseHy3ToolCalls(allocator, effective_text, &calls);
-    var search_pos: usize = if (calls.items.len > 0) effective_text.len else 0;
+    if (calls.items.len == 0 and (eff_limit == null or hasOpenerBefore(effective_text, eff_limit, &.{ "<tool_call:", "<tool_calls:" }))) {
+        try parseHy3ToolCalls(allocator, effective_text, calls);
+    }
+    const eff_loop_limit = eff_limit orelse effective_text.len;
+    var search_pos: usize = if (calls.items.len > 0 or (eff_limit != null and !hasGenericToolTagBefore(effective_text, eff_limit)))
+        effective_text.len
+    else
+        0;
     while (search_pos < effective_text.len) {
         const rel = std.mem.indexOf(u8, effective_text[search_pos..], "<tool") orelse break;
+        if (calls.items.len == 0 and search_pos + rel >= eff_loop_limit) break;
         const after_tool = search_pos + rel + "<tool".len;
         if (after_tool >= effective_text.len) break;
 
@@ -276,10 +290,25 @@ pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]Parsed
             // The args object itself is usually intact — snap a balanced
             // JSON object from right after the open tag and try to parse it.
             // Function-tag form first: a parameter VALUE is arbitrary bytes and never names the tool.
-            const truncated_fn_tag = std.mem.indexOf(u8, effective_text[content_start..], "<function=") != null;
-            const truncated_json: ?[]const u8 = if (truncated_fn_tag) null else balancedJsonObject(effective_text[content_start..]);
+            // When a top-level `[TOOL_CALLS]` follows, never let an unclosed prose `<tool_call>`
+            // jump over `[TOOL_CALLS]` to steal JSON/Hermes/XML text from inside Mistral's args.
+            const tail = effective_text[content_start..];
+            const mp_opt: ?usize = if (eff_limit != null and calls.items.len == 0 and content_start <= eff_limit.?)
+                eff_limit.? - content_start
+            else
+                null;
+            const pre_mistral = if (mp_opt) |mp| tail[0..mp] else tail;
+            const truncated_fn_tag = std.mem.indexOf(u8, pre_mistral, "<function=") != null;
+            const truncated_json: ?[]const u8 = if (truncated_fn_tag) null else blk: {
+                const obj = balancedJsonObject(tail) orelse break :blk null;
+                if (mp_opt) |mp| {
+                    const obj_off = @intFromPtr(obj.ptr) - @intFromPtr(tail.ptr);
+                    if (obj_off >= mp) break :blk null;
+                }
+                break :blk obj;
+            };
             if (truncated_json) |json_body| {
-                const json_off = @intFromPtr(json_body.ptr) - @intFromPtr(effective_text[content_start..].ptr);
+                const json_off = @intFromPtr(json_body.ptr) - @intFromPtr(tail.ptr);
                 const advance_to = content_start + json_off + json_body.len;
                 // Hermes shape (top-level "name" + "arguments"): use as-is.
                 if (tryParseJsonToolCall(allocator, json_body)) |tc| {
@@ -312,20 +341,24 @@ pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]Parsed
             // nudge; we do NOT salvage the partial content (a half-written file
             // is worse than a re-issued chunked write). The text is truncated
             // to its end here, so advance past it to terminate the scan.
-            if (parseHermesToolCall(allocator, effective_text[content_start..])) |tc| {
-                try calls.append(allocator, tc);
-                search_pos = effective_text.len;
-                continue;
+            if (mp_opt == null or std.mem.indexOf(u8, pre_mistral, "<function=") != null) {
+                if (parseHermesToolCall(allocator, tail)) |tc| {
+                    try calls.append(allocator, tc);
+                    search_pos = effective_text.len;
+                    continue;
+                }
             }
-            if (parseXmlElementToolCall(allocator, effective_text[content_start..])) |tc| {
-                try calls.append(allocator, tc);
-                search_pos = effective_text.len;
-                continue;
+            if (mp_opt == null or std.mem.indexOf(u8, pre_mistral, "<tool_name>") != null) {
+                if (parseXmlElementToolCall(allocator, tail)) |tc| {
+                    try calls.append(allocator, tc);
+                    search_pos = effective_text.len;
+                    continue;
+                }
             }
             // JSON dialect cut off INSIDE the object (EOS mid-string on a
             // large edit): nothing balances, but a top-level `"name"` key is
             // still the tool. NAME + `{}`, never a fragment.
-            if (truncatedJsonCallName(effective_text[content_start..])) |name| {
+            if (truncatedJsonCallName(pre_mistral)) |name| {
                 const name_owned = try allocator.dupe(u8, name);
                 errdefer allocator.free(name_owned);
                 const args_owned = try allocator.dupe(u8, "{}");
@@ -336,6 +369,11 @@ pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]Parsed
             break;
         }
         const content = std.mem.trim(u8, effective_text[content_start .. content_start + close_rel.?], " \t\n\r");
+        const cross_mistral = eff_limit != null and calls.items.len == 0 and content_start <= eff_limit.? and content_start + close_rel.? > eff_limit.?;
+        const pre_mistral_closed = if (cross_mistral) effective_text[content_start..eff_limit.?] else "";
+        const allow_hermes = !cross_mistral or std.mem.indexOf(u8, pre_mistral_closed, "<function=") != null;
+        const allow_xml_elem = !cross_mistral or std.mem.indexOf(u8, pre_mistral_closed, "<tool_name>") != null;
+        const allow_json = !cross_mistral or std.mem.indexOfScalar(u8, pre_mistral_closed, '{') != null;
 
         // Pre-clean the body before the parse attempts. Two DSV4 quirks:
         //   • The args object may be wrapped in `<parameters>…</parameters>`.
@@ -370,7 +408,7 @@ pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]Parsed
         const collapsed_opener = if (repaired_opener == null) try hermesCollapsedOpenerRepair(allocator, content) else null;
         defer if (collapsed_opener) |r| allocator.free(r);
         const body = repaired_opener orelse collapsed_opener orelse content;
-        if (std.mem.indexOf(u8, body, "<function=") != null) {
+        if (allow_hermes and std.mem.indexOf(u8, body, "<function=") != null) {
             if (parseHermesToolCall(allocator, body)) |tc| {
                 var call = tc;
                 call.inferred = collapsed_opener != null;
@@ -378,7 +416,7 @@ pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]Parsed
                 parsed_ok = true;
             }
         }
-        if (!parsed_ok) {
+        if (!parsed_ok and allow_json) {
             if (attr_name) |an| {
                 if (std.json.parseFromSlice(std.json.Value, allocator, balanced, .{})) |parsed| {
                     defer parsed.deinit();
@@ -392,19 +430,19 @@ pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]Parsed
                 } else |_| {}
             }
         }
-        if (!parsed_ok) {
+        if (!parsed_ok and allow_json) {
             if (tryParseJsonToolCall(allocator, balanced)) |tc| {
                 try calls.append(allocator, tc);
                 parsed_ok = true;
             }
         }
-        if (!parsed_ok) {
+        if (!parsed_ok and allow_hermes) {
             if (parseHermesToolCall(allocator, content)) |tc| {
                 try calls.append(allocator, tc);
                 parsed_ok = true;
             }
         }
-        if (!parsed_ok) {
+        if (!parsed_ok and allow_xml_elem) {
             if (parseXmlElementToolCall(allocator, content)) |tc| {
                 try calls.append(allocator, tc);
                 parsed_ok = true;
@@ -425,10 +463,11 @@ pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]Parsed
     }
 
     // Gemma 4 format: <|tool_call>call:name{args}<tool_call|>
-    if (calls.items.len == 0) {
+    if (calls.items.len == 0 and (eff_limit == null or hasOpenerBefore(effective_text, eff_limit, &.{"<|tool_call>"}))) {
         search_pos = 0;
         while (search_pos < effective_text.len) {
             const tag_start = std.mem.indexOf(u8, effective_text[search_pos..], "<|tool_call>") orelse break;
+            if (calls.items.len == 0 and search_pos + tag_start >= eff_loop_limit) break;
             const content_start = search_pos + tag_start + "<|tool_call>".len;
             const tag_end_opt = std.mem.indexOf(u8, effective_text[content_start..], "<tool_call|>");
             const content = if (tag_end_opt) |tag_end|
@@ -461,8 +500,9 @@ pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]Parsed
     // `<parameter=` are both present, so prose that merely mentions the tag can't
     // false-fire (parseHermesToolCall needs a real parameter to recover args).
     if (calls.items.len == 0) {
-        if (std.mem.indexOf(u8, effective_text, "<function=") != null and
-            std.mem.indexOf(u8, effective_text, "<parameter=") != null)
+        const hermes_scope = if (eff_limit) |l| effective_text[0..l] else effective_text;
+        if (std.mem.indexOf(u8, hermes_scope, "<function=") != null and
+            std.mem.indexOf(u8, hermes_scope, "<parameter=") != null)
         {
             if (parseHermesToolCall(allocator, effective_text)) |tc| {
                 try calls.append(allocator, tc);
@@ -484,14 +524,57 @@ pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]Parsed
         // invocation nobody requested. A MiniCPM5 checkpoint never emits
         // `<|channel|>`, so this costs the dialect nothing.
         const harmony_owned = std.mem.indexOf(u8, effective_text, HARMONY_CHANNEL_TAG) != null;
-        if (!harmony_owned and std.mem.indexOf(u8, effective_text, "<function") != null) {
-            try parseMiniCpm5ToolCalls(allocator, effective_text, &calls);
+        const has_fn_opener = if (eff_limit != null)
+            hasInvokeWithNameBefore(effective_text, eff_limit, "<function")
+        else
+            std.mem.indexOf(u8, effective_text, "<function") != null;
+        if (!harmony_owned and has_fn_opener) {
+            try parseMiniCpm5ToolCalls(allocator, effective_text, calls);
         }
     }
 
     // Anthropic's `<invoke>` is another family's dialect, so it runs after every native one:
     // inside one of their parameter values it is payload, never the call.
-    if (calls.items.len == 0) try parseInvokeToolCalls(allocator, effective_text, &calls, BARE_INVOKE);
+    if (calls.items.len == 0 and (eff_limit == null or hasOpenerBefore(effective_text, eff_limit, &.{FUNCTION_CALLS_TAG}) or hasInvokeWithNameBefore(effective_text, eff_limit, BARE_INVOKE.invoke))) {
+        try parseInvokeToolCalls(allocator, effective_text, calls, BARE_INVOKE);
+    }
+}
+
+/// Parse tool calls from model output text.
+pub fn parseToolCalls(allocator: std.mem.Allocator, text: []const u8) !?[]ParsedToolCall {
+    // Strip thinking blocks if present
+    var effective_text = text;
+    if (indexOfChannelCloseTag(text, 0)) |end| {
+        effective_text = std.mem.trimStart(u8, text[end + 10 ..], "\n ");
+    } else if (indexOfThinkCloseTag(text, 0)) |close| {
+        effective_text = std.mem.trimStart(u8, text[close.pos + close.len ..], "\n ");
+    }
+
+    var calls = std.ArrayList(ParsedToolCall).empty;
+    errdefer {
+        for (calls.items) |tc| {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        calls.deinit(allocator);
+    }
+
+    // Mistral v11+ / v15 (`[TOOL_CALLS]<name>[ARGS]{...}`):
+    // When a top-level `[TOOL_CALLS]` (not quoted inside JSON) is present:
+    //   1. Try only non-Mistral tag dialects whose opener appears BEFORE `[TOOL_CALLS]` so outer
+    //      wrappers (`<tool_call>`, `<atem:invoke>`, etc.) still win while tags embedded inside
+    //      Mistral's args can never steal the call even when prose mentioned another tag earlier.
+    //   2. Run Mistral.
+    //   3. If still empty (the `[TOOL_CALLS]` was itself prose), run all non-Mistral tag dialects.
+    // When no top-level `[TOOL_CALLS]` exists, run all non-Mistral tag dialects directly.
+    if (findNextTopLevelMistralOpen(effective_text, 0)) |mistral_pos| {
+        const eff_offset = @intFromPtr(effective_text.ptr) - @intFromPtr(text.ptr);
+        try parseNonMistralTagDialects(allocator, text, effective_text, eff_offset + mistral_pos, mistral_pos, &calls);
+        if (calls.items.len == 0) try parseMistralToolCalls(allocator, effective_text, &calls);
+        if (calls.items.len == 0) try parseNonMistralTagDialects(allocator, text, effective_text, null, null, &calls);
+    } else {
+        try parseNonMistralTagDialects(allocator, text, effective_text, null, null, &calls);
+    }
 
     // If no <tool_call> tags, try to find raw JSON tool call(s). Never on
     // text carrying the Inkling invoke marker: that format OWNED the parse,

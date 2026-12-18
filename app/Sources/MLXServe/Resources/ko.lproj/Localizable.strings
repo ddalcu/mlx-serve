@@ -2551,3 +2551,6 @@
 "Plan ABC score before rendering" = "렌더링 전에 ABC 악보 계획";
 "Writes an intermediate ABC score and saves it beside the WAV so you can edit and re-render in Cover mode." = "중간 ABC 악보를 작성해 WAV 옆에 저장하므로 커버 모드에서 수정해 다시 렌더링할 수 있습니다.";
 "Cover needs an ABC score." = "커버 모드에는 ABC 악보가 필요합니다.";
+"Agent Sandbox: the RAM its virtual machine is using." = "에이전트 샌드박스: 가상 머신이 사용 중인 RAM입니다.";
+"Stop the Agent Sandbox. Its terminal sessions end; the next sandboxed command starts it again." = "에이전트 샌드박스를 중지합니다. 터미널 세션이 종료되며, 다음 샌드박스 명령이 다시 시작합니다.";
+"Start the Agent Sandbox." = "에이전트 샌드박스를 시작합니다.";

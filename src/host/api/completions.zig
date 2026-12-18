@@ -315,7 +315,7 @@ pub fn handleCompletions(
     var max_tokens_desc_buf: [MAX_TOKENS_DESC_LEN]u8 = undefined;
     log.info("POST /v1/completions (max_tokens={s}, temp={d:.2}, top_p={d:.2}, top_k={d}, stream={}) \n", .{ describeMaxTokens(&max_tokens_desc_buf, max_tokens, max_tokens_origin), temperature, top_p, top_k, is_stream });
     switch (prompt) {
-        .text => |t| log.info("  > \"{s}{s}\"\n", .{ t[0..@min(t.len, 80)], if (t.len > 80) "..." else "" }),
+        .text => |t| log.promptPreview(t),
         .ids => |ids| log.info("  > [{d} token ids]\n", .{ids.len}),
         else => unreachable,
     }
@@ -578,6 +578,7 @@ fn handleStreamingCompletion(
         .priority = stream.priority,
         .ablation = stream.ablation,
         .adapter_id = stream.adapter_id,
+        .glp = stream.glp,
     });
     var ts = StreamingTokenStream.initFromStream(running.?.stream, stream_mode, eos_token_ids);
 

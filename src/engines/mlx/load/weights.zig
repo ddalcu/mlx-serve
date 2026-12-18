@@ -395,18 +395,18 @@ pub fn getLayerScaleOrEmpty(weights: *const Weights, buf: *[256]u8, prefix: []co
 pub fn getLayerBias(weights: *const Weights, buf: *[256]u8, prefix: []const u8, layer: u32, suffix: []const u8, config: *const ModelConfig) error{MissingWeight}!mlx.mlx_array {
     // A pack with no `quantization` block may still store affine trunk linears beside dense ones.
     if (config.quant_bits == 0) return getLayerWeightOpt(weights, buf, prefix, layer, suffix) orelse mlx.mlx_array_new();
-    if (config.quant_mode.hasBiases() and !rawGgmlAt(weights, prefix, layer, suffix)) return try getLayerWeight(weights, buf, prefix, layer, suffix);
+    if (config.quant_mode.hasBiases() and !biaslessAt(weights, prefix, layer, suffix)) return try getLayerWeight(weights, buf, prefix, layer, suffix);
     return getLayerWeightOpt(weights, buf, prefix, layer, suffix) orelse mlx.mlx_array_new();
 }
 
-/// Whether the weight beside `<…>.biases` is a raw ggml table (its scales the GGUF type sentinel), which has none.
-fn rawGgmlAt(weights: *const Weights, prefix: []const u8, layer: u32, bias_suffix: []const u8) bool {
+/// Whether the weight beside `<…>.biases` has none: a dense one (no scales) or a raw ggml table (its scales the GGUF type sentinel).
+fn biaslessAt(weights: *const Weights, prefix: []const u8, layer: u32, bias_suffix: []const u8) bool {
     if (!std.mem.endsWith(u8, bias_suffix, ".biases")) return false;
     const stem = bias_suffix[0 .. bias_suffix.len - "biases".len];
     var nb: [256]u8 = undefined;
     var sb: [128]u8 = undefined;
     const w = getLayerWeightOpt(weights, &nb, prefix, layer, std.fmt.bufPrint(&sb, "{s}weight", .{stem}) catch return false) orelse return false;
-    const sc = getLayerWeightOpt(weights, &nb, prefix, layer, std.fmt.bufPrint(&sb, "{s}scales", .{stem}) catch return false) orelse return false;
+    const sc = getLayerWeightOpt(weights, &nb, prefix, layer, std.fmt.bufPrint(&sb, "{s}scales", .{stem}) catch return false) orelse return true;
     return gguf_kernels.infoOf(w, sc) != null;
 }
 

@@ -5,7 +5,9 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 if [[ $# == 0 ]]; then
     umask 002
-    "${ZIG:-$PWD/.zig-toolchain/zig}" build --build-file build-plugin-tests.zig -Doptimize=ReleaseFast
+    # With a shared cache, --build-file can reuse the server's build graph.
+    "${ZIG:-$PWD/.zig-toolchain/zig}" build --build-file build-plugin-tests.zig \
+        --cache-dir .zig-cache/plugin-trust -Doptimize=ReleaseFast
     binary=zig-out/bin/plugin-trust
     timeout 30 "$binary"
 else

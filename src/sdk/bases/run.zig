@@ -6,6 +6,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const ops = @import("../../mlx/ops.zig");
 const abi = @import("../../abi/plugin.zig");
 const block = @import("block.zig");
+const tp_mod = @import("tp.zig");
 
 const Array = ops.Array;
 const Graph = ops.Graph;
@@ -13,6 +14,11 @@ const Ctx = block.Ctx;
 const spliceRows = @import("../vision/splice.zig").spliceRows;
 const row_exact = @import("blocks/row_exact.zig");
 const prefillHeadDimFused = @import("../blocks/attention/attn256.zig").prefillHeadDimFused;
+
+/// Which part of a forward one Mac of a layer-split pipeline runs: `layers`, its span's layers over the embedded ids
+/// (or `Forward.embeds`, the previous Mac's residual), out the residual before the final norm; `head`, the final norm
+/// and the head over `Forward.hidden_in`, the last Mac's residual.
+pub const Stage = enum { whole, layers, head };
 
 /// One forward's arguments.
 pub const Run = struct {
@@ -64,9 +70,13 @@ pub const Run = struct {
     /// `Forward.ssm_checkpoints`: absolute positions after which a prompt forward files its recurrent state through
     /// `CacheOps.checkpoint`. Read by the model that serves it (`Caps.folds_prompt_tail`).
     prompt_checkpoints: []const u64 = &.{},
+    /// Tensor-parallel collective context (`world_size == 1` when standalone).
+    tp: tp_mod.Tp = .{},
+    /// A layer-split pipeline's part of the forward (`tableServe`).
+    stage: Stage = .whole,
 
     pub fn ctx(r: *const Run, g: *Graph, shared: *const block.Shared) Ctx {
-        return .{ .g = g, .mode = r.mode, .rows = r.rows, .slots = r.slots, .positions = r.positions, .caches = r.caches, .cache_ops = r.cache_ops, .shared = shared, .mask = r.mask, .mask_add = r.mask_add, .mask_add_global_only = r.mask_add_global_only, .bidirectional = r.bidirectional, .capture_spec = r.capture_spec, .mrope = r.mrope, .row_exact = r.row_exact, .offload = r.offload, .tree = r.tree };
+        return .{ .g = g, .mode = r.mode, .rows = r.rows, .slots = r.slots, .positions = r.positions, .caches = r.caches, .cache_ops = r.cache_ops, .shared = shared, .mask = r.mask, .mask_add = r.mask_add, .mask_add_global_only = r.mask_add_global_only, .bidirectional = r.bidirectional, .capture_spec = r.capture_spec, .mrope = r.mrope, .row_exact = r.row_exact, .offload = r.offload, .tree = r.tree, .tp = r.tp };
     }
 
     /// The embedded rows `h` with the media rows at their placeholders (a prompt chunk only, as the engine splices).
@@ -163,6 +173,8 @@ pub fn Model(comptime Base: type) type {
         placeholders: abi.PlaceholderIds = .{},
         /// The lane `Forward.row_exact` turns on; `off` = the weights are outside the row kernels.
         row_exact: row_exact.Lane = .off,
+        /// Tensor-parallel collective context populated at load (`tp.Tp.fromLoadCtx`).
+        tp: tp_mod.Tp = .{},
 
         pub fn of(m: *anyopaque) *@This() {
             return @ptrCast(@alignCast(m));
@@ -189,7 +201,21 @@ pub fn tableForward(comptime Base: type, m: *Model(Base), f: *const abi.Forward,
     if (f.rows == 0 or n_ids != slots * f.rows or f.positions.len < slots) return abi.Verdict.refuse(.failed, "tokens, rows and positions disagree");
     if (f.mode == .decode and f.rows != 1) return abi.Verdict.refuse(.failed, "a decode step is one row");
     if (f.tree.table.ctx != null and f.mode != .verify) return abi.Verdict.refuse(.failed, "a draft tree is a solo verify");
-    run(Base, m, f, out, slots) catch |e| return failed(e);
+    run(Base, m, f, out, slots, .whole) catch |e| return failed(e);
+    return .ok;
+}
+
+/// `DistHooks.serve` over a `Model` of a decoder base loaded with a layer span (`span.zig`): `Forward.hidden_in` set
+/// is rank 0's head stage, anything else a span's layers.
+pub fn tableServe(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.ForwardOut) abi.Verdict {
+    if (f.mode == .batched_rows or f.positions.len != 1) return abi.Verdict.refuse(.unsupported, "a pipeline stage serves one slot");
+    if (f.mode == .decode and f.rows != 1) return abi.Verdict.refuse(.failed, "a decode step is one row");
+    const stage: Stage = if (f.hidden_in.ctx != null) .head else .layers;
+    if (stage == .layers and f.embeds.ctx == null) {
+        const n_ids: usize = if (f.ids.ctx != null) idCount(f.ids) else f.tokens.len;
+        if (f.rows == 0 or n_ids != f.rows) return abi.Verdict.refuse(.failed, "tokens and rows disagree");
+    }
+    run(Base, m, f, out, 1, stage) catch |e| return failed(e);
     return .ok;
 }
 
@@ -216,7 +242,7 @@ fn mropeHalf(g: *Graph, x: Array, i: c_int) !Array {
     return g.reshape(try g.sliceAxis(x, 0, i, i + 1), ops.shape(x)[1..]);
 }
 
-fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.ForwardOut, slots: usize) !void {
+fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.ForwardOut, slots: usize, stage: Stage) !void {
     const bidirectional = f.size >= @offsetOf(abi.Forward, "bidirectional") + @sizeOf(bool) and f.bidirectional;
     if (bidirectional) {
         if (!(@hasDecl(Base, "serves_bidirectional") and Base.serves_bidirectional)) return error.BidirectionalUnsupported;
@@ -224,7 +250,9 @@ fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.Fo
     }
     var g = Graph.init(m.a, m.s);
     defer g.deinit();
-    const ids = try tokenIds(&g, m.a, f, slots);
+    const embeds: abi.Array = if (stage == .head) f.hidden_in else f.embeds;
+    // A stage fed rows embeds no ids (a worker's span holds no embedding).
+    const ids: Array = if (stage == .whole or embeds.ctx == null) try tokenIds(&g, m.a, f, slots) else .{};
     const caps = f.capture_layers.slice();
     const captured = try m.a.alloc(Array, caps.len);
     defer m.a.free(captured);
@@ -252,7 +280,7 @@ fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.Fo
         .bidirectional = bidirectional,
         .media_offset = f.media_offset,
         .placeholders = m.placeholders,
-        .embeds = .{ .ctx = f.embeds.ctx },
+        .embeds = .{ .ctx = embeds.ctx },
         .row_exact = if (f.row_exact) m.row_exact else .off,
         .offload = f.offload,
         .tree = if (f.tree.table.ctx == null) null else .{
@@ -261,6 +289,8 @@ fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.Fo
         },
         .pipeline_every = f.pipeline_every,
         .prompt_checkpoints = promptCheckpoints(f),
+        .tp = m.tp,
+        .stage = stage,
     };
     const res = try Base.forward(&m.weights, &m.shared, &g, ids, r);
     if (caps.len > 0) {

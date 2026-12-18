@@ -70,6 +70,8 @@ jobs:
 
   plugin-trust:
     needs: changes
+    permissions:
+      contents: read
     if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.plugins == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10

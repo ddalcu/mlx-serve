@@ -891,8 +891,8 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     // Peeked OUTSIDE the registry mutex — it stats the model dir, and no
     // other load should block on our filesystem.
     const media_peak = mediaPeakFor(self, entry);
-    const mlx_text = owned.gguf == null and gen_mod.modalityFromType(owned.config.model_type) == null and
-        !@import("../../host/plugins/loader.zig").engineServes(entry.path);
+    const engine_bills = owned.gguf == null and @import("../../host/plugins/loader.zig").engineServes(entry.path);
+    const mlx_text = owned.gguf == null and gen_mod.modalityFromType(owned.config.model_type) == null and !engine_bills;
     const validated_model_bytes: ?u64 = if (mlx_text)
         residentModelDiskBytes(self.allocator, self.io, entry.path, owned.config) catch |err| {
             self.registry.mutex.lockUncancelable(self.io);
@@ -903,7 +903,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     else
         null;
     const discovered_bytes = entry.bytes_on_disk;
-    var resident_model_bytes = residentGateBytes(validated_model_bytes, discovered_bytes, mlx_text);
+    var resident_model_bytes = residentGateBytes(validated_model_bytes, discovered_bytes, if (mlx_text) .mlx_text else if (engine_bills) .engine else .disk);
     // A plugin's accelerators that alone break the resident cap are declined, not the load (`declineAccel`).
     if (validated_model_bytes) |billed| if (@import("runtime/preflight.zig").accelOverCap(self.io, owned.config, billed, self.registry.max_resident_mem)) {
         if (declineAccel(self.allocator, self.io, entry.path, owned.config, billed) catch null) |lean| resident_model_bytes = lean;
@@ -1317,6 +1317,8 @@ fn batchable(self: *const Scheduler, slot: *const Slot) bool {
 pub fn batchVerdict(self: *const Scheduler, slot: *const Slot) BatchVerdict {
     _ = self;
     if (slot.legacy_gen != null and slot.legacy_gen.?.speech != null) return .speech;
+    // Before `.spec_active`: every group round (batched, MTP, DSpark) forwards the trunk with plain rows only.
+    if (slot.ctx.glp) return .glp;
     if (!slotTicksRegular(slot)) return .spec_active;
     // A slot whose module-head release is armed but not landed still holds the head.
     if (slotReleasePending(slot)) return .head_release_pending;
@@ -1542,4 +1544,24 @@ test "cancelAllInFlight: a request being prefilled at a chunk boundary is cancel
     sch.boundary_slot = &slot;
     cancelAllInFlight(&sch);
     try testing.expect(slot.cancelled.load(.acquire));
+}
+
+test "batchVerdict: a +glp slot decodes serial even with speculation armed, so no group round carries it" {
+    var lm: LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    lm.prefix_cache = null;
+    var cfg: ModelConfig = .{};
+    cfg.num_hidden_layers = 0;
+    var params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1 };
+    const plain = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer plain.deinit();
+    params.glp = true;
+    const steered = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer steered.deinit();
+    plain.enable_mtp = true;
+    steered.enable_mtp = true;
+    var sch: Scheduler = undefined;
+    try testing.expectEqual(BatchVerdict.spec_active, batchVerdict(&sch, plain));
+    try testing.expectEqual(BatchVerdict.glp, batchVerdict(&sch, steered));
 }

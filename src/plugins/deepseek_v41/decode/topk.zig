@@ -1075,7 +1075,7 @@ test "dsv41 dec topk: ubench" {
         .{ .kind = .gathered, .n = 131072 }, .{ .kind = .gathered, .n = 1048576 },
     };
     const copies = 4;
-    for (scenes) |sn| for ([_]usize{ 1, 6 }) |rows| {
+    for (scenes) |sn| for ([_]usize{ 1, 5, 6 }) |rows| {
         var tag: [48]u8 = undefined;
         if (!sceneOn(try std.fmt.bufPrint(&tag, "{t} {d}", .{ sn.kind, sn.n }))) continue;
         const ratio: usize = if (sn.kind == .plain) 2 else 1;

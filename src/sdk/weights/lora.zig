@@ -49,6 +49,7 @@ const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../util/log.zig");
 const rht = @import("../quant/hadamard/rht.zig");
+const row_split = @import("../blocks/dit/row_split.zig");
 
 /// Non-owning adapter reference installed on a linear layer. `at`/`bt` are
 /// pre-transposed so the hot path is two plain matmuls: bf16 for the image
@@ -632,9 +633,9 @@ pub fn addTo(y: mlx.mlx_array, x: mlx.mlx_array, refs: []const Ref, s: mlx.mlx_s
         _ = mlx.mlx_array_free(one.at);
         _ = mlx.mlx_array_free(one.bt);
     };
-    var xa = mlx.mlx_array_new();
+    // The narrow x@A tiles by row count: a row split's share computes it at the whole sequence's.
+    const xa = try row_split.matmulAsWhole(x, one.at, s);
     defer _ = mlx.mlx_array_free(xa);
-    try mlx.check(mlx.mlx_matmul(&xa, x, one.at, s));
     try mlx.check(mlx.mlx_addmm(&out, y, xa, one.bt, one.scale, 1.0, s));
     return out;
 }
@@ -3850,4 +3851,47 @@ test "joinRefs: a joined group's delta slices into each part's own delta, zeros 
         for (0..6) |c| try testing.expectApproxEqAbs(own[1][row * 6 + c], g[14 + c], 1e-5);
     }
     try testing.expect((try joinRefs(&.{ null, null }, widths[0..2], s)) == null);
+}
+
+test "addTo over a row split's share: every row comes out as the whole sequence's do" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const parity = @import("../testing/parity.zig");
+    // MiniMax-H3's 832x480 sequence and Turbo qkv adapter over a pair: on an M5 a plain rank-64 x@A over either share
+    // tiles, and rounds, unlike the whole's (up to 1.6e-2), which drifted 4 Turbo steps to 17 dB from one Mac; so does
+    // one past the adapter's inputs but under 2048 rows. On NAX, shares past 2048 rows run unpadded and still match.
+    const out: c_int = 512;
+    for ([_][3]c_int{ .{ 2817, 1295, 5376 }, .{ 2817, 1295, 1024 }, .{ 4500, 2100, 5376 } }) |shape| {
+        const whole, const cut, const in = shape;
+        var key = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(key);
+        try mlx.check(mlx.mlx_random_key(&key, 3));
+        var x = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x);
+        try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ whole, in }, 2, .bfloat16, 0, 1, key, s));
+        var y = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(y);
+        try mlx.check(mlx.mlx_random_normal(&y, &[_]c_int{ whole, out }, 2, .bfloat16, 0, 1, key, s));
+        var ref: Ref = .{ .at = mlx.mlx_array_new(), .bt = mlx.mlx_array_new(), .scale = 1.0 };
+        defer testFreeRef(ref);
+        try mlx.check(mlx.mlx_random_normal(&ref.at, &[_]c_int{ in, 64 }, 2, .bfloat16, 0, 0.02, key, s));
+        try mlx.check(mlx.mlx_random_normal(&ref.bt, &[_]c_int{ 64, out }, 2, .bfloat16, 0, 0.02, key, s));
+        const want = try addTo(y, x, &.{ref}, s);
+        defer _ = mlx.mlx_array_free(want);
+        defer row_split.share().* = null;
+        for ([_][2]c_int{ .{ 0, cut }, .{ cut, whole } }) |b| {
+            row_split.share().* = .{ .mine = @intCast(b[1] - b[0]), .whole = @intCast(whole) };
+            var part: [3]mlx.mlx_array = undefined;
+            for (&part, [_]mlx.mlx_array{ x, y, want }) |*p, src| {
+                p.* = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_slice(p, src, &[_]c_int{ b[0], 0 }, 2, &[_]c_int{ b[1], mlx.getShape(src)[1] }, 2, &[_]c_int{ 1, 1 }, 2, s));
+            }
+            defer for (part) |p| {
+                _ = mlx.mlx_array_free(p);
+            };
+            const got = try addTo(part[1], part[0], &.{ref}, s);
+            defer _ = mlx.mlx_array_free(got);
+            try testing.expectEqual(@as(f32, 0), try parity.maxAbsDiffF32(got, part[2], s));
+        }
+    }
 }

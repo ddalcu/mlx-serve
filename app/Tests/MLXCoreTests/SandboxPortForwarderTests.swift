@@ -46,24 +46,21 @@ final class SandboxPortForwarderTests: XCTestCase {
     }
 
     func testParseSnapshotExtractsMeminfo() {
-        let text = "=IP=192.168.64.4\nMemTotal:        1010536 kB\nMemAvailable:     612340 kB\n" + sample
+        let text = "=IP=192.168.64.4\nMemTotal:        1010536 kB\nMemFree:          200000 kB\nMemAvailable:     612340 kB\n" + sample
         let snap = GuestNetParser.parse(text)
         XCTAssertEqual(snap.memTotalKB, 1_010_536)
+        XCTAssertEqual(snap.memFreeKB, 200_000)
         XCTAssertEqual(snap.memAvailableKB, 612_340)
         XCTAssertEqual(snap.ports, [8080], "meminfo lines must not disturb port parsing")
     }
 
-    func testMemoryDisplayTextQuantizesAndFormats() {
-        // Quantized to 16 MB steps so a jittering guest doesn't re-render the
-        // tray every second (the MenuBarExtra churn class). Shows only the
-        // USED figure — the "/ total" suffix was tray noise.
-        XCTAssertEqual(AgentSandbox.memoryDisplayText(availableKB: 612_340, totalKB: 1_010_536),
-                       "384 MB RAM")
-        // Nearby readings quantize to the SAME string (no publish).
-        XCTAssertEqual(AgentSandbox.memoryDisplayText(availableKB: 610_000, totalKB: 1_010_536),
-                       AgentSandbox.memoryDisplayText(availableKB: 612_340, totalKB: 1_010_536))
-        XCTAssertEqual(AgentSandbox.memoryDisplayText(availableKB: 2_000_000, totalKB: 4_100_000),
-                       "2048 MB RAM")
+    func testGuestMemoryQuantizesToTenthsOfAGiB() {
+        // 4 GiB guest, 3.4 GiB available: 0.6 used, drawn like the MEM row.
+        let mem = GuestMemory(totalKB: 4 << 20, availableKB: 3_565_158)
+        XCTAssertEqual(mem.label, "0.6/4G")
+        XCTAssertEqual(mem.percent, 15, accuracy: 0.01)
+        // A few MB of jitter is the same value, so nothing publishes.
+        XCTAssertEqual(mem, GuestMemory(totalKB: 4 << 20, availableKB: 3_560_000))
     }
 
     func testParseSnapshotSurvivesTtyCrlfLineEndings() {

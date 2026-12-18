@@ -68,6 +68,14 @@ pub fn forcedToolOpener(allocator: std.mem.Allocator, template: []const u8, forc
             .name => |n| try std.fmt.allocPrint(allocator, "<ctrl3>{{\"name\":\"{s}\",\"arguments\":", .{n}),
         };
     }
+    if (std.mem.indexOf(u8, template, "[TOOL_CALLS]") != null and
+        std.mem.indexOf(u8, template, "[ARGS]") != null)
+    {
+        return switch (forced) {
+            .any => try allocator.dupe(u8, "[TOOL_CALLS]"),
+            .name => |n| try std.fmt.allocPrint(allocator, "[TOOL_CALLS]{s}[ARGS]{{", .{n}),
+        };
+    }
     return null;
 }
 

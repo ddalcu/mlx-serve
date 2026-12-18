@@ -36,7 +36,7 @@ pub const Fact = struct { model: usize, eligible: bool, tail: usize = 0 };
 pub fn factOf(slot: *Slot, no_batched_decode: bool) Fact {
     const xfm = slot.model.transformer orelse return .{ .model = 0, .eligible = false };
     const tail = slotUncachedTail(slot);
-    const eligible = !no_batched_decode and (intree.inner(xfm) != null or pluginBatchesPrefill(xfm)) and !slot.warm and
+    const eligible = !no_batched_decode and (intree.inner(xfm) != null or pluginBatchesPrefill(xfm)) and !slot.warm and !slot.ctx.glp and
         slot.vision_embeddings == null and slot.mrope_pos == null and slot.media.len == 0 and
         !slot.prompt_logprobs and slot.speech == null and slot.dflash == null and
         !(slot.enable_drafter and slot.drafter != null) and tail <= GROUP_MAX_TAIL;

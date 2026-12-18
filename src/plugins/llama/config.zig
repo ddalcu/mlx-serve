@@ -9,6 +9,7 @@ const generation = @import("../../sdk/config/generation.zig");
 const quant_config = @import("../../sdk/config/quantization_config.zig");
 const rope_scaling = @import("../../sdk/config/rope_scaling.zig");
 const json_read = @import("../../sdk/config/json.zig");
+const Span = @import("../../sdk/bases/span.zig").Span;
 
 pub const plugin = @import("../../sdk/plugin.zig").Plugin{
     .name = "llama",
@@ -55,6 +56,8 @@ pub const Config = struct {
     quant: abi.Quant = .{},
     /// `{"bits":..,"group_size":..,"mode":".."}` for the quant format's `open`.
     block_json: []const u8 = "{}",
+    /// The layers this process loads (`--dist pipeline`); `num_hidden_layers` is the checkpoint's.
+    span: Span = .{ .count = 0, .total = 0 },
 };
 
 const gpa = std.heap.c_allocator;
@@ -115,7 +118,6 @@ pub fn parseFamily(comptime fam: Family, dir: *const abi.PackDir, config_json: a
             return abi.Verdict.refuse(.unsupported, fam.name ++ ": " ++ why);
         }
     }.v;
-    if (span != null) return unsupported("a layer span (the cluster split)");
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const doc = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), config_json.slice(), .{}) catch
@@ -186,13 +188,14 @@ pub fn parseFamily(comptime fam: Family, dir: *const abi.PackDir, config_json: a
         c.tie_word_embeddings = v.bool;
     };
 
+    c.span = Span.of(span, c.num_hidden_layers) catch return unsupported("a layer span past the checkpoint");
     var p: abi.Parsed = .{ .caps = .{ .batches_decode = batches_decode and c.rope != .dynamic, .dflash_capture = true } };
     const s = &p.shell;
     s.* = .{
         .vocab_size = c.vocab_size,
         .hidden_size = c.hidden_size,
         .intermediate_size = c.intermediate_size,
-        .num_hidden_layers = c.num_hidden_layers,
+        .num_hidden_layers = c.span.count,
         .num_attention_heads = c.num_attention_heads,
         .num_key_value_heads = c.num_key_value_heads,
         .head_dim = c.head_dim,

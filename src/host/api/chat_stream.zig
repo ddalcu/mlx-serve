@@ -275,6 +275,7 @@ pub fn handleStreamingGeneration(
         .priority = stream.priority,
         .ablation = stream.ablation,
         .adapter_id = stream.adapter_id,
+        .glp = stream.glp,
         .mrope_pos = mrope.pos,
         .mrope_total = mrope.total,
         .mrope_delta = mrope.delta,
