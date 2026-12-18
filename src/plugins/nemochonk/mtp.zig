@@ -101,14 +101,14 @@ pub const MtpHead = struct {
         }
 
         const mn_k: []const u8 = blk: {
-            inline for (.{ "mtp_norm.weight", "model.mtp_norm.weight", "mtp.norm.weight" }) |c| {
+            inline for (.{ "mtp_norm.weight", "model.mtp_norm.weight", "mtp.norm.weight", "mtp.out_norm.weight" }) |c| {
                 if (r.has(c)) break :blk c;
             }
             return error.MissingWeight;
         };
         h.mtp_norm = try r.share(mn_k);
 
-        const lp = [_][]const u8{ "mtp_layers.0", "model.mtp_layers.0", "mtp.layers.0" };
+        const lp = [_][]const u8{ "mtp_layers.0", "model.mtp_layers.0", "mtp.layers.0", "mtp.layer" };
         var kb: [256]u8 = undefined;
 
         h.attn_norm = try r.share(r.findKey(&kb, &lp, "attention_norm.weight") catch
@@ -119,9 +119,9 @@ pub const MtpHead = struct {
             var dw: weights.DsaWeights = .{};
             errdefer dw.deinit();
             const q_dim = cfg.num_attention_heads * cfg.head_dim;
-            dw.wq = r.loadLinearAny(&lp, "attention.wq", cfg.hidden_size) catch try r.loadLinearAny(&lp, "self_attn.wq", cfg.hidden_size);
-            dw.wk = r.loadLinearAny(&lp, "attention.wk", cfg.hidden_size) catch try r.loadLinearAny(&lp, "self_attn.wk", cfg.hidden_size);
-            dw.wv = r.loadLinearAny(&lp, "attention.wv", cfg.hidden_size) catch try r.loadLinearAny(&lp, "self_attn.wv", cfg.hidden_size);
+            dw.wq = try r.loadLinearOf(&lp, &.{ "attention.wq", "self_attn.wq", "self_attn.q_proj" }, cfg.hidden_size);
+            dw.wk = try r.loadLinearOf(&lp, &.{ "attention.wk", "self_attn.wk", "self_attn.k_proj" }, cfg.hidden_size);
+            dw.wv = try r.loadLinearOf(&lp, &.{ "attention.wv", "self_attn.wv", "self_attn.v_proj" }, cfg.hidden_size);
             dw.wo = r.loadLinearAny(&lp, "attention.wo", q_dim) catch try r.loadLinearAny(&lp, "self_attn.o_proj", q_dim);
 
             dw.indexer = iblk: {
@@ -145,8 +145,7 @@ pub const MtpHead = struct {
 
         if (mcfg.is_moe) {
             if (mcfg.shortcut_moe) {
-                h.shortcut_norm = try r.share(r.findKey(&kb, &lp, "shortcut_moe_pre_norm.weight") catch
-                    try r.findKey(&kb, &lp, "mlp.shortcut_norm.weight"));
+                h.shortcut_norm = try r.share(try r.findKeyOf(&kb, &lp, &.{ "shortcut_moe_pre_norm.weight", "mlp.shortcut_norm.weight", "shortcut_pre_norm.weight" }));
             }
             h.ffn = .{ .moe = mblk: {
                 var mw: weights.MoeWeights = .{};

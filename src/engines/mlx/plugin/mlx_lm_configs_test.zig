@@ -69,6 +69,7 @@ const cases = [_]Case{
     pinned("glm5_next-mlx-community-4bit"),
     pinned("bailing_hybrid-ling-3.0-tiny-4bit"),
     pinned("nemochonk"),
+    case("dsif2012_NemoChonk-Nano-95B-A7B-Preview-MLX-MXFP4-MXFP8-MTP"),
     pinned("nemochonk-pixtral"),
     gemma("gemma-3-1b-it-4bit"),
     gemma("gemma-3-4b-it-4bit"),

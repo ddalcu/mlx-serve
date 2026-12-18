@@ -2,7 +2,13 @@
 
 Owns Mistral 5 / NemoChonk (`mistral_large5`, `pixtral` wrapper carrying `mistral_large5` text config, and
 raw Mistral consolidated `params.json` checkpoints with `hybrid_layer_pattern` + `gdp`), covering Nano 95B-A7B and
-Flash 422B-A24B (text-only and multimodal Pixtral Vision).
+Flash 422B-A24B (text-only and multimodal Pixtral Vision). Also mlx-lm's `nemochonk` layout (ml-explore/mlx-lm#2203):
+`model.layers.<block>.*` names, wide-residual factors stored resolved, MTP as `mtp.layer.*`, vision under Mistral's names.
+
+- **An mlx-lm pack stores GDP k/v/beta rows (and their conv rows) householder-major**: `gdpRowsFromMlxLm` /
+  `convFromMlxLm` put them back head-major before fusion; loaded as stored, the recurrence reads the wrong heads.
+- **An affine head's scales load as f32** (`f32HeadScales`): MLX's quantized matmul rounds through the scales' dtype,
+  so bf16 scales give bf16 logits whatever `unemb_logits_in_fp32` says.
 
 - **Config (`config.zig`, MLX-free)**: parses both raw Mistral `params.json` and adapted HF/MLX `config.json`, including
   optional `vision_encoder` / `multimodal.vision_encoder_args` / `vision_config` (setting `caps.images = true` and

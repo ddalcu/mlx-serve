@@ -60,6 +60,7 @@ pub const types = [_][]const u8{
     "bailing_hybrid",
     "mistral_large5",
     "pixtral",
+    "nemochonk",
 };
 
 /// Decoder types whose plugin serves the embedding arm too (a padded batch, no cache): a pack whose folder name makes

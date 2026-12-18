@@ -108,12 +108,17 @@ pub const MISTRAL_V15_CHAT_TEMPLATE =
     "{%- endif -%}" ++
     "{%- endfor -%}";
 
+/// Mistral 5 / NemoChonk, as Mistral's release names it or as mlx-lm's layout does.
+fn isMistral5(model_type: []const u8) bool {
+    return std.mem.eql(u8, model_type, "mistral_large5") or std.mem.eql(u8, model_type, "nemochonk");
+}
+
 /// Our pinned template for a family whose packs can ship none (discovery reads it to mark them chat-capable):
 /// pipenetwork's REAP DSV4 builds, oMLX's Qwen4 packs, and raw Mistral 5 consolidated checkpoints carry no
 /// Jinja chat template, and the generic fallback renders wrong-family markers.
 pub fn familyFallbackTemplate(model_type: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, model_type, "deepseek_v4")) return @embedFile("../../fixtures/dsv4_chat_template.jinja");
-    if (std.mem.eql(u8, model_type, "mistral_large5")) return MISTRAL_V15_CHAT_TEMPLATE;
+    if (isMistral5(model_type)) return MISTRAL_V15_CHAT_TEMPLATE;
     for ([_][]const u8{ "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text" }) |t| {
         if (std.mem.eql(u8, model_type, t)) return @embedFile("../../fixtures/qwen4_chat_template.jinja");
     }
@@ -205,7 +210,7 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
         const tmpl = familyFallbackTemplate(mt) orelse return error.FileNotFound;
         const chat_template = try allocator.dupe(u8, tmpl);
         errdefer allocator.free(chat_template);
-        const is_mistral = std.mem.eql(u8, mt, "mistral_large5");
+        const is_mistral = isMistral5(mt);
         const bos_token: ?[]const u8 = if (is_mistral) try allocator.dupe(u8, "<s>") else null;
         errdefer if (bos_token) |b| allocator.free(b);
         const eos_token: ?[]const u8 = if (is_mistral) try allocator.dupe(u8, "</s>") else null;
@@ -790,4 +795,19 @@ test "loadChatConfig: pixtral wrapper with mistral_large5 text_config falls back
     const other_dir = try std.fmt.allocPrint(allocator, "{s}/other_pixtral", .{path_buf[0..root_len]});
     defer allocator.free(other_dir);
     try testing.expectError(error.FileNotFound, loadChatConfig(io, allocator, other_dir));
+}
+
+test "loadChatConfig: an mlx-lm nemochonk pack without a template gets Mistral's v15 template and markers" {
+    const io = testing.io;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"nemochonk\",\"hidden_size\":64}" });
+    var cc = try loadChatConfig(io, allocator, path_buf[0..root_len]);
+    defer cc.deinit();
+    try testing.expectEqualStrings(MISTRAL_V15_CHAT_TEMPLATE, cc.chat_template);
+    try testing.expectEqualStrings("<s>", cc.bos_token.?);
+    try testing.expectEqualStrings("</s>", cc.eos_token.?);
 }

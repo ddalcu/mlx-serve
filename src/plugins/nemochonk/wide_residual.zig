@@ -25,6 +25,15 @@ pub const Readout = struct {
         return .{ .w_r = sc.out(shaped) };
     }
 
+    /// mlx-lm's layout stores `sigmoid(read_logit)` itself (`read_weight`, `head_read_weight`).
+    pub fn fromWeight(w: Array, num_streams: u32, s: mlx.mlx_stream) !Readout {
+        var sc = Scope.init(std.heap.c_allocator, s);
+        defer sc.deinit();
+        const shaped = try sc.reshape(try sc.astype(w, .float32), &.{ 1, 1, @intCast(num_streams), 1 });
+        try mlx.check(mlx.mlx_array_eval(shaped));
+        return .{ .w_r = sc.out(shaped) };
+    }
+
     pub fn deinit(self: *Readout) void {
         if (self.w_r.ctx != null) _ = mlx.mlx_array_free(self.w_r);
         self.w_r = .{};
@@ -60,6 +69,16 @@ pub const Connection = struct {
         defer _ = mlx.mlx_vector_array_free(pair);
         try mlx.check(mlx.mlx_eval(pair));
         return .{ .readout = ro, .w_w = sc.out(ww), .ret = sc.out(ret) };
+    }
+
+    /// mlx-lm's layout: the three factors above already resolved (`read_weight`, `write_weight`, `retain_weight`).
+    pub fn fromWeights(read: Array, write_w: Array, retain: Array, num_streams: u32, s: mlx.mlx_stream) !Connection {
+        var ro = try Readout.fromWeight(read, num_streams, s);
+        errdefer ro.deinit();
+        var w_w = try Readout.fromWeight(write_w, num_streams, s);
+        errdefer w_w.deinit();
+        const ret = try Readout.fromWeight(retain, num_streams, s);
+        return .{ .readout = ro, .w_w = w_w.w_r, .ret = ret.w_r };
     }
 
     pub fn deinit(self: *Connection) void {

@@ -14,7 +14,7 @@ pub const plugin = sdk_plugin.Plugin{
     .gate_models = &.{},
 };
 
-pub const model_types = [_][]const u8{"mistral_large5"};
+pub const model_types = [_][]const u8{ "mistral_large5", "nemochonk" };
 
 pub const max_blocks = 128;
 pub const max_sublayers = 256;
@@ -165,11 +165,12 @@ pub const Config = struct {
 
 const gpa = std.heap.c_allocator;
 
-/// Claim `mistral_large5` by type, and `pixtral` wrappers or raw `params.json` (`hybrid_layer_pattern` + `gdp`) by marker.
+/// Claim `mistral_large5` and mlx-lm's `nemochonk` by type, and `pixtral` wrappers or raw `params.json`
+/// (`hybrid_layer_pattern` + `gdp`) by marker.
 pub fn claims(model_type: abi.Str, config_json: abi.Str, _: *const abi.PackDir) callconv(.c) abi.Claim {
     const mt = model_type.slice();
     const js = config_json.slice();
-    if (std.mem.eql(u8, mt, "mistral_large5")) return .by_type;
+    for (model_types) |t| if (std.mem.eql(u8, mt, t)) return .by_type;
     const has_raw = std.mem.indexOf(u8, js, "\"hybrid_layer_pattern\"") != null and
         std.mem.indexOf(u8, js, "\"gdp\"") != null;
     if (std.mem.eql(u8, mt, "pixtral")) {
@@ -368,7 +369,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     const is_raw = mt_opt == null and field(cfg, "hybrid_layer_pattern") != null and optObj(cfg, "gdp") != null;
     if (!is_raw) {
         const mt = mt_opt orelse return unsupported("no model_type");
-        if (!std.mem.eql(u8, mt, "mistral_large5")) {
+        if (!std.mem.eql(u8, mt, "mistral_large5") and !std.mem.eql(u8, mt, "nemochonk")) {
             const sub_mt = strVal(field(cfg, "model_type")) orelse "";
             if (!(std.mem.eql(u8, mt, "pixtral") and std.mem.eql(u8, sub_mt, "mistral_large5")))
                 return unsupported("another model_type");

@@ -23,7 +23,7 @@ pub fn keepKey(p: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
     const k = key.slice();
     if (std.mem.indexOf(u8, k, ".image_tokens_fake_quantizer") != null) return false;
     if (std.mem.endsWith(u8, k, ".qscale_act")) return false;
-    if (p.spec.mtp_layout == .none and std.mem.startsWith(u8, k, "mtp_")) return false;
+    if (p.spec.mtp_layout == .none and (std.mem.startsWith(u8, k, "mtp_") or std.mem.startsWith(u8, k, "mtp."))) return false;
     if (!p.caps.images) {
         inline for (.{
             "vision_encoder.",
@@ -70,11 +70,13 @@ pub const Linear = struct {
     }
 };
 
-/// Fuse dense same-dtype `[in, out_i]` NT views into one row-major `[sum(out_i), in]` buffer wrapped in a
-/// zero-copy `[in, sum(out_i)]` NT view (preserving Steel-GEMM NT layout for T=4 verify) and free the originals.
-/// Returns `null` (leaving `parts` untouched) when any projection is quantized or dtypes differ.
-pub fn tryFuseDenseLinears(s: mlx.mlx_stream, parts: []const *Linear) !?Linear {
+/// Fuse projections of one input into one and free the originals: quantized parts sharing (bits, group, mode)
+/// concatenate their rows; dense same-dtype `[in, out_i]` NT views become one row-major `[sum(out_i), in]` buffer
+/// wrapped in a zero-copy `[in, sum(out_i)]` NT view (preserving Steel-GEMM NT layout for T=4 verify).
+/// Returns `null` (leaving `parts` untouched) when the parts do not share a layout.
+pub fn tryFuseLinears(s: mlx.mlx_stream, parts: []const *Linear) !?Linear {
     if (parts.len == 0) return null;
+    if (parts[0].s.ctx != null) return fuseQuantized(s, parts);
     const dt = if (parts[0].w.ctx != null and parts[0].s.ctx == null) mlx.mlx_array_dtype(parts[0].w) else return null;
     for (parts[1..]) |p| {
         if (p.w.ctx == null or p.s.ctx != null or mlx.mlx_array_dtype(p.w) != dt) return null;
@@ -96,6 +98,27 @@ pub fn tryFuseDenseLinears(s: mlx.mlx_stream, parts: []const *Linear) !?Linear {
     try mlx.check(mlx.mlx_array_eval(fused_nt));
     for (parts) |p| p.deinit();
     return .{ .w = fused_nt };
+}
+
+fn fuseQuantized(s: mlx.mlx_stream, parts: []const *Linear) !?Linear {
+    const p0 = parts[0];
+    const cols = mlx.getShape(p0.w)[1];
+    for (parts[1..]) |p| {
+        if (p.s.ctx == null or p.bits != p0.bits or p.group_size != p0.group_size or p.mode != p0.mode or
+            (p.b.ctx == null) != (p0.b.ctx == null) or mlx.getShape(p.w)[1] != cols) return null;
+    }
+    var out: Linear = .{ .bits = p0.bits, .group_size = p0.group_size, .mode = p0.mode };
+    errdefer out.deinit();
+    inline for (.{ "w", "s", "b" }) |f| if (@field(p0.*, f).ctx != null) {
+        const vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        for (parts) |p| _ = mlx.mlx_vector_array_append_value(vec, @field(p.*, f));
+        @field(out, f) = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_concatenate_axis(&@field(out, f), vec, 0, s));
+        try mlx.check(mlx.mlx_array_eval(@field(out, f)));
+    };
+    for (parts) |p| p.deinit();
+    return out;
 }
 
 /// Stacked 3D routed expert bank `[E, out, packed]` (quantized) or `[E, in, out]` (dense pre-transposed).
@@ -192,13 +215,13 @@ pub const DsaWeights = struct {
 /// when present and dense same-dtype, else 3 `[wq | wk | wv]`).
 pub fn fuseDsaInputs(dw: *DsaWeights, s: mlx.mlx_stream) !void {
     if (dw.indexer) |*ix| {
-        if (try tryFuseDenseLinears(s, &.{ &dw.wq, &dw.wk, &dw.wv, &ix.wk, &ix.weights_proj })) |f5| {
+        if (try tryFuseLinears(s, &.{ &dw.wq, &dw.wk, &dw.wv, &ix.wk, &ix.weights_proj })) |f5| {
             dw.qkv_proj = f5;
             dw.qkv_includes_idx = true;
             return;
         }
     }
-    if (try tryFuseDenseLinears(s, &.{ &dw.wq, &dw.wk, &dw.wv })) |f3| {
+    if (try tryFuseLinears(s, &.{ &dw.wq, &dw.wk, &dw.wv })) |f3| {
         dw.qkv_proj = f3;
         dw.qkv_includes_idx = false;
     }
@@ -369,6 +392,19 @@ pub const Reader = struct {
             const k = try std.fmt.bufPrint(buf, "{s}.{s}", .{ p, leaf });
             if (self.has(k)) return k;
         }
+        return error.MissingWeight;
+    }
+
+    /// The first of `leaves` (each layout's name for one tensor) the pack carries under `prefixes`.
+    pub fn findKeyOf(self: *const Reader, buf: []u8, prefixes: []const []const u8, comptime leaves: []const []const u8) ![]const u8 {
+        inline for (leaves) |leaf| if (self.findKey(buf, prefixes, leaf)) |k| return k else |_| {};
+        return error.MissingWeight;
+    }
+
+    /// `loadLinearAny` over each layout's name for one projection.
+    pub fn loadLinearOf(self: *const Reader, prefixes: []const []const u8, comptime leaves: []const []const u8, in_dim: u32) !Linear {
+        var bb: [256]u8 = undefined;
+        inline for (leaves) |leaf| if (self.findBase(&bb, prefixes, leaf)) |base| return self.loadLinear(base, in_dim) else |_| {};
         return error.MissingWeight;
     }
 
@@ -631,8 +667,72 @@ fn buildConvWeightF32(r: *const Reader, prefixes: []const []const u8, kernel: u3
     return sc.out(cat);
 }
 
+/// Rows `(householder, head, d)` -> `(head, householder, d)`: undoes mlx-lm's `_reorder_gdp_updates`.
+fn gdpRowsToHeadMajor(sc: *Scope, a: Array, cfg: *const config.Config) !Array {
+    const sh = mlx.getShape(a);
+    const heads: c_int = @intCast(cfg.gdp_num_heads);
+    const khh: c_int = @intCast(cfg.gdp_num_householder);
+    var split: [6]c_int = undefined;
+    var perm: [6]c_int = undefined;
+    split[0] = khh;
+    split[1] = heads;
+    split[2] = @divExact(sh[0], heads * khh);
+    for (sh[1..], 3..) |d, i| split[i] = d;
+    const n = sh.len + 2;
+    for (0..n) |i| perm[i] = @intCast(i);
+    perm[0] = 1;
+    perm[1] = 0;
+    return sc.reshape(try sc.transpose(try sc.reshape(a, split[0..n]), perm[0..n]), sh);
+}
+
+/// A GDP k/v/beta projection from mlx-lm's layout, rows back in the head-major order the kernels read.
+fn gdpRowsFromMlxLm(lin: *Linear, cfg: *const config.Config, s: mlx.mlx_stream) !void {
+    var sc = Scope.init(gpa, s);
+    defer sc.deinit();
+    if (lin.s.ctx == null) {
+        // Dense weights are held as an `[in, out]` view of `[out, in]` rows.
+        const rows = try gdpRowsToHeadMajor(&sc, try sc.transpose(lin.w, &.{ 1, 0 }), cfg);
+        const view = try sc.transpose(rows, &.{ 1, 0 });
+        try mlx.check(mlx.mlx_array_eval(view));
+        _ = mlx.mlx_array_free(lin.w);
+        lin.w = sc.out(view);
+        return;
+    }
+    inline for (.{ &lin.w, &lin.s, &lin.b }) |p| if (p.ctx != null) {
+        const fixed = try gdpRowsToHeadMajor(&sc, p.*, cfg);
+        try mlx.check(mlx.mlx_array_eval(fixed));
+        _ = mlx.mlx_array_free(p.*);
+        p.* = sc.out(fixed);
+    };
+}
+
+/// mlx-lm's merged `conv1d.weight` `[q|k|v, W, 1]` (k and v rows reordered) as the f32 `[C, W, 1]` the kernels read.
+fn convFromMlxLm(r: *const Reader, key: []const u8, cfg: *const config.Config) !Array {
+    var sc = Scope.init(gpa, r.s);
+    defer sc.deinit();
+    const raw_w = r.raw(key);
+    const f = if (mlx.mlx_array_dtype(raw_w) == .float32) raw_w else try sc.astype(raw_w, .float32);
+    const q_dim: c_int = @intCast(cfg.gdp_num_heads * cfg.gdp_qk_head_dim);
+    const k_dim: c_int = @intCast(cfg.gdp_num_heads * cfg.gdp_num_householder * cfg.gdp_qk_head_dim);
+    const total = mlx.getShape(f)[0];
+    const q = try sc.slice(f, 0, 0, q_dim);
+    const k = try gdpRowsToHeadMajor(&sc, try sc.slice(f, 0, q_dim, q_dim + k_dim), cfg);
+    const v = try gdpRowsToHeadMajor(&sc, try sc.slice(f, 0, q_dim + k_dim, total), cfg);
+    const cat = try sc.concat(&.{ q, k, v }, 0);
+    try mlx.check(mlx.mlx_array_eval(cat));
+    return sc.out(cat);
+}
+
 fn loadWideConn(r: *const Reader, prefixes: []const []const u8, comptime branch: []const u8, comptime hf_branch: []const u8) !wide.Connection {
     var kb: [256]u8 = undefined;
+    // mlx-lm: `attn_conn` / `ffn_conn` carry the factors already resolved from their logits.
+    const mlx_lm = if (comptime std.mem.eql(u8, branch, "attention")) "attn_conn" else branch ++ "_conn";
+    if (r.findKey(&kb, prefixes, mlx_lm ++ ".read_weight")) |rk| {
+        const read = r.raw(rk);
+        const write_w = r.raw(try r.findKey(&kb, prefixes, mlx_lm ++ ".write_weight"));
+        const retain = r.raw(try r.findKey(&kb, prefixes, mlx_lm ++ ".retain_weight"));
+        return wide.Connection.fromWeights(read, write_w, retain, r.cfg.num_residual_streams, r.s);
+    } else |_| {}
     const rl = r.findKey(&kb, prefixes, branch ++ "_connection.reader.read_logit") catch
         try r.findKey(&kb, prefixes, hf_branch ++ "_wide_residual.read_logit");
     const r_arr = r.raw(rl);
@@ -671,13 +771,14 @@ pub fn loadTrunk(ctx: *const abi.LoadCtx, cfg: *const config.Config) !TrunkWeigh
     tw.final_norm = try r.share(norm_key);
     tw.act_dtype = mlx.mlx_array_dtype(tw.final_norm);
 
-    const readout_key: []const u8 = blk: {
+    tw.final_read = if (r.has("model.head_read_weight"))
+        try wide.Readout.fromWeight(r.raw("model.head_read_weight"), cfg.num_residual_streams, s)
+    else blk: {
         inline for (.{ "wide_residual_readout.read_logit", "model.wide_residual_readout.read_logit", "language_model.model.wide_residual_readout.read_logit" }) |cand| {
-            if (r.has(cand)) break :blk cand;
+            if (r.has(cand)) break :blk try wide.Readout.fromLogit(r.raw(cand), cfg.num_residual_streams, s);
         }
         return error.MissingWeight;
     };
-    tw.final_read = try wide.Readout.fromLogit(r.raw(readout_key), cfg.num_residual_streams, s);
 
     const head_base_opt: ?[]const u8 = blk: {
         inline for (.{ "output", "lm_head", "language_model.lm_head" }) |cand| {
@@ -732,18 +833,25 @@ pub fn loadTrunk(ctx: *const abi.LoadCtx, cfg: *const config.Config) !TrunkWeigh
                 var gw: GdpWeights = .{};
                 errdefer gw.deinit();
                 const out_dim = cfg.gdp_num_heads * cfg.gdp_v_head_dim;
-                gw.wq = r.loadLinearAny(mix_prefixes, "attention.wq", cfg.hidden_size) catch try r.loadLinearAny(mix_prefixes, "self_attn.wq", cfg.hidden_size);
-                gw.wk = r.loadLinearAny(mix_prefixes, "attention.wk", cfg.hidden_size) catch try r.loadLinearAny(mix_prefixes, "self_attn.wk", cfg.hidden_size);
-                gw.wv = r.loadLinearAny(mix_prefixes, "attention.wv", cfg.hidden_size) catch try r.loadLinearAny(mix_prefixes, "self_attn.wv", cfg.hidden_size);
-                gw.wo_gate = r.loadLinearAny(mix_prefixes, "attention.wo_gate", cfg.hidden_size) catch try r.loadLinearAny(mix_prefixes, "self_attn.wo_gate", cfg.hidden_size);
-                gw.wo = r.loadLinearAny(mix_prefixes, "attention.wo", out_dim) catch try r.loadLinearAny(mix_prefixes, "self_attn.o_proj", out_dim);
-                gw.w_decay = r.loadLinearAny(mix_prefixes, "attention.w_decay", cfg.hidden_size) catch try r.loadLinearAny(mix_prefixes, "self_attn.w_decay", cfg.hidden_size);
-                gw.w_beta = r.loadLinearAny(mix_prefixes, "attention.w_beta", cfg.hidden_size) catch try r.loadLinearAny(mix_prefixes, "self_attn.w_beta", cfg.hidden_size);
-                if (try tryFuseDenseLinears(s, &.{ &gw.wq, &gw.wk, &gw.wv, &gw.wo_gate, &gw.w_decay, &gw.w_beta })) |fused| {
+                const hs = cfg.hidden_size;
+                gw.wq = try r.loadLinearOf(mix_prefixes, &.{ "attention.wq", "self_attn.wq", "linear_attn.q_proj" }, hs);
+                gw.wk = try r.loadLinearOf(mix_prefixes, &.{ "attention.wk", "self_attn.wk", "linear_attn.k_proj" }, hs);
+                gw.wv = try r.loadLinearOf(mix_prefixes, &.{ "attention.wv", "self_attn.wv", "linear_attn.v_proj" }, hs);
+                gw.wo_gate = try r.loadLinearOf(mix_prefixes, &.{ "attention.wo_gate", "self_attn.wo_gate", "linear_attn.o_gate" }, hs);
+                gw.wo = try r.loadLinearOf(mix_prefixes, &.{ "attention.wo", "self_attn.o_proj", "linear_attn.o_proj" }, out_dim);
+                gw.w_decay = try r.loadLinearOf(mix_prefixes, &.{ "attention.w_decay", "self_attn.w_decay", "linear_attn.decay_proj" }, hs);
+                gw.w_beta = try r.loadLinearOf(mix_prefixes, &.{ "attention.w_beta", "self_attn.w_beta", "linear_attn.beta_proj" }, hs);
+                const merged_conv: ?[]const u8 = r.findKey(&kb, mix_prefixes, "linear_attn.conv1d.weight") catch null;
+                if (merged_conv != null) {
+                    inline for (.{ &gw.wk, &gw.wv, &gw.w_beta }) |lin| try gdpRowsFromMlxLm(lin, cfg, s);
+                    gw.conv_w_f32 = try convFromMlxLm(&r, merged_conv.?, cfg);
+                } else {
+                    gw.conv_w_f32 = try buildConvWeightF32(&r, mix_prefixes, cfg.gdp_conv_kernel);
+                }
+                if (try tryFuseLinears(s, &.{ &gw.wq, &gw.wk, &gw.wv, &gw.wo_gate, &gw.w_decay, &gw.w_beta })) |fused| {
                     gw.in_proj = fused;
                 }
-                gw.conv_w_f32 = try buildConvWeightF32(&r, mix_prefixes, cfg.gdp_conv_kernel);
-                const al_key = r.findKey(&kb, mix_prefixes, "attention.decay.A_log") catch try r.findKey(&kb, mix_prefixes, "self_attn.A_log");
+                const al_key = try r.findKeyOf(&kb, mix_prefixes, &.{ "attention.decay.A_log", "self_attn.A_log", "linear_attn.A_log" });
                 gw.exp_a = blk: {
                     const a_log = try r.shareF32(al_key);
                     defer _ = mlx.mlx_array_free(a_log);
@@ -753,9 +861,9 @@ pub fn loadTrunk(ctx: *const abi.LoadCtx, cfg: *const config.Config) !TrunkWeigh
                     try mlx.check(mlx.mlx_array_eval(ea));
                     break :blk ea;
                 };
-                const dt_key = r.findKey(&kb, mix_prefixes, "attention.decay.dt_bias") catch try r.findKey(&kb, mix_prefixes, "self_attn.dt_bias");
+                const dt_key = try r.findKeyOf(&kb, mix_prefixes, &.{ "attention.decay.dt_bias", "self_attn.dt_bias", "linear_attn.dt_bias" });
                 gw.dt_bias = try r.shareF32(dt_key);
-                const on_key = r.findKey(&kb, mix_prefixes, "attention.o_norm.weight") catch try r.findKey(&kb, mix_prefixes, "self_attn.o_norm.weight");
+                const on_key = try r.findKeyOf(&kb, mix_prefixes, &.{ "attention.o_norm.weight", "self_attn.o_norm.weight", "linear_attn.o_norm" });
                 gw.o_norm_f32 = blk: {
                     const on_f32 = try r.shareF32(on_key);
                     defer _ = mlx.mlx_array_free(on_f32);
@@ -771,9 +879,9 @@ pub fn loadTrunk(ctx: *const abi.LoadCtx, cfg: *const config.Config) !TrunkWeigh
                 var dw: DsaWeights = .{};
                 errdefer dw.deinit();
                 const q_dim = cfg.num_attention_heads * cfg.head_dim;
-                dw.wq = r.loadLinearAny(mix_prefixes, "attention.wq", cfg.hidden_size) catch try r.loadLinearAny(mix_prefixes, "self_attn.wq", cfg.hidden_size);
-                dw.wk = r.loadLinearAny(mix_prefixes, "attention.wk", cfg.hidden_size) catch try r.loadLinearAny(mix_prefixes, "self_attn.wk", cfg.hidden_size);
-                dw.wv = r.loadLinearAny(mix_prefixes, "attention.wv", cfg.hidden_size) catch try r.loadLinearAny(mix_prefixes, "self_attn.wv", cfg.hidden_size);
+                dw.wq = try r.loadLinearOf(mix_prefixes, &.{ "attention.wq", "self_attn.wq", "self_attn.q_proj" }, cfg.hidden_size);
+                dw.wk = try r.loadLinearOf(mix_prefixes, &.{ "attention.wk", "self_attn.wk", "self_attn.k_proj" }, cfg.hidden_size);
+                dw.wv = try r.loadLinearOf(mix_prefixes, &.{ "attention.wv", "self_attn.wv", "self_attn.v_proj" }, cfg.hidden_size);
                 dw.wo = r.loadLinearAny(mix_prefixes, "attention.wo", q_dim) catch try r.loadLinearAny(mix_prefixes, "self_attn.o_proj", q_dim);
                 if (spec.dsa_sharing == .full) {
                     var ix: IndexerWeights = .{};
@@ -815,12 +923,11 @@ pub fn loadTrunk(ctx: *const abi.LoadCtx, cfg: *const config.Config) !TrunkWeigh
                 .moe => {
                     var mw: MoeWeights = .{};
                     errdefer mw.deinit();
-                    const sr_key = r.findKey(&kb, ffn_prefixes, "shortcut_moe_reader.read_logit") catch
-                        r.findKey(&kb, ffn_prefixes, "shortcut_moe_connection.reader.read_logit") catch
-                        try r.findKey(&kb, ffn_prefixes, "mlp.shortcut_wide_residual.read_logit");
-                    mw.shortcut_read = try wide.Readout.fromLogit(r.raw(sr_key), cfg.num_residual_streams, s);
-                    const sn_key = r.findKey(&kb, ffn_prefixes, "shortcut_moe_pre_norm.weight") catch
-                        try r.findKey(&kb, ffn_prefixes, "mlp.shortcut_norm.weight");
+                    mw.shortcut_read = if (r.findKey(&kb, ffn_prefixes, "shortcut_read_weight")) |k|
+                        try wide.Readout.fromWeight(r.raw(k), cfg.num_residual_streams, s)
+                    else |_|
+                        try wide.Readout.fromLogit(r.raw(try r.findKeyOf(&kb, ffn_prefixes, &.{ "shortcut_moe_reader.read_logit", "shortcut_moe_connection.reader.read_logit", "mlp.shortcut_wide_residual.read_logit" })), cfg.num_residual_streams, s);
+                    const sn_key = try r.findKeyOf(&kb, ffn_prefixes, &.{ "shortcut_moe_pre_norm.weight", "mlp.shortcut_norm.weight", "shortcut_pre_norm.weight" });
                     mw.shortcut_norm = try r.share(sn_key);
 
                     // Router gate weight kept as FP32 `[H, E]` (pre-transposed) for FP32 router compute.

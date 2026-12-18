@@ -97,6 +97,7 @@ pub fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     errdefer if (lm_head_t.ctx != null) {
         _ = mlx.mlx_array_free(lm_head_t);
     };
+    if (cfg.unemb_logits_in_fp32) try f32HeadScales(&tw, s);
 
     var vt = try vision.VisionTower.load(ctx, &cfg);
     errdefer if (vt) |*v| v.deinit();
@@ -136,6 +137,20 @@ pub fn embedIds(sc: *Scope, m: *const Model, ids: Array) !Array {
         return sc.keep(y);
     }
     return sc.take(m.w.embed.w, ids);
+}
+
+/// An affine head's scales and biases in f32: MLX's quantized matmul rounds through their dtype, so bf16 ones
+/// cannot give the f32 logits `unemb_logits_in_fp32` asks for, whatever the activation dtype.
+pub fn f32HeadScales(tw: *weights_mod.TrunkWeights, s: mlx.mlx_stream) !void {
+    if (tw.lm_head_tied or tw.lm_head.s.ctx == null or mlx.mlx_array_dtype(tw.lm_head.s) == .uint8) return;
+    inline for (.{ &tw.lm_head.s, &tw.lm_head.b }) |p| if (p.ctx != null) {
+        var f = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(f);
+        try mlx.check(mlx.mlx_astype(&f, p.*, .float32, s));
+        try mlx.check(mlx.mlx_array_eval(f));
+        _ = mlx.mlx_array_free(p.*);
+        p.* = f;
+    };
 }
 
 pub fn projectLmHead(sc: *Scope, m: *const Model, hidden_2d: Array) !Array {
@@ -338,6 +353,15 @@ fn runForward(m: *const Model, f: *const abi.Forward, ops: *const abi.CacheOps, 
 /// Tiny synthetic consolidated NemoChonk pack for the plugin conformance suite:
 /// `hybrid_layer_pattern = "M-*E"` (2 blocks: GDP + Dense, DSA(full) + Shortcut Latent MoE with MXFP4 experts).
 pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
+    const t = try fixtureTensors(a);
+    return .{ .files = try a.dupe(sdk.fixture.File, &.{
+        .{ .name = "config.json", .bytes = fixture_config },
+        .{ .name = "model.safetensors", .bytes = try t.bytes() },
+    }) };
+}
+
+/// The conformance pack's tensors, in Mistral's consolidated layout.
+pub fn fixtureTensors(a: std.mem.Allocator) !sdk.tensors.Tensors {
     const V = 64;
     const H = 64;
     const INTER = 128;
@@ -422,21 +446,19 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
         try t.rand("layers.2.experts.{d}.w2.weight", .{e}, &.{ LATENT, MOE_INTER }, .F32, 0.1);
     }
 
-    const cfg_json =
-        \\{"model_type":"mistral_large5","dim":64,"hidden_dim":128,"n_layers":4,"vocab_size":64,
-        \\"n_heads":2,"n_kv_heads":1,"head_dim":32,"norm_eps":1e-5,"max_position_embeddings":4096,
-        \\"tied_embeddings":false,"nope":"nope","layer_naming_convention":"megatron","ffn_type":"squared_relu",
-        \\"squared_relu_tanh_clamp_scale":16.0,"unemb_logits_in_fp32":true,"hybrid_layer_pattern":"M-*E",
-        \\"gdp":{"n_qk_heads":2,"n_v_heads":2,"qk_head_dim":32,"v_head_dim":16,"conv_kernel_size":4,"num_householder":3,"output_gate":"mamba2","decay":{"activation":"softplus","lower_bound":null}},
-        \\"dsa":{"topk":4,"n_heads":2,"head_dim":32,"norm_eps":1e-6,"sharing":"off,off,full,off"},
-        \\"moe":{"num_experts":4,"num_experts_per_tok":2,"expert_hidden_dim":32,"expert_latent_dim":32,"num_shared_experts":1,"routed_scale":3.16,"renorm_strategy":"NORMALIZED_SIGMOID","use_load_balancing_bias":true,"router_bias_space":"score","shortcut_moe_pos1":true,"expert_latent_rms_norm":true},
-        \\"residual":{"wide_residual":{"num_residuals":3,"retention":{"max_forget":0.1}}}}
-    ;
-    return .{ .files = try a.dupe(sdk.fixture.File, &.{
-        .{ .name = "config.json", .bytes = cfg_json },
-        .{ .name = "model.safetensors", .bytes = try t.bytes() },
-    }) };
+    return t;
 }
+
+pub const fixture_config =
+    \\{"model_type":"mistral_large5","dim":64,"hidden_dim":128,"n_layers":4,"vocab_size":64,
+    \\"n_heads":2,"n_kv_heads":1,"head_dim":32,"norm_eps":1e-5,"max_position_embeddings":4096,
+    \\"tied_embeddings":false,"nope":"nope","layer_naming_convention":"megatron","ffn_type":"squared_relu",
+    \\"squared_relu_tanh_clamp_scale":16.0,"unemb_logits_in_fp32":true,"hybrid_layer_pattern":"M-*E",
+    \\"gdp":{"n_qk_heads":2,"n_v_heads":2,"qk_head_dim":32,"v_head_dim":16,"conv_kernel_size":4,"num_householder":3,"output_gate":"mamba2","decay":{"activation":"softplus","lower_bound":null}},
+    \\"dsa":{"topk":4,"n_heads":2,"head_dim":32,"norm_eps":1e-6,"sharing":"off,off,full,off"},
+    \\"moe":{"num_experts":4,"num_experts_per_tok":2,"expert_hidden_dim":32,"expert_latent_dim":32,"num_shared_experts":1,"routed_scale":3.16,"renorm_strategy":"NORMALIZED_SIGMOID","use_load_balancing_bias":true,"router_bias_space":"score","shortcut_moe_pos1":true,"expert_latent_rms_norm":true},
+    \\"residual":{"wide_residual":{"num_residuals":3,"retention":{"max_forget":0.1}}}}
+;
 
 // ── tests ──
 
