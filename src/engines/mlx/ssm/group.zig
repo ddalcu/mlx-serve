@@ -167,10 +167,6 @@ pub const PersistentSsmGroup = struct {
         return total;
     }
 
-    pub fn raiseSpecPoolCap(self: *PersistentSsmGroup) void {
-        ssmGroupRaisePoolCap(self);
-    }
-
     pub fn matches(self: *const PersistentSsmGroup, ctxs: []const *ForwardCtx) bool {
         if (!self.live or self.n != ctxs.len or self.n_live != self.n) return false;
         for (ctxs, 0..) |c, i| {
@@ -441,7 +437,7 @@ pub fn ssmGroupPoolTargetBytes(ssm_bytes: u64, total_ram: u64, ws_headroom: ?u64
     return if (ws_headroom) |room| @min(cap, room) else cap;
 }
 
-fn ssmGroupRaisePoolCap(group: *PersistentSsmGroup) void {
+pub fn ssmGroupRaisePoolCap(group: *PersistentSsmGroup) void {
     if (!group.live or group.n < 2 or env.span(.MLX_SERVE_CACHE_LIMIT) != null) {
         group.releasePoolCap();
         return;
@@ -2928,7 +2924,7 @@ test "persistent group drain releases pool cap to pre-burst level, serves solo +
     _ = try ssmBindTickState(alloc, s, &group_a, &all4, kinds, true);
     try std.testing.expect(!group_a.pool_cap_held);
     try std.testing.expectEqual(@as(u64, 0), pool.warmPoolReserveBytes());
-    group_a.raiseSpecPoolCap();
+    ssmGroupRaisePoolCap(&group_a);
     try std.testing.expect(group_a.pool_cap_held);
     try std.testing.expect(capNow.read() > pre_burst_cap);
     try std.testing.expect(pool.warmPoolReserveBytes() > 0);
@@ -2956,7 +2952,7 @@ test "persistent group drain releases pool cap to pre-burst level, serves solo +
     const burst2_bill = admit.prefillAdmissionBill(&cfg, 256, 256, null, null, .{});
     try std.testing.expect(burst2_bill.fits());
     _ = try ssmBindTickState(alloc, s, &group_a, &all4, kinds, true);
-    group_a.raiseSpecPoolCap();
+    ssmGroupRaisePoolCap(&group_a);
     try std.testing.expect(group_a.pool_cap_held);
     try std.testing.expect(capNow.read() > pre_burst_cap);
     try std.testing.expect(pool.warmPoolReserveBytes() > 0);
@@ -2964,7 +2960,7 @@ test "persistent group drain releases pool cap to pre-burst level, serves solo +
     // Multi-owner: bind sibling group_b, then drain group_a to 0 via releaseCtx; group_b stays raised.
     const pair_b = [_]*ForwardCtx{ &slots_b[0].ctx, &slots_b[1].ctx };
     _ = try ssmBindTickState(alloc, s, &group_b, &pair_b, kinds, true);
-    group_b.raiseSpecPoolCap();
+    ssmGroupRaisePoolCap(&group_b);
     try std.testing.expect(group_b.pool_cap_held);
     for (0..4) |i| try ssmGroupReleaseCtx(&group_a, s, &slots_a[i].ctx);
     try std.testing.expect(!group_a.live);
@@ -2982,7 +2978,7 @@ test "persistent group drain releases pool cap to pre-burst level, serves solo +
     // Growing a raised group via a plain repack (2 -> 4 rows) drops the verify pool raise.
     const pair_a = [_]*ForwardCtx{ &slots_a[0].ctx, &slots_a[1].ctx };
     _ = try ssmBindTickState(alloc, s, &group_a, &pair_a, kinds, true);
-    group_a.raiseSpecPoolCap();
+    ssmGroupRaisePoolCap(&group_a);
     try std.testing.expect(group_a.pool_cap_held);
     _ = try ssmBindTickState(alloc, s, &group_a, &all4, kinds, true);
     try std.testing.expect(!group_a.pool_cap_held);

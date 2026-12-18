@@ -91,7 +91,7 @@ pub fn forwardMoeBatchedRows(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []con
         break :blk kinds_buf;
     };
     const bind = try group.ssmBindTickStateWithOpts(self.allocator, self.s, &self.ssm_group, ctxs, kinds, persist, allow_sparse);
-    if (persist and capture_ssm) self.ssm_group.raiseSpecPoolCap();
+    if (persist and capture_ssm) group.ssmGroupRaisePoolCap(&self.ssm_group);
     const merged = bind.merged;
     defer if (bind.owned) {
         for (merged) |*m| group.ssmFreeMergedLayer(m);
