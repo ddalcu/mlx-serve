@@ -999,3 +999,13 @@ test "qwen4_exp served: dense BF16 language_model.model.mtp head requantizes to 
     try testing.expect(out.logits.ctx != null);
     try mlx.check(mlx.mlx_array_eval(out.logits));
 }
+
+test "qwen4_exp served: a quantized pack with dense BF16 attention loads and decodes" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const p = try Pair.openWith(.q4, 41, .{ .dense_attn = true });
+    defer p.close();
+    var run: Run = .{};
+    try generate(&p.served, null, &run);
+    try testing.expectEqual(run.tokens.len, run.n);
+    for (run.tokens) |t| try testing.expect(t < fixture.vocab);
+}
