@@ -343,6 +343,79 @@ test "nemochonk forward: tiled indexer (T=530 > 512) full prefill equals two-chu
     for (0..V) |j| try testing.expectApproxEqAbs(full_last[j], chk_last[j], 2e-3);
 }
 
+test "nemochonk forward: an eval boundary releases earlier blocks' activations" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var pack = try conformance.Loaded.openWith(
+        testing.io,
+        a,
+        plugin_mod.plugin.name,
+        &plugin_mod.table,
+        // 16 blocks: enough that the pins between eval boundaries, not the one-group working
+        // set, decide the peak.
+        try plugin_mod.fixtureReps(a, 8),
+        .{ .gpu = true },
+    );
+    defer pack.close();
+    const m: *plugin_mod.Model = @ptrCast(@alignCast(pack.model));
+    const V: usize = m.cfg.vocab_size;
+
+    const T: u32 = 1024;
+    var tokens: [T]u32 = undefined;
+    for (&tokens, 0..) |*tok, i| tok.* = @intCast((i * 17 + 3) % V);
+
+    // Pass 0 warms (kernels compile, pages land); pass 1 measures each arm's peak live bytes
+    // over the whole prefill. A forward that keeps every activation of a chunk pinned by a live
+    // handle peaks at the sum over its blocks however often it evaluates; one that releases at
+    // each boundary peaks at the working set it has not yet handed on.
+    // Freed-but-cached buffers still count as active, so the allocator cache stays off while
+    // measuring: the peaks then differ only by what each forward keeps pinned.
+    var prev_cache: usize = 0;
+    try testing.expectEqual(@as(c_int, 0), mlx.mlx_set_cache_limit(&prev_cache, 0));
+    defer _ = mlx.mlx_set_cache_limit(&prev_cache, prev_cache);
+    var peaks: [2]usize = .{ 0, 0 };
+    var base: usize = 0;
+    for ([_]u32{ 0, 1 }) |pass| {
+        for ([_]u32{ 0, 1 }) |ai| {
+            if (pass == 1) _ = mlx.mlx_reset_peak_memory();
+            const slot: u32 = 40 + ai * 2 + pass;
+            var c = try test_cache.TestCache.init(a, m.cfg.num_blocks);
+            defer c.deinit();
+            var out: abi.ForwardOut = .{};
+            try testing.expect(plugin_mod.table.forward(pack.model, &.{
+                .mode = .prefill,
+                .logits = .last_row,
+                .rows = T,
+                .tokens = .of(&tokens),
+                .slots = .of(&.{slot}),
+                .positions = .of(&.{0}),
+                .caches = .of(&.{c.handle()}),
+                .cache_ops = &test_cache.ops,
+                .eval_every = @as(u32, @intCast(ai)),
+            }, &out).isOk());
+            _ = try conformance.consumeF32(a, out.logits);
+            if (pass == 0 and ai == 1) {
+                _ = mlx.mlx_synchronize(mlx.gpuStream());
+                _ = mlx.mlx_clear_cache();
+                _ = mlx.mlx_get_active_memory(&base);
+            }
+            if (pass == 1) {
+                _ = mlx.mlx_synchronize(mlx.gpuStream());
+                _ = mlx.mlx_get_peak_memory(&peaks[ai]);
+                _ = mlx.mlx_clear_cache();
+            }
+        }
+    }
+    const all_pinned = peaks[0] -| base;
+    const group_pinned = peaks[1] -| base;
+    std.debug.print("[nemochonk] {d}-row prefill pins: eval_every=0 {d} MiB, eval_every=1 {d} MiB\n", .{ T, all_pinned >> 20, group_pinned >> 20 });
+    // The bar: releasing every block keeps under half of what pinning to the end keeps.
+    try testing.expect(group_pinned * 2 < all_pinned);
+}
+
 test "nemochonk prefill kernels: gdpConvSiluL2 + gdpHouseholderPrefill + rmsNormGatedPostStrided match exact reference across T=1,4,64,256" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -1998,7 +2071,7 @@ test "nemochonk mlx-lm layout: an MTP head named `mtp.layer.*` drafts as the con
     var raw = try plugin_mod.fixtureTensors(a);
     try addRawMtp(&raw);
     const ref_fx: sdk_fixture.Fixture = .{ .files = try a.dupe(sdk_fixture.File, &.{
-        .{ .name = "config.json", .bytes = mtp_config ++ plugin_mod.fixture_config[1..] },
+        .{ .name = "config.json", .bytes = try std.mem.concat(a, u8, &.{ mtp_config, (try plugin_mod.fixtureConfig(a, 1))[1..] }) },
         .{ .name = "model.safetensors", .bytes = try raw.bytes() },
     }) };
     var ref = try conformance.Loaded.open(testing.io, a, plugin_mod.plugin.name, &plugin_mod.table, ref_fx);
