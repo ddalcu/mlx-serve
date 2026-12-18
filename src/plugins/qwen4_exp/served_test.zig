@@ -25,6 +25,7 @@ const ssmFreeQsaState = @import("qsa/history.zig").ssmFreeQsaState;
 const qwen4 = @import("plugin.zig");
 const ple_gpu = @import("ple_gpu.zig");
 const fixture = @import("fixture.zig");
+const lora = @import("../../sdk/weights/lora.zig");
 const Oracle = @import("oracle_test.zig").Oracle;
 
 const testing = std.testing;
@@ -43,6 +44,15 @@ const Pair = struct {
     }
 
     fn openWith(precision: fixture.Precision, seed: u64, opts: fixture.Opts) !*Pair {
+        return openInner(precision, seed, opts, null);
+    }
+
+    /// `openWith`, under the launch's `--lora` = `adapter_dir`.
+    fn openAdapted(precision: fixture.Precision, seed: u64, adapter_dir: []const u8) !*Pair {
+        return openInner(precision, seed, .{}, adapter_dir);
+    }
+
+    fn openInner(precision: fixture.Precision, seed: u64, opts: fixture.Opts, adapter: ?[]const u8) !*Pair {
         const a = testing.allocator;
         const io = testing.io;
         var arena = std.heap.ArenaAllocator.init(a);
@@ -57,6 +67,7 @@ const Pair = struct {
         p.scfg = try model.parseConfig(io, a, p.dir());
         if (p.scfg.plugin == null) return error.NotServed;
         errdefer p.scfg.deinit(a);
+        if (adapter) |ad| lora.setLaunch(p.dir(), .{ .path = ad }, &.{});
         p.served = try driver.load(io, a, &p.scfg, p.dir(), mlx.gpuStream());
         errdefer p.served.deinit();
         const x = intree.inner(&p.served) orelse return error.NoInnerTrunk;
@@ -1175,4 +1186,254 @@ test "qwen4_exp served: a quantized pack with dense BF16 attention loads and dec
     try generate(&p.served, null, &run);
     try testing.expectEqual(run.tokens.len, run.n);
     for (run.tokens) |t| try testing.expect(t < fixture.vocab);
+}
+
+test "qwen4_exp served: --lora on lm_head — a zero B keeps every logit, a real delta is scale*(x.A).B, and the verify and draft paths read it" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    defer lora.setLaunch("", null, &.{});
+
+    var adir = testing.tmpDir(.{});
+    defer adir.cleanup();
+    var dirbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const adapter_dir = dirbuf[0..try adir.dir.realPath(testing.io, &dirbuf)];
+
+    // Bare logits; the pack declares the arm.
+    var bare: std.ArrayList(f32) = .empty;
+    defer bare.deinit(a);
+    {
+        const p = try Pair.open(.q4, 43);
+        defer p.close();
+        try testing.expect(p.scfg.plugin.?.parsed.caps.lora);
+        try testing.expectEqual(@as(u32, 64), p.scfg.hidden_size);
+        try testing.expectEqual(@as(u32, 128), p.scfg.vocab_size);
+        try lmHeadLogits(p, &bare);
+        // No adapter: the coarse rerank head builds.
+        const bx = intree.inner(&p.served) orelse return error.NoInnerTrunk;
+        try testing.expect(bx.qwen4DraftRerankReady());
+    }
+
+    // B = 0: attaches and adds exactly nothing.
+    try writeLmHeadAdapter(adir.dir, adapter_dir, true);
+    var zero: std.ArrayList(f32) = .empty;
+    defer zero.deinit(a);
+    {
+        const p = try Pair.openAdapted(.q4, 43, adapter_dir);
+        defer p.close();
+        try lmHeadLogits(p, &zero);
+    }
+    try testing.expectEqualSlices(f32, bare.items, zero.items);
+
+    // A real adapter moves the logits; an adapter naming a trunk projection refuses the load.
+    try writeLmHeadAdapter(adir.dir, adapter_dir, false);
+    const p = try Pair.openAdapted(.q4, 43, adapter_dir);
+    defer p.close();
+    var real: std.ArrayList(f32) = .empty;
+    defer real.deinit(a);
+    try lmHeadLogits(p, &real);
+    try testing.expect(!std.mem.eql(f32, bare.items, real.items));
+
+    const trunk = intree.inner(&p.served) orelse return error.NoInnerTrunk;
+    // With the adapter armed the rerank build refuses: its coarse head
+    // would choose draft tokens from the unadapted rows.
+    try testing.expect(!trunk.qwen4DraftRerankReady());
+    try expectHeadDelta(trunk, adapter_dir);
+    try expectVerifyDelta(p, trunk);
+
+    try writeTrunkAdapter(adir.dir, adapter_dir);
+    if (Pair.openAdapted(.q4, 43, adapter_dir)) |_| return error.TestUnexpectedResult else |_| {}
+}
+
+/// Prompt chunk then two decode steps on `p`'s shell: every step's logits as f32, appended to `out`.
+fn lmHeadLogits(p: *Pair, out: *std.ArrayList(f32)) !void {
+    const a = testing.allocator;
+    const x = &p.served;
+    var slot: Slot = undefined;
+    try slot.init(p.scfg.num_hidden_layers);
+    defer slot.deinit(x);
+    for ([_][]const i32{ &.{ 4, 8, 15 }, &.{88}, &.{12} }) |step| {
+        var g = ops.Graph.init(a, mlx.gpuStream());
+        defer g.deinit();
+        const y = try g.astype(try g.adopt(try x.forwardWith(&slot.ctx, try tokens(&g, step))), .float32);
+        try mlx.check(mlx.mlx_array_eval(y));
+        const n: usize = @intCast(mlx.mlx_array_size(y));
+        try out.appendSlice(a, mlx.mlx_array_data_float32(y).?[0..n]);
+    }
+}
+
+/// The release's own key spelling (`base_model.model.lm_head.lora_{A,B}.weight`, rank 4, alpha 8 → net
+/// scale 2), A random, B zero or random.
+fn writeLmHeadAdapter(tmp: std.Io.Dir, dir: []const u8, zero_b: bool) !void {
+    const a = testing.allocator;
+    const r = 4;
+    var prng = std.Random.DefaultPrng.init(0x1a04);
+    const map = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(map);
+    for ([_][2]c_int{ .{ r, 64 }, .{ 128, r } }, [_][]const u8{ "lora_A.weight", "lora_B.weight" }) |sh, suffix| {
+        const buf = try a.alloc(f32, @intCast(sh[0] * sh[1]));
+        defer a.free(buf);
+        const zero = zero_b and std.mem.eql(u8, suffix, "lora_B.weight");
+        for (buf) |*v| v.* = if (zero) 0 else prng.random().floatNorm(f32) * 0.15;
+        const arr = mlx.mlx_array_new_data(buf.ptr, &sh, 2, .float32);
+        defer _ = mlx.mlx_array_free(arr);
+        const key = try std.fmt.allocPrintSentinel(a, "base_model.model.lm_head.{s}", .{suffix}, 0);
+        defer a.free(key);
+        try mlx.check(mlx.mlx_map_string_to_array_insert(map, key.ptr, arr));
+    }
+    const meta = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(meta);
+    const file = try std.fmt.allocPrintSentinel(a, "{s}/adapter_model.safetensors", .{dir}, 0);
+    defer a.free(file);
+    try mlx.check(mlx.mlx_save_safetensors(file.ptr, map, meta));
+    try tmp.writeFile(testing.io, .{ .sub_path = "adapter_config.json", .data = "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"target_modules\":[\"lm_head\"]}" });
+}
+
+/// A valid adapter that names a trunk projection instead — the load must refuse it.
+fn writeTrunkAdapter(tmp: std.Io.Dir, dir: []const u8) !void {
+    const a = testing.allocator;
+    const map = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(map);
+    for ([_][2]c_int{ .{ 4, 64 }, .{ 64, 4 } }, [_][]const u8{ "lora_A.weight", "lora_B.weight" }) |sh, suffix| {
+        const buf = try a.alloc(f32, @intCast(sh[0] * sh[1]));
+        defer a.free(buf);
+        for (buf) |*v| v.* = 0.01;
+        const arr = mlx.mlx_array_new_data(buf.ptr, &sh, 2, .float32);
+        defer _ = mlx.mlx_array_free(arr);
+        const key = try std.fmt.allocPrintSentinel(a, "base_model.model.model.layers.0.mlp.gate_proj.{s}", .{suffix}, 0);
+        defer a.free(key);
+        try mlx.check(mlx.mlx_map_string_to_array_insert(map, key.ptr, arr));
+    }
+    const meta = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(meta);
+    const file = try std.fmt.allocPrintSentinel(a, "{s}/adapter_model.safetensors", .{dir}, 0);
+    defer a.free(file);
+    try mlx.check(mlx.mlx_save_safetensors(file.ptr, map, meta));
+    try tmp.writeFile(testing.io, .{ .sub_path = "adapter_config.json", .data = "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"target_modules\":[\"gate_proj\"]}" });
+}
+
+/// The attached ref adds exactly `scale*(x.A).B` on the direct head and on the draft's row-projection
+/// path, the delta read back from the adapter file itself.
+fn expectHeadDelta(trunk: anytype, adapter_dir: []const u8) !void {
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    var xbuf: [3 * 64]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x33);
+    for (&xbuf) |*v| v.* = prng.random().floatNorm(f32) * 0.5;
+    const x = try g.astype(try g.adopt(mlx.mlx_array_new_data(&xbuf, &[_]c_int{ 1, 3, 64 }, 3, .float32)), .bfloat16);
+
+    const adapted = try trunk.lmHeadProject(x);
+    defer _ = mlx.mlx_array_free(adapted);
+    const saved = trunk.lm_head_lora;
+    trunk.lm_head_lora = lora.no_ref;
+    const bare = try trunk.lmHeadProject(x);
+    defer _ = mlx.mlx_array_free(bare);
+    trunk.lm_head_lora = saved;
+
+    // The draft's single-row path ([1,1,64] → the quant row kernel) takes the same delta.
+    const xrow = try g.sliceAxis(x, 1, 0, 1);
+    const row_adapted = try trunk.mtpProjectionRows(xrow, trunk.lm_head_w, trunk.lm_head_s, trunk.lm_head_b, true);
+    defer _ = mlx.mlx_array_free(row_adapted);
+    trunk.lm_head_lora = lora.no_ref;
+    const row_bare = try trunk.mtpProjectionRows(xrow, trunk.lm_head_w, trunk.lm_head_s, trunk.lm_head_b, true);
+    defer _ = mlx.mlx_array_free(row_bare);
+    trunk.lm_head_lora = saved;
+
+    const file = try std.fmt.allocPrintSentinel(a, "{s}/adapter_model.safetensors", .{adapter_dir}, 0);
+    defer a.free(file);
+    var tensors = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(tensors);
+    var meta = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(meta);
+    const ls = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(ls);
+    try mlx.check(mlx.mlx_load_safetensors(&tensors, &meta, file.ptr, ls));
+    var ab = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ab);
+    try mlx.check(mlx.mlx_map_string_to_array_get(&ab, tensors, "base_model.model.lm_head.lora_A.weight"));
+    var bb = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bb);
+    try mlx.check(mlx.mlx_map_string_to_array_get(&bb, tensors, "base_model.model.lm_head.lora_B.weight"));
+
+    // want = 2.0 * (x.A^T).B^T over the bf16 x, in f32.
+    const x32 = try g.astype(x, .float32);
+    const a32 = try g.astype(try g.adopt(try copyArr(ab)), .float32);
+    const b32 = try g.astype(try g.adopt(try copyArr(bb)), .float32);
+    const xa = try g.matmul(x32, try g.transpose(a32, &.{ 1, 0 }));
+    const want = try g.mulScalar(try g.matmul(xa, try g.transpose(b32, &.{ 1, 0 })), 2.0);
+    const want_row = try g.sliceAxis(want, 1, 0, 1);
+    try expectDelta(try g.sub(try g.adopt(try copyArr(adapted)), try g.adopt(try copyArr(bare))), want);
+    try expectDelta(try g.sub(try g.adopt(try copyArr(row_adapted)), try g.adopt(try copyArr(row_bare))), want_row);
+}
+
+fn copyArr(v: mlx.mlx_array) !mlx.mlx_array {
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_array_set(&out, v));
+    return out;
+}
+
+/// `got` ≈ `want` within the bf16 rounding of the base output and of the sum.
+fn expectDelta(got: mlx.mlx_array, want: mlx.mlx_array) !void {
+    const s = mlx.gpuStream();
+    var d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(d);
+    try mlx.check(mlx.mlx_astype(&d, got, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(d));
+    try mlx.check(mlx.mlx_array_eval(want));
+    const n: usize = @intCast(mlx.mlx_array_size(want));
+    const gv = mlx.mlx_array_data_float32(d).?[0..n];
+    const wv = mlx.mlx_array_data_float32(want).?[0..n];
+    var peak: f32 = 0;
+    for (wv) |w| peak = @max(peak, @abs(w));
+    try testing.expect(peak > 0.05);
+    for (gv, wv) |gv_, wv_| try testing.expectApproxEqAbs(wv_, gv_, 0.02 + 0.05 * @abs(wv_));
+}
+
+/// The verify path (forwardRowAxisVerify) reads the same delta: the fixture's small head always
+/// takes the per-row lmHeadProject fallback — the joined kernel needs the real 248320-vocab shape —
+/// but the adjusted logits still differ from a ref-cleared verify on an identical ctx.
+fn expectVerifyDelta(p: *Pair, trunk: anytype) !void {
+    const a = testing.allocator;
+    const x = &p.served;
+    var slots: [2]Slot = undefined;
+    for (&slots) |*slot| try slot.init(p.scfg.num_hidden_layers);
+    defer for (&slots) |*slot| { slot.deinit(x); };
+    var g = ops.Graph.init(a, mlx.gpuStream());
+    defer g.deinit();
+    const prompt = try tokens(&g, &.{ 4, 8, 15, 16 });
+    const rows = try tokens(&g, &.{ 77, 3 });
+    var ctxs: [2]*ForwardCtx = .{ &slots[0].ctx, &slots[1].ctx };
+    var pre: [2]Array = undefined;
+    try trunk.forwardQwen4PrefillRows(&.{ prompt, prompt }, &ctxs, &pre);
+    defer for (pre) |v| { _ = mlx.mlx_array_free(v); };
+    slots[0].off = 4;
+    slots[1].off = 4;
+
+    var vout: [1]Array = undefined;
+    var vlast: [1]Array = undefined;
+    var vall: [1]Array = undefined;
+    try trunk.forwardRowAxisVerify(&.{rows}, ctxs[0..1], &vout, &vlast, &vall, null, null);
+    defer {
+        for (vout) |v| _ = mlx.mlx_array_free(v);
+        for (vlast) |v| _ = mlx.mlx_array_free(v);
+        for (vall) |v| _ = mlx.mlx_array_free(v);
+    }
+
+    const saved = trunk.lm_head_lora;
+    trunk.lm_head_lora = lora.no_ref;
+    var vout2: [1]Array = undefined;
+    var vlast2: [1]Array = undefined;
+    var vall2: [1]Array = undefined;
+    try trunk.forwardRowAxisVerify(&.{rows}, ctxs[1..2], &vout2, &vlast2, &vall2, null, null);
+    trunk.lm_head_lora = saved;
+    defer {
+        for (vout2) |v| _ = mlx.mlx_array_free(v);
+        for (vlast2) |v| _ = mlx.mlx_array_free(v);
+        for (vall2) |v| _ = mlx.mlx_array_free(v);
+    }
+
+    const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
+    try testing.expect((try maxDiff(vout[0], vout2[0], mlx.gpuStream())) > 0.001);
 }

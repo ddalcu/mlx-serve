@@ -150,7 +150,7 @@ fn moduleOf(k: []const u8, suffix_len: usize, flat: bool) []const u8 {
 // comment above for the taxonomy of naming schemes this covers.
 // ════════════════════════════════════════════════════════════════════════
 
-pub const Arch = enum { flux2, krea2, minimax_h3, qwen_image21, inkling2, qwen3_5, bailing_hybrid, gemma4, generic };
+pub const Arch = enum { flux2, krea2, minimax_h3, qwen_image21, inkling2, qwen3_5, qwen4_exp, bailing_hybrid, gemma4, generic };
 
 /// Which piece of a fused up-projection a canonical target draws from, when
 /// the source tensor packs several linears together (BFL's fused QKV in
@@ -383,6 +383,17 @@ const qwen3_5_table = blk: {
     break :blk rows;
 };
 
+// Qwen 3.8-Flash-Next / Qwen4 (`qwen4_exp`): only the output projection is a target — the launch
+// attach serves an `lm_head` adapter unfused over the affine-quantized head (#1774's adapter is
+// lm_head-only). Trunk projections are not targets: an adapter naming one fails `tableHasCanonical`.
+const qwen4_exp_table = [_]AliasRow{
+    t("lm_head", "lm_head"),                        // self row
+    t("lm_head", "model.lm_head"),                  // Hugging Face transformers
+    t("lm_head", "language_model.lm_head"),         // mlx-vlm text tower
+    t("lm_head", "language_model.model.lm_head"),   // mlx-lm VLM
+    t("lm_head", "model.language_model.lm_head"),   // Hugging Face VLM
+};
+
 // Ling 3.0 (`bailing_hybrid`): mlx-lm's module paths under `layers.{}` (`model.layers.N` in its adapter files).
 // Routed experts and the router are not targets.
 const bailing_hybrid_table = blk: {
@@ -429,6 +440,7 @@ fn archTable(arch: Arch) []const AliasRow {
         .qwen_image21 => &qwen_image21_table,
         .inkling2 => &inkling2_table,
         .qwen3_5 => &qwen3_5_table,
+        .qwen4_exp => &qwen4_exp_table,
         .bailing_hybrid => &bailing_hybrid_table,
         .gemma4 => &gemma4_table,
         .generic => &.{},
