@@ -403,7 +403,17 @@ class DownloadManager: ObservableObject {
         if isPixal3dPipeline(inDir: dir) { return "pixal3d" }
         if isTrellis2Pipeline(atPath: (dir as NSString).appendingPathComponent("pipeline.json")) { return "trellis2" }
         if qwen3AsrThinker(dir) == "qwen3_forced_aligner" { return "qwen3_forced_aligner" }
+        if isMistralLarge5Params(atPath: (dir as NSString).appendingPathComponent("params.json")) { return "mistral_large5" }
         return nil
+    }
+
+    /// Mistral's own release of NemoChonk (`params.json` + `consolidated-*.safetensors`, no config.json): a
+    /// `hybrid_layer_pattern` beside a `gdp` block. Twin of `modelTypeFromObject` in `src/sdk/plugin.zig`.
+    nonisolated static func isMistralLarge5Params(atPath path: String) -> Bool {
+        guard let data = FileManager.default.contents(atPath: path),
+              let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let pattern = cfg["hybrid_layer_pattern"] as? String, !pattern.isEmpty else { return false }
+        return cfg["gdp"] is [String: Any]
     }
 
     /// A d1 decision checkpoint (D1-3B, d1-2B, d1-Omni-2B): its config's `auto_map` names one of the cards' own

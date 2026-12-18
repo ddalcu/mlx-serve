@@ -6,6 +6,8 @@ const ThinkSplit = @import("think_tags.zig").ThinkSplit;
 const CTRL_THINK_OPEN = @import("think_tags.zig").CTRL_THINK_OPEN;
 const CTRL_THINK_CLOSE = @import("think_tags.zig").CTRL_THINK_CLOSE;
 const CTRL_TURN_END = @import("think_tags.zig").CTRL_TURN_END;
+const MISTRAL_THINK_OPEN = @import("think_tags.zig").MISTRAL_THINK_OPEN;
+const MISTRAL_THINK_CLOSE = @import("think_tags.zig").MISTRAL_THINK_CLOSE;
 const MUSE_START_TAG = @import("muse.zig").MUSE_START_TAG;
 const MUSE_MSG_TAG = @import("muse.zig").MUSE_MSG_TAG;
 const MUSE_EOM_TAG = @import("muse.zig").MUSE_EOM_TAG;
@@ -26,6 +28,7 @@ pub fn isChannelMarkerToken(tt: []const u8) bool {
     return std.mem.eql(u8, tt, "<|channel>") or std.mem.eql(u8, tt, "<channel|>") or
         std.mem.eql(u8, tt, "<think>") or std.mem.eql(u8, tt, "</think>") or
         std.mem.eql(u8, tt, CTRL_THINK_OPEN) or std.mem.eql(u8, tt, CTRL_THINK_CLOSE) or
+        std.mem.eql(u8, tt, MISTRAL_THINK_OPEN) or std.mem.eql(u8, tt, MISTRAL_THINK_CLOSE) or
         std.mem.eql(u8, tt, CTRL_TURN_END) or
         std.mem.eql(u8, tt, INKLING_TEXT_TAG) or std.mem.eql(u8, tt, INKLING_END_TAG) or
         std.mem.eql(u8, tt, INKLING_MODEL_TAG) or std.mem.eql(u8, tt, INKLING_THINKING_TAG) or

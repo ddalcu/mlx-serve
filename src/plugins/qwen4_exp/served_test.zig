@@ -1166,3 +1166,13 @@ test "qwen4_exp served: ragged batched MTP head (N=8/16, variable widths) matche
         }
     }
 }
+
+test "qwen4_exp served: a quantized pack with dense BF16 attention loads and decodes" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const p = try Pair.openWith(.q4, 41, .{ .dense_attn = true });
+    defer p.close();
+    var run: Run = .{};
+    try generate(&p.served, null, &run);
+    try testing.expectEqual(run.tokens.len, run.n);
+    for (run.tokens) |t| try testing.expect(t < fixture.vocab);
+}

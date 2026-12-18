@@ -40,6 +40,9 @@ Weights, quant, loading:
 - **A GGUF weight is `.gguf` ONLY when its scales are the bool TYPE SENTINEL**: affine-coded types load as MLX affine
   triples and floats dense, so a reader keying on "GGUF set + scales" sent affine codes to `gather_qmm` as `gguf`
   (`ggufProj`, llama `modeOf`). Raw ggml bytes only through `kernels.infoOf`; such a weight has no biases.
+- **A `model_type` a plugin claims is also listed in `engines/mlx/plugin/served.zig`**: the claimant lookup asks that
+  list first, so an unlisted type is refused as `PluginDeclinedNoLegacy` with no reason logged, while fixture tests
+  (which skip it) pass. Guard: `plugin claimant: every type a registered model plugin claims is served`.
 - **A claim checks what the model reads IN PLACE too** (`gguf.Arch.readsInPlace`): a tensor the loader skips is not
   type-checked by `serves`, so a DeepSeek-V4.1 set with a Q5_K Engram table passed the claim though its reader
   refuses it at load (`EngramTableGeometry`); a decline hands the set to llama.cpp. Guard: `unsupportedReason: a

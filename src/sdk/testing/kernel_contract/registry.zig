@@ -47,6 +47,7 @@ const areas = .{
     @import("../../blocks/vae/contract.zig"),
     @import("../../../plugins/yue2/contract.zig"),
     @import("../../../plugins/trellis2/contract.zig"),
+    @import("../../../plugins/nemochonk/contract.zig"),
 };
 
 pub const Set = @import("set.zig").Set;

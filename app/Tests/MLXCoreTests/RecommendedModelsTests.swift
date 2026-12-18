@@ -142,7 +142,7 @@ final class RecommendedModelsTests: XCTestCase {
     func testMtpScoredPicksAreTheOnesShippingADraftHead() {
         let mtp = Set(allRecommended.filter(\.speedIsWithMtp).map(\.id))
         XCTAssertEqual(mtp, ["bonsai2-27b", "qwen4-35b-a3b-oq4e", "qwen38-flash-next",
-                             "deepseek-v41-flash",
+                             "deepseek-v41-flash", "nemochonk-nano",
                              "inkling-2-mini-8bit"])
         XCTAssertEqual(RecommendedModelPick.qwen4_35bA3bOq4e.speed, allRecommended.map(\.speed).max())
         XCTAssertGreaterThan(RecommendedModelPick.qwen38FlashNext.speed, RecommendedModelPick.qwen38_27b.speed)
@@ -188,7 +188,8 @@ final class RecommendedModelsTests: XCTestCase {
         let estimated = Set(allRecommended.filter(\.intelligenceIsEstimated).map(\.id))
         XCTAssertEqual(estimated, ["bonsai2-27b", "qwen38-flash-next", "mimo-9b",
                                    "lfm3-1.7b", "lfm3-omni-2b", "deepseek-v41-flash",
-                                   "inkling-2-mini-8bit", "qwen4-35b-a3b-oq4e", "qwen4-35b-a3b-8bit"])
+                                   "inkling-2-mini-8bit", "qwen4-35b-a3b-oq4e", "qwen4-35b-a3b-8bit",
+                                   "nemochonk-nano"])
     }
 
     /// The bar fractions the pane draws stay inside the track, and context —
@@ -474,11 +475,11 @@ final class RecommendedModelsTests: XCTestCase {
     }
 
     /// The "Largest models" section holds the biggest picks, ordered smallest-
-    /// first like every other catalog: the ~100 GB Qwen 3.8 Flash-Next pack,
+    /// first like every other catalog: Mistral 5 Nano (~63 GB), the ~100 GB Qwen 3.8 Flash-Next pack,
     /// then DeepSeek-V4.1's 256 GB pack.
-    func testLargestSectionHoldsFlashNextThenDeepseek() {
+    func testLargestSectionHoldsNanoThenFlashNextThenDeepseek() {
         XCTAssertEqual(RecommendedModelPick.largestCatalog.map(\.id),
-                       ["qwen38-flash-next", "deepseek-v41-flash"])
+                       ["nemochonk-nano", "qwen38-flash-next", "deepseek-v41-flash"])
         let fn = RecommendedModelPick.qwen38FlashNext
         XCTAssertEqual(fn.repoId, "ddalcu/Qwen3.8-Flash-Next-MLX-Serve-iQ-MLX-4.7bpw")
         XCTAssertEqual(fn.quantLabel, "iQ-MLX 4.7 bpw")
