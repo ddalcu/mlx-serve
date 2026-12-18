@@ -252,15 +252,25 @@ pub fn claimsOf(list: []const Entry, model_type: []const u8, config_json: []cons
     return out[0..list.len];
 }
 
-/// The root `model_type` of a config.json; empty when it has none or is not JSON.
+/// The root `model_type` of a config.json (or inferred `"mistral_large5"` for a raw Mistral 5 `params.json`
+/// carrying both `hybrid_layer_pattern` and `gdp`); empty when none or not JSON.
 pub fn modelTypeOf(a: std.mem.Allocator, config_json: []const u8) ![]const u8 {
-    const C = struct { model_type: []const u8 = "" };
     const clean = try json_text.quoteNonFiniteIfNeeded(a, config_json);
-    const parsed = std.json.parseFromSliceLeaky(C, a, clean, .{ .ignore_unknown_fields = true }) catch |e| switch (e) {
+    const val = std.json.parseFromSliceLeaky(std.json.Value, a, clean, .{}) catch |e| switch (e) {
         error.OutOfMemory => return e,
         else => return "",
     };
-    return parsed.model_type;
+    if (val != .object) return "";
+    return modelTypeFromObject(val.object);
+}
+
+/// Root `model_type`, or `"mistral_large5"` for a raw Mistral 5 `params.json` (`hybrid_layer_pattern` + `gdp`).
+pub fn modelTypeFromObject(root: std.json.ObjectMap) []const u8 {
+    if (root.get("model_type")) |v| if (v == .string and v.string.len > 0) return v.string;
+    if (root.get("hybrid_layer_pattern")) |pat| if (pat == .string and pat.string.len > 0) {
+        if (root.get("gdp")) |gdp| if (gdp == .object) return "mistral_large5";
+    };
+    return "";
 }
 
 // ── tests ──
@@ -282,6 +292,8 @@ test "sdk plugin: the root model_type of a config, empty for none or for a broke
     defer arena.deinit();
     try testing.expectEqualStrings("laguna", try modelTypeOf(arena.allocator(), "{\"model_type\":\"laguna\",\"x\":[1]}"));
     try testing.expectEqualStrings("nemotron_h", try modelTypeOf(arena.allocator(), "{\"time_step_limit\":[0.0,Infinity],\"x\":NaN,\"model_type\":\"nemotron_h\"}"));
+    try testing.expectEqualStrings("mistral_large5", try modelTypeOf(arena.allocator(), "{\"hybrid_layer_pattern\":\"M-M*E\",\"gdp\":{\"n_qk_heads\":24}}"));
+    try testing.expectEqualStrings("", try modelTypeOf(arena.allocator(), "{\"hybrid_layer_pattern\":\"M-M*E\"}"));
     try testing.expectEqualStrings("", try modelTypeOf(arena.allocator(), "{\"text_config\":{\"model_type\":\"q\"}}"));
     try testing.expectEqualStrings("", try modelTypeOf(arena.allocator(), "{"));
 }

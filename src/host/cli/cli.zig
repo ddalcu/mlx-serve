@@ -424,7 +424,7 @@ fn modelPresentInDir(io: std.Io, dir: std.Io.Dir) bool {
         switch (entry.kind) {
             .file => {
                 if (std.mem.endsWith(u8, entry.name, ".partial")) return false;
-                if (std.mem.eql(u8, entry.name, "config.json")) has_config = true;
+                if (std.mem.eql(u8, entry.name, "config.json") or std.mem.eql(u8, entry.name, "params.json")) has_config = true;
                 if (std.mem.endsWith(u8, entry.name, ".safetensors")) has_safetensors = true;
                 if (std.mem.endsWith(u8, entry.name, ".gguf")) has_gguf = true;
             },
@@ -754,6 +754,9 @@ fn treeEntryDescends(kind: std.Io.File.Kind) bool {
 
 fn isModelDir(io: std.Io, dir: *std.Io.Dir) bool {
     if (dir.statFile(io, "config.json", .{})) |st| {
+        if (st.kind == .file) return true;
+    } else |_| {}
+    if (dir.statFile(io, "params.json", .{})) |st| {
         if (st.kind == .file) return true;
     } else |_| {}
     var it = dir.iterate();
