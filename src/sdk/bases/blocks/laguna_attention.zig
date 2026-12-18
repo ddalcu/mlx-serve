@@ -92,7 +92,13 @@ pub fn LagunaAttention(comptime opts: Options) type {
             // NoPE stays on the solo narrow arm: the wide kernel types `angles` from the bound
             // array and only reads it when j < RD, so the bf16 stand-in compiles at rd 0 there
             // but not here — wider nope rows keep the composed chain.
-            const arm_ok = geo.head_dim == 128 and rows_total <= qk_norm_rope.fused_wide_max_rows and (!geo.nope or (s == 1 and c.mode != .batched_rows));
+            var kv_live: c_int = @as(c_int, @intCast(c.offset())) + s;
+            if (c.mode == .batched_rows) {
+                kv_live = s;
+                for (c.positions) |p| kv_live = @max(kv_live, @as(c_int, @intCast(p)) + s);
+            }
+            const arm_ok = geo.head_dim == 128 and rows_total <= qk_norm_rope.fused_wide_max_rows and
+                kv_live <= qk_norm_rope.fused_wide_max_kv and (!geo.nope or (s == 1 and c.mode != .batched_rows));
             if (arm_ok and qk_norm_rope.qkNormRopeFusedEnabled()) fused: {
                 const k_proj = try w.k.forward(g, x);
                 const ms: ?Array = if (yarn) try c.castOnce(if (w.mscale.ctx != null) w.mscale else break :fused, ops.dtype(q_proj)) else null;
