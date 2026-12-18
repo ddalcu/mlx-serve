@@ -95,16 +95,13 @@ const Route = enum { hh, hh_seq, dec, blk };
 const Recur = struct {
     pub const Params = struct { route: Route };
 
-    fn db(t: usize) usize {
-        return if (t >= 1024 and DV % 32 == 0) 32 else 16;
-    }
-
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         const h = s.rows;
         const t = s.n;
         if (h == 0 or t == 0 or s.k != DK or (p.route == .blk and t < 16)) return null;
+        const db: usize = if (p.route == .blk) @intCast(kernels.gdpBlockRows(ci(t), ci(h), DV, @import("../../mlx/device.zig").device())) else 0;
         var g = if (p.route == .blk)
-            metal.Geometry{ .grid = .{ ci(db(t) * 8), ci(DV / db(t)), ci(h) }, .tg = .{ ci(db(t) * 8), 1, 1 } }
+            metal.Geometry{ .grid = .{ ci(db * 8), ci(DV / db), ci(h) }, .tg = .{ ci(db * 8), 1, 1 } }
         else
             metal.Geometry{ .grid = .{ 32, DV, ci(h) }, .tg = .{ 32, 4, 1 } };
         g.out(&.{ 1, ci(t), ci(h), DV }, .float32);
@@ -116,7 +113,7 @@ const Recur = struct {
         g.int("H", h);
         g.int("Khh", KHH);
         if (p.route == .blk) {
-            g.int("DB", db(t));
+            g.int("DB", db);
             g.int("TB", 8);
         }
         return g;
@@ -597,6 +594,73 @@ const Relu2 = struct {
 
 // ── LM head: f32 logits of bf16 rows ──
 
+const MxUp = struct {
+    pub const Params = struct {};
+
+    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+        if (s.k != 768 or s.rows == 0 or s.rows > 8 or s.n == 0 or s.n > FF or s.n % 8 != 0) return null;
+        var g = metal.Geometry{ .grid = .{ 64, ci(s.n / 8), ci(s.rows * 10) }, .tg = .{ 64, 1, 1 } };
+        g.out(&.{ ci(s.rows), 10, 1, ci(s.n) }, act);
+        g.int("N", s.n);
+        return g;
+    }
+
+    pub fn fill(c: anytype, f: Fill, rng: std.Random) !void {
+        const s = c.shape;
+        const x = try c.add(act, &.{ s.rows, 1, 1, s.k });
+        const w = try c.add(.uint32, &.{ 3, s.n, s.k / 8 });
+        const scales = try c.add(.uint8, &.{ 3, s.n, s.k / 32 });
+        const ids = try c.add(.uint32, &.{ s.rows, 10 });
+        kit.uniform(rng, x, -2, 2);
+        for (w) |*v| v.* = @floatFromInt(rng.int(u32));
+        for (scales) |*v| v.* = @floatFromInt(119 + @as(u8, rng.int(u3)));
+        for (ids, 0..) |*v, i| v.* = @floatFromInt(i % 3);
+        if (f == .nonfinite) kit.plantRows(x, s.rows, s.k);
+        if (f == .stress) {
+            @memset(scales, 127);
+            @memset(w, 0x77777777);
+            for (0..s.rows) |r| {
+                const v = x[r * s.k ..][0..768];
+                for (v[0..384], v[384..]) |*p, *q| {
+                    p.* = @floatFromInt(rng.intRangeAtMost(u8, 1, 128));
+                    q.* = -p.*;
+                }
+                v[0] += 1;
+                rng.shuffle(f64, v[384..]);
+            }
+        }
+    }
+
+    // Four-term dot, pair, three stripes and a 32-lane reduction.
+    fn depth(_: Shape) usize {
+        return 4 + 1 + 3 + 5;
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * 10 * s.n;
+    }
+
+    pub fn compute(c: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        var t: [768]f64 = undefined;
+        for (out, mag, 0..) |*y, *m, i| {
+            const slot = i / c.shape.n;
+            const e: usize = @intFromFloat(c.in(3)[slot]);
+            const row = e * c.shape.n + i % c.shape.n;
+            for (&t, 0..) |*p, j| {
+                const packed_w: u32 = @intFromFloat(c.in(1)[row * 96 + j / 8]);
+                const code: u4 = @truncate(packed_w >> @intCast(j % 8 * 4));
+                p.* = c.in(0)[slot / 10 * 768 + j] * host.e2m1(code) * host.e8m0(@intFromFloat(c.in(2)[row * 24 + j / 32]));
+                m.* += @abs(p.*);
+            }
+            y.* = sum.of(&t);
+        }
+    }
+
+    pub fn shipped(c: anytype, sc: *Scope, o: *Outs) !void {
+        o.add((try kernels.mxUp(sc, c.args[0], c.args[1], c.args[2], c.args[3])) orelse return error.KernelDeclined);
+    }
+};
+
 /// Shape: rows the tokens (8 a launch), n the vocabulary rows, k the hidden size.
 const LmHead = struct {
     pub const Params = struct {};
@@ -887,6 +951,7 @@ const norm_l = launch("nemochonk_rms_norm_gated_post_strided", &.{ "o_f32", "gat
 const read_l = launch("nemochonk_wide_read_rms", &.{ "r_streams", "w_r", "norm_w", "eps" }, &.{"out"}, kernels.WIDE_READ_RMS_SOURCE, "", true, 4 * 32, 1024);
 const write_l = launch("nemochonk_wide_write", &.{ "r_streams", "u", "ret", "w_w" }, &.{"out"}, kernels.WIDE_WRITE_SOURCE, "", true, 0, 1024);
 const relu2_l = launch("nemochonk_clamped_relu2", &.{ "z", "params", "N_elem" }, &.{"out"}, kernels.CLAMPED_RELU2_SOURCE, "", true, 0, 1024);
+const mx_up_l = launch("nemochonk_mx_up", &.{ "x", "w", "s", "ids" }, &.{"out"}, kernels.MX_UP_SOURCE, "", true, 0, 1024);
 const lm_l = launch("nemochonk_lm_head_bf16_f32", &.{ "x", "w", "V_dim" }, &.{"out"}, kernels.LM_HEAD_BF16_F32_SOURCE, "", true, 0, 768);
 // Ks [D_idx][BS + 8] in KT (bf16).
 const idx_l = launch("nemochonk_dsa_indexer_scores", &.{ "q_idx", "k_full", "w_idx", "k_col_offset", "weights_scale", "offset" }, &.{"out"}, kernels.DSA_INDEXER_SCORES_SOURCE, kernels.MMA_HEADER, false, 2 * D_IDX * 40, 1024);
@@ -902,6 +967,14 @@ const one_step: spec.Sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "one 
 const relu2_nan: spec.Known = .{ .gate = .nonfinite, .finding = "a NaN input gives 0: `v > 0` drops NaN where relu (the MLX fallback, torch) propagates it" };
 
 pub fn register(set: *kc.Set) !void {
+    try kit.add(set, MxUp, &mx_up_l, .{}, .{
+        .name = "nemochonk MXFP4 up",
+        .accum = .f32,
+        .depth = MxUp.depth,
+        .out = .bf16,
+        .tiles = .{ .{}, .{ .size = 8, .step = 8, .min = 8 }, .{ .size = 256, .step = 768, .min = 768 } },
+        .served = &.{ .{ .rows = 1, .n = 16, .k = 768 }, .{ .rows = 4, .n = 32, .k = 768 } },
+    });
     try kit.add(set, Recur, &hh_l, .{ .route = .hh }, recurSpec("nemochonk gdp_hh (in-kernel l2 norms)", &.{ .{ .rows = H, .n = 1, .k = DK }, .{ .rows = H, .n = 4, .k = DK } }, .{ .{}, .{}, .{} }));
     try kit.add(set, Recur, &hh_seq_l, .{ .route = .hh_seq }, recurSpec("nemochonk gdp_hh_seq (verify, per-token states)", &.{ .{ .rows = H, .n = 1, .k = DK }, .{ .rows = H, .n = 4, .k = DK } }, .{ .{}, .{}, .{} }));
     try kit.add(set, Recur, &dec_l, .{ .route = .dec }, recurSpec("nemochonk gdp_hh_prenorm_dec (T < 16)", &.{ .{ .rows = H, .n = 1, .k = DK }, .{ .rows = H, .n = 15, .k = DK } }, .{ .{}, .{}, .{} }));
@@ -1017,6 +1090,7 @@ test "kernel contract nemochonk: gates 1-4 pass on every kernel" {
 
 test "kernel contract nemochonk: each declared launch is the shipped wrapper's, byte for byte" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (@import("../../mlx/device.zig").naxAvailable()) try expectWrapper(MxUp, &mx_up_l, .{}, .{ .rows = 4, .n = 32, .k = 768 });
     try expectWrapper(Recur, &hh_l, .{ .route = .hh }, .{ .rows = H, .n = 4, .k = DK });
     try expectWrapper(Recur, &hh_seq_l, .{ .route = .hh_seq }, .{ .rows = H, .n = 4, .k = DK });
     try expectWrapper(Recur, &dec_l, .{ .route = .dec }, .{ .rows = H, .n = 4, .k = DK });
@@ -1029,4 +1103,33 @@ test "kernel contract nemochonk: each declared launch is the shipped wrapper's, 
     try expectWrapper(LmHead, &lm_l, .{}, .{ .rows = 5, .n = 1029, .k = HID });
     try expectWrapper(Indexer, &idx_l, .{}, .{ .rows = 16, .n = 80, .k = D_IDX });
     try expectWrapper(Sparse, &sparse_l, .{}, .{ .rows = HQ, .n = 16, .k = 64 });
+}
+
+test "nemochonk GDP contract models the dual-die interleaved prefill grid" {
+    const device = @import("../../mlx/device.zig");
+    const saved = device.device_override;
+    defer device.device_override = saved;
+    device.device_override = .{ .gen = 17, .dies = 2 };
+    const grid = Recur.geometry(.{ .route = .blk }, .{ .rows = H, .n = 2048, .k = DK }).?;
+    try std.testing.expectEqual([3]c_int{ 128, 4, 24 }, grid.grid);
+}
+
+test "nemochonk MXFP4 verify gather matches MLX for repeated and distinct expert ids" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var c = kit.Case(MxUp).init(a, &mx_up_l, .{});
+    defer c.deinit();
+    for ([_]usize{ 1, 2, 3, 4, 5, 8 }) |rows| {
+        try std.testing.expect(try c.prepare(.{ .rows = rows, .n = FF, .k = 768 }, .random, rows));
+        var sc = Scope.init(a, c.rig.stream());
+        defer sc.deinit();
+        var ref = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref);
+        try @import("../../sdk/blocks/moe/experts.zig").gatherExpertMm(&ref, c.args[0], c.args[1], c.args[2], .{}, .{}, c.args[3], 4, 32, .mxfp4, false, sc.s);
+        var o = Outs{};
+        try MxUp.shipped(&c, &sc, &o);
+        const want = try a.dupe(u8, try c.rig.bytesOf(&.{ref}));
+        defer a.free(want);
+        try std.testing.expectEqualSlices(u8, want, try c.rig.bytesOf(o.a[0..o.n]));
+    }
 }

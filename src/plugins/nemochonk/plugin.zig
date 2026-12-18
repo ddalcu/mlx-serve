@@ -174,14 +174,14 @@ pub const DebugTrace = struct {
     streams: []Array = &.{},
 };
 
-/// Run one slot's token window `[1, T]` through all `num_blocks` blocks and return final-normed hidden `[1, T, H]`.
-pub fn forwardSlot(
+/// Share projections across slots, keeping recurrence and attention history private.
+pub fn forwardRows(
     sc: *Scope,
     m: *const Model,
-    ids_1t: Array,
+    ids: Array,
     ops: *const abi.CacheOps,
-    cache: abi.Handle,
-    offset: u32,
+    caches: []const abi.Handle,
+    positions: []const u32,
     eval_every: u32,
     media: Array,
     media_offset: u32,
@@ -189,7 +189,7 @@ pub fn forwardSlot(
     trace: ?*DebugTrace,
 ) !Array {
     const cfg = &m.cfg;
-    var emb = try embedIds(sc, m, ids_1t); // [1, T, H]
+    var emb = try embedIds(sc, m, ids); // [B, T, H]
     if (media.ctx != null) {
         const img_id: u32 = if (cfg.vision) |v| v.image_token_id else return error.MissingVisionConfig;
         const media_3d = blk: {
@@ -197,14 +197,18 @@ pub fn forwardSlot(
             if (msh.len == 2) break :blk try sc.reshape(media, &.{ 1, msh[0], msh[1] });
             break :blk media;
         };
-        const spliced = try spliceVisionRows(sc.out(emb), ids_1t, media_3d, img_id, 0, 0, media_offset, sc.s);
+        const spliced = try spliceVisionRows(sc.out(emb), ids, media_3d, img_id, 0, 0, media_offset, sc.s);
         emb = try sc.keep(spliced);
     }
     var r_streams = try wide.initStreams(sc, emb, cfg.num_residual_streams, cfg.residual_in_fp32);
 
-    var shared_topk: ?Array = null;
-    defer if (shared_topk) |st| {
-        _ = mlx.mlx_array_free(st);
+    var stack: [decode_group]Array = undefined;
+    var topk_stack: [decode_group]?Array = undefined;
+    const parts = stack[0..caches.len];
+    const topk = topk_stack[0..caches.len];
+    @memset(topk, null);
+    defer for (topk) |idx| {
+        if (idx) |st| _ = mlx.mlx_array_free(st);
     };
 
     for (m.w.blocks, 0..) |*blk, bi| {
@@ -220,8 +224,8 @@ pub fn forwardSlot(
 
         // 2. Mixer (GDP or DSA Sparse MQA).
         const mixer_out = switch (blk.mixer) {
-            .gdp => |*gw| try gdp.forward(sc, cfg, gw, mixer_in, ops, cache, li, capture_verify),
-            .dsa => |*dw| try dsa.forward(sc, cfg, spec, dw, mixer_in, ops, cache, li, offset, &shared_topk),
+            .gdp => |*gw| try gdp.forward(sc, cfg, gw, mixer_in, ops, caches, li, capture_verify, parts),
+            .dsa => |*dw| try dsa.forward(sc, cfg, spec, dw, mixer_in, ops, caches, li, positions, topk, parts),
         };
         if (trace) |tr| if (bi < tr.mixer_outs.len) {
             tr.mixer_outs[bi] = sc.out(mixer_out);
@@ -258,12 +262,12 @@ pub fn forwardSlot(
             const vec = mlx.mlx_vector_array_new();
             defer _ = mlx.mlx_vector_array_free(vec);
             _ = mlx.mlx_vector_array_append_value(vec, r_streams);
-            for (0..bi + 1) |k| {
+            for (caches) |cache| for (0..bi + 1) |k| {
                 const c = ops.state(cache, @intCast(k), .conv);
                 if (c.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, .{ .ctx = c.ctx });
                 const ss = ops.state(cache, @intCast(k), .ssm);
                 if (ss.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, .{ .ctx = ss.ctx });
-            }
+            };
             try mlx.check(mlx.mlx_eval(vec));
             // Evaluated handles keep their buffers pinned, so the boundary must release them: a
             // chunk's activations stay one block's working set, not the whole model's.
@@ -300,6 +304,9 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     return .ok;
 }
 
+// Keep decode on unsorted expert GEMVs even when more requests share a tick.
+const decode_group = moe.UNSORTED_MAX_TOKENS;
+
 fn runForward(m: *const Model, f: *const abi.Forward, ops: *const abi.CacheOps, out: *abi.ForwardOut) !void {
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
@@ -307,66 +314,40 @@ fn runForward(m: *const Model, f: *const abi.Forward, ops: *const abi.CacheOps, 
     const hidden_dim: c_int = @intCast(m.cfg.hidden_size);
     const slots = f.caches.len;
 
-    const capture_verify = f.mode == .verify;
-    var h3d_stack: [16]Array = @splat(.{ .ctx = null });
-    var l_stack: [16]Array = @splat(.{ .ctx = null });
-    const slot_hiddens_3d = if (slots <= 16) h3d_stack[0..slots] else blk: {
-        const x = try gpa.alloc(Array, slots);
+    const shape = [_]c_int{ @intCast(slots), rows };
+    const ids_in = if (f.ids.ctx != null) blk: {
+        const dev: Array = .{ .ctx = f.ids.ctx };
+        break :blk if (mlx.mlx_array_ndim(dev) == 2) dev else try sc.reshape(dev, &shape);
+    } else try sc.keep(mlx.mlx_array_new_data(f.tokens.slice().ptr, &shape, 2, .uint32));
+    // A group's eval boundaries release this scope's items, so everything read after the first
+    // group (the ids and each group's hidden) holds an out-of-scope handle, freed here.
+    const ids = sc.out(ids_in);
+    defer _ = mlx.mlx_array_free(ids);
+    const media: Array = if (slots == 1) .{ .ctx = f.media.ctx } else .{};
+    const count = @divCeil(slots, decode_group);
+    var stack: [16]Array = @splat(.{ .ctx = null });
+    const groups = if (count <= stack.len) stack[0..count] else blk: {
+        const x = try gpa.alloc(Array, count);
         @memset(x, .{ .ctx = null });
         break :blk x;
     };
-    defer if (slots > 16) gpa.free(slot_hiddens_3d);
-    const slot_logits_in = if (slots <= 16) l_stack[0..slots] else blk: {
-        const x = try gpa.alloc(Array, slots);
-        @memset(x, .{ .ctx = null });
-        break :blk x;
+    defer if (count > stack.len) gpa.free(groups);
+    defer for (groups) |g| {
+        if (g.ctx != null) _ = mlx.mlx_array_free(g);
     };
-    defer if (slots > 16) gpa.free(slot_logits_in);
-    // A later slot's eval boundaries release this scope's items, so a result that crosses the
-    // slot loop must own an out-of-scope handle; every one is freed here.
-    defer for (slot_hiddens_3d) |x| {
-        if (x.ctx != null) _ = mlx.mlx_array_free(x);
-    };
-    defer for (slot_logits_in) |x| {
-        if (x.ctx != null) _ = mlx.mlx_array_free(x);
-    };
-
-    for (f.caches.slice(), f.positions.slice(), 0..) |cache, pos, si| {
-        const ids_1t = if (f.ids.ctx != null) blk: {
-            const dev: Array = .{ .ctx = f.ids.ctx };
-            const sh = mlx.getShape(dev);
-            if (sh.len == 2) {
-                break :blk try sc.slice(dev, 0, @intCast(si), @intCast(si + 1));
-            }
-            break :blk try sc.reshape(try sc.slice(dev, 0, @intCast(si * f.rows), @intCast((si + 1) * f.rows)), &.{ 1, rows });
-        } else blk: {
-            const toks = f.tokens.slice()[si * f.rows ..][0..f.rows];
-            break :blk try sc.keep(mlx.mlx_array_new_data(toks.ptr, &[_]c_int{ 1, rows }, 2, .uint32));
-        };
-
-        const slot_media: Array = if (slots == 1) .{ .ctx = f.media.ctx } else .{};
-        const slot_media_off: u32 = if (slots == 1) f.media_offset else 0;
-        const h_1th = try forwardSlot(&sc, m, ids_1t, ops, cache, pos, f.eval_every, slot_media, slot_media_off, capture_verify, null);
-        slot_hiddens_3d[si] = sc.out(h_1th);
-        if (f.logits != .none) {
-            const h_th = try sc.reshape(h_1th, &.{ rows, hidden_dim });
-            slot_logits_in[si] = sc.out(if (f.logits == .last_row)
-                try sc.slice(h_th, 0, rows - 1, rows)
-            else
-                h_th);
-        }
+    for (groups, 0..) |*group, i| {
+        const start = i * decode_group;
+        const end = @min(slots, start + decode_group);
+        const tokens = if (count == 1) ids else try sc.slice(ids, 0, @intCast(start), @intCast(end));
+        group.* = sc.out(try forwardRows(&sc, m, tokens, ops, f.caches.slice()[start..end], f.positions.slice()[start..end], f.eval_every, media, f.media_offset, f.mode == .verify, null));
     }
-
+    const hidden = if (count == 1) groups[0] else try sc.concat(groups, 0);
     if (f.logits != .none) {
-        const l_in = if (slots == 1) slot_logits_in[0] else try sc.concat(slot_logits_in, 0);
-        const logits = try projectLmHead(&sc, m, l_in);
+        const selected = if (f.logits == .last_row and rows > 1) try sc.slice(hidden, 1, rows - 1, rows) else hidden;
+        const logits = try projectLmHead(&sc, m, try sc.reshape(selected, &.{ -1, hidden_dim }));
         out.logits = .{ .ctx = sc.out(logits).ctx };
     }
-    if (f.want_hidden) {
-        // `out.hidden` is always 3-D `[slots, rows, hidden]` (all `rows` even when `logits == .last_row`).
-        const h_out = if (slots == 1) slot_hiddens_3d[0] else try sc.concat(slot_hiddens_3d, 0);
-        out.hidden = .{ .ctx = sc.out(h_out).ctx };
-    }
+    if (f.want_hidden) out.hidden = .{ .ctx = sc.out(hidden).ctx };
 }
 
 /// Tiny synthetic consolidated NemoChonk pack for the plugin conformance suite:

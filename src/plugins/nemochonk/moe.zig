@@ -19,7 +19,7 @@ const kernels = @import("kernels.zig");
 const Array = mlx.mlx_array;
 
 /// Widest token window using unsorted in-place `gatherExpertMm`; wider prefills sort by expert id.
-const UNSORTED_MAX_TOKENS: c_int = 8;
+pub const UNSORTED_MAX_TOKENS = 8;
 
 /// `relu(C * tanh(z.float() / C))^2`, cast to `out_dt`.
 pub fn clampedRelu2(sc: *Scope, z: Array, clamp_scale: f32, out_dt: mlx.mlx_dtype) !Array {
@@ -34,6 +34,9 @@ pub fn forwardDense(sc: *Scope, w: *const weights.DenseFfnWeights, x: Array, cla
 }
 
 fn gatherBank(sc: *Scope, x: Array, bank: *const weights.ExpertBank, rhs_idx: Array, sorted: bool) !Array {
+    if (!sorted and bank.mode == .mxfp4 and bank.bits == 4 and bank.group_size == 32) {
+        if (try kernels.mxUp(sc, x, bank.w, bank.s, rhs_idx)) |out| return out;
+    }
     var out = mlx.mlx_array_new();
     gatherExpertMm(&out, x, bank.w, bank.s, bank.b, .{}, rhs_idx, bank.bits, bank.group_size, bank.mode, sorted, sc.s) catch |e| {
         _ = mlx.mlx_array_free(out);
@@ -75,36 +78,26 @@ fn applyGroupLimit(sc: *Scope, keys: Array, n_tok: c_int, n_exp: c_int, n_group:
     return sc.reshape(masked, &.{ n_tok, n_exp });
 }
 
-/// Forward one Shortcut Latent MoE sublayer:
-/// - `shortcut_in` `[B, T, H]`: pre-mixer residual readout + `shortcut_moe_pre_norm` (feeds router + routed experts)
-/// - `ffn_in` `[B, T, H]`: post-mixer residual readout + `ffn_norm` (feeds shared expert).
-pub fn forwardMoe(
-    sc: *Scope,
-    cfg: *const config.Config,
-    w: *const weights.MoeWeights,
-    shortcut_in: Array,
-    ffn_in: Array,
-) !Array {
-    const sh = mlx.getShape(shortcut_in);
-    const b: c_int = sh[0];
-    const t: c_int = sh[1];
-    const h: c_int = sh[2];
-    const n_tok: c_int = b * t;
-    const act_dt = mlx.mlx_array_dtype(ffn_in);
-    const k: c_int = @intCast(cfg.num_experts_per_tok);
+const Routes = struct { ids: Array, weights: Array };
+
+fn route(sc: *Scope, cfg: *const config.Config, w: *const weights.MoeWeights, s_flat: Array) !Routes {
+    const n_tok = mlx.getShape(s_flat)[0];
     const n_exp: c_int = @intCast(cfg.num_experts);
-    const latent: c_int = @intCast(cfg.moe_latent_size);
-
-    // 1. Shared expert on post-mixer `ffn_in`.
-    const shared_out: ?Array = if (w.shared) |*shw|
-        try forwardDense(sc, shw, ffn_in, cfg.activation_tanh_clamp_scale)
-    else
-        null;
-
-    // 2. FP32 router on pre-mixer `shortcut_in`.
-    const s_flat = try sc.reshape(shortcut_in, &.{ n_tok, h });
+    const k: c_int = @intCast(cfg.num_experts_per_tok);
     const s_f32 = if (mlx.mlx_array_dtype(s_flat) == .float32) s_flat else try sc.astype(s_flat, .float32);
-    const logits = try sc.matmul(s_f32, w.gate_f32_t); // [N, E] f32
+    const logits = try sc.matmul(s_f32, w.gate_f32_t);
+    if (n_tok <= 4 and n_exp == 512 and k == 10 and cfg.n_group == 1 and cfg.router_bias_space == .score and
+        cfg.use_load_balancing_bias and @import("../../mlx/device.zig").naxAvailable())
+    {
+        // Nano clamps the normalization denominator, while the shared router adds epsilon.
+        if (try @import("../../sdk/blocks/moe/router_kernel.zig").moeRouterTopK(sc.s, logits, w.router_biases, k, .sigmoid_bias, false, 1, .float32, 1, 1, null)) |r| {
+            const ids = sc.keep(r.inds) catch |err| {
+                _ = mlx.mlx_array_free(r.norm_scores);
+                return err;
+            };
+            return normalize(sc, cfg, ids, try sc.keep(r.norm_scores));
+        }
+    }
     const scores = try sc.sigmoid(logits); // [N, E] f32
 
     var keys = switch (cfg.router_bias_space) {
@@ -125,7 +118,12 @@ pub fn forwardMoe(
 
     // Weights ALWAYS come from unbiased `sigmoid(logits)`.
     var tw_raw = mlx.mlx_array_new();
-    var topk_w = try sc.res(mlx.mlx_take_along_axis(&tw_raw, scores, topk_ids, -1, sc.s), &tw_raw);
+    const topk_w = try sc.res(mlx.mlx_take_along_axis(&tw_raw, scores, topk_ids, -1, sc.s), &tw_raw);
+    return normalize(sc, cfg, topk_ids, topk_w);
+}
+
+fn normalize(sc: *Scope, cfg: *const config.Config, topk_ids: Array, raw: Array) !Routes {
+    var topk_w = raw;
     if (cfg.norm_topk_prob) {
         var sum_raw = mlx.mlx_array_new();
         const w_sum = try sc.res(mlx.mlx_sum_axis(&sum_raw, topk_w, -1, true, sc.s), &sum_raw);
@@ -137,10 +135,55 @@ pub fn forwardMoe(
     if (cfg.routed_scaling_factor != 1.0) {
         topk_w = try sc.mulS(topk_w, cfg.routed_scaling_factor);
     }
+    return .{ .ids = topk_ids, .weights = topk_w };
+}
+
+/// Forward one Shortcut Latent MoE sublayer:
+/// - `shortcut_in` `[B, T, H]`: pre-mixer residual readout + `shortcut_moe_pre_norm` (feeds router + routed experts)
+/// - `ffn_in` `[B, T, H]`: post-mixer residual readout + `ffn_norm` (feeds shared expert).
+pub fn forwardMoe(
+    sc: *Scope,
+    cfg: *const config.Config,
+    w: *const weights.MoeWeights,
+    shortcut_in: Array,
+    ffn_in: Array,
+) !Array {
+    const sh = mlx.getShape(shortcut_in);
+    const b: c_int = sh[0];
+    const t: c_int = sh[1];
+    const h: c_int = sh[2];
+    const n_tok: c_int = b * t;
+    const act_dt = mlx.mlx_array_dtype(ffn_in);
+    const k: c_int = @intCast(cfg.num_experts_per_tok);
+    const latent: c_int = @intCast(cfg.moe_latent_size);
+
+    // 1. Shared expert on post-mixer `ffn_in`.
+    const shared_out: ?Array = if (w.shared) |*shw|
+        try forwardDense(sc, shw, ffn_in, cfg.activation_tanh_clamp_scale)
+    else
+        null;
+
+    // 2. FP32 router on pre-mixer `shortcut_in`.
+    const s_flat = try sc.reshape(shortcut_in, &.{ n_tok, h });
+    // Keep the router dot and normalization reductions identical to single-slot decode.
+    const routed = if (b == 1) try route(sc, cfg, w, s_flat) else blk: {
+        var ids: [UNSORTED_MAX_TOKENS]Array = undefined;
+        var probs: [ids.len]Array = undefined;
+        const n: usize = @intCast(b);
+        for (0..n) |i| {
+            const start = @as(c_int, @intCast(i)) * t;
+            const r = try route(sc, cfg, w, try sc.slice(s_flat, 0, start, start + t));
+            ids[i] = r.ids;
+            probs[i] = r.weights;
+        }
+        break :blk Routes{ .ids = try sc.concat(ids[0..n], 0), .weights = try sc.concat(probs[0..n], 0) };
+    };
+    const topk_ids = routed.ids;
+    const topk_w = routed.weights;
     const topk_w3 = try sc.reshape(topk_w, &.{ n_tok, k, 1 }); // [N, K, 1] f32
 
     // 3. Latent down-projection + 512 routed non-gated Clamped-ReLU² experts.
-    const z = try w.down_proj.forward(sc, s_flat); // [N, latent]
+    const z = try sc.reshape(try w.down_proj.forward(sc, shortcut_in), &.{ n_tok, latent }); // [N, latent]
     const y_experts = if (n_tok <= UNSORTED_MAX_TOKENS) blk: {
         const x_rep = try sc.reshape(z, &.{ n_tok, 1, 1, latent });
         const h1 = try gatherBank(sc, x_rep, &w.w1, topk_ids, false);
@@ -178,8 +221,41 @@ pub fn forwardMoe(
     const norm_dt = mlx.mlx_array_dtype(w.expert_norm);
     const y_lat = if (norm_dt == .float32) y_lat_f32 else try sc.astype(y_lat_f32, norm_dt);
     const y_normed = try sc.rms(y_lat, w.expert_norm, cfg.rms_norm_eps);
-    const routed_flat = try w.up_proj.forward(sc, y_normed);
-    const routed_out = try sc.reshape(routed_flat, &.{ b, t, h });
+    const routed_out = try w.up_proj.forward(sc, try sc.reshape(y_normed, &.{ b, t, latent }));
 
     return if (shared_out) |so| sc.add(routed_out, so) else routed_out;
+}
+
+test "nemochonk Nano fused router preserves ordered ids and FP32 weights at decode and verify widths" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    const router = @import("../../sdk/blocks/moe/router_kernel.zig");
+    const saved = router.moe_router_fused_override;
+    defer router.moe_router_fused_override = saved;
+    const cfg: config.Config = .{ .num_experts = 512, .num_experts_per_tok = 10, .routed_scaling_factor = 3.16 };
+    const s = mlx.gpuStream();
+    var sc = Scope.init(std.testing.allocator, s);
+    defer sc.deinit();
+    var gate: [512]f32 = undefined;
+    var rng = std.Random.DefaultPrng.init(42);
+    for (&gate) |*v| v.* = rng.random().float(f32) * 10 - 5;
+    var bias: [512]f32 = @splat(0);
+    @memset(bias[32..48], 0.125);
+    const w: weights.MoeWeights = .{
+        .gate_f32_t = try sc.keep(mlx.mlx_array_new_data(&gate, &.{ 1, 512 }, 2, .float32)),
+        .router_biases = try sc.keep(mlx.mlx_array_new_data(&bias, &.{512}, 1, .float32)),
+    };
+    const rows = [_]f32{ 1, 0, -0.5, 2 };
+    for (1..5) |m| {
+        const x = try sc.keep(mlx.mlx_array_new_data(&rows, &.{ @intCast(m), 1 }, 2, .float32));
+        router.moe_router_fused_override = false;
+        const before = sc.items.items.len;
+        const ref = try route(&sc, &cfg, &w, x);
+        router.moe_router_fused_override = true;
+        const start = sc.items.items.len;
+        const got = try route(&sc, &cfg, &w, x);
+        try std.testing.expect(sc.items.items.len - start < start - before);
+        inline for (.{ "ids", "weights" }) |field| {
+            try std.testing.expect(try @import("../../sdk/testing/parity.zig").qsaArraysAllEqual(@field(got, field), @field(ref, field), s));
+        }
+    }
 }
