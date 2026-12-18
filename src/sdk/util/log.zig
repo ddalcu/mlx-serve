@@ -305,11 +305,12 @@ pub fn sanitizePreview(dst: []u8, src: []const u8) []const u8 {
     return dst[0..out];
 }
 
-/// Log a sanitized single-line prompt preview (at most 80 bytes, with `...` when truncated).
+/// Log a sanitized single-line prompt preview (at most 80 bytes, with `...` when truncated) at DEBUG:
+/// it is user text, so the default INFO level keeps it out of stderr and the log-file sink.
 pub fn promptPreview(src: []const u8) void {
     var buf: [80]u8 = undefined;
     const preview = sanitizePreview(&buf, src);
-    info("  > \"{s}{s}\"\n", .{ preview, if (src.len > buf.len) "..." else "" });
+    debug("  > \"{s}{s}\"\n", .{ preview, if (src.len > buf.len) "..." else "" });
 }
 
 // ── Tests ──
