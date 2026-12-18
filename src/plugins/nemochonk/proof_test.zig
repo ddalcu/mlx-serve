@@ -2865,3 +2865,35 @@ test "nemochonk vision: Pixtral peak memory stays bounded as layers repeat" {
     try testing.expect(peaks[0] > 0);
     try testing.expect(peaks[1] < 3 * peaks[0]);
 }
+
+test "nemochonk CUDA: dense SDPA rows stay aligned after a five-way DSA projection" {
+    if (!mlx.cudaAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    for ([_]c_int{ 2, 4, 8, 16, 32 }) |heads| {
+        var sc = Scope.init(a, s);
+        defer sc.deinit();
+        var left = try test_cache.TestCache.init(a, 1);
+        defer left.deinit();
+        var right = try test_cache.TestCache.init(a, 1);
+        defer right.deinit();
+        const idx: c_int = if (heads == 32) 8 else 4;
+        const w: weights_mod.DsaWeights = .{
+            .qkv_proj = .{ .w = try sc.zeros(&.{ 32, (heads + 2) * 256 + 128 + idx }, .bfloat16) },
+            .qkv_includes_idx = true,
+            .indexer = .{},
+            .wo = .{ .w = try sc.zeros(&.{ heads * 256, 32 }, .bfloat16) },
+        };
+        const x = try sc.zeros(&.{ 2, 26, 32 }, .bfloat16);
+        const cfg: config.Config = .{ .num_attention_heads = @intCast(heads), .dsa_index_heads = @intCast(idx) };
+        var picks = [_]?Array{ null, null };
+        var parts: [2]Array = undefined;
+        const out = try @import("dsa.zig").forward(&sc, &cfg, .{ .mixer = .dsa, .dsa_sharing = .full }, &w, x, &test_cache.ops, &.{ left.handle(), right.handle() }, 0, &.{ 0, 0 }, &picks, &parts);
+        for ([_]Array{ left.layers[0].v, right.layers[0].v }) |v| {
+            try mlx.check(mlx.mlx_array_eval(v));
+            try testing.expectEqual(0, (mlx.mlx_array_strides(v)[2] * mlx.mlx_array_itemsize(v)) % 16);
+        }
+        try mlx.check(mlx.mlx_array_eval(out));
+    }
+}
