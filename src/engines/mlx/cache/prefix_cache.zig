@@ -16786,6 +16786,7 @@ test "SSD spec sidecar: decode-end MTP restores the missing row after restart" {
     tier.entries.items[idx].spec_mtp.?.tail_width += 1;
     try testing.expectEqual(@as(?usize, null), HotPrefixCache.diskRestoreSpec(&tier, idx, target, 600, s, .mtp));
     try testing.expectEqual(@as(?usize, 0), HotPrefixCache.diskRestoreSpec(&tier, idx, target, 599, s, .mtp));
+}
 
 test "demandPick: the coldest quartile's cheapest restore leaves first; off keeps pure LRU" {
     var hc = HotPrefixCache.init(testing.allocator, 64);
