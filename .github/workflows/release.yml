@@ -288,8 +288,10 @@ jobs:
           echo "SWIFT_BIN_PATH=$(swift build -c release --show-bin-path)" >> "$GITHUB_ENV"
 
       - name: Run Swift tests
-        # Same rationale as the Zig tests — ci.yml covers the PR commit.
-        if: github.event_name != 'pull_request'
+        # Same rationale as the Zig tests — ci.yml covers the PR commit. Skipped on
+        # self-hosted release Macs too: their runner has no desktop session, so the
+        # pasteboard and security-scoped bookmark tests can't pass there.
+        if: github.event_name != 'pull_request' && runner.environment == 'github-hosted'
         working-directory: app
         run: bash test.sh
 
