@@ -257,7 +257,9 @@ jobs:
       - name: Run Zig tests
         # PR commits already run the identical suite in ci.yml — don't pay for
         # it twice.
-        if: github.event_name != 'pull_request' && steps.ci_passed.outputs.passed != '1'
+        # Self-hosted release Macs (36 GB, real GPU) skip it: run the full suite on
+        # a big Mac (or let ci.yml pass the commit) before dispatching.
+        if: github.event_name != 'pull_request' && steps.ci_passed.outputs.passed != '1' && runner.environment == 'github-hosted'
         # Hosted: 8 shards (the default sizes them by RAM for GPU tests, which
         # the hosted virtual GPU skips). Self-hosted release Macs run the GPU
         # tests for real: keep the RAM-sized default and two suites at a time,
