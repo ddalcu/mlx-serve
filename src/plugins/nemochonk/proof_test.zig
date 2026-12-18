@@ -2194,3 +2194,60 @@ test "nemochonk head: a quantized head computes f32 logits from a bf16 hidden, a
     defer testing.allocator.free(got);
     for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 1e-5);
 }
+
+test "nemochonk vision: Pixtral peak memory stays bounded as layers repeat" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(testing.allocator, s);
+    defer sc.deinit();
+
+    // Share weights so only the number of intermediate activations changes.
+    const d = 128;
+    const norm = try sc.zeros(&.{d}, .bfloat16);
+    const proj: weights_mod.Linear = .{ .w = try sc.zeros(&.{ d, d }, .bfloat16) };
+    var layers: [24]vision_mod.VitLayer = @splat(.{
+        .attn_norm = norm,
+        .wq = proj,
+        .wk = proj,
+        .wv = proj,
+        .wo = proj,
+        .ffn_norm = norm,
+        .w1 = proj,
+        .w2 = proj,
+        .w3 = proj,
+    });
+    var tower: vision_mod.VisionTower = .{
+        .vcfg = .{ .patch_size = 1, .hidden_size = d, .num_attention_heads = 1 },
+        .text_hidden = d,
+        .text_rms_norm_eps = 1e-5,
+        .s = s,
+        .patch_conv_ohwi = try sc.zeros(&.{ d, 1, 1, 3 }, .bfloat16),
+        .ln_pre = norm,
+        .merger = .{ .w = try sc.zeros(&.{ 4 * d, d }, .bfloat16) },
+        .adapter_in = proj,
+        .adapter_out = proj,
+    };
+    const pixels = try sc.zeros(&.{ 1, 32, 32, 3 }, .bfloat16);
+    var prev_cache: usize = 0;
+    try mlx.check(mlx.mlx_set_cache_limit(&prev_cache, 0));
+    defer _ = mlx.mlx_set_cache_limit(&prev_cache, prev_cache);
+    var peaks: [2]usize = undefined;
+    for ([_]usize{ 4, layers.len }, &peaks) |depth, *peak| {
+        tower.layers = layers[0..depth];
+        _ = mlx.mlx_array_free(try tower.forward(pixels, 32, 32));
+        _ = mlx.mlx_synchronize(s);
+        _ = mlx.mlx_clear_cache();
+        var base: usize = 0;
+        try mlx.check(mlx.mlx_get_active_memory(&base));
+        try mlx.check(mlx.mlx_reset_peak_memory());
+        const out = try tower.forward(pixels, 32, 32);
+        defer _ = mlx.mlx_array_free(out);
+        _ = mlx.mlx_synchronize(s);
+        try mlx.check(mlx.mlx_get_peak_memory(peak));
+        peak.* -|= base;
+    }
+    std.debug.print("[pixtral] peak bytes: 4 layers {d}, 24 layers {d}\n", .{ peaks[0], peaks[1] });
+    try testing.expect(peaks[0] > 0);
+    try testing.expect(peaks[1] < 3 * peaks[0]);
+}
