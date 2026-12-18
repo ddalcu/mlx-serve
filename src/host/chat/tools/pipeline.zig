@@ -144,6 +144,8 @@ pub fn parseToolCallsForRequestContent(
     return parseToolCallsForRequestOpts(allocator, text, tools_json, allow_parallel, false);
 }
 
+const SplitResponse = @import("../reasoning/request.zig").SplitResponse;
+
 /// Parse tool calls after splitting reasoning once by dialect: `.bare_think` and `.gemma` pass
 /// only the separated answer without re-scanning for reasoning tags; channel-header dialects
 /// keep their segment headers.
@@ -161,6 +163,38 @@ pub fn parseToolCallsForDialect(
         .bare_think, .suffixed_think, .gemma => parseToolCallsForRequestContent(allocator, split_content, tools_json, allow_parallel),
         .harmony, .muse, .inkling => parseToolCallsForRequestContent(allocator, raw_text, tools_json, allow_parallel),
     };
+}
+
+/// Shared end-of-stream tool parse over `ReasoningGate.toolParsePlan`.
+pub fn parseToolCallsFromPlan(
+    allocator: std.mem.Allocator,
+    plan: chat_mod.ToolParsePlan,
+    dialect: ?chat_mod.Dialect,
+    opens_think: bool,
+    tools_json: ?[]const u8,
+    allow_parallel: bool,
+) !?[]chat_mod.ParsedToolCall {
+    if (plan.content_only) {
+        if (plan.text.len == 0) return null;
+        return parseToolCallsForRequestContent(allocator, plan.text, tools_json, allow_parallel);
+    }
+    return parseToolCallsForDialect(allocator, plan.raw_text, plan.text, dialect, opens_think, tools_json, allow_parallel);
+}
+
+/// Shared non-stream / Responses tool parse over `SplitResponse`.
+pub fn parseToolCallsFromSplit(
+    allocator: std.mem.Allocator,
+    split: SplitResponse,
+    dialect: ?chat_mod.Dialect,
+    opens_think: bool,
+    tools_json: ?[]const u8,
+    allow_parallel: bool,
+) !?[]chat_mod.ParsedToolCall {
+    if (split.parse_content_only) {
+        if (split.content_for_tools.len == 0) return null;
+        return parseToolCallsForRequestContent(allocator, split.content_for_tools, tools_json, allow_parallel);
+    }
+    return parseToolCallsForDialect(allocator, split.final_text, split.content_for_tools, dialect, opens_think, tools_json, allow_parallel);
 }
 
 fn parseToolCallsForRequestOpts(

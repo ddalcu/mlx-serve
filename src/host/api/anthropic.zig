@@ -60,17 +60,14 @@ const parseAnthropicOutputConfig = @import("../chat/reasoning/request.zig").pars
 const resolveThinking = @import("../chat/reasoning/request.zig").resolveThinking;
 const schemaMasksThinking = @import("../chat/reasoning/request.zig").schemaMasksThinking;
 const resolveReasoningPolicy = @import("../chat/reasoning/request.zig").resolveReasoningPolicy;
-const splitAtomicResponse = @import("../chat/reasoning/request.zig").splitAtomicResponse;
-const AtomicSplitResult = @import("../chat/reasoning/request.zig").AtomicSplitResult;
+const splitNonStreamResponse = @import("../chat/reasoning/request.zig").splitNonStreamResponse;
 const continuationRejectReason = @import("request_text.zig").continuationRejectReason;
 const joinedTextParts = @import("request_text.zig").joinedTextParts;
 const requestCacheKey = @import("request_text.zig").requestCacheKey;
 const echoModelName = @import("request_text.zig").echoModelName;
 const requestPld = @import("request_options.zig").requestPld;
-const answerStopCut = @import("../chat/stops.zig").answerStopCut;
 const visibleToolPreamble = @import("../chat/stops.zig").visibleToolPreamble;
 const nonStreamingViaScheduler = @import("submit.zig").nonStreamingViaScheduler;
-const splitConstrainedResponse = @import("chat_completions.zig").splitConstrainedResponse;
 const requestEnableDrafter = @import("request_options.zig").requestEnableDrafter;
 const requestHasCompany = @import("request_options.zig").requestHasCompany;
 const requestSpecModes = @import("request_options.zig").requestSpecModes;
@@ -958,35 +955,13 @@ fn handleAnthropicNonStreaming(
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);
 
-    // Apply stop sequences; remember WHICH one matched (Anthropic reports it
+    // Apply stop sequences & split thinking; remember WHICH stop matched (Anthropic reports it
     // as stop_reason "stop_sequence" + the echoed `stop_sequence` field).
-    var final_text: []const u8 = result.text;
-    var matched_stop_seq: ?[]const u8 = null;
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
     const rp = resolveReasoningPolicy(allocator, lm, tok, prompt_ids, enable_thinking, constrained_proto);
-    const opens_think = rp.opens_think;
-    const dialect = rp.dialect;
-    const split_thinking = rp.split_thinking;
-    const atomic = rp.atomic;
-    const atomic_res: ?AtomicSplitResult = if (atomic.active())
-        splitAtomicResponse(allocator, lm, tok, result.text, result.emittedIds(), stop_sequences, enable_thinking, opens_think, true, atomic)
-    else
-        null;
-    var normalized_text: ?[]u8 = null;
-    defer if (normalized_text) |n| allocator.free(n);
-    if (atomic_res) |ar| {
-        final_text = ar.final_text;
-        matched_stop_seq = ar.matched_stop;
-    } else {
-        if (answerStopCut(result.text, result.text.len, stop_sequences, opens_think and !constrained_proto, split_thinking, dialect)) |cut| {
-            final_text = result.text[0..cut.index];
-            matched_stop_seq = cut.matched;
-        }
-        if (!constrained_proto and split_thinking) {
-            normalized_text = try chat_mod.normalizeEmbeddedThinkBlocks(allocator, final_text, dialect);
-            if (normalized_text) |n| final_text = n;
-        }
-    }
+    var resp_split = try splitNonStreamResponse(allocator, lm, tok, result.text, result.emittedIds(), false, sampling, result.constraint_payload_byte, stop_sequences, enable_thinking, rp, true);
+    defer resp_split.deinit(allocator);
+    const matched_stop_seq = resp_split.matched_stop;
     var finish_reason = try anthropicRunFinish(false, matched_stop_seq != null, result.finish_reason);
 
     const elapsed_ms = timer.read() / std.time.ns_per_ms;
@@ -998,23 +973,11 @@ fn handleAnthropicNonStreaming(
 
     var block_count: u32 = 0;
 
-    // Thinking block.
-    //
-    // The split/strip here KEEP unparsed tool markup: unlike every other
-    // surface, this path reassigns `final_text` from the result and hands it
-    // to parseToolCallsForRequest below. Cutting the markup first would make a
-    // real call unparseable. The visible text block is cut at emission instead
-    // (`chat_mod.trimLeakedToolMarkup`), which is where the leak matters.
-    // Reasoning the model generated is always delivered as a thinking block —
-    // the request's thinking flag shaped the prompt, never the delivery.
-    var routed: ?rp_mod.Delivery = null;
-    defer if (routed) |*d| d.deinit(allocator);
+    // Thinking block (keep_markup=true so tool calls remain parseable below; visible text trims on emission).
+    const routed = resp_split.routed;
     var thinking_tokens: u32 = 0;
+    const think_split = resp_split.split;
     {
-        const think_split = if (atomic_res) |ar|
-            ar.split
-        else
-            try splitConstrainedResponse(allocator, &routed, sampling, final_text, result.constraint_payload_byte, true, opens_think, split_thinking, dialect);
         // Reasoning is never fed back to the parser, so it is cut here.
         const split_reasoning: ?[]const u8 = if (think_split.reasoning_content) |r| blk: {
             const t = if (has_tools) chat_mod.trimLeakedToolMarkup(r) else r;
@@ -1045,8 +1008,8 @@ fn handleAnthropicNonStreaming(
             try content.appendSlice(allocator, thinking_block);
             block_count += 1;
         }
-        final_text = think_split.content;
     }
+    const final_text: []const u8 = think_split.content;
 
     // Check for tool calls (`final_text` is already post-think `think_split.content`).
     if (has_tools and shouldParseToolCalls(result.finish_details)) {

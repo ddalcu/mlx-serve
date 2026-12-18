@@ -17,6 +17,8 @@ const LoadedModel = model_registry_mod.LoadedModel;
 const http_server = @import("../../http/server.zig");
 
 const decodeTokens = @import("../../api/tokenize.zig").decodeTokens;
+const Utf8Carry = @import("../../api/tokenize.zig").Utf8Carry;
+const ContentTokenRange = @import("../../api/logprobs.zig").ContentTokenRange;
 const stops_mod = @import("../stops.zig");
 
 /// Assistant-history reasoning field on an incoming chat message:
@@ -203,8 +205,8 @@ pub fn modelSplitDialect(lm: *const LoadedModel) ?rp_mod.Kind {
 }
 
 /// Resolved once per request: reasoning dialect, prompt-open state, and atomic marker IDs.
-/// When `atomic.active()`, every unconstrained chat/messages/responses surface routes solely
-/// through `AtomicStream` / `splitAtomicResponse` and never enters the dialect-scoped text splitters.
+/// When `atomic.active()`, `ReasoningGate` decides boundaries strictly by token ID on both
+/// streaming and non-streaming paths (`splitNonStreamResponse` runs the same gate over `emittedIds()`).
 pub const ReasoningPolicy = struct {
     dialect: ?rp_mod.Kind,
     opens_think: bool,
@@ -385,86 +387,236 @@ fn resolveAtomicThinkFromTail(
     return res;
 }
 
-pub const AtomicSplitResult = struct {
+pub const SplitResponse = struct {
+    owned_reasoning: ?[]u8 = null,
+    owned_content: ?[]u8 = null,
+    norm_owned: ?[]u8 = null,
+    routed: ?rp_mod.Delivery = null,
+
     split: chat_mod.ThinkSplit,
+    /// Post-think content with tool markup intact (for tool parsing).
     content_for_tools: []const u8,
+    /// Raw (or normalized) full text after stop cut (for Harmony/Muse/Inkling tool parsing & logprobs).
     final_text: []const u8,
+    /// True when `content_for_tools` is already separated post-think content (never re-strip think tags).
+    parse_content_only: bool,
     matched_stop: ?[]const u8 = null,
+    /// Exact content token range when routed token-by-token (avoids `indexOf` collisions in logprobs).
+    content_token_range: ?ContentTokenRange = null,
+
+    pub fn deinit(self: *SplitResponse, allocator: std.mem.Allocator) void {
+        if (self.owned_reasoning) |r| allocator.free(r);
+        if (self.owned_content) |c| allocator.free(c);
+        if (self.norm_owned) |n| allocator.free(n);
+        if (self.routed) |*d| d.deinit(allocator);
+    }
 };
 
-const WsCtx = struct { allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer };
-
-fn tokIsWhitespace(ctx: *const anyopaque, id: u32) bool {
-    const c: *const WsCtx = @ptrCast(@alignCast(ctx));
-    const s = decodeTokens(c.allocator, c.lm, c.tok, &.{id}, false) catch return false;
-    defer c.allocator.free(s);
-    return s.len > 0 and std.mem.trim(u8, s, " \t\r\n").len == 0;
-}
-
-fn decodedPrefixByteLen(
+/// Constrained JSON-schema delivery split, falling back to the dialect-scoped think split.
+pub fn splitConstrainedResponse(
     allocator: std.mem.Allocator,
-    lm: *LoadedModel,
-    tok: *const Tokenizer,
-    ids: []const u32,
-    idx: usize,
-    total_len: usize,
-    strip_leading: bool,
-) usize {
-    if (idx == 0) return 0;
-    if (idx >= ids.len) return total_len;
-    const prefix = decodeTokens(allocator, lm, tok, ids[0..idx], strip_leading) catch return total_len;
-    defer allocator.free(prefix);
-    return @min(prefix.len, total_len);
+    routed: *?rp_mod.Delivery,
+    sampling: request_mod.SamplingParams,
+    text: []const u8,
+    payload_byte: ?usize,
+    keep_markup: bool,
+    opened: bool,
+    thinking: bool,
+    dialect: ?chat_mod.Dialect,
+) !chat_mod.ThinkSplit {
+    if (sampling.constraint) |c| {
+        if (c.proto) |p| {
+            routed.* = rp_mod.Delivery.init(p);
+            const d = &routed.*.?;
+            d.payload_byte = payload_byte;
+            try d.feed(allocator, text);
+            try d.finish(allocator);
+            const reasoning = std.mem.trim(u8, d.reasoning.items, "\n ");
+            return .{ .reasoning_content = if (reasoning.len == 0) null else reasoning, .content = d.content.items };
+        }
+    }
+    return if (keep_markup) chat_mod.splitThinkBlockKeepingMarkup(text, thinking, opened, dialect) else chat_mod.splitThinkBlockFor(text, thinking, opened, dialect);
 }
 
-/// Non-streaming token-ID-authoritative response split shared across chat, Anthropic, and Responses.
-/// `emitted_ids` is the already-loop-trimmed slice decoded into `result_text` (`result.emittedIds()`).
-pub fn splitAtomicResponse(
+/// Finalize an already-driven `ReasoningGate` into a self-owned `SplitResponse`.
+/// Used directly by streaming Responses (after the loop) and by `splitNonStreamResponse` (after
+/// replaying `emittedIds()` through the same gate).
+pub fn splitFromStreamGate(
+    allocator: std.mem.Allocator,
+    gate: *chat_mod.ReasoningGate,
+    keep_markup: bool,
+) !SplitResponse {
+    if (gate.isAtomic()) {
+        const owned_r = try gate.reasoning_buf.toOwnedSlice(allocator);
+        errdefer allocator.free(owned_r);
+        const owned_c = try gate.text_buf.toOwnedSlice(allocator);
+        const r_trim = std.mem.trim(u8, owned_r, "\n ");
+        const r_clean = if (keep_markup) r_trim else chat_mod.trimLeakedToolMarkup(r_trim);
+        const c_for_tools = if (gate.atomicClosed()) std.mem.trimStart(u8, owned_c, "\n ") else owned_c;
+        const c_vis = if (keep_markup) c_for_tools else chat_mod.trimLeakedToolMarkup(c_for_tools);
+        return .{
+            .owned_reasoning = owned_r,
+            .owned_content = owned_c,
+            .split = .{
+                .reasoning_content = if (r_clean.len > 0) r_clean else null,
+                .content = c_vis,
+            },
+            .content_for_tools = c_for_tools,
+            .final_text = owned_c,
+            .parse_content_only = true,
+            .matched_stop = gate.matched_stop,
+        };
+    }
+
+    const owned_raw = try gate.raw_buf.toOwnedSlice(allocator);
+    errdefer allocator.free(owned_raw);
+    const norm_owned = if (gate.split_thinking)
+        try chat_mod.normalizeEmbeddedThinkBlocks(allocator, owned_raw, gate.dialect)
+    else
+        null;
+    const final_text: []const u8 = norm_owned orelse owned_raw;
+    const raw_split = chat_mod.splitThinkBlockKeepingMarkup(final_text, gate.split_thinking, gate.prompt_opened_think, gate.dialect);
+    const vis_split = if (keep_markup) raw_split else chat_mod.splitThinkBlockFor(final_text, gate.split_thinking, gate.prompt_opened_think, gate.dialect);
+    return .{
+        .owned_content = owned_raw,
+        .norm_owned = norm_owned,
+        .split = vis_split,
+        .content_for_tools = raw_split.content,
+        .final_text = final_text,
+        .parse_content_only = false,
+        .matched_stop = gate.matched_stop,
+    };
+}
+
+const ContentByteSpan = struct { tok_start: usize, tok_end: usize, start: usize, end: usize };
+
+fn contentRangeFromSpans(full_content: []const u8, visible: []const u8, spans: []const ContentByteSpan) ContentTokenRange {
+    if (visible.len == 0 or spans.len == 0) return .{ .start = 0, .end = 0 };
+    const base = @intFromPtr(full_content.ptr);
+    const vptr = @intFromPtr(visible.ptr);
+    const v_start = if (vptr >= base and vptr + visible.len <= base + full_content.len)
+        vptr - base
+    else
+        std.mem.indexOf(u8, full_content, visible) orelse return .{ .start = 0, .end = 0 };
+    const v_end = v_start + visible.len;
+    var tok_start: ?usize = null;
+    var tok_end: usize = 0;
+    for (spans) |sp| {
+        if (sp.end <= v_start) continue;
+        if (sp.start >= v_end) break;
+        if (tok_start == null) tok_start = sp.tok_start;
+        tok_end = sp.tok_end;
+    }
+    const s = tok_start orelse return .{ .start = 0, .end = 0 };
+    return .{ .start = s, .end = @max(tok_end, s) };
+}
+
+/// Unified non-streaming response split shared across chat, Anthropic, and Responses.
+/// When `rp.atomic.active()`, replays `emitted_ids` through the same `ReasoningGate` used by
+/// streaming so stream/non-stream parity holds by construction.
+pub fn splitNonStreamResponse(
     allocator: std.mem.Allocator,
     lm: *LoadedModel,
     tok: *const Tokenizer,
     result_text: []const u8,
     emitted_ids: []const u32,
+    want_token_range: bool,
+    sampling: request_mod.SamplingParams,
+    constraint_payload_byte: ?usize,
     stop_sequences: []const []const u8,
     enable_thinking: bool,
-    opens_think: bool,
+    rp: ReasoningPolicy,
     keep_markup: bool,
-    atomic: chat_mod.AtomicThink,
-) AtomicSplitResult {
-    const strip_leading = tok.tok_type == .sentencepiece_bpe;
-    const ws_ctx: WsCtx = .{ .allocator = allocator, .lm = lm, .tok = tok };
-    const s = chat_mod.splitAtomicTokens(emitted_ids, atomic, enable_thinking, opens_think, tokIsWhitespace, &ws_ctx);
+) !SplitResponse {
+    if (rp.atomic.active()) {
+        var gate = chat_mod.ReasoningGate.init(.{
+            .dialect = rp.dialect,
+            .atomic = rp.atomic,
+            .enable_thinking = enable_thinking,
+            .prompt_opened_think = rp.opens_think,
+            .split_thinking = rp.split_thinking,
+            .has_tools = !keep_markup,
+            .hold_content = true,
+            .keep_reasoning_buf = true,
+            .keep_raw_buf = true,
+        });
+        defer gate.deinit(allocator);
 
-    const r_start = decodedPrefixByteLen(allocator, lm, tok, emitted_ids, s.reasoning_start, result_text.len, strip_leading);
-    const r_end = decodedPrefixByteLen(allocator, lm, tok, emitted_ids, s.reasoning_end, result_text.len, strip_leading);
-    const c_start = decodedPrefixByteLen(allocator, lm, tok, emitted_ids, s.content_start, result_text.len, strip_leading);
-    const c_end = decodedPrefixByteLen(allocator, lm, tok, emitted_ids, s.content_end, result_text.len, strip_leading);
+        var carry: Utf8Carry = .{};
+        var tok_raw: std.ArrayList(u8) = .empty;
+        defer tok_raw.deinit(allocator);
+        var spans: std.ArrayList(ContentByteSpan) = .empty;
+        defer spans.deinit(allocator);
+        var pending_tok_start: ?usize = null;
 
-    const reasoning_raw = if (r_end > r_start) result_text[r_start..r_end] else "";
-    var content_raw: []const u8 = if (c_end > c_start) result_text[c_start..c_end] else "";
-    var final_text = result_text[0..c_end];
-    var matched_stop: ?[]const u8 = null;
-
-    if (stop_sequences.len > 0 and content_raw.len > 0) {
-        if (stops_mod.stopSequenceCut(content_raw, content_raw.len, stop_sequences)) |cut| {
-            content_raw = content_raw[0..cut.index];
-            final_text = result_text[0 .. c_start + cut.index];
-            matched_stop = cut.matched;
+        for (emitted_ids, 0..) |tid, i| {
+            const dec = try carry.decodeAppend(allocator, lm, tok, tid, gate.dropsCarryBefore(tid), &tok_raw);
+            if (dec.text.len == 0) {
+                gate.noteCarryToken();
+                continue;
+            }
+            const before_len = gate.text_buf.items.len;
+            const had_hold = gate.lead_ws_buf.items.len > 0 or gate.holdingStop();
+            _ = try gate.step(allocator, tid, dec.text, stop_sequences, carry.len);
+            if (want_token_range) {
+                if (!had_hold and (gate.lead_ws_buf.items.len > 0 or gate.holdingStop())) pending_tok_start = i;
+                if (gate.atomicInThink()) pending_tok_start = null;
+                if (gate.text_buf.items.len > before_len) {
+                    const s = pending_tok_start orelse i;
+                    pending_tok_start = if (gate.holdingStop()) i else null;
+                    try spans.append(allocator, .{ .tok_start = s, .tok_end = i + 1, .start = before_len, .end = gate.text_buf.items.len });
+                }
+            }
+            if (gate.stopped) break;
         }
+        if (!gate.stopped and gate.holdingStop()) {
+            const before_len = gate.text_buf.items.len;
+            const tail = try gate.takeHeldStopInto(allocator, &tok_raw);
+            _ = try gate.step(allocator, null, tail, stop_sequences, 0);
+            if (want_token_range and gate.text_buf.items.len > before_len and emitted_ids.len > 0) {
+                try spans.append(allocator, .{ .tok_start = pending_tok_start orelse (emitted_ids.len - 1), .tok_end = emitted_ids.len, .start = before_len, .end = gate.text_buf.items.len });
+            }
+        }
+        const before_fin = gate.text_buf.items.len;
+        _ = try gate.finish(allocator);
+        if (want_token_range and gate.text_buf.items.len > before_fin) {
+            try spans.append(allocator, .{ .tok_start = pending_tok_start orelse 0, .tok_end = emitted_ids.len, .start = before_fin, .end = gate.text_buf.items.len });
+        }
+
+        var out = try splitFromStreamGate(allocator, &gate, keep_markup);
+        if (want_token_range) {
+            out.content_token_range = contentRangeFromSpans(out.owned_content.?, out.split.content, spans.items);
+        }
+        return out;
     }
 
-    const r_trimmed = std.mem.trim(u8, reasoning_raw, "\n ");
-    const r_clean = if (keep_markup) r_trimmed else chat_mod.trimLeakedToolMarkup(r_trimmed);
-    const c_for_tools = if (s.closed) std.mem.trimStart(u8, content_raw, "\n ") else content_raw;
-    const c_vis = if (keep_markup) c_for_tools else chat_mod.trimLeakedToolMarkup(c_for_tools);
-
+    const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
+    var final_text: []const u8 = result_text;
+    var matched_stop: ?[]const u8 = null;
+    if (stops_mod.answerStopCut(result_text, result_text.len, stop_sequences, rp.opens_think and !constrained_proto, rp.split_thinking, rp.dialect)) |cut| {
+        final_text = result_text[0..cut.index];
+        matched_stop = cut.matched;
+    }
+    var norm_owned: ?[]u8 = null;
+    errdefer if (norm_owned) |n| allocator.free(n);
+    if (!constrained_proto and rp.split_thinking) {
+        norm_owned = try chat_mod.normalizeEmbeddedThinkBlocks(allocator, final_text, rp.dialect);
+        if (norm_owned) |n| final_text = n;
+    }
+    var routed: ?rp_mod.Delivery = null;
+    errdefer if (routed) |*d| d.deinit(allocator);
+    const vis_split = try splitConstrainedResponse(allocator, &routed, sampling, final_text, constraint_payload_byte, keep_markup, rp.opens_think, rp.split_thinking, rp.dialect);
+    const raw_split = if (routed != null or keep_markup)
+        vis_split
+    else
+        chat_mod.splitThinkBlockKeepingMarkup(final_text, rp.split_thinking, rp.opens_think, rp.dialect);
     return .{
-        .split = .{
-            .reasoning_content = if (r_clean.len > 0) r_clean else null,
-            .content = c_vis,
-        },
-        .content_for_tools = c_for_tools,
+        .norm_owned = norm_owned,
+        .routed = routed,
+        .split = vis_split,
+        .content_for_tools = raw_split.content,
         .final_text = final_text,
+        .parse_content_only = false,
         .matched_stop = matched_stop,
     };
 }
@@ -1075,7 +1227,7 @@ test "an absent reasoning budget arms an unreachable bound, a set one keeps its 
     try std.testing.expectEqual(@as(u32, 2048), thinkBoundBudget(2048));
 }
 
-test "resolveAtomicThink and splitAtomicResponse: atomic boundaries, stops, doubled/mid closers, and loop trim" {
+test "resolveAtomicThink and splitNonStreamResponse: atomic boundaries, stops, doubled/mid closers, logprob range, and loop trim" {
     const a = std.testing.allocator;
     var tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
     defer tok.deinit();
@@ -1140,7 +1292,6 @@ test "resolveAtomicThink and splitAtomicResponse: atomic boundaries, stops, doub
     try std.testing.expect(rp.opens_think);
     try std.testing.expectEqual(@as(?u32, OPENER), rp.atomic.opener);
     try std.testing.expectEqual(@as(?u32, CLOSER), rp.atomic.closer);
-    const at = rp.atomic;
     // Foreign dialect declines atomic bare_think routing.
     try std.testing.expect(!resolveAtomicThink(a, &lm, &tok, &.{OPENER}, .gemma, false).active());
     // Ctrl prompt resolves turn_end alongside opener/closer.
@@ -1153,15 +1304,20 @@ test "resolveAtomicThink and splitAtomicResponse: atomic boundaries, stops, doub
     const text = try tok.decode(a, &ids, false);
     defer a.free(text);
     const stops = [_][]const u8{"ST"};
-    const res = splitAtomicResponse(a, &lm, &tok, text, &ids, &stops, true, true, true, at);
+    var res = try splitNonStreamResponse(a, &lm, &tok, text, &ids, true, .{}, null, &stops, true, rp, true);
+    defer res.deinit(a);
     try std.testing.expectEqualStrings("r</think>ST", res.split.reasoning_content.?);
     try std.testing.expectEqualStrings("hi</think>!", res.split.content);
     try std.testing.expectEqualStrings("ST", res.matched_stop.?);
+    // Token range covers `h`..`!` (indices 5..9), never tokens inside reasoning or past stop.
+    try std.testing.expectEqual(@as(usize, 5), res.content_token_range.?.start);
+    try std.testing.expectEqual(@as(usize, 9), res.content_token_range.?.end);
 
     // Loop-trimmed prefix (`emittedIds()`) splits directly without decoding search.
     const trimmed_text = try tok.decode(a, ids[0..3], false);
     defer a.free(trimmed_text);
-    const res2 = splitAtomicResponse(a, &lm, &tok, trimmed_text, ids[0..3], &.{}, true, true, true, at);
+    var res2 = try splitNonStreamResponse(a, &lm, &tok, trimmed_text, ids[0..3], false, .{}, null, &.{}, true, rp, true);
+    defer res2.deinit(a);
     try std.testing.expectEqualStrings("r</think>S", res2.split.reasoning_content.?);
     try std.testing.expectEqualStrings("", res2.split.content);
 
@@ -1183,32 +1339,44 @@ test "resolveAtomicThink and splitAtomicResponse: atomic boundaries, stops, doub
 
         const full = try tok.decode(a, seq.items, false);
         defer a.free(full);
-        const ns = splitAtomicResponse(a, &lm, &tok, full, seq.items, &.{}, true, true, false, at);
+        var ns = try splitNonStreamResponse(a, &lm, &tok, full, seq.items, false, .{}, null, &.{}, true, rp, false);
+        defer ns.deinit(a);
         try std.testing.expectEqualStrings("plan", ns.split.reasoning_content.?);
 
-        var st = chat_mod.AtomicStream.init(at, true, true, true, -1, true);
-        defer st.deinit(a);
+        var g = chat_mod.ReasoningGate.init(.{
+            .dialect = rp.dialect,
+            .atomic = rp.atomic,
+            .enable_thinking = true,
+            .prompt_opened_think = true,
+            .split_thinking = true,
+            .gated = true,
+            .has_tools = true,
+            .keep_reasoning_buf = true,
+        });
+        defer g.deinit(a);
         var st_r: std.ArrayList(u8) = .empty;
         defer st_r.deinit(a);
-        var st_c: std.ArrayList(u8) = .empty;
-        defer st_c.deinit(a);
         for (seq.items) |tid| {
             const piece = try tok.decode(a, &.{tid}, false);
             defer a.free(piece);
-            const em = try st.step(a, tid, piece);
-            try st_r.appendSlice(a, em.reasoning);
-            try st_c.appendSlice(a, em.content);
+            for (try g.step(a, tid, piece, &.{}, 0)) |ev| switch (ev) {
+                .reasoning, .reasoning_bulk => |s| try st_r.appendSlice(a, s),
+                else => {},
+            };
         }
-        const tail_em = st.finish();
-        try st_r.appendSlice(a, tail_em.reasoning);
-        try st_c.appendSlice(a, tail_em.content);
+        for (try g.finish(a)) |ev| switch (ev) {
+            .reasoning, .reasoning_bulk => |s| try st_r.appendSlice(a, s),
+            else => {},
+        };
 
         // Deltas match both trimmed Responses summary and non-streaming reasoning.
         try std.testing.expectEqualStrings("plan", st_r.items);
-        try std.testing.expectEqualStrings(st_r.items, std.mem.trim(u8, st.reasoning_buf.items, "\n "));
-        try std.testing.expectEqualStrings(ns.content_for_tools, st_c.items);
+        try std.testing.expectEqualStrings(st_r.items, std.mem.trim(u8, g.reasoning_buf.items, "\n "));
+        const plan = try g.toolParsePlan(a);
+        defer plan.deinit(a);
+        try std.testing.expectEqualStrings(ns.content_for_tools, plan.text);
 
-        for ([_][]const u8{ ns.content_for_tools, st_c.items }) |c_in| {
+        for ([_][]const u8{ ns.content_for_tools, plan.text }) |c_in| {
             const calls = (try pipeline.parseToolCallsForRequestContent(a, c_in, write_tools, true)) orelse
                 return error.TestExpectedEqual;
             defer {
@@ -1240,21 +1408,30 @@ test "resolveAtomicThink and splitAtomicResponse: atomic boundaries, stops, doub
 
         const full = try tok.decode(a, seq.items, false);
         defer a.free(full);
-        const ns = splitAtomicResponse(a, &lm, &tok, full, seq.items, &.{}, true, true, false, at);
-        var st = chat_mod.AtomicStream.init(at, true, true, true, -1, false);
-        defer st.deinit(a);
-        var st_c: std.ArrayList(u8) = .empty;
-        defer st_c.deinit(a);
+        var ns = try splitNonStreamResponse(a, &lm, &tok, full, seq.items, false, .{}, null, &.{}, true, rp, false);
+        defer ns.deinit(a);
+        var g = chat_mod.ReasoningGate.init(.{
+            .dialect = rp.dialect,
+            .atomic = rp.atomic,
+            .enable_thinking = true,
+            .prompt_opened_think = true,
+            .split_thinking = true,
+            .gated = true,
+            .has_tools = true,
+        });
+        defer g.deinit(a);
         for (seq.items) |tid| {
             const piece = try tok.decode(a, &.{tid}, false);
             defer a.free(piece);
-            const em = try st.step(a, tid, piece);
-            try st_c.appendSlice(a, em.content);
+            _ = try g.step(a, tid, piece, &.{}, 0);
         }
+        _ = try g.finish(a);
+        const plan = try g.toolParsePlan(a);
+        defer plan.deinit(a);
         try std.testing.expectEqualStrings("Example after </think> {\"path\":\"demo\"}", ns.content_for_tools);
-        try std.testing.expectEqualStrings(ns.content_for_tools, st_c.items);
-        try std.testing.expect(try pipeline.parseToolCallsForRequestContent(a, ns.content_for_tools, read_tools, true) == null);
-        try std.testing.expect(try pipeline.parseToolCallsForRequestContent(a, st_c.items, read_tools, true) == null);
+        try std.testing.expectEqualStrings(ns.content_for_tools, plan.text);
+        try std.testing.expect(try pipeline.parseToolCallsFromSplit(a, ns, rp.dialect, rp.opens_think, read_tools, true) == null);
+        try std.testing.expect(try pipeline.parseToolCallsFromPlan(a, plan, rp.dialect, rp.opens_think, read_tools, true) == null);
     }
 }
 

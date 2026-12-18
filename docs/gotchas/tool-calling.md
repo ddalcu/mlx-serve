@@ -418,8 +418,8 @@ discarded `token_id` before scanning UTF-8 for `</think>` and re-ran `normalizeE
 over post-split buffers, while `splitThinkBlockKeepingMarkup` ran every family's splitter unconditionally with
 `thinking=true`. Fix: scope splitters, normalizers, stop streams, and stream gates by `?protocol.Kind`
 (`dialectForTemplate` / `modelSplitDialect`), require a pos-0 opener for `.bare_think` when `thinking=false` and the
-prompt did not open a block, route atomic `.bare_think` models by `opener`/`closer` token ID in one pass
-(`AtomicThinkRouter` / `splitAtomicTokens` / `splitAtomicResponse`), and parse post-think tool calls through
-`parseToolCallsFromContent`. Guard: `AtomicThinkRouter`/`splitAtomicTokens`, `splitThinkBlockFor`,
-`resolveAtomicThink and splitAtomicResponse`, `parseToolCallsFromContent`, and the corpus `bare_think thinking=false
+prompt did not open a block, route atomic `.bare_think` models by `opener`/`closer` token ID through the unified
+`ReasoningGate` (used by all three streaming handlers and replayed over `emittedIds()` in `splitNonStreamResponse`),
+and parse post-think tool calls through `parseToolCallsFromContent`. Guard: `ReasoningGate`, `splitThinkBlockFor`,
+`resolveAtomicThink and splitNonStreamResponse`, `parseToolCallsFromContent`, and the corpus `bare_think thinking=false
 and atomic routing` tests.
