@@ -62,7 +62,9 @@ if [ "$OS" = Windows ]; then
   tar -xzf "$TMP/src.tgz" -C "$TMP/src" --strip-components=1 --wildcards '*/include/*.h'
   rm -rf "$DEST"
   mkdir -p "$DEST/bin" "$DEST_LIB" "$DEST_INC"
-  for f in "$TMP"/*.zip; do unzip -q -o "$f" -d "$DEST/bin"; done
+  # GitHub's Windows runners ship no unzip; Windows' own tar.exe (bsdtar) reads zip.
+  unz() { if command -v unzip >/dev/null; then unzip -q -o "$1" -d "$2"; else "$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$1" -C "$2"; fi; }
+  for f in "$TMP"/*.zip; do unz "$f" "$DEST/bin"; done
   cp "$TMP/src/include/"*.h "$TMP/src/ggml/include/"*.h "$DEST_INC/"
   exports() { # the names a DLL exports, one per line
     if command -v llvm-readobj >/dev/null; then llvm-readobj --coff-exports "$1" | sed -n 's/^  Name: //p'
