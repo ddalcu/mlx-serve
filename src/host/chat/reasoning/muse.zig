@@ -24,6 +24,27 @@ pub const MUSE_EOM_TAG = "<|eom|>";
 pub const MUSE_EOT_TAG = "<|eot|>";
 
 pub const BARE_THINK_OPENER = "<think>";
+
+/// A Muse-Glimmer chat template, 1.0 or 1.5. 1.0 reads `reasoning_strength` (low|medium|high); 1.5 renamed it to
+/// `reasoning_effort` (low|medium|high|xhigh), so the sniff keys on the reasoning segment the template writes for both.
+pub fn isMuseTemplate(tpl: []const u8) bool {
+    return std.mem.indexOf(u8, tpl, "reasoning_strength") != null or
+        std.mem.indexOf(u8, tpl, "<|start|>assistant to=self<|message|>") != null;
+}
+
+/// Muse-Glimmer 1.5's effort vocabulary: `reasoning_effort` in low|medium|high|xhigh, rendered as a numeric
+/// "Reasoning strength" line. The template raises on any other word and has no thinking-off arm.
+pub fn isMuseEffortTemplate(tpl: []const u8) bool {
+    return isMuseTemplate(tpl) and std.mem.indexOf(u8, tpl, "reasoning_effort_map") != null;
+}
+
+test "isMuseTemplate: 1.0 by reasoning_strength, 1.5 by its to=self segment; only 1.5 has the effort map" {
+    const v10 = "{%- set rs = reasoning_strength if reasoning_strength is defined else 'high' -%}";
+    const v15 = "{%- set reasoning_effort_map = {'low': 8} -%}{{- '<|start|>assistant to=self<|message|>' -}}";
+    try testing.expect(isMuseTemplate(v10) and !isMuseEffortTemplate(v10));
+    try testing.expect(isMuseTemplate(v15) and isMuseEffortTemplate(v15));
+    try testing.expect(!isMuseTemplate("{{ reasoning_effort | default('xhigh') }}<|channel|>analysis<|message|>"));
+}
 pub const BARE_THINK_CLOSER = "</think>";
 
 pub fn museIsRecipientChar(c: u8) bool {
