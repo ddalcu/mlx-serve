@@ -9,6 +9,7 @@ const logprob = @import("../../sdk/request/logprob.zig");
 const ConstraintSpan = @import("../../sdk/grammar/protocol.zig").ConstraintSpan;
 const Counter = @import("../metrics/metrics.zig").Counter;
 const crt = @import("../../sdk/util/crt.zig");
+const params_mod = @import("../gpu_thread/params.zig");
 
 pub const LogprobResult = logprob.LogprobResult;
 pub const TokenLogprob = logprob.TokenLogprob;
@@ -58,6 +59,9 @@ pub const Stream = struct {
     completion_tokens: u32 = 0,
     decoded_counter: ?*Counter = null,
     cached_tokens: u32 = 0,
+    /// This request's prefill-progress cell (inert unless `return_progress`).
+    /// Embedded so the cell cannot outlive the stream it belongs to.
+    prefill_cell: params_mod.PrefillProgress = .{},
     /// Monotonic arrival time: anchors the time to first token.
     request_start_ts: std.Io.Timestamp,
     /// Arrival to the end of prefill (queue wait included).

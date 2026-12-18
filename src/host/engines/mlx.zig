@@ -378,6 +378,11 @@ pub const Running = struct {
         errdefer stream.release();
         var q = p;
         q.sink = stream.sink(if (sch.metrics) |m| &m.generation_tokens_decoded_total else null);
+        if (q.return_progress) {
+            // Wire the request's flag to its embedded cell; the engine publishes
+            // through the slot's pointer copy.
+            q.progress = &stream.prefill_cell;
+        }
         stream.prompt_len = (p.full_prompt orelse p.prompt_ids).len;
         stream.engineHolds();
         var out: ?*Slot = null;

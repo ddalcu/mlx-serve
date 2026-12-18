@@ -71,6 +71,22 @@ tokens): the long prompt keeps at least half its speed, and a shorter one never 
 meanwhile waits for it, up to about eight chunks. `--prefill-decode-share 0` turns it off with the rest of the
 chunk-boundary admission; any other value of the header is a normal request.
 
+### Prefill progress (`return_progress`)
+
+A streaming `/v1/chat/completions` request may set `"return_progress": true`. While the prompt forwards, the response interleaves `prompt_progress` frames — `chat.completion.chunk` objects with an EMPTY `choices` array and a top-level `prompt_progress` object, the shape llama.cpp and vLLM report and pi-prefill renders a bar from:
+
+```json
+{"id":"chatcmpl-…","object":"chat.completion.chunk","created":…,"model":"…","system_fingerprint":"mlx-serve","choices":[],"prompt_progress":{"total":27300,"cache":11715,"processed":17859,"time_ms":3400}}
+```
+
+- `total` / `cache` / `processed` are ABSOLUTE: `processed` counts the restored prefix plus everything forwarded, so `processed - cache` is the work done.
+- `time_ms` is prompt-PROCESSING time, stamped when this request's prefill starts — queue wait and tokenization are excluded, llama.cpp-style.
+- Cadence: the engine publishes once per prefill chunk (a batched multi-slot prefill moves a whole slot's row at once); the connection thread renders at most one frame a second. A mostly-cached prompt forwards little and its frames are brief.
+- Opt-in and streaming-only: without the flag the prefill path executes no extra instruction and no frame ever appears. Non-streaming requests, `/v1/completions`, `/v1/messages` and `/v1/responses` ignore the field.
+- Reporting engines: frames come from the MLX engine's prefill loop. Models served through the ds4 or llama.cpp GGUF engines, and proxied providers, ignore `return_progress` — no frames arrive; treat that silence as "not reported", not "stuck".
+
+Guard: `tests/test_return_progress.sh`.
+
 ## POST /v1/messages (Anthropic)
 
 ```bash

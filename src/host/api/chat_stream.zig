@@ -49,6 +49,7 @@ const pickStreamMode = @import("request_options.zig").pickStreamMode;
 const StreamLogprobs = @import("logprobs.zig").StreamLogprobs;
 const sendSSEChunk = @import("../http/sse.zig").sendSSEChunk;
 const sendSSEUsageChunk = @import("../http/sse.zig").sendSSEUsageChunk;
+const sendSSEPrefillProgressChunk = @import("../http/sse.zig").sendSSEPrefillProgressChunk;
 const SSE_ALLOW_HEADERS_DEFAULT = @import("../http/respond.zig").SSE_ALLOW_HEADERS_DEFAULT;
 const sendSseHeaders = @import("../http/respond.zig").sendSseHeaders;
 const logHttpSseData = @import("../http/respond.zig").logHttpSseData;
@@ -158,6 +159,44 @@ pub const StreamingTokenStream = struct {
     }
 };
 
+/// Cadence of `return_progress` frames: the idle wake and the emit throttle
+/// share it, so a frame lands about once a second through a long prefill.
+const PROGRESS_POLL_MS: i64 = 1000;
+
+/// Emit one `prompt_progress` frame from the request's progress cell, at most
+/// once per PROGRESS_POLL_MS. Silent until the engine seeds the cell, so a
+/// refused or failed prefill draws nothing.
+fn emitPrefillProgress(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    running: mlx_engine.Running,
+    chat_id: i64,
+    model_name: []const u8,
+    last_emit_ms: *i64,
+) !void {
+    const now = nowMs(stream.io);
+    if (last_emit_ms.* != 0 and now - last_emit_ms.* < PROGRESS_POLL_MS) return;
+    const cell = &running.stream.prefill_cell;
+    const start_ns = cell.start_ns.load(.acquire);
+    if (start_ns == 0) return;
+    const total = cell.total.load(.monotonic);
+    const cached = cell.cached.load(.monotonic);
+    const processed = cell.processed.load(.monotonic);
+    const elapsed_ns = @as(i64, @intCast(std.Io.Timestamp.now(stream.io, .boot).nanoseconds)) -
+        @as(i64, @intCast(start_ns));
+    last_emit_ms.* = now;
+    try sendSSEPrefillProgressChunk(
+        allocator,
+        stream,
+        chat_id,
+        model_name,
+        total,
+        cached,
+        processed,
+        @divTrunc(@max(elapsed_ns, 0), std.time.ns_per_ms),
+    );
+}
+
 pub fn handleStreamingGeneration(
     allocator: std.mem.Allocator,
     stream: *Conn,
@@ -196,6 +235,9 @@ pub fn handleStreamingGeneration(
     /// usage SSE chunk so streaming clients see the same metric as
     /// non-streaming.
     tokenize_ns: u64,
+    /// Render `prompt_progress` frames from the request's cell while prefilling;
+    /// false disables the whole path.
+    return_progress: bool,
 ) !void {
     // Vision array ownership: held by this handler on entry, transfers to
     // the slot on submit (slot.deinit frees). Nulled before transfer so
@@ -273,6 +315,7 @@ pub fn handleStreamingGeneration(
         .session = if (@import("../http/auth.zig").sessionTagAllowed(stream)) stream.session_key else 0,
         .client = stream.client,
         .priority = stream.priority,
+        .return_progress = return_progress,
         .ablation = stream.ablation,
         .adapter_id = stream.adapter_id,
         .glp = stream.glp,
@@ -324,6 +367,9 @@ pub fn handleStreamingGeneration(
     defer token_lens.deinit(allocator);
     var stopped = false;
     var client_gone = false;
+    // Progress-frame state: throttle spacing; rendering ends at the first token.
+    var gen_started = false;
+    var last_prog_ms: i64 = 0;
 
     // Buffer for incomplete UTF-8 sequences split across BPE tokens
     var utf8_carry: [3]u8 = undefined;
@@ -387,8 +433,12 @@ pub fn handleStreamingGeneration(
     while (true) {
         // A stop cut resolved on the previous token ends the turn here.
         if (stopped or stop_stream.flushed) break;
-        const next_id: ?u32 = switch (try ts.nextOrIdle(allocator, Conn.STREAM_KEEPALIVE_MS)) {
-            .token => |t| t,
+        const wait_ms: i64 = if (return_progress and !gen_started) PROGRESS_POLL_MS else Conn.STREAM_KEEPALIVE_MS;
+        const next_id: ?u32 = switch (try ts.nextOrIdle(allocator, wait_ms)) {
+            .token => |t| blk: {
+                gen_started = true;
+                break :blk t;
+            },
             .done => if (stop_stream.holding()) null else break,
             .idle => {
                 // No tokens yet (long prefill). Probe the peer: an abandoned
@@ -401,6 +451,7 @@ pub fn handleStreamingGeneration(
                     client_gone = true;
                     break;
                 }
+                if (return_progress) try emitPrefillProgress(allocator, stream, running.?, chat_id, model_name, &last_prog_ms);
                 sendStreamKeepalive(stream) catch {
                     log.info("  [cancel] keepalive write failed (client disconnected) — cancelling slot\n", .{});
                     running.?.stream.cancel();
