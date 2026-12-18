@@ -65,7 +65,7 @@ fn compileKernel(
     return compileKernelEx(name, input_names, output_names, source, "", true);
 }
 
-const MMA_HEADER: [:0]const u8 =
+pub const MMA_HEADER: [:0]const u8 =
     \\#include <metal_simdgroup_matrix>
     \\inline short2 nc_coord(ushort lane) {
     \\  const short qid = lane / 4;
@@ -102,7 +102,7 @@ const MMA_HEADER: [:0]const u8 =
 
 // ── 1. Fused GDP Householder Recurrence ──
 
-fn gdpHouseholderSource(comptime capture_seq: bool) [:0]const u8 {
+pub fn gdpHouseholderSource(comptime capture_seq: bool) [:0]const u8 {
     const seq_write = if (capture_seq)
         \\  const size_t seq_off = size_t(t) * size_t(seq_stride) + st_off;
         \\  for (int i = 0; i < N; ++i) {
@@ -346,7 +346,7 @@ pub fn gdpHouseholder(
 
 // ── 1b. Fused Strided GDP Conv1d + SiLU + L2-Norm & Fast Prefill/Decode Householder ──
 
-const GDP_CONV_SILU_L2_SOURCE: [:0]const u8 =
+pub const GDP_CONV_SILU_L2_SOURCE: [:0]const u8 =
     \\const uint lane = thread_position_in_threadgroup.x;
     \\const int t_tile = int(threadgroup_position_in_grid.y);
     \\const int slice_id = int(thread_position_in_grid.z);
@@ -562,7 +562,7 @@ pub fn gdpConvSiluL2(
     return .{ .q_hat = q_hat, .k_hat = k_hat, .v_act = v_act, .new_conv = new_conv };
 }
 
-const GDP_HH_PRENORM_DECODE_SOURCE: [:0]const u8 =
+pub const GDP_HH_PRENORM_DECODE_SOURCE: [:0]const u8 =
     \\const uint dk_idx = thread_position_in_threadgroup.x;
     \\const uint dv_idx = thread_position_in_grid.y;
     \\const uint h_idx  = thread_position_in_grid.z;
@@ -609,7 +609,7 @@ const GDP_HH_PRENORM_DECODE_SOURCE: [:0]const u8 =
     \\}
 ;
 
-const GDP_HH_PREFILL_BLOCKED_SOURCE: [:0]const u8 =
+pub const GDP_HH_PREFILL_BLOCKED_SOURCE: [:0]const u8 =
     \\const int tid = int(thread_position_in_threadgroup.x);
     \\const int blk = int(threadgroup_position_in_grid.y);
     \\const int hv  = int(threadgroup_position_in_grid.z);
@@ -887,7 +887,7 @@ pub fn gdpHouseholderPrefill(
 
 // ── 1c. Fused MMA DSA Lightning Indexer & Zero-Materialization Sparse MQA Prefill ──
 
-const DSA_INDEXER_SCORES_SOURCE: [:0]const u8 =
+pub const DSA_INDEXER_SCORES_SOURCE: [:0]const u8 =
     \\constexpr int BT = 16;
     \\constexpr int BS = 32;
     \\constexpr int LDS = BS + 8;
@@ -1094,7 +1094,7 @@ pub fn dsaIndexerScores(
     return sc.res(mlx.mlx_where(&masked_raw, causal_ok, scores, neg_inf, sc.s), &masked_raw);
 }
 
-const DSA_SPARSE_MQA_PREFILL_SOURCE: [:0]const u8 =
+pub const DSA_SPARSE_MQA_PREFILL_SOURCE: [:0]const u8 =
     \\constexpr int BH = NSG * 8;
     \\constexpr int NT = NSG * 32;
     \\constexpr int LDK = BK + 2;
@@ -1394,7 +1394,7 @@ pub fn dsaSparseMqaPrefill(
 
 // ── 2. Fused Wide Residual Readout+RMSNorm and Write ──
 
-const WIDE_READ_RMS_SOURCE: [:0]const u8 =
+pub const WIDE_READ_RMS_SOURCE: [:0]const u8 =
     \\const uint lid = thread_position_in_threadgroup.x;
     \\const uint row = thread_position_in_grid.y;
     \\const uint sg = simdgroup_index_in_threadgroup;
@@ -1493,7 +1493,7 @@ pub fn wideReadRms(sc: *Scope, r_streams: Array, w_r: Array, norm_w: Array, eps:
     return sc.rms(cast, norm_w, eps);
 }
 
-const WIDE_WRITE_SOURCE: [:0]const u8 =
+pub const WIDE_WRITE_SOURCE: [:0]const u8 =
     \\const uint d = thread_position_in_grid.x;
     \\const uint row = thread_position_in_grid.y;
     \\if (d >= uint(H)) return;
@@ -1562,7 +1562,7 @@ pub fn wideWrite(sc: *Scope, r_streams: Array, u: Array, ret: Array, w_w: Array)
 
 // ── 3. Fused Clamped-ReLU² and Gate-First RMSNormGated ──
 
-const CLAMPED_RELU2_SOURCE: [:0]const u8 =
+pub const CLAMPED_RELU2_SOURCE: [:0]const u8 =
     \\const uint base = thread_position_in_grid.x * 4;
     \\const uint N = uint(N_elem);
     \\if (base >= N) return;
@@ -1635,7 +1635,7 @@ pub fn clampedRelu2(sc: *Scope, z: Array, clamp_scale: f32, out_dt: mlx.mlx_dtyp
     return if (out_dt == .float32) sq else sc.astype(sq, out_dt);
 }
 
-const RMS_NORM_GATED_POST_SOURCE: [:0]const u8 =
+pub const RMS_NORM_GATED_POST_SOURCE: [:0]const u8 =
     \\const uint lane = thread_position_in_threadgroup.x;
     \\const int t = int(thread_position_in_grid.y);
     \\const int h = int(thread_position_in_grid.z);
@@ -1767,7 +1767,7 @@ pub fn rmsNormGatedPost(sc: *Scope, o_f32: Array, gate: Array, weight: Array, ep
 
 // ── 4. Fused BF16-Weight -> FP32-Logits LM Head ──
 
-const LM_HEAD_BF16_F32_SOURCE: [:0]const u8 =
+pub const LM_HEAD_BF16_F32_SOURCE: [:0]const u8 =
     \\const uint sg = simdgroup_index_in_threadgroup;
     \\const uint lane = thread_index_in_simdgroup;
     \\const uint tg_y = threadgroup_position_in_grid.y;
@@ -1857,7 +1857,8 @@ pub fn lmHeadBf16F32(sc: *Scope, x: Array, w: Array) !Array {
     const k = xsh[1];
     const v = wsh[0];
 
-    if (useMetal(sc.s) and mlx.mlx_array_dtype(w) == .bfloat16 and k >= 4 and @rem(k, 4) == 0 and m > 0 and v > 0) {
+    // k >= 8: MLX binds an input under 8 elements as `constant`, which the kernel's `device` pointers cannot take.
+    if (useMetal(sc.s) and mlx.mlx_array_dtype(w) == .bfloat16 and k >= 8 and @rem(k, 4) == 0 and m > 0 and v > 0) {
         if (m <= 8) return lmHeadSmallMetal(sc, x, w, m, v, k);
         if (m <= 64) {
             const n_chunks: usize = @intCast(@divTrunc(m + 7, 8));
