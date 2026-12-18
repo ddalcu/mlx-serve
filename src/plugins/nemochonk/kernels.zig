@@ -10,6 +10,7 @@
 //! falls back to exact MLX ops on non-Metal / CPU streams or unaligned shapes.
 
 const std = @import("std");
+const device = @import("../../mlx/device.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const Scope = @import("../../mlx/scope.zig").Scope;
 
@@ -794,9 +795,15 @@ fn gdpHouseholderPrenormOps(
     return .{ .y = y_all, .state = state };
 }
 
+pub fn gdpBlockRows(t_len: c_int, h: c_int, dv: c_int, dev: device.Device) c_int {
+    // Double the independent value blocks for Nano’s interleaved prefill chunk.
+    if (t_len == 2048 and h == 24 and dv == 64 and dev.gen == 17 and dev.dies == 2) return 16;
+    return if (t_len >= 1024 and @rem(dv, 32) == 0) 32 else if (@rem(dv, 16) == 0) 16 else if (@rem(dv, 8) == 0) 8 else 4;
+}
+
 /// Fast GDP Householder recurrence on pre-normalized contiguous inputs from `gdpConvSiluL2` (`!capture_verify`).
 /// Dispatches a low-latency pre-normalized kernel for `T < 16` and a blocked-SRAM cooperative kernel
-/// (sharing `k_hat`/`q_hat` across `DB=16` dv-rows per threadgroup) for `T >= 16`.
+/// (sharing `k_hat`/`q_hat` across `DB` dv-rows per threadgroup) for `T >= 16`.
 pub fn gdpHouseholderPrefill(
     sc: *Scope,
     q_hat: Array,
@@ -825,7 +832,7 @@ pub fn gdpHouseholderPrefill(
         const ins = [_]Array{ q_hat, k_hat, v_act, g_decay, beta, state_in };
 
         if (t_len >= 16 and (@rem(dv, 32) == 0 or @rem(dv, 16) == 0 or @rem(dv, 8) == 0 or @rem(dv, 4) == 0)) {
-            const db: c_int = if (t_len >= 1024 and @rem(dv, 32) == 0) 32 else if (@rem(dv, 16) == 0) 16 else if (@rem(dv, 8) == 0) 8 else 4;
+            const db = gdpBlockRows(t_len, h, dv, device.device());
             const tb: c_int = 8;
             const nt: c_int = db * 8;
             const n_blk: c_int = @divExact(dv, db);
@@ -1900,6 +1907,66 @@ pub fn lmHeadBf16F32(sc: *Scope, x: Array, w: Array) !Array {
     return sc.concat(parts, 1);
 }
 
+/// Three full 256-column stripes. Preserve MLX's two four-term dots per lane and its SIMD reduction.
+pub const MX_UP_SOURCE: [:0]const u8 =
+    \\const uint slot = threadgroup_position_in_grid.z, lane = thread_index_in_simdgroup;
+    \\const uint row = threadgroup_position_in_grid.y * 8 + simdgroup_index_in_threadgroup * 4;
+    \\const uint base = ids[slot] * N + row;
+    \\float sums[4] = {};
+    \\#pragma unroll
+    \\for (uint k = 0; k < 3; ++k) {
+    \\    uint t = k * 32 + lane;
+    \\    float v[8];
+    \\    for (uint j = 0; j < 8; ++j) v[j] = float(x[slot / 10 * 768 + t * 8 + j]);
+    \\    for (uint r = 0; r < 4; ++r) {
+    \\        uint z = w[(base+r)*96 + t], e = s[(base+r)*24 + t/4];
+    \\        float scale = as_type<float>(e == 0 ? 0x400000u : e == 255 ? 0x7fc00000u : e << 23);
+    \\        float d[8];
+    \\        for (uint j = 0; j < 8; ++j) {
+    \\            uint a = z >> (j*4);
+    \\            d[j] = float(as_type<half>(ushort(((a & 7) << 9) | ((a & 8) << 12))) * 16384.0h);
+    \\        }
+    \\        sums[r] += scale * ((v[0]*d[0] + v[1]*d[1] + v[2]*d[2] + v[3]*d[3]) +
+    \\                            (v[4]*d[4] + v[5]*d[5] + v[6]*d[6] + v[7]*d[7]));
+    \\    }
+    \\}
+    \\for (uint r = 0; r < 4; ++r) {
+    \\    float u = simd_sum(sums[r]);
+    \\    if (lane == 0) out[slot*N + row+r] = bfloat(u);
+    \\}
+;
+
+pub fn mxUp(sc: *Scope, x: Array, w: Array, scales: Array, ids: Array) !?Array {
+    const a = mlx.getShape(x);
+    const b = mlx.getShape(w);
+    if (a.len != 4 or a[0] < 1 or a[0] > 8 or a[1] != 1 or a[2] != 1 or a[3] != 768 or
+        b.len != 3 or b[0] < 1 or b[0] > 512 or b[1] <= 0 or b[1] > 4096 or @mod(b[1], 8) != 0 or b[2] != 96 or
+        !std.mem.eql(c_int, mlx.getShape(scales), &.{ b[0], b[1], 24 }) or !std.mem.eql(c_int, mlx.getShape(ids), &.{ a[0], 10 }) or
+        mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .uint32 or mlx.mlx_array_dtype(scales) != .uint8 or
+        mlx.mlx_array_dtype(ids) != .uint32 or !useMetal(sc.s) or !device.naxAvailable()) return null;
+
+    const Cache = struct {
+        var kernel: ?mlx.mlx_fast_metal_kernel = null;
+    };
+    if (Cache.kernel == null) {
+        Cache.kernel = try compileKernel("nemochonk_mx_up", &.{ "x", "w", "s", "ids" }, &.{"out"}, MX_UP_SOURCE);
+        @import("../../sdk/util/log.zig").info("[nemochonk] MXFP4 expert up projection engaged K=768 N={d}\n", .{b[1]});
+    }
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N", b[1]));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ a[0], 10, 1, b[1] }, 4, .bfloat16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 64, @divExact(b[1], 8), a[0] * 10));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 64, 1, 1));
+    const iv = mlx.mlx_vector_array_new_data(&[_]Array{ x, w, scales, ids }, 4);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, Cache.kernel.?, iv, cfg, sc.s));
+    var raw = mlx.mlx_array_new();
+    return try sc.res(mlx.mlx_vector_array_get(&raw, ov, 0), &raw);
+}
+
 // ── Tests ──
 
 const testing = std.testing;
@@ -2434,4 +2501,11 @@ test "nemochonk kernels: rmsNormGatedPostStrided reads fused in_proj slice witho
         defer a.free(rh);
         try testing.expect(maxAbsDiff(gh, rh) == 0.0);
     }
+}
+
+test "nemochonk GDP: Nano dual-die 2048 chunk spans at least 80 threadgroups" {
+    const ultra: device.Device = .{ .gen = 17, .dies = 2 };
+    try testing.expect(24 * @divExact(@as(c_int, 64), gdpBlockRows(2048, 24, 64, ultra)) >= 80);
+    try testing.expectEqual(32, gdpBlockRows(4096, 24, 64, ultra));
+    try testing.expectEqual(32, gdpBlockRows(2048, 24, 64, .{ .gen = 17 }));
 }

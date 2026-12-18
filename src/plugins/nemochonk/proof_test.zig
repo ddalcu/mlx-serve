@@ -184,7 +184,7 @@ test "nemochonk forward: full prefill equals split prefill+decode past dsa.topk,
     defer c_s1.deinit();
 
     const p0 = [_]u32{ 3, 17, 5, 42, 9, 61 };
-    const p1 = [_]u32{ 8, 22, 33, 44 };
+    const p1 = [_]u32{ 8, 22, 33 };
     for ([_]*test_cache.TestCache{ &c_b0, &c_b1, &c_s1 }, [_][]const u32{ &p0, &p1, &p1 }, [_]u32{ 10, 11, 12 }) |cc, pr, sid| {
         var tmp_out: abi.ForwardOut = .{};
         try testing.expect(plugin_mod.table.forward(pack.model, &.{
@@ -206,12 +206,32 @@ test "nemochonk forward: full prefill equals split prefill+decode past dsa.topk,
         .rows = 1,
         .tokens = .of(&.{55}),
         .slots = .of(&.{12}),
-        .positions = .of(&.{4}),
+        .positions = .of(&.{3}),
         .caches = .of(&.{c_s1.handle()}),
         .cache_ops = ops,
     }, &out_s1).isOk());
     const serial1 = try conformance.consumeF32(a, out_s1.logits);
 
+    // Both GDP updates must precede the first DSA append in a layer-major batch.
+    const Order = struct {
+        threadlocal var updated: usize = 0;
+        threadlocal var first_append: ?usize = null;
+
+        fn set(cache: abi.Handle, layer: u32, slot: abi.StateSlot, value: abi.Array) callconv(.c) abi.Verdict {
+            if (slot == .ssm) updated += 1;
+            return test_cache.ops.set_state(cache, layer, slot, value);
+        }
+
+        fn append(cache: abi.Handle, layer: u32, k: abi.Array, v: abi.Array, keep: u32, stream: abi.Stream, out: *abi.KvView) callconv(.c) abi.Verdict {
+            if (first_append == null) first_append = updated;
+            return test_cache.ops.append(cache, layer, k, v, keep, stream, out);
+        }
+    };
+    Order.updated = 0;
+    Order.first_append = null;
+    var observed = ops.*;
+    observed.set_state = Order.set;
+    observed.append = Order.append;
     var out_batch: abi.ForwardOut = .{};
     try testing.expect(plugin_mod.table.forward(pack.model, &.{
         .mode = .batched_rows,
@@ -219,14 +239,44 @@ test "nemochonk forward: full prefill equals split prefill+decode past dsa.topk,
         .rows = 1,
         .tokens = .of(&.{ 12, 55 }),
         .slots = .of(&.{ 10, 11 }),
-        .positions = .of(&.{ 6, 4 }),
+        .positions = .of(&.{ 6, 3 }),
         .caches = .of(&.{ c_b0.handle(), c_b1.handle() }),
-        .cache_ops = ops,
+        .cache_ops = &observed,
     }, &out_batch).isOk());
     const batch_logits = try conformance.consumeF32(a, out_batch.logits);
+    try testing.expectEqual(@as(?usize, 2), Order.first_append);
     for (0..V) |j| {
         try testing.expectApproxEqAbs(full_logits[6 * V + j], batch_logits[j], 1e-4);
         try testing.expectApproxEqAbs(serial1[j], batch_logits[V + j], 1e-4);
+    }
+
+    // Reverse slot order as the shorter history crosses the sparse threshold.
+    var next: abi.ForwardOut = .{};
+    try testing.expect(plugin_mod.table.forward(pack.model, &.{
+        .mode = .batched_rows,
+        .logits = .last_row,
+        .rows = 1,
+        .tokens = .of(&.{ 44, 23 }),
+        .slots = .of(&.{ 11, 10 }),
+        .positions = .of(&.{ 4, 7 }),
+        .caches = .of(&.{ c_b1.handle(), c_b0.handle() }),
+        .cache_ops = ops,
+    }, &next).isOk());
+    const joined = try conformance.consumeF32(a, next.logits);
+    for ([_]abi.Handle{ c_s1.handle(), c_full.handle() }, [_]u32{ 44, 23 }, [_]u32{ 4, 7 }, 0..) |cache, token, pos, i| {
+        var single: abi.ForwardOut = .{};
+        try testing.expect(plugin_mod.table.forward(pack.model, &.{
+            .mode = .decode,
+            .logits = .last_row,
+            .rows = 1,
+            .tokens = .of(&.{token}),
+            .slots = .of(&.{@intCast(i + 12)}),
+            .positions = .of(&.{pos}),
+            .caches = .of(&.{cache}),
+            .cache_ops = ops,
+        }, &single).isOk());
+        const expected = try conformance.consumeF32(a, single.logits);
+        for (0..V) |j| try testing.expectApproxEqAbs(expected[j], joined[i * V + j], 1e-4);
     }
 }
 
@@ -790,7 +840,7 @@ fn verifyParityFixture(dir_path: []const u8, label: []const u8) !void {
     var sc = Scope.init(testing.allocator, s);
     defer sc.deinit();
     const ids_arr = try sc.keep(mlx.mlx_array_new_data(tokens.ptr, &[_]c_int{ 1, @intCast(tokens.len) }, 2, .uint32));
-    const h_full = try plugin_mod.forwardSlot(&sc, m, ids_arr, ops, c_full.handle(), 0, 0, .{}, 0, false, &trace);
+    const h_full = try plugin_mod.forwardRows(&sc, m, ids_arr, ops, &.{c_full.handle()}, &.{0}, 0, .{}, 0, false, &trace);
     const got_hidden = try readF32Slice(a, h_full, s);
 
     for (0..nb) |bi| {
@@ -2120,4 +2170,62 @@ test "nemochonk head: a quantized head computes f32 logits from a bf16 hidden, a
     const got = try readF32Slice(testing.allocator, logits, s);
     defer testing.allocator.free(got);
     for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 1e-5);
+}
+
+test "nemochonk batched device ids preserve hidden row order across a partial group" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try conformance.Pack(plugin_mod).open(a);
+    defer pack.close();
+    const m: *plugin_mod.Model = @ptrCast(@alignCast(pack.model));
+    const tokens = [_]u32{ 3, 17, 5, 42, 9, 61, 12, 55, 23 };
+    const n = tokens.len;
+    var caches: [n]test_cache.TestCache = undefined;
+    var handles: [n]abi.Handle = undefined;
+    const positions: [n]u32 = @splat(0);
+    var slots: [n]u32 = undefined;
+    var ready: usize = 0;
+    defer for (caches[0..ready]) |*cache| cache.deinit();
+    for (0..n) |i| {
+        caches[i] = try test_cache.TestCache.init(a, m.cfg.num_blocks);
+        ready += 1;
+        handles[i] = caches[i].handle();
+        slots[i] = @intCast(i);
+    }
+    const ids = mlx.mlx_array_new_data(&tokens, &.{ n, 1 }, 2, .uint32);
+    defer _ = mlx.mlx_array_free(ids);
+    var out: abi.ForwardOut = .{};
+    try testing.expect(plugin_mod.table.forward(pack.model, &.{
+        .mode = .batched_rows,
+        .logits = .none,
+        .want_hidden = true,
+        .rows = 1,
+        .tokens = .of(&.{}),
+        .ids = .{ .ctx = ids.ctx },
+        .slots = .of(&slots),
+        .positions = .of(&positions),
+        .caches = .of(&handles),
+        .cache_ops = &test_cache.ops,
+    }, &out).isOk());
+    const joined = try conformance.consumeF32(a, out.hidden);
+    for (tokens, 0..) |token, i| {
+        var cache = try test_cache.TestCache.init(a, m.cfg.num_blocks);
+        defer cache.deinit();
+        var single: abi.ForwardOut = .{};
+        try testing.expect(plugin_mod.table.forward(pack.model, &.{
+            .mode = .decode,
+            .logits = .none,
+            .want_hidden = true,
+            .rows = 1,
+            .tokens = .of(&.{token}),
+            .slots = .of(&.{slots[i]}),
+            .positions = .of(&.{0}),
+            .caches = .of(&.{cache.handle()}),
+            .cache_ops = &test_cache.ops,
+        }, &single).isOk());
+        const expected = try conformance.consumeF32(a, single.hidden);
+        for (expected, 0..) |v, j| try testing.expectApproxEqAbs(v, joined[i * expected.len + j], 1e-4);
+    }
 }

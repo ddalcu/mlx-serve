@@ -71,15 +71,37 @@ fn selectIndexerTopk(
     return sc.concat(parts, 0);
 }
 
-/// Forward one DSA Sparse MQA layer for a single slot (`x` `[1, T, hidden]`).
-/// `shared_topk` holds an owned `[T, K_top]` index array written by `.full` layers when `T_all > topk`
-/// and consumed by downstream `.shared` layers (caller frees `shared_topk` at end of forward).
+/// Project the batch together. Each slot has its own KV length and shared indexer result.
 pub fn forward(
     sc: *Scope,
     cfg: *const config.Config,
     spec: config.BlockSpec,
     w: *const weights.DsaWeights,
+    input: Array,
+    ops: *const abi.CacheOps,
+    caches: []const abi.Handle,
+    layer: u32,
+    positions: []const u32,
+    topk: []?Array,
+    parts: []Array,
+) !Array {
+    const fused = if (w.qkv_proj.w.ctx != null) try w.qkv_proj.forward(sc, input) else null;
+    for (caches, positions, 0..) |cache, pos, i| {
+        const start: c_int = @intCast(i);
+        const x = if (caches.len == 1) input else try sc.slice(input, 0, start, start + 1);
+        const qkv = if (fused) |all| (if (caches.len == 1) all else try sc.slice(all, 0, start, start + 1)) else null;
+        parts[i] = try attend(sc, cfg, spec, w, x, qkv, ops, cache, layer, pos, &topk[i]);
+    }
+    return w.wo.forward(sc, if (caches.len == 1) parts[0] else try sc.concat(parts, 0));
+}
+
+fn attend(
+    sc: *Scope,
+    cfg: *const config.Config,
+    spec: config.BlockSpec,
+    w: *const weights.DsaWeights,
     x: Array,
+    qkv: ?Array,
     ops: *const abi.CacheOps,
     cache: abi.Handle,
     layer: u32,
@@ -104,8 +126,7 @@ pub fn forward(
     var v_raw: Array = undefined;
     var ik_raw_pre: ?Array = null;
     var wp_pre: ?Array = null;
-    if (w.qkv_proj.w.ctx != null) {
-        const all = try w.qkv_proj.forward(sc, x);
+    if (qkv) |all| {
         q_raw = try sc.slice(all, 2, 0, q_dim);
         k_raw = try sc.slice(all, 2, q_dim, q_dim + kv_dim);
         v_raw = try sc.slice(all, 2, q_dim + kv_dim, q_dim + 2 * kv_dim);
@@ -160,8 +181,7 @@ pub fn forward(
         };
         const q_bthd = try sc.reshape(q_raw, &.{ 1, t, h_q, hd });
         const out_bthd = try kernels.dsaSparseMqaPrefill(sc, q_bthd, view_k, view_v, sel, @intCast(offset), sm_scale);
-        const flat = try sc.reshape(out_bthd, &.{ 1, t, h_q * hd });
-        return w.wo.forward(sc, flat);
+        return sc.reshape(out_bthd, &.{ 1, t, h_q * hd });
     }
 
     const q = try sc.transpose(try sc.reshape(q_raw, &.{ 1, t, h_q, hd }), &.{ 0, 2, 1, 3 });
@@ -201,6 +221,5 @@ pub fn forward(
         break :blk try sc.res(mlx.mlx_fast_scaled_dot_product_attention(&a_raw, q, k_sel, v_sel, sm_scale, "", none, none, false, sc.s), &a_raw);
     };
 
-    const flat = try sc.reshape(try sc.transpose(attn, &.{ 0, 2, 1, 3 }), &.{ 1, t, h_q * hd });
-    return w.wo.forward(sc, flat);
+    return sc.reshape(try sc.transpose(attn, &.{ 0, 2, 1, 3 }), &.{ 1, t, h_q * hd });
 }

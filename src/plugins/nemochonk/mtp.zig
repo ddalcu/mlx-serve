@@ -256,12 +256,13 @@ pub fn forwardRows(
     else
         null;
 
-    var shared_topk: ?Array = null;
-    defer if (shared_topk) |st| {
+    var shared_topk = [_]?Array{null};
+    defer if (shared_topk[0]) |st| {
         _ = mlx.mlx_array_free(st);
     };
     const spec: config.BlockSpec = .{ .mixer = .dsa, .dsa_sharing = .full };
-    const attn_out = try dsa.forward(sc, &h.dsa_cfg, spec, &h.dsa_w, normed_attn, ops, cache, 0, offset, &shared_topk);
+    var part: [1]Array = undefined;
+    const attn_out = try dsa.forward(sc, &h.dsa_cfg, spec, &h.dsa_w, normed_attn, ops, &.{cache}, 0, &.{offset}, &shared_topk, &part);
     if (trace) |tr| tr.attn_out = sc.out(attn_out);
 
     const x1 = try sc.add(x, attn_out);
