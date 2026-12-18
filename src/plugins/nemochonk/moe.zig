@@ -191,8 +191,9 @@ pub fn forwardMoe(
     } else blk: {
         // Global sort by expert id so grouped NAX / sorted gather streams each active expert once.
         const flat_ids = try sc.reshape(topk_ids, &.{total});
-        const route_pack = (try verify_kernels.moeBatchedRoutePack(sc.s, flat_ids, k, n_exp)) orelse
+        var route_pack = (try verify_kernels.moeBatchedRoutePack(sc.s, flat_ids, k, n_exp)) orelse
             try verify_kernels.moePrefillRoutePack(sc.s, flat_ids, k, n_exp);
+        defer if (route_pack) |*rp| rp.deinit();
         var shared_tiles: ?gather_qmm_nax.Tiles = null;
         var shared_tiles_bm: c_int = 0;
         defer if (shared_tiles) |tiles| tiles.deinit();
@@ -200,18 +201,13 @@ pub fn forwardMoe(
         var inv_order: Array = undefined;
         var sorted_ids: Array = undefined;
         var tok_idx: Array = undefined;
-        if (route_pack) |packed_route| {
-            var rp = packed_route;
-            errdefer rp.deinit();
+        if (route_pack) |*rp| {
             shared_tiles = rp.tiles;
             rp.tiles = null;
             shared_tiles_bm = if (shared_tiles != null) 32 else 0;
-            inv_order = try sc.keep(rp.inverse);
-            rp.inverse = .{};
-            sorted_ids = try sc.keep(rp.sorted);
-            rp.sorted = .{};
-            tok_idx = try sc.keep(rp.lhs);
-            rp.lhs = .{};
+            inv_order = rp.inverse;
+            sorted_ids = rp.sorted;
+            tok_idx = rp.lhs;
         } else {
             var ord_raw = mlx.mlx_array_new();
             const order = try sc.res(mlx.mlx_argsort_axis(&ord_raw, flat_ids, 0, sc.s), &ord_raw);

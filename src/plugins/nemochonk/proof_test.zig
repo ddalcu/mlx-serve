@@ -2719,4 +2719,19 @@ test "nemochonk Shortcut Latent MoE MXFP4 sorted NAX path matches serial across 
             try testing.expect(st.max_diff < 5e-2);
         }
     }
+
+    // At 40 rows even non-NAX GPUs use the packed prefill route. Fail scope growth after each retained array.
+    const prefill = try mkRandBf16(a, rng, &sc, &.{ 1, 40, H }, 1.0);
+    var capacity: usize = 1;
+    while (true) : (capacity += 1) {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 1, .resize_fail_index = 0 });
+        var limited = Scope.init(failing.allocator(), s);
+        defer limited.deinit();
+        try limited.items.ensureTotalCapacityPrecise(limited.a, capacity);
+        _ = moe_mod.forwardMoe(&limited, &cfg, &mw, prefill, prefill) catch |err| {
+            if (err == error.OutOfMemory and failing.has_induced_failure) continue;
+            return err;
+        };
+        break;
+    }
 }
