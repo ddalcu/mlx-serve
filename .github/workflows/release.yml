@@ -194,7 +194,9 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "::error::$TAG is already released"; exit 1
           fi
-          git tag "$TAG"
+          # -f: a self-hosted runner keeps its checkout, so a failed earlier run
+          # can leave this tag behind locally too.
+          git tag -f "$TAG"
           git push --force origin "$TAG"
 
       - name: Fetch libllama (llama.cpp GGUF engine)
