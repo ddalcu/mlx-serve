@@ -73,8 +73,14 @@ pub fn Decoder(comptime spec: anytype) type {
             var c = run.ctx(g, shared);
             var memo: block.Memo = .{ .g = g };
             c.memo = &memo;
-            var h = try run.input(g, try Embed.forward(&w.embed, &c, ids), ids);
-            if (@hasDecl(Hooks, "afterEmbed")) h = try Hooks.afterEmbed(&w.extra, &c, h);
+            // Rows handed in skip the embedding: a pipeline worker's span holds none.
+            var h = try run.input(g, if (run.embeds.ctx == null) try Embed.forward(&w.embed, &c, ids) else .{}, ids);
+            if (run.stage == .head) {
+                var final = try Norm.forward(&w.final_norm, &c, h);
+                if (@hasDecl(Hooks, "beforeHead")) final = try Hooks.beforeHead(&w.extra, &c, final);
+                return run.finish(g, &c, final, Head, &w.head);
+            }
+            if (@hasDecl(Hooks, "afterEmbed") and (run.stage == .whole or run.embeds.ctx == null)) h = try Hooks.afterEmbed(&w.extra, &c, h);
             var dt = mlx.DtypeTrace.begin("decoder", h, null);
 
             var carried: ?Array = null;
@@ -87,7 +93,8 @@ pub fn Decoder(comptime spec: anytype) type {
                 const mixed = try blockOut(Mixer, &L.mixer, &c, normed);
                 const mid = try Seam.mid(&c, h, mixed.x, mixed.norm, Norm, &L.post_norm);
                 const m = try blockOut(Mlp, &L.mlp, &c, mid.normed);
-                const next: ?*const Norm.Weights = if (per_layer) null else if (i + 1 < w.layers.len) &w.layers[i + 1].input_norm else &w.final_norm;
+                // A span's last layer hands the residual on unnormed: the final norm is the head stage's.
+                const next: ?*const Norm.Weights = if (per_layer) null else if (i + 1 < w.layers.len) &w.layers[i + 1].input_norm else if (run.stage == .layers) null else &w.final_norm;
                 var end = try Seam.end(&c, mid.h, m.x, m.norm, Norm, next);
                 if (per_layer) end.h = try Hooks.perLayer(&w.extra, &c, end.h);
 
@@ -103,6 +110,7 @@ pub fn Decoder(comptime spec: anytype) type {
             }
             dt.end(h);
             c.g = g;
+            if (run.stage == .layers) return .{ .hidden = h };
             var final = carried orelse try Norm.forward(&w.final_norm, &c, h);
             if (@hasDecl(Hooks, "beforeHead")) final = try Hooks.beforeHead(&w.extra, &c, final);
             return run.finish(g, &c, final, Head, &w.head);

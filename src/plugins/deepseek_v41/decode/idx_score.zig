@@ -1025,7 +1025,7 @@ fn scoreBench(gpa: std.mem.Allocator, fx: *fixture.Fixture, twins: *const Twins,
         gpa.free(keys);
     }
     for (keys) |*x| x.* = try fx.normal(&.{ ci(nb), channels }, .bfloat16, 0, 1);
-    for ([_]usize{ 1, 6 }) |rows| {
+    for ([_]usize{ 1, 5, 6 }) |rows| {
         const inp = try randomQ(fx, &sc, rows, nb - rows);
         const cm = if (gather) try benchCand(&sc, rows, 2048, nb / 8) else null;
         var b: ScoreBench = .{ .twins = twins, .q = inp.q, .w = inp.w, .keys = keys, .cand = if (cm) |c| c.cand else null, .mask = if (cm) |c| c.mask else none, .rows = rows, .n = copies, .replaced = false };
@@ -1102,7 +1102,7 @@ fn poolBench(gpa: std.mem.Allocator, fx: *fixture.Fixture, twins: *const Twins, 
     const m = fx.m;
     const ls = &fx.state().layers[li];
     const ratio: usize = m.layers[li].ratio;
-    for ([_]usize{ 1, 6 }) |rows| {
+    for ([_]usize{ 1, 5, 6 }) |rows| {
         var sc = dsv41.Scope.init(gpa, m.s);
         defer sc.deinit();
         const x = try sc.keep(try fx.normal(&.{ ci(rows), 5120 }, .bfloat16, 0, 1));

@@ -14,7 +14,12 @@ const uint sg = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const uint tid = sg * 32 + lane;
 
-const int pos = p0 + qi;
+// Initialize wo_a's private tile counters while producing its partials, including for empty splits.
+if (qi == 0 && head0 == 0)
+  for (uint i = sp * 128 + tid; i < 1024; i += S * 128) counter[i] = 0u;
+
+// DSpark reads the window ending just before the draft, plus all K draft keys.
+const int pos = DRAFT ? p0 - 1 : p0 + qi;
 const int lo = metal::max(0, pos - window + 1);
 const int nw = pos - lo + 1;
 const int total = nw + K;
@@ -50,6 +55,7 @@ for (int j = int(tid); j < BK; j += 128) {
   if (j < tile_keys) {
     const int t = t_lo + j;
     if (t < nw) s = RING | ((lo + t) % cap);
+    else if (DRAFT) s = t - nw;
     else {
       const int c = topk[qi * K + t - nw];
       if (c >= 0 && c < nc) s = c;

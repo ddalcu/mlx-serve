@@ -136,6 +136,18 @@ pub const Settings = struct {
         return best;
     }
 
+    /// The path of `model_path`'s saved GLP vector unless it is switched off (`"enabled": false`), borrowed from the
+    /// parsed file.
+    pub fn glpPath(self: *const Settings, model_path: []const u8) ?[]const u8 {
+        const e = self.entry(model_path) orelse return null;
+        if (e != .object) return null;
+        const g = e.object.get("glp") orelse return null;
+        if (g != .object) return null;
+        if (g.object.get("enabled")) |on| if (on == .bool and !on.bool) return null;
+        const path = g.object.get("path") orelse return null;
+        return if (path == .string) path.string else null;
+    }
+
     /// The valid alias set for `model_path`, borrowed from the parsed file.
     pub fn aliasForPath(self: *const Settings, model_path: []const u8) ?[]const u8 {
         return aliasOf(self.entry(model_path) orelse return null);
@@ -348,6 +360,14 @@ pub const Cache = struct {
         return copyInto(buf, self.settings.aliasForPath(self.settings.keyOf(model)));
     }
 
+    /// The path of `model`'s saved, enabled GLP vector, copied into `buf`.
+    pub fn glpPathFor(self: *Cache, io: std.Io, model: ModelPath, buf: []u8) ?[]const u8 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.refresh(io);
+        return copyInto(buf, self.settings.glpPath(self.settings.keyOf(model)));
+    }
+
     /// The `ctx_size` pinned for `model`, 0 when none: the window a load
     /// will enforce (`served_context.zig` decides with it), for a row that must
     /// advertise it before the model is resident.
@@ -515,6 +535,16 @@ test "model_settings: parse + lookup with and without trailing slash" {
     try std.testing.expectEqual(@as(u8, 4), b.kv_quant.?.bits);
     try std.testing.expectEqual(@as(?bool, null), b.mtp);
     try std.testing.expect(s.lookup(t, "/m/c").isEmpty());
+}
+
+test "glpPath: a saved vector's path unless switched off; none for a malformed or a missing one" {
+    var s = try parse(std.testing.allocator,
+        \\{"/m/a": {"glp": {"path": "/v/a.gguf", "alpha": 0.5}}, "/m/b": {"glp": {"path": "/v/b.gguf", "enabled": false}},
+        \\ "/m/c": {"glp": "/v/c.gguf"}, "/m/d": {"glp": {"alpha": 1}}, "/m/e": {"ctx_size": 8}}
+    );
+    defer s.deinit();
+    try std.testing.expectEqualStrings("/v/a.gguf", s.glpPath("/m/a/").?);
+    for ([_][]const u8{ "/m/b", "/m/c", "/m/d", "/m/e", "/m/none" }) |m| try std.testing.expect(s.glpPath(m) == null);
 }
 
 test "ctxSize: the pin; 0 for absent, zero, non-integer, over-u32, or a non-object entry" {

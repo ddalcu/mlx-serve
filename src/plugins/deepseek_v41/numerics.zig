@@ -5,6 +5,7 @@ const std = @import("std");
 const env = @import("../../env.zig");
 const dsv41 = @import("deepseek_v41.zig");
 const flash_attn = @import("prompt/flash_attn.zig");
+const hcf = @import("prompt/hc_fuse.zig");
 
 pub fn attnF16() bool {
     return if (env.get(.MLX_SERVE_DSV41_ATTN_F16)) |v| v[0] != '0' else true;
@@ -31,9 +32,11 @@ pub fn resolved(flash: flash_attn.Mode, tp_sum: TpSum) Resolved {
 }
 
 /// `flash` and `tp_sum` are the modes the model was loaded with: the process-wide settings belong to whichever load ran last.
-pub fn key(flash: flash_attn.Mode, tp_sum: TpSum) u64 {
+pub fn key(flash: flash_attn.Mode, tp_sum: TpSum, trunk_bits: u32) u64 {
     var h = std.hash.Wyhash.init(0x6473_7634_315f_6e75);
     std.hash.autoHash(&h, resolved(flash, tp_sum));
+    if (trunk_bits != 0) std.hash.autoHash(&h, trunk_bits);
+    if (hcf.mixNaxDevice() and !dsv41.exactWanted().on) h.update(hcf.prefill_key);
     return h.final();
 }
 
@@ -57,7 +60,8 @@ pub const kill_levers = [_]struct { []const u8, KvEffect }{
     .{ "MLX_SERVE_DSV41_CED", .key },
     .{ "MLX_SERVE_DSV41_FLASH_ATTN", .key },
     .{ "MLX_SERVE_DSV41_HEAD8", .same },
-    .{ "MLX_SERVE_DSV41_EXACT", .same },
+    .{ "MLX_SERVE_DSV41_TRUNK_BITS", .key },
+    .{ "MLX_SERVE_DSV41_EXACT", .key },
     .{ "MLX_SERVE_DSV41_ENGRAM_LRU_MB", .same },
     .{ "MLX_SERVE_KEYED_SAMPLING", .same },
     .{ "MLX_SERVE_KEEP_AWAKE", .same },
@@ -105,20 +109,25 @@ test "dsv41 numerics: the key follows each lever and the load modes it is given,
     defer unset_flash.restore();
     const unset_tp = env.override(.DSV41_TP_SUM, null);
     defer unset_tp.restore();
-    const base = key(.off, .none);
+    const base = key(.off, .none, 0);
 
     const flash_text = env.override(.MLX_SERVE_DSV41_FLASH_ATTN, "1");
-    try testing.expectEqual(base, key(.off, .none));
+    try testing.expectEqual(base, key(.off, .none, 0));
     flash_text.restore();
 
     const tp_text = env.override(.DSV41_TP_SUM, "bf16");
-    try testing.expectEqual(base, key(.off, .none));
+    try testing.expectEqual(base, key(.off, .none, 0));
     tp_text.restore();
 
-    try testing.expect(base != key(.on, .none));
-    try testing.expect(base != key(.off, .bf16));
-    try testing.expect(base != key(.off, .f32));
-    try testing.expect(key(.off, .bf16) != key(.off, .f32));
+    const trunk_text = env.override(.MLX_SERVE_DSV41_TRUNK_BITS, "5");
+    try testing.expectEqual(base, key(.off, .none, 0));
+    trunk_text.restore();
+    try testing.expect(base != key(.off, .none, 5));
+    try testing.expect(key(.off, .none, 4) != key(.off, .none, 6));
+    try testing.expect(base != key(.on, .none, 0));
+    try testing.expect(base != key(.off, .bf16, 0));
+    try testing.expect(base != key(.off, .f32, 0));
+    try testing.expect(key(.off, .bf16, 0) != key(.off, .f32, 0));
 
     try testing.expectEqual(TpSum.none, tpSumFor(0, .bf16));
     try testing.expectEqual(TpSum.none, tpSumFor(1, .f32));
@@ -130,6 +139,15 @@ test "dsv41 numerics: the key follows each lever and the load modes it is given,
     inline for (.{ .{ .MLX_SERVE_DSV41_ATTN_F16, "0" }, .{ .MLX_SERVE_DSV41_CED, "0" } }) |lever| {
         const saved = env.override(lever[0], lever[1]);
         defer saved.restore();
-        try testing.expect(base != key(.off, .none));
+        try testing.expect(base != key(.off, .none, 0));
     }
+}
+
+test "dsv41 numerics: exact mode bypasses the split-weight prompt mix" {
+    const off = env.override(.MLX_SERVE_DSV41_EXACT, "0");
+    defer off.restore();
+    const normal = key(.off, .none, 0);
+    const on = env.override(.MLX_SERVE_DSV41_EXACT, "1");
+    defer on.restore();
+    try testing.expectEqual(hcf.mixNaxDevice(), normal != key(.off, .none, 0));
 }

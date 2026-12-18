@@ -306,14 +306,14 @@ enum SandboxSmoke {
                     }
                 }
 
-                // Tray RAM readout: the guest's /proc/meminfo report must have
+                // VM row RAM readout: the guest's /proc/meminfo report must have
                 // produced a published display string by now (@Published lands
                 // on the main queue — pump it like the transcript check above).
                 var memText: String?
                 let memDeadline = Date().addingTimeInterval(5)
                 while Date() < memDeadline && memText == nil {
                     RunLoop.main.run(until: Date().addingTimeInterval(0.1))
-                    memText = AgentSandbox.shared.guestMemoryText
+                    memText = AgentSandbox.shared.guestMemory?.label
                 }
                 if let memText { log("[smoke]   ✓ guest RAM readout: \(memText)") }
                 else { log("[smoke]   ✗ guest RAM readout never arrived"); ok = false }

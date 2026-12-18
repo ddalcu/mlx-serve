@@ -6,6 +6,16 @@ threadgroup ushort4 xs[R * 320]; // bf16 bits: half the bytes, so two threadgrou
 threadgroup float ps[R * SGS];
 threadgroup float t_s[16];
 
+// Each thread copies a pair of unchanged channels. The KV groups below
+// overwrite the new slots directly, even when the update wraps.
+if constexpr (CAP > 0) {
+  for (uint i = tg; i < CAP - R; i += G) {
+    const uint slot = (uint(pos[0]) + R + i) % uint(metal::max(1, int(CAP)));
+    const uint offset = slot * (D / 2) + tid;
+    ((device uint*)kv_row)[offset] = ((const device uint*)prev_kv)[offset];
+  }
+}
+
 // The last threadgroup takes the hc split, the ones before it the window rows; then each walks its units.
 const int kv_l = int(G) - 2 - int(tg);
 if (int(tg) == G - 1) {
@@ -63,7 +73,8 @@ if (int(tg) == G - 1) {
     }
     const float scale = dsv41_pow2ceil(metal::max(metal::simd_max(metal::abs(r)), 1e-4f) * (1.0f / 448.0f));
     r = dsv41_fp8_roundtrip(metal::clamp(r / scale, -448.0f, 448.0f)) * scale;
-    kv_row[kv_l * D + d] = T(r);
+    const int slot = CAP > 0 ? pos[kv_l] % metal::max(1, int(CAP)) : kv_l;
+    kv_row[slot * D + d] = T(r);
   }
 }
 
@@ -101,22 +112,101 @@ for (int v = int(tid); v < K / 8; v += NT) {
       y[2 * i] = float(T(as_type<float>(nw[i] << 16) * float(T(as_type<float>(bw[i] << 16) * inv[r]))));
       y[2 * i + 1] = float(T(as_type<float>(nw[i] & 0xFFFF0000u) * float(T(as_type<float>(bw[i] & 0xFFFF0000u) * inv[r]))));
     }
-    threadgroup ushort4* xd = xs + ((r * 5 + s) * 4 + 2 * u) * 16 + jj;
+    threadgroup ushort4* xd = xs + (NAX ? r * (K / 4) + 2 * v : ((r * 5 + s) * 4 + 2 * u) * 16 + jj);
     xd[0] = ushort4(dsv41_wqb_bf(y[0]), dsv41_wqb_bf(y[1]), dsv41_wqb_bf(y[2]), dsv41_wqb_bf(y[3]));
-    xd[16] = ushort4(dsv41_wqb_bf(y[4]), dsv41_wqb_bf(y[5]), dsv41_wqb_bf(y[6]), dsv41_wqb_bf(y[7]));
+    xd[NAX ? 1 : 16] = ushort4(dsv41_wqb_bf(y[4]), dsv41_wqb_bf(y[5]), dsv41_wqb_bf(y[6]), dsv41_wqb_bf(y[7]));
   }
 }
 threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+
+if constexpr (NAX) {
+  threadgroup float partial[SGS / 2 * R * 32];
+  // A pair of simdgroups owns one 32-channel block, including the indexer's full fp4 scale group.
+  const short fm = short(((lane >> 2) & 4) | ((lane >> 1) & 3));
+  const short f4 = short(((lane >> 2) & 2) | (lane & 1));
+  const bool live = fm < R;
+  // Adjacent simdgroups alternate 64-wide K chunks of the same 32 outputs.
+  constexpr int SPLIT = 2, WIDTH = SGS / SPLIT;
+  for (uint start = tg * WIDTH; start < (NI + NQ) / 32; start += G * WIDTH) {
+    const uint tile = start + sg / SPLIT;
+    const uint chunk = sg % SPLIT;
+    const bool idx = tile < UI;
+    const uint col = (idx ? tile : tile - UI) * 32;
+    float acc[16] = {};
+    const threadgroup bfloat* xr = (const threadgroup bfloat*)xs + (live ? fm : 0) * K;
+    const uint k0 = f4 * 16 + chunk * 64;
+    if (idx && IBITS != 0) {
+      dsv41_nax_affine<IBITS, IGS, K, SPLIT, R>(acc, w_i, (const device bfloat*)s_i, b_i, xr, col + fm, k0, live);
+    } else if (!idx && BITS != 0) {
+      dsv41_nax_affine<BITS, GS, K, SPLIT, R>(acc, w_q, (const device bfloat*)s_q, b_q, xr, col + fm, k0, live);
+    } else {
+      dsv41_nax_rows rows;
+      for (int i = 0; i < 4; ++i) {
+        const uint row = col + fm + i * 8;
+        rows.w[i] = (const device uint4*)(idx ? w_i : w_q) + row * (K / 16) + f4 + chunk * 4;
+        rows.s[i] = (idx ? (const device uchar*)s_i : (const device uchar*)s_q) + row * (K / 32) + (f4 >> 1) + chunk * 2;
+      }
+      dsv41_nax_mxfp8<K / (64 * SPLIT), 4 * SPLIT, 2 * SPLIT, 8 * SPLIT, false>(acc, rows, dsv41_nax_head(rows),
+          (const threadgroup uint4*)xs + (live ? fm : 0) * (K / 8) + f4 * 2 + 8 * chunk, live);
+    }
+    if (live && chunk == 1) {
+      for (int i = 0; i < 8; ++i)
+        partial[(sg / SPLIT * R + fm) * 32 + f4 * 4 + (i / 4) * 16 + i % 4] = acc[i + (i / 4) * 4];
+    }
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    if (chunk == 0 && live)
+      for (int i = 0; i < 8; ++i) acc[i + (i / 4) * 4] += partial[(sg / SPLIT * R + fm) * 32 + f4 * 4 + (i / 4) * 16 + i % 4];
+    threadgroup_barrier(metal::mem_flags::mem_threadgroup);
+    if (!live || chunk != 0) continue;
+    const uint hd = idx ? IHD : D;
+    float vals[8];
+    float amax = 0.0f;
+    for (int i = 0; i < 8; i += 2) {
+      const uint c = col + f4 * 4 + (i / 4) * 16 + i % 4;
+      const int k = i + (i / 4) * 4;
+      float a = float(T(acc[k])), b = float(T(acc[k + 1]));
+      if (c % hd >= hd - RD) {
+        const float theta = float(pos[fm]) * (1.0f / (idx ? periods_i : periods)[(c % hd - (hd - RD)) / 2]);
+        const float cs = metal::fast::cos(theta), sn = metal::fast::sin(theta);
+        const float u = a * cs - b * sn;
+        b = float(T(a * sn + b * cs));
+        a = float(T(u));
+      }
+      if (idx) {
+        vals[i] = a;
+        vals[i + 1] = b;
+        amax = metal::max(amax, metal::max(metal::abs(a), metal::abs(b)));
+      } else {
+        q[fm * NQ + c] = T(a);
+        q[fm * NQ + c + 1] = T(b);
+      }
+    }
+    if (idx) {
+      amax = metal::max(amax, metal::simd_shuffle_xor(amax, 1));
+      amax = metal::max(amax, metal::simd_shuffle_xor(amax, 8));
+      const float scale = dsv41_pow2ceil(metal::max(amax, 6.0f * 1.17549435e-38f) * (1.0f / 6.0f));
+      for (int i = 0; i < 8; ++i) {
+        const uint c = col + f4 * 4 + (i / 4) * 16 + i % 4;
+        q_idx[fm * NI + c] = float(T(dsv41_e2m1(metal::clamp(vals[i] / scale, -6.0f, 6.0f)) * scale));
+      }
+    }
+  }
+  return;
+}
 
 // The units, indexer rows first: unit i of this threadgroup is i = tg, tg + G, ...
 if constexpr (UI > 0) {
   for (int i = int(tg); i < UI; i += G) {
     // The indexer's q: rope the last RD of each head, then the fp4 / 32 / ue8m0 round trip over the unit's 32 rows.
     const int n_base = i * 32 + int(sg) * 2 * PI;
-    dsv41_wqb_w<PI> wi;
-    dsv41_wqb_load<PI>(wi, (const device uint4*)w_i + n_base * 80, (const device uchar*)s_i + n_base * 40, lane);
     float acc[PI][R];
-    dsv41_wqb_dots<R, PI>(wi, xs, lane, acc);
+    if constexpr (IBITS != 0) {
+      dsv41_wqb_affine<IBITS, IGS, R, PI>(w_i, (const device bfloat*)s_i, b_i, xs, lane, n_base, acc);
+    } else {
+      dsv41_wqb_w<PI> wi;
+      dsv41_wqb_load<PI>(wi, (const device uint4*)w_i + n_base * 80, (const device uchar*)s_i + n_base * 40, lane);
+      dsv41_wqb_dots<R, PI>(wi, xs, lane, acc);
+    }
     float vals[PI];
     float amax = 0.0f;
     for (int p = 0; p < PI; ++p) {
@@ -155,17 +245,21 @@ const int i_q = int(tg) >= UI ? int(tg) : int(tg) + ((UI - int(tg) + int(G) - 1)
 if (i_q < UI + UQ) {
   dsv41_wqb_w<1> wq;
   const int n_first = (i_q - UI) * RQ + int(sg) * 2;
-  dsv41_wqb_load<1>(wq, (const device uint4*)w_q + n_first * 80, (const device uchar*)s_q + n_first * 40, lane);
+  if constexpr (BITS == 0) dsv41_wqb_load<1>(wq, (const device uint4*)w_q + n_first * 80, (const device uchar*)s_q + n_first * 40, lane);
   for (int i = i_q; i < UI + UQ; i += G) {
     const int n_base = (i - UI) * RQ + int(sg) * 2;
     dsv41_wqb_w<1> nx;
     const bool more = i + int(G) < UI + UQ;
-    if (more) {
+    if (BITS == 0 && more) {
       const int n_next = n_base + int(G) * RQ;
       dsv41_wqb_load<1>(nx, (const device uint4*)w_q + n_next * 80, (const device uchar*)s_q + n_next * 40, lane);
     }
     float acc[1][R];
-    dsv41_wqb_dots<R, 1>(wq, xs, lane, acc);
+    if constexpr (BITS != 0) {
+      dsv41_wqb_affine<BITS, GS, R, 1>(w_q, (const device bfloat*)s_q, b_q, xs, lane, n_base, acc);
+    } else {
+      dsv41_wqb_dots<R, 1>(wq, xs, lane, acc);
+    }
     float vr = 0.0f;
     for (int r = 0; r < R; ++r) {
       const float t = float(T(dsv41_wqb_sum16(acc[0][r])));
@@ -180,6 +274,6 @@ if (i_q < UI + UQ) {
       vr = float(T(h == 0 ? x1 * cs - x2 * sn : x1 * sn + x2 * cs));
     }
     if (int(j) < R) q[int(j) * NQ + n_base + int(h)] = T(vr);
-    if (more) wq = nx;
+    if (BITS == 0 && more) wq = nx;
   }
 }

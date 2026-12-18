@@ -1,12 +1,43 @@
 # Changelog
 
-## Unreleased
+## v26.12.5 — Meet NemoChonk
 
-- **EmbeddingGemma 2 processes bf16 batches faster on GB10 and the RTX 5060 Ti** — compiling four NVRTC modules increases first-load time to `/health` from about 0.8 s to 3.9 s, and restarts read them from the disk cache.
-- **Dense BF16 MoE prefill is faster on NVIDIA Blackwell (GB10, RTX 5060 Ti)**; its different reduction order can change generated text.
-- Linux can build the plugin kit and load trusted `.so` plugins when enabled, with the signer recorded as `unknown` and no quarantine prompt.
-- **A GLP control vector steers Qwen4 at launch (`--glp`) or from Model Settings.** A GGUF of per-layer directions (the [GLP spec](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md)) is projected out of each layer's output on every request — Model Settings keeps one vector per model, `--glp-alpha` sets the launch strength and `/props` reports what is armed — and a file the reader cannot apply as written, or a model that cannot take it, is refused by name instead of steered another way or served unsteered.
-- **A GGUF tensor whose byte size overflows is refused as corrupt.** It used to come back as zero bytes of data, to fail somewhere further into the load.
+![MLX-Serve v26.12.5 — NemoChonk, DeepSeek-V4.1 expert streaming from SSD, GLP steering and Thunderbolt](https://raw.githubusercontent.com/ddalcu/mlx-serve/main/media/v26.12.5/banner.png)
+
+**Mistral 5 Nano has 95 billion parameters and uses about 7 billion for each token.** Find NemoChonk Nano in **Recommended → Largest models**. Mistral’s original download weighs in at **63 GB** and fits on a Mac with **96 GB** of memory.
+
+Already have **NemoChonk Nano or Flash**? Open Mistral’s original files or an MLX conversion. Both models can call tools and reason through a problem, and the vision versions can answer questions about pictures.
+
+### Highlights
+
+- **Run DeepSeek-V4.1 even when the whole model won’t fit in RAM.** Turn on `stream_experts` to keep the original MXFP4 experts on your SSD and load just the ones needed for each token.
+- **Steer one chat at a time.** Choose a [GLP control vector](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md) in Model Settings or load it with `--glp`. Your client will see two names for the same model. Pick `<model>+glp` to apply the vector or the plain name to leave steering off. Works with Qwen4, Qwen3.8-Flash-Next and DeepSeek-V4.1.
+- **Put both Macs to work over Thunderbolt.** Two Macs now split the work inside each Qwen4 expert and run both halves in parallel. Even when the 4-bit MiniMax-H3 FL2VA video model can’t stay loaded between jobs, two 36 GB Macs can share each video generation step.
+- **Get memory back when your agent goes idle.** In our test, a 4 GB Agent Sandbox went from **4,152 MB to 710 MB** on the Mac. The sidebar now shows how much memory the VM is using and lets you stop or start it.
+- **Embed more text on NVIDIA Blackwell.** On an RTX 5060 Ti, EmbeddingGemma 2 processed 64 texts of 243 tokens each at **71,000 tokens per second**, up from **63,000**, with identical vectors.
+- **Load plugins on Linux.** You can now build the plugin kit on Linux and enable trusted `.so` plugins. Linux lists the signer as `unknown` and won’t show a quarantine prompt.
+
+### Fixes
+
+- **DeepSeek-V4.1** no longer occasionally returns a start token instead of an answer when reusing a saved prompt.
+- **Qwen4-35B-A3B's Unsloth Q8_K_XL GGUF loads.** It opens on the MLX engine with `--mlx-gguf` even though its attention is stored in BF16, and the built-in llama.cpp (now b13435) reads its `qwen4` tokenizer.
+
+### Before you upgrade
+
+| If you use | What’s changed |
+|---|---|
+| Thunderbolt clusters | Update all Macs together. Pairing removes the selected ports from Thunderbolt Bridge and doesn’t add them back automatically. |
+| GB10 or RTX 5060 Ti | EmbeddingGemma 2’s first load takes about 3.9 seconds instead of 0.8 while it compiles kernels. Restarts use the disk cache. Faster BF16 mixture-of-experts prompt processing can change generated text. |
+| `/v1/completions` | In `top_logprobs`, fragments of a character now appear as `bytes:\xNN` so clients keep every alternative for text such as Hindi, Korean and emoji. |
+| GGUF files | The loader now rejects corrupt files whose tensor sizes overflow. |
+
+### Thank you
+
+**Thank you to the 17 [contributors](https://github.com/ddalcu/mlx-serve/graphs/contributors) whose pull requests went into this release.** You brought NemoChonk to MLX-Serve, made large models fit on smaller Macs and sped up inference on NVIDIA cards.
+
+@alber70g, @AsyncAlchemist, @chrisvil, @davidtai, @ddalcu, @dmumber, @elkaix, @ivanfioravanti, @janag0uda, @joshuaswarren, @jsirish, @msuiche, @STRML, @Teejer, @thoro, @trigger2k20, and @zjinh
+
+Thank you to everyone who reported bugs, shared model files, reviewed changes and tested fixes on your own machines.
 
 ---
 

@@ -43,6 +43,11 @@ pub const CTRL_TOOL_OPEN = "<ctrl3>";
 pub const CTRL_TOOL_CLOSE = "<ctrl4>";
 pub const CTRL_TURN_END = "<ctrl100>";
 
+pub const MISTRAL_THINK_OPEN = "[THINK]";
+pub const MISTRAL_THINK_CLOSE = "[/THINK]";
+pub const MISTRAL_TOOL_OPEN = "[TOOL_CALLS]";
+pub const MISTRAL_ARGS_SEP = "[ARGS]";
+
 /// The FIRST unclosed think/thought opener: the earliest `<|channel>thought`,
 /// `<think>`, or `<ctrl1>` in `text` with no matching close tag anywhere after it.
 /// Gemma 4 opens a NEW thought channel at the very end of a prose turn (its
@@ -68,6 +73,14 @@ pub fn lastUnclosedThinkOpen(text: []const u8, dialect: ?Dialect) ?TrailingThink
                 TagAt{ .pos = p, .len = CTRL_THINK_CLOSE.len }
             else
                 null,
+            .mistral => blk: {
+                var k = o.after;
+                while (std.mem.indexOfPos(u8, text, k, MISTRAL_THINK_CLOSE)) |p| {
+                    if (!thinkCloseIsToolCallPayload(text, p)) break :blk TagAt{ .pos = p, .len = MISTRAL_THINK_CLOSE.len };
+                    k = p + MISTRAL_THINK_CLOSE.len;
+                }
+                break :blk null;
+            },
         };
         if (close) |c| {
             // This block IS closed — keep scanning past its close.
@@ -128,12 +141,14 @@ pub fn isPartialSuffixedTag(text: []const u8, comptime base: []const u8) bool {
 pub fn thinkOpenTagLenAt(text: []const u8) ?usize {
     if (suffixedTagLenAt(text, "<think")) |l| return l;
     if (std.mem.startsWith(u8, text, CTRL_THINK_OPEN)) return CTRL_THINK_OPEN.len;
+    if (std.mem.startsWith(u8, text, MISTRAL_THINK_OPEN)) return MISTRAL_THINK_OPEN.len;
     return null;
 }
 
 pub fn thinkCloseTagLenAt(text: []const u8) ?usize {
     if (suffixedTagLenAt(text, "</think")) |l| return l;
     if (std.mem.startsWith(u8, text, CTRL_THINK_CLOSE)) return CTRL_THINK_CLOSE.len;
+    if (std.mem.startsWith(u8, text, MISTRAL_THINK_CLOSE)) return MISTRAL_THINK_CLOSE.len;
     return null;
 }
 
@@ -149,6 +164,9 @@ pub fn indexOfThinkOpenTag(text: []const u8, from: usize) ?TagAt {
     }
     if (std.mem.indexOfPos(u8, text, from, CTRL_THINK_OPEN)) |p| {
         if (best == null or p < best.?.pos) best = .{ .pos = p, .len = CTRL_THINK_OPEN.len };
+    }
+    if (std.mem.indexOfPos(u8, text, from, MISTRAL_THINK_OPEN)) |p| {
+        if (best == null or p < best.?.pos) best = .{ .pos = p, .len = MISTRAL_THINK_OPEN.len };
     }
     return best;
 }
@@ -173,6 +191,15 @@ pub fn indexOfThinkCloseTag(text: []const u8, from: usize) ?TagAt {
             break;
         }
         j = p + CTRL_THINK_CLOSE.len;
+    }
+    var k = from;
+    while (std.mem.indexOfPos(u8, text, k, MISTRAL_THINK_CLOSE)) |p| {
+        if (best != null and p >= best.?.pos) break;
+        if (!thinkCloseIsToolCallPayload(text, p)) {
+            best = .{ .pos = p, .len = MISTRAL_THINK_CLOSE.len };
+            break;
+        }
+        k = p + MISTRAL_THINK_CLOSE.len;
     }
     return best;
 }
@@ -227,6 +254,24 @@ fn thinkCloseIsToolCallPayload(text: []const u8, pos: usize) bool {
             if (c >= pos) return true;
         }
     }
+    if (std.mem.indexOf(u8, text[0..pos], MISTRAL_TOOL_OPEN) != null) {
+        var i: usize = 0;
+        while (std.mem.indexOfPos(u8, text[0..pos], i, MISTRAL_TOOL_OPEN)) |o| {
+            const body = o + MISTRAL_TOOL_OPEN.len;
+            const limit = std.mem.indexOfPos(u8, text[0..pos], body, MISTRAL_TOOL_OPEN) orelse pos;
+            if (std.mem.indexOfScalarPos(u8, text[0..limit], body, '{')) |b| {
+                const header = text[body..b];
+                if (header.len <= 144 and std.mem.indexOfScalar(u8, header, '\n') == null) {
+                    if (@import("../tools/json_infer.zig").balancedJsonObject(text[b..])) |obj| {
+                        if (b + obj.len > pos) return true;
+                        i = b + obj.len;
+                        continue;
+                    }
+                }
+            }
+            i = body;
+        }
+    }
     return false;
 }
 
@@ -252,12 +297,17 @@ pub fn partialThinkCloseSuffixLen(buf: []const u8, dialect: ?Dialect) usize {
     var i = buf.len;
     while (i > window_start) {
         i -= 1;
-        if (buf[i] != '<') continue;
-        const tail = buf[i..];
-        if (allow_think and isPartialSuffixedTag(tail, "</think")) return tail.len;
-        if (allow_gemma and tail.len < "<channel|>".len and std.mem.startsWith(u8, "<channel|>", tail)) return tail.len;
-        if (allow_gemma and tail.len < "<|channel>thought".len and std.mem.startsWith(u8, "<|channel>thought", tail)) return tail.len;
-        if (allow_think and tail.len < CTRL_THINK_CLOSE.len and std.mem.startsWith(u8, CTRL_THINK_CLOSE, tail)) return tail.len;
+        const c = buf[i];
+        if (c == '<') {
+            const tail = buf[i..];
+            if (allow_think and isPartialSuffixedTag(tail, "</think")) return tail.len;
+            if (allow_gemma and tail.len < "<channel|>".len and std.mem.startsWith(u8, "<channel|>", tail)) return tail.len;
+            if (allow_gemma and tail.len < "<|channel>thought".len and std.mem.startsWith(u8, "<|channel>thought", tail)) return tail.len;
+            if (allow_think and tail.len < CTRL_THINK_CLOSE.len and std.mem.startsWith(u8, CTRL_THINK_CLOSE, tail)) return tail.len;
+        } else if (allow_think and c == '[') {
+            const tail = buf[i..];
+            if (tail.len < MISTRAL_THINK_CLOSE.len and std.mem.startsWith(u8, MISTRAL_THINK_CLOSE, tail)) return tail.len;
+        }
     }
     return 0;
 }
@@ -460,6 +510,7 @@ pub fn stripPostCloseMarkers(raw: []const u8, dialect: ?Dialect) []const u8 {
 
 /// Tag length when `text` ENDS with a complete think-close tag.
 fn endsWithThinkCloseTag(text: []const u8) ?usize {
+    if (std.mem.endsWith(u8, text, MISTRAL_THINK_CLOSE)) return MISTRAL_THINK_CLOSE.len;
     if (text.len == 0 or text[text.len - 1] != '>') return null;
     const lt = std.mem.lastIndexOfScalar(u8, text, '<') orelse return null;
     const l = thinkCloseTagLenAt(text[lt..]) orelse return null;
@@ -468,6 +519,7 @@ fn endsWithThinkCloseTag(text: []const u8) ?usize {
 
 /// Tag length when `text` ENDS with a complete think-open tag.
 fn endsWithThinkOpenTag(text: []const u8) ?usize {
+    if (std.mem.endsWith(u8, text, MISTRAL_THINK_OPEN)) return MISTRAL_THINK_OPEN.len;
     if (text.len == 0 or text[text.len - 1] != '>') return null;
     const lt = std.mem.lastIndexOfScalar(u8, text, '<') orelse return null;
     const l = thinkOpenTagLenAt(text[lt..]) orelse return null;
@@ -532,6 +584,7 @@ pub fn modelThinkOpener(channel_armed: bool, token_text: []const u8, dialect: ?D
         const trimmed = std.mem.trimEnd(u8, token_text, "\n");
         if (std.mem.eql(u8, trimmed, "<think>")) return "<think>";
         if (std.mem.eql(u8, trimmed, CTRL_THINK_OPEN)) return CTRL_THINK_OPEN;
+        if (std.mem.eql(u8, trimmed, MISTRAL_THINK_OPEN)) return MISTRAL_THINK_OPEN;
     }
     if ((dialect == null or dialect == .inkling) and std.mem.eql(u8, token_text, INKLING_THINKING_TAG)) return INKLING_THINKING_TAG;
     if ((dialect == null or dialect == .gemma) and channel_armed and std.mem.eql(u8, token_text, "thought")) return "<|channel>thought";
@@ -576,6 +629,7 @@ pub const ThinkTailClass = union(enum) {
     bare,
     suffixed: []const u8,
     ctrl,
+    mistral,
     none,
 };
 
@@ -585,6 +639,7 @@ pub fn promptThinkTailClass(tail: []const u8) ThinkTailClass {
         const tag = trimmed_tail[trimmed_tail.len - l ..];
         if (std.mem.eql(u8, tag, BARE_THINK_OPENER)) return .bare;
         if (std.mem.eql(u8, tag, CTRL_THINK_OPEN)) return .ctrl;
+        if (std.mem.eql(u8, tag, MISTRAL_THINK_OPEN)) return .mistral;
         return .{ .suffixed = tag["<think:".len .. tag.len - 1] };
     }
     return .none;
@@ -642,6 +697,7 @@ pub fn contentChannelTail(tpl: []const u8, rendered: []const u8, allow_channel_c
         }
     }
     if (std.mem.endsWith(u8, tail, CTRL_THINK_OPEN)) return CTRL_THINK_CLOSE;
+    if (std.mem.endsWith(u8, tail, MISTRAL_THINK_OPEN)) return MISTRAL_THINK_CLOSE;
     if (promptTailOpensThink(tail)) return "</think>";
     return "";
 }

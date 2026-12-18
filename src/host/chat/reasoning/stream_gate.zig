@@ -11,6 +11,9 @@ const CTRL_THINK_OPEN = @import("think_tags.zig").CTRL_THINK_OPEN;
 const CTRL_THINK_CLOSE = @import("think_tags.zig").CTRL_THINK_CLOSE;
 const CTRL_TOOL_OPEN = @import("think_tags.zig").CTRL_TOOL_OPEN;
 const CTRL_TOOL_CLOSE = @import("think_tags.zig").CTRL_TOOL_CLOSE;
+const MISTRAL_THINK_OPEN = @import("think_tags.zig").MISTRAL_THINK_OPEN;
+const MISTRAL_THINK_CLOSE = @import("think_tags.zig").MISTRAL_THINK_CLOSE;
+const MISTRAL_TOOL_OPEN = @import("think_tags.zig").MISTRAL_TOOL_OPEN;
 const isPartialSuffixedTag = @import("think_tags.zig").isPartialSuffixedTag;
 const thinkOpenTagLenAt = @import("think_tags.zig").thinkOpenTagLenAt;
 const indexOfThinkOpenTag = @import("think_tags.zig").indexOfThinkOpenTag;
@@ -65,6 +68,7 @@ pub fn endsWithPartialThinkOpen(buf: []const u8) bool {
     return endsWithPartialThinkOpenAt(buf, std.mem.lastIndexOfScalar(u8, buf, '<'), null);
 }
 
+/// `last_lt` is the index of the last `<` in `buf`.
 pub fn endsWithPartialThinkOpenAt(buf: []const u8, last_lt: ?usize, dialect: ?Dialect) bool {
     if (dialect == null or dialect == .gemma) {
         const tag = "<|channel>thought";
@@ -74,7 +78,7 @@ pub fn endsWithPartialThinkOpenAt(buf: []const u8, last_lt: ?usize, dialect: ?Di
         }
     }
     if (dialect == null or isBareThinkDialect(dialect)) {
-        for ([_][]const u8{ "<think>", CTRL_THINK_OPEN }) |tag| {
+        for ([_][]const u8{ "<think>", CTRL_THINK_OPEN, MISTRAL_THINK_OPEN }) |tag| {
             var l = @min(buf.len, tag.len - 1);
             while (l > 0) : (l -= 1) {
                 if (std.mem.endsWith(u8, buf, tag[0..l])) return true;
@@ -133,6 +137,9 @@ pub fn streamShouldBufferForTools(buf: []const u8) bool {
     if (std.mem.indexOf(u8, buf, CTRL_TOOL_OPEN) != null) return true;
     if (std.mem.indexOf(u8, buf, CTRL_TOOL_CLOSE) != null) return true;
 
+    // Mistral v11+ / v15 tool calls (`[TOOL_CALLS]<name>[ARGS]{...}`).
+    if (std.mem.indexOf(u8, buf, MISTRAL_TOOL_OPEN) != null) return true;
+
     // Muse-Glimmer ATEM: everything from the wrapper on is call payload.
     if (std.mem.indexOf(u8, buf, "<atem:") != null) return true;
     // Muse segment-header hold: between <|start|> and <|message|> only the
@@ -186,6 +193,9 @@ fn tailHoldsForTools(buf: []const u8) bool {
         "<functio", "<function",
         // Control-tag tool calls (`<ctrl3>`, `<ctrl4>`): complete prefix ladder
         "<c",       "<ct",       "<ctr",      "<ctrl",     "<ctrl3",    "<ctrl4",
+        // Mistral tool calls (`[TOOL_CALLS]`): complete prefix ladder from `[T`
+        "[T",       "[TO",       "[TOO",      "[TOOL",     "[TOOL_",    "[TOOL_C",
+        "[TOOL_CA", "[TOOL_CAL", "[TOOL_CALL", "[TOOL_CALLS",
         // Muse ATEM (a fused multi-char BPE fragment can end mid-marker)
         "<a",        "<at",        "<ate",
         "<atem",    "<atem:",
@@ -232,10 +242,11 @@ pub const ReasoningScan = struct {
     /// Past every marker and the 32-byte partial-close window a stream holds back.
     const window: usize = 64;
 
-    /// No tag has whitespace, `=` or a digit after its `<`: `a < b`, `i <= n` and `<5` settle at once.
+    /// No tag has whitespace, `=` or a digit after its `<`; `[` opens only `[THINK]`/`[/THINK]`/`[TOOL_CALLS]`.
     fn noTagAt(buf: []const u8, lt: usize) bool {
         if (lt + 1 >= buf.len) return false;
         const c = buf[lt + 1];
+        if (buf[lt] == '[') return c != 'T' and c != '/';
         return std.ascii.isWhitespace(c) or c == '=' or std.ascii.isDigit(c);
     }
 
@@ -245,10 +256,10 @@ pub const ReasoningScan = struct {
 
     pub fn reasoning(self: *ReasoningScan, buf: []const u8, opened: bool) ?[]const u8 {
         if (buf.len < self.len or opened != self.opened) self.* = .{ .dialect = self.dialect, .opened = opened };
-        // Only the latest `<` that may open a tag matters: tag characters never include `<`.
+        // Only the latest `<` or `[` that may open a tag matters.
         var new_live = false;
         var i = self.len;
-        while (std.mem.indexOfScalarPos(u8, buf, i, '<')) |p| : (i = p + 1) if (!noTagAt(buf, p)) {
+        while (std.mem.indexOfAnyPos(u8, buf, i, "<[")) |p| : (i = p + 1) if (!noTagAt(buf, p)) {
             self.live_lt = p;
             new_live = true;
         };
@@ -307,7 +318,7 @@ pub const ToolScan = struct {
     /// Bytes examined by the last call; test-visible.
     last_scan_span: usize = 0,
 
-    const settling = [_][]const u8{ "<|tool_call", INKLING_INVOKE_TAG, "<｜DSML｜", "</｜DSML｜", CTRL_TOOL_OPEN, CTRL_TOOL_CLOSE, "<atem:", FUNCTION_CALLS_TAG };
+    const settling = [_][]const u8{ "<|tool_call", INKLING_INVOKE_TAG, "<｜DSML｜", "</｜DSML｜", CTRL_TOOL_OPEN, CTRL_TOOL_CLOSE, MISTRAL_TOOL_OPEN, "<atem:", FUNCTION_CALLS_TAG };
     const changing = [_][]const u8{ MUSE_START_TAG, HARMONY_CHANNEL_TAG, INKLING_END_TAG, INKLING_MODEL_TAG, INKLING_TEXT_TAG, "<function" };
     /// Longest marker plus the terminator byte `<tool` and `<invoke` are judged by.
     const overlap: usize = blk: {
@@ -328,7 +339,7 @@ pub const ToolScan = struct {
         if (buf[0] == '{' and std.mem.indexOfPos(u8, buf, from, "\"name\"") != null) self.held = true;
         var i = from;
         while (!self.held and !self.unsettled) : (i += 1) {
-            i = std.mem.indexOfScalarPos(u8, buf, i, '<') orelse break;
+            i = std.mem.indexOfAnyPos(u8, buf, i, "<[") orelse break;
             self.note(buf[i..]);
         }
         self.checked_upto = buf.len;
@@ -568,6 +579,7 @@ pub const ThinkScan = struct {
         for (.{
             "<|channel>thought", "<channel|>",        "tool_call",
             CTRL_THINK_OPEN,     CTRL_THINK_CLOSE,    CTRL_TOOL_OPEN,
+            MISTRAL_THINK_OPEN,  MISTRAL_THINK_CLOSE, MISTRAL_TOOL_OPEN,
             HARMONY_START_TAG,   HARMONY_CHANNEL_TAG, HARMONY_MSG_TAG,
             HARMONY_END_TAG,     HARMONY_RETURN_TAG,  MUSE_EOM_TAG,
             MUSE_EOT_TAG,        INKLING_END_TAG,
@@ -593,7 +605,9 @@ pub const ThinkScan = struct {
             (tail.len < "<|channel>thought".len and std.mem.startsWith(u8, "<|channel>thought", tail)) or
             (tail.len < "<channel|>".len and std.mem.startsWith(u8, "<channel|>", tail)) or
             (tail.len < CTRL_THINK_OPEN.len and std.mem.startsWith(u8, CTRL_THINK_OPEN, tail)) or
-            (tail.len < CTRL_THINK_CLOSE.len and std.mem.startsWith(u8, CTRL_THINK_CLOSE, tail));
+            (tail.len < CTRL_THINK_CLOSE.len and std.mem.startsWith(u8, CTRL_THINK_CLOSE, tail)) or
+            (tail.len < MISTRAL_THINK_OPEN.len and std.mem.startsWith(u8, MISTRAL_THINK_OPEN, tail)) or
+            (tail.len < MISTRAL_THINK_CLOSE.len and std.mem.startsWith(u8, MISTRAL_THINK_CLOSE, tail));
         return if (growing) @min(lt, substr_from) else substr_from;
     }
 
@@ -605,12 +619,12 @@ pub const ThinkScan = struct {
             const from = self.resumeFrom(buf);
             self.last_scan_span = buf.len - from;
             const win = buf[from..];
-            if (std.mem.lastIndexOfScalar(u8, win, '<')) |rel| self.last_lt = from + rel;
+            if (std.mem.lastIndexOfAny(u8, win, "<[")) |rel| self.last_lt = from + rel;
             if (std.mem.lastIndexOf(u8, win, "<|channel>thought")) |rel|
                 self.last_channel_thought = from + rel;
             if (std.mem.lastIndexOf(u8, win, "<channel|>")) |rel|
                 self.last_channel_close = from + rel;
-            if (!self.saw_tool_marker and (std.mem.indexOf(u8, win, "tool_call") != null or std.mem.indexOf(u8, win, CTRL_TOOL_OPEN) != null))
+            if (!self.saw_tool_marker and (std.mem.indexOf(u8, win, "tool_call") != null or std.mem.indexOf(u8, win, CTRL_TOOL_OPEN) != null or std.mem.indexOf(u8, win, MISTRAL_TOOL_OPEN) != null))
                 self.saw_tool_marker = true;
             // The open scan takes the FULL buffer with a start offset: it
             // consults nothing before the match, but a windowed slice would
@@ -700,6 +714,7 @@ pub fn streamThinkGateScan(
     const pos0_partial_think = !think_closed and buf.len > 0 and
         (std.mem.startsWith(u8, "<think>", buf) or
             std.mem.startsWith(u8, CTRL_THINK_OPEN, buf) or
+            std.mem.startsWith(u8, MISTRAL_THINK_OPEN, buf) or
             isPartialSuffixedTag(buf, "<think"));
     const has_thinking = ((enable_thinking or prompt_opened_think) and !think_closed) or
         (allow_gemma and (scan.last_channel_thought != null or (std.mem.startsWith(u8, buf, "<|channel>") and buf.len < 18))) or
@@ -1578,6 +1593,9 @@ const tool_corpus = [_][]const u8{
     "prose </｜DSML｜invoke> x",
     "prose <｜DS",
     "<ctrl3>{\"name\":\"f\"}<ctrl4>",
+    "[THINK]plan[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\"}",
+    "[THINK]plan[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\"}",
+    "prose ending in [TOOL_CA",
     "<atem:function_calls>x",
     "<function name=\"get\">{}</function>",
     "<functional programming> is prose, <function> too, <function=x>",
@@ -1620,6 +1638,7 @@ test "ToolScan: random marker soup matches the fresh tool gate" {
         "<tool",       "<tool_call>",     "_",              ">",           " ",            "kit",
         "<|tool_call", "<|tool_ca",       "<invoke",        "<invo",       "<function",    "<function_calls>",
         " name=\"f\"", "<｜DSML｜",         "</｜DSML｜",       "<｜DS",        "<ctrl3>",      "<ctrl4>",
+        "[TOOL_CALLS]", "[TOOL_CA",       "[ARGS]",          "[",
         "<atem:",      "<|start|>",       "<|channel|>",    "<|message|>", " to=",         "functions.x",
         "self",        INKLING_END_TAG,   INKLING_MODEL_TAG, INKLING_TEXT_TAG, INKLING_INVOKE_TAG, "bash",
         "{",           "\"name\"",        "<",              "|",           "\n",           "a run of ordinary prose that outlasts the window ",
@@ -1683,6 +1702,8 @@ const reasoning_corpus = [_][]const u8{
     INKLING_THINKING_TAG ++ long_prose ++ long_prose ++ "\n",
     long_prose ++ "a < b and c<d " ++ long_prose ++ long_prose ++ "\t\n",
     "<think>" ++ long_prose ++ "<tool_call>{\"name\":\"f\"}</tool_call>" ++ long_prose ++ long_prose,
+    "[THINK]" ++ long_prose ++ long_prose ++ "[/THINK]" ++ long_prose,
+    "[THINK]" ++ long_prose ++ "[TOOL_CALLS]f[ARGS]{\"a\":\"[/THINK]\"}" ++ long_prose,
 } ++ tool_corpus;
 
 test "ReasoningScan: matches the fresh split under every chunking" {
@@ -1707,6 +1728,7 @@ test "ReasoningScan: random marker soup with long prose matches the fresh split"
         "<|eom|>",           " to=self",          "assistant",        INKLING_END_TAG,  INKLING_THINKING_TAG, "<tool_call>",
         "<",                 " ",                 "\n",               "\t",             "x",          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         long_prose,          long_prose,          long_prose,         " \n ",           "<ctrl1>",    "<ctrl2>",
+        "[THINK]",           "[/THINK]",          "[TOOL_CALLS]",     "[ARGS]",           "[",          "[T",
         "a < b",             "i <= n",            "<5",               "<\n",           "<=",         "x<",
     };
     const a = testing.allocator;

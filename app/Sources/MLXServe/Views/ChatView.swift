@@ -986,7 +986,10 @@ struct ChatSidebar: View {
     var body: some View {
         VStack(spacing: 0) {
             conversationsSidebar
-            UsageStrip(usage: appState.server.usage) { appState.showUsageDashboard() }
+            UsageStrip(usage: appState.server.usage,
+                       sandboxOn: AgentSandbox.resolveEnabled(requested: appState.serverOptions.sandbox.enabled)) {
+                appState.showUsageDashboard()
+            }
         }
     }
 

@@ -11,7 +11,7 @@ threadgroup T Ks[2][KT * DK];
 const int l = int(threadgroup_position_in_grid.y);
 const int kt = int(threadgroup_position_in_grid.x);
 const int wp = meta[0], W = meta[1], Wk = meta[2], K = meta[3];
-const int H = q_shape[1];
+constexpr int H = 4 * HS;
 const int D = q_shape[2];
 const int NK = W + K;
 const uint lid = thread_index_in_threadgroup;
@@ -55,21 +55,18 @@ const int steps = D / DK;
 fetch(0);
 store(0);
 threadgroup_barrier(mem_flags::mem_threadgroup);
-for (int ds = 0; ds < steps; ds++) {
+for (int ds = 0; ds + 1 < steps; ds++) {
   const int buf = ds & 1;
-  const bool more = ds + 1 < steps;
-  if (more) fetch(ds + 1);
+  fetch(ds + 1);
   tensor<threadgroup T, dextents<int, 2>, tensor_inline> Bt(Ks[buf], dextents<int, 2>(DK, KT));
-  if (more) {
-    auto qa = Q.template slice<DK, HS>(ds * DK, int(sg) * HS);
-    op.run(qa, Bt, cT);
-  } else {
-    auto qa = Qt.template slice<DK, HS>(0, int(sg) * HS);
-    op.run(qa, Bt, cT);
-  }
-  if (more) store(buf ^ 1);
+  auto qa = Q.template slice<DK, HS>(ds * DK, int(sg) * HS);
+  op.run(qa, Bt, cT);
+  store(buf ^ 1);
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
+tensor<threadgroup T, dextents<int, 2>, tensor_inline> last(Ks[(steps - 1) & 1], dextents<int, 2>(DK, KT));
+auto tail = Qt.template slice<DK, HS>(0, int(sg) * HS);
+op.run(tail, last, cT);
 tensor<device float, dextents<int, 2>, tensor_inline> S((device float*)(s + size_t(l) * H * NK), dextents<int, 2>(NK, H));
 auto so = S.template slice<KT, HS>(kt * KT, int(sg) * HS);
 cT.store(so);

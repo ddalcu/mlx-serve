@@ -109,9 +109,30 @@ pub const Pack = struct {
         for (codes) |*c| c.* = (@as(u8, p.rnd.random().int(u1)) << 7) | (@as(u8, p.rnd.random().intRangeAtMost(u8, 6, 8)) << 3) | p.rnd.random().int(u3);
         shape[lead.len] = in / 4;
         try p.put(try std.fmt.bufPrint(&buf, "{s}.weight", .{base}), "U32", shape[0 .. lead.len + 1], codes);
+        try p.e8m0(base, lead, in, 0);
+    }
+
+    /// `<base>.weight` `[lead..., in]` as MXFP4 (the release's routed experts): e2m1 codes eight to a u32 word with
+    /// one e8m0 scale per 32 inputs (`<base>.scales`, U8), values about `±sqrt(3 / in)`.
+    pub fn mxfp4(p: *Pack, base: []const u8, lead: []const u64, in: u64) !void {
+        var buf: [160]u8 = undefined;
+        var shape: [4]u64 = undefined;
+        @memcpy(shape[0..lead.len], lead);
+        const codes = try p.a.alloc(u8, count(lead) * in / 2);
+        p.rnd.random().bytes(codes);
+        shape[lead.len] = in / 8;
+        try p.put(try std.fmt.bufPrint(&buf, "{s}.weight", .{base}), "U32", shape[0 .. lead.len + 1], codes);
+        try p.e8m0(base, lead, in, -1);
+    }
+
+    /// `<base>.scales` `[lead..., in / 32]`: e8m0 scales about `sqrt(3 / in) * 2^shift`.
+    fn e8m0(p: *Pack, base: []const u8, lead: []const u64, in: u64, shift: i32) !void {
+        var buf: [160]u8 = undefined;
+        var shape: [4]u64 = undefined;
+        @memcpy(shape[0..lead.len], lead);
         const amp: f32 = @sqrt(3.0 / @as(f32, @floatFromInt(in)));
-        const sc = try p.a.alloc(u8, rows * in / 32);
-        for (sc) |*e| e.* = @intCast(127 + @as(i32, @intFromFloat(@round(@log2(amp)))) + p.rnd.random().intRangeAtMost(i32, -1, 0));
+        const sc = try p.a.alloc(u8, count(lead) * in / 32);
+        for (sc) |*e| e.* = @intCast(127 + shift + @as(i32, @intFromFloat(@round(@log2(amp)))) + p.rnd.random().intRangeAtMost(i32, -1, 0));
         shape[lead.len] = in / 32;
         try p.put(try std.fmt.bufPrint(&buf, "{s}.scales", .{base}), "U8", shape[0 .. lead.len + 1], sc);
     }

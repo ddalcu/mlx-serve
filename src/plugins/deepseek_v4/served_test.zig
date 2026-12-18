@@ -1103,7 +1103,8 @@ fn sameValues(g: *ops.Graph, x: Array, y: Array) !bool {
 
 /// DSpark rounds through the generator (the fixture's peaked head makes drafts agree: rounds accept none, some and
 /// all) on `machine`: each round's tokens, accepted drafts, next token and position equal the legacy shell's (the
-/// tape); at least `min_accepted` drafts accepted over the run.
+/// tape); at least `min_accepted` drafts accepted over the run. Seeded DeepSeek rounds keep the legacy categorical
+/// draw chain (`stochasticVerdict` skips the Gumbel-Max kernel for them), so the seeded tapes are the legacy shell's too.
 fn expectDspark(comptime P: type, machine: std.Io, files: []const sdk.fixture.File, sampling: SamplingParams, min_accepted: u64, tape: []const u8) !void {
     if (mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
@@ -1132,7 +1133,10 @@ fn expectDspark(comptime P: type, machine: std.Io, files: []const sdk.fixture.Fi
     defer gen.deinit(a);
     try testing.expect(gen.dspark_enabled);
     // The tapes' rounds were recorded under the logistic calibration prior.
-    if (gen.dspark_pol) |*pol| pol.calib.head = false;
+    if (gen.dspark_pol) |*pol| {
+        pol.calib.head = false;
+        pol.calib_tail.head = false;
+    }
     // Each round as `[tokens..., accepted drafts, next token, position]`.
     var rec: [16]u32 = undefined;
     for (0..16) |_| {

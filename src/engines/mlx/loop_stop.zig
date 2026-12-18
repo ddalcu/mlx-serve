@@ -86,15 +86,17 @@ fn toolCallHoldsCut(slot: *Slot, gen: *Generator, tier: generate_mod.DegenerateT
     return slot.tool_call_opened;
 }
 
-const LoopAction = enum { cut, close_thought };
+const LoopAction = enum { cut, close_thought, accept_pending_close };
 
 /// A loop convicted INSIDE an open think block is recoverable once per request:
-/// commit the bound's early-stop line + closer and let the model answer. Anything
-/// else (answer-side loop, second loop, no room, no bound) keeps the ordinary cut.
-fn loopRecoveryAction(tb: ?*generate_mod.ThinkBound, ids: []const u32, completion_tokens: u32, max_tokens: u32) LoopAction {
+/// if the pending token already closes the thought, let it commit; otherwise commit
+/// the bound's early-stop line + closer and let the model answer. Anything else
+/// (answer-side loop, second loop, no room, no bound) keeps the ordinary cut.
+fn loopRecoveryAction(tb: ?*generate_mod.ThinkBound, ids: []const u32, pending: ?u32, completion_tokens: u32, max_tokens: u32) LoopAction {
     const b = tb orelse return .cut;
     b.observe(ids);
     if (b.fired or !b.in_think) return .cut;
+    if (!b.inThinkAfter(pending)) return .accept_pending_close;
     if (!generate_mod.forcedBoundaryCanContinue(completion_tokens, max_tokens, b.forced.len + 1)) return .cut;
     return .close_thought;
 }
@@ -132,13 +134,22 @@ pub fn loopGuardTick(sch: *Scheduler, slot: *Slot, gen: *Generator) !bool {
                 .refused => {},
             }
         }
-        if (loopRecoveryAction(gen.sampling.think_bound, gen.generated_ids.items, gen.completion_tokens, gen.max_tokens) == .close_thought) {
-            log.warn("[loop-recover] repetition loop inside the thought at {d} generated tokens; closing it\n", .{gen.generated_ids.items.len});
-            const tb = gen.sampling.think_bound.?;
-            tb.fired = true;
-            _ = try commitForcedTick(sch, slot, gen, tb.forced, .think_bound);
-            return true;
-        }
+        if (gen.sampling.think_bound) |tb| switch (loopRecoveryAction(tb, gen.generated_ids.items, try gen.upcomingToken(), gen.completion_tokens, gen.max_tokens)) {
+            .close_thought => {
+                log.warn("[loop-recover] repetition loop inside the thought at {d} generated tokens; closing it\n", .{gen.generated_ids.items.len});
+                tb.fired = true;
+                _ = try commitForcedTick(sch, slot, gen, tb.forced, .think_bound);
+                return true;
+            },
+            .accept_pending_close => {
+                log.warn("[loop-recover] repetition loop inside the thought at {d} generated tokens; pending closer commits naturally\n", .{gen.generated_ids.items.len});
+                tb.fired = true;
+                gen.loop_guard_start = gen.generated_ids.items.len;
+                gen.syncThinkingTemperature();
+                break :cut;
+            },
+            .cut => {},
+        };
         var stop = relative_stop;
         stop.trim_start += loop_guard_start;
         // Never cut silently: the php.html post-mortem took log
@@ -333,12 +344,15 @@ test "loop recovery: a loop inside an open think block closes the thought once" 
     try ids.appendSlice(testing.allocator, &[_]u32{ 5, 6 });
     for (0..generate_mod.degenerate_loop_min_span / 3 + 1) |_| try ids.appendSlice(testing.allocator, &[_]u32{ 101, 102, 103 });
 
-    try testing.expectEqual(LoopAction.close_thought, loopRecoveryAction(&tb, ids.items, 400, 4096));
+    try testing.expectEqual(LoopAction.close_thought, loopRecoveryAction(&tb, ids.items, 104, 400, 4096));
+    // A pending natural closer commits directly instead of cutting or appending the early-stop line after it.
+    try testing.expectEqual(LoopAction.accept_pending_close, loopRecoveryAction(&tb, ids.items, CLOSE, 400, 4096));
     // No room to close the thought: the ordinary cut.
-    try testing.expectEqual(LoopAction.cut, loopRecoveryAction(&tb, ids.items, 4095, 4096));
+    try testing.expectEqual(LoopAction.cut, loopRecoveryAction(&tb, ids.items, 104, 4095, 4096));
     // Once fired, a second loop is cut.
     tb.fired = true;
-    try testing.expectEqual(LoopAction.cut, loopRecoveryAction(&tb, ids.items, 400, 4096));
+    try testing.expectEqual(LoopAction.cut, loopRecoveryAction(&tb, ids.items, 104, 400, 4096));
+    try testing.expectEqual(LoopAction.cut, loopRecoveryAction(&tb, ids.items, CLOSE, 400, 4096));
 }
 
 test "loop recovery: an answer-side loop and an unarmed request are still cut" {
@@ -347,8 +361,8 @@ test "loop recovery: an answer-side loop and an unarmed request are still cut" {
     const forced = [_]u32{ 30, CLOSE, 32 };
     var tb = generate_mod.ThinkBound{ .budget = std.math.maxInt(u32), .opener_id = OPEN, .closer_id = CLOSE, .forced = &forced, .in_think = true };
     const closed = [_]u32{ 5, 6, CLOSE, 7, 8 };
-    try testing.expectEqual(LoopAction.cut, loopRecoveryAction(&tb, &closed, 5, 4096));
-    try testing.expectEqual(LoopAction.cut, loopRecoveryAction(null, &closed, 5, 4096));
+    try testing.expectEqual(LoopAction.cut, loopRecoveryAction(&tb, &closed, 9, 5, 4096));
+    try testing.expectEqual(LoopAction.cut, loopRecoveryAction(null, &closed, 9, 5, 4096));
 }
 
 test "a recurring-span cut does not yield to tool markup inside the thought" {

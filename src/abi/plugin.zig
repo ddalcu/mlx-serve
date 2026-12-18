@@ -167,19 +167,20 @@ pub const Caps = packed struct(u64) {
     /// runs them as it likes (a batched trunk over the group). A prompt alone forwards as usual.
     batches_prefill: bool = false,
     /// The load applies its model dir's GLP control vector (`--glp` or the saved one, `sdk/weights/glp.zig` `launchFor`)
-    /// at `residual_stream_post_layer` and fails when it does not fit. Without it the host refuses a model that has a
-    /// vector armed, by name, before reading a weight: never served bare.
+    /// at its hook site (`residual_stream_post_layer` or `hc_fold_pre_engram`) and fails when it does not fit, and
+    /// steers only a forward that asks (`Forward.steered`). Without it the host refuses a model that has a vector
+    /// armed, by name, before reading a weight.
     glp: bool = false,
     _: u26 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
-pub const ReasoningDialect = enum(u8) { unset, think_tags, gemma_channel, harmony, muse, inkling, content_thinking, ctrl_tags };
+pub const ReasoningDialect = enum(u8) { unset, think_tags, gemma_channel, harmony, muse, inkling, content_thinking, ctrl_tags, mistral_think };
 /// The effort words a template understands; the tables stay in the host.
-pub const EffortVocab = enum(u8) { none, generic, qwen38, kolibri, dsv4, dsv41, glm5, k2, inkling };
+pub const EffortVocab = enum(u8) { none, generic, qwen38, kolibri, dsv4, dsv41, glm5, k2, inkling, mistral };
 pub const RoundTrip = enum(u8) { keep, drop_prior_turns, required_field };
 /// The dialect `tool_choice` enforcement commits an opener in; parsing stays dialect-agnostic in the host.
-pub const ToolDialect = enum(u8) { unset, qwen_xml, ctrl_json };
+pub const ToolDialect = enum(u8) { unset, qwen_xml, ctrl_json, mistral_args };
 
 pub const NoThink = extern struct {
     size: u32 = @sizeOf(NoThink),
@@ -721,8 +722,21 @@ test "abi plugin: LoadCtx.distOps and DistHooks.supportsTensor return null/false
     var dh: DistHooks = .{ .plan = &T.plan, .serve = &T.serve, .supports_tensor = &T.sup };
     try std.testing.expect(dh.supportsTensor(&parsed, 4));
     try std.testing.expect(!dh.supportsTensor(&parsed, 3));
+    try std.testing.expect(dh.supportsPipeline(&parsed, 4));
     dh.size = @offsetOf(DistHooks, "supports_tensor");
     try std.testing.expect(!dh.supportsTensor(&parsed, 4));
+    try std.testing.expect(dh.supportsPipeline(&parsed, 4));
+    try std.testing.expectEqual(@as(u32, @offsetOf(DistHooks, "serve") + @sizeOf(@FieldType(DistHooks, "serve"))), DistHooks.min_size);
+    const noPipe = struct {
+        fn f(_: *const Parsed, _: u32) callconv(.c) bool {
+            return false;
+        }
+    }.f;
+    dh.size = @sizeOf(DistHooks);
+    dh.supports_pipeline = &noPipe;
+    try std.testing.expect(!dh.supportsPipeline(&parsed, 2));
+    dh.size = @offsetOf(DistHooks, "supports_pipeline");
+    try std.testing.expect(dh.supportsPipeline(&parsed, 2));
 }
 
 pub const Mode = enum(u8) { prefill, decode, verify, batched_rows };
@@ -849,9 +863,16 @@ pub const Forward = extern struct {
     /// bidirectional prompt); recurrent layers stay causal. Read it only when `size` reaches it. Aligned past the
     /// older struct's end: in `mask_add_global_only`'s padding an older host's `size` would already reach it.
     bidirectional: bool align(8) = false,
+    /// The request named the model's `+glp` variant: steer with the GLP vector the load armed (`Caps.glp`); unset,
+    /// the forward runs unsteered. Read it through `steered`: aligned past an older host's end, as `bidirectional` is.
+    glp: bool align(8) = false,
 
     pub fn maskAddGlobalOnly(f: *const Forward) bool {
         return f.size >= @offsetOf(Forward, "mask_add_global_only") + @sizeOf(bool) and f.mask_add_global_only;
+    }
+
+    pub fn steered(f: *const Forward) bool {
+        return f.size >= @offsetOf(Forward, "glp") + @sizeOf(bool) and f.glp;
     }
 };
 
@@ -1384,6 +1405,10 @@ pub const DistOps = extern struct {
 };
 
 pub const DistHooks = extern struct {
+    /// The smallest table the loader admits: `size`, `plan`, and `serve`. Trailing capability predicates
+    /// (`supports_tensor`, `supports_pipeline`) default to false / true respectively on older structs.
+    pub const min_size: u32 = @offsetOf(DistHooks, "serve") + @sizeOf(@FieldType(DistHooks, "serve"));
+
     size: u32 = @sizeOf(DistHooks),
     /// Optional plugin-side split advisory into `out`; the host currently partitions by free memory (`chooseSplits`).
     plan: *const fn (p: *const Parsed, hosts: u32, out: [*]LayerSpan, cap: u32) callconv(.c) u32,
@@ -1392,10 +1417,19 @@ pub const DistHooks = extern struct {
     /// Whether this parsed model can be tensor-sharded across `hosts` ranks (every sharded dim divides evenly).
     /// Null = pipeline-only plugin. Read through `supportsTensor`.
     supports_tensor: ?*const fn (p: *const Parsed, hosts: u32) callconv(.c) bool = null,
+    /// Whether this parsed model supports pipeline parallelism across `hosts` ranks.
+    /// Null or absent on older structs = true (legacy pipeline plugins). Read through `supportsPipeline`.
+    supports_pipeline: ?*const fn (p: *const Parsed, hosts: u32) callconv(.c) bool = null,
 
     pub fn supportsTensor(d: *const DistHooks, p: *const Parsed, hosts: u32) bool {
         if (d.size < @offsetOf(DistHooks, "supports_tensor") + @sizeOf(?*const fn (*const Parsed, u32) callconv(.c) bool)) return false;
         const f = d.supports_tensor orelse return false;
+        return f(p, hosts);
+    }
+
+    pub fn supportsPipeline(d: *const DistHooks, p: *const Parsed, hosts: u32) bool {
+        if (d.size < @offsetOf(DistHooks, "supports_pipeline") + @sizeOf(?*const fn (*const Parsed, u32) callconv(.c) bool)) return true;
+        const f = d.supports_pipeline orelse return true;
         return f(p, hosts);
     }
 };
@@ -1533,6 +1567,15 @@ test "abi plugin: a Forward of an older size ends before bidirectional, which it
     // An older host's Forward ends at mask_add_global_only's padded end; the new field must lie past it.
     const older = std.mem.alignForward(usize, @offsetOf(Forward, "mask_add_global_only") + 1, @alignOf(Forward));
     try testing.expect(@offsetOf(Forward, "bidirectional") >= older);
+}
+
+test "abi plugin: a Forward of an older size ends before glp, which it reads unsteered" {
+    const older = std.mem.alignForward(usize, @offsetOf(Forward, "bidirectional") + 1, @alignOf(Forward));
+    try testing.expect(@offsetOf(Forward, "glp") >= older);
+    var f: Forward = .{ .mode = .decode, .rows = 1, .tokens = .{}, .glp = true };
+    try testing.expect(f.steered());
+    f.size = @intCast(older);
+    try testing.expect(!f.steered());
 }
 
 test "abi plugin: a Parsed of an older size ends before engine_config, which it reads unset" {

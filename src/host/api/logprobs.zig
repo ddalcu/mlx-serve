@@ -231,6 +231,18 @@ fn formatTokenLogprob(
     return result;
 }
 
+/// A token as the legacy shape spells it: a fragment that is not whole UTF-8 is `bytes:\xNN...` (OpenAI's form), as
+/// U+FFFD for each would repeat a `top_logprobs` key and drop all but one alternative.
+fn legacyToken(allocator: std.mem.Allocator, text: []const u8) ![]const u8 {
+    if (std.unicode.utf8ValidateSlice(text)) return jsonEscape(allocator, text);
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "\"bytes:");
+    for (text) |b| try out.print(allocator, "\\\\x{x:0>2}", .{b});
+    try out.append(allocator, '"');
+    return out.toOwnedSlice(allocator);
+}
+
 /// Build the LEGACY `/v1/completions` logprobs object — a different shape from
 /// chat's: four parallel arrays (`tokens`, `token_logprobs`, `top_logprobs`,
 /// `text_offset`), with `top_logprobs` a map from token text to logprob.
@@ -273,7 +285,7 @@ pub fn formatCompletionsLogprobs(
         }
         const text = try tok.decode(allocator, &[_]u32{token_ids[i]}, false);
         defer allocator.free(text);
-        const esc = try jsonEscape(allocator, text);
+        const esc = try legacyToken(allocator, text);
         defer allocator.free(esc);
         try toks.appendSlice(allocator, esc);
 
@@ -293,7 +305,7 @@ pub fn formatCompletionsLogprobs(
             if (j > 0) try tops.appendSlice(allocator, ",");
             const ttext = try tok.decode(allocator, &[_]u32{t.token_id}, false);
             defer allocator.free(ttext);
-            const tesc = try jsonEscape(allocator, ttext);
+            const tesc = try legacyToken(allocator, ttext);
             defer allocator.free(tesc);
             try tops.appendSlice(allocator, tesc);
             try tops.appendSlice(allocator, ":");
@@ -426,6 +438,42 @@ test "formatCompletionsLogprobs: an echoed prompt's first token carries null, th
     try std.testing.expectApproxEqAbs(@as(f64, -0.5), o.get("token_logprobs").?.array.items[1].float, 1e-6);
     try std.testing.expect(o.get("top_logprobs").?.array.items[2].object.get(" is") != null);
     try std.testing.expectEqual(@as(i64, 7), o.get("text_offset").?.array.items[2].integer);
+}
+
+test "formatCompletionsLogprobs: byte fragments of one character keep their own top_logprobs keys (bytes:\\xNN)" {
+    const allocator = std.testing.allocator;
+    var tok = Tokenizer.initEmptyForTests(allocator, .byte_level_bpe);
+    defer tok.vocab.deinit();
+    defer tok.id_to_token.deinit();
+    defer tok.merge_ranks.deinit();
+    defer tok.special_tokens.deinit();
+    defer tok.unicode_to_byte.deinit();
+    try tok.unicode_to_byte.put(0xE0, 0xE0); // GPT-2's byte map: these two bytes are their own code points
+    try tok.unicode_to_byte.put(0xA4, 0xA4);
+    try tok.id_to_token.put(1, "à¤"); // the first two bytes of "ए"
+    try tok.id_to_token.put(2, "¤");
+    try tok.id_to_token.put(3, "à");
+    try tok.id_to_token.put(4, "ए");
+    var top = [_]request_mod.TokenLogprob{
+        .{ .token_id = 1, .logprob = -0.01 },
+        .{ .token_id = 4, .logprob = -5.0 },
+        .{ .token_id = 2, .logprob = -30.0 },
+        .{ .token_id = 3, .logprob = -31.0 },
+    };
+    const lps = [_]request_mod.LogprobResult{.{ .token_logprob = -0.01, .top_logprobs = &top }};
+    var tbase: usize = 0;
+    const json = try formatCompletionsLogprobs(allocator, &tok, &[_]u32{1}, &lps, false, &tbase);
+    defer allocator.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer parsed.deinit();
+    const o = parsed.value.object;
+    try std.testing.expectEqualStrings("bytes:\\xe0\\xa4", o.get("tokens").?.array.items[0].string);
+    const top0 = o.get("top_logprobs").?.array.items[0].object;
+    try std.testing.expectEqual(@as(usize, 4), top0.count());
+    try std.testing.expectApproxEqAbs(@as(f64, -0.01), top0.get("bytes:\\xe0\\xa4").?.float, 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, -5.0), top0.get("ए").?.float, 1e-6);
+    try std.testing.expect(top0.get("bytes:\\xa4") != null and top0.get("bytes:\\xe0") != null);
+    try std.testing.expectEqual(@as(usize, 2), tbase); // offsets still count the raw bytes
 }
 
 test "logprobs: a non-finite value is valid JSON (NaN null, -inf -9999) in both shapes" {

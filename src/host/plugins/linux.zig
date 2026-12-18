@@ -107,6 +107,7 @@ pub fn publish(io: std.Io, a: std.mem.Allocator, dir: Dir, tmp: []const u8, name
     defer receipt.deinit(io);
     try receipt.file.writeStreamingAll(io, json);
     try receipt.file.sync(io);
+    // The CLI holds the lock until the Dir closes. Long-lived callers must unlock after publish.
     if (std.c.flock(dir.handle, std.c.LOCK.EX | std.c.LOCK.NB) != 0) return error.InstallBusy;
     const saved = if (dir.hardLink(so, dir, backup, io, .{})) true else |e| switch (e) {
         error.FileNotFound => false,

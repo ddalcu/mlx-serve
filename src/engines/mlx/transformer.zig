@@ -797,8 +797,6 @@ pub const Transformer = struct {
     pub const moeAddGatedShared = @import("methods/moe.zig").moeAddGatedShared;
     pub const moeAddSharedDown = @import("methods/moe.zig").moeAddSharedDown;
     pub const moeMLP = @import("methods/moe.zig").moeMLP;
-    pub const moeTensorParallel = @import("methods/moe.zig").moeTensorParallel;
-    pub const moeExpertsRouted = @import("methods/moe.zig").moeExpertsRouted;
     pub const moeMLP2WithRouter = @import("methods/moe.zig").moeMLP2WithRouter;
     // sdk/blocks/moe/decode.zig
     pub const moeDecodeGatherQmv = @import("methods/moe_decode.zig").moeDecodeGatherQmv;

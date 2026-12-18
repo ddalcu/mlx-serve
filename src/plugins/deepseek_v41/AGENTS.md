@@ -147,7 +147,7 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   (`reportGrant`). The engine's prefill guard leaves the pack to it; a longer prompt is a 400 before any prefill.
 - A plain MLX pack streams with the per-model `stream_experts` (`openPackBank`, the `trunk` arm): one fetch serves
   `Routed.decode_ids` experts, so a wider prompt call runs its experts in groups (`slotWide`). Decode is read-bound
-  (nine scattered reads an expert vs one EXL3 record): the repack stays the fast way to stream.
+  (nine scattered reads an affine expert, six an MXFP4 one, vs one EXL3 record): the repack stays the fast way to stream.
 - A tensor pair refuses streamed experts by name (`Dsv41TpStreamedExperts`): a bank reads whole experts, only rank 0
   would open one, and each rank holds half of every expert.
 - A layer split refuses `stream_experts` by name (`Dsv41PairStreamedExperts`): each Mac is billed its share of the

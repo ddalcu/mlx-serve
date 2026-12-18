@@ -116,7 +116,7 @@ pub fn jinjaConformanceModule(b: *std.Build) *std.Build.Module {
     for ([_][2][]const u8{ .{ "templates", "src/fixtures" }, .{ "references", "src/fixtures/jinja_conformance" } }) |set| {
         const ext = if (std.mem.eql(u8, set[0], "templates")) ".jinja" else ".json";
         src.print(b.allocator, "pub const {s} = [_]Entry{{\n", .{set[0]}) catch @panic("OOM");
-        for (sortedFiles(b, set[1], ext)) |name| {
+        for (sortedNames(fileNames(b, set[1], ext) catch &.{})) |name| {
             _ = wf.addCopyFile(b.path(b.fmt("{s}/{s}", .{ set[1], name })), b.fmt("{s}/{s}", .{ set[0], name }));
             src.print(b.allocator, "    .{{ .name = \"{s}\", .bytes = @embedFile(\"{s}/{s}\") }},\n", .{ name[0 .. name.len - ext.len], set[0], name }) catch @panic("OOM");
         }
@@ -125,20 +125,47 @@ pub fn jinjaConformanceModule(b: *std.Build) *std.Build.Module {
     return b.createModule(.{ .root_source_file = wf.add("jinja_conformance.zig", src.items) });
 }
 
-fn sortedFiles(b: *std.Build, dir_path: []const u8, ext: []const u8) []const []const u8 {
+fn fileNames(b: *std.Build, dir_path: []const u8, ext: []const u8) ![][]const u8 {
     var names: std.ArrayList([]const u8) = .empty;
-    var dir = buildRootHandle(b).openDir(b.graph.io, dir_path, .{ .iterate = true }) catch return &.{};
+    var dir = try buildRootHandle(b).openDir(b.graph.io, dir_path, .{ .iterate = true });
     defer dir.close(b.graph.io);
     var it = dir.iterate();
-    while (it.next(b.graph.io) catch null) |e| {
+    while (try it.next(b.graph.io)) |e| {
         if (e.kind == .file and std.mem.endsWith(u8, e.name, ext)) names.append(b.allocator, b.dupe(e.name)) catch @panic("OOM");
     }
-    std.mem.sort([]const u8, names.items, {}, struct {
+    return names.items;
+}
+
+fn sortedNames(names: [][]const u8) []const []const u8 {
+    std.mem.sort([]const u8, names, {}, struct {
         fn lt(_: void, x: []const u8, y: []const u8) bool {
             return std.mem.lessThan(u8, x, y);
         }
     }.lt);
-    return names.items;
+    return names;
+}
+
+pub fn readWireId(b: *std.Build) i32 {
+    const path = "src/engines/mlx/cluster/wire";
+    b.dependOnDirectoryContents(b.path(path));
+    const marks = fileNames(b, path, "") catch |e| std.process.fatal("cannot list {s}: {t}", .{ path, e });
+    return wireId(marks) catch |e| std.process.fatal("{s}: {t} (expected marks named [a-z0-9-]+)", .{ path, e });
+}
+
+fn wireId(marks: [][]const u8) !i32 {
+    var hash = std.hash.Fnv1a_32.init();
+    var first = true;
+    for (sortedNames(marks)) |name| {
+        if (std.mem.startsWith(u8, name, ".")) continue;
+        if (name.len == 0) return error.InvalidWireMark;
+        for (name) |c| if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and c != '-') return error.InvalidWireMark;
+        if (!first) hash.update("\n");
+        hash.update(name);
+        first = false;
+    }
+    if (first) return error.NoWireMarks;
+    // Keep the hello positive and disjoint from sequential protocol versions.
+    return @intCast(0x4000_0000 | (hash.final() & 0x3fff_ffff));
 }
 
 /// Configure-time check that scripts/build-mlx.sh has staged the pinned
@@ -319,6 +346,25 @@ fn verifyBrewDeps(b: *std.Build) void {
             std.process.exit(1);
         }
     }
+}
+
+test "build config: wire identity hashes the sorted marks with one newline between names" {
+    var marks = [_][]const u8{ "step-2", "alpha" };
+    const one = try wireId(marks[0..1]);
+    const both = try wireId(&marks);
+    try std.testing.expect(one != both);
+    try std.testing.expectEqual(0x664c_37f2, both);
+    var reversed = [_][]const u8{ "alpha", "step-2" };
+    try std.testing.expectEqual(both, try wireId(&reversed));
+    try std.testing.expect(one >= 0x4000_0000 and both >= 0x4000_0000);
+}
+
+test "build config: wire marks ignore hidden files and reject ambiguous names or an empty set" {
+    var marks = [_][]const u8{ ".DS_Store", "step-2" };
+    try std.testing.expectError(error.NoWireMarks, wireId(marks[0..1]));
+    try std.testing.expectEqual(0x5da7_345c, try wireId(&marks));
+    marks[0] = "Step_2";
+    try std.testing.expectError(error.InvalidWireMark, wireId(&marks));
 }
 
 test "build config: a stage stamped for other pins names the first stale input; an input it cannot read is skipped" {

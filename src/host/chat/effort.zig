@@ -58,6 +58,16 @@ fn dsv41EffortFor(effort: ?[]const u8) []const u8 {
     return "high";
 }
 
+/// OpenAI's effort vocabulary -> Mistral v15's low|high|max (or "none" when thinking is off or explicitly "none"; default "high").
+fn mistralEffortFor(effort: ?[]const u8, enable_thinking: bool) []const u8 {
+    if (!enable_thinking) return "none";
+    const e = effort orelse return "high";
+    if (std.mem.eql(u8, e, "none")) return "none";
+    if (std.mem.eql(u8, e, "minimal") or std.mem.eql(u8, e, "low")) return "low";
+    if (std.mem.eql(u8, e, "xhigh") or std.mem.eql(u8, e, "max") or std.mem.eql(u8, e, "ultra")) return "max";
+    return "high";
+}
+
 /// OpenAI's effort vocabulary -> GLM-5-Next's low|high|max (the template's default is max).
 fn glm5EffortFor(effort: ?[]const u8) []const u8 {
     const e = effort orelse return "max";
@@ -235,6 +245,10 @@ pub fn serializeExtraContext(allocator: std.mem.Allocator, chat_config: *const C
     } else if (qwen38_style) {
         try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
         try buf.appendSlice(allocator, qwen38EffortFor(effort, enable_thinking));
+        try buf.append(allocator, '"');
+    } else if (std.mem.indexOf(u8, chat_config.chat_template, "[MODEL_SETTINGS]") != null) {
+        try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
+        try buf.appendSlice(allocator, mistralEffortFor(effort, enable_thinking));
         try buf.append(allocator, '"');
     } else if (std.mem.indexOf(u8, chat_config.chat_template, "reasoning_effort in ['low', 'high']") != null) {
         try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
