@@ -22,7 +22,7 @@ const INKLING_END_TAG = @import("inkling.zig").INKLING_END_TAG;
 
 pub const Dialect = @import("../../../sdk/grammar/protocol.zig").Kind;
 
-/// True when `dialect` is the `<think>` / `<think:S>` / `<ctrl1>` bare-think family.
+/// True when `dialect` is the `<think>` / `<think:S>` / `<ctrl1>` / `[THINK]` bare-think family.
 pub fn isBareThinkDialect(dialect: ?Dialect) bool {
     return dialect == .bare_think or dialect == .suffixed_think;
 }
