@@ -321,11 +321,13 @@ fn runForward(m: *const Model, f: *const abi.Forward, ops: *const abi.CacheOps, 
     var stack: [16]Array = undefined;
     const groups = if (count <= stack.len) stack[0..count] else try gpa.alloc(Array, count);
     defer if (count > stack.len) gpa.free(groups);
+    // The engine sends grouped verification as a multi-row batched forward.
+    const capture = f.mode == .verify or (f.mode == .batched_rows and rows > 1);
     for (groups, 0..) |*group, i| {
         const start = i * decode_group;
         const end = @min(slots, start + decode_group);
         const tokens = if (count == 1) ids else try sc.slice(ids, 0, @intCast(start), @intCast(end));
-        group.* = try forwardRows(&sc, m, tokens, ops, f.caches.slice()[start..end], f.positions.slice()[start..end], f.eval_every, media, f.media_offset, f.mode == .verify, null);
+        group.* = try forwardRows(&sc, m, tokens, ops, f.caches.slice()[start..end], f.positions.slice()[start..end], f.eval_every, media, f.media_offset, capture, null);
     }
     const hidden = if (count == 1) groups[0] else try sc.concat(groups, 0);
     if (f.logits != .none) {

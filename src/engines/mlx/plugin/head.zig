@@ -297,7 +297,9 @@ pub fn load(io: std.Io, a: std.mem.Allocator, xfm: *Transformer, model_dir: []co
     const coarse_bits = parsed.mtpCoarseBitsOf();
     if (h.heads > 1 or coarse_bits != 0) {
         // Build only the shortlist copy priced by preflight. A refusal leaves the full trunk readout.
-        if (xfm.lm_head_s.ctx != null) h.rerank_coarse = mtp_mod.buildRerankCoarse(h.s, xfm, if (coarse_bits != 0) coarse_bits else mtp_mod.DRAFT_HEAD_BITS);
+        if (coarse_bits != 0 or xfm.lm_head_s.ctx != null) {
+            h.rerank_coarse = mtp_mod.buildRerankCoarse(h.s, xfm, if (coarse_bits != 0) coarse_bits else mtp_mod.DRAFT_HEAD_BITS);
+        }
     } else {
         MtpModel.buildDraftHead(h, xfm) catch |err| {
             log.warn("[mtp] draft lm_head build failed ({s}) — drafts use the trunk head\n", .{@errorName(err)});
