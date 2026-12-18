@@ -672,8 +672,13 @@ test "split prefix: a short share of a longer donor never freezes the donor's bu
     var cache = try KVCache.init(testing.allocator, 1);
     defer cache.deinit();
     cache.split_prefix_enabled = true;
+    // The request's own reservation must not hide the oversize: a frozen prefix never
+    // grows, so prompt+generation headroom cannot size the gate's threshold.
+    cache.reserve(131072 + 8192);
     try cache.restore(&snap);
     try cache.truncate(16384, s);
+    // Admission's prediction agrees with the path updateDense takes below.
+    try testing.expect(!cache.willSplitSharedPrefix(16384));
     {
         const k = try mk(s, 4);
         defer _ = mlx.mlx_array_free(k);
@@ -715,6 +720,8 @@ test "split prefix: a near-full share still freezes the donor buffer read-only" 
     cache.split_prefix_enabled = true;
     try cache.restore(&snap);
     try cache.truncate(16000, s);
+    // Admission's prediction agrees: the kept share is not oversized, so the split fires.
+    try testing.expect(cache.willSplitSharedPrefix(16000));
     {
         const k = try mk(s, 4);
         defer _ = mlx.mlx_array_free(k);
@@ -730,11 +737,8 @@ test "split prefix: a near-full share still freezes the donor buffer read-only" 
 test "split prefix: rewinds inside a split donor's segments drop dead capacity (#1865)" {
     const s = mlx.gpuStream();
     const mk = struct {
-        fn f(str: mlx.mlx_stream, len: c_int) !mlx.mlx_array {
-            const shape = [_]c_int{ 1, 2, len, 64 };
-            var a = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_ones(&a, &shape, 4, .bfloat16, str));
-            return a;
+        fn f(str: mlx.mlx_stream, len: c_int, seed: u32) !mlx.mlx_array {
+            return kvAppendPacked(1, len, seed, str);
         }
     }.f;
 
@@ -742,9 +746,11 @@ test "split prefix: rewinds inside a split donor's segments drop dead capacity (
     var donor_a = try KVCache.init(testing.allocator, 1);
     defer donor_a.deinit();
     {
-        const k = try mk(s, 16384);
+        const k = try mk(s, 16384, 0xA11CE);
         defer _ = mlx.mlx_array_free(k);
-        var dv = try donor_a.update(0, k, k, s, 0);
+        const v = try mk(s, 16384, 0xB0B0);
+        defer _ = mlx.mlx_array_free(v);
+        var dv = try donor_a.update(0, k, v, s, 0);
         dv.deinit();
     }
     var snap_a = try donor_a.snapshot();
@@ -755,14 +761,14 @@ test "split prefix: rewinds inside a split donor's segments drop dead capacity (
     donor.split_prefix_enabled = true;
     try donor.restore(&snap_a);
     {
-        const k = try mk(s, 4);
+        const k = try mk(s, 4, 0xCAFE);
         defer _ = mlx.mlx_array_free(k);
         var dv = try donor.update(0, k, k, s, 0);
         dv.deinit();
     }
     try testing.expectEqual(@as(usize, 16384), donor.entries[0].prefix_len);
     {
-        const k = try mk(s, 32768);
+        const k = try mk(s, 32768, 0x7A11);
         defer _ = mlx.mlx_array_free(k);
         var dv = try donor.update(0, k, k, s, 0);
         dv.deinit();
@@ -772,14 +778,15 @@ test "split prefix: rewinds inside a split donor's segments drop dead capacity (
 
     // A rewind that stays inside the tail keeps 616 rows of the donor's 32772-row
     // tail: the first write must regrow a right-sized buffer, not privatize the
-    // donor tail at capacity.
+    // donor tail at capacity. The request's own reservation can't mask the oversize.
     var cache = try KVCache.init(testing.allocator, 1);
     defer cache.deinit();
     cache.split_prefix_enabled = true;
+    cache.reserve(131072 + 8192);
     try cache.restore(&snap);
     try cache.truncate(17000, s);
     {
-        const k = try mk(s, 4);
+        const k = try mk(s, 4, 0xFEED);
         defer _ = mlx.mlx_array_free(k);
         var dv = try cache.update(0, k, k, s, 0);
         dv.deinit();
@@ -789,15 +796,31 @@ test "split prefix: rewinds inside a split donor's segments drop dead capacity (
     try testing.expect(KVCache.bufferCapacity(e.keys) <= 1024);
     try testing.expectEqual(@as(usize, 17004), e.offset);
 
-    // A rewind inside the prefix compacts the retained segment to the kept rows.
+    // A rewind inside the prefix compacts the retained segment to the kept rows —
+    // under a reservation too, and keeping the donor's data order.
     var cache2 = try KVCache.init(testing.allocator, 1);
     defer cache2.deinit();
     cache2.split_prefix_enabled = true;
+    cache2.reserve(131072 + 8192);
     try cache2.restore(&snap);
     try cache2.truncate(12544, s);
     e = cache2.entries[0];
     try testing.expectEqual(@as(usize, 12544), e.prefix_len);
     try testing.expectEqual(@as(usize, 12544), KVCache.bufferCapacity(e.prefix_keys));
+    // The compacted segment is the donor's own first 12544 rows, in order — and the
+    // donor's snapshot still holds its whole prefix (compaction only touched the copy).
+    var want = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(want);
+    try mlx.check(mlx.mlx_slice(&want, donor.entries[0].prefix_keys, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ 1, 2, 12544, kv_append_hd }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
+    var eq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(eq);
+    try mlx.check(mlx.mlx_array_equal(&eq, e.prefix_keys, want, false, s));
+    try mlx.check(mlx.mlx_array_eval(eq));
+    var same = false;
+    try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+    try testing.expect(same);
+    try testing.expectEqual(@as(usize, 16384), donor.entries[0].prefix_len);
+    try testing.expectEqual(@as(usize, 32772), snap.entries[0].offset);
 }
 
 test "KVCache: an append after a short restore sizes its copy from the prefix, not the donor (#492)" {
