@@ -57,6 +57,20 @@ fn isOutputOnlySpecial(content: []const u8) bool {
     inline for (.{ "<spk:", "<ev:", "<sty:" }) |prefix| {
         if (std.mem.startsWith(u8, content, prefix)) return true;
     }
+    // DeepSeek-V4.1's visual-grounding tags (`special: true` in tokenizer.json, omitted by the chat template):
+    // assistant replies emit and replay them, while `markControlTokens` still isolates them in untrusted turns.
+    inline for (.{
+        "<\xef\xbd\x9cref\xef\xbd\x9c>",
+        "<\xef\xbd\x9c/ref\xef\xbd\x9c>",
+        "<\xef\xbd\x9cbox\xef\xbd\x9c>",
+        "<\xef\xbd\x9c/box\xef\xbd\x9c>",
+        "<\xef\xbd\x9cpoint\xef\xbd\x9c>",
+        "<\xef\xbd\x9c/point\xef\xbd\x9c>",
+        "<\xef\xbd\x9cpolygon\xef\xbd\x9c>",
+        "<\xef\xbd\x9c/polygon\xef\xbd\x9c>",
+    }) |tag| {
+        if (std.mem.eql(u8, content, tag)) return true;
+    }
     return false;
 }
 
