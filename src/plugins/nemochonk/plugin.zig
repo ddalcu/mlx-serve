@@ -174,14 +174,14 @@ pub const DebugTrace = struct {
     streams: []Array = &.{},
 };
 
-/// Run one slot's token window `[1, T]` through all `num_blocks` blocks and return final-normed hidden `[1, T, H]`.
-pub fn forwardSlot(
+/// Share projections across slots, keeping recurrence and attention history private.
+pub fn forwardRows(
     sc: *Scope,
     m: *const Model,
-    ids_1t: Array,
+    ids: Array,
     ops: *const abi.CacheOps,
-    cache: abi.Handle,
-    offset: u32,
+    caches: []const abi.Handle,
+    positions: []const u32,
     eval_every: u32,
     media: Array,
     media_offset: u32,
@@ -189,7 +189,7 @@ pub fn forwardSlot(
     trace: ?*DebugTrace,
 ) !Array {
     const cfg = &m.cfg;
-    var emb = try embedIds(sc, m, ids_1t); // [1, T, H]
+    var emb = try embedIds(sc, m, ids); // [B, T, H]
     if (media.ctx != null) {
         const img_id: u32 = if (cfg.vision) |v| v.image_token_id else return error.MissingVisionConfig;
         const media_3d = blk: {
@@ -197,14 +197,20 @@ pub fn forwardSlot(
             if (msh.len == 2) break :blk try sc.reshape(media, &.{ 1, msh[0], msh[1] });
             break :blk media;
         };
-        const spliced = try spliceVisionRows(sc.out(emb), ids_1t, media_3d, img_id, 0, 0, media_offset, sc.s);
+        const spliced = try spliceVisionRows(sc.out(emb), ids, media_3d, img_id, 0, 0, media_offset, sc.s);
         emb = try sc.keep(spliced);
     }
     var r_streams = try wide.initStreams(sc, emb, cfg.num_residual_streams, cfg.residual_in_fp32);
 
-    var shared_topk: ?Array = null;
-    defer if (shared_topk) |st| {
-        _ = mlx.mlx_array_free(st);
+    var stack_parts: [64]Array = undefined;
+    var stack_topk: [64]?Array = undefined;
+    const parts = if (caches.len <= stack_parts.len) stack_parts[0..caches.len] else try sc.a.alloc(Array, caches.len);
+    defer if (caches.len > stack_parts.len) sc.a.free(parts);
+    const topk = if (caches.len <= stack_topk.len) stack_topk[0..caches.len] else try sc.a.alloc(?Array, caches.len);
+    defer if (caches.len > stack_topk.len) sc.a.free(topk);
+    @memset(topk, null);
+    defer for (topk) |idx| {
+        if (idx) |st| _ = mlx.mlx_array_free(st);
     };
 
     for (m.w.blocks, 0..) |*blk, bi| {
@@ -220,8 +226,8 @@ pub fn forwardSlot(
 
         // 2. Mixer (GDP or DSA Sparse MQA).
         const mixer_out = switch (blk.mixer) {
-            .gdp => |*gw| try gdp.forward(sc, cfg, gw, mixer_in, ops, cache, li, capture_verify),
-            .dsa => |*dw| try dsa.forward(sc, cfg, spec, dw, mixer_in, ops, cache, li, offset, &shared_topk),
+            .gdp => |*gw| try gdp.forward(sc, cfg, gw, mixer_in, ops, caches, li, capture_verify, parts),
+            .dsa => |*dw| try dsa.forward(sc, cfg, spec, dw, mixer_in, ops, caches, li, positions, topk, parts),
         };
         if (trace) |tr| if (bi < tr.mixer_outs.len) {
             tr.mixer_outs[bi] = sc.out(mixer_out);
@@ -258,13 +264,16 @@ pub fn forwardSlot(
             const vec = mlx.mlx_vector_array_new();
             defer _ = mlx.mlx_vector_array_free(vec);
             _ = mlx.mlx_vector_array_append_value(vec, r_streams);
-            for (0..bi + 1) |k| {
+            for (caches) |cache| for (0..bi + 1) |k| {
                 const c = ops.state(cache, @intCast(k), .conv);
                 if (c.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, .{ .ctx = c.ctx });
                 const ss = ops.state(cache, @intCast(k), .ssm);
                 if (ss.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, .{ .ctx = ss.ctx });
-            }
+            };
             try mlx.check(mlx.mlx_eval(vec));
+            // Evaluated handles keep their buffers pinned, so the boundary must release them: a
+            // chunk's activations stay one block's working set, not the whole model's.
+            sc.releaseExcept(&.{r_streams});
         }
     }
 
@@ -278,6 +287,7 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     const ops = f.cache_ops orelse return Verdict.refuse(.failed, "nemochonk: cache_ops required");
     const slots = f.caches.len;
     if (slots == 0 or f.rows == 0 or f.positions.len != slots) return Verdict.refuse(.failed, "nemochonk: invalid slot geometry");
+    if (slots > 1 and f.media.ctx != null) return Verdict.refuse(.unsupported, "nemochonk: batched media unsupported");
     if (f.ids.ctx == null) {
         const toks = f.tokens.slice();
         if (toks.len != f.rows * slots) return Verdict.refuse(.failed, "nemochonk: tokens are not rows x slots");
@@ -304,64 +314,49 @@ fn runForward(m: *const Model, f: *const abi.Forward, ops: *const abi.CacheOps, 
     const hidden_dim: c_int = @intCast(m.cfg.hidden_size);
     const slots = f.caches.len;
 
-    const capture_verify = f.mode == .verify;
-    var h3d_stack: [16]Array = undefined;
-    var l_stack: [16]Array = undefined;
-    const slot_hiddens_3d = if (slots <= 16) h3d_stack[0..slots] else try gpa.alloc(Array, slots);
-    defer if (slots > 16) gpa.free(slot_hiddens_3d);
-    const slot_logits_in = if (slots <= 16) l_stack[0..slots] else try gpa.alloc(Array, slots);
-    defer if (slots > 16) gpa.free(slot_logits_in);
-
-    for (f.caches.slice(), f.positions.slice(), 0..) |cache, pos, si| {
-        const ids_1t = if (f.ids.ctx != null) blk: {
-            const dev: Array = .{ .ctx = f.ids.ctx };
-            const sh = mlx.getShape(dev);
-            if (sh.len == 2) {
-                break :blk try sc.slice(dev, 0, @intCast(si), @intCast(si + 1));
-            }
-            break :blk try sc.reshape(try sc.slice(dev, 0, @intCast(si * f.rows), @intCast((si + 1) * f.rows)), &.{ 1, rows });
-        } else blk: {
-            const toks = f.tokens.slice()[si * f.rows ..][0..f.rows];
-            break :blk try sc.keep(mlx.mlx_array_new_data(toks.ptr, &[_]c_int{ 1, rows }, 2, .uint32));
-        };
-
-        const slot_media: Array = if (slots == 1) .{ .ctx = f.media.ctx } else .{};
-        const slot_media_off: u32 = if (slots == 1) f.media_offset else 0;
-        const h_1th = try forwardSlot(&sc, m, ids_1t, ops, cache, pos, f.eval_every, slot_media, slot_media_off, capture_verify, null);
-        slot_hiddens_3d[si] = h_1th;
-        if (f.logits != .none) {
-            const h_th = try sc.reshape(h_1th, &.{ rows, hidden_dim });
-            slot_logits_in[si] = if (f.logits == .last_row)
-                try sc.slice(h_th, 0, rows - 1, rows)
-            else
-                h_th;
-        }
-    }
-
+    const shape = [_]c_int{ @intCast(slots), rows };
+    const ids_in = if (f.ids.ctx != null) blk: {
+        const dev: Array = .{ .ctx = f.ids.ctx };
+        break :blk if (std.mem.eql(c_int, mlx.getShape(dev), &shape)) dev else try sc.reshape(dev, &shape);
+    } else try sc.keep(mlx.mlx_array_new_data(f.tokens.slice().ptr, &shape, 2, .uint32));
+    // forwardRows' eval boundaries release this scope's items, so the ids hold an
+    // out-of-scope handle, freed here.
+    const ids = sc.out(ids_in);
+    defer _ = mlx.mlx_array_free(ids);
+    const media: Array = if (slots == 1) .{ .ctx = f.media.ctx } else .{};
+    // The engine sends grouped verification as a multi-row batched forward.
+    const capture = f.mode == .verify or (f.mode == .batched_rows and rows > 1);
+    const hidden = try forwardRows(&sc, m, ids, ops, f.caches.slice(), f.positions.slice(), f.eval_every, media, f.media_offset, capture, null);
     if (f.logits != .none) {
-        const l_in = if (slots == 1) slot_logits_in[0] else try sc.concat(slot_logits_in, 0);
-        const logits = try projectLmHead(&sc, m, l_in);
+        const selected = if (f.logits == .last_row and rows > 1) try sc.slice(hidden, 1, rows - 1, rows) else hidden;
+        const logits = try projectLmHead(&sc, m, try sc.reshape(selected, &.{ -1, hidden_dim }));
         out.logits = .{ .ctx = sc.out(logits).ctx };
     }
-    if (f.want_hidden) {
-        // `out.hidden` is always 3-D `[slots, rows, hidden]` (all `rows` even when `logits == .last_row`).
-        const h_out = if (slots == 1) slot_hiddens_3d[0] else try sc.concat(slot_hiddens_3d, 0);
-        out.hidden = .{ .ctx = sc.out(h_out).ctx };
-    }
+    if (f.want_hidden) out.hidden = .{ .ctx = sc.out(hidden).ctx };
 }
 
 /// Tiny synthetic consolidated NemoChonk pack for the plugin conformance suite:
 /// `hybrid_layer_pattern = "M-*E"` (2 blocks: GDP + Dense, DSA(full) + Shortcut Latent MoE with MXFP4 experts).
 pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
-    const t = try fixtureTensors(a);
+    return fixtureReps(a, 1);
+}
+
+/// The conformance pack's pattern repeated `reps` times: a deep stack makes the blocks a forward
+/// pins between its eval boundaries dominate that forward's peak.
+pub fn fixtureReps(a: std.mem.Allocator, reps: u32) !sdk.fixture.Fixture {
+    const t = try fixtureTensorsReps(a, reps);
     return .{ .files = try a.dupe(sdk.fixture.File, &.{
-        .{ .name = "config.json", .bytes = fixture_config },
+        .{ .name = "config.json", .bytes = try fixtureConfig(a, reps) },
         .{ .name = "model.safetensors", .bytes = try t.bytes() },
     }) };
 }
 
 /// The conformance pack's tensors, in Mistral's consolidated layout.
 pub fn fixtureTensors(a: std.mem.Allocator) !sdk.tensors.Tensors {
+    return fixtureTensorsReps(a, 1);
+}
+
+fn fixtureTensorsReps(a: std.mem.Allocator, reps: u32) !sdk.tensors.Tensors {
     const V = 64;
     const H = 64;
     const INTER = 128;
@@ -385,80 +380,98 @@ pub fn fixtureTensors(a: std.mem.Allocator) !sdk.tensors.Tensors {
     try t.fill("norm.weight", .{}, &.{H}, .F32, 1.0);
     try t.fill("wide_residual_readout.read_logit", .{}, &.{S}, .F32, 0.0);
 
-    // Block 0: sublayer 0 = M (GDP), sublayer 1 = - (Dense FFN)
-    try t.fill("layers.0.attention_norm.weight", .{}, &.{H}, .F32, 1.0);
-    try t.fill("layers.0.attention_connection.reader.read_logit", .{}, &.{S}, .F32, 0.0);
-    try t.fill("layers.0.attention_connection.writer.write_logit", .{}, &.{S}, .F32, 0.0);
-    try t.fill("layers.0.attention_connection.writer.discount.retention_logit", .{}, &.{S}, .F32, 1.0);
-    try t.rand("layers.0.attention.wq.weight", .{}, &.{ GDP_H * GDP_DK, H }, .F32, 0.1);
-    try t.rand("layers.0.attention.wk.weight", .{}, &.{ GDP_H * KHH * GDP_DK, H }, .F32, 0.1);
-    try t.rand("layers.0.attention.wv.weight", .{}, &.{ GDP_H * KHH * GDP_DV, H }, .F32, 0.1);
-    try t.rand("layers.0.attention.wo_gate.weight", .{}, &.{ GDP_H * GDP_DV, H }, .F32, 0.1);
-    try t.rand("layers.0.attention.wo.weight", .{}, &.{ H, GDP_H * GDP_DV }, .F32, 0.1);
-    try t.rand("layers.0.attention.w_decay.weight", .{}, &.{ GDP_H, H }, .F32, 0.1);
-    try t.rand("layers.0.attention.w_beta.weight", .{}, &.{ GDP_H * KHH, H }, .F32, 0.1);
-    try t.rand("layers.0.attention.q_conv1d.weight", .{}, &.{ GDP_H * GDP_DK, CONV_W }, .F32, 0.2);
-    try t.rand("layers.0.attention.k_conv1d.weight", .{}, &.{ GDP_H * KHH * GDP_DK, CONV_W }, .F32, 0.2);
-    try t.rand("layers.0.attention.v_conv1d.weight", .{}, &.{ GDP_H * KHH * GDP_DV, CONV_W }, .F32, 0.2);
-    try t.fill("layers.0.attention.decay.A_log", .{}, &.{GDP_H}, .F32, -1.0);
-    try t.fill("layers.0.attention.decay.dt_bias", .{}, &.{GDP_H}, .F32, 0.5);
-    try t.fill("layers.0.attention.o_norm.weight", .{}, &.{GDP_H * GDP_DV}, .F32, 1.0);
+    for (0..reps) |r| {
+        // Per repetition: sublayer +0 = M (GDP), +1 = - (Dense FFN), +2 = * (DSA full) with
+        // +3 = E (Shortcut Latent MoE, MXFP4 experts) co-located under layers.(+2.*).
+        const li_gdp: u32 = @intCast(4 * r);
+        const li_ffn = li_gdp + 1;
+        const li_dsa = li_gdp + 2;
+        try t.fill("layers.{d}.attention_norm.weight", .{li_gdp}, &.{H}, .F32, 1.0);
+        try t.fill("layers.{d}.attention_connection.reader.read_logit", .{li_gdp}, &.{S}, .F32, 0.0);
+        try t.fill("layers.{d}.attention_connection.writer.write_logit", .{li_gdp}, &.{S}, .F32, 0.0);
+        try t.fill("layers.{d}.attention_connection.writer.discount.retention_logit", .{li_gdp}, &.{S}, .F32, 1.0);
+        try t.rand("layers.{d}.attention.wq.weight", .{li_gdp}, &.{ GDP_H * GDP_DK, H }, .F32, 0.1);
+        try t.rand("layers.{d}.attention.wk.weight", .{li_gdp}, &.{ GDP_H * KHH * GDP_DK, H }, .F32, 0.1);
+        try t.rand("layers.{d}.attention.wv.weight", .{li_gdp}, &.{ GDP_H * KHH * GDP_DV, H }, .F32, 0.1);
+        try t.rand("layers.{d}.attention.wo_gate.weight", .{li_gdp}, &.{ GDP_H * GDP_DV, H }, .F32, 0.1);
+        try t.rand("layers.{d}.attention.wo.weight", .{li_gdp}, &.{ H, GDP_H * GDP_DV }, .F32, 0.1);
+        try t.rand("layers.{d}.attention.w_decay.weight", .{li_gdp}, &.{ GDP_H, H }, .F32, 0.1);
+        try t.rand("layers.{d}.attention.w_beta.weight", .{li_gdp}, &.{ GDP_H * KHH, H }, .F32, 0.1);
+        try t.rand("layers.{d}.attention.q_conv1d.weight", .{li_gdp}, &.{ GDP_H * GDP_DK, CONV_W }, .F32, 0.2);
+        try t.rand("layers.{d}.attention.k_conv1d.weight", .{li_gdp}, &.{ GDP_H * KHH * GDP_DK, CONV_W }, .F32, 0.2);
+        try t.rand("layers.{d}.attention.v_conv1d.weight", .{li_gdp}, &.{ GDP_H * KHH * GDP_DV, CONV_W }, .F32, 0.2);
+        try t.fill("layers.{d}.attention.decay.A_log", .{li_gdp}, &.{GDP_H}, .F32, -1.0);
+        try t.fill("layers.{d}.attention.decay.dt_bias", .{li_gdp}, &.{GDP_H}, .F32, 0.5);
+        try t.fill("layers.{d}.attention.o_norm.weight", .{li_gdp}, &.{GDP_H * GDP_DV}, .F32, 1.0);
 
-    try t.fill("layers.1.ffn_norm.weight", .{}, &.{H}, .F32, 1.0);
-    try t.fill("layers.1.ffn_connection.reader.read_logit", .{}, &.{S}, .F32, 0.0);
-    try t.fill("layers.1.ffn_connection.writer.write_logit", .{}, &.{S}, .F32, 0.0);
-    try t.fill("layers.1.ffn_connection.writer.discount.retention_logit", .{}, &.{S}, .F32, 1.0);
-    try t.rand("layers.1.ffn.ffn.w1.weight", .{}, &.{ INTER, H }, .F32, 0.1);
-    try t.rand("layers.1.ffn.ffn.w2.weight", .{}, &.{ H, INTER }, .F32, 0.1);
+        try t.fill("layers.{d}.ffn_norm.weight", .{li_ffn}, &.{H}, .F32, 1.0);
+        try t.fill("layers.{d}.ffn_connection.reader.read_logit", .{li_ffn}, &.{S}, .F32, 0.0);
+        try t.fill("layers.{d}.ffn_connection.writer.write_logit", .{li_ffn}, &.{S}, .F32, 0.0);
+        try t.fill("layers.{d}.ffn_connection.writer.discount.retention_logit", .{li_ffn}, &.{S}, .F32, 1.0);
+        try t.rand("layers.{d}.ffn.ffn.w1.weight", .{li_ffn}, &.{ INTER, H }, .F32, 0.1);
+        try t.rand("layers.{d}.ffn.ffn.w2.weight", .{li_ffn}, &.{ H, INTER }, .F32, 0.1);
 
-    // Block 1: sublayer 2 = * (DSA full), sublayer 3 = E (Shortcut Latent MoE, co-located under layers.2.*)
-    try t.fill("layers.2.attention_norm.weight", .{}, &.{H}, .F32, 1.0);
-    try t.fill("layers.2.attention_connection.reader.read_logit", .{}, &.{S}, .F32, 0.0);
-    try t.fill("layers.2.attention_connection.writer.write_logit", .{}, &.{S}, .F32, 0.0);
-    try t.fill("layers.2.attention_connection.writer.discount.retention_logit", .{}, &.{S}, .F32, 1.0);
-    try t.rand("layers.2.attention.wq.weight", .{}, &.{ N_HEADS * HD, H }, .F32, 0.1);
-    try t.rand("layers.2.attention.wk.weight", .{}, &.{ HD, H }, .F32, 0.1);
-    try t.rand("layers.2.attention.wv.weight", .{}, &.{ HD, H }, .F32, 0.1);
-    try t.rand("layers.2.attention.wo.weight", .{}, &.{ H, N_HEADS * HD }, .F32, 0.1);
-    try t.fill("layers.2.attention.indexer.q_input_norm.weight", .{}, &.{H}, .F32, 1.0);
-    try t.fill("layers.2.attention.indexer.q_input_norm.bias", .{}, &.{H}, .F32, 0.0);
-    try t.rand("layers.2.attention.indexer.wq_b.weight", .{}, &.{ IDX_H * IDX_D, H }, .F32, 0.1);
-    try t.rand("layers.2.attention.indexer.wk.weight", .{}, &.{ IDX_D, H }, .F32, 0.1);
-    try t.fill("layers.2.attention.indexer.k_norm.weight", .{}, &.{IDX_D}, .F32, 1.0);
-    try t.fill("layers.2.attention.indexer.k_norm.bias", .{}, &.{IDX_D}, .F32, 0.0);
-    try t.rand("layers.2.attention.indexer.weights_proj.weight", .{}, &.{ IDX_H, H }, .F32, 0.1);
+        try t.fill("layers.{d}.attention_norm.weight", .{li_dsa}, &.{H}, .F32, 1.0);
+        try t.fill("layers.{d}.attention_connection.reader.read_logit", .{li_dsa}, &.{S}, .F32, 0.0);
+        try t.fill("layers.{d}.attention_connection.writer.write_logit", .{li_dsa}, &.{S}, .F32, 0.0);
+        try t.fill("layers.{d}.attention_connection.writer.discount.retention_logit", .{li_dsa}, &.{S}, .F32, 1.0);
+        try t.rand("layers.{d}.attention.wq.weight", .{li_dsa}, &.{ N_HEADS * HD, H }, .F32, 0.1);
+        try t.rand("layers.{d}.attention.wk.weight", .{li_dsa}, &.{ HD, H }, .F32, 0.1);
+        try t.rand("layers.{d}.attention.wv.weight", .{li_dsa}, &.{ HD, H }, .F32, 0.1);
+        try t.rand("layers.{d}.attention.wo.weight", .{li_dsa}, &.{ H, N_HEADS * HD }, .F32, 0.1);
+        try t.fill("layers.{d}.attention.indexer.q_input_norm.weight", .{li_dsa}, &.{H}, .F32, 1.0);
+        try t.fill("layers.{d}.attention.indexer.q_input_norm.bias", .{li_dsa}, &.{H}, .F32, 0.0);
+        try t.rand("layers.{d}.attention.indexer.wq_b.weight", .{li_dsa}, &.{ IDX_H * IDX_D, H }, .F32, 0.1);
+        try t.rand("layers.{d}.attention.indexer.wk.weight", .{li_dsa}, &.{ IDX_D, H }, .F32, 0.1);
+        try t.fill("layers.{d}.attention.indexer.k_norm.weight", .{li_dsa}, &.{IDX_D}, .F32, 1.0);
+        try t.fill("layers.{d}.attention.indexer.k_norm.bias", .{li_dsa}, &.{IDX_D}, .F32, 0.0);
+        try t.rand("layers.{d}.attention.indexer.weights_proj.weight", .{li_dsa}, &.{ IDX_H, H }, .F32, 0.1);
 
-    try t.fill("layers.2.ffn_norm.weight", .{}, &.{H}, .F32, 1.0);
-    try t.fill("layers.2.ffn_connection.reader.read_logit", .{}, &.{S}, .F32, 0.0);
-    try t.fill("layers.2.ffn_connection.writer.write_logit", .{}, &.{S}, .F32, 0.0);
-    try t.fill("layers.2.ffn_connection.writer.discount.retention_logit", .{}, &.{S}, .F32, 1.0);
-    try t.fill("layers.2.shortcut_moe_pre_norm.weight", .{}, &.{H}, .F32, 1.0);
-    try t.fill("layers.2.shortcut_moe_reader.read_logit", .{}, &.{S}, .F32, 0.0);
-    try t.rand("layers.2.gate.weight", .{}, &.{ E, H }, .F32, 0.2);
-    try t.fill("layers.2.router_biases", .{}, &.{E}, .F32, 0.0);
-    try t.rand("layers.2.routed_expert_down_proj.weight", .{}, &.{ LATENT, H }, .F32, 0.1);
-    try t.fill("layers.2.routed_expert_norm.weight", .{}, &.{LATENT}, .F32, 1.0);
-    try t.rand("layers.2.routed_expert_up_proj.weight", .{}, &.{ H, LATENT }, .F32, 0.1);
-    try t.rand("layers.2.shared_experts.w1.weight", .{}, &.{ MOE_INTER, H }, .F32, 0.1);
-    try t.rand("layers.2.shared_experts.w2.weight", .{}, &.{ H, MOE_INTER }, .F32, 0.1);
-    for (0..E) |e| {
-        try t.rand("layers.2.experts.{d}.w1.weight", .{e}, &.{ MOE_INTER, LATENT }, .F32, 0.1);
-        try t.rand("layers.2.experts.{d}.w2.weight", .{e}, &.{ LATENT, MOE_INTER }, .F32, 0.1);
+        try t.fill("layers.{d}.ffn_norm.weight", .{li_dsa}, &.{H}, .F32, 1.0);
+        try t.fill("layers.{d}.ffn_connection.reader.read_logit", .{li_dsa}, &.{S}, .F32, 0.0);
+        try t.fill("layers.{d}.ffn_connection.writer.write_logit", .{li_dsa}, &.{S}, .F32, 0.0);
+        try t.fill("layers.{d}.ffn_connection.writer.discount.retention_logit", .{li_dsa}, &.{S}, .F32, 1.0);
+        try t.fill("layers.{d}.shortcut_moe_pre_norm.weight", .{li_dsa}, &.{H}, .F32, 1.0);
+        try t.fill("layers.{d}.shortcut_moe_reader.read_logit", .{li_dsa}, &.{S}, .F32, 0.0);
+        try t.rand("layers.{d}.gate.weight", .{li_dsa}, &.{ E, H }, .F32, 0.2);
+        try t.fill("layers.{d}.router_biases", .{li_dsa}, &.{E}, .F32, 0.0);
+        try t.rand("layers.{d}.routed_expert_down_proj.weight", .{li_dsa}, &.{ LATENT, H }, .F32, 0.1);
+        try t.fill("layers.{d}.routed_expert_norm.weight", .{li_dsa}, &.{LATENT}, .F32, 1.0);
+        try t.rand("layers.{d}.routed_expert_up_proj.weight", .{li_dsa}, &.{ H, LATENT }, .F32, 0.1);
+        try t.rand("layers.{d}.shared_experts.w1.weight", .{li_dsa}, &.{ MOE_INTER, H }, .F32, 0.1);
+        try t.rand("layers.{d}.shared_experts.w2.weight", .{li_dsa}, &.{ H, MOE_INTER }, .F32, 0.1);
+        for (0..E) |e| {
+            try t.rand("layers.{d}.experts.{d}.w1.weight", .{ li_dsa, e }, &.{ MOE_INTER, LATENT }, .F32, 0.1);
+            try t.rand("layers.{d}.experts.{d}.w2.weight", .{ li_dsa, e }, &.{ LATENT, MOE_INTER }, .F32, 0.1);
+        }
     }
 
     return t;
 }
 
-pub const fixture_config =
-    \\{"model_type":"mistral_large5","dim":64,"hidden_dim":128,"n_layers":4,"vocab_size":64,
-    \\"n_heads":2,"n_kv_heads":1,"head_dim":32,"norm_eps":1e-5,"max_position_embeddings":4096,
-    \\"tied_embeddings":false,"nope":"nope","layer_naming_convention":"megatron","ffn_type":"squared_relu",
-    \\"squared_relu_tanh_clamp_scale":16.0,"unemb_logits_in_fp32":true,"hybrid_layer_pattern":"M-*E",
-    \\"gdp":{"n_qk_heads":2,"n_v_heads":2,"qk_head_dim":32,"v_head_dim":16,"conv_kernel_size":4,"num_householder":3,"output_gate":"mamba2","decay":{"activation":"softplus","lower_bound":null}},
-    \\"dsa":{"topk":4,"n_heads":2,"head_dim":32,"norm_eps":1e-6,"sharing":"off,off,full,off"},
-    \\"moe":{"num_experts":4,"num_experts_per_tok":2,"expert_hidden_dim":32,"expert_latent_dim":32,"num_shared_experts":1,"routed_scale":3.16,"renorm_strategy":"NORMALIZED_SIGMOID","use_load_balancing_bias":true,"router_bias_space":"score","shortcut_moe_pos1":true,"expert_latent_rms_norm":true},
-    \\"residual":{"wide_residual":{"num_residuals":3,"retention":{"max_forget":0.1}}}}
-;
+/// The fixture config with `hybrid_layer_pattern = "M-*E"` and its indexer sharing repeated
+/// `reps` times (`n_layers = 4 * reps`).
+pub fn fixtureConfig(a: std.mem.Allocator, reps: u32) ![]const u8 {
+    var pattern: std.ArrayList(u8) = .empty;
+    defer pattern.deinit(a);
+    var sharing: std.ArrayList(u8) = .empty;
+    defer sharing.deinit(a);
+    for (0..reps) |_| {
+        try pattern.appendSlice(a, "M-*E");
+        if (sharing.items.len != 0) try sharing.append(a, ',');
+        try sharing.appendSlice(a, "off,off,full,off");
+    }
+    return std.fmt.allocPrint(a,
+        \\{{"model_type":"mistral_large5","dim":64,"hidden_dim":128,"n_layers":{d},"vocab_size":64,
+        \\"n_heads":2,"n_kv_heads":1,"head_dim":32,"norm_eps":1e-5,"max_position_embeddings":4096,
+        \\"tied_embeddings":false,"nope":"nope","layer_naming_convention":"megatron","ffn_type":"squared_relu",
+        \\"squared_relu_tanh_clamp_scale":16.0,"unemb_logits_in_fp32":true,"hybrid_layer_pattern":"{s}",
+        \\"gdp":{{"n_qk_heads":2,"n_v_heads":2,"qk_head_dim":32,"v_head_dim":16,"conv_kernel_size":4,"num_householder":3,"output_gate":"mamba2","decay":{{"activation":"softplus","lower_bound":null}}}},
+        \\"dsa":{{"topk":4,"n_heads":2,"head_dim":32,"norm_eps":1e-6,"sharing":"{s}"}},
+        \\"moe":{{"num_experts":4,"num_experts_per_tok":2,"expert_hidden_dim":32,"expert_latent_dim":32,"num_shared_experts":1,"routed_scale":3.16,"renorm_strategy":"NORMALIZED_SIGMOID","use_load_balancing_bias":true,"router_bias_space":"score","shortcut_moe_pos1":true,"expert_latent_rms_norm":true}},
+        \\"residual":{{"wide_residual":{{"num_residuals":3,"retention":{{"max_forget":0.1}}}}}}}}
+    , .{ 4 * reps, pattern.items, sharing.items });
+}
 
 // ── tests ──
 

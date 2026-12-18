@@ -71,41 +71,53 @@ fn selectIndexerTopk(
     return sc.concat(parts, 0);
 }
 
-/// Forward one DSA Sparse MQA layer for a single slot (`x` `[1, T, hidden]`).
-/// `shared_topk` holds an owned `[T, K_top]` index array written by `.full` layers when `T_all > topk`
-/// and consumed by downstream `.shared` layers (caller frees `shared_topk` at end of forward).
+const Projections = struct {
+    x: Array,
+    q: Array,
+    k: Array,
+    v: Array,
+    wp: ?Array,
+};
+
+fn slotSlice(sc: *Scope, arr: Array, slots: usize, idx: usize) !Array {
+    if (slots == 1) return arr;
+    const start: c_int = @intCast(idx);
+    return sc.slice(arr, 0, start, start + 1);
+}
+
+/// Project the batch together. Each slot has its own KV length and shared indexer result.
 pub fn forward(
     sc: *Scope,
     cfg: *const config.Config,
     spec: config.BlockSpec,
     w: *const weights.DsaWeights,
-    x: Array,
+    input: Array,
     ops: *const abi.CacheOps,
-    cache: abi.Handle,
+    caches: []const abi.Handle,
     layer: u32,
-    offset: u32,
-    shared_topk: *?Array,
+    positions: []const u32,
+    topk: []?Array,
+    parts: []Array,
 ) !Array {
-    const sh = mlx.getShape(x);
+    const sh = mlx.getShape(input);
+    const b: c_int = sh[0];
     const t: c_int = sh[1];
     const h_q: c_int = @intCast(cfg.num_attention_heads);
     const h_kv: c_int = @intCast(cfg.num_key_value_heads);
     const hd: c_int = @intCast(cfg.head_dim);
     const d_idx: c_int = @intCast(cfg.dsa_index_head_dim);
-    const sm_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
-    const none = Array{ .ctx = null };
+    const h_idx: c_int = @intCast(cfg.dsa_index_heads);
 
-    // 1. QKV (+ optional indexer wk & weights_proj) projections (NoPE).
+    // 1. Batched QKV (+ optional indexer wk & weights_proj) projections (NoPE).
     const q_dim = h_q * hd;
     const kv_dim = h_kv * hd;
-    const h_idx: c_int = @intCast(cfg.dsa_index_heads);
     var q_raw: Array = undefined;
     var k_raw: Array = undefined;
     var v_raw: Array = undefined;
     var ik_raw_pre: ?Array = null;
     var wp_pre: ?Array = null;
     if (w.qkv_proj.w.ctx != null) {
-        const all = try w.qkv_proj.forward(sc, x);
+        const all = try w.qkv_proj.forward(sc, input);
         q_raw = try sc.slice(all, 2, 0, q_dim);
         k_raw = try sc.slice(all, 2, q_dim, q_dim + kv_dim);
         v_raw = try sc.slice(all, 2, q_dim + kv_dim, q_dim + 2 * kv_dim);
@@ -115,24 +127,56 @@ pub fn forward(
             wp_pre = try sc.slice(all, 2, o_ik + d_idx, o_ik + d_idx + h_idx);
         }
     } else {
-        q_raw = try w.wq.forward(sc, x);
-        k_raw = try w.wk.forward(sc, x);
-        v_raw = try w.wv.forward(sc, x);
+        q_raw = try w.wq.forward(sc, input);
+        k_raw = try w.wk.forward(sc, input);
+        v_raw = try w.wv.forward(sc, input);
     }
 
-    const k = try sc.transpose(try sc.reshape(k_raw, &.{ 1, t, h_kv, hd }), &.{ 0, 2, 1, 3 });
-    const v = try sc.transpose(try sc.reshape(v_raw, &.{ 1, t, h_kv, hd }), &.{ 0, 2, 1, 3 });
+    const k = try sc.transpose(try sc.reshape(k_raw, &.{ b, t, h_kv, hd }), &.{ 0, 2, 1, 3 });
+    const v = try sc.transpose(try sc.reshape(v_raw, &.{ b, t, h_kv, hd }), &.{ 0, 2, 1, 3 });
 
-    // 2. Append KV (and indexer K packed into `k` when `sharing == .full`) to the engine's KV cache.
+    // 2. Pack indexer K into `k` across the whole batch when `sharing == .full`.
     const k_to_cache = if (spec.dsa_sharing == .full) blk: {
         const ix = &w.indexer.?;
-        const ik_raw = ik_raw_pre orelse try ix.wk.forward(sc, x);
+        const ik_raw = ik_raw_pre orelse try ix.wk.forward(sc, input);
         var ikn_raw = mlx.mlx_array_new();
         const ikn = try sc.res(mlx.mlx_fast_layer_norm(&ikn_raw, ik_raw, ix.k_norm_w, ix.k_norm_b, cfg.dsa_norm_eps, sc.s), &ikn_raw);
         const ikn_cast = if (mlx.mlx_array_dtype(ikn) == mlx.mlx_array_dtype(k)) ikn else try sc.astype(ikn, mlx.mlx_array_dtype(k));
-        const ik_4d = try sc.reshape(ikn_cast, &.{ 1, h_kv, t, d_idx });
+        const ik_4d = try sc.reshape(ikn_cast, &.{ b, h_kv, t, d_idx });
         break :blk try sc.concat(&.{ k, ik_4d }, 3);
     } else k;
+
+    const proj: Projections = .{ .x = input, .q = q_raw, .k = k_to_cache, .v = v, .wp = wp_pre };
+    for (caches, positions, 0..) |cache, pos, i| {
+        parts[i] = try attend(sc, cfg, spec, w, proj, caches.len, i, ops, cache, layer, pos, &topk[i]);
+    }
+    return w.wo.forward(sc, if (caches.len == 1) parts[0] else try sc.concat(parts, 0));
+}
+
+fn attend(
+    sc: *Scope,
+    cfg: *const config.Config,
+    spec: config.BlockSpec,
+    w: *const weights.DsaWeights,
+    proj: Projections,
+    slots: usize,
+    slot_i: usize,
+    ops: *const abi.CacheOps,
+    cache: abi.Handle,
+    layer: u32,
+    offset: u32,
+    shared_topk: *?Array,
+) !Array {
+    const q_raw = try slotSlice(sc, proj.q, slots, slot_i);
+    const k_to_cache = try slotSlice(sc, proj.k, slots, slot_i);
+    const v = try slotSlice(sc, proj.v, slots, slot_i);
+    const t: c_int = mlx.getShape(q_raw)[1];
+    const h_q: c_int = @intCast(cfg.num_attention_heads);
+    const h_kv: c_int = @intCast(cfg.num_key_value_heads);
+    const hd: c_int = @intCast(cfg.head_dim);
+    const d_idx: c_int = @intCast(cfg.dsa_index_head_dim);
+    const sm_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
+    const none = Array{ .ctx = null };
 
     var view: abi.KvView = .{};
     if (!ops.append(cache, layer, .{ .ctx = k_to_cache.ctx }, .{ .ctx = v.ctx }, 0, .{ .ctx = sc.s.ctx }, &view).isOk())
@@ -145,32 +189,28 @@ pub fn forward(
 
     // 3. Attention: dense causal SDPA when `T_all <= topk` or `sharing == .off`; sparse top-k MQA otherwise.
     const use_sparse = spec.dsa_sharing != .off and t_all > @as(c_int, @intCast(cfg.dsa_topk));
+    if (spec.dsa_sharing == .full) {
+        if (shared_topk.*) |prev| _ = mlx.mlx_array_free(prev);
+        shared_topk.* = null;
+        if (use_sparse) {
+            const x_slot = try slotSlice(sc, proj.x, slots, slot_i);
+            const wp_slot = if (proj.wp) |all| try slotSlice(sc, all, slots, slot_i) else null;
+            const idx = try selectIndexerTopk(sc, cfg, &w.indexer.?, x_slot, wp_slot, view_k, hd, @intCast(offset), t);
+            shared_topk.* = sc.out(idx);
+        }
+    }
     if (use_sparse and t > 1) {
         // Fused sparse MQA prefill: zero k_sel/v_sel/logits/probs materialization, reads packed `view_k` directly.
         if (h_kv != 1) return error.SparseMultiKvHeadUnsupported;
-        const sel: Array = switch (spec.dsa_sharing) {
-            .full => sblk: {
-                const idx = try selectIndexerTopk(sc, cfg, &w.indexer.?, x, wp_pre, view_k, hd, @intCast(offset), t);
-                if (shared_topk.*) |prev| _ = mlx.mlx_array_free(prev);
-                shared_topk.* = sc.out(idx);
-                break :sblk idx;
-            },
-            .shared => shared_topk.* orelse return error.MissingSharedIndexerTopk,
-            .off => unreachable,
-        };
+        const sel = shared_topk.* orelse return error.MissingSharedIndexerTopk;
         const q_bthd = try sc.reshape(q_raw, &.{ 1, t, h_q, hd });
         const out_bthd = try kernels.dsaSparseMqaPrefill(sc, q_bthd, view_k, view_v, sel, @intCast(offset), sm_scale);
-        const flat = try sc.reshape(out_bthd, &.{ 1, t, h_q * hd });
-        return w.wo.forward(sc, flat);
+        return sc.reshape(out_bthd, &.{ 1, t, h_q * hd });
     }
 
     const q = try sc.transpose(try sc.reshape(q_raw, &.{ 1, t, h_q, hd }), &.{ 0, 2, 1, 3 });
     const k_all = if (spec.dsa_sharing == .full) try sc.slice(view_k, 3, 0, hd) else view_k;
     const attn = if (!use_sparse) blk: {
-        if (spec.dsa_sharing == .full) {
-            if (shared_topk.*) |prev| _ = mlx.mlx_array_free(prev);
-            shared_topk.* = null;
-        }
         const k_stride_aligned = spec.dsa_sharing != .full or @rem(hd + d_idx, 8) == 0;
         if (t > 1 and t_all == @as(c_int, @intCast(offset)) + t and k_stride_aligned) {
             if (try fusedSdpa256Prefill(sc.s, q, k_all, view_v, sm_scale, 0)) |fa| {
@@ -182,16 +222,7 @@ pub fn forward(
     } else blk: {
         // Decode fast path (`t == 1`): gather `[1, h_kv, k_top, hd]` and attend with fused SDPA.
         const k_top: c_int = @intCast(cfg.dsa_topk);
-        const sel: Array = switch (spec.dsa_sharing) {
-            .full => sblk: {
-                const idx = try selectIndexerTopk(sc, cfg, &w.indexer.?, x, wp_pre, view_k, hd, @intCast(offset), t);
-                if (shared_topk.*) |prev| _ = mlx.mlx_array_free(prev);
-                shared_topk.* = sc.out(idx);
-                break :sblk idx;
-            },
-            .shared => shared_topk.* orelse return error.MissingSharedIndexerTopk,
-            .off => unreachable,
-        };
+        const sel = shared_topk.* orelse return error.MissingSharedIndexerTopk;
         const idx_1d = try sc.reshape(sel, &.{k_top});
         var ks_raw = mlx.mlx_array_new();
         const k_sel = try sc.res(mlx.mlx_take_axis(&ks_raw, k_all, idx_1d, 2, sc.s), &ks_raw);
@@ -201,6 +232,5 @@ pub fn forward(
         break :blk try sc.res(mlx.mlx_fast_scaled_dot_product_attention(&a_raw, q, k_sel, v_sel, sm_scale, "", none, none, false, sc.s), &a_raw);
     };
 
-    const flat = try sc.reshape(try sc.transpose(attn, &.{ 0, 2, 1, 3 }), &.{ 1, t, h_q * hd });
-    return w.wo.forward(sc, flat);
+    return sc.reshape(try sc.transpose(attn, &.{ 0, 2, 1, 3 }), &.{ 1, t, h_q * hd });
 }

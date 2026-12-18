@@ -7,7 +7,7 @@ const quant_abi = @import("../../abi/quant.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const Scope = @import("../../mlx/scope.zig").Scope;
 const params = @import("../../sdk/quant/params.zig");
-const qmatmulBits = @import("../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
+const qmatmulProjected = @import("../../sdk/blocks/linear/qmatmul.zig").qmatmulProjected;
 const transposeBf16Weight = @import("../../mlx/array.zig").transposeBf16Weight;
 const config = @import("config.zig");
 const wide = @import("wide_residual.zig");
@@ -62,7 +62,9 @@ pub const Linear = struct {
     /// `x @ W^T` (output kept in `sc`).
     pub fn forward(self: *const Linear, sc: *Scope, x: Array) !Array {
         if (self.s.ctx != null) {
-            return sc.keep(try qmatmulBits(x, self.w, self.s, self.b, self.bits, self.group_size, self.mode, sc.s));
+            const sh = mlx.getShape(x);
+            const solo = self.bits == 8 and self.group_size == 64 and soloLatent(device.device(), sh, mlx.getShape(self.w)[0]);
+            return sc.keep(try qmatmulProjected(x, self.w, self.s, self.b, self.bits, self.group_size, self.mode, solo, sc.s));
         }
         const w_dt = mlx.mlx_array_dtype(self.w);
         const x_in = if (mlx.mlx_array_dtype(x) == w_dt) x else try sc.astype(x, w_dt);
@@ -969,4 +971,19 @@ pub fn loadTrunk(ctx: *const abi.LoadCtx, cfg: *const config.Config) !TrunkWeigh
     }
 
     return tw;
+}
+
+const device = @import("../../mlx/device.zig");
+
+fn soloLatent(dev: device.Device, shape: []const c_int, n: c_int) bool {
+    return n == 768 and dev.gen == 17 and dev.dies == 2 and dev.nax and std.mem.eql(c_int, shape, &.{ 1, 1, 3072 });
+}
+
+test "nemochonk solo latent projection only spreads Nano down on dual-die M5" {
+    const ultra: device.Device = .{ .gen = 17, .dies = 2, .nax = true };
+    try std.testing.expect(soloLatent(ultra, &.{ 1, 1, 3072 }, 768));
+    try std.testing.expect(!soloLatent(ultra, &.{ 1, 2, 3072 }, 768));
+    try std.testing.expect(!soloLatent(ultra, &.{ 2, 1, 3072 }, 768));
+    try std.testing.expect(!soloLatent(ultra, &.{ 1, 1, 3072 }, 4096));
+    try std.testing.expect(!soloLatent(.{ .gen = 17, .nax = true }, &.{ 1, 1, 3072 }, 768));
 }

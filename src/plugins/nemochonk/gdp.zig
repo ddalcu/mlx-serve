@@ -30,22 +30,25 @@ fn stableSoftplusF32(sc: *Scope, x: Array) !Array {
     return sc.res(mlx.mlx_where(&out_raw, le, sp, x, sc.s), &out_raw);
 }
 
-/// Forward one GDP linear-attention layer for a single slot (`x` `[1, T, hidden]`).
+/// Forward one GDP linear-attention layer with independent per-slot states and joined projections.
 /// When `capture_verify` is true (`Mode.verify`), also records `.conv_input` (`[1, W-1+T, conv_dim]`)
 /// and `.state_seq` (`[T, 1, Hv, Dv, Dk]`) for zero-reforward speculative rollback on partial accept.
 pub fn forward(
     sc: *Scope,
     cfg: *const config.Config,
     w: *const weights.GdpWeights,
-    x: Array,
+    input: Array,
     ops: *const abi.CacheOps,
-    cache: abi.Handle,
+    caches: []const abi.Handle,
     layer: u32,
     capture_verify: bool,
+    parts: []Array,
 ) !Array {
-    const sh = mlx.getShape(x);
-    const t: c_int = sh[1];
-    const act_dt = mlx.mlx_array_dtype(x);
+    const sh = mlx.getShape(input);
+    const t = sh[1];
+    const total = sh[0] * t;
+
+    const act_dt = mlx.mlx_array_dtype(input);
     const h: c_int = @intCast(cfg.gdp_num_heads);
     const dk: c_int = @intCast(cfg.gdp_qk_head_dim);
     const dv: c_int = @intCast(cfg.gdp_v_head_dim);
@@ -64,13 +67,15 @@ pub fn forward(
     var decay_raw: Array = undefined;
     var beta_raw: Array = undefined;
     if (w.in_proj.w.ctx != null) {
-        const all = try w.in_proj.forward(sc, x);
+        const projected = try w.in_proj.forward(sc, input);
+        const all = if (caches.len == 1) projected else try sc.reshape(projected, &.{ 1, total, -1 });
         qkv_src = all;
         gate_src = all;
         gate_col_offset = conv_dim;
         decay_raw = try sc.slice(all, 2, conv_dim + gate_dim, conv_dim + gate_dim + h);
         beta_raw = try sc.slice(all, 2, conv_dim + gate_dim + h, conv_dim + gate_dim + h + h * khh);
     } else {
+        const x = if (caches.len == 1) input else try sc.reshape(input, &.{ 1, total, sh[2] });
         const q_raw = try w.wq.forward(sc, x);
         const k_raw = try w.wk.forward(sc, x);
         const v_raw = try w.wv.forward(sc, x);
@@ -94,50 +99,59 @@ pub fn forward(
     const g_decay = try sc.res(mlx.mlx_exp(&g_dec_raw, log_g, sc.s), &g_dec_raw);
 
     const beta_f32 = if (mlx.mlx_array_dtype(beta_raw) == .float32) beta_raw else try sc.astype(beta_raw, .float32);
-    const beta = try sc.reshape(try sc.sigmoid(beta_f32), &.{ 1, t, h, khh });
+    const beta = try sc.reshape(try sc.sigmoid(beta_f32), &.{ 1, total, h, khh });
 
     // 3. Depthwise causal Conv1d + SiLU + L2-norm + K_hh Householder recurrence.
-    const prev_conv_raw = ops.state(cache, layer, .conv);
-    const prev_conv: Array = if (prev_conv_raw.ctx != null)
-        .{ .ctx = prev_conv_raw.ctx }
-    else
-        try sc.zeros(&.{ 1, k_w - 1, conv_dim }, act_dt);
-    const prev_ssm_raw = ops.state(cache, layer, .ssm);
-    const state_in: Array = if (prev_ssm_raw.ctx != null)
-        .{ .ctx = prev_ssm_raw.ctx }
-    else
-        try sc.zeros(&.{ 1, h, dv, dk }, .float32);
+    for (caches, 0..) |cache, i| {
+        const start = @as(c_int, @intCast(i)) * t;
+        const qkv_row = if (caches.len == 1) qkv_src else try sc.slice(qkv_src, 1, start, start + t);
+        const g_row = if (caches.len == 1) g_decay else try sc.slice(g_decay, 1, start, start + t);
+        const beta_row = if (caches.len == 1) beta else try sc.slice(beta, 1, start, start + t);
+        const prev_conv_raw = ops.state(cache, layer, .conv);
+        const prev_conv: Array = if (prev_conv_raw.ctx != null)
+            .{ .ctx = prev_conv_raw.ctx }
+        else
+            try sc.zeros(&.{ 1, k_w - 1, conv_dim }, act_dt);
+        const prev_ssm_raw = ops.state(cache, layer, .ssm);
+        const state_in: Array = if (prev_ssm_raw.ctx != null)
+            .{ .ctx = prev_ssm_raw.ctx }
+        else
+            try sc.zeros(&.{ 1, h, dv, dk }, .float32);
 
-    const rec: kernels.GdpResult = if (!capture_verify) blk: {
-        // Fused zero-copy Conv1d+SiLU+L2Norm (reads `qkv_src` strided; skips concat / 3x FP32 buffers)
-        // + pre-normalized recurrence (blocked-SRAM prefill for T >= 16, fast decode for T < 16).
-        const conv = try kernels.gdpConvSiluL2(sc, prev_conv, qkv_src, w.conv_w_f32, h, dk, dv, khh);
-        if (!ops.set_state(cache, layer, .conv, .{ .ctx = conv.new_conv.ctx }).isOk()) return error.CacheOpFailed;
-        break :blk try kernels.gdpHouseholderPrefill(sc, conv.q_hat, conv.k_hat, conv.v_act, g_decay, beta, state_in);
-    } else blk: {
-        // Verify path (`Mode.verify`): also records `.conv_input` and `.state_seq` for partial-accept rollback.
-        const qkv = if (w.in_proj.w.ctx != null) try sc.slice(qkv_src, 2, 0, conv_dim) else qkv_src;
-        const conv_in = try sc.concat(&.{ prev_conv, qkv }, 1);
-        const new_conv = try sc.slice(conv_in, 1, t, t + k_w - 1);
-        if (!ops.set_state(cache, layer, .conv, .{ .ctx = new_conv.ctx }).isOk()) return error.CacheOpFailed;
-        if (!ops.set_state(cache, layer, .conv_input, .{ .ctx = conv_in.ctx }).isOk()) return error.CacheOpFailed;
+        const rec: kernels.GdpResult = if (!capture_verify) blk: {
+            // Fused zero-copy Conv1d+SiLU+L2Norm (reads `qkv_row` strided; skips concat / 3x FP32 buffers)
+            // + pre-normalized recurrence (blocked-SRAM prefill for T >= 16, fast decode for T < 16).
+            const conv = try kernels.gdpConvSiluL2(sc, prev_conv, qkv_row, w.conv_w_f32, h, dk, dv, khh);
+            if (!ops.set_state(cache, layer, .conv, .{ .ctx = conv.new_conv.ctx }).isOk()) return error.CacheOpFailed;
+            break :blk try kernels.gdpHouseholderPrefill(sc, conv.q_hat, conv.k_hat, conv.v_act, g_row, beta_row, state_in);
+        } else blk: {
+            // Verify path (`Mode.verify`): also records `.conv_input` and `.state_seq` for partial-accept rollback.
+            const qkv = if (w.in_proj.w.ctx != null) try sc.slice(qkv_row, 2, 0, conv_dim) else qkv_row;
+            const conv_in = try sc.concat(&.{ prev_conv, qkv }, 1);
+            const new_conv = try sc.slice(conv_in, 1, t, t + k_w - 1);
+            if (!ops.set_state(cache, layer, .conv, .{ .ctx = new_conv.ctx }).isOk()) return error.CacheOpFailed;
+            if (!ops.set_state(cache, layer, .conv_input, .{ .ctx = conv_in.ctx }).isOk()) return error.CacheOpFailed;
 
-        const conv_in_f32 = if (mlx.mlx_array_dtype(conv_in) == .float32) conv_in else try sc.astype(conv_in, .float32);
-        var conv_raw = mlx.mlx_array_new();
-        const conv_y = try sc.res(mlx.mlx_conv1d(&conv_raw, conv_in_f32, w.conv_w_f32, 1, 0, 1, conv_dim, sc.s), &conv_raw);
-        const conv_act = try sc.silu(conv_y);
+            const conv_in_f32 = if (mlx.mlx_array_dtype(conv_in) == .float32) conv_in else try sc.astype(conv_in, .float32);
+            var conv_raw = mlx.mlx_array_new();
+            const conv_y = try sc.res(mlx.mlx_conv1d(&conv_raw, conv_in_f32, w.conv_w_f32, 1, 0, 1, conv_dim, sc.s), &conv_raw);
+            const conv_act = try sc.silu(conv_y);
 
-        const q_c = try sc.reshape(try sc.slice(conv_act, 2, 0, q_dim), &.{ 1, t, h, dk });
-        const k_c = try sc.reshape(try sc.slice(conv_act, 2, q_dim, q_dim + k_dim), &.{ 1, t, h, khh, dk });
-        const v_c = try sc.reshape(try sc.slice(conv_act, 2, q_dim + k_dim, conv_dim), &.{ 1, t, h, khh, dv });
-        break :blk try kernels.gdpHouseholder(sc, q_c, k_c, v_c, g_decay, beta, state_in, true);
-    };
-    if (!ops.set_state(cache, layer, .ssm, .{ .ctx = rec.state.ctx }).isOk()) return error.CacheOpFailed;
-    if (capture_verify) {
-        if (!ops.set_state(cache, layer, .state_seq, .{ .ctx = rec.state_seq.ctx }).isOk()) return error.CacheOpFailed;
+            const q_c = try sc.reshape(try sc.slice(conv_act, 2, 0, q_dim), &.{ 1, t, h, dk });
+            const k_c = try sc.reshape(try sc.slice(conv_act, 2, q_dim, q_dim + k_dim), &.{ 1, t, h, khh, dk });
+            const v_c = try sc.reshape(try sc.slice(conv_act, 2, q_dim + k_dim, conv_dim), &.{ 1, t, h, khh, dv });
+            break :blk try kernels.gdpHouseholder(sc, q_c, k_c, v_c, g_row, beta_row, state_in, true);
+        };
+        if (!ops.set_state(cache, layer, .ssm, .{ .ctx = rec.state.ctx }).isOk()) return error.CacheOpFailed;
+        if (capture_verify) {
+            if (!ops.set_state(cache, layer, .state_seq, .{ .ctx = rec.state_seq.ctx }).isOk()) return error.CacheOpFailed;
+        }
+
+        parts[i] = rec.y;
     }
+    const y = if (caches.len == 1) parts[0] else try sc.concat(parts, 1);
 
     // 4. Fused strided gate-first RMSNormGated(norm_before_gate=False, silu) -> flat `[1, T, H*Dv]` -> `wo`.
-    const flat = try kernels.rmsNormGatedPostStrided(sc, rec.y, gate_src, gate_col_offset, w.o_norm_f32, cfg.rms_norm_eps, act_dt);
-    return w.wo.forward(sc, flat);
+    const flat = try kernels.rmsNormGatedPostStrided(sc, y, gate_src, gate_col_offset, w.o_norm_f32, cfg.rms_norm_eps, act_dt);
+    return w.wo.forward(sc, if (caches.len == 1) flat else try sc.reshape(flat, &.{ sh[0], t, gate_dim }));
 }

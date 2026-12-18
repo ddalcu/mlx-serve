@@ -4,6 +4,38 @@
 
 - **A streaming chat request can ask for live prefill progress.** Setting `return_progress: true` makes `/v1/chat/completions` interleave llama.cpp/vLLM-compatible `prompt_progress` frames while the prompt forwards, so clients can tell a slow prefill from a hang.
 
+## v26.12.6 — NemoChonk, lighter and faster
+
+> **v26.12.6 updates v26.12.5 for NemoChonk.** NemoChonk Nano now reads long prompts and large pictures without running out of memory, and answers many chats at once about five times faster. Everything else is v26.12.5, below.
+
+![MLX-Serve v26.12.5 — NemoChonk](https://raw.githubusercontent.com/ddalcu/mlx-serve/main/media/v26.12.5/banner.png)
+
+**564 tokens per second across 24 simultaneous NemoChonk Nano chats**, up from **104** in v26.12.5, on one M5 Ultra with 256 GB of memory.
+
+### Highlights
+
+- **Serve many NemoChonk chats at once.** Chats running at the same time now share expert and output-head reads and draft their MTP tokens together. Each chat keeps its own history and rolls back its own rejected drafts. At 24 chats, total output went from **104 to 564 tokens per second**. One chat on its own went from about **121 to 128**.
+- **Read long prompts faster.** On the same Mac, NemoChonk Nano read a 30,000-token prompt at **3,930 tokens per second**, up from **2,760**.
+- **Faster MXFP4 experts on M5 Macs.** NemoChonk’s experts use a dedicated Metal MXFP4 path on NAX-capable Macs, and MTP drafts are shortlisted with a 2-bit head before the model’s own head scores the top 32.
+
+### Fixes
+
+- **NemoChonk no longer runs out of memory on its first long prompt.** Each prompt chunk used to keep every layer’s temporary arrays alive, so a 4,096-token chunk could need about 50 GB on top of the weights. The request failed with `Insufficient Memory` and every request after it failed too (#1863). A 30,000-token prompt now peaks at about **70 GB** instead of about **130 GB**.
+- **One large picture no longer needs 150 GB.** A 1540 × 1540 image went from a **147.7 GB** peak to **67.4 GB**, and the request from **3.32 s** to **2.03 s**.
+- **NVIDIA:** fixed an occasional CUDA error 700 in quantized matrix multiplies with a short inner dimension, seen on GB10 when prefilling MTP proof packs.
+
+### Before you upgrade
+
+| If you use | What’s changed |
+|---|---|
+| MTP with a 2-bit draft shortlist | Drafts now use the shortlist on dense BF16 output heads too. A shortlist miss can lower draft acceptance. Every token is still checked against the model’s own head. |
+
+### Thank you
+
+**Thank you to @d-b, @ddalcu, @ivanfioravanti and @thoro** for the fixes in this release, and to @luijoc for spotting the large-image memory peak.
+
+---
+
 ## v26.12.5 — Meet NemoChonk
 
 ![MLX-Serve v26.12.5 — NemoChonk, DeepSeek-V4.1 expert streaming from SSD, GLP steering and Thunderbolt](https://raw.githubusercontent.com/ddalcu/mlx-serve/main/media/v26.12.5/banner.png)
