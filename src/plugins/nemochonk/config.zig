@@ -543,7 +543,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         c.hidden_size == 0 or c.hidden_size > 1 << 16 or
         c.intermediate_size == 0 or c.intermediate_size > 1 << 18 or
         c.num_blocks == 0 or c.num_blocks > max_blocks or
-        c.num_attention_heads == 0 or c.num_key_value_heads == 0 or
+        c.num_attention_heads == 0 or c.num_attention_heads > 512 or c.num_key_value_heads == 0 or
         c.num_attention_heads % c.num_key_value_heads != 0 or
         c.head_dim == 0 or c.head_dim > 512 or
         c.num_residual_streams == 0 or c.num_residual_streams > max_residual_streams or
@@ -561,14 +561,15 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
             return unsupported("GDP dimensions out of range");
     }
     if (c.dsaLayerCount() > 0) {
-        if (c.dsa_topk == 0 or c.dsa_index_heads == 0 or c.dsa_index_heads > 128 or
+        if (c.dsa_topk == 0 or c.dsa_topk > 1 << 20 or c.dsa_index_heads == 0 or c.dsa_index_heads > 128 or
             c.dsa_index_head_dim == 0 or c.dsa_index_head_dim > 512)
             return unsupported("DSA dimensions out of range");
     }
     if (has_moe) {
         if (c.num_experts == 0 or c.num_experts > 4096 or
             c.num_experts_per_tok == 0 or c.num_experts_per_tok > c.num_experts or
-            c.moe_intermediate_size == 0 or c.moe_latent_size == 0 or
+            c.moe_intermediate_size == 0 or c.moe_intermediate_size > 1 << 18 or
+            c.moe_latent_size == 0 or c.moe_latent_size > 1 << 16 or c.num_shared_experts > 64 or
             c.n_group == 0 or c.topk_group == 0 or c.topk_group > c.n_group or
             c.num_experts % c.n_group != 0)
             return unsupported("MoE dimensions out of range");
@@ -799,6 +800,21 @@ fn parseJson(json: []const u8, stub: bool, out: *abi.Parsed) abi.Verdict {
     const mem: fixture.MemDir = .{ .files = &.{.{ .name = "params.json", .bytes = json }} };
     const dir = mem.packDir();
     return parse(&dir, abi.Str.of(json), .{}, null, stub, out);
+}
+
+test "nemochonk config: sizes past what the forward can cast to c_int are refused, not loaded" {
+    const raw = @embedFile("../../fixtures/model-configs/nemochonk.json");
+    for ([_][2][]const u8{
+        .{ "\"topk\": 2048", "\"topk\": 3000000000" },
+        .{ "\"expert_latent_dim\": 768", "\"expert_latent_dim\": 3000000000" },
+        .{ "\"num_shared_experts\": 1", "\"num_shared_experts\": 3000000000" },
+    }) |r| {
+        const bad = try std.mem.replaceOwned(u8, testing.allocator, raw, r[0], r[1]);
+        defer testing.allocator.free(bad);
+        try testing.expect(!std.mem.eql(u8, bad, raw));
+        var p: abi.Parsed = .{};
+        try testing.expect(!parseJson(bad, false, &p).isOk());
+    }
 }
 
 test "nemochonk config: real Nano 95B-A7B params.json parses all 72 sublayers into 40 blocks" {
