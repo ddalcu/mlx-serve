@@ -197,21 +197,8 @@ fn prefillBatchTokens(sch: *Scheduler, buf: []*Slot, len: usize, comptime prefil
         sch.n_prefilling = 0;
         sch.queue_mu.unlock(sch.io);
     }
-    var run: BatchRun = .{ .sch = sch, .buf = buf, .len = len, .prefill = &prefill, .joins = &joins, .drain_after_ns = drain_after_ns, .n_group = n_group, .group_tokens = group_tokens, .end = n_group };
-    if (n_group > 0) {
-        var group: prefill_rows.Group = .{ .members = buf[0..n_group], .rest = BatchRun.resume_, .rest_ctx = &run };
-        defer group.deinit();
-        run.group = &group;
-        while (run.n_group < prefill_rows.GROUP_MIN_ROWS and run.recruit()) {}
-        if (run.n_group >= prefill_rows.GROUP_MIN_ROWS) {
-            prefill_rows.active = &group;
-            defer prefill_rows.active = null;
-            run.go();
-        } else run.n_group = 0;
-        run.group = null;
-    }
-    run.end = run.len;
-    run.go();
+    var run: BatchRun = .{ .sch = sch, .buf = buf, .len = len, .prefill = &prefill, .joins = &joins, .drain_after_ns = drain_after_ns, .n_group = n_group, .group_tokens = group_tokens, .end = len };
+    run.groups(n_group, group_tokens);
     return run.ran;
 }
 
@@ -235,6 +222,9 @@ const BatchRun = struct {
     joins: *const fn (*Scheduler, *Slot, *Slot, *usize, usize) bool,
     drain_after_ns: u64,
     n_group: usize,
+    /// The `buf` index the current group opens at: its members are `buf[group_start..][0..n_group]`.
+    /// `len` in the serial tail, so `one` can tell a member from a serial slot at any `pi`.
+    group_start: usize = 0,
     group_tokens: usize = 0,
     end: usize,
     group: ?*prefill_rows.Group = null,
@@ -257,6 +247,61 @@ const BatchRun = struct {
         }
     }
 
+    /// The admitted slots prefill as successive batched-prefill groups: the caller's group opens
+    /// the wave (`buf[0..n_group]`), and each next group takes the slots it leaves — the contiguous
+    /// prefix whose members `joins` accepts — until fewer than GROUP_MIN_ROWS remain. What no group
+    /// takes prefills serially last. One group never leaves a serial tail behind its joint forward:
+    /// the tail slots group among themselves instead of each paying the leftover wave's queue delay
+    /// while hosting the just-admitted decode batch (#1711).
+    fn groups(run: *BatchRun, n_group: usize, group_tokens: usize) void {
+        var n = n_group;
+        var tokens = group_tokens;
+        while (run.next < run.len) {
+            if (n == 0) break;
+            run.group_start = run.next;
+            run.n_group = n;
+            run.group_tokens = tokens;
+            var group: prefill_rows.Group = .{ .members = run.buf[run.next .. run.next + n], .rest = resume_, .rest_ctx = run };
+            run.group = &group;
+            run.end = run.next + n;
+            while (run.n_group < prefill_rows.GROUP_MIN_ROWS and run.recruit()) {}
+            if (run.n_group >= prefill_rows.GROUP_MIN_ROWS) {
+                prefill_rows.active = &group;
+                run.go();
+                prefill_rows.active = null;
+                run.group = null;
+                group.deinit();
+                if (run.next >= run.len) return;
+                const next_wave = run.nextGroup();
+                n = next_wave.n;
+                tokens = next_wave.tokens;
+            } else {
+                run.n_group = 0;
+                run.group = null;
+                group.deinit();
+                break;
+            }
+        }
+        run.group_start = run.len;
+        run.n_group = 0;
+        run.end = run.len;
+        run.go();
+    }
+
+    /// The next group's members: the contiguous prefix of `buf[next..]` whose slots `joins` accepts
+    /// (the first is the lead; `joins` answers its own eligibility when it is offered to itself).
+    /// Stops at the first slot that will not join, so a slot that cannot group keeps its queue place.
+    fn nextGroup(run: *BatchRun) struct { n: usize, tokens: usize } {
+        var n: usize = 0;
+        var tokens: usize = 0;
+        while (run.next + n < run.len and n < MAX_BATCH_ROWS) {
+            const s = run.buf[run.next + n];
+            if (!run.joins(run.sch, run.buf[run.next], s, &tokens, n)) break;
+            n += 1;
+        }
+        return .{ .n = n, .tokens = tokens };
+    }
+
     /// A group still open takes the first request that joins it from `pending` (no wait: what arrived while its
     /// members got ready), as the group's last member, listed in `sch.prefilling` like the rest.
     fn recruit(run: *BatchRun) bool {
@@ -268,19 +313,19 @@ const BatchRun = struct {
         // Past the slots this pass held back, which head `pending`.
         const from = @min(run.n_held, sch.pending.items.len);
         const i = for (sch.pending.items[from..], from..) |s, i| {
-            if (run.joins(sch, run.buf[0], s, &run.group_tokens, run.n_group)) break i;
+            if (run.joins(sch, run.buf[run.group_start], s, &run.group_tokens, run.n_group)) break i;
         } else return false;
         const slot = sch.pending.orderedRemove(i);
         _ = slot.in_pass.fetchAdd(1, .acq_rel);
-        const at = run.n_group;
+        const at = run.group_start + run.n_group;
         std.mem.copyBackwards(*Slot, run.buf[at + 1 .. run.len + 1], run.buf[at..run.len]);
         run.buf[at] = slot;
         run.len += 1;
         @memcpy(sch.prefilling[at..run.len], run.buf[at..run.len]);
         sch.n_prefilling = run.len;
         run.n_group += 1;
-        run.end = run.n_group;
-        g.members = run.buf[0..run.n_group];
+        run.end = run.group_start + run.n_group;
+        g.members = run.buf[run.group_start .. run.group_start + run.n_group];
         return true;
     }
 
@@ -301,7 +346,7 @@ const BatchRun = struct {
         // no chunk-boundary yield, so without this every slot's first
         // token waits for the LAST slot's prefill (the TTFT
         // staircase collapse). A batched prefill's members forward together instead.
-        if (pi > 0 and pi >= run.n_group) _ = interleaveDecodeTick(sch);
+        if (pi > 0 and (pi < run.group_start or pi >= run.group_start + run.n_group)) _ = interleaveDecodeTick(sch);
         switch (run.prefill(sch, slot)) {
             .held => {
                 if (slot.held_sw == null) slot.held_sw = io_util.Stopwatch.init(sch.io);
@@ -813,6 +858,88 @@ test "a batched prefill's members all reach the joint forward before any finishe
 
 fn joinsNone(_: *Scheduler, _: *Slot, _: *Slot, _: *usize, _: usize) bool {
     return false;
+}
+
+test "eligible slots one group cannot take prefill as a second group, not a serial tail (#1711)" {
+    // Bar: the slots a full first group leaves do not queue behind it one by one; the contiguous
+    // eligible prefix forms another group and every member still reaches its joint before any finishes.
+    const Stub = struct {
+        var started: [8]*Slot = undefined;
+        var finished: [8]*Slot = undefined;
+        var grouped: [8]bool = undefined;
+        var n_started: usize = 0;
+        var n_finished: usize = 0;
+        fn prefill(_: *Scheduler, s: *Slot) AdmitOutcome {
+            started[n_started] = s;
+            grouped[n_started] = prefill_rows.forSlot(s) != null;
+            n_started += 1;
+            if (prefill_rows.forSlot(s)) |g| g.rest(g.rest_ctx);
+            finished[n_finished] = s;
+            n_finished += 1;
+            return .decoding;
+        }
+        fn joins(_: *Scheduler, _: *Slot, _: *Slot, _: *usize, _: usize) bool {
+            return true;
+        }
+    };
+    var sch: Scheduler = undefined;
+    sch.allocator = testing.allocator;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.pending = .empty;
+    sch.decoding = .empty;
+    var slots: [8]Slot = undefined;
+    for (&slots) |*s| s.in_pass = .init(1);
+    var batch = [_]*Slot{ &slots[0], &slots[1], &slots[2], &slots[3], &slots[4], &slots[5], &slots[6], &slots[7] };
+    @memcpy(sch.prefilling[0..batch.len], &batch);
+    sch.prefilling_from = 0;
+    sch.n_prefilling = batch.len;
+
+    try testing.expect(prefillBatch(&sch, &batch, batch.len, Stub.prefill, Stub.joins, HELD_DRAIN_AFTER_NS, 3));
+    try testing.expectEqualSlices(*Slot, &batch, Stub.started[0..Stub.n_started]);
+    try testing.expectEqualSlices(*Slot, &.{ &slots[2], &slots[1], &slots[0], &slots[7], &slots[6], &slots[5], &slots[4], &slots[3] }, Stub.finished[0..Stub.n_finished]);
+    try testing.expectEqualSlices(bool, &.{ true, true, true, true, true, true, true, true }, &Stub.grouped);
+    try testing.expect(prefill_rows.active == null);
+}
+
+test "a slot that cannot join stops the wave so it keeps its queue place (#1711)" {
+    // Bar: grouping never pulls a later slot ahead of an earlier one it cannot take — the ineligible
+    // slot and everything behind it prefill serially in order.
+    const Stub = struct {
+        var finished: [6]*Slot = undefined;
+        var grouped: [6]bool = undefined;
+        var n: usize = 0;
+        fn prefill(_: *Scheduler, s: *Slot) AdmitOutcome {
+            grouped[n] = prefill_rows.forSlot(s) != null;
+            if (prefill_rows.forSlot(s)) |g| g.rest(g.rest_ctx);
+            finished[n] = s;
+            n += 1;
+            return .decoding;
+        }
+        fn joins(_: *Scheduler, _: *Slot, s: *Slot, _: *usize, _: usize) bool {
+            return s != blocked;
+        }
+        var blocked: ?*Slot = null;
+    };
+    var sch: Scheduler = undefined;
+    sch.allocator = testing.allocator;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.pending = .empty;
+    sch.decoding = .empty;
+    var slots: [6]Slot = undefined;
+    for (&slots) |*s| s.in_pass = .init(1);
+    Stub.blocked = &slots[3];
+    var batch = [_]*Slot{ &slots[0], &slots[1], &slots[2], &slots[3], &slots[4], &slots[5] };
+    @memcpy(sch.prefilling[0..batch.len], &batch);
+    sch.prefilling_from = 0;
+    sch.n_prefilling = batch.len;
+    Stub.n = 0;
+
+    try testing.expect(prefillBatch(&sch, &batch, batch.len, Stub.prefill, Stub.joins, HELD_DRAIN_AFTER_NS, 3));
+    try testing.expectEqualSlices(*Slot, &batch, Stub.finished[0..Stub.n]);
+    try testing.expectEqualSlices(bool, &.{ true, true, true, false, false, false }, &Stub.grouped);
+    try testing.expect(prefill_rows.active == null);
 }
 
 const RecruitStub = struct {
