@@ -567,7 +567,7 @@ pub var demand_evict_override: ?bool = null;
 /// victim of a capacity eviction is the coldest quartile's cheapest restore — resident bytes at the
 /// fetch tier's bandwidth — so a later refetch stalls the GPU least. Off keeps the pure-LRU order.
 pub fn demandEvictEnabled() bool {
-    return demand_evict_override orelse true;
+    return demand_evict_override orelse env.notOff(.MLX_SERVE_PREFIX_CACHE_DEMAND_EVICT);
 }
 
 /// Test/bench override for `restoreMoveEnabled()`. Null = read the environment.
@@ -3191,22 +3191,49 @@ pub const HotPrefixCache = struct {
     /// stalls the GPU least. Ties on bytes take the older entry. With the pick off the cold set is
     /// its floor alone — the pure-LRU victim, as before.
     fn demandPick(self: *const HotPrefixCache, f: VictimFilter) ?usize {
+        const Cold = struct { i: usize, used: u64, bytes: u64 };
+        const entries = self.entries.items;
         var n: usize = 0;
-        for (self.entries.items) |*e| n += @intFromBool(self.victimEligible(f, e));
+        for (entries) |*e| n += @intFromBool(self.victimEligible(f, e));
         if (n == 0) return null;
         const k: usize = if (demandEvictEnabled()) @max(1, n / 4) else 1;
-        var best: ?usize = null;
+        const cold = self.allocator.alloc(Cold, n) catch {
+            // Scratch unavailable: the pure-LRU victim, the same floor the pick falls to off.
+            var old_i: usize = 0;
+            var old_used: u64 = std.math.maxInt(u64);
+            for (entries, 0..) |*e, i| {
+                if (!self.victimEligible(f, e)) continue;
+                if (e.last_used < old_used) {
+                    old_used = e.last_used;
+                    old_i = i;
+                }
+            }
+            return old_i;
+        };
+        defer self.allocator.free(cold);
+        var m: usize = 0;
+        for (entries, 0..) |*e, i| {
+            if (!self.victimEligible(f, e)) continue;
+            cold[m] = .{ .i = i, .used = e.last_used, .bytes = e.kv_bytes };
+            m += 1;
+        }
+        std.mem.sort(Cold, cold, {}, struct {
+            fn less(_: void, a: Cold, b: Cold) bool {
+                return a.used < b.used;
+            }
+        }.less);
+        // Cold set = entries with strictly fewer than k eligible elders; the cutoff at rank k - 1
+        // keeps every `last_used` tie at the boundary, exactly as the counted rule did.
+        const cutoff = cold[@min(k, n) - 1].used;
+        var best: usize = 0;
         var best_bytes: u64 = std.math.maxInt(u64);
         var best_used: u64 = std.math.maxInt(u64);
-        for (self.entries.items, 0..) |*e, i| {
-            if (!self.victimEligible(f, e)) continue;
-            var older: usize = 0;
-            for (self.entries.items) |*o| older += @intFromBool(o.last_used < e.last_used and self.victimEligible(f, o));
-            if (older >= k) continue;
-            if (e.kv_bytes < best_bytes or (e.kv_bytes == best_bytes and e.last_used < best_used)) {
-                best_bytes = e.kv_bytes;
-                best_used = e.last_used;
-                best = i;
+        for (cold) |c| {
+            if (c.used > cutoff) break;
+            if (c.bytes < best_bytes or (c.bytes == best_bytes and c.used < best_used)) {
+                best_bytes = c.bytes;
+                best_used = c.used;
+                best = c.i;
             }
         }
         return best;
@@ -5350,17 +5377,15 @@ pub const HotPrefixCache = struct {
                 count += 1;
             }
             if (count < max_count) continue;
-            if (count > max_count) arc_best = .{ null, null };
-            if (count > max_count or e.last_used < best_used) {
+            if (count > max_count) {
+                arc_best = .{ null, null };
                 max_count = count;
-                best_used = e.last_used;
-                best = i;
             }
             if (!use_arc or self.evictionOwesDisk(e)) continue;
             const candidate = &arc_best[@backingInt(e.arc_list)];
             if (candidate.* == null or e.last_used < self.entries.items[candidate.*.?].last_used) candidate.* = i;
         }
-        const lru = self.demandPick(.{ .skip_exporting = skip_exporting, .protect = protect, .min_count = max_count, .incoming_key = incoming_key }) orelse (best orelse return null);
+        const lru = self.demandPick(.{ .skip_exporting = skip_exporting, .protect = protect, .min_count = max_count, .incoming_key = incoming_key }) orelse return null;
         if (!use_arc or self.evictionOwesDisk(&self.entries.items[lru])) return lru;
         const recent = listed[@backingInt(ArcList.recent)];
         const cold_floor = if (self.arc_cold_floor) |floor|
