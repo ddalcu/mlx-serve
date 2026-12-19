@@ -121,6 +121,7 @@ struct MLXCoreApp: App {
                          appState: appState,
                          server: appState.server,
                          voice: appState.voice,
+                         updates: appState.updates,
                          browser: BrowserManager.shared,
                          open: openAndFocus)
         }
@@ -425,14 +426,17 @@ struct MLXCoreApp: App {
 }
 
 /// Menu-bar label: server-status tint, accent tint while the voice assistant
-/// runs. It is always present, so it is also the bridge for requests that
-/// arrive with no SwiftUI environment (notification taps, the quick launcher,
-/// tool handlers).
+/// runs, and a dot when an update is waiting. It is always present, so it is
+/// also the bridge for requests that arrive with no SwiftUI environment
+/// (notification taps, the quick launcher, tool handlers).
 private struct MenuBarLabel: View {
     let activeIcon: NSImage
     @ObservedObject var appState: AppState
     @ObservedObject var server: ServerManager
     @ObservedObject var voice: VoiceModeController
+    /// Observed directly: `updates` is a nested ObservableObject on AppState,
+    /// so AppState's own objectWillChange never fires for it.
+    @ObservedObject var updates: UpdateChecker
     @ObservedObject var browser: BrowserManager
     /// A transcript can start by itself (camera on), so the icon says when one is recording.
     @ObservedObject var transcript = TrayTranscript.shared
@@ -440,6 +444,17 @@ private struct MenuBarLabel: View {
 
     var body: some View {
         Image(nsImage: voice.isActive || transcript.isRecording ? activeIcon : MLXCoreApp.menuBarIcon(for: server.status))
+            // The icon is a template NSImage, so the badge is a SwiftUI
+            // overlay rather than pixels baked into it (a template would tint
+            // the dot along with the glyph).
+            .overlay(alignment: .topTrailing) {
+                if UpdateBadge.shouldShow(available: updates.available) {
+                    Circle()
+                        .fill(Color(nsColor: .systemOrange))
+                        .frame(width: UpdateBadge.diameter, height: UpdateBadge.diameter)
+                        .offset(x: UpdateBadge.offset.width, y: UpdateBadge.offset.height)
+                }
+            }
             // A tapped task notification: the Tasks pane is part of the chat
             // window, so this brings that window up on it and TaskListPane
             // consumes the id in .onAppear/.onChange.

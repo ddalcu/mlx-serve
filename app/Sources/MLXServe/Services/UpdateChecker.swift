@@ -461,6 +461,23 @@ final class UpdateChecker: ObservableObject {
     }
 }
 
+/// The dot drawn at the menu-bar icon's top-trailing corner once a newer
+/// release has been found. The decision and its geometry live here, pure and
+/// unit-tested (`UpdateCheckerTests`), because the SwiftUI label that draws it
+/// cannot be.
+enum UpdateBadge {
+    /// Diameter of the dot. Small enough to ride an 18×18 menu-bar icon
+    /// without swallowing the glyph underneath.
+    static let diameter: CGFloat = 6
+    /// Nudge from the icon's top-trailing corner, so the dot sits ON the
+    /// corner rather than fully inside the glyph's box.
+    static let offset = CGSize(width: 1, height: -1)
+
+    static func shouldShow(available: AppUpdate?) -> Bool {
+        available != nil
+    }
+}
+
 enum UpdateError: LocalizedError {
     case badStatus(Int)
     case noAppInDMG
