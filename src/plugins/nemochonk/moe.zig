@@ -57,16 +57,24 @@ fn denseBanks(tmp: *Scope, w: *const weights.MoeWeights, picks: Array) !DenseBan
     };
 }
 
-fn gatherBank(sc: *Scope, x: Array, bank: *const weights.ExpertBank, rhs_idx: Array, sorted: bool) !Array {
+fn gatherBank(sc: *Scope, x: Array, bank: *const weights.ExpertBank, rhs_idx: Array, sorted: bool, post: kernels.MxPost, cap: f32) !Array {
     if (!sorted and bank.mode == .mxfp4 and bank.bits == 4 and bank.group_size == 32) {
-        if (try kernels.mxUp(sc, x, bank.w, bank.s, rhs_idx)) |out| return out;
+        if (try kernels.mxUp(sc, x, bank.w, bank.s, rhs_idx, post, cap)) |out| return out;
     }
     var out = mlx.mlx_array_new();
     gatherExpertMm(&out, x, bank.w, bank.s, bank.b, .{}, rhs_idx, bank.bits, bank.group_size, bank.mode, sorted, sc.s) catch |e| {
         _ = mlx.mlx_array_free(out);
         return e;
     };
-    return sc.keep(out);
+    const kept = try sc.keep(out);
+    return switch (post) {
+        .none => kept,
+        .relu2 => blk: {
+            const r = try sc.relu(kept);
+            break :blk sc.mul(r, r);
+        },
+        .clamped_relu2 => clampedRelu2(sc, kept, cap, mlx.mlx_array_dtype(kept)),
+    };
 }
 
 /// Group-limited selection masking on `[N, E]` keys when `n_group > 1` and `topk_group < n_group`.
@@ -210,9 +218,8 @@ pub fn forwardMoe(
         };
         const bk = try denseBanks(&rebuilt, w, topk_ids);
         const x_rep = try sc.reshape(z, &.{ n_tok, 1, 1, latent });
-        const h1 = try gatherBank(sc, x_rep, &bk.w1, topk_ids, false);
-        const h1_act = try clampedRelu2(sc, h1, cfg.activation_tanh_clamp_scale, act_dt);
-        const y2 = try gatherBank(sc, h1_act, &bk.w2, topk_ids, false);
+        const h1_act = try gatherBank(sc, x_rep, &bk.w1, topk_ids, false, .clamped_relu2, cfg.activation_tanh_clamp_scale);
+        const y2 = try gatherBank(sc, h1_act, &bk.w2, topk_ids, false, .none, 0);
         break :blk try sc.reshape(y2, &.{ n_tok, k, latent });
     } else blk: {
         const bk = try denseBanks(&rebuilt, w, topk_ids);
@@ -266,14 +273,13 @@ pub fn forwardMoe(
                         try gather_qmm_nax.sortedGatherPromptWithTiles(h1_act, bk.w2.w, bk.w2.s, bk.w2.b, sorted_ids, shared_tiles, shared_tiles_bm, bk.w2.bits, bk.w2.group_size, bk.w2.mode.isFp4(), nax_avail, sc.s)
                     else
                         null;
-                    break :sorted_mm if (y2_opt) |y2_raw| try sc.keep(y2_raw) else try gatherBank(sc, h1_act, &bk.w2, sorted_ids, true);
+                    break :sorted_mm if (y2_opt) |y2_raw| try sc.keep(y2_raw) else try gatherBank(sc, h1_act, &bk.w2, sorted_ids, true, .none, 0);
                 }
             }
             var xs_raw = mlx.mlx_array_new();
             const x_sorted = try sc.reshape(try sc.res(mlx.mlx_take_axis(&xs_raw, z, tok_idx, 0, sc.s), &xs_raw), &.{ total, 1, latent });
-            const h1 = try gatherBank(sc, x_sorted, &bk.w1, sorted_ids, true);
-            const h1_act = try clampedRelu2(sc, h1, cfg.activation_tanh_clamp_scale, act_dt);
-            break :sorted_mm try gatherBank(sc, h1_act, &bk.w2, sorted_ids, true);
+            const h1_act = try gatherBank(sc, x_sorted, &bk.w1, sorted_ids, true, .clamped_relu2, cfg.activation_tanh_clamp_scale);
+            break :sorted_mm try gatherBank(sc, h1_act, &bk.w2, sorted_ids, true, .none, 0);
         };
         const y_sorted = try sc.reshape(y_sorted_raw, &.{ total, latent });
         var yu_raw = mlx.mlx_array_new();

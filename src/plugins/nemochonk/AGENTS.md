@@ -38,7 +38,8 @@ at the top level over MXFP4 `switch_mlp` banks, the head as `language_model.mtp.
   Runs `sdk/blocks/attention/attn256.zig:fusedSdpa256Prefill` (or fused causal SDPA) when `T_all <= index_topk` or `sharing == .off`,
   and zero-materialization tiled `kernels.dsaIndexerScores` + `kernels.dsaSparseMqaPrefill` past `index_topk` (keeping `t == 1`
   `take_axis` + SDPA decode fast path).
-- **FFN & Shortcut Latent MoE (`moe.zig`)**: non-gated `clamped_relu2(z, 16.0) = relu(16 * tanh(z / 16))^2` (`kernels.clampedRelu2`).
+- **FFN & Shortcut Latent MoE (`moe.zig`)**: non-gated `clamped_relu2(z, 16.0) = relu(16 * tanh(z / 16))^2` (`kernels.clampedRelu2`);
+  the unsorted MXFP4 decode path fuses that activation into the `mxUp` epilogue (`kernels.MxPost`), same NaN semantics.
   Shortcut router reads pre-mixer `shortcut_in` in FP32 with `score` (Nano) or `logit` (Flash) bias space; weights always use unbiased `sigmoid(logits)`.
 - **Dead-neuron compaction (`compact.zig`)**: where the dense banks leave the served context memory-bound (`LoadCtx.memoryBound`), an
   MXFP4 g32 routed layer with ≥10% dead channels (a W2 column all ±0) keeps only its live W1 rows and W2 columns
@@ -46,7 +47,8 @@ at the top level over MXFP4 `switch_mlp` banks, the head as `language_model.mtp.
   third. A call reads them in place only where a dense layer does (`readsInPlace`); a wider one runs the sorted path over the
   routed experts, rebuilt dense per call: an in-place sum over 9-32 rows moves the final embedding 3%.
 - **Fused Metal Kernels (`kernels.zig`)**: `dsaSparseMqaPrefill`, `dsaIndexerScores`, `gdpConvSiluL2`, `gdpHouseholderPrefill`,
-  `gdpHouseholder`, `wideReadRms`, `wideWrite`, `clampedRelu2`, `rmsNormGatedPostStrided` / `rmsNormGatedPost`, and
+  `gdpHouseholder`, `wideReadRms`, `wideWrite`, `clampedRelu2`, `mxUp` (MXFP4 decode GEMV with fused
+  none/relu2/clamped_relu2 epilogue), `rmsNormGatedPostStrided` / `rmsNormGatedPost`, and
   `lmHeadBf16F32` (reads `[V, K]` BF16 weights directly into FP32 logits without a 3.22 GB FP32 head copy), all with exact MLX-ops fallbacks.
 - **MTP (`mtp.zig`)**: implements `SpecHooks.head` (`abi.HeadHooks`) for in-checkpoint `mtp_*` speculative drafting
   (`depth = 3` sequential chaining on post-`mtp_norm` hidden state). Supports `megatron` (`mtp_norm_e`/`mtp_norm_h`) and
