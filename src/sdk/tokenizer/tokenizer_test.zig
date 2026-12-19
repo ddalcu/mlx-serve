@@ -1704,36 +1704,9 @@ test "parseTokenizerContent packs strings into string_slab and frees the JSON DO
     try testing.expectEqualStrings("ab<|end|>", decoded);
 }
 
-const AllocCounter = struct {
-    allocs: usize = 0,
-
-    fn allocator(self: *AllocCounter) std.mem.Allocator {
-        return .{ .ptr = self, .vtable = &.{
-            .alloc = alloc,
-            .resize = std.mem.Allocator.noResize,
-            .remap = std.mem.Allocator.noRemap,
-            .free = free,
-        } };
-    }
-
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-        const self: *AllocCounter = @ptrCast(@alignCast(ctx));
-        self.allocs += 1;
-        return testing.allocator.rawAlloc(len, alignment, ra);
-    }
-
-    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
-        _ = ctx;
-        testing.allocator.rawFree(memory, alignment, ra);
-    }
-};
-
 test "encode loops do bounded allocator work per piece and per candidate" {
-    // The metaspace-split loop ran a full `bpeMerge` (scratch + result slice)
-    // per piece, and the wordpiece longest-match built a fresh candidate
-    // buffer per try. Both now amortize: allocator calls are bound by buffer
-    // growth, not piece or candidate count.
-    var counter = AllocCounter{};
+    // Allocator calls are bound by buffer growth, not piece or candidate count.
+    var counter = std.testing.FailingAllocator.init(testing.allocator, .{});
     const allocator = counter.allocator();
 
     // SentencePiece with metaspace split: ~200 pieces.
@@ -1759,10 +1732,10 @@ test "encode loops do bounded allocator work per piece and per candidate" {
     defer text.deinit(testing.allocator);
     for (0..200) |_| try text.appendSlice(testing.allocator, "abc ");
 
-    counter.allocs = 0;
+    counter.allocations = 0;
     const sp_ids = try tok.encodeSentencePiece(allocator, text.items, true);
     defer allocator.free(sp_ids);
-    try testing.expect(counter.allocs <= 20);
+    try testing.expect(counter.allocations <= 20);
     try testing.expectEqual(@as(usize, 601), sp_ids.len);
 
     // WordPiece: a word forcing many longest-match candidates.
@@ -1775,8 +1748,8 @@ test "encode loops do bounded allocator work per piece and per candidate" {
     for ([_][]const u8{ "a", "b", "##a", "##b", "[UNK]" }, 0..) |t, id|
         try wp_tok.vocab.put(t, @intCast(id + 1));
 
-    counter.allocs = 0;
+    counter.allocations = 0;
     const wp_ids = try wp_tok.encode(allocator, "aaaaaaaabbbbbbbb aabbaa aabbaabbaabb");
     defer allocator.free(wp_ids);
-    try testing.expect(counter.allocs <= 16);
+    try testing.expect(counter.allocations <= 16);
 }
