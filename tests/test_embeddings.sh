@@ -1,6 +1,6 @@
 #!/bin/bash
 # test_embeddings.sh — /v1/embeddings end to end. [1-4] encoder BERT (EMBED_TEST_MODEL, default bge-small-en-v1.5-8bit):
-# OpenAI shape, batched == single cosine across mixed lengths (padding mask + masked mean-pool), > EMBED_MAX_BATCH,
+# OpenAI shape, batched == single cosine across mixed lengths (padding mask + masked mean-pool), more than 64 inputs,
 # `dimensions` (truncate + L2 renorm; out of range 400), a non-string `input` member's named 400, 400 on generation,
 # hot-load + stub capability beside a chat default, load-by-absolute-path (incl. the `\/` JSON form), the CLS name-fallback boot log, `embedding_max_length`
 # and the over-limit 400. [4c] a decoder embedder (QWEN3_EMBED_TEST_MODEL, Qwen3-Embedding-0.6B): sub-batches equal
@@ -79,7 +79,7 @@ ok = (r['object'] == 'list' and len(d) == 1 and d[0]['index'] == 0
 print(1 if ok else 0)")
 check "single input: list shape, unit-norm vector, usage tokens" "$SINGLE_OK"
 
-# --- 2 + 3. batched == singles, order preserved, > EMBED_MAX_BATCH ---
+# --- 2 + 3. batched == singles, order preserved, more than 64 inputs ---
 python3 - "$BASE" > /tmp/test_embeddings_batch.out <<'EOF'
 import json, math, sys, urllib.request
 
@@ -110,10 +110,10 @@ print(f"parity {1 if worst >= 0.999 else 0} worst-cosine={worst:.6f}")
 distinct = cos(batch[0], batch[1])
 print(f"distinct {1 if distinct < 0.99 else 0} cross-cosine={distinct:.4f}")
 
-# 80 inputs > EMBED_MAX_BATCH (64): all rows return, in order, matching singles.
+# The encoder plan cuts at 64 on every device. Check both sides of that cut.
 big = [f"document number {i} about topic {i % 7}" for i in range(80)]
 big_rows = post(big)
-spot = [0, 63, 64, 79]  # both sides of the chunk boundary
+spot = [0, 63, 64, 79]
 spot_ok = all(cos(post([big[i]])[0], big_rows[i]) >= 0.999 for i in spot)
 print(f"bigbatch {1 if len(big_rows) == 80 and spot_ok else 0} rows={len(big_rows)}")
 EOF
@@ -123,7 +123,7 @@ check "mixed-length batch matches single-input results (cosine >= 0.999)" \
 check "distinct texts stay distinct under batching" \
     "$(awk '/^distinct/{print $2}' /tmp/test_embeddings_batch.out)" \
     "$(grep '^distinct' /tmp/test_embeddings_batch.out)"
-check "80-input batch (> EMBED_MAX_BATCH) returns all rows in order" \
+check "80-input encoder batch returns all rows in order" \
     "$(awk '/^bigbatch/{print $2}' /tmp/test_embeddings_batch.out)" \
     "$(grep '^bigbatch' /tmp/test_embeddings_batch.out)"
 
@@ -269,6 +269,13 @@ def text(lo, hi):  # distinct pseudo-words until the token count lands in [lo, h
         else: ws.pop()
     raise RuntimeError(f"no text of {lo}-{hi} tokens")
 
+# Equal lengths preserve input order through sorting. Plan.max_items is 64 on Mac and 512 on GB10 for this decoder.
+big = [f"document number {i:03d}" for i in range(600)]
+rows = embed(big)
+spot = [0, 63, 64, 511, 512, 599]
+ok = len(rows) == len(big) and all(cos(rows[i], embed([big[i]])[0]) >= 0.999 for i in spot)
+print(f"cuts {int(ok)} rows={len(rows)}")
+
 # Sizes straddle EMBED_TOKEN_BUDGET: rows x padded length decides where a request splits.
 BUDGET = 64 * 512
 short = [text(8, 12) for _ in range(35)]
@@ -297,6 +304,9 @@ except Exception as e:
     alive = False
 print(f"alive {1 if alive else 0}")
 EOF
+    check "600-input decoder batch preserves order across the 64- and 512-text cuts" \
+        "$(awk '/^cuts/{print $2}' /tmp/test_embeddings_qwen3.out)" \
+        "$(grep '^cuts' /tmp/test_embeddings_qwen3.out)"
     check "equal sub-batches: the later one matches the same inputs sent alone (cosine >= 0.999)" \
         "$(awk '/^equal/{print $2}' /tmp/test_embeddings_qwen3.out)" \
         "$(grep '^equal' /tmp/test_embeddings_qwen3.out)"

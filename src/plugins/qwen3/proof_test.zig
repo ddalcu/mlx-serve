@@ -421,6 +421,29 @@ test "qwen3 plugin: an embedding request leaves no KV or pooled buffers behind" 
     try testing.expectEqual(@as(usize, 0), pooled);
 }
 
+test "qwen3 plugin: a padded batch returns each text's row where that text was" {
+    const a = testing.allocator;
+    var b: Both = undefined;
+    try b.open(.{ .quantized = true, .last_token_pooling = true }, 0x3e01);
+    defer b.close();
+    const seqs = embed_batches[1];
+    const batch = try pooling.computeEmbeddingsBatch(a, &b.xfm, seqs);
+    defer {
+        for (batch) |r| a.free(r);
+        a.free(batch);
+    }
+    for (seqs, batch) |q, got| {
+        const alone = try pooling.computeEmbeddingsBatch(a, &b.xfm, &.{q});
+        defer {
+            for (alone) |r| a.free(r);
+            a.free(alone);
+        }
+        var dot: f32 = 0;
+        for (got, alone[0]) |x, y| dot += x * y;
+        try testing.expect(dot > 0.999);
+    }
+}
+
 /// A tiny pack served by its plugin without a proof tape (`Both` opens one, which skips off Metal): for GB10 checks.
 const Loose = struct {
     tmp: testing.TmpDir,
@@ -511,6 +534,46 @@ test "qwen3_cuda: resident weights outside the billed geometry disable the entir
     const m: *const qwen3.Loaded = @ptrCast(@alignCast(x.plugin.?.model));
     try testing.expect(!m.body.dense.base.shared.embed_fused);
     try testing.expectEqual(@as(u64, 0), driver.paddedBytes(&x));
+}
+
+test "qwen3_cuda: sorted sub-batches put each text's row back where that text was (unequal lengths, each against itself alone)" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var l: Loose = undefined;
+    try l.open(.{ .last_token_pooling = true }, 0x3e05);
+    defer l.close();
+    // Texts are sorted, and their rows scattered back to input order, on the measured GPU only.
+    if (!@import("../../sdk/blocks/embed_device.zig").measured(l.xfm.s)) return error.SkipZigTest;
+    const a = testing.allocator;
+    const seqs = [_][]const u32{ &.{ 7, 9 }, &.{ 5, 9, 33, 40, 2, 8, 11 }, &.{3}, &.{ 12, 13, 14, 15 } };
+    const batch = try pooling.computeEmbeddingsBatchWith(a, &l.xfm, &seqs, null);
+    defer {
+        for (batch) |r| a.free(r);
+        a.free(batch);
+    }
+    var alone: [seqs.len][]f32 = undefined;
+    var n_alone: usize = 0;
+    defer for (alone[0..n_alone]) |r| a.free(r);
+    for (seqs, 0..) |q, i| {
+        const r = try pooling.computeEmbeddingsBatchWith(a, &l.xfm, &.{q}, null);
+        defer a.free(r);
+        alone[i] = r[0];
+        n_alone += 1;
+    }
+    // Rows are unit-normalized: each batch row matches its own text alone, and no other text's as well.
+    for (batch, 0..) |row, i| {
+        var best: usize = 0;
+        var best_dot: f32 = -2;
+        for (alone, 0..) |r, j| {
+            var dot: f32 = 0;
+            for (row, r) |x, y| dot += x * y;
+            if (dot > best_dot) {
+                best_dot = dot;
+                best = j;
+            }
+        }
+        try testing.expectEqual(i, best);
+        try testing.expect(best_dot > 0.999);
+    }
 }
 
 test "qwen3 plugin: missing untied chat head fails without double cleanup" {

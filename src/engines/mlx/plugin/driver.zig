@@ -5,6 +5,7 @@
 
 const std = @import("std");
 const abi = @import("../../../abi/plugin.zig");
+const embed_device = @import("../../../sdk/blocks/embed_device.zig");
 const quant_abi = @import("../../../abi/quant.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
@@ -335,6 +336,13 @@ fn streamRoomAt(config: *const ModelConfig, ceiling: u64, margin: u64) u64 {
     // The MTP bind's coarse head is built after the bank opens: the room leaves it.
     const coarse = @import("../runtime/preflight.zig").mtpCoarseBytes(config, false);
     return ceiling -| need -| coarse -| margin;
+}
+
+test "driver: pipelineEvery pipelines an embedding batch on the measured GPU only; elsewhere main's cadence" {
+    try std.testing.expectEqual(@as(u32, 4), pipelineEvery(0, 36, true));
+    try std.testing.expectEqual(@as(u32, 4), pipelineEvery(36, 36, true));
+    try std.testing.expectEqual(@as(u32, 0), pipelineEvery(4, 36, true));
+    for ([_]u32{ 0, 4, 36 }) |every| try std.testing.expectEqual(@as(u32, 0), pipelineEvery(every, 36, false));
 }
 
 test "driver: a streamed plugin that reports no context serves the one it was asked for, and is warned; one that reports serves its grant" {
@@ -1248,6 +1256,13 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     xfm.plugin = bound;
     log.info("[plugin] {s} serves {s} ({d} layers)\n", .{ b.table.name.slice(), config.model_type, config.num_hidden_layers });
     return xfm;
+}
+
+/// An embedding batch's pipelining (`Forward.pipeline_every`): on the measured GPU, where no mid-forward eval bounds
+/// memory (the cadence spans every layer), the residual goes to the GPU every 4 layers while the rest of the graph is
+/// built. Elsewhere 0, main's cadence.
+pub fn pipelineEvery(every: u32, layers: u32, measured: bool) u32 {
+    return if (measured and (every == 0 or every >= layers)) 4 else 0;
 }
 
 /// Whether the model's plugin runs a pooled encoder batch (`EmbedHooks.forward_pooled`).
@@ -2311,6 +2326,8 @@ fn forwardEncoderBatch(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids
     var mask = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(mask);
     if (ctx.key_pad_mask) |m| try mlx.check(mlx.mlx_reshape(&mask, m, &[_]c_int{ sh[0], sh[1] }, 2, xfm.s));
+    const every = evalEvery(&xfm.config, b.positions, rows, rows, false);
+    const pipe = pipelineEvery(every, xfm.config.num_hidden_layers, embed_device.measured(xfm.s));
     const f: abi.Forward = .{
         .mode = .prefill,
         .logits = .none,
@@ -2321,7 +2338,8 @@ fn forwardEncoderBatch(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids
         .positions = .of(zeros[0..n]),
         .key_mask = .{ .ctx = if (ctx.key_pad_mask != null) mask.ctx else null },
         .media = .{ .ctx = if (ctx.vision_embeddings) |ve| ve.ctx else null },
-        .eval_every = evalEvery(&xfm.config, b.positions, rows, rows, false),
+        .eval_every = if (pipe > 0) 0 else every,
+        .pipeline_every = pipe,
     };
     var out: abi.ForwardOut = .{};
     const pooled = if (ctx.pool_rows == null) null else if (b.table.embed) |e| e.forwardPooledOf() else null;

@@ -1947,6 +1947,35 @@ pub fn takeErrorIf(needle: []const u8) bool {
     return true;
 }
 
+/// A latched error held aside by `stashError`: its message as latched, put back by `restoreError`.
+pub const StashedError = struct {
+    buf: [512]u8 = undefined,
+    len: usize = 0,
+    held: bool = false,
+};
+
+/// Take the latched error, if any, into `s` exactly as latched; the latch is then clear. `gpu_context_lost` stays.
+pub fn stashError(s: *StashedError) void {
+    lockErrBuf();
+    defer unlockErrBuf();
+    s.held = latch().mlx_error_latched.load(.acquire);
+    if (!s.held) return;
+    s.len = latch().mlx_error_len;
+    @memcpy(s.buf[0..s.len], latch().mlx_error_buf[0..s.len]);
+    latch().mlx_error_len = 0;
+    latch().mlx_error_latched.store(false, .release);
+}
+
+/// Put a stashed error back exactly as it was latched. It came first, so it replaces one latched since.
+pub fn restoreError(s: *const StashedError) void {
+    if (!s.held) return;
+    lockErrBuf();
+    defer unlockErrBuf();
+    @memcpy(latch().mlx_error_buf[0..s.len], s.buf[0..s.len]);
+    latch().mlx_error_len = s.len;
+    latch().mlx_error_latched.store(true, .release);
+}
+
 /// Drop a latch a best-effort op raised and its caller already reported, so an
 /// optional write or a diagnostic can never become an unrelated request's
 /// `MlxFailure`. `had_error` is the caller's `errorPending()` from BEFORE the op:

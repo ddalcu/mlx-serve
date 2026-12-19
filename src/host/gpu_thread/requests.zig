@@ -341,8 +341,10 @@ pub const EmbedRequest = struct {
     results: ?[][]f32 = null,
     /// Output: error name on failure. Owned by `allocator`; caller frees.
     error_name: ?[]const u8 = null,
-    /// Output: the forward's wall time on success.
+    /// Output: the forward time charged to this request on success (its token share of a shared forward).
     forward_ns: u64 = 0,
+    /// Output: the wall time it waited for its forwards on success.
+    elapsed_ns: u64 = 0,
     done: bool = false,
     allocator: std.mem.Allocator,
     done_mu: std.Io.Mutex = .init,
