@@ -656,6 +656,14 @@ final class CoverWeightsFetchTests: XCTestCase {
             .unavailableRemotely)
     }
 
+    func testACancelledFetchNeverStartsTheJob() {
+        // `startPackFile`'s completion fires on cancellation and failure too,
+        // so the fetch ending is not the file arriving. Cancel must leave the
+        // pane idle, not re-enter `generate` with the weights still missing.
+        XCTAssertFalse(CoverWeightsFetch.resumesAfterFetch(cancelled: true))
+        XCTAssertTrue(CoverWeightsFetch.resumesAfterFetch(cancelled: false))
+    }
+
     func testAbsentPackDirIsNotAnOffer() {
         // Not installed at all — the model row's own Download button covers it;
         // offering one file into a pack that isn't there would fail.

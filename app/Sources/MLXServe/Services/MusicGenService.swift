@@ -23,6 +23,9 @@ final class MusicGenService: ObservableObject {
     @Published private(set) var lastScore: String?
 
     private var task: Task<Void, Never>?
+    /// The cover-weights fetch, while one is preparing a cover run. Its own
+    /// handle: it is not a generation, but Cancel has to stop it too.
+    private var weightsFetch: Task<Void, Never>?
     private let api = APIClient()
 
     init() {
@@ -247,10 +250,7 @@ final class MusicGenService: ObservableObject {
            let dir = ServerManager.resolveModelDir(repo: request.model.repo),
            Self.coverWeightsMissing(packDir: dir) {
             task?.cancel()
-            phase = .running(step: 0, total: 0, message: L10n.format("Downloading cover weights (%@)…", Self.coverWeightsFile))
-            downloads.startPackFile(repoId: request.model.repo, fileName: Self.coverWeightsFile) { [weak self] in
-                self?.generate(request, server: server)
-            }
+            fetchCoverWeights(request, server: server, downloads: downloads)
             return
         }
         if !MusicGenRequest.lyricsSatisfied(model: request.model, lyrics: request.lyrics,
@@ -425,9 +425,44 @@ final class MusicGenService: ObservableObject {
     func cancel() {
         task?.cancel()
         task = nil
+        if weightsFetch != nil {
+            weightsFetch?.cancel()
+            weightsFetch = nil
+            phase = .idle
+        }
     }
 
     // MARK: - Private
+
+    /// Fetch the tokenizer a pre-cover pack lacks, then hand back to
+    /// `generate`. The fetch runs as its OWN cancellable task so Cancel stops
+    /// the 420 MB transfer AND the job it was preparing: `startPackFile`'s
+    /// completion fires on cancellation and failure too, so it cannot be read
+    /// as "the file arrived".
+    private func fetchCoverWeights(_ request: MusicGenRequest, server: ServerManager,
+                                   downloads: DownloadManager) {
+        weightsFetch?.cancel()
+        phase = .running(step: 0, total: 0, message: L10n.format("Downloading cover weights (%@)…", Self.coverWeightsFile))
+        let repo = request.model.repo
+        weightsFetch = Task {
+            guard !Task.isCancelled else { return }
+            // The transfer is DownloadManager's task, so this awaits its
+            // completion; cancelling THIS task is what `cancel()` flips, and
+            // the handler stops the transfer with it.
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                    downloads.startPackFile(repoId: repo, fileName: Self.coverWeightsFile) {
+                        cont.resume()
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor in downloads.cancelPackFile(repoId: repo) }
+            }
+            guard CoverWeightsFetch.resumesAfterFetch(cancelled: Task.isCancelled) else { return }
+            self.weightsFetch = nil
+            self.generate(request, server: server, downloads: downloads)
+        }
+    }
 
     private func insertRecent(_ path: String) {
         recent = MediaRecents.inserting(path, into: recent)
