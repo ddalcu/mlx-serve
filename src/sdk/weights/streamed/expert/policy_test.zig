@@ -387,7 +387,6 @@ test "dsv41 policy: a plan beside a live route never evicts its held slots and l
 
 // ── Edges and accounting identities (synthetic traces; capacity 0, 1 and full; both phases; both planners) ──
 
-
 /// Totals over a trace: every plan's lookups split into hits and misses, every miss loaded once, and the residency the
 /// persistent loads and evictions leave.
 const Tally = struct {
@@ -477,7 +476,6 @@ test "dsv41 policy: prefill traces at full capacity never evict, and with held s
         t.add(ids[0..n], &out);
     }
     try t.expectIdentities(full.occupancy);
-
 }
 
 /// A random prefill trace whose every plan holds two slots of another live route (`PlanOpts.held`): none is ever a victim.
@@ -505,7 +503,6 @@ fn heldTrace(phase: Phase) !void {
     }
     try t.expectIdentities(p.occupancy);
 }
-
 
 test "dsv41 policy: capacities and read-ahead admissions refuse or stop at their bounds" {
     try testing.expectError(error.InvalidCapacity, LayerPolicy.init(testing.allocator, 0, 0));
@@ -842,4 +839,85 @@ test "expert policy: tally: the file round-trips its rates; a missing file, anot
     const key = try tally.keyOf(testing.allocator, "glm_moe_dsa", "/Users/x/glm53/pack-exl3-3.42bpw/");
     defer testing.allocator.free(key);
     try testing.expectEqualStrings("glm_moe_dsa-pack-exl3-3.42bpw", key);
+}
+
+test "expert policy: anchor floor keeps the layer's hottest resident across cold decode sweeps without a tally" {
+    var p = try LayerPolicy.init(testing.allocator, 16, 2);
+    defer p.deinit(testing.allocator);
+    p.setAnchorFloor(1);
+    var out: Plan = .{};
+
+    // Warm expert 3 heavily so it becomes the layer's anchor; admit expert 1 beside it.
+    p.plan(&.{ 3, 3, 3, 1 }, .decode, &out);
+    try checkPlan(&p, &.{ 3, 3, 3, 1 }, &out, max_route_ids);
+    try testing.expect(p.isAnchored(3));
+    try testing.expect(!p.isAnchored(1));
+
+    // Sweep cold experts across decode steps; slot 1 rotates while expert 3 stays resident.
+    const cold = [_][]const u16{ &.{ 4, 5 }, &.{ 6, 7 }, &.{ 8, 9 }, &.{ 10, 11 } };
+    for (cold) |ids| {
+        p.plan(ids, .decode, &out);
+        try checkPlan(&p, ids, &out, max_route_ids);
+        try testing.expect(p.slotOf(3) != null);
+        try testing.expect(p.isAnchored(3));
+    }
+
+    // Re-routing expert 3 hits immediately with zero load.
+    p.plan(&.{3}, .decode, &out);
+    try testing.expectEqual(@as(u32, 1), out.n_hits);
+    try testing.expectEqual(@as(u32, 0), out.n_loads);
+}
+
+test "expert policy: anchor floor protects hottest resident in prefill, rotates when overtaken, and stays inactive when capacity <= floor" {
+    var p = try LayerPolicy.init(testing.allocator, 12, 2);
+    defer p.deinit(testing.allocator);
+    p.setAnchorFloor(1);
+    var out: Plan = .{};
+
+    p.plan(&.{ 2, 2, 5 }, .prefill, &out);
+    try checkPlan(&p, &.{ 2, 2, 5 }, &out, max_route_ids);
+    try testing.expect(p.isAnchored(2));
+
+    // Cold prefill misses can evict slot 1 (expert 5) but never evict anchor expert 2.
+    p.plan(&.{ 6, 7 }, .prefill, &out);
+    try checkPlan(&p, &.{ 6, 7 }, &out, max_route_ids);
+    try testing.expect(p.slotOf(2) != null);
+
+    // Read-ahead cannot evict the anchored resident either.
+    var ra: [4]LayerPolicy.ReadAhead = undefined;
+    _ = p.admitReadAhead(&.{ 8, 9, 10 }, &ra);
+    try testing.expect(p.slotOf(2) != null);
+
+    // Once another resident surpasses expert 2 in cumulative hits, the anchor shifts to it.
+    const rival = p.slot_to_expert[if (p.slotOf(2).? == 0) 1 else 0];
+    p.plan(&.{ rival, rival, rival, rival }, .decode, &out);
+    try testing.expect(p.isAnchored(rival));
+    try testing.expect(!p.isAnchored(2));
+
+    // When capacity equals the anchor floor, the floor disables itself so capacity=1 cannot deadlock.
+    var small = try LayerPolicy.init(testing.allocator, 8, 1);
+    defer small.deinit(testing.allocator);
+    small.setAnchorFloor(1);
+    small.plan(&.{ 1, 1, 1 }, .decode, &out);
+    try testing.expect(!small.isAnchored(1));
+}
+
+test "expert policy: anchor floor decays a stale anchor's hits so a live topic takes the floor" {
+    var p = try LayerPolicy.init(testing.allocator, 16, 3);
+    defer p.deinit(testing.allocator);
+    p.setAnchorFloor(1);
+    var out: Plan = .{};
+
+    // Warm expert 3 once; it anchors on cumulative hits.
+    p.plan(&.{ 3, 3, 3, 3 }, .decode, &out);
+    try testing.expect(p.isAnchored(3));
+
+    // Decode one aging window on a different pair: the decay drops expert 3's
+    // stale lead below the live counts and the floor moves to a live resident.
+    var i: usize = 0;
+    while (i < policy.anchor_decay_routes + 16) : (i += 1) {
+        p.plan(&.{ 4, 5 }, .decode, &out);
+    }
+    try testing.expect(!p.isAnchored(3));
+    try testing.expect(p.isAnchored(4) or p.isAnchored(5));
 }

@@ -347,3 +347,116 @@ test "mlx pack: three distinct expert geometries stream bit-exact and bill every
     try testing.expectEqual(E * recs, bill.experts);
     try testing.expectEqual((2 + 48) * recs, bill.slots);
 }
+
+/// Write a single-shard 4-bit affine pack whose safetensors data base and weight
+/// tensors are 4 KiB-aligned while its scale and bias tensors stay compact.
+fn writeAlignedPack(dir: []const u8) !void {
+    const a = testing.allocator;
+    const block: usize = 4096;
+    const w_bytes: usize = @intCast(E * 64 * 16 * 4); // 4096 B per expert
+    const sb_bytes: usize = @intCast(E * 64 * 2 * 2); // 256 B per expert
+    const dsb_bytes: usize = @intCast(E * 128 * 1 * 2); // 256 B per expert
+    const Entry = struct { name: []const u8, dtype: []const u8, s0: usize, s1: usize, s2: usize, bytes: usize };
+    const entries = [_]Entry{
+        .{ .name = "model.layers.0.mlp.switch_mlp.gate_proj.weight", .dtype = "U32", .s0 = E, .s1 = 64, .s2 = 16, .bytes = w_bytes },
+        .{ .name = "model.layers.0.mlp.switch_mlp.up_proj.weight", .dtype = "U32", .s0 = E, .s1 = 64, .s2 = 16, .bytes = w_bytes },
+        .{ .name = "model.layers.0.mlp.switch_mlp.down_proj.weight", .dtype = "U32", .s0 = E, .s1 = 128, .s2 = 8, .bytes = w_bytes },
+        .{ .name = "model.layers.0.mlp.switch_mlp.gate_proj.scales", .dtype = "BF16", .s0 = E, .s1 = 64, .s2 = 2, .bytes = sb_bytes },
+        .{ .name = "model.layers.0.mlp.switch_mlp.gate_proj.biases", .dtype = "BF16", .s0 = E, .s1 = 64, .s2 = 2, .bytes = sb_bytes },
+        .{ .name = "model.layers.0.mlp.switch_mlp.up_proj.scales", .dtype = "BF16", .s0 = E, .s1 = 64, .s2 = 2, .bytes = sb_bytes },
+        .{ .name = "model.layers.0.mlp.switch_mlp.up_proj.biases", .dtype = "BF16", .s0 = E, .s1 = 64, .s2 = 2, .bytes = sb_bytes },
+        .{ .name = "model.layers.0.mlp.switch_mlp.down_proj.scales", .dtype = "BF16", .s0 = E, .s1 = 128, .s2 = 1, .bytes = dsb_bytes },
+        .{ .name = "model.layers.0.mlp.switch_mlp.down_proj.biases", .dtype = "BF16", .s0 = E, .s1 = 128, .s2 = 1, .bytes = dsb_bytes },
+    };
+    var hdr: std.ArrayList(u8) = .empty;
+    defer hdr.deinit(a);
+    try hdr.append(a, '{');
+    var off: usize = 0;
+    for (entries, 0..) |en, i| {
+        if (i > 0) try hdr.append(a, ',');
+        const line = try std.fmt.allocPrint(a, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[{d},{d},{d}],\"data_offsets\":[{d},{d}]}}", .{
+            en.name, en.dtype, en.s0, en.s1, en.s2, off, off + en.bytes,
+        });
+        defer a.free(line);
+        try hdr.appendSlice(a, line);
+        off += en.bytes;
+    }
+    try hdr.append(a, '}');
+    const aligned_total = std.mem.alignForward(usize, 8 + hdr.items.len, block);
+    const pad = aligned_total - (8 + hdr.items.len);
+    try hdr.appendNTimes(a, ' ', pad);
+
+    const file_bytes = try a.alloc(u8, aligned_total + off);
+    defer a.free(file_bytes);
+    std.mem.writeInt(u64, file_bytes[0..8], hdr.items.len, .little);
+    @memcpy(file_bytes[8..aligned_total], hdr.items);
+    var prng = std.Random.DefaultPrng.init(0x4116_eed);
+    prng.random().bytes(file_bytes[aligned_total..]);
+    // Keep BF16 scale/bias bytes finite (clear top exponent bit so expectBitEqual's isFinite check passes).
+    const bf16_start = aligned_total + 3 * w_bytes;
+    var bi = bf16_start + 1;
+    while (bi < file_bytes.len) : (bi += 2) {
+        file_bytes[bi] &= 0x3F;
+    }
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var d = try std.Io.Dir.openDirAbsolute(io, dir, .{});
+    defer d.close(io);
+    try d.writeFile(io, .{ .sub_path = "model.safetensors", .data = file_bytes });
+}
+
+test "mlx pack: 4 KiB-aligned shard weights read direct via PARTS route and anchor expert survives cold sweeps" {
+    if (!streamed.built or mlx.noGpuBackend()) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+    try writeAlignedPack(dir);
+
+    var map = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(map);
+    {
+        const cpu = mlx.mlx_default_cpu_stream_new();
+        defer _ = mlx.mlx_stream_free(cpu);
+        var mt = mlx.mlx_map_string_to_string_new();
+        defer _ = mlx.mlx_map_string_to_string_free(mt);
+        var nb: [600]u8 = undefined;
+        try mlx.check(mlx.mlx_load_safetensors(&map, &mt, try std.fmt.bufPrintSentinel(&nb, "{s}/model.safetensors", .{dir}, 0), cpu));
+    }
+
+    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2);
+    defer sw.close();
+    const r = sw.routedSource();
+    var g = ops.Graph.init(testing.allocator, fixture.stream());
+    defer g.deinit();
+
+    // Warm expert 0 across two routes so it becomes the layer's hottest resident (hits=2) and anchors,
+    // then sweep cold experts through slot 1.
+    for ([_][]const u16{ &.{ 0, 1 }, &.{0}, &.{ 2, 3 }, &.{ 4, 5 } }) |ids| {
+        const f = try r.math.trunk(r.ctx, 0, ids, &.{}).get();
+        for (ids, f.kind, f.row) |e, k, row| {
+            const bk = f.banks[k].?;
+            const arrs = [_]mlx.mlx_array{ bk.gate.w, bk.gate.scales, bk.gate.biases, bk.up.w, bk.up.scales, bk.up.biases, bk.down.w, bk.down.scales, bk.down.biases };
+            for (arrs, 0..) |arr, c| {
+                var nb: [128]u8 = undefined;
+                var want = mlx.mlx_array_new();
+                try testing.expectEqual(@as(c_int, 0), mlx.mlx_map_string_to_array_get(&want, map, try std.fmt.bufPrintSentinel(&nb, "model.layers.0.mlp.switch_mlp.{s}.{s}", .{ projs[c / 3], parts[c % 3] }, 0)));
+                const one = try g.take(try g.adopt(want), try g.fromSlice(u32, &.{e}, &.{1}), 0);
+                try ops.expectBitEqual(try g.take(arr, try g.fromSlice(u32, &.{row}, &.{1}), 0), one);
+            }
+        }
+        try r.settle();
+    }
+
+    const before_anchor = sw.src.stats();
+    try testing.expect(before_anchor.parts_direct > 0);
+    try testing.expect(before_anchor.parts_direct_bytes > 0);
+    try testing.expect(before_anchor.parts_staged_bytes > 0);
+
+    // Re-fetching expert 0 after cold sweeps must hit its anchored slot without re-reading disk.
+    _ = try r.math.trunk(r.ctx, 0, &.{0}, &.{}).get();
+    try r.settle();
+    const after_anchor = sw.src.stats();
+    try testing.expectEqual(before_anchor.expert_cache_hits + 1, after_anchor.expert_cache_hits);
+    try testing.expectEqual(before_anchor.expert_cache_misses, after_anchor.expert_cache_misses);
+}

@@ -183,7 +183,9 @@ fn Format(comptime mx: bool) type {
                     .transient_rows = S.max_route_ids,
                     .records_per_part = 2,
                     .pool = .{ .workers = 4, .tickets = 512 },
+                    .direct_parts = directPartsReady(self.bank.fds),
                     .staging_from_bank = true,
+                    .anchor_slots = if (per_layer >= 2) 1 else 0,
                     .slot_memory = .{ .mlx = s },
                 });
                 errdefer self.stream.deinit();
@@ -469,6 +471,18 @@ pub fn routedOf(key: []const u8) ?struct { prefix: []const u8, expert: ?u32, com
     const at = std.mem.lastIndexOf(u8, rest, ".experts.") orelse return null;
     const e = std.fmt.parseInt(u32, rest[at + ".experts.".len ..], 10) catch return null;
     return .{ .prefix = rest[0..at], .expert = e, .comp = comp };
+}
+
+/// True when every shard shares a valid filesystem block size for the pool's PARTS route.
+fn directPartsReady(fds: []const io.UncachedFd) bool {
+    if (fds.len == 0) return false;
+    const blk = io.fileBlockSize(fds[0]) catch return false;
+    io.checkDirectBlock(blk, std.heap.pageSize()) catch return false;
+    for (fds[1..]) |fd| {
+        const other = io.fileBlockSize(fd) catch return false;
+        if (other != blk) return false;
+    }
+    return true;
 }
 
 /// The number after `layers.` in `prefix` (max when none).

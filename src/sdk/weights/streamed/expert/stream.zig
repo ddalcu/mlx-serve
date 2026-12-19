@@ -562,6 +562,9 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             /// stay through a prompt pass. Only residency moves: a miss served from a transient row reads the record a
             /// persistent load would, and the same kernels read it.
             prompt_keep: bool = false,
+            /// Per-layer resident anchor floor (`LayerPolicy.setAnchorFloor`): protects the hottest `anchor_slots`
+            /// resident experts per layer from eviction whenever the layer's slot count exceeds `anchor_slots`.
+            anchor_slots: u32 = 0,
             /// both phases' rows over one buffer (`BankPool`); null: each phase's rows
             /// allocated at its change, as before. MLX slot memory and the transient release only.
             bank_pool: ?PoolOptions = null,
@@ -1253,6 +1256,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                         policy.setTally(expert.tally.pinLimit(t.ratio, experts), expert.tally.alphaOf(t.window));
                     }
                     policy.prompt_keep = opt.prompt_keep;
+                    if (opt.anchor_slots > 0) policy.setAnchorFloor(opt.anchor_slots);
                     var base = try Rows.init(geom, rows, opt.slot_memory);
                     errdefer base.deinit();
                     const meta = try a.alloc(SlotMeta, bank.n_experts);
