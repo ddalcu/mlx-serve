@@ -450,7 +450,7 @@ if [ "$STAGE_FRAMEWORKS" = "1" ]; then
     [ -f "$PROJECT_ROOT/lib/llama/lib/libllama.dylib" ] && cp "$PROJECT_ROOT/lib/llama/lib/libllama.dylib" "$CONTENTS/Frameworks/"
 
     # Sushi's engine (scripts/fetch-sushi.sh), dlopened by mlx-serve for STQ packs. It finds sushi.metallib beside
-    # itself and loads the bundled libwebp from @loader_path. Re-signed with the others below.
+    # itself. Re-signed with the others below.
     for slib in libsushi_engine.dylib sushi.metallib; do
         cp "$PROJECT_ROOT/lib/sushi/$slib" "$CONTENTS/Frameworks/"
     done
