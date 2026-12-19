@@ -397,8 +397,24 @@ fn attnMerged(q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, scale: f32, 
     return mergeHeads(at, s);
 }
 fn sdpa(q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, scale: f32, mask: ?mlx.mlx_array, mode: [*:0]const u8, s: S) !mlx.mlx_array {
-    var o = mlx.mlx_array_new();
     const null_a = mlx.mlx_array{ .ctx = null };
+    // CUDA's fused attention (cuDNN) takes bf16/f16 only: the f32 DiT stream would run unfused matmul+softmax.
+    if (mlx.mlx_array_dtype(q) == .float32 and !mlx.metalKernelsAvailable() and mlx.cudaAvailable()) {
+        var b: [4]mlx.mlx_array = undefined;
+        var n: usize = 0;
+        defer for (b[0..n]) |x| {
+            _ = mlx.mlx_array_free(x);
+        };
+        for ([_]?mlx.mlx_array{ q, k, v, mask }) |x| if (x) |xx| {
+            b[n] = try astype(xx, .bfloat16, s);
+            n += 1;
+        };
+        var ob = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ob);
+        try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&ob, b[0], b[1], b[2], scale, mode, if (mask != null) b[3] else null_a, null_a, false, s));
+        return astype(ob, .float32, s);
+    }
+    var o = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&o, q, k, v, scale, mode, mask orelse null_a, null_a, false, s));
     return o;
 }
@@ -1000,6 +1016,15 @@ const LinWeight = union(enum) {
         switch (self.*) {
             .w8 => |q| return w8a8.forward(x, q, s),
             .affine => |a| {
+                // CUDA's tensor-core qmm takes bf16/f16 only: the f32 DiT stream would run its CUDA-core kernel.
+                if (mlx.mlx_array_dtype(x) == .float32 and !mlx.metalKernelsAvailable() and mlx.cudaAvailable()) {
+                    const xb = try astype(x, .bfloat16, s);
+                    defer _ = mlx.mlx_array_free(xb);
+                    var ob = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(ob);
+                    try mlx.check(mlx.mlx_quantized_matmul(&ob, xb, a.w, a.scales, a.biases, true, mlx.mlx_optional_int.some(@intCast(a.gs)), mlx.mlx_optional_int.some(@intCast(a.bits)), "affine", s));
+                    return astype(ob, .float32, s);
+                }
                 var o = mlx.mlx_array_new();
                 try mlx.check(mlx.mlx_quantized_matmul(&o, x, a.w, a.scales, a.biases, true, mlx.mlx_optional_int.some(@intCast(a.gs)), mlx.mlx_optional_int.some(@intCast(a.bits)), "affine", s));
                 return o;
