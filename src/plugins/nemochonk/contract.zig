@@ -13,6 +13,7 @@ const gdn = @import("../../sdk/blocks/gdn/contract.zig");
 const att = @import("../../sdk/blocks/attention/contract.zig");
 const v41 = @import("../deepseek_v41/contract.zig");
 const kernels = @import("kernels.zig");
+const compact = @import("compact.zig");
 
 const spec = kc.spec;
 const metal = kc.metal;
@@ -933,6 +934,218 @@ const Sparse = struct {
     }
 };
 
+// ── compact experts: the decode kernels over a layer's live channels (`compact.zig`) ──
+
+/// Three experts, every token picks all three: one with every channel live, one with every third, one with a single
+/// live channel. A compact expert holds its live channels padded to a multiple of 8.
+const CE = 3;
+const CTOPK = 3;
+
+fn liveCount(e: usize, n: usize) usize {
+    return switch (e) {
+        0 => n,
+        1 => (n + 2) / 3,
+        else => 1,
+    };
+}
+
+fn isLive(e: usize, n: usize, c: usize) bool {
+    return switch (e) {
+        0 => true,
+        1 => c % 3 == 0,
+        else => c == n / 2 + 1,
+    };
+}
+
+fn padded(e: usize, n: usize) usize {
+    return (liveCount(e, n) + 7) / 8 * 8;
+}
+
+/// The layer's compact W1 rows; rows past an expert's width come out zero. Shape: rows the tokens, n the dense
+/// channels per expert (the widest compact one), k the latent.
+const CompactUp = struct {
+    pub const Params = struct {};
+
+    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.n == 0 or s.n % 8 != 0 or s.k == 0 or s.k % 512 != 0) return null;
+        var g = metal.Geometry{ .grid = .{ 64, ci(s.n / 8), ci(s.rows * CTOPK) }, .tg = .{ 64, 1, 1 } };
+        g.out(&.{ ci(s.rows * CTOPK), ci(s.n) }, act);
+        g.int("K", s.k);
+        g.int("CAP", s.n);
+        g.int("TOPK", CTOPK);
+        return g;
+    }
+
+    pub fn fill(c: anytype, f: Fill, rng: std.Random) !void {
+        const s = c.shape;
+        var off_v: [CE + 1]usize = @splat(0);
+        for (0..CE) |e| off_v[e + 1] = off_v[e] + padded(e, s.n);
+        const x = try c.add(act, &.{ s.rows, s.k });
+        const w = try c.add(.uint32, &.{ off_v[CE], s.k / 8 });
+        const scales = try c.add(.uint8, &.{ off_v[CE], s.k / 32 });
+        const off = try c.add(.int32, &.{CE + 1});
+        const ids = try c.add(.uint32, &.{ s.rows, CTOPK });
+        kit.uniform(rng, x, -2, 2);
+        for (w) |*v| v.* = @floatFromInt(rng.int(u32));
+        for (scales) |*v| v.* = @floatFromInt(119 + @as(u8, rng.int(u3)));
+        for (off, off_v) |*o, v| o.* = @floatFromInt(v);
+        for (ids, 0..) |*v, i| v.* = @floatFromInt((i / CTOPK + i % CTOPK) % CE);
+        if (f == .nonfinite) kit.plantRows(x, s.rows, s.k);
+        if (f == .stress) {
+            @memset(scales, 127);
+            @memset(w, 0x77777777);
+            for (0..s.rows) |r| stressRow(rng, x[r * s.k ..][0..s.k]);
+        }
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * CTOPK * s.n;
+    }
+
+    pub fn compute(c: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const s = c.shape;
+        const t = try c.scratch().alloc(f64, s.k);
+        defer c.scratch().free(t);
+        for (0..s.rows * CTOPK) |p| {
+            const e: usize = @intFromFloat(c.in(4)[p]);
+            const base: usize = @intFromFloat(c.in(3)[e]);
+            for (0..s.n) |j| {
+                const i = p * s.n + j;
+                if (j >= padded(e, s.n)) {
+                    out[i] = 0;
+                    continue;
+                }
+                const row = base + j;
+                for (t, 0..) |*q, k| {
+                    const word: u32 = @intFromFloat(c.in(1)[row * (s.k / 8) + k / 8]);
+                    const code: u4 = @truncate(word >> @intCast(k % 8 * 4));
+                    q.* = c.in(0)[p / CTOPK * s.k + k] * host.e2m1(code) * host.e8m0(@intFromFloat(c.in(2)[row * (s.k / 32) + k / 32]));
+                    mag[i] += @abs(q.*);
+                }
+                out[i] = sum.of(t);
+            }
+        }
+    }
+
+    pub fn shipped(c: anytype, sc: *Scope, o: *Outs) !void {
+        const bank: compact.Bank = .{ .latent = ci(c.shape.k), .cap = ci(c.shape.n), .w1 = c.args[1], .s1 = c.args[2], .off = c.args[3] };
+        o.add(try compact.up(sc, &bank, c.args[0], c.args[4]));
+    }
+};
+
+/// The compact W2 columns against the compact activations. Shape: rows the tokens, n the output rows (the latent),
+/// k the dense channels per expert.
+const CompactDown = struct {
+    pub const Params = struct {};
+
+    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.n == 0 or s.n % 8 != 0 or s.k == 0 or s.k % 512 != 0) return null;
+        var g = metal.Geometry{ .grid = .{ 64, ci(s.n / 8), ci(s.rows * CTOPK) }, .tg = .{ 64, 1, 1 } };
+        g.out(&.{ ci(s.rows), CTOPK, 1, ci(s.n) }, act);
+        g.int("N", s.n);
+        g.int("K", s.k);
+        g.int("CAP", s.k);
+        return g;
+    }
+
+    pub fn fill(c: anytype, f: Fill, rng: std.Random) !void {
+        const s = c.shape;
+        const spans = s.k / 16;
+        var off_v: [CE + 1]usize = @splat(0);
+        for (0..CE) |e| off_v[e + 1] = off_v[e] + padded(e, s.k);
+        const hc = try c.add(act, &.{ s.rows * CTOPK, s.k });
+        // Two zero words trail the blocks: the kernel's three-word windows run past the last row.
+        const w = try c.add(.uint32, &.{off_v[CE] * (s.n / 8) + 2});
+        const scales = try c.add(.uint8, &.{ CE, s.n, s.k / 32 });
+        const seg = try c.add(.uint32, &.{ CE, spans });
+        const off = try c.add(.int32, &.{CE + 1});
+        const ids = try c.add(.uint32, &.{ s.rows, CTOPK });
+        kit.uniform(rng, hc, -2, 2);
+        for (w) |*v| v.* = @floatFromInt(rng.int(u32));
+        @memset(w[w.len - 2 ..], 0);
+        for (scales) |*v| v.* = @floatFromInt(119 + @as(u8, rng.int(u3)));
+        for (off, off_v) |*o, v| o.* = @floatFromInt(v);
+        for (ids, 0..) |*v, i| v.* = @floatFromInt((i / CTOPK + i % CTOPK) % CE);
+        for (0..CE) |e| {
+            var rank: u32 = 0;
+            for (0..spans) |sp| {
+                var mask: u32 = 0;
+                for (0..16) |j| if (isLive(e, s.k, sp * 16 + j)) {
+                    mask |= @as(u32, 1) << @intCast(j);
+                };
+                seg[e * spans + sp] = @floatFromInt(mask << 16 | rank);
+                rank += @popCount(mask);
+            }
+        }
+        if (f == .nonfinite) kit.plantRows(hc, s.rows * CTOPK, s.k);
+        if (f == .stress) {
+            @memset(scales, 127);
+            @memset(w, 0x77777777);
+            for (0..s.rows * CTOPK) |p| {
+                const e: usize = @intFromFloat(ids[p]);
+                stressRow(rng, hc[p * s.k ..][0..liveCount(e, s.k)]);
+            }
+        }
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * CTOPK * s.n;
+    }
+
+    pub fn compute(c: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const s = c.shape;
+        const spans = s.k / 16;
+        const t = try c.scratch().alloc(f64, s.k);
+        defer c.scratch().free(t);
+        for (0..s.rows * CTOPK) |p| {
+            const e: usize = @intFromFloat(c.in(5)[p]);
+            const base: usize = @intFromFloat(c.in(4)[e]);
+            const words = (@as(usize, @intFromFloat(c.in(4)[e + 1])) - base) / 8;
+            for (0..s.n) |r| {
+                var n_t: usize = 0;
+                for (0..spans) |sp| {
+                    const span: u32 = @intFromFloat(c.in(3)[e * spans + sp]);
+                    var rank: usize = span & 0xffff;
+                    for (0..16) |j| if ((span >> 16) >> @intCast(j) & 1 == 1) {
+                        const word: u32 = @intFromFloat(c.in(1)[base * (s.n / 8) + r * words + rank / 8]);
+                        const code: u4 = @truncate(word >> @intCast(rank % 8 * 4));
+                        const scale = c.in(2)[(e * s.n + r) * (s.k / 32) + (sp * 16 + j) / 32];
+                        t[n_t] = c.in(0)[p * s.k + rank] * host.e2m1(code) * host.e8m0(@intFromFloat(scale));
+                        n_t += 1;
+                        rank += 1;
+                    };
+                }
+                const i = p * s.n + r;
+                out[i] = sum.of(t[0..n_t]);
+                for (t[0..n_t]) |v| mag[i] += @abs(v);
+            }
+        }
+    }
+
+    pub fn shipped(c: anytype, sc: *Scope, o: *Outs) !void {
+        const bank: compact.Bank = .{ .latent = ci(c.shape.n), .inter = ci(c.shape.k), .cap = ci(c.shape.k), .w2 = c.args[1], .s2 = c.args[2], .seg = c.args[3], .off = c.args[4] };
+        o.add(try compact.down(sc, &bank, c.args[0], c.args[5]));
+    }
+};
+
+/// Integers that cancel in pairs, then a 1: with every weight 6.0 each partial sum is exact in f32 in any order, and
+/// the row sums to 1.
+fn stressRow(rng: std.Random, v: []f64) void {
+    const half = v.len / 2;
+    for (v[0..half], v[half .. 2 * half]) |*p, *q| {
+        p.* = @floatFromInt(rng.intRangeAtMost(u8, 1, 128));
+        q.* = -p.*;
+    }
+    rng.shuffle(f64, v[half .. 2 * half]);
+    if (v.len % 2 == 1) v[v.len - 1] = 0;
+    v[0] += 1;
+}
+
+/// A four-term dot, four of them, the scale, a stripe of 512 channels per iteration and a 32-lane reduction.
+fn depthCompact(s: Shape) usize {
+    return 4 + 4 + 1 + s.k / 512 + 5;
+}
+
 // ── launches ──
 
 /// `m12`: the least M1 and M2 limit `kernel contract offline` compiled across the launch's shapes (both families
@@ -956,6 +1169,8 @@ const read_l = launch("nemochonk_wide_read_rms", &.{ "r_streams", "w_r", "norm_w
 const write_l = launch("nemochonk_wide_write", &.{ "r_streams", "u", "ret", "w_w" }, &.{"out"}, kernels.WIDE_WRITE_SOURCE, "", true, 0, 1024);
 const relu2_l = launch("nemochonk_clamped_relu2", &.{ "z", "params", "N_elem" }, &.{"out"}, kernels.CLAMPED_RELU2_SOURCE, "", true, 0, 1024);
 const mx_up_l = launch("nemochonk_mx_up", &.{ "x", "w", "s", "ids" }, &.{"out"}, kernels.MX_UP_SOURCE, "", true, 0, 1024);
+const compact_up_l = launch("nemochonk_compact_up", &.{ "x", "w", "s", "off", "ids" }, &.{"out"}, compact.UP_SOURCE, compact.HEADER, true, 0, 1024);
+const compact_down_l = launch("nemochonk_compact_down", &.{ "hc", "w", "s", "seg", "off", "ids" }, &.{"out"}, compact.DOWN_SOURCE, compact.HEADER, true, 0, 512);
 const lm_l = launch("nemochonk_lm_head_bf16_f32", &.{ "x", "w", "V_dim" }, &.{"out"}, kernels.LM_HEAD_BF16_F32_SOURCE, "", true, 0, 768);
 const lm_wide_l = launch("nemochonk_lm_head_bf16_f32_wide", &.{ "x", "w", "V_dim" }, &.{"out"}, kernels.LM_HEAD_BF16_F32_WIDE_SOURCE, "", true, 0, 512);
 // Ks [D_idx][BS + 8] in KT (bf16).
@@ -977,6 +1192,22 @@ pub fn register(set: *kc.Set) !void {
         .out = .bf16,
         .tiles = .{ .{}, .{ .size = 8, .step = 8, .min = 8 }, .{ .size = 256, .step = 768, .min = 768 } },
         .served = &.{ .{ .rows = 1, .n = 16, .k = 768 }, .{ .rows = 4, .n = 32, .k = 768 } },
+    });
+    try kit.add(set, CompactUp, &compact_up_l, .{}, .{
+        .name = "nemochonk compact experts up",
+        .accum = .f32,
+        .depth = depthCompact,
+        .out = .bf16,
+        .tiles = .{ .{}, .{ .size = 8, .step = 8, .min = 8 }, .{ .size = 512, .step = 512, .min = 512 } },
+        .served = &.{ .{ .rows = 1, .n = 16, .k = 1536 }, .{ .rows = 8, .n = 40, .k = 1536 }, .{ .rows = 24, .n = 16, .k = 1536 } },
+    });
+    try kit.add(set, CompactDown, &compact_down_l, .{}, .{
+        .name = "nemochonk compact experts down",
+        .accum = .f32,
+        .depth = depthCompact,
+        .out = .bf16,
+        .tiles = .{ .{}, .{ .size = 8, .step = 8, .min = 8 }, .{ .size = 512, .step = 512, .min = 512 } },
+        .served = &.{ .{ .rows = 1, .n = 16, .k = 1024 }, .{ .rows = 8, .n = 24, .k = 1536 }, .{ .rows = 24, .n = 16, .k = 512 } },
     });
     try kit.add(set, Recur, &hh_l, .{ .route = .hh }, recurSpec("nemochonk gdp_hh (in-kernel l2 norms)", &.{ .{ .rows = H, .n = 1, .k = DK }, .{ .rows = H, .n = 4, .k = DK } }, .{ .{}, .{}, .{} }));
     try kit.add(set, Recur, &hh_seq_l, .{ .route = .hh_seq }, recurSpec("nemochonk gdp_hh_seq (verify, per-token states)", &.{ .{ .rows = H, .n = 1, .k = DK }, .{ .rows = H, .n = 4, .k = DK } }, .{ .{}, .{}, .{} }));
@@ -1101,6 +1332,8 @@ test "kernel contract nemochonk: gates 1-4 pass on every kernel" {
 test "kernel contract nemochonk: each declared launch is the shipped wrapper's, byte for byte" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     if (@import("../../mlx/device.zig").naxAvailable()) try expectWrapper(MxUp, &mx_up_l, .{}, .{ .rows = 4, .n = 32, .k = 768 });
+    try expectWrapper(CompactUp, &compact_up_l, .{}, .{ .rows = 4, .n = 32, .k = 1536 });
+    try expectWrapper(CompactDown, &compact_down_l, .{}, .{ .rows = 4, .n = 32, .k = 1024 });
     try expectWrapper(Recur, &hh_l, .{ .route = .hh }, .{ .rows = H, .n = 4, .k = DK });
     try expectWrapper(Recur, &hh_seq_l, .{ .route = .hh_seq }, .{ .rows = H, .n = 4, .k = DK });
     try expectWrapper(Recur, &dec_l, .{ .route = .dec }, .{ .rows = H, .n = 4, .k = DK });
