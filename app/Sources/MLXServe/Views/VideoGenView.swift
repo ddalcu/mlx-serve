@@ -1147,13 +1147,16 @@ struct VideoGenView: View {
         let steps = imageModel.stepsAreFixed ? imageModel.fixedSteps : imageModel.settings(settings.quality).steps
         drawingFrames = true
         drawNote = nil
+        // One concrete base seed for every shot: the random sentinel would
+        // otherwise hand shot 0 a fresh draw and the rest -1+i.
+        let baseSeed = SeedText.resolved(seed)
         Task {
             defer { drawingFrames = false }
             var previous = firstFrameImageURL?.path
             for id in shots.dropLast().map(\.id) {
                 guard let i = shots.firstIndex(where: { $0.id == id }) else { continue }
                 if let picture = shots[i].endFramePath { previous = picture; continue }
-                var req = ImageGenRequest(model: imageModel, prompt: shots[i].prompt, seed: seed &+ i,
+                var req = ImageGenRequest(model: imageModel, prompt: shots[i].prompt, seed: baseSeed &+ i,
                                           width: size.width, height: size.height, steps: steps,
                                           keepResident: true, lanModelId: lanId)
                 if imageModel.supportsReferenceEdit, let previous {
@@ -2133,8 +2136,8 @@ struct VideoGenView: View {
             }
 
             HStack {
-                SeedField(label: "Seed", placeholder: "42", range: 0...Int.max, value: $seed,
-                          help: "Same seed + same settings reproduces the clip. Paste one to rerun someone else's.")
+                SeedField(label: "Seed", placeholder: "random", range: SeedText.range, value: $seed,
+                          help: "Same seed + same settings reproduces the clip. Paste one to rerun someone else's; leave it empty for a new one each time.")
                 Spacer()
             }
             if model.supportsTurbo {
@@ -2727,7 +2730,9 @@ struct VideoGenView: View {
         let req = VideoGenRequest(
             model: model,
             prompt: prompt,
-            seed: seed,
+            // -1 is the random sentinel: resolve it HERE so the request, the
+            // server and the settings sidecar all name the seed that ran.
+            seed: SeedText.resolved(seed),
             width: effectiveSize.width,
             height: effectiveSize.height,
             numFrames: numFrames,

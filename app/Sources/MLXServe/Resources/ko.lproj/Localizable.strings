@@ -2547,3 +2547,5 @@
 "Agent Sandbox: the RAM its virtual machine is using." = "에이전트 샌드박스: 가상 머신이 사용 중인 RAM입니다.";
 "Stop the Agent Sandbox. Its terminal sessions end; the next sandboxed command starts it again." = "에이전트 샌드박스를 중지합니다. 터미널 세션이 종료되며, 다음 샌드박스 명령이 다시 시작합니다.";
 "Start the Agent Sandbox." = "에이전트 샌드박스를 시작합니다.";
+"Same seed + same settings reproduces the clip. Paste one to rerun someone else's; leave it empty for a new one each time." = "같은 시드 + 같은 설정으로 클립을 재현합니다. 다른 사람의 시드를 붙여넣어 다시 실행하거나, 비워 두면 매번 새로운 시드를 사용합니다.";
+"Same seed + same settings reproduces the mesh. Paste one to rerun someone else's; leave it empty for a new one each time." = "같은 시드 + 같은 설정으로 메시를 재현합니다. 다른 사람의 시드를 붙여넣어 다시 실행하거나, 비워 두면 매번 새로운 시드를 사용합니다.";

@@ -736,7 +736,7 @@ struct ImageGenView: View {
                 // -1 is the random sentinel and renders as an EMPTY box, so the
                 // placeholder explains it instead of a literal -1 that reads as
                 // a broken value.
-                SeedField(label: "Seed", placeholder: "random", range: -1...Int.max, value: $seed,
+                SeedField(label: "Seed", placeholder: "random", range: SeedText.range, value: $seed,
                           help: "Same seed + same settings reproduces the image. Paste one to rerun someone else's; leave it empty for a new one each time.")
                 // Rebalance scales the TAPPED text-encoder layers. A backend
                 // that conditions on a single final hidden state has none to
