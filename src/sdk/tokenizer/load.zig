@@ -12,6 +12,7 @@ const PretokStyle = @import("tokenizer.zig").PretokStyle;
 const IsolatedRuns = @import("tokenizer.zig").IsolatedRuns;
 const Tokenizer = @import("tokenizer.zig").Tokenizer;
 const buildBytesToUnicode = @import("pretokenize.zig").buildBytesToUnicode;
+const tekken_cache = @import("tekken_cache.zig");
 const hasByteLevel = @import("tokenizer_test.zig").hasByteLevel;
 
 /// The folder holding the pack's tokenizer files (caller frees): `model_dir`, or its `tokenizer-compat/` when only
@@ -256,14 +257,19 @@ pub fn loadTokenizerAny(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
     };
 }
 
-/// Load a Mistral Tekken tokenizer (`tekken.json`, v15+).
+/// Load a Mistral Tekken tokenizer (`tekken.json`, v15+). The parsed tables ride a
+/// content-hash-keyed disk cache (`tekken_cache`); a hit skips the JSON DOM parse
+/// and both base64 passes.
 pub fn loadTekken(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !Tokenizer {
     const file_alloc = large_page.scoped(allocator);
     const path = try std.fmt.allocPrint(allocator, "{s}/tekken.json", .{model_dir});
     defer allocator.free(path);
     const content = try readFileAllocTok(io, file_alloc, path);
     defer file_alloc.free(content);
-    return parseTekkenContent(io, allocator, content);
+    if (try tekken_cache.load(io, allocator, content)) |tok| return tok;
+    const tok = try parseTekkenContent(io, allocator, content);
+    tekken_cache.store(io, allocator, content, &tok);
+    return tok;
 }
 
 /// Parse a Mistral `tekken.json` document directly into a `Tokenizer` using rank-based byte-level BPE.
@@ -913,7 +919,7 @@ test "tokenizerDir: the root's tokenizer.json, else tokenizer-compat/ when only 
     try std.testing.expectEqualStrings(root, own);
 }
 
-fn buildMiniTekkenJson(a: std.mem.Allocator) ![]u8 {
+pub fn buildMiniTekkenJson(a: std.mem.Allocator) ![]u8 {
     var buf: std.ArrayList(u8) = .empty;
     errdefer buf.deinit(a);
     try buf.appendSlice(a, "{\"config\":{\"version\":\"v15\",\"default_num_special_tokens\":1000,\"default_vocab_size\":1269},\"vocab\":[");
