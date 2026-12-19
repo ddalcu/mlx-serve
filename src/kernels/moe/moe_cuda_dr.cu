@@ -13,7 +13,7 @@ for (int j = 0; j < 4; ++j) {
     const int pair = b * TOPK + grp % TOPK;
     const int64_t row = (int64_t)inds[pair] * D + d;
     const T v = q4_dot<I, DG>(warp, act + (long)pair * I, dw, ds, db, row);
-    if ((threadIdx.x & 31) == 0) part[grp] = Multiply{}(v, scores[pair]);
+    if ((threadIdx.x & 31) == 0) part[grp] = v;
   }
 }
 #else
@@ -33,16 +33,17 @@ if (dl < DPB && d < D) {
   row_dot_lane<FMT, 1>(wp, ds + row * (I / GROUP), act + (long)(b * TOPK + k) * I, 0, 1, CH, l, 8, &acc);
 }
 for (int off = 4; off > 0; off /= 2) acc += __shfl_xor_sync(0xffffffff, acc, off);
-if (l == 0) part[grp] = Multiply{}(static_cast<T>(acc), scores[b * TOPK + k]);
+if (l == 0) part[grp] = static_cast<T>(acc);
 #endif
 __syncthreads();
 const int dd = blockIdx.x * DPB + (int)threadIdx.x;
 if ((int)threadIdx.x < DPB && dd < D) {
   // MLX reduces in router order, rounding each addition back to T.
-  const T* terms = part + threadIdx.x * TOPK;
-  T sum = TOPK == 1 ? terms[0] : T(0.f);
-  #pragma unroll
-  for (int j = TOPK == 1 ? 1 : 0; j < TOPK; ++j) sum = T(float(sum) + float(terms[j]));
+  T sum = T(0.f);
+  for (int j = 0; j < TOPK; ++j) {
+    const T term = Multiply{}(part[threadIdx.x * TOPK + j], scores[b * TOPK + j]);
+    sum = TOPK == 1 ? term : T(float(sum) + float(term));
+  }
   const long index = (long)b * D + dd;
 #ifdef MSV_AFFINE4
   if (SHARED) {
