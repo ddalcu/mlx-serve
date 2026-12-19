@@ -32,6 +32,7 @@ const areas = .{
     @import("../../quant/gguf/contract.zig"),
     @import("../../blocks/mlp/contract.zig"),
     @import("../../quant/contract.zig"),
+    @import("../../quant/fp8_dynamic/contract.zig"),
     @import("../../blocks/dit/contract.zig"),
     @import("../../blocks/linear/contract.zig"),
     @import("../../blocks/moe/contract.zig"),
