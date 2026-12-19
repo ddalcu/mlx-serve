@@ -1289,12 +1289,12 @@ test "qwen4_exp CUDA rows: nine oQ4e slots preserve solo prefill, decode and MTP
             _ = try g.adopt(want_last);
             _ = try g.adopt(want_all);
             try ops.eval(want);
-            // The automatic merge currently requires Metal. Exercise the same verifier directly on CUDA.
+            // Use the engine entry point, including the plugin’s merged verify and persistent state.
             var last = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(last);
             var all = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(all);
-            const joined = try g.adopt(try t.forwardMoeBatchedVerify(try g.concat(&rows, 0), &ctxs, &@as([n]u32, @splat(7)), &last, &all));
+            const joined = try g.adopt(try x.forwardMoeBatchedVerify(try g.concat(&rows, 0), &ctxs, &@as([n]u32, @splat(7)), &last, &all));
             try ops.expectBitEqual(joined, try g.concat(&@as([n]Array, @splat(want)), 0));
             try ops.expectBitEqual(all, try g.concat(&@as([n]Array, @splat(want_all)), 0));
             try ops.expectBitEqual(last, try g.concat(&@as([n]Array, @splat(want_last)), 0));
