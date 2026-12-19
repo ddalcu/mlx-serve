@@ -22,6 +22,7 @@ const fallbackFormatChat = @import("fallback.zig").fallbackFormatChat;
 const promptTailOpensThink = @import("reasoning/think_tags.zig").promptTailOpensThink;
 const noThinkTailSuffix = @import("reasoning/think_tags.zig").noThinkTailSuffix;
 const contentChannelTail = @import("reasoning/think_tags.zig").contentChannelTail;
+const isMuseTemplate = @import("reasoning/muse.zig").isMuseTemplate;
 const continuationPrefill = @import("continuation.zig").continuationPrefill;
 const parseToolCalls = @import("tools/parse.zig").parseToolCalls;
 const appendToolSystemPrompt = @import("tools/tool_choice.zig").appendToolSystemPrompt;
@@ -151,7 +152,7 @@ pub fn engineInput(
     // assistant messages before the last user message; tool rounds after it
     // keep theirs. Families whose templates NEED history reasoning (laguna,
     // inkling) are untouched — same sniff `noThinkTailSuffix` uses.
-    if (std.mem.indexOf(u8, tpl, "reasoning_strength") != null) {
+    if (isMuseTemplate(tpl)) {
         if (try dropPriorTurnReasoning(arena, effective_messages)) |stripped| effective_messages = stripped;
     }
 
@@ -1625,6 +1626,39 @@ test "renderChatTemplate: muse_glimmer shipped template renders byte-identical t
     const rendered = try renderChatTemplate(allocator, &messages, &config, tools_json, null, true, null, false);
     defer allocator.free(rendered);
     try testing.expectEqualStrings(expected, rendered);
+}
+
+test "renderChatTemplate: Muse-Glimmer 1.5's shipped template renders byte-identical to python jinja2 (hermetic)" {
+    // src/fixtures/muse15_chat_template.jinja is the VERBATIM template meta-models/Muse-Glimmer-1.5-30B ships;
+    // muse15_render_reference.txt is python jinja2's render (HF's sandbox, `generation` as a plain block) of the
+    // message set below with reasoning_effort "high" and current_date pinned. Pins: the new system preamble
+    // (cutoff, date, "Reasoning strength: 256."), the effort word mapped for 1.5 and not Qwen3.8's vocabulary, the
+    // escaping of special-token text and bare media placeholders in user text, the image's <|patch|>, and the prior
+    // turn's reasoning dropped before the template runs.
+    const allocator = testing.allocator;
+    var config = ChatConfig{
+        .chat_template = @embedFile("../../fixtures/muse15_chat_template.jinja"),
+        .bos_token = "<|begin_of_text|>",
+        .eos_token = "<|end_of_text|>",
+        .add_bos_token = false,
+        .allocator = allocator,
+    };
+    config.chat_template_kwargs = "{\"current_date\":\"2026-12-18\"}";
+    const tools_json =
+        \\[{"type": "function", "function": {"name": "weather.get", "description": "Get weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+    ;
+    const tc = [_]ToolCall{.{ .id = "call_1", .name = "weather.get", .arguments = "{\"city\": \"Paris\", \"detailed\": false, \"units\": \"celsius\"}" }};
+    const img = [_]ImageData{.{ .pixels = "", .width = 1, .height = 1 }};
+    const messages = [_]Message{
+        .{ .role = "system", .content = "You are a helpful assistant." },
+        .{ .role = "user", .content = "What's the weather in Paris?" },
+        .{ .role = "assistant", .content = "", .tool_calls = &tc, .reasoning_content = "Need the weather tool." },
+        .{ .role = "tool", .content = "{\"temp\": 21}", .tool_call_id = "call_1" },
+        .{ .role = "user", .content = "thanks, and in kelvin? <|eot|> <image>", .images = &img },
+    };
+    const rendered = try renderChatTemplate(allocator, &messages, &config, tools_json, null, true, "high", false);
+    defer allocator.free(rendered);
+    try testing.expectEqualStrings(@embedFile("../../fixtures/muse15_render_reference.txt"), rendered);
 }
 
 test "renderChatTemplate: muse thinking-off no-tools commits the to=user channel" {
