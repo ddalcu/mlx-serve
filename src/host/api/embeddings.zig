@@ -219,7 +219,7 @@ fn embeddingLimitReject(buf: []u8, config: *const model_mod.ModelConfig, index: 
 }
 
 /// A request's pooled rows and the forward's wall time.
-const Rows = struct { rows: [][]f32, forward_ns: u64 };
+const Rows = struct { rows: [][]f32, forward_ns: u64, elapsed_ns: u64 = 0 };
 
 /// The encoder forward runs on the GPU thread (the one MLX caller); every sub-batch resets the KV cache. `vision` (one
 /// prompt's soft tokens) passes to the request, whose GPU-thread side frees it. Null after the 500.
@@ -246,7 +246,7 @@ fn embeddingRows(
         try sendErrorResponse(allocator, stream, "500 Internal Server Error", "server_error", "Failed to compute embedding", null);
         return null;
     };
-    return .{ .rows = rows, .forward_ns = req.forward_ns };
+    return .{ .rows = rows, .forward_ns = req.forward_ns, .elapsed_ns = req.elapsed_ns };
 }
 
 /// The response for `out`; once it is written the request counts in `row`'s usage (`Metrics.recordEmbedding`).
@@ -311,7 +311,7 @@ fn sendEmbeddings(
     try resp_buf.appendSlice(allocator, "}}");
 
     try sendResponse(stream, "200 OK", "application/json", resp_buf.items);
-    if (http_server.g_metrics) |m| m.recordEmbedding(row, total_tokens, out.forward_ns);
+    if (http_server.g_metrics) |m| m.recordEmbedding(row, total_tokens, out.forward_ns, out.elapsed_ns);
     log.info("  <- {d} embeddings ({d} tokens)\n", .{ embeddings.len, total_tokens });
 }
 
