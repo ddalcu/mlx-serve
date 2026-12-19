@@ -213,15 +213,14 @@ pub fn fwht(v: []f64) void {
 /// dequantized values (code * scale + bias, float64). Bits 16: the words hold the raw `dt` values, two a word.
 pub const Quant = struct { words: []f64, scales: []f64, biases: []f64, w: []f64 };
 
-pub fn quantize(a: std.mem.Allocator, rng: std.Random, rows: usize, cols: usize, bits: u32, gs: usize, dt: mlx.mlx_dtype) !Quant {
+pub fn quantParams(a: std.mem.Allocator, rng: std.Random, rows: usize, cols: usize, bits: u32, gs: usize, dt: mlx.mlx_dtype) !Quant {
     const per_row = cols * bits / 32;
-    var q: Quant = .{
+    const q: Quant = .{
         .words = try a.alloc(f64, rows * per_row),
         .scales = try a.alloc(f64, if (bits == 16) 1 else rows * (cols / gs)),
         .biases = try a.alloc(f64, if (bits == 16) 1 else rows * (cols / gs)),
         .w = try a.alloc(f64, rows * cols),
     };
-    @memset(q.words, 0);
     @memset(q.scales, 1);
     @memset(q.biases, 0);
     const top: u32 = if (bits == 16) 0xffff else (@as(u32, 1) << @intCast(bits)) - 1;
@@ -229,6 +228,24 @@ pub fn quantize(a: std.mem.Allocator, rng: std.Random, rows: usize, cols: usize,
         sc.* = rt(dt, (0.5 + rng.float(f64)) * 0.02);
         bi.* = rt(dt, -sc.* * @as(f64, @floatFromInt(top)) / 2 * (0.8 + 0.4 * rng.float(f64)));
     };
+    return q;
+}
+
+pub fn quantize(a: std.mem.Allocator, rng: std.Random, rows: usize, cols: usize, bits: u32, gs: usize, dt: mlx.mlx_dtype) !Quant {
+    const per_row = cols * bits / 32;
+    const q = try quantParams(a, rng, rows, cols, bits, gs, dt);
+    const top: u32 = (@as(u32, 1) << @intCast(bits)) - 1;
+    var codes: [128]u32 = undefined;
+    if (bits != 16 and gs <= codes.len and gs * bits % 32 == 0) {
+        const stride = gs * bits / 32;
+        for (q.scales, q.biases, 0..) |sc, bias, i| {
+            for (codes[0..gs]) |*v| v.* = rng.uintAtMost(u32, top);
+            packCodes(q.words[i * stride ..][0..stride], codes[0..gs], bits);
+            expand(q.w[i * gs ..][0..gs], codes[0..gs], sc, bias);
+        }
+        return q;
+    }
+    @memset(q.words, 0);
     for (0..rows) |r| for (0..cols) |c| {
         var code: u32 = rng.uintAtMost(u32, top);
         if (bits == 16) {
@@ -265,22 +282,43 @@ pub fn setCode(words: []f64, i: usize, bits: u32, code: u32) void {
 
 /// Re-derives the dequantized values after codes, scales or biases were edited in place (a stress fill).
 pub fn dequant(q: *Quant, rows: usize, cols: usize, bits: u32, gs: usize, codes: []const u32) void {
-    const per_row = cols * bits / 32;
-    @memset(q.words, 0);
-    for (0..rows) |r| for (0..cols) |c| {
-        const code = codes[r * cols + c];
-        const g = r * (cols / gs) + c / gs;
-        q.w[r * cols + c] = @as(f64, @floatFromInt(code)) * q.scales[g] + q.biases[g];
-        setCode(q.words[r * per_row ..][0..per_row], c, bits, code);
-    };
+    packCodes(q.words, codes, bits);
+    for (0..rows * cols / gs) |g| {
+        expand(q.w[g * gs ..][0..gs], codes[g * gs ..][0..gs], q.scales[g], q.biases[g]);
+    }
 }
 
-/// `codes` (each below 2^bits) packed as MLX's `quantize` packs a row (`setCode`), a row `k * bits / 32` words.
+fn expand(noalias out: []f64, codes: []const u32, scale: f64, bias: f64) void {
+    const V = @Vector(8, f64);
+    var i: usize = 0;
+    while (i + 8 <= out.len) : (i += 8) {
+        const x: V = @floatFromInt(@as(@Vector(8, u32), codes[i..][0..8].*));
+        out[i..][0..8].* = x * @as(V, @splat(scale)) + @as(V, @splat(bias));
+    }
+    for (out[i..], codes[i..]) |*w, code| w.* = @as(f64, @floatFromInt(code)) * scale + bias;
+}
+
+// Rows end on word boundaries. Accumulate in integers and convert only complete words.
+fn packCodes(words: []f64, codes: anytype, bits: u32) void {
+    var pending: u64 = 0;
+    var used: u6 = 0;
+    var i: usize = 0;
+    for (codes) |v| {
+        pending |= @as(u64, v) << used;
+        used += @intCast(bits);
+        if (used >= 32) {
+            words[i] = @floatFromInt(@as(u32, @truncate(pending)));
+            i += 1;
+            pending >>= 32;
+            used -= 32;
+        }
+    }
+    std.debug.assert(used == 0 and i == words.len);
+}
+
 pub fn packAffine(a: std.mem.Allocator, codes: []const u8, rows: usize, k: usize, bits: u32) ![]f64 {
-    const wpr = k * bits / 32;
-    const out = try a.alloc(f64, rows * wpr);
-    @memset(out, 0);
-    for (0..rows) |r| for (0..k) |i| setCode(out[r * wpr ..][0..wpr], i, bits, codes[r * k + i]);
+    const out = try a.alloc(f64, rows * (k * bits / 32));
+    packCodes(out, codes, bits);
     return out;
 }
 
@@ -518,4 +556,44 @@ test "kernel contract host: dense affine packing straddles words at 3, 5 and 6 b
     try std.testing.expectEqual(@as(f64, 448), e4m3(0x7e));
     try std.testing.expectEqual(@as(f64, -6), e2m1(0xf));
     try std.testing.expectEqual(@as(f64, 0x1p-9), e4m3(1));
+}
+
+test "contract fast path packs every affine width across word boundaries" {
+    var codes: [256]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(17);
+    for (2..9) |width| {
+        const bits: u32 = @intCast(width);
+        var expected: [64]f64 = @splat(0);
+        for (&codes, 0..) |*v, i| {
+            v.* = @intCast(prng.random().uintLessThan(u32, @as(u32, 1) << @intCast(bits)));
+            setCode(&expected, i, bits, v.*);
+        }
+        const got = try packAffine(std.testing.allocator, &codes, 2, 128, bits);
+        defer std.testing.allocator.free(got);
+        try std.testing.expectEqualSlices(f64, expected[0..got.len], got);
+    }
+}
+
+test "contract fast path quantization matches scalar words, weights and RNG" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_]u32{ 2, 3, 4, 5, 6, 7, 8, 16 }) |bits| {
+        var gen = std.Random.DefaultPrng.init(12);
+        var scalar = gen;
+        const q = try quantize(a, gen.random(), 3, 96, bits, 32, .bfloat16);
+        const ref = try quantParams(a, scalar.random(), 3, 96, bits, 32, .bfloat16);
+        @memset(ref.words, 0);
+        for (ref.w, 0..) |*v, i| {
+            var code = scalar.random().uintAtMost(u32, (@as(u32, 1) << @intCast(bits)) - 1);
+            if (bits == 16) {
+                v.* = rt(.bfloat16, (scalar.random().float(f64) * 2 - 1) * 0.1);
+                code = spec.toBf16(@floatCast(v.*));
+            } else v.* = @as(f64, @floatFromInt(code)) * ref.scales[i / 32] + ref.biases[i / 32];
+            setCode(ref.words, i, bits, code);
+        }
+        try std.testing.expectEqualSlices(f64, ref.words, q.words);
+        try std.testing.expectEqualSlices(f64, ref.w, q.w);
+        try std.testing.expectEqual(scalar.next(), gen.next());
+    }
 }

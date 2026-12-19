@@ -487,7 +487,7 @@ fn parseNonMistralTagDialects(
             if (parseGemma4ToolCall(allocator, content, tag_end_opt == null)) |tc| {
                 try calls.append(allocator, tc);
             } else {
-                log.info("  [tool-parse] Gemma4 parse FAILED for: {s}\n", .{content[0..@min(content.len, 200)]});
+                log.debug("  [tool-parse] Gemma4 parse FAILED for: {s}\n", .{content[0..@min(content.len, 200)]});
             }
         }
     }

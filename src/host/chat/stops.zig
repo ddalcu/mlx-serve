@@ -7,7 +7,7 @@ const chat_mod = @import("chat.zig");
 /// survive: streaming delivers the same `text[0..index]` non-streaming keeps.
 const StopCut = struct { index: usize, token_keep: usize, matched: []const u8 };
 
-fn stopSequenceCut(text: []const u8, token_len: usize, stops: []const []const u8) ?StopCut {
+pub fn stopSequenceCut(text: []const u8, token_len: usize, stops: []const []const u8) ?StopCut {
     const emitted = text.len - @min(token_len, text.len);
     var best: ?StopCut = null;
     for (stops) |stop_seq| {

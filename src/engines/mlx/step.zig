@@ -622,6 +622,12 @@ fn slotHoldingKvBytes(bytes: usize) !Slot {
     return s;
 }
 
+// A slot may be only partially initialized. Compare its address without formatting its contents.
+fn expectSlots(expected: []const *Slot, actual: []const *Slot) !void {
+    try testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |want, got| try testing.expectEqual(want, got);
+}
+
 test "live residency bills the slots held off the decode list" {
     // The under-read: a shed or queued slot keeps its KV while invisible to
     // the decode walk. Listed once is billed once; a finished, committed
@@ -763,8 +769,8 @@ test "a slot held for memory does not hold back the rest of its batch" {
     Stub.n = 0;
 
     try testing.expect(prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, HELD_DRAIN_AFTER_NS, 0));
-    try testing.expectEqualSlices(*Slot, &.{small}, Stub.prefilled[0..Stub.n]);
-    try testing.expectEqualSlices(*Slot, &.{ warm_a, warm_c, queued }, sch.pending.items);
+    try expectSlots(&.{small}, Stub.prefilled[0..Stub.n]);
+    try expectSlots(&.{ warm_a, warm_c, queued }, sch.pending.items);
     for (batch) |s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
     try testing.expectEqual(@as(usize, 0), sch.n_prefilling);
 }
@@ -799,8 +805,8 @@ test "a batched prefill's members all reach the joint forward before any finishe
     sch.n_prefilling = batch.len;
 
     try testing.expect(prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, HELD_DRAIN_AFTER_NS, 3));
-    try testing.expectEqualSlices(*Slot, &batch, Stub.started[0..Stub.n_started]);
-    try testing.expectEqualSlices(*Slot, &.{ &slots[2], &slots[1], &slots[0], &slots[3] }, Stub.finished[0..Stub.n_finished]);
+    try expectSlots(&batch, Stub.started[0..Stub.n_started]);
+    try expectSlots(&.{ &slots[2], &slots[1], &slots[0], &slots[3] }, Stub.finished[0..Stub.n_finished]);
     for (batch) |s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
     try testing.expect(prefill_rows.active == null);
 }
@@ -872,8 +878,8 @@ test "a lone request takes the requests queued behind it into its batched prefil
     try sch.pending.appendSlice(testing.allocator, &.{ &slots[1], &slots[2], &slots[3] });
 
     try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1));
-    try testing.expectEqualSlices(*Slot, &.{ &slots[0], &slots[1], &slots[2], &slots[3] }, RecruitStub.started[0..RecruitStub.n_started]);
-    try testing.expectEqualSlices(*Slot, &.{ &slots[3], &slots[2], &slots[1], &slots[0] }, RecruitStub.finished[0..RecruitStub.n_finished]);
+    try expectSlots(&.{ &slots[0], &slots[1], &slots[2], &slots[3] }, RecruitStub.started[0..RecruitStub.n_started]);
+    try expectSlots(&.{ &slots[3], &slots[2], &slots[1], &slots[0] }, RecruitStub.finished[0..RecruitStub.n_finished]);
     try testing.expectEqual(@as(usize, 4), RecruitStub.widest);
     try testing.expectEqual(@as(usize, 0), sch.pending.items.len);
     for (&slots) |*s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
@@ -897,7 +903,7 @@ test "a lone request with nothing to take prefills alone; one it took and was he
     defer sch.pending.deinit(testing.allocator);
 
     try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1));
-    try testing.expectEqualSlices(*Slot, &.{&slots[0]}, RecruitStub.started[0..RecruitStub.n_started]);
+    try expectSlots(&.{&slots[0]}, RecruitStub.started[0..RecruitStub.n_started]);
     try testing.expectEqual(@as(usize, 0), RecruitStub.joins_asked);
 
     RecruitStub.reset();
@@ -908,8 +914,8 @@ test "a lone request with nothing to take prefills alone; one it took and was he
     recruitTestScheduler(&sch, buf[0..1]);
     try sch.pending.appendSlice(testing.allocator, &.{ &slots[2], &slots[1] });
     _ = prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1);
-    try testing.expectEqualSlices(*Slot, &.{ &slots[0], &slots[1] }, RecruitStub.started[0..RecruitStub.n_started]);
-    try testing.expectEqualSlices(*Slot, &.{ &slots[1], &slots[2] }, sch.pending.items);
+    try expectSlots(&.{ &slots[0], &slots[1] }, RecruitStub.started[0..RecruitStub.n_started]);
+    try expectSlots(&.{ &slots[1], &slots[2] }, sch.pending.items);
     for (&slots) |*s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
 }
 
@@ -930,7 +936,7 @@ test "a lone request with one queued behind it prefills both one by one, as an u
     try sch.pending.append(testing.allocator, &slots[1]);
 
     try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1));
-    try testing.expectEqualSlices(*Slot, &.{ &slots[0], &slots[1] }, RecruitStub.finished[0..RecruitStub.n_finished]);
+    try expectSlots(&.{ &slots[0], &slots[1] }, RecruitStub.finished[0..RecruitStub.n_finished]);
     try testing.expectEqual(@as(usize, 0), RecruitStub.widest);
     try testing.expectEqual(@as(usize, 0), sch.pending.items.len);
     for (&slots) |*s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
@@ -970,7 +976,7 @@ test "a held slot that leaves `pending` mid-batch does not misplace the next one
     Stub.held = .{ &slots[0], &slots[2] };
 
     _ = prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, HELD_DRAIN_AFTER_NS, 0);
-    try testing.expectEqualSlices(*Slot, &.{&slots[2]}, sch.pending.items);
+    try expectSlots(&.{&slots[2]}, sch.pending.items);
 }
 
 test "a slot held past the bound runs although small requests keep arriving" {

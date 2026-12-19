@@ -1913,9 +1913,11 @@ pub fn main(init: std.process.Init) !void {
         allocator.destroy(chat_config);
     };
 
+    var keep_resident = false;
     {
         var settings = model_settings_mod.overrideFor(allocator, io, model_dir);
         defer settings.deinit(allocator);
+        keep_resident = settings.keep_resident orelse false;
         @import("host/registry/model_settings_apply.zig").applyModelSettings(config, chat_config, &settings, enable_mtp);
     }
     config.applyTokenizer(tok, chat_config.eos_token);
@@ -1974,6 +1976,7 @@ pub fn main(init: std.process.Init) !void {
         else
             try registry.registerStub(model_id, model_dir, null);
         try registry.setDefault(entry.id);
+        entry.keep_resident = keep_resident; // before serve: no other thread reads the entry yet
 
         // Ownership-transfer defer: registry takes ownership of
         // config/tok/chat_config IF the inference-thread load installed
@@ -2387,6 +2390,7 @@ fn runGgufServe(
     const gguf_bytes: ?u64 = if (std.Io.Dir.cwd().statFile(io, gguf_path, .{})) |st| st.size else |_| null;
     const entry = try registry.entryForFile(model_id, gguf_path, gguf_bytes);
     try registry.setDefault(entry.id);
+    entry.keep_resident = settings.keep_resident orelse false; // before serve: no other thread reads the entry yet
 
     // Once the inference thread hands the stub to the entry, the entry's deinit owns it.
     defer if (entry.config != null) {

@@ -1423,14 +1423,14 @@ test "deepseek_v41 served: a slot's greedy DSpark group rounds emit the same tok
 
 test "deepseek_v4 served: mlx-community's withdrawn preview pack is refused by the legacy parse and, at load, by name" {
     const preview = @embedFile("fixtures/real/mlx-community_DeepSeek-V4-Flash-4bit.json");
-    try testing.expectError(error.UnsupportedDsv4Config, model.parseConfigFromJson(testing.allocator, preview));
+    try @import("../../sdk/testing/expect.zig").expectError(error.UnsupportedDsv4Config, model.parseConfigFromJson(testing.allocator, preview));
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = preview });
     var buf: [512]u8 = undefined;
     const dir = buf[0..try tmp.dir.realPath(io, &buf)];
-    try testing.expectError(error.PluginDeclinedNoLegacy, model.parseConfig(io, testing.allocator, dir));
+    try @import("../../sdk/testing/expect.zig").expectError(error.PluginDeclinedNoLegacy, model.parseConfig(io, testing.allocator, dir));
 }
 
 

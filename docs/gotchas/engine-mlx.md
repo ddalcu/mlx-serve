@@ -1959,3 +1959,11 @@ context, which Sushi reserves up front: its expert cache fell from 384 to 288 sl
 SSD every forward. Our MLX engine allocates KV as it goes, so the same flag costs it nothing. Fix:
 `engine_load.openContext` hands Sushi only a per-model `ctx_size`; the launch flag stays the host's cap, clamped to
 what Sushi opens. Guard: `Sushi opens at its own window unless the model's ctx_size asks for one`.
+
+## Qwen4 loaded four shards but ran on rank 0 alone
+
+The leader planned four 128-column slices of a 512-column expert. After `applyShard`, `lockstepTensor` checked
+whether 128 columns could split four ways into whole groups of 64. That failed and the leader omitted the
+collectives. A pair hid the bug because its 256 columns still divide by twice the group width.
+Use the validated shard size when binding the leader. Guard: `dist N-rank: Qwen4 stays in lockstep after the host
+applies its expert shard` (groups of two, four and eight, before and after sharding).

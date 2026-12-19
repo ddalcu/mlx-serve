@@ -606,6 +606,14 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // Everything above can still refuse and `releaseCheckout` then hands the entry back whole;
     // nothing between here and `initWithOptions` may fail.
     if (slot.prefix_cache) |hc| hc.donateCheckout(@intFromPtr(slot));
+    // Seed the progress cell: time_ms starts HERE (queue wait and tokenization
+    // excluded, llama.cpp semantics); counts before start_ns, release-ordered.
+    if (slot.progress) |pc| {
+        pc.total.store(@intCast(hot_matched + prefill_tokens.len), .release);
+        pc.cached.store(@intCast(hot_matched), .release);
+        pc.processed.store(@intCast(hot_matched), .release);
+        pc.start_ns.store(@intCast(std.Io.Timestamp.now(slot.io, .boot).nanoseconds), .release);
+    }
     const graphs_were = mlx.setCudaGraphs(mlx.prefillKeepsCudaGraphs());
     defer _ = mlx.setCudaGraphs(graphs_were);
     var gen = Generator.initWithOptions(
@@ -676,6 +684,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             .cancelled_checkpoint_sink = &slot.cancelled_prefill,
             .prefill_progress = if (publish_progress) &sch.inflight_prefill_tokens else null,
             .prefill_expected = if (publish_progress) &sch.inflight_prefill_expected else null,
+            .progress_cell = slot.progress,
             .interleave_hook = .{ .ctx = &interleave_ctx, .call = interleaveDecodeTickCb },
             .prefill_rows = @import("batched/prefill_rows.zig").forSlot(slot),
             .write_through_hook = if (writeThroughArmed(slot, prefill_tokens.len))

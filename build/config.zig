@@ -408,3 +408,13 @@ test "build config: patch= covers each patch the list names, hashed as `cat <pat
         try std.testing.expectEqual(stale, staleStageInput(stamp, &.{in}) != null);
     }
 }
+
+pub fn testStrip(optimize: std.builtin.OptimizeMode, strip: ?bool) ?bool {
+    return strip orelse if (optimize == .fast) true else null;
+}
+
+test "ReleaseFast test binaries strip by default and respect explicit symbols" {
+    try std.testing.expectEqual(true, testStrip(.fast, null).?);
+    try std.testing.expectEqual(false, testStrip(.fast, false).?);
+    try std.testing.expectEqual(null, testStrip(.safe, null));
+}

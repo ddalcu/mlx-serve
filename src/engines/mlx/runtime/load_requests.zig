@@ -56,6 +56,7 @@ pub fn makeRoomInRam(sch: *Scheduler, keep_id: []const u8, weights: u64) void {
     const room = loadRamRoom() orelse return;
     const need = loadRequirementBytes(weights);
     var victims: [16]*LoadedModel = undefined;
+    sch.registry.refreshKeepResident();
     sch.registry.mutex.lockUncancelable(sch.io);
     const n = sch.registry.planRamEvictionsLocked(keep_id, &victims, room, need);
     sch.registry.mutex.unlock(sch.io);

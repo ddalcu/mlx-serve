@@ -115,6 +115,7 @@ MLX errors + threads:
 - **Threads**: detach every conn thread; drain (`active_conn_threads` + `cancelAllInFlight`) BEFORE `scheduler.deinit`; handler sampling state outlives every pass (`Slot.in_pass`); an adopted spec cache has ONE owner (#266); sleep inhibition follows the inference-thread wait (#251, `tests/test_sleep_inhibit.sh`).
 - **`complete` unlists the slot AGAIN after waiting out its pass** (`unlistLocked`): a held prefill goes back to `pending` before the pass lets go, and the slot was freed with `pending` still naming it; the next pass crashed in `finishSlot` (#1163).
 - **On Linux a thread's static TLS comes out of its stack**: std's 256 KiB thread-local signal stack made a 64 KiB `stack_size` an EINVAL that Zig treats as `unreachable`; explicit stacks are 1 MiB.
+- **Validate Qwen4 tensor splits on whole expert widths**. After `applyShard`, bind collectives using `dist_shard.size`. Splitting the local widths again can silently leave rank 0 running alone.
 - **A weight is LAZY until evaluated**: force-eval at init; `mlx_compile` re-runs a CAPTURED lazy load per call.
 - **Ownership by PROVENANCE, never content** (`{slice, owned}`).
 

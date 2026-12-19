@@ -21,6 +21,11 @@ Owns `muse_glimmer` / `muse_glimmer_text` TEXT trunks (Muse-Glimmer-30B: dense G
   DFlash run emits the legacy stream and acceptance. Mutations: RoPE on NoPE layers, scale without
   the factor, post-norm eps = rms eps: each fails both.
 
+- 1.5 (`meta-models/Muse-Glimmer-1.5-30B`): the same text trunk and weight names. Its `vision_config` adds
+  `use_ij_pos_encoding` (the position table read "ij"; 1.0 reads it "xy", `vision.zig` `PosTaps`) and
+  `video_compression_ratio` (parsed; video is not wired). Its template renames `reasoning_strength` to
+  `reasoning_effort` (low|medium|high|xhigh): `host/chat/effort.zig` maps it, `isMuseTemplate` sniffs both.
+
 ## Served
 
 DFlash: `trunk_weight` hands the bare table and head (the drafter applies no norm, multiplier or softcap, as the

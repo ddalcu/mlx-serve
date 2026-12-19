@@ -2,6 +2,7 @@
 //! A planted control must fail its own gate; a control that passes fails the run.
 
 const std = @import("std");
+const cache = @import("reference_cache.zig");
 const c = @import("spec.zig");
 const metal = @import("metal.zig");
 const device = @import("../../../mlx/device.zig");
@@ -28,6 +29,7 @@ pub const Kernel = struct {
     ctx: *anyopaque,
     vt: *const VTable,
     control: ?Gate = null,
+    area: ?[]const u8 = null,
 };
 
 /// The hooks a kernel's test gives the harness; the harness owns no device memory.
@@ -35,7 +37,7 @@ pub const VTable = struct {
     /// Inputs for a shape filled as asked (seeded), outputs poisoned, inputs guarded; false when the kernel
     /// refuses the shape.
     prepare: *const fn (*anyopaque, c.Shape, Fill, u64) anyerror!bool,
-    /// One launch on the prepared inputs, waited for.
+    /// One launch on the prepared inputs.
     run: *const fn (*anyopaque) anyerror!void,
     /// The bytes the last run wrote (every output, in order), on the host.
     output: *const fn (*anyopaque) anyerror![]const u8,
@@ -145,6 +147,11 @@ pub fn nonfinite(a: std.mem.Allocator, k: Kernel, seed: u64) !Verdict {
     const name = k.spec.name;
     const at = small(k.spec, 5, 8);
     if (!try k.vt.prepare(k.ctx, at, .nonfinite, seed)) return say(.fail, .nonfinite, name, "refused a served shape", .{});
+    // Submit the first launch before computing the reference. MLX retains its pipeline for later gates.
+    const rig = k.vt.rig(k.ctx);
+    const overlap = k.vt.check == null and !k.spec.in_place and k.spec.replaces == null;
+    if (overlap) rig.mode = .overlap;
+    defer rig.mode = .sync;
     try k.vt.run(k.ctx);
     if (k.vt.check) |own| {
         if (try own(k.ctx, .nonfinite)) |why| return say(.fail, .nonfinite, name, "{s}", .{why});
@@ -158,6 +165,7 @@ pub fn nonfinite(a: std.mem.Allocator, k: Kernel, seed: u64) !Verdict {
     const want = try a.alloc(f64, 2 * n);
     defer a.free(want);
     try k.vt.reference(k.ctx, want[0..n], want[n..]);
+    if (overlap) try rig.finish();
     const out = try k.vt.output(k.ctx);
     var planted: usize = 0;
     var differ: usize = 0;
@@ -174,6 +182,43 @@ pub fn nonfinite(a: std.mem.Allocator, k: Kernel, seed: u64) !Verdict {
     return say(.pass, .nonfinite, name, "{d} non-finite and {d} finite outputs match the float64 classes", .{ planted, n - planted });
 }
 
+// Single-output launches can share a wait. Keep small comparisons on the CPU.
+fn repeatBatch(k: Kernel, rig: *metal.Rig, first: []const u8) !bool {
+    const gpu = first.len >= 64 * 1024;
+    var base = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(base);
+    try mlx.check(mlx.mlx_array_set(&base, rig.output(0)));
+    var results: [4]mlx.mlx_array = undefined;
+    var n: usize = 0;
+    defer for (results[0..n]) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    rig.mode = .batch;
+    defer rig.mode = .sync;
+    for (&results) |*x| {
+        try k.vt.run(k.ctx);
+        if (gpu) {
+            x.* = try metal.sameBits(base, rig.output(0), rig.stream());
+        } else {
+            x.* = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(x, rig.output(0)));
+        }
+        n += 1;
+    }
+    const all = mlx.mlx_vector_array_new_data(&results, results.len);
+    defer _ = mlx.mlx_vector_array_free(all);
+    try mlx.check(mlx.mlx_eval(all));
+    try metal.latched();
+    for (results) |x| {
+        if (gpu) {
+            var equal: bool = undefined;
+            try mlx.check(mlx.mlx_array_item_bool(&equal, x));
+            if (!equal) return false;
+        } else if (!std.mem.eql(u8, first, try metal.bytes(x))) return false;
+    }
+    return true;
+}
+
 /// Gate 2: five runs give the same bytes and leave the inputs and their guards as prepared.
 pub fn repeat(a: std.mem.Allocator, k: Kernel, seed: u64) !Verdict {
     const name = k.spec.name;
@@ -183,17 +228,24 @@ pub fn repeat(a: std.mem.Allocator, k: Kernel, seed: u64) !Verdict {
     try k.vt.run(k.ctx);
     const first = try a.dupe(u8, try k.vt.output(k.ctx));
     defer a.free(first);
-    var differ: usize = 0;
-    var at: usize = 0;
-    for (1..5) |_| {
-        try k.vt.run(k.ctx);
-        const got = try k.vt.output(k.ctx);
-        if (!std.mem.eql(u8, first, got)) {
-            if (differ == 0) at = std.mem.indexOfDiff(u8, first, got).?;
-            differ += 1;
+    const rig = k.vt.rig(k.ctx);
+    if (k.vt.check == null and !k.spec.in_place and rig.outs.items.len == 1 and
+        rig.unread == 0 and mlx.mlx_array_itemsize(rig.output(0)) <= 4)
+    {
+        if (!try repeatBatch(k, rig, first)) return say(.fail, .repeat, name, "a repeat differs from the first run's bytes", .{});
+    } else {
+        var differ: usize = 0;
+        var at: usize = 0;
+        for (1..5) |_| {
+            try k.vt.run(k.ctx);
+            const got = try k.vt.output(k.ctx);
+            if (!std.mem.eql(u8, first, got)) {
+                if (differ == 0) at = std.mem.indexOfDiff(u8, first, got).?;
+                differ += 1;
+            }
         }
+        if (differ > 0) return say(.fail, .repeat, name, "{d} of 4 repeats differ from the first run's bytes, first at byte {d}", .{ differ, at });
     }
-    if (differ > 0) return say(.fail, .repeat, name, "{d} of 4 repeats differ from the first run's bytes, first at byte {d}", .{ differ, at });
     // A bool output's poison reads as NaN: an element no run wrote, whatever its answer would be.
     var bools = k.spec.out == .bool;
     for (k.spec.outs) |p| bools = bools or p.elem == .bool;
@@ -210,6 +262,10 @@ pub fn repeat(a: std.mem.Allocator, k: Kernel, seed: u64) !Verdict {
 /// Gate 3: the served shapes and their edges against float64 within the declared bound, or a replaced kernel's bits.
 pub fn shapes(a: std.mem.Allocator, k: Kernel, seed: u64) !Verdict {
     const name = k.spec.name;
+    const rig = k.vt.rig(k.ctx);
+    const overlap = k.spec.replaces == null and k.vt.check == null and !k.spec.in_place;
+    var scratch: std.ArrayList(f64) = .empty;
+    defer scratch.deinit(a);
     const list = try c.shapes(a, k.spec);
     defer a.free(list);
     var worst: f64 = 0;
@@ -221,7 +277,14 @@ pub fn shapes(a: std.mem.Allocator, k: Kernel, seed: u64) !Verdict {
             refused += 1;
             continue;
         }
+        if (overlap) rig.mode = .overlap;
+        defer rig.mode = .sync;
         try k.vt.run(k.ctx);
+        if (overlap) {
+            try scratch.resize(a, 2 * k.vt.count(k.ctx));
+            try cache.reference(k, shape, seed + si, scratch.items);
+            try rig.finish();
+        }
         ran += 1;
         const out = try k.vt.output(k.ctx);
         if (k.spec.replaces) |what| {
@@ -235,11 +298,12 @@ pub fn shapes(a: std.mem.Allocator, k: Kernel, seed: u64) !Verdict {
             continue;
         }
         const n = k.vt.count(k.ctx);
-        const buf = try a.alloc(f64, 2 * n);
-        defer a.free(buf);
-        const want = buf[0..n];
-        const mag = buf[n..];
-        try k.vt.reference(k.ctx, want, mag);
+        if (!overlap) {
+            try scratch.resize(a, 2 * n);
+            try k.vt.reference(k.ctx, scratch.items[0..n], scratch.items[n..]);
+        }
+        const want = scratch.items[0..n];
+        const mag = scratch.items[n..];
         for (want, mag, 0..) |w, m, i| {
             const o = c.readOut(k.spec, shape, out, i);
             const got = o.v;
@@ -320,6 +384,7 @@ pub fn one(a: std.mem.Allocator, which: Gate, k: Kernel, seed: u64) !Verdict {
 pub const Tally = struct {
     kernels: usize = 0,
     passed: usize = 0,
+    cached: usize = 0,
     failed: usize = 0,
     controls: usize = 0,
     caught: usize = 0,
@@ -333,6 +398,24 @@ pub const Tally = struct {
     }
 };
 
+const root = @import("root");
+const memo = if (@hasDecl(root, "test_memo")) root.test_memo else void;
+
+fn resultKey(k: Kernel, seed: u64) if (memo == void) ?void else ?memo.Stamp {
+    if (comptime memo == void) return null;
+    const area = k.area orelse return null;
+    if (k.control != null or k.spec.known != null) return null;
+    const owner = if (std.mem.cutPrefix(u8, area, "plugins.")) |rest|
+        rest[0 .. std.mem.indexOfScalar(u8, rest, '.') orelse return null]
+    else
+        "";
+    const launch = k.vt.launch orelse return null;
+    const l = launch(k.ctx);
+    // A custom check or a replacement may dispatch additional shaders.
+    const key = memo.scope(owner, k.vt.check == null and k.spec.replaces == null) orelse return null;
+    return memo.stamp(key, &.{ "kernel", area, k.spec.name, l.name, l.header, l.source, std.mem.asBytes(&seed) });
+}
+
 /// Gates 1-4 on each kernel, and each control at its own gate (which must fail).
 pub fn runAll(a: std.mem.Allocator, kernels: []const Kernel, seed: u64, t: *Tally) !void {
     // NaN classes are pinned on the NAX GPUs the contract was calibrated on: an older GPU's math library drops a NaN
@@ -345,6 +428,8 @@ pub fn runAll(a: std.mem.Allocator, kernels: []const Kernel, seed: u64, t: *Tall
             if (!quiet) std.debug.print("SKIP {s}: calibrated on NAX GPUs\n", .{k.spec.name});
             continue;
         }
+        const rig = k.vt.rig(k.ctx);
+        defer rig.staging.clearAndFree(rig.a);
         // Seeded by name, so a registration added elsewhere never reshuffles another kernel's inputs.
         const s = seed +% std.hash.Wyhash.hash(0, k.spec.name);
         if (k.control) |g| {
@@ -367,6 +452,15 @@ pub fn runAll(a: std.mem.Allocator, kernels: []const Kernel, seed: u64, t: *Tall
                 if (!quiet) std.debug.print("CONTROL MISSED {s}: {t} did not go red\n", .{ k.spec.name, g });
             }
             continue;
+        }
+        const entry = resultKey(k, s);
+        if (comptime memo != void) {
+            if (entry) |e| if (e.cached()) {
+                t.cached += 1;
+                t.kernels += 1;
+                t.passed += 1;
+                continue;
+            };
         }
         var bad = false;
         const skip = for ([_]Gate{ .nonfinite, .repeat, .shapes, .sums }) |g| {
@@ -395,6 +489,13 @@ pub fn runAll(a: std.mem.Allocator, kernels: []const Kernel, seed: u64, t: *Tall
             continue;
         }
         t.kernels += 1;
-        if (bad) t.failed += 1 else t.passed += 1;
+        if (bad) {
+            t.failed += 1;
+        } else {
+            t.passed += 1;
+            if (comptime memo != void) {
+                if (entry) |e| try memo.deferPass(e);
+            }
+        }
     }
 }
