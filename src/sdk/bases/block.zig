@@ -24,6 +24,10 @@ pub const Shared = struct {
     /// The post-attention / post-MLP norms' epsilon where the model separates it; `eps` elsewhere.
     post_eps: f32,
     post_eps_arr: Array,
+    /// Loaded for the CUDA embedding path (a dense bf16 pack on the measured GPU, `plugins/qwen3/padded.zig`): its
+    /// encoder batches take the add + RMS norm kernel, activation rows padded by `row_pad` elements. Off = main's path.
+    embed_fused: bool = false,
+    row_pad: c_int = 0,
 
     pub fn init(eps: f32, post_eps: f32) Shared {
         const mlx = @import("../../mlx/ffi.zig");

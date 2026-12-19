@@ -171,7 +171,9 @@ pub const Caps = packed struct(u64) {
     /// steers only a forward that asks (`Forward.steered`). Without it the host refuses a model that has a vector
     /// armed, by name, before reading a weight.
     glp: bool = false,
-    _: u26 = 0,
+    /// Reserve row padding for a GB10 embedding load. Clearing this bit before load requires tight rows.
+    embed_pads: bool = false,
+    _: u25 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -1389,7 +1391,30 @@ pub const EmbedHooks = extern struct {
     size: u32 = @sizeOf(EmbedHooks),
     /// The projection head over pooled rows; pooling itself is `EmbedFacts.pooling`.
     project: ?*const fn (m: *anyopaque, pooled: Array, out: *Array) callconv(.c) Verdict = null,
+    /// The bytes the load added to the model's weights as row padding, which the host commits in place of what it
+    /// billed for it. Read it through `paddedBytesOf`; absent reads as none.
+    padded_bytes: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,
+
+    pub const min_size: u32 = @offsetOf(EmbedHooks, "padded_bytes");
+
+    /// `padded_bytes`, null on a table whose `size` ends before it.
+    pub fn paddedBytesOf(h: *const EmbedHooks) @FieldType(EmbedHooks, "padded_bytes") {
+        if (h.size < @offsetOf(EmbedHooks, "padded_bytes") + @sizeOf(@FieldType(EmbedHooks, "padded_bytes"))) return null;
+        return h.padded_bytes;
+    }
 };
+
+test "abi plugin: EmbedHooks.padded_bytes reads null past an older table" {
+    const P = struct {
+        fn bytes(_: *anyopaque) callconv(.c) u64 {
+            return 64;
+        }
+    };
+    var p: EmbedHooks = .{ .padded_bytes = &P.bytes };
+    try std.testing.expect(p.paddedBytesOf() != null);
+    p.size = @offsetOf(EmbedHooks, "padded_bytes");
+    try std.testing.expect(p.paddedBytesOf() == null);
+}
 
 /// Collective operations handed to a `ModelTable.dist` plugin loaded on a `--dist tensor` group (`LoadCtx.dist`).
 /// The pointers inside remain valid until `ModelTable.unload` returns; plugins may copy this struct by value.
@@ -1546,13 +1571,15 @@ test "abi plugin: caps fit one word with the generic defaults" {
     try testing.expect(c.prefix_cache and c.batch_per_slot_attn and c.batch_pads_kv and !c.batches_decode);
 }
 
-// Bar: `folds_prompt_tail` follows `lora`, `batches_prefill` follows it, and `glp` follows both, so a caps word from a
-// plugin built before them reads them unset, and no bit after them is a cap.
 test "abi plugin: an older plugin's caps word ends at lora, and reads folds_prompt_tail unset" {
     try testing.expectEqual(@bitOffsetOf(Caps, "lora") + 1, @bitOffsetOf(Caps, "folds_prompt_tail"));
     try testing.expectEqual(@bitOffsetOf(Caps, "folds_prompt_tail") + 1, @bitOffsetOf(Caps, "batches_prefill"));
     try testing.expectEqual(@bitOffsetOf(Caps, "batches_prefill") + 1, @bitOffsetOf(Caps, "glp"));
-    try testing.expectEqual(@bitOffsetOf(Caps, "glp") + 1, @bitOffsetOf(Caps, "_"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "glp") + 1, @bitOffsetOf(Caps, "embed_pads"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "embed_pads") + 1, @bitOffsetOf(Caps, "_"));
+    const pre_pad: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "embed_pads")) - 1);
+    try testing.expect(pre_pad.glp and !pre_pad.embed_pads);
+    try testing.expectEqual(@as(usize, 776), @sizeOf(Parsed));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "folds_prompt_tail")) - 1);
     try testing.expect(older.lora and !older.folds_prompt_tail and !older.batches_prefill and !older.glp);
 }
