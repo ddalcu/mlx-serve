@@ -124,6 +124,14 @@ enum ModelDisplayName {
     /// The model half of a repo id, or nil when there isn't one — a trailing
     /// slash has no name after it, and echoing the raw id beats title-casing
     /// the org into one.
+    /// The repo's author (`mlx-community` of `mlx-community/Qwen3-8B@studio`),
+    /// which `pretty` drops; "" for a bare name.
+    static func author(_ id: String) -> String {
+        let base = splitPeer(id).0
+        guard let slash = base.lastIndex(of: "/") else { return "" }
+        return String(base[..<slash])
+    }
+
     private static func modelComponent(_ id: String) -> String? {
         guard let slash = id.lastIndex(of: "/") else { return id }
         let tail = String(id[id.index(after: slash)...])

@@ -21,7 +21,6 @@ const testing = std.testing;
 const runBatchedDecodeTick = @import("../batching/tick.zig").runBatchedDecodeTick;
 const MAX_BATCH_GROUP = @import("../batching/verdict.zig").MAX_BATCH_GROUP;
 const noteSerial = @import("../batching/verdict.zig").noteSerial;
-const batchedKvKeepCount = @import("../batching/verdict.zig").batchedKvKeepCount;
 const groupKeepCount = @import("../batching/verdict.zig").groupKeepCount;
 const groupCtxMax = @import("../batching/verdict.zig").groupCtxMax;
 const groupAttendsPerSlot = @import("../batching/verdict.zig").groupAttendsPerSlot;
@@ -34,6 +33,22 @@ const Slot = @import("../slot.zig").Slot;
 const specTickMode = @import("wiring.zig").specTickMode;
 const publishSpeculativeBlock = @import("wiring.zig").publishSpeculativeBlock;
 const loopGuardTick = @import("../loop_stop.zig").loopGuardTick;
+const ssmGroupMaxRows = @import("../ssm/group.zig").ssmGroupMaxRows;
+const prefillHeadroomNow = @import("../admission/prefill_chunk.zig").prefillHeadroomNow;
+const ssmGroupDeferSsmRollback = @import("../ssm/group.zig").ssmGroupDeferSsmRollback;
+const ssmGroupFlushVerifyRollback = @import("../ssm/group.zig").ssmGroupFlushVerifyRollback;
+
+fn settleGroupVerifyRollback(slot: *Slot, defer_ssm: bool) !void {
+    const xfm = slot.model.transformer orelse return;
+    if (xfm.qwen4Trunk()) |qt| {
+        if (!qt.ssm_group.hasPendingVerify()) return;
+        if (defer_ssm) {
+            try ssmGroupDeferSsmRollback(xfm.s, &qt.ssm_group);
+        } else {
+            try ssmGroupFlushVerifyRollback(xfm.s, &qt.ssm_group);
+        }
+    }
+}
 
 /// Per-slot follow-up to a batched forward: `record` moves the id ledger, `publish` samples and streams.
 const BatchedTickAction = struct { record: bool, publish: bool };
@@ -54,6 +69,7 @@ pub fn batchedTickAction(cancelled: bool) BatchedTickAction {
 /// Per-request head (never qwen4's module-owned one), a GDN trunk with per-slot state
 /// the batched path merges, and a round that is actually speculating this tick.
 pub fn slotMtpGroupable(slot: *const Slot) bool {
+    if (!slot.allow_batch_mtp) return false;
     const gen = if (slot.legacy_gen) |*g| g else return false;
     if (!slot.enable_mtp or gen.mtp == null or gen.mtp_cache == null or !gen.has_last_hidden) return false;
     if (gen.mtp.?.moduleOwned()) return false;
@@ -86,16 +102,9 @@ pub fn plannerShape(slots: []const *Slot, widths: []const u8) group_cost_mod.Gro
     return shape;
 }
 
-fn plannerInputSame(a: group_cost_mod.GroupShape, b: group_cost_mod.GroupShape) bool {
-    var aa = a;
-    var bb = b;
-    aa.attention = 0;
-    aa.moe = 0;
-    aa.head_calls = 0;
-    bb.attention = 0;
-    bb.moe = 0;
-    bb.head_calls = 0;
-    return std.meta.eql(aa, bb);
+fn plannerInputSame(a: *const group_cost_mod.GroupShape, b: *const group_cost_mod.GroupShape) bool {
+    if (a.n != b.n or a.kv_format != b.kv_format or a.head_format != b.head_format or a.padding != b.padding) return false;
+    return std.mem.eql(u64, a.rows[0..a.n], b.rows[0..b.n]);
 }
 
 /// Whether a tick's wall may price its shape: a row's first decode step also evaluates its prefill's lazy tail (the
@@ -109,8 +118,9 @@ fn plannerPriceTransition(previous: u8, width: u8, pending: bool) bool {
     return width > 0 and (pending or previous != width);
 }
 
-fn plannerRecurringInputSame(a: group_cost_mod.GroupShape, b: group_cost_mod.GroupShape, allow_cold_key: bool) bool {
-    if (a.n != b.n or a.width() == 0 or b.width() == 0) return false;
+fn plannerRecurringInputSame(a: *const group_cost_mod.GroupShape, b: *const group_cost_mod.GroupShape, allow_cold_key: bool) bool {
+    if (a.n != b.n or a.kv_format != b.kv_format or a.head_format != b.head_format or a.padding != b.padding) return false;
+    if (a.n == 0 or a.width() == 0 or b.width() == 0) return false;
     inline for (.{ @as(u6, 24), @as(u6, 32) }) |shift| {
         var a_max: u8 = 0;
         var b_max: u8 = 0;
@@ -120,15 +130,17 @@ fn plannerRecurringInputSame(a: group_cost_mod.GroupShape, b: group_cost_mod.Gro
         }
         if (a_max != b_max) return false;
     }
-    var aa = a;
-    var bb = b;
     const recurring_mask = ~((@as(u64, 0xff) << 24) | (@as(u64, 0xff) << 32) | (@as(u64, 0xff) << 40));
-    for (aa.rows[0..aa.n], bb.rows[0..bb.n]) |*arow, *brow| {
-        if ((!allow_cold_key and group_cost_mod.GroupShape.part(arow.*, 40) < 2) or group_cost_mod.GroupShape.part(brow.*, 40) < 2) return false;
-        arow.* &= recurring_mask;
-        brow.* &= recurring_mask;
+    var a_rows: [group_cost_mod.MAX_GROUP_ROWS]u64 = undefined;
+    var b_rows: [group_cost_mod.MAX_GROUP_ROWS]u64 = undefined;
+    for (a.rows[0..a.n], b.rows[0..b.n], 0..) |arow, brow, i| {
+        if ((!allow_cold_key and group_cost_mod.GroupShape.part(arow, 40) < 2) or group_cost_mod.GroupShape.part(brow, 40) < 2) return false;
+        a_rows[i] = arow & recurring_mask;
+        b_rows[i] = brow & recurring_mask;
     }
-    return plannerInputSame(aa.canonical(), bb.canonical());
+    std.sort.pdq(u64, a_rows[0..a.n], {}, std.sort.asc(u64));
+    std.sort.pdq(u64, b_rows[0..b.n], {}, std.sort.asc(u64));
+    return std.mem.eql(u64, a_rows[0..a.n], b_rows[0..b.n]);
 }
 
 const PlannerPrices = struct {
@@ -168,8 +180,8 @@ const PlannerPrices = struct {
         var mean_upper: f32 = 0;
         var mean_lower: f32 = std.math.inf(f32);
         const plain = key.width() == 0;
-        for (table.shapes) |entry| {
-            if (entry.cell.n == 0 or !plannerInputSame(key, entry.shape)) continue;
+        for (&table.shapes) |*entry| {
+            if (entry.cell.n == 0 or !plannerInputSame(&key, &entry.shape)) continue;
             if (trusted and entry.cell.n < Planner.MIN_SAMPLES) continue;
             const deviation = 2 * @sqrt(entry.variance);
             const mean_deviation = 2 * @sqrt(entry.variance * entry.mean_weight_sq);
@@ -190,35 +202,46 @@ const PlannerPrices = struct {
         }
         if (plain) return null;
 
-        return self.samplePool(slots, widths, trusted, false);
+        // Allow cold-head (`history == 1`) requests on a calibrated wave to price against trusted
+        // recurring (`history >= 2`) cells; cold stored cells (`brow`) stay excluded inside `samplePool`.
+        return self.samplePool(slots, widths, trusted, true);
     }
 
     fn samplePool(self: *const PlannerPrices, slots: []const *Slot, widths: []const u8, trusted: bool, allow_cold_key: bool) ?Planner.Price {
         const key = self.keyFor(slots, widths);
         const table = &slots[0].model.transformer.?.mtp_group_cost;
-        var pooled_n: u32 = 0;
-        var sum: f64 = 0;
-        var sum_sq: f64 = 0;
-        var mean_sum_sq: f64 = 0;
-        var max_gap: f32 = 0;
-        for (table.shapes) |entry| {
-            if (entry.cell.n == 0 or !plannerRecurringInputSame(key, entry.shape, allow_cold_key)) continue;
-            const n: f64 = @floatFromInt(entry.cell.n);
-            const mean: f64 = entry.cell.ms;
-            pooled_n +|= entry.cell.n;
-            sum += n * mean;
-            sum_sq += n * (@as(f64, entry.variance) + mean * mean);
-            // History-to-history differences remain uncertainty in a pooled prediction.
-            mean_sum_sq += n * (@as(f64, entry.variance) * entry.mean_weight_sq + mean * mean);
-            for (entry.gap_ms[0..key.n]) |gap| max_gap = @max(max_gap, gap);
+        const Acc = struct {
+            n: u32 = 0,
+            sum: f64 = 0,
+            sum_sq: f64 = 0,
+            mean_sum_sq: f64 = 0,
+            max_gap: f32 = 0,
+            fn add(acc: *@This(), entry: *const group_cost_mod.ShapeCell, row_n: usize) void {
+                const n: f64 = @floatFromInt(entry.cell.n);
+                const mean: f64 = entry.cell.ms;
+                acc.n +|= entry.cell.n;
+                acc.sum += n * mean;
+                acc.sum_sq += n * (@as(f64, entry.variance) + mean * mean);
+                // History-to-history differences remain uncertainty in a pooled prediction.
+                acc.mean_sum_sq += n * (@as(f64, entry.variance) * entry.mean_weight_sq + mean * mean);
+                for (entry.gap_ms[0..row_n]) |gap| acc.max_gap = @max(acc.max_gap, gap);
+            }
+        };
+        var trusted_acc: Acc = .{};
+        var all_acc: Acc = .{};
+        for (&table.shapes) |*entry| {
+            if (entry.cell.n == 0 or !plannerRecurringInputSame(&key, &entry.shape, allow_cold_key)) continue;
+            if (trusted and entry.cell.n >= Planner.MIN_SAMPLES) trusted_acc.add(entry, key.n);
+            all_acc.add(entry, key.n);
         }
+        const picked = if (trusted and trusted_acc.n >= Planner.MIN_SAMPLES) trusted_acc else all_acc;
         const required: u32 = if (trusted) Planner.MIN_SAMPLES else 1;
-        if (pooled_n < required) return null;
-        const n: f64 = @floatFromInt(pooled_n);
-        const mean = sum / n;
-        const variance = @max(0, sum_sq / n - mean * mean);
-        const mean_variance = @max(0, mean_sum_sq / n - mean * mean);
-        return .{ .ms = @floatCast(mean), .variance = @floatCast(variance), .samples = pooled_n, .max_gap_ms = max_gap, .mean_upper_ms = @floatCast(mean + 2 * @sqrt(mean_variance)) };
+        if (picked.n < required) return null;
+        const n: f64 = @floatFromInt(picked.n);
+        const mean = picked.sum / n;
+        const variance = @max(0, picked.sum_sq / n - mean * mean);
+        const mean_variance = @max(0, picked.mean_sum_sq / n - mean * mean);
+        return .{ .ms = @floatCast(mean), .variance = @floatCast(variance), .samples = picked.n, .max_gap_ms = picked.max_gap, .mean_upper_ms = @floatCast(mean + 2 * @sqrt(mean_variance)) };
     }
 
     pub fn price(self: *PlannerPrices, widths: []const u8) ?Planner.Price {
@@ -335,6 +358,20 @@ fn plannerOwn(xfm: *Transformer, gen: *Generator) void {
     gen.mtp_planner_owned = true;
 }
 
+/// Pure row bound for a speculative group: `headroom_now` (`ceiling - active`) already includes
+/// MLX's reclaimable pool, so we only add back the live group's own transient verify captures
+/// (`spec_state_seq` etc.) sitting in `active` between rounds to prevent per-tick flapping.
+pub fn specGroupMaxRows(row_ssm_bytes: u64, headroom_now: u64, spec_live_bytes: u64) usize {
+    return ssmGroupMaxRows(row_ssm_bytes, headroom_now +| spec_live_bytes);
+}
+
+/// Rows a speculative group may hold: its rotating recurrent state must fit beside the batch's KV, and
+/// rows past that decode as a plain batch.
+fn groupMaxRows(xfm: *const Transformer) usize {
+    const spec_live: u64 = if (xfm.qwen4Trunk()) |qt| qt.ssm_group.liveSpecCaptureBytes() else xfm.ssm_group.liveSpecCaptureBytes();
+    return specGroupMaxRows(xfm.config.ssmCheckpointBytes(), prefillHeadroomNow(&xfm.config, 0), spec_live);
+}
+
 pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
     if (!Planner.enabled() or active.len == 0 or active.len > Planner.MAX_ROWS) return false;
     const xfm = active[0].model.transformer orelse return false;
@@ -344,7 +381,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         if (!gen.mtp_planner_owned) return false;
     }
     var rows: [Planner.MAX_ROWS]Planner.Row = undefined;
-    var lenses: [Planner.MAX_ROWS]u32 = undefined;
+    const latency_ms: f32 = if (active.len > 8) std.math.floatMax(f32) else Planner.LATENCY_MS;
     var has_mtp = false;
     var pending_pipeline = false;
     var pending_draft = false;
@@ -359,12 +396,24 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         if (why != .ok and !mtp_row) return false;
         has_mtp = has_mtp or mtp_row;
         const cap = if (mtp_row) @min(@min(if (gen.mtp_depth > 0) gen.mtp_depth else @max(1, gen.mtp_depth_current), Planner.MAX_DEPTH), gen.max_tokens -| gen.completion_tokens -| 1) else 0;
-        rows[i] = .{ .history = &gen.mtp_planner_history, .cap = @intCast(cap), .latency_ms = Planner.LATENCY_MS };
-        lenses[i] = @intCast(slot.moe_seq_offset);
+        rows[i] = .{ .history = &gen.mtp_planner_history, .cap = @intCast(cap), .latency_ms = latency_ms };
     }
     if (!has_mtp) return false;
-    std.sort.insertion(u32, lenses[0..active.len], {}, std.sort.asc(u32));
-    if (active.len > 1 and batchedKvKeepCount(lenses[0..active.len]) != active.len) return false;
+    if (active.len > 1 and active.len > groupMaxRows(xfm)) return false;
+    if (active.len > 1) {
+        var lenses: [Planner.MAX_ROWS]u32 = undefined;
+        var caches_buf: [Planner.MAX_ROWS]*const KVCache = undefined;
+        for (active, 0..) |slot, i| caches_buf[i] = &slot.cache;
+        fillGroupPadWasteKvLens(caches_buf[0..active.len], active[0].model.config, 2, lenses[0..active.len]);
+        const ctx_max = groupCtxMax(caches_buf[0..active.len]);
+        std.sort.insertion(u32, lenses[0..active.len], {}, std.sort.asc(u32));
+        var per_slot_capable = groupAttendsPerSlot(active[0]);
+        if (per_slot_capable) for (active[1..]) |slot| if (!groupAttendsPerSlot(slot)) {
+            per_slot_capable = false;
+            break;
+        };
+        if (groupKeepCount(lenses[0..active.len], per_slot_capable, ctx_max) != active.len) return false;
+    }
     const entry = Planner.entry(pending_pipeline, pending_draft);
     if (entry == .wait_predraft) {
         // Consume the pending rounds without perpetually replacing their successors.
@@ -393,6 +442,25 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
             finishSlot(sch, slot, gen.finish_reason);
             continue;
         }
+        // Final-token fast exit: `gen.next_token_id` was already sampled on the prior step and
+        // passed `checkStop()`. Emitting it directly avoids splitting a 1-token finisher into a
+        // separate plain batched forward and evicting the active speculative `ssm_group`.
+        if (gen.completion_tokens + 1 >= gen.max_tokens and gen.step + 1 >= gen.max_tokens and
+            !gen.has_pending_logits and !gen.has_pending_token and gen.logprobs_n == 0 and
+            gen.sampling.think_bound == null and !slot.cancelled.load(.acquire))
+        {
+            const emit = gen.next_token_id;
+            gen.generated_ids.append(slot.allocator, emit) catch |err| {
+                slot.markError(@errorName(err));
+                continue;
+            };
+            gen.advanceStep(1);
+            gen.unforwarded_tail = 1;
+            gen.done = true;
+            gen.finish_reason = "length";
+            publishSpeculativeBlock(sch, slot, gen, &.{emit});
+            continue;
+        }
         live[count] = slot;
         count += 1;
     }
@@ -403,38 +471,46 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
     for (active, rows[0..active.len]) |slot, row| if (row.cap > 0) {
         plannerOwn(xfm, &slot.legacy_gen.?);
     };
-    var prices = PlannerPrices.init(active);
-    var decision = Planner.choose(rows[0..active.len], &prices);
+    var decision: Planner.Decision = .{ .n = active.len };
     var probe = false;
     var recovering = false;
-    var probe_rounds: u8 = std.math.maxInt(u8);
-    for (active, rows[0..active.len]) |slot, row| if (row.cap > 0) {
-        probe_rounds = @min(probe_rounds, slot.legacy_gen.?.mtp_planner_probes);
-    };
-    if (!planner_depth_two_reject_logged and probe_rounds >= 12 and Planner.shouldProbe(decision, probe_rounds)) {
-        var depth_two: [Planner.MAX_ROWS]u8 = @splat(0);
-        var expected: f32 = 0;
+    if (depth_bounds.active.pinned()) |pinned| {
+        // Pinned depth skips cost-table pricing and cold-start plain probes.
         for (rows[0..active.len], 0..) |row, i| {
-            depth_two[i] = @min(2, row.cap);
-            expected += row.history.expected(depth_two[i]);
+            decision.widths[i] = @intCast(@min(pinned, row.cap));
         }
-        planner_depth_two_reject_logged = true;
-        log.info("[mtp-planner] depth-two rejected price={any} expected_tokens={d:.2} plain_rate={d:.1}\n", .{ prices.price(depth_two[0..active.len]), expected, decision.plain_rate });
-    }
-    if (Planner.shouldProbe(decision, probe_rounds)) {
-        probe = planProbe(&prices, active, rows[0..active.len], &decision, .calibrate);
-    }
-    if (!probe and Planner.shouldProbe(decision, probe_rounds) and planProbe(&prices, active, rows[0..active.len], &decision, .recovery)) {
-        probe = true;
-        recovering = true;
-    }
-    // A width the range moves no longer matches what a probe was meant to price.
-    for (rows[0..active.len], 0..) |row, i| {
-        const width: u8 = @intCast(depth_bounds.plannerWidth(decision.widths[i], row.cap, depth_bounds.active));
-        if (width != decision.widths[i] or depth_bounds.active.pinned() != null) {
-            decision.widths[i] = width;
-            probe = false;
-            recovering = false;
+    } else {
+        var prices = PlannerPrices.init(active);
+        decision = Planner.choose(rows[0..active.len], &prices);
+        var probe_rounds: u8 = std.math.maxInt(u8);
+        for (active, rows[0..active.len]) |slot, row| if (row.cap > 0) {
+            probe_rounds = @min(probe_rounds, slot.legacy_gen.?.mtp_planner_probes);
+        };
+        if (!planner_depth_two_reject_logged and probe_rounds >= 12 and Planner.shouldProbe(decision, probe_rounds)) {
+            var depth_two: [Planner.MAX_ROWS]u8 = @splat(0);
+            var expected: f32 = 0;
+            for (rows[0..active.len], 0..) |row, i| {
+                depth_two[i] = @min(2, row.cap);
+                expected += row.history.expected(depth_two[i]);
+            }
+            planner_depth_two_reject_logged = true;
+            log.info("[mtp-planner] depth-two rejected price={any} expected_tokens={d:.2} plain_rate={d:.1}\n", .{ prices.price(depth_two[0..active.len]), expected, decision.plain_rate });
+        }
+        if (Planner.shouldProbe(decision, probe_rounds)) {
+            probe = planProbe(&prices, active, rows[0..active.len], &decision, .calibrate);
+        }
+        if (!probe and Planner.shouldProbe(decision, probe_rounds) and planProbe(&prices, active, rows[0..active.len], &decision, .recovery)) {
+            probe = true;
+            recovering = true;
+        }
+        // A width the range moves no longer matches what a probe was meant to price.
+        for (rows[0..active.len], 0..) |row, i| {
+            const width: u8 = @intCast(depth_bounds.plannerWidth(decision.widths[i], row.cap, depth_bounds.active));
+            if (width != decision.widths[i]) {
+                decision.widths[i] = width;
+                probe = false;
+                recovering = false;
+            }
         }
     }
     var stale: [Planner.MAX_ROWS]bool = undefined;
@@ -471,7 +547,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
     }
     if (!planner_engaged_logged) {
         planner_engaged_logged = true;
-        log.info("[mtp-planner] engaged: margin=5% noise=2sigma latency_ms={d:.1} max_rows=8\n", .{Planner.LATENCY_MS});
+        log.info("[mtp-planner] engaged: margin=5% noise=2sigma latency_ms={d:.1} max_rows={d}\n", .{ Planner.LATENCY_MS, Planner.MAX_ROWS });
     }
     if (changed or prime or probe) log.info("[mtp-planner] rows={d} widths={any} action={s} predicted_ms={d:.2} rate={d:.1} plain={d:.1}\n", .{ active.len, decision.widths[0..active.len], if (prime) "prime" else if (recovering) "recover" else if (probe) "calibrate" else "choose", decision.upper_ms, decision.rate, decision.plain_rate });
     if (pn > 0) {
@@ -481,21 +557,6 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
     return true;
 }
 
-
-/// Why this group cannot take the merged `[N, S]` verify forward, or null for a shape that
-/// may: a qwen4 trunk's batched sub-paths are decode-shaped and uncertified past width 1.
-pub fn mergedVerifyDeclineReason(has_qwen4: bool, width: u32) ?[]const u8 {
-    if (has_qwen4 and width > 1) return "qwen4 trunk past verify width 1";
-    return null;
-}
-
-pub const VerifyShape = enum { solo, row_axis, merged };
-
-pub fn verifyShapeFor(rows: usize, has_qwen4: bool, width: u32) VerifyShape {
-    if (rows <= 1) return .solo;
-    if (mergedVerifyDeclineReason(has_qwen4, width) != null) return .row_axis;
-    return .merged;
-}
 
 fn mtpRoundsStaySolo(slot: *const Slot) bool {
     const t = slot.model.transformer orelse return true;
@@ -509,11 +570,28 @@ fn mtpRoundsStaySolo(slot: *const Slot) bool {
 pub fn mtpCrowdThresholdFor(slot: *const Slot) usize {
     // Solo MTP rounds interleave one slot at a time, so any company decodes
     // faster as plain batched ticks.
-    if (slot.model.transformer) |t| if (!t.hasRecurrentLayers()) return 2;
+    if (slot.model.transformer) |t| {
+        if (!t.hasRecurrentLayers()) return 2;
+        if (mtpRoundsStaySolo(slot)) return 3;
+        if (t.qwen4Trunk()) |qt| if (qt.qwen4_mtp != null) return @max(1, @min(MAX_BATCH_GROUP, groupMaxRows(t))) + 1;
+    }
     return if (mtpRoundsStaySolo(slot)) 3 else mtpCrowdThreshold();
 }
 
 fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
+    var inner_err: ?anyerror = null;
+    runBatchedMtpHeadTickInner(sch, group) catch |e| {
+        inner_err = e;
+    };
+    mlx.checkErrorDecode() catch |mlx_err| {
+        log.err("[scheduler] batched MTP head tick aborted: MLX failure mid-generation ({s}) — failing these requests, the server keeps serving\n", .{@errorName(mlx_err)});
+        for (group) |slot| slot.markError(@errorName(mlx_err));
+        return;
+    };
+    if (inner_err) |e| return e;
+}
+
+fn runBatchedMtpHeadTickInner(sch: *Scheduler, group: []*Slot) !void {
     const cost_xfm = group[0].model.transformer.?;
     // The forward records its attention and MoE arms on qwen4_exp's trunk.
     const cost_trunk = cost_xfm.qwen4Trunk();
@@ -521,6 +599,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
         t.cost_trace_active = true;
         t.cost_attention = 0;
         t.cost_moe = 0;
+        t.cost_kernel_compiled = false;
     }
     const head_calls_before = qmv_rows.mtp_head_row_dispatches;
     defer if (cost_trunk) |t| {
@@ -547,6 +626,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
         gen.mtp_batch_head = true;
         const begun = gen.mtpRoundBegin(slot.allocator) catch |e| {
             gen.mtp_batch_head = false;
+            if (mlx.errorPending()) return e;
             slot.markError(@errorName(e));
             continue;
         };
@@ -556,6 +636,7 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
                 var state = st_in;
                 defer state.deinit(slot.allocator);
                 gen.mtpRoundVerify(&state) catch |e| {
+                    if (mlx.errorPending()) return e;
                     slot.markError(@errorName(e));
                     continue;
                 };
@@ -595,11 +676,13 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
 
     const chain_lap = generate_mod.Generator.SubLap.start(generate_mod.Generator.mtpTraceOn(), gens[0].timer.io);
     generate_mod.Generator.mtpChainBuildBatched(gens[0..n], chains[0..n], 0, depth) catch |e| {
+        if (mlx.errorPending()) return e;
         for (live[0..n]) |slot| slot.markError(@errorName(e));
         return;
     };
     // Dispatched before the verify build so the chain's GPU time covers the build.
     generate_mod.Generator.mtpChainDispatchBatched(chains[0..n]) catch |e| {
+        if (mlx.errorPending()) return e;
         for (live[0..n]) |slot| slot.markError(@errorName(e));
         return;
     };
@@ -610,6 +693,10 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
     const taken = n;
     n = 0;
     n_chain = 0;
+    var next_chain: usize = 0;
+    defer for (chains[next_chain..taken], live[next_chain..taken]) |*c, slot| {
+        c.deinit(slot.allocator);
+    };
     var states: [MAX_BATCH_GROUP]generate_mod.Generator.MtpRoundState = undefined;
     var vgens: [MAX_BATCH_GROUP]*generate_mod.Generator = undefined;
     var vlive: [MAX_BATCH_GROUP]*Slot = undefined;
@@ -619,7 +706,9 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
     };
     for (0..taken) |i| {
         opens[i].chain = chains[i];
+        next_chain = i + 1;
         states[vn] = gens[i].mtpRoundContinue(live[i].allocator, opens[i]) catch |e| {
+            if (mlx.errorPending()) return e;
             live[i].markError(@errorName(e));
             continue;
         };
@@ -633,16 +722,38 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
     for (states[0..vn], 0..) |*st, i| sts[i] = st;
     if (generate_mod.Generator.mtpGroupVerify(vgens[0..vn], sts[0..vn])) |_| {
         generate_mod.Generator.mtpGroupAccept(vgens[0..vn], sts[0..vn]) catch |e| {
+            settleGroupVerifyRollback(vlive[0], false) catch {};
+            if (mlx.errorPending()) return e;
             for (vlive[0..vn]) |slot| slot.markError(@errorName(e));
             return;
         };
     } else |e| {
+        if (mlx.errorPending()) return e;
         for (vlive[0..vn]) |slot| slot.markError(@errorName(e));
         return;
     }
-    for (states[0..vn], vgens[0..vn], vlive[0..vn]) |*st, gen, slot| {
+    var results: [MAX_BATCH_GROUP]?generate_mod.Generator.DrafterStepResult = @splat(null);
+    errdefer for (vlive[0..vn], results[0..vn]) |slot, r| {
+        if (r) |res| slot.allocator.free(res.tokens);
+    };
+    for (states[0..vn], vgens[0..vn], vlive[0..vn], 0..) |*st, gen, slot, i| {
         if (slot.state == .errored) continue;
-        mtpFinishPublish(sch, slot, gen, st);
+        results[i] = gen.mtpRoundFinish(slot.allocator, st) catch |e| {
+            if (mlx.errorPending()) return e;
+            slot.markError(@errorName(e));
+            continue;
+        };
+    }
+    settleGroupVerifyRollback(vlive[0], true) catch |e| {
+        if (mlx.errorPending()) return e;
+        for (vlive[0..vn]) |slot| slot.markError(@errorName(e));
+    };
+    for (vlive[0..vn], vgens[0..vn], results[0..vn]) |slot, gen, r| {
+        if (slot.state == .errored) {
+            if (r) |res| slot.allocator.free(res.tokens);
+            continue;
+        }
+        publishMtpResult(sch, slot, gen, r);
     }
     observeGroupRound(vlive[0..vn], states[0..vn], group.len, &tick_sw, head_calls_before);
 }
@@ -692,6 +803,16 @@ pub fn runMtpGroups(sch: *Scheduler, slots: []*Slot) !void {
                 try runSingleDecodeTick(sch, s);
             }
             group = group[0..keep];
+        }
+        // Qwen4 runs one batched head + verify pass for the full group without Qwen3.5's tile sub-grouping.
+        if (group.len >= 2 and group[0].model.transformer != null and group[0].model.transformer.?.qwen4Trunk() != null) {
+            for (group) |slot| {
+                slot.legacy_gen.?.mtp_group_cap = 0;
+                slot.legacy_gen.?.mtp_group_fill = false;
+            }
+            try runBatchedMtpHeadTick(sch, group);
+            start = end;
+            continue;
         }
         // Sub-groups sized to the verify lane's row budget; the leftover slot rounds solo.
         var g0: usize = 0;
@@ -871,6 +992,9 @@ fn runBatchedMtpTickInner(sch: *Scheduler, group: []*Slot) !void {
             running += 1;
         }
     }
+    settleGroupVerifyRollback(live[0], true) catch |e| {
+        for (live[0..n]) |slot| slot.markError(@errorName(e));
+    };
     if (running > 0) Generator.mtpGroupPreDraft(gens[0..running], allocator) catch |e| {
         for (live[0..n]) |slot| slot.markError(@errorName(e));
     };
@@ -985,8 +1109,23 @@ fn observeGroupRound(live: []*Slot, states: []const Generator.MtpRoundState, exp
         published[i] = slot.state == .decoding and !slot.cancelled.load(.acquire);
         gaps[i] = slot.mtp_publish_gap_ms;
     }
+    var pool_warming = false;
+    if (xfm.qwen4Trunk()) |t| {
+        if (t.ssm_group.pool_cap_held and states.len > 0) {
+            const vlen: c_int = @intCast(states[0].verify_len);
+            if (vlen >= 3 and vlen > t.ssm_group.pool_warmed_verify_len) {
+                t.ssm_group.pool_warmed_verify_len = vlen;
+                t.ssm_group.pool_warmup_rounds = 2;
+            }
+        }
+        if (t.ssm_group.pool_warmup_rounds > 0) {
+            t.ssm_group.pool_warmup_rounds -= 1;
+            pool_warming = true;
+        }
+    }
     if (!groupCostSampleComplete(expected, emitted[0..live.len], published[0..live.len])) return;
-    if (price_transition) return;
+    if (price_transition or pool_warming) return;
+    if (xfm.qwen4Trunk()) |t| if (t.cost_kernel_compiled) return;
     var key = group_cost_mod.GroupShape{
         .n = @intCast(live.len),
         .kv_format = cacheCostFormat(live[0].cache.config),
@@ -1088,24 +1227,91 @@ test "retained position: a padded row can never take the full-accept arm" {
     try testing.expectEqual(@as(u32, 1), generate_mod.Generator.mtpRetained(0));
 }
 
-test "merged verify: an uncertified [N,S] shape is declined by name, never dispatched" {
-    try testing.expect(mergedVerifyDeclineReason(true, 5) != null);
-    try testing.expect(mergedVerifyDeclineReason(true, 2) != null);
-    // Width 1 is a plain batched decode row, not a verify.
-    try testing.expect(mergedVerifyDeclineReason(true, 1) == null);
-    // Other GDN trunks keep the padded merged forward they had.
-    try testing.expect(mergedVerifyDeclineReason(false, 5) == null);
+test "mtpCrowdThresholdFor: Qwen4 with MTP head lifts the crowd cap while preserving non-recurrent, solo, and Qwen3.5 policies" {
+    const abi = @import("../../../abi/plugin.zig");
+    const plugin_driver = @import("../plugin/driver.zig");
+    const qwen4_plugin = @import("../../../plugins/qwen4_exp/plugin.zig");
+    const Qwen4Mtp = @import("../../../plugins/qwen4_exp/mtp.zig").Qwen4Mtp;
+
+    var xfm: Transformer = undefined;
+    xfm.plugin = null;
+    xfm.moe_layers = null;
+    xfm.config = .{};
+    var model: LoadedModel = undefined;
+    model.transformer = &xfm;
+    var slot: Slot = undefined;
+    slot.model = &model;
+
+    // Non-recurrent trunk -> 2.
+    try testing.expectEqual(@as(usize, 2), mtpCrowdThresholdFor(&slot));
+
+    // Recurrent trunk without plugin (`xfm.plugin == null` test shape) -> tile crowd threshold.
+    var layers: [1]@import("../layer_weights.zig").MoeLayerWeights = undefined;
+    layers[0].is_linear = true;
+    layers[0].ple = null;
+    xfm.moe_layers = &layers;
+    try testing.expectEqual(mtpCrowdThreshold(), mtpCrowdThresholdFor(&slot));
+
+    // Recurrent trunk with `mtp_group_solo = true` -> 3.
+    var solo_table: abi.ModelTable = undefined;
+    var solo_binding: @import("../plugin/config.zig").Binding = .{
+        .table = &solo_table,
+        .parsed = .{ .spec = .{ .policy = .{ .mtp_group_solo = true } } },
+    };
+    xfm.config.plugin = &solo_binding;
+    try testing.expectEqual(@as(usize, 3), mtpCrowdThresholdFor(&slot));
+
+    // Qwen4 trunk with `qwen4_mtp != null` -> MAX_BATCH_GROUP + 1; without head -> tile crowd threshold.
+    var q4_binding: @import("../plugin/config.zig").Binding = .{
+        .table = &qwen4_plugin.table,
+        .parsed = .{ .spec = .{ .policy = .{ .mtp_group_solo = false } } },
+    };
+    var q4_model: qwen4_plugin.Model = undefined;
+    q4_model.trunk.qwen4_mtp = @as(Qwen4Mtp, undefined);
+    q4_model.trunk.ssm_group = .{};
+    var bound: plugin_driver.Bound = .{
+        .table = &qwen4_plugin.table,
+        .model = &q4_model,
+        .positions = .gdn,
+    };
+    xfm.plugin = &bound;
+    xfm.config.plugin = &q4_binding;
+    try testing.expectEqual(@as(usize, MAX_BATCH_GROUP + 1), mtpCrowdThresholdFor(&slot));
+
+    // Under tight memory (`groupMaxRows <= 1`), the crowd threshold drops to 2 so pairs stay plain.
+    const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
+    const saved_ovr = memory_ceiling.overrides().*;
+    defer memory_ceiling.overrides().* = saved_ovr;
+    const saved_cfg = xfm.config;
+    defer xfm.config = saved_cfg;
+    xfm.config.num_hidden_layers = 40;
+    xfm.config.full_attention_interval = 4;
+    xfm.config.linear_num_key_heads = 16;
+    xfm.config.linear_num_value_heads = 32;
+    xfm.config.linear_key_head_dim = 128;
+    xfm.config.linear_value_head_dim = 128;
+    xfm.config.linear_conv_kernel_dim = 4;
+    xfm.config.ssm_state_f32 = true;
+    memory_ceiling.overrides().* = .{
+        .device_working_set = 22 << 30,
+        .static_ceiling = 22 << 30,
+        .machine_free = .{ .request = 0, .idle = 0 },
+    };
+    try testing.expectEqual(@as(usize, 2), mtpCrowdThresholdFor(&slot));
+
+    q4_model.trunk.qwen4_mtp = null;
+    try testing.expectEqual(mtpCrowdThreshold(), mtpCrowdThresholdFor(&slot));
 }
 
-test "group verify: ragged widths keep ONE forward, never a solo cohort per width" {
-    // The row-axis form runs each row at its own width, so a mixed group is never split.
-    try testing.expectEqual(VerifyShape.row_axis, verifyShapeFor(4, true, 9));
-    try testing.expectEqual(VerifyShape.row_axis, verifyShapeFor(2, true, 2));
-    try testing.expectEqual(VerifyShape.merged, verifyShapeFor(4, false, 9));
-    try testing.expectEqual(VerifyShape.merged, verifyShapeFor(2, false, 3));
-    // One row is a solo round on every trunk.
-    try testing.expectEqual(VerifyShape.solo, verifyShapeFor(1, true, 5));
-    try testing.expectEqual(VerifyShape.solo, verifyShapeFor(1, false, 5));
+test "specGroupMaxRows stays invariant when live verify captures sit in active memory" {
+    const GB: u64 = 1 << 30;
+    const row: u64 = 63 << 20;
+    const base_headroom: u64 = 8 * GB;
+    const spec_capture: u64 = 2 * GB;
+    // Before verify: 8 GB headroom -> 8 rows. After verify allocates 2 GB of spec_state_seq,
+    // headroom_now drops to 6 GB, and adding back only `spec_capture` keeps the bound at 8.
+    try testing.expectEqual(@as(usize, 8), specGroupMaxRows(row, base_headroom, 0));
+    try testing.expectEqual(@as(usize, 8), specGroupMaxRows(row, base_headroom - spec_capture, spec_capture));
 }
 
 test "group cost geometry rejects partial rounds and keeps complete cache formats" {
@@ -1339,4 +1545,127 @@ test "probeEstimate reuses recurring width-1 price when plain ticks reset histor
     var prices = PlannerPrices{ .slots = &slots, .geometry = cold_geometry };
     const plain = Planner.Price{ .ms = 27, .variance = 1, .samples = 10 };
     try testing.expect(prices.probeEstimate(&.{ 2, 2, 2, 2 }, plain) > 100);
+}
+
+test "trusted samplePool ignores unconfirmed one-sample outlier cells when trusted cells exist" {
+    var xfm: Transformer = undefined;
+    xfm.rht = null;
+    xfm.round_cost = .{ .layout = .long };
+    xfm.mtp_group_cost = .{};
+    var model: LoadedModel = undefined;
+    model.transformer = &xfm;
+    var storage: [2]Slot = undefined;
+    var slots: [2]*Slot = undefined;
+    for (&storage, 0..) |*slot, i| {
+        slot.model = &model;
+        slots[i] = slot;
+    }
+    var geometry = group_cost_mod.GroupShape{ .n = 2 };
+    @memset(geometry.rows[0..2], group_cost_mod.GroupShape.row(2, 2, 2, 4, 4, 4, 1));
+    var prices = PlannerPrices{ .slots = &slots, .geometry = geometry };
+    var warm = geometry;
+    var cold_spike = geometry;
+    warm.rows[0] = group_cost_mod.GroupShape.row(2, 2, 2, 4, 4, 3, 1);
+    cold_spike.rows[0] = group_cost_mod.GroupShape.row(2, 2, 2, 4, 4, 2, 1);
+    for (0..10) |_| _ = xfm.mtp_group_cost.observeShape(warm, 58, &.{ 3, 3 }, &.{ 58, 58 }, .round);
+    _ = xfm.mtp_group_cost.observeShape(cold_spike, 175, &.{ 2, 2 }, &.{ 175, 175 }, .round);
+    const pooled = prices.price(&.{ 2, 2 }).?;
+    try testing.expectEqual(@as(u32, 10), pooled.samples);
+    try testing.expectApproxEqAbs(@as(f32, 58), pooled.mean_upper_ms.?, 0.01);
+
+    // Cold-head requests (`history == 1`) on a fresh wave reuse the trusted recurring pool
+    // instead of falling back to plain decode for 48 ticks waiting on Recovery.
+    var cold_wave = geometry;
+    @memset(cold_wave.rows[0..2], group_cost_mod.GroupShape.row(2, 2, 2, 4, 4, 1, 1));
+    var cold_prices = PlannerPrices{ .slots = &slots, .geometry = cold_wave };
+    const cold_pooled = cold_prices.price(&.{ 2, 2 }).?;
+    try testing.expectEqual(@as(u32, 10), cold_pooled.samples);
+    try testing.expectApproxEqAbs(@as(f32, 58), cold_pooled.mean_upper_ms.?, 0.01);
+}
+
+test "runBatchedMtpHeadTick consumes a latched MLX error and spares the next decode" {
+    var stale: [512]u8 = undefined;
+    _ = mlx.takeError(&stale);
+    try testing.expect(!mlx.errorPending());
+
+    var trunk: @import("../../../plugins/qwen4_exp/trunk.zig").Trunk = undefined;
+    trunk.outside = null;
+    var xfm: Transformer = undefined;
+    xfm.plugin = null;
+    xfm.rht = null;
+    xfm.round_cost = .{ .layout = .long };
+    xfm.mtp_group_cost = .{};
+    var cfg = std.mem.zeroes(@import("../../../sdk/config/model.zig").ModelConfig);
+    var model: LoadedModel = undefined;
+    model.transformer = &xfm;
+    model.config = &cfg;
+
+    var slots_storage: [2]Slot = undefined;
+    var group: [2]*Slot = undefined;
+    for (&slots_storage, 0..) |*slot, i| {
+        var gen: Generator = undefined;
+        gen.xfm = &xfm;
+        gen.timer = io_util.Stopwatch.init(testing.io);
+        gen.penalty_counts = .{};
+        gen.mtp_planner_owned = false;
+        gen.mtp_batch_head = false;
+        gen.speech = null;
+        gen.spec_disabled_runtime = false;
+        gen.mtp_adaptive.sticky_serial = false;
+        gen.generated_ids = .empty;
+        gen.loop_guard_start = 0;
+        gen.sampling = .{};
+        gen.completion_tokens = 0;
+        gen.max_tokens = 100;
+        gen.has_pending_token = true;
+        gen.has_pending_logits = false;
+        gen.next_token_id = 1;
+        gen.mtp = .{ .qwen4 = &trunk };
+        gen.mtp_cache = .{ .qwen = undefined };
+        gen.has_last_hidden = true;
+        gen.drafter = null;
+        gen.dflash = null;
+        gen.pld_enabled = false;
+        gen.dspark_enabled = false;
+        gen.done = false;
+        gen.logprobs_n = 1;
+        gen.mtp_pre_draft = null;
+        gen.mtp_hist_stash = null;
+        gen.mtp_group_cap = 0;
+        gen.mtp_group_fill = false;
+        gen.spec_cost_solo = false;
+        slot.io = testing.io;
+        slot.allocator = testing.allocator;
+        slot.out_mu = .init;
+        slot.out_cond = .init;
+        slot.out_event = .unset;
+        slot.sink = null;
+        slot.model = &model;
+        slot.legacy_gen = gen;
+        slot.state = .decoding;
+        slot.finished = false;
+        slot.error_code = null;
+        slot.cancelled = std.atomic.Value(bool).init(false);
+        slot.completion_tokens = 0;
+        group[i] = slot;
+    }
+    defer for (&slots_storage) |*slot| {
+        if (slot.error_code) |ec| testing.allocator.free(ec);
+    };
+
+    var sch: Scheduler = undefined;
+    sch.io = testing.io;
+    sch.force_batched = false;
+    sch.inflight_generated_tokens = std.atomic.Value(u64).init(0);
+
+    mlx.latchErrorForTest("[malloc] Unable to allocate 8589934592 bytes.");
+    try runBatchedMtpHeadTick(&sch, &group);
+
+    for (&slots_storage) |*slot| {
+        try testing.expect(slot.state == .errored);
+        try testing.expectEqualStrings("OutOfMemory", slot.error_code.?);
+    }
+    try testing.expect(!mlx.errorPending());
+    // Next unrelated decode checkpoint sees a clean latch and succeeds.
+    try mlx.checkErrorDecode();
 }
