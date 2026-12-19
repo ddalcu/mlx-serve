@@ -141,6 +141,9 @@ pub fn forwardMoeBatchedRows(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []con
         self.ssm_group.verify_len = 0;
         @memset(&self.ssm_group.pending_rollback, -1);
     };
+    const prev = self.sequence_rows;
+    defer self.sequence_rows = prev;
+    if (self.preserveRows(ctxs)) self.sequence_rows = seq_w;
     const logits = self.forwardQwen4With(&bctx, token_arr) catch |e| {
         ple.discardDeferredPle(self, &bctx);
         return e;

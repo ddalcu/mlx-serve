@@ -35,8 +35,22 @@ pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc
     if (self.outsideLinear(w)) |ext| return ext.matmul(x, self.s);
     if (self.w8a8.active != .off) if (try self.w8a8.project(x, w, self.s)) |y| return y;
     if (fp8_rows.isRowScaledFp8(w, sc)) return fp8_rows.fp8Linear(x, w, sc, self.s);
+    if (self.sequence_rows != 0 and sc.ctx == null and mlx.mlx_array_dtype(x) == .bfloat16) {
+        const xs = mlx.getShape(x);
+        const ws = mlx.getShape(w);
+        if (xs.len == 3 and ws.len == 2 and xs[0] * xs[1] > self.sequence_rows and @rem(xs[0] * xs[1], self.sequence_rows) == 0) {
+            var g = @import("../../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+            defer g.deinit();
+            const groups = try g.reshape(x, &.{ -1, self.sequence_rows, xs[2] });
+            const y = try g.matmul(groups, try g.expandDims(w, 0));
+            return g.escape(try g.reshape(y, &.{ xs[0], xs[1], ws[1] }));
+        }
+    }
     const k = lastDim(x);
     const qp = self.quantParamsHinted(w, sc, k);
+    if (self.sequence_rows != 0 and qp.mode == .affine) {
+        if (try @import("../../../sdk/blocks/moe/moe_prefill_cuda.zig").affineBatch(self.s, x, w, sc, bi, null, qp.bits, qp.group_size, self.sequence_rows)) |y| return y;
+    }
     // A ternary 2-bit pack (bias == -scale on every weight) reads the 2-bit kernels; they decline other shapes.
     if (self.ternary_2bit) {
         if (try qmv_nax2.qmm(x, w, sc, bi, qp.bits, qp.group_size, self.s)) |y| return y;
@@ -114,8 +128,7 @@ pub fn verifyFeatureEnabled(self: *const Trunk, comptime feature: verify_project
 
 /// A joined row group serves one-row steps.
 pub fn rowGroupServes(self: *const Trunk, rows: c_int) bool {
-    _ = self;
-    return rows <= FUSED_ROWS_MAX_M;
+    return self.sequence_rows == 1 or rows <= FUSED_ROWS_MAX_M;
 }
 
 /// Attention projection with the decode-only requant (`batch == 1 and !is_prefill`: serial decode and verify).
@@ -306,6 +319,7 @@ test "trunk qmatmul: a ternary 2-bit pack routes through qmv2; without the flag 
     @import("../../../mlx/device.zig").device_gen_override = .{ .gen = 13, .phone = false };
     defer @import("../../../mlx/device.zig").device_gen_override = null;
     var xfm: Trunk = undefined;
+    xfm.sequence_rows = 0;
     xfm.outside = null;
     xfm.w8a8 = .{};
     xfm.s = s;

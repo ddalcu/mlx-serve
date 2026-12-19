@@ -27,7 +27,8 @@ for (int h = 0; h < HC; ++h) {
   }
 }
 const int NR = xn_in_shape[0] / (HC * H);
-for (int row = 0; row < NR; ++row) {
+const int start = 16 * blockIdx.z;
+for (int row = start; row < min(start + 16, NR); ++row) {
 float xnv[HC];
 for (int h = 0; h < HC; ++h) xnv[h] = static_cast<float>(xn_in[(size_t)row * HC * H + (size_t)h * H + (size_t)j]);
 // act = silu(T(sum of the stream partials)), as the composed down projection ends.

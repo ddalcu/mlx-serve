@@ -348,6 +348,38 @@ pub fn forwardQwen4VerifyRows(
 /// mixer and the n-gram PLE over its own row and state. `out_logits[i]` is row i's last-token `[1, 1, V]`; a ctx's
 /// `capture_hidden` / `capture_hidden_all` are filled as the solo forward fills them.
 pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx, out_logits: []mlx.mlx_array) !void {
+    if (!self.preserveRows(ctxs)) return joinedPrefill(self, token_rows, ctxs, out_logits);
+    // Keep a common M within each launch, even when the scheduler cuts a ragged final chunk.
+    const prev = self.sequence_rows;
+    defer self.sequence_rows = prev;
+    var ready: [MAX_BATCH_ROWS]bool = @splat(false);
+    errdefer for (out_logits, 0..) |v, i| {
+        if (ready[i]) _ = mlx.mlx_array_free(v);
+    };
+    for (token_rows, 0..) |row, first| {
+        if (ready[first]) continue;
+        self.sequence_rows = mlx.getShape(row)[1];
+        var inputs: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
+        var slots: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
+        var indices: [MAX_BATCH_ROWS]usize = undefined;
+        var results: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
+        var n: usize = 0;
+        for (first..token_rows.len) |i| {
+            if (mlx.getShape(token_rows[i])[1] != self.sequence_rows) continue;
+            inputs[n] = token_rows[i];
+            slots[n] = ctxs[i];
+            indices[n] = i;
+            n += 1;
+        }
+        try joinedPrefill(self, inputs[0..n], slots[0..n], results[0..n]);
+        for (indices[0..n], results[0..n]) |i, v| {
+            out_logits[i] = v;
+            ready[i] = true;
+        }
+    }
+}
+
+fn joinedPrefill(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx, out_logits: []mlx.mlx_array) !void {
     const cfg = &self.config;
     const ml = self.moe_layers;
     const n = token_rows.len;
@@ -435,7 +467,7 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
                         const x = try tokenSlice(self.s, pre.mixed, starts[i], seqs[i]);
                         defer _ = mlx.mlx_array_free(x);
                         const vals = try gdn_in.slice(self.s, starts[i], seqs[i]);
-                        parts[i] = try self.gatedDeltaNetProjected(x, &la, &ctxs[i].ssm_entries.?[layer_idx], layer_idx, 1, seqs[i], true, vals, true);
+                        parts[i] = try self.gatedDeltaNetProjected(x, &la, &ctxs[i].ssm_entries.?[layer_idx], layer_idx, 1, seqs[i], self.sequence_rows != 1, vals, true);
                         made += 1;
                     }
                     const joined_flat = try concatTokens(self.s, parts[0..n]);
@@ -448,7 +480,7 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
                     self.fwd_gen = gens[i];
                     const x = try tokenSlice(self.s, pre.mixed, starts[i], seqs[i]);
                     defer _ = mlx.mlx_array_free(x);
-                    parts[i] = try self.gatedDeltaNet(x, &la, &ctxs[i].ssm_entries.?[layer_idx], layer_idx, 1, seqs[i], true);
+                    parts[i] = try self.gatedDeltaNet(x, &la, &ctxs[i].ssm_entries.?[layer_idx], layer_idx, 1, seqs[i], self.sequence_rows != 1);
                     made += 1;
                 }
                 const out_cat = try concatTokens(self.s, parts[0..n]);
@@ -473,7 +505,7 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
                         defer _ = mlx.mlx_array_free(x);
                         var vals = try attn_in.slice(self.s, starts[i], seqs[i]);
                         defer vals.deinit();
-                        parts[i] = try self.qwen4AttnProjected(ctxs[i], x, &fa, &ctxs[i].ssm_entries.?[layer_idx], layer_u32, @intCast(offsets[i]), 0, 1, seqs[i], true, &vals, true);
+                        parts[i] = try self.qwen4AttnProjected(ctxs[i], x, &fa, &ctxs[i].ssm_entries.?[layer_idx], layer_u32, @intCast(offsets[i]), 0, 1, seqs[i], self.sequence_rows != 1, &vals, true);
                         made += 1;
                     }
                     const joined_flat = try concatTokens(self.s, parts[0..n]);
@@ -486,7 +518,7 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
                     self.fwd_gen = gens[i];
                     const x = try tokenSlice(self.s, pre.mixed, starts[i], seqs[i]);
                     defer _ = mlx.mlx_array_free(x);
-                    parts[i] = try self.qwen4AttnWith(ctxs[i], x, &fa, &ctxs[i].ssm_entries.?[layer_idx], layer_u32, @intCast(offsets[i]), 0, 1, seqs[i], true);
+                    parts[i] = try self.qwen4AttnWith(ctxs[i], x, &fa, &ctxs[i].ssm_entries.?[layer_idx], layer_u32, @intCast(offsets[i]), 0, 1, seqs[i], self.sequence_rows != 1);
                     made += 1;
                 }
                 const out_cat = try concatTokens(self.s, parts[0..n]);
@@ -519,8 +551,11 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
         }
     }
 
-    try self.hcFlush(&h, 1, total, &pending);
-    var last_idx: [MAX_BATCH_ROWS]i32 = undefined;
+    // Inject at the prompt width. Taking the final token first changes the reduction.
+    var mix: ?HcRead = null;
+    defer if (mix) |*m| m.deinit();
+    if (self.sequence_rows != 0) mix = try self.hcReadPending(&h, &self.qwen4_mixer, 1, total, &pending) else try self.hcFlush(&h, 1, total, &pending);
+    var last_idx: [MAX_BATCH_ROWS]i32 = @splat(0);
     for (ctxs, 0..) |ctx, i| {
         ctx.moe_seq_offset.* += @intCast(seqs[i]);
         last_idx[i] = starts[i] + seqs[i] - 1;
@@ -535,17 +570,18 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
             _ = mlx.mlx_array_set(target, last);
         }
     }
-    // The mixer and the head read only each row's last token.
-    const idx = mlx.mlx_array_new_data(@ptrCast(&last_idx), &[_]c_int{@intCast(n)}, 1, .int32);
+    // The six-bit head switches from vector to tiled arithmetic at eight rows.
+    const head_rows = if (self.sequence_rows >= 8) @max(n, 8) else n;
+    const idx = mlx.mlx_array_new_data(@ptrCast(&last_idx), &[_]c_int{@intCast(head_rows)}, 1, .int32);
     defer _ = mlx.mlx_array_free(idx);
     var lasts = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(lasts);
-    try mlx.check(mlx.mlx_take_axis(&lasts, h, idx, 1, self.s));
-    var no_pending: ?HcPending = null;
-    const mix = try self.hcReadPending(&lasts, &self.qwen4_mixer, 1, @intCast(n), &no_pending);
-    if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
-    defer _ = mlx.mlx_array_free(mix.mixed);
-    const logits = try self.lmHeadProject(mix.mixed);
+    try mlx.check(mlx.mlx_take_axis(&lasts, if (mix) |m| m.mixed else h, idx, 1, self.s));
+    const input = if (mix != null) lasts else blk: {
+        mix = try self.hcReadPending(&lasts, &self.qwen4_mixer, 1, @intCast(n), &pending);
+        break :blk mix.?.mixed;
+    };
+    const logits = try self.lmHeadProject(input);
     defer _ = mlx.mlx_array_free(logits);
     const vocab = mlx.getShape(logits)[2];
     var done: usize = 0;

@@ -823,3 +823,59 @@ test "moe_prefill_cuda: fused gate+up+SwiGLU is bit-identical to the chain (nvfp
         try testing.expect(same);
     }
 }
+
+var batch_kernel: ?mlx.mlx_fast_cuda_kernel = null;
+
+/// Preserve a single prompt's vector reduction when batching would select a tiled GEMM.
+/// Four-bit expert rows are sorted by ID. Six- and eight-bit weights are shared by all rows.
+pub fn affineBatch(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, ids: ?mlx.mlx_array, bits: u32, group: u32, width: c_int) !?mlx.mlx_array {
+    if (!mlx.cudaAvailable() or !mlx.streamOnGpuDevice(s) or !affineTails() or width < 1) return null;
+    const expert = ids != null;
+    const cap: c_int = if (mlx.cudaComputeCapability(.minor) == 1) 6 else 1;
+    if (expert) {
+        if (bits != 4 or mlx.mlx_array_dtype(ids.?) != .uint32) return null;
+    } else if (!(bits == 6 and width < 8) and !(bits == 8 and width <= cap)) return null;
+    if (sc.ctx == null or bi.ctx == null or (group != 64 and group != 128)) return null;
+    if (mlx.mlx_array_dtype(w) != .uint32 or mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(sc) != .bfloat16 or mlx.mlx_array_dtype(bi) != .bfloat16) return null;
+    const xs = mlx.getShape(x);
+    const ws = mlx.getShape(w);
+    const ss = mlx.getShape(sc);
+    if (xs.len != 3 or ws.len != @as(usize, if (expert) 3 else 2) or ss.len != ws.len or !std.mem.eql(c_int, ss, mlx.getShape(bi))) return null;
+    const k = xs[2];
+    const n = ws[ws.len - 2];
+    const m = xs[0] * xs[1];
+    if (m < 1 or k <= 0 or @rem(k, 512) != 0 or n < 8 or @rem(n, 8) != 0) return null;
+    if (!std.mem.eql(c_int, ws[0 .. ws.len - 1], ss[0 .. ss.len - 1]) or ss[ss.len - 1] * @as(c_int, @intCast(group)) != k or ws[ws.len - 1] * 32 != k * @as(c_int, @intCast(bits))) return null;
+    if (expert and (xs[1] != 1 or !std.mem.eql(c_int, mlx.getShape(ids.?), &.{m}))) return null;
+    // Sparse runs are cheaper to visit by row. Long runs amortize a binary search per expert.
+    const by_expert = expert and mlxTakesExpertPath(m, ws[0]);
+    const tile: c_int = if (by_expert) 6 else if (expert) 4 else 8;
+    const kernel = batch_kernel orelse blk: {
+        const ins = [_][*:0]const u8{ "x", "w", "s", "z", "ids" };
+        const inputs = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(inputs);
+        const outs = [_][*:0]const u8{"y"};
+        const outputs = mlx.mlx_vector_string_new_data(&outs, 1);
+        defer _ = mlx.mlx_vector_string_free(outputs);
+        const kern = mlx.mlx_fast_cuda_kernel_new("msv_affine_batch", inputs, outputs, kernelSource("kernels/moe/affine_batch.cu"), HEADER, true, 0);
+        if (kern.ctx == null) return error.CudaKernelCreateFailed;
+        batch_kernel = kern;
+        break :blk kern;
+    };
+    const cfg = mlx.mlx_fast_cuda_kernel_config_new();
+    defer mlx.mlx_fast_cuda_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(cfg, &[_]c_int{ xs[0], xs[1], n }, 3, .bfloat16));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(cfg, n * @as(c_int, if (expert) 16 else 32), if (by_expert) ws[0] else @divTrunc(m + tile - 1, tile), 1));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(cfg, 128, 1, 1));
+    for ([_]struct { [*:0]const u8, c_int }{ .{ "K", k }, .{ "GS", @intCast(group) }, .{ "BITS", @intCast(bits) }, .{ "CHUNK", @intFromBool(!expert and width > 1 and width <= cap) }, .{ "TILE", tile }, .{ "BY_EXPERT", @intFromBool(by_expert) } }) |arg|
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(cfg, arg[0], arg[1]));
+    const args = [_]mlx.mlx_array{ x, w, sc, bi, ids orelse w };
+    const inputs = mlx.mlx_vector_array_new_data(&args, args.len);
+    defer _ = mlx.mlx_vector_array_free(inputs);
+    var outputs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs);
+    try mlx.check(mlx.mlx_fast_cuda_kernel_apply(&outputs, kernel, inputs, cfg, s));
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&out, outputs, 0));
+    return out;
+}

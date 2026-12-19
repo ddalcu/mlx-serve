@@ -482,7 +482,8 @@ pub fn gatedDeltaNetProjected(
 
     // Wide prework is token-local; a cold chunk supplies the same zero history as conv1dWithCache.
     const prefill_fused = is_prefill and gdnPrefillFusedFor(seq_len, batch);
-    if ((batch * seq_len <= GDN_FUSED_MAX_ROWS or prefill_fused) and
+    const joined = self.sequence_rows != 0 and seq_len <= 9;
+    if ((batch * seq_len <= GDN_FUSED_MAX_ROWS or prefill_fused or joined) and
         kernel == 4 and (ssm.initialized or prefill_fused))
     blk: {
         var zero_conv = mlx.mlx_array{ .ctx = null };
@@ -496,6 +497,7 @@ pub fn gatedDeltaNetProjected(
         }
         const incoming_conv = if (cold) zero_conv else ssm.conv_state;
         const pre = (gdnPreworkFused(self.s, .{
+            .cuda_rows = joined,
             .qkv = qkv,
             .qkv_off = 0,
             .qkv_stride = conv_dim,

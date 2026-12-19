@@ -44,7 +44,8 @@ for (int i = 0; i < PER; ++i) wv[i] = static_cast<float>(nw[base + t + 256 * i])
 int NR = 1;
 for (int d = 0; d < x_in_ndim; ++d) NR *= x_in_shape[d];
 NR /= K;
-for (int row = 0; row < NR; ++row) {
+const int start = 16 * blockIdx.z;
+for (int row = start; row < min(start + 16, NR); ++row) {
 const size_t xrow = (size_t)row * K;
 float xv[PER];
 T written[PER];

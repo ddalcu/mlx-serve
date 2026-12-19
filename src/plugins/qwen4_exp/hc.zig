@@ -180,7 +180,8 @@ pub fn hcReadFusedFor(self: *Trunk, stream: mlx.mlx_array, w: *const HcWeights, 
     const hc: c_int = @intCast(self.config.hc_count);
     const hidden: c_int = @intCast(self.config.hidden_size);
     const hp = @import("../../sdk/blocks/hc/hc_prefill.zig");
-    if (hp.eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, w.inject_flat, mlx.mlx_array_dtype(stream))) {
+    const rows = if (self.sequence_rows != 0) self.sequence_rows else batch * seq_len;
+    if ((self.sequence_rows == 0 or rows > HC_FUSED_MAX_ROWS) and hp.eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, w.inject_flat, mlx.mlx_array_dtype(stream))) {
         if (try hp.norm(self.s, stream, w.norm_w, w.inject_flat, self.rms_eps_arr, batch, seq_len, if (pend) |p| .{ .out = p.out, .inj = p.inj } else null)) |n| {
             defer n.deinit();
             var read = try self.hcReadNormed(n.normalized, w, batch, seq_len, n.raw_inject);
@@ -194,7 +195,7 @@ pub fn hcReadFusedFor(self: *Trunk, stream: mlx.mlx_array, w: *const HcWeights, 
             return .{ .stream = try standinRef(n.stream), .mixed = read.mixed, .inj = read.inj };
         }
     }
-    if (batch * seq_len > HC_FUSED_MAX_ROWS or (w.inject_w.ctx != null and w.inject_flat.ctx == null)) return null;
+    if (rows > HC_FUSED_MAX_ROWS or (w.inject_w.ctx != null and w.inject_flat.ctx == null)) return null;
     if (w.down_rows.ctx != null) return hcReadFused(self.s, stream, batch, seq_len, w.norm_w, w.down_rows, .{ .ctx = null }, .{ .ctx = null }, w.up_rows, .{ .ctx = null }, .{ .ctx = null }, w.inject_flat, self.config.rms_norm_eps, hc, hidden, 16, 16, pend);
     if (w.down_s.ctx == null or w.up_s.ctx == null) return null;
     const dqp = self.quantParamsHinted(w.down_w, w.down_s, @intCast(hc * hidden));
@@ -262,8 +263,9 @@ pub fn hcReadVerifyRows(self: *Trunk, rows: anytype, w: *const HcWeights) !?[]Hc
 /// take it (decode/verify/batched widths); otherwise write now.
 pub fn hcWriteOrDefer(self: *Trunk, h: *mlx.mlx_array, out: mlx.mlx_array, inj: mlx.mlx_array, batch: c_int, seq_len: c_int, inject_flat: mlx.mlx_array, pending: *?HcPending) !void {
     std.debug.assert(pending.* == null);
+    const rows = if (self.sequence_rows != 0) self.sequence_rows else batch * seq_len;
     const prefill = @import("../../sdk/blocks/hc/hc_prefill.zig").eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, inject_flat, mlx.mlx_array_dtype(h.*)) and mlx.mlx_array_dtype(inj) == .bfloat16;
-    if ((prefill or (batch * seq_len <= HC_FUSED_MAX_ROWS and hcFusedEnabled())) and mlx.mlx_array_dtype(h.*) == mlx.mlx_array_dtype(out)) {
+    if ((prefill or (rows <= HC_FUSED_MAX_ROWS and hcFusedEnabled())) and mlx.mlx_array_dtype(h.*) == mlx.mlx_array_dtype(out)) {
         var pd: HcPending = undefined;
         pd.out = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(pd.out);

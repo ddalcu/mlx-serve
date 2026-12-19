@@ -106,6 +106,9 @@ pub const Trunk = struct {
     ssm_state_cap: c_int = 0,
     solo_decode: bool = false,
     bits_cache: BitsCache = .{},
+    /// Token rows in one request, while joining compatible CUDA slots. Zero keeps normal dispatch.
+    sequence_rows: c_int = 0,
+
     /// Decode-only int8/nvfp4 copies of dense attention projections, by the weight's pointer (null = ineligible).
     attn_dq: std.AutoHashMapUnmanaged(usize, ?AttnDqCopy) = .empty,
     w8a8: @import("w8a8.zig").Bank = .{},
@@ -332,6 +335,16 @@ pub const Trunk = struct {
     pub const gdnVerifyRows = @import("trunk/verify.zig").gdnVerifyRows;
     pub const forwardRowAxisVerify = @import("trunk/verify.zig").forwardRowAxisVerify;
     pub const takeJoinedVerifyLogits = @import("trunk/verify.zig").takeJoinedVerifyLogits;
+    pub fn preserveRows(self: *const Trunk, ctxs: []const *ForwardCtx) bool {
+        if (!mlx.cudaAvailable() or !mlx.streamOnGpuDevice(self.s) or mlx.cudaComputeCapability(.major) != 12 or mlx.cudaComputeCapability(.minor) > 1) return false;
+        const c = &self.config;
+        if (self.outside != null or self.tp != null or self.dist_peer != null or c.hidden_size != 2048 or
+            c.num_experts != 256 or c.num_experts_per_tok != 8 or c.quant_mode != .affine or c.quant_bits != 4 or
+            c.quant_group_size != 64 or self.lm_head_s.ctx == null or mlx.getShape(self.lm_head_w)[1] != 384) return false;
+        for (ctxs) |ctx| if (ctx.cache.config.scheme != .off or ctx.mrope_pos != null) return false;
+        return true;
+    }
+
     // trunk/batched.zig
     pub const forwardMoeBatchedDecode = @import("trunk/batched.zig").forwardMoeBatchedDecode;
     pub const forwardMoeBatchedVerify = @import("trunk/batched.zig").forwardMoeBatchedVerify;

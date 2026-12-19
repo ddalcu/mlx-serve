@@ -1337,13 +1337,12 @@ test "qwen4_exp CUDA rows: packed projections and sorted experts retain the solo
             }
             const solo = try g.concat(&expected, 0);
             t.bits_cache = .{};
+            t.sequence_rows = width;
             if (bits == 4) {
                 const ids = try g.zeros(&.{9}, .uint32);
                 for (&arrays) |*a| a.* = try g.expandDims(a.*, 0);
-                var got = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(got);
-                try @import("../../sdk/blocks/moe/experts.zig").gatherExpertMm(&got, x, arrays[0], arrays[1], arrays[2], .{}, ids, 4, 64, .affine, true, t.s);
-                try ops.expectBitEqual(got, solo);
+                const got = (try @import("../../sdk/blocks/moe/moe_prefill_cuda.zig").affineBatch(t.s, x, arrays[0], arrays[1], arrays[2], ids, 4, 64, width)).?;
+                try ops.expectBitEqual(try g.adopt(got), solo);
                 break;
             }
             try ops.expectBitEqual(try g.adopt(try t.qmatmul(x, w, sc, bi)), solo);

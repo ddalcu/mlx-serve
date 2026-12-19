@@ -3160,6 +3160,8 @@ fn checkCudaLaunch(set: *kc.Set, launch: kc.limits.CudaLaunch, sm: kc.limits.Sm)
 pub fn register(set: *kc.Set) !void {
     // Gates 1-4 require the Metal rig, so CUDA can register only launch limits here.
     const cuda = @import("moe_prefill_cuda.zig");
+    const batch = kc.limits.CudaLaunch{ .name = "msv_affine_batch", .threads = 128 };
+    for (cuda.tail_targets) |target| try checkCudaLaunch(set, batch, kc.limits.target(@intCast(target)).?);
     const tail = kc.limits.CudaLaunch{ .name = "msv_moe_prefill_affine", .threads = cuda.THREADS };
     for (cuda.tail_targets) |target| try checkCudaLaunch(set, tail, kc.limits.target(@intCast(target)).?);
     const mx = kc.limits.CudaLaunch{ .name = "msv_moe_prefill_mxfp4", .threads = cuda.THREADS, .dynamic = comptime cuda.sharedBytes(), .opt_in = true };

@@ -164,7 +164,7 @@ pub fn hcReadFused(
     if (!mlx.streamIsGpu(s) and !mlx.cudaAvailable()) return null;
     const vpw = hc_decode2.packValues(bits) orelse return null;
     const rows = batch * seq;
-    if (rows < 1 or rows > HC_FUSED_MAX_ROWS) return null;
+    if (rows < 1 or (rows > HC_FUSED_MAX_ROWS and !mlx.cudaAvailable())) return null;
     if (@rem(@as(c_int, @intCast(group_size)), vpw) != 0) return null;
     if (bits != 16 and (ds.ctx == null or db.ctx == null or us.ctx == null or ub.ctx == null)) return null;
     const xd = mlx.mlx_array_dtype(x);

@@ -335,6 +335,21 @@ pub fn gatedFullAttnProjected(
                     noteQsaArmForSlots(slots, .mask);
                     if (self.cost_trace_active) self.cost_attention |= 16;
                     attn_out_b = try self.stackedBatchedAttn(q_rope, dense_views, seq_len, attn_scale, ctx.qsa_mask);
+                } else if (self.sequence_rows != 0) {
+                    // A mask or a different KV stride can change the SDPA reduction.
+                    const len = mlx.getShape(dense_views[0].k)[2];
+                    attn_out_b = blk: {
+                        for (dense_views) |view| {
+                            if (seq_len != 1 or mlx.getShape(view.k)[2] != len)
+                                break :blk try self.perSlotBatchedAttn(q_rope, dense_views, fused_buf[0..slots.len], seq_len, attn_scale);
+                        }
+                        var g = @import("../../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+                        defer g.deinit();
+                        const cap = if (len < 256) len else @divTrunc(len + 255, 256) * 256;
+                        const keys = try g.adopt(try self.padAndStackBatchedKV(dense_views, true, cap));
+                        const vals = try g.adopt(try self.padAndStackBatchedKV(dense_views, false, cap));
+                        break :blk g.escape(try g.sdpa(q_rope, try g.sliceAxis(keys, 2, 0, len), try g.sliceAxis(vals, 2, 0, len), attn_scale, .none));
+                    };
                 } else if (batchedAttnUsesPerSlot(self.config.head_dim, dense_views, naxAvailable())) {
                     attn_out_b = try self.perSlotBatchedAttn(q_rope, dense_views, fused_buf[0..slots.len], seq_len, attn_scale);
                 } else {
