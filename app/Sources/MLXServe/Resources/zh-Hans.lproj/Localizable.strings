@@ -2977,3 +2977,5 @@
 "Agent Sandbox: the RAM its virtual machine is using." = "Agent 沙盒：其虚拟机正在使用的内存。";
 "Stop the Agent Sandbox. Its terminal sessions end; the next sandboxed command starts it again." = "停止 Agent 沙盒。其中的终端会话会结束；下一条沙盒命令会重新启动它。";
 "Start the Agent Sandbox." = "启动 Agent 沙盒。";
+"Same seed + same settings reproduces the clip. Paste one to rerun someone else's; leave it empty for a new one each time." = "相同种子 + 相同设置可复现该片段。粘贴别人的种子即可重跑；留空则每次生成新片段。";
+"Same seed + same settings reproduces the mesh. Paste one to rerun someone else's; leave it empty for a new one each time." = "相同种子 + 相同设置可复现该模型。粘贴别人的种子即可重跑；留空则每次生成新模型。";

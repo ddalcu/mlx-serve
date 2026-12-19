@@ -833,8 +833,8 @@ struct MusicGenView: View {
     /// through to -1 and rolled a RANDOM seed — the user believed they had
     /// reproduced a track and had not.
     private var seedControl: some View {
-        SeedField(label: "Seed", placeholder: "Random",
-                  range: -1...Int(UInt32.max), value: $seed)
+        SeedField(label: "Seed", placeholder: "random",
+                  range: SeedText.range, value: $seed)
     }
 
     private var formattedDuration: String {

@@ -626,6 +626,9 @@ struct Model3DGenSettings: Codable, Equatable {
     /// Marching-cubes octree resolution (128 / 256 / 384 — the reference
     /// default, affordable since the FlashVDM hierarchical volume decode).
     var resolution: Int = 384
+    /// Shape-flow seed. -1 draws a fresh one per generation; a concrete value
+    /// reproduces a mesh.
+    var seed: Int = -1
     var keepResident: Bool = false
     /// Slowly rotate + "breathe" the previewed model on a turntable.
     var turntable: Bool = true
@@ -683,6 +686,7 @@ extension Model3DGenSettings {
         if let v = try c.decodeIfPresent(Double.self, forKey: .guidance) { guidance = v }
         // Legacy migration: pre-FlashVDM builds persisted a 380 "fine" option.
         if let v = try c.decodeIfPresent(Int.self, forKey: .resolution) { resolution = v == 380 ? 384 : v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .seed) { seed = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .keepResident) { keepResident = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .turntable) { turntable = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .texture) { texture = v }
