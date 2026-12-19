@@ -1094,9 +1094,11 @@ fn toMx8(lw: *LinWeight, w: *Weights, s: S) !void {
     const k: u32 = @intCast(@divExact(mlx.getShape(a.w)[1] * 32, @as(c_int, @intCast(a.bits))));
     if (!mxfp8.eligible(n, k)) return;
     const m = try mxfp8.Weight.fromAffine(a.w, a.scales, a.biases, a.bits, a.gs, s);
-    if (a.owned) lw.deinit() else for ([_]mlx.mlx_array{ a.w, a.scales, a.biases }) |arr| {
-        _ = w.removeArray(arr);
-    };
+    if (a.owned) {
+        lw.deinit();
+    } else {
+        for ([_]mlx.mlx_array{ a.w, a.scales, a.biases }) |arr| _ = w.removeArray(arr);
+    }
     lw.* = .{ .mx8 = m };
 }
 
