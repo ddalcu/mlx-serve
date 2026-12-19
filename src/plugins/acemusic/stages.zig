@@ -147,12 +147,23 @@ pub fn chatPrompt(a: std.mem.Allocator, user: []const u8, use_abc: bool) ![]u8 {
 
 // ── ABC score helpers ──
 
-/// Rejects tags that would close the `<abc>` block or chat turn inside a caller-supplied score.
-pub fn forbiddenAbcTag(text: []const u8) ?[]const u8 {
-    inline for (.{ "</abc>", "<|im_end|>" }) |tag| {
-        if (std.mem.indexOf(u8, text, tag) != null) return tag;
-    }
-    return null;
+pub const SCORE_TOO_LONG_MSG = "'abc' exceeds the 32 KiB / 8192-token score limit";
+
+pub const ScoreValidation = union(enum) {
+    ok: []const u8,
+    err: []const u8,
+};
+
+/// Validates a caller-supplied ABC score and returns its completed prefix (borrowing `raw`).
+/// Error strings are static.
+pub fn validateScore(raw: []const u8) ScoreValidation {
+    const trimmed = strip(raw);
+    if (trimmed.len > MAX_ABC_BYTES) return .{ .err = SCORE_TOO_LONG_MSG };
+    if (std.mem.indexOf(u8, trimmed, "</abc>") != null) return .{ .err = "'abc' must not contain '</abc>'" };
+    if (std.mem.indexOf(u8, trimmed, "<|im_end|>") != null) return .{ .err = "'abc' must not contain '<|im_end|>'" };
+    const complete = completedAbcPrefix(trimmed);
+    if (complete.len == 0) return .{ .err = "'abc' needs a K: header and at least one complete bar" };
+    return .{ .ok = complete };
 }
 
 /// `stages.completed_abc_prefix`: slice through the last complete measure separator after the `K:` header,
@@ -292,6 +303,7 @@ fn parseAbcTempo(a: std.mem.Allocator, val: []const u8) !?[]const u8 {
     const raw = std.fmt.parseFloat(f64, rhs) catch return null;
     if (!std.math.isFinite(raw) or raw <= 0) return null;
     const bpm = raw * 4.0 * @as(f64, @floatFromInt(num)) / @as(f64, @floatFromInt(den));
+    if (!std.math.isFinite(bpm) or bpm <= 0) return null;
     if (bpm == @trunc(bpm) and bpm < 1e9) {
         return try std.fmt.allocPrint(a, "{d}", .{@as(u64, @intFromFloat(bpm))});
     }
@@ -839,7 +851,7 @@ pub const Request = struct {
     vocal_language: []const u8 = "en",
     /// Plan an intermediate ABC score before music codes (implied when `score` is provided).
     use_abc: bool = false,
-    /// Given ABC score (cover): replaces the ABC stage while keeping plan + music stages.
+    /// Validated ABC score prefix (cover, from `validateScore`): replaces the ABC stage while keeping plan + music stages.
     score: ?[]const u8 = null,
 };
 
@@ -863,6 +875,9 @@ pub const Song = struct {
     /// Plan tokens drawn (every try) and the plan stage's wall time.
     plan_tokens: usize = 0,
     plan_ns: u64 = 0,
+    /// ABC score tokens drawn and the ABC stage's wall time (0 when not planned).
+    abc_tokens: usize = 0,
+    abc_ns: u64 = 0,
 
     pub fn deinit(s: *Song, a: std.mem.Allocator) void {
         a.free(s.codes);
@@ -1200,6 +1215,51 @@ fn keepNone(m: *const lm_mod.Lm, id: u32) bool {
     return false;
 }
 
+/// Caps the music token budget to what fits in `lm.CONTEXT` after `prefix_len` and draft headroom.
+fn musicLimit(duration: ?f64, prefix_len: usize) !usize {
+    const headroom: usize = @intCast(DRAFT_MUSIC + 2);
+    const room = @as(usize, @intCast(lm_mod.CONTEXT)) -| (prefix_len + headroom);
+    if (room < 2) return error.ContextFull;
+    return @min(try musicBudget(duration orelse MAX_DURATION_SECONDS), room);
+}
+
+const AbcStageResult = struct {
+    abc_out: ?[]u8,
+    music_text: []const u8,
+};
+
+/// Resolves a model-generated ABC stage into the output score and the music stage's prompt text:
+/// closed `</abc>`, barline-recovered prefix, or fallback to `use_abc: false`.
+fn finalizeAbc(a: std.mem.Allocator, arena: std.mem.Allocator, abc_stop: Stop, raw_in: []const u8, chat: []const u8, user: []const u8, plan_text: []const u8) !AbcStageResult {
+    var raw = raw_in;
+    if (abc_stop == .text) {
+        if (std.mem.indexOf(u8, raw, "</abc>")) |at| raw = raw[0 .. at + "</abc>".len];
+    }
+    if (abc_stop == .text and std.mem.endsWith(u8, raw, "</abc>")) {
+        const body = raw[0 .. raw.len - "</abc>".len];
+        const abc_out = try a.dupe(u8, body);
+        errdefer a.free(abc_out);
+        return .{
+            .abc_out = abc_out,
+            .music_text = try std.mem.concat(arena, u8, &.{ chat, plan_text, "\n<abc>\n", raw, "\n\n" }),
+        };
+    }
+    const complete = completedAbcPrefix(raw);
+    if (complete.len > 0) {
+        const abc_out = try std.mem.concat(a, u8, &.{ complete, "\n" });
+        errdefer a.free(abc_out);
+        return .{
+            .abc_out = abc_out,
+            .music_text = try std.mem.concat(arena, u8, &.{ chat, plan_text, "\n<abc>\n", complete, "\n</abc>\n\n" }),
+        };
+    }
+    const without_abc = try chatPrompt(arena, user, false);
+    return .{
+        .abc_out = null,
+        .music_text = try std.mem.concat(arena, u8, &.{ without_abc, plan_text, "\n\n" }),
+    };
+}
+
 /// The plan, optional ABC score (planned or given for a cover), and music stages (`lm/stages.py`).
 pub fn compose(m: *const lm_mod.Lm, a: std.mem.Allocator, req: Request, tick: Tick) !Song {
     var arena_state = std.heap.ArenaAllocator.init(a);
@@ -1210,17 +1270,12 @@ pub fn compose(m: *const lm_mod.Lm, a: std.mem.Allocator, req: Request, tick: Ti
 
     var given_score: ?[]const u8 = null;
     var score_meta: ScoreMeta = .{};
-    if (req.score) |raw| {
-        const trimmed = strip(raw);
-        if (trimmed.len > 0) {
-            if (trimmed.len > MAX_ABC_BYTES) return error.ScoreTooLong;
-            if (forbiddenAbcTag(trimmed) != null) return error.BadScore;
-            const complete = completedAbcPrefix(trimmed);
-            if (complete.len == 0) return error.BadScore;
-            const score_ids = try m.tok.encode(arena, complete);
+    if (req.score) |score| {
+        if (score.len > 0) {
+            const score_ids = try m.tok.encode(arena, score);
             if (score_ids.len > ABC_LIMIT) return error.ScoreTooLong;
-            given_score = complete;
-            score_meta = try scoreMetas(arena, complete);
+            given_score = score;
+            score_meta = try scoreMetas(arena, score);
         }
     }
     const use_abc = req.use_abc or given_score != null;
@@ -1307,39 +1362,30 @@ pub fn compose(m: *const lm_mod.Lm, a: std.mem.Allocator, req: Request, tick: Ti
     // an unclosed generated score recovers through the last barline, or falls back to `use_abc: false`.
     var abc_out: ?[]u8 = null;
     errdefer if (abc_out) |t| a.free(t);
+    var abc_tokens: usize = 0;
+    var abc_ns: u64 = 0;
     var music_text: []const u8 = undefined;
     if (given_score) |score| {
         abc_out = try std.mem.concat(a, u8, &.{ score, "\n" });
         music_text = try std.mem.concat(arena, u8, &.{ chat, plan_text, "\n<abc>\n", score, "\n</abc>\n\n" });
     } else if (use_abc) {
+        const t_abc0 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
         const abc_prefix = try m.tok.encode(arena, try std.mem.concat(arena, u8, &.{ chat, plan_text, "\n<abc>\n" }));
         ids.clearRetainingCapacity();
         const abc_stop = try sample(m, a, abc_prefix, &ids, .full, Sampling.abc, ABC_LIMIT, req.seed, &keepNone, false, "</abc>", "abc", tick);
-        var raw = try m.tok.decode(arena, ids.items, false);
-        if (abc_stop == .text) {
-            if (std.mem.indexOf(u8, raw, "</abc>")) |at| raw = raw[0 .. at + "</abc>".len];
-        }
-        if (abc_stop == .text and std.mem.endsWith(u8, raw, "</abc>")) {
-            const body = raw[0 .. raw.len - "</abc>".len];
-            abc_out = try a.dupe(u8, body);
-            music_text = try std.mem.concat(arena, u8, &.{ chat, plan_text, "\n<abc>\n", raw, "\n\n" });
-        } else {
-            const complete = completedAbcPrefix(raw);
-            if (complete.len > 0) {
-                abc_out = try std.mem.concat(a, u8, &.{ complete, "\n" });
-                music_text = try std.mem.concat(arena, u8, &.{ chat, plan_text, "\n<abc>\n", complete, "\n</abc>\n\n" });
-            } else {
-                const without_abc = try chatPrompt(arena, user, false);
-                music_text = try std.mem.concat(arena, u8, &.{ without_abc, plan_text, "\n\n" });
-            }
-        }
+        abc_tokens = ids.items.len;
+        const raw = try m.tok.decode(arena, ids.items, false);
+        const done = try finalizeAbc(a, arena, abc_stop, raw, chat, user, plan_text);
+        abc_out = done.abc_out;
+        music_text = done.music_text;
+        abc_ns = @intCast(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t_abc0);
     } else {
         music_text = try std.mem.concat(arena, u8, &.{ chat, plan_text, "\n\n" });
     }
 
-    // The music: 25 codes a second on the music head, the reference's budget (the request's duration, else the cap).
+    // The music: 25 codes a second on the music head, bounded by the request's duration and remaining LM context.
     const music_prefix = try m.tok.encode(arena, music_text);
-    const limit = try musicBudget(req.duration orelse MAX_DURATION_SECONDS);
+    const limit = try musicLimit(req.duration, music_prefix.len);
     ids.clearRetainingCapacity();
     _ = try sample(m, a, music_prefix, &ids, .music, Sampling.music, limit, req.seed +% 1, &keepNone, false, null, "music", tick);
     if (ids.items.len == 0) return error.NoMusic;
@@ -1349,7 +1395,17 @@ pub fn compose(m: *const lm_mod.Lm, a: std.mem.Allocator, req: Request, tick: Ti
 
     const language = ditLanguage(plan.language, req.lyrics, req.vocal_language);
     const cond = try formatCondition(a, plan.caption orelse strip(req.caption), req.lyrics, plan, seconds, language);
-    return .{ .codes = codes, .caption = cond.caption, .lyrics = cond.lyrics, .abc = abc_out, .seconds = seconds, .plan_tokens = plan_tokens, .plan_ns = plan_ns };
+    return .{
+        .codes = codes,
+        .caption = cond.caption,
+        .lyrics = cond.lyrics,
+        .abc = abc_out,
+        .seconds = seconds,
+        .plan_tokens = plan_tokens,
+        .plan_ns = plan_ns,
+        .abc_tokens = abc_tokens,
+        .abc_ns = abc_ns,
+    };
 }
 
 // ── tests ──
@@ -1399,6 +1455,11 @@ test "acemusic stages: completedAbcPrefix and scoreMetas match reference rules" 
     try testing.expectEqualStrings("", completedAbcPrefix("X:1\nT:\n"));
     try testing.expectEqualStrings("", completedAbcPrefix("K:C\n% comment |\n\"C|G\"\n"));
 
+    try testing.expectEqualStrings("X:1\nM:4/4\nK:C\nC4D4E4F4|", validateScore("  X:1\nM:4/4\nK:C\nC4D4E4F4|trailing ").ok);
+    try testing.expectEqualStrings("'abc' needs a K: header and at least one complete bar", validateScore("X:1\nT:\n").err);
+    try testing.expectEqualStrings("'abc' must not contain '</abc>'", validateScore("X:1\nK:C\nC4|</abc>\nD4|").err);
+    try testing.expectEqualStrings("'abc' must not contain '<|im_end|>'", validateScore("X:1\nK:C\nC4|<|im_end|>\nD4|").err);
+
     const m1 = try scoreMetas(a, complete);
     try testing.expectEqualStrings("B♭ major", m1.keyscale.?);
     try testing.expectEqualStrings("4", m1.timesignature.?);
@@ -1411,6 +1472,33 @@ test "acemusic stages: completedAbcPrefix and scoreMetas match reference rules" 
 
     const m3 = try scoreMetas(a, "K:Ddor\nQ:0/4=120\n");
     try testing.expect(m3.keyscale == null and m3.timesignature == null and m3.bpm == null);
+    const m4 = try scoreMetas(a, "Q:10/1=1e308\n");
+    try testing.expect(m4.bpm == null);
+    const m5 = try scoreMetas(a, "Q:1/1000000=1e-320\n");
+    try testing.expect(m5.bpm == null);
+
+    // musicLimit clamps auto-duration to remaining LM context so long ABC scores never hit ContextFull.
+    try testing.expectEqual(@as(usize, @intCast(lm_mod.CONTEXT)) - 10000 - @as(usize, @intCast(DRAFT_MUSIC + 2)), try musicLimit(null, 10000));
+    try testing.expectEqual(@as(usize, 1500), try musicLimit(60, 10000));
+    try testing.expectError(error.ContextFull, musicLimit(null, @intCast(lm_mod.CONTEXT)));
+
+    // finalizeAbc covers closed </abc>, unclosed barline recovery, and fallback to use_abc: false.
+    const user = try userPrompt(a, "jazz", "");
+    const chat = try chatPrompt(a, user, true);
+    const plan_t = "<think>\nduration: 5\n</think>";
+    const closed_res = try finalizeAbc(testing.allocator, a, .text, "X:1\nK:C\nC4|\n</abc>extra", chat, user, plan_t);
+    defer if (closed_res.abc_out) |t| testing.allocator.free(t);
+    try testing.expectEqualStrings("X:1\nK:C\nC4|\n", closed_res.abc_out.?);
+    try testing.expect(std.mem.endsWith(u8, closed_res.music_text, "\n<abc>\nX:1\nK:C\nC4|\n</abc>\n\n"));
+
+    const rec_res = try finalizeAbc(testing.allocator, a, .limit, "X:1\nK:C\nC4|trailing", chat, user, plan_t);
+    defer if (rec_res.abc_out) |t| testing.allocator.free(t);
+    try testing.expectEqualStrings("X:1\nK:C\nC4|\n", rec_res.abc_out.?);
+    try testing.expect(std.mem.endsWith(u8, rec_res.music_text, "\n<abc>\nX:1\nK:C\nC4|\n</abc>\n\n"));
+
+    const fb_res = try finalizeAbc(testing.allocator, a, .limit, "no header here", chat, user, plan_t);
+    try testing.expect(fb_res.abc_out == null);
+    try testing.expect(std.mem.indexOf(u8, fb_res.music_text, "use_abc: false<|im_end|>") != null);
 }
 
 test "acemusic stages: endsWithStopText detects </abc> across token boundaries" {
@@ -1455,6 +1543,8 @@ test "acemusic stages: compose runs given score with header defaults and planned
     }, .{});
     defer cov.deinit(testing.allocator);
     try testing.expectEqualStrings("X:1\nM:6/8\nQ:3/8=60\nK:Bb\nC4D4E4|\n", cov.abc.?);
+    try testing.expectEqual(@as(usize, 0), cov.abc_tokens);
+    try testing.expectEqual(@as(u64, 0), cov.abc_ns);
     try testing.expect(std.mem.indexOf(u8, cov.caption, "- bpm: 90\n") != null);
     try testing.expect(std.mem.indexOf(u8, cov.caption, "- timesignature: 6\n") != null);
     try testing.expect(std.mem.indexOf(u8, cov.caption, "- keyscale: B♭ major\n") != null);
@@ -1475,7 +1565,7 @@ test "acemusic stages: compose runs given score with header defaults and planned
     try testing.expect(std.mem.indexOf(u8, overridden.caption, "- timesignature: 4\n") != null);
     try testing.expect(std.mem.indexOf(u8, overridden.caption, "- keyscale: D minor\n") != null);
 
-    // A score exceeding ABC_LIMIT tokens or containing a closing tag is refused before any forward.
+    // A score exceeding ABC_LIMIT tokens is refused before any forward.
     var over: std.ArrayList(u8) = .empty;
     defer over.deinit(testing.allocator);
     try over.appendSlice(testing.allocator, "X:1\nK:C\n");
@@ -1487,15 +1577,8 @@ test "acemusic stages: compose runs given score with header defaults and planned
         .duration = 5,
         .score = over.items,
     }, .{}));
-    try testing.expectError(error.BadScore, compose(m, testing.allocator, .{
-        .caption = "warm jazz",
-        .lyrics = "",
-        .seed = 3,
-        .duration = 5,
-        .score = "X:1\nK:C\nC4|</abc>\nD4|",
-    }, .{}));
 
-    // Planned use_abc without a given score emits the "abc" stage tick and completes cleanly.
+    // Planned use_abc without a given score emits the "abc" stage tick, times it separately, and completes cleanly.
     const Seen = struct {
         abc: usize = 0,
         fn step(ctx: ?*anyopaque, stage: []const u8, _: u32, _: u32) anyerror!void {
@@ -1512,7 +1595,10 @@ test "acemusic stages: compose runs given score with header defaults and planned
         .use_abc = true,
     }, .{ .ctx = &seen, .step = Seen.step });
     defer planned.deinit(testing.allocator);
-    try testing.expect(seen.abc > 0);
+    try testing.expect(seen.abc > 0 and seen.abc < 32);
+    try testing.expectEqual(seen.abc, planned.abc_tokens);
+    try testing.expect(planned.abc_ns > 0);
+    try testing.expect(planned.abc != null);
     try testing.expect(planned.codes.len > 0);
 }
 
@@ -1653,7 +1739,7 @@ test "acemusic stages: the pipelined device loop draws the host loop's plan and 
     const m = try lm_mod.Lm.load(testing.io, testing.allocator, try std.fs.path.join(arena.allocator(), &.{ root, "lm" }), 4, 2, mlx.gpuStream());
     defer m.deinit();
     const prefix = [_]u32{ 257, 10, 65, 66, 67, 258, 10 };
-    for ([_]struct { lm_mod.Head, Sampling, usize }{ .{ .music, Sampling.music, 120 }, .{ .full, Sampling.plan, 60 } }) |c| {
+    for ([_]struct { lm_mod.Head, Sampling, usize }{ .{ .music, Sampling.music, 120 }, .{ .full, Sampling.plan, 60 }, .{ .full, Sampling.abc, 60 } }) |c| {
         var got: [2]std.ArrayList(u32) = .{ .empty, .empty };
         defer for (&got) |*g| g.deinit(testing.allocator);
         for (&got, [_]bool{ true, false }) |*g, host| {

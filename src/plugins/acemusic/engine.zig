@@ -17,8 +17,6 @@ const log = @import("../../sdk/util/log.zig");
 pub const WEIGHT_BITS = 4;
 pub const LOOP_DEPTH = 2;
 
-pub const Task = enum { text2music, cover };
-
 pub const MusicRequest = struct {
     caption: []const u8,
     lyrics: []const u8 = "",
@@ -30,7 +28,6 @@ pub const MusicRequest = struct {
     timesignature: ?[]const u8 = null,
     vocal_language: []const u8 = "en",
     steps: u32 = 15,
-    task: Task = .text2music,
     use_abc: bool = false,
     abc: ?[]const u8 = null,
 };
@@ -124,8 +121,8 @@ pub const Engine = struct {
             .keyscale = req.keyscale,
             .timesignature = req.timesignature,
             .vocal_language = req.vocal_language,
-            .use_abc = req.use_abc or req.task == .cover,
-            .score = if (req.task == .cover) req.abc else null,
+            .use_abc = req.use_abc,
+            .score = req.abc,
         }, .{ .ctx = &report, .step = Report.lm });
         defer song.deinit(a);
         const t_music = now(io);
@@ -140,10 +137,15 @@ pub const Engine = struct {
         errdefer a.free(wav);
         const abc_out: ?[]u8 = if (song.abc) |t| try a.dupe(u8, t) else null;
         const t_end = now(io);
-        const music_ms = ms(t_music - t0) - ms(song.plan_ns);
+        const music_ms = ms(t_music - t0) - ms(song.plan_ns) - ms(song.abc_ns);
         const music_rate = @as(f64, @floatFromInt(song.codes.len)) * 1000.0 / @max(music_ms, 1e-3);
-        log.info("[acemusic] timing: plan {d} tok {d:.0} ms, music {d} tok {d:.1} tok/s, dit {d} evals {d:.0} ms, decode {d} chunks {d:.0} ms, master {d:.0} ms, total {d:.0} ms\n", .{
-            song.plan_tokens, ms(song.plan_ns),  song.codes.len,    music_rate,     req.steps + 1, ms(t_dit - t_music),
+        var abc_buf: [64]u8 = undefined;
+        const abc_field = if (song.abc_tokens > 0 or song.abc_ns > 0)
+            std.fmt.bufPrint(&abc_buf, "abc {d} tok {d:.0} ms, ", .{ song.abc_tokens, ms(song.abc_ns) }) catch ""
+        else
+            "";
+        log.info("[acemusic] timing: plan {d} tok {d:.0} ms, {s}music {d} tok {d:.1} tok/s, dit {d} evals {d:.0} ms, decode {d} chunks {d:.0} ms, master {d:.0} ms, total {d:.0} ms\n", .{
+            song.plan_tokens, ms(song.plan_ns), abc_field, song.codes.len, music_rate, req.steps + 1, ms(t_dit - t_music),
             report.chunks,    ms(t_dec - t_dit), ms(t_end - t_dec), ms(t_end - t0),
         });
         return .{ .wav = wav, .abc = abc_out };

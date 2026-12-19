@@ -85,13 +85,13 @@ fn parse(b: *const job.Body) union(enum) { ok: engine.MusicRequest, bad: Verdict
     inline for (.{ "cover_strength", "cover_noise_strength", "track_classes" }) |f| if (b.get(f) != null)
         return .{ .bad = bad("'" ++ f ++ "' is an ACE-Step field; ACE-Music-V1-Flash covers use symbolic ABC scores ('abc')") };
 
-    var task: engine.Task = .text2music;
+    var is_cover = false;
     if (b.get("task") != null) {
         const t = b.str("task") orelse return .{ .bad = bad("'task' must be \"text2music\" or \"cover\" on ACE-Music-V1-Flash") };
         if (std.mem.eql(u8, t, "text2music")) {
-            task = .text2music;
+            is_cover = false;
         } else if (std.mem.eql(u8, t, "cover")) {
-            task = .cover;
+            is_cover = true;
         } else {
             return .{ .bad = bad("'task' must be \"text2music\" or \"cover\" on ACE-Music-V1-Flash") };
         }
@@ -114,21 +114,16 @@ fn parse(b: *const job.Body) union(enum) { ok: engine.MusicRequest, bad: Verdict
         const s = b.str("abc") orelse return .{ .bad = bad("'abc' must be a string") };
         const trimmed = std.mem.trim(u8, s, " \t\r\n");
         if (trimmed.len > 0) {
-            if (task != .cover)
+            if (!is_cover)
                 return .{ .bad = bad("'abc' requires task \"cover\" on ACE-Music-V1-Flash") };
-            if (trimmed.len > stages.MAX_ABC_BYTES)
-                return .{ .bad = bad("'abc' exceeds the 32 KiB / 8192-token score limit") };
-            if (std.mem.indexOf(u8, trimmed, "</abc>") != null)
-                return .{ .bad = bad("'abc' must not contain '</abc>'") };
-            if (std.mem.indexOf(u8, trimmed, "<|im_end|>") != null)
-                return .{ .bad = bad("'abc' must not contain '<|im_end|>'") };
-            if (stages.completedAbcPrefix(trimmed).len == 0)
-                return .{ .bad = bad("'abc' needs a K: header and at least one complete bar") };
-            abc_opt = trimmed;
+            abc_opt = switch (stages.validateScore(trimmed)) {
+                .ok => |complete| complete,
+                .err => |why| return .{ .bad = Verdict.named(.unsupported, why) },
+            };
         }
     }
 
-    if (task == .cover and abc_opt == null)
+    if (is_cover and abc_opt == null)
         return .{ .bad = bad("task \"cover\" needs an ABC score in 'abc'") };
 
     var req: engine.MusicRequest = .{
@@ -137,8 +132,7 @@ fn parse(b: *const job.Body) union(enum) { ok: engine.MusicRequest, bad: Verdict
         .seed = b.uint("seed") orelse 42,
         .vocal_language = b.str("vocal_language") orelse "en",
         .steps = config.DEFAULT_STEPS,
-        .task = task,
-        .use_abc = use_abc or task == .cover,
+        .use_abc = use_abc,
         .abc = abc_opt,
     };
     if (b.get("duration_seconds") != null) {
@@ -176,12 +170,11 @@ fn step(ep: *anyopaque, r: *const abi.Request, progress: *const abi.Progress) ca
         .bad => |v| return v,
     };
     log.info("[acemusic] generating task={s} seed={d} steps={d} duration={?d} lyrics={d}ch use_abc={}\n", .{
-        @tagName(req.task), req.seed, req.steps, req.duration_seconds, req.lyrics.len, req.use_abc,
+        if (req.abc != null) "cover" else "text2music", req.seed, req.steps, req.duration_seconds, req.lyrics.len, req.use_abc,
     });
     const out = self.e.generate(gpa, req, job.progressOf(progress)) catch |err| return switch (err) {
         error.Cancelled => job.client_left,
-        error.BadScore => bad("'abc' needs a K: header and at least one complete bar"),
-        error.ScoreTooLong => bad("'abc' exceeds the 32 KiB / 8192-token score limit"),
+        error.ScoreTooLong => Verdict.named(.unsupported, stages.SCORE_TOO_LONG_MSG),
         error.NoPlan => Verdict.refuse(.failed, "the model did not write a usable song plan in 5 tries (try another seed)"),
         error.NoMusic => Verdict.refuse(.failed, "the model wrote no music tokens (try another seed)"),
         else => job.failure(err, "music generation failed"),
@@ -303,11 +296,18 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
     for (0..3) |i| try towerLayer(&lm, lp, i, i == 1, 0, true);
     try lm.fill("model.language_model.norm.weight", .{}, &.{H}, .BF16, 0);
     {
-        // The tied table: "\n" points along channel 0, "</think>" far along it; music rows lean on channel 1.
+        // The tied table: "\n" -> "</think>" (closes the plan), then "</abc>" (closes the ABC stage);
+        // music rows lean on channel 1.
         const rows = try a.alloc(f32, vocab * H);
         @memset(rows, 0);
         rows['\n' * H] = 1;
-        rows[260 * H] = 10;
+        const chain = [_]usize{ 260, '<', '/', 'a', 'b', 'c', '>' };
+        var scale: f32 = 2;
+        for (chain, 0..) |tok, k| {
+            rows[tok * H + (if (k == 0) 0 else k + 1)] = scale;
+            if (k + 1 < chain.len) rows[tok * H + k + 2] = scale;
+            scale *= 2.5;
+        }
         var prng = std.Random.DefaultPrng.init(52);
         for (first_music..vocab) |r| {
             rows[r * H] = 0.5;
@@ -553,11 +553,10 @@ test "acemusic plugin: a request is validated before any forward, by name" {
     try testing.expectEqual(@as(u32, config.DEFAULT_STEPS), r.steps);
     try testing.expect(!r.use_abc);
 
-    var cov = job.Body.parse(testing.allocator, "{\"prompt\":\"jazz\",\"task\":\"cover\",\"abc\":\"X:1\\nM:4/4\\nK:C\\nC<D E>F|\"}").?;
+    var cov = job.Body.parse(testing.allocator, "{\"prompt\":\"jazz\",\"task\":\"cover\",\"abc\":\"X:1\\nM:4/4\\nK:C\\nC<D E>F|trailing\"}").?;
     defer cov.deinit();
     const cr = parse(&cov).ok;
-    try testing.expectEqual(engine.Task.cover, cr.task);
-    try testing.expect(cr.use_abc);
+    try testing.expect(!cr.use_abc);
     try testing.expectEqualStrings("X:1\nM:4/4\nK:C\nC<D E>F|", cr.abc.?);
 
     var big_json: std.ArrayList(u8) = .empty;

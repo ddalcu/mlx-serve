@@ -401,7 +401,7 @@ struct MusicGenView: View {
             Text("Score").font(.app(.headline).weight(.semibold))
             Picker("", selection: $plan) {
                 ForEach(MusicPlan.allCases, id: \.self) { p in
-                    Text(L10n.text(p.label)).font(.app(.body)).tag(p)
+                    Text(L10n.text(p.label)).tag(p)
                 }
             }
             .labelsHidden().pickerStyle(.segmented)
@@ -458,7 +458,7 @@ struct MusicGenView: View {
                 // selected — the whole point of #269.
                 ForEach(model.availableTasks, id: \.self) { t in
                     let decision: CoverWeightsFetch.Decision = (model.supportsSourceAudio && t == .cover) ? coverWeights : .ready
-                    Text(L10n.text(CoverWeightsFetch.modeLabel(t, decision: decision))).font(.app(.body)).tag(t)
+                    Text(L10n.text(CoverWeightsFetch.modeLabel(t, decision: decision))).tag(t)
                 }
             }
             .labelsHidden())
