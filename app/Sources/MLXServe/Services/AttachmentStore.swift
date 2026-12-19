@@ -152,7 +152,7 @@ enum AttachmentStore {
     /// read.
     ///
     /// These four are exactly what `decodeRgbOwned` handles: stb_image for
-    /// PNG/JPEG/GIF, then libwebp. There is no HEIC decoder anywhere in the
+    /// PNG/JPEG/GIF, then the WebP decoder. There is no HEIC decoder anywhere in the
     /// server and there is not going to be one.
     ///
     /// Answering nil rather than guessing is load-bearing twice over. The

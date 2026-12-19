@@ -26,8 +26,14 @@ pub fn eligible(batch: c_int, seq: c_int, hc: u32, hidden: u32, inject: mlx.mlx_
 }
 
 fn geometry(batch: c_int, seq: c_int) bool {
+    if (batch < 1 or seq < 1) return false;
+    const rows: i64 = @as(i64, batch) * seq;
+    if (rows > @as(i64, max_seq)) return false;
     if (seq == 1) return naxAvailable() and batch >= 8 and batch <= MAX_BATCH_ROWS;
-    return batch >= 1 and batch <= 2 and seq > 16 and seq <= @divTrunc(max_seq, batch);
+    if (batch >= 2 and batch <= MAX_BATCH_ROWS and seq <= 15) {
+        return if (naxAvailable()) rows >= 8 else rows > 16;
+    }
+    return batch <= 2 and seq > 16;
 }
 
 pub const Pending = struct { out: mlx.mlx_array, inj: mlx.mlx_array };

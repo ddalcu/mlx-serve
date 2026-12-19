@@ -5,8 +5,8 @@ const libs = @import("libs.zig");
 
 /// Hermetic Latent2RGB + JPEG tests. No MLX, no Homebrew — the only `zig build`
 /// graph that is valid on Linux (issue #208). The ARTIFACT is hermetic, the
-/// STEP is not a way around a missing mlx: `verifyBrewDeps` + `verifyMlxStage`
-/// run at configure time for every step, so on a Mac `lib/mlx/` must be staged
+/// STEP is not a way around a missing mlx: `verifyMlxStage`
+/// runs at configure time for every step, so on a Mac `lib/mlx/` must be staged
 /// before this builds. UBSan is off for stb (its bit shifts trip the sanitizer).
 pub fn addPreviewTest(b: *std.Build, target: std.Build.ResolvedTarget) void {
     const mod = b.createModule(.{
