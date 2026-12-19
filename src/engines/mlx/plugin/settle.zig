@@ -10,7 +10,7 @@ const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
 const Transformer = @import("../transformer.zig").Transformer;
 const Bound = @import("driver.zig").Bound;
 
-const MAX_GROUP = 64;
+const MAX_GROUP = @import("../../../sdk/bases/run.zig").MAX_BATCH_ROWS;
 
 /// The slot's id, given on its first served forward (ids start at 1; 0 = none yet).
 pub fn slotId(b: *Bound, ctx: *ForwardCtx) u32 {

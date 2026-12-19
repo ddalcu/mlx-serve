@@ -1,4 +1,5 @@
 const std = @import("std");
+const env = @import("../../env.zig");
 const crt = @import("../../sdk/util/crt.zig");
 const builtin = @import("builtin");
 const plugin_driver = @import("plugin/driver.zig");
@@ -573,6 +574,11 @@ pub const Transformer = struct {
     // engines/mlx/ssm/group.zig
     pub const mergeSsmAcrossSlots = @import("ssm/group.zig").mergeSsmAcrossSlots;
     pub const splitSsmToSlots = @import("ssm/group.zig").splitSsmToSlots;
+    /// True when a served plugin opted into keeping its MLX buffer pool warm across
+    /// back-to-back decode waves (`MLX_SERVE_PLUGIN_WARM_POOL=1`); still cleared on model unload.
+    pub fn hasWarmPluginPool(self: *const Transformer) bool {
+        return self.plugin != null and env.on(.MLX_SERVE_PLUGIN_WARM_POOL);
+    }
     pub const ssmGroupDrop = @import("ssm/group.zig").ssmGroupDrop;
     pub const ssmGroupRelease = @import("ssm/group.zig").ssmGroupRelease;
     pub const ssmBindBatched = @import("ssm/group.zig").ssmBindBatched;

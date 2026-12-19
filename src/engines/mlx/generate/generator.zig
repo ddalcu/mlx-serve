@@ -589,9 +589,15 @@ pub const Generator = struct {
         self.completion_tokens += n;
         self.step += n;
         if (shouldClearAllocatorCache(self.step, self.last_cache_clear_step, CACHE_CLEAR_INTERVAL)) {
-            _ = mlx.mlx_clear_cache();
+            if (!self.keepsWarmPool()) _ = mlx.mlx_clear_cache();
             self.last_cache_clear_step = self.step;
         }
+    }
+
+    /// True while a served plugin explicitly opted into keeping MLX's buffer pool warm
+    /// (`MLX_SERVE_PLUGIN_WARM_POOL=1`) instead of flushing mid-wave.
+    pub fn keepsWarmPool(self: *const Generator) bool {
+        return self.xfm.hasWarmPluginPool();
     }
     pub const hasPrePayloadConstraint = @import("../grammar/constraint.zig").hasPrePayloadConstraint;
     pub const takeConstraintSpan = @import("../grammar/constraint.zig").takeConstraintSpan;
@@ -1174,5 +1180,42 @@ test "Generator: syncThinkingTemperature switches temperature on think close and
     gen.syncThinkingTemperature();
     try testing.expectApproxEqAbs(@as(f32, 0.6), gen.sampling.temperature, 1e-6);
     try testing.expectEqual(@as(?usize, null), gen.thinkingTempBoundary(CLOSE, &.{ 7, 8 }));
+}
+
+test "Generator: keepsWarmPool gates strictly on opted-in warm plugin pools" {
+    const env = @import("../../../env.zig");
+    const plugin_driver = @import("../plugin/driver.zig");
+    const saved = env.override(.MLX_SERVE_PLUGIN_WARM_POOL, null);
+    defer saved.restore();
+
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: Transformer = undefined;
+    xfm.plugin = null;
+
+    var gen: Generator = undefined;
+    gen.xfm = &xfm;
+    gen.spec_cost_solo = true;
+
+    // Non-plugin: never skips clears, solo or batched, even with the env var set.
+    try testing.expect(!gen.keepsWarmPool());
+    gen.spec_cost_solo = false;
+    try testing.expect(!gen.keepsWarmPool());
+    env.set(.MLX_SERVE_PLUGIN_WARM_POOL, "1");
+    try testing.expect(!gen.keepsWarmPool());
+
+    // Plugin without env: preserves default 256-token clears whether solo or batched.
+    env.unset(.MLX_SERVE_PLUGIN_WARM_POOL);
+    xfm.plugin = &bound;
+    gen.spec_cost_solo = true;
+    try testing.expect(!gen.keepsWarmPool());
+    gen.spec_cost_solo = false;
+    try testing.expect(!gen.keepsWarmPool());
+
+    // Plugin with MLX_SERVE_PLUGIN_WARM_POOL=1: stays warm whether solo or batched.
+    env.set(.MLX_SERVE_PLUGIN_WARM_POOL, "1");
+    gen.spec_cost_solo = true;
+    try testing.expect(gen.keepsWarmPool());
+    gen.spec_cost_solo = false;
+    try testing.expect(gen.keepsWarmPool());
 }
 

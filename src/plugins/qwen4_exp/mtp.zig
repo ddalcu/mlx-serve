@@ -952,7 +952,8 @@ pub fn qwen4MtpForwardBatched(
     errdefer _ = mlx.mlx_array_free(h);
     try mlx.check(mlx.mlx_reshape(&h, x4, &[_]c_int{ b_dim, s_dim, hc * hidden }, 3, self.s));
 
-    var slot_ctxs: [MAX_BATCH_ROWS]ForwardCtx = undefined;
+    const slot_ctxs = try self.allocator.alloc(ForwardCtx, rows.len);
+    defer self.allocator.free(slot_ctxs);
     var slot_ptrs: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
     for (rows, 0..) |r, i| {
         slot_ctxs[i] = .{

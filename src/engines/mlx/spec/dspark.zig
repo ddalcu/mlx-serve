@@ -313,11 +313,15 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
     const max = plugin_driver.max_native_group;
     const m = gens.len;
     std.debug.assert(m >= 2 and m <= max);
-    var plans: [max]NativePlan = undefined;
-    var garbage: [max][spec_rounds.MAX_DRAFTS]u32 = undefined;
+    const xfm = gens[0].xfm;
+    const plans = try xfm.allocator.alloc(NativePlan, m);
+    defer xfm.allocator.free(plans);
+    const garbage = try xfm.allocator.alloc([spec_rounds.MAX_DRAFTS]u32, m);
+    defer xfm.allocator.free(garbage);
     var ctxs: [max]*ForwardCtx = undefined;
     var t1s: [max]u32 = undefined;
-    var asks: [max]plugin_driver.RoundAsk = undefined;
+    const asks = try xfm.allocator.alloc(plugin_driver.RoundAsk, m);
+    defer xfm.allocator.free(asks);
     for (gens, allocs, 0..) |gen, alloc, i| {
         try plugin_settle.activate(gen.xfm, &gen.ctx);
         const budget = @min(capAcceptedForTokenBudget(std.math.maxInt(u32), gen.completion_tokens, gen.max_tokens), abi.max_round_tokens - 1);
@@ -333,13 +337,13 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         t1s[i] = gen.next_token_id;
         asks[i] = ask;
     }
-    const xfm = gens[0].xfm;
     // The plugin's fused round accepts by the exact rule: a slot under the typical rule takes the split round.
     var typical = false;
     for (gens) |gen| typical = typical or (gen.dspark_stochastic and gen.dspark_typical != null);
     // Fused GPU-side draft tree + sampling + accept path (zero host-side dense prob scatter or mid-round sync).
     if (!typical and plugin_driver.nativeStepGroupAvail(xfm)) {
-        var step_asks = asks;
+        const step_asks = try xfm.allocator.dupe(plugin_driver.RoundAsk, asks);
+        defer xfm.allocator.free(step_asks);
         var copy_slices: [max][]const u32 = @splat(&.{});
         for (gens, allocs, 0..) |gen, alloc, i| {
             const budget = @min(capAcceptedForTokenBudget(std.math.maxInt(u32), gen.completion_tokens, gen.max_tokens), abi.max_round_tokens - 1);
@@ -357,16 +361,17 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
                 step_asks[i].copy = copy_slices[i];
             }
         }
-        var rounds_out: [max]abi.Round = undefined;
+        const rounds_out = try xfm.allocator.alloc(abi.Round, m);
+        defer xfm.allocator.free(rounds_out);
         const used_fused = blk: {
-            plugin_driver.nativeStepGroup(xfm, ctxs[0..m], t1s[0..m], step_asks[0..m], rounds_out[0..m]) catch |e| switch (e) {
+            plugin_driver.nativeStepGroup(xfm, ctxs[0..m], t1s[0..m], step_asks, rounds_out) catch |e| switch (e) {
                 error.PluginStepGroupUnsupported => break :blk false,
                 else => return e,
             };
             break :blk true;
         };
         if (used_fused) {
-            for (gens, allocs, rounds_out[0..m], out, 0..) |gen, alloc, r, *res, k| {
+            for (gens, allocs, rounds_out, out, 0..) |gen, alloc, r, *res, k| {
                 const tokens = try alloc.dupe(u32, r.tokens[0..r.n]);
                 errdefer alloc.free(tokens);
                 noteNative(gen, plans[k], r.rows -| 1, r.accepted);
@@ -377,9 +382,10 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         }
     }
     const vocab = xfm.config.vocab_size;
-    var verified: [max]plugin_driver.Verified = undefined;
-    try plugin_driver.nativeVerifyGroup(xfm, ctxs[0..m], t1s[0..m], asks[0..m], verified[0..m]);
-    defer for (verified[0..m]) |v| {
+    const verified = try xfm.allocator.alloc(plugin_driver.Verified, m);
+    defer xfm.allocator.free(verified);
+    try plugin_driver.nativeVerifyGroup(xfm, ctxs[0..m], t1s[0..m], asks, verified);
+    defer for (verified) |v| {
         _ = mlx.mlx_array_free(v.logits);
         if (v.law.ctx != null) _ = mlx.mlx_array_free(v.law);
     };
@@ -402,13 +408,16 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
             ng += 1;
         }
     }
-    var pend: [max]?PendingAccept = @splat(null);
-    defer for (pend[0..m]) |*p| if (p.*) |*x| x.deinit();
+    const pend = try xfm.allocator.alloc(?PendingAccept, m);
+    defer xfm.allocator.free(pend);
+    @memset(pend, null);
+    defer for (pend) |*p| if (p.*) |*x| x.deinit();
     // Sampled slots that filter alike send their rows through the filter as one block: it costs a sort a row and a fixed
     // price a call.
-    var params: [max]SamplingParams = undefined;
-    for (sampled[0..ns], params[0..ns]) |k, *x| x.* = gens[k].sampling;
-    const alike = ns > 0 and sampleRowsHomogeneous(params[0..ns]);
+    const params = try xfm.allocator.alloc(SamplingParams, ns);
+    defer xfm.allocator.free(params);
+    for (sampled[0..ns], params) |k, *x| x.* = gens[k].sampling;
+    const alike = ns > 0 and sampleRowsHomogeneous(params);
     var filtered: mlx.mlx_array = .{ .ctx = null };
     defer if (filtered.ctx != null) {
         _ = mlx.mlx_array_free(filtered);

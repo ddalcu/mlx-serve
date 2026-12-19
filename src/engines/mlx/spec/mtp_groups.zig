@@ -531,8 +531,10 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
     };
     var tick_sw = io_util.Stopwatch.init(group[0].legacy_gen.?.timer.io);
     var gens: [MAX_BATCH_GROUP]*generate_mod.Generator = undefined;
-    var chains: [MAX_BATCH_GROUP]generate_mod.Generator.MtpPreDraft = undefined;
-    var opens: [MAX_BATCH_GROUP]generate_mod.Generator.MtpRoundOpen = undefined;
+    const chains = try sch.allocator.alloc(generate_mod.Generator.MtpPreDraft, group.len);
+    defer sch.allocator.free(chains);
+    const opens = try sch.allocator.alloc(generate_mod.Generator.MtpRoundOpen, group.len);
+    defer sch.allocator.free(opens);
     var live: [MAX_BATCH_GROUP]*Slot = undefined;
     var n: usize = 0;
     var n_chain: usize = 0;
@@ -610,7 +612,8 @@ fn runBatchedMtpHeadTick(sch: *Scheduler, group: []*Slot) !void {
     const taken = n;
     n = 0;
     n_chain = 0;
-    var states: [MAX_BATCH_GROUP]generate_mod.Generator.MtpRoundState = undefined;
+    const states = try sch.allocator.alloc(generate_mod.Generator.MtpRoundState, taken);
+    defer sch.allocator.free(states);
     var vgens: [MAX_BATCH_GROUP]*generate_mod.Generator = undefined;
     var vlive: [MAX_BATCH_GROUP]*Slot = undefined;
     var vn: usize = 0;
@@ -780,13 +783,15 @@ fn runBatchedMtpTick(sch: *Scheduler, group: []*Slot) !void {
 /// GPU before anything is published.
 fn runBatchedMtpTickInner(sch: *Scheduler, group: []*Slot) !void {
     const allocator = sch.allocator;
-    var states: [MAX_BATCH_GROUP]Generator.MtpRoundState = undefined;
+    const states = try allocator.alloc(Generator.MtpRoundState, group.len);
+    defer allocator.free(states);
     var live: [MAX_BATCH_GROUP]*Slot = undefined;
     var n: usize = 0;
     defer for (states[0..n], live[0..n]) |*st, slot| {
         st.deinit(slot.allocator);
     };
-    var opens: [MAX_BATCH_GROUP]Generator.MtpRoundOpen = undefined;
+    const opens = try allocator.alloc(Generator.MtpRoundOpen, group.len);
+    defer allocator.free(opens);
     var open_slots: [MAX_BATCH_GROUP]*Slot = undefined;
     var open_n: usize = 0;
     defer for (opens[0..open_n], open_slots[0..open_n]) |*o, slot| {
@@ -822,7 +827,8 @@ fn runBatchedMtpTickInner(sch: *Scheduler, group: []*Slot) !void {
     }
     if (open_n > 0) {
         var gens: [MAX_BATCH_GROUP]*Generator = undefined;
-        var chains: [MAX_BATCH_GROUP]Generator.MtpPreDraft = undefined;
+        const chains = try allocator.alloc(Generator.MtpPreDraft, open_n);
+        defer allocator.free(chains);
         var depth: u32 = 0;
         for (opens[0..open_n], open_slots[0..open_n], 0..) |*o, slot, i| {
             gens[i] = &slot.legacy_gen.?;

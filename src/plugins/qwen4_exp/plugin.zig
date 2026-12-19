@@ -476,7 +476,8 @@ fn runBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     var caches: [MAX_BATCH_ROWS]SlotCaches = undefined;
     var offsets: [MAX_BATCH_ROWS]usize = undefined;
     var cpos: [MAX_BATCH_ROWS]u32 = undefined;
-    var ctxs: [MAX_BATCH_ROWS]ForwardCtx = undefined;
+    const ctxs = try gpa.alloc(ForwardCtx, n);
+    defer gpa.free(ctxs);
     var ptrs: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
     for (0..n) |i| {
         caches[i] = try slotCaches(m, f, i);
@@ -543,7 +544,8 @@ fn runBatchedVerify(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !voi
     var caches: [MAX_BATCH_ROWS]SlotCaches = undefined;
     var offsets: [MAX_BATCH_ROWS]usize = undefined;
     var cpos: [MAX_BATCH_ROWS]u32 = undefined;
-    var ctxs: [MAX_BATCH_ROWS]ForwardCtx = undefined;
+    const ctxs = try gpa.alloc(ForwardCtx, n);
+    defer gpa.free(ctxs);
     var ptrs: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
     for (0..n) |i| {
         caches[i] = try slotCaches(m, f, i);
@@ -592,7 +594,8 @@ fn forwardSettle(mp: *anyopaque, slots: abi.Span(u32), how: abi.Settle, tokens: 
 fn settleSlots(m: *Model, ids: []const u32, how: abi.Settle, tokens: []const u32) !void {
     if (ids.len > MAX_BATCH_ROWS) return error.PleGroupTooWide;
     var offs: [MAX_BATCH_ROWS]usize = @splat(0);
-    var ctxs: [MAX_BATCH_ROWS]ForwardCtx = undefined;
+    const ctxs = try gpa.alloc(ForwardCtx, ids.len);
+    defer gpa.free(ctxs);
     var ptrs: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
     var recs: [MAX_BATCH_ROWS]*Rec = undefined;
     var n: usize = 0;
