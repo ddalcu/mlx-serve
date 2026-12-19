@@ -32,6 +32,23 @@ pub fn isMeasured(major: usize, _: usize) bool {
     return major == 12;
 }
 
+/// GB10 changes the output and down reductions at 17..64 rows, gate and up at 65..96.
+/// Keep a short batch whole there. For a longer batch trim only as far as the original reduction allows.
+pub fn projectionRows(texts: usize, rows: usize) usize {
+    if (rows > 16 and rows <= 96) return rows;
+    if (texts > 16 and texts <= 96) return 97;
+    return texts;
+}
+
+test "embed_device: a long batch of 17 to 96 texts trims to the first safe matmul height" {
+    for ([_]usize{ 17, 32, 33, 64, 65, 96 }) |n| {
+        try std.testing.expectEqual(97, projectionRows(n, n * 232));
+    }
+    try std.testing.expectEqual(16, projectionRows(16, 3712));
+    try std.testing.expectEqual(128, projectionRows(128, 29696));
+    try std.testing.expectEqual(80, projectionRows(16, 80));
+}
+
 test "embed_device: compute capability 12.0 and 12.1 are measured devices; a CPU stream never is" {
     try std.testing.expect(isMeasured(12, 1));
     try std.testing.expect(isMeasured(12, 0));

@@ -651,3 +651,29 @@ test "qwen3 plugin: a qwen3_moe pack through the driver (legacy ModelConfig) equ
     defer p.close();
     try served.expectSolo(&p);
 }
+
+test "qwen3_cuda: forward_pooled keeps every hidden bit at the selected rows, including a trim to 97" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!@import("../../sdk/blocks/embed_device.zig").measured(fixture.stream())) return error.SkipZigTest;
+    for ([_]bool{ true, false }) |tied| {
+        var l: Loose = undefined;
+        try l.open(.{ .last_token_pooling = true, .tied = tied, .omit_head = true }, 0x3e07);
+        defer l.close();
+        try testing.expect(driver.servesPooled(&l.xfm));
+        inline for (.{ 2, 17 }) |n| {
+            var g = ops.Graph.init(testing.allocator, l.xfm.s);
+            defer g.deinit();
+            var ids: [n * 6]i32 = undefined;
+            var rows: [n]i32 = undefined;
+            for (&ids, 0..) |*id, i| id.* = @intCast(i + 1);
+            for (&rows, 0..) |*row, i| row.* = @intCast(i * 6 + 5 - i % 4);
+            const input = try g.fromSlice(i32, &ids, &.{ n, 6 });
+            const index = try g.fromSlice(i32, &rows, &.{n});
+            const full = try g.adopt(try l.xfm.forwardEmbeddingMasked(input, null, null));
+            const width = ops.shape(full)[2];
+            const expected = try g.take(try g.reshape(full, &.{ n * 6, width }), index, 0);
+            const trimmed = try g.adopt(try l.xfm.forwardEmbeddingPooled(input, null, null, index));
+            try ops.expectBitEqual(trimmed, try g.reshape(expected, &.{ n, 1, width }));
+        }
+    }
+}

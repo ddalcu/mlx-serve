@@ -1250,6 +1250,13 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     return xfm;
 }
 
+/// Whether the model's plugin runs a pooled encoder batch (`EmbedHooks.forward_pooled`).
+pub fn servesPooled(xfm: *const Transformer) bool {
+    const b = xfm.plugin orelse return false;
+    const e = b.table.embed orelse return false;
+    return e.forwardPooledOf() != null;
+}
+
 /// The bytes the model's load added as row padding (`EmbedHooks.padded_bytes`); 0 where the plugin reports none.
 pub fn paddedBytes(xfm: *const Transformer) u64 {
     const b = xfm.plugin orelse return 0;
@@ -2317,7 +2324,8 @@ fn forwardEncoderBatch(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids
         .eval_every = evalEvery(&xfm.config, b.positions, rows, rows, false),
     };
     var out: abi.ForwardOut = .{};
-    const v = b.table.forward(b.model, &f, &out);
+    const pooled = if (ctx.pool_rows == null) null else if (b.table.embed) |e| e.forwardPooledOf() else null;
+    const v = if (pooled) |fwd| fwd(b.model, &f, .{ .ctx = ctx.pool_rows.?.ctx }, &out) else b.table.forward(b.model, &f, &out);
     if (!v.isOk()) {
         freeOut(&out, &.{});
         log.err("[plugin] {s}: embedding batch failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });

@@ -59,7 +59,7 @@ pub const table = abi.ModelTable{
     .forward = &forward,
     .cache = &.{},
     .spec = &.{ .trunk_weight = &trunkWeight },
-    .embed = &.{ .padded_bytes = &paddedBytes },
+    .embed = &.{ .padded_bytes = &paddedBytes, .forward_pooled = &forwardPooled },
     .weights = &.{ .keep_key = &keepKey },
     .dist = &.{ .plan = &bases.span.planByEngine, .serve = &distServe, .supports_pipeline = &supportsPipeline },
 };
@@ -432,6 +432,17 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
 fn paddedBytes(mp: *anyopaque) callconv(.c) u64 {
     const m: *const Loaded = @ptrCast(@alignCast(mp));
     return m.pad_bytes;
+}
+
+/// `forward` for a last-token-pooled encoder batch (`EmbedHooks.forward_pooled`).
+fn forwardPooled(mp: *anyopaque, f: *const abi.Forward, pool_rows: abi.Array, out: *abi.ForwardOut) callconv(.c) Verdict {
+    const m: *Loaded = @ptrCast(@alignCast(mp));
+    if (f.logits != .none) return Verdict.refuse(.unsupported, "a pooled forward returns hidden rows only");
+    if (!abi.declaresMode(m.caps, f.mode)) return Verdict.refuse(.unsupported, "forward mode not declared");
+    return switch (m.body) {
+        .dense => |*d| run_mod.tableForwardPooled(Dense, &d.base, f, pool_rows, out),
+        .moe => |*e| run_mod.tableForwardPooled(Moe, &e.base, f, pool_rows, out),
+    };
 }
 
 /// The tiny pack the conformance suite runs: two layers, width 64, seeded random f32 weights.
