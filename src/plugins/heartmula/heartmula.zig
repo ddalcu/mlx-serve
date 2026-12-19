@@ -60,6 +60,10 @@ const HOP_SAMPLES: usize = 1228800;
 const OVLP_SAMPLES: usize = WIN_SAMPLES - HOP_SAMPLES;
 /// Frames between host reads of the codes (the EOS check); the frames between ride the GPU unsynced.
 const EOS_POLL: usize = 8;
+/// Frames left in flight while the older ones are read: a read of the newest frame drained the GPU's queue
+/// every EOS_POLL frames (0.5 s of a 60 s song on an RTX 5060 Ti). A song can run this many frames past its
+/// EOS before the host sees it; those frames are dropped, so the codes kept are the same.
+const POLL_LAG: usize = EOS_POLL;
 
 // ════════════════════════════════════════════════════════════════════════
 // Config
@@ -1220,8 +1224,10 @@ pub const Engine = struct {
             g.drop(h);
             h = next;
             try pending.append(a, codes);
-            if (pending.items.len == EOS_POLL or i + 1 == max_frames) {
-                for (pending.items) |pc| {
+            const last = i + 1 == max_frames;
+            if (pending.items.len == EOS_POLL + POLL_LAG or last) {
+                const n = if (last) pending.items.len else EOS_POLL;
+                for (pending.items[0..n]) |pc| {
                     const host = try readCodes(pc);
                     // the prompt's frame is never checked (the reference appends it unconditionally)
                     if (out.items.len > 0 and endsSong(host, self.cfg.audio_eos_id)) {
@@ -1230,8 +1236,10 @@ pub const Engine = struct {
                     }
                     try out.append(a, host);
                 }
-                for (pending.items) |pc| g.drop(pc);
-                pending.clearRetainingCapacity();
+                const used = if (done) pending.items.len else n;
+                for (pending.items[0..used]) |pc| g.drop(pc);
+                std.mem.copyForwards(A, pending.items[0 .. pending.items.len - used], pending.items[used..]);
+                pending.shrinkRetainingCapacity(pending.items.len - used);
             }
         }
         if (progress) |pr| pr.emit("song", @intCast(out.items.len * FRAME_MS / 1000), 0);
