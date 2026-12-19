@@ -1379,9 +1379,10 @@ const Router = struct {
         if (self.mode == .softmax_gate and tg < 64) return null;
         const rows: c_int = @intCast(shape.rows);
         const fold = self.fh > 0;
-        // The fold's own window, mirroring moeRouterTopK's decline: rows > 8,
-        // K outside [256, 16 * N), N < 4 or >= 1024.
-        if (fold and (rows > 8 or e < 4 or e >= 1024 or self.fh < 256 or self.fh >= 16 * shape.k)) return null;
+        // The fold's own window, mirroring moeRouterTopK's decline: a single
+        // row and every width on NAX, rows > 8, K outside [256, 16 * N),
+        // N < 4 or >= 1024.
+        if (fold and (rows < 2 or rows > 8 or device_mod.naxAvailable() or e < 4 or e >= 1024 or self.fh < 256 or self.fh >= 16 * shape.k)) return null;
         var g = metal.Geometry{ .grid = .{ tg, rows, if (fold) rk.ROUTER_FOLD_SLICES else 1 }, .tg = .{ tg, 1, 1 } };
         g.out(&.{ rows, k }, .uint32);
         g.out(&.{ rows, k }, self.out_dt);
@@ -1743,12 +1744,16 @@ fn registerRouter(set: *kc.Set) !void {
         r.out_dt = .float32;
         r.norm = false;
         try addRouter(set, r, "router f32 (kolibri1 logit + bias)", &.{ .{ .rows = 1, .n = 6, .k = 384 }, .{ .rows = 256, .n = 6, .k = 384 } }, "kolibriRoutingChain" ++ by_id);
-        // The logits fold at its production window: K = 2048, N = 256, through
-        // the verify rows. The k-tile's least edge (32) is past its 16*N window,
-        // so the shapes gate also sees it decline.
-        try addRouter(set, Router.initFold(a, .softmax, 2048), "router bf16 (softmax, folded K=2048 logits)", &.{ .{ .rows = 1, .n = 8, .k = 256 }, .{ .rows = 4, .n = 8, .k = 256 }, .{ .rows = 8, .n = 8, .k = 256 } }, "Matmul+moeRoutingChain" ++ by_id);
-        // FH % 128 != 0: the GEMV's K tail path.
-        try addRouter(set, Router.initFold(a, .softmax, 1500), "router bf16 (softmax, folded K=1500 logits)", &.{ .{ .rows = 1, .n = 8, .k = 128 }, .{ .rows = 8, .n = 8, .k = 128 } }, "Matmul+moeRoutingChain" ++ by_id);
+        // The logits fold at its production window: K = 2048, N = 256, the
+        // verify rows 2..8 — a single row declines on every device, and on
+        // NAX every width does, so the cases only register where they can
+        // engage. The k-tile's least edge (32) is past its 16*N window, so
+        // the shapes gate also sees it decline.
+        if (!device_mod.naxAvailable()) {
+            try addRouter(set, Router.initFold(a, .softmax, 2048), "router bf16 (softmax, folded K=2048 logits)", &.{ .{ .rows = 4, .n = 8, .k = 256 }, .{ .rows = 8, .n = 8, .k = 256 } }, "Matmul+moeRoutingChain" ++ by_id);
+            // FH % 128 != 0: the GEMV's K tail path.
+            try addRouter(set, Router.initFold(a, .softmax, 1500), "router bf16 (softmax, folded K=1500 logits)", &.{ .{ .rows = 8, .n = 8, .k = 128 } }, "Matmul+moeRoutingChain" ++ by_id);
+        }
     }
 }
 
