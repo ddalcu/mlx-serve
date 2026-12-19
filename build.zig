@@ -48,7 +48,7 @@ pub fn build(b: *std.Build) void {
 
     // `lint`, `lint-test`, `unit-closure`.
     lint.add(b);
-    // The macOS SDK and webp; on a macOS target, webp's version and the staged mlx are checked here, for every step.
+    // The macOS SDK; on a macOS target, the staged mlx is checked here, for every step.
     const host = config.Host.init(b, target);
     // `preview-test`: the hermetic JPEG / Latent2RGB tests, the only graph a Linux Cloud Agent can build. Native query:
     // it does not inherit the macOS 26.2 minos default_target.
@@ -72,5 +72,5 @@ pub fn build(b: *std.Build) void {
     // `vz-agent`, `vz-agent-host`; its host-side tests join `test`.
     standalone.addVzAgent(b, target, optimize, tests.host_step);
     // `ios-lib`, `ios-lib-sim`.
-    ios.add(b, graph.version, host.brew_prefix);
+    ios.add(b, graph.version);
 }

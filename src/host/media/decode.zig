@@ -40,7 +40,7 @@ pub fn resampleFilterFor(vp: chat_mod.VisionPreproc) qwen_vision.Filter {
 }
 
 /// A decoded source image as packed RGB8, owned by `allocator`. One owner and
-/// one free path — stb and libwebp buffers are copied out and released here, so
+/// one free path — stb and WebP buffers are copied out and released here, so
 /// callers that need the pixels for more than one pass (LFM2-VL's tiles) do not
 /// juggle three different deallocators.
 pub const DecodedRgb = struct {
@@ -60,14 +60,14 @@ pub fn decodeRgbOwned(allocator: std.mem.Allocator, encoded: []const u8, composi
     var w: c_int = 0;
     var h: c_int = 0;
     var channels: c_int = 0;
-    // stb first (JPEG/PNG/GIF first frame/BMP), then libwebp, both as RGBA so transparency is read one way.
+    // stb first (JPEG/PNG/GIF first frame/BMP), then WebP, both as RGBA so transparency is read one way.
     if (stb.stbi_load_from_memory(encoded.ptr, @intCast(encoded.len), &w, &h, &channels, 4)) |rgba| {
         defer stb.stbi_image_free(rgba);
         return fromRgba(allocator, rgba[0 .. @as(usize, @intCast(w)) * @as(usize, @intCast(h)) * 4], @intCast(w), @intCast(h), composite_alpha);
     }
-    const decoded = webp.WebPDecodeRGBA(encoded.ptr, encoded.len, &w, &h) orelse return null;
-    defer webp.WebPFree(decoded);
-    return fromRgba(allocator, decoded[0 .. @as(usize, @intCast(w)) * @as(usize, @intCast(h)) * 4], @intCast(w), @intCast(h), composite_alpha);
+    const decoded = webp.decodeRgbaAlloc(allocator, encoded) catch return null;
+    defer allocator.free(decoded.rgba);
+    return fromRgba(allocator, decoded.rgba, decoded.width, decoded.height, composite_alpha);
 }
 
 const media_lanes = 16;

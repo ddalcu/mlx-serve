@@ -83,9 +83,9 @@ sdk.blocks.attention.sdpa.nax_sdpa_avail_cache
 sdk.blocks.attention.sparse_block.decode.zero_place_arr
 sdk.blocks.dit.w8a8.signs_cache
 sdk.blocks.gdn.decode.k1_cache
-sdk.blocks.gdn.decode.k1f_cache
 sdk.blocks.gdn.decode.k1p_cache
 sdk.blocks.gdn.decode.k1s_cache
+sdk.blocks.gdn.decode.k1s_rb_cache
 sdk.blocks.gdn.decode.k1tr_cache
 sdk.blocks.gdn.decode.k2_cache
 sdk.blocks.hc.hc_decode2.env_enabled
@@ -118,6 +118,8 @@ host.registry.memory_ceiling.wired_limit_bytes_cached
 sdk.spec.mtp.mtp.top32_final_cached
 sdk.spec.mtp.mtp.top32_partial_cached
 sdk.blocks.linear.verify_projection.verify_wide_configs
+sdk.blocks.moe.gather_qmm_nax.mm_configs
+sdk.blocks.rope.qk_norm_rope.qk_fused_fires
 # foreign quant layouts an outside plugin registers in its own dylib; a server unit holds an empty copy
 sdk.quant.foreign.registry
 

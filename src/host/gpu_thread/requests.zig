@@ -249,7 +249,7 @@ test "takeMergeable: merges the contiguous run of same-model decision jobs withi
 }
 
 /// Phase A4: pixel data for a single image, decoded by the connection
-/// thread (CPU only — stb_image / libwebp). The inference thread wraps this
+/// thread (CPU only — stb_image / the WebP decoder). The inference thread wraps this
 /// in an `mlx_array` via `mlx_array_new_data` and runs the vision encoder.
 pub const VisionImagePixels = struct {
     /// Raw bytes holding float32 pixel data. Gemma: CHW (3 × H × W × 4). Qwen3-VL:
