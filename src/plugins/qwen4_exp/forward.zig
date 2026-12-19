@@ -2435,6 +2435,17 @@ const Qwen4LadderRig = struct {
         return .{ .logits = try qwen4ReadF32(testing.allocator, logits, x.s), .pending = pending };
     }
 
+    /// One MTP verify forward of `ids` (a few rows) on a deferred PLE leaf, at the verify ladder's own stride.
+    fn verifyStep(self: *Qwen4LadderRig, slot: *Slot, ids: mlx.mlx_array) !Step {
+        const x = self.fx.xfm();
+        var ctx: ForwardCtx = .{ .cache = @ptrCast(&self.fx.cache_bytes), .moe_seq_offset = &slot.off, .ssm_entries = &slot.entries, .capture_hidden = null, .vision_embeddings = null, .ple_defer = true, .spec_verify = true };
+        const logits = try x.forwardQwen4With(&ctx, ids);
+        defer _ = mlx.mlx_array_free(logits);
+        const pending = ctx.ple_pending != null;
+        try x.flushDeferredPle(&ctx);
+        return .{ .logits = try qwen4ReadF32(testing.allocator, logits, x.s), .pending = pending };
+    }
+
     fn prefill(self: *Qwen4LadderRig, sl: *Qwen4TestSlot, ids: []const i32) !void {
         const shape = [_]c_int{ 1, @intCast(ids.len) };
         const arr = mlx.mlx_array_new_data(@ptrCast(ids.ptr), &shape, 2, .int32);
@@ -2486,6 +2497,39 @@ test "qwen4 CUDA verify ladder: only the row count gates it" {
     try testing.expectEqual(0, cudaVerifyLadder(4, false));
     try testing.expectEqual(0, cudaVerifyLadder(1, true));
     try testing.expectEqual(0, cudaVerifyLadder(9, true));
+}
+
+test "qwen4 CUDA verify ladder: lazy host-PLE ids are evaluated, not skipped; logits bit-identical to host-ready ids" {
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    standin.qwen4_standin_override = .{ .gdn = true, .attn = true, .mlp = true, .hc = true };
+    defer standin.qwen4_standin_override = null;
+    var rig: Qwen4LadderRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var ready = Qwen4LadderRig.Slot.init();
+    defer ready.deinit();
+    var lazy = Qwen4LadderRig.Slot.init();
+    defer lazy.deinit();
+    const ids = pleArmIds(&[_]u32{ 11, 42, 7, 5 }, 1);
+    defer _ = mlx.mlx_array_free(ids);
+
+    gather_qmv.decode_ladder_engaged = false;
+    const want = try rig.verifyStep(&ready, ids);
+    defer testing.allocator.free(want.logits);
+    try testing.expect(!want.pending);
+    try testing.expect(gather_qmv.decode_ladder_engaged);
+
+    const zero = mlx.mlx_array_new_int(0);
+    defer _ = mlx.mlx_array_free(zero);
+    var lazy_ids = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(lazy_ids);
+    try mlx.check(mlx.mlx_add(&lazy_ids, ids, zero, rig.fx.xfm().s));
+    gather_qmv.decode_ladder_engaged = false;
+    const got = try rig.verifyStep(&lazy, lazy_ids);
+    defer testing.allocator.free(got.logits);
+    try expectLogitBitsEqual(want.logits, got.logits);
+    try testing.expect(!got.pending);
+    try testing.expect(gather_qmv.decode_ladder_engaged);
 }
 
 test "qwen4 decode ladder: serial decode keeps the default off; an explicit stride fills host ids first, skips lazy ones" {

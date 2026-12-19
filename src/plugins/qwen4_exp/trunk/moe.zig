@@ -76,6 +76,12 @@ fn qwen4MoeRowsArm(B: c_int, S: c_int, K: c_int, clamped: bool) bool {
         moeDecodeDispatchArm(1, B * S, K, false, clamped) == .rows;
 }
 
+/// Whether `rows` tokens of `k` routed pairs each take the sorted gather. GGUF banks on CUDA (`gguf_cuda`) read no shared
+/// tile, so a short verify block gains nothing from sorting its pairs.
+fn moeSortsPairs(rows: c_int, k: c_int, gate_scale: bool, gguf_cuda: bool) bool {
+    return (rows > 1 and !(gguf_cuda and rows <= 7)) or rows * k >= 64 or gate_scale;
+}
+
 pub fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
     const qp = self.quantParamsHinted(mw.router_w, mw.router_s, lastDim(router_x));
     return qm.qmatmulFor(router_x, mw.router_w, mw.router_s, mw.router_b, qp.bits, qp.group_size, qp.mode, if (self.solo_decode) .router else .standard, self.s);
@@ -471,9 +477,8 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     const total_inds: c_int = B * S * K;
     // A per-expert gate scale forces the sorted path (the fused decode kernels have nowhere to apply it).
     const has_gate_scale = mw.gate_expert_scale.ctx != null;
-    // A GGUF bank's gathers read no shared tile, so a short verify block gains nothing from sorting its pairs.
-    const gguf_rows = mlx.cudaAvailable() and B * S <= 7 and gate_qp.mode == .gguf and up_qp.mode == .gguf and down_qp.mode == .gguf;
-    const do_sort = (B * S > 1 and !gguf_rows) or total_inds >= 64 or has_gate_scale;
+    const gguf_cuda = mlx.cudaAvailable() and gate_qp.mode == .gguf and up_qp.mode == .gguf and down_qp.mode == .gguf;
+    const do_sort = moeSortsPairs(B * S, K, has_gate_scale, gguf_cuda);
     const no_idx = mlx.mlx_array{ .ctx = null };
 
     var down_out = mlx.mlx_array_new();
@@ -1440,6 +1445,17 @@ test "qwen4MoeRowsArm: accepts merged multi-slot verify shapes up to 8 rows" {
     try t.expect(!qwen4MoeRowsArm(2, 3, 8, true));
     gather_qmv_rows.moe_rows_fused_override = false;
     try t.expect(!qwen4MoeRowsArm(2, 3, 8, false));
+}
+
+test "moeSortsPairs: a short GGUF verify block on CUDA skips the sort; 8 rows, a gate scale or other banks keep it" {
+    const t = std.testing;
+    try t.expect(!moeSortsPairs(1, 8, false, false));
+    for (2..8) |r| {
+        try t.expect(!moeSortsPairs(@intCast(r), 8, false, true));
+        try t.expect(moeSortsPairs(@intCast(r), 8, false, false));
+        try t.expect(moeSortsPairs(@intCast(r), 8, true, true));
+    }
+    try t.expect(moeSortsPairs(8, 8, false, true));
 }
 
 test "moeNaxPromptBatched: covers 512-expert batched decode and batched verify, keeps solo verify off" {
