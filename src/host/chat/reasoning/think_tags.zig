@@ -16,6 +16,7 @@ const museThinkOpenerAt = @import("muse.zig").museThinkOpenerAt;
 const HARMONY_END_TAG = @import("harmony.zig").HARMONY_END_TAG;
 const HARMONY_RETURN_TAG = @import("harmony.zig").HARMONY_RETURN_TAG;
 const MUSE_EOM_TAG = @import("muse.zig").MUSE_EOM_TAG;
+const isMuseTemplate = @import("muse.zig").isMuseTemplate;
 const INKLING_MODEL_TAG = @import("inkling.zig").INKLING_MODEL_TAG;
 const INKLING_TEXT_TAG = @import("inkling.zig").INKLING_TEXT_TAG;
 const INKLING_END_TAG = @import("inkling.zig").INKLING_END_TAG;
@@ -629,7 +630,7 @@ pub fn noThinkTailSuffix(tpl: []const u8, rendered: []const u8, enable_thinking:
 /// the model may be about to make. A continuation always passes true — it is
 /// resuming prose by construction.
 pub fn contentChannelTail(tpl: []const u8, rendered: []const u8, allow_channel_commit: bool) []const u8 {
-    if (allow_channel_commit and std.mem.indexOf(u8, tpl, "reasoning_strength") != null and
+    if (allow_channel_commit and isMuseTemplate(tpl) and
         std.mem.endsWith(u8, rendered, "<|start|>assistant"))
     {
         return " to=user<|message|>";
@@ -640,7 +641,7 @@ pub fn contentChannelTail(tpl: []const u8, rendered: []const u8, allow_channel_c
         if (std.mem.endsWith(u8, rendered, INKLING_MODEL_TAG)) return INKLING_TEXT_TAG;
         if (std.mem.endsWith(u8, rendered, INKLING_END_TAG)) return INKLING_MODEL_TAG ++ INKLING_TEXT_TAG;
     }
-    const tail = std.mem.trimEnd(u8, rendered[rendered.len -| 64 ..], "\n\r\t ");
+    const tail = std.mem.trimEnd(u8, rendered[rendered.len -| 64..], "\n\r\t ");
     if (k2ThinkOpenerAt(tail)) |opener| {
         inline for (k2_think_openers) |o| {
             if (std.mem.eql(u8, opener, o)) return "</" ++ o[1..];

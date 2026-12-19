@@ -26,7 +26,9 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const strip = b.option(bool, "strip", "Omit debug info and Zig symbols from the mlx-serve executable");
 
     const version = b.option([]const u8, "version", "Version string") orelse config.readAppVersion(b) orelse "0.0.0-dev";
-    if (!windows and builtin.os.tag == .linux) @import("kit.zig").add(b, version, optimize, &.{});
+    if (!windows and builtin.os.tag == .linux) {
+        _ = @import("kit.zig").add(b, version, optimize, &.{});
+    }
     const mlx_c_version = b.option([]const u8, "mlx-c-version", "Pinned mlx-c version") orelse config.readMlxcPin(b) orelse "unknown";
 
     const build_options = b.addOptions();

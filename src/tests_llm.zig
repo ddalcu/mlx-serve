@@ -63,10 +63,6 @@ test {
     _ = @import("engines/mlx/plugin/proof.zig");
     _ = @import("plugins/qwen3_5/load_join_test.zig");
     _ = @import("plugins/glm5_next/load_join_test.zig");
-    _ = @import("plugins/qwen3/plugin.zig");
-    _ = @import("plugins/qwen3_5/plugin.zig");
-    _ = @import("plugins/qwen3_next/plugin.zig");
-    _ = @import("plugins/qwen3_asr/plugin.zig");
     _ = @import("plugins/nemotron_h/radio_vision.zig");
     _ = @import("plugins/muse_glimmer/vision.zig");
     _ = @import("plugins/lfm2/vision.zig");

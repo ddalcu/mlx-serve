@@ -512,7 +512,7 @@ test "hot-cache view: a model's cache leaving takes the view with it, to the def
     b.state = .unloaded;
     a.state = .unloaded;
     moveHotCacheViewOff(&sch, c);
-    try testing.expectEqual(@as(?*prefix_cache_mod.HotPrefixCache, null), sch.hot_prefix_cache);
+    try testing.expect(sch.hot_prefix_cache == null);
 }
 
 /// A heap cache the registry's teardown frees, as a load allocates one.

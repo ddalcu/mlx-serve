@@ -65,8 +65,8 @@ pub fn build(b: *std.Build) void {
     // `test-build`, `test`.
     const tests = macos.addUnitTests(&graph, plugin_names);
     // `kit`, and the kit's example plugins built from it as dylibs the unit tests load; its closure's tests join `test`.
-    kit.add(b, graph.version, graph.optimize, tests.runs);
-    kit.addTests(b, tests.host_step);
+    const kit_files = kit.add(b, graph.version, graph.optimize, tests.runs);
+    kit.addTests(b, tests.host_step, kit_files);
     // `check`.
     macos.addCheck(&graph, plugin_names);
     // `vz-agent`, `vz-agent-host`; its host-side tests join `test`.

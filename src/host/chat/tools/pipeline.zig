@@ -131,7 +131,11 @@ pub fn parseToolCallsForRequest(
     /// client-requested behavior, not a repair heuristic.
     allow_parallel: bool,
 ) !?[]chat_mod.ParsedToolCall {
-    var parsed_calls = try chat_mod.parseToolCalls(allocator, text);
+    // Muse plans its call inside the private to=self segment before making it: only the other segments call.
+    const stripped = try chat_mod.withoutMuseReasoning(allocator, text);
+    defer if (stripped) |t| allocator.free(t);
+    const src = stripped orelse text;
+    var parsed_calls = try chat_mod.parseToolCalls(allocator, src);
     // Heuristically-inferred raw-JSON calls must name a DECLARED tool — a
     // truncated data object ({"name": "George Washington", …}) is not a call.
     // Deliberately NOT gated on g_tool_autocorrect: this corrects our own
@@ -140,7 +144,7 @@ pub fn parseToolCallsForRequest(
         if (tools_json) |tj| parsed_calls = try chat_mod.filterInferredBySchema(allocator, c, tj);
     }
     var calls = parsed_calls orelse
-        (if (tools_json) |tj| try chat_mod.inferBareJsonToolCalls(allocator, text, tj) else null) orelse
+        (if (tools_json) |tj| try chat_mod.inferBareJsonToolCalls(allocator, src, tj) else null) orelse
         return null;
     if (!allow_parallel and calls.len > 1) {
         log.info("  parallel_tool_calls=false: clamping {d} parsed calls to the first\n", .{calls.len});
@@ -566,6 +570,32 @@ test "a call in a thought the template opened and the model never closed is not 
         try std.testing.expectEqual(@as(usize, 1), calls.len);
         try std.testing.expectEqualStrings("Bash", calls[0].name);
     }
+}
+
+test "parseToolCallsForRequest: an ATEM block planned in Muse's to=self reasoning is not a call" {
+    // Muse-Glimmer 1.5 4-bit packs write the call they plan inside the reasoning segment, then make it in the tool
+    // segment: one call, not two.
+    const allocator = std.testing.allocator;
+    const tools =
+        \\[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"units":{"type":"string"}},"required":["city"]}}}]
+    ;
+    const block = "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n" ++
+        "<atem:parameter name=\"units\">celsius</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+    const text = " to=self<|message|>Probably:\n\n" ++ block ++ "\n\nWe should do that.<|eom|>" ++
+        "<|start|>assistant to=commentary<|message|>Checking the weather.<|eom|>" ++
+        "<|start|>assistant to=get_weather<|message|>" ++ block;
+    const calls = (try parseToolCallsForRequest(allocator, text, tools, true)).?;
+    defer {
+        for (calls) |tc| {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        allocator.free(calls);
+    }
+    try std.testing.expectEqual(@as(usize, 1), calls.len);
+    try std.testing.expectEqualStrings("get_weather", calls[0].name);
+    // A plan alone, with no tool segment, calls nothing.
+    try std.testing.expect(try parseToolCallsForRequest(allocator, " to=self<|message|>Plan: " ++ block ++ "<|eom|><|start|>assistant to=user<|message|>Done.", tools, true) == null);
 }
 
 test "parseToolCallsForRequest: bare <invoke> string params keep their bytes (package.json class)" {
