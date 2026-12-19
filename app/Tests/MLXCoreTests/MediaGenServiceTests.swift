@@ -1762,4 +1762,42 @@ extension MediaGenServiceTests {
         XCTAssertEqual(lbody["lora_paths"] as? [String], ["/tmp/some.safetensors"])
         XCTAssertEqual(lbody["lora_scales"] as? [Double], [1.0])
     }
+
+    // MARK: - History shelf (click-to-preview)
+
+    /// Picking a shelf row is the SAME state change a finished generation
+    /// makes, so the pane's existing preview shows the old file.
+    func testShowHistoryItemPreviewsAnExistingFile() throws {
+        let dir = NSTemporaryDirectory() + "media-hist-\(UUID().uuidString)"
+        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(atPath: dir) }
+
+        let png = dir + "/one.png"
+        FileManager.default.createFile(atPath: png, contents: Data([0x89, 0x50]))
+        let image = ImageGenService()
+        image.showHistoryItem(png)
+        XCTAssertEqual(image.phase, .completed(path: png))
+
+        let mp4 = dir + "/one.mp4"
+        FileManager.default.createFile(atPath: mp4, contents: Data([0x00]))
+        let video = VideoGenService()
+        video.showHistoryItem(mp4)
+        XCTAssertEqual(video.phase, .completed(path: mp4))
+    }
+
+    /// A row whose file was cleaned out of the folder prunes itself instead
+    /// of pointing the preview at nothing.
+    func testShowHistoryItemPrunesAMissingFile() {
+        let missing = "/nonexistent/\(UUID().uuidString)"
+
+        let image = ImageGenService()
+        image.showHistoryItem(missing + ".png")
+        XCTAssertFalse(image.recent.contains(missing + ".png"))
+        if case .completed(let p) = image.phase { XCTAssertNotEqual(p, missing + ".png") }
+
+        let video = VideoGenService()
+        video.showHistoryItem(missing + ".mp4")
+        XCTAssertFalse(video.recent.contains(missing + ".mp4"))
+        if case .completed(let p) = video.phase { XCTAssertNotEqual(p, missing + ".mp4") }
+    }
 }
