@@ -328,7 +328,7 @@ jobs:
           [ -f "lib/llama/lib/libllama.dylib" ] && cp "lib/llama/lib/libllama.dylib" "$STAGING/lib/"
 
           # Sushi's engine (scripts/fetch-sushi.sh), dlopened as @rpath/libsushi_engine.dylib for STQ packs; the
-          # binary's @executable_path/lib rpath finds it here, and it finds sushi.metallib and libwebp beside it.
+          # binary's @executable_path/lib rpath finds it here, and it finds sushi.metallib beside it.
           cp lib/sushi/libsushi_engine.dylib lib/sushi/sushi.metallib "$STAGING/lib/"
 
           install_name_tool -change \

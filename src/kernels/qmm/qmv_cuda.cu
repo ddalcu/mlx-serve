@@ -16,23 +16,30 @@ for (int blk = b0; blk < b1; ++blk) {
   const int g = kb / GROUP;
   uint4 xv[4];
   for (int j = 0; j < 4; ++j) xv[j] = xrow ? msv_ld16(xr + kb + j * 8, al) : zero;
-  const uint4 q0 = r0 < n ? msv_ld16(w + ((size_t)r0 * k + kb) / 8, al) : zero;
-  const uint4 q1 = r1 < n ? msv_ld16(w + ((size_t)r1 * k + kb) / 8, al) : zero;
+  // A lane's 32 k are one 16-byte run at 4 bits, two at 8.
+  uint4 q0[2] = {zero, zero}, q1[2] = {zero, zero};
+  for (int j = 0; j < BITS / 4; ++j) {
+    if (r0 < n) q0[j] = msv_ld16(w + ((size_t)r0 * k + kb) * BITS / 32 + j * 4, al);
+    if (r1 < n) q1[j] = msv_ld16(w + ((size_t)r1 * k + kb) * BITS / 32 + j * 4, al);
+  }
   const float s0 = r0 < n ? static_cast<float>(scales[(size_t)r0 * groups + g]) : 0.f;
   const float c0 = r0 < n ? static_cast<float>(biases[(size_t)r0 * groups + g]) : 0.f;
   const float s1 = r1 < n ? static_cast<float>(scales[(size_t)r1 * groups + g]) : 0.f;
   const float c1 = r1 < n ? static_cast<float>(biases[(size_t)r1 * groups + g]) : 0.f;
   const uint32_t* xp = reinterpret_cast<const uint32_t*>(xv);
-  const uint32_t* p0 = reinterpret_cast<const uint32_t*>(&q0);
-  const uint32_t* p1 = reinterpret_cast<const uint32_t*>(&q1);
+  const uint32_t* p0 = reinterpret_cast<const uint32_t*>(q0);
+  const uint32_t* p1 = reinterpret_cast<const uint32_t*>(q1);
 #pragma unroll
   for (int s = 0; s < 8; ++s) {
-    const uint32_t w0 = p0[s / 2] >> ((s & 1) * 16), w1 = p1[s / 2] >> ((s & 1) * 16);
+    // Step s takes k = s*4 .. s*4+3 of the lane's run: half a word at 4 bits, a whole word at 8.
+    const uint32_t w0 = BITS == 4 ? p0[s / 2] >> ((s & 1) * 16) : p0[s];
+    const uint32_t w1 = BITS == 4 ? p1[s / 2] >> ((s & 1) * 16) : p1[s];
+    constexpr uint32_t MASK = (1u << BITS) - 1;
     float f0[4], f1[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      f0[i] = float((w0 >> (4 * i)) & 0xF) * s0 + c0;
-      f1[i] = float((w1 >> (4 * i)) & 0xF) * s1 + c1;
+      f0[i] = float((w0 >> (BITS * i)) & MASK) * s0 + c0;
+      f1[i] = float((w1 >> (BITS * i)) & MASK) * s1 + c1;
     }
     const uint32_t a[4] = {msv_pack2(f0[0], f0[1], tag), msv_pack2(f1[0], f1[1], tag),
                            msv_pack2(f0[2], f0[3], tag), msv_pack2(f1[2], f1[3], tag)};
