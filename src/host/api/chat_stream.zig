@@ -48,6 +48,7 @@ const requestHasCompany = @import("request_options.zig").requestHasCompany;
 const pickStreamMode = @import("request_options.zig").pickStreamMode;
 const StreamLogprobs = @import("logprobs.zig").StreamLogprobs;
 const sendSSEChunk = @import("../http/sse.zig").sendSSEChunk;
+const ChunkFramer = @import("../http/sse.zig").ChunkFramer;
 const sendSSEUsageChunk = @import("../http/sse.zig").sendSSEUsageChunk;
 const sendSSEPrefillProgressChunk = @import("../http/sse.zig").sendSSEPrefillProgressChunk;
 const SSE_ALLOW_HEADERS_DEFAULT = @import("../http/respond.zig").SSE_ALLOW_HEADERS_DEFAULT;
@@ -249,6 +250,10 @@ pub fn handleStreamingGeneration(
 
     const config = lm.config.?;
     const chat_id = nowMs(stream.io);
+    // The invariant part of every delta chunk (id, model, fingerprint,
+    // `"delta":{`) renders once here; each token's event then costs a copy.
+    var framer: ChunkFramer = try .init(allocator, chat_id, model_name);
+    defer framer.deinit();
 
     // Template-opened think block (Qwen 3.5/3.6): unclosed buffered output is
     // reasoning, never content (mirrors the non-streaming split policy).
@@ -343,7 +348,7 @@ pub fn handleStreamingGeneration(
     defer lps.deinit();
 
     // First chunk: role announcement
-    try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = "assistant", .content = "" }, null, null, null, .{ .logprobs_json = try lps.take() });
+    try framer.send(stream, .{ .role = "assistant", .content = "" }, null, null, null, .{ .logprobs_json = try lps.take() });
 
     // Buffer for stop sequence and tool call detection
     var text_buf = std.ArrayList(u8).empty;
@@ -555,7 +560,7 @@ pub fn handleStreamingGeneration(
                             if (reasoning_scan.reasoning(token_slab.items, opens_think and !think_closed)) |split_rc| {
                                 const rc = chat_mod.streamableReasoning(split_rc);
                                 while (chat_mod.nextUnstreamedCleanReasoning(rc, &reasoning_streamed)) |fresh| {
-                                    try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .reasoning_content = fresh }, null, null, null, .{});
+                                    try framer.send(stream, .{ .role = null, .content = null, .reasoning_content = fresh }, null, null, null, .{});
                                     reasoning_tokens_sent += 1;
                                     if (reasoning_budget >= 0 and reasoning_tokens_sent >= @as(usize, @intCast(reasoning_budget))) {
                                         budget_exhausted = true;
@@ -585,7 +590,7 @@ pub fn handleStreamingGeneration(
                         if (!budget_exhausted) {
                             if (split.reasoning_content) |rc| {
                                 while (chat_mod.nextUnstreamedCleanReasoning(rc, &reasoning_streamed)) |fresh| {
-                                    try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .reasoning_content = fresh }, null, null, null, .{});
+                                    try framer.send(stream, .{ .role = null, .content = null, .reasoning_content = fresh }, null, null, null, .{});
                                     reasoning_tokens_sent += countTextTokens(allocator, lm, tok, fresh);
                                 }
                             }
@@ -595,7 +600,7 @@ pub fn handleStreamingGeneration(
                         reasoning_streamed = 0;
                         if (split.content.len > 0) {
                             content_started = true;
-                            try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = split.content }, null, null, null, .{ .logprobs_json = try lps.take() });
+                            try framer.send(stream, .{ .role = null, .content = split.content }, null, null, null, .{ .logprobs_json = try lps.take() });
                         }
                         token_slab.clearRetainingCapacity();
                         token_lens.clearRetainingCapacity();
@@ -627,7 +632,7 @@ pub fn handleStreamingGeneration(
                                 continue;
                             }
                             content_started = true;
-                            try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = vis }, null, null, null, .{ .logprobs_json = try lps.take() });
+                            try framer.send(stream, .{ .role = null, .content = vis }, null, null, null, .{ .logprobs_json = try lps.take() });
                         }
                     },
                 }
@@ -659,7 +664,7 @@ pub fn handleStreamingGeneration(
                     if (m.pos > 0 and !budget_exhausted) {
                         var cur: usize = 0;
                         while (chat_mod.nextCleanReasoningChunk(think_buf.items[0..m.pos], &cur)) |chunk| {
-                            try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .reasoning_content = chunk }, null, null, null, .{});
+                            try framer.send(stream, .{ .role = null, .content = null, .reasoning_content = chunk }, null, null, null, .{});
                         }
                     }
                     const after = m.pos + m.len;
@@ -700,7 +705,7 @@ pub fn handleStreamingGeneration(
                                 const vis_content_after = chat_mod.streamContentLead(content_after, content_started);
                                 if (vis_content_after.len > 0) {
                                     content_started = true;
-                                    try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = vis_content_after }, null, null, null, .{ .logprobs_json = try lps.take() });
+                                    try framer.send(stream, .{ .role = null, .content = vis_content_after }, null, null, null, .{ .logprobs_json = try lps.take() });
                                 }
                             } else {
                                 lps.dropPending();
@@ -718,7 +723,7 @@ pub fn handleStreamingGeneration(
                         if (!budget_exhausted) {
                             var cur: usize = 0;
                             while (chat_mod.nextCleanReasoningChunk(think_buf.items[0..safe_len], &cur)) |chunk| {
-                                try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .reasoning_content = chunk }, null, null, null, .{});
+                                try framer.send(stream, .{ .role = null, .content = null, .reasoning_content = chunk }, null, null, null, .{});
                             }
                         }
                         chat_mod.consumePrefix(&think_buf, safe_len);
@@ -765,7 +770,7 @@ pub fn handleStreamingGeneration(
                 lps.dropPending();
             } else {
                 content_started = true;
-                try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = vis_token_text }, null, null, null, .{ .logprobs_json = try lps.take() });
+                try framer.send(stream, .{ .role = null, .content = vis_token_text }, null, null, null, .{ .logprobs_json = try lps.take() });
             }
         }
 
@@ -804,14 +809,14 @@ pub fn handleStreamingGeneration(
                 const tail_rc = if (!skipped_think_open) chat_mod.stripLeadingThinkOpenerForEos(think_buf.items) else think_buf.items;
                 var cur: usize = 0;
                 while (chat_mod.nextCleanReasoningChunk(tail_rc, &cur)) |chunk| {
-                    try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .reasoning_content = chunk }, null, null, null, .{});
+                    try framer.send(stream, .{ .role = null, .content = null, .reasoning_content = chunk }, null, null, null, .{});
                 }
             }
         } else {
             const vis_tail = chat_mod.streamContentLead(think_buf.items, content_started);
             if (vis_tail.len > 0) {
                 content_started = true;
-                try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = vis_tail }, null, null, null, .{ .logprobs_json = try lps.take() });
+                try framer.send(stream, .{ .role = null, .content = vis_tail }, null, null, null, .{ .logprobs_json = try lps.take() });
             }
         }
     }
@@ -856,7 +861,7 @@ pub fn handleStreamingGeneration(
                 const think_split = chat_mod.splitThinkBlock(gen_text, true, opens_think and !think_closed);
                 const end_rc = endReasoning(gen_text, think_split.reasoning_content, budget_exhausted, think_closed);
                 while (chat_mod.nextUnstreamedCleanReasoning(end_rc, &reasoning_streamed)) |reasoning| {
-                    try emitBudgetedChatReasoning(allocator, stream, lm, tok, chat_id, model_name, reasoning, reasoning_budget, &reasoning_tokens_sent);
+                    try emitBudgetedChatReasoning(allocator, stream, lm, tok, &framer, reasoning, reasoning_budget, &reasoning_tokens_sent);
                 }
             }
 
@@ -866,7 +871,7 @@ pub fn handleStreamingGeneration(
                 defer allocator.free(tc_id);
                 const first_delta = try streamToolCallDelta(allocator, i, tc_id, tc.name, tc.arguments);
                 defer allocator.free(first_delta);
-                try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .tool_calls_json = first_delta }, null, null, null, .{ .logprobs_json = try lps.take() });
+                try framer.send(stream, .{ .role = null, .content = null, .tool_calls_json = first_delta }, null, null, null, .{ .logprobs_json = try lps.take() });
             }
             finish_reason = toolCallFinishReason(finish_reason);
         } else {
@@ -886,7 +891,7 @@ pub fn handleStreamingGeneration(
                 // `budget_exhausted` means the cap was already streamed in full.
                 const end_rc = if (budget_exhausted) "" else think_split.reasoning_content orelse "";
                 while (chat_mod.nextUnstreamedCleanReasoning(end_rc, &reasoning_streamed)) |reasoning| {
-                    try emitBudgetedChatReasoning(allocator, stream, lm, tok, chat_id, model_name, reasoning, reasoning_budget, &reasoning_tokens_sent);
+                    try emitBudgetedChatReasoning(allocator, stream, lm, tok, &framer, reasoning, reasoning_budget, &reasoning_tokens_sent);
                 }
                 const tail_content = chat_mod.streamTailContent(flush_text, think_split, content_started);
                 if (tail_content.len > 0) {
@@ -897,7 +902,7 @@ pub fn handleStreamingGeneration(
                     // old behaviour rather than a wrong boundary.
                     lps.skipToContent(token_slab.items, tail_content);
                     content_started = true;
-                    try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = tail_content }, null, null, null, .{ .logprobs_json = try lps.take() });
+                    try framer.send(stream, .{ .role = null, .content = tail_content }, null, null, null, .{ .logprobs_json = try lps.take() });
                 } else {
                     // All reasoning, no content: those entries describe text the
                     // client never received.
@@ -931,8 +936,7 @@ fn emitBudgetedChatReasoning(
     stream: *Conn,
     lm: *LoadedModel,
     tok: *const Tokenizer,
-    chat_id: i64,
-    model_name: []const u8,
+    framer: *ChunkFramer,
     reasoning: []const u8,
     reasoning_budget: i32,
     reasoning_tokens_sent: *usize,
@@ -949,14 +953,14 @@ fn emitBudgetedChatReasoning(
             const truncated = try tok.decode(allocator, r_ids[0..remaining], false);
             defer allocator.free(truncated);
             if (truncated.len > 0) {
-                try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .reasoning_content = truncated }, null, null, null, .{});
+                try framer.send(stream, .{ .role = null, .content = null, .reasoning_content = truncated }, null, null, null, .{});
             }
             return;
         }
     } else {
         reasoning_tokens_sent.* = sent + countTextTokens(allocator, lm, tok, reasoning);
     }
-    try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = null, .reasoning_content = reasoning }, null, null, null, .{});
+    try framer.send(stream, .{ .role = null, .content = null, .reasoning_content = reasoning }, null, null, null, .{});
 }
 
 const StreamUsage = struct { prompt: u32, completion: u32, cached: u32, reasoning: u32 };

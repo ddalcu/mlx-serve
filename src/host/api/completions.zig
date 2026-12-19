@@ -69,9 +69,9 @@ const sendErrorResponse = @import("../http/errors.zig").sendErrorResponse;
 const utf8TrailingIncomplete = @import("format.zig").utf8TrailingIncomplete;
 const formatChatUsage = @import("format.zig").formatChatUsage;
 const formatPerfBracket = @import("format.zig").formatPerfBracket;
-const writeJsonString = @import("../../sdk/util/json_text.zig").write;
 const formatCompletionsLogprobs = @import("logprobs.zig").formatCompletionsLogprobs;
 const sendStreamKeepalive = @import("../http/sse.zig").sendStreamKeepalive;
+const TextChunkFramer = @import("../http/sse.zig").TextChunkFramer;
 
 /// The vocabulary a request's token ids index. An embedded engine's stub config keeps the
 /// default vocab; its ids are the engine's, and an id past its vocab aborts inside llama.cpp.
@@ -552,6 +552,11 @@ fn handleStreamingCompletion(
 ) !void {
     const cmpl_id = nowMs(stream.io);
     const created_ts = nowSecs(stream.io);
+    // The invariant part of every token chunk (id, created, model,
+    // fingerprint, `"text":` head) renders once here; each token's event
+    // then costs a copy, not a format pass.
+    var text_framer: TextChunkFramer = try .init(allocator, cmpl_id, created_ts, model_name);
+    defer text_framer.deinit();
     var timer = Stopwatch.init(stream.io);
 
     const stream_mode = pickStreamMode(enable_pld, enable_drafter, enable_mtp, lm.drafter != null, lm.dflash != null, mtpCapable(lm), sampling.shapesLogits(), logprobs_n, requestHasCompany());
@@ -689,26 +694,7 @@ fn handleStreamingCompletion(
         // Legacy `logprobs` is a sibling of `text` on the choice. OpenAI sends
         // `null` on a chunk that has none, never an absent key.
         const lp_field = (try lps.take()) orelse "null";
-        var stack_buf: [4096]u8 = undefined;
-        var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, allocator);
-        var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
-        defer out.deinit();
-        (struct {
-            fn write(w: *std.Io.Writer, id: i64, created: i64, model: []const u8, text: []const u8, lp: []const u8) std.Io.Writer.Error!void {
-                try w.print(
-                    \\{{"id":"cmpl-{d}","object":"text_completion.chunk","created":{d},"model":"{s}","system_fingerprint":"mlx-serve","choices":[{{"index":0,"text":
-                , .{ id, created, model });
-                try writeJsonString(w, text);
-                try w.print(",\"logprobs\":{s},\"finish_reason\":null}}]}}", .{lp});
-            }
-        }).write(&out.writer, cmpl_id, created_ts, model_name, token_text, lp_field) catch return error.OutOfMemory;
-
-        const chunk = out.written();
-        logHttpSseData(chunk);
-        try stream.writeAllNoFlush("data: ");
-        try stream.writeAllNoFlush(chunk);
-        try stream.writeAllNoFlush("\n\n");
-        try stream.flush();
+        try text_framer.send(stream, token_text, lp_field);
     }
 
     // Final chunk with finish_reason
