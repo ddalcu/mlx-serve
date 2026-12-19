@@ -16,6 +16,8 @@ const streamed = @import("../../sdk/weights/streamed.zig");
 const QuantParams = @import("../../sdk/quant/params.zig").QuantParams;
 const QuantMode = @import("../../sdk/quant/params.zig").QuantMode;
 const ld = @import("load.zig");
+const padded = @import("padded.zig");
+const log = @import("../../sdk/util/log.zig");
 const rope_scaling = @import("../../sdk/config/rope_scaling.zig");
 const scaled = @import("../../sdk/blocks/rope/scaled.zig");
 pub const config = @import("config.zig");
@@ -57,6 +59,7 @@ pub const table = abi.ModelTable{
     .forward = &forward,
     .cache = &.{},
     .spec = &.{ .trunk_weight = &trunkWeight },
+    .embed = &.{ .padded_bytes = &paddedBytes },
     .weights = &.{ .keep_key = &keepKey },
     .dist = &.{ .plan = &bases.span.planByEngine, .serve = &distServe, .supports_pipeline = &supportsPipeline },
 };
@@ -111,6 +114,8 @@ pub const Loaded = struct {
         moe: struct { base: bases.Model(Moe), layers: []Moe.Layer, routes: []compiled.Closure, angles: b.qk_rope.AngleCache = .{} },
     },
     owned: ld.Owned = .{},
+    /// The bytes the embedding joins added as row padding (`EmbedHooks.padded_bytes`).
+    pad_bytes: u64 = 0,
     /// The routed experts streamed from the pack (the `stream_experts` setting).
     experts: ?streamed.Streamed = null,
 
@@ -183,24 +188,84 @@ fn norm(m: *Loaded, r: *ld.Reader, comptime leaf: []const u8, i: usize) !Array {
     return a;
 }
 
+/// `norm`, as a fresh evaluated buffer (offset 0, aligned) where the q|k|v GEMM's epilogue reads it 16 bytes at a time.
+fn normFor(m: *Loaded, r: *ld.Reader, comptime leaf: []const u8, i: usize, fresh: bool) !Array {
+    if (!fresh) return norm(m, r, leaf, i);
+    var nb: [256]u8 = undefined;
+    const a = try r.need(try r.name(&nb, "layers.{d}." ++ leaf, .{i}));
+    defer _ = mlx.mlx_array_free(a);
+    const one = try padded.bf16One(r.s);
+    defer _ = mlx.mlx_array_free(one);
+    var y = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_multiply(&y, a, one, r.s));
+    try mlx.check(mlx.mlx_array_eval(y));
+    try m.owned.own(y);
+    return y;
+}
+
 fn loadDense(m: *Loaded, r: *ld.Reader, c: *const config.Config) !void {
     const d = &m.body.dense;
     d.layers = try gpa.alloc(Dense.Layer, c.span.count);
     const freqs = try ropeFreqs(m, c);
     const hidden = c.hidden_size;
     const q_rows = c.num_attention_heads * c.head_dim;
+    const join_dense = m.caps.embed_pads and padded.joinEnabled(r.s) and @import("weights_meta.zig").padsWeights(r, c);
+    const pad = if (join_dense) padded.rowPad(r.s) else 0;
     var nb: [256]u8 = undefined;
+    var nb2: [256]u8 = undefined;
+    var nb3: [256]u8 = undefined;
     for (d.layers, 0..) |*L, j| {
         const i = c.span.layer(j);
         var q = try r.proj(try r.name(&nb, "layers.{d}.self_attn.q_proj", .{i}), hidden);
         var k = try r.proj(try r.name(&nb, "layers.{d}.self_attn.k_proj", .{i}), hidden);
         var v = try r.proj(try r.name(&nb, "layers.{d}.self_attn.v_proj", .{i}), hidden);
-        const o = try r.proj(try r.name(&nb, "layers.{d}.self_attn.o_proj", .{i}), q_rows);
+        var o = try r.proj(try r.name(&nb, "layers.{d}.self_attn.o_proj", .{i}), q_rows);
         var gate = try r.proj(try r.name(&nb, "layers.{d}.mlp.gate_proj", .{i}), hidden);
         var up = try r.proj(try r.name(&nb, "layers.{d}.mlp.up_proj", .{i}), hidden);
-        const down = try r.proj(try r.name(&nb, "layers.{d}.mlp.down_proj", .{i}), c.intermediate_size);
-        const qkv = if (q.s.ctx != null) try ld.join(r, &m.owned, &.{ &q, &k, &v }) else b.linear.Joined{};
-        const gu = if (gate.s.ctx != null) try ld.join(r, &m.owned, &.{ &gate, &up }) else b.linear.Joined{};
+        var down = try r.proj(try r.name(&nb, "layers.{d}.mlp.down_proj", .{i}), c.intermediate_size);
+        var qkv = if (q.s.ctx != null) try ld.join(r, &m.owned, &.{ &q, &k, &v }) else b.linear.Joined{};
+        var gu = if (gate.s.ctx != null) try ld.join(r, &m.owned, &.{ &gate, &up }) else b.linear.Joined{};
+        const joined = join_dense and padded.eligible(&.{ &q, &k, &v, &o, &gate, &up, &down });
+        if (joined) {
+            // Dense joins (row-padded when asked), which serve prompt-width rows: an embedding forward.
+            if (i == 0) log.info("[qwen3] embedding pack: dense q|k|v and gate|up joined (row pad {d})\n", .{pad});
+            // Until the seven are owned, a failed reservation or join frees them here; the room reserved owns them.
+            errdefer for ([_]*Linear{ &q, &k, &v, &o, &gate, &up, &down }) |l| if (l.w.ctx != null) {
+                _ = mlx.mlx_array_free(l.w);
+                l.w = .{};
+            };
+            try m.owned.list.ensureUnusedCapacity(gpa, 2 + 4 + 7 * 4);
+            d.base.shared.embed_fused = true;
+            d.base.shared.row_pad = pad;
+            var held: [3]Array = undefined;
+            var qkv_w: [4]c_int = @splat(0);
+            padded.sourceOf(r.src, &.{ try r.name(&nb, "layers.{d}.self_attn.q_proj", .{i}), try r.name(&nb2, "layers.{d}.self_attn.k_proj", .{i}), try r.name(&nb3, "layers.{d}.self_attn.v_proj", .{i}) }, &held);
+            const qkv_lin = try padded.join(&.{ &q, &k, &v }, pad, &qkv_w, false, r.src, &held, r.s);
+            qkv = .{ .lin = qkv_lin, .widths = qkv_w };
+            try m.owned.own(qkv.lin.w);
+            try m.owned.own(qkv.lin.cuda_rows);
+            m.pad_bytes += padded.padBytes(&qkv_w, pad);
+            const il = @rem(c.intermediate_size, 128) == 0;
+            var gu_w: [4]c_int = @splat(0);
+            padded.sourceOf(r.src, &.{ try r.name(&nb, "layers.{d}.mlp.gate_proj", .{i}), try r.name(&nb2, "layers.{d}.mlp.up_proj", .{i}) }, held[0..2]);
+            const gu_lin = try padded.join(&.{ &gate, &up }, pad, &gu_w, il, r.src, held[0..2], r.s);
+            gu = .{ .lin = gu_lin, .widths = gu_w, .interleave8 = il };
+            try m.owned.own(gu.lin.w);
+            try m.owned.own(gu.lin.cuda_rows);
+            m.pad_bytes += padded.padBytes(&gu_w, pad);
+            var ow: [4]c_int = undefined;
+            if (pad > 0) for ([_]*Linear{ &o, &down }, [_][]const u8{ "self_attn.o_proj", "mlp.down_proj" }) |l, n| {
+                padded.sourceOf(r.src, &.{try r.name(&nb, "layers.{d}.{s}", .{ i, n })}, held[0..1]);
+                const whole = try padded.join(&.{l}, pad, &ow, false, r.src, held[0..1], r.s);
+                _ = mlx.mlx_array_free(whole.w);
+                l.cuda_rows = whole.cuda_rows;
+                try m.owned.own(l.cuda_rows);
+                m.pad_bytes += padded.padBytes(ow[0..1], pad);
+            };
+            // The CUDA GEMM (`gemm_bf16_cuda`) serves these projections at prompt width.
+            for ([_]*Linear{ &q, &k, &v, &o, &gate, &up, &down, &qkv.lin, &gu.lin }) |l| l.cuda_gemm = true;
+        }
         for ([_]Linear{ q, k, v, o, gate, up, down }) |l| try m.owned.linear(l);
         L.* = .{
             .input_norm = try norm(m, r, "input_layernorm.weight", i),
@@ -210,8 +275,8 @@ fn loadDense(m: *Loaded, r: *ld.Reader, c: *const config.Config) !void {
                 .k = k,
                 .v = v,
                 .o = o,
-                .q_norm = try norm(m, r, "self_attn.q_norm.weight", i),
-                .k_norm = try norm(m, r, "self_attn.k_norm.weight", i),
+                .q_norm = try normFor(m, r, "self_attn.q_norm.weight", i, joined),
+                .k_norm = try normFor(m, r, "self_attn.k_norm.weight", i, joined),
                 .qkv = qkv,
                 .geo = .{
                     .heads = @intCast(c.num_attention_heads),
@@ -362,6 +427,11 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
         .dense => |*d| run_mod.tableForward(Dense, &d.base, f, out),
         .moe => |*e| run_mod.tableForward(Moe, &e.base, f, out),
     };
+}
+
+fn paddedBytes(mp: *anyopaque) callconv(.c) u64 {
+    const m: *const Loaded = @ptrCast(@alignCast(mp));
+    return m.pad_bytes;
 }
 
 /// The tiny pack the conformance suite runs: two layers, width 64, seeded random f32 weights.

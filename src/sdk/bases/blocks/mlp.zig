@@ -9,6 +9,7 @@ const linear = @import("linear.zig");
 const row_exact = @import("row_exact.zig");
 const fused_act = @import("../../blocks/mlp/fused_activations.zig");
 const FUSED_ROWS_MAX_M = @import("../../blocks/linear/fused_rows.zig").FUSED_ROWS_MAX_M;
+const swiglu_cuda = @import("../../blocks/mlp/swiglu_cuda.zig");
 
 const Array = ops.Array;
 const Graph = ops.Graph;
@@ -49,11 +50,21 @@ pub const SwiGlu = struct {
 
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
         const g = c.g;
-        const joined = c.mode != .batched_rows and w.rows_joined and w.gu.built() and c.rows * c.slots <= FUSED_ROWS_MAX_M;
+        // A dense join (a row-padded embedding pack's) serves every width, its activation one CUDA kernel.
+        const dense_join = c.shared.embed_fused and w.gu.built() and w.gu.lin.s.ctx == null;
+        // An 8-row interleaved join leaves gate and up without weights of their own: it serves every mode.
+        const joined = w.gu.interleave8 or (c.mode != .batched_rows and w.rows_joined and w.gu.built() and (c.rows * c.slots <= FUSED_ROWS_MAX_M or dense_join));
         var gate: Array = undefined;
         var up: Array = undefined;
+        if (w.gu.interleave8) {
+            if (try linear.cudaGemm(x, w.gu.lin.w, .swiglu, g.s)) |act| return w.down.forward(g, try g.adopt(act));
+        }
         if (joined) {
-            const both = try w.gu.lin.forward(g, x);
+            const both = try w.gu.forward(g, x, &.{ w.gate.w, w.up.w });
+            if (dense_join and w.gu.widths[0] == w.gu.widths[1]) {
+                const layout: swiglu_cuda.Layout = if (w.gu.interleave8) .interleave8 else .halves;
+                if (try swiglu_cuda.joined(g.s, both, c.shared.row_pad, layout)) |act| return w.down.forward(g, try g.adopt(act));
+            }
             gate = try w.gu.part(g, both, 0);
             up = try w.gu.part(g, both, 1);
         } else {
