@@ -43,6 +43,7 @@ const ane = @import("../../sdk/ane/offload.zig");
 const S = mlx.mlx_stream;
 const Weights = model_mod.Weights;
 const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
+const mxfp8 = @import("../../sdk/blocks/linear/mxfp8_cuda.zig");
 const int8_attn = @import("../../sdk/blocks/dit/int8_attn.zig");
 const ops = @import("../../mlx/ops.zig");
 const snake_block = @import("../../sdk/blocks/vae/snake.zig");
@@ -995,12 +996,14 @@ fn buildCrossKv(e: *const Engine, allocator: std.mem.Allocator, cond: mlx.mlx_ar
 /// Pre-resolved linear weight for DiT hot loop (no per-step string formatting or map lookups).
 const LinWeight = union(enum) {
     w8: *const w8a8.Weight,
+    mx8: mxfp8.Weight,
     affine: struct { w: mlx.mlx_array, scales: mlx.mlx_array, biases: mlx.mlx_array, bits: u32, gs: u32, owned: bool },
     dense: struct { wt: mlx.mlx_array, owned: bool },
 
     fn deinit(self: *const LinWeight) void {
         switch (self.*) {
             .w8 => {},
+            .mx8 => |*m| m.deinit(),
             .affine => |a| if (a.owned) {
                 _ = mlx.mlx_array_free(a.w);
                 _ = mlx.mlx_array_free(a.scales);
@@ -1015,6 +1018,7 @@ const LinWeight = union(enum) {
     fn forward(self: *const LinWeight, x: mlx.mlx_array, s: S) !mlx.mlx_array {
         switch (self.*) {
             .w8 => |q| return w8a8.forward(x, q, s),
+            .mx8 => |*m| return mxfp8.forward(x, m, s),
             .affine => |a| {
                 // CUDA's tensor-core qmm takes bf16/f16 only: the f32 DiT stream would run its CUDA-core kernel.
                 if (mlx.mlx_array_dtype(x) == .float32 and !mlx.metalKernelsAvailable() and mlx.cudaAvailable()) {
@@ -1079,6 +1083,22 @@ const VaeConvT1 = struct {
         _ = mlx.mlx_array_free(self.w_poly);
     }
 };
+
+/// Requantizes an affine linear for the CUDA MXFP8 route (`--w8a8`); the packed arrays leave `w` with it.
+fn toMx8(lw: *LinWeight, w: *Weights, s: S) !void {
+    const a = switch (lw.*) {
+        .affine => |a| a,
+        else => return,
+    };
+    const n: u32 = @intCast(mlx.getShape(a.w)[0]);
+    const k: u32 = @intCast(@divExact(mlx.getShape(a.w)[1] * 32, @as(c_int, @intCast(a.bits))));
+    if (!mxfp8.eligible(n, k)) return;
+    const m = try mxfp8.Weight.fromAffine(a.w, a.scales, a.biases, a.bits, a.gs, s);
+    if (a.owned) lw.deinit() else for ([_]mlx.mlx_array{ a.w, a.scales, a.biases }) |arr| {
+        _ = w.removeArray(arr);
+    };
+    lw.* = .{ .mx8 = m };
+}
 
 fn resolveLinWeight(w: *const Weights, a: std.mem.Allocator, prefix: []const u8, in_features: u32, s: S) !LinWeight {
     if (w.w8.get(prefix)) |q| return .{ .w8 = q };
@@ -2349,6 +2369,11 @@ pub const Engine = struct {
                 .down = try resolveLinWeight(&self.w, ta, try std.fmt.allocPrint(ta, "{s}.mlp.down_proj", .{pfx}), self.cfg.intermediate, s),
             };
             built = li + 1;
+            if (mxfp8.enabled() and !ane.aneState().media_offload.audio) {
+                const L = &layers[li];
+                inline for (.{ "qkv", "sa_q", "sa_k", "sa_v", "gate_up" }) |f| if (@field(L, f)) |*lw| try toMx8(lw, &self.w, s);
+                inline for (.{ "sa_o", "ca_q", "ca_o", "down" }) |f| try toMx8(&@field(L, f), &self.w, s);
+            }
             _ = arena_inst.reset(.retain_capacity);
         }
         self.dit_layers = layers;

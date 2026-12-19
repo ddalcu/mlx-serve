@@ -560,6 +560,7 @@ pub extern "c" fn mlx_dequantize(res: *mlx_array, w: mlx_array, scales: mlx_arra
 
 // Quantize (affine group-wise). Returns a vector_array of [q, scales, biases].
 // Used by the KV cache quantization path; see src/engines/mlx/cache/kv_quant.zig.
+pub extern "c" fn mlx_qqmm(res: *mlx_array, x: mlx_array, w: mlx_array, w_scales: mlx_array, group_size: mlx_optional_int, bits: mlx_optional_int, mode: [*:0]const u8, global_scale_x: mlx_array, global_scale_w: mlx_array, s: mlx_stream) c_int;
 pub extern "c" fn mlx_quantize(res: *mlx_vector_array, w: mlx_array, group_size: mlx_optional_int, bits: mlx_optional_int, mode: [*:0]const u8, global_scale: mlx_array, s: mlx_stream) c_int;
 
 // Additional ops for MoE / GatedDeltaNet

@@ -27,6 +27,7 @@ const scope_mod = @import("../../mlx/scope.zig");
 const snake_block = @import("../../sdk/blocks/vae/snake.zig");
 const oobleck = @import("../../sdk/blocks/vae/oobleck.zig");
 const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
+const mxfp8 = @import("../../sdk/blocks/linear/mxfp8_cuda.zig");
 const fused_rows = @import("../../sdk/blocks/linear/fused_rows.zig");
 const fused_act = @import("../../sdk/blocks/mlp/fused_activations.zig");
 const add_norm = @import("../../sdk/blocks/norms/add_norm.zig");
@@ -406,8 +407,17 @@ const Path = struct {
     /// NAR W8A8 int8 fused projections (stacked `q|k|v`, interleaved `gate|up` for `forwardSwiglu`).
     qkv_w8: ?w8a8.Weight = null,
     gu_w8: ?w8a8.Weight = null,
+    /// NAR MXFP8 copies for the CUDA `--w8a8` route (stacked `q|k|v`, joined `gate|up`, `o`, `down`).
+    qkv_mx8: ?mxfp8.Weight = null,
+    gu_mx8: ?mxfp8.Weight = null,
+    o_mx8: ?mxfp8.Weight = null,
+    down_mx8: ?mxfp8.Weight = null,
 
     fn deinitW8(self: *Path) void {
+        inline for (.{ "qkv_mx8", "gu_mx8", "o_mx8", "down_mx8" }) |f| if (@field(self, f)) |*w| {
+            w.deinit();
+            @field(self, f) = null;
+        };
         if (self.qkv_w8) |*w| {
             w.deinit();
             self.qkv_w8 = null;
@@ -449,6 +459,17 @@ fn resolvePath(w: *const Weights, li: usize, comptime ln: []const u8, comptime a
 }
 
 /// `l` over the last axis of `x`: W8A8 int8 on NAX, `qmatmulBits` on GPU, stock `qmm` on CPU.
+/// The CUDA MXFP8 copy of an affine, bias-free linear the route takes; null keeps `l`.
+fn mx8Of(l: ?*const Linear, s: mlx.mlx_stream) !?mxfp8.Weight {
+    const lin = l orelse return null;
+    const sca = lin.scales orelse return null;
+    if (lin.bias != null) return null;
+    const n: u32 = @intCast(ops.shape(lin.w)[0]);
+    const k: u32 = @intCast(@divExact(ops.shape(lin.w)[1] * 32, @as(c_int, @intCast(lin.bits))));
+    if (!mxfp8.eligible(n, k)) return null;
+    return try mxfp8.Weight.fromAffine(lin.w, sca, lin.biases, lin.bits, lin.group_size, s);
+}
+
 fn project(parent: *Graph, l: *const Linear, x: A) !A {
     var g = parent.scope();
     defer g.deinit();
@@ -867,6 +888,12 @@ pub const Engine = struct {
             }
             try self.preTransposeDense(pg, &l.nar.o, "model.layers.{d}.nar_self_attn.o_proj", .{i});
             try self.preTransposeDense(pg, &l.nar.down, "model.layers.{d}.nar_mlp.down_proj", .{i});
+            if (mxfp8.enabled()) {
+                l.nar.qkv_mx8 = try mx8Of(if (l.nar.qkv_fused) |*f| f else null, self.s);
+                l.nar.gu_mx8 = try mx8Of(if (l.nar.gu_fused) |*f| f else null, self.s);
+                l.nar.o_mx8 = try mx8Of(&l.nar.o, self.s);
+                l.nar.down_mx8 = try mx8Of(&l.nar.down, self.s);
+            }
         }
 
         // Oobleck VAE: pre-cast Snake alpha/beta to f32, cast conv weights/biases to f16 (2.7x faster,
@@ -958,6 +985,8 @@ pub const Engine = struct {
         if (self.use_gpu_fast) {
             const qkv_y: ?A = if (p.qkv_w8) |*q8|
                 try g.adopt(try w8a8.forward(h, q8, g.s))
+            else if (p.qkv_mx8) |*m8|
+                try g.adopt(try mxfp8.forward(h, m8, g.s))
             else if (p.qkv_fused) |*qf|
                 try project(g, qf, h)
             else
@@ -994,10 +1023,10 @@ pub const Engine = struct {
         if (self.use_gpu_fast) {
             if (p.gu_w8) |*gu8| {
                 const act = try g.adopt(try w8a8.forwardSwiglu(m, gu8, g.s));
-                return project(g, &p.down, act);
+                return downProject(g, p, act);
             }
-            if (p.gu_fused) |*guf| {
-                const both = try project(g, guf, m);
+            const both_opt: ?A = if (p.gu_mx8) |*m8| try g.adopt(try mxfp8.forward(m, m8, g.s)) else if (p.gu_fused) |*guf| try project(g, guf, m) else null;
+            if (both_opt) |both| {
                 const act = if (try fused_act.swigluJoined(g.s, both)) |y|
                     try g.adopt(y)
                 else blk: {
@@ -1006,18 +1035,23 @@ pub const Engine = struct {
                     const up = try g.sliceAxis(both, 2, ffn, 2 * ffn);
                     break :blk try g.mul(try g.silu(ga), up);
                 };
-                return project(g, &p.down, act);
+                return downProject(g, p, act);
             }
         }
         const gu = try g.mul(try g.silu(try project(g, &p.gate, m)), try project(g, &p.up, m));
         return project(g, &p.down, gu);
     }
 
+    fn downProject(g: *Graph, p: *const Path, act: A) !A {
+        if (p.down_mx8) |*m8| return g.adopt(try mxfp8.forward(act, m8, g.s));
+        return project(g, &p.down, act);
+    }
+
     /// `x + o(attn_flat)` → fused norm → SwiGLU MLP → residual (+ optional fused next norm).
     fn finishFlat(self: *const Engine, parent: *Graph, p: *const Path, x: A, attn_flat: A, next_ln: ?A) !struct { x: A, normed: ?A } {
         var g = parent.scope();
         defer g.deinit();
-        const o_out = try project(&g, &p.o, attn_flat);
+        const o_out = if (p.o_mx8) |*m8| try g.adopt(try mxfp8.forward(attn_flat, m8, g.s)) else try project(&g, &p.o, attn_flat);
         const mid = try self.addNormPair(&g, x, o_out, p.mlp_ln);
         const down_out = try self.mlpForward(&g, p, mid.normed);
         if (next_ln) |nln| {

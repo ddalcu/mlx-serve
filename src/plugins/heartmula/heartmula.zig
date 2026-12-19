@@ -23,6 +23,7 @@ const add_norm = @import("../../sdk/blocks/norms/add_norm.zig");
 const fused_act = @import("../../sdk/blocks/mlp/fused_activations.zig");
 const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
 const qmv_cuda = @import("../../sdk/blocks/qmm/qmv_cuda.zig");
+const mxfp8 = @import("../../sdk/blocks/linear/mxfp8_cuda.zig");
 const device = @import("../../mlx/device.zig");
 const rope_scaled = @import("../../sdk/blocks/rope/scaled.zig");
 const lower_table = @import("lower_table.zig");
@@ -540,9 +541,12 @@ const Block = struct {
     gu: Linear,
     down: Linear,
     w8: [4]?w8a8.Weight = @splat(null),
+    /// MXFP8 copies of qkv, o, gu, down for the CUDA `--w8a8` route; the dense weights are not kept.
+    mx: [4]?mxfp8.Weight = @splat(null),
 
     fn deinit(self: *Block) void {
         for (&self.w8) |*q| if (q.*) |*x| x.deinit();
+        for (&self.mx) |*q| if (q.*) |*x| x.deinit();
     }
 
     /// Reads block `i` of `base`'s stack from `w` and releases the originals it joined or converted.
@@ -572,6 +576,12 @@ const Block = struct {
             self.w8[2] = try w8a8.Weight.interleave(&part[3], &part[4], g.s);
             self.w8[3] = try w8a8.Weight.fromDense(d[6], g.s);
             for ([_]*Linear{ &self.qkv, &self.o, &self.gu, &self.down }, &self.w8) |l, *q| l.* = .{ .w = .{ .ctx = null }, .w8 = &q.*.? };
+        } else if (mxfp8.enabled() and mx8Fits(d)) {
+            self.mx[0] = try mx8Join(d[0..3], g.s);
+            self.mx[1] = try mxfp8.Weight.fromDense(d[3], g.s);
+            self.mx[2] = try mx8Join(d[4..6], g.s);
+            self.mx[3] = try mxfp8.Weight.fromDense(d[6], g.s);
+            for ([_]*Linear{ &self.qkv, &self.o, &self.gu, &self.down }) |l| l.* = .{ .w = .{ .ctx = null } };
         } else {
             self.qkv = .{ .w = try joinRows(g, d[0..3]) };
             self.gu = .{ .w = try joinRows(g, d[4..6]) };
@@ -582,6 +592,24 @@ const Block = struct {
         inline for (names) |n| w.remove(try std.fmt.bufPrint(&buf, e ++ n ++ ".weight", .{i}));
     }
 };
+
+fn mx8Fits(d: anytype) bool {
+    for (d) |x| {
+        const sh = ops.shape(x);
+        if (!mxfp8.eligible(@intCast(sh[0]), @intCast(sh[1]))) return false;
+    }
+    return true;
+}
+
+/// `parts` stacked along their rows, straight into an MXFP8 weight (the joined bf16 is transient).
+fn mx8Join(parts: []const A, s: S) !mxfp8.Weight {
+    const vec = mlx.mlx_vector_array_new_data(parts.ptr, parts.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var cat = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cat);
+    try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 0, s));
+    return mxfp8.Weight.fromDense(cat, s);
+}
 
 /// `parts` stacked along their rows into one evaluated matrix.
 fn joinRows(g: *Graph, parts: []const A) !A {
@@ -771,24 +799,25 @@ const Codec = struct {
         var g = parent.scope();
         defer g.deinit();
         const d = st.heads * st.hd;
-        const y = try project(&g, &b.qkv, n);
+        const y = if (b.mx[0]) |*m| try g.adopt(try mxfp8.forward(n, m, g.s)) else try project(&g, &b.qkv, n);
         const q = try rope(&g, try g.splitHeads(try g.sliceAxis(y, 2, 0, d), st.heads, st.hd), st.hd);
         const k = try rope(&g, try g.splitHeads(try g.sliceAxis(y, 2, d, 2 * d), st.heads, st.hd), st.hd);
         const v = try g.splitHeads(try g.sliceAxis(y, 2, 2 * d, 3 * d), st.heads, st.hd);
         const o = try g.sdpa(q, k, v, 1.0 / @sqrt(@as(f32, @floatFromInt(st.hd))), .none);
-        return parent.keep(try project(&g, &b.o, try g.mergeHeads(o)));
+        const merged = try g.mergeHeads(o);
+        return parent.keep(if (b.mx[1]) |*m| try g.adopt(try mxfp8.forward(merged, m, g.s)) else try project(&g, &b.o, merged));
     }
 
     fn mlp(parent: *Graph, b: *const Block, n: A) !A {
         var g = parent.scope();
         defer g.deinit();
         const act = if (b.gu.w8) |q| try g.adopt(try w8a8.forwardSwiglu(n, q, g.s)) else blk: {
-            const both = try project(&g, &b.gu, n);
+            const both = if (b.mx[2]) |*m| try g.adopt(try mxfp8.forward(n, m, g.s)) else try project(&g, &b.gu, n);
             if (try fused_act.swigluJoined(g.s, both)) |y| break :blk try g.adopt(y);
             const f = @divExact(ops.shape(both)[2], 2);
             break :blk try g.mul(try g.silu(try g.sliceAxis(both, 2, 0, f)), try g.sliceAxis(both, 2, f, 2 * f));
         };
-        return parent.keep(try project(&g, &b.down, act));
+        return parent.keep(if (b.mx[3]) |*m| try g.adopt(try mxfp8.forward(act, m, g.s)) else try project(&g, &b.down, act));
     }
 
     /// One stack's blocks over rows [S, D], then the final modulated LayerNorm. The residual stream stays [S, D]
