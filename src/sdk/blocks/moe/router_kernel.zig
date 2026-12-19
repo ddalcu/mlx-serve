@@ -351,9 +351,10 @@ pub fn moeRouterTopK(
         // A single row compares against gemv_t on every GPU.
         if (xr > 1 and naxAvailable()) return null;
         // One row spreads the same GEMV over slice threadgroups instead of gemv_t's
-        // N/32 grid, so on a quiet non-NAX GPU it costs more than the dispatch it
-        // saves. It engages only where dispatch overhead dominates.
-        if (xr == 1 and !naxAvailable()) return null;
+        // N/32 grid; the dispatch it saves never pays for the serialization on any
+        // GPU we measured (M5 Max solo decode -3.7%), so single-row routes stay
+        // on the matmul + router pair everywhere.
+        if (xr == 1) return null;
         const ne = wsh[1];
         const fh = wsh[0];
         if (ne < k or ne < 4 or ne >= 1024 or ne > ROUTER_MAX_EXPERTS or fh < 256 or fh >= 16 * ne) return null;
@@ -785,13 +786,14 @@ test "folded logits GEMV in the fused router is bit-identical to the Matmul it r
     // The fold's whole contract: produce the same bf16 logits the dispatch wrote,
     // so inds/scores/gate_logit are what the unfolded kernel emits. A decline on
     // the CUDA arm is correct — the replication is the Metal `gemv_t` kernel.
-    // Multi-row parity: at S = 1 the Matmul arm is `gemv_t` (what the fold
-    // replicates); at S > 1 gen-13 dispatches `steel_matmul`, yet its bf16
+    // Multi-row parity: at S > 1 gen-13 dispatches `steel_matmul`, yet its bf16
     // accumulation matches per-row `gemv_t` math bit-for-bit on M1 Ultra
-    // through S = 8, so the gate admits xr <= 8; at 16 the steel tile
-    // config shifts accumulation order and rare columns land 1 ulp off.
-    // If a future shape or
-    // arch breaks parity this fails loudly at the offending row count.
+    // through S = 8, so the gate admits 2 <= xr <= 8 off NAX; at 16 the steel
+    // tile config shifts accumulation order and rare columns land 1 ulp off.
+    // A single row declines everywhere (the in-kernel GEMV serializes what
+    // gemv_t already parallelizes; it measured slower even on NAX) and every
+    // width declines on NAX, so the test asserts the gate per device: a
+    // decline must return null, an admit must be bit-identical.
     if (mlx.cudaAvailable()) return;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
@@ -814,56 +816,62 @@ test "folded logits GEMV in the fused router is bit-identical to the Matmul it r
         const gx = try testRandUniformBf16(rnd, &.{ 1, rows, H }, -2.0, 2.0, s);
         defer _ = mlx.mlx_array_free(gx);
 
-        var logits = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(logits);
-        try mlx.check(mlx.mlx_matmul(&logits, x, w, s));
+        const folded_opt = try moeRouterTopK(s, x, .{ .ctx = null }, K, .softmax, true, 1.0, .bfloat16, 0, 0, .{ .x = gx, .w = gw }, .{ .x = x, .w = w });
+        if (rows == 1 or naxAvailable()) {
+            // declined by the device/row gate above: a null, never a silent fold
+            try testing.expect(folded_opt == null);
+        } else {
+            var logits = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(logits);
+            try mlx.check(mlx.mlx_matmul(&logits, x, w, s));
 
-        const unfolded = (try moeRouterTopK(s, logits, .{ .ctx = null }, K, .softmax, true, 1.0, .bfloat16, 0, 0, .{ .x = gx, .w = gw }, null)) orelse return error.FusedRouterDeclined;
-        defer _ = mlx.mlx_array_free(unfolded.inds);
-        defer _ = mlx.mlx_array_free(unfolded.norm_scores);
-        defer _ = mlx.mlx_array_free(unfolded.gate_logit);
-        const folded = (try moeRouterTopK(s, x, .{ .ctx = null }, K, .softmax, true, 1.0, .bfloat16, 0, 0, .{ .x = gx, .w = gw }, .{ .x = x, .w = w })) orelse return error.FusedRouterDeclined;
-        defer _ = mlx.mlx_array_free(folded.inds);
-        defer _ = mlx.mlx_array_free(folded.norm_scores);
-        defer _ = mlx.mlx_array_free(folded.gate_logit);
-        try testing.expect(folded.gate_logit.ctx != null);
-        const folded2 = (try moeRouterTopK(s, x, .{ .ctx = null }, K, .softmax, true, 1.0, .bfloat16, 0, 0, .{ .x = gx, .w = gw }, .{ .x = x, .w = w })) orelse return error.FusedRouterDeclined;
-        defer _ = mlx.mlx_array_free(folded2.inds);
-        defer _ = mlx.mlx_array_free(folded2.norm_scores);
-        defer _ = mlx.mlx_array_free(folded2.gate_logit);
-        {
-            const a = try allocator.alloc(f32, @intCast(rows * K));
-            defer allocator.free(a);
-            const b = try allocator.alloc(f32, @intCast(rows * K));
-            defer allocator.free(b);
-            try testReadF32(folded.inds, a, s);
-            try testReadF32(folded2.inds, b, s);
-            try testing.expectEqualSlices(f32, a, b);
-        }
+            const unfolded = (try moeRouterTopK(s, logits, .{ .ctx = null }, K, .softmax, true, 1.0, .bfloat16, 0, 0, .{ .x = gx, .w = gw }, null)) orelse return error.FusedRouterDeclined;
+            defer _ = mlx.mlx_array_free(unfolded.inds);
+            defer _ = mlx.mlx_array_free(unfolded.norm_scores);
+            defer _ = mlx.mlx_array_free(unfolded.gate_logit);
+            const folded = (try moeRouterTopK(s, x, .{ .ctx = null }, K, .softmax, true, 1.0, .bfloat16, 0, 0, .{ .x = gx, .w = gw }, .{ .x = x, .w = w })) orelse return error.FusedRouterDeclined;
+            defer _ = mlx.mlx_array_free(folded.inds);
+            defer _ = mlx.mlx_array_free(folded.norm_scores);
+            defer _ = mlx.mlx_array_free(folded.gate_logit);
+            try testing.expect(folded.gate_logit.ctx != null);
+            const folded2 = (try moeRouterTopK(s, x, .{ .ctx = null }, K, .softmax, true, 1.0, .bfloat16, 0, 0, .{ .x = gx, .w = gw }, .{ .x = x, .w = w })) orelse return error.FusedRouterDeclined;
+            defer _ = mlx.mlx_array_free(folded2.inds);
+            defer _ = mlx.mlx_array_free(folded2.norm_scores);
+            defer _ = mlx.mlx_array_free(folded2.gate_logit);
+            {
+                const a = try allocator.alloc(f32, @intCast(rows * K));
+                defer allocator.free(a);
+                const b = try allocator.alloc(f32, @intCast(rows * K));
+                defer allocator.free(b);
+                try testReadF32(folded.inds, a, s);
+                try testReadF32(folded2.inds, b, s);
+                try testing.expectEqualSlices(f32, a, b);
+            }
 
-        const kn: usize = @intCast(rows * K);
-        inline for (.{ "inds", "norm_scores" }) |name| {
-            const a = try allocator.alloc(f32, kn);
-            defer allocator.free(a);
-            const b = try allocator.alloc(f32, kn);
-            defer allocator.free(b);
-            try testReadF32(@field(unfolded, name), a, s);
-            try testReadF32(@field(folded, name), b, s);
-            testing.expectEqualSlices(f32, a, b) catch |err| {
-                std.debug.print("fold parity broke at rows={d} field={s}\n", .{ rows, name });
+            const kn: usize = @intCast(rows * K);
+            inline for (.{ "inds", "norm_scores" }) |name| {
+                const a = try allocator.alloc(f32, kn);
+                defer allocator.free(a);
+                const b = try allocator.alloc(f32, kn);
+                defer allocator.free(b);
+                try testReadF32(@field(unfolded, name), a, s);
+                try testReadF32(@field(folded, name), b, s);
+                testing.expectEqualSlices(f32, a, b) catch |err| {
+                    std.debug.print("fold parity broke at rows={d} field={s}\n", .{ rows, name });
+                    return err;
+                };
+            }
+            const ga = try allocator.alloc(f32, @intCast(rows));
+            defer allocator.free(ga);
+            const gb = try allocator.alloc(f32, @intCast(rows));
+            defer allocator.free(gb);
+            try testReadF32(unfolded.gate_logit, ga, s);
+            try testReadF32(folded.gate_logit, gb, s);
+            testing.expectEqualSlices(f32, ga, gb) catch |err| {
+                std.debug.print("fold parity broke at rows={d} field=gate_logit\n", .{rows});
                 return err;
             };
         }
-        const ga = try allocator.alloc(f32, @intCast(rows));
-        defer allocator.free(ga);
-        const gb = try allocator.alloc(f32, @intCast(rows));
-        defer allocator.free(gb);
-        try testReadF32(unfolded.gate_logit, ga, s);
-        try testReadF32(folded.gate_logit, gb, s);
-        testing.expectEqualSlices(f32, ga, gb) catch |err| {
-            std.debug.print("fold parity broke at rows={d} field=gate_logit\n", .{rows});
-            return err;
-        };
     }
 }
 

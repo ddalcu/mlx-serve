@@ -95,7 +95,7 @@ fn route(sc: *Scope, cfg: *const config.Config, w: *const weights.MoeWeights, s_
             .score => .sigmoid_bias,
             .logit => .logit_bias,
         };
-        if (try router_kernel.moeRouterTopK(sc.s, logits, w.router_biases, k, mode, cfg.norm_topk_prob, cfg.routed_scaling_factor, .float32, 1, 1, null)) |r| {
+        if (try router_kernel.moeRouterTopK(sc.s, logits, w.router_biases, k, mode, cfg.norm_topk_prob, cfg.routed_scaling_factor, .float32, 1, 1, null, null)) |r| {
             const ids = sc.keep(r.inds) catch |err| {
                 _ = mlx.mlx_array_free(r.norm_scores);
                 return err;
