@@ -346,6 +346,34 @@ final class UpdateCheckerTests: XCTestCase {
         }
     }
 
+    // MARK: - In-flight state
+
+    /// Both entry points share this: no check during a transfer, no install
+    /// during a check. Getting it wrong lets the check's reply overwrite the
+    /// phase mid-download.
+    func testIsBusyCoversEveryInFlightPhase() {
+        XCTAssertFalse(UpdateChecker.isBusy(.idle))
+        XCTAssertTrue(UpdateChecker.isBusy(.checking))
+        XCTAssertTrue(UpdateChecker.isBusy(.downloading(0.4)))
+        XCTAssertTrue(UpdateChecker.isBusy(.installing))
+        XCTAssertFalse(UpdateChecker.isBusy(.upToDate))
+        XCTAssertFalse(UpdateChecker.isBusy(.failed("offline")))
+    }
+
+    /// A check asked for while a download is running must leave the transfer
+    /// alone rather than switch the phase to `.checking` under it.
+    @MainActor
+    func testCheckDoesNotRunDuringADownload() async throws {
+        let checker = UpdateChecker()
+        checker.phase = .downloading(0.4)
+        ReleaseStub.lastURL = nil
+        try await withStubbedRelease(status: 200, body: releaseJSON(tag: "v99.1.0")) {
+            _ = await checker.check(userInitiated: true)
+            XCTAssertEqual(checker.phase, .downloading(0.4))
+            XCTAssertNil(ReleaseStub.lastURL, "no request should have been attempted")
+        }
+    }
+
     @MainActor
     private func withStubbedRelease(status: Int, body: Data, _ run: () async throws -> Void) async throws {
         let keys = [UpdateChecker.lastCheckKey, UpdateChecker.lastReleaseKey]
