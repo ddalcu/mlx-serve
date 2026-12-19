@@ -269,9 +269,6 @@ final class UpdateChecker: ObservableObject {
     /// Each tick re-applies the persisted daily throttle, so the network is
     /// hit at most once per `autoCheckInterval` regardless of app relaunches.
     func startAutoCheck() {
-        // The Mac App Store updates the app itself; `check` refuses there, so a
-        // timer would only retry a no-op every six hours, forever.
-        guard BuildFeatures.current.selfUpdate else { return }
         // Never under the xctest host — unit tests must not touch the network.
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         maybeAutoCheck()
