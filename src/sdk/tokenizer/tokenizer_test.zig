@@ -1703,3 +1703,80 @@ test "parseTokenizerContent packs strings into string_slab and frees the JSON DO
     defer a.free(decoded);
     try testing.expectEqualStrings("ab<|end|>", decoded);
 }
+
+const AllocCounter = struct {
+    allocs: usize = 0,
+
+    fn allocator(self: *AllocCounter) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{
+            .alloc = alloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = free,
+        } };
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *AllocCounter = @ptrCast(@alignCast(ctx));
+        self.allocs += 1;
+        return testing.allocator.rawAlloc(len, alignment, ra);
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        _ = ctx;
+        testing.allocator.rawFree(memory, alignment, ra);
+    }
+};
+
+test "encode loops do bounded allocator work per piece and per candidate" {
+    // The metaspace-split loop ran a full `bpeMerge` (scratch + result slice)
+    // per piece, and the wordpiece longest-match built a fresh candidate
+    // buffer per try. Both now amortize: allocator calls are bound by buffer
+    // growth, not piece or candidate count.
+    var counter = AllocCounter{};
+    const allocator = counter.allocator();
+
+    // SentencePiece with metaspace split: ~200 pieces.
+    var vocab = std.StringHashMap(u32).init(testing.allocator);
+    defer vocab.deinit();
+    for ([_][]const u8{ "\xe2\x96\x81a", "\xe2\x96\x81b", "\xe2\x96\x81c", "\xe2\x96\x81", "a", "b", "c" }, 0..) |t, id|
+        try vocab.put(t, @intCast(id + 1));
+    var merge_ranks = std.HashMap(Tokenizer.MergePair, u32, Tokenizer.MergePairContext, std.hash_map.default_max_load_percentage).init(testing.allocator);
+    defer merge_ranks.deinit();
+    try merge_ranks.put(.{ .left = "\xe2\x96\x81", .right = "a" }, 0);
+    try merge_ranks.put(.{ .left = "\xe2\x96\x81", .right = "b" }, 1);
+    try merge_ranks.put(.{ .left = "\xe2\x96\x81", .right = "c" }, 2);
+    var id_to_token = std.AutoHashMap(u32, []const u8).init(testing.allocator);
+    defer id_to_token.deinit();
+    var special_tokens = std.StringHashMap(u32).init(testing.allocator);
+    defer special_tokens.deinit();
+    var tok = makeBpeTestTokenizer(testing.allocator, &vocab, &merge_ranks, &id_to_token, &special_tokens);
+    defer tok.unicode_to_byte.deinit();
+    tok.metaspace_prepend = .always;
+    tok.metaspace_split = true;
+
+    var text = std.ArrayList(u8).empty;
+    defer text.deinit(testing.allocator);
+    for (0..200) |_| try text.appendSlice(testing.allocator, "abc ");
+
+    counter.allocs = 0;
+    const sp_ids = try tok.encodeSentencePiece(allocator, text.items, true);
+    defer allocator.free(sp_ids);
+    try testing.expect(counter.allocs <= 20);
+    try testing.expectEqual(@as(usize, 601), sp_ids.len);
+
+    // WordPiece: a word forcing many longest-match candidates.
+    var wp_tok = Tokenizer.initEmptyForTests(testing.allocator, .wordpiece);
+    defer wp_tok.vocab.deinit();
+    defer wp_tok.id_to_token.deinit();
+    defer wp_tok.merge_ranks.deinit();
+    defer wp_tok.special_tokens.deinit();
+    defer wp_tok.unicode_to_byte.deinit();
+    for ([_][]const u8{ "a", "b", "##a", "##b", "[UNK]" }, 0..) |t, id|
+        try wp_tok.vocab.put(t, @intCast(id + 1));
+
+    counter.allocs = 0;
+    const wp_ids = try wp_tok.encode(allocator, "aaaaaaaabbbbbbbb aabbaa aabbaabbaabb");
+    defer allocator.free(wp_ids);
+    try testing.expect(counter.allocs <= 16);
+}
