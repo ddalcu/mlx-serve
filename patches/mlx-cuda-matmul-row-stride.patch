@@ -1,0 +1,79 @@
+--- a/mlx/backend/cuda/matmul.cpp
++++ b/mlx/backend/cuda/matmul.cpp
+@@ -32,6 +32,41 @@
+   }
+ }
+ 
++// check_transpose that also takes a row-padded view (a row stride past the row, e.g. a [:, :K] slice of a [rows,
++// K + pad] buffer) as it is: the stride is cuBLAS's leading dimension. A power-of-two row stride (K = 4096 bf16)
++// aliases DRAM channels on GB10 and slows a GEMM; padded operands avoid it, and copying them here would undo
++// that. Only a 16-byte aligned start (the device address: data() would move the buffer to unified memory) and leading
++// dimension, and only on GB10 (sm_121), where it was measured; anything else goes through check_transpose as before.
++std::tuple<bool, int64_t, array>
++check_transpose_ld(cu::CommandEncoder& enc, const Stream& s, const array& arr) {
++  auto& dev = enc.device();
++  if (dev.compute_capability_major() != 12 || dev.compute_capability_minor() != 1) {
++    return check_transpose(enc, s, arr);
++  }
++  auto stx = arr.strides()[arr.ndim() - 2];
++  auto sty = arr.strides()[arr.ndim() - 1];
++  // Every matrix of a batch starts 16-byte aligned too: each varying batch dimension's byte stride keeps it.
++  auto aligned = [&](int64_t ld) {
++    auto item = static_cast<int64_t>(arr.itemsize());
++    if (reinterpret_cast<uintptr_t>(gpu_ptr<void>(arr)) % 16 != 0 || (ld * item) % 16 != 0) {
++      return false;
++    }
++    for (int i = 0; i + 2 < arr.ndim(); ++i) {
++      if (arr.shape(i) > 1 && (arr.strides()[i] * item) % 16 != 0) {
++        return false;
++      }
++    }
++    return true;
++  };
++  // A matrix, not a vector: a vector keeps check_transpose's copy and MLX's gemv.
++  if (sty == 1 && stx > arr.shape(-1) && arr.shape(-1) > 1 && arr.shape(-2) > 1 && aligned(stx)) {
++    return std::make_tuple(false, stx, arr);
++  } else if (stx == 1 && sty > arr.shape(-2) && arr.shape(-2) > 1 && arr.shape(-1) > 1 && aligned(sty)) {
++    return std::make_tuple(true, sty, arr);
++  }
++  return check_transpose(enc, s, arr);
++}
++
+ std::tuple<bool, int64_t, array>
+ ensure_batch_contiguous(const array& x, cu::CommandEncoder& encoder, Stream s) {
+   if (x.flags().row_contiguous) {
+@@ -83,9 +118,9 @@
+ 
+   auto batch_count = out.size() / (int64_t(M) * N);
+ 
+-  // Collapse batches into M if needed
++  // Collapse batches into M if needed (a padded row stride lda included)
+   if (batch_count > 1 && !a_transposed && batch_shape.size() == 1 &&
+-      a.strides()[a.ndim() - 2] == K && a_batch_strides.back() == M * K &&
++      a.strides()[a.ndim() - 2] == lda && a_batch_strides.back() == M * lda &&
+       b_batch_strides.back() == 0) {
+     M *= batch_shape.back();
+     batch_count = 1;
+@@ -95,8 +130,9 @@
+     batch_shape = {1};
+   }
+ 
+-  // Use gemmv when possible
+-  if (!bias && cu::can_use_gemv(M, N, K, a_transposed, b_transposed)) {
++  // Use gemmv when possible (it reads tight rows only)
++  bool tight = lda == (a_transposed ? M : K) && ldb == (b_transposed ? K : N);
++  if (!bias && tight && cu::can_use_gemv(M, N, K, a_transposed, b_transposed)) {
+     cu::gemv(
+         a,
+         b,
+@@ -164,8 +200,8 @@
+ 
+   // Keep a vector with copies to be cleared in the completed buffer to release
+   // the arrays
+-  auto [a_transposed, lda, a] = check_transpose(encoder, s, a_pre);
+-  auto [b_transposed, ldb, b] = check_transpose(encoder, s, b_pre);
++  auto [a_transposed, lda, a] = check_transpose_ld(encoder, s, a_pre);
++  auto [b_transposed, ldb, b] = check_transpose_ld(encoder, s, b_pre);
+ 
+   gemm_and_bias(
+       encoder, M, N, K, a_transposed, lda, b_transposed, ldb, out, a, b);
