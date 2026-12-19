@@ -1189,7 +1189,11 @@ fn samples(g: *ops.Graph, shape: []const c_int, seed: u64) !Array {
 
 test "qwen4_exp CUDA rows: broadcasting HC, router and shared gate preserves each dot product" {
     if (!cudaRowsDevice()) return error.SkipZigTest;
-    for ([_][3]c_int{ .{ 1, 2048, 256 }, .{ 2, 2048, 256 }, .{ 35, 2048, 256 }, .{ 473, 8192, 4 }, .{ 473, 2048, 1 } }) |dims| {
+    for ([_][3]c_int{
+        .{ 1, 2048, 256 }, .{ 2, 2048, 256 },  .{ 7, 2048, 256 },  .{ 8, 2048, 256 },
+        .{ 9, 2048, 256 }, .{ 16, 2048, 256 }, .{ 35, 2048, 256 }, .{ 229, 2048, 256 },
+        .{ 33, 8192, 4 },  .{ 473, 8192, 4 },  .{ 473, 2048, 1 },
+    }) |dims| {
         const m, const k, const n = dims;
         var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
         defer g.deinit();
@@ -1221,13 +1225,13 @@ test "qwen4_exp CUDA rows: single-token rotation with independent offsets" {
     if (!cudaRowsDevice()) return error.SkipZigTest;
     var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
     defer g.deinit();
-    const x = try samples(&g, &.{ 33, 128, 1, 256 }, 324);
-    var expected: [33]Array = undefined;
+    const x = try samples(&g, &.{ 64, 128, 1, 256 }, 144);
+    var expected: [64]Array = undefined;
     for (&expected, 0..) |*row, i| {
         const j: c_int = @intCast(i);
         row.* = try g.rope(try g.sliceAxis(x, 0, j, j + 1), 64, 1000000, j + 35);
     }
-    const pos = try g.arange(35, 68, 1, .int32);
+    const pos = try g.arange(35, 99, 1, .int32);
     try ops.expectBitEqual(try g.ropeEach(x, 64, 1000000, pos), try g.concat(&expected, 0));
 }
 

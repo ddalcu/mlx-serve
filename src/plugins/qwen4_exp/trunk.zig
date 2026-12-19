@@ -338,9 +338,11 @@ pub const Trunk = struct {
     pub fn preserveRows(self: *const Trunk, ctxs: []const *ForwardCtx) bool {
         if (!mlx.cudaAvailable() or !mlx.streamOnGpuDevice(self.s) or mlx.cudaComputeCapability(.major) != 12 or mlx.cudaComputeCapability(.minor) > 1) return false;
         const c = &self.config;
-        if (self.outside != null or self.tp != null or self.dist_peer != null or c.hidden_size != 2048 or
+        if (self.outside != null or self.tp != null or self.dist_peer != null or c.dist_shard != null or c.hidden_size != 2048 or
             c.num_experts != 256 or c.num_experts_per_tok != 8 or c.quant_mode != .affine or c.quant_bits != 4 or
-            c.quant_group_size != 64 or self.lm_head_s.ctx == null or mlx.getShape(self.lm_head_w)[1] != 384) return false;
+            c.quant_group_size != 64 or self.lm_head_s.ctx == null) return false;
+        const head = mlx.getShape(self.lm_head_w);
+        if (head.len != 2 or head[1] != 384) return false;
         for (ctxs) |ctx| if (ctx.cache.config.scheme != .off or ctx.mrope_pos != null) return false;
         return true;
     }
