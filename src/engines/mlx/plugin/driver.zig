@@ -1155,7 +1155,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         if (distributed.peer()) |p| (if (p.mode == .tensor) p else null) else null
     else
         null;
-    var rank0_dist: abi.DistOps = if (tp_peer) |p| distributed.makeDistOps(&p.link) else undefined;
+    var rank0_dist: abi.DistOps = if (tp_peer) |p| distributed.tensorOps(&p.link, p.prefill_overlap) else undefined;
     const load_dist: ?*const abi.DistOps = worker_dist orelse if (tp_peer != null) &rank0_dist else null;
     const m = b.table.load(&.{
         .model_dir = abi.Str.of(model_dir),

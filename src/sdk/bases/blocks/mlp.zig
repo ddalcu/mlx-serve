@@ -48,6 +48,11 @@ pub const SwiGlu = struct {
     };
 
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
+        const y = try partial(w, c, x);
+        return if (w.tp_sharded and c.tp.active()) c.tp.allSum(c.g, y) else y;
+    }
+
+    pub fn partial(w: *const Weights, c: *Ctx, x: Array) !Array {
         const g = c.g;
         const joined = c.mode != .batched_rows and w.rows_joined and w.gu.built() and c.rows * c.slots <= FUSED_ROWS_MAX_M;
         var gate: Array = undefined;
@@ -60,8 +65,7 @@ pub const SwiGlu = struct {
             gate = try w.gate.forward(g, x);
             up = try w.up.forward(g, x);
         }
-        const y = try w.down.forward(g, try swiglu(g, gate, up));
-        return if (w.tp_sharded and c.tp.active()) c.tp.allSum(g, y) else y;
+        return w.down.forward(g, try swiglu(g, gate, up));
     }
 };
 
