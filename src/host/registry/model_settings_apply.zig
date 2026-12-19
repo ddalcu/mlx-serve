@@ -25,6 +25,8 @@ pub fn applyModelSettings(config: *ModelConfig, chat_config: *ChatConfig, o: *mo
     config.ane_override = o.aneChoice();
     config.stream_experts_override = o.stream_experts;
     config.drafter_override = o.drafter;
+    config.prefill_chunk_override = o.prefill_chunk orelse 0;
+    config.ssm_checkpoint_stride_override = o.ssm_checkpoint_stride;
     o.drafter = null;
     chat_config.chat_template_kwargs = o.chat_template_kwargs;
     o.chat_template_kwargs = null;
@@ -57,4 +59,13 @@ test "applyModelSettings: model MTP setting outranks the launch default" {
         applyModelSettings(&cfg, &cc, &o, c.flag);
         try testing.expectEqual(c.want, cfg.mtp_override);
     }
+}
+
+test "applyModelSettings: the prefill chunk and SSM checkpoint stride stamp the config" {
+    var cc = ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = testing.allocator };
+    var cfg = ModelConfig{};
+    var o = model_settings.Override{ .prefill_chunk = 2048, .ssm_checkpoint_stride = 0 };
+    applyModelSettings(&cfg, &cc, &o, true);
+    try testing.expectEqual(@as(u32, 2048), cfg.prefill_chunk_override);
+    try testing.expectEqual(@as(?u32, 0), cfg.ssm_checkpoint_stride_override);
 }

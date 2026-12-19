@@ -112,6 +112,7 @@ fn memoryLimitAt(config: *const model_mod.ModelConfig, pinned_chunk: u32) u32 {
         config.isMoe(),
         config.longCtxGated(),
         pinned_chunk,
+        config.prefill_chunk_override,
     )));
     const ceiling = contextCeiling();
     const resident = config.sizedResident();
@@ -201,6 +202,7 @@ pub fn computeMemoryContext(config: *const model_mod.ModelConfig) u32 {
         config.isMoe(),
         config.longCtxGated(),
         config.pinned_prefill_chunk,
+        config.prefill_chunk_override,
     )));
 
     const active_mem = system_vars.memoryNow().active;

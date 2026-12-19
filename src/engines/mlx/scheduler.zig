@@ -809,12 +809,15 @@ pub fn mediaPeakFor(self: *Scheduler, entry: *LoadedModel) u64 {
 ///   error.Shutdown          — scheduler is shutting down.
 /// A load refused for memory unloads one idle model, least recently used first, and tries again:
 /// a plugin sizes its own caches from what is free, so the registry gate cannot see it coming.
-pub fn ensureLoaded(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
+/// A cold load overlays `profile` (a lab run's `X-MLX-Run-Profile`, "" = none) on the model's settings and
+/// stamps it on the entry; a resident model is returned as it is.
+pub fn ensureLoaded(self: *Scheduler, id_or_empty: []const u8, profile: []const u8) !*LoadedModel {
     const Retry = struct {
         sch: *Scheduler,
         id: []const u8,
+        profile: []const u8,
         fn load(r: @This()) !*LoadedModel {
-            return ensureLoadedOnce(r.sch, r.id);
+            return ensureLoadedOnce(r.sch, r.id, r.profile);
         }
         fn unloadOne(r: @This()) bool {
             const keep = (r.sch.registry.resolveEntry(r.id) catch return false).id;
@@ -824,7 +827,7 @@ pub fn ensureLoaded(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
             return true;
         }
     };
-    return loadAfterUnloadingIdle(*LoadedModel, Retry{ .sch = self, .id = id_or_empty }, Retry.load, Retry.unloadOne);
+    return loadAfterUnloadingIdle(*LoadedModel, Retry{ .sch = self, .id = id_or_empty, .profile = profile }, Retry.load, Retry.unloadOne);
 }
 
 fn loadAfterUnloadingIdle(comptime T: type, ctx: anytype, load: fn (@TypeOf(ctx)) anyerror!T, unloadOne: fn (@TypeOf(ctx)) bool) !T {
@@ -836,7 +839,7 @@ fn loadAfterUnloadingIdle(comptime T: type, ctx: anytype, load: fn (@TypeOf(ctx)
     }
 }
 
-fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
+fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8, profile: []const u8) !*LoadedModel {
     // A lost GPU context fails every MLX call: nothing is loaded or served until a restart.
     if (mlx.gpuContextLost()) return error.GpuContextLost;
     // Fast path: ready entries. registry.ensureLoaded handles waiting
@@ -860,6 +863,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     // same parse error). FileNotFound / parse errors land here.
     var settings = model_settings.overrideFor(self.allocator, self.io, entry.path);
     defer settings.deinit(self.allocator);
+    if (profile.len > 0) try settings.overlay(self.allocator, profile);
     const cpu_state = preloadCpuState(self.allocator, self.io, entry.path, settings.ctx_size orelse self.gguf_ctx_size, settings.ggufEngine()) catch |err| {
         self.registry.mutex.lockUncancelable(self.io);
         self.registry.markErrorLocked(entry, @errorName(err));
@@ -942,6 +946,11 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
             }
         }
 
+        // Waiters must see the matching profile as soon as the load becomes ready.
+        self.registry.stampProfileLocked(entry, profile) catch |err| {
+            self.registry.mutex.unlock(self.io);
+            return err;
+        };
         // Claim the slot.
         std.debug.assert(self.registry.tryBeginLoadLocked(entry));
         entry.keep_resident = settings.keep_resident orelse false;
@@ -1437,7 +1446,7 @@ test "a load refused for memory leaves the registry unlocked and the entry unloa
     sch.ane = false;
     sch.ane_slots = 0;
 
-    try t.expectError(error.NotEnoughMemory, ensureLoadedOnce(&sch, "cold"));
+    try t.expectError(error.NotEnoughMemory, ensureLoadedOnce(&sch, "cold", ""));
     try t.expect(reg.mutex.state.load(.acquire) == .unlocked);
     try t.expectEqual(model_registry_mod.LoadState.unloaded, cold.state);
     try t.expectEqual(@as(u32, 0), cold.refcount.load(.acquire));

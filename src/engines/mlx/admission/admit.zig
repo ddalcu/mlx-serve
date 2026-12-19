@@ -13,7 +13,7 @@ const http_server = @import("../../../host/http/server.zig");
 
 const configuredKvQuantFor = @import("../../../host/http/server.zig").configuredKvQuantFor;
 const currentGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").currentGpuMemoryCeiling;
-const explicitPrefillChunk = @import("prefill_chunk.zig").explicitPrefillChunk;
+const explicitPrefillChunkFor = @import("prefill_chunk.zig").explicitPrefillChunkFor;
 const qsaScoreFusedOffGuard = @import("bills_test.zig").qsaScoreFusedOffGuard;
 const WarmPrefix = @import("bills.zig").WarmPrefix;
 const prefillNeededAtChunk = @import("prefill_chunk.zig").prefillNeededAtChunk;
@@ -60,10 +60,10 @@ pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, prompt_len: us
         kv_bits,
         available,
         config.pinned_prefill_chunk,
-        explicitPrefillChunk(),
+        explicitPrefillChunkFor(config),
         warm,
     );
-    const chunk: u64 = @intCast(config.cappedPrefillChunk(generate_mod.effectivePrefillChunk(config.prefillScoreHeadDim(), config.num_attention_heads, prompt_len, config.has_sliding_window, config.isMoe(), config.longCtxGated(), chosen)));
+    const chunk: u64 = @intCast(config.cappedPrefillChunk(generate_mod.effectivePrefillChunk(config.prefillScoreHeadDim(), config.num_attention_heads, prompt_len, config.has_sliding_window, config.isMoe(), config.longCtxGated(), chosen, config.prefill_chunk_override)));
     // RAM hot-cache restores rebind MLX array handles by refcount; they do not
     // allocate another copy of the cached buffers. `active_mem` above already
     // includes the resident entry, while `prefillMemoryNeeded` bills the full

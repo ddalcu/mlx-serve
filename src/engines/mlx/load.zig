@@ -803,6 +803,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                 cfg.isMoe(),
                 cfg.longCtxGated(),
                 pinned,
+                cfg.prefill_chunk_override,
             ));
             xfm_ptr.buildAnePrefill(sch.io, chunk, ane_mod.splitShare(), sch.ane_headroom_resolver);
         } else {
@@ -901,7 +902,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // performance plan): with per-stride SSM checkpoints we can rewind both
     // KV and SSM to a snapshotted prefix; without them, divergence forces a
     // full reset, so we keep the legacy single-slot path for hybrid.
-    const enable_ssm_cps = params.ssm_checkpoint_stride > 0;
+    const ssm_stride = params.config.ssm_checkpoint_stride_override orelse params.ssm_checkpoint_stride;
+    const enable_ssm_cps = ssm_stride > 0;
     const ram_prefix_cache = params.prefix_cache_ram_enabled;
     const disk_prefix_cache = params.prefix_cache_disk_bytes > 0;
     const module_binding = prefix_cache_mod.ModuleBinding.init(xfm_ptr);
@@ -1013,7 +1015,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         // SSD-first: arch + env switch + a live disk tier. Below the attach because the tier
         // is part of the answer; without `--prefix-cache-disk` qwen4_exp takes the RAM arm.
         entry.prefix_cache.?.armDiskTier(params.config);
-        entry.ssm_checkpoint_stride = params.ssm_checkpoint_stride;
+        entry.ssm_checkpoint_stride = ssm_stride;
         entry.ssm_checkpoint_max = params.ssm_checkpoint_max;
         // The cache re-applies the cap after a replace-path merge; without this
         // it defaults to 0 (unlimited) and multi-turn entries grow unbounded.

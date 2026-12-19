@@ -285,6 +285,7 @@ test "an explicit --prefill-chunk is the chunk that gets BILLED" {
         cfg.isMoe(),
         cfg.longCtxGated(),
         billed,
+        0,
     ));
 
     const plan = planHotCache(&cfg, kv_bits, ceiling, weights, 8192, 0, 2 * GiB, billed);
@@ -718,6 +719,7 @@ test "resolvePrefillChunk: the sizer and the guard bill the chunk that was pinne
         cfg.isMoe(),
         cfg.longCtxGated(),
         cfg.pinned_prefill_chunk,
+        0,
     ));
     // Unpinned keeps the launch width — a model the sizer never ran on must
     // not silently get a narrower forward than the guard bills.
@@ -730,6 +732,7 @@ test "resolvePrefillChunk: the sizer and the guard bill the chunk that was pinne
         cfg.isMoe(),
         cfg.longCtxGated(),
         unpinned_prefill_chunk,
+        0,
     ));
     // An explicit --prefill-chunk outranks the pin in BOTH directions.
     generate_mod.prefillCli().override = 2048;
@@ -746,6 +749,7 @@ test "resolvePrefillChunk: the sizer and the guard bill the chunk that was pinne
         cfg.isMoe(),
         cfg.longCtxGated(),
         cfg.pinned_prefill_chunk,
+        0,
     ));
 }
 
@@ -1116,6 +1120,9 @@ test "the 458k prefill's two unbilled terms are billed: retained checkpoints and
     http_server.launch().ssm_checkpoint_max = 32;
     defer http_server.launch().ssm_checkpoint_max = saved_cp_max;
     const held = retainedSsmCheckpointBytes(&cfg, seq, 0, chunk);
+    var disabled = cfg;
+    disabled.ssm_checkpoint_stride_override = 0;
+    try t.expectEqual(@as(u64, 0), retainedSsmCheckpointBytes(&disabled, seq, 0, chunk));
     try t.expectEqual(@as(u64, http_server.launch().ssm_checkpoint_max) * per_cp, held);
     try t.expect(held > 1_800_000_000);
     // It saturates: 393k holds the same 32 as 458k.

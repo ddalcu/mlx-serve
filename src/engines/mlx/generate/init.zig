@@ -261,6 +261,7 @@ pub fn initWithOptions(
             xfm.config.isMoe(),
             xfm.config.longCtxGated(),
             options.pinned_prefill_chunk,
+            xfm.config.prefill_chunk_override,
         )), options.decode_share_width_cap);
     // Phase-level prefill instrumentation. Enabled at debug level OR via
     // diag prefill-trace (which forces the trace line at info).
@@ -430,6 +431,7 @@ pub fn initWithOptions(
             xfm.config.has_sliding_window,
             xfm.config.isMoe(),
             xfm.config.longCtxGated(),
+            0,
             0,
         ));
         adapt_state.width_min = @intCast(PREFILL_CHUNK);

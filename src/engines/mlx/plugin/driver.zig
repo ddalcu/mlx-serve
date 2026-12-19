@@ -251,6 +251,7 @@ fn promptChunkAt(config: *const ModelConfig, seq: u64) u32 {
         config.isMoe(),
         config.longCtxGated(),
         config.pinned_prefill_chunk,
+        config.prefill_chunk_override,
     )));
 }
 
@@ -271,10 +272,10 @@ fn streamPromptNeed(config: *const ModelConfig, seq: u64, chunk: u32) ?u64 {
 }
 
 /// The checkpoints a whole-prompt pass of up to `seq` tokens can hold (`wholePromptCheckpointBound`): at the stride
-/// and cap every load hands the model (`launchSsmCheckpointStride`, `ssm_checkpoint_max`), its dense low grid
+/// and cap every load hands the model (`modelSsmCheckpointStride`, `ssm_checkpoint_max`), its dense low grid
 /// `longCtxGated`'s. A load that keeps no prefix cache files none, so this never bills fewer than the engine files.
 fn passCheckpoints(config: *const ModelConfig, seq: u64) u64 {
-    const stride = @import("../admission/hot_cache_plan.zig").launchSsmCheckpointStride();
+    const stride = @import("../admission/hot_cache_plan.zig").modelSsmCheckpointStride(config);
     const max = @import("../../../host/http/server.zig").launch().ssm_checkpoint_max;
     return @import("../generate/prefill_chunk.zig").wholePromptCheckpointBound(@intCast(seq), stride, config.longCtxGated(), max);
 }

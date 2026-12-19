@@ -16,6 +16,7 @@ const params = @import("../gpu_thread/params.zig");
 const requests = @import("../gpu_thread/requests.zig");
 const LoadedModel = @import("../registry/registry.zig").LoadedModel;
 const Stream = @import("stream.zig").Stream;
+const run_queue = @import("../run_queue/queue.zig");
 
 pub const Slot = handles.Slot;
 pub const Err = ?[]const u8;
@@ -33,7 +34,7 @@ pub const Api = struct {
     complete: *const fn (*Scheduler, *Slot) void,
     cancel: *const fn (*Slot) void,
     // ── models
-    ensure_loaded: *const fn (*Scheduler, []const u8, *?*LoadedModel) Err,
+    ensure_loaded: *const fn (*Scheduler, []const u8, []const u8, *?*LoadedModel) Err,
     release: *const fn (*Scheduler, *LoadedModel) void,
     release_status: *const fn (*Scheduler, *LoadedModel) void,
     load_error_name: *const fn (*Scheduler, std.mem.Allocator, []const u8) ?[]u8,
@@ -279,9 +280,9 @@ pub fn submit(sch: *Scheduler, p: params.SubmitParams) !*Slot {
     return out.?;
 }
 
-pub fn ensureLoaded(sch: *Scheduler, id: []const u8) !*LoadedModel {
+pub fn ensureLoaded(sch: *Scheduler, id: []const u8, profile: []const u8) !*LoadedModel {
     var out: ?*LoadedModel = null;
-    try err_name.check(api().ensure_loaded(sch, id, &out));
+    try err_name.check(api().ensure_loaded(sch, id, profile, &out));
     return out.?;
 }
 
@@ -393,11 +394,13 @@ pub const Running = struct {
             return err_name.toError(name);
         }
         stream.canceller = .{ .ctx = out.?, .cancel = cancelSlot };
+        run_queue.attach(stream);
         return .{ .sch = sch, .slot = out.?, .stream = stream };
     }
 
     /// Hands the slot back to the engine and lets go of the stream.
     pub fn done(self: Running) void {
+        run_queue.detach();
         api().complete(self.sch, self.slot);
         self.stream.release();
     }

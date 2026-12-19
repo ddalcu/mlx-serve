@@ -5,12 +5,15 @@ const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const startup_work = @import("../../sdk/util/startup_work.zig");
 const log = @import("../../sdk/util/log.zig");
+const io_util = @import("../../sdk/util/io_util.zig");
 const media_mod = @import("../media_jobs/gen.zig");
 const instr = @import("../metrics/metrics.zig");
 const lan_mod = @import("../lan/lan.zig");
 const multipart = @import("multipart.zig");
 const ws_mod = @import("ws.zig");
 const http_server = @import("server.zig");
+const run_queue = @import("../run_queue/queue.zig");
+const model_settings = @import("../registry/model_settings.zig");
 const request_model = @import("../api/request_model.zig");
 
 const Conn = @import("conn.zig").Conn;
@@ -135,6 +138,8 @@ const ROUTE_PATHS = [_][]const u8{
     "/v1/embeddings",
     "/v1/images/edits",
     "/v1/images/generations",
+    "/v1/lab/exclusive",
+    "/v1/lab/runs",
     "/v1/load-model",
     "/v1/load-progress",
     "/v1/messages",
@@ -453,6 +458,8 @@ pub fn handleConnection(
         // get a 404 here even though the main dispatch path below falls
         // back to default for SDK compatibility.
         log.debug("POST /v1/load-model -> 200\n", .{});
+        if (run_queue.global) |q| q.waitForRelease() catch
+            return sendErrorResponse(allocator, stream, "503 Service Unavailable", "exclusive_hold", "The server is held for an exclusive lab run; retry later", 503);
         try handleLoadModelStrict(allocator, stream, request_body);
         return;
     }
@@ -464,6 +471,14 @@ pub fn handleConnection(
         };
         defer allocator.free(body);
         try sendResponse(stream, "200 OK", "application/json", body);
+        return;
+    }
+    if (isRoute(path, "/v1/lab/exclusive")) {
+        try handleLabExclusive(allocator, stream, method);
+        return;
+    }
+    if (isRoute(path, "/v1/lab/runs")) {
+        try handleLabRuns(allocator, stream, method);
         return;
     }
     if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/unload-model")) {
@@ -674,7 +689,27 @@ pub fn handleConnection(
             return;
         }
     }
-    const lm = scheduler.ensureLoaded(requested_model_id) catch |err| {
+    const run_profile: []const u8 = if (stream.run) |m| m.profile orelse "" else "";
+    if (run_profile.len > 0) {
+        var probe: model_settings.Override = .{};
+        defer probe.deinit(allocator);
+        probe.overlay(allocator, run_profile) catch {
+            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "X-MLX-Run-Profile must be a JSON object of model-settings.json keys", 400);
+            return;
+        };
+    }
+    var run_live: run_queue.Live = undefined;
+    const in_run = if (run_queue.global) |q| q.admit(&run_live, stream.priority, stream.run) catch |err| {
+        if (err == error.ExclusiveHeld)
+            try sendErrorResponse(allocator, stream, "503 Service Unavailable", "exclusive_hold", "The server is held for an exclusive lab run; retry later", 503)
+        else if (err == error.RunTableFull)
+            try sendErrorResponse(allocator, stream, "503 Service Unavailable", "run_queue_full", "The run queue is full; retry later", 503)
+        else
+            try sendErrorResponse(allocator, stream, "503 Service Unavailable", "preempted", "This lab run was preempted by production; retry it under a new run id", 503);
+        return;
+    } else false;
+    defer if (in_run) run_live.queue.leave(&run_live);
+    var lm = scheduler.ensureLoadedProfile(requested_model_id, run_profile) catch |err| {
         // Headless gen-only boot (media models resident, no default chat
         // model): /props keeps answering with the live memory counters —
         // the app's tray polls it, and a 503 here read as "0 MB".
@@ -685,9 +720,27 @@ pub fn handleConnection(
         try sendEnsureLoadedError(allocator, stream, scheduler, requested_model_id, err);
         return;
     };
+    // A run, or prod past a load it does not accept, reloads a model another profile loaded.
+    if (run_queue.global) |q| if (q.wantProfile(stream.priority, stream.run, lm.id, if (lm.config) |c| admission.getEffectiveContextLength(c) else 0)) |want| {
+        if (!registry.loadedWith(lm, want)) {
+            const id = lm.id;
+            scheduler.release(lm);
+            scheduler.unloadModel(id) catch |err| return sendEnsureLoadedError(allocator, stream, scheduler, id, err);
+            lm = scheduler.ensureLoadedProfile(id, want) catch |err| {
+                try sendEnsureLoadedError(allocator, stream, scheduler, id, err);
+                return;
+            };
+            if (!registry.loadedWith(lm, want)) {
+                scheduler.release(lm);
+                return sendErrorResponse(allocator, stream, "503 Service Unavailable", "profile_conflict", "Another request loaded a different profile; retry later", 503);
+            }
+        }
+    };
     // A status read must not look like use — see `isStatusRoute`.
     const status_read = isStatusRoute(method, path);
     defer if (status_read) scheduler.releaseStatus(lm) else scheduler.release(lm);
+
+    if (in_run) if (lm.config) |c| run_live.queue.noteLoaded(&run_live, lm.id, admission.getEffectiveContextLength(c));
 
     // ── Phase C: handlers take `lm` directly and extract their own
     //    locals. handleConnection only needs one decision for every
@@ -986,6 +1039,39 @@ fn noteModelFallback(method: []const u8, path: []const u8, requested: []const u8
     if (http_server.g_metrics) |m| m.model_fallback_total.inc();
 }
 
+/// `GET /v1/lab/runs`: the run queue, read-only. Loopback only, like `/v1/lab/exclusive`.
+fn handleLabRuns(allocator: std.mem.Allocator, stream: *Conn, method: []const u8) !void {
+    if (!peerIsLoopback(stream)) return sendErrorResponse(allocator, stream, "403 Forbidden", "permission_error", "/v1/lab/runs is loopback only", 403);
+    if (!std.mem.eql(u8, method, "GET")) return sendErrorResponse(allocator, stream, "405 Method Not Allowed", "invalid_request_error", "Use GET", 405);
+    const body = try run_queue.renderRuns(allocator, run_queue.global, io_util.nowMsMonotonic(stream.io));
+    defer allocator.free(body);
+    try sendResponse(stream, "200 OK", "application/json", body);
+}
+
+/// `POST /v1/lab/exclusive` holds new loads and unloads every model; `DELETE` ends the hold. Loopback only.
+fn handleLabExclusive(allocator: std.mem.Allocator, stream: *Conn, method: []const u8) !void {
+    const q = run_queue.global orelse return sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", "Run queue not ready", 503);
+    if (!peerIsLoopback(stream)) return sendErrorResponse(allocator, stream, "403 Forbidden", "permission_error", "/v1/lab/exclusive is loopback only", 403);
+    if (std.mem.eql(u8, method, "DELETE")) {
+        q.unhold();
+        return sendResponse(stream, "200 OK", "application/json", "{\"status\":\"released\"}");
+    }
+    if (!std.mem.eql(u8, method, "POST")) return sendErrorResponse(allocator, stream, "405 Method Not Allowed", "invalid_request_error", "Use POST or DELETE", 405);
+    q.hold(io_util.nowMsMonotonic(stream.io), run_queue.localMinute(stream.io)) catch
+        return sendErrorResponse(allocator, stream, "409 Conflict", "exclusive_blocked", "Exclusive runs are blocked at this time of day", 409);
+    if (http_server.global_registry) |reg| if (http_server.launch().global_scheduler) |sch| {
+        var arena: std.heap.ArenaAllocator = .init(allocator);
+        defer arena.deinit();
+        const rows = try reg.snapshot(arena.allocator());
+        for (rows) |r| if (r.loaded) {
+            const id = try arena.allocator().dupe(u8, r.id);
+            sch.unloadModel(id) catch |err| log.warn("[run-queue] exclusive: unload {s}: {s}\n", .{ id, @errorName(err) });
+        };
+    };
+    var buf: [64]u8 = undefined;
+    try sendResponse(stream, "200 OK", "application/json", try std.fmt.bufPrint(&buf, "{{\"status\":\"held\",\"ttl_secs\":{d}}}", .{@divTrunc(q.config.exclusive_ttl_ms, 1000)}));
+}
+
 // ── tests ──
 
 test "/health answers warming while start-up work is owed, ok once none is left" {
@@ -1037,7 +1123,7 @@ test "the index page documents every endpoint the server serves (drift guard)" {
 test "the mlx-serve agent skill documents every /v1 endpoint it does not deliberately leave out" {
     // The skill is what an agent reads before writing client code; an endpoint
     // missing there does not exist for it.
-    const left_out = [_][]const u8{ "/v1/cache/export", "/v1/cache/import", "/v1/completions", "/v1/models/rescan", "/v1/providers", "/v1/providers/reload", "/v1/responses/compact" };
+    const left_out = [_][]const u8{ "/v1/cache/export", "/v1/cache/import", "/v1/completions", "/v1/lab/exclusive", "/v1/lab/runs", "/v1/models/rescan", "/v1/providers", "/v1/providers/reload", "/v1/responses/compact" };
     const skills = @import("agent_skills");
     outer: for (ROUTE_PATHS) |p| {
         if (!std.mem.startsWith(u8, p, "/v1/")) continue;

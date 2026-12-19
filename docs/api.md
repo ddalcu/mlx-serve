@@ -87,6 +87,28 @@ A streaming `/v1/chat/completions` request may set `"return_progress": true`. Wh
 
 Guard: `tests/test_return_progress.sh`.
 
+### Lab runs
+
+Loopback clients can group requests under `X-MLX-Run: <id>` (1–64 bytes). Send the estimated total
+duration in seconds with `X-MLX-Run-Estimate` and mark the last request with `X-MLX-Run-End: 1`.
+To override load settings, send the same `X-MLX-Run-Profile` JSON object on each request, for example
+`{"kv_quant":"4","prefill_chunk":4096,"ssm_checkpoint_stride":0}`. A malformed object returns 400.
+Changing profiles may reload the model. A zero checkpoint stride disables SSM checkpoints.
+
+A loopback request with `X-MLX-Priority: high` can use an accepted model as loaded, wait for a short run,
+or interrupt a long one. Interrupted streams end with `finish_reason` set to `preempted`. Further requests
+for that run receive 503 (`preempted`). Retry later with a new ID.
+
+| Loopback endpoint | Behavior |
+| --- | --- |
+| `GET /v1/lab/runs` | Inspect the exclusive hold, run IDs, elapsed and estimated times, and preemption status. |
+| `POST /v1/lab/exclusive` | Unload models and pause new loads until expiry. Repeat to renew. Blocked windows return 409. |
+| `DELETE /v1/lab/exclusive` | Release the hold early. Requests that exhaust their wait receive 503 (`exclusive_hold`). |
+
+At startup the server reads `~/.mlx-serve/run-queue.json`. Set `prod_accepts` (model IDs) and
+`prod_min_ctx` to allow reuse, and `exclusive_blocked` to an array of local `"HH:MM-HH:MM"` windows.
+The defaults are `wait_cap_secs` 90, `run_grace_secs` 5, `exclusive_wait_secs` 90 and `exclusive_ttl_secs` 3600.
+
 ## POST /v1/messages (Anthropic)
 
 ```bash

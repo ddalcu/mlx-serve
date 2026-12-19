@@ -21,7 +21,7 @@ const safeContextForBudget = @import("context.zig").safeContextForBudget;
 const defaultKvBits = @import("bills.zig").defaultKvBits;
 const prefillTransientReserve = @import("bills.zig").prefillTransientReserve;
 const PREFILL_CHUNK_LADDER = @import("prefill_chunk.zig").PREFILL_CHUNK_LADDER;
-const explicitPrefillChunk = @import("prefill_chunk.zig").explicitPrefillChunk;
+const explicitPrefillChunkFor = @import("prefill_chunk.zig").explicitPrefillChunkFor;
 const billedPrefillChunk = @import("prefill_chunk.zig").billedPrefillChunk;
 const sizerCtxKvBytes = @import("prefill_chunk.zig").sizerCtxKvBytes;
 const pinPrefillChunk = @import("prefill_chunk.zig").pinPrefillChunk;
@@ -86,8 +86,12 @@ pub fn effectiveSsmCheckpointStride(stride: u32, cache_capacity: u32, ram_enable
     return stride;
 }
 
-/// The stride every load hands its model (`LoadParams.ssm_checkpoint_stride`) from the launch settings, and the one a
-/// streamed bill counts checkpoints at.
+/// Admission must count the checkpoints that this model's load will enable.
+pub fn modelSsmCheckpointStride(config: *const model_mod.ModelConfig) u32 {
+    const l = http_server.launch();
+    return effectiveSsmCheckpointStride(config.ssm_checkpoint_stride_override orelse l.ssm_checkpoint_stride, l.prefix_cache_capacity, l.prefix_cache_ram_enabled, l.prefix_cache_disk_bytes);
+}
+
 pub fn launchSsmCheckpointStride() u32 {
     const l = http_server.launch();
     return effectiveSsmCheckpointStride(l.ssm_checkpoint_stride, l.prefix_cache_capacity, l.prefix_cache_ram_enabled, l.prefix_cache_disk_bytes);
@@ -133,7 +137,7 @@ pub const HotCachePlan = struct {
 /// ceiling bought a wider rung and a smaller cache: 3873 vs 1076 MB). An explicit
 /// `--prefill-chunk` is billed as-is; ungated archs keep the sizer's rung.
 pub fn clampReserveWidth(config: *const model_mod.ModelConfig, pinned_width: u32) u32 {
-    if (explicitPrefillChunk() > 0) return pinned_width;
+    if (explicitPrefillChunkFor(config) > 0) return pinned_width;
     if (!perRequestPrefillChunkEnabled(config)) return pinned_width;
     return PREFILL_CHUNK_LADDER[PREFILL_CHUNK_LADDER.len - 1];
 }

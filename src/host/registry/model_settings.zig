@@ -45,6 +45,11 @@ pub const Override = struct {
     /// The speculation sidecar: "off", "auto" (the pack's own `drafter/`) or an
     /// absolute path. Owned.
     drafter: ?[]const u8 = null,
+    /// This model's prefill chunk, as `--prefill-chunk` sets one for every model.
+    prefill_chunk: ?u32 = null,
+    /// This model's SSM checkpoint stride (`--ssm-checkpoint-stride`); 0 turns checkpoints off.
+    ssm_checkpoint_stride: ?u32 = null,
+
     /// A looped model's LoopCD decoding, as its plugin's parse reads it: the entry's JSON value. Owned.
     loopcd: ?[]const u8 = null,
     /// A model's GLP vector as a JSON `{path, alpha?}` object, armed at load. Owned.
@@ -53,7 +58,7 @@ pub const Override = struct {
     keep_resident: ?bool = null,
 
     pub fn isEmpty(o: Override) bool {
-        return o.keep_resident == null and o.ctx_size == null and o.kv_quant == null and o.mtp == null and o.mtp_acceptance == null and
+        return o.prefill_chunk == null and o.ssm_checkpoint_stride == null and o.keep_resident == null and o.ctx_size == null and o.kv_quant == null and o.mtp == null and o.mtp_acceptance == null and
             o.mtp_greedy_tail == null and o.int8_prefill == null and o.qwen4_w8a8 == null and o.lm_head_mxfp8 == null and o.ane == null and o.stream_experts == null and o.engine == null and o.chat_template_kwargs == null and o.config_overrides == null and o.drafter == null and o.loopcd == null and o.glp == null;
     }
 
@@ -85,6 +90,20 @@ pub const Override = struct {
         o.config_overrides = null;
         o.drafter = null;
         o.loopcd = null;
+    }
+
+    /// A lab run's `X-MLX-Run-Profile` over the model's own settings: each key the profile sets wins, read by
+    /// the same rules as a `model-settings.json` entry.
+    pub fn overlay(o: *Override, alloc: std.mem.Allocator, profile: []const u8) !void {
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, profile, .{});
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.RunProfileNotObject;
+        const p = fromValue(alloc, parsed.value);
+        const info = @typeInfo(Override).@"struct";
+        inline for (info.field_names, info.field_types) |f, T| if (@field(p, f)) |v| {
+            if (T == ?[]const u8) if (@field(o, f)) |old| alloc.free(old);
+            @field(o, f) = v;
+        };
     }
 };
 
@@ -272,6 +291,12 @@ fn fromValue(alloc: std.mem.Allocator, v: std.json.Value) Override {
         const name = d.string;
         if (std.mem.eql(u8, name, "off") or std.mem.eql(u8, name, "auto") or std.fs.path.isAbsolute(name))
             o.drafter = alloc.dupe(u8, name) catch null;
+    };
+    if (obj.get("prefill_chunk")) |c| if (c == .integer and c.integer > 0) {
+        o.prefill_chunk = std.math.cast(u32, c.integer);
+    };
+    if (obj.get("ssm_checkpoint_stride")) |c| if (c == .integer and c.integer >= 0) {
+        o.ssm_checkpoint_stride = std.math.cast(u32, c.integer);
     };
     if (obj.get("chat_template_kwargs")) |k| if (k == .object) {
         o.chat_template_kwargs = std.json.Stringify.valueAlloc(alloc, k, .{}) catch null;
@@ -947,4 +972,28 @@ test "model_settings: an alias two models claim is named with both paths" {
     );
     defer one.deinit();
     try std.testing.expect(one.duplicateAlias() == null);
+}
+
+test "model_settings: a run profile overlays the keys it sets and keeps the rest" {
+    const a = std.testing.allocator;
+    var o: Override = .{ .ctx_size = 32768, .mtp = true, .drafter = try a.dupe(u8, "auto") };
+    defer o.deinit(a);
+    try o.overlay(a, "{\"ctx_size\": 65536, \"drafter\": \"off\", \"kv_quant\": 8}");
+    try std.testing.expectEqual(@as(?u32, 65536), o.ctx_size);
+    try std.testing.expectEqualStrings("off", o.drafter.?);
+    try std.testing.expectEqual(@as(?bool, true), o.mtp);
+    try std.testing.expect(o.kv_quant != null);
+    try std.testing.expectError(error.RunProfileNotObject, o.overlay(a, "[1]"));
+    try std.testing.expectError(error.UnexpectedEndOfInput, o.overlay(a, "{"));
+}
+
+test "model_settings: a run profile sets the prefill chunk and the SSM checkpoint stride, 0 included" {
+    const a = std.testing.allocator;
+    var o: Override = .{};
+    defer o.deinit(a);
+    try o.overlay(a, "{\"prefill_chunk\": 4096, \"ssm_checkpoint_stride\": 0}");
+    try std.testing.expectEqual(@as(?u32, 4096), o.prefill_chunk);
+    try std.testing.expectEqual(@as(?u32, 0), o.ssm_checkpoint_stride);
+    try o.overlay(a, "{\"prefill_chunk\": 0}");
+    try std.testing.expectEqual(@as(?u32, 4096), o.prefill_chunk);
 }

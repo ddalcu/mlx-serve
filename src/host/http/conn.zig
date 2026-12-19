@@ -20,6 +20,7 @@ const findHeaderValue = @import("request.zig").findHeaderValue;
 const peerIsLoopback = @import("auth.zig").peerIsLoopback;
 const AblationRequest = @import("../../sdk/request/ablation.zig").Request;
 const readRequestOver = @import("request.zig").readRequestOver;
+const runs = @import("../run_queue/runs.zig");
 
 /// Tracks how long a streaming connection has been SILENT so the token loops
 /// can emit a protocol-level keepalive before a client's idle-body timeout
@@ -106,12 +107,15 @@ pub const Conn = struct {
     /// running prefill's chunk boundaries with a longer uncached tail (`engines/mlx/prefill_interleave.zig`
     /// `PRIORITY_MAX_TAIL`). From another machine the header is ignored, not refused: it changes no output.
     priority: bool = false,
+    /// The current request's `X-MLX-Run*` headers, from loopback only: a run can make prod wait.
+    run: ?runs.Marks = null,
 
     pub fn init(c: *Conn, stream: std.Io.net.Stream, io: std.Io) void {
         c.stream = stream;
         c.io = io;
         c.client = .other;
         c.priority = false;
+        c.run = null;
         c.clearAblation();
         tuneSocket(stream.socket.handle);
         c.write_state = stream.writer(io, &c.write_buf);
@@ -148,6 +152,7 @@ pub const Conn = struct {
     pub fn noteRequestHeadersAt(c: *Conn, headers: []const u8, head_read_ms: i64) void {
         c.client = instr.Client.fromUserAgent(findHeaderValue(headers, "user-agent"));
         c.priority = if (findHeaderValue(headers, "x-mlx-priority")) |v| std.ascii.eqlIgnoreCase(v, "high") and peerIsLoopback(c) else false;
+        c.run = if (peerIsLoopback(c)) runMarks(headers) else null;
         c.clearAblation();
         c.ablation_key = findHeaderValue(headers, "x-ablation-key");
         c.session_key = if (findHeaderValue(headers, "x-session-key")) |v| sessionTag(v) else 0;
@@ -180,6 +185,18 @@ pub const Conn = struct {
         for (value) |byte| if (byte < '0' or byte > '9') return null;
         const parsed = std.fmt.parseInt(u64, value, 10) catch return null;
         return if (parsed > 0) parsed else null;
+    }
+
+    fn runMarks(headers: []const u8) ?runs.Marks {
+        const id = findHeaderValue(headers, "x-mlx-run") orelse return null;
+        if (id.len == 0 or id.len > runs.MAX_ID) return null;
+        const est = findHeaderValue(headers, "x-mlx-run-estimate");
+        return .{
+            .id = id,
+            .estimate_s = if (est) |v| std.fmt.parseInt(u32, v, 10) catch null else null,
+            .end = std.mem.eql(u8, findHeaderValue(headers, "x-mlx-run-end") orelse "", "1"),
+            .profile = findHeaderValue(headers, "x-mlx-run-profile"),
+        };
     }
 
     pub fn clearAblation(c: *Conn) void {
@@ -557,6 +574,31 @@ test "Conn: X-MLX-Priority: high from this machine marks its own request only" {
     Conn.init(&conn, .{ .socket = .{ .handle = -1, .address = remote } }, io);
     conn.noteRequestHeaders("POST /v1/messages HTTP/1.1\r\nX-MLX-Priority: high\r\n\r\n");
     try testing.expect(!conn.priority);
+}
+
+test "Conn: X-MLX-Run marks a request from this machine as a lab run's, and the next request starts without it" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const local: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 4242 } };
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = -1, .address = local } }, io);
+    try testing.expect(conn.run == null);
+    conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nX-MLX-Run: sweep-7\r\nX-MLX-Run-Estimate: 600\r\n" ++
+        "X-MLX-Run-Profile: {\"ctx_size\":131072}\r\n\r\n");
+    try testing.expectEqualStrings("sweep-7", conn.run.?.id);
+    try testing.expectEqual(@as(?u32, 600), conn.run.?.estimate_s);
+    try testing.expectEqualStrings("{\"ctx_size\":131072}", conn.run.?.profile.?);
+    try testing.expect(!conn.run.?.end);
+    conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nX-MLX-Run: sweep-7\r\nX-MLX-Run-End: 0\r\n\r\n");
+    try testing.expect(!conn.run.?.end);
+    conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nX-MLX-Run: sweep-7\r\nX-MLX-Run-End: 1\r\n\r\n");
+    try testing.expect(conn.run.?.end);
+    try testing.expectEqual(@as(?u32, null), conn.run.?.estimate_s);
+    conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nX-MLX-Run-Estimate: 600\r\n\r\n");
+    try testing.expect(conn.run == null); // no id, no run
+    const remote: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 10, 0, 0, 9 }, .port = 4242 } };
+    Conn.init(&conn, .{ .socket = .{ .handle = -1, .address = remote } }, io);
+    conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nX-MLX-Run: sweep-7\r\n\r\n");
+    try testing.expect(conn.run == null); // a run makes prod wait, so only this machine may mark one
 }
 
 test "Conn: a request's X-Ablation line rides both response heads, and the next request starts without it or the key" {

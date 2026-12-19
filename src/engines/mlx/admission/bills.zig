@@ -10,7 +10,7 @@ const http_server = @import("../../../host/http/server.zig");
 
 const configuredKvQuantFor = @import("../../../host/http/server.zig").configuredKvQuantFor;
 const resolvedPrefixCacheMem = @import("hot_cache_plan.zig").resolvedPrefixCacheMem;
-const launchSsmCheckpointStride = @import("hot_cache_plan.zig").launchSsmCheckpointStride;
+const modelSsmCheckpointStride = @import("hot_cache_plan.zig").modelSsmCheckpointStride;
 const getEffectiveContextLength = @import("context.zig").getEffectiveContextLength;
 const qsaMaskBytes = @import("../../../plugins/qwen4_exp/bill.zig").qsaMaskBytes;
 
@@ -377,7 +377,7 @@ pub const warmForwardRows = sdk_bill.warmForwardRows;
 /// checkpoints are already resident and merged, never re-allocated).
 pub fn retainedSsmCheckpointBytes(config: *const model_mod.ModelConfig, seq: u64, matched: u64, chunk: u64) u64 {
     const per_cp = config.ssmCheckpointBytes();
-    const launch_stride = launchSsmCheckpointStride();
+    const launch_stride = modelSsmCheckpointStride(config);
     if (per_cp == 0 or launch_stride == 0) return 0;
     const stride: u64 = generate_mod.effectiveSsmCheckpointStride(
         launch_stride,

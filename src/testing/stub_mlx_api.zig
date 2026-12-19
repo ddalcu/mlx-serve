@@ -115,7 +115,7 @@ pub const api: host_mlx.Api = .{
         }
     }.call,
     .ensure_loaded = struct {
-        fn call(_: *Scheduler, _: []const u8, _: *?*LoadedModel) host_mlx.Err {
+        fn call(_: *Scheduler, _: []const u8, _: []const u8, _: *?*LoadedModel) host_mlx.Err {
             unreached();
         }
     }.call,

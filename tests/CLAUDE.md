@@ -108,6 +108,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_batched_equivalence.sh` batched == serial (incl. kv8, and `--no-batched-decode` single-flight) · `test_batched_transition.sh` solo -> batched join
 - `test_batched_features.sh` mixed features in one group · `test_batched_past_block_width.sh` 20 streams beside a drafter
 - `test_concurrent_throughput.sh`, `test_concurrent_cancellation.sh` --max-concurrent
+- `test_run_queue.sh` lab runs: profile loads, prod preemption, `/v1/lab/exclusive`
 - `test_prefill_interleave.sh` decode during a cold prefill · `test_boundary_admission.sh` small requests at chunk boundaries
 - `test_admission_held_batch.sh` a request held for memory leaves the rest of its batch admitted
 - `test_first_token_early.sh` prefill token streams first · `test_stream_keepalive.sh` (+ `stream_keepalive_probe.py`) socket liveness

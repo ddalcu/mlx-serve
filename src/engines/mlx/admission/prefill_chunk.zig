@@ -166,6 +166,11 @@ pub fn explicitPrefillChunk() u32 {
     return @intCast(raw);
 }
 
+/// The width someone set for this model: its `prefill_chunk` setting, else `--prefill-chunk`; 0 = none.
+pub fn explicitPrefillChunkFor(config: *const model_mod.ModelConfig) u32 {
+    return if (config.prefill_chunk_override > 0) config.prefill_chunk_override else explicitPrefillChunk();
+}
+
 /// The chunk this model is billed at, and therefore runs at. `chunk_override` (0 = none)
 /// mirrors `generate.effectivePrefillChunk`'s precedence.
 pub fn billedPrefillChunk(
@@ -213,7 +218,7 @@ pub fn staticPrefillChunk(config: *const model_mod.ModelConfig) u32 {
     const hot_cache_ask = if (config.longCtxGated()) resolvedPrefixCacheMem() else legacyPrefixCacheAsk();
     // The override's precedence is the second gated input: ungated, `--prefill-chunk` still outranks the pin only at
     // forward time, as before.
-    const pin_override: u32 = if (config.longCtxGated()) explicitPrefillChunk() else 0;
+    const pin_override: u32 = if (config.longCtxGated()) explicitPrefillChunkFor(config) else 0;
     return billedPrefillChunk(config, kv_bits, contextCeiling(), resident, sizerCtxKvBytes(config, kv_bits), hot_cache_ask, pin_override);
 }
 
@@ -227,7 +232,7 @@ pub fn pinPrefillChunk(config: *model_mod.ModelConfig) u32 {
         config.pinned_prefill_chunk = staticPrefillChunk(config);
         pinPasses(config);
         // Say when the ctx bar is the binding one.
-        if (config.longCtxGated() and explicitPrefillChunk() == 0) {
+        if (config.longCtxGated() and explicitPrefillChunkFor(config) == 0) {
             const kv_bits: u64 = defaultKvBits(config);
             const hot_cache_ask = resolvedPrefixCacheMem();
             const share_only = resolvePrefillChunk(config, kv_bits, contextCeiling(), config.sizedResident(), 0, hot_cache_ask);
@@ -257,11 +262,11 @@ fn pinPasses(config: *model_mod.ModelConfig) void {
     const cap = prefillChunkCap(config, contextCeiling(), config.sizedResident(), sizerCtxKvBytes(config, kv_bits), hot_cache_ask);
     const manual = manualServed(config);
     const context: u64 = if (manual > 0) manual else config.contextCap();
-    const rows = config.passWidest(cap, context, explicitPrefillChunk(), config.pinned_prefill_chunk);
+    const rows = config.passWidest(cap, context, explicitPrefillChunkFor(config), config.pinned_prefill_chunk);
     if (rows == 0) return;
     config.pass_rows = rows;
     config.pinned_prefill_chunk = rows;
-    log.info("[prefill] the model's own prompt passes: up to {d} rows ({s}; {d} MB of a {d} MB share)\n", .{ rows, if (explicitPrefillChunk() > 0) "--prefill-chunk" else "memory-sized", prefillTransientReserve(config, kv_bits, rows) >> 20, cap >> 20 });
+    log.info("[prefill] the model's own prompt passes: up to {d} rows ({s}; {d} MB of a {d} MB share)\n", .{ rows, if (explicitPrefillChunkFor(config) > 0) "--prefill-chunk" else "memory-sized", prefillTransientReserve(config, kv_bits, rows) >> 20, cap >> 20 });
 }
 
 /// The width a ladder rung actually forwards at for this prompt.
@@ -360,6 +365,7 @@ fn rungWidth(config: *const model_mod.ModelConfig, seq: u64, rung: u32, long_ctx
             config.isMoe(),
             long_ctx_gated,
             rung,
+            0,
         )),
         @as(u64, std.math.maxInt(u32)),
     );
@@ -378,7 +384,7 @@ pub fn requestPrefillChunkNow(
     enable_mtp: bool,
 ) u32 {
     const pin: u32 = config.pinned_prefill_chunk;
-    const explicit: u32 = explicitPrefillChunk();
+    const explicit: u32 = explicitPrefillChunkFor(config);
     if (explicit > 0) return @intCast(config.cappedPrefillChunk(explicit));
     if (!perRequestPrefillChunkEnabled(config)) return pin;
 
@@ -404,7 +410,7 @@ pub var adaptive_chunk_override: ?bool = null;
 pub fn adaptivePrefillChunkEnabled(config: *const model_mod.ModelConfig) bool {
     // Arch first: the cheapest and most selective, and this runs once per chunk boundary.
     if (!config.perRequestPrefillChunk()) return false;
-    if (explicitPrefillChunk() > 0) return false;
+    if (explicitPrefillChunkFor(config) > 0) return false;
     if (!perRequestPrefillChunkEnabled(config)) return false;
     return adaptive_chunk_override orelse true;
 }
@@ -686,6 +692,7 @@ test "the SSD-first budget bills the FLOOR reserve, at the deployed pack's live 
         cfg.isMoe(),
         cfg.longCtxGated(),
         cfg.pinned_prefill_chunk,
+        0,
     ));
     try t.expect(perRequestPrefillChunkEnabled(&cfg));
     const floor_w = clampReserveWidth(&cfg, chunk);
@@ -795,6 +802,7 @@ test "an auto boot advertises the session the SSD-first budget floor was billed 
         cfg.isMoe(),
         cfg.longCtxGated(),
         cfg.pinned_prefill_chunk,
+        0,
     ));
     const per_tok: u64 = kvBytesPerTokenAtBits(cfg.kvBytesPerToken(), kv_bits) +| statePerTokenBilled(&cfg);
     const transient: u64 = prefillTransientReserve(&cfg, kv_bits, chunk);

@@ -211,6 +211,9 @@ pub const LoadedModel = struct {
     /// path; empty when no drafter is loaded. Allocator-owned dupe.
     drafter_path: []const u8,
     drafter_block_size: u32,
+    /// The `X-MLX-Run-Profile` this load was made with ("" = the model's own settings). Owned; under the
+    /// registry mutex.
+    profile: []const u8 = "",
     /// The model's MTP head, when it has one: a Qwen sidecar / in-checkpoint
     /// head auto-loaded from the model dir, or an arch whose head is part of
     /// its own trunk. Null when neither is present.
@@ -419,6 +422,7 @@ pub const LoadedModel = struct {
             self.config = null;
         }
         if (self.error_name) |n| self.allocator.free(n);
+        if (self.profile.len > 0) self.allocator.free(self.profile);
         if (self.drafter_path.len > 0) self.allocator.free(self.drafter_path);
         if (self.arch_hint.len > 0) self.allocator.free(self.arch_hint);
         self.allocator.free(self.id);
@@ -900,6 +904,20 @@ pub const ModelRegistry = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         return self.entries.get(id) orelse error.UnknownModelId;
+    }
+
+    /// Records the profile a cold load was made with.
+    pub fn stampProfileLocked(_: *ModelRegistry, lm: *LoadedModel, profile: []const u8) !void {
+        const owned = if (profile.len > 0) try lm.allocator.dupe(u8, profile) else "";
+        if (lm.profile.len > 0) lm.allocator.free(lm.profile);
+        lm.profile = owned;
+    }
+
+    /// Whether `lm` was loaded with `profile`.
+    pub fn loadedWith(self: *ModelRegistry, lm: *const LoadedModel, profile: []const u8) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return std.mem.eql(u8, lm.profile, profile);
     }
 
     /// Resolve `id` (or the default when `id` is null/empty/"mlx-serve")
@@ -1975,6 +1993,18 @@ test "ModelRegistry: ensureLoaded fails on unloaded stub" {
     try reg.setDefault("foo");
     try testing.expectError(error.NotLoaded, reg.ensureLoaded("foo"));
     try testing.expectError(error.UnknownModelId, reg.ensureLoaded("bar"));
+}
+
+test "ModelRegistry: a load remembers the run profile it was made with, and a later load replaces it" {
+    var reg = try ModelRegistry.init(testing.allocator, std.Io.Threaded.global_single_threaded.io(), null, 3, 0, null);
+    defer reg.deinit();
+    const lm = try makeReadyStub(reg, "foo", 1024);
+    try testing.expect(reg.loadedWith(lm, "") and !reg.loadedWith(lm, "{\"ctx_size\":65536}"));
+    try reg.stampProfileLocked(lm, "{\"ctx_size\":65536}");
+    try testing.expect(reg.loadedWith(lm, "{\"ctx_size\":65536}") and !reg.loadedWith(lm, ""));
+    try reg.stampProfileLocked(lm, "");
+    try testing.expect(reg.loadedWith(lm, ""));
+    try reg.stampProfileLocked(lm, "{}");
 }
 
 test "ModelRegistry: ensureLoaded + release refcount math" {

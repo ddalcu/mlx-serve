@@ -408,7 +408,12 @@ pub const Scheduler = struct {
 
     /// The model `id` (empty: the default), loaded and held for the caller until `release`.
     pub fn ensureLoaded(self: *Scheduler, id: []const u8) !*LoadedModel {
-        return mlx_engine.ensureLoaded(self, id);
+        return mlx_engine.ensureLoaded(self, id, "");
+    }
+
+    /// `ensureLoaded` for a lab run: a cold load overlays `profile` on the model's settings.
+    pub fn ensureLoadedProfile(self: *Scheduler, id: []const u8, profile: []const u8) !*LoadedModel {
+        return mlx_engine.ensureLoaded(self, id, profile);
     }
 
     pub fn release(self: *Scheduler, lm: *LoadedModel) void {

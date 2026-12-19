@@ -90,7 +90,7 @@ test "dsv41 prefill chunk: pinned at 8192 on a big machine, and kept there howev
     cfg.pinned_prefill_chunk = resolvePrefillChunk(&cfg, 16, 240 * gb, 140 * gb, 0, 0);
     try t.expectEqual(@as(u32, 8192), cfg.pinned_prefill_chunk);
     for ([_]usize{ 8192, 65536, 131_072, 1 << 20 }) |ctx|
-        try t.expectEqual(@as(usize, 8192), effectivePrefillChunk(cfg.prefillScoreHeadDim(), cfg.num_attention_heads, ctx, cfg.has_sliding_window, cfg.isMoe(), cfg.longCtxGated(), cfg.pinned_prefill_chunk));
+        try t.expectEqual(@as(usize, 8192), effectivePrefillChunk(cfg.prefillScoreHeadDim(), cfg.num_attention_heads, ctx, cfg.has_sliding_window, cfg.isMoe(), cfg.longCtxGated(), cfg.pinned_prefill_chunk, 0));
 }
 
 test "plugin bill parity: all five built-ins with non-zero bill terms match legacy ModelConfig" {

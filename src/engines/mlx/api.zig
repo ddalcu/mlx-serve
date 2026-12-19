@@ -122,8 +122,8 @@ fn cancel(slot: *Slot) void {
     slot.cancel();
 }
 
-fn ensureLoaded(sch: *Scheduler, id: []const u8, out: *?*LoadedModel) ?[]const u8 {
-    out.* = scheduler.ensureLoaded(sch, id) catch |e| return @errorName(e);
+fn ensureLoaded(sch: *Scheduler, id: []const u8, profile: []const u8, out: *?*LoadedModel) ?[]const u8 {
+    out.* = scheduler.ensureLoaded(sch, id, profile) catch |e| return @errorName(e);
     return null;
 }
 

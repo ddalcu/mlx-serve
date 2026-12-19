@@ -133,6 +133,7 @@ const io_util = @import("../../sdk/util/io_util.zig");
 const lan_mod = @import("../lan/lan.zig");
 const launch_mod = @import("../launch/launch.zig");
 const providers_mod = @import("../api/providers.zig");
+const run_queue = @import("../run_queue/queue.zig");
 const multipart = @import("multipart.zig");
 const ws_mod = @import("ws.zig");
 const ollama_mod = @import("../api/ollama/translate.zig");
@@ -612,6 +613,14 @@ pub fn serve(
         g_providers = null;
         p.shutdown();
     };
+    var rq_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const rq_path = std.fmt.bufPrint(&rq_path_buf, "{s}/.mlx-serve/{s}", .{ std.mem.span(env.get(.HOME) orelse "/tmp"), run_queue.config.FILE_NAME }) catch "";
+    var rq: run_queue.Queue = .init(io, .load(allocator, io, rq_path));
+    run_queue.global = &rq;
+    defer {
+        run_queue.global = null;
+        rq.deinit();
+    }
 
     if (serverState().server_config.request_timeout_sec > 0) {
         log.info("Request timeout: {d}s\n", .{serverState().server_config.request_timeout_sec});

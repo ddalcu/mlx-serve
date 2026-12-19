@@ -170,12 +170,13 @@ pub fn boundedPrefillChunk(base_chunk: usize, score_head_dim: u32, n_heads: u32,
 /// boundedPrefillChunk. Exported so server.zig's admission guard
 /// (checkAttentionMemory) models the SAME chunk the prefill will run with —
 /// the guard and the real prefill must not drift.
-pub fn effectivePrefillChunk(head_dim: u32, n_heads: u32, total_ctx: usize, sliding_band_arch: bool, is_moe: bool, long_ctx_gated: bool, pinned_chunk: usize) usize {
+pub fn effectivePrefillChunk(head_dim: u32, n_heads: u32, total_ctx: usize, sliding_band_arch: bool, is_moe: bool, long_ctx_gated: bool, pinned_chunk: usize, model_chunk: u32) usize {
     // `pinned_chunk` is the machine-sized cap frozen at load
     // (`ModelConfig.pinned_prefill_chunk`, from `server.resolvePrefillChunk`):
     // the widest chunk whose one-off transient reserve still leaves this box a
-    // real KV budget. It NARROWS, never raises, and an explicit
-    // `--prefill-chunk` outranks it — the operator asked for a width.
+    // real KV budget. It NARROWS, never raises, and an explicit width
+    // (`model_chunk`, the model's `prefill_chunk`, else `--prefill-chunk`) outranks it.
+    if (model_chunk > 0) return boundedPrefillChunk(model_chunk, head_dim, n_heads, total_ctx, sliding_band_arch, is_moe, long_ctx_gated);
     const launch: usize = if (head_dim == 0 and !generate_mod.prefillCli().explicit) WIDE_PREFILL_CHUNK else generate_mod.prefillCli().override;
     const base: usize = if (generate_mod.prefillCli().explicit)
         launch
@@ -532,7 +533,7 @@ test "decodeShareCapped: the share cap narrows an explicit and an env width" {
     }
     generate_mod.prefillCli().override = 8192;
     generate_mod.prefillCli().explicit = true;
-    const explicit = effectivePrefillChunk(128, 8, 1024, false, false, false, 2048);
+    const explicit = effectivePrefillChunk(128, 8, 1024, false, false, false, 2048, 0);
     try std.testing.expectEqual(@as(usize, 8192), explicit);
     try std.testing.expectEqual(@as(usize, 1024), decodeShareCapped(explicit, 1024));
     try std.testing.expectEqual(@as(usize, 8192), decodeShareCapped(explicit, 0));
@@ -551,11 +552,11 @@ test "effectivePrefillChunk: the machine cap bounds every auto width, an explici
     generate_mod.prefillCli().explicit = false;
     generate_mod.prefillCli().override = WIDE_PREFILL_CHUNK;
     // A per-request rung (8192) and an unpinned adaptive cap (0) both stop at the machine's cap.
-    try std.testing.expectEqual(@as(usize, 2048), effectivePrefillChunk(256, 24, 16384, false, true, true, 8192));
-    try std.testing.expectEqual(@as(usize, 2048), effectivePrefillChunk(256, 24, 16384, false, true, true, 0));
+    try std.testing.expectEqual(@as(usize, 2048), effectivePrefillChunk(256, 24, 16384, false, true, true, 8192, 0));
+    try std.testing.expectEqual(@as(usize, 2048), effectivePrefillChunk(256, 24, 16384, false, true, true, 0, 0));
     generate_mod.prefillCli().explicit = true;
     generate_mod.prefillCli().override = 8192;
-    try std.testing.expectEqual(@as(usize, 8192), effectivePrefillChunk(256, 24, 16384, false, true, true, 8192));
+    try std.testing.expectEqual(@as(usize, 8192), effectivePrefillChunk(256, 24, 16384, false, true, true, 8192, 0));
 }
 
 /// Walk a chunked prefill as `runPrefill` does, taking the width from `widths` at each boundary (the last entry repeats).
@@ -979,14 +980,14 @@ test "effectivePrefillChunk: an arch with no prefill score tensor defaults to th
     }
     generate_mod.prefillCli().override = 8192;
     generate_mod.prefillCli().explicit = false;
-    try testing.expectEqual(WIDE_PREFILL_CHUNK, effectivePrefillChunk(0, 64, 32768, true, true, false, 0));
-    try testing.expectEqual(WIDE_PREFILL_CHUNK, effectivePrefillChunk(0, 64, 32768, true, true, false, WIDE_PREFILL_CHUNK));
-    try testing.expectEqual(@as(usize, 8192), effectivePrefillChunk(0, 64, 32768, true, true, false, 8192));
+    try testing.expectEqual(WIDE_PREFILL_CHUNK, effectivePrefillChunk(0, 64, 32768, true, true, false, 0, 0));
+    try testing.expectEqual(WIDE_PREFILL_CHUNK, effectivePrefillChunk(0, 64, 32768, true, true, false, WIDE_PREFILL_CHUNK, 0));
+    try testing.expectEqual(@as(usize, 8192), effectivePrefillChunk(0, 64, 32768, true, true, false, 8192, 0));
     // Every other arch keeps the launch width.
-    try testing.expectEqual(@as(usize, 8192), effectivePrefillChunk(128, 32, 32768, false, false, false, WIDE_PREFILL_CHUNK));
+    try testing.expectEqual(@as(usize, 8192), effectivePrefillChunk(128, 32, 32768, false, false, false, WIDE_PREFILL_CHUNK, 0));
     generate_mod.prefillCli().override = 4096;
     generate_mod.prefillCli().explicit = true;
-    try testing.expectEqual(@as(usize, 4096), effectivePrefillChunk(0, 64, 32768, true, true, false, WIDE_PREFILL_CHUNK));
+    try testing.expectEqual(@as(usize, 4096), effectivePrefillChunk(0, 64, 32768, true, true, false, WIDE_PREFILL_CHUNK, 0));
 }
 
 test "boundedPrefillChunk: a long-context-gated MoE hd-256 arch offers the 8192 rung, an ungated one caps at 4096" {
@@ -1294,4 +1295,17 @@ test "reservedPrefillTokens: a reserving model reserves its whole request to the
     var toy = ling;
     toy.model_type = "toy_hybrid";
     try t.expectEqual(@as(u64, 33_591 + 512), reservedPrefillTokens(&toy, 33_591, 11_198, 512));
+}
+
+test "effectivePrefillChunk: a model's own explicit width outranks its pin and the launch default" {
+    const saved_explicit = generate_mod.prefillCli().explicit;
+    const saved_override = generate_mod.prefillCli().override;
+    defer {
+        generate_mod.prefillCli().explicit = saved_explicit;
+        generate_mod.prefillCli().override = saved_override;
+    }
+    generate_mod.prefillCli().explicit = false;
+    generate_mod.prefillCli().override = 8192;
+    try std.testing.expectEqual(@as(usize, 16384), effectivePrefillChunk(128, 8, 1024, false, false, false, 4096, 16384));
+    try std.testing.expectEqual(@as(usize, 4096), effectivePrefillChunk(128, 8, 1024, false, false, false, 4096, 0));
 }

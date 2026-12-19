@@ -201,6 +201,7 @@ pub fn aneOpen(sch: *Scheduler, params: anytype) !bool {
     const gpa = sch.allocator;
     // The drafter resolves as on the GPU: launch flags, the per-model setting, else the pack's own.
     const chosen = drafterFor(params.no_drafter, params.drafter_dir, params.config.drafter_override);
+    const ssm_stride = params.config.ssm_checkpoint_stride_override orelse params.ssm_checkpoint_stride;
     const in_dir: ?[]u8 = if (chosen == null) dflash_mod.resolveInDirDrafter(sch.io, gpa, params.model_dir) else null;
     defer if (in_dir) |d| gpa.free(d);
     const drafter: ?[]const u8 = if (chosen) |d| (if (d.len > 0) d else null) else in_dir;
@@ -213,8 +214,8 @@ pub fn aneOpen(sch: *Scheduler, params: anytype) !bool {
         .suppress_ids = suppress_ids,
         .defined_vocab = if (params.config.unpadded_vocab_size > 0) params.config.unpadded_vocab_size else @intCast(params.tok.definedVocabSize()),
         // The hot prefix cache's switches: its entry cap counts checkpoints here, each a full DeltaNet state.
-        .cache = if (params.prefix_cache_capacity > 0 and params.prefix_cache_ram_enabled and params.ssm_checkpoint_stride > 0)
-            .{ .max_bytes = params.prefix_cache_mem_bytes, .max_states = params.prefix_cache_capacity, .stride = params.ssm_checkpoint_stride }
+        .cache = if (params.prefix_cache_capacity > 0 and params.prefix_cache_ram_enabled and ssm_stride > 0)
+            .{ .max_bytes = params.prefix_cache_mem_bytes, .max_states = params.prefix_cache_capacity, .stride = ssm_stride }
         else
             null,
     }, .{});

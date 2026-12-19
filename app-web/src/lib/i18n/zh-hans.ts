@@ -688,6 +688,10 @@ const ZH: Record<string, string> = {
   "Live sessions unavailable.": "实时会话不可用。",
   "Liveness probe": "存活探测",
   "Lo-fi study beats": "Lo-fi 学习节拍",
+  "List active lab runs and the exclusive hold on this machine":
+    "列出本机正在进行的实验和独占状态",
+  "Unload models and pause new loads on this machine until DELETE or expiry":
+    "卸载模型并暂停本机的新加载请求，直到收到 DELETE 请求或独占期结束",
   "Load a discovered model, or register + load one by absolute path":
     "加载已发现的模型，或用绝对路径注册并加载一个",
   Loaded: "已加载",

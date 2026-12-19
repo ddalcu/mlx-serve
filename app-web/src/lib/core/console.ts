@@ -212,6 +212,18 @@ const apiReference = [
     ),
   },
   {
+    method: "GET",
+    path: "/v1/lab/runs",
+    description: N("List active lab runs and the exclusive hold on this machine"),
+  },
+  {
+    method: "POST",
+    path: "/v1/lab/exclusive",
+    description: N(
+      "Unload models and pause new loads on this machine until DELETE or expiry",
+    ),
+  },
+  {
     method: "POST",
     path: "/v1/load-model",
     description: N(

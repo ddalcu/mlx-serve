@@ -246,6 +246,13 @@ pub const Stream = struct {
         return null;
     }
 
+    /// Prod took the GPU from this lab run's request (`run_queue`): finished first, so the reader's last word is
+    /// "preempted" in either shape and the engine's own `finished` cannot overwrite it.
+    pub fn preempt(self: *Stream) void {
+        self.markFinished("preempted");
+        self.cancel();
+    }
+
     /// Ends the request: the reader unblocks now, the engine stops at its next round.
     pub fn cancel(self: *Stream) void {
         self.cancelled.store(true, .release);
@@ -401,6 +408,20 @@ test "stream: an engine-cancelled request finishes as \"abort\", vLLM's word, ne
     _ = send(s, .{ .kind = .finished, .reason = .cancelled });
     try testing.expectEqual(NextResult.done, s.waitNext());
     try testing.expectEqualStrings("abort", s.finish_reason);
+}
+
+test "stream: a preempted request finishes as \"preempted\" in both shapes, whatever the engine reports after" {
+    const s = try Stream.create(testing.allocator, testing.io);
+    defer s.release();
+    s.engineHolds();
+    _ = send(s, .{ .kind = .tokens, .tokens = abi.span(u32, &.{7}) });
+    s.preempt();
+    try testing.expectEqual(abi.Action.stop, send(s, .{ .kind = .tokens, .tokens = abi.span(u32, &.{8}) }));
+    try testing.expectEqual(NextResult{ .token = 7 }, s.waitNext());
+    while (s.waitNext() != .done) {}
+    try testing.expectEqualStrings("preempted", s.finish_reason);
+    _ = send(s, .{ .kind = .finished, .reason = .cancelled });
+    try testing.expectEqualStrings("preempted", s.finish_reason);
 }
 
 test "stream: a constraint span is visible with the token that carries it; the loop details ride the finish" {

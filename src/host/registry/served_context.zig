@@ -358,6 +358,8 @@ test "keyOf: every launch flag and every per-model setting field but keep_reside
         .loopcd = "{}",
         .glp = "{\"path\":\"/v.gguf\"}",
         .config_overrides = "{}",
+        .prefill_chunk = 512,
+        .ssm_checkpoint_stride = 256,
         .keep_resident = true,
     };
     inline for (@typeInfo(Settings).@"struct".field_names) |name| {

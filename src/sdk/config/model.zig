@@ -543,6 +543,10 @@ pub const ModelConfig = struct {
     /// The pack's `config_overrides` document that was deep-merged into the bytes this config was parsed
     /// from. The SSD KV root hashes THIS, so a stored cache is never filed under a rope the load did not use. Owned.
     config_overrides_applied: ?[]const u8 = null,
+    /// The model's `prefill_chunk` setting: an explicit width for this model only; 0 = the process's.
+    prefill_chunk_override: u32 = 0,
+    /// The model's `ssm_checkpoint_stride` setting; null = `--ssm-checkpoint-stride`.
+    ssm_checkpoint_stride_override: ?u32 = null,
     /// The plugin serving this pack and its parse (`engines/mlx/plugin/config.zig`); null = the legacy path.
     plugin: ?*plugin_config.Binding = null,
     /// The facts the legacy parse declares for its family; a served config reads its plugin's (`caps`,
