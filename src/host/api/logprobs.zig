@@ -390,35 +390,6 @@ fn tokenLogprobJson(allocator: std.mem.Allocator, tok: *const Tokenizer, id: u32
     return buf.toOwnedSlice(allocator);
 }
 
-/// Counts allocator calls without changing their behaviour — lets a test pin
-/// how much heap work a formatter does per token.
-const CountingAllocator = struct {
-    allocs: usize = 0,
-
-    fn allocator(self: *CountingAllocator) std.mem.Allocator {
-        return .{
-            .ptr = self,
-            .vtable = &.{
-                .alloc = alloc,
-                .resize = std.mem.Allocator.noResize,
-                .remap = std.mem.Allocator.noRemap,
-                .free = free,
-            },
-        };
-    }
-
-    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
-        const self: *CountingAllocator = @ptrCast(@alignCast(ctx));
-        self.allocs += 1;
-        return std.testing.allocator.rawAlloc(len, alignment, ra);
-    }
-
-    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
-        _ = ctx;
-        std.testing.allocator.rawFree(memory, alignment, ra);
-    }
-};
-
 test "stream logprobs: a token whose bytes a stop hold keeps back waits for its chunk" {
     const lens = [_]usize{ 2, 3, 0, 4 };
     try std.testing.expectEqual(@as(usize, 0), sentTokens(&lens, 1));
@@ -727,7 +698,7 @@ test "contentTokenRange: logprobs cover the CONTENT, not the reasoning we stripp
 
 test "logprobs formatters do no per-token or per-byte heap work" {
     // Allocator calls are bounded by buffer growth, not by token count.
-    var counting = CountingAllocator{};
+    var counting = std.testing.FailingAllocator.init(std.testing.allocator, .{});
     const allocator = counting.allocator();
 
     var tok = Tokenizer.initEmptyForTests(std.testing.allocator, .byte_level_bpe);
@@ -750,23 +721,23 @@ test "logprobs formatters do no per-token or per-byte heap work" {
         lp.* = .{ .token_logprob = -0.5, .top_logprobs = &top };
     }
 
-    counting.allocs = 0;
+    counting.allocations = 0;
     const chat = try formatLogprobsObject(allocator, &tok, &ids, &lps);
     defer allocator.free(chat);
-    try std.testing.expect(counting.allocs <= 30);
+    try std.testing.expect(counting.allocations <= 30);
 
-    counting.allocs = 0;
+    counting.allocations = 0;
     var tbase: usize = 0;
     const legacy = try formatCompletionsLogprobs(allocator, &tok, &ids, &lps, false, &tbase);
     defer allocator.free(legacy);
-    try std.testing.expect(counting.allocs <= 30);
+    try std.testing.expect(counting.allocations <= 30);
 
     // `note` pays one scratch decode per token and nothing else.
-    counting.allocs = 0;
+    counting.allocations = 0;
     var sl = StreamLogprobs{ .allocator = allocator, .tok = &tok, .stream = null, .enabled = true };
     defer sl.deinit();
     for (ids) |id| try sl.note(id);
-    try std.testing.expect(counting.allocs <= 16);
+    try std.testing.expect(counting.allocations <= 16);
     try std.testing.expectEqual(@as(usize, 64), sl.ids.items.len);
     for (sl.lens.items, ids) |len, id| try std.testing.expectEqual(words[id].len, len);
 }
