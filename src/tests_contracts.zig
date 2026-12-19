@@ -25,6 +25,10 @@ export fn mlx_llama_log(_: c_int, _: [*:0]const u8) callconv(.c) void {}
 test {
     _ = @import("test_process.zig");
     _ = @import("sdk/blocks/hc/hc_cuda_test.zig");
+    _ = @import("sdk/blocks/norms/add_rms_cuda.zig");
+    _ = @import("sdk/blocks/rope/qk_norm_rope_cuda.zig");
+    _ = @import("sdk/blocks/mlp/swiglu_cuda.zig");
+    _ = @import("sdk/blocks/linear/embed_gemm_cuda.zig");
     _ = @import("plugins/gemma4/gelu_ple_test.zig");
     _ = @import("sdk/quant/gguf/claim_test.zig");
     _ = @import("sdk/blocks/attention/batched_test.zig");
