@@ -8,6 +8,7 @@
 
 With Nemotron, use speech past 185 s so timing requires multiple pieces.
 Without a WAV, hold a large tokenize reply open on a small text model.
+Enable a GLP vector on that model to test its +glp variant too.
 """
 import concurrent.futures
 from contextlib import closing
@@ -26,9 +27,11 @@ def main(base, clip=None):
         with urllib.request.urlopen(base + path, timeout=10) as response:
             return response.read()
 
-    model, = [m for m in json.loads(get("/v1/models"))["data"]
-              if m["loaded"] and "max_concurrent" in m["meta"]]
+    models = json.loads(get("/v1/models"))["data"]
+    model, = [m for m in models if m["loaded"] and "max_concurrent" in m["meta"]
+              and not m["id"].endswith("+glp")]
     name = model["id"]
+    glp = name + "+glp"
     assert model["meta"]["max_concurrent"] == 1
 
     def counts():
@@ -55,10 +58,10 @@ def main(base, clip=None):
         with urllib.request.urlopen(req, timeout=600) as response:
             return json.load(response)
 
-    def submit():
+    def submit(target=model.get("alias", name)):
         conn = http.client.HTTPConnection(urllib.parse.urlsplit(base).netloc, timeout=10)
         conn.request("POST", "/v1/chat/completions",
-                     json.dumps({"model": model.get("alias", name), "messages": [{"role": "user", "content": "Hi"}]}),
+                     json.dumps({"model": target, "max_tokens": 1, "messages": [{"role": "user", "content": "Hi"}]}),
                      {"Content-Type": "application/json"})
         return conn
 
@@ -95,7 +98,16 @@ def main(base, clip=None):
         if clip:
             result = speech.result()
             assert result["text"] and result["words"][-1]["end"] > 185
+        elif any(m["id"] == glp for m in models):
+            with closing(submit(glp)) as queued:
+                wait_for((1, 1, 2))
+                assert reply.read().endswith(b"]}")
+                with queued.getresponse() as response:
+                    assert response.status == 200, response.read()
+                    assert json.load(response)["choices"]
+            print("PASS", glp, "queued behind", name, "and completed")
         else:
+            print("SKIP", glp, "not offered")
             assert counts() == (1, 0, 2)
             assert reply.read().endswith(b"]}")
     wait_for((0, 0, 2))

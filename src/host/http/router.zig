@@ -1555,6 +1555,30 @@ test "model queue: waiting chat is not company and receives 503 on shutdown" {
     }.check);
 }
 
+test "model queue: +glp waits for its base model's slot" {
+    try checkQueueRoute(true, struct {
+        fn check(q: *model_queue.Queue) !void {
+            const glp = @import("../../sdk/weights/glp.zig");
+            var vector: glp.Vector = .{ .width = 1, .layers = &.{1}, .directions = &.{1}, .alpha_default = 1, .name = "test" };
+            glp.setLaunch("/nonexistent/m", .{ .vector = &vector, .alpha = 1 });
+            defer glp.setLaunch("", null);
+
+            var c: QueueClient = .{};
+            const body =
+                \\{"model":"m+glp","messages":[{"role":"user","content":"Hi"}]}
+            ;
+            try c.open(std.fmt.comptimePrint("POST /v1/chat/completions HTTP/1.1\r\nContent-Length: {d}\r\n\r\n{s}", .{ body.len, body }));
+            try std.testing.expectEqual(.admitted, q.acquire(&c.conn));
+            defer q.release(std.testing.io);
+            const t = try std.Thread.spawn(.{}, QueueClient.run, .{&c});
+            defer t.join();
+            defer _ = std.c.close(c.peer);
+            try model_queue.Test.waitForDepth(q, 1);
+            try std.testing.expect(c.conn.glp);
+        }
+    }.check);
+}
+
 test "model queue: a default named mlx-serve cannot send a queued request to a newly promoted model" {
     try checkQueueRoute(true, struct {
         fn check(_: *model_queue.Queue) !void {

@@ -19,7 +19,8 @@ def main(base):
             return r.read()
 
     def model():
-        row, = [m for m in json.loads(get("/v1/models"))["data"] if m["meta"].get("max_concurrent") == 1]
+        row, = [m for m in json.loads(get("/v1/models"))["data"]
+                if m["meta"].get("max_concurrent") == 1 and not m["id"].endswith("+glp")]
         return row
 
     name = model()["id"]
