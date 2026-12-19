@@ -820,7 +820,7 @@ test "split prefix: rewinds inside a split donor's segments drop dead capacity (
     try mlx.check(mlx.mlx_array_item_bool(&same, eq));
     try testing.expect(same);
     try testing.expectEqual(@as(usize, 16384), donor.entries[0].prefix_len);
-    try testing.expectEqual(@as(usize, 32772), snap.entries[0].offset);
+    try testing.expectEqual(@as(usize, 16384 + 4 + 32768), snap.entries[0].offset);
 }
 
 test "KVCache: an append after a short restore sizes its copy from the prefix, not the donor (#492)" {

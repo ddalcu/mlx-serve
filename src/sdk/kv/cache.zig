@@ -825,7 +825,10 @@ pub const KVCache = struct {
         const drop: usize = if (entry.initialized and entry.keep > 0 and rows > entry.keep) (rows - entry.keep) / ring_drop_align * ring_drop_align else 0;
         const kept: usize = if (entry.initialized) rows - drop else 0;
         const cur_cap = if (oversized) rows else if (entry.initialized) bufferCapacity(entry.keys) else 0;
-        const cap = if (entry.keep > 0) nextCapacity(cur_cap, kept + new_len) else self.nextCapacityReserved(cur_cap, kept + new_len);
+        // An oversized restore's first copy sizes from the kept rows alone: the reservation is
+        // generation headroom the request may never reach, and raising it here would re-create the
+        // over-provisioned footprint the gate exists to shrink (#1865). Later grows still reserve.
+        const cap = if (entry.keep > 0) nextCapacity(cur_cap, kept + new_len) else if (oversized) limitedCapacity(nextCapacity(cur_cap, kept + new_len), kept + new_len, self.grow_limit) else self.nextCapacityReserved(cur_cap, kept + new_len);
         return .{ .cap = @intCast(cap), .drop = drop, .kept = kept };
     }
 
