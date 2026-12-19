@@ -78,6 +78,13 @@ enum CoverWeightsFetch {
         }
     }
 
+    /// Whether the weights fetch's completion should hand back to `generate`.
+    /// The fetch reports completion on FAILURE and CANCELLATION too, so "it
+    /// ended" is not "the file arrived": a cancelled fetch must leave the pane
+    /// idle instead of starting the very job the user stopped. A failed one
+    /// still hands back, so `generate` can retry or report it.
+    static func resumesAfterFetch(cancelled: Bool) -> Bool { !cancelled }
+
     /// The sentence under the mode control. nil when there is nothing wrong.
     static func notice(_ decision: Decision) -> String? {
         switch decision {
