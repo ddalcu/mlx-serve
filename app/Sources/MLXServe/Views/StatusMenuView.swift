@@ -96,13 +96,12 @@ private struct ClaudeShape: Shape {
 /// section's membership, ordering, and help text stay unit-testable. Kept in
 /// sync with `GenExperimentTests`.
 enum GenExperiment: String, CaseIterable, Identifiable {
-    case templates, image, video, audio, model3d
+    case image, video, audio, model3d
 
     var id: String { rawValue }
 
     var icon: String {
         switch self {
-        case .templates: "sparkles.rectangle.stack"
         case .image: "photo.on.rectangle.angled"
         case .video: "film.stack"
         case .audio: "waveform"
@@ -112,7 +111,6 @@ enum GenExperiment: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .templates: "Quick Create"
         case .image: "Image"
         case .video: "Video"
         case .audio: "Audio"
@@ -123,7 +121,6 @@ enum GenExperiment: String, CaseIterable, Identifiable {
     /// Tooltip for the tile.
     var help: String {
         switch self {
-        case .templates: "One-tap videos, pictures and songs starring your people and pets"
         case .image: "Image Generation (FLUX.2 / Krea-2)"
         case .video: "Video Generation (LTX-Video 2.3)"
         case .audio: "Audio Generation — voice cloning & music"
@@ -162,7 +159,6 @@ struct StatusMenuView: View {
     let openVideoGen: () -> Void
     let openAudioGen: () -> Void
     let openModel3DGen: () -> Void
-    var openTemplates: () -> Void = {}
     let openSettings: () -> Void
     let openServerLog: () -> Void
     var openModelSettings: () -> Void = {}
@@ -273,7 +269,7 @@ struct StatusMenuView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.regular)
-                        .disabled(appState.selectedModelPath.isEmpty || server.lanChatModelId != nil || appState.useAppleModel)
+                        .disabled(appState.selectedModelPath.isEmpty || server.lanChatModelId != nil)
                         .help("Model Settings for the selected model (context, KV cache, MTP)")
                     }
                     serverControls
@@ -339,11 +335,6 @@ struct StatusMenuView: View {
             // with paths.
             lanModelSection(ModelPalette.networkSection, models: lanChat.filter { $0.provider == nil })
             lanModelSection(ModelPalette.providersSection, models: lanChat.filter { $0.provider != nil })
-            if case .available = AppleFoundationChat.availability {
-                Section(L10n.text(ModelPalette.onDeviceSection)) {
-                    Text(L10n.text(AppleFoundationChat.displayName)).font(.app(.body)).tag(ChatModelSelection.appleTag)
-                }
-            }
         }
         .labelsHidden()
         .pickerStyle(.menu).font(.app(.body))
@@ -630,7 +621,6 @@ struct StatusMenuView: View {
     /// Route a media tile to its window opener.
     private func open(_ exp: GenExperiment) {
         switch exp {
-        case .templates: openTemplates()
         case .image: openImageGen()
         case .video: openVideoGen()
         case .audio: openAudioGen()
@@ -649,8 +639,7 @@ struct StatusMenuView: View {
     private var trayModelSelection: Binding<String> {
         Binding(
             get: { ChatModelSelection.tag(localPath: appState.selectedModelPath,
-                                          lanChatModelId: server.lanChatModelId,
-                                          apple: appState.useAppleModel) },
+                                          lanChatModelId: server.lanChatModelId) },
             // Applying a pick is `AppState.applyChatModelPick` — one method,
             // shared with the chat window's pill and the ⌘L palette.
             set: { picked in appState.applyChatModelPick(picked) }
