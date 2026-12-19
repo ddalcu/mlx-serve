@@ -8,7 +8,7 @@ const env = @import("../../env.zig");
 const abi = @import("../../abi/plugin.zig");
 const sdk = @import("../../sdk/plugin.zig");
 const generation = @import("../../sdk/config/generation.zig");
-const ple_table = @import("ple_table.zig");
+const pack_index = @import("../../sdk/weights/pack_index.zig");
 const mrope = @import("../../sdk/vision/mrope.zig");
 
 pub const model_types = [_][]const u8{ "qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text" };
@@ -747,12 +747,9 @@ fn indexNamesNgramShards(dir: *const abi.PackDir) bool {
     const bytes = dir.readFile("model.safetensors.index.json", buf, &why) orelse return false;
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
-    const v = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), bytes, .{}) catch return false;
-    if (v != .object) return false;
-    const wm = v.object.get("weight_map") orelse return false;
-    if (wm != .object) return false;
-    var it = wm.object.iterator();
-    while (it.next()) |e| if (ple_table.embeddedTensorName(e.key_ptr.*)) return true;
+    const wm = pack_index.weightMap(arena.allocator(), bytes) catch return false;
+    var it = wm.iterator();
+    while (it.next()) |e| if (pack_index.embeddedTensorName(e.key_ptr.*)) return true;
     return false;
 }
 

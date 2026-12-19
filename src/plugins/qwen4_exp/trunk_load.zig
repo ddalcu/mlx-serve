@@ -73,6 +73,16 @@ pub const Options = struct {
     kv_bits: u64 = 16,
     /// Resident bytes reserved for opt-in W8A8 prefill copies built immediately after trunk load.
     w8a8_extra_bytes: u64 = 0,
+
+    fn pleMode(opts: Options) ple_gpu.Mode {
+        const mode = ple_gpu.pleGpu().mode;
+        const ctx = opts.ctx orelse return mode;
+        const settings = ctx.settings_json.slice();
+        if (settings.len == 0) return mode;
+        const parsed = std.json.parseFromSlice(struct { host_ple: bool = false }, std.heap.c_allocator, settings, .{ .ignore_unknown_fields = true }) catch return mode;
+        defer parsed.deinit();
+        return if (parsed.value.host_ple) .off else mode;
+    }
 };
 
 /// Resident weight bytes billed to `ple_gpu.load`: include the opt-in W8A8 prefill bank on a
@@ -290,7 +300,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         _ = mlx.mlx_get_active_memory(&weights_bytes);
         // A pipeline rank without the PLE layer never reads the table; every tensor rank runs the whole trunk.
         if (config.pleLocalLayer() != null) {
-            st.gpu = ple_gpu.load(table, ple_gpu.pleGpu().mode, pleGpuModelBytes(config, weights_bytes, opts.w8a8_extra_bytes), ple_gpu.autoCtxRoom(config, opts.kv_bits));
+            st.gpu = ple_gpu.load(table, opts.pleMode(), pleGpuModelBytes(config, weights_bytes, opts.w8a8_extra_bytes), ple_gpu.autoCtxRoom(config, opts.kv_bits));
             if (st.gpu == null) table.calibrateArm();
             // The weights load just evicted the table from page cache; an embedded pack's GPU arm holds its own copy.
             if (st.gpu == null or table.embedded == null) table.startWarm();
@@ -559,4 +569,19 @@ test "qwen4_exp trunk: pleGpuModelBytes bills w8a8 bank on single Mac and zeroes
     var shard_cfg = base_cfg;
     shard_cfg.dist_shard = .{ .rank = 0, .size = 2 };
     try testing.expectEqual(@as(u64, base_weights), pleGpuModelBytes(&shard_cfg, base_weights, w8.resident(.experts)));
+}
+
+test "qwen4_exp outside trunk: host gather is local to the load even when the launch forces GPU gather" {
+    const saved = ple_gpu.pleGpu().mode;
+    defer ple_gpu.pleGpu().mode = saved;
+    const parsed: plugin_abi.Parsed = .{};
+    var ctx: plugin_abi.LoadCtx = .{ .dir = undefined, .model_dir = .{}, .parsed = &parsed };
+    for ([_]ple_gpu.Mode{ .auto, .on, .off }) |mode| {
+        ple_gpu.pleGpu().mode = mode;
+        ctx.settings_json = .of("{\"host_ple\":true,\"int8_prefill\":false}");
+        try std.testing.expectEqual(ple_gpu.Mode.off, (Options{ .ctx = &ctx }).pleMode());
+        ctx.settings_json = .of("{}");
+        try std.testing.expectEqual(mode, (Options{ .ctx = &ctx }).pleMode());
+        try std.testing.expectEqual(mode, (Options{}).pleMode());
+    }
 }
