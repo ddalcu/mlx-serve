@@ -1352,10 +1352,16 @@ test "qwen4_exp CUDA rows: packed projections and sorted experts retain the solo
             t.bits_cache = .{};
             t.sequence_rows = width;
             if (bits == 4) {
+                const cuda = @import("../../sdk/blocks/moe/moe_prefill_cuda.zig");
                 const ids = try g.zeros(&.{9}, .uint32);
                 for (&arrays) |*a| a.* = try g.expandDims(a.*, 0);
-                const got = (try @import("../../sdk/blocks/moe/moe_prefill_cuda.zig").affineBatch(t.s, x, arrays[0], arrays[1], arrays[2], ids, 4, 64, width)).?;
-                try ops.expectBitEqual(try g.adopt(got), solo);
+                const sparse = (try cuda.affineBatch(t.s, x, arrays[0], arrays[1], arrays[2], ids, 4, 64, width)).?;
+                try ops.expectBitEqual(try g.adopt(sparse), solo);
+                // The second expert has zero weights. Eighteen assignments exercise expert ranges and partial tiles.
+                for (&arrays) |*a| a.* = try g.concat(&.{ a.*, try g.zeros(ops.shape(a.*), mlx.mlx_array_dtype(a.*)) }, 0);
+                const runs = try g.concat(&.{ ids, try g.ones(&.{9}, .uint32) }, 0);
+                const many = (try cuda.affineBatch(t.s, try g.concat(&.{ x, x }, 0), arrays[0], arrays[1], arrays[2], runs, 4, 64, width)).?;
+                try ops.expectBitEqual(try g.adopt(many), try g.concat(&.{ solo, try g.zeros(ops.shape(solo), .bfloat16) }, 0));
                 break;
             }
             try ops.expectBitEqual(try g.adopt(try t.qmatmul(x, w, sc, bi)), solo);
