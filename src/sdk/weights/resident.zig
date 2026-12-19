@@ -27,11 +27,27 @@ pub const Resident = struct {
     /// The whole map behind `src` when it is a resident source, moved out (the source is left empty): an in-tree
     /// model that keeps the loader's map adopts it instead of reading the pack twice. Null for any other source.
     pub fn take(src: *const abi.Source) ?Weights {
-        if (src.size < @sizeOf(abi.Source) or !src.resident) return null;
-        const self: *Resident = @ptrCast(@alignCast(src.ctx.?));
+        const self = of(src) orelse return null;
         const w = self.weights;
         self.weights = Weights.init(w.allocator);
         return w;
+    }
+
+    /// `releaseTensor` by name. An in-tree resident source drops the entry by key, where a release by handle scans
+    /// the whole map; any other source releases through its hook. False when nothing was released.
+    pub fn releaseNamed(src: *const abi.Source, name: []const u8) bool {
+        if (of(src)) |self| {
+            if (!self.weights.map.contains(name)) return false;
+            self.weights.remove(name);
+            return true;
+        }
+        const a = src.tensor(name);
+        return a.ctx != null and src.releaseTensor(a);
+    }
+
+    fn of(src: *const abi.Source) ?*Resident {
+        if (src.size < @sizeOf(abi.Source) or !src.resident) return null;
+        return @ptrCast(@alignCast(src.ctx.?));
     }
 
     fn get(ctx: ?*anyopaque, name: abi.Str) callconv(.c) abi.Array {
@@ -297,6 +313,26 @@ test "resident: a release drops the source's own handle, and refuses one it does
     try testing.expect(src.releaseTensor(.{ .ctx = a.ctx }));
     try testing.expectEqual(@as(?*anyopaque, null), src.tensor("x.weight").ctx);
     try testing.expect(src.tensor("y.weight").ctx != null);
+    try testing.expectEqual(@as(u32, 1), r.weights.count());
+}
+
+test "resident: a release by name drops only that tensor, by key on a resident source and through the hook elsewhere" {
+    var w = Weights.init(testing.allocator);
+    try w.put("x.weight", mlx.mlx_array_new_float(2.0));
+    try w.put("y.weight", mlx.mlx_array_new_float(3.0));
+    try w.put("z.weight", mlx.mlx_array_new_float(4.0));
+    var r = Resident.adopt(w);
+    defer r.deinit();
+    const src = r.source();
+    try testing.expect(!Resident.releaseNamed(&src, "w.weight"));
+    try testing.expect(Resident.releaseNamed(&src, "x.weight"));
+    try testing.expectEqual(@as(?*anyopaque, null), src.tensor("x.weight").ctx);
+    try testing.expect(src.tensor("y.weight").ctx != null);
+    var hooked = src;
+    hooked.resident = false;
+    try testing.expect(Resident.releaseNamed(&hooked, "y.weight"));
+    hooked.release = null;
+    try testing.expect(!Resident.releaseNamed(&hooked, "z.weight"));
     try testing.expectEqual(@as(u32, 1), r.weights.count());
 }
 
