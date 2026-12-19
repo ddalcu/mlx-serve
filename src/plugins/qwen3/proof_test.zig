@@ -421,6 +421,98 @@ test "qwen3 plugin: an embedding request leaves no KV or pooled buffers behind" 
     try testing.expectEqual(@as(usize, 0), pooled);
 }
 
+/// A tiny pack served by its plugin without a proof tape (`Both` opens one, which skips off Metal): for GB10 checks.
+const Loose = struct {
+    tmp: testing.TmpDir,
+    path_buf: [512]u8,
+    cfg: model.ModelConfig,
+    xfm: Transformer,
+
+    fn open(l: *Loose, g: Geo, comptime seed: u64) !void {
+        const a = testing.allocator;
+        const io = std.Io.Threaded.global_single_threaded.io();
+        var p = fixture.Pack.init(seed);
+        defer p.deinit();
+        try writePack(&p, g);
+        const json = try configJson(a, g);
+        defer a.free(json);
+        l.tmp = testing.tmpDir(.{});
+        errdefer l.tmp.cleanup();
+        try l.tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = json });
+        if (g.pooling_sidecar) {
+            try l.tmp.dir.createDirPath(io, "1_Pooling");
+            try l.tmp.dir.writeFile(io, .{ .sub_path = "1_Pooling/config.json", .data = "{\"pooling_mode_lasttoken\":true}" });
+        }
+        const dir = l.path_buf[0..try l.tmp.dir.realPath(io, &l.path_buf)];
+        try p.save(dir);
+        l.cfg = try model.parseConfig(io, a, dir);
+        errdefer l.cfg.deinit(a);
+        l.xfm = try driver.load(io, a, &l.cfg, dir, fixture.stream());
+    }
+
+    fn close(l: *Loose) void {
+        l.xfm.deinit();
+        l.cfg.deinit(testing.allocator);
+        l.tmp.cleanup();
+    }
+};
+
+test "qwen3_cuda: a headless embedding pack's load pads K + 64 where it joins; one that keeps a chat head keeps main's projections" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gemm_mode = @import("../../sdk/blocks/linear/embed_gemm_cuda.zig");
+    const joins = @import("padded.zig").joinEnabled(fixture.stream());
+    for ([_]bool{ true, false }) |headless| {
+        const g: Geo = .{ .pooling_sidecar = true, .omit_head = headless };
+        var l: Loose = undefined;
+        try l.open(g, 0x3e04);
+        defer l.close();
+        // Admission reserves both candidates. Only the headless pack can consume the reservation.
+        try testing.expect(l.cfg.plugin.?.parsed.caps.embed_pads);
+        const m: *const qwen3.Loaded = @ptrCast(@alignCast(l.xfm.plugin.?.model));
+        try testing.expectEqual(headless and joins, m.body.dense.base.shared.embed_fused);
+        for (m.body.dense.base.weights.layers) |*layer| {
+            const a = &layer.mixer;
+            const f = &layer.mlp;
+            inline for (.{ &a.q, &a.k, &a.v, &a.o, &a.qkv.lin, &f.gate, &f.up, &f.down, &f.gu.lin }) |proj|
+                try testing.expectEqual(headless and joins, proj.cuda_gemm);
+        }
+        const pads = headless and joins and gemm_mode.known();
+        try testing.expectEqual(if (pads) gemm_mode.padBytes(g.layers, g.hidden, g.heads * g.head_dim, g.kv_heads * g.head_dim, g.inter) else 0, driver.paddedBytes(&l.xfm));
+        if (headless and joins) {
+            l.cfg.plugin.?.parsed.caps.embed_pads = false;
+            const dir = l.path_buf[0..try l.tmp.dir.realPath(testing.io, &l.path_buf)];
+            var tight = try driver.load(testing.io, testing.allocator, &l.cfg, dir, fixture.stream());
+            defer tight.deinit();
+            try testing.expectEqual(@as(u64, 0), driver.paddedBytes(&tight));
+        }
+    }
+}
+
+test "qwen3_cuda: resident weights outside the billed geometry disable the entire join" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!@import("padded.zig").joinEnabled(fixture.stream())) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var l: Loose = undefined;
+    try l.open(.{ .pooling_sidecar = true, .omit_head = true }, 0x3e04);
+    defer l.close();
+    try testing.expect(l.cfg.plugin.?.parsed.caps.embed_pads);
+    // The resident K and V are half the width in the parsed config.
+    var p = fixture.Pack.init(0x3e06);
+    defer p.deinit();
+    try writePack(&p, .{ .pooling_sidecar = true, .omit_head = true, .kv_heads = 1 });
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    try p.save(dir);
+    var x = try driver.load(io, a, &l.cfg, dir, fixture.stream());
+    defer x.deinit();
+    const m: *const qwen3.Loaded = @ptrCast(@alignCast(x.plugin.?.model));
+    try testing.expect(!m.body.dense.base.shared.embed_fused);
+    try testing.expectEqual(@as(u64, 0), driver.paddedBytes(&x));
+}
+
 test "qwen3 plugin: missing untied chat head fails without double cleanup" {
     var b: Both = undefined;
     try testing.expectError(error.MissingWeight, b.open(.{ .head_dim = 256, .omit_head = true }, 0x3e02));
