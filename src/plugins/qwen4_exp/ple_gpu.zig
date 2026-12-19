@@ -140,6 +140,10 @@ pub fn chooseCudaArm(mode: Mode, iq4nl: bool, ram: u64, model_bytes: u64, table_
 /// The CUDA arm: an iq4_nl table (far larger than VRAM) copied once into pinned host memory, so the gather
 /// kernel hashes and reads rows on the GPU and a forward needs no host read of its token.
 fn loadCuda(table: *qwen4.NgramTable, mode: Mode, model_bytes: u64, ctx_room: u64) ?Table {
+    if (comptime @import("builtin").os.tag != .linux) {
+        log.info("[qwen4] ple gather: cpu (the CUDA gather pins its table through libcuda, Linux only)\n", .{});
+        return null;
+    }
     const iq4nl = table.fmt == .ggml and table.ggml == .iq4_nl;
     const bytes: usize = if (iq4nl) @intCast(table.rows * table.row_bytes) else 0;
     switch (chooseCudaArm(mode, iq4nl, system.getTotalMemBytes(), model_bytes, bytes, ctx_room)) {
