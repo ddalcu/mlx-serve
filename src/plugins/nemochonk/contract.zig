@@ -351,6 +351,89 @@ const Conv = struct {
     }
 };
 
+// ── GDP gate prep: g = exp(max(-exp_a * softplus(decay + dt_bias), lb)), beta = sigmoid ──
+
+/// Shape: rows the tokens, n the heads, k fixed 1.
+const Gates = struct {
+    pub const Params = struct {};
+    const LB: f32 = -9.0;
+
+    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+        const t = s.rows;
+        const h = s.n;
+        if (t == 0 or h == 0 or s.k != 1) return null;
+        const total = t * h * (1 + KHH);
+        const tg: usize = if (total < 256) total else 256;
+        var g = metal.Geometry{ .grid = .{ ci(total), 1, 1 }, .tg = .{ ci(tg), 1, 1 } };
+        g.out(&.{ 1, ci(t), ci(h) }, .float32);
+        g.out(&.{ ci(t), ci(h), KHH }, .float32);
+        g.int("H", h);
+        g.int("Khh", KHH);
+        return g;
+    }
+
+    /// decay [1, T, H] act, beta [1, T, H*Khh] act, exp_a and dt_bias [H] f32, lb [1] f32.
+    pub fn fill(c: anytype, f: Fill, rng: std.Random) !void {
+        const t = c.shape.rows;
+        const h = c.shape.n;
+        const decay = try c.add(act, &.{ 1, t, h });
+        const beta = try c.add(act, &.{ 1, t, h * KHH });
+        const ea = try c.add(.float32, &.{h});
+        const dtb = try c.add(.float32, &.{h});
+        const lb = try c.add(.float32, &.{1});
+        kit.uniform(rng, decay, -30, 30); // both arms of the softplus clamp at 20
+        kit.uniform(rng, beta, -12, 12);
+        kit.uniform(rng, ea, 0.02, 1.0);
+        kit.uniform(rng, dtb, -2, 2);
+        lb[0] = LB;
+        if (f == .nonfinite) {
+            kit.plantRows(decay, t, h);
+            kit.plantRows(beta, t, h * KHH);
+        }
+    }
+
+    fn gN(s: Shape) usize {
+        return s.rows * s.n;
+    }
+    fn bN(s: Shape) usize {
+        return s.rows * s.n * KHH;
+    }
+    const outs = [_]spec.Part{ .{ .elem = .f32, .count = gN }, .{ .elem = .f32, .count = bN } };
+
+    pub fn count(_: Params, s: Shape) usize {
+        return gN(s) + bN(s);
+    }
+
+    pub fn compute(c: anytype, out: []f64, _: []f64, _: Sum) !void {
+        const t = c.shape.rows;
+        const h = c.shape.n;
+        const decay = c.in(0);
+        const beta = c.in(1);
+        const ea = c.in(2);
+        const dtb = c.in(3);
+        const lb = c.in(4)[0];
+        var i: usize = 0;
+        for (0..t) |tt| for (0..h) |hh| {
+            const u = decay[tt * h + hh] + dtb[hh];
+            const sp = if (u <= 20) std.math.log1p(@exp(u)) else u;
+            const log_g = -(ea[hh] * sp);
+            const ge = if (lb > -inf) (if (std.math.isNan(log_g)) lb else @max(log_g, lb)) else log_g;
+            out[i] = @exp(ge);
+            i += 1;
+        };
+        for (0..bN(c.shape)) |j| {
+            const x = beta[j];
+            out[gN(c.shape) + j] = 1 / (1 + @exp(-x));
+        }
+    }
+
+    pub fn shipped(c: anytype, sc: *Scope, o: *Outs) !void {
+        const r = (try kernels.gdpGates(sc, c.args[0], c.args[1], c.args[2], c.args[3], c.args[4], ci(c.shape.n), KHH)) orelse return error.KernelDeclined;
+        o.add(r.g_decay);
+        o.add(r.beta);
+    }
+};
+
 // ── GDP read-out: z = o * silu(gate) from the projection's strided columns, per-head RMS norm, per-head weight ──
 
 /// Shape: rows the tokens, n the heads, k the value width.
@@ -951,6 +1034,7 @@ const dec_l = launch("nemochonk_gdp_hh_prenorm_dec", &prenorm_ins, &.{ "y", "sta
 // k_s, q_s, v_s, g_s and b_s in f32 at TB 8, Khh 3, Dk 128, DB 32.
 const blk_l = launch("nemochonk_gdp_hh_prefill_blk", &prenorm_ins, &.{ "y", "state_out" }, kernels.GDP_HH_PREFILL_BLOCKED_SOURCE, "", false, 4 * 8 * (KHH * (DK + 4) + (DK + 4) + KHH * (32 + 4) + 1 + KHH), 448);
 const conv_l = launch("nemochonk_gdp_conv_silu_l2", &.{ "prev_conv", "qkv_src", "conv_w" }, &.{ "q_hat", "k_hat", "v_act", "new_conv" }, kernels.GDP_CONV_SILU_L2_SOURCE, "", false, 0, 1024);
+const gates_l = launch("nemochonk_gdp_gates", &.{ "decay", "beta_in", "exp_a", "dt_bias", "lb" }, &.{ "g_decay", "beta_out" }, kernels.GDP_GATES_SOURCE, "", false, 0, 1024);
 const norm_l = launch("nemochonk_rms_norm_gated_post_strided", &.{ "o_f32", "gate_src", "weight", "gate_col_offset", "eps" }, &.{"out"}, kernels.RMS_NORM_GATED_POST_SOURCE, "", false, 0, 1024);
 const read_l = launch("nemochonk_wide_read_rms", &.{ "r_streams", "w_r", "norm_w", "eps" }, &.{"out"}, kernels.WIDE_READ_RMS_SOURCE, "", true, 4 * 32, 1024);
 const write_l = launch("nemochonk_wide_write", &.{ "r_streams", "u", "ret", "w_w" }, &.{"out"}, kernels.WIDE_WRITE_SOURCE, "", true, 0, 1024);
@@ -991,6 +1075,17 @@ pub fn register(set: *kc.Set) !void {
         .tiles = .{ .{ .size = 8 }, .{}, .{} },
         .served = &.{ .{ .rows = 1, .n = H, .k = DK }, .{ .rows = 64, .n = H, .k = DK } },
         .sums = .{ .exact = false },
+    });
+    try kit.add(set, Gates, &gates_l, .{}, .{
+        .name = "nemochonk gdp_gates (decay/beta gate prep)",
+        .accum = .f32,
+        .depth = host.depthOne,
+        // add + softplus(exp+log1p) + mul + max + exp, and sigmoid's exp+div, all precise: ~24 f32 units.
+        .ops = 24,
+        .out = .f32,
+        .outs = &Gates.outs,
+        .tiles = .{ .{ .size = 4 }, .{}, .{} },
+        .served = &.{ .{ .rows = 1, .n = H, .k = 1 }, .{ .rows = 32, .n = H, .k = 1 } },
     });
     // fp16 sums of the stress rows' squares overflow; a bf16 sum of positive squares stays within a few of its own
     // roundings, which the bf16 output's rounding hides.
@@ -1106,6 +1201,7 @@ test "kernel contract nemochonk: each declared launch is the shipped wrapper's, 
     try expectWrapper(Recur, &dec_l, .{ .route = .dec }, .{ .rows = H, .n = 4, .k = DK });
     try expectWrapper(Recur, &blk_l, .{ .route = .blk }, .{ .rows = 2, .n = 20, .k = DK });
     try expectWrapper(Conv, &conv_l, .{}, .{ .rows = 9, .n = H, .k = DK });
+    try expectWrapper(Gates, &gates_l, .{}, .{ .rows = 5, .n = H, .k = 1 });
     try expectWrapper(NormGate, &norm_l, .{}, .{ .rows = 3, .n = H, .k = DV });
     try expectWrapper(WideRead, &read_l, .{ .rt = .bfloat16 }, .{ .rows = 2, .n = HID, .k = S });
     try expectWrapper(WideWrite, &write_l, .{ .rt = .float32 }, .{ .rows = 2, .n = HID, .k = S });

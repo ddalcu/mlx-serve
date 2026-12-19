@@ -85,21 +85,30 @@ pub fn forward(
         beta_raw = try w.w_beta.forward(sc, x);
     }
 
-    // 2. Gates (`g`, `beta`) in FP32 (`w.exp_a` precomputed at load).
-    const decay_f32 = if (mlx.mlx_array_dtype(decay_raw) == .float32) decay_raw else try sc.astype(decay_raw, .float32);
-    const u = try sc.add(decay_f32, w.dt_bias);
-    const sp = try stableSoftplusF32(sc, u);
-    var log_g = try sc.neg(try sc.mul(w.exp_a, sp));
-    if (cfg.gdp_decay_lower_bound) |lb| {
-        const lb_arr = try sc.scalar(lb);
-        var clamp_raw = mlx.mlx_array_new();
-        log_g = try sc.res(mlx.mlx_maximum(&clamp_raw, log_g, lb_arr, sc.s), &clamp_raw);
-    }
-    var g_dec_raw = mlx.mlx_array_new();
-    const g_decay = try sc.res(mlx.mlx_exp(&g_dec_raw, log_g, sc.s), &g_dec_raw);
+    // 2. Gates (`g`, `beta`) in FP32 (`w.exp_a` precomputed at load): one fused kernel when Metal is up, the
+    // ~11-op elementwise chain otherwise.
+    var g_decay: Array = undefined;
+    var beta: Array = undefined;
+    const lb_arr = try sc.fromF32(&.{cfg.gdp_decay_lower_bound orelse -std.math.inf(f32)}, &.{1});
+    if (try kernels.gdpGates(sc, decay_raw, beta_raw, w.exp_a, w.dt_bias, lb_arr, h, khh)) |gates| {
+        g_decay = gates.g_decay;
+        beta = gates.beta;
+    } else {
+        const decay_f32 = if (mlx.mlx_array_dtype(decay_raw) == .float32) decay_raw else try sc.astype(decay_raw, .float32);
+        const u = try sc.add(decay_f32, w.dt_bias);
+        const sp = try stableSoftplusF32(sc, u);
+        var log_g = try sc.neg(try sc.mul(w.exp_a, sp));
+        if (cfg.gdp_decay_lower_bound) |lb| {
+            const bound = try sc.scalar(lb);
+            var clamp_raw = mlx.mlx_array_new();
+            log_g = try sc.res(mlx.mlx_maximum(&clamp_raw, log_g, bound, sc.s), &clamp_raw);
+        }
+        var g_dec_raw = mlx.mlx_array_new();
+        g_decay = try sc.res(mlx.mlx_exp(&g_dec_raw, log_g, sc.s), &g_dec_raw);
 
-    const beta_f32 = if (mlx.mlx_array_dtype(beta_raw) == .float32) beta_raw else try sc.astype(beta_raw, .float32);
-    const beta = try sc.reshape(try sc.sigmoid(beta_f32), &.{ 1, total, h, khh });
+        const beta_f32 = if (mlx.mlx_array_dtype(beta_raw) == .float32) beta_raw else try sc.astype(beta_raw, .float32);
+        beta = try sc.reshape(try sc.sigmoid(beta_f32), &.{ 1, total, h, khh });
+    }
 
     // 3. Depthwise causal Conv1d + SiLU + L2-norm + K_hh Householder recurrence.
     for (caches, 0..) |cache, i| {
