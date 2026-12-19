@@ -21,6 +21,7 @@ const Planner = @import("../spec/mtp_groups.zig").Planner;
 const plannerShape = @import("../spec/mtp_groups.zig").plannerShape;
 const tickPriceable = @import("../spec/mtp_groups.zig").tickPriceable;
 const plannerOutputClock = @import("../spec/wiring.zig").plannerOutputClock;
+const applyPenaltiesCounted = @import("../sampling/filters.zig").applyPenaltiesCounted;
 
 pub fn runBatchedDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     var inner_err: ?anyerror = null;
@@ -210,9 +211,36 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     var sample_ids: [MAX_BATCH_GROUP]i32 = undefined;
     std.debug.assert(live_n == logits_arr.len);
     std.debug.assert(live_n <= sample_params.len);
+    // The fed token joins the history before its successor's draw, as in serial `next()` and
+    // `drainPipelineForBatch`: a penalty counts it, so a penalized row draws its solo token.
+    var committed: [MAX_BATCH_GROUP]bool = @splat(false);
     for (batch, 0..) |slot, i| {
-        sample_params[i] = slot.legacy_gen.?.sampling;
+        const gen = &slot.legacy_gen.?;
+        gen.generated_ids.append(slot.allocator, gen.next_token_id) catch |err| {
+            slot.markError(@errorName(err));
+            continue;
+        };
+        committed[i] = true;
+    }
+    // A penalized row samples its own penalized copy (float32 once presence/frequency apply); the
+    // copies live until the draw is evaluated.
+    var pen_rows: [MAX_BATCH_GROUP]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (pen_rows[0..live_n]) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    for (batch, 0..) |slot, i| {
+        const gen = &slot.legacy_gen.?;
+        sample_params[i] = gen.sampling;
         sample_rows[i] = logits_arr[i];
+        if (!committed[i] or !gen.sampling.penalized() or gen.generated_ids.items.len == 0) continue;
+        pen_rows[i] = mlx.mlx_array_new();
+        if (applyPenaltiesCounted(&pen_rows[i], logits_arr[i], gen.generated_ids.items, gen.sampling, &gen.penalty_counts, xfm_ptr.s)) |_| {
+            sample_rows[i] = pen_rows[i];
+        } else |err| {
+            _ = mlx.mlx_array_free(pen_rows[i]);
+            pen_rows[i] = .{ .ctx = null };
+            log.warn("[sampling] repeat penalty failed ({s}); this draw is unpenalized\n", .{@errorName(err)});
+        }
     }
     if (live_n > 0) {
         try generate_mod.sampleRows(sample_ids[0..live_n], sample_rows[0..live_n], sample_params[0..live_n], xfm_ptr.s);
@@ -227,11 +255,9 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         const act = batchedTickAction(slot.cancelled.load(.acquire));
         const sampled: ?i32 = if (act.publish) sample_ids[i] else null;
 
+        // Already in `generated_ids` (committed above, before the draw).
+        if (!committed[i]) continue;
         const emit = gen.next_token_id;
-        gen.generated_ids.append(slot.allocator, emit) catch |err| {
-            slot.markError(@errorName(err));
-            continue;
-        };
         gen.advanceStep(1);
         if (emit != 0) slot.was_pad_only = false;
         const val = sampled orelse continue;

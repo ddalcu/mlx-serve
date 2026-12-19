@@ -1351,7 +1351,8 @@ pub fn batchVerdict(self: *const Scheduler, slot: *const Slot) BatchVerdict {
     if (slotReleasePending(slot)) return .head_release_pending;
     if (slot.sampling.constraint != null) return .grammar;
     if (slot.logprobs_n > 0) return .logprobs;
-    if (slot.sampling.penalized()) return .penalty;
+    // A penalized slot batches: the tick penalizes its row from its own `PenaltyCounts` before `sampleRows`
+    // (batching/tick.zig). `.penalty` stays in the enum so `decode_serial_total{reason="penalty"}` keeps its series.
     // A runtime adapter is one per forward (`Forward.adapter_id`): it never joins a group.
     if (slot.ctx.adapter_id != 0) return .adapter;
     const cfg = slot.model.config orelse return .arch;
