@@ -726,10 +726,7 @@ test "contentTokenRange: logprobs cover the CONTENT, not the reasoning we stripp
 }
 
 test "logprobs formatters do no per-token or per-byte heap work" {
-    // Rendering allocated once per decoded byte AND per token AND per
-    // alternative — a 64-token reply at top_logprobs=8 paid ~2000 allocator
-    // calls. Everything now appends into buffers that amortize, so the count
-    // is bound by buffer growth, not by token count.
+    // Allocator calls are bounded by buffer growth, not by token count.
     var counting = CountingAllocator{};
     const allocator = counting.allocator();
 
