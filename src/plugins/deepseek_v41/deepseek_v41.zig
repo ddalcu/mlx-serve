@@ -12988,7 +12988,7 @@ test "dsv41 tp: a tensor split refuses streamed experts by name before it reads 
     const cfg: Config = .{ .model_type = "deepseek_v41", .num_hidden_layers = 8 };
     var w = Weights.init(std.testing.allocator);
     defer w.deinit();
-    try std.testing.expectError(error.Dsv41TpStreamedExperts, init(std.testing.allocator, &cfg, &w, mlx.gpuStream(), .{ .tp = .{ .rank = 0, .size = 2 }, .streamed_experts = true }));
+    try @import("../../sdk/testing/expect.zig").expectError(error.Dsv41TpStreamedExperts, init(std.testing.allocator, &cfg, &w, mlx.gpuStream(), .{ .tp = .{ .rank = 0, .size = 2 }, .streamed_experts = true }));
 }
 
 test "dsv41 heads region: a run takes it only where every span's gather serves, so no span leaves its rows stale" {
@@ -13008,5 +13008,5 @@ test "dsv41 pair: a layer split refuses an MLX pack's streamed experts by name b
     const cfg: Config = .{ .model_type = "deepseek_v41", .num_hidden_layers = 8 };
     var w = Weights.init(std.testing.allocator);
     defer w.deinit();
-    try std.testing.expectError(error.Dsv41PairStreamedExperts, init(std.testing.allocator, &cfg, &w, mlx.gpuStream(), .{ .pair = .{ .lo = 4, .hi = 8, .worker = false }, .streamed_experts = true }));
+    try @import("../../sdk/testing/expect.zig").expectError(error.Dsv41PairStreamedExperts, init(std.testing.allocator, &cfg, &w, mlx.gpuStream(), .{ .pair = .{ .lo = 4, .hi = 8, .worker = false }, .streamed_experts = true }));
 }

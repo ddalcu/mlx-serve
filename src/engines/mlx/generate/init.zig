@@ -1375,7 +1375,7 @@ test "initWithOptions: suppress_cjk wires the CJK mask and fails without one" {
     var tok: Tokenizer = undefined;
     const prompt = [_]u32{ 3, 7, 1 };
     const cjk: SamplingParams = .{ .temperature = 0, .suppress_cjk = true };
-    try testing.expectError(error.SuppressCjkUnavailable, initWithOptions(io, a, &xfm, &tok, &prompt, 4, cjk, &.{}, .{}));
+    try @import("../../../sdk/testing/expect.zig").expectError(error.SuppressCjkUnavailable, initWithOptions(io, a, &xfm, &tok, &prompt, 4, cjk, &.{}, .{}));
     const mask_buf = try a.alloc(bool, cfg.vocab_size);
     defer a.free(mask_buf);
     @memset(mask_buf, false);

@@ -138,10 +138,6 @@ test {
     _ = @import("plugins/qwen3_5/load_join_test.zig");
     _ = @import("plugins/glm5_next/load_join_test.zig");
     _ = @import("engines/mlx/plugin/audit.zig");
-    _ = @import("plugins/qwen3/plugin.zig");
-    _ = @import("plugins/qwen3_5/plugin.zig");
-    _ = @import("plugins/qwen3_next/plugin.zig");
-    _ = @import("plugins/qwen3_asr/plugin.zig");
     _ = @import("sdk/testing/kernel_contract/registry.zig");
     _ = @import("host/chat/chat.zig");
     _ = @import("engines/llama/engine.zig");

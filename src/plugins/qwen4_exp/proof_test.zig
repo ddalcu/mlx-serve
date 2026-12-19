@@ -242,7 +242,7 @@ test "qwen4_exp plugin: PLE weights in a pack whose config names no PLE layer ar
     var stripped = fs[0..2].*;
     stripped[0].bytes = try std.mem.replaceOwned(u8, arena.allocator(), fs[0].bytes, "\"ple_layer_ids\":[3],", "");
     try testing.expect(stripped[0].bytes.len < fs[0].bytes.len);
-    try testing.expectError(error.Qwen4PleNotInstalled, Twin.open(&stripped));
+    try @import("../../sdk/testing/expect.zig").expectError(error.Qwen4PleNotInstalled, Twin.open(&stripped));
 }
 
 /// Least cosine between `got` and `want` rows of `v` logits.
