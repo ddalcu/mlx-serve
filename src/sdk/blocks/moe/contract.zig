@@ -42,6 +42,7 @@ const vk = @import("verify_kernels.zig");
 const experts = @import("experts.zig");
 const vp = @import("../linear/verify_projection.zig");
 const moe_affine4 = @import("moe_affine4.zig");
+const topk_remap = @import("topk_remap.zig");
 const QuantMode = @import("../../quant/params.zig").QuantMode;
 
 const spec = kc.spec;
@@ -2176,6 +2177,143 @@ fn routeSpec(comptime name: []const u8, served: []const Shape, replaces: ?[]cons
     return .{ .name = name, .accum = .none, .depth = routeDepth, .out = .f32, .replaces = replaces, .nan = .{ .stated = route_rule }, .served = served };
 }
 
+/// The adaptive top-k remap: ids in uint32, scores in T. A slot at or under tau x its row's top weight dies
+/// (id 0xffffffff, weight 0); the survivors rescale to the row's mass. The ids are checked exactly, the scores
+/// against a float64 oracle inside one bf16 ulp (the kernel's f32 simd sums re-order the oracle's f64 ones).
+const remap_launch = metal.Launch{ .name = "mlxserve_moe_topk_remap", .inputs = &.{ "inds", "scores", "tau_v" }, .outputs = &.{ "rinds", "rscores" }, .source = topk_remap.REMAP_SOURCE, .tg_bytes = 0, .m1 = 1024, .m2 = 1024 };
+
+const Remap = struct {
+    rig: metal.Rig,
+    launch: *const metal.Launch,
+    tau: f64,
+    shape: Shape = undefined,
+    ids: []f64 = &.{},
+    w: []f64 = &.{},
+    args: [3]mlx.mlx_array = undefined,
+    msg: [256]u8 = undefined,
+
+    fn init(a: std.mem.Allocator, tau: f64) Remap {
+        return .{ .rig = metal.Rig.init(a), .launch = &remap_launch, .tau = tau };
+    }
+
+    pub fn deinit(self: *Remap) void {
+        const a = self.rig.a;
+        self.rig.deinit();
+        a.free(self.ids);
+        a.free(self.w);
+    }
+
+    fn slots(shape: Shape) usize {
+        return shape.rows * shape.k;
+    }
+
+    pub fn geometry(self: *const Remap, shape: Shape) ?metal.Geometry {
+        _ = self;
+        if (shape.n != 1 or shape.rows == 0 or shape.k < 1 or shape.k > 32) return null;
+        const rows: c_int = @intCast(shape.rows);
+        const k: c_int = @intCast(shape.k);
+        var g = metal.Geometry{ .grid = .{ 32, rows, 1 }, .tg = .{ 32, 1, 1 } };
+        g.out(&.{ rows, k }, .uint32);
+        g.out(&.{ rows, k }, .bfloat16);
+        g.dtype("T", .bfloat16);
+        g.int("NK", shape.k);
+        return g;
+    }
+
+    pub fn prepare(self: *Remap, shape: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (self.geometry(shape) == null) return false;
+        const a = self.rig.a;
+        self.shape = shape;
+        a.free(self.ids);
+        a.free(self.w);
+        const n = slots(shape);
+        self.ids = try a.alloc(f64, n);
+        self.w = try a.alloc(f64, n);
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        for (self.ids) |*v| v.* = @floatFromInt(rng.uintLessThan(usize, 256));
+        // Skewed, as routing scores are: a third of each row lands a tenth down, under any tau >= 0.2.
+        for (self.w) |*v| v.* = 0.05 + 0.9 * rng.float(f64);
+        for (0..shape.rows) |r| for (0..shape.k / 3) |i| {
+            self.w[r * shape.k + i] *= 0.05;
+        };
+        if (fill == .nonfinite) {
+            // A non-finite weight kills its whole row: the max and the floor are infinite. A zero and a
+            // negative weight on the next row are the ordinary dead cases.
+            self.w[0] = std.math.inf(f64);
+            if (shape.rows > 1) {
+                self.w[shape.k] = 0;
+                if (shape.k > 1) self.w[shape.k + 1] = -1;
+            }
+        }
+        const rig = &self.rig;
+        rig.reset();
+        self.args[0] = try rig.input(.uint32, &.{ @intCast(shape.rows), @intCast(shape.k) }, self.ids);
+        self.args[1] = try rig.input(.bfloat16, &.{ @intCast(shape.rows), @intCast(shape.k) }, self.w);
+        self.args[2] = try rig.input(.float32, &.{1}, &.{@as(f64, self.tau)});
+        return true;
+    }
+
+    pub fn run(self: *Remap) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const Remap) usize {
+        return 2 * slots(self.shape);
+    }
+
+    pub fn reference(_: *Remap, _: []f64, _: []f64) !void {
+        return error.RemapChecksItsOwnOracle;
+    }
+
+    /// Exact remapped ids; each live score the bf16 of `w * scale` within a ulp (the kernel's simd-sum order
+    /// is not the oracle's f64 order; the rescale is a mass-preserving ratio, so one bf16 ulp covers it).
+    pub fn check(self: *Remap, _: spec.Gate) !?[]const u8 {
+        const n = slots(self.shape);
+        const out = self.rig.outputBytes();
+        const rb = out[0 .. 4 * n];
+        const sb = out[4 * n ..][0 .. 2 * n];
+        for (0..self.shape.rows) |r| {
+            const base = r * self.shape.k;
+            var wmax: f64 = -std.math.inf(f64);
+            var orig: f64 = 0;
+            for (0..self.shape.k) |i| {
+                const w = spec.roundTo(.bf16, self.w[base + i]);
+                wmax = @max(wmax, w);
+                orig += w;
+            }
+            const floor = wmax * self.tau;
+            var kept: f64 = 0;
+            for (0..self.shape.k) |i| {
+                const w = spec.roundTo(.bf16, self.w[base + i]);
+                if (w > floor) kept += w;
+            }
+            const scale = if (kept > 0) orig / kept else 1;
+            for (0..self.shape.k) |i| {
+                const w = spec.roundTo(.bf16, self.w[base + i]);
+                const dead = !(w > floor);
+                const id = std.mem.readInt(u32, rb[4 * (base + i) ..][0..4], .little);
+                const want_id: u32 = if (dead) 0xffffffff else @intFromFloat(self.ids[base + i]);
+                if (id != want_id) return std.fmt.bufPrint(&self.msg, "row {d} slot {d}: id {x:0>8} where the rule gives {x:0>8}", .{ r, i, id, want_id }) catch &self.msg;
+                const got = spec.read(.bf16, sb, base + i);
+                const want = spec.roundTo(.bf16, if (dead) 0 else w * scale);
+                if (@abs(got - want) > 0x1p-7 * @max(@abs(want), 0.125)) return std.fmt.bufPrint(&self.msg, "row {d} slot {d}: score {d} where the rule gives {d}", .{ r, i, got, want }) catch &self.msg;
+            }
+        }
+        return null;
+    }
+};
+
+fn remapSlots(s: Shape) usize {
+    return s.rows * s.k;
+}
+
+const remap_rule = "a slot at or under tau x the row's top weight dies: id 0xffffffff, weight 0; survivors rescale to the row's mass (tau 0 is never launched; a non-finite weight kills its whole row)";
+
+fn remapSpec(comptime name: []const u8, served: []const Shape) spec.Spec {
+    return .{ .name = name, .accum = .none, .depth = routeDepth, .out = .bf16, .outs = &.{.{ .elem = .u32, .count = remapSlots }}, .nan = .{ .stated = remap_rule }, .served = served };
+}
+
 fn gqDepth(shape: Shape) usize {
     return shape.k + 4;
 }
@@ -2199,6 +2337,9 @@ fn registerVerify(set: *kc.Set) !void {
     try set.add(Route, .init(a, .scan, 256), routeSpec("prefill_route_scan (256 experts, top-8)", prefill, null), null);
     try set.add(Route, .init(a, .scatter, 256), routeSpec("prefill_route_scatter (256 experts, top-8)", prefill, argsort), null);
     try set.add(Route, .init(a, .scatter, 512), routeSpec("prefill_route_scatter (512 experts, top-10)", &.{.{ .rows = 100, .n = 1, .k = 10 }}, argsort), null);
+    const remap_served: []const Shape = &.{ .{ .rows = 2, .n = 1, .k = 8 }, .{ .rows = 33, .n = 1, .k = 8 }, .{ .rows = 4, .n = 1, .k = 10 }, .{ .rows = 3, .n = 1, .k = 32 } };
+    try set.add(Remap, .init(a, 0.25), remapSpec("moe_topk_remap bf16 (tau 0.25, top-8/10/32)", remap_served), null);
+    try set.add(Remap, .init(a, 0.9), remapSpec("moe_topk_remap bf16 (tau 0.9, top-8/10/32)", remap_served), null);
 }
 
 // ── the NAX sorted gather (prefill) ──

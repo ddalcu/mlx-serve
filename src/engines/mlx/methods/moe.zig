@@ -33,6 +33,7 @@ const RouterGate = @import("../../../sdk/blocks/moe/router_kernel.zig").RouterGa
 const moeRouterFusedEnabled = @import("../../../sdk/blocks/moe/router_kernel.zig").moeRouterFusedEnabled;
 const moePrefillExpertReduce = @import("../../../sdk/blocks/moe/verify_kernels.zig").moePrefillExpertReduce;
 const moePrefillRoutePack = @import("../../../sdk/blocks/moe/verify_kernels.zig").moePrefillRoutePack;
+const topk_remap = @import("../../../sdk/blocks/moe/topk_remap.zig");
 const verifyExpertReduce = @import("../../../sdk/blocks/moe/verify_kernels.zig").verifyExpertReduce;
 const verifyExpertReuse = @import("../../../sdk/blocks/moe/verify_kernels.zig").verifyExpertReuse;
 const verifyIndexedExpertInput = @import("../../../sdk/blocks/moe/verify_kernels.zig").verifyIndexedExpertInput;
@@ -297,6 +298,28 @@ pub fn moeMLP2WithRouter(self: *Transformer, router_x: mlx.mlx_array, expert_x_i
         norm_scores = scaled_scores;
     }
 
+    // Opt-in adaptive top-k (MLX_SERVE_MOE_TOPK_TAU): slots under tau x the
+    // row's top weight are remapped to the dead id and their weight zeroed,
+    // the survivors rescaled to the row's mass. `rinds` may only reach the
+    // sentinel-aware decode gather kernels; `rscores` is what every arm
+    // weights by (a dead score sums to 0 exactly on any path).
+    const remap = try topk_remap.moeTopkRemap(self.s, inds, norm_scores);
+    defer if (remap) |r| {
+        _ = mlx.mlx_array_free(r.inds);
+        _ = mlx.mlx_array_free(r.scores);
+    };
+    var rscores_flat = mlx.mlx_array_new();
+    defer if (rscores_flat.ctx != null) {
+        _ = mlx.mlx_array_free(rscores_flat);
+    };
+    const rinds = if (remap) |r| r.inds else inds;
+    const rscores = if (remap) |r| blk: {
+        // Back to norm_scores' rank for the composed weighted-sum broadcasts.
+        const ssh = mlx.getShape(norm_scores);
+        try mlx.check(mlx.mlx_reshape(&rscores_flat, r.scores, ssh.ptr, @intCast(ssh.len), self.s));
+        break :blk rscores_flat;
+    } else norm_scores;
+
     // Expert computation. Two paths:
     //
     //   Decode (S=1): per-expert gather_qmm with `rhs_indices=inds` shape
@@ -345,7 +368,7 @@ pub fn moeMLP2WithRouter(self: *Transformer, router_x: mlx.mlx_array, expert_x_i
     const ungated_a4: ?moe_affine4.Ungated = if (skip_shared or B * S != 1) null else self.ungatedSharedA4(mw, gate_qp.bits, gate_qp.group_size);
     const fp4_shared: ?moe_affine4.Shared = if (B * S == 1) if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null else null;
     if (moeFp4DecodeEligible(B * S, false, swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp), mlx.mlx_array_dtype(expert_x), gate_qp.mode, up_qp.mode, down_qp.mode) and
-        try self.moeFp4Decode(&down_out, expert_x, inds, norm_scores, mw, gate_qp.mode, gate_qp.group_size, fp4_shared))
+        try self.moeFp4Decode(&down_out, expert_x, rinds, rscores, mw, gate_qp.mode, gate_qp.group_size, fp4_shared))
     {
         moe_reduced = true;
         shared_fused = fp4_shared != null;
@@ -353,18 +376,18 @@ pub fn moeMLP2WithRouter(self: *Transformer, router_x: mlx.mlx_array, expert_x_i
     } else if (B * S == 1 and (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) == 0 and cfg.hidden_act == .silu and
         gate_qp.mode == .affine and up_qp.mode == .affine and down_qp.mode == .affine and
         (gate_qp.bits == 3 or gate_qp.bits == 4) and gate_qp.bits == up_qp.bits and gate_qp.bits == down_qp.bits and gate_qp.group_size == up_qp.group_size and gate_qp.group_size == down_qp.group_size and
-        try self.moeAffine4Decode(&down_out, expert_x, inds, norm_scores, mw, gate_qp.group_size, if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null, ungated_a4))
+        try self.moeAffine4Decode(&down_out, expert_x, rinds, rscores, mw, gate_qp.group_size, if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null, ungated_a4))
     {
         moe_reduced = true;
         shared_fused = shared_down != null or ungated_a4 != null;
         cost_arm = 1;
     } else if (moeDecodeDispatchArm(B, S, K, false, rowsDeclineClamp(swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp))) == .rows and
         useGatherQmvDecode(self, gate_qp, up_qp) and mw.switch_gate_s.ctx != null and mw.switch_up_s.ctx != null and mw.switch_down_s.ctx != null and
-        try self.moeDecodeGatherQmvRows(&down_out, expert_x, inds, norm_scores, &moe_reduced, mw, gate_qp, up_qp, down_qp, D, K, B, S))
+        try self.moeDecodeGatherQmvRows(&down_out, expert_x, rinds, rscores, &moe_reduced, mw, gate_qp, up_qp, down_qp, D, K, B, S))
     {
         gather_qmv_rows.moeStats().moe_rows_fused_layers +%= 1;
         cost_arm = 1;
-    } else if (cuda_fmt != null and try self.moeCudaDecode(&down_out, expert_x, inds, norm_scores, mw, cuda_fmt.?)) {
+    } else if (cuda_fmt != null and try self.moeCudaDecode(&down_out, expert_x, inds, rscores, mw, cuda_fmt.?)) {
         moe_reduced = true;
         cost_arm = 1;
     } else if (do_sort) {
@@ -567,9 +590,9 @@ pub fn moeMLP2WithRouter(self: *Transformer, router_x: mlx.mlx_array, expert_x_i
 
         const verify_reduce = self.verifyFeatureEnabled(.down_reduce, skip_shared, B, S);
         const fused_sum = if (verify_reduce)
-            try verifyExpertReduce(self.s, down_squeezed, inv_order, norm_scores)
+            try verifyExpertReduce(self.s, down_squeezed, inv_order, rscores)
         else
-            try moePrefillExpertReduce(self.s, down_squeezed, inv_order, norm_scores);
+            try moePrefillExpertReduce(self.s, down_squeezed, inv_order, rscores);
         if (fused_sum) |value| {
             _ = mlx.mlx_array_free(down_out);
             down_out = value;
@@ -598,7 +621,7 @@ pub fn moeMLP2WithRouter(self: *Transformer, router_x: mlx.mlx_array, expert_x_i
             try mlx.check(mlx.mlx_reshape(&down_out, down_unsorted, &bskh_shape, 4, self.s));
         }
     } else if (B * S == 1 and useGatherQmvDecode(self, gate_qp, up_qp) and mw.switch_gate_s.ctx != null and mw.switch_up_s.ctx != null and mw.switch_down_s.ctx != null and
-        try self.moeDecodeGatherQmv(&down_out, expert_x, inds, norm_scores, &moe_reduced, mw, gate_qp, up_qp, down_qp, D, K, B, S))
+        try self.moeDecodeGatherQmv(&down_out, expert_x, rinds, rscores, &moe_reduced, mw, gate_qp, up_qp, down_qp, D, K, B, S))
     {
         // ── Decode fast path: in-place gather-qmv kernel ──
         // Reads the expert bank directly with GPU-resident indices, so it
@@ -655,7 +678,7 @@ pub fn moeMLP2WithRouter(self: *Transformer, router_x: mlx.mlx_array, expert_x_i
     } else {
         var scores_exp = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(scores_exp);
-        try mlx.check(mlx.mlx_expand_dims(&scores_exp, norm_scores, -1, self.s)); // [B, S, K, 1]
+        try mlx.check(mlx.mlx_expand_dims(&scores_exp, rscores, -1, self.s)); // [B, S, K, 1]
         var weighted = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(weighted);
         try mlx.check(mlx.mlx_multiply(&weighted, down_out, scores_exp, self.s));

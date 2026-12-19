@@ -4,7 +4,13 @@ const uint e = thread_position_in_grid.z;
 const device auto* xt = x + size_t(e / TOPK) * K;
 constexpr int KW2 = K / 16;
 constexpr int KG = K / GS;
-const size_t row = size_t(inds[e]) * N + row0;
+const uint eid = inds[e];
+if (eid == 0xffffffffu) {
+  // Dead slot (adaptive top-k remap): zero activation out, no bank read.
+  if (lane == 0) { for (int r = 0; r < ROWS; ++r) y[size_t(e) * N + row0 + r] = T(0); }
+  return;
+}
+const size_t row = size_t(eid) * N + row0;
 const device uint2* gw = (const device uint2*)wg_q + row * KW2 + lane;
 const device uint2* uw = (const device uint2*)wu_q + row * KW2 + lane;
 float ag[ROWS] = {0.0f};
