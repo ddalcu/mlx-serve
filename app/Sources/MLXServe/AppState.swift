@@ -52,8 +52,15 @@ class AppState: ObservableObject {
     /// falling back to a full restart if `/v1/load-model` fails.
     private func hotSwitchRunningServer(to path: String) {
         let mgr = server
-        // Generation-tagged so a stale switch's defer never clears a newer load's
-        // spinner or triggers a restart after the user moved on.
+        // Tracked so `useModelAndAwaitReady` can await this exact switch: a
+        // hot-switch never moves `server.status` off `.running` and
+        // `chatModelInfo` keeps reporting the old model until the new one is
+        // resident, so `loadingModelPath` names and spins the pill while it loads.
+        // Generation-tagged because a replaced task keeps running (nothing
+        // cancels it) and an unconditional clear in its defer would wipe the
+        // flag while a newer switch is still loading. A path compare is not
+        // enough (A -> B -> A: the stale A task's path matches the new flag),
+        // so only the latest switch's task clears it or falls back to restart.
         modelSwitchGeneration += 1
         let generation = modelSwitchGeneration
         loadingModelPath = path
@@ -62,6 +69,8 @@ class AppState: ObservableObject {
             do {
                 _ = try await mgr.loadModel(id: path, setDefault: true)
             } catch {
+                // Register-by-path failed or the load 503'd: fall back to a
+                // full restart unless a later switch or remote pick took over.
                 guard self.modelSwitchGeneration == generation, mgr.lanChatModelId == nil else { return }
                 print("[AppState] hot-switch failed (\(error)) — falling back to restart")
                 mgr.stop()
@@ -940,6 +949,29 @@ class AppState: ObservableObject {
         }
     }
 
+    /// Re-decision after awaiting a `.starting` boot before issuing a hot-load:
+    /// returns `nil` when the server is no longer running or a newer selection /
+    /// LAN pick took over.
+    nonisolated static func useModelPostBootAction(
+        status: ServerStatus,
+        selectedPath: String,
+        targetPath: String,
+        lanChatModelId: String?,
+        rows: [ModelInfo],
+        launchedModelPath: String,
+        loadingModelPath: String?
+    ) -> UseModelStartAction? {
+        guard status == .running, selectedPath == targetPath, lanChatModelId == nil else { return nil }
+        return useModelStartAction(
+            forStatusBefore: status,
+            selectedBefore: selectedPath,
+            targetPath: targetPath,
+            rows: rows,
+            launchedModelPath: launchedModelPath,
+            loadingModelPath: loadingModelPath
+        )
+    }
+
     /// Backs the Model Browser's "Use" button: select `path`, make the server
     /// actually serve it (starting it if stopped, hot-switching/restarting if
     /// already running, or hot-loading when already selected but unloaded), and
@@ -950,7 +982,7 @@ class AppState: ObservableObject {
         guard !path.isEmpty else { return false }
         let statusBefore = server.status
         let selectedBefore = selectedModelPath
-        let action = Self.useModelStartAction(
+        var action = Self.useModelStartAction(
             forStatusBefore: statusBefore,
             selectedBefore: selectedBefore,
             targetPath: path,
@@ -958,36 +990,27 @@ class AppState: ObservableObject {
             launchedModelPath: server.currentModelPath,
             loadingModelPath: loadingModelPath
         )
-        server.lanChatModelId = nil
-        selectedModelPath = path
+        applyChatModelPick(ChatModelSelection.tag(localPath: path, lanChatModelId: nil))
+        if action == .hotLoad, statusBefore == .starting {
+            do { try await server.waitUntilRunning(timeout: 240) }
+            catch { return false }
+            guard let postBoot = Self.useModelPostBootAction(
+                status: server.status,
+                selectedPath: selectedModelPath,
+                targetPath: path,
+                lanChatModelId: server.lanChatModelId,
+                rows: server.allModels,
+                launchedModelPath: server.currentModelPath,
+                loadingModelPath: loadingModelPath
+            ) else { return false }
+            action = postBoot
+        }
         switch action {
         case .startExplicitly:
             server.start(modelPath: path, options: serverOptions)
         case .hotLoad:
-            if statusBefore == .starting {
-                do { try await server.waitUntilRunning(timeout: 240) }
-                catch { return false }
-                guard selectedModelPath == path, server.lanChatModelId == nil else { return false }
-                switch Self.useModelStartAction(
-                    forStatusBefore: server.status,
-                    selectedBefore: selectedModelPath,
-                    targetPath: path,
-                    rows: server.allModels,
-                    launchedModelPath: server.currentModelPath,
-                    loadingModelPath: loadingModelPath
-                ) {
-                case .hotLoad:
-                    hotSwitchRunningServer(to: path)
-                    await pendingModelLoadTask?.value
-                case .awaitPendingSwitch:
-                    await pendingModelLoadTask?.value
-                case .startExplicitly:
-                    return false
-                }
-            } else {
-                hotSwitchRunningServer(to: path)
-                await pendingModelLoadTask?.value
-            }
+            hotSwitchRunningServer(to: path)
+            await pendingModelLoadTask?.value
         case .awaitPendingSwitch:
             await pendingModelLoadTask?.value
         }

@@ -77,6 +77,22 @@ final class AppStateUseModelTests: XCTestCase {
         XCTAssertEqual(AppState.useModelStartAction(forStatusBefore: .starting, selectedBefore: a, targetPath: a, rows: [], launchedModelPath: a), .awaitPendingSwitch)
     }
 
+    /// After awaiting a `.starting` boot, re-decision aborts if the server is
+    /// no longer running or a newer pick / LAN selection took over, and avoids
+    /// double-loading when the target is already resident or loading.
+    func testPostBootActionReEvaluatesRacesAfterStartingBoot() {
+        XCTAssertEqual(AppState.useModelPostBootAction(status: .running, selectedPath: a, targetPath: a, lanChatModelId: nil, rows: [row("org/a", loaded: false)], launchedModelPath: "", loadingModelPath: nil), .hotLoad)
+        XCTAssertNil(AppState.useModelPostBootAction(status: .running, selectedPath: b, targetPath: a, lanChatModelId: nil, rows: [row("org/a", loaded: false)], launchedModelPath: "", loadingModelPath: nil))
+        XCTAssertNil(AppState.useModelPostBootAction(status: .running, selectedPath: a, targetPath: a, lanChatModelId: "qwen@studio", rows: [row("org/a", loaded: false)], launchedModelPath: "", loadingModelPath: nil))
+        XCTAssertNil(AppState.useModelPostBootAction(status: .stopped, selectedPath: a, targetPath: a, lanChatModelId: nil, rows: [], launchedModelPath: "", loadingModelPath: nil))
+        XCTAssertNil(AppState.useModelPostBootAction(status: .error("boom"), selectedPath: a, targetPath: a, lanChatModelId: nil, rows: [], launchedModelPath: "", loadingModelPath: nil))
+        XCTAssertNil(AppState.useModelPostBootAction(status: .starting, selectedPath: a, targetPath: a, lanChatModelId: nil, rows: [], launchedModelPath: "", loadingModelPath: nil))
+        XCTAssertEqual(AppState.useModelPostBootAction(status: .running, selectedPath: a, targetPath: a, lanChatModelId: nil, rows: [row("org/a", loaded: true)], launchedModelPath: "", loadingModelPath: nil), .awaitPendingSwitch)
+        XCTAssertEqual(AppState.useModelPostBootAction(status: .running, selectedPath: a, targetPath: a, lanChatModelId: nil, rows: [row("org/a", loaded: false, state: "loading")], launchedModelPath: "", loadingModelPath: nil), .awaitPendingSwitch)
+        XCTAssertEqual(AppState.useModelPostBootAction(status: .running, selectedPath: a, targetPath: a, lanChatModelId: nil, rows: [row("org/a", loaded: false)], launchedModelPath: "", loadingModelPath: a), .awaitPendingSwitch)
+        XCTAssertEqual(AppState.useModelPostBootAction(status: .running, selectedPath: a, targetPath: a, lanChatModelId: nil, rows: [], launchedModelPath: a, loadingModelPath: nil), .awaitPendingSwitch)
+    }
+
     /// The `didSet`'s own decision: a RUNNING server is hot-switched in place —
     /// no restart. The id it loads must be the model's ABSOLUTE PATH: registry
     /// ids are two-level `org/name`, so a dir basename 404s (register-by-path
