@@ -1417,33 +1417,54 @@ test "resolveAtomicThink and splitNonStreamResponse: atomic boundaries, stops, d
         try std.testing.expect(try pipeline.parseToolCallsFromPlan(a, plan, rp.dialect, rp.opens_think, read_tools, true) == null);
     }
 
-    // Channel-header dialects (Harmony, Muse, Inkling) with `keep_markup=true` (Anthropic non-stream
-    // shape) parse their tool calls through `parseToolCallsFromSplit` using the raw headered text.
-    const channel_cases = [_]struct { dialect: rp_mod.Kind, text: []const u8, want_name: []const u8, want_arg: []const u8 }{
+    // Channel-header dialects (Harmony, Muse, Inkling) with the visible split (`keep_markup=!has_tools`,
+    // shared across Chat, Anthropic, and Responses) parse tool calls via `parseToolCallsFromSplit`
+    // without leaking channel headers into the visible tool preamble.
+    const channel_cases = [_]struct {
+        dialect: rp_mod.Kind,
+        text: []const u8,
+        want_name: []const u8,
+        want_arg: []const u8,
+        want_preamble: []const u8,
+    }{
         .{
             .dialect = .harmony,
             .text = "<|channel|>analysis<|message|>Need file<|end|><|start|>assistant<|channel|>commentary to=functions.read_file <|constrain|>json<|message|>{\"path\":\"a.txt\"}<|call|>",
             .want_name = "read_file",
             .want_arg = "{\"path\":\"a.txt\"}",
+            .want_preamble = "{\"path\":\"a.txt\"}",
+        },
+        .{
+            .dialect = .harmony,
+            .text = "<|channel|>analysis<|message|>Need file<|end|><|start|>assistant<|channel|>commentary<|message|>Checking now.<|end|><|start|>assistant<|channel|>commentary to=functions.read_file <|constrain|>json<|message|>{\"path\":\"a.txt\"}<|call|>",
+            .want_name = "read_file",
+            .want_arg = "{\"path\":\"a.txt\"}",
+            .want_preamble = "Checking now.",
         },
         .{
             .dialect = .muse,
             .text = "<|start|>assistant to=self<|message|>Need file<|eom|><|start|>assistant to=read_file<|message|><atem:invoke name=\"read_file\"><atem:parameter name=\"path\">a.txt</atem:parameter></atem:invoke><|eom|>",
             .want_name = "read_file",
             .want_arg = "{\"path\":\"a.txt\"}",
+            .want_preamble = "",
         },
         .{
             .dialect = .inkling,
             .text = "<|message_model|><|content_thinking|>Need file<|end_message|><|message_model|>read_file<|content_invoke_tool_json|>{\"name\":\"read_file\",\"args\":{\"path\":\"a.txt\"}}<|end_message|>",
             .want_name = "read_file",
             .want_arg = "{\"path\":\"a.txt\"}",
+            .want_preamble = "",
         },
     };
     for (channel_cases) |tc| {
         const ch_rp = ReasoningPolicy{ .dialect = tc.dialect, .opens_think = false, .split_thinking = true, .atomic = .{} };
-        var sp = try splitNonStreamResponse(a, &lm, &tok, tc.text, &.{}, false, .{}, null, &.{}, true, ch_rp, true, true);
+        var sp = try splitNonStreamResponse(a, &lm, &tok, tc.text, &.{}, false, .{}, null, &.{}, true, ch_rp, true, false);
         defer sp.deinit(a);
         try std.testing.expectEqualStrings("Need file", sp.split.reasoning_content.?);
+        const preamble = stops_mod.visibleToolPreamble(sp.split.content);
+        try std.testing.expectEqualStrings(tc.want_preamble, preamble);
+        try std.testing.expect(std.mem.indexOf(u8, preamble, "<|start|>") == null);
+        try std.testing.expect(std.mem.indexOf(u8, preamble, "<|channel|>") == null);
         const calls = (try pipeline.parseToolCallsFromSplit(a, sp, ch_rp.dialect, ch_rp.opens_think, read_tools, true)) orelse
             return error.TestExpectedEqual;
         defer {

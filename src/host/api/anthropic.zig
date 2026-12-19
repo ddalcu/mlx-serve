@@ -959,7 +959,7 @@ fn handleAnthropicNonStreaming(
     // as stop_reason "stop_sequence" + the echoed `stop_sequence` field).
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
     const rp = resolveReasoningPolicy(allocator, lm, tok, prompt_ids, enable_thinking, constrained_proto);
-    var resp_split = try splitNonStreamResponse(allocator, lm, tok, result.text, result.emittedIds(), false, sampling, result.constraint_payload_byte, stop_sequences, enable_thinking, rp, has_tools, true);
+    var resp_split = try splitNonStreamResponse(allocator, lm, tok, result.text, result.emittedIds(), false, sampling, result.constraint_payload_byte, stop_sequences, enable_thinking, rp, has_tools, !has_tools);
     defer resp_split.deinit(allocator);
     const matched_stop_seq = resp_split.matched_stop;
     var finish_reason = try anthropicRunFinish(false, matched_stop_seq != null, result.finish_reason);
@@ -973,17 +973,11 @@ fn handleAnthropicNonStreaming(
 
     var block_count: u32 = 0;
 
-    // Thinking block (keep_markup=true so tool calls remain parseable below; visible text trims on emission).
-    const routed = resp_split.routed;
+    // Thinking block (visible split trims leaked tool markup when tools are active).
     var thinking_tokens: u32 = 0;
     const think_split = resp_split.split;
     {
-        // Reasoning is never fed back to the parser, so it is cut here.
-        const split_reasoning: ?[]const u8 = if (think_split.reasoning_content) |r| blk: {
-            const t = if (has_tools) chat_mod.trimLeakedToolMarkup(r) else r;
-            break :blk if (t.len > 0) t else null;
-        } else null;
-        if (split_reasoning) |reasoning| {
+        if (think_split.reasoning_content) |reasoning| {
             // The whole thought: output_tokens bills it even when the budget cuts the block below.
             thinking_tokens = countTextTokens(allocator, lm, tok, reasoning);
             // Apply budget truncation
@@ -1030,7 +1024,7 @@ fn handleAnthropicNonStreaming(
             });
 
             // The same pre-markup text the stream flushes as a text delta.
-            const tu_preamble = visibleToolPreamble(chat_mod.trimLeakedToolMarkup(final_text));
+            const tu_preamble = visibleToolPreamble(final_text);
             if (tu_preamble.len > 0) {
                 if (block_count > 0) try content.append(allocator, ',');
                 const esc_pre = try jsonEscape(allocator, tu_preamble);
@@ -1059,10 +1053,9 @@ fn handleAnthropicNonStreaming(
             }
             finish_reason = toolCallFinishReason(finish_reason);
         } else {
-            // No tool calls — emit text block. Nothing parsed, so any tool
-            // markup still in here is unparsed wreckage: cut it at emission.
+            // No tool calls — emit text block (visible split already trimmed leaked tool markup).
             if (block_count > 0) try content.append(allocator, ',');
-            const esc_text = try jsonEscape(allocator, if (routed != null) final_text else chat_mod.trimLeakedToolMarkup(final_text));
+            const esc_text = try jsonEscape(allocator, final_text);
             defer allocator.free(esc_text);
             const text_block = try std.fmt.allocPrint(allocator,
                 \\{{"type":"text","text":{s}}}
@@ -1073,7 +1066,7 @@ fn handleAnthropicNonStreaming(
     } else {
         // No tools — emit text block
         if (block_count > 0) try content.append(allocator, ',');
-        const esc_text = try jsonEscape(allocator, if (routed != null or !has_tools) final_text else chat_mod.trimLeakedToolMarkup(final_text));
+        const esc_text = try jsonEscape(allocator, final_text);
         defer allocator.free(esc_text);
         const text_block = try std.fmt.allocPrint(allocator,
             \\{{"type":"text","text":{s}}}
