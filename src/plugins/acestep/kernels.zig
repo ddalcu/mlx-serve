@@ -1,4 +1,4 @@
-//! Fused Metal kernels for ACE-Step v1.5 (Oobleck VAE + DiT).
+//! Fused Metal kernels for ACE-Step v1.5 (Oobleck VAE + DiT); the Snakes take sdk's CUDA twins on CUDA.
 //!
 //! Keeps every kernel strictly within M1..M5 limits (tg <= 256 threads, <= 16 KB tg_bytes) and falls back cleanly
 //! when called off GPU or on non-standard shapes (e.g. tiny conformance fixtures).
@@ -6,6 +6,7 @@
 const std = @import("std");
 const kernelSource = @import("../../mlx/kernels.zig").source;
 const mlx = @import("../../mlx/ffi.zig");
+const oobleck = @import("../../sdk/blocks/vae/oobleck.zig");
 
 const S = mlx.mlx_stream;
 
@@ -53,6 +54,7 @@ pub fn snakeTg(c4: c_int) [2]c_int {
 /// Fused `snakeBetaLog` on `[1, L, C]` (channels-last, `C % 4 == 0`), computed in f32 and rounded to `x`'s dtype.
 /// Optionally adds `bias` `[C]` before activation (`conv1 + bias + snake`). Returns null if ineligible.
 pub fn snakeBetaLog(x: mlx.mlx_array, log_alpha: mlx.mlx_array, log_beta: mlx.mlx_array, bias: ?mlx.mlx_array, s: S) !?mlx.mlx_array {
+    if (!mlx.metalKernelsAvailable()) return oobleck.snakeBetaLog(x, log_alpha, log_beta, bias, s);
     if (!mlx.streamIsGpu(s)) return null;
     const sh = mlx.getShape(x);
     if (sh.len != 3 or sh[0] != 1 or sh[1] <= 0 or sh[2] <= 0 or @rem(sh[2], 4) != 0) return null;
@@ -94,6 +96,10 @@ pub const SnakeResOut = struct { sum: mlx.mlx_array, y: mlx.mlx_array };
 
 /// Fused `sum = res + (x + bias); y = snakeBetaLog(sum)` in one dispatch.
 pub fn snakeResBetaLog(res: mlx.mlx_array, x: mlx.mlx_array, bias: ?mlx.mlx_array, log_alpha: mlx.mlx_array, log_beta: mlx.mlx_array, s: S) !?SnakeResOut {
+    if (!mlx.metalKernelsAvailable()) {
+        const r = try oobleck.snakeResBetaLog(res, x, bias, log_alpha, log_beta, s) orelse return null;
+        return .{ .sum = r.sum, .y = r.y };
+    }
     if (!mlx.streamIsGpu(s)) return null;
     const sh = mlx.getShape(x);
     if (sh.len != 3 or sh[0] != 1 or sh[1] <= 0 or sh[2] <= 0 or @rem(sh[2], 4) != 0) return null;
