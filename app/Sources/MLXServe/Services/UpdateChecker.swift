@@ -55,6 +55,22 @@ final class UpdateChecker: ObservableObject {
     @Published var available: AppUpdate?
     @Published var phase: Phase = .idle
 
+    /// Whether the updater is mid-flight. ONE predicate for both entry points:
+    /// a check must not start during a download and an install must not start
+    /// during a check, or the in-flight reply overwrites `available` and
+    /// `phase` under the other's operation.
+    nonisolated static func isBusy(_ phase: Phase) -> Bool {
+        switch phase {
+        case .checking, .downloading, .installing: return true
+        case .idle, .upToDate, .failed: return false
+        }
+    }
+
+    /// How long a user-initiated check's `.upToDate` phase stays up before
+    /// dropping back to `.idle`, so the tray card is not permanent. Test
+    /// hook: tests shorten it.
+    nonisolated(unsafe) static var upToDateDisplay: TimeInterval = 4
+
     /// Invoked right before terminate+relaunch so the owner can stop the
     /// server child process (AppState wires `server.stop()` here).
     var willRelaunch: (() -> Void)?
@@ -101,6 +117,13 @@ final class UpdateChecker: ObservableObject {
 
     var currentVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
+    }
+
+    /// When the last check ran (written by `check`), for display. Read-only:
+    /// the throttle's own reader is `maybeAutoCheck`, and nothing outside
+    /// should be able to move the timestamp without a check behind it.
+    var lastCheck: Date? {
+        UserDefaults.standard.object(forKey: Self.lastCheckKey) as? Date
     }
 
     // MARK: - Pure logic (unit-tested)
@@ -221,6 +244,21 @@ final class UpdateChecker: ObservableObject {
         return now.timeIntervalSince(last) >= interval
     }
 
+    /// Display-only age of the last check, for the tray's update card. Pure
+    /// (the clock is an argument) so it is pinned without UserDefaults or a
+    /// real date; a FUTURE timestamp (clock stepped backward) clamps to
+    /// "just now" rather than rendering a negative age.
+    nonisolated static func relativeLastCheck(now: Date, last: Date?) -> String? {
+        guard let last else { return nil }
+        let seconds = now.timeIntervalSince(last)
+        guard seconds >= 60 else { return L10n.text("just now") }
+        let minutes = Int(seconds / 60)
+        if minutes < 60 { return L10n.format("%d min ago", minutes) }
+        let hours = Int(seconds / 3600)
+        if hours < 24 { return L10n.format("%d h ago", hours) }
+        return L10n.format("%d d ago", Int(seconds / 86400))
+    }
+
     /// The one real `.app` bundle at the top of a mounted DMG (skips the
     /// /Applications symlink and metadata entries).
     nonisolated static func findAppBundle(inMountedDMG dir: URL) -> URL? {
@@ -305,6 +343,13 @@ final class UpdateChecker: ObservableObject {
                                          includePrereleases: beta)
             available = update
             phase = (update == nil && userInitiated) ? .upToDate : .idle
+            if userInitiated, phase == .upToDate {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    try? await Task.sleep(for: .seconds(Self.upToDateDisplay))
+                    if self.phase == .upToDate { self.phase = .idle }
+                }
+            }
             // The channel changed while this check was in flight: its answer is for the old one.
             if includePrereleases != beta { return await check(userInitiated: userInitiated) }
             return update

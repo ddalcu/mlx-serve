@@ -2977,3 +2977,14 @@
 "Agent Sandbox: the RAM its virtual machine is using." = "Agent 沙盒：其虚拟机正在使用的内存。";
 "Stop the Agent Sandbox. Its terminal sessions end; the next sandboxed command starts it again." = "停止 Agent 沙盒。其中的终端会话会结束；下一条沙盒命令会重新启动它。";
 "Start the Agent Sandbox." = "启动 Agent 沙盒。";
+"%d min ago" = "%d 分钟前";
+"%d h ago" = "%d 小时前";
+"%d d ago" = "%d 天前";
+"Checking for updates…" = "正在检查更新…";
+"v%@ is up to date" = "v%@ 已是最新版本";
+"Update check failed" = "检查更新失败";
+"Downloading update…" = "正在下载更新…";
+"Installing update…" = "正在安装更新…";
+"Downloading MLX-Serve v%@…" = "正在下载 MLX-Serve v%@…";
+"Installing MLX-Serve v%@…" = "正在安装 MLX-Serve v%@…";
+"Last checked %@" = "上次检查：%@";
