@@ -13,9 +13,39 @@ const qmv_nax2 = @import("../../blocks/qmm/qmv_nax2.zig");
 const qmm_int8 = @import("../../blocks/qmm/qmm_int8.zig");
 const rht = @import("../../quant/hadamard/rht.zig");
 const outside = @import("../../quant/outside.zig");
+const gemm_cuda = @import("../../blocks/linear/gemm_bf16_cuda.zig");
 
 const Array = ops.Array;
 const Graph = ops.Graph;
+
+/// The CUDA GEMM over a dense pre-transposed `w` `[in, out]` at prompt width (`gemm_cuda.MIN_ROWS`), for projections
+/// marked `cuda_gemm`, whose `w` the load evaluated (its strides are real); null where it does not serve. A SwiGLU
+/// epilogue reads an 8-row interleaved gate|up.
+pub fn cudaGemm(x: Array, w: Array, epi: gemm_cuda.Epilogue, s: ops.Stream) !?Array {
+    if (mlx.mlx_array_dtype(w) != .bfloat16) return null;
+    const xs = ops.shape(x);
+    if (xs.len < 2) return null;
+    var rows: i64 = 1;
+    for (xs[0 .. xs.len - 1]) |d| rows *= d;
+    if (rows < gemm_rows_min) return null;
+    const st = gemm_cuda.realStrides(w) orelse return null;
+    // A padded plain projection (the load found MLX taking padded views) stays on cuBLAS; an unpadded one takes this
+    // GEMM. Decided by the weight itself, so a later load's probe never moves this model's route.
+    if (epi == .store and st[1] != @as(usize, @intCast(xs[xs.len - 1]))) return null;
+    var wt = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wt);
+    try mlx.check(mlx.mlx_transpose(&wt, w, s));
+    return gemm_cuda.matmulT(x, wt, .{ st[1], st[0] }, epi, s);
+}
+
+pub const gemm_rows_min: i64 = gemm_cuda.MIN_ROWS;
+pub const CudaGemmEpilogue = gemm_cuda.Epilogue;
+
+// MLX flattens the leading axes before choosing GEMV or GEMM.
+fn atMostRows(x: Array, rows: usize) bool {
+    const sh = ops.shape(x);
+    return mlx.mlx_array_size(x) <= rows * @as(usize, @intCast(sh[sh.len - 1]));
+}
 
 /// `x @ w^T` (+ an additive `bias`). A dense `w` is stored pre-transposed `[in, out]` with null scales.
 pub const Linear = struct {
@@ -42,6 +72,23 @@ pub const Linear = struct {
     /// loaded adapter that installed them and must outlive every forward until it clears the field.
     lora_refs: [lora_stack.MAX_LORAS]lora_stack.Ref = @splat(lora_stack.no_ref),
     lora_count: u8 = 0,
+    /// A dense projection that takes the CUDA GEMM at prompt width (`cudaGemm`; an embedding pack's, set at load).
+    cuda_gemm: bool = false,
+    /// The same weights as tight [out, K + pad] rows, including the zero columns, for one-row GEMV.
+    cuda_rows: Array = .{},
+
+    fn gemvOperands(l: *const Linear, g: *Graph, x: Array) !struct { Array, Array } {
+        const k = ops.shape(l.w)[0];
+        // At 256 or more 8-element chunks, MLX's row_dot_tpr cannot widen further with padding.
+        // Appending zero chunks then preserves every lane's sum and the reduction tree.
+        if (l.cuda_rows.ctx != null and k >= 2048 and @rem(k, 8) == 0) {
+            const pad = ops.shape(l.cuda_rows)[1] - k;
+            const input = if (pad == 0) try g.contiguous(x) else try g.padAxis(x, @intCast(ops.shape(x).len - 1), 0, pad);
+            return .{ input, try g.transpose(l.cuda_rows, &.{ 1, 0 }) };
+        }
+        const rows = try g.contiguous(try g.transpose(l.w, &.{ 1, 0 }));
+        return .{ try g.contiguous(x), try g.transpose(rows, &.{ 1, 0 }) };
+    }
 
     pub fn forward(l: *const Linear, g: *Graph, x: Array) !Array {
         if (l.bias.ctx == null) return g.adopt(try l.project(g, x));
@@ -97,6 +144,16 @@ pub const Linear = struct {
     }
 
     fn matmul(l: *const Linear, g: *Graph, x: Array) !Array {
+        if (l.cuda_gemm and l.s.ctx == null and l.ext == null and l.rht == null and !l.ternary) {
+            // A padded weight would bypass the tight one-row GEMV.
+            if (atMostRows(x, 1)) {
+                var t = g.scope();
+                defer t.deinit();
+                const input, const w = try l.gemvOperands(&t, x);
+                return t.escape(try t.matmul(input, w));
+            }
+            if (try cudaGemm(x, l.w, .store, g.s)) |y| return y;
+        }
         if (l.ext) |*e| return e.matmul(x, g.s);
         if (l.rht) |reg| return l.rotated(reg, x, g.s);
         if (l.ternary) {
@@ -363,4 +420,27 @@ test "linear: an adapted rotated projection adds scale*(x.A).B to its base, read
     }
     reg.dropMemo();
     try ops.expectBitEqual(try l.forwardRows(&g, x), try g.concat(&one_rows, 1));
+}
+
+test "linear_cuda: small padded output and down projections match tight MLX matmuls" {
+    const randn = @import("../../blocks/dit/testkit.zig").randn;
+    const bf16BitEqual = @import("../../testing/parity.zig").bf16BitEqual;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    if (!gemm_cuda.deviceOk(s)) return error.SkipZigTest;
+    for ([_]c_int{ 4096, 12288 }) |k| {
+        var g = Graph.init(std.testing.allocator, s);
+        defer g.deinit();
+        const w = try randn(&g, &.{ 4096, k }, 64, .bfloat16, 0.02);
+        const buf = try g.padAxis(w, 1, 0, 64);
+        const padded = try g.sliceAxis(buf, 1, 0, k);
+        const l: Linear = .{ .w = try g.transpose(padded, &.{ 1, 0 }), .cuda_gemm = true, .cuda_rows = buf };
+        try ops.eval(l.w);
+        for (1..10) |rows| {
+            const x = try randn(&g, &.{ @intCast(rows), 1, k }, 65, .bfloat16, 1);
+            const input = try g.sliceAxis(try g.padAxis(x, 2, 0, 64), 2, 0, k);
+            const want = try g.matmul(x, try g.transpose(w, &.{ 1, 0 }));
+            try std.testing.expect(try bf16BitEqual(try l.forward(&g, input), want, s));
+        }
+    }
 }

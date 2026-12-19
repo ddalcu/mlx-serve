@@ -28,6 +28,7 @@ test {
     _ = @import("sdk/blocks/norms/add_rms_cuda.zig");
     _ = @import("sdk/blocks/rope/qk_norm_rope_cuda.zig");
     _ = @import("sdk/blocks/mlp/swiglu_cuda.zig");
+    _ = @import("sdk/blocks/linear/gemm_bf16_cuda.zig");
     _ = @import("sdk/blocks/linear/embed_gemm_cuda.zig");
     _ = @import("plugins/gemma4/gelu_ple_test.zig");
     _ = @import("sdk/quant/gguf/claim_test.zig");
