@@ -383,7 +383,7 @@ pub fn requestPrefillChunkNow(
     if (!perRequestPrefillChunkEnabled(config)) return pin;
 
     const seq: u64 = @intCast(prompt_len);
-    const kv_bits: u64 = if (kv_cfg.scheme == .off) 16 else kv_cfg.bits;
+    const kv_bits: u64 = kv_cfg.billBits(config.attnCacheLayerCount());
     const active_mem = system.memoryNow().active;
     const available: u64 = currentGpuMemoryCeiling(config, active_mem) -| active_mem;
     const warm = WarmPrefix{ .matched_tokens = warm_matched, .capacity_tokens = warm_capacity, .will_donate = warm_will_donate, .mtp_on = enable_mtp };

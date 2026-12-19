@@ -43,7 +43,7 @@ pub fn prefillAdmissionBill(config: *const model_mod.ModelConfig, prompt_len: us
     const seq: u64 = @intCast(prompt_len);
 
     const kv_cfg: transformer_mod.KVQuantConfig = kv_override orelse configuredKvQuantFor(config);
-    const kv_bits: u64 = if (kv_cfg.scheme == .off) 16 else kv_cfg.bits;
+    const kv_bits: u64 = kv_cfg.billBits(config.attnCacheLayerCount());
     // Available = the lesser of Metal's static working-set max and what is physically reachable
     // now (#64). Read before the width is chosen: on a per-request arch the width is a function of it.
     const active_mem = system.memoryNow().active;

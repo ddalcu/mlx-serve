@@ -355,6 +355,9 @@ fn exportWireModuleOnce(
         .unsupported => return .transfer_unsupported,
     };
     const quant_config = kv_quant_override orelse cfg.kv_quant_override orelse sch.kv_quant_config;
+    // --kv-anchor: an anchored cache exports per-layer formats the wire cannot
+    // carry — refused by name at the boundary.
+    if (quant_config.anchored()) return error.KVAnchorUnsupported;
     if (kv_owned) {
         // The KV cache keys no variant, and a session names its newest entry, sent alone (no decode-end tail).
         if (variant != 0 or pick == .tail) return .not_found;

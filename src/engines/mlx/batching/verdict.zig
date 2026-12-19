@@ -115,6 +115,10 @@ pub fn groupPadsKv(slot: *const Slot) bool {
 pub fn groupAttendsPerSlot(slot: *const Slot) bool {
     const cfg = slot.model.config orelse return true;
     if (!cfg.longCtxGated()) return true;
+    // --kv-anchor: the dense/quant answer differs per layer, so the slot-level
+    // verdict declines the QSA gather arm; per-slot attention is correct for
+    // every layout the cache can hold.
+    if (slot.cache.config.anchored()) return true;
     return device.naxAvailable() and slot.cache.config.scheme != .affine and transformer_mod.qsaBatchedGatherOn(1);
 }
 
@@ -139,6 +143,9 @@ pub fn batchKvLenOfWith(cache: *const KVCache, cfg: ?*const model_mod.ModelConfi
     const raw: u32 = @intCast(cache.kvLenForBatching());
     const c = cfg orelse return raw;
     if (!c.longCtxGated()) return raw;
+    // --kv-anchor: the gather floor is a single number but the cache mixes
+    // per-layer formats — decline the gather-priced answer and bill full KV.
+    if (cache.config.anchored()) return raw;
     const gather_on = transformer_mod.qsaBatchedGatherOn(seq_len);
     const is_quant = cache.config.scheme == .affine;
     const min_kv: u32 = if (seq_len <= 1 and !is_quant and gather_on and device.naxAvailable())

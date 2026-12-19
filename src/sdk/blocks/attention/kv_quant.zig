@@ -34,6 +34,12 @@ pub const KVQuantConfig = struct {
     /// scale+bias pair along the last axis. mlx-c convention is 64 for
     /// 4-bit and 8-bit weights; we match that.
     group_size: u32,
+    /// Allotrope anchor policy (arXiv:2612.14202): when `anchor_layers > 0`,
+    /// the first and last that many attention layers store `anchor_bits`
+    /// (0 = dense) while the middle keeps `bits`. Applies only over an
+    /// affine base scheme; resolution is `KVCache.layerConfig`.
+    anchor_bits: u8 = 0,
+    anchor_layers: u16 = 0,
 
     pub const dense: KVQuantConfig = .{ .scheme = .off, .bits = 0, .group_size = 0 };
 
@@ -73,7 +79,74 @@ pub const KVQuantConfig = struct {
             .affine => if (self.bits == 4) "4" else "8",
         };
     }
+
+    /// True when the Allotrope anchor policy gives individual layers a format
+    /// the cache-wide scheme cannot describe. Every consumer that serializes,
+    /// ships or keys a cache on ONE scheme (disk tier, peer wire, MTP groups,
+    /// the batching verdict, per-request overrides) must refuse it by name —
+    /// `error.KVAnchorUnsupported` — or decline; only `KVCache`'s own paths,
+    /// which resolve `layerConfig` per layer, honor it.
+    pub fn anchored(self: KVQuantConfig) bool {
+        return self.scheme == .affine and self.anchor_layers > 0;
+    }
+
+    /// The format `layer` (of `n` caching layers) stores KV in — the
+    /// `KVCache.layerConfig` policy without a cache in hand. The first and
+    /// last `anchor_layers` keep `anchor_bits` (0 = dense); the middle serves
+    /// the base scheme.
+    pub fn layerConfig(self: KVQuantConfig, layer: u32, n: u32) KVQuantConfig {
+        if (!self.anchored()) return self;
+        const a: u32 = @min(@as(u32, self.anchor_layers), n);
+        if (layer < a or layer >= n - a) {
+            if (self.anchor_bits == 0) return KVQuantConfig.dense;
+            return .{ .scheme = .affine, .bits = self.anchor_bits, .group_size = self.group_size };
+        }
+        return self;
+    }
+
+    /// The single width an admission bill may price the whole cache at: the
+    /// per-layer mean rounded UP, so a mixed-width cache never bills under its
+    /// true footprint (under-billing over-admits into an uncatchable Metal OOM).
+    pub fn billBits(self: KVQuantConfig, attn_layers: u64) u64 {
+        if (self.scheme == .off) return 16;
+        if (!self.anchored() or attn_layers == 0) return self.bits;
+        const anchored_n: u64 = @min(@as(u64, self.anchor_layers) *| 2, attn_layers);
+        const ab: u64 = if (self.anchor_bits == 0) 16 else self.anchor_bits;
+        const sum = ab *| anchored_n +| @as(u64, self.bits) *| (attn_layers -| anchored_n);
+        return @intCast(std.math.divCeil(u64, sum, attn_layers) catch self.bits);
+    }
 };
+
+test "KVQuantConfig anchor policy: per-layer formats and billed width" {
+    var c = KVQuantConfig.affine(4);
+    c.anchor_bits = 8;
+    c.anchor_layers = 2;
+    const n: u32 = 40;
+    try std.testing.expect(c.anchored());
+    try std.testing.expectEqual(KVQuantConfig.affine(8), c.layerConfig(0, n));
+    try std.testing.expectEqual(KVQuantConfig.affine(8), c.layerConfig(1, n));
+    try std.testing.expectEqual(KVQuantConfig.affine(8), c.layerConfig(38, n));
+    try std.testing.expectEqual(KVQuantConfig.affine(8), c.layerConfig(39, n));
+    try std.testing.expectEqual(c, c.layerConfig(2, n));
+    try std.testing.expectEqual(c, c.layerConfig(20, n));
+    // Dense anchors (anchor_bits == 0) resolve to the dense config.
+    c.anchor_bits = 0;
+    try std.testing.expectEqual(KVQuantConfig.dense, c.layerConfig(0, n));
+    try std.testing.expectEqual(c, c.layerConfig(20, n));
+    // 36 middle layers at 4 bits + 4 anchors at 16 bits average 5.2 — billed at 6, never under.
+    try std.testing.expectEqual(@as(u64, 6), c.billBits(n));
+    // Unanchored and dense configs bill at their own width.
+    c.anchor_layers = 0;
+    try std.testing.expectEqual(@as(u64, 4), c.billBits(n));
+    try std.testing.expectEqual(@as(u64, 16), KVQuantConfig.dense.billBits(n));
+    try std.testing.expect(!KVQuantConfig.dense.anchored());
+    // A window covering the whole cache anchors every layer.
+    var all = KVQuantConfig.affine(4);
+    all.anchor_bits = 8;
+    all.anchor_layers = 20;
+    try std.testing.expectEqual(@as(u64, 8), all.billBits(n));
+    try std.testing.expectEqual(KVQuantConfig.affine(8), all.layerConfig(20, n));
+}
 
 /// One quantized K or V triple. Layout for input shape `[..., D]`:
 ///   q      : `[..., D * bits / 32]` uint32   (packed)
