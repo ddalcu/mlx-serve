@@ -93,8 +93,13 @@ pub const StreamLogprobs = struct {
             cptr - base
         else
             std.mem.indexOf(u8, tail, content) orelse return;
-        if (self.bytes_noted < tail.len) return;
-        const abs = self.bytes_noted - tail.len + off_in_tail;
+        self.skipToOffset(tail.len, off_in_tail);
+    }
+
+    pub fn skipToOffset(self: *StreamLogprobs, tail_len: usize, off_in_tail: usize) void {
+        if (!self.enabled) return;
+        if (self.bytes_noted < tail_len) return;
+        const abs = self.bytes_noted - tail_len + off_in_tail;
 
         var off: usize = 0;
         for (self.lens.items, 0..) |len, i| {
@@ -325,7 +330,7 @@ pub fn formatCompletionsLogprobs(
 }
 
 /// The half-open token range whose decoded text lands inside `content`.
-const ContentTokenRange = struct { start: usize, end: usize };
+pub const ContentTokenRange = struct { start: usize, end: usize };
 
 /// Which of the generated tokens survive into `message.content`.
 ///

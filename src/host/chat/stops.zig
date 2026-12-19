@@ -5,7 +5,7 @@ const chat_mod = @import("chat.zig");
 
 /// Where a stop sequence cuts the accumulated text and how many bytes of the arriving token
 /// survive: streaming delivers the same `text[0..index]` non-streaming keeps.
-const StopCut = struct { index: usize, token_keep: usize, matched: []const u8 };
+pub const StopCut = struct { index: usize, token_keep: usize, matched: []const u8 };
 
 pub fn stopSequenceCut(text: []const u8, token_len: usize, stops: []const []const u8) ?StopCut {
     const emitted = text.len - @min(token_len, text.len);
@@ -41,6 +41,8 @@ pub const StopStream = struct {
     held: std.ArrayList(u8) = .empty,
     /// The held tail went out as the stream's last token.
     flushed: bool = false,
+    thinking: bool = true,
+    dialect: ?chat_mod.Dialect = null,
 
     const Fed = struct { send: []u8, stop: ?[]const u8 };
     pub const FedSlice = struct { send: []const u8, stop: ?[]const u8 };
@@ -91,7 +93,7 @@ pub const StopStream = struct {
         self.held.clearRetainingCapacity();
         try buf.appendSlice(a, token);
         const fresh = buf.items.len - sent;
-        const cut = if (answer_opened) |o| answerStopCut(buf.items, fresh, stops, o) else stopSequenceCut(buf.items, fresh, stops);
+        const cut = if (answer_opened) |o| answerStopCut(buf.items, fresh, stops, o, self.thinking, self.dialect) else stopSequenceCut(buf.items, fresh, stops);
         var end = buf.items.len;
         if (cut) |c| {
             end = @max(c.index, sent);
@@ -144,12 +146,12 @@ fn stopStreamReplay(a: std.mem.Allocator, text: []const u8, i: usize, j: usize, 
 
 /// `stopSequenceCut` for a chat surface: a stop string ends the answer, never the reasoning.
 /// Only matches ending in the arriving token are new; earlier ones were judged already.
-pub fn answerStopCut(text: []const u8, token_len: usize, stops: []const []const u8, opened_by_template: bool) ?StopCut {
+pub fn answerStopCut(text: []const u8, token_len: usize, stops: []const []const u8, opened_by_template: bool, thinking: bool, dialect: ?chat_mod.Dialect) ?StopCut {
     const emitted = text.len - @min(token_len, text.len);
     var best: ?StopCut = null;
     for (stops) |stop_seq| {
         if (stop_seq.len == 0) continue;
-        const idx = chat_mod.answerStopIndex(text, emitted -| (stop_seq.len - 1), stop_seq, opened_by_template) orelse continue;
+        const idx = chat_mod.answerStopIndex(text, emitted -| (stop_seq.len - 1), stop_seq, opened_by_template, thinking, dialect) orelse continue;
         if (best) |b| if (b.index <= idx) continue;
         best = .{ .index = idx, .token_keep = if (idx > emitted) idx - emitted else 0, .matched = stop_seq };
     }
@@ -240,15 +242,15 @@ test "a stop string matches the answer, never the reasoning" {
     const t = std.testing;
     const stops = [_][]const u8{"the"};
     // Template-opened thought: nothing matches until the block closes.
-    try t.expectEqual(@as(?StopCut, null), answerStopCut("so the answer", 13, &stops, true));
-    try t.expectEqual(@as(?StopCut, null), answerStopCut("<think>so the answer", 20, &stops, false));
+    try t.expectEqual(@as(?StopCut, null), answerStopCut("so the answer", 13, &stops, true, true, null));
+    try t.expectEqual(@as(?StopCut, null), answerStopCut("<think>so the answer", 20, &stops, false, true, null));
     // The token straddling the close keeps its bytes up to the match in the answer.
     const buf = "so the</think>\nIn the";
-    const cut = answerStopCut(buf, "</think>\nIn the".len, &stops, true).?;
+    const cut = answerStopCut(buf, "</think>\nIn the".len, &stops, true, true, null).?;
     try t.expectEqual(std.mem.lastIndexOf(u8, buf, "the").?, cut.index);
     try t.expectEqual("</think>\nIn ".len, cut.token_keep);
     // No thought at all: the whole output is the answer.
-    try t.expectEqual(@as(usize, 3), answerStopCut("in the", 6, &stops, false).?.index);
+    try t.expectEqual(@as(usize, 3), answerStopCut("in the", 6, &stops, false, true, null).?.index);
 }
 
 test "StopStream.feedInto and takeHeldInto: bit-exact parity with feed/takeHeld and O(1) scratch allocations" {

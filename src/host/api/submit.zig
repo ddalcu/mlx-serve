@@ -162,6 +162,7 @@ pub fn nonStreamingViaScheduler(
     // Only reachable non-streaming: a delta cannot be retracted, so a
     // streaming client has already received the tail.
     const emit_ids = loopTrimmedIds(output_ids.items, slot.loop_trim_start);
+    const emitted_tokens = emit_ids.len;
     // A spoken reply's text is its transcript: the frame slots and the mode markers are not text.
     var spoken: std.ArrayList(u32) = .empty;
     defer spoken.deinit(allocator);
@@ -213,6 +214,7 @@ pub fn nonStreamingViaScheduler(
         .audio_codes = audio_codes,
         .sample_rate = slot.sample_rate,
         .token_ids = token_ids,
+        .emitted_tokens = emitted_tokens,
         .prompt_tokens = slot.prompt_tokens,
         .completion_tokens = slot.completion_tokens,
         .finish_reason = nonStreamFinishReason(client_gone, slot.finish_reason),
