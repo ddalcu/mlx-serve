@@ -14,6 +14,10 @@ int K_by_gs = K / GS;
 uint mask = (1u << BITS) - 1u;
 
 uint eid = inds[(size_t)row * (size_t)TOPK + e];
+if (eid == 0xffffffffu) {{
+  // Dead slot (adaptive top-k remap): zero activation out, no bank read.
+  if (lane == 0) y[(((size_t)row * (size_t)TOPK) + e) * (size_t)N + (size_t)n] = T(0);
+}} else {{
 size_t wbase = (size_t)eid * (size_t)N * (size_t)K_by_w + (size_t)n * (size_t)K_by_w;
 size_t gbase = (size_t)eid * (size_t)N * (size_t)K_by_gs + (size_t)n * (size_t)K_by_gs;
 size_t xrow = (size_t)row * (size_t)K;
@@ -60,4 +64,5 @@ if (lane == 0) {{
   }}
   T sig = sigtab[as_type<ushort>(gt)];
   y[(((size_t)row * (size_t)TOPK) + e) * (size_t)N + (size_t)n] = (gt * sig) * ut;
+}}
 }}

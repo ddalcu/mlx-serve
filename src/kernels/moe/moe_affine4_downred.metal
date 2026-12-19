@@ -4,7 +4,10 @@ constexpr int KW2 = I / 16;
 constexpr int KG = I / GS;
 float acc[ROWS] = {0.0f};
 for (int e = 0; e < TOPK; ++e) {
-  const size_t row = size_t(inds[e]) * H + row0;
+  const uint eid = inds[e];
+  // Dead slot (adaptive top-k remap): weight 0; the bank read is skipped.
+  if (eid == 0xffffffffu) continue;
+  const size_t row = size_t(eid) * H + row0;
   const float sc = float(scores[e]);
   for (int k = 0; k < I; k += 512) {
     const int kk = k + int(lane) * 16;

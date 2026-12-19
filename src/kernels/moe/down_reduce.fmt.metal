@@ -17,6 +17,10 @@ threadgroup T slot_vals[uint(TOPK) * uint(ROWS)];
 uint r = lane / uint(LPR);
 uint sub = lane % uint(LPR);
 uint n = tile * uint(ROWS) + r;
+if (eid == 0xffffffffu) {{
+  // Dead slot (adaptive top-k remap): the slot product is 0; the bank read is skipped.
+  if (sub == 0u) slot_vals[slot * uint(ROWS) + r] = T(0);
+}} else {{
 size_t wbase = (size_t)eid * (size_t)N * (size_t)K_by_w + (size_t)n * (size_t)K_by_w;
 size_t gbase = (size_t)eid * (size_t)N * (size_t)K_by_gs + (size_t)n * (size_t)K_by_gs;
 float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
@@ -38,6 +42,7 @@ float acc = (a0 + a1) + (a2 + a3);
 for (uint d = uint(LPR) / 2u; d >= 1u; d >>= 1u) acc += simd_shuffle_xor(acc, ushort(d));
 if (sub == 0u) {{
   slot_vals[slot * uint(ROWS) + r] = T(acc);
+}}
 }}
 threadgroup_barrier(mem_flags::mem_threadgroup);
 // Composed-pair replica: T-rounded per-slot product, ascending T sum.

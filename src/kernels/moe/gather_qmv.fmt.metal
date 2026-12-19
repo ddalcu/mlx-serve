@@ -11,6 +11,10 @@ int K_by_gs = K / GS;                    // quant groups per row
 uint mask = (1u << BITS) - 1u;
 
 uint eid = inds[e];                      // bank row for this slot
+if (eid == 0xffffffffu) {{
+  // Dead slot (adaptive top-k remap): zero row out, no bank read.
+  if (lane == 0) y[(size_t)e * (size_t)N + (size_t)n] = T(0);
+}} else {{
 size_t wbase = (size_t)eid * (size_t)N * (size_t)K_by_w + (size_t)n * (size_t)K_by_w;
 size_t gbase = (size_t)eid * (size_t)N * (size_t)K_by_gs + (size_t)n * (size_t)K_by_gs;
 size_t xoff = {s};
@@ -30,4 +34,5 @@ if (lane == 0) {{
   // MLX's maximum keeps a NaN; metal::max would return the 0.
   if (ACT2) {{ o = metal::isnan(o) ? o : metal::max(o, 0.0f); o = o * o; }}
   y[(size_t)e * (size_t)N + (size_t)n] = T(o);
+}}
 }}

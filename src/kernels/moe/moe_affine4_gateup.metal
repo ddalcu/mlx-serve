@@ -8,6 +8,11 @@ const device T* xt = x + size_t(tok) * K;
 constexpr int KW2 = K / 16;
 constexpr int KG = K / GS;
 const bool sh = int(e) >= TOPK;
+// Dead slot (adaptive top-k remap): zero activation out, no bank read.
+if (!sh && inds[size_t(tok) * TOPK + e] == 0xffffffffu) {
+  if (lane == 0) { for (int r = 0; r < ROWS; ++r) y[size_t(combo) * N + row0 + r] = T(0); }
+  return;
+}
 const size_t row = sh ? size_t(int(e) - TOPK) * N + row0 : size_t(inds[size_t(tok) * TOPK + e]) * N + row0;
 const device uint32_t* gw = sh ? sg_q : wg_q;
 const device uint32_t* uw = sh ? su_q : wu_q;
