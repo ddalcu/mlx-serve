@@ -15,6 +15,7 @@ Open an issue with:
 - Model name and quantization (e.g. `Qwen3.8-27B-MLX-Serve-4bit`)
 - macOS version and chip (e.g. macOS 26.6, M4 Max)
 - Server log output (`--log-level debug`, `~/.mlx-serve/logs/mlx-serve-<port>.log`)
+- The AI model and effort that wrote the issue (e.g. `Claude Opus 5.5, max`), or `none` if written by hand
 
 ## Pull requests
 
@@ -24,7 +25,7 @@ Open an issue with:
 4. **Draft while working, publish when ready.** Open as draft early so nobody duplicates you. Move to ready for review only when 1-3 are done.
 5. **Keep it simple.** One fix or feature per PR, smallest change that does the job, match surrounding style, no new plumbing to make something testable, no comments that restate code, no new dependencies. Read `CLAUDE.md` and the matching `docs/gotchas/*.md` before touching a subsystem. Read "Diff hygiene" below; a PR that fails it gets sent back before anyone reads the code.
 6. **Numbers name what they beat.** A perf claim is an llmprobe cell (`./tests/bench.sh`) against a named arm, same session, with the engagement line from the log. See `.agents/skills/bench/SKILL.md` and "Showing the numbers" below.
-7. **Agents: use Claude** if you can. Any model is welcome, but the PR meets 1-6 regardless of who wrote it.
+7. **Agents: use Claude** if you can. Any model is welcome, but the PR meets 1-6 regardless of who wrote it. Name the model and effort (e.g. `Claude Opus 5.5, max`) in the PR's **AI model** section and in every issue; write `none` if you wrote it by hand.
 8. **Dont break other hardware numbers** Try your best not to do harm for other M series chips, we maintain compatability with M1,2,3,4,5,6
 9. **Dont regress on other models** Sometimes when you tune a knob, it will detune somewhere else, make sure to cross check, download the other models and test them as well. (ex: Qwen 27b vs Qwen 9b) (within reason)
 10. **After you open PR, monitor it** We have a automated bot that reviews your code, setup a 5 minute monitor for code review, and fix issues it asks you, or comment if its incorrect, dont just close session and leave the PR hanging.
@@ -37,6 +38,7 @@ Open an issue with:
 
 Use the [PR template](.github/PULL_REQUEST_TEMPLATE.md). Aim for ten lines of prose. Screenshots, tables and diagrams are extra.
 
+- **AI model** — The model and effort that wrote the PR, e.g. `Claude Opus 5.5, max`, or `none`.
 - **Problem** — What did someone try to do, and what went wrong or cost too much? Link the issue if there is one.
 - **Solution** — What changes for them? Mention any tradeoff or change in supported behavior here.
 - **Verification** — Show the result. Give the machine, commands, pass/fail/skip counts, and what you checked by hand. Say what remains untested.
