@@ -458,7 +458,6 @@ fn resolvePath(w: *const Weights, li: usize, comptime ln: []const u8, comptime a
     };
 }
 
-/// `l` over the last axis of `x`: W8A8 int8 on NAX, `qmatmulBits` on GPU, stock `qmm` on CPU.
 /// The CUDA MXFP8 copy of an affine, bias-free linear the route takes; null keeps `l`.
 fn mx8Of(l: ?*const Linear, s: mlx.mlx_stream) !?mxfp8.Weight {
     const lin = l orelse return null;
@@ -470,6 +469,17 @@ fn mx8Of(l: ?*const Linear, s: mlx.mlx_stream) !?mxfp8.Weight {
     return try mxfp8.Weight.fromAffine(lin.w, sca, lin.biases, lin.bits, lin.group_size, s);
 }
 
+/// Releases the `pg`-owned packed arrays of a fused linear and its row views once an MXFP8 copy replaces them.
+fn releasePacked(pg: *Graph, ls: []const *Linear) void {
+    for (ls) |l| {
+        pg.drop(l.w);
+        if (l.scales) |sc| pg.drop(sc);
+        if (l.biases.ctx != null) pg.drop(l.biases);
+        l.* = .{ .w = .{ .ctx = null } };
+    }
+}
+
+/// `l` over the last axis of `x`: W8A8 int8 on NAX, `qmatmulBits` on GPU, stock `qmm` on CPU.
 fn project(parent: *Graph, l: *const Linear, x: A) !A {
     var g = parent.scope();
     defer g.deinit();
@@ -888,11 +898,28 @@ pub const Engine = struct {
             }
             try self.preTransposeDense(pg, &l.nar.o, "model.layers.{d}.nar_self_attn.o_proj", .{i});
             try self.preTransposeDense(pg, &l.nar.down, "model.layers.{d}.nar_mlp.down_proj", .{i});
+            // The fast path reads only the MXFP8 copies: each releases the packed arrays it replaces.
             if (mxfp8.enabled()) {
-                l.nar.qkv_mx8 = try mx8Of(if (l.nar.qkv_fused) |*f| f else null, self.s);
-                l.nar.gu_mx8 = try mx8Of(if (l.nar.gu_fused) |*f| f else null, self.s);
-                l.nar.o_mx8 = try mx8Of(&l.nar.o, self.s);
-                l.nar.down_mx8 = try mx8Of(&l.nar.down, self.s);
+                if (try mx8Of(if (l.nar.qkv_fused) |*f| f else null, self.s)) |m| {
+                    l.nar.qkv_mx8 = m;
+                    releasePacked(pg, &.{ &l.nar.qkv_fused.?, &l.nar.q, &l.nar.k, &l.nar.v });
+                    l.nar.qkv_fused = null;
+                }
+                if (try mx8Of(if (l.nar.gu_fused) |*f| f else null, self.s)) |m| {
+                    l.nar.gu_mx8 = m;
+                    releasePacked(pg, &.{ &l.nar.gu_fused.?, &l.nar.gate, &l.nar.up });
+                    l.nar.gu_fused = null;
+                }
+                if (try mx8Of(&l.nar.o, self.s)) |m| {
+                    l.nar.o_mx8 = m;
+                    try self.dropLinearKeys("model.layers.{d}.nar_self_attn.o_proj", .{i});
+                    l.nar.o = .{ .w = .{ .ctx = null } };
+                }
+                if (try mx8Of(&l.nar.down, self.s)) |m| {
+                    l.nar.down_mx8 = m;
+                    try self.dropLinearKeys("model.layers.{d}.nar_mlp.down_proj", .{i});
+                    l.nar.down = .{ .w = .{ .ctx = null } };
+                }
             }
         }
 
@@ -1226,9 +1253,10 @@ pub const Engine = struct {
     ) !struct { global_tok: A, next_hist: A } {
         var g = parent.scope();
         defer g.deinit();
+        // One draw per token whichever arm samples, so a seed draws the same song where the kernel declines.
+        const u_draw: f32 = if (s.temperature > 0) @floatCast(prng.random().float(f64)) else 0.0;
         // Fast path: single-dispatch exact Metal radix top-k + rep-penalty + nucleus draw.
         if (s.penalty_window <= 128 and s.top_k <= 128) {
-            const u_draw: f32 = if (s.temperature > 0) @floatCast(prng.random().float(f64)) else 0.0;
             if (try yue2_kernels.sample(logits, hist_gpu, .{
                 .inv_temp = if (s.temperature > 0) 1.0 / s.temperature else 0.0,
                 .rep_pen = if (step > 0) s.repetition_penalty else 1.0,
@@ -1312,9 +1340,8 @@ pub const Engine = struct {
                 const removed = try g.call(mlx.mlx_logical_and, .{ past_floor, try g.greater(cum, try g.scalar(s.top_p, .float32)) });
                 kept = try g.where(removed, try g.scalar(0, .float32), probs);
             }
-            const u: f32 = @floatCast(prng.random().float(f64));
             const cdf = try g.call(mlx.mlx_cumsum_axis, .{ kept, @as(c_int, 0), false, true, mlx.mlx_optional_dtype{ .value = .float32, .has_value = false } });
-            const thresh = try g.mul(try g.sum(kept, 0, false), try g.scalar(u, .float32));
+            const thresh = try g.mul(try g.sum(kept, 0, false), try g.scalar(u_draw, .float32));
             const idx = try g.argmax(try g.greater(cdf, thresh), 0, false);
             break :blk try g.reshape(try g.astype(try g.take(cand_ids, idx, 0), .int32), &.{1});
         };
@@ -3478,6 +3505,41 @@ test "yue2 GPU parity: NAR W8A8 + qkvRope + addNorm match bf16 reference" {
     try testing.expect(m.cos > 0.995 and m.rms > 0.97 and m.rms < 1.03);
 }
 
+test "yue2 GPU parity: the CUDA MXFP8 NAR matches the packed one" {
+    const a = testing.allocator;
+    const prev = w8a8.w8a8State().cuda_fp8;
+    defer w8a8.w8a8State().cuda_fp8 = prev;
+    w8a8.w8a8State().cuda_fp8 = true;
+    if (!mxfp8.enabled()) return error.SkipZigTest;
+    var got_fx = try GpuRealFixture.init(a, 2, false, true);
+    defer got_fx.deinit();
+    try testing.expect(got_fx.e.layers[0].nar.qkv_mx8 != null and got_fx.e.layers[0].nar.down_mx8 != null);
+    w8a8.w8a8State().cuda_fp8 = false;
+    var ref_fx = try GpuRealFixture.init(a, 2, false, true);
+    defer ref_fx.deinit();
+
+    var g = Graph.init(a, got_fx.e.s);
+    defer g.deinit();
+    const ar_len: usize = 137;
+    const ar_ids = try a.alloc(u32, ar_len);
+    defer a.free(ar_ids);
+    for (ar_ids, 0..) |*id, i| id.* = @intCast(100 + (i % 500));
+    var ar_kv: [2]ArKv = undefined;
+    const built = try legacy.arPrefillKv(ref_fx.e, a, ar_ids, &ar_kv);
+    defer for (ar_kv[0..built]) |kv| {
+        _ = mlx.mlx_array_free(kv.k);
+        _ = mlx.mlx_array_free(kv.v);
+    };
+    const state = try g.astype(try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ 96, LATENT_DIM }, 2, .float32, 0, 1.0, try g.call(mlx.mlx_random_key, .{55}) }), .bfloat16);
+    try ops.eval(state);
+    const v_ref = try ref_fx.e.velocityOpt(&g, state, 1.0986123, &ar_kv, null, null, @intCast(ar_len), null, null);
+    const v_got = try got_fx.e.velocityOpt(&g, state, 1.0986123, &ar_kv, null, null, @intCast(ar_len), null, null);
+    const m = try cosineF32(a, v_got, v_ref, got_fx.e.s);
+    std.debug.print("[yue2-gpu-parity] NAR mxfp8: cos={d:.6} rms_ratio={d:.4}\n", .{ m.cos, m.rms });
+    // MXFP8 rounds both operands of every NAR linear (~4% rms each): looser than the int8 route's bar.
+    try testing.expect(m.cos > 0.99 and m.rms > 0.97 and m.rms < 1.03);
+}
+
 /// The memory a loaded engine from the pack at `dir` holds; the int8 NAR copies are evaluated by the conversion.
 fn loadResident(io: std.Io, a: std.mem.Allocator, dir: []const u8) !usize {
     var before: usize = 0;
@@ -3507,6 +3569,22 @@ test "yue2 NAR: the w8a8 load holds what its bill says" {
     // The NAR is a small share of the pack, inside expectBilled's 5%-of-pack slack: hold it to a tenth of its own bill.
     const got = @as(i64, @intCast(int8_bytes)) - @as(i64, @intCast(packed_bytes));
     try testing.expect(billed != 0 and @abs(got - billed) * 10 < @abs(billed));
+}
+
+// The MXFP8 copies replace the packed NAR linears they come from (one e8m0 scale per 32 is less than an 8-bit g64
+// pack's bf16 scale and bias per 64), so the load holds no more than the packed one. YUE2_TEST_MODEL.
+test "yue2 NAR: the CUDA MXFP8 load holds no more than the packed one" {
+    const prev = w8a8.w8a8State().cuda_fp8;
+    defer w8a8.w8a8State().cuda_fp8 = prev;
+    w8a8.w8a8State().cuda_fp8 = true;
+    if (!mxfp8.enabled()) return error.SkipZigTest;
+    const dir = std.mem.span(std.c.getenv("YUE2_TEST_MODEL") orelse return error.SkipZigTest);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const mx8_bytes = try loadResident(io, testing.allocator, dir);
+    w8a8.w8a8State().cuda_fp8 = false;
+    const packed_bytes = try loadResident(io, testing.allocator, dir);
+    std.debug.print("[yue2] resident: mxfp8 {d} vs packed {d}\n", .{ mx8_bytes, packed_bytes });
+    try testing.expect(mx8_bytes <= packed_bytes);
 }
 
 test "yue2 GPU parity: Oobleck fused Snake + snakeRes + odd/even convT1Overlap match unfused decoder" {
