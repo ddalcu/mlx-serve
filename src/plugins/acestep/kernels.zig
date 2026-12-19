@@ -730,8 +730,9 @@ test "acestep kernels: ditAdaLn, ditResNorm, ditQkvRope, ditHeadNorm, and slidin
         try testing.expect(try w8a8.relRms(got_hn, qnorm, s) < 5e-3);
     }
 
-    // 3. slidingAttn vs MLX sdpa with slidingBandMask (ragged T=333, W=128, GQA H=32 KV=8)
-    {
+    // 3. slidingAttn vs MLX sdpa with slidingBandMask (ragged T=333, W=128, GQA H=32 KV=8); Metal only, CUDA
+    // keeps MLX's masked SDPA.
+    if (mlx.metalKernelsAvailable()) {
         const T_len: c_int = 333;
         const H: c_int = 32;
         const KV: c_int = 8;
