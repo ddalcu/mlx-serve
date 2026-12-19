@@ -1,4 +1,4 @@
-//! W8A8 in FP8 for media DiT linears on CUDA (LOSSY, `--w8a8`, the same switch as the int8 route on NAX).
+//! W8A8 in FP8 for music DiT linears on CUDA (LOSSY; on by default, `--no-w8a8` off, the int8 NAX route's switch).
 //! The weight is requantized at load to MXFP8 (e4m3, one e8m0 scale per 32 along K) and each call quantizes x
 //! the same way, so the GEMM runs on the FP8 tensor cores through MLX's cuBLASLt `qqmm`: ~2.8x the bf16 rate on
 //! an RTX 5060 Ti at DiT shapes (750..1500 rows), at ~3.8% relative rms error per linear against bf16.
@@ -11,7 +11,7 @@ pub const GROUP: c_int = 32;
 
 /// The switch is on and this is a CUDA GPU with block-scaled FP8 tensor cores (sm_100 and later).
 pub fn enabled() bool {
-    if (!w8a8.w8a8State().enabled) return false;
+    if (!w8a8.w8a8State().cuda_fp8) return false;
     if (mlx.metalKernelsAvailable() or !mlx.cudaAvailable()) return false;
     return mlx.cudaComputeCapability(.major) >= 10;
 }
@@ -66,7 +66,7 @@ pub fn forward(x: mlx.mlx_array, w: *const Weight, s: mlx.mlx_stream) !mlx.mlx_a
     try mlx.check(mlx.mlx_qqmm(&y, if (dt == .float32) xb else x, w.w, w.scales, mlx.mlx_optional_int.some(GROUP), mlx.mlx_optional_int.some(8), "mxfp8", .{ .ctx = null }, .{ .ctx = null }, s));
     if (!engaged_logged) {
         engaged_logged = true;
-        log.info("[w8a8] CUDA MXFP8 route engaged (LOSSY; --no-w8a8 restores the packed weights)\n", .{});
+        log.info("[w8a8] CUDA MXFP8 route engaged (LOSSY; --no-w8a8 keeps the packed weights)\n", .{});
     }
     if (dt != .float32) return y;
     var yf = mlx.mlx_array_new();

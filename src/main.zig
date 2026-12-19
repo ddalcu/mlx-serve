@@ -307,6 +307,8 @@ fn printUsage(io: std.Io) void {
         \\                        (lossy, faster; 4-bit packs hold more memory, bf16
         \\                        packs half). On by default only on an M5-class
         \\                        GPU with 64 GiB of RAM; --w8a8 opts in below that.
+        \\                        On CUDA (sm_100+) the music DiT linears run MXFP8
+        \\                        on the FP8 tensor cores by default (lossy).
         \\  --qwen4-w8a8        Opt in to lossy int8 x int8 Qwen4-35B prefill on
         \\                       M5-class GPUs. Adds 1.31 GiB for projection copies.
         \\  --qwen4-w8a8=experts  Also convert routed experts (31.43 GiB total extra).
@@ -860,6 +862,7 @@ pub fn main(init: std.process.Init) !void {
     var idle_evict_secs: ?u32 = null;
     var metrics_enabled = false;
     @import("sdk/blocks/dit/w8a8.zig").w8a8State().enabled = @import("sdk/blocks/dit/w8a8.zig").defaultOn(@import("mlx/device.zig").naxAvailable(), ane_mod.totalMemBytes());
+    @import("sdk/blocks/dit/w8a8.zig").w8a8State().cuda_fp8 = true;
     // GGUF engine override: null → auto (--mlx-gguf may claim the file); `--engine llama` forces llama.cpp.
     var engine_override: ?gguf_meta.Engine = null;
     var log_level_explicit = false;
@@ -1134,6 +1137,7 @@ pub fn main(init: std.process.Init) !void {
             @import("sdk/blocks/dit/w8a8.zig").w8a8State().enabled = true;
         } else if (std.mem.eql(u8, args[i], "--no-w8a8")) {
             @import("sdk/blocks/dit/w8a8.zig").w8a8State().enabled = false;
+            @import("sdk/blocks/dit/w8a8.zig").w8a8State().cuda_fp8 = false;
         } else if (std.mem.eql(u8, args[i], "--int8-qk")) {
             @import("sdk/blocks/attention/nax_attention.zig").naxCli().int8_qk_cli = true;
         } else if (std.mem.eql(u8, args[i], "--lm-head-mxfp8")) {
