@@ -379,7 +379,36 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
     }
 }
 
+// A warm final token has the same state and position as decode. Finish its
+// deferred PLE here and return slot-owned state to the prefill caller.
+fn finishPrefill(self: *Trunk, tokens: []const mlx.mlx_array, ctxs: []const *ForwardCtx, out: []mlx.mlx_array) !void {
+    const n = tokens.len;
+    var ids: [MAX_BATCH_ROWS]u32 = undefined;
+    var offsets: [MAX_BATCH_ROWS]u32 = undefined;
+    for (tokens, ctxs, 0..) |token, ctx, i| {
+        try mlx.check(mlx.mlx_array_eval(token));
+        const values = mlx.mlx_array_data_int32(token) orelse return error.Unreadable;
+        ids[i] = @intCast(values[0]);
+        offsets[i] = @intCast(ctx.moe_seq_offset.*);
+    }
+    const prev = self.persistent_group_state_override;
+    self.persistent_group_state_override = false;
+    defer self.persistent_group_state_override = prev;
+    var streams: ?[]mlx.mlx_array = null;
+    const logits = try self.forwardMoeBatchedDecode(ids[0..n], ctxs, offsets[0..n], &streams);
+    defer self.allocator.free(logits);
+    defer self.allocator.free(streams.?);
+    @memcpy(out, logits);
+    for (ctxs, streams.?) |ctx, stream| {
+        defer _ = mlx.mlx_array_free(stream);
+        if (ctx.capture_hidden) |target| _ = mlx.mlx_array_set(target, stream);
+        if (ctx.capture_hidden_all) |target| _ = mlx.mlx_array_set(target, stream);
+        ctx.moe_seq_offset.* += 1;
+    }
+}
+
 fn joinedPrefill(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx, out_logits: []mlx.mlx_array) !void {
+    if (self.sequence_rows == 1 and self.batchedGdnReady(ctxs)) return finishPrefill(self, token_rows, ctxs, out_logits);
     const cfg = &self.config;
     const ml = self.moe_layers;
     const n = token_rows.len;
