@@ -368,6 +368,9 @@ and `src/sdk/blocks/moe/gather_qmm_int8_nax.zig` (with its kernels under `src/ke
 are adapted from Sushi's `affine_int8_nax` and `sushi_hc_mix_nax` under the MIT License.
 The pure-Zig WebP decoder under `src/sdk/media/webp/` is ported from Sushi's `src/webp/` (commit
 d0f43cebd44fa2959d40ff488e9e54686ba2ad2b, test helper from 23df72355c23b47d494887734765d447cd2cb2b0).
+The read-priority governor in `src/engines/mlx/cache/ssd/writer.zig` (`inflight_reads`,
+`max_write_chunk_bytes` and the flush thread's utility QoS) is adapted from Sushi v1.11.1's
+`src/ssd_io_governor.zig` and `src/kv_offload/io_engine.zig` under the MIT License.
 The macOS app ships Sushi's prebuilt `libsushi_engine.dylib` and `sushi.metallib`
 (the release tarball pinned in `scripts/fetch-sushi.sh`) under the MIT License.
 

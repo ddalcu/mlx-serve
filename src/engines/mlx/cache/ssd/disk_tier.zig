@@ -1496,6 +1496,10 @@ pub const DiskTier = struct {
         errdefer mlx.dropLatchedErrorUnless(had_error);
         // This entry's staged chunks must be on disk before the readback.
         self.drainEntry(self.entries.items[idx].id);
+        // Sushi io-governor: this synchronous read wins the disk queue over
+        // the background flush until it finishes (writer defers mid-blob).
+        disk_writer.enterRead();
+        defer disk_writer.exitRead();
         const e = &self.entries.items[idx];
         try self.restoreKvInto(cache, e, limit, s);
         e.last_used = self.bump();
@@ -1522,6 +1526,8 @@ pub const DiskTier = struct {
         const had_error = mlx.errorPending();
         errdefer mlx.dropLatchedErrorUnless(had_error);
         self.drainEntry(self.entries.items[idx].id);
+        disk_writer.enterRead();
+        defer disk_writer.exitRead();
         const e = &self.entries.items[idx];
         if (cp_pos == 0 or cp_pos > e.kv_len) return error.DiskCacheNoCheckpoint;
         if (std.mem.indexOfScalar(u32, e.ssm_positions, cp_pos) == null) return error.DiskCacheNoCheckpoint;

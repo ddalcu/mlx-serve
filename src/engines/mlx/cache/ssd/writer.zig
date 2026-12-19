@@ -5,8 +5,41 @@
 //! bytes for a directory about to be removed. POSIX syscalls: this runs off the main thread.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const crt = @import("../../../../sdk/util/crt.zig");
 const log = @import("../../../../sdk/util/log.zig");
+
+extern "c" fn pthread_set_qos_class_self_np(qos: c_uint, relative_priority: c_int) c_int;
+const qos_class_utility: c_uint = 0x11;
+
+/// Read-priority governor for the flush thread (ported from beamivalice/sushi
+/// v1.11.1 `ssd_io_governor.zig`, MIT): a background pwrite in flight beside a
+/// synchronous restore read inflates that read 10-26x on Apple NVMe, so the
+/// writer defers at write-chunk boundaries while a restore is reading. One
+/// atomic shared with the tier; the read side pays one fetchAdd/fetchSub.
+pub var inflight_reads: std.atomic.Value(u32) = .init(0);
+
+/// A single write() never exceeds this, so a large commit cannot hold the disk
+/// queue between governor checks (sushi `max_pwrite_bytes`; 1 MiB writes
+/// measured P99 > 3.7 ms on AP1024R).
+pub const max_write_chunk_bytes: usize = 256 * 1024;
+
+/// How long the writer naps between governor re-checks while a read is in flight.
+const governor_poll_ms: u32 = 1;
+
+/// A synchronous restore/module read the tier is running right now starts/ends.
+pub fn enterRead() void {
+    _ = inflight_reads.fetchAdd(1, .acq_rel);
+}
+
+pub fn exitRead() void {
+    const prev = inflight_reads.fetchSub(1, .acq_rel);
+    std.debug.assert(prev > 0);
+}
+
+fn readInFlight() bool {
+    return inflight_reads.load(.acquire) > 0;
+}
 
 /// One staged file; both buffers are owned by the queue once `submit` accepts them.
 pub const Blob = struct {
@@ -395,6 +428,9 @@ pub const Writer = struct {
     }
 
     fn loop(self: *Writer) void {
+        // The flush stays on efficiency cores (sushi io_engine flush worker);
+        // P-cores belong to the decode step.
+        if (comptime builtin.os.tag == .macos) _ = pthread_set_qos_class_self_np(qos_class_utility, 0);
         while (true) {
             self.mutex.lockUncancelable(self.io);
             while (self.running and (self.paused or self.queue.items.len == 0)) self.work.waitUncancelable(self.io, &self.mutex);
@@ -457,7 +493,9 @@ fn writeAtomic(path: []const u8, bytes: []const u8) !void {
     defer crt.close(fd);
     var off: usize = 0;
     while (off < bytes.len) {
-        const n = crt.write(fd, bytes[off..]);
+        while (readInFlight()) crt.sleepMs(governor_poll_ms);
+        const end = @min(off + max_write_chunk_bytes, bytes.len);
+        const n = crt.write(fd, bytes[off..end]);
         if (n < 0) {
             const e = std.c._errno().*;
             if (e == @intFromEnum(std.c.E.INTR) or e == @intFromEnum(std.c.E.AGAIN)) continue;
@@ -740,6 +778,57 @@ test "kv_disk_writer: the epoch fence drops staged bytes instead of writing them
     const after_fence = w.epoch;
     try testing.expect(after_fence > 1);
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "never.bin", .{}));
+}
+
+test "kv_disk_writer: a read in flight defers the flush until it finishes" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+
+    var w = Writer.init(testing.allocator, std.testing.io);
+    try w.start();
+    defer w.deinit();
+
+    inflight_reads.store(1, .release);
+    defer inflight_reads.store(0, .release);
+    // submit owns both buffers on every path.
+    w.submit(
+        try std.fmt.allocPrint(testing.allocator, "{s}/held.bin", .{root}),
+        try testing.allocator.dupe(u8, "held"),
+    );
+    crt.sleepMs(30);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "held.bin", .{}));
+    try testing.expectEqual(@as(u64, 0), w.bytes_written);
+    inflight_reads.store(0, .release);
+    w.drain();
+    const stat = tmp.dir.statFile(std.testing.io, "held.bin", .{}) catch return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, 4), stat.size);
+    try testing.expectEqual(@as(u64, 1), w.files_written);
+}
+
+test "kv_disk_writer: a held read also defers a mid-blob write" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+
+    var w = Writer.init(testing.allocator, std.testing.io);
+    try w.start();
+    defer w.deinit();
+
+    // Over the 256 KiB chunk cap so the governor re-checks between chunks.
+    const bytes = try testing.allocator.alloc(u8, max_write_chunk_bytes * 2 + 1);
+    @memset(bytes, 9);
+    inflight_reads.store(1, .release);
+    defer inflight_reads.store(0, .release);
+    w.submit(try std.fmt.allocPrint(testing.allocator, "{s}/big.bin", .{root}), bytes);
+    crt.sleepMs(30);
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "big.bin", .{}));
+    inflight_reads.store(0, .release);
+    w.drain();
+    const stat = tmp.dir.statFile(std.testing.io, "big.bin", .{}) catch return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u64, @intCast(max_write_chunk_bytes * 2 + 1)), stat.size);
 }
 
 test "kv_disk_writer: the host-byte permit bounds staged bytes" {
