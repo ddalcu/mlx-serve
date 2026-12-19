@@ -760,7 +760,12 @@ pub const Tokenizer = struct {
 
         // Metaspace `split: true` = SplitDelimiterBehavior::MergedWithNext on
         // ▁: every piece starts at a ▁ (a run of ▁ yields lone "▁" pieces) and
-        // BPE never merges across pieces.
+        // BPE never merges across pieces. Each piece merges into its own list
+        // (an unk fuses only within its piece), the buffers reused across pieces.
+        var scratch: BpeScratch = .{};
+        defer scratch.deinit(allocator);
+        var piece_ids: std.ArrayList(u32) = .empty;
+        defer piece_ids.deinit(allocator);
         var ids: std.ArrayList(u32) = .empty;
         errdefer ids.deinit(allocator);
         const n = normalized.items;
@@ -770,9 +775,9 @@ pub const Tokenizer = struct {
             const at_sep = i + sep.len <= n.len and std.mem.eql(u8, n[i .. i + sep.len], sep);
             if (i == n.len or at_sep) {
                 if (i > start) {
-                    const piece = try self.bpeMerge(allocator, n[start..i]);
-                    defer allocator.free(piece);
-                    try ids.appendSlice(allocator, piece);
+                    piece_ids.clearRetainingCapacity();
+                    try self.bpeMergeInto(allocator, &scratch, n[start..i], &piece_ids);
+                    try ids.appendSlice(allocator, piece_ids.items);
                 }
                 start = i;
                 if (i == n.len) break;
@@ -956,6 +961,8 @@ pub const Tokenizer = struct {
         const unk_id = self.vocab.get("[UNK]") orelse 0;
 
         // WordPiece: greedy longest-match with ## prefix
+        var candidate = std.ArrayList(u8).empty;
+        defer candidate.deinit(allocator);
         for (words.items) |word| {
             if ((std.unicode.utf8CountCodepoints(word) catch word.len) > self.wordpiece_max_chars) {
                 try result.append(allocator, unk_id);
@@ -967,8 +974,7 @@ pub const Tokenizer = struct {
                 var found = false;
                 while (end > pos) {
                     // Build candidate: "##substr" for continuations, "substr" for first piece
-                    var candidate = std.ArrayList(u8).empty;
-                    defer candidate.deinit(allocator);
+                    candidate.clearRetainingCapacity();
                     if (pos > 0) try candidate.appendSlice(allocator, "##");
                     try candidate.appendSlice(allocator, word[pos..end]);
 
