@@ -8,6 +8,7 @@ const mlx = @import("../../../mlx/ffi.zig");
 const crt = @import("../../../sdk/util/crt.zig");
 const io_util = @import("../../../sdk/util/io_util.zig");
 const log = @import("../../../sdk/util/log.zig");
+const dist_cut = @import("../../../sdk/weights/dist_cut.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const status = @import("../../../host/status.zig");
 const Qwen4Trunk = @import("../../../plugins/qwen4_exp/trunk.zig").Trunk;
@@ -770,8 +771,7 @@ const Plan = struct {
     }
 };
 
-/// One copy of a model: its `config.json` and the path and size of every weight file under
-/// it, so two folders of one name in another quantization or revision never pair.
+/// Hash the config and each weight file's path and original size so a tensor rank can pair with a whole copy.
 fn modelIdentity(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !u64 {
     var dir = try std.Io.Dir.cwd().openDir(io, model_dir, .{ .iterate = true });
     defer dir.close(io);
@@ -781,10 +781,15 @@ fn modelIdentity(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8
     var walker = try dir.walk(allocator);
     defer walker.deinit();
     while (try walker.next(io)) |e| {
-        if ((e.kind != .file and e.kind != .sym_link) or !(std.mem.endsWith(u8, e.basename, ".safetensors") or std.mem.endsWith(u8, e.basename, ".bin"))) continue;
-        const st = try e.dir.statFile(io, e.basename, .{});
+        if (e.kind != .file and e.kind != .sym_link) continue;
+        const bytes = if (std.mem.endsWith(u8, e.basename, ".safetensors"))
+            dist_cut.wholeFileBytes(io, e.dir, e.basename)
+        else if (std.mem.endsWith(u8, e.basename, ".bin"))
+            (try e.dir.statFile(io, e.basename, .{})).size
+        else
+            continue;
         // Summed, so the walk's order does not matter.
-        id +%= std.hash.Wyhash.hash(st.size, e.path);
+        id +%= std.hash.Wyhash.hash(bytes, e.path);
     }
     return id;
 }
@@ -3480,6 +3485,27 @@ test "clusterJson: valid JSON naming both ranks' layers and the worker" {
     try std.testing.expectEqualStrings("Flash-FP4", c.get("model").?.string);
     try std.testing.expectEqual(@as(i64, 16), c.get("here").?.array.items[1].integer);
     try std.testing.expectEqualStrings(name, c.get("worker_name").?.string);
+}
+
+test "modelIdentity pairs a whole pack with either dist-cut rank and distinguishes one extra byte" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path[0..try tmp.dir.realPath(io, &path)];
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{}" });
+    const file = "model.safetensors";
+    const whole = try dist_cut.writeTestPack(tmp.dir, file, null, 4);
+    const id = try modelIdentity(io, a, dir);
+    for (0..2) |rank| {
+        _ = try dist_cut.writeTestPack(tmp.dir, file, @intCast(rank), 4);
+        try std.testing.expectEqual(id, try modelIdentity(io, a, dir));
+    }
+    for ([_]?u32{ null, 0, 1 }) |rank| {
+        try std.testing.expectEqual(whole + 1, try dist_cut.writeTestPack(tmp.dir, file, rank, 5));
+        try std.testing.expect(id != try modelIdentity(io, a, dir));
+    }
 }
 
 test "findModel pairs the host's copy of a name, not another quantization of it" {
