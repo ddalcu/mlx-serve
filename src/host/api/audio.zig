@@ -116,6 +116,7 @@ pub fn handleTranscriptions(allocator: std.mem.Allocator, stream: *Conn, body: [
             return;
         }).id;
         diarizer = http_server.launch().global_scheduler.?.ensureLoaded(id) catch |err| blk: {
+            if (err == error.ExclusiveHeld) return sendEnsureLoadedError(allocator, stream, http_server.launch().global_scheduler.?, id, err);
             log.warn("  diarizer {s} did not load ({s}): one speaker\n", .{ id, @errorName(err) });
             break :blk null;
         };
@@ -145,7 +146,7 @@ pub fn handleTranscriptions(allocator: std.mem.Allocator, stream: *Conn, body: [
             if (t.text.len > 0 and al.languages & transcription_mod.languageBit(t.language orelse "") != 0) {
                 if (al.lm == null) al.lm = http_server.launch().global_scheduler.?.ensureLoaded(al.id) catch |err| blk: {
                     // verbose_json still answers without times; srt and vtt cannot.
-                    if (form.format != .verbose_json) {
+                    if (form.format != .verbose_json or err == error.ExclusiveHeld) {
                         try sendEnsureLoadedError(allocator, stream, http_server.launch().global_scheduler.?, al.id, err);
                         return;
                     }

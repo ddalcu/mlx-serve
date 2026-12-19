@@ -109,6 +109,8 @@ pub const Conn = struct {
     priority: bool = false,
     /// The current request's `X-MLX-Run*` headers, from loopback only: a run can make prod wait.
     run: ?runs.Marks = null,
+    /// Why the current request's `X-MLX-Run*` headers cannot be read, for the router's 400; null when they can.
+    run_invalid: ?[]const u8 = null,
 
     pub fn init(c: *Conn, stream: std.Io.net.Stream, io: std.Io) void {
         c.stream = stream;
@@ -116,6 +118,7 @@ pub const Conn = struct {
         c.client = .other;
         c.priority = false;
         c.run = null;
+        c.run_invalid = null;
         c.clearAblation();
         tuneSocket(stream.socket.handle);
         c.write_state = stream.writer(io, &c.write_buf);
@@ -152,7 +155,14 @@ pub const Conn = struct {
     pub fn noteRequestHeadersAt(c: *Conn, headers: []const u8, head_read_ms: i64) void {
         c.client = instr.Client.fromUserAgent(findHeaderValue(headers, "user-agent"));
         c.priority = if (findHeaderValue(headers, "x-mlx-priority")) |v| std.ascii.eqlIgnoreCase(v, "high") and peerIsLoopback(c) else false;
-        c.run = if (peerIsLoopback(c)) runMarks(headers) else null;
+        c.run = null;
+        c.run_invalid = null;
+        if (peerIsLoopback(c)) {
+            if (runMarks(headers)) |m| c.run = m else |err| c.run_invalid = switch (err) {
+                error.RunId => "X-MLX-Run must be 1 to 64 bytes",
+                error.RunEstimate => "X-MLX-Run-Estimate must be a whole number of seconds",
+            };
+        }
         c.clearAblation();
         c.ablation_key = findHeaderValue(headers, "x-ablation-key");
         c.session_key = if (findHeaderValue(headers, "x-session-key")) |v| sessionTag(v) else 0;
@@ -187,13 +197,15 @@ pub const Conn = struct {
         return if (parsed > 0) parsed else null;
     }
 
-    fn runMarks(headers: []const u8) ?runs.Marks {
+    /// A run's headers, null without `X-MLX-Run`. A header that cannot be read is an error, never a run with
+    /// that header dropped: the caller would get a queue it did not ask for.
+    fn runMarks(headers: []const u8) error{ RunId, RunEstimate }!?runs.Marks {
         const id = findHeaderValue(headers, "x-mlx-run") orelse return null;
-        if (id.len == 0 or id.len > runs.MAX_ID) return null;
+        if (id.len == 0 or id.len > runs.MAX_ID) return error.RunId;
         const est = findHeaderValue(headers, "x-mlx-run-estimate");
         return .{
             .id = id,
-            .estimate_s = if (est) |v| std.fmt.parseInt(u32, v, 10) catch null else null,
+            .estimate_s = if (est) |v| std.fmt.parseInt(u32, v, 10) catch return error.RunEstimate else null,
             .end = std.mem.eql(u8, findHeaderValue(headers, "x-mlx-run-end") orelse "", "1"),
             .profile = findHeaderValue(headers, "x-mlx-run-profile"),
         };
@@ -599,6 +611,37 @@ test "Conn: X-MLX-Run marks a request from this machine as a lab run's, and the 
     Conn.init(&conn, .{ .socket = .{ .handle = -1, .address = remote } }, io);
     conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nX-MLX-Run: sweep-7\r\n\r\n");
     try testing.expect(conn.run == null); // a run makes prod wait, so only this machine may mark one
+}
+
+test "Conn: a run header that cannot be read is named for a 400, from this machine only, and the next request starts clean" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const local: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 127, 0, 0, 1 }, .port = 4242 } };
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = -1, .address = local } }, io);
+    try testing.expect(conn.run_invalid == null);
+    const r16 = "rrrrrrrrrrrrrrrr";
+    const r64 = r16 ++ r16 ++ r16 ++ r16;
+    try testing.expectEqual(@as(usize, runs.MAX_ID), r64.len);
+    const long = "POST /v1/chat/completions HTTP/1.1\r\nX-MLX-Run: " ++ r64 ++ "r" ++ "\r\n\r\n";
+    conn.noteRequestHeaders(long);
+    try testing.expect(conn.run == null);
+    try testing.expectEqualStrings("X-MLX-Run must be 1 to 64 bytes", conn.run_invalid.?);
+    conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nX-MLX-Run: " ++ r64 ++ "\r\n\r\n");
+    try testing.expect(conn.run != null and conn.run_invalid == null);
+    conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nX-MLX-Run:\r\n\r\n");
+    try testing.expect(conn.run == null and conn.run_invalid != null);
+    inline for (.{ "ten minutes", "-5", "1.5", "" }) |est| {
+        conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nX-MLX-Run: sweep-7\r\nX-MLX-Run-Estimate: " ++ est ++ "\r\n\r\n");
+        try testing.expect(conn.run == null);
+        try testing.expectEqualStrings("X-MLX-Run-Estimate must be a whole number of seconds", conn.run_invalid.?);
+    }
+    conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n");
+    try testing.expect(conn.run == null and conn.run_invalid == null);
+    // From another machine the headers are no run at all, so nothing about them is refused.
+    const remote: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 10, 0, 0, 9 }, .port = 4242 } };
+    Conn.init(&conn, .{ .socket = .{ .handle = -1, .address = remote } }, io);
+    conn.noteRequestHeaders(long);
+    try testing.expect(conn.run == null and conn.run_invalid == null);
 }
 
 test "Conn: a request's X-Ablation line rides both response heads, and the next request starts without it or the key" {

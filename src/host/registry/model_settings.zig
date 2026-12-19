@@ -98,6 +98,7 @@ pub const Override = struct {
         const parsed = try std.json.parseFromSlice(std.json.Value, alloc, profile, .{});
         defer parsed.deinit();
         if (parsed.value != .object) return error.RunProfileNotObject;
+        for (parsed.value.object.keys()) |key| if (!hasKey(key)) return error.RunProfileUnknownKey;
         const p = fromValue(alloc, parsed.value);
         const info = @typeInfo(Override).@"struct";
         inline for (info.field_names, info.field_types) |f, T| if (@field(p, f)) |v| {
@@ -105,7 +106,33 @@ pub const Override = struct {
             @field(o, f) = v;
         };
     }
+
+    fn hasKey(key: []const u8) bool {
+        inline for (@typeInfo(Override).@"struct".field_names) |f| if (std.mem.eql(u8, key, f)) return true;
+        return false;
+    }
 };
+
+/// A run profile in one spelling, so two requests naming the same settings name the same load: its keys in
+/// `Override`'s order, values re-serialised; "" for an empty object. A key `Override` does not have is refused.
+pub fn canonicalProfile(alloc: std.mem.Allocator, profile: []const u8) ![]u8 {
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, profile, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.RunProfileNotObject;
+    const obj = parsed.value.object;
+    for (obj.keys()) |key| if (!Override.hasKey(key)) return error.RunProfileUnknownKey;
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(alloc);
+    inline for (@typeInfo(Override).@"struct".field_names) |f| if (obj.get(f)) |v| {
+        try out.appendSlice(alloc, if (out.items.len == 0) "{\"" else ",\"");
+        try out.appendSlice(alloc, f ++ "\":");
+        const text = try std.json.Stringify.valueAlloc(alloc, v, .{});
+        defer alloc.free(text);
+        try out.appendSlice(alloc, text);
+    };
+    if (out.items.len > 0) try out.append(alloc, '}');
+    return out.toOwnedSlice(alloc);
+}
 
 /// A registered model as the request path names it: the path it was registered at and the
 /// real path the registry resolved then ("" when it could not), so a lookup does no I/O.
@@ -985,6 +1012,39 @@ test "model_settings: a run profile overlays the keys it sets and keeps the rest
     try std.testing.expect(o.kv_quant != null);
     try std.testing.expectError(error.RunProfileNotObject, o.overlay(a, "[1]"));
     try std.testing.expectError(error.UnexpectedEndOfInput, o.overlay(a, "{"));
+}
+
+test "model_settings: two spellings of one run profile are one canonical profile, and an empty one is the model's settings" {
+    const a = std.testing.allocator;
+    const one = try canonicalProfile(a, "{\"mtp\": false, \"ctx_size\": 65536, \"chat_template_kwargs\": {\"enable_thinking\": false}}");
+    defer a.free(one);
+    const two = try canonicalProfile(a, "{ \"chat_template_kwargs\":{\"enable_thinking\":false},\"ctx_size\":65536,\n\"mtp\":false }");
+    defer a.free(two);
+    try std.testing.expectEqualStrings("{\"ctx_size\":65536,\"mtp\":false,\"chat_template_kwargs\":{\"enable_thinking\":false}}", one);
+    try std.testing.expectEqualStrings(one, two);
+    const other = try canonicalProfile(a, "{\"ctx_size\":32768,\"mtp\":false}");
+    defer a.free(other);
+    try std.testing.expect(!std.mem.eql(u8, one, other));
+    const empty = try canonicalProfile(a, " {} ");
+    defer a.free(empty);
+    try std.testing.expectEqualStrings("", empty);
+    var o: Override = .{};
+    defer o.deinit(a);
+    try o.overlay(a, one); // the canonical form reads as the profile did
+    try std.testing.expectEqual(@as(?u32, 65536), o.ctx_size);
+    try std.testing.expectEqual(@as(?bool, false), o.mtp);
+}
+
+test "model_settings: a run profile naming a key that is not a per-model setting is refused" {
+    const a = std.testing.allocator;
+    try std.testing.expectError(error.RunProfileUnknownKey, canonicalProfile(a, "{\"ctx_size\": 65536, \"ctx_sise\": 1}"));
+    try std.testing.expectError(error.RunProfileUnknownKey, canonicalProfile(a, "{\"alias\": \"q\"}"));
+    var o: Override = .{};
+    defer o.deinit(a);
+    try std.testing.expectError(error.RunProfileUnknownKey, o.overlay(a, "{\"ctx_size\": 65536, \"ctx_sise\": 1}"));
+    try std.testing.expectEqual(@as(?u32, null), o.ctx_size);
+    try std.testing.expectError(error.RunProfileNotObject, canonicalProfile(a, "[1]"));
+    try std.testing.expectError(error.UnexpectedEndOfInput, canonicalProfile(a, "{"));
 }
 
 test "model_settings: a run profile sets the prefill chunk and the SSM checkpoint stride, 0 included" {

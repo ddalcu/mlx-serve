@@ -92,18 +92,35 @@ Guard: `tests/test_return_progress.sh`.
 Loopback clients can group requests under `X-MLX-Run: <id>` (1–64 bytes). Send the estimated total
 duration in seconds with `X-MLX-Run-Estimate` and mark the last request with `X-MLX-Run-End: 1`.
 To override load settings, send the same `X-MLX-Run-Profile` JSON object on each request, for example
-`{"kv_quant":"4","prefill_chunk":4096,"ssm_checkpoint_stride":0}`. A malformed object returns 400.
-Changing profiles may reload the model. A zero checkpoint stride disables SSM checkpoints.
+`{"kv_quant":"4","prefill_chunk":4096,"ssm_checkpoint_stride":0}`. A malformed object or a key that is
+not a per-model `model-settings.json` setting returns 400. Profiles are compared by content: the order of
+the object's top-level keys and the spacing between tokens do not matter, while a nested JSON value is
+compared with its keys in the order sent. Changing profiles may reload the model. A zero checkpoint stride disables SSM
+checkpoints.
+
+An empty or over-long `X-MLX-Run`, or an `X-MLX-Run-Estimate` that is not a whole number of seconds,
+returns 400. So does `X-MLX-Run` together with `X-MLX-Priority: high`. A run stays active while any of
+its requests is in flight, even past its estimate or after `X-MLX-Run-End`.
 
 A loopback request with `X-MLX-Priority: high` can use an accepted model as loaded, wait for a short run,
-or interrupt a long one. Interrupted streams end with `finish_reason` set to `preempted`. Further requests
-for that run receive 503 (`preempted`). Retry later with a new ID.
+or interrupt a long one. An interrupted reply is cut short and says so:
+
+| API | Field |
+| --- | --- |
+| `/v1/chat/completions`, `/v1/completions` | `finish_reason: "preempted"` |
+| `/v1/messages` | `stop_reason: "preempted"` |
+| `/v1/responses` | `status: "incomplete"`, `incomplete_details.reason: "preempted"` |
+| `/api/chat`, `/api/generate` | `done_reason: "preempted"` |
+
+Further requests for that run receive 503 (`preempted`) for 60 seconds after it was stopped, whatever
+its estimate and even after `X-MLX-Run-End`. The ID is free again after that, but never while one of the
+run's requests is still in flight. Retry with a new ID.
 
 | Loopback endpoint | Behavior |
 | --- | --- |
-| `GET /v1/lab/runs` | Inspect the exclusive hold, run IDs, elapsed and estimated times, and preemption status. |
-| `POST /v1/lab/exclusive` | Unload models and pause new loads until expiry. Repeat to renew. Blocked windows return 409. |
-| `DELETE /v1/lab/exclusive` | Release the hold early. Requests that exhaust their wait receive 503 (`exclusive_hold`). |
+| `GET /v1/lab/runs` | Inspect the exclusive hold, run IDs, elapsed and estimated times, requests in flight (`live`), and preemption status. |
+| `POST /v1/lab/exclusive` | Refuse new loads until expiry and unload every model. It answers once nothing is loaded, so it waits for requests and loads already in flight; the expiry counts from the POST and `ttl_secs` is the time left. Repeat to renew. Blocked windows return 409. If the hold expires or is released before everything is unloaded it returns 503 (`exclusive_released`); if a model cannot be unloaded it releases the hold and returns 503 (`exclusive_busy`). |
+| `DELETE /v1/lab/exclusive` | Release the hold early. Requests that exhaust their wait receive 503 (`exclusive_hold`), as does a request or `/v1/load-model` that reaches its load after the hold began. |
 
 At startup the server reads `~/.mlx-serve/run-queue.json`. Set `prod_accepts` (model IDs) and
 `prod_min_ctx` to allow reuse, and `exclusive_blocked` to an array of local `"HH:MM-HH:MM"` windows.

@@ -196,6 +196,14 @@ pub const ResponseEcho = struct {
     max_tool_calls: ?u32 = null,
 };
 
+/// Why a finished generation is `incomplete` (`incomplete_details.reason`); null = `completed`.
+pub fn incompleteReason(finish_reason: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, finish_reason, "length")) return "max_output_tokens";
+    // A lab run prod stopped.
+    if (std.mem.eql(u8, finish_reason, "preempted")) return "preempted";
+    return null;
+}
+
 /// Build the Responses envelope JSON body. Used for both the response.created
 /// skeleton (in_progress, output:[]) and the final response.completed body.
 /// Shape matches the OpenAI Responses API ResponseResource schema.
@@ -212,7 +220,7 @@ pub fn buildResponsesEnvelope(
     reasoning_output_tokens: u32,
     should_store: bool,
     prev_id: ?[]const u8,
-    incomplete: bool,
+    incomplete_reason: ?[]const u8,
     completed: bool,
     echo: ResponseEcho,
     /// Iteration 1: timings extension. The Responses spec doesn't model
@@ -246,8 +254,10 @@ pub fn buildResponsesEnvelope(
     try buf.appendSlice(allocator, status_str);
     try buf.append(allocator, '"');
 
-    if (incomplete) {
-        try buf.appendSlice(allocator, ",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}");
+    if (incomplete_reason) |reason| {
+        try buf.appendSlice(allocator, ",\"incomplete_details\":{\"reason\":\"");
+        try buf.appendSlice(allocator, reason);
+        try buf.appendSlice(allocator, "\"}");
     } else {
         try buf.appendSlice(allocator, ",\"incomplete_details\":null");
     }
@@ -781,6 +791,17 @@ pub fn storeResponse(
 }
 
 // ── Tests ──
+
+test "Responses envelope: a preempted lab run's reply is incomplete with its reason, a token cut keeps its own" {
+    const testing = std.testing;
+    try testing.expect(incompleteReason("stop") == null);
+    try testing.expect(incompleteReason("tool_calls") == null);
+    try testing.expectEqualStrings("max_output_tokens", incompleteReason("length").?);
+    const reason = incompleteReason("preempted").?;
+    const body = try buildResponsesEnvelope(testing.io, testing.allocator, "\"resp_1\"", "\"m\"", "incomplete", "[]", 1, 1, 0, 0, false, null, reason, true, .{}, 0, 0, 0, 0);
+    defer testing.allocator.free(body);
+    try testing.expect(std.mem.indexOf(u8, body, "\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"preempted\"}") != null);
+}
 
 test "Responses SSE start and delta emitters: zero heap allocations on normal tokens, bit-exact wire format, and >4 KiB heap fallback" {
     const testing = std.testing;

@@ -281,6 +281,10 @@ pub fn submit(sch: *Scheduler, p: params.SubmitParams) !*Slot {
 }
 
 pub fn ensureLoaded(sch: *Scheduler, id: []const u8, profile: []const u8) !*LoadedModel {
+    // An exclusive hold refuses a load that has not begun and waits for one that has.
+    const q = run_queue.global;
+    if (q) |rq| try rq.beginLoad();
+    defer if (q) |rq| rq.endLoad();
     var out: ?*LoadedModel = null;
     try err_name.check(api().ensure_loaded(sch, id, profile, &out));
     return out.?;

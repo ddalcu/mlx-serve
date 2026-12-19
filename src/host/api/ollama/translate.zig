@@ -1071,6 +1071,8 @@ fn msToNs(ms: i64) u64 {
 pub fn doneReason(finish_reason: ?[]const u8) []const u8 {
     const fr = finish_reason orelse return "stop";
     if (std.mem.eql(u8, fr, "length")) return "length";
+    // A lab run prod stopped: cut short, not a finished reply.
+    if (std.mem.eql(u8, fr, "preempted")) return "preempted";
     // "tool_calls" and everything else Ollama reports as a plain stop.
     return "stop";
 }
@@ -1709,4 +1711,5 @@ test "ollama: stripTag and doneReason" {
     try testing.expectEqualStrings("stop", doneReason("stop"));
     try testing.expectEqualStrings("stop", doneReason("tool_calls"));
     try testing.expectEqualStrings("length", doneReason("length"));
+    try testing.expectEqualStrings("preempted", doneReason("preempted"));
 }

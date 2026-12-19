@@ -689,18 +689,24 @@ pub fn handleConnection(
             return;
         }
     }
-    const run_profile: []const u8 = if (stream.run) |m| m.profile orelse "" else "";
-    if (run_profile.len > 0) {
-        var probe: model_settings.Override = .{};
-        defer probe.deinit(allocator);
-        probe.overlay(allocator, run_profile) catch {
-            try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "X-MLX-Run-Profile must be a JSON object of model-settings.json keys", 400);
-            return;
+    if (stream.run_invalid) |why| return sendRunHeaderError(allocator, stream, path, why);
+    // The profile in one spelling: it is compared with the one a model was loaded with.
+    var run = stream.run;
+    var canon_profile: ?[]u8 = null;
+    defer if (canon_profile) |p| allocator.free(p);
+    if (run) |*m| if (m.profile) |sent| {
+        canon_profile = model_settings.canonicalProfile(allocator, sent) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            return sendRunHeaderError(allocator, stream, path, "X-MLX-Run-Profile must be a JSON object holding only model-settings.json per-model keys");
         };
-    }
+        m.profile = canon_profile;
+    };
+    const run_profile: []const u8 = canon_profile orelse "";
     var run_live: run_queue.Live = undefined;
-    const in_run = if (run_queue.global) |q| q.admit(&run_live, stream.priority, stream.run) catch |err| {
-        if (err == error.ExclusiveHeld)
+    const in_run = if (run_queue.global) |q| q.admit(&run_live, stream.priority, run) catch |err| {
+        if (err == error.RunWithPriority)
+            try sendRunHeaderError(allocator, stream, path, "X-MLX-Run cannot be combined with X-MLX-Priority: high")
+        else if (err == error.ExclusiveHeld)
             try sendErrorResponse(allocator, stream, "503 Service Unavailable", "exclusive_hold", "The server is held for an exclusive lab run; retry later", 503)
         else if (err == error.RunTableFull)
             try sendErrorResponse(allocator, stream, "503 Service Unavailable", "run_queue_full", "The run queue is full; retry later", 503)
@@ -721,7 +727,7 @@ pub fn handleConnection(
         return;
     };
     // A run, or prod past a load it does not accept, reloads a model another profile loaded.
-    if (run_queue.global) |q| if (q.wantProfile(stream.priority, stream.run, lm.id, if (lm.config) |c| admission.getEffectiveContextLength(c) else 0)) |want| {
+    if (run_queue.global) |q| if (q.wantProfile(stream.priority, run, lm.id, if (lm.config) |c| admission.getEffectiveContextLength(c) else 0)) |want| {
         if (!registry.loadedWith(lm, want)) {
             const id = lm.id;
             scheduler.release(lm);
@@ -1048,31 +1054,63 @@ fn handleLabRuns(allocator: std.mem.Allocator, stream: *Conn, method: []const u8
     try sendResponse(stream, "200 OK", "application/json", body);
 }
 
+/// A request whose `X-MLX-Run*` headers cannot be honoured, in the shape its surface answers errors in.
+fn sendRunHeaderError(allocator: std.mem.Allocator, stream: *Conn, path: []const u8, why: []const u8) !void {
+    if (isRoute(path, "/v1/messages")) return sendAnthropicError(allocator, stream, "invalid_request_error", why, 400);
+    return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", why, 400);
+}
+
+/// Whether a `/v1/models` row in `state` holds memory or is about to.
+fn holdsMemory(state: []const u8) bool {
+    return !std.mem.eql(u8, state, "unloaded") and !std.mem.eql(u8, state, "error");
+}
+
 /// `POST /v1/lab/exclusive` holds new loads and unloads every model; `DELETE` ends the hold. Loopback only.
 fn handleLabExclusive(allocator: std.mem.Allocator, stream: *Conn, method: []const u8) !void {
-    const q = run_queue.global orelse return sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", "Run queue not ready", 503);
     if (!peerIsLoopback(stream)) return sendErrorResponse(allocator, stream, "403 Forbidden", "permission_error", "/v1/lab/exclusive is loopback only", 403);
+    const q = run_queue.global orelse return sendErrorResponse(allocator, stream, "503 Service Unavailable", "internal_error", "Run queue not ready", 503);
     if (std.mem.eql(u8, method, "DELETE")) {
         q.unhold();
         return sendResponse(stream, "200 OK", "application/json", "{\"status\":\"released\"}");
     }
     if (!std.mem.eql(u8, method, "POST")) return sendErrorResponse(allocator, stream, "405 Method Not Allowed", "invalid_request_error", "Use POST or DELETE", 405);
-    q.hold(io_util.nowMsMonotonic(stream.io), run_queue.localMinute(stream.io)) catch
+    const token = q.hold(io_util.nowMsMonotonic(stream.io), run_queue.localMinute(stream.io)) catch
         return sendErrorResponse(allocator, stream, "409 Conflict", "exclusive_blocked", "Exclusive runs are blocked at this time of day", 409);
+    // No load begins under the hold, so once the ones before it are over one look at the registry sees every
+    // model; an unload then waits for the requests still using its model.
+    q.drainLoads(token) catch return sendHoldLost(allocator, stream);
     if (http_server.global_registry) |reg| if (http_server.launch().global_scheduler) |sch| {
         var arena: std.heap.ArenaAllocator = .init(allocator);
         defer arena.deinit();
-        const rows = try reg.snapshot(arena.allocator());
-        for (rows) |r| if (r.loaded) {
+        for (try reg.snapshot(arena.allocator())) |r| if (holdsMemory(r.state)) {
             const id = try arena.allocator().dupe(u8, r.id);
-            sch.unloadModel(id) catch |err| log.warn("[run-queue] exclusive: unload {s}: {s}\n", .{ id, @errorName(err) });
+            sch.unloadModel(id) catch |err| {
+                log.warn("[run-queue] exclusive: unload {s}: {s}\n", .{ id, @errorName(err) });
+                q.unholdIf(token);
+                return sendErrorResponse(allocator, stream, "503 Service Unavailable", "exclusive_busy", "A model could not be unloaded; the hold is released, retry", 503);
+            };
         };
     };
+    const left_secs = q.holdLeftSecs(token, io_util.nowMsMonotonic(stream.io)) orelse return sendHoldLost(allocator, stream);
     var buf: [64]u8 = undefined;
-    try sendResponse(stream, "200 OK", "application/json", try std.fmt.bufPrint(&buf, "{{\"status\":\"held\",\"ttl_secs\":{d}}}", .{@divTrunc(q.config.exclusive_ttl_ms, 1000)}));
+    try sendResponse(stream, "200 OK", "application/json", try std.fmt.bufPrint(&buf, "{{\"status\":\"held\",\"ttl_secs\":{d}}}", .{left_secs}));
+}
+
+/// The hold expired, or a `DELETE` or a newer `POST` replaced it, while its `POST` was still unloading.
+fn sendHoldLost(allocator: std.mem.Allocator, stream: *Conn) !void {
+    return sendErrorResponse(allocator, stream, "503 Service Unavailable", "exclusive_released", "The hold expired or was released before every model was unloaded; retry", 503);
 }
 
 // ── tests ──
+
+test "an exclusive hold unloads a model that is ready, loading or being evicted, and leaves the rest" {
+    const Status = @import("../registry/registry.zig").ModelStatus;
+    try std.testing.expect(holdsMemory(Status.stateName(.ready)));
+    try std.testing.expect(holdsMemory(Status.stateName(.loading)));
+    try std.testing.expect(holdsMemory(Status.stateName(.evicting)));
+    try std.testing.expect(!holdsMemory(Status.stateName(.unloaded)));
+    try std.testing.expect(!holdsMemory(Status.stateName(.error_state)));
+}
 
 test "/health answers warming while start-up work is owed, ok once none is left" {
     try std.testing.expectEqualStrings("{\"status\":\"warming\"}", healthReply(false, 1).body);

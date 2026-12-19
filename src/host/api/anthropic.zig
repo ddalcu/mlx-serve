@@ -137,6 +137,8 @@ fn mapFinishToStopReason(finish_reason: []const u8) []const u8 {
     if (std.mem.eql(u8, finish_reason, "stop")) return "end_turn";
     if (std.mem.eql(u8, finish_reason, "length")) return "max_tokens";
     if (std.mem.eql(u8, finish_reason, "tool_calls")) return "tool_use";
+    // A lab run prod stopped: the reply is cut short, so it must not read as a finished turn.
+    if (std.mem.eql(u8, finish_reason, "preempted")) return "preempted";
     return "end_turn";
 }
 
@@ -1160,6 +1162,12 @@ test "anthropicStopReason: a matched client stop sequence reports stop_sequence,
     try std.testing.expectEqualStrings("end_turn", anthropicStopReason("stop", null));
     try std.testing.expectEqualStrings("max_tokens", anthropicStopReason("length", "beta"));
     try std.testing.expectEqualStrings("tool_use", anthropicStopReason("tool_calls", "beta"));
+}
+
+test "anthropicStopReason: a preempted lab run's reply is not a finished turn" {
+    try std.testing.expectEqualStrings("preempted", anthropicStopReason("preempted", null));
+    try std.testing.expectEqualStrings("preempted", anthropicStopReason("preempted", "beta"));
+    try std.testing.expectEqualStrings("preempted", try anthropicRunFinish(false, false, "preempted"));
 }
 
 test "memory refusal Anthropic body carries a reason" {

@@ -100,6 +100,7 @@ const renderResponsesReasoningEcho = @import("envelope.zig").renderResponsesReas
 const renderResponsesMetadataEcho = @import("envelope.zig").renderResponsesMetadataEcho;
 const ResponseEcho = @import("envelope.zig").ResponseEcho;
 const buildResponsesEnvelope = @import("envelope.zig").buildResponsesEnvelope;
+const incompleteReason = @import("envelope.zig").incompleteReason;
 const emitResponsesReasoningStart = @import("envelope.zig").emitResponsesReasoningStart;
 const emitResponsesReasoningDelta = @import("envelope.zig").emitResponsesReasoningDelta;
 const emitResponsesReasoningEnd = @import("envelope.zig").emitResponsesReasoningEnd;
@@ -822,7 +823,7 @@ fn handleResponsesInner(
             0,
             should_store,
             prev_id,
-            false,
+            null,
             false,
             response_echo,
             0,
@@ -1277,7 +1278,8 @@ fn handleResponsesInner(
         finish_reason = "stop";
     }
 
-    const status_str: []const u8 = if (std.mem.eql(u8, finish_reason, "length")) "incomplete" else "completed";
+    const incomplete_reason = incompleteReason(finish_reason);
+    const status_str: []const u8 = if (incomplete_reason != null) "incomplete" else "completed";
 
     // Merge re-opened mid-text thought channels into the leading block so the
     // split/parse below never leaks raw tags (Gemma 12B re-opens channels
@@ -1419,8 +1421,6 @@ fn handleResponsesInner(
     try out_buf.append(allocator, ']');
 
     // ── envelope ──
-    const is_incomplete = std.mem.eql(u8, status_str, "incomplete");
-    const is_completed_status = std.mem.eql(u8, status_str, "completed") or is_incomplete;
     // reasoning token count for usage.output_tokens_details (re-encode of the
     // split reasoning text — exact modulo merge boundaries).
     const reasoning_tok_count: u32 = blk: {
@@ -1442,8 +1442,8 @@ fn handleResponsesInner(
         reasoning_tok_count,
         should_store,
         prev_id,
-        is_incomplete,
-        is_completed_status,
+        incomplete_reason,
+        true,
         response_echo,
         result.prefill_ns,
         result.decode_ns,
@@ -1467,9 +1467,10 @@ fn handleResponsesInner(
         // `response`, as chat completions and /v1/messages already do.
         const completed_timings = try formatTimingsObject(allocator, result.prompt_tokens, result.cached_tokens, result.completion_tokens, result.prefill_ns, result.decode_ns, tokenize_ns);
         defer allocator.free(completed_timings);
-        const completed_payload = try completedEventPayload(allocator, envelope, completed_timings);
+        const terminal = terminalEvent(incomplete_reason);
+        const completed_payload = try completedEventPayload(allocator, terminal, envelope, completed_timings);
         defer allocator.free(completed_payload);
-        try sendResponsesEvent(allocator, stream, seq_num, "response.completed", completed_payload);
+        try sendResponsesEvent(allocator, stream, seq_num, terminal, completed_payload);
         // OpenAI terminates the Responses HTTP SSE stream with the same
         // `data: [DONE]` sentinel as chat completions; generic SSE middleware
         // keys stream end off it. The WS transport must NOT get one — its
@@ -1485,13 +1486,18 @@ fn handleResponsesInner(
     }
 }
 
-/// The `response.completed` SSE payload. A non-empty `timings` object (the
+/// The stream's last event: a preempted run's reply is cut short by the server, so it ends `response.incomplete`.
+fn terminalEvent(incomplete_reason: ?[]const u8) []const u8 {
+    const reason = incomplete_reason orelse return "response.completed";
+    return if (std.mem.eql(u8, reason, "preempted")) "response.incomplete" else "response.completed";
+}
+
+/// The terminal SSE payload, typed `event`. A non-empty `timings` object (the
 /// one the envelope nests under `response`) is repeated at the top level,
 /// where rate-metering proxies read it; with none, the key is left out.
-
-fn completedEventPayload(allocator: std.mem.Allocator, envelope: []const u8, timings: []const u8) ![]u8 {
-    if (timings.len == 0) return std.fmt.allocPrint(allocator, "{{\"type\":\"response.completed\",\"response\":{s}}}", .{envelope});
-    return std.fmt.allocPrint(allocator, "{{\"type\":\"response.completed\",\"response\":{s},\"timings\":{s}}}", .{ envelope, timings });
+fn completedEventPayload(allocator: std.mem.Allocator, event: []const u8, envelope: []const u8, timings: []const u8) ![]u8 {
+    if (timings.len == 0) return std.fmt.allocPrint(allocator, "{{\"type\":\"{s}\",\"response\":{s}}}", .{ event, envelope });
+    return std.fmt.allocPrint(allocator, "{{\"type\":\"{s}\",\"response\":{s},\"timings\":{s}}}", .{ event, envelope, timings });
 }
 
 const ResponsesRequestTools = struct { json: ?[]const u8 = null, has_tools: bool = false };
@@ -1593,7 +1599,7 @@ test "completedEventPayload repeats the envelope's timings at the top level" {
     defer a.free(timings);
     const envelope = try std.fmt.allocPrint(a, "{{\"id\":\"resp_1\",\"status\":\"completed\",\"timings\":{s}}}", .{timings});
     defer a.free(envelope);
-    const payload = try completedEventPayload(a, envelope, timings);
+    const payload = try completedEventPayload(a, terminalEvent(null), envelope, timings);
     defer a.free(payload);
 
     const parsed = try std.json.parseFromSlice(std.json.Value, a, payload, .{});
@@ -1611,12 +1617,29 @@ test "completedEventPayload repeats the envelope's timings at the top level" {
 
 test "completedEventPayload leaves timings out when there are none" {
     const a = testing.allocator;
-    const payload = try completedEventPayload(a, "{\"id\":\"resp_1\"}", "");
+    const payload = try completedEventPayload(a, terminalEvent(incompleteReason("length")), "{\"id\":\"resp_1\"}", "");
     defer a.free(payload);
     const parsed = try std.json.parseFromSlice(std.json.Value, a, payload, .{});
     defer parsed.deinit();
     try testing.expect(parsed.value.object.get("timings") == null);
     try testing.expectEqualStrings("response.completed", parsed.value.object.get("type").?.string);
+}
+
+test "a preempted Responses stream ends response.incomplete in the event name and its payload, and the WS status reads it" {
+    const a = testing.allocator;
+    const event = terminalEvent(incompleteReason("preempted"));
+    try testing.expectEqualStrings("response.incomplete", event);
+    try testing.expectEqualStrings("response.completed", terminalEvent(incompleteReason("stop")));
+    const payload = try completedEventPayload(a, event, "{\"id\":\"resp_1\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"preempted\"}}", "{\"prompt_n\":1}");
+    defer a.free(payload);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, payload, .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("response.incomplete", parsed.value.object.get("type").?.string);
+    try testing.expectEqualStrings("incomplete", parsed.value.object.get("response").?.object.get("status").?.string);
+    try testing.expect(parsed.value.object.get("timings") != null);
+    const status = extractCompletedStatus(a, payload).?;
+    defer a.free(status);
+    try testing.expectEqualStrings("incomplete", status);
 }
 
 test "Responses EOS tail strip drops bare opener and preserves re-opened thought text" {
