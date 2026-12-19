@@ -23,9 +23,9 @@ final class MusicGenService: ObservableObject {
     @Published private(set) var lastScore: String?
 
     private var task: Task<Void, Never>?
-    /// The cover-weights fetch, while one is preparing a cover run. Its own
-    /// handle: it is not a generation, but Cancel has to stop it too.
-    private var weightsFetch: Task<Void, Never>?
+    /// The cover-weights fetch a cover run is waiting on: `id` tells its
+    /// completion it is still the pending one, `stop` lets Cancel end the transfer.
+    private var coverFetch: (id: UUID, stop: () -> Void)?
     private let api = APIClient()
 
     init() {
@@ -249,8 +249,11 @@ final class MusicGenService: ObservableObject {
         if let downloads, request.lanModelId == nil, request.task == .cover,
            let dir = ServerManager.resolveModelDir(repo: request.model.repo),
            Self.coverWeightsMissing(packDir: dir) {
-            task?.cancel()
-            fetchCoverWeights(request, server: server, downloads: downloads)
+            let repo = request.model.repo
+            fetchCoverWeights(
+                start: { downloads.startPackFile(repoId: repo, fileName: Self.coverWeightsFile, onFinish: $0) },
+                stop: { downloads.cancelPackFile(repoId: repo) },
+                then: { [weak self] in self?.generate(request, server: server) })
             return
         }
         if !MusicGenRequest.lyricsSatisfied(model: request.model, lyrics: request.lyrics,
@@ -425,44 +428,31 @@ final class MusicGenService: ObservableObject {
     func cancel() {
         task?.cancel()
         task = nil
-        if weightsFetch != nil {
-            weightsFetch?.cancel()
-            weightsFetch = nil
+        if let fetch = coverFetch {
+            coverFetch = nil
+            fetch.stop()
             phase = .idle
         }
     }
 
-    // MARK: - Private
-
-    /// Fetch the tokenizer a pre-cover pack lacks, then hand back to
-    /// `generate`. The fetch runs as its OWN cancellable task so Cancel stops
-    /// the 420 MB transfer AND the job it was preparing: `startPackFile`'s
-    /// completion fires on cancellation and failure too, so it cannot be read
-    /// as "the file arrived".
-    private func fetchCoverWeights(_ request: MusicGenRequest, server: ServerManager,
-                                   downloads: DownloadManager) {
-        weightsFetch?.cancel()
+    /// Fetch the tokenizer a pre-cover pack lacks, then run `then`. `start`'s
+    /// completion also fires when the transfer is cancelled or fails, so it
+    /// runs the job only while this fetch is still the pending one: Cancel, or
+    /// a newer fetch, has replaced it otherwise.
+    func fetchCoverWeights(start: (@escaping @MainActor () -> Void) -> Void,
+                           stop: @escaping () -> Void, then: @escaping () -> Void) {
+        task?.cancel()
         phase = .running(step: 0, total: 0, message: L10n.format("Downloading cover weights (%@)…", Self.coverWeightsFile))
-        let repo = request.model.repo
-        weightsFetch = Task {
-            guard !Task.isCancelled else { return }
-            // The transfer is DownloadManager's task, so this awaits its
-            // completion; cancelling THIS task is what `cancel()` flips, and
-            // the handler stops the transfer with it.
-            await withTaskCancellationHandler {
-                await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                    downloads.startPackFile(repoId: repo, fileName: Self.coverWeightsFile) {
-                        cont.resume()
-                    }
-                }
-            } onCancel: {
-                Task { @MainActor in downloads.cancelPackFile(repoId: repo) }
-            }
-            guard CoverWeightsFetch.resumesAfterFetch(cancelled: Task.isCancelled) else { return }
-            self.weightsFetch = nil
-            self.generate(request, server: server, downloads: downloads)
+        let id = UUID()
+        coverFetch = (id, stop)
+        start { [weak self] in
+            guard let self, self.coverFetch?.id == id else { return }
+            self.coverFetch = nil
+            then()
         }
     }
+
+    // MARK: - Private
 
     private func insertRecent(_ path: String) {
         recent = MediaRecents.inserting(path, into: recent)
