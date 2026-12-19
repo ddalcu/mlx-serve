@@ -250,6 +250,7 @@ pub const blocks = struct {
         pub const moe_fp4 = @import("sdk/blocks/moe/moe_fp4.zig");
         pub const router_kernel = @import("sdk/blocks/moe/router_kernel.zig");
         pub const routing = @import("sdk/blocks/moe/routing.zig");
+        pub const topk_remap = @import("sdk/blocks/moe/topk_remap.zig");
         pub const verify_kernels = @import("sdk/blocks/moe/verify_kernels.zig");
         pub const weights = @import("sdk/blocks/moe/weights.zig");
     };
