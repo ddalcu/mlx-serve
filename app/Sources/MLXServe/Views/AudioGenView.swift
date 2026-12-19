@@ -126,8 +126,6 @@ struct VoiceGenView: View {
     /// Selected network model's routing id (`<model>@<peer>`); nil = local.
     @State private var lanModel: String? = nil
     @State private var refAudioURL: URL? = nil
-    @State private var speed: Double = 1.0
-    @State private var showAdvanced: Bool = false
 
     @State private var refError: String? = nil
     /// True while a drag carrying a file hovers the reference-voice section —
@@ -195,7 +193,6 @@ struct VoiceGenView: View {
                     modelSection
                     textSection
                     if VoiceGenInputs.showsReference(model) { referenceSection }
-                    advancedSection
                     // Generate stands apart from the settings it acts on.
                     actionRow.padding(.top, 14)
                 }
@@ -446,18 +443,6 @@ struct VoiceGenView: View {
         }
     }
 
-    private var advancedSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            FoldingSectionHeader(title: "Advanced options", isExpanded: $showAdvanced)
-            if showAdvanced {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Speed (\(String(format: "%.2fx", speed)))").font(.app(.caption))
-                    Slider(value: $speed, in: 0.5...2.0, step: 0.05)
-                }
-            }
-        }
-    }
-
     private var actionRow: some View {
         HStack {
             if service.isRunning {
@@ -621,7 +606,6 @@ struct VoiceGenView: View {
         let s = AudioGenSettings.load()
         model = s.resolvedModel(models: server.allModels)
         lanModel = LanPick.lanId(s.modelId)
-        speed = s.speed
         keepResident = s.keepResident
         text = s.text
         // The clip is a temp transcode; only restore it while it still exists.
@@ -633,7 +617,6 @@ struct VoiceGenView: View {
     private var stickySnapshot: AudioGenSettings {
         var s = AudioGenSettings()
         s.modelId = LanPick.persisted(lanModel: lanModel, presetId: model.id)
-        s.speed = speed
         s.keepResident = keepResident
         s.text = text
         s.refAudioPath = refAudioURL?.path
@@ -653,7 +636,6 @@ struct VoiceGenView: View {
             model: model,
             text: text,
             refAudioPath: clones ? refAudioURL?.path : nil,
-            speed: speed,
             keepResident: keepResident,
             lanModelId: lanModel
         )

@@ -229,7 +229,6 @@ extension ImageGenSettings {
 
 struct AudioGenSettings: Codable, Equatable {
     var modelId: String = AudioModelPreset.qwen3TTS06B8bit.id
-    var speed: Double = 1.0
     var keepResident: Bool = false
     /// The DRAFT, not just the knobs: the pane unmounts on every navigation,
     /// so without these a trip to Chat for a copy-paste wiped the text and
@@ -266,7 +265,6 @@ extension AudioGenSettings {
         self.init()
         let c = try decoder.container(keyedBy: CodingKeys.self)
         if let v = try c.decodeIfPresent(String.self, forKey: .modelId) { modelId = v }
-        if let v = try c.decodeIfPresent(Double.self, forKey: .speed) { speed = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .keepResident) { keepResident = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .text) { text = v }
         refAudioPath = try c.decodeIfPresent(String.self, forKey: .refAudioPath)

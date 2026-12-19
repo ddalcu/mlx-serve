@@ -24,8 +24,8 @@ final class AudioSettingsSidecarTests: XCTestCase {
         XCTAssertFalse(txt.contains("reference_voice:"))
     }
 
-    /// The pane's Speed control must reach the server, not just the sidecar.
-    /// The reference clip rides along only when the request has one.
+    /// Both send paths build the body here: the request's speed (the agent
+    /// tool's argument) reaches the server, the reference clip only when set.
     func testSpeechRequestBodyCarriesSpeedAndOptionalReference() {
         let withRef = AudioGenService.requestBody(
             modelName: "qwen3-tts", text: "hello", speed: 1.25, refAudioB64: "QUJD")
