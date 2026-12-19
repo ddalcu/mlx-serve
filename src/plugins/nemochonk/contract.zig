@@ -899,8 +899,6 @@ fn recurSpec(comptime name: []const u8, served: []const Shape, tiles: [3]spec.Ti
 
 const one_step: spec.Sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "one fused multiply-add an element: no sums" };
 
-const relu2_nan: spec.Known = .{ .gate = .nonfinite, .finding = "a NaN input gives 0: `v > 0` drops NaN where relu (the MLX fallback, torch) propagates it" };
-
 pub fn register(set: *kc.Set) !void {
     try kit.add(set, Recur, &hh_l, .{ .route = .hh }, recurSpec("nemochonk gdp_hh (in-kernel l2 norms)", &.{ .{ .rows = H, .n = 1, .k = DK }, .{ .rows = H, .n = 4, .k = DK } }, .{ .{}, .{}, .{} }));
     try kit.add(set, Recur, &hh_seq_l, .{ .route = .hh_seq }, recurSpec("nemochonk gdp_hh_seq (verify, per-token states)", &.{ .{ .rows = H, .n = 1, .k = DK }, .{ .rows = H, .n = 4, .k = DK } }, .{ .{}, .{}, .{} }));
@@ -956,7 +954,6 @@ pub fn register(set: *kc.Set) !void {
         .out = .bf16,
         .tiles = .{ .{}, .{ .size = 4 }, .{} },
         .served = &.{ .{ .rows = 1, .n = FF, .k = 1 }, .{ .rows = 64, .n = FF, .k = 1 } },
-        .known = relu2_nan,
     });
     try kit.add(set, LmHead, &lm_l, .{}, .{
         .name = "nemochonk lm_head_bf16_f32",
