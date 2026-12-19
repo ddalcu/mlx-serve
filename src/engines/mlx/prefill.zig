@@ -42,6 +42,7 @@ const Slot = @import("slot.zig").Slot;
 const dflashGateMinimum = @import("spec/dflash_gate.zig").dflashGateMinimum;
 const specInitWiring = @import("spec/wiring.zig").specInitWiring;
 const publishLiveKvResidency = @import("step.zig").publishLiveKvResidency;
+const finish_mod = @import("finish.zig");
 const scheduler_mod = @import("scheduler.zig");
 const intree = @import("plugin/intree.zig");
 
@@ -269,7 +270,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // Resident MTP head for lazy fallback inside DFlashPol when both are loaded.
     // Gated on M5 NAX (measured silicon) so non-NAX default behaviour stays unchanged;
     // no MTP prefill runs up front (mtp_cache initializes lazily only if DFlash falls back).
-    const dflash_policy_on = use_dflash and generate_mod.Generator.dflashPolicyFor(slot.model.config.?);
+    const dflash_policy_on = use_dflash and generate_mod.Generator.dflashPolicyFor(slot.model.config.?, slot.dflash.?.config.isDflash2());
     const dflash_mtp_standby = dflash_policy_on and transformer_mod.verifyQmmNaxAvailable() and slot.dflash != null and slot.mtp != null and slot.dflash.?.lilicorr == null and slot.dflash.?.markov == null;
     const use_pld = wiring.use_pld;
     const dsv4_spec_intent = wiring.native_intent;
@@ -632,7 +633,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             .drafter_block_size = slot.drafter_block_size,
             .dflash_enabled = use_dflash,
             .dflash = if (use_dflash) slot.dflash else null,
-            .dflash_policy = use_dflash and generate_mod.Generator.dflashPolicyFor(slot.model.config.?),
+            .dflash_policy = use_dflash and generate_mod.Generator.dflashPolicyFor(slot.model.config.?, slot.dflash.?.config.isDflash2()),
             // The dflash-resolved block rides the shared drafter_block_size.
             .dflash_block_size = slot.drafter_block_size,
             // Use the resolved thinking mode and normalize the M5/block-16
@@ -716,8 +717,12 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     slot.legacy_gen = gen;
     // The last chunks' transient is freed AFTER the loop's own per-chunk clear, so it
     // parks in MLX's pool up to the cap and the first decode tick allocates on top of
-    // it. Returned once here, at the handover — long-context gate only.
-    if (slot.legacy_gen) |*g| g.clearPoolBeforeDecode();
+    // it. Returned once here at the handover of a long prefill when no batch is decoding.
+    if (slot.legacy_gen) |*g| {
+        if (finish_mod.returnsPoolBeforeDecode(sch, slot.model.transformer, g.prompt_tokens)) {
+            g.clearPoolBeforeDecode();
+        }
+    }
     // The conn thread's `cached_tokens` counted against `xfm.cache` (legacy
     // global cache) which the slot doesn't use. The slot's `cached_tokens`
     // is the hot-cache match (or 0 if the hot cache missed / isn't

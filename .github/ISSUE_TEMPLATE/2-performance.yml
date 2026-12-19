@@ -54,3 +54,11 @@ body:
     attributes:
       label: Server log tail
       render: text
+  - type: input
+    id: ai-model
+    attributes:
+      label: AI model and effort
+      description: Which model and effort level wrote this issue, e.g. `Claude Opus 5.5, max`. Write `none` if you wrote it by hand.
+      placeholder: "Claude Opus 5.5, max"
+    validations:
+      required: true

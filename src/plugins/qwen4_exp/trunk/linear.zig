@@ -17,7 +17,6 @@ const DenseMlpWeights = @import("../../../sdk/blocks/mlp/dense.zig").DenseMlpWei
 const MAX_BATCH_ROWS = @import("../../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS;
 const lastDim = @import("../../../engines/mlx/load/weights.zig").lastDim;
 const transposeBf16Weight = @import("../../../engines/mlx/load/weights.zig").transposeBf16Weight;
-const concatAxis0 = @import("../../../mlx/array.zig").concatAxis0;
 const BITS_CACHE_CAP = @import("../../../sdk/quant/params.zig").BITS_CACHE_CAP;
 const BitsCache = @import("../../../sdk/quant/params.zig").BitsCache;
 const QuantParams = @import("../../../sdk/quant/params.zig").QuantParams;
@@ -90,11 +89,10 @@ pub inline fn quantParamsHinted(self: *const Trunk, w: mlx.mlx_array, sc: mlx.ml
     return computeQuantParams(.of(&self.config), w, sc, in_dim);
 }
 
-/// Every row of `x` `[N, …]` projected on its own (`lm_head`: through the trunk's head), the rows stacked again.
+/// Every row of `x` `[N, …]` projected (`lm_head`: through the trunk's head): affine row kernel when eligible, else one batched matmul.
 pub fn mtpProjectionRows(self: *Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, lm_head: bool) !mlx.mlx_array {
     const sh = mlx.getShape(x);
     if (sh.len < 2 or sh.len > 8 or sh[0] < 1 or sh[0] > MAX_BATCH_ROWS) return error.MtpProjectionShape;
-    const n: usize = @intCast(sh[0]);
     var virtual_rows: c_int = 1;
     for (sh[1 .. sh.len - 1]) |d| virtual_rows *= d;
     // An outside plugin's weight has no affine rows for the row kernel.
@@ -104,23 +102,7 @@ pub fn mtpProjectionRows(self: *Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: m
             if (try msvQmvRows(self.s, x, w, sc, bi, qp.bits, qp.group_size)) |y| return y;
         }
     }
-    var parts: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
-    defer for (parts[0..n]) |a| {
-        if (a.ctx != null) _ = mlx.mlx_array_free(a);
-    };
-    for (0..n) |row| {
-        var starts: [8]c_int = @splat(0);
-        var stops: [8]c_int = @splat(0);
-        const strides: [8]c_int = @splat(1);
-        @memcpy(stops[0..sh.len], sh);
-        starts[0] = @intCast(row);
-        stops[0] = @intCast(row + 1);
-        var xrow = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(xrow);
-        try mlx.check(mlx.mlx_slice(&xrow, x, &starts, @intCast(sh.len), &stops, @intCast(sh.len), &strides, @intCast(sh.len), self.s));
-        parts[row] = if (lm_head) try self.lmHeadProject(xrow) else try self.qmatmul(xrow, w, sc, bi);
-    }
-    return concatAxis0(self.s, parts[0..n]);
+    return if (lm_head) self.lmHeadProject(x) else self.qmatmul(x, w, sc, bi);
 }
 
 /// A single verify's fused route packing and expert reduction: only while capturing for a spec verify, 2..6 rows.

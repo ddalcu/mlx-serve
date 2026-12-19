@@ -1,28 +1,17 @@
-//! Configure-time facts every graph reads: the version stamps and engine pins checked into the tree, the macOS SDK and
-//! webp the macOS graph links, and the checks that a staged dependency is there before anything compiles.
+//! Configure-time facts every graph reads: the version stamps and engine pins checked into the tree, the macOS SDK the
+//! macOS graph links, and the checks that a staged dependency is there before anything compiles.
 
 const std = @import("std");
 
-/// Where the macOS graph finds the SDK's frameworks and webp.
+/// Where the macOS graph finds the SDK's frameworks.
 pub const Host = struct {
     /// The macOS SDK's frameworks dir: setting any non-default target field disables Zig's native SDK detection.
     frameworks: ?[]const u8,
-    /// `-Dwebp-prefix`: a copy of webp's include/ and lib/ (a box without Homebrew), else null.
-    webp_prefix: ?[]const u8,
-    /// webp's prefix: the copy, else Homebrew's.
-    brew_prefix: []const u8,
 
-    /// Resolves the SDK and webp, and on a macOS target checks webp's version and the staged mlx before any step runs.
+    /// Resolves the SDK, and on a macOS target checks the staged mlx before any step runs.
     pub fn init(b: *std.Build, target: std.Build.ResolvedTarget) Host {
-        const frameworks = macosFrameworks(b, target);
-        // Unset: Homebrew's prefix, its version read from `brew`. Set: a directory holding a copy of the formula's
-        // include/ and lib/, its version read from the copy's lib/pkgconfig.
-        const webp_prefix = b.option([]const u8, "webp-prefix", "Directory holding a copy of webp's include/ and lib/ (unset: Homebrew)");
-        if (target.result.os.tag == .macos) {
-            if (webp_prefix) |dir| verifyCopiedDeps(b, dir) else verifyBrewDeps(b);
-            verifyMlxStage(b);
-        }
-        return .{ .frameworks = frameworks, .webp_prefix = webp_prefix, .brew_prefix = webp_prefix orelse "/opt/homebrew" };
+        if (target.result.os.tag == .macos) verifyMlxStage(b);
+        return .{ .frameworks = macosFrameworks(b, target) };
     }
 };
 
@@ -169,7 +158,7 @@ fn wireId(marks: [][]const u8) !i32 {
 }
 
 /// Configure-time check that scripts/build-mlx.sh has staged the pinned
-/// mlx/mlx-c build. Mirrors verifyBrewDeps: fail loudly with the fix, never
+/// mlx/mlx-c build. Fail loudly with the fix, never
 /// let the linker produce a confusing -lmlxc error (or silently pick up a
 /// leftover brew copy from /opt/homebrew/lib).
 fn verifyMlxStage(b: *std.Build) void {
@@ -267,85 +256,6 @@ fn staleStageInput(stamp: []const u8, inputs: []const StageInput) ?struct { inpu
         if (!std.mem.eql(u8, staged, have)) return .{ .input = in, .staged = staged };
     }
     return null;
-}
-
-/// A Homebrew formula the macOS graph links: its name, the pkg-config file and header a copied prefix must hold, and
-/// the version floor.
-const BrewDep = struct { name: []const u8, pc: []const u8, header: []const u8, min: std.SemanticVersion };
-
-const required_brew_deps = [_]BrewDep{
-    // mlx + mlx-c are NOT brew deps anymore: they are pinned submodules built
-    // by scripts/build-mlx.sh (see addMlxLib) so the NAX kernels ship enabled.
-    .{ .name = "webp", .pc = "libwebp", .header = "webp/decode.h", .min = .{ .major = 1, .minor = 6, .patch = 0 } },
-};
-
-/// `-Dwebp-prefix=<dir>`: the copy must hold each dependency's header and its pkg-config file, whose `Version:` line
-/// meets the same floor the Homebrew check applies.
-fn verifyCopiedDeps(b: *std.Build, dir: []const u8) void {
-    for (required_brew_deps) |dep| {
-        const header = b.fmt("{s}/include/{s}", .{ dir, dep.header });
-        std.Io.Dir.cwd().access(b.graph.io, header, .{}) catch {
-            std.debug.print("\n[mlx-serve] -Dwebp-prefix={s}: {s} not found\n\n", .{ dir, header });
-            std.process.exit(1);
-        };
-        const pc_path = b.fmt("{s}/lib/pkgconfig/{s}.pc", .{ dir, dep.pc });
-        const pc = std.Io.Dir.cwd().readFileAlloc(b.graph.io, pc_path, b.allocator, .limited(16 * 1024)) catch {
-            std.debug.print("\n[mlx-serve] -Dwebp-prefix={s}: {s} not found (the copy must include lib/pkgconfig)\n\n", .{ dir, pc_path });
-            std.process.exit(1);
-        };
-        var ver_str: ?[]const u8 = null;
-        var lines = std.mem.splitScalar(u8, pc, '\n');
-        while (lines.next()) |line| {
-            if (std.mem.startsWith(u8, line, "Version:")) ver_str = std.mem.trim(u8, line["Version:".len..], " \t\r");
-        }
-        const have = std.SemanticVersion.parse(ver_str orelse "") catch {
-            std.debug.print("[mlx-serve] cannot read '{s}' version from {s}\n", .{ dep.name, pc_path });
-            std.process.exit(1);
-        };
-        if (have.order(dep.min) == .lt) {
-            std.debug.print(
-                "\n[mlx-serve] -Dwebp-prefix={s}: '{s}' is {d}.{d}.{d}; need >= {d}.{d}.{d}\n\n",
-                .{ dir, dep.name, have.major, have.minor, have.patch, dep.min.major, dep.min.minor, dep.min.patch },
-            );
-            std.process.exit(1);
-        }
-    }
-}
-
-fn verifyBrewDeps(b: *std.Build) void {
-    for (required_brew_deps) |dep| {
-        var code: u8 = undefined;
-        const stdout = b.runAllowFail(
-            &.{ "brew", "list", "--versions", dep.name },
-            &code,
-            .inherit,
-        ) catch {
-            std.debug.print(
-                "\n[mlx-serve] missing Homebrew dependency '{s}' (>= {d}.{d}.{d}). Install with: brew install webp\n\n",
-                .{ dep.name, dep.min.major, dep.min.minor, dep.min.patch },
-            );
-            std.process.exit(1);
-        };
-        const trimmed = std.mem.trim(u8, stdout, " \n\r\t");
-        const space = std.mem.indexOfScalar(u8, trimmed, ' ') orelse {
-            std.debug.print("[mlx-serve] cannot parse `brew list --versions {s}` output: {s}\n", .{ dep.name, trimmed });
-            std.process.exit(1);
-        };
-        var ver_str = trimmed[space + 1 ..];
-        // Strip Homebrew revision suffix (e.g., "0.6.0_2" -> "0.6.0").
-        if (std.mem.indexOfScalar(u8, ver_str, '_')) |us| ver_str = ver_str[0..us];
-        const have = std.SemanticVersion.parse(ver_str) catch {
-            std.debug.print("[mlx-serve] cannot parse '{s}' version '{s}'\n", .{ dep.name, ver_str });
-            std.process.exit(1);
-        };
-        if (have.order(dep.min) == .lt) {
-            std.debug.print(
-                "\n[mlx-serve] Homebrew '{s}' is {d}.{d}.{d}; need >= {d}.{d}.{d}. Run: brew upgrade {s}\n\n",
-                .{ dep.name, have.major, have.minor, have.patch, dep.min.major, dep.min.minor, dep.min.patch, dep.name },
-            );
-            std.process.exit(1);
-        }
-    }
 }
 
 test "build config: wire identity hashes the sorted marks with one newline between names" {

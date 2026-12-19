@@ -163,3 +163,4 @@ src/host/api/*.zig	!> \"{s}{s}\"	every prompt preview log goes through log.promp
 src/host/api/chat_completions.zig	log.promptPreview(	every prompt preview log goes through log.promptPreview
 src/host/api/anthropic.zig	log.promptPreview(	every prompt preview log goes through log.promptPreview
 src/host/api/completions.zig	log.promptPreview(	every prompt preview log goes through log.promptPreview
+app/Sources/MLXServe/Views/ModelPaletteSheet.swift	!.id(entry.index)	a lazy list row keeps its data id; an index .id makes the stack draw the row it cached before a filter
