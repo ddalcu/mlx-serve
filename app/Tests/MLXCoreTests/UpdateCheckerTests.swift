@@ -381,6 +381,26 @@ final class UpdateCheckerTests: XCTestCase {
         }
     }
 
+    /// A user-initiated check that found nothing shows `.upToDate` for a
+    /// short display, then drops back to `.idle`, so the tray card is not
+    /// permanent.
+    @MainActor
+    func testUpToDatePhaseDropsBackToIdle() async throws {
+        let saved = UpdateChecker.upToDateDisplay
+        UpdateChecker.upToDateDisplay = 0.1
+        defer { UpdateChecker.upToDateDisplay = saved }
+        let checker = UpdateChecker()
+        try await withStubbedRelease(status: 200, body: releaseJSON(tag: "v0.0.0")) {
+            _ = await checker.check(userInitiated: true)
+            XCTAssertEqual(checker.phase, .upToDate)
+            let deadline = Date().addingTimeInterval(2)
+            while checker.phase != .idle && Date() < deadline {
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            XCTAssertEqual(checker.phase, .idle)
+        }
+    }
+
     @MainActor
     private func withStubbedRelease(status: Int, body: Data, _ run: () async throws -> Void) async throws {
         let keys = [UpdateChecker.lastCheckKey, UpdateChecker.lastReleaseKey]

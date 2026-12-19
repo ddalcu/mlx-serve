@@ -804,10 +804,7 @@ struct UpdateTrayRow: View {
     @ObservedObject var updates: UpdateChecker
 
     private var isBusy: Bool {
-        switch updates.phase {
-        case .checking, .downloading, .installing: return true
-        default: return false
-        }
+        UpdateChecker.isBusy(updates.phase)
     }
 
     /// One line that carries both the version in play and what is happening.

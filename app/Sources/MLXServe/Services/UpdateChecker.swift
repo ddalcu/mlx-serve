@@ -55,6 +55,22 @@ final class UpdateChecker: ObservableObject {
     @Published var available: AppUpdate?
     @Published var phase: Phase = .idle
 
+    /// Whether the updater is mid-flight. ONE predicate for both entry points:
+    /// a check must not start during a download and an install must not start
+    /// during a check, or the in-flight reply overwrites `available` and
+    /// `phase` under the other's operation.
+    nonisolated static func isBusy(_ phase: Phase) -> Bool {
+        switch phase {
+        case .checking, .downloading, .installing: return true
+        case .idle, .upToDate, .failed: return false
+        }
+    }
+
+    /// How long a user-initiated check's `.upToDate` phase stays up before
+    /// dropping back to `.idle`, so the tray card is not permanent. Test
+    /// hook: tests shorten it.
+    nonisolated(unsafe) static var upToDateDisplay: TimeInterval = 4
+
     /// Invoked right before terminate+relaunch so the owner can stop the
     /// server child process (AppState wires `server.stop()` here).
     var willRelaunch: (() -> Void)?
@@ -327,6 +343,13 @@ final class UpdateChecker: ObservableObject {
                                          includePrereleases: beta)
             available = update
             phase = (update == nil && userInitiated) ? .upToDate : .idle
+            if userInitiated, phase == .upToDate {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    try? await Task.sleep(for: .seconds(Self.upToDateDisplay))
+                    if self.phase == .upToDate { self.phase = .idle }
+                }
+            }
             // The channel changed while this check was in flight: its answer is for the old one.
             if includePrereleases != beta { return await check(userInitiated: userInitiated) }
             return update
