@@ -193,6 +193,9 @@ pub const KVCache = struct {
             if (!e.initialized) continue;
             has_init = true;
             if (e.keep > 0 or e.base > 0) return false;
+            // The split gate's own predicate: an oversized restore takes the flat
+            // path, so admission must bill the kept rows as a copy, not a freeze.
+            if (e.shared_view and sharedOversized(e.shared_rows, e.offset - e.base, e.offset - e.base + 1, 0)) return false;
         }
         return has_init;
     }
@@ -440,6 +443,14 @@ pub const KVCache = struct {
     pub fn limitedCapacity(want: usize, needed: usize, limit: usize) usize {
         if (limit == 0 or needed > limit) return want;
         return @min(want, (limit + chunk_step - 1) / chunk_step * chunk_step);
+    }
+
+    /// Whether a shared donor buffer is oversized for the rows a request kept: its rows exceed the capacity those
+    /// rows would grow on their own proportional policy, held to `limit` (0: none). The comparator never reads the
+    /// reservation — a frozen prefix never grows, so a request's prompt+generation headroom would hide every long
+    /// donor (#1865). One predicate for the restore gate, the split tail, truncate compaction and admission.
+    fn sharedOversized(shared_rows: usize, kept: usize, needed: usize, limit: usize) bool {
+        return shared_rows > limitedCapacity(nextCapacity(kept, needed), needed, limit);
     }
 
     pub fn update(self: *KVCache, layer: u32, new_k: mlx.mlx_array, new_v: mlx.mlx_array, s: mlx.mlx_stream, max_seq: u32) !DenseKVView {
@@ -809,21 +820,24 @@ pub const KVCache = struct {
     /// `keep` rows (up to one drop block more) across and ignores the request's reservation, which sizes a full buffer.
     fn planGrow(self: *const KVCache, entry: *const KVCacheEntry, new_len: usize) ?Grow {
         const rows = entry.offset - entry.base;
-        const oversized = self.restoredOversized(entry, new_len);
+        const oversized = restoredOversized(entry);
         if (entry.initialized and !oversized and rows + new_len <= bufferCapacity(entry.keys)) return null;
         const drop: usize = if (entry.initialized and entry.keep > 0 and rows > entry.keep) (rows - entry.keep) / ring_drop_align * ring_drop_align else 0;
         const kept: usize = if (entry.initialized) rows - drop else 0;
         const cur_cap = if (oversized) rows else if (entry.initialized) bufferCapacity(entry.keys) else 0;
-        const cap = if (entry.keep > 0) nextCapacity(cur_cap, kept + new_len) else self.nextCapacityReserved(cur_cap, kept + new_len);
+        // An oversized restore's first copy sizes from the kept rows alone: the reservation is
+        // generation headroom the request may never reach, and raising it here would re-create the
+        // over-provisioned footprint the gate exists to shrink (#1865). Later grows still reserve.
+        const cap = if (entry.keep > 0) nextCapacity(cur_cap, kept + new_len) else if (oversized) limitedCapacity(nextCapacity(cur_cap, kept + new_len), kept + new_len, self.grow_limit) else self.nextCapacityReserved(cur_cap, kept + new_len);
         return .{ .cap = @intCast(cap), .drop = drop, .kept = kept };
     }
 
     /// A restore that kept only a short prefix of a longer entry regrows from that prefix instead
     /// of copying the whole buffer: a "hi" session restored from an 80k one kept the 80k capacity.
-    fn restoredOversized(self: *const KVCache, entry: *const KVCacheEntry, new_len: usize) bool {
+    fn restoredOversized(entry: *const KVCacheEntry) bool {
         if (!entry.initialized or !entry.shared_view) return false;
         const rows = entry.offset - entry.base;
-        return entry.shared_rows > self.nextCapacityReserved(rows, rows + new_len);
+        return sharedOversized(entry.shared_rows, rows, rows + 1, 0);
     }
 
     fn cowAffineBuffers(s: mlx.mlx_stream, entry: *KVCacheEntry) !void {
@@ -864,8 +878,13 @@ pub const KVCache = struct {
         const v_head_dim = mlx.getShape(new_v)[3];
 
         // Freeze a long restored dense prefix read-only instead of copying it into a private buffer.
+        // An oversized restore (the request kept a short prefix of a much longer donor) stays on the
+        // flat path: `planGrow`'s `restoredOversized` regrow shrinks it into a right-sized private
+        // buffer. Freezing the donor's whole buffer here would pin — and bill `snapshotBytes` — the
+        // capacity past the shared prefix the prompt never had (#1865).
         if (entry.prefix_len == 0 and self.split_prefix_enabled and entry.shared_view and entry.initialized and
-            entry.keep == 0 and entry.base == 0 and max_seq == 0 and entry.offset >= self.splitMin())
+            entry.keep == 0 and entry.base == 0 and max_seq == 0 and entry.offset >= self.splitMin() and
+            !restoredOversized(entry))
         {
             var pk_view = mlx.mlx_array_new();
             errdefer _ = mlx.mlx_array_free(pk_view);
@@ -898,8 +917,13 @@ pub const KVCache = struct {
                 const tail_rows = entry.offset - entry.prefix_len;
                 const tail_cap: usize = if (entry.keys.ctx != null) bufferCapacity(entry.keys) else 0;
                 const tail_needed = tail_rows + new_len;
+                // The retained tail can be a short rewind of a much longer shared donor buffer:
+                // regrow a right-sized private copy instead of privatizing the donor's capacity —
+                // the flat path's `restoredOversized` shrink applied to the tail segment.
                 const tail_limit: usize = if (self.grow_limit > 0) self.grow_limit -| entry.prefix_len else 0;
-                const need_grow = entry.keys.ctx == null or tail_needed > tail_cap;
+                const tail_oversized = entry.shared_view and
+                    sharedOversized(entry.shared_rows -| entry.prefix_len, tail_rows, tail_needed, tail_limit);
+                const need_grow = entry.keys.ctx == null or tail_needed > tail_cap or tail_oversized;
                 if (entry.shared_view) {
                     if (!need_grow and tail_rows > 0) {
                         const k_owned = try materializedOwnedCopy(s, entry.keys);
@@ -913,7 +937,8 @@ pub const KVCache = struct {
                     entry.shared_rows = 0;
                 }
                 if (need_grow) {
-                    const cap = limitedCapacity(nextCapacity(tail_cap, tail_needed), tail_needed, tail_limit);
+                    const grow_base = if (tail_oversized) tail_rows else tail_cap;
+                    const cap = limitedCapacity(nextCapacity(grow_base, tail_needed), tail_needed, tail_limit);
                     const g: Grow = .{ .cap = @intCast(cap), .drop = 0, .kept = tail_rows };
                     const dtype = mlx.mlx_array_dtype(new_k);
                     kv_cap_buf_grows += 1;
@@ -1417,6 +1442,18 @@ pub const KVCache = struct {
                     entry.offset = len;
                     entry.shared_view = false;
                     entry.shared_rows = 0;
+                    // A rewind far inside the segment would otherwise pin the donor's rows past
+                    // `len` forever: compact to the kept rows, the same bound the flat path's
+                    // `restoredOversized` regrow uses (#1865). (len == 0 lands in the caller's
+                    // own branch above.)
+                    if (sharedOversized(bufferCapacity(entry.prefix_keys), len, len + chunk_step, 0)) {
+                        const pk = try trimRowsOwned(entry.prefix_keys, len, s);
+                        _ = mlx.mlx_array_free(entry.prefix_keys);
+                        entry.prefix_keys = pk;
+                        const pv = try trimRowsOwned(entry.prefix_values, len, s);
+                        _ = mlx.mlx_array_free(entry.prefix_values);
+                        entry.prefix_values = pv;
+                    }
                     const plen_c: c_int = @intCast(len);
                     try buildSliceView(s, &entry.prefix_key_view, entry.prefix_keys, plen_c, 0);
                     try buildSliceView(s, &entry.prefix_value_view, entry.prefix_values, plen_c, 0);

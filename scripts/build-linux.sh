@@ -26,7 +26,6 @@ need_file() { # description, candidate paths...
 }
 need_cmd git  "git"
 need_cmd curl "curl"
-need_file "libwebp (Arch: libwebp, Ubuntu: libwebp-dev)" /usr/include/webp/decode.h /usr/lib/x86_64-linux-gnu/libwebp.so /usr/lib/aarch64-linux-gnu/libwebp.so /usr/lib/libwebp.so
 need_file "Avahi dns_sd compat (Arch: avahi, Ubuntu: libavahi-compat-libdnssd-dev)" /usr/include/dns_sd.h /usr/include/avahi-compat-libdns_sd/dns_sd.h
 if ((${#missing[@]})); then
   echo "error: missing build prerequisites:" >&2
