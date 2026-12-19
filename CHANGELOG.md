@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Set `max_concurrent` in `model-settings.json` to cap active requests per local model and queue the rest in order, with HTTP 429 when the queue fills or the wait expires.
 - **`/v1/models` chat rows list OpenRouter-style `supported_parameters`** (`tools`, `tool_choice`, `response_format`, sampling fields, `reasoning_effort`), so clients that pick a model by that list find the tool-capable ones.
 - **`"keep_resident": true` in a model's `model-settings.json` entry keeps it loaded**: once loaded, the resident caps, `--idle-evict-secs` and the free-RAM unload of idle models never pick it; an explicit unload still does.
 - **The chat window's model picker filters as you type.** Clicking the model pill opens the ⌘L switcher beside it: type to narrow a long list, ↑/↓ and Return to pick, click outside to close. Each row shows its author, and the Custom Folder heading shows its path.

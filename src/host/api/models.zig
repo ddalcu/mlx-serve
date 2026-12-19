@@ -211,6 +211,11 @@ pub fn renderModelEntry(
     entry: *LoadedModel,
     id_override: ?[]const u8,
 ) ![]u8 {
+    var limit_buf: [40]u8 = undefined;
+    const limit_meta = if (request_model.g_model_aliases.requestLimit(io, .{ .path = entry.path, .real = entry.real_path })) |limit|
+        try std.fmt.bufPrint(&limit_buf, "\"max_concurrent\":{d},", .{limit.max_concurrent})
+    else
+        "";
     var quant_buf: [16]u8 = undefined;
     if (entry.state == .ready and entry.config != null and entry.chat_config != null) {
         const config = entry.config.?;
@@ -226,6 +231,8 @@ pub fn renderModelEntry(
         defer allocator.free(ctx_meta.number);
         defer allocator.free(ctx_meta.meta);
         const ctx_meta_part: []const u8 = if (config.served != null) ctx_meta.meta else "";
+        const limits = if (limit_meta.len != 0) try std.mem.concat(allocator, u8, &.{ limit_meta, ctx_meta_part }) else null;
+        defer if (limits) |fields| allocator.free(fields);
 
         const has_chat = readyHasChat(
             config.is_encoder_only,
@@ -347,7 +354,7 @@ pub fn renderModelEntry(
             config.num_hidden_layers,
             quantizationJson(&quant_buf, config.quant_bits),
             ctx_str,
-            ctx_meta_part,
+            limits orelse ctx_meta_part,
             config.max_position_embeddings,
             embed_limit_str,
             if (config.isMoe()) "true" else "false",
@@ -525,8 +532,8 @@ pub fn renderModelEntry(
     const id_json = try jsonEscape(allocator, id_override orelse entry.id);
     defer allocator.free(id_json);
     return std.fmt.allocPrint(allocator,
-        \\{{"id":{s},"object":"model","created":0,"owned_by":"mlx-serve","loaded":false,"state":"{s}","bytes_resident":0,"bytes_on_disk":{s}{s}{s}{s}{s}{s}{s}{s},"meta":{{{s}{s}{s}"bytes_on_disk":{s}}}}}
-    , .{ id_json, state_str, bytes_on_disk_str, err_part, top_ctx_part, caps_part, supportedParamsPart(stub_chat, false), mods_part, stub_speech, facts, arch_part, engine_part, dims_part, bytes_on_disk_str });
+        \\{{"id":{s},"object":"model","created":0,"owned_by":"mlx-serve","loaded":false,"state":"{s}","bytes_resident":0,"bytes_on_disk":{s}{s}{s}{s}{s}{s}{s}{s},"meta":{{{s}{s}{s}{s}"bytes_on_disk":{s}}}}}
+    , .{ id_json, state_str, bytes_on_disk_str, err_part, top_ctx_part, caps_part, supportedParamsPart(stub_chat, false), mods_part, stub_speech, facts, limit_meta, arch_part, engine_part, dims_part, bytes_on_disk_str });
 }
 
 pub fn handleModels(
@@ -1765,4 +1772,35 @@ test "supported_parameters: a loaded chat row lists tools and, when it thinks, r
     try params(a, io, &ready, &.{ "tools", "tool_choice", "temperature" }, &.{"reasoning_effort"});
     config.is_encoder_only = true;
     try params(a, io, &ready, &.{}, &.{});
+}
+
+test "model queue: only the limited entry advertises a cap, loaded or not" {
+    const a = testing.allocator;
+    const cache = &request_model.g_model_aliases;
+    const saved = cache.settings;
+    cache.settings = try model_settings_mod.parse(a,
+        \\{"/packs/speech/":{"max_concurrent":16},"/packs/chat":{"queue":1}}
+    );
+    defer {
+        cache.settings.deinit();
+        cache.settings = saved;
+    }
+    var config = model_mod.ModelConfig{ .model_type = "llama" };
+    var chat = chat_mod.ChatConfig{ .chat_template = "t", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    var entry = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "speech", .path = "/packs/chat", .state = .unloaded, .config = &config, .chat_config = &chat, .refcount = std.atomic.Value(u32).init(0) });
+    const baseline = try renderModelEntry(a, testing.io, &entry, null);
+    defer a.free(baseline);
+    try testing.expect(std.mem.indexOf(u8, baseline, "max_concurrent") == null);
+    entry.path = "/link";
+    entry.real_path = "/packs/speech";
+    for ([_]bool{ false, true }) |loaded| {
+        if (loaded) entry.state = .ready;
+        const row = try renderModelEntry(a, testing.io, &entry, null);
+        defer a.free(row);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, row, .{});
+        defer parsed.deinit();
+        const meta = parsed.value.object.get("meta").?.object;
+        try testing.expect(meta.contains("max_concurrent"));
+        try testing.expectEqual(16, meta.get("max_concurrent").?.integer);
+    }
 }
