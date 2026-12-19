@@ -1,4 +1,4 @@
-//! 2..8 rows of x against a 4-bit affine weight on MLX's CUDA backend, through tensor cores.
+//! 2..8 rows of x against a 4- or 8-bit affine weight on MLX's CUDA backend, through tensor cores.
 //! One `mma.m16n8k16` takes 16 weight rows by 8 x rows, so every width up to 8 costs one weight
 //! read. Inside each 128-wide k block a lane owns 32 consecutive k (its packed words and its x
 //! slice load contiguously); the dot product is the same under that k permutation as long as
@@ -41,7 +41,7 @@ fn enabled() bool {
 /// Whether the kernel serves this call: rows of x, its inner dim, the weight's quantization and dtype.
 pub fn eligible(rows: usize, k: usize, bits: u32, group_size: u32, has_bias: bool, dt: mlx.mlx_dtype) bool {
     if (rows < 2 or rows > MAX_ROWS or k == 0 or k % 128 != 0) return false;
-    if (bits != 4 or !has_bias) return false;
+    if ((bits != 4 and bits != 8) or !has_bias) return false;
     if (group_size != 32 and group_size != 64 and group_size != 128) return false;
     return dt == .bfloat16 or dt == .float16;
 }
@@ -70,7 +70,7 @@ fn run(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array,
     const dt = mlx.mlx_array_dtype(x);
     if (!eligible(rows, k, bits, group_size, bi.ctx != null, dt)) return null;
     if (mlx.mlx_array_dtype(sc) != dt or mlx.mlx_array_dtype(bi) != dt) return null;
-    if (@as(usize, @intCast(ws[1])) * 8 != k) return null;
+    if (@as(usize, @intCast(ws[1])) * (32 / bits) != k) return null;
     const n = ws[0];
     const groups: c_int = @intCast(k / group_size);
     for ([_]mlx.mlx_array{ sc, bi }) |a| {
@@ -91,6 +91,7 @@ fn run(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array,
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(config, "T", dt));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(config, "GROUP", @intCast(group_size)));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(config, "SK", SPLIT_K));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(config, "BITS", @intCast(bits)));
 
     const ins = [_]mlx.mlx_array{ x2, w, sc, bi };
     const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
@@ -137,19 +138,20 @@ test "qmv_cuda.defaultOn: sm_120 measured, every other device off, the variable 
     try std.testing.expect(!defaultOn(7, 5, "1")); // no bf16 mma before sm_80
 }
 
-test "qmv_cuda.eligible: 2..8 rows, 4-bit affine, k a multiple of 128, bf16 or f16" {
+test "qmv_cuda.eligible: 2..8 rows, 4- or 8-bit affine, k a multiple of 128, bf16 or f16" {
     try std.testing.expect(eligible(2, 4096, 4, 64, true, .bfloat16));
     try std.testing.expect(eligible(8, 128, 4, 128, true, .float16));
     try std.testing.expect(!eligible(1, 4096, 4, 64, true, .bfloat16));
     try std.testing.expect(!eligible(9, 4096, 4, 64, true, .bfloat16));
     try std.testing.expect(!eligible(4, 4160, 4, 64, true, .bfloat16));
-    try std.testing.expect(!eligible(4, 4096, 8, 64, true, .bfloat16));
+    try std.testing.expect(eligible(4, 4096, 8, 64, true, .bfloat16));
+    try std.testing.expect(!eligible(4, 4096, 6, 64, true, .bfloat16));
     try std.testing.expect(!eligible(4, 4096, 4, 64, false, .bfloat16));
     try std.testing.expect(!eligible(4, 4096, 4, 16, true, .bfloat16));
     try std.testing.expect(!eligible(4, 4096, 4, 64, true, .float32));
 }
 
-test "qmv_cuda: no worse than stock quantized_matmul against f32 truth (bf16 + f16, rows 2..8, groups 32/64/128)" {
+test "qmv_cuda: no worse than stock quantized_matmul against f32 truth (bf16 + f16, 4 + 8 bits, rows 2..8, groups 32/64/128)" {
     if (!mlx.cudaAvailable() or mlx.cudaComputeCapability(.major) < 8) return error.SkipZigTest;
     const a = std.testing.allocator;
     const s = mlx.gpuStream();
@@ -170,10 +172,10 @@ test "qmv_cuda: no worse than stock quantized_matmul against f32 truth (bf16 + f
         var wd = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(wd);
         try mlx.check(mlx.mlx_astype(&wd, w32, dt, s));
-        for ([_]u32{ 32, 64, 128 }) |gs| {
+        for ([_]u32{ 4, 8 }) |bits| for ([_]u32{ 32, 64, 128 }) |gs| {
             var qv = mlx.mlx_vector_array_new();
             defer _ = mlx.mlx_vector_array_free(qv);
-            try mlx.check(mlx.mlx_quantize(&qv, wd, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(4), "affine", .{ .ctx = null }, s));
+            try mlx.check(mlx.mlx_quantize(&qv, wd, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{ .ctx = null }, s));
             var wq = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(wq);
             var sc = mlx.mlx_array_new();
@@ -192,7 +194,7 @@ test "qmv_cuda: no worse than stock quantized_matmul against f32 truth (bf16 + f
             try mlx.check(mlx.mlx_astype(&bi_t, bi, .float32, s));
             var w_t = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(w_t);
-            try mlx.check(mlx.mlx_dequantize(&w_t, wq, sc_t, bi_t, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(4), "affine", .{ .ctx = null }, .{ .value = .float32, .has_value = true }, s));
+            try mlx.check(mlx.mlx_dequantize(&w_t, wq, sc_t, bi_t, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{ .ctx = null }, .{ .value = .float32, .has_value = true }, s));
             var w_tt = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(w_tt);
             try mlx.check(mlx.mlx_transpose(&w_tt, w_t, s));
@@ -219,8 +221,8 @@ test "qmv_cuda: no worse than stock quantized_matmul against f32 truth (bf16 + f
 
                 var stock = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(stock);
-                try mlx.check(mlx.mlx_quantized_matmul(&stock, x, wq, sc, bi, true, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(4), "affine", s));
-                const got = (try run(x, wq, sc, bi, 4, gs, s)).?;
+                try mlx.check(mlx.mlx_quantized_matmul(&stock, x, wq, sc, bi, true, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", s));
+                const got = (try run(x, wq, sc, bi, bits, gs, s)).?;
                 defer _ = mlx.mlx_array_free(got);
                 try std.testing.expectEqual(dt, mlx.mlx_array_dtype(got));
                 try std.testing.expectEqualSlices(c_int, mlx.getShape(stock), mlx.getShape(got));
@@ -242,7 +244,7 @@ test "qmv_cuda: no worse than stock quantized_matmul against f32 truth (bf16 + f
                     var x_off = mlx.mlx_array_new();
                     defer _ = mlx.mlx_array_free(x_off);
                     try mlx.check(mlx.mlx_reshape(&x_off, view, &[_]c_int{ 1, m, k }, 3, s));
-                    const got_off = (try run(x_off, wq, sc, bi, 4, gs, s)).?;
+                    const got_off = (try run(x_off, wq, sc, bi, bits, gs, s)).?;
                     defer _ = mlx.mlx_array_free(got_off);
                     var same = mlx.mlx_array_new();
                     defer _ = mlx.mlx_array_free(same);

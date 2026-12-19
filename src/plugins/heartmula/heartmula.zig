@@ -22,6 +22,7 @@ const embedding = @import("../../sdk/blocks/embedding.zig");
 const add_norm = @import("../../sdk/blocks/norms/add_norm.zig");
 const fused_act = @import("../../sdk/blocks/mlp/fused_activations.zig");
 const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
+const qmv_cuda = @import("../../sdk/blocks/qmm/qmv_cuda.zig");
 const device = @import("../../mlx/device.zig");
 const rope_scaled = @import("../../sdk/blocks/rope/scaled.zig");
 const lower_table = @import("lower_table.zig");
@@ -339,7 +340,8 @@ fn project(parent: *Graph, l: *const Linear, x: A) !A {
     var g = parent.scope();
     defer g.deinit();
     const y = if (l.scales) |sca|
-        try g.qmm(x, l.w, sca, l.biases, @intCast(l.group_size), @intCast(l.bits))
+        // The CFG batch is 2 rows: on CUDA the rows kernel reads each weight once where stock qmm tiles.
+        if (try qmv_cuda.qmm(x, l.w, sca, l.biases, l.bits, l.group_size, g.s)) |r| try g.adopt(r) else try g.qmm(x, l.w, sca, l.biases, @intCast(l.group_size), @intCast(l.bits))
     else
         try g.matmul(x, try g.transpose(l.w, &.{ 1, 0 }));
     return parent.keep(if (l.bias) |b| try g.add(y, b) else y);
