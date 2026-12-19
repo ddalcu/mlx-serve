@@ -34,6 +34,19 @@ const Finish = struct {
     details: ?[]const u8 = null,
 };
 
+/// The two halves of the request-invariant chunk frame, written ONCE for
+/// `writeSSEChunk` and `ChunkFramer.init` alike — both emitters share these
+/// literals, so the head cannot drift. `chunk_head_fmt` carries the `data: `
+/// SSE prefix because the framer composes the whole event; the one-shot
+/// writer slices it off at comptime. `created` stays a per-chunk argument:
+/// the framer re-reads the clock per event exactly as `sendSSEChunk` did.
+const chunk_head_fmt =
+    \\data: {{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":
+;
+const chunk_mid_fmt =
+    \\,"model":"{s}","system_fingerprint":"mlx-serve","choices":[{{"index":0,"delta":{{
+;
+
 fn writeSSEChunk(
     w: *std.Io.Writer,
     chat_id: i64,
@@ -45,9 +58,9 @@ fn writeSSEChunk(
     timings_json: ?[]const u8,
     extras: ChunkExtras,
 ) std.Io.Writer.Error!void {
-    try w.print(
-        \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","system_fingerprint":"mlx-serve","choices":[{{"index":0,"delta":{{
-    , .{ chat_id, created, model_name });
+    try w.print(chunk_head_fmt["data: ".len..], .{chat_id});
+    try w.print("{d}", .{created});
+    try w.print(chunk_mid_fmt, .{model_name});
     try writeDeltaAndTail(w, delta, finish, usage_json, timings_json, extras);
 }
 
@@ -174,13 +187,9 @@ pub const ChunkFramer = struct {
             .out = .init(allocator),
         };
         errdefer framer.deinit();
-        try framer.out.writer.print(
-            \\data: {{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":
-        , .{chat_id});
+        try framer.out.writer.print(chunk_head_fmt, .{chat_id});
         framer.head = try framer.out.toOwnedSlice();
-        try framer.out.writer.print(
-            \\,"model":"{s}","system_fingerprint":"mlx-serve","choices":[{{"index":0,"delta":{{
-        , .{model_name});
+        try framer.out.writer.print(chunk_mid_fmt, .{model_name});
         framer.mid = try framer.out.toOwnedSlice();
         return framer;
     }
@@ -212,6 +221,9 @@ pub const ChunkFramer = struct {
         logHttpSseData(event["data: ".len .. event.len - "\n\n".len]);
         try stream.writeAllNoFlush(event);
         try stream.flush();
+        // A one-off large chunk (big tool-call args) must not pin the stream's
+        // scratch at its peak — drop back to the old 4 KiB stack budget.
+        if (self.out.writer.buffer.len > 4096) self.out.shrinkRetainingCapacity(4096);
     }
 };
 
@@ -260,6 +272,7 @@ pub const TextChunkFramer = struct {
         logHttpSseData(event["data: ".len .. event.len - "\n\n".len]);
         try stream.writeAllNoFlush(event);
         try stream.flush();
+        if (self.out.writer.buffer.len > 4096) self.out.shrinkRetainingCapacity(4096);
     }
 };
 
@@ -322,8 +335,7 @@ pub fn sendSSEPrefillProgressChunk(
 
     out.writer.print(
         \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","system_fingerprint":"mlx-serve","choices":[],"prompt_progress":{{"total":{d},"cache":{d},"processed":{d},"time_ms":{d}
-    ,
-        .{ chat_id, nowSecs(stream.io), model_name, total, cached, processed, time_ms },
+        , .{ chat_id, nowSecs(stream.io), model_name, total, cached, processed, time_ms },
     ) catch return error.OutOfMemory;
     // Close prompt_progress, then the frame's root object: two explicit appends,
     // so no escaped-brace question hangs over the literal above.
