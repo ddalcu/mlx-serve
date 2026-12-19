@@ -318,11 +318,6 @@ jobs:
           cp lib/mlx/lib/*.dylib "$STAGING/lib/"
           cp lib/mlx/lib/mlx.metallib "$STAGING/lib/"
 
-          # WebP libraries for vision pipeline
-          WEBP_LIB="$(brew --prefix webp)/lib"
-          [ -f "$WEBP_LIB/libwebp.dylib" ] && cp "$WEBP_LIB/libwebp.dylib" "$STAGING/lib/"
-          [ -f "$WEBP_LIB/libsharpyuv.dylib" ] && cp "$WEBP_LIB/libsharpyuv.dylib" "$STAGING/lib/"
-
           # libllama (llama.cpp GGUF engine) — single self-contained dylib staged
           # by scripts/fetch-llama.sh, install-name @rpath/libllama.dylib.
           [ -f "lib/llama/lib/libllama.dylib" ] && cp "lib/llama/lib/libllama.dylib" "$STAGING/lib/"
@@ -349,18 +344,6 @@ jobs:
           # Add @loader_path to libmlx.dylib's rpath so its @rpath/libjaccl.dylib (and any
           # future @rpath sibling deps) resolves to the same lib/ dir we just populated.
           install_name_tool -add_rpath @loader_path "$STAGING/lib/libmlx.dylib" 2>/dev/null || true
-
-          # Fix webp rpaths
-          if [ -f "$STAGING/lib/libwebp.dylib" ]; then
-            install_name_tool -change \
-              "$(otool -L "$STAGING/mlx-serve" | grep libwebp | awk '{print $1}')" \
-              @executable_path/lib/libwebp.dylib \
-              "$STAGING/mlx-serve" 2>/dev/null || true
-            install_name_tool -change \
-              "$(otool -L "$STAGING/lib/libwebp.dylib" | grep libsharpyuv | awk '{print $1}')" \
-              @loader_path/libsharpyuv.dylib \
-              "$STAGING/lib/libwebp.dylib" 2>/dev/null || true
-          fi
 
           for lib in "$STAGING/lib/"*.dylib; do
             [ -f "$lib" ] && codesign --force --options runtime --sign "$SIGNING_IDENTITY" "$lib"
@@ -450,11 +433,6 @@ jobs:
           cp lib/mlx/lib/*.dylib "$CONTENTS/Frameworks/"
           cp lib/mlx/lib/mlx.metallib "$CONTENTS/Frameworks/"
 
-          # WebP libraries for vision pipeline
-          WEBP_LIB="$(brew --prefix webp)/lib"
-          [ -f "$WEBP_LIB/libwebp.dylib" ] && cp "$WEBP_LIB/libwebp.dylib" "$CONTENTS/Frameworks/"
-          [ -f "$WEBP_LIB/libsharpyuv.dylib" ] && cp "$WEBP_LIB/libsharpyuv.dylib" "$CONTENTS/Frameworks/"
-
           # libllama (llama.cpp GGUF engine) — single self-contained dylib staged
           # by scripts/fetch-llama.sh, install-name @rpath/libllama.dylib.
           [ -f "lib/llama/lib/libllama.dylib" ] && cp "lib/llama/lib/libllama.dylib" "$CONTENTS/Frameworks/"
@@ -502,18 +480,6 @@ jobs:
           # Add @loader_path to libmlx.dylib's rpath so its @rpath/libjaccl.dylib (and any other
           # @rpath sibling deps mlx introduces) resolves to the bundled Frameworks dir.
           install_name_tool -add_rpath @loader_path "$CONTENTS/Frameworks/libmlx.dylib" 2>/dev/null || true
-
-          # Fix webp rpaths
-          if [ -f "$CONTENTS/Frameworks/libwebp.dylib" ]; then
-            install_name_tool -change \
-              "$(otool -L "$CONTENTS/MacOS/mlx-serve" | grep libwebp | awk '{print $1}')" \
-              "@executable_path/../Frameworks/libwebp.dylib" \
-              "$CONTENTS/MacOS/mlx-serve" 2>/dev/null || true
-            install_name_tool -change \
-              "$(otool -L "$CONTENTS/Frameworks/libwebp.dylib" | grep libsharpyuv | awk '{print $1}')" \
-              "@loader_path/libsharpyuv.dylib" \
-              "$CONTENTS/Frameworks/libwebp.dylib" 2>/dev/null || true
-          fi
 
           # MLXCore loads the Ybrid frameworks via @rpath/Ybrid*.framework; point
           # @rpath at the bundled Frameworks dir (SwiftPM's dev rpath into
