@@ -708,6 +708,7 @@ const Codec = struct {
             errdefer freeBlocks(a, blocks, loaded);
             for (blocks, 0..) |*b, i| {
                 b.w8 = @splat(null);
+                b.mx = @splat(null);
                 try b.load(g, w, bp, i, dt);
                 loaded += 1;
             }
