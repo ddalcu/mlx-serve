@@ -849,12 +849,18 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         _ = mlx.mlx_array_free(h);
         h = back;
     }
-    if (ctx.capture_stream_all != null or ctx.capture_hidden != null or ctx.capture_hidden_all != null) try self.hcFlush(&h, batch, seq_len, &pending);
+    // A one-token tail can capture the stream produced by the fused mixer. Flushing separately rounds it twice.
+    if (ctx.capture_stream_all != null or (self.sequence_rows != 1 and (ctx.capture_hidden != null or ctx.capture_hidden_all != null))) try self.hcFlush(&h, batch, seq_len, &pending);
     ctx.moe_seq_offset.* += @intCast(seq_len);
     dt.end(h);
     prof.report(seq_len, @as(usize, @intCast(offset)) + @as(usize, @intCast(seq_len)), ctx.capture_ssm_seq, cfg.num_hidden_layers - cfg.attnCacheLayerCount(), cfg.attnCacheLayerCount());
     Qwen4AttnProf.flush(seq_len, @as(usize, @intCast(offset)) + @as(usize, @intCast(seq_len)));
     if (ctx.capture_stream_all) |target| _ = mlx.mlx_array_set(target, h);
+    const mix = try self.hcReadPending(&h, &self.qwen4_mixer, batch, seq_len, &pending);
+    errdefer _ = mlx.mlx_array_free(mix.mixed);
+    defer if (mix.inj.ctx != null) {
+        _ = mlx.mlx_array_free(mix.inj);
+    };
     // On this arch the spec "hidden" IS the pre-mixer stream: the MTP head
     // consumes `[B, L, hc*hidden]`, never the mixed 2560 (vLLM/SGLang).
     if (ctx.capture_hidden) |target| {
@@ -870,11 +876,9 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     }
     if (ctx.capture_hidden_all) |target_all| _ = mlx.mlx_array_set(target_all, h);
 
-    const mix = try self.hcReadPending(&h, &self.qwen4_mixer, batch, seq_len, &pending);
     // The function-scope errdefer reads `h` at unwind time, so surrender the handle where it is released.
     _ = mlx.mlx_array_free(h);
     h = .{ .ctx = null };
-    if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
     const final = mix.mixed;
     if (self.config.dflash_bound) if (ctx.capture_layers) |cl| {
         const n_cap = layerCap(cfg.num_hidden_layers);
@@ -883,7 +887,6 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         }
     };
     if (ctx.skip_lm_head) return final;
-    errdefer _ = mlx.mlx_array_free(final);
     const logits = try self.lmHeadProject(final);
     _ = mlx.mlx_array_free(final);
     return logits;

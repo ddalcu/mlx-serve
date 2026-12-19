@@ -834,7 +834,7 @@ pub fn affineBatch(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: ml
     const cap: c_int = if (mlx.cudaComputeCapability(.minor) == 1) 6 else 1;
     if (expert) {
         if (bits != 4 or mlx.mlx_array_dtype(ids.?) != .uint32) return null;
-    } else if (!(bits == 6 and width < 8) and !(bits == 8 and width <= cap)) return null;
+    } else if (width >= 8 or (bits != 6 and bits != 8)) return null;
     if (sc.ctx == null or bi.ctx == null or (group != 64 and group != 128)) return null;
     if (mlx.mlx_array_dtype(w) != .uint32 or mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(sc) != .bfloat16 or mlx.mlx_array_dtype(bi) != .bfloat16) return null;
     const xs = mlx.getShape(x);
@@ -844,7 +844,10 @@ pub fn affineBatch(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: ml
     const k = xs[2];
     const n = ws[ws.len - 2];
     const m = xs[0] * xs[1];
-    if (m < 1 or k <= 0 or @rem(k, 512) != 0 or n < 8 or @rem(n, 8) != 0) return null;
+    // Eight-bit columns in full 128-wide tiles switch to SM80 GEMM earlier.
+    if (bits == 8 and width > cap and @rem(n, 128) == 0) return null;
+    const stride: c_int = if (expert) 512 else 256;
+    if (m < 1 or k <= 0 or @rem(k, stride) != 0 or n < 8 or @rem(n, 8) != 0) return null;
     if (!std.mem.eql(c_int, ws[0 .. ws.len - 1], ss[0 .. ss.len - 1]) or ss[ss.len - 1] * @as(c_int, @intCast(group)) != k or ws[ws.len - 1] * 32 != k * @as(c_int, @intCast(bits))) return null;
     if (expert and (xs[1] != 1 or !std.mem.eql(c_int, mlx.getShape(ids.?), &.{m}))) return null;
     // Sparse runs are cheaper to visit by row. Long runs amortize a binary search per expert.
