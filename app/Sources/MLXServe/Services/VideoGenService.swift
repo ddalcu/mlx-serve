@@ -1514,6 +1514,20 @@ final class VideoGenService: ObservableObject {
         ai.markAsFinished()
     }
 
+    // MARK: - History shelf
+
+    /// Show a previously generated clip in the preview (the view's phase
+    /// observer swaps the player onto it). A file that has vanished (user
+    /// cleaned the folder) is pruned from the shelf instead.
+    func showHistoryItem(_ path: String) {
+        guard !isRunning else { return }
+        if FileManager.default.fileExists(atPath: path) {
+            setPhase(.completed(path: path), for: generationSeq)
+        } else {
+            recent.removeAll { $0 == path }
+        }
+    }
+
     // MARK: - Private
 
     private func insertRecent(_ path: String) {

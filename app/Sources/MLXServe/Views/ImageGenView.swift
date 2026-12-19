@@ -145,6 +145,12 @@ struct ImageGenView: View {
 
             VStack(spacing: 12) {
                 previewArea
+                MediaHistoryShelf(
+                    paths: service.recent,
+                    currentPath: shownPath,
+                    showsThumbnail: true,
+                    onSelect: { service.showHistoryItem($0) }
+                )
                 outputFolderLink
             }
             .padding(16)
@@ -941,6 +947,12 @@ struct ImageGenView: View {
             }
             .font(.app(.callout))
         }
+    }
+
+    /// The path the preview is showing, so its shelf row can be lit.
+    private var shownPath: String? {
+        if case .completed(let path) = service.phase { return path }
+        return nil
     }
 
     private var previewArea: some View {

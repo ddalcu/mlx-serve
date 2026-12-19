@@ -162,8 +162,7 @@ struct VideoGenView: View {
         .onChange(of: customHeightText) { _, _ in guard !hydrating else { return }; clampFramesToRAM(); persist() }
         .onChange(of: service.phase) { _, phase in
             if case .completed(let path) = phase {
-                player = AVPlayer(url: URL(fileURLWithPath: path))
-                player?.play()
+                play(path)
             }
             // Load/unload just happened (or a cancel left the model resident)
             // — reflect it in the residency row right away.
@@ -227,6 +226,20 @@ struct VideoGenView: View {
 
             VStack(spacing: 12) {
                 previewArea
+                MediaHistoryShelf(
+                    paths: service.recent,
+                    currentPath: shownPath,
+                    icon: "film",
+                    onSelect: { path in
+                        guard !service.isRunning else { return }
+                        // A phase CHANGE already swaps the player (the observer
+                        // above); picking the item already shown does not, so
+                        // that click restarts it here.
+                        let alreadyShown = service.phase == .completed(path: path)
+                        service.showHistoryItem(path)
+                        if alreadyShown { play(path) }
+                    }
+                )
                 outputFolderLink
             }
             .padding(16)
@@ -2428,6 +2441,18 @@ struct VideoGenView: View {
                     .help("Estimated from measured runs and this Mac's GPU. Actual time varies with what else is using the GPU.")
             }
         }
+    }
+
+    /// The path the preview is showing, so its shelf row can be lit.
+    private var shownPath: String? {
+        if case .completed(let path) = service.phase { return path }
+        return nil
+    }
+
+    /// Point the preview player at a clip: a fresh generation or a shelf pick.
+    private func play(_ path: String) {
+        player = AVPlayer(url: URL(fileURLWithPath: path))
+        player?.play()
     }
 
     private var previewArea: some View {
