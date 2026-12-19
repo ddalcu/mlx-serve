@@ -27,8 +27,8 @@
 #   MLX_BACKEND=omarchy MLX_SOURCE=<staged tree> MLX_BUILD_DIR=<existing cmake build> ./scripts/build-mlx-linux.sh
 #
 # MLX_BUILD_DIR (optional) points at a cmake build dir of MLX_SOURCE (e.g. the
-# wheel build's mlx.core dir); the just-built `mlx` target is then installed
-# from it instead of recompiling. MLX_COMMIT / MLX_VERSION (optional) are
+# wheel build's mlx.core dir); its `mlx` target is brought up to date and installed
+# from it (an incremental build, not a full one). MLX_COMMIT / MLX_VERSION (optional) are
 # stamped into lib/mlx/.version for `mlx-serve --version`.
 set -euo pipefail
 
@@ -142,6 +142,19 @@ if [[ "$MLX_BACKEND" == cuda ]]; then
   else
     git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-cuda-qmm-short-k-prefetch.patch"
   fi
+  # A checkout holding an older revision of the row-stride patch must stop the build.
+  apply_exact() {
+    if git -C "$MLX_SOURCE" apply -p1 --reverse --check "$ROOT/patches/$1" 2>/dev/null; then
+      echo "   $1: already applied"
+    elif git -C "$MLX_SOURCE" apply -p1 --check "$ROOT/patches/$1" 2>/dev/null; then
+      git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/$1"
+    else
+      echo "ERROR: $MLX_SOURCE holds another revision of $1; reset it to the pinned commit" >&2
+      exit 1
+    fi
+  }
+  echo "== patch mlx: CUDA matmul takes a row-padded operand's stride as cuBLAS's leading dimension"
+  apply_exact mlx-cuda-matmul-row-stride.patch
 fi
 
 # The omarchy tree carries this merged already; only the pinned upstream source needs it.
@@ -157,6 +170,8 @@ fi
 # ── 1. Build + install libmlx (shared, omarchy Vulkan backend) ──────────
 if [[ -n "${MLX_BUILD_DIR:-}" ]]; then
   echo "== install mlx from existing build: $MLX_BUILD_DIR"
+  # The sources may have just been patched: bring the target up to date first, so the stamp names what is installed.
+  cmake --build "$MLX_BUILD_DIR" --target mlx --parallel "$(nproc)"
   cmake --install "$MLX_BUILD_DIR" --prefix "$WORK/mlx-prefix" >/dev/null
 else
   echo "== configure mlx ($MLX_BACKEND): $MLX_SOURCE"
