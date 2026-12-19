@@ -346,6 +346,31 @@ final class UpdateCheckerTests: XCTestCase {
         }
     }
 
+    // MARK: - Menu-bar badge
+
+    /// The dot appears for a found update and nothing else. An empty release
+    /// check must leave the menu bar exactly as it was.
+    func testUpdateBadgeShowsOnlyWhenAnUpdateIsAvailable() {
+        XCTAssertFalse(UpdateBadge.shouldShow(available: nil))
+        let update = AppUpdate(
+            version: "26.9.0",
+            tagName: "v26.9.0",
+            dmgURL: URL(string: "https://example.com/MLX-Serve.dmg")!,
+            releaseNotes: "",
+            releasePageURL: nil)
+        XCTAssertTrue(UpdateBadge.shouldShow(available: update))
+    }
+
+    /// The dot has to stay a dot: a diameter wider than the 18pt menu-bar icon
+    /// would cover the status glyph, and an offset past the radius would park
+    /// it off the icon entirely.
+    func testUpdateBadgeGeometryStaysInsideTheMenuBarIcon() {
+        XCTAssertGreaterThan(UpdateBadge.diameter, 0)
+        XCTAssertLessThanOrEqual(UpdateBadge.diameter, 8)
+        XCTAssertLessThanOrEqual(abs(UpdateBadge.offset.width), UpdateBadge.diameter / 2)
+        XCTAssertLessThanOrEqual(abs(UpdateBadge.offset.height), UpdateBadge.diameter / 2)
+    }
+
     @MainActor
     private func withStubbedRelease(status: Int, body: Data, _ run: () async throws -> Void) async throws {
         let keys = [UpdateChecker.lastCheckKey, UpdateChecker.lastReleaseKey]
