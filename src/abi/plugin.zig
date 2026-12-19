@@ -1438,6 +1438,9 @@ pub const DistHooks = extern struct {
 pub const LayerWeight = enum(u8) { mlp_gate, mlp_up, mlp_down, gdn_qkv, gdn_z };
 
 pub const WeightHooks = extern struct {
+    /// The smallest table the loader admits: a plugin built before `loaded_resident_bytes` loads and reads it as absent.
+    pub const min_size: u32 = @offsetOf(WeightHooks, "loaded_resident_bytes");
+
     size: u32 = @sizeOf(WeightHooks),
     /// After the weights load: folds, narrows, residents.
     transform: ?*const fn (m: *anyopaque) callconv(.c) Verdict = null,
@@ -1448,6 +1451,15 @@ pub const WeightHooks = extern struct {
     /// The bytes a load of the pack at `model_dir` holds resident, from `shards` (the safetensors bytes its index
     /// names) and the load's `settings_json` (`LoadCtx.settings_json`); null = `shards`.
     resident_bytes: ?*const fn (p: *const Parsed, model_dir: Str, settings_json: Str, shards: u64, out: *u64) callconv(.c) Verdict = null,
+    /// Post-load resident weight bytes of loaded module `m`, given the pre-load `shards` bill; null = `shards`.
+    /// Read through `loadedResidentBytes`.
+    loaded_resident_bytes: ?*const fn (m: *anyopaque, shards: u64) callconv(.c) u64 = null,
+
+    pub fn loadedResidentBytes(w: *const WeightHooks, m: *anyopaque, shards: u64) u64 {
+        if (w.size < @offsetOf(WeightHooks, "loaded_resident_bytes") + @sizeOf(@FieldType(WeightHooks, "loaded_resident_bytes"))) return shards;
+        const f = w.loaded_resident_bytes orelse return shards;
+        return f(m, shards);
+    }
 };
 
 // ── The table ──
@@ -1702,4 +1714,21 @@ test "abi plugin: KvView.packedVerify honours packed_reads, packed_verify, and t
     try testing.expect(!v.packedVerify());
     v.packed_reads = true;
     try testing.expect(v.packedVerify());
+}
+
+test "abi plugin: WeightHooks.loadedResidentBytes honours size gate, null, and hook return" {
+    const H = struct {
+        fn less(_: *anyopaque, shards: u64) callconv(.c) u64 {
+            return shards -| 12;
+        }
+    };
+    var dummy: u8 = 0;
+    var w: WeightHooks = .{ .loaded_resident_bytes = &H.less };
+    // Bar: full struct invokes the hook; null or a shorter older struct returns shards unchanged.
+    try testing.expectEqual(@as(u64, 88), w.loadedResidentBytes(&dummy, 100));
+    w.loaded_resident_bytes = null;
+    try testing.expectEqual(@as(u64, 100), w.loadedResidentBytes(&dummy, 100));
+    w.loaded_resident_bytes = &H.less;
+    w.size = @offsetOf(WeightHooks, "loaded_resident_bytes");
+    try testing.expectEqual(@as(u64, 100), w.loadedResidentBytes(&dummy, 100));
 }

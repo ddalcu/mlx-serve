@@ -265,13 +265,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // leaks in — then re-pin and re-decide so the hot-cache clamp and the forward read the
     // measured width.
     const resident_delta = mlxActiveBytes() -| live_before;
-    // Lazy weights under-read the delta (unmaterialized arrays hold nothing yet): a non-streamed pack's
-    // resident can never come out under its on-disk bytes, so floor there. A streamed bank is exempt —
-    // resident under the pack's size is its whole point.
-    params.config.measured_resident = if (params.config.caps().streamed_weights)
-        resident_delta
-    else
-        @max(resident_delta, model_bytes);
+    const streamed_weights = params.config.caps().streamed_weights;
+    const loaded_model_bytes = if (streamed_weights) model_bytes else plugin_driver.loadedResidentBytes(xfm_ptr, model_bytes);
+    const resident_floor = if (streamed_weights) 0 else loaded_model_bytes;
+    params.config.measured_resident = measuredResidentBytes(streamed_weights, resident_delta, resident_floor);
     params.config.pinned_prefill_chunk = 0;
     // The served bound re-decides only when this load decided it: a remembered record keeps
     // its number — a reload's context never moves with the memory of that moment (#1365).
@@ -281,7 +278,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const epoch = params.entry.served.epoch;
         params.entry.served = .{ .epoch = epoch };
     }
-    try decideServedContext(params, model_bytes, declined);
+    try decideServedContext(params, loaded_model_bytes, declined);
 
     served_context.logDecided(params.entry.id, &params.entry.served);
 
@@ -1032,9 +1029,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             params.tokenize_cache_entries,
         );
     }
-    // Commit the same validated weight estimate used by the eviction gate
-    // and preflight (zero means no disk estimate), plus a GPU-resident n-gram table.
-    const bytes_resident = committedTextBytes(model_bytes, params.config) + pleTableBill(sch.io, params.config, model_bytes);
+    // Commit the post-load weight bill (after any plugin in-RAM packing) plus a GPU-resident n-gram table.
+    const bytes_resident = committedResidentBytes(streamed_weights, model_bytes, loaded_model_bytes, params.config) + pleTableBill(sch.io, params.config, model_bytes);
 
     const bytes_live = mlxActiveBytes() -| live_before;
 
@@ -1100,6 +1096,21 @@ fn mtpBill(sch: *Scheduler, params: anytype) struct { u64, u64 } {
     const mtp_bytes = mtpSidecarDiskBytes(sch.io, sch.allocator, params.model_dir, mtp_on);
     const coarse_bytes = if (mtp_on) mtpCoarseBytes(params.config, mtp_mod.hasMtpHead(sch.io, sch.allocator, params.model_dir)) else 0;
     return .{ mtp_bytes, coarse_bytes };
+}
+
+/// Post-load resident bytes billed to `measured_resident`: streamed banks keep `resident_delta` directly;
+/// non-streamed packs floor at the plugin's post-load `resident_floor` so lazy loads do not under-bill while
+/// exact in-RAM packing savings remain spendable by `sizedResident` and `decideServedContext`.
+pub fn measuredResidentBytes(streamed: bool, resident_delta: u64, resident_floor: u64) u64 {
+    if (streamed) return resident_delta;
+    return @max(resident_delta, resident_floor);
+}
+
+/// Post-load weight bill committed to `ModelRegistry.markReadyLocked` (and exposed via `/v1/models` `bytes_resident`):
+/// streamed banks keep their pre-load disk/slot bill (`model_bytes`); non-streamed packs adopt `loaded_bytes`
+/// from `WeightHooks.loaded_resident_bytes` so exact in-RAM packing savings reach registry accounting too.
+pub fn committedResidentBytes(streamed: bool, model_bytes: u64, loaded_bytes: u64, config: *const model_mod.ModelConfig) u64 {
+    return committedTextBytes(if (streamed) model_bytes else loaded_bytes, config);
 }
 
 /// The served context of an MLX load, before the plugin opens: from static inputs (the model's own resident bill
@@ -1457,4 +1468,26 @@ test "installRetainedCpuState: persists DFlash drafter_ctx_bytes_per_token acros
     cfg3.drafter_ctx_bytes_per_token = expected;
     installRetainedCpuState(&entry, .{ .config = cfg3, .tok = null, .chat_config = null }, null);
     try testing.expectEqual(@as(u64, 0), entry.config.?.drafter_ctx_bytes_per_token);
+}
+
+test "load: measuredResidentBytes credits lowered plugin resident floor while keeping lazy-load floor" {
+    const model_bytes: u64 = 300 << 30;
+    const packed_floor: u64 = 288 << 30;
+    // Bar: non-streamed load floors at resident_floor (model_bytes or plugin post-load floor); streamed stays exempt.
+    try testing.expectEqual(model_bytes, measuredResidentBytes(false, 100 << 30, model_bytes));
+    try testing.expectEqual(packed_floor, measuredResidentBytes(false, packed_floor, packed_floor));
+    try testing.expectEqual(packed_floor, measuredResidentBytes(false, 100 << 30, packed_floor));
+    try testing.expectEqual(model_bytes - (6 << 30), measuredResidentBytes(false, model_bytes - (6 << 30), packed_floor));
+    try testing.expectEqual(@as(u64, 40 << 30), measuredResidentBytes(true, 40 << 30, packed_floor));
+}
+
+test "load: committedResidentBytes credits lowered plugin loaded bytes to registry bytes_resident while preserving streamed and fallback bills" {
+    const cfg: model_mod.ModelConfig = .{ .num_hidden_layers = 40, .hidden_size = 7168 };
+    const model_bytes: u64 = 185_651_073_712;
+    const packed_bytes: u64 = model_bytes - (6_059 << 20);
+    // Bar: non-streamed registry commit uses lowered loaded_bytes; streamed keeps model_bytes; zero falls back to config estimate.
+    try testing.expectEqual(packed_bytes, committedResidentBytes(false, model_bytes, packed_bytes, &cfg));
+    try testing.expectEqual(model_bytes, committedResidentBytes(false, model_bytes, model_bytes, &cfg));
+    try testing.expectEqual(model_bytes, committedResidentBytes(true, model_bytes, packed_bytes, &cfg));
+    try testing.expectEqual(@as(u64, 40 * 7168 * 16), committedResidentBytes(false, 0, 0, &cfg));
 }

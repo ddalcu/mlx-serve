@@ -123,6 +123,12 @@ pub fn positionsOf(xfm: *const Transformer) Positions {
     return b.positions;
 }
 
+/// The plugin's post-load resident weight floor (`WeightHooks.loaded_resident_bytes`); `model_bytes` when absent.
+pub fn loadedResidentBytes(xfm: *const Transformer, model_bytes: u64) u64 {
+    const b = xfm.plugin orelse return model_bytes;
+    return b.table.weights.loadedResidentBytes(b.model, model_bytes);
+}
+
 /// A tensor the engine's vision encoder reads: the shared tower names, and DeepSeek-V4.1's own (`vision.`,
 /// `aligner.`, `image_*`), which the shared filter does not name.
 fn towerKey(config: *const ModelConfig, key: []const u8) bool {
@@ -3773,4 +3779,28 @@ test "plugin driver forward routes through DistHooks.serve when dist_peer is set
     defer _ = mlx.mlx_array_free(logits);
     try t.expectEqual(@as(u32, 1), rm.dist_stage1_calls);
     try t.expectEqual(@as(u32, 1), rm.direct_calls);
+}
+
+test "plugin driver: loadedResidentBytes delegates through WeightHooks.loaded_resident_bytes" {
+    const H = struct {
+        fn packedFloor(mp: *anyopaque, shards: u64) callconv(.c) u64 {
+            const saved: *const u64 = @ptrCast(@alignCast(mp));
+            return shards -| saved.*;
+        }
+        const cache: abi.CacheHooks = .{};
+        const weights_with: abi.WeightHooks = .{ .loaded_resident_bytes = &packedFloor };
+        const weights_none: abi.WeightHooks = .{};
+        const table_with: abi.ModelTable = .{ .name = .of("t"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = &cache, .weights = &weights_with };
+        const table_none: abi.ModelTable = .{ .name = .of("t"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = &cache, .weights = &weights_none };
+    };
+    var saved: u64 = 12 << 30;
+    var xfm: Transformer = undefined;
+    xfm.plugin = null;
+    // Bar: legacy or unhooked plugins return model_bytes; a plugin declaring the hook returns its post-load floor.
+    try std.testing.expectEqual(@as(u64, 300 << 30), loadedResidentBytes(&xfm, 300 << 30));
+    var b: Bound = .{ .table = &H.table_none, .model = &saved };
+    xfm.plugin = &b;
+    try std.testing.expectEqual(@as(u64, 300 << 30), loadedResidentBytes(&xfm, 300 << 30));
+    b.table = &H.table_with;
+    try std.testing.expectEqual(@as(u64, 288 << 30), loadedResidentBytes(&xfm, 300 << 30));
 }
