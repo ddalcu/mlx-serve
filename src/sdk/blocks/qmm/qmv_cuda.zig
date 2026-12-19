@@ -172,7 +172,9 @@ test "qmv_cuda: no worse than stock quantized_matmul against f32 truth (bf16 + f
         var wd = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(wd);
         try mlx.check(mlx.mlx_astype(&wd, w32, dt, s));
-        for ([_]u32{ 4, 8 }) |bits| for ([_]u32{ 32, 64, 128 }) |gs| {
+        for ([_][2]u32{ .{ 4, 32 }, .{ 4, 64 }, .{ 4, 128 }, .{ 8, 32 }, .{ 8, 64 }, .{ 8, 128 } }) |bg| {
+            const bits = bg[0];
+            const gs = bg[1];
             var qv = mlx.mlx_vector_array_new();
             defer _ = mlx.mlx_vector_array_free(qv);
             try mlx.check(mlx.mlx_quantize(&qv, wd, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{ .ctx = null }, s));
