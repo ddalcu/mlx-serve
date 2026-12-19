@@ -36,13 +36,21 @@ pub const Setting = union(enum) {
         };
     }
 
-    /// The setting in a load's settings JSON (`stream_experts`); null when off or absent.
-    pub fn parse(settings_json: []const u8) ?Setting {
+    /// The setting in a load's settings JSON (`stream_experts`); propagates `OutOfMemory` instead of failing open.
+    pub fn parseStrict(a: std.mem.Allocator, settings_json: []const u8) error{OutOfMemory}!?Setting {
         if (settings_json.len == 0) return null;
-        const parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, settings_json, .{}) catch return null;
+        const parsed = std.json.parseFromSlice(std.json.Value, a, settings_json, .{}) catch |e| switch (e) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
         defer parsed.deinit();
         if (parsed.value != .object) return null;
         return of(parsed.value.object.get("stream_experts") orelse return null);
+    }
+
+    /// The setting in a load's settings JSON (`stream_experts`); null when off or absent.
+    pub fn parse(settings_json: []const u8) ?Setting {
+        return parseStrict(std.heap.page_allocator, settings_json) catch null;
     }
 
     /// Slot rows per routed layer of `n_experts`.
@@ -146,4 +154,11 @@ test "streamed: the stream_experts setting is true or a row count, a quarter of 
     try std.testing.expectEqual(@as(u32, 64), (Setting{ .on = {} }).slotRows(256));
     try std.testing.expectEqual(@as(u32, 1), (Setting{ .on = {} }).slotRows(2));
     try std.testing.expectEqual(@as(u32, 8), (Setting{ .rows = 300 }).slotRows(8));
+}
+
+test "streamed: Setting.parseStrict propagates OOM while ignoring malformed JSON" {
+    // Bar: allocator failure surfaces `error.OutOfMemory` instead of silently disabling streaming.
+    try std.testing.expectEqual(@as(?Setting, .on), try Setting.parseStrict(std.testing.allocator, "{\"stream_experts\":true}"));
+    try std.testing.expectEqual(@as(?Setting, null), try Setting.parseStrict(std.testing.allocator, "{bad json"));
+    try std.testing.expectError(error.OutOfMemory, Setting.parseStrict(std.testing.failing_allocator, "{\"stream_experts\":true}"));
 }

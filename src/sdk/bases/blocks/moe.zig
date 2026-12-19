@@ -556,6 +556,31 @@ pub fn routedSum(w: *const Moe.Weights, parent: *Graph, x: Array, inds: Array, s
     return parent.keep((try routedExperts(w, &t, x, .{ .inds = inds, .scores = scores }, null, null, null)).sum);
 }
 
+/// Standalone routed sum over `s` (for trunks outside `sdk/bases` that borrow a bound streamed `Moe.Weights`).
+pub fn forwardRoutedStreamed(w: *const Moe.Weights, a: std.mem.Allocator, s: ops.Stream, x: Array, inds: Array, scores: Array) !Array {
+    var g = Graph.init(a, s);
+    defer g.deinit();
+    return g.escape(try routedSum(w, &g, x, inds, scores));
+}
+
+/// One compact slot bank holding a streamed call's experts and each routed pair's remapped row index.
+pub const CallBank = struct { banks: [3]Bank, inds: Array };
+
+/// Fetches a streamed trunk call's experts into a single compact bank owned by `g`; null when the distinct experts
+/// exceed one fetch (`routed.max_call_experts`) so the caller falls back to `forwardRoutedStreamed`.
+pub fn fetchCallBank(w: *const Moe.Weights, g: *Graph, inds: Array) !?CallBank {
+    const st = &(w.streamed orelse return null);
+    if (st.routed.math != .trunk) return null;
+    if (w.gate.expert_scale.ctx != null or w.up.expert_scale.ctx != null) return error.StreamedExpertScales;
+    if (mlx.mlx_array_size(inds) > routed.max_call_ids) return null;
+    const ids = try hostIds(g, inds);
+    defer g.a.free(ids);
+    if (ids.len == 0 or distinctCount(ids) > routed.max_call_experts) return null;
+    const sl = try fetchSlots(w, st, ids);
+    const sh = ops.shape(inds);
+    return try callBank(g, &sl, sh);
+}
+
 const Summed = struct { sum: Array, shared_fused: bool };
 
 /// The routed experts' sum; `shared_fused` when the kernel added the shared expert (`shared_down`) itself. `slots`: `w`'s
@@ -970,7 +995,7 @@ const SlotCall = struct { sl: *const Slots, n: usize };
 
 /// The routes `inds` as host expert ids (owned by `g.a`).
 fn hostIds(g: *Graph, inds: Array) ![]u16 {
-    const host = try g.astype(inds, .uint32);
+    const host = try g.contiguous(try g.astype(inds, .uint32));
     try mlx.check(mlx.mlx_array_eval(host));
     const n = mlx.mlx_array_size(host);
     if (n > routed.max_call_ids) return error.StreamedCallTooWide;
@@ -1098,7 +1123,7 @@ fn slotArms(w: *const Moe.Weights, g: *Graph, x: Array, r: Routed, sl: *const Sl
 
 /// One bank holding the call's experts and each pair's row in it (`shape`: the routes'): the slot bank itself when
 /// every pair sits in one, else the call's slots gathered from their banks (a pair's rows are a copy of its slot's).
-fn callBank(g: *Graph, sl: *const Slots, shape: []const c_int) !struct { banks: [3]Bank, inds: Array } {
+fn callBank(g: *Graph, sl: *const Slots, shape: []const c_int) !CallBank {
     const n = sl.kind.len;
     const first = sl.kind[0];
     const one = for (sl.kind) |k| {
