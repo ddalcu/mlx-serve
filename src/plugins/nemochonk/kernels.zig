@@ -1639,7 +1639,16 @@ pub const CLAMPED_RELU2_SOURCE: [:0]const u8 =
     \\  const float v = float(z[base + i]);
     \\  float y = 0.0f;
     \\  if (v > 0.0f) {
-    \\    const float c = C * metal::precise::tanh(v * inv_C);
+    \\    float c = C * metal::precise::tanh(v * inv_C);
+    \\    if constexpr (metal::is_same_v<OutT, bfloat>) {
+    \\      c = float(bfloat(c));
+    \\      // Count BF16 subnormal steps directly so float flush-to-zero cannot erase the square.
+    \\      if (c < 0x1p-63f) {
+    \\        const float ulps = (c * 0x1p66f) * (c * 0x1p67f);
+    \\        out[base + i] = as_type<bfloat>(ushort(rint(ulps)));
+    \\        continue;
+    \\      }
+    \\    }
     \\    y = c * c;
     \\  } else if (v != v) {
     \\    y = v;
@@ -1660,7 +1669,7 @@ fn getClampedRelu2Kernel() !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
-/// Fused `relu(C * tanh(z.f32 / C))^2` cast to `out_dt` in one Metal dispatch (any tensor shape).
+/// Only BF16 output rounds the scaled tanh before the square.
 pub fn clampedRelu2(sc: *Scope, z: Array, clamp_scale: f32, out_dt: mlx.mlx_dtype) !Array {
     const sh = mlx.getShape(z);
     var total_i64: i64 = 1;
@@ -1703,9 +1712,39 @@ pub fn clampedRelu2(sc: *Scope, z: Array, clamp_scale: f32, out_dt: mlx.mlx_dtyp
     const zf = if (mlx.mlx_array_dtype(z) == .float32) z else try sc.astype(z, .float32);
     const scaled = try sc.mulS(zf, 1.0 / clamp_scale);
     const clamped = try sc.mulS(try sc.tanh(scaled), clamp_scale);
+    if (out_dt == .bfloat16) {
+        const rounded = try sc.astype(clamped, .bfloat16);
+        return squareBf16(sc, try sc.relu(rounded));
+    }
     const pos = try sc.relu(clamped);
     const sq = try sc.mul(pos, pos);
     return if (out_dt == .float32) sq else sc.astype(sq, out_dt);
+}
+
+fn squareBf16(sc: *Scope, x: Array) !Array {
+    // Some backends multiply BF16 via F32 with flush-to-zero. Probe the CPU and GPU separately.
+    const Cache = struct {
+        var flushes: [2]?bool = @splat(null);
+    };
+    const device_idx = @intFromBool(mlx.streamOnGpuDevice(sc.s));
+    if (Cache.flushes[device_idx] == null) {
+        const tiny = try sc.scalarLike(x, 0x1p-64);
+        const probe = try sc.mul(tiny, tiny);
+        try mlx.check(mlx.mlx_array_eval(probe));
+        const bits = mlx.mlx_array_data_bfloat16(probe) orelse return error.NullArrayData;
+        Cache.flushes[device_idx] = bits[0] == 0;
+    }
+    if (!Cache.flushes[device_idx].?) return sc.mul(x, x);
+
+    // Mask before scaling so large values and NaNs never reach the integer conversion.
+    var g = @import("../../mlx/ops.zig").Graph.init(sc.a, sc.s);
+    defer g.deinit();
+    const small = try g.less(x, try g.scalar(0x1p-63, .float32));
+    const c = try g.where(small, x, try g.scalar(0, .float32));
+    const ulps = try g.mul(try g.mulScalar(c, 0x1p66), try g.mulScalar(c, 0x1p67));
+    const rounded = try g.call(mlx.mlx_round, .{ ulps, 0 });
+    const sub = try g.call(mlx.mlx_view, .{ try g.astype(rounded, .uint16), .bfloat16 });
+    return sc.keep(g.escape(try g.where(small, sub, try g.mul(x, x))));
 }
 
 pub const RMS_NORM_GATED_POST_SOURCE: [:0]const u8 =
@@ -2292,10 +2331,60 @@ test "nemochonk kernels: wideReadRms and wideWrite match exact reference across 
     }
 }
 
-test "nemochonk kernels: clampedRelu2 and rmsNormGatedPost match exact reference" {
+fn expectBf16Relu2(s: mlx.mlx_stream) !void {
+    const spec = @import("../../sdk/testing/kernel_contract/spec.zig");
+    var sc = Scope.init(testing.allocator, s);
+    defer sc.deinit();
+    const n = 1 << 16;
+    const words = try testing.allocator.alloc(u16, n);
+    defer testing.allocator.free(words);
+    for (words, 0..) |*w, i| w.* = @intCast(i);
+    const z = try sc.keep(mlx.mlx_array_new_data(words.ptr, &.{n}, 1, .bfloat16));
+    const y = try clampedRelu2(&sc, z, 16, .bfloat16);
+    try testing.expectEqual(.bfloat16, mlx.mlx_array_dtype(y));
+    try testing.expectEqual(words.len, mlx.mlx_array_size(y));
+    try mlx.check(mlx.mlx_array_eval(y));
+    const got = mlx.mlx_array_data_bfloat16(y) orelse return error.NullArrayData;
+    var mismatches: usize = 0;
+    for (words, got[0..n]) |bits, actual| {
+        const x = spec.fromBf16(bits);
+        if (std.math.isNan(x)) {
+            try testing.expect(std.math.isNan(spec.fromBf16(actual)));
+            continue;
+        }
+        const clamp = spec.toBf16(16 * std.math.tanh(x / 16));
+        const r: f64 = @max(spec.fromBf16(clamp), 0);
+        const square = r * r;
+        // Keep the oracle independent of the host's F32 flush mode.
+        const want: u16 = if (square < 0x1p-126)
+            @intFromFloat(std.c.rint(square * 0x1p133))
+        else
+            spec.toBf16(@floatCast(square));
+        if (actual == want) continue;
+        if (mismatches == 0) std.debug.print("BF16 input 0x{x}: expected 0x{x}, got 0x{x}\n", .{ bits, want, actual });
+        mismatches += 1;
+    }
+    try testing.expectEqual(0, mismatches);
+}
+
+test "nemochonk kernels: clampedRelu2 on every BF16 input on CPU" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    try expectBf16Relu2(s);
+}
+
+test "nemochonk kernels: clampedRelu2 on every BF16 input on GPU" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    try expectBf16Relu2(s);
+}
+
+test "nemochonk kernels: clampedRelu2 and rmsNormGatedPost match exact reference" {
+    if (mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
     const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
 
     // 1. clampedRelu2 across arbitrary 3D shape (incl. negative, zero, extreme positive values)
     {
@@ -2323,7 +2412,8 @@ test "nemochonk kernels: clampedRelu2 and rmsNormGatedPost match exact reference
         try testing.expect(maxAbsDiff(gf, rf) < 1e-4);
 
         const got_bf = try clampedRelu2(&sc, z_bf, 16.0, .bfloat16);
-        const ref_bf = try sc.astype(ref_f32, .bfloat16);
+        const ref_pos_bf = try sc.relu(try sc.astype(ref_c, .bfloat16));
+        const ref_bf = try sc.mul(ref_pos_bf, ref_pos_bf);
         const gb = try hostF32(a, got_bf, s);
         defer a.free(gb);
         const rb = try hostF32(a, ref_bf, s);
