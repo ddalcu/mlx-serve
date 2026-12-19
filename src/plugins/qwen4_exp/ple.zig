@@ -528,7 +528,7 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
     const flat_shape = [_]c_int{ batch, seq_len, hc * hidden };
     // Prefill and batched verify widths: compiled kernels norm the gated value and run the conv tail, so the
     // gated value `gv` is never stored; small serial decode/verify keeps the op chain.
-    const fused = batch * seq_len >= PLE_TAIL_FUSED_ROWS and self.compiled_ple_gvn != null and self.compiled_ple_tail != null;
+    const fused = (if (self.sequence_rows != 0) self.sequence_rows else batch * seq_len) >= PLE_TAIL_FUSED_ROWS and self.compiled_ple_gvn != null and self.compiled_ple_tail != null;
     var gv = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gv);
     var gvn = mlx.mlx_array_new();
