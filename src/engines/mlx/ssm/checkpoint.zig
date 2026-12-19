@@ -22,6 +22,7 @@ const ssmSnapshot = @import("entry.zig").ssmSnapshot;
 const ssmSnapshotDeinit = @import("entry.zig").ssmSnapshotDeinit;
 const ssmLiveAux = @import("group.zig").ssmLiveAux;
 const ssmMaterializeLive = @import("group.zig").ssmMaterializeLive;
+const ssmGroupFlushVerifyRollback = @import("group.zig").ssmGroupFlushVerifyRollback;
 const abi = @import("../../../abi/plugin.zig");
 const CheckpointSink = @import("../kv/cache_ops.zig").CheckpointSink;
 const materializedOwnedCopy = @import("../../../mlx/array.zig").materializedOwnedCopy;
@@ -76,6 +77,11 @@ pub fn captureSsmCheckpoint(
     pos: usize,
     s: mlx.mlx_stream,
 ) !SSMCheckpoint {
+    if (ssm_entries.len > 0) {
+        if (ssm_entries[0].group) |g| {
+            if (g.hasPendingVerify()) try ssmGroupFlushVerifyRollback(s, g);
+        }
+    }
     const layers = try allocator.alloc(SSMCacheEntrySnapshot, ssm_entries.len);
     var built: usize = 0;
     errdefer {

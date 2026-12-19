@@ -1,4 +1,4 @@
-//! Fused Metal kernels for ACE-Step v1.5 (Oobleck VAE + DiT).
+//! Fused Metal kernels for ACE-Step v1.5 (Oobleck VAE + DiT); the Snakes take sdk's CUDA twins on CUDA.
 //!
 //! Keeps every kernel strictly within M1..M5 limits (tg <= 256 threads, <= 16 KB tg_bytes) and falls back cleanly
 //! when called off GPU or on non-standard shapes (e.g. tiny conformance fixtures).
@@ -6,6 +6,7 @@
 const std = @import("std");
 const kernelSource = @import("../../mlx/kernels.zig").source;
 const mlx = @import("../../mlx/ffi.zig");
+const oobleck = @import("../../sdk/blocks/vae/oobleck.zig");
 
 const S = mlx.mlx_stream;
 
@@ -17,6 +18,10 @@ pub const DIT_RES_NORM_SOURCE = kernelSource("plugins/acestep/kernels/dit_res_no
 pub const DIT_QKV_ROPE_SOURCE = kernelSource("plugins/acestep/kernels/dit_qkv_rope.metal");
 pub const DIT_HEAD_NORM_SOURCE = kernelSource("plugins/acestep/kernels/dit_head_norm.metal");
 pub const SLIDING_ATTN_SOURCE = kernelSource("plugins/acestep/kernels/sliding_attn.metal");
+const DIT_ADALN_CUDA = kernelSource("plugins/acestep/kernels/dit_adaln.cu");
+const DIT_RES_NORM_CUDA = kernelSource("plugins/acestep/kernels/dit_res_norm.cu");
+const DIT_QKV_ROPE_CUDA = kernelSource("plugins/acestep/kernels/dit_qkv_rope.cu");
+const DIT_HEAD_NORM_CUDA = kernelSource("plugins/acestep/kernels/dit_head_norm.cu");
 
 pub const SNAKE_TSTEP: c_int = 16;
 
@@ -39,6 +44,54 @@ fn newKernel(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0
     return k;
 }
 
+var adaln_cuda: ?mlx.mlx_fast_cuda_kernel = null;
+var res_norm_cuda: ?mlx.mlx_fast_cuda_kernel = null;
+var qkv_rope_cuda: ?mlx.mlx_fast_cuda_kernel = null;
+var head_norm_cuda: ?mlx.mlx_fast_cuda_kernel = null;
+
+/// The DiT kernels' CUDA twins run where Metal's do not. Without them the fallback's f32 `1.0` promotes the
+/// stream to f32 after layer 0, which the Mac never does (its kernels keep it bf16) and which doubles every
+/// elementwise pass on CUDA.
+fn ditCuda(s: S) bool {
+    return !mlx.metalKernelsAvailable() and mlx.cudaAvailable() and mlx.streamOnGpuDevice(s);
+}
+
+const CudaInt = struct { [*:0]const u8, c_int };
+
+/// One launch of a DiT twin: outputs of `out_shapes` in `dt`, `grid` and `tg` in threads, `T` = `dt`.
+fn cudaRun(slot: *?mlx.mlx_fast_cuda_kernel, name: [*:0]const u8, in_names: []const [*:0]const u8, out_names: []const [*:0]const u8, src: [*:0]const u8, ins: []const mlx.mlx_array, out_shapes: []const []const c_int, dt: mlx.mlx_dtype, grid: [3]c_int, tg: [3]c_int, ints: []const CudaInt, outs: []mlx.mlx_array, s: S) !void {
+    if (slot.* == null) {
+        const iv = mlx.mlx_vector_string_new_data(in_names.ptr, in_names.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const ov = mlx.mlx_vector_string_new_data(out_names.ptr, out_names.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const k = mlx.mlx_fast_cuda_kernel_new(name, iv, ov, src, "", true, 0);
+        if (k.ctx == null) return error.CudaKernelCreateFailed;
+        slot.* = k;
+    }
+    const cfg = mlx.mlx_fast_cuda_kernel_config_new();
+    defer mlx.mlx_fast_cuda_kernel_config_free(cfg);
+    for (out_shapes) |sh| try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(cfg, sh.ptr, sh.len, dt));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(cfg, grid[0], grid[1], grid[2]));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(cfg, tg[0], tg[1], tg[2]));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    for (ints) |kv| try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
+    const iv = mlx.mlx_vector_array_new_data(ins.ptr, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_cuda_kernel_apply(&ov, slot.*.?, iv, cfg, s));
+    var got: usize = 0;
+    errdefer for (outs[0..got]) |o| {
+        _ = mlx.mlx_array_free(o);
+    };
+    for (outs, 0..) |*o, i| {
+        o.* = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(o, ov, i));
+        got += 1;
+    }
+}
+
 fn isFloat16Or32(dt: mlx.mlx_dtype) bool {
     return dt == .bfloat16 or dt == .float16 or dt == .float32;
 }
@@ -53,6 +106,7 @@ pub fn snakeTg(c4: c_int) [2]c_int {
 /// Fused `snakeBetaLog` on `[1, L, C]` (channels-last, `C % 4 == 0`), computed in f32 and rounded to `x`'s dtype.
 /// Optionally adds `bias` `[C]` before activation (`conv1 + bias + snake`). Returns null if ineligible.
 pub fn snakeBetaLog(x: mlx.mlx_array, log_alpha: mlx.mlx_array, log_beta: mlx.mlx_array, bias: ?mlx.mlx_array, s: S) !?mlx.mlx_array {
+    if (!mlx.metalKernelsAvailable()) return oobleck.snakeBetaLog(x, log_alpha, log_beta, bias, s);
     if (!mlx.streamIsGpu(s)) return null;
     const sh = mlx.getShape(x);
     if (sh.len != 3 or sh[0] != 1 or sh[1] <= 0 or sh[2] <= 0 or @rem(sh[2], 4) != 0) return null;
@@ -94,6 +148,10 @@ pub const SnakeResOut = struct { sum: mlx.mlx_array, y: mlx.mlx_array };
 
 /// Fused `sum = res + (x + bias); y = snakeBetaLog(sum)` in one dispatch.
 pub fn snakeResBetaLog(res: mlx.mlx_array, x: mlx.mlx_array, bias: ?mlx.mlx_array, log_alpha: mlx.mlx_array, log_beta: mlx.mlx_array, s: S) !?SnakeResOut {
+    if (!mlx.metalKernelsAvailable()) {
+        const r = try oobleck.snakeResBetaLog(res, x, bias, log_alpha, log_beta, s) orelse return null;
+        return .{ .sum = r.sum, .y = r.y };
+    }
     if (!mlx.streamIsGpu(s)) return null;
     const sh = mlx.getShape(x);
     if (sh.len != 3 or sh[0] != 1 or sh[1] <= 0 or sh[2] <= 0 or @rem(sh[2], 4) != 0) return null;
@@ -215,7 +273,8 @@ pub fn normTg(d: c_int) struct { tg: c_int, max_it: c_int } {
 
 /// Fused AdaLN: `rmsNorm(x, norm_w, eps) * (1 + (tbl[scale_slot] + proj[scale_slot])) + (tbl[shift_slot] + proj[shift_slot])`.
 pub fn ditAdaLn(x: mlx.mlx_array, norm_w: mlx.mlx_array, tbl: mlx.mlx_array, proj: mlx.mlx_array, eps: f32, has_mod: bool, shift_slot: c_int, scale_slot: c_int, s: S) !?mlx.mlx_array {
-    if (!mlx.streamIsGpu(s)) return null;
+    const cuda = ditCuda(s);
+    if (!cuda and !mlx.streamIsGpu(s)) return null;
     const sh = mlx.getShape(x);
     if (sh.len != 3 or sh[0] != 1 or sh[1] <= 0 or sh[2] <= 0 or @rem(sh[2], 4) != 0) return null;
     const dt = mlx.mlx_array_dtype(x);
@@ -223,6 +282,14 @@ pub fn ditAdaLn(x: mlx.mlx_array, norm_w: mlx.mlx_array, tbl: mlx.mlx_array, pro
     if (mlx.mlx_array_dtype(norm_w) != dt or mlx.mlx_array_dtype(tbl) != dt or mlx.mlx_array_dtype(proj) != dt) return null;
     const nt = normTg(sh[2]);
     if (nt.max_it > 8) return null;
+
+    if (cuda) {
+        const eps_c = mlx.mlx_array_new_float(eps);
+        defer _ = mlx.mlx_array_free(eps_c);
+        var out: [1]mlx.mlx_array = undefined;
+        try cudaRun(&adaln_cuda, "msv_ace_dit_adaln", &.{ "x", "norm_w", "tbl", "proj", "eps" }, &.{"y"}, DIT_ADALN_CUDA, &.{ x, norm_w, tbl, proj, eps_c }, &.{sh}, dt, .{ nt.tg, sh[1], 1 }, .{ nt.tg, 1, 1 }, &.{ .{ "TG", nt.tg }, .{ "MAX_IT", nt.max_it }, .{ "HAS_MOD", @intFromBool(has_mod) }, .{ "SHIFT_SLOT", shift_slot }, .{ "SCALE_SLOT", scale_slot } }, &out, s);
+        return out[0];
+    }
 
     if (adaln_kernel == null) {
         adaln_kernel = try newKernel("msv_ace_dit_adaln", &.{ "x", "norm_w", "tbl", "proj", "eps" }, &.{"y"}, DIT_ADALN_SOURCE);
@@ -272,7 +339,8 @@ pub fn ditResNorm(
     scale_slot: c_int,
     s: S,
 ) !?ResNormOut {
-    if (!mlx.streamIsGpu(s)) return null;
+    const cuda = ditCuda(s);
+    if (!cuda and !mlx.streamIsGpu(s)) return null;
     const sh = mlx.getShape(x);
     if (sh.len != 3 or sh[0] != 1 or sh[1] <= 0 or sh[2] <= 0 or @rem(sh[2], 4) != 0) return null;
     const dt = mlx.mlx_array_dtype(x);
@@ -280,6 +348,14 @@ pub fn ditResNorm(
     if (mlx.mlx_array_dtype(h) != dt or mlx.mlx_array_dtype(norm_w) != dt or mlx.mlx_array_dtype(gate_tbl) != dt or mlx.mlx_array_dtype(mod_tbl) != dt or mlx.mlx_array_dtype(proj) != dt) return null;
     const nt = normTg(sh[2]);
     if (nt.max_it > 8) return null;
+
+    if (cuda) {
+        const eps_c = mlx.mlx_array_new_float(eps);
+        defer _ = mlx.mlx_array_free(eps_c);
+        var out: [2]mlx.mlx_array = undefined;
+        try cudaRun(&res_norm_cuda, "msv_ace_dit_res_norm", &.{ "h", "x", "norm_w", "gate_tbl", "mod_tbl", "proj", "eps" }, &.{ "h_out", "y" }, DIT_RES_NORM_CUDA, &.{ h, x, norm_w, gate_tbl, mod_tbl, proj, eps_c }, &.{ sh, sh }, dt, .{ nt.tg, sh[1], 1 }, .{ nt.tg, 1, 1 }, &.{ .{ "TG", nt.tg }, .{ "MAX_IT", nt.max_it }, .{ "HAS_GATE", @intFromBool(has_gate) }, .{ "GATE_SLOT", gate_slot }, .{ "HAS_MOD", @intFromBool(has_mod) }, .{ "SHIFT_SLOT", shift_slot }, .{ "SCALE_SLOT", scale_slot } }, &out, s);
+        return .{ .h = out[0], .y = out[1] };
+    }
 
     if (res_norm_kernel == null) {
         res_norm_kernel = try newKernel("msv_ace_dit_res_norm", &.{ "h", "x", "norm_w", "gate_tbl", "mod_tbl", "proj", "eps" }, &.{ "h_out", "y" }, DIT_RES_NORM_SOURCE);
@@ -330,12 +406,25 @@ pub const QkvOut = struct { q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array
 
 /// Fused Q/K/V head-split + Q/K per-head RMSNorm + half-split RoPE (`head_dim = 128`).
 pub fn ditQkvRope(y: mlx.mlx_array, qn: mlx.mlx_array, kn: mlx.mlx_array, inv_freq: mlx.mlx_array, heads: c_int, kv_heads: c_int, eps: f32, s: S) !?QkvOut {
-    if (!mlx.streamIsGpu(s)) return null;
+    const cuda = ditCuda(s);
+    if (!cuda and !mlx.streamIsGpu(s)) return null;
     const sh = mlx.getShape(y);
     if (sh.len != 3 or sh[0] != 1 or sh[1] <= 0 or sh[2] != (heads + 2 * kv_heads) * 128) return null;
     const dt = mlx.mlx_array_dtype(y);
     if (dt != .bfloat16 and dt != .float16) return null;
     if (mlx.mlx_array_dtype(qn) != dt or mlx.mlx_array_dtype(kn) != dt) return null;
+
+    if (cuda) {
+        const l = sh[1];
+        const slots = heads + 2 * kv_heads;
+        const eps_c = mlx.mlx_array_new_float(eps);
+        defer _ = mlx.mlx_array_free(eps_c);
+        const qs = [_]c_int{ 1, heads, l, 128 };
+        const ks = [_]c_int{ 1, kv_heads, l, 128 };
+        var out: [3]mlx.mlx_array = undefined;
+        try cudaRun(&qkv_rope_cuda, "msv_ace_dit_qkv_rope", &.{ "y", "qn", "kn", "inv_freq", "eps" }, &.{ "q", "k", "vo" }, DIT_QKV_ROPE_CUDA, &.{ y, qn, kn, inv_freq, eps_c }, &.{ &qs, &ks, &ks }, dt, .{ 256 * @divTrunc(slots + 7, 8), l, 1 }, .{ 256, 1, 1 }, &.{ .{ "H", heads }, .{ "KV", kv_heads } }, &out, s);
+        return .{ .q = out[0], .k = out[1], .v = out[2] };
+    }
 
     if (qkv_rope_kernel == null) {
         qkv_rope_kernel = try newKernel("msv_ace_dit_qkv_rope", &.{ "y", "qn", "kn", "inv_freq", "eps" }, &.{ "q", "k", "vo" }, DIT_QKV_ROPE_SOURCE);
@@ -371,12 +460,22 @@ pub fn ditQkvRope(y: mlx.mlx_array, qn: mlx.mlx_array, kn: mlx.mlx_array, inv_fr
 
 /// Fused cross-attention Q head-split + per-head RMSNorm (`head_dim = 128`): `[1, L, H*128]` → `[1, H, L, 128]`.
 pub fn ditHeadNorm(y: mlx.mlx_array, qn: mlx.mlx_array, heads: c_int, eps: f32, s: S) !?mlx.mlx_array {
-    if (!mlx.streamIsGpu(s)) return null;
+    const cuda = ditCuda(s);
+    if (!cuda and !mlx.streamIsGpu(s)) return null;
     const sh = mlx.getShape(y);
     if (sh.len != 3 or sh[0] != 1 or sh[1] <= 0 or sh[2] != heads * 128) return null;
     const dt = mlx.mlx_array_dtype(y);
     if (dt != .bfloat16 and dt != .float16) return null;
     if (mlx.mlx_array_dtype(qn) != dt) return null;
+
+    if (cuda) {
+        const eps_c = mlx.mlx_array_new_float(eps);
+        defer _ = mlx.mlx_array_free(eps_c);
+        const qs = [_]c_int{ 1, heads, sh[1], 128 };
+        var out: [1]mlx.mlx_array = undefined;
+        try cudaRun(&head_norm_cuda, "msv_ace_dit_head_norm", &.{ "y", "qn", "eps" }, &.{"q"}, DIT_HEAD_NORM_CUDA, &.{ y, qn, eps_c }, &.{&qs}, dt, .{ 256 * @divTrunc(heads + 7, 8), sh[1], 1 }, .{ 256, 1, 1 }, &.{.{ "H", heads }}, &out, s);
+        return out[0];
+    }
 
     if (head_norm_kernel == null) {
         head_norm_kernel = try newKernel("msv_ace_dit_head_norm", &.{ "y", "qn", "eps" }, &.{"q"}, DIT_HEAD_NORM_SOURCE);
@@ -631,8 +730,9 @@ test "acestep kernels: ditAdaLn, ditResNorm, ditQkvRope, ditHeadNorm, and slidin
         try testing.expect(try w8a8.relRms(got_hn, qnorm, s) < 5e-3);
     }
 
-    // 3. slidingAttn vs MLX sdpa with slidingBandMask (ragged T=333, W=128, GQA H=32 KV=8)
-    {
+    // 3. slidingAttn vs MLX sdpa with slidingBandMask (ragged T=333, W=128, GQA H=32 KV=8); Metal only, CUDA
+    // keeps MLX's masked SDPA.
+    if (mlx.metalKernelsAvailable()) {
         const T_len: c_int = 333;
         const H: c_int = 32;
         const KV: c_int = 8;

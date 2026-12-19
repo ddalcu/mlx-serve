@@ -26,7 +26,6 @@ const discovery = @import("../registry/discovery.zig");
 const plugin_served = @import("plugin/served.zig");
 const plugin_engine = @import("plugin/engine.zig");
 const stb = @import("stb");
-const webp = @import("webp");
 
 const Conn = server_mod.Conn;
 

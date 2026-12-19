@@ -88,6 +88,7 @@ pub fn gatherExpertMm(res: *mlx.mlx_array, x: mlx.mlx_array, w: mlx.mlx_array, s
         const prefill_cuda = @import("moe_prefill_cuda.zig");
         const cuda_fmt: ?prefill_cuda.Format = switch (mode) {
             .nvfp4 => .nvfp4,
+            .mxfp4 => .mxfp4,
             .mxfp8 => .mxfp8,
             else => null,
         };
