@@ -305,6 +305,19 @@ pub fn ssmSnapshotBackoff(want_ssm_cp: bool, prefix_len: usize, restored: bool) 
     return SSM_SNAPSHOT_BACKOFF;
 }
 
+/// The holdback pays only where a `Caps.folds_prompt_tail` model can absorb it:
+/// its folded last chunk carries the tail rows in the same prefill-shaped
+/// forward and files the backoff checkpoint from inside. A model that can't
+/// fold sends the held-back span through the seq<32 verify-shaped path, whose
+/// kernel tilings drift from the chunked-prefill ones far enough to flip a
+/// greedy near-tie (#1772: cache-on cold answer 136 vs 17). Off-fold the tail
+/// stays in the chunk loop — the always-on snapshot lands at the prompt end,
+/// where the next turn's match can't reach it, a ~stride-token fallback.
+pub fn ssmTailBackoffFor(folds_tail: bool, want_ssm_cp: bool, prefix_len: usize, restored: bool) usize {
+    if (!folds_tail) return 0;
+    return ssmSnapshotBackoff(want_ssm_cp, prefix_len, restored);
+}
+
 /// Under `longCtxGated` the chunk loop lays dense checkpoint anchors every 8192
 /// through the first 65536, whatever stride the request coarsened to (#794): a
 /// deep entry's grid then always answers `highestSsmPosAtOrBelow` for a fork
@@ -1036,6 +1049,20 @@ test "ssmSnapshotBackoff: engages only under checkpointing and past the backoff 
     // (seq >= 32 turns it into a "prefill" costing ~450ms of eval bubbles):
     // tail = backoff + 1 <= 31.
     try testing.expect(SSM_SNAPSHOT_BACKOFF + 1 < 32);
+}
+
+test "ssmTailBackoffFor: only a tail-folding model holds the span back" {
+    // folds_prompt_tail (NAX): unchanged — the folded last chunk carries the
+    // tail and files the backoff checkpoint from inside the forward.
+    try testing.expectEqual(SSM_SNAPSHOT_BACKOFF, ssmTailBackoffFor(true, true, 8192, false));
+    try testing.expectEqual(SSM_SNAPSHOT_BACKOFF, ssmTailBackoffFor(true, true, SSM_SNAPSHOT_BACKOFF + 1, true));
+    try testing.expectEqual(@as(usize, 0), ssmTailBackoffFor(true, false, 8192, false));
+    // No fold: zero — a held-back tail would ride the seq<32 verify-shaped
+    // path whose tilings drift from chunked prefill (greedy flips, #1772).
+    // The tail stays in the chunk loop; the snapshot lands at the prompt end.
+    try testing.expectEqual(@as(usize, 0), ssmTailBackoffFor(false, true, 8192, false));
+    try testing.expectEqual(@as(usize, 0), ssmTailBackoffFor(false, true, 8192, true));
+    try testing.expectEqual(@as(usize, 0), ssmTailBackoffFor(false, true, SSM_SNAPSHOT_BACKOFF + 1, true));
 }
 
 test "effectiveSsmCheckpointStride: checkpointing never sub-divides the prefill chunk (dense AND MoE)" {

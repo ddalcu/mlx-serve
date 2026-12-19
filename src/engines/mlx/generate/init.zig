@@ -58,6 +58,7 @@ const sampleTokenLazy = @import("../sampling/lazy.zig").sampleTokenLazy;
 const shouldCheckpointSsmPrefill = @import("prefill_chunk.zig").shouldCheckpointSsmPrefill;
 const ssmCapturePos = @import("prefill_chunk.zig").ssmCapturePos;
 const ssmSnapshotBackoff = @import("prefill_chunk.zig").ssmSnapshotBackoff;
+const ssmTailBackoffFor = @import("prefill_chunk.zig").ssmTailBackoffFor;
 const SSM_ROWS_ONE_SPAN_MAX = @import("prefill_chunk.zig").SSM_ROWS_ONE_SPAN_MAX;
 const WholePromptPlan = @import("prefill_chunk.zig").WholePromptPlan;
 const wholePromptPlan = @import("prefill_chunk.zig").wholePromptPlan;
@@ -411,10 +412,16 @@ pub fn initWithOptions(
 
     if (final_start > 0) {
         const prefix_len = prompt_ids.len - 1;
+        // The tail holdback exists so a folding model's last chunk can carry the
+        // tail and file the -30 checkpoint from inside the one forward. A model
+        // that can't fold forwards the held-back span through the seq<32
+        // verify-shaped path, whose tilings drift from the chunked-prefill ones
+        // far enough to flip a greedy near-tie (#1772) — off-fold the tail stays
+        // in the chunk loop and the always-on snapshot lands at the prompt end.
         const snapshot_backoff = if (options.prefill_rows != null and ssm_cp_offset > 0 and want_state_cp and prefix_len <= SSM_ROWS_ONE_SPAN_MAX)
             prefix_len
         else
-            ssmSnapshotBackoff(want_state_cp, prefix_len, ssm_cp_offset > 0);
+            ssmTailBackoffFor(fold_tail, want_state_cp, prefix_len, ssm_cp_offset > 0);
         const loop_end = prefix_len - snapshot_backoff;
         final_start = loop_end;
         // Per-chunk adaptive width: the first chunk runs the admitted width; every boundary
