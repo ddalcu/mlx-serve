@@ -346,6 +346,47 @@ final class UpdateCheckerTests: XCTestCase {
         }
     }
 
+    // MARK: - In-flight state
+
+    /// Both entry points share this: no check during a transfer, no install
+    /// during a check. Getting it wrong lets the check's reply overwrite the
+    /// phase mid-download.
+    func testIsBusyCoversEveryInFlightPhase() {
+        XCTAssertFalse(UpdateChecker.isBusy(.idle))
+        XCTAssertTrue(UpdateChecker.isBusy(.checking))
+        XCTAssertTrue(UpdateChecker.isBusy(.downloading(0.4)))
+        XCTAssertTrue(UpdateChecker.isBusy(.installing))
+        XCTAssertFalse(UpdateChecker.isBusy(.upToDate))
+        XCTAssertFalse(UpdateChecker.isBusy(.failed("offline")))
+    }
+
+    /// A check asked for while a download is running must leave the transfer
+    /// alone rather than switch the phase to `.checking` under it.
+    @MainActor
+    func testCheckDoesNotRunDuringADownload() async throws {
+        let checker = UpdateChecker()
+        checker.phase = .downloading(0.4)
+        ReleaseStub.lastURL = nil
+        try await withStubbedRelease(status: 200, body: releaseJSON(tag: "v99.1.0")) {
+            _ = await checker.check(userInitiated: true)
+            XCTAssertEqual(checker.phase, .downloading(0.4))
+            XCTAssertNil(ReleaseStub.lastURL, "no request should have been attempted")
+        }
+    }
+
+    /// An install asked for while a check is in flight must leave the check
+    /// alone rather than switch the phase to `.downloading` under it.
+    @MainActor
+    func testInstallDoesNotRunDuringACheck() async throws {
+        let update = try XCTUnwrap(try UpdateChecker.findUpdate(
+            inReleaseJSON: releaseJSON(tag: "v99.1.0"), currentVersion: "0.0.0"))
+        let checker = UpdateChecker()
+        checker.available = update
+        checker.phase = .checking
+        await checker.downloadAndInstall()
+        XCTAssertEqual(checker.phase, .checking)
+    }
+
     @MainActor
     private func withStubbedRelease(status: Int, body: Data, _ run: () async throws -> Void) async throws {
         let keys = [UpdateChecker.lastCheckKey, UpdateChecker.lastReleaseKey]

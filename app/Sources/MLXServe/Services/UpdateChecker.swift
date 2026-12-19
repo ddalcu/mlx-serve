@@ -55,6 +55,17 @@ final class UpdateChecker: ObservableObject {
     @Published var available: AppUpdate?
     @Published var phase: Phase = .idle
 
+    /// Whether the updater is mid-flight. ONE predicate for both entry points:
+    /// a check must not start during a download and an install must not start
+    /// during a check, or the in-flight reply overwrites `available` and
+    /// `phase` under the other's operation.
+    nonisolated static func isBusy(_ phase: Phase) -> Bool {
+        switch phase {
+        case .checking, .downloading, .installing: return true
+        case .idle, .upToDate, .failed: return false
+        }
+    }
+
     /// Invoked right before terminate+relaunch so the owner can stop the
     /// server child process (AppState wires `server.stop()` here).
     var willRelaunch: (() -> Void)?
@@ -258,6 +269,9 @@ final class UpdateChecker: ObservableObject {
     /// Each tick re-applies the persisted daily throttle, so the network is
     /// hit at most once per `autoCheckInterval` regardless of app relaunches.
     func startAutoCheck() {
+        // The Mac App Store updates the app itself; `check` refuses there, so a
+        // timer would only retry a no-op every six hours, forever.
+        guard BuildFeatures.current.selfUpdate else { return }
         // Never under the xctest host — unit tests must not touch the network.
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
         maybeAutoCheck()
@@ -285,10 +299,7 @@ final class UpdateChecker: ObservableObject {
         // downloads and swaps the bundle is forbidden (App Review 2.5.2). No
         // network check, no install path.
         guard BuildFeatures.current.selfUpdate else { return nil }
-        switch phase {
-        case .checking, .downloading, .installing: return available
-        default: break
-        }
+        guard !Self.isBusy(phase) else { return available }
         phase = .checking
         let beta = includePrereleases
         do {
@@ -321,10 +332,7 @@ final class UpdateChecker: ObservableObject {
     /// not-replaceable case (dev build) opens the DMG in Finder instead.
     func downloadAndInstall() async {
         guard let update = available else { return }
-        switch phase {
-        case .downloading, .installing: return
-        default: break
-        }
+        guard !Self.isBusy(phase) else { return }
         phase = .downloading(0)
         do {
             let dmg = try await download(update)
