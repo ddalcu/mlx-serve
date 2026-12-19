@@ -172,7 +172,7 @@ test "mlx pack: a fetch's slot rows hold each expert's nine parts as the pack's 
     const dir = try tmpPack(&tmp, &buf);
     var l = try Loaded.init(dir);
     defer l.deinit();
-    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2);
+    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2, .{});
     defer sw.close();
     try testing.expectEqual(@as(?u32, 0), sw.layerOf("model.layers.0.mlp"));
     try testing.expectEqual(@as(?u32, 1), sw.layerOf("model.layers.1.mlp"));
@@ -200,7 +200,7 @@ test "mlx pack: an MXFP4 pack (DeepSeek V4's release experts) streams each exper
         var nb: [600]u8 = undefined;
         try mlx.check(mlx.mlx_load_safetensors(&map, &meta, try std.fmt.bufPrintSentinel(&nb, "{s}/model.safetensors", .{dir}, 0), cpu));
     }
-    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2);
+    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2, .{});
     defer sw.close();
     try testing.expectEqual(@as(?u32, 1), sw.layerOf("language_model.layers.1.ffn"));
     var g = ops.Graph.init(testing.allocator, fixture.stream());
@@ -275,7 +275,7 @@ test "mlx pack: a pack opened on a CPU stream is refused by name (its reads land
     try writePack(dir);
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
-    try std.testing.expectError(error.StreamedNeedsGpuStream, streamed.Streamed.openPack(std.testing.allocator, dir, s, 2));
+    try std.testing.expectError(error.StreamedNeedsGpuStream, streamed.Streamed.openPack(std.testing.allocator, dir, s, 2, .{}));
 }
 
 test "mlx pack: three distinct expert geometries stream bit-exact and bill every geometry's scratch" {
@@ -314,7 +314,7 @@ test "mlx pack: three distinct expert geometries stream bit-exact and bill every
         try mlx.check(mlx.mlx_load_safetensors(&map, &mt, file.ptr, cpu));
     }
 
-    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2);
+    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2, .{});
     defer sw.close();
     var g = ops.Graph.init(testing.allocator, fixture.stream());
     defer g.deinit();

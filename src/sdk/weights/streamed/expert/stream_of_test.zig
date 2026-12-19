@@ -280,3 +280,58 @@ test "dsv41 bank contract: host slot rows of a bank of 4 records per routed id: 
     }
     try s.flush();
 }
+
+test "expert stream: the prefill shed halves a layer's prompt rows, keeps its pinned layer's, serves each slot its record, and grow restores" {
+    var layers = [_]MxBank.Layer{ MxBank.layerOf(256, 128), MxBank.layerOf(256, 128) };
+    const rec = layers[0].logical_bytes;
+    const n_experts: u32 = 24;
+    const image = try testing.allocator.alloc(u8, rec * n_experts * layers.len);
+    defer testing.allocator.free(image);
+    for (image, 0..) |*b, k| b.* = @truncate(k *% 2654435761 >> 9);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "experts.bin", .data = image });
+    var root: [512]u8 = undefined;
+    const path = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/experts.bin", .{root[0..try tmp.dir.realPath(testing.io, &root)]}, 0);
+    defer testing.allocator.free(path);
+    const fd = try contract.openUncached(path.ptr, null);
+    defer fd.close();
+    const bank: MxBank.Bank = .{ .layers = &layers, .n_experts = n_experts, .sidecar = fd, .record_bytes = rec };
+
+    const s = try MxStream.init(testing.allocator, &bank, .{ .rows = &.{ 4, 3 }, .max_route_ids = 8, .transient_rows = 8, .shed = .{ .div = 2, .pin_layers = 1 }, .pool = .{ .workers = 2, .staging_bytes = 65536, .tickets = 256 } });
+    defer s.deinit();
+    const full = [_]u32{ 4, 3 };
+    try s.grow(&full);
+    // The shed rows: layer 0 pinned at 4, layer 1 to ceil(3 / 2) = 2.
+    var shed_buf: [2]u32 = undefined;
+    const shed = s.shedRows(&shed_buf);
+    try testing.expectEqualSlices(u32, &.{ 4, 2 }, shed);
+    // A decode call lands layer 1's three residents.
+    {
+        const ids = [_]u16{ 0, 1, 2 };
+        const r = try s.serve(1, &ids);
+        try s.expectServed(r, &ids, image);
+        s.release(r);
+    }
+    // The shed: layer 0 untouched, layer 1's capacity and occupancy halved.
+    _ = try s.shrink(shed, .keep);
+    try testing.expectEqual(@as(u32, 4), s.layers[0].policy.capacity);
+    try testing.expectEqual(@as(u32, 2), s.layers[1].policy.capacity);
+    try testing.expect(s.layers[1].policy.occupancy <= 2);
+    // The shed pass still serves every slot its record, forgotten residents included.
+    {
+        const ids = [_]u16{ 0, 1, 2, 3 };
+        const r = try s.serve(1, &ids);
+        try s.expectServed(r, &ids, image);
+        s.release(r);
+    }
+    // The grow restores the decode rows: capacity and a re-admitted resident.
+    try s.grow(&full);
+    try testing.expectEqual(@as(u32, 3), s.layers[1].policy.capacity);
+    {
+        const ids = [_]u16{ 0, 1, 2 };
+        const r = try s.serve(1, &ids);
+        try s.expectServed(r, &ids, image);
+        s.release(r);
+    }
+}

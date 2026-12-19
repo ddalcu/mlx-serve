@@ -484,9 +484,10 @@ fn openBank(m: *Model, quant: ?*const outside.Format, ask: BankAsk, wired_margin
 /// A standard MLX pack's routed experts streamed as downloaded, at the slot rows the `stream_experts` setting names.
 fn openPackBank(m: *Model, dir: []const u8, ask: BankAsk, settings_json: []const u8) !void {
     if (comptime !streamed.built) return error.StreamedWeightsUnsupported;
-    const rows = (streamed.Setting.parse(settings_json) orelse return error.StreamedWeightsUnsupported).slotRows(m.cfg.num_experts);
+    const parsed = streamed.Setting.parse(settings_json) orelse return error.StreamedWeightsUnsupported;
+    const rows = parsed.setting.slotRows(m.cfg.num_experts);
     _ = mlx.mlx_synchronize(m.s);
-    var st = try streamed.Streamed.openPack(gpa, dir, m.s, rows);
+    var st = try streamed.Streamed.openPack(gpa, dir, m.s, rows, parsed.shed);
     errdefer st.close();
     m.bank = .{ .pack = st };
     m.bank_context = packBankContext(ask);
