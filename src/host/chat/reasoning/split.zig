@@ -23,6 +23,7 @@ const MISTRAL_THINK_CLOSE = @import("think_tags.zig").MISTRAL_THINK_CLOSE;
 const MISTRAL_TOOL_OPEN = @import("think_tags.zig").MISTRAL_TOOL_OPEN;
 const splitInklingChannels = @import("inkling.zig").splitInklingChannels;
 const splitHarmonyChannels = @import("harmony.zig").splitHarmonyChannels;
+const splitHarmonyChannelsVisible = @import("harmony.zig").splitHarmonyChannelsVisible;
 const splitMuseChannels = @import("muse.zig").splitMuseChannels;
 const streamContentLead = @import("stream_gate.zig").streamContentLead;
 
@@ -36,7 +37,7 @@ pub fn splitThinkBlock(text: []const u8, thinking: bool, opened_by_template: boo
 }
 
 pub fn splitThinkBlockFor(text: []const u8, thinking: bool, opened_by_template: bool, dialect: ?Dialect) ThinkSplit {
-    const split = splitThinkBlockKeepingMarkup(text, thinking, opened_by_template, dialect);
+    const split = splitThinkBlockInner(text, thinking, opened_by_template, dialect, false);
     const reasoning: ?[]const u8 = if (split.reasoning_content) |r| blk: {
         const t = trimLeakedToolMarkup(r);
         break :blk if (t.len > 0) t else null;
@@ -74,16 +75,21 @@ pub fn answerStopIndex(text: []const u8, from: usize, stop: []const u8, opened_b
     return null;
 }
 
-/// The split WITHOUT the leaked-markup cut — for the one caller that feeds the
-/// content back to `parseToolCalls` (the /v1/messages non-streaming path).
-/// Every arm below returns raw slices; the cut is applied ONCE in the wrapper
-/// above so a new arm cannot forget it.
+/// The split WITHOUT the leaked-markup cut — for callers that need the raw
+/// post-think text (no-tools passthrough or `content_for_tools`).
+/// Every arm below returns raw slices; the cut is applied ONCE in
+/// `splitThinkBlockFor` above so a new arm cannot forget it.
 pub fn splitThinkBlockKeepingMarkup(text: []const u8, thinking: bool, opened_by_template: bool, dialect: ?Dialect) ThinkSplit {
+    return splitThinkBlockInner(text, thinking, opened_by_template, dialect, true);
+}
+
+fn splitThinkBlockInner(text: []const u8, thinking: bool, opened_by_template: bool, dialect: ?Dialect, keep_markup: bool) ThinkSplit {
     // gpt_oss / harmony channel segments (`analysis` / `final` /
     // `commentary to=functions.X`). Keyed on `<|channel|>`; must run BEFORE
     // the muse arm, which shares the `<|message|>` marker.
     if (dialect == null or dialect == .harmony) {
-        if (splitHarmonyChannels(text)) |split| return split;
+        const maybe = if (keep_markup) splitHarmonyChannels(text) else splitHarmonyChannelsVisible(text);
+        if (maybe) |split| return split;
     }
     // Muse-Glimmer channel segments (`to=self` / `to=user` / tool). Keyed on
     // the `<|message|>` marker, minus harmony's `<|channel|>`; runs regardless

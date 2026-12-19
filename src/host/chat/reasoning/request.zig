@@ -1432,7 +1432,7 @@ test "resolveAtomicThink and splitNonStreamResponse: atomic boundaries, stops, d
             .text = "<|channel|>analysis<|message|>Need file<|end|><|start|>assistant<|channel|>commentary to=functions.read_file <|constrain|>json<|message|>{\"path\":\"a.txt\"}<|call|>",
             .want_name = "read_file",
             .want_arg = "{\"path\":\"a.txt\"}",
-            .want_preamble = "{\"path\":\"a.txt\"}",
+            .want_preamble = "",
         },
         .{
             .dialect = .harmony,
