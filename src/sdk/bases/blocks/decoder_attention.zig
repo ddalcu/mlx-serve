@@ -506,6 +506,13 @@ const DriveOut = struct { out: []f64, fires: u64 };
 /// hands the ctx a chain-shaped draft tree. `fires` counts the arm's launches
 /// in the forward, so an engaged case proves the arm ran rather than declined.
 fn driveAttention(comptime B: type, w: *const B.Weights, x: Array, rows: c_int, fused: ?bool, tree: bool, a: std.mem.Allocator, s: mlx.mlx_stream) !DriveOut {
+    return driveAttentionAt(B, w, x, rows, 64, fused, tree, a, s);
+}
+
+/// The driveAttention driver with a caller-chosen first position — the arm's
+/// live-KV bound is `position + rows`, so a large `position` exercises the
+/// >4096 ceiling without a real 4K context.
+fn driveAttentionAt(comptime B: type, w: *const B.Weights, x: Array, rows: c_int, position: u32, fused: ?bool, tree: bool, a: std.mem.Allocator, s: mlx.mlx_stream) !DriveOut {
     qk_norm_rope.qk_fused_override = fused;
     defer qk_norm_rope.qk_fused_override = null;
     const before = qk_norm_rope.qk_fused_fires;
@@ -540,7 +547,7 @@ fn driveAttention(comptime B: type, w: *const B.Weights, x: Array, rows: c_int, 
         .g = &g,
         .mode = if (rows > 1) .verify else .decode,
         .rows = rows,
-        .positions = &.{64},
+        .positions = &.{position},
         .caches = &handles,
         .cache_ops = &KVOps.ops,
         .shared = &shared,
@@ -793,5 +800,22 @@ test "attention blocks: the fused qk-norm+rope arms are bit-equal to the compose
         defer a.free(got1.out);
         try testing.expectEqual(@as(u64, 1), got1.fires);
         try testing.expectEqualSlices(f64, ref1.out, got1.out);
+    }
+    // Past the wide dispatch's 4096-KV ceiling: the solo row keeps the narrow
+    // fused arm (main fused it at any length) while verify-width rows decline
+    // to the composed chain — both still bit-equal.
+    {
+        const ref = try driveAttentionAt(LA, &lw, x1, 1, 5000, false, false, a, s);
+        defer a.free(ref.out);
+        const got = try driveAttentionAt(LA, &lw, x1, 1, 5000, true, false, a, s);
+        defer a.free(got.out);
+        try testing.expectEqual(@as(u64, 1), got.fires);
+        try testing.expectEqualSlices(f64, ref.out, got.out);
+        const ref4 = try driveAttentionAt(LA, &lw, x4, 4, 5000, false, false, a, s);
+        defer a.free(ref4.out);
+        const got4 = try driveAttentionAt(LA, &lw, x4, 4, 5000, true, false, a, s);
+        defer a.free(got4.out);
+        try testing.expectEqual(@as(u64, 0), got4.fires);
+        try testing.expectEqualSlices(f64, ref4.out, got4.out);
     }
 }

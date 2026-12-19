@@ -510,12 +510,6 @@ pub fn fusedQkNormRope256(
 /// this — the kernels share the limit.
 pub const fused_wide_max_rows: c_int = 32;
 
-/// The laguna wide arm's live-KV ceiling: past it the arm declines and the
-/// composed chain serves — the wider dispatch stops paying once the KV is
-/// long. A conservative bound, not a measured crossover; only laguna's gate
-/// reads it.
-pub const fused_wide_max_kv: c_int = 4096;
-
 /// The decline list every wide fused arm's gate shares — head dim, row count,
 /// and the norm/NoPE/mrope facts: a NoPE, scaled or NTK layer stays composed,
 /// and the dispatch never exceeds `fused_wide_max_rows`. `geo` is any struct

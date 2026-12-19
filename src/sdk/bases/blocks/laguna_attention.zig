@@ -33,6 +33,11 @@ const Geo = da.Geo;
 
 const perm = [_]c_int{ 0, 2, 1, 3 };
 const MAX_SLOTS = @import("slot_reads.zig").MAX_SLOTS;
+/// The wide arm's live-KV ceiling: past it the arm declines and the composed
+/// chain serves — the wider dispatch stops paying once the KV is long. A
+/// conservative bound, not a measured crossover; the solo arm fuses at any
+/// length, as main always did.
+const fused_wide_max_kv: c_int = 4096;
 
 pub const Options = struct {
     /// `softplus(gate(x))` per head multiplies the attention output before o_proj.
@@ -97,8 +102,11 @@ pub fn LagunaAttention(comptime opts: Options) type {
                 kv_live = s;
                 for (c.positions) |p| kv_live = @max(kv_live, @as(c_int, @intCast(p)) + s);
             }
+            const solo_row = s == 1 and c.mode != .batched_rows;
+            // The solo arm's narrow kernel fuses at any KV length (main did);
+            // the ceiling only bounds the wide dispatch's angles table.
             const arm_ok = geo.head_dim == 128 and rows_total <= qk_norm_rope.fused_wide_max_rows and
-                kv_live <= qk_norm_rope.fused_wide_max_kv and (!geo.nope or (s == 1 and c.mode != .batched_rows));
+                (solo_row or kv_live <= fused_wide_max_kv) and (!geo.nope or solo_row);
             if (arm_ok and qk_norm_rope.qkNormRopeFusedEnabled()) fused: {
                 const k_proj = try w.k.forward(g, x);
                 const ms: ?Array = if (yarn) try c.castOnce(if (w.mscale.ctx != null) w.mscale else break :fused, ops.dtype(q_proj)) else null;
@@ -114,7 +122,7 @@ pub fn LagunaAttention(comptime opts: Options) type {
                 } else {
                     angles = qk_rope.angles(c, null, 0, geo.rope_dims, ropeBase(geo), geo.freqs, @intCast(c.offset()), s, 1.0, 1.0) catch break :fused;
                 }
-                const pair: ?[2]Array = if (s == 1 and c.mode != .batched_rows)
+                const pair: ?[2]Array = if (solo_row)
                     (qk_norm_rope.fusedQkNormRope(g.s, q_proj, k_proj, w.q_norm, w.k_norm, angles, if (geo.nope) null else ms, c.shared.eps_arr, geo.heads, geo.kv_heads, if (geo.nope) 0 else geo.rope_dims) catch null)
                 else blk: {
                     const q_flat = try g.reshape(q_proj, &.{ 1, rows_total, geo.heads * geo.head_dim });
