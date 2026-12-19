@@ -297,7 +297,7 @@ fn pruneCacheInner(io: std.Io, allocator: std.mem.Allocator, root: []const u8, k
     var files: std.ArrayList(CacheFile) = .empty;
     defer files.deinit(allocator);
     var it = dir.iterate();
-    while (it.next(io) catch break) |e| {
+    while (it.next(io) catch null) |e| {
         if (e.kind != .file or !std.mem.endsWith(u8, e.name, ".tek")) continue;
         const hash = std.fmt.parseInt(u64, e.name[0 .. e.name.len - 4], 16) catch continue;
         const st = dir.statFile(io, e.name, .{}) catch continue;
@@ -501,7 +501,7 @@ test "tekken cache: prune drops oldest blobs past the cap" {
     var dir = try std.Io.Dir.openDirAbsolute(io, root, .{ .iterate = true });
     defer dir.close(io);
     var it = dir.iterate();
-    while (it.next(io) catch break) |e| {
+    while (it.next(io) catch null) |e| {
         if (e.kind == .file and std.mem.endsWith(u8, e.name, ".tek")) left += 1;
     }
     try testing.expectEqual(@as(usize, cap), left);
