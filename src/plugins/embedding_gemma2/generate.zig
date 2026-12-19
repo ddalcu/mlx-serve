@@ -14,9 +14,7 @@ const FsPackDir = @import("../../host/registry/pack_dir.zig").FsPackDir;
 const abi = @import("../../abi/plugin.zig");
 const encoder = @import("../gemma4/bidirectional.zig");
 
-
 // ── tests ──
-
 
 fn rowCosine(a: []const f32, b: []const f32) f64 {
     var dot: f64 = 0;
@@ -460,4 +458,71 @@ test "EmbeddingGemma 2: a checkpoint missing its head or per-layer-input weights
         try testing.expect(b.table.load(&.{ .model_dir = .of(fx.path()), .dir = &dir, .parsed = &b.parsed, .stream = .{ .ctx = mlx.gpuStream().ctx }, .weights = &src }, &why) == null);
         try testing.expectEqualStrings("MissingWeight", why.why.slice());
     }
+}
+
+fn expectSameEmbeddings(want: []const []f32, got: []const []f32) !void {
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |ref, row| try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref), std.mem.sliceAsBytes(row));
+}
+
+test "encoder batching: queued EmbeddingGemma 2 requests match their standalone vectors byte for byte" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const media = @import("../../engines/mlx/media_encode.zig");
+    var fx = try Eg2Tiny.open(testing.allocator, testing.io);
+    defer fx.deinit();
+    var xfm = try fx.served(testing.io);
+    defer xfm.deinit();
+    var model: @import("../../host/registry/registry.zig").LoadedModel = undefined;
+    model.transformer = &xfm;
+    var sch: @import("../../engines/mlx/scheduler.zig").Scheduler = undefined;
+    sch.io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var first: media.EmbedRequest = .{ .model = &model, .token_seqs = &.{&.{ 2, 7, 1 }}, .allocator = a };
+    var next: media.EmbedRequest = .{ .model = &model, .token_seqs = &.{ &.{ 2, 5, 6, 8, 1 }, &.{ 2, 4, 3, 9, 6, 7, 1 } }, .allocator = a };
+    const left = try computeEmbeddingsBatch(a, &xfm, first.token_seqs);
+    const right = try computeEmbeddingsBatch(a, &xfm, next.token_seqs);
+    media.runEmbedRequests(&sch, &.{ &first, &next });
+    try testing.expect(first.done and next.done and first.error_name == null and next.error_name == null);
+    try expectSameEmbeddings(left, first.results.?);
+    try expectSameEmbeddings(right, next.results.?);
+}
+
+test "encoder batching: 128 EmbeddingGemma 2 texts run as two ordered 64-text forwards and match both halves" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var fx = try Eg2Tiny.open(testing.allocator, testing.io);
+    defer fx.deinit();
+    var xfm = try fx.served(testing.io);
+    defer xfm.deinit();
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var ids: [128][7]u32 = undefined;
+    var texts: [128][]const u32 = undefined;
+    for (&ids, &texts, 0..) |*row, *text, i| {
+        row.* = .{ 2, @intCast(3 + i % 30), @intCast(3 + i / 30), 1, 5, 7, 1 };
+        text.* = row[0..if (i < 64) @as(usize, 4) else 7];
+    }
+    const left = try computeEmbeddingsBatch(a, &xfm, texts[0..64]);
+    const right = try computeEmbeddingsBatch(a, &xfm, texts[64..]);
+
+    // Check the actual shapes even when the tiny checkpoint rounds two shapes alike.
+    const Trace = struct {
+        var shapes: std.ArrayList([2]usize) = .empty;
+        fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            shapes.append(testing.allocator, .{ f.positions.len, f.rows }) catch return abi.Verdict.refuse(.failed, "OutOfMemory");
+            return encoder.tableForward(m, f, out);
+        }
+    };
+    defer Trace.shapes.deinit(testing.allocator);
+    const original = xfm.plugin.?.table;
+    var table = original.*;
+    table.forward = &Trace.forward;
+    xfm.plugin.?.table = &table;
+    defer xfm.plugin.?.table = original;
+    const whole = try computeEmbeddingsBatch(a, &xfm, &texts);
+    try testing.expectEqualSlices([2]usize, &.{ .{ 64, 4 }, .{ 64, 7 } }, Trace.shapes.items);
+    try expectSameEmbeddings(left, whole[0..64]);
+    try expectSameEmbeddings(right, whole[64..]);
 }

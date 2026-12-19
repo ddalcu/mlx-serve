@@ -184,6 +184,9 @@ pub const ForwardCtx = struct {
     /// by the BERT encoder forward so padded positions never attend. Null
     /// (the default) keeps the unmasked single-sequence path.
     key_pad_mask: ?mlx.mlx_array = null,
+    /// A last-token-pooled encoder batch: each sequence's pooled row, flat `[B]` int32 into `[B * T]`
+    /// (`abi.EmbedHooks.forward_pooled`); the hidden may come back `[B, 1, H]`. Null = every row.
+    pool_rows: ?mlx.mlx_array = null,
     /// Return the post-final-norm hidden instead of logits (caller frees
     /// either way), skipping the 262K-vocab lm_head projection. Set by the
     /// LTX text encoder (which wants the residual stream, not a next token).

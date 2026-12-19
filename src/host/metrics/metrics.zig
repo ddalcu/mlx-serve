@@ -390,10 +390,10 @@ pub const Metrics = struct {
         return true;
     }
 
-    /// An embedding request that answered: its tokens and forward time in the embedding counters and its model's row,
-    /// never in the generation counters.
-    pub fn recordEmbedding(self: *Metrics, model: []const u8, tokens: u64, forward_ns: u64) void {
-        self.embedding_ns.observe(forward_ns);
+    /// An embedding request that answered: its wall time in the latency histogram, its tokens and charged forward time
+    /// in the embedding counters and its model's row, never in the generation counters.
+    pub fn recordEmbedding(self: *Metrics, model: []const u8, tokens: u64, forward_ns: u64, elapsed_ns: u64) void {
+        self.embedding_ns.observe(elapsed_ns);
         self.embedding_tokens_total.add(tokens);
         const u = self.usageFor(model);
         u.embedding_requests.inc();
@@ -1458,7 +1458,7 @@ test "per-model usage rows carry each model's tokens and add up to the global co
     _ = m.recordRequest(.cancelled, 1, 1, 1, 999, 999, 0, "org/a");
     _ = m.recordRequest(.failed, 1, 1, 1, 999, 999, 0, "org/c");
     m.generation_tokens_total.add(64 + 10 + 6);
-    m.recordEmbedding("org/e", 25, 1_000_000);
+    m.recordEmbedding("org/e", 25, 1_000_000, 1_000_000);
     m.recordMediaJob("org/i", 2_000_000_000);
     m.recordMediaJob("org/i", 1_000_000_000);
 
@@ -1507,8 +1507,8 @@ test "per-model usage rows carry each model's tokens and add up to the global co
 test "an embedding counts in its model's row and the embedding counters, never in the generation counters" {
     const testing = std.testing;
     var m = Metrics.init();
-    m.recordEmbedding("org/embed", 300, 40_000_000);
-    m.recordEmbedding("org/embed", 100, 10_000_000);
+    m.recordEmbedding("org/embed", 300, 40_000_000, 40_000_000);
+    m.recordEmbedding("org/embed", 100, 10_000_000, 30_000_000);
 
     var buf: [64 * 1024]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
@@ -1520,6 +1520,8 @@ test "an embedding counts in its model's row and the embedding counters, never i
     try testing.expectEqual(@as(i64, 2), row.get("embedding_requests").?.integer);
     try testing.expectEqual(@as(i64, 400), row.get("embedding_tokens").?.integer);
     try testing.expectEqual(@as(i64, 50_000_000), row.get("embedding_ns").?.integer);
+    // The latency histogram takes each request's wait, not its share of a shared forward.
+    try testing.expectEqual(@as(u64, 70_000_000), m.embedding_ns.sum.load(.monotonic));
     try testing.expectEqual(@as(i64, 0), row.get("requests").?.integer);
     try testing.expectEqual(@as(i64, 0), row.get("prompt_tokens").?.integer);
     try testing.expectEqual(@as(i64, 0), row.get("prefill_ns").?.integer);

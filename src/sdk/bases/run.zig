@@ -7,6 +7,7 @@ const ops = @import("../../mlx/ops.zig");
 const abi = @import("../../abi/plugin.zig");
 const block = @import("block.zig");
 const tp_mod = @import("tp.zig");
+const embed_device = @import("../blocks/embed_device.zig");
 
 const Array = ops.Array;
 const Graph = ops.Graph;
@@ -74,6 +75,8 @@ pub const Run = struct {
     tp: tp_mod.Tp = .{},
     /// A layer-split pipeline's part of the forward (`tableServe`).
     stage: Stage = .whole,
+    /// `EmbedHooks.forward_pooled`'s rows: the rows the last layer keeps from its output projection; null = all.
+    pool_rows: Array = .{},
 
     pub fn ctx(r: *const Run, g: *Graph, shared: *const block.Shared) Ctx {
         return .{ .g = g, .mode = r.mode, .rows = r.rows, .slots = r.slots, .positions = r.positions, .caches = r.caches, .cache_ops = r.cache_ops, .shared = shared, .mask = r.mask, .mask_add = r.mask_add, .mask_add_global_only = r.mask_add_global_only, .bidirectional = r.bidirectional, .capture_spec = r.capture_spec, .mrope = r.mrope, .row_exact = r.row_exact, .offload = r.offload, .tree = r.tree, .tp = r.tp };
@@ -194,6 +197,14 @@ pub fn declares(comptime Base: type, mode: abi.Mode) bool {
 /// `ModelTable.forward` over a model of `Base`: checks the mode and the shapes, runs the forward in its own graph and
 /// hands every result out as a new reference.
 pub fn tableForward(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.ForwardOut) abi.Verdict {
+    return tableForwardPooled(Base, m, f, .{}, out);
+}
+
+/// `tableForward` keeping only `pool_rows` past the last layer's attention (`EmbedHooks.forward_pooled`); an encoder
+/// batch only.
+pub fn tableForwardPooled(comptime Base: type, m: *Model(Base), f: *const abi.Forward, pool_rows: abi.Array, out: *abi.ForwardOut) abi.Verdict {
+    if (pool_rows.ctx != null and (f.cache_ops != null or f.caches.len != 0 or f.logits != .none))
+        return abi.Verdict.refuse(.failed, "pooled rows are an encoder batch's hidden rows");
     if (!declares(Base, f.mode)) return abi.Verdict.refuse(.unsupported, "forward mode not declared");
     // An encoder batch (no cache) carries one position per sequence.
     const slots: usize = if (f.mode == .batched_rows) f.caches.len else if (f.cache_ops == null) @max(1, f.positions.len) else 1;
@@ -201,7 +212,7 @@ pub fn tableForward(comptime Base: type, m: *Model(Base), f: *const abi.Forward,
     if (f.rows == 0 or n_ids != slots * f.rows or f.positions.len < slots) return abi.Verdict.refuse(.failed, "tokens, rows and positions disagree");
     if (f.mode == .decode and f.rows != 1) return abi.Verdict.refuse(.failed, "a decode step is one row");
     if (f.tree.table.ctx != null and f.mode != .verify) return abi.Verdict.refuse(.failed, "a draft tree is a solo verify");
-    run(Base, m, f, out, slots, .whole) catch |e| return failed(e);
+    run(Base, m, f, pool_rows, out, slots, .whole) catch |e| return failed(e);
     return .ok;
 }
 
@@ -215,7 +226,7 @@ pub fn tableServe(comptime Base: type, m: *Model(Base), f: *const abi.Forward, o
         const n_ids: usize = if (f.ids.ctx != null) idCount(f.ids) else f.tokens.len;
         if (f.rows == 0 or n_ids != f.rows) return abi.Verdict.refuse(.failed, "tokens and rows disagree");
     }
-    run(Base, m, f, out, 1, stage) catch |e| return failed(e);
+    run(Base, m, f, .{}, out, 1, stage) catch |e| return failed(e);
     return .ok;
 }
 
@@ -242,7 +253,7 @@ fn mropeHalf(g: *Graph, x: Array, i: c_int) !Array {
     return g.reshape(try g.sliceAxis(x, 0, i, i + 1), ops.shape(x)[1..]);
 }
 
-fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.ForwardOut, slots: usize, stage: Stage) !void {
+fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, pool_rows: abi.Array, out: *abi.ForwardOut, slots: usize, stage: Stage) !void {
     const bidirectional = f.size >= @offsetOf(abi.Forward, "bidirectional") + @sizeOf(bool) and f.bidirectional;
     if (bidirectional) {
         if (!(@hasDecl(Base, "serves_bidirectional") and Base.serves_bidirectional)) return error.BidirectionalUnsupported;
@@ -257,6 +268,12 @@ fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.Fo
     const captured = try m.a.alloc(Array, caps.len);
     defer m.a.free(captured);
     @memset(captured, .{});
+    // Extra indices repeat row zero inside the last layer only. The caller still gets one row per text.
+    const indices: Array = .{ .ctx = pool_rows.ctx };
+    const pad: c_int = if (indices.ctx != null and embed_device.measured(m.s))
+        @intCast(embed_device.projectionRows(slots, slots * f.rows) - slots)
+    else
+        0;
     const r: Run = .{
         .mode = f.mode,
         .rows = @intCast(f.rows),
@@ -291,8 +308,10 @@ fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.Fo
         .prompt_checkpoints = promptCheckpoints(f),
         .tp = m.tp,
         .stage = stage,
+        .pool_rows = if (pad > 0) try g.padAxis(indices, 0, 0, pad) else indices,
     };
-    const res = try Base.forward(&m.weights, &m.shared, &g, ids, r);
+    var res = try Base.forward(&m.weights, &m.shared, &g, ids, r);
+    if (pad > 0 and res.hidden.ctx != null) res.hidden = try g.sliceAxis(res.hidden, 0, 0, @intCast(slots));
     if (caps.len > 0) {
         const dst = out.captured orelse return error.NoCaptureBuffer;
         for (captured, 0..) |x, k| dst[k] = if (x.ctx != null) .{ .ctx = g.escape(x).ctx } else .{};

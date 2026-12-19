@@ -62,7 +62,9 @@ pub fn swigluSigTable(s: mlx.mlx_stream, dt: mlx.mlx_dtype, allocator: std.mem.A
         .float16 => 1,
         else => return error.UnsupportedSwigluDtype,
     };
-    const cached = &swiglu_sig_tables[@intFromBool(mlx.streamIsGpu(s))][slot];
+    // Keyed by the device the table is evaluated on (CPU and GPU round apart). `streamIsGpu` is the Metal gate and
+    // false on CUDA, which would hand a CUDA kernel the CPU-evaluated table.
+    const cached = &swiglu_sig_tables[@intFromBool(mlx.streamOnGpuDevice(s))][slot];
     if (cached.*) |t| return t;
 
     const vals = try all16BitPatterns(s, dt, allocator);

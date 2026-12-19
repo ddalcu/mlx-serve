@@ -7,6 +7,7 @@ const ops = @import("../../../mlx/ops.zig");
 const block = @import("../block.zig");
 const add_norm = @import("../../blocks/norms/add_norm.zig");
 const residual_norm = @import("../../blocks/norms/residual_norm.zig");
+const add_rms_cuda = @import("../../blocks/norms/add_rms_cuda.zig");
 
 const Array = ops.Array;
 const Ctx = block.Ctx;
@@ -40,8 +41,17 @@ pub const ResidualTail = struct {
     pub const Weights = void;
 
     fn fused(c: *const Ctx, h: Array, delta: Array, pre: Array, w_post: Array) !?residual_norm.AddNormResult {
+        if (try encoderBatch(c, h, delta, pre, w_post)) |r| return r;
         if (c.mode != .decode) return null;
         return residual_norm.fusedResidualNorm(c.stream(), h, delta, .{ .w1 = pre, .eps1 = c.shared.post_eps_arr, .w_post = w_post, .eps = c.shared.eps_arr });
+    }
+
+    /// An encoder batch (a decoder embedder's padded batch: no cache) of a model loaded for the CUDA embedding path
+    /// (`Shared.embed_fused`): the add and the norm in one kernel.
+    fn encoderBatch(c: *const Ctx, h: Array, delta: Array, pre: Array, w_post: Array) !?residual_norm.AddNormResult {
+        if (!c.shared.embed_fused or c.caches.len != 0 or c.mode != .prefill or pre.ctx != null or w_post.ctx == null) return null;
+        const r = (try add_rms_cuda.addRms(c.stream(), h, delta, w_post, c.shared.eps_arr, c.shared.row_pad)) orelse return null;
+        return .{ .sum = r.sum, .normed = r.normed };
     }
 
     pub fn mid(c: *Ctx, h: Array, delta: Array, pre: Array, comptime Norm: type, nw: *const Norm.Weights) !Mid {
@@ -105,3 +115,27 @@ pub const AddNorm = struct {
         return .{ .h = try c.g.add(h, delta) };
     }
 };
+
+test "bases seam_cuda: the add + RMS norm kernel serves an encoder batch only of a model loaded for it" {
+    const std = @import("std");
+    const hc = @import("../../blocks/hc/hc_cuda.zig");
+    const s = mlx.gpuStream();
+    if (!@import("../../blocks/embed_device.zig").measured(s)) return error.SkipZigTest;
+    var b: hc.Bag = .{};
+    defer b.free();
+    var prng = std.Random.DefaultPrng.init(12);
+    const r = prng.random();
+    const h = b.keep(try hc.randArr(r, &.{ 1, 64, 1024 }, 4.0, 0.0, .bfloat16, s));
+    const d = b.keep(try hc.randArr(r, &.{ 1, 64, 1024 }, 1.0, 0.0, .bfloat16, s));
+    const w = b.keep(try hc.randArr(r, &.{1024}, 1.0, 1.0, .bfloat16, s));
+    var g = ops.Graph.init(std.testing.allocator, s);
+    defer g.deinit();
+    var shared = block.Shared.init(1e-6, 1e-6);
+    defer shared.deinit();
+    const c: Ctx = .{ .g = &g, .mode = .prefill, .rows = 64, .positions = &.{0}, .shared = &shared };
+    try std.testing.expect((try ResidualTail.encoderBatch(&c, h, d, .{}, w)) == null);
+    shared.embed_fused = true;
+    const got = (try ResidualTail.encoderBatch(&c, h, d, .{}, w)) orelse return error.AddRmsDeclined;
+    _ = b.keep(got.sum);
+    _ = b.keep(got.normed);
+}

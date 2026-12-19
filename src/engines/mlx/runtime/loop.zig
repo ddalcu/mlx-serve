@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
+const embed_device = @import("../../../sdk/blocks/embed_device.zig");
 const log = @import("../../../sdk/util/log.zig");
 const io_util = @import("../../../sdk/util/io_util.zig");
 const sleep_inhibit = @import("sleep_inhibit.zig");
@@ -19,7 +20,11 @@ const loadErrorName = @import("../../../host/media_jobs/plugin/engine.zig").load
 const VisionEncodeRequest = @import("../media_encode.zig").VisionEncodeRequest;
 const EmbedRequest = @import("../media_encode.zig").EmbedRequest;
 const runVisionEncode = @import("../media_encode.zig").runVisionEncode;
-const runEmbedRequest = @import("../media_encode.zig").runEmbedRequest;
+const runEmbedRequests = @import("../media_encode.zig").runEmbedRequests;
+const EMBED_DRAIN_MAX = @import("../media_encode.zig").EMBED_DRAIN_MAX;
+const embedPassTake = @import("../media_encode.zig").embedPassTake;
+const mainPassTake = @import("../media_encode.zig").mainPassTake;
+const EMBED_PASS_ROWS = @import("../media_encode.zig").EMBED_PASS_ROWS;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const MAX_BATCH_GROUP = @import("../scheduler.zig").MAX_BATCH_GROUP;
 const Slot = @import("../slot.zig").Slot;
@@ -63,6 +68,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
     // Covers shutdown and startup-load failure.
     defer sleep_inhibit.release();
     defer keep_awake.park(sch.io);
+    embed_device.prime();
 
     // ── Phase A1 → Plan 05: load runs on this thread (mlx GPU stream
     //    binding). On failure, mark the entry `.error_state` in the
@@ -165,8 +171,11 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
     //     ticks) so they share the inference thread's mlx stream cleanly.
     var vision_batch: [4]*VisionEncodeRequest = undefined;
     var vision_n: usize = 0;
-    var embed_batch: [4]*EmbedRequest = undefined;
+    var embed_batch: [EMBED_DRAIN_MAX]*EmbedRequest = undefined;
     var embed_n: usize = 0;
+    const embed_shares = embed_device.defaultMeasured();
+    var embed_peek: [EMBED_DRAIN_MAX]*EmbedRequest = undefined;
+    var embed_peek_n: usize = 0;
     var export_batch: [4]*CacheExportRequest = undefined;
     var export_n: usize = 0;
     var import_batch: [4]*CacheImportRequest = undefined;
@@ -182,9 +191,12 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
             vision_batch[vision_n] = sch.vision_queue.orderedRemove(0);
             vision_n += 1;
         }
-        while (embed_n < embed_batch.len and sch.embed_queue.items.len > 0) {
-            embed_batch[embed_n] = sch.embed_queue.orderedRemove(0);
-            embed_n += 1;
+        // Main's drain off the measured GPU; there the front of the queue is priced outside this lock.
+        if (!embed_shares) {
+            const take = mainPassTake(sch.embed_queue.items.len);
+            while (embed_n < take) : (embed_n += 1) embed_batch[embed_n] = sch.embed_queue.orderedRemove(0);
+        } else while (embed_peek_n < embed_peek.len and embed_peek_n < sch.embed_queue.items.len) : (embed_peek_n += 1) {
+            embed_peek[embed_peek_n] = sch.embed_queue.items[embed_peek_n];
         }
         while (export_n < export_batch.len and sch.cache_export_queue.items.len > 0) {
             export_batch[export_n] = sch.cache_export_queue.orderedRemove(0);
@@ -193,6 +205,17 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         while (import_n < import_batch.len and sch.cache_import_queue.items.len > 0) {
             import_batch[import_n] = sch.cache_import_queue.orderedRemove(0);
             import_n += 1;
+        }
+    }
+    if (embed_peek_n > 0) {
+        // Sorting the candidates' lengths stays off the queue lock chat submission takes. Only this thread removes
+        // from the queue's front (connection threads append), so the priced requests are still its first ones.
+        const take = embedPassTake(embed_peek[0..embed_peek_n], EMBED_PASS_ROWS);
+        sch.queue_mu.lockUncancelable(sch.io);
+        defer sch.queue_mu.unlock(sch.io);
+        while (embed_n < take) : (embed_n += 1) {
+            std.debug.assert(sch.embed_queue.items[0] == embed_peek[embed_n]);
+            embed_batch[embed_n] = sch.embed_queue.orderedRemove(0);
         }
     }
     for (cleanup_batch[0..cleanup_n]) |s| {
@@ -227,7 +250,7 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         _ = mlx.mlx_clear_cache();
     }
     for (vision_batch[0..vision_n]) |req| runVisionEncode(sch, req);
-    for (embed_batch[0..embed_n]) |req| runEmbedRequest(sch, req);
+    if (embed_n > 0) runEmbedRequests(sch, embed_batch[0..embed_n]);
     for (export_batch[0..export_n]) |req| peer_transfer.runCacheExportRequest(sch, req);
     for (import_batch[0..import_n]) |req| peer_transfer.runCacheImportRequest(sch, req);
     return cleanup_n + vision_n + embed_n + export_n + import_n > 0;
