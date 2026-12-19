@@ -38,6 +38,8 @@ pub const Run = struct {
     captured: []Array = &.{},
     /// An encoder batch's additive key mask; null = none.
     mask: Array = .{},
+    /// `Forward.suppress_mask` `[V] bool`: a `Logits.argmax` forward folds it into the ids it draws.
+    suppress_mask: Array = .{},
     /// `Ctx.mask_add` (`Forward.mask_add`).
     mask_add: Array = .{},
     /// `Ctx.mask_add_global_only`.
@@ -135,6 +137,13 @@ pub const Run = struct {
         out.logits = switch (r.logits) {
             .last_row => try g.reshape(try g.sliceAxis(logits, 1, sh[1] - 1, sh[1]), &.{ sh[0], sh[2] }),
             .all_rows => try g.reshape(logits, &.{ sh[0] * sh[1], sh[2] }),
+            // `[R] u32` winning ids of each slot's last row under the suppress mask — the generic
+            // answer a fused head beats; only a `Caps.argmax_head` base is ever asked.
+            .argmax => blk: {
+                const last = try g.reshape(try g.sliceAxis(logits, 1, sh[1] - 1, sh[1]), &.{ sh[0], sh[2] });
+                const eff = if (r.suppress_mask.ctx == null) last else try g.where(r.suppress_mask, try g.scalarLike(last, -std.math.inf(f32)), last);
+                break :blk try g.astype(try g.argmax(eff, -1, false), .uint32);
+            },
             .none => unreachable,
         };
         return out;
@@ -274,6 +283,7 @@ fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.Fo
         .capture_spec = f.mode == .verify or (f.mode == .batched_rows and f.rows > 1),
         .mrope = if (f.mrope.ctx != null) .{ try mropeHalf(&g, .{ .ctx = f.mrope.ctx }, 0), try mropeHalf(&g, .{ .ctx = f.mrope.ctx }, 1) } else null,
         .media = .{ .ctx = f.media.ctx },
+        .suppress_mask = .{ .ctx = f.suppress_mask.ctx },
         .mask = if (f.key_mask.ctx != null) try g.reshape(.{ .ctx = f.key_mask.ctx }, &.{ @intCast(slots), 1, 1, @intCast(f.rows) }) else .{},
         .mask_add = .{ .ctx = f.mask_add.ctx },
         .mask_add_global_only = f.maskAddGlobalOnly(),
