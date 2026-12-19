@@ -1380,8 +1380,10 @@ Defect: Muse-Glimmer 1.5 with Meta's DFlash2 assistant ran a reply that explains
 off, and plain rounds do not extend the assistant's context. Fix: Muse runs the round policy (its probes draft again
 once the code starts: 2.0-2.2x) with `dflash_whole_block`, since the policy's GLM row ladder trimmed rows a dense
 wide lane gets free (-9% on code) and its copy rounds, sized for a weak drafter, took 8-15-token matches that landed
-41% against the assistant's block (the 16+ ones land 74-82%). Guard: the whole-block arms of "the round policy runs
-plain rounds". A drafter's A/B needs an explain-then-code prompt, not only code-only ones.
+41% against the assistant's block (the 16+ ones land 74-82%). The policy's 0.3 window then skipped prose that pays
+10-40% on an M5 Max (kept tokens come in bursts, so its median read below break-even): `Drafting.whole_block` skips only
+when a ~20-round average fails too. Guard: the whole-block arms of "the round policy runs plain rounds" and
+`Drafting.whole_block`. A drafter's A/B needs an explain-then-code prompt, not only code-only ones.
 
 ### A bare `@min` against a constant is a tiny integer
 Defect: a 15-draft copy chain SIGBUS'd the server silently. Cause: `@min(p.len, MAX_DRAFTS)` with a comptime 15 is
