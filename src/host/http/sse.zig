@@ -221,9 +221,6 @@ pub const ChunkFramer = struct {
         logHttpSseData(event["data: ".len .. event.len - "\n\n".len]);
         try stream.writeAllNoFlush(event);
         try stream.flush();
-        // A one-off large chunk (big tool-call args) must not pin the stream's
-        // scratch at its peak — drop back to the old 4 KiB stack budget.
-        if (self.out.writer.buffer.len > 4096) self.out.shrinkRetainingCapacity(4096);
     }
 };
 
@@ -272,7 +269,6 @@ pub const TextChunkFramer = struct {
         logHttpSseData(event["data: ".len .. event.len - "\n\n".len]);
         try stream.writeAllNoFlush(event);
         try stream.flush();
-        if (self.out.writer.buffer.len > 4096) self.out.shrinkRetainingCapacity(4096);
     }
 };
 
@@ -544,57 +540,28 @@ test "ChunkFramer emits byte-identical events to sendSSEChunk across every field
     }
 }
 
-test "TextChunkFramer emits byte-identical events to the completions chunk writer" {
+test "TextChunkFramer emits the completions chunk's exact wire bytes" {
     const testing = std.testing;
     const a = testing.allocator;
     const capture = @import("../media_jobs/plugin/test_conn.zig").capture;
 
-    // The writer completions.zig's token loop ran per chunk, verbatim.
-    const RefWrite = struct {
-        fn write(w: *std.Io.Writer, id: i64, created: i64, model: []const u8, text: []const u8, lp: []const u8) std.Io.Writer.Error!void {
-            try w.print(
-                \\{{"id":"cmpl-{d}","object":"text_completion.chunk","created":{d},"model":"{s}","system_fingerprint":"mlx-serve","choices":[{{"index":0,"text":
-            , .{ id, created, model });
-            try writeJsonString(w, text);
-            try w.print(",\"logprobs\":{s},\"finish_reason\":null}}]}}", .{lp});
-        }
-    };
-    const sendRef = struct {
-        fn f(al: std.mem.Allocator, conn: *Conn, id: i64, created: i64, model: []const u8, text: []const u8, lp: []const u8) !void {
-            var stack_buf: [4096]u8 = undefined;
-            var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, al);
-            var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
-            defer out.deinit();
-            RefWrite.write(&out.writer, id, created, model, text, lp) catch return error.OutOfMemory;
-            const chunk = out.written();
-            logHttpSseData(chunk);
-            try conn.writeAllNoFlush("data: ");
-            try conn.writeAllNoFlush(chunk);
-            try conn.writeAllNoFlush("\n\n");
-            try conn.flush();
-        }
-    }.f;
-
     var framer: TextChunkFramer = try .init(a, 7, 1_700_000_000, "m/test");
     defer framer.deinit();
-    const cases = [_][2][]const u8{
-        .{ "tok", "null" },
-        .{ "hi \"q\"\n héllo ", "{\"content\":[]}" },
-        .{ "\xC3\xA9 end", "null" },
+    const head = "data: {\"id\":\"cmpl-7\",\"object\":\"text_completion.chunk\",\"created\":1700000000,\"model\":\"m/test\",\"system_fingerprint\":\"mlx-serve\",\"choices\":[{\"index\":0,\"text\":";
+    const cases = [_]struct { text: []const u8, lp: []const u8, wire: []const u8 }{
+        .{ .text = "tok", .lp = "null", .wire = "\"tok\",\"logprobs\":null,\"finish_reason\":null}]}\n\n" },
+        .{ .text = "hi \"q\"\n héllo ", .lp = "{\"content\":[]}", .wire = "\"hi \\\"q\\\"\\n héllo \",\"logprobs\":{\"content\":[]},\"finish_reason\":null}]}\n\n" },
+        .{ .text = "\xC3\xA9 end", .lp = "null", .wire = "\"é end\",\"logprobs\":null,\"finish_reason\":null}]}\n\n" },
     };
     for (cases) |c| {
-        const raw_ref = try capture(a, struct {
-            fn run(conn: *Conn, al: std.mem.Allocator, text: []const u8, lp: []const u8) !void {
-                try sendRef(al, conn, 7, 1_700_000_000, "m/test", text, lp);
-            }
-        }.run, .{ a, c[0], c[1] });
-        defer a.free(raw_ref);
         const raw_new = try capture(a, struct {
             fn run(conn: *Conn, f: *TextChunkFramer, text: []const u8, lp: []const u8) !void {
                 try f.send(conn, text, lp);
             }
-        }.run, .{ &framer, c[0], c[1] });
+        }.run, .{ &framer, c.text, c.lp });
         defer a.free(raw_new);
-        try testing.expectEqualStrings(raw_ref, raw_new);
+        const want = try std.fmt.allocPrint(a, "{s}{s}", .{ head, c.wire });
+        defer a.free(want);
+        try testing.expectEqualStrings(want, raw_new);
     }
 }
