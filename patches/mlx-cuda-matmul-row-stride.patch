@@ -8,11 +8,11 @@
 +// K + pad] buffer) as it is: the stride is cuBLAS's leading dimension. A power-of-two row stride (K = 4096 bf16)
 +// aliases DRAM channels on GB10 and slows a GEMM; padded operands avoid it, and copying them here would undo
 +// that. Only a 16-byte aligned start (the device address: data() would move the buffer to unified memory) and leading
-+// dimension, and only on GB10 (sm_121), where it was measured; anything else goes through check_transpose as before.
++// dimension, and only on compute capability 12.x (sm_120, GB10's sm_121); anything else goes through check_transpose.
 +std::tuple<bool, int64_t, array>
 +check_transpose_ld(cu::CommandEncoder& enc, const Stream& s, const array& arr) {
 +  auto& dev = enc.device();
-+  if (dev.compute_capability_major() != 12 || dev.compute_capability_minor() != 1) {
++  if (dev.compute_capability_major() != 12) {
 +    return check_transpose(enc, s, arr);
 +  }
 +  auto stx = arr.strides()[arr.ndim() - 2];

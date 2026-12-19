@@ -2239,6 +2239,65 @@ test "fp quantized matmul on GB10: 8 rows equal each row alone, bit for bit, and
     try std.testing.expect(sse_rows <= sse_tiled);
 }
 
+test "matmul on CUDA: a row-padded view gives its tight copy's bits, and compute capability 12.x reads it without a copy" {
+    if (!cudaAvailable()) return error.SkipZigTest;
+    const s = gpuStream();
+    defer _ = mlx_stream_free(s);
+    const rows = 8192;
+    const k = 4096;
+    const n = 256;
+    var key = mlx_array_new();
+    defer _ = mlx_array_free(key);
+    try check(mlx_random_key(&key, 7));
+    var big = mlx_array_new();
+    defer _ = mlx_array_free(big);
+    try check(mlx_random_normal(&big, &[_]c_int{ rows, k + 64 }, 2, .bfloat16, 0, 1, key, s));
+    var view = mlx_array_new();
+    defer _ = mlx_array_free(view);
+    try check(mlx_slice(&view, big, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ rows, k }, 2, &[_]c_int{ 1, 1 }, 2, s));
+    var tight = mlx_array_new();
+    defer _ = mlx_array_free(tight);
+    try check(mlx_contiguous(&tight, view, false, s));
+    var w = mlx_array_new();
+    defer _ = mlx_array_free(w);
+    try check(mlx_random_normal(&w, &[_]c_int{ n, k }, 2, .bfloat16, 0, 0.05, key, s));
+    var wt = mlx_array_new();
+    defer _ = mlx_array_free(wt);
+    try check(mlx_transpose(&wt, w, s));
+    try evalFields(.{ big, view, tight, w, wt });
+    try check(mlx_synchronize(s));
+    try std.testing.expectEqual(k + 64, mlx_array_strides(view)[0]);
+    try std.testing.expectEqual(k, mlx_array_strides(tight)[0]);
+
+    const before = try activeBytes();
+    try check(mlx_reset_peak_memory());
+    var got = mlx_array_new();
+    defer _ = mlx_array_free(got);
+    try check(mlx_matmul(&got, view, wt, s));
+    try check(mlx_array_eval(got));
+    try check(mlx_synchronize(s));
+    var peak: usize = 0;
+    try check(mlx_get_peak_memory(&peak));
+
+    var want = mlx_array_new();
+    defer _ = mlx_array_free(want);
+    try check(mlx_matmul(&want, tight, wt, s));
+    var expected = mlx_array_new();
+    defer _ = mlx_array_free(expected);
+    var actual = mlx_array_new();
+    defer _ = mlx_array_free(actual);
+    try check(mlx_astype(&expected, want, .float32, s));
+    try check(mlx_astype(&actual, got, .float32, s));
+    try evalFields(.{ expected, actual });
+    try std.testing.expectEqualSlices(
+        u8,
+        std.mem.sliceAsBytes(mlx_array_data_float32(expected).?[0 .. rows * n]),
+        std.mem.sliceAsBytes(mlx_array_data_float32(actual).?[0 .. rows * n]),
+    );
+    // The output and cuBLAS workspace fit below 48 MiB. Packing the input alone costs 64 MiB.
+    if (cudaComputeCapability(.major) == 12) try std.testing.expect(peak >= before and peak - before < 48 << 20);
+}
+
 test "device info queries free the device handle they take" {
     if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
     const MStats = extern struct { bytes_total: usize, chunks_used: usize, bytes_used: usize, chunks_free: usize, bytes_free: usize };
