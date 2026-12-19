@@ -273,6 +273,36 @@ final class AgentCapabilityGateTests: XCTestCase {
         }
     }
 
+    func testViewImageSchemaExposesTheInspectionOptions() throws {
+        let definition = try XCTUnwrap(AgentPrompt.toolDefinitions.first(where: {
+            ($0["function"] as? [String: Any])?["name"] as? String == "viewImage"
+        }))
+        let function = try XCTUnwrap(definition["function"] as? [String: Any])
+        let parameters = try XCTUnwrap(function["parameters"] as? [String: Any])
+        let properties = try XCTUnwrap(parameters["properties"] as? [String: Any])
+
+        XCTAssertEqual(parameters["required"] as? [String], ["path"])
+        XCTAssertEqual(Set(properties.keys), ["path", "comparePath", "maskPath", "region", "maxEdge"])
+    }
+
+    func testViewImageIsAReadOnlyFilesToolInTheLoop() {
+        XCTAssertTrue(AgentCapabilities.loopTools.contains(.viewImage))
+        XCTAssertEqual(AgentToolGroup.files.tools.filter { $0 == .viewImage }, [.viewImage])
+        XCTAssertTrue(ApprovalPolicy.readOnlyTools.contains("viewImage"))
+    }
+
+    func testDisallowedViewImageIsRefusedBeforeReading() async {
+        var workingDirectory: String? = nil
+        let tc = APIClient.ToolCall(id: "1", name: "viewImage",
+                                    arguments: ["path": "hidden.png"], rawArguments: "")
+        let result = await AgentEngine.executeToolCall(
+            tc, workingDirectory: &workingDirectory, repetition: AgentEngine.RepetitionTracker(),
+            iteration: 0, agentMemory: AgentMemory(), allowedTools: [.readFile])
+
+        XCTAssertTrue(result.output.contains("viewImage"), result.output)
+        XCTAssertNil(result.images)
+    }
+
     func testCoarseGroupsCoverEveryGateableTool() {
         // A tool in no group is unreachable from the coarse UI — the class bug
         // this guard exists for.

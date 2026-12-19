@@ -15,9 +15,9 @@ final class FileToolLineBreakTests: XCTestCase {
     func testReadFileNumbersCrAndCrlfLines() async throws {
         let dir = try workspace("first\rsecond\r\nthird\n\nfifth")
         let read = ReadFileHandler(gate: gate)
-        let all = try await read.execute(parameters: ["path": "f.txt"], workingDirectory: dir)
+        let all = try await read.execute(parameters: ["path": "f.txt"], workingDirectory: dir).caption
         XCTAssertEqual(all, "1| first\n2| second\n3| third\n4| \n5| fifth")
-        let one = try await read.execute(parameters: ["path": "f.txt", "startLine": "2", "endLine": "2"], workingDirectory: dir)
+        let one = try await read.execute(parameters: ["path": "f.txt", "startLine": "2", "endLine": "2"], workingDirectory: dir).caption
         XCTAssertEqual(one, "2| second")
     }
 

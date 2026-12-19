@@ -55,7 +55,7 @@ final class FileSearcherTests: XCTestCase {
     private func search(_ root: String, _ params: [String: String]) async throws -> String {
         var p = params
         p["pattern"] = p["pattern"] ?? "NEEDLE"
-        return try await SearchFilesHandler().execute(parameters: p, workingDirectory: root)
+        return try await SearchFilesHandler().execute(parameters: p, workingDirectory: root).caption
     }
 
     // MARK: - The three bugs

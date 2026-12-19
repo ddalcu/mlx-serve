@@ -1,3 +1,4 @@
+import Darwin
 import XCTest
 @testable import MLXCore
 
@@ -39,6 +40,7 @@ final class FileToolSandboxGateTests: XCTestCase {
         -> [(String, any ToolHandler, [String: String])] {
         [
             ("readFile", ReadFileHandler(gate: gate), ["path": "f.txt"]),
+            ("viewImage", ViewImageHandler(gate: gate), ["path": "f.txt"]),
             ("writeFile", WriteFileHandler(gate: gate), ["path": "f.txt", "content": "x"]),
             ("editFile", EditFileHandler(gate: gate), ["path": "f.txt", "find": "a", "replace": "b"]),
             ("searchFiles", SearchFilesHandler(gate: gate), ["pattern": "x", "path": dir]),
@@ -157,7 +159,7 @@ final class FileToolSandboxGateTests: XCTestCase {
         for (_, handler, params) in fileToolCases(gate: gate, dir: dir) {
             _ = try? await handler.execute(parameters: params, workingDirectory: dir)
         }
-        XCTAssertEqual(rec.seen.count, 5, "every file tool must ensure its folder is mounted")
+        XCTAssertEqual(rec.seen.count, 6, "every file tool must ensure its folder is mounted")
         XCTAssertTrue(rec.seen.allSatisfy { $0 == dir },
                       "each tool must pass its OWN working folder: \(rec.seen)")
     }
@@ -198,4 +200,62 @@ final class FileToolSandboxGateTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(
             atPath: (dir as NSString).appendingPathComponent("ok.txt")))
     }
+
+    func testEveryFileToolRejectsSymlinkEscapesWhileNonexistentOutputsStayConfined() async throws {
+        let root = try makeTempDir()
+        let outside = try makeTempDir()
+        defer {
+            try? FileManager.default.removeItem(atPath: root)
+            try? FileManager.default.removeItem(atPath: outside)
+        }
+        let gate = FileToolSandboxGate(sandboxEnabled: { false }, pinnedWorkspace: { (nil, nil) }, ensureMounted: { _ in })
+        let secret = (outside as NSString).appendingPathComponent("secret.txt")
+        try "secret".write(toFile: secret, atomically: true, encoding: .utf8)
+        let fileLink = (root as NSString).appendingPathComponent("file-link.txt")
+        let dirLink = (root as NSString).appendingPathComponent("dir-link")
+        let inside = (root as NSString).appendingPathComponent("inside.txt")
+        let insideLink = (root as NSString).appendingPathComponent("inside-link.txt")
+        try "inside".write(toFile: inside, atomically: true, encoding: .utf8)
+        try FileManager.default.createSymbolicLink(atPath: fileLink, withDestinationPath: secret)
+        try FileManager.default.createSymbolicLink(atPath: dirLink, withDestinationPath: outside)
+        try FileManager.default.createSymbolicLink(atPath: insideLink, withDestinationPath: inside)
+
+        let escapes: [(any ToolHandler, [String: String])] = [
+            (ReadFileHandler(gate: gate), ["path": "file-link.txt"]),
+            (EditFileHandler(gate: gate), ["path": "file-link.txt", "find": "secret", "replace": "changed"]),
+            (WriteFileHandler(gate: gate), ["path": "dir-link/new.txt", "content": "escaped"]),
+            (SearchFilesHandler(gate: gate), ["path": "dir-link", "pattern": "secret"]),
+            (ListFilesHandler(gate: gate), ["path": "dir-link"]),
+        ]
+        for (handler, parameters) in escapes {
+            do {
+                _ = try await handler.execute(parameters: parameters, workingDirectory: root)
+                XCTFail("symlink escape must be refused")
+            } catch {
+                XCTAssertTrue(error.localizedDescription.contains("outside the workspace"),
+                              error.localizedDescription)
+            }
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: (outside as NSString).appendingPathComponent("new.txt")))
+        XCTAssertEqual(try String(contentsOfFile: secret, encoding: .utf8), "secret")
+
+        let resolvedRoot = try XCTUnwrap(realpath(root, nil))
+        defer { free(resolvedRoot) }
+        let canonicalRoot = String(cString: resolvedRoot)
+        let resolvedInside = try resolveAndConfine("inside-link.txt", workingDirectory: root)
+        XCTAssertEqual(resolvedInside, (canonicalRoot as NSString).appendingPathComponent("inside.txt"))
+
+        let newOutput = try resolveAndConfine("nested/deeper/new.txt", workingDirectory: root)
+        XCTAssertEqual(newOutput, (canonicalRoot as NSString).appendingPathComponent("nested/deeper/new.txt"))
+        _ = try await WriteFileHandler(gate: gate).execute(
+            parameters: ["path": "nested/deeper/new.txt", "content": "created"],
+            workingDirectory: root
+        )
+        XCTAssertEqual(
+            try String(contentsOfFile: (root as NSString).appendingPathComponent("nested/deeper/new.txt"),
+                       encoding: .utf8),
+            "created"
+        )
+    }
+
 }

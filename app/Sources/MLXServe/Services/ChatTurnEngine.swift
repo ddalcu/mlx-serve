@@ -304,6 +304,9 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         /// The tools this turn may advertise AND dispatch. Defaults to
         /// everything — full access is what every surface had before agents.
         var tools: Set<AgentToolKind> = Set(AgentToolKind.allCases)
+        /// The agent/surface tool set before the answering model's capabilities
+        /// are applied; each round re-resolves `tools` from this.
+        var requestedTools: Set<AgentToolKind> = []
         /// Skip the approval gate for this turn (an agent that declared it).
         var autoApprove: Bool = false
         /// Sampling overrides; nil = the path's own default (the tool loop and
@@ -344,6 +347,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                 agentId: r.agentId,
                 systemPromptPrefix: r.systemPromptPrefix,
                 tools: r.tools,
+                requestedTools: r.requestedTools.isEmpty ? r.tools : r.requestedTools,
                 autoApprove: r.autoApprove,
                 temperature: r.temperatureOverride,
                 maxTokens: r.maxTokensOverride,
@@ -412,6 +416,17 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             c.agentMode = false
             return c
         }
+
+        /// Re-resolve the tools against the answering model's live image
+        /// capability. Both directions matter: a switch to a remote or
+        /// text-only model withdraws `viewImage`, and a switch to a local
+        /// vision model restores what the agent and surface already allowed.
+        func resolvingModelCapabilities(canInspectImages: Bool) -> TurnConfig {
+            var c = self
+            let base = requestedTools.isEmpty ? tools : requestedTools
+            c.tools = AgentResolution.toolsForModel(base, canInspectImages: canInspectImages)
+            return c
+        }
     }
 
     // MARK: - Per-turn sampling
@@ -437,6 +452,10 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
     private var server: ServerManager { appState.server }
     private func requestModelId(_ config: TurnConfig) -> String? {
         server.chatRequestModelId(selectedPath: config.modelPath ?? appState.selectedModelPath)
+    }
+    private func previewRoute(api: APIClient, config: TurnConfig) -> AgentComposer.PreviewRoute {
+        AgentComposer.previewRoute(appState: appState, host: api.host, port: server.port,
+                                   modelId: requestModelId(config))
     }
     private var mcpManager: MCPManager { appState.mcpManager }
     private func session(_ id: UUID) -> ChatSession? {
@@ -682,7 +701,17 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
 
     func prepareCompactedContext(api: APIClient, sessionId: UUID, config: TurnConfig,
                                          context: Int, tools: String?,
+                                         target: (port: UInt16, modelId: String?)? = nil,
                                          buildMessages: ([ChatMessage]) -> [[String: Any]]) async throws -> [[String: Any]] {
+        let targetPort: UInt16
+        let targetModelId: String?
+        if let target {
+            targetPort = target.port
+            targetModelId = target.modelId
+        } else {
+            targetPort = server.port
+            targetModelId = requestModelId(config)
+        }
         for _ in 0..<8 {
             try Task.checkCancellation()
             guard let current = session(sessionId) else { throw CancellationError() }
@@ -699,7 +728,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             let messages = ContextCompaction.appendingSummary(to: buildMessages(source), source: source)
             let measurement: Int?
             do {
-                measurement = try await ContextCompactionRunner.tokensIfNearLimit(api: api, port: server.port,
+                measurement = try await ContextCompactionRunner.tokensIfNearLimit(api: api, port: targetPort,
                     messages: messages, tools: tools, context: context, output: turnMaxTokens(config),
                     calibration: contextCalibration[sessionId] ?? 1)
             } catch {
@@ -728,7 +757,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             let marker: ChatMessage
             do {
                 marker = try await ContextCompactionRunner.summarize(source: source, boundary: plan.boundary,
-                    api: api, port: server.port, model: requestModelId(config), context: context)
+                    api: api, port: targetPort, model: targetModelId, context: context)
             } catch {
                 if error is CancellationError { throw error }
                 _ = try checkedSessionIndex()
@@ -837,11 +866,14 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             var messages = messages
             if server.chatIsLocal {
                 await server.ensureDefaultChatModel(selectedModelPath: appState.selectedModelPath)
+                let targetPort = server.port
+                let targetModelId = requestModelId(config)
                 let context = AgentEngine.effectiveContextLength(appContextSize: appState.contextSize,
                     modelContextLength: server.chatModelInfo?.contextLength)
                 let systems = messages.prefix { ($0["role"] as? String) == "system" }
                 messages = try await prepareCompactedContext(api: api, sessionId: sessionId,
-                    config: config, context: context, tools: nil) { source in
+                    config: config, context: context, tools: nil,
+                    target: (port: targetPort, modelId: targetModelId)) { source in
                         Array(systems) + Self.buildPlainHistory(messages: source, serverPreprocess: self.wantsServerImagePreprocess)
                     }
             } else {
@@ -852,10 +884,12 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             // A media-first server runs headless (no default model) — hot-load
             // the selected chat model once so the request below resolves.
             await server.ensureDefaultChatModel(selectedModelPath: appState.selectedModelPath)
+            let targetPort = server.port
+            let targetModelId = requestModelId(config)
             // Pin the request to the active model (server-resolved default if
             // nil) so hot-switch can finish in-flight requests on the old model.
             let stream = api.streamChat(
-                port: server.port,
+                port: targetPort,
                 messages: messages,
                 maxTokens: turnMaxTokens(config),
                 temperature: turnTemperature(config, default: appState.serverOptions.defaultTemperature),
@@ -863,7 +897,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                 reasoningEffort: config.reasoningEffortParam(thinking: thinking),
                 defaults: config.requestDefaults(from: appState.serverOptions,
                                                   inheritGeneration: server.chatIsLocal),
-                modelId: requestModelId(config),
+                modelId: targetModelId,
                 continueFinalMessage: continuing
             )
             var coalescer = StreamCoalescer()
@@ -1042,6 +1076,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         // bound a model that just calls again next round. This token identifies
         // the turn for every round below.
         let mediaTurn = UUID()
+        var previews = AgentEngine.ImagePreviews()
+        var boundPreviewRoute: AgentComposer.PreviewRoute?
         if mediaProgressSessionId == sessionId {
             mediaProgress = nil
             mediaProgressSessionId = nil
@@ -1068,7 +1104,20 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             try Task.checkCancellation()
             // Tools switched off mid-turn withdraw the OFFER; the system prompt
             // stays the turn's, so it never claims a folder that is not there.
-            let config = turnConfig.revokingTools(ledger.toolsRevoked(session: sessionId))
+            var config = turnConfig.revokingTools(ledger.toolsRevoked(session: sessionId))
+            var route = previewRoute(api: api, config: config)
+            func refreshModelCapabilities() {
+                let current = turnConfig.revokingTools(ledger.toolsRevoked(session: sessionId))
+                let next = previewRoute(api: api, config: current)
+                if let bound = boundPreviewRoute, bound != next {
+                    previews.removeAll()
+                }
+                boundPreviewRoute = next
+                route = next
+                config = current.resolvingModelCapabilities(canInspectImages: next.canInspectImages)
+                _ = AgentEngine.retainsImagePreviews(&previews, route: next, tools: config.dispatchTools)
+            }
+            refreshModelCapabilities()
 
             // Session deleted mid-turn → the turn is orphaned. Bail before
             // issuing another request: with the session gone every append
@@ -1081,14 +1130,16 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                 await server.ensureDefaultChatModel(selectedModelPath: appState.selectedModelPath)
                 try Task.checkCancellation()
             }
+            refreshModelCapabilities()
             let turnMax = turnMaxTokens(config)
             let contextLength = AgentEngine.effectiveContextLength(
                 appContextSize: appState.contextSize,
                 modelContextLength: server.chatModelInfo?.contextLength
             )
-            let useServerPreprocess = wantsServerImagePreprocess
             let buildHistory: ([ChatMessage]) -> [[String: Any]] = { source in
-                AgentEngine.buildAgentHistory(
+                refreshModelCapabilities()
+                let useServerPreprocess = self.wantsServerImagePreprocess
+                return AgentEngine.buildAgentHistory(
                     messages: source,
                     contextLength: contextLength,
                     maxTokens: turnMax,
@@ -1096,7 +1147,8 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                         Self.buildMultimodalContent(text: text, images: msg.images ?? [], videos: msg.videos ?? [],
                                                     audio: msg.audio ?? [], serverPreprocess: useServerPreprocess)
                     },
-                    historyImages: useServerPreprocess
+                    historyImages: useServerPreprocess,
+                    previews: config.dispatchTools.contains(.viewImage) ? previews : AgentEngine.ImagePreviews()
                 )
             }
             let history = buildHistory(session(sessionId)?.messages ?? [])
@@ -1204,27 +1256,45 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             var receivedToolCalls: [APIClient.ToolCall] = []
             var maxTokensHit = false
             var truncationCause: TruncationNotice.Cause? = nil
-            let combinedToolsJSON = Self.combinedToolsJSON(
-                tools: config.advertisedTools,
-                mcpToolsJSON: mcpToolsJSON,
-                // The docs tool rides along with an attached folder.
-                docsToolJSON: config.documentIndex != nil ? AgentPrompt.searchDocumentsToolJSON : nil
-            )
+            func toolsJSONForRound() -> String? {
+                Self.combinedToolsJSON(
+                    tools: config.advertisedTools,
+                    mcpToolsJSON: mcpToolsJSON,
+                    docsToolJSON: config.documentIndex != nil
+                        ? AgentPrompt.searchDocumentsToolJSON : nil
+                )
+            }
+            var combinedToolsJSON = toolsJSONForRound()
             if server.chatIsLocal {
                 await server.ensureDefaultChatModel(selectedModelPath: appState.selectedModelPath)
+                refreshModelCapabilities()
+                combinedToolsJSON = toolsJSONForRound()
                 messages = try await prepareCompactedContext(api: api, sessionId: sessionId,
-                    config: config, context: contextLength, tools: combinedToolsJSON) { source in
+                    config: config, context: contextLength, tools: combinedToolsJSON,
+                    target: (port: route.port, modelId: route.modelId)) { source in
                     AgentEngine.requestMessages(systemPrompt: systemPrompt, history: buildHistory(source))
                 }
                 AgentEngine.dumpDebugRequest(messages: messages, maxTokens: turnMax)
             } else {
-                messages = ContextCompaction.appendingSummary(to: messages, source: session(sessionId)?.messages ?? [])
+                refreshModelCapabilities()
+                combinedToolsJSON = toolsJSONForRound()
+                let source = session(sessionId)?.messages ?? []
+                messages = ContextCompaction.appendingSummary(
+                    to: AgentEngine.requestMessages(systemPrompt: systemPrompt, history: buildHistory(source)),
+                    source: source)
             }
             // Headless (media-first) server → ensure the selected chat model
             // is loaded + promoted before the alias-addressed request.
             await server.ensureDefaultChatModel(selectedModelPath: appState.selectedModelPath)
+            refreshModelCapabilities()
+            let source = session(sessionId)?.messages ?? []
+            messages = ContextCompaction.appendingSummary(
+                to: AgentEngine.requestMessages(systemPrompt: systemPrompt, history: buildHistory(source)),
+                source: source)
+            combinedToolsJSON = toolsJSONForRound()
+            AgentEngine.dumpDebugRequest(messages: messages, maxTokens: turnMax)
             let stream = api.streamChat(
-                port: server.port,
+                port: route.port,
                 messages: messages,
                 maxTokens: turnMaxTokens(config),
                 temperature: turnTemperature(config, default: Self.agentLoopTemperature),
@@ -1233,7 +1303,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                 toolsJSON: combinedToolsJSON,
                 defaults: config.requestDefaults(from: appState.serverOptions,
                                                   inheritGeneration: server.chatIsLocal),
-                modelId: requestModelId(config)
+                modelId: route.modelId
             )
 
             // No client-side stream watchdog: long generations (large
@@ -1495,6 +1565,12 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                     continue
                 }
 
+                // Approval can suspend; re-resolve before the call runs so a
+                // model switch withdraws a now-ineligible tool.
+                refreshModelCapabilities()
+                let mcpEnabled = config.mcpMode
+                let documentIndex = config.documentIndex
+                let telegramChatId = config.telegramChatId
                 // One execution path for built-in *and* MCP tools — the shared
                 // repetition guard applies to both, so an MCP tool can no longer
                 // loop forever (it routes to `mcpManager` internally via
@@ -1504,12 +1580,12 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                     repetition: repetition, iteration: iteration,
                     agentMemory: appState.agentMemory,
                     mcpRouter: mcpManager,
-                    mcpEnabled: config.mcpMode,
-                    documentIndex: config.documentIndex,
+                    mcpEnabled: mcpEnabled,
+                    documentIndex: documentIndex,
                     createTask: { [weak self] goal, schedule in
                         await self?.createTaskFromAgent(
                             goal: goal, schedule: schedule,
-                            telegramChatId: config.telegramChatId
+                            telegramChatId: telegramChatId
                         ) ?? "Error: task creation unavailable."
                     },
                     generateMedia: { [weak self] kind, mediaArgs in
@@ -1519,10 +1595,12 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                     },
                     processRegistry: appState.processRegistry,
                     sessionId: sessionId,
-                    // Re-read: Tools can go off while this round streamed.
-                    allowedTools: config.revokingTools(ledger.toolsRevoked(session: sessionId)).dispatchTools
+                    allowedTools: config.dispatchTools
                 )
                 try Task.checkCancellation()
+                // A tool call can suspend too; never cache pixels for a
+                // destination that stopped being a local vision model.
+                refreshModelCapabilities()
                 roundOutputs.append(result.output)
                 if let handle = result.backgroundHandle { roundHandles.append(handle) }
 
@@ -1552,7 +1630,12 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                 // Produced tracks and clips ride a PATH, not bytes, for the same
                 // reason — see ChatMediaRef.
                 var pendingMediaRef: ChatMediaRef? = nil
-                if (result.name == "browse" || result.name == "generate_image")
+                if let images = result.images {
+                    if config.dispatchTools.contains(.viewImage) {
+                        previews.insert(images, for: toolMsg.id)
+                    }
+                    toolMsg.content = result.output
+                } else if (result.name == "browse" || result.name == "generate_image")
                     && result.output.contains(AgentMediaInline.jpegDataURIMarker) {
                     let (_, jpeg) = AgentMediaInline.splitInlineImage(result.output)
                     let chatImage = jpeg.map { ChatImage(data: $0) }

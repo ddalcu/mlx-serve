@@ -49,9 +49,81 @@ enum AgentComposer {
     /// Whether the model that will answer can see a picture: the resident
     /// chat model's live capabilities, else the picked model's config.
     static func seesImages(appState: AppState) -> Bool {
-        appState.server.chatModelInfo?.supportsVision
-            ?? appState.localModels.first { $0.path == appState.selectedModelPath }?.hasVision
-            ?? false
+        seesImages(server: appState.server, localModels: appState.localModels,
+                   selectedModelPath: appState.selectedModelPath, modelId: nil)
+    }
+
+    /// The model a request will actually name (`nil` = the server default).
+    /// Capability follows that destination, not whatever is picked globally.
+    static func seesImages(appState: AppState, modelId: String?) -> Bool {
+        seesImages(server: appState.server, localModels: appState.localModels,
+                   selectedModelPath: appState.selectedModelPath, modelId: modelId)
+    }
+
+    /// Pure capability lookup for one concrete destination.
+    static func seesImages(server: ServerManager, localModels: [LocalModel],
+                           selectedModelPath: String, modelId: String?) -> Bool {
+        guard let modelId else {
+            return server.chatModelInfo?.supportsVision
+                ?? localModels.first { $0.path == selectedModelPath }?.hasVision
+                ?? false
+        }
+        if let info = server.allModels.first(where: { $0.name == modelId }) {
+            if info.provider != nil || info.lanPeer != nil { return false }
+            if info.loaded { return info.supportsVision }
+        }
+        if let local = localModels.first(where: { $0.path == modelId }) {
+            return local.hasVision
+        }
+        if modelId == selectedModelPath || server.residentChatModel?.name == modelId {
+            return server.chatModelInfo?.supportsVision
+                ?? localModels.first { $0.path == selectedModelPath }?.hasVision
+                ?? false
+        }
+        return false
+    }
+
+    /// Whether this chat can return local workspace previews to its model.
+    /// `modelId` is the id the request will carry; checking it keeps a switch
+    /// after turn start from sending previews to a remote or blind model.
+    static func canInspectImages(appState: AppState, modelId: String? = nil) -> Bool {
+        canInspectImages(server: appState.server, localModels: appState.localModels,
+                         selectedModelPath: appState.selectedModelPath,
+                         modelId: modelId)
+    }
+
+    /// Pure capability decision for one concrete destination.
+    static func canInspectImages(server: ServerManager, localModels: [LocalModel],
+                                 selectedModelPath: String,
+                                 modelId: String?) -> Bool {
+        if let modelId, AgentModelSwitch.isLanId(modelId) { return false }
+        if let modelId, let info = server.allModels.first(where: { $0.name == modelId }),
+           info.provider != nil || info.lanPeer != nil {
+            return false
+        }
+        return server.chatIsLocal && seesImages(server: server, localModels: localModels,
+                                                selectedModelPath: selectedModelPath, modelId: modelId)
+    }
+
+    /// The concrete endpoint plus model one request reaches. `canInspectImages`
+    /// is snapped to that destination so a request built before an await is
+    /// rechecked after it.
+    struct PreviewRoute: Equatable, Sendable {
+        let host: String
+        let port: UInt16
+        let modelId: String?
+        let canInspectImages: Bool
+    }
+
+    @MainActor
+    static func previewRoute(appState: AppState, host: String, port: UInt16,
+                             modelId: String?) -> PreviewRoute {
+        PreviewRoute(
+            host: host,
+            port: port,
+            modelId: modelId,
+            canInspectImages: canInspectImages(appState: appState, modelId: modelId)
+        )
     }
 
     /// Same request, every stage as it arrives. `image` rides the user turn.

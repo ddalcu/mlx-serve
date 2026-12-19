@@ -215,4 +215,58 @@ final class AgentResolutionTests: XCTestCase {
         XCTAssertTrue(r.tools.contains(.searchDocuments))
         XCTAssertFalse(r.toolsEnabled)
     }
+
+    func testImageCapabilitySubtractsViewImageForDefaultAndAgentTools() {
+        var defaults = defaults()
+        defaults.canInspectImages = false
+
+        let plain = AgentResolution.resolve(agent: nil, defaults: defaults)
+        XCTAssertFalse(plain.tools.contains(.viewImage))
+        XCTAssertTrue(plain.tools.contains(.readFile))
+
+        let a = agent { $0.capabilities = AgentCapabilities(tools: true, mcp: false, web: false) }
+        let resolved = AgentResolution.resolve(agent: a, defaults: defaults)
+        XCTAssertFalse(resolved.tools.contains(.viewImage))
+        XCTAssertTrue(resolved.tools.contains(.readFile))
+    }
+
+    func testRemovingTheOnlyToolDisablesTheLoop() {
+        var defaults = AppDefaultsSnapshot(
+            toolsEnabled: true,
+            tools: [.viewImage],
+            canInspectImages: false
+        )
+        XCTAssertFalse(AgentResolution.resolve(agent: nil, defaults: defaults).toolsEnabled)
+
+        defaults.tools = []
+        defaults.canInspectImages = true
+        XCTAssertTrue(
+            AgentResolution.resolve(agent: nil, defaults: defaults).toolsEnabled,
+            "MCP-only turns preserve the surface's loop flag when no tool was removed"
+        )
+    }
+
+    func testPerRoundCapabilityReResolvesBothDirectionsWithoutWideningAgentTools() {
+        var defaults = defaults()
+        defaults.canInspectImages = false
+        let blind = AgentResolution.resolve(agent: nil, defaults: defaults)
+        let blindConfig = ChatTurnEngine.TurnConfig.from(blind)
+        XCTAssertFalse(blindConfig.dispatchTools.contains(.viewImage))
+
+        let visionConfig = blindConfig.resolvingModelCapabilities(canInspectImages: true)
+        XCTAssertTrue(visionConfig.dispatchTools.contains(.viewImage))
+        let blindAgain = visionConfig.resolvingModelCapabilities(canInspectImages: false)
+        XCTAssertFalse(blindAgain.dispatchTools.contains(.viewImage))
+
+        let restricted = agent {
+            $0.capabilities = AgentCapabilities(tools: true, mcp: false, web: false)
+            $0.capabilities.advancedTools = [.readFile]
+        }
+        let restrictedResolved = AgentResolution.resolve(agent: restricted, defaults: defaults)
+        XCTAssertFalse(restrictedResolved.requestedTools.contains(.viewImage))
+        let restrictedConfig = ChatTurnEngine.TurnConfig.from(restrictedResolved)
+            .resolvingModelCapabilities(canInspectImages: true)
+        XCTAssertFalse(restrictedConfig.dispatchTools.contains(.viewImage),
+                       "a model switch must not grant a tool the agent did not allow")
+    }
 }

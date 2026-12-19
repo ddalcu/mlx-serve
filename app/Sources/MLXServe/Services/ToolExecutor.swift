@@ -18,8 +18,19 @@ enum ToolError: LocalizedError {
 
 // MARK: - Handler Protocol
 
+/// Text returned to the model plus pixels a vision-capable model may inspect.
+struct ToolOutput: Sendable {
+    let caption: String
+    var images: [ChatImage]?
+
+    init(_ caption: String, images: [ChatImage]? = nil) {
+        self.caption = caption
+        self.images = images
+    }
+}
+
 protocol ToolHandler: Sendable {
-    func execute(parameters: [String: String], workingDirectory: String?) async throws -> String
+    func execute(parameters: [String: String], workingDirectory: String?) async throws -> ToolOutput
 }
 
 // MARK: - File-tool sandbox gate
@@ -113,7 +124,7 @@ struct ShellHandler: ToolHandler {
     /// route into a guest that xctest can never boot.
     var sandboxEnabled: @Sendable () -> Bool = { AgentSandbox.shared.isEnabled }
 
-    func execute(parameters: [String: String], workingDirectory: String?) async throws -> String {
+    func execute(parameters: [String: String], workingDirectory: String?) async throws -> ToolOutput {
         guard let command = parameters["command"] else {
             throw ToolError.missingParameter("command")
         }
@@ -135,12 +146,12 @@ struct ShellHandler: ToolHandler {
                           hasRegistry: registry != nil,
                           hostShellAllowed: hostShellAllowed) {
         case .hostBackground:
-            return await startInBackground(command: command, cwd: cwd, workingDirectory: workingDirectory)
+            return ToolOutput(await startInBackground(command: command, cwd: cwd, workingDirectory: workingDirectory))
         case .hostBackgroundUnavailable:
             // Explicit flag but no registry wired → graceful error (preserves
             // the old contract). A bare `&` with no registry just runs
             // foreground as before — nothing to manage it, but no worse than today.
-            return ShellMessages.backgroundUnavailable(cwd: cwd, seconds: Int(timeoutSeconds))
+            return ToolOutput(ShellMessages.backgroundUnavailable(cwd: cwd, seconds: Int(timeoutSeconds)))
         case .sandboxBackground:
             // Sandbox ON + explicit background flag: the command must NOT reach
             // the host ProcessRegistry (that executes on the host, defeating the
@@ -155,17 +166,17 @@ struct ShellHandler: ToolHandler {
             let execOut = try await AgentSandbox.shared.runForeground(
                 command: wrapped, workingDirectory: workingDirectory, timeout: timeoutSeconds)
             let pid = Self.parseSandboxBackgroundPID(execOut) ?? 0
-            return await registerSandboxBackground(command: stripped, guestPID: pid,
-                                                    logPath: logPath, cwd: cwd)
+            return ToolOutput(await registerSandboxBackground(command: stripped, guestPID: pid,
+                                                               logPath: logPath, cwd: cwd))
         case .sandboxForeground:
             // Sandbox ON: run inside the isolated Linux guest. A trailing `&`
             // rides through unchanged — the guest shell backgrounds it itself.
             // We do NOT fall back to the host on a sandbox error — the user
             // opted into isolation.
-            return try await AgentSandbox.shared.runForeground(
-                command: command, workingDirectory: workingDirectory, timeout: timeoutSeconds)
+            return ToolOutput(try await AgentSandbox.shared.runForeground(
+                command: command, workingDirectory: workingDirectory, timeout: timeoutSeconds))
         case .hostForeground:
-            return try await runForeground(command: command, cwd: cwd, workingDirectory: workingDirectory)
+            return ToolOutput(try await runForeground(command: command, cwd: cwd, workingDirectory: workingDirectory))
         }
     }
 
@@ -511,7 +522,7 @@ struct ReadFileHandler: ToolHandler {
     /// Read-only roots outside the workspace: skill folders the model loads on demand.
     var readableRoots: [String] = [SkillManager.defaultSkillsDir]
 
-    func execute(parameters: [String: String], workingDirectory: String?) async throws -> String {
+    func execute(parameters: [String: String], workingDirectory: String?) async throws -> ToolOutput {
         try gate.check(workingDirectory: workingDirectory)
         guard let path = parameters["path"] else {
             throw ToolError.missingParameter("path")
@@ -531,7 +542,7 @@ struct ReadFileHandler: ToolHandler {
         let actualEnd = min(totalLines, endLine)
 
         guard actualStart <= actualEnd else {
-            return "Invalid line range: \(startLine)-\(endLine) (file has \(totalLines) lines)"
+            return ToolOutput("Invalid line range: \(startLine)-\(endLine) (file has \(totalLines) lines)")
         }
 
         let slice = lines[actualStart - 1..<actualEnd]
@@ -550,7 +561,7 @@ struct ReadFileHandler: ToolHandler {
             }
         }
 
-        return numbered
+        return ToolOutput(numbered)
     }
 }
 
@@ -601,7 +612,7 @@ struct WriteFileHandler: ToolHandler {
 
     var gate = FileToolSandboxGate()
 
-    func execute(parameters: [String: String], workingDirectory: String?) async throws -> String {
+    func execute(parameters: [String: String], workingDirectory: String?) async throws -> ToolOutput {
         try gate.check(workingDirectory: workingDirectory)
         guard let path = parameters["path"], let content = parameters["content"] else {
             throw ToolError.missingParameter("path and content")
@@ -622,11 +633,11 @@ struct WriteFileHandler: ToolHandler {
             defer { try? handle.close() }
             try handle.seekToEnd()
             try handle.write(contentsOf: Data(content.utf8))
-            return "Appended \(content.count) characters to \(path)"
+            return ToolOutput("Appended \(content.count) characters to \(path)")
         }
         // Overwrite, or create the file when appending to one that doesn't exist yet.
         try content.write(toFile: fullPath, atomically: true, encoding: .utf8)
-        return "Wrote \(content.count) characters to \(path)\(append ? " (new file)" : "")"
+        return ToolOutput("Wrote \(content.count) characters to \(path)\(append ? " (new file)" : "")")
     }
 }
 
@@ -635,7 +646,7 @@ struct WriteFileHandler: ToolHandler {
 struct EditFileHandler: ToolHandler {
     var gate = FileToolSandboxGate()
 
-    func execute(parameters: [String: String], workingDirectory: String?) async throws -> String {
+    func execute(parameters: [String: String], workingDirectory: String?) async throws -> ToolOutput {
         try gate.check(workingDirectory: workingDirectory)
         guard let path = parameters["path"] else {
             throw ToolError.missingParameter("path")
@@ -668,7 +679,7 @@ struct EditFileHandler: ToolHandler {
                                         with: repeatElement(text.breaks.first ?? "\n", count: newLines.count - 1))
             content = text.joined
             try content.write(toFile: fullPath, atomically: true, encoding: .utf8)
-            return "Edited \(path) (replaced lines \(actualStart)-\(actualEnd))"
+            return ToolOutput("Edited \(path) (replaced lines \(actualStart)-\(actualEnd))")
         }
 
         // Text-based editing: find + replace
@@ -695,7 +706,7 @@ struct EditFileHandler: ToolHandler {
 
         content = content.replacingOccurrences(of: find, with: replace)
         try content.write(toFile: fullPath, atomically: true, encoding: .utf8)
-        return "Edited \(path)"
+        return ToolOutput("Edited \(path)")
     }
 
     /// Tolerant line-number parse: "45", "45,", " 45 " all read as 45. A weak
@@ -714,7 +725,7 @@ struct EditFileHandler: ToolHandler {
 struct SearchFilesHandler: ToolHandler {
     var gate = FileToolSandboxGate()
 
-    func execute(parameters: [String: String], workingDirectory: String?) async throws -> String {
+    func execute(parameters: [String: String], workingDirectory: String?) async throws -> ToolOutput {
         try gate.check(workingDirectory: workingDirectory)
         guard let pattern = parameters["pattern"] else {
             throw ToolError.missingParameter("pattern")
@@ -736,7 +747,7 @@ struct SearchFilesHandler: ToolHandler {
         let lines = await Task.detached(priority: .userInitiated) {
             FileSearcher.search(options)
         }.value
-        return FileSearcher.render(lines, pattern: pattern)
+        return ToolOutput(FileSearcher.render(lines, pattern: pattern))
     }
 }
 
@@ -746,7 +757,7 @@ struct SearchFilesHandler: ToolHandler {
 struct ListFilesHandler: ToolHandler {
     var gate = FileToolSandboxGate()
 
-    func execute(parameters: [String: String], workingDirectory: String?) async throws -> String {
+    func execute(parameters: [String: String], workingDirectory: String?) async throws -> ToolOutput {
         try gate.check(workingDirectory: workingDirectory)
         let path = parameters["path"] ?? "."
         let fullPath = try resolveAndConfine(path, workingDirectory: workingDirectory)
@@ -792,11 +803,11 @@ struct ListFilesHandler: ToolHandler {
         }
 
         if entries.isEmpty {
-            return "No files found in \(path)" + (pattern != nil ? " matching '\(pattern!)'" : "")
+            return ToolOutput("No files found in \(path)" + (pattern != nil ? " matching '\(pattern!)'" : ""))
         }
         let result = entries.joined(separator: "\n")
         let suffix = entries.count >= 200 ? "\n[... truncated at 200 entries]" : ""
-        return result + suffix
+        return ToolOutput(result + suffix)
     }
 
     /// Simple glob matching supporting * and ** wildcards. Shared with
@@ -833,14 +844,14 @@ private func withBrowserToolTimeout<T: Sendable>(
 // MARK: - Web Search (DuckDuckGo)
 
 struct WebSearchHandler: ToolHandler {
-    func execute(parameters: [String: String], workingDirectory: String?) async throws -> String {
+    func execute(parameters: [String: String], workingDirectory: String?) async throws -> ToolOutput {
         guard let query = parameters["query"], !query.isEmpty else {
             throw ToolError.missingParameter("query")
         }
         let encoded = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
         let url = "https://html.duckduckgo.com/html/?q=\(encoded)"
 
-        return try await withBrowserToolTimeout("webSearch") {
+        return ToolOutput(try await withBrowserToolTimeout("webSearch") {
             let browser = await BrowserManager.shared
             _ = try await browser.navigate(to: url)
             // Wait for search results to render
@@ -872,17 +883,17 @@ struct WebSearchHandler: ToolHandler {
             """
             let result = try await browser.evaluateJS(js)
             return "Search results for '\(query)':\n\n\(result)"
-        }
+        })
     }
 }
 
 // MARK: - Built-in Browser (WKWebView)
 
 struct BrowseHandler: ToolHandler {
-    func execute(parameters: [String: String], workingDirectory: String?) async throws -> String {
+    func execute(parameters: [String: String], workingDirectory: String?) async throws -> ToolOutput {
         let action = parameters["action"] ?? "navigate"
 
-        return try await withBrowserToolTimeout("browse(\(action))") {
+        return ToolOutput(try await withBrowserToolTimeout("browse(\(action))") {
             let browser = await BrowserManager.shared
 
             switch action {
@@ -938,7 +949,7 @@ struct BrowseHandler: ToolHandler {
                 }
                 return try await browser.readText()
             }
-        }
+        })
     }
 }
 
@@ -946,12 +957,12 @@ struct BrowseHandler: ToolHandler {
 // MARK: - Save Memory
 
 struct SaveMemoryHandler: ToolHandler {
-    func execute(parameters: [String: String], workingDirectory: String?) async throws -> String {
+    func execute(parameters: [String: String], workingDirectory: String?) async throws -> ToolOutput {
         guard let memory = parameters["memory"] else {
             throw ToolError.missingParameter("memory")
         }
         AgentPrompt.saveMemory(memory)
-        return "OK"
+        return ToolOutput("OK")
     }
 }
 
@@ -977,27 +988,68 @@ let workspaceRequiredMessage = "no working folder is set for this session — th
 /// Resolve a path and verify it stays within the working directory.
 /// Returns the resolved absolute path, or throws if it escapes the workspace
 /// — or when no workspace is set at all (never unconfined).
-private func resolveAndConfine(_ path: String, workingDirectory: String?, readableRoots: [String] = []) throws -> String {
+func resolveAndConfine(_ path: String, workingDirectory: String?, readableRoots: [String] = []) throws -> String {
     guard let wd = workingDirectory else {
         throw ToolError.executionFailed(workspaceRequiredMessage)
     }
-    let resolved: String
-    if path.hasPrefix("/") || path.hasPrefix("~") {
-        resolved = NSString(string: path).expandingTildeInPath
-    } else {
-        resolved = (wd as NSString).appendingPathComponent(path)
+    let resolved = try canonicalFilePath(resolvePath(path, workingDirectory: wd))
+    let canonicalWd = try canonicalFilePath(wd)
+    let within: (String) -> Bool = { root in
+        if root == "/" { return resolved.hasPrefix("/") }
+        return resolved == root || resolved.hasPrefix(root + "/")
+    }
+    let canonicalReadableRoots = try readableRoots.map(canonicalFilePath)
+    guard within(canonicalWd) || canonicalReadableRoots.contains(where: within) else {
+        throw ToolError.executionFailed("Access denied: path '\(path)' resolves to '\(resolved)' which is outside the workspace '\(canonicalWd)'")
     }
 
-    // Normalize to resolve ".." and symlinks for accurate prefix check
-    let normalizedResolved = (resolved as NSString).standardizingPath
-    let normalizedWd = (wd as NSString).standardizingPath
+    return resolved
+}
 
-    let within = { (root: String) in normalizedResolved == root || normalizedResolved.hasPrefix(root + "/") }
-    guard within(normalizedWd) || readableRoots.contains(where: { within(($0 as NSString).standardizingPath) }) else {
-        throw ToolError.executionFailed("Access denied: path '\(path)' resolves to '\(normalizedResolved)' which is outside the workspace '\(normalizedWd)'")
+/// Resolve every existing symlink while retaining a nonexistent output tail.
+/// Component-by-component resolution preserves POSIX semantics for `..` after
+/// a symlink, unlike lexical standardization before symlink resolution.
+private func canonicalFilePath(_ path: String) throws -> String {
+    let expanded = (path as NSString).expandingTildeInPath
+    let absolute = expanded.hasPrefix("/")
+        ? expanded
+        : (FileManager.default.currentDirectoryPath as NSString).appendingPathComponent(expanded)
+    var resolved: [String] = []
+    var pending = absolute.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+    var followedLinks = 0
+
+    while !pending.isEmpty {
+        let component = pending.removeFirst()
+        if component == "." { continue }
+        if component == ".." {
+            if !resolved.isEmpty { resolved.removeLast() }
+            continue
+        }
+
+        let candidate = "/" + (resolved + [component]).joined(separator: "/")
+        var info = stat()
+        if Darwin.lstat(candidate, &info) == 0,
+           (info.st_mode & S_IFMT) == S_IFLNK {
+            followedLinks += 1
+            guard followedLinks <= 40 else {
+                throw ToolError.executionFailed("Too many symbolic links while resolving: \(path)")
+            }
+            var buffer = [CChar](repeating: 0, count: Int(PATH_MAX) + 1)
+            let count = buffer.withUnsafeMutableBufferPointer { bytes in
+                Darwin.readlink(candidate, bytes.baseAddress, bytes.count - 1)
+            }
+            guard count >= 0 else {
+                throw ToolError.executionFailed("Cannot resolve symbolic link: \(candidate)")
+            }
+            let target = String(cString: buffer)
+            let targetParts = target.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+            pending.insert(contentsOf: targetParts, at: 0)
+            if target.hasPrefix("/") { resolved.removeAll(keepingCapacity: true) }
+            continue
+        }
+        resolved.append(component)
     }
-
-    return normalizedResolved
+    return "/" + resolved.joined(separator: "/")
 }
 
 // MARK: - Executor
@@ -1011,6 +1063,7 @@ class ToolExecutor: ObservableObject {
     private let handlers: [AgentToolKind: any ToolHandler] = [
         .shell: ShellHandler(),
         .readFile: ReadFileHandler(),
+        .viewImage: ViewImageHandler(),
         .writeFile: WriteFileHandler(),
         .editFile: EditFileHandler(),
         .searchFiles: SearchFilesHandler(),
@@ -1041,7 +1094,7 @@ class ToolExecutor: ObservableObject {
                 }
                 let output = try await handler.execute(parameters: step.parameters, workingDirectory: workingDirectory)
                 let elapsed = Int64((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
-                results.append(StepResult(stepId: step.id, status: .success, output: output, durationMs: elapsed))
+                results.append(StepResult(stepId: step.id, status: .success, output: output.caption, durationMs: elapsed))
             } catch {
                 let elapsed = Int64((DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds) / 1_000_000)
                 results.append(StepResult(stepId: step.id, status: .failed, output: "", error: error.localizedDescription, durationMs: elapsed))
