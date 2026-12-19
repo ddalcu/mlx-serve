@@ -321,11 +321,10 @@ pub fn parseTekkenContent(io: std.Io, allocator: std.mem.Allocator, content: []c
         const b64_val = item.object.get("token_bytes") orelse return error.BadTekken;
         if (b64_val != .string) return error.BadTekken;
         const dec_len = dec.calcSizeForSlice(b64_val.string) catch return error.BadTekken;
-        try scratch.resize(allocator, dec_len);
-        dec.decode(scratch.items, b64_val.string) catch return error.BadTekken;
-        for (scratch.items) |b| {
-            slab_bytes += std.unicode.utf8CodepointSequenceLength(b2u[b]) catch unreachable;
-        }
+        // Pass 2 base64-decodes each entry once. A byte-level BPE token's
+        // decoded bytes each map to one code point through `b2u`; UTF-8 for
+        // that code point is at most 4 bytes, so skip the sizing decode pass.
+        slab_bytes +|= dec_len * 4;
     }
     for (specials_items) |item| {
         if (item != .object) continue;
