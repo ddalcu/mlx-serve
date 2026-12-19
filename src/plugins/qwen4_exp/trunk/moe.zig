@@ -471,7 +471,9 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     const total_inds: c_int = B * S * K;
     // A per-expert gate scale forces the sorted path (the fused decode kernels have nowhere to apply it).
     const has_gate_scale = mw.gate_expert_scale.ctx != null;
-    const do_sort = B * S > 1 or total_inds >= 64 or has_gate_scale;
+    // A GGUF bank's gathers read no shared tile, so a short verify block gains nothing from sorting its pairs.
+    const gguf_rows = mlx.cudaAvailable() and B * S <= 7 and gate_qp.mode == .gguf and up_qp.mode == .gguf and down_qp.mode == .gguf;
+    const do_sort = (B * S > 1 and !gguf_rows) or total_inds >= 64 or has_gate_scale;
     const no_idx = mlx.mlx_array{ .ctx = null };
 
     var down_out = mlx.mlx_array_new();

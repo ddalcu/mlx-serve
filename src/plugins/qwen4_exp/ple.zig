@@ -123,7 +123,7 @@ pub fn pleEmbedding(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, en
         }
         break :blk self.pleClaimSpecCapture(entry, n);
     };
-    if (st.gpu != null and mlx.streamIsGpu(self.s)) {
+    if (st.gpu != null and mlx.streamOnGpuDevice(self.s)) {
         return self.pleEmbeddingGpu(ctx, st.gpu.?, token_ids, entry, layer, seq_len, capture, &shape);
     }
     // Packed bf16 on the host (RNE) so the upload is one copy — no
