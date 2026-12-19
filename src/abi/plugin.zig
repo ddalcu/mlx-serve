@@ -1503,6 +1503,11 @@ pub const ModelTable = extern struct {
     /// `.prefill` rows, and rows may carry different `adapter_id`s.
     forward_group: ?*const fn (m: *anyopaque, fs: [*]const Forward, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict = null,
 
+    /// After the load: the bytes this model holds fewer than its pack's shards (a compacted bank, a dropped tensor).
+    /// The engine sizes the chunk and the context from the shards less this, where it would floor at all of them.
+    /// Null = none. Read it through `shedOf`.
+    shed_bytes: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,
+
     /// `passes`, or null from a plugin whose table ends before it.
     pub fn passHooks(t: *const ModelTable) ?*const PassHooks {
         if (t.size < @offsetOf(ModelTable, "passes") + @sizeOf(?*const PassHooks)) return null;
@@ -1520,6 +1525,12 @@ pub const ModelTable = extern struct {
     pub fn forwardGroupOf(t: *const ModelTable) @FieldType(ModelTable, "forward_group") {
         if (t.size < @offsetOf(ModelTable, "forward_group") + @sizeOf(@FieldType(ModelTable, "forward_group"))) return null;
         return t.forward_group;
+    }
+
+    /// `shed_bytes`, null on a table whose `size` ends before it.
+    pub fn shedOf(t: *const ModelTable) @FieldType(ModelTable, "shed_bytes") {
+        if (t.size < @offsetOf(ModelTable, "shed_bytes") + @sizeOf(@FieldType(ModelTable, "shed_bytes"))) return null;
+        return t.shed_bytes;
     }
 
     /// The smallest table the loader admits: one built before `ready`, which reads as absent.

@@ -7,6 +7,9 @@
 - **The chat window's model picker filters as you type.** Clicking the model pill opens the ⌘L switcher beside it: type to narrow a long list, ↑/↓ and Return to pick, click outside to close. Each row shows its author, and the Custom Folder heading shows its path.
 - **Removed: Apple Intelligence as a chat model, and Create ▸ Quick Create.**
 - **A streaming chat request can ask for live prefill progress.** Setting `return_progress: true` makes `/v1/chat/completions` interleave llama.cpp/vLLM-compatible `prompt_progress` frames while the prompt forwards, so clients can tell a slow prefill from a hang.
+- **A size flag with no unit now means GB.** `--prefix-cache-mem 10`, `--prefix-cache-disk 100` and `--max-resident-mem 64` read a bare number as GB, not bytes (`10B` still means bytes); a `10` typed into the app's prefix cache memory field used to leave a 10-byte cache that saved nothing.
+- **NemoChonk Flash serves oMLX's oQ4e pack and drafts with its MTP head.** The export's fused projections, MXFP4 experts under an affine top level and `mtp_config` inside `text_config` all load; one chat decodes at 59 tokens per second with the head against 38 without it, on an M5 Ultra.
+- **NemoChonk Flash takes 31 GiB less memory.** The experts' dead channels are dropped at load with the outputs unchanged, so the oQ4e pack holds 187 GiB instead of 218 GiB and a 256 GB Mac serves its whole 1M-token context; decoding nine chats at once pays for it (88 against 57 tokens per second).
 
 ## v26.12.6 — NemoChonk, lighter and faster
 

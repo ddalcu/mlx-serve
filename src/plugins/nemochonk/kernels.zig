@@ -70,11 +70,11 @@ pub const GdpConvResult = struct {
     new_conv: Array,
 };
 
-fn useMetal(s: mlx.mlx_stream) bool {
+pub fn useMetal(s: mlx.mlx_stream) bool {
     return mlx.metalKernelsAvailable() and mlx.streamIsGpu(s);
 }
 
-fn compileKernelEx(
+pub fn compileKernelEx(
     comptime name: [*:0]const u8,
     comptime input_names: []const [*:0]const u8,
     comptime output_names: []const [*:0]const u8,
