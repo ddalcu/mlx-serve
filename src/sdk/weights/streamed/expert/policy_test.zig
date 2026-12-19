@@ -901,3 +901,23 @@ test "expert policy: anchor floor protects hottest resident in prefill, rotates 
     small.plan(&.{ 1, 1, 1 }, .decode, &out);
     try testing.expect(!small.isAnchored(1));
 }
+
+test "expert policy: anchor floor decays a stale anchor's hits so a live topic takes the floor" {
+    var p = try LayerPolicy.init(testing.allocator, 16, 3);
+    defer p.deinit(testing.allocator);
+    p.setAnchorFloor(1);
+    var out: Plan = .{};
+
+    // Warm expert 3 once; it anchors on cumulative hits.
+    p.plan(&.{ 3, 3, 3, 3 }, .decode, &out);
+    try testing.expect(p.isAnchored(3));
+
+    // Decode one aging window on a different pair: the decay drops expert 3's
+    // stale lead below the live counts and the floor moves to a live resident.
+    var i: usize = 0;
+    while (i < policy.anchor_decay_routes + 16) : (i += 1) {
+        p.plan(&.{ 4, 5 }, .decode, &out);
+    }
+    try testing.expect(!p.isAnchored(3));
+    try testing.expect(p.isAnchored(4) or p.isAnchored(5));
+}

@@ -225,7 +225,7 @@ fn Format(comptime mx: bool) type {
                 }
                 for (distinct[0..n], 0..) |e, i| at[e] = @intCast(i);
                 for (ids, 0..) |e, i| {
-                    self.kind[i] = @backingInt(rf[at[e]].bank);
+                    self.kind[i] = @intFromEnum(rf[at[e]].bank);
                     self.row[i] = rf[at[e]].row;
                 }
                 self.stream.release(r);

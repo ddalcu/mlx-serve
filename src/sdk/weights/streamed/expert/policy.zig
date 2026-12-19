@@ -24,6 +24,10 @@ const window_limit = 16;
 const w_prediction: f32 = 0.7;
 const w_frequency: f32 = 0.2;
 const w_recency: f32 = 0.1;
+/// Every this-many decode routes each expert's `total_hits` sheds an eighth
+/// (~half within ~21k decode steps), so a topic the session left behind yields
+/// the anchor floor instead of holding it on hours-old traffic.
+pub const anchor_decay_routes = 4096;
 
 pub const Load = struct { expert: u16, slot: u32, persistent: bool };
 pub const Eviction = struct { slot: u32, previous: u16, next: u16 };
@@ -141,6 +145,11 @@ pub const LayerPolicy = struct {
     anchor_slots: u32 = 0,
     total_hits: []u32,
     anchor_set: std.DynamicBitSetUnmanaged,
+    /// The hit count a resident outside `anchor_set` must reach before the set
+    /// is re-sorted: 1 while the floor has room, the weakest member's count once
+    /// full, `maxInt` while the floor is off. `plan` and the installers refresh
+    /// on a crossing instead of every mutation.
+    anchor_min: u32,
 
     /// decode's window 0 rows, the transient loads a decode plan keeps;
     /// past them its declined misses are admitted over the lowest-ranked residents the route does not use (`admitPast`).
@@ -188,6 +197,7 @@ pub const LayerPolicy = struct {
             .ahead_rank = undefined,
             .total_hits = undefined,
             .anchor_set = undefined,
+            .anchor_min = std.math.maxInt(u32),
         };
         errdefer a.free(p.slot_to_expert);
         p.expert_to_slot = try a.alloc(u32, n);
@@ -374,6 +384,7 @@ pub const LayerPolicy = struct {
     /// always retains evictable capacity.
     fn refreshAnchors(p: *LayerPolicy) void {
         p.anchor_set.unsetAll();
+        p.anchor_min = if (p.anchor_slots == 0 or p.capacity <= p.anchor_slots) std.math.maxInt(u32) else 1;
         if (p.anchor_slots == 0 or p.capacity <= p.anchor_slots or p.occupancy == 0) return;
         var n: usize = 0;
         for (p.slot_to_expert[0..p.capacity]) |e| if (e != no_expert and p.total_hits[e] > 0) {
@@ -390,7 +401,9 @@ pub const LayerPolicy = struct {
                 return x < y;
             }
         }.hotter);
-        for (ranked[0..@min(@as(usize, p.anchor_slots), n)]) |e| p.anchor_set.set(e);
+        const kept = ranked[0..@min(@as(usize, p.anchor_slots), n)];
+        for (kept) |e| p.anchor_set.set(e);
+        if (kept.len == p.anchor_slots) p.anchor_min = p.total_hits[kept[kept.len - 1]];
     }
 
     /// One decode route of the layer (its unique experts) into the request's counts: the rate takes them at the
@@ -456,6 +469,7 @@ pub const LayerPolicy = struct {
         p.free_seed.unsetAll();
         @memset(p.total_hits, 0);
         p.anchor_set.unsetAll();
+        p.anchor_min = if (p.anchor_slots == 0 or p.capacity <= p.anchor_slots) std.math.maxInt(u32) else 1;
         // No resident left: forgetPrompt clears the prompt state and sets no recency.
         _ = p.forgetPrompt();
         return n;
@@ -527,7 +541,6 @@ pub const LayerPolicy = struct {
         defer for (held) |s| p.held.unset(s);
         for (experts) |e| if (e < p.n_experts) p.retained.set(e);
         defer for (experts) |e| if (e < p.n_experts) p.retained.unset(e);
-        p.refreshAnchors();
         p.rankAhead(experts);
         var n: usize = 0;
         for (experts, 0..) |e, i| {
@@ -546,7 +559,7 @@ pub const LayerPolicy = struct {
             p.free_seed.unset(e);
             p.clock += 1;
             p.recency[e] = p.clock;
-            p.refreshAnchors();
+            if (p.total_hits[e] >= p.anchor_min) p.refreshAnchors();
             out[n] = .{ .expert = e, .slot = slot };
             n += 1;
         }
@@ -613,7 +626,7 @@ pub const LayerPolicy = struct {
         p.occupancy -= 1;
         p.protected.unset(expert);
         p.recency[expert] = 0;
-        p.refreshAnchors();
+        if (p.anchor_set.isSet(expert)) p.refreshAnchors();
     }
 
     /// Resolves one route. `ids` holds at most `max_route_ids` expert ids
@@ -642,15 +655,23 @@ pub const LayerPolicy = struct {
         defer for (unique) |e| p.in_route.unset(e);
         // A route uses its experts: a free seed row among them is a resident as any other from now on.
         for (unique) |e| p.free_seed.unset(e);
-        for (ids) |e| p.total_hits[e] +|= 1;
+        var crossed = false;
+        for (ids) |e| {
+            p.total_hits[e] +|= 1;
+            if (!p.anchor_set.isSet(e) and p.expert_to_slot[e] != no_slot and p.total_hits[e] >= p.anchor_min) crossed = true;
+        }
 
         if (phase == .decode) {
             p.epoch += 1;
             for (ids) |e| p.last_used[e] = p.epoch;
             p.observe(unique);
             p.tallyRoute(unique);
+            if (@mod(p.epoch, anchor_decay_routes) == 0) {
+                for (p.total_hits) |*h| h.* -= h.* >> 3;
+                crossed = true;
+            }
         }
-        p.refreshAnchors();
+        if (crossed) p.refreshAnchors();
         for (unique) |e| {
             if (p.expert_to_slot[e] != no_slot) {
                 out.hits[out.n_hits] = e;
@@ -764,7 +785,7 @@ pub const LayerPolicy = struct {
         } else p.occupancy += 1;
         p.slot_to_expert[slot] = e;
         p.expert_to_slot[e] = slot;
-        p.refreshAnchors();
+        if (p.total_hits[e] >= p.anchor_min or (previous != no_expert and p.anchor_set.isSet(previous))) p.refreshAnchors();
     }
 
     fn emptySlot(p: *const LayerPolicy) ?u32 {
@@ -781,7 +802,6 @@ pub const LayerPolicy = struct {
         std.debug.assert(p.seed.isSet(e) and p.expert_to_slot[e] == no_slot);
         for (held) |s| p.held.set(s);
         defer for (held) |s| p.held.unset(s);
-        p.refreshAnchors();
         const slot = p.emptySlot() orelse (if (p.prompt_keep) null else p.probationVictim()) orelse return null;
         const victim = p.slot_to_expert[slot];
         if (victim != no_expert) {
@@ -795,7 +815,7 @@ pub const LayerPolicy = struct {
         p.clock += 1;
         p.recency[e] = p.clock;
         p.protected.set(e);
-        p.refreshAnchors();
+        if (p.total_hits[e] >= p.anchor_min or (victim != no_expert and p.anchor_set.isSet(victim))) p.refreshAnchors();
         return slot;
     }
 
