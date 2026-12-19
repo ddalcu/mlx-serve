@@ -115,7 +115,7 @@ fn softcapBody(p: *const Softcap, in: []const Array, out: *[1]Array) anyerror!vo
 
 fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     const c = config.of(ctx.parsed);
-    var r = try loader.Reader.open(ctx, c.block_json, &.{ "model.language_model", "model" }, "embed_tokens.weight");
+    var r = try loader.Reader.open(ctx, c.block_json, &.{ "model.language_model", "language_model.model", "model" }, "embed_tokens.weight");
     defer r.close();
     const s = r.s;
 
