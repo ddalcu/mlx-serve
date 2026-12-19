@@ -41,6 +41,7 @@ pub const table: host.Api = .{
     .holds_pair = distributed.holds,
     .hot_cache_bytes = hotCacheBytes,
     .run_generation = runGeneration,
+    .decision_score = decisionScore,
     .compute_embeddings = computeEmbeddings,
     .encode_vision = encodeVision,
     .export_cache = exportCache,
@@ -146,6 +147,32 @@ fn runGeneration(sch: *Scheduler, req: *requests.GenRequest) ?[]const u8 {
     return null;
 }
 
+/// The trunk a decision pass runs on: one whose forward this Mac serves alone (a Thunderbolt pair runs it apart).
+fn decisionTrunk(lm: *const LoadedModel) ?*@import("../../plugins/qwen4_exp/trunk.zig").Trunk {
+    const t = (lm.transformer orelse return null).qwen4Trunk() orelse return null;
+    return if (t.dist_peer == null and t.dist_tp == null) t else null;
+}
+
+fn decisionScore(lm: *LoadedModel, prefix: []const u32, suffixes: []const []const u32, cand_ids: []const u32, out: []f32, vision: ?*const host.DecisionVision, cached: *u64) ?[]const u8 {
+    const t = decisionTrunk(lm) orelse return "Unsupported";
+    var emb: mlx.mlx_array = .{ .ctx = null };
+    defer if (emb.ctx != null) {
+        _ = mlx.mlx_array_free(emb);
+    };
+    var pos: ?[]const i32 = null;
+    var delta: i32 = 0;
+    var hash: u64 = 0;
+    if (vision) |v| {
+        // The prefix's images are encoded here, on the inference thread, right before its pass.
+        emb = @import("media_encode.zig").encodeVisionItemsSync(lm.allocator, lm, v.items, v.item_keys) catch |e| return @errorName(e);
+        pos = v.mrope_pos;
+        delta = v.mrope_delta;
+        hash = v.media_hash;
+    }
+    cached.* = @import("modules/call.zig").call("qwen4_decision_score", .{ t, prefix, suffixes, cand_ids, out, emb, pos, delta, hash }) catch |e| return @errorName(e);
+    return null;
+}
+
 fn computeEmbeddings(sch: *Scheduler, req: *requests.EmbedRequest, out: *[][]f32) ?[]const u8 {
     out.* = scheduler.computeEmbeddings(sch, req) catch |e| return @errorName(e);
     return null;
@@ -218,6 +245,7 @@ fn facts(lm: *const LoadedModel, out: *host.Facts) void {
         .qwen4_w8a8 = if (trunk) |t| t.w8a8.mode else null,
         .has_mtp = lm.mtp != null,
         .has_transformer = lm.transformer != null,
+        .decisions = decisionTrunk(lm) != null,
         .module_owned = if (lm.transformer) |t| t.ownsModuleDecodeState() else false,
         .images = if (lm.vision_encoder) |ve| ve.supportsImages() else false,
         .audio = if (lm.vision_encoder) |ve| ve.supportsAudio() else false,

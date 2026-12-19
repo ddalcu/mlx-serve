@@ -151,6 +151,20 @@ const apiReference = [
   },
   {
     method: "POST",
+    path: "/v1/systemone/image",
+    description: N(
+      "A decision with images · multipart form: the JSON body in a request part, up to 16 image files",
+    ),
+  },
+  {
+    method: "POST",
+    path: "/predict",
+    description: N(
+      "Jev-Style multiple choice on a qwen4 chat model · a state, one question and 2 to 26 options",
+    ),
+  },
+  {
+    method: "POST",
     path: "/tokenize",
     description: N("Tokenize a string"),
   },

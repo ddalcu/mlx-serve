@@ -229,6 +229,13 @@ test "takeMergeable: merges the contiguous run of same-model decision jobs withi
     try testing.expectEqual(&r[2], batch[2]);
     try testing.expectEqual(&r[3], q.items[0]); // stays queued for the next tick
 
+    // A request past the cap (350 questions asked in both orders) still runs, alone.
+    var big = dec.req(&dummy, m1, 700, noop.many);
+    batch[0] = &big;
+    try testing.expectEqual(@as(usize, 1), takeMergeable(&q, &batch, 1));
+    try testing.expectEqual(&r[3], q.items[0]);
+    batch[0] = &r[0];
+
     // A media job ahead of a decision job keeps its place; nothing jumps it.
     q.clearRetainingCapacity();
     try q.append(a, &media);

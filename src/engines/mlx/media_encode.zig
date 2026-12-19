@@ -188,7 +188,38 @@ fn applyRadioVideoEvs(req: *VisionEncodeRequest, vision_enc: *VisionEncoder, com
 /// One piece's rows: the plugin's towers where it declares them, else the encoder's own.
 fn encodePiece(req: *VisionEncodeRequest, vision_enc: *VisionEncoder, item: VisionItem, key: u64) !mlx.mlx_array {
     if (vision_enc.plugin_media) |*pm| return pm.encode(pluginInput(item), key, qwen_vision.ENGINE_MAX_PIXELS, req.model.tokenizer);
-    return encodeVisionItem(req, vision_enc, item);
+    return encodeVisionItem(req.allocator, req.model, vision_enc, item);
+}
+
+/// `items`' rows concatenated along the token axis in order, encoded on the calling (inference) thread, the encoder
+/// cache serving an item it holds under its key (`item_keys`) as `runVisionEncode` does. The caller owns the result.
+pub fn encodeVisionItemsSync(allocator: std.mem.Allocator, lm: *model_registry_mod.LoadedModel, items: []const VisionItem, item_keys: []const u64) !mlx.mlx_array {
+    const vision_enc = lm.vision_encoder orelse return error.VisionEncoderNotLoaded;
+    if (items.len == 0 or items.len != item_keys.len) return error.EmptyImages;
+    // A plugin's tower expands each item to its own placeholder run, which the caller's prompt does not lay out.
+    if (vision_enc.plugin_media != null) return error.Unsupported;
+    var parts: std.ArrayList(mlx.mlx_array) = .empty;
+    defer {
+        for (parts.items) |p| _ = mlx.mlx_array_free(p);
+        parts.deinit(allocator);
+    }
+    try parts.ensureTotalCapacityPrecise(allocator, items.len);
+    const epoch = vision_enc.emb_cache.beginRequest();
+    for (items, item_keys) |item, key| {
+        const emb = vision_enc.emb_cache.get(key) orelse blk: {
+            const fresh = try encodeVisionItem(allocator, lm, vision_enc, item);
+            vision_enc.emb_cache.put(vision_enc.allocator, key, fresh, vision_mod.EmbeddingCache.CAP_BYTES, epoch);
+            break :blk fresh;
+        };
+        parts.appendAssumeCapacity(emb);
+    }
+    if (parts.items.len == 1) return parts.pop().?;
+    const vec = mlx.mlx_vector_array_new_data(parts.items.ptr, parts.items.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 1, vision_enc.s));
+    return out;
 }
 
 /// The plugin's decoded input for one piece: RGB8 frames (an image is one) or 16 kHz f32 samples.
@@ -212,7 +243,7 @@ fn keepRun(req: *VisionEncodeRequest, pm: *const plugin_media.PluginMedia, key: 
 }
 
 /// `[1, n, hidden]` soft tokens for one item.
-fn encodeVisionItem(req: *VisionEncodeRequest, vision_enc: anytype, item: VisionItem) !mlx.mlx_array {
+fn encodeVisionItem(allocator: std.mem.Allocator, lm: *model_registry_mod.LoadedModel, vision_enc: anytype, item: VisionItem) !mlx.mlx_array {
     switch (item) {
         .image => |img| {
             if (img.grid_h > 0) {
@@ -250,12 +281,12 @@ fn encodeVisionItem(req: *VisionEncodeRequest, vision_enc: anytype, item: Vision
         },
         .audio => |clip| {
             if (vision_enc.qwen_audio) |*qa| return qa.forward(clip);
-            const cfg = req.model.config orelse return error.NoConfig;
+            const cfg = lm.config orelse return error.NoConfig;
             const spt: usize = if (cfg.audio_samples_per_token > 0) cfg.audio_samples_per_token else 640;
             const n_frames = (clip.len / 4 + spt - 1) / spt;
             if (n_frames == 0) return error.EmptyAudio;
-            const buf = try req.allocator.alloc(f32, n_frames * spt);
-            defer req.allocator.free(buf); // mlx_array_new_data copies
+            const buf = try allocator.alloc(f32, n_frames * spt);
+            defer allocator.free(buf); // mlx_array_new_data copies
             @memset(buf, 0);
             @memcpy(std.mem.sliceAsBytes(buf)[0..clip.len], clip);
             const shape = [_]c_int{ 1, @intCast(n_frames), @intCast(spt) };

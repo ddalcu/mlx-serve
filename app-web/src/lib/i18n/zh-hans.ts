@@ -162,6 +162,8 @@ const ZH: Record<string, string> = {
   "95 — groove": "95 —— 律动",
   "A light touch: the model takes the overall feel and timbre from up to 30 seconds of the clip, it does not recreate the song.":
     "轻度处理：模型只从最多 30 秒的片段中提取整体感觉与音色，不会重新演绎整首歌曲。",
+  "A decision with images · multipart form: the JSON body in a request part, up to 16 image files":
+    "带图片的决策 · 多部分表单：JSON 请求体放在 request 部分，最多 16 个图片文件",
   "A video request is already running.": "已有视频请求正在运行。",
   "A wordless track. Lyrics are kept here for later, and omitted from this request.":
     "纯音乐音轨。歌词保留在此处供以后使用，不会随本次请求发送。",
@@ -642,6 +644,8 @@ const ZH: Record<string, string> = {
   "Item no longer exists.": "项目已不存在。",
   Japanese: "日语",
   "Jazz trio": "爵士三重奏",
+  "Jev-Style multiple choice on a qwen4 chat model · a state, one question and 2 to 26 options":
+    "在 qwen4 聊天模型上进行 Jev-Style 多项选择 · 一个状态、一个问题和 2 到 26 个选项",
   "Jump to the latest message ↓": "跳到最新消息 ↓",
   "KV + state": "KV + 状态",
   "Keep a subject (image reference)": "保留主体（图片参考）",

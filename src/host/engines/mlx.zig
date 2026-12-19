@@ -45,6 +45,11 @@ pub const Api = struct {
     hot_cache_bytes: *const fn (*const LoadedModel) u64,
     // ── GPU-thread jobs
     run_generation: *const fn (*Scheduler, *requests.GenRequest) Err,
+    /// A decision pass on a model that scores on its own trunk (`Facts.decisions`), inference thread: the next-token
+    /// logits of every prompt `prefix ++ suffix` at the candidate ids, row-major into `out`; a prefix is kept as a
+    /// snapshot (none: a kept one the suffixes begin with serves them). With images, the prefix's are encoded first.
+    /// `cached` gets the prefix tokens read from a snapshot.
+    decision_score: *const fn (*LoadedModel, []const u32, []const []const u32, []const u32, []f32, ?*const DecisionVision, *u64) Err,
     compute_embeddings: *const fn (*Scheduler, *requests.EmbedRequest, *[][]f32) Err,
     encode_vision: *const fn (*Scheduler, *requests.VisionEncodeRequest, *mlx.mlx_array) Err,
     export_cache: *const fn (*Scheduler, *requests.CacheExportRequest) Err,
@@ -109,6 +114,16 @@ pub const Offline = struct {
     stream: bool,
 };
 
+/// A decision prefix's images (`decision_score`): encoder inputs and cache keys in prefix order, the prefix's M-RoPE
+/// table (`[3 × prefix.len]`, axis-major) and decode delta, and the nonzero hash a kept prefix is matched on.
+pub const DecisionVision = struct {
+    items: []const requests.VisionItem,
+    item_keys: []const u64,
+    mrope_pos: []const i32,
+    mrope_delta: i32,
+    media_hash: u64,
+};
+
 /// What discovery reads of a served pack: the stub parse's shell and caps.
 pub const PluginStub = struct { shell: abi_plugin.Shell, caps: abi_plugin.Caps, speaks: bool = false };
 
@@ -117,6 +132,8 @@ pub const Facts = struct {
     qwen4_w8a8: ?@import("../registry/model_settings.zig").Qwen4Mode = null,
     has_mtp: bool = false,
     has_transformer: bool = false,
+    /// The model answers decision requests on its own trunk (`decision_score`).
+    decisions: bool = false,
     /// The model keeps per-request decode state outside the KV cache (no prompt logprobs, no prefix reuse).
     module_owned: bool = false,
     /// The vision tower reads images, audio (any tower), speech (Qwen3-ASR's), video frames.
@@ -299,6 +316,13 @@ pub fn unloadModelOnlyIfIdle(sch: *Scheduler, id: []const u8) !void {
 
 pub fn runGeneration(sch: *Scheduler, req: *requests.GenRequest) !void {
     try err_name.check(api().run_generation(sch, req));
+}
+
+/// See `Api.decision_score`; returns the prefix tokens read from a snapshot.
+pub fn decisionScore(lm: *LoadedModel, prefix: []const u32, suffixes: []const []const u32, cand_ids: []const u32, out: []f32, vision: ?*const DecisionVision) !u64 {
+    var cached: u64 = 0;
+    try err_name.check(api().decision_score(lm, prefix, suffixes, cand_ids, out, vision, &cached));
+    return cached;
 }
 
 pub fn computeEmbeddings(sch: *Scheduler, req: *requests.EmbedRequest) ![][]f32 {
