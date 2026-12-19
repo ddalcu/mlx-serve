@@ -168,6 +168,9 @@ Spec decode:
   decodes on `clock.Frozen` (`sdk/testing/clock.zig`), so a policy that learns from round times takes one branch on any load.
 - **A stalled round is not what a round costs** (`Drafting.record` bounds a round at twice the rounds before it): one round that waited on a kernel's first compile owed hundreds of plain ticks, and DeepSeek-V4.1's first request after an install wrote code at serial speed.
 - **A sparse target's DFlash is policy-driven** (`engines/mlx/spec/dflash/policy.zig`, GLM): rows follow the selector's calibrated confidence, plain ticks ride the serial pipeline with their taps parked (`dflash_pending`), and the plain cost is the REQUEST's own tick interval — the shared round-cost table's plain cell ran stale-high and the policy never stepped back.
+- **A dense target declares `dflash_whole_block` with `dflash_policy`** (Muse 1.5, DFlash2 assistants only: `dflashPolicyFor`):
+  the policy verifies the whole block (its row ladder is GLM's and trims rows a dense wide lane gets free), takes a copy
+  only as a quoted span (`STRONG_SUFFIX`), and skips only when a ~20-round average fails too (`Drafting.whole_block`).
 - **A native drafter's round is handed the request's stop ids and never verifies one** (`Forward.stop_ids`): the trunk's own
   token carries the stop, as in serial decode; a kept stop row left no decode-end entry, and an agent re-prefilled its context.
 - **A native drafter's copy is looked up where a round may not run** (`copyAhead` over the committed tail): checked only

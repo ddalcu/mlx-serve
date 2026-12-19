@@ -1131,6 +1131,7 @@ pub fn initWithOptions(
             options.dflash_block_size
         else
             0;
+        const dflash_whole_block = xfm.config.caps().dflash_whole_block;
         var gen = Generator{
             .xfm = xfm,
             .model_has_mtp = options.model_has_mtp,
@@ -1173,7 +1174,7 @@ pub fn initWithOptions(
             .dflash = if (dflash_active) options.dflash else null,
             .dflash_ctx = dflash_ctx,
             .dflash_block_size = dflash_bs,
-            .dflash_pol = if (dflash_active and options.dflash_policy) .{ .plain = .seeded } else null,
+            .dflash_pol = if (dflash_active and options.dflash_policy) .{ .plain = .seeded, .pin_rows = if (dflash_whole_block) dflash_bs else 0, .drafting = .{ .whole_block = dflash_whole_block } } else null,
             .dflash_min_accepted_per_round = options.dflash_min_accepted_per_round,
             .mtp = if (mtp_active or mtp_fallback_on) options.mtp else null,
             .mtp_accept_graph = accept_route.graph,
