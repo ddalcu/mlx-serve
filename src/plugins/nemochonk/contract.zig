@@ -595,7 +595,8 @@ const Relu2 = struct {
 // ── LM head: f32 logits of bf16 rows ──
 
 const MxUp = struct {
-    pub const Params = struct {};
+    pub const Params = struct { post: u8 = 0 };
+    const CAP: f64 = 16.0;
 
     pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
         if (s.k != 768 or s.rows == 0 or s.rows > 8 or s.n == 0 or s.n > FF or s.n % 8 != 0) return null;
@@ -611,6 +612,9 @@ const MxUp = struct {
         const w = try c.add(.uint32, &.{ 3, s.n, s.k / 8 });
         const scales = try c.add(.uint8, &.{ 3, s.n, s.k / 32 });
         const ids = try c.add(.uint32, &.{ s.rows, 10 });
+        const params = try c.add(.float32, &.{2});
+        params[0] = @floatFromInt(c.p.post);
+        params[1] = CAP;
         kit.uniform(rng, x, -2, 2);
         for (w) |*v| v.* = @floatFromInt(rng.int(u32));
         for (scales) |*v| v.* = @floatFromInt(119 + @as(u8, rng.int(u3)));
@@ -652,12 +656,23 @@ const MxUp = struct {
                 p.* = c.in(0)[slot / 10 * 768 + j] * host.e2m1(code) * host.e8m0(@intFromFloat(c.in(2)[row * 24 + j / 32]));
                 m.* += @abs(p.*);
             }
-            y.* = sum.of(&t);
+            const u = sum.of(&t);
+            const cap = c.in(4)[1];
+            y.* = switch (c.p.post) {
+                0 => u,
+                1 => if (std.math.isNan(u)) u else @max(u, 0) * @max(u, 0),
+                else => blk: {
+                    if (std.math.isNan(u)) break :blk u;
+                    const r = @max(cap * std.math.tanh(u * (1 / cap)), 0);
+                    break :blk r * r;
+                },
+            };
         }
     }
 
     pub fn shipped(c: anytype, sc: *Scope, o: *Outs) !void {
-        o.add((try kernels.mxUp(sc, c.args[0], c.args[1], c.args[2], c.args[3])) orelse return error.KernelDeclined);
+        const post: kernels.MxPost = @fromBackingInt(@intCast(@as(u8, @intFromFloat(c.in(4)[0]))));
+        o.add((try kernels.mxUp(sc, c.args[0], c.args[1], c.args[2], c.args[3], post, @floatCast(c.in(4)[1]))) orelse return error.KernelDeclined);
     }
 };
 
@@ -955,7 +970,7 @@ const norm_l = launch("nemochonk_rms_norm_gated_post_strided", &.{ "o_f32", "gat
 const read_l = launch("nemochonk_wide_read_rms", &.{ "r_streams", "w_r", "norm_w", "eps" }, &.{"out"}, kernels.WIDE_READ_RMS_SOURCE, "", true, 4 * 32, 1024);
 const write_l = launch("nemochonk_wide_write", &.{ "r_streams", "u", "ret", "w_w" }, &.{"out"}, kernels.WIDE_WRITE_SOURCE, "", true, 0, 1024);
 const relu2_l = launch("nemochonk_clamped_relu2", &.{ "z", "params", "N_elem" }, &.{"out"}, kernels.CLAMPED_RELU2_SOURCE, "", true, 0, 1024);
-const mx_up_l = launch("nemochonk_mx_up", &.{ "x", "w", "s", "ids" }, &.{"out"}, kernels.MX_UP_SOURCE, "", true, 0, 1024);
+const mx_up_l = launch("nemochonk_mx_up", &.{ "x", "w", "s", "ids", "params" }, &.{"out"}, kernels.MX_UP_SOURCE, "", true, 0, 1024);
 const lm_l = launch("nemochonk_lm_head_bf16_f32", &.{ "x", "w", "V_dim" }, &.{"out"}, kernels.LM_HEAD_BF16_F32_SOURCE, "", true, 0, 768);
 const lm_wide_l = launch("nemochonk_lm_head_bf16_f32_wide", &.{ "x", "w", "V_dim" }, &.{"out"}, kernels.LM_HEAD_BF16_F32_WIDE_SOURCE, "", true, 0, 512);
 // Ks [D_idx][BS + 8] in KT (bf16).
@@ -974,6 +989,16 @@ pub fn register(set: *kc.Set) !void {
         .name = "nemochonk MXFP4 up",
         .accum = .f32,
         .depth = MxUp.depth,
+        .out = .bf16,
+        .tiles = .{ .{}, .{ .size = 8, .step = 8, .min = 8 }, .{ .size = 256, .step = 768, .min = 768 } },
+        .served = &.{ .{ .rows = 1, .n = 16, .k = 768 }, .{ .rows = 4, .n = 32, .k = 768 } },
+    });
+    try kit.add(set, MxUp, &mx_up_l, .{ .post = 2 }, .{
+        .name = "nemochonk MXFP4 up + clamped_relu2 epilogue",
+        .accum = .f32,
+        .depth = MxUp.depth,
+        // precise tanh's ~5 ulps and the square's rounding, doubled by the square.
+        .ops = 16,
         .out = .bf16,
         .tiles = .{ .{}, .{ .size = 8, .step = 8, .min = 8 }, .{ .size = 256, .step = 768, .min = 768 } },
         .served = &.{ .{ .rows = 1, .n = 16, .k = 768 }, .{ .rows = 4, .n = 32, .k = 768 } },
@@ -1100,7 +1125,10 @@ test "kernel contract nemochonk: gates 1-4 pass on every kernel" {
 
 test "kernel contract nemochonk: each declared launch is the shipped wrapper's, byte for byte" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    if (@import("../../mlx/device.zig").naxAvailable()) try expectWrapper(MxUp, &mx_up_l, .{}, .{ .rows = 4, .n = 32, .k = 768 });
+    if (@import("../../mlx/device.zig").naxAvailable()) {
+        try expectWrapper(MxUp, &mx_up_l, .{}, .{ .rows = 4, .n = 32, .k = 768 });
+        try expectWrapper(MxUp, &mx_up_l, .{ .post = 2 }, .{ .rows = 4, .n = 32, .k = 768 });
+    }
     try expectWrapper(Recur, &hh_l, .{ .route = .hh }, .{ .rows = H, .n = 4, .k = DK });
     try expectWrapper(Recur, &hh_seq_l, .{ .route = .hh_seq }, .{ .rows = H, .n = 4, .k = DK });
     try expectWrapper(Recur, &dec_l, .{ .route = .dec }, .{ .rows = H, .n = 4, .k = DK });

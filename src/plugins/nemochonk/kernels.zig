@@ -2061,6 +2061,8 @@ pub const MX_UP_SOURCE: [:0]const u8 =
     \\const uint slot = threadgroup_position_in_grid.z, lane = thread_index_in_simdgroup;
     \\const uint row = threadgroup_position_in_grid.y * 8 + simdgroup_index_in_threadgroup * 4;
     \\const uint base = ids[slot] * N + row;
+    \\const uint post = uint(params[0]);
+    \\const float cap = params[1];
     \\float sums[4] = {};
     \\#pragma unroll
     \\for (uint k = 0; k < 3; ++k) {
@@ -2070,22 +2072,36 @@ pub const MX_UP_SOURCE: [:0]const u8 =
     \\    for (uint r = 0; r < 4; ++r) {
     \\        uint z = w[(base+r)*96 + t], e = s[(base+r)*24 + t/4];
     \\        float scale = as_type<float>(e == 0 ? 0x400000u : e == 255 ? 0x7fc00000u : e << 23);
-    \\        float d[8];
-    \\        for (uint j = 0; j < 8; ++j) {
-    \\            uint a = z >> (j*4);
-    \\            d[j] = float(as_type<half>(ushort(((a & 7) << 9) | ((a & 8) << 12))) * 16384.0h);
-    \\        }
+    \\        // Eight E2M1 nibbles decoded as two subnormal-half vectors (same values, half the ops).
+    \\        const ushort4 nl = ushort4(ushort(z & 15u), ushort((z >> 4u) & 15u), ushort((z >> 8u) & 15u), ushort((z >> 12u) & 15u));
+    \\        const ushort4 nh = ushort4(ushort((z >> 16u) & 15u), ushort((z >> 20u) & 15u), ushort((z >> 24u) & 15u), ushort((z >> 28u) & 15u));
+    \\        const half4 dl = as_type<half4>((nl & ushort4(7u)) << ushort4(9u) | (nl & ushort4(8u)) << ushort4(12u)) * 16384.0h;
+    \\        const half4 dh = as_type<half4>((nh & ushort4(7u)) << ushort4(9u) | (nh & ushort4(8u)) << ushort4(12u)) * 16384.0h;
+    \\        const float d[8] = { float(dl.x), float(dl.y), float(dl.z), float(dl.w), float(dh.x), float(dh.y), float(dh.z), float(dh.w) };
     \\        sums[r] += scale * ((v[0]*d[0] + v[1]*d[1] + v[2]*d[2] + v[3]*d[3]) +
     \\                            (v[4]*d[4] + v[5]*d[5] + v[6]*d[6] + v[7]*d[7]));
     \\    }
     \\}
     \\for (uint r = 0; r < 4; ++r) {
     \\    float u = simd_sum(sums[r]);
-    \\    if (lane == 0) out[slot*N + row+r] = bfloat(u);
+    \\    if (lane == 0) {
+    \\        // post: 0 = none; 1 = ReLU^2; 2 = clamped ReLU^2, cap * tanh(u / cap) (NaN passthrough both).
+    \\        float y = u;
+    \\        if (post != 0u && y == y) {
+    \\            const float act = (post == 2u) ? cap * metal::precise::tanh(y * (1.0f / cap)) : y;
+    \\            const float rel = metal::max(act, 0.0f);
+    \\            y = rel * rel;
+    \\        }
+    \\        out[slot*N + row+r] = bfloat(y);
+    \\    }
     \\}
 ;
 
-pub fn mxUp(sc: *Scope, x: Array, w: Array, scales: Array, ids: Array) !?Array {
+/// Post-op fused into the `mx_up` epilogue (`params` = {post, cap}): `relu2` is `relu(u)^2`, `clamped_relu2`
+/// is `max(cap * tanh(u / cap), 0)^2` — bit-for-bit `clampedRelu2`'s semantics including the NaN passthrough.
+pub const MxPost = enum(u8) { none = 0, relu2 = 1, clamped_relu2 = 2 };
+
+pub fn mxUp(sc: *Scope, x: Array, w: Array, scales: Array, ids: Array, post: MxPost, cap: f32) !?Array {
     const a = mlx.getShape(x);
     const b = mlx.getShape(w);
     if (a.len != 4 or a[0] < 1 or a[0] > 8 or a[1] != 1 or a[2] != 1 or a[3] != 768 or
@@ -2098,7 +2114,7 @@ pub fn mxUp(sc: *Scope, x: Array, w: Array, scales: Array, ids: Array) !?Array {
         var kernel: ?mlx.mlx_fast_metal_kernel = null;
     };
     if (Cache.kernel == null) {
-        Cache.kernel = try compileKernel("nemochonk_mx_up", &.{ "x", "w", "s", "ids" }, &.{"out"}, MX_UP_SOURCE);
+        Cache.kernel = try compileKernel("nemochonk_mx_up", &.{ "x", "w", "s", "ids", "params" }, &.{"out"}, MX_UP_SOURCE);
         @import("../../sdk/util/log.zig").info("[nemochonk] MXFP4 expert up projection engaged K=768 N={d}\n", .{b[1]});
     }
     const cfg_key: MxUpCfgKey = .{ .a0 = a[0], .n = b[1] };
@@ -2112,7 +2128,10 @@ pub fn mxUp(sc: *Scope, x: Array, w: Array, scales: Array, ids: Array) !?Array {
         mx_up_cfgs.put(cfg_key, .{c});
         break :blk c;
     };
-    const iv = mlx.mlx_vector_array_new_data(&[_]Array{ x, w, scales, ids }, 4);
+    const pvals = [_]f32{ @floatFromInt(@backingInt(post)), cap };
+    const psh = [_]c_int{2};
+    const params = try sc.keep(mlx.mlx_array_new_data(&pvals, &psh, 1, .float32));
+    const iv = mlx.mlx_vector_array_new_data(&[_]Array{ x, w, scales, ids, params }, 5);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
