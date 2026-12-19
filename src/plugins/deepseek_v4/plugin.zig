@@ -143,11 +143,14 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
         const l1 = run(m, in.host[0..cut], pos, want, in.dev) catch return Verdict.refuse(.failed, "deepseek_v4: the forward failed");
         if (!want) _ = mlx.mlx_array_free(l1);
         const l2 = tail: {
-            errdefer {
+            dsv4.auxSnapshotIfDue(m.mdl, &m.mdl.dec_state.?) catch {
                 if (want) _ = mlx.mlx_array_free(l1);
-            }
-            dsv4.auxSnapshotIfDue(m.mdl, &m.mdl.dec_state.?) catch return Verdict.refuse(.failed, "deepseek_v4: the boundary capture failed");
-            const t = run(m, in.host[cut..], at, want, .{}) catch return Verdict.refuse(.failed, "deepseek_v4: the forward failed");
+                return Verdict.refuse(.failed, "deepseek_v4: the boundary capture failed");
+            };
+            const t = run(m, in.host[cut..], at, want, .{}) catch {
+                if (want) _ = mlx.mlx_array_free(l1);
+                return Verdict.refuse(.failed, "deepseek_v4: the forward failed");
+            };
             break :tail t;
         };
         if (!want) break :blk l2;
