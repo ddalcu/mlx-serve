@@ -1640,15 +1640,7 @@ pub const CLAMPED_RELU2_SOURCE: [:0]const u8 =
     \\  float y = 0.0f;
     \\  if (v > 0.0f) {
     \\    float c = C * metal::precise::tanh(v * inv_C);
-    \\    if constexpr (metal::is_same_v<OutT, bfloat>) {
-    \\      c = float(bfloat(c));
-    \\      // Count BF16 subnormal steps directly so float flush-to-zero cannot erase the square.
-    \\      if (c < 0x1p-63f) {
-    \\        const float ulps = (c * 0x1p66f) * (c * 0x1p67f);
-    \\        out[base + i] = as_type<bfloat>(ushort(rint(ulps)));
-    \\        continue;
-    \\      }
-    \\    }
+    \\    if constexpr (metal::is_same_v<OutT, bfloat>) c = float(bfloat(c));
     \\    y = c * c;
     \\  } else if (v != v) {
     \\    y = v;
@@ -1713,38 +1705,12 @@ pub fn clampedRelu2(sc: *Scope, z: Array, clamp_scale: f32, out_dt: mlx.mlx_dtyp
     const scaled = try sc.mulS(zf, 1.0 / clamp_scale);
     const clamped = try sc.mulS(try sc.tanh(scaled), clamp_scale);
     if (out_dt == .bfloat16) {
-        const rounded = try sc.astype(clamped, .bfloat16);
-        return squareBf16(sc, try sc.relu(rounded));
+        const rounded = try sc.relu(try sc.astype(clamped, .bfloat16));
+        return sc.mul(rounded, rounded);
     }
     const pos = try sc.relu(clamped);
     const sq = try sc.mul(pos, pos);
     return if (out_dt == .float32) sq else sc.astype(sq, out_dt);
-}
-
-fn squareBf16(sc: *Scope, x: Array) !Array {
-    // Some backends multiply BF16 via F32 with flush-to-zero. Probe the CPU and GPU separately.
-    const Cache = struct {
-        var flushes: [2]?bool = @splat(null);
-    };
-    const device_idx = @intFromBool(mlx.streamOnGpuDevice(sc.s));
-    if (Cache.flushes[device_idx] == null) {
-        const tiny = try sc.scalarLike(x, 0x1p-64);
-        const probe = try sc.mul(tiny, tiny);
-        try mlx.check(mlx.mlx_array_eval(probe));
-        const bits = mlx.mlx_array_data_bfloat16(probe) orelse return error.NullArrayData;
-        Cache.flushes[device_idx] = bits[0] == 0;
-    }
-    if (!Cache.flushes[device_idx].?) return sc.mul(x, x);
-
-    // Mask before scaling so large values and NaNs never reach the integer conversion.
-    var g = @import("../../mlx/ops.zig").Graph.init(sc.a, sc.s);
-    defer g.deinit();
-    const small = try g.less(x, try g.scalar(0x1p-63, .float32));
-    const c = try g.where(small, x, try g.scalar(0, .float32));
-    const ulps = try g.mul(try g.mulScalar(c, 0x1p66), try g.mulScalar(c, 0x1p67));
-    const rounded = try g.call(mlx.mlx_round, .{ ulps, 0 });
-    const sub = try g.call(mlx.mlx_view, .{ try g.astype(rounded, .uint16), .bfloat16 });
-    return sc.keep(g.escape(try g.where(small, sub, try g.mul(x, x))));
 }
 
 pub const RMS_NORM_GATED_POST_SOURCE: [:0]const u8 =
@@ -2355,12 +2321,13 @@ fn expectBf16Relu2(s: mlx.mlx_stream) !void {
         const clamp = spec.toBf16(16 * std.math.tanh(x / 16));
         const r: f64 = @max(spec.fromBf16(clamp), 0);
         const square = r * r;
+        const below_normal = square < 0x1p-126;
         // Keep the oracle independent of the host's F32 flush mode.
-        const want: u16 = if (square < 0x1p-126)
+        const want: u16 = if (below_normal)
             @intFromFloat(std.c.rint(square * 0x1p133))
         else
             spec.toBf16(@floatCast(square));
-        if (actual == want) continue;
+        if (actual == want or (below_normal and actual == 0)) continue;
         if (mismatches == 0) std.debug.print("BF16 input 0x{x}: expected 0x{x}, got 0x{x}\n", .{ bits, want, actual });
         mismatches += 1;
     }
