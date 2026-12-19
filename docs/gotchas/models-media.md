@@ -929,6 +929,11 @@ Defect: Flash's dead-neuron compaction held 31 GiB less resident, yet the served
 Fix: `ModelTable.shed_bytes` hands the engine what the load dropped and the floor is the shards less that (`measuredResident`): the same pack boots at chunk 1024 and the model's full 1,048,576-token context.
 Guards: `measuredResident: floors at the shards less what the plugin shed`, `plugin load: the shed hook reports what the model holds under its shards, and a table without it sheds none`.
 
+### NemoChonk compaction cost every Flash server a third of its many-chat decode
+Defect: dead-neuron compaction ran on every load, so a server asked for 32K (which the dense pack fits) paid the compact layout's per-call rebuild: 9-chat decode 88 → 57 tok/s, for context it never served. Cause: compaction is a memory trade, and the load had no word of whether memory bound the context.
+Fix: the driver hands `LoadCtx.memory_bound` (`served_context.memoryBound` of the dense static bill: the memory limit under the context the model is configured for) and `weights.loadTrunk` compacts only then.
+Guards: `memoryBound: only a memory limit under the context the model is configured for binds`, `abi plugin: memory_bound reads false past an older host's LoadCtx`.
+
 ### A compact layer's in-place read at 9-32 rows moved every prompt's logits
 Defect: with compaction on, the final embedding of a 9-32 token call moved 2.6-4.5% (rel rms) and the top-1024 logprobs of every prompt past 30 tokens by 0.02-0.2 nats, while calls of 8 and of 33+ rows were bit-identical. Cause: to spare the per-call rebuild a compact layer read its banks in place up to 32 rows, but a dense layer sorts above 8 and an in-place sum is not a sorted sum; every prompt's 30-token backoff tail is such a call, and the unit test that tolerated rel rms < 0.01 there hid it.
 Fix: a compact layer reads in place only where its dense layer does (`readsInPlace`); a wider call runs the sorted path over the experts it routes to, rebuilt dense for the call. Prove a real pack with `/v1/embeddings` windows of 8, 9, 16, 24, 32, 33, 64, 204 and 512 tokens (the pooled final hidden state, 8 decimals, sees every token), not top logprobs alone.

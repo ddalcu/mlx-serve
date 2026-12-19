@@ -81,6 +81,12 @@ pub fn unrecordedInputs(config: *const model_mod.ModelConfig, memory_limit: u32)
     };
 }
 
+/// The model's own static resident bill (not a remembered record, which a smaller layout may have sized) leaves its
+/// memory limit under the context it is configured for (`served_context.memoryBound`).
+pub fn memoryBound(config: *model_mod.ModelConfig) bool {
+    return owner.memoryBound(unrecordedInputs(config, staticMemoryLimit(config)));
+}
+
 /// The context an operator set for this model, as the owner serves it (0 = auto): what the sizers bill as standing KV.
 pub fn manualServed(config: *const model_mod.ModelConfig) u32 {
     if (config.served) |r| return if (r.manual()) r.tokens else 0;

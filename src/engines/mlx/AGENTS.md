@@ -48,6 +48,9 @@ Memory bills + admission:
 - **A model that drops bytes after its load reports them** (`ModelTable.shed_bytes`, `driver.shedBytes`): the resident
   floor is the shards less that (`measuredResident`), else a compacted pack sizes its chunk and context as its whole disk
   bytes. A table built before the hook sheds none. Guard: `plugin load: the shed hook reports what the model holds`.
+- **A load that can trade speed for resident bytes asks `LoadCtx.memoryBound()`**: the driver sets it from the dense static
+  bill (`context.memoryBound`, `served_context.memoryBound`), not the remembered record, which a smaller layout sized.
+  Guard: `memoryBound: only a memory limit under the context the model is configured for binds`.
 - **A model may fold its prompt tail into the last chunk, on NAX only** (`Caps.folds_prompt_tail`, `foldsPromptTail`):
   one forward files the backoff checkpoint from inside (`Forward.ssm_checkpoints`); a parse cannot ask the device, so
   the engine adds the NAX check. Guards: `plugin forward: a model that folds`, `qwen3_5 served: a folded prompt tail`.

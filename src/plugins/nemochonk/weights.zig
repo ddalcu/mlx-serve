@@ -1030,7 +1030,9 @@ pub fn loadTrunk(ctx: *const abi.LoadCtx, cfg: *const config.Config) !TrunkWeigh
 
                     mw.w1 = try r.loadExpertBank(ffn_prefixes, "w1", cfg.moe_latent_size);
                     mw.w2 = try r.loadExpertBank(ffn_prefixes, "w2", cfg.moe_intermediate_size);
-                    if (tw.act_dtype == .bfloat16) {
+                    // A wide batch rebuilds the dense experts it routes to (a third of a many-chat decode): compact
+                    // only where the dense banks cost served context.
+                    if (tw.act_dtype == .bfloat16 and ctx.memoryBound()) {
                         const saved = try compactBanks(&r, &mw, ffn_prefixes);
                         if (saved > 0) {
                             compacted += 1;

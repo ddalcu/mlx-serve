@@ -524,6 +524,9 @@ pub const LoadCtx = extern struct {
     /// Tensor-parallel collectives for a `ModelTable.dist` plugin loaded on a `--dist tensor` group; null otherwise.
     /// Read through `distOps()` so older hosts that predate this field read null.
     dist: ?*const DistOps = null,
+    /// The pack as it lies on disk leaves the served context bound by memory, under what the model is configured for:
+    /// a load that can trade speed for resident bytes should. Read through `memoryBound()`.
+    memory_bound: bool = false,
 
     /// The decode phase's room: `stream_room_decode`, or `stream_room` from a host that sets none or predates it.
     pub fn decodeRoom(c: *const LoadCtx) u64 {
@@ -570,6 +573,11 @@ pub const LoadCtx = extern struct {
     pub fn distOps(c: *const LoadCtx) ?*const DistOps {
         if (c.size < @offsetOf(LoadCtx, "dist") + @sizeOf(?*const DistOps)) return null;
         return c.dist;
+    }
+    /// `memory_bound`, or false from a host that predates it: such a host sizes nothing for the load to give back.
+    pub fn memoryBound(c: *const LoadCtx) bool {
+        if (c.size < @offsetOf(LoadCtx, "memory_bound") + @sizeOf(bool)) return false;
+        return c.memory_bound;
     }
 };
 
@@ -638,6 +646,15 @@ test "abi plugin: the served context reads absent past an older host's LoadCtx, 
     // An older plugin on this host leaves the grant as the host set it; the host reads it only under the cap.
     try std.testing.expect(!(Caps{}).served_context);
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(ContextGrant));
+}
+
+test "abi plugin: memory_bound reads false past an older host's LoadCtx" {
+    const dir: PackDir = undefined;
+    const parsed: Parsed = .{};
+    var c: LoadCtx = .{ .model_dir = .{}, .dir = &dir, .parsed = &parsed, .memory_bound = true };
+    try std.testing.expect(c.memoryBound());
+    c.size = @offsetOf(LoadCtx, "memory_bound");
+    try std.testing.expect(!c.memoryBound());
 }
 
 test "abi plugin: forward_group reads through forwardGroupOf, null past an older table's end" {

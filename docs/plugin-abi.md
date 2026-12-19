@@ -547,6 +547,7 @@ Valid during `load` only: the model keeps none of its pointers.
 | `grant` | `?*ContextGrant` | `null` | Where the load reports what it serves (`reportGrant`); null = the host reads none. |
 | `stream_kind` | `StreamKind` | `.gpu` | The kind of `stream` (`StreamKind`): the host states it from the stream it hands this load, so a load never guesses its device from the process. Read through `streamKind`. |
 | `dist` | `?*const DistOps` | `null` | Tensor-parallel collectives for a `ModelTable.dist` plugin loaded on a `--dist tensor` group; null otherwise. Read through `distOps()` so older hosts that predate this field read null. |
+| `memory_bound` | `bool` | `false` | The pack as it lies on disk leaves the served context bound by memory, under what the model is configured for: a load that can trade speed for resident bytes should. Read through `memoryBound()`. |
 
 ### `StreamKind` (enum(u8))
 

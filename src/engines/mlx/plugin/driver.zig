@@ -1181,6 +1181,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         .served_ask = ask.ask,
         .grant = &grant,
         .dist = load_dist,
+        .memory_bound = @import("../admission/context.zig").memoryBound(config),
     }, &why) orelse {
         if (why.code == .too_large) {
             log.warn("[plugin] {s}: load refused: {s}\n", .{ b.table.name.slice(), why.why.slice() });
