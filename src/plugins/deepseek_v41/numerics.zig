@@ -78,7 +78,6 @@ pub const kill_levers = [_]struct { []const u8, KvEffect }{
     .{ "MLX_SERVE_MING_FUSED", .other_model },
     .{ "MLX_SERVE_INKLING2_FUSED", .other_model },
     .{ "MLX_SERVE_INKLING2_TREE", .other_model },
-    .{ "MLX_SERVE_TEKKEN_CACHE", .other_model },
     .{ "QWEN4_QSA_PAIR", .other_model },
 };
 

@@ -5,8 +5,8 @@
 //! `~/.mlx-serve/tokenizer-cache/` keyed by the file's content hash — a hit
 //! reads one blob and fills the maps, skipping the JSON and both decode passes.
 //! Every failure path (no cache dir, stale hash, torn or corrupt blob) falls
-//! back to the real parse; a cache can never fail a load. `MLX_SERVE_TEKKEN_CACHE=0`
-//! disables both sides.
+//! back to the real parse; a cache can never fail a load. After a store the
+//! directory is capped (`max_cache_entries`); the oldest blobs go first.
 
 const std = @import("std");
 const env = @import("../../env.zig");
@@ -30,6 +30,15 @@ const VERSION: u32 = 1;
 ///   flagged:  u32 special_record_index × flagged_count
 const HEADER_LEN = 8 + 4 + 8 + 4 * 7 + 8;
 const REC_LEN = 12;
+
+/// Distinct `tekken.json` revisions a user might download; anything past this
+/// drops the LRU blob so the directory cannot grow without bound.
+const max_cache_entries: usize = 16;
+
+const CacheFile = struct {
+    hash: u64,
+    mtime_ns: i128,
+};
 
 const Rec = struct { id: u32, off: u32, len: u32 };
 
@@ -248,7 +257,6 @@ fn plusOne(v: u32) ?u32 {
 /// the caller then runs the real parse (and `store`s the result). Corruption
 /// falls through the same way; only an allocation failure propagates.
 pub fn load(io: std.Io, allocator: std.mem.Allocator, content: []const u8) !?Tokenizer {
-    if (!env.notOff(.MLX_SERVE_TEKKEN_CACHE)) return null;
     const path = cachePath(allocator, contentHash(content)) catch return null;
     defer allocator.free(path);
     const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
@@ -275,8 +283,47 @@ pub fn store(io: std.Io, allocator: std.mem.Allocator, content: []const u8, tok:
     };
 }
 
+fn pruneCache(io: std.Io, allocator: std.mem.Allocator, root: []const u8, keep_hash: u64) void {
+    pruneCacheInner(io, allocator, root, keep_hash) catch |e| {
+        log.debug("tekken cache: prune skipped ({s})", .{@errorName(e)});
+    };
+}
+
+fn pruneCacheInner(io: std.Io, allocator: std.mem.Allocator, root: []const u8, keep_hash: u64) !void {
+    const root_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{root}, 0);
+    defer allocator.free(root_z);
+    var dir = std.Io.Dir.openDirAbsolute(io, root_z, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var files: std.ArrayList(CacheFile) = .empty;
+    defer files.deinit(allocator);
+    var it = dir.iterate();
+    while (it.next(io) catch break) |e| {
+        if (e.kind != .file or !std.mem.endsWith(u8, e.name, ".tek")) continue;
+        const hash = std.fmt.parseInt(u64, e.name[0 .. e.name.len - 4], 16) catch continue;
+        const st = dir.statFile(io, e.name, .{}) catch continue;
+        try files.append(allocator, .{ .hash = hash, .mtime_ns = st.mtime.nanoseconds });
+    }
+    if (files.items.len <= max_cache_entries) return;
+    const less = struct {
+        fn cmp(_: void, a: CacheFile, b: CacheFile) bool {
+            return a.mtime_ns < b.mtime_ns;
+        }
+    }.cmp;
+    std.sort.pdq(CacheFile, files.items, {}, less);
+    var excess = files.items.len - max_cache_entries;
+    for (files.items) |ent| {
+        if (excess == 0) break;
+        if (ent.hash == keep_hash) continue;
+        const path = try cachePath(allocator, ent.hash);
+        defer allocator.free(path);
+        const path_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{path}, 0);
+        defer allocator.free(path_z);
+        crt.unlink(path_z);
+        excess -= 1;
+    }
+}
+
 fn storeInner(io: std.Io, allocator: std.mem.Allocator, content: []const u8, tok: *const Tokenizer) !void {
-    if (!env.notOff(.MLX_SERVE_TEKKEN_CACHE)) return;
     const root = try cacheRoot(allocator);
     defer allocator.free(root);
     const root_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{root}, 0);
@@ -310,6 +357,7 @@ fn storeInner(io: std.Io, allocator: std.mem.Allocator, content: []const u8, tok
         return error.RenameFailed;
     }
     log.info("  tekken tokenizer cache: wrote {d} KB for hash {x}", .{ blob.len / 1024, hash });
+    pruneCache(io, allocator, root, hash);
 }
 
 // ─── tests ───
@@ -407,12 +455,59 @@ test "tekken cache: store then load serves the parse; corrupt blobs fall back" {
         try ws.interface.flush();
     }
     try testing.expect((try load(io, a, raw)) == null);
+}
 
-    // Kill switch: a valid file still misses under =0.
-    store(io, a, raw, &tok);
-    const off = env.override(.MLX_SERVE_TEKKEN_CACHE, "0");
-    defer off.restore();
-    try testing.expect((try load(io, a, raw)) == null);
+test "tekken cache: prune drops oldest blobs past the cap" {
+    const io = testing.io;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = buf[0..try tmp.dir.realPath(io, &buf)];
+    const home_z = try std.fmt.allocPrintSentinel(a, "{s}", .{dir_path}, 0);
+    defer a.free(home_z);
+    const home = env.override(.HOME, home_z);
+    defer home.restore();
+
+    const raw = try miniTekken(a);
+    defer a.free(raw);
+    var tok = try @import("load.zig").parseTekkenContent(io, a, raw);
+    defer tok.deinit();
+
+    const root = try cacheRoot(a);
+    defer a.free(root);
+    const root_z = try std.fmt.allocPrintSentinel(a, "{s}", .{root}, 0);
+    defer a.free(root_z);
+    const parent_z = try std.fmt.allocPrintSentinel(a, "{s}", .{root[0 .. root.len - "/tokenizer-cache".len]}, 0);
+    defer a.free(parent_z);
+    crt.mkdir(parent_z);
+    crt.mkdir(root_z);
+
+    const cap = max_cache_entries;
+    for (0..cap + 3) |i| {
+        const blob = try serialize(a, i, &tok);
+        defer a.free(blob);
+        const path = try cachePath(a, i);
+        defer a.free(path);
+        const f = try std.Io.Dir.createFileAbsolute(io, path, .{});
+        defer f.close(io);
+        var wb: [4096]u8 = undefined;
+        var ws = f.writer(io, &wb);
+        try ws.interface.writeAll(blob);
+        try ws.interface.flush();
+    }
+    pruneCache(io, a, root, cap + 2);
+    var left: usize = 0;
+    var dir = try std.Io.Dir.openDirAbsolute(io, root, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    while (it.next(io) catch break) |e| {
+        if (e.kind == .file and std.mem.endsWith(u8, e.name, ".tek")) left += 1;
+    }
+    try testing.expectEqual(@as(usize, cap), left);
+    const keep = try cachePath(a, cap + 2);
+    defer a.free(keep);
+    std.Io.Dir.openFileAbsolute(io, keep, .{}) catch return error.TestExpectedEqual;
 }
 
 fn buildBenchTekken(a: std.mem.Allocator, n: usize) ![]u8 {
