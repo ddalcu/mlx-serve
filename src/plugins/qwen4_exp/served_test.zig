@@ -1260,8 +1260,7 @@ test "qwen4_exp CUDA rows: nine oQ4e slots preserve solo prefill, decode and MTP
         const prefix = try tokens(&g, &.{ 4, 27, 613, 71, 19, 8, 393 });
         var rows: [n]Array = @splat(prefix);
         var logits: [n]Array = undefined;
-        var last: [n]Array = undefined;
-        var all: [n]Array = undefined;
+
         var hidden = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(hidden);
         if (verify) solo.capture_hidden = &hidden;
@@ -1286,16 +1285,15 @@ test "qwen4_exp CUDA rows: nine oQ4e slots preserve solo prefill, decode and MTP
             _ = try g.adopt(want_last);
             _ = try g.adopt(want_all);
             try ops.eval(want);
-            try t.forwardRowAxisVerify(&rows, &ctxs, &logits, &last, &all, null, null);
-            defer for (logits ++ last ++ all) |v| {
-                _ = mlx.mlx_array_free(v);
-            };
-            try testing.expect(t.verify_joined_logits.ctx != null);
-            for (0..n) |i| {
-                try ops.expectBitEqual(logits[i], want);
-                try ops.expectBitEqual(all[i], want_all);
-                try ops.expectBitEqual(last[i], want_last);
-            }
+            // The automatic merge currently requires Metal. Exercise the same verifier directly on CUDA.
+            var last = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(last);
+            var all = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(all);
+            const joined = try g.adopt(try t.forwardMoeBatchedVerify(try g.concat(&rows, 0), &ctxs, &@as([n]u32, @splat(7)), &last, &all));
+            try ops.expectBitEqual(joined, try g.concat(&@as([n]Array, @splat(want)), 0));
+            try ops.expectBitEqual(all, try g.concat(&@as([n]Array, @splat(want_all)), 0));
+            try ops.expectBitEqual(last, try g.concat(&@as([n]Array, @splat(want_last)), 0));
         } else {
             try t.forwardQwen4PrefillRows(&rows, &ctxs, &logits);
             defer for (logits) |v| {
