@@ -254,6 +254,26 @@ struct MLXCoreApp: App {
         .windowManagerRole(.principal)
 
         .commands {
+            // The conventional home for this is the application menu, right
+            // after About. `replacing: .appInfo` would delete About, so add
+            // after it instead. The App Store build can't self-update, so the
+            // item is disabled there rather than offering an install that
+            // Apple's review forbids.
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") {
+                    Task {
+                        let update = await appState.updates.check(userInitiated: true)
+                        if let prompt = UpdateCheckPrompt.outcome(
+                            update: update,
+                            phase: appState.updates.phase,
+                            currentVersion: appState.updates.currentVersion) {
+                            prompt.present(updates: appState.updates)
+                        }
+                    }
+                }
+                .disabled(!BuildFeatures.current.selfUpdate)
+            }
+
             CommandGroup(replacing: .appTermination) {
                 Button { QuitCommand.perform() } label: { Text("Quit MLX-Serve")
                     .font(.app(.body)) }

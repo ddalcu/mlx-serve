@@ -192,6 +192,41 @@ final class UpdateCheckerTests: XCTestCase {
             now: now, lastCheck: now.addingTimeInterval(48 * 3600)))
     }
 
+    // MARK: - Check-for-updates menu prompt
+
+    /// The menu item runs one check and has to say something for every outcome:
+    /// an update to install, a failure, or the quiet success. Without this it
+    /// would be a control that does nothing whenever there is nothing to show.
+    func testCheckPromptMapsEveryOutcome() {
+        let update = AppUpdate(
+            version: "26.9.0",
+            tagName: "v26.9.0",
+            dmgURL: URL(string: "https://example.com/MLX-Serve.dmg")!,
+            releaseNotes: "",
+            releasePageURL: nil)
+        XCTAssertEqual(
+            UpdateCheckPrompt.outcome(update: update, phase: .idle, currentVersion: "26.8.0"),
+            .update(version: "26.9.0"))
+        XCTAssertEqual(
+            UpdateCheckPrompt.outcome(update: nil, phase: .failed("offline"), currentVersion: "26.8.0"),
+            .failed("offline"))
+        XCTAssertEqual(
+            UpdateCheckPrompt.outcome(update: nil, phase: .idle, currentVersion: "26.8.0"),
+            .upToDate(currentVersion: "26.8.0"))
+        XCTAssertNil(
+            UpdateCheckPrompt.outcome(update: nil, phase: .checking, currentVersion: "26.8.0"),
+            "a check that never ran has no outcome to report")
+        XCTAssertNil(
+            UpdateCheckPrompt.outcome(update: nil, phase: .downloading(0.4), currentVersion: "26.8.0"),
+            "an install already in flight must not be reported as an up-to-date check")
+    }
+
+    func testCheckPromptButtonsMatchTheOutcome() {
+        XCTAssertEqual(UpdateCheckPrompt.update(version: "26.9.0").secondaryButton, "Later")
+        XCTAssertNil(UpdateCheckPrompt.upToDate(currentVersion: "26.8.0").secondaryButton)
+        XCTAssertNil(UpdateCheckPrompt.failed("offline").secondaryButton)
+    }
+
     // MARK: - Installer helpers
 
     private func makeTempDir() throws -> URL {
