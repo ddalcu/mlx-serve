@@ -109,6 +109,13 @@ pub const ForwardCtx = struct {
     /// An interior prefill chunk whose logits and hidden rows are discarded: `owns_decode_state` plugins receive
     /// `abi.Logits.none` with `want_hidden = false`.
     no_logits: bool = false,
+    /// The request's draw is greedy with nothing else reading its logits (`SamplingParams` at init, refreshed on a
+    /// think-boundary temperature switch): a `Caps.argmax_head` plugin's decode forward is asked for `Logits.argmax`
+    /// — `[R] u32` ids under `argmax_mask` — and `Generator.sampleLazy` passes those ids through as the sample.
+    argmax_head: bool = false,
+    /// The suppress mask an `argmax` forward applies (`sampling.suppress_mask`, which may be the CJK set — never
+    /// `xfm.suppress_mask`, a different mask). Null-ctx = no suppression.
+    argmax_mask: mlx.mlx_array = .{ .ctx = null },
     /// The engine's prompt forwarding: a prompt chunk, or the split prefill's final-token span, which is one row and so
     /// reaches the plugin as `Mode.decode`. False from the first decode step on. Reaches plugins as `Forward.prefill`,
     /// which the calibration tap gates on: by mode alone, the last prompt token is dropped.

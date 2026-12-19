@@ -48,6 +48,8 @@ var clamped_relu2_cfgs = KernelCfgCache(Relu2CfgKey, 1, 8){};
 var rms_norm_gated_cfgs = KernelCfgCache(RmsNormGatedCfgKey, 1, 8){};
 var lm_head_small_cfgs = KernelCfgCache(LmHeadCfgKey, 1, 8){};
 var lm_head_wide_cfgs = KernelCfgCache(LmHeadCfgKey, 1, 8){};
+var lm_head_argmax_cfgs = KernelCfgCache(LmHeadCfgKey, 1, 8){};
+var lm_head_pick_cfgs = KernelCfgCache(LmHeadCfgKey, 1, 8){};
 var mx_up_cfgs = KernelCfgCache(MxUpCfgKey, 1, 8){};
 
 pub const GdpResult = struct {
@@ -1885,6 +1887,101 @@ pub const LM_HEAD_BF16_F32_SOURCE: [:0]const u8 =
     \\}
 ;
 
+/// Greedy argmax LM head (Workbook #136, sushi v1.11.1 `sushi_fast8_greedy`/`sushi_dense_pick`):
+/// the same bf16 score chain as `LM_HEAD_BF16_F32_SOURCE` (16 vocab rows per threadgroup, identical
+/// fma order and `simd_sum`), but each threadgroup keeps only its winning row as a
+/// `uint2(ordered_key, row)` pair — logits never reach memory.
+/// The key map folds NaN and suppressed rows to -inf and signed zero to +0, so a strict `>` keeps the
+/// LOWEST index on every tie, exactly `argmax` over the masked logits.
+pub const LM_HEAD_ARGMAX_BF16_SOURCE: [:0]const u8 =
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint tg_y = threadgroup_position_in_grid.y;
+    \\const uint row0 = tg_y * 16 + sg * 2;
+    \\const uint row1 = row0 + 1;
+    \\const uint V = uint(V_dim);
+    \\constexpr uint K4 = uint(K) / 4;
+    \\const bool ok0 = (row0 < V);
+    \\const bool ok1 = (row1 < V);
+    \\const device bfloat4* w0 = ok0 ? reinterpret_cast<const device bfloat4*>(w + size_t(row0) * size_t(K)) : reinterpret_cast<const device bfloat4*>(w);
+    \\const device bfloat4* w1 = ok1 ? reinterpret_cast<const device bfloat4*>(w + size_t(row1) * size_t(K)) : w0;
+    \\float acc0[M];
+    \\float acc1[M];
+    \\for (int m = 0; m < M; ++m) {
+    \\  acc0[m] = 0.0f;
+    \\  acc1[m] = 0.0f;
+    \\}
+    \\for (uint k4 = lane; k4 < K4; k4 += 32) {
+    \\  const float4 wv0 = ok0 ? float4(w0[k4]) : float4(0.0f);
+    \\  const float4 wv1 = ok1 ? float4(w1[k4]) : float4(0.0f);
+    \\  for (int m = 0; m < M; ++m) {
+    \\    const device XT* xm = x + size_t(m) * size_t(K) + size_t(k4) * 4;
+    \\    const float4 xv = float4(float(xm[0]), float(xm[1]), float(xm[2]), float(xm[3]));
+    \\    acc0[m] = fma(xv.x, wv0.x, fma(xv.y, wv0.y, fma(xv.z, wv0.z, fma(xv.w, wv0.w, acc0[m]))));
+    \\    if (ok1) {
+    \\      acc1[m] = fma(xv.x, wv1.x, fma(xv.y, wv1.y, fma(xv.z, wv1.z, fma(xv.w, wv1.w, acc1[m]))));
+    \\    }
+    \\  }
+    \\}
+    \\const bool masked = suppress_shape[0] > 1;
+    \\threadgroup uint2 local[M * 8];
+    \\for (int m = 0; m < M; ++m) {
+    \\  const float s0 = ok0 ? simd_sum(acc0[m]) : -INFINITY;
+    \\  const float s1 = ok1 ? simd_sum(acc1[m]) : -INFINITY;
+    \\  if (lane == 0) {
+    \\    uint2 best = uint2(0u, 0u);
+    \\    for (uint i = 0; i < 2; ++i) {
+    \\      const float sc = (i == 0) ? s0 : s1;
+    \\      const uint rr = row0 + i;
+    \\      uint b = as_type<uint>(sc);
+    \\      const uint mag = b & 0x7fffffffu;
+    \\      if (mag > 0x7f800000u || (masked && rr < V && suppress[rr])) b = 0xff800000u;
+    \\      else if (!mag) b = 0;
+    \\      const uint key = b ^ ((b >> 31) ? 0xffffffffu : 0x80000000u);
+    \\      if (key > best.x) best = uint2(key, rr);
+    \\    }
+    \\    local[m * 8 + sg] = best;
+    \\  }
+    \\}
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (thread_index_in_threadgroup == 0) {
+    \\  const uint tiles = (V + 15u) / 16u;
+    \\  for (int m = 0; m < M; ++m) {
+    \\    uint2 winner = local[m * 8];
+    \\    for (uint i = 1; i < 8; ++i) {
+    \\      if (local[m * 8 + i].x > winner.x) winner = local[m * 8 + i];
+    \\    }
+    \\    ((device uint2*)pairs)[size_t(m) * size_t(tiles) + tg_y] = winner;
+    \\  }
+    \\}
+;
+
+/// Final reduce over the per-tile `[M, tiles, 2]` uint2 pairs: the highest key wins, its LOWEST row
+/// on ties (per-tile order already keeps the lowest row). One threadgroup per row.
+pub const LM_HEAD_ARGMAX_PICK_SOURCE: [:0]const u8 =
+    \\const uint count = pairs_shape[1];
+    \\const uint row = threadgroup_position_in_grid.y;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const device uint2* src = (const device uint2*)pairs + size_t(row) * size_t(count);
+    \\uint2 best = uint2(0u, 0u);
+    \\for (uint i = thread_index_in_threadgroup; i < count; i += 256) {
+    \\  const uint2 p = src[i];
+    \\  if (p.x > best.x) best = p;
+    \\}
+    \\threadgroup uint2 partial[8];
+    \\uint high = simd_max(best.x);
+    \\uint id = simd_min(best.x == high ? best.y : 0xffffffffu);
+    \\if (lane == 0) partial[sg] = uint2(high, id);
+    \\threadgroup_barrier(mem_flags::mem_threadgroup);
+    \\if (sg == 0) {
+    \\  best = (lane < 8) ? partial[lane] : uint2(0u, 0u);
+    \\  high = simd_max(best.x);
+    \\  id = simd_min(best.x == high ? best.y : 0xffffffffu);
+    \\  if (lane == 0) ids[row] = id;
+    \\}
+;
+
 pub const LM_HEAD_BF16_F32_WIDE_SOURCE: [:0]const u8 =
     \\const uint sg = simdgroup_index_in_threadgroup;
     \\const uint lane = thread_index_in_simdgroup;
@@ -2054,6 +2151,132 @@ pub fn lmHeadBf16F32(sc: *Scope, x: Array, w: Array) !Array {
         v0 = v1;
     }
     return sc.concat(parts, 1);
+}
+
+fn getLmHeadArgmaxKernel() !mlx.mlx_fast_metal_kernel {
+    const Cache = struct {
+        var kernel: ?mlx.mlx_fast_metal_kernel = null;
+    };
+    if (Cache.kernel) |k| return k;
+    const in_names = [_][*:0]const u8{ "x", "w", "V_dim", "suppress" };
+    const out_names = [_][*:0]const u8{"pairs"};
+    const k = try compileKernel("nemochonk_lm_head_argmax_bf16", &in_names, &out_names, LM_HEAD_ARGMAX_BF16_SOURCE);
+    Cache.kernel = k;
+    return k;
+}
+
+fn getLmHeadArgmaxPickKernel() !mlx.mlx_fast_metal_kernel {
+    const Cache = struct {
+        var kernel: ?mlx.mlx_fast_metal_kernel = null;
+    };
+    if (Cache.kernel) |k| return k;
+    const in_names = [_][*:0]const u8{"pairs"};
+    const out_names = [_][*:0]const u8{"ids"};
+    const k = try compileKernel("nemochonk_lm_head_argmax_pick", &in_names, &out_names, LM_HEAD_ARGMAX_PICK_SOURCE);
+    Cache.kernel = k;
+    return k;
+}
+
+/// Whether the fused argmax head serves `x` `[M, K]` against `w` `[V, K]` on this stream: same gate as the
+/// logits head plus a `[V]`-or-absent suppress mask.
+fn lmHeadArgmaxFused(s: mlx.mlx_stream, x_dt: mlx.mlx_dtype, w_dt: mlx.mlx_dtype, m: c_int, k: c_int, v: c_int, mask_len: c_int) bool {
+    return useMetal(s) and w_dt == .bfloat16 and k >= 8 and @rem(k, 4) == 0 and
+        m > 0 and m <= 8 and v > 0 and (mask_len == 0 or mask_len == v) and
+        (x_dt == .bfloat16 or x_dt == .float32);
+}
+
+/// The tile stage: `[M, ceil(V/16), 2] u32` (ordered_key, row) per tile, the mask folded into the key.
+/// Returns `error.KernelDeclined` where `lmHeadArgmaxFused` refuses.
+pub fn lmHeadArgmaxTiles(sc: *Scope, x: Array, w: Array, mask: Array) !Array {
+    const xsh = mlx.getShape(x);
+    const wsh = mlx.getShape(w);
+    const m = xsh[0];
+    const k = xsh[1];
+    const v = wsh[0];
+    const mask_len: c_int = if (mask.ctx == null) 0 else @intCast(mlx.mlx_array_size(mask));
+    if (!lmHeadArgmaxFused(sc.s, mlx.mlx_array_dtype(x), mlx.mlx_array_dtype(w), m, k, v, mask_len)) return error.KernelDeclined;
+
+    const kern = try getLmHeadArgmaxKernel();
+    const cfg_key: LmHeadCfgKey = .{ .m = m, .v = v, .k = k, .x_dt = mlx.mlx_array_dtype(x) };
+    const cfg = if (lm_head_argmax_cfgs.get(cfg_key)) |hit| hit[0] else blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        const out_shape = [_]c_int{ m, @intCast(@divTrunc(v + 15, 16)), 2 };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_shape, 3, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 256, @divTrunc(v + 15, 16), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "XT", mlx.mlx_array_dtype(x)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "M", m));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", k));
+        lm_head_argmax_cfgs.put(cfg_key, .{c});
+        break :blk c;
+    };
+
+    const v_arr = try sc.keep(mlx.mlx_array_new_int(v));
+    const mask_in = if (mask_len == v) mask else try sc.keep(mlx.mlx_array_new_data(&[_]bool{false}, &[_]c_int{1}, 1, .bool_));
+    const ins = [_]Array{ x, w, v_arr, mask_in };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, sc.s));
+    var pairs_raw = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_vector_array_get(&pairs_raw, ov, 0), &pairs_raw);
+}
+
+/// The reduce stage: `pairs` `[M, tiles, 2] u32` → `ids` `[M] u32` (max key, lowest row on ties).
+pub fn lmHeadArgmaxPick(sc: *Scope, pairs: Array) !Array {
+    const psh = mlx.getShape(pairs);
+    const m = psh[0];
+    const pick = try getLmHeadArgmaxPickKernel();
+    const cfg_key: LmHeadCfgKey = .{ .m = m, .v = psh[1], .k = 0, .x_dt = .uint32 };
+    const cfg = if (lm_head_pick_cfgs.get(cfg_key)) |hit| hit[0] else blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{m}, 1, .uint32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 256, m, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+        lm_head_pick_cfgs.put(cfg_key, .{c});
+        break :blk c;
+    };
+    const ins = [_]Array{pairs};
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, pick, iv, cfg, sc.s));
+    var ids_raw = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_vector_array_get(&ids_raw, ov, 0), &ids_raw);
+}
+
+/// `argmax_m (where(mask, -inf, x @ w^T))` as `[M] u32`, the greedy-draw head: the fused kernel pair
+/// writes `[M, tiles]` winners + `[M]` ids instead of the `[M, V]` logits row. `mask` is the request's
+/// suppress mask `[V] bool` (null-ctx = none); a mask of another width falls to the MLX-ops path, which
+/// matches `sampleTokenLazy`'s suppress-then-argmax semantics bit for bit.
+pub fn lmHeadBf16Argmax(sc: *Scope, x: Array, w: Array, mask: Array) !Array {
+    const xsh = mlx.getShape(x); // [M, K]
+    const wsh = mlx.getShape(w); // [V, K]
+    const m = xsh[0];
+    const k = xsh[1];
+    const v = wsh[0];
+    const mask_len: c_int = if (mask.ctx == null) 0 else @intCast(mlx.mlx_array_size(mask));
+
+    if (lmHeadArgmaxFused(sc.s, mlx.mlx_array_dtype(x), mlx.mlx_array_dtype(w), m, k, v, mask_len)) {
+        const pairs = try lmHeadArgmaxTiles(sc, x, w, mask);
+        return lmHeadArgmaxPick(sc, pairs);
+    }
+
+    // Exact MLX-ops fallback: materialize the logits, apply the mask, argmax — what the caller does today.
+    const logits = try lmHeadBf16F32(sc, x, w);
+    const eff = if (mask_len != 0) blk: {
+        const neg_inf = try sc.scalar(-std.math.inf(f32));
+        var o_raw = mlx.mlx_array_new();
+        break :blk try sc.res(mlx.mlx_where(&o_raw, mask, neg_inf, logits, sc.s), &o_raw);
+    } else logits;
+    var am_raw = mlx.mlx_array_new();
+    const ids = try sc.res(mlx.mlx_argmax_axis(&am_raw, eff, -1, false, sc.s), &am_raw);
+    var u_raw = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_astype(&u_raw, ids, .uint32, sc.s), &u_raw);
 }
 
 /// Three full 256-column stripes. Preserve MLX's two four-term dots per lane and its SIMD reduction.

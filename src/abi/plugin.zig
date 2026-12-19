@@ -176,7 +176,10 @@ pub const Caps = packed struct(u64) {
     /// verifies the whole block (a dense target's rows cost next to nothing on a wide verify lane) and takes a context
     /// copy only as a quoted span, so the policy only decides whether to draft.
     dflash_whole_block: bool = false,
-    _: u25 = 0,
+    /// The forward answers `Logits.argmax` with `[R] u32` winning ids (`Forward.suppress_mask` applied,
+    /// lowest index on ties) — a greedy draw then never materializes the vocab logits.
+    argmax_head: bool = false,
+    _: u24 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -745,7 +748,10 @@ test "abi plugin: LoadCtx.distOps and DistHooks.supportsTensor return null/false
 }
 
 pub const Mode = enum(u8) { prefill, decode, verify, batched_rows };
-pub const Logits = enum(u8) { last_row, all_rows, none };
+/// `argmax` asks for the winning token ids instead of logits (greedy draws only): `ForwardOut.logits` is then
+/// `[R] u32`, R the slots of the forward, each the lowest index at its row's maximum score with
+/// `Forward.suppress_mask` applied. Asked only of a plugin declaring `Caps.argmax_head`.
+pub const Logits = enum(u8) { last_row, all_rows, none, argmax };
 
 /// One forward. `tokens` holds `rows` tokens per slot, slot after slot; `slots`, `positions` and `caches` hold one
 /// entry per slot (its id, its first position, its KV cache).
@@ -1558,14 +1564,15 @@ test "abi plugin: an older plugin's caps word ends at lora, and reads folds_prom
     try testing.expectEqual(@bitOffsetOf(Caps, "folds_prompt_tail") + 1, @bitOffsetOf(Caps, "batches_prefill"));
     try testing.expectEqual(@bitOffsetOf(Caps, "batches_prefill") + 1, @bitOffsetOf(Caps, "glp"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "folds_prompt_tail")) - 1);
-    try testing.expect(older.lora and !older.folds_prompt_tail and !older.batches_prefill and !older.glp);
+    try testing.expect(older.lora and !older.folds_prompt_tail and !older.batches_prefill and !older.glp and !older.argmax_head);
 }
 
 test "abi plugin: an older plugin's caps word ends at glp, and reads dflash_whole_block unset" {
     try testing.expectEqual(@bitOffsetOf(Caps, "glp") + 1, @bitOffsetOf(Caps, "dflash_whole_block"));
-    try testing.expectEqual(@bitOffsetOf(Caps, "dflash_whole_block") + 1, @bitOffsetOf(Caps, "_"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "dflash_whole_block") + 1, @bitOffsetOf(Caps, "argmax_head"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "argmax_head") + 1, @bitOffsetOf(Caps, "_"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "dflash_whole_block")) - 1);
-    try testing.expect(older.glp and !older.dflash_whole_block);
+    try testing.expect(older.glp and !older.dflash_whole_block and !older.argmax_head);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {

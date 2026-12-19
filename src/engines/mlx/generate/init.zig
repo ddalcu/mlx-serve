@@ -198,6 +198,10 @@ pub fn initWithOptions(
     errdefer if (ctx.plugin_slot != caller_plugin_slot) plugin_settle.release(xfm, &ctx);
     // Only an echo of prompt logprobs reads a prompt forward's logits before its last row.
     ctx.last_row_logits = options.prompt_logprobs == null;
+    // A greedy draw with nothing else reading logits asks a fused-head plugin (`Caps.argmax_head`) for
+    // the winning ids — the vocab logits never materialize (`plugin_driver.buildRow`, `sampleLazy`).
+    ctx.argmax_head = plugin_driver.argmaxHeadEligible(xfm, sampling, options.logprobs_n);
+    ctx.argmax_mask = .{ .ctx = if (ctx.argmax_head and sampling.suppress_mask != null) sampling.suppress_mask.?.ctx else null };
     // What plugins read as `Forward.prefill`: the chunk loop and the final-token span are prompt forwards, the decode
     // steps after them are not (the span is one row, so the host calls it `Mode.decode`).
     ctx.prefill = true;

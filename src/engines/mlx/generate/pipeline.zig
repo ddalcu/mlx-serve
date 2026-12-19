@@ -84,6 +84,9 @@ pub fn noteSampleDraw(self: *Generator) void {
 /// The ONE lazy sampler for a slot's own draws: advances the seed draw index.
 pub fn sampleLazy(self: *Generator, logits: mlx.mlx_array) mlx.mlx_array {
     defer self.noteSampleDraw();
+    // A `Logits.argmax` forward already drew: `logits` is `[1, 1] u32` winning ids with the request's
+    // suppress mask applied in-kernel — penalties/grammar/logprobs gate `ctx.argmax_head` off at init.
+    if (self.ctx.argmax_head and mlx.mlx_array_dtype(logits) == .uint32) return logits;
     var pen: mlx.mlx_array = .{ .ctx = null };
     defer if (pen.ctx != null) {
         _ = mlx.mlx_array_free(pen);

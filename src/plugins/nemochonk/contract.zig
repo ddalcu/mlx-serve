@@ -721,6 +721,161 @@ fn depthLm(s: Shape) usize {
     return (s.k + 127) / 128 * 4 + 5;
 }
 
+// ── the greedy argmax head: per-tile winners then a [M] pick ──
+
+/// The key a tile's row ranks under: NaN and suppressed fold to -inf's key, signed zero to +0's, the rest
+/// order as their float does — `argmax` comparisons over `where(mask, -inf, x @ w^T)` as integers.
+fn argmaxKey(score: f32, suppressed: bool) u32 {
+    var b: u32 = @bitCast(score);
+    const mag = b & 0x7fffffff;
+    if (mag > 0x7f800000 or suppressed) {
+        b = 0xff800000;
+    } else if (mag == 0) b = 0;
+    return b ^ (if (b >> 31 != 0) @as(u32, 0xffffffff) else 0x80000000);
+}
+
+/// Shape: rows the tokens (1..8), n the vocabulary rows, k the hidden size — `LmHead`'s, plus a suppress
+/// mask `[n]` the kernel folds into each row's key. Integer-valued inputs keep every score exact in f32,
+/// so the f64 reference's winner is the kernel's bit for bit, ties included.
+const LmHeadArgmax = struct {
+    pub const Params = struct {};
+
+    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.rows > 8 or s.n == 0 or s.k < 8 or s.k % 4 != 0) return null;
+        var g = metal.Geometry{ .grid = .{ 256, ci((s.n + 15) / 16), 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ ci(s.rows), ci((s.n + 15) / 16), 2 }, .uint32);
+        g.dtype("XT", act);
+        g.int("M", s.rows);
+        g.int("K", s.k);
+        return g;
+    }
+
+    pub fn fill(c: anytype, f: Fill, rng: std.Random) !void {
+        const k = c.shape.k;
+        const n = c.shape.n;
+        const x = try c.add(act, &.{ c.shape.rows, k });
+        const w = try c.add(.bfloat16, &.{ n, k });
+        (try c.add(.int32, &.{}))[0] = @floatFromInt(n);
+        // The rig feeds no bool input; the kernel reads `suppress` as bytes either way.
+        const sup = try c.add(.uint8, &.{n});
+        host.intsInto(rng, x, -64, 64);
+        host.intsInto(rng, w, -64, 64);
+        for (sup) |*v| v.* = if (rng.uintLessThan(u8, 8) == 0) 1 else 0;
+        switch (f) {
+            .random => {},
+            .nonfinite => kit.plantRows(x, c.shape.rows, k),
+            // Rows 2 and 5 tie for the win; the mask says 2 — the pick must land on 5, not 2 and not
+            // an unsuppressed third row (both beat every random row by far).
+            .stress => {
+                if (n > 5 and k > 0) {
+                    @memset(sup, 0);
+                    sup[2] = 1;
+                    for (x) |*v| v.* = 8;
+                    for (w[2 * k ..][0..k], w[5 * k ..][0..k]) |*p, *q| {
+                        p.* = 64;
+                        q.* = 64;
+                    }
+                }
+            },
+        }
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows * ((s.n + 15) / 16) * 2;
+    }
+
+    pub fn compute(c: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        _ = sum;
+        const n = c.shape.n;
+        const k = c.shape.k;
+        const tiles = (n + 15) / 16;
+        const sup = c.in(3);
+        for (0..c.shape.rows) |m| for (0..tiles) |t| {
+            var best_key: u32 = 0;
+            var best_row: u32 = 0;
+            for (0..16) |i| {
+                const rr = t * 16 + i;
+                var score: f32 = -std.math.inf(f32);
+                if (rr < n) {
+                    var s: f64 = 0;
+                    for (0..k) |j| s += c.in(0)[m * k + j] * c.in(1)[rr * k + j];
+                    score = @floatCast(s);
+                }
+                const key = argmaxKey(score, sup.len > 1 and rr < n and sup[rr] != 0);
+                if (i == 0 or key > best_key) {
+                    best_key = key;
+                    best_row = @intCast(rr);
+                }
+            }
+            const at = (m * tiles + t) * 2;
+            out[at] = @floatFromInt(best_key);
+            out[at + 1] = @floatFromInt(best_row);
+            mag[at] = 0;
+            mag[at + 1] = 0;
+        };
+    }
+
+    pub fn shipped(c: anytype, sc: *Scope, o: *Outs) !void {
+        o.add(try kernels.lmHeadArgmaxTiles(sc, c.args[0], c.args[1], c.args[3]));
+    }
+};
+
+/// Shape: rows the tokens, n the per-row winner pairs the tile stage emitted, k unused — a pure reduce:
+/// the highest key wins, its lowest row on ties.
+const LmHeadArgmaxPick = struct {
+    pub const Params = struct {};
+
+    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.rows > 8 or s.n == 0) return null;
+        var g = metal.Geometry{ .grid = .{ 256, ci(s.rows), 1 }, .tg = .{ 256, 1, 1 } };
+        g.out(&.{ci(s.rows)}, .uint32);
+        return g;
+    }
+
+    pub fn fill(c: anytype, f: Fill, rng: std.Random) !void {
+        const pairs = try c.add(.uint32, &.{ c.shape.rows, c.shape.n, 2 });
+        for (pairs, 0..) |*v, i| {
+            v.* = if (i % 2 == 0) @floatFromInt(rng.int(u32)) else @floatFromInt(rng.intRangeAtMost(u32, 0, 262143));
+        }
+        // One row's winner planted twice past the stride, its second copy on the lower row: the pick
+        // must return the copy, not the winner.
+        if (f == .stress and c.shape.n > 4) {
+            const win: u32 = 0xffffff00;
+            pairs[0 * c.shape.n * 2 + 3 * 2] = @floatFromInt(win);
+            pairs[0 * c.shape.n * 2 + 3 * 2 + 1] = 90000;
+            pairs[0 * c.shape.n * 2 + (c.shape.n - 1) * 2] = @floatFromInt(win);
+            pairs[0 * c.shape.n * 2 + (c.shape.n - 1) * 2 + 1] = 7;
+        }
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return s.rows;
+    }
+
+    pub fn compute(c: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        _ = sum;
+        const n = c.shape.n;
+        for (0..c.shape.rows) |m| {
+            var best_key: u32 = 0;
+            var best_row: u32 = 0;
+            for (0..n) |t| {
+                const key: u32 = @intFromFloat(c.in(0)[(m * n + t) * 2]);
+                const row: u32 = @intFromFloat(c.in(0)[(m * n + t) * 2 + 1]);
+                if (t == 0 or key > best_key) {
+                    best_key = key;
+                    best_row = row;
+                } else if (key == best_key and row < best_row) best_row = row;
+            }
+            out[m] = @floatFromInt(best_row);
+            mag[m] = 0;
+        }
+    }
+
+    pub fn shipped(c: anytype, sc: *Scope, o: *Outs) !void {
+        o.add(try kernels.lmHeadArgmaxPick(sc, c.args[0]));
+    }
+};
+
 // ── DSA: the Lightning indexer's scores and the sparse MQA over its picks ──
 
 /// Shape: rows the queries, n the cached tokens (the queries the last of them), k the indexer's head width.
@@ -958,6 +1113,8 @@ const relu2_l = launch("nemochonk_clamped_relu2", &.{ "z", "params", "N_elem" },
 const mx_up_l = launch("nemochonk_mx_up", &.{ "x", "w", "s", "ids" }, &.{"out"}, kernels.MX_UP_SOURCE, "", true, 0, 1024);
 const lm_l = launch("nemochonk_lm_head_bf16_f32", &.{ "x", "w", "V_dim" }, &.{"out"}, kernels.LM_HEAD_BF16_F32_SOURCE, "", true, 0, 768);
 const lm_wide_l = launch("nemochonk_lm_head_bf16_f32_wide", &.{ "x", "w", "V_dim" }, &.{"out"}, kernels.LM_HEAD_BF16_F32_WIDE_SOURCE, "", true, 0, 512);
+const lm_argmax_l = launch("nemochonk_lm_head_argmax_bf16", &.{ "x", "w", "V_dim", "suppress" }, &.{"pairs"}, kernels.LM_HEAD_ARGMAX_BF16_SOURCE, "", true, 0, 768);
+const lm_pick_l = launch("nemochonk_lm_head_argmax_pick", &.{"pairs"}, &.{"ids"}, kernels.LM_HEAD_ARGMAX_PICK_SOURCE, "", true, 0, 512);
 // Ks [D_idx][BS + 8] in KT (bf16).
 const idx_l = launch("nemochonk_dsa_indexer_scores", &.{ "q_idx", "k_full", "w_idx", "k_col_offset", "weights_scale", "offset" }, &.{"out"}, kernels.DSA_INDEXER_SCORES_SOURCE, kernels.MMA_HEADER, false, 2 * D_IDX * 40, 1024);
 // KVs: the larger of Ks [D][BK + 2] and Vs [BK][D + 2] in T (bf16), and pos_s [BK].
@@ -1049,6 +1206,24 @@ pub fn register(set: *kc.Set) !void {
         .tiles = .{ .{}, .{ .size = 8 }, .{ .size = 128, .step = 4, .min = 4 } },
         .served = &.{ .{ .rows = 9, .n = 1029, .k = HID }, .{ .rows = 24, .n = 1029, .k = HID } },
     });
+    try kit.add(set, LmHeadArgmax, &lm_argmax_l, .{}, .{
+        .name = "nemochonk lm_head_argmax_bf16",
+        .accum = .none,
+        .depth = host.depthOne,
+        .out = .u32,
+        .nan = .{ .stated = "a NaN or suppressed score folds to -inf's key and ranks last; +inf is the largest key" },
+        .tiles = .{ .{}, .{ .size = 16 }, .{ .size = 128, .step = 4, .min = 8 } },
+        .served = &.{ .{ .rows = 1, .n = 1029, .k = HID }, .{ .rows = 8, .n = 1029, .k = HID } },
+    });
+    try kit.add(set, LmHeadArgmaxPick, &lm_pick_l, .{}, .{
+        .name = "nemochonk lm_head_argmax_pick",
+        .accum = .none,
+        .depth = host.depthOne,
+        .out = .u32,
+        .nan = .{ .stated = "u32 winners in, u32 ids out: no non-finite value exists" },
+        .tiles = .{ .{}, .{ .size = 256, .min = 1 }, .{} },
+        .served = &.{ .{ .rows = 2, .n = 65, .k = 1 }, .{ .rows = 4, .n = 520, .k = 1 } },
+    });
     try kit.add(set, Indexer, &idx_l, .{}, .{
         .name = "nemochonk dsa_indexer_scores",
         .accum = .f32,
@@ -1112,6 +1287,8 @@ test "kernel contract nemochonk: each declared launch is the shipped wrapper's, 
     try expectWrapper(Relu2, &relu2_l, .{}, .{ .rows = 3, .n = FF, .k = 1 });
     try expectWrapper(LmHead(false), &lm_l, .{}, .{ .rows = 5, .n = 1029, .k = HID });
     try expectWrapper(LmHead(true), &lm_wide_l, .{}, .{ .rows = 24, .n = 1029, .k = HID });
+    try expectWrapper(LmHeadArgmax, &lm_argmax_l, .{}, .{ .rows = 5, .n = 1029, .k = HID });
+    try expectWrapper(LmHeadArgmaxPick, &lm_pick_l, .{}, .{ .rows = 4, .n = 65, .k = 1 });
     try expectWrapper(Indexer, &idx_l, .{}, .{ .rows = 16, .n = 80, .k = D_IDX });
     try expectWrapper(Sparse, &sparse_l, .{}, .{ .rows = HQ, .n = 16, .k = 64 });
 }

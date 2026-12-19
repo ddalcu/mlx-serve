@@ -167,6 +167,25 @@ pub fn projectLmHead(sc: *Scope, m: *const Model, hidden_2d: Array) !Array {
     return sc.matmul(h_in, m.lm_head_t);
 }
 
+/// `Logits.argmax`: `[M] u32` winning ids under `Forward.suppress_mask`. The dense bf16 head fuses the
+/// draw (`lmHeadBf16Argmax`); a quantized or transposed head materializes logits then mask + argmax —
+/// the same token, the ABI satisfied either way.
+pub fn projectLmHeadArgmax(sc: *Scope, m: *const Model, hidden_2d: Array, mask: Array) !Array {
+    if (m.w.lm_head.s.ctx == null and m.lm_head_t.ctx == null) {
+        return kernels.lmHeadBf16Argmax(sc, hidden_2d, m.w.lm_head.w, mask);
+    }
+    const logits = try projectLmHead(sc, m, hidden_2d);
+    const eff = if (mask.ctx != null) blk: {
+        const neg_inf = try sc.scalar(-std.math.inf(f32));
+        var o_raw = mlx.mlx_array_new();
+        break :blk try sc.res(mlx.mlx_where(&o_raw, mask, neg_inf, logits, sc.s), &o_raw);
+    } else logits;
+    var am_raw = mlx.mlx_array_new();
+    const ids = try sc.res(mlx.mlx_argmax_axis(&am_raw, eff, -1, false, sc.s), &am_raw);
+    var u_raw = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_astype(&u_raw, ids, .uint32, sc.s), &u_raw);
+}
+
 /// Optional per-block intermediate capture for parity tests.
 pub const DebugTrace = struct {
     mixer_outs: []Array = &.{},
@@ -328,8 +347,13 @@ fn runForward(m: *const Model, f: *const abi.Forward, ops: *const abi.CacheOps, 
     const capture = f.mode == .verify or (f.mode == .batched_rows and rows > 1);
     const hidden = try forwardRows(&sc, m, ids, ops, f.caches.slice(), f.positions.slice(), f.eval_every, media, f.media_offset, capture, null);
     if (f.logits != .none) {
-        const selected = if (f.logits == .last_row and rows > 1) try sc.slice(hidden, 1, rows - 1, rows) else hidden;
-        const logits = try projectLmHead(&sc, m, try sc.reshape(selected, &.{ -1, hidden_dim }));
+        const last = f.logits == .last_row or f.logits == .argmax;
+        const selected = if (last and rows > 1) try sc.slice(hidden, 1, rows - 1, rows) else hidden;
+        const hidden_2d = try sc.reshape(selected, &.{ -1, hidden_dim });
+        const logits = if (f.logits == .argmax)
+            try projectLmHeadArgmax(&sc, m, hidden_2d, .{ .ctx = f.suppress_mask.ctx })
+        else
+            try projectLmHead(&sc, m, hidden_2d);
         out.logits = .{ .ctx = sc.out(logits).ctx };
     }
     if (f.want_hidden) out.hidden = .{ .ctx = sc.out(hidden).ctx };

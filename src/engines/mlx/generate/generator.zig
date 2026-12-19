@@ -1110,6 +1110,7 @@ pub const Generator = struct {
         const tb = self.sampling.think_bound orelse return;
         tb.observe(self.generated_ids.items);
         self.sampling.temperature = if (tb.inThinkAfter(pending)) tt else self.answer_temperature;
+        self.ctx.argmax_head = @import("../plugin/driver.zig").argmaxHeadEligible(self.xfm, self.sampling, self.logprobs_n);
     }
 
     pub const PipelinedPhaseSplit = struct { trigger_id: u32, alt_temp: f32 };
@@ -1176,4 +1177,3 @@ test "Generator: syncThinkingTemperature switches temperature on think close and
     try testing.expectApproxEqAbs(@as(f32, 0.6), gen.sampling.temperature, 1e-6);
     try testing.expectEqual(@as(?usize, null), gen.thinkingTempBoundary(CLOSE, &.{ 7, 8 }));
 }
-

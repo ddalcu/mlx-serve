@@ -676,6 +676,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
             .prefix_cache = true,
             .images = c.vision != null,
             .prompt_last_row = true,
+            .argmax_head = true,
         },
         .placeholder_ids = .{
             .image = if (c.vision) |v| v.image_token_id else 0,

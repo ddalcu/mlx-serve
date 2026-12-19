@@ -1605,6 +1605,15 @@ const RowBuild = struct {
     ablated: Ablated = .{},
 };
 
+/// Whether this request's decode draws reduce to argmax for a `Caps.argmax_head` model: greedy
+/// (`temperature < 0.01`), no logprobs, and nothing that reshapes the logits (penalties, grammar).
+/// The suppress mask is no blocker — `Logits.argmax` forwards carry it for the head to apply.
+/// Set on `ctx` at init and refreshed on a think-boundary temperature switch.
+pub fn argmaxHeadEligible(xfm: *const Transformer, sampling: @import("../../../sdk/request/sampling.zig").SamplingParams, logprobs_n: u32) bool {
+    return sampling.temperature < 0.01 and logprobs_n == 0 and !sampling.shapesLogits() and
+        (if (xfm.config.plugin) |pb| pb.parsed.caps.argmax_head else false);
+}
+
 /// Builds `row`'s `Forward` for `ctx` over `token_ids` (shape `[1, rows]`, checked by the caller),
 /// exactly as `forward` builds its one row. `progress_allowed` is false on the group path: the
 /// prompt-progress pointer is per-solo-forward accounting, and a group call has no single reader.
@@ -1650,10 +1659,15 @@ fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ab
     row.drops = drop_logits;
     row.module = module;
     row.adopted = if (ctx.prefill) ctx.adopt_slot else 0;
+    // A greedy `argmax_head` draw asks the fused head for ids, not vocab logits (`Caps.argmax_head` is folded
+    // into `ctx.argmax_head`); verify, capture, an embed-spliced row (a speech turn's mask differs) and the
+    // prompt's one-row final span keep real logits — the span arrives as `.decode`, and the drafter arms'
+    // first draw reads it as logits.
+    const argmax = ctx.argmax_head and mode == .decode and rows == 1 and !ctx.prefill and !capture and !ctx.spec_verify and head and !drop_logits and !ctx.ple_defer and ctx.step_embeds == null;
     row.f = .{
         .mode = mode,
         .row_exact = xfm.config.dflash_bound,
-        .logits = if (!head or drop_logits) .none else if (last_row and !capture and !ctx.spec_verify) .last_row else .all_rows,
+        .logits = if (!head or drop_logits) .none else if (argmax) .argmax else if (last_row and !capture and !ctx.spec_verify) .last_row else .all_rows,
         .want_hidden = want_hidden,
         .rows = rows,
         .tokens = .{},
@@ -1687,6 +1701,7 @@ fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ab
         .adopt_len = if (ctx.prefill) ctx.adopt_len else 0,
         .adapter_id = ctx.adapter_id,
         .glp = ctx.glp,
+        .suppress_mask = .{ .ctx = if (argmax) ctx.argmax_mask.ctx else null },
     };
 }
 
@@ -1731,8 +1746,13 @@ fn settleRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, row: *RowBuild, out
     }
     if (row.drops) return mlx.mlx_array_new();
     var shaped = mlx.mlx_array_new();
-    const out_rows: c_int = if (row.f.logits == .last_row) 1 else @intCast(row.rows);
-    try mlx.check(mlx.mlx_reshape(&shaped, logits, &[_]c_int{ 1, out_rows, -1 }, 3, xfm.s));
+    if (row.f.logits == .argmax) {
+        // `out.logits` is `[R] u32` winning ids; the caller's lazy token convention is `[1, 1]`.
+        try mlx.check(mlx.mlx_reshape(&shaped, logits, &[_]c_int{ 1, 1 }, 2, xfm.s));
+    } else {
+        const out_rows: c_int = if (row.f.logits == .last_row) 1 else @intCast(row.rows);
+        try mlx.check(mlx.mlx_reshape(&shaped, logits, &[_]c_int{ 1, out_rows, -1 }, 3, xfm.s));
+    }
     return shaped;
 }
 
