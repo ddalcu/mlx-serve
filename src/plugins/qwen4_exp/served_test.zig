@@ -1313,3 +1313,42 @@ test "qwen4_exp CUDA rows: nine oQ4e slots preserve solo prefill, decode and MTP
         }
     }
 }
+
+test "qwen4_exp CUDA rows: packed projections and sorted experts retain the solo accumulation order" {
+    if (!cudaRowsDevice()) return error.SkipZigTest;
+    const p = try Pair.open(.q4, 43);
+    defer p.close();
+    const t = p.served.qwen4Trunk().?;
+    for ([_][4]c_int{ .{ 4, 64, 512, 2048 }, .{ 4, 64, 2048, 512 }, .{ 6, 64, 128, 2048 }, .{ 8, 128, 256, 512 }, .{ 8, 64, 32, 2048 } }) |shape| {
+        const bits, const group, const n, const k = shape;
+        var g = ops.Graph.init(testing.allocator, t.s);
+        defer g.deinit();
+        const weight = try samples(&g, &.{ n, k }, 31);
+        var packed_weights = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(packed_weights);
+        try mlx.check(mlx.mlx_quantize(&packed_weights, weight, mlx.mlx_optional_int.some(group), mlx.mlx_optional_int.some(bits), "affine", .{}, t.s));
+        var arrays: [3]Array = undefined;
+        for (&arrays, 0..) |*a, i| a.* = try g.call(mlx.mlx_vector_array_get, .{ packed_weights, i });
+        const w, const sc, const bi = arrays;
+        for ([_]c_int{ 1, 2, 7 }) |width| {
+            const x = try samples(&g, &.{ 9, width, k }, 56);
+            var expected: [9]Array = undefined;
+            for (&expected, 0..) |*y, i| {
+                const b: c_int = @intCast(i);
+                y.* = try g.qmm(try g.sliceAxis(x, 0, b, b + 1), w, sc, bi, group, bits);
+            }
+            const solo = try g.concat(&expected, 0);
+            t.bits_cache = .{};
+            if (bits == 4) {
+                const ids = try g.zeros(&.{9}, .uint32);
+                for (&arrays) |*a| a.* = try g.expandDims(a.*, 0);
+                var got = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(got);
+                try @import("../../sdk/blocks/moe/experts.zig").gatherExpertMm(&got, x, arrays[0], arrays[1], arrays[2], .{}, ids, 4, 64, .affine, true, t.s);
+                try ops.expectBitEqual(got, solo);
+                break;
+            }
+            try ops.expectBitEqual(try g.adopt(try t.qmatmul(x, w, sc, bi)), solo);
+        }
+    }
+}
