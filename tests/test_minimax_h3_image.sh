@@ -92,7 +92,7 @@ PY
 }
 
 # [2] named 400s, before any stage loads.
-for c in '{"prompt":"x","steps":4}|omit '"'"'steps'"'"'' '{"prompt":"x","size":"8000x512"}|6272' '{"prompt":"x","min_generation_area":5}|min_generation_area'; do
+for c in '{"prompt":"x","steps":4}|omit '"'"'steps'"'"'' '{"prompt":"x","size":"8000x512"}|6272' '{"prompt":"x","min_generation_area":5}|min_generation_area' '{"prompt":"x","lora_paths":["relative.safetensors"]}|lora_paths'; do
   body=${c%%|*}; needle=${c#*|}
   r=$(post "$body" "$OUT/none.png")
   case "$r" in ("ERR 400"*"$needle"*) echo "PASS: $body -> named 400";; (*) echo "FAIL: $body -> $r"; rc=1;; esac
@@ -157,6 +157,53 @@ then
   :
 else
   echo "FAIL: live SSE preview check (http=$code)"; rc=1
+fi
+
+# [7] runtime LoRA: wrong-arch adapter refuses by name; matching adapter attaches to trunk + AdaLN and moves the output.
+python3 - "$OUT/h3_lora.safetensors" "$OUT/foreign_lora.safetensors" <<'PY'
+import json, struct, sys
+
+def write_st(path, specs):
+    hdr, chunks, off = {}, [], 0
+    for name, shape, val in specs:
+        n = 1
+        for d in shape: n *= d
+        # BF16: top 16 bits of IEEE-754 f32.
+        bf16 = struct.pack("<H", struct.unpack("<I", struct.pack("<f", val))[0] >> 16)
+        data = bf16 * n
+        hdr[name] = {"dtype": "BF16", "shape": list(shape), "data_offsets": [off, off + len(data)]}
+        chunks.append(data)
+        off += len(data)
+    hb = json.dumps(hdr, separators=(",", ":")).encode()
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(hb)))
+        f.write(hb)
+        for c in chunks: f.write(c)
+
+write_st(sys.argv[1], [
+    ("diffusion_model.blocks.0.attn.out_proj.lora_A.weight", (4, 7168), 0.02),
+    ("diffusion_model.blocks.0.attn.out_proj.lora_B.weight", (5376, 4), 0.02),
+    ("diffusion_model.blocks.0.adaln_proj.linear.lora_A.weight", (4, 2688), 0.02),
+    ("diffusion_model.blocks.0.adaln_proj.linear.lora_B.weight", (96768, 4), 0.02),
+    ("lora_unet_token_refiner_blocks_0_mlp_fc1.lora_down.weight", (4, 5376), 0.02),
+    ("lora_unet_token_refiner_blocks_0_mlp_fc1.lora_up.weight", (28672, 4), 0.02),
+])
+write_st(sys.argv[2], [
+    ("transformer_blocks.0.attn.to_q.lora_A.weight", (4, 5376), 0.02),
+    ("transformer_blocks.0.attn.to_q.lora_B.weight", (5376, 4), 0.02),
+])
+PY
+r=$(post "{\"prompt\":\"a red bicycle leaning against a blue door, morning light\",\"size\":\"512x384\",\"seed\":7,\"min_generation_area\":196608,\"lora_paths\":[\"$OUT/foreign_lora.safetensors\"],\"lora_scales\":[1.0]}" "$OUT/lora_bad.png")
+case "$r" in
+  ("ERR 400"*"no modules matching"*) echo "PASS: wrong-architecture LoRA -> named 400";;
+  (*) echo "FAIL: wrong-architecture LoRA -> $r"; rc=1;;
+esac
+d0=$(post "{\"prompt\":\"a red bicycle leaning against a blue door, morning light\",\"size\":\"512x384\",\"seed\":7,\"min_generation_area\":196608,\"lora_paths\":[\"$OUT/h3_lora.safetensors\"],\"lora_scales\":[0.0]}" "$OUT/lora_s0.png")
+d1=$(post "{\"prompt\":\"a red bicycle leaning against a blue door, morning light\",\"size\":\"512x384\",\"seed\":7,\"min_generation_area\":196608,\"lora_paths\":[\"$OUT/h3_lora.safetensors\"],\"lora_scales\":[1.0]}" "$OUT/lora_s1.png")
+if [ "$d0" = "512x384" ] && [ "$d1" = "512x384" ] && ! cmp -s "$OUT/lora_s0.png" "$OUT/lora_s1.png" && grep -q "3/259 modules" "$LOG"; then
+  echo "PASS: runtime LoRA attached (3/259 modules) and moved output vs scale 0"
+else
+  echo "FAIL: runtime LoRA check (d0=$d0 d1=$d1)"; rc=1
 fi
 
 echo "outputs: $OUT"

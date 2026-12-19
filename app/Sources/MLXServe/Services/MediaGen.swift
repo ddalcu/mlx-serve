@@ -2696,10 +2696,10 @@ extension ImageModelPreset {
     }
 
     /// Runtime LoRA adapters attach to the DiT (`gen.ImageEngine.setLoras`).
-    /// Mage-Flow has no LoRA path, so a picked adapter matches 0 modules → 400.
+    /// Mage-Flow and Ming-Image have no LoRA path, so a picked adapter matches 0 modules → 400.
     var supportsLoRA: Bool {
         switch variant {
-        case .mageFlowTurbo, .mageFlowEditTurbo, .minimaxH3Image, .mingImage: return false
+        case .mageFlowTurbo, .mageFlowEditTurbo, .mingImage: return false
         default: return true
         }
     }

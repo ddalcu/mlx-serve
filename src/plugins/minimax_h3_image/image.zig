@@ -9,6 +9,7 @@ const ops = @import("../../mlx/ops.zig");
 const log = @import("../../sdk/util/log.zig");
 const crt = @import("../../sdk/util/crt.zig");
 const model_mod = @import("../../sdk/weights/load.zig");
+const lora_mod = @import("../../sdk/weights/lora.zig");
 const gen_sse = @import("../../sdk/media/progress.zig");
 const preview = @import("../../sdk/media/preview.zig");
 const preview_mlx = @import("../../sdk/media/preview_mlx.zig");
@@ -41,6 +42,8 @@ pub const Request = struct {
     height: u32,
     seed: u64,
     refs: []const Ref = &.{},
+    lora_paths: []const []const u8 = &.{},
+    lora_scales: []const f32 = &.{},
 };
 
 pub const Paths = struct {
@@ -53,6 +56,10 @@ pub const Paths = struct {
 
 /// RGB [1, 3, height, width] in [0, 1], f32. Caller frees.
 pub fn generate(a: std.mem.Allocator, io: std.Io, paths: Paths, g: *const config.Geometry, req: Request, progress: ?gen_sse.Progress, s: S) !A {
+    if (req.lora_paths.len > lora_mod.MAX_LORAS) return error.TooManyLoras;
+    var lora_scales: [lora_mod.MAX_LORAS]f32 = undefined;
+    for (req.lora_paths, 0..) |_, i| lora_scales[i] = if (i < req.lora_scales.len) req.lora_scales[i] else 1.0;
+
     const dt = mlx.mlx_dtype.bfloat16;
     const lat_h = req.height / vae.VAE_RATIO;
     const lat_w = req.width / vae.VAE_RATIO;
@@ -142,10 +149,14 @@ pub fn generate(a: std.mem.Allocator, io: std.Io, paths: Paths, g: *const config
     {
         const dit_path = try paths.file(a, "transformer.safetensors");
         defer a.free(dit_path);
+        var lora_stack: lora_mod.Stack = .{ .allocator = a };
+        defer lora_stack.deinit();
         var model = try h3.loadDit(a, dit_path, g.h3.dit, dt, s);
         defer model.deinit();
         if (model.hasAudio()) return error.NotAnImageDit;
         try h3.checkPddHeads(@intCast(mlx.getShape(model.video_out_w)[0]), 0, model.cfg, &pdd);
+        // Bind before precomputeAdaln so AdaLN deltas fold into the modulation tables before weights are freed.
+        try h3.bindLoras(a, &lora_stack, &model, req.lora_paths, lora_scales[0..req.lora_paths.len], false);
         const ts = try h3.collectScheduleTs(a, &layout, sigmas[0 .. steps + 1], 1.0, 1.0, clock_cfg, false);
         defer a.free(ts);
         try model.precomputeAdaln(ts, s);
