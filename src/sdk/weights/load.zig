@@ -544,6 +544,49 @@ pub fn loadSafetensorsFile(
     }
 }
 
+/// Load a standalone vision Safetensors file and transfer its vision tensors into the GGUF weight map.
+pub fn loadVisionSidecarInto(
+    allocator: std.mem.Allocator,
+    abs_path: []const u8,
+    out: *std.StringHashMap(mlx.mlx_array),
+) !usize {
+    var staged = Weights.init(allocator);
+    defer staged.deinit();
+
+    const path_z = try allocator.dupeSentinel(u8, abs_path, 0);
+    defer allocator.free(path_z);
+
+    const stream = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(stream);
+
+    try loadSafetensorsFile(allocator, &staged, path_z.ptr, stream, .{ .vision = true });
+
+    const count = staged.count();
+    while (staged.map.count() > 0) {
+        var it = staged.map.iterator();
+        const first = it.next() orelse break;
+        const kv = staged.map.fetchRemove(first.key_ptr.*).?;
+
+        if (out.contains(kv.key)) {
+            allocator.free(kv.key);
+            _ = mlx.mlx_array_free(kv.value);
+            return error.DuplicateVisionWeight;
+        }
+
+        out.put(kv.key, kv.value) catch |err| {
+            allocator.free(kv.key);
+            _ = mlx.mlx_array_free(kv.value);
+            return err;
+        };
+    }
+
+    log.info("[weights] loaded {d} vision tensors from {s}\n", .{
+        count,
+        std.fs.path.basename(abs_path),
+    });
+    return count;
+}
+
 /// Whether this shard's own tensors hold `key`.
 fn shardCarries(tensors: mlx.mlx_map_string_to_array, key: [:0]const u8) bool {
     var probe = mlx.mlx_array_new();

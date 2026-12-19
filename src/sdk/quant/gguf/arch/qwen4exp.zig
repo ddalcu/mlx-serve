@@ -103,8 +103,24 @@ pub const Hparams = struct {
     }
 };
 
-/// The config.json of our qwen4_exp packs, text only (no MTP head, no tower: the file carries neither).
+/// Qwen3.8 vision token IDs recovered from the GGUF tokenizer.
+pub const VisionTokens = struct {
+    video_token_id: u32,
+    vision_start_token_id: u32,
+    vision_end_token_id: u32,
+};
+
+/// Text-only config remains the default for Qwen4Exp GGUFs without a vision sidecar.
 pub fn configJson(allocator: std.mem.Allocator, hp: Hparams) ![]u8 {
+    return configJsonWithVision(allocator, hp, null);
+}
+
+/// Build the Qwen3.8 vision config only when its external vision sidecar is present.
+pub fn configJsonWithVision(
+    allocator: std.mem.Allocator,
+    hp: Hparams,
+    vision_tokens: ?VisionTokens,
+) ![]u8 {
     const b = hp.base;
     var layer_types: std.ArrayList(u8) = .empty;
     defer layer_types.deinit(allocator);
@@ -177,11 +193,26 @@ pub fn configJson(allocator: std.mem.Allocator, hp: Hparams) ![]u8 {
         .vocab = b.vocab,
     });
     defer allocator.free(trunk);
+    const vision_fields = if (vision_tokens) |v|
+        try std.fmt.allocPrint(allocator,
+            \\"video_token_id":{[video]d},"vision_start_token_id":{[vision_start]d},"vision_end_token_id":{[vision_end]d},
+            \\"vision_config":{{"depth":27,"hidden_size":1152,"num_heads":16,"intermediate_size":4304,
+            \\"patch_size":16,"temporal_patch_size":2,"spatial_merge_size":2,"num_position_embeddings":2304,"out_hidden_size":{[out_hidden]d}}},
+        , .{
+            .video = v.video_token_id,
+            .vision_start = v.vision_start_token_id,
+            .vision_end = v.vision_end_token_id,
+            .out_hidden = b.hidden,
+        })
+    else
+        try allocator.dupe(u8, "");
+    defer allocator.free(vision_fields);
+
     return std.fmt.allocPrint(allocator,
         \\{{"architectures":["Qwen4ExpForConditionalGeneration"],"model_type":"qwen4_exp","tie_word_embeddings":{[tied]},
-        \\"eos_token_id":{[eos_id]d},"image_token_id":{[image]d},"qwen4_norm_convention":"folded",
+        \\"eos_token_id":{[eos_id]d},"image_token_id":{[image]d},{[vision_fields]s}"qwen4_norm_convention":"folded",
         \\"quantization":{{"group_size":32,"bits":4,"mode":"affine"}},"text_config":{{{[trunk]s},{[ple]s}}}}}
-    , .{ .tied = b.tied, .eos_id = b.eos_id, .image = hp.image_token, .trunk = trunk, .ple = ple });
+    , .{ .tied = b.tied, .eos_id = b.eos_id, .image = hp.image_token, .vision_fields = vision_fields, .trunk = trunk, .ple = ple });
 }
 
 /// The indexer's two halves, joined into `self_attn.indexer.index_qk_proj` by `joinIndexer`.
