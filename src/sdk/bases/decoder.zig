@@ -90,8 +90,17 @@ pub fn Decoder(comptime spec: anytype) type {
                 c.g = &lg;
                 c.layer = @intCast(i);
                 const normed = carried orelse try Norm.forward(&L.input_norm, &c, h);
-                const mixed = try blockOut(Mixer, &L.mixer, &c, normed);
-                const mid = try Seam.mid(&c, h, mixed.x, mixed.norm, Norm, &L.post_norm);
+                // Pooled at one row per sequence: the last layer from its output projection runs on those rows only.
+                const trim = run.pool_rows.ctx != null and i + 1 == w.layers.len and !per_layer;
+                if (trim) c.keep_rows = run.pool_rows;
+                var mixed = try blockOut(Mixer, &L.mixer, &c, normed);
+                c.keep_rows = .{};
+                var h_in = h;
+                if (trim) {
+                    h_in = try block.keepRows(&lg, h, run.pool_rows);
+                    if (ops.shape(mixed.x)[1] != 1) mixed.x = try block.keepRows(&lg, mixed.x, run.pool_rows);
+                }
+                const mid = try Seam.mid(&c, h_in, mixed.x, mixed.norm, Norm, &L.post_norm);
                 const m = try blockOut(Mlp, &L.mlp, &c, mid.normed);
                 // A span's last layer hands the residual on unnormed: the final norm is the head stage's.
                 const next: ?*const Norm.Weights = if (per_layer) null else if (i + 1 < w.layers.len) &w.layers[i + 1].input_norm else if (run.stage == .layers) null else &w.final_norm;

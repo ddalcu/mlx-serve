@@ -25,6 +25,8 @@ the JSON readers in `config.zig` are the Qwen family's shared load/parse (qwen3_
   2-bit group-128 (possible ternary), `quantization_config.quant_method`.
 
 ## Rules
+- GB10 reserves possible padding from config alone. Check the resident head and all seven projections per layer before
+  the first join. A partial join can exceed the reservation or strand a layer without separate gate and up weights.
 - Qwen3-Embedding packs with no pooling sidecar are named `*embedding*`: last-token pooling is inferred from the
   folder (`poolingFromDirName`), which `parse` cannot see; the driver keeps such a pack on the plugin only for the
   types in `served.decoder_embedders`.

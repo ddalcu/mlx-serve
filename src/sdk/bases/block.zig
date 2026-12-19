@@ -24,6 +24,10 @@ pub const Shared = struct {
     /// The post-attention / post-MLP norms' epsilon where the model separates it; `eps` elsewhere.
     post_eps: f32,
     post_eps_arr: Array,
+    /// Loaded for the CUDA embedding path (a dense bf16 pack on the measured GPU, `plugins/qwen3/padded.zig`): its
+    /// encoder batches take the add + RMS norm kernel, activation rows padded by `row_pad` elements. Off = main's path.
+    embed_fused: bool = false,
+    row_pad: c_int = 0,
 
     pub fn init(eps: f32, post_eps: f32) Shared {
         const mlx = @import("../../mlx/ffi.zig");
@@ -94,6 +98,9 @@ pub const Ctx = struct {
     tree: ?Tree = null,
     /// Tensor-parallel collective context; inactive (`world_size == 1`) when standalone.
     tp: @import("tp.zig").Tp = .{},
+    /// Set by the decoder for its last layer only (`EmbedHooks.forward_pooled`): the flat rows `[slots]` past which nothing
+    /// is read. A mixer may keep just these rows of its output (`[slots, 1, width]`); null = all.
+    keep_rows: Array = .{},
 
     pub fn stream(c: *const Ctx) ops.Stream {
         return c.g.s;
@@ -150,6 +157,15 @@ pub const Ctx = struct {
         return c.remember(key, try c.g.astype(x, dt));
     }
 };
+
+/// Rows `rows` (flat indices `[n]` into `[slots * rows]`) of `x` `[slots, rows, width]`, as `[n, 1, width]`.
+pub fn keepRows(g: *Graph, x: Array, rows: Array) !Array {
+    const mlx = @import("../../mlx/ffi.zig");
+    const sh = ops.shape(x);
+    const flat = try g.reshape(x, &.{ sh[0] * sh[1], sh[2] });
+    const taken = try g.call(mlx.mlx_take_axis, .{ flat, rows, @as(c_int, 0) });
+    return g.reshape(taken, &.{ ops.shape(rows)[0], 1, sh[2] });
+}
 
 /// A seam's middle: the new residual and the next block's normed input.
 pub const Mid = struct { h: Array, normed: Array };
@@ -300,6 +316,19 @@ test "bases block: batched rows hold only when every block serves them; Either c
     try testing.expect(!E.supports_batched_rows and E.kind == .mixer);
     try testing.expectEqual(@as(?[]const u8, null), comptime reason(E, &.{.mixer}));
     try testing.expect(Either(Good, Good).supports_batched_rows);
+}
+
+test "bases block: keepRows takes the named flat rows of [slots, rows, width] as [n, 1, width]" {
+    const mlx = @import("../../mlx/ffi.zig");
+    var g = Graph.init(testing.allocator, mlx.mlx_default_cpu_stream_new());
+    defer g.deinit();
+    const x = try g.fromSlice(f32, &.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 }, &.{ 2, 3, 2 });
+    const rows = try g.fromSlice(i32, &.{ 2, 3 }, &.{2});
+    const y = try keepRows(&g, x, rows);
+    try ops.eval(y);
+    try testing.expectEqualSlices(c_int, &.{ 2, 1, 2 }, ops.shape(y));
+    const d = mlx.mlx_array_data_float32(y) orelse return error.TestUnexpectedNullData;
+    try testing.expectEqualSlices(f32, &.{ 4, 5, 6, 7 }, d[0..4]);
 }
 
 test "bases block: a forward's memo builds once and keeps it past the layer's graph; without one every call builds" {

@@ -143,6 +143,12 @@ fn sized(comptime T: type, p: ?*const anyopaque) bool {
     return @as(*const u32, @ptrCast(@alignCast(s))).* >= @sizeOf(T);
 }
 
+/// `sized` for a hook table that grew optional fields: one at least `min` bytes long (an older build's) is read by size.
+fn sizedMin(p: ?*const anyopaque, min: u32) bool {
+    const s = p orelse return true;
+    return @as(*const u32, @ptrCast(@alignCast(s))).* >= min;
+}
+
 /// The host's checks on a manifest, before any other member is read: refuses by name a manifest, table or hook table
 /// of another version or a smaller size, another MLX, or a name a plugin cannot have.
 pub fn negotiate(m: *const Manifest, host_mlx: []const u8) Verdict {
@@ -169,7 +175,7 @@ pub fn negotiate(m: *const Manifest, host_mlx: []const u8) Verdict {
             if (nullWord(t, "bill")) return Verdict.refuse(.failed, "model table has no bill: the host reads it where it binds the table");
             if (!sized(model_abi.CacheHooks, t.cache) or !sized(model_abi.WeightHooks, t.weights) or
                 !sized(model_abi.SpecHooks, t.spec) or !sized(model_abi.MediaHooks, t.media) or
-                !sized(model_abi.EmbedHooks, t.embed) or !sized(model_abi.DistHooks, t.dist) or
+                !sizedMin(t.embed, model_abi.EmbedHooks.min_size) or !sized(model_abi.DistHooks, t.dist) or
                 !sized(model_abi.SpeechHooks, t.speech))
                 return Verdict.refuse(.unsupported, "a model hook table is older than this host's");
             if (t.spec) |s| if (!sized(model_abi.HeadHooks, s.head) or !sized(model_abi.NativeDrafter, s.native_drafter))
@@ -335,6 +341,21 @@ test "abi dylib: a model table with a hook table older than the host's is refuse
     const spec: model_abi.SpecHooks = .{ .size = 8 };
     t.spec = &spec;
     try testing.expect(!negotiate(&m, pin).isOk());
+}
+
+test "abi dylib: an EmbedHooks table built before padded_bytes loads but a shorter one is refused" {
+    const pin = "p";
+    var cache: model_abi.CacheHooks = .{};
+    var weights: model_abi.WeightHooks = .{};
+    var embed: model_abi.EmbedHooks = .{};
+    const t: model_abi.ModelTable = .{ .name = .of("toy"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = &cache, .weights = &weights, .embed = &embed };
+    const m: Manifest = .{ .name = .of("toy"), .kind = .model, .mlx = .of(pin), .table = &t, .fixture = noFixture, .fixture_free = noFree };
+    try testing.expect(negotiate(&m, pin).isOk());
+    embed.size = model_abi.EmbedHooks.min_size;
+    try testing.expect(negotiate(&m, pin).isOk());
+    try testing.expect(embed.paddedBytesOf() == null);
+    embed.size = model_abi.EmbedHooks.min_size - 8;
+    try testing.expectEqualStrings("a model hook table is older than this host's", negotiate(&m, pin).why.slice());
 }
 
 test "abi dylib: a model table without its cache or weight hook table is refused by name, never read" {

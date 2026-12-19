@@ -10,6 +10,8 @@ const abi = @import("../../../abi/plugin.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const ops = @import("../../../mlx/ops.zig");
 const block = @import("../block.zig");
+const qk_rope_cuda = @import("../../blocks/rope/qk_norm_rope_cuda.zig");
+const gemm_cuda = @import("../../blocks/linear/gemm_bf16_cuda.zig");
 const kv = @import("../kv.zig");
 const linear = @import("linear.zig");
 const slot_reads = @import("slot_reads.zig");
@@ -144,7 +146,7 @@ pub fn DecoderAttention(comptime opts: Options) type {
             const kev = opts.value_norm and w.k_eq_v;
 
             const fused_rows = w.qkv.built() and s <= FUSED_ROWS_MAX_M;
-            const all: Array = if (fused_rows) try w.qkv.lin.forward(g, x) else .{};
+            const all: Array = if (fused_rows) try w.qkv.forward(g, x, &.{ w.q.w, w.k.w, w.v.w }) else .{};
             const q = if (fused_rows) try w.qkv.part(g, all, 0) else try w.q.forward(g, x);
             const q_r = try g.reshape(q, &.{ 1, s, geo.heads, geo.head_dim });
             var own_k: Array = .{};
@@ -266,21 +268,47 @@ pub fn DecoderAttention(comptime opts: Options) type {
             const geo = &w.geo;
             const n = c.slots;
             const s = c.rows;
-            const fused_rows = w.qkv.built() and n * s <= FUSED_ROWS_MAX_M;
-            const all: Array = if (fused_rows) try w.qkv.lin.forward(g, x) else .{};
-            const q = if (fused_rows) try w.qkv.part(g, all, 0) else try w.q.forward(g, x);
-            const own_k = if (fused_rows) try w.qkv.part(g, all, 1) else try w.k.forward(g, x);
-            const own_v = if (fused_rows) try w.qkv.part(g, all, 2) else try w.v.forward(g, x);
-            const q_r = try g.reshape(q, &.{ n, s, geo.heads, geo.head_dim });
-            const q_n = if (w.q_norm.ctx != null) try g.rmsNorm(q_r, w.q_norm, c.shared.eps) else q_r;
-            const q_rope = try ropeAt(g, try g.transpose(q_n, &perm), geo, 0);
-            const kvs = try ownKv(w, c, n, own_k, own_v, Roper{ .geo = geo, .offset = 0 });
+            // A dense join (a row-padded embedding pack's, `plugins/qwen3/padded.zig`) serves every width.
+            const fused_rows = w.qkv.built() and (n * s <= FUSED_ROWS_MAX_M or (c.shared.embed_fused and w.qkv.lin.s.ctx == null));
+            // The fused q/k norm + RoPE kernels: a model loaded for them, which normalizes no values (they copy v).
+            const qk_dense = c.shared.embed_fused and !(opts.value_norm and w.v_norm.ctx != null) and
+                fused_rows and w.qkv.lin.s.ctx == null and w.q_norm.ctx != null and w.k_norm.ctx != null and
+                !geo.nope and geo.freqs.ctx == null and geo.mscale == 1.0 and geo.ntk == null and geo.head_dim == 128 and geo.rope_dims == 128 and
+                w.qkv.widths[0] == geo.heads * 128 and w.qkv.widths[1] == geo.kv_heads * 128 and w.qkv.widths[2] == geo.kv_heads * 128 and w.qkv.widths[3] == 0;
+            // The q|k|v GEMM with both norms and ropes in its epilogue, from the CUDA GEMM's row floor on.
+            const fused_gemm: ?gemm_cuda.QkvHeads = if (qk_dense and w.qkv.lin.cuda_gemm and n * s >= gemm_cuda.MIN_ROWS)
+                try gemm_cuda.qkvNormRopeHeads(g.s, x, w.qkv.lin.w, w.q_norm, w.k_norm, geo.heads, geo.kv_heads, c.shared.eps, geo.rope_base, geo.rope_scale)
+            else
+                null;
+            const all: Array = if (fused_rows and fused_gemm == null) try w.qkv.forward(g, x, &.{ w.q.w, w.k.w, w.v.w }) else .{};
+            const q: Array = if (fused_gemm != null) .{} else if (fused_rows) try w.qkv.part(g, all, 0) else try w.q.forward(g, x);
+            const own_k: Array = if (fused_gemm != null) .{} else if (fused_rows) try w.qkv.part(g, all, 1) else try w.k.forward(g, x);
+            const own_v: Array = if (fused_gemm != null) .{} else if (fused_rows) try w.qkv.part(g, all, 2) else try w.v.forward(g, x);
+            // A dense join on CUDA: both norms, both ropes and the head transposes in one kernel.
+            const one: ?qk_rope_cuda.Heads = if (fused_gemm) |h| qk_rope_cuda.Heads{ .q = h.q, .k = h.k, .v = h.v } else if (qk_dense)
+                try qk_rope_cuda.heads(g.s, all, w.q_norm, w.k_norm, geo.heads, geo.kv_heads, c.shared.eps, geo.rope_base, geo.rope_scale)
+            else
+                null;
+            // The kernel's three outputs go to `g` together, so a failed adopt leaves none unowned.
+            const own3: ?[3]Array = if (one) |h| try adopt3(g, h.q, h.k, h.v) else null;
+            const q_rope = if (own3) |h| h[0] else blk: {
+                const q_r = try g.reshape(q, &.{ n, s, geo.heads, geo.head_dim });
+                const q_n = if (w.q_norm.ctx != null) try g.rmsNorm(q_r, w.q_norm, c.shared.eps) else q_r;
+                break :blk try ropeAt(g, try g.transpose(q_n, &perm), geo, 0);
+            };
+            const kvs = if (own3) |h| [2]Array{ h[1], h[2] } else try ownKv(w, c, n, own_k, own_v, Roper{ .geo = geo, .offset = 0 });
             var out: ?Array = if (s == 1) try sdpaRaw(g, q_rope, kvs[0], kvs[1], geo.scale, "", .{}, false) else null;
             if (out == null) out = try own(g, try attn256.fusedSdpa256Prefill(g.s, q_rope, kvs[0], kvs[1], geo.scale, 0));
             if (out == null) out = try own(g, try sdpa.splitCausalSdpa(g.s, q_rope, kvs[0], kvs[1], geo.scale));
             if (out == null) out = try sdpaRaw(g, q_rope, kvs[0], kvs[1], geo.scale, "causal", .{}, sdpa.sdpaForceFused(q_rope, kvs[0]));
             const g_pre: Array = if (opts.gate != .none and fused_rows and w.qkv.widths[3] != 0) try w.qkv.part(g, all, 3) else .{};
-            const y = try w.o.forward(g, try outGate(w, g, x, try g.mergeHeads(out.?), g_pre));
+            const merged = try g.mergeHeads(out.?);
+            // The last layer of a pooled batch: o_proj (and all after it) on the pooled rows only.
+            const rows = if (c.keep_rows.ctx != null and opts.gate == .none)
+                try block.keepRows(g, merged, c.keep_rows)
+            else
+                try outGate(w, g, x, merged, g_pre);
+            const y = try w.o.forward(g, rows);
             return if (w.tp_sharded and c.tp.active()) c.tp.allSum(g, y) else y;
         }
 
@@ -421,6 +449,20 @@ pub fn sdpaRaw(g: *Graph, q: Array, k: Array, v: Array, scale: f32, mode: [*:0]c
 
 pub fn sdpaSinks(g: *Graph, q: Array, k: Array, v: Array, scale: f32, mode: [*:0]const u8, mask: Array, sinks: Array, force: bool) !Array {
     return g.call(mlx.mlx_fast_scaled_dot_product_attention, .{ q, k, v, scale, mode, mask, sinks, force });
+}
+
+/// Three new handles owned by `g`; on a failure the ones not yet owned are freed.
+fn adopt3(g: *Graph, a: Array, b: Array, c: Array) ![3]Array {
+    const x = g.adopt(a) catch |e| {
+        _ = mlx.mlx_array_free(b);
+        _ = mlx.mlx_array_free(c);
+        return e;
+    };
+    const y = g.adopt(b) catch |e| {
+        _ = mlx.mlx_array_free(c);
+        return e;
+    };
+    return .{ x, y, try g.adopt(c) };
 }
 
 pub fn own(g: *Graph, x: ?Array) !?Array {

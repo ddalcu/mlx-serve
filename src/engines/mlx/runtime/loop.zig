@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
+const embed_device = @import("../../../sdk/blocks/embed_device.zig");
 const log = @import("../../../sdk/util/log.zig");
 const io_util = @import("../../../sdk/util/io_util.zig");
 const sleep_inhibit = @import("sleep_inhibit.zig");
@@ -63,6 +64,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
     // Covers shutdown and startup-load failure.
     defer sleep_inhibit.release();
     defer keep_awake.park(sch.io);
+    embed_device.prime();
 
     // ── Phase A1 → Plan 05: load runs on this thread (mlx GPU stream
     //    binding). On failure, mark the entry `.error_state` in the

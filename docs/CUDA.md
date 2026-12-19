@@ -35,6 +35,8 @@ mlx-serve on NVIDIA GPUs: MLX's CUDA backend on Linux (x86_64 and aarch64) and W
 - **MTP drafts shortlist on the coarse head on CUDA too**: `draftTop32`'s Metal kernels decline there, and every draft read the full bf16 `lm_head` (1.27 GB on Flash Next); `draftTop32Partition` takes the same 32 ids through MLX's argpartition (proposal side only, so outputs never depend on its tie order).
 - **QSA's mask arm hands MLX's SDPA an additive mask on CUDA** (`qsaMaskArm`): MLX broadcasts a bool mask over the heads, then fills two `[B, H, S, kv]` arrays to select 0 / -inf into a third (~7 ms per layer against a 5 ms attention at 7k tokens); the same values over one head reach cuDNN as a view.
 - **The compute capability is `mlx.cudaComputeCapability(.major / .minor)`** (MLX's `device_info`): sm_120 is `12.0`, GB10 is `12.1`.
+- On GB10, Qwen3 joins headless bf16 embedding projections at load. A K + 64 row stride avoids DRAM channel aliasing. The loader probes whether MLX can pass this stride directly to cuBLAS (`mlx-cuda-matmul-row-stride.patch`).
+- **GB10 embedding fusions preserve MLX’s bf16 rounding.** Both SwiGLU paths use MLX’s sigmoid table. The QKV epilogue follows the warp reduction in MLX’s `rms_norm_small` before RoPE. Compare the same batch shape, since changing the number of rows can change cuBLAS rounding.
 
 ## Per-device defaults
 

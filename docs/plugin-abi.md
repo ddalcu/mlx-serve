@@ -170,7 +170,8 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `folds_prompt_tail` | `bool` | `false` | The prefill's last chunk and its final span (the last token, and the snapshot backoff's rows) are one forward, which files the backoff checkpoint inside its rows (`Forward.ssm_checkpoints`, `CacheOps.checkpoint`): a prompt costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit. The host honors it only where the NAX verify kernels are available (M5 and later): a parse cannot ask the device. |
 | `batches_prefill` | `bool` | `false` | Several slots' one-chunk prompts forward as one group (`ModelTable.forward_group`): the engine's batched prefill (`batched/prefill_rows.zig`) hands the plugin every member's prompt span in one call, and the plugin runs them as it likes (a batched trunk over the group). A prompt alone forwards as usual. |
 | `glp` | `bool` | `false` | The load applies its model dir's GLP control vector (`--glp` or the saved one, `sdk/weights/glp.zig` `launchFor`) at its hook site and fails when it does not fit, and steers only a forward that asks (`Forward.steered`). Without it the host refuses a model that has a vector armed, by name, before reading a weight. |
-| `_` | `u26` | `0` |  |
+| `embed_pads` | `bool` | `false` | Reserve row padding for a GB10 embedding load. Clearing this bit before load requires tight rows. |
+| `_` | `u25` | `0` |  |
 
 ### `ThinkingDefault` (enum(u8))
 
@@ -1056,6 +1057,8 @@ Speech output (`Parsed.speech`); every hook runs on the inference thread.
 |---|---|---|---|
 | `size` | `u32` | `@sizeOf(EmbedHooks)` |  |
 | `project` | `?*const fn (m: *anyopaque, pooled: Array, out: *Array) callconv(.c) Verdict` | `null` | The projection head over pooled rows; pooling itself is `EmbedFacts.pooling`. |
+| `padded_bytes` | `?*const fn (m: *anyopaque) callconv(.c) u64` | `null` | The bytes the load added to the model's weights as row padding, which the host commits in place of what it billed for it. Read it through `paddedBytesOf`; absent reads as none. |
+| `forward_pooled` | `?*const fn (m: *anyopaque, f: *const Forward, pool_rows: Array, out: *ForwardOut) callconv(.c) Verdict` | `null` | `ModelTable.forward` for a padded encoder batch pooled at one row per sequence (last-token pooling): `pool_rows` holds those rows' flat indices `[slots]` int32 into `[slots * rows]`, and the forward may run the last layer from its output projection on them only, returning the hidden `[slots, 1, hidden]`. Read it through `forwardPooledOf`. |
 
 ### `DistOps` (extern struct)
 

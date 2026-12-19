@@ -213,10 +213,10 @@ fn shardResidentBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []con
 }
 
 /// Startup models bypass scheduler admission, so both load paths apply the same resident cap.
-pub fn accelOverCap(io: std.Io, config: *const model_mod.ModelConfig, billed: u64, cap: u64) bool {
+pub fn accelOverCap(io: std.Io, config: *const model_mod.ModelConfig, billed: u64, pad: u64, cap: u64) bool {
     if (cap == 0) return false;
     const gate = gateEstimateBytes(0, billed, config.num_hidden_layers, config.hidden_size);
-    return loadExceedsMemCap(gate +| pleTableBill(io, config, billed), cap);
+    return loadExceedsMemCap(gate +| pleTableBill(io, config, billed) +| pad, cap);
 }
 
 /// The weight bill of a load that declines its plugin's accelerators, which `billed` holds and which do not fit: its

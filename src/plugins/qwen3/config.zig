@@ -293,6 +293,8 @@ pub fn parseAs(comptime asr: bool, dir: *const abi.PackDir, config_json: abi.Str
     c.span = Span.of(span, c.num_hidden_layers) catch return unsupported(P, "a layer span past the checkpoint");
 
     var p: abi.Parsed = .{ .caps = .{ .batches_decode = !moe and c.rope != .dynamic, .moe = moe, .dflash_capture = true, .experts_stream = moe } };
+    // Reserve from config alone. Only a GB10 load inspects the resident tensors before spending the reservation.
+    p.caps.embed_pads = !stub and span == null and c.embedding_pack and !c.tie_word_embeddings and field(outer, "quantization") == null;
     const s = &p.shell;
     s.* = .{
         .vocab_size = c.vocab_size,
@@ -453,4 +455,32 @@ test "qwen3 config: transformers v5's all-full layer_types and rope_parameters r
     try testing.expect(parseJson(v5, true, &p).isOk());
     defer freeParsed(&p);
     try testing.expectEqual(@as(f32, 5000000), of(&p).rope_theta);
+}
+
+test "qwen3 config: reserve possible padding without listing shards or reading weight headers" {
+    const Guard = struct {
+        var touched = false;
+
+        fn deny(_: ?*anyopaque, _: abi.Str, _: [*]u8, _: usize, _: *usize) callconv(.c) abi.Verdict {
+            touched = true;
+            return abi.Verdict.refuse(.failed, "unexpected weight lookup");
+        }
+    };
+    Guard.touched = false;
+    const a = testing.allocator;
+    const dense = try std.mem.replaceOwned(u8, a, qwen3_8b, ",\"quantization\":{\"group_size\":64,\"bits\":4}}", ",\"pooling_mode\":\"last_token\"}");
+    defer a.free(dense);
+    const tied_cfg = try std.mem.replaceOwned(u8, a, dense, "\"tie_word_embeddings\":false", "\"tie_word_embeddings\":true");
+    defer a.free(tied_cfg);
+    const mem: fixture.MemDir = .{ .files = &.{} };
+    var dir = mem.packDir();
+    dir.list = &Guard.deny;
+    dir.safetensors_header = &Guard.deny;
+    for ([_][]const u8{ dense, tied_cfg, qwen3_8b, dense }, 0..) |json, i| {
+        var p: abi.Parsed = .{};
+        try testing.expect(parse(&dir, .of(json), .{}, null, i == 3, &p).isOk());
+        defer freeParsed(&p);
+        try testing.expect(!Guard.touched);
+        try testing.expectEqual(i == 0, p.caps.embed_pads);
+    }
 }
