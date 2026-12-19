@@ -75,8 +75,8 @@ final class MediaGenSettingsTests: XCTestCase {
         var s = AudioGenSettings()
         s.modelId = "mlx-audio/qwen3-tts-1.7b-base"
         s.speed = 1.25
-        s.temperature = 0.9
         s.keepResident = true
+        s.text = "round-trip me"
         let decoded = try JSONDecoder().decode(AudioGenSettings.self, from: try JSONEncoder().encode(s))
         XCTAssertEqual(decoded, s)
     }
@@ -294,10 +294,10 @@ final class MediaGenSettingsTests: XCTestCase {
     func testAudioMigrationSafeDecodeDropsKey() throws {
         var obj = try JSONSerialization.jsonObject(
             with: try JSONEncoder().encode(AudioGenSettings())) as! [String: Any]
-        obj.removeValue(forKey: "temperature")
+        obj.removeValue(forKey: "text")
         let decoded = try JSONDecoder().decode(
             AudioGenSettings.self, from: try JSONSerialization.data(withJSONObject: obj))
-        XCTAssertEqual(decoded.temperature, AudioGenSettings().temperature)
+        XCTAssertEqual(decoded.text, AudioGenSettings().text)
     }
 
     func testVideoMigrationSafeDecodeDropsKey() throws {
