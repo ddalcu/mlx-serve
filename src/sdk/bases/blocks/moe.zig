@@ -580,12 +580,12 @@ fn routedExperts(w: *const Moe.Weights, g: *Graph, x: Array, r: Routed, shared_d
     const fast_ok = shardedFastDecodeEligible(w);
     const ungated_a4: ?moe_affine4.Ungated = if (B * S != 1 or !fast_ok) null else ungatedA4(w, gq.bits, gq.group_size);
     const fp4_shared: ?moe_affine4.Shared = if (B * S == 1) if (shared_down) |sd| .{ .down = sd, .logit = r.gate_logit.? } else null else null;
-    const cuda_fmt = if (mlx.cudaAvailable()) gather_qmv_rows.moeCudaFormat(B * S, gq.mode, uq.mode, dq.mode, true, false, w.up.expert_scale.ctx != null, w.clamp_limit > 0) else null;
+    const cuda_fmt = if (mlx.cudaAvailable()) gather_qmv_rows.moeCudaFormat(B * S, gq, uq, dq, true, false, w.up.expert_scale.ctx != null, w.clamp_limit > 0 or w.limit_out > 0) else null;
     if (w.format_banks) |fb| {
         out = try formatSwiglu(w, &fb, g, x, r);
         reduced = true;
     } else if (w.streamed) |*st| {
-        const y = try streamedRouted(w, st, g, x, r, shared_down, fp4_shared, cuda_fmt != null, hoist);
+        const y = try streamedRouted(w, st, g, x, r, shared_down, fp4_shared, cuda_fmt != null and cuda_fmt != .affine4, hoist);
         out = y.out;
         reduced = y.reduced;
         shared_fused = y.shared_fused;
@@ -771,7 +771,18 @@ fn cudaDecode(w: *const Moe.Weights, g: *Graph, out: *Array, x: Array, r: Routed
     const ind = try g.astype(try g.reshape(r.inds, &.{ rows, k }), .uint32);
     const sc = try g.reshape(r.scores, &.{ rows, k });
     const gscale: ?Array = if (w.gate.expert_scale.ctx != null) w.gate.expert_scale else null;
-    const y = try moe_cuda.decode(g.s, x2, .{ .w = w.gate.w, .s = w.gate.s }, .{ .w = w.up.w, .s = w.up.s }, .{ .w = w.down.w, .s = w.down.s }, gscale, ind, sc, fmt);
+    const y = try moe_cuda.decode(
+        g.s,
+        x2,
+        .{ .w = w.gate.w, .s = w.gate.s, .b = w.gate.b },
+        .{ .w = w.up.w, .s = w.up.s, .b = w.up.b },
+        .{ .w = w.down.w, .s = w.down.s, .b = w.down.b },
+        gscale,
+        ind,
+        sc,
+        fmt,
+        null,
+    );
     return put(g, out, y, &.{ xs[0], xs[1], xs[2] });
 }
 

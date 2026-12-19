@@ -484,7 +484,12 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     var shared_fused = false;
     var cost_arm: u8 = 4;
 
-    const cuda_fmt = if (mlx.cudaAvailable()) moeCudaFormat(B * S, gate_qp.mode, up_qp.mode, down_qp.mode, cfg.hidden_act == .silu, false, mw.up_expert_scale.ctx != null, cfg.swiglu_clamp or cfg.swiglu_limit > 0.0) else null;
+    const cuda_fmt = if (mlx.cudaAvailable()) moeCudaFormat(B * S, gate_qp, up_qp, down_qp, cfg.hidden_act == .silu, false, mw.up_expert_scale.ctx != null, cfg.swiglu_clamp or cfg.swiglu_limit > 0.0) else null;
+    // Grouped MTP rows clear the gate weight and add the shared expert after splitting the rows.
+    const cuda_shared: ?moe_affine4.Shared = if (cuda_fmt == .affine4 and !skip_shared and mw.shared_expert_gate_w != null and !qwen4Standin().moe_shared)
+        if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null
+    else
+        null;
     const fp4_shared: ?moe_affine4.Shared = if (B * S == 1) if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null else null;
     if (moeFp4DecodeEligible(B * S, false, swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp), mlx.mlx_array_dtype(expert_x), gate_qp.mode, up_qp.mode, down_qp.mode) and
         try self.moeFp4Decode(&down_out, expert_x, inds, norm_scores, mw, gate_qp.mode, gate_qp.group_size, fp4_shared))
@@ -505,8 +510,9 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         gather_qmv_rows.moeStats().moe_rows_fused_layers +%= 1;
         shared_fused = shared_down != null;
         cost_arm = 1;
-    } else if (cuda_fmt != null and try self.moeCudaDecode(&down_out, expert_x, inds, norm_scores, mw, cuda_fmt.?)) {
+    } else if (cuda_fmt != null and try self.moeCudaDecode(&down_out, expert_x, inds, norm_scores, mw, cuda_fmt.?, cuda_shared)) {
         moe_reduced = true;
+        shared_fused = cuda_shared != null;
         cost_arm = 1;
     } else if (do_sort) {
         gather_qmv_rows.moeStats().moe_sorted_layers +%= 1;
@@ -1044,9 +1050,9 @@ pub fn moeDecodeGatherQmv(
     return true;
 }
 
-/// fp banks at decode on CUDA: `moe_cuda`'s two launches, the weighted sum [B,S,D] into `out`;
+/// Quantized banks at decode on CUDA: `moe_cuda`'s two launches, the weighted sum [B,S,D] into `out`;
 /// false when they decline (the composed chain serves the call).
-pub fn moeCudaDecode(self: *Trunk, out: *mlx.mlx_array, expert_x: mlx.mlx_array, inds: mlx.mlx_array, norm_scores: mlx.mlx_array, mw: *const MoeMlpWeights, fmt: @import("../../../sdk/blocks/moe/moe_cuda.zig").Format) !bool {
+pub fn moeCudaDecode(self: *Trunk, out: *mlx.mlx_array, expert_x: mlx.mlx_array, inds: mlx.mlx_array, norm_scores: mlx.mlx_array, mw: *const MoeMlpWeights, fmt: @import("../../../sdk/blocks/moe/moe_cuda.zig").Format, shared: ?moe_affine4.Shared) !bool {
     const moe_cuda = @import("../../../sdk/blocks/moe/moe_cuda.zig");
     const xs = mlx.getShape(expert_x);
     const ks = mlx.getShape(inds);
@@ -1065,7 +1071,18 @@ pub fn moeCudaDecode(self: *Trunk, out: *mlx.mlx_array, expert_x: mlx.mlx_array,
     defer _ = mlx.mlx_array_free(sc2);
     try mlx.check(mlx.mlx_reshape(&sc2, norm_scores, &.{ rows, k }, 2, self.s));
     const gate_scale: ?mlx.mlx_array = if (mw.gate_expert_scale.ctx != null) mw.gate_expert_scale else null;
-    const y = (try moe_cuda.decode(self.s, x2, .{ .w = mw.switch_gate_w, .s = mw.switch_gate_s }, .{ .w = mw.switch_up_w, .s = mw.switch_up_s }, .{ .w = mw.switch_down_w, .s = mw.switch_down_s }, gate_scale, ind_u, sc2, fmt)) orelse return false;
+    const y = (try moe_cuda.decode(
+        self.s,
+        x2,
+        .{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b },
+        .{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b },
+        .{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b },
+        gate_scale,
+        ind_u,
+        sc2,
+        fmt,
+        shared,
+    )) orelse return false;
     defer _ = mlx.mlx_array_free(y);
     try mlx.check(mlx.mlx_reshape(out, y, &.{ xs[0], xs[1], xs[2] }, 3, self.s));
     return true;
