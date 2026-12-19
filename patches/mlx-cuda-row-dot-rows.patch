@@ -1,0 +1,108 @@
+--- a/mlx/backend/cuda/gemms/gemv.cu
++++ b/mlx/backend/cuda/gemms/gemv.cu
+@@ -204,6 +204,46 @@
+   }
+ }
+ 
++bool gemv_rows(
++    const array& x,
++    const array& w,
++    array& out,
++    int M,
++    int N,
++    int K,
++    CommandEncoder& encoder) {
++  if (M < 2 || M > 8 || K % 8 != 0 ||
++      (x.dtype() != bfloat16 && x.dtype() != float16) ||
++      w.dtype() != x.dtype() || out.dtype() != x.dtype() ||
++      !row_dot_aligned(gpu_ptr<uint8_t>(x)) || !row_dot_aligned(gpu_ptr<uint8_t>(w))) {
++    return false;
++  }
++  encoder.set_input_array(x);
++  encoder.set_input_array(w);
++  encoder.set_output_array(out);
++  dispatch_inexact_types(out.dtype(), "gemv_rows", [&](auto type_tag) {
++    using DataType = cuda_type_t<MLX_GET_TYPE(type_tag)>;
++    if constexpr (sizeof(DataType) == 2) {
++      launch_row_dot<DataType>(
++          encoder,
++          kRowDotDense,
++          gpu_ptr<DataType>(w),
++          nullptr,
++          gpu_ptr<DataType>(x),
++          gpu_ptr<DataType>(out),
++          N,
++          K,
++          M,
++          1,
++          nullptr,
++          nullptr,
++          0,
++          0);
++    }
++  });
++  return true;
++}
++
+ void gemv(
+     const array& a,
+     const array& b,
+--- a/mlx/backend/cuda/gemms/gemv.h
++++ b/mlx/backend/cuda/gemms/gemv.h
+@@ -21,6 +21,17 @@
+     const mlx::core::Strides& b_batch_strides,
+     CommandEncoder& encoder);
+ 
++// x [M, K] against the rows of w [N, K] for M in 2..8 on `row_dot` (out [M, N]): each weight load serves every row.
++// False (nothing launched) outside that envelope.
++bool gemv_rows(
++    const array& x,
++    const array& w,
++    array& out,
++    int M,
++    int N,
++    int K,
++    CommandEncoder& encoder);
++
+ void gather_mv(
+     const array& mat,
+     const array& vec,
+--- a/mlx/backend/cuda/matmul.cpp
++++ b/mlx/backend/cuda/matmul.cpp
+@@ -95,6 +95,13 @@
+     batch_shape = {1};
+   }
+ 
++  // A short row block of a dense weight (a router at verify width): one weight read for all rows.
++  if (!bias && alpha == 1.0f && !a_transposed && b_transposed &&
++      batch_count == 1 && lda == K && ldb == K &&
++      cu::gemv_rows(a, b, out, M, N, K, encoder)) {
++    return;
++  }
++
+   // Use gemmv when possible
+   if (!bias && cu::can_use_gemv(M, N, K, a_transposed, b_transposed)) {
+     cu::gemv(
+--- a/mlx/backend/cuda/quantized/qmm/qmm.h
++++ b/mlx/backend/cuda/quantized/qmm/qmm.h
+@@ -169,7 +169,7 @@
+     cu::Device& device);
+ 
+ // Rows that share one weight read. A set MLX_CUDA_QMV_MAX_ROWS wins,
+-// clamped to 1..8. Unset: 6 on GB10 (sm_121), 1 on every other chip.
++// clamped to 1..8. Unset: 6 on GB10 (sm_121), 8 on sm_120, 1 on every other chip.
+ inline int qmv_rows_cap(int major, int minor, const char* env) {
+   if (env != nullptr && env[0] != '\0') {
+     return std::clamp(std::atoi(env), 1, 8);
+@@ -177,6 +177,11 @@
+   if (major == 12 && minor == 1) {
+     return 6;
+   }
++  // Consumer Blackwell (sm_120): the rows kernel reads each weight once for up to 8 rows; qmm_sm80's tile reads it again
++  // per tile.
++  if (major == 12) {
++    return 8;
++  }
+   return 1;
+ }
+ 
