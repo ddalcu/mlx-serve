@@ -200,7 +200,7 @@ final class ViewImageTests: XCTestCase {
             ViewImageHandler.decodeMaxPixelSize(
                 orientedWidth: 4000, orientedHeight: 3000, region: small, maxEdge: 200
             ),
-            4000
+            2309
         )
         XCTAssertEqual(
             ViewImageHandler.scaledCropRect(
@@ -210,6 +210,100 @@ final class ViewImageTests: XCTestCase {
             ),
             CGRect(x: 0, y: 0, width: 200, height: 100)
         )
+    }
+
+    func testDecodeSizeStaysInsideTheFourMegapixelBudget() {
+        let smallCrop = ViewImageRegion(x: 100, y: 100, width: 100, height: 100)
+        XCTAssertEqual(
+            ViewImageHandler.decodeMaxPixelSize(
+                orientedWidth: 10000, orientedHeight: 10000,
+                region: smallCrop, maxEdge: 1280
+            ),
+            2000, "a 100 MP source must not decode at full resolution for a small crop"
+        )
+        XCTAssertEqual(
+            ViewImageHandler.decodeMaxPixelSize(
+                orientedWidth: 10000, orientedHeight: 10000, region: nil, maxEdge: 2048
+            ),
+            2000
+        )
+        XCTAssertEqual(
+            ViewImageHandler.decodeMaxPixelSize(
+                orientedWidth: 100_000_000, orientedHeight: 1, region: nil, maxEdge: 2048
+            ),
+            2048
+        )
+        XCTAssertEqual(
+            ViewImageHandler.decodeMaxPixelSize(
+                orientedWidth: 100_000_000, orientedHeight: 1,
+                region: ViewImageRegion(x: 0, y: 0, width: 1, height: 1), maxEdge: 2048
+            ),
+            ViewImageHandler.maxDecodePixels,
+            "an extreme panorama still caps at the pixel budget instead of decoding the source"
+        )
+        let cap = ViewImageHandler.decodeMaxPixelSize(
+            orientedWidth: 100_000_000, orientedHeight: 1,
+            region: ViewImageRegion(x: 0, y: 0, width: 1, height: 1), maxEdge: 2048
+        )
+        XCTAssertLessThanOrEqual(cap, ViewImageHandler.maxDecodePixels)
+
+        let bounded = ViewImageHandler.scaledCropRect(
+            ViewImageRegion(x: 9999, y: 9999, width: 1, height: 1),
+            orientedWidth: 10000, orientedHeight: 10000,
+            decodedWidth: 2000, decodedHeight: 2000
+        )
+        XCTAssertEqual(bounded, CGRect(x: 1999, y: 1999, width: 1, height: 1))
+    }
+
+    func testLargeSourceSmallCropRendersActualPreviewWithinBudget() throws {
+        let root = try makeWorkspace()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let width = 2200
+        let height = 2200
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        pixels.withUnsafeMutableBytes { raw in
+            let words = raw.bindMemory(to: UInt32.self)
+            for index in 0..<(width * height) {
+                words[index] = 0xFF00FF00 // green outside the crop
+            }
+            for y in 1000..<1512 {
+                for x in 1000..<1512 {
+                    words[y * width + x] = x < 1256 ? 0xFF0000FF : 0xFFFF0000 // red | blue
+                }
+            }
+        }
+        let url = root.appendingPathComponent("large.png")
+        try writeImage(makeImage(width: width, height: height, pixels: pixels), to: url, type: .png)
+
+        let source = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil))
+        let decoded = try XCTUnwrap(CGImageSourceCreateThumbnailAtIndex(source, 0, [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: ViewImageHandler.decodeMaxPixelSize(
+                orientedWidth: width, orientedHeight: height,
+                region: ViewImageRegion(x: 1000, y: 1000, width: 512, height: 512),
+                maxEdge: 1024
+            ),
+            kCGImageSourceShouldCacheImmediately: true,
+        ] as CFDictionary))
+        XCTAssertLessThanOrEqual(
+            Int64(decoded.width) * Int64(decoded.height),
+            Int64(ViewImageHandler.maxDecodePixels)
+        )
+
+        let result = try ViewImageHandler().read(parameters: [
+            "path": url.path,
+            "region": "1000,1000,512,512",
+            "maxEdge": "1024",
+        ], workingDirectory: root.path)
+        let preview = try decodePNG(try XCTUnwrap(result.images)[0].data)
+        XCTAssertEqual(preview.width, 512)
+        XCTAssertEqual(preview.height, 512)
+        assertColor(pixel(preview, x: 32, y: 32), [255, 0, 0, 255], tolerance: 12)
+        assertColor(pixel(preview, x: 480, y: 480), [0, 0, 255, 255], tolerance: 12)
+        assertColor(pixel(preview, x: 32, y: 480), [255, 0, 0, 255], tolerance: 12)
+        assertColor(pixel(preview, x: 480, y: 32), [0, 0, 255, 255], tolerance: 12)
     }
 
     func testHandlerReturnsCaptionAndImages() async throws {

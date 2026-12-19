@@ -10,6 +10,9 @@ struct ViewImageHandler: ToolHandler {
 
     private static let maxFileBytes: Int64 = 64 * 1024 * 1024
     private static let maxPixels = 100_000_000
+    /// Whole-image decode size cap for every preview input. Crops scale their
+    /// coordinates into this decoded image instead of forcing a full-size decode.
+    static let maxDecodePixels = 4_000_000
     private static let defaultMaxEdge = 1280
     private static let minMaxEdge = 128
     private static let maxMaxEdge = 2048
@@ -270,7 +273,7 @@ struct ViewImageHandler: ToolHandler {
                                      height: region?.height ?? input.orientedHeight, maxEdge: maxEdge)
         func pixels(_ item: ViewImageInput) throws -> [UInt8] {
             try autoreleasepool {
-                let image = try thumbnail(item, maxEdge: decodeMaxPixelSize(
+                let image = try thumbnail(item, maxPixelSize: decodeMaxPixelSize(
                     orientedWidth: item.orientedWidth,
                     orientedHeight: item.orientedHeight,
                     region: region,
@@ -306,10 +309,46 @@ struct ViewImageHandler: ToolHandler {
         region: ViewImageRegion?, maxEdge: Int
     ) -> Int {
         let longest = max(orientedWidth, orientedHeight)
-        guard let region else { return min(longest, maxEdge) }
-        let cropLongest = max(region.width, region.height)
-        let needed = Int64(maxEdge) * Int64(longest) / Int64(cropLongest)
-        return Int(min(Int64(longest), needed))
+        let shortest = min(orientedWidth, orientedHeight)
+        guard longest > 0, shortest > 0 else { return max(1, maxEdge) }
+        let desired: Int
+        if let region {
+            let cropLongest = max(region.width, region.height)
+            let needed = Int64(maxEdge) * Int64(longest) / Int64(cropLongest)
+            desired = Int(min(Int64(longest), needed))
+        } else {
+            desired = min(longest, maxEdge)
+        }
+        guard desired > 0 else { return 1 }
+        if decodedPixelCount(longest: longest, shortest: shortest, maxPixelSize: desired)
+            <= Int64(maxDecodePixels) {
+            return desired
+        }
+        var low = 1
+        var high = desired
+        var best = 1
+        while low <= high {
+            let mid = low + (high - low) / 2
+            if decodedPixelCount(longest: longest, shortest: shortest, maxPixelSize: mid)
+                <= Int64(maxDecodePixels) {
+                best = mid
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        return best
+    }
+
+    /// Upper bound for the decoded image, rounding the short side up like a
+    /// thumbnail generator may. Keeps the fixed pixel budget true for both
+    /// ordinary photographs and near-1D panoramas.
+    private static func decodedPixelCount(longest: Int, shortest: Int, maxPixelSize: Int) -> Int64 {
+        let shortSide = max(
+            1,
+            Int((Int64(shortest) * Int64(maxPixelSize) + Int64(longest) - 1) / Int64(longest))
+        )
+        return Int64(maxPixelSize) * Int64(shortSide)
     }
 
     static func scaledCropRect(
@@ -317,29 +356,32 @@ struct ViewImageHandler: ToolHandler {
         orientedWidth: Int, orientedHeight: Int,
         decodedWidth: Int, decodedHeight: Int
     ) -> CGRect {
+        guard orientedWidth > 0, orientedHeight > 0,
+              decodedWidth > 0, decodedHeight > 0 else { return .zero }
         let scaleX = Double(decodedWidth) / Double(orientedWidth)
         let scaleY = Double(decodedHeight) / Double(orientedHeight)
-        let minX = floor(Double(region.x) * scaleX)
-        let minY = floor(Double(region.y) * scaleY)
-        let maxX = ceil(Double(region.x + region.width) * scaleX)
-        let maxY = ceil(Double(region.y + region.height) * scaleY)
+        let minX = max(0, min(decodedWidth - 1, Int(floor(Double(region.x) * scaleX))))
+        let minY = max(0, min(decodedHeight - 1, Int(floor(Double(region.y) * scaleY))))
+        let maxX = max(minX + 1, min(decodedWidth, Int(ceil(Double(region.x + region.width) * scaleX))))
+        let maxY = max(minY + 1, min(decodedHeight, Int(ceil(Double(region.y + region.height) * scaleY))))
         return CGRect(
-            x: max(0, minX),
-            y: max(0, minY),
-            width: max(1, maxX) - max(0, minX),
-            height: max(1, maxY) - max(0, minY)
-        ).intersection(CGRect(x: 0, y: 0, width: decodedWidth, height: decodedHeight))
+            x: minX,
+            y: minY,
+            width: maxX - minX,
+            height: maxY - minY
+        )
     }
 
     private static func thumbnail(
-        _ input: ViewImageInput, maxEdge: Int
+        _ input: ViewImageInput, maxPixelSize: Int
     ) throws -> CGImage {
         let source = input.source
         let longest = max(input.orientedWidth, input.orientedHeight)
+        let requested = min(longest, maxPixelSize)
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: min(longest, maxEdge),
+            kCGImageSourceThumbnailMaxPixelSize: requested,
             kCGImageSourceShouldCacheImmediately: true,
         ]
         guard let image = CGImageSourceCreateThumbnailAtIndex(
@@ -350,7 +392,8 @@ struct ViewImageHandler: ToolHandler {
             )
         }
         guard image.width > 0, image.height > 0,
-              max(image.width, image.height) <= maxEdge else {
+              max(image.width, image.height) <= requested,
+              Int64(image.width) * Int64(image.height) <= Int64(maxDecodePixels) else {
             throw ToolError.executionFailed(
                 "Could not create a bounded preview for: \(input.requestedPath)"
             )

@@ -21,6 +21,10 @@ enum AgentEngine {
     struct ImagePreviews {
         private var entries: [(UUID, [ChatImage])] = []
 
+        mutating func removeAll() {
+            entries.removeAll()
+        }
+
         mutating func insert(_ images: [ChatImage], for id: UUID) {
             if entries.count == 2 { entries.removeFirst() }
             entries.append((id, images))
@@ -29,6 +33,20 @@ enum AgentEngine {
         subscript(id: UUID) -> [ChatImage]? {
             entries.first { $0.0 == id }?.1
         }
+    }
+
+    /// Keep cached workspace previews only while the concrete request
+    /// destination is a local model that can see them. Clearing the cache when
+    /// eligibility drops also keeps a later switch back from resurrecting
+    /// stale pixels from an earlier model.
+    static func retainsImagePreviews(
+        _ previews: inout ImagePreviews,
+        route: AgentComposer.PreviewRoute,
+        tools: Set<AgentToolKind>
+    ) -> Bool {
+        let allowed = route.canInspectImages && tools.contains(.viewImage)
+        if !allowed { previews.removeAll() }
+        return allowed
     }
 
     // MARK: - Token Estimation
