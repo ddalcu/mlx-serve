@@ -99,6 +99,9 @@ struct VideoGenView: View {
     @State private var ramWarningMessage: String = ""
     @State private var pendingRequest: VideoGenRequest? = nil
     @State private var player: AVPlayer?
+    /// The clip `player` is showing. Kept so appearing again does not restart
+    /// the same clip from zero.
+    @State private var loadedClipURL: URL?
     /// Keep the model resident after generating (default off → unload).
     @State private var keepResident: Bool = false
     @State private var bestQuality: Bool = false
@@ -144,6 +147,10 @@ struct VideoGenView: View {
                 didHydrate = true
                 DispatchQueue.main.async { hydrating = false }
             }
+            // The service keeps `.completed` across navigation while this
+            // pane unmounts, and no phase change follows: appearing is what
+            // brings the player back for the clip you just made.
+            syncPlayer(with: service.phase)
             speechPreset = Self.resolveSpeechPreset()
             // Freshen the network-model list so LAN entries are current in
             // the picker (discovery lands seconds after the server boots).
@@ -161,10 +168,7 @@ struct VideoGenView: View {
         .onChange(of: customWidthText) { _, _ in guard !hydrating else { return }; clampFramesToRAM(); persist() }
         .onChange(of: customHeightText) { _, _ in guard !hydrating else { return }; clampFramesToRAM(); persist() }
         .onChange(of: service.phase) { _, phase in
-            if case .completed(let path) = phase {
-                player = AVPlayer(url: URL(fileURLWithPath: path))
-                player?.play()
-            }
+            syncPlayer(with: phase)
             // Load/unload just happened (or a cancel left the model resident)
             // — reflect it in the residency row right away.
             let repo = model.repo
@@ -2469,6 +2473,17 @@ struct VideoGenView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// Point the player at the clip the service finished with, and only when
+    /// it is not the clip already loaded: appearing again must bring the
+    /// player back without restarting playback from zero.
+    private func syncPlayer(with phase: VideoGenService.Phase) {
+        guard let url = VideoGenService.completedOutputURL(phase) else { return }
+        guard url != loadedClipURL else { return }
+        loadedClipURL = url
+        player = AVPlayer(url: url)
+        player?.play()
     }
 
     private func completedPreview(path: String) -> some View {

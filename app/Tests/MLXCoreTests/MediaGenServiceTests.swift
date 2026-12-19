@@ -965,6 +965,30 @@ final class MediaGenServiceTests: XCTestCase {
         XCTAssertEqual(audioTracks.count, 0)
     }
 
+    // MARK: - The player's clip (phase → URL)
+
+    /// The pane's player lives in view state and dies on navigation, while the
+    /// service keeps `.completed` across it. This mapping is the ONE place
+    /// that decides which clip is loaded, so it must name exactly the finished
+    /// clip and nothing else.
+    func testCompletedOutputURLMapsOnlyCompletedPhases() {
+        XCTAssertEqual(
+            VideoGenService.completedOutputURL(.completed(path: "/tmp/clip.mp4")),
+            URL(fileURLWithPath: "/tmp/clip.mp4"))
+        XCTAssertNil(VideoGenService.completedOutputURL(.idle))
+        XCTAssertNil(VideoGenService.completedOutputURL(.running(step: 1, total: 2, message: "Composing")))
+        XCTAssertNil(VideoGenService.completedOutputURL(.cancelled))
+        XCTAssertNil(VideoGenService.completedOutputURL(.failed(.plain("boom"))))
+    }
+
+    /// The view reloads only when this value CHANGES. The same clip must map to
+    /// an equal URL (no restart), a different one to a different URL.
+    func testCompletedOutputURLIsStableForTheSameClip() {
+        let a = VideoGenService.completedOutputURL(.completed(path: "/tmp/a.mp4"))
+        XCTAssertEqual(a, VideoGenService.completedOutputURL(.completed(path: "/tmp/a.mp4")))
+        XCTAssertNotEqual(a, VideoGenService.completedOutputURL(.completed(path: "/tmp/b.mp4")))
+    }
+
     // MARK: - Model resolution (moved from NativeGenServer to ServerManager)
 
     func testResolveModelDirMissingRepoIsNil() {
