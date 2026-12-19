@@ -25,6 +25,10 @@ test {
     _ = @import("engines/mlx/spec/recall.zig");
     _ = @import("test_process.zig");
     _ = @import("sdk/blocks/hc/hc_cuda_test.zig");
+    _ = @import("sdk/blocks/norms/add_rms_cuda.zig");
+    _ = @import("sdk/blocks/rope/qk_norm_rope_cuda.zig");
+    _ = @import("sdk/blocks/mlp/swiglu_cuda.zig");
+    _ = @import("sdk/blocks/linear/embed_gemm_cuda.zig");
     _ = @import("plugins/stable_audio3/plugin.zig");
     _ = @import("host/media_jobs/plugin/served.zig");
     _ = @import("host/media_jobs/plugin/engine.zig");
