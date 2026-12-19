@@ -45,7 +45,7 @@ attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. P
   `layer_types`-only config (transformers' Qwen4: `indexed_attention`) yields at parse; a non-periodic list is refused.
 - An mlx-vlm pack is unmarked and zero-centered (`1 + w` at runtime): with no external n-gram table (embedded shards, or
   dense Qwen4 with none) the norm convention is read off the indexer norms (`infersQwen4Norms`), never assumed folded.
-- Module state READ-ONLY: text slots batch-decode; only the MTP slot is exclusive (`slotExclusiveDecode`).
+- Module state READ-ONLY: text and MTP slots batch-decode (`mtp_group_solo = false`).
 - The spec "hidden" IS the pre-mixer stream (`[B,L,hc*hidden]`); head row r = (stream r, token r+1) at r+1.
 - A GLP vector (`glp.zig`, `Caps.glp`) steers that same stream: `direction.N` leaves layer N's `[hc*hidden]` output
   stream-major, no layer offset, after the layer's deferred write is folded in (one compiled node). Alpha 0 arms
@@ -70,7 +70,7 @@ attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. P
   streams at 0.999. GDN state + gate in f32 (`MLX_SERVE_GDN_STATE_F32=0` = bf16), its own SSD namespace.
 - Tiny MoE oracles tie everywhere: fixtures dump the reference's own margins; `Qwen4Ties` acquits by those.
 - MTP head state is a `Qwen4MtpState` swapped onto the module (`qwen4MtpActivate` before EVERY head touch); the head
-  projects only the consumed row; its rounds stay solo (`mtpRoundsStaySolo`).
+  projects only the consumed row, and concurrent MTP slots share one batched head + verify pass (`runBatchedMtpHeadTick`).
 - A fast path keyed on one pack's quant layout is silent on another's: new pack layout => `tests/qwen4_engagement.sh`.
 - A GGUF (`--mlx-gguf`, arch `qwen4exp`) loads affine-coded blocks as affine g32 (`sdk/quant/gguf/affine.zig`), so these
   kernels serve it (the grouped-verify arms keyed on 4-bit g64 still decline it); the table reads in place; its
@@ -87,4 +87,4 @@ attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. P
 ## Nulls (measured, reverted)
 
 One-expert gather kernels for the shared expert, tail ops folded into down+reduce, the uv hc kernel at one row,
-grouped MTP rounds (#685: win only at 4 streams code), `mlx_depends` ordering of the q projection, top-k inside gate+up.
+`mlx_depends` ordering of the q projection, top-k inside gate+up.

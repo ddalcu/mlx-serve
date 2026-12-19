@@ -313,14 +313,19 @@ pub fn forwardQwen4VerifyRows(
         defer _ = mlx.mlx_array_free(joined);
         try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 1, self.s));
         if (try verifyLmHeadProjection(self.s, joined, self.lm_head_w, self.lm_head_s, self.lm_head_b, lmhead_widths[0..initialized])) |logits| {
-            // The block stays published for the accept side; `out_logits`
-            // are views of it either way.
-            self.verify_joined_logits = logits;
+            var published = false;
+            errdefer if (!published) {
+                _ = mlx.mlx_array_free(logits);
+            };
             var offset: c_int = 0;
             for (rows[0..initialized], 0..) |row, i| {
                 try mlx.check(mlx.mlx_slice(&out_logits[i], logits, &.{ 0, offset, 0 }, 3, &.{ 1, offset + row.seq, mlx.getShape(logits)[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
                 offset += row.seq;
             }
+            // Publish only after every view slice succeeds so an error never strands `logits` on the trunk.
+            if (self.verify_joined_logits.ctx != null) _ = mlx.mlx_array_free(self.verify_joined_logits);
+            self.verify_joined_logits = logits;
+            published = true;
             verify_projection.mtp_verify_lmhead_rows_calls +%= 1;
             const Once = struct {
                 var logged = false;
@@ -674,7 +679,12 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     const solo = dual_nax and batch == 1 and cfg.hidden_size == SOLO_HIDDEN and
         (!@import("builtin").is_test or verify_projection.single_verify_test_features[@backingInt(verify_projection.SingleVerifyFeature.solo)]);
     const ladder = if (is_prefill)
-        (if (mlx.cudaAvailable()) cudaVerifyLadder(seq_len, ctx.spec_verify) else verifyLadder(seq_len, ctx.spec_verify, ctx.capture_layers != null, solo))
+        (if (ctx.batch_slots != null and seq_len <= 8)
+            self.decode_async_ladder_qwen4
+        else if (mlx.cudaAvailable())
+            cudaVerifyLadder(seq_len, ctx.spec_verify)
+        else
+            verifyLadder(seq_len, ctx.spec_verify, ctx.capture_layers != null, solo))
     else if (ctx.batch_slots != null)
         self.decode_async_ladder_qwen4
     else

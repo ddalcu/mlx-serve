@@ -15,7 +15,7 @@ const decodeImageToPixels = @import("decode.zig").decodeImageToPixels;
 /// Uses stb_image for decoding, then nearest-neighbor resize + CHW conversion.
 /// Decode an image content URL into preprocessed float32 CHW pixels. Supports:
 ///   data:image/x-mlx-pixels;base64,... (already-preprocessed float32 CHW)
-///   data:image/jpeg|png|webp|...;base64,... (decoded + resized via stb_image / libwebp)
+///   data:image/jpeg|png|webp|...;base64,... (decoded + resized via stb_image / the WebP decoder)
 /// Returns null on any decode failure (caller treats as missing image).
 /// Derive per-request image preprocessing params from the loaded model config.
 pub fn visionPreprocFromConfig(config: *const model_mod.ModelConfig) chat_mod.VisionPreproc {
