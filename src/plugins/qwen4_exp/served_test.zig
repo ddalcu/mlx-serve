@@ -416,6 +416,14 @@ test "qwen4_exp served: an image prompt (M-RoPE table, rows spliced across a chu
 }
 
 test "qwen4_exp served: merged [N, S] row-axis verify (N=7, S=2) matches solo forwardWithCaptureAll" {
+    try checkTwoTokenVerify(7);
+}
+
+test "qwen4_exp served: nine slots verify two tokens apiece with synthetic 4-bit weights" {
+    try checkTwoTokenVerify(9);
+}
+
+fn checkTwoTokenVerify(comptime N: usize) !void {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
     const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
@@ -423,7 +431,6 @@ test "qwen4_exp served: merged [N, S] row-axis verify (N=7, S=2) matches solo fo
     defer p.close();
     const x = &p.served;
     const trunk = x.qwen4Trunk().?;
-    const N = 7;
 
     var solo_slots: [N]Slot = undefined;
     var grp_slots: [N]Slot = undefined;
@@ -436,7 +443,7 @@ test "qwen4_exp served: merged [N, S] row-axis verify (N=7, S=2) matches solo fo
         grp_slots[i].deinit(x);
     };
 
-    const prompts = [N][]const i32{
+    const prompts = [_][]const i32{
         &.{ 4, 8, 15, 16, 23 },
         &.{ 42, 101, 7, 1 },
         &.{ 9, 10, 11, 12, 13, 14 },
@@ -444,6 +451,8 @@ test "qwen4_exp served: merged [N, S] row-axis verify (N=7, S=2) matches solo fo
         &.{ 50, 1, 8, 66, 31 },
         &.{ 2, 18, 19, 20 },
         &.{ 77, 3, 100, 64, 11 },
+        &.{ 61, 38, 2, 88, 14 },
+        &.{ 41, 5, 23, 16 },
     };
     for (0..N) |i| {
         var g = ops.Graph.init(a, mlx.gpuStream());
@@ -457,8 +466,8 @@ test "qwen4_exp served: merged [N, S] row-axis verify (N=7, S=2) matches solo fo
         grp_slots[i].off = prompts[i].len;
     }
 
-    const verify_ids = [N][2]i32{
-        .{ 5, 6 }, .{ 7, 8 }, .{ 9, 10 }, .{ 11, 12 }, .{ 13, 14 }, .{ 15, 16 }, .{ 17, 18 },
+    const verify_ids = [_][2]i32{
+        .{ 5, 6 }, .{ 7, 8 }, .{ 9, 10 }, .{ 11, 12 }, .{ 13, 14 }, .{ 15, 16 }, .{ 17, 18 }, .{ 19, 20 }, .{ 21, 22 },
     };
     var g = ops.Graph.init(a, mlx.gpuStream());
     defer g.deinit();
