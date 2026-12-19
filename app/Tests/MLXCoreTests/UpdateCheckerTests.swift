@@ -192,6 +192,41 @@ final class UpdateCheckerTests: XCTestCase {
             now: now, lastCheck: now.addingTimeInterval(48 * 3600)))
     }
 
+    // MARK: - Relative "last checked"
+
+    /// The tray's update card renders this age, so each unit boundary is
+    /// pinned: under a minute reads "just now", then minutes, hours, days.
+    func testRelativeLastCheckFormatsEachUnit() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertEqual(UpdateChecker.relativeLastCheck(now: now, last: now), "just now")
+        XCTAssertEqual(UpdateChecker.relativeLastCheck(
+            now: now, last: now.addingTimeInterval(-59)), "just now")
+        XCTAssertEqual(UpdateChecker.relativeLastCheck(
+            now: now, last: now.addingTimeInterval(-60)), "1 min ago")
+        XCTAssertEqual(UpdateChecker.relativeLastCheck(
+            now: now, last: now.addingTimeInterval(-59 * 60)), "59 min ago")
+        XCTAssertEqual(UpdateChecker.relativeLastCheck(
+            now: now, last: now.addingTimeInterval(-3600)), "1 h ago")
+        XCTAssertEqual(UpdateChecker.relativeLastCheck(
+            now: now, last: now.addingTimeInterval(-23 * 3600)), "23 h ago")
+        XCTAssertEqual(UpdateChecker.relativeLastCheck(
+            now: now, last: now.addingTimeInterval(-86400)), "1 d ago")
+        XCTAssertEqual(UpdateChecker.relativeLastCheck(
+            now: now, last: now.addingTimeInterval(-3 * 86400 - 60)), "3 d ago")
+    }
+
+    func testRelativeLastCheckNilWithoutATimestamp() {
+        XCTAssertNil(UpdateChecker.relativeLastCheck(now: Date(), last: nil))
+    }
+
+    /// Same backward-clock case as the throttle: render "just now", never a
+    /// negative age.
+    func testRelativeLastCheckClampsFutureTimestamps() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        XCTAssertEqual(UpdateChecker.relativeLastCheck(
+            now: now, last: now.addingTimeInterval(2 * 3600)), "just now")
+    }
+
     // MARK: - Installer helpers
 
     private func makeTempDir() throws -> URL {

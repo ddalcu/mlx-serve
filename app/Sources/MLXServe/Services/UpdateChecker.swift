@@ -103,6 +103,13 @@ final class UpdateChecker: ObservableObject {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
     }
 
+    /// When the last check ran (written by `check`), for display. Read-only:
+    /// the throttle's own reader is `maybeAutoCheck`, and nothing outside
+    /// should be able to move the timestamp without a check behind it.
+    var lastCheck: Date? {
+        UserDefaults.standard.object(forKey: Self.lastCheckKey) as? Date
+    }
+
     // MARK: - Pure logic (unit-tested)
 
     /// "v26.7.1" / "26.7.1" → [26, 7, 1]. Strictly numeric dot components —
@@ -219,6 +226,21 @@ final class UpdateChecker: ObservableObject {
         guard let last = lastCheck else { return true }
         if last > now { return true }
         return now.timeIntervalSince(last) >= interval
+    }
+
+    /// Display-only age of the last check, for the tray's update card. Pure
+    /// (the clock is an argument) so it is pinned without UserDefaults or a
+    /// real date; a FUTURE timestamp (clock stepped backward) clamps to
+    /// "just now" rather than rendering a negative age.
+    nonisolated static func relativeLastCheck(now: Date, last: Date?) -> String? {
+        guard let last else { return nil }
+        let seconds = now.timeIntervalSince(last)
+        guard seconds >= 60 else { return L10n.text("just now") }
+        let minutes = Int(seconds / 60)
+        if minutes < 60 { return L10n.format("%d min ago", minutes) }
+        let hours = Int(seconds / 3600)
+        if hours < 24 { return L10n.format("%d h ago", hours) }
+        return L10n.format("%d d ago", Int(seconds / 86400))
     }
 
     /// The one real `.app` bundle at the top of a mounted DMG (skips the
