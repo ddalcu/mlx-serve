@@ -51,6 +51,9 @@ Flash 422B-A24B (text-only and multimodal Pixtral Vision). Also mlx-lm's `nemoch
   `tok_embeddings.weight` and `mm_embeddings.tok_embeddings.weight`. Stacks per-expert packed OCP MXFP4 (`uint8 [N, K/2]`
   + `uint8 [N, K/32]` E8M0) via zero-copy `view(uint32)` into MLX `mxfp4` g32 `gatherExpertMm` banks; loads BF16, raw
   FP8+`qscale_weight` MXFP8, and MLX quantized packs.
+- **Eval boundaries release scope pins**: a kept `mlx_array` handle pins its buffer past eval; `forwardSlot`
+  calls `Scope.releaseExcept` (only the live wide stream survives a boundary) at every `eval_every` point, and
+  results crossing the slot loop own out-of-scope handles. Guard: `nemochonk forward: an eval boundary releases earlier blocks' activations`.
 - **Proof (`proof_test.zig`)**: hermetic prefill==decode, batched==serial, Pixtral grid/placeholder, and GDP verify
   capture-rollback checks, plus parity against PyTorch vLLM goldens from `tests/dump_nemochonk_fixtures.py` (Nano, Flash,
   multi-image Vision, and MTP depth=3 + end-to-end speculative vs greedy decode).

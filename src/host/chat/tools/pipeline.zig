@@ -131,7 +131,7 @@ pub fn parseToolCallsForRequest(
     /// client-requested behavior, not a repair heuristic.
     allow_parallel: bool,
 ) !?[]chat_mod.ParsedToolCall {
-    return parseToolCallsForRequestOpts(allocator, text, tools_json, allow_parallel, true);
+    return parseToolCallsForRequestOpts(allocator, text, tools_json, allow_parallel, true, true);
 }
 
 /// Same chokepoint for post-think content whose reasoning block was already removed.
@@ -141,14 +141,14 @@ pub fn parseToolCallsForRequestContent(
     tools_json: ?[]const u8,
     allow_parallel: bool,
 ) !?[]chat_mod.ParsedToolCall {
-    return parseToolCallsForRequestOpts(allocator, text, tools_json, allow_parallel, false);
+    return parseToolCallsForRequestOpts(allocator, text, tools_json, allow_parallel, false, false);
 }
 
 const SplitResponse = @import("../reasoning/request.zig").SplitResponse;
 
 /// Parse tool calls after splitting reasoning once by dialect: `.bare_think` and `.gemma` pass
 /// only the separated answer without re-scanning for reasoning tags; channel-header dialects
-/// keep their segment headers.
+/// keep their segment headers (with Muse's `to=self` reasoning stripped before parsing).
 pub fn parseToolCallsForDialect(
     allocator: std.mem.Allocator,
     raw_text: []const u8,
@@ -161,7 +161,8 @@ pub fn parseToolCallsForDialect(
     const d = dialect orelse return parseToolCallsForRequest(allocator, toolParseText(raw_text, opens_think), tools_json, allow_parallel);
     return switch (d) {
         .bare_think, .suffixed_think, .gemma => parseToolCallsForRequestContent(allocator, split_content, tools_json, allow_parallel),
-        .harmony, .muse, .inkling => parseToolCallsForRequestContent(allocator, raw_text, tools_json, allow_parallel),
+        .muse => parseToolCallsForRequestOpts(allocator, raw_text, tools_json, allow_parallel, false, true),
+        .harmony, .inkling => parseToolCallsForRequestContent(allocator, raw_text, tools_json, allow_parallel),
     };
 }
 
@@ -203,11 +204,16 @@ fn parseToolCallsForRequestOpts(
     tools_json: ?[]const u8,
     allow_parallel: bool,
     strip_think: bool,
+    strip_muse_reasoning: bool,
 ) !?[]chat_mod.ParsedToolCall {
+    // Muse plans its call inside the private to=self segment before making it: only the other segments call.
+    const stripped = if (strip_muse_reasoning) try chat_mod.withoutMuseReasoning(allocator, text) else null;
+    defer if (stripped) |t| allocator.free(t);
+    const src = stripped orelse text;
     var parsed_calls = if (strip_think)
-        try chat_mod.parseToolCalls(allocator, text)
+        try chat_mod.parseToolCalls(allocator, src)
     else
-        try chat_mod.parseToolCallsFromContent(allocator, text);
+        try chat_mod.parseToolCallsFromContent(allocator, src);
     // Heuristically-inferred raw-JSON calls must name a DECLARED tool — a
     // truncated data object ({"name": "George Washington", …}) is not a call.
     // Deliberately NOT gated on g_tool_autocorrect: this corrects our own
@@ -218,9 +224,9 @@ fn parseToolCallsForRequestOpts(
     var calls = parsed_calls orelse
         (if (tools_json) |tj|
             (if (strip_think)
-                try chat_mod.inferBareJsonToolCalls(allocator, text, tj)
+                try chat_mod.inferBareJsonToolCalls(allocator, src, tj)
             else
-                try chat_mod.inferBareJsonToolCallsFromContent(allocator, text, tj))
+                try chat_mod.inferBareJsonToolCallsFromContent(allocator, src, tj))
         else
             null) orelse
         return null;
@@ -648,6 +654,45 @@ test "a call in a thought the template opened and the model never closed is not 
         try std.testing.expectEqual(@as(usize, 1), calls.len);
         try std.testing.expectEqualStrings("Bash", calls[0].name);
     }
+}
+
+test "parseToolCallsForRequest: an ATEM block planned in Muse's to=self reasoning is not a call" {
+    // Muse-Glimmer 1.5 4-bit packs write the call they plan inside the reasoning segment, then make it in the tool
+    // segment: one call, not two.
+    const allocator = std.testing.allocator;
+    const tools =
+        \\[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"units":{"type":"string"}},"required":["city"]}}}]
+    ;
+    const block = "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n" ++
+        "<atem:parameter name=\"units\">celsius</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+    const text = " to=self<|message|>Probably:\n\n" ++ block ++ "\n\nWe should do that.<|eom|>" ++
+        "<|start|>assistant to=commentary<|message|>Checking the weather.<|eom|>" ++
+        "<|start|>assistant to=get_weather<|message|>" ++ block;
+    const calls = (try parseToolCallsForRequest(allocator, text, tools, true)).?;
+    defer {
+        for (calls) |tc| {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        allocator.free(calls);
+    }
+    try std.testing.expectEqual(@as(usize, 1), calls.len);
+    try std.testing.expectEqualStrings("get_weather", calls[0].name);
+    // A plan alone, with no tool segment, calls nothing.
+    const plan_only = " to=self<|message|>Plan: " ++ block ++ "<|eom|><|start|>assistant to=user<|message|>Done.";
+    try std.testing.expect(try parseToolCallsForRequest(allocator, plan_only, tools, true) == null);
+    // The dialect-routed chokepoint strips Muse `to=self` reasoning the same way.
+    const d_calls = (try parseToolCallsForDialect(allocator, text, "", .muse, false, tools, true)).?;
+    defer {
+        for (d_calls) |tc| {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        allocator.free(d_calls);
+    }
+    try std.testing.expectEqual(@as(usize, 1), d_calls.len);
+    try std.testing.expectEqualStrings("get_weather", d_calls[0].name);
+    try std.testing.expect(try parseToolCallsForDialect(allocator, plan_only, "Done.", .muse, false, tools, true) == null);
 }
 
 test "parseToolCallsForRequest: bare <invoke> string params keep their bytes (package.json class)" {

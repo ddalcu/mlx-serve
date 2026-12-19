@@ -110,7 +110,7 @@ test "format corpus: Nemotron SSM bounds reject nonnumeric sentinel values" {
             else
                 try std.fmt.allocPrint(testing.allocator, "{{\"model_type\":\"{s}\",\"time_step_limit\":[0,{s}]}}", .{ model_type, bound });
             defer testing.allocator.free(source);
-            try testing.expectError(error.InvalidConfigField, model.parseConfigFromJson(testing.allocator, source));
+            try @import("../../sdk/testing/expect.zig").expectError(error.InvalidConfigField, model.parseConfigFromJson(testing.allocator, source));
         }
     }
 }

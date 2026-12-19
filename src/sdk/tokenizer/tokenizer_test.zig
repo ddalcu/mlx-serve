@@ -1359,6 +1359,44 @@ test "reservedOutputIds: Nemotron Transcribe's speaker, event and style tags are
     try testing.expectEqual(@as(u32, 14), ids[0]);
 }
 
+test "reservedOutputIds: DeepSeek-V4.1 visual-grounding specials stay unmasked for output while isolated in untrusted input" {
+    const alloc = testing.allocator;
+    const grounding = [_][]const u8{
+        "<\xef\xbd\x9c/polygon\xef\xbd\x9c>",
+        "<\xef\xbd\x9cpolygon\xef\xbd\x9c>",
+        "<\xef\xbd\x9c/point\xef\xbd\x9c>",
+        "<\xef\xbd\x9cpoint\xef\xbd\x9c>",
+        "<\xef\xbd\x9c/box\xef\xbd\x9c>",
+        "<\xef\xbd\x9cbox\xef\xbd\x9c>",
+        "<\xef\xbd\x9c/ref\xef\xbd\x9c>",
+        "<\xef\xbd\x9cref\xef\xbd\x9c>",
+    };
+    var flagged: [grounding.len + 1]FlaggedSpecial = undefined;
+    for (grounding, 0..) |tag, i| flagged[i] = .{ .id = @intCast(129271 + i), .content = tag };
+    flagged[grounding.len] = .{ .id = 129262, .content = "<\xef\xbd\x9crl_image_pad\xef\xbd\x9c>" };
+    const eos = [_]u32{1};
+    const ids = try reservedOutputIds(alloc, &flagged, "<\xef\xbd\x9cUser\xef\xbd\x9c>{{ content }}", &eos, &.{});
+    defer alloc.free(ids);
+    try testing.expectEqual(@as(usize, 1), ids.len);
+    try testing.expectEqual(@as(u32, 129262), ids[0]);
+
+    // Untrusted input still marks flagged grounding tokens as plain text (DeepSeek-V4.1-Flash-1214).
+    var tok = try controlTestTokenizer(alloc);
+    defer tok.deinit();
+    const box = "<\xef\xbd\x9cbox\xef\xbd\x9c>";
+    const box_owned = try alloc.dupe(u8, box);
+    try tok.special_tokens.put(box_owned, 129276);
+    try tok.id_to_token.put(129276, box_owned);
+    alloc.free(tok.flagged_specials);
+    const tok_flagged = try alloc.alloc(FlaggedSpecial, 2);
+    tok_flagged[0] = .{ .id = 900, .content = tok.id_to_token.get(900).? };
+    tok_flagged[1] = .{ .id = 129276, .content = tok.id_to_token.get(129276).? };
+    tok.flagged_specials = tok_flagged;
+    const marked = (try tok.markControlTokens(alloc, "quote " ++ box, .{ .template = "{{ content }}" })).?;
+    defer alloc.free(marked);
+    try testing.expectEqualStrings("quote " ++ Tokenizer.CONTROL_START ++ box ++ Tokenizer.CONTROL_END, marked);
+}
+
 test "reservedOutputIds: specials minus template markers minus eos" {
     // A reserved marker (`<|fim_hole|>` at a collapsed position) in
     // chat output is always a bug; the suppression set is every `special:

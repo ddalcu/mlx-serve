@@ -182,6 +182,9 @@ pub fn addStreamSources(b: *std.Build, m: *std.Build.Module, inject: bool) void 
     m.addIncludePath(b.path(csrc));
     m.addIncludePath(b.path("lib/mlx/include/metal_cpp"));
     m.addIncludePath(b.path("lib/mlxc-src"));
+}
+
+pub fn linkStreamLib(m: *std.Build.Module) void {
     m.linkSystemLibrary("mlx", .{ .use_pkg_config = .no });
     // The shims make the server load @rpath/libmlx.dylib itself: the app bundle keeps it in Contents/Frameworks/, the
     // CLI zip in lib/ beside the binary.

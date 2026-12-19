@@ -755,3 +755,9 @@ test "build plugins: split test registries partition every plugin without overla
     try testing.expect(std.mem.indexOf(u8, cl, "@import(\"qwen3/config.zig\")") != null);
     try testing.expect(std.mem.indexOf(u8, cl, "@import(\"clef/config.zig\")") != null);
 }
+
+test {
+    _ = @import("test_inputs.zig");
+    _ = @import("test_memo.zig");
+    _ = @import("test_runner.zig");
+}

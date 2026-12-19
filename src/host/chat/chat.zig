@@ -64,6 +64,7 @@ pub const promptTailOpensMuseHeader = @import("reasoning/muse.zig").promptTailOp
 pub const museHeaderOpensReasoning = @import("reasoning/muse.zig").museHeaderOpensReasoning;
 pub const museContentHeaderSkip = @import("reasoning/muse.zig").museContentHeaderSkip;
 pub const museHeaderSkipNext = @import("reasoning/muse.zig").museHeaderSkipNext;
+pub const withoutMuseReasoning = @import("reasoning/muse.zig").withoutMuseReasoning;
 pub const promptTailOpensThink = @import("reasoning/think_tags.zig").promptTailOpensThink;
 pub const promptThinkTailClass = @import("reasoning/think_tags.zig").promptThinkTailClass;
 pub const continuationRequested = @import("continuation.zig").continuationRequested;

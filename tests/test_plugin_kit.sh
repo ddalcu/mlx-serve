@@ -48,7 +48,9 @@ KIT="$SCRATCH/kit"
 (cd "$KIT/examples/_example" && "$ZIG" build --prefix "$SCRATCH/out/_example" --cache-dir "$SCRATCH/zig-cache") >"$SCRATCH/build.log" 2>&1
 DYLIB="$SCRATCH/out/_example/lib/lib_example.dylib"
 check "_example builds from the kit alone" "$([ -f "$DYLIB" ] && echo 1 || echo 0)"
-LINKS="$(otool -L "$DYLIB")"
+# Skip otool's first line, the dylib's own path: a home dir like /Users/mlx
+# would match "mlx" there. Only the load commands below it count.
+LINKS="$(otool -L "$DYLIB" | tail -n +2)"
 check "the dylib links no MLX of its own" "$(grep -q mlx <<<"$LINKS" && echo 0 || echo 1)"
 
 echo "[2] plugin new | check | fixture | install"

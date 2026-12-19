@@ -699,6 +699,9 @@ pub fn initWithOptions(
             // Publish progress once per chunk — same cadence discipline as
             // `inflight_generated_tokens` (once per decode tick), never per token.
             if (options.prefill_progress) |p| p.store(@intCast(pos), .monotonic);
+            // Store the ABSOLUTE position (restored prefix + forwarded) into the
+            // request's cell once per chunk - the scale prompt_progress reports.
+            if (options.progress_cell) |pc| pc.processed.store(@intCast(pos + ssm_cp_offset), .monotonic);
             // Persist this chunk now: the KV bytes for [0, pos) are final.
             if (options.write_through_hook) |wt| {
                 wt.call(wt.ctx, pos + ssm_cp_offset, ssm_checkpoints.items);
@@ -1372,7 +1375,7 @@ test "initWithOptions: suppress_cjk wires the CJK mask and fails without one" {
     var tok: Tokenizer = undefined;
     const prompt = [_]u32{ 3, 7, 1 };
     const cjk: SamplingParams = .{ .temperature = 0, .suppress_cjk = true };
-    try testing.expectError(error.SuppressCjkUnavailable, initWithOptions(io, a, &xfm, &tok, &prompt, 4, cjk, &.{}, .{}));
+    try @import("../../../sdk/testing/expect.zig").expectError(error.SuppressCjkUnavailable, initWithOptions(io, a, &xfm, &tok, &prompt, 4, cjk, &.{}, .{}));
     const mask_buf = try a.alloc(bool, cfg.vocab_size);
     defer a.free(mask_buf);
     @memset(mask_buf, false);

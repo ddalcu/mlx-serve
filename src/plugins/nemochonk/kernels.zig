@@ -10,10 +10,45 @@
 //! falls back to exact MLX ops on non-Metal / CPU streams or unaligned shapes.
 
 const std = @import("std");
+const device = @import("../../mlx/device.zig");
+const KernelCfgCache = @import("../../mlx/kernel_cache.zig").KernelCfgCache;
 const mlx = @import("../../mlx/ffi.zig");
 const Scope = @import("../../mlx/scope.zig").Scope;
 
 const Array = mlx.mlx_array;
+
+const ShapeKey = struct {
+    dims: [8]c_int = @splat(0),
+    len: u8 = 0,
+
+    fn from(sh: []const c_int) ShapeKey {
+        var key: ShapeKey = .{};
+        for (sh, 0..) |d, i| key.dims[i] = d;
+        key.len = @intCast(sh.len);
+        return key;
+    }
+};
+
+const GdpConvCfgKey = struct { t_len: c_int, k_w: c_int, h: c_int, dk: c_int, dv: c_int, khh: c_int, conv_dt: mlx.mlx_dtype };
+const GdpBlkCfgKey = struct { t_len: c_int, h: c_int, dk: c_int, dv: c_int, khh: c_int, db: c_int };
+const GdpDecCfgKey = struct { t_len: c_int, h: c_int, dk: c_int, dv: c_int, khh: c_int };
+const WideReadCfgKey = struct { b: c_int, t: c_int, s_cnt: c_int, h: c_int, out_dt: mlx.mlx_dtype };
+const WideWriteCfgKey = struct { b: c_int, t: c_int, s_cnt: c_int, h: c_int, r_dt: mlx.mlx_dtype };
+const Relu2CfgKey = struct { shape: ShapeKey, out_dt: mlx.mlx_dtype };
+const RmsNormGatedCfgKey = struct { t: c_int, h: c_int, dv: c_int, out_dt: mlx.mlx_dtype, per_head_w: bool };
+const LmHeadCfgKey = struct { m: c_int, v: c_int, k: c_int, x_dt: mlx.mlx_dtype };
+const MxUpCfgKey = struct { a0: c_int, n: c_int };
+
+var gdp_conv_cfgs = KernelCfgCache(GdpConvCfgKey, 1, 8){};
+var gdp_blk_cfgs = KernelCfgCache(GdpBlkCfgKey, 1, 8){};
+var gdp_dec_cfgs = KernelCfgCache(GdpDecCfgKey, 1, 8){};
+var wide_read_cfgs = KernelCfgCache(WideReadCfgKey, 1, 8){};
+var wide_write_cfgs = KernelCfgCache(WideWriteCfgKey, 1, 8){};
+var clamped_relu2_cfgs = KernelCfgCache(Relu2CfgKey, 1, 8){};
+var rms_norm_gated_cfgs = KernelCfgCache(RmsNormGatedCfgKey, 1, 8){};
+var lm_head_small_cfgs = KernelCfgCache(LmHeadCfgKey, 1, 8){};
+var lm_head_wide_cfgs = KernelCfgCache(LmHeadCfgKey, 1, 8){};
+var mx_up_cfgs = KernelCfgCache(MxUpCfgKey, 1, 8){};
 
 pub const GdpResult = struct {
     /// Output `[1, T, H, Dv]` float32.
@@ -504,27 +539,32 @@ pub fn gdpConvSiluL2(
         const gz: c_int = @divTrunc(total_slices + tg_z - 1, tg_z) * tg_z;
 
         const kern = try getGdpConvSiluL2Kernel();
-        const cfg = mlx.mlx_fast_metal_kernel_config_new();
-        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        const cfg_key: GdpConvCfgKey = .{ .t_len = t_len, .k_w = k_w, .h = h, .dk = dk, .dv = dv, .khh = khh, .conv_dt = conv_dt };
+        const cfg = if (gdp_conv_cfgs.get(cfg_key)) |hit| hit[0] else blk: {
+            const c = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
 
-        const q_shape = [_]c_int{ 1, t_len, h, dk };
-        const k_shape = [_]c_int{ 1, t_len, h, khh, dk };
-        const v_shape = [_]c_int{ 1, t_len, h, khh, dv };
-        const nc_shape = [_]c_int{ 1, k_w - 1, conv_dim };
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &q_shape, 4, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &k_shape, 5, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &v_shape, 5, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &nc_shape, 3, conv_dt));
+            const q_shape = [_]c_int{ 1, t_len, h, dk };
+            const k_shape = [_]c_int{ 1, t_len, h, khh, dk };
+            const v_shape = [_]c_int{ 1, t_len, h, khh, dv };
+            const nc_shape = [_]c_int{ 1, k_w - 1, conv_dim };
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &q_shape, 4, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &k_shape, 5, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &v_shape, 5, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &nc_shape, 3, conv_dt));
 
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32, n_t_tiles, gz));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, tg_z));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "ConvT", conv_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "W", k_w));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", h));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "Dk", dk));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "Dv", dv));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "Khh", khh));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BT", bt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, n_t_tiles, gz));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 1, tg_z));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "ConvT", conv_dt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "W", k_w));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H", h));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Dk", dk));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Dv", dv));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Khh", khh));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "BT", bt));
+            gdp_conv_cfgs.put(cfg_key, .{c});
+            break :blk c;
+        };
 
         const ins = [_]Array{ prev_conv, qkv_src, conv_w_f32 };
         const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
@@ -794,9 +834,15 @@ fn gdpHouseholderPrenormOps(
     return .{ .y = y_all, .state = state };
 }
 
+pub fn gdpBlockRows(t_len: c_int, h: c_int, dv: c_int, dev: device.Device) c_int {
+    // Double the independent value blocks for Nano’s interleaved prefill chunk.
+    if (t_len == 2048 and h == 24 and dv == 64 and dev.gen == 17 and dev.dies == 2) return 16;
+    return if (t_len >= 1024 and @rem(dv, 32) == 0) 32 else if (@rem(dv, 16) == 0) 16 else if (@rem(dv, 8) == 0) 8 else 4;
+}
+
 /// Fast GDP Householder recurrence on pre-normalized contiguous inputs from `gdpConvSiluL2` (`!capture_verify`).
 /// Dispatches a low-latency pre-normalized kernel for `T < 16` and a blocked-SRAM cooperative kernel
-/// (sharing `k_hat`/`q_hat` across `DB=16` dv-rows per threadgroup) for `T >= 16`.
+/// (sharing `k_hat`/`q_hat` across `DB` dv-rows per threadgroup) for `T >= 16`.
 pub fn gdpHouseholderPrefill(
     sc: *Scope,
     q_hat: Array,
@@ -825,25 +871,30 @@ pub fn gdpHouseholderPrefill(
         const ins = [_]Array{ q_hat, k_hat, v_act, g_decay, beta, state_in };
 
         if (t_len >= 16 and (@rem(dv, 32) == 0 or @rem(dv, 16) == 0 or @rem(dv, 8) == 0 or @rem(dv, 4) == 0)) {
-            const db: c_int = if (t_len >= 1024 and @rem(dv, 32) == 0) 32 else if (@rem(dv, 16) == 0) 16 else if (@rem(dv, 8) == 0) 8 else 4;
+            const db = gdpBlockRows(t_len, h, dv, device.device());
             const tb: c_int = 8;
             const nt: c_int = db * 8;
             const n_blk: c_int = @divExact(dv, db);
 
             const kern = try getGdpPrefillBlockedKernel();
-            const cfg = mlx.mlx_fast_metal_kernel_config_new();
-            defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+            const cfg_key: GdpBlkCfgKey = .{ .t_len = t_len, .h = h, .dk = dk, .dv = dv, .khh = khh, .db = db };
+            const cfg = if (gdp_blk_cfgs.get(cfg_key)) |hit| hit[0] else blk: {
+                const c = mlx.mlx_fast_metal_kernel_config_new();
+                errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
 
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &y_shape, 4, .float32));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &st_shape, 4, .float32));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, nt, n_blk, h));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, nt, 1, 1));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "Dk", dk));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "Dv", dv));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", h));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "Khh", khh));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "DB", db));
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TB", tb));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &y_shape, 4, .float32));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &st_shape, 4, .float32));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, nt, n_blk, h));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, nt, 1, 1));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Dk", dk));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Dv", dv));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H", h));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Khh", khh));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "DB", db));
+                try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TB", tb));
+                gdp_blk_cfgs.put(cfg_key, .{c});
+                break :blk c;
+            };
 
             const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
             defer _ = mlx.mlx_vector_array_free(iv);
@@ -858,18 +909,23 @@ pub fn gdpHouseholderPrefill(
         }
 
         const kern = try getGdpPrenormDecodeKernel();
-        const cfg = mlx.mlx_fast_metal_kernel_config_new();
-        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        const cfg_key: GdpDecCfgKey = .{ .t_len = t_len, .h = h, .dk = dk, .dv = dv, .khh = khh };
+        const cfg = if (gdp_dec_cfgs.get(cfg_key)) |hit| hit[0] else blk: {
+            const c = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
 
-        const tg_y: c_int = if (@rem(dv, 4) == 0) 4 else if (@rem(dv, 2) == 0) 2 else 1;
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &y_shape, 4, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &st_shape, 4, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32, dv, h));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, tg_y, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "Dk", dk));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "Dv", dv));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", h));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "Khh", khh));
+            const tg_y: c_int = if (@rem(dv, 4) == 0) 4 else if (@rem(dv, 2) == 0) 2 else 1;
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &y_shape, 4, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &st_shape, 4, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, dv, h));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, tg_y, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Dk", dk));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Dv", dv));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H", h));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Khh", khh));
+            gdp_dec_cfgs.put(cfg_key, .{c});
+            break :blk c;
+        };
 
         const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
         defer _ = mlx.mlx_vector_array_free(iv);
@@ -1462,17 +1518,22 @@ pub fn wideReadRms(sc: *Scope, r_streams: Array, w_r: Array, norm_w: Array, eps:
     if (useMetal(sc.s) and s_cnt >= 1 and s_cnt <= 16 and h >= 1 and h <= 16384 and b * t > 0) {
         const tg: c_int = if (h <= 128) 32 else if (h <= 512) 128 else if (h <= 4096) 256 else 512;
         const kern = try getWideReadRmsKernel();
-        const cfg = mlx.mlx_fast_metal_kernel_config_new();
-        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        const cfg_key: WideReadCfgKey = .{ .b = b, .t = t, .s_cnt = s_cnt, .h = h, .out_dt = out_dt };
+        const cfg = if (wide_read_cfgs.get(cfg_key)) |hit| hit[0] else blk: {
+            const c = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
 
-        const out_shape = [_]c_int{ b, t, h };
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_shape, 3, out_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tg, b * t, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OutT", out_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "S", s_cnt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", h));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", tg));
+            const out_shape = [_]c_int{ b, t, h };
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_shape, 3, out_dt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, tg, b * t, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutT", out_dt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "S", s_cnt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H", h));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TG", tg));
+            wide_read_cfgs.put(cfg_key, .{c});
+            break :blk c;
+        };
 
         const eps_arr = try sc.keep(mlx.mlx_array_new_float(eps));
         const ins = [_]Array{ r_streams, w_r, norm_w, eps_arr };
@@ -1532,15 +1593,20 @@ pub fn wideWrite(sc: *Scope, r_streams: Array, u: Array, ret: Array, w_w: Array)
         const tg: c_int = if (h <= 64) 64 else if (h <= 128) 128 else 256;
         const gx: c_int = @divTrunc(h + tg - 1, tg) * tg;
         const kern = try getWideWriteKernel();
-        const cfg = mlx.mlx_fast_metal_kernel_config_new();
-        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        const cfg_key: WideWriteCfgKey = .{ .b = b, .t = t, .s_cnt = s_cnt, .h = h, .r_dt = r_dt };
+        const cfg = if (wide_write_cfgs.get(cfg_key)) |hit| hit[0] else blk: {
+            const c = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
 
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh.ptr, 4, r_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, b * t, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "RT", r_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "S", s_cnt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", h));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, sh.ptr, 4, r_dt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, gx, b * t, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "RT", r_dt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "S", s_cnt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H", h));
+            wide_write_cfgs.put(cfg_key, .{c});
+            break :blk c;
+        };
 
         const ins = [_]Array{ r_streams, u, ret, w_w };
         const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
@@ -1598,20 +1664,25 @@ pub fn clampedRelu2(sc: *Scope, z: Array, clamp_scale: f32, out_dt: mlx.mlx_dtyp
     var total_i64: i64 = 1;
     for (sh) |d| total_i64 *= @as(i64, d);
 
-    if (useMetal(sc.s) and total_i64 > 0 and total_i64 <= std.math.maxInt(c_int) and clamp_scale > 0.0) {
+    if (useMetal(sc.s) and sh.len > 0 and sh.len <= 8 and total_i64 > 0 and total_i64 <= std.math.maxInt(c_int) and clamp_scale > 0.0) {
         const n: c_int = @intCast(total_i64);
         const n_vec: c_int = @divTrunc(n + 3, 4);
         const tg: c_int = 256;
         const gx: c_int = @divTrunc(n_vec + tg - 1, tg) * tg;
 
         const kern = try getClampedRelu2Kernel();
-        const cfg = mlx.mlx_fast_metal_kernel_config_new();
-        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        const cfg_key: Relu2CfgKey = .{ .shape = ShapeKey.from(sh), .out_dt = out_dt };
+        const cfg = if (clamped_relu2_cfgs.get(cfg_key)) |hit| hit[0] else blk: {
+            const c = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
 
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh.ptr, sh.len, out_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, gx, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OutT", out_dt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, sh.ptr, sh.len, out_dt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, gx, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg, 1, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutT", out_dt));
+            clamped_relu2_cfgs.put(cfg_key, .{c});
+            break :blk c;
+        };
 
         const pvals = [_]f32{ clamp_scale, 1.0 / clamp_scale };
         const psh = [_]c_int{2};
@@ -1715,17 +1786,22 @@ pub fn rmsNormGatedPostStrided(
         const gz: c_int = @divTrunc(h + nsg - 1, nsg) * nsg;
 
         const kern = try getRmsNormGatedPostKernel();
-        const cfg = mlx.mlx_fast_metal_kernel_config_new();
-        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        const cfg_key: RmsNormGatedCfgKey = .{ .t = t, .h = h, .dv = dv, .out_dt = out_dt, .per_head_w = per_head_w };
+        const cfg = if (rms_norm_gated_cfgs.get(cfg_key)) |hit| hit[0] else blk: {
+            const c = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
 
-        const out_shape = [_]c_int{ 1, t, h * dv };
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_shape, 3, out_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32, t, gz));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 1, nsg));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OutT", out_dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", h));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "Dv", dv));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "PER_HEAD_W", if (per_head_w) 1 else 0));
+            const out_shape = [_]c_int{ 1, t, h * dv };
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_shape, 3, out_dt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, t, gz));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 1, nsg));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OutT", out_dt));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H", h));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Dv", dv));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "PER_HEAD_W", if (per_head_w) 1 else 0));
+            rms_norm_gated_cfgs.put(cfg_key, .{c});
+            break :blk c;
+        };
 
         const col_arr = try sc.keep(mlx.mlx_array_new_int(gate_col_offset));
         const eps_arr = try sc.keep(mlx.mlx_array_new_float(eps));
@@ -1807,6 +1883,31 @@ pub const LM_HEAD_BF16_F32_SOURCE: [:0]const u8 =
     \\}
 ;
 
+pub const LM_HEAD_BF16_F32_WIDE_SOURCE: [:0]const u8 =
+    \\const uint sg = simdgroup_index_in_threadgroup;
+    \\const uint lane = thread_index_in_simdgroup;
+    \\const uint tg_y = threadgroup_position_in_grid.y;
+    \\const uint row = tg_y * 8 + sg;
+    \\const uint V = uint(V_dim);
+    \\if (row >= V) return;
+    \\constexpr uint K4 = uint(K) / 4;
+    \\const device bfloat4* wp = reinterpret_cast<const device bfloat4*>(w + size_t(row) * size_t(K));
+    \\float acc[M];
+    \\for (int m = 0; m < M; ++m) acc[m] = 0.0f;
+    \\for (uint k4 = lane; k4 < K4; k4 += 32) {
+    \\  const float4 wv = float4(wp[k4]);
+    \\  for (int m = 0; m < M; ++m) {
+    \\    const device XT* xm = x + size_t(m) * size_t(K) + size_t(k4) * 4;
+    \\    const float4 xv = float4(float(xm[0]), float(xm[1]), float(xm[2]), float(xm[3]));
+    \\    acc[m] = fma(xv.x, wv.x, fma(xv.y, wv.y, fma(xv.z, wv.z, fma(xv.w, wv.w, acc[m]))));
+    \\  }
+    \\}
+    \\for (int m = 0; m < M; ++m) {
+    \\  const float s = simd_sum(acc[m]);
+    \\  if (lane == 0) out[size_t(m) * size_t(V) + row] = s;
+    \\}
+;
+
 fn getLmHeadKernel() !mlx.mlx_fast_metal_kernel {
     const Cache = struct {
         var kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -1819,20 +1920,68 @@ fn getLmHeadKernel() !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
+fn getLmHeadWideKernel() !mlx.mlx_fast_metal_kernel {
+    const Cache = struct {
+        var kernel: ?mlx.mlx_fast_metal_kernel = null;
+    };
+    if (Cache.kernel) |k| return k;
+    const in_names = [_][*:0]const u8{ "x", "w", "V_dim" };
+    const out_names = [_][*:0]const u8{"out"};
+    const k = try compileKernel("nemochonk_lm_head_bf16_f32_wide", &in_names, &out_names, LM_HEAD_BF16_F32_WIDE_SOURCE);
+    Cache.kernel = k;
+    return k;
+}
+
 fn lmHeadSmallMetal(sc: *Scope, x: Array, w: Array, m: c_int, v: c_int, k: c_int) !Array {
     const x_dt = mlx.mlx_array_dtype(x);
     const kern = try getLmHeadKernel();
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const cfg_key: LmHeadCfgKey = .{ .m = m, .v = v, .k = k, .x_dt = x_dt };
+    const cfg = if (lm_head_small_cfgs.get(cfg_key)) |hit| hit[0] else blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
 
-    const out_shape = [_]c_int{ m, v };
-    const gy: c_int = @divTrunc(v + 15, 16);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_shape, 2, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 256, gy, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "XT", x_dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "M", m));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", k));
+        const out_shape = [_]c_int{ m, v };
+        const gy: c_int = @divTrunc(v + 15, 16);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_shape, 2, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 256, gy, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "XT", x_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "M", m));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", k));
+        lm_head_small_cfgs.put(cfg_key, .{c});
+        break :blk c;
+    };
+
+    const v_arr = try sc.keep(mlx.mlx_array_new_int(v));
+    const ins = [_]Array{ x, w, v_arr };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, sc.s));
+    var raw = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_vector_array_get(&raw, ov, 0), &raw);
+}
+
+fn lmHeadWideMetal(sc: *Scope, x: Array, w: Array, m: c_int, v: c_int, k: c_int) !Array {
+    const x_dt = mlx.mlx_array_dtype(x);
+    const kern = try getLmHeadWideKernel();
+    const cfg_key: LmHeadCfgKey = .{ .m = m, .v = v, .k = k, .x_dt = x_dt };
+    const cfg = if (lm_head_wide_cfgs.get(cfg_key)) |hit| hit[0] else blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+
+        const out_shape = [_]c_int{ m, v };
+        const gy: c_int = @divTrunc(v + 7, 8);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_shape, 2, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 256, gy, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "XT", x_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "M", m));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", k));
+        lm_head_wide_cfgs.put(cfg_key, .{c});
+        break :blk c;
+    };
 
     const v_arr = try sc.keep(mlx.mlx_array_new_int(v));
     const ins = [_]Array{ x, w, v_arr };
@@ -1848,8 +1997,8 @@ fn lmHeadSmallMetal(sc: *Scope, x: Array, w: Array, m: c_int, v: c_int, k: c_int
 /// Fused BF16-weight -> FP32-logits GEMV / small-GEMM: `logits[m, n] = sum_k x[m, k].f32 * w[n, k].f32`.
 /// Reads untransposed row-major `w` (`[V, K]` bfloat16) directly, halving DRAM traffic vs FP32 `lm_head_t`
 /// and eliminating the 3.22 GB FP32 copy while producing FP32 logits.
-/// Uses the Metal kernel for `M in 1..8` (and chunks `M in 9..64` in slices of 8); falls back cleanly to
-/// chunked FP32 matmul for larger `M` or non-Metal / non-BF16 weights.
+/// Uses 2-row/SG for `M in 1..8`, 1-row/SG single-pass for `M in 9..24` (and chunks `25..64` by 24); falls
+/// back cleanly to chunked FP32 matmul for larger `M` or non-Metal / non-BF16 weights.
 pub fn lmHeadBf16F32(sc: *Scope, x: Array, w: Array) !Array {
     const xsh = mlx.getShape(x); // [M, K]
     const wsh = mlx.getShape(w); // [V, K]
@@ -1860,16 +2009,21 @@ pub fn lmHeadBf16F32(sc: *Scope, x: Array, w: Array) !Array {
     // k >= 8: MLX binds an input under 8 elements as `constant`, which the kernel's `device` pointers cannot take.
     if (useMetal(sc.s) and mlx.mlx_array_dtype(w) == .bfloat16 and k >= 8 and @rem(k, 4) == 0 and m > 0 and v > 0) {
         if (m <= 8) return lmHeadSmallMetal(sc, x, w, m, v, k);
+        if (m <= 24) return lmHeadWideMetal(sc, x, w, m, v, k);
         if (m <= 64) {
-            const n_chunks: usize = @intCast(@divTrunc(m + 7, 8));
+            const n_chunks: usize = @intCast(@divTrunc(m + 23, 24));
             const parts = try sc.a.alloc(Array, n_chunks);
             defer sc.a.free(parts);
             var row: c_int = 0;
             var ci: usize = 0;
             while (row < m) : (ci += 1) {
-                const end = @min(row + 8, m);
+                const end = @min(row + 24, m);
+                const chunk = end - row;
                 const xm = try sc.slice(x, 0, row, end);
-                parts[ci] = try lmHeadSmallMetal(sc, xm, w, end - row, v, k);
+                parts[ci] = if (chunk <= 8)
+                    try lmHeadSmallMetal(sc, xm, w, chunk, v, k)
+                else
+                    try lmHeadWideMetal(sc, xm, w, chunk, v, k);
                 row = end;
             }
             return sc.concat(parts, 0);
@@ -1898,6 +2052,71 @@ pub fn lmHeadBf16F32(sc: *Scope, x: Array, w: Array) !Array {
         v0 = v1;
     }
     return sc.concat(parts, 1);
+}
+
+/// Three full 256-column stripes. Preserve MLX's two four-term dots per lane and its SIMD reduction.
+pub const MX_UP_SOURCE: [:0]const u8 =
+    \\const uint slot = threadgroup_position_in_grid.z, lane = thread_index_in_simdgroup;
+    \\const uint row = threadgroup_position_in_grid.y * 8 + simdgroup_index_in_threadgroup * 4;
+    \\const uint base = ids[slot] * N + row;
+    \\float sums[4] = {};
+    \\#pragma unroll
+    \\for (uint k = 0; k < 3; ++k) {
+    \\    uint t = k * 32 + lane;
+    \\    float v[8];
+    \\    for (uint j = 0; j < 8; ++j) v[j] = float(x[slot / 10 * 768 + t * 8 + j]);
+    \\    for (uint r = 0; r < 4; ++r) {
+    \\        uint z = w[(base+r)*96 + t], e = s[(base+r)*24 + t/4];
+    \\        float scale = as_type<float>(e == 0 ? 0x400000u : e == 255 ? 0x7fc00000u : e << 23);
+    \\        float d[8];
+    \\        for (uint j = 0; j < 8; ++j) {
+    \\            uint a = z >> (j*4);
+    \\            d[j] = float(as_type<half>(ushort(((a & 7) << 9) | ((a & 8) << 12))) * 16384.0h);
+    \\        }
+    \\        sums[r] += scale * ((v[0]*d[0] + v[1]*d[1] + v[2]*d[2] + v[3]*d[3]) +
+    \\                            (v[4]*d[4] + v[5]*d[5] + v[6]*d[6] + v[7]*d[7]));
+    \\    }
+    \\}
+    \\for (uint r = 0; r < 4; ++r) {
+    \\    float u = simd_sum(sums[r]);
+    \\    if (lane == 0) out[slot*N + row+r] = bfloat(u);
+    \\}
+;
+
+pub fn mxUp(sc: *Scope, x: Array, w: Array, scales: Array, ids: Array) !?Array {
+    const a = mlx.getShape(x);
+    const b = mlx.getShape(w);
+    if (a.len != 4 or a[0] < 1 or a[0] > 8 or a[1] != 1 or a[2] != 1 or a[3] != 768 or
+        b.len != 3 or b[0] < 1 or b[0] > 512 or b[1] <= 0 or b[1] > 4096 or @mod(b[1], 8) != 0 or b[2] != 96 or
+        !std.mem.eql(c_int, mlx.getShape(scales), &.{ b[0], b[1], 24 }) or !std.mem.eql(c_int, mlx.getShape(ids), &.{ a[0], 10 }) or
+        mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .uint32 or mlx.mlx_array_dtype(scales) != .uint8 or
+        mlx.mlx_array_dtype(ids) != .uint32 or !useMetal(sc.s) or !device.naxAvailable()) return null;
+
+    const Cache = struct {
+        var kernel: ?mlx.mlx_fast_metal_kernel = null;
+    };
+    if (Cache.kernel == null) {
+        Cache.kernel = try compileKernel("nemochonk_mx_up", &.{ "x", "w", "s", "ids" }, &.{"out"}, MX_UP_SOURCE);
+        @import("../../sdk/util/log.zig").info("[nemochonk] MXFP4 expert up projection engaged K=768 N={d}\n", .{b[1]});
+    }
+    const cfg_key: MxUpCfgKey = .{ .a0 = a[0], .n = b[1] };
+    const cfg = if (mx_up_cfgs.get(cfg_key)) |hit| hit[0] else blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N", b[1]));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ a[0], 10, 1, b[1] }, 4, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 64, @divExact(b[1], 8), a[0] * 10));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 64, 1, 1));
+        mx_up_cfgs.put(cfg_key, .{c});
+        break :blk c;
+    };
+    const iv = mlx.mlx_vector_array_new_data(&[_]Array{ x, w, scales, ids }, 4);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, Cache.kernel.?, iv, cfg, sc.s));
+    var raw = mlx.mlx_array_new();
+    return try sc.res(mlx.mlx_vector_array_get(&raw, ov, 0), &raw);
 }
 
 // ── Tests ──
@@ -2152,7 +2371,7 @@ test "nemochonk kernels: clampedRelu2 and rmsNormGatedPost match exact reference
     }
 }
 
-test "nemochonk kernels: lmHeadBf16F32 matches exact FP32 matmul across M=1,4,8,12 and odd V" {
+test "nemochonk kernels: lmHeadBf16F32 matches exact FP32 matmul across M=1..32 and odd V" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
     const s = mlx.gpuStream();
@@ -2162,7 +2381,12 @@ test "nemochonk kernels: lmHeadBf16F32 matches exact FP32 matmul across M=1,4,8,
         .{ .m = 1, .v = 4096 },
         .{ .m = 4, .v = 4096 },
         .{ .m = 8, .v = 257 },
+        .{ .m = 9, .v = 257 },
         .{ .m = 12, .v = 513 },
+        .{ .m = 16, .v = 511 },
+        .{ .m = 24, .v = 513 },
+        .{ .m = 25, .v = 257 },
+        .{ .m = 32, .v = 259 },
     }) |tc| {
         var sc = Scope.init(a, s);
         defer sc.deinit();
@@ -2434,4 +2658,11 @@ test "nemochonk kernels: rmsNormGatedPostStrided reads fused in_proj slice witho
         defer a.free(rh);
         try testing.expect(maxAbsDiff(gh, rh) == 0.0);
     }
+}
+
+test "nemochonk GDP: Nano dual-die 2048 chunk spans at least 80 threadgroups" {
+    const ultra: device.Device = .{ .gen = 17, .dies = 2 };
+    try testing.expect(24 * @divExact(@as(c_int, 64), gdpBlockRows(2048, 24, 64, ultra)) >= 80);
+    try testing.expectEqual(32, gdpBlockRows(4096, 24, 64, ultra));
+    try testing.expectEqual(32, gdpBlockRows(2048, 24, 64, .{ .gen = 17 }));
 }
