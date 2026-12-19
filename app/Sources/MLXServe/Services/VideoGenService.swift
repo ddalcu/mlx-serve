@@ -82,14 +82,17 @@ final class VideoGenService: ObservableObject {
         return false
     }
 
-    /// The finished clip a phase names, or nil while there is nothing to play.
+    /// The clip the pane's player should load, or nil to leave the player as is.
     ///
-    /// The ONE place the pane decides which clip is loaded: it runs on a
-    /// phase change AND on appear, because this service keeps `.completed`
-    /// across navigation while the pane, and its player, unmount with it.
-    nonisolated static func completedOutputURL(_ phase: Phase) -> URL? {
+    /// The player lives in view state and dies when the pane unmounts, while
+    /// this service keeps `.completed` across navigation and no phase change
+    /// follows. So the pane asks on appear as well as on a phase change: with
+    /// nothing loaded it gets the finished clip back, and a player already on
+    /// that clip keeps playing instead of restarting from zero.
+    nonisolated static func clipToLoad(_ phase: Phase, loaded: URL?) -> URL? {
         guard case .completed(let path) = phase else { return nil }
-        return URL(fileURLWithPath: path)
+        let url = URL(fileURLWithPath: path)
+        return url == loaded ? nil : url
     }
 
     init(videosRoot: String = MediaStorage.videosRoot) {

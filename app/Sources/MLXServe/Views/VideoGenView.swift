@@ -99,9 +99,6 @@ struct VideoGenView: View {
     @State private var ramWarningMessage: String = ""
     @State private var pendingRequest: VideoGenRequest? = nil
     @State private var player: AVPlayer?
-    /// The clip `player` is showing. Kept so appearing again does not restart
-    /// the same clip from zero.
-    @State private var loadedClipURL: URL?
     /// Keep the model resident after generating (default off → unload).
     @State private var keepResident: Bool = false
     @State private var bestQuality: Bool = false
@@ -2475,13 +2472,9 @@ struct VideoGenView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    /// Point the player at the clip the service finished with, and only when
-    /// it is not the clip already loaded: appearing again must bring the
-    /// player back without restarting playback from zero.
     private func syncPlayer(with phase: VideoGenService.Phase) {
-        guard let url = VideoGenService.completedOutputURL(phase) else { return }
-        guard url != loadedClipURL else { return }
-        loadedClipURL = url
+        let loaded = (player?.currentItem?.asset as? AVURLAsset)?.url
+        guard let url = VideoGenService.clipToLoad(phase, loaded: loaded) else { return }
         player = AVPlayer(url: url)
         player?.play()
     }

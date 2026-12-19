@@ -965,28 +965,29 @@ final class MediaGenServiceTests: XCTestCase {
         XCTAssertEqual(audioTracks.count, 0)
     }
 
-    // MARK: - The player's clip (phase → URL)
+    // MARK: - The player's clip
 
-    /// The pane's player lives in view state and dies on navigation, while the
-    /// service keeps `.completed` across it. This mapping is the ONE place
-    /// that decides which clip is loaded, so it must name exactly the finished
-    /// clip and nothing else.
-    func testCompletedOutputURLMapsOnlyCompletedPhases() {
-        XCTAssertEqual(
-            VideoGenService.completedOutputURL(.completed(path: "/tmp/clip.mp4")),
-            URL(fileURLWithPath: "/tmp/clip.mp4"))
-        XCTAssertNil(VideoGenService.completedOutputURL(.idle))
-        XCTAssertNil(VideoGenService.completedOutputURL(.running(step: 1, total: 2, message: "Composing")))
-        XCTAssertNil(VideoGenService.completedOutputURL(.cancelled))
-        XCTAssertNil(VideoGenService.completedOutputURL(.failed(.plain("boom"))))
+    /// The pane's player dies with the pane on navigation, while the service
+    /// keeps `.completed`: coming back with nothing loaded must load the clip.
+    func testClipIsReloadedWhenThePaneReappears() {
+        let clip = URL(fileURLWithPath: "/tmp/a.mp4")
+        XCTAssertEqual(VideoGenService.clipToLoad(.completed(path: "/tmp/a.mp4"), loaded: nil), clip)
     }
 
-    /// The view reloads only when this value CHANGES. The same clip must map to
-    /// an equal URL (no restart), a different one to a different URL.
-    func testCompletedOutputURLIsStableForTheSameClip() {
-        let a = VideoGenService.completedOutputURL(.completed(path: "/tmp/a.mp4"))
-        XCTAssertEqual(a, VideoGenService.completedOutputURL(.completed(path: "/tmp/a.mp4")))
-        XCTAssertNotEqual(a, VideoGenService.completedOutputURL(.completed(path: "/tmp/b.mp4")))
+    /// Appearing again over a player already on the clip must not restart it;
+    /// a newly finished clip replaces the old one.
+    func testClipLoadsOnlyWhenItDiffersFromTheLoadedOne() {
+        let a = URL(fileURLWithPath: "/tmp/a.mp4")
+        XCTAssertNil(VideoGenService.clipToLoad(.completed(path: "/tmp/a.mp4"), loaded: a))
+        XCTAssertEqual(VideoGenService.clipToLoad(.completed(path: "/tmp/b.mp4"), loaded: a),
+                       URL(fileURLWithPath: "/tmp/b.mp4"))
+    }
+
+    func testNoClipLoadsBeforeARunCompletes() {
+        XCTAssertNil(VideoGenService.clipToLoad(.idle, loaded: nil))
+        XCTAssertNil(VideoGenService.clipToLoad(.running(step: 1, total: 2, message: "Composing"), loaded: nil))
+        XCTAssertNil(VideoGenService.clipToLoad(.cancelled, loaded: nil))
+        XCTAssertNil(VideoGenService.clipToLoad(.failed(.plain("boom")), loaded: nil))
     }
 
     // MARK: - Model resolution (moved from NativeGenServer to ServerManager)
