@@ -1,12 +1,14 @@
 //! Embeddings: padded batches, masks, pooling, normalization and the batched forward.
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
+const ops = @import("../../../mlx/ops.zig");
 const transformer_mod = @import("../transformer.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const Transformer = transformer_mod.Transformer;
 const plugin_driver = @import("../plugin/driver.zig");
+const log = @import("../../../sdk/util/log.zig");
+const embed_device = @import("../../../sdk/blocks/embed_device.zig");
 const testing = std.testing;
-
 
 /// Compute a pooled (per the model's `pooling_mode` — mean by default),
 /// L2-normalized embedding from token IDs.
@@ -33,6 +35,23 @@ pub const EMBED_MAX_BATCH: usize = 64;
 /// legacy BERT batch is unchanged); long-context inputs simply ride smaller
 /// sub-batches. A single over-budget input still runs, alone.
 pub const EMBED_TOKEN_BUDGET: usize = EMBED_MAX_BATCH * 512;
+
+var trim_logged = false;
+
+const BatchMode = enum { single, masked, pooled };
+
+// The all-zero mask selects the batched encoder. Trimming a lone text would change its last GEMMs to GEMVs.
+fn batchMode(n: usize, len: usize, max_items: usize, trims: bool) BatchMode {
+    if (n == 1) return if (max_items > 1 and trims) .masked else .single;
+    if (!trims) return .masked;
+    const rows = n * len;
+    return if (embed_device.projectionRows(n, rows) < rows) .pooled else .masked;
+}
+
+/// Each right-padded sequence's last real row, flat into `[lengths.len * max_len]`.
+pub fn lastTokenRows(lengths: []const usize, max_len: usize, out: []i32) void {
+    for (lengths, out, 0..) |len, *o, b| o.* = @intCast(b * max_len + @max(len, 1) - 1);
+}
 
 /// End index (exclusive) of the embedding sub-batch starting at `start`:
 /// grows while under BOTH the item cap and the padded-footprint budget
@@ -154,6 +173,15 @@ pub fn gatherTokenPool(allocator: std.mem.Allocator, hidden: mlx.mlx_array, leng
     const batch: usize = @intCast(shape[0]);
     const seq_len: usize = @intCast(shape[1]);
 
+    // A masked +0 term turns a selected -0 into +0. Trimming discards the masked terms, so add +0
+    // for trimmed rows only. MLX skips the sum for a genuine one-token batch.
+    if (seq_len == 1 and mode == .last_token and lengths.len != 0 and std.mem.max(usize, lengths) > 1) {
+        var g = ops.Graph.init(allocator, s);
+        defer g.deinit();
+        const rows = try g.add(hidden, try g.scalar(0, .float32));
+        return g.escape(try g.reshape(rows, &.{ shape[0], shape[2] }));
+    }
+
     const wbuf = try allocator.alloc(f32, batch * seq_len);
     defer allocator.free(wbuf);
     @memset(wbuf, 0);
@@ -259,6 +287,7 @@ pub fn computeEmbeddingsBatchWith(
         xfm.resetCache() catch {};
         _ = mlx.mlx_clear_cache();
     }
+    const fast = embed_device.measured(xfm.s);
     const max_items: usize = if (plugin_driver.batchesEmbeddings(&xfm.config)) EMBED_MAX_BATCH else 1;
     var start: usize = 0;
     while (start < seqs.len) {
@@ -273,14 +302,29 @@ pub fn computeEmbeddingsBatchWith(
         const input = mlx.mlx_array_new_data(pb.ids.ptr, &shape, 2, .int32);
         defer _ = mlx.mlx_array_free(input);
 
-        // A single sequence has no padding, so it needs no mask.
         var mask: ?mlx.mlx_array = null;
         defer if (mask) |m| {
             _ = mlx.mlx_array_free(m);
         };
-        if (sub.len > 1) mask = try buildKeyPadMask(allocator, pb.lengths, pb.max_len, xfm.s);
+        // A shorter GEMM can change rounding. Only GB10 has tested bounds for the trim.
+        const trims = vision == null and fast and xfm.config.effectivePooling() == .last_token and plugin_driver.servesPooled(xfm);
+        const mode = batchMode(sub.len, pb.max_len, max_items, trims);
+        if (mode != .single) mask = try buildKeyPadMask(allocator, pb.lengths, pb.max_len, xfm.s);
 
-        const hidden = try xfm.forwardEmbeddingMasked(input, mask, vision);
+        var pool_rows: ?mlx.mlx_array = null;
+        defer if (pool_rows) |p| {
+            _ = mlx.mlx_array_free(p);
+        };
+        if (mode == .pooled) {
+            var idx: [EMBED_MAX_BATCH]i32 = undefined;
+            lastTokenRows(pb.lengths, pb.max_len, idx[0..sub.len]);
+            pool_rows = mlx.mlx_array_new_data(&idx, &[_]c_int{@intCast(sub.len)}, 1, .int32);
+            if (!trim_logged) {
+                trim_logged = true;
+                log.info("[embed] last-layer trim engaged: {d} texts x {d} rows\n", .{ sub.len, pb.max_len });
+            }
+        }
+        const hidden = try xfm.forwardEmbeddingPooled(input, mask, vision, pool_rows);
         defer _ = mlx.mlx_array_free(hidden);
 
         // Sentence-transformers pipeline order: pool (per the checkpoint's
@@ -308,7 +352,6 @@ pub fn computeEmbeddingsBatchWith(
 }
 
 // ── tests ──
-
 
 test "buildPaddedBatch pads to max length with zeros and records lengths" {
     const seqs = [_][]const u32{
@@ -440,4 +483,71 @@ test "gatherTokenPool: mean mode is not a gather — callers must dispatch it to
     defer _ = mlx.mlx_array_free(hidden);
     const lengths = [_]usize{1};
     try testing.expectError(error.InvalidPoolingMode, gatherTokenPool(testing.allocator, hidden, &lengths, .mean, s));
+}
+
+test "batchMode: a single text keeps the full last layer on the masked batch path" {
+    try testing.expectEqual(BatchMode.masked, batchMode(1, 232, 512, true));
+    try testing.expectEqual(BatchMode.single, batchMode(1, 232, 512, false));
+    try testing.expectEqual(BatchMode.single, batchMode(1, 232, 1, true));
+    try testing.expectEqual(BatchMode.pooled, batchMode(2, 232, 512, true));
+    try testing.expectEqual(BatchMode.masked, batchMode(2, 232, 512, false));
+}
+
+test "batchMode: trimming keeps the last projections in the same GB10 reduction" {
+    try testing.expectEqual(BatchMode.pooled, batchMode(2, 8, 512, true));
+    try testing.expectEqual(BatchMode.masked, batchMode(2, 9, 512, true));
+    try testing.expectEqual(BatchMode.masked, batchMode(16, 5, 512, true));
+    try testing.expectEqual(BatchMode.masked, batchMode(16, 6, 512, true));
+    try testing.expectEqual(BatchMode.pooled, batchMode(16, 7, 512, true));
+    for ([_]usize{ 17, 32, 33, 64, 65, 96 }) |n| {
+        try testing.expectEqual(BatchMode.pooled, batchMode(n, 232, 512, true));
+    }
+    try testing.expectEqual(BatchMode.pooled, batchMode(97, 232, 512, true));
+}
+
+test "lastTokenRows: each sequence's last real row in the flat padded batch" {
+    var out: [3]i32 = undefined;
+    lastTokenRows(&.{ 5, 1, 3 }, 5, &out);
+    try testing.expectEqualSlices(i32, &.{ 4, 5, 12 }, &out);
+}
+
+test "pooling_cuda: trimmed last-token rows keep the zero signs of full MLX pooling" {
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    if (!embed_device.measured(s)) return error.SkipZigTest;
+    var g = ops.Graph.init(testing.allocator, s);
+    defer g.deinit();
+    const z: f32 = @bitCast(@as(u32, 0x80000000));
+    const full = try g.astype(try g.fromSlice(f32, &.{ 1, 2, z, 3, 4, z, 1, 2 }, &.{ 2, 2, 2 }), .bfloat16);
+    const trimmed = try g.astype(try g.fromSlice(f32, &.{ z, 3, 4, z }, &.{ 2, 1, 2 }), .bfloat16);
+    const lengths = [_]usize{ 2, 1 };
+    const want = try g.adopt(try gatherTokenPool(testing.allocator, full, &lengths, .last_token, s));
+    const got = try g.adopt(try gatherTokenPool(testing.allocator, trimmed, &lengths, .last_token, s));
+    try ops.expectBitEqual(got, want);
+    const single = try g.adopt(try gatherTokenPool(testing.allocator, trimmed, &.{ 1, 1 }, .last_token, s));
+    try ops.expectBitEqual(single, try g.astype(try g.reshape(trimmed, &.{ 2, 2 }), .float32));
+}
+
+test "pooling_cuda: a last-layer trim keeps the full output, gate, up and down matmul bits" {
+    const randn = @import("../../../sdk/blocks/dit/testkit.zig").randn;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    if (!embed_device.measured(s)) return error.SkipZigTest;
+    for ([_][2]c_int{ .{ 4096, 4096 }, .{ 4096, 12288 }, .{ 12288, 4096 } }) |kn| {
+        var g = ops.Graph.init(testing.allocator, s);
+        defer g.deinit();
+        const k, const n = kn;
+        const w = try g.transpose(try randn(&g, &.{ n, k }, 64, .bfloat16, 0.02), &.{ 1, 0 });
+        for ([_][2]c_int{ .{ 2, 8 }, .{ 4, 5 }, .{ 16, 5 }, .{ 16, 232 }, .{ 32, 8 }, .{ 64, 2 }, .{ 96, 2 }, .{ 97, 2 } }) |bs| {
+            const count, const len = bs;
+            if (batchMode(@intCast(count), @intCast(len), 512, true) != .pooled) continue;
+            var t = g.scope();
+            defer t.deinit();
+            const x = try randn(&t, &.{ count * len, k }, 65, .bfloat16, 1);
+            const full = try t.matmul(x, w);
+            const keep: c_int = @intCast(embed_device.projectionRows(@intCast(count), @intCast(count * len)));
+            const trim = try t.matmul(try t.sliceAxis(x, 0, 0, keep), w);
+            try ops.expectBitEqual(trim, try t.sliceAxis(full, 0, 0, keep));
+        }
+    }
 }

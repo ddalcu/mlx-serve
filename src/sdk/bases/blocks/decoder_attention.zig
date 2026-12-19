@@ -302,7 +302,13 @@ pub fn DecoderAttention(comptime opts: Options) type {
             if (out == null) out = try own(g, try sdpa.splitCausalSdpa(g.s, q_rope, kvs[0], kvs[1], geo.scale));
             if (out == null) out = try sdpaRaw(g, q_rope, kvs[0], kvs[1], geo.scale, "causal", .{}, sdpa.sdpaForceFused(q_rope, kvs[0]));
             const g_pre: Array = if (opts.gate != .none and fused_rows and w.qkv.widths[3] != 0) try w.qkv.part(g, all, 3) else .{};
-            const y = try w.o.forward(g, try outGate(w, g, x, try g.mergeHeads(out.?), g_pre));
+            const merged = try g.mergeHeads(out.?);
+            // The last layer of a pooled batch: o_proj (and all after it) on the pooled rows only.
+            const rows = if (c.keep_rows.ctx != null and opts.gate == .none)
+                try block.keepRows(g, merged, c.keep_rows)
+            else
+                try outGate(w, g, x, merged, g_pre);
+            const y = try w.o.forward(g, rows);
             return if (w.tp_sharded and c.tp.active()) c.tp.allSum(g, y) else y;
         }
 

@@ -1058,6 +1058,7 @@ Speech output (`Parsed.speech`); every hook runs on the inference thread.
 | `size` | `u32` | `@sizeOf(EmbedHooks)` |  |
 | `project` | `?*const fn (m: *anyopaque, pooled: Array, out: *Array) callconv(.c) Verdict` | `null` | The projection head over pooled rows; pooling itself is `EmbedFacts.pooling`. |
 | `padded_bytes` | `?*const fn (m: *anyopaque) callconv(.c) u64` | `null` | The bytes the load added to the model's weights as row padding, which the host commits in place of what it billed for it. Read it through `paddedBytesOf`; absent reads as none. |
+| `forward_pooled` | `?*const fn (m: *anyopaque, f: *const Forward, pool_rows: Array, out: *ForwardOut) callconv(.c) Verdict` | `null` | `ModelTable.forward` for a padded encoder batch pooled at one row per sequence (last-token pooling): `pool_rows` holds those rows' flat indices `[slots]` int32 into `[slots * rows]`, and the forward may run the last layer from its output projection on them only, returning the hidden `[slots, 1, hidden]`. Read it through `forwardPooledOf`. |
 
 ### `DistOps` (extern struct)
 

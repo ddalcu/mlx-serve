@@ -16,10 +16,17 @@ pub fn forwardEmbedding(self: *Transformer, token_ids: mlx.mlx_array) !mlx.mlx_a
 /// mask == plain forwardEmbedding. `vision` is one prompt's image/video
 /// soft-token rows, spliced in at the placeholder ids (EmbeddingGemma 2).
 pub fn forwardEmbeddingMasked(self: *Transformer, token_ids: mlx.mlx_array, key_pad_mask: ?mlx.mlx_array, vision: ?mlx.mlx_array) !mlx.mlx_array {
+    return forwardEmbeddingPooled(self, token_ids, key_pad_mask, vision, null);
+}
+
+/// `forwardEmbeddingMasked` for a last-token-pooled batch: `pool_rows` (`ForwardCtx.pool_rows`) lets the forward
+/// run its last layer from the output projection on the pooled rows only, so the hidden may be `[B, 1, H]`.
+pub fn forwardEmbeddingPooled(self: *Transformer, token_ids: mlx.mlx_array, key_pad_mask: ?mlx.mlx_array, vision: ?mlx.mlx_array, pool_rows: ?mlx.mlx_array) !mlx.mlx_array {
     self.embedding_mode = true;
     defer self.embedding_mode = false;
     var ctx = self.defaultCtx();
     ctx.key_pad_mask = key_pad_mask;
+    ctx.pool_rows = pool_rows;
     ctx.vision_embeddings = vision;
     return self.forwardWith(&ctx, token_ids);
 }

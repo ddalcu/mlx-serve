@@ -1394,8 +1394,19 @@ pub const EmbedHooks = extern struct {
     /// The bytes the load added to the model's weights as row padding, which the host commits in place of what it
     /// billed for it. Read it through `paddedBytesOf`; absent reads as none.
     padded_bytes: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,
+    /// `ModelTable.forward` for a padded encoder batch pooled at one row per sequence (last-token pooling): `pool_rows`
+    /// holds those rows' flat indices `[slots]` int32 into `[slots * rows]`, and the forward may run the last layer
+    /// from its output projection on them only, returning the hidden `[slots, 1, hidden]`. Read it through
+    /// `forwardPooledOf`.
+    forward_pooled: ?*const fn (m: *anyopaque, f: *const Forward, pool_rows: Array, out: *ForwardOut) callconv(.c) Verdict = null,
 
     pub const min_size: u32 = @offsetOf(EmbedHooks, "padded_bytes");
+
+    /// `forward_pooled`, null on a table whose `size` ends before it.
+    pub fn forwardPooledOf(h: *const EmbedHooks) @FieldType(EmbedHooks, "forward_pooled") {
+        if (h.size < @offsetOf(EmbedHooks, "forward_pooled") + @sizeOf(@FieldType(EmbedHooks, "forward_pooled"))) return null;
+        return h.forward_pooled;
+    }
 
     /// `padded_bytes`, null on a table whose `size` ends before it.
     pub fn paddedBytesOf(h: *const EmbedHooks) @FieldType(EmbedHooks, "padded_bytes") {
@@ -1414,6 +1425,20 @@ test "abi plugin: EmbedHooks.padded_bytes reads null past an older table" {
     try std.testing.expect(p.paddedBytesOf() != null);
     p.size = @offsetOf(EmbedHooks, "padded_bytes");
     try std.testing.expect(p.paddedBytesOf() == null);
+}
+
+test "abi plugin: EmbedHooks.forward_pooled reads null past an older plugin's table, and Forward keeps its size" {
+    const T = struct {
+        fn fwd(_: *anyopaque, _: *const Forward, _: Array, _: *ForwardOut) callconv(.c) Verdict {
+            return .ok;
+        }
+    };
+    var h: EmbedHooks = .{ .forward_pooled = &T.fwd };
+    try std.testing.expect(h.forwardPooledOf() != null);
+    h.size = @offsetOf(EmbedHooks, "forward_pooled");
+    try std.testing.expect(h.forwardPooledOf() == null);
+    // `Forward` is an array element (`step_group`, `verify_group`): its stride stays the one this version froze.
+    try std.testing.expectEqual(std.mem.alignForward(usize, @offsetOf(Forward, "glp") + 1, @alignOf(Forward)), @sizeOf(Forward));
 }
 
 /// Collective operations handed to a `ModelTable.dist` plugin loaded on a `--dist tensor` group (`LoadCtx.dist`).

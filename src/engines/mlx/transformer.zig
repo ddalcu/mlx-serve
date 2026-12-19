@@ -755,6 +755,7 @@ pub const Transformer = struct {
     // engines/mlx/forward/encoder_head.zig
     pub const forwardEmbedding = @import("forward/encoder_head.zig").forwardEmbedding;
     pub const forwardEmbeddingMasked = @import("forward/encoder_head.zig").forwardEmbeddingMasked;
+    pub const forwardEmbeddingPooled = @import("forward/encoder_head.zig").forwardEmbeddingPooled;
     pub const hasEmbedProjection = @import("forward/encoder_head.zig").hasEmbedProjection;
     pub const embedProjection = @import("forward/encoder_head.zig").embedProjection;
     // sdk/blocks/rope/mrope.zig
