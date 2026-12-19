@@ -39,6 +39,33 @@ pub fn renderChatTemplate(
     /// the prompt ends mid-turn and generation resumes from its last word.
     continue_final: bool,
 ) ![]const u8 {
+    return renderChatTemplateAt(
+        allocator,
+        messages,
+        chat_config,
+        tools_json,
+        tool_choice_instruction,
+        enable_thinking,
+        effort,
+        continue_final,
+        null,
+    );
+}
+
+/// Render the Jinja chat template with an optional frozen Unix timestamp
+/// (`now_unix`) so `strftime_now` templates produce byte-identical prefixes
+/// across turns in the same session.
+pub fn renderChatTemplateAt(
+    allocator: std.mem.Allocator,
+    messages: []const Message,
+    chat_config: *const ChatConfig,
+    tools_json: ?[]const u8,
+    tool_choice_instruction: ?[]const u8,
+    enable_thinking: bool,
+    effort: ?[]const u8,
+    continue_final: bool,
+    now_unix: ?i64,
+) ![]const u8 {
     // Split the partial reply off FIRST, so every transform below (tool
     // fallback synthesis, muse's reasoning drop) sees exactly the message list
     // an ordinary turn would have. The template must open the assistant turn
@@ -62,14 +89,14 @@ pub fn renderChatTemplate(
     const tpl = chat_config.chat_template;
 
     var diag = template.Diagnostic{};
-    if (try renderJinjaAt(allocator, in.messages, chat_config, in.tools_json, in.extra_json, in.empty_content, null, &diag)) |rendered| {
+    if (try renderJinjaAt(allocator, in.messages, chat_config, in.tools_json, in.extra_json, in.empty_content, now_unix, &diag)) |rendered| {
         defer allocator.free(rendered);
         return finishRendered(allocator, rendered, tpl, prefill, enable_thinking, tools_json != null);
     }
     // A template that rejects a system turn (Mistral v0.3's `default`: roles alternate from user) gets it inside the
     // first user turn: the generic format below speaks another family's turn markers.
     if (try systemInFirstUser(arena, in.messages)) |folded| {
-        if (try renderJinjaAt(allocator, folded, chat_config, in.tools_json, in.extra_json, in.empty_content, null, &diag)) |rendered| {
+        if (try renderJinjaAt(allocator, folded, chat_config, in.tools_json, in.extra_json, in.empty_content, now_unix, &diag)) |rendered| {
             defer allocator.free(rendered);
             if (lateFoldWarningId(tpl)) |id| log.warn("chat template {x:0>16} rejects a system turn; it is rendered inside the first user turn\n", .{id});
             return finishRendered(allocator, rendered, tpl, prefill, enable_thinking, tools_json != null);
@@ -2510,4 +2537,29 @@ test "renderChatTemplate: floats render like Python, shortest round-trip with to
     const out = try renderChatTemplate(testing.allocator, &messages, &cfg, "[{\"x\":47.3769181,\"y\":1.0,\"z\":123456789.5,\"w\":1e-7}]", null, false, null, false);
     defer testing.allocator.free(out);
     try testing.expectEqualStrings("47.3769181|1.0|123456789.5|1e-07|47.3769181|1e-07", out);
+}
+
+test "renderChatTemplateAt: frozen now_unix yields byte-identical strftime_now output across turns" {
+    const a = testing.allocator;
+    const cfg = ChatConfig{
+        .chat_template = "Date: {{ strftime_now('%Y-%m-%d %H:%M:%S') }}\n{% for m in messages %}{{ m.role }}:{{ m.content }}\n{% endfor %}",
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = a,
+    };
+    const turn1 = [_]Message{.{ .role = "user", .content = "hello" }};
+    const turn2 = [_]Message{
+        .{ .role = "user", .content = "hello" },
+        .{ .role = "assistant", .content = "hi" },
+        .{ .role = "user", .content = "next" },
+    };
+    const r1 = try renderChatTemplateAt(a, &turn1, &cfg, null, null, false, null, false, 1_700_000_000);
+    defer a.free(r1);
+    const r2 = try renderChatTemplateAt(a, &turn2, &cfg, null, null, false, null, false, 1_700_000_000);
+    defer a.free(r2);
+    const r_later = try renderChatTemplateAt(a, &turn1, &cfg, null, null, false, null, false, 1_700_086_400);
+    defer a.free(r_later);
+    try testing.expect(std.mem.startsWith(u8, r2, r1));
+    try testing.expect(!std.mem.eql(u8, r1, r_later));
 }

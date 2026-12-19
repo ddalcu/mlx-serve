@@ -1493,6 +1493,44 @@ pub const HotPrefixCache = struct {
         return len;
     }
 
+    /// Hysteretic round-boundary trim length under `budget`: targets
+    /// `floor(budget * rho_num / rho_den)` (for example `3/5` = 0.6) and snaps
+    /// to the highest complete round boundary in `boundaries` at or below the
+    /// hysteretic target, never splitting mid-round. When every valid boundary
+    /// exceeds the target, falls back to the lowest boundary within `budget`
+    /// (closest to the target for maximal headroom), or to the raw hysteretic
+    /// token cap when `boundaries` is empty.
+    pub fn hystereticBoundaryTrimLen(
+        budget: u64,
+        limit: usize,
+        row_bytes: u64,
+        boundaries: []const usize,
+        rho_num: u64,
+        rho_den: u64,
+    ) ?usize {
+        if (row_bytes == 0 or rho_num == 0 or rho_den == 0) return null;
+        const full_fit: usize = @min(@as(usize, @intCast(budget / row_bytes)), limit);
+        if (full_fit < MIN_CANCELLED_COMMIT_TOKENS) return null;
+        const target_budget: u64 = if (rho_num >= rho_den)
+            budget
+        else
+            @intCast((@as(u128, budget) * @as(u128, rho_num)) / @as(u128, rho_den));
+        const target_fit: usize = @min(@as(usize, @intCast(target_budget / row_bytes)), limit);
+
+        if (boundaries.len == 0) {
+            return if (target_fit >= MIN_CANCELLED_COMMIT_TOKENS) target_fit else full_fit;
+        }
+
+        var best_target: ?usize = null;
+        var lowest_full: ?usize = null;
+        for (boundaries) |b| {
+            if (b < MIN_CANCELLED_COMMIT_TOKENS or b > full_fit) continue;
+            if (lowest_full == null or b < lowest_full.?) lowest_full = b;
+            if (b <= target_fit and (best_target == null or b > best_target.?)) best_target = b;
+        }
+        return best_target orelse lowest_full;
+    }
+
     /// Find the entry with the longest EFFECTIVELY RESTORABLE prefix shared
     /// with `prompt_ids` and matching `(has_tools, quant_config)`. For a hybrid
     /// target that means the highest SSM checkpoint at or below the raw token
@@ -16720,4 +16758,24 @@ test "SSD spec sidecar: decode-end MTP restores the missing row after restart" {
     tier.entries.items[idx].spec_mtp.?.tail_width += 1;
     try testing.expectEqual(@as(?usize, null), HotPrefixCache.diskRestoreSpec(&tier, idx, target, 600, s, .mtp));
     try testing.expectEqual(@as(?usize, 0), HotPrefixCache.diskRestoreSpec(&tier, idx, target, 599, s, .mtp));
+}
+
+test "HotPrefixCache: hystereticBoundaryTrimLen snaps to round boundaries at rho = 3/5" {
+    const row_bytes: u64 = 1024;
+    const budget: u64 = 1000 * row_bytes;
+    const boundaries = [_]usize{ 200, 420, 580, 740, 960 };
+
+    // Target is 600 tokens (3/5 of 1000); highest complete round <= 600 is 580.
+    try testing.expectEqual(@as(?usize, 580), HotPrefixCache.hystereticBoundaryTrimLen(budget, 1000, row_bytes, &boundaries, 3, 5));
+
+    // When the first round exceeds the 3/5 target (600) but fits full budget (1000), keep that boundary instead of dropping everything.
+    const coarse = [_]usize{ 720, 960 };
+    try testing.expectEqual(@as(?usize, 720), HotPrefixCache.hystereticBoundaryTrimLen(budget, 1000, row_bytes, &coarse, 3, 5));
+
+    // Without boundaries, plain attention trims directly to the 3/5 hysteretic target.
+    try testing.expectEqual(@as(?usize, 600), HotPrefixCache.hystereticBoundaryTrimLen(budget, 1000, row_bytes, &.{}, 3, 5));
+
+    // Budget below commit floor or zero row_bytes returns null.
+    try testing.expectEqual(@as(?usize, null), HotPrefixCache.hystereticBoundaryTrimLen(10 * row_bytes, 1000, row_bytes, &boundaries, 3, 5));
+    try testing.expectEqual(@as(?usize, null), HotPrefixCache.hystereticBoundaryTrimLen(budget, 1000, 0, &boundaries, 3, 5));
 }

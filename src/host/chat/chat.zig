@@ -12,6 +12,8 @@ pub const ChatConfig = @import("types.zig").ChatConfig;
 pub const loadChatConfig = @import("template_load.zig").loadChatConfig;
 pub const formatChat = @import("template_load.zig").formatChat;
 pub const renderChatTemplate = @import("render.zig").renderChatTemplate;
+pub const renderChatTemplateAt = @import("render.zig").renderChatTemplateAt;
+pub const lsc = @import("lsc.zig");
 pub const serializeMessagesJson = @import("serialize.zig").serializeMessagesJson;
 pub const serializeMessagesJsonFor = @import("serialize.zig").serializeMessagesJsonFor;
 pub const messageHasMedia = @import("serialize.zig").messageHasMedia;
@@ -98,6 +100,7 @@ test {
     _ = @import("ctrl_chat_test.zig");
     _ = @import("effort.zig");
     _ = @import("fallback.zig");
+    _ = @import("lsc.zig");
     _ = @import("../../sdk/util/json_text.zig");
     _ = @import("reasoning/harmony.zig");
     _ = @import("reasoning/inkling.zig");
