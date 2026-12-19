@@ -806,10 +806,10 @@ pub const Engine = struct {
         return out;
     }
 
-    /// Load-time GPU preparation: fuse QKV & gate|up, fuse W8A8 NAR weights, slice lm_head per phase,
-    /// precompute RoPE inv_freq & time freqs, repack VAE ConvT1 weights & f32 Snake params.
+    /// Load-time GPU preparation (Metal or CUDA): fuse QKV & gate|up, fuse W8A8 NAR weights, slice lm_head per
+    /// phase, precompute RoPE inv_freq & time freqs, repack VAE ConvT1 weights (Metal) & f32 Snake params.
     fn prepareFast(self: *Engine) !void {
-        if (!mlx.streamIsGpu(self.s)) return;
+        if (!mlx.streamOnGpuDevice(self.s)) return;
         self.use_gpu_fast = true;
         self.prep_g = Graph.init(self.allocator, self.s);
         const pg = &self.prep_g.?;
@@ -899,7 +899,7 @@ pub const Engine = struct {
             const li = bi + 1;
             const w = self.vaeW("layers.{d}.layers.1.weight", .{li}) catch continue;
             const sh = ops.shape(w);
-            if (sh.len == 3 and sh[1] == 2 * stride and sh[0] > 0 and @rem(sh[0], 4) == 0) {
+            if (mlx.streamIsGpu(self.s) and sh.len == 3 and sh[1] == 2 * stride and sh[0] > 0 and @rem(sh[0], 4) == 0) {
                 const w_poly = try pg.adopt(try oobleck.repackConvT1Weight(w, self.s));
                 var bbuf: [160]u8 = undefined;
                 const bias = self.vw.get(try std.fmt.bufPrint(&bbuf, "layers.{d}.layers.1.bias", .{li}));
