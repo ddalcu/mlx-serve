@@ -214,7 +214,6 @@ final class MusicGenTests: XCTestCase {
         var a = AudioGenSettings()
         a.text = "hello there"
         a.refAudioPath = "/tmp/voice.wav"
-        a.refText = "hello"
         let aback = try JSONDecoder().decode(AudioGenSettings.self, from: JSONEncoder().encode(a))
         XCTAssertEqual(aback, a)
         XCTAssertEqual(try JSONDecoder().decode(AudioGenSettings.self, from: Data("{}".utf8)), AudioGenSettings())
