@@ -1172,7 +1172,7 @@ pub fn initWithOptions(
             .dflash = if (dflash_active) options.dflash else null,
             .dflash_ctx = dflash_ctx,
             .dflash_block_size = dflash_bs,
-            .dflash_pol = if (dflash_active and options.dflash_policy) .{ .plain = .seeded } else null,
+            .dflash_pol = if (dflash_active and options.dflash_policy) .{ .plain = .seeded, .pin_rows = if (xfm.config.caps().dflash_whole_block) dflash_bs else 0 } else null,
             .dflash_min_accepted_per_round = options.dflash_min_accepted_per_round,
             .mtp = if (mtp_active or mtp_fallback_on) options.mtp else null,
             .mtp_accept_graph = accept_route.graph,

@@ -1033,10 +1033,12 @@ fn recordRowsFor(rd: *const recall_mod.Reader, avail: usize, plain_ms: f32) u32 
 /// no assistant forward, and as many rows as the cost ladder and the copies' record pay for.
 pub fn dflashCopyRound(self: *Generator, allocator: std.mem.Allocator, t1: u32, anchor_pos: usize, kv_step_snap: usize, serial: bool, stochastic: bool, tracing: bool, ph: *io_util.Stopwatch, watch: io_util.Stopwatch) !?DrafterStepResult {
     const pol = &self.dflash_pol.?;
+    // A whole-block target's assistant out-drafts a short match: it takes a copy only as a quoted span.
+    const min_suffix = if (self.xfm.config.caps().dflash_whole_block) mtp_lookup.STRONG_SUFFIX else mtp_lookup.MIN_SUFFIX;
     const idx = try self.mtpLookupIndex(allocator);
     var found = idx.matchBest(t1, DFLASH_COPY_MAX);
     var from_record = false;
-    if (found == null or found.?.draft.len == 0 or found.?.suffix < mtp_lookup.MIN_SUFFIX) {
+    if (found == null or found.?.draft.len == 0 or found.?.suffix < min_suffix) {
         // Recall (sdk/recall): the persistent record's continuation when the
         // request's own context backs none — a regenerated reply or a re-sent
         // turn. Same round, same verify. The record is priced by its own
@@ -1054,7 +1056,7 @@ pub fn dflashCopyRound(self: *Generator, allocator: std.mem.Allocator, t1: u32, 
         }
     }
     const f = found orelse return null;
-    if (f.suffix < mtp_lookup.MIN_SUFFIX or f.draft.len == 0) return null;
+    if (f.suffix < min_suffix or f.draft.len == 0) return null;
     const avail: usize = @min(f.draft.len, DFLASH_COPY_MAX, @as(usize, self.max_tokens -| self.completion_tokens -| 1));
     if (avail == 0) return null;
     const rows = pinnedRows(pol, avail) orelse if (from_record)
@@ -1736,9 +1738,13 @@ const PolicyArm = struct {
     pin_rows: u32 = 0,
     /// Pre-train the calibration to trust every draft, so the policy verifies the whole block.
     trust: bool = false,
+    /// The target declares `Caps.dflash_whole_block`: the generator itself pins the rows to its block.
+    whole_block: bool = false,
     sampled: bool = false,
     /// A prompt that ends mid-repeat, so the first round copies the context's continuation.
     copy: bool = false,
+    /// With `copy`: the repeat is one pattern long, a match of 10 tokens, short of a quoted span.
+    short: bool = false,
     record: bool = false,
 };
 
@@ -1766,6 +1772,7 @@ fn policyArm(arm: PolicyArm, serial: []const u32) !dflash_policy.PositionStats {
     try dflash_mod.TinyFix.writeTrunk(io, tmp_trunk.dir, trunk_path, s);
     var config = try model_mod.parseConfig(io, allocator, trunk_path);
     defer config.deinit(allocator);
+    config.plugin.?.parsed.caps.dflash_whole_block = arm.whole_block;
 
     var tmp_asst = std.testing.tmpDir(.{});
     defer tmp_asst.cleanup();
@@ -1781,8 +1788,9 @@ fn policyArm(arm: PolicyArm, serial: []const u32) !dflash_policy.PositionStats {
 
     var tok_dummy: Tokenizer = undefined; // never read by the Generator
     const copy_prompt = COPY_PATTERN ++ COPY_PATTERN ++ COPY_PATTERN[0..9].*;
+    const short_prompt = COPY_PATTERN ++ COPY_PATTERN[0..9].*;
     const plain_prompt = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17, 2, 28 };
-    const prompt: []const u32 = if (arm.copy) &copy_prompt else if (arm.record) &RECORD_PROMPT else &plain_prompt;
+    const prompt: []const u32 = if (arm.copy and arm.short) &short_prompt else if (arm.copy) &copy_prompt else if (arm.record) &RECORD_PROMPT else &plain_prompt;
     var copy_serial: [16]u32 = undefined;
     if (arm.copy) {
         var sx = try plugin_driver.load(io, allocator, &config, trunk_path, mlx.gpuStream());
@@ -1833,7 +1841,7 @@ fn policyArm(arm: PolicyArm, serial: []const u32) !dflash_policy.PositionStats {
     });
     defer gen.deinit(allocator);
     const pol = &gen.dflash_pol.?;
-    pol.pin_rows = arm.pin_rows;
+    if (arm.whole_block) try testing.expectEqual(gen.dflash_block_size, pol.pin_rows) else pol.pin_rows = arm.pin_rows;
     pol.drafting.owed = if (arm.copy or arm.record) 0 else 3;
     // The test IS a trusted peer: the record lane would otherwise keep the
     // grafts off (recall_loopback defaults false, as for keyed/LAN requests).
@@ -1870,7 +1878,8 @@ fn policyArm(arm: PolicyArm, serial: []const u32) !dflash_policy.PositionStats {
         _ = last;
     }
     try testing.expect(gen.dflash_plain >= plain_rounds);
-    if (arm.copy) try testing.expect(gen.dflash_copies > 0);
+    // A whole-block target leaves a short match to its assistant.
+    if (arm.copy) try testing.expectEqual(!(arm.short and arm.whole_block), gen.dflash_copies > 0);
     if (arm.record) {
         try testing.expect(gen.dflash_recalls > 0);
         try testing.expect(gen.dflash_copies >= gen.dflash_recalls);
@@ -1923,9 +1932,16 @@ test "dflash: the round policy runs plain rounds between drafted ones, the strea
     try testing.expect(two.rows[2] > 0 and two.rows[3] == 0 and two.rows[4] == 0);
     const trusted = try policyArm(.{ .v2 = true, .trust = true }, &serial);
     try testing.expect(trusted.rows[4] > 0);
+    // A target declaring `dflash_whole_block` pins its own rows to the block: no calibration needed.
+    const whole = try policyArm(.{ .v2 = true, .whole_block = true }, &serial);
+    try testing.expect(whole.rows[4] > 0);
     // A copied continuation (no assistant forward) is verified like any draft.
     _ = try policyArm(.{ .v2 = false, .copy = true }, &serial);
     _ = try policyArm(.{ .v2 = false, .copy = true, .sampled = true }, &serial);
+    // A whole-block target takes a quoted span's copy, and leaves a 10-token match to its assistant.
+    _ = try policyArm(.{ .v2 = false, .copy = true, .whole_block = true }, &serial);
+    _ = try policyArm(.{ .v2 = false, .copy = true, .short = true }, &serial);
+    _ = try policyArm(.{ .v2 = false, .copy = true, .short = true, .whole_block = true }, &serial);
     // The record graft: with no in-context continuation, the persistent
     // record's reply drafts the round and the output stays byte-identical.
     // pin_rows: the ladder prices copy rounds off measured plain-tick ms,

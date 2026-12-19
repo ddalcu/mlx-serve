@@ -269,7 +269,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // Resident MTP head for lazy fallback inside DFlashPol when both are loaded.
     // Gated on M5 NAX (measured silicon) so non-NAX default behaviour stays unchanged;
     // no MTP prefill runs up front (mtp_cache initializes lazily only if DFlash falls back).
-    const dflash_policy_on = use_dflash and generate_mod.Generator.dflashPolicyFor(slot.model.config.?);
+    const dflash_policy_on = use_dflash and generate_mod.Generator.dflashPolicyFor(slot.model.config.?, slot.dflash.?.selector != null);
     const dflash_mtp_standby = dflash_policy_on and transformer_mod.verifyQmmNaxAvailable() and slot.dflash != null and slot.mtp != null and slot.dflash.?.lilicorr == null and slot.dflash.?.markov == null;
     const use_pld = wiring.use_pld;
     const dsv4_spec_intent = wiring.native_intent;
@@ -632,7 +632,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             .drafter_block_size = slot.drafter_block_size,
             .dflash_enabled = use_dflash,
             .dflash = if (use_dflash) slot.dflash else null,
-            .dflash_policy = use_dflash and generate_mod.Generator.dflashPolicyFor(slot.model.config.?),
+            .dflash_policy = use_dflash and generate_mod.Generator.dflashPolicyFor(slot.model.config.?, slot.dflash.?.selector != null),
             // The dflash-resolved block rides the shared drafter_block_size.
             .dflash_block_size = slot.drafter_block_size,
             // Use the resolved thinking mode and normalize the M5/block-16
