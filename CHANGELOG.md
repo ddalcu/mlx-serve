@@ -7,6 +7,7 @@
 - **The chat window's model picker filters as you type.** Clicking the model pill opens the ⌘L switcher beside it: type to narrow a long list, ↑/↓ and Return to pick, click outside to close. Each row shows its author, and the Custom Folder heading shows its path.
 - **Removed: Apple Intelligence as a chat model, and Create ▸ Quick Create.**
 - **A streaming chat request can ask for live prefill progress.** Setting `return_progress: true` makes `/v1/chat/completions` interleave llama.cpp/vLLM-compatible `prompt_progress` frames while the prompt forwards, so clients can tell a slow prefill from a hang.
+- **A size flag with no unit now means GB.** `--prefix-cache-mem 10`, `--prefix-cache-disk 100` and `--max-resident-mem 64` read a bare number as GB, not bytes (`10B` still means bytes); a `10` typed into the app's prefix cache memory field used to leave a 10-byte cache that saved nothing.
 
 ## v26.12.6 — NemoChonk, lighter and faster
 
