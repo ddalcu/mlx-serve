@@ -1,0 +1,205 @@
+--- a/mlx/backend/cuda/matmul.cpp
++++ b/mlx/backend/cuda/matmul.cpp
+@@ -89,2 +89,18 @@
+       b_batch_strides.back() == 0) {
++    // An explicit broadcast of a BF16 projection retains the per-sequence M.
++    auto& dev = encoder.device();
++    if (!bias && a.dtype() == bfloat16 && dev.compute_capability_major() == 12 &&
++        dev.compute_capability_minor() <= 1 && batch_count <= 65535 &&
++        ((K == 2048 && (N == 1 || N == 256)) || (K == 8192 && N == 4))) {
++      if (cu::can_use_gemv(M, N, K, a_transposed, b_transposed)) {
++        cu::gemv(a, b, out, M, N, K, batch_count, batch_shape,
++                 a_batch_strides, b_batch_strides, encoder);
++        return;
++      }
++      if (b_transposed) {
++        CublasGemm single(dev, a.dtype(), false, M, K, lda, true, K, N, ldb, 1, 0, 0);
++        single.run_shared(encoder, out, a, b, batch_count, K, alpha);
++        return;
++      }
++    }
+     M *= batch_shape.back();
+--- a/mlx/backend/cuda/gemms/cublas_gemm.h
++++ b/mlx/backend/cuda/gemms/cublas_gemm.h
+@@ -44,2 +44,5 @@
+       int64_t c_batch_stride);
++
++  void run_shared(cu::CommandEncoder& encoder, array& out, const array& a,
++                  const array& b, int count, int k, float alpha);
+
+--- a/mlx/backend/cuda/gemms/cublas_gemm.cpp
++++ b/mlx/backend/cuda/gemms/cublas_gemm.cpp
+@@ -117,2 +117,42 @@
+
++void CublasGemm::run_shared(
++    cu::CommandEncoder& encoder, array& out, const array& a, const array& b,
++    int count, int k, float alpha) {
++  // Select before joining: a different split-K can round partials to BF16.
++  int found = 0;
++  CHECK_CUBLAS_ERROR(cublasLtMatmulAlgoGetHeuristic(
++      handle_, matmul_desc_, a_desc_, b_desc_, out_desc_, out_desc_,
++      pref_, 1, &heuristic_, &found));
++  if (!found || heuristic_.state != CUBLAS_STATUS_SUCCESS) {
++    throw std::runtime_error("No algorithm for shared projection");
++  }
++  encoder.set_input_array(a);
++  encoder.set_input_array(b);
++  encoder.set_output_array(out);
++  auto x = gpu_ptr<uint16_t>(a);
++  auto w = gpu_ptr<uint16_t>(b);
++  auto y = gpu_ptr<uint16_t>(out);
++
++  // Keep the batch stride for wide routers whose tiles depend on row position.
++  // Narrow WMMA kernels accept only a single matrix.
++  bool fold = N_ == 4 || M_ <= 16;
++  CublasGemm joined(encoder.device(), a.dtype(), false,
++                    fold ? M_ * count : M_, k, k, true, k, N_, k,
++                    fold ? 1 : count, M_ * k, 0);
++  cublasLtMatmulHeuristicResult_t checked{};
++  if (cublasLtMatmulAlgoCheck(
++          handle_, joined.matmul_desc_, joined.a_desc_, joined.b_desc_,
++          joined.out_desc_, joined.out_desc_, &heuristic_.algo, &checked) ==
++          CUBLAS_STATUS_SUCCESS &&
++      checked.state == CUBLAS_STATUS_SUCCESS && checked.workspaceSize <= (32u << 20)) {
++    joined.heuristic_ = heuristic_;
++    joined.heuristic_.workspaceSize = checked.workspaceSize;
++    joined.execute(encoder, y, x, w, nullptr, alpha);
++    return;
++  }
++  for (int i = 0; i < count; ++i) {
++    execute(encoder, y + i * M_ * N_, x + i * M_ * k, w, nullptr, alpha);
++  }
++}
++
+ void CublasGemm::set_out(
+--- a/mlx/backend/cuda/gemms/gemv.cu
++++ b/mlx/backend/cuda/gemms/gemv.cu
+@@ -242,3 +242,6 @@
+     if constexpr (sizeof(DataType) == 2) {
+-      if (batch_count == 1 && K % 8 == 0 && row_dot_aligned(mat) &&
++      bool shared = batch_count > 1 && batch_shape.size() == 1 &&
++          a_batch_strides.back() == int64_t(M) * K && !b_batch_strides.back() &&
++          ((M == 1 && b.strides(-2) == 1) || (N == 1 && a.strides(-1) == 1));
++      if ((batch_count == 1 || shared) && K % 8 == 0 && row_dot_aligned(mat) &&
+           row_dot_aligned(vec)) {
+@@ -251,5 +254,5 @@
+             gpu_ptr<DataType>(out),
+-            rows,
++            M == 1 ? rows : rows * batch_count,
+             K,
+-            1,
++            M == 1 ? batch_count : 1,
+             1,
+@@ -258,3 +261,5 @@
+             0,
+-            0);
++            0,
++            false,
++            rows);
+         return;
+--- a/mlx/backend/cuda/gemms/row_dot.cuh
++++ b/mlx/backend/cuda/gemms/row_dot.cuh
+@@ -344,3 +344,4 @@
+     int64_t s_batch_bytes,
+-    bool sorted = false) {
++    bool sorted = false,
++    int single_rows = 0) {
+   int bits = fmt == kRowDotDense ? 8 * sizeof(T) : fmt == kRowDotMxfp8 ? 8 : 4;
+@@ -351,3 +352,3 @@
+       chunks,
+-      static_cast<int64_t>(n) * batch * row_groups,
++      single_rows ? single_rows : static_cast<int64_t>(n) * batch * row_groups,
+       row_dot_num_sms(encoder.device().cuda_device()));
+--- a/mlx/backend/cuda/scaled_dot_product_attention.cpp
++++ b/mlx/backend/cuda/scaled_dot_product_attention.cpp
+@@ -76,3 +76,3 @@
+     const array& v,
+-    bool has_arr_mask) {
++    bool has_arr_mask, Stream s) {
+   if (q.shape(2) != 1) {
+@@ -96,3 +96,3 @@
+   // Check if k/v are slices from fixed-size kv cache.
+-  auto is_slice = [](const array& kv) {
++  auto is_slice = [s](const array& kv) {
+     // Get pre-sliced sequence length from strides, and check if the buffer
+@@ -103,2 +103,13 @@
+     int64_t T_kv = kv.strides(1) / kv.strides(2);
++    // Pool padding beyond the last head is not part of a dense KV prefix.
++    auto& device = cu::device(s.device);
++    if (device.compute_capability_major() == 12 &&
++        device.compute_capability_minor() <= 1 && kv.dtype() == bfloat16 &&
++        kv.shape(3) == 256 && kv.offset() == 0 && kv.strides(3) == 1 &&
++        kv.strides(2) == kv.shape(3) && T_kv >= kv.shape(2) &&
++        T_kv * kv.shape(3) == kv.strides(1) &&
++        kv.strides(0) == kv.shape(1) * kv.strides(1)) {
++      return T_kv % kv_cache_step == 0 &&
++          kv.strides(0) <= kv.buffer_size() / kv.itemsize() / kv.shape(0);
++    }
+     if (kv.size() / kv.shape(2) * T_kv != kv.buffer_size() / kv.itemsize()) {
+@@ -122,3 +133,3 @@
+       {true, true, false},
+-      /* data_size */ kv.buffer_size() / kv.itemsize(),
++      /* data_size */ copy.size(),
+       /* offset */ -kv.offset());
+@@ -383,3 +394,3 @@
+   // Only use cuDNN for decoding when k/v are slices from fixed-size kv cache.
+-  if ((q.shape(2) == 1) && !use_cudnn_for_decoding(q, k, v, has_arr_mask)) {
++  if ((q.shape(2) == 1) && !use_cudnn_for_decoding(q, k, v, has_arr_mask, s)) {
+     return false;
+@@ -449,3 +460,3 @@
+   std::optional<array> seq_len_kv;
+-  bool decoding = use_cudnn_for_decoding(q, k, v, mask_arr.has_value());
++  bool decoding = use_cudnn_for_decoding(q, k, v, mask_arr.has_value(), s);
+   if (decoding) {
+--- a/mlx/backend/cuda/rope.cu
++++ b/mlx/backend/cuda/rope.cu
+@@ -62,2 +62,4 @@
+     const int32_t* offset,
++    int64_t offset_stride,
++    int heads,
+     float scale,
+@@ -76,3 +78,3 @@
+   rope_single_impl<T, traditional, forward>(
+-      in, out, *offset, inv_freq, scale, stride, pos, dims);
++      in, out, offset[pos.y / heads * offset_stride], inv_freq, scale, stride, pos, dims);
+ }
+@@ -84,2 +86,4 @@
+     const int32_t* offset,
++    int64_t offset_stride,
++    int heads,
+     const float* freqs,
+@@ -98,3 +102,3 @@
+   rope_single_impl<T, traditional, forward>(
+-      in, out, *offset, inv_freq, scale, stride, pos, dims);
++      in, out, offset[pos.y / heads * offset_stride], inv_freq, scale, stride, pos, dims);
+ }
+@@ -321,3 +325,8 @@
+   // Some flags to help us dispatch below
+-  bool single = in.flags().row_contiguous && B == 1 && T == 1;
++  auto& dev = encoder.device();
++  bool single = in.flags().row_contiguous && T == 1 &&
++      (B == 1 || (dev.compute_capability_major() == 12 &&
++                  dev.compute_capability_minor() <= 1 && D == 256 &&
++                  in.dtype() == bfloat16 && B <= 65535 / N));
++  int64_t step = offset.ndim() ? offset.strides(0) : 0;
+   bool with_freqs = inputs.size() == 3;
+@@ -337,3 +346,3 @@
+               cu::rope_single<DataType, traditional.value, forward.value>;
+-          uint2 dims = make_uint2(dims_ / 2, N);
++          uint2 dims = make_uint2(dims_ / 2, N * B);
+           auto [grid, block] = get_grid_and_block(dims.x, dims.y, 1);
+@@ -346,2 +355,4 @@
+               gpu_ptr<int32_t>(offset),
++              step,
++              N,
+               scale_,
+@@ -353,3 +364,3 @@
+               cu::rope_single_freqs<DataType, traditional.value, forward.value>;
+-          uint2 dims = make_uint2(dims_ / 2, N);
++          uint2 dims = make_uint2(dims_ / 2, N * B);
+           auto [grid, block] = get_grid_and_block(dims.x, dims.y, 1);
+@@ -362,2 +373,4 @@
+               gpu_ptr<int32_t>(offset),
++              step,
++              N,
+               gpu_ptr<float>(inputs[2]),

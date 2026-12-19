@@ -142,6 +142,10 @@ if [[ "$MLX_BACKEND" == cuda ]]; then
   else
     git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-cuda-qmm-short-k-prefetch.patch"
   fi
+  echo "== patch mlx: preserve CUDA broadcast reductions and decode layouts"
+  if ! grep -q "single.run_shared" "$MLX_SOURCE/mlx/backend/cuda/matmul.cpp"; then
+    git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-cuda-shared-projection.patch"
+  fi
 fi
 
 # The omarchy tree carries this merged already; only the pinned upstream source needs it.
