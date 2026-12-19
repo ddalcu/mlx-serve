@@ -8,6 +8,7 @@
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const Scope = @import("../../mlx/scope.zig").Scope;
+const kernelSource = @import("../../mlx/kernels.zig").source;
 const KernelCfgCache = @import("../../mlx/kernel_cache.zig").KernelCfgCache;
 const log = @import("../../sdk/util/log.zig");
 const kernels = @import("kernels.zig");
@@ -62,161 +63,28 @@ fn nbytes(a: Array) usize {
 
 // Dequantization as MLX's `fp_qmv_fast` does it (fp4.h, fp8.h): every kernel below keeps its operand order, so each
 // output is the dense gather's bit for bit.
-pub const HEADER: [:0]const u8 =
-    \\inline float dq4(uint x) {
-    \\    return float(as_type<half>(ushort(((x & 7u) << 9) | ((x & 8u) << 12))) * 16384.0h);
-    \\}
-    \\inline float e8m0f(uint b) {
-    \\    return as_type<float>(b == 0u ? 0x400000u : b == 255u ? 0x7fc00000u : b << 23);
-    \\}
-;
+pub const HEADER = kernelSource("plugins/nemochonk/kernels/compact_header.metal");
 
 /// Per word of 8 channels, the channels any row of W2 gives a nonzero magnitude (bit j of the low byte).
-const MASKS_SOURCE: [:0]const u8 =
-    \\const uint wi = thread_position_in_grid.x, e = thread_position_in_grid.y;
-    \\auto col = w + size_t(e) * L * (I / 8) + wi;
-    \\uint acc = 0u;
-    \\for (uint r = 0; r < L; ++r) acc |= col[size_t(r) * (I / 8)] & 0x77777777u;
-    \\const uint nz = (acc | (acc >> 1) | (acc >> 2)) & 0x11111111u;
-    \\uint m = 0u;
-    \\for (uint j = 0; j < 8; ++j) m |= ((nz >> (4 * j)) & 1u) << j;
-    \\out[size_t(e) * (I / 8) + wi] = m;
-;
+pub const MASKS_SOURCE = kernelSource("plugins/nemochonk/kernels/compact_masks.metal");
 
 /// W2's live columns, gathered per row into the expert's block (`src[off[e] + rank]` the channel, -1 a pad).
-const PACK2_SOURCE: [:0]const u8 =
-    \\const uint wi = thread_position_in_grid.x, r = thread_position_in_grid.y, e = thread_position_in_grid.z;
-    \\const int base = off[e];
-    \\const uint words = uint(off[e + 1] - base) >> 3;
-    \\if (wi >= words) return;
-    \\auto row = w + (size_t(e) * L + r) * (I / 8);
-    \\uint word = 0u;
-    \\for (uint j = 0; j < 8; ++j) {
-    \\    const int c = src[base + 8 * wi + j];
-    \\    if (c >= 0) word |= ((row[c >> 3] >> ((c & 7) * 4)) & 0xfu) << (4 * j);
-    \\}
-    \\out[size_t(base) * (L / 8) + size_t(r) * words + wi] = word;
-;
+pub const PACK2_SOURCE = kernelSource("plugins/nemochonk/kernels/compact_pack2.metal");
 
 /// The compact W1 rows against the tokens' latents: one 8-row tile per threadgroup, the stock `fp_qmv_fast` lane
 /// layout and sums.
-pub const UP_SOURCE: [:0]const u8 =
-    \\const uint p = threadgroup_position_in_grid.z, lane = thread_index_in_simdgroup;
-    \\const uint row0 = threadgroup_position_in_grid.y * 8 + simdgroup_index_in_threadgroup * 4;
-    \\const uint e = ids[p];
-    \\const int base = off[e];
-    \\const size_t orow = size_t(p) * CAP + row0;
-    \\if (row0 >= uint(off[e + 1] - base)) {
-    \\    if (lane < 4) out[orow + lane] = bfloat(0.0f);
-    \\    return;
-    \\}
-    \\auto wp = w + size_t(base + row0) * (K / 8) + 2 * lane;
-    \\auto sp = s + size_t(base + row0) * (K / 32) + lane / 2;
-    \\auto xp = x + size_t(p / TOPK) * K + 16 * lane;
-    \\float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    \\for (uint k = 0; k < K / 512; ++k) {
-    \\    float v[16];
-    \\    for (uint j = 0; j < 16; ++j) v[j] = float(xp[512 * k + j]);
-    \\    for (uint r = 0; r < 4; ++r) {
-    \\        const uint w0 = wp[r * (K / 8) + 64 * k], w1 = wp[r * (K / 8) + 64 * k + 1];
-    \\        float accum = 0.0f;
-    \\        accum += (v[0] * dq4(w0) + v[1] * dq4(w0 >> 4) + v[2] * dq4(w0 >> 8) + v[3] * dq4(w0 >> 12));
-    \\        accum += (v[4] * dq4(w0 >> 16) + v[5] * dq4(w0 >> 20) + v[6] * dq4(w0 >> 24) + v[7] * dq4(w0 >> 28));
-    \\        accum += (v[8] * dq4(w1) + v[9] * dq4(w1 >> 4) + v[10] * dq4(w1 >> 8) + v[11] * dq4(w1 >> 12));
-    \\        accum += (v[12] * dq4(w1 >> 16) + v[13] * dq4(w1 >> 20) + v[14] * dq4(w1 >> 24) + v[15] * dq4(w1 >> 28));
-    \\        sums[r] += e8m0f(sp[r * (K / 32) + 16 * k]) * accum;
-    \\    }
-    \\}
-    \\for (uint r = 0; r < 4; ++r) {
-    \\    const float u = simd_sum(sums[r]);
-    \\    if (lane == 0) out[orow + r] = bfloat(u);
-    \\}
-;
+pub const UP_SOURCE = kernelSource("plugins/nemochonk/kernels/compact_up.metal");
 
 /// The compact W2 columns against the compact activations: a lane takes a span of 16 channels, rebuilds the span's
 /// dense 16 terms (a dead channel is an exact zero) from its mask, and skips it when none is live.
-pub const DOWN_SOURCE: [:0]const u8 =
-    \\const uint p = threadgroup_position_in_grid.z, lane = thread_index_in_simdgroup;
-    \\const uint row0 = threadgroup_position_in_grid.y * 8 + simdgroup_index_in_threadgroup * 4;
-    \\const uint e = ids[p];
-    \\const int base = off[e];
-    \\const uint words = uint(off[e + 1] - base) >> 3;
-    \\auto wb = w + size_t(base) * (N / 8) + size_t(row0) * words;
-    \\auto sb = s + (size_t(e) * N + row0) * (K / 32) + lane / 2;
-    \\auto spans = seg + size_t(e) * (K / 16);
-    \\auto hr = hc + size_t(p) * CAP;
-    \\float sums[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    \\for (uint k = 0; k < K / 512; ++k) {
-    \\    const uint span = spans[32 * k + lane];
-    \\    const uint mask = span >> 16, beg = span & 0xffffu;
-    \\    if (mask == 0u) continue;
-    \\    float a[16];
-    \\    uint t[16];
-    \\    uint n = 0u;
-    \\    #pragma unroll
-    \\    for (uint j = 0; j < 16; ++j) {
-    \\        const bool live = ((mask >> j) & 1u) != 0u;
-    \\        t[j] = n;
-    \\        a[j] = live ? float(hr[beg + n]) : 0.0f;
-    \\        n += live ? 1u : 0u;
-    \\    }
-    \\    const uint sh = (beg & 7u) * 4u;
-    \\    for (uint r = 0; r < 4; ++r) {
-    \\        auto wp = wb + size_t(r) * words + (beg >> 3);
-    \\        const uint w0 = wp[0], w1 = wp[1], w2 = wp[2];
-    \\        const uint lo = (w0 >> sh) | ((w1 << 1) << (31u - sh));
-    \\        const uint hi = (w1 >> sh) | ((w2 << 1) << (31u - sh));
-    \\        float d[16];
-    \\        #pragma unroll
-    \\        for (uint j = 0; j < 16; ++j) {
-    \\            const uint nib = t[j] < 8u ? (lo >> (4u * t[j])) : (hi >> (4u * (t[j] - 8u)));
-    \\            d[j] = ((mask >> j) & 1u) != 0u ? dq4(nib) : 0.0f;
-    \\        }
-    \\        float accum = 0.0f;
-    \\        accum += (a[0] * d[0] + a[1] * d[1] + a[2] * d[2] + a[3] * d[3]);
-    \\        accum += (a[4] * d[4] + a[5] * d[5] + a[6] * d[6] + a[7] * d[7]);
-    \\        accum += (a[8] * d[8] + a[9] * d[9] + a[10] * d[10] + a[11] * d[11]);
-    \\        accum += (a[12] * d[12] + a[13] * d[13] + a[14] * d[14] + a[15] * d[15]);
-    \\        sums[r] += e8m0f(sb[r * (K / 32) + 16 * k]) * accum;
-    \\    }
-    \\}
-    \\for (uint r = 0; r < 4; ++r) {
-    \\    const float u = simd_sum(sums[r]);
-    \\    if (lane == 0) out[size_t(p) * N + row0 + r] = bfloat(u);
-    \\}
-;
+pub const DOWN_SOURCE = kernelSource("plugins/nemochonk/kernels/compact_down.metal");
 
 /// The dense W1 rows and scales from the compact ones; a dead channel takes its expert's first row (W2's column
 /// there is zero). An expert `need` leaves at 0 is not written.
-const EXPAND1_SOURCE: [:0]const u8 =
-    \\const uint wi = thread_position_in_grid.x, c = thread_position_in_grid.y, e = thread_position_in_grid.z;
-    \\if (need[e] == 0) return;
-    \\const uint span = seg[size_t(e) * (I / 16) + (c >> 4)], bit = c & 15u;
-    \\const bool live = ((span >> 16) >> bit) & 1u;
-    \\const uint rank = live ? (span & 0xffffu) + popcount((span >> 16) & ((1u << bit) - 1u)) : 0u;
-    \\const size_t row = size_t(off[e]) + rank, dst = size_t(e) * I + c;
-    \\out_w[dst * (L / 8) + wi] = w1[row * (L / 8) + wi];
-    \\if (wi < L / 32) out_s[dst * (L / 32) + wi] = s1[row * (L / 32) + wi];
-;
+pub const EXPAND1_SOURCE = kernelSource("plugins/nemochonk/kernels/compact_expand1.metal");
 
 /// The dense W2 words from the compact blocks; a dead channel's nibble is +0.
-const EXPAND2_SOURCE: [:0]const u8 =
-    \\const uint wi = thread_position_in_grid.x, r = thread_position_in_grid.y, e = thread_position_in_grid.z;
-    \\if (need[e] == 0) return;
-    \\const uint span = seg[size_t(e) * (I / 16) + (wi >> 1)], half8 = (wi & 1u) * 8u;
-    \\const uint mask = (span >> 16) >> half8;
-    \\uint rank = (span & 0xffffu) + popcount((span >> 16) & ((1u << half8) - 1u));
-    \\const int base = off[e];
-    \\const uint words = uint(off[e + 1] - base) >> 3;
-    \\auto row = w2 + size_t(base) * (L / 8) + size_t(r) * words;
-    \\uint word = 0u;
-    \\for (uint j = 0; j < 8; ++j) {
-    \\    if (((mask >> j) & 1u) == 0u) continue;
-    \\    word |= ((row[rank >> 3] >> ((rank & 7u) * 4u)) & 0xfu) << (4 * j);
-    \\    ++rank;
-    \\}
-    \\out[(size_t(e) * L + r) * (I / 8) + wi] = word;
-;
+pub const EXPAND2_SOURCE = kernelSource("plugins/nemochonk/kernels/compact_expand2.metal");
 
 const Int = struct { name: [*:0]const u8, v: c_int };
 const Out = struct { shape: []const c_int, dt: mlx.mlx_dtype };
@@ -284,7 +152,6 @@ pub fn pack(s: mlx.mlx_stream, w1w: Array, w1s: Array, w2w: Array, w2s: Array) !
         !std.mem.eql(c_int, mlx.getShape(w2s), &.{ a[0], b[1], @divExact(a[1], 32) })) return null;
     const n_exp: usize = @intCast(a[0]);
     const inter: usize = @intCast(a[1]);
-    const lat: usize = @intCast(b[1]);
     const spans = inter / 16;
 
     var sc = Scope.init(gpa, s);
@@ -297,10 +164,9 @@ pub fn pack(s: mlx.mlx_stream, w1w: Array, w1s: Array, w2w: Array, w2s: Array) !
         if (mlx.mlx_array_data_uint8(top).?[0] == 255) return null;
     }
 
-    var masks: [1]Array = undefined;
-    try runOnce(&sc, try kernel("nemochonk_compact_masks", &.{"w"}, &.{"out"}, MASKS_SOURCE), &.{ .{ .name = "L", .v = ci(lat) }, .{ .name = "I", .v = ci(inter) } }, &.{.{ .shape = &.{ ci(n_exp), ci(inter / 8) }, .dt = .uint32 }}, .{ ci(inter / 8), ci(n_exp), 1 }, .{ 32, 1, 1 }, null, &.{w2w}, &masks);
-    try mlx.check(mlx.mlx_array_eval(masks[0]));
-    const mhost = mlx.mlx_array_data_uint32(masks[0]).?[0 .. n_exp * inter / 8];
+    const masks = try liveMasks(&sc, w2w);
+    try mlx.check(mlx.mlx_array_eval(masks));
+    const mhost = mlx.mlx_array_data_uint32(masks).?[0 .. n_exp * inter / 8];
 
     const off = try gpa.alloc(i32, n_exp + 1);
     defer gpa.free(off);
@@ -345,9 +211,8 @@ pub fn pack(s: mlx.mlx_stream, w1w: Array, w1s: Array, w2w: Array, w2s: Array) !
     const off_a = try sc.keep(mlx.mlx_array_new_data(off.ptr, &[_]c_int{ci(n_exp + 1)}, 1, .int32));
     const w1c = try sc.takeAxis(try sc.reshape(w1w, &.{ a[0] * a[1], a[2] }), rows_a, 0);
     const s1c = try sc.takeAxis(try sc.reshape(w1s, &.{ a[0] * a[1], @divExact(b[1], 32) }), rows_a, 0);
-    var w2c: [1]Array = undefined;
-    try runOnce(&sc, try kernel("nemochonk_compact_pack2", &.{ "w", "src", "off" }, &.{"out"}, PACK2_SOURCE), &.{ .{ .name = "L", .v = ci(lat) }, .{ .name = "I", .v = ci(inter) } }, &.{.{ .shape = &.{n_rows * ci(lat / 8) + 2}, .dt = .uint32 }}, .{ ci(cap / 8), ci(lat), ci(n_exp) }, .{ 32, 8, 1 }, 0, &.{ w2w, src_a, off_a }, &w2c);
-    const ev = mlx.mlx_vector_array_new_data(&[_]Array{ w1c, s1c, w2c[0] }, 3);
+    const w2c = try packW2(&sc, w2w, src_a, off_a, ci(cap));
+    const ev = mlx.mlx_vector_array_new_data(&[_]Array{ w1c, s1c, w2c }, 3);
     defer _ = mlx.mlx_vector_array_free(ev);
     try mlx.check(mlx.mlx_eval(ev));
 
@@ -359,8 +224,42 @@ pub fn pack(s: mlx.mlx_stream, w1w: Array, w1s: Array, w2w: Array, w2s: Array) !
     bank.seg = mlx.mlx_array_new_data(seg.ptr, &[_]c_int{ a[0], ci(spans) }, 2, .uint32);
     bank.w1 = sc.out(w1c);
     bank.s1 = sc.out(s1c);
-    bank.w2 = sc.out(w2c[0]);
+    bank.w2 = sc.out(w2c);
     return bank;
+}
+
+/// `[E, I / 8]` u32: per word of W2's 8 channels, the live ones (`MASKS_SOURCE`); `w2w` `[E, L, I / 8]`.
+pub fn liveMasks(sc: *Scope, w2w: Array) !Array {
+    const b = mlx.getShape(w2w);
+    var out: [1]Array = undefined;
+    try runOnce(sc, try kernel("nemochonk_compact_masks", &.{"w"}, &.{"out"}, MASKS_SOURCE), &.{ .{ .name = "L", .v = b[1] }, .{ .name = "I", .v = b[2] * 8 } }, &.{.{ .shape = &.{ b[0], b[2] }, .dt = .uint32 }}, .{ b[2], b[0], 1 }, .{ 32, 1, 1 }, null, &.{w2w}, &out);
+    return out[0];
+}
+
+/// The compact W2 blocks (`Bank.w2`) of `w2w` `[E, L, I / 8]`: `src` names each rank's channel (-1 a pad), `off` each
+/// expert's first rank, `cap` the widest expert.
+pub fn packW2(sc: *Scope, w2w: Array, src: Array, off: Array, cap: c_int) !Array {
+    const b = mlx.getShape(w2w);
+    const n_rows = mlx.getShape(src)[0];
+    var out: [1]Array = undefined;
+    try runOnce(sc, try kernel("nemochonk_compact_pack2", &.{ "w", "src", "off" }, &.{"out"}, PACK2_SOURCE), &.{ .{ .name = "L", .v = b[1] }, .{ .name = "I", .v = b[2] * 8 } }, &.{.{ .shape = &.{n_rows * @divExact(b[1], 8) + 2}, .dt = .uint32 }}, .{ @divExact(cap, 8), b[1], b[0] }, .{ 32, 8, 1 }, 0, &.{ w2w, src, off }, &out);
+    return out[0];
+}
+
+/// The dense W1 rows and their scales of the experts `need` (one byte an expert) flags.
+pub fn expandW1(sc: *Scope, bank: *const Bank, need: Array) ![2]Array {
+    const l = bank.latent;
+    var out: [2]Array = undefined;
+    try runOnce(sc, try kernel("nemochonk_compact_expand1", &.{ "w1", "s1", "seg", "off", "need" }, &.{ "out_w", "out_s" }, EXPAND1_SOURCE), &.{ .{ .name = "L", .v = l }, .{ .name = "I", .v = bank.inter } }, &.{ .{ .shape = &.{ bank.n_exp, bank.inter, @divExact(l, 8) }, .dt = .uint32 }, .{ .shape = &.{ bank.n_exp, bank.inter, @divExact(l, 32) }, .dt = .uint8 } }, .{ @divExact(l, 8), bank.inter, bank.n_exp }, .{ 32, 8, 1 }, null, &.{ bank.w1, bank.s1, bank.seg, bank.off, need }, &out);
+    return out;
+}
+
+/// The dense W2 words of the experts `need` flags.
+pub fn expandW2(sc: *Scope, bank: *const Bank, need: Array) !Array {
+    const i = @divExact(bank.inter, 8);
+    var out: [1]Array = undefined;
+    try runOnce(sc, try kernel("nemochonk_compact_expand2", &.{ "w2", "seg", "off", "need" }, &.{"out"}, EXPAND2_SOURCE), &.{ .{ .name = "L", .v = bank.latent }, .{ .name = "I", .v = bank.inter } }, &.{.{ .shape = &.{ bank.n_exp, bank.latent, i }, .dt = .uint32 }}, .{ i, bank.latent, bank.n_exp }, .{ 32, 8, 1 }, null, &.{ bank.w2, bank.seg, bank.off, need }, &out);
+    return out[0];
 }
 
 const UpKey = struct { pairs: c_int, cap: c_int, k: c_int, topk: c_int };
@@ -432,17 +331,11 @@ fn routedFlags(sc: *Scope, ids: Array, n_exp: c_int) !Array {
 
 /// Only the experts `picks` (the call's expert ids) names are written: the only ones a gather over them reads.
 pub fn expand(sc: *Scope, bank: *const Bank, picks: Array) !Dense {
-    const e: usize = @intCast(bank.n_exp);
-    const l: usize = @intCast(bank.latent);
-    const i: usize = @intCast(bank.inter);
-    const ints: []const Int = &.{ .{ .name = "L", .v = bank.latent }, .{ .name = "I", .v = bank.inter } };
     const need = try routedFlags(sc, picks, bank.n_exp);
-    var w1: [2]Array = undefined;
-    try runOnce(sc, try kernel("nemochonk_compact_expand1", &.{ "w1", "s1", "seg", "off", "need" }, &.{ "out_w", "out_s" }, EXPAND1_SOURCE), ints, &.{ .{ .shape = &.{ bank.n_exp, bank.inter, ci(l / 8) }, .dt = .uint32 }, .{ .shape = &.{ bank.n_exp, bank.inter, ci(l / 32) }, .dt = .uint8 } }, .{ ci(l / 8), ci(i), ci(e) }, .{ 32, 8, 1 }, null, &.{ bank.w1, bank.s1, bank.seg, bank.off, need }, &w1);
-    var w2: [1]Array = undefined;
-    try runOnce(sc, try kernel("nemochonk_compact_expand2", &.{ "w2", "seg", "off", "need" }, &.{"out"}, EXPAND2_SOURCE), ints, &.{.{ .shape = &.{ bank.n_exp, bank.latent, ci(i / 8) }, .dt = .uint32 }}, .{ ci(i / 8), ci(l), ci(e) }, .{ 32, 8, 1 }, null, &.{ bank.w2, bank.seg, bank.off, need }, &w2);
+    const w1 = try expandW1(sc, bank, need);
+    const w2 = try expandW2(sc, bank, need);
     engage(1, "a wide batch rebuilds the dense experts it routes to");
-    return .{ .w1 = w1[0], .s1 = w1[1], .w2 = w2[0] };
+    return .{ .w1 = w1[0], .s1 = w1[1], .w2 = w2 };
 }
 
 // ── Tests ──
