@@ -34,6 +34,19 @@ const Finish = struct {
     details: ?[]const u8 = null,
 };
 
+/// The two halves of the request-invariant chunk frame, written ONCE for
+/// `writeSSEChunk` and `ChunkFramer.init` alike — both emitters share these
+/// literals, so the head cannot drift. `chunk_head_fmt` carries the `data: `
+/// SSE prefix because the framer composes the whole event; the one-shot
+/// writer slices it off at comptime. `created` stays a per-chunk argument:
+/// the framer re-reads the clock per event exactly as `sendSSEChunk` did.
+const chunk_head_fmt =
+    \\data: {{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":
+;
+const chunk_mid_fmt =
+    \\,"model":"{s}","system_fingerprint":"mlx-serve","choices":[{{"index":0,"delta":{{
+;
+
 fn writeSSEChunk(
     w: *std.Io.Writer,
     chat_id: i64,
@@ -45,10 +58,24 @@ fn writeSSEChunk(
     timings_json: ?[]const u8,
     extras: ChunkExtras,
 ) std.Io.Writer.Error!void {
-    try w.print(
-        \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","system_fingerprint":"mlx-serve","choices":[{{"index":0,"delta":{{
-    , .{ chat_id, created, model_name });
+    try w.print(chunk_head_fmt["data: ".len..], .{chat_id});
+    try w.print("{d}", .{created});
+    try w.print(chunk_mid_fmt, .{model_name});
+    try writeDeltaAndTail(w, delta, finish, usage_json, timings_json, extras);
+}
 
+/// Everything after `"delta":{` — the delta fields, then the choice tail
+/// (`finish_reason`, sibling `logprobs`), `usage`, optional `timings`, and
+/// the closing `}`. Shared by `writeSSEChunk` and `ChunkFramer` so the two
+/// emit paths cannot drift apart byte-wise.
+fn writeDeltaAndTail(
+    w: *std.Io.Writer,
+    delta: DeltaFields,
+    finish: ?Finish,
+    usage_json: ?[]const u8,
+    timings_json: ?[]const u8,
+    extras: ChunkExtras,
+) std.Io.Writer.Error!void {
     var need_comma = false;
 
     if (delta.role) |role| {
@@ -135,6 +162,119 @@ pub fn sendSSEChunk(
     try stream.writeAllNoFlush("\n\n");
     try stream.flush();
 }
+
+/// A streaming request's invariant chunk frame. `chatcmpl-<id>`, the model
+/// name, the fingerprint and the `"delta":{` head are the same bytes on every
+/// token's event, so they are rendered ONCE here; `send` then composes the
+/// whole `data: …\n\n` event in one reused buffer and writes it in a single
+/// call — byte-identical to `sendSSEChunk` per event, without the per-token
+/// format pass, allocator setup or the three separate stream writes.
+pub const ChunkFramer = struct {
+    allocator: std.mem.Allocator,
+    /// `data: {"id":"chatcmpl-<id>","object":"chat.completion.chunk","created":`
+    head: []u8,
+    /// `,"model":"<m>","system_fingerprint":"mlx-serve","choices":[{"index":0,"delta":{`
+    mid: []u8,
+    /// Chunk scratch; `clearRetainingCapacity` keeps the stream's high-water
+    /// allocation across tokens instead of a fresh buffer per event.
+    out: std.Io.Writer.Allocating,
+
+    pub fn init(allocator: std.mem.Allocator, chat_id: i64, model_name: []const u8) !ChunkFramer {
+        var framer: ChunkFramer = .{
+            .allocator = allocator,
+            .head = &.{},
+            .mid = &.{},
+            .out = .init(allocator),
+        };
+        errdefer framer.deinit();
+        try framer.out.writer.print(chunk_head_fmt, .{chat_id});
+        framer.head = try framer.out.toOwnedSlice();
+        try framer.out.writer.print(chunk_mid_fmt, .{model_name});
+        framer.mid = try framer.out.toOwnedSlice();
+        return framer;
+    }
+
+    pub fn deinit(self: *ChunkFramer) void {
+        self.allocator.free(self.head);
+        self.allocator.free(self.mid);
+        self.out.deinit();
+    }
+
+    /// One `data: <chunk>\n\n` event, byte-identical to `sendSSEChunk`'s.
+    pub fn send(
+        self: *ChunkFramer,
+        stream: *Conn,
+        delta: DeltaFields,
+        finish: ?Finish,
+        usage_json: ?[]const u8,
+        timings_json: ?[]const u8,
+        extras: ChunkExtras,
+    ) !void {
+        self.out.clearRetainingCapacity();
+        const w = &self.out.writer;
+        w.writeAll(self.head) catch return error.OutOfMemory;
+        w.print("{d}", .{nowSecs(stream.io)}) catch return error.OutOfMemory;
+        w.writeAll(self.mid) catch return error.OutOfMemory;
+        writeDeltaAndTail(w, delta, finish, usage_json, timings_json, extras) catch return error.OutOfMemory;
+        w.writeAll("\n\n") catch return error.OutOfMemory;
+        const event = self.out.written();
+        logHttpSseData(event["data: ".len .. event.len - "\n\n".len]);
+        try stream.writeAllNoFlush(event);
+        try stream.flush();
+        // A one-off large chunk (big tool-call args) must not pin the stream's
+        // scratch at its peak — drop back to the old 4 KiB stack budget.
+        if (self.out.writer.buffer.len > 4096) self.out.shrinkRetainingCapacity(4096);
+    }
+};
+
+/// The `/v1/completions` twin of `ChunkFramer`: its `created` is bound once
+/// per stream, so the entire head up to the JSON `text` value is
+/// request-invariant and renders once. `send` emits the same bytes the
+/// loop's inline writer produced: `data: ` + head + escaped text +
+/// `,"logprobs":<lp>,"finish_reason":null}]}` + `\n\n` in one stream write.
+pub const TextChunkFramer = struct {
+    allocator: std.mem.Allocator,
+    /// `data: {"id":"cmpl-<id>","object":"text_completion.chunk","created":<ts>,
+    /// "model":"<m>","system_fingerprint":"mlx-serve","choices":[{"index":0,"text":`
+    head: []u8,
+    /// Chunk scratch, kept across tokens.
+    out: std.Io.Writer.Allocating,
+
+    pub fn init(allocator: std.mem.Allocator, cmpl_id: i64, created: i64, model_name: []const u8) !TextChunkFramer {
+        var framer: TextChunkFramer = .{
+            .allocator = allocator,
+            .head = &.{},
+            .out = .init(allocator),
+        };
+        errdefer framer.deinit();
+        try framer.out.writer.print(
+            \\data: {{"id":"cmpl-{d}","object":"text_completion.chunk","created":{d},"model":"{s}","system_fingerprint":"mlx-serve","choices":[{{"index":0,"text":
+        , .{ cmpl_id, created, model_name });
+        framer.head = try framer.out.toOwnedSlice();
+        return framer;
+    }
+
+    pub fn deinit(self: *TextChunkFramer) void {
+        self.allocator.free(self.head);
+        self.out.deinit();
+    }
+
+    /// `lp_field` is the already-rendered `logprobs` VALUE (`{...}` or the
+    /// literal `null`) — OpenAI sends `null`, never an absent key.
+    pub fn send(self: *TextChunkFramer, stream: *Conn, token_text: []const u8, lp_field: []const u8) !void {
+        self.out.clearRetainingCapacity();
+        const w = &self.out.writer;
+        w.writeAll(self.head) catch return error.OutOfMemory;
+        writeJsonString(w, token_text) catch return error.OutOfMemory;
+        w.print(",\"logprobs\":{s},\"finish_reason\":null}}]}}", .{lp_field}) catch return error.OutOfMemory;
+        w.writeAll("\n\n") catch return error.OutOfMemory;
+        const event = self.out.written();
+        logHttpSseData(event["data: ".len .. event.len - "\n\n".len]);
+        try stream.writeAllNoFlush(event);
+        try stream.flush();
+        if (self.out.writer.buffer.len > 4096) self.out.shrinkRetainingCapacity(4096);
+    }
+};
 
 /// The `stream_options.include_usage` chunk: OpenAI's shape is an EMPTY
 /// `choices` array beside the usage object — no delta, no finish_reason, no
@@ -342,5 +482,119 @@ test "sendSSEChunk and sendSSEUsageChunk: zero heap allocations on normal chunks
         var parsed = try std.json.parseFromSlice(std.json.Value, a, raw["data: ".len .. raw.len - 2], .{});
         defer parsed.deinit();
         try testing.expectEqualStrings(&big, parsed.value.object.get("choices").?.array.items[0].object.get("delta").?.object.get("content").?.string);
+    }
+}
+
+test "ChunkFramer emits byte-identical events to sendSSEChunk across every field combination" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const capture = @import("../media_jobs/plugin/test_conn.zig").capture;
+
+    const Case = struct {
+        delta: DeltaFields,
+        finish: ?Finish,
+        usage_json: ?[]const u8,
+        timings_json: ?[]const u8,
+        extras: ChunkExtras,
+    };
+    const cases = [_]Case{
+        .{ .delta = .{ .role = "assistant", .content = "" }, .finish = null, .usage_json = null, .timings_json = null, .extras = .{} },
+        .{ .delta = .{ .role = null, .content = "hi \"q\"\n héllo " }, .finish = null, .usage_json = null, .timings_json = null, .extras = .{} },
+        .{ .delta = .{ .role = null, .content = "tok" }, .finish = null, .usage_json = null, .timings_json = null, .extras = .{ .logprobs_json = "{\"content\":[{\"token\":\"tok\"}]}" } },
+        .{ .delta = .{ .role = null, .content = null, .reasoning_content = "thinking <tag>" }, .finish = null, .usage_json = null, .timings_json = null, .extras = .{} },
+        .{ .delta = .{ .role = null, .content = null, .tool_calls_json = "[{\"id\":\"c1\"}]" }, .finish = null, .usage_json = null, .timings_json = null, .extras = .{} },
+        .{ .delta = .{ .role = null, .content = null }, .finish = .{ .reason = "stop", .details = "repetition_loop" }, .usage_json = null, .timings_json = null, .extras = .{} },
+        .{ .delta = .{ .role = null, .content = null }, .finish = .{ .reason = "length" }, .usage_json = null, .timings_json = "{\"predicted_n\":5}", .extras = .{} },
+        .{ .delta = .{ .role = "assistant", .content = "x", .reasoning_content = "r", .tool_calls_json = "[]" }, .finish = .{ .reason = "tool_calls" }, .usage_json = "{\"prompt_tokens\":1}", .timings_json = null, .extras = .{ .logprobs_json = "{\"content\":[]}" } },
+    };
+
+    // `created` is the real clock; normalize it so a second boundary between
+    // the two sends can't flake the byte compare.
+    const normCreated = struct {
+        fn f(al: std.mem.Allocator, bytes: []const u8) ![]u8 {
+            var out = try al.dupe(u8, bytes);
+            const key = "\"created\":";
+            const i = std.mem.indexOf(u8, out, key).? + key.len;
+            var j = i;
+            while (j < out.len and out[j] >= '0' and out[j] <= '9') : (j += 1) out[j] = '0';
+            return out;
+        }
+    }.f;
+
+    var framer: ChunkFramer = try .init(a, 42, "m/test");
+    defer framer.deinit();
+    for (cases) |c| {
+        const raw_ref = try capture(a, struct {
+            fn run(conn: *Conn, cc: Case) !void {
+                try sendSSEChunk(testing.failing_allocator, conn, 42, "m/test", cc.delta, cc.finish, cc.usage_json, cc.timings_json, cc.extras);
+            }
+        }.run, .{c});
+        defer a.free(raw_ref);
+        const raw_new = try capture(a, struct {
+            fn run(conn: *Conn, f: *ChunkFramer, cc: Case) !void {
+                try f.send(conn, cc.delta, cc.finish, cc.usage_json, cc.timings_json, cc.extras);
+            }
+        }.run, .{ &framer, c });
+        defer a.free(raw_new);
+        const ref_norm = try normCreated(a, raw_ref);
+        defer a.free(ref_norm);
+        const new_norm = try normCreated(a, raw_new);
+        defer a.free(new_norm);
+        try testing.expectEqualStrings(ref_norm, new_norm);
+    }
+}
+
+test "TextChunkFramer emits byte-identical events to the completions chunk writer" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const capture = @import("../media_jobs/plugin/test_conn.zig").capture;
+
+    // The writer completions.zig's token loop ran per chunk, verbatim.
+    const RefWrite = struct {
+        fn write(w: *std.Io.Writer, id: i64, created: i64, model: []const u8, text: []const u8, lp: []const u8) std.Io.Writer.Error!void {
+            try w.print(
+                \\{{"id":"cmpl-{d}","object":"text_completion.chunk","created":{d},"model":"{s}","system_fingerprint":"mlx-serve","choices":[{{"index":0,"text":
+            , .{ id, created, model });
+            try writeJsonString(w, text);
+            try w.print(",\"logprobs\":{s},\"finish_reason\":null}}]}}", .{lp});
+        }
+    };
+    const sendRef = struct {
+        fn f(al: std.mem.Allocator, conn: *Conn, id: i64, created: i64, model: []const u8, text: []const u8, lp: []const u8) !void {
+            var stack_buf: [4096]u8 = undefined;
+            var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, al);
+            var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
+            defer out.deinit();
+            RefWrite.write(&out.writer, id, created, model, text, lp) catch return error.OutOfMemory;
+            const chunk = out.written();
+            logHttpSseData(chunk);
+            try conn.writeAllNoFlush("data: ");
+            try conn.writeAllNoFlush(chunk);
+            try conn.writeAllNoFlush("\n\n");
+            try conn.flush();
+        }
+    }.f;
+
+    var framer: TextChunkFramer = try .init(a, 7, 1_700_000_000, "m/test");
+    defer framer.deinit();
+    const cases = [_][2][]const u8{
+        .{ "tok", "null" },
+        .{ "hi \"q\"\n héllo ", "{\"content\":[]}" },
+        .{ "\xC3\xA9 end", "null" },
+    };
+    for (cases) |c| {
+        const raw_ref = try capture(a, struct {
+            fn run(conn: *Conn, al: std.mem.Allocator, text: []const u8, lp: []const u8) !void {
+                try sendRef(al, conn, 7, 1_700_000_000, "m/test", text, lp);
+            }
+        }.run, .{ a, c[0], c[1] });
+        defer a.free(raw_ref);
+        const raw_new = try capture(a, struct {
+            fn run(conn: *Conn, f: *TextChunkFramer, text: []const u8, lp: []const u8) !void {
+                try f.send(conn, text, lp);
+            }
+        }.run, .{ &framer, c[0], c[1] });
+        defer a.free(raw_new);
+        try testing.expectEqualStrings(raw_ref, raw_new);
     }
 }
