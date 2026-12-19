@@ -9,6 +9,7 @@ const lint = @import("build/lint.zig");
 const linux = @import("build/linux.zig");
 const macos = @import("build/macos.zig");
 const plugins = @import("build/plugins.zig");
+const routes_build = @import("build/routes.zig");
 const standalone = @import("build/standalone.zig");
 
 comptime {
@@ -46,8 +47,9 @@ pub fn build(b: *std.Build) void {
     const linux_or_windows = target.result.os.tag == .linux or target.result.os.tag == .windows;
     const plugin_names = plugins.generate(b, if (linux_or_windows) units_opt orelse false else units);
 
-    // `lint`, `lint-test`, `unit-closure`.
+    // `lint`, `lint-test`, `unit-closure`, `routes-json`.
     lint.add(b);
+    routes_build.add(b);
     // The macOS SDK and webp; on a macOS target, webp's version and the staged mlx are checked here, for every step.
     const host = config.Host.init(b, target);
     // `preview-test`: the hermetic JPEG / Latent2RGB tests, the only graph a Linux Cloud Agent can build. Native query:
