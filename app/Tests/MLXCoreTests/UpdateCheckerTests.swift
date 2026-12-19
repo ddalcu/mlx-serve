@@ -374,6 +374,19 @@ final class UpdateCheckerTests: XCTestCase {
         }
     }
 
+    /// An install asked for while a check is in flight must leave the check
+    /// alone rather than switch the phase to `.downloading` under it.
+    @MainActor
+    func testInstallDoesNotRunDuringACheck() async throws {
+        let update = try XCTUnwrap(try UpdateChecker.findUpdate(
+            inReleaseJSON: releaseJSON(tag: "v99.1.0"), currentVersion: "0.0.0"))
+        let checker = UpdateChecker()
+        checker.available = update
+        checker.phase = .checking
+        await checker.downloadAndInstall()
+        XCTAssertEqual(checker.phase, .checking)
+    }
+
     @MainActor
     private func withStubbedRelease(status: Int, body: Data, _ run: () async throws -> Void) async throws {
         let keys = [UpdateChecker.lastCheckKey, UpdateChecker.lastReleaseKey]
