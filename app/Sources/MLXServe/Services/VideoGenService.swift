@@ -82,6 +82,16 @@ final class VideoGenService: ObservableObject {
         return false
     }
 
+    /// The finished clip a phase names, or nil while there is nothing to play.
+    ///
+    /// The ONE place the pane decides which clip is loaded: it runs on a
+    /// phase change AND on appear, because this service keeps `.completed`
+    /// across navigation while the pane, and its player, unmount with it.
+    nonisolated static func completedOutputURL(_ phase: Phase) -> URL? {
+        guard case .completed(let path) = phase else { return nil }
+        return URL(fileURLWithPath: path)
+    }
+
     init(videosRoot: String = MediaStorage.videosRoot) {
         self.videosRoot = videosRoot
         loadRecent()
