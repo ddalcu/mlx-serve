@@ -292,6 +292,8 @@ fn requantizeDenseMtpHead(allocator: std.mem.Allocator, config: ModelConfig, wei
 pub fn loadQwen4Mtp(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights, name_buf: *[256]u8, s: mlx.mlx_stream) !?Qwen4Mtp {
     const mtp_prefix = headPrefix(weights) orelse return null;
     var mcfg = config;
+    // The MTP head's routed experts stay resident even when the trunk streams (`stream_experts`), so keep its bank views.
+    mcfg.stream_experts_override = null;
     mcfg.weight_prefix = mtp_prefix;
     mcfg.num_hidden_layers = 1;
     mcfg.full_attention_interval = 1; // layer 0 is the full-attention layer
@@ -1511,6 +1513,10 @@ pub fn qwen4BuildDraftRerank(self: *Trunk) bool {
     const m = &(self.qwen4_mtp orelse return false);
     if (m.rerank_tried) return m.rerank != null;
     m.rerank_tried = true;
+    // The coarse head rescales rows of lm_head_w gathered directly — an
+    // attached lm_head LoRA never reaches it (forward.zig applies the
+    // adapter in lmHeadProject only). Keep the full adapted readout.
+    if (self.lm_head_lora.at.ctx != null) return false;
     const io = std.Io.Threaded.global_single_threaded.io();
     const t0 = std.Io.Timestamp.now(io, .awake);
     const bits: u32 = @import("config.zig").QWEN4_DRAFT_HEAD_BITS;

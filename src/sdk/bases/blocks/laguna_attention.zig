@@ -6,6 +6,7 @@
 //! no decode-attn-quant side copies), sdk/blocks/attention/sinks.zig (`sinkAttnSlots`, `sinkAttnCore`,
 //! `sinkCacheUpdate`).
 
+const std = @import("std");
 const abi = @import("../../../abi/plugin.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const ops = @import("../../../mlx/ops.zig");
@@ -32,6 +33,11 @@ const Geo = da.Geo;
 
 const perm = [_]c_int{ 0, 2, 1, 3 };
 const MAX_SLOTS = @import("slot_reads.zig").MAX_SLOTS;
+/// The wide arm's live-KV ceiling: past it the arm declines and the composed
+/// chain serves — the wider dispatch stops paying once the KV is long. A
+/// conservative bound, not a measured crossover; the solo arm fuses at any
+/// length, as main always did.
+const fused_wide_max_kv: c_int = 4096;
 
 pub const Options = struct {
     /// `softplus(gate(x))` per head multiplies the attention output before o_proj.
@@ -87,17 +93,53 @@ pub fn LagunaAttention(comptime opts: Options) type {
             const s = c.rows;
             const yarn = geo.freqs.ctx != null;
             const q_proj = try w.q.forward(g, x);
-            if (c.mode != .batched_rows and s == 1 and geo.head_dim == 128 and qk_norm_rope.qkNormRopeFusedEnabled()) fused: {
+            const rows_total: c_int = if (c.mode == .batched_rows) c.slots * s else s;
+            // NoPE stays on the solo narrow arm: the wide kernel types `angles` from the bound
+            // array and only reads it when j < RD, so the bf16 stand-in compiles at rd 0 there
+            // but not here — wider nope rows keep the composed chain.
+            var kv_live: c_int = @as(c_int, @intCast(c.offset())) + s;
+            if (c.mode == .batched_rows) {
+                kv_live = s;
+                for (c.positions) |p| kv_live = @max(kv_live, @as(c_int, @intCast(p)) + s);
+            }
+            const solo_row = s == 1 and c.mode != .batched_rows;
+            // The solo arm's narrow kernel fuses at any KV length (main did);
+            // the ceiling only bounds the wide dispatch's angles table.
+            const arm_ok = geo.head_dim == 128 and rows_total <= qk_norm_rope.fused_wide_max_rows and
+                (solo_row or kv_live <= fused_wide_max_kv) and (!geo.nope or solo_row);
+            if (arm_ok and qk_norm_rope.qkNormRopeFusedEnabled()) fused: {
                 const k_proj = try w.k.forward(g, x);
                 const ms: ?Array = if (yarn) try c.castOnce(if (w.mscale.ctx != null) w.mscale else break :fused, ops.dtype(q_proj)) else null;
                 // A NoPE layer runs the norm alone at rd 0; q_norm stands in for the unread angles.
-                const angles = if (geo.nope) w.q_norm else qk_rope.angles(c, null, 0, geo.rope_dims, ropeBase(geo), geo.freqs, @intCast(c.offset()), 1, 1.0, 1.0) catch break :fused;
-                const pair = (qk_norm_rope.fusedQkNormRope(g.s, q_proj, k_proj, w.q_norm, w.k_norm, angles, if (geo.nope) null else ms, c.shared.eps_arr, geo.heads, geo.kv_heads, if (geo.nope) 0 else geo.rope_dims) catch null) orelse break :fused;
-                const q = g.adopt(pair[0]) catch |e| {
-                    _ = mlx.mlx_array_free(pair[1]);
+                // Solo rows take the scalar-offset table; batched rows take per-slot offsets (slot
+                // i's row j sits at offsets[i]+j) — same table ropeDyn stamps the real tensor with.
+                var angles: Array = undefined;
+                if (geo.nope) {
+                    angles = w.q_norm;
+                } else if (c.mode == .batched_rows) {
+                    const offs = (try qk_rope.dynOffsets(c, MAX_SLOTS)) orelse break :fused;
+                    angles = (try qk_rope.dynAngles(c, geo.rope_dims, ropeBase(geo), geo.freqs, offs, 1.0)) orelse break :fused;
+                } else {
+                    angles = qk_rope.angles(c, null, 0, geo.rope_dims, ropeBase(geo), geo.freqs, @intCast(c.offset()), s, 1.0, 1.0) catch break :fused;
+                }
+                const pair: ?[2]Array = if (solo_row)
+                    (qk_norm_rope.fusedQkNormRope(g.s, q_proj, k_proj, w.q_norm, w.k_norm, angles, if (geo.nope) null else ms, c.shared.eps_arr, geo.heads, geo.kv_heads, if (geo.nope) 0 else geo.rope_dims) catch null)
+                else blk: {
+                    const q_flat = try g.reshape(q_proj, &.{ 1, rows_total, geo.heads * geo.head_dim });
+                    const k_flat = try g.reshape(k_proj, &.{ 1, rows_total, geo.kv_heads * geo.head_dim });
+                    break :blk (qk_norm_rope.fusedQkNormRope128Wide(g.s, q_flat, k_flat, w.q_norm, w.k_norm, angles, if (geo.nope) null else ms, c.shared.eps_arr, geo.heads, geo.kv_heads, rows_total, if (geo.nope) 0 else geo.rope_dims) catch null);
+                };
+                if (pair == null) break :fused;
+                const q = g.adopt(pair.?[0]) catch |e| {
+                    _ = mlx.mlx_array_free(pair.?[1]);
                     return e;
                 };
-                return .{ q, try g.adopt(pair[1]) };
+                const k = try g.adopt(pair.?[1]);
+                if (c.mode == .batched_rows) return .{
+                    try da.dynRows(g, q, geo.heads, c.slots, s, geo.head_dim),
+                    try da.dynRows(g, k, geo.kv_heads, c.slots, s, geo.head_dim),
+                };
+                return .{ q, k };
             }
             const k_proj = try w.k.forward(g, x);
             var q = try headsRoped(c, q_proj, w.q_norm, geo.heads, geo);

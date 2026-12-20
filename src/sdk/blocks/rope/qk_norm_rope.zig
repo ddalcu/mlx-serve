@@ -556,6 +556,22 @@ pub fn fusedQkNormRope256(
     return outs;
 }
 
+/// The wide fused arm's row ceiling: one dispatch covers `seq` rows total
+/// (verify's S, batched's n*s, laguna's rows_total). Every arm's gate reads
+/// this — the kernels share the limit.
+pub const fused_wide_max_rows: c_int = 32;
+
+/// The decline list every wide fused arm's gate shares — head dim, row count,
+/// and the norm/NoPE/mrope facts: a NoPE, scaled or NTK layer stays composed,
+/// and the dispatch never exceeds `fused_wide_max_rows`. `geo` is any struct
+/// with the four fields; each site's own extras (norms bound, v stage, src,
+/// tree, mrope, laguna's NoPE-solo, YaRN-mscale and live-KV arms) stay at the
+/// gate.
+pub fn wideArmOk(comptime head_dim: c_int, geo: anytype, rows_total: c_int) bool {
+    return geo.head_dim == head_dim and rows_total <= fused_wide_max_rows and
+        !geo.nope and geo.mscale == 1.0 and geo.ntk == null;
+}
+
 /// Q+K convenience wrapper over `fusedQkNormRope256` for batched decode/verify
 /// (`batch` in `1..MAX_BATCH_ROWS`, `seq` in `1..32`, `angles` `[B*S*RD]` / `[B*S, RD]` / `[B, S, RD]`).
 pub fn fusedQkNormRope256Batched(

@@ -172,6 +172,7 @@ assert len(s)>=2 and s[0]['text'].endswith('.'), s
 assert all(0<=x['start']<=x['end']<=d for x in s+w), 'a time outside the clip'
 assert all(a['end']<=b['start'] for a,b in zip(s,s[1:])), 'segments overlap'
 assert all(a['start']<=b['start'] for a,b in zip(w,w[1:])), 'words go back in time'
+assert all('confidence' not in x for x in w), w
 assert w[0]['word']=='The' and w[-1]['word'] in ('Zig','zig'), w
 assert len(w)==len(v['text'].split()), (len(w), v['text'])
 " || { echo "FAIL: verbose_json word times: $V"; exit 1; }

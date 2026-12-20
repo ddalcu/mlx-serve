@@ -46,6 +46,8 @@ pub const Timed = struct {
     end: f64,
     /// The Sortformer column the word's speaker maps to, -1 for none.
     speaker: i32,
+    /// Geometric mean of the written labels' posteriors, zero when there is no path.
+    confidence: f64 = 0,
     /// No legal path through its stream: the word sits where the previous one ended.
     failed: bool = false,
 };
@@ -87,25 +89,28 @@ pub fn alignWords(a: std.mem.Allocator, lp: []const f32, frames: usize, cols: us
         for (activity, prior) |x, *pr| pr.* = p.speaker_logprob_weight * @log(@max(x, p.epsilon));
         const path = try bandedSearch(w, lp, cols, st.labels, positions.items, prior, greedy);
         // Which frames each word of the stream owns on the path.
-        const first = try w.alloc(i64, st.n_words);
-        const last = try w.alloc(i64, st.n_words);
-        @memset(first, -1);
-        @memset(last, -1);
+        const Span = struct { first: usize = 0, last: usize = 0, count: usize = 0, log_sum: f64 = 0 };
+        const spans = try w.alloc(Span, st.n_words);
+        @memset(spans, .{});
         if (path) |states| {
             for (states, positions.items) |state, frame| {
                 const wi = st.state_word[@intCast(state)];
                 if (wi < 0) continue;
-                const k: usize = @intCast(wi);
-                if (first[k] < 0) first[k] = frame;
-                last[k] = frame;
+                const span = &spans[@intCast(wi)];
+                if (span.count == 0) span.first = frame;
+                span.last = frame;
+                // Only the written label's acoustic evidence, without the speaker prior or intervening blanks.
+                span.log_sum += lp[frame * cols + st.labels[state]];
+                span.count += 1;
             }
         }
-        for (st.word_idx, 0..) |gi, k| {
+        for (st.word_idx, spans) |gi, span| {
             out[gi].speaker = col;
-            if (path == null or first[k] < 0) continue;
-            const start = @as(f64, @floatFromInt(first[k])) * step;
-            const end = @min(@as(f64, @floatFromInt(last[k] + 1)) * step, start + p.maximum_token_len);
-            out[gi] = .{ .start = start, .end = end, .speaker = col, .failed = false };
+            if (span.count == 0) continue;
+            const start = @as(f64, @floatFromInt(span.first)) * step;
+            const end = @min(@as(f64, @floatFromInt(span.last + 1)) * step, start + p.maximum_token_len);
+            const mean = span.log_sum / @as(f64, @floatFromInt(span.count));
+            out[gi] = .{ .start = start, .end = end, .speaker = col, .failed = false, .confidence = @exp(@min(mean, 0)) };
         }
     }
     // A word with no path stands where the one before it ends.
@@ -694,4 +699,42 @@ test "ctc_align: the assignment maximizes the similarity (rows or columns in sur
     // 3 rows over 2 columns: one row is left out.
     try assign(arena.allocator(), &.{ 0.9, 0.1, 0.8, 0.7, 0.1, 0.2 }, 3, 2, out[0..3]);
     try testing.expectEqualSlices(i32, &.{ 0, 1, -1 }, out[0..3]);
+}
+
+test "acoustic confidence: the written label even against a confident rival, zero for an unreachable word" {
+    const a = testing.allocator;
+    const lp = [_]f32{ @log(0.01), @log(0.02), @log(0.97) };
+    const words = [_]Word{.{ .tag = -1, .tokens = &.{1} }};
+    const timed = try alignWords(a, &lp, 1, 3, &words, null, 0.04, .{});
+    defer a.free(timed);
+    try testing.expectApproxEqAbs(@as(f64, 0.02), timed[0].confidence, 1e-7);
+    const silent = Speakers{ .rows = &.{0}, .count = 1, .n_rows = 1, .diar = &.{0}, .diar_frames = 1, .duration = 0.04 };
+    const failed = try alignWords(a, &lp, 1, 3, &words, silent, 0.04, .{});
+    defer a.free(failed);
+    try testing.expect(failed[0].failed);
+    try testing.expectEqual(0, failed[0].confidence);
+}
+
+test "acoustic confidence: forced posteriors across repeated labels and blanks" {
+    const a = testing.allocator;
+    const fixture = try std.json.parseFromSlice(struct {
+        log_probs: [9][4]f64,
+        posterior: [3]f64,
+    }, a, @embedFile("fixtures/ctc_confidence.json"), .{});
+    defer fixture.deinit();
+    const f = fixture.value;
+    var lp: [9 * 4]f32 = undefined;
+    for (f.log_probs, 0..) |row, i| {
+        for (row, 0..) |x, j| lp[i * 4 + j] = @floatCast(x);
+    }
+    const words = [_]Word{
+        .{ .tag = -1, .tokens = &.{ 1, 2 } },
+        .{ .tag = -1, .tokens = &.{2} },
+        .{ .tag = -1, .tokens = &.{ 3, 1 } },
+    };
+    const timed = try alignWords(a, &lp, 9, 4, &words, null, 0.04, .{});
+    defer a.free(timed);
+    for (timed, f.posterior) |t, want| {
+        try testing.expectApproxEqAbs(want, t.confidence, 1e-7);
+    }
 }

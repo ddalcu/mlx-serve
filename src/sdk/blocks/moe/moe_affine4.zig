@@ -105,6 +105,62 @@ pub fn bindViews(gate: Bank, up: Bank, down: Bank, owned: *std.ArrayList(mlx.mlx
 /// kernel adds `sigmoid(logit) * down` to the routed sum.
 pub const Shared = struct { down: mlx.mlx_array, logit: mlx.mlx_array };
 
+/// A GATED shared expert run inside the two dispatches: its gate+up banks ride
+/// the gateup kernel's shared slots (the same dot+swiglu the routed rows get,
+/// so act[TOPK] is the ungated path's row) and its down bank joins the downred
+/// sum's own accumulator, so `sigmoid(logit)` lands at the chain's rounding
+/// point — the precomputed-`sdown` arm never leaves the kernel.
+pub const SharedFold = struct { gate: Bank, up: Bank, down: Bank, logit: mlx.mlx_array };
+
+/// The width and group size a shared expert's banks encode, read off their shapes: the fold
+/// serves whatever quant the shared expert STORES, so a pack holding it at another width than
+/// the routed banks (oQ4e: 8-bit g128 beside routed 4-bit g64) still folds.
+const FoldGeom = struct { bits: c_int, gs: c_int, si: c_int };
+
+/// The bank contract a shared-expert fold must satisfy, checked once here for
+/// `sharedFold` and again inside `decode` (a SharedFold built by hand still has
+/// to prove it): 2-D [si, hidden*B/32] gate/up and [hidden, si*B/32] down
+/// affine banks, `si` a multiple of `inter` and of the banks' OWN group size —
+/// the routed bits/gs never enter it, the kernels get the shared banks' own
+/// constants. The optional gate logit is one element in x's dtype.
+fn foldBanks(gate: Bank, up: Bank, down: Bank, logit: ?mlx.mlx_array, hidden: c_int, inter: c_int, dt: mlx.mlx_dtype) ?FoldGeom {
+    if (inter <= 0 or hidden <= 0) return null;
+    if (dt != .bfloat16 and dt != .float16) return null;
+    if (logit) |lg| {
+        if (lg.ctx == null or mlx.mlx_array_dtype(lg) != dt or mlx.mlx_array_size(lg) != 1) return null;
+    }
+    inline for (.{ gate, up, down }) |bk| {
+        if (bk.w.ctx == null or bk.s.ctx == null or bk.b.ctx == null) return null;
+        if (mlx.mlx_array_dtype(bk.w) != .uint32 or mlx.mlx_array_dtype(bk.s) != dt or mlx.mlx_array_dtype(bk.b) != dt) return null;
+    }
+    const gsh = mlx.getShape(gate.w);
+    const dsh = mlx.getShape(down.w);
+    const gss = mlx.getShape(gate.s);
+    const dss = mlx.getShape(down.s);
+    if (gsh.len != 2 or dsh.len != 2 or gss.len != 2 or dss.len != 2 or !std.mem.eql(c_int, gsh, mlx.getShape(up.w)) or !std.mem.eql(c_int, gss, mlx.getShape(up.s))) return null;
+    const si = gsh[0];
+    if (si <= 0 or @rem(si, inter) != 0 or gss[0] != si or dss[0] != hidden or dsh[0] != hidden) return null;
+    // The bank's own width and group, off the shapes: w holds hidden*B/32 words and the scales
+    // hidden/G columns a row; down mirrors them across si.
+    if (@rem(gsh[1] * 32, hidden) != 0 or @rem(hidden, gss[1]) != 0) return null;
+    const bits: c_int = @divExact(gsh[1] * 32, hidden);
+    const gs: c_int = @divExact(hidden, gss[1]);
+    if (!servesBits(bits) or gs < 16 or @rem(gs, 16) != 0 or @rem(si, gs) != 0) return null;
+    if (@rem(dsh[1] * 32, si) != 0 or @divExact(dsh[1] * 32, si) != bits or dss[1] * gs != si) return null;
+    return .{ .bits = bits, .gs = gs, .si = si };
+}
+
+/// Banks for a gated shared expert folded into the two dispatches: gate/up as
+/// 2-D [si, hidden*B/32] affine banks (si a multiple of the expert inter), down
+/// [hidden, si*B/32], the gate logit one element in x's dtype. The banks' own
+/// bits/gs are read off their shapes — a shared expert stored at another width
+/// than the routed banks folds too. Null on a mismatch — the caller then keeps
+/// the precomputed-shared arm.
+pub fn sharedFold(gate: Bank, up: Bank, down: Bank, logit: mlx.mlx_array, hidden: c_int, inter: c_int, dt: mlx.mlx_dtype) ?SharedFold {
+    if (foldBanks(gate, up, down, logit, hidden, inter, dt) == null) return null;
+    return .{ .gate = gate, .up = up, .down = down, .logit = logit };
+}
+
 /// An UNGATED shared expert (Flint): 2-D affine-4 weights at the routed banks' group size, run
 /// as extra gate+up slices and joined to the down sum at weight 1. Its rows are a multiple of N.
 pub const Ungated = struct { gate: Bank, up: Bank, down: Bank };
@@ -113,7 +169,7 @@ pub const Ungated = struct { gate: Bank, up: Bank, down: Bank };
 /// bf16/f16, banks [E, out, in/8] u32 with scales and biases [E, out, in/GS] in x's dtype,
 /// `inds` [TOPK] u32, `scores` [TOPK] in x's dtype, `sigtab` the SwiGLU table. Null outside
 /// the kernels' set (caller keeps its path). `views` (of the same banks) are what the kernels bind.
-pub fn decode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: Bank, views: ?Views, shared: ?Shared, ungated: ?Ungated, inds: mlx.mlx_array, scores: mlx.mlx_array, sigtab: mlx.mlx_array, group_size: u32) !?mlx.mlx_array {
+pub fn decode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: Bank, views: ?Views, shared: ?Shared, shared_fold: ?SharedFold, ungated: ?Ungated, inds: mlx.mlx_array, scores: mlx.mlx_array, sigtab: mlx.mlx_array, group_size: u32) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s)) return null;
     if (group_size < 16 or group_size % 16 != 0) return null;
     const dt = mlx.mlx_array_dtype(x);
@@ -143,19 +199,21 @@ pub fn decode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: B
         if (mlx.mlx_array_size(sh.down) != @as(usize, @intCast(hidden))) return null;
     }
     var si: c_int = 0;
+    var sbits: c_int = bits;
+    var sgs: c_int = gs;
+    if (shared_fold) |sf| {
+        if (shared != null or ungated != null) return null;
+        const geo = foldBanks(sf.gate, sf.up, sf.down, sf.logit, hidden, inter, dt) orelse return null;
+        si = geo.si;
+        sbits = geo.bits;
+        sgs = geo.gs;
+    }
     if (ungated) |u| {
-        if (shared != null) return null;
-        inline for (.{ u.gate, u.up, u.down }) |bk| {
-            if (bk.s.ctx == null or bk.b.ctx == null or mlx.mlx_array_dtype(bk.s) != dt or mlx.mlx_array_dtype(bk.b) != dt or mlx.mlx_array_dtype(bk.w) != .uint32) return null;
-        }
-        const ush = mlx.getShape(u.gate.w);
-        const udsh = mlx.getShape(u.down.w);
-        if (ush.len != 2 or udsh.len != 2 or !std.mem.eql(c_int, ush, mlx.getShape(u.up.w))) return null;
-        si = ush[0];
-        if (ush[1] * 32 != hidden * bits or udsh[0] != hidden or udsh[1] * 32 != si * bits) return null;
-        if (@rem(si, inter) != 0 or @rem(si, gs) != 0) return null;
+        if (shared != null or shared_fold != null) return null;
         // One group size for the whole layer: the scales' width says it.
-        if (mlx.getShape(u.gate.s)[1] * gs != hidden or mlx.getShape(u.down.s)[1] * gs != si) return null;
+        const geo = foldBanks(u.gate, u.up, u.down, null, hidden, inter, dt) orelse return null;
+        if (geo.bits != bits or geo.gs != gs) return null;
+        si = geo.si;
     }
 
     if (gateup_kernel == null) {
@@ -169,14 +227,18 @@ pub fn decode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: Bank, down: B
     const bound = views orelse Views{ .gate = gate, .up = up, .down = down };
     // Without a shared expert its operands are never read; any array of the right type binds.
     const ug = ungated orelse Ungated{ .gate = bound.gate, .up = bound.up, .down = bound.down };
+    const sg = if (shared_fold) |sf| sf.gate else ug.gate;
+    const su = if (shared_fold) |sf| sf.up else ug.up;
+    const sd_b = if (shared_fold) |sf| sf.down else ug.down;
     const se = @divExact(si, inter);
-    const act = try apply(gateup_kernel.?, &.{ x, bound.gate.w, bound.gate.s, bound.gate.b, bound.up.w, bound.up.s, bound.up.b, inds, sigtab, ug.gate.w, ug.gate.s, ug.gate.b, ug.up.w, ug.up.s, ug.up.b }, &.{ topk + se, inter }, dt, .{ 32, @divExact(inter, ROWS), topk + se }, ROWS, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SE", se }, .{ "BITS", bits } }, s);
+    const act = try apply(gateup_kernel.?, &.{ x, bound.gate.w, bound.gate.s, bound.gate.b, bound.up.w, bound.up.s, bound.up.b, inds, sigtab, sg.w, sg.s, sg.b, su.w, su.s, su.b }, &.{ topk + se, inter }, dt, .{ 32, @divExact(inter, ROWS), topk + se }, ROWS, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SE", se }, .{ "BITS", bits }, .{ "SBITS", sbits }, .{ "SGS", sgs } }, s);
     defer _ = mlx.mlx_array_free(act);
     const sh = shared orelse Shared{ .down = scores, .logit = scores };
-    const y = try apply(downred_kernel.?, &.{ act, bound.down.w, bound.down.s, bound.down.b, inds, scores, sh.down, sh.logit, ug.down.w, ug.down.s, ug.down.b }, &.{hidden}, dt, .{ 32, @divExact(hidden, ROWS), 1 }, ROWS, &.{ .{ "I", inter }, .{ "H", hidden }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SHARED", @intFromBool(shared != null) }, .{ "SI", si }, .{ "BITS", bits } }, s);
+    const glog = if (shared_fold) |sf| sf.logit else sh.logit;
+    const y = try apply(downred_kernel.?, &.{ act, bound.down.w, bound.down.s, bound.down.b, inds, scores, sh.down, glog, sd_b.w, sd_b.s, sd_b.b }, &.{hidden}, dt, .{ 32, @divExact(hidden, ROWS), 1 }, ROWS, &.{ .{ "I", inter }, .{ "H", hidden }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SHARED", @intFromBool(shared != null or shared_fold != null) }, .{ "SI", si }, .{ "BITS", bits }, .{ "SBITS", sbits }, .{ "SGS", sgs } }, s);
     if (!engaged) {
         engaged = true;
-        log.info("[moe] affine-{d} decode kernels engaged: topk={d} inter={d} hidden={d} gs={d} ungated_shared={d}\n", .{ bits, topk, inter, hidden, gs, si });
+        log.info("[moe] affine-{d} decode kernels engaged: topk={d} inter={d} hidden={d} gs={d} shared_rows={d}\n", .{ bits, topk, inter, hidden, gs, si });
     }
     return y;
 }
@@ -218,7 +280,7 @@ pub fn gateupRowsForDecode(s: mlx.mlx_stream, x: mlx.mlx_array, gate: Bank, up: 
     }
     const gbind = if (views) |v| v.gate else gate;
     const ubind = if (views) |v| v.up else up;
-    return try apply(gateup_kernel.?, &.{ x, gbind.w, gbind.s, gbind.b, ubind.w, ubind.s, ubind.b, inds, sigtab, gbind.w, gbind.s, gbind.b, ubind.w, ubind.s, ubind.b }, &.{ rows, topk, inter }, dt, .{ 32, @divExact(inter, row_tile), rows * topk }, row_tile, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SE", 0 }, .{ "BITS", bits } }, s);
+    return try apply(gateup_kernel.?, &.{ x, gbind.w, gbind.s, gbind.b, ubind.w, ubind.s, ubind.b, inds, sigtab, gbind.w, gbind.s, gbind.b, ubind.w, ubind.s, ubind.b }, &.{ rows, topk, inter }, dt, .{ 32, @divExact(inter, row_tile), rows * topk }, row_tile, &.{ .{ "K", hidden }, .{ "N", inter }, .{ "GS", gs }, .{ "TOPK", topk }, .{ "SE", 0 }, .{ "BITS", bits }, .{ "SBITS", bits }, .{ "SGS", gs } }, s);
 }
 
 fn gateUpTile(rows: c_int, inter: c_int, bits: c_int, solo_dual_nax: bool) c_int {
@@ -348,7 +410,7 @@ fn routedDecodeCase(comptime bits: u32, comptime group_size: u32, comptime H: c_
     try mlx.check(mlx.mlx_astype(&scores, sc32, .bfloat16, s));
     const sigtab = try @import("../mlp/fused_activations.zig").swigluSigTable(s, .bfloat16, std.heap.c_allocator);
 
-    const ours = (try decode(s, x, g.b, u.b, d.b, null, null, null, inds, scores, sigtab, group_size)) orelse return error.KernelDeclined;
+    const ours = (try decode(s, x, g.b, u.b, d.b, null, null, null, null, inds, scores, sigtab, group_size)) orelse return error.KernelDeclined;
     defer _ = mlx.mlx_array_free(ours);
     // The shipped per-slot kernels on the same inputs.
     const act = (try gather_qmv_vars.gatherQmvGateUp(s, x, g.b.w, g.b.s, g.b.b, u.b.w, u.b.s, u.b.b, inds, bits, group_size, .affine, 0)) orelse return error.GatherDeclined;
@@ -410,7 +472,7 @@ fn routedDecodeCase(comptime bits: u32, comptime group_size: u32, comptime H: c_
     defer _ = mlx.mlx_array_free(sd);
     const logit = try randBf16(rnd, &.{1}, 4.0, s);
     defer _ = mlx.mlx_array_free(logit);
-    const joined = (try decode(s, x, g.b, u.b, d.b, null, .{ .down = sd, .logit = logit }, null, inds, scores, sigtab, group_size)) orelse return error.KernelDeclined;
+    const joined = (try decode(s, x, g.b, u.b, d.b, null, .{ .down = sd, .logit = logit }, null, null, inds, scores, sigtab, group_size)) orelse return error.KernelDeclined;
     defer _ = mlx.mlx_array_free(joined);
     var sig = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(sig);
@@ -443,7 +505,7 @@ fn routedDecodeCase(comptime bits: u32, comptime group_size: u32, comptime H: c_
             try testing.expectEqual(@intFromPtr(mlx.mlx_array_data_uint32(bank)), @intFromPtr(mlx.mlx_array_data_uint32(v)));
         }
     }
-    const viewed = (try decode(s, x, g.b, u.b, d.b, views, null, null, inds, scores, sigtab, group_size)) orelse return error.KernelDeclined;
+    const viewed = (try decode(s, x, g.b, u.b, d.b, views, null, null, null, inds, scores, sigtab, group_size)) orelse return error.KernelDeclined;
     defer _ = mlx.mlx_array_free(viewed);
     const hv = try readF32(viewed, s);
     defer testing.allocator.free(hv);
@@ -501,10 +563,10 @@ fn ungatedFoldCase(comptime bits: c_int, comptime H: c_int, comptime I: c_int, c
     try mlx.check(mlx.mlx_astype(&scores, sc32, .bfloat16, s));
     const sigtab = try xfm.swigluSigTable(s, .bfloat16, std.heap.c_allocator);
 
-    const folded = (try decode(s, x, banks[0].b, banks[1].b, banks[2].b, null, null, .{ .gate = shared[0].b, .up = shared[1].b, .down = shared[2].b }, inds, scores, sigtab, 64)) orelse return error.KernelDeclined;
+    const folded = (try decode(s, x, banks[0].b, banks[1].b, banks[2].b, null, null, null, .{ .gate = shared[0].b, .up = shared[1].b, .down = shared[2].b }, inds, scores, sigtab, 64)) orelse return error.KernelDeclined;
     defer _ = mlx.mlx_array_free(folded);
     // Today's arm: the routed kernels, then the shared expert as MLX's quantized matmuls in bf16.
-    const routed = (try decode(s, x, banks[0].b, banks[1].b, banks[2].b, null, null, null, inds, scores, sigtab, 64)) orelse return error.KernelDeclined;
+    const routed = (try decode(s, x, banks[0].b, banks[1].b, banks[2].b, null, null, null, null, inds, scores, sigtab, 64)) orelse return error.KernelDeclined;
     defer _ = mlx.mlx_array_free(routed);
     var gu: [2]mlx.mlx_array = undefined;
     for (&gu, shared[0..2]) |*o, bk| {
@@ -580,6 +642,154 @@ fn ungatedFoldCase(comptime bits: c_int, comptime H: c_int, comptime I: c_int, c
     try testing.expect(rms_f <= rms_c * 1.15 + 1e-6);
 }
 
+test "moe affine-4 decode: a gated shared expert folded into both kernels is no worse than the separate chain against the f32 truth (Qwen4-A3B geometry)" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    try gatedFoldCase(4, 4, 64, 2048, 512, 1024, 6);
+    try gatedFoldCase(4, 4, 64, 2560, 512, 512, 8);
+    try gatedFoldCase(3, 3, 64, 2048, 512, 1024, 6);
+}
+
+test "moe affine decode: a shared expert stored at another width still folds — 8-bit g128 beside routed 4-bit g64 (oQ4e)" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    try gatedFoldCase(4, 8, 128, 2048, 512, 1024, 6);
+    try gatedFoldCase(4, 8, 128, 2560, 512, 512, 8);
+    try gatedFoldCase(4, 6, 128, 2048, 512, 1024, 6);
+}
+
+fn gatedFoldCase(comptime bits: c_int, comptime sbits: c_int, comptime sgs: c_int, comptime H: c_int, comptime I: c_int, comptime SI: c_int, comptime TOPK: c_int) !void {
+    const s = mlx.gpuStream();
+    const xfm = @import("../mlp/fused_activations.zig");
+    var prng = std.Random.DefaultPrng.init(0x6A7E + @as(u64, @intCast(H + bits)));
+    const rnd = prng.random();
+    const E: c_int = TOPK + 2;
+    const Q = struct { b: Bank, deq: mlx.mlx_array };
+    var banks: [3]Q = undefined;
+    var shared: [3]Q = undefined;
+    for (&banks, [_][3]c_int{ .{ E, I, H }, .{ E, I, H }, .{ E, H, I } }) |*bk, sh| {
+        const w = try randBf16(rnd, &sh, 0.05, s);
+        defer _ = mlx.mlx_array_free(w);
+        const q = try quant(w, bits, s);
+        bk.* = .{ .b = q.b, .deq = q.deq };
+    }
+    for (&shared, [_][2]c_int{ .{ SI, H }, .{ SI, H }, .{ H, SI } }) |*bk, sh| {
+        const w = try randBf16(rnd, &sh, 0.05, s);
+        defer _ = mlx.mlx_array_free(w);
+        const q = try quantGs(w, sbits, sgs, s);
+        bk.* = .{ .b = q.b, .deq = q.deq };
+    }
+    defer for (banks ++ shared) |bk| {
+        freeBank(bk.b);
+        _ = mlx.mlx_array_free(bk.deq);
+    };
+    const x = try randBf16(rnd, &.{H}, 1.0, s);
+    defer _ = mlx.mlx_array_free(x);
+    var idx: [TOPK]u32 = undefined;
+    var scf: [TOPK]f32 = undefined;
+    for (&idx, &scf, 0..) |*e, *w, i| {
+        e.* = @intCast((i * 3 + 1) % @as(usize, @intCast(E)));
+        w.* = @as(f32, @floatFromInt(TOPK - i)) / @as(f32, @floatFromInt(TOPK * (TOPK + 1) / 2));
+    }
+    const inds = mlx.mlx_array_new_data(&idx, &[_]c_int{TOPK}, 1, .uint32);
+    defer _ = mlx.mlx_array_free(inds);
+    const sc32 = mlx.mlx_array_new_data(&scf, &[_]c_int{TOPK}, 1, .float32);
+    defer _ = mlx.mlx_array_free(sc32);
+    var scores = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(scores);
+    try mlx.check(mlx.mlx_astype(&scores, sc32, .bfloat16, s));
+    const sigtab = try xfm.swigluSigTable(s, .bfloat16, std.heap.c_allocator);
+    const logit = try randBf16(rnd, &.{1}, 4.0, s);
+    defer _ = mlx.mlx_array_free(logit);
+
+    const fold = sharedFold(shared[0].b, shared[1].b, shared[2].b, logit, H, I, .bfloat16) orelse return error.FoldDeclined;
+    const folded = (try decode(s, x, banks[0].b, banks[1].b, banks[2].b, null, null, fold, null, inds, scores, sigtab, 64)) orelse return error.KernelDeclined;
+    defer _ = mlx.mlx_array_free(folded);
+    // The unfused arm: the routed kernels, then the shared expert's gu→swiglu→down chain,
+    // then sigmoid(gate logit) times it, added to the routed sum.
+    const routed = (try decode(s, x, banks[0].b, banks[1].b, banks[2].b, null, null, null, null, inds, scores, sigtab, 64)) orelse return error.KernelDeclined;
+    defer _ = mlx.mlx_array_free(routed);
+    var gu: [2]mlx.mlx_array = undefined;
+    for (&gu, shared[0..2]) |*o, bk| {
+        o.* = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_quantized_matmul(o, x, bk.b.w, bk.b.s, bk.b.b, true, mlx.mlx_optional_int.some(sgs), mlx.mlx_optional_int.some(sbits), "affine", s));
+    }
+    defer for (gu) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    var sig = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sig);
+    try mlx.check(mlx.mlx_sigmoid(&sig, gu[0], s));
+    var silu = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(silu);
+    try mlx.check(mlx.mlx_multiply(&silu, gu[0], sig, s));
+    var act = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(act);
+    try mlx.check(mlx.mlx_multiply(&act, silu, gu[1], s));
+    var sdown = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sdown);
+    try mlx.check(mlx.mlx_quantized_matmul(&sdown, act, shared[2].b.w, shared[2].b.s, shared[2].b.b, true, mlx.mlx_optional_int.some(sgs), mlx.mlx_optional_int.some(sbits), "affine", s));
+    var lsig = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(lsig);
+    try mlx.check(mlx.mlx_sigmoid(&lsig, logit, s));
+    var gated = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(gated);
+    try mlx.check(mlx.mlx_multiply(&gated, lsig, sdown, s));
+    var chain = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(chain);
+    try mlx.check(mlx.mlx_add(&chain, routed, gated, s));
+
+    // f32 truth: routed experts weighted by score, plus sigmoid(logit) times the shared one.
+    const lh = try readF32(logit, s);
+    defer testing.allocator.free(lh);
+    const gate_w: f64 = 1.0 / (1.0 + @exp(-@as(f64, lh[0])));
+    const xh = try readF32(x, s);
+    defer testing.allocator.free(xh);
+    const truth = try testing.allocator.alloc(f64, @intCast(H));
+    defer testing.allocator.free(truth);
+    @memset(truth, 0);
+    const Mlp = struct {
+        fn add(out: []f64, xv: []const f32, g: []const f32, u: []const f32, d: []const f32, e: usize, n_in: usize, n_mid: usize, w: f64) !void {
+            const a = try testing.allocator.alloc(f64, n_mid);
+            defer testing.allocator.free(a);
+            for (0..n_mid) |n| {
+                var gs: f64 = 0;
+                var us: f64 = 0;
+                const base = (e * n_mid + n) * n_in;
+                for (0..n_in) |k| {
+                    gs += @as(f64, g[base + k]) * xv[k];
+                    us += @as(f64, u[base + k]) * xv[k];
+                }
+                a[n] = gs / (1.0 + @exp(-gs)) * us;
+            }
+            for (0..n_in) |h| {
+                var acc: f64 = 0;
+                for (0..n_mid) |n| acc += @as(f64, d[(e * n_in + h) * n_mid + n]) * a[n];
+                out[h] += w * acc;
+            }
+        }
+    };
+    var deq: [6][]f32 = undefined;
+    for (&deq, banks ++ shared) |*o, bk| o.* = try readF32(bk.deq, s);
+    defer for (deq) |d| testing.allocator.free(d);
+    for (idx, scf) |e, w| try Mlp.add(truth, xh, deq[0], deq[1], deq[2], e, @intCast(H), @intCast(I), w);
+    try Mlp.add(truth, xh, deq[3], deq[4], deq[5], 0, @intCast(H), @intCast(SI), gate_w);
+
+    const hf = try readF32(folded, s);
+    defer testing.allocator.free(hf);
+    const hc = try readF32(chain, s);
+    defer testing.allocator.free(hc);
+    var se_f: f64 = 0;
+    var se_c: f64 = 0;
+    for (hf, hc, truth) |f, c, t| {
+        try testing.expect(std.math.isFinite(f));
+        se_f += (f - t) * (f - t);
+        se_c += (c - t) * (c - t);
+    }
+    const rms_f = @sqrt(se_f / @as(f64, @floatFromInt(H)));
+    const rms_c = @sqrt(se_c / @as(f64, @floatFromInt(H)));
+    std.debug.print("\n[moe-a4 gated shared] H={d} I={d} SI={d}: folded_rms={e:.4} chain_rms={e:.4}\n", .{ H, I, SI, rms_f, rms_c });
+    try testing.expect(rms_f <= rms_c * 1.15 + 1e-6);
+}
+
 test "moe affine-4 decode: declines mismatched bit-widths" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
@@ -633,12 +843,12 @@ test "moe affine-4 decode: declines mismatched bit-widths" {
     const sigtab = try @import("../mlp/fused_activations.zig").swigluSigTable(s, .bfloat16, std.heap.c_allocator);
 
     // Positive control: 3/3/3 at the same geometry succeeds.
-    const ok3 = (try decode(s, x, qb[4].b, qb[4].b, qb[5].b, null, null, null, inds, scores, sigtab, 64)) orelse return error.DecodeDeclined;
+    const ok3 = (try decode(s, x, qb[4].b, qb[4].b, qb[5].b, null, null, null, null, inds, scores, sigtab, 64)) orelse return error.DecodeDeclined;
     defer _ = mlx.mlx_array_free(ok3);
     // 2-bit gate+up with an 8-bit down declines.
-    try testing.expect((try decode(s, x, qb[0].b, qb[0].b, qb[3].b, null, null, null, inds, scores, sigtab, 64)) == null);
+    try testing.expect((try decode(s, x, qb[0].b, qb[0].b, qb[3].b, null, null, null, null, inds, scores, sigtab, 64)) == null);
     // Mismatched gate/up (3-bit) vs down (4-bit) declines.
-    try testing.expect((try decode(s, x, qb[4].b, qb[4].b, qb[6].b, null, null, null, inds, scores, sigtab, 64)) == null);
+    try testing.expect((try decode(s, x, qb[4].b, qb[4].b, qb[6].b, null, null, null, null, inds, scores, sigtab, 64)) == null);
     // 3-bit routed with 4-bit ungated shared declines.
-    try testing.expect((try decode(s, x, qb[4].b, qb[4].b, qb[5].b, null, null, .{ .gate = qb[7].b, .up = qb[7].b, .down = qb[8].b }, inds, scores, sigtab, 64)) == null);
+    try testing.expect((try decode(s, x, qb[4].b, qb[4].b, qb[5].b, null, null, null, .{ .gate = qb[7].b, .up = qb[7].b, .down = qb[8].b }, inds, scores, sigtab, 64)) == null);
 }

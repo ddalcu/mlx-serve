@@ -16,6 +16,7 @@ const Transformer = transformer_mod.Transformer;
 const intree = @import("../../plugin/intree.zig");
 const plugin_driver = @import("../../plugin/driver.zig");
 const verify_projection = @import("../../../../sdk/blocks/linear/verify_projection.zig");
+const lora = @import("../../../../sdk/weights/lora.zig");
 const Qwen4Trunk = @import("../../../../plugins/qwen4_exp/trunk.zig").Trunk;
 const Qwen4MtpState = @import("../../../../plugins/qwen4_exp/mtp.zig").Qwen4MtpState;
 const Qwen4Mtp = @import("../../../../plugins/qwen4_exp/mtp.zig").Qwen4Mtp;
@@ -170,6 +171,9 @@ pub const MtpRoundOpen = struct {
 pub const MtpRoundBegin = union(enum) { done: ?DrafterStepResult, verify: MtpRoundState, open: MtpRoundOpen };
 
 pub fn nextMtp(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
+    // A verify forward is a fresh graph every round, so CUDA graph capture is pure cost here; the serial step keeps them.
+    const graphs_were = mlx.setCudaGraphs(false);
+    defer _ = mlx.setCudaGraphs(graphs_were);
     var st = switch (try self.mtpRoundBegin(allocator)) {
         .done => |r| return r,
         .verify => |v| v,
@@ -912,6 +916,7 @@ test "qwen4: the coarse rerank head is READY before any draft has run" {
     t.lm_head_w = fx.xfm.lm_head_w;
     t.lm_head_s = fx.xfm.lm_head_s;
     t.lm_head_b = fx.xfm.lm_head_b;
+    t.lm_head_lora = lora.no_ref;
     // Only the rerank fields are read by the build; the rest of the head is
     // the trunk's business.
     var head: Qwen4Mtp = undefined;
@@ -925,6 +930,13 @@ test "qwen4: the coarse rerank head is READY before any draft has run" {
 
     // Nothing is built by construction...
     try testing.expect(t.qwen4_mtp.?.rerank == null);
+    // ...an attached lm_head adapter refuses the build: the coarse head rescales the unadapted rows
+    // and would choose draft tokens the adapted readout never ranks...
+    t.lm_head_lora.at = mlx.mlx_array_new_float(1.0);
+    try testing.expect(!t.qwen4BuildDraftRerank());
+    _ = mlx.mlx_array_free(t.lm_head_lora.at);
+    t.lm_head_lora = lora.no_ref;
+    t.qwen4_mtp.?.rerank_tried = false;
     // ...the eager build stands on its own...
     try testing.expect(t.qwen4BuildDraftRerank());
     const built = t.qwen4_mtp.?.rerank orelse return error.NoCoarseHead;

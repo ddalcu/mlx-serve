@@ -1,19 +1,18 @@
-//! The language model's two stages as the reference drives them on its non-score path (`acemusic/lm/stages.py`,
-//! `lm/contract.py`, `lm/conditions.py`): the plan (a YAML block between <think> and </think>: bpm, caption,
-//! duration, keyscale, language, timesignature), then the music tokens (25 per second), then the DiT's two condition
-//! texts.
+//! The language model's stages as the reference drives them (`acemusic/lm/stages.py`, `lm/contract.py`,
+//! `lm/conditions.py`, `options.py`): the plan (a YAML block between <think> and </think>: bpm, caption, duration,
+//! keyscale, language, timesignature), an optional ABC score stage (`<abc>...</abc>`, planned or given for a cover),
+//! then the music tokens (25 per second), then the DiT's two condition texts.
 //!
-//! - The prompt is byte-identical to the reference's (`build_chat_prompt` with `use_abc: false`).
-//! - Values the request gives (bpm, keyscale, timesignature, duration) are written into the plan as the model writes
-//!   it (`given_plan_prefix`): where the plan departs from one, it is cut there, the field written as given, and the
-//!   model goes on.
+//! - The prompt is byte-identical to the reference's (`build_chat_prompt` with `use_abc: false|true`).
+//! - Values the request gives (or a cover score's header defaults: bpm, keyscale, timesignature) are written into
+//!   the plan as the model writes it (`given_plan_prefix`): where the plan departs from one, it is cut there, the
+//!   field written as given, and the model goes on.
 //! - A plan that does not close or does not parse is drawn again (five tries, each with its own seed).
 //! - Sampling per stage is the reference's default (`options.SAMPLING_DEFAULTS`) with its truncation rule (top-k with
 //!   lowest-id ties, then top-p on the renormalized rest) and window penalty. The draws are this engine's own seeded
 //!   generator, so a seed is reproducible here, not across implementations.
 //!
-//! Not ported: the ABC score stage (`use_abc` is always false), covers, py3langid (a plan with no language falls back
-//! to the request's `vocal_language`, else "en").
+//! Not ported: py3langid (a plan with no language falls back to the request's `vocal_language`, else "en").
 
 const std = @import("std");
 
@@ -22,6 +21,9 @@ pub const MUSIC_RATE_HZ = 25;
 pub const MAX_DURATION_SECONDS = 600;
 pub const MIN_AUTOMATIC_SECONDS = 30;
 pub const PLAN_LIMIT = 1024;
+pub const ABC_LIMIT = 8192;
+/// Byte bound derived from `ABC_LIMIT` so oversized scores are rejected before tokenization.
+pub const MAX_ABC_BYTES: usize = ABC_LIMIT * 4;
 pub const PLAN_TRIES = 5;
 /// A plan cut and continued at a given field more often than this is given up on.
 pub const MAX_FORCED = 12;
@@ -38,6 +40,7 @@ pub const Sampling = struct {
     window: u32,
 
     pub const plan: Sampling = .{ .temperature = 1.0, .top_k = 30, .top_p = 0.9, .penalty = 1.0, .window = 0 };
+    pub const abc: Sampling = .{ .temperature = 0.7, .top_k = 30, .top_p = 0.9, .penalty = 1.005, .window = 100 };
     pub const music: Sampling = .{ .temperature = 1.0, .top_k = 100, .top_p = 0.95, .penalty = 1.2, .window = 50 };
 };
 
@@ -133,9 +136,178 @@ pub fn userPrompt(a: std.mem.Allocator, caption_in: []const u8, lyrics_in: []con
     return a.dupe(u8, full[0..@min(cut, full.len)]);
 }
 
-/// `contract.build_chat_prompt(user + "\n\n# Reference\nnone\nuse_abc: false")`.
-pub fn chatPrompt(a: std.mem.Allocator, user: []const u8) ![]u8 {
-    return std.fmt.allocPrint(a, "<|im_start|>system\n{s}<|im_end|>\n<|im_start|>user\n{s}\n\n# Reference\nnone\nuse_abc: false<|im_end|>\n<|im_start|>assistant\n", .{ SYSTEM_PROMPT, user });
+/// `contract.build_chat_prompt(user + "\n\n# Reference\nnone\nuse_abc: false|true")`.
+pub fn chatPrompt(a: std.mem.Allocator, user: []const u8, use_abc: bool) ![]u8 {
+    return std.fmt.allocPrint(a, "<|im_start|>system\n{s}<|im_end|>\n<|im_start|>user\n{s}\n\n# Reference\nnone\nuse_abc: {s}<|im_end|>\n<|im_start|>assistant\n", .{
+        SYSTEM_PROMPT,
+        user,
+        if (use_abc) "true" else "false",
+    });
+}
+
+// ── ABC score helpers ──
+
+pub const SCORE_TOO_LONG_MSG = "'abc' exceeds the 32 KiB / 8192-token score limit";
+
+pub const ScoreValidation = union(enum) {
+    ok: []const u8,
+    err: []const u8,
+};
+
+/// Validates a caller-supplied ABC score and returns its completed prefix (borrowing `raw`).
+/// Error strings are static.
+pub fn validateScore(raw: []const u8) ScoreValidation {
+    const trimmed = strip(raw);
+    if (trimmed.len > MAX_ABC_BYTES) return .{ .err = SCORE_TOO_LONG_MSG };
+    if (std.mem.indexOf(u8, trimmed, "</abc>") != null) return .{ .err = "'abc' must not contain '</abc>'" };
+    if (std.mem.indexOf(u8, trimmed, "<|im_end|>") != null) return .{ .err = "'abc' must not contain '<|im_end|>'" };
+    const complete = completedAbcPrefix(trimmed);
+    if (complete.len == 0) return .{ .err = "'abc' needs a K: header and at least one complete bar" };
+    return .{ .ok = complete };
+}
+
+/// `stages.completed_abc_prefix`: slice through the last complete measure separator after the `K:` header,
+/// ignoring comment/header lines and quoted chord symbols. Returns empty when no `K:` header or playable bar exists.
+pub fn completedAbcPrefix(text: []const u8) []const u8 {
+    // Locate `^K:[^\n]*\n`.
+    var header_end: ?usize = null;
+    var pos: usize = 0;
+    while (pos < text.len) {
+        const nl = std.mem.indexOfScalarPos(u8, text, pos, '\n') orelse break;
+        if (nl - pos >= 2 and text[pos] == 'K' and text[pos + 1] == ':') {
+            header_end = nl + 1;
+            break;
+        }
+        pos = nl + 1;
+    }
+    const start = header_end orelse return "";
+    const body = text[start..];
+
+    var boundary: ?usize = null;
+    var has_note = false;
+    var has_note_before_boundary = false;
+    var i: usize = 0;
+    while (i < body.len) {
+        const line_end = std.mem.indexOfScalarPos(u8, body, i, '\n') orelse body.len;
+        const line = body[i..line_end];
+        // Skip header/comment lines (`^\s*(?:%|[A-Za-z]:)`).
+        var k: usize = 0;
+        while (k < line.len and (line[k] == ' ' or line[k] == '\t' or line[k] == '\r')) k += 1;
+        const skip_line = (k < line.len and line[k] == '%') or
+            (k + 1 < line.len and std.ascii.isAlphabetic(line[k]) and line[k + 1] == ':');
+        if (!skip_line) {
+            var j: usize = 0;
+            while (j < line.len) {
+                const c = line[j];
+                if (c == '%') break;
+                if (c == '"') {
+                    if (std.mem.indexOfScalarPos(u8, line, j + 1, '"')) |close| {
+                        j = close + 1;
+                        continue;
+                    }
+                    j += 1;
+                    continue;
+                }
+                if (c == '|') {
+                    var end = j + 1;
+                    if (end < line.len and (line[end] == '|' or line[end] == ']' or line[end] == ':')) end += 1;
+                    boundary = i + end;
+                    has_note_before_boundary = has_note;
+                    j = end;
+                    continue;
+                }
+                if (c == ':' and j + 1 < line.len and line[j + 1] == '|') {
+                    boundary = i + j + 2;
+                    has_note_before_boundary = has_note;
+                    j += 2;
+                    continue;
+                }
+                if ((c >= 'A' and c <= 'G') or (c >= 'a' and c <= 'g') or c == 'z' or c == 'Z') has_note = true;
+                j += 1;
+            }
+        }
+        if (line_end == body.len) break;
+        i = line_end + 1;
+    }
+    const b = boundary orelse return "";
+    if (!has_note_before_boundary) return "";
+    return text[0 .. start + b];
+}
+
+/// Key, metre and tempo parsed from an ABC score's headers (`options.score_metas`), in the plan's spelling.
+pub const ScoreMeta = struct {
+    bpm: ?[]const u8 = null,
+    keyscale: ?[]const u8 = null,
+    timesignature: ?[]const u8 = null,
+};
+
+pub fn scoreMetas(a: std.mem.Allocator, abc: []const u8) !ScoreMeta {
+    var out: ScoreMeta = .{};
+    var it = std.mem.splitScalar(u8, abc, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trimEnd(u8, raw, "\r");
+        if (line.len < 2 or line[1] != ':') continue;
+        const val = std.mem.trim(u8, line[2..], " \t");
+        switch (line[0]) {
+            'K' => if (out.keyscale == null) {
+                out.keyscale = try parseAbcKey(a, val);
+            },
+            'M' => if (out.timesignature == null) {
+                out.timesignature = try parseAbcMeter(a, val);
+            },
+            'Q' => if (out.bpm == null) {
+                out.bpm = try parseAbcTempo(a, val);
+            },
+            else => {},
+        }
+    }
+    return out;
+}
+
+fn parseAbcKey(a: std.mem.Allocator, val: []const u8) !?[]const u8 {
+    if (val.len == 0 or val[0] < 'A' or val[0] > 'G') return null;
+    var i: usize = 1;
+    var acc: []const u8 = "";
+    if (i < val.len and (val[i] == '#' or val[i] == 'b')) {
+        acc = if (val[i] == 'b') "♭" else "#";
+        i += 1;
+    }
+    const rem = std.mem.trimStart(u8, val[i..], " \t");
+    const mode: []const u8 = if (rem.len == 0 or std.mem.eql(u8, rem, "maj") or std.mem.eql(u8, rem, "major"))
+        "major"
+    else if (std.mem.eql(u8, rem, "m") or std.mem.eql(u8, rem, "min") or std.mem.eql(u8, rem, "minor"))
+        "minor"
+    else
+        return null;
+    return try std.fmt.allocPrint(a, "{c}{s} {s}", .{ val[0], acc, mode });
+}
+
+fn parseAbcMeter(a: std.mem.Allocator, val: []const u8) !?[]const u8 {
+    const slash = std.mem.indexOfScalar(u8, val, '/') orelse return null;
+    const num = val[0..slash];
+    const den = val[slash + 1 ..];
+    if (num.len == 0 or den.len == 0) return null;
+    for (num) |c| if (!std.ascii.isDigit(c)) return null;
+    for (den) |c| if (!std.ascii.isDigit(c)) return null;
+    return try a.dupe(u8, num);
+}
+
+fn parseAbcTempo(a: std.mem.Allocator, val: []const u8) !?[]const u8 {
+    const eq = std.mem.indexOfScalar(u8, val, '=') orelse return null;
+    const lhs = std.mem.trim(u8, val[0..eq], " \t");
+    const rhs = std.mem.trim(u8, val[eq + 1 ..], " \t");
+    const slash = std.mem.indexOfScalar(u8, lhs, '/') orelse return null;
+    const num = std.fmt.parseInt(u32, lhs[0..slash], 10) catch return null;
+    const den = std.fmt.parseInt(u32, lhs[slash + 1 ..], 10) catch return null;
+    if (num == 0 or den == 0) return null;
+    const raw = std.fmt.parseFloat(f64, rhs) catch return null;
+    if (!std.math.isFinite(raw) or raw <= 0) return null;
+    const bpm = raw * 4.0 * @as(f64, @floatFromInt(num)) / @as(f64, @floatFromInt(den));
+    if (!std.math.isFinite(bpm) or bpm <= 0) return null;
+    if (bpm == @trunc(bpm) and bpm < 1e9) {
+        return try std.fmt.allocPrint(a, "{d}", .{@as(u64, @intFromFloat(bpm))});
+    }
+    return try std.fmt.allocPrint(a, "{d:.1}", .{bpm});
 }
 
 // ── the plan ──
@@ -677,6 +849,10 @@ pub const Request = struct {
     timesignature: ?[]const u8 = null,
     /// The DiT's lyric language when the plan names none (the reference asks py3langid).
     vocal_language: []const u8 = "en",
+    /// Plan an intermediate ABC score before music codes (implied when `score` is provided).
+    use_abc: bool = false,
+    /// Validated ABC score prefix (cover, from `validateScore`): replaces the ABC stage while keeping plan + music stages.
+    score: ?[]const u8 = null,
 };
 
 /// Called once per generated token with the stage's name; an error stops the stage.
@@ -689,24 +865,42 @@ pub const Tick = struct {
     }
 };
 
-/// The LM's result: the 25 Hz codes and the DiT's two condition texts (all owned by the caller's allocator).
+/// The LM's result: the 25 Hz codes, optional ABC score, and the DiT's two condition texts (owned by the caller).
 pub const Song = struct {
     codes: []u32,
     caption: []u8,
     lyrics: []u8,
+    abc: ?[]u8 = null,
     seconds: f64,
     /// Plan tokens drawn (every try) and the plan stage's wall time.
     plan_tokens: usize = 0,
     plan_ns: u64 = 0,
+    /// ABC score tokens drawn and the ABC stage's wall time (0 when not planned).
+    abc_tokens: usize = 0,
+    abc_ns: u64 = 0,
 
     pub fn deinit(s: *Song, a: std.mem.Allocator) void {
         a.free(s.codes);
         a.free(s.caption);
         a.free(s.lyrics);
+        if (s.abc) |t| a.free(t);
     }
 };
 
-const Stop = enum { token, limit };
+const Stop = enum { token, text, limit };
+
+/// Checks whether the decoded suffix of `ids` contains `needle` (bounded to the last 8 tokens).
+fn endsWithStopText(m: *const lm_mod.Lm, a: std.mem.Allocator, ids: []const u32, needle: []const u8) !bool {
+    if (ids.len == 0 or needle.len == 0) return false;
+    // Skip decoding when the latest token cannot end `needle`.
+    if (m.tok.id_to_token.get(ids[ids.len - 1])) |piece| {
+        if (std.mem.indexOfScalar(u8, piece, needle[needle.len - 1]) == null) return false;
+    }
+    const tail = ids[ids.len -| 8..];
+    const s = try m.tok.decode(a, tail, false);
+    defer a.free(s);
+    return std.mem.indexOf(u8, s, needle) != null;
+}
 
 /// Samples after `prefix ++ ids` until a stop token or `limit` tokens in `ids` (stops appended only when `keep_stop`
 /// says so). On the full head the music range is blocked; on the music head `ids` hold vocabulary ids and the
@@ -721,12 +915,14 @@ fn sample(
     limit: usize,
     seed: u64,
     keep_stop: *const fn (m: *const lm_mod.Lm, id: u32) bool,
+    stop_think: bool,
+    stop_text: ?[]const u8,
     stage: []const u8,
     tick: Tick,
 ) !Stop {
     if (mlx.streamIsGpu(m.s) and cfg.top_k > 0 and !m.host_sampling) {
-        if (m.drafter) |dr| return sampleDrafted(m, dr, a, prefix, ids, head, cfg, limit, seed, keep_stop, stage, tick);
-        return samplePipelined(m, a, prefix, ids, head, cfg, limit, seed, keep_stop, stage, tick);
+        if (m.drafter) |dr| return sampleDrafted(m, dr, a, prefix, ids, head, cfg, limit, seed, keep_stop, stop_think, stop_text, stage, tick);
+        return samplePipelined(m, a, prefix, ids, head, cfg, limit, seed, keep_stop, stop_think, stop_text, stage, tick);
     }
     var sess = try m.session(prefix.len + @max(limit, ids.items.len) + 1);
     defer sess.deinit();
@@ -748,13 +944,14 @@ fn sample(
         }
         const pick = draw(logits, history.items, cfg, prng.random().float(f64), scratch);
         const id: u32 = if (head == .music) m.music_ids[pick] else pick;
-        if (m.isStop(id) or (head == .full and id == m.think_end)) {
+        if (m.isStop(id) or (stop_think and head == .full and id == m.think_end)) {
             if (keep_stop(m, id)) try ids.append(a, id);
             return .token;
         }
         try ids.append(a, id);
         try history.append(a, pick);
         try tick.at(stage, ids.items.len, limit);
+        if (stop_text) |needle| if (try endsWithStopText(m, a, ids.items, needle)) return .text;
         if (ids.items.len >= limit) break;
         const next = try m.feed(&sess, &.{id}, head);
         m.a.free(logits);
@@ -776,6 +973,8 @@ fn samplePipelined(
     limit: usize,
     seed: u64,
     keep_stop: *const fn (m: *const lm_mod.Lm, id: u32) bool,
+    stop_think: bool,
+    stop_text: ?[]const u8,
     stage: []const u8,
     tick: Tick,
 ) !Stop {
@@ -817,12 +1016,13 @@ fn samplePipelined(
         current = next;
         next = .{ .ctx = null };
         const id: u32 = if (head == .music) m.music_ids[pick] else pick;
-        if (m.isStop(id) or (head == .full and id == m.think_end)) {
+        if (m.isStop(id) or (stop_think and head == .full and id == m.think_end)) {
             if (keep_stop(m, id)) try ids.append(a, id);
             return .token;
         }
         try ids.append(a, id);
         try tick.at(stage, ids.items.len, limit);
+        if (stop_text) |needle| if (try endsWithStopText(m, a, ids.items, needle)) return .text;
     }
     return .limit;
 }
@@ -843,6 +1043,8 @@ fn sampleDrafted(
     limit: usize,
     seed: u64,
     keep_stop: *const fn (m: *const lm_mod.Lm, id: u32) bool,
+    stop_think: bool,
+    stop_text: ?[]const u8,
     stage: []const u8,
     tick: Tick,
 ) !Stop {
@@ -880,13 +1082,14 @@ fn sampleDrafted(
     while (true) {
         for (picks[0..n_picks]) |pick| {
             const id: u32 = if (head == .music) m.music_ids[pick] else pick;
-            if (m.isStop(id) or (head == .full and id == m.think_end)) {
+            if (m.isStop(id) or (stop_think and head == .full and id == m.think_end)) {
                 if (keep_stop(m, id)) try ids.append(a, id);
                 return .token;
             }
             try ids.append(a, id);
             try history.append(a, @intCast(pick));
             try tick.at(stage, ids.items.len, limit);
+            if (stop_text) |needle| if (try endsWithStopText(m, a, ids.items, needle)) return .text;
             if (ids.items.len >= limit) return .limit;
         }
         const n = try draftRound(m, dr, &d, &sess, &ctx, ids.items[ids.items.len - 1], history.items, cap, head, prng.random(), &picks);
@@ -1008,7 +1211,52 @@ fn keepNone(m: *const lm_mod.Lm, id: u32) bool {
     return false;
 }
 
-/// The plan and the music, then the DiT's conditions (`lm/stages.py` `compose` without the score stage).
+/// Caps the music token budget to what fits in `lm.CONTEXT` after `prefix_len` and draft headroom.
+fn musicLimit(duration: ?f64, prefix_len: usize) !usize {
+    const headroom: usize = @intCast(lm_mod.DRAFT_MUSIC + 2);
+    const room = @as(usize, @intCast(lm_mod.CONTEXT)) -| (prefix_len + headroom);
+    if (room < 2) return error.ContextFull;
+    return @min(try musicBudget(duration orelse MAX_DURATION_SECONDS), room);
+}
+
+const AbcStageResult = struct {
+    abc_out: ?[]u8,
+    music_text: []const u8,
+};
+
+/// Resolves a model-generated ABC stage into the output score and the music stage's prompt text:
+/// closed `</abc>`, barline-recovered prefix, or fallback to `use_abc: false`.
+fn finalizeAbc(a: std.mem.Allocator, arena: std.mem.Allocator, abc_stop: Stop, raw_in: []const u8, chat: []const u8, user: []const u8, plan_text: []const u8) !AbcStageResult {
+    var raw = raw_in;
+    if (abc_stop == .text) {
+        if (std.mem.indexOf(u8, raw, "</abc>")) |at| raw = raw[0 .. at + "</abc>".len];
+    }
+    if (abc_stop == .text and std.mem.endsWith(u8, raw, "</abc>")) {
+        const body = raw[0 .. raw.len - "</abc>".len];
+        const abc_out = try a.dupe(u8, body);
+        errdefer a.free(abc_out);
+        return .{
+            .abc_out = abc_out,
+            .music_text = try std.mem.concat(arena, u8, &.{ chat, plan_text, "\n<abc>\n", raw, "\n\n" }),
+        };
+    }
+    const complete = completedAbcPrefix(raw);
+    if (complete.len > 0) {
+        const abc_out = try std.mem.concat(a, u8, &.{ complete, "\n" });
+        errdefer a.free(abc_out);
+        return .{
+            .abc_out = abc_out,
+            .music_text = try std.mem.concat(arena, u8, &.{ chat, plan_text, "\n<abc>\n", complete, "\n</abc>\n\n" }),
+        };
+    }
+    const without_abc = try chatPrompt(arena, user, false);
+    return .{
+        .abc_out = null,
+        .music_text = try std.mem.concat(arena, u8, &.{ without_abc, plan_text, "\n\n" }),
+    };
+}
+
+/// The plan, optional ABC score (planned or given for a cover), and music stages (`lm/stages.py`).
 pub fn compose(m: *const lm_mod.Lm, a: std.mem.Allocator, req: Request, tick: Tick) !Song {
     var arena_state = std.heap.ArenaAllocator.init(a);
     defer arena_state.deinit();
@@ -1016,11 +1264,28 @@ pub fn compose(m: *const lm_mod.Lm, a: std.mem.Allocator, req: Request, tick: Ti
     const io = std.Io.Threaded.global_single_threaded.io();
     const t0 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
 
+    var given_score: ?[]const u8 = null;
+    var score_meta: ScoreMeta = .{};
+    if (req.score) |score| {
+        if (score.len > 0) {
+            const score_ids = try m.tok.encode(arena, score);
+            if (score_ids.len > ABC_LIMIT) return error.ScoreTooLong;
+            given_score = score;
+            score_meta = try scoreMetas(arena, score);
+        }
+    }
+    const use_abc = req.use_abc or given_score != null;
+
     const user = try userPrompt(arena, req.caption, req.lyrics);
-    const chat = try chatPrompt(arena, user);
+    const chat = try chatPrompt(arena, user, use_abc);
     const prefix = try m.tok.encode(arena, chat);
 
-    var given: Given = .{ .keyscale = req.keyscale, .timesignature = req.timesignature };
+    // Explicit request fields win over a cover score's header defaults.
+    var given: Given = .{
+        .keyscale = req.keyscale orelse score_meta.keyscale,
+        .timesignature = req.timesignature orelse score_meta.timesignature,
+        .bpm = score_meta.bpm,
+    };
     if (req.bpm) |b| given.bpm = try std.fmt.allocPrint(arena, "{d}", .{b});
     if (req.duration) |d| {
         const buf = try arena.alloc(u8, 64);
@@ -1049,7 +1314,7 @@ pub fn compose(m: *const lm_mod.Lm, a: std.mem.Allocator, req: Request, tick: Ti
         }
         const seed = req.seed +% attempt *% RETRY_SEED_STRIDE +% forced;
         const before = ids.items.len;
-        const stop = try sample(m, a, prefix, &ids, .full, Sampling.plan, PLAN_LIMIT, seed, &keepThinkEnd, "plan", tick);
+        const stop = try sample(m, a, prefix, &ids, .full, Sampling.plan, PLAN_LIMIT, seed, &keepThinkEnd, true, null, "plan", tick);
         plan_tokens += ids.items.len -| before;
         const text = try m.tok.decode(arena, ids.items, false);
         const closed = if (stop == .token) extractPlan(text) else null;
@@ -1089,11 +1354,36 @@ pub fn compose(m: *const lm_mod.Lm, a: std.mem.Allocator, req: Request, tick: Ti
     const seconds = plan.duration.?;
     const plan_ns: u64 = @intCast(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t0);
 
-    // The music: 25 codes a second on the music head, the reference's budget (the request's duration, else the cap).
-    const music_prefix = try m.tok.encode(arena, try std.mem.concat(arena, u8, &.{ chat, plan_text, "\n\n" }));
-    const limit = try musicBudget(req.duration orelse MAX_DURATION_SECONDS);
+    // Optional Stage 2 (ABC score): given score stands in place of model-written score;
+    // an unclosed generated score recovers through the last barline, or falls back to `use_abc: false`.
+    var abc_out: ?[]u8 = null;
+    errdefer if (abc_out) |t| a.free(t);
+    var abc_tokens: usize = 0;
+    var abc_ns: u64 = 0;
+    var music_text: []const u8 = undefined;
+    if (given_score) |score| {
+        abc_out = try std.mem.concat(a, u8, &.{ score, "\n" });
+        music_text = try std.mem.concat(arena, u8, &.{ chat, plan_text, "\n<abc>\n", score, "\n</abc>\n\n" });
+    } else if (use_abc) {
+        const t_abc0 = std.Io.Timestamp.now(io, .awake).toNanoseconds();
+        const abc_prefix = try m.tok.encode(arena, try std.mem.concat(arena, u8, &.{ chat, plan_text, "\n<abc>\n" }));
+        ids.clearRetainingCapacity();
+        const abc_stop = try sample(m, a, abc_prefix, &ids, .full, Sampling.abc, ABC_LIMIT, req.seed, &keepNone, false, "</abc>", "abc", tick);
+        abc_tokens = ids.items.len;
+        const raw = try m.tok.decode(arena, ids.items, false);
+        const done = try finalizeAbc(a, arena, abc_stop, raw, chat, user, plan_text);
+        abc_out = done.abc_out;
+        music_text = done.music_text;
+        abc_ns = @intCast(std.Io.Timestamp.now(io, .awake).toNanoseconds() - t_abc0);
+    } else {
+        music_text = try std.mem.concat(arena, u8, &.{ chat, plan_text, "\n\n" });
+    }
+
+    // The music: 25 codes a second on the music head, bounded by the request's duration and remaining LM context.
+    const music_prefix = try m.tok.encode(arena, music_text);
+    const limit = try musicLimit(req.duration, music_prefix.len);
     ids.clearRetainingCapacity();
-    _ = try sample(m, a, music_prefix, &ids, .music, Sampling.music, limit, req.seed +% 1, &keepNone, "music", tick);
+    _ = try sample(m, a, music_prefix, &ids, .music, Sampling.music, limit, req.seed +% 1, &keepNone, false, null, "music", tick);
     if (ids.items.len == 0) return error.NoMusic;
     const codes = try a.alloc(u32, ids.items.len);
     errdefer a.free(codes);
@@ -1101,7 +1391,17 @@ pub fn compose(m: *const lm_mod.Lm, a: std.mem.Allocator, req: Request, tick: Ti
 
     const language = ditLanguage(plan.language, req.lyrics, req.vocal_language);
     const cond = try formatCondition(a, plan.caption orelse strip(req.caption), req.lyrics, plan, seconds, language);
-    return .{ .codes = codes, .caption = cond.caption, .lyrics = cond.lyrics, .seconds = seconds, .plan_tokens = plan_tokens, .plan_ns = plan_ns };
+    return .{
+        .codes = codes,
+        .caption = cond.caption,
+        .lyrics = cond.lyrics,
+        .abc = abc_out,
+        .seconds = seconds,
+        .plan_tokens = plan_tokens,
+        .plan_ns = plan_ns,
+        .abc_tokens = abc_tokens,
+        .abc_ns = abc_ns,
+    };
 }
 
 // ── tests ──
@@ -1118,10 +1418,184 @@ test "acemusic stages: the prompt is the reference's, bytes for bytes" {
     defer a.free(inst);
     try testing.expectEqualStrings("# Caption\npiano\n\n# Lyric\n[Instrumental]\n", inst);
     try testing.expectError(error.EmptyCaption, userPrompt(a, "  ", "x"));
-    const chat = try chatPrompt(a, inst);
+    const chat = try chatPrompt(a, inst, false);
     defer a.free(chat);
     try testing.expectEqualStrings("<|im_start|>system\n# Instruction\nGenerate audio semantic tokens based on the given conditions:<|im_end|>\n" ++
         "<|im_start|>user\n# Caption\npiano\n\n# Lyric\n[Instrumental]\n\n\n# Reference\nnone\nuse_abc: false<|im_end|>\n<|im_start|>assistant\n", chat);
+    const chat_abc = try chatPrompt(a, inst, true);
+    defer a.free(chat_abc);
+    try testing.expect(std.mem.indexOf(u8, chat_abc, "use_abc: true<|im_end|>") != null);
+}
+
+test "acemusic stages: completedAbcPrefix and scoreMetas match reference rules" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const score =
+        \\X:1
+        \\T:
+        \\M:4/4
+        \\L:1/16
+        \\Q:1/4=120
+        \\V: Vocal clef=treble name="Vocal Melody" snm="Vocal"
+        \\K:Bb
+        \\% verse | ignored
+        \\V: Vocal
+        \\"Bb|C"B2c2c2c2c4E2F2-|"Eb"F2d4d6z4|
+        \\V: Ins
+        \\Z|z12z2d2|trailing
+    ;
+    const complete = completedAbcPrefix(score);
+    try testing.expect(std.mem.endsWith(u8, complete, "z2d2|"));
+    try testing.expectEqualStrings("X:1\nM:4/4\nK:C\nC4D4E4F4|", completedAbcPrefix("X:1\nM:4/4\nK:C\nC4D4E4F4|"));
+    try testing.expectEqualStrings("", completedAbcPrefix("X:1\nT:\n"));
+    try testing.expectEqualStrings("", completedAbcPrefix("K:C\n% comment |\n\"C|G\"\n"));
+
+    try testing.expectEqualStrings("X:1\nM:4/4\nK:C\nC4D4E4F4|", validateScore("  X:1\nM:4/4\nK:C\nC4D4E4F4|trailing ").ok);
+    try testing.expectEqualStrings("'abc' needs a K: header and at least one complete bar", validateScore("X:1\nT:\n").err);
+    try testing.expectEqualStrings("'abc' must not contain '</abc>'", validateScore("X:1\nK:C\nC4|</abc>\nD4|").err);
+    try testing.expectEqualStrings("'abc' must not contain '<|im_end|>'", validateScore("X:1\nK:C\nC4|<|im_end|>\nD4|").err);
+
+    const m1 = try scoreMetas(a, complete);
+    try testing.expectEqualStrings("B♭ major", m1.keyscale.?);
+    try testing.expectEqualStrings("4", m1.timesignature.?);
+    try testing.expectEqualStrings("120", m1.bpm.?);
+
+    const m2 = try scoreMetas(a, "M:6/8\nQ:3/8=60\nK:F#m\n");
+    try testing.expectEqualStrings("F# minor", m2.keyscale.?);
+    try testing.expectEqualStrings("6", m2.timesignature.?);
+    try testing.expectEqualStrings("90", m2.bpm.?);
+
+    const m3 = try scoreMetas(a, "K:Ddor\nQ:0/4=120\n");
+    try testing.expect(m3.keyscale == null and m3.timesignature == null and m3.bpm == null);
+    const m4 = try scoreMetas(a, "Q:10/1=1e308\n");
+    try testing.expect(m4.bpm == null);
+    const m5 = try scoreMetas(a, "Q:1/1000000=1e-320\n");
+    try testing.expect(m5.bpm == null);
+
+    // musicLimit clamps auto-duration to remaining LM context so long ABC scores never hit ContextFull.
+    try testing.expectEqual(@as(usize, @intCast(lm_mod.CONTEXT)) - 10000 - @as(usize, @intCast(lm_mod.DRAFT_MUSIC + 2)), try musicLimit(null, 10000));
+    try testing.expectEqual(@as(usize, 1500), try musicLimit(60, 10000));
+    try testing.expectError(error.ContextFull, musicLimit(null, @intCast(lm_mod.CONTEXT)));
+
+    // finalizeAbc covers closed </abc>, unclosed barline recovery, and fallback to use_abc: false.
+    const user = try userPrompt(a, "jazz", "");
+    const chat = try chatPrompt(a, user, true);
+    const plan_t = "<think>\nduration: 5\n</think>";
+    const closed_res = try finalizeAbc(testing.allocator, a, .text, "X:1\nK:C\nC4|\n</abc>extra", chat, user, plan_t);
+    defer if (closed_res.abc_out) |t| testing.allocator.free(t);
+    try testing.expectEqualStrings("X:1\nK:C\nC4|\n", closed_res.abc_out.?);
+    try testing.expect(std.mem.endsWith(u8, closed_res.music_text, "\n<abc>\nX:1\nK:C\nC4|\n</abc>\n\n"));
+
+    const rec_res = try finalizeAbc(testing.allocator, a, .limit, "X:1\nK:C\nC4|trailing", chat, user, plan_t);
+    defer if (rec_res.abc_out) |t| testing.allocator.free(t);
+    try testing.expectEqualStrings("X:1\nK:C\nC4|\n", rec_res.abc_out.?);
+    try testing.expect(std.mem.endsWith(u8, rec_res.music_text, "\n<abc>\nX:1\nK:C\nC4|\n</abc>\n\n"));
+
+    const fb_res = try finalizeAbc(testing.allocator, a, .limit, "no header here", chat, user, plan_t);
+    try testing.expect(fb_res.abc_out == null);
+    try testing.expect(std.mem.indexOf(u8, fb_res.music_text, "use_abc: false<|im_end|>") != null);
+}
+
+test "acemusic stages: endsWithStopText detects </abc> across token boundaries" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("plugin.zig").stageTinyPack(arena.allocator(), &tmp);
+    const lm_dir = try std.fs.path.join(arena.allocator(), &.{ root, "lm" });
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const m = try lm_mod.Lm.load(testing.io, testing.allocator, lm_dir, 4, 2, s);
+    defer m.deinit();
+
+    const partial = try m.tok.encode(arena.allocator(), "C4D4|</ab");
+    var no_alloc = std.testing.FailingAllocator.init(testing.allocator, .{ .fail_index = 0 });
+    try testing.expect(!try endsWithStopText(m, no_alloc.allocator(), partial, "</abc>"));
+    const closed = try m.tok.encode(arena.allocator(), "X:1\nK:C\nC4D4|</abc>");
+    try testing.expect(try endsWithStopText(m, testing.allocator, closed, "</abc>"));
+}
+
+test "acemusic stages: compose runs given score with header defaults and planned use_abc stage" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("plugin.zig").stageTinyPack(arena.allocator(), &tmp);
+    const lm_dir = try std.fs.path.join(arena.allocator(), &.{ root, "lm" });
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const m = try lm_mod.Lm.load(testing.io, testing.allocator, lm_dir, 4, 2, s);
+    defer m.deinit();
+
+    // Given score: returns normalized abc with trailing newline and injects scoreMetas defaults into condition.
+    const raw_score = "X:1\nM:6/8\nQ:3/8=60\nK:Bb\nC4D4E4|";
+    var cov = try compose(m, testing.allocator, .{
+        .caption = "warm jazz",
+        .lyrics = "",
+        .seed = 3,
+        .duration = 5,
+        .score = raw_score,
+    }, .{});
+    defer cov.deinit(testing.allocator);
+    try testing.expectEqualStrings("X:1\nM:6/8\nQ:3/8=60\nK:Bb\nC4D4E4|\n", cov.abc.?);
+    try testing.expectEqual(@as(usize, 0), cov.abc_tokens);
+    try testing.expectEqual(@as(u64, 0), cov.abc_ns);
+    try testing.expect(std.mem.indexOf(u8, cov.caption, "- bpm: 90\n") != null);
+    try testing.expect(std.mem.indexOf(u8, cov.caption, "- timesignature: 6\n") != null);
+    try testing.expect(std.mem.indexOf(u8, cov.caption, "- keyscale: B♭ major\n") != null);
+
+    // Explicit request fields override scoreMetas.
+    var overridden = try compose(m, testing.allocator, .{
+        .caption = "warm jazz",
+        .lyrics = "",
+        .seed = 3,
+        .duration = 5,
+        .bpm = 132,
+        .keyscale = "D minor",
+        .timesignature = "4",
+        .score = raw_score,
+    }, .{});
+    defer overridden.deinit(testing.allocator);
+    try testing.expect(std.mem.indexOf(u8, overridden.caption, "- bpm: 132\n") != null);
+    try testing.expect(std.mem.indexOf(u8, overridden.caption, "- timesignature: 4\n") != null);
+    try testing.expect(std.mem.indexOf(u8, overridden.caption, "- keyscale: D minor\n") != null);
+
+    // A score exceeding ABC_LIMIT tokens is refused before any forward.
+    var over: std.ArrayList(u8) = .empty;
+    defer over.deinit(testing.allocator);
+    try over.appendSlice(testing.allocator, "X:1\nK:C\n");
+    for (0..(ABC_LIMIT / 3) + 2) |_| try over.appendSlice(testing.allocator, "C4|");
+    try testing.expectError(error.ScoreTooLong, compose(m, testing.allocator, .{
+        .caption = "warm jazz",
+        .lyrics = "",
+        .seed = 3,
+        .duration = 5,
+        .score = over.items,
+    }, .{}));
+
+    // Planned use_abc without a given score emits the "abc" stage tick, times it separately, and completes cleanly.
+    const Seen = struct {
+        abc: usize = 0,
+        fn step(ctx: ?*anyopaque, stage: []const u8, _: u32, _: u32) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (std.mem.eql(u8, stage, "abc")) self.abc += 1;
+        }
+    };
+    var seen: Seen = .{};
+    var planned = try compose(m, testing.allocator, .{
+        .caption = "lofi piano",
+        .lyrics = "",
+        .seed = 3,
+        .duration = 5,
+        .use_abc = true,
+    }, .{ .ctx = &seen, .step = Seen.step });
+    defer planned.deinit(testing.allocator);
+    try testing.expect(seen.abc > 0 and seen.abc < 32);
+    try testing.expectEqual(seen.abc, planned.abc_tokens);
+    try testing.expect(planned.abc_ns > 0);
+    try testing.expect(planned.abc != null);
+    try testing.expect(planned.codes.len > 0);
 }
 
 test "acemusic stages: given fields cut the plan where it departs" {
@@ -1261,12 +1735,12 @@ test "acemusic stages: the pipelined device loop draws the host loop's plan and 
     const m = try lm_mod.Lm.load(testing.io, testing.allocator, try std.fs.path.join(arena.allocator(), &.{ root, "lm" }), 4, 2, mlx.gpuStream());
     defer m.deinit();
     const prefix = [_]u32{ 257, 10, 65, 66, 67, 258, 10 };
-    for ([_]struct { lm_mod.Head, Sampling, usize }{ .{ .music, Sampling.music, 120 }, .{ .full, Sampling.plan, 60 } }) |c| {
+    for ([_]struct { lm_mod.Head, Sampling, usize }{ .{ .music, Sampling.music, 120 }, .{ .full, Sampling.plan, 60 }, .{ .full, Sampling.abc, 60 } }) |c| {
         var got: [2]std.ArrayList(u32) = .{ .empty, .empty };
         defer for (&got) |*g| g.deinit(testing.allocator);
         for (&got, [_]bool{ true, false }) |*g, host| {
             m.host_sampling = host;
-            _ = try sample(m, testing.allocator, &prefix, g, c[0], c[1], c[2], 11, &keepNone, "test", .{});
+            _ = try sample(m, testing.allocator, &prefix, g, c[0], c[1], c[2], 11, &keepNone, true, null, "test", .{});
         }
         try testing.expect(got[0].items.len > 0);
         try testing.expectEqualSlices(u32, got[0].items, got[1].items);
@@ -1334,7 +1808,7 @@ test "acemusic stages: drafted rounds are seeded, and draw the plain loop's code
     const prefix = [_]u32{ 257, 10, 65, 66, 67, 258, 10 };
     var twice: [2]std.ArrayList(u32) = .{ .empty, .empty };
     defer for (&twice) |*r| r.deinit(testing.allocator);
-    for (&twice) |*r| _ = try sample(m, testing.allocator, &prefix, r, .music, Sampling.music, 200, 11, &keepNone, "test", .{});
+    for (&twice) |*r| _ = try sample(m, testing.allocator, &prefix, r, .music, Sampling.music, 200, 11, &keepNone, false, null, "test", .{});
     try testing.expectEqualSlices(u32, twice[0].items, twice[1].items);
     // The codes' histograms (and the stop as one more bin) over seeded runs, drafted against plain: within sampling
     // noise at 2000 draws each.
@@ -1348,7 +1822,7 @@ test "acemusic stages: drafted rounds are seeded, and draw the plain loop's code
         while (count < 2000) : (seed += 1) {
             var ids: std.ArrayList(u32) = .empty;
             defer ids.deinit(testing.allocator);
-            const stop = try sample(m, testing.allocator, &prefix, &ids, .music, Sampling.music, 400, seed, &keepNone, "test", .{});
+            const stop = try sample(m, testing.allocator, &prefix, &ids, .music, Sampling.music, 400, seed, &keepNone, false, null, "test", .{});
             for (ids.items) |id| hist[h][std.mem.indexOfScalar(u32, m.music_ids, id).?] += 1;
             if (stop == .token) hist[h][bins - 1] += 1;
             count += ids.items.len + @intFromBool(stop == .token);
@@ -1379,7 +1853,7 @@ test "acemusic stages: a GPU that refuses the verify fold leaves the drafter out
     const prefix = [_]u32{ 257, 10, 65, 66, 67, 258, 10 };
     var ids: std.ArrayList(u32) = .empty;
     defer ids.deinit(testing.allocator);
-    _ = try sample(m, testing.allocator, &prefix, &ids, .music, Sampling.music, 64, 11, &keepNone, "test", .{});
+    _ = try sample(m, testing.allocator, &prefix, &ids, .music, Sampling.music, 64, 11, &keepNone, false, null, "test", .{});
     try testing.expect(m.drafter == null);
     try testing.expect(ids.items.len > 0);
 }
@@ -1405,7 +1879,7 @@ test "acemusic stages oracle: the chat prompt and the DiT conditions are the ref
     const lyrics = "[Instrumental]";
     const user = try userPrompt(a, caption, lyrics);
     defer a.free(user);
-    const chat = try chatPrompt(a, user);
+    const chat = try chatPrompt(a, user, false);
     defer a.free(chat);
     try testing.expectEqualStrings(want_chat, chat);
     const plan: Plan = .{ .bpm = "80", .timesignature = "4", .keyscale = "C major" };

@@ -15,6 +15,10 @@ fn unreached() noreturn {
     @panic("mlx_serve_mlx_api is not linked in this test root");
 }
 
+fn unreachedScheduler(_: *Scheduler) void {
+    unreached();
+}
+
 /// Media flip goldens compare `/v1/models` `context_length` against the stub config's 4096 cap.
 fn stubContext(model: *const anyopaque) callconv(.c) u32 {
     const cfg: *const ModelConfig = @ptrCast(@alignCast(model));
@@ -69,16 +73,9 @@ pub const api: host_mlx.Api = .{
             unreached();
         }
     }.call,
-    .stop = struct {
-        fn call(_: *Scheduler) void {
-            unreached();
-        }
-    }.call,
-    .cancel_all = struct {
-        fn call(_: *Scheduler) void {
-            unreached();
-        }
-    }.call,
+    .stop = unreachedScheduler,
+    .stop_inference = unreachedScheduler,
+    .cancel_all = unreachedScheduler,
     .has_company = struct {
         fn call(_: *Scheduler) bool {
             unreached();

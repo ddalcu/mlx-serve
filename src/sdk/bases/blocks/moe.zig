@@ -556,6 +556,31 @@ pub fn routedSum(w: *const Moe.Weights, parent: *Graph, x: Array, inds: Array, s
     return parent.keep((try routedExperts(w, &t, x, .{ .inds = inds, .scores = scores }, null, null, null)).sum);
 }
 
+/// Standalone routed sum over `s` (for trunks outside `sdk/bases` that borrow a bound streamed `Moe.Weights`).
+pub fn forwardRoutedStreamed(w: *const Moe.Weights, a: std.mem.Allocator, s: ops.Stream, x: Array, inds: Array, scores: Array) !Array {
+    var g = Graph.init(a, s);
+    defer g.deinit();
+    return g.escape(try routedSum(w, &g, x, inds, scores));
+}
+
+/// One compact slot bank holding a streamed call's experts and each routed pair's remapped row index.
+pub const CallBank = struct { banks: [3]Bank, inds: Array };
+
+/// Fetches a streamed trunk call's experts into a single compact bank owned by `g`; null when the distinct experts
+/// exceed one fetch (`routed.max_call_experts`) so the caller falls back to `forwardRoutedStreamed`.
+pub fn fetchCallBank(w: *const Moe.Weights, g: *Graph, inds: Array) !?CallBank {
+    const st = &(w.streamed orelse return null);
+    if (st.routed.math != .trunk) return null;
+    if (w.gate.expert_scale.ctx != null or w.up.expert_scale.ctx != null) return error.StreamedExpertScales;
+    if (mlx.mlx_array_size(inds) > routed.max_call_ids) return null;
+    const ids = try hostIds(g, inds);
+    defer g.a.free(ids);
+    if (ids.len == 0 or distinctCount(ids) > routed.max_call_experts) return null;
+    const sl = try fetchSlots(w, st, ids);
+    const sh = ops.shape(inds);
+    return try callBank(g, &sl, sh);
+}
+
 const Summed = struct { sum: Array, shared_fused: bool };
 
 /// The routed experts' sum; `shared_fused` when the kernel added the shared expert (`shared_down`) itself. `slots`: `w`'s
@@ -580,12 +605,12 @@ fn routedExperts(w: *const Moe.Weights, g: *Graph, x: Array, r: Routed, shared_d
     const fast_ok = shardedFastDecodeEligible(w);
     const ungated_a4: ?moe_affine4.Ungated = if (B * S != 1 or !fast_ok) null else ungatedA4(w, gq.bits, gq.group_size);
     const fp4_shared: ?moe_affine4.Shared = if (B * S == 1) if (shared_down) |sd| .{ .down = sd, .logit = r.gate_logit.? } else null else null;
-    const cuda_fmt = if (mlx.cudaAvailable()) gather_qmv_rows.moeCudaFormat(B * S, gq.mode, uq.mode, dq.mode, true, false, w.up.expert_scale.ctx != null, w.clamp_limit > 0) else null;
+    const cuda_fmt = if (mlx.cudaAvailable()) gather_qmv_rows.moeCudaFormat(B * S, gq, uq, dq, true, false, w.up.expert_scale.ctx != null, w.clamp_limit > 0 or w.limit_out > 0) else null;
     if (w.format_banks) |fb| {
         out = try formatSwiglu(w, &fb, g, x, r);
         reduced = true;
     } else if (w.streamed) |*st| {
-        const y = try streamedRouted(w, st, g, x, r, shared_down, fp4_shared, cuda_fmt != null, hoist);
+        const y = try streamedRouted(w, st, g, x, r, shared_down, fp4_shared, cuda_fmt != null and cuda_fmt != .affine4, hoist);
         out = y.out;
         reduced = y.reduced;
         shared_fused = y.shared_fused;
@@ -759,7 +784,7 @@ fn affine4Decode(w: *const Moe.Weights, g: *Graph, out: *Array, x: Array, r: Rou
     const ind = try g.astype(try g.reshape(r.inds, &.{k}), .uint32);
     const sc = try g.reshape(r.scores, &.{k});
     const sigtab = try fused_act.swigluSigTable(g.s, xd, std.heap.c_allocator);
-    const y = try moe_affine4.decode(g.s, x1, w.gate.a4(), w.up.a4(), w.down.a4(), w.bank_views, shared, ungated, ind, sc, sigtab, w.gate.qp.group_size);
+    const y = try moe_affine4.decode(g.s, x1, w.gate.a4(), w.up.a4(), w.down.a4(), w.bank_views, shared, null, ungated, ind, sc, sigtab, w.gate.qp.group_size);
     return put(g, out, y, &.{ xs[0], xs[1], xs[2] });
 }
 
@@ -771,7 +796,18 @@ fn cudaDecode(w: *const Moe.Weights, g: *Graph, out: *Array, x: Array, r: Routed
     const ind = try g.astype(try g.reshape(r.inds, &.{ rows, k }), .uint32);
     const sc = try g.reshape(r.scores, &.{ rows, k });
     const gscale: ?Array = if (w.gate.expert_scale.ctx != null) w.gate.expert_scale else null;
-    const y = try moe_cuda.decode(g.s, x2, .{ .w = w.gate.w, .s = w.gate.s }, .{ .w = w.up.w, .s = w.up.s }, .{ .w = w.down.w, .s = w.down.s }, gscale, ind, sc, fmt);
+    const y = try moe_cuda.decode(
+        g.s,
+        x2,
+        .{ .w = w.gate.w, .s = w.gate.s, .b = w.gate.b },
+        .{ .w = w.up.w, .s = w.up.s, .b = w.up.b },
+        .{ .w = w.down.w, .s = w.down.s, .b = w.down.b },
+        gscale,
+        ind,
+        sc,
+        fmt,
+        null,
+    );
     return put(g, out, y, &.{ xs[0], xs[1], xs[2] });
 }
 
@@ -970,7 +1006,7 @@ const SlotCall = struct { sl: *const Slots, n: usize };
 
 /// The routes `inds` as host expert ids (owned by `g.a`).
 fn hostIds(g: *Graph, inds: Array) ![]u16 {
-    const host = try g.astype(inds, .uint32);
+    const host = try g.contiguous(try g.astype(inds, .uint32));
     try mlx.check(mlx.mlx_array_eval(host));
     const n = mlx.mlx_array_size(host);
     if (n > routed.max_call_ids) return error.StreamedCallTooWide;
@@ -1098,7 +1134,7 @@ fn slotArms(w: *const Moe.Weights, g: *Graph, x: Array, r: Routed, sl: *const Sl
 
 /// One bank holding the call's experts and each pair's row in it (`shape`: the routes'): the slot bank itself when
 /// every pair sits in one, else the call's slots gathered from their banks (a pair's rows are a copy of its slot's).
-fn callBank(g: *Graph, sl: *const Slots, shape: []const c_int) !struct { banks: [3]Bank, inds: Array } {
+fn callBank(g: *Graph, sl: *const Slots, shape: []const c_int) !CallBank {
     const n = sl.kind.len;
     const first = sl.kind[0];
     const one = for (sl.kind) |k| {
@@ -1349,6 +1385,50 @@ test "moe: swigluClampOut is min(silu(g), L) * clamp(u, -L, L) at Ling-3.1's L =
         const silu = gd / (1 + @exp(-gd));
         const want = @min(silu, 10.0) * std.math.clamp(@as(f64, uv), -10.0, 10.0);
         try std.testing.expectApproxEqAbs(want, @as(f64, yv), 1e-4 * @max(1.0, @abs(want)));
+    }
+}
+
+fn testBank(g: *Graph, experts: c_int, n: c_int, k: c_int, qp: QuantParams, seed: u64) !Bank {
+    const key = try g.call(mlx.mlx_random_key, .{seed});
+    const w = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ experts, n, k }, 3, .bfloat16, 0, 0.05, key });
+    var q = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(q);
+    try mlx.check(mlx.mlx_quantize(&q, w, mlx.mlx_optional_int.some(@intCast(qp.group_size)), mlx.mlx_optional_int.some(@intCast(qp.bits)), @tagName(qp.mode), .{ .ctx = null }, g.s));
+    const b: Array = if (mlx.mlx_vector_array_size(q) > 2) try g.call(mlx.mlx_vector_array_get, .{ q, 2 }) else .{ .ctx = null };
+    return .{ .w = try g.call(mlx.mlx_vector_array_get, .{ q, 0 }), .s = try g.call(mlx.mlx_vector_array_get, .{ q, 1 }), .b = b, .qp = qp };
+}
+
+test "moe: experts clamped after the SiLU (limit_out) decline the CUDA fused decode, which does not apply the clamp" {
+    if (!mlx.cudaAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    const testing = std.testing;
+    var g = Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const D = 256;
+    const I = 128;
+    const E = 8;
+    const key = try g.call(mlx.mlx_random_key, .{7});
+    const router = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ D, E }, 2, .bfloat16, 0, 0.1, key });
+    const bias = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{E}, 1, .float32, 0, 0.1, key });
+    const x = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ 1, 1, D }, 3, .bfloat16, 0, 1, key });
+    for ([_]QuantParams{ .{ .mode = .mxfp8, .bits = 8, .group_size = 32 }, .{ .bits = 4, .group_size = 64 } }) |qp| {
+        var w: Moe.Weights = .{
+            .router = .{ .w = router },
+            .route = .{ .sigmoid_bias = .{ .expert_bias = bias, .norm = true, .scale = 2.5 } },
+            .gate = try testBank(&g, E, I, D, qp, 1),
+            .up = try testBank(&g, E, I, D, qp, 2),
+            .down = try testBank(&g, E, D, I, qp, 3),
+            .top_k = 2,
+            .experts = E,
+        };
+        // The plain SwiGLU takes the fused arm, so the clamped layer below reaches the same branch.
+        const before = moe_cuda.served;
+        _ = try mlp(&w, &g, x);
+        try testing.expectEqual(before + 1, moe_cuda.served);
+        // As a Ling-3.1 layer loads: no kernel claims the clamp and clamp_limit stays 0.
+        w.clamp = null;
+        w.limit_out = 0.05;
+        _ = try mlp(&w, &g, x);
+        try testing.expectEqual(before + 1, moe_cuda.served);
     }
 }
 

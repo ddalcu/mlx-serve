@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../util/log.zig");
 const resident = @import("resident.zig");
+const shard_mod = @import("shard.zig");
 const pd = @import("../util/pack_dir.zig");
 const modelopt_pack = @import("../quant/nvfp4/modelopt_pack.zig");
 const system = @import("../util/system.zig");
@@ -44,6 +45,8 @@ pub const LoadOpts = struct {
     defer_qwen4_norms: bool = false,
     dsv41: bool = false,
     nocache: bool = false,
+    /// Only the generic tensor split consumes weights cut on disk.
+    shard_experts: bool = false,
     shard: []const u8 = "",
     owners: ?*const Owners = null,
     carriers: ?*const Carriers = null,
@@ -417,6 +420,12 @@ fn packBytesBeatCache(pack_bytes: u64, avail_bytes: u64) bool {
     return pack_bytes >= avail_bytes;
 }
 
+fn metaGet(meta: mlx.mlx_map_string_to_string, key: [*:0]const u8) ?[]const u8 {
+    var value: [*:0]const u8 = undefined;
+    if (mlx.mlx_map_string_to_string_get(&value, meta, key) != 0) return null;
+    return std.mem.span(value);
+}
+
 pub fn loadSafetensorsFile(
     allocator: std.mem.Allocator,
     weights: *Weights,
@@ -435,6 +444,9 @@ pub fn loadSafetensorsFile(
     else
         try mlx.check(mlx.mlx_load_safetensors(&tensor_map, &meta_map, path, s));
 
+    const Cut = shard_mod.TensorCut;
+    var cut = try Cut.parse(allocator, metaGet(meta_map, Cut.part_key), metaGet(meta_map, Cut.cut_key));
+    defer cut.names.deinit(allocator);
     const iter = mlx.mlx_map_string_to_array_iterator_new(tensor_map);
     defer _ = mlx.mlx_map_string_to_array_iterator_free(iter);
 
@@ -449,6 +461,7 @@ pub fn loadSafetensorsFile(
         }
 
         const key_str = std.mem.span(key.?);
+        const sliced = cut.names.remove(key_str);
 
         // Placement follows the scan's carrier of record (`Carriers`' rules):
         // a foreign copy drops, a retired leaf is shed below once the placed
@@ -508,8 +521,7 @@ pub fn loadSafetensorsFile(
             if (ndim == 1) narrowed_1d += 1;
         }
 
-        // oMLX's V4.1 packs nest the text model under `language_model.`: kept under the release's names.
-        const name = if (opts.dsv41 and std.mem.startsWith(u8, key_str, dsv41_text_prefix)) key_str[dsv41_text_prefix.len..] else key_str;
+        const name = if (opts.dsv41) shard_mod.dsv41Name(key_str) else key_str;
         const owned_key = try allocator.dupe(u8, name);
         const gpe = weights.map.getOrPut(owned_key) catch |e| {
             allocator.free(owned_key);
@@ -524,6 +536,16 @@ pub fn loadSafetensorsFile(
             gpe.key_ptr.* = owned_key;
         }
         gpe.value_ptr.* = final_value;
+        if (sliced) {
+            const part = cut.part.?;
+            if (!opts.shard_experts) {
+                log.err("[dist] {s} holds {s} for {d}/{d} and loads only as that tensor rank\n", .{ std.mem.span(path), name, part.rank, part.size });
+                return error.DistTensorPartMismatch;
+            }
+            try weights.tensor_parts.put(weights.allocator, gpe.key_ptr.*, part);
+        } else if (gpe.found_existing) {
+            _ = weights.tensor_parts.remove(name);
+        }
 
         if (std.mem.endsWith(u8, name, ".weight")) {
             // A float winner over a packed copy sheds the pair it retired.
@@ -542,6 +564,7 @@ pub fn loadSafetensorsFile(
             }
         }
     }
+    if (cut.names.count() != 0) return error.InvalidTensorCut;
 }
 
 /// Whether this shard's own tensors hold `key`.
@@ -593,7 +616,7 @@ fn shedQuantPairIfFloat(weights: *Weights, weight_key: []const u8, owners: ?*con
     }
 }
 
-pub const dsv41_text_prefix = "language_model.";
+pub const dsv41_text_prefix = shard_mod.dsv41_text_prefix;
 
 pub fn qwen4NormNeedsFold(key: []const u8) bool {
     const suffixes = [_][]const u8{

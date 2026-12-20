@@ -782,8 +782,9 @@ pub const Forward = extern struct {
     /// `media_offset` on (a chunked prefill resumes there).
     media: Array = .{},
     media_offset: u32 = 0,
-    /// A prompt chunk's M-RoPE angles, cos and sin stacked `[2, 1, 1, rows, rope_dims]` (built from `Parsed.mrope`);
-    /// null = 1-D positions, which then carry the slot's M-RoPE delta.
+    /// A chunk's M-RoPE cos and sin stacked `[2, 1, 1, rows, rope_dims]`, or null for 1-D positions with the slot's delta.
+    /// A trunk taking whole-prompt axes accepts contiguous host-readable int32 `[3, rows]` values in `[0, rows)` at
+    /// offset zero (prefill only, release before reuse with `release_slot`).
     mrope: Array = .{},
     /// How the forward reads and writes `caches`; null = a forward that keeps no state (an encoder).
     cache_ops: ?*const CacheOps = null,
@@ -1374,7 +1375,8 @@ pub const MediaHooks = extern struct {
     /// Times a transcript over its clip (16 kHz mono f32 `pcm`): `units` are its words in spoken order (a `<spk:N>` turn
     /// tag is a unit of its own); `activity` is the clip's `[frames][speakers]` 10 ms speaker probabilities (empty = no
     /// speaker information). Writes 3 values per unit into `out`, plugin-owned until the next call: a start and an end in
-    /// ms from the clip's start, and the speaker's column (`u32` max = none).
+    /// ms from the clip's start, and the speaker's column (`u32` max = none). An optional tail after all triples holds
+    /// one acoustic confidence per unit in thousandths (0..1000).
     word_times: ?*const fn (m: *anyopaque, pcm: Span(f32), units: Span(Str), activity: Span(f32), speakers: u32, out: *Span(u32)) callconv(.c) Verdict = null,
     /// Speaker activity over the clip: `speakers` and f32 probabilities [frames][speakers], one row per 10 ms into `out`
     /// (plugin-owned until the next call).
@@ -1424,6 +1426,17 @@ pub const DistOps = extern struct {
     all_sum: *const fn (ctx: ?*anyopaque, x: Array, out: *Array) callconv(.c) Verdict,
     /// Concatenates every rank's `x` on axis 0 in rank order; returns a new owned `Array` reference in `out`.
     all_gather: *const fn (ctx: ?*anyopaque, x: Array, out: *Array) callconv(.c) Verdict,
+    /// Calls produce twice in row order, starting each sum immediately. On success out receives two owned
+    /// references on stream. The producer lends each partial until the call returns.
+    prefill_halves: ?*const fn (d: *const DistOps, stream: Stream, rows: u32, ctx: *anyopaque, produce: Producer, out: [*]Array) callconv(.c) Verdict = null,
+
+    pub const Producer = *const fn (ctx: *anyopaque, lo: u32, hi: u32, partial: *Array) callconv(.c) Verdict;
+
+    /// A table copied from an older host ends after all_gather.
+    pub fn copy(d: *const DistOps) DistOps {
+        if (d.size >= @sizeOf(DistOps)) return d.*;
+        return .{ .ctx = d.ctx, .rank = d.rank, .world_size = d.world_size, .all_sum = d.all_sum, .all_gather = d.all_gather };
+    }
 };
 
 pub const DistHooks = extern struct {

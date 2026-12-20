@@ -12,7 +12,7 @@ pub const fns = struct {
     // DeepSeek-V4/V4.1: a DSpark round on the module (V4.1: also several slots' at once), V4.1's vision tower
     pub const dspark_round = @import("../spec/dspark.zig").moduleRound;
     pub const dspark_group_round = @import("../spec/dspark_group.zig").moduleGroupRound;
-    pub const dsv41_vision_init = @import("../vision_encoder.zig").initDsv41Tower;
+    pub const dsv41_vision_init_quant = @import("../vision_encoder.zig").initDsv41TowerQuant;
     pub const dsv41_vision_forward = Dsv41Vision.forward;
     pub const dsv41_vision_deinit = Dsv41Vision.deinit;
     // the Thunderbolt cluster's worker (`mlx-serve dist-worker`): whole models served for rank 0

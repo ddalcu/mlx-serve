@@ -46,9 +46,9 @@ const bad_tok_launch: metal.Launch = .{
 };
 
 pub const Part = enum { gateup, downred };
-/// The layer's shared expert: none, gated (a down row and a logit the down kernel adds) or ungated (one more slice of
-/// the expert width through both kernels).
-pub const Shared = enum { none, gated, ungated };
+/// The layer's shared expert: none, gated (a down row and a logit the down kernel adds), folded (a gated one whose
+/// banks ride both kernels' shared slots at their own quant) or ungated (one more slice of the expert width).
+pub const Shared = enum { none, gated, ungated, fold };
 
 pub const Affine4 = struct {
     rig: metal.Rig,
@@ -56,6 +56,9 @@ pub const Affine4 = struct {
     part: Part,
     shared: Shared,
     bits: u32 = 4,
+    /// The shared banks' own width/group when they ride the kernels (the fold and ungated arms).
+    sbits: u32 = 4,
+    sgs: usize = GS,
     tokens: usize = 1,
     row_tile: usize = 1,
     /// Fill both dispatches' inputs (the drift guard chains them).
@@ -84,6 +87,7 @@ pub const Affine4 = struct {
             .part = part,
             .shared = shared,
             .bits = bits,
+            .sbits = bits,
             .banks = @splat(.{ .bits = bits, .gs = GS, .n = 0, .k = 0 }),
         };
     }
@@ -104,9 +108,9 @@ pub const Affine4 = struct {
         }
     }
 
-    /// Ungated shared slices: one expert width (SE 1).
+    /// Shared slices riding the kernels: one expert width (SE 1) for the fold and ungated arms.
     fn se(self: *const Affine4) usize {
-        return @intFromBool(self.shared == .ungated);
+        return @intFromBool(self.shared == .ungated or self.shared == .fold);
     }
 
     fn hiddenOf(part: Part, shape: Shape) usize {
@@ -123,6 +127,7 @@ pub const Affine4 = struct {
         const i = interOf(part, shape);
         const rt = if (part == .gateup) self.row_tile else 1;
         if (shape.rows == 0 or h % 16 != 0 or i % 16 != 0 or h % GS != 0 or i % GS != 0 or h % 2 != 0 or i % (2 * rt) != 0) return null;
+        if (self.se() > 0 and (h % self.sgs != 0 or i % self.sgs != 0)) return null;
         const topk: c_int = @intCast(shape.rows);
         const ch: c_int = @intCast(h);
         const ci: c_int = @intCast(i);
@@ -150,14 +155,19 @@ pub const Affine4 = struct {
             g.int("TOPK", topk);
             g.int("SE", s);
             g.int("BITS", self.bits);
+            // The shared arm's own quant constants — a fold's banks may sit at another width than the routed ones.
+            g.int("SBITS", self.sbits);
+            g.int("SGS", self.sgs);
         } else {
             g.int("I", ci);
             g.int("H", ch);
             g.int("GS", GS);
             g.int("TOPK", topk);
-            g.int("SHARED", @intFromBool(self.shared == .gated));
+            g.int("SHARED", @intFromBool(self.shared == .gated or self.shared == .fold));
             g.int("SI", self.se() * i);
             g.int("BITS", self.bits);
+            g.int("SBITS", self.sbits);
+            g.int("SGS", self.sgs);
         }
         return g;
     }
@@ -190,7 +200,7 @@ pub const Affine4 = struct {
         const down = self.part == .downred or self.both;
         if (up) for (self.banks[0..2]) |*b| try b.fill(a, rng, topk * i, h, DT, stress);
         if (down) try self.banks[2].fill(a, rng, topk * h, i, DT, stress);
-        if (self.shared == .ungated) {
+        if (self.shared == .ungated or self.shared == .fold) {
             if (up) for (self.banks[3..5]) |*b| try b.fill(a, rng, i, h, DT, stress);
             if (down) try self.banks[5].fill(a, rng, h, i, DT, stress);
         }
@@ -244,12 +254,12 @@ pub const Affine4 = struct {
         if (lead) |e| {
             const ce: c_int = @intCast(e);
             w[0] = try rig.input(.uint32, &.{ ce, ci, wpr }, b.words);
-            w[1] = try rig.input(DT, &.{ ce, ci, @intCast(k / GS) }, b.scales);
-            w[2] = try rig.input(DT, &.{ ce, ci, @intCast(k / GS) }, b.biases);
+            w[1] = try rig.input(DT, &.{ ce, ci, @intCast(k / b.gs) }, b.scales);
+            w[2] = try rig.input(DT, &.{ ce, ci, @intCast(k / b.gs) }, b.biases);
         } else {
             w[0] = try rig.input(.uint32, &.{ ci, wpr }, b.words);
-            w[1] = try rig.input(DT, &.{ ci, @intCast(k / GS) }, b.scales);
-            w[2] = try rig.input(DT, &.{ ci, @intCast(k / GS) }, b.biases);
+            w[1] = try rig.input(DT, &.{ ci, @intCast(k / b.gs) }, b.scales);
+            w[2] = try rig.input(DT, &.{ ci, @intCast(k / b.gs) }, b.biases);
         }
         return w;
     }
@@ -270,8 +280,8 @@ pub const Affine4 = struct {
         if (self.part == .gateup or self.both) {
             const g = try bank3(rig, &self.banks[0], topk, i, h);
             const u = try bank3(rig, &self.banks[1], topk, i, h);
-            const sg = if (self.shared == .ungated) try bank3(rig, &self.banks[3], null, i, h) else g;
-            const su = if (self.shared == .ungated) try bank3(rig, &self.banks[4], null, i, h) else u;
+            const sg = if (self.shared == .ungated or self.shared == .fold) try bank3(rig, &self.banks[3], null, i, h) else g;
+            const su = if (self.shared == .ungated or self.shared == .fold) try bank3(rig, &self.banks[4], null, i, h) else u;
             const x_arr = if (self.tokens > 1)
                 try rig.input(DT, &.{ @intCast(self.tokens), @intCast(h) }, self.x)
             else
@@ -280,9 +290,9 @@ pub const Affine4 = struct {
         }
         if (self.part == .downred or self.both) {
             const d = try bank3(rig, &self.banks[2], topk, h, i);
-            const sd = if (self.shared == .ungated) try bank3(rig, &self.banks[5], null, h, i) else d;
+            const sd = if (self.shared == .ungated or self.shared == .fold) try bank3(rig, &self.banks[5], null, h, i) else d;
             const scores = try rig.input(DT, &.{@intCast(topk)}, self.scores);
-            const gated = self.shared == .gated;
+            const gated = self.shared == .gated or self.shared == .fold;
             const sdown = if (gated) try rig.input(DT, &.{@intCast(h)}, self.sdown) else scores;
             const glog = if (gated) try rig.input(DT, &.{1}, &.{self.glog}) else scores;
             self.dn = .{ try rig.input(DT, &.{ @intCast(self.slots()), ci }, self.act), d[0], d[1], d[2], ind, scores, sdown, glog, sd[0], sd[1], sd[2] };
@@ -306,20 +316,20 @@ pub const Affine4 = struct {
     fn rowDot(b: *const host.Affine, r: usize, x: []const f64) [2]f64 {
         var v: f64 = 0;
         var m: f64 = 0;
-        for (0..b.k / GS) |gi| {
+        for (0..b.k / b.gs) |gi| {
             var qx: f64 = 0;
             var qm: f64 = 0;
             var xs: f64 = 0;
             var xm: f64 = 0;
-            for (gi * GS..(gi + 1) * GS) |i| {
+            for (gi * b.gs..(gi + 1) * b.gs) |i| {
                 const q: f64 = @floatFromInt(b.codes[r * b.k + i]);
                 qx += q * x[i];
                 qm += @abs(q * x[i]);
                 xs += x[i];
                 xm += @abs(x[i]);
             }
-            const s = b.scales[r * (b.k / GS) + gi];
-            const bb = b.biases[r * (b.k / GS) + gi];
+            const s = b.scales[r * (b.k / b.gs) + gi];
+            const bb = b.biases[r * (b.k / b.gs) + gi];
             v += s * qx + bb * xs;
             m += @abs(s) * qm + @abs(bb) * xm;
         }
@@ -398,22 +408,27 @@ pub const Affine4 = struct {
                 mag += dm[topk * n + j];
             }
             const ev = gamma32(dep) * mag;
-            if (self.shared != .gated) {
+            if (self.shared != .gated and self.shared != .fold) {
                 y.* = v;
                 l.* = ev + UT * (@abs(v) + ev) + FLOOR;
                 continue;
             }
             const sig = 1 / (1 + @exp(-self.glog));
-            const sd = self.sdown[j];
+            // The fold's shared row is the down kernel's own sacc (SI > 0); the prematerialized arm's is an input.
+            const fold = self.shared == .fold;
+            const sd = if (fold) dv[topk * n + j] else self.sdown[j];
+            const esd = if (fold) gamma32(dep) * dm[topk * n + j] else 0;
             if (!exact) {
-                y.* = host.rt(DT, v) + host.rt(DT, host.rt(DT, sig) * sd);
+                const sdt = if (fold) host.rt(DT, sd) else sd;
+                y.* = host.rt(DT, v) + host.rt(DT, host.rt(DT, sig) * sdt);
                 l.* = 0;
                 continue;
             }
             y.* = v + sig * sd;
-            // T(v), the sigmoid (precise exp, then T), its product with the shared row, the f32 add, the output.
+            // T(v), the sigmoid (precise exp, then T), its product with the shared row (the fold's priced by its own
+            // sum plus the T it rounds to), the f32 add, the output.
             const dsig = UT * sig + 0x1p-20;
-            const work = ev + UT * (@abs(v) + ev) + @abs(sd) * dsig + UT * @abs(sig * sd) + 0x1p-24 * (@abs(v) + @abs(sig * sd));
+            const work = ev + UT * (@abs(v) + ev) + @abs(sd) * dsig + @abs(sig) * (esd + UT * (@abs(sd) + esd)) + UT * @abs(sig * sd) + 0x1p-24 * (@abs(v) + @abs(sig * sd));
             l.* = work + UT * (@abs(y.*) + work) + FLOOR;
         }
     }
@@ -453,7 +468,7 @@ pub const Affine4 = struct {
             const xr = if (self.part == .gateup) self.x[tok * k ..][0..k] else self.act[s * k ..][0..k];
             for (t, xr, 0..) |*o, v, i| {
                 const q: f64 = @floatFromInt(b.codes[r * k + i]);
-                o.* = v * (q * b.scales[(r * k + i) / GS] + b.biases[(r * k + i) / GS]);
+                o.* = v * (q * b.scales[(r * k + i) / b.gs] + b.biases[(r * k + i) / b.gs]);
             }
             dv[(bi * self.slots() + combo) * n + j] = spec.sumIn(acc, order, t);
         };
@@ -491,8 +506,9 @@ pub const Affine4 = struct {
         const gu = self.gu;
         const B = moe_affine4.Bank;
         const shared: ?moe_affine4.Shared = if (self.shared == .gated) .{ .down = dn[6], .logit = dn[7] } else null;
+        const shared_fold: ?moe_affine4.SharedFold = if (self.shared == .fold) .{ .gate = B{ .w = gu[9], .s = gu[10], .b = gu[11] }, .up = B{ .w = gu[12], .s = gu[13], .b = gu[14] }, .down = B{ .w = dn[8], .s = dn[9], .b = dn[10] }, .logit = dn[7] } else null;
         const ungated: ?moe_affine4.Ungated = if (self.shared == .ungated) .{ .gate = B{ .w = gu[9], .s = gu[10], .b = gu[11] }, .up = B{ .w = gu[12], .s = gu[13], .b = gu[14] }, .down = B{ .w = dn[8], .s = dn[9], .b = dn[10] } } else null;
-        const y = (try moe_affine4.decode(self.rig.stream(), gu[0], B{ .w = gu[1], .s = gu[2], .b = gu[3] }, B{ .w = gu[4], .s = gu[5], .b = gu[6] }, B{ .w = dn[1], .s = dn[2], .b = dn[3] }, null, shared, ungated, gu[7], dn[5], gu[8], GS)) orelse return error.Declined;
+        const y = (try moe_affine4.decode(self.rig.stream(), gu[0], B{ .w = gu[1], .s = gu[2], .b = gu[3] }, B{ .w = gu[4], .s = gu[5], .b = gu[6] }, B{ .w = dn[1], .s = dn[2], .b = dn[3] }, null, shared, shared_fold, ungated, gu[7], dn[5], gu[8], GS)) orelse return error.Declined;
         defer _ = mlx.mlx_array_free(y);
         return .{ ours, try self.rig.bytesOf(&.{y}) };
     }
@@ -533,6 +549,18 @@ fn add(set: *kc.Set, comptime name: []const u8, part: Part, shared: Shared, bits
     try set.add(Affine4, k, k.sp, null);
 }
 
+fn addFold(set: *kc.Set, comptime name: []const u8, part: Part, bits: u32, sbits: u32, sgs: usize, served: []const Shape) !void {
+    var k = Affine4.init(set.a, part, .fold, bits);
+    k.sbits = sbits;
+    k.sgs = sgs;
+    for (k.banks[3..]) |*b| {
+        b.bits = sbits;
+        b.gs = sgs;
+    }
+    k.sp = specOf(name, served);
+    try set.add(Affine4, k, k.sp, null);
+}
+
 fn addRows(set: *kc.Set, comptime name: []const u8, bits: u32, tokens: usize, row_tile: usize, served: []const Shape, bad_control: bool) !void {
     var k = Affine4.init(set.a, .gateup, .none, bits);
     k.tokens = tokens;
@@ -554,6 +582,9 @@ pub fn register(set: *kc.Set) !void {
     try addRows(set, "moe_affine4 gate+up bf16 multi-row (B=5, ROWS=2, top-8, 512 x 2048)", 4, 5, 2, &.{.{ .rows = 8, .n = 512, .k = 2048 }}, false);
     try addRows(set, "moe_affine4 gate+up bf16 multi-row control (tok=0)", 4, 2, 1, &.{.{ .rows = 8, .n = 512, .k = 2048 }}, true);
     try add(set, "moe_affine4 gate+up bf16 (top-6 + an ungated shared slice)", .gateup, .ungated, 4, &.{.{ .rows = 6, .n = 256, .k = 1024 }});
+    // oQ4e's fold: the gated shared expert's banks ride at their own quant — 8-bit g128 beside routed 4-bit g64.
+    try addFold(set, "moe_affine4 gate+up bf16 fold (top-6, shared 8-bit g128 on routed 4-bit)", .gateup, 4, 8, 128, &.{.{ .rows = 6, .n = 256, .k = 1024 }});
+    try addFold(set, "moe_affine4 down+reduce bf16 fold (top-6, shared 8-bit g128 on routed 4-bit)", .downred, 4, 8, 128, &.{.{ .rows = 6, .n = 1024, .k = 256 }});
     try add(set, "moe_affine4 down+reduce bf16 (top-10, a gated shared expert)", .downred, .gated, 4, &.{.{ .rows = 10, .n = 2560, .k = 640 }});
     try add(set, "moe_affine4 down+reduce bf16 (top-10, no shared expert)", .downred, .none, 4, &.{.{ .rows = 10, .n = 2560, .k = 640 }});
     try add(set, "moe_affine4 down+reduce bf16 (top-6 + an ungated shared slice)", .downred, .ungated, 4, &.{.{ .rows = 6, .n = 1024, .k = 256 }});
@@ -619,10 +650,18 @@ test "kernel contract qwen4_exp: gateupRows matches the multi-row launch bytes" 
 test "kernel contract qwen4_exp: the affine-4 launches, chained, are moe_affine4.decode's bytes" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
-    for ([_]u32{ 4, 3, 8, 2, 5, 6 }) |bits| for ([_]Shared{ .none, .gated, .ungated }) |sh| {
+    for ([_]u32{ 4, 3, 8, 2, 5, 6 }) |bits| for ([_]Shared{ .none, .gated, .ungated, .fold }) |sh| {
         var k = Affine4.init(a, .gateup, sh, bits);
         defer k.deinit();
         k.both = true;
+        if (sh == .fold) {
+            k.sbits = 8;
+            k.sgs = 128;
+            for (k.banks[3..]) |*b| {
+                b.bits = 8;
+                b.gs = 128;
+            }
+        }
         k.sp = specOf("t", &.{.{ .rows = 6, .n = 256, .k = 1024 }});
         try std.testing.expect(try k.prepare(.{ .rows = 6, .n = 256, .k = 1024 }, .random, 11 + bits));
         const got = try k.chained();

@@ -2956,6 +2956,93 @@ test "dsv4: decode-state snapshot/restore replays bit-identically (DSV4_MINI)" {
     }
 }
 
+test "dsv4: aux snapshot survives the donor and restores bit-identically (DSV4_MINI)" {
+    // The hot prefix cache restores a snapshot AFTER its donor slot rewound,
+    // advanced or died: every buffer in an AuxSnap must be an owned copy, not
+    // a view of the live rings. Bar is BIT identity again: prefill+decode to
+    // a boundary, snapAux, diverge the donor past a ratio-4 boundary, rebuild
+    // with stateFromAux and replay the control tail twice (the snapshot owns
+    // its rows, so a second stateFromAux must replay identically).
+    const path_z = std.c.getenv("DSV4_MINI") orelse return;
+    const path = std.mem.span(path_z);
+    const allocator = testing.allocator;
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const cfg_path = try std.fmt.allocPrint(allocator, "{s}/config.json", .{path});
+    defer allocator.free(cfg_path);
+    const file = try std.Io.Dir.openFileAbsolute(io, cfg_path, .{});
+    var rb: [4096]u8 = undefined;
+    var rs = file.reader(io, &rb);
+    const cfg_json = try rs.interface.allocRemaining(allocator, .limited(1 << 20));
+    file.close(io);
+    defer allocator.free(cfg_json);
+    const cfg = try parseTestConfig(cfg_json);
+    const shard_path = try std.fmt.allocPrint(allocator, "{s}/model-mini.safetensors", .{path});
+    defer allocator.free(shard_path);
+    var weights = try weights_load.loadWeightsSingleFile(allocator, shard_path);
+    defer weights.deinit();
+
+    for ([_]bool{ false, true }) |use_gpu| {
+        if (use_gpu and mlx.noGpuBackend()) continue;
+        const dw = try loadDsv4Weights(allocator, &cfg, &weights);
+        const s = if (use_gpu) mlx.gpuStream() else mlx.mlx_default_cpu_stream_new();
+        defer _ = mlx.mlx_stream_free(s);
+        var mdl = try initModel(allocator, &cfg, dw, s);
+        defer mdl.deinit();
+
+        var rng = std.Random.DefaultPrng.init(29);
+        var ids: [20]u32 = undefined;
+        for (&ids) |*v| v.* = rng.random().uintLessThan(u32, @intCast(mdl.vocab));
+        var alt: [6]u32 = undefined;
+        for (&alt) |*v| v.* = rng.random().uintLessThan(u32, @intCast(mdl.vocab));
+
+        var st = try initDecodeState(&mdl, allocator);
+        defer deinitDecodeState(&st);
+        {
+            const pl = try prefillIntoState(&mdl, allocator, &st, ids[0..6]);
+            allocator.free(pl);
+        }
+        for (ids[6..10]) |id| {
+            const l = try decodeStep(&mdl, allocator, &st, id);
+            allocator.free(l);
+        }
+        try testing.expectEqual(@as(usize, 10), st.n);
+
+        const sn = try snapAux(&mdl, &st, ids[0..10], allocator);
+        defer unrefAuxSnap(sn);
+        try testing.expectEqual(@as(usize, 10), sn.n);
+        try testing.expect(sn.bytes() > 0);
+
+        // Control tail on the donor.
+        var control = std.ArrayList([]f32).empty;
+        defer {
+            for (control.items) |l| allocator.free(l);
+            control.deinit(allocator);
+        }
+        for (ids[10..14]) |id| {
+            try control.append(allocator, try decodeStep(&mdl, allocator, &st, id));
+        }
+        // Diverge the donor far past the snapshot point.
+        for (alt) |id| {
+            const l = try decodeStep(&mdl, allocator, &st, id);
+            allocator.free(l);
+        }
+        // The snapshot keeps the donor's rows at n=10 owned: teardown would
+        // also be safe. Rebuild twice and replay the control tail.
+        for (0..2) |_| {
+            var st2 = try stateFromAux(&mdl, sn, allocator);
+            defer deinitDecodeState(&st2);
+            try testing.expectEqual(@as(usize, 10), st2.n);
+            for (ids[10..14], 0..) |id, k| {
+                const l = try decodeStep(&mdl, allocator, &st2, id);
+                defer allocator.free(l);
+                try testing.expectEqualSlices(f32, control.items[k], l);
+            }
+        }
+        std.debug.print("dsv4 aux snapshot (gpu={}): owned restore replays bit-identically twice\n", .{use_gpu});
+    }
+}
+
 test "dsv4: a chunk only stalls for layers whose window closes inside it" {
     // The batched path syncs each layer's compressor inputs to the host, and
     // that read is a GPU BARRIER — 41 of them per forward, measured at 128 ms
@@ -4064,6 +4151,12 @@ pub const Dsv4DecodeState = struct {
     layers: []LayerDecState,
     n: usize,
     alloc: std.mem.Allocator,
+    /// Armed prompt-boundary capture (`auxArmPrompt`): the ids the state was
+    /// armed for minus its last token, the position they end at, and the
+    /// snapshot taken when the state crossed it.
+    snap_ids: []u32 = &.{},
+    snap_at: ?usize = null,
+    snap: ?*AuxSnap = null,
     dspark: ?DsparkDecState = null,
     /// Per-position rollback anchors, armed only for the duration of a DSpark
     /// verify chunk (null everywhere else — prefill pays one null check per
@@ -4248,6 +4341,8 @@ pub fn initDecodeState(m: *const Dsv4Model, alloc: std.mem.Allocator) !Dsv4Decod
 }
 
 pub fn deinitDecodeState(st: *Dsv4DecodeState) void {
+    st.alloc.free(st.snap_ids);
+    if (st.snap) |sn| unrefAuxSnap(sn);
     for (st.pending.items) |p| _ = mlx.mlx_array_free(p.arr);
     st.pending.deinit(st.alloc);
     for (st.layers) |*ls| {
@@ -4390,6 +4485,255 @@ pub fn restoreDecodeState(st: *Dsv4DecodeState, snap: *const Dsv4Snapshot) void 
     if (st.dspark) |*ds| {
         std.debug.assert(snap.dspark_used.len == ds.main_kv.len);
         for (ds.main_kv, snap.dspark_used) |*r, u| r.truncate(u);
+    }
+}
+
+// ── aux snapshots (hot prefix cache, CacheHooks.aux) ─────────────
+//
+// Unlike the rollback anchors above, an AuxSnap must survive the state it
+// came from: every row buffer is a real owned copy (never a view into a live
+// GpuRows buffer), so a restore of it can run after the donor was rewound,
+// overwritten or torn down. `refs` counts the handles out (`auxFree`); slice
+// of a whole snapshot hands out another reference instead of a copy.
+
+const materializedOwnedCopy = @import("../../mlx/array.zig").materializedOwnedCopy;
+
+/// Owned clones of a GpuRows' used rows — no capacity, no sharing.
+fn cloneGpuRows(g: *const GpuRows, s: mlx.mlx_stream) !mlx.mlx_array {
+    if (g.used == 0) return mlx.mlx_array_new();
+    const v = try g.sliceRows(0, g.used, s);
+    defer _ = mlx.mlx_array_free(v);
+    const o = try materializedOwnedCopy(s, v);
+    errdefer _ = mlx.mlx_array_free(o);
+    try mlx.check(mlx.mlx_array_eval(o));
+    return o;
+}
+
+pub const AuxSnap = struct {
+    n: usize,
+    ids: []u32,
+    layers: []LayerAuxSnap,
+    /// One owned [used, head_dim] block per DSpark stage's main_kv ring.
+    dspark: []mlx.mlx_array = &.{},
+    /// Snapshot handles and restores all run on the engine's inference
+    /// thread (serial, single-flight), so the count needs no atomicity.
+    refs: usize = 1,
+    alloc: std.mem.Allocator,
+
+    pub const PendSnap = struct {
+        kv_pend: []f32,
+        sc_pend: []f32,
+        cache: []f32,
+        rows: usize,
+        width: usize,
+    };
+
+    pub const LayerAuxSnap = struct {
+        kv: mlx.mlx_array,
+        comp: mlx.mlx_array,
+        idx: mlx.mlx_array,
+        comp_pend: ?PendSnap = null,
+        idx_pend: ?PendSnap = null,
+    };
+
+    fn deinit(self: *AuxSnap) void {
+        for (self.layers) |*l| {
+            for ([_]mlx.mlx_array{ l.kv, l.comp, l.idx }) |a| _ = mlx.mlx_array_free(a);
+        inline for (.{ "comp_pend", "idx_pend" }) |f| if (@field(l.*, f)) |*p| {
+            self.alloc.free(p.kv_pend);
+            self.alloc.free(p.sc_pend);
+            self.alloc.free(p.cache);
+        };
+        }
+        self.alloc.free(self.layers);
+        for (self.dspark) |a| _ = mlx.mlx_array_free(a);
+        self.alloc.free(self.dspark);
+        self.alloc.free(self.ids);
+    }
+
+    /// Resident bytes, including the cloned row buffers — the figure the hot
+    /// cache's budget and eviction order bills.
+    pub fn bytes(self: *const AuxSnap) u64 {
+        var n: u64 = 0;
+        for (self.layers) |*l| {
+            for ([_]mlx.mlx_array{ l.kv, l.comp, l.idx }) |a| {
+                if (a.ctx != null) n += @intCast(mlx.mlx_array_size(a) * mlx.mlx_array_itemsize(a));
+            }
+        inline for (.{ "comp_pend", "idx_pend" }) |f| if (@field(l.*, f)) |*p| {
+            n += @intCast((p.kv_pend.len + p.sc_pend.len + p.cache.len) * @sizeOf(f32));
+        };
+        }
+        for (self.dspark) |a| {
+            if (a.ctx != null) n += @intCast(mlx.mlx_array_size(a) * mlx.mlx_array_itemsize(a));
+        }
+        return n;
+    }
+};
+
+fn snapPend(alloc: std.mem.Allocator, c: ?*const CompDecState) !?AuxSnap.PendSnap {
+    const cs = c orelse return null;
+    const kv = try alloc.dupe(f32, cs.kv_pend);
+    errdefer alloc.free(kv);
+    const sc = try alloc.dupe(f32, cs.sc_pend);
+    errdefer alloc.free(sc);
+    const cache = try alloc.dupe(f32, cs.cache.items);
+    return .{ .kv_pend = kv, .sc_pend = sc, .cache = cache, .rows = cs.rows, .width = cs.width };
+}
+
+/// A snapshot of `st` at its current position, owned by the caller (`refs` 1).
+/// Drains the lazy-decode pending rows first so the rings hold everything the
+/// state owns.
+pub fn snapAux(m: *const Dsv4Model, st: *Dsv4DecodeState, ids: []const u32, alloc: std.mem.Allocator) !*AuxSnap {
+    try drainPending(m, st);
+    const sn = try alloc.create(AuxSnap);
+    errdefer alloc.destroy(sn);
+    sn.* = .{ .n = st.n, .ids = try alloc.dupe(u32, ids), .layers = &.{}, .alloc = alloc };
+    errdefer sn.deinit();
+    const layers = try alloc.alloc(AuxSnap.LayerAuxSnap, st.layers.len);
+    // Empty rows free as no-ops, so a partial build deinits cleanly whole.
+    for (layers) |*l| l.* = .{ .kv = mlx.mlx_array_new(), .comp = mlx.mlx_array_new(), .idx = mlx.mlx_array_new() };
+    sn.layers = layers;
+    for (st.layers, layers) |*ls, *out| {
+        out.kv = try cloneGpuRows(&ls.kv_gpu, m.s);
+        out.comp = try cloneGpuRows(&ls.comp_gpu, m.s);
+        out.idx = try cloneGpuRows(&ls.idx_gpu, m.s);
+        out.comp_pend = try snapPend(alloc, if (ls.comp) |*c| c else null);
+        out.idx_pend = try snapPend(alloc, if (ls.idx_comp) |*c| c else null);
+    }
+    if (st.dspark) |*ds| {
+        const tmp = try alloc.alloc(mlx.mlx_array, ds.main_kv.len);
+        var n_ds: usize = 0;
+        errdefer {
+            for (tmp[0..n_ds]) |a| _ = mlx.mlx_array_free(a);
+            alloc.free(tmp);
+        }
+        for (ds.main_kv, tmp) |*r, *o| {
+            o.* = try cloneGpuRows(r, m.s);
+            n_ds += 1;
+        }
+        sn.dspark = tmp;
+    }
+    return sn;
+}
+
+/// `st` stands at the armed position: take the snapshot the prompt was armed
+/// for. Idempotent — a second call at the same position does nothing.
+pub fn auxSnapshotIfDue(m: *const Dsv4Model, st: *Dsv4DecodeState) !void {
+    const at = st.snap_at orelse return;
+    if (st.snap != null or st.n != at or st.snap_ids.len != at) return;
+    st.snap = try snapAux(m, st, st.snap_ids, st.alloc);
+    st.alloc.free(st.snap_ids);
+    st.snap_ids = &.{};
+}
+
+/// A live state rebuilt from a snapshot: every buffer independently owned
+/// (the snapshot keeps its own), with the growth headroom `GpuRows.ensure`
+/// gives on the next append.
+pub fn stateFromAux(m: *const Dsv4Model, sn: *const AuxSnap, alloc: std.mem.Allocator) !Dsv4DecodeState {
+    var st = try initDecodeState(m, alloc);
+    errdefer deinitDecodeState(&st);
+    std.debug.assert(sn.layers.len == st.layers.len);
+    st.n = sn.n;
+    for (st.layers, sn.layers) |*ls, *sl| {
+        try installAuxRows(&ls.kv_gpu, sl.kv, m.s);
+        try installAuxRows(&ls.comp_gpu, sl.comp, m.s);
+        try installAuxRows(&ls.idx_gpu, sl.idx, m.s);
+        try installAuxPend(&ls.comp, sl.comp_pend);
+        try installAuxPend(&ls.idx_comp, sl.idx_pend);
+    }
+    if (st.dspark) |*ds| {
+        std.debug.assert(ds.main_kv.len == sn.dspark.len);
+        for (ds.main_kv, sn.dspark) |*r, *a| try installAuxRows(r, a.*, m.s);
+    }
+    return st;
+}
+
+/// A GpuRows holding an owned copy of `rows`' content as its buffer, sized by
+/// `ensure`'s growth policy so the first decode append does not re-allocate.
+fn installAuxRows(g: *GpuRows, rows: mlx.mlx_array, s: mlx.mlx_stream) !void {
+    if (rows.ctx == null) return;
+    const used: usize = @intCast(mlx.mlx_array_shape(rows)[0]);
+    std.debug.assert(@as(usize, @intCast(mlx.mlx_array_shape(rows)[1])) == g.width);
+    // Sized the way `ensure` would grow a full buffer on its next append, so
+    // the first decode row does not re-allocate the whole cache.
+    const cap = @max(64, used + used / 4);
+    const shape = [_]c_int{ @intCast(cap), @intCast(g.width) };
+    var zeros = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(zeros);
+    try mlx.check(mlx.mlx_zeros(&zeros, &shape, 2, .float32, s));
+    const start = [_]c_int{ 0, 0 };
+    const stop = [_]c_int{ @intCast(used), @intCast(g.width) };
+    const strides = [_]c_int{ 1, 1 };
+    var updated = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(updated);
+    try mlx.check(mlx.mlx_slice_update(&updated, zeros, rows, &start, 2, &stop, 2, &strides, 2, s));
+    try mlx.check(mlx.mlx_array_eval(updated));
+    _ = mlx.mlx_array_free(g.buf);
+    g.buf = updated;
+    g.used = used;
+    g.cap = cap;
+}
+
+fn installAuxPend(dst: *?CompDecState, snap: ?AuxSnap.PendSnap) !void {
+    const p = snap orelse return;
+    if (dst.*) |*cs| {
+        std.debug.assert(p.kv_pend.len == cs.kv_pend.len and p.sc_pend.len == cs.sc_pend.len);
+        @memcpy(cs.kv_pend, p.kv_pend);
+        @memcpy(cs.sc_pend, p.sc_pend);
+        cs.cache.clearRetainingCapacity();
+        try cs.cache.appendSlice(p.cache);
+    }
+}
+
+/// `CacheHooks.state_bytes` for one state: every buffer it retains, GPU and host.
+pub fn auxStateBytes(st: *const Dsv4DecodeState) u64 {
+    var n: u64 = 0;
+    for (st.layers) |*ls| {
+        for ([_]*const GpuRows{ &ls.kv_gpu, &ls.comp_gpu, &ls.idx_gpu }) |g| {
+            n += @intCast(g.cap * g.width * @sizeOf(f32));
+        }
+        n += @intCast(ls.kv.items.len * @sizeOf(f32));
+        for ([_]?*const CompDecState{ if (ls.comp) |*c| c else null, if (ls.idx_comp) |*c| c else null }) |cp| {
+            if (cp) |c| n += @intCast((c.kv_pend.len + c.sc_pend.len + c.cache.items.len) * @sizeOf(f32));
+        }
+    }
+    for (st.pending.items) |p| {
+        if (p.arr.ctx != null) n += @intCast(mlx.mlx_array_size(p.arr) * mlx.mlx_array_itemsize(p.arr));
+    }
+    if (st.dspark) |*ds| for (ds.main_kv) |*r| {
+        n += @intCast(r.cap * r.width * @sizeOf(f32));
+    };
+    return n;
+}
+
+/// A plugin's prefix key over the prompt ids alone: deepseek_v4 keeps no media
+/// rows, so identity is the ids.
+pub fn auxPrefixKey(ids: []const u32) u64 {
+    return std.hash.Wyhash.hash(0x64737634617578, std.mem.sliceAsBytes(ids));
+}
+
+/// `AuxHooks.begin_prompt`'s arm: record the boundary ids and take the
+/// snapshot immediately when the state already stands at it (a prompt restored
+/// to its exact boundary).
+pub fn auxArmPrompt(m: *Dsv4Model, st: *Dsv4DecodeState, prompt: []const u32, capture: bool) !void {
+    st.alloc.free(st.snap_ids);
+    st.snap_ids = &.{};
+    st.snap_at = null;
+    if (st.snap) |sn| unrefAuxSnap(sn);
+    st.snap = null;
+    if (!capture or prompt.len < 2) return;
+    st.snap_ids = try st.alloc.dupe(u32, prompt[0 .. prompt.len - 1]);
+    st.snap_at = st.snap_ids.len;
+    try auxSnapshotIfDue(m, st);
+}
+
+/// `auxSlice` releases one reference; the snap's storage dies at refs 0.
+pub fn unrefAuxSnap(sn: *AuxSnap) void {
+    std.debug.assert(sn.refs > 0);
+    sn.refs -= 1;
+    if (sn.refs == 0) {
+        sn.deinit();
+        sn.alloc.destroy(sn);
     }
 }
 

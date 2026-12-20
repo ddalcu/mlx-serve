@@ -19,6 +19,10 @@ attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. P
   `oracle_test.zig`; ModelOpt/combined-GDN/ternary arms have their own tests (fixture layouts the tapes lack).
 - `--qwen4-w8a8` and `--qwen4-w8a8=experts` keep the original weights for decode. Bill the copies, honor a declined accelerator and
   keep the two lossy prompt modes in separate SSD and peer-cache namespaces.
+- `--lora` serves an `lm_head` adapter unfused (`trunk.lm_head_lora`): the delta applies at every head
+  site (`lmHeadProject`, the joined vocabulary verify, the draft's row projection), so the MTP draft
+  reads the same adjusted logits. Trunk projections are not targets — an adapter naming one is refused
+  at load (`UnknownAdapterModule`); `--lora-module` is refused as on `qwen3_5`.
 - P8 DEBT, `engines/mlx/plugin/intree.zig` (in-tree only, delete when the ABI carries these): the MTP head, group
   lanes and the grouped verify run on the plugin's `Trunk` through `MtpHeadRef.qwen4`; the cluster worker runs a
   bare `Trunk` and the plugin reads the Thunderbolt plan (`distributed.planFor`). An ABI-clean head needs:
@@ -59,6 +63,9 @@ attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. P
   config's (`ngram_eos`). One YaRN mscale on every indexer arm; pooled keys rope with attention's M-RoPE table.
 - Past the budget a solo dense-KV decode row skips mask, gather and SDPA (`sparse_block/decode.zig` `attend`): reduce BEFORE the
   select (a shuffle in divergent code returns garbage).
+- On CUDA an IQ4_NL table is pinned host memory read by `ple_gather.cu` (`loadCuda`), RAM no gate gets back: auto takes
+  the Metal arm's room test (`chooseCudaArm`), since Linux bills weights and prompts against host RAM; table + 8 GB alone
+  left prompts refused. Guard: `ple gpu CUDA arm gate`.
 - A host read inside the layer loop is a GPU barrier: PLE defers (`ple_defer` + `flushDeferredPle`) and claims its
   spec slot at build time; the GPU arm settles its n-gram history at the NEXT forward.
 - PLE read path is calibrated on the inference thread before and after warming, median of 5 (`calibrateArm`); a cold

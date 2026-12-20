@@ -10,6 +10,7 @@ const sdk = @import("../../sdk/root.zig");
 const sdk_host = @import("../../sdk/host.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../../sdk/util/log.zig");
+const err_name = @import("../../sdk/util/err_name.zig");
 const model = @import("../../sdk/config/model.zig");
 const device = @import("../../mlx/device.zig");
 const engine_cache_ops = @import("../../engines/mlx/kv/cache_ops.zig");
@@ -17,6 +18,7 @@ const ForwardCtx = @import("../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const CaptureLayers = @import("../../engines/mlx/forward_ctx.zig").CaptureLayers;
 const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
 const SSMCacheEntry = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
+const ssmFreeSpecCapture = @import("../../engines/mlx/ssm/entry.zig").ssmFreeSpecCapture;
 const nextSsmMemberGen = @import("../../engines/mlx/ssm/group.zig").nextSsmMemberGen;
 const ssmFreeQsaState = @import("qsa/history.zig").ssmFreeQsaState;
 const QsaArmCounts = @import("qsa/arms.zig").QsaArmCounts;
@@ -24,12 +26,14 @@ const ple = @import("ple.zig");
 const prompt_int8 = @import("w8a8.zig");
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const Resident = @import("../../sdk/weights/resident.zig").Resident;
+const streamed = @import("../../sdk/weights/streamed.zig");
 const glp_stack = @import("../../sdk/weights/glp.zig");
 const MAX_BATCH_ROWS = @import("../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS;
 const bill_mod = @import("bill.zig");
 const fixture = @import("fixture.zig");
 const toModelConfig = @import("model_config.zig").toModelConfig;
 const trunk_load = @import("trunk_load.zig");
+const lora = @import("../../sdk/weights/lora.zig");
 const distributed = @import("../../engines/mlx/cluster/distributed.zig");
 const lmHeadMxfp8On = @import("../../sdk/quant/mxfp8.zig").lmHeadMxfp8On;
 pub const config = @import("config.zig");
@@ -124,12 +128,13 @@ pub fn layout(p: *const abi.Parsed, span: ?*const abi.LayerSpan, out: [*]abi.Lay
 }
 
 /// A slot's state when the host's caches are not the engine's: the KV cache, the per-layer recurrent entries (GDN
-/// pair, PLE window and history, QSA keys) and the next position. Position 0 starts it over.
+/// pair, PLE window and history, QSA keys) and the next position. A whole-prompt table ends the slot.
 const OwnSlot = struct {
     id: u32,
     cache: KVCache,
     ssm: []SSMCacheEntry,
     pos: u64 = 0,
+    release_required: bool = false,
 
     fn init(id: u32, layers: u32) !OwnSlot {
         var cache = try KVCache.init(gpa, layers);
@@ -145,6 +150,7 @@ const OwnSlot = struct {
         for (self.ssm) |*e| {
             _ = mlx.mlx_array_free(e.conv_state);
             _ = mlx.mlx_array_free(e.ssm_state);
+            ssmFreeSpecCapture(e);
             ssmFreeQsaState(e);
         }
         gpa.free(self.ssm);
@@ -171,12 +177,15 @@ pub const Model = struct {
     cfg: model.ModelConfig,
     weights: model.Weights,
     trunk: Trunk,
+    /// Routed experts streamed from the pack (`stream_experts` setting); null when resident.
+    experts: ?streamed.Streamed = null,
     /// The cache a settle-only context names (it reads no cache).
     scratch: KVCache,
     caps: abi.Caps,
     /// The host's command-buffer split, moved per forward (`BufferSplit`).
     split: BufferSplit = .{},
-    own: std.ArrayList(OwnSlot) = .empty,
+    /// Heap-allocated per-slot states so pointers collected across batched slots stay valid as the list grows.
+    own: std.ArrayList(*OwnSlot) = .empty,
     recs: std.AutoHashMapUnmanaged(u32, Rec) = .empty,
     meter_buf: [192]u8 = undefined,
 
@@ -192,16 +201,22 @@ pub const Model = struct {
     }
 
     fn ownSlot(m: *Model, id: u32, pos: u64) !*OwnSlot {
-        for (m.own.items) |*o| if (o.id == id) {
+        for (m.own.items) |o| if (o.id == id) {
+            if (o.release_required) return error.ReleaseRequired;
             if (pos == 0) {
+                const fresh = try OwnSlot.init(id, m.cfg.num_hidden_layers);
                 o.deinit(&m.trunk);
-                o.* = try OwnSlot.init(id, m.cfg.num_hidden_layers);
+                o.* = fresh;
             } else if (o.pos != pos) return error.PositionDoesNotFollow;
             return o;
         };
         if (pos != 0) return error.PositionDoesNotFollow;
-        try m.own.append(gpa, try OwnSlot.init(id, m.cfg.num_hidden_layers));
-        return &m.own.items[m.own.items.len - 1];
+        const o = try gpa.create(OwnSlot);
+        errdefer gpa.destroy(o);
+        o.* = try OwnSlot.init(id, m.cfg.num_hidden_layers);
+        errdefer o.deinit(&m.trunk);
+        try m.own.append(gpa, o);
+        return o;
     }
 };
 
@@ -209,6 +224,9 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     return loadModel(ctx) catch |e| {
         out.* = switch (e) {
             error.OutOfMemory => Verdict.refuse(.failed, "qwen4_exp: out of memory"),
+            error.Qwen4PairStreamedExperts => Verdict.refuse(.unsupported, "qwen4_exp: stream_experts does not run on a Thunderbolt pair or tensor split; turn it off"),
+            error.Qwen4OutsideStreamedExperts => Verdict.refuse(.unsupported, "qwen4_exp: stream_experts does not run on an outside expert quant pack; turn it off"),
+            error.StreamedExpertScales => Verdict.refuse(.unsupported, "qwen4_exp: stream_experts does not support per-expert projection scales"),
             else => Verdict.named(.failed, @errorName(e)),
         };
         return null;
@@ -251,11 +269,16 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     // same plan here (the plugin's own load applies it itself).
     const armed = glp_stack.launchFor(ctx.model_dir.slice());
     defer if (armed) |a| glp_stack.releaseVector(a.vector);
+    const stream_setting = streamed.Setting.parse(ctx.settings_json.slice());
     if (taken != null) if (try distributed.planFor(ctx.model_dir.slice(), &m.cfg)) |part| {
         // Each Mac of a pair loads under its own launch: a vector armed here would steer this Mac's part alone.
         if (armed != null) {
             log.err("[glp] qwen4_exp: a GLP vector is not served on a Thunderbolt pair\n", .{});
             return error.GlpOnPair;
+        }
+        if (stream_setting != null) {
+            log.err("[qwen4] stream_experts is not served on a Thunderbolt pair\n", .{});
+            return error.Qwen4PairStreamedExperts;
         }
         switch (part) {
             .span => |sp| try m.cfg.applyLayerSpan(sp),
@@ -265,7 +288,19 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     // A tensor rank's map holds its slice of every expert, on rank 0 and on a worker alike.
     if (taken != null and ctx.tp_size > 1) try m.cfg.applyShard(.{ .rank = ctx.tp_rank, .size = ctx.tp_size });
     model.resolveWeightPrefix(&m.cfg, &m.weights);
-    const requested = prompt_int8.requested(config.of(ctx.parsed), ctx.settings_json.slice());
+    if (stream_setting) |st| if (m.cfg.num_experts > 0) {
+        if (ctx.tp_size > 1 or ctx.distOps() != null) {
+            log.err("[qwen4] stream_experts is not served on a tensor split\n", .{});
+            return error.Qwen4PairStreamedExperts;
+        }
+        if (config.of(ctx.parsed).expert_quant) return error.Qwen4OutsideStreamedExperts;
+        const stream_s: mlx.mlx_stream = if (ctx.stream.ctx != null) .{ .ctx = ctx.stream.ctx } else mlx.gpuStream();
+        m.cfg.stream_experts_override = st;
+        m.experts = try streamed.Streamed.openPack(gpa, ctx.model_dir.slice(), stream_s, st.slotRows(m.cfg.num_experts));
+    };
+    errdefer if (m.experts) |*x| x.close();
+    const w8a8_wanted = prompt_int8.requested(config.of(ctx.parsed), ctx.settings_json.slice());
+    const requested: prompt_int8.Mode = if (m.experts != null) .off else w8a8_wanted;
     m.trunk = try trunk_load.load(io, gpa, &m.cfg, &m.weights, .{
         .head_mxfp8 = lmHeadMxfp8On(headMxfp8Setting(ctx.settings_json.slice()), null, mlx.cudaIntegrated(), true, m.cfg.quant_bits),
         .ctx = ctx,
@@ -273,8 +308,19 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         .expert_quant = config.of(ctx.parsed).expert_quant,
         .kv_bits = kvBitsSetting(ctx.settings_json.slice()),
         .w8a8_extra_bytes = prompt_int8.resident(requested),
+        .experts = if (m.experts != null) &m.experts.? else null,
     });
     errdefer m.trunk.deinit();
+    if (m.experts != null) {
+        // Drop lazy routed-expert handles from `m.weights` so no references stay pinned in memory.
+        var drop: std.ArrayList([]const u8) = .empty;
+        defer drop.deinit(gpa);
+        var it = m.weights.map.keyIterator();
+        while (it.next()) |k| if (streamed.expertTensor(k.*)) try drop.append(gpa, k.*);
+        for (drop.items) |k| m.weights.remove(k);
+        const st = stream_setting.?;
+        log.info("[qwen4] stream_experts active: {d}/{d} slot rows/layer ({d} dropped lazy tensors)\n", .{ st.slotRows(m.cfg.num_experts), m.cfg.num_experts, drop.items.len });
+    }
     if (requested != .off) {
         m.trunk.w8a8 = prompt_int8.Bank.init(&m.trunk, requested) catch |e| blk: {
             log.warn("[qwen4-w8a8] keeping packed weights: {s}\n", .{@errorName(e)});
@@ -284,13 +330,36 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
             try lane_qmm.setPrefillMode(@intFromPtr(m), if (requested == .experts) .w8a8_experts else .w8a8);
             log.info("[qwen4-w8a8] lossy prefill armed ({s}, extra_bytes={d})\n", .{ @tagName(requested), m.trunk.w8a8.bytes });
         }
+    } else if (m.experts != null and w8a8_wanted != .off) {
+        log.info("[qwen4-w8a8] disabled under stream_experts (requested={s})\n", .{@tagName(w8a8_wanted)});
     } else if (@import("../../sdk/blocks/dit/w8a8.zig").w8a8State().qwen4 != .off) {
         log.info("[qwen4-w8a8] declined by model layout, device, settings or memory budget\n", .{});
     }
     m.trunk.prepare();
+    if (lora.launchFor(ctx.model_dir.slice()).any()) try attachLmHeadLora(m, ctx.model_dir.slice());
     m.split = BufferSplit.of(ctx.host, command_buffer_mb);
     if (armed) |a| try m.trunk.armGlp(a);
     return m;
+}
+
+/// The launch's `--lora` adapter on `lm_head`, served unfused: the only projection `qwen4_exp`
+/// takes (`--lora-module` is refused, as on `qwen3_5`). The ref lives on the trunk, so every head
+/// site — decode, the joined vocabulary verify and the MTP draft — adds the same delta.
+fn attachLmHeadLora(m: *Model, model_dir: []const u8) !void {
+    var at = (try lora.LaunchAttach.open(model_dir, .qwen4_exp, .bfloat16, m.trunk.s)) orelse return;
+    defer at.deinit();
+    if (at.ad.file.find("lm_head")) |e| {
+        const sh_a = mlx.getShape(e.at);
+        const sh_b = mlx.getShape(e.bt);
+        if (sh_a[0] != m.cfg.hidden_size or sh_b[1] != m.cfg.vocab_size) {
+            log.err("[lora] {s}: lm_head A {any} / B {any} do not fit the projection [{d} -> {d}]\n", .{ model_dir, sh_a, sh_b, m.cfg.hidden_size, m.cfg.vocab_size });
+            return error.LoraShape;
+        }
+        at.taken += 1;
+        m.trunk.lm_head_lora = try lora.textRef(e.at, e.bt, null, 0, e.scale, .bfloat16, m.trunk.s);
+        at.n += 1;
+    }
+    try at.finish(model_dir);
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {
@@ -300,9 +369,13 @@ fn unload(mp: *anyopaque) callconv(.c) void {
     var it = m.recs.iterator();
     while (it.next()) |e| if (e.value_ptr.pending) |p| ple.releasePlePending(p);
     m.recs.deinit(gpa);
-    for (m.own.items) |*o| o.deinit(&m.trunk);
+    for (m.own.items) |o| {
+        o.deinit(&m.trunk);
+        gpa.destroy(o);
+    }
     m.own.deinit(gpa);
     m.trunk.deinit();
+    if (m.experts) |*x| x.close();
     m.scratch.deinit();
     m.weights.deinit();
     m.cfg.deinit(gpa);
@@ -349,28 +422,40 @@ fn batchOps(d: device.Device, positions: []const u32) i32 {
 pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
     if (!abi.declaresMode(m.caps, f.mode)) return Verdict.refuse(.unsupported, "qwen4_exp: forward mode not declared");
-    // Pooled QSA keys rope at block starts off the slot's whole M-RoPE table, which only the engine's context carries.
-    if (f.mrope.ctx != null and engineCtx().* == null) return Verdict.refuse(.unsupported, "qwen4_exp: M-RoPE needs the slot's position table");
     if (f.rows == 0) return Verdict.refuse(.failed, "qwen4_exp: a forward of no rows");
     const slots = @max(f.positions.len, 1);
     if (f.mode != .batched_rows and slots != 1) return Verdict.refuse(.unsupported, "qwen4_exp: one slot's rows at a time outside batched rows");
     if (f.ids.ctx == null) for (f.tokens.slice()) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "qwen4_exp: token id past the vocabulary");
+    // A nested trunk can see its caller's engine context. Only the engine's rank-five angles use it.
+    const axes = if (f.mrope.ctx != null and (engineCtx().* == null or mlx.mlx_array_ndim(.{ .ctx = f.mrope.ctx }) != 5))
+        promptAxes(f) catch |e| return switch (e) {
+            error.AxesUnfit => Verdict.refuse(.unsupported, "qwen4_exp: M-RoPE needs the slot's position table"),
+            error.AxesNotEvaluated => Verdict.refuse(.unsupported, "qwen4_exp: the M-RoPE position table is not evaluated on the host"),
+        }
+    else
+        null;
     // The armed vector steers only a `+glp` request's forward; the engine's direct trunk calls carry plain rows.
     m.trunk.glp_on = f.steered();
     defer m.trunk.glp_on = false;
     const batched_decode = device.naxAvailable() and f.mode == .batched_rows and f.rows == 1 and slots >= 2;
     m.split.target_ops = if (batched_decode) batchOps(device.device(), f.positions.slice()) else 0;
     m.split.follow(batched_decode);
-    const r = if (f.mode == .batched_rows) runBatched(m, f, out) else runOne(m, f, out);
+    const r = if (f.mode == .batched_rows) runBatched(m, f, out) else runOne(m, f, out, axes);
     r catch |e| {
+        if (e == error.ReleaseRequired) return Verdict.refuse(.unsupported, "qwen4_exp: release the slot after an axis-table prefill");
+        const last = err_name.last();
+        const cause = if (e == error.EngineFailed and last.len > 0) last else @errorName(e);
         // The verdict text is static; the cause is only named here.
-        log.err("[qwen4_exp] {s} forward failed: {s} (slots={d} rows={d}, mlx latch: {s})\n", .{ @tagName(f.mode), @errorName(e), slots, f.rows, mlx.peekErrorName() orelse "none" });
+        log.err("[qwen4_exp] {s} forward failed: {s} (slots={d} rows={d}, mlx latch: {s})\n", .{ @tagName(f.mode), cause, slots, f.rows, mlx.peekErrorName() orelse "none" });
         return switch (e) {
             error.PositionDoesNotFollow => Verdict.refuse(.failed, "qwen4_exp: the position does not follow the slot's state"),
             error.SlotWithoutSsmEntries => Verdict.refuse(.failed, "qwen4_exp: the engine slot carries no recurrent entries"),
+            error.StreamedBankTooFewRows => Verdict.named(.failed, @errorName(e)),
+            error.EngineFailed => Verdict.named(.failed, cause),
             else => Verdict.refuse(.failed, "qwen4_exp: the forward failed"),
         };
     };
+    if (m.trunk.streamed_routed) |routed| return streamed.settleOut(routed, f, out);
     return .ok;
 }
 
@@ -391,7 +476,24 @@ fn shapeLogits(m: *Model, logits: Array, all: bool) !Array {
     return out;
 }
 
-fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
+// Pooled QSA keys need positions at block starts, which a chunk's precomputed angles cannot supply.
+fn promptAxes(f: *const abi.Forward) error{ AxesUnfit, AxesNotEvaluated }![]const i32 {
+    if (f.mode != .prefill or (f.positions.len != 0 and f.positions.slice()[0] != 0)) return error.AxesUnfit;
+    if (f.ids.ctx != null) {
+        const ids = mlx.getShape(.{ .ctx = f.ids.ctx });
+        if (ids.len != 2 or ids[0] != 1 or ids[1] != f.rows) return error.AxesUnfit;
+    }
+    const a = Array{ .ctx = f.mrope.ctx };
+    const shape = mlx.getShape(a);
+    if (mlx.mlx_array_dtype(a) != .int32 or shape.len != 2 or shape[0] != 3 or shape[1] != f.rows) return error.AxesUnfit;
+    const strides = mlx.arrayStridesIfAvailable(a) orelse return error.AxesNotEvaluated;
+    if (strides[0] != f.rows or strides[1] != 1) return error.AxesUnfit;
+    const pos = (mlx.mlx_array_data_int32(a) orelse return error.AxesNotEvaluated)[0 .. 3 * @as(usize, f.rows)];
+    for (pos) |v| if (v < 0 or v >= f.rows) return error.AxesUnfit;
+    return pos;
+}
+
+fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut, axes: ?[]const i32) !void {
     const sc = try slotCaches(m, f, 0);
     const ids = try tokenArray(f, 1);
     defer _ = mlx.mlx_array_free(ids);
@@ -409,7 +511,7 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     const r = try m.rec(if (f.slots.len > 0) f.slots.slice()[0] else 0);
     r.ssm = sc.ssm;
     // On the M-RoPE table the slot's position is the engine's own (`Forward.positions` carries its delta past it).
-    const ec = engineCtx().*;
+    const ec = if (axes == null) engineCtx().* else null;
     const on_table = if (ec) |e| e.mrope_pos != null else false;
     if (on_table) offset = ec.?.moe_seq_offset.*;
     // A verify leaves each recurrent row's state for the partial-accept rollback; the stream is the head's input.
@@ -429,9 +531,16 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
         .spec_verify = f.mode == .verify,
         .kv_attn_fused = sc.packed_reads,
         .skip_lm_head = f.logits == .none,
-        .ple_defer = f.defer_host,
+        .ple_defer = f.defer_host and m.experts == null,
         .ple_pending = r.pending,
     };
+    defer if (axes != null) m.trunk.markQsaPooledRopeStale();
+    if (axes) |pos| {
+        if (sc.own) |o| o.release_required = true;
+        ctx.mrope_pos = pos;
+        ctx.mrope_total = f.rows;
+        ctx.mrope_delta = std.mem.max(i32, pos) + 1 - @as(i32, @intCast(f.rows));
+    }
     r.pending = null;
     defer {
         r.pending = ctx.ple_pending;
@@ -519,6 +628,12 @@ fn runBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
         }
         rows[i] = try m.trunk.forwardQwen4With(ptrs[i], ids);
         made += 1;
+        // Serial batched-decode fallback runs independent per-slot forwards: materialize and settle streamed slots
+        // before slot `i + 1` enters `fetch()`.
+        if (m.experts != null) {
+            const eval_h = if (f.want_hidden) hidden[i] else mlx.mlx_array{ .ctx = null };
+            try m.trunk.evalAndSettleStreamed(&.{ rows[i], eval_h });
+        }
     }
     for (0..n) |i| {
         if (caches[i].own) |o| o.pos = cpos[i] + 1;
@@ -629,8 +744,9 @@ fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {
         if (r.ssm) |entries| m.trunk.ssmGroupDrop(entries);
     }
     m.trunk.markQsaPooledRopeStale();
-    for (m.own.items, 0..) |*o, i| if (o.id == slot) {
+    for (m.own.items, 0..) |o, i| if (o.id == slot) {
         o.deinit(&m.trunk);
+        gpa.destroy(o);
         _ = m.own.swapRemove(i);
         break;
     };
@@ -651,7 +767,8 @@ fn meters(mp: *anyopaque, slot: u32, out: *abi.Str) callconv(.c) void {
 /// resident.
 fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
     const c = config.of(p);
-    out.* = shards +| prompt_int8.resident(prompt_int8.requested(c, settings.slice()));
+    const streaming = streamed.Setting.parse(settings.slice()) != null;
+    out.* = shards +| if (streaming) @as(u64, 0) else prompt_int8.resident(prompt_int8.requested(c, settings.slice()));
     if (glp_stack.launchFor(model_dir.slice())) |armed| {
         defer glp_stack.releaseVector(armed.vector);
         out.* += @import("glp.zig").residentBytes(armed);
