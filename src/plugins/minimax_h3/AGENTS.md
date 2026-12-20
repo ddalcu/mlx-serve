@@ -20,8 +20,8 @@ REF2VA (references), FastH3 Omni (REF2VA's 8-step PDD student with trained VSA s
 ## Request contract
 `prompt`, `width`/`height` (multiples of 32), `num_frames` (snapped UP to 17k+5, said so in the log), `steps` ([1,100];
 a student runs exactly its own), `seed`, `turbo` (needs `turbo_lora.safetensors`, >= 4 steps), `fast` (default on),
-`chain_windows` 1-6 (FL2VA only; `num_frames` per window), `first_frame_image` / `last_frame_image`, `ref_images` /
-`ref_videos` (`{frames, audio}`) / `ref_audios` + `ref_image_size` (REF2VA only), `lora_paths`/`lora_scales`.
+`chain_windows` 1-6 (FL2VA keyframes or REF2VA/FastH3-Omni tail continuation; `num_frames` per window), `first_frame_image` / `last_frame_image`, `ref_images` /
+`ref_videos` (`{frames, audio}`) / `ref_audios` + `ref_image_size` (REF2VA only; chained windows reserve 1 `ref_videos` / combined ref slot), `lora_paths`/`lora_scales`.
 A two-time pack samples only its trained step counts (`two_time.sigma_grids`), default `default_steps`; no `turbo`.
 `init_video` (`{frames, audio}`, frames exactly `width`x`height` and the snapped count) + `init_step` k in [1, steps-1]:
 the target starts at `(1-σ_k)·x0 + σ_k·noise` (audio at its own clock's σ) and steps k..steps-1 run; PDD and chains refuse.

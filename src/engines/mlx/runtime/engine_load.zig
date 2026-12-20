@@ -9,6 +9,7 @@ const generate_mod = @import("../generate.zig");
 const dflash_mod = @import("../spec/dflash/dflash.zig");
 const log = @import("../../../sdk/util/log.zig");
 const served_mod = @import("../../../host/engines/served.zig");
+const chat_mod = @import("../../../host/chat/chat.zig");
 const Served = served_mod.Served;
 const Kind = served_mod.Kind;
 const GgufRoute = @import("thread.zig").GgufRoute;
@@ -45,12 +46,7 @@ pub fn loadGguf(sch: *Scheduler, params: anytype, route: GgufRoute) !void {
     // The stub's geometry is a placeholder: the row's model maximum is the GGUF's own.
     params.config.max_position_embeddings = if (trained > 0) trained else s.info.context_window;
     // The host renders a GGUF's embedded template through its own Jinja (tool synthesis included).
-    if (s.chatTemplate()) |tmpl| {
-        const cc = params.chat_config;
-        const dup = try cc.allocator.dupe(u8, tmpl);
-        cc.allocator.free(cc.chat_template);
-        cc.chat_template = dup;
-    }
+    if (s.chatTemplate()) |tmpl| try chat_mod.adoptChatTemplate(params.chat_config, tmpl);
     install(sch, params, s, "");
     // A GGUF load takes the scheduler's current model, as the inference thread once decoded it.
     sch.current_model = params.entry;
@@ -94,12 +90,7 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, name: []const u8, kind: Kin
     errdefer s.close();
     log.info("[plugin] {s} serves {s}\n", .{ name, params.entry.id });
     try confirmEngineContext(params, s);
-    if (s.chatTemplate()) |tmpl| {
-        const cc = params.chat_config;
-        const dup = try cc.allocator.dupe(u8, tmpl);
-        cc.allocator.free(cc.chat_template);
-        cc.chat_template = dup;
-    }
+    if (s.chatTemplate()) |tmpl| try chat_mod.adoptChatTemplate(params.chat_config, tmpl);
     install(sch, params, s, "");
 }
 
