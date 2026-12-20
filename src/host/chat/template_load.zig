@@ -21,8 +21,8 @@ const template_mod = @import("template/template.zig");
 
 /// `chat_template` (and its late-system adaptation, when the whitelist adapts it) parsed once for the
 /// model's life — best-effort like the tool-turn probe: a source that fails keeps its per-render diagnostic.
-/// Refresh-safe: an engine that replaces `chat_template` after load calls this again on the new source.
-pub fn compileChatTemplates(allocator: std.mem.Allocator, chat_template: []const u8, config: *ChatConfig) void {
+/// Refresh-safe: trees parsed from an earlier source go first.
+fn compileChatTemplates(allocator: std.mem.Allocator, chat_template: []const u8, config: *ChatConfig) void {
     if (config.compiled_template) |*t| t.deinit();
     config.compiled_template = null;
     if (config.compiled_adapted) |*t| t.deinit();
@@ -35,6 +35,15 @@ pub fn compileChatTemplates(allocator: std.mem.Allocator, chat_template: []const
         var d2 = template_mod.Diagnostic{};
         config.compiled_adapted = template_mod.Template.compile(allocator, a, &d2) catch null;
     }
+}
+
+/// An engine that ships its own template (a GGUF's embedded one) replaces the loaded source, and the trees with it:
+/// a render must never read the tree of a template the model no longer has.
+pub fn adoptChatTemplate(config: *ChatConfig, tmpl: []const u8) !void {
+    const dup = try config.allocator.dupe(u8, tmpl);
+    config.allocator.free(config.chat_template);
+    config.chat_template = dup;
+    compileChatTemplates(config.allocator, config.chat_template, config);
 }
 
 /// `<model_dir>/config.json` (or Mistral's `params.json`) model_type (caller frees), or null. Any read/parse
@@ -873,10 +882,7 @@ test "loadChatConfig: the loaded template arrives compiled, and a post-load sour
     try testing.expectEqualStrings(via_source, via_tree);
 
     // The engine path: chat_template replaced after load, the trees follow the new source.
-    const dup = try allocator.dupe(u8, "REPLACED {{ messages|length }}");
-    allocator.free(cc.chat_template);
-    cc.chat_template = dup;
-    compileChatTemplates(allocator, cc.chat_template, &cc);
+    try adoptChatTemplate(&cc, "REPLACED {{ messages|length }}");
     const swapped = try template_mod.renderJson(arena, .{
         .template = "{{ {% not a template",
         .compiled = &cc.compiled_template.?,
@@ -886,4 +892,32 @@ test "loadChatConfig: the loaded template arrives compiled, and a post-load sour
         .add_generation_prompt = false,
     }, &diag);
     try testing.expectEqualStrings("REPLACED 1", swapped);
+}
+
+test "loadChatConfig: the template and its late-system adaptation are parsed at load and render the same bytes" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"eos_token\": \"<|im_end|>\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "chat_template.jinja", .data = @embedFile("../../fixtures/qwen38_chat_template.jinja") });
+    var pbuf: [512]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    var cc = try loadChatConfig(io, a, pbuf[0..plen]);
+    defer cc.deinit();
+    try testing.expect(cc.compiled_template != null);
+    try testing.expect(cc.compiled_adapted != null);
+
+    var parsed_per_render = cc;
+    parsed_per_render.compiled_template = null;
+    parsed_per_render.compiled_adapted = null;
+    const plain = [_]Message{ .{ .role = "system", .content = "stable" }, .{ .role = "user", .content = "question" } };
+    const late = plain ++ [_]Message{ .{ .role = "assistant", .content = "answer" }, .{ .role = "system", .content = "late note" }, .{ .role = "user", .content = "next" } };
+    for ([_][]const Message{ &plain, &late }) |msgs| {
+        const want = try renderChatTemplate(a, msgs, &parsed_per_render, null, null, true, "low", false);
+        defer a.free(want);
+        const got = try renderChatTemplate(a, msgs, &cc, null, null, true, "low", false);
+        defer a.free(got);
+        try testing.expectEqualStrings(want, got);
+    }
 }
