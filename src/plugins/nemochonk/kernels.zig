@@ -6,14 +6,14 @@
 //! - `clampedRelu2` / `rmsNormGatedPostStrided`: fused Clamped-ReLU² and strided multi-SG gate-first RMSNormGated
 //! - `lmHeadBf16F32`: BF16-weight -> FP32-logits GEMV / small-GEMM directly on row-major `[V, K]` BF16 weights.
 //!
-//! Every entry point dispatches its Metal kernel on Apple Silicon GPU streams when geometry qualifies, and
-//! falls back to exact MLX ops on non-Metal / CPU streams or unaligned shapes.
+//! Other streams and unsupported shapes fall back to MLX ops. For `gdpDecode`, `gdp.forward` selects the fallback.
 
 const std = @import("std");
 const device = @import("../../mlx/device.zig");
 const KernelCfgCache = @import("../../mlx/kernel_cache.zig").KernelCfgCache;
 const mlx = @import("../../mlx/ffi.zig");
 const Scope = @import("../../mlx/scope.zig").Scope;
+const kernelSource = @import("../../mlx/kernels.zig").source;
 
 const Array = mlx.mlx_array;
 
@@ -32,6 +32,7 @@ const ShapeKey = struct {
 const GdpConvCfgKey = struct { t_len: c_int, k_w: c_int, h: c_int, dk: c_int, dv: c_int, khh: c_int, conv_dt: mlx.mlx_dtype };
 const GdpBlkCfgKey = struct { t_len: c_int, h: c_int, dk: c_int, dv: c_int, khh: c_int, db: c_int };
 const GdpDecCfgKey = struct { t_len: c_int, h: c_int, dk: c_int, dv: c_int, khh: c_int };
+const GdpRowCfgKey = struct { slots: c_int, h: c_int, eps: c_int, floor: c_int };
 const WideReadCfgKey = struct { b: c_int, t: c_int, s_cnt: c_int, h: c_int, out_dt: mlx.mlx_dtype };
 const WideWriteCfgKey = struct { b: c_int, t: c_int, s_cnt: c_int, h: c_int, r_dt: mlx.mlx_dtype };
 const Relu2CfgKey = struct { shape: ShapeKey, out_dt: mlx.mlx_dtype };
@@ -42,6 +43,7 @@ const MxUpCfgKey = struct { a0: c_int, n: c_int };
 var gdp_conv_cfgs = KernelCfgCache(GdpConvCfgKey, 1, 8){};
 var gdp_blk_cfgs = KernelCfgCache(GdpBlkCfgKey, 1, 8){};
 var gdp_dec_cfgs = KernelCfgCache(GdpDecCfgKey, 1, 8){};
+var gdp_row_cfgs = KernelCfgCache(GdpRowCfgKey, 1, 8){};
 var wide_read_cfgs = KernelCfgCache(WideReadCfgKey, 1, 8){};
 var wide_write_cfgs = KernelCfgCache(WideWriteCfgKey, 1, 8){};
 var clamped_relu2_cfgs = KernelCfgCache(Relu2CfgKey, 1, 8){};
@@ -70,7 +72,7 @@ pub const GdpConvResult = struct {
     new_conv: Array,
 };
 
-fn useMetal(s: mlx.mlx_stream) bool {
+pub fn useMetal(s: mlx.mlx_stream) bool {
     return mlx.metalKernelsAvailable() and mlx.streamIsGpu(s);
 }
 
@@ -939,6 +941,93 @@ pub fn gdpHouseholderPrefill(
         return .{ .y = y, .state = st };
     }
     return gdpHouseholderPrenormOps(sc, q_hat, k_hat, v_act, g_decay, beta, state_in);
+}
+
+// ── GDP decode between the fused projection and wo ──
+
+pub const GDP_DECODE_SOURCE = kernelSource("plugins/nemochonk/kernels/gdp_decode.metal");
+pub const GDP_GATES = kernelSource("plugins/nemochonk/kernels/gdp_decode_header.metal");
+
+fn perSlot(comptime prefix: []const u8, comptime slots: usize) [slots][*:0]const u8 {
+    var names: [slots][*:0]const u8 = undefined;
+    for (&names, "0123"[0..slots]) |*name, digit| name.* = prefix ++ [_:0]u8{digit};
+    return names;
+}
+
+/// A slot binds its own buffers so decode never has to stack or split the recurrent state.
+pub fn GdpDecodeKernel(comptime slots: usize) type {
+    return struct {
+        pub const name = std.fmt.comptimePrint("nemochonk_gdp_decode{d}", .{slots});
+        pub const inputs = [_][*:0]const u8{ "projected", "conv_w", "exp_a", "dt_bias", "o_norm" } ++ perSlot("conv_in", slots) ++ perSlot("state_in", slots);
+        pub const outputs = [_][*:0]const u8{"out"} ++ perSlot("conv_out", slots) ++ perSlot("state_out", slots);
+        pub const header = GDP_GATES ++ "\n#define PICK(x) " ++ switch (slots) {
+            1 => "x##0",
+            2 => "(slot == 0 ? x##0 : x##1)",
+            4 => "(slot == 0 ? x##0 : slot == 1 ? x##1 : slot == 2 ? x##2 : x##3)",
+            else => @compileError("GDP decode takes 1, 2 or 4 slots"),
+        } ++ "\n";
+        var kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+        fn get() !mlx.mlx_fast_metal_kernel {
+            if (kernel) |k| return k;
+            const k = try compileKernelEx(name, &inputs, &outputs, GDP_DECODE_SOURCE, header, true);
+            kernel = k;
+            return k;
+        }
+    };
+}
+
+pub const GdpDecodeWeights = struct { conv_w: Array, exp_a: Array, dt_bias: Array, o_norm: Array, floor: ?f32, eps: f32 };
+
+pub const GdpDecoded = struct {
+    flat: Array,
+    conv: [4]Array = @splat(.{}),
+    state: [4]Array = @splat(.{}),
+};
+
+/// BF16 projected rows [1, slots, 772*H] to [1, slots, 64*H], with a BF16 tail [1, 3, 704*H]
+/// and an FP32 state [1, H, 64, 128] per slot. The caller checks Metal and the head geometry.
+pub fn gdpDecode(sc: *Scope, projected: Array, conv: []const Array, state: []const Array, w: GdpDecodeWeights) !GdpDecoded {
+    return switch (conv.len) {
+        inline 1, 2, 4 => |n| gdpDecodeSlots(n, sc, projected, conv[0..n], state[0..n], w),
+        else => error.GdpDecodeSlots,
+    };
+}
+
+fn gdpDecodeSlots(comptime slots: usize, sc: *Scope, projected: Array, conv: *const [slots]Array, state: *const [slots]Array, w: GdpDecodeWeights) !GdpDecoded {
+    const k = try GdpDecodeKernel(slots).get();
+    const h: c_int = @intCast(mlx.mlx_array_size(w.exp_a));
+    const key: GdpRowCfgKey = .{ .slots = slots, .h = h, .eps = @bitCast(w.eps), .floor = @bitCast(w.floor orelse -std.math.inf(f32)) };
+    const cfg = if (gdp_row_cfgs.get(key)) |hit| hit[0] else blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, slots, h * 64 }, 3, .bfloat16));
+        for (0..slots) |_| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, 3, h * 704 }, 3, .bfloat16));
+        for (0..slots) |_| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, h, 64, 128 }, 4, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, 8, h * key.slots));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 8, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H", h));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "EPS", key.eps));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "FLOOR", key.floor));
+        gdp_row_cfgs.put(key, .{c});
+        break :blk c;
+    };
+
+    const ins = [_]Array{ projected, w.conv_w, w.exp_a, w.dt_bias, w.o_norm } ++ conv.* ++ state.*;
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, sc.s));
+    var out: [1 + 2 * slots]Array = undefined;
+    for (&out, 0..) |*x, i| {
+        var raw = mlx.mlx_array_new();
+        x.* = try sc.res(mlx.mlx_vector_array_get(&raw, ov, i), &raw);
+    }
+    var r: GdpDecoded = .{ .flat = out[0] };
+    @memcpy(r.conv[0..slots], out[1..][0..slots]);
+    @memcpy(r.state[0..slots], out[1 + slots ..]);
+    return r;
 }
 
 // ── 1c. Fused MMA DSA Lightning Indexer & Zero-Materialization Sparse MQA Prefill ──

@@ -1,5 +1,5 @@
 //! NemoChonk's fused Metal kernels under the kernel contract, at the Nano geometry (`fixtures/model-configs/
-//! nemochonk.json`): the GDP conv + norms and the four Householder recurrences, the DSA indexer and sparse MQA, the
+//! nemochonk.json`): the GDP decode row, conv, norms and Householder recurrences, the DSA indexer and sparse MQA, the
 //! wide-residual read and write, the clamped ReLU², the gated RMS norm and the bf16 LM head. Served shapes cut the
 //! independent axes (heads, vocabulary rows, tokens) to a few where the float64 reference would run for seconds;
 //! each runs the same code at its own index.
@@ -13,6 +13,7 @@ const gdn = @import("../../sdk/blocks/gdn/contract.zig");
 const att = @import("../../sdk/blocks/attention/contract.zig");
 const v41 = @import("../deepseek_v41/contract.zig");
 const kernels = @import("kernels.zig");
+const gdp_test = @import("gdp_test.zig");
 
 const spec = kc.spec;
 const metal = kc.metal;
@@ -79,7 +80,7 @@ fn rmsInv(xs: []const Val, n: f64, eps: f64, depth: f64, sum: Sum, terms: []f64)
 
 /// The shipped wrapper's outputs, in the launch's order.
 const Outs = struct {
-    a: [4]mlx.mlx_array = undefined,
+    a: [9]mlx.mlx_array = undefined,
     n: usize = 0,
     fn add(o: *Outs, x: mlx.mlx_array) void {
         o.a[o.n] = x;
@@ -304,6 +305,16 @@ const Conv = struct {
         return if (r < W - 1) c.in(0)[r * cd + ch] else c.in(1)[(r - (W - 1)) * (cd + EXTRA) + ch];
     }
 
+    fn activate(xs: [W]f64, taps: *const [W]f64) Val {
+        var v: f64 = 0;
+        var m: f64 = 0;
+        for (xs, taps) |x, w| {
+            v += x * w;
+            m += @abs(x * w);
+        }
+        return host.round(.float32, host.silu(.{ .v = v, .e = spec.gamma(W, U) * m }));
+    }
+
     pub fn compute(c: anytype, out: []f64, mag: []f64, sum: Sum) !void {
         const a = c.scratch();
         const t = c.shape.rows;
@@ -314,14 +325,9 @@ const Conv = struct {
         const terms = try a.alloc(f64, DK);
         defer a.free(terms);
         for (0..t) |tt| for (0..cd) |ch| {
-            var v: f64 = 0;
-            var m: f64 = 0;
-            for (0..W) |r| {
-                const p = row(c, tt + r, ch) * c.in(2)[ch * W + r];
-                v += p;
-                m += @abs(p);
-            }
-            acts[tt * cd + ch] = host.round(.float32, host.silu(.{ .v = v, .e = spec.gamma(W, U) * m }));
+            var xs: [W]f64 = undefined;
+            for (&xs, 0..) |*x, r| x.* = row(c, tt + r, ch);
+            acts[tt * cd + ch] = activate(xs, c.in(2)[ch * W ..][0..W]);
         };
         const qs = Val{ .v = 1 / @sqrt(@as(f64, DK)), .e = 2 * U / @sqrt(@as(f64, DK)) };
         const k0 = qN(c.shape);
@@ -348,6 +354,165 @@ const Conv = struct {
     pub fn shipped(c: anytype, sc: *Scope, o: *Outs) !void {
         const r = try kernels.gdpConvSiluL2(sc, c.args[0], c.args[1], c.args[2], ci(c.shape.n), DK, DV, KHH);
         for ([_]mlx.mlx_array{ r.q_hat, r.k_hat, r.v_act, r.new_conv }) |x| o.add(x);
+    }
+};
+
+/// Shape: rows counts heads and n counts independent slots, each with a single projected row.
+const DecodeRow = struct {
+    pub const Params = struct { slots: usize };
+    const CONV = Conv.dim(1);
+    const WIDTH = CONV + DV + 1 + KHH;
+    const EPS: f32 = 1e-5;
+    const FLOOR: f32 = -20;
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        const h = s.rows;
+        if (h == 0 or s.k != DK or s.n != p.slots) return null;
+        var g = metal.Geometry{ .grid = .{ 32, 8, ci(h * s.n) }, .tg = .{ 32, 8, 1 } };
+        g.out(&.{ 1, ci(s.n), ci(h * DV) }, act);
+        for (0..s.n) |_| g.out(&.{ 1, W - 1, ci(h * CONV) }, act);
+        for (0..s.n) |_| g.out(&.{ 1, ci(h), DV, DK }, .float32);
+        g.int("H", h);
+        g.int("EPS", @as(c_int, @bitCast(EPS)));
+        g.int("FLOOR", @as(c_int, @bitCast(FLOOR)));
+        return g;
+    }
+
+    pub fn fill(c: anytype, f: Fill, rng: std.Random) !void {
+        const h = c.shape.rows;
+        const n = c.shape.n;
+        const p = try c.add(act, &.{ 1, n, h * WIDTH });
+        const taps = try c.add(.float32, &.{ h * CONV, W, 1 });
+        const exp_a = try c.add(.float32, &.{h});
+        const bias = try c.add(.float32, &.{h});
+        const weight = try c.add(.float32, &.{ 1, 1, h, DV });
+        kit.uniform(rng, p, -2, 2);
+        for (0..n) |i| {
+            const row = p[i * h * WIDTH ..][0 .. h * WIDTH];
+            kit.uniform(rng, row[h * (CONV + DV) ..][0..h], -8, 24);
+            kit.uniform(rng, row[h * (CONV + DV + 1) ..], -12, 12);
+        }
+        kit.uniform(rng, taps, -0.5, 0.5);
+        kit.uniform(rng, exp_a, 0.01, 1.5);
+        kit.uniform(rng, bias, -1, 1);
+        kit.uniform(rng, weight, 0.5, 1.5);
+        for (0..n) |_| kit.uniform(rng, try c.add(act, &.{ 1, W - 1, h * CONV }), -2, 2);
+        for (0..n) |i| {
+            const state = try c.add(.float32, &.{ 1, h, DV, DK });
+            // The stress case puts state values outside fp16's range.
+            if (f == .stress) kit.uniform(rng, state, -0x1p17, 0x1p17) else kit.uniform(rng, state, -1, 1);
+            if (f == .nonfinite and i == 0) state[DK * 3 + 9] = kit.nan;
+        }
+        if (f == .nonfinite) host.plant(p, n, h * WIDTH);
+    }
+
+    fn flatN(s: Shape) usize {
+        return s.n * s.rows * DV;
+    }
+    fn tailN(s: Shape) usize {
+        return s.n * (W - 1) * s.rows * CONV;
+    }
+    fn stateN(s: Shape) usize {
+        return s.n * s.rows * DV * DK;
+    }
+    const outs = [_]spec.Part{ .{ .elem = .bf16, .count = flatN }, .{ .elem = .bf16, .count = tailN }, .{ .elem = .f32, .count = stateN } };
+
+    pub fn count(_: Params, s: Shape) usize {
+        return flatN(s) + tailN(s) + stateN(s);
+    }
+
+    fn decay(x: f64, bias: f64, a: f64) Val {
+        const u = host.rt(.float32, x + bias);
+        const soft = if (u <= 20) std.math.log1p(@exp(u)) else u;
+        // Allow four ulps for each precise transcendental in softplus and the final exp.
+        const sp = Val{ .v = soft, .e = if (u <= 20) U * @abs(u) / (1 + @exp(-u)) + 16 * U * soft else 0 };
+        const g = host.mul(sp, .exact(-a));
+        const v = @exp(@max(g.v, FLOOR));
+        return .{ .v = v, .e = v * (g.e + U * @abs(g.v) + 8 * U) };
+    }
+
+    pub fn compute(c: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const a = c.scratch();
+        const h = c.shape.rows;
+        const n = c.shape.n;
+        const cd = h * CONV;
+        const acts = try a.alloc(Val, cd);
+        defer a.free(acts);
+        var st: [DK]Val = undefined;
+        var terms: [DK]f64 = undefined;
+        const qs = Val{ .v = 1 / @sqrt(@as(f64, DK)), .e = 2 * U / @sqrt(@as(f64, DK)) };
+        for (0..n) |slot| {
+            const p = c.in(0)[slot * h * WIDTH ..][0 .. h * WIDTH];
+            const past = c.in(5 + slot);
+            const tail = flatN(c.shape) + slot * (W - 1) * cd;
+            @memcpy(out[tail..][0 .. (W - 2) * cd], past[cd..]);
+            @memcpy(out[tail + (W - 2) * cd ..][0..cd], p[0..cd]);
+            for (acts, 0..) |*x, ch| {
+                x.* = Conv.activate(.{ past[ch], past[cd + ch], past[2 * cd + ch], p[ch] }, c.in(1)[ch * W ..][0..W]);
+            }
+            const keys = acts[h * DK ..];
+            const values = keys[h * KHH * DK ..];
+            const logits = p[cd + h * DV ..];
+            for (0..h) |hh| {
+                const q = acts[hh * DK ..][0..DK];
+                unit(q, qs, sum, &terms);
+                const g = [1]Val{decay(logits[hh], c.in(3)[hh], c.in(2)[hh])};
+                var beta: [KHH]Val = undefined;
+                for (&beta, 0..) |*b, j| {
+                    unit(keys[(hh * KHH + j) * DK ..][0..DK], null, sum, &terms);
+                    b.* = host.mlxSig(.float32, .exact(logits[h + hh * KHH + j]));
+                }
+                var z: [DV]Val = undefined;
+                for (&z, 0..) |*o, dv| {
+                    const row = (hh * DV + dv) * DK;
+                    for (&st, c.in(5 + n + slot)[row..][0..DK]) |*x, v| x.* = .exact(v);
+                    var y: Val = undefined;
+                    for (beta, 0..) |b, j| {
+                        const at = hh * KHH + j;
+                        const one = [1]Val{.exact(1)};
+                        y = gdn.step(&st, keys[at * DK ..][0..DK], q, values[at * DV + dv], if (j == 0) &g else &one, b, 9, sum.acc, sum.order, &terms);
+                    }
+                    const dst = flatN(c.shape) + tailN(c.shape) + slot * h * DV * DK + row;
+                    for (st, 0..) |x, i| put(out, mag, dst + i, x);
+                    const gate = host.round(.float32, host.silu(.exact(p[cd + hh * DV + dv])));
+                    o.* = host.round(.float32, host.mul(y, gate));
+                }
+                const inv = rmsInv(&z, DV, EPS, 7, sum, &terms);
+                for (z, 0..) |x, dv| {
+                    const norm = host.round(.float32, host.mul(x, inv));
+                    put(out, mag, (slot * h + hh) * DV + dv, host.round(.float32, host.mul(norm, .exact(c.in(4)[hh * DV + dv]))));
+                }
+            }
+        }
+    }
+
+    fn weights(c: anytype) kernels.GdpDecodeWeights {
+        return .{ .conv_w = c.args[1], .exp_a = c.args[2], .dt_bias = c.args[3], .o_norm = c.args[4], .floor = FLOOR, .eps = EPS };
+    }
+
+    pub fn replaced(c: anytype) ![]const u8 {
+        var sc = Scope.init(c.scratch(), c.rig.stream());
+        defer sc.deinit();
+        const n = c.shape.n;
+        var rows: [4]mlx.mlx_array = undefined;
+        var all: [9]mlx.mlx_array = undefined;
+        for (0..n) |i| {
+            const p = try sc.slice(c.args[0], 1, ci(i), ci(i + 1));
+            const r = try gdp_test.chain(&sc, p, c.args[5 + i], c.args[5 + n + i], weights(c));
+            rows[i] = r.flat;
+            all[1 + i] = r.conv;
+            all[1 + n + i] = r.state;
+        }
+        all[0] = try sc.concat(rows[0..n], 1);
+        return c.rig.bytesOf(all[0 .. 1 + 2 * n]);
+    }
+
+    pub fn shipped(c: anytype, sc: *Scope, o: *Outs) !void {
+        const n = c.shape.n;
+        const r = try kernels.gdpDecode(sc, c.args[0], c.args[5..][0..n], c.args[5 + n ..][0..n], weights(c));
+        o.add(r.flat);
+        for (r.conv[0..n]) |x| o.add(x);
+        for (r.state[0..n]) |x| o.add(x);
     }
 };
 
@@ -952,6 +1117,16 @@ const dec_l = launch("nemochonk_gdp_hh_prenorm_dec", &prenorm_ins, &.{ "y", "sta
 // k_s, q_s, v_s, g_s and b_s in f32 at TB 8, Khh 3, Dk 128, DB 32.
 const blk_l = launch("nemochonk_gdp_hh_prefill_blk", &prenorm_ins, &.{ "y", "state_out" }, kernels.GDP_HH_PREFILL_BLOCKED_SOURCE, "", false, 4 * 8 * (KHH * (DK + 4) + (DK + 4) + KHH * (32 + 4) + 1 + KHH), 448);
 const conv_l = launch("nemochonk_gdp_conv_silu_l2", &.{ "prev_conv", "qkv_src", "conv_w" }, &.{ "q_hat", "k_hat", "v_act", "new_conv" }, kernels.GDP_CONV_SILU_L2_SOURCE, "", false, 0, 1024);
+
+fn decodeLaunch(comptime slots: usize) metal.Launch {
+    const k = kernels.GdpDecodeKernel(slots);
+    const bytes = 4 * (DK + KHH * DK + KHH * DV + DV + 1 + KHH);
+    // 256 is the required thread count pending offline M1/M2 measurements.
+    return launch(k.name, &k.inputs, &k.outputs, kernels.GDP_DECODE_SOURCE, k.header, true, bytes, 256);
+}
+
+const decode_ls = [_]metal.Launch{ decodeLaunch(1), decodeLaunch(2), decodeLaunch(4) };
+
 const norm_l = launch("nemochonk_rms_norm_gated_post_strided", &.{ "o_f32", "gate_src", "weight", "gate_col_offset", "eps" }, &.{"out"}, kernels.RMS_NORM_GATED_POST_SOURCE, "", false, 0, 1024);
 const read_l = launch("nemochonk_wide_read_rms", &.{ "r_streams", "w_r", "norm_w", "eps" }, &.{"out"}, kernels.WIDE_READ_RMS_SOURCE, "", true, 4 * 32, 1024);
 const write_l = launch("nemochonk_wide_write", &.{ "r_streams", "u", "ret", "w_w" }, &.{"out"}, kernels.WIDE_WRITE_SOURCE, "", true, 0, 1024);
@@ -991,6 +1166,16 @@ pub fn register(set: *kc.Set) !void {
         .outs = &Conv.outs,
         .tiles = .{ .{ .size = 8 }, .{}, .{} },
         .served = &.{ .{ .rows = 1, .n = H, .k = DK }, .{ .rows = 64, .n = H, .k = DK } },
+        .sums = .{ .exact = false },
+    });
+    inline for (.{ 1, 2, 4 }, &decode_ls) |slots, *l| try kit.add(set, DecodeRow, l, .{ .slots = slots }, .{
+        .name = std.fmt.comptimePrint("nemochonk gdp_decode ({d} slots)", .{slots}),
+        .accum = .f32,
+        .depth = host.depthOne,
+        .out = .f32,
+        .outs = &DecodeRow.outs,
+        .replaces = "the gate ops, gdp_conv_silu_l2, gdp_hh_prenorm_dec and rms_norm_gated_post_strided",
+        .served = &.{ .{ .rows = H, .n = slots, .k = DK }, .{ .rows = 12, .n = slots, .k = DK }, .{ .rows = 20, .n = slots, .k = DK }, .{ .rows = 40, .n = slots, .k = DK } },
         .sums = .{ .exact = false },
     });
     // fp16 sums of the stress rows' squares overflow; a bf16 sum of positive squares stays within a few of its own
@@ -1088,7 +1273,7 @@ fn expectWrapper(comptime D: type, l: *const metal.Launch, p: D.Params, shape: S
 }
 
 test "kernel contract nemochonk: gates 1-4 pass on every kernel" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
     var set = kc.Set.init(a);
     defer set.deinit();
@@ -1100,13 +1285,14 @@ test "kernel contract nemochonk: gates 1-4 pass on every kernel" {
 }
 
 test "kernel contract nemochonk: each declared launch is the shipped wrapper's, byte for byte" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (@import("../../mlx/device.zig").naxAvailable()) try expectWrapper(MxUp, &mx_up_l, .{}, .{ .rows = 4, .n = 32, .k = 768 });
     try expectWrapper(Recur, &hh_l, .{ .route = .hh }, .{ .rows = H, .n = 4, .k = DK });
     try expectWrapper(Recur, &hh_seq_l, .{ .route = .hh_seq }, .{ .rows = H, .n = 4, .k = DK });
     try expectWrapper(Recur, &dec_l, .{ .route = .dec }, .{ .rows = H, .n = 4, .k = DK });
     try expectWrapper(Recur, &blk_l, .{ .route = .blk }, .{ .rows = 2, .n = 20, .k = DK });
     try expectWrapper(Conv, &conv_l, .{}, .{ .rows = 9, .n = H, .k = DK });
+    inline for (.{ 1, 2, 4 }, &decode_ls) |slots, *l| try expectWrapper(DecodeRow, l, .{ .slots = slots }, .{ .rows = 20, .n = slots, .k = DK });
     try expectWrapper(NormGate, &norm_l, .{}, .{ .rows = 3, .n = H, .k = DV });
     try expectWrapper(WideRead, &read_l, .{ .rt = .bfloat16 }, .{ .rows = 2, .n = HID, .k = S });
     try expectWrapper(WideWrite, &write_l, .{ .rt = .float32 }, .{ .rows = 2, .n = HID, .k = S });
@@ -1115,6 +1301,59 @@ test "kernel contract nemochonk: each declared launch is the shipped wrapper's, 
     try expectWrapper(LmHead(true), &lm_wide_l, .{}, .{ .rows = 24, .n = 1029, .k = HID });
     try expectWrapper(Indexer, &idx_l, .{}, .{ .rows = 16, .n = 80, .k = D_IDX });
     try expectWrapper(Sparse, &sparse_l, .{}, .{ .rows = HQ, .n = 16, .k = 64 });
+}
+
+test "nemochonk gdp decode: one threadgroup per head and slot with private cache buffers" {
+    var set = kc.Set.init(std.testing.allocator);
+    defer set.deinit();
+    try register(&set);
+    inline for (.{ 1, 2, 4 }) |slots| {
+        const name = std.fmt.comptimePrint("nemochonk gdp_decode ({d} slots)", .{slots});
+        for (set.kernels.items) |k| {
+            if (!std.mem.eql(u8, k.spec.name, name)) continue;
+            const l = k.vt.launch.?(k.ctx);
+            try std.testing.expectEqual(5 + 2 * slots, l.inputs.len);
+            try std.testing.expectEqual(1 + 2 * slots, l.outputs.len);
+            try std.testing.expect(k.vt.replaced != null);
+            for (k.spec.served) |s| {
+                const g = k.vt.geometry.?(k.ctx, s).?;
+                try std.testing.expectEqual([3]c_int{ 32, 8, 1 }, g.tg);
+                try std.testing.expectEqual([3]c_int{ 32, 8, ci(s.rows * slots) }, g.grid);
+            }
+            break;
+        } else return error.MissingGdpDecodeLaunch;
+    }
+}
+
+test "nemochonk gdp decode: float64 reference agrees with the separate stages on CPU" {
+    const a = std.testing.allocator;
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const s = spec.Spec{ .name = "nemochonk gdp_decode", .accum = .f32, .depth = host.depthOne, .out = .f32, .outs = &DecodeRow.outs, .served = &.{} };
+    for ([_]usize{ 1, 2, 4 }, &decode_ls) |slots, *l| for ([_]Fill{ .random, .stress, .nonfinite }) |fill| {
+        var c = kit.Case(DecodeRow).init(a, l, .{ .slots = slots });
+        defer c.deinit();
+        c.rig.s = cpu;
+        const shape = Shape{ .rows = 5, .n = slots, .k = DK };
+        try std.testing.expect(try c.prepare(shape, fill, 12));
+        const n = c.count();
+        const buf = try a.alloc(f64, 2 * n);
+        defer a.free(buf);
+        try c.reference(buf[0..n], buf[n..]);
+        const got = try c.replaced();
+        var other: usize = 0;
+        for (buf[0..n], buf[n..], 0..) |want, mag, i| {
+            const o = spec.readOut(s, shape, got, i);
+            try std.testing.expectEqual(spec.classOf(want), spec.classOf(o.v));
+            if (spec.classOf(want) != .finite) {
+                other += 1;
+                continue;
+            }
+            const bound = spec.bound(s, o.elem, shape, want, mag);
+            try std.testing.expectApproxEqAbs(want, o.v, bound);
+        }
+        try std.testing.expect((other > 0) == (fill == .nonfinite) and other < n);
+    };
 }
 
 test "nemochonk GDP contract models the dual-die interleaved prefill grid" {

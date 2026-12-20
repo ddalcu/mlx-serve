@@ -30,6 +30,9 @@ Flash 422B-A24B (text-only and multimodal Pixtral Vision). Also mlx-lm's `nemoch
   (`kernels.gdpHouseholderPrefill`, blocked-SRAM prefill for `T >= 16` + fast decode for `T < 16`; `kernels.gdpHouseholder` on
   `Mode.verify` with `state_seq` capture), and fused strided multi-simdgroup gate-first `RMSNormGated(norm_before_gate=false, silu)`
   (`kernels.rmsNormGatedPostStrided`).
+- **GDP decode must match the separate stages bit for bit** (`nemochonk gdp decode`): keep their lane order and FP
+  contraction settings in `gdp_decode.metal`. The gates need explicit `metal::precise::log` and `exp` to match MLX's
+  precompiled ops when the shader is compiled at run time.
 - **DSA (`dsa.zig`)**: NoPE Sparse MQA (`1` KV head, `head_dim = 256`) + Lightning Indexer (`q_input_norm` / `k_norm` LayerNorm with bias),
   5-in-1 fused dense input projection (`[wq|wk|wv|ix.wk|ix.weights_proj]`) at load time.
   Packs `[K, k_idx]` into `CacheOps.append` (`k_dim = head_dim + index_head_dim` on `.full` layers, `head_dim` on `.shared`/`.off`).

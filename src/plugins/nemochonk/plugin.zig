@@ -479,4 +479,5 @@ test {
     _ = config;
     _ = kernels;
     _ = @import("proof_test.zig");
+    _ = @import("gdp_test.zig");
 }
