@@ -1420,6 +1420,35 @@ test "--strict-model-ids answers 404 in each API's error shape and fallback obey
     try std.testing.expect(std.mem.indexOf(u8, expired, "queue_timeout") != null);
 }
 
+test "a load refused for free memory asks for a retry like the admission queue; the resident cap and other load errors do not" {
+    const cases = [_]struct { err: anyerror, retry: bool }{
+        .{ .err = error.NotEnoughMemory, .retry = false },
+        .{ .err = error.InsufficientMemory, .retry = true },
+        .{ .err = error.GpuContextLost, .retry = false },
+        .{ .err = error.NotLoaded, .retry = false },
+    };
+    for (cases) |c| {
+        var sv: [2]std.posix.fd_t = undefined;
+        try std.testing.expect(std.c.socketpair(1, 1, 0, &sv) == 0);
+        defer _ = std.c.close(sv[1]);
+        var conn: Conn = undefined;
+        Conn.init(&conn, .{ .socket = .{ .handle = sv[0], .address = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) } } }, std.testing.io);
+        // Only the LoadFailed arm reads the scheduler.
+        try sendEnsureLoadedError(std.testing.allocator, &conn, undefined, "m", c.err);
+        conn.close();
+        var buf: [2048]u8 = undefined;
+        var total: usize = 0;
+        while (total < buf.len) {
+            const n = std.c.recv(sv[1], buf[total..].ptr, buf.len - total, 0);
+            if (n <= 0) break;
+            total += @intCast(n);
+        }
+        const out = buf[0..total];
+        try std.testing.expect(std.mem.startsWith(u8, out, "HTTP/1.1 503 "));
+        try std.testing.expectEqual(c.retry, std.mem.indexOf(u8, out, "\r\nRetry-After: 1\r\n") != null);
+    }
+}
+
 const QueueClient = struct {
     conn: Conn = undefined,
     peer: std.posix.fd_t = undefined,
