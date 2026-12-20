@@ -986,6 +986,45 @@ pub fn batchedAttnUsesPerSlot(head_dim: usize, views: []const DenseKVView, nax: 
     return (nax and head_dim == 256) or batchedAttnPerSlot(views);
 }
 
+// A mask can change SDPA's arithmetic. Stack only equal prefixes, with their
+// cache stride, then restore the caller's slot order.
+fn cudaPrefixes(self: *const Trunk, q: mlx.mlx_array, views: []const DenseKVView, scale: f32) !?mlx.mlx_array {
+    const Array = mlx.mlx_array;
+    for (views) |v| if (v.owned or v.has_quant_triple or v.kv_cap < mlx.getShape(v.k)[2]) return null;
+    var g = @import("../../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+    defer g.deinit();
+    var outputs: [MAX_BATCH_ROWS]Array = @splat(.{});
+    for (views, 0..) |view, first| {
+        if (outputs[first].ctx != null) continue;
+        var group: [MAX_BATCH_ROWS]DenseKVView = undefined;
+        var indices: [MAX_BATCH_ROWS]usize = undefined;
+        const len = mlx.getShape(view.k)[2];
+        var n: usize = 0;
+        for (views[first..], first..) |v, i| {
+            if (v.kv_cap != view.kv_cap or mlx.getShape(v.k)[2] != len) continue;
+            group[n] = v;
+            indices[n] = i;
+            n += 1;
+        }
+        if (n == 1) {
+            const qi = try g.sliceAxis(q, 0, @intCast(first), @intCast(first + 1));
+            outputs[first] = try g.sdpa(qi, view.k, view.v, scale, .none);
+            continue;
+        }
+        var queries: [MAX_BATCH_ROWS]Array = undefined;
+        const qs = if (n == views.len) q else blk: {
+            for (indices[0..n], 0..) |i, j| queries[j] = try g.sliceAxis(q, 0, @intCast(i), @intCast(i + 1));
+            break :blk try g.concat(queries[0..n], 0);
+        };
+        const k = try g.adopt(try self.padAndStackBatchedKV(group[0..n], true, view.kv_cap));
+        const v = try g.adopt(try self.padAndStackBatchedKV(group[0..n], false, view.kv_cap));
+        const y = try g.sdpa(qs, try g.sliceAxis(k, 2, 0, len), try g.sliceAxis(v, 2, 0, len), scale, .none);
+        if (n == views.len) return g.escape(y);
+        for (indices[0..n], 0..) |i, j| outputs[i] = try g.sliceAxis(y, 0, @intCast(j), @intCast(j + 1));
+    }
+    return g.escape(try g.concat(outputs[0..views.len], 0));
+}
+
 /// The per-slot batched read: each slot's query rows attend its OWN view, so nothing is
 /// padded, copied or masked, and the causal and quantized-KV kernels serve it as they
 /// serve a solo slot. `fused[i]` is slot i's `ForwardCtx.kv_attn_fused`.
@@ -997,6 +1036,9 @@ pub fn perSlotBatchedAttn(
     seq_len: c_int,
     attn_scale: f32,
 ) !mlx.mlx_array {
+    if (self.cuda_slot_tokens == 1) {
+        if (try cudaPrefixes(self, q, views, attn_scale)) |y| return y;
+    }
     const none_mask = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(none_mask);
     var outs: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;

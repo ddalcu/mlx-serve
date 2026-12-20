@@ -1419,7 +1419,7 @@ test "qwen4_exp CUDA rows: dense router, shared gate and HC equal individual BF1
             const j: c_int = @intCast(i);
             row.* = try g.matmul(try g.sliceAxis(x, 0, j, j + 1), w);
         }
-        const got = try g.adopt((try rows.dot("test", t, x, w, .{})) orelse return error.DotDeclined);
+        const got = try g.adopt((try rows.dot(.router, t, x, w, .{})) orelse return error.DotDeclined);
         try ops.expectBitEqual(got, try g.concat(expected[0..@intCast(b)], 0));
     }
 }
@@ -1454,9 +1454,9 @@ test "qwen4_exp CUDA rows: declines incompatible layouts independently" {
     defer g.deinit();
     const x = try g.ones(&.{ 2, 1, 513 }, .bfloat16);
     const w = try g.ones(&.{ 513, 4 }, .bfloat16);
-    try testing.expect(try rows.dot("router", t, x, w, .{}) == null);
-    try testing.expect(try rows.dot("HC injection", t, x, x, .{}) == null);
-    try testing.expect(try rows.dot("shared gate", t, x, w, w) == null);
+    try testing.expect(try rows.dot(.router, t, x, w, .{}) == null);
+    try testing.expect(try rows.dot(.injection, t, x, x, .{}) == null);
+    try testing.expect(try rows.dot(.shared_gate, t, x, w, w) == null);
     const pos = try g.arange(0, 2, 1, .int32);
     const q = try g.ones(&.{ 2, 1, 1, 128 }, .bfloat16);
     const base = mlx.mlx_optional_float{ .value = 10000, .has_value = true };

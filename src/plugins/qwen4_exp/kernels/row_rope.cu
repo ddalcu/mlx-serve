@@ -4,7 +4,10 @@ const int row = i / (D / 2);
 const int j = i % (D / 2);
 const int p = row * D + j;
 if (j < HALF) {
-    const float d = float(j) / HALF;
+    // A wide reciprocal rounds j/HALF once to float, even for an odd factor
+    // in the span, without a device division helper.
+    constexpr double inv = 1.0 / HALF;
+    const float d = __double2float_rn(double(j) * inv);
     const float theta = float(pos[row / x_shape[1]]) * exp2(-d * __int_as_float(LOG_BASE));
     const float c = cos(theta), s = sin(theta);
     const float a = float(x[p]), b = float(x[p + HALF]);

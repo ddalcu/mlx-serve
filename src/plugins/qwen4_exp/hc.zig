@@ -374,7 +374,7 @@ pub fn hcReadNormed(self: *Trunk, n4: mlx.mlx_array, w: *const HcWeights, batch:
 
     var inj = mlx.mlx_array_new();
     if (w.inject_w.ctx != null) {
-        const raw = if (raw_inject) |r| try standinRef(r) else try @import("cuda_rows.zig").dot("HC injection", self, n_flat, w.inject_w, w.inject_s) orelse
+        const raw = if (raw_inject) |r| try standinRef(r) else try @import("cuda_rows.zig").dot(.injection, self, n_flat, w.inject_w, w.inject_s) orelse
             try self.qmatmul(n_flat, w.inject_w, w.inject_s, w.inject_b);
         defer _ = mlx.mlx_array_free(raw);
         const g = (try applyClosure(self.compiled_hc_inj, &.{raw})) orelse blk: {

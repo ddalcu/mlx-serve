@@ -351,32 +351,46 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
     if (mlx.cudaAvailable() and mlx.streamOnGpuDevice(self.s)) {
         const cap = @import("hc_fused.zig").HC_FUSED_MAX_ROWS;
         var widths: [MAX_BATCH_ROWS]c_int = undefined;
-        var max: c_int = 0;
-        var min: c_int = std.math.maxInt(c_int);
-        for (token_rows, 0..) |row, i| {
-            const len = mlx.getShape(row)[1];
-            widths[i] = len;
-            max = @max(max, len);
-            min = @min(min, len);
-        }
-        if (max == 1 and self.batchedGdnReady(ctxs)) return finishPrefill(self, token_rows, ctxs, out_logits);
-        // Keep the short HC and recurrent paths at their original sequence lengths.
-        if (min <= cap or min != max) {
-            var done: usize = 0;
-            errdefer for (out_logits[0..done]) |v| {
-                _ = mlx.mlx_array_free(v);
-            };
-            for (token_rows, ctxs, out_logits) |row, ctx, *out| {
-                const all = try self.forwardQwen4With(ctx, row);
+        for (token_rows, 0..) |row, i| widths[i] = mlx.getShape(row)[1];
+        if (std.mem.allEqual(c_int, widths[0..token_rows.len], 1) and self.batchedGdnReady(ctxs))
+            return finishPrefill(self, token_rows, ctxs, out_logits);
+        var ready: [MAX_BATCH_ROWS]bool = @splat(false);
+        errdefer for (out_logits, 0..) |out, i| {
+            if (ready[i]) _ = mlx.mlx_array_free(out);
+        };
+        for (token_rows, 0..) |row, first| {
+            if (ready[first]) continue;
+            const len = widths[first];
+            // Short prompts can cross the fused HC and recurrent limits when flattened.
+            if (len <= cap) {
+                const all = try self.forwardQwen4With(ctxs[first], row);
                 defer _ = mlx.mlx_array_free(all);
-                out.* = try lastLogits(self, all);
-                done += 1;
+                out_logits[first] = try lastLogits(self, all);
+                ready[first] = true;
+                continue;
             }
-            return;
+            // Equal lengths let every sorted run use one prompt's expert projection shape.
+            var inputs: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
+            var slots: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
+            var indices: [MAX_BATCH_ROWS]usize = undefined;
+            var results: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
+            var n: usize = 0;
+            for (first..token_rows.len) |i| {
+                if (widths[i] != len) continue;
+                inputs[n] = token_rows[i];
+                slots[n] = ctxs[i];
+                indices[n] = i;
+                n += 1;
+            }
+            self.cuda_prompts = .{ .count = n, .tokens = len };
+            defer self.cuda_prompts = .{};
+            try joinedPrefill(self, inputs[0..n], slots[0..n], results[0..n]);
+            for (indices[0..n], results[0..n]) |i, out| {
+                out_logits[i] = out;
+                ready[i] = true;
+            }
         }
-        self.cuda_prompts = widths[0..token_rows.len];
-        defer self.cuda_prompts = &.{};
-        return joinedPrefill(self, token_rows, ctxs, out_logits);
+        return;
     }
     return joinedPrefill(self, token_rows, ctxs, out_logits);
 }
@@ -612,7 +626,7 @@ fn joinedPrefill(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const 
     // CUDA's last-state mixer still reads the original prompt shapes.
     const idx = mlx.mlx_array_new_data(@ptrCast(&last_idx), &[_]c_int{@intCast(n)}, 1, .int32);
     defer _ = mlx.mlx_array_free(idx);
-    const logits = if (self.cuda_prompts.len != 0) blk: {
+    const logits = if (self.cuda_prompts.count != 0) blk: {
         var mix = try self.hcReadPending(&h, &self.qwen4_mixer, 1, total, &pending);
         defer mix.deinit();
         var g = @import("../../mlx/ops.zig").Graph.init(self.allocator, self.s);

@@ -22,17 +22,14 @@ pub const rope_kernel: cuda.Kernel = .{
     .outputs = &.{"out"},
 };
 
+pub const Plan = struct { width: c_int = 0, cols: c_int = 0, threads: ?c_int = null };
+const Role = enum { router, shared_gate, injection };
+
 /// Measure the device-dependent lane stride once per projection. Each warp reads
 /// 32 vectors of eight BF16 values. Warp zero loses its markers to cancellation.
 /// For W marked warp spans and P warps per output the surviving sum is W - W/P.
-fn soloThreads(comptime name: []const u8, g: *ops.Graph, k: c_int, n: c_int) !?c_int {
-    const Cache = struct {
-        const role = name;
-        threadlocal var width: c_int = 0;
-        threadlocal var cols: c_int = 0;
-        threadlocal var threads: ?c_int = null;
-    };
-    if (Cache.width == k and Cache.cols == n) return Cache.threads;
+fn soloThreads(plan: *Plan, g: *ops.Graph, k: c_int, n: c_int) !?c_int {
+    if (plan.width == k and plan.cols == n) return plan.threads;
     const span = 32 * 8;
     var spans: usize = 1;
     while (spans < 8 and spans * 2 * span <= k) spans *= 2;
@@ -47,33 +44,38 @@ fn soloThreads(comptime name: []const u8, g: *ops.Graph, k: c_int, n: c_int) !?c
     const result = try g.astype(try g.matmul(x, w), .float32);
     try ops.eval(result);
     const observed = (mlx.mlx_array_data_float32(result) orelse return error.NoData)[0];
-    Cache.width = k;
-    Cache.cols = n;
-    Cache.threads = null;
+    plan.width = k;
+    plan.cols = n;
+    plan.threads = null;
     var p: usize = 1;
     while (p <= spans) : (p *= 2) {
-        if (observed == @as(f32, @floatFromInt(spans - spans / p))) Cache.threads = @intCast(32 * p);
+        if (observed == @as(f32, @floatFromInt(spans - spans / p))) plan.threads = @intCast(32 * p);
     }
-    return Cache.threads;
+    return plan.threads;
 }
 
-pub fn dot(comptime role: []const u8, t: *const Trunk, x: Array, w: Array, scales: Array) !?Array {
+pub fn dot(comptime role: Role, t: *Trunk, x: Array, w: Array, scales: Array) !?Array {
     if (!cuda.enabled(t.s)) return null;
     const xs = mlx.getShape(x);
     if (xs.len == 3 and xs[0] == 1) {
-        if (t.cuda_prompts.len == 0 or scales.ctx != null) return null;
+        if (t.cuda_prompts.count == 0 or scales.ctx != null) return null;
         // A prompt's solo reference is a matrix product, including its split-K order.
         var graph = ops.Graph.init(t.allocator, t.s);
         defer graph.deinit();
         var parts: [@import("../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS]Array = undefined;
         var start: c_int = 0;
-        for (t.cuda_prompts, 0..) |len, i| {
+        const len = t.cuda_prompts.tokens;
+        for (0..t.cuda_prompts.count) |i| {
             parts[i] = try graph.matmul(try graph.sliceAxis(x, 1, start, start + len), w);
             start += len;
         }
-        return graph.escape(try graph.concat(parts[0..t.cuda_prompts.len], 1));
+        return graph.escape(try graph.concat(parts[0..t.cuda_prompts.count], 1));
     }
-    const name = "Qwen4 " ++ role;
+    const name = switch (role) {
+        .router => "Qwen4 router",
+        .shared_gate => "Qwen4 shared gate",
+        .injection => "Qwen4 HC injection",
+    };
     if (scales.ctx != null or mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .bfloat16)
         return cuda.decline(name, "requires dense BF16 inputs and weights");
     const ws = mlx.getShape(w);
@@ -86,7 +88,7 @@ pub fn dot(comptime role: []const u8, t: *const Trunk, x: Array, w: Array, scale
         return cuda.decline(name, "output exceeds the CUDA grid");
     var g = ops.Graph.init(t.allocator, t.s);
     defer g.deinit();
-    const threads = try soloThreads(name, &g, k, n) orelse return cuda.decline(name, "unknown solo reduction");
+    const threads = try soloThreads(&t.cuda_dot_plans[@backingInt(role)], &g, k, n) orelse return cuda.decline(name, "unknown solo reduction");
     const y = try cuda.launchGraph(&g, dot_kernel, .{ x, try g.transpose(w, &.{ 1, 0 }) }, .{
         .{ .shape = &.{ xs[0], xs[1], n }, .dtype = .bfloat16 },
     }, .{ xs[0] * xs[1] * n * threads, 1, 1 }, .{ threads, 1, 1 }, &.{}, "[cuda] Qwen4 row dots engaged\n", .{});

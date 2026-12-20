@@ -81,22 +81,22 @@ fn qwen4MoeRowsArm(B: c_int, S: c_int, K: c_int, clamped: bool) bool {
 // Keep each prompt's own expert GEMM shape. With equal lengths a globally sorted
 // run can be cut at any pair boundary. Unequal lengths are routed independently.
 fn sortedPrompt(self: *Trunk, out: *mlx.mlx_array, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, lhs: mlx.mlx_array, ids: mlx.mlx_array, qp: QuantParams, top_k: c_int) !void {
-    const widths = self.cuda_prompts;
-    if (widths.len <= 1 or lhs.ctx != null or qp.mode != .affine)
+    const prompts = self.cuda_prompts;
+    if (prompts.count <= 1 or lhs.ctx != null or qp.mode != .affine)
         return gatherExpertMm(out, x, w, sc, bi, lhs, ids, qp.bits, qp.group_size, qp.mode, true, self.s);
     var g = @import("../../../mlx/ops.zig").Graph.init(self.allocator, self.s);
     defer g.deinit();
     var parts: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
     var start: c_int = 0;
-    for (widths, 0..) |len, i| {
-        const end = start + len * top_k;
+    for (0..prompts.count) |i| {
+        const end = start + prompts.tokens * top_k;
         var y = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(y);
         try gatherExpertMm(&y, try g.sliceAxis(x, 0, start, end), w, sc, bi, lhs, try g.sliceAxis(ids, 0, start, end), qp.bits, qp.group_size, qp.mode, true, self.s);
         parts[i] = try g.adopt(g.escape(y));
         start = end;
     }
-    try mlx.check(mlx.mlx_array_set(out, try g.concat(parts[0..widths.len], 0)));
+    try mlx.check(mlx.mlx_array_set(out, try g.concat(parts[0..prompts.count], 0)));
 }
 
 /// Whether `rows` tokens of `k` routed pairs each take the sorted gather. GGUF banks on CUDA (`gguf_cuda`) read no shared
@@ -106,7 +106,7 @@ fn moeSortsPairs(rows: c_int, k: c_int, gate_scale: bool, gguf_cuda: bool) bool 
 }
 
 pub fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
-    if (try @import("../cuda_rows.zig").dot("router", self, router_x, mw.router_w, mw.router_s)) |out| return out;
+    if (try @import("../cuda_rows.zig").dot(.router, self, router_x, mw.router_w, mw.router_s)) |out| return out;
     const qp = self.quantParamsHinted(mw.router_w, mw.router_s, lastDim(router_x));
     return qm.qmatmulFor(router_x, mw.router_w, mw.router_s, mw.router_b, qp.bits, qp.group_size, qp.mode, if (self.solo_decode) .router else .standard, self.s);
 }
@@ -182,7 +182,7 @@ pub fn moeAddSharedDown(self: *Trunk, expert_sum: mlx.mlx_array, expert_x: mlx.m
     if (gate_logit_in) |logit| return self.moeSharedGateTail(expert_sum, logit, down);
     const seg_w = mw.shared_expert_gate_w.?;
     const seg_qp = self.quantParamsHinted(seg_w, mw.shared_expert_gate_s.?, lastDim(expert_x));
-    const gate_logit = try @import("../cuda_rows.zig").dot("shared gate", self, expert_x, seg_w, mw.shared_expert_gate_s.?) orelse
+    const gate_logit = try @import("../cuda_rows.zig").dot(.shared_gate, self, expert_x, seg_w, mw.shared_expert_gate_s.?) orelse
         try qm.qmatmulBits(expert_x, seg_w, mw.shared_expert_gate_s.?, mw.shared_expert_gate_b.?, seg_qp.bits, seg_qp.group_size, seg_qp.mode, self.s);
     defer _ = mlx.mlx_array_free(gate_logit);
     return self.moeSharedGateTail(expert_sum, gate_logit, down);
