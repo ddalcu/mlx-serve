@@ -2132,6 +2132,7 @@ fn mxExpertLaunch(sc: *Scope, key: MxExpertKey, inputs: []const Array) !Array {
 }
 
 /// w1 shares one input across the token's picks. w2 has a separate input per pick.
+/// The SDK row kernels fuse SwiGLU or a 16-bit weighted sum and change MLX's one-row FP4 summation order.
 pub fn mxExpertPicks(sc: *Scope, x: Array, bank: *const ExpertBank, ids: Array) !?Array {
     if (!useMetal(sc.s) or mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(ids) != .uint32) return null;
     const xs = mlx.getShape(x);
