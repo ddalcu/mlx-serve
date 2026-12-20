@@ -3126,6 +3126,15 @@ private struct InterfaceSectionContent: View {
             .labelsHidden()
             .font(.app(.body))
         }
+        SettingsRow(title: "Interface Text Size", explainer: "Size of the text in menus, lists and settings.") {
+            Picker("", selection: Bindable(InterfaceTextScale.shared).size) {
+                ForEach(InterfaceTextSize.allCases) { size in
+                    Text(L10n.text(size.label)).font(.app(.body)).tag(size)
+                }
+            }
+            .labelsHidden()
+            .frame(width: 140).font(.app(.body))
+        }
         SettingsRow(title: "Text Size", explainer: "Size of the text in chats.") {
             Picker("", selection: $textSizeRaw) {
                 ForEach(ChatTextSize.allCases) { size in
@@ -4001,12 +4010,7 @@ private struct UpdatesSectionContent: View {
         }
     }
 
-    private var busy: Bool {
-        switch updates.phase {
-        case .checking, .downloading, .installing: return true
-        default: return false
-        }
-    }
+    private var busy: Bool { UpdateChecker.isBusy(updates.phase) }
 
     /// Friendly display name for a raw `--version` component name.
     // Label + explainer text live on EngineVersions (pure, tested —

@@ -61,6 +61,7 @@ pub const cells = .{
     @import("engines/mlx/transformer.zig").cli_shared,
     @import("engines/mlx/generate.zig").prefillCli_shared,
     @import("engines/mlx/cluster/distributed.zig").cluster_shared,
+    @import("engines/mlx/cluster/overlap.zig").relay_tls,
     @import("engines/mlx/diag/profile.zig").profileState_shared,
     @import("engines/mlx/ssm/group.zig").ssmGroup_shared,
     @import("mlx/pool.zig").poolCap_shared,

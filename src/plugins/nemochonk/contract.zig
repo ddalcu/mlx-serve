@@ -594,74 +594,163 @@ const Relu2 = struct {
     }
 };
 
-// ── LM head: f32 logits of bf16 rows ──
+// ── MXFP4 experts ──
 
-const MxUp = struct {
-    pub const Params = struct {};
+const moe_contract = @import("../../sdk/blocks/moe/contract.zig");
+const expert_widths = [_]usize{ 768, 1536, 4096, 7168 };
 
-    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
-        if (s.k != 768 or s.rows == 0 or s.rows > 8 or s.n == 0 or s.n > FF or s.n % 8 != 0) return null;
-        var g = metal.Geometry{ .grid = .{ 64, ci(s.n / 8), ci(s.rows * 10) }, .tg = .{ 64, 1, 1 } };
-        g.out(&.{ ci(s.rows), 10, 1, ci(s.n) }, act);
+/// Rows count tokens for picks and sorted picks for runs. Mapped inputs are shared across picks (w1).
+const Expert = struct {
+    const E = 10;
+    const P = 10;
+    pub const Params = struct {
+        runs: bool,
+        mapped: bool = true,
+        pattern: enum { random, cancel, edge } = .random,
+    };
+
+    fn maxRuns(rows: usize) usize {
+        return moe_contract.naxMaxTiles(rows, E, kernels.EXPERT_RUN_ROWS);
+    }
+
+    pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.n == 0 or s.n % 8 != 0 or s.k == 0 or s.k % 256 != 0) return null;
+        const slots = if (p.runs) @min(maxRuns(s.rows), s.rows) else s.rows * P;
+        const grid = kernels.mxExpertGrid(p.runs, ci(s.n), ci(slots));
+        var g = metal.Geometry{ .grid = grid.grid, .tg = grid.tg };
+        g.out(&.{ ci(s.rows), if (p.runs) 1 else P, 1, ci(s.n) }, act);
         g.int("N", s.n);
+        g.int("K", s.k);
+        if (p.runs) g.flag("MAPPED", p.mapped) else g.int("PICKS", if (p.mapped) @as(usize, P) else 1);
         return g;
+    }
+
+    fn sortedExpert(slot: usize) usize {
+        for (1..E) |n| if (slot < n * (n + 1) / 2) return n - 1;
+        return E - 1;
+    }
+
+    fn sortedIds(c: anytype) ![]f64 {
+        const ids = try c.arena.allocator().alloc(f64, c.shape.rows);
+        for (ids, 0..) |*id, i| id.* = @floatFromInt(sortedExpert(i));
+        return ids;
     }
 
     pub fn fill(c: anytype, f: Fill, rng: std.Random) !void {
         const s = c.shape;
-        const x = try c.add(act, &.{ s.rows, 1, 1, s.k });
-        const w = try c.add(.uint32, &.{ 3, s.n, s.k / 8 });
-        const scales = try c.add(.uint8, &.{ 3, s.n, s.k / 32 });
-        const ids = try c.add(.uint32, &.{ s.rows, 10 });
-        kit.uniform(rng, x, -2, 2);
+        const tokens = if (c.p.mapped) @min(8, s.rows) else s.rows;
+        const x = if (c.p.runs) try c.add(act, &.{ tokens, 1, s.k }) else try c.add(act, &.{ s.rows, if (c.p.mapped) 1 else P, 1, s.k });
+        const w = try c.add(.uint32, &.{ E, s.n, s.k / 8 });
+        const scales = try c.add(.uint8, &.{ E, s.n, s.k / 32 });
+        if (c.p.runs) {
+            for (try c.add(.uint32, &.{s.rows}), 0..) |*v, i| v.* = @floatFromInt(i * 5 % tokens);
+            const tiles = try c.arena.allocator().alloc(u32, 4 * maxRuns(s.rows));
+            const n = moe_contract.hostTiles(try sortedIds(c), E, kernels.EXPERT_RUN_ROWS, maxRuns(s.rows), tiles);
+            for (try c.add(.uint32, &.{tiles.len}), tiles) |*v, t| v.* = @floatFromInt(t);
+            (try c.add(.uint32, &.{1}))[0] = @floatFromInt(n);
+        } else {
+            for (try c.add(.uint32, &.{ s.rows, P }), 0..) |*v, i| v.* = @floatFromInt((i * 3 + i / P) % E);
+        }
+        kit.uniform(rng, x, -1, 1);
         for (w) |*v| v.* = @floatFromInt(rng.int(u32));
         for (scales) |*v| v.* = @floatFromInt(119 + @as(u8, rng.int(u3)));
-        for (ids, 0..) |*v, i| v.* = @floatFromInt(i % 3);
-        if (f == .nonfinite) kit.plantRows(x, s.rows, s.k);
+        const rows = x.len / s.k;
+        if (f == .nonfinite) kit.plantRows(x, rows, s.k);
         if (f == .stress) {
             @memset(scales, 127);
             @memset(w, 0x77777777);
-            for (0..s.rows) |r| {
-                const v = x[r * s.k ..][0..768];
-                for (v[0..384], v[384..]) |*p, *q| {
+            for (0..rows) |r| {
+                const v = x[r * s.k ..][0..s.k];
+                for (v[0 .. s.k / 2], v[s.k / 2 ..]) |*p, *q| {
                     p.* = @floatFromInt(rng.intRangeAtMost(u8, 1, 128));
                     q.* = -p.*;
                 }
                 v[0] += 1;
-                rng.shuffle(f64, v[384..]);
+                rng.shuffle(f64, v[s.k / 2 ..]);
             }
+        }
+        switch (c.p.pattern) {
+            .random => {},
+            .cancel => {
+                // Rotate the groups one place and negate x in the second half. Only rounding survives.
+                for (scales) |*v| v.* = @floatFromInt(rng.intRangeAtMost(u8, 100, 144));
+                const half = s.k / 64;
+                for (0..half) |g| {
+                    const from = (g + 1) % half;
+                    for (0..E * s.n) |r| {
+                        const at = r * 2 * half;
+                        scales[at + half + g] = scales[at + from];
+                        @memcpy(w[4 * (at + half + g) ..][0..4], w[4 * (at + from) ..][0..4]);
+                    }
+                    for (0..rows) |r| for (x[r * s.k + 32 * (half + g) ..][0..32], x[r * s.k + 32 * from ..][0..32]) |*q, v| {
+                        q.* = -v;
+                    };
+                }
+            },
+            .edge => {
+                for (0..E * s.n) |r| {
+                    @memset(w[r * (s.k / 8) ..][0 .. s.k / 8], @floatFromInt((r % 16) * 0x11111111));
+                    if (r % s.n >= 16) scales[r * (s.k / 32) + r % (s.k / 32)] = if (r % s.n < 32) 0 else 255;
+                }
+            },
         }
     }
 
-    // Four-term dot, pair, three stripes and a 32-lane reduction.
-    fn depth(_: Shape) usize {
-        return 4 + 1 + 3 + 5;
+    fn depth(s: Shape) usize {
+        const words: usize = if (s.k % 512 == 0) 2 else 1;
+        return 3 + 2 * words + s.k / (256 * words) + 5;
     }
 
-    pub fn count(_: Params, s: Shape) usize {
-        return s.rows * 10 * s.n;
+    pub fn count(p: Params, s: Shape) usize {
+        return s.rows * s.n * (if (p.runs) @as(usize, 1) else P);
     }
 
     pub fn compute(c: anytype, out: []f64, mag: []f64, sum: Sum) !void {
-        var t: [768]f64 = undefined;
+        const k = c.shape.k;
+        const terms = try c.scratch().alloc(f64, k);
+        defer c.scratch().free(terms);
         for (out, mag, 0..) |*y, *m, i| {
             const slot = i / c.shape.n;
-            const e: usize = @intFromFloat(c.in(3)[slot]);
-            const row = e * c.shape.n + i % c.shape.n;
-            for (&t, 0..) |*p, j| {
-                const packed_w: u32 = @intFromFloat(c.in(1)[row * 96 + j / 8]);
-                const code: u4 = @truncate(packed_w >> @intCast(j % 8 * 4));
-                p.* = c.in(0)[slot / 10 * 768 + j] * host.e2m1(code) * host.e8m0(@intFromFloat(c.in(2)[row * 24 + j / 32]));
+            const input = if (!c.p.mapped) slot else if (c.p.runs) @as(usize, @intFromFloat(c.in(3)[slot])) else slot / P;
+            const expert: usize = if (c.p.runs) sortedExpert(slot) else @intFromFloat(c.in(3)[slot]);
+            const row = expert * c.shape.n + i % c.shape.n;
+            for (terms, c.in(0)[input * k ..][0..k], 0..) |*p, x, j| {
+                const word: u32 = @intFromFloat(c.in(1)[row * (k / 8) + j / 8]);
+                const code: u4 = @truncate(word >> @intCast(j % 8 * 4));
+                p.* = x * host.e2m1(code) * host.e8m0(@intFromFloat(c.in(2)[row * (k / 32) + j / 32]));
                 m.* += @abs(p.*);
             }
-            y.* = sum.of(&t);
+            y.* = sum.of(terms);
         }
     }
 
     pub fn shipped(c: anytype, sc: *Scope, o: *Outs) !void {
-        o.add((try kernels.mxUp(sc, c.args[0], c.args[1], c.args[2], c.args[3])) orelse return error.KernelDeclined);
+        const bank: @import("weights.zig").ExpertBank = .{ .w = c.args[1], .s = c.args[2], .mode = .mxfp4, .bits = 4, .group_size = 32 };
+        const y = if (c.p.runs)
+            try kernels.mxExpertRuns(sc, c.args[0], &bank, c.args[3], c.p.mapped, .{ .tiles = c.args[4], .count = c.args[5], .max_tiles = ci(maxRuns(c.shape.rows)) })
+        else
+            try kernels.mxExpertPicks(sc, c.args[0], &bank, c.args[3]);
+        o.add(y orelse return error.KernelDeclined);
     }
 };
+
+fn expertSpec(comptime runs: bool) spec.Spec {
+    const served = comptime blk: {
+        var shapes: [expert_widths.len]Shape = undefined;
+        for (&shapes, expert_widths, 0..) |*s, k, i| s.* = .{ .rows = if (runs) 24 else 4, .n = if (i == 0) 16 else 32, .k = k };
+        break :blk shapes;
+    };
+    return .{
+        .name = if (runs) "nemochonk MXFP4 expert runs" else "nemochonk MXFP4 expert picks",
+        .accum = .f32,
+        .depth = Expert.depth,
+        .out = .bf16,
+        .tiles = .{ if (runs) .{ .size = kernels.EXPERT_RUN_ROWS } else .{}, .{ .size = 32, .step = 8, .min = 8 }, .{ .size = 256, .step = 256, .min = 256 } },
+        .served = &served,
+    };
+}
+
+// ── LM head: f32 logits of bf16 rows ──
 
 /// Shape: rows the tokens (1..8 small or 9..24 wide a launch), n the vocabulary rows, k the hidden size.
 fn LmHead(comptime wide: bool) type {
@@ -1545,7 +1634,8 @@ const norm_l = launch("nemochonk_rms_norm_gated_post_strided", &.{ "o_f32", "gat
 const read_l = launch("nemochonk_wide_read_rms", &.{ "r_streams", "w_r", "norm_w", "eps" }, &.{"out"}, kernels.WIDE_READ_RMS_SOURCE, "", true, 4 * 32, 1024);
 const write_l = launch("nemochonk_wide_write", &.{ "r_streams", "u", "ret", "w_w" }, &.{"out"}, kernels.WIDE_WRITE_SOURCE, "", true, 0, 1024);
 const relu2_l = launch("nemochonk_clamped_relu2", &.{ "z", "params", "N_elem" }, &.{"out"}, kernels.CLAMPED_RELU2_SOURCE, "", true, 0, 1024);
-const mx_up_l = launch("nemochonk_mx_up", &.{ "x", "w", "s", "ids" }, &.{"out"}, kernels.MX_UP_SOURCE, "", true, 0, 1024);
+const picks_l = launch("nemochonk_mx_expert_picks", &kernels.MX_PICKS_INS, &.{"out"}, kernels.MX_PICKS_SOURCE, kernels.MX_EXPERT_HEADER, true, 0, 1024);
+const runs_l = launch("nemochonk_mx_expert_runs", &kernels.MX_RUNS_INS, &.{"out"}, kernels.MX_RUNS_SOURCE, kernels.MX_EXPERT_HEADER, true, 0, 1024);
 const compact_up_l = launch("nemochonk_compact_up", &.{ "x", "w", "s", "off", "ids" }, &.{"out"}, compact.UP_SOURCE, compact.HEADER, true, 0, 1024);
 const compact_down_l = launch("nemochonk_compact_down", &.{ "hc", "w", "s", "seg", "off", "ids" }, &.{"out"}, compact.DOWN_SOURCE, compact.HEADER, true, 0, 512);
 const compact_masks_l = launch("nemochonk_compact_masks", &.{"w"}, &.{"out"}, compact.MASKS_SOURCE, compact.HEADER, true, 0, 1024);
@@ -1566,14 +1656,8 @@ fn recurSpec(comptime name: []const u8, served: []const Shape, tiles: [3]spec.Ti
 const one_step: spec.Sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "one fused multiply-add an element: no sums" };
 
 pub fn register(set: *kc.Set) !void {
-    try kit.add(set, MxUp, &mx_up_l, .{}, .{
-        .name = "nemochonk MXFP4 up",
-        .accum = .f32,
-        .depth = MxUp.depth,
-        .out = .bf16,
-        .tiles = .{ .{}, .{ .size = 8, .step = 8, .min = 8 }, .{ .size = 256, .step = 768, .min = 768 } },
-        .served = &.{ .{ .rows = 1, .n = 16, .k = 768 }, .{ .rows = 4, .n = 32, .k = 768 } },
-    });
+    try kit.add(set, Expert, &picks_l, .{ .runs = false }, expertSpec(false));
+    try kit.add(set, Expert, &runs_l, .{ .runs = true }, expertSpec(true));
     try kit.add(set, CompactUp, &compact_up_l, .{}, .{
         .name = "nemochonk compact experts up",
         .accum = .f32,
@@ -1726,7 +1810,10 @@ test "kernel contract nemochonk: gates 1-4 pass on every kernel" {
 
 test "kernel contract nemochonk: each declared launch is the shipped wrapper's, byte for byte" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (@import("../../mlx/device.zig").naxAvailable()) try expectWrapper(MxUp, &mx_up_l, .{}, .{ .rows = 4, .n = 32, .k = 768 });
+    for ([_]bool{ true, false }) |mapped| {
+        try expectWrapper(Expert, &picks_l, .{ .runs = false, .mapped = mapped }, .{ .rows = 4, .n = 32, .k = 768 });
+        try expectWrapper(Expert, &runs_l, .{ .runs = true, .mapped = mapped }, .{ .rows = 37, .n = 64, .k = 1536 });
+    }
     try expectWrapper(CompactUp, &compact_up_l, .{}, .{ .rows = 4, .n = 32, .k = 1536 });
     try expectWrapper(CompactDown, &compact_down_l, .{}, .{ .rows = 4, .n = 32, .k = 1024 });
     try expectWrapper(CompactMasks, &compact_masks_l, .{}, .{ .rows = 3, .n = 1024, .k = 1536 });
@@ -1757,22 +1844,115 @@ test "nemochonk GDP contract models the dual-die interleaved prefill grid" {
     try std.testing.expectEqual([3]c_int{ 128, 4, 24 }, grid.grid);
 }
 
-test "nemochonk MXFP4 verify gather matches MLX for repeated and distinct expert ids" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+test "kernel contract nemochonk: both MXFP4 launches fit Nano and Flash on every Metal family" {
     const a = std.testing.allocator;
-    var c = kit.Case(MxUp).init(a, &mx_up_l, .{});
+    var set = kc.Set.init(a);
+    defer set.deinit();
+    try register(&set);
+    var problems: std.ArrayList(u8) = .empty;
+    defer problems.deinit(a);
+    var found: usize = 0;
+    for (set.kernels.items) |kernel| {
+        if (!std.mem.startsWith(u8, kernel.spec.name, "nemochonk MXFP4")) continue;
+        const l = kernel.vt.launch.?(kernel.ctx);
+        try std.testing.expect(l.min_gen <= 13);
+        for ([_][2]usize{ .{ 768, 4096 }, .{ 1536, 7168 } }) |pair| for (0..2) |i| {
+            const shape: Shape = .{ .rows = 8, .k = pair[i], .n = pair[1 - i] };
+            const g = kernel.vt.geometry.?(kernel.ctx, shape) orelse return error.UnsupportedExpertWidth;
+            try std.testing.expectEqual(@as(usize, 0), try kc.limits.metalAll(&.{l.record(kernel.spec.name, shape, g.threads())}, &problems, a));
+        };
+        found += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), found);
+}
+
+const ExpertCase = kit.Case(Expert);
+
+fn stockExpert(c: *ExpertCase, sc: *Scope) !mlx.mlx_array {
+    const rows = c.shape.rows;
+    const ids = if (c.p.runs) try c.rig.input(.uint32, &.{ci(rows)}, try Expert.sortedIds(c)) else c.args[3];
+    const lhs = if (c.p.runs and c.p.mapped) c.args[3] else mlx.mlx_array{};
+    var ref = mlx.mlx_array_new();
+    @import("../../sdk/blocks/moe/experts.zig").gatherExpertMm(&ref, c.args[0], c.args[1], c.args[2], .{}, lhs, ids, 4, 32, .mxfp4, false, sc.s) catch |err| {
+        _ = mlx.mlx_array_free(ref);
+        return err;
+    };
+    return sc.keep(ref);
+}
+
+test "nemochonk experts: the float64 references match MLX's CPU gather at every width" {
+    const a = std.testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    inline for (.{ false, true }) |runs| {
+        var c = ExpertCase.init(a, if (runs) &runs_l else &picks_l, .{ .runs = runs });
+        defer c.deinit();
+        c.rig.s = s;
+        for (expert_widths) |k| {
+            var sc = Scope.init(a, s);
+            defer sc.deinit();
+            try std.testing.expect(try c.prepare(.{ .rows = if (runs) 19 else 2, .n = 8, .k = k }, .random, k));
+            const want = try a.alloc(f64, 2 * c.count());
+            defer a.free(want);
+            const mag = want[c.count()..];
+            try c.reference(want[0..c.count()], mag);
+            const got = try metal.bytes(try stockExpert(&c, &sc));
+            for (want[0..c.count()], mag, 0..) |v, m, i|
+                try std.testing.expectApproxEqAbs(v, spec.read(.bf16, got, i), spec.bound(expertSpec(runs), .bf16, c.shape, v, m));
+        }
+    }
+}
+
+fn expectStock(p: Expert.Params, shape: Shape) !void {
+    var c = ExpertCase.init(std.testing.allocator, if (p.runs) &runs_l else &picks_l, p);
+    const stream = c.rig.stream();
+    defer _ = mlx.mlx_stream_free(stream);
     defer c.deinit();
-    for ([_]usize{ 1, 2, 3, 4, 5, 8 }) |rows| {
-        try std.testing.expect(try c.prepare(.{ .rows = rows, .n = FF, .k = 768 }, .random, rows));
-        var sc = Scope.init(a, c.rig.stream());
-        defer sc.deinit();
-        var ref = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(ref);
-        try @import("../../sdk/blocks/moe/experts.zig").gatherExpertMm(&ref, c.args[0], c.args[1], c.args[2], .{}, .{}, c.args[3], 4, 32, .mxfp4, false, sc.s);
-        var o = Outs{};
-        try MxUp.shipped(&c, &sc, &o);
-        const want = try a.dupe(u8, try c.rig.bytesOf(&.{ref}));
-        defer a.free(want);
-        try std.testing.expectEqualSlices(u8, want, try c.rig.bytesOf(o.a[0..o.n]));
+    try std.testing.expect(try c.prepare(shape, .random, 0x12a4 + shape.k + shape.rows));
+    var sc = Scope.init(std.testing.allocator, stream);
+    defer sc.deinit();
+    const ref = try stockExpert(&c, &sc);
+    var o = Outs{};
+    try Expert.shipped(&c, &sc, &o);
+    const want = try metal.bytes(ref);
+    const got = try metal.bytes(o.a[0]);
+    if (p.pattern == .edge) {
+        for (0..c.count()) |i| {
+            const v = spec.read(.bf16, got, i);
+            try std.testing.expectEqual(i % shape.n >= 32, std.math.isNan(v));
+            try std.testing.expectEqual(spec.classOf(spec.read(.bf16, want, i)), spec.classOf(v));
+            if (!std.math.isNan(v)) try std.testing.expectEqualSlices(u8, want[i * 2 ..][0..2], got[i * 2 ..][0..2]);
+        }
+        return;
+    }
+    if (p.pattern == .cancel) {
+        var nonzero: usize = 0;
+        for (0..c.count()) |i| nonzero += @intFromBool(spec.read(.bf16, want, i) != 0);
+        try std.testing.expect(nonzero > c.count() / 10);
+    }
+    try std.testing.expectEqualSlices(u8, want, got);
+}
+
+test "nemochonk experts: picks match MLX for repeated and distinct expert ids at 1 to 8 rows" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    for (expert_widths) |k| for (1..9) |rows| {
+        try expectStock(.{ .runs = false, .mapped = k == 768 or k == 1536 }, .{ .rows = rows, .n = 32, .k = k });
+    };
+    try expectStock(.{ .runs = false }, .{ .rows = 4, .n = FF, .k = 768 });
+}
+
+test "nemochonk experts: picks and runs keep MLX's one-row bits where the sum is all rounding, at every served width" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    for (expert_widths ++ [_]usize{ 256, 512, 1280, 2048, 3584 }) |k| {
+        for ([_]bool{ false, true }) |runs| for ([_]bool{ false, true }) |mapped| {
+            try expectStock(.{ .runs = runs, .mapped = mapped, .pattern = .cancel }, .{ .rows = if (runs) 24 else 4, .n = 32, .k = k });
+        };
+    }
+}
+
+test "nemochonk experts: both launches read every MXFP4 code and the scale bytes 0 and 255 like MLX" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    for ([_]bool{ false, true }) |runs| {
+        try expectStock(.{ .runs = runs, .pattern = .edge }, .{ .rows = if (runs) 16 else 1, .n = 48, .k = 768 });
     }
 }
