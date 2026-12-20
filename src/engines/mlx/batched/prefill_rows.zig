@@ -21,9 +21,10 @@ const slotUncachedTail = @import("server_root").mlx_scheduler.interleave.slotUnc
 
 /// The most uncached tokens a slot brings to a group: one prefill chunk.
 pub const GROUP_MAX_TAIL: usize = 2048;
-/// The most uncached tokens one joint forward carries across all rows: keeps activation
-/// memory bounded at one prefill chunk while allowing up to `MAX_BATCH_ROWS` suffix rows.
-pub const GROUP_MAX_TOKENS: usize = 8192;
+/// The most uncached tokens one joint forward carries across all rows: sixteen full tails. A lower cap splits a
+/// burst of distinct ~1K prompts into a group and a serial rest, which prefills slower in total; the cap only has to
+/// bound activation memory when many rows each bring a long tail.
+pub const GROUP_MAX_TOKENS: usize = 16 * GROUP_MAX_TAIL;
 /// The fewest rows that forward as one: a pair prefills one by one, so its first row decodes (and warms its MTP head)
 /// while the second prefills, which is worth more than one shared forward.
 pub const GROUP_MIN_ROWS: usize = 3;
@@ -393,9 +394,13 @@ test "groupOrder: the first eligible slot's model leads, others keep their order
     try testing.expectEqual(@as(usize, 0), wide[MAX_BATCH_ROWS]);
 
     // Total token budget bounds long-tail groups while letting up to MAX_BATCH_ROWS short suffixes join.
-    var long_tails: [8]Fact = @splat(.{ .model = 9, .eligible = true, .tail = GROUP_MAX_TAIL });
-    var long_ord: [8]usize = undefined;
+    var long_tails: [MAX_BATCH_ROWS]Fact = @splat(.{ .model = 9, .eligible = true, .tail = GROUP_MAX_TAIL });
+    var long_ord: [MAX_BATCH_ROWS]usize = undefined;
     try testing.expectEqual(@as(usize, GROUP_MAX_TOKENS / GROUP_MAX_TAIL), groupOrder(&long_tails, &long_ord));
+    // A burst of distinct ~1K prompts is one group, not a first half that prefills early and a second that waits.
+    var burst: [16]Fact = @splat(.{ .model = 9, .eligible = true, .tail = 900 });
+    var burst_ord: [16]usize = undefined;
+    try testing.expectEqual(@as(usize, 16), groupOrder(&burst, &burst_ord));
     var short_tails: [MAX_BATCH_ROWS]Fact = @splat(.{ .model = 9, .eligible = true, .tail = 64 });
     var short_ord: [MAX_BATCH_ROWS]usize = undefined;
     try testing.expectEqual(@as(usize, MAX_BATCH_ROWS), groupOrder(&short_tails, &short_ord));
