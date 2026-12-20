@@ -16,6 +16,9 @@ const ThinkSplit = @import("think_tags.zig").ThinkSplit;
 const CTRL_THINK_OPEN = @import("think_tags.zig").CTRL_THINK_OPEN;
 const CTRL_THINK_CLOSE = @import("think_tags.zig").CTRL_THINK_CLOSE;
 const CTRL_TURN_END = @import("think_tags.zig").CTRL_TURN_END;
+const MISTRAL_THINK_OPEN = @import("think_tags.zig").MISTRAL_THINK_OPEN;
+const MISTRAL_THINK_CLOSE = @import("think_tags.zig").MISTRAL_THINK_CLOSE;
+const MISTRAL_TOOL_OPEN = @import("think_tags.zig").MISTRAL_TOOL_OPEN;
 const splitInklingChannels = @import("inkling.zig").splitInklingChannels;
 const splitHarmonyChannels = @import("harmony.zig").splitHarmonyChannels;
 const splitMuseChannels = @import("muse.zig").splitMuseChannels;
@@ -127,6 +130,16 @@ pub fn splitThinkBlockKeepingMarkup(text: []const u8, thinking: bool, opened_by_
         //     directly (Gemma style); keep the answer visible as content.
         if (thinkOpenTagLenAt(text) != null or std.mem.startsWith(u8, text, "<|channel>thought")) {
             const start: usize = if (thinkOpenTagLenAt(text)) |l| l else if (std.mem.startsWith(u8, text, "<|channel>thought\n")) "<|channel>thought\n".len else "<|channel>thought".len;
+            // Mistral v15: `[TOOL_CALLS]` inside unclosed `[THINK]` implicitly ends reasoning.
+            if (std.mem.startsWith(u8, text, MISTRAL_THINK_OPEN)) {
+                if (std.mem.indexOfPos(u8, text, start, MISTRAL_TOOL_OPEN)) |tp| {
+                    const reasoning = std.mem.trim(u8, text[start..tp], "\n ");
+                    return .{
+                        .reasoning_content = if (reasoning.len > 0) reasoning else null,
+                        .content = std.mem.trimStart(u8, text[tp..], "\n "),
+                    };
+                }
+            }
             const reasoning = std.mem.trimStart(u8, text[start..], "\n ");
             return .{ .reasoning_content = if (reasoning.len > 0) reasoning else null, .content = "" };
         }
@@ -165,12 +178,12 @@ pub fn splitThinkBlockKeepingMarkup(text: []const u8, thinking: bool, opened_by_
     return .{ .reasoning_content = null, .content = if (std.mem.endsWith(u8, text, CTRL_TURN_END)) text[0 .. text.len - CTRL_TURN_END.len] else text };
 }
 
-pub const ThinkStyle = enum { think, channel, ctrl };
+pub const ThinkStyle = enum { think, channel, ctrl, mistral };
 const ThinkOpen = struct { pos: usize, after: usize, style: ThinkStyle };
 
 /// Earliest think/thought opener at or after `from` (either tag family;
-/// the think style covers both `<think>` and the Hy3-suffixed form, and
-/// `ctrl` covers `<ctrl1>`).
+/// the think style covers both `<think>` and the Hy3-suffixed form,
+/// `ctrl` covers `<ctrl1>`, `mistral` covers `[THINK]`).
 pub fn nextThinkOpen(text: []const u8, from: usize) ?ThinkOpen {
     const chan = std.mem.indexOfPos(u8, text, from, "<|channel>thought");
     const think = indexOfThinkOpenTag(text, from);
@@ -178,7 +191,8 @@ pub fn nextThinkOpen(text: []const u8, from: usize) ?ThinkOpen {
     if (think == null or (chan != null and chan.? < think.?.pos)) {
         return .{ .pos = chan.?, .after = chan.? + "<|channel>thought".len, .style = .channel };
     }
-    const style: ThinkStyle = if (std.mem.startsWith(u8, text[think.?.pos..], CTRL_THINK_OPEN)) .ctrl else .think;
+    const at = text[think.?.pos..];
+    const style: ThinkStyle = if (std.mem.startsWith(u8, at, CTRL_THINK_OPEN)) .ctrl else if (std.mem.startsWith(u8, at, MISTRAL_THINK_OPEN)) .mistral else .think;
     return .{ .pos = think.?.pos, .after = think.?.pos + think.?.len, .style = style };
 }
 
@@ -190,7 +204,8 @@ fn nextThinkClose(text: []const u8, from: usize) ?ThinkOpen {
     if (think == null or (chan != null and chan.? < think.?.pos)) {
         return .{ .pos = chan.?, .after = chan.? + "<channel|>".len, .style = .channel };
     }
-    const style: ThinkStyle = if (std.mem.startsWith(u8, text[think.?.pos..], CTRL_THINK_CLOSE)) .ctrl else .think;
+    const at = text[think.?.pos..];
+    const style: ThinkStyle = if (std.mem.startsWith(u8, at, CTRL_THINK_CLOSE)) .ctrl else if (std.mem.startsWith(u8, at, MISTRAL_THINK_CLOSE)) .mistral else .think;
     return .{ .pos = think.?.pos, .after = think.?.pos + think.?.len, .style = style };
 }
 
@@ -263,6 +278,7 @@ pub fn normalizeEmbeddedThinkBlocks(allocator: std.mem.Allocator, text: []const 
             .think => "</think>",
             .channel => "<channel|>",
             .ctrl => CTRL_THINK_CLOSE,
+            .mistral => MISTRAL_THINK_CLOSE,
         };
         const close_pos = std.mem.indexOfPos(u8, text, o.after, close_tag) orelse {
             // An unclosed thought block containing nested `<|channel>thought`
@@ -307,6 +323,7 @@ pub fn normalizeEmbeddedThinkBlocks(allocator: std.mem.Allocator, text: []const 
         .think => "<think>\n",
         .channel => "<|channel>thought\n",
         .ctrl => CTRL_THINK_OPEN,
+        .mistral => MISTRAL_THINK_OPEN,
     });
     var first = true;
     for (reasoning_parts.items) |r| {
@@ -322,6 +339,7 @@ pub fn normalizeEmbeddedThinkBlocks(allocator: std.mem.Allocator, text: []const 
         .think => "</think>\n",
         .channel => "<channel|>\n",
         .ctrl => CTRL_THINK_CLOSE,
+        .mistral => MISTRAL_THINK_CLOSE,
     });
     first = true;
     for (content_parts.items) |c| {
@@ -339,7 +357,7 @@ pub fn normalizeEmbeddedThinkBlocks(allocator: std.mem.Allocator, text: []const 
 /// a short first token is reasoning now instead of waiting for 7 bytes.
 pub fn cannotOpenThink(buf: []const u8) bool {
     const rest = std.mem.trimStart(u8, buf, " \n");
-    if (rest.len == 0 or rest[0] == '<') return false;
+    if (rest.len == 0 or rest[0] == '<' or rest[0] == '[') return false;
     for ([_][]const u8{ "assistant", "to=" }) |w| {
         if (std.mem.startsWith(u8, w, rest[0..@min(rest.len, w.len)])) return false;
     }
@@ -823,4 +841,22 @@ test "streamTailContent preserves mid-stream leading whitespace only when nothin
     // Empty content (e.g. scrubbed markup) never flushes dangling leading whitespace.
     const scrubbed = " <function=Write></function>";
     try testing.expectEqualStrings("", streamTailContent(scrubbed, splitThinkBlock(scrubbed, true, false), true));
+}
+
+test "splitThinkBlock: Mistral [THINK]...[/THINK] closed, unclosed, and implicit close before [TOOL_CALLS]" {
+    {
+        const s = splitThinkBlock("[THINK]Step 1.[/THINK]Answer.", true, false);
+        try testing.expectEqualStrings("Step 1.", s.reasoning_content.?);
+        try testing.expectEqualStrings("Answer.", s.content);
+    }
+    {
+        const s = splitThinkBlock("[THINK]Still thinking...", true, false);
+        try testing.expectEqualStrings("Still thinking...", s.reasoning_content.?);
+        try testing.expectEqualStrings("", s.content);
+    }
+    {
+        const s = splitThinkBlockKeepingMarkup("[THINK]Need a tool.[TOOL_CALLS]fn[ARGS]{\"a\":1}", true, false);
+        try testing.expectEqualStrings("Need a tool.", s.reasoning_content.?);
+        try testing.expectEqualStrings("[TOOL_CALLS]fn[ARGS]{\"a\":1}", s.content);
+    }
 }

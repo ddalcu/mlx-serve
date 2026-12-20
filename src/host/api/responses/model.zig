@@ -564,7 +564,7 @@ pub const ParsedInput = struct {
 
 /// Decode a single image_url string into preprocessed pixels. Provided as a
 /// callback because the actual decoder lives in `server.zig` (uses stb_image
-/// + libwebp). Returns whether it appended anything; a false is recorded as
+/// + the WebP decoder). Returns whether it appended anything; a false is recorded as
 /// `image_decode_failed` so the surface can refuse the request by name.
 /// Appends one entry per tower call an `image_url` expands into — usually one,
 /// but LFM2-VL splits a large source into tiles plus a thumbnail. Appending

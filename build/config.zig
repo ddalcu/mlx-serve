@@ -1,28 +1,17 @@
-//! Configure-time facts every graph reads: the version stamps and engine pins checked into the tree, the macOS SDK and
-//! webp the macOS graph links, and the checks that a staged dependency is there before anything compiles.
+//! Configure-time facts every graph reads: the version stamps and engine pins checked into the tree, the macOS SDK the
+//! macOS graph links, and the checks that a staged dependency is there before anything compiles.
 
 const std = @import("std");
 
-/// Where the macOS graph finds the SDK's frameworks and webp.
+/// Where the macOS graph finds the SDK's frameworks.
 pub const Host = struct {
     /// The macOS SDK's frameworks dir: setting any non-default target field disables Zig's native SDK detection.
     frameworks: ?[]const u8,
-    /// `-Dwebp-prefix`: a copy of webp's include/ and lib/ (a box without Homebrew), else null.
-    webp_prefix: ?[]const u8,
-    /// webp's prefix: the copy, else Homebrew's.
-    brew_prefix: []const u8,
 
-    /// Resolves the SDK and webp, and on a macOS target checks webp's version and the staged mlx before any step runs.
+    /// Resolves the SDK, and on a macOS target checks the staged mlx before any step runs.
     pub fn init(b: *std.Build, target: std.Build.ResolvedTarget) Host {
-        const frameworks = macosFrameworks(b, target);
-        // Unset: Homebrew's prefix, its version read from `brew`. Set: a directory holding a copy of the formula's
-        // include/ and lib/, its version read from the copy's lib/pkgconfig.
-        const webp_prefix = b.option([]const u8, "webp-prefix", "Directory holding a copy of webp's include/ and lib/ (unset: Homebrew)");
-        if (target.result.os.tag == .macos) {
-            if (webp_prefix) |dir| verifyCopiedDeps(b, dir) else verifyBrewDeps(b);
-            verifyMlxStage(b);
-        }
-        return .{ .frameworks = frameworks, .webp_prefix = webp_prefix, .brew_prefix = webp_prefix orelse "/opt/homebrew" };
+        if (target.result.os.tag == .macos) verifyMlxStage(b);
+        return .{ .frameworks = macosFrameworks(b, target) };
     }
 };
 
@@ -116,7 +105,7 @@ pub fn jinjaConformanceModule(b: *std.Build) *std.Build.Module {
     for ([_][2][]const u8{ .{ "templates", "src/fixtures" }, .{ "references", "src/fixtures/jinja_conformance" } }) |set| {
         const ext = if (std.mem.eql(u8, set[0], "templates")) ".jinja" else ".json";
         src.print(b.allocator, "pub const {s} = [_]Entry{{\n", .{set[0]}) catch @panic("OOM");
-        for (sortedFiles(b, set[1], ext)) |name| {
+        for (sortedNames(fileNames(b, set[1], ext) catch &.{})) |name| {
             _ = wf.addCopyFile(b.path(b.fmt("{s}/{s}", .{ set[1], name })), b.fmt("{s}/{s}", .{ set[0], name }));
             src.print(b.allocator, "    .{{ .name = \"{s}\", .bytes = @embedFile(\"{s}/{s}\") }},\n", .{ name[0 .. name.len - ext.len], set[0], name }) catch @panic("OOM");
         }
@@ -125,24 +114,51 @@ pub fn jinjaConformanceModule(b: *std.Build) *std.Build.Module {
     return b.createModule(.{ .root_source_file = wf.add("jinja_conformance.zig", src.items) });
 }
 
-fn sortedFiles(b: *std.Build, dir_path: []const u8, ext: []const u8) []const []const u8 {
+fn fileNames(b: *std.Build, dir_path: []const u8, ext: []const u8) ![][]const u8 {
     var names: std.ArrayList([]const u8) = .empty;
-    var dir = buildRootHandle(b).openDir(b.graph.io, dir_path, .{ .iterate = true }) catch return &.{};
+    var dir = try buildRootHandle(b).openDir(b.graph.io, dir_path, .{ .iterate = true });
     defer dir.close(b.graph.io);
     var it = dir.iterate();
-    while (it.next(b.graph.io) catch null) |e| {
+    while (try it.next(b.graph.io)) |e| {
         if (e.kind == .file and std.mem.endsWith(u8, e.name, ext)) names.append(b.allocator, b.dupe(e.name)) catch @panic("OOM");
     }
-    std.mem.sort([]const u8, names.items, {}, struct {
+    return names.items;
+}
+
+fn sortedNames(names: [][]const u8) []const []const u8 {
+    std.mem.sort([]const u8, names, {}, struct {
         fn lt(_: void, x: []const u8, y: []const u8) bool {
             return std.mem.lessThan(u8, x, y);
         }
     }.lt);
-    return names.items;
+    return names;
+}
+
+pub fn readWireId(b: *std.Build) i32 {
+    const path = "src/engines/mlx/cluster/wire";
+    b.dependOnDirectoryContents(b.path(path));
+    const marks = fileNames(b, path, "") catch |e| std.process.fatal("cannot list {s}: {t}", .{ path, e });
+    return wireId(marks) catch |e| std.process.fatal("{s}: {t} (expected marks named [a-z0-9-]+)", .{ path, e });
+}
+
+fn wireId(marks: [][]const u8) !i32 {
+    var hash = std.hash.Fnv1a_32.init();
+    var first = true;
+    for (sortedNames(marks)) |name| {
+        if (std.mem.startsWith(u8, name, ".")) continue;
+        if (name.len == 0) return error.InvalidWireMark;
+        for (name) |c| if (!std.ascii.isLower(c) and !std.ascii.isDigit(c) and c != '-') return error.InvalidWireMark;
+        if (!first) hash.update("\n");
+        hash.update(name);
+        first = false;
+    }
+    if (first) return error.NoWireMarks;
+    // Keep the hello positive and disjoint from sequential protocol versions.
+    return @intCast(0x4000_0000 | (hash.final() & 0x3fff_ffff));
 }
 
 /// Configure-time check that scripts/build-mlx.sh has staged the pinned
-/// mlx/mlx-c build. Mirrors verifyBrewDeps: fail loudly with the fix, never
+/// mlx/mlx-c build. Fail loudly with the fix, never
 /// let the linker produce a confusing -lmlxc error (or silently pick up a
 /// leftover brew copy from /opt/homebrew/lib).
 fn verifyMlxStage(b: *std.Build) void {
@@ -242,83 +258,23 @@ fn staleStageInput(stamp: []const u8, inputs: []const StageInput) ?struct { inpu
     return null;
 }
 
-/// A Homebrew formula the macOS graph links: its name, the pkg-config file and header a copied prefix must hold, and
-/// the version floor.
-const BrewDep = struct { name: []const u8, pc: []const u8, header: []const u8, min: std.SemanticVersion };
-
-const required_brew_deps = [_]BrewDep{
-    // mlx + mlx-c are NOT brew deps anymore: they are pinned submodules built
-    // by scripts/build-mlx.sh (see addMlxLib) so the NAX kernels ship enabled.
-    .{ .name = "webp", .pc = "libwebp", .header = "webp/decode.h", .min = .{ .major = 1, .minor = 6, .patch = 0 } },
-};
-
-/// `-Dwebp-prefix=<dir>`: the copy must hold each dependency's header and its pkg-config file, whose `Version:` line
-/// meets the same floor the Homebrew check applies.
-fn verifyCopiedDeps(b: *std.Build, dir: []const u8) void {
-    for (required_brew_deps) |dep| {
-        const header = b.fmt("{s}/include/{s}", .{ dir, dep.header });
-        std.Io.Dir.cwd().access(b.graph.io, header, .{}) catch {
-            std.debug.print("\n[mlx-serve] -Dwebp-prefix={s}: {s} not found\n\n", .{ dir, header });
-            std.process.exit(1);
-        };
-        const pc_path = b.fmt("{s}/lib/pkgconfig/{s}.pc", .{ dir, dep.pc });
-        const pc = std.Io.Dir.cwd().readFileAlloc(b.graph.io, pc_path, b.allocator, .limited(16 * 1024)) catch {
-            std.debug.print("\n[mlx-serve] -Dwebp-prefix={s}: {s} not found (the copy must include lib/pkgconfig)\n\n", .{ dir, pc_path });
-            std.process.exit(1);
-        };
-        var ver_str: ?[]const u8 = null;
-        var lines = std.mem.splitScalar(u8, pc, '\n');
-        while (lines.next()) |line| {
-            if (std.mem.startsWith(u8, line, "Version:")) ver_str = std.mem.trim(u8, line["Version:".len..], " \t\r");
-        }
-        const have = std.SemanticVersion.parse(ver_str orelse "") catch {
-            std.debug.print("[mlx-serve] cannot read '{s}' version from {s}\n", .{ dep.name, pc_path });
-            std.process.exit(1);
-        };
-        if (have.order(dep.min) == .lt) {
-            std.debug.print(
-                "\n[mlx-serve] -Dwebp-prefix={s}: '{s}' is {d}.{d}.{d}; need >= {d}.{d}.{d}\n\n",
-                .{ dir, dep.name, have.major, have.minor, have.patch, dep.min.major, dep.min.minor, dep.min.patch },
-            );
-            std.process.exit(1);
-        }
-    }
+test "build config: wire identity hashes the sorted marks with one newline between names" {
+    var marks = [_][]const u8{ "step-2", "alpha" };
+    const one = try wireId(marks[0..1]);
+    const both = try wireId(&marks);
+    try std.testing.expect(one != both);
+    try std.testing.expectEqual(0x664c_37f2, both);
+    var reversed = [_][]const u8{ "alpha", "step-2" };
+    try std.testing.expectEqual(both, try wireId(&reversed));
+    try std.testing.expect(one >= 0x4000_0000 and both >= 0x4000_0000);
 }
 
-fn verifyBrewDeps(b: *std.Build) void {
-    for (required_brew_deps) |dep| {
-        var code: u8 = undefined;
-        const stdout = b.runAllowFail(
-            &.{ "brew", "list", "--versions", dep.name },
-            &code,
-            .inherit,
-        ) catch {
-            std.debug.print(
-                "\n[mlx-serve] missing Homebrew dependency '{s}' (>= {d}.{d}.{d}). Install with: brew install webp\n\n",
-                .{ dep.name, dep.min.major, dep.min.minor, dep.min.patch },
-            );
-            std.process.exit(1);
-        };
-        const trimmed = std.mem.trim(u8, stdout, " \n\r\t");
-        const space = std.mem.indexOfScalar(u8, trimmed, ' ') orelse {
-            std.debug.print("[mlx-serve] cannot parse `brew list --versions {s}` output: {s}\n", .{ dep.name, trimmed });
-            std.process.exit(1);
-        };
-        var ver_str = trimmed[space + 1 ..];
-        // Strip Homebrew revision suffix (e.g., "0.6.0_2" -> "0.6.0").
-        if (std.mem.indexOfScalar(u8, ver_str, '_')) |us| ver_str = ver_str[0..us];
-        const have = std.SemanticVersion.parse(ver_str) catch {
-            std.debug.print("[mlx-serve] cannot parse '{s}' version '{s}'\n", .{ dep.name, ver_str });
-            std.process.exit(1);
-        };
-        if (have.order(dep.min) == .lt) {
-            std.debug.print(
-                "\n[mlx-serve] Homebrew '{s}' is {d}.{d}.{d}; need >= {d}.{d}.{d}. Run: brew upgrade {s}\n\n",
-                .{ dep.name, have.major, have.minor, have.patch, dep.min.major, dep.min.minor, dep.min.patch, dep.name },
-            );
-            std.process.exit(1);
-        }
-    }
+test "build config: wire marks ignore hidden files and reject ambiguous names or an empty set" {
+    var marks = [_][]const u8{ ".DS_Store", "step-2" };
+    try std.testing.expectError(error.NoWireMarks, wireId(marks[0..1]));
+    try std.testing.expectEqual(0x5da7_345c, try wireId(&marks));
+    marks[0] = "Step_2";
+    try std.testing.expectError(error.InvalidWireMark, wireId(&marks));
 }
 
 test "build config: a stage stamped for other pins names the first stale input; an input it cannot read is skipped" {
@@ -361,4 +317,14 @@ test "build config: patch= covers each patch the list names, hashed as `cat <pat
         const in: StageInput = .{ .key = "patch=", .path = "list", .have = patchesSha1(a, r, "list") };
         try std.testing.expectEqual(stale, staleStageInput(stamp, &.{in}) != null);
     }
+}
+
+pub fn testStrip(optimize: std.builtin.OptimizeMode, strip: ?bool) ?bool {
+    return strip orelse if (optimize == .fast) true else null;
+}
+
+test "ReleaseFast test binaries strip by default and respect explicit symbols" {
+    try std.testing.expectEqual(true, testStrip(.fast, null).?);
+    try std.testing.expectEqual(false, testStrip(.fast, false).?);
+    try std.testing.expectEqual(null, testStrip(.safe, null));
 }

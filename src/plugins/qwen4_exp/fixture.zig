@@ -108,6 +108,9 @@ fn writeLayer(p: *Pack, comptime L: []const u8, li: usize, full: bool, with_ple:
         try p.proj(L ++ ".linear_attn.in_proj_b", .{li}, &.{}, hv, hidden, 0.1);
         try p.proj(L ++ ".linear_attn.out_proj", .{li}, &.{}, hidden, hv * dv, 0.1);
     } else {
+        const prev_q = p.q;
+        if (opts.dense_attn) p.q = false;
+        defer p.q = prev_q;
         try p.proj(L ++ ".self_attn.q_proj", .{li}, &.{}, heads * head_dim * 2, hidden, 0.1);
         try p.proj(L ++ ".self_attn.k_proj", .{li}, &.{}, kv_heads * head_dim, hidden, 0.1);
         try p.proj(L ++ ".self_attn.v_proj", .{li}, &.{}, kv_heads * head_dim, hidden, 0.1);
@@ -165,6 +168,8 @@ pub const Opts = struct {
     nested_mtp: bool = false,
     /// Emit the MTP head tensors as dense BF16 even when the trunk is 4-bit quantized (e.g. raw HF MTP shard copied beside quantized trunk shards).
     dense_mtp: bool = false,
+    /// The full-attention q/k/v/o projections as dense BF16 beside quantized experts (an Unsloth Dynamic GGUF's layout).
+    dense_attn: bool = false,
     /// Every routed and shared expert's intermediate width: 128 splits across a pair of tensor ranks in whole
     /// quantization groups (`shardUneven`).
     expert_width: usize = inter,

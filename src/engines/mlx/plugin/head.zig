@@ -294,9 +294,12 @@ pub fn load(io: std.Io, a: std.mem.Allocator, xfm: *Transformer, model_dir: []co
         const key = f(b.model);
         if (key != 0) h.fingerprint = .{ .bits = key >> 16, .group_size = key & 0xffff };
     }
-    if (h.heads > 1) {
-        // Per-depth heads read out as MiMo's legacy arm does: the trunk head, shortlisted on a coarse copy.
-        if (xfm.lm_head_s.ctx != null) h.rerank_coarse = mtp_mod.buildRerankCoarse(h.s, xfm, mtp_mod.DRAFT_HEAD_BITS);
+    const coarse_bits = parsed.mtpCoarseBitsOf();
+    if (h.heads > 1 or coarse_bits != 0) {
+        // Build only the shortlist copy priced by preflight. A refusal leaves the full trunk readout.
+        if (coarse_bits != 0 or xfm.lm_head_s.ctx != null) {
+            h.rerank_coarse = mtp_mod.buildRerankCoarse(h.s, xfm, if (coarse_bits != 0) coarse_bits else mtp_mod.DRAFT_HEAD_BITS);
+        }
     } else {
         MtpModel.buildDraftHead(h, xfm) catch |err| {
             log.warn("[mtp] draft lm_head build failed ({s}) — drafts use the trunk head\n", .{@errorName(err)});

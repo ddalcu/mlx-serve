@@ -24,12 +24,6 @@ class AppState: ObservableObject {
     private var scannedModels: [LocalModel] = []
 
     private let libraryRefresher = ModelLibraryRefresher()
-    /// Chat is answered by Apple's on-device model rather than the server.
-    /// Persisted like `selectedModelPath`; the local pick stays set underneath
-    /// so turning it off lands back on the model that was chosen before.
-    @Published var useAppleModel: Bool = UserDefaults.standard.bool(forKey: "useAppleModel") {
-        didSet { UserDefaults.standard.set(useAppleModel, forKey: "useAppleModel") }
-    }
     @Published var selectedModelPath: String = "" {
         didSet {
             UserDefaults.standard.set(selectedModelPath, forKey: "selectedModelPath")
@@ -270,9 +264,6 @@ class AppState: ObservableObject {
     }()
     lazy var soundGen = SoundGenService()
     lazy var model3dGen = Model3DGenService()
-    /// Create ▸ Quick Create: the run in progress survives the pane unmounting.
-    lazy var templates = TemplateRunner()
-    lazy var cast = CastStore()
     /// The server always starts with the app; tests that build an AppState opt out.
     private let startServerAtLaunch: Bool
     /// Whether launch loads a model with the server (`StartupModelChoice.launch`).
@@ -382,12 +373,11 @@ class AppState: ObservableObject {
     /// `NavigationSplitView` — neither can own the other's state.
     @Published var selectedTaskId: UUID?
 
-    /// Is the ⌘L model switcher up? A SHEET on the chat window, like the
-    /// welcome screen — so the flag lives here rather than in the view, because
+    /// Is the ⌘L model switcher up? A popover on the composer's pill — the flag lives here because
     /// the thing that opens it is a menu command with no view to talk to.
     @Published var modelPalettePresented = false
 
-    /// Is the usage dashboard up? A sheet on the chat window like the palette, opened from the status strip's speed line.
+    /// Is the usage dashboard up? A sheet on the chat window, opened from the status strip's speed line.
     @Published var usageDashboardPresented = false
 
     /// Refused while the welcome sheet is up, for the one-sheet rule.
@@ -397,13 +387,14 @@ class AppState: ObservableObject {
     }
 
     /// Open the model switcher — the ONE way in, same shape as `showModels()`:
-    /// it must both raise the picker AND bring the chat window forward, or ⌘L
-    /// from the tray opens a sheet on a window nobody is looking at.
+    /// it switches to the conversation (the pill the popover hangs off lives in
+    /// its composer) AND brings the chat window forward.
     ///
     /// Refused while the welcome sheet is up: that screen is the first-run
-    /// model picker, and a second sheet over it is the one-sheet rule.
+    /// model picker.
     func showModelPalette() {
         guard !showWelcome else { return }
+        showConversation()
         modelPalettePresented = true
         pendingChatOpenTick += 1
     }
@@ -414,16 +405,11 @@ class AppState: ObservableObject {
     /// the per-surface-copy class the tag semantics were centralised to avoid.
     func applyChatModelPick(_ tag: String) {
         switch ChatModelSelection.action(for: tag) {
-        case .selectApple:
-            server.lanChatModelId = nil
-            useAppleModel = true
         case .selectLan(let id):
-            useAppleModel = false
             selectLanModel(id)
         case .selectLocal(let path):
             // Picking a local model always clears the LAN choice, or the chat
             // keeps being answered by the other Mac.
-            useAppleModel = false
             server.lanChatModelId = nil
             selectedModelPath = path
         }
@@ -792,8 +778,7 @@ class AppState: ObservableObject {
             // Before the start: the server is still stopped, so the pick's
             // didSet only records it (`.leaveStopped`) and loads nothing.
             if let pick = StartupModelChoice.chatPickAfterLaunch(plan: launchPlan,
-                                                                lanChatModelId: server.lanChatModelId,
-                                                                apple: useAppleModel) {
+                                                                lanChatModelId: server.lanChatModelId) {
                 selectedModelPath = pick
             }
             server.start(modelPath: path, options: serverOptions)

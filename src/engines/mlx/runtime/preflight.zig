@@ -243,10 +243,19 @@ pub fn declineAccel(allocator: std.mem.Allocator, io: std.Io, model_dir: []const
     return lean;
 }
 
-pub fn residentGateBytes(validated: ?u64, discovered: ?u64, mlx_text: bool) ?u64 {
-    if (!mlx_text) return discovered;
-    if (validated) |bytes| if (bytes > 0) return bytes;
-    return discovered orelse 0;
+/// What a cold load's eviction gate bills: an MLX text pack its validated weights, an engine beside MLX nothing (it
+/// bills its own load when it opens, `loadOutside`), anything else its size on disk.
+pub const GateBill = enum { mlx_text, engine, disk };
+
+pub fn residentGateBytes(validated: ?u64, discovered: ?u64, bill: GateBill) ?u64 {
+    switch (bill) {
+        .disk => return discovered,
+        .engine => return 0,
+        .mlx_text => {
+            if (validated) |bytes| if (bytes > 0) return bytes;
+            return discovered orelse 0;
+        },
+    }
 }
 
 pub fn committedTextBytes(model_bytes: u64, config: *const model_mod.ModelConfig) u64 {
@@ -459,13 +468,18 @@ test "residentModelDiskBytes: a ModelOpt pack is billed its decoded expert banks
 
 test "GGUF and unavailable media peak retain discovery bytes at the eviction gate" {
     const GB: u64 = 1024 * 1024 * 1024;
-    try std.testing.expectEqual(@as(?u64, 100 * GB), residentGateBytes(null, 100 * GB, false));
-    try std.testing.expectEqual(110 * GB, gateEstimateBytes(0, residentGateBytes(null, 100 * GB, false), 48, 2560));
-    try std.testing.expectEqual(24 * GB, gateEstimateBytes(24 * GB, residentGateBytes(null, 100 * GB, false), 0, 0));
-    try std.testing.expectEqual(@as(?u64, 70 * GB), residentGateBytes(70 * GB, 100 * GB, true));
-    try std.testing.expectEqual(@as(?u64, 100 * GB), residentGateBytes(0, 100 * GB, true));
-    try std.testing.expectEqual(@as(?u64, 0), residentGateBytes(0, null, true));
-    try std.testing.expectEqual(@as(?u64, 0), residentGateBytes(null, 0, false));
+    try std.testing.expectEqual(@as(?u64, 100 * GB), residentGateBytes(null, 100 * GB, .disk));
+    try std.testing.expectEqual(110 * GB, gateEstimateBytes(0, residentGateBytes(null, 100 * GB, .disk), 48, 2560));
+    try std.testing.expectEqual(24 * GB, gateEstimateBytes(24 * GB, residentGateBytes(null, 100 * GB, .disk), 0, 0));
+    try std.testing.expectEqual(@as(?u64, 70 * GB), residentGateBytes(70 * GB, 100 * GB, .mlx_text));
+    try std.testing.expectEqual(@as(?u64, 100 * GB), residentGateBytes(0, 100 * GB, .mlx_text));
+    try std.testing.expectEqual(@as(?u64, 0), residentGateBytes(0, null, .mlx_text));
+    try std.testing.expectEqual(@as(?u64, 0), residentGateBytes(null, 0, .disk));
+}
+
+test "an engine beside MLX is not billed its pack's disk size at the eviction gate" {
+    const GB: u64 = 1024 * 1024 * 1024;
+    try std.testing.expectEqual(@as(?u64, 0), residentGateBytes(null, 373 * GB, .engine));
 }
 
 test "a text pack's gate margin stops growing with its weights" {

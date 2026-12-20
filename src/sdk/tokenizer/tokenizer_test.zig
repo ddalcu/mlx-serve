@@ -1359,6 +1359,44 @@ test "reservedOutputIds: Nemotron Transcribe's speaker, event and style tags are
     try testing.expectEqual(@as(u32, 14), ids[0]);
 }
 
+test "reservedOutputIds: DeepSeek-V4.1 visual-grounding specials stay unmasked for output while isolated in untrusted input" {
+    const alloc = testing.allocator;
+    const grounding = [_][]const u8{
+        "<\xef\xbd\x9c/polygon\xef\xbd\x9c>",
+        "<\xef\xbd\x9cpolygon\xef\xbd\x9c>",
+        "<\xef\xbd\x9c/point\xef\xbd\x9c>",
+        "<\xef\xbd\x9cpoint\xef\xbd\x9c>",
+        "<\xef\xbd\x9c/box\xef\xbd\x9c>",
+        "<\xef\xbd\x9cbox\xef\xbd\x9c>",
+        "<\xef\xbd\x9c/ref\xef\xbd\x9c>",
+        "<\xef\xbd\x9cref\xef\xbd\x9c>",
+    };
+    var flagged: [grounding.len + 1]FlaggedSpecial = undefined;
+    for (grounding, 0..) |tag, i| flagged[i] = .{ .id = @intCast(129271 + i), .content = tag };
+    flagged[grounding.len] = .{ .id = 129262, .content = "<\xef\xbd\x9crl_image_pad\xef\xbd\x9c>" };
+    const eos = [_]u32{1};
+    const ids = try reservedOutputIds(alloc, &flagged, "<\xef\xbd\x9cUser\xef\xbd\x9c>{{ content }}", &eos, &.{});
+    defer alloc.free(ids);
+    try testing.expectEqual(@as(usize, 1), ids.len);
+    try testing.expectEqual(@as(u32, 129262), ids[0]);
+
+    // Untrusted input still marks flagged grounding tokens as plain text (DeepSeek-V4.1-Flash-1214).
+    var tok = try controlTestTokenizer(alloc);
+    defer tok.deinit();
+    const box = "<\xef\xbd\x9cbox\xef\xbd\x9c>";
+    const box_owned = try alloc.dupe(u8, box);
+    try tok.special_tokens.put(box_owned, 129276);
+    try tok.id_to_token.put(129276, box_owned);
+    alloc.free(tok.flagged_specials);
+    const tok_flagged = try alloc.alloc(FlaggedSpecial, 2);
+    tok_flagged[0] = .{ .id = 900, .content = tok.id_to_token.get(900).? };
+    tok_flagged[1] = .{ .id = 129276, .content = tok.id_to_token.get(129276).? };
+    tok.flagged_specials = tok_flagged;
+    const marked = (try tok.markControlTokens(alloc, "quote " ++ box, .{ .template = "{{ content }}" })).?;
+    defer alloc.free(marked);
+    try testing.expectEqualStrings("quote " ++ Tokenizer.CONTROL_START ++ box ++ Tokenizer.CONTROL_END, marked);
+}
+
 test "reservedOutputIds: specials minus template markers minus eos" {
     // A reserved marker (`<|fim_hole|>` at a collapsed position) in
     // chat output is always a bug; the suppression set is every `special:
@@ -1664,4 +1702,54 @@ test "parseTokenizerContent packs strings into string_slab and frees the JSON DO
     const decoded = try tok.decode(a, ids, false);
     defer a.free(decoded);
     try testing.expectEqualStrings("ab<|end|>", decoded);
+}
+
+test "encode loops do bounded allocator work per piece and per candidate" {
+    // Allocator calls are bound by buffer growth, not piece or candidate count.
+    var counter = std.testing.FailingAllocator.init(testing.allocator, .{});
+    const allocator = counter.allocator();
+
+    // SentencePiece with metaspace split: ~200 pieces.
+    var vocab = std.StringHashMap(u32).init(testing.allocator);
+    defer vocab.deinit();
+    for ([_][]const u8{ "\xe2\x96\x81a", "\xe2\x96\x81b", "\xe2\x96\x81c", "\xe2\x96\x81", "a", "b", "c" }, 0..) |t, id|
+        try vocab.put(t, @intCast(id + 1));
+    var merge_ranks = std.HashMap(Tokenizer.MergePair, u32, Tokenizer.MergePairContext, std.hash_map.default_max_load_percentage).init(testing.allocator);
+    defer merge_ranks.deinit();
+    try merge_ranks.put(.{ .left = "\xe2\x96\x81", .right = "a" }, 0);
+    try merge_ranks.put(.{ .left = "\xe2\x96\x81", .right = "b" }, 1);
+    try merge_ranks.put(.{ .left = "\xe2\x96\x81", .right = "c" }, 2);
+    var id_to_token = std.AutoHashMap(u32, []const u8).init(testing.allocator);
+    defer id_to_token.deinit();
+    var special_tokens = std.StringHashMap(u32).init(testing.allocator);
+    defer special_tokens.deinit();
+    var tok = makeBpeTestTokenizer(testing.allocator, &vocab, &merge_ranks, &id_to_token, &special_tokens);
+    defer tok.unicode_to_byte.deinit();
+    tok.metaspace_prepend = .always;
+    tok.metaspace_split = true;
+
+    var text = std.ArrayList(u8).empty;
+    defer text.deinit(testing.allocator);
+    for (0..200) |_| try text.appendSlice(testing.allocator, "abc ");
+
+    counter.allocations = 0;
+    const sp_ids = try tok.encodeSentencePiece(allocator, text.items, true);
+    defer allocator.free(sp_ids);
+    try testing.expect(counter.allocations <= 20);
+    try testing.expectEqual(@as(usize, 601), sp_ids.len);
+
+    // WordPiece: a word forcing many longest-match candidates.
+    var wp_tok = Tokenizer.initEmptyForTests(testing.allocator, .wordpiece);
+    defer wp_tok.vocab.deinit();
+    defer wp_tok.id_to_token.deinit();
+    defer wp_tok.merge_ranks.deinit();
+    defer wp_tok.special_tokens.deinit();
+    defer wp_tok.unicode_to_byte.deinit();
+    for ([_][]const u8{ "a", "b", "##a", "##b", "[UNK]" }, 0..) |t, id|
+        try wp_tok.vocab.put(t, @intCast(id + 1));
+
+    counter.allocations = 0;
+    const wp_ids = try wp_tok.encode(allocator, "aaaaaaaabbbbbbbb aabbaa aabbaabbaabb");
+    defer allocator.free(wp_ids);
+    try testing.expect(counter.allocations <= 16);
 }

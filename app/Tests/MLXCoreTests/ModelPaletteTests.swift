@@ -53,6 +53,28 @@ final class ModelPaletteTests: XCTestCase {
                         ModelPalette.networkSection])
     }
 
+    /// The title drops the repo's author, so two authors' builds of one model
+    /// read the same; the author rides beside it. A flat folder has none.
+    func testARowCarriesItsAuthor() {
+        let rows = ModelPalette.rows(local: [
+            local("mlx-community/Qwen3-8B-4bit", type: "qwen3"),
+            local("lmstudio-community/Qwen3-8B-4bit", type: "qwen3"),
+            local("Qwen3-8B-4bit", type: "qwen3"),
+        ], lan: [lan("mlx-community/Qwen3-8B-4bit@studio", peer: "studio")])
+        XCTAssertEqual(rows.map(\.author), ["mlx-community", "lmstudio-community", "", "mlx-community"])
+        XCTAssertEqual(Set(rows.prefix(3).map(\.title)).count, 1, "same title: the author is what tells them apart")
+    }
+
+    /// "Custom Folder" alone does not say which folder; its heading names the path.
+    func testTheCustomFolderHeadingNamesItsPath() {
+        let custom = LocalModelSource.custom.sectionTitle
+        XCTAssertEqual(ModelPalette.heading(custom, customFolder: "/Volumes/4TB/models"),
+                       "Custom Folder (/Volumes/4TB/models)")
+        XCTAssertEqual(ModelPalette.heading(custom, customFolder: nil), "Custom Folder")
+        XCTAssertEqual(ModelPalette.heading(LocalModelSource.mlxServe.sectionTitle, customFolder: "/x"),
+                       "MLX-Serve Models")
+    }
+
     /// A peer entry that does not advertise chat is somebody else's image
     /// model — the same `lanModels(capability:)` question the pill asks.
     func testANetworkRowMustAdvertiseChat() {
@@ -240,26 +262,37 @@ final class ModelPaletteTests: XCTestCase {
                       "the command opens the palette through AppState's door")
     }
 
-    /// ONE presentation site, on the whole window rather than one split: the
-    /// picker has to open in Tasks and Agents too, which are a different
-    /// `NavigationSplitView`.
+    /// ONE presentation site: a popover on the pill, so a click outside dismisses it (a sheet cannot).
     func testThePaletteIsPresentedExactlyOnce() throws {
+        let pill = try source("Sources/MLXServe/Views/ChatModelPill.swift")
         let chat = try source("Sources/MLXServe/Views/ChatView.swift")
-        XCTAssertEqual(chat.components(separatedBy: "ModelPaletteSheet(").count - 1, 1)
+        XCTAssertEqual(pill.components(separatedBy: "ModelPaletteSheet(").count - 1, 1)
+        XCTAssertTrue(pill.contains(".popover(isPresented: $appState.modelPalettePresented"))
+        XCTAssertFalse(chat.contains("ModelPaletteSheet("))
+    }
+
+    /// The pill's click opens this palette through the one door, so a long list filters as you type.
+    func testThePillOpensThePalette() throws {
+        let pill = try source("Sources/MLXServe/Views/ChatModelPill.swift")
+        XCTAssertTrue(pill.contains("appState.showModelPalette()"), "the pill opens the ⌘L palette")
+        XCTAssertFalse(pill.contains("Menu {"), "the pill must not fall back to an unfilterable menu")
     }
 
     /// Applying a pick is ONE method. The tray and the pill each had their own
     /// copy of "clear the LAN id, then set the path"; a third would be the
     /// per-surface-copy class the tag semantics themselves were centralised to
-    /// avoid.
+    /// avoid. The pill picks through the palette it opens.
     func testEverySurfaceAppliesAPickThroughTheOneMethod() throws {
-        for file in ["Sources/MLXServe/Views/ChatModelPill.swift",
-                     "Sources/MLXServe/Views/StatusMenuView.swift",
+        for file in ["Sources/MLXServe/Views/StatusMenuView.swift",
                      "Sources/MLXServe/Views/ModelPaletteSheet.swift"] {
             let text = try source(file)
             XCTAssertTrue(text.contains("applyChatModelPick("),
                           "\(file) must apply a pick through AppState.applyChatModelPick")
-            XCTAssertFalse(text.contains("appState.selectedModelPath ="),
+        }
+        for file in ["Sources/MLXServe/Views/ChatModelPill.swift",
+                     "Sources/MLXServe/Views/StatusMenuView.swift",
+                     "Sources/MLXServe/Views/ModelPaletteSheet.swift"] {
+            XCTAssertFalse(try source(file).contains("appState.selectedModelPath ="),
                            "\(file) must not re-implement what picking a model means")
         }
     }

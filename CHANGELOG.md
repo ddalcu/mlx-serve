@@ -2,15 +2,85 @@
 
 ## Unreleased
 
-- **EmbeddingGemma 2 processes bf16 batches faster on GB10 and the RTX 5060 Ti** — compiling four NVRTC modules increases first-load time to `/health` from about 0.8 s to 3.9 s, and restarts read them from the disk cache.
-- **Dense BF16 MoE prefill is faster on NVIDIA Blackwell (GB10, RTX 5060 Ti)**; its different reduction order can change generated text.
-- Linux can build the plugin kit and load trusted `.so` plugins when enabled, with the signer recorded as `unknown` and no quarantine prompt.
-- **A GLP control vector steers Qwen4 at launch (`--glp`) or from Model Settings.** A GGUF of per-layer directions (the [GLP spec](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md)) is projected out of each layer's output on every request — Model Settings keeps one vector per model, `--glp-alpha` sets the launch strength and `/props` reports what is armed — and a file the reader cannot apply as written, or a model that cannot take it, is refused by name instead of steered another way or served unsteered.
-- **A MiniMax-H3 pack that cannot stay loaded between jobs splits its video steps across a Thunderbolt pair too.** The 4-bit FL2VA pack on two 36 GB Macs used to run each job on the host alone.
-- **`stream_experts` streams DeepSeek-V4.1's release experts (MXFP4) as shipped.** A pack whose routed experts kept the release's MXFP4 weights used to refuse the setting (`StreamedPackDtype`), so the lossless pack could only load whole.
-- **DeepSeek-V4.1 no longer answers the odd cached-prefix prompt with NaN logits.** Two of its decode kernels in flight together shared one arrival counter, so about one request in a thousand that resumed from the prefix cache returned `<｜begin▁of▁sentence｜>` with null logprobs.
-- **`/v1/completions` logprobs keep every alternative that is part of a character.** Fragments of a multi-byte character (Hindi, Korean, emoji) all read `\ufffd`, so `top_logprobs` repeated the key and a client kept only the last one; they are now spelled `bytes:\xNN`, as OpenAI does.
-- **A GGUF tensor whose byte size overflows is refused as corrupt.** It used to come back as zero bytes of data, to fail somewhere further into the load.
+- **Music generation is faster on NVIDIA GPUs.** ACE-Step, YuE2 and HeartMuLa run their fused kernels and tensor-core paths on CUDA, and on Blackwell cards (RTX 50-series and later) their DiT linears run in MXFP8 by default (lossy; `--no-w8a8` turns it off).
+- **On Linux, compiled CUDA kernels survive a reboot**: MLX's PTX cache now lives under `~/.mlx-serve/cache` instead of `/tmp`.
+- **Muse-Glimmer 1.5 decodes code and JSON about 4x faster with Meta's DFlash2 assistant drafter**, and a reply that explains first and codes after keeps drafting once the code starts; the app offers the 1.5 assistant for 1.5 packs.
+- **`/v1/models` chat rows list OpenRouter-style `supported_parameters`** (`tools`, `tool_choice`, `response_format`, sampling fields, `reasoning_effort`), so clients that pick a model by that list find the tool-capable ones.
+- **`"keep_resident": true` in a model's `model-settings.json` entry keeps it loaded**: once loaded, the resident caps, `--idle-evict-secs` and the free-RAM unload of idle models never pick it; an explicit unload still does.
+- **The chat window's model picker filters as you type.** Clicking the model pill opens the ⌘L switcher beside it: type to narrow a long list, ↑/↓ and Return to pick, click outside to close. Each row shows its author, and the Custom Folder heading shows its path.
+- **Removed: Apple Intelligence as a chat model, and Create ▸ Quick Create.**
+- **A streaming chat request can ask for live prefill progress.** Setting `return_progress: true` makes `/v1/chat/completions` interleave llama.cpp/vLLM-compatible `prompt_progress` frames while the prompt forwards, so clients can tell a slow prefill from a hang.
+
+## v26.12.6 — NemoChonk, lighter and faster
+
+> **v26.12.6 updates v26.12.5 for NemoChonk.** NemoChonk Nano now reads long prompts and large pictures without running out of memory, and answers many chats at once about five times faster. Everything else is v26.12.5, below.
+
+![MLX-Serve v26.12.5 — NemoChonk](https://raw.githubusercontent.com/ddalcu/mlx-serve/main/media/v26.12.5/banner.png)
+
+**564 tokens per second across 24 simultaneous NemoChonk Nano chats**, up from **104** in v26.12.5, on one M5 Ultra with 256 GB of memory.
+
+### Highlights
+
+- **Serve many NemoChonk chats at once.** Chats running at the same time now share expert and output-head reads and draft their MTP tokens together. Each chat keeps its own history and rolls back its own rejected drafts. At 24 chats, total output went from **104 to 564 tokens per second**. One chat on its own went from about **121 to 128**.
+- **Read long prompts faster.** On the same Mac, NemoChonk Nano read a 30,000-token prompt at **3,930 tokens per second**, up from **2,760**.
+- **Faster MXFP4 experts on M5 Macs.** NemoChonk’s experts use a dedicated Metal MXFP4 path on NAX-capable Macs, and MTP drafts are shortlisted with a 2-bit head before the model’s own head scores the top 32.
+
+### Fixes
+
+- **NemoChonk no longer runs out of memory on its first long prompt.** Each prompt chunk used to keep every layer’s temporary arrays alive, so a 4,096-token chunk could need about 50 GB on top of the weights. The request failed with `Insufficient Memory` and every request after it failed too (#1863). A 30,000-token prompt now peaks at about **70 GB** instead of about **130 GB**.
+- **One large picture no longer needs 150 GB.** A 1540 × 1540 image went from a **147.7 GB** peak to **67.4 GB**, and the request from **3.32 s** to **2.03 s**.
+- **NVIDIA:** fixed an occasional CUDA error 700 in quantized matrix multiplies with a short inner dimension, seen on GB10 when prefilling MTP proof packs.
+
+### Before you upgrade
+
+| If you use | What’s changed |
+|---|---|
+| MTP with a 2-bit draft shortlist | Drafts now use the shortlist on dense BF16 output heads too. A shortlist miss can lower draft acceptance. Every token is still checked against the model’s own head. |
+
+### Thank you
+
+**Thank you to @d-b, @ddalcu, @ivanfioravanti and @thoro** for the fixes in this release, and to @luijoc for spotting the large-image memory peak.
+
+---
+
+## v26.12.5 — Meet NemoChonk
+
+![MLX-Serve v26.12.5 — NemoChonk, DeepSeek-V4.1 expert streaming from SSD, GLP steering and Thunderbolt](https://raw.githubusercontent.com/ddalcu/mlx-serve/main/media/v26.12.5/banner.png)
+
+**Mistral 5 Nano has 95 billion parameters and uses about 7 billion for each token.** Find NemoChonk Nano in **Recommended → Largest models**. Mistral’s original download weighs in at **63 GB** and fits on a Mac with **96 GB** of memory.
+
+Already have **NemoChonk Nano or Flash**? Open Mistral’s original files or an MLX conversion. Both models can call tools and reason through a problem, and the vision versions can answer questions about pictures.
+
+### Highlights
+
+- **Run DeepSeek-V4.1 even when the whole model won’t fit in RAM.** Turn on `stream_experts` to keep the original MXFP4 experts on your SSD and load just the ones needed for each token.
+- **Steer one chat at a time.** Choose a [GLP control vector](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md) in Model Settings or load it with `--glp`. Your client will see two names for the same model. Pick `<model>+glp` to apply the vector or the plain name to leave steering off. Works with Qwen4, Qwen3.8-Flash-Next and DeepSeek-V4.1.
+- **Put both Macs to work over Thunderbolt.** Two Macs now split the work inside each Qwen4 expert and run both halves in parallel. Even when the 4-bit MiniMax-H3 FL2VA video model can’t stay loaded between jobs, two 36 GB Macs can share each video generation step.
+- **Get memory back when your agent goes idle.** In our test, a 4 GB Agent Sandbox went from **4,152 MB to 710 MB** on the Mac. The sidebar now shows how much memory the VM is using and lets you stop or start it.
+- **Embed more text on NVIDIA Blackwell.** On an RTX 5060 Ti, EmbeddingGemma 2 processed 64 texts of 243 tokens each at **71,000 tokens per second**, up from **63,000**, with identical vectors.
+- **Load plugins on Linux.** You can now build the plugin kit on Linux and enable trusted `.so` plugins. Linux lists the signer as `unknown` and won’t show a quarantine prompt.
+
+### Fixes
+
+- **DeepSeek-V4.1** no longer occasionally returns a start token instead of an answer when reusing a saved prompt.
+- **Qwen4-35B-A3B's Unsloth Q8_K_XL GGUF loads.** It opens on the MLX engine with `--mlx-gguf` even though its attention is stored in BF16, and the built-in llama.cpp (now b13435) reads its `qwen4` tokenizer.
+
+### Before you upgrade
+
+| If you use | What’s changed |
+|---|---|
+| Thunderbolt clusters | Update all Macs together. Pairing removes the selected ports from Thunderbolt Bridge and doesn’t add them back automatically. |
+| GB10 or RTX 5060 Ti | EmbeddingGemma 2’s first load takes about 3.9 seconds instead of 0.8 while it compiles kernels. Restarts use the disk cache. Faster BF16 mixture-of-experts prompt processing can change generated text. |
+| `/v1/completions` | In `top_logprobs`, fragments of a character now appear as `bytes:\xNN` so clients keep every alternative for text such as Hindi, Korean and emoji. |
+| GGUF files | The loader now rejects corrupt files whose tensor sizes overflow. |
+
+### Thank you
+
+**Thank you to the 17 [contributors](https://github.com/ddalcu/mlx-serve/graphs/contributors) whose pull requests went into this release.** You brought NemoChonk to MLX-Serve, made large models fit on smaller Macs and sped up inference on NVIDIA cards.
+
+@alber70g, @AsyncAlchemist, @chrisvil, @davidtai, @ddalcu, @dmumber, @elkaix, @ivanfioravanti, @janag0uda, @joshuaswarren, @jsirish, @msuiche, @STRML, @Teejer, @thoro, @trigger2k20, and @zjinh
+
+Thank you to everyone who reported bugs, shared model files, reviewed changes and tested fixes on your own machines.
 
 ---
 

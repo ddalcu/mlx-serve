@@ -1118,14 +1118,37 @@ test "mtp: row-axis coarse logits equal each solo readout" {
                 var row = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(row);
                 try mlx.check(mlx.mlx_slice(&row, got, &[_]c_int{ @intCast(i), 0, 0 }, 3, &[_]c_int{ @intCast(i + 1), 1, rc.rows }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-                var same = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(same);
-                try mlx.check(mlx.mlx_array_equal(&same, row, want, false, s));
-                try mlx.check(mlx.mlx_array_eval(same));
-                var equal: bool = false;
-                try mlx.check(mlx.mlx_array_item_bool(&equal, same));
-                if (!equal) std.debug.print("coarse logits differ: N={d} row={d}\n", .{ n, i });
-                try testing.expect(equal);
+                if (n <= 16) {
+                    var same = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(same);
+                    try mlx.check(mlx.mlx_array_equal(&same, row, want, false, s));
+                    try mlx.check(mlx.mlx_array_eval(same));
+                    var equal: bool = false;
+                    try mlx.check(mlx.mlx_array_item_bool(&equal, same));
+                    if (!equal) std.debug.print("coarse logits differ: N={d} row={d}\n", .{ n, i });
+                    try testing.expect(equal);
+                } else {
+                    // n > 16 uses batched quantized_matmul (qmm) instead of per-row qmv.
+                    var rf = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(rf);
+                    var wf = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(wf);
+                    var diff = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(diff);
+                    var ad = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(ad);
+                    var mx = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(mx);
+                    try mlx.check(mlx.mlx_astype(&rf, row, .float32, s));
+                    try mlx.check(mlx.mlx_astype(&wf, want, .float32, s));
+                    try mlx.check(mlx.mlx_subtract(&diff, rf, wf, s));
+                    try mlx.check(mlx.mlx_abs(&ad, diff, s));
+                    try mlx.check(mlx.mlx_max(&mx, ad, false, s));
+                    try mlx.check(mlx.mlx_array_eval(mx));
+                    var max_diff: f32 = 0;
+                    try mlx.check(mlx.mlx_array_item_float32(&max_diff, mx));
+                    try testing.expect(max_diff <= 0.25);
+                }
             }
         }
     }

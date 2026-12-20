@@ -49,9 +49,11 @@ pub const Override = struct {
     loopcd: ?[]const u8 = null,
     /// A model's GLP vector as a JSON `{path, alpha?}` object, armed at load. Owned.
     glp: ?[]const u8 = null,
+    /// Never picked by automatic eviction once loaded (resident caps, idle sweep, RAM preflight).
+    keep_resident: ?bool = null,
 
     pub fn isEmpty(o: Override) bool {
-        return o.ctx_size == null and o.kv_quant == null and o.mtp == null and o.mtp_acceptance == null and
+        return o.keep_resident == null and o.ctx_size == null and o.kv_quant == null and o.mtp == null and o.mtp_acceptance == null and
             o.mtp_greedy_tail == null and o.int8_prefill == null and o.qwen4_w8a8 == null and o.lm_head_mxfp8 == null and o.ane == null and o.stream_experts == null and o.engine == null and o.chat_template_kwargs == null and o.config_overrides == null and o.drafter == null and o.loopcd == null and o.glp == null;
     }
 
@@ -134,6 +136,18 @@ pub const Settings = struct {
             if (best == null or std.mem.lessThan(u8, p, best.?)) best = p;
         }
         return best;
+    }
+
+    /// The path of `model_path`'s saved GLP vector unless it is switched off (`"enabled": false`), borrowed from the
+    /// parsed file.
+    pub fn glpPath(self: *const Settings, model_path: []const u8) ?[]const u8 {
+        const e = self.entry(model_path) orelse return null;
+        if (e != .object) return null;
+        const g = e.object.get("glp") orelse return null;
+        if (g != .object) return null;
+        if (g.object.get("enabled")) |on| if (on == .bool and !on.bool) return null;
+        const path = g.object.get("path") orelse return null;
+        return if (path == .string) path.string else null;
     }
 
     /// The valid alias set for `model_path`, borrowed from the parsed file.
@@ -242,6 +256,10 @@ fn fromValue(alloc: std.mem.Allocator, v: std.json.Value) Override {
         .bool => |b| o.ane = b,
         else => {},
     };
+    if (obj.get("keep_resident")) |m| switch (m) {
+        .bool => |b| o.keep_resident = b,
+        else => {},
+    };
     if (obj.get("stream_experts")) |se| o.stream_experts = streamed.Setting.of(se);
     if (obj.get("engine")) |e| if (e == .string) {
         o.engine = std.meta.stringToEnum(Engine, e.string);
@@ -346,6 +364,14 @@ pub const Cache = struct {
         defer self.mutex.unlock(io);
         self.refresh(io);
         return copyInto(buf, self.settings.aliasForPath(self.settings.keyOf(model)));
+    }
+
+    /// The path of `model`'s saved, enabled GLP vector, copied into `buf`.
+    pub fn glpPathFor(self: *Cache, io: std.Io, model: ModelPath, buf: []u8) ?[]const u8 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.refresh(io);
+        return copyInto(buf, self.settings.glpPath(self.settings.keyOf(model)));
     }
 
     /// The `ctx_size` pinned for `model`, 0 when none: the window a load
@@ -458,7 +484,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         };
     };
     var rows_buf: [16]u8 = undefined;
-    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} accept={s} greedy_tail={s} int8={s} lm_head_mxfp8={s} ane={s} stream_experts={s} engine={s} drafter={s} kwargs={s} cfg={s} loopcd={s}\n", .{
+    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} accept={s} greedy_tail={s} int8={s} lm_head_mxfp8={s} ane={s} stream_experts={s} engine={s} drafter={s} kwargs={s} cfg={s} loopcd={s} keep_resident={s}\n", .{
         model_path,
         o.ctx_size orelse 0,
         if (o.kv_quant) |k| k.wireName() else "default",
@@ -477,6 +503,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         o.chat_template_kwargs orelse "none",
         o.config_overrides orelse "none",
         o.loopcd orelse "off",
+        if (o.keep_resident orelse false) "on" else "off",
     });
     return o;
 }
@@ -515,6 +542,16 @@ test "model_settings: parse + lookup with and without trailing slash" {
     try std.testing.expectEqual(@as(u8, 4), b.kv_quant.?.bits);
     try std.testing.expectEqual(@as(?bool, null), b.mtp);
     try std.testing.expect(s.lookup(t, "/m/c").isEmpty());
+}
+
+test "glpPath: a saved vector's path unless switched off; none for a malformed or a missing one" {
+    var s = try parse(std.testing.allocator,
+        \\{"/m/a": {"glp": {"path": "/v/a.gguf", "alpha": 0.5}}, "/m/b": {"glp": {"path": "/v/b.gguf", "enabled": false}},
+        \\ "/m/c": {"glp": "/v/c.gguf"}, "/m/d": {"glp": {"alpha": 1}}, "/m/e": {"ctx_size": 8}}
+    );
+    defer s.deinit();
+    try std.testing.expectEqualStrings("/v/a.gguf", s.glpPath("/m/a/").?);
+    for ([_][]const u8{ "/m/b", "/m/c", "/m/d", "/m/e", "/m/none" }) |m| try std.testing.expect(s.glpPath(m) == null);
 }
 
 test "ctxSize: the pin; 0 for absent, zero, non-integer, over-u32, or a non-object entry" {

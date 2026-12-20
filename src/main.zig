@@ -164,9 +164,9 @@ fn printUsage(io: std.Io) void {
         \\                      Serve an adapter as its own model named <alias>
         \\                      beside the base (one resident base, repeatable;
         \\                      request model "<alias>")
-        \\  --glp <file>        Steer the model with a GLP control vector (a GGUF of
-        \\                      per-layer directions, project mode, applied at each
-        \\                      layer's output); needs --model
+        \\  --glp <file>        Arm a GLP control vector (a GGUF of per-layer
+        \\                      directions, project mode, applied at each layer's
+        \\                      output) for requests to "<model>+glp"; needs --model
         \\  --glp-alpha <x>     Override the vector's glp.alpha_default (needs --glp)
         \\  --serve             Start HTTP server mode (the default unless --prompt)
         \\  --host <ip>         IPv4 bind address or localhost (default: 0.0.0.0 —
@@ -307,6 +307,8 @@ fn printUsage(io: std.Io) void {
         \\                        (lossy, faster; 4-bit packs hold more memory, bf16
         \\                        packs half). On by default only on an M5-class
         \\                        GPU with 64 GiB of RAM; --w8a8 opts in below that.
+        \\                        On CUDA (sm_100+) the music DiT linears run MXFP8
+        \\                        on the FP8 tensor cores by default (lossy).
         \\  --qwen4-w8a8        Opt in to lossy int8 x int8 Qwen4-35B prefill on
         \\                       M5-class GPUs. Adds 1.31 GiB for projection copies.
         \\  --qwen4-w8a8=experts  Also convert routed experts (31.43 GiB total extra).
@@ -860,6 +862,7 @@ pub fn main(init: std.process.Init) !void {
     var idle_evict_secs: ?u32 = null;
     var metrics_enabled = false;
     @import("sdk/blocks/dit/w8a8.zig").w8a8State().enabled = @import("sdk/blocks/dit/w8a8.zig").defaultOn(@import("mlx/device.zig").naxAvailable(), ane_mod.totalMemBytes());
+    @import("sdk/blocks/dit/w8a8.zig").w8a8State().cuda_fp8 = true;
     // GGUF engine override: null → auto (--mlx-gguf may claim the file); `--engine llama` forces llama.cpp.
     var engine_override: ?gguf_meta.Engine = null;
     var log_level_explicit = false;
@@ -1134,6 +1137,7 @@ pub fn main(init: std.process.Init) !void {
             @import("sdk/blocks/dit/w8a8.zig").w8a8State().enabled = true;
         } else if (std.mem.eql(u8, args[i], "--no-w8a8")) {
             @import("sdk/blocks/dit/w8a8.zig").w8a8State().enabled = false;
+            @import("sdk/blocks/dit/w8a8.zig").w8a8State().cuda_fp8 = false;
         } else if (std.mem.eql(u8, args[i], "--int8-qk")) {
             @import("sdk/blocks/attention/nax_attention.zig").naxCli().int8_qk_cli = true;
         } else if (std.mem.eql(u8, args[i], "--lm-head-mxfp8")) {
@@ -1913,9 +1917,11 @@ pub fn main(init: std.process.Init) !void {
         allocator.destroy(chat_config);
     };
 
+    var keep_resident = false;
     {
         var settings = model_settings_mod.overrideFor(allocator, io, model_dir);
         defer settings.deinit(allocator);
+        keep_resident = settings.keep_resident orelse false;
         @import("host/registry/model_settings_apply.zig").applyModelSettings(config, chat_config, &settings, enable_mtp);
     }
     config.applyTokenizer(tok, chat_config.eos_token);
@@ -1974,6 +1980,7 @@ pub fn main(init: std.process.Init) !void {
         else
             try registry.registerStub(model_id, model_dir, null);
         try registry.setDefault(entry.id);
+        entry.keep_resident = keep_resident; // before serve: no other thread reads the entry yet
 
         // Ownership-transfer defer: registry takes ownership of
         // config/tok/chat_config IF the inference-thread load installed
@@ -2387,6 +2394,7 @@ fn runGgufServe(
     const gguf_bytes: ?u64 = if (std.Io.Dir.cwd().statFile(io, gguf_path, .{})) |st| st.size else |_| null;
     const entry = try registry.entryForFile(model_id, gguf_path, gguf_bytes);
     try registry.setDefault(entry.id);
+    entry.keep_resident = settings.keep_resident orelse false; // before serve: no other thread reads the entry yet
 
     // Once the inference thread hands the stub to the entry, the entry's deinit owns it.
     defer if (entry.config != null) {

@@ -25,7 +25,7 @@ pub fn declared(root: std.json.ObjectMap) bool {
 /// shards (read in place by the PLE gather) and activation scales (16-bit activations here).
 pub fn skipsAtLoad(key: []const u8) bool {
     // A dense MTP head can carry stacked experts. The plugin splits them after the rename.
-    if (std.mem.startsWith(u8, key, "mtp.")) {
+    if (std.mem.startsWith(u8, key, "mtp.") or std.mem.startsWith(u8, key, "language_model.mtp.")) {
         if (std.mem.endsWith(u8, key, ".mlp.experts.gate_up_proj") or std.mem.endsWith(u8, key, ".mlp.experts.down_proj")) return false;
     }
     return std.mem.indexOf(u8, key, ".mlp.experts.") != null or
@@ -1041,11 +1041,13 @@ test "ModelOpt banks: a clamped SwiGLU keeps the up scale apart, to scale up bef
 }
 
 test "ModelOpt Qwen4: keep stacked dense MTP experts for the plugin to split" {
-    const prefix = "mtp.layers.0.mlp.experts.";
-    try std.testing.expect(!skipsAtLoad(prefix ++ "gate_up_proj"));
-    try std.testing.expect(!skipsAtLoad(prefix ++ "down_proj"));
-    try std.testing.expect(skipsAtLoad(prefix ++ "0.gate_proj.weight"));
-    try std.testing.expect(skipsAtLoad(prefix ++ "0.up_proj.weight_scale_2"));
+    inline for (.{ "mtp.", "language_model.mtp." }) |head| {
+        const prefix = head ++ "layers.0.mlp.experts.";
+        try std.testing.expect(!skipsAtLoad(prefix ++ "gate_up_proj"));
+        try std.testing.expect(!skipsAtLoad(prefix ++ "down_proj"));
+        try std.testing.expect(skipsAtLoad(prefix ++ "0.gate_proj.weight"));
+        try std.testing.expect(skipsAtLoad(prefix ++ "0.up_proj.weight_scale_2"));
+    }
 
     const trunk = "model.language_model.layers.3.mlp.experts.";
     try std.testing.expect(skipsAtLoad(trunk ++ "gate_up_proj"));

@@ -6,6 +6,7 @@ const tokenizer_mod = @import("../../../sdk/tokenizer/tokenizer.zig");
 const request_mod = @import("../../../sdk/request/request.zig");
 const generation_settings = @import("../../api/generation_settings.zig");
 const chat_mod = @import("../chat.zig");
+const inkling_mod = @import("inkling.zig");
 const rp_mod = @import("../../../sdk/grammar/protocol.zig");
 const abi = @import("../../../abi/plugin.zig");
 const ModelConfig = @import("../../../sdk/config/model.zig").ModelConfig;
@@ -84,46 +85,70 @@ fn thinkBoundBudget(budget: i32) u32 {
 /// Arm a decode-time thinking bound for this request, or null when it cannot
 /// close a thought (thinking off, markers not atomic). `forced` is
 /// allocated; the caller frees it after generation.
-pub fn armThinkBound(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer, prompt_ids: []const u32, enable_thinking: bool, budget: i32) ?request_mod.ThinkBound {
+pub fn armThinkBound(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer, prompt_ids: []const u32, enable_thinking: bool, budget: i32, has_tools: bool) ?request_mod.ThinkBound {
     if (!enable_thinking or lm.transformer == null) return null;
     const is_ctrl = promptOpensCtrlThink(allocator, lm, tok, prompt_ids);
-    const markers = resolveThinkBoundMarkers(allocator, lm, tok, prompt_ids, is_ctrl) orelse {
+    const markers = resolveThinkBoundMarkers(allocator, lm, tok, prompt_ids, is_ctrl, has_tools) orelse {
         if (budget >= 0) log.info("  reasoning budget {d}: think markers are not atomic tokens, delivery cap only\n", .{budget});
         return null;
     };
     const opened = is_ctrl or promptOpensThink(allocator, lm, tok, prompt_ids);
     if (markers.opener == null and !opened) return null;
 
-    const stop_ids = tok.encode(allocator, THINK_BOUND_EARLY_STOP) catch return null;
-    defer allocator.free(stop_ids);
-    const sep_ids = tok.encode(allocator, "\n\n") catch return null;
-    defer allocator.free(sep_ids);
-    const forced = allocator.alloc(u32, stop_ids.len + 1 + sep_ids.len) catch return null;
-    @memcpy(forced[0..stop_ids.len], stop_ids);
-    forced[stop_ids.len] = markers.closer;
-    @memcpy(forced[stop_ids.len + 1 ..], sep_ids);
+    const forced = buildThinkBoundForced(allocator, tok, markers) orelse return null;
     if (budget >= 0) log.info("  reasoning budget {d}: enforced in-stream\n", .{budget});
     return .{ .budget = thinkBoundBudget(budget), .opener_id = markers.opener, .opener_next = markers.opener_next, .closer_id = markers.closer, .forced = forced, .in_think = opened };
 }
 
-const ThinkBoundMarkers = struct { opener: ?u32, opener_next: ?u32 = null, closer: u32 };
+fn buildThinkBoundForced(allocator: std.mem.Allocator, tok: *const Tokenizer, markers: ThinkBoundMarkers) ?[]u32 {
+    const stop_ids = tok.encode(allocator, THINK_BOUND_EARLY_STOP) catch return null;
+    defer allocator.free(stop_ids);
+    const sep_ids: []const u32 = if (markers.post_close_len > 0)
+        markers.post_close[0..markers.post_close_len]
+    else
+        tok.encode(allocator, "\n\n") catch return null;
+    defer if (markers.post_close_len == 0) allocator.free(sep_ids);
+    const forced = allocator.alloc(u32, stop_ids.len + 1 + sep_ids.len) catch return null;
+    @memcpy(forced[0..stop_ids.len], stop_ids);
+    forced[stop_ids.len] = markers.closer;
+    @memcpy(forced[stop_ids.len + 1 ..], sep_ids);
+    return forced;
+}
+
+const ThinkBoundMarkers = struct {
+    opener: ?u32,
+    opener_next: ?u32 = null,
+    closer: u32,
+    post_close: [2]u32 = undefined,
+    post_close_len: u8 = 0,
+};
 
 /// Pick the atomic opener/closer ids for `armThinkBound`: ctrl tags first,
-/// then Gemma 4's thought channel (which needs a confirming token), then K2
-/// marker closers and bare `<think>`.
+/// then Gemma 4's and Inkling's thought channels, then K2 marker closers
+/// and bare `<think>`.
 fn resolveThinkBoundMarkers(
     allocator: std.mem.Allocator,
     lm: *LoadedModel,
     tok: *const Tokenizer,
     prompt_ids: []const u32,
     is_ctrl: bool,
+    has_tools: bool,
 ) ?ThinkBoundMarkers {
     if (is_ctrl) {
         const closer = atomicTokenId(allocator, tok, chat_mod.CTRL_THINK_CLOSE) orelse return null;
         return .{ .opener = atomicTokenId(allocator, tok, chat_mod.CTRL_THINK_OPEN), .closer = closer };
     }
-    if (lm.chat_config) |cc| if (templateKind(cc.chat_template) == .gemma) if (gemmaThought(allocator, tok)) |m| {
-        return .{ .opener = m.opener, .opener_next = m.next, .closer = m.closer };
+    if (lm.chat_config) |cc| switch (templateKind(cc.chat_template)) {
+        .gemma => if (gemmaThought(allocator, tok)) |m| {
+            return .{ .opener = m.opener, .opener_next = m.next, .closer = m.closer };
+        },
+        .inkling => return inklingThought(allocator, tok, has_tools),
+        else => {},
+    };
+    if (lm.chat_config) |cc| if (std.mem.indexOf(u8, cc.chat_template, chat_mod.MISTRAL_THINK_OPEN) != null) {
+        if (atomicTokenId(allocator, tok, chat_mod.MISTRAL_THINK_CLOSE)) |closer| {
+            return .{ .opener = atomicTokenId(allocator, tok, chat_mod.MISTRAL_THINK_OPEN), .closer = closer };
+        }
     };
     const closer = promptOpenerMarkerCloser(allocator, lm, tok, prompt_ids) orelse
         atomicTokenId(allocator, tok, chat_mod.BARE_THINK_CLOSER) orelse return null;
@@ -141,6 +166,20 @@ fn gemmaThought(allocator: std.mem.Allocator, tok: *const Tokenizer) ?ChannelTho
     defer allocator.free(ids);
     if (ids.len != 2 or ids[0] != channel) return null;
     return .{ .opener = channel, .next = ids[1], .closer = closer };
+}
+
+/// Inkling thinks in `<|message_model|><|content_thinking|> ... <|end_message|>`. Without tools the forced
+/// tail commits `<|message_model|><|content_text|>` so the reply enters the text channel directly; with tools
+/// it stops at `<|message_model|>` so the model can still choose a tool call.
+fn inklingThought(allocator: std.mem.Allocator, tok: *const Tokenizer, has_tools: bool) ?ThinkBoundMarkers {
+    const opener = atomicTokenId(allocator, tok, inkling_mod.INKLING_THINKING_TAG) orelse return null;
+    const closer = atomicTokenId(allocator, tok, inkling_mod.INKLING_END_TAG) orelse return null;
+    const model_tag = atomicTokenId(allocator, tok, inkling_mod.INKLING_MODEL_TAG) orelse return null;
+    if (has_tools) {
+        return .{ .opener = opener, .closer = closer, .post_close = .{ model_tag, 0 }, .post_close_len = 1 };
+    }
+    const text_tag = atomicTokenId(allocator, tok, inkling_mod.INKLING_TEXT_TAG) orelse return null;
+    return .{ .opener = opener, .closer = closer, .post_close = .{ model_tag, text_tag }, .post_close_len = 2 };
 }
 
 /// The reasoning dialect a chat template speaks, by the marker only that dialect's template carries.
@@ -283,12 +322,21 @@ pub fn resolveReasoningProtocol(
                 proto.kind = .bare_think;
                 if (!proto.setCloser(chat_mod.CTRL_THINK_CLOSE)) return false;
             },
+            .mistral => {
+                proto.kind = .bare_think;
+                if (!proto.setCloser(chat_mod.MISTRAL_THINK_CLOSE)) return false;
+            },
             .none => {
-                const opener = templateThinkOpener(template) orelse return false;
-                proto.kind = if (std.mem.eql(u8, opener, rp_mod.BARE_THINK_OPENER)) .bare_think else .suffixed_think;
-                var closer_buf: [rp_mod.MAX_MARKER_BYTES]u8 = undefined;
-                const close = std.fmt.bufPrint(&closer_buf, "</{s}", .{opener[1..]}) catch return false;
-                if (!proto.setOpener(opener) or !proto.setCloser(close)) return false;
+                if (std.mem.indexOf(u8, template, chat_mod.MISTRAL_THINK_OPEN) != null and std.mem.indexOf(u8, template, chat_mod.MISTRAL_THINK_CLOSE) != null) {
+                    proto.kind = .bare_think;
+                    if (!proto.setOpener(chat_mod.MISTRAL_THINK_OPEN) or !proto.setCloser(chat_mod.MISTRAL_THINK_CLOSE)) return false;
+                } else {
+                    const opener = templateThinkOpener(template) orelse return false;
+                    proto.kind = if (std.mem.eql(u8, opener, rp_mod.BARE_THINK_OPENER)) .bare_think else .suffixed_think;
+                    var closer_buf: [rp_mod.MAX_MARKER_BYTES]u8 = undefined;
+                    const close = std.fmt.bufPrint(&closer_buf, "</{s}", .{opener[1..]}) catch return false;
+                    if (!proto.setOpener(opener) or !proto.setCloser(close)) return false;
+                }
             },
         }
     }
@@ -780,4 +828,130 @@ test "an absent reasoning budget arms an unreachable bound, a set one keeps its 
     try std.testing.expectEqual(@as(u32, std.math.maxInt(u32)), thinkBoundBudget(-1));
     try std.testing.expectEqual(@as(u32, 0), thinkBoundBudget(0));
     try std.testing.expectEqual(@as(u32, 2048), thinkBoundBudget(2048));
+}
+
+test "inkling think bound: commits text channel without tools, leaves tool choice open with tools, and refuses incomplete vocabs" {
+    // Inkling commits `<|message_model|><|content_text|>` when no tools are active, `<|message_model|>` with tools, never bare `</think>`.
+    const a = std.testing.allocator;
+    const addSpecial = struct {
+        fn put(tok: *Tokenizer, al: std.mem.Allocator, id: u32, text: []const u8) !void {
+            const dup = try al.dupe(u8, text);
+            tok.vocab.put(dup, id) catch |err| {
+                al.free(dup);
+                return err;
+            };
+            try tok.id_to_token.put(id, dup);
+            const special_dup = try al.dupe(u8, text);
+            tok.special_tokens.put(special_dup, id) catch |err| {
+                al.free(special_dup);
+                return err;
+            };
+        }
+    }.put;
+
+    var tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    defer tok.deinit();
+    for (tok.byte_to_unicode, 0..) |cp, byte| {
+        const b: u8 = @intCast(byte);
+        try tok.unicode_to_byte.put(cp, b);
+        var ubuf: [4]u8 = undefined;
+        const ulen = std.unicode.utf8Encode(cp, &ubuf) catch unreachable;
+        const s = try a.dupe(u8, ubuf[0..ulen]);
+        tok.vocab.put(s, @intCast(byte)) catch |err| {
+            a.free(s);
+            return err;
+        };
+        try tok.id_to_token.put(@intCast(byte), s);
+    }
+    const MODEL_ID: u32 = 200001;
+    const TEXT_ID: u32 = 200004;
+    const THINK_ID: u32 = 200008;
+    const END_ID: u32 = 200010;
+    try addSpecial(&tok, a, MODEL_ID, inkling_mod.INKLING_MODEL_TAG);
+    try addSpecial(&tok, a, TEXT_ID, inkling_mod.INKLING_TEXT_TAG);
+    try addSpecial(&tok, a, THINK_ID, inkling_mod.INKLING_THINKING_TAG);
+    try addSpecial(&tok, a, END_ID, inkling_mod.INKLING_END_TAG);
+
+    var cc = chat_mod.ChatConfig{
+        .chat_template = "{{ '<|message_model|><|content_thinking|>x<|end_message|>' }}",
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = a,
+    };
+    var lm = LoadedModel{
+        .allocator = a,
+        .id = "inkling-test",
+        .path = "",
+        .bytes_on_disk = null,
+        .arch_hint = "",
+        .config = null,
+        .weights = null,
+        .transformer = null,
+        .tokenizer = null,
+        .chat_config = &cc,
+        .vision_encoder = null,
+        .drafter = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .unloaded,
+        .error_name = null,
+    };
+
+    // Without tools: forced tail closes the thought and commits `<|message_model|><|content_text|>`.
+    const plain_markers = resolveThinkBoundMarkers(a, &lm, &tok, &.{}, false, false) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(?u32, THINK_ID), plain_markers.opener);
+    try std.testing.expectEqual(@as(?u32, null), plain_markers.opener_next);
+    try std.testing.expectEqual(END_ID, plain_markers.closer);
+    try std.testing.expectEqual(@as(u8, 2), plain_markers.post_close_len);
+    try std.testing.expectEqualSlices(u32, &.{ MODEL_ID, TEXT_ID }, plain_markers.post_close[0..plain_markers.post_close_len]);
+
+    const plain_forced = buildThinkBoundForced(a, &tok, plain_markers) orelse return error.TestUnexpectedResult;
+    defer a.free(plain_forced);
+    try std.testing.expect(plain_forced.len >= 4);
+    try std.testing.expectEqualSlices(u32, &.{ END_ID, MODEL_ID, TEXT_ID }, plain_forced[plain_forced.len - 3 ..]);
+
+    // Decoded forced sequence splits cleanly into reasoning and visible content with zero leaked markers.
+    var seq = std.ArrayList(u32).empty;
+    defer seq.deinit(a);
+    try seq.appendSlice(a, &.{ MODEL_ID, THINK_ID, 'A', 'B' });
+    try seq.appendSlice(a, plain_forced);
+    try seq.appendSlice(a, &.{ 'O', 'K', END_ID });
+    const decoded = try tok.decode(a, seq.items, false);
+    defer a.free(decoded);
+    const split = inkling_mod.splitInklingChannels(decoded) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(split.reasoning_content != null);
+    try std.testing.expect(std.mem.startsWith(u8, split.reasoning_content.?, "AB"));
+    try std.testing.expectEqualStrings("OK", split.content);
+
+    // With tools: forced tail stops at `<|message_model|>` so tool invocation remains available.
+    const tool_markers = resolveThinkBoundMarkers(a, &lm, &tok, &.{}, false, true) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u8, 1), tool_markers.post_close_len);
+    try std.testing.expectEqualSlices(u32, &.{MODEL_ID}, tool_markers.post_close[0..tool_markers.post_close_len]);
+    const tool_forced = buildThinkBoundForced(a, &tok, tool_markers) orelse return error.TestUnexpectedResult;
+    defer a.free(tool_forced);
+    try std.testing.expect(tool_forced.len >= 3);
+    try std.testing.expectEqualSlices(u32, &.{ END_ID, MODEL_ID }, tool_forced[tool_forced.len - 2 ..]);
+
+    // Missing `<|content_text|>` refuses the plain text tail while still allowing the tool-enabled tail.
+    var no_text = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    defer no_text.deinit();
+    try addSpecial(&no_text, a, MODEL_ID, inkling_mod.INKLING_MODEL_TAG);
+    try addSpecial(&no_text, a, THINK_ID, inkling_mod.INKLING_THINKING_TAG);
+    try addSpecial(&no_text, a, END_ID, inkling_mod.INKLING_END_TAG);
+    try std.testing.expect(resolveThinkBoundMarkers(a, &lm, &no_text, &.{}, false, false) == null);
+    try std.testing.expect(resolveThinkBoundMarkers(a, &lm, &no_text, &.{}, false, true) != null);
+
+    // Missing `<|message_model|>` refuses both paths even when bare `</think>` exists in the vocab.
+    var incomplete = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    defer incomplete.deinit();
+    try addSpecial(&incomplete, a, THINK_ID, inkling_mod.INKLING_THINKING_TAG);
+    try addSpecial(&incomplete, a, END_ID, inkling_mod.INKLING_END_TAG);
+    try addSpecial(&incomplete, a, 200099, chat_mod.BARE_THINK_CLOSER);
+    try std.testing.expect(resolveThinkBoundMarkers(a, &lm, &incomplete, &.{}, false, false) == null);
+    try std.testing.expect(resolveThinkBoundMarkers(a, &lm, &incomplete, &.{}, false, true) == null);
 }

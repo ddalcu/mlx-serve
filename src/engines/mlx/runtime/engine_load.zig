@@ -21,7 +21,6 @@ const availForLoad = @import("preflight.zig").availForLoad;
 const memInsufficientForLoad = @import("preflight.zig").memInsufficientForLoad;
 const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
 const AneSettings = @import("../../ane/engine.zig").Settings;
-const outside = @import("../../../host/plugins/loader.zig");
 const owner = @import("../../../host/registry/served_context.zig");
 const gguf_pick = @import("../../../sdk/quant/gguf/engine_pick.zig");
 
@@ -64,10 +63,9 @@ pub fn loadGguf(sch: *Scheduler, params: anytype, route: GgufRoute) !void {
     if (scheduler_mod.hot_cache_budget_invalidate) |f| f();
 }
 
-/// A model an outside engine plugin names (`loader.engineFor`): its probe, its bill against what fits, then open and
-/// install as the Neural Engine's models are. The engine runs its own runtime on its own thread and never calls MLX.
-pub fn loadOutside(sch: *Scheduler, params: anytype, p: *const outside.Plugin) !void {
-    const t: *const abi.Engine = @ptrCast(@alignCast(p.manifest.table));
+/// A model an outside engine plugin names (`loader.engineFor`), or Sushi's: its probe, its bill against what fits, then
+/// open and install as the Neural Engine's models are. The engine runs its own runtime on its own thread and never calls MLX.
+pub fn loadOutside(sch: *Scheduler, params: anytype, name: []const u8, kind: Kind, t: *const abi.Engine) !void {
     const gpa = sch.allocator;
     const cfg_path = try std.fs.path.join(gpa, &.{ params.model_dir, "config.json" });
     defer gpa.free(cfg_path);
@@ -75,7 +73,7 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, p: *const outside.Plugin) !
     defer gpa.free(cfg);
     var v: abi.Verdict = .{};
     if (!t.probe(.of(params.model_dir), .of(cfg), &v)) {
-        log.err("[plugin] {s} refuses {s}: {s}\n", .{ p.name(), params.model_dir, v.why.slice() });
+        log.err("[plugin] {s} refuses {s}: {s}\n", .{ name, params.model_dir, v.why.slice() });
         return error.EngineProbeRefused;
     }
     const host = served_mod.loadHost(sch);
@@ -83,7 +81,7 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, p: *const outside.Plugin) !
     var need: u64 = 0;
     const bill = t.load_bytes(&o, &need);
     if (bill.code != .ok) {
-        log.err("[plugin] {s} cannot bill {s}: {s}\n", .{ p.name(), params.model_dir, bill.why.slice() });
+        log.err("[plugin] {s} cannot bill {s}: {s}\n", .{ name, params.model_dir, bill.why.slice() });
         return error.EngineProbeRefused;
     }
     makeRoomInRam(sch, params.entry.id, need);
@@ -91,10 +89,10 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, p: *const outside.Plugin) !
     const spec: Served.Spec = .{ .model_dir = params.model_dir, .model_type = params.config.model_type, .max_concurrent = sch.queue_cap, .config_json = cfg };
     var at = spec;
     // The engine's own window is its to say: no model maximum of ours to check it against.
-    at.context = try decideEngineContext(params, t, spec, 0, .outside);
-    const s = try Served.openTable(gpa, .plugin, t, at, &params.entry.load_progress, &sch.engine_gauges, sch.metrics);
+    at.context = openContext(kind, try decideEngineContext(params, t, spec, 0, .outside), params.entry.served.source);
+    const s = try Served.openTable(gpa, kind, t, at, &params.entry.load_progress, &sch.engine_gauges, sch.metrics);
     errdefer s.close();
-    log.info("[plugin] {s} serves {s}\n", .{ p.name(), params.entry.id });
+    log.info("[plugin] {s} serves {s}\n", .{ name, params.entry.id });
     try confirmEngineContext(params, s);
     if (s.chatTemplate()) |tmpl| {
         const cc = params.chat_config;
@@ -141,6 +139,13 @@ fn decideEngineContext(params: anytype, t: *const abi.Engine, spec: Served.Spec,
         return error.ContextUnservable;
     }
     return if (!r.manual() and r.tokens == r.runtime_limit) 0 else r.tokens;
+}
+
+/// What an outside engine opens at. Sushi reserves an explicit context up front, out of its expert cache (a 1M one
+/// leaves a quarter of the experts on SSD): only a per-model `ctx_size` asks it for one, and a launch `--ctx-size`
+/// stays the host's cap, clamped to what Sushi opens (`confirmEngineContext`).
+fn openContext(kind: Kind, decided: u32, source: owner.Source) u32 {
+    return if (kind == .sushi and source != .model_setting) 0 else decided;
 }
 
 /// The window the engine opened, through the owner: more than the record is kept (the host enforces the record),
@@ -288,4 +293,10 @@ test "an engine that opens less than a per-model ctx_size fails the load by name
     const flag = owner.confirm(owner.decide(.{ .launch_ctx = 8192, .runtime_limit = null, .runtime = .outside }), 4096, "example engine");
     try testing.expectEqual(@as(?u32, 4096), flag.advertised());
     try testing.expectEqual(owner.Source.launch_flag_clamped, flag.source);
+}
+
+test "Sushi opens at its own window unless the model's ctx_size asks for one" {
+    try std.testing.expectEqual(@as(u32, 0), openContext(.sushi, 1 << 20, .launch_flag));
+    try std.testing.expectEqual(@as(u32, 65536), openContext(.sushi, 65536, .model_setting));
+    try std.testing.expectEqual(@as(u32, 1 << 20), openContext(.plugin, 1 << 20, .launch_flag));
 }

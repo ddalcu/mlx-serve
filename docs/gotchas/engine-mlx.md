@@ -1374,6 +1374,17 @@ Defect: with the round policy on, novel text decoded below serial and `skipped=0
 round-cost cell that one slow tick moved 16.4 → 27.1 ms. Fix: `dflash_policy.PlainCost`, learned from the request's
 own consecutive ticks, moving at most a quarter per sample.
 
+### A sticky yield gate dropped the code that followed a prose opening
+Defect: Muse-Glimmer 1.5 with Meta's DFlash2 assistant ran a reply that explains, then codes, at 0.9-1.0x of serial
+(the code alone: 3.9x). Cause: the fixed-block gate averages from the request's start, trips during the prose and stays
+off, and plain rounds do not extend the assistant's context. Fix: Muse runs the round policy (its probes draft again
+once the code starts: 2.0-2.2x) with `dflash_whole_block`, since the policy's GLM row ladder trimmed rows a dense
+wide lane gets free (-9% on code) and its copy rounds, sized for a weak drafter, took 8-15-token matches that landed
+41% against the assistant's block (the 16+ ones land 74-82%). The policy's 0.3 window then skipped prose that pays
+10-40% on an M5 Max (kept tokens come in bursts, so its median read below break-even): `Drafting.whole_block` skips only
+when a ~20-round average fails too. Guard: the whole-block arms of "the round policy runs plain rounds" and
+`Drafting.whole_block`. A drafter's A/B needs an explain-then-code prompt, not only code-only ones.
+
 ### A bare `@min` against a constant is a tiny integer
 Defect: a 15-draft copy chain SIGBUS'd the server silently. Cause: `@min(p.len, MAX_DRAFTS)` with a comptime 15 is
 `u4`, so `n + 2` overflowed (no check in ReleaseFast). Fix: type the result (`const n: usize = @min(…)`). A silent
@@ -1951,3 +1962,19 @@ Metal's ~5 s watchdog kills the buffer and Metal then ignores the process. Fix: 
 (`patches/mlx-gpu-waits-for-reads.patch`): before it encodes GPU work, `eval` waits on the host for the reads it has
 issued, so no command buffer waits on a disk. Reads stay lazy and parallel, decode issues none. Guard: `a GPU op on a
 tensor read slower than Metal's ~5 s watchdog waits for the read on the host` (`-Dslow-tests`).
+
+### Sushi hosted in the app ran at half the speed of Sushi alone
+Defect: an STQ pack on the bundled Sushi engine took 709 ms to a first token and decoded at 121 tok/s through the app,
+218 ms and 136 tok/s standalone. Cause: the host forwarded the app's launch `--ctx-size 1048576` to Sushi as an explicit
+context, which Sushi reserves up front: its expert cache fell from 384 to 288 slots a layer, so experts streamed from
+SSD every forward. Our MLX engine allocates KV as it goes, so the same flag costs it nothing. Fix:
+`engine_load.openContext` hands Sushi only a per-model `ctx_size`; the launch flag stays the host's cap, clamped to
+what Sushi opens. Guard: `Sushi opens at its own window unless the model's ctx_size asks for one`.
+
+## Qwen4 loaded four shards but ran on rank 0 alone
+
+The leader planned four 128-column slices of a 512-column expert. After `applyShard`, `lockstepTensor` checked
+whether 128 columns could split four ways into whole groups of 64. That failed and the leader omitted the
+collectives. A pair hid the bug because its 256 columns still divide by twice the group width.
+Use the validated shard size when binding the leader. Guard: `dist N-rank: Qwen4 stays in lockstep after the host
+applies its expert shard` (groups of two, four and eight, before and after sharding).
