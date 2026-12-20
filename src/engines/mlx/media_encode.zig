@@ -32,6 +32,16 @@ pub fn takeVisionLocked(sch: *Scheduler, batch: []*VisionEncodeRequest) usize {
     return n;
 }
 
+/// Move up to `batch.len` requests off `embed_queue`, oldest first; returns how many. Caller holds `queue_mu`.
+pub fn takeEmbedLocked(sch: *Scheduler, batch: []*EmbedRequest) usize {
+    var n: usize = 0;
+    while (n < batch.len and sch.embed_queue.items.len > 0) {
+        batch[n] = sch.embed_queue.orderedRemove(0);
+        n += 1;
+    }
+    return n;
+}
+
 /// Phase A4: encode one or more images on the inference thread. Mirrors the
 /// existing `processVisionImages` shape but writes the result into a request
 /// struct + signals done, so the conn thread (blocked in `encodeVision`)

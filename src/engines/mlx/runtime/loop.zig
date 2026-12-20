@@ -22,6 +22,7 @@ const EmbedRequest = @import("../media_encode.zig").EmbedRequest;
 const runVisionEncode = @import("../media_encode.zig").runVisionEncode;
 const takeVisionLocked = @import("../media_encode.zig").takeVisionLocked;
 const runEmbedRequest = @import("../media_encode.zig").runEmbedRequest;
+const takeEmbedLocked = @import("../media_encode.zig").takeEmbedLocked;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const Transformer = @import("../transformer.zig").Transformer;
 const MAX_BATCH_GROUP = @import("../scheduler.zig").MAX_BATCH_GROUP;
@@ -167,10 +168,7 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
             cleanup_n += 1;
         }
         vision_n = takeVisionLocked(sch, &vision_batch);
-        while (embed_n < embed_batch.len and sch.embed_queue.items.len > 0) {
-            embed_batch[embed_n] = sch.embed_queue.orderedRemove(0);
-            embed_n += 1;
-        }
+        embed_n = takeEmbedLocked(sch, &embed_batch);
         while (export_n < export_batch.len and sch.cache_export_queue.items.len > 0) {
             export_batch[export_n] = sch.cache_export_queue.orderedRemove(0);
             export_n += 1;

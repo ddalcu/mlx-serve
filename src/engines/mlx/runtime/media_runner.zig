@@ -24,6 +24,9 @@ const scheduler_mod = @import("../scheduler.zig");
 const VisionEncodeRequest = @import("../media_encode.zig").VisionEncodeRequest;
 const runVisionEncode = @import("../media_encode.zig").runVisionEncode;
 const takeVisionLocked = @import("../media_encode.zig").takeVisionLocked;
+const EmbedRequest = @import("../media_encode.zig").EmbedRequest;
+const runEmbedRequest = @import("../media_encode.zig").runEmbedRequest;
+const takeEmbedLocked = @import("../media_encode.zig").takeEmbedLocked;
 
 /// Chat's share of wall time while a media job runs: equal, so neither side starves.
 const GEN_CHAT_SHARE: f32 = 0.5;
@@ -148,6 +151,24 @@ fn runQueuedVision(sch: *Scheduler, comptime runOne: fn (*Scheduler, *VisionEnco
         sch.queue_mu.lockUncancelable(sch.io);
         defer sch.queue_mu.unlock(sch.io);
         n = takeVisionLocked(sch, &batch);
+    }
+    for (batch[0..n]) |req| runOne(sch, req);
+}
+
+/// An embedding request is one short forward on its model's own cache, never a slot's, so it runs at a
+/// chat prefill's chunk boundary instead of waiting out the prompt. Same limits as the encodes above.
+pub fn runQueuedEmbedAtBoundary(sch: *Scheduler) void {
+    runQueuedEmbed(sch, runEmbedRequest);
+}
+
+fn runQueuedEmbed(sch: *Scheduler, comptime runOne: fn (*Scheduler, *EmbedRequest) void) void {
+    if (sch.boundary_depth > 0 or media_progress.genYield().* != null) return;
+    var batch: [4]*EmbedRequest = undefined;
+    var n: usize = 0;
+    {
+        sch.queue_mu.lockUncancelable(sch.io);
+        defer sch.queue_mu.unlock(sch.io);
+        n = takeEmbedLocked(sch, &batch);
     }
     for (batch[0..n]) |req| runOne(sch, req);
 }
@@ -364,5 +385,39 @@ test "runQueuedVision: queued encodes run at a prefill chunk boundary, oldest fi
     runQueuedVision(&sch, Fake.run);
     try testing.expectEqual(@as(usize, 3), Fake.ran);
     try testing.expectEqual(@as(usize, 0), sch.vision_queue.items.len);
+    for (&reqs, 0..) |*r, i| try testing.expectEqual(r, Fake.order[i].?);
+}
+
+test "runQueuedEmbed: queued embeddings run at a prefill chunk boundary, oldest first, never nested" {
+    const Fake = struct {
+        var order: [3]?*EmbedRequest = .{ null, null, null };
+        var ran: usize = 0;
+        fn run(_: *Scheduler, req: *EmbedRequest) void {
+            order[ran] = req;
+            ran += 1;
+        }
+    };
+    var sch: Scheduler = undefined;
+    sch.allocator = testing.allocator;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.boundary_depth = 0;
+    sch.embed_queue = .empty;
+    defer sch.embed_queue.deinit(testing.allocator);
+    var reqs: [3]EmbedRequest = undefined;
+    for (&reqs) |*r| {
+        r.* = undefined;
+        try sch.embed_queue.append(testing.allocator, r);
+    }
+
+    sch.boundary_depth = 1;
+    runQueuedEmbed(&sch, Fake.run);
+    try testing.expectEqual(@as(usize, 0), Fake.ran);
+    try testing.expectEqual(@as(usize, 3), sch.embed_queue.items.len);
+
+    sch.boundary_depth = 0;
+    runQueuedEmbed(&sch, Fake.run);
+    try testing.expectEqual(@as(usize, 3), Fake.ran);
+    try testing.expectEqual(@as(usize, 0), sch.embed_queue.items.len);
     for (&reqs, 0..) |*r, i| try testing.expectEqual(r, Fake.order[i].?);
 }
