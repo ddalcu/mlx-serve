@@ -953,3 +953,12 @@ answers 503 `warming` while it is held. A warm-up starts only while the server i
 with or without a request of its own: a server busy from the moment it was ready would answer `warming` for good.
 Guards: `/health answers warming while start-up work is owed...`, `a warm-up owed after the load holds the start-up
 count...`, `a warm-up the server never leaves idle gives way...`, the qwen4 n-gram warm test.
+
+### A bare `--prefix-cache-mem 10` was ten bytes, and the hot cache kept nothing
+
+Defect: an agent session re-read its whole context on every step (`cached_tokens` 0 on every request) because the app's
+cache field held `10`. Cause: `parseSizeArg` read a bare number as bytes, so the budget was 0.00 MB, below any one entry,
+and only a per-request `[hot-cache] skipped oversized entry` line said so. Fix: a bare number is GB (`10B` is bytes),
+through the one parser in `cli.zig` that `--prefix-cache-mem`, `--prefix-cache-disk` and `--max-resident-mem` share; a
+product past `u64` is `InvalidSize`, not a wrap. Guards: `parseSizeArg: a number without a unit is GB`, `parseSizeArg: a
+malformed or overflowing size is refused`.

@@ -52,6 +52,8 @@ const logHttpResponse = @import("../http/respond.zig").logHttpResponse;
 const sendEnsureLoadedError = @import("../http/errors.zig").sendEnsureLoadedError;
 const sendErrorResponse = @import("../http/errors.zig").sendErrorResponse;
 const jsonEscape = @import("format.zig").jsonEscape;
+const effort_mod = @import("../chat/effort.zig");
+const resolveThinking = @import("../chat/reasoning/request.zig").resolveThinking;
 
 /// Which backend serves this entry — surfaced as `meta.engine` in /v1/models
 /// so the app's engine-aware Settings UI never has to INFER it from
@@ -268,6 +270,18 @@ pub fn renderModelEntry(
         defer caps.deinit(allocator);
         // Rides the capabilities slot: the row's format call is at std.fmt's 32-argument limit.
         try caps.appendSlice(allocator, supportedParamsPart(has_chat, has_reasoning));
+        // Issue #1852: a thinking row also names its distinct effort levels and the level a
+        // request that omits `reasoning_effort` renders — `resolveThinking` applies the same
+        // configured override as `resolveChatThinking` does on the request path. The default is
+        // the bare-request read (no tools): `on_with_tools` families report their off arm.
+        if (has_reasoning) {
+            const gen = @import("sampling.zig").requestProfile(io, entry);
+            const thinking = resolveThinking(gen, null, null, config.defaultEnableThinking(false), -1);
+            if (try effort_mod.reasoningLevelsPart(allocator, chat_config.chat_template, if (thinking.effort) |e| e.effort else null, thinking.enable)) |levels| {
+                defer allocator.free(levels);
+                try caps.appendSlice(allocator, levels);
+            }
+        }
         // A model that speaks answers in audio too (`modalities` on chat, `/v1/audio/speech` in its voices).
         const speech_part = if (config.speech() != null) blk: {
             const voices = try speech_api.voicesJson(allocator);
@@ -1428,6 +1442,9 @@ test "an unloaded row carries its agent budget, media modality and engines" {
     var stub_tools = false;
     for ((cp.value.object.get("supported_parameters") orelse return error.TestMissingSupportedParameters).array.items) |p| stub_tools = stub_tools or std.mem.eql(u8, p.string, "tools");
     try testing.expect(stub_tools);
+    // Reasoning stays load-gated: the stub cannot know the template's effort vocabulary.
+    try testing.expect(cp.value.object.get("reasoning_efforts") == null);
+    try testing.expect(cp.value.object.get("reasoning_default") == null);
 
     try refreshStubs(a, io, reg);
 
@@ -1803,4 +1820,76 @@ test "model queue: only the limited entry advertises a cap, loaded or not" {
         try testing.expect(meta.contains("max_concurrent"));
         try testing.expectEqual(16, meta.get("max_concurrent").?.integer);
     }
+}
+
+test "reasoning efforts: a loaded thinking row lists its distinct levels and the resolved default (issue #1852)" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const fields = struct {
+        fn of(alloc: std.mem.Allocator, runtime_io: std.Io, entry: *LoadedModel, want_efforts: ?[]const []const u8, want_default: ?[]const u8) !void {
+            const json = try renderModelEntry(alloc, runtime_io, entry, null);
+            defer alloc.free(json);
+            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+            defer parsed.deinit();
+            const row = parsed.value.object;
+            const efforts = row.get("reasoning_efforts") orelse {
+                try testing.expect(want_efforts == null);
+                try testing.expect(row.get("reasoning_default") == null);
+                return;
+            };
+            const got = efforts.array.items;
+            try testing.expectEqual(want_efforts.?.len, got.len);
+            for (want_efforts.?, got) |w, g| try testing.expectEqualStrings(w, g.string);
+            try testing.expectEqualStrings(want_default.?, row.get("reasoning_default").?.string);
+        }
+    }.of;
+
+    // The default resolve reads the global generation-settings file too: keep it out of this test.
+    const saved_gen = @import("sampling.zig").g_generation_settings.settings;
+    @import("sampling.zig").g_generation_settings.settings = .{};
+    defer {
+        @import("sampling.zig").g_generation_settings.settings.deinit();
+        @import("sampling.zig").g_generation_settings.settings = saved_gen;
+    }
+
+    var config = model_mod.ModelConfig{ .model_type = "qwen3_5", .max_position_embeddings = 32768, .gen_enable_thinking = true };
+    var chat_config = chat_mod.ChatConfig{ .chat_template = "{{ messages }}<think>{% set e = reasoning_effort|default('xhigh') %}", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    var ready = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "m", .path = "/m/x", .state = .ready, .config = &config, .chat_config = &chat_config, .refcount = std.atomic.Value(u32).init(0) });
+
+    // Qwen3.8's vocabulary: high/xhigh/max collapse to xhigh; our omitted-effort default is low.
+    try fields(a, io, &ready, &.{ "low", "medium", "xhigh" }, "low");
+
+    // A thinking-off default emits the client's off word, "none" (not the family's
+    // "off" — sending that back would resolve thinking on).
+    chat_config.chat_template = "{{ messages }}<think>['xhigh', 'high', 'low', 'off']";
+    config.gen_enable_thinking = false;
+    try fields(a, io, &ready, &.{ "low", "high", "xhigh" }, "none");
+    config.gen_enable_thinking = true;
+    try fields(a, io, &ready, &.{ "low", "high", "xhigh" }, "high");
+
+    // A configured effort rule is the level a bare request renders — the request path's
+    // resolveChatThinking reads the same profile.
+    chat_config.chat_template = "{{ messages }}<think>{% set e = reasoning_effort|default('xhigh') %}";
+    {
+        const pin =
+            \\{"/m/x": {"generation_defaults": {"reasoning_effort": {"value": "high"}}}}
+        ;
+        const saved = request_model.g_model_aliases.settings;
+        request_model.g_model_aliases.settings = try model_settings_mod.parse(a, pin);
+        defer {
+            request_model.g_model_aliases.settings.deinit();
+            request_model.g_model_aliases.settings = saved;
+        }
+        try fields(a, io, &ready, &.{ "low", "medium", "xhigh" }, "xhigh");
+    }
+
+    // A thinking template that never reads `reasoning_effort` (Gemma 4, Qwen3.5) takes no level.
+    chat_config.chat_template = "{{ messages }}{% if enable_thinking %}<think>{% endif %}";
+    try fields(a, io, &ready, null, null);
+
+    // A non-thinking chat row omits both fields; an encoder row too.
+    chat_config.chat_template = "{{ messages }}";
+    try fields(a, io, &ready, null, null);
+    config.is_encoder_only = true;
+    try fields(a, io, &ready, null, null);
 }

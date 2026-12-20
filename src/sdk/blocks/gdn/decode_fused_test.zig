@@ -774,11 +774,12 @@ test "gdn_decode.recurSeqFold: a threadgroup the GPU refuses declines cleanly, a
     try std.testing.expect(gdn_decode.foldDeclined(2));
     try std.testing.expect(!gdn_decode.foldProven(2));
     try std.testing.expect(!mlx.errorPending());
-    // Back at 1024 the fold runs and is still bit-identical after the refused dispatch.
+    // Back at 1024 the dispatch reaches a clean verdict (this GPU's thread limit decides which), and where
+    // the fold runs it is still bit-identical after the refused dispatch.
     gdn_decode.fold_nt_override = null;
     try gdnDecodeFoldParityCase(s, .bfloat16, .bfloat16, 2, 8, 2, false);
-    try std.testing.expect(!gdn_decode.foldDeclined(2));
-    try std.testing.expect(gdn_decode.foldProven(2));
+    try std.testing.expect(gdn_decode.foldProven(2) or gdn_decode.foldDeclined(2));
+    try std.testing.expect(!mlx.errorPending());
 }
 
 fn gdnDecodeFoldParityCase(s: mlx.mlx_stream, dt: mlx.mlx_dtype, st: mlx.mlx_dtype, hk: c_int, hv: c_int, t_len: c_int, swish: bool) !void {
@@ -915,11 +916,12 @@ test "gdn_decode: recurSeqFold and recurSeq decline inputs whose width the kerne
         .eps = eps_arr,
         .signs = .{ .ctx = null },
     };
-    // Control: the well-formed inputs engage both kernels.
+    // Control: the well-formed inputs engage both kernels, the fold where this GPU runs its threadgroup.
     const ok = (try gdn_decode.recurSeq(g, t_len, good, s)) orelse return error.RecurSeqDeclined;
     inline for (.{ ok.y, ok.conv_state, ok.ssm_state, ok.state_seq }) |a| _ = mlx.mlx_array_free(a);
-    const okf = (try gdn_decode.recurSeqFold(g, t_len, good, false, s)) orelse return error.FoldDeclined;
-    inline for (.{ okf.gated, okf.conv_state, okf.ssm_state, okf.state_seq, okf.conv_input }) |a| _ = mlx.mlx_array_free(a);
+    if (try gdn_decode.recurSeqFold(g, t_len, good, false, s)) |okf| {
+        inline for (.{ okf.gated, okf.conv_state, okf.ssm_state, okf.state_seq, okf.conv_input }) |a| _ = mlx.mlx_array_free(a);
+    } else if (!gdn_decode.foldDeclined(t_len)) return error.FoldDeclined;
 
     // z one column wide ([1,2,1025]): row 1 would start at row 0's extra column.
     var bad = good;

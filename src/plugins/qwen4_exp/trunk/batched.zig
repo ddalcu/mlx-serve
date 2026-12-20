@@ -128,7 +128,7 @@ pub fn forwardMoeBatchedRows(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []con
         .vision_embeddings = null,
         .batch_slots = ctxs,
         .batch_rope_offsets = rope_offset_arr,
-        .ple_defer = true,
+        .ple_defer = !self.hasStreamedExperts(),
     };
     // Persistent verify keeps captures on `ssm_group.layers` until `ssmGroupFlushVerifyRollback`;
     // non-persistent verify splits them into slots and frees the temporary merged captures.
