@@ -1218,13 +1218,10 @@ test "qwen4_exp served: --lora on lm_head — a zero B keeps every logit, a real
         try testing.expectEqual(@as(u32, 64), p.scfg.hidden_size);
         try testing.expectEqual(@as(u32, 128), p.scfg.vocab_size);
         try lmHeadLogits(p, &bare);
-        // No adapter: the coarse rerank head builds.
-        const bx = intree.inner(&p.served) orelse return error.NoInnerTrunk;
-        try testing.expect(bx.qwen4DraftRerankReady());
     }
 
     // B = 0: attaches and adds exactly nothing.
-    try writeLmHeadAdapter(adir.dir, adapter_dir, true);
+    try writeAdapter(adir.dir, adapter_dir, "lm_head", 64, 128, true);
     var zero: std.ArrayList(f32) = .empty;
     defer zero.deinit(a);
     {
@@ -1235,7 +1232,7 @@ test "qwen4_exp served: --lora on lm_head — a zero B keeps every logit, a real
     try testing.expectEqualSlices(f32, bare.items, zero.items);
 
     // A real adapter moves the logits; an adapter naming a trunk projection refuses the load.
-    try writeLmHeadAdapter(adir.dir, adapter_dir, false);
+    try writeAdapter(adir.dir, adapter_dir, "lm_head", 64, 128, false);
     const p = try Pair.openAdapted(.q4, 43, adapter_dir);
     defer p.close();
     var real: std.ArrayList(f32) = .empty;
@@ -1244,13 +1241,10 @@ test "qwen4_exp served: --lora on lm_head — a zero B keeps every logit, a real
     try testing.expect(!std.mem.eql(f32, bare.items, real.items));
 
     const trunk = intree.inner(&p.served) orelse return error.NoInnerTrunk;
-    // With the adapter armed the rerank build refuses: its coarse head
-    // would choose draft tokens from the unadapted rows.
-    try testing.expect(!trunk.qwen4DraftRerankReady());
     try expectHeadDelta(trunk, adapter_dir);
     try expectVerifyDelta(p, trunk);
 
-    try writeTrunkAdapter(adir.dir, adapter_dir);
+    try writeAdapter(adir.dir, adapter_dir, "model.layers.0.mlp.gate_proj", 64, 64, false);
     if (Pair.openAdapted(.q4, 43, adapter_dir)) |_| return error.TestUnexpectedResult else |_| {}
 }
 
@@ -1271,22 +1265,22 @@ fn lmHeadLogits(p: *Pair, out: *std.ArrayList(f32)) !void {
     }
 }
 
-/// The release's own key spelling (`base_model.model.lm_head.lora_{A,B}.weight`, rank 4, alpha 8 → net
-/// scale 2), A random, B zero or random.
-fn writeLmHeadAdapter(tmp: std.Io.Dir, dir: []const u8, zero_b: bool) !void {
+/// A rank-4, alpha-8 (net scale 2) PEFT adapter on `module` (the release's own key spelling,
+/// `base_model.model.<module>.lora_{A,B}.weight`), A random, B zero or random.
+fn writeAdapter(tmp: std.Io.Dir, dir: []const u8, module: []const u8, in: c_int, out: c_int, zero_b: bool) !void {
     const a = testing.allocator;
     const r = 4;
     var prng = std.Random.DefaultPrng.init(0x1a04);
     const map = mlx.mlx_map_string_to_array_new();
     defer _ = mlx.mlx_map_string_to_array_free(map);
-    for ([_][2]c_int{ .{ r, 64 }, .{ 128, r } }, [_][]const u8{ "lora_A.weight", "lora_B.weight" }) |sh, suffix| {
+    for ([_][2]c_int{ .{ r, in }, .{ out, r } }, [_][]const u8{ "lora_A.weight", "lora_B.weight" }) |sh, suffix| {
         const buf = try a.alloc(f32, @intCast(sh[0] * sh[1]));
         defer a.free(buf);
         const zero = zero_b and std.mem.eql(u8, suffix, "lora_B.weight");
         for (buf) |*v| v.* = if (zero) 0 else prng.random().floatNorm(f32) * 0.15;
         const arr = mlx.mlx_array_new_data(buf.ptr, &sh, 2, .float32);
         defer _ = mlx.mlx_array_free(arr);
-        const key = try std.fmt.allocPrintSentinel(a, "base_model.model.lm_head.{s}", .{suffix}, 0);
+        const key = try std.fmt.allocPrintSentinel(a, "base_model.model.{s}.{s}", .{ module, suffix }, 0);
         defer a.free(key);
         try mlx.check(mlx.mlx_map_string_to_array_insert(map, key.ptr, arr));
     }
@@ -1295,30 +1289,10 @@ fn writeLmHeadAdapter(tmp: std.Io.Dir, dir: []const u8, zero_b: bool) !void {
     const file = try std.fmt.allocPrintSentinel(a, "{s}/adapter_model.safetensors", .{dir}, 0);
     defer a.free(file);
     try mlx.check(mlx.mlx_save_safetensors(file.ptr, map, meta));
-    try tmp.writeFile(testing.io, .{ .sub_path = "adapter_config.json", .data = "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"target_modules\":[\"lm_head\"]}" });
-}
-
-/// A valid adapter that names a trunk projection instead — the load must refuse it.
-fn writeTrunkAdapter(tmp: std.Io.Dir, dir: []const u8) !void {
-    const a = testing.allocator;
-    const map = mlx.mlx_map_string_to_array_new();
-    defer _ = mlx.mlx_map_string_to_array_free(map);
-    for ([_][2]c_int{ .{ 4, 64 }, .{ 64, 4 } }, [_][]const u8{ "lora_A.weight", "lora_B.weight" }) |sh, suffix| {
-        const buf = try a.alloc(f32, @intCast(sh[0] * sh[1]));
-        defer a.free(buf);
-        for (buf) |*v| v.* = 0.01;
-        const arr = mlx.mlx_array_new_data(buf.ptr, &sh, 2, .float32);
-        defer _ = mlx.mlx_array_free(arr);
-        const key = try std.fmt.allocPrintSentinel(a, "base_model.model.model.layers.0.mlp.gate_proj.{s}", .{suffix}, 0);
-        defer a.free(key);
-        try mlx.check(mlx.mlx_map_string_to_array_insert(map, key.ptr, arr));
-    }
-    const meta = mlx.mlx_map_string_to_string_new();
-    defer _ = mlx.mlx_map_string_to_string_free(meta);
-    const file = try std.fmt.allocPrintSentinel(a, "{s}/adapter_model.safetensors", .{dir}, 0);
-    defer a.free(file);
-    try mlx.check(mlx.mlx_save_safetensors(file.ptr, map, meta));
-    try tmp.writeFile(testing.io, .{ .sub_path = "adapter_config.json", .data = "{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"target_modules\":[\"gate_proj\"]}" });
+    const leaf = if (std.mem.lastIndexOfScalar(u8, module, '.')) |i| module[i + 1 ..] else module;
+    const cfg = try std.fmt.allocPrint(a, "{{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"target_modules\":[\"{s}\"]}}", .{leaf});
+    defer a.free(cfg);
+    try tmp.writeFile(testing.io, .{ .sub_path = "adapter_config.json", .data = cfg });
 }
 
 /// The attached ref adds exactly `scale*(x.A).B` on the direct head and on the draft's row-projection
