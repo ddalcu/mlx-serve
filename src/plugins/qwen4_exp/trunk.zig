@@ -25,6 +25,7 @@ const AttnDqCopy = @import("../../sdk/blocks/attention/decode_attn_quant.zig").A
 const QkAngleSlot = @import("../../sdk/blocks/rope/qk_norm_rope.zig").QkAngleSlot;
 const DtypeCastCache = @import("../../mlx/dtype.zig").DtypeCastCache;
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
+const lora = @import("../../sdk/weights/lora.zig");
 const Outside = @import("outside.zig").Outside;
 const outside_quant = @import("../../sdk/quant/outside.zig");
 const moe_block = @import("../../sdk/bases/blocks/moe.zig");
@@ -44,6 +45,10 @@ pub const Trunk = struct {
     lm_head_w: mlx.mlx_array,
     lm_head_s: mlx.mlx_array,
     lm_head_b: mlx.mlx_array,
+    /// A `--lora` adapter on the output projection, served unfused: `lora.delta` on the head's input
+    /// at every projection site — the joined vocabulary verify and the MTP draft head read the same
+    /// adjusted logits. `no_ref` when the launch names none.
+    lm_head_lora: lora.Ref = lora.no_ref,
     /// A ternary 2-bit pack: its projections read the 2-bit kernels (`trunk/linear.zig` `qmatmul`).
     ternary_2bit: bool = false,
     moe_layers: []MoeLayerWeights,
@@ -448,6 +453,8 @@ pub const Trunk = struct {
 
     pub fn deinit(self: *Trunk) void {
         self.w8a8.deinit(self.allocator);
+        if (self.lm_head_lora.at.ctx != null) _ = mlx.mlx_array_free(self.lm_head_lora.at);
+        if (self.lm_head_lora.bt.ctx != null) _ = mlx.mlx_array_free(self.lm_head_lora.bt);
         if (self.verify_joined_logits.ctx != null) _ = mlx.mlx_array_free(self.verify_joined_logits);
         lane_qmm.release(@intFromPtr(self));
         inline for (.{ self.compiled_moe_routing, self.compiled_gdn_gate, self.compiled_hc_silu, self.compiled_hc_mix, self.compiled_hc_inj, self.compiled_hc_write, self.compiled_ple_gvn, self.compiled_ple_tail, self.compiled_moe_shared_tail }) |c| {

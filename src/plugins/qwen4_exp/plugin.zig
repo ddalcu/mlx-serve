@@ -33,6 +33,7 @@ const bill_mod = @import("bill.zig");
 const fixture = @import("fixture.zig");
 const toModelConfig = @import("model_config.zig").toModelConfig;
 const trunk_load = @import("trunk_load.zig");
+const lora = @import("../../sdk/weights/lora.zig");
 const distributed = @import("../../engines/mlx/cluster/distributed.zig");
 const lmHeadMxfp8On = @import("../../sdk/quant/mxfp8.zig").lmHeadMxfp8On;
 pub const config = @import("config.zig");
@@ -333,9 +334,30 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         log.info("[qwen4-w8a8] declined by model layout, device, settings or memory budget\n", .{});
     }
     m.trunk.prepare();
+    if (lora.launchFor(ctx.model_dir.slice()).any()) try attachLmHeadLora(m, ctx.model_dir.slice());
     m.split = BufferSplit.of(ctx.host, command_buffer_mb);
     if (armed) |a| try m.trunk.armGlp(a);
     return m;
+}
+
+/// The launch's `--lora` adapter on `lm_head`, served unfused: the only projection `qwen4_exp`
+/// takes (`--lora-module` is refused, as on `qwen3_5`). The ref lives on the trunk, so every head
+/// site — decode, the joined vocabulary verify and the MTP draft — adds the same delta.
+fn attachLmHeadLora(m: *Model, model_dir: []const u8) !void {
+    var at = (try lora.LaunchAttach.open(model_dir, .qwen4_exp, .bfloat16, m.trunk.s)) orelse return;
+    defer at.deinit();
+    if (at.ad.file.find("lm_head")) |e| {
+        const sh_a = mlx.getShape(e.at);
+        const sh_b = mlx.getShape(e.bt);
+        if (sh_a[0] != m.cfg.hidden_size or sh_b[1] != m.cfg.vocab_size) {
+            log.err("[lora] {s}: lm_head A {any} / B {any} do not fit the projection [{d} -> {d}]\n", .{ model_dir, sh_a, sh_b, m.cfg.hidden_size, m.cfg.vocab_size });
+            return error.LoraShape;
+        }
+        at.taken += 1;
+        m.trunk.lm_head_lora = try lora.textRef(e.at, e.bt, null, 0, e.scale, .bfloat16, m.trunk.s);
+        at.n += 1;
+    }
+    try at.finish(model_dir);
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {

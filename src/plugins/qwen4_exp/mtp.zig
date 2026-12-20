@@ -1513,6 +1513,10 @@ pub fn qwen4BuildDraftRerank(self: *Trunk) bool {
     const m = &(self.qwen4_mtp orelse return false);
     if (m.rerank_tried) return m.rerank != null;
     m.rerank_tried = true;
+    // The coarse head rescales rows of lm_head_w gathered directly — an
+    // attached lm_head LoRA never reaches it (forward.zig applies the
+    // adapter in lmHeadProject only). Keep the full adapted readout.
+    if (self.lm_head_lora.at.ctx != null) return false;
     const io = std.Io.Threaded.global_single_threaded.io();
     const t0 = std.Io.Timestamp.now(io, .awake);
     const bits: u32 = @import("config.zig").QWEN4_DRAFT_HEAD_BITS;

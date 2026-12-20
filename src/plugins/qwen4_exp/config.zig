@@ -830,6 +830,9 @@ pub fn facts(c: *Config) abi.Parsed {
         .video = c.qwen_vision,
         // The launch's GLP vector steers every pass that runs the decoder layers (`glp.zig`).
         .glp = true,
+        // `--lora` serves an `lm_head` adapter unfused (`trunk.lm_head_lora`); trunk projections are
+        // not targets — an adapter naming one is refused at load (`UnknownAdapterModule`/`LoraUnmatched`).
+        .lora = true,
     };
     const s = &p.shell;
     s.* = .{
