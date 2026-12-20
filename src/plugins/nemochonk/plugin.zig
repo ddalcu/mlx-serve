@@ -234,6 +234,7 @@ pub fn forwardRows(
         const spliced = try spliceVisionRows(sc.out(emb), ids, media_3d, img_id, 0, 0, media_offset, sc.s);
         emb = try sc.keep(spliced);
     }
+    const f32_parts = tp.f32Parts(m.rank, emb);
     var r_streams = try wide.initStreams(sc, emb, cfg.num_residual_streams, cfg.residual_in_fp32);
 
     var stack_parts: [64]Array = undefined;
@@ -260,10 +261,10 @@ pub fn forwardRows(
 
         // 2. Mixer (GDP or DSA Sparse MQA).
         const partial = switch (blk.mixer) {
-            .gdp => |*gw| try gdp.forward(sc, cfg, gw, mixer_in, ops, caches, li, capture_verify, parts),
-            .dsa => |*dw| try dsa.forward(sc, cfg, spec, dw, mixer_in, ops, caches, li, positions, topk, parts),
+            .gdp => |*gw| try gdp.forward(sc, cfg, gw, mixer_in, ops, caches, li, capture_verify, parts, f32_parts),
+            .dsa => |*dw| try dsa.forward(sc, cfg, spec, dw, mixer_in, ops, caches, li, positions, topk, parts, f32_parts),
         };
-        const mixer_out = try tp.sum(m.rank, sc, partial);
+        const mixer_out = try tp.sum(m.rank, sc, partial, if (f32_parts) mixer_in else null);
         if (trace) |tr| if (bi < tr.mixer_outs.len) {
             tr.mixer_outs[bi] = sc.out(mixer_out);
         };
@@ -276,7 +277,8 @@ pub fn forwardRows(
             .none => {},
             .dense => |*df| {
                 const ffn_in = try wide.readNormed(sc, r_streams, &blk.ffn_conn.readout, blk.ffn_norm, cfg.rms_norm_eps);
-                const ffn_out = try tp.sum(m.rank, sc, try moe.forwardDense(sc, df, ffn_in, cfg.activation_tanh_clamp_scale));
+                const dense = try moe.forwardDense(sc, df, ffn_in, cfg.activation_tanh_clamp_scale, f32_parts);
+                const ffn_out = try tp.sum(m.rank, sc, dense, if (f32_parts) ffn_in else null);
                 if (trace) |tr| if (bi < tr.ffn_outs.len) {
                     tr.ffn_outs[bi] = sc.out(ffn_out);
                 };
@@ -384,11 +386,21 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
 /// The conformance pack's pattern repeated `reps` times: a deep stack makes the blocks a forward
 /// pins between its eval boundaries dominate that forward's peak.
 pub fn fixtureReps(a: std.mem.Allocator, reps: u32) !sdk.fixture.Fixture {
-    return fixtureWith(a, reps, false);
+    return fixtureWith(a, reps, .dense);
 }
 
-pub fn fixtureWith(a: std.mem.Allocator, reps: u32, comptime mxfp4: bool) !sdk.fixture.Fixture {
+pub const FixtureFormat = enum { dense, mxfp4, bf16_mxfp4 };
+
+pub fn fixtureWith(a: std.mem.Allocator, reps: u32, comptime format: FixtureFormat) !sdk.fixture.Fixture {
+    const mxfp4 = format != .dense;
     const t = try fixtureTensorsReps(a, reps, mxfp4);
+    if (format == .bf16_mxfp4) for (t.list.items) |*e| {
+        if (e.dtype != .F32) continue;
+        const words = try a.alloc(u16, e.bytes.len / 4);
+        for (words, std.mem.bytesAsSlice(f32, e.bytes)) |*w, v| w.* = @import("../../sdk/testing/kernel_contract/spec.zig").toBf16(v);
+        e.dtype = .BF16;
+        e.bytes = std.mem.sliceAsBytes(words);
+    };
     return .{ .files = try a.dupe(sdk.fixture.File, &.{
         .{ .name = "config.json", .bytes = try fixtureConfigFor(a, reps, mxfp4) },
         .{ .name = "model.safetensors", .bytes = try t.bytes() },

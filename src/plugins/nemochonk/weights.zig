@@ -65,6 +65,15 @@ pub const Linear = struct {
         self.* = .{};
     }
 
+    /// Tensor output projections are dense. Read BF16 weights in place on Metal and round only after the sum.
+    pub fn partial(self: *const Linear, sc: *Scope, x: Array, f32_parts: bool) !Array {
+        if (!f32_parts or mlx.mlx_array_dtype(self.w) == .float32) return self.forward(sc, x);
+        const sh = mlx.getShape(x);
+        const rows = try sc.reshape(try sc.astype(x, .float32), &.{ -1, sh[2] });
+        const y = try @import("kernels.zig").lmHeadBf16F32(sc, rows, try sc.transpose(self.w, &.{ 1, 0 }));
+        return sc.reshape(y, &.{ sh[0], sh[1], -1 });
+    }
+
     /// `x @ W^T` (output kept in `sc`).
     pub fn forward(self: *const Linear, sc: *Scope, x: Array) !Array {
         if (self.s.ctx != null) {

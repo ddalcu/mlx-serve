@@ -98,6 +98,7 @@ pub fn forward(
     positions: []const u32,
     topk: []?Array,
     parts: []Array,
+    f32_parts: bool,
 ) !Array {
     const sh = mlx.getShape(input);
     const b: c_int = sh[0];
@@ -159,7 +160,7 @@ pub fn forward(
     for (caches, positions, 0..) |cache, pos, i| {
         parts[i] = try attend(sc, cfg, spec, w, proj, caches.len, i, ops, cache, layer, pos, &topk[i]);
     }
-    return w.wo.forward(sc, if (caches.len == 1) parts[0] else try sc.concat(parts, 0));
+    return w.wo.partial(sc, if (caches.len == 1) parts[0] else try sc.concat(parts, 0), f32_parts);
 }
 
 fn attend(

@@ -2237,15 +2237,15 @@ test "nemochonk mlx-lm layout: an MTP head named `mtp.layer.*` drafts as the con
 }
 
 fn prefillLogits(a: std.mem.Allocator, model: *anyopaque, nblocks: u32, tokens: []const u32) ![]f32 {
-    return prefillOutputs(a, model, nblocks, tokens, null);
+    return stepOutputs(a, model, nblocks, .prefill, tokens, null);
 }
 
-fn prefillOutputs(a: std.mem.Allocator, model: *anyopaque, nblocks: u32, tokens: []const u32, hidden: ?*[]f32) ![]f32 {
+fn stepOutputs(a: std.mem.Allocator, model: *anyopaque, nblocks: u32, mode: abi.Mode, tokens: []const u32, hidden: ?*[]f32) ![]f32 {
     var c = try test_cache.TestCache.init(a, nblocks);
     defer c.deinit();
     var out: abi.ForwardOut = .{};
     try testing.expect(plugin_mod.table.forward(model, &.{
-        .mode = .prefill,
+        .mode = mode,
         .logits = .all_rows,
         .want_hidden = hidden != null,
         .rows = @intCast(tokens.len),
@@ -3026,7 +3026,7 @@ test "nemochonk CUDA: dense SDPA rows stay aligned after a five-way DSA projecti
         const cfg: config.Config = .{ .num_attention_heads = @intCast(heads), .dsa_index_heads = @intCast(idx) };
         var picks = [_]?Array{ null, null };
         var parts: [2]Array = undefined;
-        const out = try @import("dsa.zig").forward(&sc, &cfg, .{ .mixer = .dsa, .dsa_sharing = .full }, &w, x, &test_cache.ops, &.{ left.handle(), right.handle() }, 0, &.{ 0, 0 }, &picks, &parts);
+        const out = try @import("dsa.zig").forward(&sc, &cfg, .{ .mixer = .dsa, .dsa_sharing = .full }, &w, x, &test_cache.ops, &.{ left.handle(), right.handle() }, 0, &.{ 0, 0 }, &picks, &parts, false);
         for ([_]Array{ left.layers[0].v, right.layers[0].v }) |v| {
             try mlx.check(mlx.mlx_array_eval(v));
             try testing.expectEqual(0, (mlx.mlx_array_strides(v)[2] * mlx.mlx_array_itemsize(v)) % 16);
@@ -3037,8 +3037,8 @@ test "nemochonk CUDA: dense SDPA rows stay aligned after a five-way DSA projecti
 
 const MockGroup = @import("../../sdk/bases/tp_test.zig").MockGroup;
 
-fn tensorPack(a: std.mem.Allocator) !conformance.Loaded {
-    return conformance.Loaded.open(testing.io, a, "nemochonk", &plugin_mod.table, try plugin_mod.fixtureWith(a, 1, true));
+fn tensorPack(a: std.mem.Allocator, comptime format: plugin_mod.FixtureFormat) !conformance.Loaded {
+    return conformance.Loaded.open(testing.io, a, "nemochonk", &plugin_mod.table, try plugin_mod.fixtureWith(a, 1, format));
 }
 
 fn tensorLoad(pack: *const conformance.Loaded, ops: *const abi.DistOps, fused: ?[]const u8) !*plugin_mod.Model {
@@ -3055,7 +3055,7 @@ fn tensorLoad(pack: *const conformance.Loaded, ops: *const abi.DistOps, fused: ?
 test "nemochonk tensor: every weight slice matches the whole pack bit for bit at 2 and 4 ranks" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var pack = try tensorPack(arena.allocator());
+    var pack = try tensorPack(arena.allocator(), .mxfp4);
     defer pack.close();
     const ref: *plugin_mod.Model = @ptrCast(@alignCast(pack.model));
     const a = ref.w.blocks[0];
@@ -3107,15 +3107,9 @@ test "nemochonk tensor: every weight slice matches the whole pack bit for bit at
     }
 }
 
-test "nemochonk tensor: four ranks agree bit for bit and match one device" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var pack = try tensorPack(a);
-    defer pack.close();
+fn tensorStep(a: std.mem.Allocator, pack: *const conformance.Loaded, comptime n: u32, comptime ids: []const u32) ![2][]f32 {
     try testing.expect(plugin_mod.table.dist != null);
     const Step = struct {
-        const ids = [_]u32{ 3, 17, 5, 42, 9 };
         fn run(group: *MockGroup, rank: u32, model: *plugin_mod.Model, alloc: std.mem.Allocator, result: *[2][]f32) void {
             if (!group.enter(rank)) return;
             defer group.leave(rank);
@@ -3123,21 +3117,19 @@ test "nemochonk tensor: four ranks agree bit for bit and match one device" {
             model.s = mlx.mlx_default_cpu_stream_new();
             defer model.s = saved;
             defer _ = mlx.mlx_stream_free(model.s);
-            result[0] = prefillOutputs(alloc, model, model.cfg.num_blocks, &ids, &result[1]) catch return group.abort();
+            result[0] = stepOutputs(alloc, model, model.cfg.num_blocks, if (ids.len == 1) .decode else .prefill, ids, &result[1]) catch return group.abort();
         }
     };
-    var want: [2][]f32 = undefined;
-    want[0] = try prefillOutputs(a, pack.model, config.of(&pack.parsed).num_blocks, &Step.ids, &want[1]);
     var group: MockGroup = undefined;
-    group.init(4, pack.stream);
+    group.init(n, pack.stream);
     defer group.deinit();
-    var models: [4]?*plugin_mod.Model = @splat(null);
+    var models: [n]?*plugin_mod.Model = @splat(null);
     defer for (models) |m| {
         if (m) |ptr| plugin_mod.table.unload(ptr);
     };
-    for (&models, 0..) |*m, r| m.* = try tensorLoad(&pack, &group.distOps(@intCast(r)), null);
-    var outputs: [4][2][]f32 = undefined;
-    var threads: [4]std.Thread = undefined;
+    for (&models, 0..) |*m, r| m.* = try tensorLoad(pack, &group.distOps(@intCast(r)), null);
+    var outputs: [n][2][]f32 = undefined;
+    var threads: [n]std.Thread = undefined;
     for (models, 0..) |m, r| {
         threads[r] = std.Thread.spawn(.{}, Step.run, .{ &group, @as(u32, @intCast(r)), m.?, a, &outputs[r] }) catch |err| {
             group.abort();
@@ -3148,10 +3140,59 @@ test "nemochonk tensor: four ranks agree bit for bit and match one device" {
     for (threads) |th| th.join();
     try testing.expect(!group.aborted.load(.acquire));
     try testing.expectEqual(5, group.collectives.load(.acquire));
-    for (outputs[0], want, 0..) |first, whole, i| {
+    for (outputs[0], 0..) |first, i| {
         for (outputs[1..]) |out| try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(first), std.mem.sliceAsBytes(out[i]));
+    }
+    return outputs[0];
+}
+
+test "nemochonk tensor: four ranks agree bit for bit and match one device" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try tensorPack(a, .mxfp4);
+    defer pack.close();
+    const ids = &[_]u32{ 3, 17, 5, 42, 9 };
+    var want: [2][]f32 = undefined;
+    want[0] = try stepOutputs(a, pack.model, config.of(&pack.parsed).num_blocks, .prefill, ids, &want[1]);
+    for (try tensorStep(a, &pack, 4, ids), want) |first, whole| {
         const stats = try cosineAndMaxDiff(first, whole);
         try testing.expect(stats.max_diff <= 1e-4 and stats.rel_l2 <= 1e-6);
+    }
+}
+
+test "nemochonk tensor: BF16 decode rounds after summing 2 and 4 ranks" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try tensorPack(a, .bf16_mxfp4);
+    defer pack.close();
+    const m: *plugin_mod.Model = @ptrCast(@alignCast(pack.model));
+    try testing.expectEqual(.bfloat16, m.w.act_dtype);
+    const ids = &@as([17]u32, @splat(3));
+    var want: []f32 = undefined;
+    _ = try stepOutputs(a, pack.model, m.cfg.num_blocks, .decode, ids[0..1], &want);
+    // The first causal row of a wide prompt keeps the single-device projection bytes.
+    var prompt: []f32 = undefined;
+    _ = try stepOutputs(a, pack.model, m.cfg.num_blocks, .prefill, ids, &prompt);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(prompt[0..want.len]), std.mem.sliceAsBytes(want));
+
+    inline for (.{ 2, 4 }) |n| {
+        inline for (.{ 1, 16 }) |rows| {
+            const got = try tensorStep(a, &pack, n, ids[0..rows]);
+            var equal: usize = 0;
+            var max_ulp: u32 = 0;
+            for (got[1][0..want.len], want) |x, y| {
+                const xb: i32 = @bitCast(x);
+                const yb: i32 = @bitCast(y);
+                try testing.expect((xb ^ yb) >= 0);
+                equal += @intFromBool(xb == yb);
+                max_ulp = @max(max_ulp, @abs((xb >> 16) - (yb >> 16)));
+            }
+            errdefer std.debug.print("{d} rows, {d} ranks: {d}/{d} equal, max {d} BF16 ulp\n", .{ rows, n, equal, want.len, max_ulp });
+            try testing.expect(equal * 4 >= want.len * 3);
+            try testing.expect(max_ulp <= 8);
+        }
     }
 }
 
@@ -3159,7 +3200,7 @@ test "nemochonk tensor: refuse uneven and fused cuts and keep experts dense unde
     const dist = plugin_mod.table.dist orelse return error.MissingTensorSupport;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var pack = try tensorPack(arena.allocator());
+    var pack = try tensorPack(arena.allocator(), .mxfp4);
     defer pack.close();
     for ([_]u32{ 1, 3, 9 }) |n| try testing.expect(!dist.supportsTensor(&pack.parsed, n));
     try testing.expect(!dist.supportsPipeline(&pack.parsed, 2));

@@ -14,7 +14,14 @@ pub fn fromLoadCtx(ctx: *const abi.LoadCtx) !Rank {
     return rank;
 }
 
-pub fn sum(rank: Rank, sc: *Scope, x: Array) !Array {
+/// Count tokens before routing expands each row into top-k expert picks.
+pub fn f32Parts(rank: Rank, x: Array) bool {
+    if (!rank.active()) return false;
+    const sh = mlx.getShape(x);
+    return sh[0] * sh[1] <= 16;
+}
+
+pub fn sum(rank: Rank, sc: *Scope, x: Array, restore: ?Array) !Array {
     const ops = rank.ops orelse return x;
     const dtype = mlx.mlx_array_dtype(x);
     const partial = if (dtype == .float32) x else try sc.astype(x, .float32);
@@ -22,7 +29,8 @@ pub fn sum(rank: Rank, sc: *Scope, x: Array) !Array {
     const v = ops.all_sum(ops.ctx, .{ .ctx = partial.ctx }, &out);
     if (!v.isOk() or out.ctx == null) return error.DistCollectiveFailed;
     const total = try sc.keep(.{ .ctx = out.ctx });
-    return if (dtype == .float32) total else sc.astype(total, dtype);
+    const out_dt = if (restore) |act| mlx.mlx_array_dtype(act) else dtype;
+    return if (out_dt == .float32) total else sc.astype(total, out_dt);
 }
 
 pub fn gather(rank: Rank, sc: *Scope, logits: Array) !Array {
