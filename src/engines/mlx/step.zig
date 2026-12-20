@@ -256,31 +256,23 @@ const BatchRun = struct {
     fn groups(run: *BatchRun, n_group: usize, group_tokens: usize) void {
         var n = n_group;
         var tokens = group_tokens;
-        while (run.next < run.len) {
-            if (n == 0) break;
+        while (n > 0 and run.next < run.len) {
             run.group_start = run.next;
             run.n_group = n;
             run.group_tokens = tokens;
-            var group: prefill_rows.Group = .{ .members = run.buf[run.next .. run.next + n], .rest = resume_, .rest_ctx = run };
-            run.group = &group;
             run.end = run.next + n;
+            var group: prefill_rows.Group = .{ .members = run.buf[run.next..run.end], .rest = resume_, .rest_ctx = run };
+            defer group.deinit();
+            run.group = &group;
+            defer run.group = null;
             while (run.n_group < prefill_rows.GROUP_MIN_ROWS and run.recruit()) {}
-            if (run.n_group >= prefill_rows.GROUP_MIN_ROWS) {
-                prefill_rows.active = &group;
-                run.go();
-                prefill_rows.active = null;
-                run.group = null;
-                group.deinit();
-                if (run.next >= run.len) return;
-                const next_wave = run.nextGroup();
-                n = next_wave.n;
-                tokens = next_wave.tokens;
-            } else {
-                run.n_group = 0;
-                run.group = null;
-                group.deinit();
-                break;
-            }
+            if (run.n_group < prefill_rows.GROUP_MIN_ROWS) break;
+            prefill_rows.active = &group;
+            run.go();
+            prefill_rows.active = null;
+            const wave = run.nextGroup();
+            n = wave.n;
+            tokens = wave.tokens;
         }
         run.group_start = run.len;
         run.n_group = 0;
@@ -906,14 +898,18 @@ test "a slot that cannot join stops the wave so it keeps its queue place (#1711)
     // Bar: grouping never pulls a later slot ahead of an earlier one it cannot take — the ineligible
     // slot and everything behind it prefill serially in order.
     const Stub = struct {
+        var started: [6]*Slot = undefined;
         var finished: [6]*Slot = undefined;
         var grouped: [6]bool = undefined;
-        var n: usize = 0;
+        var n_started: usize = 0;
+        var n_finished: usize = 0;
         fn prefill(_: *Scheduler, s: *Slot) AdmitOutcome {
-            grouped[n] = prefill_rows.forSlot(s) != null;
+            started[n_started] = s;
+            grouped[n_started] = prefill_rows.forSlot(s) != null;
+            n_started += 1;
             if (prefill_rows.forSlot(s)) |g| g.rest(g.rest_ctx);
-            finished[n] = s;
-            n += 1;
+            finished[n_finished] = s;
+            n_finished += 1;
             return .decoding;
         }
         fn joins(_: *Scheduler, _: *Slot, s: *Slot, _: *usize, _: usize) bool {
@@ -934,10 +930,13 @@ test "a slot that cannot join stops the wave so it keeps its queue place (#1711)
     @memcpy(sch.prefilling[0..batch.len], &batch);
     sch.prefilling_from = 0;
     sch.n_prefilling = batch.len;
-    Stub.n = 0;
+    Stub.n_started = 0;
+    Stub.n_finished = 0;
 
     try testing.expect(prefillBatch(&sch, &batch, batch.len, Stub.prefill, Stub.joins, HELD_DRAIN_AFTER_NS, 3));
-    try testing.expectEqualSlices(*Slot, &batch, Stub.finished[0..Stub.n]);
+    try testing.expectEqualSlices(*Slot, &batch, Stub.started[0..Stub.n_started]);
+    // The group's members finish last-in-first (each resumes the next from inside its own prefill); the serial slots after it finish in order.
+    try testing.expectEqualSlices(*Slot, &.{ &slots[2], &slots[1], &slots[0], &slots[3], &slots[4], &slots[5] }, Stub.finished[0..Stub.n_finished]);
     try testing.expectEqualSlices(bool, &.{ true, true, true, false, false, false }, &Stub.grouped);
     try testing.expect(prefill_rows.active == null);
 }
