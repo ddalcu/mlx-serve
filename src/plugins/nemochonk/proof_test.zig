@@ -397,7 +397,9 @@ test "nemochonk forward: tiled indexer (T=530 > 512) full prefill equals two-chu
 }
 
 test "nemochonk forward: an eval boundary releases earlier blocks' activations" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    // On CUDA the never-releasing arm does not pin per block either (its peak stays flat from 16 to 64 blocks),
+    // so there is no pinned excess for the boundaries to halve.
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or mlx.cudaAvailable()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
