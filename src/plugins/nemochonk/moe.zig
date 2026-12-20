@@ -478,8 +478,18 @@ test "nemochonk experts: a row's sum is the same bits alone and inside a 4, 9 or
             if (rows > 32) continue;
             for (0..rows) |i| {
                 const at: c_int = @intCast(i);
-                const alone = try expertSum(&sc, &cfg, &w, try sc.slice(z, 0, at, at + 1), try sc.slice(id, 0, at, at + 1), try sc.slice(weight, 0, at, at + 1), .bfloat16);
-                try std.testing.expectEqualSlices(u8, try bytes(alone), try bytes(try sc.slice(step, 0, at, at + 1)));
+                const row = try sc.slice(z, 0, at, at + 1);
+                const picks = try sc.slice(id, 0, at, at + 1);
+                const scores = try sc.slice(weight, 0, at, at + 1);
+                const x = try sc.reshape(row, &.{ 1, 1, 1, latent });
+                const h = try gatherBank(&sc, x, &w.w1, picks, .unsorted);
+                const act = try clampedRelu2(&sc, h, cfg.activation_tanh_clamp_scale, .bfloat16);
+                const y = try gatherBank(&sc, act, &w.w2, picks, .unsorted);
+                const values = try sc.reshape(try sc.astype(y, .float32), &.{ 1, P, latent });
+                const want = try bytes(try sc.sumAxis(try sc.mul(values, scores), 1));
+                const alone = try expertSum(&sc, &cfg, &w, row, picks, scores, .bfloat16);
+                try std.testing.expectEqualSlices(u8, want, try bytes(alone));
+                try std.testing.expectEqualSlices(u8, want, try bytes(try sc.slice(step, 0, at, at + 1)));
             }
         };
     }
