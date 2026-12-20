@@ -98,7 +98,6 @@ struct MLXCoreApp: App {
                 openVideoGen: { appState.showCreate(.video) },
                 openAudioGen: { appState.showCreate(.audio) },
                 openModel3DGen: { appState.showCreate(.model3d) },
-                openTemplates: { appState.showCreate(.templates) },
                 openSettings: { appState.showSettings() },
                 openServerLog: { openAndFocus("serverLog") },
                 openModelSettings: {
@@ -121,6 +120,7 @@ struct MLXCoreApp: App {
                          appState: appState,
                          server: appState.server,
                          voice: appState.voice,
+                         updates: appState.updates,
                          browser: BrowserManager.shared,
                          open: openAndFocus)
         }
@@ -255,6 +255,22 @@ struct MLXCoreApp: App {
         .windowManagerRole(.principal)
 
         .commands {
+            // After About: `replacing: .appInfo` would delete it. The App Store
+            // build cannot self-update (App Review 2.5.2), so it has no item.
+            if BuildFeatures.current.selfUpdate {
+                CommandGroup(after: .appInfo) {
+                    Button("Check for Updates…") {
+                        Task {
+                            let update = await appState.updates.check(userInitiated: true)
+                            UpdateCheckPrompt.outcome(
+                                update: update, phase: appState.updates.phase,
+                                currentVersion: appState.updates.currentVersion)?
+                                .present(updates: appState.updates)
+                        }
+                    }
+                }
+            }
+
             CommandGroup(replacing: .appTermination) {
                 Button { QuitCommand.perform() } label: { Text("Quit MLX-Serve")
                     .font(.app(.body)) }
@@ -425,7 +441,7 @@ struct MLXCoreApp: App {
 }
 
 /// Menu-bar label: server-status tint, accent tint while the voice assistant
-/// runs. It is always present, so it is also the bridge for requests that
+/// runs, and a dot when an update is waiting. It is always present, so it is also the bridge for requests that
 /// arrive with no SwiftUI environment (notification taps, the quick launcher,
 /// tool handlers).
 private struct MenuBarLabel: View {
@@ -433,6 +449,9 @@ private struct MenuBarLabel: View {
     @ObservedObject var appState: AppState
     @ObservedObject var server: ServerManager
     @ObservedObject var voice: VoiceModeController
+    /// Observed directly: `updates` is nested in AppState, whose own
+    /// objectWillChange never fires for it.
+    @ObservedObject var updates: UpdateChecker
     @ObservedObject var browser: BrowserManager
     /// A transcript can start by itself (camera on), so the icon says when one is recording.
     @ObservedObject var transcript = TrayTranscript.shared
@@ -440,6 +459,16 @@ private struct MenuBarLabel: View {
 
     var body: some View {
         Image(nsImage: voice.isActive || transcript.isRecording ? activeIcon : MLXCoreApp.menuBarIcon(for: server.status))
+            // The icon is a template NSImage, so a baked-in dot would be tinted
+            // with the glyph; the badge is an overlay instead.
+            .overlay(alignment: .topTrailing) {
+                if updates.available != nil {
+                    Circle()
+                        .fill(Color(nsColor: .systemOrange))
+                        .frame(width: 6, height: 6)
+                        .offset(x: 1, y: -1)
+                }
+            }
             // A tapped task notification: the Tasks pane is part of the chat
             // window, so this brings that window up on it and TaskListPane
             // consumes the id in .onAppear/.onChange.

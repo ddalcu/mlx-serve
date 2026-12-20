@@ -59,6 +59,58 @@ pub fn decodeVariation(allocator: std.mem.Allocator, encoded: []const u8, target
     return pix;
 }
 
+fn clampIdx(v: isize, n: usize) usize {
+    if (v < 0) return 0;
+    const uv: usize = @intCast(v);
+    return if (uv >= n) n - 1 else uv;
+}
+
+/// Cover-crop bilinear resample into planar CHW f32 (`out` len = `3 * th * tw`).
+/// `hwc_u8` scales `[0, 255]` into `[0, 1]`; `chw_f32` preserves the input range.
+pub fn coverResample(
+    comptime layout: enum { hwc_u8, chw_f32 },
+    src: if (layout == .hwc_u8) []const u8 else []const f32,
+    sw: usize,
+    sh: usize,
+    tw: usize,
+    th: usize,
+    out: []f32,
+) void {
+    const src_ar = @as(f32, @floatFromInt(sw)) / @as(f32, @floatFromInt(sh));
+    const tgt_ar = @as(f32, @floatFromInt(tw)) / @as(f32, @floatFromInt(th));
+    var win_w: f32 = @floatFromInt(sw);
+    var win_h: f32 = @floatFromInt(sh);
+    if (src_ar > tgt_ar) win_w = win_h * tgt_ar else win_h = win_w / tgt_ar;
+    const x_off = (@as(f32, @floatFromInt(sw)) - win_w) * 0.5;
+    const y_off = (@as(f32, @floatFromInt(sh)) - win_h) * 0.5;
+    const plane = sw * sh;
+
+    for (0..th) |oy| {
+        const fy = y_off + (@as(f32, @floatFromInt(oy)) + 0.5) * win_h / @as(f32, @floatFromInt(th)) - 0.5;
+        const fy0 = @floor(fy);
+        const wy = fy - fy0;
+        const y0 = clampIdx(@intFromFloat(fy0), sh);
+        const y1 = clampIdx(@as(isize, @intFromFloat(fy0)) + 1, sh);
+        for (0..tw) |ox| {
+            const fx = x_off + (@as(f32, @floatFromInt(ox)) + 0.5) * win_w / @as(f32, @floatFromInt(tw)) - 0.5;
+            const fx0 = @floor(fx);
+            const wx = fx - fx0;
+            const x0 = clampIdx(@intFromFloat(fx0), sw);
+            const x1 = clampIdx(@as(isize, @intFromFloat(fx0)) + 1, sw);
+            for (0..3) |c| {
+                const p00: f32 = if (layout == .hwc_u8) @floatFromInt(src[(y0 * sw + x0) * 3 + c]) else src[c * plane + y0 * sw + x0];
+                const p10: f32 = if (layout == .hwc_u8) @floatFromInt(src[(y0 * sw + x1) * 3 + c]) else src[c * plane + y0 * sw + x1];
+                const p01: f32 = if (layout == .hwc_u8) @floatFromInt(src[(y1 * sw + x0) * 3 + c]) else src[c * plane + y1 * sw + x0];
+                const p11: f32 = if (layout == .hwc_u8) @floatFromInt(src[(y1 * sw + x1) * 3 + c]) else src[c * plane + y1 * sw + x1];
+                const top = p00 * (1.0 - wx) + p10 * wx;
+                const bot = p01 * (1.0 - wx) + p11 * wx;
+                const val = top * (1.0 - wy) + bot * wy;
+                out[c * th * tw + oy * tw + ox] = if (layout == .hwc_u8) val / 255.0 else val;
+            }
+        }
+    }
+}
+
 /// PNG/JPEG bytes → [1, 3, target_h, target_w] f32 in [0, 1] (evaluated; caller frees), bilinear over the largest
 /// centred source window of the target's aspect: never stretched, a mismatched aspect loses its edges. Null when
 /// the bytes do not decode.
@@ -77,46 +129,7 @@ pub fn decodeCover(allocator: std.mem.Allocator, encoded: []const u8, target_h: 
     const tw: usize = target_w;
     const out = allocator.alloc(f32, 3 * th * tw) catch return null;
     defer allocator.free(out);
-
-    const src_ar = @as(f32, @floatFromInt(sw)) / @as(f32, @floatFromInt(sh));
-    const tgt_ar = @as(f32, @floatFromInt(tw)) / @as(f32, @floatFromInt(th));
-    var win_w: f32 = @floatFromInt(sw);
-    var win_h: f32 = @floatFromInt(sh);
-    if (src_ar > tgt_ar) win_w = win_h * tgt_ar else win_h = win_w / tgt_ar;
-    const x_off = (@as(f32, @floatFromInt(sw)) - win_w) * 0.5;
-    const y_off = (@as(f32, @floatFromInt(sh)) - win_h) * 0.5;
-
-    const clampIdx = struct {
-        fn f(v: isize, n: usize) usize {
-            if (v < 0) return 0;
-            const uv: usize = @intCast(v);
-            return if (uv >= n) n - 1 else uv;
-        }
-    }.f;
-
-    for (0..th) |oy| {
-        const fy = y_off + (@as(f32, @floatFromInt(oy)) + 0.5) * win_h / @as(f32, @floatFromInt(th)) - 0.5;
-        const fy0 = @floor(fy);
-        const wy = fy - fy0;
-        const y0 = clampIdx(@intFromFloat(fy0), sh);
-        const y1 = clampIdx(@as(isize, @intFromFloat(fy0)) + 1, sh);
-        for (0..tw) |ox| {
-            const fx = x_off + (@as(f32, @floatFromInt(ox)) + 0.5) * win_w / @as(f32, @floatFromInt(tw)) - 0.5;
-            const fx0 = @floor(fx);
-            const wx = fx - fx0;
-            const x0 = clampIdx(@intFromFloat(fx0), sw);
-            const x1 = clampIdx(@as(isize, @intFromFloat(fx0)) + 1, sw);
-            for (0..3) |c| {
-                const p00: f32 = @floatFromInt(src[(y0 * sw + x0) * 3 + c]);
-                const p10: f32 = @floatFromInt(src[(y0 * sw + x1) * 3 + c]);
-                const p01: f32 = @floatFromInt(src[(y1 * sw + x0) * 3 + c]);
-                const p11: f32 = @floatFromInt(src[(y1 * sw + x1) * 3 + c]);
-                const top = p00 * (1.0 - wx) + p10 * wx;
-                const bot = p01 * (1.0 - wx) + p11 * wx;
-                out[c * th * tw + oy * tw + ox] = (top * (1.0 - wy) + bot * wy) / 255.0;
-            }
-        }
-    }
+    coverResample(.hwc_u8, src, sw, sh, tw, th, out);
     const arr = mlx.mlx_array_new_data(out.ptr, &[_]c_int{ 1, 3, @intCast(th), @intCast(tw) }, 4, .float32);
     _ = mlx.mlx_array_eval(arr);
     return arr;

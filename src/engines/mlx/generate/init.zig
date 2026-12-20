@@ -23,6 +23,7 @@ const SSMCheckpoint = transformer_mod.SSMCheckpoint;
 const captureSsmCheckpoint = transformer_mod.captureSsmCheckpoint;
 const dflash_mod = @import("../spec/dflash/dflash.zig");
 const generate_mod = @import("../generate.zig");
+const finish_mod = @import("../finish.zig");
 const AdaptiveWidthState = @import("prefill_chunk.zig").AdaptiveWidthState;
 const DsparkArm = @import("../spec/dspark.zig").DsparkArm;
 const Generator = @import("generator.zig").Generator;
@@ -656,7 +657,7 @@ pub fn initWithOptions(
                 }
                 _ = mlx.mlx_eval(eval_vec);
             }
-            if (!from_prefill_rows) _ = mlx.mlx_clear_cache();
+            if (finish_mod.clearsPoolAfterPrefillChunk(from_prefill_rows, xfm, prompt_ids.len)) _ = mlx.mlx_clear_cache();
             if (trace_enabled) eval_ns += prefill_sw.read() - eval_start_ns;
 
             // This chunk's latch, read before anything persists it, snapshots it or yields
@@ -1130,6 +1131,7 @@ pub fn initWithOptions(
             options.dflash_block_size
         else
             0;
+        const dflash_whole_block = xfm.config.caps().dflash_whole_block;
         var gen = Generator{
             .xfm = xfm,
             .model_has_mtp = options.model_has_mtp,
@@ -1172,7 +1174,7 @@ pub fn initWithOptions(
             .dflash = if (dflash_active) options.dflash else null,
             .dflash_ctx = dflash_ctx,
             .dflash_block_size = dflash_bs,
-            .dflash_pol = if (dflash_active and options.dflash_policy) .{ .plain = .seeded } else null,
+            .dflash_pol = if (dflash_active and options.dflash_policy) .{ .plain = .seeded, .pin_rows = if (dflash_whole_block) dflash_bs else 0, .drafting = .{ .whole_block = dflash_whole_block } } else null,
             .dflash_min_accepted_per_round = options.dflash_min_accepted_per_round,
             .mtp = if (mtp_active or mtp_fallback_on) options.mtp else null,
             .mtp_accept_graph = accept_route.graph,

@@ -99,6 +99,29 @@ pub fn WsConn(comptime ConnT: type) type {
             }
         }
 
+        /// While queued, service complete control frames and leave the next turn in the reader.
+        pub fn pollControls(self: *Self, allocator: std.mem.Allocator) !bool {
+            for (0..16) |_| {
+                const hdr = try self.conn.peekReady(2) orelse break;
+                if (hdr[0] & 8 == 0) break;
+                const len = hdr[1] & 0x7f;
+                if (len > 125 or hdr[1] & 0x80 == 0) return error.WsProtocol;
+                if (try self.conn.peekReady(6 + len) == null) break;
+                const msg = try self.readMessage(allocator);
+                defer allocator.free(msg.payload);
+                switch (msg.opcode) {
+                    .ping => try self.writePong(msg.payload),
+                    .pong => {},
+                    .close => {
+                        try self.writeClose(1000, "");
+                        return false;
+                    },
+                    else => unreachable,
+                }
+            }
+            return !self.conn.peerClosed();
+        }
+
         pub fn writeText(self: *Self, payload: []const u8) !void {
             try writeFrame(self.conn, .text, true, payload);
         }

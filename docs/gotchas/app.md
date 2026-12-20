@@ -479,3 +479,10 @@ ncurses stores those trees as `4e/` and `6e/` for this reason). Fix: the rootfs 
 bundle the app mounts hidden at `~/.mlx-serve/sandbox/rootfs` (`CaseSensitiveVolume`); an existing guest moves onto it
 once, Reset detaches it before deleting. Guard: `CaseSensitiveVolumeTests` (the same tree fails on the host disk and
 holds on the volume).
+
+## The model picker drew the wrong models after a search (2026-12-18)
+Defect: typing "chonk" in the ⌘L picker listed DeepSeek and Qwen rows and hid NemoChonk packs, while the row count was
+right. Cause: each row carried `.id(entry.index)` for `scrollTo` beside `ForEach(id: \.row.id)`; the lazy stack kept the
+views it had built for indexes 0-3 of the unfiltered list and drew them for the filtered rows at those indexes. Fix:
+the row's tag is its only identity and `scrollTo` takes the tag. Guard: a `!.id(entry.index)` pin in
+`scripts/lint_pins.txt`.

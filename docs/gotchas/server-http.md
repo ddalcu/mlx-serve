@@ -127,6 +127,13 @@ past `MAX_JSON_DEPTH` (4096). Guard: `jsonNestingDepth: brackets inside strings 
 
 ## Streams and sockets
 
+### An idle WebSocket can block a model unload
+
+An unconditional unload waited for a Responses socket's model reference. An HTTP caller held
+the permit while it waited for eviction, and the next socket turn needed that permit. Keep
+the ID chosen at upgrade, then acquire the permit and the model in that order on each turn.
+`tests/test_model_queue_ws.py` requires both HTTP calls and the next turn to finish on the same socket.
+
 ### Liveness is a property of the socket, not the generator
 Defect: a pi session lost two 5-minute `write` calls to undici's 300 s `bodyTimeout` (`TypeError: terminated`). Cause:
 the keepalive fired only while waiting for the first token; a buffered tool call wrote nothing for minutes. Fix:
@@ -946,3 +953,12 @@ answers 503 `warming` while it is held. A warm-up starts only while the server i
 with or without a request of its own: a server busy from the moment it was ready would answer `warming` for good.
 Guards: `/health answers warming while start-up work is owed...`, `a warm-up owed after the load holds the start-up
 count...`, `a warm-up the server never leaves idle gives way...`, the qwen4 n-gram warm test.
+
+### A bare `--prefix-cache-mem 10` was ten bytes, and the hot cache kept nothing
+
+Defect: an agent session re-read its whole context on every step (`cached_tokens` 0 on every request) because the app's
+cache field held `10`. Cause: `parseSizeArg` read a bare number as bytes, so the budget was 0.00 MB, below any one entry,
+and only a per-request `[hot-cache] skipped oversized entry` line said so. Fix: a bare number is GB (`10B` is bytes),
+through the one parser in `cli.zig` that `--prefix-cache-mem`, `--prefix-cache-disk` and `--max-resident-mem` share; a
+product past `u64` is `InvalidSize`, not a wrap. Guards: `parseSizeArg: a number without a unit is GB`, `parseSizeArg: a
+malformed or overflowing size is refused`.

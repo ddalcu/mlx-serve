@@ -1155,7 +1155,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         if (distributed.peer()) |p| (if (p.mode == .tensor) p else null) else null
     else
         null;
-    var rank0_dist: abi.DistOps = if (tp_peer) |p| distributed.makeDistOps(&p.link) else undefined;
+    var rank0_dist: abi.DistOps = if (tp_peer) |p| distributed.tensorOps(&p.link, p.prefill_overlap) else undefined;
     const load_dist: ?*const abi.DistOps = worker_dist orelse if (tp_peer != null) &rank0_dist else null;
     const m = b.table.load(&.{
         .model_dir = abi.Str.of(model_dir),
@@ -1181,6 +1181,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         .served_ask = ask.ask,
         .grant = &grant,
         .dist = load_dist,
+        .memory_bound = @import("../admission/context.zig").memoryBound(config),
     }, &why) orelse {
         if (why.code == .too_large) {
             log.warn("[plugin] {s}: load refused: {s}\n", .{ b.table.name.slice(), why.why.slice() });
@@ -1861,6 +1862,13 @@ pub fn nativeDrafter(xfm: *const Transformer) ?*const abi.NativeDrafter {
 pub fn ready(xfm: *const Transformer) void {
     const b = xfm.plugin orelse return;
     if (b.table.readyOf()) |f| f(b.model);
+}
+
+/// The bytes the served model holds fewer than its pack's shards (`ModelTable.shed_bytes`); 0 for one that sheds none.
+pub fn shedBytes(xfm: *const Transformer) u64 {
+    const b = xfm.plugin orelse return 0;
+    const f = b.table.shedOf() orelse return 0;
+    return f(b.model);
 }
 
 /// The draft stages of the served model's native drafter (`SpecFacts.native_stages`); 0 without one.

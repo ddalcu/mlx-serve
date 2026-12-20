@@ -74,9 +74,8 @@ final class MediaGenSettingsTests: XCTestCase {
     func testAudioSettingsRoundTrips() throws {
         var s = AudioGenSettings()
         s.modelId = "mlx-audio/qwen3-tts-1.7b-base"
-        s.speed = 1.25
-        s.temperature = 0.9
         s.keepResident = true
+        s.text = "round-trip me"
         let decoded = try JSONDecoder().decode(AudioGenSettings.self, from: try JSONEncoder().encode(s))
         XCTAssertEqual(decoded, s)
     }
@@ -294,10 +293,25 @@ final class MediaGenSettingsTests: XCTestCase {
     func testAudioMigrationSafeDecodeDropsKey() throws {
         var obj = try JSONSerialization.jsonObject(
             with: try JSONEncoder().encode(AudioGenSettings())) as! [String: Any]
-        obj.removeValue(forKey: "temperature")
+        obj.removeValue(forKey: "text")
         let decoded = try JSONDecoder().decode(
             AudioGenSettings.self, from: try JSONSerialization.data(withJSONObject: obj))
-        XCTAssertEqual(decoded.temperature, AudioGenSettings().temperature)
+        XCTAssertEqual(decoded.text, AudioGenSettings().text)
+    }
+
+    /// Saved blobs from before the dead knobs went still carry `speed`,
+    /// `temperature` and `refText`. They must decode and keep everything
+    /// else, or the update silently resets everyone's voice draft.
+    func testAudioSettingsFromBeforeTheDeadKnobsWentStillDecode() throws {
+        let legacy = Data(#"""
+        {"modelId":"mlx-audio/qwen3-tts-1.7b-base","speed":1.4,"temperature":0.9,
+         "keepResident":true,"text":"keep me","refAudioPath":"/tmp/v.wav","refText":"hello"}
+        """#.utf8)
+        let decoded = try JSONDecoder().decode(AudioGenSettings.self, from: legacy)
+        XCTAssertEqual(decoded.modelId, "mlx-audio/qwen3-tts-1.7b-base")
+        XCTAssertTrue(decoded.keepResident)
+        XCTAssertEqual(decoded.text, "keep me")
+        XCTAssertEqual(decoded.refAudioPath, "/tmp/v.wav")
     }
 
     func testVideoMigrationSafeDecodeDropsKey() throws {

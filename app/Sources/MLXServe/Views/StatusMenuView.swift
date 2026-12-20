@@ -96,13 +96,12 @@ private struct ClaudeShape: Shape {
 /// section's membership, ordering, and help text stay unit-testable. Kept in
 /// sync with `GenExperimentTests`.
 enum GenExperiment: String, CaseIterable, Identifiable {
-    case templates, image, video, audio, model3d
+    case image, video, audio, model3d
 
     var id: String { rawValue }
 
     var icon: String {
         switch self {
-        case .templates: "sparkles.rectangle.stack"
         case .image: "photo.on.rectangle.angled"
         case .video: "film.stack"
         case .audio: "waveform"
@@ -112,7 +111,6 @@ enum GenExperiment: String, CaseIterable, Identifiable {
 
     var title: String {
         switch self {
-        case .templates: "Quick Create"
         case .image: "Image"
         case .video: "Video"
         case .audio: "Audio"
@@ -123,7 +121,6 @@ enum GenExperiment: String, CaseIterable, Identifiable {
     /// Tooltip for the tile.
     var help: String {
         switch self {
-        case .templates: "One-tap videos, pictures and songs starring your people and pets"
         case .image: "Image Generation (FLUX.2 / Krea-2)"
         case .video: "Video Generation (LTX-Video 2.3)"
         case .audio: "Audio Generation — voice cloning & music"
@@ -162,7 +159,6 @@ struct StatusMenuView: View {
     let openVideoGen: () -> Void
     let openAudioGen: () -> Void
     let openModel3DGen: () -> Void
-    var openTemplates: () -> Void = {}
     let openSettings: () -> Void
     let openServerLog: () -> Void
     var openModelSettings: () -> Void = {}
@@ -276,7 +272,7 @@ struct StatusMenuView: View {
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.regular)
-                        .disabled(appState.selectedModelPath.isEmpty || server.lanChatModelId != nil || appState.useAppleModel)
+                        .disabled(appState.selectedModelPath.isEmpty || server.lanChatModelId != nil)
                         .help("Model Settings for the selected model (context, KV cache, MTP)")
                     }
                     serverControls
@@ -342,11 +338,6 @@ struct StatusMenuView: View {
             // with paths.
             lanModelSection(ModelPalette.networkSection, models: lanChat.filter { $0.provider == nil })
             lanModelSection(ModelPalette.providersSection, models: lanChat.filter { $0.provider != nil })
-            if case .available = AppleFoundationChat.availability {
-                Section(L10n.text(ModelPalette.onDeviceSection)) {
-                    Text(L10n.text(AppleFoundationChat.displayName)).font(.app(.body)).tag(ChatModelSelection.appleTag)
-                }
-            }
         }
         .labelsHidden()
         .pickerStyle(.menu).font(.app(.body))
@@ -633,7 +624,6 @@ struct StatusMenuView: View {
     /// Route a media tile to its window opener.
     private func open(_ exp: GenExperiment) {
         switch exp {
-        case .templates: openTemplates()
         case .image: openImageGen()
         case .video: openVideoGen()
         case .audio: openAudioGen()
@@ -652,8 +642,7 @@ struct StatusMenuView: View {
     private var trayModelSelection: Binding<String> {
         Binding(
             get: { ChatModelSelection.tag(localPath: appState.selectedModelPath,
-                                          lanChatModelId: server.lanChatModelId,
-                                          apple: appState.useAppleModel) },
+                                          lanChatModelId: server.lanChatModelId) },
             // Applying a pick is `AppState.applyChatModelPick` — one method,
             // shared with the chat window's pill and the ⌘L palette.
             set: { picked in appState.applyChatModelPick(picked) }
@@ -792,20 +781,13 @@ struct StatusMenuView: View {
     }
 }
 
-/// In-app update card for the tray menu. It renders whenever there is
-/// something to say: a newer GitHub release from the daily `UpdateChecker`
-/// run, OR a non-idle phase from a check the user started here. That second
-/// half is the point of the card existing in the tray at all — `.checking`,
-/// `.upToDate` and `.failed` used to be indistinguishable from idle, because
-/// the row was gated on `available` alone and a user-initiated check usually
-/// finds nothing. The install button downloads the notarized DMG, swaps the
-/// installed bundle, and relaunches; failures render inline.
+/// In-app update card for the tray menu. Shown for a newer release found by
+/// the daily check, and for any non-idle phase (checking, up to date, failed),
+/// so a manual check always has somewhere to report. The install button
+/// downloads the notarized DMG, swaps the installed bundle, and relaunches;
+/// failures render inline.
 struct UpdateTrayRow: View {
     @ObservedObject var updates: UpdateChecker
-
-    private var isBusy: Bool {
-        UpdateChecker.isBusy(updates.phase)
-    }
 
     /// One line that carries both the version in play and what is happening.
     private var statusLine: String {
@@ -870,7 +852,7 @@ struct UpdateTrayRow: View {
                             .foregroundStyle(.secondary)
                     }
                     Spacer(minLength: 0)
-                    if !isBusy {
+                    if !UpdateChecker.isBusy(updates.phase) {
                         Button("Check Now") {
                             Task { await updates.check(userInitiated: true) }
                         }
@@ -1334,7 +1316,7 @@ struct TerminalLogTextView: NSViewRepresentable {
     let text: String
     let autoScroll: Bool
 
-    private static let textFont = AppType.monospaced(.callout)
+    static var textFont: NSFont { AppType.monospaced(.callout) }
     private static let textColor = NSColor(red: 0.86, green: 0.95, blue: 0.88, alpha: 1.0)
     private static let bg = NSColor.black
 

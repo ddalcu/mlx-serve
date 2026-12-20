@@ -197,7 +197,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         let revoked = ledger.toolsRevoked(session: sessionId)
         guard endTurn(sessionId: sessionId, token: token),
               session(sessionId) != nil,
-              Self.canRunTurn(serverRunning: server.status == .running, apple: appState.useAppleModel),
+              server.status == .running,
               let note = steering.take(for: sessionId) else { return }
         runTurn(sessionId: sessionId, userText: note, images: nil, videos: nil, audio: nil,
                 config: config.revokingTools(revoked), approval: approval)
@@ -562,12 +562,6 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         return true
     }
 
-    /// Apple's on-device model answers with no mlx-serve process, so the
-    /// server gate does not apply to it.
-    nonisolated static func canRunTurn(serverRunning: Bool, apple: Bool) -> Bool {
-        apple || serverRunning
-    }
-
     func runTurn(sessionId: UUID,
                  userText: String,
                  images: [ChatImage]?,
@@ -577,8 +571,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                  approval: @escaping (APIClient.ToolCall) async -> Bool) {
         let text = userText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || images != nil || videos != nil || audio != nil,
-              Self.canRunTurn(serverRunning: server.status == .running,
-                              apple: appState.useAppleModel) else { return }
+              server.status == .running else { return }
 
         // A new submission to the SAME session supersedes its in-flight turn.
         // Other sessions' turns are untouched — the engine is multi-turn.
@@ -609,8 +602,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
     func resumeTurn(sessionId: UUID, config: TurnConfig,
                     approval: @escaping (APIClient.ToolCall) async -> Bool) {
         guard Self.endsOnToolResult(session(sessionId)?.messages ?? []),
-              Self.canRunTurn(serverRunning: server.status == .running,
-                              apple: appState.useAppleModel) else { return }
+              server.status == .running else { return }
         stop(sessionId: sessionId)
         let token = ledger.begin(session: sessionId)
         publishTurnState()
@@ -663,8 +655,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
     func continueReply(sessionId: UUID, config: TurnConfig) {
         guard ContinueReply.isEligible(session(sessionId)?.messages ?? [],
                                        serverRunning: server.status == .running,
-                                       busy: composerState(for: sessionId) != .idle,
-                                       apple: appState.useAppleModel)
+                                       busy: composerState(for: sessionId) != .idle)
         else { return }
         stop(sessionId: sessionId)
         let token = ledger.begin(session: sessionId)
@@ -844,7 +835,7 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         var failed = false
         do {
             var messages = messages
-            if server.chatIsLocal && !appState.useAppleModel {
+            if server.chatIsLocal {
                 await server.ensureDefaultChatModel(selectedModelPath: appState.selectedModelPath)
                 let context = AgentEngine.effectiveContextLength(appContextSize: appState.contextSize,
                     modelContextLength: server.chatModelInfo?.contextLength)
@@ -858,19 +849,12 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             }
             let thinking = config.thinkingForRequest(appState.serverOptions,
                                                       inheritGeneration: server.chatIsLocal)
-            let stream: AsyncThrowingStream<SSEEvent, Error>
-            if appState.useAppleModel {
-                // Apple's on-device model needs no server and no load.
-                stream = AppleFoundationChat.stream(
-                    messages: messages,
-                    temperature: turnTemperature(config, default: appState.serverOptions.defaultTemperature))
-            } else {
             // A media-first server runs headless (no default model) — hot-load
             // the selected chat model once so the request below resolves.
             await server.ensureDefaultChatModel(selectedModelPath: appState.selectedModelPath)
             // Pin the request to the active model (server-resolved default if
             // nil) so hot-switch can finish in-flight requests on the old model.
-            stream = api.streamChat(
+            let stream = api.streamChat(
                 port: server.port,
                 messages: messages,
                 maxTokens: turnMaxTokens(config),
@@ -882,7 +866,6 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                 modelId: requestModelId(config),
                 continueFinalMessage: continuing
             )
-            }
             var coalescer = StreamCoalescer()
             beginLiveTokenCount(for: sessionId)
             for try await event in stream {
@@ -1094,15 +1077,14 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             guard session(sessionId) != nil else { return }
 
             // Build message history for API
-            if server.chatIsLocal && !appState.useAppleModel {
+            if server.chatIsLocal {
                 await server.ensureDefaultChatModel(selectedModelPath: appState.selectedModelPath)
                 try Task.checkCancellation()
             }
             let turnMax = turnMaxTokens(config)
             let contextLength = AgentEngine.effectiveContextLength(
                 appContextSize: appState.contextSize,
-                modelContextLength: server.chatModelInfo?.contextLength,
-                apple: appState.useAppleModel
+                modelContextLength: server.chatModelInfo?.contextLength
             )
             let useServerPreprocess = wantsServerImagePreprocess
             let buildHistory: ([ChatMessage]) -> [[String: Any]] = { source in
@@ -1225,12 +1207,10 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             let combinedToolsJSON = Self.combinedToolsJSON(
                 tools: config.advertisedTools,
                 mcpToolsJSON: mcpToolsJSON,
-                // The docs tool normally rides along with an attached folder;
-                // on-device there is no room for a third definition.
-                docsToolJSON: config.documentIndex != nil && !appState.useAppleModel
-                    ? AgentPrompt.searchDocumentsToolJSON : nil
+                // The docs tool rides along with an attached folder.
+                docsToolJSON: config.documentIndex != nil ? AgentPrompt.searchDocumentsToolJSON : nil
             )
-            if server.chatIsLocal && !appState.useAppleModel {
+            if server.chatIsLocal {
                 await server.ensureDefaultChatModel(selectedModelPath: appState.selectedModelPath)
                 messages = try await prepareCompactedContext(api: api, sessionId: sessionId,
                     config: config, context: contextLength, tools: combinedToolsJSON) { source in
@@ -1240,19 +1220,10 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
             } else {
                 messages = ContextCompaction.appendingSummary(to: messages, source: session(sessionId)?.messages ?? [])
             }
-            let stream: AsyncThrowingStream<SSEEvent, Error>
-            if appState.useAppleModel {
-                // The on-device model's tool calls come back OUT of its
-                // session as `.toolCalls`, so the loop below — approvals,
-                // repetition guard, logging — is the same one every model runs.
-                stream = AppleFoundationChat.stream(
-                    messages: messages, toolsJSON: combinedToolsJSON,
-                    temperature: turnTemperature(config, default: Self.agentLoopTemperature))
-            } else {
             // Headless (media-first) server → ensure the selected chat model
             // is loaded + promoted before the alias-addressed request.
             await server.ensureDefaultChatModel(selectedModelPath: appState.selectedModelPath)
-            stream = api.streamChat(
+            let stream = api.streamChat(
                 port: server.port,
                 messages: messages,
                 maxTokens: turnMaxTokens(config),
@@ -1264,7 +1235,6 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
                                                   inheritGeneration: server.chatIsLocal),
                 modelId: requestModelId(config)
             )
-            }
 
             // No client-side stream watchdog: long generations (large
             // contexts, big batches, slow sampling on big MoE) can legitimately
@@ -1798,12 +1768,11 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         if let notice = notDownloadedNotice(repo: model.repo, name: model.name,
                                             approxGB: String(format: "%.1f", model.approxDownloadGB),
                                             window: "Audio", lanId: lanId) { return notice }
-        var req = try MediaToolArgs.speech(args, model: model,
+        let req = try MediaToolArgs.speech(args, model: model,
                                            keepResident: s.keepResident, lanId: lanId)
         // Model's own voice, deliberately: `generate_speech` takes no voice
         // argument, and the Audio window's reference clip is transient view
         // state, so there is nothing here that could honestly be cloned from.
-        req.temperature = s.temperature
         let path = try await appState.audioGen.generateForAgent(req, server: appState.server,
                                                                 onProgress: onProgress)
         let caption = "Spoke: “\(req.text)”. Saved to \(path)."

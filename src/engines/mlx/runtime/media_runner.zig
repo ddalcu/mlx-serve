@@ -105,6 +105,8 @@ pub fn runGenRequests(sch: *Scheduler, reqs: []*GenRequest) void {
         sch.queue_mu.unlock(sch.io);
     }
     // Small-RAM Macs bound the pool DURING the generation: the post-request clear below can't help mid-loop.
+    // On larger Macs, return any parked warm SSM pool buffers before the media job allocates.
+    if (pool.warmPoolReserveBytes() > 0) _ = mlx.mlx_clear_cache();
     const pool_cap = pool.forMediaJob(status.getTotalMemBytes());
     var prev_mem_limit: usize = 0;
     const gen_mem_limit = genMemoryLimit(mlx.cudaAvailable(), sch.gen_reserve_bytes);

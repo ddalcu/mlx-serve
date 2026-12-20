@@ -582,6 +582,11 @@ pub fn gatherLinear(info: Info, x: mlx.mlx_array, w: mlx.mlx_array, lhs_idx: mlx
 
     if (!mlx.metalKernelsAvailable()) {
         if (!cuda.serves(ty)) return error.UnsupportedType;
+        if (cuda.int8Gather(ty, in) and n_out < 8 * ws[0]) {
+            const xq = try cuda.quantizeQ8_1(x_in, in, @divExact(n_out, xdiv), s);
+            defer _ = mlx.mlx_array_free(xq);
+            return cuda.gatherDp4a(ty, xq, w, ids, in, ws[2], rows, n_out, xdiv, mlx.mlx_array_dtype(x), out_shape[0 .. os.len + 2], s);
+        }
         return cuda.gather(ty, x_in, w, ids, in, ws[2], rows, n_out, xdiv, out_shape[0 .. os.len + 2], s);
     }
 
@@ -761,6 +766,11 @@ pub fn gatherSwiGLU(gate: Info, up: Info, x: mlx.mlx_array, wg: mlx.mlx_array, w
     defer _ = mlx.mlx_array_free(ids);
     try mlx.check(mlx.mlx_astype(&ids, rhs_idx, .uint32, s));
     const nd = mlx.getShape(rhs_idx).len + 2;
+    if (on_cuda and cuda.int8Gather(ty, p.in)) {
+        const xq = try cuda.quantizeQ8_1(x, p.in, p.x_rows, s);
+        defer _ = mlx.mlx_array_free(xq);
+        return try cuda.gatherSwiGLUDp4a(ty, xq, wg, wu, ids, sigtab, p.in, ws[2], p.rows, p.n_out, xdiv, dt, p.out_shape[0..nd], s);
+    }
     if (on_cuda) return try cuda.gatherSwiGLU(ty, x, wg, wu, ids, sigtab, p.in, ws[2], p.rows, p.n_out, xdiv, p.out_shape[0..nd], s);
     const groups = @divFloor(p.rows + GATHER_RPT * GATHER_SIMDGROUPS - 1, GATHER_RPT * GATHER_SIMDGROUPS);
     return try apply(try kernel(.gather_swiglu, ty), &.{ x, wg, wu, ids, sigtab }, p.out_shape[0..nd], dt, .{ SIMD_WIDTH, GATHER_SIMDGROUPS * groups, p.n_out }, .{ SIMD_WIDTH, GATHER_SIMDGROUPS, 1 }, &(layoutConsts(ty, p.in, ws[2]) ++ [_]Const{ .{ "N", p.rows }, .{ "RPT", GATHER_RPT }, .{ "XDIV", xdiv } }), s);

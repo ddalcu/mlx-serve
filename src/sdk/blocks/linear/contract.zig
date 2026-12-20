@@ -472,6 +472,10 @@ fn qmmSpec(comptime name: []const u8, q: Qmm, served: []const Shape, replaces: ?
 
 pub fn register(set: *kc.Set) !void {
     const a = set.a;
+    const head = @import("bf16_head_cuda.zig");
+    inline for (.{ mlx.mlx_dtype.bfloat16, mlx.mlx_dtype.float32 }) |dtype| {
+        try kc.limits.checkCudaAll(a, .{ .name = head.kernel(dtype).name, .threads = head.threads }, 0);
+    }
     // The row-axis qmv (MTP head rows, lm head rows): every packed width at g64, g32 and g128 at 4-bit, f16.
     const rows_served: []const Shape = &.{ .{ .rows = 2, .n = 512, .k = 2560 }, .{ .rows = 16, .n = 2560, .k = 2560 }, .{ .rows = 4, .n = 640, .k = 2560 } };
     const per_row = "quantized_matmul (MLX qmv) per row";

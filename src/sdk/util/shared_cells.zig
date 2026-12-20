@@ -7,6 +7,7 @@ const std = @import("std");
 pub const cells = [_]struct { []const u8, []const u8 }{
     .{ "ane_offload", "sdk/ane/offload.zig" },
     .{ "buffer_split", "sdk/host.zig" },
+    .{ "cluster_relay", "engines/mlx/cluster/overlap.zig" },
     .{ "cluster_state", "engines/mlx/cluster/distributed.zig" },
     .{ "decode_attn_quant_cli", "sdk/blocks/attention/decode_attn_quant.zig" },
     .{ "decode_profile", "engines/mlx/diag/profile.zig" },
@@ -37,6 +38,7 @@ pub const cells = [_]struct { []const u8, []const u8 }{
     .{ "mlx_error_latch", "mlx/ffi.zig" },
     .{ "mlx_fault_chunk", "mlx/ffi.zig" },
     .{ "mlx_fault_step", "mlx/ffi.zig" },
+    .{ "mlx_pool_cap", "mlx/pool.zig" },
     .{ "mlx_wired_limit", "mlx/ffi.zig" },
     .{ "mlx_wired_line", "mlx/ffi.zig" },
     .{ "model_cli", "sdk/config/model.zig" },

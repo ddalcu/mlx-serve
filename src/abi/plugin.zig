@@ -129,7 +129,8 @@ pub const Caps = packed struct(u64) {
     /// The model reads a Thunderbolt cluster's plan itself (`distributed.planFor`); a planned pack whose plugin does
     /// not is loaded by the legacy path.
     cluster_plan: bool = false,
-    /// DFlash rounds follow the round policy (`dflash_policy.zig`): a sparse target whose verify rows cost.
+    /// DFlash rounds follow the round policy (`dflash_policy.zig`): drafting is skipped where it does not pay and probed
+    /// back, and the verify rows are priced for a sparse target, where each one costs.
     dflash_policy: bool = false,
     /// A rejected draft rolls back by truncating the KV cache (an attention trunk): no snapshot, no re-forward.
     verify_truncates: bool = false,
@@ -171,7 +172,11 @@ pub const Caps = packed struct(u64) {
     /// steers only a forward that asks (`Forward.steered`). Without it the host refuses a model that has a vector
     /// armed, by name, before reading a weight.
     glp: bool = false,
-    _: u26 = 0,
+    /// With `dflash_policy` and a DFlash2 assistant (a v1 block drafter keeps the fixed block): a round that drafts
+    /// verifies the whole block (a dense target's rows cost next to nothing on a wide verify lane) and takes a context
+    /// copy only as a quoted span, so the policy only decides whether to draft.
+    dflash_whole_block: bool = false,
+    _: u25 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -519,6 +524,9 @@ pub const LoadCtx = extern struct {
     /// Tensor-parallel collectives for a `ModelTable.dist` plugin loaded on a `--dist tensor` group; null otherwise.
     /// Read through `distOps()` so older hosts that predate this field read null.
     dist: ?*const DistOps = null,
+    /// The pack as it lies on disk leaves the served context bound by memory, under what the model is configured for:
+    /// a load that can trade speed for resident bytes should. Read through `memoryBound()`.
+    memory_bound: bool = false,
 
     /// The decode phase's room: `stream_room_decode`, or `stream_room` from a host that sets none or predates it.
     pub fn decodeRoom(c: *const LoadCtx) u64 {
@@ -565,6 +573,11 @@ pub const LoadCtx = extern struct {
     pub fn distOps(c: *const LoadCtx) ?*const DistOps {
         if (c.size < @offsetOf(LoadCtx, "dist") + @sizeOf(?*const DistOps)) return null;
         return c.dist;
+    }
+    /// `memory_bound`, or false from a host that predates it: such a host sizes nothing for the load to give back.
+    pub fn memoryBound(c: *const LoadCtx) bool {
+        if (c.size < @offsetOf(LoadCtx, "memory_bound") + @sizeOf(bool)) return false;
+        return c.memory_bound;
     }
 };
 
@@ -633,6 +646,15 @@ test "abi plugin: the served context reads absent past an older host's LoadCtx, 
     // An older plugin on this host leaves the grant as the host set it; the host reads it only under the cap.
     try std.testing.expect(!(Caps{}).served_context);
     try std.testing.expectEqual(@as(usize, 32), @sizeOf(ContextGrant));
+}
+
+test "abi plugin: memory_bound reads false past an older host's LoadCtx" {
+    const dir: PackDir = undefined;
+    const parsed: Parsed = .{};
+    var c: LoadCtx = .{ .model_dir = .{}, .dir = &dir, .parsed = &parsed, .memory_bound = true };
+    try std.testing.expect(c.memoryBound());
+    c.size = @offsetOf(LoadCtx, "memory_bound");
+    try std.testing.expect(!c.memoryBound());
 }
 
 test "abi plugin: forward_group reads through forwardGroupOf, null past an older table's end" {
@@ -1352,7 +1374,8 @@ pub const MediaHooks = extern struct {
     /// Times a transcript over its clip (16 kHz mono f32 `pcm`): `units` are its words in spoken order (a `<spk:N>` turn
     /// tag is a unit of its own); `activity` is the clip's `[frames][speakers]` 10 ms speaker probabilities (empty = no
     /// speaker information). Writes 3 values per unit into `out`, plugin-owned until the next call: a start and an end in
-    /// ms from the clip's start, and the speaker's column (`u32` max = none).
+    /// ms from the clip's start, and the speaker's column (`u32` max = none). An optional tail after all triples holds
+    /// one acoustic confidence per unit in thousandths (0..1000).
     word_times: ?*const fn (m: *anyopaque, pcm: Span(f32), units: Span(Str), activity: Span(f32), speakers: u32, out: *Span(u32)) callconv(.c) Verdict = null,
     /// Speaker activity over the clip: `speakers` and f32 probabilities [frames][speakers], one row per 10 ms into `out`
     /// (plugin-owned until the next call).
@@ -1402,6 +1425,17 @@ pub const DistOps = extern struct {
     all_sum: *const fn (ctx: ?*anyopaque, x: Array, out: *Array) callconv(.c) Verdict,
     /// Concatenates every rank's `x` on axis 0 in rank order; returns a new owned `Array` reference in `out`.
     all_gather: *const fn (ctx: ?*anyopaque, x: Array, out: *Array) callconv(.c) Verdict,
+    /// Calls produce twice in row order, starting each sum immediately. On success out receives two owned
+    /// references on stream. The producer lends each partial until the call returns.
+    prefill_halves: ?*const fn (d: *const DistOps, stream: Stream, rows: u32, ctx: *anyopaque, produce: Producer, out: [*]Array) callconv(.c) Verdict = null,
+
+    pub const Producer = *const fn (ctx: *anyopaque, lo: u32, hi: u32, partial: *Array) callconv(.c) Verdict;
+
+    /// A table copied from an older host ends after all_gather.
+    pub fn copy(d: *const DistOps) DistOps {
+        if (d.size >= @sizeOf(DistOps)) return d.*;
+        return .{ .ctx = d.ctx, .rank = d.rank, .world_size = d.world_size, .all_sum = d.all_sum, .all_gather = d.all_gather };
+    }
 };
 
 pub const DistHooks = extern struct {
@@ -1503,6 +1537,11 @@ pub const ModelTable = extern struct {
     /// `.prefill` rows, and rows may carry different `adapter_id`s.
     forward_group: ?*const fn (m: *anyopaque, fs: [*]const Forward, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict = null,
 
+    /// After the load: the bytes this model holds fewer than its pack's shards (a compacted bank, a dropped tensor).
+    /// The engine sizes the chunk and the context from the shards less this, where it would floor at all of them.
+    /// Null = none. Read it through `shedOf`.
+    shed_bytes: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,
+
     /// `passes`, or null from a plugin whose table ends before it.
     pub fn passHooks(t: *const ModelTable) ?*const PassHooks {
         if (t.size < @offsetOf(ModelTable, "passes") + @sizeOf(?*const PassHooks)) return null;
@@ -1520,6 +1559,12 @@ pub const ModelTable = extern struct {
     pub fn forwardGroupOf(t: *const ModelTable) @FieldType(ModelTable, "forward_group") {
         if (t.size < @offsetOf(ModelTable, "forward_group") + @sizeOf(@FieldType(ModelTable, "forward_group"))) return null;
         return t.forward_group;
+    }
+
+    /// `shed_bytes`, null on a table whose `size` ends before it.
+    pub fn shedOf(t: *const ModelTable) @FieldType(ModelTable, "shed_bytes") {
+        if (t.size < @offsetOf(ModelTable, "shed_bytes") + @sizeOf(@FieldType(ModelTable, "shed_bytes"))) return null;
+        return t.shed_bytes;
     }
 
     /// The smallest table the loader admits: one built before `ready`, which reads as absent.
@@ -1547,14 +1592,20 @@ test "abi plugin: caps fit one word with the generic defaults" {
 }
 
 // Bar: `folds_prompt_tail` follows `lora`, `batches_prefill` follows it, and `glp` follows both, so a caps word from a
-// plugin built before them reads them unset, and no bit after them is a cap.
+// plugin built before them reads them unset.
 test "abi plugin: an older plugin's caps word ends at lora, and reads folds_prompt_tail unset" {
     try testing.expectEqual(@bitOffsetOf(Caps, "lora") + 1, @bitOffsetOf(Caps, "folds_prompt_tail"));
     try testing.expectEqual(@bitOffsetOf(Caps, "folds_prompt_tail") + 1, @bitOffsetOf(Caps, "batches_prefill"));
     try testing.expectEqual(@bitOffsetOf(Caps, "batches_prefill") + 1, @bitOffsetOf(Caps, "glp"));
-    try testing.expectEqual(@bitOffsetOf(Caps, "glp") + 1, @bitOffsetOf(Caps, "_"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "folds_prompt_tail")) - 1);
     try testing.expect(older.lora and !older.folds_prompt_tail and !older.batches_prefill and !older.glp);
+}
+
+test "abi plugin: an older plugin's caps word ends at glp, and reads dflash_whole_block unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "glp") + 1, @bitOffsetOf(Caps, "dflash_whole_block"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "dflash_whole_block") + 1, @bitOffsetOf(Caps, "_"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "dflash_whole_block")) - 1);
+    try testing.expect(older.glp and !older.dflash_whole_block);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {

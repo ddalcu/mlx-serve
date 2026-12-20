@@ -66,19 +66,21 @@ final class UpdateChecker: ObservableObject {
         }
     }
 
-    /// How long a user-initiated check's `.upToDate` phase stays up before
-    /// dropping back to `.idle`, so the tray card is not permanent. Test
-    /// hook: tests shorten it.
-    nonisolated(unsafe) static var upToDateDisplay: TimeInterval = 4
-
     /// Invoked right before terminate+relaunch so the owner can stop the
     /// server child process (AppState wires `server.stop()` here).
     var willRelaunch: (() -> Void)?
 
     private var timer: Timer?
 
+    /// How long a user-initiated check's `.upToDate` stays up before dropping
+    /// back to `.idle`, so the tray card does not outlive the answer.
+    private let upToDateDisplay: TimeInterval
+    /// Only the newest check may clear its own `.upToDate`.
+    private var upToDateReset: Task<Void, Never>?
+
     /// The daily throttle outlives a relaunch, so what the last check found must too.
-    init() {
+    init(upToDateDisplay: TimeInterval = 4) {
+        self.upToDateDisplay = upToDateDisplay
         guard BuildFeatures.current.selfUpdate,
               let saved = UserDefaults.standard.data(forKey: Self.lastReleaseKey) else { return }
         available = Self.findUpdate(inReleaseJSON: saved, currentVersion: currentVersion,
@@ -244,19 +246,12 @@ final class UpdateChecker: ObservableObject {
         return now.timeIntervalSince(last) >= interval
     }
 
-    /// Display-only age of the last check, for the tray's update card. Pure
-    /// (the clock is an argument) so it is pinned without UserDefaults or a
-    /// real date; a FUTURE timestamp (clock stepped backward) clamps to
-    /// "just now" rather than rendering a negative age.
+    /// Display-only age of the last check, localized by the system. A FUTURE
+    /// timestamp (clock stepped backward) clamps to now rather than reading
+    /// "in 3 hours".
     nonisolated static func relativeLastCheck(now: Date, last: Date?) -> String? {
         guard let last else { return nil }
-        let seconds = now.timeIntervalSince(last)
-        guard seconds >= 60 else { return L10n.text("just now") }
-        let minutes = Int(seconds / 60)
-        if minutes < 60 { return L10n.format("%d min ago", minutes) }
-        let hours = Int(seconds / 3600)
-        if hours < 24 { return L10n.format("%d h ago", hours) }
-        return L10n.format("%d d ago", Int(seconds / 86400))
+        return RelativeDateTimeFormatter().localizedString(for: min(last, now), relativeTo: now)
     }
 
     /// The one real `.app` bundle at the top of a mounted DMG (skips the
@@ -323,10 +318,8 @@ final class UpdateChecker: ObservableObject {
         // downloads and swaps the bundle is forbidden (App Review 2.5.2). No
         // network check, no install path.
         guard BuildFeatures.current.selfUpdate else { return nil }
-        switch phase {
-        case .checking, .downloading, .installing: return available
-        default: break
-        }
+        guard !Self.isBusy(phase) else { return available }
+        upToDateReset?.cancel()
         phase = .checking
         let beta = includePrereleases
         do {
@@ -343,11 +336,11 @@ final class UpdateChecker: ObservableObject {
                                          includePrereleases: beta)
             available = update
             phase = (update == nil && userInitiated) ? .upToDate : .idle
-            if userInitiated, phase == .upToDate {
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    try? await Task.sleep(for: .seconds(Self.upToDateDisplay))
-                    if self.phase == .upToDate { self.phase = .idle }
+            if phase == .upToDate {
+                upToDateReset = Task { [weak self, upToDateDisplay] in
+                    try? await Task.sleep(for: .seconds(upToDateDisplay))
+                    guard !Task.isCancelled, let self, self.phase == .upToDate else { return }
+                    self.phase = .idle
                 }
             }
             // The channel changed while this check was in flight: its answer is for the old one.
@@ -366,10 +359,7 @@ final class UpdateChecker: ObservableObject {
     /// not-replaceable case (dev build) opens the DMG in Finder instead.
     func downloadAndInstall() async {
         guard let update = available else { return }
-        switch phase {
-        case .downloading, .installing: return
-        default: break
-        }
+        guard !Self.isBusy(phase) else { return }
         phase = .downloading(0)
         do {
             let dmg = try await download(update)

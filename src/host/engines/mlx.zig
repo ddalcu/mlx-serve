@@ -26,6 +26,7 @@ pub const Api = struct {
     // ── the GPU thread
     start: *const fn (std.mem.Allocator, std.Io, *const params.LoadParams, u32, *?*Scheduler) Err,
     stop: *const fn (*Scheduler) void,
+    stop_inference: *const fn (*Scheduler) void,
     cancel_all: *const fn (*Scheduler) void,
     has_company: *const fn (*Scheduler) bool,
     // ── requests
