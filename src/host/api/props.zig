@@ -9,6 +9,9 @@ const model_mod = @import("../../sdk/config/model.zig");
 const scheduler_mod = @import("../gpu_thread/scheduler.zig");
 const mlx_engine = @import("../engines/mlx.zig");
 const model_registry_mod = @import("../registry/registry.zig");
+const cpu_state = @import("../registry/cpu_state.zig");
+const engine_abi = @import("../../abi/engine.zig");
+const served_mod = @import("../engines/served.zig");
 const metrics = @import("../status.zig");
 const LoadedModel = model_registry_mod.LoadedModel;
 const build_options = @import("build_options");
@@ -389,6 +392,11 @@ pub fn glpPropsJson(allocator: std.mem.Allocator, armed: ?glp_stack.Armed) ![]u8
     return std.fmt.allocPrint(allocator, ",\"glp\":{{\"name\":{s},\"layers\":{d},\"first_layer\":{d},\"last_layer\":{d},\"alpha\":{d:.4}}}", .{ name, v.layers.len, v.layers[0], v.layers[v.layers.len - 1], a.alpha });
 }
 
+pub fn propsSafeContext(lm: *const LoadedModel, config: *const model_mod.ModelConfig, ctx_len: u32) u32 {
+    if (lm.servesGguf()) return ctx_len;
+    return computeMaxSafeContext(config);
+}
+
 pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel) !void {
     const config = lm.config.?;
     const ctx_len = getEffectiveContextLength(config);
@@ -397,7 +405,7 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     } else try std.fmt.allocPrint(allocator, "0", .{});
     defer allocator.free(ctx_str);
 
-    const safe_ctx = computeMaxSafeContext(config);
+    const safe_ctx = propsSafeContext(lm, config, ctx_len);
 
     // Query memory usage: mlx's allocator counters, or a GGUF engine's own figure.
     var active_mem: usize = 0;
@@ -975,4 +983,104 @@ test "mlxPropsSettingsWithProfile overrides no-model defaults with loaded model 
     try testing.expectApproxEqAbs(@as(f32, 0.5), loaded.sampling_defaults.thinking_temperature.?, 1e-4);
     try testing.expectApproxEqAbs(@as(f32, 0.85), loaded.sampling_defaults.top_p.?, 1e-4);
     try testing.expectEqual(@as(?u32, 30), loaded.sampling_defaults.top_k);
+}
+
+test "renderPropsBody: embedded GGUF reports real engine geometry, zero for unknown fields, updates across models, and keeps native unchanged" {
+    const a = testing.allocator;
+    // Bar: /props model_info reflects engine-reported geometry on GGUF stubs without inventing unknown fields, clamping max_safe_context, or altering native MLX configs.
+    {
+        var stub = try cpu_state.buildGgufStubCpuState(a, .llama, 8192);
+        defer cpu_state.freeCpuState(a, &stub);
+        served_mod.adoptGeometry(stub.config, .{
+            .vocab_size = 202048,
+            .hidden_size = 6656,
+            .num_hidden_layers = 52,
+            .num_attention_heads = 32,
+            .num_key_value_heads = 2,
+            .head_dim = 128,
+        });
+        const body = try renderPropsBody(a, stub.config, "8192", 0, 0, 0, 8192, 0, 0, 0, "");
+        defer a.free(body);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const mi = parsed.value.object.get("model_info").?.object;
+        try testing.expectEqual(@as(i64, 202048), mi.get("vocab_size").?.integer);
+        try testing.expectEqual(@as(i64, 6656), mi.get("hidden_size").?.integer);
+        try testing.expectEqual(@as(i64, 52), mi.get("num_hidden_layers").?.integer);
+        try testing.expectEqual(@as(i64, 32), mi.get("num_attention_heads").?.integer);
+        try testing.expectEqual(@as(i64, 2), mi.get("num_key_value_heads").?.integer);
+        try testing.expectEqual(@as(i64, 128), mi.get("head_dim").?.integer);
+        try testing.expectEqual(@as(i64, 0), mi.get("quantization_bits").?.integer);
+        try testing.expectEqual(@as(i64, 0), mi.get("quantization_group_size").?.integer);
+    }
+
+    // Second GGUF from an engine table without `model_geometry` (pre-hook size): unknown fields stay 0 and `propsSafeContext` keeps the opened window (not MLX's 1024 fallback).
+    {
+        var stub = try cpu_state.buildGgufStubCpuState(a, .llama, 8192);
+        defer cpu_state.freeCpuState(a, &stub);
+        var old_table: engine_abi.Engine = std.mem.zeroes(engine_abi.Engine);
+        old_table.size = @offsetOf(engine_abi.Engine, "model_geometry");
+        var dummy_handle: u8 = 0;
+        var old_served: served_mod.Served = undefined;
+        old_served.kind = .llama;
+        old_served.table = &old_table;
+        old_served.handle = &dummy_handle;
+        old_served.info = .{
+            .name = engine_abi.span(u8, "llama.cpp"),
+            .version = .{},
+            .caps = .{ .owns_tokenizer = true },
+            .threading = .own_thread,
+            .context_window = 8192,
+            .max_concurrent = 1,
+            .embedding_dims = 0,
+            .eos = .{},
+            .startup = .{},
+            .vocab_size = 32000,
+        };
+        old_served.applyGeometry(stub.config);
+        var lm = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .config = stub.config, .engine = &old_served, .state = .ready, .refcount = std.atomic.Value(u32).init(0) });
+        const safe_ctx = propsSafeContext(&lm, stub.config, 8192);
+        try testing.expectEqual(@as(u32, 8192), safe_ctx);
+        const body = try renderPropsBody(a, stub.config, "8192", 0, 0, 0, safe_ctx, 0, 0, 0, "");
+        defer a.free(body);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const mi = parsed.value.object.get("model_info").?.object;
+        try testing.expectEqual(@as(i64, 32000), mi.get("vocab_size").?.integer);
+        try testing.expectEqual(@as(i64, 0), mi.get("hidden_size").?.integer);
+        try testing.expectEqual(@as(i64, 0), mi.get("num_hidden_layers").?.integer);
+        try testing.expectEqual(@as(i64, 0), mi.get("num_attention_heads").?.integer);
+        try testing.expectEqual(@as(i64, 0), mi.get("num_key_value_heads").?.integer);
+        try testing.expectEqual(@as(i64, 0), mi.get("head_dim").?.integer);
+        try testing.expectEqual(@as(i64, 8192), parsed.value.object.get("memory").?.object.get("max_safe_context").?.integer);
+    }
+
+    // Native config with zero-reporting outside engine preserves all native dimensions.
+    {
+        var native = model_mod.ModelConfig{
+            .model_type = "qwen3_5",
+            .vocab_size = 151936,
+            .hidden_size = 4096,
+            .num_hidden_layers = 36,
+            .num_attention_heads = 32,
+            .num_key_value_heads = 8,
+            .head_dim = 128,
+            .quant_bits = 4,
+            .quant_group_size = 64,
+        };
+        served_mod.adoptGeometry(&native, .{});
+        const body = try renderPropsBody(a, &native, "8192", 0, 0, 0, 8192, 0, 0, 0, "");
+        defer a.free(body);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const mi = parsed.value.object.get("model_info").?.object;
+        try testing.expectEqual(@as(i64, 151936), mi.get("vocab_size").?.integer);
+        try testing.expectEqual(@as(i64, 4096), mi.get("hidden_size").?.integer);
+        try testing.expectEqual(@as(i64, 36), mi.get("num_hidden_layers").?.integer);
+        try testing.expectEqual(@as(i64, 32), mi.get("num_attention_heads").?.integer);
+        try testing.expectEqual(@as(i64, 8), mi.get("num_key_value_heads").?.integer);
+        try testing.expectEqual(@as(i64, 128), mi.get("head_dim").?.integer);
+        try testing.expectEqual(@as(i64, 4), mi.get("quantization_bits").?.integer);
+        try testing.expectEqual(@as(i64, 64), mi.get("quantization_group_size").?.integer);
+    }
 }

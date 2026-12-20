@@ -40,6 +40,13 @@ void mlx_llama_close(mlx_llama_engine *e);
 int32_t mlx_llama_eos_token(mlx_llama_engine *e);
 bool    mlx_llama_is_eog(mlx_llama_engine *e, int32_t token); // EOS or any end-of-generation token
 int32_t mlx_llama_n_vocab(mlx_llama_engine *e);
+int32_t mlx_llama_n_embd(mlx_llama_engine *e);
+int32_t mlx_llama_n_layer(mlx_llama_engine *e);
+// Uniform scalar `<arch>.attention.head_count` / `head_count_kv` from GGUF metadata, or 0 when absent/per-layer array.
+int32_t mlx_llama_n_head(mlx_llama_engine *e);
+int32_t mlx_llama_n_head_kv(mlx_llama_engine *e);
+// Uniform scalar `<arch>.attention.key_length` matching `value_length` (and any `*_swa`), or 0 when absent/non-uniform.
+int32_t mlx_llama_head_dim(mlx_llama_engine *e);
 // True when an MTP head is loaded (the sidecar, or the trunk's own heads).
 bool    mlx_llama_has_mtp(mlx_llama_engine *e);
 

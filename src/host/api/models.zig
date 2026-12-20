@@ -21,7 +21,10 @@ const model_settings_mod = @import("../registry/model_settings.zig");
 const mlx_gguf = @import("../../sdk/quant/gguf/claim.zig");
 const gguf_files = @import("../../sdk/quant/gguf/files.zig");
 const engine_pick = @import("../../sdk/quant/gguf/engine_pick.zig");
-const EngineKind = @import("../engines/served.zig").Kind;
+const engine_abi = @import("../../abi/engine.zig");
+const served_mod = @import("../engines/served.zig");
+const EngineKind = served_mod.Kind;
+const cpu_state = @import("../registry/cpu_state.zig");
 const media_mod = @import("../media_jobs/gen.zig");
 const lora_stack = @import("../../sdk/weights/lora.zig");
 const metrics = @import("../status.zig");
@@ -1892,4 +1895,146 @@ test "reasoning efforts: a loaded thinking row lists its distinct levels and the
     try fields(a, io, &ready, null, null);
     config.is_encoder_only = true;
     try fields(a, io, &ready, null, null);
+}
+
+test "renderModelEntry: embedded GGUF adopts real engine metadata across unload/reload, second GGUF, and preserves native paths" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const reg = try ModelRegistry.init(a, io, null, 2, 0, null);
+    defer reg.deinit();
+
+    const FakeGeom = struct {
+        geom: engine_abi.Geometry,
+        fn read(e: *anyopaque, out: *engine_abi.Geometry) callconv(.c) void {
+            const self: *@This() = @ptrCast(@alignCast(e));
+            out.* = self.geom;
+        }
+    };
+    var fake_table: engine_abi.Engine = std.mem.zeroes(engine_abi.Engine);
+    fake_table.size = @sizeOf(engine_abi.Engine);
+    fake_table.model_geometry = FakeGeom.read;
+
+    // Bar: embedded GGUF /v1/models rows report engine geometry (never stub Gemma defaults), omit fake dims when unloaded, update on reload/second GGUF, and leave native configs untouched.
+    const entry = try reg.registerStubWithArch("gguf-a", "/nonexistent/model-a.gguf", 1024, "gguf");
+    const stub_a = try cpu_state.buildGgufStubCpuState(a, .llama, 8192);
+    var handle_a: FakeGeom = .{ .geom = .{
+        .vocab_size = 202048,
+        .hidden_size = 6656,
+        .num_hidden_layers = 52,
+        .num_attention_heads = 32,
+        .num_key_value_heads = 2,
+        .head_dim = 128,
+    } };
+    var fake_a: served_mod.Served = undefined;
+    fake_a.kind = .llama;
+    fake_a.table = &fake_table;
+    fake_a.handle = &handle_a;
+    fake_a.info = .{
+        .name = engine_abi.span(u8, "llama.cpp"),
+        .version = .{},
+        .caps = .{ .owns_tokenizer = true },
+        .threading = .own_thread,
+        .context_window = 8192,
+        .max_concurrent = 1,
+        .embedding_dims = 0,
+        .eos = .{},
+        .startup = .{},
+        .vocab_size = 202048,
+    };
+    fake_a.applyGeometry(stub_a.config);
+    entry.config = stub_a.config;
+    entry.tokenizer = stub_a.tok;
+    entry.chat_config = stub_a.chat_config;
+    entry.engine = &fake_a;
+    entry.state = .ready;
+    {
+        const body = try renderModelEntry(a, io, entry, null);
+        defer a.free(body);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const meta = parsed.value.object.get("meta").?.object;
+        try testing.expectEqual(@as(i64, 202048), meta.get("vocab_size").?.integer);
+        try testing.expectEqual(@as(i64, 6656), meta.get("hidden_size").?.integer);
+        try testing.expectEqual(@as(i64, 52), meta.get("num_layers").?.integer);
+        try testing.expectEqualStrings("llama", meta.get("engine").?.string);
+    }
+
+    // Unload: entry becomes unloaded and drops engine; unloaded GGUF row must not report stale loaded dims.
+    entry.engine = null;
+    entry.state = .unloaded;
+    {
+        const body = try renderModelEntry(a, io, entry, null);
+        defer a.free(body);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const meta = parsed.value.object.get("meta").?.object;
+        try testing.expect(meta.get("vocab_size") == null);
+        try testing.expect(meta.get("hidden_size") == null);
+        try testing.expect(meta.get("num_layers") == null);
+    }
+
+    // Reload with a second GGUF whose geometry differs and has unknown head_dim: no carry-over from model A.
+    entry.state = .loading;
+    entry.releaseRetainedCpuState();
+    const stub_b = try cpu_state.buildGgufStubCpuState(a, .llama, 4096);
+    var handle_b: FakeGeom = .{ .geom = .{
+        .vocab_size = 248320,
+        .hidden_size = 2048,
+        .num_hidden_layers = 41,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .head_dim = 0,
+    } };
+    var fake_b: served_mod.Served = undefined;
+    fake_b.kind = .llama;
+    fake_b.table = &fake_table;
+    fake_b.handle = &handle_b;
+    fake_b.info = .{
+        .name = engine_abi.span(u8, "llama.cpp"),
+        .version = .{},
+        .caps = .{ .owns_tokenizer = true },
+        .threading = .own_thread,
+        .context_window = 4096,
+        .max_concurrent = 1,
+        .embedding_dims = 0,
+        .eos = .{},
+        .startup = .{},
+        .vocab_size = 248320,
+    };
+    fake_b.applyGeometry(stub_b.config);
+    entry.config = stub_b.config;
+    entry.tokenizer = stub_b.tok;
+    entry.chat_config = stub_b.chat_config;
+    entry.engine = &fake_b;
+    entry.state = .ready;
+    {
+        const body = try renderModelEntry(a, io, entry, null);
+        defer a.free(body);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const meta = parsed.value.object.get("meta").?.object;
+        try testing.expectEqual(@as(i64, 248320), meta.get("vocab_size").?.integer);
+        try testing.expectEqual(@as(i64, 2048), meta.get("hidden_size").?.integer);
+        try testing.expectEqual(@as(i64, 41), meta.get("num_layers").?.integer);
+    }
+    entry.engine = null;
+    entry.state = .loading;
+    entry.releaseRetainedCpuState();
+    entry.state = .unloaded;
+
+    // Native MLX path: config.json dimensions remain untouched.
+    var native_cfg = model_mod.ModelConfig{ .model_type = "qwen3_5", .vocab_size = 151936, .hidden_size = 4096, .num_hidden_layers = 36, .max_position_embeddings = 32768 };
+    var native_cc = chat_mod.ChatConfig{ .chat_template = "{{ messages }}", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    var native = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "native-mlx", .path = "/m/native", .state = .ready, .config = &native_cfg, .chat_config = &native_cc, .refcount = std.atomic.Value(u32).init(0) });
+    {
+        const body = try renderModelEntry(a, io, &native, null);
+        defer a.free(body);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, body, .{});
+        defer parsed.deinit();
+        const meta = parsed.value.object.get("meta").?.object;
+        try testing.expectEqual(@as(i64, 151936), meta.get("vocab_size").?.integer);
+        try testing.expectEqual(@as(i64, 4096), meta.get("hidden_size").?.integer);
+        try testing.expectEqual(@as(i64, 36), meta.get("num_layers").?.integer);
+        try testing.expectEqualStrings("mlx", meta.get("engine").?.string);
+    }
 }

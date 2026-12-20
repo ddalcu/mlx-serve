@@ -15,6 +15,8 @@
 #endif
 
 #include <algorithm>
+#include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -154,6 +156,65 @@ bool mlx_llama_is_eog(mlx_llama_engine *e, int32_t token) {
 
 int32_t mlx_llama_n_vocab(mlx_llama_engine *e) {
     return llama_vocab_n_tokens(e->vocab);
+}
+
+static int32_t meta_pos_int(const struct llama_model *model, const char *key) {
+    char val[64];
+    const int32_t val_len = llama_model_meta_val_str(model, key, val, sizeof(val));
+    if (val_len <= 0 || (size_t)val_len >= sizeof(val)) return 0;
+    if (val[0] < '0' || val[0] > '9') return 0;
+    errno = 0;
+    char *end = nullptr;
+    const long parsed = strtol(val, &end, 10);
+    if (errno != 0 || end == val || *end != '\0' || parsed <= 0 || parsed > INT32_MAX) return 0;
+    return (int32_t)parsed;
+}
+
+static bool meta_arch_key(const struct llama_model *model, const char *suffix, char *out, size_t cap) {
+    char arch[128];
+    const int32_t arch_len = llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch));
+    if (arch_len <= 0 || (size_t)arch_len >= sizeof(arch)) return false;
+    const int n = snprintf(out, cap, "%s.%s", arch, suffix);
+    return n > 0 && (size_t)n < cap;
+}
+
+int32_t mlx_llama_n_embd(mlx_llama_engine *e) {
+    return llama_model_n_embd(e->model);
+}
+
+int32_t mlx_llama_n_layer(mlx_llama_engine *e) {
+    return llama_model_n_layer(e->model);
+}
+
+int32_t mlx_llama_n_head(mlx_llama_engine *e) {
+    char key[192];
+    if (!meta_arch_key(e->model, "attention.head_count", key, sizeof(key))) return 0;
+    return meta_pos_int(e->model, key);
+}
+
+int32_t mlx_llama_n_head_kv(mlx_llama_engine *e) {
+    char key[192];
+    if (!meta_arch_key(e->model, "attention.head_count_kv", key, sizeof(key))) return 0;
+    return meta_pos_int(e->model, key);
+}
+
+int32_t mlx_llama_head_dim(mlx_llama_engine *e) {
+    char key[192];
+    if (!meta_arch_key(e->model, "attention.key_length", key, sizeof(key))) return 0;
+    const int32_t k_dim = meta_pos_int(e->model, key);
+    if (k_dim <= 0) return 0;
+    if (!meta_arch_key(e->model, "attention.value_length", key, sizeof(key))) return 0;
+    if (meta_pos_int(e->model, key) != k_dim) return 0;
+    char probe[8];
+    if (meta_arch_key(e->model, "attention.key_length_swa", key, sizeof(key)) &&
+        llama_model_meta_val_str(e->model, key, probe, sizeof(probe)) >= 0) {
+        if (meta_pos_int(e->model, key) != k_dim) return 0;
+    }
+    if (meta_arch_key(e->model, "attention.value_length_swa", key, sizeof(key)) &&
+        llama_model_meta_val_str(e->model, key, probe, sizeof(probe)) >= 0) {
+        if (meta_pos_int(e->model, key) != k_dim) return 0;
+    }
+    return k_dim;
 }
 
 bool mlx_llama_has_mtp(mlx_llama_engine *e) {

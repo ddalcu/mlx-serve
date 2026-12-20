@@ -213,6 +213,16 @@ pub const Sink = extern struct {
 
 pub const Status = extern struct { size: u32 = @sizeOf(Status), running: u32 = 0, waiting: u32 = 0, decode_tps: f64 = 0, prefill_tps: f64 = 0 };
 pub const Memory = extern struct { size: u32 = @sizeOf(Memory), active: u64 = 0, cache: u64 = 0, peak: u64 = 0 };
+/// Architecture dimensions of an opened model (`Engine.model_geometry`); 0 = unknown or non-uniform.
+pub const Geometry = extern struct {
+    size: u32 = @sizeOf(Geometry),
+    vocab_size: u32 = 0,
+    hidden_size: u32 = 0,
+    num_hidden_layers: u32 = 0,
+    num_attention_heads: u32 = 0,
+    num_key_value_heads: u32 = 0,
+    head_dim: u32 = 0,
+};
 
 pub const Engine = extern struct {
     size: u32 = @sizeOf(Engine),
@@ -247,10 +257,13 @@ pub const Engine = extern struct {
     // ── a host_gpu_thread engine's memory side
     admission: ?*const Admission = null,
 
-    // ── appended: the host reads each by size (`contextFor`)
+    // ── appended: the host reads each by size (`contextFor`, `modelGeometry`)
     /// The context `o` would open, prompt + reply, before any open: pure, no GPU, no memory read (`o.context` 0 =
     /// the engine's own). Null = known only once it opens.
     context_for: ?*const fn (o: *const Open, out: *u32) callconv(.c) Verdict = null,
+    /// Architecture dimensions of an opened model, filled into `out` (0 = unknown or non-uniform).
+    /// Null = engine does not expose geometry beyond `Info.vocab_size`.
+    model_geometry: ?*const fn (e: *anyopaque, out: *Geometry) callconv(.c) void = null,
 
     /// The smallest table this host takes: an engine built before the appended members.
     pub const min_size: u32 = @offsetOf(Engine, "context_for");
@@ -259,6 +272,12 @@ pub const Engine = extern struct {
     pub fn contextFor(t: *const Engine) ?*const fn (o: *const Open, out: *u32) callconv(.c) Verdict {
         if (t.size < @offsetOf(Engine, "context_for") + @sizeOf(usize)) return null;
         return t.context_for;
+    }
+
+    /// `model_geometry`, or null from an engine built before it.
+    pub fn modelGeometry(t: *const Engine) ?*const fn (e: *anyopaque, out: *Geometry) callconv(.c) void {
+        if (t.size < @offsetOf(Engine, "model_geometry") + @sizeOf(usize)) return null;
+        return t.model_geometry;
     }
 };
 
@@ -396,14 +415,15 @@ test "engine abi: extern layouts are pinned (64-bit)" {
     try expectLayout(Sink, 16, .{ .ctx = 0, .event = 8 });
     try expectLayout(Status, 32, .{ .size = 0, .running = 4, .waiting = 8, .decode_tps = 16, .prefill_tps = 24 });
     try expectLayout(Memory, 32, .{ .size = 0, .active = 8, .cache = 16, .peak = 24 });
+    try expectLayout(Geometry, 28, .{ .size = 0, .vocab_size = 4, .hidden_size = 8, .num_hidden_layers = 12, .num_attention_heads = 16, .num_key_value_heads = 20, .head_dim = 24 });
     try expectLayout(Admission, 48, .{ .size = 0, .context = 8, .pin_context = 16, .max_safe_context = 24, .cache_budget = 32, .admit = 40 });
     try expectLayout(Bill, 48, .{ .size = 0, .needed = 8, .available = 16, .evictable = 24, .reclaimable = 32, .chunk = 40 });
-    try expectLayout(Engine, 168, .{ .size = 0, .version = 4, .probe = 8, .load_bytes = 16, .open = 24, .close = 32, .submit = 40, .cancel = 48, .step = 56, .status = 64, .memory = 72, .report_json = 80, .trim = 88, .media_rows = 96, .embed = 104, .decide = 112, .tokenize = 120, .token_bytes = 128, .chat_template = 136, .render = 144, .admission = 152, .context_for = 160 });
+    try expectLayout(Engine, 176, .{ .size = 0, .version = 4, .probe = 8, .load_bytes = 16, .open = 24, .close = 32, .submit = 40, .cancel = 48, .step = 56, .status = 64, .memory = 72, .report_json = 80, .trim = 88, .media_rows = 96, .embed = 104, .decide = 112, .tokenize = 120, .token_bytes = 128, .chat_template = 136, .render = 144, .admission = 152, .context_for = 160, .model_geometry = 168 });
     try testing.expectEqual(@as(u32, 160), Engine.min_size);
 }
 
 test "engine abi: every struct carrying `size` has it first, as a u32 defaulting to its own size" {
-    inline for (.{ Host, Open, Info, Grammar, Think, ToolGate, Request, Stats, Event, Status, Memory, Engine, Admission, Bill }) |T| {
+    inline for (.{ Host, Open, Info, Grammar, Think, ToolGate, Request, Stats, Event, Status, Memory, Geometry, Engine, Admission, Bill }) |T| {
         try testing.expectEqual(@as(usize, 0), @offsetOf(T, "size"));
         try testing.expectEqual(u32, @FieldType(T, "size"));
         const d = @typeInfo(T).@"struct".field_attrs[0].defaultValue(u32) orelse return error.NoSizeDefault;
@@ -424,6 +444,27 @@ test "engine abi: an engine built before context_for reads it as absent; one bui
     try testing.expect(t.contextFor() != null);
     t.size = Engine.min_size;
     try testing.expect(t.contextFor() == null);
+    try testing.expect(t.modelGeometry() == null);
+}
+
+test "engine abi: an engine built before model_geometry reads it as absent; one built after answers" {
+    // Bar: tables at `min_size` (160) or 168 bytes read `modelGeometry()` as null; full tables (176) return the hook.
+    const Fake = struct {
+        fn geom(_: *anyopaque, out: *Geometry) callconv(.c) void {
+            out.* = .{ .vocab_size = 202048, .hidden_size = 6656, .num_hidden_layers = 52, .num_attention_heads = 32, .num_key_value_heads = 2, .head_dim = 128 };
+        }
+    };
+    var t: Engine = undefined;
+    t.size = @sizeOf(Engine);
+    t.model_geometry = &Fake.geom;
+    try testing.expect(t.modelGeometry() != null);
+    var g: Geometry = .{};
+    var dummy: u8 = 0;
+    t.modelGeometry().?(&dummy, &g);
+    try testing.expectEqual(@as(u32, 52), g.num_hidden_layers);
+    try testing.expectEqual(@as(u32, 128), g.head_dim);
+    t.size = @offsetOf(Engine, "model_geometry");
+    try testing.expect(t.modelGeometry() == null);
 }
 
 test "engine abi: Caps bit positions are pinned" {

@@ -64,6 +64,7 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             .chat_template = chatTemplate,
             .render = null,
             .context_for = contextFor,
+            .model_geometry = modelGeometry,
         };
 
         /// The sequence `open` gives `o`, before any open.
@@ -77,6 +78,7 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
             engine: *B.LlamaEngine,
             ctx: *B.LlamaContext,
             caps: abi.Caps,
+            geometry: abi.Geometry,
             eos: []u32,
             tokens: TokenTable,
             file_bytes: u64,
@@ -196,6 +198,14 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
                     .drafts = opened.ctx.mtpDrafts() > 0,
                     .prefix_cache = true,
                 },
+                .geometry = .{
+                    .vocab_size = @intCast(vocab),
+                    .hidden_size = @intCast(@max(opened.engine.nEmbd(), 0)),
+                    .num_hidden_layers = @intCast(@max(opened.engine.nLayer(), 0)),
+                    .num_attention_heads = @intCast(@max(opened.engine.nHead(), 0)),
+                    .num_key_value_heads = @intCast(@max(opened.engine.nHeadKv(), 0)),
+                    .head_dim = @intCast(@max(opened.engine.headDim(), 0)),
+                },
                 .eos = try eos.toOwnedSlice(gpa),
                 .tokens = tokens,
                 .file_bytes = fileBytes(path),
@@ -216,6 +226,16 @@ pub fn Adapter(comptime B: type, comptime gpa: std.mem.Allocator) type {
                 .vocab_size = @intCast(vocab),
             };
             return st;
+        }
+
+        fn modelGeometry(e: *anyopaque, out: *abi.Geometry) callconv(.c) void {
+            const g = state(e).geometry;
+            if (out.size >= @offsetOf(abi.Geometry, "vocab_size") + @sizeOf(u32)) out.vocab_size = g.vocab_size;
+            if (out.size >= @offsetOf(abi.Geometry, "hidden_size") + @sizeOf(u32)) out.hidden_size = g.hidden_size;
+            if (out.size >= @offsetOf(abi.Geometry, "num_hidden_layers") + @sizeOf(u32)) out.num_hidden_layers = g.num_hidden_layers;
+            if (out.size >= @offsetOf(abi.Geometry, "num_attention_heads") + @sizeOf(u32)) out.num_attention_heads = g.num_attention_heads;
+            if (out.size >= @offsetOf(abi.Geometry, "num_key_value_heads") + @sizeOf(u32)) out.num_key_value_heads = g.num_key_value_heads;
+            if (out.size >= @offsetOf(abi.Geometry, "head_dim") + @sizeOf(u32)) out.head_dim = g.head_dim;
         }
 
         fn close(e: *anyopaque) callconv(.c) void {
@@ -402,6 +422,11 @@ test {
 /// other id 0) and it samples their argmax, so a shaped row changes what comes out; an MTP round accepts every draft.
 const FakeBridge = struct {
     pub const vocab = 1024;
+    pub const embd = 2048;
+    pub const layers = 24;
+    pub const heads = 16;
+    pub const kv_heads = 4;
+    pub const head_dim = 64;
     pub const Sampling = struct { temperature: f32, top_k: i32 = 0, top_p: f32 = 1, min_p: f32 = 0 };
     pub const LlamaEngine = struct {
         pub fn open(a: std.mem.Allocator, _: []const u8, _: bridge.OpenOptions) !*LlamaEngine {
@@ -418,6 +443,21 @@ const FakeBridge = struct {
         }
         pub fn nVocab(_: *LlamaEngine) i32 {
             return vocab;
+        }
+        pub fn nEmbd(_: *LlamaEngine) i32 {
+            return embd;
+        }
+        pub fn nLayer(_: *LlamaEngine) i32 {
+            return layers;
+        }
+        pub fn nHead(_: *LlamaEngine) i32 {
+            return heads;
+        }
+        pub fn nHeadKv(_: *LlamaEngine) i32 {
+            return kv_heads;
+        }
+        pub fn headDim(_: *LlamaEngine) i32 {
+            return head_dim;
         }
         pub fn tokenizeText(_: *LlamaEngine, a: std.mem.Allocator, text: []const u8, add_special: bool) ![]i32 {
             const ids = try a.alloc(i32, text.len + @intFromBool(add_special));
@@ -568,6 +608,14 @@ test "llama adapter: an EOG id ends a request unemitted; a follow-up reuses its 
     try testing.expectEqual(@as(u32, 2), info.max_concurrent);
     try testing.expectEqual(default_context, info.context_window);
     try testing.expectEqual(@as(u32, FakeBridge.vocab), info.vocab_size);
+    var geom: abi.Geometry = .{};
+    Fake.table.modelGeometry().?(e, &geom);
+    try testing.expectEqual(@as(u32, FakeBridge.vocab), geom.vocab_size);
+    try testing.expectEqual(@as(u32, FakeBridge.embd), geom.hidden_size);
+    try testing.expectEqual(@as(u32, FakeBridge.layers), geom.num_hidden_layers);
+    try testing.expectEqual(@as(u32, FakeBridge.heads), geom.num_attention_heads);
+    try testing.expectEqual(@as(u32, FakeBridge.kv_heads), geom.num_key_value_heads);
+    try testing.expectEqual(@as(u32, FakeBridge.head_dim), geom.head_dim);
     try testing.expect(info.caps.batches and !info.caps.drafts and info.caps.penalties and info.caps.logprobs and !info.caps.grammar);
 
     var prompt: [20]u32 = undefined;

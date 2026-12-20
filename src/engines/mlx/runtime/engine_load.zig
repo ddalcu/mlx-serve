@@ -43,7 +43,8 @@ pub fn loadGguf(sch: *Scheduler, params: anytype, route: GgufRoute) !void {
     const s = try Served.open(sch.allocator, kind, at, &params.entry.load_progress, &sch.engine_gauges, sch.metrics);
     errdefer s.close();
     try confirmEngineContext(params, s);
-    // The stub's geometry is a placeholder: the row's model maximum is the GGUF's own.
+    // The stub's geometry is zeroed: adopt the engine's real dimensions and the GGUF's trained window.
+    s.applyGeometry(params.config);
     params.config.max_position_embeddings = if (trained > 0) trained else s.info.context_window;
     // The host renders a GGUF's embedded template through its own Jinja (tool synthesis included).
     if (s.chatTemplate()) |tmpl| try chat_mod.adoptChatTemplate(params.chat_config, tmpl);
@@ -90,6 +91,7 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, name: []const u8, kind: Kin
     errdefer s.close();
     log.info("[plugin] {s} serves {s}\n", .{ name, params.entry.id });
     try confirmEngineContext(params, s);
+    s.applyGeometry(params.config);
     if (s.chatTemplate()) |tmpl| try chat_mod.adoptChatTemplate(params.chat_config, tmpl);
     install(sch, params, s, "");
 }

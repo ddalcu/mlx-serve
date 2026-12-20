@@ -1074,6 +1074,7 @@ Collective operations handed to a `ModelTable.dist` plugin loaded on a `--dist t
 | `world_size` | `u32` | `1` |  |
 | `all_sum` | `*const fn (ctx: ?*anyopaque, x: Array, out: *Array) callconv(.c) Verdict` |  | Elementwise sum of `x` across every rank in the group; returns a new owned `Array` reference in `out`. |
 | `all_gather` | `*const fn (ctx: ?*anyopaque, x: Array, out: *Array) callconv(.c) Verdict` |  | Concatenates every rank's `x` on axis 0 in rank order; returns a new owned `Array` reference in `out`. |
+| `prefill_halves` | `?*const fn (d: *const DistOps, stream: Stream, rows: u32, ctx: *anyopaque, produce: Producer, out: [*]Array) callconv(.c) Verdict` | `null` | Calls produce twice in row order, starting each sum immediately. On success out receives two owned references on stream. The producer lends each partial until the call returns. |
 
 ### `DistHooks` (extern struct)
 
@@ -2060,6 +2061,20 @@ Runs on the engine's thread; returns at once. `stop` ends the request as `finish
 | `cache` | `u64` | `0` |  |
 | `peak` | `u64` | `0` |  |
 
+### `Geometry` (extern struct)
+
+Architecture dimensions of an opened model (`Engine.model_geometry`); 0 = unknown or non-uniform.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(Geometry)` |  |
+| `vocab_size` | `u32` | `0` |  |
+| `hidden_size` | `u32` | `0` |  |
+| `num_hidden_layers` | `u32` | `0` |  |
+| `num_attention_heads` | `u32` | `0` |  |
+| `num_key_value_heads` | `u32` | `0` |  |
+| `head_dim` | `u32` | `0` |  |
+
 ### `Engine` (extern struct)
 
 | Field | Type | Default | |
@@ -2086,6 +2101,7 @@ Runs on the engine's thread; returns at once. `stop` ends the request as `finish
 | `render` | `?*const fn (e: *anyopaque, chat_json: Str, out: [*]u32, cap: usize) callconv(.c) usize` |  |  |
 | `admission` | `?*const Admission` | `null` |  |
 | `context_for` | `?*const fn (o: *const Open, out: *u32) callconv(.c) Verdict` | `null` | The context `o` would open, prompt + reply, before any open: pure, no GPU, no memory read (`o.context` 0 = the engine's own). Null = known only once it opens. |
+| `model_geometry` | `?*const fn (e: *anyopaque, out: *Geometry) callconv(.c) void` | `null` | Architecture dimensions of an opened model, filled into `out` (0 = unknown or non-uniform). Null = engine does not expose geometry beyond `Info.vocab_size`. |
 
 ### `Admission` (extern struct)
 
