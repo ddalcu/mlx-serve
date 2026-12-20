@@ -58,8 +58,7 @@ fn carried(sc: *Scope, ops: *const abi.CacheOps, cache: abi.Handle, layer: u32, 
     return if (prev.ctx != null) .{ .ctx = prev.ctx } else sc.zeros(shape, dt);
 }
 
-fn decodeRows(sc: *Scope, cfg: *const config.Config, w: *const weights.GdpWeights, projected: Array, ops: *const abi.CacheOps, caches: []const abi.Handle, layer: u32, parts: []Array) !Array {
-    const h: c_int = @intCast(cfg.gdp_num_heads);
+fn decodeRows(sc: *Scope, cfg: *const config.Config, w: *const weights.GdpWeights, projected: Array, ops: *const abi.CacheOps, caches: []const abi.Handle, layer: u32, parts: []Array, conv_shape: [3]c_int, state_shape: [4]c_int) !Array {
     var at: usize = 0;
     var count: usize = 0;
     while (at < caches.len) : (count += 1) {
@@ -69,8 +68,8 @@ fn decodeRows(sc: *Scope, cfg: *const config.Config, w: *const weights.GdpWeight
         var conv: [4]Array = undefined;
         var state: [4]Array = undefined;
         for (group, conv[0..n], state[0..n]) |cache, *c, *s| {
-            c.* = try carried(sc, ops, cache, layer, .conv, &.{ 1, 3, h * 704 }, .bfloat16);
-            s.* = try carried(sc, ops, cache, layer, .ssm, &.{ 1, h, 64, 128 }, .float32);
+            c.* = try carried(sc, ops, cache, layer, .conv, &conv_shape, .bfloat16);
+            s.* = try carried(sc, ops, cache, layer, .ssm, &state_shape, .float32);
         }
         const rows = if (n == caches.len) projected else try sc.slice(projected, 1, @intCast(at), @intCast(at + n));
         const out = try kernels.gdpDecode(sc, rows, conv[0..n], state[0..n], .{
@@ -131,7 +130,7 @@ pub fn forward(
         const projected = try w.in_proj.forward(sc, input);
         const all = if (caches.len == 1) projected else try sc.reshape(projected, &.{ 1, total, -1 });
         if (kernels.useMetal(sc.s) and oneLaunch(cfg, t, capture_verify, act_dt, mlx.mlx_array_dtype(all), w.in_proj.s.ctx != null)) {
-            const flat = try decodeRows(sc, cfg, w, all, ops, caches, layer, parts);
+            const flat = try decodeRows(sc, cfg, w, all, ops, caches, layer, parts, .{ 1, k_w - 1, conv_dim }, .{ 1, h, dv, dk });
             return w.wo.forward(sc, if (caches.len == 1) flat else try sc.reshape(flat, &.{ sh[0], t, gate_dim }));
         }
         qkv_src = all;

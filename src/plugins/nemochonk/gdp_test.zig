@@ -200,8 +200,19 @@ test "nemochonk gdp decode: forward joins groups in order and updates each slot'
     }
     const zero_conv = try keep.zeros(&.{ 1, 3, h * 704 }, .bfloat16);
     const zero_state = try keep.zeros(&.{ 1, h, 64, 128 }, .float32);
-    // Each increase adds fresh slots alongside running ones.
-    for ([_]usize{ 1, 2, 3, 4, 5, 8, 16, 16 }) |n| {
+    // Each increase adds fresh slots alongside running ones. `groups` is the launch split: 4s, then a 2, then a 1.
+    const steps = [_]struct { n: usize, groups: []const c_int }{
+        .{ .n = 1, .groups = &.{1} },
+        .{ .n = 2, .groups = &.{2} },
+        .{ .n = 3, .groups = &.{ 2, 1 } },
+        .{ .n = 4, .groups = &.{4} },
+        .{ .n = 5, .groups = &.{ 4, 1 } },
+        .{ .n = 8, .groups = &.{ 4, 4 } },
+        .{ .n = 16, .groups = &.{ 4, 4, 4, 4 } },
+        .{ .n = 16, .groups = &.{ 4, 4, 4, 4 } },
+    };
+    for (steps) |step| {
+        const n = step.n;
         var sc = Scope.init(testing.allocator, keep.s);
         defer sc.deinit();
         const shape = [_]c_int{ @intCast(n), 1, hidden };
@@ -216,10 +227,13 @@ test "nemochonk gdp decode: forward joins groups in order and updates each slot'
             rows[i] = ref[i].flat;
         }
         const want = try w.wo.forward(&sc, try sc.concat(rows[0..n], 0));
-        var parts: [16]A = undefined;
+        var parts: [16]A = @splat(.{});
         const got = try gdp.forward(&sc, &cfg, &w, x, &cache.ops, handles[0..n], 0, false, parts[0..n]);
         try mlx.evalFields(.{ want, got });
         try expectBits(want, got);
+        // Each one-launch group leaves its [1, g, H*64] output in `parts`; the per-slot chain leaves one entry per slot.
+        for (step.groups, parts[0..step.groups.len]) |g, part| try testing.expectEqualSlices(c_int, &.{ 1, g, h * 64 }, mlx.getShape(part));
+        for (parts[step.groups.len..n]) |part| try testing.expect(part.ctx == null);
         for (slots[0..n], ref[0..n]) |slot, row| {
             try expectBits(row.conv, slot.layers[0].conv);
             try expectBits(row.state, slot.layers[0].ssm);
