@@ -124,6 +124,13 @@ pub const Drafting = struct {
     /// A drafted round: `gain` = the ms of plain rounds its tokens would have cost, `took` = what it took. A stall (a
     /// kernel's first compile, a foreign GPU job) is not what a round costs, as for `PlainCost`.
     pub fn record(self: *Drafting, gain: f32, took: f32) void {
+        self.recordAgainst(gain, took, 0);
+    }
+
+    /// `record` for a drafter whose probe costs more as the context grows: `MAX_PERIOD` bounds the probes' share of the
+    /// run only while a lost probe costs about one plain round, so one that loses k of them (`plain_ms` each) owes k
+    /// times the plain rounds. `plain_ms` 0 leaves the schedule by rounds alone.
+    pub fn recordAgainst(self: *Drafting, gain: f32, took: f32, plain_ms: f32) void {
         const wall = @min(took, STALL * if (self.wall > 0) self.wall else if (gain > 0) gain else PRIOR_PLAIN_MS);
         if (self.wall <= 0) {
             self.gain = gain;
@@ -144,9 +151,15 @@ pub const Drafting = struct {
             self.owed = 0;
             self.period = @max(1, self.period / 2);
         } else {
-            self.owed = self.period;
+            self.owed = self.period * lostRounds(self.wall - self.gain, plain_ms);
             self.period = @min(self.period * 2, MAX_PERIOD);
         }
+    }
+
+    /// How many plain rounds a loss of `loss_ms` is worth, at least one and at most `MAX_PERIOD`.
+    fn lostRounds(loss_ms: f32, plain_ms: f32) u32 {
+        if (!(plain_ms > 0) or !std.math.isFinite(loss_ms)) return 1;
+        return @intFromFloat(std.math.clamp(@ceil(loss_ms / plain_ms), 1, @as(f32, MAX_PERIOD)));
     }
 
     /// A round another backoff decided (a DSpark group's) counted in this one's stats; its own debt is left as it was.
@@ -478,6 +491,23 @@ test "Drafting: a losing draft owes plain rounds, doubling to a cap; a winning p
     d.record(60, 10);
     try testing.expect(d.shouldDraft());
     try testing.expect(d.probes > 0 and d.skipped > 0);
+}
+
+test "Drafting.recordAgainst: a probe that loses eight plain rounds waits eight times as long, up to eight times the cap" {
+    // Probes that buy 40 ms of plain rounds for 200 ms, against a 20 ms plain round: 8 plain rounds lost each.
+    var d = Drafting{ .gain = 40, .wall = 200 };
+    d.recordAgainst(40, 200, 20);
+    try testing.expectEqual(@as(u32, 8), d.owed);
+    var guard: u32 = 0;
+    while (guard < 12) : (guard += 1) {
+        while (!d.shouldDraft()) {}
+        d.recordAgainst(40, 200, 20);
+    }
+    try testing.expectEqual(8 * Drafting.MAX_PERIOD, d.owed);
+    // A probe that loses less than a plain round keeps the plain schedule.
+    var cheap = Drafting{};
+    cheap.recordAgainst(7, 10, 20);
+    try testing.expectEqual(@as(u32, 1), cheap.owed);
 }
 
 test "Drafting: a thin win with scattered misses keeps drafting, because the rounds are weighed by their time" {

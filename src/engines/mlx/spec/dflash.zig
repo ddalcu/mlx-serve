@@ -1380,7 +1380,7 @@ pub fn dflashRecordDrafted(self: *Generator, tokens: usize, wall_ns: u64) void {
         pol.mtp_wall / pol.mtp_tok
     else
         self.dflashPlainMs();
-    pol.drafting.record(tok * ref_ms, wall_ms);
+    pol.drafting.recordAgainst(tok * ref_ms, wall_ms, ref_ms);
 }
 
 /// ms of a plain round for this request (policy rounds only).
