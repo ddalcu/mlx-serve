@@ -28,6 +28,9 @@ def check(port, model, clients, prompt, length):
     expected = reply()
     if not expected:
         raise RuntimeError("empty solo reply")
+    if clients == 1:
+        print(json.dumps(expected, ensure_ascii=False))
+        return
     with concurrent.futures.ThreadPoolExecutor(clients) as pool:
         for index, value in enumerate(pool.map(reply, [threading.Barrier(clients)] * clients)):
             if value != expected:

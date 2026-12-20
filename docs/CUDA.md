@@ -49,6 +49,10 @@ mlx-serve on NVIDIA GPUs: MLX's CUDA backend on Linux (x86_64 and aarch64) and W
   - `qmv_cuda` declines unless the weight is 4- or 8-bit affine, group 32/64/128, bf16/f16, and `k % 128 == 0`.
 - **Music DiT linears (ACE-Step, the YuE2 NAR, HeartMuLa's codec) run MXFP8 on sm_100 and later** (LOSSY, on by default, `--no-w8a8` off): `sdk/blocks/linear/mxfp8_cuda.zig` requantizes them at load, replacing the packed weights, and runs MLX's cuBLASLt `qqmm`.
 
+### Qwen4 batched rows
+
+On sm_120 and sm_121, compatible Qwen4 expert banks with dense KV keep each request’s solo reduction order by default. This can require separate launches for different prompt lengths. On GB10 at 16 clients, Qwen4-35B-A3B-oQ4e-mtp CSV decode throughput fell from 152.38 to 144.29 tokens/s (−5.31%, including prefill), while greedy first replies on the number prompt went from 0/192 to 192/192 matching solo. To check solo output, serve main and the patched build in turn with `--no-batched-decode --kv-quant off --prefix-cache-entries 0 --prefix-cache-disk 0 --no-mtp --no-pld --no-drafter`. Run `python3 tests/test_qwen4_rows.py 8080 Qwen4-35B-A3B-oQ4e-mtp 1` from the patched checkout against each, saving stdout to `main.txt` and `branch.txt`. On GB10, `cmp main.txt branch.txt` exited 0 for both the one-token number and the 12-token CSV reply.
+
 ## Memory
 
 - **Where CUDA has no concurrent managed access (Windows, WSL), a CPU-stream buffer is pinned HOST memory that the GPU reads over PCIe** (decode ran 4.6x slower). Every weight loader takes `mlx.weightLoadStream()`, and `status.get{Available,Total}MemBytes` report VRAM there.
@@ -257,6 +261,7 @@ Guard: `tests/test_cuda_qmm_short_k.sh` (memcheck on short-K matmuls; a suite re
 | `mlx-cuda-sdpa-head-dim-256-512.patch` | fused attention at head dims 256 and 512 | Possible, as a custom attention kernel (as `msv_attn_p256` is on Metal) |
 | `mlx-cuda-row-dot-matvec.patch` | 16-byte mat-vecs for bf16/fp8/fp4 rows and few-row fp gathers; `device_info` reports `integrated` | Partly: a `cuda_kernel` could take the expert gather, but gemv and `quantized_matmul` dispatch inside MLX |
 | `mlx-cuda-sorted-gather-experts.patch` | the sorted fp expert gather's grid: CTAs per (N tile, expert), heavy experts split | No: it reuses `qmm_sm80`'s mainloop |
+| `mlx-cuda-shared-projection.patch` | Keeps per-request reductions for broadcast weights, rotary offsets and pooled KV decode | cuBLASLt algorithm selection and cuDNN dispatch live inside MLX |
 | `mlx-cuda-graphs-switch.patch` | `mlx_cuda_set_graphs`: CUDA graphs on or off at runtime | No: the encoder's mode |
 | `mlx-cuda-sorted-gather-matvec.patch` | below 4 rows per expert, the sorted fp gather's mat-vec loads each expert once per run of rows | Yes: a `cuda_kernel` could take it, if it reproduced `row_dot`'s arithmetic |
 | `mlx-cuda-qmm-short-k-prefetch.patch` | `qmm_sm80` prefetches no tile past a K of one or two tiles | No: MLX's own kernel; a fix to send upstream |
