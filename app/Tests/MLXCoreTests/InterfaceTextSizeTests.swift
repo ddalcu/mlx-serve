@@ -41,6 +41,7 @@ final class InterfaceTextSizeTests: XCTestCase {
         XCTAssertGreaterThan(CodeBlockText.font.pointSize, code)
         XCTAssertEqual(CodeBlockText.font.pointSize, CodeBlockLayout.fontSize)
         XCTAssertGreaterThan(CodeBlockText.lineHeight, line)
+        XCTAssertEqual(CodeBlockText.lineHeight, NSLayoutManager().defaultLineHeight(for: CodeBlockText.font))
         XCTAssertGreaterThan(TerminalLogTextView.textFont.pointSize, log)
     }
 

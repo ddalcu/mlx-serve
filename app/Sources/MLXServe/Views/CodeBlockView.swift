@@ -81,8 +81,17 @@ enum CodeBlockText {
     static var font: NSFont { NSFont.monospacedSystemFont(ofSize: CodeBlockLayout.fontSize, weight: .regular) }
 
     /// The text system's own line height for `font`. Every line of a code
-    /// block is this tall — one font, no attachments, no wrapping.
-    static var lineHeight: CGFloat { NSLayoutManager().defaultLineHeight(for: font) }
+    /// block is this tall — one font, no attachments, no wrapping. Measured
+    /// blocks read it on every layout pass, so it is computed once per size
+    /// instead of building a layout manager per read.
+    static var lineHeight: CGFloat {
+        let size = CodeBlockLayout.fontSize
+        if let cached = cachedLineHeight, cached.size == size { return cached.height }
+        let height = NSLayoutManager().defaultLineHeight(for: font)
+        cachedLineHeight = (size, height)
+        return height
+    }
+    private static var cachedLineHeight: (size: CGFloat, height: CGFloat)?
 
     private static let paragraph: NSParagraphStyle = {
         let p = NSMutableParagraphStyle()
