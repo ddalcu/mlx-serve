@@ -50,7 +50,7 @@ const Result = struct { y: Array, states: Array };
 
 pub fn scan(g: *ops.Graph, geo: Geo, conv: Array, dt: Array, decay: Array, initial: Array, save: bool) !Result {
     const rows = ops.shape(dt)[1];
-    const out = try cuda.launchWithLog(
+    const out = try cuda.launchGraph(
         g,
         kernel,
         .{ conv, dt, decay, initial },

@@ -36,7 +36,7 @@ pub fn project(sc: *Scope, hidden: Array, weight: Array) !?Array {
 
     switch (mlx.mlx_array_dtype(hidden)) {
         inline .bfloat16, .float32 => |dtype| {
-            const result = try cuda.launch(sc, kernel(dtype), .{ hidden, weight }, .{
+            const result = try cuda.launchScope(sc, kernel(dtype), .{ hidden, weight }, .{
                 .{ .shape = &.{ 1, w[0] }, .dtype = .float32 },
             }, .{ 32 * w[0], 1, 1 }, .{ threads, 1, 1 }, &.{.{ "D", w[1] }});
             return result[0];
