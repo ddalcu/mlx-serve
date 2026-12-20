@@ -1,4 +1,5 @@
 //! MLX custom kernels on the inference thread. A name identifies one source and pointer signature.
+//! MoE and hyper-connection launchers can follow when this helper supports dtype arguments and dynamic shared memory.
 const mlx = @import("../../mlx/ffi.zig");
 const Scope = @import("../../mlx/scope.zig").Scope;
 const log = @import("../util/log.zig");
@@ -27,7 +28,7 @@ pub const Kernel = struct {
     inputs: []const [*:0]const u8,
     outputs: []const [*:0]const u8,
 
-    fn get(comptime self: Kernel) !mlx.mlx_fast_cuda_kernel {
+    fn get(comptime self: Kernel, comptime message: []const u8, fields: anytype) !mlx.mlx_fast_cuda_kernel {
         const Cache = struct {
             const name = self.name;
             var kernel: ?mlx.mlx_fast_cuda_kernel = null;
@@ -40,7 +41,7 @@ pub const Kernel = struct {
         const k = mlx.mlx_fast_cuda_kernel_new(Cache.name, ins, outs, self.body, self.header, true, 0);
         if (k.ctx == null) return error.CudaKernelCreateFailed;
         Cache.kernel = k;
-        log.info("[cuda] " ++ self.name ++ " engaged\n", .{});
+        log.info(message, fields);
         return k;
     }
 };
@@ -58,8 +59,23 @@ pub fn launch(
     block: [3]c_int,
     args: []const Arg,
 ) ![spec.outputs.len]Array {
+    return launchWithLog(sc, spec, inputs, outputs, grid, block, args, "[cuda] " ++ spec.name ++ " engaged\n", .{});
+}
+
+/// The caller's Scope or Graph owns the outputs. Log the geometry only on first use.
+pub fn launchWithLog(
+    sc: anytype,
+    comptime spec: Kernel,
+    inputs: [spec.inputs.len]Array,
+    outputs: [spec.outputs.len]Output,
+    grid: [3]c_int,
+    block: [3]c_int,
+    args: []const Arg,
+    comptime message: []const u8,
+    fields: anytype,
+) ![spec.outputs.len]Array {
     if (comptime @import("builtin").os.tag.isDarwin()) return error.CudaUnavailable;
-    const kernel = try spec.get();
+    const kernel = try spec.get(message, fields);
     const config = mlx.mlx_fast_cuda_kernel_config_new();
     defer mlx.mlx_fast_cuda_kernel_config_free(config);
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(config, grid[0], grid[1], grid[2]));
@@ -74,8 +90,12 @@ pub fn launch(
     try mlx.check(mlx.mlx_fast_cuda_kernel_apply(&out, kernel, in, config, sc.s));
     var result: [spec.outputs.len]Array = undefined;
     for (&result, 0..) |*item, i| {
-        var value = mlx.mlx_array_new();
-        item.* = try sc.res(mlx.mlx_vector_array_get(&value, out, i), &value);
+        if (@TypeOf(sc) == *Scope) {
+            var value = mlx.mlx_array_new();
+            item.* = try sc.res(mlx.mlx_vector_array_get(&value, out, i), &value);
+        } else {
+            item.* = try sc.call(mlx.mlx_vector_array_get, .{ out, i });
+        }
     }
     return result;
 }
