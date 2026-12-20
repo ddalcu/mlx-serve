@@ -1,8 +1,8 @@
-// Batched QSA raw-key ring shift-and-append for up to 24 decode slots (S=1, RING=32, D=128, bf16).
-// Each threadgroup z=bb shifts slot bb's 32-row ring left by 1 and appends KNEW[bb, 0, :] at row 31.
+// Batched QSA raw-key ring shift-and-append for up to 24 slots (S=1..8, RING=32, D=128, bf16).
+// Each threadgroup z=bb shifts slot bb's 32-row ring left by S and appends KNEW[bb, 0..S-1, :] at rows 32-S..31.
 const int bb = int(threadgroup_position_in_grid.z);
 const int tid = int(thread_position_in_threadgroup.x);
-const device vec<bfloat, 4>* K4 = (const device vec<bfloat, 4>*)KNEW + (long)bb * 32;
+const device vec<bfloat, 4>* K4 = (const device vec<bfloat, 4>*)KNEW + (long)bb * (S * 32);
 const device vec<bfloat, 4>* R4 = (const device vec<bfloat, 4>*)(
     bb == 1 ? R1 : bb == 2 ? R2 : bb == 3 ? R3 :
     bb == 4 ? R4_in : bb == 5 ? R5 : bb == 6 ? R6 : bb == 7 ? R7 :
@@ -14,5 +14,5 @@ device vec<bfloat, 4>* O4 = (device vec<bfloat, 4>*)OUT + (long)bb * 1024;
 for (int i = tid; i < 1024; i += 256) {
   const int row = i >> 5;
   const int col = i & 31;
-  O4[i] = (row < 31) ? R4[(row + 1) * 32 + col] : K4[col];
+  O4[i] = (row < 32 - S) ? R4[(row + S) * 32 + col] : K4[(row - (32 - S)) * 32 + col];
 }

@@ -1019,6 +1019,34 @@ test "plugin load: the ready hook reaches the model once, and a table without it
     try testing.expectEqual(@as(u32, 1), T.calls);
 }
 
+// Bar: the load asks a model what it holds under its shards (`driver.shedBytes`); a table built before the hook, or
+// without one, sheds none.
+test "plugin load: the shed hook reports what the model holds under its shards, and a table without it sheds none" {
+    const T = struct {
+        fn shed(_: *anyopaque) callconv(.c) u64 {
+            return 4096;
+        }
+        const table: abi.ModelTable = blk: {
+            var t = llama.table;
+            t.shed_bytes = &shed;
+            break :blk t;
+        };
+        const older: abi.ModelTable = blk: {
+            var t = table;
+            t.size = @offsetOf(abi.ModelTable, "shed_bytes");
+            break :blk t;
+        };
+    };
+    var b: Served = undefined;
+    try b.open(.{}, 0x5a1c);
+    defer b.close();
+    try testing.expectEqual(@as(u64, 0), driver.shedBytes(&b.xfm));
+    b.xfm.plugin.?.table = &T.table;
+    try testing.expectEqual(@as(u64, 4096), driver.shedBytes(&b.xfm));
+    b.xfm.plugin.?.table = &T.older;
+    try testing.expectEqual(@as(u64, 0), driver.shedBytes(&b.xfm));
+}
+
 test "plugin forward: an ablated request hands every forward and draft round its direction, a plain one none, a plugin without the cap refuses" {
     const T = struct {
         var seen: ?struct { rows: c_int, cols: c_int, strength: f32, key: u64, first: f32 } = null;

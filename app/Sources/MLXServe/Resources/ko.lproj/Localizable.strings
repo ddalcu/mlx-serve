@@ -92,7 +92,6 @@
 "Context" = "컨텍스트";
 "Audio generation" = "오디오 생성";
 "MCP Marketplace…" = "MCP 마켓플레이스…";
-"On-Device" = "온디바이스";
 "Low" = "낮음";
 "Sharpen (deblur)" = "선명하게(흐림 제거)";
 "Pro (black)" = "Pro(검정)";
@@ -162,7 +161,6 @@
 "Modern" = "모던";
 "Mono" = "모노";
 "Next" = "다음";
-"templates.next" = "다음";
 "Playlist" = "재생 목록";
 "Previous" = "이전";
 "Radio" = "라디오";
@@ -291,7 +289,6 @@
 "Advanced options" = "고급 옵션";
 "Fixed at %@ steps — this model is distilled for a %@-step schedule, so more steps cost time without adding detail." = "%@단계로 고정됨 — 이 모델은 %@단계 스케줄로 증류되었으므로 단계를 늘려도 시간만 더 걸리고 디테일은 늘지 않습니다.";
 "1024 × 768 (4:3 landscape) — 1.8x slower" = "1024 × 768 (4:3 가로) — 1.8배 느림";
-"Optional — the reference audio alone clones the voice" = "선택 사항 — 참조 오디오만으로도 음성을 복제합니다";
 "Diffusion decoder (sharper, slower)" = "디퓨전 디코더(더 선명, 더 느림)";
 "Describe a style, optionally add lyrics, and press Generate." = "스타일을 설명하고, 필요하면 가사를 추가한 후 생성을 누르세요.";
 "DSpark draft stages (DeepSeek‑V4)" = "DSpark 드래프트 단계(DeepSeek‑V4)";
@@ -439,7 +436,6 @@
 "Off (dense bf16)" = "끔(밀집 bf16)";
 "%@ is taken by another app — kept %@." = "%@은(는) 다른 앱이 사용 중입니다 — %@을(를) 유지했습니다.";
 "Model Settings…" = "모델 설정…";
-"Delete…" = "삭제…";
 "%@ model%@ on disk" = "디스크에 모델 %@개";
 "Answer as agent" = "에이전트로 응답";
 "Cancel download" = "다운로드 취소";
@@ -587,7 +583,6 @@
 "Segmentation map" = "분할 맵";
 "American English" = "미국 영어";
 "Loading the model — this can take a while for a large one." = "모델을 로드하고 있습니다. 큰 모델은 시간이 걸릴 수 있습니다.";
-"Temperature (%@)" = "온도(%@)";
 "0 = deterministic greedy. 0.6–1.0 typical chat. Above 1.0 gets erratic. Applies to the app's chats immediately; also becomes the server default for external clients that omit temperature (Claude Code) after a restart." = "0 = 결정적 그리디. 일반 채팅은 0.6–1.0. 1.0을 넘으면 불안정해집니다. 앱 채팅에는 즉시 적용되며, 다시 시작 후에는 temperature를 생략하는 외부 클라이언트(Claude Code)의 서버 기본값도 됩니다.";
 "Reveal Backup" = "백업 보기";
 "Same seed + same settings reproduces the image. Paste one to rerun someone else's; leave it empty for a new one each time." = "같은 시드 + 같은 설정으로 이미지를 재현합니다. 다른 사람의 시드를 붙여넣어 다시 실행하거나, 비워 두면 매번 새로운 시드를 사용합니다.";
@@ -643,7 +638,6 @@
 "View Releases ↗" = "릴리스 보기 ↗";
 "synthesizing" = "종합 중";
 "Text-to-music, with optional lyrics." = "텍스트로 음악 생성, 가사 추가 가능.";
-"Higher = more expressive and varied." = "높을수록 표현이 풍부하고 다양해집니다.";
 "How hard the video is pushed to match your clip — lip sync, timing, performance. 7.0 is the LTX default. Lower drifts from the audio; higher locks to it and can look stiff." = "비디오를 클립에 얼마나 강하게 맞출지 정합니다 — 립싱크, 타이밍, 연기. LTX 기본값은 7.0입니다. 낮추면 오디오에서 벗어나고, 높이면 오디오에 고정되지만 경직되어 보일 수 있습니다.";
 "not set" = "설정되지 않음";
 "Tempo and key are written into the style prompt for this model — it has no separate fields for them." = "이 모델은 템포와 조성을 스타일 프롬프트에 기록합니다 — 별도의 입력 필드가 없습니다.";
@@ -658,7 +652,6 @@
 "Create Task" = "작업 생성";
 "Unknown" = "알 수 없음";
 "Generate" = "생성";
-"Not available on %@" = "%@에서 사용할 수 없음";
 "Server settings" = "서버 설정";
 "Auto" = "자동";
 "Search Files" = "파일 검색";
@@ -1002,7 +995,6 @@
 "Duplicate" = "복제";
 "Open the server status page in your browser" = "브라우저에서 서버 상태 페이지 열기";
 "Synthwave" = "신스웨이브";
-"Speed (%@)" = "속도(%@)";
 "%@\n\nDelete %@?" = "%@\n\n%@을(를) 삭제할까요?";
 "Noticeably better at following detailed, multi-step instructions and reasoning through trickier problems than the smaller Gemma models, without needing a huge amount of memory." = "더 작은 Gemma 모델보다 상세한 다단계 지시를 따르고 까다로운 문제를 추론하는 능력이 눈에 띄게 뛰어나며, 많은 메모리를 필요로 하지 않습니다.";
 "Hey Loki" = "Hey Loki";
@@ -1369,7 +1361,6 @@
 "Tunables that apply regardless of engine. Server-launch flags — restart to apply." = "엔진 종류와 관계없이 적용되는 설정입니다. 서버 실행 설정이므로 적용하려면 다시 시작하세요.";
 "Off" = "끔";
 "App, Menu Bar, or Terminal" = "앱, 메뉴 막대 또는 터미널";
-"On this Mac, no server" = "이 Mac에서, 서버 없음";
 "This can't be undone." = "이 작업은 되돌릴 수 없습니다.";
 "GGUF format" = "GGUF 포맷";
 "Something went wrong" = "문제가 발생했습니다";
@@ -1608,7 +1599,6 @@
 "Keys are stored in plain text in ~/.mlx-serve/providers.json. Prefer an environment variable name for a shared machine. Provider models are never shared over the LAN." = "키는 ~/.mlx-serve/providers.json에 일반 텍스트로 저장됩니다. 공용 컴퓨터에서는 환경 변수 이름을 사용하세요. 제공자 모델은 LAN으로 공유되지 않습니다.";
 "Scanning folder…" = "폴더 스캔 중…";
 "could not download the sandbox kernel (HTTP %lld)" = "샌드박스 커널을 다운로드하지 못했습니다 (HTTP %lld)";
-"No chat models downloaded" = "다운로드한 채팅 모델 없음";
 "Try again" = "다시 시도";
 "Instrumental (no vocals) — experimental" = "연주곡 (보컬 없음) — 실험적";
 "Only use tools when I ask" = "요청할 때만 도구 사용";
@@ -1866,7 +1856,6 @@
 "Exit code %lld. Full server log below — select & copy, or use the Copy Log button." = "종료 코드 %lld. 아래 전체 서버 로그를 선택하여 복사하거나 로그 복사 버튼을 사용하세요.";
 "scheming" = "전략 구상 중";
 "Audio · %.1fs" = "오디오 · %.1f초";
-"Transcript of reference (optional)" = "참조 음성의 대본(선택 사항)";
 "read-only" = "읽기 전용";
 "Steps" = "스텝";
 "Chat opens as soon as this finishes — you can leave it running." = "완료되는 즉시 채팅이 열립니다 — 실행 중인 상태로 두어도 됩니다.";
@@ -2524,7 +2513,6 @@
 "d1 is not a chat model. It is LiquidAI's decision model: it scores each question's options from the next-token distribution at the answer, writing no output tokens. d1-2B reads up to 16 questions in one pass and also answers multiple choice and number estimates; D1-3B reads one question at a time. d1-2B also reads pictures; audio is refused." = "d1은 채팅 모델이 아닙니다. LiquidAI의 의사결정 모델로, 답변 위치의 다음 토큰 분포로 각 질문의 선택지에 점수를 매기며 출력 토큰은 생성하지 않습니다. d1-2B는 한 번의 패스로 최대 16개 질문을 읽고 다중 선택과 수치 추정에도 답합니다. D1-3B는 질문을 하나씩 읽습니다. d1-2B는 이미지도 읽으며 오디오는 거부됩니다.";
 "Intelligence: %lld" = "지능: %lld";
 "Speed: %lld" = "속도: %lld";
-"Quick Create" = "빠른 창작";
 "A decision model an outside plugin serves. It is not a chat model: it answers typed questions about the state with calibrated probabilities." = "외부 플러그인이 제공하는 의사결정 모델입니다. 채팅 모델이 아니며, 상태에 대한 유형이 지정된 질문에 보정된 확률과 함께 답합니다.";
 "Pause session (stops VM to free memory)" = "세션 일시 중지(VM을 중지하여 메모리 확보)";
 "Pause Session" = "세션 일시 중지";

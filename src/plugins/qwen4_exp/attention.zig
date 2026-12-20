@@ -39,7 +39,10 @@ pub fn qwen4AttnProjected(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: 
     defer Qwen4AttnProf.active = false;
     if (fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa) {
         ctx.qsa_mask = if (projected != null and projected.?.idx_qk.ctx != null)
-            try self.qsaMaskFromQk(ctx, projected.?.idx_qk, fa, entry, cache_len, pos_base, batch, seq_len, layer, true)
+            (if (ctx.batch_slots) |slots|
+                try self.qsaMaskBatched(slots, projected.?.idx_qk, fa, layer)
+            else
+                try self.qsaMaskFromQk(ctx, projected.?.idx_qk, fa, entry, cache_len, pos_base, batch, seq_len, layer, true))
         else
             try self.qsaMask(ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len);
     }

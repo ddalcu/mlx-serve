@@ -29,7 +29,6 @@ const mlx_gguf = @import("../../sdk/quant/gguf/claim.zig");
 const media_mod = @import("../media_jobs/gen.zig");
 const transcription_mod = @import("../api/audio/transcription.zig");
 const stb = @import("stb");
-const webp = @import("webp");
 const metrics = @import("../status.zig");
 const instr = @import("../metrics/metrics.zig");
 
@@ -502,6 +501,7 @@ pub fn serve(
     defer global_registry = null;
     request_model.g_model_aliases.alloc = scheduler.registry.allocator;
     request_model.g_model_aliases.path = model_settings_mod.defaultPath(&request_model.g_model_aliases_path);
+    scheduler.registry.pin_settings = &request_model.g_model_aliases;
     sampling.g_generation_settings.alloc = scheduler.registry.allocator;
     sampling.g_generation_settings.path = model_settings_mod.homeFile(&sampling.g_generation_settings_path, "generation-settings.json");
 
@@ -886,6 +886,8 @@ fn idleEvictLoop(ctx: IdleEvictCtx) void {
         // One victim per sweep. `unloadModelIfIdle` blocks on the inference
         // thread, so holding the registry mutex across it would stall every
         // request; the next sweep takes anything else that has gone idle.
+        // A model pinned or unpinned in model-settings.json since its load gets no request to notice it by.
+        sch.registry.refreshKeepResident();
         const now_ms = io_util.nowMsMonotonic(sch.io);
         sch.registry.mutex.lockUncancelable(sch.io);
         const victim = sch.registry.pickIdleEvictable(now_ms, ctx.window_ms);

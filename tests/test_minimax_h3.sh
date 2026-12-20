@@ -452,6 +452,72 @@ assert aud > 0 and aud % 4 == 0, f"audio cond rows {aud} are not two equal-lengt
 print(f"PASS: ref2va engagement — image#1/video#1/audio#2 in order, {vis} visual + {aud} audio cond rows")
 PY
   [ $? -eq 0 ] || rc=1
+
+  # Chained windows on REF2VA: reserves 1 video/total slot for the continuation,
+  # keeps user refs on every window, appends window w's tail as window w+1's
+  # continuation condition, and delivers 9 frames + cross-faded 32 kHz audio.
+  python3 - "$IMGB" "$AUDB" /tmp/h3_ref <<'PY'
+import base64, json, sys
+img, aud, base = sys.argv[1], sys.argv[2], sys.argv[3]
+frames = [base64.b64encode(open(f"{base}_v{i}.png", "rb").read()).decode() for i in range(5)]
+json.dump({"prompt": "x", "num_frames": 5, "width": 64, "height": 64, "steps": 1,
+           "chain_windows": 2, "ref_videos": [{"frames": frames}] * 3}, open("/tmp/h3_ref_400_chain_vid.json", "w"))
+json.dump({"prompt": "x", "num_frames": 5, "width": 64, "height": 64, "steps": 1,
+           "chain_windows": 2, "ref_images": [img] * 9, "ref_videos": [{"frames": frames}] * 2,
+           "ref_audios": [aud]}, open("/tmp/h3_ref_400_chain_tot.json", "w"))
+json.dump({
+    "prompt": "<Picture 1> the cat, <Video 1> the motion, <Audio 2> the mood",
+    "num_frames": 5, "width": 64, "height": 64, "steps": 2, "seed": 11,
+    "chain_windows": 2,
+    "ref_images": [img],
+    "ref_videos": [{"frames": frames, "audio": aud}],
+    "ref_audios": [aud],
+    "stream": True,
+}, open("/tmp/h3_ref_chain.json", "w"))
+PY
+  for case in chain_vid:"at most 2" chain_tot:"at most 11"; do
+    name="${case%%:*}"; want="${case#*:}"; want="${want%\"}"; want="${want#\"}"
+    code=$(curl -s --max-time 120 -X POST "http://127.0.0.1:$PORT/v1/video/generations" -H 'Content-Type: application/json' \
+      --data @/tmp/h3_ref_400_"$name".json -o /tmp/h3_ref_400_"$name"_resp.json -w "%{http_code}")
+    if [ "$code" = "400" ] && grep -qF "$want" /tmp/h3_ref_400_"$name"_resp.json; then
+      echo "PASS: ref2va $name -> named 400"
+    else
+      echo "FAIL: ref2va $name returned $code ($(head -c 160 /tmp/h3_ref_400_"$name"_resp.json))"; rc=1
+    fi
+  done
+
+  REF_BEFORE_LINES=$(wc -l < "$LOG")
+  RCSSE=/tmp/test_minimax_h3_ref_chain_sse.txt
+  curl -sN --max-time 1200 -X POST "http://127.0.0.1:$PORT/v1/video/generations" -H 'Content-Type: application/json' \
+    --data @/tmp/h3_ref_chain.json >"$RCSSE"
+  python3 - "$RCSSE" "$LOG" "$REF_BEFORE_LINES" <<'PY'
+import base64, json, re, sys
+complete = None
+for line in open(sys.argv[1]):
+    line = line.strip()
+    if not line.startswith("data: "): continue
+    ev = json.loads(line[6:])
+    if ev["type"] == "complete": complete = ev
+assert complete is not None, "no complete event on ref2va chain run"
+F, H, W = complete["frames"], complete["height"], complete["width"]
+assert (F, H, W) == (9, 64, 64), (F, H, W)
+raw = base64.b64decode(complete["data"])
+assert len(raw) == F * H * W * 3, f"rgb len {len(raw)} != {F*H*W*3}"
+assert max(raw) - min(raw) > 20, "ref2va chain frames look uniform"
+aud = base64.b64decode(complete.get("audio_data", ""))
+assert len(aud) == 45868, f"expected cross-faded stereo PCM16 (45868 B), got {len(aud)}"
+
+tail = open(sys.argv[2]).read().splitlines()[int(sys.argv[3]):]
+enc = [l for l in tail if "reference(s) encoded" in l]
+assert len(enc) == 2, f"expected 2 window reference encode lines, got {len(enc)}"
+w1 = tuple(map(int, re.search(r"(\d+) reference\(s\) encoded -> (\d+) visual / (\d+) audio", enc[0]).groups()))
+w2 = tuple(map(int, re.search(r"(\d+) reference\(s\) encoded -> (\d+) visual / (\d+) audio", enc[1]).groups()))
+assert w1 == (3, 12, 80), w1
+assert w2 == (4, 20, 96), w2
+assert any("chain joined: 2 windows -> 9 frames, audio cross-faded" in l for l in tail)
+print(f"PASS: ref2va chain -> 9f {W}x{H}, cross-faded audio {len(aud)}B, w1={w1} w2={w2}")
+PY
+  [ $? -eq 0 ] || rc=1
 fi
 
 if [ $rc -eq 0 ]; then echo "ALL PASS"; else echo "FAILURES"; fi

@@ -185,7 +185,7 @@ enum PackUpdateCheck {
     /// Our packs and the separate-repo gems are worth checking; anything else is someone else's.
     static func isChecked(repoId: String) -> Bool {
         repoId.hasPrefix("ddalcu/") || repoId == DrafterGems.qwen38DFlash2Repo || repoId == DrafterGems.museAssistantRepo
-            || GemmaVariant.allCases.contains { $0.drafterRepoId == repoId }
+            || repoId == DrafterGems.muse15AssistantRepo || GemmaVariant.allCases.contains { $0.drafterRepoId == repoId }
     }
 
     static func isDue(lastChecked: Date?, now: Date = Date()) -> Bool {

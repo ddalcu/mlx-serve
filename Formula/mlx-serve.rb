@@ -1,8 +1,8 @@
 class MlxServe < Formula
   desc "Native LLM server for Apple Silicon with OpenAI & Anthropic compatible APIs"
   homepage "https://github.com/ddalcu/mlx-serve"
-  version "26.12.5"
-  sha256 "b77d81c7a1411a1efc63414daf1037a3b2156b38789b9f624350e7483723cefa"
+  version "26.12.6"
+  sha256 "0fc4cddd1fdb2ec8735685be384a15e49909de6186fb05c8b172ffdd93635fdf"
   url "https://github.com/ddalcu/mlx-serve/releases/download/v#{version}/mlx-serve-bin-macos-arm64.tar.gz"
 
   depends_on macos: :sonoma
@@ -35,15 +35,6 @@ class MlxServe < Formula
            "@rpath/libmlx.dylib",
            "#{libexec}/libmlx.dylib",
            "#{bin}/mlx-serve"
-
-    # libwebp ships bundled with install_name @executable_path/lib/libwebp.dylib;
-    # repoint to libexec since Homebrew splits bin/ and libexec/.
-    if File.exist?("#{libexec}/libwebp.dylib")
-      system "install_name_tool", "-change",
-             "@executable_path/lib/libwebp.dylib",
-             "#{libexec}/libwebp.dylib",
-             "#{bin}/mlx-serve"
-    end
 
     if File.exist?("#{libexec}/libllama.dylib")
       system "install_name_tool", "-change",
