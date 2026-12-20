@@ -1393,10 +1393,6 @@ fn packBankScales(m: *Dsv41Model, w: *Weights, b: *Bank, n_experts: usize) !void
     b.packed_s = owned_ps;
 }
 
-fn validateRouterExperts(gate_w: A, n_experts: usize) !void {
-    if (mlx.getShape(gate_w).len != 2 or dim(gate_w, 0) != n_experts) return error.InvalidExpertBankShape;
-}
-
 fn fuseExperts(m: *Dsv41Model, w: *Weights, e: Experts, is_trunk: bool, n_experts: usize) !Experts {
     const g: Lin = .{ .w = e.gate.w, .s = e.gate.s, .b = e.gate.b, .qp = e.gate.qp };
     const u: Lin = .{ .w = e.up.w, .s = e.up.s, .b = e.up.b, .qp = e.up.qp };
@@ -1551,7 +1547,6 @@ pub fn loadLayer(m: *Dsv41Model, w: *Weights, comptime pfx: []const u8, li: usiz
         log.warn("[dsv41] Q3_K expert banks decode on the composed path, not the fused GGUF FFN (docs/known-issues.md)\n", .{});
         break;
     };
-    try validateRouterExperts(ly.gate_w, n_experts);
     if (trunk_li != null) if (getOpt(w, pfx ++ ".{d}.ffn.gate.bias_vl", .{li})) |b| {
         ly.gate_bias_vl = try ownReshape(m, try ownCast(m, b, .float32), &.{ 1, ci(n_experts) });
     };
@@ -2229,7 +2224,6 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         .moe_dn_kernel = try buildKernel("dsv41_moe_dn", &MOE_DN_INS, &.{"out"}, MOE_DN_SOURCE, MOE_HEADER),
         .moe_act_kernel = try buildKernel("dsv41_moe_act", &MOE_ACT_INS, &.{"out"}, MOE_ACT_SOURCE, ""),
         .moe_combine_kernel = try buildKernel("dsv41_moe_combine", &MOE_COMBINE_INS, &.{"out"}, MOE_COMBINE_SOURCE, ""),
-        .e8m0_unpack_kernel = try e8m0_pack.buildUnpack(),
     };
     m.pair = opts.pair;
     m.tp = opts.tp;
@@ -2289,8 +2283,9 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_dn_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_act_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_combine_kernel);
-        _ = mlx.mlx_fast_metal_kernel_free(m.e8m0_unpack_kernel);
+        if (m.e8m0_unpack_kernel.ctx != null) _ = mlx.mlx_fast_metal_kernel_free(m.e8m0_unpack_kernel);
     }
+    m.e8m0_unpack_kernel = try e8m0_pack.buildUnpack();
     if (flashShape(cfg)) {
         m.hc_eps = try m.own(newHcEps(cfg));
         m.router_scale = try m.own(newScalar(cfg.router_scaling_factor));
@@ -4647,8 +4642,9 @@ pub fn ffnDecode(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: 
     const sgu = ly.shared_gu orelse return null;
     const dn = &ly.experts.down;
     const sdn = &ly.shared[2];
-    // One Mac keeps its compiled chain past a verify block's rows: the launches are measured wider only on a tensor rank.
-    if (m.dec.moe_fp4) |kf| if (dim(h, 0) <= dkern.max_rows) if (try dkern.moe_fp4.moeUp(sc, m, kf, ly, h, idx, wts)) |act|
+    // Packed MXFP4 banks route through fused kernels up to `moe_fp4.max_rows` (16) so 7..16 rows avoid full-bank scale unpack.
+    const fp4_limit: usize = if (gu.packed_s != null or dn.packed_s != null) dkern.moe_fp4.max_rows else dkern.max_rows;
+    if (m.dec.moe_fp4) |kf| if (dim(h, 0) <= fp4_limit) if (try dkern.moe_fp4.moeUp(sc, m, kf, ly, h, idx, wts)) |act|
         if (try dkern.moe_fp4.moeDown(sc, kf, ly, act, idx, x1, sp)) |y| return y;
     if (m.dec.moe_up) |ku| if (m.dec.moe_down) |kd| if (ly.experts.views) |v| if (try dkern.moe_up.moeUp(sc, m, ku, ly, h, idx, wts)) |act|
         if (try dkern.moe_down.moeDown(sc, kd, &v[1], sdn, act, idx, x1, sp)) |y| return y;
@@ -5885,12 +5881,15 @@ fn ffnStretch(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, ao: A, sa: *con
 /// is the MoE output itself.
 pub fn moeFused(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A, wts: A) !?A {
     const kf = m.dec.moe_fp4 orelse return null;
-    if (dim(h, 0) > m.tp_moe_rows) return null;
+    const has_packed = (if (ly.experts.gu) |*gu| gu.packed_s != null else false) or ly.experts.down.packed_s != null;
+    if (dim(h, 0) > (if (has_packed) dkern.moe_fp4.max_rows else m.tp_moe_rows)) return null;
     const act = try dkern.moe_fp4.moeUp(sc, m, kf, ly, h, idx, wts) orelse return null;
     const R = dim(h, 0);
     const one = &m.tp_units[R - 1];
     const y = try dkern.moe_fp4.moeDown(sc, kf, ly, act, idx, one.pre, one) orelse return null;
-    return try sc.reshape(y, &.{ ci(R), ci(dim(h, 1)) });
+    const out = try sc.reshape(y, &.{ ci(R), ci(dim(h, 1)) });
+    // Past the negotiated group cap, match `moePartial`'s f32 output so all TP ranks hand `tpSum` one dtype.
+    return if (R > m.tp_moe_rows) try sc.astype(out, .float32) else out;
 }
 
 /// wo_b through the routes on the fused `ffn_in` launches: the new stream, the FFN's normed input, split and routes.
@@ -13101,13 +13100,9 @@ test "dsv41 pack_scales: malformed MXFP4 bank expert count is rejected" {
     var s_data: [2 * 4 * 1]u8 = @splat(127);
     const w_arr = try sc.keep(mlx.mlx_array_new_data(&w_data, &[_]c_int{ 2, 4, 4 }, 3, .uint32));
     const s_arr = try sc.keep(mlx.mlx_array_new_data(&s_data, &[_]c_int{ 2, 4, 1 }, 3, .uint8));
-    // Bar: packBankScales and validateRouterExperts reject expert axes that disagree with n_experts.
+    // Bar: packBankScales rejects expert axes that disagree with n_experts.
     var bank: Bank = .{ .w = w_arr, .s = s_arr, .qp = .{ .mode = .mxfp4, .bits = 4, .group_size = 32 } };
     try testing.expectError(error.InvalidExpertBankShape, packBankScales(&m, &w_map, &bank, 4));
-    var gate_data: [6 * 4]f32 = @splat(0);
-    const gate_arr = try sc.keep(mlx.mlx_array_new_data(&gate_data, &[_]c_int{ 6, 4 }, 2, .float32));
-    try testing.expectError(error.InvalidExpertBankShape, validateRouterExperts(gate_arr, 4));
-    try validateRouterExperts(gate_arr, 6);
 }
 
 test "dsv41 vocab head: each tensor rank takes ceil(vocab / size) rows, the last rank what remains" {
