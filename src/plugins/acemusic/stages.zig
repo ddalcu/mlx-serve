@@ -1213,7 +1213,7 @@ fn keepNone(m: *const lm_mod.Lm, id: u32) bool {
 
 /// Caps the music token budget to what fits in `lm.CONTEXT` after `prefix_len` and draft headroom.
 fn musicLimit(duration: ?f64, prefix_len: usize) !usize {
-    const headroom: usize = @intCast(DRAFT_MUSIC + 2);
+    const headroom: usize = @intCast(lm_mod.DRAFT_MUSIC + 2);
     const room = @as(usize, @intCast(lm_mod.CONTEXT)) -| (prefix_len + headroom);
     if (room < 2) return error.ContextFull;
     return @min(try musicBudget(duration orelse MAX_DURATION_SECONDS), room);
@@ -1474,7 +1474,7 @@ test "acemusic stages: completedAbcPrefix and scoreMetas match reference rules" 
     try testing.expect(m5.bpm == null);
 
     // musicLimit clamps auto-duration to remaining LM context so long ABC scores never hit ContextFull.
-    try testing.expectEqual(@as(usize, @intCast(lm_mod.CONTEXT)) - 10000 - @as(usize, @intCast(DRAFT_MUSIC + 2)), try musicLimit(null, 10000));
+    try testing.expectEqual(@as(usize, @intCast(lm_mod.CONTEXT)) - 10000 - @as(usize, @intCast(lm_mod.DRAFT_MUSIC + 2)), try musicLimit(null, 10000));
     try testing.expectEqual(@as(usize, 1500), try musicLimit(60, 10000));
     try testing.expectError(error.ContextFull, musicLimit(null, @intCast(lm_mod.CONTEXT)));
 
@@ -1853,7 +1853,7 @@ test "acemusic stages: a GPU that refuses the verify fold leaves the drafter out
     const prefix = [_]u32{ 257, 10, 65, 66, 67, 258, 10 };
     var ids: std.ArrayList(u32) = .empty;
     defer ids.deinit(testing.allocator);
-    _ = try sample(m, testing.allocator, &prefix, &ids, .music, Sampling.music, 64, 11, &keepNone, "test", .{});
+    _ = try sample(m, testing.allocator, &prefix, &ids, .music, Sampling.music, 64, 11, &keepNone, false, null, "test", .{});
     try testing.expect(m.drafter == null);
     try testing.expect(ids.items.len > 0);
 }
