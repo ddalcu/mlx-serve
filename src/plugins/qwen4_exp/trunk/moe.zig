@@ -345,6 +345,20 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     var mclk: ProfClock = if (moe_prof) ProfClock.init() else undefined;
     const streamed_mw = try self.streamedMoeOf(mw);
 
+    // Per-expert-weight params: mixed-precision MoE checkpoints vary bits
+    // (and, with non-affine modes, group size + mode) per weight — resolve
+    // each individually. gate/up consume the hidden dim; down consumes the
+    // expert intermediate dim.
+    const gate_qp = if (streamed_mw) |sm| sm.gate.qp else self.quantParamsHinted(mw.switch_gate_w, mw.switch_gate_s, lastDim(expert_x));
+    const up_qp = if (streamed_mw) |sm| sm.up.qp else self.quantParamsHinted(mw.switch_up_w, mw.switch_up_s, lastDim(expert_x));
+    // down consumes what gate emits: its rows, not the config's width (a tensor-parallel rank's trunk holds half,
+    // the MTP head every row).
+    const down_qp = if (streamed_mw) |sm| sm.down.qp else blk: {
+        const gsh = mlx.getShape(mw.switch_gate_w);
+        const inter: ?u32 = if (gsh.len == 3 and gsh[1] > 0) @intCast(gsh[1]) else if (cfg.moe_intermediate_size > 0) cfg.moe_intermediate_size else null;
+        break :blk self.quantParamsHinted(mw.switch_down_w, mw.switch_down_s, inter);
+    };
+
     const router_logits = if (router_override) |given| blk: {
         var owned = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_array_set(&owned, given));
@@ -373,7 +387,8 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     // `shared_down` is skipped entirely. Every other arm still wants it materialized.
     const a4_fold: ?moe_affine4.SharedFold = blk: {
         if (routed.gate_logit.ctx == null) break :blk null;
-        if (!affine4Eligible(self.config, gate_qp, up_qp, down_qp)) break :blk null;
+        // The fold reads the resident bank's shape; a streamed layer's bank is only fetched further down.
+        if (streamed_mw != null or !affine4Eligible(self.config, gate_qp, up_qp, down_qp)) break :blk null;
         // The fold is declined except on dual-die g13 — gen alone would admit the
         // single-die M1s, which take the unfused shared chain.
         if (device().gen != 13 or device().dies != 2) break :blk null;
@@ -492,20 +507,6 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         if (mw.shared_expert_gate_w == null or qwen4Standin().moe_shared) return y;
         defer _ = mlx.mlx_array_free(y);
         return self.moeAddGatedShared(y, expert_x, mw, null);
-    };
-
-    // Per-expert-weight params: mixed-precision MoE checkpoints vary bits
-    // (and, with non-affine modes, group size + mode) per weight — resolve
-    // each individually. gate/up consume the hidden dim; down consumes the
-    // expert intermediate dim.
-    const gate_qp = if (streamed_mw) |sm| sm.gate.qp else self.quantParamsHinted(mw.switch_gate_w, mw.switch_gate_s, lastDim(expert_x));
-    const up_qp = if (streamed_mw) |sm| sm.up.qp else self.quantParamsHinted(mw.switch_up_w, mw.switch_up_s, lastDim(expert_x));
-    // down consumes what gate emits: its rows, not the config's width (a tensor-parallel rank's trunk holds half,
-    // the MTP head every row).
-    const down_qp = if (streamed_mw) |sm| sm.down.qp else blk: {
-        const gsh = mlx.getShape(mw.switch_gate_w);
-        const inter: ?u32 = if (gsh.len == 3 and gsh[1] > 0) @intCast(gsh[1]) else if (cfg.moe_intermediate_size > 0) cfg.moe_intermediate_size else null;
-        break :blk self.quantParamsHinted(mw.switch_down_w, mw.switch_down_s, inter);
     };
     // Expert computation. Two paths:
     //
