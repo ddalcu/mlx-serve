@@ -557,7 +557,7 @@ pub const Dsv41Model = struct {
     moe_dn_kernel: mlx.mlx_fast_metal_kernel,
     moe_act_kernel: mlx.mlx_fast_metal_kernel,
     moe_combine_kernel: mlx.mlx_fast_metal_kernel,
-    e8m0_unpack_kernel: mlx.mlx_fast_metal_kernel,
+    e8m0_unpack_kernel: mlx.mlx_fast_metal_kernel = .{ .ctx = null },
     /// Exact unified-memory bytes freed by lossless E8M0 scale packing across loaded trunk banks.
     packed_scale_saved_bytes: u64 = 0,
     /// Host time spent packing MXFP4 E8M0 scales at load (microseconds).
