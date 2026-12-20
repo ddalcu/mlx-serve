@@ -1,11 +1,5 @@
-// Windows build: no libwebp or Bonjour yet. WebP decodes fail (callers treat NULL as
-// undecodable) and every DNS-SD call returns kDNSServiceErr_Unsupported, so LAN sharing stays off.
-#include <stddef.h>
+// Windows build: no Bonjour yet. Every DNS-SD call returns kDNSServiceErr_Unsupported, so LAN sharing stays off.
 #include <stdint.h>
-
-uint8_t *WebPDecodeRGBA(const uint8_t *data, size_t size, int *w, int *h) { (void)data; (void)size; (void)w; (void)h; return NULL; }
-uint8_t *WebPDecodeRGB(const uint8_t *data, size_t size, int *w, int *h) { (void)data; (void)size; (void)w; (void)h; return NULL; }
-void WebPFree(void *ptr) { (void)ptr; }
 
 #define DNS_UNSUPPORTED (-65544)
 int32_t DNSServiceRegister(void) { return DNS_UNSUPPORTED; }

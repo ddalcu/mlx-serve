@@ -772,11 +772,14 @@ test "gdn_decode.recurSeqFold: a threadgroup the GPU refuses declines cleanly, a
     gdn_decode.fold_nt_override = 2048;
     try gdnDecodeFoldParityCase(s, .bfloat16, .bfloat16, 2, 8, 2, false);
     try std.testing.expect(gdn_decode.foldDeclined(2));
+    try std.testing.expect(!gdn_decode.foldProven(2));
     try std.testing.expect(!mlx.errorPending());
-    // Back at 1024 the fold runs and is still bit-identical after the refused dispatch.
+    // Back at 1024 the dispatch reaches a clean verdict (this GPU's thread limit decides which), and where
+    // the fold runs it is still bit-identical after the refused dispatch.
     gdn_decode.fold_nt_override = null;
     try gdnDecodeFoldParityCase(s, .bfloat16, .bfloat16, 2, 8, 2, false);
-    try std.testing.expect(!gdn_decode.foldDeclined(2));
+    try std.testing.expect(gdn_decode.foldProven(2) or gdn_decode.foldDeclined(2));
+    try std.testing.expect(!mlx.errorPending());
 }
 
 fn gdnDecodeFoldParityCase(s: mlx.mlx_stream, dt: mlx.mlx_dtype, st: mlx.mlx_dtype, hk: c_int, hv: c_int, t_len: c_int, swish: bool) !void {
@@ -873,6 +876,7 @@ fn gdnDecodeFoldParityCase(s: mlx.mlx_stream, dt: mlx.mlx_dtype, st: mlx.mlx_dty
 
 test "gdn_decode: recurSeqFold and recurSeq decline inputs whose width the kernel would misread" {
     if (!mlx.metalKernelsAvailable()) return error.SkipZigTest; // Metal fusions
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0xDEC1);
     const rnd = prng.random();
@@ -912,11 +916,12 @@ test "gdn_decode: recurSeqFold and recurSeq decline inputs whose width the kerne
         .eps = eps_arr,
         .signs = .{ .ctx = null },
     };
-    // Control: the well-formed inputs engage both kernels.
+    // Control: the well-formed inputs engage both kernels, the fold where this GPU runs its threadgroup.
     const ok = (try gdn_decode.recurSeq(g, t_len, good, s)) orelse return error.RecurSeqDeclined;
     inline for (.{ ok.y, ok.conv_state, ok.ssm_state, ok.state_seq }) |a| _ = mlx.mlx_array_free(a);
-    const okf = (try gdn_decode.recurSeqFold(g, t_len, good, false, s)) orelse return error.FoldDeclined;
-    inline for (.{ okf.gated, okf.conv_state, okf.ssm_state, okf.state_seq, okf.conv_input }) |a| _ = mlx.mlx_array_free(a);
+    if (try gdn_decode.recurSeqFold(g, t_len, good, false, s)) |okf| {
+        inline for (.{ okf.gated, okf.conv_state, okf.ssm_state, okf.state_seq, okf.conv_input }) |a| _ = mlx.mlx_array_free(a);
+    } else if (!gdn_decode.foldDeclined(t_len)) return error.FoldDeclined;
 
     // z one column wide ([1,2,1025]): row 1 would start at row 0's extra column.
     var bad = good;
@@ -2143,6 +2148,273 @@ test "gdn decode recur + normGate: B=32 and B=64 S=1 match solo B=1 and unfused 
             defer _ = mlx.mlx_array_free(got_ng);
             try mlx.check(mlx.mlx_slice(&got_ng, ng, &.{ row, 0, 0 }, 3, &.{ row + 1, 1, hv * dv }, 3, &.{ 1, 1, 1 }, 3, s));
             try std.testing.expect((try attn256MaxDiff(got_ng, ref_ng, s)) <= 0.0625);
+        }
+    }
+}
+
+test "gdn_decode.recurSeqFold: B=32,64 T=2,4 matches B=1 per-slot with trimmed state_seq [T-1,B,Hv,Dv,Dk]" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(0xF01D64);
+    const rnd = prng.random();
+    const hk: c_int = 4;
+    const hv: c_int = 8;
+    const dk: c_int = 128;
+    const dv: c_int = 128;
+    const C: c_int = 2 * hk * dk + hv * dv;
+    const dt: mlx.mlx_dtype = .bfloat16;
+    const st: mlx.mlx_dtype = .float32;
+    const conv_w = try gdnParityRand(rnd, &.{ C, 4, 1 }, 0.5, dt, s);
+    defer _ = mlx.mlx_array_free(conv_w);
+    const A_log = try gdnParityRand(rnd, &.{hv}, 0.5, dt, s);
+    defer _ = mlx.mlx_array_free(A_log);
+    const dt_bias = try gdnParityRand(rnd, &.{hv}, 0.5, dt, s);
+    defer _ = mlx.mlx_array_free(dt_bias);
+    const norm_w = try gdnParityRand(rnd, &.{dv}, 0.5, dt, s);
+    defer _ = mlx.mlx_array_free(norm_w);
+    const q_scale = try scalarOf(1.0 / @as(f32, @floatFromInt(dk)), dt, s);
+    defer _ = mlx.mlx_array_free(q_scale);
+    const k_scale = try scalarOf(1.0 / @sqrt(@as(f32, @floatFromInt(dk))), dt, s);
+    defer _ = mlx.mlx_array_free(k_scale);
+    const eps_arr = mlx.mlx_array_new_float(1e-6);
+    defer _ = mlx.mlx_array_free(eps_arr);
+    const geo = gdn_decode.Geometry{ .hk = hk, .hv = hv, .dk = dk, .dv = dv };
+
+    for ([_]c_int{ 32, 64 }) |B| {
+        for ([_]c_int{ 2, 4 }) |T| {
+            const qkv = try gdnParityRand(rnd, &.{ B, T, C }, 1.0, dt, s);
+            defer _ = mlx.mlx_array_free(qkv);
+            const z_in = try gdnParityRand(rnd, &.{ B, T, hv * dv }, 1.0, dt, s);
+            defer _ = mlx.mlx_array_free(z_in);
+            const a_in = try gdnParityRand(rnd, &.{ B, T, hv }, 0.5, dt, s);
+            defer _ = mlx.mlx_array_free(a_in);
+            const b_in = try gdnParityRand(rnd, &.{ B, T, hv }, 0.5, dt, s);
+            defer _ = mlx.mlx_array_free(b_in);
+            const conv_state = try gdnParityRand(rnd, &.{ B, 3, C }, 1.0, dt, s);
+            defer _ = mlx.mlx_array_free(conv_state);
+            const ssm_state = try gdnParityRand(rnd, &.{ B, hv, dv, dk }, 0.25, st, s);
+            defer _ = mlx.mlx_array_free(ssm_state);
+
+            const bat = (try gdn_decode.recurSeqFold(geo, T, .{
+                .qkv = qkv,
+                .z = z_in,
+                .a = a_in,
+                .b = b_in,
+                .conv_state = conv_state,
+                .ssm_state = ssm_state,
+                .conv_w = conv_w,
+                .A_log = A_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_scale,
+                .k_scale = k_scale,
+                .norm_w = norm_w,
+                .eps = eps_arr,
+                .signs = .{ .ctx = null },
+            }, false, s)) orelse return error.FoldDeclined;
+            defer inline for (.{ bat.gated, bat.conv_state, bat.ssm_state, bat.state_seq, bat.conv_input }) |arr| {
+                _ = mlx.mlx_array_free(arr);
+            };
+            try testing.expectEqualSlices(c_int, &.{ T - 1, B, hv, dv, dk }, mlx.getShape(bat.state_seq));
+
+            for ([_]c_int{ 0, @divTrunc(B, 2), B - 1 }) |bi| {
+                var qkv_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(qkv_i);
+                var z_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(z_i);
+                var a_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(a_i);
+                var b_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(b_i);
+                var cs_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(cs_i);
+                var ss_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ss_i);
+                try mlx.check(mlx.mlx_slice(&qkv_i, qkv, &.{ bi, 0, 0 }, 3, &.{ bi + 1, T, C }, 3, &.{ 1, 1, 1 }, 3, s));
+                try mlx.check(mlx.mlx_slice(&z_i, z_in, &.{ bi, 0, 0 }, 3, &.{ bi + 1, T, hv * dv }, 3, &.{ 1, 1, 1 }, 3, s));
+                try mlx.check(mlx.mlx_slice(&a_i, a_in, &.{ bi, 0, 0 }, 3, &.{ bi + 1, T, hv }, 3, &.{ 1, 1, 1 }, 3, s));
+                try mlx.check(mlx.mlx_slice(&b_i, b_in, &.{ bi, 0, 0 }, 3, &.{ bi + 1, T, hv }, 3, &.{ 1, 1, 1 }, 3, s));
+                try mlx.check(mlx.mlx_slice(&cs_i, conv_state, &.{ bi, 0, 0 }, 3, &.{ bi + 1, 3, C }, 3, &.{ 1, 1, 1 }, 3, s));
+                try mlx.check(mlx.mlx_slice(&ss_i, ssm_state, &.{ bi, 0, 0, 0 }, 4, &.{ bi + 1, hv, dv, dk }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+
+                const solo = (try gdn_decode.recurSeqFold(geo, T, .{
+                    .qkv = qkv_i,
+                    .z = z_i,
+                    .a = a_i,
+                    .b = b_i,
+                    .conv_state = cs_i,
+                    .ssm_state = ss_i,
+                    .conv_w = conv_w,
+                    .A_log = A_log,
+                    .dt_bias = dt_bias,
+                    .q_scale = q_scale,
+                    .k_scale = k_scale,
+                    .norm_w = norm_w,
+                    .eps = eps_arr,
+                    .signs = .{ .ctx = null },
+                }, false, s)) orelse return error.FoldDeclined;
+                defer inline for (.{ solo.gated, solo.conv_state, solo.ssm_state, solo.state_seq, solo.conv_input }) |arr| {
+                    _ = mlx.mlx_array_free(arr);
+                };
+
+                var bg_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(bg_i);
+                var bcs_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(bcs_i);
+                var bss_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(bss_i);
+                var bseq_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(bseq_i);
+                var bci_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(bci_i);
+                try mlx.check(mlx.mlx_slice(&bg_i, bat.gated, &.{ bi, 0, 0 }, 3, &.{ bi + 1, T, hv * dv }, 3, &.{ 1, 1, 1 }, 3, s));
+                try mlx.check(mlx.mlx_slice(&bcs_i, bat.conv_state, &.{ bi, 0, 0 }, 3, &.{ bi + 1, 3, C }, 3, &.{ 1, 1, 1 }, 3, s));
+                try mlx.check(mlx.mlx_slice(&bss_i, bat.ssm_state, &.{ bi, 0, 0, 0 }, 4, &.{ bi + 1, hv, dv, dk }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+                try mlx.check(mlx.mlx_slice(&bseq_i, bat.state_seq, &.{ 0, bi, 0, 0, 0 }, 5, &.{ T - 1, bi + 1, hv, dv, dk }, 5, &.{ 1, 1, 1, 1, 1 }, 5, s));
+                try mlx.check(mlx.mlx_slice(&bci_i, bat.conv_input, &.{ bi, 0, 0 }, 3, &.{ bi + 1, 3 + T, C }, 3, &.{ 1, 1, 1 }, 3, s));
+
+                try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(solo.gated, bg_i, s));
+                try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(solo.conv_state, bcs_i, s));
+                try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(solo.ssm_state, bss_i, s));
+                try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(solo.state_seq, bseq_i, s));
+                try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(solo.conv_input, bci_i, s));
+            }
+        }
+    }
+}
+
+test "gdn_decode.recurSeq + gdnNormGateFused: B=4,32 T=2,4 matches B=1 per-slot with trimmed state_seq" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const is_nax = @import("../../../mlx/device.zig").naxAvailable();
+    var prng = std.Random.DefaultPrng.init(0x5E0B32);
+    const rnd = prng.random();
+    const hk: c_int = 4;
+    const hv: c_int = 8;
+    const dk: c_int = 128;
+    const dv: c_int = 128;
+    const C: c_int = 2 * hk * dk + hv * dv;
+    const dt: mlx.mlx_dtype = .bfloat16;
+    const st: mlx.mlx_dtype = .float32;
+    const conv_w = try gdnParityRand(rnd, &.{ C, 4, 1 }, 0.5, dt, s);
+    defer _ = mlx.mlx_array_free(conv_w);
+    const A_log = try gdnParityRand(rnd, &.{hv}, 0.5, dt, s);
+    defer _ = mlx.mlx_array_free(A_log);
+    const dt_bias = try gdnParityRand(rnd, &.{hv}, 0.5, dt, s);
+    defer _ = mlx.mlx_array_free(dt_bias);
+    const norm_w = try gdnParityRand(rnd, &.{dv}, 0.5, dt, s);
+    defer _ = mlx.mlx_array_free(norm_w);
+    const q_scale = try scalarOf(1.0 / @as(f32, @floatFromInt(dk)), dt, s);
+    defer _ = mlx.mlx_array_free(q_scale);
+    const k_scale = try scalarOf(1.0 / @sqrt(@as(f32, @floatFromInt(dk))), dt, s);
+    defer _ = mlx.mlx_array_free(k_scale);
+    const eps_arr = mlx.mlx_array_new_float(1e-6);
+    defer _ = mlx.mlx_array_free(eps_arr);
+    const geo = gdn_decode.Geometry{ .hk = hk, .hv = hv, .dk = dk, .dv = dv };
+
+    for ([_]c_int{ 4, 32 }) |B| {
+        if (B > 16 and !is_nax) continue;
+        for ([_]c_int{ 2, 4 }) |T| {
+            const qkv = try gdnParityRand(rnd, &.{ B, T, C }, 1.0, dt, s);
+            defer _ = mlx.mlx_array_free(qkv);
+            const z_in = try gdnParityRand(rnd, &.{ B, T, hv * dv }, 1.0, dt, s);
+            defer _ = mlx.mlx_array_free(z_in);
+            const a_in = try gdnParityRand(rnd, &.{ B, T, hv }, 0.5, dt, s);
+            defer _ = mlx.mlx_array_free(a_in);
+            const b_in = try gdnParityRand(rnd, &.{ B, T, hv }, 0.5, dt, s);
+            defer _ = mlx.mlx_array_free(b_in);
+            const conv_state = try gdnParityRand(rnd, &.{ B, 3, C }, 1.0, dt, s);
+            defer _ = mlx.mlx_array_free(conv_state);
+            const ssm_state = try gdnParityRand(rnd, &.{ B, hv, dv, dk }, 0.25, st, s);
+            defer _ = mlx.mlx_array_free(ssm_state);
+
+            const bat = (try gdn_decode.recurSeq(geo, T, .{
+                .qkv = qkv,
+                .z = z_in,
+                .a = a_in,
+                .b = b_in,
+                .conv_state = conv_state,
+                .ssm_state = ssm_state,
+                .conv_w = conv_w,
+                .A_log = A_log,
+                .dt_bias = dt_bias,
+                .q_scale = q_scale,
+                .k_scale = k_scale,
+                .norm_w = norm_w,
+                .eps = eps_arr,
+                .signs = .{ .ctx = null },
+            }, s)) orelse return error.RecurSeqDeclined;
+            defer inline for (.{ bat.y, bat.conv_state, bat.ssm_state, bat.state_seq }) |arr| {
+                _ = mlx.mlx_array_free(arr);
+            };
+            try testing.expectEqualSlices(c_int, &.{ T - 1, B, hv, dv, dk }, mlx.getShape(bat.state_seq));
+
+            const bat_ng = (try gdnNormGateFused(s, bat.y, z_in, 0, hv * dv, norm_w, eps_arr, false, hv, dv, B, T)) orelse return error.NormGateDeclined;
+            defer _ = mlx.mlx_array_free(bat_ng);
+
+            for ([_]c_int{ 0, B - 1 }) |bi| {
+                var qkv_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(qkv_i);
+                var z_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(z_i);
+                var a_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(a_i);
+                var b_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(b_i);
+                var cs_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(cs_i);
+                var ss_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(ss_i);
+                try mlx.check(mlx.mlx_slice(&qkv_i, qkv, &.{ bi, 0, 0 }, 3, &.{ bi + 1, T, C }, 3, &.{ 1, 1, 1 }, 3, s));
+                try mlx.check(mlx.mlx_slice(&z_i, z_in, &.{ bi, 0, 0 }, 3, &.{ bi + 1, T, hv * dv }, 3, &.{ 1, 1, 1 }, 3, s));
+                try mlx.check(mlx.mlx_slice(&a_i, a_in, &.{ bi, 0, 0 }, 3, &.{ bi + 1, T, hv }, 3, &.{ 1, 1, 1 }, 3, s));
+                try mlx.check(mlx.mlx_slice(&b_i, b_in, &.{ bi, 0, 0 }, 3, &.{ bi + 1, T, hv }, 3, &.{ 1, 1, 1 }, 3, s));
+                try mlx.check(mlx.mlx_slice(&cs_i, conv_state, &.{ bi, 0, 0 }, 3, &.{ bi + 1, 3, C }, 3, &.{ 1, 1, 1 }, 3, s));
+                try mlx.check(mlx.mlx_slice(&ss_i, ssm_state, &.{ bi, 0, 0, 0 }, 4, &.{ bi + 1, hv, dv, dk }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+
+                const solo = (try gdn_decode.recurSeq(geo, T, .{
+                    .qkv = qkv_i,
+                    .z = z_i,
+                    .a = a_i,
+                    .b = b_i,
+                    .conv_state = cs_i,
+                    .ssm_state = ss_i,
+                    .conv_w = conv_w,
+                    .A_log = A_log,
+                    .dt_bias = dt_bias,
+                    .q_scale = q_scale,
+                    .k_scale = k_scale,
+                    .norm_w = norm_w,
+                    .eps = eps_arr,
+                    .signs = .{ .ctx = null },
+                }, s)) orelse return error.RecurSeqDeclined;
+                defer inline for (.{ solo.y, solo.conv_state, solo.ssm_state, solo.state_seq }) |arr| {
+                    _ = mlx.mlx_array_free(arr);
+                };
+                const solo_ng = (try gdnNormGateFused(s, solo.y, z_i, 0, hv * dv, norm_w, eps_arr, false, hv, dv, 1, T)) orelse return error.NormGateDeclined;
+                defer _ = mlx.mlx_array_free(solo_ng);
+
+                var by_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(by_i);
+                var bng_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(bng_i);
+                var bcs_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(bcs_i);
+                var bss_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(bss_i);
+                var bseq_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(bseq_i);
+                try mlx.check(mlx.mlx_slice(&by_i, bat.y, &.{ bi, 0, 0, 0 }, 4, &.{ bi + 1, T, hv, dv }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+                try mlx.check(mlx.mlx_slice(&bng_i, bat_ng, &.{ bi, 0, 0 }, 3, &.{ bi + 1, T, hv * dv }, 3, &.{ 1, 1, 1 }, 3, s));
+                try mlx.check(mlx.mlx_slice(&bcs_i, bat.conv_state, &.{ bi, 0, 0 }, 3, &.{ bi + 1, 3, C }, 3, &.{ 1, 1, 1 }, 3, s));
+                try mlx.check(mlx.mlx_slice(&bss_i, bat.ssm_state, &.{ bi, 0, 0, 0 }, 4, &.{ bi + 1, hv, dv, dk }, 4, &.{ 1, 1, 1, 1 }, 4, s));
+                try mlx.check(mlx.mlx_slice(&bseq_i, bat.state_seq, &.{ 0, bi, 0, 0, 0 }, 5, &.{ T - 1, bi + 1, hv, dv, dk }, 5, &.{ 1, 1, 1, 1, 1 }, 5, s));
+
+                try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(solo.y, by_i, s));
+                try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(solo_ng, bng_i, s));
+                try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(solo.conv_state, bcs_i, s));
+                try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(solo.ssm_state, bss_i, s));
+                try testing.expectEqual(@as(f32, 0.0), try attn256MaxDiff(solo.state_seq, bseq_i, s));
+            }
         }
     }
 }

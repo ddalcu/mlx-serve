@@ -3341,6 +3341,31 @@ test "dflash2: muse sidecar's softcap + output_multiplier parse and transform th
     }
 }
 
+test "dflash2: meta-models' Muse-Glimmer-1.5 assistant parses as a DFlash2 drafter with no logit transforms" {
+    // Its config declares neither softcap nor multiplier: the selector reads the borrowed head's raw logits.
+    const json =
+        \\{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","hidden_size":6656,"intermediate_size":19968,
+        \\ "num_hidden_layers":5,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"rms_norm_eps":0.00001,
+        \\ "rope_parameters":{"rope_theta":500000.0,"rope_type":"default"},"vocab_size":202048,"is_causal":false,
+        \\ "num_target_layers":52,
+        \\ "dflash_config":{"block_size":16,"mask_token_id":201818,"target_layer_ids":[1,13,25,37,49],
+        \\   "conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16},
+        \\ "sliding_window":2048,"use_sliding_window":true,
+        \\ "layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention"]}
+    ;
+    var cfg = try parseConfigFromJson(testing.allocator, json);
+    defer cfg.deinit(testing.allocator);
+    try testing.expectEqualSlices(u32, &.{ 1, 13, 25, 37, 49 }, cfg.target_layer_ids);
+    try testing.expectEqual(@as(u32, 16), cfg.block_size);
+    try testing.expectEqual(@as(u32, 256), cfg.selector_rank);
+    try testing.expectEqual(@as(u32, 16), cfg.selector_top_k);
+    try testing.expectEqual(@as(u32, 2), cfg.conv_kernel_size);
+    try testing.expectEqual(@as(u32, 16), cfg.conv_group_size);
+    try testing.expectEqual(@as(f32, 0), cfg.logit_softcap);
+    try testing.expectEqual(@as(f32, 1.0), cfg.output_multiplier);
+    for (cfg.layer_types) |lt| try testing.expectEqual(LayerType.sliding_attention, lt);
+}
+
 test "dflash: a config declaring is_causal true parses and enables block-causal attention" {
     const allocator = testing.allocator;
     const causal_json =

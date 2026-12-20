@@ -37,6 +37,7 @@ pub const cells = [_]struct { []const u8, []const u8 }{
     .{ "mlx_error_latch", "mlx/ffi.zig" },
     .{ "mlx_fault_chunk", "mlx/ffi.zig" },
     .{ "mlx_fault_step", "mlx/ffi.zig" },
+    .{ "mlx_pool_cap", "mlx/pool.zig" },
     .{ "mlx_wired_limit", "mlx/ffi.zig" },
     .{ "mlx_wired_line", "mlx/ffi.zig" },
     .{ "model_cli", "sdk/config/model.zig" },

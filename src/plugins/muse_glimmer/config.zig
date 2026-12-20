@@ -129,7 +129,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     };
 
     // A vision tower loads into the engine's map beside the plugin (`driver.loadWith`); its rows splice at `image`.
-    var p: abi.Parsed = .{ .caps = .{ .batches_decode = true, .dflash_capture = true, .images = field(root, "vision_config") != null } };
+    var p: abi.Parsed = .{ .caps = .{ .batches_decode = true, .dflash_capture = true, .dflash_policy = true, .dflash_whole_block = true, .images = field(root, "vision_config") != null } };
     // Media rows splice at the root's image id, as the legacy read it.
     for ([_][]const u8{ "image_token_id", "image_token_index" }) |k| if (p.placeholder_ids.image == 0) if (int(field(root, k))) |id| {
         p.placeholder_ids.image = @intCast(id);
@@ -210,6 +210,13 @@ test "muse_glimmer config: NoPE full layers, one theta for every roped layer, th
     try testing.expectEqual(@as(f32, 20.0), c.softcap);
     try testing.expectEqualSlices(u32, &.{ 200001, 200008 }, p.shell.eos[0..p.shell.eos_count]);
     try testing.expectEqual(abi.ThinkingDefault.on_with_tools, p.chat.thinking_default);
+}
+
+test "muse_glimmer config: DFlash rounds follow the round policy with the whole block, not the sticky yield gate" {
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(muse, &p).isOk());
+    defer freeParsed(&p);
+    try testing.expect(p.caps.dflash_capture and p.caps.dflash_policy and p.caps.dflash_whole_block);
 }
 
 test "muse_glimmer config: a pack with its vision tower parses with images in its caps" {

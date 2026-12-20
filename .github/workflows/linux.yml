@@ -26,8 +26,8 @@ name: Linux
 # (zig-out/bin/mlx-serve next to lib/mlx/lib, lib/llama/lib; lib/mlx/include holds the
 # headers MLX JIT-compiles its kernels against, CCCL included). Running it
 # needs an NVIDIA driver >= 580 (CUDA 13), the CUDA 13 toolkit (MLX JIT-compiles
-# kernels against its headers) and cuDNN 9, plus OpenBLAS/LAPACKE, libwebp and
-# the Avahi dns_sd compat library.
+# kernels against its headers) and cuDNN 9, plus OpenBLAS/LAPACKE and the Avahi
+# dns_sd compat library.
 
 on:
   push:
@@ -40,7 +40,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  APT_PACKAGES: cmake liblapacke-dev libopenblas-dev libwebp-dev libavahi-compat-libdnssd-dev
+  APT_PACKAGES: cmake liblapacke-dev libopenblas-dev libavahi-compat-libdnssd-dev
   CUDA_PACKAGES: cuda-toolkit-13 cudnn9-cuda-13
 
 jobs:
@@ -174,7 +174,7 @@ jobs:
 
       # Not cached: the .debs are ~4 GB per arch, and two of them pushed the repo past
       # GitHub's 10 GB cache limit, evicting the MLX stage (an hour to rebuild).
-      # Warm: only libwebp-dev and libavahi-compat-libdnssd-dev are needed to link mlx-serve.
+      # Warm: only libavahi-compat-libdnssd-dev is needed to link mlx-serve.
       - name: Install CUDA 13, cuDNN and build dependencies
         env:
           WARM: ${{ steps.warm.outputs.warm }}
@@ -182,7 +182,7 @@ jobs:
           if [ "$WARM" = true ]; then
             echo "warm build: skipping CUDA 13 + cuDNN apt install"
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends libwebp-dev libavahi-compat-libdnssd-dev
+            sudo apt-get install -y --no-install-recommends libavahi-compat-libdnssd-dev
             exit 0
           fi
           curl -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/${{ matrix.cuda_repo }}/cuda-keyring_1.1-1_all.deb
