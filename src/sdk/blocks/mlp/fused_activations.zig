@@ -62,7 +62,8 @@ pub fn swigluSigTable(s: mlx.mlx_stream, dt: mlx.mlx_dtype, allocator: std.mem.A
         .float16 => 1,
         else => return error.UnsupportedSwigluDtype,
     };
-    const cached = &swiglu_sig_tables[@intFromBool(mlx.streamIsGpu(s))][slot];
+    // streamIsGpu gates Metal. A CUDA stream needs the GPU sigmoid rounding too.
+    const cached = &swiglu_sig_tables[@intFromBool(mlx.streamOnGpuDevice(s))][slot];
     if (cached.*) |t| return t;
 
     const vals = try all16BitPatterns(s, dt, allocator);
