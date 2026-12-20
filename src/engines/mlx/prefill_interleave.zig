@@ -379,7 +379,7 @@ pub fn runOwedDecodeTicks(share: f32, chunk_ns: u64, first_ns: u64, ctx: *anyopa
     return r;
 }
 
-const INTERLEAVE_MAX_TICKS: u32 = 8;
+pub const INTERLEAVE_MAX_TICKS: u32 = 8;
 
 /// Decode ticks owed at a chunk boundary: enough to keep the decoding streams at a quarter
 /// of wall time (chunk / 3), at least one, capped so a slow chunk cannot stall its own TTFT.

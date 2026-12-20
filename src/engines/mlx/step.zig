@@ -5,6 +5,7 @@ const err_name = @import("../../sdk/util/err_name.zig");
 const transformer_mod = @import("transformer.zig");
 const prefix_cache_mod = @import("cache/prefix_cache.zig");
 const metrics_mod = @import("../../host/metrics/metrics.zig");
+const model_registry_mod = @import("../../host/registry/registry.zig");
 const log = @import("../../sdk/util/log.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const sleep_inhibit = @import("runtime/sleep_inhibit.zig");
@@ -33,6 +34,7 @@ const orderByTail = @import("prefill_interleave.zig").orderByTail;
 const emptySlotCache = @import("prefill_interleave.zig").emptySlotCache;
 const slotUncachedTail = @import("prefill_interleave.zig").slotUncachedTail;
 const interleaveDecodeTick = @import("prefill_interleave.zig").interleaveDecodeTick;
+const INTERLEAVE_MAX_TICKS = @import("prefill_interleave.zig").INTERLEAVE_MAX_TICKS;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const promiseMaterialized = @import("scheduler/params.zig").promiseMaterialized;
 const Slot = @import("slot.zig").Slot;
@@ -271,6 +273,11 @@ const BatchRun = struct {
             run.go();
             prefill_rows.active = null;
             const wave = run.nextGroup();
+            // A further joint forward bunches every member's first token at the
+            // joint's end; it pays only while a decode batch the serial tail
+            // would host clearly outlives that tail. What no group covers — or
+            // no longer should — prefills serially.
+            if (wave.n == 0 or !decodeOutlivesTail(run.sch, run.len - run.next)) break;
             n = wave.n;
             tokens = wave.tokens;
         }
@@ -278,6 +285,22 @@ const BatchRun = struct {
         run.n_group = 0;
         run.end = run.len;
         run.go();
+    }
+
+    /// Whether the live decode batch clearly outlives the serial tail of `tail_rows`
+    /// members. `one()` hosts one decode tick before each serial slot, so a batch
+    /// whose longest generation fits inside `tail_rows` plus one boundary's owed-tick
+    /// bound (`INTERLEAVE_MAX_TICKS`) drains on the hosted ticks alone — a further
+    /// joint forward would then only bunch every member's first token at the joint's
+    /// end. A batch living well past that has real work the thin hosting cannot
+    /// cover, and the joint forward is where the wave should pay for it.
+    fn decodeOutlivesTail(sch: *Scheduler, tail_rows: usize) bool {
+        var longest: u64 = 0;
+        for (sch.decoding.items) |s| {
+            if (s.cancelled.load(.acquire) or s.finished or s.error_code != null) continue;
+            longest = @max(longest, s.max_tokens -| s.completion_tokens);
+        }
+        return longest > tail_rows + INTERLEAVE_MAX_TICKS;
     }
 
     /// The next group's members: the contiguous prefix of `buf[next..]` whose slots `joins` accepts
@@ -852,6 +875,31 @@ fn joinsNone(_: *Scheduler, _: *Slot, _: *Slot, _: *usize, _: usize) bool {
     return false;
 }
 
+/// A `decoding` row with `remaining` tokens left to generate: enough of a live
+/// batch for `decodeOutlivesTail` (and `interleaveDecodeTick`, which marks the
+/// gen-less stub's error and moves on). Real slots carry more — the tick and the
+/// gate read only what is set here.
+fn decodingStub(s: *Slot, model: *model_registry_mod.LoadedModel, remaining: u32) void {
+    s.io = testing.io;
+    s.allocator = testing.allocator;
+    s.out_mu = .init;
+    s.out_cond = .init;
+    s.out_event = .unset;
+    s.sink = null;
+    s.model = model;
+    s.legacy_gen = null;
+    s.state = .decoding;
+    s.finished = false;
+    s.error_code = null;
+    s.cancelled = .init(false);
+    s.in_pass = .init(0);
+    s.max_tokens = remaining;
+    s.completion_tokens = 0;
+    s.decode_ns = 0;
+    s.planner_plain_transition = false;
+    s.planner_force_plain = false;
+}
+
 test "eligible slots one group cannot take prefill as a second group, not a serial tail (#1711)" {
     // Bar: the slots a full first group leaves do not queue behind it one by one; the contiguous
     // eligible prefix forms another group and every member still reaches its joint before any finishes.
@@ -880,6 +928,14 @@ test "eligible slots one group cannot take prefill as a second group, not a seri
     sch.queue_mu = .init;
     sch.pending = .empty;
     sch.decoding = .empty;
+    // A further group only forms while a decode batch outlives the tail it would ride.
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.transformer = null;
+    var dec: Slot = undefined;
+    decodingStub(&dec, &lm, 512);
+    try sch.decoding.append(testing.allocator, &dec);
+    defer sch.decoding.deinit(testing.allocator);
+    defer if (dec.error_code) |e| testing.allocator.free(e);
     var slots: [8]Slot = undefined;
     for (&slots) |*s| s.in_pass = .init(1);
     var batch = [_]*Slot{ &slots[0], &slots[1], &slots[2], &slots[3], &slots[4], &slots[5], &slots[6], &slots[7] };
@@ -938,6 +994,56 @@ test "a slot that cannot join stops the wave so it keeps its queue place (#1711)
     // The group's members finish last-in-first (each resumes the next from inside its own prefill); the serial slots after it finish in order.
     try testing.expectEqualSlices(*Slot, &.{ &slots[2], &slots[1], &slots[0], &slots[3], &slots[4], &slots[5] }, Stub.finished[0..Stub.n_finished]);
     try testing.expectEqualSlices(bool, &.{ true, true, true, false, false, false }, &Stub.grouped);
+    try testing.expect(prefill_rows.active == null);
+}
+
+test "the leftover wave stays serial once the decode batch drains inside the tail (#1711)" {
+    // Bar: a further group bunches every member's first token at the joint's end — worth it only
+    // while the decode batch the serial tail would host clearly outlives it. A batch whose longest
+    // generation ends within the tail's span plus one owed-tick bound leaves the leftover
+    // prefilling one by one, as before (#1711).
+    const Stub = struct {
+        var started: [8]*Slot = undefined;
+        var grouped: [8]bool = undefined;
+        var n: usize = 0;
+        fn prefill(_: *Scheduler, s: *Slot) AdmitOutcome {
+            started[n] = s;
+            grouped[n] = prefill_rows.forSlot(s) != null;
+            n += 1;
+            if (prefill_rows.forSlot(s)) |g| g.rest(g.rest_ctx);
+            return .decoding;
+        }
+        fn joins(_: *Scheduler, _: *Slot, _: *Slot, _: *usize, _: usize) bool {
+            return true;
+        }
+    };
+    var sch: Scheduler = undefined;
+    sch.allocator = testing.allocator;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.pending = .empty;
+    sch.decoding = .empty;
+    sch.force_batched = false;
+    sch.inflight_generated_tokens = .init(0);
+    sch.decode_tick = io_util.Stopwatch.init(testing.io);
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.transformer = null;
+    var dec: Slot = undefined;
+    decodingStub(&dec, &lm, 13); // 5-slot tail + 8-tick bound: outlives by nothing, stays serial
+    try sch.decoding.append(testing.allocator, &dec);
+    defer sch.decoding.deinit(testing.allocator);
+    defer if (dec.error_code) |e| testing.allocator.free(e);
+    var slots: [8]Slot = undefined;
+    for (&slots) |*s| s.in_pass = .init(1);
+    var batch = [_]*Slot{ &slots[0], &slots[1], &slots[2], &slots[3], &slots[4], &slots[5], &slots[6], &slots[7] };
+    @memcpy(sch.prefilling[0..batch.len], &batch);
+    sch.prefilling_from = 0;
+    sch.n_prefilling = batch.len;
+    Stub.n = 0;
+
+    try testing.expect(prefillBatch(&sch, &batch, batch.len, Stub.prefill, Stub.joins, HELD_DRAIN_AFTER_NS, 3));
+    try testing.expectEqualSlices(*Slot, &batch, Stub.started[0..Stub.n]);
+    try testing.expectEqualSlices(bool, &.{ true, true, true, false, false, false, false, false }, &Stub.grouped);
     try testing.expect(prefill_rows.active == null);
 }
 
