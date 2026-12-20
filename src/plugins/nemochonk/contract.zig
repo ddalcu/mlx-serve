@@ -582,7 +582,8 @@ const Relu2 = struct {
 
     pub fn compute(c: anytype, out: []f64, _: []f64, _: Sum) !void {
         for (out, c.in(0)) |*o, v| {
-            const r = if (std.math.isNan(v)) v else @max(CLAMP * std.math.tanh(v / CLAMP), 0);
+            const clamped = spec.roundTo(.bf16, CLAMP * std.math.tanh(v / CLAMP));
+            const r = if (std.math.isNan(v)) v else @max(clamped, 0);
             o.* = r * r;
         }
     }
