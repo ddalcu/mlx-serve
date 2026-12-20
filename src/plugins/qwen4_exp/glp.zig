@@ -59,11 +59,12 @@ pub fn residentBytes(armed: glp_mod.Armed) u64 {
     return @as(u64, armed.vector.layers.len) * armed.vector.width * 2 * 4;
 }
 
-pub const FitError = error{ GlpWidth, GlpLayerRange };
+pub const FitError = error{ GlpHook, GlpWidth, GlpLayerRange };
 
-/// Whether the vector is this trunk's: a direction is as wide as the post-layer stream (`hc_count` streams of
-/// `hidden_size`) and steers no layer past the model's depth.
+/// Whether the vector is this trunk's: a `residual_stream_post_layer` vector whose direction is as wide as the
+/// post-layer stream (`hc_count` streams of `hidden_size`) and steers no layer past the model's depth.
 pub fn fit(v: *const glp_mod.Vector, stream_width: usize, n_layers: u32) FitError!void {
+    if (v.hook != .residual_stream_post_layer) return error.GlpHook;
     if (v.width != stream_width) return error.GlpWidth;
     if (v.layers[v.layers.len - 1] >= n_layers) return error.GlpLayerRange;
 }
@@ -74,6 +75,7 @@ pub fn armGlp(self: *Trunk, armed: glp_mod.Armed) !void {
     const stream_width = @as(usize, @intCast(self.config.hc_count)) * @as(usize, @intCast(self.config.hidden_size));
     fit(v, stream_width, self.config.num_hidden_layers) catch |e| {
         switch (e) {
+            error.GlpHook => log.err("[glp] {s}: hook_point '{s}' is not supported by qwen4_exp (requires {s})\n", .{ v.name, v.hook.name(), glp_mod.hook }),
             error.GlpWidth => log.err("[glp] {s}: a direction is {d} wide, this model's post-layer stream is {d} (hc_count x hidden_size)\n", .{ v.name, v.width, stream_width }),
             error.GlpLayerRange => log.err("[glp] {s}: it steers layer {d}, this model has {d} layers\n", .{ v.name, v.layers[v.layers.len - 1], self.config.num_hidden_layers }),
         }
@@ -86,6 +88,7 @@ pub fn armGlp(self: *Trunk, armed: glp_mod.Armed) !void {
 /// The end of decoder layer `layer`: a vector that steers it folds the layer's deferred write in and takes the
 /// direction out of the stream; an unsteered layer keeps the write deferred for the next read's kernel.
 pub fn steer(self: *Trunk, layer: usize, h: *mlx.mlx_array, batch: c_int, seq_len: c_int, pending: *?HcPending) !void {
+    if (!self.glp_on) return;
     const g = if (self.glp) |*g| g else return;
     const l = (if (layer < g.layers.len) g.layers[layer] else null) orelse return;
     try self.hcFlush(h, batch, seq_len, pending);
@@ -106,6 +109,9 @@ test "qwen4_exp glp: alpha 0 arms no layer, a vector must fit the stream and the
     defer g.deinit();
     for (g.layers) |l| try testing.expect(l == null);
     try fit(&v, width, 4);
+    var fold_v = v;
+    fold_v.hook = .hc_fold_pre_engram;
+    try testing.expectError(error.GlpHook, fit(&fold_v, width, 4));
     try testing.expectError(error.GlpWidth, fit(&v, width + 1, 4));
     try testing.expectError(error.GlpLayerRange, fit(&v, width, 2));
     try testing.expectEqual(@as(u64, 2 * 2 * width * 4), residentBytes(.{ .vector = &v, .alpha = 1 }));

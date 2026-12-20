@@ -1,5 +1,5 @@
 //! The MoE's gate/up half for decode rows (R = 1..6) in one launch: routed and shared gate and up, clamped SwiGLU times the
-//! routing weight, each distinct expert's weights read once.
+//! routing weight, one weight decode per pair of rows sharing an expert.
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
@@ -18,13 +18,14 @@ const Shape = kit.Shape;
 const Fill = kit.Fill;
 const Sum = kit.Sum;
 
+const Trunk = decode.in_proj.Trunk;
 const A = mlx.mlx_array;
 const none: A = .{ .ctx = null };
 const testing = std.testing;
 
 pub const SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_up.metal");
 pub const HEADER = kernelSource("plugins/deepseek_v41/kernels/dec_moe_up_header.metal");
-pub const INS = [_][*:0]const u8{ "x", "w", "scales", "biases", "sw", "sscales", "inds", "wts", "lim" };
+pub const INS = [_][*:0]const u8{ "x", "w", "scales", "biases", "sw", "sscales", "sbiases", "inds", "wts", "lim" };
 
 /// The pipeline and the swiglu clamp it reads (`dsv4_swiglu_limit`).
 pub const Kernel = struct {
@@ -46,9 +47,11 @@ fn ci(v: usize) c_int {
     return @intCast(v);
 }
 
+pub const sharedFormat = Trunk.of;
+
 /// The gate/up half of `h2`'s MoE (`h2` `[R, K]`, `idx` `[R, k]` u32, `wts` `[R, k]` f32; R <= `decode.max_rows`) as
 /// `[R, k + 1, N]`: slot j < k the clamped SwiGLU of row r's j-th expert times its weight, slot k the shared expert's.
-/// Null where the layer's formats are not the served ones (routed affine 2 or 3 bits, group 64 or 128; shared mxfp8) or the shape is not.
+/// Null where the layer's formats are not the served ones (routed affine 2 or 3 bits, group 64 or 128; shared MXFP8 or affine 4/5/6/8 bits) or the shape is not.
 pub fn moeUp(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernel, ly: *const dsv41.Layer, h2: A, idx: A, wts: A) !?A {
     const gu = ly.experts.gu orelse return null;
     const sgu = ly.shared_gu orelse return null;
@@ -64,35 +67,32 @@ pub fn moeUp(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernel, ly: *co
     if (rows < 1 or rows > decode.max_rows or topk < 1 or rows * topk > 64 or k % 1024 != 0) return null;
     const gs = gu.qp.group_size;
     if (gu.qp.mode != .affine or (gs != 64 and gs != 128) or (bits != 2 and bits != 3) or gw[2] != ci(k * bits / 32) or @rem(gw[1], 2) != 0) return null;
-    if (sgu.qp.mode != .mxfp8 or sgu.qp.bits != 8 or sgu.qp.group_size != 32) return null;
     const n: usize = @intCast(@divExact(gw[1], 2));
     const dt = mlx.mlx_array_dtype(h2);
     if (dt != m.act or mlx.mlx_array_dtype(gu.s) != dt or mlx.mlx_array_dtype(gu.b) != dt) return null;
     if (mlx.mlx_array_dtype(idx) != .uint32 or mlx.mlx_array_dtype(wts) != .float32) return null;
-    const sw = mlx.getShape(sgu.w);
-    const ss = mlx.getShape(sgu.s);
-    if (sw.len != 2 or ss.len != 2 or sw[0] != ci(2 * n) or sw[1] != ci(k / 4) or ss[0] != ci(2 * n) or ss[1] != ci(k / 32)) return null;
-    if (mlx.mlx_array_dtype(sgu.w) != .uint32 or mlx.mlx_array_dtype(sgu.s) != .uint8) return null;
+    const fmt = sharedFormat(&sgu, 2 * n, k) orelse return null;
+    if (dt != .bfloat16 or mlx.mlx_array_dtype(gu.w) != .uint32) return null;
     const vgu = if (ly.experts.views) |v| v[0] else gu;
-    return try run(sc, kern, bits, gs, h2, vgu.w, vgu.s, vgu.b, sgu.w, sgu.s, idx, wts);
+    return try run(sc, kern, bits, gs, h2, vgu.w, vgu.s, vgu.b, sgu, fmt, idx, wts);
 }
 
 /// The launch over arrays already checked: `w`, `scales` and `biases` the routed gate+up bank (or a view of its first
-/// expert: experts are addressed from the buffer pointer), `sw` and `sscales` the shared mxfp8 gate+up.
-pub fn run(sc: *dsv41.Scope, kern: Kernel, bits: usize, gs: usize, x: A, w: A, scales: A, biases: A, sw: A, sscales: A, idx: A, wts: A) !A {
+/// expert: experts are addressed from the buffer pointer), `shared` the shared gate+up.
+pub fn run(sc: *dsv41.Scope, kern: Kernel, bits: usize, gs: usize, x: A, w: A, scales: A, biases: A, shared: dsv41.Lin, fmt: Trunk, idx: A, wts: A) !A {
     const rows: usize = @intCast(mlx.getShape(x)[0]);
     const k: usize = @intCast(mlx.getShape(x)[1]);
     const topk: usize = @intCast(mlx.getShape(idx)[1]);
-    const n: usize = @intCast(@divExact(mlx.getShape(sw)[0], 2));
+    const n: usize = @intCast(@divExact(mlx.getShape(shared.w)[0], 2));
     const dt = mlx.mlx_array_dtype(x);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(rows), ci(topk + 1), ci(n) }, 3, dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(32 * n * (topk * rows + 1)), 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, tg_threads, 1, 1));
-    inline for (.{ .{ "R", rows }, .{ "K", k }, .{ "N", n }, .{ "TOPK", topk }, .{ "BITS", bits }, .{ "GS", gs } }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
+    inline for (.{ .{ "R", rows }, .{ "K", k }, .{ "N", n }, .{ "TOPK", topk }, .{ "BITS", bits }, .{ "GS", gs }, .{ "SBITS", fmt.bits }, .{ "SGS", fmt.gs } }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
-    const ins = [_]A{ x, w, scales, biases, sw, sscales, idx, wts, kern.lim };
+    const ins = [_]A{ x, w, scales, biases, shared.w, shared.s, if (fmt.bits == 0) biases else shared.b, idx, wts, kern.lim };
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -136,8 +136,61 @@ fn sharedWeight(sw: []const f64, ss: []const f64, r: usize, i: usize, k: usize) 
     return e4m3(byte) * std.math.pow(f64, 2, ss[r * (k / 32) + i / 32] - 127);
 }
 
+const Format = struct {
+    bits: u32,
+    gs: u32,
+    shared: Trunk = .{},
+
+    pub fn name(comptime f: Format) []const u8 {
+        return if (f.shared.bits == 0) "mxfp8" else std.fmt.comptimePrint("{d}-bit g{d}", .{ f.shared.bits, f.shared.gs });
+    }
+};
+
+/// Both launches cover every shared layout, varying the independent routed bank.
+pub const formats = [_]Format{
+    .{ .bits = 2, .gs = 64 }, .{ .bits = 3, .gs = 64 }, .{ .bits = 2, .gs = 128 }, .{ .bits = 3, .gs = 128 },
+} ++ blk: {
+    var cases: [fixture.widths.len * fixture.groups.len]Format = undefined;
+    for (fixture.widths, 0..) |bits, i| for (fixture.groups, 0..) |gs, j| {
+        cases[i * fixture.groups.len + j] = .{ .bits = 2 + (i + j) % 2, .gs = if (j == 0) 64 else 128, .shared = .{ .bits = bits, .gs = gs } };
+    };
+    break :blk cases;
+};
+
+pub fn addSharedBank(k: anytype, n: usize) !cv.Bank {
+    const fmt = k.p.shared;
+    const width = k.shape.k;
+    if (fmt.bits != 0) return cv.Bank.add(k, &.{n}, fmt.bits, fmt.gs, width);
+    const w = try k.add(.uint32, &.{ n, width / 4 });
+    const scales = try k.add(.uint8, &.{ n, width / 32 });
+    const unused = try k.add(act, &.{1});
+    unused[0] = 0;
+    return .{ .w = w, .s = scales, .b = unused, .bits = 0, .gs = 32, .k = width };
+}
+
+pub fn contractLin(args: []const A, fmt: Trunk) dsv41.Lin {
+    return .{ .w = args[4], .s = args[5], .b = if (fmt.bits == 0) none else args[6], .qp = if (fmt.bits == 0)
+        .{ .bits = 8, .group_size = 32, .mode = .mxfp8 }
+    else
+        .{ .bits = fmt.bits, .group_size = fmt.gs } };
+}
+
+pub fn sharedDot(k: anytype, r: usize, x: []const f64, sum: Sum, t: []f64) [2]f64 {
+    const fmt = k.p.shared;
+    if (fmt.bits != 0) {
+        const bank: cv.Bank = .{ .w = k.in(4), .s = k.in(5), .b = k.in(6), .bits = fmt.bits, .gs = fmt.gs, .k = k.shape.k };
+        return bank.dot(r, x, sum, t);
+    }
+    var mag: f64 = 0;
+    for (0..k.shape.k) |i| {
+        t[i] = x[i] * sharedWeight(k.in(4), k.in(5), r, i, k.shape.k);
+        mag += @abs(t[i]);
+    }
+    return .{ sum.of(t[0..k.shape.k]), mag };
+}
+
 const MoeUp = struct {
-    pub const Params = struct { bits: u32, gs: u32 = 64, experts: usize = 8, lim: f64 = 10 };
+    pub const Params = struct { bits: u32, gs: u32 = 64, shared: Trunk = .{}, experts: usize = 8, lim: f64 = 10 };
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or s.rows > decode.max_rows or s.n == 0 or s.k == 0 or s.k % 1024 != 0) return null;
@@ -149,6 +202,8 @@ const MoeUp = struct {
         g.int("TOPK", TOPK);
         g.int("BITS", p.bits);
         g.int("GS", p.gs);
+        g.int("SBITS", p.shared.bits);
+        g.int("SGS", p.shared.gs);
         g.dtype("T", act);
         return g;
     }
@@ -160,8 +215,7 @@ const MoeUp = struct {
         const K = k.shape.k;
         const x = try k.add(act, &.{ R, K });
         const routed = try cv.Bank.add(k, &.{ p.experts, 2 * N }, p.bits, p.gs, K);
-        const sw = try k.add(.uint32, &.{ 2 * N, K / 4 });
-        const ss = try k.add(.uint8, &.{ 2 * N, K / 32 });
+        const sh = try addSharedBank(k, 2 * N);
         const inds = try k.add(.uint32, &.{ R, TOPK });
         const wts = try k.add(.float32, &.{ R, TOPK });
         const lim = try k.add(.float32, &.{1});
@@ -179,10 +233,14 @@ const MoeUp = struct {
         switch (f) {
             .random, .nonfinite => {
                 try routed.random(rng, k.scratch());
-                // e4m3 codes of exponent 5..9 (never the NaN code) under scales near 2^-6: weights near 0.02.
-                for (bytes) |*b| b.* = @as(u8, @intCast(rng.uintLessThan(u32, 2))) << 7 | @as(u8, @intCast(5 + rng.uintLessThan(u32, 5))) << 3 | @as(u8, @intCast(rng.uintLessThan(u32, 8)));
-                packBytes(sw, bytes);
-                for (ss) |*e| e.* = @floatFromInt(120 + rng.uintLessThan(u32, 3));
+                if (p.shared.bits != 0) {
+                    try sh.random(rng, k.scratch());
+                } else {
+                    // e4m3 codes of exponent 5..9 (never the NaN code) under scales near 2^-6: weights near 0.02.
+                    for (bytes) |*b| b.* = @as(u8, @intCast(rng.uintLessThan(u32, 2))) << 7 | @as(u8, @intCast(5 + rng.uintLessThan(u32, 5))) << 3 | @as(u8, @intCast(rng.uintLessThan(u32, 8)));
+                    packBytes(sh.w, bytes);
+                    for (sh.s) |*e| e.* = @floatFromInt(120 + rng.uintLessThan(u32, 3));
+                }
             },
             .stress => {
                 const perm = try k.scratch().alloc(usize, K / 2);
@@ -190,16 +248,20 @@ const MoeUp = struct {
                 cv.mirroredX(rng, x[0..K], perm);
                 for (1..R) |row| mirrorRow(rng, x[row * K ..][0..K], perm);
                 try routed.mirrored(rng, perm, k.scratch());
-                for (0..2 * N) |r| {
-                    const h = K / 2;
-                    for (0..h) |i| {
-                        const c: u8 = if (i < 8) 1 else @intCast(rng.intRangeAtMost(u32, 1, 8));
-                        bytes[r * K + i] = int_codes[c];
-                        bytes[r * K + h + perm[i]] = int_codes[c] | 0x80;
+                if (p.shared.bits != 0) {
+                    try sh.mirrored(rng, perm, k.scratch());
+                } else {
+                    for (0..2 * N) |r| {
+                        const h = K / 2;
+                        for (0..h) |i| {
+                            const c: u8 = if (i < 8) 1 else @intCast(rng.intRangeAtMost(u32, 1, 8));
+                            bytes[r * K + i] = int_codes[c];
+                            bytes[r * K + h + perm[i]] = int_codes[c] | 0x80;
+                        }
                     }
+                    packBytes(sh.w, bytes);
+                    @memset(sh.s, 127);
                 }
-                packBytes(sw, bytes);
-                @memset(ss, 127);
             },
         }
         if (f == .nonfinite) {
@@ -235,17 +297,17 @@ const MoeUp = struct {
         const routed: cv.Bank = .{ .w = k.in(1), .s = k.in(2), .b = k.in(3), .bits = k.p.bits, .gs = k.p.gs, .k = K };
         const t = try k.scratch().alloc(f64, K);
         defer k.scratch().free(t);
-        const lim = k.in(8)[0];
+        const lim = k.in(9)[0];
         for (0..R) |row| for (0..TOPK + 1) |j| for (0..N) |c| {
             const x = k.in(0)[row * K ..][0..K];
             var g: [2]f64 = undefined;
             var up: [2]f64 = undefined;
             var wt: f64 = 1;
             if (j < TOPK) {
-                const e: usize = @intFromFloat(k.in(6)[row * TOPK + j]);
+                const e: usize = @intFromFloat(k.in(7)[row * TOPK + j]);
                 g = routed.dot(e * 2 * N + c, x, sum, t);
                 up = routed.dot(e * 2 * N + N + c, x, sum, t);
-                wt = k.in(7)[row * TOPK + j];
+                wt = k.in(8)[row * TOPK + j];
             } else {
                 g = sharedDot(k, c, x, sum, t);
                 up = sharedDot(k, N + c, x, sum, t);
@@ -264,27 +326,18 @@ const MoeUp = struct {
         };
     }
 
-    /// Row `r` of the shared bank against `x`: the sum and its terms' magnitude.
-    fn sharedDot(k: anytype, r: usize, x: []const f64, sum: Sum, t: []f64) [2]f64 {
-        var mag: f64 = 0;
-        for (0..k.shape.k) |i| {
-            const w = sharedWeight(k.in(4), k.in(5), r, i, k.shape.k);
-            t[i] = x[i] * w;
-            mag += @abs(x[i] * w);
-        }
-        return .{ sum.of(t[0..k.shape.k]), mag };
-    }
 };
 
 /// Threadgroup memory: the 2-bit decode table (256 float4); the 3-bit one is smaller.
-const moe_up_l = cv.launch("dsv41_dec_moe_up", &INS, &.{"out"}, SOURCE, HEADER, 256 * 16, tg_threads, false);
+const moe_up_l = metal.Launch{ .name = "dsv41_dec_moe_up", .inputs = &INS, .outputs = &.{"out"}, .source = SOURCE, .header = HEADER, .tg_bytes = 256 * 16, .min_gen = 17 };
 
 /// Served shapes cut the output width to 64: each column runs the same code at its own index; the reduction length and
 /// the rows (R = 1..6, over 8 experts so the rows share most of them) are the release's.
 pub fn register(set: *kc.Set) !void {
-    inline for (.{ 2, 3 }) |bits| inline for (.{ 64, 128 }) |gs| {
-        try kit.add(set, MoeUp, &moe_up_l, .{ .bits = bits, .gs = gs }, .{
-            .name = std.fmt.comptimePrint("dsv41 dec moe_up {d}-bit g{d} + mxfp8 shared", .{ bits, gs }),
+    inline for (formats) |fmt| {
+        try kit.add(set, MoeUp, &moe_up_l, .{ .bits = fmt.bits, .gs = fmt.gs, .shared = fmt.shared }, .{
+            .name = comptime std.fmt.comptimePrint("dsv41 dec moe_up {d}-bit g{d} + {s} shared", .{ fmt.bits, fmt.gs, fmt.name() }),
+            .nax = true,
             .accum = .f32,
             .depth = depth,
             .ops = 8,
@@ -294,7 +347,7 @@ pub fn register(set: *kc.Set) !void {
             .served = &.{ .{ .rows = 1, .n = 64, .k = 5120 }, .{ .rows = 3, .n = 17, .k = 5120 }, .{ .rows = decode.max_rows, .n = 64, .k = 5120 } },
             .sums = .{ .f16 = 30, .bf16 = 30, .why = "a wrong sum's activation tends to 0, so a miss tops out near 1 / the bound" },
         });
-    };
+    }
 }
 
 // ── tests ──
@@ -358,7 +411,7 @@ fn todays(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, 
     const topk: usize = @intCast(mlx.getShape(idx)[1]);
     const k: usize = @intCast(mlx.getShape(h2)[1]);
     const n: usize = @intCast(@divExact(mlx.getShape(gu.w)[1], 2));
-    if (rows == 1) {
+    if (rows == 1 and sgu.qp.mode == .mxfp8) {
         const vgu = ly.experts.views.?[0];
         const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.dsv4_swiglu_limit}, &[_]c_int{1}, 1, .float32));
         const ins = [_]A{ h2, vgu.w, vgu.s, vgu.b, sgu.w, sgu.s, sgu.s, try reshape(sc, idx, &.{ci(topk)}), try reshape(sc, wts, &.{ci(topk)}), lim };
@@ -368,8 +421,7 @@ fn todays(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, 
     const xe = try reshape(sc, h2, &.{ ci(rows), 1, 1, ci(k) });
     const gt, const up = try dsv41.gateUp(sc, &ly.experts, xe, none, idx, false); // [R, k, 1, N] each
     const routed = try astype(sc, try mul(sc, try dsv41.clampedSwiglu(sc, gt, up, m.cfg.dsv4_swiglu_limit), try reshape(sc, wts, &.{ ci(rows), ci(topk), 1, 1 })), m.act);
-    var y = mlx.mlx_array_new();
-    const sy = try own(sc, mlx.mlx_quantized_matmul(&y, h2, sgu.w, sgu.s, none, true, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", sc.s), y);
+    const sy = try sgu.apply(sc, h2);
     const sh = try astype(sc, try dsv41.clampedSwiglu(sc, try sliceLast(sc, sy, 0, n), try sliceLast(sc, sy, n, 2 * n), m.cfg.dsv4_swiglu_limit), m.act);
     return concat(sc, &.{ try reshape(sc, routed, &.{ ci(rows), ci(topk), ci(n) }), try reshape(sc, sh, &.{ ci(rows), 1, ci(n) }) }, 1);
 }
@@ -390,8 +442,7 @@ fn truth(gpa: std.mem.Allocator, sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, l
     var y = mlx.mlx_array_new();
     const yb = try dsv41.hostF32(try own(sc, mlx.mlx_matmul(&y, bank, x32, sc.s), y)); // [E, 2N, R]
     defer testing.allocator.free(yb);
-    var ds = mlx.mlx_array_new();
-    const sbank = try own(sc, mlx.mlx_dequantize(&ds, sgu.w, sgu.s, none, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", none, f32t, sc.s), ds);
+    const sbank = try sgu.dense(sc, .float32);
     var ys = mlx.mlx_array_new();
     const yh = try dsv41.hostF32(try own(sc, mlx.mlx_matmul(&ys, sbank, x32, sc.s), ys)); // [2N, R]
     defer testing.allocator.free(yh);
@@ -438,13 +489,18 @@ pub fn bitsOf(a: A) ![]const u16 {
 /// One layer of the fixture at R = 1, 2, 4, 6 and every routing: the kernel against today's path and f32 truth, and each
 /// row of a launch equal to its own one-row launch.
 /// `affine`: every expert at that width over groups of 128 (`fixture.Opts.experts_affine`); null, the iQ plan's.
-fn equivalence(lo: usize, hi: usize, li: usize, bits: u32, affine: ?u32) !void {
+fn equivalence(lo: usize, hi: usize, li: usize, bits: u32, affine: ?u32, shared_bits: ?u32) !void {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
     const fx = try fixture.Fixture.init(gpa, .{ .lo = lo, .hi = hi, .experts = 16, .ctx = 0, .experts_affine = affine });
     defer fx.deinit();
     const m = fx.m;
     const ly = fx.layer(li);
+    var owned = dsv41.Scope.init(gpa, m.s);
+    defer owned.deinit();
+    const original = ly.shared_gu;
+    if (shared_bits) |sb| ly.shared_gu = try affineForTest(&owned, original.?, sb);
+    defer ly.shared_gu = original;
     try testing.expectEqual(bits, ly.experts.gu.?.qp.bits);
     try testing.expectEqual(@as(u32, if (affine != null) 128 else 64), ly.experts.gu.?.qp.group_size);
     const kern = try build(m.cfg.dsv4_swiglu_limit);
@@ -452,7 +508,7 @@ fn equivalence(lo: usize, hi: usize, li: usize, bits: u32, affine: ?u32) !void {
     var prng = std.Random.DefaultPrng.init(0x4d0e + bits);
     const topk = ly.top_k;
     const k = m.cfg.hidden_size;
-    for ([_]usize{ 1, 2, 4, 6 }) |rows| for ([_]Routing{ .random, .shared_all, .disjoint }) |how| {
+    for (1..decode.max_rows + 1) |rows| for ([_]Routing{ .random, .shared_all, .disjoint }) |how| {
         var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
         defer sc.deinit();
         const h2 = try sc.keep(try fx.normal(&.{ ci(rows), ci(k) }, .bfloat16, 0, 1));
@@ -485,26 +541,37 @@ fn equivalence(lo: usize, hi: usize, li: usize, bits: u32, affine: ?u32) !void {
     };
 }
 
-test "dsv41 dec moe_up: 2-bit routed experts, rows 1 2 4 6, against today's path and f32 truth" {
+test "dsv41 dec moe_up: 2-bit routed experts, rows 1..6, against today's path and f32 truth" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    try equivalence(20, 25, 20, 2, null);
+    try equivalence(20, 25, 20, 2, null, null);
 }
 
-test "dsv41 dec moe_up: 3-bit routed experts, rows 1 2 4 6, against today's path and f32 truth" {
+test "dsv41 dec moe_up: 3-bit routed experts, rows 1..6, against today's path and f32 truth" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    try equivalence(2, 4, 2, 3, null);
+    try equivalence(2, 4, 2, 3, null, null);
 }
 
-test "dsv41 dec moe_up: 2-bit group-128 routed experts (the pruned packs), rows 1 2 4 6, against today's path and f32 truth" {
+test "dsv41 dec moe_up: 2/3-bit group-128 routed experts, rows 1..6, against today's path and f32 truth" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    try equivalence(20, 22, 20, 2, 2);
+    for ([_]u32{ 2, 3 }) |bits| try equivalence(20, 21, 20, bits, bits, null);
+}
+
+pub fn affineForTest(sc: *dsv41.Scope, lin: dsv41.Lin, bits: u32) !dsv41.Lin {
+    const q = try fixture.quantize(try lin.dense(sc, .bfloat16), 64, @intCast(bits), "affine");
+    return .{ .w = try sc.keep(q[0]), .s = try sc.keep(q[1]), .b = try sc.keep(q[2]), .qp = .{ .bits = bits, .group_size = 64 } };
+}
+
+test "dsv41 dec moe_up: affine shared g64 matches f32 truth and single-row launches" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    for (fixture.widths) |sb| for ([_]u32{ 2, 3 }) |bits|
+        try equivalence(20, 21, 20, bits, bits, sb);
 }
 
 test "dsv41 dec moe_up: the declared launch is the wrapper's, byte for byte" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
-    inline for (.{ 2, 3 }) |bits| inline for (.{ 64, 128 }) |gs| for ([_]Shape{ .{ .rows = 1, .n = 24, .k = 2048 }, .{ .rows = 4, .n = 9, .k = 1024 } }) |shape| {
-        var c = kit.Case(MoeUp).init(a, &moe_up_l, .{ .bits = bits, .gs = gs });
+    for (formats) |fmt| for ([_]Shape{ .{ .rows = 1, .n = 24, .k = 2048 }, .{ .rows = 4, .n = 9, .k = 1024 } }) |shape| {
+        var c = kit.Case(MoeUp).init(a, &moe_up_l, .{ .bits = fmt.bits, .gs = fmt.gs, .shared = fmt.shared });
         defer c.deinit();
         try testing.expect(try c.prepare(shape, .random, 7));
         try c.run();
@@ -515,7 +582,8 @@ test "dsv41 dec moe_up: the declared launch is the wrapper's, byte for byte" {
         const kern = try build(10);
         defer _ = mlx.mlx_fast_metal_kernel_free(kern.k);
         defer _ = mlx.mlx_array_free(kern.lim);
-        const theirs = try run(&sc, .{ .k = kern.k, .lim = c.args[8] }, bits, gs, c.args[0], c.args[1], c.args[2], c.args[3], c.args[4], c.args[5], c.args[6], c.args[7]);
+        const lin = contractLin(&c.args, fmt.shared);
+        const theirs = try run(&sc, .{ .k = kern.k, .lim = c.args[9] }, fmt.bits, fmt.gs, c.args[0], c.args[1], c.args[2], c.args[3], lin, sharedFormat(&lin, 2 * shape.n, shape.k).?, c.args[7], c.args[8]);
         try testing.expectEqualSlices(u8, try c.rig.bytesOf(&.{theirs}), mine);
     };
 }
@@ -613,6 +681,7 @@ pub fn evalAll(xs: []const A) !void {
 const Bench = struct {
     gpa: std.mem.Allocator,
     bits: u32,
+    gs: u32,
     rows: usize,
     m: dsv41.Dsv41Model = undefined,
     ly: [bench_copies]dsv41.Layer = undefined,
@@ -627,9 +696,9 @@ const Bench = struct {
     dim_n: usize = 2304,
     experts: usize = 384,
 
-    fn init(gpa: std.mem.Allocator, bits: u32, rows: usize, overlap: bool) !*Bench {
+    fn init(gpa: std.mem.Allocator, bits: u32, gs: u32, rows: usize, overlap: bool) !*Bench {
         const b = try gpa.create(Bench);
-        b.* = .{ .gpa = gpa, .bits = bits, .rows = rows };
+        b.* = .{ .gpa = gpa, .bits = bits, .gs = gs, .rows = rows };
         const K: c_int = @intCast(b.dim_k);
         const N: c_int = @intCast(b.dim_n);
         const E: c_int = @intCast(b.experts);
@@ -639,10 +708,10 @@ const Bench = struct {
         b.m.moe_gu_kernel = try dsv41.buildKernel("dsv41_moe_gu", &dsv41.MOE_GU_INS, &.{"out"}, dsv41.MOE_GU_SOURCE, dsv41.MOE_HEADER);
         b.kern = try build(10);
         const w = try randomBits(&.{ E, 2 * N, @intCast(b.dim_k * bits / 32) }, 4, 1);
-        const sc = try randomNormal(&.{ E, 2 * N, @divExact(K, 64) }, 0.01, 2);
-        const bi = try randomNormal(&.{ E, 2 * N, @divExact(K, 64) }, 0.01, 3);
+        const sc = try randomNormal(&.{ E, 2 * N, @divExact(K, ci(gs)) }, 0.01, 2);
+        const bi = try randomNormal(&.{ E, 2 * N, @divExact(K, ci(gs)) }, 0.01, 3);
         try evalAll(&.{ w, sc, bi });
-        const bank: dsv41.Bank = .{ .w = w, .s = sc, .b = bi, .qp = .{ .bits = bits, .group_size = 64 } };
+        const bank: dsv41.Bank = .{ .w = w, .s = sc, .b = bi, .qp = .{ .bits = bits, .group_size = gs } };
         const views: [2]dsv41.Bank = .{ .{ .w = try firstExpert(w), .s = try firstExpert(sc), .b = try firstExpert(bi), .qp = bank.qp }, .{ .w = none } };
         for (&b.ly, 0..) |*ly, i| {
             // e4m3 bytes without the NaN code (bit 6 clear), e8m0 scales near 1.
@@ -714,7 +783,7 @@ const Bench = struct {
 
     /// Bytes the weights of one call read: the picked experts' rows (gate+up, scales, biases) and the shared bank.
     fn bytes(b: *const Bench) f64 {
-        const per_row: f64 = @floatFromInt(b.dim_k * b.bits / 8 + 2 * b.dim_k / 64 * 2);
+        const per_row: f64 = @floatFromInt(b.dim_k * b.bits / 8 + 2 * b.dim_k / b.gs * 2);
         const expert = per_row * @as(f64, @floatFromInt(2 * b.dim_n));
         return b.distinct * expert + @as(f64, @floatFromInt(2 * b.dim_n * (b.dim_k + b.dim_k / 32)));
     }
@@ -767,7 +836,7 @@ const NewCtx = struct {
         const v = ly.experts.views.?[0];
         const sgu = ly.shared_gu.?;
         const x = try b.depX(c.sc, c.prev);
-        c.prev = try run(c.sc, b.kern, b.bits, 64, x, v.w, v.s, v.b, sgu.w, sgu.s, b.ids[i % bench_steps], b.wts[i % bench_steps]);
+        c.prev = try run(c.sc, b.kern, b.bits, b.gs, x, v.w, v.s, v.b, sgu, .{}, b.ids[i % bench_steps], b.wts[i % bench_steps]);
         return c.prev;
     }
 };
@@ -837,12 +906,12 @@ pub fn firstCallMs(ctx: anytype) !f64 {
     return @as(f64, @floatFromInt(nowUs() - t0)) / 1000;
 }
 
-test "dsv41 dec moe_up: ubench, R = 1 and 6 against today's chain (DSV41_DEC_UBENCH)" {
+test "dsv41 dec moe_up: ubench, R = 1, 3, 5 and 6 against today's chain (DSV41_DEC_UBENCH)" {
     if (!decode.ubenchOn() or !mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = testing.allocator;
-    for ([_]u32{ 2, 3 }) |bits| for ([_][2]usize{ .{ 1, 0 }, .{ 6, 0 }, .{ 6, 1 } }) |case| {
+    for ([_]u32{ 2, 3 }) |bits| for ([_]u32{ 64, 128 }) |gs| for ([_][2]usize{ .{ 1, 0 }, .{ 3, 1 }, .{ 5, 1 }, .{ 6, 0 }, .{ 6, 1 } }) |case| {
         const rows = case[0];
-        const b = try Bench.init(gpa, bits, rows, case[1] == 1);
+        const b = try Bench.init(gpa, bits, gs, rows, case[1] == 1);
         defer b.deinit();
         var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
         defer sc.deinit();
@@ -858,7 +927,7 @@ test "dsv41 dec moe_up: ubench, R = 1 and 6 against today's chain (DSV41_DEC_UBE
             new_us = @min(new_us, try deviceUs(&new, bench_steps));
             old_us = @min(old_us, try deviceUs(&old, bench_steps));
         }
-        std.debug.print("[dec-ubench] moe_up {d}-bit g64, {s} routing (mean {d:.1} distinct experts, dependency op {d:.1} us taken off both, first call {d:.1} ms):\n", .{ bits, if (case[1] == 1) "overlapping" else "distinct", b.distinct, dep_us, compile_ms });
+        std.debug.print("[dec-ubench] moe_up {d}-bit g{d}, {s} routing (mean {d:.1} distinct experts, dependency op {d:.1} us taken off both, first call {d:.1} ms):\n", .{ bits, gs, if (case[1] == 1) "overlapping" else "distinct", b.distinct, dep_us, compile_ms });
         decode.report("moe_up", rows, new_us - dep_us, b.bytes(), old_us - dep_us);
     };
 }

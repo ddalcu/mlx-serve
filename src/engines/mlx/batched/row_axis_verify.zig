@@ -4,7 +4,6 @@
 const std = @import("std");
 const modules = @import("../modules/call.zig");
 const env = @import("../../../env.zig");
-const distributed_mod = @import("../cluster/distributed.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const KVQuantConfig = @import("../cache/kv_quant.zig").KVQuantConfig;
 const model_mod = @import("../../../sdk/config/model.zig");
@@ -18,6 +17,8 @@ const verify_projection = @import("../../../sdk/blocks/linear/verify_projection.
 const Qwen4TestSlot = @import("../../../plugins/qwen4_exp/forward.zig").Qwen4TestSlot;
 const Qwen4Trunk = @import("../../../plugins/qwen4_exp/trunk.zig").Trunk;
 const ssmFreeQsaState = @import("../../../plugins/qwen4_exp/qsa/history.zig").ssmFreeQsaState;
+const qsaHistoryRows = @import("../../../plugins/qwen4_exp/qsa/checkpoint.zig").qsaHistoryRows;
+const materializedOwnedCopy = @import("../../../mlx/array.zig").materializedOwnedCopy;
 const qsaArraysAllEqual = @import("../../../sdk/testing/parity.zig").qsaArraysAllEqual;
 const attn256RandBf16 = @import("../../../sdk/blocks/attention/attn256.zig").attn256RandBf16;
 const mtpHeadRowsFit = @import("../../../sdk/blocks/linear/verify_projection.zig").mtpHeadRowsFit;
@@ -35,6 +36,9 @@ const ssmRollbackFromCapture = @import("../ssm/entry.zig").ssmRollbackFromCaptur
 const ssmSnapshot = @import("../ssm/entry.zig").ssmSnapshot;
 const ssmSnapshotDeinit = @import("../ssm/entry.zig").ssmSnapshotDeinit;
 const nextSsmMemberGen = @import("../ssm/group.zig").nextSsmMemberGen;
+const ssmDetachFromGroup = @import("../ssm/group.zig").ssmDetachFromGroup;
+const ssmGroupDropMember = @import("../ssm/group.zig").ssmGroupDropMember;
+const ssmGroupFlushVerifyRollback = @import("../ssm/group.zig").ssmGroupFlushVerifyRollback;
 const Transformer = @import("../transformer.zig").Transformer;
 const deinit = @import("../transformer.zig").Transformer.deinit;
 const MAX_BATCH_ROWS = @import("layered.zig").MAX_BATCH_ROWS;
@@ -47,6 +51,18 @@ pub const VerifyLaps = struct {
 
 pub const VerifyRollback = struct {
     const KvMark = struct { offset: usize, initialized: bool };
+    const GroupFields = struct {
+        conv: bool = false,
+        ssm: bool = false,
+        aux: bool = false,
+    };
+    const SavedSsm = struct {
+        snap: SSMCacheEntrySnapshot,
+        from_group: GroupFields = .{},
+        /// When `>= 0`, `snap.ssm_state` holds the 5D `spec_state_seq` array and this
+        /// slot's pre-verify state sits at `[ssm_seq_idx, group_row, ...]`.
+        ssm_seq_idx: i32 = -1,
+    };
 
     allocator: std.mem.Allocator,
     /// The trunk's per-forward QSA scratch key, bumped on restore.
@@ -54,7 +70,8 @@ pub const VerifyRollback = struct {
     ctx: *ForwardCtx,
     kv_marks: []KvMark,
     cache_step: usize,
-    ssm: []SSMCacheEntrySnapshot,
+    ssm: []SavedSsm,
+    group_row: u16 = 0,
     offset: usize,
 
     pub fn capture(allocator: std.mem.Allocator, fwd_gen: *u64, ctx: *ForwardCtx) !@This() {
@@ -62,9 +79,96 @@ pub const VerifyRollback = struct {
         errdefer allocator.free(marks);
         for (ctx.cache.entries, marks) |entry, *mark| mark.* = .{ .offset = entry.offset, .initialized = entry.initialized };
         const entries = ctx.ssm_entries orelse &.{};
-        const states = try allocator.alloc(SSMCacheEntrySnapshot, entries.len);
-        for (entries, states) |*entry, *state| state.* = ssmSnapshot(entry);
-        return .{ .allocator = allocator, .fwd_gen = fwd_gen, .ctx = ctx, .kv_marks = marks, .cache_step = ctx.cache.step, .ssm = states, .offset = ctx.moe_seq_offset.* };
+        if (entries.len > 0) {
+            if (entries[0].group) |g| {
+                // Only flush an un-deferred `.captured` round; `.deferred_ssm` keeps
+                // `spec_state_seq` alive so the next GDN kernel fuses rollback on read.
+                if (g.verify_phase == .captured) try ssmGroupFlushVerifyRollback(mlx.gpuStream(), g);
+            }
+        }
+        const states = try allocator.alloc(SavedSsm, entries.len);
+        var group_row: u16 = 0;
+        for (entries, states) |*entry, *state| {
+            if (entry.group) |g| {
+                if (g.live and entry.group_layer < g.layers.len) {
+                    // Zero-copy refcount capture of the live group arrays; `restore()`
+                    // materializes this slot's row only on the rare verify-error path.
+                    group_row = entry.group_row;
+                    const m = &g.layers[entry.group_layer];
+                    var snap: SSMCacheEntrySnapshot = .{
+                        .conv_state = mlx.mlx_array_new(),
+                        .ssm_state = mlx.mlx_array_new(),
+                        .initialized = entry.initialized,
+                    };
+                    const pick = struct {
+                        fn run(dst: *mlx.mlx_array, group_arr: mlx.mlx_array, entry_arr: mlx.mlx_array) bool {
+                            const src = if (group_arr.ctx != null) group_arr else entry_arr;
+                            if (src.ctx == null) return false;
+                            if (dst.ctx == null) dst.* = mlx.mlx_array_new();
+                            _ = mlx.mlx_array_set(dst, src);
+                            return group_arr.ctx != null;
+                        }
+                    }.run;
+                    var gf: GroupFields = .{};
+                    var ssm_seq_idx: i32 = -1;
+                    gf.conv = pick(&snap.conv_state, m.conv_state, entry.conv_state);
+                    const max_partial: i32 = if (g.verify_len > 1) @intCast(g.verify_len - 1) else 0;
+                    const acc = if (g.hasDeferredSsmRollback() and entry.group_row < g.n) g.pending_rollback[entry.group_row] else -1;
+                    if (acc >= 0 and acc < max_partial and m.spec_state_seq.ctx != null) {
+                        _ = mlx.mlx_array_set(&snap.ssm_state, m.spec_state_seq);
+                        gf.ssm = true;
+                        ssm_seq_idx = acc;
+                    } else {
+                        gf.ssm = pick(&snap.ssm_state, m.ssm_state, entry.ssm_state);
+                    }
+                    gf.aux = pick(&snap.aux_state, m.aux_state, entry.aux_state);
+                    if (entry.qsa_pooled.ctx != null) {
+                        snap.qsa_pooled = mlx.mlx_array_new();
+                        _ = mlx.mlx_array_set(&snap.qsa_pooled, entry.qsa_pooled);
+                    }
+                    snap.qsa_ratio = entry.qsa_ratio;
+                    snap.qsa_rows = qsaHistoryRows(entry);
+                    snap.ple_prev = entry.ple_prev;
+                    snap.ple_prev_valid = entry.ple_prev_valid;
+                    state.* = .{ .snap = snap, .from_group = gf, .ssm_seq_idx = ssm_seq_idx };
+                    continue;
+                }
+            }
+            state.* = .{ .snap = ssmSnapshot(entry) };
+        }
+        return .{ .allocator = allocator, .fwd_gen = fwd_gen, .ctx = ctx, .kv_marks = marks, .cache_step = ctx.cache.step, .ssm = states, .group_row = group_row, .offset = ctx.moe_seq_offset.* };
+    }
+
+    fn takeOrMaterializeRow(s: mlx.mlx_stream, arr: *mlx.mlx_array, from_group: bool, row: usize, seq_idx: i32) !mlx.mlx_array {
+        const src = arr.*;
+        arr.* = .{ .ctx = null };
+        if (src.ctx == null or !from_group) return src;
+        defer _ = mlx.mlx_array_free(src);
+        const shape = mlx.getShape(src);
+        const row_axis: usize = if (seq_idx >= 0) 1 else 0;
+        if (shape.len <= row_axis or shape.len > 8) return error.SsmRollbackShapeInvalid;
+        if (seq_idx >= 0 and (shape.len != 5 or seq_idx >= shape[0])) return error.SsmRollbackShapeInvalid;
+        if (row >= @as(usize, @intCast(shape[row_axis]))) return error.SsmRollbackShapeInvalid;
+        var start: [8]c_int = @splat(0);
+        var stop: [8]c_int = @splat(0);
+        const strides: [8]c_int = @splat(1);
+        for (0..shape.len) |d| stop[d] = shape[d];
+        if (seq_idx >= 0) {
+            start[0] = seq_idx;
+            stop[0] = seq_idx + 1;
+        }
+        start[row_axis] = @intCast(row);
+        stop[row_axis] = @intCast(row + 1);
+        var view = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(view);
+        try mlx.check(mlx.mlx_slice(&view, src, &start, @intCast(shape.len), &stop, @intCast(shape.len), &strides, @intCast(shape.len), s));
+        if (seq_idx >= 0) {
+            var view4 = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(view4);
+            try mlx.check(mlx.mlx_reshape(&view4, view, &[_]c_int{ 1, shape[2], shape[3], shape[4] }, 4, s));
+            return try materializedOwnedCopy(s, view4);
+        }
+        return try materializedOwnedCopy(s, view);
     }
 
     pub fn restore(self: *@This()) void {
@@ -84,35 +188,67 @@ pub const VerifyRollback = struct {
         self.ctx.cache.step = self.cache_step;
         self.ctx.moe_seq_offset.* = self.offset;
         if (self.ctx.ssm_entries) |entries| {
+            const s = mlx.gpuStream();
+            if (entries.len > 0) {
+                if (entries[0].group) |g| {
+                    ssmGroupDropMember(g, entries) catch {};
+                }
+            }
+            const eval_vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(eval_vec);
+            var n_mat: usize = 0;
             for (entries, self.ssm) |*entry, *saved| {
+                const snap = &saved.snap;
+                const gf = saved.from_group;
                 _ = mlx.mlx_array_free(entry.conv_state);
                 _ = mlx.mlx_array_free(entry.ssm_state);
                 ssmFreeSpecCapture(entry);
                 ssmFreeQsaState(entry);
-                entry.conv_state = saved.conv_state;
-                entry.ssm_state = saved.ssm_state;
-                entry.aux_state = saved.aux_state;
-                entry.qsa_pooled = saved.qsa_pooled;
-                saved.conv_state = .{ .ctx = null };
-                saved.ssm_state = .{ .ctx = null };
-                saved.aux_state = .{ .ctx = null };
-                saved.qsa_pooled = .{ .ctx = null };
-                entry.initialized = saved.initialized;
-                entry.qsa_ratio = saved.qsa_ratio;
-                entry.qsa_hist_rows = saved.qsa_rows;
-                entry.ple_prev = saved.ple_prev;
-                entry.ple_prev_valid = saved.ple_prev_valid;
-                if (entry.aux_state.ctx != null) entry.qsa_key_rows = mlx.getShape(entry.aux_state)[1];
-                if (entry.qsa_pooled.ctx != null) entry.qsa_pooled_blocks = mlx.getShape(entry.qsa_pooled)[1];
+                var ok = true;
+                for ([_]struct { dst: *mlx.mlx_array, src: *mlx.mlx_array, flag: bool, seq_idx: i32 }{
+                    .{ .dst = &entry.conv_state, .src = &snap.conv_state, .flag = gf.conv, .seq_idx = -1 },
+                    .{ .dst = &entry.ssm_state, .src = &snap.ssm_state, .flag = gf.ssm, .seq_idx = saved.ssm_seq_idx },
+                    .{ .dst = &entry.aux_state, .src = &snap.aux_state, .flag = gf.aux, .seq_idx = -1 },
+                }) |item| {
+                    item.dst.* = takeOrMaterializeRow(s, item.src, item.flag, self.group_row, item.seq_idx) catch blk: {
+                        ok = false;
+                        break :blk .{ .ctx = null };
+                    };
+                    if (item.flag and item.dst.ctx != null) {
+                        _ = mlx.mlx_vector_array_append_value(eval_vec, item.dst.*);
+                        n_mat += 1;
+                    }
+                }
+                entry.qsa_pooled = snap.qsa_pooled;
+                snap.qsa_pooled = .{ .ctx = null };
+                // Fail closed if any group row failed to materialize: clearing `initialized`
+                // ensures neither batched nor solo decode silently continues from empty state.
+                entry.initialized = ok and snap.initialized;
+                entry.qsa_ratio = snap.qsa_ratio;
+                entry.qsa_hist_rows = snap.qsa_rows;
+                entry.ple_prev = snap.ple_prev;
+                entry.ple_prev_valid = ok and snap.ple_prev_valid;
+                if (entry.aux_state.ctx != null) {
+                    const sh = mlx.getShape(entry.aux_state);
+                    entry.qsa_key_rows = if (sh.len >= 2) sh[1] else 0;
+                }
+                if (entry.qsa_pooled.ctx != null) {
+                    const ps = mlx.getShape(entry.qsa_pooled);
+                    entry.qsa_pooled_blocks = if (ps.len >= 2) ps[1] else 0;
+                }
             }
+            if (n_mat > 0) _ = mlx.mlx_eval(eval_vec);
+            ssmDetachFromGroup(entries);
+            self.ctx.ssm_member_gen = if (entries.len > 0) entries[0].member_gen else nextSsmMemberGen();
+        } else {
+            self.ctx.ssm_member_gen = nextSsmMemberGen();
         }
-        self.ctx.ssm_member_gen = nextSsmMemberGen();
         self.fwd_gen.* +%= 1;
     }
 
     pub fn deinit(self: *@This()) void {
         self.allocator.free(self.kv_marks);
-        for (self.ssm) |*state| ssmSnapshotDeinit(state);
+        for (self.ssm) |*state| ssmSnapshotDeinit(&state.snap);
         self.allocator.free(self.ssm);
     }
 };
@@ -256,12 +392,17 @@ pub const L10VerifySlots = struct {
 
 /// The solo MTP verify: capture armed, PLE deferred, one `forwardWithCaptureAll`, flush
 /// after. `forwardRowAxisVerify` at one row must match it.
-pub fn logicalSsmCapture(s: mlx.mlx_stream, entry: *const SSMCacheEntry) !mlx.mlx_array {
+pub fn logicalSsmCapture(s: mlx.mlx_stream, entry: *const SSMCacheEntry, verify_len: c_int) !mlx.mlx_array {
     const shape = mlx.getShape(entry.spec_state_seq);
     if (shape.len != 5 or shape[0] < 1) return error.SpecCaptureShape;
     var final = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(final);
     try mlx.check(mlx.mlx_expand_dims(&final, entry.ssm_state, 0, s));
+    // Trimmed capture `[T-1, B, Hv, Dv, Dk]` omits the unwritten tail: concat directly with final.
+    if (shape[0] < verify_len) {
+        defer _ = mlx.mlx_array_free(final);
+        return Transformer.concatAxis0(s, &.{ entry.spec_state_seq, final });
+    }
     if (shape[0] == 1) return final;
     defer _ = mlx.mlx_array_free(final);
     var prefix = mlx.mlx_array_new();
@@ -564,9 +705,8 @@ test "a tensor-parallel rank 0 never takes the grouped verify, whose MoE skips t
     const ctxs = [_]*ForwardCtx{ &slots.group[0].ctx, &slots.group[1].ctx };
 
     if (!xfm.qwen4VerifyRowsEligible(&rows, &ctxs)) return error.SkipZigTest;
-    var peer: distributed_mod.Peer = undefined;
-    xfm.dist_tp = &peer;
-    defer xfm.dist_tp = null;
+    xfm.tp = .{ .all_sum = undefined, .all_gather = undefined };
+    defer xfm.tp = null;
     try testing.expect(!xfm.qwen4VerifyRowsEligible(&rows, &ctxs));
 }
 
@@ -674,14 +814,18 @@ test "group round: a row's own argmax and budget decide it, and nothing else doe
 }
 
 test "head row coverage declines virtual widths before any stacked dispatch" {
-    try testing.expect(mtpHeadRowsFit(&.{1}, 4));
-    try testing.expect(mtpHeadRowsFit(&.{ 1, 1 }, 4));
-    try testing.expect(mtpHeadRowsFit(&.{ 1, 1, 1, 1 }, 4));
-    try testing.expect(!mtpHeadRowsFit(&.{ 1, 1, 1, 1, 1 }, 4));
-    try testing.expect(!mtpHeadRowsFit(&.{ 1, 1, 1, 1, 1, 1, 1, 1 }, 4));
+    const ones64: [MAX_BATCH_ROWS]c_int = @splat(1);
+    const ones65: [MAX_BATCH_ROWS + 1]c_int = @splat(1);
+    try testing.expect(mtpHeadRowsFit(ones64[0..1], 4));
+    try testing.expect(mtpHeadRowsFit(ones64[0..2], 4));
+    try testing.expect(mtpHeadRowsFit(ones64[0..4], 4));
+    try testing.expect(mtpHeadRowsFit(ones64[0..8], 4));
+    try testing.expect(mtpHeadRowsFit(&ones64, 4));
+    try testing.expect(!mtpHeadRowsFit(&ones65, 4));
     try testing.expect(!mtpHeadRowsFit(&.{ 2, 3 }, 4));
     try testing.expect(!mtpHeadRowsFit(&.{ 2, 2 }, 4));
     try testing.expect(!mtpHeadRowsFit(&.{}, 4));
+    try testing.expect(!mtpHeadRowsFit(&.{1}, 0));
 }
 
 test "N=4 rollback: rejects, partial accepts and full accept restore solo states" {
@@ -806,20 +950,28 @@ test "logical capture includes every defined state and the separate final state"
     defer _ = mlx.mlx_array_free(final);
     var entries: [3]SSMCacheEntry = undefined;
     for (&entries, captures) |*entry, capture| entry.* = .{ .conv_state = .{ .ctx = null }, .ssm_state = final, .initialized = true, .spec_state_seq = capture };
-    const a = try logicalSsmCapture(stream, &entries[0]);
+    const a = try logicalSsmCapture(stream, &entries[0], 3);
     defer _ = mlx.mlx_array_free(a);
-    const b = try logicalSsmCapture(stream, &entries[1]);
+    const b = try logicalSsmCapture(stream, &entries[1], 3);
     defer _ = mlx.mlx_array_free(b);
-    const c = try logicalSsmCapture(stream, &entries[2]);
+    const c = try logicalSsmCapture(stream, &entries[2], 3);
     defer _ = mlx.mlx_array_free(c);
     try testing.expect(try qsaArraysAllEqual(a, b, stream));
     try testing.expect(!try qsaArraysAllEqual(a, c, stream));
     const changed_final = mlx.mlx_array_new_data(&[_]f32{34}, &[_]c_int{ 1, 1, 1, 1 }, 4, .float32);
     defer _ = mlx.mlx_array_free(changed_final);
     entries[1].ssm_state = changed_final;
-    const d = try logicalSsmCapture(stream, &entries[1]);
+    const d = try logicalSsmCapture(stream, &entries[1], 3);
     defer _ = mlx.mlx_array_free(d);
     try testing.expect(!try qsaArraysAllEqual(a, d, stream));
+
+    // Trimmed [T-1, ...] capture (verify_len=3) matches untrimmed [T, ...].
+    const trimmed_seq = mlx.mlx_array_new_data(&[_]f32{ 11, 22 }, &[_]c_int{ 2, 1, 1, 1, 1 }, 5, .float32);
+    defer _ = mlx.mlx_array_free(trimmed_seq);
+    const trimmed_entry: SSMCacheEntry = .{ .conv_state = .{ .ctx = null }, .ssm_state = final, .initialized = true, .spec_state_seq = trimmed_seq };
+    const e = try logicalSsmCapture(stream, &trimmed_entry, 3);
+    defer _ = mlx.mlx_array_free(e);
+    try testing.expect(try qsaArraysAllEqual(a, e, stream));
 }
 
 test "verify rollback permits in-place KV append and restores its valid prefix" {

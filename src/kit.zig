@@ -186,6 +186,7 @@ pub const blocks = struct {
         pub const int8_attn = @import("sdk/blocks/dit/int8_attn.zig");
         pub const w8a8 = @import("sdk/blocks/dit/w8a8.zig");
         pub const w8a8_bill = @import("sdk/blocks/dit/w8a8_bill.zig");
+        pub const row_split = @import("sdk/blocks/dit/row_split.zig");
     };
     pub const embedding = @import("sdk/blocks/embedding.zig");
     pub const linear = struct {
@@ -241,6 +242,7 @@ pub const blocks = struct {
         pub const down_reduce = @import("sdk/blocks/moe/down_reduce.zig");
         pub const expert_sum = @import("sdk/blocks/moe/expert_sum.zig");
         pub const experts = @import("sdk/blocks/moe/experts.zig");
+        pub const gather_qmm_int8_nax = @import("sdk/blocks/moe/gather_qmm_int8_nax.zig");
         pub const gather_qmm_nax = @import("sdk/blocks/moe/gather_qmm_nax.zig");
         pub const gather_qmv = @import("sdk/blocks/moe/gather_qmv.zig");
         pub const gather_qmv_rows = @import("sdk/blocks/moe/gather_qmv_rows.zig");

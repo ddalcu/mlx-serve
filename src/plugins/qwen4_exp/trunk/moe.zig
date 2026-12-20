@@ -8,7 +8,7 @@ const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const log = @import("../../../sdk/util/log.zig");
 const outside_mod = @import("../outside.zig");
-const distributed_mod = @import("../../../engines/mlx/cluster/distributed.zig");
+const abi = @import("../../../abi/plugin.zig");
 const gather_qmm_nax = @import("../../../sdk/blocks/moe/gather_qmm_nax.zig");
 const gather_qmv = @import("../../../sdk/blocks/moe/gather_qmv.zig");
 const gather_qmv_rows = @import("../../../sdk/blocks/moe/gather_qmv_rows.zig");
@@ -88,11 +88,11 @@ pub fn moeSharedDown(self: *Trunk, comptime proj: SharedProjKind, x: mlx.mlx_arr
     var up: mlx.mlx_array = .{ .ctx = null };
     const xsh = mlx.getShape(x);
     const rows: c_int = if (lastDim(x)) |d| @divExact(@as(c_int, @intCast(mlx.mlx_array_size(x))), @as(c_int, @intCast(d))) else 0;
-    const batched_decode_gu = !self.spec_capture_ssm and xsh.len == 3 and xsh[0] >= 8 and xsh[1] == 1 and verifyQmmNaxAvailable();
-    if (proj == .qmatmul and mw.shared_gu.w.ctx != null and rows > 0 and self.rowGroupServes(rows)) {
+    const batched_gu = xsh.len == 3 and rows >= 8 and (xsh[1] == 1 or (xsh[0] >= 2 and xsh[1] <= 8)) and verifyQmmNaxAvailable();
+    if (proj == .qmatmul and mw.shared_gu.w.ctx != null and rows > 0 and (self.rowGroupServes(rows) or batched_gu)) {
         const both = try self.qmatmul(x, mw.shared_gu.w, mw.shared_gu.s, mw.shared_gu.b);
         defer _ = mlx.mlx_array_free(both);
-        if (batched_decode_gu and mw.shared_gu.widths[0] == mw.shared_gu.widths[1]) {
+        if (batched_gu and mw.shared_gu.widths[0] == mw.shared_gu.widths[1]) {
             if (try swigluJoined(self.s, both)) |act| {
                 defer _ = mlx.mlx_array_free(act);
                 return self.moeSharedProject(proj, act, mw.shared_down_w, mw.shared_down_s, mw.shared_down_b, widths);
@@ -292,25 +292,18 @@ pub fn moeMLP(self: *Trunk, x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx
     return self.moeMLP2(x, x, mw);
 }
 
-/// Tensor-parallel MoE: this rank's slice of every expert plus the worker's, both
-/// routed by the logits computed here so the two halves pick the same experts.
-pub fn moeTensorParallel(self: *Trunk, tp: *distributed_mod.Peer, x: mlx.mlx_array, mw: *const MoeMlpWeights, layer: u32) !mlx.mlx_array {
-    const logits = try self.moeRouterLogits(x, mw);
-    defer _ = mlx.mlx_array_free(logits);
-    try tp.sendMoe(x, logits, layer);
-    const mine = try self.moeMLP2WithRouter(x, x, mw, logits, false);
+/// Tensor-parallel MoE, on every rank: this rank's slice of every routed and shared expert, summed over the group in
+/// the graph. Every rank holds the same `x` (each layer's sum feeds every rank's stream), so all route alike.
+pub fn moeTensorParallel(self: *Trunk, tp: abi.DistOps, x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
+    const mine = try self.moeMLP(x, mw);
     defer _ = mlx.mlx_array_free(mine);
-    const theirs = try tp.recvLike(x);
-    defer _ = mlx.mlx_array_free(theirs);
-    var out = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_add(&out, mine, theirs, self.s));
-    return out;
-}
-
-/// The worker's half of `moeTensorParallel`: its expert slices under rank 0's routing.
-pub fn moeExpertsRouted(self: *Trunk, x: mlx.mlx_array, layer: u32, logits: mlx.mlx_array) !mlx.mlx_array {
-    const mw = &self.moe_layers[layer].mlp.moe;
-    return self.moeMLP2WithRouter(x, x, mw, logits, false);
+    var out: abi.Array = .{};
+    const v = tp.all_sum(tp.ctx, .{ .ctx = mine.ctx }, &out);
+    if (!v.isOk()) {
+        log.err("[qwen4] tensor sum failed: {s}\n", .{v.why.slice()});
+        return error.DistSumFailed;
+    }
+    return .{ .ctx = out.ctx };
 }
 
 pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx.mlx_array, mw: *const MoeMlpWeights, router_override: ?mlx.mlx_array, skip_shared: bool) !mlx.mlx_array {
@@ -529,7 +522,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         const verify_route = self.verifyFeatureEnabled(.routing, skip_shared, B, S);
         const route_pack = if (verify_route)
             try verifyRoutePack(self.s, flat_inds, K)
-        else if (!self.spec_capture_ssm and S == 1 and B > 8)
+        else if (B * S > 8 and (!self.spec_capture_ssm or B >= 2))
             (try moeBatchedRoutePack(self.s, flat_inds, K, @intCast(cfg.num_experts))) orelse
                 try moePrefillRoutePack(self.s, flat_inds, K, @intCast(cfg.num_experts))
         else
@@ -609,10 +602,10 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         const nax_available = verifyQmmNaxAvailable();
         const gate_experts = mlx.getShape(mw.switch_gate_w)[0];
         const row_block = total_inds >= 16 and gate_experts > 0 and @divTrunc(total_inds, gate_experts) >= 4;
-        // Non-verify batched decode/short-prefill at 0.5..4 rows/expert (M >= 128): MLX's stock
-        // gather_qmm falls back to per-row gather_qmv (re-reading shared experts once per row),
-        // whereas sortedGateUpPrompt + sortedGatherPrompt (bm=32) read each active expert once.
-        const nax_prompt_batched = !self.spec_capture_ssm and !row_block and total_inds >= 128 and gate_experts > 0 and total_inds * 2 >= gate_experts;
+        // Batched decode and batched verify (B >= 2) at 0.25..4 rows/expert (M >= 128): MLX's stock
+        // gather_qmm falls back to per-row gather_qmv, whereas sortedGateUpPrompt + sortedGatherPrompt
+        // read each active expert once; solo verify (B == 1) keeps its own verified path.
+        const nax_prompt_batched = moeNaxPromptBatched(self.spec_capture_ssm, B, row_block, total_inds, gate_experts);
         if (fused_act == null and input_view == null and !self.verifyFeatureEnabled(.routing, skip_shared, B, S) and
             (row_block or nax_prompt_batched) and nax_available and gate_qp.mode == up_qp.mode and (gate_qp.mode == .affine or gate_qp.mode.isFp4()))
         {
@@ -1419,6 +1412,13 @@ pub fn moeRoutingClosureCallback(res: *mlx.mlx_vector_array, input: mlx.mlx_vect
     return 0;
 }
 
+/// Whether a sorted MoE dispatch should ride the prompt-tiled NAX path: covers
+/// 512-expert batched decode (`N >= 16`) and batched verify (`B >= 2, S >= 2`)
+/// while leaving solo verify (`B == 1`) untouched.
+pub fn moeNaxPromptBatched(spec_capture_ssm: bool, batch: c_int, row_block: bool, total_inds: c_int, gate_experts: c_int) bool {
+    return (!spec_capture_ssm or batch >= 2) and !row_block and total_inds >= 128 and gate_experts > 0 and total_inds * 4 >= gate_experts;
+}
+
 test "qwen4MoeRowsArm: accepts merged multi-slot verify shapes up to 8 rows" {
     const t = std.testing;
     const prev_rows = gather_qmv_rows.moe_rows_fused_override;
@@ -1438,4 +1438,24 @@ test "qwen4MoeRowsArm: accepts merged multi-slot verify shapes up to 8 rows" {
     try t.expect(!qwen4MoeRowsArm(2, 3, 8, true));
     gather_qmv_rows.moe_rows_fused_override = false;
     try t.expect(!qwen4MoeRowsArm(2, 3, 8, false));
+}
+
+test "moeNaxPromptBatched: covers 512-expert batched decode and batched verify, keeps solo verify off" {
+    const t = std.testing;
+    // Plain batched decode on 512 experts (K=8): N=16..64 -> total_inds=128..512.
+    try t.expect(moeNaxPromptBatched(false, 16, false, 128, 512));
+    try t.expect(moeNaxPromptBatched(false, 32, false, 256, 512));
+    try t.expect(moeNaxPromptBatched(false, 64, false, 512, 512));
+    // Batched verify (B >= 2, S >= 2) engages once total_inds >= 128 and density >= 0.25.
+    try t.expect(moeNaxPromptBatched(true, 8, false, 128, 512));
+    try t.expect(moeNaxPromptBatched(true, 16, false, 256, 256));
+    try t.expect(moeNaxPromptBatched(true, 2, false, 128, 512));
+    // Solo verify (B == 1) stays off the prompt-batched arm.
+    try t.expect(!moeNaxPromptBatched(true, 1, false, 128, 256));
+    try t.expect(!moeNaxPromptBatched(true, 1, false, 256, 512));
+    // Below floor, below density, zero experts, or already on row_block.
+    try t.expect(!moeNaxPromptBatched(false, 15, false, 120, 512));
+    try t.expect(!moeNaxPromptBatched(false, 16, false, 128, 513));
+    try t.expect(!moeNaxPromptBatched(false, 16, false, 128, 0));
+    try t.expect(!moeNaxPromptBatched(false, 64, true, 1024, 256));
 }

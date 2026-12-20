@@ -16,6 +16,10 @@ Usage:
     uv run --with torch --with numpy tests/dump_minimax_h3_layout.py \
         --ref ~/claude-tmp/h3-ref --out src/fixtures/minimax_h3_layout.json
 
+The full dump needs a ComfyUI that still has `time_shift_slope`; the hybrid
+ref_layout cases need one whose PackedLayout places guides after the
+references. Refresh that section alone with `--only ref_layout`.
+
 Refresh the sources with:
     for f in comfy/ldm/minimax/model.py comfy_extras/nodes_minimax_h3.py; do
       curl -sL "https://raw.githubusercontent.com/Comfy-Org/ComfyUI/master/$f" \
@@ -84,15 +88,18 @@ def load_reference(ref_dir):
     """Import the two reference modules with ComfyUI's packages stubbed out."""
     _stub(
         "comfy", "comfy.ldm", "comfy.ldm.common_dit", "comfy.ldm.modules",
+        "comfy.ldm.modules.torus", "comfy.audio",
         "comfy.model_management", "comfy.model_prefetch", "comfy.ops",
         "comfy.patcher_extension", "comfy.quant_ops", "comfy.model_sampling",
         "comfy.nested_tensor", "comfy.utils", "nodes", "node_helpers",
         "torchaudio",
     )
-    # `from comfy.ldm.modules.attention import optimized_attention` needs a real
-    # attribute on a real module object, not an exploding one.
+    # `from comfy.ldm.modules.attention import ...` needs real attributes on a
+    # real module object, not an exploding one.
     attn = types.ModuleType("comfy.ldm.modules.attention")
     attn.optimized_attention = None
+    attn.ComfyAttention = None
+    attn.AttentionTensorContainer = None
     sys.modules["comfy.ldm.modules.attention"] = attn
     # `from comfy_api.latest import ComfyExtension, io` sits in the node file's
     # import block, i.e. inside the prefix we exec. Both names are only ever
@@ -114,6 +121,18 @@ def load_reference(ref_dir):
     model = importlib.util.module_from_spec(spec)
     sys.modules["h3_model"] = model
     spec.loader.exec_module(model)
+
+    # The node file's prefix imports constants from the model module (served by
+    # the real one) and names only its class bodies use (bound to None).
+    sys.modules["comfy.ldm.minimax"] = types.ModuleType("comfy.ldm.minimax")
+    sys.modules["comfy.ldm.minimax.model"] = model
+    vae = types.ModuleType("comfy.ldm.minimax.vae")
+    vae.IMAGENET_MEAN = None
+    sys.modules["comfy.ldm.minimax.vae"] = vae
+    merging = types.ModuleType("comfy_extras.nodes_model_merging")
+    merging.ModelMergeBlocks = None
+    sys.modules["comfy_extras"] = types.ModuleType("comfy_extras")
+    sys.modules["comfy_extras.nodes_model_merging"] = merging
 
     nodes = _exec_module_prefix(nodes_path, "h3_nodes", [
         "align_frame_count", "video_latent_t", "temporal_shape", "adapt_canvas",
@@ -221,6 +240,14 @@ def _row_weights(layout):
     """1..S, so a checksum weighted by it is sensitive to row ORDER."""
     import torch
     return torch.arange(1, layout.seq_len + 1, dtype=torch.float64)
+
+
+def _keyframes(anchors, frame_count, lat_h, lat_w):
+    """Still-image guides as the reference takes them: a one-latent-frame video
+    latent at a pixel frame index (only its shape is read)."""
+    import torch
+    return [{"resolved_frame_index": 0 if a == "first" else frame_count - 1,
+             "latent": torch.zeros(1, 1, 1, lat_h, lat_w)} for a in anchors]
 
 
 def dump_packed_layout(M, N):
@@ -387,9 +414,17 @@ def dump_ref_layout(M, N):
         # the reference's fixed order: images, then videos, then standalone audio
         ("ref_mixed", [img(512, 512), img(320, 576), vid(512, 512, 7, rt=12), aud(20)]),
     ]
-    for name, refs in specs:
+    # Hybrid: first/last-frame guides beside references. The guides sit on the
+    # TARGET timeline, which starts after every reference block's span.
+    hybrid = [
+        ("hybrid_two_images_first_last", [img(512, 512), img(320, 576)], ["first", "last"]),
+        ("hybrid_mixed_first_last",
+         [img(512, 512), img(320, 576), vid(512, 512, 7, rt=12), aud(20)], ["first", "last"]),
+    ]
+    for name, refs, kf_at in [(n, r, []) for n, r in specs] + hybrid:
         layout = M.PackedLayout(text_len, latent_t, lat_h, lat_w, audio_t,
-                                refs=refs, frame_count=frame_count)
+                                keyframes=_keyframes(kf_at, frame_count, lat_h, lat_w),
+                                refs=refs)
         cases.append({
             "name": name,
             "text_len": text_len,
@@ -451,9 +486,21 @@ def main():
     ap.add_argument("--ref", default=os.path.expanduser("~/claude-tmp/h3-ref"),
                     help="directory holding the reference model.py / nodes_minimax_h3.py")
     ap.add_argument("--out", default="src/fixtures/minimax_h3_layout.json")
+    ap.add_argument("--only", choices=["ref_layout"],
+                    help="regenerate this section in --out and keep the others")
     args = ap.parse_args()
 
     M, N = load_reference(args.ref)
+
+    if args.only:
+        with open(args.out) as f:
+            data = json.load(f)
+        data["ref_layout"] = dump_ref_layout(M, N)
+        with open(args.out, "w") as f:
+            json.dump(data, f, indent=1, sort_keys=False)
+            f.write("\n")
+        print(f"wrote {args.only} in {args.out}")
+        return 0
 
     # Constants the Zig side hardcodes: assert them against the reference so a
     # future ComfyUI change shows up as a fixture diff, not as silent drift.

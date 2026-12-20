@@ -83,11 +83,19 @@ pub const Drafting = struct {
     /// Longest stretch of plain rounds between two probes.
     const MAX_PERIOD: u32 = 32;
     const ALPHA: f32 = 0.3;
+    const LONG_ALPHA: f32 = 0.05;
 
     /// Averages over drafted rounds of the plain-round ms their tokens replaced and of the ms they took:
     /// the ratio weighs a round by its time, where a mean of per-round ratios swings on every short miss.
     gain: f32 = 0,
     wall: f32 = 0,
+    /// A verify of the whole block costs the same whatever it keeps, so only `gain` swings, in bursts: a short window
+    /// reads below break-even more often than the rounds do. Those rounds are also averaged over about 20 (`long_*`,
+    /// a running mean until then), and drafting stays on while either average pays.
+    whole_block: bool = false,
+    long_gain: f32 = 0,
+    long_wall: f32 = 0,
+    rounds: u32 = 0,
     /// Plain rounds still owed before the next draft.
     owed: u32 = 0,
     /// Plain rounds the next losing round will owe.
@@ -124,7 +132,15 @@ pub const Drafting = struct {
             self.gain += ALPHA * (gain - self.gain);
             self.wall += ALPHA * (wall - self.wall);
         }
-        if (self.gain >= self.wall) {
+        var pays = self.gain >= self.wall;
+        if (self.whole_block) {
+            self.rounds +|= 1;
+            const alpha = @max(LONG_ALPHA, 1 / @as(f32, @floatFromInt(self.rounds)));
+            self.long_gain += alpha * (gain - self.long_gain);
+            self.long_wall += alpha * (wall - self.long_wall);
+            pays = pays or self.long_gain >= self.long_wall;
+        }
+        if (pays) {
             self.owed = 0;
             self.period = @max(1, self.period / 2);
         } else {
@@ -485,6 +501,46 @@ test "Drafting: one failed round among winners does not stop drafting" {
     try testing.expect(d.shouldDraft());
 }
 
+/// `slots` rounds of a verify that takes 68.6 ms against a 37.7 ms plain round, drafted rounds keeping `toks` in turn.
+fn wholeBlockStretch(d: *Drafting, toks: []const u32, slots: usize) void {
+    var next: usize = 0;
+    for (0..slots) |_| {
+        if (!d.shouldDraft()) continue;
+        d.record(@as(f32, @floatFromInt(toks[next % toks.len])) * 37.7, 68.6);
+        next += 1;
+    }
+}
+
+test "Drafting.whole_block: bursty rounds that pay 15% keep drafting where a short window skips a quarter of them" {
+    const toks = [_]u32{ 1, 2, 1, 1, 5, 1, 2, 3, 1, 1, 6, 1, 2, 1, 4, 1, 2, 1, 5, 2 };
+    var short: Drafting = .{};
+    var whole: Drafting = .{ .whole_block = true };
+    wholeBlockStretch(&short, &toks, 200);
+    wholeBlockStretch(&whole, &toks, 200);
+    try testing.expect(short.skipped >= 40);
+    try testing.expect(whole.skipped <= 20);
+}
+
+test "Drafting.whole_block: rounds that keep one token still back off to the longest wait" {
+    var d: Drafting = .{ .whole_block = true };
+    wholeBlockStretch(&d, &.{1}, 300);
+    try testing.expect(d.skipped >= 280);
+    try testing.expectEqual(Drafting.MAX_PERIOD, d.period);
+}
+
+test "Drafting.whole_block: after the same rounds it owes no more plain rounds than the short window" {
+    const toks = [_]u32{ 1, 1, 2, 1, 5, 1, 3, 1, 1, 9, 2, 1, 1, 14, 1, 2 };
+    var short: Drafting = .{};
+    var whole: Drafting = .{ .whole_block = true };
+    for (0..200) |i| {
+        const gain = @as(f32, @floatFromInt(toks[(i * 7) % toks.len])) * 37.7;
+        short.record(gain, 68.6);
+        whole.record(gain, 68.6);
+        try testing.expect(whole.owed <= short.owed);
+        try testing.expect(whole.period <= short.period);
+    }
+}
+
 test "PositionStats: conditional acceptance counts only the positions a round reached" {
     var st = PositionStats{};
     st.record(7, 7); // every position reached and kept
@@ -679,4 +735,3 @@ test "dspark group backoff: cold start keeping zero drafts on round 0 backs off 
     for (simulateGroup(&zero_accept, &own_g, 200, 3, 0)) |n| try testing.expect(n <= 12);
     try testing.expectEqual(Drafting.MAX_PERIOD, zero_accept.period);
 }
-

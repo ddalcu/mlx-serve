@@ -6,7 +6,6 @@ const request_mod = @import("../../sdk/request/request.zig");
 const chat_mod = @import("../chat/chat.zig");
 const json_text = @import("../../sdk/util/json_text.zig");
 const log = @import("../../sdk/util/log.zig");
-const responses_mod = @import("responses/model.zig");
 const tokenize_cache_mod = @import("../tokenizer/cache.zig");
 const engine_prompt = @import("../engines/prompt.zig");
 const Served = @import("../engines/served.zig").Served;
@@ -219,7 +218,7 @@ pub fn jsonEscape(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
 // ── tests ──
 
 test "EVERY JSON string escaper survives bytes that are not valid UTF-8" {
-    // Class guard over the four escapers (OpenAI/Anthropic, Responses, the prompt
+    // Class guard over the three escapers (OpenAI/Anthropic/Responses, the prompt
     // render, Ollama NDJSON): one passing bytes through loses a whole reply.
     const a = std.testing.allocator;
     const cases = [_][]const u8{
@@ -231,10 +230,6 @@ test "EVERY JSON string escaper survives bytes that are not valid UTF-8" {
         const a1 = try jsonEscape(a, bad);
         defer a.free(a1);
         try std.testing.expect(std.unicode.utf8ValidateSlice(a1));
-
-        const a2 = try responses_mod.jsonEscape(a, bad);
-        defer a.free(a2);
-        try std.testing.expect(std.unicode.utf8ValidateSlice(a2));
 
         var buf = std.ArrayList(u8).empty;
         defer buf.deinit(a);

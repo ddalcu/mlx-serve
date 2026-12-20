@@ -228,6 +228,8 @@ fn handleOllamaShow(allocator: std.mem.Allocator, stream: *Conn, body: []const u
         try sendOllamaError(allocator, stream, "400 Bad Request", "model is required");
         return;
     }
+    // A `+glp` variant shows its base model.
+    requested = request_model.glpBase(requested, "/api/show") orelse requested;
     switch (resolveRequestModelId(registry, &request_model.g_model_aliases, requested, "/api/show")) {
         .id => |id| requested = id,
         else => {},

@@ -584,6 +584,12 @@ pub fn handleConnection(
     defer if (text_gen) {
         _ = request_options.text_gen_live.fetchSub(1, .monotonic);
     };
+    // A `+glp` id names its base model, steered; every submit surface reads the flag off the conn.
+    stream.glp = false;
+    if (request_model.glpBase(requested_model_id, path)) |base| {
+        requested_model_id = base;
+        stream.glp = true;
+    }
     // The request's adapter, off the RAW client string (the resolution below maps an alias to its base
     // entry): every submit surface reads it off the conn.
     stream.adapter_id = request_model.adapterIdFor(registry, requested_model_id, path);
@@ -606,6 +612,10 @@ pub fn handleConnection(
             requested_model_id = "";
         },
     }
+    if (stream.glp and !glpServed(registry, stream.io, requested_model_id)) {
+        try sendBadRequest(allocator, stream, path, "No GLP vector for this model: enable one in its Model Settings (GET /v1/models lists the +glp variants)");
+        return;
+    }
     // Text-gen route aimed at a KNOWN non-text model: reject before
     // ensureLoaded, or the request cold-loads a multi-GB media model just
     // to earn its 400. The post-load `text_gen_reject` below stays the
@@ -623,13 +633,7 @@ pub fn handleConnection(
         };
         if (target) |t| {
             if (textGenRejectReason(t)) |reason| {
-                if (isRoute(path, "/v1/messages")) {
-                    try sendAnthropicError(allocator, stream, "invalid_request_error", reason, 400);
-                } else if (std.mem.startsWith(u8, path, "/api/")) {
-                    try sendOllamaError(allocator, stream, "400 Bad Request", reason);
-                } else {
-                    try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
-                }
+                try sendBadRequest(allocator, stream, path, reason);
                 return;
             }
         }
@@ -937,6 +941,20 @@ fn refuseProxiedAblation(allocator: std.mem.Allocator, stream: *Conn, body: []co
     if (!ablation.bodyNamesAblation(allocator, body)) return false;
     try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "ablation is not forwarded to a provider or a LAN peer; send it to a local model", 400);
     return true;
+}
+
+/// A 400 in the shape of the route's API.
+fn sendBadRequest(allocator: std.mem.Allocator, stream: *Conn, path: []const u8, reason: []const u8) !void {
+    if (isRoute(path, "/v1/messages")) return sendAnthropicError(allocator, stream, "invalid_request_error", reason, 400);
+    if (std.mem.startsWith(u8, path, "/api/")) return sendOllamaError(allocator, stream, "400 Bad Request", reason);
+    return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
+}
+
+/// Whether the registered model `id` serves its `+glp` variant (`request_model.glpOffered`); an unknown id does not.
+fn glpServed(registry: *ModelRegistry, io: std.Io, id: []const u8) bool {
+    registry.mutex.lockUncancelable(io);
+    defer registry.mutex.unlock(io);
+    return request_model.glpOffered(io, &request_model.g_model_aliases, registry.peekLocked(id) orelse return false);
 }
 
 /// `--strict-model-ids`: the 404 in the calling API's own error shape, so its SDK raises its not-found error.

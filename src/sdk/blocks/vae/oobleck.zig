@@ -1,4 +1,4 @@
-//! Fused Metal kernels for Oobleck audio VAE decoders (YuE2, ACE-Step):
+//! Fused Metal kernels for Oobleck audio VAE decoders (YuE2, ACE-Step), the two Snakes with CUDA twins:
 //! - `snakeBetaLog`: `x (+ bias) -> x + sin(x*e^a)^2 / (e^b + 1e-9)` in one pass (f32 math).
 //! - `snakeResBetaLog`: `sum = res + (x + bias); y = snakeBetaLog(sum)` in one pass.
 //! - `convT1Overlap`: polyphase overlap-add + bias for `conv_transpose1d` with `K = 2*stride`,
@@ -13,6 +13,8 @@ const S = mlx.mlx_stream;
 pub const SNAKE_SOURCE = kernelSource("kernels/vae/snake_beta_log.metal");
 pub const SNAKE_RES_SOURCE = kernelSource("kernels/vae/snake_res_beta_log.metal");
 pub const CONVT1_OVERLAP_SOURCE = kernelSource("kernels/vae/conv_t1_overlap.metal");
+pub const SNAKE_CUDA_SOURCE = kernelSource("kernels/vae/snake_beta_log.cu");
+pub const SNAKE_RES_CUDA_SOURCE = kernelSource("kernels/vae/snake_res_beta_log.cu");
 
 pub const SNAKE_TSTEP: c_int = 16;
 
@@ -44,13 +46,18 @@ pub fn snakeTg(c4: c_int) [2]c_int {
 /// Fused `snakeBetaLog` on `[1, L, C]` (`C % 4 == 0`), computed in f32 and rounded to `x`'s dtype.
 /// Optionally adds `bias` `[C]` before activation (`conv + bias + snake`). Returns null if ineligible.
 pub fn snakeBetaLog(x: mlx.mlx_array, log_alpha: mlx.mlx_array, log_beta: mlx.mlx_array, bias: ?mlx.mlx_array, s: S) !?mlx.mlx_array {
-    if (!mlx.streamIsGpu(s)) return null;
+    if (!mlx.streamOnGpuDevice(s)) return null;
     const sh = mlx.getShape(x);
     if (sh.len != 3 or sh[0] != 1 or sh[1] <= 0 or sh[2] <= 0 or @rem(sh[2], 4) != 0) return null;
     const dt = mlx.mlx_array_dtype(x);
     if (!isFloat(dt)) return null;
     if (mlx.mlx_array_dtype(log_alpha) != .float32 or mlx.mlx_array_dtype(log_beta) != .float32) return null;
     if (bias) |b| if (mlx.mlx_array_dtype(b) != dt) return null;
+    if (!mlx.metalKernelsAvailable()) {
+        if (!mlx.cudaAvailable()) return null;
+        const r = try snakeCuda(null, x, log_alpha, log_beta, bias, s);
+        return r.y;
+    }
 
     if (snake_kernel == null) {
         snake_kernel = try newKernel("msv_vae_snake", &.{ "x", "log_alpha", "log_beta", "bias" }, &.{"y"}, SNAKE_SOURCE);
@@ -85,13 +92,18 @@ pub const SnakeResOut = struct { sum: mlx.mlx_array, y: mlx.mlx_array };
 
 /// Fused `sum = res + (x + bias); y = snakeBetaLog(sum)` in one dispatch.
 pub fn snakeResBetaLog(res: mlx.mlx_array, x: mlx.mlx_array, bias: ?mlx.mlx_array, log_alpha: mlx.mlx_array, log_beta: mlx.mlx_array, s: S) !?SnakeResOut {
-    if (!mlx.streamIsGpu(s)) return null;
+    if (!mlx.streamOnGpuDevice(s)) return null;
     const sh = mlx.getShape(x);
     if (sh.len != 3 or sh[0] != 1 or sh[1] <= 0 or sh[2] <= 0 or @rem(sh[2], 4) != 0) return null;
     const dt = mlx.mlx_array_dtype(x);
     if (!isFloat(dt) or mlx.mlx_array_dtype(res) != dt) return null;
     if (mlx.mlx_array_dtype(log_alpha) != .float32 or mlx.mlx_array_dtype(log_beta) != .float32) return null;
     if (bias) |b| if (mlx.mlx_array_dtype(b) != dt) return null;
+    if (!mlx.metalKernelsAvailable()) {
+        if (!mlx.cudaAvailable()) return null;
+        const r = try snakeCuda(res, x, log_alpha, log_beta, bias, s);
+        return .{ .sum = r.sum.?, .y = r.y };
+    }
 
     if (snake_res_kernel == null) {
         snake_res_kernel = try newKernel("msv_vae_snake_res", &.{ "res", "x", "log_alpha", "log_beta", "bias" }, &.{ "sum_out", "y" }, SNAKE_RES_SOURCE);
@@ -124,6 +136,62 @@ pub fn snakeResBetaLog(res: mlx.mlx_array, x: mlx.mlx_array, bias: ?mlx.mlx_arra
     try mlx.check(mlx.mlx_vector_array_get(&sum_out, ov, 0));
     try mlx.check(mlx.mlx_vector_array_get(&y, ov, 1));
     return .{ .sum = sum_out, .y = y };
+}
+
+var snake_cuda_kernel: ?mlx.mlx_fast_cuda_kernel = null;
+var snake_res_cuda_kernel: ?mlx.mlx_fast_cuda_kernel = null;
+
+/// The CUDA arm of `snakeBetaLog` (`res` null) and `snakeResBetaLog`; the callers checked shapes and dtypes.
+fn snakeCuda(res: ?mlx.mlx_array, x: mlx.mlx_array, log_alpha: mlx.mlx_array, log_beta: mlx.mlx_array, bias: ?mlx.mlx_array, s: S) !struct { sum: ?mlx.mlx_array, y: mlx.mlx_array } {
+    const with_res = res != null;
+    const slot = if (with_res) &snake_res_cuda_kernel else &snake_cuda_kernel;
+    if (slot.* == null) {
+        const ins: []const [*:0]const u8 = if (with_res) &.{ "res", "x", "log_alpha", "log_beta", "bias" } else &.{ "x", "log_alpha", "log_beta", "bias" };
+        const outs: []const [*:0]const u8 = if (with_res) &.{ "sum_out", "y" } else &.{"y"};
+        const iv = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
+        defer _ = mlx.mlx_vector_string_free(iv);
+        const ov = mlx.mlx_vector_string_new_data(outs.ptr, outs.len);
+        defer _ = mlx.mlx_vector_string_free(ov);
+        const k = mlx.mlx_fast_cuda_kernel_new(if (with_res) "msv_vae_snake_res" else "msv_vae_snake", iv, ov, if (with_res) SNAKE_RES_CUDA_SOURCE else SNAKE_CUDA_SOURCE, "", true, 0);
+        if (k.ctx == null) return error.CudaKernelCreateFailed;
+        slot.* = k;
+    }
+    const sh = mlx.getShape(x);
+    const dt = mlx.mlx_array_dtype(x);
+    const c4 = @divExact(sh[2], 4);
+    const ty = @divTrunc(sh[1] + SNAKE_TSTEP - 1, SNAKE_TSTEP);
+    const tg = snakeTg(c4);
+    const cfg = mlx.mlx_fast_cuda_kernel_config_new();
+    defer mlx.mlx_fast_cuda_kernel_config_free(cfg);
+    if (with_res) try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(cfg, sh.ptr, 3, dt));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(cfg, sh.ptr, 3, dt));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(cfg, @divTrunc(c4 + tg[0] - 1, tg[0]) * tg[0], @divTrunc(ty + tg[1] - 1, tg[1]) * tg[1], 1));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(cfg, tg[0], tg[1], 1));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(cfg, "TSTEP", SNAKE_TSTEP));
+    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(cfg, "HAS_BIAS", @intFromBool(bias != null)));
+    var ins: [5]mlx.mlx_array = undefined;
+    var n: usize = 0;
+    if (res) |r| {
+        ins[0] = r;
+        n = 1;
+    }
+    for ([_]mlx.mlx_array{ x, log_alpha, log_beta, bias orelse x }) |a| {
+        ins[n] = a;
+        n += 1;
+    }
+    const iv = mlx.mlx_vector_array_new_data(&ins, n);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_cuda_kernel_apply(&ov, slot.*.?, iv, cfg, s));
+    var y = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_vector_array_get(&y, ov, if (with_res) 1 else 0));
+    if (!with_res) return .{ .sum = null, .y = y };
+    var sum = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&sum, ov, 0));
+    return .{ .sum = sum, .y = y };
 }
 
 /// Output length of `conv_transpose1d` with kernel `2*stride` and padding `ceil(stride/2)`.

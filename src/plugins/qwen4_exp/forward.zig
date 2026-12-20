@@ -66,7 +66,7 @@ pub const QWEN4_DECODE_ASYNC_LADDER_DEFAULT: u32 = 4;
 pub fn qwen4VerifyRowsEligible(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx) bool {
     // A tensor shard's MoE is half of each expert until `moeTensorParallel` adds the
     // peer's half; the grouped arm calls `moeVerifyRows` directly and would skip it.
-    if (self.dist_tp != null) return false;
+    if (self.tp != null) return false;
     if (self.qwen4 == null or !mlx.streamIsGpu(self.s) or !moeRouterFusedEnabled() or
         token_rows.len < 2 or token_rows.len > 8 or token_rows.len != ctxs.len or
         self.config.hidden_size < 32 or self.config.num_experts_per_tok >= 32)
@@ -313,14 +313,19 @@ pub fn forwardQwen4VerifyRows(
         defer _ = mlx.mlx_array_free(joined);
         try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 1, self.s));
         if (try verifyLmHeadProjection(self.s, joined, self.lm_head_w, self.lm_head_s, self.lm_head_b, lmhead_widths[0..initialized])) |logits| {
-            // The block stays published for the accept side; `out_logits`
-            // are views of it either way.
-            self.verify_joined_logits = logits;
+            var published = false;
+            errdefer if (!published) {
+                _ = mlx.mlx_array_free(logits);
+            };
             var offset: c_int = 0;
             for (rows[0..initialized], 0..) |row, i| {
                 try mlx.check(mlx.mlx_slice(&out_logits[i], logits, &.{ 0, offset, 0 }, 3, &.{ 1, offset + row.seq, mlx.getShape(logits)[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
                 offset += row.seq;
             }
+            // Publish only after every view slice succeeds so an error never strands `logits` on the trunk.
+            if (self.verify_joined_logits.ctx != null) _ = mlx.mlx_array_free(self.verify_joined_logits);
+            self.verify_joined_logits = logits;
+            published = true;
             verify_projection.mtp_verify_lmhead_rows_calls +%= 1;
             const Once = struct {
                 var logged = false;
@@ -496,7 +501,7 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
         var pre2 = try self.hcReadPending(&h, &lw.hc_mlp.?, 1, total, &pending);
         defer pre2.deinit();
         const mlp_out = switch (lw.mlp) {
-            .moe => |*mw| if (self.dist_tp) |tp| try self.moeTensorParallel(tp, pre2.mixed, mw, @intCast(layer_idx)) else try self.moeMLP(pre2.mixed, mw),
+            .moe => |*mw| if (self.tp) |tp| try self.moeTensorParallel(tp, pre2.mixed, mw) else try self.moeMLP(pre2.mixed, mw),
             .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
         };
         defer _ = mlx.mlx_array_free(mlp_out);
@@ -669,7 +674,10 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     const solo = dual_nax and batch == 1 and cfg.hidden_size == SOLO_HIDDEN and
         (!@import("builtin").is_test or verify_projection.single_verify_test_features[@backingInt(verify_projection.SingleVerifyFeature.solo)]);
     const ladder = if (is_prefill)
-        verifyLadder(seq_len, ctx.spec_verify, ctx.capture_layers != null, solo)
+        (if (ctx.batch_slots != null and seq_len <= 8)
+            self.decode_async_ladder_qwen4
+        else
+            verifyLadder(seq_len, ctx.spec_verify, ctx.capture_layers != null, solo))
     else if (ctx.batch_slots != null)
         self.decode_async_ladder_qwen4
     else
@@ -722,7 +730,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         defer pre2.deinit();
         try prof.lap(pre2.mixed, .hc_read);
         const mlp_out = if (si.mlp) try standinRef(pre2.mixed) else switch (lw.mlp) {
-            .moe => |*mw| if (self.dist_tp) |tp| try self.moeTensorParallel(tp, pre2.mixed, mw, li) else try self.moeMLP(pre2.mixed, mw),
+            .moe => |*mw| if (self.tp) |tp| try self.moeTensorParallel(tp, pre2.mixed, mw) else try self.moeMLP(pre2.mixed, mw),
             .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
         };
         defer _ = mlx.mlx_array_free(mlp_out);

@@ -53,6 +53,7 @@ test "quant block: each fixture config's quantization block is claimed by one bu
         .{ .file = "gemma-4-31b-it-4bit.json", .key = "quantization_config", .format = "affine" },
         .{ .file = "gemma-4-e4b-it-4bit.json", .key = "quantization", .format = "affine" },
         .{ .file = "gemma-4-e4b-it-4bit.json", .key = "quantization_config", .format = "affine" },
+        .{ .file = "nemochonk-pixtral.json", .key = "quantization", .format = "nvfp4" },
     };
     var seen: usize = 0;
     for (registry.model_configs) |f| {

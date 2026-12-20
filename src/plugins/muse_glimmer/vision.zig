@@ -202,6 +202,80 @@ const Block = struct {
     fc2: Lin,
 };
 
+/// The four bilinear taps (table rows and weights) of each patch of a row-major `grid_h` x `grid_w` grid. 1.5+
+/// (`use_ij_pos_encoding`) samples the table `meshgrid(..., indexing="ij")`: rows over the height. 1.0 sampled it
+/// "xy", so the reference resamples a `grid_w` x `grid_h` grid and reads it in patch order (transformers'
+/// `grid_thw[:, [0, 2, 1]]`, vLLM's and SGLang's swap). Square grids read the same either way.
+pub const PosTaps = struct {
+    idx: [4][]i32,
+    wgt: [4][]f32,
+
+    pub fn init(a: std.mem.Allocator, grid_h: u32, grid_w: u32, side: u32, ij: bool) !PosTaps {
+        const rows = if (ij) grid_h else grid_w;
+        const cols = if (ij) grid_w else grid_h;
+        const n: usize = @as(usize, rows) * cols;
+        var ha = try bilinearAxis(a, rows, side);
+        defer ha.deinit(a);
+        var wa = try bilinearAxis(a, cols, side);
+        defer wa.deinit(a);
+        var out: PosTaps = undefined;
+        var made: usize = 0;
+        errdefer for (0..made) |c| {
+            a.free(out.idx[c]);
+            a.free(out.wgt[c]);
+        };
+        for (0..4) |c| {
+            out.idx[c] = try a.alloc(i32, n);
+            out.wgt[c] = a.alloc(f32, n) catch |e| {
+                a.free(out.idx[c]);
+                return e;
+            };
+            made += 1;
+        }
+        const s: i32 = @intCast(side);
+        for (0..rows) |r| {
+            for (0..cols) |c| {
+                const t = r * cols + c;
+                const dh = ha.frac[r];
+                const dw = wa.frac[c];
+                out.idx[0][t] = ha.lo[r] * s + wa.lo[c];
+                out.idx[1][t] = ha.lo[r] * s + wa.hi[c];
+                out.idx[2][t] = ha.hi[r] * s + wa.lo[c];
+                out.idx[3][t] = ha.hi[r] * s + wa.hi[c];
+                out.wgt[0][t] = if (ha.lo_valid[r] and wa.lo_valid[c]) @floatCast((1 - dh) * (1 - dw)) else 0;
+                out.wgt[1][t] = if (ha.lo_valid[r] and wa.hi_valid[c]) @floatCast((1 - dh) * dw) else 0;
+                out.wgt[2][t] = if (ha.hi_valid[r] and wa.lo_valid[c]) @floatCast(dh * (1 - dw)) else 0;
+                out.wgt[3][t] = if (ha.hi_valid[r] and wa.hi_valid[c]) @floatCast(dh * dw) else 0;
+            }
+        }
+        return out;
+    }
+
+    pub fn deinit(self: *PosTaps, a: std.mem.Allocator) void {
+        for (0..4) |c| {
+            a.free(self.idx[c]);
+            a.free(self.wgt[c]);
+        }
+    }
+};
+
+test "PosTaps: 1.0 reads the table xy, 1.5 ij, as vLLM's _get_pos_emb_layout on a 2x3 grid" {
+    // Expected values: vLLM PR 75696's numpy layout (first and last taps, first weight) for grid (h 2, w 3), side 32.
+    const a = std.testing.allocator;
+    const Case = struct { ij: bool, i0: [6]i32, i3: [6]i32, w0: [6]f32 };
+    const cases = [_]Case{
+        .{ .ij = false, .i0 = .{ 135, 151, 487, 503, 839, 855 }, .i3 = .{ 168, 184, 520, 536, 872, 888 }, .w0 = .{ 0.083333, 0.083333, 0.25, 0.25, 0.416666, 0.416666 } },
+        .{ .ij = true, .i0 = .{ 228, 239, 250, 740, 751, 762 }, .i3 = .{ 261, 272, 283, 773, 784, 795 }, .w0 = .{ 0.083333, 0.25, 0.416666, 0.083333, 0.25, 0.416666 } },
+    };
+    for (cases) |case| {
+        var taps = try PosTaps.init(a, 2, 3, 32, case.ij);
+        defer taps.deinit(a);
+        try std.testing.expectEqualSlices(i32, &case.i0, taps.idx[0]);
+        try std.testing.expectEqualSlices(i32, &case.i3, taps.idx[3]);
+        for (case.w0, taps.wgt[0]) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-5);
+    }
+}
+
 pub const MuseVision = struct {
     s: mlx.mlx_stream,
     allocator: std.mem.Allocator,
@@ -216,6 +290,8 @@ pub const MuseVision = struct {
     rms_eps: f32,
     rope_theta: f64,
     full_attn: [model_mod.MAX_VISION_LAYERS]bool,
+    /// 1.5+ `use_ij_pos_encoding`; false = 1.0's "xy" read of the position table (see `posLayout`).
+    ij_pos: bool,
 
     patch_w: mlx.mlx_array,
     pos_table: mlx.mlx_array,
@@ -276,6 +352,7 @@ pub const MuseVision = struct {
             .rms_eps = config.rms_norm_eps,
             .rope_theta = config.mv_rope_theta,
             .full_attn = config.mv_full_attn,
+            .ij_pos = config.mv_ij_pos,
             .patch_w = try ctx.must("vision_tower.patch_embedder.patch_embedding.weight", .{}),
             .pos_table = try ctx.must("vision_tower.patch_embedder.position_embedding_table.weight", .{}),
             .ln_pre_w = try ctx.must("vision_tower.ln_pre.weight", .{}),
@@ -303,7 +380,7 @@ pub const MuseVision = struct {
 
         replace(&x, try self.linear(x, .{ .w = self.patch_w }));
         {
-            const pos = try self.posEmbed(grid_h, grid_w);
+            const pos = try self.posEmbedFor(grid_h, grid_w);
             defer _ = mlx.mlx_array_free(pos);
             var sum = mlx.mlx_array_new();
             try mlx.check(mlx.mlx_add(&sum, x, pos, self.s));
@@ -441,10 +518,16 @@ pub const MuseVision = struct {
         var out = mlx.mlx_array_new();
         if (l.scales.ctx != null) {
             try mlx.check(mlx.mlx_quantized_matmul(
-                &out, x, l.w, l.scales, l.biases, true,
+                &out,
+                x,
+                l.w,
+                l.scales,
+                l.biases,
+                true,
                 mlx.mlx_optional_int.some(@intCast(l.group)),
                 mlx.mlx_optional_int.some(@intCast(l.bits)),
-                l.mode, self.s,
+                l.mode,
+                self.s,
             ));
         } else {
             var wt = mlx.mlx_array_new();
@@ -461,43 +544,21 @@ pub const MuseVision = struct {
         return out;
     }
 
-    /// Learned position table bilinearly resampled onto the image's patch grid,
-    /// row-major → [N, hidden].
-    fn posEmbed(self: *MuseVision, grid_h: u32, grid_w: u32) !mlx.mlx_array {
-        const a = self.allocator;
-        const n: usize = @as(usize, grid_h) * grid_w;
-        var ha = try bilinearAxis(a, grid_h, self.pos_side);
-        defer ha.deinit(a);
-        var wa = try bilinearAxis(a, grid_w, self.pos_side);
-        defer wa.deinit(a);
+    /// The position rows for a row-major `grid_h` x `grid_w` patch grid. 1.5+ (`use_ij_pos_encoding`) samples the
+    /// table `meshgrid(..., indexing="ij")`: rows over the height. 1.0 sampled it "xy", so the reference resamples a
+    /// `grid_w` x `grid_h` grid and reads it in patch order (transformers' `grid_thw[:, [0, 2, 1]]`, vLLM's and
+    /// SGLang's swap): the same table read with the two sides exchanged. Square grids read the same either way.
+    fn posEmbedFor(self: *MuseVision, grid_h: u32, grid_w: u32) !mlx.mlx_array {
+        var taps = try PosTaps.init(self.allocator, grid_h, grid_w, self.pos_side, self.ij_pos);
+        defer taps.deinit(self.allocator);
+        return self.posEmbed(&taps);
+    }
 
-        var idx: [4][]i32 = undefined;
-        var wgt: [4][]f32 = undefined;
-        inline for (0..4) |c| {
-            idx[c] = try a.alloc(i32, n);
-            wgt[c] = try a.alloc(f32, n);
-        }
-        defer inline for (0..4) |c| {
-            a.free(idx[c]);
-            a.free(wgt[c]);
-        };
-
-        const side: i32 = @intCast(self.pos_side);
-        for (0..grid_h) |r| {
-            for (0..grid_w) |c| {
-                const t = r * grid_w + c;
-                const dh = ha.frac[r];
-                const dw = wa.frac[c];
-                idx[0][t] = ha.lo[r] * side + wa.lo[c];
-                idx[1][t] = ha.lo[r] * side + wa.hi[c];
-                idx[2][t] = ha.hi[r] * side + wa.lo[c];
-                idx[3][t] = ha.hi[r] * side + wa.hi[c];
-                wgt[0][t] = if (ha.lo_valid[r] and wa.lo_valid[c]) @floatCast((1 - dh) * (1 - dw)) else 0;
-                wgt[1][t] = if (ha.lo_valid[r] and wa.hi_valid[c]) @floatCast((1 - dh) * dw) else 0;
-                wgt[2][t] = if (ha.hi_valid[r] and wa.lo_valid[c]) @floatCast(dh * (1 - dw)) else 0;
-                wgt[3][t] = if (ha.hi_valid[r] and wa.hi_valid[c]) @floatCast(dh * dw) else 0;
-            }
-        }
+    /// The learned position table gathered at `taps` and blended, row-major patch order → [N, hidden].
+    fn posEmbed(self: *MuseVision, taps: *const PosTaps) !mlx.mlx_array {
+        const n: usize = taps.idx[0].len;
+        const idx = taps.idx;
+        const wgt = taps.wgt;
 
         const wshape = [_]c_int{ @intCast(n), 1 };
         var acc: mlx.mlx_array = undefined;
@@ -788,7 +849,6 @@ const NameCtx = struct {
     }
 };
 
-
 // Vision-tower parity vs the EXECUTED reference
 // (tests/dump_muse_vision_fixture.py runs transformers' own muse_glimmer vision
 // half on OUR dequantized weights, so a diff is a layout/math bug, never
@@ -825,7 +885,7 @@ test "muse vision live: tower parity vs the executed reference" {
     // Position interpolation first: it runs before every block, so if it
     // differs, nothing downstream can be attributed to the tower.
     {
-        const pos = try mv.posEmbed(gh, gw);
+        const pos = try mv.posEmbedFor(gh, gw);
         defer _ = mlx.mlx_array_free(pos);
         const want = fx.get("pos_embeds") orelse return error.MissingFixtureTensor;
         const c = try cosineSim(pos, want, s);

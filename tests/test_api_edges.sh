@@ -112,7 +112,7 @@ def chat(stop, stream):
         return json.load(r)["choices"][0]["message"]["content"]
     return "".join((c.get("delta") or {}).get("content") or "" for d in events(r) for c in d.get("choices", []))
 def completions(stop, stream):
-    body = {"model": "m", "prompt": "1, 2, 3, 4, 5, 6, 7, 8,", "max_tokens": 40, "temperature": 0, "stop": [stop], "stream": stream}
+    body = {"model": "m", "prompt": "1, 2, 3, 4, 5, 6, 7, 8,", "max_tokens": 40, "temperature": 0, "stop": stop, "stream": stream}
     r = post("/v1/completions", body)
     if not stream:
         return json.load(r)["choices"][0]["text"]
@@ -135,6 +135,20 @@ for name, call in (("chat", chat), ("completions", completions), ("messages", me
     for stop, what in ((", 12", "a matching multi-token stop"), (", 30x", "a reply ending on a stop prefix")):
         ns, st = call(stop, False), call(stop, True)
         print(f"{'ok' if ns and ns == st else 'bad'}|{name}: stream == non-stream with {what} ({st[-12:]!r} vs {ns[-12:]!r})")
+# Choose two distinct stops from this model's greedy continuation, in order of first occurrence.
+raw = completions([], False)
+early, late = list(dict.fromkeys(raw))[1:3]
+want = raw[:raw.index(early)]
+for stops in ([late, early], [early, late]):
+    ns, st = completions(stops, False), completions(stops, True)
+    print(f"{'ok' if ns == st == want else 'bad'}|completions: stops {stops!r}, want {want!r}, non-stream {ns!r}, stream {st!r}")
+# A nested stop can finish on an earlier token even though the outer stop starts first.
+outer, inner = raw[:16], raw[1:3]
+want = completions(inner, True)
+assert want, f"expected a prefix before the nested stop {inner!r} in {raw!r}"
+for stops in ([outer, inner], [inner, outer]):
+    ns, st = completions(stops, False), completions(stops, True)
+    print(f"{'ok' if ns == st == want else 'bad'}|completions: nested stops {stops!r}, want {want!r}, non-stream {ns!r}, stream {st!r}")
 PY
 python3 "$WORK/stop_stream.py" "$BASE" > "$WORK/stop_stream.out" 2>&1 || bad "stop stream script" "$(tail -3 "$WORK/stop_stream.out")"
 while IFS='|' read -r verdict name; do

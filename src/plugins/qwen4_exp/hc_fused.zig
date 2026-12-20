@@ -913,3 +913,118 @@ test "hc prefill: B=32 and B=64 S=1 batched decode match unfused hcGroupNorm + m
         try testing.expect((try attn256MaxDiff(mixed, ref_mix, s)) <= 0.0625);
     }
 }
+
+test "hc prefill: batched verify (B=4..33, S=2) WR=0/1 matches compiled chain and upMix past 64 rows" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const hp = @import("../../sdk/blocks/hc/hc_prefill.zig");
+    const nax = @import("../../mlx/device.zig").naxAvailable();
+    const s = mlx.gpuStream();
+    var xfm = std.mem.zeroInit(Trunk, .{ .s = s, .allocator = testing.allocator });
+    xfm.compileQwen4Hc();
+    defer inline for (.{ xfm.compiled_hc_silu, xfm.compiled_hc_mix, xfm.compiled_hc_inj, xfm.compiled_hc_write, xfm.compiled_ple_gvn, xfm.compiled_ple_tail, xfm.compiled_moe_shared_tail }) |slot| {
+        if (slot) |closure| _ = mlx.mlx_closure_free(closure);
+    };
+    try testing.expect(xfm.compiled_hc_write != null and xfm.compiled_hc_mix != null);
+
+    var prng = std.Random.DefaultPrng.init(0xB47C_0002);
+    const rnd = prng.random();
+    const HC: c_int = 4;
+    const H: c_int = 2048;
+    const R: c_int = 256;
+    const width: c_int = HC * H;
+    const bits: u32 = 8;
+    const gs: u32 = 64;
+    const eps = mlx.mlx_array_new_float(1e-6);
+    defer _ = mlx.mlx_array_free(eps);
+    const w = try attn256RandBf16(rnd, &.{ HC, H }, s);
+    defer _ = mlx.mlx_array_free(w);
+    const iw = try attn256RandBf16(rnd, &.{ width, HC }, s);
+    defer _ = mlx.mlx_array_free(iw);
+    const ones = try standinOnes(&.{H}, s);
+    defer _ = mlx.mlx_array_free(ones);
+    const wf = try attn256RandBf16(rnd, &.{ width, R }, s);
+    defer _ = mlx.mlx_array_free(wf);
+    var qv = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(qv);
+    try mlx.check(mlx.mlx_quantize(&qv, wf, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{}, s));
+    var q: [3]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new(), mlx.mlx_array_new() };
+    defer for (q) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    for (&q, 0..) |*a, i| try mlx.check(mlx.mlx_vector_array_get(a, qv, i));
+
+    for ([_][2]c_int{ .{ 4, 2 }, .{ 8, 2 }, .{ 16, 2 }, .{ 33, 2 } }) |bs| {
+        const b = bs[0];
+        const seq = bs[1];
+        const rows = b * seq;
+        const want_elig = if (nax) rows >= 8 else rows > 16;
+        try testing.expectEqual(want_elig, hp.eligible(b, seq, @intCast(HC), @intCast(H), iw, .bfloat16));
+        const x = try attn256RandBf16(rnd, &.{ b, seq, HC, H }, s);
+        defer _ = mlx.mlx_array_free(x);
+        const wo = try attn256RandBf16(rnd, &.{ b, seq, 1, H }, s);
+        defer _ = mlx.mlx_array_free(wo);
+        const wi = try attn256RandBf16(rnd, &.{ b, seq, HC, 1 }, s);
+        defer _ = mlx.mlx_array_free(wi);
+        const act = try attn256RandBf16(rnd, &.{ b, seq, R }, s);
+        defer _ = mlx.mlx_array_free(act);
+
+        if (!want_elig) {
+            try testing.expect((try hp.norm(s, x, w, iw, eps, b, seq, null)) == null);
+            try testing.expect((try hp.mix(s, x, x, b, seq)) == null);
+            continue;
+        }
+
+        const written = (try @import("../../engines/mlx/compiled.zig").applyClosure(xfm.compiled_hc_write, &.{ x, wo, wi })) orelse return error.MissingCompiledHc;
+        defer _ = mlx.mlx_array_free(written);
+        var up = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(up);
+        try mlx.check(mlx.mlx_quantized_matmul(&up, act, q[0], q[1], q[2], true, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", s));
+        var up4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(up4);
+        try mlx.check(mlx.mlx_reshape(&up4, up, &[_]c_int{ b, seq, HC, H }, 4, s));
+
+        for ([_]bool{ false, true }) |pending| {
+            const stream = if (pending) written else x;
+            const n = (try hp.norm(s, x, w, iw, eps, b, seq, if (pending) .{ .out = wo, .inj = wi } else null)) orelse return error.HcPrefillDeclined;
+            defer n.deinit();
+            var state = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(state);
+            try mlx.check(mlx.mlx_reshape(&state, n.stream, &[_]c_int{ b, seq, HC, H }, 4, s));
+            try testing.expectEqual(@as(f32, 0), try attn256MaxDiff(state, stream, s));
+
+            var rms = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rms);
+            try mlx.check(mlx.mlx_fast_rms_norm(&rms, stream, ones, 1e-6, s));
+            var normed = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(normed);
+            try mlx.check(mlx.mlx_multiply(&normed, rms, w, s));
+            try testing.expectEqual(@as(f32, 0), try attn256MaxDiff(n.normalized, normed, s));
+
+            var flat = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(flat);
+            try mlx.check(mlx.mlx_reshape(&flat, normed, &[_]c_int{ b, seq, width }, 3, s));
+            var raw = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(raw);
+            try mlx.check(mlx.mlx_matmul(&raw, flat, iw, s));
+            var zero = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(zero);
+            try mlx.check(mlx.mlx_zeros(&zero, &[_]c_int{ b, seq, HC }, 3, .bfloat16, s));
+            try testing.expect(try attn256MaxDiff(n.raw_inject, raw, s) <= try attn256MaxDiff(raw, zero, s) * 0x1p-7);
+
+            const expected = (try @import("../../engines/mlx/compiled.zig").applyClosure(xfm.compiled_hc_mix, &.{ up4, normed })) orelse return error.MissingCompiledHc;
+            defer _ = mlx.mlx_array_free(expected);
+            const mixed = (try hp.mix(s, up4, n.normalized, b, seq)) orelse return error.HcPrefillDeclined;
+            defer _ = mlx.mlx_array_free(mixed);
+            try testing.expectEqual(@as(f32, 0), try attn256MaxDiff(mixed, expected, s));
+
+            const up_mixed = try hp.upMix(s, act, q[0], q[1], q[2], n.normalized, bits, gs, b, seq);
+            if (nax and rows > 64) {
+                const got = up_mixed orelse return error.UpMixDeclined;
+                defer _ = mlx.mlx_array_free(got);
+                try testing.expectEqual(@as(f32, 0), try attn256MaxDiff(got, mixed, s));
+            } else {
+                try testing.expect(up_mixed == null);
+            }
+        }
+    }
+}

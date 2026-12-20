@@ -9,6 +9,7 @@ const ChatConfig = @import("types.zig").ChatConfig;
 const templateRequiresReasoningField = @import("serialize.zig").templateRequiresReasoningField;
 const serializeMessagesJsonFor = @import("serialize.zig").serializeMessagesJsonFor;
 const appendJsonString = @import("../../sdk/util/json_text.zig").appendJsonString;
+const isMuseEffortTemplate = @import("reasoning/muse.zig").isMuseEffortTemplate;
 
 /// Qwen3.8's effort vocabulary (xhigh|medium|low); `qwen38EffortFor` maps an
 /// absent effort to low on this family.
@@ -58,6 +59,16 @@ fn dsv41EffortFor(effort: ?[]const u8) []const u8 {
     return "high";
 }
 
+/// OpenAI's effort vocabulary -> Mistral v15's low|high|max (or "none" when thinking is off or explicitly "none"; default "high").
+fn mistralEffortFor(effort: ?[]const u8, enable_thinking: bool) []const u8 {
+    if (!enable_thinking) return "none";
+    const e = effort orelse return "high";
+    if (std.mem.eql(u8, e, "none")) return "none";
+    if (std.mem.eql(u8, e, "minimal") or std.mem.eql(u8, e, "low")) return "low";
+    if (std.mem.eql(u8, e, "xhigh") or std.mem.eql(u8, e, "max") or std.mem.eql(u8, e, "ultra")) return "max";
+    return "high";
+}
+
 /// OpenAI's effort vocabulary -> GLM-5-Next's low|high|max (the template's default is max).
 fn glm5EffortFor(effort: ?[]const u8) []const u8 {
     const e = effort orelse return "max";
@@ -90,6 +101,18 @@ fn qwen38EffortFor(effort: ?[]const u8, enable_thinking: bool) []const u8 {
     if (std.mem.eql(u8, e, "medium")) return "medium";
     if (std.mem.eql(u8, e, "low") or std.mem.eql(u8, e, "minimal") or std.mem.eql(u8, e, "none")) return "low";
     return "xhigh";
+}
+
+/// OpenAI's effort vocabulary -> Muse-Glimmer 1.5's low|medium|high|xhigh. The template has no thinking-off arm, so
+/// thinking-off takes the cheapest level (and `noThinkTailSuffix` commits `to=user` in the prompt). An absent effort
+/// takes high, as 1.0's `reasoning_strength` did, not the checkpoint's xhigh (512, the longest reasoning).
+fn muse15EffortFor(effort: ?[]const u8, enable_thinking: bool) []const u8 {
+    if (!enable_thinking) return "low";
+    const e = effort orelse return "high";
+    if (std.mem.eql(u8, e, "none") or std.mem.eql(u8, e, "minimal") or std.mem.eql(u8, e, "low")) return "low";
+    if (std.mem.eql(u8, e, "medium")) return "medium";
+    if (std.mem.eql(u8, e, "xhigh") or std.mem.eql(u8, e, "max") or std.mem.eql(u8, e, "ultra")) return "xhigh";
+    return "high";
 }
 
 /// K2-Horizon reads `reasoning_effort` as high|medium|low (default high) and
@@ -232,9 +255,18 @@ pub fn serializeExtraContext(allocator: std.mem.Allocator, chat_config: *const C
         try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
         try buf.appendSlice(allocator, qwen4EffortFor(effort, enable_thinking));
         try buf.append(allocator, '"');
+    } else if (isMuseEffortTemplate(chat_config.chat_template)) {
+        // Before Qwen3.8's sniff: Muse 1.5 also spells 'xhigh', but its vocabulary keeps high.
+        try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
+        try buf.appendSlice(allocator, muse15EffortFor(effort, enable_thinking));
+        try buf.append(allocator, '"');
     } else if (qwen38_style) {
         try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
         try buf.appendSlice(allocator, qwen38EffortFor(effort, enable_thinking));
+        try buf.append(allocator, '"');
+    } else if (std.mem.indexOf(u8, chat_config.chat_template, "[MODEL_SETTINGS]") != null) {
+        try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
+        try buf.appendSlice(allocator, mistralEffortFor(effort, enable_thinking));
         try buf.append(allocator, '"');
     } else if (std.mem.indexOf(u8, chat_config.chat_template, "reasoning_effort in ['low', 'high']") != null) {
         try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
@@ -503,6 +535,38 @@ test "serializeExtraContext: dsv4 gets the reference's default reasoning effort"
     const off = try serializeExtraContext(allocator, &other, false, null);
     defer allocator.free(off);
     try testing.expect(std.mem.indexOf(u8, off, "\"reasoning_effort\":\"no_think\"") != null);
+}
+
+test "serializeExtraContext: Muse-Glimmer 1.5 maps effort onto its low|medium|high|xhigh, never Qwen3.8's" {
+    const allocator = testing.allocator;
+    var muse15 = ChatConfig{
+        .chat_template = "{%- set reasoning_effort = reasoning_effort | default('xhigh', true) -%}{%- set reasoning_effort_map = {'low': 8, 'medium': 32, 'high': 256, 'xhigh': 512} -%}{{- '<|start|>assistant to=self<|message|>' -}}",
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = allocator,
+    };
+    const cases = [_]struct { thinking: bool, effort: ?[]const u8, want: []const u8 }{
+        .{ .thinking = true, .effort = null, .want = "high" },
+        .{ .thinking = true, .effort = "none", .want = "low" },
+        .{ .thinking = true, .effort = "minimal", .want = "low" },
+        .{ .thinking = true, .effort = "low", .want = "low" },
+        .{ .thinking = true, .effort = "medium", .want = "medium" },
+        .{ .thinking = true, .effort = "high", .want = "high" },
+        .{ .thinking = true, .effort = "xhigh", .want = "xhigh" },
+        .{ .thinking = true, .effort = "max", .want = "xhigh" },
+        .{ .thinking = true, .effort = "banana", .want = "high" },
+        .{ .thinking = false, .effort = "xhigh", .want = "low" },
+    };
+    for (cases) |case| {
+        const r = try serializeExtraContext(allocator, &muse15, case.thinking, case.effort);
+        defer allocator.free(r);
+        const want = try std.fmt.allocPrint(allocator, "\"reasoning_effort\":\"{s}\"", .{case.want});
+        defer allocator.free(want);
+        try testing.expect(std.mem.indexOf(u8, r, want) != null);
+        // 1.0's key never reaches the 1.5 template.
+        try testing.expect(std.mem.indexOf(u8, r, "reasoning_strength") == null);
+    }
 }
 
 test "serializeExtraContext: muse maps effort onto reasoning_strength" {

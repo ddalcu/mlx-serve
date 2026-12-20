@@ -55,9 +55,9 @@ final class UsageTracker: ObservableObject {
     }
 
     func ingest(_ snapshot: ThroughputSnapshot) {
-        if let previous = live {
-            decodeTPS = snapshot.decodeTPS(since: previous)
-            prefillTPS = snapshot.prefillTPS(since: previous)
+        if let previous = live, !snapshot.sameSample(as: previous) {
+            decodeTPS = ThroughputSnapshot.smoothed(decodeTPS, snapshot.decodeTPS(since: previous))
+            prefillTPS = ThroughputSnapshot.smoothed(prefillTPS, snapshot.prefillTPS(since: previous))
         }
         live = snapshot
         let deltas = ledger.ingest(snapshot, day: today())

@@ -82,6 +82,25 @@ final class ThroughputStatsTests: XCTestCase {
         XCTAssertEqual(b.decodeTPS(since: a) ?? 0, 50.0, accuracy: 0.001)
     }
 
+    func testTheRateIsTimedOnTheServersSampleClock() {
+        // Polled 1 s apart, but the server sampled the gauge 2 s apart: 100 tokens is 50/s, not 100.
+        var first = feed
+        first["gauges"] = ["generation_tokens_live": 1300, "live_sampled_ms": 10_000]
+        var second = feed
+        second["gauges"] = ["generation_tokens_live": 1400, "live_sampled_ms": 12_000]
+        let a = ThroughputSnapshot.parse(first, at: 100)
+        let b = ThroughputSnapshot.parse(second, at: 101)
+        XCTAssertEqual(b.decodeTPS(since: a) ?? 0, 50, accuracy: 0.001)
+        XCTAssertFalse(b.sameSample(as: a))
+        XCTAssertTrue(ThroughputSnapshot.parse(second, at: 102).sameSample(as: b))
+    }
+
+    func testSmoothingEasesHalfwayAndClearsWhenNothingMoves() {
+        XCTAssertEqual(ThroughputSnapshot.smoothed(nil, 2048), 2048)
+        XCTAssertEqual(ThroughputSnapshot.smoothed(2048, 1024), 1536)
+        XCTAssertNil(ThroughputSnapshot.smoothed(2048, nil))
+    }
+
     func testAResetGaugeAndATooShortIntervalYieldNoRate() {
         let a = ThroughputSnapshot.parse(feed, at: 100)
         var restarted = feed

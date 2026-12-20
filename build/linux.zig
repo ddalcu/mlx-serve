@@ -5,9 +5,8 @@
 //!   - llama.cpp's CUDA release (scripts/fetch-llama.sh) instead of Metal; no ANE;
 //!   - no IOKit/Metal frameworks, no metallib fingerprint (round_cost mixes
 //!     exe bytes only when git_sha is empty, and mixMlxArtifacts no-ops
-//!     without dyld);
-//!   - system libwebp instead of Homebrew.
-//! Windows reuses this graph without libwebp or Bonjour (src/windows_stubs.c), linking the
+//!     without dyld).
+//! Windows reuses this graph without Bonjour (src/windows_stubs.c), linking the
 //! MSVC-built mlx + mlx-c staged in lib/mlx-win/{include,lib} and llama.cpp's release DLLs.
 //! `-Dunits` compiles the host, the MLX engine and the plugin groups as parallel objects, as on macOS
 //! (`macos.addServer`).
@@ -26,10 +25,14 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     const strip = b.option(bool, "strip", "Omit debug info and Zig symbols from the mlx-serve executable");
 
     const version = b.option([]const u8, "version", "Version string") orelse config.readAppVersion(b) orelse "0.0.0-dev";
+    if (!windows and builtin.os.tag == .linux) {
+        _ = @import("kit.zig").add(b, version, optimize, &.{});
+    }
     const mlx_c_version = b.option([]const u8, "mlx-c-version", "Pinned mlx-c version") orelse config.readMlxcPin(b) orelse "unknown";
 
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", version);
+    build_options.addOption(i32, "wire_id", config.readWireId(b));
     build_options.addOption(bool, "mas", false);
     build_options.addOption([]const u8, "mlx_c_version", mlx_c_version);
     build_options.addOption([]const u8, "llama_tag", config.readLlamaTag(b) orelse "unknown");
@@ -91,9 +94,6 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             mod.addRPath(.{ .cwd_relative = b.fmt("$ORIGIN/../../../lib/{s}", .{dir}) });
         }
 
-        // System libwebp for the vision pipeline (pkg-config resolves -lwebp).
-        mod.linkSystemLibrary("webp", .{});
-
         // Bonjour/mDNS peer discovery (src/host/lan/lan.zig) via Avahi's dns_sd compat lib
         // (Arch: avahi ships /usr/lib/libdns_sd.so; Debian: libavahi-compat-libdnssd-dev).
         mod.linkSystemLibrary("dns_sd", .{ .use_pkg_config = .no });
@@ -108,7 +108,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     // Warm-run trade-off: `linker_allow_shlib_undefined` skips transitive CUDA/BLAS shared-lib
     // resolution in libmlx.so at link time; CI verifies direct DT_NEEDED/RUNPATH via `readelf -d`
     // on every run and runs `ldd` on cold builds.
-    if (!windows) exe.linker_allow_shlib_undefined = true;
+    if (!windows) {
+        exe.linker_allow_shlib_undefined = true;
+        exportPluginSymbols(b, exe);
+    }
     const units_step = b.step("units", "Compile every unit (-Dunits: host, engine, plugin groups) without linking");
     if (units) {
         addUnits(b, mods[0], target, optimize, strip, plugin_names, units_step);
@@ -138,6 +141,15 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     // Rerun every time when filtered, as on macOS (env-gated tests).
     if (test_filter != null) run_unit_tests.has_side_effects = true;
     test_step.dependOn(&run_unit_tests.step);
+    libs.addWebpTests(b, target, optimize, test_step, test_filter);
+}
+
+/// Expose plugin imports without interposing the executable's C++ runtime on other libraries.
+pub fn exportPluginSymbols(b: *std.Build, exe: *std.Build.Step.Compile) void {
+    exe.rdynamic = true;
+    exe.use_llvm = true; // The default x86_64 Debug backend cannot link with LLD.
+    exe.use_lld = true;
+    exe.setLinkerScript(b.addWriteFiles().add("plugins.ld", "VERSION { { global: mlx_serve_shared_*; mlx_serve_kernels_resolve; local: *; }; }"));
 }
 
 /// `-Dunits`: the host, the MLX engine, the module archs and the plugin groups become objects of their own, compiled in

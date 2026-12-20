@@ -11,8 +11,9 @@ const testing = std.testing;
 const reviseHotCacheBudgets = @import("../scheduler.zig").reviseHotCacheBudgets;
 const persistAtShutdown = @import("../scheduler.zig").persistAtShutdown;
 const commitSlotIfApplicable = @import("../commit.zig").commitSlotIfApplicable;
-const recordSlotCleanup = @import("../finish.zig").recordSlotCleanup;
-const releasePluginSlot = @import("../finish.zig").releasePluginSlot;
+const finish_mod = @import("../finish.zig");
+const recordSlotCleanup = finish_mod.recordSlotCleanup;
+const releasePluginSlot = finish_mod.releasePluginSlot;
 const publishHotCacheResidency = @import("../cache/budget.zig").publishHotCacheResidency;
 const doLoadOnInferenceThread = @import("../load.zig").doLoadOnInferenceThread;
 const loadErrorName = @import("../../../host/media_jobs/plugin/engine.zig").loadErrorName;
@@ -21,6 +22,7 @@ const EmbedRequest = @import("../media_encode.zig").EmbedRequest;
 const runVisionEncode = @import("../media_encode.zig").runVisionEncode;
 const runEmbedRequest = @import("../media_encode.zig").runEmbedRequest;
 const Scheduler = @import("../scheduler.zig").Scheduler;
+const Transformer = @import("../transformer.zig").Transformer;
 const MAX_BATCH_GROUP = @import("../scheduler.zig").MAX_BATCH_GROUP;
 const Slot = @import("../slot.zig").Slot;
 const chatPass = @import("../step.zig").chatPass;
@@ -195,7 +197,9 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
             import_n += 1;
         }
     }
-    for (cleanup_batch[0..cleanup_n]) |s| {
+    var cleanup_xfms: [MAX_BATCH_GROUP]?*const Transformer = undefined;
+    for (cleanup_batch[0..cleanup_n], 0..) |s, i| {
+        cleanup_xfms[i] = s.model.transformer;
         // Decode-phase cancel: `complete()` pulled this slot straight
         // into the cleanup queue, so it never went through finishSlot
         // and its committed KV (prompt + every emitted token) would die
@@ -223,8 +227,13 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
     }
     if (cleanup_n > 0) {
         publishHotCacheResidency(sch);
+        // Sample after `s.deinit()` so cancelling a group's final live slot drops its warm pool first.
+        var warm_ssm_pool = false;
+        for (cleanup_xfms[0..cleanup_n]) |xfm| {
+            warm_ssm_pool = warm_ssm_pool or finish_mod.keepsWarmPool(xfm);
+        }
         // finishSlot's clear ran before these slots were freed, and a decode-phase cancel never reached it.
-        _ = mlx.mlx_clear_cache();
+        if (finish_mod.returnsPoolOnCleanup(warm_ssm_pool)) _ = mlx.mlx_clear_cache();
     }
     for (vision_batch[0..vision_n]) |req| runVisionEncode(sch, req);
     for (embed_batch[0..embed_n]) |req| runEmbedRequest(sch, req);

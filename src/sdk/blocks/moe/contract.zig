@@ -262,7 +262,7 @@ const Gather = struct {
     base_bytes: std.ArrayList(u8) = .empty,
 
     fn init(a: std.mem.Allocator, kind: Kind, f: Fmt, b: u32, g: usize) Gather {
-        const di: usize = @intFromEnum(dequantOf(f));
+        const di: usize = @backingInt(dequantOf(f));
         const l: *const metal.Launch = switch (kind) {
             .qmv => &qmv_launches[di][0],
             .gateup, .gateup_rows => &gateup_launches[di],
@@ -720,7 +720,7 @@ const Gather = struct {
                     list[len] = v;
                     len += 1;
                 }
-                try self.base.launch(&down_launches[@intFromEnum(dequantOf(self.fmt()))], solo.geometry(solo.shape).?, list[0..len]);
+                try self.base.launch(&down_launches[@backingInt(dequantOf(self.fmt()))], solo.geometry(solo.shape).?, list[0..len]);
                 try self.base_bytes.appendSlice(self.rig.a, self.base.outputBytes());
                 continue;
             }
@@ -2654,10 +2654,11 @@ const GqmmNax = struct {
             .mapped => try gqn.sortedGatherMapped(x[0], x[11], x[1], x[2], bias, ids, bits, group, self.mx(), true, s),
             .paired => if (self.weighted)
                 try gqn.sortedGateUpWeighted(x[0], x[11], x[1], x[2], bias, x[4], x[5], up_bias, ids, x[10], x[14], self.limit, bits, group, self.mx(), true, s)
-            else try gqn.sortedGateUpScaled(x[0], x[11], x[1], x[2], bias, x[4], x[5], up_bias, ids, x[10], self.limit, .{
-                .gate = if (self.escv[0].len > 0) x[12] else null,
-                .up = if (self.escv[1].len > 0) x[13] else null,
-            }, bits, group, self.mx(), true, s),
+            else
+                try gqn.sortedGateUpScaled(x[0], x[11], x[1], x[2], bias, x[4], x[5], up_bias, ids, x[10], self.limit, .{
+                    .gate = if (self.escv[0].len > 0) x[12] else null,
+                    .up = if (self.escv[1].len > 0) x[13] else null,
+                }, bits, group, self.mx(), true, s),
         } orelse return error.Declined;
         defer _ = mlx.mlx_array_free(y);
         return self.rig.bytesOf(&.{y});
@@ -2835,12 +2836,341 @@ fn registerStream(set: *kc.Set) !void {
     try set.add(Stream, .init(set.a, true), .{ .name = "ubench_stream_wide (grid-stride)", .accum = .none, .depth = routeDepth, .out = .f32, .nan = .{ .stated = rule }, .served = &.{ one, .{ .rows = 64, .n = 4096, .k = 2 }, .{ .rows = 64, .n = 4096, .k = 4 } } }, null);
 }
 
+const gi = @import("gather_qmm_int8_nax.zig");
+
+fn int8Offset(bits: u32, i: usize) usize {
+    return switch (bits) {
+        2 => i / 16 * 16 + i % 4 * 4 + i % 16 / 4,
+        3 => i / 32 * 32 + i % 2 * 16 + i % 32 / 2,
+        else => i,
+    };
+}
+
+fn codeCount(s: Shape) usize {
+    return (s.rows + gi.pad) * s.k;
+}
+
+const IntGather = struct {
+    const ne = 8;
+    const launch_mm = metal.Launch{ .name = "msv_gather_qmm_int8_nax", .inputs = &gi.mm_in, .outputs = &.{"y"}, .source = gi.mm_source, .header = gi.mm_header, .tg_bytes = 2 * 64 * (128 + 16 + 4), .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 };
+    launch: *const metal.Launch = &launch_mm,
+    rig: metal.Rig,
+    arena: std.heap.ArenaAllocator,
+    bank: Bank,
+    shape: Shape = undefined,
+    ids: []f64 = undefined,
+    x: []f64 = undefined,
+    xs: []f64 = undefined,
+    args: [7]mlx.mlx_array = undefined,
+
+    pub fn deinit(self: *IntGather) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(self: *const IntGather, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.n == 0 or s.k == 0 or s.k % self.bank.aff.gs != 0) return null;
+        const mt = naxMaxTiles(s.rows, ne, @intCast(gi.bm));
+        var g = metal.Geometry{ .grid = gi.grid(@intCast(mt), @intCast(s.n)), .tg = .{ gi.threads, 1, 1 } };
+        g.out(&.{ @intCast(s.rows), 1, @intCast(s.n) }, .bfloat16);
+        g.int("GS", self.bank.aff.gs);
+        g.int("BITS", self.bank.aff.bits);
+        g.int("GX", gi.gx);
+        g.flag("FULL", s.n % 64 == 0);
+        return g;
+    }
+
+    pub fn prepare(self: *IntGather, s: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (!device_mod.naxAvailable()) return error.NaxOnly;
+        if (self.geometry(s) == null) return false;
+        self.rig.reset();
+        _ = self.arena.reset(.free_all);
+        const a = self.arena.allocator();
+        self.shape = s;
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const gs = self.bank.aff.gs;
+        const groups = s.k / gs;
+        self.bank = Bank.init(.affine, self.bank.aff.bits, gs);
+        try self.bank.fill(a, rng, ne * s.n, s.k, .bfloat16, false);
+        self.ids = try a.alloc(f64, s.rows);
+        raggedIds(self.ids, ne);
+        const mt = naxMaxTiles(s.rows, ne, @intCast(gi.bm));
+        const tiles = try a.alloc(u32, mt * 4);
+        const tc = hostTiles(self.ids, ne, @intCast(gi.bm), mt, tiles);
+        self.x = try host.ints(a, rng, codeCount(s), -127, 127);
+        self.xs = try a.alloc(f64, 2 * self.x.len / gs);
+        const perm = try a.alloc(f64, self.x.len);
+        if (fill == .stress) {
+            // A residual of one survives the cancellation in fp32 only.
+            @memset(self.bank.aff.scales, 0);
+            for (self.bank.aff.biases, 0..) |*b, i| b.* = switch (i % groups) {
+                0 => 16384,
+                1 => 1,
+                2 => -16384,
+                else => 0,
+            };
+            for (self.x, 0..) |*v, i| v.* = if (i % gs == 0) 1 else 0;
+        }
+        for (0..self.x.len / gs) |i| {
+            var sum: f64 = 0;
+            for (i * gs..(i + 1) * gs) |j| {
+                sum += self.x[j];
+                perm[int8Offset(self.bank.aff.bits, j)] = self.x[j];
+            }
+            self.xs[2 * i] = if (fill == .stress) 1 else if (i < groups) -0x1p-48 else 0x1p-6;
+            self.xs[2 * i + 1] = sum;
+        }
+        if (fill == .nonfinite) {
+            self.xs[0] = std.math.nan(f64);
+            if (s.rows > 1) self.xs[2 * groups] = std.math.inf(f64);
+        }
+        const b = try self.bank.bind(&self.rig, .bfloat16, ne, s.n, s.k);
+        const rows: c_int = @intCast(s.rows + gi.pad);
+        self.args = .{
+            try self.rig.input(.int8, &.{ rows, @intCast(s.k) }, perm),
+            try self.rig.input(.float32, &.{ rows, @intCast(groups), 2 }, self.xs),
+            b[0],
+            b[1],
+            b[2],
+            try self.rig.inputRaw(.uint32, &.{@intCast(tiles.len)}, std.mem.sliceAsBytes(tiles)),
+            try self.rig.input(.uint32, &.{1}, &.{@floatFromInt(tc)}),
+        };
+        return true;
+    }
+
+    pub fn run(self: *IntGather) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const IntGather) usize {
+        return self.shape.rows * self.shape.n;
+    }
+
+    fn dot(self: *IntGather, idx: usize, terms: []f64) [2]f64 {
+        const s = self.shape;
+        const row = idx / s.n;
+        const col = @as(usize, @intFromFloat(self.ids[row])) * s.n + idx % s.n;
+        const gs = self.bank.aff.gs;
+        var sum: f64 = 0;
+        var mag: f64 = 0;
+        for (terms, 0..) |*term, g| {
+            const scale = self.xs[2 * (row * terms.len + g)];
+            const factor = if (scale < 0) -scale * 0x1p-64 else scale;
+            var d: f64 = 0;
+            for (g * gs..(g + 1) * gs) |j| {
+                const x = self.x[row * s.k + j];
+                d += x * self.bank.w(col, j);
+                mag += @abs(x * factor) * self.bank.mag(col, j);
+            }
+            term.* = d * factor;
+            sum += term.*;
+        }
+        return .{ sum, mag };
+    }
+
+    pub fn reference(self: *IntGather, want: []f64, mag: []f64) !void {
+        const terms = try self.arena.allocator().alloc(f64, self.shape.k / self.bank.aff.gs);
+        for (want, mag, 0..) |*v, *m, i| {
+            const d = self.dot(i, terms);
+            v.* = d[0];
+            m.* = d[1];
+        }
+    }
+
+    pub fn simulate(self: *IntGather, acc: spec.Accum, order: spec.Order, out: []f64) !void {
+        const terms = try self.arena.allocator().alloc(f64, self.shape.k / self.bank.aff.gs);
+        for (out, 0..) |*v, i| {
+            _ = self.dot(i, terms);
+            v.* = spec.sumIn(acc, order, terms);
+        }
+    }
+};
+
+const IntQuant = struct {
+    const launch_q = metal.Launch{ .name = "msv_gather_qmm_int8_quant", .inputs = &gi.quant_in, .outputs = &.{ "xq", "xs" }, .source = gi.quant_source, .tg_bytes = 0, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 };
+    launch: *const metal.Launch = &launch_q,
+    rig: metal.Rig,
+    arena: std.heap.ArenaAllocator,
+    fmt: gi.Format,
+    fused: bool,
+    shape: Shape = undefined,
+    x: []f64 = undefined,
+    table: []f64 = undefined,
+    rows: []f64 = undefined,
+    wt: []f64 = undefined,
+    args: [4]mlx.mlx_array = undefined,
+
+    pub fn deinit(self: *IntQuant) void {
+        self.rig.deinit();
+        self.arena.deinit();
+    }
+
+    pub fn geometry(self: *const IntQuant, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.k == 0 or s.k % self.fmt.group != 0) return null;
+        const groups: c_int = @intCast(s.k / self.fmt.group);
+        const m: c_int = @intCast(s.rows + gi.pad);
+        var g = metal.Geometry{ .grid = .{ groups * 32, m, 1 }, .tg = .{ 32, 1, 1 } };
+        g.out(&.{ m, @intCast(s.k) }, .int8);
+        g.out(&.{ m, groups, 2 }, .float32);
+        g.int("GS", self.fmt.group);
+        g.int("BITS", self.fmt.bits);
+        g.int("LIMIT", if (self.fused) @as(c_int, LIMIT) else -1);
+        return g;
+    }
+
+    pub fn prepare(self: *IntQuant, s: Shape, fill: spec.Fill, seed: u64) !bool {
+        if (!device_mod.naxAvailable()) return error.NaxOnly;
+        if (self.geometry(s) == null) return false;
+        self.rig.reset();
+        _ = self.arena.reset(.free_all);
+        const a = self.arena.allocator();
+        self.shape = s;
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        const width = if (self.fused) 2 * s.k else s.k;
+        self.x = try host.ints(a, rng, s.rows * width, -127, 127);
+        self.rows = try a.alloc(f64, s.rows);
+        self.wt = try a.alloc(f64, s.rows);
+        for (self.rows, self.wt, 0..) |*r, *w, i| {
+            r.* = @floatFromInt(s.rows - i - 1);
+            w.* = if (i % 2 == 0) 0.25 else 0.375;
+            const x = self.x[i * width ..][0..width];
+            if (self.fused) {
+                for (x) |*v| v.* /= 8;
+                for (0..s.k / self.fmt.group) |j| {
+                    x[j * self.fmt.group] = 12;
+                    x[s.k + j * self.fmt.group] = 12;
+                }
+            } else {
+                for (0..s.k / self.fmt.group) |j| x[j * self.fmt.group] = 127;
+                if (i == 0) @memset(x[0..self.fmt.group], 0);
+                if (i == 1) for (x[0..self.fmt.group]) |*v| {
+                    v.* *= 0x1p-133;
+                };
+                if (i == 2) for (x[0..self.fmt.group]) |*v| {
+                    v.* *= 0x1p-119;
+                };
+            }
+        }
+        if (fill == .nonfinite) plantRows(self.x, width);
+        self.table = try host.read(a, try hc_prefill.sigmoidTable(self.rig.stream()), self.rig.stream());
+        const m: c_int = @intCast(s.rows);
+        self.args = .{
+            try self.rig.input(.bfloat16, &.{ m, 1, @intCast(width) }, self.x),
+            try self.rig.input(.uint32, &.{m}, self.rows),
+            try self.rig.input(.float32, &.{m}, self.wt),
+            try self.rig.input(.bfloat16, &.{@intCast(self.table.len)}, self.table),
+        };
+        return true;
+    }
+
+    pub fn run(self: *IntQuant) !void {
+        try self.rig.launch(self.launch, self.geometry(self.shape).?, &self.args);
+    }
+
+    pub fn count(self: *const IntQuant) usize {
+        const n = codeCount(self.shape);
+        return n + 2 * n / self.fmt.group;
+    }
+
+    fn value(self: *const IntQuant, r: usize, j: usize) f64 {
+        const k = self.shape.k;
+        if (!self.fused) return self.x[@as(usize, @intFromFloat(self.rows[r])) * k + j];
+        const i = 2 * r * k + j;
+        const gate = clampNaN(self.x[i], -std.math.inf(f64), LIMIT);
+        const up = clampNaN(self.x[i + k], -@as(f64, LIMIT), LIMIT);
+        const silu = host.rt(.bfloat16, gate * self.table[spec.toBf16(@floatCast(gate))]);
+        return host.rt(.bfloat16, host.rt(.bfloat16, silu * up) * self.wt[r]);
+    }
+
+    pub fn reference(self: *IntQuant, want: []f64, mag: []f64) !void {
+        @memset(want, 0);
+        @memset(mag, 0);
+        const gs = self.fmt.group;
+        const k = self.shape.k;
+        const xs = want[codeCount(self.shape)..];
+        for (0..self.shape.rows * k / gs) |g| {
+            var x: [128]f64 = undefined;
+            var peak: f64 = 0;
+            for (x[0..gs], 0..) |*v, j| {
+                const i = g * gs + j;
+                v.* = self.value(i / k, i % k);
+                if (std.math.isNan(v.*)) peak = v.* else if (!std.math.isNan(peak)) peak = @max(peak, @abs(v.*));
+            }
+            var sum: f64 = 0;
+            for (x[0..gs], 0..) |v, j| {
+                var q: f64 = 0;
+                if (peak > 0 and std.math.isFinite(peak)) {
+                    const t = 127 * v / peak;
+                    const lo = @floor(t);
+                    q = if (t - lo == 0.5 and @mod(lo, 2) == 0) lo else @round(t);
+                } else if (std.math.isInf(peak) and std.math.isInf(v)) q = if (v < 0) -127 else 127;
+                want[int8Offset(self.fmt.bits, g * gs + j)] = q;
+                sum += q;
+            }
+            xs[2 * g] = if (peak > 0 and peak < 0x1p-99) -peak * 0x1p64 / 127 else peak / 127;
+            xs[2 * g + 1] = sum;
+        }
+    }
+};
+
+fn intDepth(s: Shape) usize {
+    return s.k / 64 + 2;
+}
+
+fn registerInt8(set: *kc.Set) !void {
+    inline for (.{ 2, 3, 4, 5, 6, 8 }) |bits| inline for (.{ 64, 128 }) |gs| {
+        const suffix = std.fmt.comptimePrint(" ({d}-bit g{d})", .{ bits, gs });
+        try set.add(IntGather, .{ .rig = .init(set.a), .arena = .init(set.a), .bank = Bank.init(.affine, bits, gs) }, .{
+            .name = "gather_qmm_nax int8" ++ suffix,
+            .accum = .f32,
+            .depth = intDepth,
+            .ops = 5,
+            .out = .bf16,
+            .nax = true,
+            .tiles = .{ .{ .size = 16 }, .{ .size = 64 }, .{} },
+            .served = &.{ .{ .rows = 75, .n = 65, .k = 256 }, .{ .rows = 4, .n = 64, .k = 5120 } },
+        }, null);
+        inline for (.{ false, true }) |fused| {
+            try set.add(IntQuant, .{ .rig = .init(set.a), .arena = .init(set.a), .fmt = .{ .bits = bits, .group = gs }, .fused = fused }, .{
+                .name = "gather_qmm_nax int8 " ++ (if (fused) "SwiGLU" else "row map") ++ suffix,
+                .accum = .none,
+                .depth = host.depthOne,
+                .ops = 2,
+                .out = .i8,
+                .nax = true,
+                .outs = &.{ .{ .elem = .i8, .count = codeCount }, .{ .elem = .f32, .count = codeCount } },
+                .served = &.{ .{ .rows = 37, .n = 1, .k = 256 }, .{ .rows = 5, .n = 1, .k = gs } },
+            }, null);
+        }
+    };
+}
+
+// Both launches share the expert range and fit even at the register limit.
+fn checkCudaLaunch(set: *kc.Set, launch: kc.limits.CudaLaunch, sm: kc.limits.Sm) !void {
+    var issues: std.ArrayList(u8) = .empty;
+    defer issues.deinit(set.a);
+    if (try kc.limits.cuda(launch, .{ .regs = sm.regs_thread, .static = @sizeOf([2]c_int) }, sm, &issues, set.a) != 0) {
+        std.debug.print("{s}", .{issues.items});
+        return error.CudaLaunchLimit;
+    }
+}
+
 pub fn register(set: *kc.Set) !void {
+    // Gates 1-4 require the Metal rig, so CUDA can register only launch limits here.
+    const cuda = @import("moe_prefill_cuda.zig");
+    const tail = kc.limits.CudaLaunch{ .name = "msv_moe_prefill_affine", .threads = cuda.THREADS };
+    for (cuda.tail_targets) |target| try checkCudaLaunch(set, tail, kc.limits.target(@intCast(target)).?);
+    const mx = kc.limits.CudaLaunch{ .name = "msv_moe_prefill_mxfp4", .threads = cuda.THREADS, .dynamic = comptime cuda.sharedBytes(), .opt_in = true };
+    for (kc.limits.sms) |sm| try checkCudaLaunch(set, mx, sm);
+
     try registerGathers(set);
     try registerFp4(set);
     try registerRouter(set);
     try registerVerify(set);
     try registerNax(set);
+    try registerInt8(set);
     try registerStream(set);
 }
 
@@ -3255,4 +3585,56 @@ test "kernel contract moe: NAX gather kernels pass gates 1-4" {
     try std.testing.expectEqual(@as(usize, 0), t.skipped);
     try std.testing.expectEqual(mine.items.len, t.passed);
     try std.testing.expectEqual(@as(usize, 0), t.problems());
+}
+
+// A one-hot row selects one packed field. Every code, including unsigned 255, is exactly representable in bf16.
+test "dsv41 int8 routed gather recovers every affine code through the production row map and tiles" {
+    if (!@import("builtin").os.tag.isDarwin() or mlx.noGpuBackend() or mlx.virtualGpu() or !device_mod.naxAvailable()) return error.SkipZigTest;
+    const k = 256;
+    const n = 64;
+    const a = std.testing.allocator;
+    var rig = metal.Rig.init(a);
+    defer rig.deinit();
+    const s = rig.stream();
+    const sig = try hc_prefill.sigmoidTable(s);
+    const zeros: [k]f64 = @splat(0);
+    const ones: [k]f64 = @splat(1);
+    const identity = try a.alloc(f64, k * k);
+    defer a.free(identity);
+    @memset(identity, 0);
+    var map: [k]f64 = undefined;
+    for (&map, 0..) |*r, i| {
+        identity[i * k + i] = 1;
+        r.* = @floatFromInt(k - 1 - i);
+    }
+    for ([_]u32{ 2, 3, 4, 5, 6, 8 }) |bits| {
+        var codes: [n * k]u8 = undefined;
+        for (&codes, 0..) |*c, i| c.* = @intCast((i * 151 + (i / k) * 23) % (@as(usize, 1) << @intCast(bits)));
+        const words = try host.packAffine(a, &codes, n, k, bits);
+        defer a.free(words);
+        for ([_]u32{ 64, 128 }) |gs| {
+            rig.reset();
+            var graph = ops.Graph.init(a, s);
+            defer graph.deinit();
+            const ids = try rig.input(.uint32, &.{k}, &zeros);
+            const rows = try rig.input(.uint32, &.{k}, &map);
+            const x = try rig.input(.bfloat16, &.{ k, 1, k }, identity);
+            const wt = try rig.input(.float32, &.{k}, &ones);
+            var scales: [n * k / 64]f64 = @splat(1);
+            var biases: [n * k / 64]f64 = @splat(0);
+            var bank = Bank.init(.affine, bits, gs);
+            bank.aff.words = words;
+            bank.aff.scales = scales[0 .. n * k / gs];
+            bank.aff.biases = biases[0 .. n * k / gs];
+            const b = try bank.bind(&rig, .bfloat16, 1, n, k);
+            const fmt = gi.Format{ .bits = bits, .group = gs };
+            const tiles = try gqn.scanTiles(ids, k, 1, gi.bm, s);
+            defer tiles.deinit();
+            const q = try gi.quantize(&graph, x, rows, wt, sig, -1, fmt);
+            const y = try gi.gather(&graph, q, .{ .w = b[0], .scales = b[1], .biases = b[2], .fmt = fmt }, tiles);
+            const got = try host.read(a, y, s);
+            defer a.free(got);
+            for (got, 0..) |v, i| try std.testing.expectEqual(@as(f64, @floatFromInt(codes[(i % n) * k + k - 1 - i / n])), v);
+        }
+    }
 }

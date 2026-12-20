@@ -1,70 +1,307 @@
-//! A standard MLX pack's routed experts streamed as downloaded (mlx-lm / mlx-community layout, affine): every tensor
-//! named `<prefix>.{switch_mlp,experts}.{gate,up,down}_proj.{weight,scales,biases}` (experts stacked on axis 0) or
+//! A standard MLX pack's routed experts streamed as downloaded (mlx-lm / mlx-community layout): every tensor named
+//! `<prefix>.{switch_mlp,experts}.{gate,up,down}_proj.{weight,scales,biases}` (experts stacked on axis 0) or
 //! `<prefix>.experts.<e>.{gate,up,down}_proj.*` (one tensor per expert) is located in its shard through the
-//! safetensors headers and read part by part into the expert stream's slot rows (`scatter`: an expert's nine parts live
-//! in separate tensors, possibly separate shards). The MTP head's experts are not routed layers here. The stream, its
-//! residency policy and the read pool are `expert.zig`'s; the MoE math stays the trunk's.
+//! safetensors headers and read part by part into the expert stream's slot rows (`scatter`: an expert's parts live in
+//! separate tensors, possibly separate shards). Affine experts have nine parts; MXFP4 ones (DeepSeek V4's release: U8
+//! E8M0 scales, no biases) six, the format read off the pack. The MTP head's experts are not routed layers here. The
+//! stream, its residency policy and the read pool are `expert.zig`'s; the MoE math stays the trunk's.
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const expert = @import("expert.zig");
 const io = expert.io;
-const Module = @This();
 
-pub const n_components = 9;
-pub const gu_components = 6;
-pub const Records = io.Records(n_components, gu_components);
-pub const scatter = true;
-/// mlx-lm's mixed recipes give a pack at most two expert geometries (a layer at the higher width).
-pub const per_geometry_transients = true;
-/// Read by the lookahead selector only, which a scatter bank never installs.
-pub const routed_top_k = 8;
-
-pub const Component = enum(u8) { gate_weight, gate_scales, gate_biases, up_weight, up_scales, up_biases, down_weight, down_scales, down_biases };
-pub const Dtype = enum { U32, BF16 };
+pub const Dtype = enum { U32, BF16, U8 };
 pub const Segment = struct { dtype: Dtype, rank: u8 = 2, shape: [2]u64, offset: u64, length: u64 };
 
-pub fn mlxDtype(d: Dtype) mlx.mlx_dtype {
+fn dtypeOf(d: Dtype) mlx.mlx_dtype {
     return switch (d) {
         .U32 => .uint32,
         .BF16 => .bfloat16,
+        .U8 => .uint8,
     };
 }
 
-/// One routed layer: its slot rows' segments (an expert's nine parts back to back in a virtual record) and, per expert,
-/// where each part lies in the pack.
-pub const Layer = struct {
-    segments: [n_components]Segment,
-    logical_bytes: u64,
-    parts: [][n_components]Records.Part,
-    prefix: []const u8,
+/// One projection's slot arrays; an MXFP4 bank has no biases (`ctx` null).
+pub const Proj = struct { w: mlx.mlx_array, scales: mlx.mlx_array, biases: mlx.mlx_array };
+pub const Arrays = struct { gate: Proj, up: Proj, down: Proj };
+
+pub const Affine = Format(false);
+pub const Mxfp4 = Format(true);
+/// Distinct experts one fetch makes resident, either format.
+pub const max_route_ids = Affine.S.max_route_ids;
+
+/// One expert format's stream module: affine (each projection's weight, scales and biases) or MXFP4 (its weight and
+/// E8M0 scales).
+fn Format(comptime mx: bool) type {
+    return struct {
+        const F = @This();
+        /// A projection's parts.
+        const per = if (mx) 2 else 3;
+        pub const n_components = 3 * per;
+        pub const gu_components = 2 * per;
+        pub const Records = io.Records(n_components, gu_components);
+        pub const scatter = true;
+        /// mlx-lm's mixed recipes give a pack at most two expert geometries (a layer at the higher width).
+        pub const per_geometry_transients = true;
+        /// Read by the lookahead selector only, which a scatter bank never installs.
+        pub const routed_top_k = 8;
+        pub const mlxDtype = dtypeOf;
+        pub const BankArrays = Arrays;
+
+        pub const Component = if (mx)
+            enum(u8) { gate_weight, gate_scales, up_weight, up_scales, down_weight, down_scales }
+        else
+            enum(u8) { gate_weight, gate_scales, gate_biases, up_weight, up_scales, up_biases, down_weight, down_scales, down_biases };
+
+        /// One routed layer: its slot rows' segments (an expert's parts back to back in a virtual record) and, per
+        /// expert, where each part lies in the pack.
+        pub const Layer = struct {
+            segments: [n_components]Segment,
+            logical_bytes: u64,
+            parts: [][n_components]Records.Part,
+            prefix: []const u8,
+        };
+
+        pub fn bankArraysOf(a: [n_components]mlx.mlx_array) Arrays {
+            return .{ .gate = projOf(a, 0), .up = projOf(a, per), .down = projOf(a, 2 * per) };
+        }
+
+        fn projOf(a: [n_components]mlx.mlx_array, at: usize) Proj {
+            return .{ .w = a[at], .scales = a[at + 1], .biases = if (mx) .{ .ctx = null } else a[at + 2] };
+        }
+
+        pub const S = expert.stream.StreamOf(F, false);
+
+        /// The pack's routed layers in layer order, its shards opened past the page cache.
+        pub const Bank = struct {
+            arena: std.heap.ArenaAllocator,
+            layers: []Layer,
+            n_experts: u32,
+            /// The first shard: unread (a scatter bank reads part by part).
+            sidecar: io.UncachedFd,
+            fds: []io.UncachedFd,
+            /// The routed experts' bytes in the pack.
+            expert_bytes: u64,
+
+            /// The layers of a scan in this format; the bank owns the scan's arena and shards from here.
+            fn of(sc: *Scan) !Bank {
+                const ar = sc.arena.allocator();
+                const layers = try ar.alloc(Layer, sc.found.count());
+                var n_experts: u32 = 0;
+                for (sc.found.keys(), sc.found.values(), layers) |prefix, *f, *l| {
+                    l.* = try f.layer(mx, ar, prefix, sc.fds);
+                    if (n_experts == 0) n_experts = @intCast(l.parts.len);
+                    if (l.parts.len != n_experts) return error.StreamedPackExperts;
+                }
+                std.sort.pdq(Layer, layers, {}, struct {
+                    fn lt(_: void, x: Layer, y: Layer) bool {
+                        const lx = layerNumber(x.prefix);
+                        const ly = layerNumber(y.prefix);
+                        return if (lx != ly) lx < ly else std.mem.lessThan(u8, x.prefix, y.prefix);
+                    }
+                }.lt);
+                return .{ .arena = sc.arena, .layers = layers, .n_experts = n_experts, .sidecar = sc.fds[0], .fds = sc.fds, .expert_bytes = sc.expert_bytes };
+            }
+
+            /// After the stream over the bank is gone.
+            pub fn deinit(b: *Bank) void {
+                for (b.fds) |f| f.close();
+                b.arena.deinit();
+            }
+
+            /// The routed layer whose tensors sit under `prefix` (e.g. `language_model.model.layers.3.mlp`).
+            pub fn layerOf(b: *const Bank, prefix: []const u8) ?u32 {
+                for (b.layers, 0..) |l, i| if (std.mem.eql(u8, l.prefix, prefix)) return @intCast(i);
+                return null;
+            }
+
+            /// A virtual record order (layer, expert): the stream cuts its reads into parts by it.
+            pub fn recordOffset(b: *const Bank, layer: u32, e: u32) u64 {
+                return (@as(u64, layer) * b.n_experts + e) * b.layers[layer].logical_bytes;
+            }
+
+            pub fn spans(b: *const Bank, layer: u32, e: u32) struct { gu_offset: u64, down_offset: u64 } {
+                const off = b.recordOffset(layer, e);
+                return .{ .gu_offset = off, .down_offset = off + b.layers[layer].segments[gu_components].offset };
+            }
+
+            pub fn parts(b: *const Bank, layer: u32, e: u32) [n_components]Records.Part {
+                return b.layers[layer].parts[e];
+            }
+
+            /// The slot rows a stream over the bank holds with `rows` per layer: every layer's rows and the transient
+            /// scratch at each geometry.
+            pub fn slotBytes(b: *const Bank, rows: u32) u64 {
+                var n: u64 = 0;
+                var geoms: [S.max_geoms]?*const Layer = @splat(null);
+                for (b.layers) |*l| {
+                    n += @as(u64, rows) * l.logical_bytes;
+                    for (&geoms) |*g| {
+                        if (g.*) |x| if (S.sameGeometry(x, l)) break;
+                        if (g.* == null) {
+                            g.* = l;
+                            break;
+                        }
+                    }
+                }
+                for (geoms) |g| if (g) |x| {
+                    n += @as(u64, S.max_route_ids) * x.logical_bytes;
+                };
+                return n;
+            }
+        };
+
+        /// The stream over a pack's routed experts: a layer call's distinct experts (at most `S.max_route_ids`) made
+        /// resident in slot rows, each routed pair's bank and row; in the decode phase from the start, as the
+        /// experts.bin source runs.
+        pub const Source = struct {
+            a: std.mem.Allocator,
+            bank: Bank,
+            stream: *S.Stream,
+            rows: []u32,
+            kind: [max_call_ids]u8 = undefined,
+            row: [max_call_ids]u32 = undefined,
+
+            /// The stream over `bank` (closed with the source, or here when the open fails) with `rows` slot rows per
+            /// layer (null: every expert), slot arrays on `s`. Takes the process's one expert reader (refused by name
+            /// while another holds it).
+            fn open(a: std.mem.Allocator, bank: Bank, s: mlx.mlx_stream, rows: ?u32) !*Source {
+                var b = bank;
+                errdefer b.deinit();
+                try expert.takeReader();
+                errdefer expert.giveReader();
+                const per_layer = rows orelse b.n_experts;
+                if (per_layer == 0 or per_layer > b.n_experts) return error.StreamedRows;
+                const self = try a.create(Source);
+                errdefer a.destroy(self);
+                self.* = .{ .a = a, .bank = b, .stream = undefined, .rows = try a.alloc(u32, b.layers.len) };
+                errdefer a.free(self.rows);
+                @memset(self.rows, per_layer);
+                self.stream = try S.Stream.init(a, &self.bank, .{
+                    .rows = self.rows,
+                    .transient_rows = S.max_route_ids,
+                    .records_per_part = 2,
+                    .pool = .{ .workers = 4, .tickets = 512 },
+                    .staging_from_bank = true,
+                    .slot_memory = .{ .mlx = s },
+                });
+                errdefer self.stream.deinit();
+                try self.stream.grow(self.rows);
+                return self;
+            }
+
+            pub fn deinit(self: *Source) void {
+                self.stream.deinit();
+                self.bank.deinit();
+                self.a.free(self.rows);
+                self.a.destroy(self);
+                expert.giveReader();
+            }
+
+            /// Routed layer `layer`'s pairs `ids` (the router's flat order) made resident, their reads waited on the
+            /// host. The previous call's slots are released first (`ids` came from an eval that consumed them).
+            pub fn fetch(self: *Source, layer: u32, ids: []const u16) !Fetched {
+                if (ids.len > max_call_ids) return error.StreamedCallTooWide;
+                try self.stream.flush();
+                var distinct: [S.max_route_ids]u16 = undefined;
+                var at: [1 << 16]u8 = undefined;
+                var n: usize = 0;
+                for (ids) |e| {
+                    if (e >= self.bank.n_experts) return error.StreamedExpertId;
+                    if (std.mem.indexOfScalar(u16, distinct[0..n], e) != null) continue;
+                    if (n == distinct.len) return error.StreamedCallTooWide;
+                    distinct[n] = e;
+                    n += 1;
+                }
+                const r = try self.stream.route(layer, distinct[0..n], &.{});
+                var refs: [S.max_route_ids]expert.SlotRef = undefined;
+                const rf = self.stream.refsOf(r, &refs);
+                for (0..r.n_parts) |p| {
+                    try self.stream.waitGu(r, @intCast(p));
+                    try self.stream.waitDown(r, @intCast(p));
+                }
+                for (distinct[0..n], 0..) |e, i| at[e] = @intCast(i);
+                for (ids, 0..) |e, i| {
+                    self.kind[i] = @intFromEnum(rf[at[e]].bank);
+                    self.row[i] = rf[at[e]].row;
+                }
+                self.stream.release(r);
+                var banks: [3]?Arrays = @splat(null);
+                for ([_]expert.BankKind{ .base, .ext, .transient }, &banks) |k, *bk| bk.* = self.stream.bankArrays(layer, k);
+                return .{ .kind = self.kind[0..ids.len], .row = self.row[0..ids.len], .banks = banks };
+            }
+
+            /// After the eval that consumed the last call's slots.
+            pub fn settle(self: *Source) !void {
+                try self.stream.flush();
+            }
+
+            pub fn stats(self: *Source) expert.Stats {
+                return self.stream.stats();
+            }
+        };
+    };
+}
+
+/// A pack's routed experts in the format its tensors carry.
+pub const AnyBank = union(enum) {
+    affine: Affine.Bank,
+    mxfp4: Mxfp4.Bank,
+
+    pub fn open(a: std.mem.Allocator, dir: []const u8) !AnyBank {
+        var sc = try Scan.open(a, dir);
+        errdefer sc.deinit();
+        return if (sc.mxfp4()) .{ .mxfp4 = try .of(&sc) } else .{ .affine = try .of(&sc) };
+    }
+
+    pub fn deinit(b: *AnyBank) void {
+        switch (b.*) {
+            inline else => |*x| x.deinit(),
+        }
+    }
 };
 
-pub const Proj = struct { w: mlx.mlx_array, scales: mlx.mlx_array, biases: mlx.mlx_array };
-pub const BankArrays = struct { gate: Proj, up: Proj, down: Proj };
+/// The stream over a pack's routed experts in their format.
+pub const AnySource = union(enum) {
+    affine: *Affine.Source,
+    mxfp4: *Mxfp4.Source,
 
-pub fn bankArraysOf(a: [n_components]mlx.mlx_array) BankArrays {
-    return .{
-        .gate = .{ .w = a[0], .scales = a[1], .biases = a[2] },
-        .up = .{ .w = a[3], .scales = a[4], .biases = a[5] },
-        .down = .{ .w = a[6], .scales = a[7], .biases = a[8] },
-    };
-}
+    /// The pack in `dir` with `rows` slot rows per layer (null: every expert), slot arrays on `s`.
+    pub fn open(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream, rows: ?u32) !AnySource {
+        return switch (try AnyBank.open(a, dir)) {
+            .affine => |b| .{ .affine = try Affine.Source.open(a, b, s, rows) },
+            .mxfp4 => |b| .{ .mxfp4 = try Mxfp4.Source.open(a, b, s, rows) },
+        };
+    }
 
-pub const S = expert.stream.StreamOf(Module, false);
+    pub fn deinit(self: AnySource) void {
+        switch (self) {
+            inline else => |x| x.deinit(),
+        }
+    }
 
-/// The pack's routed layers in layer order, its shards opened past the page cache.
-pub const Bank = struct {
+    pub fn layerOf(self: AnySource, prefix: []const u8) ?u32 {
+        return switch (self) {
+            inline else => |x| x.bank.layerOf(prefix),
+        };
+    }
+
+    pub fn stats(self: AnySource) expert.Stats {
+        return switch (self) {
+            inline else => |x| x.stats(),
+        };
+    }
+};
+
+/// The shards a pack's index names, opened, and their routed tensors, before a format reads its layers.
+const Scan = struct {
     arena: std.heap.ArenaAllocator,
-    layers: []Layer,
-    n_experts: u32,
-    /// The first shard: unread (a scatter bank reads part by part).
-    sidecar: io.UncachedFd,
     fds: []io.UncachedFd,
-    /// The routed experts' bytes in the pack.
+    found: std.StringArrayHashMapUnmanaged(Found),
     expert_bytes: u64,
 
-    pub fn open(a: std.mem.Allocator, dir: []const u8) !Bank {
+    fn open(a: std.mem.Allocator, dir: []const u8) !Scan {
         var arena = std.heap.ArenaAllocator.init(a);
         errdefer arena.deinit();
         const ar = arena.allocator();
@@ -80,96 +317,59 @@ pub const Bank = struct {
             expert_bytes += try scanShard(ar, fd, @intCast(fds.items.len - 1), &found);
         }
         if (found.count() == 0) return error.StreamedPackNoExperts;
-        const layers = try ar.alloc(Layer, found.count());
-        var n_experts: u32 = 0;
-        for (found.keys(), found.values(), layers) |prefix, *f, *l| {
-            l.* = try f.layer(ar, prefix, fds.items);
-            if (n_experts == 0) n_experts = @intCast(l.parts.len);
-            if (l.parts.len != n_experts) return error.StreamedPackExperts;
-        }
-        std.sort.pdq(Layer, layers, {}, struct {
-            fn lt(_: void, x: Layer, y: Layer) bool {
-                const lx = layerNumber(x.prefix);
-                const ly = layerNumber(y.prefix);
-                return if (lx != ly) lx < ly else std.mem.lessThan(u8, x.prefix, y.prefix);
-            }
-        }.lt);
-        return .{ .arena = arena, .layers = layers, .n_experts = n_experts, .sidecar = fds.items[0], .fds = fds.items, .expert_bytes = expert_bytes };
+        return .{ .arena = arena, .fds = fds.items, .found = found, .expert_bytes = expert_bytes };
     }
 
-    /// After the stream over the bank is gone.
-    pub fn deinit(b: *Bank) void {
-        for (b.fds) |f| f.close();
-        b.arena.deinit();
+    fn deinit(sc: *Scan) void {
+        for (sc.fds) |f| f.close();
+        sc.arena.deinit();
     }
 
-    /// The routed layer whose tensors sit under `prefix` (e.g. `language_model.model.layers.3.mlp`).
-    pub fn layerOf(b: *const Bank, prefix: []const u8) ?u32 {
-        for (b.layers, 0..) |l, i| if (std.mem.eql(u8, l.prefix, prefix)) return @intCast(i);
-        return null;
-    }
-
-    /// A virtual record order (layer, expert): the stream cuts its reads into parts by it.
-    pub fn recordOffset(b: *const Bank, layer: u32, e: u32) u64 {
-        return (@as(u64, layer) * b.n_experts + e) * b.layers[layer].logical_bytes;
-    }
-
-    pub fn spans(b: *const Bank, layer: u32, e: u32) struct { gu_offset: u64, down_offset: u64 } {
-        const off = b.recordOffset(layer, e);
-        return .{ .gu_offset = off, .down_offset = off + b.layers[layer].segments[gu_components].offset };
-    }
-
-    pub fn parts(b: *const Bank, layer: u32, e: u32) [n_components]Records.Part {
-        return b.layers[layer].parts[e];
-    }
-
-    /// The slot rows a stream over the bank holds with `rows` per layer: every layer's rows and the transient scratch
-    /// at each geometry.
-    pub fn slotBytes(b: *const Bank, rows: u32) u64 {
-        var n: u64 = 0;
-        var geoms: [2]?*const Layer = .{ null, null };
-        for (b.layers) |*l| {
-            n += @as(u64, rows) * l.logical_bytes;
-            for (&geoms) |*g| {
-                if (g.*) |x| if (S.sameGeometry(x, l)) break;
-                if (g.* == null) {
-                    g.* = l;
-                    break;
-                }
-            }
-        }
-        for (geoms) |g| if (g) |x| {
-            n += @as(u64, S.max_route_ids) * x.logical_bytes;
-        };
-        return n;
+    /// MXFP4 experts: U8 (E8M0) scales.
+    fn mxfp4(sc: *const Scan) bool {
+        const f = &sc.found.values()[0];
+        const t = f.stacked[1] orelse f.per.get(1) orelse return false;
+        return std.mem.eql(u8, t.dtype, "U8");
     }
 };
 
 /// One tensor's bytes in a shard.
 const Tensor = struct { file: u32, start: u64, len: u64, dtype: []const u8, shape: []const u64 };
 
-/// A prefix's routed tensors as found: the stacked nine, or each expert's.
+/// A tensor name's parts (`routedOf`'s component: projection * 3 + weight, scales or biases).
+const name_parts = 9;
+
+/// A prefix's routed tensors as found: the stacked ones, or each expert's.
 const Found = struct {
-    stacked: [n_components]?Tensor = @splat(null),
+    stacked: [name_parts]?Tensor = @splat(null),
     per: std.AutoArrayHashMapUnmanaged(u64, Tensor) = .empty,
 
-    fn layer(f: *const Found, a: std.mem.Allocator, prefix: []const u8, fds: []const io.UncachedFd) !Layer {
+    fn layer(f: *const Found, comptime mx: bool, a: std.mem.Allocator, prefix: []const u8, fds: []const io.UncachedFd) !Format(mx).Layer {
+        const F = Format(mx);
         const stacked = f.per.count() == 0;
         if (!stacked) for (f.stacked) |t| if (t != null) return error.StreamedPackLayout;
         const n_experts: usize = if (stacked) blk: {
-            const t = f.stacked[0] orelse return error.StreamedPackNotAffine;
+            const t = f.stacked[0] orelse return error.StreamedPackParts;
             if (t.shape.len != 3) return error.StreamedPackShape;
             break :blk @intCast(t.shape[0]);
-        } else std.mem.max(u64, f.per.keys()) / n_components + 1;
+        } else std.mem.max(u64, f.per.keys()) / name_parts + 1;
         if (n_experts == 0 or n_experts >= std.math.maxInt(u16)) return error.StreamedPackExperts;
-        if (!stacked and f.per.count() != n_experts * n_components) return error.StreamedPackNotAffine;
-        var l: Layer = .{ .segments = undefined, .logical_bytes = 0, .parts = try a.alloc([n_components]Records.Part, n_experts), .prefix = prefix };
-        for (0..n_components) |c| {
-            const elem: u64 = if (c % 3 == 0) 4 else 2;
-            const want_dtype = if (c % 3 == 0) "U32" else "BF16";
+        if (!stacked and f.per.count() != n_experts * F.n_components) return error.StreamedPackParts;
+        // An MXFP4 pack has no biases: one beside its U8 scales is a layout neither format reads.
+        if (mx) for (0..3) |p| if (f.stacked[p * 3 + 2] != null) return error.StreamedPackLayout;
+        var l: F.Layer = .{ .segments = undefined, .logical_bytes = 0, .parts = try a.alloc([F.n_components]F.Records.Part, n_experts), .prefix = prefix };
+        for (0..F.n_components) |c| {
+            const part = c % F.per;
+            const key = c / F.per * 3 + part;
+            const dt: Dtype = if (part == 0) .U32 else if (mx) .U8 else .BF16;
+            const elem: u64 = switch (dt) {
+                .U32 => 4,
+                .BF16 => 2,
+                .U8 => 1,
+            };
             for (0..n_experts) |e| {
-                const t = (if (stacked) f.stacked[c] else f.per.get(e * n_components + c)) orelse return error.StreamedPackNotAffine;
-                if (!std.mem.eql(u8, t.dtype, want_dtype)) return error.StreamedPackDtype;
+                const t = (if (stacked) f.stacked[key] else f.per.get(e * name_parts + key)) orelse return error.StreamedPackParts;
+                if (!std.mem.eql(u8, t.dtype, @tagName(dt))) return error.StreamedPackDtype;
                 const sh = if (stacked) t.shape[1..] else t.shape;
                 if (sh.len != 2 or (stacked and (t.shape.len != 3 or t.shape[0] != n_experts))) return error.StreamedPackShape;
                 // A downloaded header's dims: the slot arrays take them as `c_int`, and their product must not wrap.
@@ -177,7 +377,7 @@ const Found = struct {
                 const one = std.math.mul(u64, sh[0] * sh[1], elem) catch return error.StreamedPackShape;
                 if (t.len != (std.math.mul(u64, one, if (stacked) n_experts else 1) catch return error.StreamedPackShape)) return error.StreamedPackShape;
                 if (e == 0) {
-                    l.segments[c] = .{ .dtype = if (c % 3 == 0) .U32 else .BF16, .shape = .{ sh[0], sh[1] }, .offset = l.logical_bytes, .length = one };
+                    l.segments[c] = .{ .dtype = dt, .shape = .{ sh[0], sh[1] }, .offset = l.logical_bytes, .length = one };
                     l.logical_bytes += one;
                 } else if (!std.mem.eql(u64, &l.segments[c].shape, sh)) return error.StreamedPackShape;
                 l.parts[e][c] = .{ .fd = fds[t.file], .offset = t.start + if (stacked) e * one else 0 };
@@ -238,7 +438,7 @@ fn scanShard(a: std.mem.Allocator, fd: io.UncachedFd, file: u32, found: *std.Str
         const gop = try found.getOrPut(a, r.prefix);
         if (!gop.found_existing) gop.value_ptr.* = .{};
         if (r.expert) |e| {
-            if (try gop.value_ptr.per.fetchPut(a, @as(u64, e) * n_components + r.comp, t) != null) return error.StreamedPackLayout;
+            if (try gop.value_ptr.per.fetchPut(a, @as(u64, e) * name_parts + r.comp, t) != null) return error.StreamedPackLayout;
         } else gop.value_ptr.stacked[r.comp] = t;
         bytes += len;
     }
@@ -284,96 +484,7 @@ pub const max_call_ids: usize = 1 << 14;
 
 /// One call's slots: per routed pair its bank (`expert.BankKind` order) and row, and each bank's arrays. Valid until
 /// the next `fetch`.
-pub const Fetched = struct { kind: []const u8, row: []const u32, banks: [3]?BankArrays };
-
-/// The stream over a pack's routed experts: a layer call's distinct experts (at most `S.max_route_ids`) made
-/// resident in slot rows, each routed pair's bank and row; in the decode phase from the start, as the experts.bin
-/// source runs.
-pub const Source = struct {
-    a: std.mem.Allocator,
-    bank: Bank,
-    stream: *S.Stream,
-    rows: []u32,
-    kind: [max_call_ids]u8 = undefined,
-    row: [max_call_ids]u32 = undefined,
-
-    /// The pack in `dir` with `rows` slot rows per layer (null: every expert), slot arrays on `s`. Takes the
-    /// process's one expert reader (refused by name while another holds it).
-    pub fn open(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream, rows: ?u32) !*Source {
-        try expert.takeReader();
-        errdefer expert.giveReader();
-        var bank = try Bank.open(a, dir);
-        errdefer bank.deinit();
-        const per = rows orelse bank.n_experts;
-        if (per == 0 or per > bank.n_experts) return error.StreamedRows;
-        const self = try a.create(Source);
-        errdefer a.destroy(self);
-        self.* = .{ .a = a, .bank = bank, .stream = undefined, .rows = try a.alloc(u32, bank.layers.len) };
-        errdefer a.free(self.rows);
-        @memset(self.rows, per);
-        self.stream = try S.Stream.init(a, &self.bank, .{
-            .rows = self.rows,
-            .transient_rows = S.max_route_ids,
-            .records_per_part = 2,
-            .pool = .{ .workers = 4, .tickets = 512 },
-            .staging_from_bank = true,
-            .slot_memory = .{ .mlx = s },
-        });
-        errdefer self.stream.deinit();
-        try self.stream.grow(self.rows);
-        return self;
-    }
-
-    pub fn deinit(self: *Source) void {
-        self.stream.deinit();
-        self.bank.deinit();
-        self.a.free(self.rows);
-        self.a.destroy(self);
-        expert.giveReader();
-    }
-
-    /// Routed layer `layer`'s pairs `ids` (the router's flat order) made resident, their reads waited on the host. The
-    /// previous call's slots are released first (`ids` came from an eval that consumed them).
-    pub fn fetch(self: *Source, layer: u32, ids: []const u16) !Fetched {
-        if (ids.len > max_call_ids) return error.StreamedCallTooWide;
-        try self.stream.flush();
-        var distinct: [S.max_route_ids]u16 = undefined;
-        var at: [1 << 16]u8 = undefined;
-        var n: usize = 0;
-        for (ids) |e| {
-            if (e >= self.bank.n_experts) return error.StreamedExpertId;
-            if (std.mem.indexOfScalar(u16, distinct[0..n], e) != null) continue;
-            if (n == distinct.len) return error.StreamedCallTooWide;
-            distinct[n] = e;
-            n += 1;
-        }
-        const r = try self.stream.route(layer, distinct[0..n], &.{});
-        var refs: [S.max_route_ids]expert.SlotRef = undefined;
-        const rf = self.stream.refsOf(r, &refs);
-        for (0..r.n_parts) |p| {
-            try self.stream.waitGu(r, @intCast(p));
-            try self.stream.waitDown(r, @intCast(p));
-        }
-        for (distinct[0..n], 0..) |e, i| at[e] = @intCast(i);
-        for (ids, 0..) |e, i| {
-            self.kind[i] = @intFromEnum(rf[at[e]].bank);
-            self.row[i] = rf[at[e]].row;
-        }
-        self.stream.release(r);
-        var banks: [3]?BankArrays = @splat(null);
-        for ([_]expert.BankKind{ .base, .ext, .transient }, &banks) |k, *b| b.* = self.stream.bankArrays(layer, k);
-        return .{ .kind = self.kind[0..ids.len], .row = self.row[0..ids.len], .banks = banks };
-    }
-
-    /// After the eval that consumed the last call's slots.
-    pub fn settle(self: *Source) !void {
-        try self.stream.flush();
-    }
-
-    pub fn stats(self: *Source) expert.Stats {
-        return self.stream.stats();
-    }
-};
+pub const Fetched = struct { kind: []const u8, row: []const u32, banks: [3]?Arrays };
 
 // ── tests ──
 
@@ -391,7 +502,7 @@ test "mlx pack: a header whose expert dims pass c_int or whose bytes wrap u64 is
             const elem: u64 = if (c % 3 == 0) 4 else 2;
             x.* = .{ .file = 0, .start = 0, .len = shape[1] *% shape[2] *% elem *% 2, .dtype = if (c % 3 == 0) "U32" else "BF16", .shape = &shape };
         }
-        try testing.expectError(error.StreamedPackShape, f.layer(arena.allocator(), "p", &fds));
+        try testing.expectError(error.StreamedPackShape, f.layer(false, arena.allocator(), "p", &fds));
     }
 }
 

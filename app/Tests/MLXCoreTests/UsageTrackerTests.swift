@@ -37,6 +37,24 @@ final class UsageTrackerTests: XCTestCase {
         XCTAssertLessThan(UsageTracker.interval(busy: true), UsageTracker.interval(busy: false))
     }
 
+    func testAPollBetweenTwoServerSamplesKeepsTheRate() {
+        // The app polls every second, the server samples every two: the poll in between must neither halve,
+        // double nor clear what the strip shows.
+        let t = tracker()
+        func look(_ at: TimeInterval, tokens: Int64, sampledMs: Int64) {
+            var s = snapshot([:], at: at, generatedLive: tokens)
+            s.liveSampledMs = sampledMs
+            t.ingest(s)
+        }
+        look(0, tokens: 0, sampledMs: 0)
+        look(1, tokens: 100, sampledMs: 2_000)
+        XCTAssertEqual(t.decodeTPS ?? 0, 50, accuracy: 0.001)
+        look(2, tokens: 100, sampledMs: 2_000)
+        XCTAssertEqual(t.decodeTPS ?? 0, 50, accuracy: 0.001)
+        look(3, tokens: 200, sampledMs: 4_000)
+        XCTAssertEqual(t.decodeTPS ?? 0, 50, accuracy: 0.001)
+    }
+
     func testTheFirstLookOnlyBaselinesAndLaterOnesLandInTheSummary() {
         let t = tracker()
         t.ingest(snapshot(["org/a": counters()]))

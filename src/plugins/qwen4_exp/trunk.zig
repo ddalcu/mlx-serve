@@ -10,6 +10,7 @@ const model = @import("../../sdk/config/model.zig");
 const qwen4_mod = @import("qwen4_exp.zig");
 const mtp = @import("mtp.zig");
 const distributed_mod = @import("../../engines/mlx/cluster/distributed.zig");
+const abi = @import("../../abi/plugin.zig");
 const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
 const ForwardCtx = @import("../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const MoeLayerWeights = @import("../../engines/mlx/layer_weights.zig").MoeLayerWeights;
@@ -66,15 +67,18 @@ pub const Trunk = struct {
     qwen4_stream_f32: bool = false,
     /// The launch's GLP vector, steered out of each layer's post-layer stream (`glp.zig`); null = none armed.
     glp: ?@import("glp.zig").Glp = null,
+    /// The forward running now is a `+glp` request's (`abi.Forward.steered`): only then does `glp` steer.
+    glp_on: bool = false,
     qsa_consts: QsaBlockConsts = .{},
     qsa_pooled_rope: QsaPooledRope = .{},
     /// Bumped by every forward entry that can reach QSA; keys the per-forward QSA scratch.
     fwd_gen: u64 = 0,
     /// Test meter: how many times `qsaScoreBank` built or extended its transposed operand.
     qsa_score_bank_builds: usize = 0,
-    /// Pipeline rank 0: the worker holding the later layers; tensor rank 0: the worker holding the other expert slices.
+    /// Pipeline rank 0: the worker holding the later layers.
     dist_peer: ?*distributed_mod.Peer = null,
-    dist_tp: ?*distributed_mod.Peer = null,
+    /// Tensor split, every rank: the group's sum of each MoE layer's partial, taken in the graph (`moeTensorParallel`).
+    tp: ?abi.DistOps = null,
 
     compiled_moe_routing: ?mlx.mlx_closure = null,
     compiled_gdn_gate: ?mlx.mlx_closure = null,
@@ -93,16 +97,35 @@ pub const Trunk = struct {
     gdn_eps: ?mlx.mlx_array = null,
     /// A verify forward in flight: the recurrent layers keep each row's state for the partial-accept rollback.
     spec_capture_ssm: bool = false,
+    /// Borrowed `[B]` int32 rollback index for the current batched forward when the previous
+    /// verify round deferred its GDN `ssm_state` rollback into the next recurrence read.
+    deferred_rollback_idx: mlx.mlx_array = .{ .ctx = null },
+    /// Borrowed `[B]` int32 map from active batch row to persistent `ssm_group` row (`0..cap-1`)
+    /// when tombstoned rows are retained in place to avoid tail-shrink Metal buffer-pool misses.
+    ssm_row_map: mlx.mlx_array = .{ .ctx = null },
+    ssm_state_cap: c_int = 0,
     solo_decode: bool = false,
     bits_cache: BitsCache = .{},
     /// Decode-only int8/nvfp4 copies of dense attention projections, by the weight's pointer (null = ineligible).
     attn_dq: std.AutoHashMapUnmanaged(usize, ?AttnDqCopy) = .empty,
     w8a8: @import("w8a8.zig").Bank = .{},
     qk_angle_cache: [2]QkAngleSlot = .{ .{}, .{} },
+    /// Per-forward cached batched RoPE angles for `fusedQkNormRope256Batched` (keyed by `fwd_gen`).
+    batched_qk_angles: struct {
+        arr: mlx.mlx_array = .{ .ctx = null },
+        fwd_gen: u64 = 0,
+        offsets_ctx: ?*anyopaque = null,
+        family: usize = 0,
+        batch: c_int = 0,
+        rows: c_int = 0,
+        rd: c_int = 0,
+        mscale: f32 = 0,
+    } = .{},
     /// The round-cost tracer's per-forward arm bits.
     cost_trace_active: bool = false,
     cost_attention: u8 = 0,
     cost_moe: u8 = 0,
+    cost_kernel_compiled: bool = false,
     verify_laps: VerifyLaps = .{},
     /// The joined `[1, sum(rows), V]` logits of the last grouped verify whose head ran once (released by the next).
     verify_joined_logits: mlx.mlx_array = .{ .ctx = null },
@@ -155,7 +178,6 @@ pub const Trunk = struct {
     pub const loadQwen4Mtp = @import("mtp.zig").loadQwen4Mtp;
     pub const mtpHeadForceBatched = @import("mtp.zig").mtpHeadForceBatched;
     pub const mtpMoeRows = @import("mtp.zig").mtpMoeRows;
-    pub const mtpPadSeq = @import("mtp.zig").mtpPadSeq;
     pub const qwen4BuildDraftRerank = @import("mtp.zig").qwen4BuildDraftRerank;
     pub const qwen4DraftRerankReady = @import("mtp.zig").qwen4DraftRerankReady;
     pub const qwen4DraftSelect = @import("mtp.zig").qwen4DraftSelect;
@@ -253,6 +275,7 @@ pub const Trunk = struct {
     pub const gatedFullAttnProjected = @import("trunk/attn.zig").gatedFullAttnProjected;
     pub const gatedAttnTail = @import("trunk/attn.zig").gatedAttnTail;
     pub const qkAngleRowsFor = @import("trunk/attn.zig").qkAngleRowsFor;
+    pub const batchedQkAngleRowsFor = @import("trunk/attn.zig").batchedQkAngleRowsFor;
     pub const qkAngleFor = @import("trunk/attn.zig").qkAngleFor;
     pub const ropeCosSinFromFreqs = @import("trunk/attn.zig").ropeCosSinFromFreqs;
     pub const ropeInvFreq = @import("trunk/attn.zig").ropeInvFreq;
@@ -290,7 +313,6 @@ pub const Trunk = struct {
     pub const moeVerifyRows = @import("trunk/moe.zig").moeVerifyRows;
     pub const moeMLP = @import("trunk/moe.zig").moeMLP;
     pub const moeTensorParallel = @import("trunk/moe.zig").moeTensorParallel;
-    pub const moeExpertsRouted = @import("trunk/moe.zig").moeExpertsRouted;
     pub const moeMLP2WithRouter = @import("trunk/moe.zig").moeMLP2WithRouter;
     pub const moeDecodeGatherQmv = @import("trunk/moe.zig").moeDecodeGatherQmv;
     pub const moeCudaDecode = @import("trunk/moe.zig").moeCudaDecode;
@@ -416,6 +438,7 @@ pub const Trunk = struct {
         for (&self.qk_angle_cache) |*slot| {
             if (slot.arr.ctx != null) _ = mlx.mlx_array_free(slot.arr);
         }
+        if (self.batched_qk_angles.arr.ctx != null) _ = mlx.mlx_array_free(self.batched_qk_angles.arr);
         self.ssm_group.deinit();
         self.allocator.free(self.moe_layers);
         if (self.qwen4_mtp) |*m| {

@@ -51,6 +51,7 @@ const requestCacheKey = @import("request_text.zig").requestCacheKey;
 const echoModelName = @import("request_text.zig").echoModelName;
 const requestPld = @import("request_options.zig").requestPld;
 const StopStream = @import("../chat/stops.zig").StopStream;
+const stopSequenceCut = @import("../chat/stops.zig").stopSequenceCut;
 const nonStreamingViaScheduler = @import("submit.zig").nonStreamingViaScheduler;
 const StreamingTokenStream = @import("chat_stream.zig").StreamingTokenStream;
 const requestEnableDrafter = @import("request_options.zig").requestEnableDrafter;
@@ -315,7 +316,7 @@ pub fn handleCompletions(
     var max_tokens_desc_buf: [MAX_TOKENS_DESC_LEN]u8 = undefined;
     log.info("POST /v1/completions (max_tokens={s}, temp={d:.2}, top_p={d:.2}, top_k={d}, stream={}) \n", .{ describeMaxTokens(&max_tokens_desc_buf, max_tokens, max_tokens_origin), temperature, top_p, top_k, is_stream });
     switch (prompt) {
-        .text => |t| log.info("  > \"{s}{s}\"\n", .{ t[0..@min(t.len, 80)], if (t.len > 80) "..." else "" }),
+        .text => |t| log.promptPreview(t),
         .ids => |ids| log.info("  > [{d} token ids]\n", .{ids.len}),
         else => unreachable,
     }
@@ -456,12 +457,28 @@ fn handleNonStreamingCompletion(
     const raw_text = try decodeTokens(allocator, lm, tok, result.token_ids, false);
     defer allocator.free(raw_text);
 
+    var replay: std.ArrayList(u8) = .empty;
+    defer replay.deinit(allocator);
     var final_text: []const u8 = raw_text;
     var finish_reason = result.finish_reason;
-    for (stop_sequences) |stop_seq| {
-        if (std.mem.indexOf(u8, final_text, stop_seq)) |idx| {
-            final_text = final_text[0..idx];
-            finish_reason = "stop";
+    if (stopSequenceCut(raw_text, raw_text.len, stop_sequences)) |cut| {
+        final_text = raw_text[0..cut.index];
+        finish_reason = "stop";
+        // Only a stop nested strictly inside this one can start later but finish earlier.
+        // Resolve that race at token boundaries, just as the stream sees it.
+        for (stop_sequences) |stop| {
+            if (stop.len == 0 or stop.len + 2 > cut.matched.len or std.mem.indexOf(u8, cut.matched[1 .. cut.matched.len - 1], stop) == null) continue;
+            var emitted: usize = 0;
+            for (result.token_ids) |id| {
+                try decodeTokenAppend(allocator, lm, tok, id, &replay);
+                const end = replay.items.len - utf8TrailingIncomplete(replay.items[emitted..]);
+                if (end == emitted) continue;
+                if (stopSequenceCut(replay.items[0..end], end - emitted, stop_sequences)) |first| {
+                    final_text = replay.items[0..first.index];
+                    break;
+                }
+                emitted = end;
+            }
             break;
         }
     }
@@ -578,6 +595,7 @@ fn handleStreamingCompletion(
         .priority = stream.priority,
         .ablation = stream.ablation,
         .adapter_id = stream.adapter_id,
+        .glp = stream.glp,
     });
     var ts = StreamingTokenStream.initFromStream(running.?.stream, stream_mode, eos_token_ids);
 
