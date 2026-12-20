@@ -2356,7 +2356,8 @@ const Qwen4LadderRig = struct {
     const Step = struct { logits: []f32, pending: bool };
 
     fn init(self: *Qwen4LadderRig) !void {
-        try self.fx.init(null);
+        // The rig runs the host gather, so it wraps no table (CUDA has no zero-copy wrap).
+        try self.fx.init(false);
         self.n = 0;
         try self.fx.arm(false);
         const x = self.fx.xfm();
