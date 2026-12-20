@@ -3177,12 +3177,13 @@ test "nemochonk tensor: BF16 decode rounds after summing 2 and 4 ranks" {
     _ = try stepOutputs(a, pack.model, m.cfg.num_blocks, .prefill, ids, &prompt);
     try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(prompt[0..want.len]), std.mem.sliceAsBytes(want));
 
-    inline for (.{ 2, 4 }) |n| {
-        inline for (.{ 1, 16 }) |rows| {
-            const got = try tensorStep(a, &pack, n, ids[0..rows]);
+    inline for (.{ 1, 16 }) |rows| {
+        const pair = (try tensorStep(a, &pack, 2, ids[0..rows]))[1];
+        const quad = (try tensorStep(a, &pack, 4, ids[0..rows]))[1];
+        inline for (.{ pair, quad }, .{ 2, 4 }) |hidden, n| {
             var equal: usize = 0;
             var max_ulp: u32 = 0;
-            for (got[1][0..want.len], want) |x, y| {
+            for (hidden[0..want.len], want) |x, y| {
                 const xb: i32 = @bitCast(x);
                 const yb: i32 = @bitCast(y);
                 try testing.expect((xb ^ yb) >= 0);
@@ -3193,6 +3194,10 @@ test "nemochonk tensor: BF16 decode rounds after summing 2 and 4 ranks" {
             try testing.expect(equal * 4 >= want.len * 3);
             try testing.expect(max_ulp <= 8);
         }
+        // Changing only the rank count reorders F32 sums, including the routed experts.
+        var same: usize = 0;
+        for (pair, quad) |x, y| same += @intFromBool(x == y);
+        try testing.expect(same * 10 >= pair.len * 9);
     }
 }
 
