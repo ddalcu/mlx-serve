@@ -472,7 +472,7 @@ fn randomIds(sc: *Scope, n_tok: usize, n_exp: u32, seed: u64) !Array {
 }
 
 test "nemochonk compact: the decode kernels equal the dense gather bit for bit" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var sy = try Synth.make(6, 11);
     defer sy.deinit();
@@ -491,7 +491,7 @@ test "nemochonk compact: the decode kernels equal the dense gather bit for bit" 
 }
 
 test "nemochonk compact: expanding a packed bank restores every live channel and zeroes the rest" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var sy = try Synth.make(6, 12);
     defer sy.deinit();
@@ -531,7 +531,7 @@ fn slab(comptime T: type, a: Array, e: usize, per: usize) []const T {
 }
 
 test "nemochonk compact: expanding for some picks writes the experts they name as a full expand does" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var sy = try Synth.make(8, 17);
     defer sy.deinit();
@@ -558,7 +558,7 @@ test "nemochonk compact: expanding for some picks writes the experts they name a
 }
 
 test "nemochonk compact: a layer packs only when its scales are finite and enough of it is dead" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var sy = try Synth.make(6, 13);
     defer sy.deinit();
@@ -576,7 +576,7 @@ test "nemochonk compact: a layer packs only when its scales are finite and enoug
 }
 
 test "nemochonk compact: a latent that is not a multiple of 512 stays dense" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     // Nano's 768 with half its channels dead: the kernels' 512-wide stripes do not cover it.
     const lat = 768;
     const n = 2;
@@ -604,7 +604,7 @@ test "nemochonk compact: a latent that is not a multiple of 512 stays dense" {
 }
 
 test "nemochonk compact: a layer's MoE forward matches the dense layer's at every width, bit for bit" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     // 24 experts: a 9-token call reads in place off NAX too. The last 8 are never routed to, so a rebuild leaves them be.
     const n_exp = 24;
@@ -648,7 +648,7 @@ test "nemochonk compact: a layer's MoE forward matches the dense layer's at ever
 }
 
 test "nemochonk compact: a layer read from a pack keeps only its compact form" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const resident = @import("../../sdk/weights/resident.zig");
     const s = mlx.gpuStream();
     var sy = try Synth.make(6, 16);
