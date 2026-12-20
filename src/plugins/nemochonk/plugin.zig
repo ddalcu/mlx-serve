@@ -9,6 +9,7 @@ const quant_abi = @import("../../abi/quant.zig");
 const sdk = @import("../../sdk/root.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const Scope = @import("../../mlx/scope.zig").Scope;
+const bf16_head = @import("../../sdk/blocks/linear/bf16_head_cuda.zig");
 const qmatmulBits = @import("../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
 const gatherQuantizedRows = @import("../../sdk/blocks/embedding.zig").gatherQuantizedRows;
 const spliceVisionRows = @import("../../sdk/vision/splice.zig").spliceVisionRows;
@@ -158,6 +159,9 @@ pub fn projectLmHead(sc: *Scope, m: *const Model, hidden_2d: Array) !Array {
         const y = try qmatmulBits(hidden_2d, m.w.lm_head.w, m.w.lm_head.s, m.w.lm_head.b, m.w.lm_head.bits, m.w.lm_head.group_size, m.w.lm_head.mode, sc.s);
         const kept = try sc.keep(y);
         return if (m.cfg.unemb_logits_in_fp32 and mlx.mlx_array_dtype(kept) != .float32) sc.astype(kept, .float32) else kept;
+    }
+    if (m.cfg.unemb_logits_in_fp32) {
+        if (try bf16_head.project(sc, hidden_2d, m.w.lm_head.w)) |logits| return logits;
     }
     if (m.lm_head_t.ctx == null) {
         return kernels.lmHeadBf16F32(sc, hidden_2d, m.w.lm_head.w);

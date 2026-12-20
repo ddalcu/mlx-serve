@@ -2897,3 +2897,49 @@ test "nemochonk CUDA: dense SDPA rows stay aligned after a five-way DSA projecti
         try mlx.check(mlx.mlx_array_eval(out));
     }
 }
+
+test "nemochonk CUDA: direct BF16 head matches F32 logits and declines matrix products" {
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    const project = @import("../../sdk/blocks/linear/bf16_head_cuda.zig").project;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const a = testing.allocator;
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 731));
+
+    for ([_][2]c_int{ .{ 517, 1152 }, .{ 262144, 3072 }, .{ 262144, 5632 } }) |shape| {
+        const vocab, const width = shape;
+        // The two full heads need room for both BF16 and F32 weights.
+        if (vocab == 262144 and !@import("build_options").slow_tests) continue;
+        var sc = Scope.init(a, s);
+        defer sc.deinit();
+        var raw = mlx.mlx_array_new();
+        const w = try sc.res(mlx.mlx_random_normal(&raw, &shape, 2, .bfloat16, 0, 0.02, key, s), &raw);
+        const wt = try sc.astype(try sc.transpose(w, &.{ 1, 0 }), .float32);
+        for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dtype| {
+            // A flat F32 slice can reach GEMV at one- or two-float alignment.
+            const padding: c_int = if (dtype == .float32 and vocab == 517) 2 else 0;
+            var raw_row = mlx.mlx_array_new();
+            const row = try sc.res(mlx.mlx_random_normal(&raw_row, &.{width + padding}, 1, dtype, 0, 1, key, s), &raw_row);
+            var offset: c_int = 0;
+            while (offset <= padding) : (offset += 1) {
+                const x = try sc.reshape(try sc.slice(row, 0, offset, offset + width), &.{ 1, width });
+                const logits = try project(&sc, x, w) orelse return error.KernelDeclined;
+                try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(logits));
+                try testing.expectEqualSlices(c_int, &.{ 1, vocab }, mlx.getShape(logits));
+                const want = try readF32Slice(a, try sc.matmul(try sc.astype(x, .float32), wt), s);
+                defer a.free(want);
+                const got = try readF32Slice(a, logits, s);
+                defer a.free(got);
+                try testing.expectEqualSlices(u32, @ptrCast(want), @ptrCast(got));
+
+                try testing.expect(try project(&sc, try sc.broadcast(x, &.{ 2, width }), w) == null);
+                const narrow = try sc.slice(w, 1, 0, width - 1);
+                try testing.expect(try project(&sc, x, narrow) == null);
+                try testing.expect(try project(&sc, try sc.slice(x, 1, 0, width - 1), narrow) == null);
+                try testing.expect(try project(&sc, x, try sc.transpose(wt, &.{ 1, 0 })) == null);
+            }
+        }
+    }
+}

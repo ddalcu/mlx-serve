@@ -7,6 +7,7 @@ Flash 422B-A24B (text-only and multimodal Pixtral Vision). Also mlx-lm's `nemoch
 
 - **An mlx-lm pack stores GDP k/v/beta rows (and their conv rows) householder-major**: `gdpRowsFromMlxLm` /
   `convFromMlxLm` put them back head-major before fusion; loaded as stored, the recurrence reads the wrong heads.
+- **CUDA reads BF16 head weights directly for one row only**. Keep the F32 copy at load so cache planning budgets for multi-row verification.
 - **An affine head's scales load as f32** (`f32HeadScales`): MLX's quantized matmul rounds through the scales' dtype,
   so bf16 scales give bf16 logits whatever `unemb_logits_in_fp32` says.
 
