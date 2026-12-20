@@ -143,8 +143,14 @@ if [[ "$MLX_BACKEND" == cuda ]]; then
     git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-cuda-qmm-short-k-prefetch.patch"
   fi
   echo "== patch mlx: preserve CUDA broadcast reductions and decode layouts"
-  if ! grep -q "single.run_shared" "$MLX_SOURCE/mlx/backend/cuda/matmul.cpp"; then
-    git -C "$MLX_SOURCE" apply -p1 "$ROOT/patches/mlx-cuda-shared-projection.patch"
+  patch="$ROOT/patches/mlx-cuda-shared-projection.patch"
+  if git -C "$MLX_SOURCE" apply --check "$patch" 2>/dev/null; then
+    git -C "$MLX_SOURCE" apply "$patch"
+  elif git -C "$MLX_SOURCE" apply --reverse --check "$patch" 2>/dev/null; then
+    echo "   shared projection: already applied"
+  else
+    echo "error: $patch does not apply to $MLX_SOURCE" >&2
+    exit 1
   fi
 fi
 
