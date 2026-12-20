@@ -418,7 +418,7 @@ pub fn parseTekkenContent(io: std.Io, allocator: std.mem.Allocator, content: []c
         vocab.count(), special_tokens.count(), num_specials, bos_id, eos_id,
     });
 
-    return Tokenizer{
+    var built = Tokenizer{
         .vocab = vocab,
         .id_to_token = id_to_token,
         .merge_ranks = merge_ranks,
@@ -438,6 +438,8 @@ pub fn parseTekkenContent(io: std.Io, allocator: std.mem.Allocator, content: []c
         .flagged_specials = flagged,
         .special_index = special_index,
     };
+    try built.buildPieceMemo();
+    return built;
 }
 
 /// A pack whose only tokenizer is `tiktoken.model` (Qwen4 as oMLX ships it), with its specials in
@@ -666,6 +668,7 @@ pub fn parseTokenizerContent(io: std.Io, allocator: std.mem.Allocator, content: 
     };
     if (built.installMarkerAliases()) log.info("Tokenizer: K2-Horizon markers alias to <think> / GLM tool tags\n", .{});
     try built.buildIdMerges();
+    try built.buildPieceMemo();
     return built;
 }
 

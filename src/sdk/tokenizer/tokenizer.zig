@@ -15,6 +15,7 @@ const MetaspacePrepend = @import("load.zig").MetaspacePrepend;
 const byteTokenValue = @import("load.zig").byteTokenValue;
 const flushByteRun = @import("load.zig").flushByteRun;
 const nfc = @import("nfc.zig");
+const PieceMemo = @import("piece_memo.zig").PieceMemo;
 
 pub const TokenizerType = enum { sentencepiece_bpe, byte_level_bpe, wordpiece };
 
@@ -128,6 +129,9 @@ pub const Tokenizer = struct {
     merge_ranks: std.HashMap(MergePair, u32, MergePairContext, std.hash_map.default_max_load_percentage),
     /// `merge_ranks` keyed on the halves' ids, with the merged token's id (`buildIdMerges`); null: merges run on strings.
     id_merges: ?std.HashMapUnmanaged(u64, IdMerge, IdPairContext, std.hash_map.default_max_load_percentage) = null,
+    /// Persistent seqlock memo of `<= 8`-byte pre-tokens -> `<= 4` ids, shared by concurrent
+    /// encodes (`buildPieceMemo`); empty for test tokenizers, so probing is a no-op.
+    piece_memo: PieceMemo = .{},
     allocator: std.mem.Allocator,
     /// Special tokens (string -> id)
     special_tokens: std.StringHashMap(u32),
@@ -337,6 +341,15 @@ pub const Tokenizer = struct {
         self.id_merges = m;
     }
 
+    /// Persistent `<= 8`-byte piece memo for `encodeByteLevel`, sized like Sushi's
+    /// (16,384 slots once the vocab is real, a 256-slot floor below that) and shared
+    /// by every concurrent encode on this tokenizer.
+    pub fn buildPieceMemo(self: *Tokenizer) !void {
+        if (self.tok_type != .byte_level_bpe) return;
+        const slots: usize = if (self.vocab.count() >= 4096) 16384 else 256;
+        self.piece_memo = try PieceMemo.init(self.allocator, slots);
+    }
+
     pub const MergePairContext = struct {
         pub fn hash(_: MergePairContext, key: MergePair) u64 {
             var h = std.hash.Wyhash.init(0);
@@ -371,6 +384,7 @@ pub const Tokenizer = struct {
 
     pub fn deinit(self: *Tokenizer) void {
         if (self.id_merges) |*m| m.deinit(self.allocator);
+        self.piece_memo.deinit(self.allocator);
         // Map keys/values either point into `string_slab` (freed in one shot)
         // or were duped per entry when no slab is held (test constructors).
         if (self.flagged_specials.len > 0) self.allocator.free(self.flagged_specials);
@@ -845,7 +859,17 @@ pub const Tokenizer = struct {
         var word_ids: std.ArrayList(u32) = .empty;
         defer word_ids.deinit(allocator);
 
+        var memo_ids: [PieceMemo.max_ids]u32 = undefined;
         for (words.items) |word| {
+            // Short pieces repeat across calls and slots: a hit skips the
+            // expansion and the merge loop; a miss stores the result so the
+            // next encode (or another slot's) takes the fast path.
+            if (word.len >= 2 and word.len <= PieceMemo.max_word_len) {
+                if (self.piece_memo.probe(word, &memo_ids)) |n| {
+                    try all_ids.appendSlice(allocator, memo_ids[0..n]);
+                    continue;
+                }
+            }
             const got = try seen.getOrPut(allocator, word);
             if (got.found_existing) {
                 const s = got.value_ptr.*;
@@ -864,6 +888,8 @@ pub const Tokenizer = struct {
             try self.bpeMergeInto(allocator, &scratch, unicode_str.items, &word_ids);
             try all_ids.appendSlice(allocator, word_ids.items);
             got.value_ptr.len = @intCast(word_ids.items.len);
+            if (word.len >= 2 and word.len <= PieceMemo.max_word_len)
+                self.piece_memo.store(word, word_ids.items);
         }
 
         return all_ids.toOwnedSlice(allocator);
@@ -1411,6 +1437,7 @@ test "Tokenizer: byte-level 16-byte printable-ASCII encode and decode round-trip
 
 test {
     _ = @import("load.zig");
+    _ = @import("piece_memo.zig");
     _ = @import("pretokenize.zig");
     _ = @import("tokenizer_test.zig");
     _ = @import("nfc.zig");

@@ -1753,3 +1753,57 @@ test "encode loops do bounded allocator work per piece and per candidate" {
     defer allocator.free(wp_ids);
     try testing.expect(counter.allocations <= 16);
 }
+
+test "encodeByteLevel: the piece memo memoizes short pieces with identical ids" {
+    const allocator = testing.allocator;
+    var vocab = std.StringHashMap(u32).init(allocator);
+    defer vocab.deinit();
+    try vocab.put("a", 1);
+    try vocab.put("b", 2);
+    try vocab.put("c", 3);
+    try vocab.put("d", 4);
+    try vocab.put("ab", 5);
+    try vocab.put("cd", 6);
+    try vocab.put("abcd", 7);
+    for ([_][]const u8{ "m", "n", "o", "p", "q", "r", "s", "t" }, 0..) |t, i|
+        try vocab.put(t, @intCast(i + 10));
+    var merge_ranks = std.HashMap(Tokenizer.MergePair, u32, Tokenizer.MergePairContext, std.hash_map.default_max_load_percentage).init(allocator);
+    defer merge_ranks.deinit();
+    try merge_ranks.put(.{ .left = "c", .right = "d" }, 0);
+    try merge_ranks.put(.{ .left = "a", .right = "b" }, 1);
+    try merge_ranks.put(.{ .left = "ab", .right = "cd" }, 2);
+    var id_to_token = std.AutoHashMap(u32, []const u8).init(allocator);
+    defer id_to_token.deinit();
+    var special_tokens = std.StringHashMap(u32).init(allocator);
+    defer special_tokens.deinit();
+    var tok = makeBpeTestTokenizer(allocator, &vocab, &merge_ranks, &id_to_token, &special_tokens);
+    defer tok.unicode_to_byte.deinit();
+    tok.tok_type = .byte_level_bpe;
+
+    try tok.buildPieceMemo();
+    defer tok.piece_memo.deinit(allocator);
+    try testing.expectEqual(@as(usize, 256), tok.piece_memo.slots.len);
+
+    // First encode misses the memo and stores the merged piece.
+    const first = try tok.encode(allocator, "abcd");
+    defer allocator.free(first);
+    try testing.expectEqualSlices(u32, &[_]u32{7}, first);
+    var out: [4]u32 = undefined;
+    const hit = tok.piece_memo.probe("abcd", &out) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u8, 1), hit);
+    try testing.expectEqual(@as(u32, 7), out[0]);
+
+    // A repeat encode serves the word from the memo: identical ids.
+    const second = try tok.encode(allocator, "abcd abcd");
+    defer allocator.free(second);
+    try testing.expectEqualSlices(u32, &[_]u32{ 7, 7 }, second);
+    const hit2 = tok.piece_memo.probe(" abcd", &out) orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(u8, 1), hit2);
+    try testing.expectEqual(@as(u32, 7), out[0]);
+
+    // A piece merging to more than the memo's four ids is left to the merge path.
+    const wide = try tok.encode(allocator, "mnopqrst");
+    defer allocator.free(wide);
+    try testing.expectEqualSlices(u32, &[_]u32{ 10, 11, 12, 13, 14, 15, 16, 17 }, wide);
+    try testing.expect(tok.piece_memo.probe("mnopqrst", &out) == null);
+}

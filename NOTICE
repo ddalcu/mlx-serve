@@ -358,7 +358,10 @@ stop-gate scratch paths in `src/sdk/util/json_text.zig`, `src/host/http/sse.zig`
 `src/host/api/responses/{envelope,events,handler}.zig` are adapted from Sushi commits
 463e5946 and e13b522c. The vectorized pre-tokenizer and byte-level encode/decode paths in
 `src/sdk/tokenizer/{pretokenize,tokenizer}.zig` and `src/host/api/tokenize.zig` are adapted
-from Sushi commit 908cf679. The `TokenBytes` SoA and contiguous `probe_bytes` layout in
+from Sushi commit 908cf679. The lock-free seqlock piece memo in
+`src/sdk/tokenizer/piece_memo.zig` and its `encodeByteLevel` wiring in
+`src/sdk/tokenizer/tokenizer.zig` are adapted from Sushi v1.11.1 (commit 9f11aba4c1).
+The `TokenBytes` SoA and contiguous `probe_bytes` layout in
 `src/sdk/grammar/{token_mask,protocol}.zig` is adapted from Sushi commits 0e1c0c5c and
 f6ec4c46. The vectorized RGBA composite, placeholder scan, and M-RoPE row fills in
 `src/host/media/{decode,encode,placeholders}.zig` and `src/sdk/vision/mrope.zig` are adapted
