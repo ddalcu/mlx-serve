@@ -176,7 +176,6 @@ pub const PRIORITY_MAX_TAIL: usize = 8 * BOUNDARY_MAX_TAIL;
 /// What the boundary gate reads about a pending request.
 pub const BoundaryCand = struct {
     exclusive: bool,
-    has_media: bool,
     prompt_logprobs: bool,
     generator_path: bool,
     /// Module-side per-request state (`Caps.shared_readonly_state`) that a declined restore would reset under the outer.
@@ -220,7 +219,7 @@ pub fn priorityCostNs(tail: usize, chunk_ns: u64) u64 {
 /// May this pending request be prefilled at the outer prefill's chunk boundary?
 pub fn boundaryEligible(c: BoundaryCand, x: BoundaryCtx) bool {
     if (x.share <= 0 or x.nested or x.outer_exclusive) return false;
-    if (c.exclusive or c.has_media or c.prompt_logprobs or !c.generator_path or c.module_state) return false;
+    if (c.exclusive or c.prompt_logprobs or !c.generator_path or c.module_state) return false;
     if (x.decoding >= x.max_concurrent) return false;
     if (c.tail <= x.max_tail) return true;
     return c.priority and c.tail <= PRIORITY_MAX_TAIL and priorityCostNs(c.tail, x.chunk_ns) <= x.priority_room_ns;
@@ -303,7 +302,6 @@ fn takeBoundaryCandidate(sch: *Scheduler, outer: *Slot, priority_room_ns: u64, c
         if (s.cancelled.load(.acquire)) continue;
         const c: BoundaryCand = .{
             .exclusive = slotSingleFlight(sch.no_batched_decode, s),
-            .has_media = s.vision_embeddings != null or s.media.len > 0,
             .prompt_logprobs = s.prompt_logprobs,
             .generator_path = s.model.transformer != null,
             .module_state = if (s.model.transformer) |xf| xf.config.caps().shared_readonly_state else false,
@@ -564,6 +562,7 @@ pub fn interleaveDecodeTickCb(opaque_ctx: *anyopaque) void {
     }
     // Last, so the job's time is not read as the next chunk's.
     media_runner.runQueuedGenAtBoundary(ic.sch);
+    media_runner.runQueuedVisionAtBoundary(ic.sch);
     ic.chunk_sw.reset();
 }
 
@@ -651,7 +650,7 @@ test "module disk tiers never arm or execute KV prefill write-through" {
 }
 
 test "boundaryEligible: a small plain request is admitted only under a share, never nested, never beside an exclusive model" {
-    const base_cand: BoundaryCand = .{ .exclusive = false, .has_media = false, .prompt_logprobs = false, .generator_path = true, .module_state = false, .tail = 31 };
+    const base_cand: BoundaryCand = .{ .exclusive = false, .prompt_logprobs = false, .generator_path = true, .module_state = false, .tail = 31 };
     const base_ctx: BoundaryCtx = .{ .share = 0.5, .nested = false, .outer_exclusive = false, .decoding = 2, .max_concurrent = 8, .max_tail = BOUNDARY_MAX_TAIL };
     try testing.expect(boundaryEligible(base_cand, base_ctx));
 
@@ -672,9 +671,6 @@ test "boundaryEligible: a small plain request is admitted only under a share, ne
     c.exclusive = true;
     try testing.expect(!boundaryEligible(c, base_ctx));
     c = base_cand;
-    c.has_media = true;
-    try testing.expect(!boundaryEligible(c, base_ctx));
-    c = base_cand;
     c.prompt_logprobs = true;
     try testing.expect(!boundaryEligible(c, base_ctx));
     c = base_cand;
@@ -693,7 +689,7 @@ test "boundaryEligible: a small plain request is admitted only under a share, ne
 }
 
 test "boundaryEligible: a priority request past the boundary tail needs room for its price and at most PRIORITY_MAX_TAIL" {
-    const cand: BoundaryCand = .{ .exclusive = false, .has_media = false, .prompt_logprobs = false, .generator_path = true, .module_state = false, .tail = BOUNDARY_MAX_TAIL + 1, .priority = true };
+    const cand: BoundaryCand = .{ .exclusive = false, .prompt_logprobs = false, .generator_path = true, .module_state = false, .tail = BOUNDARY_MAX_TAIL + 1, .priority = true };
     const ctx: BoundaryCtx = .{ .share = 0.25, .nested = false, .outer_exclusive = false, .decoding = 1, .max_concurrent = 8, .max_tail = BOUNDARY_MAX_TAIL, .priority_room_ns = 8 * 100, .chunk_ns = 100 };
     try testing.expect(boundaryEligible(cand, ctx));
 
@@ -724,9 +720,6 @@ test "boundaryEligible: a priority request past the boundary tail needs room for
     x = ctx;
     x.nested = true;
     try testing.expect(!boundaryEligible(cand, x));
-    c = cand;
-    c.has_media = true;
-    try testing.expect(!boundaryEligible(c, ctx));
 }
 
 test "PriorityShare: the room is the outer's own time less what it hosted, never below zero" {
@@ -862,6 +855,26 @@ const FakePrefill = struct {
         return .decoding;
     }
 };
+
+test "boundary admission: a request carrying encoded media is admitted like a text one, its rows counting whole toward the tail" {
+    var f: BoundaryFixture = undefined;
+    f.init();
+    defer f.deinit();
+    var ic = f.outer();
+    var span = [_]@import("cache/prefix_cache.zig").MediaSpan{undefined};
+    const clip = f.slot(BOUNDARY_MAX_TAIL, false);
+    clip.vision_embeddings = .{ .ctx = null };
+    clip.media = &span;
+    try f.pend(clip);
+    f.boundary(&ic);
+    try testing.expectEqual(@as(?usize, 0), FakePrefill.admittedAt(clip));
+    // A media request over the limit waits like any other.
+    const big = f.slot(BOUNDARY_MAX_TAIL + 1, false);
+    big.media = &span;
+    try f.pend(big);
+    f.boundary(&ic);
+    try testing.expectEqual(@as(?usize, null), FakePrefill.admittedAt(big));
+}
 
 test "boundary admission: a 2-chunk prefill never hosts an 8-chunk priority request" {
     var f: BoundaryFixture = undefined;

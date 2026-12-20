@@ -20,6 +20,7 @@ const loadErrorName = @import("../../../host/media_jobs/plugin/engine.zig").load
 const VisionEncodeRequest = @import("../media_encode.zig").VisionEncodeRequest;
 const EmbedRequest = @import("../media_encode.zig").EmbedRequest;
 const runVisionEncode = @import("../media_encode.zig").runVisionEncode;
+const takeVisionLocked = @import("../media_encode.zig").takeVisionLocked;
 const runEmbedRequest = @import("../media_encode.zig").runEmbedRequest;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const Transformer = @import("../transformer.zig").Transformer;
@@ -165,10 +166,7 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
             cleanup_batch[cleanup_n] = sch.cleanup_queue.orderedRemove(0);
             cleanup_n += 1;
         }
-        while (vision_n < vision_batch.len and sch.vision_queue.items.len > 0) {
-            vision_batch[vision_n] = sch.vision_queue.orderedRemove(0);
-            vision_n += 1;
-        }
+        vision_n = takeVisionLocked(sch, &vision_batch);
         while (embed_n < embed_batch.len and sch.embed_queue.items.len > 0) {
             embed_batch[embed_n] = sch.embed_queue.orderedRemove(0);
             embed_n += 1;

@@ -21,6 +21,9 @@ const GenRequest = @import("../../../host/gpu_thread/requests.zig").GenRequest;
 const MAX_MERGED_WEIGHT = @import("../../../host/gpu_thread/requests.zig").MAX_MERGED_WEIGHT;
 const takeMergeable = @import("../../../host/gpu_thread/requests.zig").takeMergeable;
 const scheduler_mod = @import("../scheduler.zig");
+const VisionEncodeRequest = @import("../media_encode.zig").VisionEncodeRequest;
+const runVisionEncode = @import("../media_encode.zig").runVisionEncode;
+const takeVisionLocked = @import("../media_encode.zig").takeVisionLocked;
 
 /// Chat's share of wall time while a media job runs: equal, so neither side starves.
 const GEN_CHAT_SHARE: f32 = 0.5;
@@ -127,6 +130,26 @@ fn runQueuedGen(sch: *Scheduler, comptime runBatch: fn (*Scheduler, []*GenReques
         n = takeGenBatchLocked(sch, &batch);
     }
     if (n > 0) runBatch(sch, batch[0..n]);
+}
+
+/// Encoder work (an image, a clip) queued behind a chat prefill runs at its chunk boundary too:
+/// the request that needs it is not submitted until it is done, so its own admission at a boundary
+/// never comes otherwise. FIFO, a few at a time, like the loop-top drain; not from a nested prefill
+/// or inside a media job, which run their own drain.
+pub fn runQueuedVisionAtBoundary(sch: *Scheduler) void {
+    runQueuedVision(sch, runVisionEncode);
+}
+
+fn runQueuedVision(sch: *Scheduler, comptime runOne: fn (*Scheduler, *VisionEncodeRequest) void) void {
+    if (sch.boundary_depth > 0 or media_progress.genYield().* != null) return;
+    var batch: [4]*VisionEncodeRequest = undefined;
+    var n: usize = 0;
+    {
+        sch.queue_mu.lockUncancelable(sch.io);
+        defer sch.queue_mu.unlock(sch.io);
+        n = takeVisionLocked(sch, &batch);
+    }
+    for (batch[0..n]) |req| runOne(sch, req);
 }
 
 /// Chat interleaves with media jobs except on CUDA, where a decode inside a job faulted the context.
@@ -308,4 +331,38 @@ test "runQueuedGen: a queued job runs at a prefill chunk boundary, once, and nev
 
     runQueuedGen(&sch, Fake.run);
     try testing.expectEqual(@as(usize, 1), Fake.ran);
+}
+
+test "runQueuedVision: queued encodes run at a prefill chunk boundary, oldest first, never nested" {
+    const Fake = struct {
+        var order: [3]?*VisionEncodeRequest = .{ null, null, null };
+        var ran: usize = 0;
+        fn run(_: *Scheduler, req: *VisionEncodeRequest) void {
+            order[ran] = req;
+            ran += 1;
+        }
+    };
+    var sch: Scheduler = undefined;
+    sch.allocator = testing.allocator;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.boundary_depth = 0;
+    sch.vision_queue = .empty;
+    defer sch.vision_queue.deinit(testing.allocator);
+    var reqs: [3]VisionEncodeRequest = undefined;
+    for (&reqs) |*r| {
+        r.* = undefined;
+        try sch.vision_queue.append(testing.allocator, r);
+    }
+
+    sch.boundary_depth = 1;
+    runQueuedVision(&sch, Fake.run);
+    try testing.expectEqual(@as(usize, 0), Fake.ran);
+    try testing.expectEqual(@as(usize, 3), sch.vision_queue.items.len);
+
+    sch.boundary_depth = 0;
+    runQueuedVision(&sch, Fake.run);
+    try testing.expectEqual(@as(usize, 3), Fake.ran);
+    try testing.expectEqual(@as(usize, 0), sch.vision_queue.items.len);
+    for (&reqs, 0..) |*r, i| try testing.expectEqual(r, Fake.order[i].?);
 }
