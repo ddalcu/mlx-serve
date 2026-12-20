@@ -12,6 +12,8 @@ const mlx = @import("../../mlx/ffi.zig");
 const Scope = @import("../../mlx/scope.zig").Scope;
 const config = @import("config.zig");
 const weights = @import("weights.zig");
+const cuda = @import("cuda.zig");
+const gpu = @import("../../sdk/blocks/cuda_launch.zig");
 const kernels = @import("kernels.zig");
 
 const Array = mlx.mlx_array;
@@ -108,6 +110,17 @@ pub fn forward(
         gate_src = try w.wo_gate.forward(sc, x);
         decay_raw = try w.w_decay.forward(sc, x);
         beta_raw = try w.w_beta.forward(sc, x);
+    }
+
+    if (gpu.enabled(sc.s)) {
+        const bf16 = act_dt == .bfloat16 and for ([_]Array{ qkv_src, gate_src, decay_raw, beta_raw }) |x| {
+            if (mlx.mlx_array_dtype(x) != .bfloat16) break false;
+        } else true;
+        if (bf16) {
+            const rows = if (w.in_proj.w.ctx != null) qkv_src else try sc.concat(&.{ qkv_src, gate_src, decay_raw, beta_raw }, 2);
+            if (try cuda.forward(sc, cfg, w, rows, ops, caches, layer, capture_verify, parts, t)) |flat|
+                return w.wo.forward(sc, flat);
+        } else _ = gpu.decline("NemoChonk GDP", "expected BF16 input and projections");
     }
 
     // 2. Gates (`g`, `beta`) in FP32 (`w.exp_a` precomputed at load).

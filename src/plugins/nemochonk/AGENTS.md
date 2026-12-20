@@ -28,6 +28,7 @@ at the top level over MXFP4 `switch_mlp` banks, the head as `language_model.mtp.
   projected embeddings at `image_token_id` positions via `sdk/vision/splice.zig` before wide-residual stream init.
 - **Wide Residual (`wide_residual.zig`)**: `S = 3` streams; FP32 `sigmoid(read_logit)` readout before RMSNorm (`kernels.wideReadRms`);
   `2*sigmoid(write_logit)` write and `1 - max_forget * sigmoid(-retention_logit)` retention (`kernels.wideWrite`); optional `residual_in_fp32` (Flash).
+- **CUDA GDP (`cuda.zig`)** keeps raw BF16 QKV history and post-update F32 checkpoints for rollback. Check every slot before writing any state.
 - **GDP (`gdp.zig`)**: 6-in-1 fused dense input projection (`in_proj`) + precomputed `exp(A_log)` at load time, fused zero-copy
   strided FP32 depthwise causal Conv1d (`W = 4`) + SiLU + L2-norm (`kernels.gdpConvSiluL2`), pre-normalized Householder recurrence
   (`kernels.gdpHouseholderPrefill`, blocked-SRAM prefill for `T >= 16` + fast decode for `T < 16`; `kernels.gdpHouseholder` on
