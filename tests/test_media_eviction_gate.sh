@@ -5,7 +5,7 @@
 # resolves to on a 48 GB Mac) must NOT 503 and must log no refusal; an 8 GB cap must refuse, name
 # --max-resident-mem in the body and log an estimate in the 24-29 GB band (the staged peak + 10%, never the 41.3 GiB
 # sum). Also the H3 request-surface arms that fire before any weight is read: turbo without its file or below 4 steps,
-# chain_windows out of 1-6 and chaining on a ref2va pack are named 400s; a malformed lora_paths reaches the shared
+# chain_windows out of 1-6 and a chained ref2va request past its reference caps are named 400s; a malformed lora_paths reaches the shared
 # parser; a relative path is the handler's own named 400.
 #
 #   ./tests/test_media_eviction_gate.sh [port]
@@ -184,8 +184,8 @@ fi
 else
   echo "SKIP: [3] [4] turbo, LoRA and chain_windows arms need a 48 GB Mac (${RAM_GB} GB here)"
 fi
-# A REF2VA pack cannot chain (no keyframe row to chain through) — refused by
-# name, never a generation that silently ignores the request.
+# A REF2VA pack supports chain_windows > 1, reserving 1 video/combined ref slot for
+# the continuation clip (3 ref_videos refused pre-load by name; legal request clears probe).
 REFDIR="$TMP/models/fake/MiniMax-H3-Ref"
 mkdir -p "$REFDIR"
 for f in text_encoder transformer video_vae audio_vae; do
@@ -199,10 +199,28 @@ boot 30GB "$TMP/turbo2.log" || exit 1
 CODE=$(curl -s -o "$TMP/b7.json" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/video/generations" \
   -H 'Content-Type: application/json' \
   -d "{\"model\":\"fake/MiniMax-H3-Ref\",\"prompt\":\"x\",\"chain_windows\":2}")
-if [ "$CODE" = "400" ] && grep -q "REF2VA pack cannot serve" "$TMP/b7.json"; then
-  echo "PASS: chaining on a REF2VA pack is a named 400"
+if [ "$CODE" != "400" ]; then
+  echo "PASS: chaining on a REF2VA pack clears the pre-load gate (got $CODE from sparse weights)"
 else
-  echo "FAIL: expected the ref2va-chain 400, got $CODE: $(cat "$TMP/b7.json" | head -c 200)"; rc=1
+  echo "FAIL: expected REF2VA chain_windows: 2 to clear gate, got $CODE: $(cat "$TMP/b7.json" | head -c 200)"; rc=1
+fi
+python3 - "$TMP/b7_cap.json" <<'PY'
+import base64, json, struct, sys, zlib
+def png1x1():
+    def c(t, d): return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+    return base64.b64encode(b"\x89PNG\r\n\x1a\n" + c(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+                            + c(b"IDAT", zlib.compress(b"\x00\x00\x00\x00")) + c(b"IEND", b"")).decode()
+fr = [png1x1()] * 5
+json.dump({"model": "fake/MiniMax-H3-Ref", "prompt": "x", "chain_windows": 2,
+           "ref_videos": [{"frames": fr}, {"frames": fr}, {"frames": fr}]}, open(sys.argv[1], "w"))
+PY
+CODE=$(curl -s -o "$TMP/b7b.json" -w '%{http_code}' -X POST "http://127.0.0.1:$PORT/v1/video/generations" \
+  -H 'Content-Type: application/json' \
+  --data @"$TMP/b7_cap.json")
+if [ "$CODE" = "400" ] && grep -q "at most 2" "$TMP/b7b.json"; then
+  echo "PASS: REF2VA chained 3 ref_videos is a named 400 (continuation slot reserved)"
+else
+  echo "FAIL: expected REF2VA chained cap 400, got $CODE: $(cat "$TMP/b7b.json" | head -c 200)"; rc=1
 fi
 stop
 
