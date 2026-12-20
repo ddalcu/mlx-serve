@@ -25,16 +25,16 @@ const Array = mlx.mlx_array;
 
 /// Widest token window using unsorted in-place `gatherExpertMm`; wider prefills sort by expert id.
 pub const UNSORTED_MAX_TOKENS = 8;
-const EXPERT_RUNS_MAX_TOKENS = 32;
+pub const EXPERT_RUNS_MAX_TOKENS = 32;
 const DecodePath = enum { none, picks, runs };
 
-fn decodePath(w: *const weights.MoeWeights, z: Array, ids: Array, act_dt: mlx.mlx_dtype, experts: c_int) DecodePath {
+fn decodePath(w1: *const weights.ExpertBank, w2: *const weights.ExpertBank, z: Array, ids: Array, act_dt: mlx.mlx_dtype, experts: c_int) DecodePath {
     const rows = mlx.getShape(z)[0];
     const latent = mlx.getShape(z)[1];
     if (rows < 1 or rows > EXPERT_RUNS_MAX_TOKENS or experts < 1 or experts > 2048 or
         act_dt != .bfloat16 or mlx.mlx_array_dtype(z) != .bfloat16 or mlx.mlx_array_dtype(ids) != .uint32 or
-        !kernels.mxExpertFits(&w.w1, latent) or !kernels.mxExpertFits(&w.w2, mlx.getShape(w.w1.w)[1]) or
-        mlx.getShape(w.w1.w)[0] != experts or mlx.getShape(w.w2.w)[0] != experts or mlx.getShape(w.w2.w)[1] != latent) return .none;
+        !kernels.mxExpertFits(w1, latent) or !kernels.mxExpertFits(w2, mlx.getShape(w1.w)[1]) or
+        mlx.getShape(w1.w)[0] != experts or mlx.getShape(w2.w)[0] != experts or mlx.getShape(w2.w)[1] != latent) return .none;
     return if (rows <= UNSORTED_MAX_TOKENS) .picks else .runs;
 }
 
@@ -229,13 +229,18 @@ fn expertSum(sc: *Scope, cfg: *const config.Config, w: *const weights.MoeWeights
     const total = n_tok * k;
     const n_exp: c_int = @intCast(cfg.num_experts);
     const metal = mlx.streamIsGpu(sc.s);
-    // A compact layer has no dense bank to run picks or runs on until `denseBanks` rebuilds one, so it keeps the dense rule.
-    const path = if (metal and w.compact == null) decodePath(w, z, topk_ids, act_dt, n_exp) else .none;
-    const nax_avail = metal and verifyQmmNaxAvailable();
-    const nax_sorted = nax_avail and total >= 16 and (w.compact != null or w.w1.s.ctx != null) and (w.w1.mode == .affine or w.w1.mode.isFp4());
     // A compact layer's dense banks, where a path reads them: rebuilt for this call and gone once it has run.
     var rebuilt = Scope.init(sc.a, sc.s);
     defer rebuilt.deinit();
+    // A compact layer must sum in the dense layer's order, so a width that runs expert runs on a dense layer rebuilds its
+    // banks and runs them too. Narrower calls read in place: `compact.decode` matches picks bit for bit.
+    const runs_banks: ?DenseBanks = if (metal and w.compact != null and n_tok > UNSORTED_MAX_TOKENS and n_tok <= EXPERT_RUNS_MAX_TOKENS)
+        try denseBanks(&rebuilt, w, topk_ids)
+    else
+        null;
+    const path = if (!metal) .none else if (runs_banks) |bk| decodePath(&bk.w1, &bk.w2, z, topk_ids, act_dt, n_exp) else if (w.compact == null) decodePath(&w.w1, &w.w2, z, topk_ids, act_dt, n_exp) else .none;
+    const nax_avail = metal and verifyQmmNaxAvailable();
+    const nax_sorted = nax_avail and total >= 16 and (w.compact != null or w.w1.s.ctx != null) and (w.w1.mode == .affine or w.w1.mode.isFp4());
     const y_experts = if (readsInPlace(n_tok, k, n_exp, nax_sorted or path == .runs)) blk: {
         if (w.compact) |*cb| if (try compact.decode(sc, cb, z, topk_ids, cfg.activation_tanh_clamp_scale)) |y| {
             break :blk try sc.reshape(y, &.{ n_tok, k, latent });
@@ -248,7 +253,7 @@ fn expertSum(sc: *Scope, cfg: *const config.Config, w: *const weights.MoeWeights
         const y2 = try gatherBank(sc, h1_act, &bk.w2, topk_ids, mode);
         break :blk try sc.reshape(y2, &.{ n_tok, k, latent });
     } else blk: {
-        const bk = try denseBanks(&rebuilt, w, topk_ids);
+        const bk = runs_banks orelse try denseBanks(&rebuilt, w, topk_ids);
         // Global sort by expert id so grouped NAX / sorted gather streams each active expert once.
         const flat_ids = try sc.reshape(topk_ids, &.{total});
         var route_pack = (try verify_kernels.moeBatchedRoutePack(sc.s, flat_ids, k, n_exp)) orelse
@@ -450,17 +455,17 @@ test "nemochonk experts: decode requires matching MXFP4 g32 banks, BF16 rows and
         const n: c_int = @intCast(rows);
         const z = try sc.zeros(&.{ n, 256 }, .bfloat16);
         const ids = try sc.zeros(&.{ n, 4 }, .uint32);
-        const path = decodePath(&w, z, ids, .bfloat16, 4);
+        const path = decodePath(&w.w1, &w.w2, z, ids, .bfloat16, 4);
         try std.testing.expectEqual(@as(DecodePath, if (n <= 8) .picks else if (n <= 32) .runs else .none), path);
         if (n == 1) try std.testing.expectEqual(null, try kernels.mxExpertPicks(&sc, try sc.reshape(z, &.{ 1, 1, 1, 256 }), &bank, ids));
         if (n == 9) {
-            try std.testing.expectEqual(.none, decodePath(&w, z, ids, .float32, 4));
-            try std.testing.expectEqual(.none, decodePath(&w, try sc.astype(z, .float32), ids, .bfloat16, 4));
-            try std.testing.expectEqual(.none, decodePath(&w, z, try sc.astype(ids, .int32), .bfloat16, 4));
-            try std.testing.expectEqual(.none, decodePath(&w, z, ids, .bfloat16, 3));
+            try std.testing.expectEqual(.none, decodePath(&w.w1, &w.w2, z, ids, .float32, 4));
+            try std.testing.expectEqual(.none, decodePath(&w.w1, &w.w2, try sc.astype(z, .float32), ids, .bfloat16, 4));
+            try std.testing.expectEqual(.none, decodePath(&w.w1, &w.w2, z, try sc.astype(ids, .int32), .bfloat16, 4));
+            try std.testing.expectEqual(.none, decodePath(&w.w1, &w.w2, z, ids, .bfloat16, 3));
             inline for (.{ .{ "mode", .nvfp4 }, .{ "mode", .affine }, .{ "bits", 8 }, .{ "group_size", 16 }, .{ "s", z }, .{ "b", z } }) |change| {
                 @field(w.w2, change[0]) = change[1];
-                try std.testing.expectEqual(.none, decodePath(&w, z, ids, .bfloat16, 4));
+                try std.testing.expectEqual(.none, decodePath(&w.w1, &w.w2, z, ids, .bfloat16, 4));
                 w.w2 = bank;
             }
         }
