@@ -520,6 +520,9 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
     }
 
     try self.hcFlush(&h, 1, total, &pending);
+    // Grouped cold prefill returns lazy `capture_hidden*` slices before the tail chunk runs; materialize and settle
+    // streamed expert slots now so a following chunk's `fetch()` cannot overwrite still-unevaluated slot buffers.
+    if (self.hasStreamedExperts()) try self.evalAndSettleStreamed(&.{h});
     var last_idx: [MAX_BATCH_ROWS]i32 = undefined;
     for (ctxs, 0..) |ctx, i| {
         ctx.moe_seq_offset.* += @intCast(seqs[i]);
