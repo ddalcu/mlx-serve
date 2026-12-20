@@ -52,9 +52,8 @@ fn hcSplits(plan: *Plan, g: *ops.Graph, m: c_int) !bool {
     return plan.split;
 }
 
-/// Measure the device-dependent lane stride once per projection. Each warp reads
-/// 32 vectors of eight BF16 values. Warp zero loses its markers to cancellation.
-/// For W marked warp spans and P warps per output the surviving sum is W - W/P.
+/// Warp zero loses its markers to cancellation. With W marked spans and P
+/// warps per output the surviving sum is W - W/P.
 fn soloThreads(plan: *Plan, g: *ops.Graph, k: c_int, n: c_int) !?c_int {
     if (plan.width == k and plan.cols == n) return plan.threads;
     const span = 32 * 8;
@@ -91,8 +90,7 @@ pub fn dot(comptime role: Role, t: *Trunk, x: Array, w: Array, scales: Array) !?
     const ws = mlx.getShape(w);
     if (xs.len != 3 or xs[0] <= 0 or xs[1] <= 0 or ws.len != 2 or xs[2] != ws[0] or ws[1] <= 0)
         return cuda.decline(name, "expected [batch, tokens, K] and [K, N]");
-    const k = ws[0];
-    const n = ws[1];
+    const k, const n = ws[0..2].*;
     if (k < 2 * 32 * 8 or @rem(k, 8) != 0) return cuda.decline(name, "K needs two full warps and whole BF16 vectors");
     if (mlx.mlx_array_size(x) / @as(usize, @intCast(k)) > @as(usize, std.math.maxInt(c_int)) / 256 / @as(usize, @intCast(n)))
         return cuda.decline(name, "output exceeds the CUDA grid");
@@ -198,8 +196,7 @@ pub fn affine(g: *ops.Graph, x: Array, w: Array, sc: Array, bi: Array, ids: ?Arr
     return y[0];
 }
 
-/// Only the bounded HC and GDN launches split along B. Rejoin their outputs before
-/// the next operation so attention, route selection and rollback see the full group.
+/// Rejoin bounded HC and GDN launches before any other operation sees their results.
 pub fn Parts(comptime T: type) type {
     return struct {
         const max = @import("../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS;
@@ -258,8 +255,7 @@ pub fn canProjectLast(x: Array, w: Array, sc: Array, bi: Array, bits: u32, group
     if (xs.len != 3 or xs[0] != 1 or xs[1] < 1 or xs[1] > 65535 * 8 or ws.len != 2 or ws[0] <= 0 or @rem(ws[0], 16) != 0)
         return declineHead("requires [1, slots, K] and whole tiles of 16 words");
     const gs: c_int = @intCast(group);
-    const n = ws[0];
-    const k = xs[2];
+    const n, const k = .{ ws[0], xs[2] };
     if (k <= 0 or @rem(k, gs) != 0 or @as(i64, ws[1]) * 32 != @as(i64, k) * 6 or @as(i64, @max(2, xs[1])) * @max(n, k) > std.math.maxInt(c_int) or
         !std.mem.eql(c_int, mlx.getShape(sc), &.{ n, @divExact(k, gs) }) or !std.mem.eql(c_int, mlx.getShape(bi), mlx.getShape(sc)))
         return declineHead("inconsistent or oversized matrix");

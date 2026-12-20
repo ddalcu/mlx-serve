@@ -551,7 +551,9 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     var shared_fused = false;
     var cost_arm: u8 = 4;
 
-    const cuda_fmt = if (mlx.cudaAvailable()) moeCudaFormat(B * S, gate_qp, up_qp, down_qp, cfg.hidden_act == .silu, false, mw.up_expert_scale.ctx != null, cfg.swiglu_clamp or cfg.swiglu_limit > 0.0) else null;
+    // A group of affine rows can share each expert's weights in the sorted path.
+    const reuse = self.cuda_slot_tokens == 1 and B > 1 and gate_qp.mode == .affine;
+    const cuda_fmt = if (mlx.cudaAvailable() and !reuse) moeCudaFormat(B * S, gate_qp, up_qp, down_qp, cfg.hidden_act == .silu, false, mw.up_expert_scale.ctx != null, cfg.swiglu_clamp or cfg.swiglu_limit > 0.0) else null;
     // Grouped MTP rows clear the gate weight and add the shared expert after splitting the rows.
     const cuda_shared: ?moe_affine4.Shared = if (cuda_fmt == .affine4 and !skip_shared and mw.shared_expert_gate_w != null and !qwen4Standin().moe_shared)
         if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null
