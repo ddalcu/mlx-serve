@@ -10,8 +10,6 @@ const config = @import("config.zig");
 
 const weights_load = @import("../../sdk/weights/load.zig");
 const outside = @import("../../sdk/quant/outside.zig");
-const pack_dir = @import("../../sdk/util/pack_dir.zig");
-const host_process = @import("../../sdk/host_process.zig");
 const log = @import("../../sdk/util/log.zig");
 const dsv41 = @import("deepseek_v41.zig");
 const Verdict = abi.Verdict;
@@ -76,16 +74,10 @@ fn lazyRows(m: *@import("plugin.zig").Model, dir: []const u8, item: *const abi.M
     const io = std.Io.Threaded.global_single_threaded.io();
     var w = try weights_load.loadWeightsOpt(io, gpa, dir, .{ .vision = true, .dsv41 = true, .keep_f16 = true, .skip = &notVision });
     defer w.deinit();
-    var pack = try pack_dir.FsPackDir.open(io, dir);
-    defer pack.close();
-    const pd = pack.packDir();
-    const host = host_process.process() catch |e| blk: {
-        log.warn("deepseek_v41: host process table unavailable for lazy vision quant ({s})\n", .{@errorName(e)});
-        break :blk null;
-    };
-    const quant = try outside.Format.open(gpa, &pd, dir, w.source(), mlx.gpuStream(), host);
-    defer if (quant) |q| q.close();
-    var t = try vision.Dsv41Vision.initWithQuant(gpa, m.cfg, &w, quant);
+    var pf: outside.PackFormat = undefined;
+    try pf.open(gpa, io, dir, w.source(), mlx.gpuStream());
+    defer pf.close();
+    var t = try vision.Dsv41Vision.initWithQuant(gpa, m.cfg, &w, pf.quant);
     defer t.deinit();
     const rows = try t.forward(.{ .ctx = item.pixels.ctx }, item.grid[1], item.grid[2]);
     errdefer _ = mlx.mlx_array_free(rows);
