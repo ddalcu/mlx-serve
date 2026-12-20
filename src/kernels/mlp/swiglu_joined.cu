@@ -9,15 +9,19 @@ if (blockIdx.x + 1 == gridDim.x) {
 }
 const T* gate = both + (i / G) * (2 * G) + i % G;
 struct alignas(V * sizeof(T)) Pack { T v[V]; };
-const auto load = [](const T* p) {
-  // A contiguous slice may start off a 16-byte boundary.
-  if (reinterpret_cast<size_t>(p) % alignof(Pack) == 0) return *reinterpret_cast<const Pack*>(p);
-  Pack value;
-  memcpy(&value, p, sizeof(value));
-  return value;
-};
-const Pack g = load(gate), up = load(gate + G);
-Pack out;
+Pack g, up, out;
+// A contiguous slice can start off a 16-byte boundary. Copying a whole
+// pack with memcpy can still compile to an aligned load.
+if (V == 8 && (reinterpret_cast<size_t>(both) & 15) == 0) {
+  g = *reinterpret_cast<const Pack*>(gate);
+  up = *reinterpret_cast<const Pack*>(gate + G);
+} else {
+#pragma unroll
+  for (int j = 0; j < V; ++j) {
+    g.v[j] = gate[j];
+    up.v[j] = gate[G + j];
+  }
+}
 #pragma unroll
 for (int j = 0; j < V; ++j) {
   const T act = g.v[j] * sigtab[*reinterpret_cast<const unsigned short*>(&g.v[j])];
