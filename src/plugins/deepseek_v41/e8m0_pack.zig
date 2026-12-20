@@ -12,7 +12,7 @@ const none: A = .{ .ctx = null };
 pub const UNPACK_SOURCE = kernelSource("plugins/deepseek_v41/kernels/e8m0_unpack.metal");
 pub const UNPACK_INS = [_][*:0]const u8{ "codes", "raw", "meta" };
 
-/// Per-expert `meta[e]` `u32` word layout (mirrored in `dec_moe_fp4_packed_header.metal` & `e8m0_unpack.metal`):
+/// Per-expert `meta[e]` `u32` word layout (mirrored in `dec_moe_fp4_header.metal` & `e8m0_unpack.metal`):
 ///   bit  31 == 0 (direct-4): `bits 30..8` = `direct_idx` into `codes`, `bits 7..0` = `min_e`
 ///     with `1 <= min_e`, `max_e <= direct_max_exp`, `max_e - min_e <= 3`, so `exp = min_e + code`
 ///     and `(min_e + 14 + code) << 23` matches `dec_fp4_scale` bit for bit.
@@ -301,7 +301,7 @@ pub fn encodeHost(a: std.mem.Allocator, raw_in: []const u8, n_experts: u32, rows
     };
 }
 
-/// Host reference decoder (bit-exact mirror of `e8m0_unpack.metal` and `dec_moe_fp4_packed_header.metal`).
+/// Host reference decoder (bit-exact mirror of `e8m0_unpack.metal` and `dec_moe_fp4_header.metal`).
 pub fn decodeHost(enc: *const Encoded, dst_all: []u8) !void {
     const es_u64 = @as(u64, enc.rows) * enc.groups;
     if (enc.expert_scales == 0 or es_u64 != enc.expert_scales) return error.CorruptPackedScales;

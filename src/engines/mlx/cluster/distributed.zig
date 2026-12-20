@@ -715,13 +715,6 @@ const Plan = struct {
     moe_rows: u8 = 0,
     /// Both ranks must submit the same number of sums in the same order.
     prefill_overlap: bool = false,
-    /// DeepSeek-V4.1: rank 0 packs resident MXFP4 expert E8M0 scales losslessly (`InitOpts.pack_scales`).
-    pack_scales: bool = true,
-
-    /// Bit layout of `idMsg` word 7: bit 0 = `prefill_overlap`, bit 1 = `!pack_scales`.
-    const id_flag_prefill_overlap: i32 = 1 << 0;
-    const id_flag_pack_scales_off: i32 = 1 << 1;
-    const id_flag_mask: i32 = id_flag_prefill_overlap | id_flag_pack_scales_off;
 
     fn msg(p: Plan, name_len: usize) Msg {
         return .{ MAGIC, @backingInt(p.mode), @intCast(p.span.start), @intCast(p.span.end), @intCast(p.span.total), @intCast(name_len), p.hidden, p.experts };
@@ -741,10 +734,7 @@ const Plan = struct {
 
     /// The plan's second message: the model's identity, then rank 0's choices for the group.
     fn idMsg(p: Plan, id: u64) Msg {
-        const flags: i32 =
-            (if (p.prefill_overlap) id_flag_prefill_overlap else 0) |
-            (if (!p.pack_scales) id_flag_pack_scales_off else 0);
-        return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.sum, @intFromBool(p.head8), p.moe_rows, flags };
+        return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.sum, @intFromBool(p.head8), p.moe_rows, @intFromBool(p.prefill_overlap) };
     }
 
     /// `idMsg` read back into `p`: the identity it names. A cap past this build's fused MoE is refused.
@@ -752,13 +742,12 @@ const Plan = struct {
         if (idm[0] != MAGIC) return error.DistProtocolMismatch;
         if (idm[4] < 0 or idm[4] >= std.enums.values(dsv41_mod.TpSumMode).len) return error.DistBadMessage;
         if (idm[6] < 0 or idm[6] > dsv41_mod.tp_moe_cap) return error.DistBadMessage;
-        if (idm[7] < 0 or (idm[7] & ~id_flag_mask) != 0) return error.DistBadMessage;
         p.stages = idm[3] != 0;
         p.sum = @intCast(idm[4]);
         p.head8 = idm[5] != 0;
         p.moe_rows = @intCast(idm[6]);
-        p.prefill_overlap = (idm[7] & id_flag_prefill_overlap) != 0;
-        p.pack_scales = (idm[7] & id_flag_pack_scales_off) == 0;
+        if (idm[7] != 0 and idm[7] != 1) return error.DistBadMessage;
+        p.prefill_overlap = idm[7] == 1;
         return @as(u64, @as(u32, @bitCast(idm[1]))) | @as(u64, @as(u32, @bitCast(idm[2]))) << 32;
     }
 
@@ -1656,12 +1645,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
 /// DeepSeek-V4.1 tensor: what rank 0 tells every worker, its choices for the group as its own load makes them.
 fn dsv41TensorPlan(config: *const model_mod.ModelConfig, stages: bool) !Plan {
     const n = config.num_hidden_layers;
-    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .sum = @intFromEnum(try dsv41_mod.tpSumWanted()), .head8 = dsv41_mod.head8Wanted(), .moe_rows = @intCast(dsv41_mod.tpMoeRowsWanted()), .pack_scales = dsv41_mod.packScalesWanted() };
-}
-
-/// DeepSeek-V4.1 pipeline: what rank 0 tells the worker, its span and scale-packing choice as its own load makes it.
-fn dsv41PipelinePlan(config: *const model_mod.ModelConfig, span: LayerSpan) Plan {
-    return .{ .mode = .pipeline, .span = span, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .pack_scales = dsv41_mod.packScalesWanted() };
+    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .sum = @intFromEnum(try dsv41_mod.tpSumWanted()), .head8 = dsv41_mod.head8Wanted(), .moe_rows = @intCast(dsv41_mod.tpMoeRowsWanted()) };
 }
 
 /// DeepSeek-V4.1: the worker takes a run of layers its share of the memory holds, cut where
@@ -1700,7 +1684,7 @@ fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []con
     self.remote = .{ .start = @intCast(r[0]), .end = @intCast(r[1]), .total = n };
     self.span = .{ .start = 0, .end = @intCast(n - (r[1] - r[0])), .total = n };
     log.info("[dist] pipeline: layers {d}..{d} of {s} on the worker ({d} MiB free of {d}), the other {d} here ({d} MiB free)\n", .{ r[0], r[1], std.fs.path.basename(self.model), self.worker().hello.avail_mib, self.worker().hello.total_mib, n - (r[1] - r[0]), mine });
-    const pl = dsv41PipelinePlan(config, self.remote.?);
+    const pl: Plan = .{ .mode = .pipeline, .span = self.remote.?, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts) };
     self.plan_id = try pl.send(&self.link, model_dir);
     self.planned = true;
     dsv41_mod.clusterHooks().pair_exchange = &dsv41Exchange;
@@ -1975,7 +1959,7 @@ fn noteRoundTrip(us: i64) void {
 
 /// What a worker loads DeepSeek-V4.1 with: its part (`config`), and rank 0's choices for the group from its plan.
 fn dsv41WorkerOpts(config: *const model_mod.ModelConfig, pl: Plan, dir: []const u8) dsv41_mod.InitOpts {
-    return .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tp_sum = @enumFromInt(pl.sum), .head_8bit = pl.head8, .pack_scales = pl.pack_scales, .tp_moe_rows = pl.moe_rows, .pack_dir = if (pl.mode == .tensor) dir else null };
+    return .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tp_sum = @enumFromInt(pl.sum), .head_8bit = pl.head8, .tp_moe_rows = pl.moe_rows, .pack_dir = if (pl.mode == .tensor) dir else null };
 }
 
 /// Worker, DeepSeek-V4.1: its run of layers (`pl.span`) and one step per OP_DSV41, or the whole model on its half of
@@ -4026,73 +4010,13 @@ test "dist N-rank: a plan kept past a failed load refuses a load that wants othe
 test "dist: rank 0's DeepSeek-V4.1 tensor plan carries the fused MoE cap its own load runs, and a worker loads with it" {
     const t = std.testing;
     const c: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .num_hidden_layers = 8, .hidden_size = 64, .num_experts = 4 };
+    const pl = try dsv41TensorPlan(&c, true);
+    try t.expectEqual(@as(u8, @intCast(dsv41_mod.tpMoeRowsWanted())), pl.moe_rows);
     const id: u64 = 0x1234_5678_9abc_def0;
-    var got_on: Plan = undefined;
-    var got_pipe_on: Plan = undefined;
-    {
-        const on = env.override(.MLX_SERVE_DSV41_PACK_SCALES, null);
-        defer on.restore();
-        const pl = try dsv41TensorPlan(&c, true);
-        try t.expect(pl.pack_scales);
-        try t.expectEqual(@as(i32, 0), pl.idMsg(id)[7]);
-        try t.expectEqual(@as(u8, @intCast(dsv41_mod.tpMoeRowsWanted())), pl.moe_rows);
-        got_on = try Plan.parse(pl.msg(4));
-        try t.expectEqual(id, try got_on.takeIdMsg(pl.idMsg(id)));
-        try t.expect(got_on.moe_rows == pl.moe_rows and got_on.stages and got_on.sum == pl.sum and got_on.head8 == pl.head8 and got_on.pack_scales and !got_on.prefill_overlap);
-        try t.expectEqual(@as(usize, pl.moe_rows), dsv41WorkerOpts(&c, got_on, "/m/V41").tp_moe_rows.?);
-        try t.expect(dsv41WorkerOpts(&c, got_on, "/m/V41").pack_scales.?);
-        var pl_ov = pl;
-        pl_ov.prefill_overlap = true;
-        const ov_msg = pl_ov.idMsg(id);
-        try t.expectEqual(@as(i32, 1), ov_msg[7]);
-        var got_ov = try Plan.parse(pl_ov.msg(4));
-        _ = try got_ov.takeIdMsg(ov_msg);
-        try t.expect(got_ov.pack_scales and got_ov.prefill_overlap);
-        const pl_pipe_on = dsv41PipelinePlan(&c, .{ .start = 4, .end = 8, .total = 8 });
-        try t.expect(pl_pipe_on.pack_scales);
-        try t.expectEqual(@as(i32, 0), pl_pipe_on.idMsg(id)[7]);
-        got_pipe_on = try Plan.parse(pl_pipe_on.msg(2));
-        _ = try got_pipe_on.takeIdMsg(pl_pipe_on.idMsg(id));
-        try t.expect(got_pipe_on.pack_scales);
-    }
-    // Bar: word 7 pins literal bit 0 (prefill_overlap) and bit 1 (!pack_scales) across all 4 states (0..3), overrides worker env both ways, and rejects -1/4.
-    var got_raw: Plan = undefined;
-    var got_pipe: Plan = undefined;
-    {
-        const raw = env.override(.MLX_SERVE_DSV41_PACK_SCALES, "0");
-        defer raw.restore();
-        const pl_raw = try dsv41TensorPlan(&c, false);
-        try t.expect(!pl_raw.pack_scales);
-        const raw_msg = pl_raw.idMsg(id);
-        try t.expectEqual(@as(i32, 2), raw_msg[7]);
-        got_raw = try Plan.parse(pl_raw.msg(4));
-        _ = try got_raw.takeIdMsg(raw_msg);
-        try t.expect(!got_raw.pack_scales and !got_raw.prefill_overlap);
-        var pl_both = pl_raw;
-        pl_both.prefill_overlap = true;
-        const both_msg = pl_both.idMsg(id);
-        try t.expectEqual(@as(i32, 3), both_msg[7]);
-        var got_both = try Plan.parse(pl_both.msg(4));
-        _ = try got_both.takeIdMsg(both_msg);
-        try t.expect(!got_both.pack_scales and got_both.prefill_overlap);
-        const pl_pipe = dsv41PipelinePlan(&c, .{ .start = 4, .end = 8, .total = 8 });
-        const pipe_msg = pl_pipe.idMsg(id);
-        try t.expectEqual(@as(i32, 2), pipe_msg[7]);
-        got_pipe = try Plan.parse(pl_pipe.msg(2));
-        _ = try got_pipe.takeIdMsg(pipe_msg);
-        try t.expect(!got_pipe.pack_scales);
-        try t.expect(dsv41WorkerOpts(&c, got_on, "/m/V41").pack_scales.?);
-        try t.expect(dsv41WorkerOpts(&c, got_pipe_on, "/m/V41").pack_scales.?);
-        var bad = raw_msg;
-        for ([_]i32{ -1, 4 }) |v| {
-            bad[7] = v;
-            try t.expectError(error.DistBadMessage, got_raw.takeIdMsg(bad));
-        }
-    }
-    const conflict = env.override(.MLX_SERVE_DSV41_PACK_SCALES, "1");
-    defer conflict.restore();
-    try t.expect(!dsv41WorkerOpts(&c, got_raw, "/m/V41").pack_scales.?);
-    try t.expect(!dsv41WorkerOpts(&c, got_pipe, "/m/V41").pack_scales.?);
+    var got = try Plan.parse(pl.msg(4));
+    try t.expectEqual(id, try got.takeIdMsg(pl.idMsg(id)));
+    try t.expect(got.moe_rows == pl.moe_rows and got.stages and got.sum == pl.sum and got.head8 == pl.head8);
+    try t.expectEqual(@as(usize, pl.moe_rows), dsv41WorkerOpts(&c, got, "/m/V41").tp_moe_rows.?);
 }
 
 test "dist: a worker runs rank 0's fused MoE cap over its own; a cap past its launches and an older peer are refused" {
