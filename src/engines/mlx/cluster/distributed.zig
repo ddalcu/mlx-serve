@@ -775,11 +775,15 @@ const Plan = struct {
     }
 };
 
-/// Hash the config and each weight file's path and original size so a tensor rank can pair with a whole copy.
+/// Hash the config (`config.json`, or `params.json` for a raw release) and each weight file's path and original size so a tensor rank can pair with a whole copy.
 fn modelIdentity(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !u64 {
     var dir = try std.Io.Dir.cwd().openDir(io, model_dir, .{ .iterate = true });
     defer dir.close(io);
-    const cfg = try dir.readFileAlloc(io, "config.json", allocator, .limited(16 * 1024 * 1024));
+    const limit: std.Io.Limit = .limited(16 * 1024 * 1024);
+    const cfg = dir.readFileAlloc(io, "config.json", allocator, limit) catch |err| switch (err) {
+        error.FileNotFound => try dir.readFileAlloc(io, "params.json", allocator, limit),
+        else => return err,
+    };
     defer allocator.free(cfg);
     var id = std.hash.Wyhash.hash(0, cfg);
     var walker = try dir.walk(allocator);
@@ -4526,6 +4530,24 @@ test "dist N-rank: Qwen4 stays in lockstep after the host applies its expert sha
         try std.testing.expect(lockstepTensor(&q, size));
         if (size != 2) try std.testing.expect(!lockstepTensor(&q, 2));
     }
+}
+
+test "dist: raw releases pair only with the same params.json and weight sizes" {
+    const io = std.testing.io;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "params.json", .data = "nano" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = "abc" });
+    const id = try modelIdentity(io, a, path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = "abcd" });
+    try std.testing.expect(id != try modelIdentity(io, a, path));
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = "abc" });
+    try std.testing.expectEqual(id, try modelIdentity(io, a, path));
+    try tmp.dir.writeFile(io, .{ .sub_path = "params.json", .data = "flash" });
+    try std.testing.expect(id != try modelIdentity(io, a, path));
 }
 
 test "dist: prefill overlap follows rank zero's tensor pair plan" {

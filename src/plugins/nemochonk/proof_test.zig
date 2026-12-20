@@ -2241,12 +2241,17 @@ test "nemochonk mlx-lm layout: an MTP head named `mtp.layer.*` drafts as the con
 }
 
 fn prefillLogits(a: std.mem.Allocator, model: *anyopaque, nblocks: u32, tokens: []const u32) ![]f32 {
+    return stepOutputs(a, model, nblocks, .prefill, tokens, null);
+}
+
+fn stepOutputs(a: std.mem.Allocator, model: *anyopaque, nblocks: u32, mode: abi.Mode, tokens: []const u32, hidden: ?*[]f32) ![]f32 {
     var c = try test_cache.TestCache.init(a, nblocks);
     defer c.deinit();
     var out: abi.ForwardOut = .{};
     try testing.expect(plugin_mod.table.forward(model, &.{
-        .mode = .prefill,
+        .mode = mode,
         .logits = .all_rows,
+        .want_hidden = hidden != null,
         .rows = @intCast(tokens.len),
         .tokens = .of(tokens),
         .slots = .of(&.{1}),
@@ -2254,6 +2259,7 @@ fn prefillLogits(a: std.mem.Allocator, model: *anyopaque, nblocks: u32, tokens: 
         .caches = .of(&.{c.handle()}),
         .cache_ops = &test_cache.ops,
     }, &out).isOk());
+    if (hidden) |dst| dst.* = try conformance.consumeF32(a, out.hidden);
     return conformance.consumeF32(a, out.logits);
 }
 
@@ -3024,13 +3030,233 @@ test "nemochonk CUDA: dense SDPA rows stay aligned after a five-way DSA projecti
         const cfg: config.Config = .{ .num_attention_heads = @intCast(heads), .dsa_index_heads = @intCast(idx) };
         var picks = [_]?Array{ null, null };
         var parts: [2]Array = undefined;
-        const out = try @import("dsa.zig").forward(&sc, &cfg, .{ .mixer = .dsa, .dsa_sharing = .full }, &w, x, &test_cache.ops, &.{ left.handle(), right.handle() }, 0, &.{ 0, 0 }, &picks, &parts);
+        const out = try @import("dsa.zig").forward(&sc, &cfg, .{ .mixer = .dsa, .dsa_sharing = .full }, &w, x, &test_cache.ops, &.{ left.handle(), right.handle() }, 0, &.{ 0, 0 }, &picks, &parts, false);
         for ([_]Array{ left.layers[0].v, right.layers[0].v }) |v| {
             try mlx.check(mlx.mlx_array_eval(v));
             try testing.expectEqual(0, (mlx.mlx_array_strides(v)[2] * mlx.mlx_array_itemsize(v)) % 16);
         }
         try mlx.check(mlx.mlx_array_eval(out));
     }
+}
+
+const MockGroup = @import("../../sdk/bases/tp_test.zig").MockGroup;
+
+fn tensorPack(a: std.mem.Allocator, comptime format: plugin_mod.FixtureFormat) !conformance.Loaded {
+    return conformance.Loaded.open(testing.io, a, "nemochonk", &plugin_mod.table, try plugin_mod.fixtureWith(a, 1, format));
+}
+
+fn tensorLoad(pack: *const conformance.Loaded, ops: *const abi.DistOps, fused: ?[]const u8) !*plugin_mod.Model {
+    var res = Resident.adopt(try loadWeightsOpt(testing.io, testing.allocator, pack.staged.path, .{}));
+    defer res.deinit();
+    if (fused) |key| try res.weights.put(key, mlx.mlx_array_new_int(1));
+    var ctx: abi.LoadCtx = .{ .model_dir = .of(pack.staged.path), .dir = &pack.staged.dir, .parsed = &pack.parsed, .stream_kind = .cpu };
+    ctx.stream.ctx = pack.stream.ctx;
+    ctx.weights = &res.source();
+    ctx.dist = ops;
+    return plugin_mod.loadModel(&ctx);
+}
+
+fn expectContiguousRows(a: Array, s: mlx.mlx_stream) !void {
+    try mlx.check(mlx.mlx_array_eval(a));
+    const shape = mlx.getShape(a);
+    const strides = mlx.mlx_array_strides(a);
+    var stride: usize = 1;
+    var i = shape.len;
+    while (i > 0) {
+        i -= 1;
+        if (shape[i] > 1) try testing.expectEqual(stride, strides[i]);
+        stride *= @intCast(shape[i]);
+    }
+
+    // A row-contiguous read must reuse the cut's buffer.
+    var rows = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(rows);
+    try mlx.check(mlx.mlx_contiguous(&rows, a, false, s));
+    try mlx.check(mlx.mlx_array_eval(rows));
+    const data = mlx.mlx_array_data_uint8(a) orelse return error.NoData;
+    try testing.expectEqual(data, mlx.mlx_array_data_uint8(rows) orelse return error.NoData);
+}
+
+test "nemochonk tensor: every weight slice matches the whole pack bit for bit at 2 and 4 ranks" {
+    try expectTensorSlices(.mxfp4);
+    try expectTensorSlices(.bf16_mxfp4);
+}
+
+fn expectTensorSlices(comptime format: plugin_mod.FixtureFormat) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try tensorPack(arena.allocator(), format);
+    defer pack.close();
+    const ref: *plugin_mod.Model = @ptrCast(@alignCast(pack.model));
+    const a = ref.w.blocks[0];
+    const b = ref.w.blocks[1];
+    const g = a.mixer.gdp;
+    const e = b.ffn.moe;
+    for ([_]u32{ 2, 4 }) |n| {
+        var group: MockGroup = undefined;
+        group.init(n, pack.stream);
+        defer group.deinit();
+        for (0..n) |r| {
+            const m = try tensorLoad(&pack, &group.distOps(@intCast(r)), null);
+            defer plugin_mod.table.unload(m);
+            var sc = Scope.init(testing.allocator, pack.stream);
+            defer sc.deinit();
+            const x = m.w.blocks[0];
+            const y = m.w.blocks[1];
+            const h = x.mixer.gdp;
+            const f = y.ffn.moe;
+            for ([_]Array{ f.w1.w, f.w1.s, f.w2.w, f.w2.s }) |bank|
+                try expectContiguousRows(bank, pack.stream);
+            // Linear.partial reads the stored [out, in] rows through the transpose.
+            for ([_]Array{ h.wo.w, y.mixer.dsa.wo.w, x.ffn.dense.w2.w, f.shared.?.w2.w }) |w|
+                try expectContiguousRows(try sc.transpose(w, &.{ 1, 0 }), pack.stream);
+            const widths = [_]c_int{ 128, 384, 192, 64, 4, 12 }; // q, k, v, gate, decay, beta
+            const Cut = struct { Array, Array, usize, []const c_int };
+            for ([_]Cut{
+                .{ a.ffn.dense.w1.w, x.ffn.dense.w1.w, 1, &.{} },                .{ a.ffn.dense.w2.w, x.ffn.dense.w2.w, 0, &.{} },
+                .{ e.shared.?.w1.w, f.shared.?.w1.w, 1, &.{} },                  .{ e.shared.?.w2.w, f.shared.?.w2.w, 0, &.{} },
+                .{ e.w1.w, f.w1.w, 1, &.{} },                                    .{ e.w1.s, f.w1.s, 1, &.{} },
+                .{ e.w2.w, f.w2.w, 2, &.{} },                                    .{ e.w2.s, f.w2.s, 2, &.{} },
+                .{ g.in_proj.w, h.in_proj.w, 1, &widths },                       .{ g.conv_w_f32, h.conv_w_f32, 0, widths[0..3] },
+                .{ g.exp_a, h.exp_a, 0, &.{} },                                  .{ g.dt_bias, h.dt_bias, 0, &.{} },
+                .{ g.o_norm_f32, h.o_norm_f32, 2, &.{} },                        .{ g.wo.w, h.wo.w, 0, &.{} },
+                .{ b.mixer.dsa.qkv_proj.w, y.mixer.dsa.qkv_proj.w, 1, &.{128} }, .{ b.mixer.dsa.wo.w, y.mixer.dsa.wo.w, 0, &.{} },
+                .{ ref.w.lm_head.w, m.w.lm_head.w, 0, &.{} },
+            }) |cut| {
+                const whole, const local, const axis, const parts = cut;
+                const end = mlx.getShape(whole)[axis];
+                var start: c_int = 0;
+                var slices: [7]Array = undefined;
+                const spans: []const c_int = if (parts.len == 0) &.{end} else parts;
+                for (spans, 0..) |width, i| {
+                    const len = @divExact(width, @as(c_int, @intCast(n)));
+                    const lo = start + len * @as(c_int, @intCast(r));
+                    slices[i] = try sc.slice(whole, axis, lo, lo + len);
+                    start += width;
+                }
+                if (start < end) slices[spans.len] = try sc.slice(whole, axis, start, end);
+                try @import("../../mlx/ops.zig").expectBitEqual(local, try sc.concat(slices[0 .. spans.len + @intFromBool(start < end)], @intCast(axis)));
+            }
+            try testing.expect((plugin_mod.table.dist orelse return error.MissingTensorSupport).supportsTensor(&pack.parsed, n));
+        }
+    }
+}
+
+fn tensorStep(a: std.mem.Allocator, pack: *const conformance.Loaded, comptime n: u32, comptime ids: []const u32) ![2][]f32 {
+    try testing.expect(plugin_mod.table.dist != null);
+    const Step = struct {
+        fn run(group: *MockGroup, rank: u32, model: *plugin_mod.Model, alloc: std.mem.Allocator, result: *[2][]f32) void {
+            if (!group.enter(rank)) return;
+            defer group.leave(rank);
+            const saved = model.s;
+            model.s = mlx.mlx_default_cpu_stream_new();
+            defer model.s = saved;
+            defer _ = mlx.mlx_stream_free(model.s);
+            result[0] = stepOutputs(alloc, model, model.cfg.num_blocks, if (ids.len == 1) .decode else .prefill, ids, &result[1]) catch return group.abort();
+        }
+    };
+    var group: MockGroup = undefined;
+    group.init(n, pack.stream);
+    defer group.deinit();
+    var models: [n]?*plugin_mod.Model = @splat(null);
+    defer for (models) |m| {
+        if (m) |ptr| plugin_mod.table.unload(ptr);
+    };
+    for (&models, 0..) |*m, r| m.* = try tensorLoad(pack, &group.distOps(@intCast(r)), null);
+    var outputs: [n][2][]f32 = undefined;
+    var threads: [n]std.Thread = undefined;
+    for (models, 0..) |m, r| {
+        threads[r] = std.Thread.spawn(.{}, Step.run, .{ &group, @as(u32, @intCast(r)), m.?, a, &outputs[r] }) catch |err| {
+            group.abort();
+            for (threads[0..r]) |th| th.join();
+            return err;
+        };
+    }
+    for (threads) |th| th.join();
+    try testing.expect(!group.aborted.load(.acquire));
+    try testing.expectEqual(5, group.collectives.load(.acquire));
+    for (outputs[0], 0..) |first, i| {
+        for (outputs[1..]) |out| try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(first), std.mem.sliceAsBytes(out[i]));
+    }
+    return outputs[0];
+}
+
+test "nemochonk tensor: four ranks agree bit for bit and match one device" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try tensorPack(a, .mxfp4);
+    defer pack.close();
+    const ids = &[_]u32{ 3, 17, 5, 42, 9 };
+    var want: [2][]f32 = undefined;
+    want[0] = try stepOutputs(a, pack.model, config.of(&pack.parsed).num_blocks, .prefill, ids, &want[1]);
+    for (try tensorStep(a, &pack, 4, ids), want) |first, whole| {
+        const stats = try cosineAndMaxDiff(first, whole);
+        try testing.expect(stats.max_diff <= 1e-4 and stats.rel_l2 <= 1e-6);
+    }
+}
+
+test "nemochonk tensor: BF16 decode rounds after summing 2 and 4 ranks" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try tensorPack(a, .bf16_mxfp4);
+    defer pack.close();
+    const m: *plugin_mod.Model = @ptrCast(@alignCast(pack.model));
+    try testing.expectEqual(.bfloat16, m.w.act_dtype);
+    const ids = &@as([17]u32, @splat(3));
+    var want: []f32 = undefined;
+    _ = try stepOutputs(a, pack.model, m.cfg.num_blocks, .decode, ids[0..1], &want);
+    // The first causal row of a wide prompt keeps the single-device projection bytes.
+    var prompt: []f32 = undefined;
+    _ = try stepOutputs(a, pack.model, m.cfg.num_blocks, .prefill, ids, &prompt);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(prompt[0..want.len]), std.mem.sliceAsBytes(want));
+
+    inline for (.{ 1, 16 }) |rows| {
+        const pair = (try tensorStep(a, &pack, 2, ids[0..rows]))[1];
+        const quad = (try tensorStep(a, &pack, 4, ids[0..rows]))[1];
+        inline for (.{ pair, quad }, .{ 2, 4 }) |hidden, n| {
+            var equal: usize = 0;
+            var max_ulp: u32 = 0;
+            for (hidden[0..want.len], want) |x, y| {
+                const xb: i32 = @bitCast(x);
+                const yb: i32 = @bitCast(y);
+                try testing.expect((xb ^ yb) >= 0);
+                equal += @intFromBool(xb == yb);
+                max_ulp = @max(max_ulp, @abs((xb >> 16) - (yb >> 16)));
+            }
+            errdefer std.debug.print("{d} rows, {d} ranks: {d}/{d} equal, max {d} BF16 ulp\n", .{ rows, n, equal, want.len, max_ulp });
+            try testing.expect(equal * 4 >= want.len * 3);
+            try testing.expect(max_ulp <= 8);
+        }
+        // Changing only the rank count reorders F32 sums, including the routed experts.
+        var same: usize = 0;
+        for (pair, quad) |x, y| same += @intFromBool(x == y);
+        try testing.expect(same * 10 >= pair.len * 9);
+    }
+}
+
+test "nemochonk tensor: refuse uneven and fused cuts and keep experts dense under memory pressure" {
+    const dist = plugin_mod.table.dist orelse return error.MissingTensorSupport;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try tensorPack(arena.allocator(), .mxfp4);
+    defer pack.close();
+    for ([_]u32{ 1, 3, 9 }) |n| try testing.expect(!dist.supportsTensor(&pack.parsed, n));
+    try testing.expect(!dist.supportsPipeline(&pack.parsed, 2));
+    var group: MockGroup = undefined;
+    group.init(4, pack.stream);
+    defer group.deinit();
+    var ops = group.distOps(0);
+    ops.world_size = 3;
+    try testing.expectError(error.DistShardUneven, tensorLoad(&pack, &ops, null));
+    ops.world_size = 4;
+    for ([_][]const u8{ "layers.0.self_attn.wqkv_gate.weight", "layers.2.self_attn.qkv_proj.weight" }) |key|
+        try testing.expectError(error.DistFusedPackUnsupported, tensorLoad(&pack, &ops, key));
+    var ctx: abi.LoadCtx = .{ .model_dir = .{}, .dir = &pack.staged.dir, .parsed = &pack.parsed, .memory_bound = true };
+    try testing.expect(weights_mod.shouldCompact(&ctx, .bfloat16));
+    ctx.dist = &ops;
+    try testing.expect(!weights_mod.shouldCompact(&ctx, .bfloat16));
 }
 
 test "nemochonk CUDA: direct BF16 head matches F32 logits and declines matrix products" {

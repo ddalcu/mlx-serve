@@ -16,6 +16,7 @@ const gather_qmm_nax = @import("../../sdk/blocks/moe/gather_qmm_nax.zig");
 const router_kernel = @import("../../sdk/blocks/moe/router_kernel.zig");
 const verify_kernels = @import("../../sdk/blocks/moe/verify_kernels.zig");
 const verifyQmmNaxAvailable = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
+const tp = @import("tp.zig");
 const compact = @import("compact.zig");
 const config = @import("config.zig");
 const weights = @import("weights.zig");
@@ -49,11 +50,17 @@ pub fn clampedRelu2(sc: *Scope, z: Array, clamp_scale: f32, out_dt: mlx.mlx_dtyp
     return kernels.clampedRelu2(sc, z, clamp_scale, out_dt);
 }
 
+fn expertActivation(sc: *Scope, h: Array, scale: f32, dtype: mlx.mlx_dtype, f32_parts: bool) !Array {
+    // Preserve the activation's rounding at both the clamp and the square.
+    const act = try clampedRelu2(sc, h, scale, dtype);
+    return if (f32_parts) sc.astype(act, .float32) else act;
+}
+
 /// Non-gated 2-layer Clamped-ReLU² FFN: `w2(clamped_relu2(w1(x), C))`.
-pub fn forwardDense(sc: *Scope, w: *const weights.DenseFfnWeights, x: Array, clamp_scale: f32) !Array {
+pub fn forwardDense(sc: *Scope, w: *const weights.DenseFfnWeights, x: Array, clamp_scale: f32, f32_parts: bool) !Array {
     const h = try w.w1.forward(sc, x);
     const act = try clampedRelu2(sc, h, clamp_scale, mlx.mlx_array_dtype(x));
-    return w.w2.forward(sc, act);
+    return w.w2.partial(sc, act, f32_parts);
 }
 
 const DenseBanks = struct { w1: weights.ExpertBank, w2: weights.ExpertBank };
@@ -187,18 +194,23 @@ pub fn forwardMoe(
     shortcut_in: Array,
     ffn_in: Array,
 ) !Array {
+    return forwardMoeRank(sc, cfg, w, shortcut_in, ffn_in, .{});
+}
+
+pub fn forwardMoeRank(sc: *Scope, cfg: *const config.Config, w: *const weights.MoeWeights, shortcut_in: Array, ffn_in: Array, rank: tp.Rank) !Array {
     const sh = mlx.getShape(shortcut_in);
     const b: c_int = sh[0];
     const t: c_int = sh[1];
     const h: c_int = sh[2];
     const n_tok: c_int = b * t;
     const act_dt = mlx.mlx_array_dtype(ffn_in);
+    const f32_parts = tp.f32Parts(rank, shortcut_in);
     const k: c_int = @intCast(cfg.num_experts_per_tok);
     const latent: c_int = @intCast(cfg.moe_latent_size);
 
     // 1. Shared expert on post-mixer `ffn_in`.
-    const shared_out: ?Array = if (w.shared) |*shw|
-        try forwardDense(sc, shw, ffn_in, cfg.activation_tanh_clamp_scale)
+    var shared_out: ?Array = if (w.shared) |*shw|
+        try forwardDense(sc, shw, ffn_in, cfg.activation_tanh_clamp_scale, f32_parts)
     else
         null;
 
@@ -213,7 +225,18 @@ pub fn forwardMoe(
     const z = try sc.reshape(try w.down_proj.forward(sc, shortcut_in), &.{ n_tok, latent }); // [N, latent]
 
     // 4. Weighted sum in FP32 -> latent RMSNorm -> up-projection.
-    const y_lat_f32 = try expertSum(sc, cfg, w, z, topk_ids, topk_w3, act_dt);
+    var y_lat_f32 = try expertSum(sc, cfg, w, z, topk_ids, topk_w3, act_dt, f32_parts);
+    // The latent norm needs the full sum. Carry the shared partial in the same collective.
+    if (rank.active()) {
+        if (shared_out) |shared| {
+            const flat = try sc.reshape(try sc.astype(shared, .float32), &.{ n_tok, h });
+            const both = try tp.sum(rank, sc, try sc.concat(&.{ flat, y_lat_f32 }, 1), null);
+            shared_out = try sc.reshape(try sc.astype(try sc.slice(both, 1, 0, h), act_dt), sh);
+            y_lat_f32 = try sc.slice(both, 1, h, h + latent);
+        } else {
+            y_lat_f32 = try tp.sum(rank, sc, y_lat_f32, null);
+        }
+    }
     const norm_dt = mlx.mlx_array_dtype(w.expert_norm);
     const y_lat = if (norm_dt == .float32) y_lat_f32 else try sc.astype(y_lat_f32, norm_dt);
     const y_normed = try sc.rms(y_lat, w.expert_norm, cfg.rms_norm_eps);
@@ -222,7 +245,7 @@ pub fn forwardMoe(
     return if (shared_out) |so| sc.add(routed_out, so) else routed_out;
 }
 
-fn expertSum(sc: *Scope, cfg: *const config.Config, w: *const weights.MoeWeights, z: Array, topk_ids: Array, topk_w3: Array, act_dt: mlx.mlx_dtype) !Array {
+fn expertSum(sc: *Scope, cfg: *const config.Config, w: *const weights.MoeWeights, z: Array, topk_ids: Array, topk_w3: Array, act_dt: mlx.mlx_dtype, f32_parts: bool) !Array {
     const n_tok = mlx.getShape(z)[0];
     const latent = mlx.getShape(z)[1];
     const k: c_int = @intCast(cfg.num_experts_per_tok);
@@ -249,7 +272,7 @@ fn expertSum(sc: *Scope, cfg: *const config.Config, w: *const weights.MoeWeights
         const x_rep = try sc.reshape(z, &.{ n_tok, 1, 1, latent });
         const mode: Gather = if (path == .picks) .picks else .unsorted;
         const h1 = try gatherBank(sc, x_rep, &bk.w1, topk_ids, mode);
-        const h1_act = try clampedRelu2(sc, h1, cfg.activation_tanh_clamp_scale, act_dt);
+        const h1_act = try expertActivation(sc, h1, cfg.activation_tanh_clamp_scale, act_dt, f32_parts);
         const y2 = try gatherBank(sc, h1_act, &bk.w2, topk_ids, mode);
         break :blk try sc.reshape(y2, &.{ n_tok, k, latent });
     } else blk: {
@@ -292,7 +315,9 @@ fn expertSum(sc: *Scope, cfg: *const config.Config, w: *const weights.MoeWeights
                     const runs = try gather_qmm_nax.scanTiles(sorted_ids, total, n_exp, kernels.EXPERT_RUN_ROWS, sc.s);
                     defer runs.deinit();
                     const h = (try kernels.mxExpertRuns(sc, z, &bk.w1, row_map, true, runs)) orelse return error.KernelDeclined;
-                    const act = try clampedRelu2(sc, h, cfg.activation_tanh_clamp_scale, act_dt);
+                    const act = try expertActivation(sc, h, cfg.activation_tanh_clamp_scale, act_dt, f32_parts);
+                    // Runs are BF16-only. MLX needs one [1, width] matrix per sorted expert id.
+                    if (f32_parts) break :sorted_mm try gatherBank(sc, try sc.reshape(act, &.{ total, 1, -1 }), &bk.w2, sorted_ids, .sorted);
                     break :sorted_mm (try kernels.mxExpertRuns(sc, act, &bk.w2, row_map, false, runs)) orelse return error.KernelDeclined;
                 }
                 const x_tok = try sc.reshape(z, &.{ n_tok, 1, latent });
@@ -306,7 +331,7 @@ fn expertSum(sc: *Scope, cfg: *const config.Config, w: *const weights.MoeWeights
                 }
                 if (try gather_qmm_nax.sortedGatherMappedPromptWithTiles(x_tok, row_map, bk.w1.w, bk.w1.s, bk.w1.b, sorted_ids, shared_tiles, shared_tiles_bm, bk.w1.bits, bk.w1.group_size, w1_mx, nax_avail, sc.s)) |h1_raw| {
                     const h1 = try sc.keep(h1_raw);
-                    const h1_act = try clampedRelu2(sc, h1, cfg.activation_tanh_clamp_scale, act_dt);
+                    const h1_act = try expertActivation(sc, h1, cfg.activation_tanh_clamp_scale, act_dt, f32_parts);
                     const y2_opt = if (bk.w2.s.ctx != null and (bk.w2.mode == .affine or bk.w2.mode.isFp4()))
                         try gather_qmm_nax.sortedGatherPromptWithTiles(h1_act, bk.w2.w, bk.w2.s, bk.w2.b, sorted_ids, shared_tiles, shared_tiles_bm, bk.w2.bits, bk.w2.group_size, bk.w2.mode.isFp4(), nax_avail, sc.s)
                     else
@@ -317,7 +342,7 @@ fn expertSum(sc: *Scope, cfg: *const config.Config, w: *const weights.MoeWeights
             var xs_raw = mlx.mlx_array_new();
             const x_sorted = try sc.reshape(try sc.res(mlx.mlx_take_axis(&xs_raw, z, tok_idx, 0, sc.s), &xs_raw), &.{ total, 1, latent });
             const h1 = try gatherBank(sc, x_sorted, &bk.w1, sorted_ids, .sorted);
-            const h1_act = try clampedRelu2(sc, h1, cfg.activation_tanh_clamp_scale, act_dt);
+            const h1_act = try expertActivation(sc, h1, cfg.activation_tanh_clamp_scale, act_dt, f32_parts);
             break :sorted_mm try gatherBank(sc, h1_act, &bk.w2, sorted_ids, .sorted);
         };
         const y_sorted = try sc.reshape(y_sorted_raw, &.{ total, latent });
@@ -472,7 +497,7 @@ test "nemochonk experts: decode requires matching MXFP4 g32 banks, BF16 rows and
     }
     const cfg: config.Config = .{ .num_experts = 4, .num_experts_per_tok = 4 };
     for ([_]c_int{ 1, 9, 32 }) |n| {
-        const y = try expertSum(&sc, &cfg, &w, try sc.zeros(&.{ n, 256 }, .bfloat16), try sc.zeros(&.{ n, 4 }, .uint32), try sc.zeros(&.{ n, 4, 1 }, .float32), .bfloat16);
+        const y = try expertSum(&sc, &cfg, &w, try sc.zeros(&.{ n, 256 }, .bfloat16), try sc.zeros(&.{ n, 4 }, .uint32), try sc.zeros(&.{ n, 4, 1 }, .float32), .bfloat16, false);
         try mlx.check(mlx.mlx_array_eval(y));
         try std.testing.expectEqualSlices(c_int, &.{ n, 256 }, mlx.getShape(y));
     }
@@ -507,7 +532,7 @@ test "nemochonk experts: a row's sum is the same bits alone and inside a 4, 9 or
             const id = try sc.keep(mlx.mlx_array_new_data(&ids, &.{ n, P }, 2, .uint32));
             const weight = try sc.astype(try sc.keep(try parity.testRandWeightBf16(rng, &.{ n, P, 1 }, s)), .float32);
             const before = kernels.expert_launches;
-            const step = try expertSum(&sc, &cfg, &w, z, id, weight, .bfloat16);
+            const step = try expertSum(&sc, &cfg, &w, z, id, weight, .bfloat16, false);
             try mlx.check(mlx.mlx_array_eval(step));
             try std.testing.expectEqual(before.picks + @as(usize, if (rows <= 8) 2 else 0), kernels.expert_launches.picks);
             try std.testing.expectEqual(before.runs + @as(usize, if (rows > 8 and rows <= 32) 2 else 0), kernels.expert_launches.runs);
@@ -523,10 +548,54 @@ test "nemochonk experts: a row's sum is the same bits alone and inside a 4, 9 or
                 const y = try gatherBank(&sc, act, &w.w2, picks, .unsorted);
                 const values = try sc.reshape(try sc.astype(y, .float32), &.{ 1, P, latent });
                 const want = try bytes(try sc.sumAxis(try sc.mul(values, scores), 1));
-                const alone = try expertSum(&sc, &cfg, &w, row, picks, scores, .bfloat16);
+                const alone = try expertSum(&sc, &cfg, &w, row, picks, scores, .bfloat16, false);
                 try std.testing.expectEqualSlices(u8, want, try bytes(alone));
                 try std.testing.expectEqualSlices(u8, want, try bytes(try sc.slice(step, 0, at, at + 1)));
             }
         };
     }
+}
+
+fn expectTensorExpertSum(s: mlx.mlx_stream) !void {
+    var sc = Scope.init(std.testing.allocator, s);
+    defer sc.deinit();
+    const cfg: config.Config = .{ .num_experts = 2, .num_experts_per_tok = 2 };
+    // Both activations round to one. The first expert's first output is 256.5, which BF16 would round to 256.
+    var codes: [2 * 256 * 32]u32 = @splat(0x22222222);
+    codes[0] = 0x22222223;
+    const scales: [2 * 256 * 8]u8 = @splat(127);
+    const bank: weights.ExpertBank = .{
+        .w = try sc.keep(mlx.mlx_array_new_data(&codes, &.{ 2, 256, 32 }, 3, .uint32)),
+        .s = try sc.keep(mlx.mlx_array_new_data(&scales, &.{ 2, 256, 8 }, 3, .uint8)),
+        .mode = .mxfp4,
+        .bits = 4,
+        .group_size = 32,
+    };
+    const w: weights.MoeWeights = .{ .w1 = bank, .w2 = bank };
+    const picks = try sc.keep(mlx.mlx_array_new_data(&[_]u32{ 1, 0 }, &.{2}, 1, .uint32));
+    var group: @import("../../sdk/bases/tp_test.zig").MockGroup = undefined;
+    group.init(2, s);
+    defer group.deinit();
+    for ([_]c_int{ 1, 8, 9, 16, 17 }) |n| {
+        const x = try sc.astype(try sc.broadcast(try sc.scalar(1.0 / 256.0), &.{ 1, n, 256 }), .bfloat16);
+        const z = try sc.reshape(x, &.{ n, 256 });
+        const ids = try sc.broadcast(picks, &.{ n, 2 });
+        const scores = try sc.broadcast(try sc.scalar(0.5), &.{ n, 2, 1 });
+        const y = try expertSum(&sc, &cfg, &w, z, ids, scores, .bfloat16, tp.f32Parts(group.tp(0), x));
+        const values = try @import("../../sdk/testing/parity.zig").hostF32(y);
+        for (0..@intCast(n)) |row| try std.testing.expectEqual(@as(f32, if (n <= 16) 256.25 else 256), values[row * 256]);
+    }
+}
+
+test "nemochonk tensor: MXFP4 w2 stays F32 through weighting on CPU" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    try expectTensorExpertSum(s);
+}
+
+test "nemochonk tensor: MXFP4 w2 stays F32 through weighting on Metal" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    try expectTensorExpertSum(s);
 }
