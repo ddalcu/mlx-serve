@@ -634,7 +634,8 @@ fn joinedPrefill(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const 
         const qp = self.quantParamsHinted(self.lm_head_w, self.lm_head_s, cfg.hidden_size);
         if (self.outsideLinear(self.lm_head_w) == null and qp.mode == .affine) {
             const lasts = try g.take(mix.mixed, idx, 1);
-            if (try @import("cuda_rows.zig").promptHead(&g, lasts, self.lm_head_w, self.lm_head_s, self.lm_head_b, qp.bits, qp.group_size)) |y| break :blk g.escape(y);
+            if (@import("cuda_rows.zig").canProjectLast(lasts, self.lm_head_w, self.lm_head_s, self.lm_head_b, qp.bits, qp.group_size))
+                break :blk try self.lmHeadProject(lasts);
         }
         // A different head keeps each prompt's native matrix product.
         for (0..n) |i| {

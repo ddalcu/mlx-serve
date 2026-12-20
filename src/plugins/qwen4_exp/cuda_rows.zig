@@ -199,24 +199,35 @@ pub const head_kernel: cuda.Kernel = .{
     .outputs = affine_kernel.outputs,
 };
 
-/// Only for the matrix-product prefill arm. No padded token rows.
-pub fn promptHead(g: *ops.Graph, x: Array, w: Array, sc: Array, bi: Array, bits: u32, group: u32) !?Array {
-    if (!cuda.enabled(g.s)) return null;
-    const name = "Qwen4 prompt head";
+fn declineHead(comptime reason: []const u8) bool {
+    _ = cuda.decline("Qwen4 prompt head", reason);
+    return false;
+}
+
+/// Check before dropping the other prompt states. A different layout needs the full sequence.
+pub fn canProjectLast(x: Array, w: Array, sc: Array, bi: Array, bits: u32, group: u32) bool {
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
     if (bits != 6 or (group != 32 and group != 64 and group != 128) or sc.ctx == null or bi.ctx == null)
-        return cuda.decline(name, "requires affine six-bit groups of 32, 64 or 128");
+        return declineHead("requires affine six-bit groups of 32, 64 or 128");
     if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .uint32 or mlx.mlx_array_dtype(sc) != .bfloat16 or mlx.mlx_array_dtype(bi) != .bfloat16)
-        return cuda.decline(name, "requires BF16 data and uint32 codes");
+        return declineHead("requires BF16 data and uint32 codes");
     if (xs.len != 3 or xs[0] != 1 or xs[1] < 1 or xs[1] > 65535 * 8 or ws.len != 2 or ws[0] <= 0 or @rem(ws[0], 16) != 0)
-        return cuda.decline(name, "requires [1, slots, K] and whole tiles of 16 words");
+        return declineHead("requires [1, slots, K] and whole tiles of 16 words");
     const gs: c_int = @intCast(group);
     const n = ws[0];
     const k = xs[2];
     if (k <= 0 or @rem(k, gs) != 0 or @as(i64, ws[1]) * 32 != @as(i64, k) * 6 or @as(i64, @max(2, xs[1])) * @max(n, k) > std.math.maxInt(c_int) or
         !std.mem.eql(c_int, mlx.getShape(sc), &.{ n, @divExact(k, gs) }) or !std.mem.eql(c_int, mlx.getShape(bi), mlx.getShape(sc)))
-        return cuda.decline(name, "inconsistent or oversized matrix");
+        return declineHead("inconsistent or oversized matrix");
+    return true;
+}
+
+pub fn promptHead(g: *ops.Graph, x: Array, w: Array, sc: Array, bi: Array, bits: u32, group: u32) !?Array {
+    if (!cuda.enabled(g.s) or !canProjectLast(x, w, sc, bi, bits, group)) return null;
+    const xs = mlx.getShape(x);
+    const n = mlx.getShape(w)[0];
+    const gs: c_int = @intCast(group);
     const y = try cuda.launchGraph(g, head_kernel, .{ x, w, sc, bi }, .{
         .{ .shape = &.{ 1, xs[1], n }, .dtype = .bfloat16 },
     }, .{ n * 2, @divTrunc(xs[1] + 7, 8), 1 }, .{ 128, 1, 1 }, &.{.{ "GROUP", gs }}, "[cuda] Qwen4 prompt head engaged\n", .{});

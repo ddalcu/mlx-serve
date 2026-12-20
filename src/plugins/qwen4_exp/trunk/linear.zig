@@ -43,6 +43,12 @@ pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc
         if (try qmv2.qmm(x, w, sc, bi, qp.bits, qp.group_size, true, false, self.s)) |y| return y;
     }
     const qm = @import("../../../sdk/blocks/linear/qmatmul.zig");
+    // Keep head postprocessing in lmHeadProject. Only the base projection uses the CUDA tile.
+    if (mlx.cudaAvailable() and self.cuda_prompts.count != 0 and w.ctx == self.lm_head_w.ctx and qp.mode == .affine) {
+        var g = @import("../../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+        defer g.deinit();
+        if (try @import("../cuda_rows.zig").promptHead(&g, x, w, sc, bi, qp.bits, qp.group_size)) |y| return g.escape(y);
+    }
     if (mlx.cudaAvailable() and self.cuda_slot_tokens != 0 and qp.mode == .affine and sc.ctx != null and bi.ctx != null) {
         const xs = mlx.getShape(x);
         if (xs.len == 3 and xs[0] > 1 and xs[0] <= MAX_BATCH_ROWS and xs[1] == self.cuda_slot_tokens) {
@@ -328,6 +334,7 @@ test "trunk qmatmul: a ternary 2-bit pack routes through qmv2; without the flag 
     xfm.s = s;
     xfm.bits_cache = .{};
     xfm.cuda_slot_tokens = 0;
+    xfm.cuda_prompts = .{};
     xfm.config = std.mem.zeroes(@TypeOf(xfm.config));
     xfm.config.quant_mode = .affine;
     xfm.config.quant_bits = 2;
