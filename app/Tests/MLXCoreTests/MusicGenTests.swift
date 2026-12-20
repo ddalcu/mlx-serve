@@ -655,6 +655,46 @@ final class CoverWeightsFetchTests: XCTestCase {
             .unavailableRemotely)
     }
 
+    /// The fetch's completion also fires when the transfer is cancelled, so
+    /// Cancel must stop the transfer AND keep that completion from starting
+    /// the job the user just stopped.
+    @MainActor
+    func testCancelStopsTheFetchAndNeverStartsTheJob() {
+        let service = MusicGenService()
+        var finish: (@MainActor () -> Void)?
+        var stopped = false, ran = false
+        service.fetchCoverWeights(start: { finish = $0 }, stop: { stopped = true }, then: { ran = true })
+        XCTAssertTrue(service.isRunning)
+        service.cancel()
+        finish?()
+        XCTAssertTrue(stopped)
+        XCTAssertFalse(ran)
+        XCTAssertEqual(service.phase, .idle)
+    }
+
+    @MainActor
+    func testAFinishedFetchStartsTheJob() {
+        let service = MusicGenService()
+        var finish: (@MainActor () -> Void)?
+        var ran = false
+        service.fetchCoverWeights(start: { finish = $0 }, stop: {}, then: { ran = true })
+        finish?()
+        XCTAssertTrue(ran)
+    }
+
+    /// A second Generate during the fetch joins the same transfer; only the
+    /// newest request may start a job, once.
+    @MainActor
+    func testANewerFetchSupersedesTheOlderOne() {
+        let service = MusicGenService()
+        var finishes: [@MainActor () -> Void] = []
+        var runs: [Int] = []
+        service.fetchCoverWeights(start: { finishes.append($0) }, stop: {}, then: { runs.append(1) })
+        service.fetchCoverWeights(start: { finishes.append($0) }, stop: {}, then: { runs.append(2) })
+        finishes.forEach { $0() }
+        XCTAssertEqual(runs, [2])
+    }
+
     func testAbsentPackDirIsNotAnOffer() {
         // Not installed at all — the model row's own Download button covers it;
         // offering one file into a pack that isn't there would fail.
