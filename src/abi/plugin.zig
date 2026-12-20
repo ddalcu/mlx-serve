@@ -1374,7 +1374,8 @@ pub const MediaHooks = extern struct {
     /// Times a transcript over its clip (16 kHz mono f32 `pcm`): `units` are its words in spoken order (a `<spk:N>` turn
     /// tag is a unit of its own); `activity` is the clip's `[frames][speakers]` 10 ms speaker probabilities (empty = no
     /// speaker information). Writes 3 values per unit into `out`, plugin-owned until the next call: a start and an end in
-    /// ms from the clip's start, and the speaker's column (`u32` max = none).
+    /// ms from the clip's start, and the speaker's column (`u32` max = none). An optional tail after all triples holds
+    /// one acoustic confidence per unit in thousandths (0..1000).
     word_times: ?*const fn (m: *anyopaque, pcm: Span(f32), units: Span(Str), activity: Span(f32), speakers: u32, out: *Span(u32)) callconv(.c) Verdict = null,
     /// Speaker activity over the clip: `speakers` and f32 probabilities [frames][speakers], one row per 10 ms into `out`
     /// (plugin-owned until the next call).

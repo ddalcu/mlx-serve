@@ -35,6 +35,7 @@ speaker-attributed and rich transcription, audio questions). Pack layout = mlx-a
   (`mtp_head.zig`, TensorFold's layout under `llm.mtp.`), loaded from the main pack's shards; `/v1/audio/transcriptions`
   decodes with it, chat uses it by the usual MTP rules. On CUDA, verify rows can round differently from serial decode.
 - Rewrite audio IDs for MTP history too. It gathers the shifted prompt independently of the trunk, even for one row.
+- Word `confidence` averages raw CTC log probabilities on the nonblank path and exponentiates before rounding to thousandths. No speaker prior or refined pauses.
 - Word times are the alignment of the transcript the model wrote: each word tokenizes alone with the pack's
   `alignment_tokenizer/`, a word is the CTC head's frames on the path (end capped `maximum_token_len`), then refined to the
   next onset or the speaker's segment end. The constants are the checkpoint's `ctc_timestamps.alignment_config` where it
