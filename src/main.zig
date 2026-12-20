@@ -148,8 +148,8 @@ fn printUsage(io: std.Io) void {
         \\                      [--ring] [--soak N | --soak-secs S] [--chain]
         \\  dist-cut <model_dir> (--in-place | --out <dir>) --rank R --size N [--stages]
         \\                      --in-place rewrites a copy of the pack.
-        \\                      --out writes one rank's pack to another directory,
-        \\                      leaving the source untouched. --stages cuts DSpark too.
+        \\                      --out writes one rank's pack to a new or empty
+        \\                      directory outside the source. --stages cuts DSpark too.
         \\  launch <agent>      Configure + launch a coding agent CLI against the
         \\                      local server (claude, pi, omp, opencode, codex,
         \\                      hermes, aider, zcode); starts the MLX-Serve app if the
@@ -769,7 +769,7 @@ pub fn main(init: std.process.Init) !void {
             @import("sdk/weights/dist_cut.zig").run(io, allocator, args[2..]) catch |err| {
                 if (err == error.Usage)
                     log.err("usage: mlx-serve dist-cut <model_dir> (--in-place | --out <dir>) --rank R --size N [--stages] (N >= 2, 0 <= R < N)\n" ++
-                        "--in-place rewrites the given directory, while --out writes the rank's pack elsewhere.\n", .{})
+                        "--in-place rewrites the given directory. --out requires a new or empty directory outside the source.\n", .{})
                 else
                     log.err("dist-cut failed: {s}\n", .{@errorName(err)});
                 std.process.exit(1);

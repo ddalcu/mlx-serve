@@ -311,8 +311,8 @@ fn inside(root: []const u8, path: []const u8) bool {
     return path.len == root.len or std.fs.path.isSep(root[root.len - 1]) or std.fs.path.isSep(path[root.len]);
 }
 
-fn openOutput(a: Allocator, io: Io, src: []const u8, parent: ?Io.Dir, path: []const u8, out: *Io.Writer) !Io.Dir {
-    const base = parent orelse Io.Dir.cwd();
+fn openOutput(a: Allocator, io: Io, src: []const u8, path: []const u8, out: *Io.Writer) !Io.Dir {
+    const base = Io.Dir.cwd();
     // A missing leaf must be checked through its real parent before mkdir, including symlinked parents.
     var missing = false;
     const resolved = base.realPathFileAlloc(io, path, a) catch |err| blk: {
@@ -325,12 +325,12 @@ fn openOutput(a: Allocator, io: Io, src: []const u8, parent: ?Io.Dir, path: []co
         return error.OutputInsideSource;
     }
     if (missing) try base.createDir(io, path, dir_mode);
-    const dir = try base.openDir(io, path, .{ .iterate = true, .follow_symlinks = parent == null });
+    const dir = try base.openDir(io, path, .{ .iterate = true });
     errdefer dir.close(io);
     var it = dir.iterate();
-    while (try it.next(io)) |entry| {
-        if ((entry.kind == .file or entry.kind == .sym_link) and std.mem.endsWith(u8, entry.name, ".cut.tmp"))
-            try dir.deleteFile(io, entry.name);
+    if (try it.next(io) != null) {
+        try out.print("--out {s} must be an empty directory\n", .{path});
+        return error.OutputNotEmpty;
     }
     return dir;
 }
@@ -389,11 +389,8 @@ fn cutDir(gpa: Allocator, io: Io, dir: Io.Dir, sh: Shard, out_dir: ?[]const u8, 
     defer if (dest) |d| d.close(io);
     for ([_]bool{ false, true }) |apply| {
         if (apply and out_dir != null) {
-            dest = try openOutput(a, io, src.?, null, out_dir.?, out);
-            for (subdirs.items) |path| {
-                const subdir = try openOutput(a, io, src.?, dest, path, out);
-                subdir.close(io);
-            }
+            dest = try openOutput(a, io, src.?, out_dir.?, out);
+            for (subdirs.items) |path| try dest.?.createDir(io, path, dir_mode);
         }
         for (files.items) |file| {
             const name = file.name;
@@ -850,40 +847,50 @@ test "dist-cut --out refuses the resolved source and its descendants before writ
         try testing.expectError(error.OutputInsideSource, testCut(tmp.dir, "src", path));
     }
     try testing.expectError(error.FileNotFound, testCut(tmp.dir, "src", "missing/new"));
-    try tmp.dir.createDir(testing.io, "out", .default_dir);
-    try tmp.dir.symLink(testing.io, "../src/engram", "out/engram", .{ .is_directory = true });
-    try testing.expectError(error.OutputInsideSource, testCut(tmp.dir, "src", "out"));
     try expectSameTree(tmp.dir, "before", "src", true);
 }
 
-test "dist-cut --out replaces stale temps and produces the same files on rerun" {
+test "dist-cut --out refuses a non-empty directory without changing any entries" {
+    const io = testing.io;
+    const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try outFixture(tmp.dir, "src");
+    for ([_][]const u8{ "before", "out" }) |name| {
+        const dir = try tmp.dir.createDirPathOpen(io, name, .{});
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = "config.json", .data = "keep" });
+        try dir.writeFile(io, .{ .sub_path = "one.safetensors.cut.tmp", .data = "partial" });
+    }
+    const src = try tmp.dir.realPathFileAlloc(io, "src", a);
+    defer a.free(src);
+    const dst = try tmp.dir.realPathFileAlloc(io, "out", a);
+    defer a.free(dst);
+    var out = Io.Writer.Allocating.init(a);
+    defer out.deinit();
+    try testing.expectError(error.OutputNotEmpty, runWithWriter(io, a, &.{ src, "--out", dst, "--rank", "1", "--size", "2" }, &out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), dst) != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "empty") != null);
+    try expectSameTree(tmp.dir, "before", "out", true);
+}
+
+test "dist-cut --out accepts an empty directory and copies an already cut rank" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try outFixture(tmp.dir, "src");
+    try tmp.dir.createDir(testing.io, "first", .default_dir);
     try testCut(tmp.dir, "src", "first");
-    try tmp.dir.createDirPath(testing.io, "out/engram");
-    for ([_][]const u8{ "out/one.safetensors.cut.tmp", "out/config.json.cut.tmp", "out/engram/old.cut.tmp" }) |path| {
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = path, .data = "partial" });
-    }
-    for (0..2) |_| {
-        try testCut(tmp.dir, "src", "out");
-        try expectSameTree(tmp.dir, "first", "out", true);
-    }
     try testCut(tmp.dir, "first", "same-rank");
     try expectSameTree(tmp.dir, "first", "same-rank", true);
 }
 
-test "dist-cut --out checks all headers before writing or deleting stale temps" {
+test "dist-cut --out checks all headers before creating the destination" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try outFixture(tmp.dir, "src");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/two.safetensors", .data = "bad" });
     try testing.expectError(error.EndOfStream, testCut(tmp.dir, "src", "out"));
     try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "out", .{}));
-    try tmp.dir.createDir(testing.io, "out", .default_dir);
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "out/config.json.cut.tmp", .data = "partial" });
-    try testing.expectError(error.EndOfStream, testCut(tmp.dir, "src", "out"));
-    try tmp.dir.access(testing.io, "out/config.json.cut.tmp", .{});
 }
 
 test "dist-cut --out refuses an indexed shard symlink outside the source" {
