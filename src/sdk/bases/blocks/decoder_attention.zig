@@ -136,6 +136,12 @@ pub fn DecoderAttention(comptime opts: Options) type {
         pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
             if (c.mode == .batched_rows) return batchedForward(w, c, x);
             if (c.caches.len == 0) return embedBatchForward(w, c, x);
+            const y = try w.o.forward(c.g, try beforeOutput(w, c, x));
+            return if (w.tp_sharded and c.tp.active()) c.tp.allSum(c.g, y) else y;
+        }
+
+        /// The cached slot's rows before o_proj. KV append and causal attention stay whole across a row split.
+        pub fn beforeOutput(w: *const Weights, c: *Ctx, x: Array) !Array {
             const g = c.g;
             const geo = &w.geo;
             const s = c.rows;
@@ -253,8 +259,7 @@ pub fn DecoderAttention(comptime opts: Options) type {
             }
             const flat = try g.mergeHeads(out.?);
             const g_pre: Array = if (opts.gate != .none and fused_rows and w.qkv.widths[3] != 0) try w.qkv.part(g, all, 3) else .{};
-            const y = try w.o.forward(g, try outGate(w, g, x, flat, g_pre));
-            return if (w.tp_sharded and c.tp.active()) c.tp.allSum(g, y) else y;
+            return outGate(w, g, x, flat, g_pre);
         }
 
         /// A decoder embedder's padded batch `[N, S]` (no cache, every sequence from position 0): causal over its own

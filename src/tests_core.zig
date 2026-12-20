@@ -157,6 +157,7 @@ test {
     _ = @import("engines/ane/qwen35.zig");
     _ = @import("engines/ane/rt.zig");
     _ = @import("engines/mlx/cluster/distributed.zig");
+    _ = @import("engines/mlx/cluster/overlap_test.zig");
     _ = @import("host/media_jobs/plugin/http.zig");
     _ = @import("host/http/multipart.zig");
     _ = @import("host/media_jobs/gen.zig");

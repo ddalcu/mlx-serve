@@ -1424,6 +1424,17 @@ pub const DistOps = extern struct {
     all_sum: *const fn (ctx: ?*anyopaque, x: Array, out: *Array) callconv(.c) Verdict,
     /// Concatenates every rank's `x` on axis 0 in rank order; returns a new owned `Array` reference in `out`.
     all_gather: *const fn (ctx: ?*anyopaque, x: Array, out: *Array) callconv(.c) Verdict,
+    /// Calls produce twice in row order, starting each sum immediately. On success out receives two owned
+    /// references on stream. The producer lends each partial until the call returns.
+    prefill_halves: ?*const fn (d: *const DistOps, stream: Stream, rows: u32, ctx: *anyopaque, produce: Producer, out: [*]Array) callconv(.c) Verdict = null,
+
+    pub const Producer = *const fn (ctx: *anyopaque, lo: u32, hi: u32, partial: *Array) callconv(.c) Verdict;
+
+    /// A table copied from an older host ends after all_gather.
+    pub fn copy(d: *const DistOps) DistOps {
+        if (d.size >= @sizeOf(DistOps)) return d.*;
+        return .{ .ctx = d.ctx, .rank = d.rank, .world_size = d.world_size, .all_sum = d.all_sum, .all_gather = d.all_gather };
+    }
 };
 
 pub const DistHooks = extern struct {
