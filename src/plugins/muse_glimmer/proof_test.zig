@@ -8,6 +8,7 @@ const plugin = @import("plugin.zig");
 const both = @import("../../engines/mlx/plugin/both.zig");
 const plugin_config = @import("../../engines/mlx/plugin/config.zig");
 const driver = @import("../../engines/mlx/plugin/driver.zig");
+const sliding_ring = @import("../../sdk/config/sliding_ring.zig");
 const model = @import("../../sdk/config/model.zig");
 const fixture = @import("../../sdk/bases/proof/fixture.zig");
 const ops = @import("../../mlx/ops.zig");
@@ -50,11 +51,15 @@ fn writePack(p: *fixture.Pack, prefix: []const u8, q: bool) !void {
 }
 
 fn writePackAt(p: *fixture.Pack, prefix: []const u8, q: bool, comptime h: c_int, comptime vocab: c_int) !void {
+    return writePackHead(p, prefix, "lm_head", q, h, vocab);
+}
+
+fn writePackHead(p: *fixture.Pack, prefix: []const u8, head: []const u8, q: bool, comptime h: c_int, comptime vocab: c_int) !void {
     var buf: [160]u8 = undefined;
     var nb: [96]u8 = undefined;
     try p.weight(try std.fmt.bufPrint(&nb, "{s}.embed_tokens", .{prefix}), vocab, h, q);
     try p.norm(try std.fmt.bufPrint(&nb, "{s}.norm.weight", .{prefix}), h);
-    try p.weight("lm_head", vocab, h, q);
+    try p.weight(head, vocab, h, q);
     for (0..4) |i| {
         for ([_][]const u8{ "input_layernorm.weight", "post_attention_layernorm.weight", "pre_feedforward_layernorm.weight", "post_feedforward_layernorm.weight" }) |n|
             try p.norm(try at(&buf, prefix, i, n), h);
@@ -72,7 +77,6 @@ fn writePackAt(p: *fixture.Pack, prefix: []const u8, q: bool, comptime h: c_int,
 fn case(comptime nested: bool, comptime quantized: bool, comptime seed: u64) !void {
     return caseOn(nested, quantized, seed, false);
 }
-
 
 fn openCase(p: *fixture.Pack, json: []const u8, comptime legacy_config: bool, comptime seed: u64) !both.Both {
     const name = std.fmt.comptimePrint("fixtures/{x}{s}.tape", .{ seed, if (legacy_config) "-lc" else "" });
@@ -98,11 +102,40 @@ test "muse_glimmer plugin: a 4-bit pack under a text_config is bit-equal to the 
     try case(true, true, 0x3e5e);
 }
 
+test "muse_glimmer plugin: an mlx-vlm pack (language_model.model.*, either head name) is bit-equal to the legacy forward" {
+    // mlx-vlm's converter nests the trunk as `language_model.model.*`, the head bare or as `language_model.lm_head`
+    // (the 1.5 MLX mirrors). Same seed and write order as the nested 4-bit case, so the same weights replay its tape.
+    for ([_][]const u8{ "lm_head", "language_model.lm_head" }) |head| {
+        var p = fixture.Pack.init(0x3e5e);
+        defer p.deinit();
+        try writePackHead(&p, "language_model.model", head, true, H, VOCAB);
+        var b = try openCase(&p, configJson(true, true), false, 0x3e5e);
+        defer b.close();
+        try b.expectSteps(&both.long_steps);
+        try b.expectGreedy();
+        try b.expectBatched();
+        try b.expectDone();
+    }
+}
+
 test "muse_glimmer plugin: a bf16 muse_glimmer_text pack is bit-equal to the legacy forward, batched too" {
     try case(false, false, 0x3e5f);
 }
 
 // ── a DFlash drafter (the `-assistant` sidecar) on the served trunk ──
+
+test "muse_glimmer plugin: sliding layers keep the declared ring, full layers the whole buffer" {
+    var p = fixture.Pack.init(0x5d1e);
+    defer p.deinit();
+    try writePack(&p, "model.language_model", true);
+    var b = try both.Both.openAs(&plugin.table, &p, configJson(true, true), false, .none);
+    defer b.close();
+    const m: *plugin.Loaded = @ptrCast(@alignCast(b.xfm.plugin.?.model));
+    for (m.base.weights.layers) |l| {
+        const w = l.mixer.inner.window;
+        try testing.expectEqual(if (w > 0) sliding_ring.rows(w) else 0, l.mixer.inner.ring);
+    }
+}
 
 test "muse_glimmer plugin: a DFlash drafter reads the bare table and head and emits the legacy stream" {
     const a = testing.allocator;

@@ -690,7 +690,8 @@ pub fn dsparkPlainPipelined(self: *Generator, allocator: std.mem.Allocator) !?Dr
 /// A DSpark request's round policy: `plain` is the model's own `dspark_plain`, seeded from this machine's first
 /// steps (`PlainCost.seeded`).
 pub fn dsparkPolicy(plain: dflash_policy.PlainCost, pin_rows: u32) DflashPol {
-    return .{ .calib = .{ .head = true }, .calib_tail = .{ .head = true }, .plain = plain, .pin_rows = pin_rows };
+    // A round keeps 1 token or several, so a short window reads a net-positive stretch as a loss: judge on the long average.
+    return .{ .calib = .{ .head = true }, .calib_tail = .{ .head = true }, .plain = plain, .pin_rows = pin_rows, .drafting = .{ .whole_block = true } };
 }
 
 /// A plain step's cost, learned per model: the next request starts from it instead of the prior.
@@ -1657,6 +1658,19 @@ test "dsparkPolicy: DSpark measures the plain step, a DFlash policy keeps the pr
     dflash.plain.sample(40);
     try testing.expectEqual(@as(f32, 40), dspark.plain.ms);
     try testing.expect(dflash.plain.ms < 25);
+}
+
+test "dsparkPolicy: bursty rounds that pay on average keep drafting at a cheap plain step" {
+    // Plain step 13.6 ms, a drafted round 19.3 ms keeping 1 or 3 tokens: 1.5 on average pays, a lone 1 does not.
+    const toks = [_]u32{ 1, 1, 1, 3, 1, 1, 3, 1, 1, 1, 3 };
+    var pol = dsparkPolicy(.{ .ms = 13.6 }, 0);
+    var next: usize = 0;
+    for (0..300) |_| {
+        if (!pol.drafting.shouldDraft()) continue;
+        pol.drafting.record(@as(f32, @floatFromInt(toks[next % toks.len])) * pol.plain.ms, 19.3);
+        next += 1;
+    }
+    try testing.expect(pol.drafting.skipped <= 20);
 }
 
 test "sizedCopyLen: failing copies trim to zero even with pin_rows set; DSV41_COPY_SIZE=0 verifies longest" {

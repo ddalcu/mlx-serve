@@ -163,6 +163,7 @@ test "inkling2 served: a greedy prompt that does not fit is refused as a sampled
     sch.pending = .empty;
     sch.cleanup_queue = .empty;
     sch.offloaded = .empty;
+    sch.gen_queue = .empty;
     sch.vision_queue = .empty;
     sch.embed_queue = .empty;
     sch.cache_export_queue = .empty;

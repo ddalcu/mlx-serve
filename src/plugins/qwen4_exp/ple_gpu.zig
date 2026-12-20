@@ -11,6 +11,7 @@ const qwen4 = @import("qwen4_exp.zig");
 const qwen4_ple = @import("ple_table.zig");
 const MAX_BATCH_ROWS = @import("../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS;
 const system = @import("../../sdk/util/system.zig");
+const crt = @import("../../sdk/util/crt.zig");
 const ModelConfig = @import("../../sdk/config/model.zig").ModelConfig;
 const kvBytesPerTokenAtBits = @import("../../sdk/bill/prefill.zig").kvBytesPerTokenAtBits;
 
@@ -98,11 +99,87 @@ pub const Table = struct {
     s_off: u64,
     b_off: u64,
     scale: f32 = 1.0,
+    /// The CUDA arm: the whole table copied into pinned host memory the kernel reads zero-copy
+    /// (`arr` is empty), with the rows' byte width.
+    pinned: ?[*]u8 = null,
+    row_bytes: u32 = 0,
 
     pub fn release(self: Table) void {
-        _ = mlx.mlx_array_free(self.arr);
+        if (self.pinned) |p| freePinned(p) else _ = mlx.mlx_array_free(self.arr);
     }
 };
+
+fn driver(comptime T: type, name: [*:0]const u8) ?T {
+    if (comptime @import("builtin").os.tag != .linux) return null;
+    const lib = std.c.dlopen("libcuda.so.1", .{ .LAZY = true }) orelse return null;
+    return @ptrCast(@alignCast(std.c.dlsym(lib, name) orelse return null));
+}
+
+/// `bytes` of page-locked host memory mapped into the device address space (CU_MEMHOSTALLOC_DEVICEMAP);
+/// under UVA the host address is the kernel's pointer.
+fn pinnedAlloc(bytes: usize) ?[*]u8 {
+    const f = driver(*const fn (*?*anyopaque, usize, c_uint) callconv(.c) c_int, "cuMemHostAlloc") orelse return null;
+    var p: ?*anyopaque = null;
+    if (f(&p, bytes, 2) != 0) return null;
+    return @ptrCast(p);
+}
+
+fn freePinned(p: [*]u8) void {
+    if (driver(*const fn (?*anyopaque) callconv(.c) c_int, "cuMemFreeHost")) |f| _ = f(p);
+}
+
+/// The CUDA arm's choice for a `table_bytes` table (`iq4nl`: the only layout its kernel reads). The pinned copy is RAM
+/// no gate gets back, and native Linux bills weights and prompts against that same RAM, so auto asks the Metal arm's test.
+pub fn chooseCudaArm(mode: Mode, iq4nl: bool, ram: u64, model_bytes: u64, table_bytes: u64, ctx_room: u64) Arm {
+    if (mode == .off) return .off;
+    if (!iq4nl) return .bits;
+    if (mode == .auto and !autoFits(ram, model_bytes, table_bytes, ctx_room)) return .auto_tight;
+    return .gpu;
+}
+
+/// The CUDA arm: an iq4_nl table (far larger than VRAM) copied once into pinned host memory, so the gather
+/// kernel hashes and reads rows on the GPU and a forward needs no host read of its token.
+fn loadCuda(table: *qwen4.NgramTable, mode: Mode, model_bytes: u64, ctx_room: u64) ?Table {
+    if (comptime @import("builtin").os.tag != .linux) {
+        log.info("[qwen4] ple gather: cpu (the CUDA gather pins its table through libcuda, Linux only)\n", .{});
+        return null;
+    }
+    const iq4nl = table.fmt == .ggml and table.ggml == .iq4_nl;
+    const bytes: usize = if (iq4nl) @intCast(table.rows * table.row_bytes) else 0;
+    switch (chooseCudaArm(mode, iq4nl, system.getTotalMemBytes(), model_bytes, bytes, ctx_room)) {
+        .gpu => {},
+        .off => {
+            log.info("[qwen4] ple gather: cpu (--no-ple-gpu)\n", .{});
+            return null;
+        },
+        .auto_tight => {
+            log.info("[qwen4] ple gather: cpu (auto: weights {d:.1} GB + pinned table {d:.1} GB + headroom {d:.0} GB + {d}k-token context {d:.1} GB vs RAM {d:.1} GB; --ple-gpu forces it)\n", .{ gb(model_bytes), gb(bytes), gb(HEADROOM), AUTO_CTX_TOKENS / 1024, gb(ctx_room), gb(system.getTotalMemBytes()) });
+            return null;
+        },
+        else => {
+            log.info("[qwen4] ple gather: cpu (the CUDA gather reads an iq4_nl GGUF table)\n", .{});
+            return null;
+        },
+    }
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const t0 = std.Io.Timestamp.now(io, .boot);
+    const p = pinnedAlloc(bytes) orelse {
+        log.warn("[qwen4] ple gather: cpu (pinning {d:.1} GB failed)\n", .{gb(bytes)});
+        return null;
+    };
+    var done: usize = 0;
+    while (done < bytes) {
+        const n = crt.pread(table.fd, p + done, @min(bytes - done, 64 << 20), @intCast(table.w_off + done));
+        if (n <= 0) {
+            freePinned(p);
+            log.warn("[qwen4] ple gather: cpu (reading the table failed)\n", .{});
+            return null;
+        }
+        done += @intCast(n);
+    }
+    log.info("[qwen4] ple gather: gpu (pinned {d:.1} GB iq4_nl table, copied in {d:.1} s)\n", .{ gb(bytes), @as(f64, @floatFromInt(t0.untilNow(io, .boot).nanoseconds)) / 1e9 });
+    return .{ .arr = .{ .ctx = null }, .w_off = 0, .s_off = 0, .b_off = 0, .pinned = p, .row_bytes = table.row_bytes };
+}
 
 /// What MLX's deleter unmaps. `armed` stays false until `wrap` proved the buffer is the
 /// mapping: MLX's copy fallback calls the deleter at once, while the host gather still reads it.
@@ -180,6 +257,7 @@ fn gb(bytes: u64) f64 {
 /// `model_bytes` the weights already resident. Null = the host gather. An embedded pack's
 /// shards are copied into one buffer, so the gate runs before anything is allocated.
 pub fn load(table: *qwen4.NgramTable, mode: Mode, model_bytes: u64, ctx_room: u64) ?Table {
+    if (mlx.cudaAvailable()) return loadCuda(table, mode, model_bytes, ctx_room);
     if (mlx.noGpuBackend() or !mlx.metalKernelsAvailable()) {
         log.info("[qwen4] ple gather: cpu (no Metal kernels: the GPU gather is one)\n", .{});
         return null;
@@ -226,6 +304,7 @@ pub fn load(table: *qwen4.NgramTable, mode: Mode, model_bytes: u64, ctx_room: u6
 }
 
 var kernel: ?mlx.mlx_fast_metal_kernel = null;
+var cuda_kernel: ?mlx.mlx_fast_cuda_kernel = null;
 
 pub const SOURCE = kernelSource("plugins/qwen4_exp/kernels/ple_gather.metal");
 pub const HEADER = @import("../../sdk/quant/fp4.zig").SCALE_HEADER ++ kernelSource("plugins/qwen4_exp/kernels/ple_gather_header.metal");
@@ -244,6 +323,20 @@ fn getKernel() !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
+fn getCudaKernel() !mlx.mlx_fast_cuda_kernel {
+    if (cuda_kernel) |k| return k;
+    const in_names = [_][*:0]const u8{ "ids", "prev", "params" };
+    const out_names = [_][*:0]const u8{"out"};
+    const ins = mlx.mlx_vector_string_new_data(&in_names, in_names.len);
+    defer _ = mlx.mlx_vector_string_free(ins);
+    const outs = mlx.mlx_vector_string_new_data(&out_names, out_names.len);
+    defer _ = mlx.mlx_vector_string_free(outs);
+    const k = mlx.mlx_fast_cuda_kernel_new("msv_ple_gather", ins, outs, kernelSource("plugins/qwen4_exp/kernels/ple_gather.cu"), "", true, 0);
+    if (k.ctx == null) return error.CudaKernelCompileFailed;
+    cuda_kernel = k;
+    return k;
+}
+
 /// `params` slots the kernel reads; the three tables sit at their `P_*` offsets.
 const P_MULT = 13;
 const P_VOCAB = P_MULT + qwen4.MAX_NGRAM_SIZE;
@@ -252,10 +345,12 @@ const P_SCALE = P_OFFSETS + qwen4.MAX_HEADS;
 const P_NVFP4 = P_SCALE + 1;
 const P_BATCH = P_NVFP4 + 1;
 const P_FP8 = P_BATCH + 1;
-pub const P_LEN = P_FP8 + 1;
+const P_ROWB = P_FP8 + 1;
+const P_PTR = P_ROWB + 1;
+pub const P_LEN = P_PTR + 1;
 comptime {
-    // ple_gather.metal reads these slots by literal.
-    std.debug.assert(P_VOCAB == 21 and P_OFFSETS == 53 and P_SCALE == 85 and P_NVFP4 == 86 and P_BATCH == 87 and P_FP8 == 88);
+    // ple_gather.metal and ple_gather.cu read these slots by literal.
+    std.debug.assert(P_VOCAB == 21 and P_OFFSETS == 53 and P_SCALE == 85 and P_NVFP4 == 86 and P_BATCH == 87 and P_FP8 == 88 and P_ROWB == 89 and P_PTR == 90);
 }
 
 /// The kernel's `params` for `batch` slots x `seq_len` ids per slot.
@@ -271,6 +366,8 @@ pub fn paramsBatched(tbl: Table, h: *const qwen4.NgramHash, t: *const qwen4.Ngra
     p[P_NVFP4] = if (t.fmt == .nvfp4) 1 else if (t.scale_f16) 2 else 0;
     p[P_BATCH] = @intCast(batch);
     p[P_FP8] = @intFromBool(t.fmt == .fp8);
+    p[P_ROWB] = tbl.row_bytes;
+    p[P_PTR] = if (tbl.pinned) |ptr| @intCast(@intFromPtr(ptr)) else 0;
     return p;
 }
 
@@ -303,17 +400,28 @@ pub fn embedBatched(s: mlx.mlx_stream, tbl: Table, h: *const qwen4.NgramHash, t:
     defer _ = mlx.mlx_array_free(ids_c);
     try mlx.check(mlx.mlx_contiguous(&ids_c, ids_i, false, s));
 
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const shape = [_]c_int{ @intCast(n), @intCast(width) };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, 2, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(n * width), 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-    const ins = mlx.mlx_vector_array_new_data(&.{ tbl.arr, ids_c, prev_arr, params_arr }, 4);
-    defer _ = mlx.mlx_vector_array_free(ins);
     var outs = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(outs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, try getKernel(), ins, cfg, s));
+    if (tbl.pinned != null) {
+        const cfg = mlx.mlx_fast_cuda_kernel_config_new();
+        defer _ = mlx.mlx_fast_cuda_kernel_config_free(cfg);
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(cfg, &shape, 2, .bfloat16));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(cfg, @intCast(n * width), 1, 1));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(cfg, 256, 1, 1));
+        const ins = mlx.mlx_vector_array_new_data(&.{ ids_c, prev_arr, params_arr }, 3);
+        defer _ = mlx.mlx_vector_array_free(ins);
+        try mlx.check(mlx.mlx_fast_cuda_kernel_apply(&outs, try getCudaKernel(), ins, cfg, s));
+    } else {
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, 2, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @intCast(n * width), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+        const ins = mlx.mlx_vector_array_new_data(&.{ tbl.arr, ids_c, prev_arr, params_arr }, 4);
+        defer _ = mlx.mlx_vector_array_free(ins);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, try getKernel(), ins, cfg, s));
+    }
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_vector_array_get(&out, outs, 0));
@@ -512,6 +620,21 @@ test "ple gpu: every shipped width dequantizes like the CPU gather" {
     }
 }
 
+test "ple gpu: the CUDA arm's pinned IQ4_NL table embeds bit-identical to the CPU gather" {
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    const h = try testHash(3, 8);
+    var fx = try qwen4.writeGgufTable(h.total_rows, 64, 11);
+    defer fx.deinit();
+    const tbl = loadCuda(&fx.table, .on, 0, 0) orelse return error.PinFailed;
+    defer tbl.release();
+    var prng = std.Random.DefaultPrng.init(12);
+    var ids: [2048]u32 = undefined;
+    randIds(prng.random(), &ids);
+    ids[5] = TEST_EOS;
+    const prev = [_]u32{ 17, TEST_EOS };
+    try expectArmsEqual(tbl, &h, &fx.table, &prev, &ids);
+}
+
 test "ple gpu: an 8192-token chunk that reaches the last table row matches the CPU gather" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const h = try testHash(3, 8);
@@ -661,6 +784,20 @@ test "ple gpu arm gate: --no-ple-gpu, a width the kernel lacks, a misaligned bas
     try testing.expectEqual(Arm.gpu, chooseArm(.on, 4, 16384 * 7, len, ram_tight));
     ram_tight.ram_total += 1;
     try testing.expectEqual(Arm.gpu, chooseArm(.auto, 4, 16384 * 7, len, ram_tight));
+}
+
+test "ple gpu CUDA arm gate: auto leaves the weights and a full context their RAM, --ple-gpu forces it" {
+    // Qwen4-35B-A3B UD-IQ2_XXS on a 30 GB box: 11 GB of weights, its 10.7 GB table, 5 GB of 256k-token KV.
+    const GB: u64 = 1 << 30;
+    const weights = 11 * GB;
+    const table = 11 * GB;
+    const ctx = 5 * GB;
+    try testing.expectEqual(Arm.auto_tight, chooseCudaArm(.auto, true, 30 * GB, weights, table, ctx));
+    try testing.expectEqual(Arm.gpu, chooseCudaArm(.on, true, 30 * GB, weights, table, ctx));
+    try testing.expectEqual(Arm.auto_tight, chooseCudaArm(.auto, true, weights + table + HEADROOM + ctx - 1, weights, table, ctx));
+    try testing.expectEqual(Arm.gpu, chooseCudaArm(.auto, true, weights + table + HEADROOM + ctx, weights, table, ctx));
+    try testing.expectEqual(Arm.off, chooseCudaArm(.off, true, 512 * GB, weights, table, ctx));
+    try testing.expectEqual(Arm.bits, chooseCudaArm(.on, false, 512 * GB, weights, table, ctx));
 }
 
 test "ple gpu autoCtxRoom: scales KV reserve with active --kv-quant bit width" {

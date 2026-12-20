@@ -45,6 +45,12 @@ Memory bills + admission:
   (`--warmup-full`), before it is marked ready; work it does only while warming (a record of first launches) stops
   there. A table built before the hook loads (`ModelTable.min_size`) and is never called. Guard: `plugin load: the
   ready hook reaches the model once`.
+- **A model that drops bytes after its load reports them** (`ModelTable.shed_bytes`, `driver.shedBytes`): the resident
+  floor is the shards less that (`measuredResident`), else a compacted pack sizes its chunk and context as its whole disk
+  bytes. A table built before the hook sheds none. Guard: `plugin load: the shed hook reports what the model holds`.
+- **A load that can trade speed for resident bytes asks `LoadCtx.memoryBound()`**: the driver sets it from the dense static
+  bill (`context.memoryBound`, `served_context.memoryBound`), not the remembered record, which a smaller layout sized.
+  Guard: `memoryBound: only a memory limit under the context the model is configured for binds`.
 - **A model may fold its prompt tail into the last chunk, on NAX only** (`Caps.folds_prompt_tail`, `foldsPromptTail`):
   one forward files the backoff checkpoint from inside (`Forward.ssm_checkpoints`); a parse cannot ask the device, so
   the engine adds the NAX check. Guards: `plugin forward: a model that folds`, `qwen3_5 served: a folded prompt tail`.
@@ -139,7 +145,7 @@ Attention + KV:
 - **Every KV buffer is sized from the OPERAND it stores** (K/V widths differ on MLA; an MLA cache is billed per ATTENTION head); a scheme with a shape constraint refuses at LOAD.
 - **A fallible re-init BEHIND a `deinit` leaves a freed object** — build first, then swap (`KVCache.reinit`). A handle freed before a fallible op is reset AT the free (`updateDense`). Guard: `KVCache dense update` fault sweep.
 - **KV growth is PROPORTIONAL** (`nextCapacity` +25%, floor one chunk, cap 8192) and stops at the context plus the widest verify (`limitGrowth`, set per request). `active` flat while phys climbs = the POOL (`/props` `memory.cache_bytes`).
-- **Allocator cache**: `mlx_clear_cache()` per CHUNK and per emitted block, un-skippable (#110): `applyMlxCacheLimit` once in `main()`; cadence interval-based; `Generator.advanceStep` is the one step mover; `finishSlot` clears the tail once nobody else decodes (`finishReturnsPool`: company would re-allocate it next tick).
+- **Allocator cache**: `mlx_clear_cache()` per CHUNK, per emitted block, on cleanup, and at prefill handover is un-skippable (#110) EXCEPT while a live SSM group holds a bounded warm `pool_cap` and no media job lowers the cap (`finish.keepsWarmPool`, flushed before model loads/media jobs, released and cleared on group drain `n_live == 0`; skips `< 4096`-token prefill chunk/handover clears while warm). `applyMlxCacheLimit` once in `main()`; `Generator.advanceStep` is the one step mover.
 - **Every prompt logs one `[repro]` line** (`repro.zig`: `inputs=` the build, OS build, machine, pack and `MLX_` set; `plan=`
   the pinned width, KV, sampling key, spec mode, solo rounds; `moved=` where live memory or company ran it narrower): equal
   digests with different bytes are a kernel's defect (an unwritten read or a race), never a decision.
@@ -168,6 +174,9 @@ Spec decode:
   decodes on `clock.Frozen` (`sdk/testing/clock.zig`), so a policy that learns from round times takes one branch on any load.
 - **A stalled round is not what a round costs** (`Drafting.record` bounds a round at twice the rounds before it): one round that waited on a kernel's first compile owed hundreds of plain ticks, and DeepSeek-V4.1's first request after an install wrote code at serial speed.
 - **A sparse target's DFlash is policy-driven** (`engines/mlx/spec/dflash/policy.zig`, GLM): rows follow the selector's calibrated confidence, plain ticks ride the serial pipeline with their taps parked (`dflash_pending`), and the plain cost is the REQUEST's own tick interval — the shared round-cost table's plain cell ran stale-high and the policy never stepped back.
+- **A dense target declares `dflash_whole_block` with `dflash_policy`** (Muse 1.5, DFlash2 assistants only: `dflashPolicyFor`):
+  the policy verifies the whole block (its row ladder is GLM's and trims rows a dense wide lane gets free), takes a copy
+  only as a quoted span (`STRONG_SUFFIX`), and skips only when a ~20-round average fails too (`Drafting.whole_block`).
 - **A native drafter's round is handed the request's stop ids and never verifies one** (`Forward.stop_ids`): the trunk's own
   token carries the stop, as in serial decode; a kept stop row left no decode-end entry, and an agent re-prefilled its context.
 - **A native drafter's copy is looked up where a round may not run** (`copyAhead` over the committed tail): checked only
@@ -190,12 +199,12 @@ Spec decode:
 - **No KV snapshots across verify**: rollback = scalar anchors + per-position SSM capture + offset-only `truncate`. A multi-token forward is not a prefill (`prefillEvalCadenceApplies`, seq ≥ 32).
 - **Dispatch discipline**: all four surfaces default/admit drafters via `server.requestEnableDrafter`, then stream/non-stream wire `use_*` via ONE `server.requestSpecModes`; priority DFlash > MTP > gemma drafter > PLD; MTP default = `defaultEnableMtp` (any loaded head, MoE included); logprobs>0 + grammar disable spec; tools disable NOTHING; engagement COUNTS in tests.
 - **Gates read DISPATCH, not ARMED flags** (`slotTicksRegular` → `specTickMode` + `spec_disabled_runtime`); a guard shaping INIT options does not bind dispatch; `nextPld` self-declines on `!pld_enabled`.
-- **Batched MTP verify is ONE `[N, S]` trunk forward sized by the verify lane** (`mtpSubGroupPlan`; 7 rows split-K, 16-row M4 shader tile for 4..8 lanes, `mtp_group_fill`); past the crowd threshold slots decode PLAIN (`mtp_plain_tick`).
+- **Batched MTP verify is ONE `[N, S]` trunk forward sized by the verify lane** (`mtpSubGroupPlan`; 7 rows split-K, 16-row M4 shader tile for 4..8 lanes, `mtp_group_fill`); past the crowd threshold slots decode PLAIN (`mtp_plain_tick`). Qwen4 bypasses `mtpSubGroupPlan` and `mtp_plain_tick` (`mtpCrowdThresholdFor = MAX_BATCH_GROUP + 1`), running one full-group batched head + verify pass (`runBatchedMtpHeadTick`).
 - **A grouped verify row equals its solo verify only while both run the SAME arm** (#727): a group's `projected` GDN slices take the fused verify arm a solo verify takes; the MoE rows arm stops at 8 rows, so a joined group past it runs the sorted verify kernels and its bits differ from solo (accepted: joining is faster).
 - **Group lanes draft as rows of ONE head forward** (`mtp.forwardLanes`), greedy off the exact trunk head, sampled off its top-32; next chain pre-dispatched (`mtpGroupPreDraft`). M-RoPE/confidence-gated lanes keep `mtpChainBuild`.
 - **The group planner prices each width per row** (`mtp_group_planner.zig`, per-request `enable_batch_mtp:false`) and falls to plain batched decode at width 0; `[mtp-planner]` names the choice.
 - **A group's sampled accept is ONE filtered block on the group's own eval** (`mtpGroupSampledAccept`; one shared sampler, no seeded row). A padded verify row reads `1+m` rows (`verifyRows2d`, #446).
-- **A DFlash sidecar yields to the MTP head when the request has company** (`requestSpecModes(..., has_company)`); a burst's first request yields after 2 ticks with company (`specYieldTick`, one-way): DSpark unless a slot it can group with is decoding (`modelCompany`), sparse targets and PLD on CUDA always, a dense DFlash slot only once the others reach `mtpCrowdThresholdFor`.
+- **A DFlash sidecar yields to the MTP head when the request has company** (`requestSpecModes(..., has_company)`); a burst's first request yields after 2 ticks with company (`specYieldTick`, one-way): DSpark unless a slot it can group with is decoding (`modelCompany`), sparse targets always, a dense DFlash or PLD slot only once the others reach `mtpCrowdThresholdFor`.
 - **DeepSeek-V4.1 DSpark slots draft and verify AS A GROUP** (`spec/dspark_group.zig`): one stage pass, rows priced over the group (`chooseGroupRows`, `GroupCost`), one batched verify. A slot's backoff charges its own draft share and rows: the round's wall starved the second slot.
 - **DFlash is a METHOD keyed on the CONFIG CONTRACT** (`block_size` + `mask_token_id` + `target_layer_ids`; `--drafter` the one flag): drafts from ONE assistant forward, anchor row DROPPED, context via `capture_layers`, block K/V never cached.
 - **DFlash2** = v1 + selector + convs on NESTED `dflash_config`; selector codebooks bf16 gather tables NEVER quantized; discovery classifies by contract.

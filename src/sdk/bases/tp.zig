@@ -33,7 +33,7 @@ pub const Tp = struct {
         const d = ctx.distOps() orelse return .{};
         if (d.world_size <= 1) return .{};
         if (d.rank >= d.world_size) return error.DistBadRank;
-        return .{ .rank = d.rank, .world_size = d.world_size, .ops = d.* };
+        return .{ .rank = d.rank, .world_size = d.world_size, .ops = d.copy() };
     }
 
     pub fn allSum(self: Tp, g: *Graph, x: Array) !Array {

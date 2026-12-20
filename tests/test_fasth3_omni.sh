@@ -49,6 +49,7 @@ cases = {
     "turbo":   ({**base, "ref_images": [img], "turbo": True}, "distilled student"),
     "norefs":  ({**base}, "at least one image or video"),
     "run":     ({**base, "ref_images": [img], "stream": True}, ""),
+    "chain":   ({**base, "ref_images": [img], "chain_windows": 2, "stream": True}, ""),
 }
 for name, (body, _) in cases.items():
     json.dump(body, open(f"{work}/{name}.json", "w"))
@@ -84,6 +85,31 @@ assert len(re.findall(r"\[minimax-h3\] step \d+/8 sigma", log)) == 8, "expected 
 assert "reused" not in log, "fast recipe engaged on a distilled student"
 assert re.search(r"\[minimax-h3\] VSA: \d+ dense \+ \d+ video tiles .*(nax|simd) arm", log), "VSA not engaged on a Metal kernel arm"
 print("PASS: one Omni generation through the PDD sampler and VSA, 8 forwards, no reuse")
+PY
+[ $? -eq 0 ] || rc=1
+
+OMNI_BEFORE_LINES=$(wc -l < "$LOG")
+curl -sN --max-time 1800 -X POST "http://127.0.0.1:$PORT/v1/video/generations" -H 'Content-Type: application/json' \
+  --data @"$WORK/chain.json" >"$WORK/chain.sse"
+python3 - "$WORK/chain.sse" "$LOG" "$OMNI_BEFORE_LINES" <<'PY'
+import base64, json, re, sys
+complete = None
+for line in open(sys.argv[1]):
+    if line.startswith("data: "):
+        ev = json.loads(line[6:])
+        if ev["type"] == "complete": complete = ev
+assert complete is not None, "no complete event on Omni chain run"
+raw = base64.b64decode(complete["data"])
+assert (complete["frames"], complete["height"], complete["width"]) == (9, 64, 64)
+assert max(raw) - min(raw) > 20, "Omni chain frames look uniform"
+aud = base64.b64decode(complete.get("audio_data", ""))
+assert len(aud) == 45868, f"expected cross-faded stereo PCM16 (45868 B), got {len(aud)}"
+tail = "\n".join(open(sys.argv[2]).read().splitlines()[int(sys.argv[3]):])
+assert len(re.findall(r"\[minimax-h3\] step \d+/8 sigma", tail)) == 16, "expected 2x8 forwards"
+assert "reused" not in tail, "fast recipe engaged on chained distilled student"
+assert re.search(r"\[minimax-h3\] VSA: \d+ dense \+ \d+ video tiles in 2 region\(s\)", tail), "expected VSA 2-region layout on continuation window"
+assert "chain joined: 2 windows -> 9 frames, audio cross-faded" in tail
+print("PASS: chained Omni (chain_windows=2) through PDD and 2-region VSA, 9f + cross-faded audio")
 PY
 [ $? -eq 0 ] || rc=1
 

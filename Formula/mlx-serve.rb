@@ -36,8 +36,8 @@ class MlxServe < Formula
            "#{libexec}/libmlx.dylib",
            "#{bin}/mlx-serve"
 
-    # libwebp ships bundled with install_name @executable_path/lib/libwebp.dylib;
-    # repoint to libexec since Homebrew splits bin/ and libexec/.
+    # Tarballs up to v26.12.6 bundle libwebp with install_name @executable_path/lib/libwebp.dylib;
+    # repoint to libexec since Homebrew splits bin/ and libexec/. Later tarballs ship none.
     if File.exist?("#{libexec}/libwebp.dylib")
       system "install_name_tool", "-change",
              "@executable_path/lib/libwebp.dylib",

@@ -126,10 +126,6 @@ struct VoiceGenView: View {
     /// Selected network model's routing id (`<model>@<peer>`); nil = local.
     @State private var lanModel: String? = nil
     @State private var refAudioURL: URL? = nil
-    @State private var refText: String = ""
-    @State private var speed: Double = 1.0
-    @State private var temperature: Double = 0.7
-    @State private var showAdvanced: Bool = false
 
     @State private var refError: String? = nil
     /// True while a drag carrying a file hovers the reference-voice section —
@@ -197,7 +193,6 @@ struct VoiceGenView: View {
                     modelSection
                     textSection
                     if VoiceGenInputs.showsReference(model) { referenceSection }
-                    advancedSection
                     // Generate stands apart from the settings it acts on.
                     actionRow.padding(.top, 14)
                 }
@@ -391,13 +386,6 @@ struct VoiceGenView: View {
                             Button { clearReference() } label: { Image(systemName: "xmark.circle.fill") }
                                 .buttonStyle(.borderless).foregroundStyle(.secondary).help("Clear reference")
                         }
-                        // In the well with the clip it describes, not under it.
-                        Text("Transcript of reference (optional)").font(.app(.rowTitle))
-                            .padding(.top, 6)
-                        TextField("", text: $refText,
-                                  prompt: Text("Optional — the reference audio alone clones the voice"))
-                            .textFieldStyle(.roundedBorder)
-                            .font(.app(.caption))
                     }
                 }
             } else if recorder.isRecording {
@@ -452,23 +440,6 @@ struct VoiceGenView: View {
         // picked one — see `MediaDropTarget`.
         .mediaDrop(.audio, isTargeted: $isDropTargeted) { urls in
             if let url = urls.first { acceptReference(url) }
-        }
-    }
-
-    private var advancedSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            FoldingSectionHeader(title: "Advanced options", isExpanded: $showAdvanced)
-            if showAdvanced {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Speed (\(String(format: "%.2fx", speed)))").font(.app(.caption))
-                    Slider(value: $speed, in: 0.5...2.0, step: 0.05)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Temperature (\(String(format: "%.2f", temperature)))").font(.app(.caption))
-                    Slider(value: $temperature, in: 0.1...1.5, step: 0.05)
-                    Text("Higher = more expressive and varied.").font(.app(.caption2)).foregroundStyle(.secondary)
-                }
-            }
         }
     }
 
@@ -623,7 +594,6 @@ struct VoiceGenView: View {
     private func clearReference() {
         if let url = refAudioURL { try? FileManager.default.removeItem(at: url) }
         refAudioURL = nil
-        refText = ""
     }
 
     private func playReference(_ url: URL) {
@@ -636,11 +606,8 @@ struct VoiceGenView: View {
         let s = AudioGenSettings.load()
         model = s.resolvedModel(models: server.allModels)
         lanModel = LanPick.lanId(s.modelId)
-        speed = s.speed
-        temperature = s.temperature
         keepResident = s.keepResident
         text = s.text
-        refText = s.refText
         // The clip is a temp transcode; only restore it while it still exists.
         refAudioURL = s.refAudioPath.flatMap { FileManager.default.fileExists(atPath: $0) ? URL(fileURLWithPath: $0) : nil }
     }
@@ -650,11 +617,8 @@ struct VoiceGenView: View {
     private var stickySnapshot: AudioGenSettings {
         var s = AudioGenSettings()
         s.modelId = LanPick.persisted(lanModel: lanModel, presetId: model.id)
-        s.speed = speed
-        s.temperature = temperature
         s.keepResident = keepResident
         s.text = text
-        s.refText = refText
         s.refAudioPath = refAudioURL?.path
         return s
     }
@@ -672,9 +636,6 @@ struct VoiceGenView: View {
             model: model,
             text: text,
             refAudioPath: clones ? refAudioURL?.path : nil,
-            refText: clones ? refText : "",
-            speed: speed,
-            temperature: temperature,
             keepResident: keepResident,
             lanModelId: lanModel
         )

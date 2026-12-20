@@ -53,7 +53,7 @@ fn bill(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) 
     out.* = .{};
 }
 
-const Loaded = struct {
+pub const Loaded = struct {
     base: bases.Model(Model),
     layers: []Model.Layer = &.{},
     owned: loader.Owned = .{},
@@ -115,7 +115,7 @@ fn softcapBody(p: *const Softcap, in: []const Array, out: *[1]Array) anyerror!vo
 
 fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     const c = config.of(ctx.parsed);
-    var r = try loader.Reader.open(ctx, c.block_json, &.{ "model.language_model", "model" }, "embed_tokens.weight");
+    var r = try loader.Reader.open(ctx, c.block_json, &.{ "model.language_model", "language_model.model", "model" }, "embed_tokens.weight");
     defer r.close();
     const s = r.s;
 
@@ -168,6 +168,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
                         .nope = c.no_rope[i],
                     },
                     .window = if (global) 0 else c.sliding_window,
+                    .ring = if (global) 0 else ctx.parsed.cache.sliding_ring,
                 },
                 .norm = try addOne(o, try r.need(try r.name(&nb, "layers.{d}.post_attention_layernorm.weight", .{i})), s),
             },

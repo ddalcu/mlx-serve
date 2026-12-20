@@ -12,6 +12,8 @@ enum InterfacePrefKey {
     static let appearanceMode = "appearanceMode"
     static let accentColor = "accentColorName"
     static let textSize = "chatTextSize"
+    /// `InterfaceTextSize`: every size on the `AppType` ladder, outside the chat transcript.
+    static let interfaceTextSize = "interfaceTextSize"
     static let compactMode = "compactMode"
     static let chatColumn = "chatColumnWidth"
     /// Default `TerminalTheme` id for new sandbox terminals; a session can
@@ -219,6 +221,49 @@ enum ChatTextSize: String, CaseIterable, Identifiable {
         case .large: return 15
         case .xlarge: return 17
         }
+    }
+}
+
+/// The rest of the app's text, as `ChatTextSize` is the transcript's: one factor over the
+/// `AppType` ladder, so every step moves together and keeps its rank.
+enum InterfaceTextSize: String, CaseIterable, Identifiable {
+    case small, medium, large, xlarge
+    var id: String { rawValue }
+    var label: String {
+        switch self {
+        case .small: return "Small"
+        case .medium: return "Default"
+        case .large: return "Large"
+        case .xlarge: return "Extra Large"
+        }
+    }
+    var factor: CGFloat {
+        switch self {
+        case .small: return 0.92
+        case .medium: return 1
+        case .large: return 1.12
+        case .xlarge: return 1.25
+        }
+    }
+}
+
+/// The live interface size. Observable, so a view whose body asks `Font.app` for a size redraws
+/// the moment it changes: no relaunch, and no window rebuilt.
+@Observable
+final class InterfaceTextScale {
+    static let shared = InterfaceTextScale()
+
+    @ObservationIgnored private let defaults: UserDefaults
+    var size: InterfaceTextSize {
+        didSet { defaults.set(size.rawValue, forKey: InterfacePrefKey.interfaceTextSize) }
+    }
+
+    /// A column width, in points at the default size, that holds text drawn at this one.
+    func width(_ points: CGFloat) -> CGFloat { (points * size.factor).rounded() }
+
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
+        size = InterfaceTextSize(rawValue: defaults.string(forKey: InterfacePrefKey.interfaceTextSize) ?? "") ?? .medium
     }
 }
 

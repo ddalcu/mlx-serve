@@ -229,15 +229,12 @@ extension ImageGenSettings {
 
 struct AudioGenSettings: Codable, Equatable {
     var modelId: String = AudioModelPreset.qwen3TTS06B8bit.id
-    var speed: Double = 1.0
-    var temperature: Double = 0.7
     var keepResident: Bool = false
     /// The DRAFT, not just the knobs: the pane unmounts on every navigation,
     /// so without these a trip to Chat for a copy-paste wiped the text and
     /// the attached reference clip (live 2026-08-22).
     var text: String = ""
     var refAudioPath: String? = nil
-    var refText: String = ""
 
     private static let storageKey = "audioGenSettings"
 
@@ -268,12 +265,9 @@ extension AudioGenSettings {
         self.init()
         let c = try decoder.container(keyedBy: CodingKeys.self)
         if let v = try c.decodeIfPresent(String.self, forKey: .modelId) { modelId = v }
-        if let v = try c.decodeIfPresent(Double.self, forKey: .speed) { speed = v }
-        if let v = try c.decodeIfPresent(Double.self, forKey: .temperature) { temperature = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .keepResident) { keepResident = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .text) { text = v }
         refAudioPath = try c.decodeIfPresent(String.self, forKey: .refAudioPath)
-        if let v = try c.decodeIfPresent(String.self, forKey: .refText) { refText = v }
     }
 }
 
@@ -299,6 +293,8 @@ struct MusicGenSettings: Codable, Equatable {
     /// YuE2's score plan and the hand-edited ABC (part of the draft).
     var plan: MusicPlan = .full
     var score: String = ""
+    /// ACE-Music: plan an intermediate ABC score before rendering.
+    var useAbc: Bool = false
     /// Advanced starts OPEN. Collapsed-by-default is why tempo, key, seed and
     /// steps read as missing features — they were one unlabeled chevron away.
     var showAdvanced: Bool = true
@@ -366,6 +362,7 @@ extension MusicGenSettings {
         if let v = try c.decodeIfPresent(Bool.self, forKey: .instrumental) { instrumental = v }
         if let v = try c.decodeIfPresent(MusicPlan.self, forKey: .plan) { plan = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .score) { score = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .useAbc) { useAbc = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .showAdvanced) { showAdvanced = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .prompt) { prompt = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .lyrics) { lyrics = v }

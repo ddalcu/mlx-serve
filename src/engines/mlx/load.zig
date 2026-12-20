@@ -19,6 +19,7 @@ const warm_requests = @import("warm_requests.zig");
 const kv_disk_cache = @import("cache/ssd/disk_tier.zig");
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const lora_stack = @import("../../sdk/weights/lora.zig");
+const outside_quant = @import("../../sdk/quant/outside.zig");
 const glp = @import("../../sdk/weights/glp.zig");
 const glp_settings = @import("../../host/registry/glp_settings.zig");
 const tokenize_cache_mod = @import("../../host/tokenizer/cache.zig");
@@ -265,13 +266,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // leaks in — then re-pin and re-decide so the hot-cache clamp and the forward read the
     // measured width.
     const resident_delta = mlxActiveBytes() -| live_before;
-    // Lazy weights under-read the delta (unmaterialized arrays hold nothing yet): a non-streamed pack's
-    // resident can never come out under its on-disk bytes, so floor there. A streamed bank is exempt —
-    // resident under the pack's size is its whole point.
-    params.config.measured_resident = if (params.config.caps().streamed_weights)
-        resident_delta
-    else
-        @max(resident_delta, model_bytes);
+    params.config.measured_resident = measuredResident(params.config.caps().streamed_weights, resident_delta, model_bytes, plugin_driver.shedBytes(xfm_ptr));
     params.config.pinned_prefill_chunk = 0;
     // The served bound re-decides only when this load decided it: a remembered record keeps
     // its number — a reload's context never moves with the memory of that moment (#1365).
@@ -343,19 +338,15 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         v.* = VisionEncoder.initPluginMedia(sch.allocator, params.config.*, pm);
         vision_ptr = v;
     };
-    if (params.load_vision and vision_ptr == null) {
-        const v = try sch.allocator.create(VisionEncoder);
-        if (VisionEncoder.init(sch.allocator, params.config.*, weights_ptr)) |encoder| {
-            v.* = encoder;
-            vision_ptr = v;
-        } else |err| {
-            sch.allocator.destroy(v);
-            if (err == error.MissingVisionWeights) {
-                log.warn("Vision weights missing — vision disabled (model may have been quantized without vision tower)\n", .{});
-            } else {
-                return err;
-            }
-        }
+    if (params.load_vision and vision_ptr == null) vision: {
+        // DeepSeek-V4.1's tower can keep projections in an outside quant table's format instead of the safetensors.
+        var pf: outside_quant.PackFormat = undefined;
+        if (params.config.dsv41_vision) pf.open(sch.allocator, sch.io, params.model_dir, weights_ptr.source(), xfm_ptr.s) catch |err| {
+            if (visionTextOnly(err)) break :vision;
+            return err;
+        };
+        defer if (params.config.dsv41_vision) pf.close();
+        vision_ptr = try visionTower(sch.allocator, params.config, weights_ptr, if (params.config.dsv41_vision) pf.quant else null);
     }
     errdefer if (vision_ptr) |v| {
         v.deinit();
@@ -1102,6 +1093,12 @@ fn mtpBill(sch: *Scheduler, params: anytype) struct { u64, u64 } {
     return .{ mtp_bytes, coarse_bytes };
 }
 
+/// What a load holds resident, for the sizers: its measured delta, floored at its shards less what its plugin shed
+/// (lazy weights under-read the delta). A streamed bank has no floor: resident under the pack's size is its point.
+fn measuredResident(streamed: bool, delta: u64, model_bytes: u64, shed: u64) u64 {
+    return if (streamed) delta else @max(delta, model_bytes -| shed);
+}
+
 /// The served context of an MLX load, before the plugin opens: from static inputs (the model's own resident bill
 /// under the context ceiling), the remembered record when the key holds. A streamed bank's is its grant at load.
 /// `declined`: the Neural Engine was wanted and the GPU serves it instead.
@@ -1210,6 +1207,26 @@ fn configuredPackFiles(a: std.mem.Allocator, names: *std.ArrayList([]const u8), 
         .array => |arr| for (arr.items) |v| try configuredPackFiles(a, names, v),
         else => {},
     }
+}
+
+/// The engine's vision tower, or null when the load runs text-only (`visionTextOnly`).
+fn visionTower(a: std.mem.Allocator, config: *const model_mod.ModelConfig, weights: *const Weights, quant: ?*outside_quant.Format) !?*VisionEncoder {
+    var enc = VisionEncoder.initWithQuant(a, config.*, weights, quant) catch |err| {
+        if (visionTextOnly(err)) return null;
+        return err;
+    };
+    errdefer enc.deinit();
+    const v = try a.create(VisionEncoder);
+    v.* = enc;
+    return v;
+}
+
+/// A pack without vision weights, or whose outside quant table refuses them, still serves text; any other error
+/// fails the load.
+fn visionTextOnly(err: anyerror) bool {
+    if (err != error.MissingVisionWeights and err != error.OutsideQuantRefused) return false;
+    log.warn("Vision weights unavailable ({s}) — vision disabled\n", .{@errorName(err)});
+    return true;
 }
 
 /// The towers of a plugin that declares media hooks, over its loaded model.
@@ -1397,6 +1414,15 @@ test "fitAccel: a load whose accelerators do not fit declines them, and no idle 
     try testing.expectEqual(model_registry_mod.LoadState.ready, idle.state);
 }
 
+// Bar: the resident a load sizes from is its delta floored at the shards less what the plugin shed; a streamed bank has no floor.
+test "measuredResident: floors at the shards less what the plugin shed" {
+    try testing.expectEqual(@as(u64, 100), measuredResident(false, 40, 100, 0));
+    try testing.expectEqual(@as(u64, 70), measuredResident(false, 40, 100, 30));
+    try testing.expectEqual(@as(u64, 90), measuredResident(false, 90, 100, 30));
+    try testing.expectEqual(@as(u64, 40), measuredResident(false, 40, 100, 200));
+    try testing.expectEqual(@as(u64, 40), measuredResident(true, 40, 100, 0));
+}
+
 // Bar: installing retained CPU state sets `drafter_ctx_bytes_per_token` on the newly installed config on both initial load and reload, and zeroes it when DFlash is absent.
 test "installRetainedCpuState: persists DFlash drafter_ctx_bytes_per_token across initial load, reload, and DFlash-absent reload" {
     const a = testing.allocator;
@@ -1457,4 +1483,24 @@ test "installRetainedCpuState: persists DFlash drafter_ctx_bytes_per_token acros
     cfg3.drafter_ctx_bytes_per_token = expected;
     installRetainedCpuState(&entry, .{ .config = cfg3, .tok = null, .chat_config = null }, null);
     try testing.expectEqual(@as(u64, 0), entry.config.?.drafter_ctx_bytes_per_token);
+}
+
+test "load: a DeepSeek-V4.1 tower whose outside quant table refuses its weights leaves the load text-only" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const qa = @import("../../abi/quant.zig");
+    const Refuses = struct {
+        fn load(_: *const qa.LoadCtx, _: qa.Str, _: u32, _: *qa.Weight) callconv(.c) qa.Verdict {
+            return qa.Verdict.refuse(.failed, "corrupt shard");
+        }
+        const table: qa.QuantTable = .{ .name = .of("test_refuses"), .claims = undefined, .validate = undefined, .bill = undefined, .open = undefined, .close = undefined, .load_tensor = load, .load_bank = undefined, .release = undefined, .matmul = undefined, .moe = undefined };
+    };
+    var w = Weights.init(testing.allocator);
+    defer w.deinit();
+    var fmt: outside_quant.Format = .{ .a = testing.allocator, .t = &Refuses.table, .config = undefined, .block = undefined, .source = w.source(), .ctx = undefined };
+    fmt.ctx = .{ .block_json = .of("{}"), .source = &fmt.source };
+    const config: model_mod.ModelConfig = .{ .has_vision = true, .dsv41_vision = true };
+    // Bar: a refusal and missing weights both serve text; an error outside those two still fails the load.
+    try testing.expect(try visionTower(testing.allocator, &config, &w, &fmt) == null);
+    try testing.expect(try visionTower(testing.allocator, &config, &w, null) == null);
+    try testing.expect(!visionTextOnly(error.OutOfMemory));
 }

@@ -311,6 +311,8 @@ fn printUsage(io: std.Io) void {
         \\                        (lossy, faster; 4-bit packs hold more memory, bf16
         \\                        packs half). On by default only on an M5-class
         \\                        GPU with 64 GiB of RAM; --w8a8 opts in below that.
+        \\                        On CUDA (sm_100+) the music DiT linears run MXFP8
+        \\                        on the FP8 tensor cores by default (lossy).
         \\  --qwen4-w8a8        Opt in to lossy int8 x int8 Qwen4-35B prefill on
         \\                       M5-class GPUs. Adds 1.31 GiB for projection copies.
         \\  --qwen4-w8a8=experts  Also convert routed experts (31.43 GiB total extra).
@@ -424,14 +426,15 @@ fn printUsage(io: std.Io) void {
         \\                        hybrid and sliding-ring models when that is
         \\                        larger).
         \\                      Evicts LRU entries until the budget fits.
-        \\                      Pass 0/off to disable the byte budget.
+        \\                      Pass 0/off to disable the byte budget. A number
+        \\                        without a unit is GB.
         \\  --prefix-cache-disk <n>{{KB,MB,GB}}
         \\                      SSD tier for the prefix cache (default: off).
         \\                      Seen prefixes persist under ~/.mlx-serve/kv-cache
         \\                        and are restored across restarts and RAM
         \\                        evictions instead of recomputed. Can use many
         \\                        GB of disk, so it's opt-in; e.g. 10GB. 0/off
-        \\                        disables.
+        \\                        disables. A number without a unit is GB.
         \\  --recall             Draft from a persistent record of the token ids
         \\                        the server has read and written, so repeated
         \\                        text (a re-sent prompt, a regenerated reply,
@@ -550,7 +553,8 @@ fn printUsage(io: std.Io) void {
         \\  --max-resident-mem <n>{{KB,MB,GB}}|auto
         \\                      Summed resident-bytes cap across all loaded
         \\                        models. Default 'auto' = the GPU working-set
-        \\                        limit. Pass 0 to disable.
+        \\                        limit. Pass 0 to disable. A number without a
+        \\                        unit is GB.
         \\  --idle-evict-secs <n>
         \\                      Evict .ready entries with refcount==0 if
         \\                        idle for this many seconds. Default: off.
@@ -874,6 +878,7 @@ pub fn main(init: std.process.Init) !void {
     var idle_evict_secs: ?u32 = null;
     var metrics_enabled = false;
     @import("sdk/blocks/dit/w8a8.zig").w8a8State().enabled = @import("sdk/blocks/dit/w8a8.zig").defaultOn(@import("mlx/device.zig").naxAvailable(), ane_mod.totalMemBytes());
+    @import("sdk/blocks/dit/w8a8.zig").w8a8State().cuda_fp8 = true;
     // GGUF engine override: null → auto (--mlx-gguf may claim the file); `--engine llama` forces llama.cpp.
     var engine_override: ?gguf_meta.Engine = null;
     var log_level_explicit = false;
@@ -1148,6 +1153,7 @@ pub fn main(init: std.process.Init) !void {
             @import("sdk/blocks/dit/w8a8.zig").w8a8State().enabled = true;
         } else if (std.mem.eql(u8, args[i], "--no-w8a8")) {
             @import("sdk/blocks/dit/w8a8.zig").w8a8State().enabled = false;
+            @import("sdk/blocks/dit/w8a8.zig").w8a8State().cuda_fp8 = false;
         } else if (std.mem.eql(u8, args[i], "--int8-qk")) {
             @import("sdk/blocks/attention/nax_attention.zig").naxCli().int8_qk_cli = true;
         } else if (std.mem.eql(u8, args[i], "--lm-head-mxfp8")) {
@@ -1240,11 +1246,11 @@ pub fn main(init: std.process.Init) !void {
             server_mod.launch().prefix_cache_capacity = std.fmt.parseInt(u32, args[i], 10) catch 1;
         } else if (std.mem.eql(u8, args[i], "--prefix-cache-mem") and i + 1 < args.len) {
             // Wave 1.B — KV-bytes budget for the hot prefix cache. Accepts
-            // bare numbers (bytes), a suffix of `MB`/`GB`/`KB` (case-
-            // insensitive), or `0`/`off` to disable the byte budget entirely
-            // (count cap from --prefix-cache-entries still applies).
+            // `<n>{KB,MB,GB}` (a bare number is GB), or `0`/`off` to disable
+            // the byte budget entirely (count cap from --prefix-cache-entries
+            // still applies).
             i += 1;
-            server_mod.launch().prefix_cache_mem_bytes = parseSizeArg(args[i]) catch {
+            server_mod.launch().prefix_cache_mem_bytes = cli_mod.parseSizeArg(args[i]) catch {
                 log.err("--prefix-cache-mem: expected '<n>{{MB,GB,KB}}' or '0'/'off'; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
@@ -1255,7 +1261,7 @@ pub fn main(init: std.process.Init) !void {
             // and RAM evictions instead of recomputed. Byte budget with the
             // same size grammar as --prefix-cache-mem; `0`/`off` disables.
             i += 1;
-            server_mod.launch().prefix_cache_disk_bytes = parseSizeArg(args[i]) catch {
+            server_mod.launch().prefix_cache_disk_bytes = cli_mod.parseSizeArg(args[i]) catch {
                 log.err("--prefix-cache-disk: expected '<n>{{MB,GB,KB}}' or '0'/'off'; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
@@ -1387,7 +1393,7 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.eql(u8, args[i], "auto")) {
                 max_resident_mem = 0;
             } else {
-                max_resident_mem = parseSizeArg(args[i]) catch {
+                max_resident_mem = cli_mod.parseSizeArg(args[i]) catch {
                     log.err("--max-resident-mem: expected '<n>{{MB,GB,KB}}' or 'auto'; got '{s}'\n", .{args[i]});
                     std.process.exit(1);
                 };
@@ -2514,9 +2520,6 @@ fn runGgufOffline(
     log.info("[{s}] generated {d} tokens (max={d})\n", .{ @tagName(kind), out.generated, max_tokens });
 }
 
-/// Parse a size-style CLI argument: bare integer = bytes, suffix `KB`/`MB`/
-/// `GB` (case-insensitive) multiplies by 1024^N, "0"/"off" = 0. Used by
-/// `--prefix-cache-mem`; returns `error.InvalidSize` on malformed input.
 /// `--config-overrides` takes a JSON OBJECT (every field it names is merged into
 /// config.json). Parsed here purely to fail the launch on a typo; the merge
 /// itself happens per-config in `model.parseConfigFromJson`.
@@ -2525,27 +2528,6 @@ fn configOverridesJsonValid(raw: []const u8) bool {
     defer arena.deinit();
     const v = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), raw, .{}) catch return false;
     return v == .object;
-}
-
-fn parseSizeArg(s: []const u8) !u64 {
-    if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "0")) return 0;
-    var end: usize = s.len;
-    var mult: u64 = 1;
-    if (std.mem.endsWith(u8, s, "GB") or std.mem.endsWith(u8, s, "gb")) {
-        end -= 2;
-        mult = 1024 * 1024 * 1024;
-    } else if (std.mem.endsWith(u8, s, "MB") or std.mem.endsWith(u8, s, "mb")) {
-        end -= 2;
-        mult = 1024 * 1024;
-    } else if (std.mem.endsWith(u8, s, "KB") or std.mem.endsWith(u8, s, "kb")) {
-        end -= 2;
-        mult = 1024;
-    } else if (std.mem.endsWith(u8, s, "B") or std.mem.endsWith(u8, s, "b")) {
-        end -= 1;
-    }
-    if (end == 0) return error.InvalidSize;
-    const n = std.fmt.parseInt(u64, s[0..end], 10) catch return error.InvalidSize;
-    return n * mult;
 }
 
 // Tests for the GGUF path helpers (`isMmprojGgufBasename`,

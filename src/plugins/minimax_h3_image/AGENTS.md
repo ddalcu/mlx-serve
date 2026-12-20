@@ -14,7 +14,8 @@ Pack: `ddalcu/MiniMax-H3-Image-MLX-Serve-4bit`, converter `tests/convert_minimax
 
 ## Request contract
 `prompt`, `size` (each side 16-6272), `seed`, `steps` (omit, or the student's own count), `min_generation_area`
-(default 2048², [1024, 4096²]), `mode:"edit"` + `image` + `ref_images`. `guidance_scale`, LoRAs and variation refuse.
+(default 2048², [1024, 4096²]), `mode:"edit"` + `image` + `ref_images`, `lora_paths` / `lora_scales` (and legacy
+`lora_path` / `lora_scale`). `guidance_scale` and variation refuse.
 
 ## Rules
 - The release interleaves each attention's Q/K/V per head; the converter reorders them to H3's `[q | k | v]`. A

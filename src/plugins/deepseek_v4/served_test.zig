@@ -133,7 +133,9 @@ fn expectServed(comptime P: type, files: []const sdk.fixture.File, tape: []const
     // V4.1 batches its slots (`Caps.slot_state`).
     const sx = &p.xfm;
     try testing.expect(sx.ownsModuleDecodeState() and sx.moduleSpecWiring() and !sx.moduleStateSpecRollback() and !sx.supportsLayerCapture());
-    try testing.expectEqual(p.cfg.plugin.?.parsed.caps.slot_state, prefix_cache.HotPrefixCache.shouldUseInstance(&p.cfg, true, sx));
+    // Both carry an auxiliary snapshot table now, so the hot cache engages for
+    // either; only V4.1 batches its slots.
+    try testing.expect(prefix_cache.HotPrefixCache.shouldUseInstance(&p.cfg, true, sx));
     try testing.expectEqual(p.cfg.plugin.?.parsed.caps.slot_state, verdict.modelBatchable(&p.cfg));
     try testing.expectEqual(@as(usize, 0), sx.dsparkStages());
     // The hatch hands engine code the plugin's own module.
@@ -221,6 +223,52 @@ test "deepseek_v41 served: disk-disabled requests retain alternating RAM convers
         try testing.expectEqual(@as(usize, @min(i + 1, 2)), h.entry.prefix_cache.?.entries.items.len);
         // A separately initialized cold slot must choose the same first token.
         const warm_token = s.legacy_gen.?.next_token_id;
+        const cold = try h.newSlot(prompt);
+        defer cold.deinit();
+        cold.skip_prefix_cache = true;
+        try prefill_request.runPrefill(&h.sch, cold);
+        try testing.expectEqual(@as(u32, 0), cold.cached_tokens);
+        try testing.expectEqual(warm_token, cold.legacy_gen.?.next_token_id);
+        const cold_logits = try g.adopt(try p.xfm.forwardWith(&cold.legacy_gen.?.ctx, probe));
+        try testing.expect(try sameValues(&g, warm_logits, cold_logits));
+        finish_request.releasePluginSlot(cold);
+    }
+}
+
+test "deepseek_v4 served: the auxiliary table restores a repeated prompt serially (#1845)" {
+    // V4 is single-flight (no slot_state), but the auxiliary snapshot table is
+    // what the hot prefix cache needs: each finished request commits its armed
+    // boundary and the next identical prompt restores there instead of
+    // prefilling cold — the issue #1845 "disabled by scheduler" path.
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const p = try Served.open(&@import("plugin.zig").table, try fixture.v4Files(arena.allocator(), 11), "");
+    defer p.close();
+    const h = try Requests.open(p);
+    defer h.close();
+    try testing.expect(h.entry.prefix_cache.?.disk == null);
+    const a = [_]u32{ 3, 17, 42, 9, 7, 25, 1, 60 };
+    const b = [_]u32{ 5, 8, 13, 21, 34, 55, 6, 4 };
+    for ([_][]const u32{ &a, &b, &a, &b, &a, &b }, 0..) |prompt, i| {
+        var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
+        defer g.deinit();
+        const s = try h.prefill(prompt);
+        defer s.deinit();
+        try testing.expectEqual(@as(u32, if (i < 2) 0 else 7), s.cached_tokens);
+        try testing.expectEqual(@as(usize, prompt.len), s.cache.step);
+        const probe = try g.fromSlice(i32, &.{44}, &.{ 1, 1 });
+        const warm_logits = try g.adopt(try p.xfm.forwardWith(&s.legacy_gen.?.ctx, probe));
+        try ops.eval(warm_logits);
+        const warm_token = s.legacy_gen.?.next_token_id;
+        finish_request.finishSlot(&h.sch, s, "length");
+        finish_request.releasePluginSlot(s);
+        try testing.expectEqual(@as(u32, 0), s.ctx.plugin_slot);
+        try testing.expectEqual(@as(u32, 0), s.legacy_gen.?.ctx.plugin_slot);
+        try testing.expectEqual(@as(u64, 0), driver.stateBytes(&p.xfm));
+        try testing.expectEqual(@as(usize, @min(i + 1, 2)), h.entry.prefix_cache.?.entries.items.len);
+        // A separately initialized cold slot must choose the same first token.
         const cold = try h.newSlot(prompt);
         defer cold.deinit();
         cold.skip_prefix_cache = true;
@@ -330,6 +378,7 @@ const Requests = struct {
         h.sch.pending = .empty;
         h.sch.cleanup_queue = .empty;
         h.sch.offloaded = .empty;
+        h.sch.gen_queue = .empty;
         h.sch.vision_queue = .empty;
         h.sch.embed_queue = .empty;
         h.sch.cache_export_queue = .empty;

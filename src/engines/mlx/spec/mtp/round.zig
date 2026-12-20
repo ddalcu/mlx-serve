@@ -16,6 +16,7 @@ const Transformer = transformer_mod.Transformer;
 const intree = @import("../../plugin/intree.zig");
 const plugin_driver = @import("../../plugin/driver.zig");
 const verify_projection = @import("../../../../sdk/blocks/linear/verify_projection.zig");
+const lora = @import("../../../../sdk/weights/lora.zig");
 const Qwen4Trunk = @import("../../../../plugins/qwen4_exp/trunk.zig").Trunk;
 const Qwen4MtpState = @import("../../../../plugins/qwen4_exp/mtp.zig").Qwen4MtpState;
 const Qwen4Mtp = @import("../../../../plugins/qwen4_exp/mtp.zig").Qwen4Mtp;
@@ -158,7 +159,7 @@ pub fn mtpFullAccept(accepted: u32, m: u32, verify_len: u32) bool {
     return accepted == m and verify_len == 1 + m;
 }
 
-pub const MTP_GROUP_ROWS_MAX = 32;
+pub const MTP_GROUP_ROWS_MAX = @import("../../../../sdk/bases/run.zig").MAX_BATCH_ROWS;
 
 pub const MtpRoundOpen = struct {
     chain: MtpPreDraft,
@@ -170,6 +171,9 @@ pub const MtpRoundOpen = struct {
 pub const MtpRoundBegin = union(enum) { done: ?DrafterStepResult, verify: MtpRoundState, open: MtpRoundOpen };
 
 pub fn nextMtp(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
+    // A verify forward is a fresh graph every round, so CUDA graph capture is pure cost here; the serial step keeps them.
+    const graphs_were = mlx.setCudaGraphs(false);
+    defer _ = mlx.setCudaGraphs(graphs_were);
     var st = switch (try self.mtpRoundBegin(allocator)) {
         .done => |r| return r,
         .verify => |v| v,
@@ -579,6 +583,11 @@ pub fn mtpGroupVerify(gens: []const *Generator, states: []const *MtpRoundState) 
         st.verify_logits = out_logits[i];
         st.new_hidden = out_last[i];
         st.verify_hidden_all = out_all[i];
+        // Update verify_len if the group verify right-padded this row past 1 + m.
+        const out_shape = mlx.getShape(out_logits[i]);
+        if (out_shape.len >= 2 and out_shape[1] > @as(c_int, @intCast(st.verify_len))) {
+            st.verify_len = @intCast(out_shape[1]);
+        }
         // Row 0 owns the joined block for the round when the lm_head ran once.
         if (i == 0) st.group_logits = xfm.takeJoinedVerifyLogits();
         if (st.tracing) {
@@ -616,15 +625,49 @@ pub fn mtpGroupAccept(gens: []const *Generator, states: []const *MtpRoundState) 
         st.verify_argmax.deinit();
         st.releasePreparedAccept();
     };
-    for (gens[0..n], states[0..n]) |gen, st| {
+    // Fast path: when every row is greedy, shares one suppress mask, and the grouped verify
+    // returned a single `[N, S, V]` logits block, run ONE batched argmax instead of N per-row reductions.
+    const joined_logits = states[0].group_logits;
+    const mask0 = gens[0].sampling.suppress_mask;
+    const batched_greedy = blk: {
+        if (n < 2 or joined_logits.ctx == null) break :blk false;
+        const jsh = mlx.getShape(joined_logits);
+        if (jsh.len != 3 or jsh[0] != @as(c_int, @intCast(n))) break :blk false;
+        const mask0_ctx = if (mask0) |m| m.ctx else null;
+        for (gens[0..n], states[0..n]) |gen, st| {
+            if (gen.sampling.temperature > 0.01) break :blk false;
+            if (@as(c_int, @intCast(st.verify_len)) != jsh[1]) break :blk false;
+            const mc = if (gen.sampling.suppress_mask) |m| m.ctx else null;
+            if (mc != mask0_ctx) break :blk false;
+        }
+        break :blk true;
+    };
+    for (states[0..n]) |st| {
         for (st.chain.draft_arrs[0..st.chain.m]) |arr| _ = mlx.mlx_vector_array_append_value(eval_vec, arr);
         _ = mlx.mlx_vector_array_append_value(eval_vec, st.new_hidden);
         _ = mlx.mlx_vector_array_append_value(eval_vec, st.verify_hidden_all);
-        if (gen.sampling.temperature > 0.01) continue;
-        st.verify_argmax = try verifyArgmax(st.verify_logits, gen.sampling.suppress_mask, s);
-        _ = mlx.mlx_vector_array_append_value(eval_vec, st.verify_argmax.lazy());
     }
-    try mtpGroupSampledAccept(gens[0..n], states[0..n], eval_vec, s);
+    if (batched_greedy) {
+        const width = mlx.getShape(joined_logits)[1];
+        const batch_am = try verifyArgmax(joined_logits, mask0, s);
+        defer _ = mlx.mlx_array_free(batch_am.arr);
+        _ = mlx.mlx_vector_array_append_value(eval_vec, batch_am.arr);
+        for (states[0..n], 0..) |st, i| {
+            const ic: c_int = @intCast(i);
+            var row_am = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(row_am);
+            try mlx.check(mlx.mlx_slice(&row_am, batch_am.arr, &[_]c_int{ ic, 0 }, 2, &[_]c_int{ ic + 1, width }, 2, &[_]c_int{ 1, 1 }, 2, s));
+            st.verify_argmax = .{ .arr = row_am };
+            _ = mlx.mlx_vector_array_append_value(eval_vec, row_am);
+        }
+    } else {
+        for (gens[0..n], states[0..n]) |gen, st| {
+            if (gen.sampling.temperature > 0.01) continue;
+            st.verify_argmax = try verifyArgmax(st.verify_logits, gen.sampling.suppress_mask, s);
+            _ = mlx.mlx_vector_array_append_value(eval_vec, st.verify_argmax.lazy());
+        }
+        try mtpGroupSampledAccept(gens[0..n], states[0..n], eval_vec, s);
+    }
     try mlx.check(mlx.mlx_async_eval(eval_vec));
 }
 
@@ -873,6 +916,7 @@ test "qwen4: the coarse rerank head is READY before any draft has run" {
     t.lm_head_w = fx.xfm.lm_head_w;
     t.lm_head_s = fx.xfm.lm_head_s;
     t.lm_head_b = fx.xfm.lm_head_b;
+    t.lm_head_lora = lora.no_ref;
     // Only the rerank fields are read by the build; the rest of the head is
     // the trunk's business.
     var head: Qwen4Mtp = undefined;
@@ -886,6 +930,13 @@ test "qwen4: the coarse rerank head is READY before any draft has run" {
 
     // Nothing is built by construction...
     try testing.expect(t.qwen4_mtp.?.rerank == null);
+    // ...an attached lm_head adapter refuses the build: the coarse head rescales the unadapted rows
+    // and would choose draft tokens the adapted readout never ranks...
+    t.lm_head_lora.at = mlx.mlx_array_new_float(1.0);
+    try testing.expect(!t.qwen4BuildDraftRerank());
+    _ = mlx.mlx_array_free(t.lm_head_lora.at);
+    t.lm_head_lora = lora.no_ref;
+    t.qwen4_mtp.?.rerank_tried = false;
     // ...the eager build stands on its own...
     try testing.expect(t.qwen4BuildDraftRerank());
     const built = t.qwen4_mtp.?.rerank orelse return error.NoCoarseHead;

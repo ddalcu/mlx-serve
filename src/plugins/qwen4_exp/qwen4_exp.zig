@@ -1742,11 +1742,23 @@ test "ngram prefill calibration: a POOLED warm verdict is re-measured, a SERIAL 
     for (0..1 << 16) |_| try testing.expect(!serial.recheckDue(wide));
 }
 
-test "ngram table: a split GGUF's IQ4_NL table reads in place from the shard that holds it" {
+/// A split GGUF whose second shard holds an IQ4_NL n-gram table (`rows` x `dim`, random payload, finite scales) behind
+/// another tensor, so the table sits at a nonzero offset: `table_at` is its byte offset in `shard`.
+pub const GgufTable = struct {
+    td: std.testing.TmpDir,
+    shard: std.ArrayList(u8),
+    table_at: usize,
+    table: NgramTable,
+
+    pub fn deinit(self: *GgufTable) void {
+        self.table.close();
+        self.shard.deinit(testing.allocator);
+        self.td.cleanup();
+    }
+};
+
+pub fn writeGgufTable(rows: u64, dim: u64, seed: u64) !GgufTable {
     const quants = gguf.quants;
-    const ROWS: u64 = 300;
-    const DIM: u64 = 64;
-    const RB: usize = DIM / 32 * 18;
     const W = struct {
         b: std.ArrayList(u8) = .empty,
         fn num(w: *@This(), v: anytype) !void {
@@ -1780,16 +1792,16 @@ test "ngram table: a split GGUF's IQ4_NL table reads in place from the shard tha
     defer s1.b.deinit(testing.allocator);
     try s1.head(0, 0);
     var s2: W = .{};
-    defer s2.b.deinit(testing.allocator);
+    errdefer s2.b.deinit(testing.allocator);
     try s2.head(2, 1);
     // Another tensor first, so the table sits at a nonzero offset of its shard.
     try s2.tensor("x.weight", 32, 1, @backingInt(quants.GgmlType.q8_0), 0);
-    try s2.tensor(gguf.arch.qwen4exp.table_name, DIM, ROWS, @backingInt(quants.GgmlType.iq4_nl), 64);
+    try s2.tensor(gguf.arch.qwen4exp.table_name, dim, rows, @backingInt(quants.GgmlType.iq4_nl), 64);
     while (s2.b.items.len % 32 != 0) try s2.b.append(testing.allocator, 0);
     try s2.b.appendNTimes(testing.allocator, 0, 64);
     const table_at = s2.b.items.len;
-    var prng = std.Random.DefaultPrng.init(0x1a4);
-    for (0..ROWS * DIM / 32) |blk| {
+    var prng = std.Random.DefaultPrng.init(seed);
+    for (0..rows * dim / 32) |blk| {
         var block: [18]u8 = undefined;
         prng.random().bytes(&block);
         const d: f16 = @floatCast(0.01 * @as(f32, @floatFromInt(blk % 7 + 1)));
@@ -1798,7 +1810,7 @@ test "ngram table: a split GGUF's IQ4_NL table reads in place from the shard tha
     }
 
     var td = std.testing.tmpDir(.{});
-    defer td.cleanup();
+    errdefer td.cleanup();
     const io = std.Io.Threaded.global_single_threaded.io();
     try td.dir.writeFile(io, .{ .sub_path = "t-00001-of-00002.gguf", .data = s1.b.items });
     try td.dir.writeFile(io, .{ .sub_path = "t-00002-of-00002.gguf", .data = s2.b.items });
@@ -1809,8 +1821,17 @@ test "ngram table: a split GGUF's IQ4_NL table reads in place from the shard tha
 
     warm_override = false;
     defer warm_override = null;
-    var t = try NgramTable.open(path);
-    defer t.close();
+    return .{ .td = td, .shard = s2.b, .table_at = table_at, .table = try NgramTable.open(path) };
+}
+
+test "ngram table: a split GGUF's IQ4_NL table reads in place from the shard that holds it" {
+    const quants = gguf.quants;
+    const ROWS: u64 = 300;
+    const DIM: u64 = 64;
+    const RB: usize = DIM / 32 * 18;
+    var fx = try writeGgufTable(ROWS, DIM, 0x1a4);
+    defer fx.deinit();
+    const t = &fx.table;
     try testing.expectEqual(embedded_ple.Format.ggml, t.fmt);
     try testing.expectEqual(ROWS, t.rows);
     try testing.expectEqual(@as(u32, DIM), t.dim);
@@ -1818,8 +1839,8 @@ test "ngram table: a split GGUF's IQ4_NL table reads in place from the shard tha
     var got: [DIM]f32 = undefined;
     const ids = [_]i64{ 0, 299, 17, 150 };
     for (ids) |r| {
-        const at = table_at + @as(usize, @intCast(r)) * RB;
-        try quants.dequantize(.iq4_nl, s2.b.items[at..][0..RB], &want);
+        const at = fx.table_at + @as(usize, @intCast(r)) * RB;
+        try quants.dequantize(.iq4_nl, fx.shard.items[at..][0..RB], &want);
         t.row(@intCast(r), &got);
         try testing.expectEqualSlices(f32, &want, &got);
     }

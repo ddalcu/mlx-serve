@@ -7,6 +7,8 @@ const abi = @import("../../../abi/plugin.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const quant_abi = @import("../../../abi/quant.zig");
 const Layout = @import("../../quant/layout.zig").Layout;
+const bases_run = @import("../run.zig");
+const streamed = @import("../../weights/streamed.zig");
 const trunk = @import("trunk.zig");
 
 const gpa = std.heap.c_allocator;
@@ -118,25 +120,13 @@ pub fn finish(m: *Model, f: *const abi.Forward, hidden: Array, out: *abi.Forward
     out.logits = .{ .ctx = rows.ctx };
 }
 
-/// Frees what a failed forward left in `out`.
-pub fn clear(out: *abi.ForwardOut, captured: usize) void {
-    for ([_]*abi.Array{ &out.logits, &out.hidden }) |a| if (a.ctx != null) {
-        _ = mlx.mlx_array_free(.{ .ctx = a.ctx });
-        a.* = .{};
-    };
-    if (out.captured) |c| for (c[0..captured]) |*a| if (a.ctx != null) {
-        _ = mlx.mlx_array_free(.{ .ctx = a.ctx });
-        a.* = .{};
-    };
-}
-
 /// One slot's rows through `fwd.hidden` (a table forward module), its head and captures into `out`.
 pub fn forwardOne(comptime name: []const u8, comptime fwd: type, m: *Model, ops: *const abi.CacheOps, f: *const abi.Forward, out: *abi.ForwardOut) abi.Verdict {
     if (f.caches.len != 1 or f.positions.len != 1) return abi.Verdict.refuse(.unsupported, name ++ ": one slot's rows at a time");
     if (f.capture_layers.len > 0 and out.captured == null) return abi.Verdict.refuse(.failed, name ++ ": capture layers without an output");
     if (f.media.ctx != null and !@hasField(fwd.Step, "media")) return abi.Verdict.refuse(.unsupported, name ++ ": no media rows");
     one(fwd, m, ops, f, out) catch |e| {
-        clear(out, f.capture_layers.len);
+        bases_run.clearForwardOut(out, f.capture_layers.len);
         return abi.Verdict.named(.failed, @errorName(e));
     };
     return .ok;
@@ -182,25 +172,8 @@ pub fn meters(mp: *anyopaque, _: u32, out: *abi.Str) callconv(.c) void {
 /// forward's reads.
 pub fn settleBank(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) abi.Verdict {
     const r = m.routed orelse return .ok;
-    const vec = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(vec);
-    for ([_]abi.Array{ out.logits, out.hidden }) |a| if (a.ctx != null) {
-        _ = mlx.mlx_vector_array_append_value(vec, .{ .ctx = a.ctx });
-    };
-    if (out.captured) |c| for (c[0..f.capture_layers.len]) |a| if (a.ctx != null) {
-        _ = mlx.mlx_vector_array_append_value(vec, .{ .ctx = a.ctx });
-    };
-    mlx.check(mlx.mlx_eval(vec)) catch |e| {
-        clear(out, f.capture_layers.len);
-        return abi.Verdict.named(.failed, @errorName(e));
-    };
-    r.settle() catch |e| {
-        clear(out, f.capture_layers.len);
-        return abi.Verdict.named(.failed, @errorName(e));
-    };
-    return .ok;
+    return streamed.settleOut(r, f, out);
 }
-
 
 // Bar: main's streamed path. A `prompt_last_row` model (Ling's streaming pack) runs a one-slot last-row prompt's head
 // over its last `head_tail_rows` rows; an all-rows ask, a prompt within the tail and a model without the cap (GLM-5.3-

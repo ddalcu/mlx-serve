@@ -1902,6 +1902,16 @@ struct MusicModelPreset: Identifiable, Hashable {
     /// list in the instruction). Music 3 names both fields a 400. Gates the
     /// mode control AND every field it brings.
     var supportsSourceAudio: Bool { family == .acestep }
+    /// Tasks offered in the Music pane's mode picker.
+    var availableTasks: [MusicTask] {
+        switch family {
+        case .acestep: return MusicTask.allCases
+        case .acemusic: return [.text2music, .cover]
+        default: return [.text2music]
+        }
+    }
+    /// ACE-Music-V1-Flash: optional ABC score planning (`use_abc`) and symbolic ABC cover (`task: "cover"` + `abc`).
+    var supportsAceMusicScore: Bool { family == .acemusic }
 
     /// ACE-Step v1.5 XL Turbo, 8-bit — 4B-class DiT, 8-step distilled.
     /// Published converted repo (DiT+encoders, Oobleck VAE, Qwen3-Embedding
@@ -2696,10 +2706,10 @@ extension ImageModelPreset {
     }
 
     /// Runtime LoRA adapters attach to the DiT (`gen.ImageEngine.setLoras`).
-    /// Mage-Flow has no LoRA path, so a picked adapter matches 0 modules → 400.
+    /// Mage-Flow and Ming-Image have no LoRA path, so a picked adapter matches 0 modules → 400.
     var supportsLoRA: Bool {
         switch variant {
-        case .mageFlowTurbo, .mageFlowEditTurbo, .minimaxH3Image, .mingImage: return false
+        case .mageFlowTurbo, .mageFlowEditTurbo, .mingImage: return false
         default: return true
         }
     }
@@ -2911,13 +2921,8 @@ struct AudioGenRequest {
     /// Path to a normalized 24 kHz mono WAV of the voice to clone. `nil` falls
     /// back to the model's default voice (no cloning).
     var refAudioPath: String? = nil
-    /// Transcript of the reference clip. Optional — supplying it can make voice
-    /// cloning more stable.
-    var refText: String = ""
     /// Playback speed multiplier.
     var speed: Double = 1.0
-    /// Sampling temperature — higher is more expressive/varied.
-    var temperature: Double = 0.7
     /// Keep the model resident after this generation (default off → unload).
     var keepResident: Bool = false
     /// Max-quality opt-out of the server's fast recipe ("fast": false — every
@@ -2972,6 +2977,8 @@ struct MusicGenRequest {
     /// `supportsScore`.
     var plan: MusicPlan = .full
     var score: String = ""
+    /// ACE-Music: plan an ABC score before music tokens (`use_abc: true`) on Text to music.
+    var useAbc: Bool = false
     /// Max-quality opt-out of the server's fast recipe ("fast": false — every
     /// forward dense, ~2.8x slower at 768p, "just a smidge better").
     var bestQuality: Bool = false

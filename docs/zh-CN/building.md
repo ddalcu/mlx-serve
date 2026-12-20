@@ -8,7 +8,7 @@
 
 - macOS 26.2+ 与 Apple Silicon（M1/M2/M3/M4/M5）—— 内置的 MLX 以 deployment target 26.2 构建，因此 M5 神经加速器（NAX）kernel 是启用状态随包的
 - Xcode 26.2+ 与 Metal Toolchain 组件 —— mlx + mlx-c 是由 `scripts/build-mlx.sh` 编译的固定子模块，不是 brew 包，所以 brew bottle 静默省略的那些 NAX kernel 都被包含进来。Xcode 26 把 Metal 编译器作为单独的下载项发布，因此如果 `xcrun -sdk macosx metal --version` 失败，先运行 `xcodebuild -downloadComponent MetalToolchain`
-- cmake 与 libwebp：在仓库根目录执行 `brew bundle install --file=Brewfile`。cmake 构建 mlx 子模块，webp 在视觉流水线中解码图像（`webp >= 1.6.0`，构建时检查）
+- cmake：在仓库根目录执行 `brew bundle install --file=Brewfile`。cmake 构建 mlx 子模块
 - [Zig 0.17](https://ziglang.org/download/) —— 由 `./scripts/fetch-zig.sh` 自动落到 `.zig-toolchain/`
 
 ## 应用 + 服务器
@@ -35,13 +35,13 @@ zig build -Doptimize=ReleaseFast                     # 始终用 ReleaseFast；D
 
 ## Linux 与 Windows（NVIDIA）
 
-每个版本都附带 `mlx-serve-linux-x64-cuda13.tar.gz`（RTX 20 到 50 系列）和 `mlx-serve-linux-arm64-cuda13.tar.gz`（GH200、Jetson Thor、DGX Spark）。它们需要 580 或更新的 NVIDIA 驱动、CUDA 13 工具包、cuDNN 9、OpenBLAS/LAPACKE、libwebp，以及 Avahi 的 dns_sd 兼容库。解压到一个空文件夹（压缩包里没有顶层目录），然后运行 `zig-out/bin/mlx-serve`；它会在自己旁边找到所需的库。
+每个版本都附带 `mlx-serve-linux-x64-cuda13.tar.gz`（RTX 20 到 50 系列）和 `mlx-serve-linux-arm64-cuda13.tar.gz`（GH200、Jetson Thor、DGX Spark）。它们需要 580 或更新的 NVIDIA 驱动、CUDA 13 工具包、cuDNN 9、OpenBLAS/LAPACKE，以及 Avahi 的 dns_sd 兼容库。解压到一个空文件夹（压缩包里没有顶层目录），然后运行 `zig-out/bin/mlx-serve`；它会在自己旁边找到所需的库。
 
 在 Linux 上构建：从全新检出的仓库运行 `./scripts/build-linux.sh`。在 Windows 上，`powershell -File scripts\build-windows.ps1` 会构建 `mlx-serve.exe` 并打包成 `dist\mlx-serve-windows-x64.zip`；构建需要 Visual Studio 2022 C++ 工具、CMake、Ninja、Git、CUDA 13.0 工具包与 cuDNN 9，运行则需要带 CUDA 13 与 cuDNN 9 的 NVIDIA 驱动。kernel、各设备默认值与内存说明见 [CUDA.md](../CUDA.md)（英文）。
 
 ## 封闭式测试（Linux 上也可以）
 
-逐步预览编码器（`src/sdk/media/preview.zig` + `src/sdk/media/jpeg.zig` + `src/sdk/media/latent_rgb.zig`）不链接 MLX，也不链接 Homebrew webp，因此任何机器（包括 Linux Cloud Agent）都能在没有 GPU 的情况下构建并运行它：
+逐步预览编码器（`src/sdk/media/preview.zig` + `src/sdk/media/jpeg.zig` + `src/sdk/media/latent_rgb.zig`）不链接 MLX，因此任何机器（包括 Linux Cloud Agent）都能在没有 GPU 的情况下构建并运行它：
 
 ```bash
 ./scripts/fetch-zig.sh

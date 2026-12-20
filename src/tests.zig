@@ -169,6 +169,8 @@ test {
     _ = @import("engines/mlx/spec/mtp_replay_test.zig");
     _ = @import("engines/mlx/spec/mtp_lookup.zig");
     _ = @import("host/http/server.zig");
+    _ = @import("host/http/routes.zig");
+    _ = @import("host/api/openapi.zig");
     _ = @import("host/api/cache_rdma.zig");
     _ = @import("engines/mlx/admission/admit.zig");
     _ = @import("engines/mlx/admission/bills.zig");
@@ -367,6 +369,7 @@ test {
     _ = @import("plugins/minimax_h3/vsa.zig");
     _ = @import("plugins/minimax_h3/cluster.zig");
     _ = @import("engines/mlx/cluster/distributed.zig");
+    _ = @import("engines/mlx/cluster/overlap_test.zig");
     _ = @import("plugins/minimax_h3/vision.zig");
     _ = @import("plugins/minimax_h3/vae.zig");
     _ = @import("plugins/minimax_h3/audio.zig");

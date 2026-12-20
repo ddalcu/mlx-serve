@@ -67,7 +67,7 @@ pub const MtpHead = struct {
         const r = weights.Reader.init(src, cfg, s);
 
         const lin_base: []const u8 = blk: {
-            inline for (.{ "mtp_linear", "model.mtp_linear", "mtp.linear" }) |cand| {
+            inline for (.{ "mtp_linear", "model.mtp_linear", "mtp.linear", "language_model.mtp.eagle_linear" }) |cand| {
                 if (r.has(cand ++ ".weight")) break :blk cand;
             }
             return null;
@@ -86,13 +86,13 @@ pub const MtpHead = struct {
 
         if (mcfg.norm_strategy == .megatron) {
             const ne_k: []const u8 = blk: {
-                inline for (.{ "mtp_norm_e.weight", "model.mtp_norm_e.weight", "mtp.norm_e.weight" }) |c| {
+                inline for (.{ "mtp_norm_e.weight", "model.mtp_norm_e.weight", "mtp.norm_e.weight", "language_model.mtp.norm_e.weight" }) |c| {
                     if (r.has(c)) break :blk c;
                 }
                 return error.MissingWeight;
             };
             const nh_k: []const u8 = blk: {
-                inline for (.{ "mtp_norm_h.weight", "model.mtp_norm_h.weight", "mtp.norm_h.weight" }) |c| {
+                inline for (.{ "mtp_norm_h.weight", "model.mtp_norm_h.weight", "mtp.norm_h.weight", "language_model.mtp.norm_h.weight" }) |c| {
                     if (r.has(c)) break :blk c;
                 }
                 return error.MissingWeight;
@@ -102,44 +102,21 @@ pub const MtpHead = struct {
         }
 
         const mn_k: []const u8 = blk: {
-            inline for (.{ "mtp_norm.weight", "model.mtp_norm.weight", "mtp.norm.weight", "mtp.out_norm.weight" }) |c| {
+            inline for (.{ "mtp_norm.weight", "model.mtp_norm.weight", "mtp.norm.weight", "mtp.out_norm.weight", "language_model.mtp.norm.weight" }) |c| {
                 if (r.has(c)) break :blk c;
             }
             return error.MissingWeight;
         };
         h.mtp_norm = try r.share(mn_k);
 
-        const lp = [_][]const u8{ "mtp_layers.0", "model.mtp_layers.0", "mtp.layers.0", "mtp.layer" };
+        const lp = [_][]const u8{ "mtp_layers.0", "model.mtp_layers.0", "mtp.layers.0", "mtp.layer", "language_model.mtp.layers.0" };
         var kb: [256]u8 = undefined;
 
         h.attn_norm = try r.share(r.findKey(&kb, &lp, "attention_norm.weight") catch
             try r.findKey(&kb, &lp, "input_layernorm.weight"));
 
-        // DSA Sparse MQA + Lightning Indexer (always full indexer on MTP layer 0).
-        h.dsa_w = blk: {
-            var dw: weights.DsaWeights = .{};
-            errdefer dw.deinit();
-            const q_dim = cfg.num_attention_heads * cfg.head_dim;
-            dw.wq = try r.loadLinearOf(&lp, &.{ "attention.wq", "self_attn.wq", "self_attn.q_proj" }, cfg.hidden_size);
-            dw.wk = try r.loadLinearOf(&lp, &.{ "attention.wk", "self_attn.wk", "self_attn.k_proj" }, cfg.hidden_size);
-            dw.wv = try r.loadLinearOf(&lp, &.{ "attention.wv", "self_attn.wv", "self_attn.v_proj" }, cfg.hidden_size);
-            dw.wo = r.loadLinearAny(&lp, "attention.wo", q_dim) catch try r.loadLinearAny(&lp, "self_attn.o_proj", q_dim);
-
-            dw.indexer = iblk: {
-                var ix: weights.IndexerWeights = .{};
-                errdefer ix.deinit();
-                ix.q_input_norm_w = try r.share(r.findKey(&kb, &lp, "attention.indexer.q_input_norm.weight") catch try r.findKey(&kb, &lp, "self_attn.indexer.q_input_norm.weight"));
-                ix.q_input_norm_b = try r.share(r.findKey(&kb, &lp, "attention.indexer.q_input_norm.bias") catch try r.findKey(&kb, &lp, "self_attn.indexer.q_input_norm.bias"));
-                ix.wq_b = r.loadLinearAny(&lp, "attention.indexer.wq_b", cfg.hidden_size) catch try r.loadLinearAny(&lp, "self_attn.indexer.wq_b", cfg.hidden_size);
-                ix.wk = r.loadLinearAny(&lp, "attention.indexer.wk", cfg.hidden_size) catch try r.loadLinearAny(&lp, "self_attn.indexer.wk", cfg.hidden_size);
-                ix.k_norm_w = try r.share(r.findKey(&kb, &lp, "attention.indexer.k_norm.weight") catch try r.findKey(&kb, &lp, "self_attn.indexer.k_norm.weight"));
-                ix.k_norm_b = try r.share(r.findKey(&kb, &lp, "attention.indexer.k_norm.bias") catch try r.findKey(&kb, &lp, "self_attn.indexer.k_norm.bias"));
-                ix.weights_proj = r.loadLinearAny(&lp, "attention.indexer.weights_proj", cfg.hidden_size) catch try r.loadLinearAny(&lp, "self_attn.indexer.weights_proj", cfg.hidden_size);
-                break :iblk ix;
-            };
-            try weights.fuseDsaInputs(&dw, s);
-            break :blk dw;
-        };
+        // The head's one layer always carries a full Lightning Indexer.
+        h.dsa_w = try weights.loadDsa(&r, &lp, true);
 
         h.ffn_norm = try r.share(r.findKey(&kb, &lp, "ffn_norm.weight") catch
             try r.findKey(&kb, &lp, "post_attention_layernorm.weight"));
@@ -274,14 +251,14 @@ pub fn forwardRows(
     // NoPE DSA causal mask indexes the head's own KV cache length.
     for (caches, 0..) |cache, i| offsets[i] = @intCast(ops.len(cache, 0));
     const spec: config.BlockSpec = .{ .mixer = .dsa, .dsa_sharing = .full };
-    const attn_out = try dsa.forward(sc, &h.dsa_cfg, spec, &h.dsa_w, normed_attn, ops, caches, 0, offsets, topk, parts);
+    const attn_out = try dsa.forward(sc, &h.dsa_cfg, spec, &h.dsa_w, normed_attn, ops, caches, 0, offsets, topk, parts, false);
     if (trace) |tr| tr.attn_out = sc.out(attn_out);
 
     const x1 = try sc.add(x, attn_out);
     const normed_ffn = try sc.rms(x1, h.ffn_norm, cfg.rms_norm_eps);
     const ffn_out = switch (h.ffn) {
         .moe => |*mw| try moe.forwardMoe(sc, cfg, mw, shortcut_in orelse normed_ffn, normed_ffn),
-        .dense => |*df| try moe.forwardDense(sc, df, normed_ffn, cfg.activation_tanh_clamp_scale),
+        .dense => |*df| try moe.forwardDense(sc, df, normed_ffn, cfg.activation_tanh_clamp_scale, false),
         .none => unreachable,
     };
     if (trace) |tr| tr.ffn_out = sc.out(ffn_out);
@@ -293,6 +270,7 @@ pub fn forwardRows(
 
 fn loadHook(mp: *anyopaque, ctx: *const abi.LoadCtx) callconv(.c) Verdict {
     const m: *@import("plugin.zig").Model = @ptrCast(@alignCast(mp));
+    if (m.rank.active()) return Verdict.refuse(.unsupported, "MissingMtpWeight");
     if (m.mtp == null and ctx.weights != null) {
         m.mtp = MtpHead.load(ctx, &m.cfg) catch |e| return Verdict.named(.failed, @errorName(e));
     }

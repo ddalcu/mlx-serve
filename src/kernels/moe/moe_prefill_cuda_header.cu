@@ -174,8 +174,9 @@ __device__ __forceinline__ void msv_expert_tile(uint8_t* smem, const uint32_t* l
           const uint4 v = braw[j][i];
           const uint32_t vw[4] = {v.x, v.y, v.z, v.w};
           uint32_t out[CV / 2];
-          if constexpr (FMT == 3) {
-            const __nv_bfloat162 s0 = __float2bfloat162_rn(msv_e4m3(bsc[j][i])), s1 = __float2bfloat162_rn(msv_e4m3(bsc[j][i] >> 8));
+          if constexpr (BITS == 4) {
+            const __nv_bfloat162 s0 = __float2bfloat162_rn(FMT == 2 ? msv_ue8m0(bsc[j][i]) : msv_e4m3(bsc[j][i]));
+            const __nv_bfloat162 s1 = FMT == 2 ? s0 : __float2bfloat162_rn(msv_e4m3(bsc[j][i] >> 8));
             #pragma unroll
             for (int w4 = 0; w4 < 4; ++w4)
               #pragma unroll
@@ -260,12 +261,12 @@ __device__ __forceinline__ void msv_tile_store(__nv_bfloat16* y, const float (&a
         }
       }
 }
-// Code -> bf16 table after the tiles: nvfp4 maps a byte to two bf16 (low nibble first), mxfp8 to one.
+// Code -> bf16 table after the tiles: both fp4 formats map a byte to two bf16 (low nibble first), mxfp8 to one.
 template <int FMT, int ST>
 __device__ __forceinline__ uint32_t* msv_lut(uint8_t* smem) {
   uint32_t* lut = reinterpret_cast<uint32_t*>(smem + ST * 64 * 128 * 2 + 128 * 128 * 2);
   const int i = threadIdx.x;
-  if constexpr (FMT == 3) {
+  if constexpr (FMT == 2 || FMT == 3) {
     const float2 p = msv_e2m1x2(i);
     __nv_bfloat162 b = __floats2bfloat162_rn(p.x, p.y);
     lut[i] = *reinterpret_cast<uint32_t*>(&b);

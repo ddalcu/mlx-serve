@@ -136,12 +136,14 @@ mono = all(w["start"] <= w["end"] and (i == 0 or words[i - 1]["start"] <= w["sta
 fox = [w for w in words if w["word"].lower().strip(".,") == "fox"]
 ok("[9] verbose_json times every word, in order, inside the clip", st == 200 and len(words) >= 12 and mono and words[-1]["end"] < 12
    and fox and 0.4 < fox[0]["start"] < 2.0, (st, words[:6], words[-3:]))
+ok("[9a] the CTC head scores each timed word", words and all(0 <= w.get("confidence", -1) <= 1 for w in words), words[:4])
 ok("[9b] srt answers with its own times", transcribe("en", response_format="srt")[0] == 200)
 
 import wave
 with wave.open(f"{scratch}/a.wav") as w: first_len = w.getnframes() / w.getframerate()
-st, r = transcribe("two", response_format="diarized_json")
+st, r = transcribe("two", response_format="diarized_json", **{"timestamp_granularities[]": "word"})
 segs = r.get("segments", []) if st == 200 else []
+timed = r.get("words", []) if st == 200 else []
 speakers = {s.get("speaker") for s in segs} - {None}
 ok("[10] diarized_json hears two voices without a companion model", st == 200 and len(speakers) >= 2, (st, r if st != 200 else sorted(map(str, speakers))))
 ok("[10b] speaker turns carry no <spk:> tags in their text", st == 200 and not any("<spk" in s["text"] for s in segs), segs[:3])
@@ -150,7 +152,8 @@ after = {s["speaker"] for s in segs if s["start"] >= first_len - 0.3}
 ok("[10c] the first voice speaks until its clip ends, the second after", len(before) == 1 and len(after) == 1 and before != after, (first_len, [(s["speaker"], round(s["start"], 2), round(s["end"], 2)) for s in segs]))
 st, r = transcribe("two", response_format="verbose_json", **{"timestamp_granularities[]": "word"})
 words = r.get("words", []) if st == 200 else []
-ok("[10d] words are timed across both clips, in order", len(words) > 20 and all(words[i]["start"] <= words[i + 1]["start"] + 0.001 for i in range(len(words) - 1)) and words[-1]["end"] > first_len, (st, words[-3:]))
+ok("[10d] every diarized word has acoustic confidence", len(timed) > 20 and all(0 <= w.get("confidence", -1) <= 1 for w in timed), timed[:4])
+ok("[10e] words are timed across both clips, in order", len(words) > 20 and all(words[i]["start"] <= words[i + 1]["start"] + 0.001 for i in range(len(words) - 1)) and words[-1]["end"] > first_len, (st, words[-3:]))
 
 sys.exit(1 if fails else 0)
 PY

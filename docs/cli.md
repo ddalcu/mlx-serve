@@ -60,6 +60,8 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 
 ## CLI options
 
+A size flag (`N{KB,MB,GB}`) counts in powers of 1024: a bare `N` is GB, `NB` is bytes.
+
 | Flag | Default | Description |
 |---|---|---|
 | `--model PATH` | none (serve: every model in `~/.mlx-serve/models`) | Path to the model directory or a `.gguf` file |

@@ -683,6 +683,11 @@ pub const ModelConfig = struct {
     mv_rope_theta: f64 = 10000.0,
     mv_max_image_tokens: u32 = 0, // processor cap, in MERGED tokens
     mv_full_attn: [MAX_VISION_LAYERS]bool = @splat(false),
+    /// 1.5+ (`use_ij_pos_encoding`): the learned position table is sampled `meshgrid(..., indexing="ij")`. 1.0 sampled
+    /// it "xy", so its patch (h, w) grid reads the table as a (w, h) grid (transformers' `grid_thw[:, [0, 2, 1]]`).
+    mv_ij_pos: bool = false,
+    /// 1.5+ video: frames pool `sqrt(ratio)` x `sqrt(ratio)` patches before the merge (1 = no pooling).
+    mv_video_compression: u32 = 1,
     // LFM2-VL vision (src/plugins/lfm2/vision.zig). The tower's geometry comes from the
     // generic vision_* fields above (it is a stock SigLIP2); these are LFM2-VL's
     // own wrapper — the projector, and the NaFlex processor's token budget.
@@ -3053,6 +3058,12 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
                     if (v == .integer) config.mv_pos_side = try jsonU32(v);
                 }
                 if (jsonField(vc, "layer_norm_eps")) |v| config.mv_ln_eps = try jsonFloat(v);
+                if (jsonField(vc, "use_ij_pos_encoding")) |v| {
+                    if (v == .bool) config.mv_ij_pos = v.bool;
+                }
+                if (jsonField(vc, "video_compression_ratio")) |v| {
+                    if (v == .integer) config.mv_video_compression = try jsonU32(v);
+                }
                 if (jsonField(vc, "rope_parameters")) |rp| {
                     if (rp == .object) {
                         if (jsonField(rp.object, "rope_theta")) |v| config.mv_rope_theta = try jsonFloat(v);
@@ -7092,6 +7103,25 @@ test "ModelConfig parses the muse_glimmer vision tower (own key spellings, windo
     try testing.expectEqual(@as(u32, 200092), config.image_token_id);
     try testing.expectEqual(@as(u32, 200080), config.boi_token_id);
     try testing.expectEqual(@as(u32, 200081), config.eoi_token_id);
+    // 1.0 ships neither key: the table is read "xy" and frames are not pooled.
+    try testing.expect(!config.mv_ij_pos);
+    try testing.expectEqual(@as(u32, 1), config.mv_video_compression);
+}
+
+test "ModelConfig reads Muse-Glimmer 1.5's vision keys (ij position table, video pooling)" {
+    const json =
+        \\{"model_type": "muse_glimmer", "image_token_id": 200092, "projector_hidden_size": 4096,
+        \\ "text_config": {"model_type": "muse_glimmer_text", "hidden_size": 6656, "head_dim": 128,
+        \\                 "num_attention_heads": 32, "num_key_value_heads": 2, "rms_norm_eps": 1e-05},
+        \\ "vision_config": {"model_type": "muse_glimmer_vision", "hidden_size": 1536, "intermediate_size": 8960,
+        \\   "layer_types": ["window_attention", "full_attention"], "merge_size": 2, "num_attention_heads": 16,
+        \\   "num_hidden_layers": 2, "patch_size": 14, "patch_temporal": 2, "pos_emb_height": 32, "pos_emb_width": 32,
+        \\   "use_ij_pos_encoding": true, "video_compression_ratio": 4}}
+    ;
+    const config = try parseConfigFromJson(testing.allocator, json);
+    try testing.expect(config.muse_vision);
+    try testing.expect(config.mv_ij_pos);
+    try testing.expectEqual(@as(u32, 4), config.mv_video_compression);
 }
 
 test "ModelConfig muse_glimmer_text flat sibling collapses onto muse_glimmer with bare prefix" {
