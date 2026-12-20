@@ -78,7 +78,8 @@ pub const Bound = struct {
     ladder_asked: bool = false,
     /// Each layer's kind (`CacheHooks.layout`), `.full` past the layout or without one.
     kinds: [128]abi.LayerKind = @splat(.full),
-    /// Pipeline-parallel rank 0's handle on its workers (`ModelTable.dist`); null when standalone or on a worker.
+    tensor_live: u32 = 0,
+    /// Rank 0's handle on its workers (`ModelTable.dist`), null when standalone or on a worker.
     dist_peer: ?*distributed.Peer = null,
 
     /// True while `slot`'s plugin GPU state is retained in `seqs` for `adoptFor`.
@@ -1155,6 +1156,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         if (distributed.peer()) |p| (if (p.mode == .tensor) p else null) else null
     else
         null;
+    config.dist_tensor_slots = if (tp_peer) |p| p.tensor_slots else null;
     var rank0_dist: abi.DistOps = if (tp_peer) |p| distributed.tensorOps(&p.link, p.prefill_overlap) else undefined;
     const load_dist: ?*const abi.DistOps = worker_dist orelse if (tp_peer != null) &rank0_dist else null;
     const m = b.table.load(&.{
@@ -1370,7 +1372,7 @@ fn slotFor(xfm: *const Transformer, ctx: *const ForwardCtx) cache_ops.Slot {
     return .{ .kv = ctx.cache, .ssm = ctx.ssm_entries orelse &.{}, .packed_reads = ctx.kv_attn_fused, .packed_verify = ctx.kv_attn_verify_fused, .batched_append = xfm.batched_kv_append_override orelse true, .checkpoints = ctx.cp_sink };
 }
 
-fn freeOut(out: *const abi.ForwardOut, captured: []const abi.Array) void {
+pub fn freeOut(out: *const abi.ForwardOut, captured: []const abi.Array) void {
     for ([_]abi.Array{ out.logits, out.hidden, out.draft_probs }) |x| if (x.ctx != null) {
         _ = mlx.mlx_array_free(.{ .ctx = x.ctx });
     };
@@ -1526,11 +1528,9 @@ fn forwardDistPipeline(
 /// `table.forward` in lockstep over the group's JACCL collectives (capturing rank 0's `capture_layers` for DFlash/DSpark).
 fn forwardDistTensor(
     a: std.mem.Allocator,
-    table: *const abi.ModelTable,
-    m: *anyopaque,
+    b: *Bound,
     f: *const abi.Forward,
     token_ids: Array,
-    offset: usize,
     peer: *distributed.Peer,
     out: *abi.ForwardOut,
     captured: []abi.Array,
@@ -1552,20 +1552,24 @@ fn forwardDistTensor(
     const ptr = mlx.mlx_array_data_int32(ids_i32) orelse return error.PluginForwardFailed;
     for (0..n) |i| toks[i] = @intCast(ptr[i]);
 
-    try distributed.broadcastPluginTpStep(peer, f.mode, f.logits, offset, toks);
-
     var f_tp = f.*;
     f_tp.tokens = .of(toks);
     f_tp.ids = .{};
     // The drain below evaluates the step at once: host work deferred past it would land after its reads.
     f_tp.defer_host = false;
     if (f_tp.logits == .none) f_tp.want_hidden = true;
-    const v = table.forward(m, &f_tp, out);
+    try callTensor(b, peer, &f_tp, out, captured);
+}
+
+pub fn callTensor(b: *const Bound, peer: ?*distributed.Peer, f: *const abi.Forward, out: *abi.ForwardOut, captured: []abi.Array) !void {
+    if (peer) |p| try distributed.broadcastPluginTpStep(p, f);
+    const v = b.table.forward(b.model, f, out);
     if (!v.isOk()) {
         freeOut(out, captured);
-        log.err("[plugin] {s}: dist tensor forward failed: {s}\n", .{ table.name.slice(), v.why.slice() });
+        log.err("[plugin] {s}: dist tensor forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
         return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
     }
+    errdefer freeOut(out, captured);
     // Always drain this step's collectives before returning so rank 0 never broadcasts the next OP_PLUGIN_TP
     // (or drops an unused warmup/prefill logits tensor) while workers are still inside this step's all_sum.
     {
@@ -1762,7 +1766,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         intree.enter(ctx);
         defer intree.leave();
         if (peer.mode == .tensor) {
-            try forwardDistTensor(xfm.allocator, b.table, b.model, &row.f, token_ids, row.base, peer, &out, row.captured[0..row.n_captured], xfm.s);
+            try forwardDistTensor(xfm.allocator, b, &row.f, token_ids, peer, &out, row.captured[0..row.n_captured], xfm.s);
         } else if (plugin_config.tableDist(b.table)) |dist| {
             try forwardDistPipeline(b.table, b.model, dist, &row.f, row.base, peer, &out, row.captured[0..row.n_captured]);
         } else {
@@ -1853,6 +1857,7 @@ pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_i
 /// The served model's own block drafter (`SpecHooks.native_drafter`), null without one.
 pub fn nativeDrafter(xfm: *const Transformer) ?*const abi.NativeDrafter {
     const b = xfm.plugin orelse return null;
+    if (b.dist_peer) |p| if (p.tensor_slots != 0) return null;
     const spec = b.table.spec orelse return null;
     if (spec.size < @offsetOf(abi.SpecHooks, "native_drafter") + @sizeOf(?*const abi.NativeDrafter)) return null;
     return spec.native_drafter;
@@ -2331,6 +2336,8 @@ fn forwardEncoderBatch(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids
 /// but the last (a resumed prefill still forwards a token); null when the model keeps no such state.
 pub fn resumePrompt(xfm: *const Transformer, ctx: *ForwardCtx, prompt: []const u32, media: ?Array) ?u64 {
     const b = xfm.plugin orelse return null;
+    // A worker starts each generation at zero, even if rank zero could resume locally.
+    if (b.dist_peer) |p| if (p.tensor_slots != 0) return null;
     const f = b.table.cache.resume_prompt orelse return null;
     const n = f(b.model, settle.slotId(b, ctx), .of(prompt), .{ .ctx = if (media) |m| m.ctx else null });
     return @min(n, prompt.len -| 1);
@@ -2508,20 +2515,27 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
         .tokens = .of(next_tokens),
         .slots = .of(slot_ids[0..n]),
         .positions = .of(positions[0..n]),
-        .defer_host = settle.defersHost(xfm),
+        .defer_host = b.dist_peer == null and settle.defersHost(xfm),
         .caches = .of(handles[0..n]),
         .cache_ops = &cache_ops.ops,
         .ablation = try ablated.init(ctxs),
         .adapter_id = batchAdapter(ctxs),
     };
     var out: abi.ForwardOut = .{};
-    intree.enterBatch(ctxs);
-    const v = b.table.forward(b.model, &f, &out);
-    intree.leaveBatch();
-    if (!v.isOk()) {
-        freeOut(&out, &.{});
-        log.err("[plugin] {s}: batched forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
-        return error.PluginForwardFailed;
+    {
+        intree.enterBatch(ctxs);
+        defer intree.leaveBatch();
+        if (b.dist_peer) |peer| {
+            if (peer.mode != .tensor or peer.tensor_slots <= 1) return error.PluginForwardUnsupported;
+            try callTensor(b, peer, &f, &out, &.{});
+        } else {
+            const v = b.table.forward(b.model, &f, &out);
+            if (!v.isOk()) {
+                freeOut(&out, &.{});
+                log.err("[plugin] {s}: batched forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
+                return error.PluginForwardFailed;
+            }
+        }
     }
     // Module-owned state: no cache is appended to, so each slot's step moves here, as `forward`'s does.
     if (xfm.config.plugin.?.parsed.caps.owns_decode_state) for (ctxs) |c| {
@@ -3766,6 +3780,7 @@ test "plugin driver forward routes through DistHooks.serve when dist_peer is set
 
     var fake_peer: distributed.Peer = undefined;
     fake_peer.mode = .pipeline;
+    fake_peer.tensor_slots = 0;
     var rm: RouteModel = .{};
     var bound: Bound = .{
         .table = &RouteModel.table,
