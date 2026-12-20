@@ -22,6 +22,9 @@
 # A Shared global's pointer to the host's copy (its storage is never in a unit).
 ~^sdk\.util\.shared\.Shared\(.*\)\.cached$
 
+# Unseeded sampling keys: a unit counts its own draws; the clock reading mixed into each key decorrelates the units.
+engines.mlx.sampling.lazy.unseeded_draw_ctr
+
 # Named: device probes, load-time counters each unit logs itself, test-only state.
 engines.mlx.diag.profile.dispatch_probe_cached
 engines.mlx.kv.cache.KVCache.kv_cap_buf_grows
@@ -80,9 +83,9 @@ sdk.blocks.attention.sdpa.nax_sdpa_avail_cache
 sdk.blocks.attention.sparse_block.decode.zero_place_arr
 sdk.blocks.dit.w8a8.signs_cache
 sdk.blocks.gdn.decode.k1_cache
-sdk.blocks.gdn.decode.k1f_cache
 sdk.blocks.gdn.decode.k1p_cache
 sdk.blocks.gdn.decode.k1s_cache
+sdk.blocks.gdn.decode.k1s_rb_cache
 sdk.blocks.gdn.decode.k1tr_cache
 sdk.blocks.gdn.decode.k2_cache
 sdk.blocks.hc.hc_decode2.env_enabled
@@ -97,6 +100,7 @@ engines.mlx.methods.moe.moeMLP2WithRouter.Once.logged.4
 plugins.qwen4_exp.trunk.moe.moeMLP2WithRouter.Once.logged.2
 plugins.qwen4_exp.trunk.moe.moeMLP2WithRouter.Once.logged.3
 plugins.qwen4_exp.trunk.moe.moeMLP2WithRouter.Once.logged.4
+plugins.qwen4_exp.trunk.moe.moeMLP2WithRouter.Once.logged.5
 sdk.blocks.moe.moe_cuda.env_enabled
 sdk.blocks.moe.moe_prefill_cuda.env_enabled
 sdk.blocks.qmm.lane_qmm.mdims_cache
@@ -114,6 +118,8 @@ host.registry.memory_ceiling.wired_limit_bytes_cached
 sdk.spec.mtp.mtp.top32_final_cached
 sdk.spec.mtp.mtp.top32_partial_cached
 sdk.blocks.linear.verify_projection.verify_wide_configs
+sdk.blocks.moe.gather_qmm_nax.mm_configs
+sdk.blocks.rope.qk_norm_rope.qk_fused_fires
 # foreign quant layouts an outside plugin registers in its own dylib; a server unit holds an empty copy
 sdk.quant.foreign.registry
 
@@ -128,6 +134,10 @@ plugins.deepseek_v41.ablation.tap_tie
 ~^plugins\.ming_tts\.fused\.(enabled_cache|k_\w+)$
 plugins.ming_tts.model.act_cls
 plugins.ming_tts.model.act_stream
+
+# Each launch can rebuild its config from MmKey. Only the local decoder attention tests read the fire count.
+sdk.blocks.moe.gather_qmm_nax.mm_configs
+sdk.blocks.rope.qk_norm_rope.qk_fused_fires
 
 # Constant zero-weight placeholder array (same class as `no_bias`) and deterministic engine build-id cache
 sdk.blocks.moe.gather_qmm_nax.no_wt

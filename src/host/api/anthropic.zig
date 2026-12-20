@@ -34,7 +34,6 @@ const dsv4DraftStages = @import("request_options.zig").dsv4DraftStages;
 const mtpCapable = @import("request_options.zig").mtpCapable;
 const admitMtpForCtx = @import("request_options.zig").admitMtpForCtx;
 const getTimeoutNs = @import("../http/server.zig").getTimeoutNs;
-const promptOpensThink = @import("../chat/reasoning/request.zig").promptOpensThink;
 const armThinkBound = @import("../chat/reasoning/request.zig").armThinkBound;
 const armToolForce = @import("../chat/reasoning/request.zig").armToolForce;
 const resolveReasoningProtocol = @import("../chat/reasoning/request.zig").resolveReasoningProtocol;
@@ -46,7 +45,7 @@ const MAX_TOKENS_DESC_LEN = @import("sampling.zig").MAX_TOKENS_DESC_LEN;
 const describeMaxTokens = @import("sampling.zig").describeMaxTokens;
 const toolCallFinishReason = @import("../chat/tools/pipeline.zig").toolCallFinishReason;
 const shouldParseToolCalls = @import("../chat/tools/pipeline.zig").shouldParseToolCalls;
-const parseToolCallsForRequest = @import("../chat/tools/pipeline.zig").parseToolCallsForRequest;
+const parseToolCallsFromSplit = @import("../chat/tools/pipeline.zig").parseToolCallsFromSplit;
 const getEffectiveContextLength = @import("admission.zig").getEffectiveContextLength;
 const logStreamError = @import("../http/errors.zig").logStreamError;
 const sendGenerationError = @import("../http/errors.zig").sendGenerationError;
@@ -60,15 +59,15 @@ const reasoningEffortFromWord = @import("../chat/reasoning/request.zig").reasoni
 const parseAnthropicOutputConfig = @import("../chat/reasoning/request.zig").parseAnthropicOutputConfig;
 const resolveThinking = @import("../chat/reasoning/request.zig").resolveThinking;
 const schemaMasksThinking = @import("../chat/reasoning/request.zig").schemaMasksThinking;
+const resolveReasoningPolicy = @import("../chat/reasoning/request.zig").resolveReasoningPolicy;
+const splitNonStreamResponse = @import("../chat/reasoning/request.zig").splitNonStreamResponse;
 const continuationRejectReason = @import("request_text.zig").continuationRejectReason;
 const joinedTextParts = @import("request_text.zig").joinedTextParts;
 const requestCacheKey = @import("request_text.zig").requestCacheKey;
 const echoModelName = @import("request_text.zig").echoModelName;
 const requestPld = @import("request_options.zig").requestPld;
-const answerStopCut = @import("../chat/stops.zig").answerStopCut;
 const visibleToolPreamble = @import("../chat/stops.zig").visibleToolPreamble;
 const nonStreamingViaScheduler = @import("submit.zig").nonStreamingViaScheduler;
-const splitConstrainedResponse = @import("chat_completions.zig").splitConstrainedResponse;
 const requestEnableDrafter = @import("request_options.zig").requestEnableDrafter;
 const requestHasCompany = @import("request_options.zig").requestHasCompany;
 const requestSpecModes = @import("request_options.zig").requestSpecModes;
@@ -672,7 +671,6 @@ pub fn handleAnthropicMessages(
 
     // Log request
     const last_msg = messages.items[messages.items.len - 1];
-    const preview_len = @min(last_msg.content.len, 80);
     var tool_msg_count: usize = 0;
     for (messages.items) |msg| {
         if (std.mem.eql(u8, msg.role, "tool")) tool_msg_count += 1;
@@ -744,7 +742,7 @@ pub fn handleAnthropicMessages(
     log.info("POST /v1/messages ({d} msgs, max_tokens={s}, temp={d:.2}, top_p={d:.2}, top_k={d}, stream={}, thinking={}, sys={d}b, tools={d}b, tool_msgs={d})\n", .{
         messages.items.len, describeMaxTokens(&max_tokens_desc_buf, max_tokens, max_tokens_origin), temperature, top_p, top_k, is_stream, enable_thinking, system_chars, tools_len, tool_msg_count,
     });
-    log.info("  > \"{s}{s}\"\n", .{ last_msg.content[0..preview_len], if (last_msg.content.len > 80) "..." else "" });
+    log.promptPreview(last_msg.content);
 
     const cache_key = requestCacheKey(root);
     var mm: MultimodalPrompt = .{};
@@ -854,7 +852,7 @@ pub fn handleAnthropicMessages(
         }
     }
 
-    var think_bound = armThinkBound(allocator, lm, tok, prompt_ids, enable_thinking, reasoning_budget);
+    var think_bound = armThinkBound(allocator, lm, tok, prompt_ids, enable_thinking, reasoning_budget, has_tools);
     defer if (think_bound) |tb| allocator.free(tb.forced);
     const surface_budget: i32 = if (think_bound != null) -1 else reasoning_budget;
     if (think_bound) |*tb| sampling.think_bound = tb;
@@ -952,33 +950,19 @@ fn handleAnthropicNonStreaming(
     // M-RoPE: Anthropic path uses scalar-RoPE fallback for now (faithful M-RoPE
     // wired for /v1/chat/completions; see computeQwenMrope). Qwen image requests
     // still decode correctly — M-RoPE refines spatial grounding only.
+    const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
+    const rp = resolveReasoningPolicy(allocator, lm, tok, prompt_ids, enable_thinking, constrained_proto);
     // Propagates to `handleAnthropicMessages`' one error arm, shared with the streaming twin.
-    const result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media, cache_key, mrope, 0, false, kv_quant_override, kv_attn_explicit, null, stream);
+    const result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media, cache_key, mrope, 0, false, kv_quant_override, kv_attn_explicit, if (rp.atomic.active()) .token_ids else .text, stream);
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);
 
-    // Apply stop sequences; remember WHICH one matched (Anthropic reports it
+    // Apply stop sequences & split thinking; remember WHICH stop matched (Anthropic reports it
     // as stop_reason "stop_sequence" + the echoed `stop_sequence` field).
-    var final_text: []const u8 = result.text;
-    var matched_stop_seq: ?[]const u8 = null;
-    const opens_think = promptOpensThink(allocator, lm, tok, prompt_ids);
-    const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
-    if (answerStopCut(result.text, result.text.len, stop_sequences, opens_think and !constrained_proto)) |cut| {
-        final_text = result.text[0..cut.index];
-        matched_stop_seq = cut.matched;
-    }
+    var resp_split = try splitNonStreamResponse(allocator, lm, tok, result.text, result.emittedIds(), false, sampling, result.constraint_payload_byte, stop_sequences, enable_thinking, rp, has_tools, !has_tools);
+    defer resp_split.deinit(allocator);
+    const matched_stop_seq = resp_split.matched_stop;
     var finish_reason = try anthropicRunFinish(false, matched_stop_seq != null, result.finish_reason);
-
-    // Merge re-opened mid-text thought channels into the leading block so the
-    // split/parse below never leaks raw tags (Gemma 12B re-opens channels
-    // mid-turn). A span-routed constrained response skips this: its payload
-    // is authoritative and marker text inside it is DATA.
-    var normalized_text: ?[]u8 = null;
-    defer if (normalized_text) |n| allocator.free(n);
-    if (sampling.constraint == null or sampling.constraint.?.proto == null) {
-        normalized_text = try chat_mod.normalizeEmbeddedThinkBlocks(allocator, final_text);
-        if (normalized_text) |n| final_text = n;
-    }
 
     const elapsed_ms = timer.read() / std.time.ns_per_ms;
 
@@ -989,26 +973,11 @@ fn handleAnthropicNonStreaming(
 
     var block_count: u32 = 0;
 
-    // Thinking block.
-    //
-    // The split/strip here KEEP unparsed tool markup: unlike every other
-    // surface, this path reassigns `final_text` from the result and hands it
-    // to parseToolCallsForRequest below. Cutting the markup first would make a
-    // real call unparseable. The visible text block is cut at emission instead
-    // (`chat_mod.trimLeakedToolMarkup`), which is where the leak matters.
-    // Reasoning the model generated is always delivered as a thinking block —
-    // the request's thinking flag shaped the prompt, never the delivery.
-    var routed: ?rp_mod.Delivery = null;
-    defer if (routed) |*d| d.deinit(allocator);
+    // Thinking block (visible split trims leaked tool markup when tools are active).
     var thinking_tokens: u32 = 0;
+    const think_split = resp_split.split;
     {
-        const think_split = try splitConstrainedResponse(allocator, &routed, sampling, final_text, result.constraint_payload_byte, true, opens_think);
-        // Reasoning is never fed back to the parser, so it is cut here.
-        const split_reasoning: ?[]const u8 = if (think_split.reasoning_content) |r| blk: {
-            const t = if (has_tools) chat_mod.trimLeakedToolMarkup(r) else r;
-            break :blk if (t.len > 0) t else null;
-        } else null;
-        if (split_reasoning) |reasoning| {
+        if (think_split.reasoning_content) |reasoning| {
             // The whole thought: output_tokens bills it even when the budget cuts the block below.
             thinking_tokens = countTextTokens(allocator, lm, tok, reasoning);
             // Apply budget truncation
@@ -1033,12 +1002,12 @@ fn handleAnthropicNonStreaming(
             try content.appendSlice(allocator, thinking_block);
             block_count += 1;
         }
-        final_text = think_split.content;
     }
+    const final_text: []const u8 = think_split.content;
 
-    // Check for tool calls
+    // Check for tool calls through the shared dialect-aware chokepoint.
     if (has_tools and shouldParseToolCalls(result.finish_details)) {
-        const found_calls = try parseToolCallsForRequest(allocator, final_text, tools_json, allow_parallel_tools);
+        const found_calls = try parseToolCallsFromSplit(allocator, resp_split, rp.dialect, rp.opens_think, tools_json, allow_parallel_tools);
         if (found_calls) |tool_calls| {
             defer {
                 for (tool_calls) |tc| {
@@ -1055,7 +1024,7 @@ fn handleAnthropicNonStreaming(
             });
 
             // The same pre-markup text the stream flushes as a text delta.
-            const tu_preamble = visibleToolPreamble(chat_mod.trimLeakedToolMarkup(final_text));
+            const tu_preamble = visibleToolPreamble(final_text);
             if (tu_preamble.len > 0) {
                 if (block_count > 0) try content.append(allocator, ',');
                 const esc_pre = try jsonEscape(allocator, tu_preamble);
@@ -1084,10 +1053,9 @@ fn handleAnthropicNonStreaming(
             }
             finish_reason = toolCallFinishReason(finish_reason);
         } else {
-            // No tool calls — emit text block. Nothing parsed, so any tool
-            // markup still in here is unparsed wreckage: cut it at emission.
+            // No tool calls — emit text block (visible split already trimmed leaked tool markup).
             if (block_count > 0) try content.append(allocator, ',');
-            const esc_text = try jsonEscape(allocator, if (routed != null) final_text else chat_mod.trimLeakedToolMarkup(final_text));
+            const esc_text = try jsonEscape(allocator, final_text);
             defer allocator.free(esc_text);
             const text_block = try std.fmt.allocPrint(allocator,
                 \\{{"type":"text","text":{s}}}
@@ -1098,7 +1066,7 @@ fn handleAnthropicNonStreaming(
     } else {
         // No tools — emit text block
         if (block_count > 0) try content.append(allocator, ',');
-        const esc_text = try jsonEscape(allocator, if (routed != null or !has_tools) final_text else chat_mod.trimLeakedToolMarkup(final_text));
+        const esc_text = try jsonEscape(allocator, final_text);
         defer allocator.free(esc_text);
         const text_block = try std.fmt.allocPrint(allocator,
             \\{{"type":"text","text":{s}}}

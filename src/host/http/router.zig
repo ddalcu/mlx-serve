@@ -46,14 +46,16 @@ const handleUnloadModelStrict = @import("../api/models.zig").handleUnloadModelSt
 const handleProps = @import("../api/props.zig").handleProps;
 const handlePropsNoModel = @import("../api/props.zig").handlePropsNoModel;
 const handleStatusPage = @import("../api/props.zig").handleStatusPage;
+const route_table = @import("routes.zig");
+const openapi_api = @import("../api/openapi.zig");
 const handleEmbeddings = @import("../api/embeddings.zig").handleEmbeddings;
 const handleTokenize = @import("../api/tokenize.zig").handleTokenize;
 const handleDetokenize = @import("../api/tokenize.zig").handleDetokenize;
-const handleChatCompletions = @import("../api/chat_completions.zig").handleChatCompletions;
-const chat_completions_api = @import("../api/chat_completions.zig");
-const completions_api = @import("../api/completions.zig");
-const anthropic_api = @import("../api/anthropic.zig");
-const handleCompletions = @import("../api/completions.zig").handleCompletions;
+const handleChatCompletions = chat_completions_api.handleChatCompletions;
+pub const chat_completions_api = @import("../api/chat_completions.zig");
+pub const completions_api = @import("../api/completions.zig");
+pub const anthropic_api = @import("../api/anthropic.zig");
+const handleCompletions = completions_api.handleCompletions;
 const handleCacheImport = @import("../api/cache_transfer.zig").handleCacheImport;
 const handleCacheExportRoute = @import("../api/cache_transfer.zig").handleExportRoute;
 const cache_rdma = @import("../api/cache_rdma.zig");
@@ -86,67 +88,21 @@ const sendUnauthorized = @import("auth.zig").sendUnauthorized;
 const sendEnsureLoadedError = @import("errors.zig").sendEnsureLoadedError;
 const sendErrorResponse = @import("errors.zig").sendErrorResponse;
 const ablation = @import("../api/ablation.zig");
-const sendAnthropicError = @import("../api/anthropic.zig").sendAnthropicError;
-const handleAnthropicMessages = @import("../api/anthropic.zig").handleAnthropicMessages;
-const handleResponsesGet = @import("../api/responses/handler.zig").handleResponsesGet;
-const handleResponsesDelete = @import("../api/responses/handler.zig").handleResponsesDelete;
-const handleResponsesCompact = @import("../api/responses/handler.zig").handleResponsesCompact;
-const handleResponses = @import("../api/responses/handler.zig").handleResponses;
+const sendAnthropicError = anthropic_api.sendAnthropicError;
+const handleAnthropicMessages = anthropic_api.handleAnthropicMessages;
+pub const responses = @import("../api/responses/handler.zig");
+const handleResponsesGet = responses.handleResponsesGet;
+const handleResponsesDelete = responses.handleResponsesDelete;
+const handleResponsesCompact = responses.handleResponsesCompact;
+const handleResponses = responses.handleResponses;
 const handleResponsesWebSocket = @import("../api/responses/ws.zig").handleResponsesWebSocket;
 
-/// Every path `handleConnection` dispatches. Kept beside the chain rather than
-/// derived from it because one question has to be answerable BEFORE a model is
-/// resolved: does this endpoint exist at all?
-///
-/// Resolution runs ahead of dispatch, so without this an unknown path on a
-/// server with no default model returned 503 "No default model configured"
-/// instead of 404 — and a path's existence has nothing to do with model state.
+/// Every path `handleConnection` dispatches, derived from the single route table
+/// (`routes.zig`) shared with `/openapi.json` and `app-web`.
+/// Kept above dispatch because existence must be answerable BEFORE model resolution:
+/// an unknown path on a server with no default model returns 404, not 503.
 /// Every dispatch compare goes through `isRoute`, which refuses to compile a path missing here.
-const ROUTE_PATHS = [_][]const u8{
-    "/",
-    "/api/chat",
-    "/api/embed",
-    "/api/embeddings",
-    "/api/generate",
-    "/api/ps",
-    "/api/pull",
-    "/api/show",
-    "/api/tags",
-    "/api/version",
-    "/detokenize",
-    "/health",
-    "/launch",
-    "/metrics",
-    "/metrics.json",
-    "/props",
-    "/tokenize",
-    "/v1/3d/generations",
-    "/v1/audio/music-generations",
-    "/v1/audio/sound-generations",
-    "/v1/audio/speech",
-    "/v1/audio/transcriptions",
-    "/v1/cache/export",
-    "/v1/cache/import",
-    "/v1/chat/completions",
-    "/v1/completions",
-    "/v1/decisions",
-    "/v1/systemone",
-    "/v1/embeddings",
-    "/v1/images/edits",
-    "/v1/images/generations",
-    "/v1/load-model",
-    "/v1/load-progress",
-    "/v1/messages",
-    "/v1/models",
-    "/v1/models/rescan",
-    "/v1/providers",
-    "/v1/providers/reload",
-    "/v1/recall",
-    "/v1/responses",
-    "/v1/responses/compact",
-    "/v1/unload-model",
-    "/v1/video/generations",
-};
+const ROUTE_PATHS = route_table.ROUTE_PATHS;
 
 /// Is `path` an endpoint this server serves at all (any method)?
 fn routeExists(path: []const u8) bool {
@@ -367,6 +323,13 @@ pub fn handleConnection(
         try sendResponse(stream, reply.status, "application/json", reply.body);
         return;
     }
+    if (std.mem.eql(u8, method, "GET") and isRoute(path, "/openapi.json")) {
+        log.debug("GET  /openapi.json -> 200\n", .{});
+        const body = try openapi_api.renderJson(allocator);
+        defer allocator.free(body);
+        try sendResponseQuiet(stream, "200 OK", "application/json", body);
+        return;
+    }
     // The console. It belongs here, above resolution, for the same reason
     // /v1/models does: it IS the model picker, so it has to render before
     // anything is loaded. Dispatched after resolution it rendered one
@@ -583,9 +546,16 @@ pub fn handleConnection(
     defer if (text_gen) {
         _ = request_options.text_gen_live.fetchSub(1, .monotonic);
     };
+    // A `+glp` id names its base model, steered; every submit surface reads the flag off the conn.
+    stream.glp = false;
+    if (request_model.glpBase(requested_model_id, path)) |base| {
+        requested_model_id = base;
+        stream.glp = true;
+    }
     // The request's adapter, off the RAW client string (the resolution below maps an alias to its base
     // entry): every submit surface reads it off the conn.
     stream.adapter_id = request_model.adapterIdFor(registry, requested_model_id, path);
+    stream.fallback_from = null;
     switch (resolveRequestModelId(registry, &request_model.g_model_aliases, requested_model_id, path)) {
         .id => |id| requested_model_id = id,
         .unknown_path => {
@@ -600,8 +570,13 @@ pub fn handleConnection(
                 return;
             }
             if (routeExists(path) and registry.default_id.len > 0) noteModelFallback(method, path, requested_model_id, registry.default_id);
+            if (requested_model_id.len > 0) stream.fallback_from = requested_model_id;
             requested_model_id = "";
         },
+    }
+    if (stream.glp and !glpServed(registry, stream.io, requested_model_id)) {
+        try sendBadRequest(allocator, stream, path, "No GLP vector for this model: enable one in its Model Settings (GET /v1/models lists the +glp variants)");
+        return;
     }
     // Text-gen route aimed at a KNOWN non-text model: reject before
     // ensureLoaded, or the request cold-loads a multi-GB media model just
@@ -620,13 +595,7 @@ pub fn handleConnection(
         };
         if (target) |t| {
             if (textGenRejectReason(t)) |reason| {
-                if (isRoute(path, "/v1/messages")) {
-                    try sendAnthropicError(allocator, stream, "invalid_request_error", reason, 400);
-                } else if (std.mem.startsWith(u8, path, "/api/")) {
-                    try sendOllamaError(allocator, stream, "400 Bad Request", reason);
-                } else {
-                    try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
-                }
+                try sendBadRequest(allocator, stream, path, reason);
                 return;
             }
         }
@@ -936,6 +905,20 @@ fn refuseProxiedAblation(allocator: std.mem.Allocator, stream: *Conn, body: []co
     return true;
 }
 
+/// A 400 in the shape of the route's API.
+fn sendBadRequest(allocator: std.mem.Allocator, stream: *Conn, path: []const u8, reason: []const u8) !void {
+    if (isRoute(path, "/v1/messages")) return sendAnthropicError(allocator, stream, "invalid_request_error", reason, 400);
+    if (std.mem.startsWith(u8, path, "/api/")) return sendOllamaError(allocator, stream, "400 Bad Request", reason);
+    return sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", reason, 400);
+}
+
+/// Whether the registered model `id` serves its `+glp` variant (`request_model.glpOffered`); an unknown id does not.
+fn glpServed(registry: *ModelRegistry, io: std.Io, id: []const u8) bool {
+    registry.mutex.lockUncancelable(io);
+    defer registry.mutex.unlock(io);
+    return request_model.glpOffered(io, &request_model.g_model_aliases, registry.peekLocked(id) orelse return false);
+}
+
 /// `--strict-model-ids`: the 404 in the calling API's own error shape, so its SDK raises its not-found error.
 fn sendUnknownModel(allocator: std.mem.Allocator, stream: *Conn, path: []const u8) !void {
     const msg = "Unknown model id; GET /v1/models lists the models this server serves";
@@ -998,9 +981,8 @@ test "routeExists answers endpoint existence without consulting the model" {
 }
 
 test "the index page documents every endpoint the server serves (drift guard)" {
-    // The API reference is static data in app-web (`apiReference`); a route
-    // added here and not there is missing from the built page. The finer check
-    // (exact rows, both directions) is app-web's own test, which CI does not run.
+    // The API reference in app-web is generated from `src/host/http/routes.zig`;
+    // a route added there without rebuilding `src/html/index.html` fails here.
     const page = @embedFile("../../html/index.html");
     for (ROUTE_PATHS) |p| {
         // "/" is the page itself — trivially present and not worth documenting
@@ -1519,4 +1501,62 @@ test "an unknown model id logs at info the first time it is seen, at debug after
     try std.testing.expect(!seen.firstSight("gpt-4o"));
     try std.testing.expect(!seen.firstSight("gpt-4o"));
     try std.testing.expect(seen.firstSight("claude-3-opus"));
+}
+
+test {
+    _ = @import("../api/request_options.zig");
+    _ = @import("../api/admission.zig");
+    _ = @import("../api/anthropic.zig");
+    _ = @import("../api/anthropic_stream.zig");
+    _ = @import("../api/audio.zig");
+    _ = @import("../api/chat_completions.zig");
+    _ = @import("../api/cache_transfer.zig");
+    _ = @import("../api/cache_rdma.zig");
+    _ = @import("../api/chat_stream.zig");
+    _ = @import("../api/completions.zig");
+    _ = @import("../api/embeddings.zig");
+    _ = @import("../api/format.zig");
+    _ = @import("../api/logprobs.zig");
+    _ = @import("../api/media_gate.zig");
+    _ = @import("../api/models.zig");
+    _ = @import("../api/ollama_routes.zig");
+    _ = @import("../api/props.zig");
+    _ = @import("../api/recall.zig");
+    _ = @import("../api/request_model.zig");
+    _ = @import("../api/request_text.zig");
+    _ = @import("../api/responses/envelope.zig");
+    _ = @import("../api/responses/events.zig");
+    _ = responses;
+    _ = @import("../api/responses/store.zig");
+    _ = @import("../api/responses/ws.zig");
+    _ = @import("../api/sampling.zig");
+    _ = @import("../api/submit.zig");
+    _ = @import("../api/tokenize.zig");
+    _ = @import("../chat/reasoning/request.zig");
+    _ = @import("../chat/stops.zig");
+    _ = @import("../chat/tools/pipeline.zig");
+    _ = @import("auth.zig");
+    _ = @import("conn.zig");
+    _ = @import("errors.zig");
+    _ = @import("listen.zig");
+    _ = @import("request.zig");
+    _ = @import("respond.zig");
+    _ = @import("sse.zig");
+    _ = @import("../lan/http.zig");
+    _ = @import("../launch/http.zig");
+    _ = @import("../media/decode.zig");
+    _ = @import("../media/encode.zig");
+    _ = @import("../media/placeholders.zig");
+    _ = @import("../media/prepare.zig");
+    _ = @import("../media/request_media.zig");
+    _ = @import("../media_jobs/http.zig");
+    _ = @import("../registry/memory_ceiling.zig");
+    _ = @import("../../mlx/state.zig");
+    _ = @import("../../plugins/deepseek_v4/bill.zig");
+    _ = @import("../../plugins/deepseek_v41/bill.zig");
+    _ = @import("../../plugins/lfm2/media.zig");
+    _ = @import("../../plugins/nemotron_h/media.zig");
+    _ = @import("../../plugins/qwen3_5/minicpm_media.zig");
+    _ = @import("../../plugins/qwen4_exp/bill.zig");
+    _ = @import("../media/qwen_mrope.zig");
 }

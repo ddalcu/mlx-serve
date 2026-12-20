@@ -573,6 +573,14 @@ pub const Transformer = struct {
     // engines/mlx/ssm/group.zig
     pub const mergeSsmAcrossSlots = @import("ssm/group.zig").mergeSsmAcrossSlots;
     pub const splitSsmToSlots = @import("ssm/group.zig").splitSsmToSlots;
+
+    /// True while a live batched recurrent group holds a bounded MLX buffer pool raise
+    /// (`<= min(RAM/4, ws - active)`); returns to the OS as soon as the group drains (`n_live == 0`).
+    pub fn hasWarmSsmPool(self: *const Transformer) bool {
+        if (self.ssm_group.pool_cap_held) return true;
+        if (self.qwen4Trunk()) |qt| return qt.ssm_group.pool_cap_held;
+        return false;
+    }
     pub const ssmGroupDrop = @import("ssm/group.zig").ssmGroupDrop;
     pub const ssmGroupRelease = @import("ssm/group.zig").ssmGroupRelease;
     pub const ssmBindBatched = @import("ssm/group.zig").ssmBindBatched;
@@ -797,8 +805,6 @@ pub const Transformer = struct {
     pub const moeAddGatedShared = @import("methods/moe.zig").moeAddGatedShared;
     pub const moeAddSharedDown = @import("methods/moe.zig").moeAddSharedDown;
     pub const moeMLP = @import("methods/moe.zig").moeMLP;
-    pub const moeTensorParallel = @import("methods/moe.zig").moeTensorParallel;
-    pub const moeExpertsRouted = @import("methods/moe.zig").moeExpertsRouted;
     pub const moeMLP2WithRouter = @import("methods/moe.zig").moeMLP2WithRouter;
     // sdk/blocks/moe/decode.zig
     pub const moeDecodeGatherQmv = @import("methods/moe_decode.zig").moeDecodeGatherQmv;

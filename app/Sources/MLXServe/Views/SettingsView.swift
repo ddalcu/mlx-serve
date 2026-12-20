@@ -4010,12 +4010,7 @@ private struct UpdatesSectionContent: View {
         }
     }
 
-    private var busy: Bool {
-        switch updates.phase {
-        case .checking, .downloading, .installing: return true
-        default: return false
-        }
-    }
+    private var busy: Bool { UpdateChecker.isBusy(updates.phase) }
 
     /// Friendly display name for a raw `--version` component name.
     // Label + explainer text live on EngineVersions (pure, tested —

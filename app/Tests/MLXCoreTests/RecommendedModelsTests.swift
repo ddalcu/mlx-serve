@@ -137,17 +137,16 @@ final class RecommendedModelsTests: XCTestCase {
     }
 
     /// The MTP-scored picks are the ones whose checkpoint (or bundled
-    /// sidecar) ships a draft head this app runs by default, scored from the
-    /// bench's `mtp` cells: the 35B-A3B is the fastest thing here and
-    /// Flash-Next sits above the 27B.
+    /// sidecar) ships a draft head this app runs by default: Qwen4 oQ4e is the
+    /// fastest model here and Flash-Next sits below it.
     func testMtpScoredPicksAreTheOnesShippingADraftHead() {
         let mtp = Set(allRecommended.filter(\.speedIsWithMtp).map(\.id))
-        XCTAssertEqual(mtp, ["qwen38-27b", "bonsai2-27b", "qwen36-35b-a3b", "qwen38-flash-next",
-                             "deepseek-v41-flash",
+        XCTAssertEqual(mtp, ["bonsai2-27b", "qwen4-35b-a3b-oq4e", "qwen38-flash-next",
+                             "deepseek-v41-flash", "nemochonk-nano",
                              "inkling-2-mini-8bit"])
-        XCTAssertEqual(RecommendedModelPick.qwen36_35bA3b.speed, allRecommended.map(\.speed).max())
+        XCTAssertEqual(RecommendedModelPick.qwen4_35bA3bOq4e.speed, allRecommended.map(\.speed).max())
         XCTAssertGreaterThan(RecommendedModelPick.qwen38FlashNext.speed, RecommendedModelPick.qwen38_27b.speed)
-        XCTAssertLessThan(RecommendedModelPick.qwen38FlashNext.speed, RecommendedModelPick.qwen36_35bA3b.speed)
+        XCTAssertLessThan(RecommendedModelPick.qwen38FlashNext.speed, RecommendedModelPick.qwen4_35bA3bOq4e.speed)
     }
 
     /// The same weights quantized twice are the same model: an 8-bit build is
@@ -157,6 +156,10 @@ final class RecommendedModelsTests: XCTestCase {
                        RecommendedModelPick.gemma26bA4b.intelligence)
         XCTAssertLessThan(RecommendedModelPick.gemma26bA4b8bit.speed,
                           RecommendedModelPick.gemma26bA4b.speed)
+        XCTAssertEqual(RecommendedModelPick.qwen4_35bA3b8bit.intelligence,
+                       RecommendedModelPick.qwen4_35bA3bOq4e.intelligence)
+        XCTAssertLessThan(RecommendedModelPick.qwen4_35bA3b8bit.speed,
+                          RecommendedModelPick.qwen4_35bA3bOq4e.speed)
     }
 
     /// The Gemma section starts at E4B (E2B is too small to recommend) and
@@ -183,9 +186,10 @@ final class RecommendedModelsTests: XCTestCase {
     /// point of carrying the flag.
     func testOnlyTheModelsAbsentFromTheIndexAreFlaggedEstimated() {
         let estimated = Set(allRecommended.filter(\.intelligenceIsEstimated).map(\.id))
-        XCTAssertEqual(estimated, ["qwen38-27b", "bonsai2-27b", "qwen38-flash-next", "mimo-9b",
+        XCTAssertEqual(estimated, ["bonsai2-27b", "qwen38-flash-next", "mimo-9b",
                                    "lfm3-1.7b", "lfm3-omni-2b", "deepseek-v41-flash",
-                                   "inkling-2-mini-8bit", "qwen4-35b-a3b-8bit"])
+                                   "inkling-2-mini-8bit", "qwen4-35b-a3b-oq4e", "qwen4-35b-a3b-8bit",
+                                   "nemochonk-nano"])
     }
 
     /// The bar fractions the pane draws stay inside the track, and context —
@@ -218,11 +222,25 @@ final class RecommendedModelsTests: XCTestCase {
     /// `activeParamsB` is a fact per checkpoint, not a restatement of the
     /// headline size: an MoE counts only what it wakes.
     func testActiveParamsAreTheWokenParametersNotTheTotal() {
-        XCTAssertEqual(RecommendedModelPick.qwen36_35bA3b.activeParamsB, 3.0)  // 35B total
+        XCTAssertEqual(RecommendedModelPick.qwen4_35bA3bOq4e.activeParamsB, 3.0) // 35B total
         XCTAssertEqual(RecommendedModelPick.qwen38FlashNext.activeParamsB, 6.0) // 125B total
         XCTAssertEqual(RecommendedModelPick.mimo9b.activeParamsB, 9.7) // dense
         XCTAssertEqual(RecommendedModelPick.gemma31B.activeParamsB, 31.0)      // dense
         XCTAssertEqual(RecommendedModelPick.inkling2Mini8bit.activeParamsB, 3.4) // 26.4B total
+    }
+
+    /// Qwen4 oQ4e-mtp is ~35 GB on disk with a ~13 GB mmapped n-gram table (~22.4 GB resident):
+    /// fits a 32 GB Mac's GPU working set, not a 24 GB one's.
+    func testQwen4Oq4eFitsA32GBMacNot24() {
+        let p = RecommendedModelPick.qwen4_35bA3bOq4e
+        XCTAssertEqual(p.repoId, "mlx-community/Qwen4-35B-A3B-oQ4e-mtp")
+        XCTAssertEqual(p.quantLabel, "oQ4e")
+        XCTAssertEqual(p.contextTokens, 1_048_576)
+        XCTAssertEqual(p.activeParamsB, 3.0)
+        XCTAssertTrue(p.speedIsWithMtp)
+        XCTAssertTrue(p.meetsSystemRequirements(memory: mac(32)))
+        XCTAssertFalse(p.meetsSystemRequirements(memory: mac(24)))
+        XCTAssertTrue(p.blurb.contains("32 GB"))
     }
 
     /// Our Qwen4 8-bit pack loads with 41.2 GB free (the n-gram table is mmapped, not resident):
@@ -399,21 +417,20 @@ final class RecommendedModelsTests: XCTestCase {
 
     // MARK: - Known-good entries (regression pins)
 
-    /// The Qwen section is one row per size class: the 9B entry, Bonsai for
-    /// 16 GB Macs, the 27B, and the 35B-A3B — in that order. The 3.6 27B MTP
-    /// pack stays out on the maintainer's call (the 3.8 is better for the
-    /// same RAM); the 6/8-bit and iQ variants stay out (Discover search
-    /// carries every quant).
+    /// The Qwen section is one row per size class: MiMo 9B, Bonsai for 16 GB Macs,
+    /// Qwen4 oQ4e (32 GB), and Qwen4 8-bit (64 GB) — in ascending size order.
+    /// Qwen 3.6 35B and Qwen 3.8 27B stay out of the Qwen section.
     func testQwenSectionIsOneRowPerSizeClass() {
         let repoIds = RecommendedModelPick.qwenCatalog.map(\.repoId)
         XCTAssertEqual(repoIds, [
             "ddalcu/MiMo-V2.6-Distill-Qwen-9B-MLX-Serve-4bit",
             "prism-ml/Ternary-Bonsai-2-27B-mlx-2bit",
-            "ddalcu/Qwen3.8-27B-MLX-Serve-4bit",
-            "ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit",
+            "mlx-community/Qwen4-35B-A3B-oQ4e-mtp",
             "ddalcu/Qwen4-35B-A3B-MLX-Serve-8bit",
         ])
         XCTAssertFalse(repoIds.contains("ddalcu/Qwen3.6-27B-4bit-MTP-MLX-Serve"))
+        XCTAssertFalse(repoIds.contains("ddalcu/Qwen3.8-27B-MLX-Serve-4bit"))
+        XCTAssertFalse(repoIds.contains("ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit"))
     }
 
     /// The MiMo 9B pack: on-disk size from the repo's blob totals, an
@@ -458,27 +475,21 @@ final class RecommendedModelsTests: XCTestCase {
     }
 
     /// The "Largest models" section holds the biggest picks, ordered smallest-
-    /// first like every other catalog: the ~100 GB Qwen 3.8 Flash-Next pack,
+    /// first like every other catalog: Mistral 5 Nano (~63 GB), the ~100 GB Qwen 3.8 Flash-Next pack,
     /// then DeepSeek-V4.1's 256 GB pack.
-    func testLargestSectionHoldsFlashNextThenDeepseek() {
+    func testLargestSectionHoldsNanoThenFlashNextThenDeepseek() {
         XCTAssertEqual(RecommendedModelPick.largestCatalog.map(\.id),
-                       ["qwen38-flash-next", "deepseek-v41-flash"])
+                       ["nemochonk-nano", "qwen38-flash-next", "deepseek-v41-flash"])
         let fn = RecommendedModelPick.qwen38FlashNext
         XCTAssertEqual(fn.repoId, "ddalcu/Qwen3.8-Flash-Next-MLX-Serve-iQ-MLX-4.7bpw")
         XCTAssertEqual(fn.quantLabel, "iQ-MLX 4.7 bpw")
     }
 
-    /// The 35B slot is our own MLX-Serve pack (in-checkpoint MTP head).
-    func testQwenThirtyFiveBPickIsTheMlxServePack() {
-        XCTAssertEqual(RecommendedModelPick.qwen36_35bA3b.repoId, "ddalcu/Qwen3.6-35B-A3B-MLX-Serve-4bit")
-        XCTAssertFalse(RecommendedModelPick.qwenCatalog.contains { $0.repoId == "mlx-community/Qwen3.6-35B-A3B-4bit" })
-    }
-
-    /// DeepSeek-V4.1-Flash is our iQ-MLX 3.0 pack, gated on its ~213 GB wired
-    /// peak: a 256 GB Mac's pick, never a 192 GB one's.
+    /// DeepSeek-V4.1-Flash is our December (1214) iQ-MLX 3.0 pack, gated on its
+    /// ~215 GB wired peak: a 256 GB Mac's pick, never a 192 GB one's.
     func testDeepseekV41FlashIsOurPackForA256GBMac() {
         let ds = RecommendedModelPick.deepseekV41Flash
-        XCTAssertEqual(ds.repoId, "ddalcu/DeepSeek-V4.1-Flash-1017-MLX-Serve-iQ-MLX-3.0bpw")
+        XCTAssertEqual(ds.repoId, "ddalcu/DeepSeek-V4.1-Flash-1214-MLX-Serve-iQ-MLX-3.0bpw")
         XCTAssertEqual(ds.quantLabel, "iQ-MLX 3.0 bpw")
         XCTAssertEqual(ds.contextTokens, 1_048_576)
         XCTAssertTrue(ds.meetsSystemRequirements(memory: mac(256, usable: 256 * 0.84)))

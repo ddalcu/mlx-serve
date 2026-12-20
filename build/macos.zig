@@ -13,8 +13,11 @@ pub const Graph = struct {
     host: config.Host,
     version: []const u8,
     units: bool,
-    /// The server's module (`src/main.zig`; `src/exe.zig` under `-Dunits`) and the unit tests' modules.
+    /// The server's module (`src/single.zig`; `src/exe.zig` under `-Dunits`) and the unit tests' modules.
     exe_mod: *std.Build.Module,
+    check: *std.Build.Step,
+    test_options: std.Build.LazyPath,
+    slow_tests: bool,
     test_mod: *std.Build.Module,
     test_core_mod: *std.Build.Module,
     test_llm_mod: *std.Build.Module,
@@ -59,28 +62,29 @@ pub const Graph = struct {
         const build_options = addBuildOptions(b, opt_inputs, true);
         const build_options_mlx = addBuildOptions(b, opt_inputs, false);
 
+        const strip = b.option(bool, "strip", "Strip symbols from mlx-serve and tests (default on for ReleaseFast tests only)");
+        const test_strip = config.testStrip(optimize, strip);
+        const native = b.createModule(.{ .target = target, .optimize = optimize, .strip = test_strip, .link_libcpp = true });
+        native.addIncludePath(b.path("lib/mlx/include"));
+        if (host.frameworks) |fw| native.addFrameworkPath(.{ .cwd_relative = fw });
+        commonSources(b, native, true);
         const shared: Shared = .{
+            .test_native = b.addLibrary(.{ .name = "test-native", .root_module = native }),
             .build_options = build_options,
             .build_options_mlx = build_options_mlx,
             .mlx_stamp = config.mlxStampModule(b, "lib/mlx/.version"),
             .embedded = .init(b, target, optimize),
             .c_modules = .init(b, target, optimize),
         };
-        const strip = b.option(bool, "strip", "Omit debug info and Zig symbols from mlx-serve and its main test binary");
-        const exe_mod = shared.engineModule(b, target, optimize, host, "src/main.zig", .{});
+        const exe_mod = shared.engineModule(b, target, optimize, host, "src/single.zig", .{});
         const test_mod = shared.engineModule(b, target, optimize, host, "src/tests.zig", .{});
         const test_core_mod = shared.engineModule(b, target, optimize, host, "src/tests_core.zig", .{ .mesh = false });
         const test_llm_mod = shared.engineModule(b, target, optimize, host, "src/tests_llm.zig", .{ .llama = false, .mesh = false });
         const test_media_mod = shared.engineModule(b, target, optimize, host, "src/tests_media.zig", .{ .llama = false, .ane = false });
         const test_contracts_mod = shared.engineModule(b, target, optimize, host, "src/tests_contracts.zig", .{ .llama = false, .ane = false, .mesh = false });
         // CI and release strip mlx-serve because ReleaseFast debug info can exceed the macOS runner's 7 GB.
-        // Tests keep Zig frames in failure traces unless the caller opts into stripping.
         exe_mod.strip = strip;
-        test_mod.strip = strip;
-        test_core_mod.strip = strip;
-        test_llm_mod.strip = strip;
-        test_media_mod.strip = strip;
-        test_contracts_mod.strip = strip;
+        for ([_]*std.Build.Module{ test_mod, test_core_mod, test_llm_mod, test_media_mod, test_contracts_mod }) |m| m.strip = test_strip;
         return .{
             .b = b,
             .target = target,
@@ -89,6 +93,9 @@ pub const Graph = struct {
             .version = version,
             .units = units,
             .exe_mod = exe_mod,
+            .check = b.step("check", "Type-check everything, emitting no binary"),
+            .test_options = build_options_mlx.getOutput(),
+            .slow_tests = slow_tests,
             .test_mod = test_mod,
             .test_core_mod = test_core_mod,
             .test_llm_mod = test_llm_mod,
@@ -111,6 +118,7 @@ const BuildOptionInputs = struct {
 fn addBuildOptions(b: *std.Build, in: BuildOptionInputs, llama_engine: bool) *std.Build.Step.Options {
     const opts = b.addOptions();
     opts.addOption([]const u8, "version", in.version);
+    opts.addOption(i32, "wire_id", config.readWireId(b));
     opts.addOption(bool, "mas", in.mas);
     opts.addOption([]const u8, "mlx_c_version", in.mlx_c_version);
     opts.addOption([]const u8, "llama_tag", in.llama_tag);
@@ -130,8 +138,15 @@ const ModuleDeps = struct {
     mesh: bool = true,
 };
 
+fn commonSources(b: *std.Build, m: *std.Build.Module, inject: bool) void {
+    libs.addImageVendorSources(b, m);
+    libs.addRdmaShimSources(b, m);
+    libs.addStreamSources(b, m, inject);
+}
+
 /// What the server's and the unit tests' modules import alike.
 const Shared = struct {
+    test_native: *std.Build.Step.Compile,
     build_options: *std.Build.Step.Options,
     build_options_mlx: *std.Build.Step.Options,
     mlx_stamp: *std.Build.Module,
@@ -155,7 +170,10 @@ const Shared = struct {
             },
         });
 
-        libs.addImageVendorSources(b, mod);
+        // Resolve imports through this compile root, including tests whose Zig root is the runner.
+        mod.addImport("server_root", mod);
+        // Only the tests inject scripted read faults. The server needs its own copy.
+        if (std.mem.startsWith(u8, root, "src/tests")) mod.linkLibrary(s.test_native) else commonSources(b, mod, false);
         if (deps.mesh) libs.addMeshVendorSources(b, mod);
 
         // ANE prefill-MLP offload (perf-plan-aug-17 P5): objc bridge to the
@@ -163,13 +181,14 @@ const Shared = struct {
         // returns unavailable on machines/OSes without it) + the per-layer MLP
         // MIL program builder. See lib/ane/ + src/sdk/ane/offload.zig; provenance in NOTICE.
         if (deps.ane) libs.addAneSources(b, mod) else mod.addCSourceFile(.{ .file = b.path("src/ane_stub.c"), .flags = &.{"-O2"} });
-        libs.addRdmaShimSources(b, mod);
 
         // llama.cpp libllama for generic GGUF models (Metal backend, macOS only).
         // Staged by `scripts/fetch-llama.sh` into lib/llama/ (a single self-contained
         // dylib + headers extracted from the pinned XCFramework). See src/engines/llama/bridge.zig.
         if (deps.llama) libs.addLlamaLib(b, mod);
-        libs.addStreamSources(b, mod, std.mem.startsWith(u8, root, "src/tests"));
+        // Sushi's engine dylib, dlopened as @rpath/libsushi_engine.dylib (`host/engines/sushi.zig`): the build tree's copy.
+        mod.addRPath(.{ .cwd_relative = "@loader_path/../../lib/sushi" });
+        libs.linkStreamLib(mod);
         if (std.mem.eql(u8, root, "src/tests.zig") or std.mem.eql(u8, root, "src/tests_core.zig")) mod.addImport("jinja_conformance", config.jinjaConformanceModule(b));
 
         // mlx + mlx-c: self-built from the pinned submodules (lib/mlx-src,
@@ -177,13 +196,6 @@ const Shared = struct {
         // enabled (the Homebrew bottle ships without them). MUST come before the
         // /opt/homebrew lib path so a leftover brew mlx-c can never win the link.
         libs.addMlxLib(b, mod);
-        // webp include/lib paths (homebrew)
-        mod.addIncludePath(.{ .cwd_relative = b.fmt("{s}/include", .{host.brew_prefix}) });
-        mod.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/lib", .{host.brew_prefix}) });
-        mod.linkSystemLibrary("webp", .{});
-        // A copied prefix's dylibs carry @rpath install names (Homebrew's carry its absolute path): the artifact finds
-        // them in the copy at run time, the bundle in its own lib/.
-        if (host.webp_prefix) |dir| mod.addRPath(.{ .cwd_relative = b.fmt("{s}/lib", .{dir}) });
 
         if (host.frameworks) |fw_path| mod.addFrameworkPath(.{ .cwd_relative = fw_path });
         for ([_][]const u8{ "IOKit", "CoreFoundation", "Foundation", "Metal", "IOSurface" }) |f| mod.linkFramework(f, .{});
@@ -210,32 +222,18 @@ pub fn addServer(g: *const Graph, plugin_names: []const []const u8) void {
     // Taken before any unit joins `mod`: an added object becomes one of its include sources, which would chain the units.
     const unit_includes = b.allocator.dupe(std.Build.Module.IncludeDir, mod.include_dirs.items) catch @panic("OOM");
     if (g.units) {
-        // The host is an object too, so it compiles beside the units; the exe's root only calls into it.
-        const host_obj = b.addObject(.{ .name = "host", .root_module = unitModule(g, unit_includes, "src/host_unit.zig") });
-        mod.addObject(host_obj);
-        units_step.dependOn(&b.addInstallFile(host_obj.getEmittedBin(), "units/host.o").step);
-        check_run.addFileArg(host_obj.getEmittedBin());
-        // The MLX engine (the host reaches it only through its table, `host/engines/mlx.zig`), and the module archs it
-        // calls through tables (`engines/mlx/modules/split.zig`).
-        for ([_][2][]const u8{ .{ "engine-mlx", "src/engine_unit.zig" }, .{ "engine-modules", "src/modules_unit.zig" } }) |u| {
-            const obj = b.addObject(.{ .name = u[0], .root_module = unitModule(g, unit_includes, u[1]) });
-            mod.addObject(obj);
-            units_step.dependOn(&b.addInstallFile(obj.getEmittedBin(), b.fmt("units/{s}.o", .{u[0]})).step);
-            check_run.addFileArg(obj.getEmittedBin());
-        }
+        const units: Units = .{ .g = g, .includes = unit_includes, .install = units_step, .globals = check_run };
+        units.add("host", "src/host_unit.zig", "host");
+        units.add("engine-mlx", "src/engine_unit.zig", "engine-mlx");
+        units.add("engine-modules", "src/modules_unit.zig", "engine-modules");
         mod.root_source_file = b.path("src/exe.zig");
-        // Plugins in at most `unit-groups` objects (`plugins.unitGroups`): added after host/engine because Zig's
-        // build runner starts dependencies LIFO, so the heavier plugin objects launch in wave 1.
         const cores = std.Thread.getCpuCount() catch 8;
-        const default_groups = std.math.clamp(cores, 2, 8);
-        const max_groups = b.option(usize, "unit-groups", "Most plugin objects under -Dunits (default: one per core, 2 to 8)") orelse default_groups;
+        const gib = (std.process.totalSystemMemory() catch 0) >> 30;
+        const default_groups = std.math.clamp(cores, 2, @as(usize, if (gib >= 48) 12 else 8));
+        const max_groups = b.option(usize, "unit-groups", "Most plugin objects under -Dunits (default: up to 8, or 12 with 48+ GiB)") orelse default_groups;
         const groups = plugins.unitGroups(b.allocator, plugin_names, max_groups, g.optimize) catch @panic("OOM");
         for (plugins.writeUnitRoots(b, groups), 0..) |root, gi| {
-            const um = unitModule(g, unit_includes, root);
-            const obj = b.addObject(.{ .name = b.fmt("unit-{d}", .{gi}), .root_module = um });
-            mod.addObject(obj);
-            units_step.dependOn(&b.addInstallFile(obj.getEmittedBin(), b.fmt("units/{d}.o", .{gi})).step);
-            check_run.addFileArg(obj.getEmittedBin());
+            units.add(b.fmt("unit-{d}", .{gi}), root, b.fmt("{d}", .{gi}));
         }
     }
 
@@ -252,13 +250,31 @@ pub fn addServer(g: *const Graph, plugin_names: []const []const u8) void {
     run_step.dependOn(&run_cmd.step);
 }
 
+const Units = struct {
+    g: *const Graph,
+    includes: []const std.Build.Module.IncludeDir,
+    install: *std.Build.Step,
+    globals: *std.Build.Step.Run,
+
+    fn add(u: Units, name: []const u8, root: []const u8, file: []const u8) void {
+        const b = u.g.b;
+        const mod = unitModule(u.g, u.includes, root);
+        const obj = b.addObject(.{ .name = name, .root_module = mod });
+        u.g.exe_mod.addObject(obj);
+        u.install.dependOn(&b.addInstallFile(obj.getEmittedBin(), b.fmt("units/{s}.o", .{file})).step);
+        u.globals.addFileArg(obj.getEmittedBin());
+        // A separate compile step shares the module without requesting its emitted object.
+        u.g.check.dependOn(&b.addObject(.{ .name = name, .root_module = mod }).step);
+    }
+};
+
 /// A `-Dunits` object's module rooted at `root`: the exe module's imports and include dirs, and no C sources (the exe
 /// links those once).
 fn unitModule(g: *const Graph, includes: []const std.Build.Module.IncludeDir, root: []const u8) *std.Build.Module {
     const b = g.b;
     const m = b.createModule(.{ .root_source_file = b.path(root), .target = g.target, .optimize = g.optimize, .link_libcpp = true, .strip = g.exe_mod.strip });
     var it = g.exe_mod.import_table.iterator();
-    while (it.next()) |e| m.addImport(e.key_ptr.*, e.value_ptr.*);
+    while (it.next()) |e| m.addImport(e.key_ptr.*, if (e.value_ptr.* == g.exe_mod) m else e.value_ptr.*);
     m.include_dirs.appendSlice(b.allocator, includes) catch @panic("OOM");
     libs.addMlxLib(b, m);
     return m;
@@ -272,6 +288,51 @@ pub const Tests = struct {
     /// The unit-test binary's shard runs.
     runs: []const *std.Build.Step.Run,
 };
+
+fn transient(key: []const u8) bool {
+    return std.mem.endsWith(u8, key, "_TOOL_CALL_ID");
+}
+
+fn liveInputs(b: *std.Build) bool {
+    const vars = @import("../src/env.zig").vars;
+    @setEvalBranchQuota(50000);
+    inline for (comptime std.meta.declarations(vars)) |d| {
+        if (comptime @field(vars, d).kind == .fixture) {
+            if (b.graph.environ_map.get(d) != null) return true;
+        }
+    }
+    // An override can change without its directory name changing.
+    return b.graph.environ_map.get("MLX_SERVE_KERNEL_DIR") != null or b.graph.environ_map.get("MLX_SERVE_DIAG") != null;
+}
+
+fn testInputs(g: *const Graph) std.Build.LazyPath {
+    const b = g.b;
+    const tool = b.addExecutable(.{ .name = "test-inputs", .root_module = b.createModule(.{
+        .root_source_file = b.path("build/test_inputs.zig"),
+        .target = b.graph.host,
+        .optimize = .fast,
+        .link_libc = true,
+    }) });
+    const run = b.addRunArtifact(tool);
+    const inputs = @import("test_inputs.zig");
+    const files = inputs.inputFiles(b.allocator, b.graph.io, b.root.root_dir.handle) catch |err|
+        std.process.fatal("reading test inputs: {t}", .{err});
+    for (files) |file| run.addFileInput(b.path(file));
+    run.addFileArg(g.test_options);
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    h.update(&.{@intFromBool(g.test_mod.strip orelse false)});
+    inputs.device(&h) catch |err| std.process.fatal("reading test device: {t}", .{err});
+    var it = b.graph.environ_map.iterator();
+    while (it.next()) |item| {
+        if (transient(item.key_ptr.*)) continue;
+        h.update(item.key_ptr.*);
+        h.update(&.{0});
+        h.update(item.value_ptr.*);
+        h.update(&.{0});
+    }
+    run.addArg(b.fmt("{t}-{x}", .{ g.optimize, h.finalResult() }));
+    return run.addOutputFileArg("inputs");
+}
 
 /// `test-build` and `test`: the unit tests, plus the plugins' own tests, the lint's and the import closure check.
 pub fn addUnitTests(g: *const Graph, plugin_names: []const []const u8) Tests {
@@ -292,6 +353,8 @@ pub fn addUnitTests(g: *const Graph, plugin_names: []const []const u8) Tests {
     // tests' own variables (MLX_SERVE_TAPE_RECORD, *_TEST_MODEL) would stay frozen at the last reconfigure.
     b.graph.poisonCache();
 
+    const fresh = test_filter != null or qwen_preprocess_fixture != null or g.slow_tests or liveInputs(b);
+    const manifest = if (fresh or !g.units) null else testInputs(g);
     const core_step = if (g.units) b.step("test-core", "Run core (host, engines, SDK, ABI), kit, build and lint tests") else test_step;
     const host_step = core_step;
     const test_runs: []*std.Build.Step.Run = if (!g.units) blk: {
@@ -301,7 +364,7 @@ pub fn addUnitTests(g: *const Graph, plugin_names: []const []const u8) Tests {
             .test_runner = .{ .path = b.path("build/test_runner.zig"), .mode = .server },
         });
         test_build.dependOn(&b.addInstallArtifact(unit_tests, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
-        break :blk addShardedRuns(b, unit_tests, test_step, null, "", shards, test_filter != null, qwen_preprocess_fixture);
+        break :blk addShardedRuns(b, unit_tests, test_step, null, "", shards, fresh, null, qwen_preprocess_fixture);
     } else blk: {
         const pure_media = plugins.pureMediaNames(b, plugin_names);
         const media_csv = std.mem.join(b.allocator, ",", pure_media) catch @panic("OOM");
@@ -344,10 +407,10 @@ pub fn addUnitTests(g: *const Graph, plugin_names: []const []const u8) Tests {
         const llm_shards: u32 = @min(shards, 3);
         const media_shards: u32 = @min(shards, 2);
         const contract_shards: u32 = @min(shards, if (shards <= 4) @as(u32, 2) else 5);
-        const core_runs = addShardedRuns(b, core_bin, core_step, "core", media_csv, shards, test_filter != null, qwen_preprocess_fixture);
-        _ = addShardedRuns(b, llm_bin, llm_step, "llm", media_csv, llm_shards, test_filter != null, null);
-        _ = addShardedRuns(b, media_bin, media_step, "media", media_csv, media_shards, test_filter != null, null);
-        _ = addShardedRuns(b, contracts_bin, contracts_step, "contracts", media_csv, contract_shards, test_filter != null, null);
+        const core_runs = addShardedRuns(b, core_bin, core_step, "core", media_csv, shards, fresh, null, qwen_preprocess_fixture);
+        _ = addShardedRuns(b, llm_bin, llm_step, "llm", media_csv, llm_shards, fresh, manifest, null);
+        _ = addShardedRuns(b, media_bin, media_step, "media", media_csv, media_shards, fresh, manifest, null);
+        _ = addShardedRuns(b, contracts_bin, contracts_step, "contracts", media_csv, contract_shards, fresh, manifest, null);
         core_llm_step.dependOn(core_step);
         core_llm_step.dependOn(llm_step);
         media_contracts_step.dependOn(media_step);
@@ -359,6 +422,7 @@ pub fn addUnitTests(g: *const Graph, plugin_names: []const []const u8) Tests {
 
     plugins.addTests(b, host_step);
     config.addTests(b, host_step);
+    libs.addWebpTests(b, g.target, g.optimize, host_step, test_filter);
     host_step.dependOn(&b.top_level_steps.get("lint-test").?.step);
     host_step.dependOn(&b.top_level_steps.get("unit-closure").?.step);
     return .{ .step = test_step, .host_step = host_step, .runs = test_runs };
@@ -371,7 +435,8 @@ fn addShardedRuns(
     suite: ?[]const u8,
     media_csv: []const u8,
     shards: u32,
-    filtered: bool,
+    fresh: bool,
+    manifest: ?std.Build.LazyPath,
     qwen_preprocess_fixture: ?[]const u8,
 ) []*std.Build.Step.Run {
     const runs = b.allocator.alloc(*std.Build.Step.Run, shards) catch @panic("OOM");
@@ -387,7 +452,17 @@ fn addShardedRuns(
         } else if (suite) |s| {
             run.*.setName(b.fmt("run test-{s}", .{s}));
         }
-        if (filtered) run.*.has_side_effects = true;
+        const env = run.*.getEnvMap();
+        // Per-invocation tracing IDs are unrelated to the test inputs.
+        var i: usize = 0;
+        while (i < env.keys().len) {
+            const key = env.keys()[i];
+            if (transient(key)) {
+                _ = env.orderedRemove(key);
+            } else i += 1;
+        }
+        if (fresh) run.*.has_side_effects = true;
+        if (manifest) |file| run.*.addFileContentArg2(file, .{ .prefix = "--memo=" });
         if (qwen_preprocess_fixture) |fixture| {
             run.*.setEnvironmentVariable("QWEN_PREPROCESS_FIXTURE", fixture);
             run.*.addFileInput(.{ .cwd_relative = b.fmt("{s}/manifest.json", .{fixture}) });
@@ -503,15 +578,12 @@ fn defaultShards() u32 {
     return @intCast(std.math.clamp((gib -| 16) / 16, 1, 8));
 }
 
-/// `zig build check`: type-check the engine and its tests without generating
-/// code. The build system passes `-fno-emit-bin` when no step asks for the
-/// binary, so this is AstGen + Sema alone — the whole tree in seconds, where
-/// emitting it costs minutes (LLVM, single-threaded, ~4x more again at
-/// ReleaseFast). For the edit loop; a real build still gates every change.
+/// The linked module pulls every emitted object into its dependencies, even under -fno-emit-bin.
 pub fn addCheck(g: *const Graph, plugin_names: []const []const u8) void {
     const b = g.b;
-    const check = b.step("check", "Type-check everything, emitting no binary");
-    check.dependOn(&b.addExecutable(.{ .name = "mlx-serve", .root_module = g.exe_mod }).step);
+    const check = g.check;
+    const root = if (g.units) unitModule(g, &.{}, "src/exe.zig") else g.exe_mod;
+    check.dependOn(&b.addExecutable(.{ .name = "mlx-serve", .root_module = root }).step);
     if (g.units) {
         const pure_media = plugins.pureMediaNames(b, plugin_names);
         check.dependOn(&b.addTest(.{ .name = "test-core", .root_module = g.test_core_mod, .filters = coreTestFilters() }).step);

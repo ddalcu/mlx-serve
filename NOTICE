@@ -362,7 +362,14 @@ from Sushi commit 908cf679. The `TokenBytes` SoA and contiguous `probe_bytes` la
 `src/sdk/grammar/{token_mask,protocol}.zig` is adapted from Sushi commits 0e1c0c5c and
 f6ec4c46. The vectorized RGBA composite, placeholder scan, and M-RoPE row fills in
 `src/host/media/{decode,encode,placeholders}.zig` and `src/sdk/vision/mrope.zig` are adapted
-from Sushi commit 9fd0c37b.
+from Sushi commit 9fd0c37b. The INT8 NAX affine prefill kernels and hyper-connection mix kernel
+in `src/plugins/deepseek_v41/kernels/{trunk_int8,trunk_int8_header,trunk_int8_quant,hc_mix_nax}.metal`
+and `src/sdk/blocks/moe/gather_qmm_int8_nax.zig` (with its kernels under `src/kernels/moe/gather_qmm_int8_*.metal`)
+are adapted from Sushi's `affine_int8_nax` and `sushi_hc_mix_nax` under the MIT License.
+The pure-Zig WebP decoder under `src/sdk/media/webp/` is ported from Sushi's `src/webp/` (commit
+d0f43cebd44fa2959d40ff488e9e54686ba2ad2b, test helper from 23df72355c23b47d494887734765d447cd2cb2b0).
+The macOS app ships Sushi's prebuilt `libsushi_engine.dylib` and `sushi.metallib`
+(the release tarball pinned in `scripts/fetch-sushi.sh`) under the MIT License.
 
 --------------------------------------------------------------------------------
 mlx-stream
@@ -419,30 +426,6 @@ lazy-commit Gated DeltaNet and its UT-transform form, the attention over host-ow
 and the DFlash2 drafter's draft / context entries. `src/engines/ane/lm.zig` is an mlx-serve port of Forge's
 host runtime (`scripts/qwen38_coreai_model.py`, `scripts/qwen38_kv_cache.py`): the per-call positions and
 masks, the DeltaNet state ping-pong, the KV commits, the speculative cycle and the selector walk.
-
---------------------------------------------------------------------------------
-SwaTex
-https://github.com/PhraseHQ/SwaTex
-Copyright (c) 2026 Phrase (https://phrase.so) and SwaTex contributors
-Licensed under the MIT License.
-
-Used by the MLX Core app to parse, lay out, and natively render LaTeX in
-assistant chat responses. SwaTex includes work derived from:
-
-  * RaTeX (https://github.com/erweixin/RaTeX), Copyright (c) erweixin,
-    licensed under the MIT License. SwaTex's engine architecture, layout
-    mathematics, generated tables, and golden corpus derive from RaTeX.
-  * KaTeX (https://katex.org), Copyright (c) 2013-2020 Khan Academy and other
-    contributors, licensed under the MIT License. Font metrics, symbols,
-    stretchy-SVG geometry, macros, and layout rules derive from KaTeX.
-  * mhchem for KaTeX, Copyright (c) Martin Hensel, licensed under the MIT
-    License. The chemistry command state machine reaches SwaTex through
-    RaTeX's Rust port.
-
-The KaTeX_*.ttf fonts bundled in SwaTexRender use the SIL Open Font License
-1.1. SwaTex_SwaTexRender.bundle includes the upstream OFL.txt and
-FONT_NOTICE.txt alongside those fonts, and the entire bundle is copied into the
-app's Resources directory by every packaging path.
 
 --------------------------------------------------------------------------------
 MLX
@@ -676,37 +659,6 @@ Hugging Face repackages the released weights.
 ================================================================================
 Other licenses
 ================================================================================
-
---------------------------------------------------------------------------------
-libwebp
-https://chromium.googlesource.com/webm/libwebp
-Copyright (c) 2010, Google Inc. All rights reserved.
-Licensed under the BSD 3-Clause License.
-
-Linked into the mlx-serve binary for WebP image decoding. Unmodified.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-  * Redistributions of source code must retain the above copyright notice, this
-    list of conditions and the following disclaimer.
-  * Redistributions in binary form must reproduce the above copyright notice,
-    this list of conditions and the following disclaimer in the documentation
-    and/or other materials provided with the distribution.
-  * Neither the name of Google nor the names of its contributors may be used to
-    endorse or promote products derived from this software without specific
-    prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
-ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
-WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 --------------------------------------------------------------------------------
 DINOv3 (Meta)

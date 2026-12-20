@@ -508,3 +508,16 @@ test "plugin MTP head: a self-chunking whole-prompt model's KV reservation and M
     try ops.expectBitEqual(keys[1], keys[0]);
     try ops.expectBitEqual(values[1], values[0]);
 }
+
+test "plugin MTP head: a dense trunk uses the declared coarse width for grouped drafts" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var b: proof.Served = undefined;
+    try b.open(.{ .vocab = mtp_mod.TOP32_MIN_ROWS }, 0x3e7c);
+    defer b.close();
+    b.xfm.plugin.?.table = &test_table;
+    b.xfm.config.plugin.?.parsed.mtp_coarse_bits = 2;
+    const served = plugin_head.load(io, testing.allocator, &b.xfm, b.dir) orelse return error.TestHeadNotLoaded;
+    defer plugin_head.destroy(served, testing.allocator);
+    try testing.expect(served.canRerankDrafts());
+    try testing.expectEqual(2, served.rerank_coarse.?.bits);
+}

@@ -7,7 +7,7 @@ const transformer_mod = @import("../transformer.zig");
 const generate_mod = @import("../generate.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const log = @import("../../../sdk/util/log.zig");
-const scheduler_mod = @import("../scheduler.zig");
+const scheduler_mod = @import("server_root").mlx_scheduler;
 const model_registry_mod = @import("../../../host/registry/registry.zig");
 const http_server = @import("../../../host/http/server.zig");
 
@@ -399,6 +399,37 @@ test "the ceiling, the headroom, the bill and the load figure read the one plant
     try t.expectEqual(7 * GB, @import("../runtime/preflight.zig").mlxActiveBytes());
     try t.expectEqual(@as(u64, mlx.maxRecommendedWorkingSet()) -| 7 * GB, @import("../../../sdk/media/job.zig").gpuHeadroom());
     try t.expectEqual(40 * GB, system.getLoadAvailableMemBytes());
+
+    // A warm persistent SSM pool is reclaimable MLX cache already counted in `active + pool`;
+    // it must not be subtracted again from the admission ceiling on a tight 36 GB Mac.
+    const pool = @import("../../../mlx/pool.zig");
+    var orig_cap: usize = 0;
+    _ = mlx.mlx_set_cache_limit(&orig_cap, 0);
+    var tmp: usize = 0;
+    _ = mlx.mlx_set_cache_limit(&tmp, orig_cap);
+    defer {
+        _ = pool.setPersistentRaise(0);
+        var r: usize = 0;
+        _ = mlx.mlx_set_cache_limit(&r, orig_cap);
+    }
+    memory_ceiling.overrides().* = .{
+        .static_ceiling = 27 * GB,
+        .device_working_set = 27 * GB,
+        .wired_limit_mb = 0,
+        .machine_free = .{ .idle = 4 * GB, .request = 4 * GB },
+        .mlx = .{ .active = 21 * GB, .pool = 6 * GB },
+        .load_available = 10 * GB,
+    };
+    _ = mlx.mlx_set_cache_limit(&tmp, 2 * GB);
+    try t.expect(pool.setPersistentRaise(9 * GB));
+    try t.expectEqual(27 * GB, currentGpuMemoryCeiling(&cfg, 21 * GB));
+    try t.expectEqual(6 * GB, @import("prefill_chunk.zig").prefillHeadroomNow(&cfg, 0));
+    const tiny = prefillAdmissionBill(&cfg, 10, 16, null, null, .{});
+    try t.expectEqual(6 * GB, tiny.available);
+    try t.expect(tiny.fits());
+    try t.expect(prefillAdmissionBill(&cfg, 512, 256, null, null, .{}).fits());
+    _ = pool.setPersistentRaise(0);
+    try t.expectEqual(6 * GB, prefillAdmissionBill(&cfg, 10, 16, null, null, .{}).available);
 }
 
 test "pinnedResidentBytes names the entry a restore would share, and only that" {

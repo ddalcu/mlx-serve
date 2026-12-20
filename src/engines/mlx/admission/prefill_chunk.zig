@@ -12,7 +12,7 @@ const model_mod = @import("../../../sdk/config/model.zig");
 const dsv4_mod = @import("../../../plugins/deepseek_v4/deepseek_v4.zig");
 const log = @import("../../../sdk/util/log.zig");
 const prefix_cache_mod = @import("../cache/prefix_cache.zig");
-const scheduler_mod = @import("../scheduler.zig");
+const scheduler_mod = @import("server_root").mlx_scheduler;
 const http_server = @import("../../../host/http/server.zig");
 const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
 
@@ -26,6 +26,7 @@ const physicalMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig
 const currentGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").currentGpuMemoryCeiling;
 const safeContextForBudget = @import("context.zig").safeContextForBudget;
 const defaultKvBits = @import("bills.zig").defaultKvBits;
+const warmForwardRows = @import("bills.zig").warmForwardRows;
 const prefillTransientReserve = @import("bills.zig").prefillTransientReserve;
 const prefillTransientReserveAtKv = @import("bills.zig").prefillTransientReserveAtKv;
 const qsaMaskBytes = @import("../../../plugins/qwen4_exp/bill.zig").qsaMaskBytes;
@@ -115,9 +116,18 @@ pub fn prefillChunkCap(
     hot_cache_ask: u64,
 ) u64 {
     if (!config.longCtxGated()) {
-        // Ungated: the ask is spoken for, and a quarter of what is left is the whole cap.
         const spoken_for: u64 = active_mem +| hot_cache_ask;
-        return (ceiling -| spoken_for) / PREFILL_RESERVE_BUDGET_SHARE;
+        const available = ceiling -| spoken_for;
+        const share = available / PREFILL_RESERVE_BUDGET_SHARE;
+        // A resident V4.1 pass prices the entire context, including compressed state. Keep the
+        // widest chunk when it costs no context, avoiding another sweep of the expert banks.
+        if (config.isDsv41() and !config.caps().streamed_weights and config.stream_experts_override == null and config.passHooks() == null) {
+            const width = config.prefillChunkMax();
+            const context = config.contextCap();
+            if (context >= width and dsv41PrefillMemoryNeeded(config, context, width) <= available)
+                return @max(share, dsv41PrefillMemoryNeeded(config, width, width));
+        }
+        return share;
     }
     const serving_budget: u64 = ceiling -| active_mem;
     // Two ask-independent bars: a share of the serving budget, and whatever the pinned context leaves less a cache worth having.
@@ -287,8 +297,9 @@ pub fn prefillNeededAtChunk(
     if (config.isDsv41()) return dsv41PrefillMemoryNeeded(config, seq, chunk);
     const drafter: u64 = (seq +| @min(@as(u64, max_tokens), transformer_mod.KVCache.RESERVE_GEN_HEADROOM)) *| config.drafter_ctx_bytes_per_token;
     if (config.isGlm5()) return glm5PrefillMemoryNeeded(config, seq, max_tokens, kv_bits, chunk, warm) +| drafter;
+    const fwd_rows = warmForwardRows(seq, warm.matched_tokens);
     return prefillMemoryNeeded(seq, heads, kv_heads, config.kvBytesPerToken(), hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, chunk, config.prefillAttnKeys(seq), prefillStreamBytesPerToken(config), prefillDequantWeightBytes(config), prefillRequestTerms(config, seq, max_tokens, kv_bits, chunk, warm)) +
-        qsaMaskBytes(config, @min(chunk, @max(seq, 1)), seq) +
+        qsaMaskBytes(config, @min(chunk, fwd_rows), seq) +
         drafter;
 }
 
@@ -1788,11 +1799,27 @@ test "a WARM turn is not billed for the prefix it is about to SHARE (786,707 @ 1
 
     // The verdict flips: admitted outright, no eviction pass. Under-crediting is the safe direction.
     try t.expect(warm < available);
-    try t.expect(warm / mb > 6_500 and warm / mb < 8_500);
+    try t.expect(warm / mb > 3_500 and warm / mb < 6_500);
 
     // A cold prompt on the same box keeps the old refusal.
     try t.expect(prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, chunk, .{}) > available);
     try t.expect(prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, chunk, .{ .matched_tokens = 0, .capacity_tokens = capacity, .will_donate = true }) > available);
+}
+
+test "dsv41 prefill: widen only when the entire context still fits beside the cache" {
+    const t = std.testing;
+    var cfg = try model_mod.parseConfigFromJson(t.allocator, model_mod.dsv41_release_config);
+    defer cfg.deinit(t.allocator);
+    const GiB: u64 = 1 << 30;
+    const full = dsv41PrefillMemoryNeeded(&cfg, cfg.contextCap(), 8192);
+    const wide = dsv41PrefillMemoryNeeded(&cfg, 8192, 8192);
+    const weights = 215 * GiB;
+    const cache = 2 * GiB;
+    const ceiling = weights + cache + full;
+    try t.expect(full / PREFILL_RESERVE_BUDGET_SHARE < wide);
+    try t.expectEqual(@as(u32, 8192), resolvePrefillChunk(&cfg, 16, ceiling, weights, 0, cache));
+    try t.expect(resolvePrefillChunk(&cfg, 16, ceiling, weights, 0, cache + 1) < 8192);
+    try t.expect(resolvePrefillChunk(&cfg, 16, weights, weights, 0, cache) == 512);
 }
 
 test "prefillChunkCap: the chunk sizer's two long-context changes are qwen4_exp-only" {

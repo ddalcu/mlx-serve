@@ -7,7 +7,7 @@ const ablation = @import("../api/ablation.zig");
 const keyfile = @import("../keyfile.zig");
 
 const Conn = @import("conn.zig").Conn;
-const isRoute = @import("router.zig").isRoute;
+const isRoute = @import("server_root").http_routes.isRoute;
 const queryDecoded = @import("../api/request_model.zig").queryDecoded;
 const pairValue = @import("../api/request_model.zig").pairValue;
 const percentDecoded = @import("../api/request_model.zig").percentDecoded;

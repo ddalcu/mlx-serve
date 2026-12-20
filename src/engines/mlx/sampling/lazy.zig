@@ -2,8 +2,9 @@
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const keyed_sample = @import("keyed_sample.zig");
+const gumbel_reject = @import("gumbel_reject.zig");
 const log = @import("../../../sdk/util/log.zig");
-const scheduler_mod = @import("../scheduler.zig");
+const scheduler_mod = @import("../../../host/gpu_thread/scheduler.zig");
 const testing = std.testing;
 const SamplingParams = @import("params.zig").SamplingParams;
 const applyMinP = @import("filters.zig").applyMinP;
@@ -13,6 +14,18 @@ const evalLazyToken = @import("params.zig").evalLazyToken;
 const filterTopKTopP = @import("filters.zig").filterTopKTopP;
 const pldOneHotRow = @import("spec_sampling.zig").pldOneHotRow;
 const sampleFromProbs = @import("spec_sampling.zig").sampleFromProbs;
+var unseeded_draw_ctr = std.atomic.Value(u64).init(1);
+
+fn nextUnseededKeys() [2]u32 {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const ns: u64 = @truncate(@as(u96, @bitCast(std.Io.Timestamp.now(io, .real).toNanoseconds())));
+    const ctr = unseeded_draw_ctr.fetchAdd(1, .monotonic);
+    var z = (ns ^ (ctr *% 0x9E3779B97F4A7C15)) +% 0x9E3779B97F4A7C15;
+    z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9;
+    z = (z ^ (z >> 27)) *% 0x94D049BB133111EB;
+    z = z ^ (z >> 31);
+    return .{ @truncate(z), @truncate(z >> 32) };
+}
 const sampleResidual = @import("spec_sampling.zig").sampleResidual;
 
 
@@ -52,12 +65,9 @@ pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: ml
     const shape = mlx.getShape(logits);
     const seq_len = shape[1];
 
-    // Greedy + seq_len==1 (the decode hot path): one mlx op total. argmax_axis
-    // over the vocab dim of a `[1, 1, V]` tensor yields a `[1, 1]` int array,
-    // which downstream (resolvePendingToken / lazyForward / async_eval vector)
-    // treats identically to `[1]`. Skipping the otherwise-needed reshape +
-    // argmax-on-2D combo cuts ~one FFI call per decode step.
+    // Preserve the [1,1] lazy id shape on the one-token greedy path.
     if (seq_len == 1 and sampling.temperature < 0.01) {
+        if (@import("../../../sdk/spec/mtp/mtp.zig").greedyTop1(s, logits) catch null) |ids| return ids;
         var result = mlx.mlx_array_new();
         _ = mlx.mlx_argmax_axis(&result, logits, -1, false, s);
         return result;
@@ -90,11 +100,19 @@ pub fn sampleTokenLazy(logits_in: mlx.mlx_array, sampling: SamplingParams, s: ml
         return result;
     }
 
-    if (sampling.keyed and sampling.seed != null) {
+    if (sampling.keyed and sampling.seed != null and mlx.streamIsGpu(s) and !mlx.virtualGpu()) {
         defer _ = mlx.mlx_array_free(current);
         const p: keyed_sample.Params = .{ .seed = sampling.seed.?, .temperature = sampling.temperature, .top_p = sampling.top_p, .top_k = sampling.top_k, .min_p = sampling.min_p orelse 0 };
         const pos = [_]u32{@intCast(sampling.position_base + sampling.draw)};
         return keyed_sample.sample(current, p, &pos, s) catch mlx.mlx_array_new();
+    }
+    if (sampling.seed == null and mlx.streamIsGpu(s) and !mlx.virtualGpu()) {
+        // Unseeded 1-row draw: single-kernel GPU Gumbel-Max replaces multi-op divide/filter/categorical.
+        const k = nextUnseededKeys();
+        if (gumbel_reject.sample1Row(current, sampling, k[0], k[1], s)) |tok| {
+            _ = mlx.mlx_array_free(current);
+            return tok;
+        } else |err| log.warn("[sampling] GPU Gumbel-Max draw failed ({s}); this draw takes the multi-op path\n", .{@errorName(err)});
     }
 
     // Scale by 1/temperature

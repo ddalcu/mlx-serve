@@ -413,6 +413,9 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot) !void {
     slot.pushTokenWithLogprob(t, lp_take);
     if (t != 0) slot.was_pad_only = false;
     slot.completion_tokens = gen.completion_tokens;
+    if (gen.done or slot.completion_tokens >= slot.max_tokens) {
+        finishSlot(sch, slot, if (gen.done) gen.finish_reason else "length");
+    }
 }
 
 // ── tests ──
@@ -613,6 +616,7 @@ test "a crowded MTP row runs the per-tick guards before it joins the batched tic
         slot.model = &model;
         slot.legacy_gen = gen;
         slot.enable_mtp = true;
+        slot.allow_batch_mtp = true;
         slot.enable_drafter = false;
         slot.enable_pld = false;
         slot.sampling = .{};

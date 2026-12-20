@@ -1374,6 +1374,17 @@ Defect: with the round policy on, novel text decoded below serial and `skipped=0
 round-cost cell that one slow tick moved 16.4 → 27.1 ms. Fix: `dflash_policy.PlainCost`, learned from the request's
 own consecutive ticks, moving at most a quarter per sample.
 
+### A sticky yield gate dropped the code that followed a prose opening
+Defect: Muse-Glimmer 1.5 with Meta's DFlash2 assistant ran a reply that explains, then codes, at 0.9-1.0x of serial
+(the code alone: 3.9x). Cause: the fixed-block gate averages from the request's start, trips during the prose and stays
+off, and plain rounds do not extend the assistant's context. Fix: Muse runs the round policy (its probes draft again
+once the code starts: 2.0-2.2x) with `dflash_whole_block`, since the policy's GLM row ladder trimmed rows a dense
+wide lane gets free (-9% on code) and its copy rounds, sized for a weak drafter, took 8-15-token matches that landed
+41% against the assistant's block (the 16+ ones land 74-82%). The policy's 0.3 window then skipped prose that pays
+10-40% on an M5 Max (kept tokens come in bursts, so its median read below break-even): `Drafting.whole_block` skips only
+when a ~20-round average fails too. Guard: the whole-block arms of "the round policy runs plain rounds" and
+`Drafting.whole_block`. A drafter's A/B needs an explain-then-code prompt, not only code-only ones.
+
 ### A bare `@min` against a constant is a tiny integer
 Defect: a 15-draft copy chain SIGBUS'd the server silently. Cause: `@min(p.len, MAX_DRAFTS)` with a comptime 15 is
 `u4`, so `n + 2` overflowed (no check in ReleaseFast). Fix: type the result (`const n: usize = @min(…)`). A silent
@@ -1467,6 +1478,9 @@ the out-of-table `<|audio|>` id for a stand-in in `f.tokens`, but the engine sen
 (`Forward.ids`) and leaves `tokens` empty, so the swap never ran, the splice never matched and the rows were dropped.
 Fix: the swap covers both forms. Rule: a plugin that reads or rewrites ids handles `f.ids` as well as `f.tokens`.
 Guard: the splice proof runs the same prefill through host tokens and through a device array and demands equal logits.
+The MTP head gathers the shifted prompt again when appending history. Letting it read the out-of-table ID produced
+only zero drafts on a quantized pack. Both gathers now use the same substitution. The MTP proof compares the cached
+keys for an audio token and its stand-in, using distinct in-range IDs so a missed swap fails safely.
 
 ### An embeddings request killed a DeepSeek-V4.1 server
 Defect: `POST /v1/embeddings` against a loaded DeepSeek-V4.1 logged `[mlx] expected a non-empty mlx_array` twice, then
@@ -1832,6 +1846,16 @@ test never returned: the process sat in `Event::wait` at 0% CPU. Cause: the forw
 threadgroups always finish and device writes become visible to spinning reads; Metal guarantees neither. It was also
 flat on the Ultra. Fix: dropped; the two launches stay. Rule in `src/engines/mlx/AGENTS.md`.
 
+### Two `wo_a` dispatches shared one arrival counter and a prompt answered NaN
+Defect: DeepSeek-V4.1 now and then answered a cached-prefix prompt with `<｜begin▁of▁sentence｜>` and null logprobs.
+Cause: the decode `wo_a` kernel reduces across threadgroups (the last of a tile's heads to bump its counter word adds
+the partials) and every dispatch used one counter the model zeroed at load, counting modulo the heads, which holds only
+while dispatches never overlap. A prompt crossing its snapshot runs as a head and a 1-row tail evaluated together; the
+tail's `wo_a` depends on the head's KV write, not on the head's `wo_a`, so MLX ran both at once. Their arrivals
+interleaved: one tile reduced early, another never wrote its output, which kept a recycled buffer's bytes (with MLX's
+buffer cache off it was a zero page, and nothing showed). Fix: each dispatch takes its own zeroed counter. Rule in
+`src/engines/mlx/AGENTS.md`. Guard: `dsv41 dec wo_a: launches in flight together give the answers they give alone`.
+
 ### A CPU f16 addmm read past its output
 Defect: an f16 `addmm` on the CPU stream could fault with SIGBUS when its output ended just before an unreadable page.
 Cause: MLX's CPU `AddMM` fills the output with C and then calls Accelerate's BNNS GEMM with beta=1. With beta=1 and B
@@ -1938,3 +1962,19 @@ Metal's ~5 s watchdog kills the buffer and Metal then ignores the process. Fix: 
 (`patches/mlx-gpu-waits-for-reads.patch`): before it encodes GPU work, `eval` waits on the host for the reads it has
 issued, so no command buffer waits on a disk. Reads stay lazy and parallel, decode issues none. Guard: `a GPU op on a
 tensor read slower than Metal's ~5 s watchdog waits for the read on the host` (`-Dslow-tests`).
+
+### Sushi hosted in the app ran at half the speed of Sushi alone
+Defect: an STQ pack on the bundled Sushi engine took 709 ms to a first token and decoded at 121 tok/s through the app,
+218 ms and 136 tok/s standalone. Cause: the host forwarded the app's launch `--ctx-size 1048576` to Sushi as an explicit
+context, which Sushi reserves up front: its expert cache fell from 384 to 288 slots a layer, so experts streamed from
+SSD every forward. Our MLX engine allocates KV as it goes, so the same flag costs it nothing. Fix:
+`engine_load.openContext` hands Sushi only a per-model `ctx_size`; the launch flag stays the host's cap, clamped to
+what Sushi opens. Guard: `Sushi opens at its own window unless the model's ctx_size asks for one`.
+
+## Qwen4 loaded four shards but ran on rank 0 alone
+
+The leader planned four 128-column slices of a 512-column expert. After `applyShard`, `lockstepTensor` checked
+whether 128 columns could split four ways into whole groups of 64. That failed and the leader omitted the
+collectives. A pair hid the bug because its 256 columns still divide by twice the group width.
+Use the validated shard size when binding the leader. Guard: `dist N-rank: Qwen4 stays in lockstep after the host
+applies its expert shard` (groups of two, four and eight, before and after sharding).

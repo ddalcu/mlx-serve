@@ -27,8 +27,8 @@ const Mode = enum { single, local, merge };
 
 /// Worst-case threadgroup footprint at 11-bit prefill digits: unioned scratch (2048 candidate
 /// (ord, idx) pairs = 16 KiB, overlaying the 2048-bin histogram), 256-bin in-TG histogram
-/// (1 KiB), two per-simdgroup sums at 32 simdgroups, and four control words.
-const TG_BYTES = 2048 * 8 + 256 * 4 + 2 * 32 * 4 + 4 * 4;
+/// (1 KiB), one packed count per simdgroup at 32 simdgroups, and four control words.
+const TG_BYTES = 2048 * 8 + 256 * 4 + 32 * 4 + 4 * 4;
 
 const launches = [_]metal.Launch{
     .{ .name = "msv_qsa_select", .inputs = &.{ "scores", "bounds" }, .outputs = &.{"ids"}, .source = select.QSA_SELECT_KERNEL_SOURCE, .header = select.QSA_SELECT_KERNEL_HEADER, .tg_bytes = TG_BYTES, .m1 = 1024, .m2 = 1024 },

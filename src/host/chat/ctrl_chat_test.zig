@@ -291,7 +291,7 @@ test "ctrl reasoning split: template-opened, literal opener, empty, unclosed, th
     }
     // Embedded re-opened `<ctrl1>...<ctrl2>` merges into one leading block.
     {
-        const norm = (try chat.normalizeEmbeddedThinkBlocks(testing.allocator, "R1<ctrl2>Part A.<ctrl1>R2<ctrl2>Part B.")).?;
+        const norm = (try chat.normalizeEmbeddedThinkBlocks(testing.allocator, "R1<ctrl2>Part A.<ctrl1>R2<ctrl2>Part B.", null)).?;
         defer testing.allocator.free(norm);
         const s = chat.splitThinkBlock(norm, true, false);
         try testing.expectEqualStrings("R1\n\nR2", s.reasoning_content.?);
@@ -303,20 +303,20 @@ test "ctrl reasoning split: template-opened, literal opener, empty, unclosed, th
 }
 
 test "ctrl streaming: partial close holdback, marker tokens, and ThinkScan prefix parity" {
-    try testing.expectEqual(@as(usize, 0), chat.partialThinkCloseSuffixLen("thinking"));
-    try testing.expectEqual(@as(usize, 1), chat.partialThinkCloseSuffixLen("thinking<"));
-    try testing.expectEqual(@as(usize, 2), chat.partialThinkCloseSuffixLen("thinking<c"));
-    try testing.expectEqual(@as(usize, 5), chat.partialThinkCloseSuffixLen("thinking<ctrl"));
-    try testing.expectEqual(@as(usize, 6), chat.partialThinkCloseSuffixLen("thinking<ctrl2"));
-    try testing.expectEqual(@as(usize, 0), chat.partialThinkCloseSuffixLen("thinking<ctrl2>"));
+    try testing.expectEqual(@as(usize, 0), chat.partialThinkCloseSuffixLen("thinking", null));
+    try testing.expectEqual(@as(usize, 1), chat.partialThinkCloseSuffixLen("thinking<", null));
+    try testing.expectEqual(@as(usize, 2), chat.partialThinkCloseSuffixLen("thinking<c", null));
+    try testing.expectEqual(@as(usize, 5), chat.partialThinkCloseSuffixLen("thinking<ctrl", null));
+    try testing.expectEqual(@as(usize, 6), chat.partialThinkCloseSuffixLen("thinking<ctrl2", null));
+    try testing.expectEqual(@as(usize, 0), chat.partialThinkCloseSuffixLen("thinking<ctrl2>", null));
     try testing.expectEqualStrings("thinking", chat.streamableReasoning("thinking<ctrl2"));
 
     try testing.expect(chat.endsWithPartialThinkOpen("prose<ctrl1"));
     try testing.expect(!chat.endsWithPartialThinkOpen("prose<ctrl1>"));
-    try testing.expectEqualStrings("<ctrl1>", chat.modelThinkOpener(false, "<ctrl1>").?);
-    try testing.expect(chat.isChannelMarkerToken("<ctrl1>"));
-    try testing.expect(chat.isChannelMarkerToken("<ctrl2>"));
-    try testing.expect(chat.isChannelMarkerToken("<ctrl100>"));
+    try testing.expectEqualStrings("<ctrl1>", chat.modelThinkOpener(false, "<ctrl1>", null).?);
+    try testing.expect(chat.isChannelMarkerToken("<ctrl1>", null));
+    try testing.expect(chat.isChannelMarkerToken("<ctrl2>", null));
+    try testing.expect(chat.isChannelMarkerToken("<ctrl100>", null));
 
     // Byte-by-byte parity between memoized ThinkScan and fresh streamThinkGate2.
     const samples = [_][]const u8{
@@ -368,7 +368,7 @@ test "ctrl tool calls: streaming gate, markup trim, and forced opener" {
     const split = chat.splitThinkBlock(turn, true, true);
     try testing.expectEqualStrings("Need two calls.", split.reasoning_content.?);
     try testing.expectEqualStrings("Checking both.", split.content);
-    const keeping = chat.splitThinkBlockKeepingMarkup(turn, true, true);
+    const keeping = chat.splitThinkBlockKeepingMarkup(turn, true, true, null);
     try testing.expect(std.mem.indexOf(u8, keeping.content, "<ctrl3>") != null);
     const calls = (try chat.parseToolCalls(testing.allocator, turn)).?;
     defer freeParsedCalls(calls);

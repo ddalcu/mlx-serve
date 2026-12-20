@@ -41,15 +41,21 @@ pub const PrefillRequestTerms = struct {
     mtp_head_kv_bytes: u64 = 0,
     /// Forward width from which the dequant+GEMM route fires (`prefillDqGemmMinRows`).
     dq_min_rows: u64 = PREFILL_DQ_GEMM_MIN_M,
+    /// Actual forward rows remaining to process (<= seq). Null defaults to `seq` (cold prefill).
+    /// After a warm prefix restore only the unmatched suffix enters the trunk forward, so
+    /// activation envelopes, score sheets and dequant-weight thresholds scale with this width
+    /// while KV, dequantized history and attention keys stay on full `seq`.
+    fwd_rows: ?u64 = null,
 };
 
+/// Forward rows remaining after a warm restore (floored at 1 for the final-token forward).
+pub fn warmForwardRows(seq: u64, matched: u64) u64 {
+    return @max(seq -| matched, 1);
+}
+
 pub fn prefillMemoryNeeded(seq: u64, heads: u64, kv_heads: u64, kv_per_tok: u64, hdim: u64, score_hdim: u64, hidden: u64, ffn: u64, kv_bits: u64, chunk: u64, attn_keys: u64, stream_per_tok: u64, dequant_weights: u64, req: PrefillRequestTerms) u64 {
-    // A forward is never wider than the prompt: a prompt shorter than the
-    // chunk runs ONE seq-wide forward, so the per-chunk transient envelope
-    // scales with min(chunk, seq) — billing the raw chunk cap rejected a
-    // 31-token prompt for "needing" 6.2 GB on a memory-squeezed hy_v3 host
-    // No-op for prompts >= one chunk.
-    const fwd: u64 = @min(chunk, @max(seq, 1));
+    // Transient envelopes scale with the forwarded width min(chunk, fwd_rows), never wider than the unmatched tail.
+    const fwd: u64 = @min(chunk, @max(req.fwd_rows orelse seq, 1));
     const kv_bytes: u64 = seq * kvBytesPerTokenAtBits(kv_per_tok, kv_bits);
     const scores: u64 = if (!prefillHeadDimFused(@intCast(score_hdim))) heads * fwd * @min(attn_keys, seq) * 2 else 0;
     const dequant: u64 = if (kv_bits < 16) (if (req.dequant_width_per_token) |width| seq * width else 2 * seq * kv_heads * hdim * 2) else 0;

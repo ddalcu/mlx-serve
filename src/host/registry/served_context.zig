@@ -87,6 +87,16 @@ pub fn decide(in: Inputs) ServedContext {
     return r;
 }
 
+/// PURE: the memory limit, not the configuration, bounds what `in` serves: the model's resident bill leaves less than
+/// the context it is configured for (`decide` without the limit; 0 there = none, which any limit bounds).
+pub fn memoryBound(in: Inputs) bool {
+    if (in.memory_limit == 0) return false;
+    var unbounded = in;
+    unbounded.memory_limit = 0;
+    const want = decide(unbounded).tokens;
+    return want == 0 or in.memory_limit < want;
+}
+
 /// How the record asks the runtime: `exact` serves `tokens` or refuses, `at_most` serves the largest up to it,
 /// `auto` the largest the runtime serves under the bound `tokens` (0 = the runtime's own). A number the runtime set
 /// once (a bank's rung) is asked exactly on a reload: the context never moves with the memory of that moment.
@@ -241,6 +251,20 @@ test "decide: auto is the smallest of the model's maximum, the memory limit and 
     try testing.expectEqual(State.decided, c.state);
 }
 
+test "memoryBound: only a memory limit under the context the model is configured for binds" {
+    // Flash's 1M maximum against a dense bank that leaves 59K: bound, unless a launch asks for no more than fits.
+    try testing.expect(memoryBound(.{ .model_max = 1_048_576, .memory_limit = 59_392 }));
+    try testing.expect(!memoryBound(.{ .model_max = 1_048_576, .memory_limit = 59_392, .launch_ctx = 32_768 }));
+    try testing.expect(memoryBound(.{ .model_max = 1_048_576, .memory_limit = 59_392, .launch_ctx = 131_072 }));
+    try testing.expect(memoryBound(.{ .model_max = 1_048_576, .memory_limit = 59_392, .model_ctx = 65_536 }));
+    try testing.expect(!memoryBound(.{ .model_max = 1_048_576, .memory_limit = 59_392, .model_ctx = 59_392 }));
+    // The model's own maximum or a runtime limit binds first; no limit, or no sizer, binds nothing.
+    try testing.expect(!memoryBound(.{ .model_max = 131_072, .memory_limit = 900_000 }));
+    try testing.expect(!memoryBound(.{ .model_max = 1_048_576, .memory_limit = 59_392, .runtime_limit = 8192 }));
+    try testing.expect(memoryBound(.{ .memory_limit = 59_392 }));
+    try testing.expect(!memoryBound(.{ .model_max = 1_048_576 }));
+}
+
 test "decide: a per-model ctx_size above the model's limit refuses the load, naming both numbers and the setting" {
     const r = decide(.{ .model_max = 131_072, .model_ctx = 262_144 });
     try testing.expectEqual(State.unservable, r.state);
@@ -332,7 +356,7 @@ test "begin: a reload under the same key serves the remembered record; a key cha
     try testing.expectEqual(@as(u32, 2), slot.epoch);
 }
 
-test "keyOf: every launch flag and every per-model setting field moves the key" {
+test "keyOf: every launch flag and every per-model setting field but keep_resident moves the key" {
     const Settings = @import("model_settings.zig").Override;
     const settingsKey = @import("model_settings_apply.zig").settingsKey;
     const base_key = keyOf("/m/a", settingsKey(.{}), .{});
@@ -356,12 +380,15 @@ test "keyOf: every launch flag and every per-model setting field moves the key" 
         .chat_template_kwargs = "{}",
         .drafter = "off",
         .loopcd = "{}",
+        .glp = "{\"path\":\"/v.gguf\"}",
         .config_overrides = "{}",
+        .keep_resident = true,
     };
     inline for (@typeInfo(Settings).@"struct".field_names) |name| {
         var s: Settings = .{};
         @field(s, name) = @field(one, name);
-        try testing.expect(keyOf("/m/a", settingsKey(s), .{}) != base_key);
+        const pin = comptime std.mem.eql(u8, name, "keep_resident");
+        try testing.expectEqual(!pin, keyOf("/m/a", settingsKey(s), .{}) != base_key);
     }
     try testing.expect(keyOf("/m/b", settingsKey(.{}), .{}) != base_key);
 }

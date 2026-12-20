@@ -6,7 +6,7 @@ const model_mod = @import("../../../sdk/config/model.zig");
 const log = @import("../../../sdk/util/log.zig");
 const shared = @import("../../../sdk/util/shared.zig");
 const prefix_cache_mod = @import("../cache/prefix_cache.zig");
-const scheduler_mod = @import("../scheduler.zig");
+const scheduler_mod = @import("../../../host/gpu_thread/scheduler.zig");
 const testing = std.testing;
 const http_server = @import("../../../host/http/server.zig");
 
@@ -302,7 +302,7 @@ fn ungatedHotCacheAsk(config: *const model_mod.ModelConfig, requested: u64, expl
 }
 
 pub fn legacyPrefixCacheAsk() u64 {
-    if (http_server.launch().prefix_cache_capacity == 0) return 0;
+    if (http_server.launch().prefix_cache_capacity == 0 or !http_server.launch().prefix_cache_ram_enabled) return 0;
     return http_server.launch().prefix_cache_mem_bytes; // legacy_ask_read
 }
 

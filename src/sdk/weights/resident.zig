@@ -55,6 +55,8 @@ pub const Resident = struct {
 pub const Weights = struct {
     map: std.StringHashMap(mlx.mlx_array),
     allocator: std.mem.Allocator,
+    /// Borrows the loaded keys in `map` until the tensor split.
+    tensor_parts: std.StringHashMapUnmanaged(@import("shard.zig").Shard) = .empty,
     /// Int8 copies of block linears that replace their packed arrays (`--w8a8`); only the media
     /// DiTs that read through a name-keyed map fill it.
     w8: @import("../blocks/dit/w8a8.zig").Overlay = .{},
@@ -67,6 +69,7 @@ pub const Weights = struct {
     }
 
     pub fn deinit(self: *Weights) void {
+        self.tensor_parts.deinit(self.allocator);
         var it = self.map.iterator();
         while (it.next()) |entry| {
             _ = mlx.mlx_array_free(entry.value_ptr.*);
@@ -132,6 +135,7 @@ pub const Weights = struct {
     /// Drop `name` and free its array (a loader that copied it elsewhere lets the original go).
     pub fn remove(self: *Weights, name: []const u8) void {
         const kv = self.map.fetchRemove(name) orelse return;
+        _ = self.tensor_parts.remove(name);
         _ = mlx.mlx_array_free(kv.value);
         self.allocator.free(kv.key);
     }
@@ -163,11 +167,12 @@ pub const Weights = struct {
     }
 };
 
-/// The set of shard basenames in `model.safetensors.index.json`'s `weight_map`,
-/// or null when there is no usable index (single-file packs, media packs).
+/// The set of shard basenames in `model.safetensors.index.json` (or Mistral's
+/// `consolidated.safetensors.index.json`) `weight_map`, or null when there is no usable index.
 pub fn indexShardSet(io: std.Io, dir: std.Io.Dir) ?std.StringHashMapUnmanaged(void) {
     const a = std.heap.page_allocator;
-    const raw = dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 * 1024 * 1024)) catch return null;
+    const raw = dir.readFileAlloc(io, "model.safetensors.index.json", a, .limited(64 * 1024 * 1024)) catch
+        dir.readFileAlloc(io, "consolidated.safetensors.index.json", a, .limited(64 * 1024 * 1024)) catch return null;
     defer a.free(raw);
     var parsed = std.json.parseFromSlice(std.json.Value, a, raw, .{}) catch return null;
     defer parsed.deinit();
@@ -313,4 +318,25 @@ test "resident: a replace swaps the source's own handle for the one it is given,
     try testing.expect(src.replaceTensor(.{ .ctx = a.ctx }, .{ .ctx = with.ctx }));
     try testing.expectEqual(with.ctx, src.tensor("x.weight").ctx);
     try testing.expectEqual(@as(u32, 1), r.weights.count());
+}
+
+test "indexShardSet: falls back to consolidated.safetensors.index.json" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "consolidated.safetensors.index.json",
+        .data = "{\"weight_map\":{\"a\":\"consolidated-00001-of-00002.safetensors\",\"b\":\"consolidated-00002-of-00002.safetensors\"}}",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "consolidated-00001-of-00002.safetensors", .data = "" });
+    var shards = indexShardSet(io, tmp.dir) orelse return error.TestUnexpectedNull;
+    defer {
+        const a = std.heap.page_allocator;
+        var it = shards.keyIterator();
+        while (it.next()) |k| a.free(k.*);
+        shards.deinit(a);
+    }
+    try testing.expectEqual(@as(u32, 2), shards.count());
+    try testing.expect(shards.contains("consolidated-00001-of-00002.safetensors"));
+    try testing.expect(shards.contains("consolidated-00002-of-00002.safetensors"));
 }

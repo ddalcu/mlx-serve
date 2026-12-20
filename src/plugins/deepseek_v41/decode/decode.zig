@@ -99,7 +99,7 @@ fn layersAgree(gpa: std.mem.Allocator, lo: usize, hi: usize, fp4: bool) !void {
     // One seed lands up to 1.6x either side of the chain (five random layers amplify any rounding; under TF32 the f32
     // model itself moves 8% at the verify step), so the bar is each step's median over seeds.
     const seeds = [_]u64{ 9, 1, 2, 3, 4, 5, 6 };
-    const steps = [_]usize{ 1, 1, 1, max_rows, 1 };
+    const steps = [_]usize{ 1, 3, 1, max_rows, 1 };
     var ratio: [steps.len][seeds.len]f64 = undefined;
     for (seeds, 0..) |seed, si| {
         // Same seed, so the same weights, prefill and step inputs: the fused kernels, today's chain, and the f32 model.
@@ -137,18 +137,34 @@ fn layersAgree(gpa: std.mem.Allocator, lo: usize, hi: usize, fp4: bool) !void {
     }
 }
 
-test "dsv41 dec layers ubench: a decode step through layers 20..40, fused vs today's chain, 1 and 6 rows" {
+test "dsv41 dec layers ubench: a decode step through layers 20..40, fused vs today's chain, 1, 3, 5 and 6 rows" {
     if (!ubenchOn() or !mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    try benchLayers(null, null);
+    try benchLayers(3, null);
+}
+
+test "dsv41 dec trunk ubench: fused layers and individual projections across trunk formats" {
+    if (!ubenchOn() or mlx.noGpuBackend() or mlx.virtualGpu() or !@import("../../../mlx/device.zig").naxAvailable()) return error.SkipZigTest;
+    for ([_]u32{ 0, 6, 5, 4, 8 }) |width| {
+        std.debug.print("[trunk] bits={d}\n", .{width});
+        try benchLayers(3, width);
+    }
+}
+
+fn benchLayers(bits: ?u32, trunk: ?u32) !void {
     const gpa = std.testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
     const iou = @import("../../../sdk/util/io_util.zig");
+    std.debug.print("[dec-ubench] experts {s}\n", .{if (bits == null) "mixed g64" else "3-bit g128"});
     // A fixture an arm: the compiled `.ffn` region keeps the MoE kernels of its first trace.
     for ([_]bool{ true, false }) |fused| {
+        if (trunk != null and !fused) break;
         // 64 experts a layer: 20 layers hold ~20 GB, so a step's weights come from DRAM, not the SLC.
-        const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 40, .experts = 64, .ctx = 4096, .fused = fused });
+        const fx = try fixture.Fixture.init(gpa, .{ .lo = 20, .hi = 40, .experts = 64, .ctx = 4096, .fused = fused, .experts_affine = bits, .trunk_affine = if (trunk == 0) null else trunk });
         defer fx.deinit();
         var p0: usize = 4096;
-        for ([_]usize{ 1, max_rows }) |rows| {
+        const counts: []const usize = if (trunk != null) &.{ 1, 3, 5, max_rows, 2, 4 } else &.{ 1, 3, 5, max_rows };
+        for (counts) |rows| {
             const x = try fx.stream(rows);
             defer _ = mlx.mlx_array_free(x);
             const pre = try fx.cpre(rows);
@@ -163,7 +179,80 @@ test "dsv41 dec layers ubench: a decode step through layers 20..40, fused vs tod
             }
             std.mem.sort(f64, &times, {}, std.sort.asc(f64));
             std.debug.print("[dec-ubench] layers 20..40 R={d} {s}: {d:.1} us a layer (median step {d:.0} us)\n", .{ rows, if (fused) "fused" else "chain", times[times.len / 2] / 20, times[times.len / 2] });
+            if (trunk) |width| try benchProjections(fx, rows, x, pre, width);
         }
+    }
+}
+
+fn bankBytes(bank: anytype) usize {
+    var bytes: usize = 0;
+    for ([_]A{ bank.w, bank.s, bank.b }) |a| {
+        if (a.ctx != null) bytes += mlx.mlx_array_size(a) * mlx.mlx_array_itemsize(a);
+    }
+    return bytes;
+}
+
+// Time one stage across distinct layer weights, excluding graph construction and amortizing the sync.
+fn benchProjections(fx: *fixture.Fixture, rows: usize, x: A, pre: A, width: u32) !void {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const iou = @import("../../../sdk/util/io_util.zig");
+    const m = fx.m;
+    var inputs = dsv41.Scope.init(std.testing.allocator, m.s);
+    defer inputs.deinit();
+    const r: c_int = @intCast(rows);
+    const first = fx.layer(20);
+    const p = try in_proj.run(&inputs, &m.dec.in_proj.?, m, first, x, pre) orelse return error.InProjDeclined;
+    const pos = try wq_b.rowsAt(&inputs, 4096, rows);
+    const q = try wq_b.run(&inputs, m, m.dec.wq_b.?, first, 20, p.qa, p.kv, p.z, pos) orelse return error.WqBDeclined;
+    const oa = try inputs.keep(try fx.normal(&.{ r, 8192 }, .bfloat16, 0, 1));
+    const act = try inputs.keep(try fx.normal(&.{ r, 7, 2304 }, .bfloat16, 0, 1));
+    const h = try inputs.keep(try fx.normal(&.{ r, 5120 }, .bfloat16, 0, 1));
+    const eps = try dsv41.hcEps(&inputs, m);
+    const scal = try inputs.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.router_scaling_factor}, &[_]c_int{1}, 1, .float32));
+    var ids: [max_rows * 6]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i % 6 + if (i % 6 < 2) 0 else 4 * (i / 6));
+    var picked = std.StaticBitSet(64).empty;
+    for (ids[0 .. rows * 6]) |id| picked.set(id);
+    const idx = try inputs.keep(mlx.mlx_array_new_data(&ids, &[_]c_int{ r, 6 }, 2, .uint32));
+    const wts = try inputs.ones(&.{ r, 6 }, .float32);
+    try dsv41.evalAll(&.{ q.q, oa, act, h, eps, wts });
+    var outs: [20]A = undefined;
+    for (0..outs.len) |i| {
+        const ly = fx.layer(i + 20);
+        for ([_]dsv41.Lin{ ly.q_kv.?, ly.wq_b, ly.wo_b, ly.shared_gu.?, ly.shared[2] }) |lin| {
+            try std.testing.expect(if (width == 0) lin.qp.mode == .mxfp8 else lin.qp.mode == .affine and lin.qp.bits == width and lin.qp.group_size == 64);
+        }
+    }
+    const Stage = enum { in_proj, wq_b, ffn_in, moe_up, moe_down };
+    for (std.enums.values(Stage)) |stage| {
+        var times: [7]f64 = undefined;
+        for (0..2 + times.len) |rep| {
+            var sc = dsv41.Scope.init(std.testing.allocator, m.s);
+            defer sc.deinit();
+            for (&outs, 20..) |*out, li| {
+                const ly = fx.layer(li);
+                out.* = switch (stage) {
+                    .in_proj => (try in_proj.run(&sc, &m.dec.in_proj.?, m, ly, x, pre) orelse return error.InProjDeclined).qa,
+                    .wq_b => (try wq_b.run(&sc, m, m.dec.wq_b.?, ly, li, p.qa, p.kv, p.z, pos) orelse return error.WqBDeclined).q,
+                    .ffn_in => (try ffn_in.launch(&sc, m.dec.ffn_in.?, .{ .rows = rows, .e = 64 }, ffn_in.weightsOf(ly), oa, x, &q.sa, eps, scal) orelse return error.FfnInDeclined).h2,
+                    .moe_up => try moe_up.moeUp(&sc, m, m.dec.moe_up.?, ly, h, idx, wts) orelse return error.MoeUpDeclined,
+                    .moe_down => try moe_down.moeDown(&sc, m.dec.moe_down.?, &ly.experts.views.?[1], &ly.shared[2], act, idx, x, &q.sa) orelse return error.MoeDownDeclined,
+                };
+            }
+            const start = iou.nowUsMonotonic(io);
+            try dsv41.evalAll(&outs);
+            if (rep >= 2) times[rep - 2] = @floatFromInt(iou.nowUsMonotonic(io) - start);
+        }
+        std.mem.sort(f64, &times, {}, std.sort.asc(f64));
+        const us = times[times.len / 2] / outs.len;
+        std.debug.print("[trunk] R={d} {s} {d:.2} us", .{ rows, @tagName(stage), us });
+        if (stage == .moe_up or stage == .moe_down) {
+            const routed = first.experts.views.?[@intFromBool(stage == .moe_down)];
+            const shared = if (stage == .moe_up) first.shared_gu.? else first.shared[2];
+            const bytes: f64 = @floatFromInt(picked.count() * bankBytes(routed) + bankBytes(shared));
+            std.debug.print(" ({d:.0} GB/s of distinct weights)", .{bytes / us / 1e3});
+        }
+        std.debug.print("\n", .{});
     }
 }
 

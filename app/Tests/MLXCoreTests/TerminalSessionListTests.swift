@@ -62,6 +62,18 @@ final class TerminalSessionListTests: XCTestCase {
         XCTAssertFalse(m.closeNeedsConfirmation(UUID()))
     }
 
+    func testCloseConfirmationOnlyForTheLastActiveSandboxSession() {
+        var m = list()
+        let a = m.addPreparing(label: "pi", agentId: "pi", workspace: "/a")
+        let b = m.addPreparing(label: "pi", agentId: "pi", workspace: "/b")
+        let h = m.addPreparing(label: "pi", agentId: nil, workspace: "/h", kind: .host)
+        m.markLive(a); m.markLive(b); m.markLive(h)
+        XCTAssertFalse(m.closeNeedsConfirmation(h), "host sessions have no VM to pause")
+        XCTAssertFalse(m.closeNeedsConfirmation(a), "another sandbox tab still holds the VM")
+        m.markExited(b, exitCode: 0)
+        XCTAssertTrue(m.closeNeedsConfirmation(a), "last sandbox tab: offer Pause/End")
+    }
+
     func testFailedSessionsCloseWithoutConfirmAndNeverCountAsActive() {
         // A preflight/boot failure is a ROW now (the message + fix sit inline
         // where the window's alert used to be). Nothing is running behind it.

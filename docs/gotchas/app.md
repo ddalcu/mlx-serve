@@ -283,13 +283,6 @@ leaked a scheduled task until the pool starved. Fix: both losing paths call `cli
 running" comment is a smell; `sample <pid>` catches a thread still inside a one-shot call hours later. Guard:
 `MCPConnectLeakTests`.
 
-### MLX Core crashed on every equation: a SwiftPM resource bundle no signed .app can hold (#233)
-Defect: any chat with math killed the app (`fatalError` in `Bundle.module`). Cause: SwiftPM's accessor looks at the
-.app root and a CI build path; only `Contents/` may live in a bundle root (codesign rejects anything else); Xcode
-emits a different accessor. Fix: `scripts/patch-swatex-font-lookup.sh` rewrites the dependency's call site before
-`swift build` (idempotent, refuses when upstream changes); `LaTeXFonts.isAvailable` renders source when fonts are
-missing. A packaging guard asserts the path the code reads, not that a copy happens.
-
 ### A dropped frame is a failed mux (#170)
 Defect: long H3 renders intermittently produced a ~28 KB mp4 of black frames reported as success. Cause: a nil pixel
 buffer was skipped with `continue` and `adaptor.append`'s Bool discarded. Fix: either is a failed mux, surfaced as an
@@ -486,3 +479,10 @@ ncurses stores those trees as `4e/` and `6e/` for this reason). Fix: the rootfs 
 bundle the app mounts hidden at `~/.mlx-serve/sandbox/rootfs` (`CaseSensitiveVolume`); an existing guest moves onto it
 once, Reset detaches it before deleting. Guard: `CaseSensitiveVolumeTests` (the same tree fails on the host disk and
 holds on the volume).
+
+## The model picker drew the wrong models after a search (2026-12-18)
+Defect: typing "chonk" in the ⌘L picker listed DeepSeek and Qwen rows and hid NemoChonk packs, while the row count was
+right. Cause: each row carried `.id(entry.index)` for `scrollTo` beside `ForEach(id: \.row.id)`; the lazy stack kept the
+views it had built for indexes 0-3 of the unfiltered list and drew them for the filtered rows at those indexes. Fix:
+the row's tag is its only identity and `scrollTo` takes the tag. Guard: a `!.id(entry.index)` pin in
+`scripts/lint_pins.txt`.

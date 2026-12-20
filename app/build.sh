@@ -100,15 +100,15 @@ if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
         || { echo "ERROR: Metal compiler still unavailable after the download"; exit 1; }
 fi
 
-# Brewfile tools (cmake builds mlx, webp links into mlx-serve). Homebrew itself
+# Brewfile tools (cmake builds mlx). Homebrew itself
 # needs an interactive sudo install, so its absence stops the build by name.
 if ! command -v brew >/dev/null 2>&1; then
-    echo "ERROR: Homebrew not found — it provides cmake + webp (Brewfile). Install it, then re-run:"
+    echo "ERROR: Homebrew not found — it provides cmake (Brewfile). Install it, then re-run:"
     echo '       /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"'
     exit 1
 fi
 if ! brew bundle check --file="$PROJECT_ROOT/Brewfile" >/dev/null 2>&1; then
-    echo "→ Installing Brewfile dependencies (cmake, webp)..."
+    echo "→ Installing Brewfile dependencies (cmake)..."
     brew bundle install --file="$PROJECT_ROOT/Brewfile"
 fi
 
@@ -209,6 +209,8 @@ build_engine() {
     # Stage libllama (llama.cpp GGUF engine) before the Zig build links against it.
     echo "→ Fetching libllama..."
     bash "$PROJECT_ROOT/scripts/fetch-llama.sh"
+    echo "→ Fetching Sushi's engine dylib..."
+    bash "$PROJECT_ROOT/scripts/fetch-sushi.sh"
     # Build the pinned mlx + mlx-c submodules into lib/mlx (NAX kernels enabled —
     # the brew bottle ships without them). Idempotent: no-op when the stage
     # matches the pinned SHAs. Needs full Xcode (Metal Toolchain), so it runs
@@ -239,11 +241,6 @@ trap 'kill "$ENGINE_PID" 2>/dev/null || true' ERR
 
 # ── Phase 1: Build Swift app ──
 echo "→ Compiling Swift..."
-# SwiftPM owns each target's language mode. MLXCore's 5.9 manifest keeps the app
-# in Swift 5 mode, while modern dependencies (swift-sdk 0.12.x, SwaTex 0.5.x)
-# compile in the mode their own manifests declare. A global `-swift-version 5`
-# override reaches the whole graph and makes SwaTex's Swift 6.1 source invalid.
-#
 # The configuration is the single biggest lever in this script: `-c release`
 # turns on Whole Module Optimization, so touching one file recompiles the whole
 # module (and SwiftUI's type-checker is what makes that minutes, not seconds —
@@ -256,12 +253,6 @@ else
     SWIFT_CONFIG=release
 fi
 SWIFT_BUILD_FLAGS=(-c "$SWIFT_CONFIG" ${SWIFT_MODE_FLAGS[@]+"${SWIFT_MODE_FLAGS[@]}"})
-# SwaTexRender's generated `Bundle.module` looks for its KaTeX fonts beside the
-# .app, which codesign refuses to seal — so it can never find them in a bundle
-# we assemble by hand and traps on the first equation (issue #233). Patch the
-# lookup before compiling; the script is idempotent and fails loudly.
-swift package resolve
-bash "$PROJECT_ROOT/scripts/patch-swatex-font-lookup.sh" "$SCRIPT_DIR/.build/checkouts/SwaTex"
 # No test step here, and never add one: this script is also the FAST_DEV
 # iteration loop (build, look, adjust — about two seconds when nothing
 # changed), and the Swift suite costs ~30s. Run `bash app/test.sh`
@@ -286,13 +277,8 @@ swift build "${SWIFT_BUILD_FLAGS[@]}" 2>&1 | tee "$SWIFT_LOG" \
 echo "  Swift build done in $((SECONDS - SWIFT_START))s"
 SWIFT_BIN_DIR="$(swift build "${SWIFT_BUILD_FLAGS[@]}" --show-bin-path)"
 SWIFT_BIN="$SWIFT_BIN_DIR/MLXCore"
-SWATEX_RESOURCE_BUNDLE="$SWIFT_BIN_DIR/SwaTex_SwaTexRender.bundle"
 if [ ! -f "$SWIFT_BIN" ]; then
     echo "ERROR: Swift build failed"
-    exit 1
-fi
-if [ ! -d "$SWATEX_RESOURCE_BUNDLE" ]; then
-    echo "ERROR: SwaTex font resource bundle missing"
     exit 1
 fi
 echo "  Swift binary: $(du -h "$SWIFT_BIN" | cut -f1)"
@@ -367,10 +353,6 @@ cp -R "$PROJECT_ROOT/skills/mlx-serve" "$CONTENTS/Resources/agent-skills/"
 mkdir -p "$CONTENTS/Resources/codex"
 cp "$PROJECT_ROOT/src/assets/codex_model_instructions.md" "$CONTENTS/Resources/codex/model-instructions.md"
 
-# SwiftPM does not embed resource bundles when we assemble the .app by hand.
-# SwaTex loads its KaTeX fonts from this bundle at runtime.
-cp -R "$SWATEX_RESOURCE_BUNDLE" "$CONTENTS/Resources/"
-
 # License + third-party attributions. The bundled mlx-serve binary links
 # Apache-2.0 code (MTPLX/dflash/oMLX Metal kernels) whose section 4
 # wants the license text and NOTICE attributions to travel with the binary, not
@@ -431,14 +413,15 @@ MLX_STAGE_LIB="$PROJECT_ROOT/lib/mlx/lib"
 # already staged — these come out of lib/mlx and move only when the submodule
 # pins do, which an mtime compare against the staged source detects. `cp` does
 # not preserve mtimes, so the bundled copy is always newer until build-mlx.sh
-# rewrites the source. webp (brew) and libllama (fetch-llama.sh) ride the same
-# gate; both change rarely, and a build without FAST_DEV restages everything.
+# rewrites the source. libllama (fetch-llama.sh) rides the same gate; it
+# changes rarely, and a build without FAST_DEV restages everything.
 STAGE_FRAMEWORKS=1
 if [ "$FAST_DEV" = "1" ] \
    && [ -f "$CONTENTS/Frameworks/libmlxc.dylib" ] \
    && [ -f "$CONTENTS/Frameworks/mlx.metallib" ] \
    && [ ! "$MLX_STAGE_LIB/libmlxc.dylib" -nt "$CONTENTS/Frameworks/libmlxc.dylib" ] \
    && [ ! "$PROJECT_ROOT/lib/llama/lib/libllama.dylib" -nt "$CONTENTS/Frameworks/libllama.dylib" ] \
+   && [ ! "$PROJECT_ROOT/lib/sushi/libsushi_engine.dylib" -nt "$CONTENTS/Frameworks/libsushi_engine.dylib" ] \
    && codesign --verify "$CONTENTS/Frameworks/"*.dylib 2>/dev/null; then
     STAGE_FRAMEWORKS=0
     echo "→ Reusing bundled frameworks (FAST_DEV)"
@@ -456,15 +439,15 @@ if [ "$STAGE_FRAMEWORKS" = "1" ]; then
     # Metal shader library (NAX kernels included — guarded by tests/test_mlx_staged_nax.sh)
     cp "$MLX_STAGE_LIB/mlx.metallib" "$CONTENTS/Frameworks/"
 
-    # libwebp + libsharpyuv for WebP image decoding in vision pipeline
-    WEBP_LIB="$(brew --prefix webp 2>/dev/null || echo "/opt/homebrew/opt/webp")/lib"
-    for wlib in libwebp.dylib libsharpyuv.dylib; do
-        [ -f "$WEBP_LIB/$wlib" ] && cp "$WEBP_LIB/$wlib" "$CONTENTS/Frameworks/"
-    done
-
     # libllama (llama.cpp GGUF engine) — single self-contained dylib staged by
     # scripts/fetch-llama.sh. Bundled + signed exactly like the others.
     [ -f "$PROJECT_ROOT/lib/llama/lib/libllama.dylib" ] && cp "$PROJECT_ROOT/lib/llama/lib/libllama.dylib" "$CONTENTS/Frameworks/"
+
+    # Sushi's engine (scripts/fetch-sushi.sh), dlopened by mlx-serve for STQ packs. It finds sushi.metallib beside
+    # itself. Re-signed with the others below.
+    for slib in libsushi_engine.dylib sushi.metallib; do
+        cp "$PROJECT_ROOT/lib/sushi/$slib" "$CONTENTS/Frameworks/"
+    done
 
     # SwiftOGG's binary deps: YbridOpus + YbridOgg dynamic frameworks (libopus +
     # libogg). VoicePreprocessor uses them to decode Telegram Ogg/Opus voice notes,
@@ -500,21 +483,6 @@ if [ "$STAGE_FRAMEWORKS" = "1" ]; then
     # Add @loader_path to libmlx.dylib's rpath so its @rpath/libjaccl.dylib (and any future @rpath
     # sibling deps from mlx) resolves to the bundled Frameworks dir.
     install_name_tool -add_rpath @loader_path "$CONTENTS/Frameworks/libmlx.dylib" 2>/dev/null || true
-fi
-
-# Fix mlx-serve -> libwebp dependency
-if [ -f "$CONTENTS/Frameworks/libwebp.dylib" ]; then
-    install_name_tool -change \
-        "$(otool -L "$CONTENTS/MacOS/mlx-serve" | grep libwebp | awk '{print $1}')" \
-        "@executable_path/../Frameworks/libwebp.dylib" \
-        "$CONTENTS/MacOS/mlx-serve" 2>/dev/null || true
-    # Fix libwebp -> libsharpyuv dependency
-    if [ "$STAGE_FRAMEWORKS" = "1" ]; then
-        install_name_tool -change \
-            "$(otool -L "$CONTENTS/Frameworks/libwebp.dylib" | grep libsharpyuv | awk '{print $1}')" \
-            "@loader_path/libsharpyuv.dylib" \
-            "$CONTENTS/Frameworks/libwebp.dylib" 2>/dev/null || true
-    fi
 fi
 
 # Fix mlx-serve -> libllama dependency (@rpath/libllama.dylib -> bundled Frameworks)

@@ -4,6 +4,8 @@
 pub const mlx = @import("mlx/ffi.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
 pub const log = @import("sdk/util/log.zig");
+pub const http_routes = @import("host/http/router.zig");
+pub const mlx_scheduler = @import("engines/mlx/scheduler.zig");
 pub const env = @import("env.zig");
 comptime {
     // Every plugin compiled in, exporting the tables `plugins/registry.zig` takes by name under `-Dunits`.
@@ -94,6 +96,7 @@ test {
     _ = @import("engines/mlx/kv/cache_ops.zig");
     _ = @import("plugins/registry.zig");
     _ = @import("host/plugins/loader.zig");
+    _ = @import("host/plugins/kit_test.zig");
     _ = @import("sdk/util/log.zig");
     _ = @import("host/plugin_host_impl.zig");
     _ = @import("host/plugin_ane.zig");
@@ -135,14 +138,11 @@ test {
     _ = @import("plugins/qwen3_5/load_join_test.zig");
     _ = @import("plugins/glm5_next/load_join_test.zig");
     _ = @import("engines/mlx/plugin/audit.zig");
-    _ = @import("plugins/qwen3/plugin.zig");
-    _ = @import("plugins/qwen3_5/plugin.zig");
-    _ = @import("plugins/qwen3_next/plugin.zig");
-    _ = @import("plugins/qwen3_asr/plugin.zig");
     _ = @import("sdk/testing/kernel_contract/registry.zig");
     _ = @import("host/chat/chat.zig");
     _ = @import("engines/llama/engine.zig");
     _ = @import("host/engines/served.zig");
+    _ = @import("host/engines/sushi.zig");
     _ = @import("engines/mlx/runtime/offload.zig");
     _ = @import("host/engines/stream.zig");
     _ = @import("host/engines/refusal.zig");
@@ -169,6 +169,8 @@ test {
     _ = @import("engines/mlx/spec/mtp_replay_test.zig");
     _ = @import("engines/mlx/spec/mtp_lookup.zig");
     _ = @import("host/http/server.zig");
+    _ = @import("host/http/routes.zig");
+    _ = @import("host/api/openapi.zig");
     _ = @import("host/api/cache_rdma.zig");
     _ = @import("engines/mlx/admission/admit.zig");
     _ = @import("engines/mlx/admission/bills.zig");
@@ -224,6 +226,7 @@ test {
     _ = @import("sdk/blocks/qmm/lane_qmm.zig");
     _ = @import("sdk/blocks/attention/lane_attn.zig");
     _ = @import("sdk/blocks/norms/add_norm.zig");
+    _ = @import("sdk/blocks/project_out.zig");
     _ = @import("sdk/blocks/moe/moe_fp4.zig");
     _ = @import("sdk/quant/fp8_rows.zig");
     _ = @import("sdk/quant/outside_model.zig");
@@ -242,6 +245,7 @@ test {
     _ = @import("sdk/blocks/gdn/decode.zig");
     _ = @import("sdk/blocks/attention/row_attn.zig");
     _ = @import("engines/mlx/sampling/keyed_sample.zig");
+    _ = @import("engines/mlx/sampling/gumbel_reject.zig");
     _ = @import("sdk/blocks/qmm/qmv_nax2.zig");
     _ = @import("sdk/blocks/moe/gather_qmm_nax.zig");
     _ = @import("sdk/blocks/qmm/qmm_int8.zig");
@@ -345,7 +349,9 @@ test {
     _ = @import("plugins/qwen_image/edit.zig");
     _ = @import("plugins/moss_image/moss_image.zig");
     _ = @import("sdk/weights/lora.zig");
+    _ = @import("sdk/weights/glp.zig");
     _ = @import("sdk/weights/load.zig");
+    _ = @import("sdk/weights/dist_cut.zig");
     _ = @import("sdk/ane/offload.zig");
     _ = @import("engines/ane/dflash.zig");
     _ = @import("engines/ane/lm.zig");

@@ -15,7 +15,7 @@ pub const table = abi.ModelTable{
     .parse = &config.parse,
     .free_parsed = &config.freeParsed,
     .bill = &encoder.bill,
-    .load = encoder.loadAs(.embedding_gemma),
+    .load = encoder.loadAs(.gemma3, null),
     .unload = &encoder.unload,
     .forward = &encoder.tableForward,
     .cache = &.{ .layout = &config.layout },

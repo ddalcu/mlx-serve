@@ -1,9 +1,7 @@
 import XCTest
 @testable import MLXCore
 
-/// TeX delimiter recognition for assistant prose. Typesetting belongs to
-/// SwaTex; this seam only decides which source bytes are math and must never
-/// eat ordinary Markdown, currency, code, or an unfinished streaming token.
+/// TeX delimiter recognition for assistant prose.
 final class LaTeXSegmenterTests: XCTestCase {
 
     private typealias Segment = LaTeXSegmenter.Segment

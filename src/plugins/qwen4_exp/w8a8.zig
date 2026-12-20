@@ -2,7 +2,7 @@
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const w8 = @import("../../sdk/blocks/dit/w8a8.zig");
-const Mode = w8.Qwen4Mode;
+pub const Mode = w8.Qwen4Mode;
 const A = mlx.mlx_array;
 const Trunk = @import("trunk.zig").Trunk;
 const Config = @import("config.zig").Config;
@@ -93,7 +93,7 @@ pub const Bank = struct {
 
     pub fn init(t: *const Trunk, mode: Mode) !Bank {
         if (mode == .off) return .{};
-        if (t.moe_layers.len != 40 or t.dist_tp != null or t.dist_peer != null or !mlx.streamIsGpu(t.s)) return error.UnsupportedW8a8Layout;
+        if (t.moe_layers.len != 40 or t.tp != null or t.dist_peer != null or !mlx.streamIsGpu(t.s)) return error.UnsupportedW8a8Layout;
         const a = t.allocator;
         const s = t.s;
         var bank = Bank{ .mode = mode };

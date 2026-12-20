@@ -33,30 +33,24 @@ pub fn build() !mlx.mlx_fast_metal_kernel {
 
 /// The head's width: 32 lanes of 16 channels.
 const HD = 512;
-/// Words of the arrival counter (a word per tile of every group); it counts modulo the heads of a group, so the
-/// same zeroed array serves every dispatch.
+/// Words of the arrival counter (a word per tile of every group). Each dispatch takes its own zeroed one: two in flight
+/// together on one array interleave their arrivals, so a tile reduces before its heads land, or never.
 pub const counter_words = 1024;
-
-/// The arrival counter, zeroed once (by the model, beside its kernels).
-pub fn newCounter() A {
-    return mlx.mlx_array_new_data(&std.mem.zeroes([counter_words]u32), &[_]c_int{counter_words}, 1, .uint32);
-}
 
 fn ci(v: usize) c_int {
     return @intCast(v);
 }
 
 /// Simdgroups of a threadgroup and the weight rows each streams: a threadgroup owns NSG * NR outputs. The matrix units
-/// take 32 rows a simdgroup, from `nax_rows` activation rows on (below, the vector units' one pass over the weights is
-/// the cheaper); they exist on M5 and newer.
+/// take 32 rows a simdgroup. Larger tiles amortize the split merge sooner when there are more splits.
 const NSG = 8;
 const NR = 8;
 const NAX_NSG = 4;
 const NAX_NR = 32;
-const nax_rows = 4;
 
-fn useNax(rows: c_int) bool {
-    return rows >= nax_rows and device.naxAvailable();
+fn useNax(rows: c_int, splits: c_int) bool {
+    const threshold: c_int = if (splits == 8) 2 else if (splits > 4) 3 else 4;
+    return rows >= threshold and device.naxAvailable();
 }
 
 /// One dispatch from the shapes: the grid, the threadgroup, the outputs and the template ints; null where the kernel
@@ -84,11 +78,11 @@ pub fn plan(rows: c_int, heads: c_int, splits: c_int, dim: c_int, groups: c_int,
         .out = .{ rows, groups * out_rank },
         .parts = .{ @divExact(heads, groups), rows, groups * out_rank },
         .ints = .{
-            .{ .name = "R", .v = rows },      .{ .name = "S", .v = splits },
-            .{ .name = "H", .v = heads },     .{ .name = "D", .v = dim },
-            .{ .name = "RD", .v = ci(rd) },   .{ .name = "HPG", .v = @divExact(heads, groups) },
-            .{ .name = "OL", .v = out_rank }, .{ .name = "OW", .v = groups * out_rank },
-            .{ .name = "NSG", .v = nsg },     .{ .name = "NR", .v = nr },
+            .{ .name = "R", .v = rows },                .{ .name = "S", .v = splits },
+            .{ .name = "H", .v = heads },               .{ .name = "D", .v = dim },
+            .{ .name = "RD", .v = ci(rd) },             .{ .name = "HPG", .v = @divExact(heads, groups) },
+            .{ .name = "OL", .v = out_rank },           .{ .name = "OW", .v = groups * out_rank },
+            .{ .name = "NSG", .v = nsg },               .{ .name = "NR", .v = nr },
             .{ .name = "NAX", .v = @intFromBool(nax) },
         },
     };
@@ -96,7 +90,8 @@ pub fn plan(rows: c_int, heads: c_int, splits: c_int, dim: c_int, groups: c_int,
 
 /// `oa` [R, groups * o_lora] in `act` from the split partials (`pacc` [R, H, S, D] f32, `pm` and `pl` [R, H, S]),
 /// the sink [H], `meta` (int32, [0] the first row's position), the inverse rope periods and wo_a's mxfp8 words
-/// `w` [groups, o_lora, K / 4] and scales [groups, o_lora, K / 32]; `extra` is an input the kernel never reads (a
+/// `w` [groups, o_lora, K / 4] and scales [groups, o_lora, K / 32]; `counter` this dispatch's own zeroed
+/// `counter_words` words; `extra` is an input the kernel never reads (a
 /// chain's dependency). Null where the shapes or formats are not the kernel's.
 pub fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, rd: usize, odt: mlx.mlx_dtype, ins: [8]A, counter: A, extra: ?A) !?A {
     const ps = mlx.getShape(ins[0]);
@@ -104,7 +99,7 @@ pub fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, rd: usize, odt: mlx.m
     if (ps.len != 4 or ws.len != 3) return null;
     const dts = [_]mlx.mlx_dtype{ .float32, .float32, .float32, .float32, .int32, .float32, .uint32, .uint8 };
     for (ins, dts) |x, dt| if (mlx.mlx_array_dtype(x) != dt) return null;
-    const p = plan(ps[0], ps[1], ps[2], ps[3], ws[0], ws[1], rd, useNax(ps[0])) orelse return null;
+    const p = plan(ps[0], ps[1], ps[2], ps[3], ws[0], ws[1], rd, useNax(ps[0], ps[2])) orelse return null;
     if (mlx.mlx_array_size(ins[3]) != ps[1] or mlx.mlx_array_size(ins[5]) != rd / 2 or ws[2] * 4 != p.ints[5].v * ps[3]) return null;
     const c = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
@@ -130,10 +125,10 @@ pub fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, rd: usize, odt: mlx.m
 /// The layer's `attnOutRoped` input from the splits: `oa` [R, 8192] in the model's activation dtype, what wo_b reads.
 /// Null (the old path runs) off the GPU, where wo_a is not the release's 8-bit mxfp8 of group 32, or past the rows,
 /// splits or head width `plan` declines.
-pub fn apply(sc: *Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, kern: mlx.mlx_fast_metal_kernel, counter: A, inv: A, meta: A, pacc: A, pm: A, pl: A) !?A {
+pub fn apply(sc: *Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, kern: mlx.mlx_fast_metal_kernel, inv: A, meta: A, pacc: A, pm: A, pl: A, counter: ?A) !?A {
     const wo = &ly.wo_a;
     if (!mlx.streamIsGpu(sc.s) or wo.s.ctx == null or wo.qp.mode != .mxfp8 or wo.qp.bits != 8 or wo.qp.group_size != 32) return null;
-    return launch(sc, kern, m.cfg.dsv4_rope_head_dim, m.act, .{ pacc, pm, pl, ly.sink, meta, inv, wo.w, wo.s }, counter, null);
+    return launch(sc, kern, m.cfg.dsv4_rope_head_dim, m.act, .{ pacc, pm, pl, ly.sink, meta, inv, wo.w, wo.s }, counter orelse try sc.zeros(&.{counter_words}, .uint32), null);
 }
 
 // ── the kernel contract ──
@@ -359,7 +354,8 @@ const served = [_]Shape{
     .{ .rows = 3, .n = 256, .k = HPG * HD },
 };
 const served_nax = [_]Shape{
-    .{ .rows = nax_rows, .n = 256, .k = HPG * HD },
+    .{ .rows = 2, .n = 256, .k = HPG * HD },
+    .{ .rows = 3, .n = 256, .k = HPG * HD },
     .{ .rows = decode.max_rows, .n = 256, .k = HPG * HD },
 };
 
@@ -534,7 +530,6 @@ test "dsv41 dec wo_a: 1 to 6 rows are no further from the float64 truth than tod
     defer _ = mlx.mlx_fast_metal_kernel_free(kern);
     var sc = Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
-    const counter = try sc.keep(newCounter());
 
     var deq = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(deq);
@@ -547,7 +542,7 @@ test "dsv41 dec wo_a: 1 to 6 rows are no further from the float64 truth than tod
     defer gpa.free(periods);
 
     const p0: usize = 3001;
-    for ([_][2]usize{ .{ 1, 4 }, .{ 2, 4 }, .{ 3, 2 }, .{ 4, 4 }, .{ 5, 8 }, .{ 6, 4 }, .{ 1, 8 }, .{ 6, 1 } }) |rs| {
+    for ([_][2]usize{ .{ 1, 4 }, .{ 2, 4 }, .{ 3, 2 }, .{ 4, 4 }, .{ 5, 8 }, .{ 6, 4 }, .{ 1, 8 }, .{ 2, 8 }, .{ 6, 1 } }) |rs| {
         const R, const S = rs;
         const parts = try makeParts(gpa, 100 + R, R, 64, S, HD);
         defer gpa.free(parts.pacc);
@@ -564,18 +559,71 @@ test "dsv41 dec wo_a: 1 to 6 rows are no further from the float64 truth than tod
         defer gpa.free(t);
         const w32 = try dsv41.hostF32(want);
         defer gpa.free(w32);
-        const got = (try apply(&sc, fx.m, ly, kern, counter, inv, meta, pacc, pm, pl)) orelse return error.Declined;
+        const got = (try apply(&sc, fx.m, ly, kern, inv, meta, pacc, pm, pl, null)) orelse return error.Declined;
         try testing.expectEqual(@as(c_int, ci(8 * OL)), mlx.getShape(got)[1]);
         const g32 = try dsv41.hostF32(got);
         defer gpa.free(g32);
-        // The counter has moved on: the same inputs give the same bytes.
-        const again = (try apply(&sc, fx.m, ly, kern, counter, inv, meta, pacc, pm, pl)) orelse return error.Declined;
+        // Again: the same inputs give the same bytes.
+        const again = (try apply(&sc, fx.m, ly, kern, inv, meta, pacc, pm, pl, null)) orelse return error.Declined;
         const a32 = try dsv41.hostF32(again);
         defer gpa.free(a32);
         try testing.expectEqualSlices(f32, g32, a32);
         std.debug.print("[dec] wo_a R={d} S={d}: new-chain {e:.2} (rel rms)\n", .{ R, S, decode.relRms(g32, w32) });
         try decode.expectNoWorse("wo_a", g32, w32, t);
     }
+}
+
+test "dsv41 dec wo_a: launches in flight together give the answers they give alone" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = testing.allocator;
+    const fx = try fixture.Fixture.init(gpa, .{ .ctx = 0 });
+    defer fx.deinit();
+    const ly = fx.layer(20);
+    const inv = dsv41.ropeFor(fx.m, 20).inv;
+    const kern = try build();
+    defer _ = mlx.mlx_fast_metal_kernel_free(kern);
+    var sc = Scope.init(gpa, mlx.gpuStream());
+    defer sc.deinit();
+    // A prompt's head (4 rows: the matrix units' tiles where they exist) beside the 1-row tail evaluated with it.
+    const K = 16;
+    const S = 4;
+    var ins: [K][4]A = undefined;
+    var alone: [K][]f32 = undefined;
+    var n_alone: usize = 0;
+    defer for (alone[0..n_alone]) |a| gpa.free(a);
+    for (0..K) |k| {
+        const R: usize = if (k % 2 == 0) 4 else 1;
+        const parts = try makeParts(gpa, 300 + k, R, 64, S, HD);
+        defer gpa.free(parts.pacc);
+        defer gpa.free(parts.pm);
+        defer gpa.free(parts.pl);
+        ins[k] = .{
+            try sc.keep(upload(parts.pacc, &.{ ci(R), 64, S, HD })),
+            try sc.keep(upload(parts.pm, &.{ ci(R), 64, S })),
+            try sc.keep(upload(parts.pl, &.{ ci(R), 64, S })),
+            try sc.ints(&.{ @intCast(3001 + 7 * k), @intCast(R), 512, 128, 144, 0 }, &.{6}),
+        };
+        const y = (try apply(&sc, fx.m, ly, kern, inv, ins[k][3], ins[k][0], ins[k][1], ins[k][2], null)) orelse return error.Declined;
+        alone[k] = try dsv41.hostF32(y);
+        n_alone += 1;
+    }
+    var differ: usize = 0;
+    for (0..300) |_| {
+        var rs = Scope.init(gpa, mlx.gpuStream());
+        defer rs.deinit();
+        var ys: [K]A = undefined;
+        for (0..K) |k| ys[k] = (try apply(&rs, fx.m, ly, kern, inv, ins[k][3], ins[k][0], ins[k][1], ins[k][2], null)) orelse return error.Declined;
+        const vec = mlx.mlx_vector_array_new_data(&ys, K);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        try mlx.check(mlx.mlx_eval(vec));
+        for (0..K) |k| {
+            const got = try dsv41.hostF32(ys[k]);
+            defer gpa.free(got);
+            if (!std.mem.eql(f32, alone[k], got)) differ += 1;
+        }
+    }
+    if (differ > 0) std.debug.print("[dec] wo_a: {d} of {d} launches in flight together differ from alone\n", .{ differ, 300 * K });
+    try testing.expectEqual(@as(usize, 0), differ);
 }
 
 test "dsv41 dec wo_a: shapes the kernel was not built for are declined" {
@@ -606,7 +654,7 @@ test "dsv41 dec wo_a: the declared launches are the wrapper's, byte for byte" {
             a.destroy(c);
         }
         c.* = .init(a, if (nax) &decl_nax else &decl, .{ .nax = nax });
-        try testing.expect(try c.prepare(.{ .rows = if (nax) 6 else 3, .n = 128, .k = HPG * HD }, .random, 7));
+        try testing.expect(try c.prepare(.{ .rows = if (nax) 6 else 2, .n = 128, .k = HPG * HD }, .random, 7));
         try c.run();
         const mine = try a.dupe(u8, c.rig.outputBytes());
         defer a.free(mine);
@@ -641,7 +689,6 @@ const Bench = struct {
     sc: *Scope,
     kern: mlx.mlx_fast_metal_kernel,
     merge: mlx.mlx_fast_metal_kernel,
-    counter: A,
     old: bool,
     copies: []const Copy,
     common: [6]A,
@@ -654,7 +701,7 @@ const Bench = struct {
         self.prev = if (self.old) blk: {
             const heads = try chainMerge(self.sc, self.merge, RD, self.common, dep);
             break :blk try chainWoA(self.sc, heads, c.w, c.s);
-        } else (try launch(self.sc, self.kern, RD, act, .{ self.common[0], self.common[1], self.common[2], self.common[3], self.common[4], self.common[5], c.w, c.s }, self.counter, dep)) orelse return error.Declined;
+        } else (try launch(self.sc, self.kern, RD, act, .{ self.common[0], self.common[1], self.common[2], self.common[3], self.common[4], self.common[5], c.w, c.s }, try self.sc.zeros(&.{counter_words}, .uint32), dep)) orelse return error.Declined;
         return self.prev;
     }
 };
@@ -683,7 +730,7 @@ test "dsv41 dec wo_a: ubench" {
     const G = 8;
     const H = 64;
     const KW = 1024;
-    const S = 4;
+    const S = 8;
     const bytes: f64 = @floatFromInt(G * OL * KW * 4 + G * OL * KW / 8);
     const copies = try randomCopies(gpa, 64, G, KW);
     defer {
@@ -699,8 +746,6 @@ test "dsv41 dec wo_a: ubench" {
     defer _ = mlx.mlx_fast_metal_kernel_free(kern);
     const merge = try dsv41.buildKernel("dsv41_attn_merge_dep", &(dsv41.ATTN_MERGE_INS ++ [_][*:0]const u8{"dep"}), &.{"out"}, dsv41.ATTN_MERGE_SOURCE, dsv41.UNROPE_HEADER);
     defer _ = mlx.mlx_fast_metal_kernel_free(merge);
-    const counter = try sc.keep(newCounter());
-
     var prng = std.Random.DefaultPrng.init(9);
     var sink: [H]f32 = undefined;
     for (&sink) |*v| v.* = prng.random().floatNorm(f32);
@@ -710,7 +755,7 @@ test "dsv41 dec wo_a: ubench" {
     const per = try sc.keep(upload(&periods, &.{RD / 2}));
     const seed = try sc.keep(upload(&sink, &.{H}));
 
-    for ([_]usize{ 1, 2, 4, decode.max_rows }) |R| {
+    for (1..decode.max_rows + 1) |R| {
         const parts = try makeParts(gpa, 5, R, H, S, HD);
         defer gpa.free(parts.pacc);
         defer gpa.free(parts.pm);
@@ -719,7 +764,7 @@ test "dsv41 dec wo_a: ubench" {
         const pm = try sc.keep(upload(parts.pm, &.{ ci(R), H, S }));
         const pl = try sc.keep(upload(parts.pl, &.{ ci(R), H, S }));
         const meta = try sc.ints(&.{ 3001, @intCast(R), 512, 128, 144, 0 }, &.{6});
-        var b: Bench = .{ .sc = &sc, .kern = kern, .merge = merge, .counter = counter, .old = true, .copies = copies, .common = .{ pacc, pm, pl, sinka, meta, per }, .seed = seed };
+        var b: Bench = .{ .sc = &sc, .kern = kern, .merge = merge, .old = true, .copies = copies, .common = .{ pacc, pm, pl, sinka, meta, per }, .seed = seed };
         const old_us = try decode.chainUs(&b, copies.len);
         const old_eval = try evalUs(&b, copies.len);
         b.old = false;

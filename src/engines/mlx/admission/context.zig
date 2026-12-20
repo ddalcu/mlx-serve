@@ -81,6 +81,13 @@ pub fn unrecordedInputs(config: *const model_mod.ModelConfig, memory_limit: u32)
     };
 }
 
+/// The model's own static resident bill (not a remembered record, which a smaller layout may have sized) leaves its
+/// memory limit under the context it is configured for (`served_context.memoryBound`). Reads the chunk the load pinned
+/// and pins none.
+pub fn memoryBound(config: *const model_mod.ModelConfig) bool {
+    return owner.memoryBound(unrecordedInputs(config, memoryLimitAt(config, config.pinned_prefill_chunk)));
+}
+
 /// The context an operator set for this model, as the owner serves it (0 = auto): what the sizers bill as standing KV.
 pub fn manualServed(config: *const model_mod.ModelConfig) u32 {
     if (config.served) |r| return if (r.manual()) r.tokens else 0;
@@ -225,7 +232,7 @@ pub fn computeMemoryContext(config: *const model_mod.ModelConfig) u32 {
 /// The cache reserve the context sizer bills. Gated: the ask-independent constant. Ungated:
 /// the raw `--prefix-cache-mem`. Both load-time wrappers must pass the same value.
 pub fn ctxSizingCacheReserve(config: *const model_mod.ModelConfig) u64 {
-    if (http_server.launch().prefix_cache_capacity == 0) return 0;
+    if (http_server.launch().prefix_cache_capacity == 0 or !http_server.launch().prefix_cache_ram_enabled) return 0;
     return if (config.longCtxGated()) CTX_SIZING_CACHE_RESERVE else legacyPrefixCacheAsk();
 }
 
@@ -346,6 +353,43 @@ test "the re-decided served context never shrinks under a lower measured residen
     try testing.expect(pinned2 > pinned1);
     const limit2 = memoryLimitAt(&cfg, pinned2);
     try testing.expect(limit2 >= limit1);
+}
+
+test "memoryBound reads the chunk a load pinned and pins none" {
+    const orig_reserve = system_vars.osReserveOverride().*;
+    defer system_vars.osReserveOverride().* = orig_reserve;
+    system_vars.osReserveOverride().* = 0;
+    const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
+    const saved_overrides = memory_ceiling.overrides().*;
+    defer memory_ceiling.overrides().* = saved_overrides;
+    const original = http_server.serverState().server_config.max_context_size;
+    defer http_server.serverState().server_config.max_context_size = original;
+    http_server.serverState().server_config.max_context_size = 0;
+    memory_ceiling.overrides().device_working_set = 64 << 30;
+    memory_ceiling.overrides().static_ceiling = 64 << 30;
+    var cfg = model_mod.ModelConfig{};
+    cfg.max_position_embeddings = 1_048_576;
+    cfg.num_attention_heads = 8;
+    cfg.num_hidden_layers = 42;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 256;
+    cfg.resident_bill = 32 << 30;
+
+    // Before a load pins: nothing is pinned by asking.
+    const unpinned = memoryBound(&cfg);
+    try testing.expectEqual(@as(u32, 0), cfg.pinned_prefill_chunk);
+    try testing.expectEqual(owner.memoryBound(unrecordedInputs(&cfg, memoryLimitAt(&cfg, 0))), unpinned);
+
+    // After the load's own pin: the limit at that chunk, and the pin stays as the load left it.
+    const pinned = pinPrefillChunk(&cfg);
+    try testing.expect(pinned > 0);
+    try testing.expect(memoryBound(&cfg));
+    try testing.expectEqual(pinned, cfg.pinned_prefill_chunk);
+    try testing.expectEqual(owner.memoryBound(unrecordedInputs(&cfg, memoryLimitAt(&cfg, pinned))), memoryBound(&cfg));
+
+    // A launch that asks for no more than the dense bill leaves is not bound.
+    http_server.serverState().server_config.max_context_size = 4096;
+    try testing.expect(!memoryBound(&cfg));
 }
 
 test "getEffectiveContextLength uses ctx_size override" {
@@ -522,5 +566,24 @@ test "ctxSizingCacheReserve: the advertised context is unchanged on every other 
     const small = safeContextForBudget(ceiling, active, 2 * GiB +| transient, per_tok, 0);
     const big = safeContextForBudget(ceiling, active, 40 * GiB +| transient, per_tok, 0);
     try t.expect(big < small);
+}
+
+test "ctxSizingCacheReserve: --no-prefix-cache-ram reserves zero bytes even with nonzero capacity" {
+    const t = std.testing;
+    const saved_cap = http_server.launch().prefix_cache_capacity;
+    const saved_ram = http_server.launch().prefix_cache_ram_enabled;
+    defer {
+        http_server.launch().prefix_cache_capacity = saved_cap;
+        http_server.launch().prefix_cache_ram_enabled = saved_ram;
+    }
+    http_server.launch().prefix_cache_capacity = 32;
+    http_server.launch().prefix_cache_ram_enabled = false;
+    var q4 = longCtxTestConfig();
+    var other = longCtxTestConfig();
+    other.model_type = "qwen3_5_moe";
+    other.legacy.caps.long_ctx = false;
+    try t.expectEqual(@as(u64, 0), ctxSizingCacheReserve(&q4));
+    try t.expectEqual(@as(u64, 0), ctxSizingCacheReserve(&other));
+    try t.expectEqual(@as(u64, 0), legacyPrefixCacheAsk());
 }
 

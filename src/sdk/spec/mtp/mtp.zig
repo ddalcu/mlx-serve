@@ -42,6 +42,7 @@ const sdpa_mod = @import("../../blocks/attention/sdpa.zig");
 const verify_projection = @import("../../blocks/linear/verify_projection.zig");
 const verify_qmm = @import("../../blocks/linear/verify_qmm.zig");
 const verify_qmm_nax = @import("../../blocks/linear/verify_qmm_nax.zig");
+const MAX_BATCH_ROWS = @import("../../bases/run.zig").MAX_BATCH_ROWS;
 const weights_mod = @import("../../blocks/moe/weights.zig");
 const params_mod = @import("../../quant/params.zig");
 const log = @import("../../util/log.zig");
@@ -96,6 +97,7 @@ pub const DepthCap = struct { cap: u32, label: []const u8, measured: bool = fals
 
 pub fn adaptiveDepthCapForMachine(chip: []const u8, default_cap: u32) DepthCap {
     if (std.mem.indexOf(u8, chip, "M1 Pro") != null) return .{ .cap = 4, .label = "m1-pro", .measured = true };
+    if (std.mem.indexOf(u8, chip, "M1 Ultra") != null) return .{ .cap = default_cap, .label = "m1-ultra", .measured = true };
     // Base M4 (tester report, Qwen3.5-9B-MTPLX 6-bit, 16 GB):
     // saturated echo, median of 5, decode tok/s by forced depth —
     //   3: 47.44   4: 55.50   5: 47.50   6: 47.28
@@ -617,23 +619,46 @@ pub const MtpModel = struct {
     /// Build the coarse 2-bit rerank head (see the draft-rerank section
     /// below). Infallible by design: any refusal keeps the draft-head path.
     pub fn maybeBuildDraftRerank(self: anytype, target: anytype) void {
+        const sw = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
         if (fp8_rows.isRowScaledFp8(target.lm_head_w, target.lm_head_s)) return; // e4m3 head: no affine rows to gather
+        if (comptime @hasField(@TypeOf(target.*), "rht")) {
+            if (target.rht != null) return;
+        }
         if (self.m5NaxCostProfile(target) != .generic) return;
         const w_shape = mlx.getShape(target.lm_head_w);
         if (w_shape.len != 2 or w_shape[0] < TOP32_MIN_ROWS) return;
-        if (target.lm_head_s.ctx != null and headQuantParams(&target.config, target.lm_head_w, target.lm_head_s).bits <= 2) return; // nothing coarser to gain
 
         // The built head carries its width from here on.
-        const rc = buildRerankCoarse(self.s, target, DRAFT_HEAD_BITS) orelse return;
-
-        if (self.draft_head) |*dh| {
-            dh.deinit();
-            self.draft_head = null;
-            self.draft_head_bits = 0;
-            self.draft_head_group = 0;
-        }
+        const rc: RerankCoarse = adopt: {
+            if (target.lm_head_s.ctx != null) {
+                const head_qp = headQuantParams(&target.config, target.lm_head_w, target.lm_head_s);
+                if (head_qp.mode == .gguf or DRAFT_HEAD_BITS >= head_qp.bits) return;
+                if (self.draft_head) |dh| {
+                    if (self.draft_head_bits == DRAFT_HEAD_BITS and self.draft_head_group == RERANK_COARSE_GROUP) {
+                        self.draft_head = null;
+                        self.draft_head_bits = 0;
+                        self.draft_head_group = 0;
+                        break :adopt .{
+                            .q = dh,
+                            .bits = DRAFT_HEAD_BITS,
+                            .group_size = RERANK_COARSE_GROUP,
+                            .rows = w_shape[0],
+                        };
+                    }
+                }
+            }
+            const built = buildRerankCoarse(self.s, target, DRAFT_HEAD_BITS) orelse return;
+            if (self.draft_head) |*dh| {
+                dh.deinit();
+                self.draft_head = null;
+                self.draft_head_bits = 0;
+                self.draft_head_group = 0;
+            }
+            break :adopt built;
+        };
         self.rerank_coarse = rc;
-        log.info("[mtp] draft rerank: coarse {d}-bit/gs{d} head built ({d} rows); greedy drafts re-rank through the trunk head\n", .{ rc.bits, rc.group_size, rc.rows });
+        const ms = @as(f64, @floatFromInt(sw.read())) / @as(f64, std.time.ns_per_ms);
+        log.info("[mtp] draft rerank: coarse {d}-bit/gs{d} head built ({d} rows, {d:.2} ms); greedy drafts re-rank through the trunk head\n", .{ rc.bits, rc.group_size, rc.rows, ms });
     }
 
     pub fn canRerankDrafts(self: *const MtpModel) bool {
@@ -1132,37 +1157,127 @@ pub fn rerankSelect(
 
 pub fn rerankCoarseRows(s: mlx.mlx_stream, x: mlx.mlx_array, rc: *const RerankCoarse) !mlx.mlx_array {
     const shape = mlx.getShape(x);
-    if (shape.len < 2 or shape.len > 3 or shape[0] < 1 or shape[0] > 32) return error.MtpRerankBatchTooWide;
+    if (shape.len < 2 or shape.len > 3 or shape[0] < 1 or shape[0] > MAX_BATCH_ROWS) return error.MtpRerankBatchTooWide;
     if (shape.len == 3 and shape[1] != 1) return error.MtpRerankInputShape;
     if (try verify_projection.mtpCoarsePairs(s, x, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size)) |out| return out;
     if (try @import("../../blocks/linear/qmv_rows.zig").msvQmvRows(s, x, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size)) |out| return out;
-    const n: usize = @intCast(shape[0]);
-    var parts: [32]mlx.mlx_array = @splat(.{ .ctx = null });
-    defer for (parts[0..n]) |p| {
-        if (p.ctx != null) _ = mlx.mlx_array_free(p);
-    };
-    for (0..n) |i| {
-        var start: [3]c_int = @splat(0);
-        var stop: [3]c_int = @splat(0);
-        const strides: [3]c_int = @splat(1);
-        @memcpy(stop[0..shape.len], shape);
-        start[0] = @intCast(i);
-        stop[0] = @intCast(i + 1);
-        var row = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(row);
-        try mlx.check(mlx.mlx_slice(&row, x, &start, @intCast(shape.len), &stop, @intCast(shape.len), &strides, @intCast(shape.len), s));
-        parts[i] = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_quantized_matmul(&parts[i], row, rc.q.w, rc.q.s, rc.q.b, true, mlx.mlx_optional_int.some(@intCast(rc.group_size)), mlx.mlx_optional_int.some(@intCast(rc.bits)), "affine", s));
-    }
-    const vec = mlx.mlx_vector_array_new_data(parts[0..n].ptr, n);
-    defer _ = mlx.mlx_vector_array_free(vec);
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 0, s));
+    try mlx.check(mlx.mlx_quantized_matmul(
+        &out,
+        x,
+        rc.q.w,
+        rc.q.s,
+        rc.q.b,
+        true,
+        mlx.mlx_optional_int.some(@intCast(rc.group_size)),
+        mlx.mlx_optional_int.some(@intCast(rc.bits)),
+        "affine",
+        s,
+    ));
     return out;
 }
+
+/// Batched 3D re-score of `cands_all` (`[N, 32]` uint32) against `x` (`[N, 1, H]` or `[N, H]`)
+/// through the trunk head in one gather + one batched matmul -> `[N, 1, 32]`.
+fn rerankRescoreBatched(
+    s: mlx.mlx_stream,
+    target: anytype,
+    coarse: *const RerankCoarse,
+    x: mlx.mlx_array,
+    cands_all: mlx.mlx_array,
+) !mlx.mlx_array {
+    const xsh = mlx.getShape(x);
+    var x3 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x3);
+    if (xsh.len == 3) {
+        try mlx.check(mlx.mlx_array_set(&x3, x));
+    } else {
+        try mlx.check(mlx.mlx_reshape(&x3, x, &[_]c_int{ xsh[0], 1, xsh[xsh.len - 1] }, 3, s));
+    }
+    var w32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w32);
+    const copy = coarse.exact;
+    if (copy == null and target.lm_head_s.ctx == null) {
+        try mlx.check(mlx.mlx_take_axis(&w32, target.lm_head_w, cands_all, 0, s));
+        var wt = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(wt);
+        try mlx.check(mlx.mlx_swapaxes(&wt, w32, 1, 2, s));
+        var dense = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(dense);
+        try mlx.check(mlx.mlx_matmul(&dense, x3, wt, s));
+        return dense;
+    }
+    const head: QLinear = copy orelse .{ .w = target.lm_head_w, .s = target.lm_head_s, .b = target.lm_head_b };
+    const qp: params_mod.QuantParams = if (copy != null) .{ .bits = RERANK_EXACT_BITS, .group_size = RERANK_COARSE_GROUP, .mode = .affine } else headQuantParams(&target.config, target.lm_head_w, target.lm_head_s);
+    var s32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(s32);
+    var b32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b32);
+    try mlx.check(mlx.mlx_take_axis(&w32, head.w, cands_all, 0, s));
+    try mlx.check(mlx.mlx_take_axis(&s32, head.s, cands_all, 0, s));
+    if (head.b.ctx != null)
+        try mlx.check(mlx.mlx_take_axis(&b32, head.b, cands_all, 0, s));
+    var exact = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(exact);
+    try mlx.check(mlx.mlx_quantized_matmul(
+        &exact,
+        x3,
+        w32,
+        s32,
+        b32,
+        true,
+        mlx.mlx_optional_int.some(@intCast(qp.group_size)),
+        mlx.mlx_optional_int.some(@intCast(qp.bits)),
+        qp.mode.cstr(),
+        s,
+    ));
+    return exact;
+}
+
+const BatchedRescore = struct {
+    cands: mlx.mlx_array,
+    exact: mlx.mlx_array,
+    rows: c_int,
+
+    fn deinit(self: *BatchedRescore) void {
+        _ = mlx.mlx_array_free(self.cands);
+        _ = mlx.mlx_array_free(self.exact);
+    }
+};
+
+fn rerankBatchedPrep(
+    s: mlx.mlx_stream,
+    target: anytype,
+    coarse: *?RerankCoarse,
+    logged: *bool,
+    x: mlx.mlx_array,
+    suppress_mask: ?mlx.mlx_array,
+    n: usize,
+) !?BatchedRescore {
+    const rc = if (coarse.*) |*p| p else return null;
+    var coarse_logits = try rerankCoarseRows(s, x, rc);
+    defer _ = mlx.mlx_array_free(coarse_logits);
+    try rerankMaskCoarse(s, &coarse_logits, suppress_mask);
+    if (!logged.*) {
+        log.info("[mtp] draft rerank engaged ({d}-bit coarse -> top-32 -> trunk re-score)\n", .{rc.bits});
+        logged.* = true;
+    }
+    const rows = rc.rows;
+    const cands_all = draftTop32Batched(s, coarse_logits, @intCast(n), rows) catch |err| {
+        log.warn("[mtp] draft rerank shortlist failed ({s}) - dropping to the full readout\n", .{@errorName(err)});
+        var dead = coarse.*.?;
+        dead.deinit();
+        coarse.* = null;
+        return null;
+    };
+    errdefer _ = mlx.mlx_array_free(cands_all);
+    const exact_all = try rerankRescoreBatched(s, target, rc, x, cands_all);
+    return .{ .cands = cands_all, .exact = exact_all, .rows = rows };
+}
+
 /// Per-row exact re-scored shortlists from mixer rows `x` `[N,1,H]`: ONE coarse
-/// readout over N, then the top-32 select and the 32-row re-score per row.
+/// readout, ONE batched top-32 select, and ONE 3D trunk re-score across N.
 /// False = the coarse head is unavailable (nothing is written to `out`).
 pub fn rerankShortlistsBatched(
     s: mlx.mlx_stream,
@@ -1173,29 +1288,12 @@ pub fn rerankShortlistsBatched(
     suppress_mask: ?mlx.mlx_array,
     out: []Shortlist,
 ) !bool {
-    const rc = if (coarse.*) |*p| p else return false;
     const xsh = mlx.getShape(x);
     const N: usize = @intCast(xsh[0]);
     if (N != out.len) return error.MtpRerankBatchLengthMismatch;
-    if (N > 32) return error.MtpRerankBatchTooWide;
-
-    var coarse_logits = try rerankCoarseRows(s, x, rc);
-    defer _ = mlx.mlx_array_free(coarse_logits);
-    try rerankMaskCoarse(s, &coarse_logits, suppress_mask);
-    if (!logged.*) {
-        log.info("[mtp] draft rerank engaged ({d}-bit coarse -> top-32 -> trunk re-score)\n", .{rc.bits});
-        logged.* = true;
-    }
-
-    const rows = rc.rows;
-    const cands_all = draftTop32Batched(s, coarse_logits, @intCast(N), rows) catch |err| {
-        log.warn("[mtp] draft rerank shortlist failed ({s}) - dropping to the full readout\n", .{@errorName(err)});
-        var dead = coarse.*.?;
-        dead.deinit();
-        coarse.* = null;
-        return false;
-    };
-    defer _ = mlx.mlx_array_free(cands_all);
+    if (N > MAX_BATCH_ROWS) return error.MtpRerankBatchTooWide;
+    var res = (try rerankBatchedPrep(s, target, coarse, logged, x, suppress_mask, N)) orelse return false;
+    defer res.deinit();
 
     var built: usize = 0;
     errdefer for (out[0..built]) |*sl| sl.deinit();
@@ -1203,20 +1301,21 @@ pub fn rerankShortlistsBatched(
         const i_c: c_int = @intCast(i);
         var cands_row = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(cands_row);
-        try mlx.check(mlx.mlx_slice(&cands_row, cands_all, &[_]c_int{ i_c, 0 }, 2, &[_]c_int{ i_c + 1, TOP32_K }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        try mlx.check(mlx.mlx_slice(&cands_row, res.cands, &[_]c_int{ i_c, 0 }, 2, &[_]c_int{ i_c + 1, TOP32_K }, 2, &[_]c_int{ 1, 1 }, 2, s));
         var cands = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(cands);
         try mlx.check(mlx.mlx_reshape(&cands, cands_row, &[_]c_int{TOP32_K}, 1, s));
-        var xi = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(xi);
-        try mlx.check(mlx.mlx_slice(&xi, x, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, 1, xsh[xsh.len - 1] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-        out[i] = try rerankRescoreRow(s, target, rc, cands, rows, xi);
+        var exact = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(exact);
+        try mlx.check(mlx.mlx_slice(&exact, res.exact, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, 1, TOP32_K }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+        out[i] = .{ .cands = cands, .exact = exact, .rows = res.rows };
         built = i + 1;
     }
     return true;
 }
 
-/// Batched greedy draft ids from mixer rows `x` `[N,1,H]`. Same scheme as
-/// `rerankSelect` per row; one coarse readout over N.
+/// Batched greedy draft ids `[N,1]` int32 from mixer rows `x` `[N,1,H]`.
+/// One coarse readout, one top-32 select, one 3D re-score, and one 3-op argmax gather.
 pub fn rerankSelectBatched(
     s: mlx.mlx_stream,
     target: anytype,
@@ -1228,27 +1327,20 @@ pub fn rerankSelectBatched(
     const xsh = mlx.getShape(x);
     const N: usize = @intCast(xsh[0]);
     if (N <= 1) return rerankSelect(s, target, coarse, logged, x, suppress_mask);
-    if (N > 32) return error.MtpRerankBatchTooWide;
+    if (N > MAX_BATCH_ROWS) return error.MtpRerankBatchTooWide;
+    var res = (try rerankBatchedPrep(s, target, coarse, logged, x, suppress_mask, N)) orelse return null;
+    defer res.deinit();
 
-    var shortlists: [32]Shortlist = undefined;
-    if (!try rerankShortlistsBatched(s, target, coarse, logged, x, suppress_mask, shortlists[0..N])) return null;
-    defer for (shortlists[0..N]) |*sl| sl.deinit();
-
-    var id_parts: [32]mlx.mlx_array = @splat(.{ .ctx = null });
-    defer for (id_parts[0..N]) |p| {
-        if (p.ctx != null) _ = mlx.mlx_array_free(p);
-    };
-    for (0..N) |i| {
-        const id = try shortlistArgmax(s, shortlists[i]);
-        defer _ = mlx.mlx_array_free(id);
-        id_parts[i] = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_reshape(&id_parts[i], id, &[_]c_int{ 1, 1 }, 2, s));
-    }
-    const vec = mlx.mlx_vector_array_new_data(id_parts[0..N].ptr, N);
-    defer _ = mlx.mlx_vector_array_free(vec);
-    var stacked = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_concatenate_axis(&stacked, vec, 0, s));
-    return stacked;
+    var amax = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(amax);
+    try mlx.check(mlx.mlx_argmax_axis(&amax, res.exact, -1, false, s));
+    var picked = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(picked);
+    try mlx.check(mlx.mlx_take_along_axis(&picked, res.cands, amax, 1, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_astype(&out, picked, .int32, s));
+    return out;
 }
 
 pub const sidecar_rel_paths = mtp_source.sidecar_rel_paths;
@@ -2927,7 +3019,7 @@ pub const Lane = struct {
     rope_offset: c_int,
 };
 
-pub const MAX_LANES = 32;
+pub const MAX_LANES = MAX_BATCH_ROWS;
 
 /// One draft step for N requests as the N rows of ONE head forward: the projections and
 /// the MLP run once, only the cache append and the attention read are per lane (each
@@ -3101,11 +3193,8 @@ pub fn stepArrWithMrope(
 // simdgroup still has real candidates (guaranteed by rows >= TILES*TG).
 const TOP32_ORDINAL_HEADER = kernelSource("kernels/spec/mtp_top32_ordinal_header.metal");
 
-// Stage 1: TILES threadgroups partition [0, RC); each emits its local top 32
-// as (ordinal, index) pairs — TILES * 32 candidates. Selection is 32 rounds
-// of simd_max over per-thread slots with a `taken` bitmask (hence the
-// PER_THREAD <= 32 static_assert), then one simdgroup reduces the
-// threadgroup's per-simd lists the same way.
+// Stage 1 emits each tile's (ordinal, index) pairs in descending order.
+// Stage 2 relies on that order to merge the lists without sorting them again.
 const TOP32_PARTIAL_SRC = kernelSource("kernels/spec/mtp_top32_partial.metal");
 
 // Stage 2: one threadgroup reduces the TILES*32 candidates to the final 32
@@ -3128,15 +3217,13 @@ const TOPK_VALS_FINAL_HEADER =
 var top32_partial_cached: ?mlx.mlx_fast_metal_kernel = null;
 var top32_final_cached: ?mlx.mlx_fast_metal_kernel = null;
 var topk_vals_final_cached: ?mlx.mlx_fast_metal_kernel = null;
-const Top32CfgKey = struct { batch: c_int, rows: c_int };
-const TopKValPartialKey = struct { batch: c_int, rows: c_int, k: c_int };
-const TopKValFinalKey = struct { batch: c_int, k: c_int };
+const PartialKey = struct { batch: c_int, rows: c_int, k: c_int, skip_nan: bool };
+const FinalKey = struct { batch: c_int, k: c_int };
 var top32_partial_1d_cfgs = QsaCfgCache(c_int, 1){};
 var top32_final_1d_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
-var top32_partial_batched_cfgs = QsaCfgCache(Top32CfgKey, 1){};
-var top32_final_batched_cfgs = QsaCfgCache(c_int, 1){};
-var topk_val_partial_cfgs = QsaCfgCache(TopKValPartialKey, 1){};
-var topk_val_final_cfgs = QsaCfgCache(TopKValFinalKey, 1){};
+var topk_partial_cfgs = QsaCfgCache(PartialKey, 1){};
+var topk_final_cfgs = QsaCfgCache(FinalKey, 1){};
+var topk_val_final_cfgs = QsaCfgCache(FinalKey, 1){};
 
 fn getTop32Partial() !mlx.mlx_fast_metal_kernel {
     if (top32_partial_cached) |k| return k;
@@ -3251,39 +3338,9 @@ fn getTop32Final1dCfg() !mlx.mlx_fast_metal_kernel_config {
     return cfg;
 }
 
-fn getTop32PartialBatchedCfg(batch: c_int, rows: c_int) !mlx.mlx_fast_metal_kernel_config {
-    const key = Top32CfgKey{ .batch = batch, .rows = rows };
-    if (top32_partial_batched_cfgs.get(key)) |hit| return hit[0];
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    const cand_shape = [_]c_int{ batch, TOP32_CANDS };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &cand_shape, 2, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &cand_shape, 2, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, TOP32_TILES * TOP32_TG, batch, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, TOP32_TG, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RC", rows));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KV", TOP32_K));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SKIP_NAN", 0));
-    top32_partial_batched_cfgs.put(key, .{cfg});
-    return cfg;
-}
-
-fn getTop32FinalBatchedCfg(batch: c_int) !mlx.mlx_fast_metal_kernel_config {
-    if (top32_final_batched_cfgs.get(batch)) |hit| return hit[0];
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    const out_shape = [_]c_int{ batch, TOP32_K };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_shape, 2, .uint32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, TOP32_TG, batch, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, TOP32_TG, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KV", TOP32_K));
-    top32_final_batched_cfgs.put(batch, .{cfg});
-    return cfg;
-}
-
-fn getTopKValPartialCfg(batch: c_int, rows: c_int, k: c_int) !mlx.mlx_fast_metal_kernel_config {
-    const key = TopKValPartialKey{ .batch = batch, .rows = rows, .k = k };
-    if (topk_val_partial_cfgs.get(key)) |hit| return hit[0];
+fn getTopKPartialCfg(batch: c_int, rows: c_int, k: c_int, skip_nan: bool) !mlx.mlx_fast_metal_kernel_config {
+    const key = PartialKey{ .batch = batch, .rows = rows, .k = k, .skip_nan = skip_nan };
+    if (topk_partial_cfgs.get(key)) |hit| return hit[0];
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const cand_shape = [_]c_int{ batch, TOP32_TILES * k };
@@ -3293,13 +3350,27 @@ fn getTopKValPartialCfg(batch: c_int, rows: c_int, k: c_int) !mlx.mlx_fast_metal
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, TOP32_TG, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RC", rows));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KV", k));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SKIP_NAN", 1));
-    topk_val_partial_cfgs.put(key, .{cfg});
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SKIP_NAN", @intFromBool(skip_nan)));
+    topk_partial_cfgs.put(key, .{cfg});
+    return cfg;
+}
+
+fn getTopKFinalCfg(batch: c_int, k: c_int) !mlx.mlx_fast_metal_kernel_config {
+    const key = FinalKey{ .batch = batch, .k = k };
+    if (topk_final_cfgs.get(key)) |hit| return hit[0];
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const out_shape = [_]c_int{ batch, k };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_shape, 2, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, TOP32_TG, batch, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, TOP32_TG, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KV", k));
+    topk_final_cfgs.put(key, .{cfg});
     return cfg;
 }
 
 fn getTopKValFinalCfg(batch: c_int, k: c_int) !mlx.mlx_fast_metal_kernel_config {
-    const key = TopKValFinalKey{ .batch = batch, .k = k };
+    const key = FinalKey{ .batch = batch, .k = k };
     if (topk_val_final_cfgs.get(key)) |hit| return hit[0];
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -3314,14 +3385,14 @@ fn getTopKValFinalCfg(batch: c_int, k: c_int) !mlx.mlx_fast_metal_kernel_config 
 }
 
 /// Wide-vocab 2-stage split-K top-k (`1 <= k <= 32`) with values, sharing the
-/// winning-lane partial/final kernels with `draftTop32`: returns `[1, batch, k]`
+/// partial/final kernels with `draftTop32`: returns `[1, batch, k]`
 /// int32 ids and f32 values descending (NaN and -Inf never selected). Null
 /// outside the 64-tile envelope (`TOP32_MIN_ROWS..TOP32_MAX_ROWS`) or off GPU.
 pub fn draftTopKWithValues(s: mlx.mlx_stream, logits: mlx.mlx_array, batch: c_int, rows: c_int, k: c_int) !?[2]mlx.mlx_array {
     if (!mlx.streamIsGpu(s) or batch <= 0 or k < 1 or k > TOP32_K) return null;
     if (rows < TOP32_MIN_ROWS or rows > TOP32_MAX_ROWS) return null;
     const pk = try getTop32Partial();
-    const pcfg = try getTopKValPartialCfg(batch, rows, k);
+    const pcfg = try getTopKPartialCfg(batch, rows, k, true);
     var cand_ord = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(cand_ord);
     var cand_idx = mlx.mlx_array_new();
@@ -3442,11 +3513,32 @@ pub fn draftTop32Batched(s: mlx.mlx_stream, logits: mlx.mlx_array, batch: c_int,
     const per_thread = @divTrunc(rows + TOP32_TILES * TOP32_TG - 1, TOP32_TILES * TOP32_TG);
     if (per_thread > 32) return error.UnsupportedTop32Shape;
 
+    return runTopIds(s, logits, batch, rows, TOP32_K);
+}
+
+/// Greedy decoding uses the same two-pass selection with the lowest id winning ties.
+pub fn greedyTop1(s: mlx.mlx_stream, logits: mlx.mlx_array) !?mlx.mlx_array {
+    const sh = mlx.getShape(logits);
+    if (sh.len != 3 or sh[0] != 1 or sh[1] < 1 or sh[1] > 8 or sh[2] != 248320 or
+        !mlx.streamIsGpu(s)) return null;
+    const dtype = mlx.mlx_array_dtype(logits);
+    if (dtype != .bfloat16 and !(sh[1] == 1 and dtype == .float32)) return null;
+    const gpu = @import("../../../mlx/device.zig").device();
+    if (!gpu.nax or gpu.dies != 2) return null;
+    const ids = try runTopIds(s, logits, sh[1], sh[2], 1);
+    defer _ = mlx.mlx_array_free(ids);
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_reshape(&out, ids, sh.ptr, 2, s));
+    return out;
+}
+
+fn runTopIds(s: mlx.mlx_stream, logits: mlx.mlx_array, batch: c_int, rows: c_int, k: c_int) !mlx.mlx_array {
     var dense = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(dense);
     try mlx.check(mlx.mlx_contiguous(&dense, logits, false, s));
-    const pcfg = try getTop32PartialBatchedCfg(batch, rows);
-    const fcfg = try getTop32FinalBatchedCfg(batch);
+    const pcfg = try getTopKPartialCfg(batch, rows, k, false);
+    const fcfg = try getTopKFinalCfg(batch, k);
     return runTop32(s, dense, pcfg, fcfg);
 }
 
@@ -5015,6 +5107,40 @@ test "mtp: rerankCoarseBytes prices the packed weights AND both bf16 group table
     try testing.expectEqual(248320 * 2560 * 2 / 8 + tables, rerankCoarseBytes(248320, 2560, 2));
 }
 
+test "mtp: draftTop32 stages keep descending ties for ragged top-k with masked logits" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const n = TOP32_MIN_ROWS + 9;
+    const vals = try testing.allocator.alloc(f32, n);
+    defer testing.allocator.free(vals);
+    @memset(vals, -std.math.inf(f32));
+    for ([_]usize{ 0, 1, 33, 64, 255, 256, 768, 4096, n - 3 }) |i| vals[i] = 2;
+    vals[n - 2] = std.math.nan(f32);
+    vals[0] = 4;
+    const x = mlx.mlx_array_new_data(vals.ptr, &.{ 1, 1, n }, 3, .float32);
+    defer _ = mlx.mlx_array_free(x);
+    const out = (try draftTopKWithValues(mlx.gpuStream(), x, 1, n, 7)) orelse return error.TopKUnavailable;
+    defer for (out) |v| {
+        _ = mlx.mlx_array_free(v);
+    };
+    try mlx.check(mlx.mlx_array_eval(out[0]));
+    try mlx.check(mlx.mlx_array_eval(out[1]));
+    const ids = mlx.mlx_array_data_int32(out[0]) orelse return error.NoData;
+    const scores = mlx.mlx_array_data_float32(out[1]) orelse return error.NoData;
+    try testing.expectEqualSlices(i32, &.{ 0, n - 3, 4096, 768, 256, 255, 64 }, ids[0..7]);
+    try testing.expectEqualSlices(f32, &.{ 4, 2, 2, 2, 2, 2, 2 }, scores[0..7]);
+
+    // A one-entry shortlist still skips NaNs and favors higher ids, unlike committed argmax.
+    vals[0] = 2;
+    const tied = mlx.mlx_array_new_data(vals.ptr, &.{ 1, 1, n }, 3, .float32);
+    defer _ = mlx.mlx_array_free(tied);
+    const one = (try draftTopKWithValues(mlx.gpuStream(), tied, 1, n, 1)) orelse return error.TopKUnavailable;
+    defer for (one) |v| {
+        _ = mlx.mlx_array_free(v);
+    };
+    try mlx.check(mlx.mlx_array_eval(one[0]));
+    try testing.expectEqual(@as(i32, n - 3), mlx.mlx_array_data_int32(one[0]).?[0]);
+}
+
 test "mtp: draftTop32 matches a host top-32 reference (bf16, ties, -inf)" {
     const allocator = testing.allocator;
     const s = mlx.mlx_default_gpu_stream_new();
@@ -5080,6 +5206,7 @@ test "adaptiveDepthCapForMachine names the row it applied" {
     // indistinguishable from the EV controller having chosen 4 by itself —
     // same reason `dflash.blockCapForMachine` carries a label.
     try testing.expectEqualStrings("m1-pro", adaptiveDepthCapForMachine("Apple M1 Pro", 6).label);
+    try testing.expectEqualStrings("m1-ultra", adaptiveDepthCapForMachine("Apple M1 Ultra", 6).label);
     try testing.expectEqualStrings("m4-max", adaptiveDepthCapForMachine("Apple M4 Max", 6).label);
     try testing.expectEqualStrings("default", adaptiveDepthCapForMachine("", 6).label);
 }
@@ -5093,7 +5220,7 @@ test "base M4 caps at 4 where M4 Pro/Max keep the default (2026-08-22 sweep)" {
     try testing.expectEqual(@as(u32, 6), adaptiveDepthCapForMachine("Apple M4 Pro", 6).cap);
     try testing.expectEqual(@as(u32, 6), adaptiveDepthCapForMachine("Apple M4 Max", 6).cap);
     // Every row above is a HUMAN sweep and outranks the boot probe.
-    for ([_][]const u8{ "Apple M4", "Apple M4 Max", "Apple M1 Pro", "Apple M5" }) |c| {
+    for ([_][]const u8{ "Apple M4", "Apple M4 Max", "Apple M1 Pro", "Apple M1 Ultra", "Apple M5" }) |c| {
         try testing.expect(adaptiveDepthCapForMachine(c, 6).measured);
     }
     try testing.expect(!adaptiveDepthCapForMachine("Apple M2 Pro", 6).measured);
@@ -5101,7 +5228,9 @@ test "base M4 caps at 4 where M4 Pro/Max keep the default (2026-08-22 sweep)" {
 
 test "adaptiveDepthCapForMachine: measured rows only, unmeasured chips keep the default" {
     try testing.expectEqual(@as(u32, 4), adaptiveDepthCapForMachine("Apple M1 Pro", 6).cap);
+    try testing.expectEqual(@as(u32, 6), adaptiveDepthCapForMachine("Apple M1 Ultra", 6).cap);
     try testing.expectEqual(@as(u32, 6), adaptiveDepthCapForMachine("Apple M1 Max", 6).cap);
+    try testing.expect(!adaptiveDepthCapForMachine("Apple M1 Max", 6).measured);
     try testing.expectEqual(@as(u32, 6), adaptiveDepthCapForMachine("", 6).cap);
 }
 
@@ -5129,6 +5258,104 @@ test "mtpCtxWithinLimit: 0 is unlimited and the ceiling is inclusive" {
 test "mtp: the coarse head's bytes at 3 bits on GLM-5.3-Flash's and Ling-3.1-flash's heads" {
     try std.testing.expectEqual(@as(u64, 277_544_960), rerankCoarseBytes(154_880, 4096, DRAFT_HEAD_BITS));
     try std.testing.expectEqual(@as(u64, 281_673_728), rerankCoarseBytes(157_184, 4096, DRAFT_HEAD_BITS));
+}
+
+test "mtp maybeBuildDraftRerank: adopts matching draft_head without rebuilding, preserves dynamic calibrated profiles, and builds dense heads" {
+    // Generic affine heads transfer the already-built 3-bit/gs64 draft_head handles into rerank_coarse; dynamic calibrated profiles that require draft_head keep it; dense bf16 heads build rerank_coarse from scratch.
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+
+    const FakeCfg = struct {
+        hidden_size: u32 = 64,
+        quant_bits: u32 = 8,
+        quant_group_size: u32 = 64,
+        quant_mode: QuantMode = .affine,
+    };
+    const FakeTarget = struct {
+        config: FakeCfg = .{},
+        lm_head_w: mlx.mlx_array,
+        lm_head_s: mlx.mlx_array,
+        lm_head_b: mlx.mlx_array,
+        rht: ?u8 = null,
+    };
+    const FakeHead = struct {
+        s: mlx.mlx_stream,
+        calibrated_when_draft_built: bool,
+        draft_head: ?QLinear = null,
+        draft_head_bits: u32 = 0,
+        draft_head_group: u32 = 0,
+        rerank_coarse: ?RerankCoarse = null,
+
+        pub fn m5NaxCostProfile(self: *const @This(), _: anytype) MtpCostProfile {
+            if (self.calibrated_when_draft_built and self.draft_head != null and self.draft_head_bits == DRAFT_HEAD_BITS and self.draft_head_group == RERANK_COARSE_GROUP) {
+                return .g17_nax_q8_gs64;
+            }
+            return .generic;
+        }
+        fn deinit(self: *@This()) void {
+            if (self.draft_head) |*dh| dh.deinit();
+            if (self.rerank_coarse) |*rc| rc.deinit();
+        }
+    };
+
+    var w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w);
+    var sc = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sc);
+    var bi = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bi);
+    try mlx.check(mlx.mlx_zeros(&w, &[_]c_int{ TOP32_MIN_ROWS, 16 }, 2, .uint32, s));
+    try mlx.check(mlx.mlx_zeros(&sc, &[_]c_int{ TOP32_MIN_ROWS, 1 }, 2, .bfloat16, s));
+    try mlx.check(mlx.mlx_zeros(&bi, &[_]c_int{ TOP32_MIN_ROWS, 1 }, 2, .bfloat16, s));
+    const affine_target = FakeTarget{ .lm_head_w = w, .lm_head_s = sc, .lm_head_b = bi };
+
+    // 1. Generic affine head: `maybeBuildDraftRerank` adopts the exact handles from `buildDraftHead` (no duplicate requantization).
+    {
+        var head = FakeHead{ .s = s, .calibrated_when_draft_built = false };
+        defer head.deinit();
+        try MtpModel.buildDraftHead(&head, &affine_target);
+        const dh = head.draft_head orelse return error.TestUnexpectedResult;
+        const w_ctx = dh.w.ctx;
+        const s_ctx = dh.s.ctx;
+        const b_ctx = dh.b.ctx;
+        MtpModel.maybeBuildDraftRerank(&head, &affine_target);
+        try testing.expect(head.draft_head == null);
+        try testing.expectEqual(@as(u32, 0), head.draft_head_bits);
+        try testing.expectEqual(@as(u32, 0), head.draft_head_group);
+        const rc = head.rerank_coarse orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(w_ctx, rc.q.w.ctx);
+        try testing.expectEqual(s_ctx, rc.q.s.ctx);
+        try testing.expectEqual(b_ctx, rc.q.b.ctx);
+        try testing.expectEqual(DRAFT_HEAD_BITS, rc.bits);
+        try testing.expectEqual(RERANK_COARSE_GROUP, rc.group_size);
+        try testing.expectEqual(TOP32_MIN_ROWS, rc.rows);
+    }
+
+    // 2. Dynamically calibrated M5 profile depending on `draft_head != null`: profile stays calibrated and `draft_head` is preserved.
+    {
+        var head = FakeHead{ .s = s, .calibrated_when_draft_built = true };
+        defer head.deinit();
+        try MtpModel.buildDraftHead(&head, &affine_target);
+        MtpModel.maybeBuildDraftRerank(&head, &affine_target);
+        try testing.expect(head.draft_head != null);
+        try testing.expect(head.rerank_coarse == null);
+        try testing.expectEqual(MtpCostProfile.g17_nax_q8_gs64, head.m5NaxCostProfile(&affine_target));
+    }
+
+    // 3. Dense bf16 head: `buildDraftHead` is a no-op and `maybeBuildDraftRerank` builds `rerank_coarse`.
+    {
+        var dw = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(dw);
+        try mlx.check(mlx.mlx_zeros(&dw, &[_]c_int{ TOP32_MIN_ROWS, 64 }, 2, .bfloat16, s));
+        const dense_target = FakeTarget{ .lm_head_w = dw, .lm_head_s = .{}, .lm_head_b = .{} };
+        var head = FakeHead{ .s = s, .calibrated_when_draft_built = false };
+        defer head.deinit();
+        try MtpModel.buildDraftHead(&head, &dense_target);
+        try testing.expect(head.draft_head == null);
+        MtpModel.maybeBuildDraftRerank(&head, &dense_target);
+        try testing.expect(head.rerank_coarse != null);
+        try testing.expectEqual(DRAFT_HEAD_BITS, head.rerank_coarse.?.bits);
+    }
 }
 
 test "mtp: a head given as its dense rows builds the coarse head and an 8-bit re-score copy of the same rows" {
@@ -5281,4 +5508,136 @@ test "mtp: maskRows preserves bfloat16 dtype" {
     try testing.expect(got[1] == -std.math.inf(f32));
     try testing.expect(got[4] == -std.math.inf(f32));
     try testing.expect(got[7] == -std.math.inf(f32));
+}
+
+test "mtp: rerankSelectBatched and rerankShortlistsBatched match solo at N=2, 16, 64 (affine and dense)" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const allocator = testing.allocator;
+    const vocab: c_int = TOP32_MIN_ROWS + 96;
+    const hidden: c_int = 256;
+
+    const FakeConfig = struct {
+        hidden_size: u32,
+        quant_bits: u32,
+        quant_group_size: u32,
+        quant_mode: QuantMode = .affine,
+    };
+    const FakeTarget = struct {
+        config: FakeConfig,
+        lm_head_w: mlx.mlx_array,
+        lm_head_s: mlx.mlx_array,
+        lm_head_b: mlx.mlx_array,
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x5265_726B);
+    const rand = prng.random();
+    const w_buf = try allocator.alloc(f32, @intCast(vocab * hidden));
+    defer allocator.free(w_buf);
+    for (w_buf) |*v| v.* = rand.floatNorm(f32) * 0.25;
+    const w_f32 = mlx.mlx_array_new_data(w_buf.ptr, &[_]c_int{ vocab, hidden }, 2, .float32);
+    defer _ = mlx.mlx_array_free(w_f32);
+    var w_bf16 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(w_bf16);
+    try mlx.check(mlx.mlx_astype(&w_bf16, w_f32, .bfloat16, s));
+
+    var q_vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(q_vec);
+    try mlx.check(mlx.mlx_quantize(&q_vec, w_bf16, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{ .ctx = null }, s));
+    var qw = mlx.mlx_array_new();
+    var qs = mlx.mlx_array_new();
+    var qb = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(qw);
+    defer _ = mlx.mlx_array_free(qs);
+    defer _ = mlx.mlx_array_free(qb);
+    try mlx.check(mlx.mlx_vector_array_get(&qw, q_vec, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&qs, q_vec, 1));
+    try mlx.check(mlx.mlx_vector_array_get(&qb, q_vec, 2));
+
+    const x_buf = try allocator.alloc(f32, @intCast(MAX_BATCH_ROWS * hidden));
+    defer allocator.free(x_buf);
+    for (x_buf) |*v| v.* = rand.floatNorm(f32);
+    const x_all_f32 = mlx.mlx_array_new_data(x_buf.ptr, &[_]c_int{ MAX_BATCH_ROWS, 1, hidden }, 3, .float32);
+    defer _ = mlx.mlx_array_free(x_all_f32);
+    var x_all = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x_all);
+    try mlx.check(mlx.mlx_astype(&x_all, x_all_f32, .bfloat16, s));
+
+    for ([_]bool{ false, true }) |dense_head| {
+        var target: FakeTarget = if (dense_head) .{
+            .config = .{ .hidden_size = @intCast(hidden), .quant_bits = 16, .quant_group_size = 64 },
+            .lm_head_w = w_bf16,
+            .lm_head_s = .{ .ctx = null },
+            .lm_head_b = .{ .ctx = null },
+        } else .{
+            .config = .{ .hidden_size = @intCast(hidden), .quant_bits = 8, .quant_group_size = 64 },
+            .lm_head_w = qw,
+            .lm_head_s = qs,
+            .lm_head_b = qb,
+        };
+        var coarse: ?RerankCoarse = buildRerankCoarse(s, &target, DRAFT_HEAD_BITS) orelse return error.CoarseBuildDeclined;
+        defer if (coarse) |*rc| rc.deinit();
+        var logged = true;
+
+        for ([_]usize{ 2, 16, MAX_BATCH_ROWS }) |n| {
+            const n_c: c_int = @intCast(n);
+            var x_n = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x_n);
+            try mlx.check(mlx.mlx_slice(&x_n, x_all, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ n_c, 1, hidden }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+
+            const sel_bat = (try rerankSelectBatched(s, &target, &coarse, &logged, x_n, null)) orelse return error.BatchedRerankDeclined;
+            defer _ = mlx.mlx_array_free(sel_bat);
+            try testing.expectEqualSlices(c_int, &.{ n_c, 1 }, mlx.getShape(sel_bat));
+            try mlx.check(mlx.mlx_array_eval(sel_bat));
+            const bat_ids = mlx.mlx_array_data_int32(sel_bat) orelse return error.MlxArrayDataNull;
+
+            var lists: [MAX_BATCH_ROWS]Shortlist = undefined;
+            try testing.expect(try rerankShortlistsBatched(s, &target, &coarse, &logged, x_n, null, lists[0..n]));
+            defer for (lists[0..n]) |*sl| sl.deinit();
+
+            for (0..n) |i| {
+                const i_c: c_int = @intCast(i);
+                var xi = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(xi);
+                try mlx.check(mlx.mlx_slice(&xi, x_n, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, 1, hidden }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+
+                const list_id = try shortlistArgmax(s, lists[i]);
+                defer _ = mlx.mlx_array_free(list_id);
+                try mlx.check(mlx.mlx_array_eval(list_id));
+                try testing.expectEqual(bat_ids[i], mlx.mlx_array_data_int32(list_id).?[0]);
+
+                var solo_sl = (try rerankShortlist(s, &target, &coarse, &logged, xi, null)) orelse return error.SoloRerankDeclined;
+                defer solo_sl.deinit();
+                const solo_id = (try rerankSelect(s, &target, &coarse, &logged, xi, null)) orelse return error.SoloRerankDeclined;
+                defer _ = mlx.mlx_array_free(solo_id);
+                try mlx.check(mlx.mlx_array_eval(solo_id));
+                try testing.expectEqual(mlx.mlx_array_data_int32(solo_id).?[0], bat_ids[i]);
+
+                if (n <= 16) {
+                    try mlx.check(mlx.mlx_array_eval(solo_sl.cands));
+                    try mlx.check(mlx.mlx_array_eval(lists[i].cands));
+                    var s_f32 = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(s_f32);
+                    var b_f32 = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(b_f32);
+                    try mlx.check(mlx.mlx_astype(&s_f32, solo_sl.exact, .float32, s));
+                    try mlx.check(mlx.mlx_astype(&b_f32, lists[i].exact, .float32, s));
+                    try mlx.check(mlx.mlx_array_eval(s_f32));
+                    try mlx.check(mlx.mlx_array_eval(b_f32));
+                    const s_ids = mlx.mlx_array_data_uint32(solo_sl.cands).?[0..TOP32_K];
+                    const b_ids = mlx.mlx_array_data_uint32(lists[i].cands).?[0..TOP32_K];
+                    const s_vals = mlx.mlx_array_data_float32(s_f32).?[0..TOP32_K];
+                    const b_vals = mlx.mlx_array_data_float32(b_f32).?[0..TOP32_K];
+                    var shared: usize = 0;
+                    for (s_ids, s_vals) |cid, sv| {
+                        if (std.mem.indexOfScalar(u32, b_ids, cid)) |pos| {
+                            shared += 1;
+                            try testing.expect(@abs(sv - b_vals[pos]) <= 0.05);
+                        }
+                    }
+                    try testing.expect(shared >= TOP32_K - 2);
+                }
+            }
+        }
+    }
 }

@@ -2,7 +2,6 @@ import SwiftUI
 import PDFKit
 import UniformTypeIdentifiers
 import AppKit
-import SwaTexRender
 
 /// A tool-call awaiting user approval. The agent loop suspends on
 /// `continuation` while the SwiftUI sheet shows the request; the sheet's
@@ -458,14 +457,6 @@ struct ChatView: View {
                 standardSplitView
             }
         }
-        // ⌘L, on the WINDOW rather than on one split: the picker has to open
-        // over Tasks and Agents too, which are the other `NavigationSplitView`.
-        // Environment injected AT the sheet — a sheet inherits none.
-        .sheet(isPresented: $appState.modelPalettePresented) {
-            ModelPaletteSheet()
-                .environmentObject(appState)
-                .environmentObject(server)
-        }
         // Reads one object, handed over explicitly: no environment to forget at the sheet.
         .sheet(isPresented: $appState.usageDashboardPresented) {
             UsageDashboardSheet(usage: server.usage)
@@ -595,7 +586,6 @@ struct ChatView: View {
     @ViewBuilder
     private func createPane(_ experiment: GenExperiment) -> some View {
         switch experiment {
-        case .templates: TemplatesPane(run: appState.templates, cast: appState.cast)
         case .image:   ImageGenView().environmentObject(appState.imageGen)
         case .video:   VideoGenView().environmentObject(appState.videoGen)
         case .audio:   AudioGenView()
@@ -987,7 +977,10 @@ struct ChatSidebar: View {
     var body: some View {
         VStack(spacing: 0) {
             conversationsSidebar
-            UsageStrip(usage: appState.server.usage) { appState.showUsageDashboard() }
+            UsageStrip(usage: appState.server.usage,
+                       sandboxOn: AgentSandbox.resolveEnabled(requested: appState.serverOptions.sandbox.enabled)) {
+                appState.showUsageDashboard()
+            }
         }
     }
 
@@ -2205,8 +2198,7 @@ struct ChatDetailView: View {
             isExternalBridge: isExternalBridgeSession,
             telegramThinking: tg.enableThinking, telegramAgent: tg.agentMode, telegramMCP: tg.useMCP,
             inAppThinking: enableThinking, inAppAgent: isAgentMode, inAppMCP: mcpMode,
-            agentLock: agentModeLock,
-            apple: appState.useAppleModel)
+            agentLock: agentModeLock)
     }
 
     /// What this tab's agent decided about Think / Tools / MCP, nil with no agent.
@@ -2231,9 +2223,7 @@ struct ChatDetailView: View {
     @ViewBuilder private var serverStartControl: some View {
         let control = ChatServerStartControl.resolve(
             status: server.status,
-            // Nothing to start for the on-device model — it needs no server.
-            hasStartableModel: !appState.useAppleModel
-                && (!appState.selectedModelPath.isEmpty || server.lanChatModelId != nil)
+            hasStartableModel: !appState.selectedModelPath.isEmpty || server.lanChatModelId != nil
         )
         if control != .hidden {
             Button {
@@ -2344,21 +2334,15 @@ struct ChatDetailView: View {
     /// as the tool menu's "not in <agent>'s capabilities" rows.
     @ViewBuilder
     private func lockedModeMenu(_ agentName: String) -> some View {
-        if agentName == AppleFoundationChat.displayName {
-            // Not an agent, and nothing to edit: the on-device model simply
-            // does not have these.
-            Text(L10n.format("Not available on %@", AppleFoundationChat.displayName))
-        } else {
-            Text(L10n.format("Set by %@", agentName))
-            Button {
-                // ON that agent — the window otherwise opens on whoever sorts
-                // first, which is the wrong one every time you got here from a
-                // card that just named a different name.
-                guard let id = activeAgent?.id else { return }
-                appState.openAgentSettings(id, using: openWindow)
-            } label: { Text("Edit Agent…")
-                .font(.app(.body)) }
-        }
+        Text(L10n.format("Set by %@", agentName))
+        Button {
+            // ON that agent — the window otherwise opens on whoever sorts
+            // first, which is the wrong one every time you got here from a
+            // card that just named a different name.
+            guard let id = activeAgent?.id else { return }
+            appState.openAgentSettings(id, using: openWindow)
+        } label: { Text("Edit Agent…")
+            .font(.app(.body)) }
     }
 
     /// One brain: CLICK flips thinking, secondary-click picks the reasoning
@@ -2471,13 +2455,7 @@ struct ChatDetailView: View {
 
     /// What the tab's agent permits at all; everything when there's no agent.
     private var agentAllowedTools: Set<AgentToolKind> {
-        let fromAgent = activeAgent.map { $0.capabilities.resolvedTools() } ?? Set(AgentToolKind.allCases)
-        // The on-device model's 4k window cannot hold the rest of the tool
-        // definitions; `AgentResolution` clamps the turn, this keeps the menu
-        // from offering what the clamp would drop.
-        return appState.useAppleModel
-            ? fromAgent.intersection(AppleFoundationChat.allowedTools)
-            : fromAgent
+        activeAgent.map { $0.capabilities.resolvedTools() } ?? Set(AgentToolKind.allCases)
     }
 
     private var disabledToolSet: Set<AgentToolKind> {
@@ -2503,11 +2481,8 @@ struct ChatDetailView: View {
     /// turn the loop off.
     @ViewBuilder
     private var toolMenuContent: some View {
-        if appState.useAppleModel {
-            Text("\(AppleFoundationChat.displayName): browse and search only — its \(AppleFoundationChat.contextTokens)-token window has no room for the rest.").font(.app(.body))
-        }
         ForEach(AgentToolGroup.allCases, id: \.self) { group in
-            let tools = group.tools.filter { !appState.useAppleModel || AppleFoundationChat.allowedTools.contains($0) }
+            let tools = group.tools
             if !tools.isEmpty {
             Section(L10n.text(group.title)) {
                 ForEach(tools, id: \.self) { tool in
@@ -3862,8 +3837,7 @@ struct ChatDetailView: View {
         if let last = messages.last(where: { $0.promptTokens != nil && $0.promptTokens! > 0 }) {
             let ctxLen = AgentEngine.effectiveContextLength(
                 appContextSize: appState.contextSize,
-                modelContextLength: server.chatModelInfo?.contextLength,
-                apple: appState.useAppleModel
+                modelContextLength: server.chatModelInfo?.contextLength
             )
             return (promptTokens: last.promptTokens!, completionTokens: last.completionTokens ?? 0, contextLength: ctxLen)
         }
@@ -3899,8 +3873,7 @@ struct ChatDetailView: View {
             liveTokens: composerState == .generatingHere ? chatEngine.liveCompletionTokens(for: sessionId) : 0,
             contextLength: usage?.contextLength
                 ?? AgentEngine.effectiveContextLength(appContextSize: appState.contextSize,
-                                                      modelContextLength: server.chatModelInfo?.contextLength,
-                                                      apple: appState.useAppleModel),
+                                                      modelContextLength: server.chatModelInfo?.contextLength),
             overflow: lastOverflowNotice)
     }
 
@@ -4122,14 +4095,8 @@ struct ChatDetailView: View {
             resolved, documentIndex: appState.documentIndexes[sessionId])
     }
 
-    /// Whether this chat can answer at all. Apple's on-device model needs no
-    /// server, so "the server is down" is not the same question as "nothing
-    /// can answer" — every composer gate asks THIS, or the composer locks on a
-    /// model that was ready to reply.
-    private var canAnswer: Bool {
-        ChatTurnEngine.canRunTurn(serverRunning: server.status == .running,
-                                  apple: appState.useAppleModel)
-    }
+    /// Whether this chat can answer at all — every composer gate asks this.
+    private var canAnswer: Bool { server.status == .running }
 
     /// Cmd+R — regenerate the last reply. Mirrors the footer's Regenerate
     /// button; both funnel through `ChatTurnEngine.regenerate`, which drops
@@ -5283,14 +5250,12 @@ struct ChatModeToggles: Equatable {
     static func resolve(isExternalBridge: Bool,
                         telegramThinking: Bool, telegramAgent: Bool, telegramMCP: Bool,
                         inAppThinking: Bool, inAppAgent: Bool, inAppMCP: Bool,
-                        agentLock: AgentModeLock? = nil,
-                        /// Chat is answered by Apple's on-device model.
-                        apple: Bool = false) -> ChatModeToggles {
+                        agentLock: AgentModeLock? = nil) -> ChatModeToggles {
         let base = isExternalBridge
             ? ChatModeToggles(thinking: telegramThinking, agent: telegramAgent, mcp: telegramMCP)
             : ChatModeToggles(thinking: inAppThinking, agent: inAppAgent, mcp: inAppMCP)
-        guard let lock = agentLock else { return applyingApple(base, apple: apple) }
-        return applyingApple(ChatModeToggles(
+        guard let lock = agentLock else { return base }
+        return ChatModeToggles(
             // Thinking is the one an agent may leave unset, and `AgentResolution`
             // falls back to the surface's own value there — so locking it anyway
             // would take away a control nobody is deciding for you.
@@ -5299,21 +5264,7 @@ struct ChatModeToggles: Equatable {
             mcp: lock.mcp,
             thinkingLockedBy: lock.thinking == nil ? nil : lock.name,
             toolsLockedBy: lock.name,
-            mcpLockedBy: lock.name), apple: apple)
-    }
-
-    /// The on-device model has no thinking mode at all, and its 4k window has
-    /// no room for MCP's tool definitions — so both read locked, with it named
-    /// as the owner. The tool LOOP still switches; the tool SET is clamped in
-    /// `AgentResolution`, which is where capabilities are decided.
-    private static func applyingApple(_ t: ChatModeToggles, apple: Bool) -> ChatModeToggles {
-        guard apple else { return t }
-        var out = t
-        out.thinking = false
-        out.thinkingLockedBy = AppleFoundationChat.displayName
-        out.mcp = false
-        out.mcpLockedBy = AppleFoundationChat.displayName
-        return out
+            mcpLockedBy: lock.name)
     }
 }
 
@@ -6646,8 +6597,6 @@ struct MarkdownText: View {
 }
 
 /// A complete display equation is its own horizontally scrollable surface.
-/// SwaTex's MathView performs all parsing/layout/drawing; malformed model
-/// output falls back to the exact delimiters and TeX the model streamed.
 fileprivate struct DisplayLaTeXView: View {
     let latex: String
     let raw: String
@@ -6656,11 +6605,10 @@ fileprivate struct DisplayLaTeXView: View {
     private var fontSize: CGFloat { ChatMetrics.transcriptFontSize + 4 }
 
     var body: some View {
-        if DisplayLaTeXRenderer.canRender(latex, theme: theme, fontSize: fontSize) {
+        if let math = LaTeXRenderer.render(latex, theme: theme, fontSize: fontSize, display: true) {
             ScrollView(.horizontal) {
-                MathView(latex)
-                    .font(size: fontSize)
-                    .mathColor(SwiftUI.Color.primary)
+                Image(nsImage: math.image)
+                    .accessibilityLabel(Text(verbatim: latex))
                     .padding(.vertical, 2)
             }
             .frame(maxWidth: .infinity, alignment: .leading)

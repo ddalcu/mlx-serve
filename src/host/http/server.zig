@@ -29,7 +29,6 @@ const mlx_gguf = @import("../../sdk/quant/gguf/claim.zig");
 const media_mod = @import("../media_jobs/gen.zig");
 const transcription_mod = @import("../api/audio/transcription.zig");
 const stb = @import("stb");
-const webp = @import("webp");
 const metrics = @import("../status.zig");
 const instr = @import("../metrics/metrics.zig");
 
@@ -502,6 +501,7 @@ pub fn serve(
     defer global_registry = null;
     request_model.g_model_aliases.alloc = scheduler.registry.allocator;
     request_model.g_model_aliases.path = model_settings_mod.defaultPath(&request_model.g_model_aliases_path);
+    scheduler.registry.pin_settings = &request_model.g_model_aliases;
     sampling.g_generation_settings.alloc = scheduler.registry.allocator;
     sampling.g_generation_settings.path = model_settings_mod.homeFile(&sampling.g_generation_settings_path, "generation-settings.json");
 
@@ -846,6 +846,7 @@ fn sampleGauges(ctx: GaugeSamplerCtx) void {
     ctx.metrics.prefill_tokens_live.set(ctx.scheduler.inflight_prefill_tokens.load(.monotonic) + ctx.scheduler.engine_gauges.prefill_done.load(.monotonic));
     ctx.metrics.prefill_tokens_expected.set(ctx.scheduler.inflight_prefill_expected.load(.monotonic) + ctx.scheduler.engine_gauges.prefill_todo.load(.monotonic));
     ctx.metrics.requests_prefilling.set(ctx.scheduler.requests_prefilling.load(.monotonic) + ctx.scheduler.engine_gauges.prefilling.load(.monotonic));
+    ctx.metrics.live_sampled_ms.set(@intCast(crt.monotonicMs()));
 }
 
 const IdleEvictCtx = struct {
@@ -885,6 +886,8 @@ fn idleEvictLoop(ctx: IdleEvictCtx) void {
         // One victim per sweep. `unloadModelIfIdle` blocks on the inference
         // thread, so holding the registry mutex across it would stall every
         // request; the next sweep takes anything else that has gone idle.
+        // A model pinned or unpinned in model-settings.json since its load gets no request to notice it by.
+        sch.registry.refreshKeepResident();
         const now_ms = io_util.nowMsMonotonic(sch.io);
         sch.registry.mutex.lockUncancelable(sch.io);
         const victim = sch.registry.pickIdleEvictable(now_ms, ctx.window_ms);
@@ -948,62 +951,7 @@ test "llama cache default keeps shared prefixes warm" {
 }
 
 test {
-    _ = @import("../api/request_options.zig");
-    _ = @import("../api/admission.zig");
-    _ = @import("../api/anthropic.zig");
-    _ = @import("../api/anthropic_stream.zig");
-    _ = @import("../api/audio.zig");
-    _ = @import("../api/chat_completions.zig");
-    _ = @import("../api/cache_transfer.zig");
-    _ = @import("../api/cache_rdma.zig");
-    _ = @import("../api/chat_stream.zig");
-    _ = @import("../api/completions.zig");
-    _ = @import("../api/embeddings.zig");
-    _ = @import("../api/format.zig");
-    _ = @import("../api/logprobs.zig");
-    _ = @import("../api/media_gate.zig");
-    _ = @import("../api/models.zig");
-    _ = @import("../api/ollama_routes.zig");
-    _ = @import("../api/props.zig");
-    _ = @import("../api/recall.zig");
-    _ = @import("../api/request_model.zig");
-    _ = @import("../api/request_text.zig");
-    _ = @import("../api/responses/envelope.zig");
-    _ = @import("../api/responses/events.zig");
-    _ = @import("../api/responses/handler.zig");
-    _ = @import("../api/responses/store.zig");
-    _ = @import("../api/responses/ws.zig");
-    _ = @import("../api/sampling.zig");
-    _ = @import("../api/submit.zig");
-    _ = @import("../api/tokenize.zig");
-    _ = @import("../chat/reasoning/request.zig");
-    _ = @import("../chat/stops.zig");
-    _ = @import("../chat/tools/pipeline.zig");
-    _ = @import("auth.zig");
-    _ = @import("conn.zig");
-    _ = @import("errors.zig");
-    _ = @import("listen.zig");
-    _ = @import("request.zig");
-    _ = @import("respond.zig");
-    _ = @import("router.zig");
-    _ = @import("sse.zig");
-    _ = @import("../lan/http.zig");
-    _ = @import("../launch/http.zig");
-    _ = @import("../media/decode.zig");
-    _ = @import("../media/encode.zig");
-    _ = @import("../media/placeholders.zig");
-    _ = @import("../media/prepare.zig");
-    _ = @import("../media/request_media.zig");
-    _ = @import("../media_jobs/http.zig");
-    _ = @import("../registry/memory_ceiling.zig");
-    _ = @import("../../mlx/state.zig");
-    _ = @import("../../plugins/deepseek_v4/bill.zig");
-    _ = @import("../../plugins/deepseek_v41/bill.zig");
-    _ = @import("../../plugins/lfm2/media.zig");
-    _ = @import("../../plugins/nemotron_h/media.zig");
-    _ = @import("../../plugins/qwen3_5/minicpm_media.zig");
-    _ = @import("../../plugins/qwen4_exp/bill.zig");
-    _ = @import("../media/qwen_mrope.zig");
+    _ = @import("server_root").http_routes;
 }
 
 test "armShutdownDeadline: the first SIGTERM sets the deadline and a second never moves it" {

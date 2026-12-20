@@ -1,4 +1,6 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ModelSettingsRequest: Identifiable {
     let path: String
@@ -25,9 +27,10 @@ enum ModelSettingsApply {
         return (show, show && mtp != false && !dflash)
     }
 
-    /// The running server's row for the model at `path` (its id is the path's org/repo tail).
-    static func row(for path: String, in models: [ModelInfo]) -> ModelInfo? {
-        models.first { path.hasSuffix("/" + $0.name) || $0.name == path }
+    /// The running server's row for the model at `path` (its id is the path's org/repo tail, or `name` when `path`
+    /// resolved a symlink whose target folder has another basename).
+    static func row(for path: String, name: String? = nil, in models: [ModelInfo]) -> ModelInfo? {
+        models.first { path.hasSuffix("/" + $0.name) || $0.name == path || (name != nil && $0.name == name) }
     }
 
     /// The engine picker's choices: Automatic ("") and what the server says can
@@ -64,6 +67,20 @@ enum ModelSettingsApply {
     static func hasLoopCdRoute(modelType: String?) -> Bool {
         modelType == "inkling2_loop"
     }
+
+    /// Whether the MLX-only rows (KV cache, expert streaming, speculation, prefill, config overrides, GLP) apply:
+    /// not on a GGUF's engines, nor on Sushi, which takes only the context, template and sampling.
+    static func mlxRows(isGguf: Bool, engine: ServerEngine?, isStq: Bool) -> Bool {
+        !isGguf && (engine.map { $0 != .sushi } ?? !isStq)
+    }
+
+    /// The packs whose plugin declares `Caps.glp` (`qwen4_exp` and `deepseek_v41`).
+    /// Keep equal to their `model_types`, and add a plugin here when it gains `Caps.glp`.
+    static func hasGlpRoute(modelType: String?) -> Bool {
+        ["qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text", "deepseek_v41"].contains(modelType ?? "")
+    }
+
+    static let glpBrowseURL = URL(string: "https://huggingface.co/models?library=gguf&sort=created&search=glp")!
 }
 
 struct ModelSettingsSheet: View {
@@ -93,7 +110,7 @@ struct ModelSettingsSheet: View {
     @State private var packDrafter: String?
 
     private var live: ModelInfo? {
-        ModelSettingsApply.row(for: request.path, in: server.allModels)
+        ModelSettingsApply.row(for: request.path, name: local?.name, in: server.allModels)
     }
 
     private var plan: ModelSettingsApply.Plan {
@@ -137,6 +154,10 @@ struct ModelSettingsSheet: View {
         request.path.hasSuffix(".gguf") || local?.quantFile != nil
     }
 
+    private var mlxRows: Bool {
+        ModelSettingsApply.mlxRows(isGguf: isGguf, engine: live?.engine, isStq: local?.isStq == true)
+    }
+
     private var engineChoices: [String] {
         ModelSettingsApply.engineChoices(engines: live?.engines ?? [], stored: override.engineChoice)
     }
@@ -144,14 +165,24 @@ struct ModelSettingsSheet: View {
     private var local: LocalModel? { appState.localModels.first { $0.path == request.path } }
     private var modelType: String? { local?.modelType }
     private var hasQwen4Prefill: Bool {
-        !isGguf && local?.supportsQwen4Prefill == true && AnePrefillAdvice.liveIsM5Family
+        mlxRows && local?.supportsQwen4Prefill == true && AnePrefillAdvice.liveIsM5Family
     }
     private var hasInt8PrefillRoute: Bool { ModelSettingsApply.hasInt8PrefillRoute(modelType: modelType) }
     private var int8PrefillByDefault: Bool { ModelSettingsApply.int8PrefillByDefault(modelType: modelType) }
 
     private var hasLoopCdRoute: Bool { ModelSettingsApply.hasLoopCdRoute(modelType: modelType) }
+
+    /// An engine beside MLX applies no GLP vector and refuses the load that arms one.
+    private var hasGlp: Bool { mlxRows && ModelSettingsApply.hasGlpRoute(modelType: modelType) }
+
+    /// Shown only where the server's row reports an expert bank (`stream_experts`).
+    private var expertPlan: ExpertStreamPlan? {
+        guard mlxRows, let bank = live?.expertBank, let pack = live?.bytesOnDisk else { return nil }
+        return ExpertStreamPlan(bank: bank, packBytes: pack, memory: .current())
+    }
+
     private var rows: (mtp: Bool, acceptance: Bool) {
-        if isGguf { return (false, false) }
+        if !mlxRows { return (false, false) }
         return ModelSettingsApply.mtpRows(available: mtpAvailable, mtp: override.mtp, dflash: bindsDflash)
     }
 
@@ -174,15 +205,16 @@ struct ModelSettingsSheet: View {
     }
 
     private var formHeight: CGFloat {
-        var n = isGguf ? 2 : 3
+        var n = mlxRows ? 3 : 2
         if hasInt8PrefillRoute || hasQwen4Prefill { n += 1 }
         if hasLoopCdRoute { n += 1 }
         if !engineChoices.isEmpty { n += 1 }
-        if !isGguf { n += 2 + (specLine == nil ? 0 : 1) }
+        if mlxRows { n += 2 + (specLine == nil ? 0 : 1) }
         if rows.acceptance { n += 2 }
         if live?.loaded == true { n += 1 }
-        if !isGguf { n += 2 } // the config_overrides box and its explainer
+        if mlxRows { n += 2 } // the config_overrides box and its explainer
         if !isGguf { n += 2 + override.templateKwargs.count + (addingCustom ? 1 : 0) }
+        if hasGlp { n += 3 }
         return min(650, CGFloat(44 * n + 50 + 10 * 72))
     }
 
@@ -257,6 +289,61 @@ struct ModelSettingsSheet: View {
         }
     }
 
+    private var glpSection: some View {
+        Section {
+            Toggle(isOn: Binding(
+                get: { override.glpPath != nil && override.glpEnabled },
+                set: { override.glpEnabled = $0 })) {
+                Text("Enable GLP steering").font(.app(.body))
+            }
+            .disabled(override.glpPath == nil)
+            HStack {
+                TextField(text: Binding(
+                    get: { override.glpPath ?? "" },
+                    set: {
+                        let t = $0.trimmingCharacters(in: .whitespaces)
+                        let wasNil = override.glpPath == nil
+                        override.glpPath = t.isEmpty ? nil : t
+                        if t.isEmpty {
+                            override.glpAlpha = nil
+                            override.glpEnabled = true
+                        } else if wasNil {
+                            override.glpEnabled = true
+                        }
+                    }),
+                          prompt: Text("none")) { Text("Vector").font(.app(.body)) }
+                    .font(.app(.body))
+                Button("Choose…") { pickGlpVector() }
+                Button("Browse") { NSWorkspace.shared.open(ModelSettingsApply.glpBrowseURL) }
+            }
+            HStack {
+                Slider(value: Binding(get: { override.glpAlpha ?? 1 }, set: { override.glpAlpha = $0 }), in: 0...8, step: 0.25) {
+                    Text("Alpha").font(.app(.body))
+                }
+                Text(override.glpAlpha.map { String(format: "%.2f", $0) } ?? "file default")
+                    .font(.app(.callout).monospacedDigit()).foregroundStyle(.secondary)
+            }
+            .disabled(override.glpPath == nil || !override.glpEnabled)
+        } header: {
+            Text("GLP steering").font(.app(.body))
+        } footer: {
+            Text("A GLP control vector (.gguf) loaded with this model. Request \"<model>+glp\" to steer; the plain name stays unsteered.")
+                .font(.app(.caption)).foregroundStyle(.secondary)
+        }
+    }
+
+    private func pickGlpVector() {
+        let panel = OpenPanel.make()
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [UTType(filenameExtension: "gguf") ?? .data]
+        AppActivation.beginPanel(panel) { response in
+            if response == .OK, let url = panel.url {
+                override.glpPath = url.path
+                override.glpEnabled = true
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
@@ -282,7 +369,7 @@ struct ModelSettingsSheet: View {
                         Text(ContextSizeDisplay.formatTokens(n)).font(.app(.body)).tag(n)
                     }
                 }
-                if !isGguf {
+                if mlxRows {
                 Picker("KV cache", selection: Binding(
                     get: { override.kvQuant?.rawValue ?? "" },
                     set: { override.kvQuant = KvQuantChoice(rawValue: $0) })) {
@@ -290,7 +377,10 @@ struct ModelSettingsSheet: View {
                     ForEach(KvQuantChoice.allCases, id: \.rawValue) { Text(L10n.text($0.label)).tag($0.rawValue) }
                 }
                 }
-                if !isGguf {
+                if let expertPlan {
+                    ExpertStreamingSection(setting: $override.streamExperts, plan: expertPlan)
+                }
+                if mlxRows {
                     Section("Speculation") {
                         SpeculationSocketRow(socket: $socket, repoId: repoId, modelDir: request.path,
                                              packDrafter: packDrafter, modelGB: modelGB, mtpAvailable: rows.mtp)
@@ -348,7 +438,7 @@ struct ModelSettingsSheet: View {
                 }
                 .help("What serves this model; Automatic leaves it to the server. The Neural Engine leaves the GPU free (text only; the first load on this Mac compiles it for minutes).")
                 }
-                if !isGguf {
+                if mlxRows {
                     Section {
                         TextField("", text: $configText,
                                   prompt: Text(verbatim: "{}").font(.app(.body).monospaced()), axis: .vertical)
@@ -378,6 +468,9 @@ struct ModelSettingsSheet: View {
                     } footer: {
                         Text(L10n.text("A JSON object the server deep-merges into this model's config.json at load — the per-model form of --config-overrides. A rope the model was not trained with reads as one-token answers: state it here as rope_parameters (rope_type yarn, its factor and original_max_position_embeddings) and raise max_position_embeddings with it. A launch --config-overrides wins a key both name.")).font(.app(.body))
                     }
+                }
+                if hasGlp {
+                    glpSection
                 }
                 Section("Generation defaults") {
                     if override.extra["generation_defaults"] != nil {
@@ -429,7 +522,7 @@ struct ModelSettingsSheet: View {
                 }
                 if let live, live.loaded {
                     LabeledContent("Live") {
-                        Text(isGguf
+                        Text(!mlxRows
                              ? L10n.format("%@ context", ContextSizeDisplay.formatTokens(live.contextLength))
                              : L10n.format("%@ context, KV %@",
                                            ContextSizeDisplay.formatTokens(live.contextLength),

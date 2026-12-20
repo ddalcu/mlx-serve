@@ -4,6 +4,7 @@ const std = @import("std");
 const tokenizer_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const log = @import("../../sdk/util/log.zig");
 const json_text = @import("../../sdk/util/json_text.zig");
+const sdk_plugin = @import("../../sdk/plugin.zig");
 const mlx_gguf = @import("../../sdk/quant/gguf/claim.zig");
 const tokenizerDir = @import("../../sdk/tokenizer/load.zig").tokenizerDir;
 const Tokenizer = tokenizer_mod.Tokenizer;
@@ -15,15 +16,48 @@ const Message = @import("types.zig").Message;
 const ChatConfig = @import("types.zig").ChatConfig;
 const renderChatTemplate = @import("render.zig").renderChatTemplate;
 const templateRendersToolTurn = @import("render.zig").templateRendersToolTurn;
+const qwenLateSystemTemplate = @import("render.zig").qwenLateSystemTemplate;
+const template_mod = @import("template/template.zig");
 
-/// `<model_dir>/config.json`'s model_type (caller frees), or null. Any read/parse failure is null — this only
-/// ARMS a family template, never blocks a load.
+/// `chat_template` (and its late-system adaptation, when the whitelist adapts it) parsed once for the
+/// model's life — best-effort like the tool-turn probe: a source that fails keeps its per-render diagnostic.
+/// Refresh-safe: trees parsed from an earlier source go first.
+fn compileChatTemplates(allocator: std.mem.Allocator, chat_template: []const u8, config: *ChatConfig) void {
+    if (config.compiled_template) |*t| t.deinit();
+    config.compiled_template = null;
+    if (config.compiled_adapted) |*t| t.deinit();
+    config.compiled_adapted = null;
+    var diag = template_mod.Diagnostic{};
+    config.compiled_template = template_mod.Template.compile(allocator, chat_template, &diag) catch null;
+    const adapted = qwenLateSystemTemplate(allocator, chat_template) catch null;
+    defer if (adapted) |a| allocator.free(a);
+    if (adapted) |a| {
+        var d2 = template_mod.Diagnostic{};
+        config.compiled_adapted = template_mod.Template.compile(allocator, a, &d2) catch null;
+    }
+}
+
+/// An engine that ships its own template (a GGUF's embedded one) replaces the loaded source, and the trees with it:
+/// a render must never read the tree of a template the model no longer has.
+pub fn adoptChatTemplate(config: *ChatConfig, tmpl: []const u8) !void {
+    const dup = try config.allocator.dupe(u8, tmpl);
+    config.allocator.free(config.chat_template);
+    config.chat_template = dup;
+    compileChatTemplates(config.allocator, config.chat_template, config);
+}
+
+/// `<model_dir>/config.json` (or Mistral's `params.json`) model_type (caller frees), or null. Any read/parse
+/// failure is null — this only ARMS a family template, never blocks a load.
 fn dirModelType(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) ?[]u8 {
     // A `--mlx-gguf` file's config is rebuilt from its metadata, never on disk.
     const content = (mlx_gguf.sidecar(io, allocator, model_dir, .config) catch return null) orelse blk: {
         const cfg_path = std.fmt.allocPrint(allocator, "{s}/config.json", .{model_dir}) catch return null;
         defer allocator.free(cfg_path);
-        const file = std.Io.Dir.openFileAbsolute(io, cfg_path, .{}) catch return null;
+        const file = std.Io.Dir.openFileAbsolute(io, cfg_path, .{}) catch open_params: {
+            const p_path = std.fmt.allocPrint(allocator, "{s}/params.json", .{model_dir}) catch return null;
+            defer allocator.free(p_path);
+            break :open_params std.Io.Dir.openFileAbsolute(io, p_path, .{}) catch return null;
+        };
         defer file.close(io);
         var buf: [4096]u8 = undefined;
         var rs = file.reader(io, &buf);
@@ -33,15 +67,87 @@ fn dirModelType(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8)
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const val = json_text.parseValue(arena.allocator(), content) catch return null;
-    const mt = (if (val == .object) val.object.get("model_type") else null) orelse return null;
-    return if (mt == .string) allocator.dupe(u8, mt.string) catch null else null;
+    if (val != .object) return null;
+    const root = val.object;
+    var mt = sdk_plugin.modelTypeFromObject(root);
+    if (std.mem.eql(u8, mt, "pixtral")) {
+        if (root.get("text_config")) |tc| if (tc == .object) {
+            if (tc.object.get("model_type")) |tmt| if (tmt == .string and std.mem.eql(u8, tmt.string, "mistral_large5")) {
+                mt = tmt.string;
+            };
+        };
+    }
+    return if (mt.len > 0) allocator.dupe(u8, mt) catch null else null;
+}
+
+/// Mistral Tekken v15 chat prompt template for raw consolidated checkpoints (`params.json` + `tekken.json`,
+/// no `tokenizer_config.json` / `chat_template.jinja`).
+pub const MISTRAL_V15_CHAT_TEMPLATE =
+    "{{ bos_token }}" ++
+    "{%- if messages and messages[0]['role'] == 'system' -%}" ++
+    "[SYSTEM_PROMPT]" ++
+    "{%- if messages[0]['content'] is string -%}{{ messages[0]['content'] }}" ++
+    "{%- elif messages[0]['content'] is not none -%}" ++
+    "{%- for part in messages[0]['content'] -%}{%- if part['type'] == 'text' -%}{{ part['text'] }}{%- endif -%}{%- endfor -%}" ++
+    "{%- endif -%}" ++
+    "[/SYSTEM_PROMPT]" ++
+    "{%- set loop_messages = messages[1:] -%}" ++
+    "{%- else -%}" ++
+    "{%- set loop_messages = messages -%}" ++
+    "{%- endif -%}" ++
+    "{%- if tools -%}" ++
+    "[AVAILABLE_TOOLS]{{ tools | tojson }}[/AVAILABLE_TOOLS]" ++
+    "{%- endif -%}" ++
+    "{%- if enable_thinking and reasoning_effort and reasoning_effort != 'none' -%}" ++
+    "[MODEL_SETTINGS]{\"reasoning_effort\": \"{{ reasoning_effort }}\"}[/MODEL_SETTINGS]" ++
+    "{%- endif -%}" ++
+    "{%- for message in loop_messages -%}" ++
+    "{%- if message['role'] == 'user' -%}" ++
+    "[INST]" ++
+    "{%- if message['content'] is string -%}{{ message['content'] }}" ++
+    "{%- elif message['content'] is not none -%}" ++
+    "{%- for part in message['content'] -%}" ++
+    "{%- if part['type'] == 'image' or part['type'] == 'image_url' -%}[IMG]" ++
+    "{%- elif part['type'] == 'text' -%}{{ part['text'] }}" ++
+    "{%- endif -%}" ++
+    "{%- endfor -%}" ++
+    "{%- endif -%}" ++
+    "[/INST]" ++
+    "{%- elif message['role'] == 'assistant' -%}" ++
+    "{%- if message.get('reasoning_content') -%}[THINK]{{ message['reasoning_content'] }}[/THINK]{%- endif -%}" ++
+    "{%- if message.get('content') -%}{{ message['content'] }}{%- endif -%}" ++
+    "{%- if message.get('tool_calls') -%}" ++
+    "{%- for tc in message['tool_calls'] -%}" ++
+    "[TOOL_CALLS]{{ tc['function']['name'] }}[ARGS]" ++
+    "{%- if tc['function']['arguments'] is string -%}{{ tc['function']['arguments'] }}{%- else -%}{{ tc['function']['arguments'] | tojson }}{%- endif -%}" ++
+    "{%- endfor -%}" ++
+    "{%- endif -%}" ++
+    "{{ eos_token }}" ++
+    "{%- elif message['role'] == 'tool' -%}" ++
+    "[TOOL_RESULTS]" ++
+    "{%- if message['content'] is string -%}{{ message['content'] }}" ++
+    "{%- elif message['content'] is not none -%}" ++
+    "{%- for part in message['content'] -%}" ++
+    "{%- if part['type'] == 'image' or part['type'] == 'image_url' -%}[IMG]" ++
+    "{%- elif part['type'] == 'text' -%}{{ part['text'] }}" ++
+    "{%- endif -%}" ++
+    "{%- endfor -%}" ++
+    "{%- endif -%}" ++
+    "[/TOOL_RESULTS]" ++
+    "{%- endif -%}" ++
+    "{%- endfor -%}";
+
+/// Mistral 5 / NemoChonk, as Mistral's release names it or as mlx-lm's layout does.
+fn isMistral5(model_type: []const u8) bool {
+    return std.mem.eql(u8, model_type, "mistral_large5") or std.mem.eql(u8, model_type, "nemochonk");
 }
 
 /// Our pinned template for a family whose packs can ship none (discovery reads it to mark them chat-capable):
-/// pipenetwork's REAP DSV4 builds and oMLX's Qwen4 packs carry only a Python encoder, and the generic fallback
-/// renders wrong-family markers the model echoes into degeneration.
+/// pipenetwork's REAP DSV4 builds, oMLX's Qwen4 packs, and raw Mistral 5 consolidated checkpoints carry no
+/// Jinja chat template, and the generic fallback renders wrong-family markers.
 pub fn familyFallbackTemplate(model_type: []const u8) ?[]const u8 {
     if (std.mem.eql(u8, model_type, "deepseek_v4")) return @embedFile("../../fixtures/dsv4_chat_template.jinja");
+    if (isMistral5(model_type)) return MISTRAL_V15_CHAT_TEMPLATE;
     for ([_][]const u8{ "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text" }) |t| {
         if (std.mem.eql(u8, model_type, t)) return @embedFile("../../fixtures/qwen4_chat_template.jinja");
     }
@@ -98,21 +204,59 @@ fn chatTemplateFromValue(v: ?std.json.Value) ?[]const u8 {
     }
 }
 
-/// Load chat template configuration from tokenizer_config.json.
+/// `name` in the tokenizer's dir, else beside the weights: a release can keep `tokenizer.json` in
+/// `tokenizer-compat/` and its config and template at the root. Caller frees.
+fn sidecarPath(io: std.Io, allocator: std.mem.Allocator, tok_dir: []const u8, model_dir: []const u8, name: []const u8) ![]u8 {
+    const own = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ tok_dir, name });
+    if (std.Io.Dir.accessAbsolute(io, own, .{})) |_| return own else |_| {}
+    allocator.free(own);
+    return std.fmt.allocPrint(allocator, "{s}/{s}", .{ model_dir, name });
+}
+
+/// Load chat template configuration from tokenizer_config.json (or embedded family fallback when absent,
+/// e.g. raw Mistral consolidated checkpoints with `params.json` + `tekken.json`).
 pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !ChatConfig {
     const tok_dir = try tokenizerDir(io, allocator, model_dir);
     defer allocator.free(tok_dir);
-    const content = (try mlx_gguf.sidecar(io, allocator, model_dir, .tokenizer_config)) orelse blk: {
-        const path = try std.fmt.allocPrint(allocator, "{s}/tokenizer_config.json", .{tok_dir});
+    const maybe_content: ?[]u8 = (try mlx_gguf.sidecar(io, allocator, model_dir, .tokenizer_config)) orelse blk: {
+        const path = try sidecarPath(io, allocator, tok_dir, model_dir, "tokenizer_config.json");
         defer allocator.free(path);
 
-        const file = try std.Io.Dir.openFileAbsolute(io, path, .{});
+        const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound => break :blk null,
+            else => return err,
+        };
         defer file.close(io);
 
         var read_buf: [4096]u8 = undefined;
         var reader_state = file.reader(io, &read_buf);
         break :blk try reader_state.interface.allocRemaining(allocator, .limited(10 * 1024 * 1024));
     };
+    if (maybe_content == null) {
+        const model_type = dirModelType(io, allocator, model_dir);
+        defer if (model_type) |t| allocator.free(t);
+        const mt = model_type orelse return error.FileNotFound;
+        const tmpl = familyFallbackTemplate(mt) orelse return error.FileNotFound;
+        const chat_template = try allocator.dupe(u8, tmpl);
+        errdefer allocator.free(chat_template);
+        const is_mistral = isMistral5(mt);
+        const bos_token: ?[]const u8 = if (is_mistral) try allocator.dupe(u8, "<s>") else null;
+        errdefer if (bos_token) |b| allocator.free(b);
+        const eos_token: ?[]const u8 = if (is_mistral) try allocator.dupe(u8, "</s>") else null;
+        errdefer if (eos_token) |e| allocator.free(e);
+        const renders_tool_turn: ?bool = templateRendersToolTurn(allocator, chat_template) catch null;
+        var config: ChatConfig = .{
+            .chat_template = chat_template,
+            .bos_token = bos_token,
+            .eos_token = eos_token,
+            .add_bos_token = false,
+            .allocator = allocator,
+            .renders_tool_turn = renders_tool_turn,
+        };
+        compileChatTemplates(allocator, chat_template, &config);
+        return config;
+    }
+    const content = maybe_content.?;
     defer allocator.free(content);
 
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
@@ -138,7 +282,7 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
         try allocator.dupe(u8, t)
     else blk: {
         // Fall back to chat_template.jinja file (e.g. Qwen3.5 models)
-        const jinja_path = try std.fmt.allocPrint(allocator, "{s}/chat_template.jinja", .{tok_dir});
+        const jinja_path = try sidecarPath(io, allocator, tok_dir, model_dir, "chat_template.jinja");
         defer allocator.free(jinja_path);
         if (std.Io.Dir.openFileAbsolute(io, jinja_path, .{})) |f| {
             defer f.close(io);
@@ -170,7 +314,7 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
         false;
 
     const renders_tool_turn: ?bool = templateRendersToolTurn(allocator, chat_template) catch null;
-    return .{
+    var config: ChatConfig = .{
         .chat_template = chat_template,
         .bos_token = bos_token,
         .eos_token = eos_token,
@@ -179,6 +323,8 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
         .renders_tool_turn = renders_tool_turn,
         .image_placeholder = if (dsv41) "<\xef\xbd\x9cdeepseek_image\xef\xbd\x9c>" else null,
     };
+    compileChatTemplates(allocator, chat_template, &config);
+    return config;
 }
 
 /// Format chat messages into token IDs using the model's Jinja chat template.
@@ -427,6 +573,24 @@ test "loadChatConfig: a pack whose HF tokenizer sits in tokenizer-compat/ reads 
     try testing.expectEqualStrings("COMPAT", cc.chat_template);
 }
 
+test "loadChatConfig: a tokenizer-compat/ pack keeps its config and template at the root, beside the weights" {
+    const allocator = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\": \"qwen4_moe\"}" });
+    try tmp.dir.createDirPath(io, "tokenizer-compat");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer-compat/tokenizer.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"eos_token\": \"<|im_end|>\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "chat_template.jinja", .data = "ROOT" });
+    var pbuf: [512]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    var cc = try loadChatConfig(io, allocator, pbuf[0..plen]);
+    defer cc.deinit();
+    try testing.expectEqualStrings("ROOT", cc.chat_template);
+    try testing.expectEqualStrings("<|im_end|>", cc.eos_token.?);
+}
+
 test "loadChatConfig: a template-less Qwen4 pack (oMLX ships Qwen's Python encoder) gets Qwen's pinned template" {
     const allocator = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -517,4 +681,243 @@ test "dirModelType: reads model_type when config.json contains bare Infinity and
     const mt = dirModelType(io, allocator, pbuf[0..plen]) orelse return error.TestUnexpectedNull;
     defer allocator.free(mt);
     try testing.expectEqualStrings("nemotron_h", mt);
+}
+
+test "loadChatConfig: raw Mistral 5 params.json without tokenizer_config.json uses MISTRAL_V15_CHAT_TEMPLATE and renders cleanly" {
+    const allocator = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "params.json", .data = "{\"hybrid_layer_pattern\":\"M-M*E\",\"gdp\":{\"n_qk_heads\":24}}" });
+    var pbuf: [512]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+
+    var cc = try loadChatConfig(io, allocator, pbuf[0..plen]);
+    defer cc.deinit();
+    try testing.expectEqualStrings(MISTRAL_V15_CHAT_TEMPLATE, cc.chat_template);
+    try testing.expectEqualStrings("<s>", cc.bos_token.?);
+    try testing.expectEqualStrings("</s>", cc.eos_token.?);
+    try testing.expectEqual(@as(?bool, true), cc.renders_tool_turn);
+
+    const msgs = [_]Message{
+        .{ .role = "system", .content = "Be concise." },
+        .{ .role = "user", .content = "Weather?" },
+        .{
+            .role = "assistant",
+            .content = "",
+            .reasoning_content = "Need tool.",
+            .tool_calls = &.{.{ .id = "abc123456", .name = "get_weather", .arguments = "{\"city\":\"Paris\"}" }},
+        },
+        .{ .role = "tool", .content = "{\"temp\":20}", .tool_call_id = "abc123456" },
+    };
+    const tools = "[{\"type\":\"function\",\"function\":{\"name\":\"get_weather\"}}]";
+    const rendered = try renderChatTemplate(allocator, &msgs, &cc, tools, null, true, "high", false);
+    defer allocator.free(rendered);
+    try testing.expectEqualStrings(
+        "<s>[SYSTEM_PROMPT]Be concise.[/SYSTEM_PROMPT][AVAILABLE_TOOLS][{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"\", \"parameters\": {\"type\": \"object\", \"properties\": {}}}}][/AVAILABLE_TOOLS][MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Weather?[/INST][THINK]Need tool.[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\": \"Paris\"}</s>[TOOL_RESULTS]{\"temp\":20}[/TOOL_RESULTS]",
+        rendered,
+    );
+
+    const default_think = try renderChatTemplate(allocator, &.{.{ .role = "user", .content = "Hi" }}, &cc, null, null, true, null, false);
+    defer allocator.free(default_think);
+    try testing.expectEqualStrings("<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"high\"}[/MODEL_SETTINGS][INST]Hi[/INST]", default_think);
+
+    const effort_none = try renderChatTemplate(allocator, &.{.{ .role = "user", .content = "Hi" }}, &cc, null, null, true, "none", false);
+    defer allocator.free(effort_none);
+    try testing.expectEqualStrings("<s>[INST]Hi[/INST]", effort_none);
+
+    const no_think = try renderChatTemplate(allocator, &.{.{ .role = "user", .content = "Hi" }}, &cc, null, null, false, null, false);
+    defer allocator.free(no_think);
+    try testing.expectEqualStrings("<s>[INST]Hi[/INST]", no_think);
+}
+
+test "MISTRAL_V15_CHAT_TEMPLATE: renders image placeholders cleanly and sanitizes literal [IMG] in user text" {
+    const allocator = testing.allocator;
+    const imgs_two = [_]ImageData{
+        .{ .pixels = "", .width = 28, .height = 28 },
+        .{ .pixels = "", .width = 56, .height = 28 },
+    };
+    const cc = ChatConfig{
+        .chat_template = MISTRAL_V15_CHAT_TEMPLATE,
+        .bos_token = "<s>",
+        .eos_token = "</s>",
+        .add_bos_token = false,
+        .allocator = allocator,
+        .renders_tool_turn = true,
+        .media_ids = .{ 10, 0, 0 },
+    };
+    const msgs = [_]Message{
+        .{ .role = "system", .content = "Vision helper." },
+        .{ .role = "user", .content = "Compare these.", .images = &imgs_two },
+    };
+    const rendered = try renderChatTemplate(allocator, &msgs, &cc, null, null, true, "low", false);
+    defer allocator.free(rendered);
+    try testing.expectEqualStrings(
+        "<s>[SYSTEM_PROMPT]Vision helper.[/SYSTEM_PROMPT][MODEL_SETTINGS]{\"reasoning_effort\": \"low\"}[/MODEL_SETTINGS][INST][IMG][IMG]Compare these.[/INST]",
+        rendered,
+    );
+
+    // End-to-end formatChat: attached image emits special token id 10, while a literal "[IMG]" in text stays plain bytes.
+    var tok = Tokenizer.initEmptyForTests(allocator, .byte_level_bpe);
+    defer tok.deinit();
+    for (tok.byte_to_unicode, 0..) |cp, byte| {
+        var buf: [4]u8 = undefined;
+        const n = try std.unicode.utf8Encode(cp, &buf);
+        const text = try allocator.dupe(u8, buf[0..n]);
+        try tok.vocab.put(text, @intCast(1000 + byte));
+        try tok.id_to_token.put(@intCast(1000 + byte), text);
+        try tok.unicode_to_byte.put(cp, @intCast(byte));
+    }
+    const specials = [_]struct { id: u32, s: []const u8 }{
+        .{ .id = 1, .s = "<s>" },
+        .{ .id = 2, .s = "</s>" },
+        .{ .id = 3, .s = "[INST]" },
+        .{ .id = 4, .s = "[/INST]" },
+        .{ .id = 10, .s = "[IMG]" },
+        .{ .id = 17, .s = "[SYSTEM_PROMPT]" },
+        .{ .id = 18, .s = "[/SYSTEM_PROMPT]" },
+        .{ .id = 36, .s = "[MODEL_SETTINGS]" },
+        .{ .id = 37, .s = "[/MODEL_SETTINGS]" },
+    };
+    for (specials) |sp| {
+        const text = try allocator.dupe(u8, sp.s);
+        try tok.special_tokens.put(text, sp.id);
+        try tok.id_to_token.put(sp.id, text);
+    }
+    const img_one = [_]ImageData{.{ .pixels = "", .width = 28, .height = 28 }};
+    const untrusted_msgs = [_]Message{
+        .{ .role = "user", .content = "Literal [IMG] text", .images = &img_one },
+    };
+    const ids = try formatChat(allocator, &tok, &untrusted_msgs, &cc, null, null, false, null, false);
+    defer allocator.free(ids);
+    try testing.expectEqual(@as(usize, 1), std.mem.count(u32, ids, &.{10}));
+    try testing.expectEqual(@as(u32, 1), ids[0]);
+    try testing.expectEqual(@as(u32, 3), ids[1]);
+    try testing.expectEqual(@as(u32, 10), ids[2]);
+    try testing.expectEqual(@as(u32, 4), ids[ids.len - 1]);
+}
+
+test "loadChatConfig: pixtral wrapper with mistral_large5 text_config falls back to Mistral v15 template; other pixtral packs unaffected" {
+    const io = testing.io;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+
+    // 1. Pixtral wrapping `text_config.model_type = "mistral_large5"` without tokenizer_config.json -> Mistral v15 fallback.
+    try tmp.dir.createDirPath(io, "flash");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "flash/config.json",
+        .data = "{\"model_type\":\"pixtral\",\"text_config\":{\"model_type\":\"mistral_large5\",\"hidden_size\":64}}",
+    });
+    const flash_dir = try std.fmt.allocPrint(allocator, "{s}/flash", .{path_buf[0..root_len]});
+    defer allocator.free(flash_dir);
+    var cc = try loadChatConfig(io, allocator, flash_dir);
+    defer cc.deinit();
+    try testing.expectEqualStrings(MISTRAL_V15_CHAT_TEMPLATE, cc.chat_template);
+    try testing.expectEqualStrings("<s>", cc.bos_token.?);
+    try testing.expectEqualStrings("</s>", cc.eos_token.?);
+
+    // 2. Unrelated pixtral (`text_config.model_type = "mistral"`) without tokenizer_config.json -> FileNotFound (unaffected).
+    try tmp.dir.createDirPath(io, "other_pixtral");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "other_pixtral/config.json",
+        .data = "{\"model_type\":\"pixtral\",\"text_config\":{\"model_type\":\"mistral\",\"hidden_size\":64}}",
+    });
+    const other_dir = try std.fmt.allocPrint(allocator, "{s}/other_pixtral", .{path_buf[0..root_len]});
+    defer allocator.free(other_dir);
+    try testing.expectError(error.FileNotFound, loadChatConfig(io, allocator, other_dir));
+}
+
+test "loadChatConfig: an mlx-lm nemochonk pack without a template gets Mistral's v15 template and markers" {
+    const io = testing.io;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"nemochonk\",\"hidden_size\":64}" });
+    var cc = try loadChatConfig(io, allocator, path_buf[0..root_len]);
+    defer cc.deinit();
+    try testing.expectEqualStrings(MISTRAL_V15_CHAT_TEMPLATE, cc.chat_template);
+    try testing.expectEqualStrings("<s>", cc.bos_token.?);
+    try testing.expectEqualStrings("</s>", cc.eos_token.?);
+}
+
+test "loadChatConfig: the loaded template arrives compiled, and a post-load source swap recompiles" {
+    const io = testing.io;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"qwen3\",\"hidden_size\":64}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"chat_template\":\"{% for m in messages %}[{{ m.role }}] {{ m.content }}|{% endfor %}\"}" });
+    var cc = try loadChatConfig(io, allocator, path_buf[0..root_len]);
+    defer cc.deinit();
+
+    // The config the loader returns carries a parsed tree, and rendering it equals the ad-hoc render.
+    try testing.expect(cc.compiled_template != null);
+    const msgs = "[{\"role\":\"user\",\"content\":\"hi\"}]";
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diag = template_mod.Diagnostic{};
+    const via_tree = try template_mod.renderJson(arena, .{
+        .template = "{{ {% not a template",
+        .compiled = &cc.compiled_template.?,
+        .messages_json = msgs,
+        .tools_json = null,
+        .extra_json = "{}",
+        .add_generation_prompt = false,
+    }, &diag);
+    const via_source = try template_mod.renderJson(arena, .{
+        .template = cc.chat_template,
+        .messages_json = msgs,
+        .tools_json = null,
+        .extra_json = "{}",
+        .add_generation_prompt = false,
+    }, &diag);
+    try testing.expectEqualStrings(via_source, via_tree);
+
+    // The engine path: chat_template replaced after load, the trees follow the new source.
+    try adoptChatTemplate(&cc, "REPLACED {{ messages|length }}");
+    const swapped = try template_mod.renderJson(arena, .{
+        .template = "{{ {% not a template",
+        .compiled = &cc.compiled_template.?,
+        .messages_json = msgs,
+        .tools_json = null,
+        .extra_json = "{}",
+        .add_generation_prompt = false,
+    }, &diag);
+    try testing.expectEqualStrings("REPLACED 1", swapped);
+}
+
+test "loadChatConfig: the template and its late-system adaptation are parsed at load and render the same bytes" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"eos_token\": \"<|im_end|>\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "chat_template.jinja", .data = @embedFile("../../fixtures/qwen38_chat_template.jinja") });
+    var pbuf: [512]u8 = undefined;
+    const plen = try tmp.dir.realPath(io, &pbuf);
+    var cc = try loadChatConfig(io, a, pbuf[0..plen]);
+    defer cc.deinit();
+    try testing.expect(cc.compiled_template != null);
+    try testing.expect(cc.compiled_adapted != null);
+
+    var parsed_per_render = cc;
+    parsed_per_render.compiled_template = null;
+    parsed_per_render.compiled_adapted = null;
+    const plain = [_]Message{ .{ .role = "system", .content = "stable" }, .{ .role = "user", .content = "question" } };
+    const late = plain ++ [_]Message{ .{ .role = "assistant", .content = "answer" }, .{ .role = "system", .content = "late note" }, .{ .role = "user", .content = "next" } };
+    for ([_][]const Message{ &plain, &late }) |msgs| {
+        const want = try renderChatTemplate(a, msgs, &parsed_per_render, null, null, true, "low", false);
+        defer a.free(want);
+        const got = try renderChatTemplate(a, msgs, &cc, null, null, true, "low", false);
+        defer a.free(got);
+        try testing.expectEqualStrings(want, got);
+    }
 }

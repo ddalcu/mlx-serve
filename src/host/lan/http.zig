@@ -13,7 +13,7 @@ const http_server = @import("../http/server.zig");
 const request_model = @import("../api/request_model.zig");
 
 const Conn = @import("../http/conn.zig").Conn;
-const isRoute = @import("../http/router.zig").isRoute;
+const isRoute = @import("server_root").http_routes.isRoute;
 const resolveRequestModelId = @import("../api/request_model.zig").resolveRequestModelId;
 const parseModelFromRequest = @import("../api/request_model.zig").parseModelFromRequest;
 const sendResponse = @import("../http/respond.zig").sendResponse;
@@ -52,10 +52,12 @@ pub fn lanShareDenial(l: *lan_mod.Lan, registry: *ModelRegistry, method: []const
         .model_gated => {},
     }
     var mid_buf: [512]u8 = undefined;
-    const mid = lan_mod.unescapeJsonSlashes(
+    const raw = lan_mod.unescapeJsonSlashes(
         &mid_buf,
         parseModelFromRequest(body, content_type) orelse "",
     );
+    // A `+glp` id runs its base model: the gate asks about that one, as dispatch does.
+    const mid = request_model.glpBase(raw, path) orelse raw;
     if (lan_mod.splitRemoteId(mid)) |rid| if (registry.peek(mid) == null) {
         // A provider is the host owner's paid key: never reachable from the LAN.
         if (http_server.g_providers) |p| if (p.isProvider(rid.peer)) return "Provider models are host-local";
@@ -223,6 +225,9 @@ test "lanShareDenial: shared inference surface only, resolved like dispatch" {
     try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/messages", "{\"model\":\"gpt-4\"}", "application/json", false) == null);
     // A PATH names its own entry, never the default: the unshared model's dir is denied.
     try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/chat/completions", "{\"model\":\"/m/q\"}", "application/json", false) != null);
+    // A `+glp` id is its base model's: an unshared one stays denied, never read as an unknown name.
+    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/chat/completions", "{\"model\":\"qwen3.6-27b+glp\"}", "application/json", false) != null);
+    try std.testing.expect(lanShareDenial(&l, reg, "POST", "/v1/chat/completions", "{\"model\":\"gemma-4-e4b-it-4bit+glp\"}", "application/json", false) == null);
 
     // @peer ids: a DIRECT client (not tunneled) may initiate the single hop —
     // the old blanket deny also 403'd the agent-sandbox guest, which reaches

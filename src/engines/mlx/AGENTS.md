@@ -45,6 +45,12 @@ Memory bills + admission:
   (`--warmup-full`), before it is marked ready; work it does only while warming (a record of first launches) stops
   there. A table built before the hook loads (`ModelTable.min_size`) and is never called. Guard: `plugin load: the
   ready hook reaches the model once`.
+- **A model that drops bytes after its load reports them** (`ModelTable.shed_bytes`, `driver.shedBytes`): the resident
+  floor is the shards less that (`measuredResident`), else a compacted pack sizes its chunk and context as its whole disk
+  bytes. A table built before the hook sheds none. Guard: `plugin load: the shed hook reports what the model holds`.
+- **A load that can trade speed for resident bytes asks `LoadCtx.memoryBound()`**: the driver sets it from the dense static
+  bill (`context.memoryBound`, `served_context.memoryBound`), not the remembered record, which a smaller layout sized.
+  Guard: `memoryBound: only a memory limit under the context the model is configured for binds`.
 - **A model may fold its prompt tail into the last chunk, on NAX only** (`Caps.folds_prompt_tail`, `foldsPromptTail`):
   one forward files the backoff checkpoint from inside (`Forward.ssm_checkpoints`); a parse cannot ask the device, so
   the engine adds the NAX check. Guards: `plugin forward: a model that folds`, `qwen3_5 served: a folded prompt tail`.
@@ -115,6 +121,7 @@ MLX errors + threads:
 - **Threads**: detach every conn thread; drain (`active_conn_threads` + `cancelAllInFlight`) BEFORE `scheduler.deinit`; handler sampling state outlives every pass (`Slot.in_pass`); an adopted spec cache has ONE owner (#266); sleep inhibition follows the inference-thread wait (#251, `tests/test_sleep_inhibit.sh`).
 - **`complete` unlists the slot AGAIN after waiting out its pass** (`unlistLocked`): a held prefill goes back to `pending` before the pass lets go, and the slot was freed with `pending` still naming it; the next pass crashed in `finishSlot` (#1163).
 - **On Linux a thread's static TLS comes out of its stack**: std's 256 KiB thread-local signal stack made a 64 KiB `stack_size` an EINVAL that Zig treats as `unreachable`; explicit stacks are 1 MiB.
+- **Validate Qwen4 tensor splits on whole expert widths**. After `applyShard`, bind collectives using `dist_shard.size`. Splitting the local widths again can silently leave rank 0 running alone.
 - **A weight is LAZY until evaluated**: force-eval at init; `mlx_compile` re-runs a CAPTURED lazy load per call.
 - **Ownership by PROVENANCE, never content** (`{slice, owned}`).
 
@@ -138,7 +145,7 @@ Attention + KV:
 - **Every KV buffer is sized from the OPERAND it stores** (K/V widths differ on MLA; an MLA cache is billed per ATTENTION head); a scheme with a shape constraint refuses at LOAD.
 - **A fallible re-init BEHIND a `deinit` leaves a freed object** — build first, then swap (`KVCache.reinit`). A handle freed before a fallible op is reset AT the free (`updateDense`). Guard: `KVCache dense update` fault sweep.
 - **KV growth is PROPORTIONAL** (`nextCapacity` +25%, floor one chunk, cap 8192) and stops at the context plus the widest verify (`limitGrowth`, set per request). `active` flat while phys climbs = the POOL (`/props` `memory.cache_bytes`).
-- **Allocator cache**: `mlx_clear_cache()` per CHUNK and per emitted block, un-skippable (#110): `applyMlxCacheLimit` once in `main()`; cadence interval-based; `Generator.advanceStep` is the one step mover; `finishSlot` clears the tail once nobody else decodes (`finishReturnsPool`: company would re-allocate it next tick).
+- **Allocator cache**: `mlx_clear_cache()` per CHUNK, per emitted block, on cleanup, and at prefill handover is un-skippable (#110) EXCEPT while a live SSM group holds a bounded warm `pool_cap` and no media job lowers the cap (`finish.keepsWarmPool`, flushed before model loads/media jobs, released and cleared on group drain `n_live == 0`; skips `< 4096`-token prefill chunk/handover clears while warm). `applyMlxCacheLimit` once in `main()`; `Generator.advanceStep` is the one step mover.
 - **Every prompt logs one `[repro]` line** (`repro.zig`: `inputs=` the build, OS build, machine, pack and `MLX_` set; `plan=`
   the pinned width, KV, sampling key, spec mode, solo rounds; `moved=` where live memory or company ran it narrower): equal
   digests with different bytes are a kernel's defect (an unwritten read or a race), never a decision.
@@ -167,6 +174,9 @@ Spec decode:
   decodes on `clock.Frozen` (`sdk/testing/clock.zig`), so a policy that learns from round times takes one branch on any load.
 - **A stalled round is not what a round costs** (`Drafting.record` bounds a round at twice the rounds before it): one round that waited on a kernel's first compile owed hundreds of plain ticks, and DeepSeek-V4.1's first request after an install wrote code at serial speed.
 - **A sparse target's DFlash is policy-driven** (`engines/mlx/spec/dflash/policy.zig`, GLM): rows follow the selector's calibrated confidence, plain ticks ride the serial pipeline with their taps parked (`dflash_pending`), and the plain cost is the REQUEST's own tick interval — the shared round-cost table's plain cell ran stale-high and the policy never stepped back.
+- **A dense target declares `dflash_whole_block` with `dflash_policy`** (Muse 1.5, DFlash2 assistants only: `dflashPolicyFor`):
+  the policy verifies the whole block (its row ladder is GLM's and trims rows a dense wide lane gets free), takes a copy
+  only as a quoted span (`STRONG_SUFFIX`), and skips only when a ~20-round average fails too (`Drafting.whole_block`).
 - **A native drafter's round is handed the request's stop ids and never verifies one** (`Forward.stop_ids`): the trunk's own
   token carries the stop, as in serial decode; a kept stop row left no decode-end entry, and an agent re-prefilled its context.
 - **A native drafter's copy is looked up where a round may not run** (`copyAhead` over the committed tail): checked only
@@ -189,7 +199,7 @@ Spec decode:
 - **No KV snapshots across verify**: rollback = scalar anchors + per-position SSM capture + offset-only `truncate`. A multi-token forward is not a prefill (`prefillEvalCadenceApplies`, seq ≥ 32).
 - **Dispatch discipline**: all four surfaces default/admit drafters via `server.requestEnableDrafter`, then stream/non-stream wire `use_*` via ONE `server.requestSpecModes`; priority DFlash > MTP > gemma drafter > PLD; MTP default = `defaultEnableMtp` (any loaded head, MoE included); logprobs>0 + grammar disable spec; tools disable NOTHING; engagement COUNTS in tests.
 - **Gates read DISPATCH, not ARMED flags** (`slotTicksRegular` → `specTickMode` + `spec_disabled_runtime`); a guard shaping INIT options does not bind dispatch; `nextPld` self-declines on `!pld_enabled`.
-- **Batched MTP verify is ONE `[N, S]` trunk forward sized by the verify lane** (`mtpSubGroupPlan`; 7 rows split-K, 16-row M4 shader tile for 4..8 lanes, `mtp_group_fill`); past the crowd threshold slots decode PLAIN (`mtp_plain_tick`).
+- **Batched MTP verify is ONE `[N, S]` trunk forward sized by the verify lane** (`mtpSubGroupPlan`; 7 rows split-K, 16-row M4 shader tile for 4..8 lanes, `mtp_group_fill`); past the crowd threshold slots decode PLAIN (`mtp_plain_tick`). Qwen4 bypasses `mtpSubGroupPlan` and `mtp_plain_tick` (`mtpCrowdThresholdFor = MAX_BATCH_GROUP + 1`), running one full-group batched head + verify pass (`runBatchedMtpHeadTick`).
 - **A grouped verify row equals its solo verify only while both run the SAME arm** (#727): a group's `projected` GDN slices take the fused verify arm a solo verify takes; the MoE rows arm stops at 8 rows, so a joined group past it runs the sorted verify kernels and its bits differ from solo (accepted: joining is faster).
 - **Group lanes draft as rows of ONE head forward** (`mtp.forwardLanes`), greedy off the exact trunk head, sampled off its top-32; next chain pre-dispatched (`mtpGroupPreDraft`). M-RoPE/confidence-gated lanes keep `mtpChainBuild`.
 - **The group planner prices each width per row** (`mtp_group_planner.zig`, per-request `enable_batch_mtp:false`) and falls to plain batched decode at width 0; `[mtp-planner]` names the choice.
@@ -249,6 +259,8 @@ Kernels + numerics:
 - **A one-row dense matmul wants the checkpoint's `[out, in]` weight** (`x @ W.T`, MLX's `gemv`): over a pre-transposed `[in, out]` one it is `gemv_t`, several times the latency; prompt-width GEMM is the same either way.
 - **A few-row f32 product (a router, a gate) wants its own kernel or the one-row path**: on NAX, MLX's f32 matmul past one row is TF32 (~1e-3 relative) at ~7x a row's latency; its one-row `gemv` is exact.
 - **Partials crossing threadgroups in ONE dispatch go by atomic store/load** (`hcPre`): plain loads read a stale L1 even after a device fence.
+- **A cross-threadgroup arrival counter belongs to ONE dispatch** (zeroed per launch: `sc.zeros`, or by the stage before, `ffn_in`): MLX
+  runs dispatches with no data edge together; DSV4.1's shared `wo_a` counter interleaved two into NaN logits. Guard: `dsv41 dec wo_a: launches in flight together`.
 - **A cache row no op in this forward reads is never computed** (decode evals token + logits only): tie it to the output (`mlx_depends`; GLM's indexer below its budget).
 - **An ablation that leaves an output unwritten measures NaN ROUTING, not cost** (garbage activations send every MoE layer to the same cached experts): ablate with sane values.
 - **A decode kernel keyed on `batch*seq == 1` declines verify rows AND batched slots** — the grid carries the rows (`HC_FUSED_MAX_ROWS`/`GDN_FUSED_MAX_ROWS` 16).
@@ -300,3 +312,4 @@ Kernels + numerics:
 - A GGUF CUDA K-quant body indexes lanes by `gg_row_groups` (small K shares the warp across rows) and an IQ type stages its codebook in shared memory; a new body keeps both.
 - **On CUDA a prefill never materializes a whole expert bank**: a bf16 copy of a 12.9 GB model's bank pushes a 16 GB card into managed-memory paging (9 GB/s, 540k page faults a 4k prompt); `cuda/gather_mma.cu` decodes tiles in place. Check `um_total_sum` in nsys when prefill rates scatter.
 - **`gather_mma`'s tile rows come from `cuda.mmaTileRows` (16/32/64 by pairs per expert) and `runStarts` must be built with the SAME value**: the kernel finds a tile's run by `tiles`/`offs`, so a mismatch reads another expert's rows with no error.
+- **An engine that reserves its context up front gets only a per-model `ctx_size`** (`engine_load.openContext`): the app always launches `--ctx-size 1048576`, and Sushi opened at it gave a quarter of its expert cache to context.

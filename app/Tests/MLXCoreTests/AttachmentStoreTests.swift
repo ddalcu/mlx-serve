@@ -67,7 +67,7 @@ final class AttachmentStoreTests: XCTestCase {
     /// from the bytes themselves.
     ///
     /// The four the sniff knows are exactly the four the server can decode
-    /// (stb_image, then libwebp). Anything else must answer nil rather than
+    /// (stb_image, then the WebP decoder). Anything else must answer nil rather than
     /// guess: a guess of "png" is what let a HEIC be stored under a .png name
     /// and sent to a decoder that cannot read it.
     func testExtensionIsSniffedFromTheBytes() {
@@ -177,7 +177,7 @@ final class AttachmentStoreTests: XCTestCase {
     /// The regression this whole section exists for.
     ///
     /// The server decodes by CONTENT, not by the data URL's label
-    /// (`decodeRgbOwned`: stb_image, then libwebp), and neither reads HEIC. So
+    /// (`decodeRgbOwned`: stb_image, then the WebP decoder), and neither reads HEIC. So
     /// an iPhone photo stored and sent as its own bytes decodes to nothing and
     /// drops out of the prompt silently: no error, no 400, just a model
     /// answering about a picture it was never shown. macOS decodes HEIC and the

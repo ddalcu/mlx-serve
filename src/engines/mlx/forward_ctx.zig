@@ -178,6 +178,8 @@ pub const ForwardCtx = struct {
     /// The request's LoRA adapter (`--lora-module` alias, `SubmitParams.adapter_id`); the plugin forward
     /// stamps it onto `abi.Forward.adapter_id`. 0 = the base model as loaded.
     adapter_id: u64 = 0,
+    /// The request's `+glp` variant (`SubmitParams.glp`), stamped onto `abi.Forward.glp`.
+    glp: bool = false,
     /// Batched-embeddings: additive key-padding mask [B, 1, 1, T] consumed
     /// by the BERT encoder forward so padded positions never attend. Null
     /// (the default) keeps the unmasked single-sequence path.

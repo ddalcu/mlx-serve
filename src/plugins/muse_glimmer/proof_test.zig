@@ -50,11 +50,15 @@ fn writePack(p: *fixture.Pack, prefix: []const u8, q: bool) !void {
 }
 
 fn writePackAt(p: *fixture.Pack, prefix: []const u8, q: bool, comptime h: c_int, comptime vocab: c_int) !void {
+    return writePackHead(p, prefix, "lm_head", q, h, vocab);
+}
+
+fn writePackHead(p: *fixture.Pack, prefix: []const u8, head: []const u8, q: bool, comptime h: c_int, comptime vocab: c_int) !void {
     var buf: [160]u8 = undefined;
     var nb: [96]u8 = undefined;
     try p.weight(try std.fmt.bufPrint(&nb, "{s}.embed_tokens", .{prefix}), vocab, h, q);
     try p.norm(try std.fmt.bufPrint(&nb, "{s}.norm.weight", .{prefix}), h);
-    try p.weight("lm_head", vocab, h, q);
+    try p.weight(head, vocab, h, q);
     for (0..4) |i| {
         for ([_][]const u8{ "input_layernorm.weight", "post_attention_layernorm.weight", "pre_feedforward_layernorm.weight", "post_feedforward_layernorm.weight" }) |n|
             try p.norm(try at(&buf, prefix, i, n), h);
@@ -72,7 +76,6 @@ fn writePackAt(p: *fixture.Pack, prefix: []const u8, q: bool, comptime h: c_int,
 fn case(comptime nested: bool, comptime quantized: bool, comptime seed: u64) !void {
     return caseOn(nested, quantized, seed, false);
 }
-
 
 fn openCase(p: *fixture.Pack, json: []const u8, comptime legacy_config: bool, comptime seed: u64) !both.Both {
     const name = std.fmt.comptimePrint("fixtures/{x}{s}.tape", .{ seed, if (legacy_config) "-lc" else "" });
@@ -96,6 +99,22 @@ fn caseOn(comptime nested: bool, comptime quantized: bool, comptime seed: u64, c
 
 test "muse_glimmer plugin: a 4-bit pack under a text_config is bit-equal to the legacy forward, batched too" {
     try case(true, true, 0x3e5e);
+}
+
+test "muse_glimmer plugin: an mlx-vlm pack (language_model.model.*, either head name) is bit-equal to the legacy forward" {
+    // mlx-vlm's converter nests the trunk as `language_model.model.*`, the head bare or as `language_model.lm_head`
+    // (the 1.5 MLX mirrors). Same seed and write order as the nested 4-bit case, so the same weights replay its tape.
+    for ([_][]const u8{ "lm_head", "language_model.lm_head" }) |head| {
+        var p = fixture.Pack.init(0x3e5e);
+        defer p.deinit();
+        try writePackHead(&p, "language_model.model", head, true, H, VOCAB);
+        var b = try openCase(&p, configJson(true, true), false, 0x3e5e);
+        defer b.close();
+        try b.expectSteps(&both.long_steps);
+        try b.expectGreedy();
+        try b.expectBatched();
+        try b.expectDone();
+    }
 }
 
 test "muse_glimmer plugin: a bf16 muse_glimmer_text pack is bit-equal to the legacy forward, batched too" {
