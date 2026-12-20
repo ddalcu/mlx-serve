@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Music generation is faster on NVIDIA GPUs.** ACE-Step, YuE2 and HeartMuLa run their fused kernels and tensor-core paths on CUDA, and on Blackwell cards (RTX 50-series and later) their DiT linears run in MXFP8 by default (lossy; `--no-w8a8` turns it off).
+- **On Linux, compiled CUDA kernels survive a reboot**: MLX's PTX cache now lives under `~/.mlx-serve/cache` instead of `/tmp`.
 - **Muse-Glimmer 1.5 decodes code and JSON about 4x faster with Meta's DFlash2 assistant drafter**, and a reply that explains first and codes after keeps drafting once the code starts; the app offers the 1.5 assistant for 1.5 packs.
 - **`/v1/models` thinking rows list their distinct reasoning effort levels and the default one** (`reasoning_efforts`, `reasoning_default`), so clients can offer a model's real picker levels without parsing its chat template; the default includes a configured `reasoning_effort` rule when one applies and reports `none` when a bare request resolves thinking off.
 - **`/v1/models` chat rows list OpenRouter-style `supported_parameters`** (`tools`, `tool_choice`, `response_format`, sampling fields, `reasoning_effort`), so clients that pick a model by that list find the tool-capable ones.

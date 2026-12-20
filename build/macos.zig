@@ -196,13 +196,6 @@ const Shared = struct {
         // enabled (the Homebrew bottle ships without them). MUST come before the
         // /opt/homebrew lib path so a leftover brew mlx-c can never win the link.
         libs.addMlxLib(b, mod);
-        // webp include/lib paths (homebrew)
-        mod.addIncludePath(.{ .cwd_relative = b.fmt("{s}/include", .{host.brew_prefix}) });
-        mod.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/lib", .{host.brew_prefix}) });
-        mod.linkSystemLibrary("webp", .{});
-        // A copied prefix's dylibs carry @rpath install names (Homebrew's carry its absolute path): the artifact finds
-        // them in the copy at run time, the bundle in its own lib/.
-        if (host.webp_prefix) |dir| mod.addRPath(.{ .cwd_relative = b.fmt("{s}/lib", .{dir}) });
 
         if (host.frameworks) |fw_path| mod.addFrameworkPath(.{ .cwd_relative = fw_path });
         for ([_][]const u8{ "IOKit", "CoreFoundation", "Foundation", "Metal", "IOSurface" }) |f| mod.linkFramework(f, .{});
@@ -429,6 +422,7 @@ pub fn addUnitTests(g: *const Graph, plugin_names: []const []const u8) Tests {
 
     plugins.addTests(b, host_step);
     config.addTests(b, host_step);
+    libs.addWebpTests(b, g.target, g.optimize, host_step, test_filter);
     host_step.dependOn(&b.top_level_steps.get("lint-test").?.step);
     host_step.dependOn(&b.top_level_steps.get("unit-closure").?.step);
     return .{ .step = test_step, .host_step = host_step, .runs = test_runs };

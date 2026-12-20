@@ -18,7 +18,7 @@ Native Zig server running MLX-format LMs on Apple Silicon; OpenAI/Anthropic/Olla
 
 ## Stack
 
-Zig 0.17.1 (pinned via `scripts/fetch-zig.sh`); mlx + mlx-c PINNED SUBMODULES (`lib/mlx-src`, `lib/mlxc-src`; the patches in `patches/` applied by the build scripts) self-built NAX-enabled by `scripts/build-mlx.sh` into `lib/mlx/` (FFI `src/mlx/ffi.zig`); pure-Zig Jinja2 template engine (`src/host/chat/template/`, ported from Sushi); stb_image + libwebp; safetensors; BPE. Embedded engines: libllama (`lib/llama`, GGUF), the Neural Engine runtime (`lib/ane`), Sushi's prebuilt engine dylib for STQ packs (`lib/sushi`, pinned in `scripts/fetch-sushi.sh`, `host/engines/sushi.zig`). Absorbed in-tree: davidtai's mlx-stream expert streamer (`src/sdk/weights/streamed/`, shipped in the kit as `kit.streamed`).
+Zig 0.17.1 (pinned via `scripts/fetch-zig.sh`); mlx + mlx-c PINNED SUBMODULES (`lib/mlx-src`, `lib/mlxc-src`; the patches in `patches/` applied by the build scripts) self-built NAX-enabled by `scripts/build-mlx.sh` into `lib/mlx/` (FFI `src/mlx/ffi.zig`); pure-Zig Jinja2 template engine (`src/host/chat/template/`, ported from Sushi); stb_image + a pure-Zig WebP decoder (`src/sdk/media/webp/`, ported from Sushi); safetensors; BPE. Embedded engines: libllama (`lib/llama`, GGUF), the Neural Engine runtime (`lib/ane`), Sushi's prebuilt engine dylib for STQ packs (`lib/sushi`, pinned in `scripts/fetch-sushi.sh`, `host/engines/sushi.zig`). Absorbed in-tree: davidtai's mlx-stream expert streamer (`src/sdk/weights/streamed/`, shipped in the kit as `kit.streamed`).
 
 ## Layout (`src/`)
 
@@ -61,7 +61,7 @@ Generation defaults for omitted fields: body > model `generation_defaults` > glo
   per area or plugin, five gates against a float64 reference, planted controls must fail); it runs as ONE `sharded:`
   test split across the shards. Lint: `python3 scripts/lint.py --strict` (`zig build lint`) stays 0.
 - Swift app: `bash app/build.sh`. The two bundle binaries move together.
-- mlx + mlx-c: submodules built by `scripts/build-mlx.sh` (deployment target 26.2 → NAX kernels; script + `tests/test_mlx_staged_nax.sh` ASSERT `*_nax` in the metallib). Min macOS 26.2. Bump = checkout tag → rerun → re-diff `src/mlx/ffi.zig` externs. Brew: webp ≥ 1.6.0.
+- mlx + mlx-c: submodules built by `scripts/build-mlx.sh` (deployment target 26.2 → NAX kernels; script + `tests/test_mlx_staged_nax.sh` ASSERT `*_nax` in the metallib). Min macOS 26.2. Bump = checkout tag → rerun → re-diff `src/mlx/ffi.zig` externs.
 - **An MLX bump must not turn every proof tape red**: stamp the MLX build in the tape header, and on a different MLX drop a tape to a tolerance check against an f32 reference (as dsv41 `expectNoWorse` does) that asks for a re-record (`MLX_SERVE_TAPE_RECORD`).
 - **Linux/Windows CUDA**: build with `./scripts/build-linux.sh` / `scripts\build-windows.ps1`; MLX's JIT needs `CUDA_HOME`; custom MSL runs on Metal only. Kernels, per-device defaults, memory, measuring, and its rules (GPU-pool loads, graphs, kernel cache, matching MLX's bits): `docs/CUDA.md`.
 
