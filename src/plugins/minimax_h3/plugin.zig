@@ -536,6 +536,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .is_image = m.ref.kind == .image,
         .width = m.ref.canvas.w,
         .height = m.ref.canvas.h,
+        .frames = if (m.ref.kind == .image) 1 else m.ref.frames,
         .latent_t = m.ref.latent_t,
         .audio_t = m.ref.audio_t,
     };
@@ -547,17 +548,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const activations = config.activationBytes(rows, bcast_row);
     const mem = memNow(req);
     const vae_file = dir.fileBytes("video_vae.safetensors");
-    var encode_held = if (init.pixels != null) config.encodeHeldBytes(width, height, shape.frame_count) else h3.geometry.encodePassBytes();
-    for (refs.items) |m| if (m.ref.kind != .audio) {
-        const nf: u32 = if (m.ref.kind == .image) 1 else m.ref.frames;
-        encode_held = @max(encode_held, config.encodeHeldBytes(m.ref.canvas.w, m.ref.canvas.h, nf));
-    };
-    if (chain_windows > 1 and e.supports_refs) {
-        const rc = h3.refVideoCanvas(width, height);
-        if (rc.w != width or rc.h != height) {
-            encode_held = @max(encode_held, config.encodeHeldBytes(rc.w, rc.h, h3.chainTailFrames(shape.frame_count)));
-        }
-    }
+    const encode_held = config.requestEncodeHeld(width, height, shape.frame_count, init.pixels != null, chain_windows, e.supports_refs, ref_rows_buf[0..refs.items.len]);
     const plan = config.plan(.{
         .sizes = .{
             .te = dir.fileBytes("text_encoder.safetensors"),
@@ -637,7 +628,6 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .init = init.clip(),
     }, job.progressOf(progress), s) catch |err| return switch (err) {
         error.Cancelled => job.client_left,
-        error.ChainRefCapExceeded => bad("too many references for chained windows"),
         // The LoRA failures are the user's to fix, each with its own remedy.
         error.LoraNoMatch => bad("a LoRA has no modules matching MiniMax-H3's DiT — wrong architecture for this adapter?"),
         error.BadLoraPath => bad("'lora_paths' must be absolute paths to .safetensors files"),

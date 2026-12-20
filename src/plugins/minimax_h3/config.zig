@@ -116,6 +116,7 @@ pub const RefRowItem = struct {
     is_image: bool,
     width: u32,
     height: u32,
+    frames: u32 = 0,
     latent_t: u32,
     audio_t: u32,
 };
@@ -163,6 +164,34 @@ pub fn worstChainRows(
     else
         0;
     return requestRows(width, height, frames, max_kfs) + refRows(refs) + cont;
+}
+
+/// Peak video-VAE encode buffer held beside the lifted pool: `init_video`, the largest visual
+/// user reference, or an oversized REF2VA continuation tail that falls back to pixel encoding.
+pub fn requestEncodeHeld(
+    width: u32,
+    height: u32,
+    frames: u32,
+    has_init: bool,
+    chain_windows: u32,
+    supports_refs: bool,
+    refs: []const RefRowItem,
+) u64 {
+    const snapped = h3.temporalShape(frames).frame_count;
+    var held = if (has_init) encodeHeldBytes(width, height, snapped) else h3.encodePassBytes();
+    for (refs) |it| {
+        const nf: u32 = if (it.is_image) 1 else it.frames;
+        if (nf > 0 and it.width > 0 and it.height > 0) {
+            held = @max(held, encodeHeldBytes(it.width, it.height, nf));
+        }
+    }
+    if (chain_windows > 1 and supports_refs) {
+        const rc = h3.refVideoCanvas(width, height);
+        if (rc.w != width or rc.h != height) {
+            held = @max(held, encodeHeldBytes(rc.w, rc.h, h3.chainTailFrames(snapped)));
+        }
+    }
+    return held;
 }
 
 /// The request's activations: the per-step transients, plus the fast recipe's per-block attention cache
@@ -643,4 +672,28 @@ test "h3 plan: worstChainRows bills user references and chain continuations acro
     try std.testing.expectEqual(base + refRows(&refs) + cont_rows, ref_chain);
     const silent_ref_chain = worstChainRows(768, 448, 56, 0, false, 2, true, &refs, false);
     try std.testing.expectEqual(ref_chain - 2 * @as(u64, tail.audio_t), silent_ref_chain);
+}
+
+test "h3 plan: stock 768x448 REF2VA image+video request bills user refs on single-window and adds continuation when chained" {
+    const ref_vid_shape = h3.temporalShape(22);
+    const refs = [_]RefRowItem{
+        .{ .is_image = true, .width = 768, .height = 448, .frames = 1, .latent_t = 1, .audio_t = 0 },
+        .{ .is_image = false, .width = 768, .height = 448, .frames = 22, .latent_t = ref_vid_shape.latent_t, .audio_t = ref_vid_shape.audio_t },
+    };
+    const base_rows = requestRows(768, 448, 124, 0);
+    try std.testing.expectEqual(@as(u64, 12846), base_rows);
+
+    // Single-window REF2VA adds image (336) + 22f soundtracked video (7*336 + 2*37 = 2426) = +2762 rows
+    // and bills the 22f video reference's clip copies above a single tile pass.
+    const single_rows = worstChainRows(768, 448, 124, 0, false, 1, true, &refs, true);
+    try std.testing.expectEqual(base_rows + 336 + 2426, single_rows);
+    const base_held = h3.encodePassBytes();
+    const single_held = requestEncodeHeld(768, 448, 124, false, 1, true, &refs);
+    try std.testing.expectEqual(encodeHeldBytes(768, 448, 22), single_held);
+    try std.testing.expectEqual(h3.encodeClipBytes(768, 448, 22), single_held - base_held);
+
+    // Chaining adds one 22f continuation tail (+2426 rows) with no extra pixel-encode clip when refVideoCanvas == gen.
+    const chained_rows = worstChainRows(768, 448, 124, 0, false, 2, true, &refs, true);
+    try std.testing.expectEqual(single_rows + 2426, chained_rows);
+    try std.testing.expectEqual(single_held, requestEncodeHeld(768, 448, 124, false, 2, true, &refs));
 }

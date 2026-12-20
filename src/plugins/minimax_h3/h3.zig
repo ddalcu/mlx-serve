@@ -42,6 +42,7 @@ const row_split = @import("../../sdk/blocks/dit/row_split.zig");
 const h3_vsa = @import("vsa.zig");
 const add_norm = @import("../../sdk/blocks/norms/add_norm.zig");
 const ane = @import("../../sdk/ane/offload.zig");
+const frame_in = @import("../../sdk/media/frame_in.zig");
 const gen_sse = @import("../../sdk/media/progress.zig");
 /// Vision presentation math (grids, adaLN tags, mRoPE), pinned against
 /// ComfyUI's own output by `fixtures/minimax_h3_vision.json`.
@@ -5016,90 +5017,6 @@ fn sliceAxisTail(x: mlx.mlx_array, axis: usize, keep: c_int, s: S) !mlx.mlx_arra
     return contig(o, s);
 }
 
-fn axisInterpParams(
-    allocator: std.mem.Allocator,
-    src_len: u32,
-    dst_len: u32,
-    w_shape: []const c_int,
-) !struct { idx0: mlx.mlx_array, idx1: mlx.mlx_array, w: mlx.mlx_array } {
-    const i0_buf = try allocator.alloc(i32, dst_len);
-    defer allocator.free(i0_buf);
-    const i1_buf = try allocator.alloc(i32, dst_len);
-    defer allocator.free(i1_buf);
-    const w_buf = try allocator.alloc(f32, dst_len);
-    defer allocator.free(w_buf);
-    const max_i: isize = @as(isize, @intCast(src_len)) - 1;
-    for (0..dst_len) |oy| {
-        const f = (@as(f32, @floatFromInt(oy)) + 0.5) * @as(f32, @floatFromInt(src_len)) / @as(f32, @floatFromInt(dst_len)) - 0.5;
-        const fl = @floor(f);
-        const lo: isize = @intFromFloat(fl);
-        const hi: isize = lo + 1;
-        i0_buf[oy] = @intCast(std.math.clamp(lo, 0, max_i));
-        i1_buf[oy] = @intCast(std.math.clamp(hi, 0, max_i));
-        w_buf[oy] = f - fl;
-    }
-    const idx_shp = [_]c_int{@intCast(dst_len)};
-    const idx0 = mlx.mlx_array_new_data(i0_buf.ptr, &idx_shp, 1, .int32);
-    errdefer _ = mlx.mlx_array_free(idx0);
-    const idx1 = mlx.mlx_array_new_data(i1_buf.ptr, &idx_shp, 1, .int32);
-    errdefer _ = mlx.mlx_array_free(idx1);
-    const w = mlx.mlx_array_new_data(w_buf.ptr, w_shape.ptr, @intCast(w_shape.len), .float32);
-    return .{ .idx0 = idx0, .idx1 = idx1, .w = w };
-}
-
-fn lerpAxis(
-    allocator: std.mem.Allocator,
-    x: mlx.mlx_array,
-    axis: c_int,
-    src_len: u32,
-    dst_len: u32,
-    w_shape: []const c_int,
-    s: S,
-) !mlx.mlx_array {
-    const p = try axisInterpParams(allocator, src_len, dst_len, w_shape);
-    defer _ = mlx.mlx_array_free(p.idx0);
-    defer _ = mlx.mlx_array_free(p.idx1);
-    defer _ = mlx.mlx_array_free(p.w);
-    const one = mlx.mlx_array_new_float(1.0);
-    defer _ = mlx.mlx_array_free(one);
-    const one_m = try subA(one, p.w, s);
-    defer _ = mlx.mlx_array_free(one_m);
-
-    var a = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(a);
-    try mlx.check(mlx.mlx_take_axis(&a, x, p.idx0, axis, s));
-    var b = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(b);
-    try mlx.check(mlx.mlx_take_axis(&b, x, p.idx1, axis, s));
-    const wa = try mulA(a, one_m, s);
-    defer _ = mlx.mlx_array_free(wa);
-    const wb = try mulA(b, p.w, s);
-    defer _ = mlx.mlx_array_free(wb);
-    return addA(wa, wb, s);
-}
-
-/// Bilinear resize of `[N, C, H, W]` frames, returning `bfloat16`.
-fn resizeBilinearNchw(allocator: std.mem.Allocator, x: mlx.mlx_array, th: u32, tw: u32, s: S) !mlx.mlx_array {
-    const shp = mlx.getShape(x);
-    const sh: u32 = @intCast(shp[2]);
-    const sw: u32 = @intCast(shp[3]);
-    if (sh == th and sw == tw) return astype(x, .bfloat16, s);
-
-    const xf = try astype(x, .float32, s);
-    defer _ = mlx.mlx_array_free(xf);
-    const yh = if (sh != th)
-        try lerpAxis(allocator, xf, 2, sh, th, &[_]c_int{ 1, 1, @intCast(th), 1 }, s)
-    else
-        try contig(xf, s);
-    defer _ = mlx.mlx_array_free(yh);
-    const yw = if (sw != tw)
-        try lerpAxis(allocator, yh, 3, sw, tw, &[_]c_int{ 1, 1, 1, @intCast(tw) }, s)
-    else
-        try contig(yh, s);
-    defer _ = mlx.mlx_array_free(yw);
-    return astype(yw, .bfloat16, s);
-}
-
 /// Build the trailing continuation `RefMedia` from window `w` for window `w + 1`:
 /// reuses window `w`'s video/audio latents directly whenever `refVideoCanvas == gen` so
 /// no encoder pass is needed, and slices vision frames on the VAE tail boundary.
@@ -5135,9 +5052,8 @@ fn buildRefContinuation(
     const vsub_4d = try reshape(vsub_t, &[_]c_int{ n_vis, 3, pshp[3], pshp[4] }, s);
     defer _ = mlx.mlx_array_free(vsub_4d);
     const vfit = h3v.fitCanvas(cref.canvas.h, cref.canvas.w);
-    const vision = try resizeBilinearNchw(allocator, vsub_4d, vfit.h, vfit.w, s);
+    const vision = try frame_in.resizePm1(allocator, vsub_4d, vfit.h, vfit.w, .bfloat16, s);
     errdefer _ = mlx.mlx_array_free(vision);
-    try mlx.check(mlx.mlx_array_eval(vision));
 
     var pixels: ?mlx.mlx_array = null;
     errdefer if (pixels) |x| {
@@ -5159,7 +5075,7 @@ fn buildRefContinuation(
         const tf = mlx.getShape(tr)[1];
         const bchw = try reshape(tr, &[_]c_int{ tf, 3, pshp[3], pshp[4] }, s);
         defer _ = mlx.mlx_array_free(bchw);
-        const resz = try resizeBilinearNchw(allocator, bchw, cref.canvas.h, cref.canvas.w, s);
+        const resz = try frame_in.resizePm1(allocator, bchw, cref.canvas.h, cref.canvas.w, .bfloat16, s);
         defer _ = mlx.mlx_array_free(resz);
         const r5 = try reshape(resz, &[_]c_int{ 1, tf, 3, @intCast(cref.canvas.h), @intCast(cref.canvas.w) }, s);
         defer _ = mlx.mlx_array_free(r5);
@@ -5328,13 +5244,6 @@ fn generateChain(
     const n = req.chain_windows;
     std.debug.assert(n >= 2);
     if (req.refs.len > 0 and !req.supports_refs) return error.ChainWithRefs;
-    if (req.supports_refs) {
-        var nv: usize = 0;
-        for (req.refs) |m| if (m.ref.kind == .video) {
-            nv += 1;
-        };
-        if (nv > MAX_REF_VIDEOS - 1 or req.refs.len > MAX_REF_TOTAL - 1) return error.ChainRefCapExceeded;
-    }
 
     var user_first: ?Keyframe = null;
     var user_last: ?Keyframe = null;
