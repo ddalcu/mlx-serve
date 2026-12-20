@@ -355,6 +355,43 @@ test "the re-decided served context never shrinks under a lower measured residen
     try testing.expect(limit2 >= limit1);
 }
 
+test "memoryBound reads the chunk a load pinned and pins none" {
+    const orig_reserve = system_vars.osReserveOverride().*;
+    defer system_vars.osReserveOverride().* = orig_reserve;
+    system_vars.osReserveOverride().* = 0;
+    const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
+    const saved_overrides = memory_ceiling.overrides().*;
+    defer memory_ceiling.overrides().* = saved_overrides;
+    const original = http_server.serverState().server_config.max_context_size;
+    defer http_server.serverState().server_config.max_context_size = original;
+    http_server.serverState().server_config.max_context_size = 0;
+    memory_ceiling.overrides().device_working_set = 64 << 30;
+    memory_ceiling.overrides().static_ceiling = 64 << 30;
+    var cfg = model_mod.ModelConfig{};
+    cfg.max_position_embeddings = 1_048_576;
+    cfg.num_attention_heads = 8;
+    cfg.num_hidden_layers = 42;
+    cfg.num_key_value_heads = 2;
+    cfg.head_dim = 256;
+    cfg.resident_bill = 32 << 30;
+
+    // Before a load pins: nothing is pinned by asking.
+    const unpinned = memoryBound(&cfg);
+    try testing.expectEqual(@as(u32, 0), cfg.pinned_prefill_chunk);
+    try testing.expectEqual(owner.memoryBound(unrecordedInputs(&cfg, memoryLimitAt(&cfg, 0))), unpinned);
+
+    // After the load's own pin: the limit at that chunk, and the pin stays as the load left it.
+    const pinned = pinPrefillChunk(&cfg);
+    try testing.expect(pinned > 0);
+    try testing.expect(memoryBound(&cfg));
+    try testing.expectEqual(pinned, cfg.pinned_prefill_chunk);
+    try testing.expectEqual(owner.memoryBound(unrecordedInputs(&cfg, memoryLimitAt(&cfg, pinned))), memoryBound(&cfg));
+
+    // A launch that asks for no more than the dense bill leaves is not bound.
+    http_server.serverState().server_config.max_context_size = 4096;
+    try testing.expect(!memoryBound(&cfg));
+}
+
 test "getEffectiveContextLength uses ctx_size override" {
     const original = http_server.serverState().server_config.max_context_size;
     defer http_server.serverState().server_config.max_context_size = original;
