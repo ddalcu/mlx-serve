@@ -1074,6 +1074,7 @@ Collective operations handed to a `ModelTable.dist` plugin loaded on a `--dist t
 | `world_size` | `u32` | `1` |  |
 | `all_sum` | `*const fn (ctx: ?*anyopaque, x: Array, out: *Array) callconv(.c) Verdict` |  | Elementwise sum of `x` across every rank in the group; returns a new owned `Array` reference in `out`. |
 | `all_gather` | `*const fn (ctx: ?*anyopaque, x: Array, out: *Array) callconv(.c) Verdict` |  | Concatenates every rank's `x` on axis 0 in rank order; returns a new owned `Array` reference in `out`. |
+| `prefill_halves` | `?*const fn (d: *const DistOps, stream: Stream, rows: u32, ctx: *anyopaque, produce: Producer, out: [*]Array) callconv(.c) Verdict` | `null` | Calls produce twice in row order, starting each sum immediately. On success out receives two owned references on stream. The producer lends each partial until the call returns. |
 
 ### `DistHooks` (extern struct)
 
