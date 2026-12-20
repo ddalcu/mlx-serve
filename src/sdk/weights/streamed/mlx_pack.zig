@@ -153,28 +153,6 @@ fn Format(comptime mx: bool) type {
                 };
                 return n;
             }
-
-            /// Exact affine geometry against each layer's `(hidden, inter)` dims so Metal kernels never read past short scale/bias banks.
-            fn validateAffineGeometry(b: *const Bank) !void {
-                for (b.layers) |*l| {
-                    const inter = l.segments[0].shape[0];
-                    const hidden = l.segments[6].shape[0];
-                    for (0..3) |p| {
-                        const ws = l.segments[p * 3].shape;
-                        const ss = l.segments[p * 3 + 1].shape;
-                        const in_dim = if (p == 2) inter else hidden;
-                        if (in_dim % ss[1] != 0) return error.StreamedPackShape;
-                        const gs = in_dim / ss[1];
-                        if (gs != 32 and gs != 64 and gs != 128) return error.StreamedPackShape;
-                        const w_bits = std.math.mul(u64, ws[1], 32) catch return error.StreamedPackShape;
-                        if (w_bits % in_dim != 0) return error.StreamedPackShape;
-                        switch (w_bits / in_dim) {
-                            2, 3, 4, 5, 6, 8 => {},
-                            else => return error.StreamedPackShape,
-                        }
-                    }
-                }
-            }
         };
 
         /// The stream over a pack's routed experts: a layer call's distinct experts (at most `S.max_route_ids`) made
@@ -194,7 +172,6 @@ fn Format(comptime mx: bool) type {
             fn open(a: std.mem.Allocator, bank: Bank, s: mlx.mlx_stream, rows: ?u32) !*Source {
                 var b = bank;
                 errdefer b.deinit();
-                if (comptime !mx) try b.validateAffineGeometry();
                 try expert.takeReader();
                 errdefer expert.giveReader();
                 const per_layer = rows orelse b.n_experts;
@@ -262,7 +239,7 @@ fn Format(comptime mx: bool) type {
                 }
                 for (distinct[0..n], 0..) |e, i| at[e] = @intCast(i);
                 for (ids, 0..) |e, i| {
-                    self.kind[i] = @intFromEnum(rf[at[e]].bank);
+                    self.kind[i] = @backingInt(rf[at[e]].bank);
                     self.row[i] = rf[at[e]].row;
                 }
                 self.stream.release(r);
@@ -434,17 +411,23 @@ const Found = struct {
             }
         }
         if (comptime !mx) {
-            // Validate affine weight/scale/bias geometry jointly so Metal kernels never read past short scale/bias banks.
-            if (l.segments[3].shape[0] != l.segments[0].shape[0]) return error.StreamedPackShape;
+            // Validate affine weight/scale/bias geometry jointly against `(inter, hidden)` so preflight bill and open agree.
+            const inter = l.segments[0].shape[0];
+            const hidden = l.segments[6].shape[0];
+            if (l.segments[3].shape[0] != inter) return error.StreamedPackShape;
             for (0..3) |p| {
                 const ws = l.segments[p * 3].shape;
                 const ss = l.segments[p * 3 + 1].shape;
                 const bs = l.segments[p * 3 + 2].shape;
                 if (ss[0] != ws[0] or bs[0] != ws[0] or bs[1] != ss[1]) return error.StreamedPackShape;
-                if (ws[1] % ss[1] != 0) return error.StreamedPackShape;
-                switch (ws[1] / ss[1]) {
-                    // Valid packed u32 words per affine group: (gs / 32) * bits for gs in {32, 64, 128} and bits in {2, 3, 4, 5, 6, 8}.
-                    2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 32 => {},
+                const in_dim = if (p == 2) inter else hidden;
+                if (in_dim % ss[1] != 0) return error.StreamedPackShape;
+                const gs = in_dim / ss[1];
+                if (gs != 32 and gs != 64 and gs != 128) return error.StreamedPackShape;
+                const w_bits = std.math.mul(u64, ws[1], 32) catch return error.StreamedPackShape;
+                if (w_bits % in_dim != 0) return error.StreamedPackShape;
+                switch (w_bits / in_dim) {
+                    2, 3, 4, 5, 6, 8 => {},
                     else => return error.StreamedPackShape,
                 }
             }

@@ -266,7 +266,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     // same plan here (the plugin's own load applies it itself).
     const armed = glp_stack.launchFor(ctx.model_dir.slice());
     defer if (armed) |a| glp_stack.releaseVector(a.vector);
-    const stream_setting = try streamed.Setting.parseStrict(gpa, ctx.settings_json.slice());
+    const stream_setting = streamed.Setting.parse(ctx.settings_json.slice());
     if (taken != null) if (try distributed.planFor(ctx.model_dir.slice(), &m.cfg)) |part| {
         // Each Mac of a pair loads under its own launch: a vector armed here would steer this Mac's part alone.
         if (armed != null) {
@@ -293,10 +293,11 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         if (config.of(ctx.parsed).expert_quant) return error.Qwen4OutsideStreamedExperts;
         const stream_s: mlx.mlx_stream = if (ctx.stream.ctx != null) .{ .ctx = ctx.stream.ctx } else mlx.gpuStream();
         m.cfg.stream_experts_override = st;
-        m.experts = try streamed.Streamed.openPack(gpa, ctx.model_dir.slice(), stream_s, st.slotRows(m.cfg.num_experts));
+        m.experts = try streamed.Streamed.forLoad(gpa, ctx, m.cfg.num_experts, stream_s);
     };
     errdefer if (m.experts) |*x| x.close();
-    const requested = if (m.experts != null) @as(@TypeOf(prompt_int8.requested(config.of(ctx.parsed), ctx.settings_json.slice())), .off) else prompt_int8.requested(config.of(ctx.parsed), ctx.settings_json.slice());
+    const w8a8_wanted = prompt_int8.requested(config.of(ctx.parsed), ctx.settings_json.slice());
+    const requested: prompt_int8.Mode = if (m.experts != null) .off else w8a8_wanted;
     m.trunk = try trunk_load.load(io, gpa, &m.cfg, &m.weights, .{
         .head_mxfp8 = lmHeadMxfp8On(headMxfp8Setting(ctx.settings_json.slice()), null, mlx.cudaIntegrated(), true, m.cfg.quant_bits),
         .ctx = ctx,
@@ -326,6 +327,8 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
             try lane_qmm.setPrefillMode(@intFromPtr(m), if (requested == .experts) .w8a8_experts else .w8a8);
             log.info("[qwen4-w8a8] lossy prefill armed ({s}, extra_bytes={d})\n", .{ @tagName(requested), m.trunk.w8a8.bytes });
         }
+    } else if (m.experts != null and w8a8_wanted != .off) {
+        log.info("[qwen4-w8a8] disabled under stream_experts (requested={s})\n", .{@tagName(w8a8_wanted)});
     } else if (@import("../../sdk/blocks/dit/w8a8.zig").w8a8State().qwen4 != .off) {
         log.info("[qwen4-w8a8] declined by model layout, device, settings or memory budget\n", .{});
     }
@@ -421,56 +424,8 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
             else => Verdict.refuse(.failed, "qwen4_exp: the forward failed"),
         };
     };
-    if (m.experts != null) return settleStreamedOut(m, f, out);
+    if (m.trunk.streamed_routed) |routed| return streamed.settleOut(routed, f, out);
     return .ok;
-}
-
-/// Evaluates every live output handle of a streamed forward and settles the expert slot pool so the next forward
-/// cannot overwrite still-unevaluated slot buffers (mirrors `sdk/bases/kda_hybrid/host.zig:settleBank`).
-fn settleStreamedOut(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) Verdict {
-    const vec = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(vec);
-    var count: usize = 0;
-    for ([_]abi.Array{ out.logits, out.hidden }) |a| if (a.ctx != null) {
-        mlx.check(mlx.mlx_vector_array_append_value(vec, .{ .ctx = a.ctx })) catch |e| {
-            clearForwardOut(out, f.capture_layers.len);
-            return Verdict.named(.failed, @errorName(e));
-        };
-        count += 1;
-    };
-    if (out.captured) |cap| for (cap[0..f.capture_layers.len]) |a| if (a.ctx != null) {
-        mlx.check(mlx.mlx_vector_array_append_value(vec, .{ .ctx = a.ctx })) catch |e| {
-            clearForwardOut(out, f.capture_layers.len);
-            return Verdict.named(.failed, @errorName(e));
-        };
-        count += 1;
-    };
-    if (count > 0) mlx.check(mlx.mlx_eval(vec)) catch |e| {
-        clearForwardOut(out, f.capture_layers.len);
-        return Verdict.named(.failed, @errorName(e));
-    };
-    if (m.trunk.streamed_routed) |r| r.settle() catch |e| {
-        clearForwardOut(out, f.capture_layers.len);
-        const last = err_name.last();
-        const cause = if (e == error.EngineFailed and last.len > 0) last else @errorName(e);
-        return Verdict.named(.failed, cause);
-    };
-    return .ok;
-}
-
-fn clearForwardOut(out: *abi.ForwardOut, n_cap: usize) void {
-    if (out.logits.ctx != null) {
-        _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
-        out.logits = .{ .ctx = null };
-    }
-    if (out.hidden.ctx != null) {
-        _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
-        out.hidden = .{ .ctx = null };
-    }
-    if (out.captured) |cap| for (cap[0..n_cap]) |*a| if (a.ctx != null) {
-        _ = mlx.mlx_array_free(.{ .ctx = a.ctx });
-        a.* = .{ .ctx = null };
-    };
 }
 
 /// `logits` `[B, S, V]` as the table returns it: every row, or each slot's last one.

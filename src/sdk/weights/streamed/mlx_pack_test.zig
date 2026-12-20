@@ -475,8 +475,8 @@ test "mlx pack: mismatched weight/scales/biases shapes are refused by name" {
     try mlx.check(mlx.mlx_save_safetensors(file.ptr, p.map, meta));
     try testing.expectError(error.StreamedPackShape, streamed.Streamed.packBytes(testing.allocator, dir, .{ .rows = 2 }));
 
-    // Ratio-valid (32 u32/group) yet undersized against in_dim=256 (implied gs=256): openPack refuses before Metal runs.
-    if (!mlx.noGpuBackend() and !mlx.virtualGpu()) {
+    // Ratio-valid (32 u32/group) yet undersized against in_dim=256 (implied gs=256): both preflight bill and openPack refuse.
+    {
         var p2 = fixture.Pack.init(0x5bae);
         defer p2.deinit();
         const big_h: c_int = 256;
@@ -493,6 +493,9 @@ test "mlx pack: mismatched weight/scales/biases shapes are refused by name" {
         try p2.put("model.layers.0.mlp.switch_mlp.gate_proj.scales", half_s);
         try p2.put("model.layers.0.mlp.switch_mlp.gate_proj.biases", half_s);
         try mlx.check(mlx.mlx_save_safetensors(file.ptr, p2.map, meta));
-        try testing.expectError(error.StreamedPackShape, streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2));
+        try testing.expectError(error.StreamedPackShape, streamed.Streamed.packBytes(testing.allocator, dir, .{ .rows = 2 }));
+        if (!mlx.noGpuBackend() and !mlx.virtualGpu()) {
+            try testing.expectError(error.StreamedPackShape, streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2));
+        }
     }
 }

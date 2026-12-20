@@ -311,7 +311,8 @@ pub fn moeTensorParallel(self: *Trunk, tp: abi.DistOps, x: mlx.mlx_array, mw: *c
     return .{ .ctx = out.ctx };
 }
 
-pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx.mlx_array, mw: *const MoeMlpWeights, router_override: ?mlx.mlx_array, skip_shared: bool) !mlx.mlx_array {
+pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx.mlx_array, mw_in: *const MoeMlpWeights, router_override: ?mlx.mlx_array, skip_shared: bool) !mlx.mlx_array {
+    var mw = mw_in;
     const cfg = &self.config;
     // DIAGNOSTIC (diag dispatch-probe=N): inject N extra small
     // elementwise kernels per MoE layer and read the slope. Multiplying by
@@ -372,8 +373,9 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     defer if (shared_down) |sd| {
         _ = mlx.mlx_array_free(sd);
     };
-    var inds = routed.inds;
-    defer _ = mlx.mlx_array_free(inds);
+    var owned_inds = routed.inds;
+    defer _ = mlx.mlx_array_free(owned_inds);
+    var inds = owned_inds;
     var norm_scores = routed.norm_scores;
     defer _ = mlx.mlx_array_free(norm_scores);
     if (qwen4Standin().moe_router) {
@@ -389,8 +391,9 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         try mlx.check(mlx.mlx_contiguous(&fixed_c, fixed, false, self.s));
         _ = mlx.mlx_array_free(fixed);
         try mlx.check(mlx.mlx_array_eval(fixed_c));
-        _ = mlx.mlx_array_free(inds);
-        inds = fixed_c;
+        _ = mlx.mlx_array_free(owned_inds);
+        owned_inds = fixed_c;
+        inds = owned_inds;
         const ssh = mlx.getShape(norm_scores);
         var uni = mlx.mlx_array_new();
         const one_k = try scalarOf(1.0 / @as(f32, @floatFromInt(k)), mlx.mlx_array_dtype(norm_scores), self.s);
@@ -427,92 +430,31 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         norm_scores = scaled_scores;
     }
 
-    // Streamed routed experts (`stream_experts` setting): single-token decode and Qwen4's fused rows arm fetch a
-    // compact slot bank and run Qwen4's exact resident kernels (2..8-bit `moe_affine4`, fused shared-expert tails,
-    // merged `[N, S]` verify rows) for bit-for-bit parity; wider calls delegate to `forwardRoutedStreamed`.
+    // Streamed routed experts (`stream_experts`): fetch the call's compact slot bank and fall into the resident
+    // dispatch below; wider calls exceeding one fetch delegate to `forwardRoutedStreamed`.
+    var sw_mw: MoeMlpWeights = undefined;
+    var cb_g = ops.Graph.init(self.allocator, self.s);
+    defer cb_g.deinit();
     if (streamed_mw) |sm| {
-        const x_shape = mlx.getShape(expert_x);
-        const B = x_shape[0];
-        const S = x_shape[1];
-        const D = x_shape[x_shape.len - 1];
-        const inds_shape = mlx.getShape(inds);
-        const K = inds_shape[inds_shape.len - 1];
-        const clamped = (swigluClampLimit(self.config.swiglu_limit, self.config.swiglu_clamp) orelse 1) != 0;
-        const gate_qp = sm.gate.qp;
-        const up_qp = sm.up.qp;
-        const down_qp = sm.down.qp;
-        const one_row = B * S == 1;
-        const rows_eligible = qwen4MoeRowsArm(B, S, K, clamped) and useGatherQmvDecode(self, gate_qp, up_qp) and gatherQmvDownReduceRowsEligible(self.config.hidden_act, gate_qp, up_qp, down_qp, D);
-        if (one_row or rows_eligible) {
-            var cb_g = ops.Graph.init(self.allocator, self.s);
-            defer cb_g.deinit();
-            if (try moe_block.fetchCallBank(sm, &cb_g, inds)) |cb| {
-                var sw_mw = mw.*;
-                sw_mw.switch_gate_w = cb.banks[0].w;
-                sw_mw.switch_gate_s = cb.banks[0].s;
-                sw_mw.switch_gate_b = cb.banks[0].b;
-                sw_mw.switch_up_w = cb.banks[1].w;
-                sw_mw.switch_up_s = cb.banks[1].s;
-                sw_mw.switch_up_b = cb.banks[1].b;
-                sw_mw.switch_down_w = cb.banks[2].w;
-                sw_mw.switch_down_s = cb.banks[2].s;
-                sw_mw.switch_down_b = cb.banks[2].b;
-                sw_mw.bank_views = null;
-                sw_mw.streamed_layer = null;
-                var down_out = mlx.mlx_array_new();
-                var keep_down = false;
-                defer if (!keep_down) {
-                    _ = mlx.mlx_array_free(down_out);
-                };
-                var moe_reduced = false;
-                var shared_fused = false;
-                var handled = false;
-                const a4_shared: ?moe_affine4.Shared = if (one_row) if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null else null;
-                if (one_row and affine4Eligible(self.config, gate_qp, up_qp, down_qp) and
-                    try self.moeAffine4Decode(&down_out, expert_x, cb.inds, norm_scores, &sw_mw, gate_qp.group_size, a4_shared, null))
-                {
-                    moe_reduced = true;
-                    shared_fused = a4_shared != null;
-                    handled = true;
-                } else if (rows_eligible and
-                    try self.moeDecodeGatherQmvRows(&down_out, expert_x, cb.inds, norm_scores, &moe_reduced, &sw_mw, gate_qp, up_qp, down_qp, D, K, B, S, if (shared_down) |sd| .{ .down = sd, .logit = routed.gate_logit } else null))
-                {
-                    gather_qmv_rows.moeStats().moe_rows_fused_layers +%= 1;
-                    shared_fused = shared_down != null;
-                    handled = true;
-                } else if (one_row and useGatherQmvDecode(self, gate_qp, up_qp) and
-                    try self.moeDecodeGatherQmv(&down_out, expert_x, cb.inds, norm_scores, &moe_reduced, &sw_mw, gate_qp, up_qp, down_qp, D, K, B, S))
-                {
-                    handled = true;
-                }
-                if (handled and moe_reduced) {
-                    if (skip_shared or shared_fused or mw.shared_expert_gate_w == null or qwen4Standin().moe_shared) {
-                        keep_down = true;
-                        return down_out;
-                    }
-                    if (shared_down) |sd| {
-                        var gl3 = mlx.mlx_array_new();
-                        defer _ = mlx.mlx_array_free(gl3);
-                        try mlx.check(mlx.mlx_reshape(&gl3, routed.gate_logit, &.{ x_shape[0], x_shape[1], 1 }, 3, self.s));
-                        return self.moeSharedGateTail(down_out, gl3, sd);
-                    }
-                    return self.moeAddGatedShared(down_out, expert_x, mw, null);
-                }
-                try self.evalAndSettleStreamed(&.{});
-            }
+        if (try moe_block.fetchCallBank(sm, &cb_g, inds)) |cb| {
+            sw_mw = mw.*;
+            sw_mw.switch_gate_w = cb.banks[0].w;
+            sw_mw.switch_gate_s = cb.banks[0].s;
+            sw_mw.switch_gate_b = cb.banks[0].b;
+            sw_mw.switch_up_w = cb.banks[1].w;
+            sw_mw.switch_up_s = cb.banks[1].s;
+            sw_mw.switch_up_b = cb.banks[1].b;
+            sw_mw.switch_down_w = cb.banks[2].w;
+            sw_mw.switch_down_s = cb.banks[2].s;
+            sw_mw.switch_down_b = cb.banks[2].b;
+            sw_mw.bank_views = null;
+            sw_mw.streamed_layer = null;
+            mw = &sw_mw;
+            inds = cb.inds;
+        } else {
+            const y = try moe_block.forwardRoutedStreamed(sm, self.allocator, self.s, expert_x, inds, norm_scores);
+            return finishMoeShared(self, y, expert_x, mw, shared_down, routed.gate_logit, skip_shared, false);
         }
-        const y = try moe_block.forwardRoutedStreamed(sm, self.allocator, self.s, expert_x, inds, norm_scores);
-        if (skip_shared) return y;
-        if (mw.shared_expert_gate_w == null or qwen4Standin().moe_shared) return y;
-        defer _ = mlx.mlx_array_free(y);
-        if (shared_down) |sd| {
-            const xsh = mlx.getShape(expert_x);
-            var gl3 = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(gl3);
-            try mlx.check(mlx.mlx_reshape(&gl3, routed.gate_logit, &.{ xsh[0], xsh[1], 1 }, 3, self.s));
-            return self.moeSharedGateTail(y, gl3, sd);
-        }
-        return self.moeAddGatedShared(y, expert_x, mw, null);
     }
 
     // The outside quant plugin's banks, where it loaded the block's.
@@ -528,13 +470,15 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     // (and, with non-affine modes, group size + mode) per weight — resolve
     // each individually. gate/up consume the hidden dim; down consumes the
     // expert intermediate dim.
-    const gate_qp = self.quantParamsHinted(mw.switch_gate_w, mw.switch_gate_s, lastDim(expert_x));
-    const up_qp = self.quantParamsHinted(mw.switch_up_w, mw.switch_up_s, lastDim(expert_x));
+    const gate_qp = if (streamed_mw) |sm| sm.gate.qp else self.quantParamsHinted(mw.switch_gate_w, mw.switch_gate_s, lastDim(expert_x));
+    const up_qp = if (streamed_mw) |sm| sm.up.qp else self.quantParamsHinted(mw.switch_up_w, mw.switch_up_s, lastDim(expert_x));
     // down consumes what gate emits: its rows, not the config's width (a tensor-parallel rank's trunk holds half,
     // the MTP head every row).
-    const gsh = mlx.getShape(mw.switch_gate_w);
-    const inter: ?u32 = if (gsh.len == 3 and gsh[1] > 0) @intCast(gsh[1]) else if (cfg.moe_intermediate_size > 0) cfg.moe_intermediate_size else null;
-    const down_qp = self.quantParamsHinted(mw.switch_down_w, mw.switch_down_s, inter);
+    const down_qp = if (streamed_mw) |sm| sm.down.qp else blk: {
+        const gsh = mlx.getShape(mw.switch_gate_w);
+        const inter: ?u32 = if (gsh.len == 3 and gsh[1] > 0) @intCast(gsh[1]) else if (cfg.moe_intermediate_size > 0) cfg.moe_intermediate_size else null;
+        break :blk self.quantParamsHinted(mw.switch_down_w, mw.switch_down_s, inter);
+    };
     // Expert computation. Two paths:
     //
     //   Decode (S=1): per-expert gather_qmm with `rhs_indices=inds` shape
@@ -615,13 +559,14 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         try mlx.check(mlx.mlx_reshape(&flat_inds, inds, &flat_shape, 1, self.s));
 
         const verify_route = self.verifyFeatureEnabled(.routing, skip_shared, B, S);
+        const route_experts: c_int = if (streamed_mw != null) mlx.getShape(mw.switch_gate_w)[0] else @intCast(cfg.num_experts);
         const route_pack = if (verify_route)
             try verifyRoutePack(self.s, flat_inds, K)
         else if (B * S > 8 and (!self.spec_capture_ssm or B >= 2))
-            (try moeBatchedRoutePack(self.s, flat_inds, K, @intCast(cfg.num_experts))) orelse
-                try moePrefillRoutePack(self.s, flat_inds, K, @intCast(cfg.num_experts))
+            (try moeBatchedRoutePack(self.s, flat_inds, K, route_experts)) orelse
+                try moePrefillRoutePack(self.s, flat_inds, K, route_experts)
         else
-            try moePrefillRoutePack(self.s, flat_inds, K, @intCast(cfg.num_experts));
+            try moePrefillRoutePack(self.s, flat_inds, K, route_experts);
         var shared_tiles: ?gather_qmm_nax.Tiles = if (route_pack) |packed_rows| packed_rows.tiles else null;
         var shared_tiles_bm: c_int = if (shared_tiles != null) 32 else 0;
         defer if (shared_tiles) |t| t.deinit();
@@ -696,11 +641,12 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         }
         const nax_available = verifyQmmNaxAvailable();
         const gate_experts = mlx.getShape(mw.switch_gate_w)[0];
-        const row_block = total_inds >= 16 and gate_experts > 0 and @divTrunc(total_inds, gate_experts) >= 4;
+        const heuristic_experts: c_int = if (streamed_mw != null) @intCast(cfg.num_experts) else gate_experts;
+        const row_block = total_inds >= 16 and heuristic_experts > 0 and @divTrunc(total_inds, heuristic_experts) >= 4;
         // Batched decode and batched verify (B >= 2) at 0.25..4 rows/expert (M >= 128): MLX's stock
         // gather_qmm falls back to per-row gather_qmv, whereas sortedGateUpPrompt + sortedGatherPrompt
         // read each active expert once; solo verify (B == 1) keeps its own verified path.
-        const nax_prompt_batched = moeNaxPromptBatched(self.spec_capture_ssm, B, row_block, total_inds, gate_experts);
+        const nax_prompt_batched = moeNaxPromptBatched(self.spec_capture_ssm, B, row_block, total_inds, heuristic_experts);
         if (fused_act == null and input_view == null and !self.verifyFeatureEnabled(.routing, skip_shared, B, S) and
             (row_block or nax_prompt_batched) and nax_available and gate_qp.mode == up_qp.mode and (gate_qp.mode == .affine or gate_qp.mode.isFp4()))
         {
@@ -971,17 +917,20 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         try mlx.check(mlx.mlx_sum_axis(&expert_sum, weighted, -2, false, self.s)); // [B, S, hidden]
     }
 
-    if (skip_shared or shared_fused) return expert_sum;
+    return finishMoeShared(self, expert_sum, expert_x, mw, shared_down, routed.gate_logit, skip_shared, shared_fused);
+}
 
-    if (mw.shared_expert_gate_w == null or qwen4Standin().moe_shared) return expert_sum;
-    defer _ = mlx.mlx_array_free(expert_sum);
+fn finishMoeShared(self: *Trunk, routed_sum: mlx.mlx_array, expert_x: mlx.mlx_array, mw: *const MoeMlpWeights, shared_down: ?mlx.mlx_array, gate_logit: mlx.mlx_array, skip_shared: bool, shared_fused: bool) !mlx.mlx_array {
+    if (skip_shared or shared_fused or mw.shared_expert_gate_w == null or qwen4Standin().moe_shared) return routed_sum;
+    defer _ = mlx.mlx_array_free(routed_sum);
     if (shared_down) |sd| {
+        const xsh = mlx.getShape(expert_x);
         var gl3 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(gl3);
-        try mlx.check(mlx.mlx_reshape(&gl3, routed.gate_logit, &.{ B, S, 1 }, 3, self.s));
-        return self.moeSharedGateTail(expert_sum, gl3, sd);
+        try mlx.check(mlx.mlx_reshape(&gl3, gate_logit, &.{ xsh[0], xsh[1], 1 }, 3, self.s));
+        return self.moeSharedGateTail(routed_sum, gl3, sd);
     }
-    return self.moeAddGatedShared(expert_sum, expert_x, mw, null);
+    return self.moeAddGatedShared(routed_sum, expert_x, mw, null);
 }
 
 /// Decode-width MoE expert compute through the in-place gather-qmv kernel
