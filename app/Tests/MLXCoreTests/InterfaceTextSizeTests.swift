@@ -1,3 +1,4 @@
+import AppKit
 import XCTest
 @testable import MLXCore
 
