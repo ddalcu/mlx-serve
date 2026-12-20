@@ -56,10 +56,11 @@ pub fn companyStreak(streak: u8, has_company: bool) u8 {
 
 /// Spec modes that give way to the batched group once a slot has company: DSpark unless a slot it can share a
 /// group round with is among it (`dspark_company`), DFlash on a sparse target (its wide verify reads every expert
-/// the block routes to), PLD on CUDA. A dense DFlash slot yields only to a crowd (`crowd` others): below it the
-/// yielded slot ticks plain beside the MTP verify group instead of inside it, which costs everyone a forward.
-pub fn yieldsToCompany(mode: SpecTickMode, cuda: bool, sparse_target: bool, others: usize, crowd: usize, dspark_company: bool) bool {
-    return (mode == .dspark and !dspark_company) or (mode == .dflash and (sparse_target or others >= crowd)) or (mode == .pld and cuda);
+/// the block routes to), PLD (its serial verify round stalls the batched tick, and pays only past N+1 accepted). A
+/// dense DFlash slot yields only to a crowd (`crowd` others): below it the yielded slot ticks plain beside the MTP
+/// verify group instead of inside it, which costs everyone a forward.
+pub fn yieldsToCompany(mode: SpecTickMode, sparse_target: bool, others: usize, crowd: usize, dspark_company: bool) bool {
+    return (mode == .dspark and !dspark_company) or (mode == .dflash and (sparse_target or others >= crowd)) or mode == .pld;
 }
 
 const Company = struct { others: usize = 0, dspark: bool = false };
@@ -98,7 +99,7 @@ pub fn specYieldTick(active: []const *Slot) void {
         if (s.model.transformer) |t| if (native_group.slotGroupable(s) and company.others + 1 > plugin_driver.nativeGroupWidth(t)) {
             company.dspark = false;
         };
-        if (!yieldsToCompany(mode, mlx.cudaAvailable(), s.model.config.?.isMoe(), company.others, mtpCrowdThresholdFor(s), company.dspark)) {
+        if (!yieldsToCompany(mode, s.model.config.?.isMoe(), company.others, mtpCrowdThresholdFor(s), company.dspark)) {
             s.company_ticks = 0;
             continue;
         }
@@ -1001,28 +1002,26 @@ test "companyStreak: only consecutive ticks with company count" {
     try testing.expectEqual(@as(u8, 0), companyStreak(1, false));
 }
 
-test "yieldsToCompany: DSpark and sparse-target DFlash everywhere, PLD only on CUDA" {
-    try testing.expect(yieldsToCompany(.dspark, false, false, 1, 5, false));
-    try testing.expect(yieldsToCompany(.dspark, true, true, 1, 5, false));
-    try testing.expect(yieldsToCompany(.dflash, false, true, 1, 5, false));
-    try testing.expect(yieldsToCompany(.dflash, true, true, 1, 5, false));
-    try testing.expect(yieldsToCompany(.pld, true, false, 1, 5, false));
-    try testing.expect(!yieldsToCompany(.pld, false, false, 1, 5, false));
-    for ([_]SpecTickMode{ .mtp, .drafter, .regular }) |m| try testing.expect(!yieldsToCompany(m, true, true, 9, 5, false));
+test "yieldsToCompany: DSpark, sparse-target DFlash and PLD yield to any company" {
+    try testing.expect(yieldsToCompany(.dspark, false, 1, 5, false));
+    try testing.expect(yieldsToCompany(.dspark, true, 1, 5, false));
+    try testing.expect(yieldsToCompany(.dflash, true, 1, 5, false));
+    try testing.expect(yieldsToCompany(.pld, false, 1, 5, false));
+    for ([_]SpecTickMode{ .mtp, .drafter, .regular }) |m| try testing.expect(!yieldsToCompany(m, true, 9, 5, false));
 }
 
 test "yieldsToCompany: a dense DFlash slot keeps speculating until the others are a crowd" {
-    try testing.expect(!yieldsToCompany(.dflash, false, false, 1, 5, false));
-    try testing.expect(!yieldsToCompany(.dflash, true, false, 4, 5, false));
-    try testing.expect(yieldsToCompany(.dflash, false, false, 5, 5, false));
-    try testing.expect(yieldsToCompany(.dflash, false, false, 7, 5, false));
+    try testing.expect(!yieldsToCompany(.dflash, false, 1, 5, false));
+    try testing.expect(!yieldsToCompany(.dflash, false, 4, 5, false));
+    try testing.expect(yieldsToCompany(.dflash, false, 5, 5, false));
+    try testing.expect(yieldsToCompany(.dflash, false, 7, 5, false));
 }
 
 test "yieldsToCompany: a DSpark slot keeps drafting beside a slot it can group with, and yields to any other company" {
-    try testing.expect(!yieldsToCompany(.dspark, false, true, 1, 5, true));
-    try testing.expect(!yieldsToCompany(.dspark, false, true, 9, 5, true));
-    try testing.expect(yieldsToCompany(.dspark, false, true, 3, 5, false));
-    try testing.expect(yieldsToCompany(.dflash, false, true, 1, 5, true));
+    try testing.expect(!yieldsToCompany(.dspark, true, 1, 5, true));
+    try testing.expect(!yieldsToCompany(.dspark, true, 9, 5, true));
+    try testing.expect(yieldsToCompany(.dspark, true, 3, 5, false));
+    try testing.expect(yieldsToCompany(.dflash, true, 1, 5, true));
 }
 
 test "modelCompany: only another slot on the same model that can join its group round is DSpark company" {
