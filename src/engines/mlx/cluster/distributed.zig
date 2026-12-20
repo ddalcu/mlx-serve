@@ -2763,7 +2763,9 @@ pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
     const tokens = f.tokens.slice();
     const n = ids.len;
     if (n == 0 or f.positions.len != n or f.rows == 0 or tokens.len != n * f.rows) return error.DistBadMessage;
+    // Workers infer hidden output from the logits mode and never receive layer captures.
     if (self.tensor_slots != 0 and (f.mode == .verify or f.media.ctx != null or f.mrope.ctx != null or
+        f.capture_layers.len != 0 or f.want_hidden != (f.logits == .none) or
         f.embeds.ctx != null or f.mask_add.ctx != null or f.ablation != null or f.adapter_id != 0 or f.glp))
         return error.PluginForwardUnsupported;
     if (f.mode == .batched_rows) {
@@ -4766,6 +4768,7 @@ test "dist: plugin tensor batch preserves slot order and frees each generation b
             get(ctx).freed += 1;
         }
         fn forward(ctx: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            if (f.want_hidden and f.logits != .none) return .refuse(.unsupported, "no hidden rows with logits");
             if (f.mode == .decode and !f.prefill) return .refuse(.failed, "lost prompt tail");
             if (f.mode == .batched_rows) {
                 if (!std.mem.eql(u32, f.slots.slice(), &.{ 3, 1, 2 }) or !std.mem.eql(u32, f.positions.slice(), &.{ 1, 3, 2 }) or
@@ -4813,7 +4816,11 @@ test "dist: plugin tensor batch preserves slot order and frees each generation b
         }
         try std.testing.expectEqual(3, fixture.worker.states.count());
         if (cycle == 0) {
-            const rows = try plugin_driver.forwardBatched(&xfm, &bound, &.{ 9, 7, 8 }, &.{ &ctx[2], &ctx[0], &ctx[1] }, &.{ 1, 3, 2 }, null);
+            const order = [_]*ForwardCtx{ &ctx[2], &ctx[0], &ctx[1] };
+            var hidden: ?[]mlx.mlx_array = null;
+            try std.testing.expectError(error.PluginForwardUnsupported, plugin_driver.forwardBatched(&xfm, &bound, &.{ 9, 7, 8 }, &order, &.{ 1, 3, 2 }, &hidden));
+            try std.testing.expectEqual(0, fixture.batches);
+            const rows = try plugin_driver.forwardBatched(&xfm, &bound, &.{ 9, 7, 8 }, &order, &.{ 1, 3, 2 }, null);
             defer {
                 for (rows) |r| _ = mlx.mlx_array_free(r);
                 std.testing.allocator.free(rows);
@@ -4826,4 +4833,86 @@ test "dist: plugin tensor batch preserves slot order and frees each generation b
     }
     try std.testing.expectEqual(2 + 16 * 3 * 2, fixture.freed);
     try std.testing.expectError(error.DistBadMessage, fixture.worker.state(1, 0));
+}
+
+test "dist: plugin tensor batch refuses layer capture before rank one waits in a sum" {
+    const Pair = struct {
+        worker: TensorWorker,
+        step: ?Msg = null,
+
+        const Rank = struct { id: u32, host_sum: *std.Io.Event };
+        const vt: wire.Link.VTable = .{ .send_op = send, .send_now = undefined, .recv_op = undefined, .recv_now = undefined };
+        fn send(ctx: *const anyopaque, m: Msg, dst: u32) !void {
+            const pair: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
+            try std.testing.expectEqual(1, dst);
+            if (m[0] == OP_PLUGIN_TP_SELECT) return pair.worker.handle(m, &.{});
+            // Deliver the queued step after rank zero has either joined the sum or refused.
+            pair.step = m;
+        }
+        fn forward(ctx: *anyopaque, f: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const rank: *const Rank = @ptrCast(@alignCast(ctx));
+            if (f.capture_layers.len != 0) return .refuse(.unsupported, "no layer capture");
+            if (rank.id == 0) {
+                rank.host_sum.set(std.testing.io);
+            } else {
+                rank.host_sum.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }) catch |err| {
+                    std.debug.print("rank one waiting for rank zero in the first sum: {t}\n", .{err});
+                    return .refuse(.failed, "rank one timed out in the first sum");
+                };
+            }
+            return .ok;
+        }
+    };
+    var table: abi.ModelTable = undefined;
+    table.forward = &Pair.forward;
+    table.release_slot = null;
+    table.name = .of("pair");
+    var sum: std.Io.Event = .unset;
+    var rank0: Pair.Rank = .{ .id = 0, .host_sum = &sum };
+    var rank1: Pair.Rank = .{ .id = 1, .host_sum = &sum };
+    const bound: plugin_driver.Bound = .{ .table = &table, .model = &rank0 };
+    const worker_bound: plugin_driver.Bound = .{ .table = &table, .model = &rank1 };
+    var kv = try KVCache.init(std.testing.allocator, 1);
+    defer kv.deinit();
+    var pair: Pair = .{ .worker = .{
+        .allocator = std.testing.allocator,
+        .config = &.{},
+        .bound = &worker_bound,
+        .s = mlx.mlx_default_cpu_stream_new(),
+        .base = .{ .kv = &kv },
+        .limit = 2,
+    } };
+    defer _ = mlx.mlx_stream_free(pair.worker.s);
+    defer pair.worker.deinit();
+    var host: Peer = .{
+        .mode = .tensor,
+        .link = undefined,
+        .model = "",
+        .split = null,
+        .ready = true,
+        .tensor_slots = 2,
+        .split_link = .{ .vt = &Pair.vt, .ctx = &pair, .rank = 0, .size = 2 },
+    };
+    var f: abi.Forward = .{
+        .mode = .prefill,
+        .rows = 1,
+        .tokens = .of(&.{5}),
+        .slots = .of(&.{1}),
+        .positions = .of(&.{0}),
+        .caches = .of(&.{pair.worker.base.handle()}),
+        .capture_layers = .of(&.{0}),
+    };
+    var captured = [_]abi.Array{.{}};
+    var out: abi.ForwardOut = .{ .captured = &captured };
+    const result = plugin_driver.callTensor(&bound, &host, &f, &out, &captured);
+    if (pair.step) |step| try pair.worker.handle(step, &.{});
+    try std.testing.expectError(error.PluginForwardUnsupported, result);
+    try std.testing.expect(pair.step == null and pair.worker.selected == 0 and host.ready and !host.failed);
+
+    f.capture_layers = .{};
+    f.logits = .none;
+    f.want_hidden = true;
+    try plugin_driver.callTensor(&bound, &host, &f, &out, &.{});
+    try pair.worker.handle(pair.step.?, &.{});
+    try std.testing.expectEqual(1, pair.worker.states.get(1).?.pos);
 }
