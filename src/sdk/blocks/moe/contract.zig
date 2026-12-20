@@ -3147,20 +3147,23 @@ fn registerInt8(set: *kc.Set) !void {
     };
 }
 
-pub fn register(set: *kc.Set) !void {
-    // Gates 1-4 require the Metal rig, so CUDA can register only launch limits here.
-    // The CUDA mat-vec shares only the expert range and fits even at the register limit.
-    const cuda = @import("moe_prefill_cuda.zig");
-    const tail = kc.limits.CudaLaunch{ .name = "msv_moe_prefill_affine", .threads = cuda.THREADS };
+// Both launches share the expert range and fit even at the register limit.
+fn checkCudaLaunch(set: *kc.Set, launch: kc.limits.CudaLaunch, sm: kc.limits.Sm) !void {
     var issues: std.ArrayList(u8) = .empty;
     defer issues.deinit(set.a);
-    for (cuda.tail_targets) |target| {
-        const sm = kc.limits.target(@intCast(target)).?;
-        if (try kc.limits.cuda(tail, .{ .regs = sm.regs_thread, .static = @sizeOf([2]c_int) }, sm, &issues, set.a) != 0) {
-            std.debug.print("{s}", .{issues.items});
-            return error.CudaLaunchLimit;
-        }
+    if (try kc.limits.cuda(launch, .{ .regs = sm.regs_thread, .static = @sizeOf([2]c_int) }, sm, &issues, set.a) != 0) {
+        std.debug.print("{s}", .{issues.items});
+        return error.CudaLaunchLimit;
     }
+}
+
+pub fn register(set: *kc.Set) !void {
+    // Gates 1-4 require the Metal rig, so CUDA can register only launch limits here.
+    const cuda = @import("moe_prefill_cuda.zig");
+    const tail = kc.limits.CudaLaunch{ .name = "msv_moe_prefill_affine", .threads = cuda.THREADS };
+    for (cuda.tail_targets) |target| try checkCudaLaunch(set, tail, kc.limits.target(@intCast(target)).?);
+    const mx = kc.limits.CudaLaunch{ .name = "msv_moe_prefill_mxfp4", .threads = cuda.THREADS, .dynamic = comptime cuda.sharedBytes(), .opt_in = true };
+    for (kc.limits.sms) |sm| try checkCudaLaunch(set, mx, sm);
 
     try registerGathers(set);
     try registerFp4(set);

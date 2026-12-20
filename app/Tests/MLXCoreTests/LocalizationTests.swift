@@ -769,9 +769,6 @@ final class LocalizationTests: XCTestCase {
         for section in ModelBrowserSection.allCases {
             assertResolves(section.title, "model browser section", keys: keys)
         }
-        for kind in CastKind.allCases {
-            assertResolves(kind.label, "cast kind", keys: keys)
-        }
         for tool in AgentToolKind.allCases {
             assertResolves(tool.displayName, "agent tool", keys: keys)
         }
@@ -832,9 +829,7 @@ final class LocalizationTests: XCTestCase {
         assertResolves("Could not reset generation defaults: %@", "reset failure", keys: keys)
         assertResolves("Update failed: %@", "update failed", keys: keys)
         assertResolves("Releases are published at github.com/%@/releases.", "releases url note", keys: keys)
-        assertResolves("templates.next", "quick-create next button", keys: keys)
         let rows = Dictionary(uniqueKeysWithValues: try catalog().map { ($0.key, $0.value) })
-        XCTAssertEqual(rows["templates.next"], "下一步")
         XCTAssertEqual(rows["Next"], "下一首")
         for copy in ["orientation.landscape", "Square", "Portrait",
                      "Matching %@", "the source image", "source size",

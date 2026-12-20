@@ -683,6 +683,11 @@ pub const ModelConfig = struct {
     mv_rope_theta: f64 = 10000.0,
     mv_max_image_tokens: u32 = 0, // processor cap, in MERGED tokens
     mv_full_attn: [MAX_VISION_LAYERS]bool = @splat(false),
+    /// 1.5+ (`use_ij_pos_encoding`): the learned position table is sampled `meshgrid(..., indexing="ij")`. 1.0 sampled
+    /// it "xy", so its patch (h, w) grid reads the table as a (w, h) grid (transformers' `grid_thw[:, [0, 2, 1]]`).
+    mv_ij_pos: bool = false,
+    /// 1.5+ video: frames pool `sqrt(ratio)` x `sqrt(ratio)` patches before the merge (1 = no pooling).
+    mv_video_compression: u32 = 1,
     // LFM2-VL vision (src/plugins/lfm2/vision.zig). The tower's geometry comes from the
     // generic vision_* fields above (it is a stock SigLIP2); these are LFM2-VL's
     // own wrapper — the projector, and the NaFlex processor's token budget.
@@ -3053,6 +3058,12 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
                     if (v == .integer) config.mv_pos_side = try jsonU32(v);
                 }
                 if (jsonField(vc, "layer_norm_eps")) |v| config.mv_ln_eps = try jsonFloat(v);
+                if (jsonField(vc, "use_ij_pos_encoding")) |v| {
+                    if (v == .bool) config.mv_ij_pos = v.bool;
+                }
+                if (jsonField(vc, "video_compression_ratio")) |v| {
+                    if (v == .integer) config.mv_video_compression = try jsonU32(v);
+                }
                 if (jsonField(vc, "rope_parameters")) |rp| {
                     if (rp == .object) {
                         if (jsonField(rp.object, "rope_theta")) |v| config.mv_rope_theta = try jsonFloat(v);
@@ -5353,6 +5364,7 @@ pub const shouldKeepWeightKey = weights_load.shouldKeepWeightKey;
 // ── Tests ──
 
 const testing = std.testing;
+const expectConfigError = @import("../testing/expect.zig").expectError;
 
 test "ModelConfig defaults" {
     const config = ModelConfig{};
@@ -6723,9 +6735,9 @@ test "ModelConfig: glm5_next refuses what it does not serve, by name" {
     for ([_][]const u8{ "\"shared\", \"full\"", "\"full\", \"shared\"" }) |types| {
         var buf: [256]u8 = undefined;
         const body = try std.fmt.bufPrint(&buf, "{{\"model_type\": \"glm5_next_text\", \"num_hidden_layers\": 2, \"kv_lora_rank\": 64, \"indexer_types\": [{s}]}}", .{types});
-        try testing.expectError(error.UnsupportedGlm5Config, parseConfigFromJson(testing.allocator, body));
+        try expectConfigError(error.UnsupportedGlm5Config, parseConfigFromJson(testing.allocator, body));
     }
-    try testing.expectError(error.UnsupportedGlm5Config, parseConfigFromJson(testing.allocator, "{\"model_type\": \"glm5_next_text\", \"num_hidden_layers\": 2, \"kv_lora_rank\": 64, \"qk_rope_head_dim\": 64}"));
+    try expectConfigError(error.UnsupportedGlm5Config, parseConfigFromJson(testing.allocator, "{\"model_type\": \"glm5_next_text\", \"num_hidden_layers\": 2, \"kv_lora_rank\": 64, \"qk_rope_head_dim\": 64}"));
 }
 
 test "indexOwners: the index names the shard a duplicated tensor loads from, an absent shard claims nothing" {
@@ -7079,6 +7091,25 @@ test "ModelConfig parses the muse_glimmer vision tower (own key spellings, windo
     try testing.expectEqual(@as(u32, 200092), config.image_token_id);
     try testing.expectEqual(@as(u32, 200080), config.boi_token_id);
     try testing.expectEqual(@as(u32, 200081), config.eoi_token_id);
+    // 1.0 ships neither key: the table is read "xy" and frames are not pooled.
+    try testing.expect(!config.mv_ij_pos);
+    try testing.expectEqual(@as(u32, 1), config.mv_video_compression);
+}
+
+test "ModelConfig reads Muse-Glimmer 1.5's vision keys (ij position table, video pooling)" {
+    const json =
+        \\{"model_type": "muse_glimmer", "image_token_id": 200092, "projector_hidden_size": 4096,
+        \\ "text_config": {"model_type": "muse_glimmer_text", "hidden_size": 6656, "head_dim": 128,
+        \\                 "num_attention_heads": 32, "num_key_value_heads": 2, "rms_norm_eps": 1e-05},
+        \\ "vision_config": {"model_type": "muse_glimmer_vision", "hidden_size": 1536, "intermediate_size": 8960,
+        \\   "layer_types": ["window_attention", "full_attention"], "merge_size": 2, "num_attention_heads": 16,
+        \\   "num_hidden_layers": 2, "patch_size": 14, "patch_temporal": 2, "pos_emb_height": 32, "pos_emb_width": 32,
+        \\   "use_ij_pos_encoding": true, "video_compression_ratio": 4}}
+    ;
+    const config = try parseConfigFromJson(testing.allocator, json);
+    try testing.expect(config.muse_vision);
+    try testing.expect(config.mv_ij_pos);
+    try testing.expectEqual(@as(u32, 4), config.mv_video_compression);
 }
 
 test "ModelConfig muse_glimmer_text flat sibling collapses onto muse_glimmer with bare prefix" {
@@ -7388,7 +7419,7 @@ test "ModelConfig deepseek_v41: shapes the forward does not implement are refuse
         const json = try std.mem.replaceOwned(u8, testing.allocator, dsv41_release_config, c.from, c.to);
         defer testing.allocator.free(json);
         try testing.expect(!std.mem.eql(u8, json, dsv41_release_config));
-        testing.expectError(error.UnsupportedDsv41Config, parseConfigFromJson(testing.allocator, json)) catch |e| {
+        expectConfigError(error.UnsupportedDsv41Config, parseConfigFromJson(testing.allocator, json)) catch |e| {
             std.debug.print("not refused: {s} -> {s}\n", .{ c.from, c.to });
             return e;
         };
@@ -7460,7 +7491,7 @@ test "ModelConfig deepseek_v4: the superseded PREVIEW checkpoint is rejected" {
         \\  "bos_token_id": 0, "eos_token_id": 1
         \\}
     ;
-    try testing.expectError(error.UnsupportedDsv4Config, parseConfigFromJson(allocator, json));
+    try expectConfigError(error.UnsupportedDsv4Config, parseConfigFromJson(allocator, json));
 }
 
 test "ModelConfig deepseek_v4 rejects unsupported scoring/shared-expert shapes" {
@@ -7474,7 +7505,7 @@ test "ModelConfig deepseek_v4 rejects unsupported scoring/shared-expert shapes" 
         \\ "n_shared_experts": 1, "moe_intermediate_size": 2048,
         \\ "scoring_func": "softmax", "topk_method": "noaux_tc"}
     ;
-    try testing.expectError(error.UnsupportedDsv4Config, parseConfigFromJson(testing.allocator, bad_scoring));
+    try expectConfigError(error.UnsupportedDsv4Config, parseConfigFromJson(testing.allocator, bad_scoring));
     const bad_shared =
         \\{"model_type": "deepseek_v4", "hidden_size": 4096, "num_hidden_layers": 43,
         \\ "num_attention_heads": 64, "num_key_value_heads": 1, "head_dim": 512,
@@ -7482,7 +7513,7 @@ test "ModelConfig deepseek_v4 rejects unsupported scoring/shared-expert shapes" 
         \\ "n_shared_experts": 2, "moe_intermediate_size": 2048,
         \\ "scoring_func": "sqrtsoftplus", "topk_method": "noaux_tc"}
     ;
-    try testing.expectError(error.UnsupportedDsv4Config, parseConfigFromJson(testing.allocator, bad_shared));
+    try expectConfigError(error.UnsupportedDsv4Config, parseConfigFromJson(testing.allocator, bad_shared));
 }
 
 test "ModelConfig: use_bidirectional_attention marks an embedding encoder (EmbeddingGemma, issue #79)" {
@@ -7715,7 +7746,7 @@ test "ModelConfig: embedding_gemma2 refuses per-layer geometry it does not model
     for (cases) |c| {
         const json = try std.mem.replaceOwned(u8, testing.allocator, embedding_gemma2_config_json, c.from, c.to);
         defer testing.allocator.free(json);
-        try testing.expectError(error.UnsupportedLayerGeometry, parseConfigFromJson(testing.allocator, json));
+        try expectConfigError(error.UnsupportedLayerGeometry, parseConfigFromJson(testing.allocator, json));
     }
 }
 
@@ -7932,7 +7963,7 @@ test "ModelConfig prism_hadamard_qwen35 is qwen3_5 with the module Hadamard bloc
         \\{"model_type": "prism_hadamard_qwen35", "text_config": {"hidden_size": 5120},
         \\ "modules": [{"path": "a", "block": 1024}, {"path": "b", "block": 512}]}
     ;
-    try testing.expectError(error.UnsupportedHadamardLayout, parseConfigFromJson(testing.allocator, mixed));
+    try expectConfigError(error.UnsupportedHadamardLayout, parseConfigFromJson(testing.allocator, mixed));
 }
 
 test "ModelConfig text-only qwen3_5 has no qwen_vision" {
@@ -8439,7 +8470,7 @@ test "parseConfigFromJson bailing_hybrid refuses by NAME every variant it cannot
             \\}}
         , .{extra});
         defer testing.allocator.free(json);
-        try testing.expectError(error.UnsupportedBailingConfig, parseConfigFromJson(testing.allocator, json));
+        try expectConfigError(error.UnsupportedBailingConfig, parseConfigFromJson(testing.allocator, json));
     }
 
     // And the shipped shape still loads: an ABSENT kda_lower_bound is the
@@ -8529,7 +8560,7 @@ test "parseConfigFromJson rejects affine bits MLX has no kernels for" {
         \\  "quantization": {"bits": 1, "group_size": 128}
         \\}
     ;
-    try testing.expectError(error.UnsupportedQuantBits, parseConfigFromJson(testing.allocator, json_1bit));
+    try expectConfigError(error.UnsupportedQuantBits, parseConfigFromJson(testing.allocator, json_1bit));
 
     const json_7bit =
         \\{
@@ -8538,7 +8569,7 @@ test "parseConfigFromJson rejects affine bits MLX has no kernels for" {
         \\  "quantization": {"bits": 7, "group_size": 64}
         \\}
     ;
-    try testing.expectError(error.UnsupportedQuantBits, parseConfigFromJson(testing.allocator, json_7bit));
+    try expectConfigError(error.UnsupportedQuantBits, parseConfigFromJson(testing.allocator, json_7bit));
 }
 
 test "parseConfigFromJson nvfp4 quantization mode" {
@@ -8584,7 +8615,7 @@ test "parseConfigFromJson refuses an unknown PER-WEIGHT quantization mode by nam
         \\    "layers.0.mlp.switch_mlp.fc1": {"group_size": 256, "bits": 2, "mode": "iq2_xxs"}}
         \\}
     ;
-    try testing.expectError(error.UnsupportedQuantMode, parseConfigFromJson(testing.allocator, json));
+    try expectConfigError(error.UnsupportedQuantMode, parseConfigFromJson(testing.allocator, json));
     // A known per-weight mode beside the top-level one still parses.
     const ok =
         \\{
@@ -8608,7 +8639,7 @@ test "parseConfigFromJson unknown quantization mode → error" {
         \\  "quantization": {"group_size": 32, "bits": 4, "mode": "fp99"}
         \\}
     ;
-    try testing.expectError(error.UnsupportedQuantMode, parseConfigFromJson(testing.allocator, json));
+    try expectConfigError(error.UnsupportedQuantMode, parseConfigFromJson(testing.allocator, json));
 }
 
 test "parseConfigFromJson qwen3_moe (Qwen3-30B-A3B) → MoE, no shared expert, no output gate" {
@@ -8771,7 +8802,7 @@ test "pooling: config.json pooling_mode key parses; unknown value rejected at pa
     // vectors are harder to detect than a refused load.
     const bad = try std.fmt.allocPrint(testing.allocator, base, .{"weighted_mean"});
     defer testing.allocator.free(bad);
-    try testing.expectError(error.UnsupportedPoolingMode, parseConfigFromJson(testing.allocator, bad));
+    try expectConfigError(error.UnsupportedPoolingMode, parseConfigFromJson(testing.allocator, bad));
 }
 
 test "pooling: sentence-transformers 1_Pooling sidecar parses all three modes" {
@@ -9099,7 +9130,7 @@ test "nemotron_h: Super checkpoint config preserves native language geometry" {
 test "nemotron_h: RADIO final LayerNorm epsilon is positive and finite" {
     const prefix = "{\"model_type\":\"nemotron_h\",\"num_nextn_predict_layers\":1,\"vision_config\":{\"model_type\":\"radio\",\"layer_norm_eps\":";
     inline for (.{ "0", "-0.01", "1e100", "\"nan\"" }) |epsilon| {
-        try testing.expectError(error.InvalidConfigField, parseConfigFromJson(testing.allocator, prefix ++ epsilon ++ "}}"));
+        try expectConfigError(error.InvalidConfigField, parseConfigFromJson(testing.allocator, prefix ++ epsilon ++ "}}"));
     }
     var custom = try parseConfigFromJson(testing.allocator, prefix ++ "0.00001}}");
     defer custom.deinit(testing.allocator);
@@ -9147,9 +9178,9 @@ test "nemotron_h: time_step_limit accepts only numeric bounds and positive infin
     const finite = try parseConfigFromJson(testing.allocator, prefix ++ "0.125]}");
     try testing.expectEqual(@as(f32, 0.125), finite.time_step_max);
     inline for (.{ "{\"__float__\":\"-Infinity\"}", "{\"__float__\":\"NaN\"}", "{\"other\":\"Infinity\"}", "\"NaN\"", "\"-Infinity\"", "{}", "null", "true" }) |bound| {
-        try testing.expectError(error.InvalidConfigField, parseConfigFromJson(testing.allocator, prefix ++ bound ++ "]}"));
+        try expectConfigError(error.InvalidConfigField, parseConfigFromJson(testing.allocator, prefix ++ bound ++ "]}"));
     }
-    try testing.expectError(error.InvalidConfigField, parseConfigFromJson(testing.allocator, "{\"model_type\":\"nemotron_h\",\"time_step_limit\":[0.5,0.25]}"));
+    try expectConfigError(error.InvalidConfigField, parseConfigFromJson(testing.allocator, "{\"model_type\":\"nemotron_h\",\"time_step_limit\":[0.5,0.25]}"));
 }
 
 test "bailing_hybrid: a null q_lora_rank is the direct-q_proj arm, not a refusal" {
@@ -9192,7 +9223,7 @@ test "bailing_hybrid: a null q_lora_rank is the direct-q_proj arm, not a refusal
         \\  "vocab_size": 157184
         \\}
     ;
-    try testing.expectError(error.UnsupportedBailingConfig, parseConfigFromJson(testing.allocator, no_kv));
+    try expectConfigError(error.UnsupportedBailingConfig, parseConfigFromJson(testing.allocator, no_kv));
 
     // And tiny's low-rank arm is untouched.
     const tiny =
@@ -9493,7 +9524,7 @@ test "parseConfigFromJson: YaRN with no pre-trained window, or a zero factor, fa
     setConfigOverrides(
         \\{"text_config":{"rope_parameters":{"rope_type":"yarn","factor":4.0}}}
     );
-    try testing.expectError(
+    try expectConfigError(
         error.YarnRopeNeedsOriginalMaxPos,
         parseConfigFromJson(testing.allocator, QWEN4_SHIPPED),
     );
@@ -9502,7 +9533,7 @@ test "parseConfigFromJson: YaRN with no pre-trained window, or a zero factor, fa
         \\{"text_config":{"rope_parameters":{"rope_type":"yarn","factor":0.0,
         \\  "original_max_position_embeddings":262144}}}
     );
-    try testing.expectError(
+    try expectConfigError(
         error.InvalidRopeScalingFactor,
         parseConfigFromJson(testing.allocator, QWEN4_SHIPPED),
     );
@@ -9587,7 +9618,7 @@ test "parseConfigFromJson: --config-overrides replaces scalars and arrays, creat
     setConfigOverrides(
         \\[1,2,3]
     );
-    try testing.expectError(
+    try expectConfigError(
         error.ConfigOverridesMustBeObject,
         parseConfigFromJson(testing.allocator, QWEN4_SHIPPED),
     );
@@ -9700,7 +9731,7 @@ test "qwen4 norm convention is an explicit root marker with strict values" {
         qwen4CaseJson(QWEN4_GOOD_FIELDS ++ ",\"qwen4_norm_convention\":null"),
         qwen4CaseJson(QWEN4_GOOD_FIELDS ++ ",\"qwen4_norm_convention\":1"),
         qwen4CaseJson(QWEN4_GOOD_FIELDS ++ ",\"qwen4_norm_convention\":\"other\""),
-    }) |json| try testing.expectError(error.InvalidQwen4NormConvention, parseConfigFromJson(testing.allocator, json));
+    }) |json| try expectConfigError(error.InvalidQwen4NormConvention, parseConfigFromJson(testing.allocator, json));
     defer setConfigOverrides(null);
     setConfigOverrides("{\"max_position_embeddings\":131072}");
     const overridden = try parseConfigFromJson(testing.allocator, qwen4CaseJson(QWEN4_GOOD_FIELDS ++ ",\"qwen4_norm_convention\":\"folded\""));
@@ -9751,8 +9782,8 @@ test "local oQ Qwen4 metadata defers convention until loaded weights" {
 test "Qwen4 norm global override is rejected independently of the checkpoint marker" {
     defer setConfigOverrides(null);
     setConfigOverrides("{\"qwen4_norm_convention\":\"delta\"}");
-    try testing.expectError(error.GlobalQwen4NormOverride, parseConfigFromJson(testing.allocator, qwen4CaseJson(QWEN4_GOOD_FIELDS)));
-    try testing.expectError(error.GlobalQwen4NormOverride, parseConfigFromJson(testing.allocator, qwen4CaseJson(QWEN4_GOOD_FIELDS ++ ",\"qwen4_norm_convention\":\"folded\"")));
+    try expectConfigError(error.GlobalQwen4NormOverride, parseConfigFromJson(testing.allocator, qwen4CaseJson(QWEN4_GOOD_FIELDS)));
+    try expectConfigError(error.GlobalQwen4NormOverride, parseConfigFromJson(testing.allocator, qwen4CaseJson(QWEN4_GOOD_FIELDS ++ ",\"qwen4_norm_convention\":\"folded\"")));
 }
 
 test "local legacy Qwen4 metadata keeps external folded default" {
@@ -9783,57 +9814,57 @@ test "qwen4_exp config: an n-gram bound past the fixed arrays is a named load er
     try testing.expectEqual(@as(u32, 3), good.ngram_size);
     try testing.expectEqual(@as(u32, 8), good.heads_per_ngram);
 
-    try testing.expectError(error.InvalidQwen4NgramSize, parseConfigFromJson(
+    try expectConfigError(error.InvalidQwen4NgramSize, parseConfigFromJson(
         testing.allocator,
         qwen4CaseJson("\"ple_layer_ids\":[2],\"ngram_size\":9,\"heads_per_ngram\":8"),
     ));
-    try testing.expectError(error.InvalidQwen4NgramSize, parseConfigFromJson(
+    try expectConfigError(error.InvalidQwen4NgramSize, parseConfigFromJson(
         testing.allocator,
         qwen4CaseJson("\"ple_layer_ids\":[2],\"ngram_size\":1,\"heads_per_ngram\":8"),
     ));
-    try testing.expectError(error.InvalidQwen4NgramHeads, parseConfigFromJson(
+    try expectConfigError(error.InvalidQwen4NgramHeads, parseConfigFromJson(
         testing.allocator,
         qwen4CaseJson("\"ple_layer_ids\":[2],\"ngram_size\":3,\"heads_per_ngram\":0"),
     ));
-    try testing.expectError(error.InvalidQwen4NgramHeads, parseConfigFromJson(
+    try expectConfigError(error.InvalidQwen4NgramHeads, parseConfigFromJson(
         testing.allocator,
         qwen4CaseJson("\"ple_layer_ids\":[2],\"ngram_size\":5,\"heads_per_ngram\":16"),
     ));
-    try testing.expectError(error.InvalidQwen4NgramVocab, parseConfigFromJson(
+    try expectConfigError(error.InvalidQwen4NgramVocab, parseConfigFromJson(
         testing.allocator,
         qwen4CaseJson("\"ple_layer_ids\":[2],\"make_ngram_vocab_size_divisible_by\":0"),
     ));
 }
 
 test "qwen4_exp config: a wrong-typed or negative bound is a refusal, never a silent default" {
-    try testing.expectError(error.InvalidQwen4ConfigField, parseConfigFromJson(
+    try expectConfigError(error.InvalidQwen4ConfigField, parseConfigFromJson(
         testing.allocator,
         qwen4CaseJson("\"ple_layer_ids\":[2],\"ngram_size\":-1"),
     ));
-    try testing.expectError(error.InvalidQwen4ConfigField, parseConfigFromJson(
+    try expectConfigError(error.InvalidQwen4ConfigField, parseConfigFromJson(
         testing.allocator,
         qwen4CaseJson("\"ple_layer_ids\":[2],\"ngram_size\":\"3\""),
     ));
-    try testing.expectError(error.InvalidQwen4ConfigField, parseConfigFromJson(
+    try expectConfigError(error.InvalidQwen4ConfigField, parseConfigFromJson(
         testing.allocator,
         qwen4CaseJson("\"ple_layer_ids\":[2],\"heads_per_ngram\":3.5"),
     ));
-    try testing.expectError(error.InvalidQwen4ConfigField, parseConfigFromJson(
+    try expectConfigError(error.InvalidQwen4ConfigField, parseConfigFromJson(
         testing.allocator,
         qwen4CaseJson("\"ple_layer_ids\":[2],\"indexer_compress_ratio\":-4"),
     ));
 }
 
 test "qwen4_exp config: an armed QSA indexer must carry a usable budget and ratio" {
-    try testing.expectError(error.InvalidQwen4Indexer, parseConfigFromJson(
+    try expectConfigError(error.InvalidQwen4Indexer, parseConfigFromJson(
         testing.allocator,
         qwen4CaseJson("\"ple_layer_ids\":[2],\"indexer_n_heads\":4,\"indexer_head_dim\":128,\"indexer_budget\":2048"),
     ));
-    try testing.expectError(error.InvalidQwen4Indexer, parseConfigFromJson(
+    try expectConfigError(error.InvalidQwen4Indexer, parseConfigFromJson(
         testing.allocator,
         qwen4CaseJson("\"ple_layer_ids\":[2],\"indexer_n_heads\":4,\"indexer_head_dim\":128,\"indexer_budget\":2,\"indexer_compress_ratio\":4"),
     ));
-    try testing.expectError(error.InvalidQwen4Indexer, parseConfigFromJson(
+    try expectConfigError(error.InvalidQwen4Indexer, parseConfigFromJson(
         testing.allocator,
         qwen4CaseJson("\"ple_layer_ids\":[2],\"indexer_n_heads\":4,\"indexer_budget\":2048,\"indexer_compress_ratio\":4"),
     ));
@@ -9853,19 +9884,19 @@ test "qwen4_exp config: the PLE layer id must name exactly one layer that exists
         try testing.expectEqual(@as(i32, -1), none.ple_layer_idx);
         try testing.expect(none.isQwen4());
     }
-    try testing.expectError(error.InvalidQwen4PleLayer, parseConfigFromJson(
+    try expectConfigError(error.InvalidQwen4PleLayer, parseConfigFromJson(
         testing.allocator,
         qwen4CaseJson("\"ple_layer_ids\":[0]"),
     ));
-    try testing.expectError(error.InvalidQwen4PleLayer, parseConfigFromJson(
+    try expectConfigError(error.InvalidQwen4PleLayer, parseConfigFromJson(
         testing.allocator,
         qwen4CaseJson("\"ple_layer_ids\":[49]"),
     ));
-    try testing.expectError(error.InvalidQwen4PleLayer, parseConfigFromJson(
+    try expectConfigError(error.InvalidQwen4PleLayer, parseConfigFromJson(
         testing.allocator,
         qwen4CaseJson("\"ple_layer_ids\":[2,5]"),
     ));
-    try testing.expectError(error.InvalidQwen4PleLayer, parseConfigFromJson(
+    try expectConfigError(error.InvalidQwen4PleLayer, parseConfigFromJson(
         testing.allocator,
         qwen4CaseJson("\"ple_layer_ids\":2"),
     ));
@@ -9980,10 +10011,10 @@ test "parseConfigFromJson rejects invalid field types and ranges" {
         } else |err| try testing.expectEqual(error.InvalidConfigField, err);
     }
 
-    try testing.expectError(error.InvalidQwen4NgramHeads, parseConfigFromJson(testing.allocator,
+    try expectConfigError(error.InvalidQwen4NgramHeads, parseConfigFromJson(testing.allocator,
         \\{"model_type":"qwen4_exp","ple_layer_ids":[1],"ngram_size":3,"heads_per_ngram":2147483648}
     ));
-    try testing.expectError(error.InvalidQwen4PleLayer, parseConfigFromJson(testing.allocator,
+    try expectConfigError(error.InvalidQwen4PleLayer, parseConfigFromJson(testing.allocator,
         \\{"model_type":"qwen4_exp","num_hidden_layers":4294967295,"ple_layer_ids":[4294967295]}
     ));
 
@@ -10086,7 +10117,7 @@ test "minicpmv4_7 downsample_mode 4x skips the window merger, an unknown mode is
 
     const odd = try std.mem.replaceOwned(u8, testing.allocator, @embedFile("../../fixtures/model-configs/minicpmv4_7.json"), "\"16x\"", "\"8x\"");
     defer testing.allocator.free(odd);
-    try testing.expectError(error.InvalidConfigField, parseConfigFromJson(testing.allocator, odd));
+    try expectConfigError(error.InvalidConfigField, parseConfigFromJson(testing.allocator, odd));
 }
 
 test "minicpmv4_7 image slice budget comes from preprocessor_config" {

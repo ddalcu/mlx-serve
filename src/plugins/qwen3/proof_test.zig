@@ -359,7 +359,7 @@ test "qwen3 plugin: a dense pack named as an embedding model is served, last-tok
         const dir = try std.fmt.allocPrint(a, "{s}/Qwen3-Embedding-0.6B-4bit", .{root});
         defer a.free(dir);
         if (geo.experts > 0) {
-            try testing.expectError(error.PluginDeclinedNoLegacy, model.parseConfig(io, a, dir));
+            try @import("../../sdk/testing/expect.zig").expectError(error.PluginDeclinedNoLegacy, model.parseConfig(io, a, dir));
             continue;
         }
         var cfg = try model.parseConfig(io, a, dir);

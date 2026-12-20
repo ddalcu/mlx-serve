@@ -667,6 +667,8 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     }
 
     var p: abi.Parsed = .{
+        // Only the draft shortlist uses this width. The trunk re-scores the candidates.
+        .mtp_coarse_bits = if (c.mtp != null and c.hidden_size == 3072 and c.vocab_size == 262144) 2 else 0,
         .caps = .{
             .batches_decode = true,
             .batch_pads_kv = false,
@@ -682,7 +684,6 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
             .mtp_default_depth = @intCast(mc.depth),
             .mtp_layout = .in_checkpoint,
             .head_reads_final_norm = true,
-            .policy = .{ .mtp_group_solo = true },
         } else .{},
         .chat = .{
             .thinking_default = .on,
@@ -859,6 +860,7 @@ test "nemochonk config: real Nano 95B-A7B params.json parses all 72 sublayers in
     try testing.expectEqual(@as(u32, 12), v.image_break_token_id);
     try testing.expectEqual(@as(u32, 13), v.image_end_token_id);
     try testing.expectEqual(abi.MtpLayout.in_checkpoint, p.spec.mtp_layout);
+    try testing.expectEqual(@as(u8, 2), p.mtpCoarseBitsOf());
     try testing.expectEqual(@as(u8, 3), p.spec.mtp_default_depth);
     try testing.expect(p.spec.head_reads_final_norm);
     const mc = c.mtp.?;

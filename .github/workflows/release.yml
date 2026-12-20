@@ -38,7 +38,15 @@ jobs:
     # menu-bar tray that wouldn't expand/collapse or retain height on Tahoe.
     # Deployment target stays macOS 14 (Package.swift + Info.plist), so the app
     # still runs on macOS 14+ — only the linked SDK changes.
-    runs-on: macos-26
+    #
+    # Real releases (manual dispatch, tag push) build on the project's own Macs
+    # (self-hosted runners labelled `mlx-release`, Xcode 27 preinstalled), since
+    # hosted macOS arm64 runners kept failing to acquire a machine. PR packaging
+    # stays on hosted runners: fork code must never reach a machine that
+    # receives the signing secrets. Each mlx-release runner also refuses, in its
+    # job-started hook, any job that isn't release.yml dispatched from main or
+    # run from a v* tag.
+    runs-on: ${{ github.event_name == 'pull_request' && 'macos-26' || 'mlx-release' }}
     permissions:
       contents: write
       actions: read # the CI-passed check before the Zig tests
@@ -51,6 +59,8 @@ jobs:
           submodules: true
 
       - name: Select Xcode (Swift 6.1+ required by MCP swift-sdk)
+        # Self-hosted release Macs already select their Xcode (no sudo there).
+        if: runner.environment == 'github-hosted'
         uses: maxim-lobanov/setup-xcode@v1
         with:
           xcode-version: latest-stable
@@ -184,7 +194,9 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "::error::$TAG is already released"; exit 1
           fi
-          git tag "$TAG"
+          # -f: a self-hosted runner keeps its checkout, so a failed earlier run
+          # can leave this tag behind locally too.
+          git tag -f "$TAG"
           git push --force origin "$TAG"
 
       - name: Fetch libllama (llama.cpp GGUF engine)
@@ -245,9 +257,19 @@ jobs:
       - name: Run Zig tests
         # PR commits already run the identical suite in ci.yml — don't pay for
         # it twice.
-        if: github.event_name != 'pull_request' && steps.ci_passed.outputs.passed != '1'
-        # 8 shards: the default sizes them by RAM for GPU tests, which this virtual GPU skips.
-        run: zig build test --summary all -Dtest-shards=8
+        # Self-hosted release Macs (36 GB, real GPU) skip it: run the full suite on
+        # a big Mac (or let ci.yml pass the commit) before dispatching.
+        if: github.event_name != 'pull_request' && steps.ci_passed.outputs.passed != '1' && runner.environment == 'github-hosted'
+        # Hosted: 8 shards (the default sizes them by RAM for GPU tests, which
+        # the hosted virtual GPU skips). Self-hosted release Macs run the GPU
+        # tests for real: keep the RAM-sized default and two suites at a time,
+        # or a 36 GB Mac runs out of Metal memory.
+        run: |
+          if [ "${{ runner.environment }}" = "github-hosted" ]; then
+            zig build test --summary all -Dtest-shards=8
+          else
+            zig build test --summary all -j2
+          fi
 
       - name: Plugin kit end to end
         run: bash tests/test_plugin_kit.sh
@@ -266,8 +288,10 @@ jobs:
           echo "SWIFT_BIN_PATH=$(swift build -c release --show-bin-path)" >> "$GITHUB_ENV"
 
       - name: Run Swift tests
-        # Same rationale as the Zig tests — ci.yml covers the PR commit.
-        if: github.event_name != 'pull_request'
+        # Same rationale as the Zig tests — ci.yml covers the PR commit. Skipped on
+        # self-hosted release Macs too: their runner has no desktop session, so the
+        # pasteboard and security-scoped bookmark tests can't pass there.
+        if: github.event_name != 'pull_request' && runner.environment == 'github-hosted'
         working-directory: app
         run: bash test.sh
 
@@ -294,17 +318,12 @@ jobs:
           cp lib/mlx/lib/*.dylib "$STAGING/lib/"
           cp lib/mlx/lib/mlx.metallib "$STAGING/lib/"
 
-          # WebP libraries for vision pipeline
-          WEBP_LIB="$(brew --prefix webp)/lib"
-          [ -f "$WEBP_LIB/libwebp.dylib" ] && cp "$WEBP_LIB/libwebp.dylib" "$STAGING/lib/"
-          [ -f "$WEBP_LIB/libsharpyuv.dylib" ] && cp "$WEBP_LIB/libsharpyuv.dylib" "$STAGING/lib/"
-
           # libllama (llama.cpp GGUF engine) — single self-contained dylib staged
           # by scripts/fetch-llama.sh, install-name @rpath/libllama.dylib.
           [ -f "lib/llama/lib/libllama.dylib" ] && cp "lib/llama/lib/libllama.dylib" "$STAGING/lib/"
 
           # Sushi's engine (scripts/fetch-sushi.sh), dlopened as @rpath/libsushi_engine.dylib for STQ packs; the
-          # binary's @executable_path/lib rpath finds it here, and it finds sushi.metallib and libwebp beside it.
+          # binary's @executable_path/lib rpath finds it here, and it finds sushi.metallib beside it.
           cp lib/sushi/libsushi_engine.dylib lib/sushi/sushi.metallib "$STAGING/lib/"
 
           install_name_tool -change \
@@ -325,18 +344,6 @@ jobs:
           # Add @loader_path to libmlx.dylib's rpath so its @rpath/libjaccl.dylib (and any
           # future @rpath sibling deps) resolves to the same lib/ dir we just populated.
           install_name_tool -add_rpath @loader_path "$STAGING/lib/libmlx.dylib" 2>/dev/null || true
-
-          # Fix webp rpaths
-          if [ -f "$STAGING/lib/libwebp.dylib" ]; then
-            install_name_tool -change \
-              "$(otool -L "$STAGING/mlx-serve" | grep libwebp | awk '{print $1}')" \
-              @executable_path/lib/libwebp.dylib \
-              "$STAGING/mlx-serve" 2>/dev/null || true
-            install_name_tool -change \
-              "$(otool -L "$STAGING/lib/libwebp.dylib" | grep libsharpyuv | awk '{print $1}')" \
-              @loader_path/libsharpyuv.dylib \
-              "$STAGING/lib/libwebp.dylib" 2>/dev/null || true
-          fi
 
           for lib in "$STAGING/lib/"*.dylib; do
             [ -f "$lib" ] && codesign --force --options runtime --sign "$SIGNING_IDENTITY" "$lib"
@@ -426,11 +433,6 @@ jobs:
           cp lib/mlx/lib/*.dylib "$CONTENTS/Frameworks/"
           cp lib/mlx/lib/mlx.metallib "$CONTENTS/Frameworks/"
 
-          # WebP libraries for vision pipeline
-          WEBP_LIB="$(brew --prefix webp)/lib"
-          [ -f "$WEBP_LIB/libwebp.dylib" ] && cp "$WEBP_LIB/libwebp.dylib" "$CONTENTS/Frameworks/"
-          [ -f "$WEBP_LIB/libsharpyuv.dylib" ] && cp "$WEBP_LIB/libsharpyuv.dylib" "$CONTENTS/Frameworks/"
-
           # libllama (llama.cpp GGUF engine) — single self-contained dylib staged
           # by scripts/fetch-llama.sh, install-name @rpath/libllama.dylib.
           [ -f "lib/llama/lib/libllama.dylib" ] && cp "lib/llama/lib/libllama.dylib" "$CONTENTS/Frameworks/"
@@ -444,10 +446,11 @@ jobs:
           # Ogg/Opus voice notes. SwiftPM fetched them into app/.build/artifacts;
           # embed the macOS slice so the app resolves @rpath/Ybrid*.framework at
           # runtime (without this the .app fails to launch). Mirrors app/build.sh.
-          # NOTE: SwiftPM extracts binary artifacts to .build/artifacts (NOT under
-          # the per-triple bin dir), so go up TWO levels from --show-bin-path
-          # (.build/<triple>/release -> .build) before appending /artifacts.
-          ARTIFACTS="$(dirname "$(dirname "$SWIFT_BIN_PATH")")/artifacts"
+          # NOTE: SwiftPM extracts binary artifacts to app/.build/artifacts, NOT
+          # under the bin dir. Use that path directly, as app/build.sh does: the
+          # bin dir's depth differs by toolchain (.build/<triple>/release on Xcode
+          # 26, .build/out/Products/Release on Xcode 27's release Macs).
+          ARTIFACTS="app/.build/artifacts"
           for fwname in YbridOpus YbridOgg; do
             fwsrc=$(find "$ARTIFACTS" -path "*macos-arm64*/$fwname.framework" -type d 2>/dev/null | head -1)
             if [ -n "$fwsrc" ]; then
@@ -477,18 +480,6 @@ jobs:
           # Add @loader_path to libmlx.dylib's rpath so its @rpath/libjaccl.dylib (and any other
           # @rpath sibling deps mlx introduces) resolves to the bundled Frameworks dir.
           install_name_tool -add_rpath @loader_path "$CONTENTS/Frameworks/libmlx.dylib" 2>/dev/null || true
-
-          # Fix webp rpaths
-          if [ -f "$CONTENTS/Frameworks/libwebp.dylib" ]; then
-            install_name_tool -change \
-              "$(otool -L "$CONTENTS/MacOS/mlx-serve" | grep libwebp | awk '{print $1}')" \
-              "@executable_path/../Frameworks/libwebp.dylib" \
-              "$CONTENTS/MacOS/mlx-serve" 2>/dev/null || true
-            install_name_tool -change \
-              "$(otool -L "$CONTENTS/Frameworks/libwebp.dylib" | grep libsharpyuv | awk '{print $1}')" \
-              "@loader_path/libsharpyuv.dylib" \
-              "$CONTENTS/Frameworks/libwebp.dylib" 2>/dev/null || true
-          fi
 
           # MLXCore loads the Ybrid frameworks via @rpath/Ybrid*.framework; point
           # @rpath at the bundled Frameworks dir (SwiftPM's dev rpath into

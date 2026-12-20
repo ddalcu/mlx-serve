@@ -7,7 +7,7 @@ const quant_abi = @import("../../abi/quant.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const Scope = @import("../../mlx/scope.zig").Scope;
 const params = @import("../../sdk/quant/params.zig");
-const qmatmulBits = @import("../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
+const qmatmulProjected = @import("../../sdk/blocks/linear/qmatmul.zig").qmatmulProjected;
 const transposeBf16Weight = @import("../../mlx/array.zig").transposeBf16Weight;
 const config = @import("config.zig");
 const wide = @import("wide_residual.zig");
@@ -62,7 +62,9 @@ pub const Linear = struct {
     /// `x @ W^T` (output kept in `sc`).
     pub fn forward(self: *const Linear, sc: *Scope, x: Array) !Array {
         if (self.s.ctx != null) {
-            return sc.keep(try qmatmulBits(x, self.w, self.s, self.b, self.bits, self.group_size, self.mode, sc.s));
+            const sh = mlx.getShape(x);
+            const solo = self.bits == 8 and self.group_size == 64 and soloLatent(device.device(), sh, mlx.getShape(self.w)[0]);
+            return sc.keep(try qmatmulProjected(x, self.w, self.s, self.b, self.bits, self.group_size, self.mode, solo, sc.s));
         }
         const w_dt = mlx.mlx_array_dtype(self.w);
         const x_in = if (mlx.mlx_array_dtype(x) == w_dt) x else try sc.astype(x, w_dt);
@@ -557,6 +559,7 @@ pub const Reader = struct {
 
         const w0 = self.raw(try std.fmt.bufPrint(&kb, "{s}.0.{s}.weight", .{ ep, proj }));
         const has_weight_scale = self.has(try std.fmt.bufPrint(&kb, "{s}.0.{s}.weight_scale", .{ ep, proj }));
+        const packed_mxfp4 = has_weight_scale and mlx.mlx_array_dtype(w0) == .uint8;
         const has_mlx_scales = self.has(try std.fmt.bufPrint(&kb, "{s}.0.{s}.scales", .{ ep, proj }));
         const has_mlx_biases = self.has(try std.fmt.bufPrint(&kb, "{s}.0.{s}.biases", .{ ep, proj }));
 
@@ -570,11 +573,16 @@ pub const Reader = struct {
         for (0..n_exp) |e| {
             const we = self.raw(try std.fmt.bufPrint(&kb, "{s}.{d}.{s}.weight", .{ ep, e, proj }));
             if (we.ctx == null) return error.MissingWeight;
-            _ = mlx.mlx_vector_array_append_value(w_vec, we);
+            try mlx.check(mlx.mlx_vector_array_append_value(w_vec, we));
             if (has_weight_scale) {
                 const se = self.raw(try std.fmt.bufPrint(&kb, "{s}.{d}.{s}.weight_scale", .{ ep, e, proj }));
                 if (se.ctx == null) return error.MissingWeight;
-                _ = mlx.mlx_vector_array_append_value(s_vec, se);
+                try mlx.check(mlx.mlx_vector_array_append_value(s_vec, se));
+                if (packed_mxfp4) {
+                    // The vectors own these inputs through eval. Keeping the source handles pins a second bank per layer.
+                    _ = self.src.releaseTensor(.{ .ctx = we.ctx });
+                    _ = self.src.releaseTensor(.{ .ctx = se.ctx });
+                }
             } else if (has_mlx_scales) {
                 const se = self.raw(try std.fmt.bufPrint(&kb, "{s}.{d}.{s}.scales", .{ ep, e, proj }));
                 if (se.ctx == null) return error.MissingWeight;
@@ -588,7 +596,7 @@ pub const Reader = struct {
         }
 
         // Packed OCP MXFP4 (`uint8 [N, K/2]` + `uint8 [N, K/32]` E8M0).
-        if (has_weight_scale and mlx.mlx_array_dtype(w0) == .uint8) {
+        if (packed_mxfp4) {
             var w_u8 = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(w_u8);
             try mlx.check(mlx.mlx_stack_axis(&w_u8, w_vec, 0, self.s));
@@ -969,4 +977,44 @@ pub fn loadTrunk(ctx: *const abi.LoadCtx, cfg: *const config.Config) !TrunkWeigh
     }
 
     return tw;
+}
+
+const device = @import("../../mlx/device.zig");
+
+fn soloLatent(dev: device.Device, shape: []const c_int, n: c_int) bool {
+    return n == 768 and dev.gen == 17 and dev.dies == 2 and dev.nax and std.mem.eql(c_int, shape, &.{ 1, 1, 3072 });
+}
+
+test "nemochonk solo latent projection only spreads Nano down on dual-die M5" {
+    const ultra: device.Device = .{ .gen = 17, .dies = 2, .nax = true };
+    try std.testing.expect(soloLatent(ultra, &.{ 1, 1, 3072 }, 768));
+    try std.testing.expect(!soloLatent(ultra, &.{ 1, 2, 3072 }, 768));
+    try std.testing.expect(!soloLatent(ultra, &.{ 2, 1, 3072 }, 768));
+    try std.testing.expect(!soloLatent(ultra, &.{ 1, 1, 3072 }, 4096));
+    try std.testing.expect(!soloLatent(.{ .gen = 17, .nax = true }, &.{ 1, 1, 3072 }, 768));
+}
+
+test "nemochonk weights: a packed expert bank outlives its individual resident tensors" {
+    const resident = @import("../../sdk/weights/resident.zig");
+    const testing = std.testing;
+    var res = resident.Resident.adopt(resident.Weights.init(testing.allocator));
+    defer res.deinit();
+    inline for (.{ "0", "1" }, 0..) |id, i| {
+        const base = "layers.6.experts." ++ id ++ ".w1";
+        const q: [16]u8 = @splat(@intCast(1 + i));
+        const scale = [_]u8{@intCast(126 + i)};
+        try res.weights.put(base ++ ".weight", mlx.mlx_array_new_data(&q, &[_]c_int{ 1, 16 }, 2, .uint8));
+        try res.weights.put(base ++ ".weight_scale", mlx.mlx_array_new_data(&scale, &[_]c_int{ 1, 1 }, 2, .uint8));
+    }
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const src = res.source();
+    const r = Reader.init(&src, &.{ .num_experts = 2 }, s);
+    var bank = try r.loadExpertBank(&.{"layers.6"}, "w1", 32);
+    defer bank.deinit();
+    try testing.expectEqual(0, res.weights.map.count());
+    try testing.expectEqualSlices(u8, &.{ 126, 127 }, mlx.mlx_array_data_uint8(bank.s).?[0..2]);
+    const q = mlx.mlx_array_data_uint32(bank.w).?;
+    try testing.expectEqual(0x01010101, q[0]);
+    try testing.expectEqual(0x02020202, q[7]);
 }

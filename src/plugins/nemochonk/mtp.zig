@@ -16,6 +16,7 @@ const weights = @import("weights.zig");
 const dsa = @import("dsa.zig");
 const moe = @import("moe.zig");
 
+const MAX_LANES = @import("../../sdk/spec/mtp/mtp.zig").MAX_LANES;
 const gpa = std.heap.c_allocator;
 const Array = mlx.mlx_array;
 const Verdict = abi.Verdict;
@@ -201,29 +202,30 @@ pub const MtpHead = struct {
     }
 };
 
-/// Forward `mtp_layers.0` over `ids_1t` `[1, T]` and `hidden_in` `[1, T, H]` (appending to layer 0 of `cache`
-/// at `ops.len(cache, 0)`). Returns post-`mtp_norm` output: `[1, 1, H]` if `last_row_only`, else `[1, T, H]`.
+/// Append each slot to its own head cache. Return [slots, rows, hidden] or just the final row per slot.
 pub fn forwardRows(
     sc: *Scope,
     m: *const @import("plugin.zig").Model,
     h: *const MtpHead,
-    ids_1t: Array,
+    ids: Array,
     hidden_in: Array,
     media: Array,
     media_offset: u32,
     ops: *const abi.CacheOps,
-    cache: abi.Handle,
+    caches: []const abi.Handle,
     last_row_only: bool,
     trace: ?*DebugTrace,
 ) !Array {
     const plugin_mod = @import("plugin.zig");
     const cfg = &m.cfg;
-    const t: c_int = mlx.getShape(ids_1t)[1];
+    const ish = mlx.getShape(ids);
+    const n = caches.len;
+    if (n == 0 or ish.len != 2 or ish[0] != @as(c_int, @intCast(n)) or (n > 1 and media.ctx != null)) return error.MtpLaneCount;
+    const t: c_int = ish[1];
     const hidden_dim: c_int = @intCast(cfg.hidden_size);
-    const offset: u32 = @intCast(ops.len(cache, 0));
 
     // 1. Embed tokens (+ splice multimodal embeddings if present) and align `hidden_in` dtype/rank.
-    var emb = try plugin_mod.embedIds(sc, m, ids_1t);
+    var emb = try plugin_mod.embedIds(sc, m, ids);
     if (media.ctx != null) {
         const img_id: u32 = if (cfg.vision) |v| v.image_token_id else return error.MissingVisionConfig;
         const media_3d = blk: {
@@ -231,7 +233,7 @@ pub fn forwardRows(
             if (msh.len == 2) break :blk try sc.reshape(media, &.{ 1, msh[0], msh[1] });
             break :blk media;
         };
-        const spliced = try spliceVisionRows(sc.out(emb), ids_1t, media_3d, img_id, 0, 0, media_offset, sc.s);
+        const spliced = try spliceVisionRows(sc.out(emb), ids, media_3d, img_id, 0, 0, media_offset, sc.s);
         emb = try sc.keep(spliced);
     }
     const emb_dt = mlx.mlx_array_dtype(emb);
@@ -256,12 +258,23 @@ pub fn forwardRows(
     else
         null;
 
-    var shared_topk: ?Array = null;
-    defer if (shared_topk) |st| {
-        _ = mlx.mlx_array_free(st);
+    var stack_offsets: [MAX_LANES]u32 = undefined;
+    var stack_parts: [MAX_LANES]Array = undefined;
+    var stack_topk: [MAX_LANES]?Array = undefined;
+    const offsets = if (n <= stack_offsets.len) stack_offsets[0..n] else try sc.a.alloc(u32, n);
+    defer if (n > stack_offsets.len) sc.a.free(offsets);
+    const parts = if (n <= stack_parts.len) stack_parts[0..n] else try sc.a.alloc(Array, n);
+    defer if (n > stack_parts.len) sc.a.free(parts);
+    const topk = if (n <= stack_topk.len) stack_topk[0..n] else try sc.a.alloc(?Array, n);
+    defer if (n > stack_topk.len) sc.a.free(topk);
+    @memset(topk, null);
+    defer for (topk) |idx| {
+        if (idx) |st| _ = mlx.mlx_array_free(st);
     };
+    // NoPE DSA causal mask indexes the head's own KV cache length.
+    for (caches, 0..) |cache, i| offsets[i] = @intCast(ops.len(cache, 0));
     const spec: config.BlockSpec = .{ .mixer = .dsa, .dsa_sharing = .full };
-    const attn_out = try dsa.forward(sc, &h.dsa_cfg, spec, &h.dsa_w, normed_attn, ops, cache, 0, offset, &shared_topk);
+    const attn_out = try dsa.forward(sc, &h.dsa_cfg, spec, &h.dsa_w, normed_attn, ops, caches, 0, offsets, topk, parts);
     if (trace) |tr| tr.attn_out = sc.out(attn_out);
 
     const x1 = try sc.add(x, attn_out);
@@ -294,17 +307,23 @@ fn forwardHook(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     if (!m.mtp_ready) return Verdict.refuse(.failed, "nemochonk: MTP head not loaded");
     const h = &(m.mtp orelse return Verdict.refuse(.failed, "nemochonk: MTP head not loaded"));
     const ops = f.cache_ops orelse return Verdict.refuse(.unsupported, "nemochonk: MTP forward requires cache_ops");
-    if (f.caches.len != 1 or f.hidden_in.ctx == null or f.head != 0)
-        return Verdict.refuse(.unsupported, "nemochonk: MTP supports single head and single cache");
+    const lanes = f.mode == .batched_rows;
+    const n = f.caches.len;
+    if (n == 0 or n > MAX_LANES or f.hidden_in.ctx == null or f.head != 0 or (!lanes and (n != 1 or f.rows == 0)))
+        return Verdict.refuse(.unsupported, "nemochonk: invalid MTP geometry");
+    if (lanes and (f.rows != 1 or f.ids.ctx == null or f.media.ctx != null or f.positions.len != n))
+        return Verdict.refuse(.unsupported, "nemochonk: invalid MTP lanes");
 
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
 
-    const ids_1t = blk: {
+    const ids = blk: {
         if (f.ids.ctx != null) {
             const dev: Array = .{ .ctx = f.ids.ctx };
             const sh = mlx.getShape(dev);
+            if (lanes and !std.mem.eql(c_int, sh, &.{ @intCast(n), 1 })) return Verdict.refuse(.failed, "nemochonk: invalid MTP lane ids");
             if (sh.len == 2) break :blk dev;
+            if (sh.len != 1) return Verdict.refuse(.failed, "nemochonk: invalid MTP ids");
             break :blk sc.reshape(dev, &.{ 1, sh[0] }) catch |e| return Verdict.named(.failed, @errorName(e));
         }
         const toks = f.tokens.slice();
@@ -313,22 +332,31 @@ fn forwardHook(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
             return Verdict.named(.failed, @errorName(e));
     };
 
+    // The lane ABI packs hidden rows as [1, slots, H], while DSA expects [slots, 1, H].
+    const dim: c_int = @intCast(m.cfg.hidden_size);
+    var hidden: Array = .{ .ctx = f.hidden_in.ctx };
+    if (lanes) {
+        if (!std.mem.eql(c_int, mlx.getShape(hidden), &.{ 1, @intCast(n), dim }))
+            return Verdict.refuse(.failed, "nemochonk: invalid MTP lane hidden");
+        hidden = sc.reshape(hidden, &.{ @intCast(n), 1, dim }) catch |e| return Verdict.named(.failed, @errorName(e));
+    }
     const normed = forwardRows(
         &sc,
         m,
         h,
-        ids_1t,
-        .{ .ctx = f.hidden_in.ctx },
+        ids,
+        hidden,
         .{ .ctx = f.media.ctx },
         f.media_offset,
         ops,
-        f.caches.slice()[0],
+        f.caches.slice(),
         true,
         null,
     ) catch |e| return Verdict.named(.failed, @errorName(e));
 
     if (f.want_hidden) {
-        out.hidden = .{ .ctx = sc.out(normed).ctx };
+        const result = if (lanes) sc.reshape(normed, &.{ 1, @intCast(n), dim }) catch |e| return Verdict.named(.failed, @errorName(e)) else normed;
+        out.hidden = .{ .ctx = sc.out(result).ctx };
     }
     return .ok;
 }
@@ -353,6 +381,7 @@ pub const hooks: abi.HeadHooks = .{
     .activate = &noop,
     .release = &release,
     .forward = &forwardHook,
+    .forward_lanes = &forwardHook,
     .truncate = &truncate,
     .adopt = &adopt,
     .mark = &release,

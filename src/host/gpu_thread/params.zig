@@ -159,6 +159,21 @@ pub const LoadParams = struct {
     ctx_size: u32 = 0,
 };
 
+/// One request's live prefill progress: absolute token counts plus the
+/// processing-start stamp, written by the prefill loop and read by the
+/// connection thread. Inert unless the request asked for progress.
+pub const PrefillProgress = struct {
+    /// Absolute position: the restored prefix plus everything forwarded so far.
+    processed: std.atomic.Value(u64) = .init(0),
+    /// The whole prompt as submitted, cache included.
+    total: std.atomic.Value(u64) = .init(0),
+    /// Prefix-cache tokens restored before forwarding began.
+    cached: std.atomic.Value(u64) = .init(0),
+    /// Boot-clock ns when forwarding began; 0 = unpublished. Stored LAST with
+    /// release ordering, so an acquire load orders the three counts.
+    start_ns: std.atomic.Value(u64) = .init(0),
+};
+
 /// Submit-time parameters. `prompt_ids` and `eos_token_ids` are duped into the
 /// slot so callers can free their copies immediately. `vision_embeddings`
 /// ownership transfers into the slot when non-null (the slot will free on
@@ -171,6 +186,12 @@ pub const SubmitParams = struct {
     /// `prompt_ids` (PLD's lookup table = full_prompt + generated).
     full_prompt: ?[]const u32 = null,
     cached_tokens: u32 = 0,
+    /// `return_progress: true` on a streaming request; the engine reads the
+    /// resolved `progress` pointer, never this flag.
+    return_progress: bool = false,
+    /// The request's progress cell (see PrefillProgress); null unless
+    /// `return_progress` asked for one.
+    progress: ?*PrefillProgress = null,
     has_tools: bool = false,
     /// The server's final resolved thinking mode after request overrides and
     /// model defaults. DFlash economics key off this, not tool presence.

@@ -71,6 +71,22 @@ tokens): the long prompt keeps at least half its speed, and a shorter one never 
 meanwhile waits for it, up to about eight chunks. `--prefill-decode-share 0` turns it off with the rest of the
 chunk-boundary admission; any other value of the header is a normal request.
 
+### Prefill progress (`return_progress`)
+
+A streaming `/v1/chat/completions` request may set `"return_progress": true`. While the prompt forwards, the response interleaves `prompt_progress` frames — `chat.completion.chunk` objects with an EMPTY `choices` array and a top-level `prompt_progress` object, the shape llama.cpp and vLLM report and pi-prefill renders a bar from:
+
+```json
+{"id":"chatcmpl-…","object":"chat.completion.chunk","created":…,"model":"…","system_fingerprint":"mlx-serve","choices":[],"prompt_progress":{"total":27300,"cache":11715,"processed":17859,"time_ms":3400}}
+```
+
+- `total` / `cache` / `processed` are ABSOLUTE: `processed` counts the restored prefix plus everything forwarded, so `processed - cache` is the work done.
+- `time_ms` is prompt-PROCESSING time, stamped when this request's prefill starts — queue wait and tokenization are excluded, llama.cpp-style.
+- Cadence: the engine publishes once per prefill chunk (a batched multi-slot prefill moves a whole slot's row at once); the connection thread renders at most one frame a second. A mostly-cached prompt forwards little and its frames are brief.
+- Opt-in and streaming-only: without the flag the prefill path executes no extra instruction and no frame ever appears. Non-streaming requests, `/v1/completions`, `/v1/messages` and `/v1/responses` ignore the field.
+- Reporting engines: frames come from the MLX engine's prefill loop. Models served through the ds4 or llama.cpp GGUF engines, and proxied providers, ignore `return_progress` — no frames arrive; treat that silence as "not reported", not "stuck".
+
+Guard: `tests/test_return_progress.sh`.
+
 ## POST /v1/messages (Anthropic)
 
 ```bash
@@ -108,7 +124,7 @@ Stateful chains via `previous_response_id`, full streaming SSE with per-event `s
 
 - `GET /` — built-in web console (MLX Serve Studio): chat, image/audio/video generation, Library, Monitoring, API reference
 - `GET /health` — health check: 200 `{"status":"ok"}` once the model serves at full speed; 503 `loading` while it loads and `warming` while its start-up work (first-load warm requests, a native drafter's round timing, a background table warm) still runs
-- `GET /v1/models` — list loaded models with capabilities + engine info
+- `GET /v1/models` — list loaded models with capabilities + engine info; a chat row also carries OpenRouter's `supported_parameters`, derived from its capabilities (`tools`, `tool_choice`, `response_format`, `structured_outputs`, the core sampling fields, and `reasoning_effort` once a thinking model is loaded)
 - `POST /v1/completions` — text completions; `prompt` is a string or token ids (`[1, 2, 3]`, as lm-eval sends them), one prompt per request. `echo: true` returns the prompt ahead of the completion and, with `logprobs`, every prompt token's logprob (the first is `null`); it is refused with `stream`
 - `POST /v1/embeddings` — text embeddings (BERT, EmbeddingGemma, and last-token pooling models like Qwen3-Embedding; pooling follows the checkpoint's sentence-transformers metadata, `dimensions` truncates and renormalizes; EmbeddingGemma 2 wants its task prefix in the text, `task: search result | query: …` for a query and `title: none | text: …` for a document). EmbeddingGemma 2 also embeds images and video: send `messages` (one prompt, one embedding, like vLLM's chat embeddings) instead of `input`, with `{"type": "text"}`, `{"type": "image_url", "image_url": {"url": "data:image/png;base64,…"}}` and `{"type": "video_url", "video_url": {"frames": ["data:image/jpeg;base64,…", …]}}` parts. The parts are concatenated in order (system turns first, as the model's own template does), images keep their aspect ratio and are sized to 280 soft tokens and video frames to 140 (`processor_config.json`), at most 32 frames of a longer clip are kept, and the whole prompt must fit the 8192-token window. Remote URLs are not fetched and audio is refused by name.
 - `POST /v1/decisions` — typed decisions (d1, Clef): `{"model", "state": <string|object>, "questions": {id: {"type": "choice"|"score"|"noul", "instructions", "criteria"}}}` returns `answers` (`choice`+`confidence`+`probabilities`, `score`+`confidence`+`legend`+`probabilities`, or `noul`). An object state is serialized like Python's `json.dumps`. Limits: 64 questions (`MLX_SERVE_LAYA_MAX_QUESTIONS`), 32768 input tokens (`MLX_SERVE_LAYA_MAX_INPUT_TOKENS`), 4 MB body. A d1-2B pack also takes up to 16 `images` (base64 or data URLs); `audio` and `video` are a 400, as are images on D1-3B; `choice` criteria is an object or a list of labels, up to 255 options. d1-2B and d1-Omni-2B also take `"multiple": true` on a choice (answers `choices` and each option's P(yes) in `probabilities`) and `{"type": "number", "range": [low, high], "step"?, "unit"?}` (answers `number`, the median, and `interval`, the central 80%); `text`, `date`, `box` and a `number` without a `range` are a 400. A Clef pack also takes `truncate` (default true) and up to 16 `images` (base64 or data URLs).
