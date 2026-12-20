@@ -1326,6 +1326,7 @@ test "nemochonk gdp decode: one threadgroup per head and slot with private cache
 }
 
 test "nemochonk gdp decode: float64 reference agrees with the separate stages on CPU" {
+    mlx.dropLatchedErrorUnless(false); // The rig checks the process-wide latch after evaluating the CPU chain.
     const a = std.testing.allocator;
     const cpu = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(cpu);
