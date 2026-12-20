@@ -82,9 +82,10 @@ pub fn unrecordedInputs(config: *const model_mod.ModelConfig, memory_limit: u32)
 }
 
 /// The model's own static resident bill (not a remembered record, which a smaller layout may have sized) leaves its
-/// memory limit under the context it is configured for (`served_context.memoryBound`).
-pub fn memoryBound(config: *model_mod.ModelConfig) bool {
-    return owner.memoryBound(unrecordedInputs(config, staticMemoryLimit(config)));
+/// memory limit under the context it is configured for (`served_context.memoryBound`). Reads the chunk the load pinned
+/// and pins none.
+pub fn memoryBound(config: *const model_mod.ModelConfig) bool {
+    return owner.memoryBound(unrecordedInputs(config, memoryLimitAt(config, config.pinned_prefill_chunk)));
 }
 
 /// The context an operator set for this model, as the owner serves it (0 = auto): what the sizers bill as standing KV.
