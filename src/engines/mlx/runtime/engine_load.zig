@@ -9,6 +9,7 @@ const generate_mod = @import("../generate.zig");
 const dflash_mod = @import("../spec/dflash/dflash.zig");
 const log = @import("../../../sdk/util/log.zig");
 const served_mod = @import("../../../host/engines/served.zig");
+const chat_mod = @import("../../../host/chat/chat.zig");
 const Served = served_mod.Served;
 const Kind = served_mod.Kind;
 const GgufRoute = @import("thread.zig").GgufRoute;
@@ -50,6 +51,7 @@ pub fn loadGguf(sch: *Scheduler, params: anytype, route: GgufRoute) !void {
         const dup = try cc.allocator.dupe(u8, tmpl);
         cc.allocator.free(cc.chat_template);
         cc.chat_template = dup;
+        chat_mod.compileChatTemplates(cc.allocator, cc.chat_template, cc);
     }
     install(sch, params, s, "");
     // A GGUF load takes the scheduler's current model, as the inference thread once decoded it.
@@ -99,6 +101,7 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, name: []const u8, kind: Kin
         const dup = try cc.allocator.dupe(u8, tmpl);
         cc.allocator.free(cc.chat_template);
         cc.chat_template = dup;
+        chat_mod.compileChatTemplates(cc.allocator, cc.chat_template, cc);
     }
     install(sch, params, s, "");
 }

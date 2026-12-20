@@ -10,6 +10,7 @@ pub const foldSystemMessages = @import("types.zig").foldSystemMessages;
 pub const Message = @import("types.zig").Message;
 pub const ChatConfig = @import("types.zig").ChatConfig;
 pub const loadChatConfig = @import("template_load.zig").loadChatConfig;
+pub const compileChatTemplates = @import("template_load.zig").compileChatTemplates;
 pub const formatChat = @import("template_load.zig").formatChat;
 pub const renderChatTemplate = @import("render.zig").renderChatTemplate;
 pub const serializeMessagesJson = @import("serialize.zig").serializeMessagesJson;

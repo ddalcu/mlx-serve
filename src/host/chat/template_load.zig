@@ -21,7 +21,12 @@ const template_mod = @import("template/template.zig");
 
 /// `chat_template` (and its late-system adaptation, when the whitelist adapts it) parsed once for the
 /// model's life — best-effort like the tool-turn probe: a source that fails keeps its per-render diagnostic.
-fn compileChatTemplates(allocator: std.mem.Allocator, chat_template: []const u8, config: *ChatConfig) void {
+/// Refresh-safe: an engine that replaces `chat_template` after load calls this again on the new source.
+pub fn compileChatTemplates(allocator: std.mem.Allocator, chat_template: []const u8, config: *ChatConfig) void {
+    if (config.compiled_template) |*t| t.deinit();
+    config.compiled_template = null;
+    if (config.compiled_adapted) |*t| t.deinit();
+    config.compiled_adapted = null;
     var diag = template_mod.Diagnostic{};
     config.compiled_template = template_mod.Template.compile(allocator, chat_template, &diag) catch null;
     const adapted = qwenLateSystemTemplate(allocator, chat_template) catch null;
@@ -231,7 +236,7 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
         const eos_token: ?[]const u8 = if (is_mistral) try allocator.dupe(u8, "</s>") else null;
         errdefer if (eos_token) |e| allocator.free(e);
         const renders_tool_turn: ?bool = templateRendersToolTurn(allocator, chat_template) catch null;
-        return .{
+        var config: ChatConfig = .{
             .chat_template = chat_template,
             .bos_token = bos_token,
             .eos_token = eos_token,
@@ -239,6 +244,8 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
             .allocator = allocator,
             .renders_tool_turn = renders_tool_turn,
         };
+        compileChatTemplates(allocator, chat_template, &config);
+        return config;
     }
     const content = maybe_content.?;
     defer allocator.free(content);
@@ -298,7 +305,7 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
         false;
 
     const renders_tool_turn: ?bool = templateRendersToolTurn(allocator, chat_template) catch null;
-    return .{
+    var config: ChatConfig = .{
         .chat_template = chat_template,
         .bos_token = bos_token,
         .eos_token = eos_token,
@@ -307,6 +314,8 @@ pub fn loadChatConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
         .renders_tool_turn = renders_tool_turn,
         .image_placeholder = if (dsv41) "<\xef\xbd\x9cdeepseek_image\xef\xbd\x9c>" else null,
     };
+    compileChatTemplates(allocator, chat_template, &config);
+    return config;
 }
 
 /// Format chat messages into token IDs using the model's Jinja chat template.
@@ -825,4 +834,56 @@ test "loadChatConfig: an mlx-lm nemochonk pack without a template gets Mistral's
     try testing.expectEqualStrings(MISTRAL_V15_CHAT_TEMPLATE, cc.chat_template);
     try testing.expectEqualStrings("<s>", cc.bos_token.?);
     try testing.expectEqualStrings("</s>", cc.eos_token.?);
+}
+
+test "loadChatConfig: the loaded template arrives compiled, and a post-load source swap recompiles" {
+    const io = testing.io;
+    const allocator = testing.allocator;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &path_buf);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"qwen3\",\"hidden_size\":64}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{\"chat_template\":\"{% for m in messages %}[{{ m.role }}] {{ m.content }}|{% endfor %}\"}" });
+    var cc = try loadChatConfig(io, allocator, path_buf[0..root_len]);
+    defer cc.deinit();
+
+    // The config the loader returns carries a parsed tree, and rendering it equals the ad-hoc render.
+    try testing.expect(cc.compiled_template != null);
+    const msgs = "[{\"role\":\"user\",\"content\":\"hi\"}]";
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var diag = template_mod.Diagnostic{};
+    const via_tree = try template_mod.renderJson(arena, .{
+        .template = "{{ {% not a template",
+        .compiled = &cc.compiled_template.?,
+        .messages_json = msgs,
+        .tools_json = null,
+        .extra_json = "{}",
+        .add_generation_prompt = false,
+    }, &diag);
+    const via_source = try template_mod.renderJson(arena, .{
+        .template = cc.chat_template,
+        .messages_json = msgs,
+        .tools_json = null,
+        .extra_json = "{}",
+        .add_generation_prompt = false,
+    }, &diag);
+    try testing.expectEqualStrings(via_source, via_tree);
+
+    // The engine path: chat_template replaced after load, the trees follow the new source.
+    const dup = try allocator.dupe(u8, "REPLACED {{ messages|length }}");
+    allocator.free(cc.chat_template);
+    cc.chat_template = dup;
+    compileChatTemplates(allocator, cc.chat_template, &cc);
+    const swapped = try template_mod.renderJson(arena, .{
+        .template = "{{ {% not a template",
+        .compiled = &cc.compiled_template.?,
+        .messages_json = msgs,
+        .tools_json = null,
+        .extra_json = "{}",
+        .add_generation_prompt = false,
+    }, &diag);
+    try testing.expectEqualStrings("REPLACED 1", swapped);
 }
