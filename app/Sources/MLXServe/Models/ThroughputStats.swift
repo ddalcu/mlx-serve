@@ -21,6 +21,8 @@ struct ThroughputSnapshot: Equatable {
     /// A request is being served or waiting its turn.
     var busy: Bool = false
     var takenAt: TimeInterval = 0
+    /// Server monotonic ms when its sampler last set the live gauges (every 2 s); nil from an older server.
+    var liveSampledMs: Int64?
     /// Unix seconds the server process started: a different one means its counters began again from zero.
     var processStart: Int64 = 0
     /// Every model's share of the success counters since the process started, keyed by model id.
@@ -54,12 +56,32 @@ struct ThroughputSnapshot: Equatable {
         return Double(current - previous) / seconds
     }
 
+    /// The live gauges have not been sampled again since `previous`: there is no new interval to read a rate from.
+    func sameSample(as previous: ThroughputSnapshot) -> Bool {
+        liveSampledMs != nil && liveSampledMs == previous.liveSampledMs
+    }
+
+    /// Seconds between the two samples, on the server's sampler clock when both carry it: the gauges move only every
+    /// 2 s, so dividing by the poll times read every other 1 s poll as double the rate.
+    func seconds(since previous: ThroughputSnapshot) -> TimeInterval {
+        if let a = previous.liveSampledMs, let b = liveSampledMs { return Double(b - a) / 1000 }
+        return takenAt - previous.takenAt
+    }
+
     func decodeTPS(since previous: ThroughputSnapshot) -> Double? {
-        Self.rate(previous.displayedTokens, displayedTokens, seconds: takenAt - previous.takenAt)
+        Self.rate(previous.displayedTokens, displayedTokens, seconds: seconds(since: previous))
     }
 
     func prefillTPS(since previous: ThroughputSnapshot) -> Double? {
-        Self.rate(previous.prefillLive, prefillLive, seconds: takenAt - previous.takenAt)
+        Self.rate(previous.prefillLive, prefillLive, seconds: seconds(since: previous))
+    }
+
+    /// A shown rate eased halfway toward the newest: prefill advances a whole chunk at a time, so one sample holds
+    /// two chunks and the next one. Nothing moving clears it.
+    static func smoothed(_ shown: Double?, _ next: Double?) -> Double? {
+        guard let next else { return nil }
+        guard let shown else { return next }
+        return shown + (next - shown) / 2
     }
 
     static func parse(_ json: [String: Any], at now: TimeInterval) -> ThroughputSnapshot {
@@ -83,6 +105,7 @@ struct ThroughputSnapshot: Equatable {
             prefilling: int(gauges, "requests_prefilling") > 0,
             busy: int(gauges, "requests_running") + int(gauges, "requests_waiting") + int(gauges, "requests_prefilling") > 0,
             takenAt: now,
+            liveSampledMs: (gauges["live_sampled_ms"] as? NSNumber)?.int64Value,
             processStart: int(gauges, "process_start_time_seconds"),
             usage: usage(json["usage"] as? [[String: Any]] ?? [])
         )

@@ -5,7 +5,7 @@ mlx-serve on NVIDIA GPUs: MLX's CUDA backend on Linux (x86_64 and aarch64) and W
 ## Building
 
 - **Linux**: `./scripts/build-linux.sh` from a fresh checkout. It checks prerequisites, submodules and Zig, and detects the GPU arch (`CUDA_ARCH="75;86;120"` for RTX 20-50; aarch64 too: GH200, Thor, DGX Spark). Then it runs `build-mlx-linux.sh` (applies `patches/mlx-cuda-*.patch`), `fetch-llama.sh` and `zig build -Doptimize=ReleaseFast`.
-- **Windows**: `powershell -File scripts\build-windows.ps1`. MLX + mlx-c are built by MSVC with CUDA 13.0 + cuDNN (`build-mlx-windows.ps1`), llama.cpp comes from its release, then `zig build -Dtarget=x86_64-windows-gnu` (also cross from Linux with `lib/mlx-win` staged). Users install CUDA 13 + cuDNN 9 (`CUDA_PATH`, `CUDNN_PATH`); no CUDA DLL ships. No LAN or WebP there.
+- **Windows**: `powershell -File scripts\build-windows.ps1`. MLX + mlx-c are built by MSVC with CUDA 13.0 + cuDNN (`build-mlx-windows.ps1`), llama.cpp comes from its release, then `zig build -Dtarget=x86_64-windows-gnu` (also cross from Linux with `lib/mlx-win` staged). Users install CUDA 13 + cuDNN 9 (`CUDA_PATH`, `CUDNN_PATH`); no CUDA DLL ships. No LAN there.
 - **Parallel builds** use `-Dunits=true -Dstrip=true` to compile the host, engine, and plugin groups as separate objects without debug info on Linux and Windows. Both build scripts accept those flags through `ZIG_BUILD_ARGS`. Use `ZIG_OPTIMIZE` to override the ReleaseFast default. Windows PRs use four plugin groups. Pushes to `main` and manual runs build a single ReleaseFast unit and package the release archive.
 - **MLX's kernel JIT needs the toolkit headers** through `CUDA_HOME`. `mlx.exportCudaHome` fills in `/opt/cuda` for the server; tests need it exported by hand.
 - **`build-linux.sh` snaps clean submodules back to their pins** (`check-submodules.sh --fix`): a submodule checked out at another commit on purpose comes back at the pin.
@@ -46,7 +46,8 @@ mlx-serve on NVIDIA GPUs: MLX's CUDA backend on Linux (x86_64 and aarch64) and W
   - sm_120 runs `sdk/blocks/qmm/qmv_cuda.zig` (`MLX_SERVE_CUDA_QMV_TC=0|1`).
   - GB10 runs 2..6 rows through `patches/mlx-cuda-qmv-rows.patch` (`MLX_CUDA_QMV_MAX_ROWS`).
   - Other devices stay on MLX's `qmm_sm80`.
-  - `qmv_cuda` declines unless the weight is 4-bit affine, group 32/64/128, bf16/f16, and `k % 128 == 0`.
+  - `qmv_cuda` declines unless the weight is 4- or 8-bit affine, group 32/64/128, bf16/f16, and `k % 128 == 0`.
+- **Music DiT linears (ACE-Step, the YuE2 NAR, HeartMuLa's codec) run MXFP8 on sm_100 and later** (LOSSY, on by default, `--no-w8a8` off): `sdk/blocks/linear/mxfp8_cuda.zig` requantizes them at load, replacing the packed weights, and runs MLX's cuBLASLt `qqmm`.
 
 ## Memory
 
@@ -209,7 +210,7 @@ Guard: `below 4 rows per expert MLX's sorted mat-vec is bit-identical to its per
 
 Defect: on a DGX Spark the same greedy request drifted from run to run (logprobs ~0.1 apart, another token after 15-150), and one 64-token prefill forward repeated in a process moved logits by up to 5. The first output to differ was a `qmm_sm80` quantized matmul whose inputs were bit-identical.
 Cause: `qmm_sm80`'s epilogue writes C into the shared memory of the A/B pipeline while its last prefetches can still land. the gather-qmm-rhs backport (#899, now upstream as #4554) waits for them, but MLX caches compiled kernels by module name under `<tmp>/mlx/<version>/ptx`, so a box that compiled the kernel before the patch kept running the racy build.
-Fix: `mlx.exportPtxCacheDir` points `MLX_PTX_CACHE_DIR` (unless set) at `<tmp>/mlx-serve-ptx/<id>`, the id hashing `lib/mlx/.version` (MLX commits, patch inputs, CUDA arch), so each patch set compiles its own kernels. The stamp reaches the binary through the build graph (module `mlx_stamp`): read at configure time, it was cached and an incremental build after an MLX update kept the old id. A hand edit to `lib/mlx-src` keeps the id: delete that directory.
+Fix: `mlx.exportPtxCacheDir` points `MLX_PTX_CACHE_DIR` (unless set) at `<root>/mlx-serve-ptx/<id>` (root `~/.mlx-serve/cache` on Linux, where `/tmp` is usually tmpfs and a reboot recompiled every kernel; the temp dir on Windows), the id hashing `lib/mlx/.version` (MLX commits, patch inputs, CUDA arch), so each patch set compiles its own kernels. The stamp reaches the binary through the build graph (module `mlx_stamp`): read at configure time, it was cached and an incremental build after an MLX update kept the old id. A hand edit to `lib/mlx-src` keeps the id: delete that directory.
 Guard: `ptxCacheDir: each staged MLX build compiles into its own kernel cache`, `stampId: a rebuilt MLX gets a cache of its own`; `QWEN4_TEST_MODEL=<pack> zig build test -Dtest-filter="one lazy 64-token forward"` (4 of 4 repeats differ on the pre-#899 kernel).
 
 ### Start-up took 100 s: every custom kernel compiled again in each process
@@ -240,6 +241,13 @@ Cause: `modelopt_pack.adapt` reinterpreted each e4m3 tensor as u32 words with `m
 Fix: `adapt` runs on `mlx.weightLoadStream()`. Decode +1.5%.
 Guard: `ModelOpt: an FP8 linear loaded into the GPU's pool stays there` (reads the device address with a kernel: asking MLX for the pointer migrates the buffer).
 
+### A tiny pack's prefill ended some test runs with CUDA error 700
+
+Defect: on a GB10 a shard of the suite failed about one run in three with `illegal address` at a 700-token prefill of the 128-wide proof pack, then at every test after it.
+Cause: MLX's `qmm_sm80` mainloop prefetches K tiles ahead without checking K, so a K of one or two tiles loads a tile past x and past the packed weights (32 bytes past a 4-bit 128x128 weight). The values are never multiplied; the read faults when the buffer ends a mapped region.
+Fix: `patches/mlx-cuda-qmm-short-k-prefetch.patch` keeps the prefetch on the last tile. Outputs are unchanged. Models with K of 192 and up never took the path.
+Guard: `tests/test_cuda_qmm_short_k.sh` (memcheck on short-K matmuls; a suite replay cannot show it).
+
 ## MLX patches and what could move into mlx-serve
 
 | Patch | What it changes | Could be a kernel we pass in? |
@@ -251,6 +259,7 @@ Guard: `ModelOpt: an FP8 linear loaded into the GPU's pool stays there` (reads t
 | `mlx-cuda-sorted-gather-experts.patch` | the sorted fp expert gather's grid: CTAs per (N tile, expert), heavy experts split | No: it reuses `qmm_sm80`'s mainloop |
 | `mlx-cuda-graphs-switch.patch` | `mlx_cuda_set_graphs`: CUDA graphs on or off at runtime | No: the encoder's mode |
 | `mlx-cuda-sorted-gather-matvec.patch` | below 4 rows per expert, the sorted fp gather's mat-vec loads each expert once per run of rows | Yes: a `cuda_kernel` could take it, if it reproduced `row_dot`'s arithmetic |
+| `mlx-cuda-qmm-short-k-prefetch.patch` | `qmm_sm80` prefetches no tile past a K of one or two tiles | No: MLX's own kernel; a fix to send upstream |
 | `mlx-cuda-custom-kernel-disk-cache.patch` | `cuda_kernel` modules go to the disk kernel cache like MLX's own | No: MLX's JIT cache |
 | `mlx-cuda-windows-toolkit-dirs.patch` | DLL search folders on Windows | No: not a kernel |
 | `mlx-io-read-batches.patch` | Linux `ParallelFileReader` reads of 2 MiB and up split into parallel pread batches (was 32 MiB) | No: host file I/O, not a kernel |

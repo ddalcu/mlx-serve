@@ -27,6 +27,7 @@ const scope_mod = @import("../../mlx/scope.zig");
 const snake_block = @import("../../sdk/blocks/vae/snake.zig");
 const oobleck = @import("../../sdk/blocks/vae/oobleck.zig");
 const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
+const mxfp8 = @import("../../sdk/blocks/linear/mxfp8_cuda.zig");
 const fused_rows = @import("../../sdk/blocks/linear/fused_rows.zig");
 const fused_act = @import("../../sdk/blocks/mlp/fused_activations.zig");
 const add_norm = @import("../../sdk/blocks/norms/add_norm.zig");
@@ -406,8 +407,17 @@ const Path = struct {
     /// NAR W8A8 int8 fused projections (stacked `q|k|v`, interleaved `gate|up` for `forwardSwiglu`).
     qkv_w8: ?w8a8.Weight = null,
     gu_w8: ?w8a8.Weight = null,
+    /// NAR MXFP8 copies for the CUDA `--w8a8` route (stacked `q|k|v`, joined `gate|up`, `o`, `down`).
+    qkv_mx8: ?mxfp8.Weight = null,
+    gu_mx8: ?mxfp8.Weight = null,
+    o_mx8: ?mxfp8.Weight = null,
+    down_mx8: ?mxfp8.Weight = null,
 
     fn deinitW8(self: *Path) void {
+        inline for (.{ "qkv_mx8", "gu_mx8", "o_mx8", "down_mx8" }) |f| if (@field(self, f)) |*w| {
+            w.deinit();
+            @field(self, f) = null;
+        };
         if (self.qkv_w8) |*w| {
             w.deinit();
             self.qkv_w8 = null;
@@ -446,6 +456,27 @@ fn resolvePath(w: *const Weights, li: usize, comptime ln: []const u8, comptime a
         .up = try linear(w, p ++ mlp ++ ".up_proj", .{li}, hidden),
         .down = try linear(w, p ++ mlp ++ ".down_proj", .{li}, ffn_in),
     };
+}
+
+/// The CUDA MXFP8 copy of an affine, bias-free linear the route takes; null keeps `l`.
+fn mx8Of(l: ?*const Linear, s: mlx.mlx_stream) !?mxfp8.Weight {
+    const lin = l orelse return null;
+    const sca = lin.scales orelse return null;
+    if (lin.bias != null) return null;
+    const n: u32 = @intCast(ops.shape(lin.w)[0]);
+    const k: u32 = @intCast(@divExact(ops.shape(lin.w)[1] * 32, @as(c_int, @intCast(lin.bits))));
+    if (!mxfp8.eligible(n, k)) return null;
+    return try mxfp8.Weight.fromAffine(lin.w, sca, lin.biases, lin.bits, lin.group_size, s);
+}
+
+/// Releases the `pg`-owned packed arrays of a fused linear and its row views once an MXFP8 copy replaces them.
+fn releasePacked(pg: *Graph, ls: []const *Linear) void {
+    for (ls) |l| {
+        pg.drop(l.w);
+        if (l.scales) |sc| pg.drop(sc);
+        if (l.biases.ctx != null) pg.drop(l.biases);
+        l.* = .{ .w = .{ .ctx = null } };
+    }
 }
 
 /// `l` over the last axis of `x`: W8A8 int8 on NAX, `qmatmulBits` on GPU, stock `qmm` on CPU.
@@ -806,10 +837,10 @@ pub const Engine = struct {
         return out;
     }
 
-    /// Load-time GPU preparation: fuse QKV & gate|up, fuse W8A8 NAR weights, slice lm_head per phase,
-    /// precompute RoPE inv_freq & time freqs, repack VAE ConvT1 weights & f32 Snake params.
+    /// Load-time GPU preparation (Metal or CUDA): fuse QKV & gate|up, fuse W8A8 NAR weights, slice lm_head per
+    /// phase, precompute RoPE inv_freq & time freqs, repack VAE ConvT1 weights (Metal) & f32 Snake params.
     fn prepareFast(self: *Engine) !void {
-        if (!mlx.streamIsGpu(self.s)) return;
+        if (!mlx.streamOnGpuDevice(self.s)) return;
         self.use_gpu_fast = true;
         self.prep_g = Graph.init(self.allocator, self.s);
         const pg = &self.prep_g.?;
@@ -867,6 +898,29 @@ pub const Engine = struct {
             }
             try self.preTransposeDense(pg, &l.nar.o, "model.layers.{d}.nar_self_attn.o_proj", .{i});
             try self.preTransposeDense(pg, &l.nar.down, "model.layers.{d}.nar_mlp.down_proj", .{i});
+            // The fast path reads only the MXFP8 copies: each releases the packed arrays it replaces.
+            if (mxfp8.enabled()) {
+                if (try mx8Of(if (l.nar.qkv_fused) |*f| f else null, self.s)) |m| {
+                    l.nar.qkv_mx8 = m;
+                    releasePacked(pg, &.{ &l.nar.qkv_fused.?, &l.nar.q, &l.nar.k, &l.nar.v });
+                    l.nar.qkv_fused = null;
+                }
+                if (try mx8Of(if (l.nar.gu_fused) |*f| f else null, self.s)) |m| {
+                    l.nar.gu_mx8 = m;
+                    releasePacked(pg, &.{ &l.nar.gu_fused.?, &l.nar.gate, &l.nar.up });
+                    l.nar.gu_fused = null;
+                }
+                if (try mx8Of(&l.nar.o, self.s)) |m| {
+                    l.nar.o_mx8 = m;
+                    try self.dropLinearKeys("model.layers.{d}.nar_self_attn.o_proj", .{i});
+                    l.nar.o = .{ .w = .{ .ctx = null } };
+                }
+                if (try mx8Of(&l.nar.down, self.s)) |m| {
+                    l.nar.down_mx8 = m;
+                    try self.dropLinearKeys("model.layers.{d}.nar_mlp.down_proj", .{i});
+                    l.nar.down = .{ .w = .{ .ctx = null } };
+                }
+            }
         }
 
         // Oobleck VAE: pre-cast Snake alpha/beta to f32, cast conv weights/biases to f16 (2.7x faster,
@@ -899,7 +953,7 @@ pub const Engine = struct {
             const li = bi + 1;
             const w = self.vaeW("layers.{d}.layers.1.weight", .{li}) catch continue;
             const sh = ops.shape(w);
-            if (sh.len == 3 and sh[1] == 2 * stride and sh[0] > 0 and @rem(sh[0], 4) == 0) {
+            if (mlx.streamIsGpu(self.s) and sh.len == 3 and sh[1] == 2 * stride and sh[0] > 0 and @rem(sh[0], 4) == 0) {
                 const w_poly = try pg.adopt(try oobleck.repackConvT1Weight(w, self.s));
                 var bbuf: [160]u8 = undefined;
                 const bias = self.vw.get(try std.fmt.bufPrint(&bbuf, "layers.{d}.layers.1.bias", .{li}));
@@ -958,6 +1012,8 @@ pub const Engine = struct {
         if (self.use_gpu_fast) {
             const qkv_y: ?A = if (p.qkv_w8) |*q8|
                 try g.adopt(try w8a8.forward(h, q8, g.s))
+            else if (p.qkv_mx8) |*m8|
+                try g.adopt(try mxfp8.forward(h, m8, g.s))
             else if (p.qkv_fused) |*qf|
                 try project(g, qf, h)
             else
@@ -994,10 +1050,10 @@ pub const Engine = struct {
         if (self.use_gpu_fast) {
             if (p.gu_w8) |*gu8| {
                 const act = try g.adopt(try w8a8.forwardSwiglu(m, gu8, g.s));
-                return project(g, &p.down, act);
+                return downProject(g, p, act);
             }
-            if (p.gu_fused) |*guf| {
-                const both = try project(g, guf, m);
+            const both_opt: ?A = if (p.gu_mx8) |*m8| try g.adopt(try mxfp8.forward(m, m8, g.s)) else if (p.gu_fused) |*guf| try project(g, guf, m) else null;
+            if (both_opt) |both| {
                 const act = if (try fused_act.swigluJoined(g.s, both)) |y|
                     try g.adopt(y)
                 else blk: {
@@ -1006,18 +1062,23 @@ pub const Engine = struct {
                     const up = try g.sliceAxis(both, 2, ffn, 2 * ffn);
                     break :blk try g.mul(try g.silu(ga), up);
                 };
-                return project(g, &p.down, act);
+                return downProject(g, p, act);
             }
         }
         const gu = try g.mul(try g.silu(try project(g, &p.gate, m)), try project(g, &p.up, m));
         return project(g, &p.down, gu);
     }
 
+    fn downProject(g: *Graph, p: *const Path, act: A) !A {
+        if (p.down_mx8) |*m8| return g.adopt(try mxfp8.forward(act, m8, g.s));
+        return project(g, &p.down, act);
+    }
+
     /// `x + o(attn_flat)` → fused norm → SwiGLU MLP → residual (+ optional fused next norm).
     fn finishFlat(self: *const Engine, parent: *Graph, p: *const Path, x: A, attn_flat: A, next_ln: ?A) !struct { x: A, normed: ?A } {
         var g = parent.scope();
         defer g.deinit();
-        const o_out = try project(&g, &p.o, attn_flat);
+        const o_out = if (p.o_mx8) |*m8| try g.adopt(try mxfp8.forward(attn_flat, m8, g.s)) else try project(&g, &p.o, attn_flat);
         const mid = try self.addNormPair(&g, x, o_out, p.mlp_ln);
         const down_out = try self.mlpForward(&g, p, mid.normed);
         if (next_ln) |nln| {
@@ -1192,9 +1253,10 @@ pub const Engine = struct {
     ) !struct { global_tok: A, next_hist: A } {
         var g = parent.scope();
         defer g.deinit();
+        // One draw per token whichever arm samples, so a seed draws the same song where the kernel declines.
+        const u_draw: f32 = if (s.temperature > 0) @floatCast(prng.random().float(f64)) else 0.0;
         // Fast path: single-dispatch exact Metal radix top-k + rep-penalty + nucleus draw.
         if (s.penalty_window <= 128 and s.top_k <= 128) {
-            const u_draw: f32 = if (s.temperature > 0) @floatCast(prng.random().float(f64)) else 0.0;
             if (try yue2_kernels.sample(logits, hist_gpu, .{
                 .inv_temp = if (s.temperature > 0) 1.0 / s.temperature else 0.0,
                 .rep_pen = if (step > 0) s.repetition_penalty else 1.0,
@@ -1278,9 +1340,8 @@ pub const Engine = struct {
                 const removed = try g.call(mlx.mlx_logical_and, .{ past_floor, try g.greater(cum, try g.scalar(s.top_p, .float32)) });
                 kept = try g.where(removed, try g.scalar(0, .float32), probs);
             }
-            const u: f32 = @floatCast(prng.random().float(f64));
             const cdf = try g.call(mlx.mlx_cumsum_axis, .{ kept, @as(c_int, 0), false, true, mlx.mlx_optional_dtype{ .value = .float32, .has_value = false } });
-            const thresh = try g.mul(try g.sum(kept, 0, false), try g.scalar(u, .float32));
+            const thresh = try g.mul(try g.sum(kept, 0, false), try g.scalar(u_draw, .float32));
             const idx = try g.argmax(try g.greater(cdf, thresh), 0, false);
             break :blk try g.reshape(try g.astype(try g.take(cand_ids, idx, 0), .int32), &.{1});
         };
@@ -3444,6 +3505,41 @@ test "yue2 GPU parity: NAR W8A8 + qkvRope + addNorm match bf16 reference" {
     try testing.expect(m.cos > 0.995 and m.rms > 0.97 and m.rms < 1.03);
 }
 
+test "yue2 GPU parity: the CUDA MXFP8 NAR matches the packed one" {
+    const a = testing.allocator;
+    const prev = w8a8.w8a8State().cuda_fp8;
+    defer w8a8.w8a8State().cuda_fp8 = prev;
+    w8a8.w8a8State().cuda_fp8 = true;
+    if (!mxfp8.enabled()) return error.SkipZigTest;
+    var got_fx = try GpuRealFixture.init(a, 2, false, true);
+    defer got_fx.deinit();
+    try testing.expect(got_fx.e.layers[0].nar.qkv_mx8 != null and got_fx.e.layers[0].nar.down_mx8 != null);
+    w8a8.w8a8State().cuda_fp8 = false;
+    var ref_fx = try GpuRealFixture.init(a, 2, false, true);
+    defer ref_fx.deinit();
+
+    var g = Graph.init(a, got_fx.e.s);
+    defer g.deinit();
+    const ar_len: usize = 137;
+    const ar_ids = try a.alloc(u32, ar_len);
+    defer a.free(ar_ids);
+    for (ar_ids, 0..) |*id, i| id.* = @intCast(100 + (i % 500));
+    var ar_kv: [2]ArKv = undefined;
+    const built = try legacy.arPrefillKv(ref_fx.e, a, ar_ids, &ar_kv);
+    defer for (ar_kv[0..built]) |kv| {
+        _ = mlx.mlx_array_free(kv.k);
+        _ = mlx.mlx_array_free(kv.v);
+    };
+    const state = try g.astype(try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ 96, LATENT_DIM }, 2, .float32, 0, 1.0, try g.call(mlx.mlx_random_key, .{55}) }), .bfloat16);
+    try ops.eval(state);
+    const v_ref = try ref_fx.e.velocityOpt(&g, state, 1.0986123, &ar_kv, null, null, @intCast(ar_len), null, null);
+    const v_got = try got_fx.e.velocityOpt(&g, state, 1.0986123, &ar_kv, null, null, @intCast(ar_len), null, null);
+    const m = try cosineF32(a, v_got, v_ref, got_fx.e.s);
+    std.debug.print("[yue2-gpu-parity] NAR mxfp8: cos={d:.6} rms_ratio={d:.4}\n", .{ m.cos, m.rms });
+    // MXFP8 rounds both operands of every NAR linear (~4% rms each): looser than the int8 route's bar.
+    try testing.expect(m.cos > 0.99 and m.rms > 0.97 and m.rms < 1.03);
+}
+
 /// The memory a loaded engine from the pack at `dir` holds; the int8 NAR copies are evaluated by the conversion.
 fn loadResident(io: std.Io, a: std.mem.Allocator, dir: []const u8) !usize {
     var before: usize = 0;
@@ -3473,6 +3569,22 @@ test "yue2 NAR: the w8a8 load holds what its bill says" {
     // The NAR is a small share of the pack, inside expectBilled's 5%-of-pack slack: hold it to a tenth of its own bill.
     const got = @as(i64, @intCast(int8_bytes)) - @as(i64, @intCast(packed_bytes));
     try testing.expect(billed != 0 and @abs(got - billed) * 10 < @abs(billed));
+}
+
+// The MXFP8 copies replace the packed NAR linears they come from (one e8m0 scale per 32 is less than an 8-bit g64
+// pack's bf16 scale and bias per 64), so the load holds no more than the packed one. YUE2_TEST_MODEL.
+test "yue2 NAR: the CUDA MXFP8 load holds no more than the packed one" {
+    const prev = w8a8.w8a8State().cuda_fp8;
+    defer w8a8.w8a8State().cuda_fp8 = prev;
+    w8a8.w8a8State().cuda_fp8 = true;
+    if (!mxfp8.enabled()) return error.SkipZigTest;
+    const dir = std.mem.span(std.c.getenv("YUE2_TEST_MODEL") orelse return error.SkipZigTest);
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const mx8_bytes = try loadResident(io, testing.allocator, dir);
+    w8a8.w8a8State().cuda_fp8 = false;
+    const packed_bytes = try loadResident(io, testing.allocator, dir);
+    std.debug.print("[yue2] resident: mxfp8 {d} vs packed {d}\n", .{ mx8_bytes, packed_bytes });
+    try testing.expect(mx8_bytes <= packed_bytes);
 }
 
 test "yue2 GPU parity: Oobleck fused Snake + snakeRes + odd/even convT1Overlap match unfused decoder" {

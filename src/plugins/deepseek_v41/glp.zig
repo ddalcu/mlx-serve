@@ -88,20 +88,26 @@ pub fn arm(m: *dsv41.Dsv41Model, armed: glp_mod.Armed) !void {
 }
 
 pub fn has(m: *const dsv41.Dsv41Model, layer: usize) bool {
-    const g = if (m.glp) |*g| g else return false;
+    const g = active(m) orelse return false;
     return g.has(layer);
+}
+
+/// The armed vector when the running pass is a `+glp` request's.
+fn active(m: *const dsv41.Dsv41Model) ?*const Glp {
+    if (!m.glp_on) return null;
+    return if (m.glp) |*g| g else null;
 }
 
 /// Post-fold, pre-Engram steering for layer `layer` on multi-copy stream `x` `[T, C, H]`.
 pub fn steerFold(sc: *Scope, m: *const dsv41.Dsv41Model, layer: usize, x: A) !A {
-    const g = if (m.glp) |*g| g else return x;
+    const g = active(m) orelse return x;
     const l = (if (layer < g.layers.len) g.layers[layer] else null) orelse return x;
     return sc.keep(try project_out.projectOutMean(x, l.col, g.alpha, l.row, sc.s));
 }
 
 /// Companion attention output writer (`wo_b`) steering for layer `layer` on `ao` `[T, H]`.
 pub fn steerAttnOut(sc: *Scope, m: *const dsv41.Dsv41Model, layer: usize, ao: A) !A {
-    const g = if (m.glp) |*g| g else return ao;
+    const g = active(m) orelse return ao;
     const l = (if (layer < g.layers.len) g.layers[layer] else null) orelse return ao;
     return sc.keep(try project_out.projectOut(ao, l.col, g.alpha, l.row, sc.s));
 }
@@ -140,6 +146,7 @@ test "deepseek_v41 glp: steerFold and steerAttnOut shift mean and o_proj along d
     var m: dsv41.Dsv41Model = undefined;
     m.glp = try Glp.init(testing.allocator, &v, 3, 1.0);
     defer m.glp.?.deinit();
+    m.glp_on = false;
 
     var sc = Scope.init(testing.allocator, st);
     defer sc.deinit();
@@ -154,6 +161,9 @@ test "deepseek_v41 glp: steerFold and steerAttnOut shift mean and o_proj along d
     const x = try sc.keep(mlx.mlx_array_new_data(&x_data, &[_]c_int{ 1, 4, 4 }, 3, .float32));
     const untouched = try steerFold(&sc, &m, 0, x);
     try testing.expectEqual(x.ctx, untouched.ctx);
+    // A plain request's pass leaves even a steered layer alone.
+    try testing.expectEqual(x.ctx, (try steerFold(&sc, &m, 1, x)).ctx);
+    m.glp_on = true;
 
     const folded = try steerFold(&sc, &m, 1, x);
     const got = try parity.evalToF32(testing.allocator, folded, x_data.len, st);

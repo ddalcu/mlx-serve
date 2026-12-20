@@ -91,7 +91,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     const Inner = if (TyInfo == .pointer) TyInfo.pointer.child else Ty;
     params.entry.load_progress.start(io_util.nowMsMonotonic(sch.io));
     // A model an outside engine plugin names is its, over every built-in.
-    if (@import("../../host/plugins/loader.zig").engineFor(std.fs.path.basename(params.model_dir))) |p| return engines_load.loadOutside(sch, params, p);
+    if (@import("../../host/plugins/loader.zig").engineFor(std.fs.path.basename(params.model_dir))) |p| return engines_load.loadOutside(sch, params, p.name(), .plugin, @ptrCast(@alignCast(p.manifest.table)));
+    // An STQ pack of a type Sushi runs is Sushi's.
+    if (@import("../../host/engines/sushi.zig").serves(params.model_dir)) return engines_load.loadOutside(sch, params, "sushi", .sushi, engines_served.table(.sushi) orelse return error.EngineUnavailable);
     const ane_declined = if (@hasField(Inner, "ane_declined")) params.ane_declined else false;
     if (params.gguf == null and engines_served.aneWanted(params.config, params.ane) and !ane_declined and engines_load.aneAdmit(sch, params) and try engines_load.aneOpen(sch, params)) return;
     if (params.gguf) |route| return engines_load.loadGguf(sch, params, route);
@@ -106,7 +108,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
     const model_bytes = try fitAccel(sch, params, params.resident_model_bytes orelse blk: {
         const scanned = try residentModelDiskBytes(sch.allocator, sch.io, params.model_dir, params.config);
-        break :blk residentGateBytes(scanned, params.entry.bytes_on_disk, true).?;
+        break :blk residentGateBytes(scanned, params.entry.bytes_on_disk, .mlx_text).?;
     });
     const declined = ane_declined or (params.gguf == null and engines_served.aneWanted(params.config, params.ane));
     const served_prior = params.entry.served;
@@ -861,7 +863,6 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     entry.vision_encoder = vision_ptr;
     entry.drafter = drafter_ptr;
     entry.dflash = dflash_ptr;
-    if (entry.config) |c| c.drafter_ctx_bytes_per_token = if (dflash_ptr) |d| dflash_mod.ctxBytesPerToken(&d.config) else 0;
     entry.drafter_block_size = sch.drafter_block_size;
     const head_ref: ?generate_mod.MtpHeadRef = if (mtp_ptr) |h|
         generate_mod.MtpHeadRef{ .qwen = h }
@@ -894,10 +895,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // Transfer ownership of the heap-allocated CPU state from `params` to
     // the entry. The caller (main.zig) MUST NOT free these — `LoadedModel.deinit`
     // walks them in the same `*X` pointer form they came in.
-    entry.releaseRetainedCpuState();
-    entry.config = params.config;
-    entry.tokenizer = params.tok;
-    entry.chat_config = params.chat_config;
+    installRetainedCpuState(entry, params, if (dflash_ptr) |d| &d.config else null);
     // Per-model hot prefix cache (Plan 03 → Plan 05 move). Hybrid recurrent
     // archs are accepted iff `ssm_checkpoint_stride > 0` (Phase 1 of the
     // performance plan): with per-stride SSM checkpoints we can rewind both
@@ -1271,6 +1269,18 @@ fn dsv41WarmIds(ids: *[8789]u32, vocab: u32) [2][]const u32 {
     return .{ ids[1..], ids };
 }
 
+fn installRetainedCpuState(
+    entry: *model_registry_mod.LoadedModel,
+    params: anytype,
+    dflash_cfg: ?*const dflash_mod.DflashConfig,
+) void {
+    params.config.drafter_ctx_bytes_per_token = if (dflash_cfg) |cfg| dflash_mod.ctxBytesPerToken(cfg) else 0;
+    entry.releaseRetainedCpuState();
+    entry.config = params.config;
+    entry.tokenizer = params.tok;
+    entry.chat_config = params.chat_config;
+}
+
 // ── tests ──
 
 test "dsv41 full warmup covers both CED shapes without restoring a prompt prefix" {
@@ -1385,4 +1395,66 @@ test "fitAccel: a load whose accelerators do not fit declines them, and no idle 
     try testing.expectEqual(@as(u64, 10), try fitAccel(&sch, params, billed));
     try testing.expect(config.accel_declined);
     try testing.expectEqual(model_registry_mod.LoadState.ready, idle.state);
+}
+
+// Bar: installing retained CPU state sets `drafter_ctx_bytes_per_token` on the newly installed config on both initial load and reload, and zeroes it when DFlash is absent.
+test "installRetainedCpuState: persists DFlash drafter_ctx_bytes_per_token across initial load, reload, and DFlash-absent reload" {
+    const a = testing.allocator;
+    const dflash_cfg: dflash_mod.DflashConfig = .{
+        .hidden_size = 1024,
+        .num_hidden_layers = 5,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 8,
+        .head_dim = 128,
+        .intermediate_size = 2048,
+        .rms_norm_eps = 1e-6,
+        .rope_theta = 1000000.0,
+        .sliding_window = 0,
+        .layer_types = &.{},
+        .block_size = 16,
+        .mask_token_id = 0,
+        .target_layer_ids = &.{},
+    };
+    const expected = dflash_mod.ctxBytesPerToken(&dflash_cfg);
+    try testing.expectEqual(@as(u64, 5 * 2 * 8 * 128 * 2), expected);
+
+    var entry = model_registry_mod.LoadedModel{
+        .allocator = a,
+        .id = "dflash-test",
+        .path = "",
+        .bytes_on_disk = null,
+        .arch_hint = "",
+        .config = null,
+        .weights = null,
+        .transformer = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .loading,
+        .error_name = null,
+    };
+    defer entry.releaseRetainedCpuState();
+
+    const cfg1 = try a.create(model_mod.ModelConfig);
+    cfg1.* = .{};
+    installRetainedCpuState(&entry, .{ .config = cfg1, .tok = null, .chat_config = null }, &dflash_cfg);
+    try testing.expectEqual(expected, entry.config.?.drafter_ctx_bytes_per_token);
+
+    const cfg2 = try a.create(model_mod.ModelConfig);
+    cfg2.* = .{};
+    installRetainedCpuState(&entry, .{ .config = cfg2, .tok = null, .chat_config = null }, &dflash_cfg);
+    try testing.expectEqual(expected, entry.config.?.drafter_ctx_bytes_per_token);
+
+    const cfg3 = try a.create(model_mod.ModelConfig);
+    cfg3.* = .{};
+    cfg3.drafter_ctx_bytes_per_token = expected;
+    installRetainedCpuState(&entry, .{ .config = cfg3, .tok = null, .chat_config = null }, null);
+    try testing.expectEqual(@as(u64, 0), entry.config.?.drafter_ctx_bytes_per_token);
 }

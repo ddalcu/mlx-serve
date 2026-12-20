@@ -139,6 +139,26 @@ pub const Launch = struct {
 /// What a bool output starts as: a byte that is neither false nor true.
 const BOOL_POISON: f32 = 0xaa;
 
+// Compare integer views so signed zeros and NaN payloads remain distinguishable.
+pub fn sameBits(x: mlx.mlx_array, y: mlx.mlx_array, stream: mlx.mlx_stream) !mlx.mlx_array {
+    var a = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(a);
+    var b = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(b);
+    const dt: mlx.mlx_dtype = switch (mlx.mlx_array_itemsize(x)) {
+        1 => .uint8,
+        2 => .uint16,
+        4 => .uint32,
+        else => return error.UnsupportedInputDtype,
+    };
+    try mlx.check(mlx.mlx_view(&a, x, dt, stream));
+    try mlx.check(mlx.mlx_view(&b, y, dt, stream));
+    var eq = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(eq);
+    try mlx.check(mlx.mlx_array_equal(&eq, a, b, false, stream));
+    return eq;
+}
+
 /// Guard bytes on each side of every input buffer, and their pattern.
 const GUARD = 64;
 const PATTERN: u8 = 0xa5;
@@ -167,8 +187,12 @@ fn store(dt: mlx.mlx_dtype, dst: []u8, v: f64) !void {
     }
 }
 
-fn bytes(x: mlx.mlx_array) ![]const u8 {
+pub fn bytes(x: mlx.mlx_array) ![]const u8 {
     try mlx.check(mlx.mlx_array_eval(x));
+    return readyBytes(x);
+}
+
+fn readyBytes(x: mlx.mlx_array) ![]const u8 {
     const p = mlx.mlx_array_data_uint8(x) orelse return error.NoData;
     return p[0 .. mlx.mlx_array_size(x) * mlx.mlx_array_itemsize(x)];
 }
@@ -184,6 +208,9 @@ pub const Rig = struct {
     out_bytes: std.ArrayList(u8) = .empty,
     in_bytes: std.ArrayList(u8) = .empty,
     scratch: std.ArrayList(u8) = .empty,
+    staging: std.ArrayList(u8) = .empty,
+    mode: enum { sync, overlap, batch } = .sync,
+    unread: u32 = 0,
     kernels: std.ArrayList(struct { l: *const Launch, k: mlx.mlx_fast_metal_kernel }) = .empty,
     /// Set: the next launch also writes MLX's generated source for it here (`offline.zig`).
     capture: ?*std.ArrayList(u8) = null,
@@ -210,6 +237,7 @@ pub const Rig = struct {
         r.out_bytes.deinit(r.a);
         r.in_bytes.deinit(r.a);
         r.scratch.deinit(r.a);
+        r.staging.deinit(r.a);
     }
 
     /// Frees the inputs and outputs of the last prepare.
@@ -231,32 +259,39 @@ pub const Rig = struct {
     /// rig until the next reset. An input under 8 elements MLX passes by value, so it gets no guards.
     pub fn input(r: *Rig, dt: mlx.mlx_dtype, shape: []const c_int, values: []const f64) !mlx.mlx_array {
         const item = itemSize(dt);
-        const raw = try r.a.alloc(u8, values.len * item);
-        defer r.a.free(raw);
+        const raw = try r.stage(values.len, item);
         for (values, 0..) |v, i| try store(dt, raw[i * item ..][0..item], v);
-        return r.inputRaw(dt, shape, raw);
+        return r.bind(dt, shape, values.len);
     }
 
-    /// `input` from the elements' little-endian bytes (packed tables, 64-bit params no f64 holds).
     pub fn inputRaw(r: *Rig, dt: mlx.mlx_dtype, shape: []const c_int, raw: []const u8) !mlx.mlx_array {
         const item = itemSize(dt);
         const len = raw.len / item;
-        const g = if (len < 8) 0 else GUARD / item;
-        const n = len + 2 * g;
-        const host = try r.a.alloc(u8, n * item);
-        defer r.a.free(host);
-        @memset(host, PATTERN);
-        @memcpy(host[g * item ..][0..raw.len], raw);
+        @memcpy(try r.stage(len, item), raw);
+        return r.bind(dt, shape, len);
+    }
+
+    fn stage(r: *Rig, len: usize, item: usize) ![]u8 {
+        const pad: usize = if (len < 8) 0 else GUARD;
+        try r.staging.resize(r.a, len * item + 2 * pad);
+        const host = r.staging.items;
+        @memset(host[0..pad], PATTERN);
+        @memset(host[host.len - pad ..], PATTERN);
+        return host[pad .. host.len - pad];
+    }
+
+    fn bind(r: *Rig, dt: mlx.mlx_dtype, shape: []const c_int, len: usize) !mlx.mlx_array {
+        const host = r.staging.items;
+        const n = host.len / itemSize(dt);
+        const g = (n - len) / 2;
         const parent = mlx.mlx_array_new_data(host.ptr, &[_]c_int{@intCast(n)}, 1, dt);
         errdefer _ = mlx.mlx_array_free(parent);
-        try mlx.check(mlx.mlx_array_eval(parent));
         var flat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(flat);
         try mlx.check(mlx.mlx_slice(&flat, parent, &[_]c_int{@intCast(g)}, 1, &[_]c_int{@intCast(g + len)}, 1, &[_]c_int{1}, 1, r.stream()));
         var view = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(view);
         try mlx.check(mlx.mlx_reshape(&view, flat, shape.ptr, shape.len, r.stream()));
-        try mlx.check(mlx.mlx_array_eval(view));
         try r.ins.append(r.a, .{ .parent = parent, .view = view, .len = len });
         return view;
     }
@@ -285,8 +320,7 @@ pub const Rig = struct {
         return k;
     }
 
-    /// One dispatch of `l` at `g` on `args` (the inputs, in the launch's order), waited for; the outputs' bytes
-    /// land in `outputBytes`.
+    /// Synchronous by default. Gates may submit early or evaluate several launches together.
     pub fn launch(r: *Rig, l: *const Launch, g: Geometry, args: []const mlx.mlx_array) !void {
         if (g.full) {
             std.debug.print("[kernel-contract] {s}: its geometry asks past its arrays\n", .{l.name});
@@ -325,10 +359,29 @@ pub const Rig = struct {
             try mlx.check(mlx.mlx_vector_array_get(&x, o, i));
             try r.outs.append(r.a, x);
         }
-        _ = mlx.mlx_eval(o);
+        r.unread = g.unread;
+        switch (r.mode) {
+            .sync => {
+                const rc = mlx.mlx_eval(o);
+                try latched();
+                try mlx.check(rc);
+            },
+            .overlap => {
+                try mlx.check(mlx.mlx_async_eval(o));
+                return;
+            },
+            .batch => return,
+        }
+        try r.finish();
+    }
+
+    pub fn finish(r: *Rig) !void {
         try latched();
         r.out_bytes.clearRetainingCapacity();
-        for (r.outs.items, 0..) |x, i| if (g.unread & (@as(u32, 1) << @intCast(i)) == 0) try r.out_bytes.appendSlice(r.a, try bytes(x));
+        for (r.outs.items, 0..) |x, i| {
+            if (r.unread & (@as(u32, 1) << @intCast(i)) != 0) continue;
+            try r.out_bytes.appendSlice(r.a, if (r.mode == .sync) try readyBytes(x) else try bytes(x));
+        }
     }
 
     /// The i-th output of the last launch (a rig-owned handle).
@@ -361,14 +414,28 @@ pub const Rig = struct {
     /// The bytes of `arrs` (evaluated, each contiguous), concatenated: a replaced chain's baseline.
     pub fn bytesOf(r: *Rig, arrs: []const mlx.mlx_array) ![]const u8 {
         r.scratch.clearRetainingCapacity();
-        for (arrs) |x| {
-            var c = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(c);
-            try mlx.check(mlx.mlx_contiguous(&c, x, false, r.stream()));
-            try mlx.check(mlx.mlx_array_eval(c));
-            try latched();
-            try r.scratch.appendSlice(r.a, try bytes(c));
+        if (arrs.len == 0) return r.scratch.items;
+        var local: [max_buffers]mlx.mlx_array = undefined;
+        const outputs = if (arrs.len <= local.len) local[0..arrs.len] else try r.a.alloc(mlx.mlx_array, arrs.len);
+        defer if (arrs.len > local.len) r.a.free(outputs);
+        var n: usize = 0;
+        defer for (outputs[0..n]) |x| {
+            _ = mlx.mlx_array_free(x);
+        };
+        for (arrs, outputs) |x, *c| {
+            c.* = mlx.mlx_array_new();
+            n += 1;
+            try mlx.check(mlx.mlx_contiguous(c, x, false, r.stream()));
         }
+        if (n == 1) {
+            try mlx.check(mlx.mlx_array_eval(outputs[0]));
+        } else {
+            const v = mlx.mlx_vector_array_new_data(outputs.ptr, n);
+            defer _ = mlx.mlx_vector_array_free(v);
+            try mlx.check(mlx.mlx_eval(v));
+        }
+        try latched();
+        for (outputs) |x| try r.scratch.appendSlice(r.a, try readyBytes(x));
         return r.scratch.items;
     }
 };
@@ -445,7 +512,45 @@ test "kernel contract rig: a launch of 10 outputs returns the bytes of each it r
     defer r.deinit();
     const x = try r.input(.float32, &.{8}, &.{ 0, 1, 2, 3, 4, 5, 6, 7 });
     try r.launch(&l, g, &.{x});
+    const joined = try r.bytesOf(r.outs.items[0..9]);
+    try std.testing.expectEqualSlices(u8, r.outputBytes(), joined);
+    try std.testing.expectEqual(@as(usize, 0), (try r.bytesOf(&.{})).len);
     const got = std.mem.bytesAsSlice(f32, r.outputBytes());
     try std.testing.expectEqual(@as(usize, 9 * 8), got.len);
     for (got, 0..) |v, at| try std.testing.expectEqual(@as(f32, @floatFromInt(at % 8 + at / 8)), v);
+}
+
+test "contract fast path compares raw bits and waits for deferred Metal output" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const l = Launch{
+        .name = "bit_copy",
+        .inputs = &.{"x"},
+        .outputs = &.{"y"},
+        .source = "uint i = thread_position_in_grid.x; y[i] = x[i];",
+        .tg_bytes = 0,
+    };
+    var g = Geometry{ .grid = .{ 8, 1, 1 }, .tg = .{ 8, 1, 1 } };
+    g.out(&.{8}, .float32);
+    var r = Rig.init(std.testing.allocator);
+    defer r.deinit();
+    const vals = [_]u32{ 0, 0x7fc00001, 1, 2, 3, 4, 5, 6 };
+    const x = try r.inputRaw(.float32, &.{8}, std.mem.asBytes(&vals));
+    var changed = vals;
+    changed[0] = 0x80000000;
+    const y = try r.inputRaw(.float32, &.{8}, std.mem.asBytes(&changed));
+    r.mode = .overlap;
+    try r.launch(&l, g, &.{x});
+    try r.finish();
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&vals), r.outputBytes());
+    r.mode = .sync;
+    try r.launch(&l, g, &.{y});
+    try std.testing.expectEqual(@as(usize, 1), r.kernels.items.len);
+    try std.testing.expectEqualSlices(u8, std.mem.asBytes(&changed), r.outputBytes());
+    for ([_]mlx.mlx_array{ x, r.output(0) }, [_]bool{ true, false }) |out, want| {
+        const eq = try sameBits(x, out, r.stream());
+        defer _ = mlx.mlx_array_free(eq);
+        var got: bool = undefined;
+        try mlx.check(mlx.mlx_array_item_bool(&got, eq));
+        try std.testing.expectEqual(want, got);
+    }
 }

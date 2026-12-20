@@ -129,7 +129,8 @@ pub const Caps = packed struct(u64) {
     /// The model reads a Thunderbolt cluster's plan itself (`distributed.planFor`); a planned pack whose plugin does
     /// not is loaded by the legacy path.
     cluster_plan: bool = false,
-    /// DFlash rounds follow the round policy (`dflash_policy.zig`): a sparse target whose verify rows cost.
+    /// DFlash rounds follow the round policy (`dflash_policy.zig`): drafting is skipped where it does not pay and probed
+    /// back, and the verify rows are priced for a sparse target, where each one costs.
     dflash_policy: bool = false,
     /// A rejected draft rolls back by truncating the KV cache (an attention trunk): no snapshot, no re-forward.
     verify_truncates: bool = false,
@@ -167,19 +168,24 @@ pub const Caps = packed struct(u64) {
     /// runs them as it likes (a batched trunk over the group). A prompt alone forwards as usual.
     batches_prefill: bool = false,
     /// The load applies its model dir's GLP control vector (`--glp` or the saved one, `sdk/weights/glp.zig` `launchFor`)
-    /// at its hook site (`residual_stream_post_layer` or `hc_fold_pre_engram`) and fails when it does not fit. Without
-    /// it the host refuses a model that has a vector armed, by name, before reading a weight: never served bare.
+    /// at its hook site (`residual_stream_post_layer` or `hc_fold_pre_engram`) and fails when it does not fit, and
+    /// steers only a forward that asks (`Forward.steered`). Without it the host refuses a model that has a vector
+    /// armed, by name, before reading a weight.
     glp: bool = false,
-    _: u26 = 0,
+    /// With `dflash_policy` and a DFlash2 assistant (a v1 block drafter keeps the fixed block): a round that drafts
+    /// verifies the whole block (a dense target's rows cost next to nothing on a wide verify lane) and takes a context
+    /// copy only as a quoted span, so the policy only decides whether to draft.
+    dflash_whole_block: bool = false,
+    _: u25 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
-pub const ReasoningDialect = enum(u8) { unset, think_tags, gemma_channel, harmony, muse, inkling, content_thinking, ctrl_tags };
+pub const ReasoningDialect = enum(u8) { unset, think_tags, gemma_channel, harmony, muse, inkling, content_thinking, ctrl_tags, mistral_think };
 /// The effort words a template understands; the tables stay in the host.
-pub const EffortVocab = enum(u8) { none, generic, qwen38, kolibri, dsv4, dsv41, glm5, k2, inkling };
+pub const EffortVocab = enum(u8) { none, generic, qwen38, kolibri, dsv4, dsv41, glm5, k2, inkling, mistral };
 pub const RoundTrip = enum(u8) { keep, drop_prior_turns, required_field };
 /// The dialect `tool_choice` enforcement commits an opener in; parsing stays dialect-agnostic in the host.
-pub const ToolDialect = enum(u8) { unset, qwen_xml, ctrl_json };
+pub const ToolDialect = enum(u8) { unset, qwen_xml, ctrl_json, mistral_args };
 
 pub const NoThink = extern struct {
     size: u32 = @sizeOf(NoThink),
@@ -862,9 +868,16 @@ pub const Forward = extern struct {
     /// bidirectional prompt); recurrent layers stay causal. Read it only when `size` reaches it. Aligned past the
     /// older struct's end: in `mask_add_global_only`'s padding an older host's `size` would already reach it.
     bidirectional: bool align(8) = false,
+    /// The request named the model's `+glp` variant: steer with the GLP vector the load armed (`Caps.glp`); unset,
+    /// the forward runs unsteered. Read it through `steered`: aligned past an older host's end, as `bidirectional` is.
+    glp: bool align(8) = false,
 
     pub fn maskAddGlobalOnly(f: *const Forward) bool {
         return f.size >= @offsetOf(Forward, "mask_add_global_only") + @sizeOf(bool) and f.mask_add_global_only;
+    }
+
+    pub fn steered(f: *const Forward) bool {
+        return f.size >= @offsetOf(Forward, "glp") + @sizeOf(bool) and f.glp;
     }
 };
 
@@ -1539,14 +1552,20 @@ test "abi plugin: caps fit one word with the generic defaults" {
 }
 
 // Bar: `folds_prompt_tail` follows `lora`, `batches_prefill` follows it, and `glp` follows both, so a caps word from a
-// plugin built before them reads them unset, and no bit after them is a cap.
+// plugin built before them reads them unset.
 test "abi plugin: an older plugin's caps word ends at lora, and reads folds_prompt_tail unset" {
     try testing.expectEqual(@bitOffsetOf(Caps, "lora") + 1, @bitOffsetOf(Caps, "folds_prompt_tail"));
     try testing.expectEqual(@bitOffsetOf(Caps, "folds_prompt_tail") + 1, @bitOffsetOf(Caps, "batches_prefill"));
     try testing.expectEqual(@bitOffsetOf(Caps, "batches_prefill") + 1, @bitOffsetOf(Caps, "glp"));
-    try testing.expectEqual(@bitOffsetOf(Caps, "glp") + 1, @bitOffsetOf(Caps, "_"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "folds_prompt_tail")) - 1);
     try testing.expect(older.lora and !older.folds_prompt_tail and !older.batches_prefill and !older.glp);
+}
+
+test "abi plugin: an older plugin's caps word ends at glp, and reads dflash_whole_block unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "glp") + 1, @bitOffsetOf(Caps, "dflash_whole_block"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "dflash_whole_block") + 1, @bitOffsetOf(Caps, "_"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "dflash_whole_block")) - 1);
+    try testing.expect(older.glp and !older.dflash_whole_block);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {
@@ -1559,6 +1578,15 @@ test "abi plugin: a Forward of an older size ends before bidirectional, which it
     // An older host's Forward ends at mask_add_global_only's padded end; the new field must lie past it.
     const older = std.mem.alignForward(usize, @offsetOf(Forward, "mask_add_global_only") + 1, @alignOf(Forward));
     try testing.expect(@offsetOf(Forward, "bidirectional") >= older);
+}
+
+test "abi plugin: a Forward of an older size ends before glp, which it reads unsteered" {
+    const older = std.mem.alignForward(usize, @offsetOf(Forward, "bidirectional") + 1, @alignOf(Forward));
+    try testing.expect(@offsetOf(Forward, "glp") >= older);
+    var f: Forward = .{ .mode = .decode, .rows = 1, .tokens = .{}, .glp = true };
+    try testing.expect(f.steered());
+    f.size = @intCast(older);
+    try testing.expect(!f.steered());
 }
 
 test "abi plugin: a Parsed of an older size ends before engine_config, which it reads unset" {

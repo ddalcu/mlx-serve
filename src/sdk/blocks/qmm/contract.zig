@@ -82,8 +82,83 @@ const Affine = struct { x: []f64, q: host.Quant, codes: []u32 };
 
 /// The fill every family shares: x [m, k] in `dt`, the weight's codes (gate 4's pattern under `.stress`, with unit
 /// scales and zero biases, or -1 biases for a ternary pack), NaN/Inf rows planted in x under `.nonfinite`.
-fn fillAffine(a: std.mem.Allocator, rng: std.Random, fill: spec.Fill, m: usize, n: usize, k: usize, bits: u32, gs: usize, dt: mlx.mlx_dtype, ternary: bool, bump: bool) !Affine {
-    var q = try host.quantize(a, rng, n, k, bits, gs, dt);
+fn fillAffine(a: std.mem.Allocator, prng: *std.Random.DefaultPrng, fill: spec.Fill, m: usize, n: usize, k: usize, bits: u32, gs: usize, dt: mlx.mlx_dtype, ternary: bool, bump: bool) !Affine {
+    const root = @import("root");
+    if (comptime @hasDecl(root, "test_memo")) {
+        const f = Fixture{ .fill = fill, .m = m, .n = n, .k = k, .bits = bits, .gs = gs, .dt = dt, .ternary = ternary, .bump = bump };
+        if (f.len() >= 8192 and f.len() <= 128 * 1024) {
+            if (root.test_memo.scope("", true)) |version| {
+                if (std.Io.Dir.cwd().createDirPathOpen(std.testing.io, ".zig-cache/affine-fixtures", .{})) |dir| {
+                    defer dir.close(std.testing.io);
+                    return (try f.cached(a, prng, dir, version)).data;
+                } else |_| {}
+            }
+        }
+    }
+    return generateAffine(a, prng, fill, m, n, k, bits, gs, dt, ternary, bump);
+}
+
+const Fixture = struct {
+    fill: spec.Fill,
+    m: usize,
+    n: usize,
+    k: usize,
+    bits: u32,
+    gs: usize,
+    dt: mlx.mlx_dtype,
+    ternary: bool,
+    bump: bool,
+
+    fn len(f: Fixture) usize {
+        const count = f.n * f.k;
+        return f.m * f.k + count + count * f.bits / 32 + 2 * (count / f.gs) + count / 2 + @sizeOf(std.Random.DefaultPrng) / 8;
+    }
+
+    fn cached(f: Fixture, a: std.mem.Allocator, prng: *std.Random.DefaultPrng, dir: std.Io.Dir, version: []const u8) !struct { data: Affine, hit: bool } {
+        const cache = @import("../../testing/kernel_contract/reference_cache.zig");
+        var h = std.crypto.hash.Blake3.init(.{});
+        std.hash.autoHash(&h, f);
+        std.hash.autoHash(&h, prng.*);
+        var id: [16]u8 = undefined;
+        h.final(&id);
+        const path = std.fmt.bytesToHex(id, .lower);
+        h.update(version);
+        var key: [32]u8 = undefined;
+        h.final(&key);
+
+        // One aligned allocation holds the inputs and the generator state for subsequent draws.
+        const buf = try a.alloc(f64, f.len());
+        const hit = cache.read(dir, &path, key, buf);
+        const count = f.n * f.k;
+        var rest = buf;
+        var data: Affine = undefined;
+        inline for (.{ &data.x, &data.q.w, &data.q.words, &data.q.scales, &data.q.biases }, .{ f.m * f.k, count, count * f.bits / 32, count / f.gs, count / f.gs }) |field, size| {
+            field.* = rest[0..size];
+            rest = rest[size..];
+        }
+        data.codes = std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(rest[0 .. count / 2]));
+        const state = std.mem.sliceAsBytes(rest[count / 2 ..]);
+        if (hit) {
+            @memcpy(std.mem.asBytes(prng), state);
+        } else {
+            var tmp = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+            defer tmp.deinit();
+            const made = try generateAffine(tmp.allocator(), prng, f.fill, f.m, f.n, f.k, f.bits, f.gs, f.dt, f.ternary, f.bump);
+            @memcpy(data.x, made.x);
+            @memcpy(data.codes, made.codes);
+            inline for (comptime std.meta.fieldNames(host.Quant)) |field| @memcpy(@field(data.q, field), @field(made.q, field));
+            @memcpy(state, std.mem.asBytes(prng));
+            cache.write(dir, &path, key, buf) catch {};
+        }
+        return .{ .data = data, .hit = hit };
+    }
+};
+
+fn generateAffine(a: std.mem.Allocator, prng: *std.Random.DefaultPrng, fill: spec.Fill, m: usize, n: usize, k: usize, bits: u32, gs: usize, dt: mlx.mlx_dtype, ternary: bool, bump: bool) !Affine {
+    const rng = prng.random();
+    var q = try host.quantParams(a, rng, n, k, bits, gs, dt);
+    // Each discarded power-of-two draw consumes one Xoshiro word. Preserve the fixture stream.
+    for (0..n * k) |_| _ = prng.next();
     const top: u32 = (@as(u32, 1) << @intCast(bits)) - 1;
     const codes = try a.alloc(u32, n * k);
     if (fill == .stress) {
@@ -249,7 +324,7 @@ const Rq = struct {
         const rng = prng.random();
         const c = self.cfg;
         const banks: usize = if (self.routed()) EXPERTS else 1;
-        self.w = try fillAffine(a, rng, fill, self.xRows(shape), banks * shape.n, shape.k, c.bits, c.gs, .bfloat16, false, c.kind == .relu2 or c.kind == .up);
+        self.w = try fillAffine(a, &prng, fill, self.xRows(shape), banks * shape.n, shape.k, c.bits, c.gs, .bfloat16, false, c.kind == .relu2 or c.kind == .up);
         const f = self.w;
         // relu2 maps NaN and -Inf to 0: row 4 at 1e30 makes the positive outputs' squares overflow f32 instead.
         if (fill == .nonfinite and (c.kind == .relu2 or c.kind == .up)) @memset(f.x[4 * shape.k ..][0..shape.k], host.rt(.bfloat16, 1e30));
@@ -575,12 +650,11 @@ const Q2 = struct {
         _ = self.arena.reset(.retain_capacity);
         const a = self.arena.allocator();
         var prng = std.Random.DefaultPrng.init(seed);
-        const rng = prng.random();
         const c = self.cfg;
         const m = self.mRows(shape);
         const n = self.nCols(shape);
         const h2 = c.kind == .h2;
-        self.w = try fillAffine(a, rng, if (h2 and fill == .nonfinite) .random else fill, m, n, shape.k, 2, 128, c.dt, !h2, false);
+        self.w = try fillAffine(a, &prng, if (h2 and fill == .nonfinite) .random else fill, m, n, shape.k, 2, 128, c.dt, !h2, false);
         if (h2 and fill == .nonfinite) host.plant(self.w.q.scales, n, shape.k / 128);
         self.rig.reset();
         const kg = cInt(shape.k / 128);
@@ -920,7 +994,7 @@ const Sq = struct {
         const m = self.mRows(shape);
         const n = self.nCols(shape);
         const plant_scales = fill == .nonfinite and self.m > 0;
-        self.w = try fillAffine(a, rng, if (plant_scales) .random else fill, m, n, shape.k, self.bits, 64, .bfloat16, false, false);
+        self.w = try fillAffine(a, &prng, if (plant_scales) .random else fill, m, n, shape.k, self.bits, 64, .bfloat16, false, false);
         if (plant_scales) host.plant(self.w.q.scales, n, shape.k / 64);
         // prep's sums are of x alone: varied integers, so no order keeps fp16's or bf16's partial sums exact.
         if (self.kind == .prep and fill == .stress) self.w.x = try host.ints(a, rng, m * shape.k, -255, 255);
@@ -1183,10 +1257,9 @@ const Lane = struct {
         _ = self.arena.reset(.retain_capacity);
         const a = self.arena.allocator();
         var prng = std.Random.DefaultPrng.init(seed);
-        const rng = prng.random();
         const c = self.cfg;
         const all = self.ntot(shape);
-        self.w = try fillAffine(a, rng, fill, shape.rows, all, shape.k, c.bits, c.gs, .bfloat16, false, false);
+        self.w = try fillAffine(a, &prng, fill, shape.rows, all, shape.k, c.bits, c.gs, .bfloat16, false, false);
         const f = self.w;
         const kg = shape.k / c.gs;
         const kw = shape.k * c.bits / 32;
@@ -1399,7 +1472,7 @@ const LaneInt8 = struct {
         const k = shape.k;
         const kg = k / 64;
         const n = shape.n;
-        self.w = try fillAffine(a, rng, if (fill == .nonfinite) .random else fill, 1, n, k, self.bits, 64, .bfloat16, false, false);
+        self.w = try fillAffine(a, &prng, if (fill == .nonfinite) .random else fill, 1, n, k, self.bits, 64, .bfloat16, false, false);
         const f = self.w;
         self.xq = try host.ints(a, rng, m * k, -127, 127);
         self.as = try host.uniform(a, rng, m * kg, 1e-3, 1e-2, .float32);
@@ -1680,7 +1753,7 @@ const Nax2 = struct {
         self.shape = shape;
         _ = self.arena.reset(.retain_capacity);
         var prng = std.Random.DefaultPrng.init(seed);
-        self.w = try fillAffine(self.arena.allocator(), prng.random(), fill, shape.rows, shape.n, shape.k, 2, 128, self.dt, false, false);
+        self.w = try fillAffine(self.arena.allocator(), &prng, fill, shape.rows, shape.n, shape.k, 2, 128, self.dt, false, false);
         const f = self.w;
         self.rig.reset();
         const kg = cInt(shape.k / 128);
@@ -1789,7 +1862,7 @@ const Int8 = struct {
         const m = mpad(shape);
         const k = shape.k;
         const kg = k / 128;
-        self.w = try fillAffine(a, rng, if (fill == .nonfinite) .random else fill, m, shape.n, k, 2, 128, self.dt, self.neg, false);
+        self.w = try fillAffine(a, &prng, if (fill == .nonfinite) .random else fill, m, shape.n, k, 2, 128, self.dt, self.neg, false);
         const f = self.w;
         self.xq = try host.ints(a, rng, m * k, -127, 127);
         self.as = try host.uniform(a, rng, m * kg, 1e-3, 1e-2, .float32);
@@ -2327,4 +2400,44 @@ test "kernel contract qmm: each declared launch is the shipped wrapper's, byte f
         }
         at += fam[1];
     }
+}
+
+test "contract fast path keeps the seeded affine codes and following draws" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for (2..9) |width| {
+        const bits: u32 = @intCast(width);
+        var p = std.Random.DefaultPrng.init(42);
+        var q = p;
+        const rng = p.random();
+        const ref = try host.quantize(a, rng, 2, 128, bits, 64, .bfloat16);
+        const got = try fillAffine(a, &q, .random, 2, 2, 128, bits, 64, .bfloat16, false, false);
+        try std.testing.expectEqualSlices(f64, ref.scales, got.q.scales);
+        try std.testing.expectEqualSlices(f64, ref.biases, got.q.biases);
+        for (got.codes) |v| try std.testing.expectEqual(rng.uintLessThan(u32, @as(u32, 1) << @intCast(bits)), v);
+        try std.testing.expectEqualSlices(f64, try host.uniform(a, rng, 256, -1, 1, .bfloat16), got.x);
+        try std.testing.expectEqual(p.next(), q.next());
+    }
+}
+
+test "cached affine fixture restores weights, codes, inputs and generator" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    var p = std.Random.DefaultPrng.init(327);
+    const args = Fixture{ .fill = .random, .m = 2, .n = 16, .k = 128, .bits = 3, .gs = 64, .dt = .bfloat16, .ternary = false, .bump = false };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const first = try args.cached(arena.allocator(), &p, tmp.dir, "version");
+    var q = std.Random.DefaultPrng.init(327);
+    const next = try args.cached(arena.allocator(), &q, tmp.dir, "version");
+    try std.testing.expect(!first.hit and next.hit);
+    try std.testing.expectEqualSlices(f64, first.data.q.words, next.data.q.words);
+    try std.testing.expectEqualSlices(f64, first.data.q.w, next.data.q.w);
+    try std.testing.expectEqualSlices(u32, first.data.codes, next.data.codes);
+    try std.testing.expectEqualSlices(f64, first.data.x, next.data.x);
+    try std.testing.expectEqual(p.next(), q.next());
+    q = std.Random.DefaultPrng.init(327);
+    try std.testing.expect(!(try args.cached(arena.allocator(), &q, tmp.dir, "changed")).hit);
 }

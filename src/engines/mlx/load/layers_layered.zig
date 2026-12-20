@@ -47,8 +47,8 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
     }
     const is_gemma4 = config.isGemma4Layers();
     const is_qwen4 = config.isQwen4();
-    // Attention projections that may ship dense bf16 beside quantized experts.
-    const probe_attn_scales = config.modelopt;
+    // Attention projections that may ship dense bf16 beside quantized experts (a mixed GGUF's BF16 attention too).
+    const probe_attn_scales = config.modelopt or is_qwen4;
 
     for (0..config.num_hidden_layers) |i| {
         const li: u32 = @intCast(i);

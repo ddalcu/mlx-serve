@@ -5,6 +5,8 @@ import SwiftUI
 /// green, yellow from 60%, red from 85%.
 struct UsageStrip: View {
     @ObservedObject var usage: UsageTracker
+    /// The Agent Sandbox is on in Settings: the strip carries its VM row.
+    let sandboxOn: Bool
     let openDashboard: () -> Void
     @StateObject private var system = SystemLoadSampler()
     @State private var hoveringSpeed = false
@@ -14,6 +16,7 @@ struct UsageStrip: View {
             Divider()
             VStack(alignment: .leading, spacing: 3) {
                 gauges
+                if sandboxOn { SandboxRow(sandbox: .shared) }
                 Divider().padding(.vertical, 3)
                 speedButton
                 // Always laid out, drawn only while a prefill runs, so the strip does not jump.
@@ -83,12 +86,13 @@ private struct LoadRow: View {
     let label: String
     let percent: Double
     let value: String
+    var valueWidth: CGFloat = 70
 
     var body: some View {
         HStack(spacing: 6) {
             Text(verbatim: label).foregroundStyle(.secondary).frame(width: 28, alignment: .leading)
             LoadBar(fraction: SystemLoad.fraction(percent), tint: Self.tint(SystemLoad.level(percent)), height: 5)
-            Text(verbatim: value).monospacedDigit().frame(width: 70, alignment: .trailing)
+            Text(verbatim: value).monospacedDigit().frame(width: valueWidth, alignment: .trailing)
         }
     }
 
@@ -97,6 +101,42 @@ private struct LoadRow: View {
         case .normal: return .green
         case .busy: return .yellow
         case .saturated: return .red
+        }
+    }
+}
+
+/// The Agent Sandbox's VM: the RAM its guest uses, and the button that stops or starts it. The value and the button
+/// share the other rows' 70pt value column, so every bar keeps one length.
+private struct SandboxRow: View {
+    @ObservedObject var sandbox: AgentSandbox
+
+    var body: some View {
+        HStack(spacing: 4) {
+            LoadRow(label: "VM", percent: sandbox.guestMemory?.percent ?? 0, value: value, valueWidth: 52)
+                .help(L10n.text("Agent Sandbox: the RAM its virtual machine is using."))
+            control.frame(width: 14)
+        }
+    }
+
+    private var value: String {
+        if sandbox.guestBooting { return L10n.text("Starting…") }
+        guard sandbox.guestRunning else { return L10n.text("Off") }
+        return sandbox.guestMemory?.label ?? "—"
+    }
+
+    @ViewBuilder private var control: some View {
+        if sandbox.guestBooting {
+            ProgressView().controlSize(.mini)
+        } else if sandbox.guestRunning {
+            Button { sandbox.teardown() } label: { Image(systemName: "stop.fill").imageScale(.small) }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help(L10n.text("Stop the Agent Sandbox. Its terminal sessions end; the next sandboxed command starts it again."))
+        } else {
+            Button { sandbox.start() } label: { Image(systemName: "play.fill").imageScale(.small) }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help(L10n.text("Start the Agent Sandbox."))
         }
     }
 }

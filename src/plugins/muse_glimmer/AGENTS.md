@@ -21,6 +21,14 @@ Owns `muse_glimmer` / `muse_glimmer_text` TEXT trunks (Muse-Glimmer-30B: dense G
   DFlash run emits the legacy stream and acceptance. Mutations: RoPE on NoPE layers, scale without
   the factor, post-norm eps = rms eps: each fails both.
 
+- 1.5 (`meta-models/Muse-Glimmer-1.5-30B`): the same text trunk and weight names. Its `vision_config` adds
+  `use_ij_pos_encoding` (the position table read "ij"; 1.0 reads it "xy", `vision.zig` `PosTaps`) and
+  `video_compression_ratio` (parsed; video is not wired). Its template renames `reasoning_strength` to
+  `reasoning_effort` (low|medium|high|xhigh): `host/chat/effort.zig` maps it, `isMuseTemplate` sniffs both.
+- 1.5's DFlash2 assistant (`meta-models/Muse-Glimmer-1.5-30B-assistant`) loads through the generic DFlash2 path as shipped
+  (z-lab tensor names, no softcap or multiplier: the selector reads the borrowed head's raw logits). DFlash runs the round
+  policy with the whole block (`dflash_policy` + `dflash_whole_block`); 1.0's v1 assistant keeps the fixed block and sticky gate.
+
 ## Served
 
 DFlash: `trunk_weight` hands the bare table and head (the drafter applies no norm, multiplier or softcap, as the

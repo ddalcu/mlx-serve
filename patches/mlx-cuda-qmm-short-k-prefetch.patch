@@ -1,0 +1,32 @@
+qmm_sm80's mainloop prefetches K tiles ahead of the one it multiplies: two
+tiles ahead with a 16-, 32- or 64-row tile, one with 128 rows. The start-up
+prefetch and the first loop pass index those tiles without checking K, so a
+K of one or two tiles (64 or 128; 64 with 128 rows) loads a tile past the end
+of x and of the packed weights. The last weight row's load reads 32 bytes
+(4-bit) past the weights' buffer and the last row of x reads 128 bytes past
+x. The values are never used, but the read is an illegal address when the
+buffer ends a mapped region (CUDA error 700, intermittent).
+
+Clamp the prefetch to the last tile, as the loop already does once it is
+past the start-up tiles. Outputs are unchanged: the clamped tile lands in a
+pipeline stage that is never multiplied.
+
+Upstream MLX has the same loop on main; report it there. Drop this file and
+its step in build-mlx-linux.sh once lib/mlx-src includes the fix.
+diff --git a/mlx/backend/cuda/device/qmm_sm80.cuh b/mlx/backend/cuda/device/qmm_sm80.cuh
+index c14e05f..bc02a82 100644
+--- a/mlx/backend/cuda/device/qmm_sm80.cuh
++++ b/mlx/backend/cuda/device/qmm_sm80.cuh
+@@ -200,6 +200,12 @@ CUTE_DEVICE void qmm_sm80_mainloop(
+ 
+   // Copy A/B: GMEM => SMEM.
+   auto fetch_gmem = [&](int tile) {
++    // The pipeline asks for tiles past the end of a K of one or two tiles.
++    // Stay on the last one: the copy is never multiplied, and the next tile
++    // is outside the operands.
++    if (tile >= size<3>(tAgA)) {
++      tile = size<3>(tAgA) - 1;
++    }
+     copy_if(g2s_copy_a, tApA, tAgA(_,_,_,tile), tAsA(_,_,_,smem_pipe_write));
+     copy(g2s_copy_b, tBgB(_,_,_,tile), tBsB(_,_,_,smem_pipe_write));
+     cp_async_fence();

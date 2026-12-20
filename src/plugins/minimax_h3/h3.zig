@@ -652,16 +652,21 @@ pub const PackedLayout = struct {
         // text_len; the ref2va branch advances it per reference block.
         var cursor: f64 = @floatFromInt(text_len);
 
+        // Keyframes pack before the references but sit on the TARGET timeline,
+        // which starts after every reference block's span.
+        var target_origin: f64 = cursor;
+        for (refs) |b| target_origin += refTSpan(b);
+
         // fl2va keyframe condition rows, sharing the target spatial grid.
         for (keyframes) |anchor| {
             const cond_t: f64 = switch (anchor) {
-                .first => cursor,
+                .first => target_origin,
                 // The last keyframe sits at the START of the final latent
                 // frame's span, i.e. one FRAME_RESCALE unit back from the end.
                 .last => blk: {
                     var spans: f64 = 0;
                     for (0..latent_t) |k| spans += videoTSpan(k);
-                    break :blk cursor + spans - FRAME_RESCALE;
+                    break :blk target_origin + spans - FRAME_RESCALE;
                 },
             };
             try segments.append(allocator, .{ .start = row, .end = row + frame_rows, .kind = .cond });
@@ -692,7 +697,6 @@ pub const PackedLayout = struct {
                         img_row += 1;
                     }
                     row += g.rows;
-                    cursor += 1.0;
                 },
                 .audio => {
                     if (b.audio_t > 0) {
@@ -707,7 +711,6 @@ pub const PackedLayout = struct {
                         }
                         row += n;
                     }
-                    cursor += @floatFromInt(b.audio_t);
                 },
                 .video => {
                     var g = try RefGrid.init(allocator, b);
@@ -737,12 +740,12 @@ pub const PackedLayout = struct {
                         img_row += 1;
                     }
                     row += n_rows;
-                    var spans: f64 = 0;
-                    for (0..b.latent_t) |k| spans += videoTSpan(k);
-                    cursor += @max(@as(f64, @floatFromInt(b.audio_t)), spans);
                 },
             }
+            cursor += refTSpan(b);
         }
+        // The keyframes were anchored on this origin before the loop reached it.
+        std.debug.assert(cursor == target_origin);
 
         // Target audio, then target video — always the last two segments.
         try segments.append(allocator, .{ .start = row, .end = row + n_audio_rows, .kind = .audio });
@@ -823,6 +826,20 @@ pub const PackedLayout = struct {
 /// Rows one latent frame of a reference block contributes.
 fn refFrameRows(b: RefBlock) u32 {
     return (b.latent_h / PATCH_H) * (b.latent_w / PATCH_W);
+}
+
+/// Time-axis span a reference block takes ahead of the target streams: the
+/// amount `initFull`'s reference loop advances the cursor by.
+fn refTSpan(b: RefBlock) f64 {
+    return switch (b.kind) {
+        .image => 1.0,
+        .audio => @floatFromInt(b.audio_t),
+        .video => blk: {
+            var spans: f64 = 0;
+            for (0..b.latent_t) |k| spans += videoTSpan(k);
+            break :blk @max(@as(f64, @floatFromInt(b.audio_t)), spans);
+        },
+    };
 }
 
 /// A reference block's OWN area-normalized position axes. Every reference keeps
@@ -5498,6 +5515,18 @@ fn jsonU32(v: std.json.Value) u32 {
     };
 }
 
+/// One anchor per "cond" segment, first then last, as the reference emits them.
+fn fixtureAnchors(case: std.json.ObjectMap, buf: *[2]KeyframeAnchor) []const KeyframeAnchor {
+    var n: usize = 0;
+    for (case.get("segments").?.array.items) |seg| {
+        if (std.mem.eql(u8, seg.array.items[2].string, "cond")) {
+            buf[n] = if (n == 0) .first else .last;
+            n += 1;
+        }
+    }
+    return buf[0..n];
+}
+
 // Live end-to-end generation. Env-gated like the other weight-dependent
 // oracles in this repo (DSV4_TEST_MODEL, MAGEFLOW_*), because it needs ~115 GB
 // of checkpoints staged on disk and takes minutes.
@@ -6093,6 +6122,22 @@ test "minimax h3: an image layout is text, one t slot per reference, then the ta
     try testing.expectEqual(ModRun{ .start = 10, .end = 14, .mod_row = 0 }, p.runs[2]);
 }
 
+test "minimax h3: a first keyframe beside an image reference sits on the target's first t" {
+    // Bar: after 4 text rows and one image reference (t 4) the target starts at t 5, and its first keyframe with it.
+    const a = testing.allocator;
+    const refs = [_]RefBlock{.{ .kind = .image, .latent_h = 4, .latent_w = 6 }};
+    var l = try PackedLayout.initFull(a, 4, 2, 4, 4, 0, &.{.first}, 5, &refs);
+    defer l.deinit();
+    const cond = for (l.segments) |sg| {
+        if (sg.kind == .cond) break sg;
+    } else return error.NoCondRows;
+    const video = for (l.segments) |sg| {
+        if (sg.kind == .video) break sg;
+    } else return error.NoVideoRows;
+    try testing.expectEqual(@as(f64, 5), l.position_ids[video.start * 3]);
+    for (cond.start..cond.end) |r| try testing.expectEqual(@as(f64, 5), l.position_ids[r * 3]);
+}
+
 test "minimax h3: the final layer reads the target's own timestep when the text span splits" {
     const a = testing.allocator;
     const refs = [_]RefBlock{.{ .kind = .image, .latent_h = 4, .latent_w = 4 }};
@@ -6236,18 +6281,7 @@ test "minimax h3: packed layout matches the reference segment table" {
         const o = item.object;
         const name = o.get("name").?.string;
 
-        // The fixture's keyframe set is implied by its segment table: the
-        // reference emits one "cond" segment per anchored keyframe, first then
-        // last. Deriving it here keeps the test honest about what it feeds in.
         var anchors: [2]KeyframeAnchor = undefined;
-        var n_anchors: usize = 0;
-        for (o.get("segments").?.array.items) |seg| {
-            if (std.mem.eql(u8, seg.array.items[2].string, "cond")) {
-                anchors[n_anchors] = if (n_anchors == 0) .first else .last;
-                n_anchors += 1;
-            }
-        }
-
         var layout = try PackedLayout.init(
             a,
             jsonU32(o.get("text_len").?),
@@ -6255,7 +6289,7 @@ test "minimax h3: packed layout matches the reference segment table" {
             jsonU32(o.get("latent_h").?),
             jsonU32(o.get("latent_w").?),
             jsonU32(o.get("audio_t").?),
-            anchors[0..n_anchors],
+            fixtureAnchors(o, &anchors),
             jsonU32(o.get("frame_count").?),
         );
         defer layout.deinit();
@@ -6723,6 +6757,8 @@ test "minimax h3: ref2va block layout matches the reference" {
             };
         }
 
+        // Hybrid cases add first/last guides beside the references.
+        var anchors: [2]KeyframeAnchor = undefined;
         var layout = try PackedLayout.initFull(
             a,
             jsonU32(o.get("text_len").?),
@@ -6730,7 +6766,7 @@ test "minimax h3: ref2va block layout matches the reference" {
             jsonU32(o.get("latent_h").?),
             jsonU32(o.get("latent_w").?),
             jsonU32(o.get("audio_t").?),
-            &.{},
+            fixtureAnchors(o, &anchors),
             jsonU32(o.get("frame_count").?),
             refs,
         );

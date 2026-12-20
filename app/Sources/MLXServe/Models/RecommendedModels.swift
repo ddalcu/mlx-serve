@@ -57,7 +57,7 @@ private let bytesPerGiB: Double = 1_073_741_824
 /// of the user's Mac.
 
 /// Which curated section a pick belongs to. Gemma/Qwen are vendor families;
-/// `largest` is a RAM tier — the biggest models this app runs (Qwen 3.8
+/// `largest` is a RAM tier — the biggest models this app runs (Mistral 5 Nano, Qwen 3.8
 /// Flash-Next and DeepSeek-V4.1-Flash on the native MLX arch),
 /// grouped by "needs a very large Mac" rather than vendor.
 enum RecommendedModelFamily: String {
@@ -116,6 +116,8 @@ struct RecommendedModelPick: Identifiable, Hashable {
     /// set, the pane downloads via the GGUF path instead of the safetensors-tree
     /// path.
     var ggufFilename: String? = nil
+    /// The quant label for a repo whose name spells none (a maker's own release); nil = read it off the repo id.
+    var quant: String? = nil
 
     var sizeLabel: String { String(format: "~%.1f GB", sizeGB) }
 
@@ -123,6 +125,7 @@ struct RecommendedModelPick: Identifiable, Hashable {
     /// name ("…-4bit", "…-oQ2e", "…-mixed-2-3-8bit", "…-NVFP4-…"). nil when the
     /// name carries none.
     var quantLabel: String? {
+        if let quant { return quant }
         if let f = ggufFilename { return DownloadManager.quantLabel(forFilename: f) }
         let name = (repoId as NSString).lastPathComponent
         if let r = name.range(of: "mixed(-[0-9]+)+bit", options: .regularExpression) {
@@ -419,6 +422,27 @@ extension RecommendedModelPick {
         ramOverrideGB: 215.0
     )
 
+    /// Mistral 5 Nano (NemoChonk, 95B-A6.7B) as Mistral released it: FP8 linears + MXFP4 experts in
+    /// `consolidated-*.safetensors`, Pixtral vision, a 3-token MTP head. Search never lists it (no `mlx` tag).
+    /// `intelligence` is ESTIMATED: the card's Intelligence Index (35.7) against Flash-Next (28.2) and Qwen4 35B
+    /// (24.7), scaled from their scores here. `speed` is its MTP cell: 147 tok/s on an M5 Ultra x ~0.54 = ~79.
+    static let nemochonkNano = RecommendedModelPick(
+        id: "nemochonk-nano",
+        name: "Mistral 5 Nano (NemoChonk)",
+        tagline: "Mistral's smartest small model",
+        blurb: "Mistral's newest model: 95 billion parameters, of which it wakes only about 7 billion per word (mixture of experts), so it answers quickly for its size. Strong at coding, agent work and reasoning, it reads images, holds about a million words of context, and ships with a built-in speed trick that drafts and double-checks several words at once. This is Mistral's own release, about 63 GB, so it fits a Mac with 96 GB of memory.",
+        repoId: "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+        sizeGB: 63.3,
+        family: .largest,
+        intelligence: 84,
+        intelligenceIsEstimated: true,
+        speed: 40,
+        speedIsWithMtp: true,
+        contextTokens: 1_048_576,
+        activeParamsB: 6.7,
+        quant: "FP8 + MXFP4"
+    )
+
     /// Qwen4-35B-A3B in mlx-community's compact oQ4e build with its in-checkpoint MTP draft head.
     /// 35.2 GB on disk, of which 12.8 GB is the mmapped n-gram table (~22.4 GB / 20.9 GiB resident),
     /// so it fits a 32 GB Mac (ramOverrideGB 23.5) rather than needing 64 GB like the 8-bit pack.
@@ -505,10 +529,10 @@ extension RecommendedModelPick {
     ]
 
     /// The largest models this app runs, ascending by on-disk size (the app's
-    /// smallest-first convention) — Qwen 3.8 Flash-Next (~100 GB) then
+    /// smallest-first convention) — Mistral 5 Nano (~63 GB), Qwen 3.8 Flash-Next (~100 GB), then
     /// DeepSeek-V4.1-Flash (~430 GB). Grouped by "needs a very large Mac" rather than by vendor.
     static let largestCatalog: [RecommendedModelPick] = [
-        .qwen38FlashNext, .deepseekV41Flash,
+        .nemochonkNano, .qwen38FlashNext, .deepseekV41Flash,
     ]
 
     /// Liquid LFM3, the Recommended pane's first section: the small text model and the Omni that sees, hears and

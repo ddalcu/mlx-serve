@@ -2,16 +2,16 @@
 # Format, one pin per line, TAB-separated: <file glob from the repo root> <TAB> <needle> <TAB> <rule it guards>
 # A pin passes when at least one file matching the glob contains the needle (a plain substring); a needle that starts
 # with `!` passes when NO matching file contains the rest. `#` lines are comments.
-src/host/api/chat_stream.zig	in_think_block = prompt_opened_think	a stream seeds its think state from the rendered prompt, never the request flag
-src/host/api/anthropic_stream.zig	in_think_block = prompt_opened_think	a stream seeds its think state from the rendered prompt, never the request flag
-src/host/api/chat_stream.zig	.content = vis_token_text }, null, null, null, .{ .logprobs_json = try lps.take() });	every streaming content emitter drains the logprobs collector
+src/host/chat/reasoning/gate.zig	.in_think_block = cfg.prompt_opened_think,	a stream seeds its think state from the rendered prompt, never the request flag
+src/host/api/chat_stream.zig	.prompt_opened_think = rp.opens_think and !constrained_proto,	a stream seeds its think state from the rendered prompt, never the request flag
+src/host/api/anthropic_stream.zig	.prompt_opened_think = rp.opens_think and !constrained_proto,	a stream seeds its think state from the rendered prompt, never the request flag
+src/host/api/chat_stream.zig	.content => |c| try sendSSEChunk(allocator, stream, chat_id, model_name, .{ .role = null, .content = c }, null, null, null, .{ .logprobs_json = try lps.take() }),	every streaming content emitter drains the logprobs collector
 src/host/api/chat_completions.zig	if (continue_final) if (continuationRejectReason(	every continuation surface consults continuationRejectReason before rendering
 src/host/api/anthropic.zig	continuationRejectReason(lm.engineOwnsTemplate()) == null	every continuation surface consults continuationRejectReason before rendering
 src/host/api/chat_completions.zig	switch (schemaMasksThinking(	every JSON grammar mask site consults the schema-mask thinking policy
 src/host/api/anthropic.zig	switch (schemaMasksThinking(	every JSON grammar mask site consults the schema-mask thinking policy
 src/host/api/responses/handler.zig	switch (schemaMasksThinking(	every JSON grammar mask site consults the schema-mask thinking policy
-src/host/api/chat_stream.zig	prompt_opened_think, &think_scan)	the streaming think gate scans with a persistent ThinkScan cursor
-src/host/api/anthropic_stream.zig	prompt_opened_think, &think_scan)	the streaming think gate scans with a persistent ThinkScan cursor
+src/host/chat/reasoning/gate.zig	self.prompt_opened_think, &self.think_scan)	the streaming think gate scans with a persistent ThinkScan cursor
 src/host/api/chat_completions.zig	"finish_reason":"{s}"{s}	finish_reason carries finish_details beside it (chat non-stream)
 src/host/api/completions.zig	"finish_reason":"{s}"{s}	finish_reason carries finish_details beside it (completions)
 src/host/http/sse.zig	"finish_reason":{s}{s}	finish_reason carries finish_details beside it (chat SSE chunk)
@@ -19,11 +19,11 @@ src/host/http/router.zig	if (!routeExists(path)) {	the route-existence 404 is an
 src/host/http/server.zig	conn_thread.detach();	every connection thread is detached after spawn
 src/host/api/chat_completions.zig	RequestMedia.init(allocator)	request media is owned by RequestMedia, never a handler-local list
 src/host/api/anthropic.zig	RequestMedia.init(allocator)	request media is owned by RequestMedia, never a handler-local list
-src/host/api/chat_stream.zig	parseToolCallsForRequest(allocator, toolParseText(gen_text, opens_think and !think_closed),	every surface parses tool calls from the text left after a template-opened thought, never the raw generation
-src/host/api/anthropic_stream.zig	parseToolCallsForRequest(allocator, toolParseText(gen_text, opens_think and !think_closed),	every surface parses tool calls from the text left after a template-opened thought, never the raw generation
-src/host/api/chat_completions.zig	parseToolCallsForRequest(allocator, toolParseText(final_text, opens_think),	every surface parses tool calls from the text left after a template-opened thought, never the raw generation
-src/host/api/responses/handler.zig	parseToolCallsForRequest(allocator, toolParseText(final_text, opens_think),	every surface parses tool calls from the text left after a template-opened thought, never the raw generation
-src/host/api/anthropic.zig	final_text = think_split.content;	every surface parses tool calls from the text left after a template-opened thought, never the raw generation
+src/host/api/chat_stream.zig	parseToolCallsFromPlan(allocator, tool_plan, dialect, rp.opens_think and !gate.think_closed,	every surface parses tool calls from the text left after a template-opened thought, never the raw generation
+src/host/api/anthropic_stream.zig	parseToolCallsFromPlan(allocator, tool_plan, dialect, rp.opens_think and !gate.think_closed,	every surface parses tool calls from the text left after a template-opened thought, never the raw generation
+src/host/api/chat_completions.zig	parseToolCallsFromSplit(allocator, resp_split, rp.dialect, rp.opens_think,	every surface parses tool calls from the text left after a template-opened thought, never the raw generation
+src/host/api/responses/handler.zig	parseToolCallsFromSplit(allocator, resp_split, dialect, opens_think,	every surface parses tool calls from the text left after a template-opened thought, never the raw generation
+src/host/api/anthropic.zig	parseToolCallsFromSplit(allocator, resp_split, rp.dialect, rp.opens_think,	every surface parses tool calls from the text left after a template-opened thought, never the raw generation
 src/host/api/*.zig	!parseToolCallsForRequest(allocator, gen_text,	every surface parses tool calls from the text left after a template-opened thought, never the raw generation
 src/engines/mlx/*.zig	sleep_inhibit.setActive(holdsSleepWhileParked(sch));	the inference loop drops the sleep assertion before it parks
 src/engines/mlx/scheduler.zig	coldLoadDrafterDir(self.no_drafter, self.primary_model_dir, self.drafter_dir, entry.path)	the cold-load LoadRequest re-applies the retained launch settings
@@ -159,7 +159,8 @@ src/*.zig	!stdout().writer(	stdout is written with writerStreaming: a positional
 src/*.zig	!stderr().writer(	stderr is written with writerStreaming: a positional File.Writer starts at byte 0, so in a redirected file it overwrites what is already there
 src/engines/mlx/spec/*.zig	![0].io)	a spec decision times rounds on the generator's clock (timer.io), which a tape test freezes, never a slot's
 src/engines/mlx/spec/*.zig	!Stopwatch.init(std.Io	a spec decision times rounds on the generator's clock (timer.io), never the process's
-src/host/api/*.zig	!> "{s}{s}"	every prompt preview log goes through log.promptPreview, never a raw slice
+src/host/api/*.zig	!> \"{s}{s}\"	every prompt preview log goes through log.promptPreview, never a raw slice
 src/host/api/chat_completions.zig	log.promptPreview(	every prompt preview log goes through log.promptPreview
 src/host/api/anthropic.zig	log.promptPreview(	every prompt preview log goes through log.promptPreview
 src/host/api/completions.zig	log.promptPreview(	every prompt preview log goes through log.promptPreview
+app/Sources/MLXServe/Views/ModelPaletteSheet.swift	!.id(entry.index)	a lazy list row keeps its data id; an index .id makes the stack draw the row it cached before a filter

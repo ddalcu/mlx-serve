@@ -229,13 +229,42 @@ pub const Order = enum { sequential, pairwise, strided };
 
 /// `t`'s terms summed in `acc` (each term and each add rounded to it) in `order`.
 pub fn sumIn(acc: Accum, order: Order, t: []const f64) f64 {
-    return switch (order) {
-        .sequential => chain(acc, t, 1, 0),
-        .pairwise => halves(acc, t),
-        .strided => blk: {
-            var lanes: [32]f64 = @splat(0);
-            for (&lanes, 0..) |*l, i| l.* = chain(acc, t, 32, i);
-            break :blk halves(acc, &lanes);
+    return switch (acc) {
+        inline else => |a| switch (order) {
+            .sequential => chain(a, t),
+            .pairwise => halves(a, t),
+            .strided => strided(a, t),
+        },
+    };
+}
+
+// Independent lanes preserve each chain's rounding points, including a short last row.
+fn strided(comptime acc: Accum, t: []const f64) f64 {
+    var lanes: [32]f64 = @splat(0);
+    var i: usize = 0;
+    while (i + 32 <= t.len) : (i += 32) {
+        inline for (0..4) |j| {
+            const l = lanes[j * 8 ..][0..8];
+            const x = t[i + j * 8 ..][0..8];
+            l.* = roundLanes(acc, @as(@Vector(8, f64), l.*) + roundLanes(acc, x.*));
+        }
+    }
+    for (t[i..], 0..) |v, j| lanes[j] = roundAcc(acc, lanes[j] + roundAcc(acc, v));
+    return halves(acc, &lanes);
+}
+
+fn roundLanes(comptime acc: Accum, x: @Vector(8, f64)) @Vector(8, f64) {
+    return switch (acc) {
+        .none => x,
+        .f32 => @floatCast(@as(@Vector(8, f32), @floatCast(x))),
+        .f16 => @floatCast(@as(@Vector(8, f16), @floatCast(x))),
+        .bf16 => blk: {
+            const U = @Vector(8, u32);
+            const v: @Vector(8, f32) = @floatCast(x);
+            const u: U = @bitCast(v);
+            const bits = u +% @as(U, @splat(0x7fff)) +% ((u >> @splat(16)) & @as(U, @splat(1)));
+            const rounded = @select(u32, v != v, u | @as(U, @splat(0x400000)), bits);
+            break :blk @floatCast(@as(@Vector(8, f32), @bitCast(rounded & @as(U, @splat(0xffff0000)))));
         },
     };
 }
@@ -249,16 +278,26 @@ fn roundAcc(acc: Accum, v: f64) f64 {
     };
 }
 
-fn chain(acc: Accum, t: []const f64, stride: usize, first: usize) f64 {
+fn chain(comptime acc: Accum, t: []const f64) f64 {
     var s: f64 = 0;
-    var i = first;
-    while (i < t.len) : (i += stride) s = roundAcc(acc, s + roundAcc(acc, t[i]));
+    for (t) |v| s = roundAcc(acc, s + roundAcc(acc, v));
     return s;
 }
 
-fn halves(acc: Accum, t: []const f64) f64 {
+fn halves(comptime acc: Accum, t: []const f64) f64 {
     if (t.len == 0) return 0;
     if (t.len == 1) return roundAcc(acc, t[0]);
+    if (t.len == 16) {
+        const a = roundLanes(acc, t[0..8].*);
+        const b = roundLanes(acc, t[8..16].*);
+        const even = @shuffle(f64, a, b, @Vector(8, i32){ 0, 2, 4, 6, -1, -3, -5, -7 });
+        const odd = @shuffle(f64, a, b, @Vector(8, i32){ 1, 3, 5, 7, -2, -4, -6, -8 });
+        var pairs: [8]f64 = roundLanes(acc, even + odd);
+        inline for (.{ 4, 2, 1 }) |n| {
+            inline for (0..n) |i| pairs[i] = roundAcc(acc, pairs[2 * i] + pairs[2 * i + 1]);
+        }
+        return pairs[0];
+    }
     const mid = t.len / 2;
     return roundAcc(acc, halves(acc, t[0..mid]) + halves(acc, t[mid..]));
 }
@@ -352,5 +391,26 @@ test "kernel contract: summed in fp16 or bf16, mirrored integer rows miss; in fp
     for ([_]Order{ .sequential, .pairwise, .strided }) |o| {
         try std.testing.expectEqual(@as(f64, 8), sumIn(.f32, o, &t));
         try std.testing.expect(sumIn(.f16, o, &t) != 8 and sumIn(.bf16, o, &t) != 8);
+    }
+}
+
+test "contract fast path preserves pairwise and strided rounding including tails" {
+    const scalar = struct {
+        fn sum(acc: Accum, t: []const f64) f64 {
+            if (t.len == 0) return 0;
+            if (t.len == 1) return roundAcc(acc, t[0]);
+            const mid = t.len / 2;
+            return roundAcc(acc, sum(acc, t[0..mid]) + sum(acc, t[mid..]));
+        }
+    };
+    var terms: [257]f64 = undefined;
+    for (&terms, 0..) |*v, i| v.* = @as(f64, @floatFromInt(i * 173 % 107)) / 3 - 17;
+    inline for ([_]Accum{ .f16, .bf16, .f32, .none }) |acc| {
+        for ([_]usize{ 0, 1, 31, 32, 33, 256, 257 }) |n| {
+            var lanes: [32]f64 = @splat(0);
+            for (terms[0..n], 0..) |v, i| lanes[i % 32] = roundAcc(acc, lanes[i % 32] + roundAcc(acc, v));
+            try std.testing.expectEqual(scalar.sum(acc, terms[0..n]), sumIn(acc, .pairwise, terms[0..n]));
+            try std.testing.expectEqual(scalar.sum(acc, &lanes), sumIn(acc, .strided, terms[0..n]));
+        }
     }
 }

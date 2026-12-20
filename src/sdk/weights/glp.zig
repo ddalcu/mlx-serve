@@ -208,6 +208,10 @@ fn realMeta(f: *const gguf.File, key: []const u8, absent: f64) ?f64 {
     };
 }
 
+/// What a steered request folds into its prefix-cache variant: its entries never meet a plain request's. A different
+/// vector needs a new load, which starts a new cache and SSD root (`launchNamespace`), so one constant suffices.
+pub const cache_variant: u64 = 0x676c_7076_6563_746f;
+
 /// What arms a model: the vector and the alpha it applies at (`--glp-alpha` or the model's saved alpha, else the file's own).
 pub const Armed = struct { vector: *const Vector, alpha: f32 };
 
