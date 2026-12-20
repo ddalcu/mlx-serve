@@ -46,6 +46,8 @@ const W8a8State = struct {
     /// Process switch; `main` sets it from `defaultOn` before it reads `--w8a8` / `--no-w8a8`. Off under
     /// `zig build test`, so every other oracle keeps its packed numerics and the tests of this route opt in.
     enabled: bool = false,
+    /// The CUDA MXFP8 route (`linear/mxfp8_cuda.zig`): `main` turns it on and `--no-w8a8` off; off under tests.
+    cuda_fp8: bool = false,
 };
 pub const w8a8State_shared = @import("../../util/shared.zig").Shared(W8a8State, "w8a8", .{}, @This());
 pub inline fn w8a8State() *W8a8State {

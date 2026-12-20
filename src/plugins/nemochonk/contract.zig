@@ -582,7 +582,8 @@ const Relu2 = struct {
 
     pub fn compute(c: anytype, out: []f64, _: []f64, _: Sum) !void {
         for (out, c.in(0)) |*o, v| {
-            const r = if (std.math.isNan(v)) v else @max(CLAMP * std.math.tanh(v / CLAMP), 0);
+            const clamped = spec.roundTo(.bf16, CLAMP * std.math.tanh(v / CLAMP));
+            const r = if (std.math.isNan(v)) v else @max(clamped, 0);
             o.* = r * r;
         }
     }
@@ -969,8 +970,6 @@ fn recurSpec(comptime name: []const u8, served: []const Shape, tiles: [3]spec.Ti
 
 const one_step: spec.Sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "one fused multiply-add an element: no sums" };
 
-const relu2_nan: spec.Known = .{ .gate = .nonfinite, .finding = "a NaN input gives 0: `v > 0` drops NaN where relu (the MLX fallback, torch) propagates it" };
-
 pub fn register(set: *kc.Set) !void {
     try kit.add(set, MxUp, &mx_up_l, .{}, .{
         .name = "nemochonk MXFP4 up",
@@ -1034,7 +1033,6 @@ pub fn register(set: *kc.Set) !void {
         .out = .bf16,
         .tiles = .{ .{}, .{ .size = 4 }, .{} },
         .served = &.{ .{ .rows = 1, .n = FF, .k = 1 }, .{ .rows = 64, .n = FF, .k = 1 } },
-        .known = relu2_nan,
     });
     try kit.add(set, LmHead(false), &lm_l, .{}, .{
         .name = "nemochonk lm_head_bf16_f32",

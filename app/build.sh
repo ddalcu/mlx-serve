@@ -100,15 +100,15 @@ if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
         || { echo "ERROR: Metal compiler still unavailable after the download"; exit 1; }
 fi
 
-# Brewfile tools (cmake builds mlx, webp links into mlx-serve). Homebrew itself
+# Brewfile tools (cmake builds mlx). Homebrew itself
 # needs an interactive sudo install, so its absence stops the build by name.
 if ! command -v brew >/dev/null 2>&1; then
-    echo "ERROR: Homebrew not found — it provides cmake + webp (Brewfile). Install it, then re-run:"
+    echo "ERROR: Homebrew not found — it provides cmake (Brewfile). Install it, then re-run:"
     echo '       /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"'
     exit 1
 fi
 if ! brew bundle check --file="$PROJECT_ROOT/Brewfile" >/dev/null 2>&1; then
-    echo "→ Installing Brewfile dependencies (cmake, webp)..."
+    echo "→ Installing Brewfile dependencies (cmake)..."
     brew bundle install --file="$PROJECT_ROOT/Brewfile"
 fi
 
@@ -413,8 +413,8 @@ MLX_STAGE_LIB="$PROJECT_ROOT/lib/mlx/lib"
 # already staged — these come out of lib/mlx and move only when the submodule
 # pins do, which an mtime compare against the staged source detects. `cp` does
 # not preserve mtimes, so the bundled copy is always newer until build-mlx.sh
-# rewrites the source. webp (brew) and libllama (fetch-llama.sh) ride the same
-# gate; both change rarely, and a build without FAST_DEV restages everything.
+# rewrites the source. libllama (fetch-llama.sh) rides the same gate; it
+# changes rarely, and a build without FAST_DEV restages everything.
 STAGE_FRAMEWORKS=1
 if [ "$FAST_DEV" = "1" ] \
    && [ -f "$CONTENTS/Frameworks/libmlxc.dylib" ] \
@@ -439,18 +439,12 @@ if [ "$STAGE_FRAMEWORKS" = "1" ]; then
     # Metal shader library (NAX kernels included — guarded by tests/test_mlx_staged_nax.sh)
     cp "$MLX_STAGE_LIB/mlx.metallib" "$CONTENTS/Frameworks/"
 
-    # libwebp + libsharpyuv for WebP image decoding in vision pipeline
-    WEBP_LIB="$(brew --prefix webp 2>/dev/null || echo "/opt/homebrew/opt/webp")/lib"
-    for wlib in libwebp.dylib libsharpyuv.dylib; do
-        [ -f "$WEBP_LIB/$wlib" ] && cp "$WEBP_LIB/$wlib" "$CONTENTS/Frameworks/"
-    done
-
     # libllama (llama.cpp GGUF engine) — single self-contained dylib staged by
     # scripts/fetch-llama.sh. Bundled + signed exactly like the others.
     [ -f "$PROJECT_ROOT/lib/llama/lib/libllama.dylib" ] && cp "$PROJECT_ROOT/lib/llama/lib/libllama.dylib" "$CONTENTS/Frameworks/"
 
     # Sushi's engine (scripts/fetch-sushi.sh), dlopened by mlx-serve for STQ packs. It finds sushi.metallib beside
-    # itself and loads the bundled libwebp from @loader_path. Re-signed with the others below.
+    # itself. Re-signed with the others below.
     for slib in libsushi_engine.dylib sushi.metallib; do
         cp "$PROJECT_ROOT/lib/sushi/$slib" "$CONTENTS/Frameworks/"
     done
@@ -489,21 +483,6 @@ if [ "$STAGE_FRAMEWORKS" = "1" ]; then
     # Add @loader_path to libmlx.dylib's rpath so its @rpath/libjaccl.dylib (and any future @rpath
     # sibling deps from mlx) resolves to the bundled Frameworks dir.
     install_name_tool -add_rpath @loader_path "$CONTENTS/Frameworks/libmlx.dylib" 2>/dev/null || true
-fi
-
-# Fix mlx-serve -> libwebp dependency
-if [ -f "$CONTENTS/Frameworks/libwebp.dylib" ]; then
-    install_name_tool -change \
-        "$(otool -L "$CONTENTS/MacOS/mlx-serve" | grep libwebp | awk '{print $1}')" \
-        "@executable_path/../Frameworks/libwebp.dylib" \
-        "$CONTENTS/MacOS/mlx-serve" 2>/dev/null || true
-    # Fix libwebp -> libsharpyuv dependency
-    if [ "$STAGE_FRAMEWORKS" = "1" ]; then
-        install_name_tool -change \
-            "$(otool -L "$CONTENTS/Frameworks/libwebp.dylib" | grep libsharpyuv | awk '{print $1}')" \
-            "@loader_path/libsharpyuv.dylib" \
-            "$CONTENTS/Frameworks/libwebp.dylib" 2>/dev/null || true
-    fi
 fi
 
 # Fix mlx-serve -> libllama dependency (@rpath/libllama.dylib -> bundled Frameworks)
