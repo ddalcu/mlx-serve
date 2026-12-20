@@ -422,8 +422,10 @@ test "nemochonk forward: an eval boundary releases earlier blocks' activations" 
     var tokens: [T]u32 = undefined;
     for (&tokens, 0..) |*tok, i| tok.* = @intCast((i * 17 + 3) % V);
 
-    // Pass 0 warms (kernels compile, pages land); pass 1 measures each arm's peak live bytes
-    // over the whole prefill. A forward that keeps every activation of a chunk pinned by a live
+    // Pass 0 warms (kernels compile, pages land); passes 1-3 measure each arm's peak live bytes
+    // over the whole prefill and keep the largest. With nothing evaluated mid-forward, MLX frees
+    // intermediates as command buffers finish while it still encodes the rest, so that arm's peak
+    // falls when encoding is slow (a busy CPU): one sample read 37 MiB where a quiet run reads 100+. A forward that keeps every activation of a chunk pinned by a live
     // handle peaks at the sum over its blocks however often it evaluates; one that releases at
     // each boundary peaks at the working set it has not yet handed on.
     // Freed-but-cached buffers still count as active, so the allocator cache stays off while
@@ -433,10 +435,10 @@ test "nemochonk forward: an eval boundary releases earlier blocks' activations" 
     defer _ = mlx.mlx_set_cache_limit(&prev_cache, prev_cache);
     var peaks: [2]usize = .{ 0, 0 };
     var base: usize = 0;
-    for ([_]u32{ 0, 1 }) |pass| {
+    for ([_]u32{ 0, 1, 2, 3 }) |pass| {
         for ([_]u32{ 0, 1 }) |ai| {
-            if (pass == 1) _ = mlx.mlx_reset_peak_memory();
-            const slot: u32 = 40 + ai * 2 + pass;
+            if (pass > 0) _ = mlx.mlx_reset_peak_memory();
+            const slot: u32 = 40 + ai * 4 + pass;
             var c = try test_cache.TestCache.init(a, m.cfg.num_blocks);
             defer c.deinit();
             var out: abi.ForwardOut = .{};
@@ -457,9 +459,11 @@ test "nemochonk forward: an eval boundary releases earlier blocks' activations" 
                 _ = mlx.mlx_clear_cache();
                 _ = mlx.mlx_get_active_memory(&base);
             }
-            if (pass == 1) {
+            if (pass > 0) {
                 _ = mlx.mlx_synchronize(mlx.gpuStream());
-                _ = mlx.mlx_get_peak_memory(&peaks[ai]);
+                var peak: usize = 0;
+                _ = mlx.mlx_get_peak_memory(&peak);
+                peaks[ai] = @max(peaks[ai], peak);
                 _ = mlx.mlx_clear_cache();
             }
         }
