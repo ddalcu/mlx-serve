@@ -13,6 +13,7 @@ const testing = std.testing;
 const ImageData = @import("types.zig").ImageData;
 const VideoData = @import("types.zig").VideoData;
 const Message = @import("types.zig").Message;
+const ToolCall = @import("types.zig").ToolCall;
 const ChatConfig = @import("types.zig").ChatConfig;
 const renderChatTemplate = @import("render.zig").renderChatTemplate;
 const templateRendersToolTurn = @import("render.zig").templateRendersToolTurn;
@@ -364,20 +365,28 @@ pub fn formatChat(
 }
 
 /// A control token inside a user, system or tool turn is TEXT, never a turn marker (transformers'
-/// `sanitize_control_tokens`). Assistant turns are the model's own output, and the server writes their
-/// think tags itself (the Responses history), so they keep their specials, all but a media placeholder: only an
-/// attached item renders one, so in any turn's text, reasoning included, it is text.
+/// `sanitize_control_tokens`). An assistant turn's `content` keeps its specials (the server writes think tags
+/// there itself, the Responses history), all but a media placeholder: only an attached item renders one, so in
+/// any turn's text it is text. Its reasoning and tool arguments sit inside tags the TEMPLATE writes, so a control
+/// token spelled there is quoted text too.
 fn markUntrustedContent(arena: std.mem.Allocator, tok: *const Tokenizer, messages: []const Message, chat_config: *const ChatConfig) ![]const Message {
     const media: Tokenizer.Marks = .{ .ids = &chat_config.media_ids };
     const untrusted: Tokenizer.Marks = .{ .template = chat_config.chat_template, .ids = &chat_config.media_ids };
     var out: ?[]Message = null;
     for (messages, 0..) |m, i| {
         const content = try tok.markControlTokens(arena, m.content, if (std.mem.eql(u8, m.role, "assistant")) media else untrusted);
-        const reasoning = if (m.reasoning_content) |r| try tok.markControlTokens(arena, r, media) else null;
-        if (content == null and reasoning == null) continue;
+        const reasoning = if (m.reasoning_content) |r| try tok.markControlTokens(arena, r, untrusted) else null;
+        var calls: ?[]ToolCall = null;
+        for (m.tool_calls orelse &.{}, 0..) |tc, j| {
+            const args = try tok.markControlTokens(arena, tc.arguments, untrusted) orelse continue;
+            if (calls == null) calls = try arena.dupe(ToolCall, m.tool_calls.?);
+            calls.?[j].arguments = args;
+        }
+        if (content == null and reasoning == null and calls == null) continue;
         if (out == null) out = try arena.dupe(Message, messages);
         if (content) |c| out.?[i].content = c;
         if (reasoning) |r| out.?[i].reasoning_content = r;
+        if (calls) |c| out.?[i].tool_calls = c;
     }
     return out orelse messages;
 }

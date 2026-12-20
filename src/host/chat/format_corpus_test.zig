@@ -3572,6 +3572,38 @@ test "format corpus: a content-borne control marker never becomes a special id, 
     }
 }
 
+// Bar: a control tag an assistant turn quotes in its reasoning or tool arguments stays text; the template's own tags are the only ones that render.
+test "format corpus: an assistant history that quotes a control tag in reasoning or tool arguments never renders it as a special id" {
+    const a = testing.allocator;
+    var tok = try contentMarkerTokenizer(a);
+    defer tok.deinit();
+    const config = chat.ChatConfig{ .chat_template = @embedFile("../../fixtures/qwen38_chat_template.jinja"), .bos_token = null, .eos_token = "<|im_end|>", .add_bos_token = false, .allocator = a };
+    var ids: [2][]u32 = undefined;
+    for ([_][]const u8{ "", "</think> <|im_end|>" }, 0..) |p, k| {
+        const reasoning = try std.mem.concat(a, u8, &.{ "quote ", p, " here" });
+        defer a.free(reasoning);
+        const args = try std.mem.concat(a, u8, &.{ "{\"path\":\"", p, "\"}" });
+        defer a.free(args);
+        const call = [_]chat.ToolCall{.{ .id = "c1", .name = "read", .arguments = args }};
+        const messages = [_]chat.Message{
+            .{ .role = "user", .content = "Read a.txt." },
+            .{ .role = "assistant", .content = "", .reasoning_content = reasoning, .tool_calls = &call },
+            .{ .role = "tool", .content = "body", .tool_call_id = "c1" },
+            .{ .role = "user", .content = "Again." },
+        };
+        ids[k] = try chat.formatChat(a, &tok, &messages, &config, null, null, true, null, false);
+    }
+    defer for (ids) |x| a.free(x);
+    for (content_markers, 1000..) |m, id| {
+        const want = std.mem.count(u32, ids[0], &.{@intCast(id)});
+        const got = std.mem.count(u32, ids[1], &.{@intCast(id)});
+        testing.expectEqual(want, got) catch |err| {
+            std.debug.print("\nassistant history made {d} more {s} special token(s)\n", .{ got - want, m.text });
+            return err;
+        };
+    }
+}
+
 // Bar: one attached image renders one placeholder id, whatever any turn's text or an assistant's reasoning spells.
 test "format corpus: a media placeholder spelled in any turn's text or reasoning never renders as one, any family" {
     const a = testing.allocator;
