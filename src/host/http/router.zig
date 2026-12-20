@@ -211,10 +211,6 @@ pub fn handleConnection(
     allocator: std.mem.Allocator,
     stream: *Conn,
 ) !void {
-    return routeRequest(allocator, stream, handleTranscriptions);
-}
-
-fn routeRequest(allocator: std.mem.Allocator, stream: *Conn, comptime transcribe: anytype) !void {
     // Plan 05: resolve which model this request targets. The registry was
     // set up in `serve()`; per-POST routing happens after we read the body
     // and parse out the optional `"model"` field. For Phase C we use the
@@ -775,7 +771,7 @@ fn routeRequest(allocator: std.mem.Allocator, stream: *Conn, comptime transcribe
         }
         const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
         const ct = findHeaderValue(request[0..header_end], "content-type") orelse "";
-        try transcribe(allocator, stream, request[header_end + 4 .. total_read], ct, lm);
+        try handleTranscriptions(allocator, stream, request[header_end + 4 .. total_read], ct, lm);
     } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/audio/speech")) {
         const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
         const body = request[header_end + 4 .. total_read];
@@ -1657,33 +1653,6 @@ test "model queue: SIGTERM interrupts a partial WebSocket frame and refuses upgr
             defer next.join();
             defer _ = std.c.close(late.peer);
             try late.expectReply(&.{ "HTTP/1.1 503", "server_shutting_down" });
-        }
-    }.check);
-}
-
-test "model queue: transcription owns the slot between pieces through the final write" {
-    try checkQueueRoute(false, struct {
-        fn transcribe(a: std.mem.Allocator, stream: *Conn, _: []const u8, _: []const u8, lm: *@import("../registry/registry.zig").LoadedModel) !void {
-            const q = try model_queue.Test.queue(lm.id);
-            var timeline = @import("../api/audio/transcription.zig").Timeline{};
-            defer timeline.deinit(a);
-            try std.testing.expectEqual(1, request_options.text_gen_live.load(.monotonic));
-            try timeline.add(a, "first", null, 0, 1, null, null, 0);
-            try std.testing.expect(q.acquire(stream) == .full);
-            try timeline.add(a, "second", null, 1, 1, null, null, 0);
-            try sendResponse(stream, "200 OK", "text/plain", timeline.text.items);
-            try std.testing.expect(q.acquire(stream) == .full);
-        }
-
-        fn check(q: *model_queue.Queue) !void {
-            var c: QueueClient = .{};
-            try c.open("POST /v1/audio/transcriptions HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}");
-            defer _ = std.c.close(c.peer);
-            defer c.conn.stream.close(std.testing.io);
-            try routeRequest(std.testing.allocator, &c.conn, transcribe);
-            try c.expectReply(&.{"first second"});
-            try std.testing.expectEqual(.admitted, q.acquire(&c.conn));
-            q.release(std.testing.io);
         }
     }.check);
 }

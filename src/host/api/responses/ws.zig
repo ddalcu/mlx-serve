@@ -153,7 +153,10 @@ fn wsSendErrorTurn(allocator: std.mem.Allocator, ws_conn: *WsConnT, status: u32,
 ///
 /// Each text frame is a `response.create`-shaped JSON message. We translate
 /// it into an HTTP-like body and reuse `handleResponses` (with a
-/// `Conn.ws_mode` bridge) so all SSE events become WS text frames.
+/// `Conn.ws_mode` bridge) so all SSE events become WS text frames. After
+/// each turn we emit `[DONE]` and wait for the next message on the same
+/// connection, supporting chained `response.create` calls and
+/// `previous_response_id` continuations.
 pub fn handleResponsesWebSocket(
     allocator: std.mem.Allocator,
     stream: *Conn,
