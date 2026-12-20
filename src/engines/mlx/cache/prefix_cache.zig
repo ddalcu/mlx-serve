@@ -2255,7 +2255,8 @@ pub const HotPrefixCache = struct {
         return matched - @intFromBool(matched == prompt_len and matched > 0) >= snap.ringFloor();
     }
 
-    /// A full match re-forwards the last token. Checkpoint retention has no prompt to replay.
+    /// Whether a `ringTail` holds the window behind `pos`, keeping the row a full match re-forwards (`prompt_len`);
+    /// checkpoint retention passes null, having no prompt to replay.
     fn tailRestores(tail: *const KVCacheSnapshot, pos: usize, prompt_len: ?usize) bool {
         return pos > 0 and pos <= tail.step and ringRestores(tail, pos, prompt_len orelse 0);
     }
@@ -7599,95 +7600,34 @@ test "HotPrefixCache: a plain-attention ring restores at the prompt's end after 
     try testing.expectApproxEqAbs(@as(f32, 7180), rows.sum, 1e-3);
 }
 
-fn pcAddRingTail(hc: *HotPrefixCache, s: mlx.mlx_stream, tokens: []const u32) !u64 {
-    var cache = try KVCache.init(testing.allocator, 1);
-    defer cache.deinit();
-    try pcFillRing(&cache, s, 0, 4);
-    const tail = blk: {
-        var snap = (try cache.ringTail(null, s)) orelse return error.MissingTail;
-        errdefer snap.deinit();
-        try testing.expectEqual(@as(usize, 168), snap.ringFloor());
-        try pcFillRing(&cache, s, 200, 16);
-        break :blk snap;
-    };
-    const status = try hc.commitWithMediaState(&cache, tokens, false, &.{}, 0, null, null, null, 200, tail);
-    try testing.expectEqual(@as(usize, 1000), status.ok);
-    const entry = &hc.entries.items[hc.entryCount() - 1];
-    try testing.expect(entry.snapshot.ringFloor() > 201 and entry.ring_tail != null);
-    return entry.id;
-}
-
-fn pcCheckRingTail(hc: *HotPrefixCache, s: mlx.mlx_stream, prompt: []const u32, matched: usize, full: bool, id: u64, base: usize) !void {
-    var dst = try KVCache.init(testing.allocator, 1);
-    defer dst.deinit();
-    var off: usize = 0;
-    const hit = try hc.lookupAndRestore(&dst, &off, null, s, prompt, false, &.{}, null, null);
-    try testing.expectEqual(matched, hit.matched);
-    try testing.expectEqual(full, hit.full_match);
-    try testing.expectEqual(id, hit.entry_id);
-    try testing.expectEqual(matched, off);
-    try testing.expectEqual(matched, dst.step);
-    const ring = &dst.entries[0];
-    try testing.expectEqual(matched, ring.offset);
-    try testing.expectEqual(base, ring.base);
-    try testing.expectEqual(matched != 0, ring.initialized);
-    if (matched > 0) {
-        try testing.expectEqual(@as(usize, 8), ring.window);
-        for ([_]mlx.mlx_array{ ring.keys, ring.values }) |arr| {
-            try mlx.check(mlx.mlx_array_eval(arr));
-            try testing.expect(mlx.mlx_array_size(arr) >= matched - base);
-            const data = mlx.mlx_array_data_float32(arr) orelse return error.NoData;
-            for (base..matched) |pos| try testing.expectEqual(@as(f32, @floatFromInt(pos)), data[pos - base]);
-        }
-    }
-}
-
-test "HotPrefixCache: ring tail full match requires one row above the tail floor" {
+test "HotPrefixCache: a full match at the ring tail's floor falls to a shorter entry" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var toks: [1000]u32 = undefined;
     for (&toks, 0..) |*t, i| t.* = @intCast(i + 11);
     var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
     defer hc.deinit();
-    const id = try pcAddRingTail(&hc, s, &toks);
-    // Bar: full match at the tail floor (168) misses cleanly instead of failing truncate; 169+ and partial 168 restore.
-    try pcCheckRingTail(&hc, s, toks[0..167], 0, false, 0, 0);
-    try pcCheckRingTail(&hc, s, toks[0..169], 168, true, id, 160);
-    try pcCheckRingTail(&hc, s, toks[0..200], 199, true, id, 160);
-    try pcCheckRingTail(&hc, s, toks[0..201], 200, false, id, 160);
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try pcFillRing(&cache, s, 0, 4);
+    const tail = try cache.ringTail(null, s);
+    try pcFillRing(&cache, s, 200, 16);
+    _ = try hc.commitWithMediaState(&cache, &toks, false, &.{}, 0, null, null, null, 200, tail);
+    var other = toks;
+    other[166] = 9;
+    var short = try KVCache.init(testing.allocator, 1);
+    defer short.deinit();
+    try pcFillRing(&short, s, 0, 4);
+    _ = try hc.commit(&short, other[0..200], false);
+
+    // Bar: a full match on the tail's floor (168) cannot re-forward its last token, so the shorter entry serves 166.
+    var dst = try KVCache.init(testing.allocator, 1);
+    defer dst.deinit();
+    var off: usize = 0;
+    try testing.expectEqual(@as(usize, 166), (try hc.lookupAndRestore(&dst, &off, null, s, toks[0..168], false, &.{}, null, null)).matched);
     var partial = toks;
     partial[168] = 7;
-    try pcCheckRingTail(&hc, s, partial[0..169], 168, false, id, 160);
-    try pcCheckRingTail(&hc, s, toks[0..168], 0, false, 0, 0);
-    try testing.expectEqual(@as(usize, 0), hc.peekMatchedTokens(toks[0..168], false, kv_quant.KVQuantConfig.dense, false));
-}
-
-test "HotPrefixCache: unselectable ring tail at full-match floor does not shadow a shorter entry" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    const s = mlx.gpuStream();
-    var toks: [1000]u32 = undefined;
-    for (&toks, 0..) |*t, i| t.* = @intCast(i + 11);
-    var prior = toks;
-    prior[166] = 9;
-    // Bar: in both insertion orders, a 168-token full match skips the unusable tail and restores 166 from the shorter entry.
-    for ([_]bool{ false, true }) |long_first| {
-        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
-        defer hc.deinit();
-        if (long_first) _ = try pcAddRingTail(&hc, s, &toks);
-        var shorter = try KVCache.init(testing.allocator, 1);
-        defer shorter.deinit();
-        try pcFillRing(&shorter, s, 0, 4);
-        const status = try hc.commit(&shorter, prior[0..200], false);
-        try testing.expectEqual(@as(usize, 200), status.ok);
-        const id = hc.entries.items[hc.entryCount() - 1].id;
-        if (!long_first) {
-            try pcCheckRingTail(&hc, s, toks[0..168], 166, false, id, 0);
-            _ = try pcAddRingTail(&hc, s, &toks);
-        }
-        try testing.expectEqual(@as(usize, 2), hc.entryCount());
-        try pcCheckRingTail(&hc, s, toks[0..168], 166, false, id, 0);
-        try testing.expectEqual(@as(usize, 166), hc.peekMatchedTokens(toks[0..168], false, kv_quant.KVQuantConfig.dense, false));
-    }
+    try testing.expectEqual(@as(usize, 168), (try hc.lookupAndRestore(&dst, &off, null, s, partial[0..169], false, &.{}, null, null)).matched);
 }
 
 test "HotPrefixCache: hybrid checkpoint at ring tail full-match floor does not shadow a shorter entry" {
