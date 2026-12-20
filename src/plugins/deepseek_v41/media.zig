@@ -9,6 +9,7 @@ const vision = @import("vision.zig");
 const config = @import("config.zig");
 
 const weights_load = @import("../../sdk/weights/load.zig");
+const outside = @import("../../sdk/quant/outside.zig");
 const log = @import("../../sdk/util/log.zig");
 const dsv41 = @import("deepseek_v41.zig");
 const Verdict = abi.Verdict;
@@ -44,11 +45,8 @@ fn freeBytes(item: *abi.MediaItem) callconv(.c) void {
 }
 pub fn tower(mp: *anyopaque, item: *const abi.MediaItem, out: *abi.Array) callconv(.c) Verdict {
     const m: *@import("plugin.zig").Model = @ptrCast(@alignCast(mp));
-    if (m.tower == null) if (m.vision_dir) |dir| return lazyTower(m, dir, item, out);
-    const t = &(m.tower orelse return Verdict.refuse(.unsupported, "deepseek_v41: this pack has no vision tower"));
-    const rows = t.forward(.{ .ctx = item.pixels.ctx }, item.grid[1], item.grid[2]) catch return Verdict.refuse(.failed, "deepseek_v41: the vision tower failed");
-    out.* = .{ .ctx = rows.ctx };
-    return .ok;
+    const dir = m.vision_dir orelse return Verdict.refuse(.unsupported, "deepseek_v41: this pack has no vision tower");
+    return lazyTower(m, dir, item, out);
 }
 
 /// the tower read from the pack for this image and freed before the hook
@@ -70,12 +68,16 @@ fn lazyTower(m: *@import("plugin.zig").Model, dir: [:0]const u8, item: *const ab
     out.* = .{ .ctx = rows.ctx };
     return .ok;
 }
-/// The image's span on a tower made from the pack's vision weights alone, computed before the tower goes.
+/// The image's span on a tower made from the pack's vision weights alone (reopening the pack and outside quant format
+/// per image), computed before the tower goes.
 fn lazyRows(m: *@import("plugin.zig").Model, dir: []const u8, item: *const abi.MediaItem) !mlx.mlx_array {
     const io = std.Io.Threaded.global_single_threaded.io();
     var w = try weights_load.loadWeightsOpt(io, gpa, dir, .{ .vision = true, .dsv41 = true, .keep_f16 = true, .skip = &notVision });
     defer w.deinit();
-    var t = try vision.Dsv41Vision.init(gpa, m.cfg, &w);
+    var pf: outside.PackFormat = undefined;
+    try pf.open(gpa, io, dir, w.source(), mlx.gpuStream());
+    defer pf.close();
+    var t = try vision.Dsv41Vision.initWithQuant(gpa, m.cfg, &w, pf.quant);
     defer t.deinit();
     const rows = try t.forward(.{ .ctx = item.pixels.ctx }, item.grid[1], item.grid[2]);
     errdefer _ = mlx.mlx_array_free(rows);
