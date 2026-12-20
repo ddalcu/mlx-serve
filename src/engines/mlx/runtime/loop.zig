@@ -32,7 +32,6 @@ const runUnloadRequest = @import("load_requests.zig").runUnloadRequest;
 const LoadRequest = @import("../../../host/gpu_thread/requests.zig").LoadRequest;
 const GenRequest = @import("../../../host/gpu_thread/requests.zig").GenRequest;
 const MAX_MERGED_WEIGHT = @import("../../../host/gpu_thread/requests.zig").MAX_MERGED_WEIGHT;
-const takeMergeable = @import("../../../host/gpu_thread/requests.zig").takeMergeable;
 const UnloadRequest = @import("../../../host/gpu_thread/requests.zig").UnloadRequest;
 const CacheExportRequest = @import("../../../host/gpu_thread/requests.zig").CacheExportRequest;
 const CacheImportRequest = @import("../../../host/gpu_thread/requests.zig").CacheImportRequest;
@@ -41,6 +40,7 @@ const ThreadCtx = @import("thread.zig").ThreadCtx;
 const signalStarted = @import("thread.zig").signalStarted;
 const recordLoadError = @import("thread.zig").recordLoadError;
 const runGenRequests = @import("media_runner.zig").runGenRequests;
+const takeGenBatchLocked = @import("media_runner.zig").takeGenBatchLocked;
 
 pub fn hasWorkPendingLocked(sch: *const Scheduler) bool {
     return sch.pending.items.len > 0 or
@@ -121,22 +121,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
             if (sch.unload_queue.items.len > 0) {
                 unload_req = sch.unload_queue.orderedRemove(0);
             }
-            if (sch.gen_queue.items.len > 0) {
-                gen_batch[0] = sch.gen_queue.orderedRemove(0);
-                gen_n = takeMergeable(&sch.gen_queue, &gen_batch, 1);
-                const window_us = if (gen_batch[0].merge) |m| m.window_us else 0;
-                if (window_us > 0 and gen_n < gen_batch.len) {
-                    const deadline = (std.Io.Timeout{ .duration = .{
-                        .raw = .fromMicroseconds(window_us),
-                        .clock = .awake,
-                    } }).toDeadline(sch.io);
-                    while (!sch.shutdown.load(.acquire)) {
-                        sch.queue_cond.waitTimeout(sch.io, &sch.queue_mu, deadline) catch break;
-                        gen_n = takeMergeable(&sch.gen_queue, &gen_batch, gen_n);
-                    }
-                    gen_n = takeMergeable(&sch.gen_queue, &gen_batch, gen_n);
-                }
-            }
+            gen_n = takeGenBatchLocked(sch, &gen_batch);
         }
         _ = drainSideQueues(sch);
         if (load_req) |req| runLoadRequest(sch, req);

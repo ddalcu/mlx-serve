@@ -12,6 +12,7 @@ const log = @import("../../sdk/util/log.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const testing = std.testing;
 
+const media_runner = @import("runtime/media_runner.zig");
 const slotSingleFlight = @import("batching/verdict.zig").slotSingleFlight;
 const runDecodeTick = @import("decode.zig").runDecodeTick;
 const Scheduler = @import("../../host/gpu_thread/scheduler.zig").Scheduler;
@@ -562,6 +563,8 @@ pub fn interleaveDecodeTickCb(opaque_ctx: *anyopaque) void {
         defer ic.sch.queue_mu.unlock(ic.sch.io);
         publishLiveKvResidency(ic.sch, ic.slot, module_bytes);
     }
+    // Last, so the job's time is not read as the next chunk's.
+    media_runner.runQueuedGenAtBoundary(ic.sch);
     ic.chunk_sw.reset();
 }
 
