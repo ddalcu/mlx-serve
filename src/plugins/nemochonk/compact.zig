@@ -639,8 +639,8 @@ test "nemochonk compact: a layer's MoE forward matches the dense layer's at ever
         const want = try bf16Host(try moe.forwardMoe(&sc, &cfg, &dense, x, x));
         const before = engaged;
         const got = try bf16Host(try moe.forwardMoe(&sc, &cfg, &packed_w, x, x));
-        // A compact layer reads in place where the dense one does, else the stock sorted path runs over rebuilt dense banks.
-        const in_place = moe.readsInPlace(n_tok, T_K, n_exp, nax);
+        // A compact layer reads in place where the dense one does, else it runs the dense path over rebuilt dense banks.
+        const in_place = moe.readsInPlace(n_tok, T_K, n_exp, nax or n_tok <= moe.EXPERT_RUNS_MAX_TOKENS);
         try testing.expectEqual(in_place, engaged[0] > before[0]);
         try testing.expectEqual(!in_place, engaged[1] > before[1]);
         try expectBits(want, got);

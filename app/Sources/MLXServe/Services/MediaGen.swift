@@ -2911,13 +2911,8 @@ struct AudioGenRequest {
     /// Path to a normalized 24 kHz mono WAV of the voice to clone. `nil` falls
     /// back to the model's default voice (no cloning).
     var refAudioPath: String? = nil
-    /// Transcript of the reference clip. Optional — supplying it can make voice
-    /// cloning more stable.
-    var refText: String = ""
     /// Playback speed multiplier.
     var speed: Double = 1.0
-    /// Sampling temperature — higher is more expressive/varied.
-    var temperature: Double = 0.7
     /// Keep the model resident after this generation (default off → unload).
     var keepResident: Bool = false
     /// Max-quality opt-out of the server's fast recipe ("fast": false — every

@@ -2,6 +2,7 @@
 //! the chat config, and the system-turn fold.
 
 const std = @import("std");
+const template_mod = @import("template/template.zig");
 
 pub const ToolCall = struct {
     id: []const u8,
@@ -170,8 +171,15 @@ pub const ChatConfig = struct {
     image_placeholder: ?[]const u8 = null,
     /// `ModelConfig.mediaPlaceholderIds`: only an attached item renders one, so in any turn's text they are text.
     media_ids: [3]u32 = @splat(0),
+    /// `chat_template` parsed ONCE at load: every render reads this tree instead of lexing and
+    /// parsing the source again per request.
+    compiled_template: ?template_mod.Template = null,
+    /// The `qwenLateSystemTemplate` adaptation, parsed once at load when it adapts at all.
+    compiled_adapted: ?template_mod.Template = null,
 
     pub fn deinit(self: *ChatConfig) void {
+        if (self.compiled_template) |*t| t.deinit();
+        if (self.compiled_adapted) |*t| t.deinit();
         self.allocator.free(self.chat_template);
         if (self.chat_template_kwargs) |k| self.allocator.free(k);
         if (self.bos_token) |t| self.allocator.free(t);

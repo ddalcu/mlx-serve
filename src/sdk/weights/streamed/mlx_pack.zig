@@ -61,6 +61,9 @@ fn Format(comptime mx: bool) type {
             logical_bytes: u64,
             parts: [][n_components]Records.Part,
             prefix: []const u8,
+            /// True for affine scale/bias components stored as F16 on disk; converted in-place to BF16 on read miss.
+            disk_f16: [n_components]bool = @splat(false),
+            any_disk_f16: bool = false,
         };
 
         pub fn bankArraysOf(a: [n_components]mlx.mlx_array) Arrays {
@@ -221,9 +224,22 @@ fn Format(comptime mx: bool) type {
                     try self.stream.waitGu(r, @intCast(p));
                     try self.stream.waitDown(r, @intCast(p));
                 }
+                if (comptime !mx) {
+                    const lm = &self.bank.layers[layer];
+                    if (lm.any_disk_f16) {
+                        for (r.plan.loads[0..r.plan.n_loads], 0..) |ld, li| {
+                            if (!r.reads[li]) continue;
+                            for (0..n_components) |c| {
+                                if (!lm.disk_f16[c]) continue;
+                                const bytes = self.stream.slotRow(layer, ld.slot, @fromBackingInt(@intCast(c)));
+                                convertF16ToBf16InPlace(bytes[0..@intCast(lm.segments[c].length)]);
+                            }
+                        }
+                    }
+                }
                 for (distinct[0..n], 0..) |e, i| at[e] = @intCast(i);
                 for (ids, 0..) |e, i| {
-                    self.kind[i] = @intFromEnum(rf[at[e]].bank);
+                    self.kind[i] = @backingInt(rf[at[e]].bank);
                     self.row[i] = rf[at[e]].row;
                 }
                 self.stream.release(r);
@@ -313,7 +329,10 @@ const Scan = struct {
         for (names) |name| {
             const path = try std.fmt.allocPrintSentinel(ar, "{s}/{s}", .{ dir, name }, 0);
             const fd = io.openUncachedFollowing(path, null) catch return error.StreamedPackShard;
-            try fds.append(ar, fd);
+            fds.append(ar, fd) catch |e| {
+                fd.close();
+                return e;
+            };
             expert_bytes += try scanShard(ar, fd, @intCast(fds.items.len - 1), &found);
         }
         if (found.count() == 0) return error.StreamedPackNoExperts;
@@ -369,18 +388,48 @@ const Found = struct {
             };
             for (0..n_experts) |e| {
                 const t = (if (stacked) f.stacked[key] else f.per.get(e * name_parts + key)) orelse return error.StreamedPackParts;
-                if (!std.mem.eql(u8, t.dtype, @tagName(dt))) return error.StreamedPackDtype;
+                const is_f16 = !mx and part != 0 and std.mem.eql(u8, t.dtype, "F16");
+                const dtype_ok = std.mem.eql(u8, t.dtype, @tagName(dt)) or is_f16;
+                if (!dtype_ok) return error.StreamedPackDtype;
+                if (stacked and (t.shape.len != 3 or t.shape[0] != n_experts)) return error.StreamedPackShape;
                 const sh = if (stacked) t.shape[1..] else t.shape;
-                if (sh.len != 2 or (stacked and (t.shape.len != 3 or t.shape[0] != n_experts))) return error.StreamedPackShape;
+                if (sh.len != 2) return error.StreamedPackShape;
                 // A downloaded header's dims: the slot arrays take them as `c_int`, and their product must not wrap.
-                if (sh[0] > std.math.maxInt(c_int) or sh[1] > std.math.maxInt(c_int)) return error.StreamedPackShape;
+                if (sh[0] == 0 or sh[1] == 0 or sh[0] > std.math.maxInt(c_int) or sh[1] > std.math.maxInt(c_int)) return error.StreamedPackShape;
                 const one = std.math.mul(u64, sh[0] * sh[1], elem) catch return error.StreamedPackShape;
                 if (t.len != (std.math.mul(u64, one, if (stacked) n_experts else 1) catch return error.StreamedPackShape)) return error.StreamedPackShape;
                 if (e == 0) {
                     l.segments[c] = .{ .dtype = dt, .shape = .{ sh[0], sh[1] }, .offset = l.logical_bytes, .length = one };
                     l.logical_bytes += one;
-                } else if (!std.mem.eql(u64, &l.segments[c].shape, sh)) return error.StreamedPackShape;
+                    l.disk_f16[c] = is_f16;
+                    if (is_f16) l.any_disk_f16 = true;
+                } else {
+                    if (!std.mem.eql(u64, &l.segments[c].shape, sh)) return error.StreamedPackShape;
+                    if (l.disk_f16[c] != is_f16) return error.StreamedPackDtype;
+                }
                 l.parts[e][c] = .{ .fd = fds[t.file], .offset = t.start + if (stacked) e * one else 0 };
+            }
+        }
+        if (comptime !mx) {
+            // Validate affine weight/scale/bias geometry jointly against `(inter, hidden)` so preflight bill and open agree.
+            const inter = l.segments[0].shape[0];
+            const hidden = l.segments[6].shape[0];
+            if (l.segments[3].shape[0] != inter) return error.StreamedPackShape;
+            for (0..3) |p| {
+                const ws = l.segments[p * 3].shape;
+                const ss = l.segments[p * 3 + 1].shape;
+                const bs = l.segments[p * 3 + 2].shape;
+                if (ss[0] != ws[0] or bs[0] != ws[0] or bs[1] != ss[1]) return error.StreamedPackShape;
+                const in_dim = if (p == 2) inter else hidden;
+                if (in_dim % ss[1] != 0) return error.StreamedPackShape;
+                const gs = in_dim / ss[1];
+                if (gs != 32 and gs != 64 and gs != 128) return error.StreamedPackShape;
+                const w_bits = std.math.mul(u64, ws[1], 32) catch return error.StreamedPackShape;
+                if (w_bits % in_dim != 0) return error.StreamedPackShape;
+                switch (w_bits / in_dim) {
+                    2, 3, 4, 5, 6, 8 => {},
+                    else => return error.StreamedPackShape,
+                }
             }
         }
         return l;
@@ -486,9 +535,66 @@ pub const max_call_ids: usize = 1 << 14;
 /// the next `fetch`.
 pub const Fetched = struct { kind: []const u8, row: []const u32, banks: [3]?Arrays };
 
+/// In-place IEEE-754 round-to-nearest-even conversion of F16 scale/bias bytes to BF16 (matches `narrowsLoadedF16`).
+fn convertF16ToBf16InPlace(bytes: []u8) void {
+    const words: []align(1) u16 = std.mem.bytesAsSlice(u16, bytes);
+    for (words) |*w| {
+        const f: f32 = @floatCast(@as(f16, @bitCast(w.*)));
+        const bits: u32 = @bitCast(f);
+        const exp = bits & 0x7f800000;
+        const rounded: u32 = if (exp == 0x7f800000 and (bits & 0x007fffff) != 0)
+            bits | 0x00400000
+        else
+            bits +% (0x7fff +% ((bits >> 16) & 1));
+        w.* = @truncate(rounded >> 16);
+    }
+}
+
 // ── tests ──
 
 const testing = std.testing;
+
+test "mlx pack: convertF16ToBf16InPlace round-to-nearest-even matches IEEE bf16" {
+    // Bar: IEEE-754 round-to-nearest-even from F16 to BF16 across ties, carries, subnormals, infinities and NaNs.
+    var raw = [_]u16{
+        @bitCast(@as(f16, 0.0)),
+        @bitCast(@as(f16, -0.0)),
+        @bitCast(@as(f16, 1.0)),
+        @bitCast(@as(f16, -2.5)),
+        @bitCast(@as(f16, 0.00390625)),
+        @bitCast(@as(f16, std.math.inf(f16))),
+        0x3c03, // 1 + 3/1024  (< half)  -> round down to 0x3f80
+        0x3c04, // 1 + 4/1024  (tie, even lsb) -> 0x3f80
+        0x3c05, // 1 + 5/1024  (> half)  -> round up to 0x3f81
+        0x3c0c, // 1 + 12/1024 (tie, odd lsb)  -> round to even 0x3f82
+        0xbc04, // -1 - 4/1024 (neg tie, even) -> 0xbf80
+        0xbc0c, // -1 - 12/1024 (neg tie, odd) -> 0xbf82
+        0x3ffc, // mantissa carry into exponent -> 2.0 (0x4000)
+        0x7bff, // max finite f16 (65504) -> 65536.0 (0x4780)
+        0x0001, // smallest f16 subnormal (2^-24) -> exact bf16 0x3380
+        0x7e00, // quiet NaN -> stays quiet NaN
+        0x7c01, // signaling NaN -> quieted NaN
+    };
+    convertF16ToBf16InPlace(std.mem.sliceAsBytes(&raw));
+    try testing.expectEqual(@as(u16, 0x0000), raw[0]);
+    try testing.expectEqual(@as(u16, 0x8000), raw[1]);
+    try testing.expectEqual(@as(u16, 0x3f80), raw[2]);
+    try testing.expectEqual(@as(u16, 0xc020), raw[3]);
+    try testing.expectEqual(@as(u16, 0x3b80), raw[4]);
+    try testing.expectEqual(@as(u16, 0x7f80), raw[5]);
+    try testing.expectEqual(@as(u16, 0x3f80), raw[6]);
+    try testing.expectEqual(@as(u16, 0x3f80), raw[7]);
+    try testing.expectEqual(@as(u16, 0x3f81), raw[8]);
+    try testing.expectEqual(@as(u16, 0x3f82), raw[9]);
+    try testing.expectEqual(@as(u16, 0xbf80), raw[10]);
+    try testing.expectEqual(@as(u16, 0xbf82), raw[11]);
+    try testing.expectEqual(@as(u16, 0x4000), raw[12]);
+    try testing.expectEqual(@as(u16, 0x4780), raw[13]);
+    try testing.expectEqual(@as(u16, 0x3380), raw[14]);
+    try testing.expectEqual(@as(u16, 0x7fc0), raw[15] & 0x7fc0);
+    try testing.expectEqual(@as(u16, 0x7fc0), raw[16] & 0x7fc0);
+    try testing.expect((raw[16] & 0x007f) != 0);
+}
 
 test "mlx pack: a header whose expert dims pass c_int or whose bytes wrap u64 is refused by name" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
