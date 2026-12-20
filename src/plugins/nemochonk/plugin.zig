@@ -37,6 +37,7 @@ pub const table = abi.ModelTable{
     .media = &.{ .tower = &vision.tower, .prepare = &vision.prepare, .placeholder_rows = &vision.placeholderRows },
     .weights = &.{ .keep_key = &weights_mod.keepKey },
     .spec = &.{ .trunk_weight = &trunkWeight, .head = &mtp.hooks },
+    .shed_bytes = &shedBytes,
 };
 
 const gpa = std.heap.c_allocator;
@@ -114,6 +115,11 @@ fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
     m.deinit();
     gpa.destroy(m);
+}
+
+fn shedBytes(mp: *anyopaque) callconv(.c) u64 {
+    const m: *const Model = @ptrCast(@alignCast(mp));
+    return m.w.shed;
 }
 
 fn trunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *quant_abi.Weight) callconv(.c) Verdict {
@@ -475,8 +481,15 @@ pub fn fixtureConfig(a: std.mem.Allocator, reps: u32) ![]const u8 {
 
 // ── tests ──
 
+test "nemochonk: the table tells the engine what the load shed" {
+    var m: Model = undefined;
+    m.w = .{ .shed = 31 << 30 };
+    try std.testing.expectEqual(@as(u64, 31 << 30), table.shedOf().?(&m));
+}
+
 test {
     _ = config;
     _ = kernels;
+    _ = @import("compact.zig");
     _ = @import("proof_test.zig");
 }
