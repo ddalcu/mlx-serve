@@ -25,6 +25,7 @@ const glp_settings = @import("../../host/registry/glp_settings.zig");
 const tokenize_cache_mod = @import("../../host/tokenizer/cache.zig");
 const model_registry_mod = @import("../../host/registry/registry.zig");
 const log = @import("../../sdk/util/log.zig");
+const err_name = @import("../../sdk/util/err_name.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const json_text = @import("../../sdk/util/json_text.zig");
 const status = @import("../../host/status.zig");
@@ -46,7 +47,8 @@ const engines_served = @import("../../host/engines/served.zig");
 const engines_load = @import("runtime/engine_load.zig");
 const publishHotCacheResidency = @import("cache/budget.zig").publishHotCacheResidency;
 const Scheduler = @import("scheduler.zig").Scheduler;
-const makeRoomInRam = @import("runtime/load_requests.zig").makeRoomInRam;
+const load_requests = @import("runtime/load_requests.zig");
+const makeRoomInRam = load_requests.makeRoomInRam;
 const doLoadGenOnInferenceThread = @import("runtime/media_load.zig").doLoadGenOnInferenceThread;
 const drafterFor = @import("runtime/cold_load.zig").drafterFor;
 const sidecarUse = @import("runtime/cold_load.zig").sidecarUse;
@@ -824,16 +826,30 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             .kv_bits = kv_quant_config.bits,
         });
         // The sweep runs here only ahead of the full plan; the minimal one runs it once the model is ready.
-        xfm_ptr.warmup(if (params.warmup_full and warm_marker != null) verify_rows else 0) catch |err| {
+        const warmup_had_error = mlx.errorPending();
+        if (xfm_ptr.warmup(if (params.warmup_full and warm_marker != null) verify_rows else 0)) |_| {
+            if (try checkWarmupLatch(warmup_had_error)) {
+                log.warn("Warmup failed (MlxError); continuing without it — first request may be slow.\n", .{});
+            } else {
+                const warmup_ns: u64 = @intCast(warmup_start.untilNow(sch.io, .awake).nanoseconds);
+                log.info("Warmup complete ({d} ms).\n", .{warmup_ns / std.time.ns_per_ms});
+            }
+        } else |err| {
+            _ = try checkWarmupLatch(warmup_had_error);
             log.warn("Warmup failed ({s}); continuing without it — first request may be slow.\n", .{@errorName(err)});
-        };
-        const warmup_ns: u64 = @intCast(warmup_start.untilNow(sch.io, .awake).nanoseconds);
-        log.info("Warmup complete ({d} ms).\n", .{warmup_ns / std.time.ns_per_ms});
+        }
         if (mtp_enabled) if (xfm_ptr.qwen4Trunk()) |t| if (t.qwen4_mtp != null) {
             const cap = generate_mod.Generator.resolveMtpDepthCapForProfile(params.mtp_depth, mtp_cost_profile);
-            modules.call("qwen4_warmup_spec_verify", .{ t, cap, params.kv_quant_config }) catch |err| {
-                log.warn("[spec-warmup] failed ({s}); the first round at each width pays its kernel compile inside the round.\n", .{@errorName(err)});
-            };
+            const spec_had_error = mlx.errorPending();
+            if (modules.call("qwen4_warmup_spec_verify", .{ t, cap, params.kv_quant_config })) |_| {
+                if (try checkWarmupLatch(spec_had_error)) {
+                    log.warn("[spec-warmup] failed (MlxError); the first round at each width pays its kernel compile inside the round.\n", .{});
+                }
+            } else |err| {
+                _ = try checkWarmupLatch(spec_had_error);
+                const err_str = if (err == error.EngineFailed) err_name.last() else @errorName(err);
+                log.warn("[spec-warmup] failed ({s}); the first round at each width pays its kernel compile inside the round.\n", .{err_str});
+            }
         };
     }
 
@@ -1229,6 +1245,22 @@ fn visionTextOnly(err: anyerror) bool {
     return true;
 }
 
+/// Returns true when a non-fatal MLX error latched during warmup (after draining the GPU and
+/// dropping its latch); GPU context loss, memory exhaustion, and watchdog timeouts abort the load.
+fn checkWarmupLatch(had_error: bool) !bool {
+    if (!had_error and mlx.errorPending()) {
+        mlx.drainGpu();
+        defer mlx.dropLatchedErrorUnless(had_error);
+        if (load_requests.latchedLoadAbort(had_error)) |abort| return abort;
+        return true;
+    }
+    if (mlx.gpuContextLost()) {
+        mlx.drainGpu();
+        return error.GpuContextLost;
+    }
+    return false;
+}
+
 /// The towers of a plugin that declares media hooks, over its loaded model.
 fn pluginMedia(a: std.mem.Allocator, config: *const model_mod.ModelConfig, xfm: *const Transformer) ?plugin_media.PluginMedia {
     if (!config.plugin_media) return null;
@@ -1503,4 +1535,36 @@ test "load: a DeepSeek-V4.1 tower whose outside quant table refuses its weights 
     try testing.expect(try visionTower(testing.allocator, &config, &w, &fmt) == null);
     try testing.expect(try visionTower(testing.allocator, &config, &w, null) == null);
     try testing.expect(!visionTextOnly(error.OutOfMemory));
+}
+
+// Bar: non-MLX declines continue; swallowed MLX errors clear their latch; memory, timeout, and GPU loss abort and clear the latch.
+test "load: checkWarmupLatch clears swallowed MLX latches and aborts on GPU memory, timeout, or context loss" {
+    var buf: [512]u8 = undefined;
+    defer _ = mlx.takeError(&buf);
+    defer mlx.resetGpuContextLostForTest();
+    _ = mlx.takeError(&buf);
+
+    try testing.expect(!try checkWarmupLatch(false));
+
+    mlx.latchErrorForTest("[matmul] Last dimension of first input must match.");
+    try testing.expect(try checkWarmupLatch(false));
+    try testing.expect(!mlx.errorPending());
+
+    mlx.latchErrorForTest("[matmul] pre-existing latch");
+    try testing.expect(!try checkWarmupLatch(true));
+    try testing.expect(mlx.errorPending());
+    _ = mlx.takeError(&buf);
+
+    mlx.latchErrorForTest("[METAL] Command buffer execution failed: Insufficient Memory. at transforms.cpp:73");
+    try testing.expectError(error.InsufficientMemory, checkWarmupLatch(false));
+    try testing.expect(!mlx.errorPending());
+
+    mlx.latchErrorForTest("[METAL] Command buffer execution failed: Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout). at transforms.cpp:73");
+    try testing.expectError(error.GpuTimeout, checkWarmupLatch(false));
+    try testing.expect(!mlx.errorPending());
+
+    mlx.latchErrorForTest("[METAL] Command buffer execution failed: Ignored (for causing prior/excessive GPU errors) (00000004:kIOGPUCommandBufferCallbackErrorSubmissionsIgnored). at array.cpp:352");
+    try testing.expectError(error.GpuContextLost, checkWarmupLatch(false));
+    try testing.expect(!mlx.errorPending());
+    try testing.expectError(error.GpuContextLost, checkWarmupLatch(true));
 }

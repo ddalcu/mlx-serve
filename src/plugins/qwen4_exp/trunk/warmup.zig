@@ -72,13 +72,16 @@ fn verifyAt(t: *Trunk, slots: []const *Slot, seq: usize) !void {
         rows[i] = specWarmIds(ids[i][0..seq]);
         ctxs[i] = &sl.ctx;
     }
-    var logits: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
-    var last: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
-    var all: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
+    var logits: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{});
+    var last: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{});
+    var all: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{});
     try t.forwardRowAxisVerify(rows[0..slots.len], ctxs[0..slots.len], logits[0..slots.len], last[0..slots.len], all[0..slots.len], null, null);
-    specWarmEvalFree(logits[0..slots.len]);
-    specWarmEvalFree(last[0..slots.len]);
-    specWarmEvalFree(all[0..slots.len]);
+    defer freeArrays(logits[0..slots.len]);
+    defer freeArrays(last[0..slots.len]);
+    defer freeArrays(all[0..slots.len]);
+    try specWarmEval(logits[0..slots.len]);
+    try specWarmEval(last[0..slots.len]);
+    try specWarmEval(all[0..slots.len]);
 }
 
 pub fn warmupSpecVerify(self: *Trunk, max_width: u32, kv_config: KVQuantConfig) !void {
@@ -101,20 +104,26 @@ pub fn warmupSpecVerify(self: *Trunk, max_width: u32, kv_config: KVQuantConfig) 
     defer if (head_in.ctx != null) {
         _ = mlx.mlx_array_free(head_in);
     };
-    while (n_slots < max_rows) : (n_slots += 1) {
-        slots[n_slots] = try Slot.init(self, kv_config);
+    while (n_slots < max_rows) {
+        const i = n_slots;
+        slots[i] = try Slot.init(self, kv_config);
+        n_slots += 1;
         var prompt_ids: [8]i32 = undefined;
         const prompt = specWarmIds(&prompt_ids);
         defer _ = mlx.mlx_array_free(prompt);
         var stream = mlx.mlx_array_new();
-        slots[n_slots].ctx.capture_stream_all = if (n_slots == 0) &stream else null;
-        const logits = try self.forwardWith(&slots[n_slots].ctx, prompt);
-        slots[n_slots].ctx.capture_stream_all = null;
-        if (n_slots == 0 and stream.ctx != null) {
+        defer if (stream.ctx != null) {
+            _ = mlx.mlx_array_free(stream);
+        };
+        slots[i].ctx.capture_stream_all = if (i == 0) &stream else null;
+        defer slots[i].ctx.capture_stream_all = null;
+        const logits = try self.forwardWith(&slots[i].ctx, prompt);
+        defer _ = mlx.mlx_array_free(logits);
+        if (i == 0 and stream.ctx != null) {
             const sh = mlx.getShape(stream);
             try mlx.check(mlx.mlx_slice(&head_in, stream, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ sh[0], 1, sh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
         }
-        specWarmEvalFree(&[_]mlx.mlx_array{ logits, stream });
+        try specWarmEval(&[_]mlx.mlx_array{ logits, stream });
     }
 
     var w: usize = 1;
@@ -136,7 +145,8 @@ pub fn warmupSpecVerify(self: *Trunk, max_width: u32, kv_config: KVQuantConfig) 
         defer _ = mlx.mlx_array_free(id_arr);
         for ([_]Qwen4MtpProject{ .mixed_last_row, .none }, 0..) |project, i| {
             const out = try self.qwen4MtpForwardOn(&st, head_in, id_arr, @intCast(1 + i), null, project);
-            specWarmEvalFree(&[_]mlx.mlx_array{ out.logits, out.stream, out.mixed });
+            defer freeArrays(&[_]mlx.mlx_array{ out.logits, out.stream, out.mixed });
+            try specWarmEval(&[_]mlx.mlx_array{ out.logits, out.stream, out.mixed });
         }
     }
     log.info("[spec-warmup] verify widths 1..{d} solo, group rows 2..{d} at up to {d} tokens each, head width 1 ({d} ms).\n", .{ width_cap, n_slots, group_seq_max, lap.read() / std.time.ns_per_ms });
@@ -148,16 +158,19 @@ fn specWarmIds(buf: []i32) mlx.mlx_array {
     return mlx.mlx_array_new_data(buf.ptr, &shape, 2, .int32);
 }
 
-fn specWarmEvalFree(arrays: []const mlx.mlx_array) void {
+fn freeArrays(arrays: []const mlx.mlx_array) void {
+    for (arrays) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    }
+}
+
+fn specWarmEval(arrays: []const mlx.mlx_array) !void {
     const vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(vec);
     for (arrays) |a| {
         if (a.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, a);
     }
-    _ = mlx.mlx_eval(vec);
-    for (arrays) |a| {
-        if (a.ctx != null) _ = mlx.mlx_array_free(a);
-    }
+    try mlx.check(mlx.mlx_eval(vec));
 }
 
 // Mirror of `scheduler.mtpSubGroupSize`: the slots one row-axis tick can carry at this row
@@ -179,4 +192,16 @@ test "spec warm-up covers exactly the group shapes the scheduler can build" {
     try testing.expectEqual(@as(usize, 3), specWarmGroupSeq(7, 2, 6));
     try testing.expectEqual(@as(usize, 2), specWarmGroupSeq(7, 3, 6));
     try testing.expectEqual(@as(usize, 3), specWarmGroupSeq(16, 2, 2));
+}
+
+test "specWarmEval surfaces mlx_eval errors instead of discarding them" {
+    mlx.installErrorHandler();
+    var buf: [512]u8 = undefined;
+    defer _ = mlx.takeError(&buf);
+    _ = mlx.takeError(&buf);
+    mlx.armLatchingFaultForTest(1);
+    defer mlx.armLatchingFaultForTest(0);
+    try testing.expectError(error.MlxError, specWarmEval(&.{}));
+    try testing.expect(mlx.latchingFaultFiredForTest());
+    try testing.expect(mlx.errorPending());
 }
