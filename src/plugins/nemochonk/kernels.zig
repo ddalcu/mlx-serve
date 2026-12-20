@@ -2850,6 +2850,16 @@ test "nemochonk CUDA: wide read RMS and write keep the stream order and separate
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     const a = testing.allocator;
+    {
+        var sc = Scope.init(a, s);
+        defer sc.deinit();
+        const zeros: [512]f32 = @splat(-0.0);
+        const ones: [512]f32 = @splat(1);
+        const r = try sc.keep(mlx.mlx_array_new_data(&zeros, &.{ 1, 1, 1, 512 }, 4, .float32));
+        const w = try sc.keep(mlx.mlx_array_new_data(&ones, &.{ 1, 1, 1, 1 }, 4, .float32));
+        const norm = try sc.keep(mlx.mlx_array_new_data(&ones, &.{512}, 1, .float32));
+        try expectSameBits(try wideReadOps(&sc, r, w, norm, 1e-5), try wideReadRms(&sc, r, w, norm, 1e-5));
+    }
     for ([_]c_int{ 1, 4, 33 }) |rows| {
         for ([_]c_int{ 512, 3072, 5632 }) |h| {
             var sc = Scope.init(a, s);

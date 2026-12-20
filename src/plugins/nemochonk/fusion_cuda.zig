@@ -69,6 +69,8 @@ fn wide(r: Array, w: Array) bool {
 pub fn read(sc: *Scope, r: Array, w: Array, norm: Array, eps: f32) !?Array {
     if (!cuda.enabled(sc.s) or !wide(r, w)) return null;
     const sh = mlx.getShape(r);
+    // A one-stream sum is an identity in MLX. Adding +0 would lose a negative zero.
+    if (sh[2] == 1) return null;
     const h = sh[3];
     const dt = mlx.mlx_array_dtype(norm);
     if (!supported(dt) or !std.mem.eql(c_int, mlx.getShape(norm), &.{h})) return null;
