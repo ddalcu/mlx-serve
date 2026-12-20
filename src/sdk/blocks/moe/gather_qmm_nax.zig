@@ -1327,7 +1327,7 @@ test "segmented NAX gathers on every fp4 code: all 16 e2m1 codes, every e4m3 / e
     try mlx.check(mlx.mlx_random_key(&key, 0xC0DE));
     var xn = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(xn);
-    try mlx.check(mlx.mlx_random_normal(&xn, &[_]c_int{tokens * k}, 1, .bfloat16, 0, 0.5, key, s));
+    try mlx.check(mlx.mlx_random_normal(&xn, &[_]c_int{ tokens * k }, 1, .bfloat16, 0, 0.5, key, s));
     try mlx.check(mlx.mlx_array_eval(xn));
     // Token 3 is all NaN, token 7 has one NaN: NaN must reach every output it feeds.
     const xh = try alloc.alloc(u16, @intCast(tokens * k));

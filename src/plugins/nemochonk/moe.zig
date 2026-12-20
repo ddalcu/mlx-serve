@@ -22,6 +22,7 @@ const kernels = @import("kernels.zig");
 
 const Array = mlx.mlx_array;
 
+/// Widest token window using unsorted in-place `gatherExpertMm`; wider prefills sort by expert id.
 pub const UNSORTED_MAX_TOKENS = 8;
 const EXPERT_RUNS_MAX_TOKENS = 32;
 const DecodePath = enum { none, picks, runs };
@@ -189,6 +190,8 @@ pub fn forwardMoe(
 
     // 3. Latent down-projection + routed non-gated Clamped-ReLU² experts.
     const z = try sc.reshape(try w.down_proj.forward(sc, shortcut_in), &.{ n_tok, latent }); // [N, latent]
+
+    // 4. Weighted sum in FP32 -> latent RMSNorm -> up-projection.
     const y_lat_f32 = try expertSum(sc, cfg, w, z, topk_ids, topk_w3, act_dt);
     const norm_dt = mlx.mlx_array_dtype(w.expert_norm);
     const y_lat = if (norm_dt == .float32) y_lat_f32 else try sc.astype(y_lat_f32, norm_dt);
