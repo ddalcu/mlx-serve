@@ -9,6 +9,7 @@ const sdk = @import("../../sdk/root.zig");
 const job = @import("../../sdk/media/job.zig");
 const log = @import("../../sdk/util/log.zig");
 const mlx = @import("../../mlx/ffi.zig");
+const lora = @import("../../sdk/weights/lora.zig");
 const image_request = @import("../../sdk/media/image_request.zig");
 const image_pixels = @import("../../sdk/media/image_pixels.zig");
 const qvis = @import("../../sdk/vision/qwen_vision.zig");
@@ -31,6 +32,7 @@ pub const table = abi.MediaTable{
     .bill_request = &config.billRequest,
     .load = &load,
     .unload = &unload,
+    .set_loras = &setLoras,
     .step = &step,
     .encode = &encode,
 };
@@ -50,6 +52,14 @@ const Engine = struct {
     machine: abi.Machine,
     geometry: config.Geometry,
     png: []u8 = &.{},
+    lora_paths: [lora.MAX_LORAS][]u8 = undefined,
+    lora_scales: [lora.MAX_LORAS]f32 = undefined,
+    lora_n: usize = 0,
+
+    fn freeLoras(e: *Engine) void {
+        for (e.lora_paths[0..e.lora_n]) |p| gpa.free(p);
+        e.lora_n = 0;
+    }
 };
 
 fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
@@ -81,10 +91,31 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
 
 fn unload(ep: *anyopaque) callconv(.c) void {
     const e: *Engine = @ptrCast(@alignCast(ep));
+    e.freeLoras();
     gpa.free(e.png);
     gpa.free(e.model_dir);
     if (e.owns_stream) _ = mlx.mlx_stream_free(e.stream);
     gpa.destroy(e);
+}
+
+/// Validate adapter paths here before the staged text-encoder and DiT loads begin.
+fn setLoras(ep: *anyopaque, loras: abi.Span(abi.Lora)) callconv(.c) Verdict {
+    const e: *Engine = @ptrCast(@alignCast(ep));
+    e.freeLoras();
+    if (loras.len > lora.MAX_LORAS) return bad("too many LoRA adapters (max 8)");
+    for (loras.slice()) |l| {
+        lora.validatePath(l.path.slice()) catch {
+            e.freeLoras();
+            return Verdict.refuse(.unsupported, "'lora_paths' must be absolute paths to readable .safetensors files");
+        };
+        e.lora_paths[e.lora_n] = gpa.dupe(u8, l.path.slice()) catch {
+            e.freeLoras();
+            return Verdict.refuse(.busy, "out of memory");
+        };
+        e.lora_scales[e.lora_n] = l.scale;
+        e.lora_n += 1;
+    }
+    return .ok;
 }
 
 fn bad(comptime why: []const u8) Verdict {
@@ -201,16 +232,25 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         log.info("[minimax-h3-image] {d}x{d} generated on a {d}x{d} canvas (min_generation_area {d})\n", .{ out_w, out_h, canvas.w, canvas.h, min_area });
 
     const io = std.Io.Threaded.global_single_threaded.io();
+    var paths_c: [lora.MAX_LORAS][]const u8 = undefined;
+    for (e.lora_paths[0..e.lora_n], 0..) |p, i| paths_c[i] = p;
     const rgb = image.generate(gpa, io, .{ .dir = e.model_dir }, &e.geometry, .{
         .prompt = j.prompt,
         .width = canvas.w,
         .height = canvas.h,
         .seed = j.seed,
         .refs = refs[0..n_refs],
-    }, job.progressOf(progress), s) catch |err| {
-        if (err == error.Cancelled) return job.client_left;
-        log.warn("[minimax-h3-image] generation failed: {s}\n", .{@errorName(err)});
-        return job.failure(err, "MiniMax-H3-Image generation failed");
+        .lora_paths = paths_c[0..e.lora_n],
+        .lora_scales = e.lora_scales[0..e.lora_n],
+    }, job.progressOf(progress), s) catch |err| return switch (err) {
+        error.Cancelled => job.client_left,
+        error.LoraNoMatch => bad("a LoRA has no modules matching MiniMax-H3-Image's DiT — wrong architecture for this adapter?"),
+        error.BadLoraPath => bad("'lora_paths' must be absolute paths to .safetensors files"),
+        error.TooManyLoras => bad("too many LoRA adapters (max 8)"),
+        else => if (lora.lokrRefusal(err)) |why| Verdict.named(.unsupported, why) else blk: {
+            log.warn("[minimax-h3-image] generation failed: {s}\n", .{@errorName(err)});
+            break :blk job.failure(err, "MiniMax-H3-Image generation failed");
+        },
     };
     defer _ = mlx.mlx_array_free(rgb);
     const png = encodeOutput(gpa, rgb, out_w, out_h, s) catch |err| return job.failure(err, "MiniMax-H3-Image generation failed");
@@ -356,6 +396,103 @@ test "minimax_h3_image: live preview emits one JPEG per denoise step when opted 
     var pack = try MediaPack.open(arena.allocator());
     defer pack.close();
     try pack.expectLivePreview(pack.fx.body);
+}
+
+fn writeFixtureLora(a: std.mem.Allocator, dir: std.Io.Dir, name: []const u8, seed: u64, specs: []const struct { []const u8, []const u8, u64, u64 }) ![]u8 {
+    var t = sdk.tensors.Tensors.init(a, seed);
+    const r: u64 = 4;
+    for (specs) |sp| {
+        try t.rand("{s}", .{sp[0]}, &.{ r, sp[2] }, .BF16, 1.0);
+        try t.rand("{s}", .{sp[1]}, &.{ sp[3], r }, .BF16, 1.0);
+    }
+    try dir.writeFile(testing.io, .{ .sub_path = name, .data = try t.bytes() });
+    const buf = try a.alloc(u8, std.fs.max_path_bytes);
+    const root = buf[0..try dir.realPath(testing.io, buf)];
+    return std.fs.path.join(a, &.{ root, name });
+}
+
+test "minimax_h3_image plugin: runtime LoRAs validate early, bind trunk and AdaLN before precompute, stack, clear, and refuse zero-match adapters" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try MediaPack.open(a);
+    defer pack.close();
+
+    const set_loras = table.set_loras orelse return error.MissingSetLoras;
+
+    // Early validation: bad paths are refused before any stage loads.
+    const rel = [_]abi.Lora{.{ .path = .of("relative.safetensors"), .scale = 1.0 }};
+    try testing.expectEqual(abi.Verdict.Code.unsupported, set_loras(pack.engine, .of(&rel)).code);
+    const missing = [_]abi.Lora{.{ .path = .of("/nonexistent/minimax_h3_image_missing.safetensors"), .scale = 1.0 }};
+    try testing.expectEqual(abi.Verdict.Code.unsupported, set_loras(pack.engine, .of(&missing)).code);
+
+    const base_png = try a.dupe(u8, try okPng(&pack, pack.fx.body));
+
+    // Trunk + Kohya flat key LoRA.
+    const trunk_path = try writeFixtureLora(a, pack.tmp.dir, "trunk_lora.safetensors", 201, &.{
+        .{ "diffusion_model.blocks.0.attn.qkv_proj.lora_A.weight", "diffusion_model.blocks.0.attn.qkv_proj.lora_B.weight", 64, 192 },
+        .{ "lora_unet_token_refiner_blocks_0_mlp_fc1.lora_down.weight", "lora_unet_token_refiner_blocks_0_mlp_fc1.lora_up.weight", 64, 128 },
+    });
+    // AdaLN-only LoRA: only affects output if bound BEFORE precomputeAdaln.
+    const adaln_path = try writeFixtureLora(a, pack.tmp.dir, "adaln_lora.safetensors", 202, &.{
+        .{ "diffusion_model.blocks.0.adaln_proj.linear.lora_A.weight", "diffusion_model.blocks.0.adaln_proj.linear.lora_B.weight", 32, 18 * 64 },
+        .{ "diffusion_model.final_layer.adaln_proj.linear.lora_A.weight", "diffusion_model.final_layer.adaln_proj.linear.lora_B.weight", 32, 2 * 64 },
+    });
+    // Wrong-architecture LoRA: valid safetensors, zero matching modules.
+    const foreign_path = try writeFixtureLora(a, pack.tmp.dir, "foreign_lora.safetensors", 203, &.{
+        .{ "transformer_blocks.0.attn.to_q.lora_A.weight", "transformer_blocks.0.attn.to_q.lora_B.weight", 64, 64 },
+    });
+
+    // Scale 0 leaves the output identical to baseline.
+    const zero_scale = [_]abi.Lora{.{ .path = .of(trunk_path), .scale = 0.0 }};
+    try testing.expect(set_loras(pack.engine, .of(&zero_scale)).isOk());
+    try testing.expectEqualStrings(base_png, try okPng(&pack, pack.fx.body));
+
+    // Trunk LoRA at scale 1 produces a valid PNG different from baseline.
+    const trunk_only = [_]abi.Lora{.{ .path = .of(trunk_path), .scale = 1.0 }};
+    try testing.expect(set_loras(pack.engine, .of(&trunk_only)).isOk());
+    const trunk_png = try a.dupe(u8, try okPng(&pack, pack.fx.body));
+    try testing.expectEqual(image_pixels.Size{ .w = 64, .h = 64 }, image_pixels.nativeSize(trunk_png).?);
+    try testing.expect(!std.mem.eql(u8, base_png, trunk_png));
+
+    // AdaLN-only LoRA at scale 1 changes the output, proving bind runs before precomputeAdaln.
+    const adaln_only = [_]abi.Lora{.{ .path = .of(adaln_path), .scale = 1.0 }};
+    try testing.expect(set_loras(pack.engine, .of(&adaln_only)).isOk());
+    const adaln_png = try a.dupe(u8, try okPng(&pack, pack.fx.body));
+    try testing.expect(!std.mem.eql(u8, base_png, adaln_png));
+
+    // Stacking both adapters produces a combined result distinct from either alone.
+    const stacked = [_]abi.Lora{
+        .{ .path = .of(trunk_path), .scale = 1.0 },
+        .{ .path = .of(adaln_path), .scale = 1.0 },
+    };
+    try testing.expect(set_loras(pack.engine, .of(&stacked)).isOk());
+    const stacked_png = try a.dupe(u8, try okPng(&pack, pack.fx.body));
+    try testing.expect(!std.mem.eql(u8, trunk_png, stacked_png));
+    try testing.expect(!std.mem.eql(u8, adaln_png, stacked_png));
+
+    // Clearing the stack restores exact baseline bytes.
+    try testing.expect(set_loras(pack.engine, .{}).isOk());
+    try testing.expectEqualStrings(base_png, try okPng(&pack, pack.fx.body));
+
+    // A wrong-architecture LoRA is refused by name instead of silently running unchanged.
+    const foreign = [_]abi.Lora{.{ .path = .of(foreign_path), .scale = 1.0 }};
+    try testing.expect(set_loras(pack.engine, .of(&foreign)).isOk());
+    const refused = (try pack.run(pack.fx.body)).refused;
+    try testing.expectEqual(abi.Verdict.Code.unsupported, refused.code);
+    try testing.expect(std.mem.indexOf(u8, refused.why.slice(), "no modules matching") != null);
+
+    // A bad second path leaves no partial stack attached.
+    const partial_bad = [_]abi.Lora{
+        .{ .path = .of(trunk_path), .scale = 1.0 },
+        .{ .path = .of("bad.safetensors"), .scale = 1.0 },
+    };
+    try testing.expectEqual(abi.Verdict.Code.unsupported, set_loras(pack.engine, .of(&partial_bad)).code);
+    try testing.expectEqualStrings(base_png, try okPng(&pack, pack.fx.body));
+
+    // Past the 8-adapter cap is refused immediately.
+    const too_many: [lora.MAX_LORAS + 1]abi.Lora = @splat(.{ .path = .of(trunk_path), .scale = 1.0 });
+    try testing.expectEqual(abi.Verdict.Code.unsupported, set_loras(pack.engine, .of(&too_many)).code);
 }
 
 const MediaPack = @import("../../sdk/testing/media_pack.zig").MediaPack(@This());

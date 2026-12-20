@@ -2,8 +2,8 @@ import XCTest
 @testable import MLXCore
 
 /// MiniMax-H3-Image: the preset declares what the `minimax_h3_image` plugin honours (six fixed PDD steps, edits of up
-/// to 16 pictures named `<Picture i>`, no guidance, LoRAs or variations, any size from 16 to 6272 per side), and the
-/// catalog offers the 4-bit pack alone.
+/// to 16 pictures named `<Picture i>`, runtime LoRAs, no guidance or variations, any size from 16 to 6272 per side),
+/// and the catalog offers the 4-bit pack alone.
 @MainActor
 final class MiniMaxH3ImageTests: XCTestCase {
 
@@ -13,7 +13,7 @@ final class MiniMaxH3ImageTests: XCTestCase {
         XCTAssertTrue(preset.supportsReferenceEdit)
         XCTAssertEqual(preset.maxReferenceImages, 15, "16 pictures per edit, the source included")
         XCTAssertFalse(preset.supportsImg2Img, "a variation is a named 400")
-        XCTAssertFalse(preset.supportsLoRA, "LoRAs are a named 400")
+        XCTAssertTrue(preset.supportsLoRA, "runtime LoRAs attach to H3's DiT linears")
         XCTAssertFalse(preset.supportsGuidance, "distilled: no classifier-free guidance")
         XCTAssertTrue(preset.stepsAreFixed)
         XCTAssertTrue(preset.stepsSetByCheckpoint, "the pack's own six-step grid")
@@ -51,6 +51,18 @@ final class MiniMaxH3ImageTests: XCTestCase {
         XCTAssertEqual(json["size"] as? String, "2048x2048")
         let flux = ImageGenRequest(model: .flux2Klein4B_Q4, prompt: "a cow", width: 1024, height: 1024, steps: 8)
         XCTAssertEqual(ImageGenService.requestJson(for: flux, modelName: "m", seed: 1)["steps"] as? Int, 8)
+    }
+
+    /// Runtime LoRAs travel as parallel `lora_paths` and `lora_scales` arrays, same as every other LoRA-capable image backend.
+    func testRequestCarriesLoras() {
+        var req = ImageGenRequest(model: preset, prompt: "a cow", width: 2048, height: 2048, steps: 6)
+        req.loras = [
+            LoraAdapter(path: "/tmp/style.safetensors", scale: 0.8),
+            LoraAdapter(path: "/tmp/character.safetensors", scale: 1.0),
+        ]
+        let json = ImageGenService.requestJson(for: req, modelName: "m", seed: 1)
+        XCTAssertEqual(json["lora_paths"] as? [String], ["/tmp/style.safetensors", "/tmp/character.safetensors"])
+        XCTAssertEqual(json["lora_scales"] as? [Double], [0.8, 1.0])
     }
 
     /// The release names its pictures `<Picture i>`; the other editors' prompts say "image i".

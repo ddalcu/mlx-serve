@@ -35,7 +35,7 @@ pub const MIN_AREA_RANGE = [2]u32{ 1024, 4096 * 4096 };
 
 pub fn caps(dir: *const abi.PackDir, out: *abi.MediaCaps) callconv(.c) void {
     _ = dir;
-    out.* = .{ .edit = true, .max_dim = max_dim, .edit_ref_cap = edit_ref_cap };
+    out.* = .{ .edit = true, .max_dim = max_dim, .edit_ref_cap = edit_ref_cap, .lora_arch = .of("minimax_h3") };
 }
 
 pub const Geometry = struct {
@@ -126,6 +126,9 @@ test "minimax_h3_image config: claimed by its own model_type, never by the video
     const dir = mem.packDir();
     try testing.expectEqual(abi.Claim.by_type, claims(.of("minimax_h3_image"), &dir));
     try testing.expectEqual(abi.Claim.no, claims(.of("minimax_h3"), &dir));
+    var c: abi.MediaCaps = .{};
+    caps(&dir, &c);
+    try testing.expectEqualStrings("minimax_h3", c.lora_arch.slice());
 }
 
 test "minimax_h3_image config: the canvas grows to the minimum area at the request's aspect, on the 32 grid" {
