@@ -60,6 +60,7 @@ pub const kill_levers = [_]struct { []const u8, KvEffect }{
     .{ "MLX_SERVE_DSV41_CED", .key },
     .{ "MLX_SERVE_DSV41_FLASH_ATTN", .key },
     .{ "MLX_SERVE_DSV41_HEAD8", .same },
+    .{ "MLX_SERVE_DSV41_PACK_SCALES", .same },
     .{ "MLX_SERVE_DSV41_TRUNK_BITS", .key },
     .{ "MLX_SERVE_DSV41_EXACT", .key },
     .{ "MLX_SERVE_DSV41_ENGRAM_LRU_MB", .same },

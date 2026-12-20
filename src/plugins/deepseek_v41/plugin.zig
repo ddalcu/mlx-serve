@@ -48,6 +48,7 @@ pub const table = abi.ModelTable{
     .media = &.{ .tower = &media.tower, .prepare = &media.prepare, .placeholder_rows = &media.placeholderRows },
     .spec = &.{ .trunk_weight = &trunkWeight },
     .weights = &.{ .resident_bytes = &residentBytes },
+    .shed_bytes = &shedBytes,
 };
 
 const Verdict = abi.Verdict;
@@ -322,7 +323,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
         std.log.err("[glp] deepseek_v41: a GLP vector is not served on a Thunderbolt pair", .{});
         return error.GlpOnPair;
     }
-    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dspark_on, .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
+    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .dspark = dspark_on, .pair = pair, .tp = if (ctx.tp_size > 0) .{ .rank = ctx.tp_rank, .size = ctx.tp_size } else null, .tp_sum = try dsv41.tpSumWanted(), .draft_shard = ctx.tp_size > 0, .head_8bit = dsv41.head8Wanted(), .pack_scales = dsv41.packScalesWanted(), .streamed_experts = c.dsv41_streamed, .pack_dir = ctx.model_dir.slice(), .quant = quant });
     errdefer m.mdl.deinit();
     if (armed) |a| try dsv41_glp.arm(m.mdl, a);
     // The fused Markov chain's kernels compiled now, not in the first draft; a sharded draft holds only its rows of the
@@ -1074,6 +1075,12 @@ fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings_json: abi.St
     return .ok;
 }
 
+/// Bytes freed at load by lossless E8M0 scale packing (`ModelTable.shed_bytes`).
+fn shedBytes(mp: *anyopaque) callconv(.c) u64 {
+    const m: *const Model = @ptrCast(@alignCast(mp));
+    return m.mdl.packedScaleSavedBytes();
+}
+
 /// The tiny pack the conformance suite runs: the oracle's pipe layout without Engram or DSpark.
 pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
     return .{ .files = try fixture.v41Files(a, 7) };
@@ -1200,6 +1207,15 @@ test "deepseek_v41 probe: paired final site n_layers is remote when pair ends at
     const all_remote: dsv41.Pair = .{ .lo = 0, .hi = 8, .worker = false };
     try std.testing.expect(probeLayerOnRemotePair(all_remote, 8, 0));
     try std.testing.expect(probeLayerOnRemotePair(all_remote, 8, 8));
+}
+
+test "deepseek_v41 shedBytes: reports packed scale savings through ModelTable.shed_bytes" {
+    var mdl: dsv41.Dsv41Model = undefined;
+    mdl.packed_scale_saved_bytes = 12 << 30;
+    var m: Model = undefined;
+    m.mdl = &mdl;
+    // Bar: ModelTable.shed_bytes reports the loaded module's packed scale savings directly.
+    try std.testing.expectEqual(@as(u64, 12 << 30), table.shedOf().?(&m));
 }
 
 test {

@@ -28,6 +28,7 @@ const clampedSwiGLU = @import("../../sdk/blocks/mlp/activations.zig").clampedSwi
 const engram = @import("engram.zig");
 const system = @import("../../sdk/util/system.zig");
 const cache_codec = @import("cache_codec.zig");
+pub const e8m0_pack = @import("e8m0_pack.zig");
 const cache_abi = @import("../../abi/plugin.zig");
 const glm5 = @import("../glm5_next/glm5_next.zig");
 const mxfp8_qmv = @import("../../sdk/blocks/qmm/mxfp8_qmv.zig");
@@ -403,6 +404,7 @@ pub const Bank = struct {
     w: A,
     s: A = none,
     b: A = none,
+    packed_s: ?e8m0_pack.PackedScales = null,
     qp: QuantParams = .{ .bits = 0, .group_size = 0 },
 };
 
@@ -555,6 +557,11 @@ pub const Dsv41Model = struct {
     moe_dn_kernel: mlx.mlx_fast_metal_kernel,
     moe_act_kernel: mlx.mlx_fast_metal_kernel,
     moe_combine_kernel: mlx.mlx_fast_metal_kernel,
+    e8m0_unpack_kernel: mlx.mlx_fast_metal_kernel = .{ .ctx = null },
+    /// Whether this load packs resident MXFP4 expert E8M0 scales (`InitOpts.pack_scales` / `MLX_SERVE_DSV41_PACK_SCALES`).
+    pack_scales: bool = true,
+    /// Exact unified-memory bytes freed by lossless E8M0 scale packing across loaded trunk banks.
+    packed_scale_saved_bytes: u64 = 0,
     /// The fused decode kernels (`decode/`).
     dec: Dec = .{},
     /// One-token decode's routed-gather input indices (what `gather_qmm` builds
@@ -629,6 +636,11 @@ pub const Dsv41Model = struct {
         self.ahead = null;
     }
 
+    /// Exact resident bytes freed by E8M0 scale packing on this loaded model.
+    pub fn packedScaleSavedBytes(self: *const Dsv41Model) u64 {
+        return self.packed_scale_saved_bytes;
+    }
+
     pub fn deinit(self: *Dsv41Model) void {
         // scratch_x1.zig: the prompt's regions let go with the model.
         sx1.releaseAll();
@@ -669,6 +681,7 @@ pub const Dsv41Model = struct {
         _ = mlx.mlx_fast_metal_kernel_free(self.moe_dn_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.moe_act_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.moe_combine_kernel);
+        if (self.e8m0_unpack_kernel.ctx != null) _ = mlx.mlx_fast_metal_kernel_free(self.e8m0_unpack_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.rope_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.rope_tail_only_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.kv_row_kernel);
@@ -804,6 +817,11 @@ pub fn head8Wanted() bool {
 
 fn head8From(v: ?[*:0]const u8) bool {
     return v == null or v.?[0] != '0';
+}
+
+/// `MLX_SERVE_DSV41_PACK_SCALES=0` keeps resident MXFP4 expert E8M0 scales raw uint8 instead of packing them.
+pub fn packScalesWanted() bool {
+    return env.notOff(.MLX_SERVE_DSV41_PACK_SCALES);
 }
 
 /// `MLX_SERVE_DSV41_EXACT=1`: a DSpark verify row runs the kernels a plain step runs, so a greedy drafted request emits
@@ -1348,12 +1366,48 @@ fn release(m: *Dsv41Model, w: *Weights, x: A) void {
     };
 }
 
-fn fuseExperts(m: *Dsv41Model, w: *Weights, e: Experts) !Experts {
+fn ownPacked(m: *Dsv41Model, ps: e8m0_pack.PackedScales) !e8m0_pack.PackedScales {
+    var out = ps;
+    var next: usize = 0;
+    const fields = .{ "codes", "raw", "meta" };
+    // m.own frees the failing field itself; errdefer only frees fields after `next`.
+    errdefer inline for (fields, 0..) |f, i| {
+        if (i > next) _ = mlx.mlx_array_free(@field(out, f));
+    };
+    inline for (fields, 0..) |f, i| {
+        next = i;
+        @field(out, f) = try m.own(@field(out, f));
+    }
+    return out;
+}
+
+fn packBankScales(m: *Dsv41Model, w: *Weights, b: *Bank, n_experts: usize) !void {
+    if (!mlx.streamIsGpu(m.s) or m.act != .bfloat16) return;
+    if (b.qp.mode != .mxfp4 or b.qp.bits != 4 or b.qp.group_size != 32) return;
+    if (b.s.ctx == null or b.b.ctx != null or b.packed_s != null) return;
+    if (mlx.mlx_array_dtype(b.w) != .uint32 or mlx.mlx_array_dtype(b.s) != .uint8) return;
+    const w_sh = mlx.getShape(b.w);
+    const s_sh = mlx.getShape(b.s);
+    if (w_sh.len != 3 or s_sh.len != 3 or dim(b.w, 0) != n_experts or dim(b.s, 0) != n_experts) return error.InvalidExpertBankShape;
+    if (!m.pack_scales) return;
+    const ps = (try e8m0_pack.packArray(m.gpa, b.s, m.s, true)) orelse return;
+    const owned_ps = try ownPacked(m, ps);
+    release(m, w, b.s);
+    b.s = none;
+    b.packed_s = owned_ps;
+}
+
+fn fuseExperts(m: *Dsv41Model, w: *Weights, e: Experts, is_trunk: bool, n_experts: usize) !Experts {
     const g: Lin = .{ .w = e.gate.w, .s = e.gate.s, .b = e.gate.b, .qp = e.gate.qp };
     const u: Lin = .{ .w = e.up.w, .s = e.up.s, .b = e.up.b, .qp = e.up.qp };
     const f = (try fuseRows(m, w, g, u, 1)) orelse return e;
-    const gu = bankOf(f);
-    return .{ .gate = .{ .w = none }, .up = .{ .w = none }, .down = e.down, .gu = gu, .views = .{ try oneExpert(m, gu), try oneExpert(m, e.down) } };
+    var gu = bankOf(f);
+    var down = e.down;
+    if (is_trunk) {
+        try packBankScales(m, w, &gu, n_experts);
+        try packBankScales(m, w, &down, n_experts);
+    }
+    return .{ .gate = .{ .w = none }, .up = .{ .w = none }, .down = down, .gu = gu, .views = .{ try oneExpert(m, gu), try oneExpert(m, down) } };
 }
 
 fn oneExpert(m: *Dsv41Model, b: Bank) !Bank {
@@ -1364,6 +1418,10 @@ fn oneExpert(m: *Dsv41Model, b: Bank) !Bank {
         try mlx.check(mlx.mlx_slice(&v, a, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, ci(dim(a, 1)), ci(dim(a, 2)) }, 3, &[_]c_int{ 1, 1, 1 }, 3, m.s));
         @field(out, f) = try m.own(v);
     };
+    if (b.packed_s) |ps| {
+        const pv = try ps.oneExpertView(m.s);
+        out.packed_s = try ownPacked(m, pv);
+    }
     return out;
 }
 
@@ -1487,7 +1545,7 @@ pub fn loadLayer(m: *Dsv41Model, w: *Weights, comptime pfx: []const u8, li: usiz
             try getLin(m, w, d, pfx ++ ".{d}.ffn.shared_experts.w3", .{li}),
             try getLin(m, w, inter, pfx ++ ".{d}.ffn.shared_experts.w2", .{li}),
         },
-        .experts = if (trunk_li != null and m.streamed_experts) .{ .gate = .{ .w = none }, .up = .{ .w = none }, .down = .{ .w = none } } else try fuseExperts(m, w, try loadExperts(m, w, pfx, li, n_experts, inter)),
+        .experts = if (trunk_li != null and m.streamed_experts) .{ .gate = .{ .w = none }, .up = .{ .w = none }, .down = .{ .w = none } } else try fuseExperts(m, w, try loadExperts(m, w, pfx, li, n_experts, inter), trunk_li != null, n_experts),
     };
     if (trunk_li == 0) for ([_]Bank{ ly.experts.gate, ly.experts.down }) |bank| if (gguf_kernels.infoOf(bank.w, bank.s)) |gi| if (gi.ty == .q3_k) {
         log.warn("[dsv41] Q3_K expert banks decode on the composed path, not the fused GGUF FFN (docs/known-issues.md)\n", .{});
@@ -2097,6 +2155,8 @@ pub const InitOpts = struct {
     draft_shard: bool = false,
     /// A dense head served 8-bit (affine, g64): half the bytes every token reads. Lossy.
     head_8bit: bool = false,
+    /// Pack resident MXFP4 expert E8M0 scales losslessly at load; null reads `MLX_SERVE_DSV41_PACK_SCALES` (default on).
+    pack_scales: ?bool = null,
     /// The routed experts stream from the pack's bank (`Dsv41Model.streamed`, bound after the load).
     streamed_experts: bool = false,
     /// The pack's directory, where the Engram tables are read (a worker reads none).
@@ -2131,6 +2191,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         cfg.dsv4_n_compress_ratios - n_layers
     else
         0;
+    const pack_scales = opts.pack_scales orelse packScalesWanted();
     m.* = .{
         .gpa = gpa,
         .s = s,
@@ -2170,28 +2231,12 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         .moe_dn_kernel = try buildKernel("dsv41_moe_dn", &MOE_DN_INS, &.{"out"}, MOE_DN_SOURCE, MOE_HEADER),
         .moe_act_kernel = try buildKernel("dsv41_moe_act", &MOE_ACT_INS, &.{"out"}, MOE_ACT_SOURCE, ""),
         .moe_combine_kernel = try buildKernel("dsv41_moe_combine", &MOE_COMBINE_INS, &.{"out"}, MOE_COMBINE_SOURCE, ""),
+        .e8m0_unpack_kernel = .{ .ctx = null },
+        .pack_scales = pack_scales,
     };
-    m.pair = opts.pair;
-    m.tp = opts.tp;
-    m.tp_sum = opts.tp_sum;
-    m.tp_moe_rows = opts.tp_moe_rows orelse tpMoeRowsWanted();
-    // Where `extendBatched` serves (not a layer split, not a streamed bank) on a NAX GPU. Without the matrix units
-    // each state keeps its own launches.
-    const batches = mlx.streamIsGpu(s) and opts.pair == null and !opts.streamed_experts;
-    if (batches and device.naxAvailable()) {
-        m.dec_batch = try DecBatch.build();
-        log.info("deepseek_v41: decode batch: a batched decode call ropes its rows in one launch a kernel, runs the states' attention a launch a run of states, and keeps a layer's stream whole\n", .{});
-    }
-    m.draft_shard = opts.draft_shard and opts.tp != null and n_stages > 0;
-    m.streamed_experts = opts.streamed_experts;
-    m.quant = opts.quant;
-    defer m.quant = null;
-    if (device.naxAvailable()) m.attn_gather = try GatherAttn.init();
-    const tp_worker = if (opts.tp) |t| t.rank != 0 else false;
-    const worker = if (opts.pair) |p| p.worker else false;
-    if (opts.pair) |p| if (p.worker and engramIn(cfg, p.lo, p.hi)) return error.DsvPairEngram;
     errdefer {
         freeRegions(m);
+        m.dec.deinit();
         m.freeQuant();
         for (m.engrams) |*e| e.table.close();
         gpa.free(m.engrams);
@@ -2223,13 +2268,35 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         _ = mlx.mlx_fast_metal_kernel_free(m.rope_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.rope_tail_only_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.kv_row_kernel);
+        if (m.dec_batch) |*b| b.deinit();
         _ = mlx.mlx_fast_metal_kernel_free(m.engram_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.engram_abl_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_gu_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_dn_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_act_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.moe_combine_kernel);
+        if (m.e8m0_unpack_kernel.ctx != null) _ = mlx.mlx_fast_metal_kernel_free(m.e8m0_unpack_kernel);
     }
+    if (pack_scales) m.e8m0_unpack_kernel = try e8m0_pack.buildUnpack();
+    m.pair = opts.pair;
+    m.tp = opts.tp;
+    m.tp_sum = opts.tp_sum;
+    m.tp_moe_rows = opts.tp_moe_rows orelse tpMoeRowsWanted();
+    // Where `extendBatched` serves (not a layer split, not a streamed bank) on a NAX GPU. Without the matrix units
+    // each state keeps its own launches.
+    const batches = mlx.streamIsGpu(s) and opts.pair == null and !opts.streamed_experts;
+    if (batches and device.naxAvailable()) {
+        m.dec_batch = try DecBatch.build();
+        log.info("deepseek_v41: decode batch: a batched decode call ropes its rows in one launch a kernel, runs the states' attention a launch a run of states, and keeps a layer's stream whole\n", .{});
+    }
+    m.draft_shard = opts.draft_shard and opts.tp != null and n_stages > 0;
+    m.streamed_experts = opts.streamed_experts;
+    m.quant = opts.quant;
+    defer m.quant = null;
+    if (device.naxAvailable()) m.attn_gather = try GatherAttn.init();
+    const tp_worker = if (opts.tp) |t| t.rank != 0 else false;
+    const worker = if (opts.pair) |p| p.worker else false;
+    if (opts.pair) |p| if (p.worker and engramIn(cfg, p.lo, p.hi)) return error.DsvPairEngram;
     if (flashShape(cfg)) {
         m.hc_eps = try m.own(newHcEps(cfg));
         m.router_scale = try m.own(newScalar(cfg.router_scaling_factor));
@@ -2361,6 +2428,32 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     log.info("deepseek_v41: {d} layers, engram {d} layers, DSpark {d} stages{s}{s}\n", .{ n_layers, m.engrams.len, n_stages, if (opts.quant != null) ", weights on " else "", if (opts.quant) |q| q.name() else "" });
     if (m.dec.moe_fp4 != null) {
         if (opts.tp != null) log.info("deepseek_v41: fused mxfp4 MoE decode kernels on, up to {d} rows (the group's cap)\n", .{m.tp_moe_rows}) else log.info("deepseek_v41: fused mxfp4 MoE decode kernels on\n", .{});
+    }
+    {
+        var packed_banks: usize = 0;
+        var raw_bytes: u64 = 0;
+        var packed_bytes: u64 = 0;
+        for (m.layers[0..n_layers]) |*ly| {
+            if (ly.experts.gu) |gu| if (gu.packed_s) |ps| {
+                packed_banks += 1;
+                raw_bytes += @as(u64, ps.n_experts) * ps.expert_scales;
+                packed_bytes += ps.packedBytes();
+            };
+            if (ly.experts.down.packed_s) |ps| {
+                packed_banks += 1;
+                raw_bytes += @as(u64, ps.n_experts) * ps.expert_scales;
+                packed_bytes += ps.packedBytes();
+            }
+        }
+        if (packed_banks > 0) {
+            m.packed_scale_saved_bytes = raw_bytes -| packed_bytes;
+            log.info("deepseek_v41: packed MXFP4 E8M0 scales on {d} banks ({d} MiB -> {d} MiB, -{d} MiB lossless; MLX_SERVE_DSV41_PACK_SCALES=0 keeps raw uint8)\n", .{
+                packed_banks,
+                raw_bytes >> 20,
+                packed_bytes >> 20,
+                m.packed_scale_saved_bytes >> 20,
+            });
+        }
     }
     if (m.idx_nax_wide_kernel != null) log.info("deepseek_v41: wide NAX indexer + gather kernels on{s}\n", .{if (opts.tp != null) ", TP row-sharding at p0 >= " ++ std.fmt.comptimePrint("{d}", .{igroup.sp_auto_p0}) else ""});
     return m;
@@ -4508,7 +4601,19 @@ fn indexerFused(sc: *Scope, m: *Dsv41Model, li: usize, w: A, q: A, keys: A, p0: 
 
 // ── MoE ──────────────────────────────────────────────────────────────────
 
+/// Materialize packed MXFP4 E8M0 scales transiently on `sc` for paths that require `uint8` scales
+/// (`mlx_gather_qmm`, `gather_qmm_nax`, `mlx_dequantize`). Returns `b.*` unchanged when raw.
+pub fn materializeScales(sc: *Scope, m: *const Dsv41Model, b: *const Bank) !Bank {
+    const ps = b.packed_s orelse return b.*;
+    var out = b.*;
+    if (m.e8m0_unpack_kernel.ctx == null) return error.MetalKernelFailed;
+    out.s = try sc.keep(try e8m0_pack.unpackToArray(m.e8m0_unpack_kernel, ps, sc.s));
+    out.packed_s = null;
+    return out;
+}
+
 pub fn gatherMm(sc: *Scope, x: A, b: *const Bank, lhs: A, idx: A, sorted: bool) !A {
+    if (b.packed_s != null) return error.PackedScalesUnmaterialized;
     if (b.qp.mode == .gguf) return sc.keep(try gguf_kernels.gatherLinear(gguf_kernels.infoOf(b.w, b.s).?, x, b.w, lhs, idx, sorted, sc.s));
     var o = mlx.mlx_array_new();
     if (b.s.ctx == null) return sc.res(mlx.mlx_gather_mm(&o, x, try sc.transpose(b.w, &.{ 0, 2, 1 }), lhs, idx, sorted, sc.s), &o);
@@ -4677,9 +4782,17 @@ pub fn routed(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, 
     const uidx = try sc.astype(idx, .uint32);
     const xe = try sc.reshape(x, &.{ ci(L), 1, 1, ci(d) });
     const one = L == 1 and m.lhs_gu.ctx != null and k == dim(m.lhs_gu, 1);
-    const gt, const up = try gateUp(sc, e, xe, if (one) m.lhs_gu else none, uidx, false); // [L, k, 1, inter] each
+    var mat = e.*;
+    if (mat.gu) |*gu| {
+        gu.* = try materializeScales(sc, m, gu);
+    } else {
+        mat.gate = try materializeScales(sc, m, &mat.gate);
+        mat.up = try materializeScales(sc, m, &mat.up);
+    }
+    const gt, const up = try gateUp(sc, &mat, xe, if (one) m.lhs_gu else none, uidx, false); // [L, k, 1, inter] each
     const act = try sc.astype(try sc.mul(try clampedSwiglu(sc, gt, up, limit), try sc.reshape(wts, &.{ ci(L), ci(k), 1, 1 })), m.act);
-    const dn = try gatherMm(sc, act, &e.down, if (one) m.lhs_dn else none, uidx, false); // [L, k, 1, d]
+    const dn_bank = try materializeScales(sc, m, &e.down);
+    const dn = try gatherMm(sc, act, &dn_bank, if (one) m.lhs_dn else none, uidx, false); // [L, k, 1, d]
     return sc.sum(try sc.astype(try sc.reshape(dn, &.{ ci(L), ci(k), ci(d) }), .float32), 1, false);
 }
 
@@ -5034,12 +5147,20 @@ fn routedPrefill(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x3: A, row
     const dt = mlx.mlx_array_dtype(x3);
     const act = (try gateUpPaired(sc, m, e, x3, rows, sidx, w_sorted)) orelse blk: {
         if (try ggufGateUp(sc, m, e, x3, rows, sidx, w_sorted)) |a| break :blk a;
-        const y = if (e.gu) |*gu| try sortedBank(sc, x3, rows, gu, sidx) else try sc.concat(&.{ try sortedBank(sc, x3, rows, &e.gate, sidx), try sortedBank(sc, x3, rows, &e.up, sidx) }, -1); // [n, 1, 2 inter]
+        const y = if (e.gu) |*gu| blk2: {
+            const mg = try materializeScales(sc, m, gu);
+            break :blk2 try sortedBank(sc, x3, rows, &mg, sidx);
+        } else blk2: {
+            const mg = try materializeScales(sc, m, &e.gate);
+            const mu = try materializeScales(sc, m, &e.up);
+            break :blk2 try sc.concat(&.{ try sortedBank(sc, x3, rows, &mg, sidx), try sortedBank(sc, x3, rows, &mu, sidx) }, -1);
+        }; // [n, 1, 2 inter]
         const inter = dim(y, -1) / 2;
         const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.dsv4_swiglu_limit}, &[_]c_int{1}, 1, .float32));
         break :blk try flatKernel(sc, m.moe_act_kernel, &.{ try sc.reshape(y, &.{ ci(n), ci(2 * inter) }), w_sorted, lim }, &.{ ci(n), 1, ci(inter) }, dt, n * inter, &.{.{ .name = "N", .v = ci(inter) }});
     };
-    return sortedBank(sc, act, null, &e.down, sidx);
+    const dn_bank = try materializeScales(sc, m, &e.down);
+    return sortedBank(sc, act, null, &dn_bank, sidx);
 }
 
 pub const Routes = struct { idx: A, wts: A };
@@ -12953,6 +13074,33 @@ test "dsv41 head: the 8-bit head is the default, MLX_SERVE_DSV41_HEAD8=0 keeps t
     try testing.expect(!head8From("0"));
 }
 
+test "dsv41 pack_scales: malformed MXFP4 bank expert count is rejected whether packing is on or off" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var sc = Scope.init(testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    var w_map = Weights.init(testing.allocator);
+    defer w_map.deinit();
+    var m: Dsv41Model = undefined;
+    m.gpa = testing.allocator;
+    m.s = mlx.gpuStream();
+    m.act = .bfloat16;
+    m.owned = .empty;
+    defer {
+        for (m.owned.items) |x| _ = mlx.mlx_array_free(x);
+        m.owned.deinit(testing.allocator);
+    }
+    var w_data: [2 * 4 * 4]u32 = @splat(0);
+    var s_data: [2 * 4 * 1]u8 = @splat(127);
+    const w_arr = try sc.keep(mlx.mlx_array_new_data(&w_data, &[_]c_int{ 2, 4, 4 }, 3, .uint32));
+    const s_arr = try sc.keep(mlx.mlx_array_new_data(&s_data, &[_]c_int{ 2, 4, 1 }, 3, .uint8));
+    // Bar: both packing states must reject an MXFP4 bank whose expert axis disagrees with n_experts.
+    for ([_]bool{ true, false }) |pack| {
+        m.pack_scales = pack;
+        var bank: Bank = .{ .w = w_arr, .s = s_arr, .qp = .{ .mode = .mxfp4, .bits = 4, .group_size = 32 } };
+        try testing.expectError(error.InvalidExpertBankShape, packBankScales(&m, &w_map, &bank, 4));
+    }
+}
+
 test "dsv41 vocab head: each tensor rank takes ceil(vocab / size) rows, the last rank what remains" {
     // The release's 129280 rows: a quarter each at four ranks; at three the last part is two rows short.
     const q = vocabRange(129280, 3, 4);
@@ -13197,4 +13345,8 @@ test "dsv41 pair: a layer split refuses an MLX pack's streamed experts by name b
     var w = Weights.init(std.testing.allocator);
     defer w.deinit();
     try @import("../../sdk/testing/expect.zig").expectError(error.Dsv41PairStreamedExperts, init(std.testing.allocator, &cfg, &w, mlx.gpuStream(), .{ .pair = .{ .lo = 4, .hi = 8, .worker = false }, .streamed_experts = true }));
+}
+
+test {
+    _ = e8m0_pack;
 }
