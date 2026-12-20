@@ -78,6 +78,8 @@ pub fn forwardMoeBatchedRows(self: *Trunk, token_arr: mlx.mlx_array, ctxs: []con
     self.ssm_group.allocator = self.allocator;
     const gdn_decode = @import("../../../sdk/blocks/gdn/decode.zig");
     const seq_w = mlx.getShape(token_arr)[1];
+    if (mlx.cudaAvailable() and mlx.streamOnGpuDevice(self.s)) self.cuda_slot_tokens = seq_w;
+    defer self.cuda_slot_tokens = 0;
     const fold_ready = seq_w == 1 or gdn_decode.foldProven(seq_w);
     const allow_sparse = persist and mlx.streamIsGpu(self.s) and naxAvailable() and
         decode_fused.gdnDecodeRecurEnabled() and decode_fused.gdnVerifyFoldEnabled() and

@@ -1401,3 +1401,185 @@ test "qwen4_exp CUDA rows: nine slots retain the solo router bits at both verify
     const joined = try g.adopt(try t.moeRouterLogits(x, &layer));
     try ops.expectBitEqual(joined, try g.concat(&expected, 0));
 }
+
+test "qwen4_exp CUDA rows: dense router, shared gate and HC equal individual BF16 matvecs" {
+    if (!mlx.cudaAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const p = try Pair.open(.q4, 43);
+    defer p.close();
+    const t = p.served.qwen4Trunk().?;
+    const rows = @import("cuda_rows.zig");
+    for ([_][3]c_int{ .{ 9, 1536, 1 }, .{ 33, 8192, 4 }, .{ 65, 2048, 256 }, .{ 17, 2048, 1024 }, .{ 2, 512, 16 } }) |case| {
+        var g = ops.Graph.init(testing.allocator, t.s);
+        defer g.deinit();
+        const b, const k, const n = case;
+        const w = try g.transpose(try cudaRowsSample(&g, &.{ n, k }, 100), &.{ 1, 0 });
+        const x = try cudaRowsSample(&g, &.{ b, 1, k }, 8);
+        var expected: [65]Array = undefined;
+        for (expected[0..@intCast(b)], 0..) |*row, i| {
+            const j: c_int = @intCast(i);
+            row.* = try g.matmul(try g.sliceAxis(x, 0, j, j + 1), w);
+        }
+        const got = try g.adopt((try rows.dot("test", t, x, w, .{})) orelse return error.DotDeclined);
+        try ops.expectBitEqual(got, try g.concat(expected[0..@intCast(b)], 0));
+    }
+}
+
+test "qwen4_exp CUDA rows: partial and full rotations match scalar offsets" {
+    if (!mlx.cudaAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const p = try Pair.open(.q4, 43);
+    defer p.close();
+    const t = p.served.qwen4Trunk().?;
+    for ([_][2]c_int{ .{ 256, 64 }, .{ 128, 128 }, .{ 192, 96 } }) |case| {
+        var g = ops.Graph.init(testing.allocator, t.s);
+        defer g.deinit();
+        const x = try cudaRowsSample(&g, &.{ 64, 128, 1, case[0] }, 144);
+        var expected: [64]Array = undefined;
+        for (&expected, 0..) |*row, i| {
+            const j: c_int = @intCast(i);
+            row.* = try g.rope(try g.sliceAxis(x, 0, j, j + 1), case[1], 1000000, j + 35);
+        }
+        const pos = try g.arange(35, 99, 1, .int32);
+        const got = try g.adopt((try @import("cuda_rows.zig").rotate(t, x, case[1], .{ .value = 1000000, .has_value = true }, pos)) orelse return error.RopeDeclined);
+        try ops.expectBitEqual(got, try g.concat(&expected, 0));
+    }
+}
+
+test "qwen4_exp CUDA rows: declines incompatible layouts independently" {
+    if (!mlx.cudaAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const p = try Pair.open(.q4, 43);
+    defer p.close();
+    const t = p.served.qwen4Trunk().?;
+    const rows = @import("cuda_rows.zig");
+    var g = ops.Graph.init(testing.allocator, t.s);
+    defer g.deinit();
+    const x = try g.ones(&.{ 2, 1, 513 }, .bfloat16);
+    const w = try g.ones(&.{ 513, 4 }, .bfloat16);
+    try testing.expect(try rows.dot("router", t, x, w, .{}) == null);
+    try testing.expect(try rows.dot("HC injection", t, x, x, .{}) == null);
+    try testing.expect(try rows.dot("shared gate", t, x, w, w) == null);
+    const pos = try g.arange(0, 2, 1, .int32);
+    const q = try g.ones(&.{ 2, 1, 1, 128 }, .bfloat16);
+    const base = mlx.mlx_optional_float{ .value = 10000, .has_value = true };
+    try testing.expect(try rows.rotate(t, q, 7, base, pos) == null);
+    try testing.expect(try rows.rotate(t, q, 64, base, try g.astype(pos, .float32)) == null);
+    try testing.expect(try rows.rotate(t, q, 64, .{ .value = 0, .has_value = false }, pos) == null);
+}
+
+test "qwen4_exp CUDA rows: packed decode columns match solo affine matvecs" {
+    if (!mlx.cudaAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const rows = @import("cuda_rows.zig");
+    for ([_][2]c_int{ .{ 4, 32 }, .{ 6, 64 }, .{ 8, 128 } }) |case| {
+        var g = ops.Graph.init(testing.allocator, s);
+        defer g.deinit();
+        const bits, const group = case;
+        const x = try cudaRowsSample(&g, &.{ 17, 1, 1536 }, 7);
+        const w = try cudaRowsSample(&g, &.{ 256, 1536 }, 55);
+        var q = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(q);
+        try mlx.check(mlx.mlx_quantize(&q, w, mlx.mlx_optional_int.some(group), mlx.mlx_optional_int.some(bits), "affine", .{}, s));
+        const codes = try g.call(mlx.mlx_vector_array_get, .{ q, 0 });
+        const sc = try g.call(mlx.mlx_vector_array_get, .{ q, 1 });
+        const bi = try g.call(mlx.mlx_vector_array_get, .{ q, 2 });
+        var expected: [17]Array = undefined;
+        for (&expected, 0..) |*row, i| {
+            const j: c_int = @intCast(i);
+            row.* = try g.qmm(try g.sliceAxis(x, 0, j, j + 1), codes, sc, bi, group, bits);
+        }
+        const got = (try rows.affine(&g, x, codes, sc, bi, @intCast(bits), @intCast(group))) orelse return error.AffineDeclined;
+        try ops.expectBitEqual(got, try g.concat(&expected, 0));
+        if (bits == 6) {
+            const full = try g.qmm(x, codes, sc, bi, group, bits);
+            const states = try g.reshape(x, &.{ 1, 17, 1536 });
+            const expect = try g.reshape(full, &.{ 1, 17, 256 });
+            for ([_]c_int{ 1, 3, 9, 17 }) |n| {
+                const head = (try rows.promptHead(&g, try g.sliceAxis(states, 1, 0, n), codes, sc, bi, 6, @intCast(group))) orelse return error.HeadDeclined;
+                try ops.expectBitEqual(head, try g.sliceAxis(expect, 1, 0, n));
+            }
+        }
+        try testing.expect(try rows.promptHead(&g, x, codes, sc, bi, 4, 64) == null);
+        try testing.expect(try rows.affine(&g, x, codes, sc, bi, 3, 32) == null);
+        try testing.expect(try rows.affine(&g, x, codes, sc, bi, 8, 64) == null);
+    }
+}
+
+test "qwen4_exp CUDA rows: nine oQ4e slots preserve solo prefill, decode and MTP verification" {
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    const dir = @import("../../env.zig").span(.QWEN4_TEST_MODEL) orelse return error.SkipZigTest;
+    const alloc = testing.allocator;
+    var cfg = try model.parseConfig(testing.io, alloc, dir);
+    defer cfg.deinit(alloc);
+    if (!cfg.isQwen4() or !cfg.isMoe() or cfg.quant_bits != 4) return error.SkipZigTest;
+    var x = try driver.load(testing.io, alloc, &cfg, dir, mlx.gpuStream());
+    defer x.deinit();
+    const t = x.qwen4Trunk().?;
+    try testing.expect(t.qwen4_mtp != null);
+    try t.qwen4MtpApplyKvQuant(.dense);
+    const n = 9;
+    for ([_]bool{ true, false }) |verify| {
+        var g = ops.Graph.init(alloc, x.s);
+        defer g.deinit();
+        var slots: [n + 1]Slot = undefined;
+        var ready: usize = 0;
+        defer for (slots[0..ready]) |*slot| slot.deinit(&x);
+        for (&slots) |*slot| {
+            try slot.init(cfg.num_hidden_layers);
+            ready += 1;
+        }
+        const solo = &slots[n].ctx;
+        var ctxs: [n]*ForwardCtx = undefined;
+        for (&ctxs, 0..) |*ctx, i| ctx.* = &slots[i].ctx;
+        const prefix = try tokens(&g, &.{ 4, 27, 613, 71, 19, 8, 393 });
+        var rows: [n]Array = @splat(prefix);
+        var logits: [n]Array = undefined;
+
+        var hidden = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(hidden);
+        if (verify) solo.capture_hidden = &hidden;
+        const first = try g.adopt(try t.forwardQwen4With(solo, prefix));
+        try ops.eval(first);
+        if (verify) {
+            for (ctxs) |ctx| try ops.eval(try g.adopt(try t.forwardQwen4With(ctx, prefix)));
+            var state = try t.qwen4MtpStateNew();
+            defer state.deinit();
+            const id = try tokens(&g, &.{17});
+            const draft = try t.qwen4MtpForwardOn(&state, hidden, id, 7, null, .last_row);
+            _ = try g.adopt(draft.stream);
+            _ = try g.adopt(draft.logits);
+            const next = try g.astype(try g.argmax(draft.logits, -1, false), .int32);
+            const pair = try g.concat(&.{ id, try g.reshape(next, &.{ 1, 1 }) }, 1);
+            @memset(&rows, pair);
+            solo.spec_verify = true;
+            solo.capture_ssm_seq = true;
+            var want_last = mlx.mlx_array_new();
+            var want_all = mlx.mlx_array_new();
+            const want = try g.adopt(try x.forwardWithCaptureAll(solo, pair, &want_last, &want_all));
+            _ = try g.adopt(want_last);
+            _ = try g.adopt(want_all);
+            try ops.eval(want);
+            // Use the engine entry point, including the plugin’s merged verify and persistent state.
+            var last = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(last);
+            var all = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(all);
+            const joined = try g.adopt(try x.forwardMoeBatchedVerify(try g.concat(&rows, 0), &ctxs, &@as([n]u32, @splat(7)), &last, &all));
+            try ops.expectBitEqual(joined, try g.concat(&@as([n]Array, @splat(want)), 0));
+            try ops.expectBitEqual(all, try g.concat(&@as([n]Array, @splat(want_all)), 0));
+            try ops.expectBitEqual(last, try g.concat(&@as([n]Array, @splat(want_last)), 0));
+        } else {
+            try t.forwardQwen4PrefillRows(&rows, &ctxs, &logits);
+            defer for (logits) |v| {
+                _ = mlx.mlx_array_free(v);
+            };
+            const want = try g.sliceAxis(first, 1, 6, 7);
+            for (logits) |row| try ops.expectBitEqual(row, want);
+            const tail = try g.adopt(try t.forwardQwen4With(solo, try tokens(&g, &.{17})));
+            const got = try x.forwardMoeBatchedDecode(&@as([n]u32, @splat(17)), &ctxs, &@as([n]u32, @splat(7)), null);
+            defer alloc.free(got);
+            defer for (got) |v| {
+                _ = mlx.mlx_array_free(v);
+            };
+            for (got) |row| try ops.expectBitEqual(row, tail);
+        }
+    }
+}

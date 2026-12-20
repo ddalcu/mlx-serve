@@ -348,6 +348,77 @@ pub fn forwardQwen4VerifyRows(
 /// mixer and the n-gram PLE over its own row and state. `out_logits[i]` is row i's last-token `[1, 1, V]`; a ctx's
 /// `capture_hidden` / `capture_hidden_all` are filled as the solo forward fills them.
 pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx, out_logits: []mlx.mlx_array) !void {
+    if (mlx.cudaAvailable() and mlx.streamOnGpuDevice(self.s)) {
+        const cap = @import("hc_fused.zig").HC_FUSED_MAX_ROWS;
+        var widths: [MAX_BATCH_ROWS]c_int = undefined;
+        var max: c_int = 0;
+        var min: c_int = std.math.maxInt(c_int);
+        for (token_rows, 0..) |row, i| {
+            const len = mlx.getShape(row)[1];
+            widths[i] = len;
+            max = @max(max, len);
+            min = @min(min, len);
+        }
+        if (max == 1 and self.batchedGdnReady(ctxs)) return finishPrefill(self, token_rows, ctxs, out_logits);
+        // Keep the short HC and recurrent paths at their original sequence lengths.
+        if (min <= cap or min != max) {
+            var done: usize = 0;
+            errdefer for (out_logits[0..done]) |v| {
+                _ = mlx.mlx_array_free(v);
+            };
+            for (token_rows, ctxs, out_logits) |row, ctx, *out| {
+                const all = try self.forwardQwen4With(ctx, row);
+                defer _ = mlx.mlx_array_free(all);
+                out.* = try lastLogits(self, all);
+                done += 1;
+            }
+            return;
+        }
+        self.cuda_prompts = widths[0..token_rows.len];
+        defer self.cuda_prompts = &.{};
+        return joinedPrefill(self, token_rows, ctxs, out_logits);
+    }
+    return joinedPrefill(self, token_rows, ctxs, out_logits);
+}
+
+fn lastLogits(self: *Trunk, all: mlx.mlx_array) !mlx.mlx_array {
+    var g = @import("../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+    defer g.deinit();
+    const last = mlx.getShape(all)[1] - 1;
+    const out = try g.take(all, try g.fromSlice(i32, &.{last}, &.{1}), 1);
+    try @import("../../mlx/ops.zig").eval(out);
+    return g.escape(out);
+}
+
+// A warm final token has the same state and position as decode. Finish its
+// deferred PLE here and return slot-owned state to the prefill caller.
+fn finishPrefill(self: *Trunk, tokens: []const mlx.mlx_array, ctxs: []const *ForwardCtx, out: []mlx.mlx_array) !void {
+    const n = tokens.len;
+    var ids: [MAX_BATCH_ROWS]u32 = undefined;
+    var offsets: [MAX_BATCH_ROWS]u32 = undefined;
+    for (tokens, ctxs, 0..) |token, ctx, i| {
+        try mlx.check(mlx.mlx_array_eval(token));
+        const values = mlx.mlx_array_data_int32(token) orelse return error.Unreadable;
+        ids[i] = @intCast(values[0]);
+        offsets[i] = @intCast(ctx.moe_seq_offset.*);
+    }
+    const prev = self.persistent_group_state_override;
+    self.persistent_group_state_override = false;
+    defer self.persistent_group_state_override = prev;
+    var streams: ?[]mlx.mlx_array = null;
+    const logits = try self.forwardMoeBatchedDecode(ids[0..n], ctxs, offsets[0..n], &streams);
+    defer self.allocator.free(logits);
+    defer self.allocator.free(streams.?);
+    @memcpy(out, logits);
+    for (ctxs, streams.?) |ctx, stream| {
+        defer _ = mlx.mlx_array_free(stream);
+        if (ctx.capture_hidden) |target| _ = mlx.mlx_array_set(target, stream);
+        if (ctx.capture_hidden_all) |target| _ = mlx.mlx_array_set(target, stream);
+        ctx.moe_seq_offset.* += 1;
+    }
+}
+
+fn joinedPrefill(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx, out_logits: []mlx.mlx_array) !void {
     const cfg = &self.config;
     const ml = self.moe_layers;
     const n = token_rows.len;
@@ -538,17 +609,37 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
             _ = mlx.mlx_array_set(target, last);
         }
     }
-    // The mixer and the head read only each row's last token.
+    // CUDA's last-state mixer still reads the original prompt shapes.
     const idx = mlx.mlx_array_new_data(@ptrCast(&last_idx), &[_]c_int{@intCast(n)}, 1, .int32);
     defer _ = mlx.mlx_array_free(idx);
-    var lasts = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(lasts);
-    try mlx.check(mlx.mlx_take_axis(&lasts, h, idx, 1, self.s));
-    var no_pending: ?HcPending = null;
-    const mix = try self.hcReadPending(&lasts, &self.qwen4_mixer, 1, @intCast(n), &no_pending);
-    if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
-    defer _ = mlx.mlx_array_free(mix.mixed);
-    const logits = try self.lmHeadProject(mix.mixed);
+    const logits = if (self.cuda_prompts.len != 0) blk: {
+        var mix = try self.hcReadPending(&h, &self.qwen4_mixer, 1, total, &pending);
+        defer mix.deinit();
+        var g = @import("../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+        defer g.deinit();
+        const qp = self.quantParamsHinted(self.lm_head_w, self.lm_head_s, cfg.hidden_size);
+        if (self.outsideLinear(self.lm_head_w) == null and qp.mode == .affine) {
+            const lasts = try g.take(mix.mixed, idx, 1);
+            if (try @import("cuda_rows.zig").promptHead(&g, lasts, self.lm_head_w, self.lm_head_s, self.lm_head_b, qp.bits, qp.group_size)) |y| break :blk g.escape(y);
+        }
+        // A different head keeps each prompt's native matrix product.
+        for (0..n) |i| {
+            const row = try g.sliceAxis(mix.mixed, 1, starts[i], starts[i] + seqs[i]);
+            const all = try self.lmHeadProject(row);
+            defer _ = mlx.mlx_array_free(all);
+            parts[i] = try g.adopt(try lastLogits(self, all));
+        }
+        break :blk g.escape(try g.concat(parts[0..n], 1));
+    } else blk: {
+        var lasts = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(lasts);
+        try mlx.check(mlx.mlx_take_axis(&lasts, h, idx, 1, self.s));
+        var no_pending: ?HcPending = null;
+        const mix = try self.hcReadPending(&lasts, &self.qwen4_mixer, 1, @intCast(n), &no_pending);
+        if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
+        defer _ = mlx.mlx_array_free(mix.mixed);
+        break :blk try self.lmHeadProject(mix.mixed);
+    };
     defer _ = mlx.mlx_array_free(logits);
     const vocab = mlx.getShape(logits)[2];
     var done: usize = 0;
@@ -798,12 +889,18 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         _ = mlx.mlx_array_free(h);
         h = back;
     }
-    if (ctx.capture_stream_all != null or ctx.capture_hidden != null or ctx.capture_hidden_all != null) try self.hcFlush(&h, batch, seq_len, &pending);
+    // A one-token tail can capture the stream produced by the fused mixer. Flushing separately rounds it twice.
+    if (ctx.capture_stream_all != null or (self.cuda_slot_tokens != 1 and (ctx.capture_hidden != null or ctx.capture_hidden_all != null))) try self.hcFlush(&h, batch, seq_len, &pending);
     ctx.moe_seq_offset.* += @intCast(seq_len);
     dt.end(h);
     prof.report(seq_len, @as(usize, @intCast(offset)) + @as(usize, @intCast(seq_len)), ctx.capture_ssm_seq, cfg.num_hidden_layers - cfg.attnCacheLayerCount(), cfg.attnCacheLayerCount());
     Qwen4AttnProf.flush(seq_len, @as(usize, @intCast(offset)) + @as(usize, @intCast(seq_len)));
     if (ctx.capture_stream_all) |target| _ = mlx.mlx_array_set(target, h);
+    const mix = try self.hcReadPending(&h, &self.qwen4_mixer, batch, seq_len, &pending);
+    errdefer _ = mlx.mlx_array_free(mix.mixed);
+    defer if (mix.inj.ctx != null) {
+        _ = mlx.mlx_array_free(mix.inj);
+    };
     // On this arch the spec "hidden" IS the pre-mixer stream: the MTP head
     // consumes `[B, L, hc*hidden]`, never the mixed 2560 (vLLM/SGLang).
     if (ctx.capture_hidden) |target| {
@@ -819,11 +916,9 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     }
     if (ctx.capture_hidden_all) |target_all| _ = mlx.mlx_array_set(target_all, h);
 
-    const mix = try self.hcReadPending(&h, &self.qwen4_mixer, batch, seq_len, &pending);
     // The function-scope errdefer reads `h` at unwind time, so surrender the handle where it is released.
     _ = mlx.mlx_array_free(h);
     h = .{ .ctx = null };
-    if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
     const final = mix.mixed;
     if (self.config.dflash_bound) if (ctx.capture_layers) |cl| {
         const n_cap = layerCap(cfg.num_hidden_layers);
@@ -832,7 +927,6 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         }
     };
     if (ctx.skip_lm_head) return final;
-    errdefer _ = mlx.mlx_array_free(final);
     const logits = try self.lmHeadProject(final);
     _ = mlx.mlx_array_free(final);
     return logits;

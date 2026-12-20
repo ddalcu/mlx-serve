@@ -279,8 +279,12 @@ pub fn gatedFullAttnProjected(
             // Batched decode: every slot sits at its own position, so the
             // offset is an [N] array, not a scalar. The driver already
             // folded each slot's M-RoPE delta into it.
-            try mlx.check(mlx.mlx_fast_rope_dynamic(&q_rope, q_t, rope_dims, false, rope_base, 1.0, off_arr, rope_freqs, self.s));
-            try mlx.check(mlx.mlx_fast_rope_dynamic(&k_rope, k_t, rope_dims, false, rope_base, 1.0, off_arr, rope_freqs, self.s));
+            for ([_]mlx.mlx_array{ q_t, k_t }, [_]*mlx.mlx_array{ &q_rope, &k_rope }) |rotary_input, dst| {
+                if (try @import("../cuda_rows.zig").rotate(self, rotary_input, rope_dims, rope_base, off_arr)) |rotated| {
+                    _ = mlx.mlx_array_free(dst.*);
+                    dst.* = rotated;
+                } else try mlx.check(mlx.mlx_fast_rope_dynamic(dst, rotary_input, rope_dims, false, rope_base, 1.0, off_arr, rope_freqs, self.s));
+            }
             if (use_yarn) try self.yarnScaleQK(&q_rope, &k_rope);
         } else {
             const eff_offset: c_int = offset + (if (ctx.mrope_pos != null) ctx.mrope_delta else 0);
@@ -335,7 +339,7 @@ pub fn gatedFullAttnProjected(
                     noteQsaArmForSlots(slots, .mask);
                     if (self.cost_trace_active) self.cost_attention |= 16;
                     attn_out_b = try self.stackedBatchedAttn(q_rope, dense_views, seq_len, attn_scale, ctx.qsa_mask);
-                } else if (batchedAttnUsesPerSlot(self.config.head_dim, dense_views, naxAvailable())) {
+                } else if (self.cuda_slot_tokens != 0 or batchedAttnUsesPerSlot(self.config.head_dim, dense_views, naxAvailable())) {
                     attn_out_b = try self.perSlotBatchedAttn(q_rope, dense_views, fused_buf[0..slots.len], seq_len, attn_scale);
                 } else {
                     attn_out_b = try self.stackedBatchedAttn(q_rope, dense_views, seq_len, attn_scale, .{ .ctx = null });

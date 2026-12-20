@@ -78,6 +78,27 @@ fn qwen4MoeRowsArm(B: c_int, S: c_int, K: c_int, clamped: bool) bool {
         moeDecodeDispatchArm(1, B * S, K, false, clamped) == .rows;
 }
 
+// Keep each prompt's own expert GEMM shape. With equal lengths a globally sorted
+// run can be cut at any pair boundary. Unequal lengths are routed independently.
+fn sortedPrompt(self: *Trunk, out: *mlx.mlx_array, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, lhs: mlx.mlx_array, ids: mlx.mlx_array, qp: QuantParams, top_k: c_int) !void {
+    const widths = self.cuda_prompts;
+    if (widths.len <= 1 or lhs.ctx != null or qp.mode != .affine)
+        return gatherExpertMm(out, x, w, sc, bi, lhs, ids, qp.bits, qp.group_size, qp.mode, true, self.s);
+    var g = @import("../../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+    defer g.deinit();
+    var parts: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
+    var start: c_int = 0;
+    for (widths, 0..) |len, i| {
+        const end = start + len * top_k;
+        var y = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(y);
+        try gatherExpertMm(&y, try g.sliceAxis(x, 0, start, end), w, sc, bi, lhs, try g.sliceAxis(ids, 0, start, end), qp.bits, qp.group_size, qp.mode, true, self.s);
+        parts[i] = try g.adopt(g.escape(y));
+        start = end;
+    }
+    try mlx.check(mlx.mlx_array_set(out, try g.concat(parts[0..widths.len], 0)));
+}
+
 /// Whether `rows` tokens of `k` routed pairs each take the sorted gather. GGUF banks on CUDA (`gguf_cuda`) read no shared
 /// tile, so a short verify block gains nothing from sorting its pairs.
 fn moeSortsPairs(rows: c_int, k: c_int, gate_scale: bool, gguf_cuda: bool) bool {
@@ -85,6 +106,7 @@ fn moeSortsPairs(rows: c_int, k: c_int, gate_scale: bool, gguf_cuda: bool) bool 
 }
 
 pub fn moeRouterLogits(self: *Trunk, router_x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx.mlx_array {
+    if (try @import("../cuda_rows.zig").dot("router", self, router_x, mw.router_w, mw.router_s)) |out| return out;
     const qp = self.quantParamsHinted(mw.router_w, mw.router_s, lastDim(router_x));
     return qm.qmatmulFor(router_x, mw.router_w, mw.router_s, mw.router_b, qp.bits, qp.group_size, qp.mode, if (self.solo_decode) .router else .standard, self.s);
 }
@@ -160,7 +182,8 @@ pub fn moeAddSharedDown(self: *Trunk, expert_sum: mlx.mlx_array, expert_x: mlx.m
     if (gate_logit_in) |logit| return self.moeSharedGateTail(expert_sum, logit, down);
     const seg_w = mw.shared_expert_gate_w.?;
     const seg_qp = self.quantParamsHinted(seg_w, mw.shared_expert_gate_s.?, lastDim(expert_x));
-    const gate_logit = try qm.qmatmulBits(expert_x, seg_w, mw.shared_expert_gate_s.?, mw.shared_expert_gate_b.?, seg_qp.bits, seg_qp.group_size, seg_qp.mode, self.s);
+    const gate_logit = try @import("../cuda_rows.zig").dot("shared gate", self, expert_x, seg_w, mw.shared_expert_gate_s.?) orelse
+        try qm.qmatmulBits(expert_x, seg_w, mw.shared_expert_gate_s.?, mw.shared_expert_gate_b.?, seg_qp.bits, seg_qp.group_size, seg_qp.mode, self.s);
     defer _ = mlx.mlx_array_free(gate_logit);
     return self.moeSharedGateTail(expert_sum, gate_logit, down);
 }
@@ -366,7 +389,8 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         const lsh = mlx.getShape(router_logits);
         var rows: usize = 1;
         for (lsh[0 .. lsh.len - 1]) |d| rows *= @intCast(d);
-        if (rows == 0 or rows > 8 or mlx.mlx_array_size(expert_x) != rows * mlx.mlx_array_size(mw.shared_gate_vec)) break :blk null;
+        const width: usize = if (self.cuda_slot_tokens != 0) @intCast(self.cuda_slot_tokens) else rows;
+        if (rows == 0 or width > 8 or mlx.mlx_array_size(expert_x) != rows * mlx.mlx_array_size(mw.shared_gate_vec)) break :blk null;
         break :blk .{ .x = expert_x, .w = mw.shared_gate_vec };
     };
     const routed = try self.computeMoeRouting(router_logits, gate_fold);
@@ -752,7 +776,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             var gate_out_3d = mapped_gate orelse mlx.mlx_array_new();
             mapped_gate = null;
             defer _ = mlx.mlx_array_free(gate_out_3d);
-            if (!use_mapped_gate) try gatherExpertMm(&gate_out_3d, x_rep, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, projection_lhs, sorted_inds, gate_qp.bits, gate_qp.group_size, gate_qp.mode, true, self.s);
+            if (!use_mapped_gate) try sortedPrompt(self, &gate_out_3d, x_rep, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, projection_lhs, sorted_inds, gate_qp, K);
             var gate_out = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(gate_out);
             try mlx.check(mlx.mlx_squeeze(&gate_out, gate_out_3d, self.s));
@@ -762,7 +786,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             var up_out_3d = mapped_up orelse mlx.mlx_array_new();
             mapped_up = null;
             defer _ = mlx.mlx_array_free(up_out_3d);
-            if (!use_mapped_up) try gatherExpertMm(&up_out_3d, x_rep, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, projection_lhs, sorted_inds, up_qp.bits, up_qp.group_size, up_qp.mode, true, self.s);
+            if (!use_mapped_up) try sortedPrompt(self, &up_out_3d, x_rep, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, projection_lhs, sorted_inds, up_qp, K);
             var up_out = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(up_out);
             try mlx.check(mlx.mlx_squeeze(&up_out, up_out_3d, self.s));
@@ -802,9 +826,9 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
                 _ = mlx.mlx_array_free(down_3d);
                 down_3d = out;
             } else {
-                try gatherExpertMm(&down_3d, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, no_idx, sorted_inds, down_qp.bits, down_qp.group_size, down_qp.mode, true, self.s);
+                try sortedPrompt(self, &down_3d, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, no_idx, sorted_inds, down_qp, K);
             }
-        } else try gatherExpertMm(&down_3d, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, no_idx, sorted_inds, down_qp.bits, down_qp.group_size, down_qp.mode, true, self.s);
+        } else try sortedPrompt(self, &down_3d, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, no_idx, sorted_inds, down_qp, K);
         var down_squeezed = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(down_squeezed);
         try mlx.check(mlx.mlx_squeeze(&down_squeezed, down_3d, self.s)); // [N, hidden]

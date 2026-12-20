@@ -110,6 +110,10 @@ pub const Trunk = struct {
     ssm_row_map: mlx.mlx_array = .{ .ctx = null },
     ssm_state_cap: c_int = 0,
     solo_decode: bool = false,
+    /// Tokens in one request during a CUDA decode or verify group.
+    cuda_slot_tokens: c_int = 0,
+    /// Lengths of the contiguous prompts in a joined CUDA prefill.
+    cuda_prompts: []const c_int = &.{},
     bits_cache: BitsCache = .{},
     /// Decode-only int8/nvfp4 copies of dense attention projections, by the weight's pointer (null = ineligible).
     attn_dq: std.AutoHashMapUnmanaged(usize, ?AttnDqCopy) = .empty,

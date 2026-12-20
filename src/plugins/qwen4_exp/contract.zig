@@ -660,6 +660,12 @@ fn depth(shape: Shape) usize {
 }
 
 pub fn register(set: *kc.Set) !void {
+    const rows = @import("cuda_rows.zig");
+    try kc.limits.checkCudaAll(set.a, .{ .name = rows.affine_kernel.name, .threads = 128 }, 0);
+    try kc.limits.checkCudaAll(set.a, .{ .name = rows.head_kernel.name, .threads = 128 }, 0);
+    inline for (.{ rows.dot_kernel, rows.rope_kernel }) |kernel| {
+        try kc.limits.checkCudaAll(set.a, .{ .name = kernel.name, .threads = 256 }, 0);
+    }
     try set.add(PoolRope, .init(set.a), .{
         .name = "qsa_pool_rope bf16 (mean, rms norm, partial rope)",
         .accum = .f32,

@@ -179,6 +179,20 @@ fn upInputDim(w: *const HcWeights) u32 {
 pub fn hcReadFusedFor(self: *Trunk, stream: mlx.mlx_array, w: *const HcWeights, batch: c_int, seq_len: c_int, pend: ?HcPending) !?HcFusedOut {
     const hc: c_int = @intCast(self.config.hc_count);
     const hidden: c_int = @intCast(self.config.hidden_size);
+    if (self.cuda_slot_tokens != 0 and seq_len <= HC_FUSED_MAX_ROWS and batch * seq_len > HC_FUSED_MAX_ROWS) {
+        var g = @import("../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+        defer g.deinit();
+        var parts: @import("cuda_rows.zig").Parts(HcFusedOut) = .{};
+        defer parts.deinit();
+        const step = @divTrunc(HC_FUSED_MAX_ROWS, seq_len);
+        var i: c_int = 0;
+        while (i < batch) : (i += step) {
+            const end = @min(batch, i + step);
+            const pd: ?HcPending = if (pend) |p| .{ .out = try g.sliceAxis(p.out, 0, i, end), .inj = try g.sliceAxis(p.inj, 0, i, end) } else null;
+            parts.add(try hcReadFusedFor(self, try g.sliceAxis(stream, 0, i, end), w, end - i, seq_len, pd) orelse return null);
+        }
+        return parts.join(&g);
+    }
     const hp = @import("../../sdk/blocks/hc/hc_prefill.zig");
     if (hp.eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, w.inject_flat, mlx.mlx_array_dtype(stream))) {
         if (try hp.norm(self.s, stream, w.norm_w, w.inject_flat, self.rms_eps_arr, batch, seq_len, if (pend) |p| .{ .out = p.out, .inj = p.inj } else null)) |n| {
@@ -263,7 +277,7 @@ pub fn hcReadVerifyRows(self: *Trunk, rows: anytype, w: *const HcWeights) !?[]Hc
 pub fn hcWriteOrDefer(self: *Trunk, h: *mlx.mlx_array, out: mlx.mlx_array, inj: mlx.mlx_array, batch: c_int, seq_len: c_int, inject_flat: mlx.mlx_array, pending: *?HcPending) !void {
     std.debug.assert(pending.* == null);
     const prefill = @import("../../sdk/blocks/hc/hc_prefill.zig").eligible(batch, seq_len, self.config.hc_count, self.config.hidden_size, inject_flat, mlx.mlx_array_dtype(h.*)) and mlx.mlx_array_dtype(inj) == .bfloat16;
-    if ((prefill or (batch * seq_len <= HC_FUSED_MAX_ROWS and hcFusedEnabled())) and mlx.mlx_array_dtype(h.*) == mlx.mlx_array_dtype(out)) {
+    if ((prefill or ((if (self.cuda_slot_tokens != 0) seq_len else batch * seq_len) <= HC_FUSED_MAX_ROWS and hcFusedEnabled())) and mlx.mlx_array_dtype(h.*) == mlx.mlx_array_dtype(out)) {
         var pd: HcPending = undefined;
         pd.out = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(pd.out);
@@ -360,7 +374,8 @@ pub fn hcReadNormed(self: *Trunk, n4: mlx.mlx_array, w: *const HcWeights, batch:
 
     var inj = mlx.mlx_array_new();
     if (w.inject_w.ctx != null) {
-        const raw = if (raw_inject) |r| try standinRef(r) else try self.qmatmul(n_flat, w.inject_w, w.inject_s, w.inject_b);
+        const raw = if (raw_inject) |r| try standinRef(r) else try @import("cuda_rows.zig").dot("HC injection", self, n_flat, w.inject_w, w.inject_s) orelse
+            try self.qmatmul(n_flat, w.inject_w, w.inject_s, w.inject_b);
         defer _ = mlx.mlx_array_free(raw);
         const g = (try applyClosure(self.compiled_hc_inj, &.{raw})) orelse blk: {
             var sig = mlx.mlx_array_new();

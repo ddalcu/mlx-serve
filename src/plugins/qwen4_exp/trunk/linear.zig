@@ -43,6 +43,24 @@ pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc
         if (try qmv2.qmm(x, w, sc, bi, qp.bits, qp.group_size, true, false, self.s)) |y| return y;
     }
     const qm = @import("../../../sdk/blocks/linear/qmatmul.zig");
+    if (mlx.cudaAvailable() and self.cuda_slot_tokens != 0 and qp.mode == .affine and sc.ctx != null and bi.ctx != null) {
+        const xs = mlx.getShape(x);
+        if (xs.len == 3 and xs[0] > 1 and xs[0] <= MAX_BATCH_ROWS and xs[1] == self.cuda_slot_tokens) {
+            var g = @import("../../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+            defer g.deinit();
+            if (xs[1] == 1) {
+                if (try @import("../cuda_rows.zig").affine(&g, x, w, sc, bi, qp.bits, qp.group_size)) |y| return g.escape(y);
+            }
+            // A verify block is a matrix product. Give the native projection its actual solo shape.
+            var parts: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
+            for (parts[0..@intCast(xs[0])], 0..) |*part, i| {
+                const b: c_int = @intCast(i);
+                const one = try g.sliceAxis(x, 0, b, b + 1);
+                part.* = try g.adopt(try qm.qmatmulFor(one, w, sc, bi, qp.bits, qp.group_size, qp.mode, .standard, self.s));
+            }
+            return g.escape(try g.concat(parts[0..@intCast(xs[0])], 0));
+        }
+    }
     const solo = soloProjection(@import("../../../mlx/device.zig").device(), self.config.hidden_size, k orelse 0, mlx.mlx_array_size(x));
     return qm.qmatmulFor(x, w, sc, bi, qp.bits, qp.group_size, qp.mode, if (solo) .solo else if (self.solo_decode) .verify else .standard, self.s);
 }
@@ -114,8 +132,7 @@ pub fn verifyFeatureEnabled(self: *const Trunk, comptime feature: verify_project
 
 /// A joined row group serves one-row steps.
 pub fn rowGroupServes(self: *const Trunk, rows: c_int) bool {
-    _ = self;
-    return rows <= FUSED_ROWS_MAX_M;
+    return self.cuda_slot_tokens == 1 or rows <= FUSED_ROWS_MAX_M;
 }
 
 /// Attention projection with the decode-only requant (`batch == 1 and !is_prefill`: serial decode and verify).
@@ -310,6 +327,7 @@ test "trunk qmatmul: a ternary 2-bit pack routes through qmv2; without the flag 
     xfm.w8a8 = .{};
     xfm.s = s;
     xfm.bits_cache = .{};
+    xfm.cuda_slot_tokens = 0;
     xfm.config = std.mem.zeroes(@TypeOf(xfm.config));
     xfm.config.quant_mode = .affine;
     xfm.config.quant_bits = 2;

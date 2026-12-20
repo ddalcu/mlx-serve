@@ -37,6 +37,26 @@ const gdnDecodeRecurEnabled = decode_fused.gdnDecodeRecurEnabled;
 const gdnNormGateFused = decode_fused.gdnNormGateFused;
 const gdnPrefillFusedFor = decode_fused.gdnPrefillFusedFor;
 const gdnPreworkFused = decode_fused.gdnPreworkFused;
+
+fn prework(self: *Trunk, in: decode_fused.GdnPreworkArgs) !?GdnPrework {
+    if (self.cuda_slot_tokens == 0 or in.batch * in.seq <= GDN_FUSED_MAX_ROWS or in.seq > GDN_FUSED_MAX_ROWS)
+        return gdnPreworkFused(self.s, in);
+    var g = @import("../../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+    defer g.deinit();
+    var parts: @import("../cuda_rows.zig").Parts(GdnPrework) = .{};
+    defer parts.deinit();
+    const step = @divTrunc(GDN_FUSED_MAX_ROWS, in.seq);
+    var i: c_int = 0;
+    while (i < in.batch) : (i += step) {
+        const end = @min(in.batch, i + step);
+        var sub = in;
+        sub.batch = end - i;
+        inline for (.{ "qkv", "a", "b", "conv_state" }) |f| @field(sub, f) = try g.sliceAxis(@field(in, f), 0, i, end);
+        parts.add(try gdnPreworkFused(self.s, sub) orelse return null);
+    }
+    return parts.join(&g);
+}
+
 const gdnVerifyFoldEnabled = decode_fused.gdnVerifyFoldEnabled;
 const kernels = @import("../../../sdk/blocks/gdn/kernels.zig");
 const GdnRoute = kernels.GdnRoute;
@@ -482,7 +502,7 @@ pub fn gatedDeltaNetProjected(
 
     // Wide prework is token-local; a cold chunk supplies the same zero history as conv1dWithCache.
     const prefill_fused = is_prefill and gdnPrefillFusedFor(seq_len, batch);
-    if ((batch * seq_len <= GDN_FUSED_MAX_ROWS or prefill_fused) and
+    if (((if (self.cuda_slot_tokens != 0) seq_len else batch * seq_len) <= GDN_FUSED_MAX_ROWS or prefill_fused) and
         kernel == 4 and (ssm.initialized or prefill_fused))
     blk: {
         var zero_conv = mlx.mlx_array{ .ctx = null };
@@ -495,7 +515,7 @@ pub fn gatedDeltaNetProjected(
             try mlx.check(mlx.mlx_zeros(&zero_conv, &[_]c_int{ batch, 3, conv_dim }, 3, mlx.mlx_array_dtype(qkv), self.s));
         }
         const incoming_conv = if (cold) zero_conv else ssm.conv_state;
-        const pre = (gdnPreworkFused(self.s, .{
+        const pre = (prework(self, .{
             .qkv = qkv,
             .qkv_off = 0,
             .qkv_stride = conv_dim,
@@ -803,6 +823,22 @@ pub fn gatedDeltaNetProjected(
     // out_proj input (decode/verify widths, per-head swish gate archs).
     if (fused_prework) {
         if (self.gdn_eps == null) self.gdn_eps = mlx.mlx_array_new_float(cfg.rms_norm_eps);
+        if (self.cuda_slot_tokens != 0 and batch > GDN_FUSED_MAX_ROWS) chunks: {
+            var graph = @import("../../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+            defer graph.deinit();
+            var segments: [@import("../../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS]mlx.mlx_array = undefined;
+            var segment_count: usize = 0;
+            var i: c_int = 0;
+            while (i < batch) : (i += GDN_FUSED_MAX_ROWS) {
+                const end = @min(batch, i + GDN_FUSED_MAX_ROWS);
+                const y_part = try graph.sliceAxis(y_bthd, 0, i, end);
+                const z_part = try graph.sliceAxis(z_proj, 0, i, end);
+                segments[segment_count] = try graph.adopt(try gdnNormGateFused(self.s, y_part, z_part, 0, value_dim, la.norm_w, self.gdn_eps.?, false, num_v_heads, dv, end - i, seq_len) orelse break :chunks);
+                segment_count += 1;
+            }
+            const joined = try graph.concat(segments[0..segment_count], 0);
+            return if (skip_output) standinRef(joined) else self.qmatmul(joined, la.out_w, la.out_s, la.out_b);
+        }
         if (try gdnNormGateFused(self.s, y_bthd, z_proj, 0, value_dim, la.norm_w, self.gdn_eps.?, false, num_v_heads, dv, batch, seq_len)) |flat| {
             defer _ = mlx.mlx_array_free(flat);
             return if (skip_output) standinRef(flat) else self.qmatmul(flat, la.out_w, la.out_s, la.out_b);
