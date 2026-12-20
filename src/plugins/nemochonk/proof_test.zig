@@ -39,6 +39,7 @@ test "nemochonk weights: keepKey gates vision by caps.images and mtp by spec.mtp
     try testing.expect(!weights_mod.keepKey(&p_text, .of("mtp_norm.weight")));
     try testing.expect(!weights_mod.keepKey(&p_text, .of("mtp_layers.0.attention.wq.weight")));
     try testing.expect(!weights_mod.keepKey(&p_text, .of("mtp.layer.self_attn.q_proj.weight")));
+    try testing.expect(!weights_mod.keepKey(&p_text, .of("language_model.mtp.layers.0.self_attn.qkv_proj.weight")));
     try testing.expect(!weights_mod.keepKey(&p_text, .of("layers.0.attention.wq.qscale_act")));
     try testing.expect(!weights_mod.keepKey(&p_text, .of("layers.0.image_tokens_fake_quantizer.scale")));
 
@@ -58,6 +59,7 @@ test "nemochonk weights: keepKey gates vision by caps.images and mtp by spec.mtp
     try testing.expect(weights_mod.keepKey(&p_mtp, .of("mtp_norm.weight")));
     try testing.expect(weights_mod.keepKey(&p_mtp, .of("mtp_layers.0.experts.0.w1.weight")));
     try testing.expect(weights_mod.keepKey(&p_mtp, .of("mtp.layer.mlp.switch_mlp.w1.weight")));
+    try testing.expect(weights_mod.keepKey(&p_mtp, .of("language_model.mtp.layers.0.self_attn.qkv_proj.weight")));
     try testing.expect(!weights_mod.keepKey(&p_mtp, .of("mtp_layers.0.attention.wq.qscale_act")));
     try testing.expect(!weights_mod.keepKey(&p_mtp, .of("vision_encoder.ln_pre.weight")));
 }
@@ -2014,17 +2016,112 @@ fn mlxLmFixture(a: std.mem.Allocator, mtp: bool) !sdk_fixture.Fixture {
         }
     }
 
-    const cfg_text =
-        \\{"model_type":"nemochonk","hidden_size":64,"intermediate_size":128,"num_hidden_layers":4,"vocab_size":64,
-        \\"num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"rms_norm_eps":1e-5,"max_position_embeddings":4096,
-        \\"tie_word_embeddings":false,"squared_relu_tanh_clamp_scale":16.0,"unemb_logits_in_fp32":true,"hybrid_layer_pattern":"M-*E",
-        \\"gdp":{"n_qk_heads":2,"n_v_heads":2,"qk_head_dim":32,"v_head_dim":16,"conv_kernel_size":4,"num_householder":3,"output_gate":"mamba2","decay":{"activation":"softplus","lower_bound":null}},
-        \\"dsa":{"topk":4,"n_heads":2,"head_dim":32,"norm_eps":1e-6,"sharing":"off,off,full,off"},
-        \\"moe":{"num_experts":4,"num_experts_per_tok":2,"expert_hidden_dim":32,"expert_latent_dim":32,"num_shared_experts":1,"routed_scale":3.16,"renorm_strategy":"NORMALIZED_SIGMOID","use_load_balancing_bias":true,"router_bias_space":"score","shortcut_moe_pos1":true,"expert_latent_rms_norm":true},
-        \\"residual":{"wide_residual":{"num_residuals":3,"retention":{"max_forget":0.1}}}}
-    ;
     return .{ .files = try a.dupe(sdk_fixture.File, &.{
-        .{ .name = "config.json", .bytes = if (mtp) mtp_config ++ cfg_text[1..] else cfg_text },
+        .{ .name = "config.json", .bytes = if (mtp) mtp_config ++ layout_cfg[1..] else layout_cfg },
+        .{ .name = "model.safetensors", .bytes = try t.bytes() },
+    }) };
+}
+
+/// The conformance pack's config as an adapted (mlx-lm / oQ) `config.json` states it.
+const layout_cfg =
+    \\{"model_type":"nemochonk","hidden_size":64,"intermediate_size":128,"num_hidden_layers":4,"vocab_size":64,
+    \\"num_attention_heads":2,"num_key_value_heads":1,"head_dim":32,"rms_norm_eps":1e-5,"max_position_embeddings":4096,
+    \\"tie_word_embeddings":false,"squared_relu_tanh_clamp_scale":16.0,"unemb_logits_in_fp32":true,"hybrid_layer_pattern":"M-*E",
+    \\"gdp":{"n_qk_heads":2,"n_v_heads":2,"qk_head_dim":32,"v_head_dim":16,"conv_kernel_size":4,"num_householder":3,"output_gate":"mamba2","decay":{"activation":"softplus","lower_bound":null}},
+    \\"dsa":{"topk":4,"n_heads":2,"head_dim":32,"norm_eps":1e-6,"sharing":"off,off,full,off"},
+    \\"moe":{"num_experts":4,"num_experts_per_tok":2,"expert_hidden_dim":32,"expert_latent_dim":32,"num_shared_experts":1,"routed_scale":3.16,"renorm_strategy":"NORMALIZED_SIGMOID","use_load_balancing_bias":true,"router_bias_space":"score","shortcut_moe_pos1":true,"expert_latent_rms_norm":true},
+    \\"residual":{"wide_residual":{"num_residuals":3,"retention":{"max_forget":0.1}}}}
+;
+
+/// `src` as `dst` in an adapted pack.
+fn oqPut(out: *Tensors, r: *const Tensors, src: []const u8, dst: []const u8) !void {
+    try out.put("{s}", .{dst}, .F32, try shapeOf(r, src), try rawF32(r, src));
+}
+
+/// `srcs` stacked along rows (each `[rows, rest...]`), `tail` appended to the shape.
+fn oqCat(al: std.mem.Allocator, out: *Tensors, r: *const Tensors, srcs: []const []const u8, dst: []const u8, tail: []const u64) !void {
+    var rows: u64 = 0;
+    const parts = try al.alloc([]const u8, srcs.len);
+    for (srcs, parts) |src, *part| {
+        rows += (try shapeOf(r, src))[0];
+        part.* = try rawF32(r, src);
+    }
+    const shape = try std.mem.concat(al, u64, &[_][]const u64{ &[_]u64{rows}, (try shapeOf(r, srcs[0]))[1..], tail });
+    try out.put("{s}", .{dst}, .F32, shape, try std.mem.concat(al, u8, parts));
+}
+
+/// One DSA + MoE layer (consolidated prefix `src`) as oQ stores it: `qkv_proj` concatenated, the experts stacked.
+fn putOqDsaMoe(a: std.mem.Allocator, t: *Tensors, raw: *const Tensors, comptime src: []const u8, comptime dst: []const u8) !void {
+    const attn = src ++ "attention.";
+    try oqPut(t, raw, src ++ "attention_norm.weight", dst ++ "input_layernorm.weight");
+    try oqCat(a, t, raw, &.{ attn ++ "wq.weight", attn ++ "wk.weight", attn ++ "wv.weight" }, dst ++ "self_attn.qkv_proj.weight", &.{});
+    try oqPut(t, raw, attn ++ "wo.weight", dst ++ "self_attn.o_proj.weight");
+    inline for (.{ "q_input_norm.weight", "q_input_norm.bias", "k_norm.weight", "k_norm.bias", "wq_b.weight", "wk.weight", "weights_proj.weight" }) |sub|
+        try oqPut(t, raw, attn ++ "indexer." ++ sub, dst ++ "self_attn.indexer." ++ sub);
+    try oqPut(t, raw, src ++ "ffn_norm.weight", dst ++ "post_attention_layernorm.weight");
+    inline for (.{ "gate.weight", "router_biases", "routed_expert_down_proj.weight", "routed_expert_up_proj.weight", "routed_expert_norm.weight", "shared_experts.w1.weight", "shared_experts.w2.weight" }) |n|
+        try oqPut(t, raw, src ++ n, dst ++ "mlp." ++ n);
+    inline for (.{ "w1", "w2" }) |p| {
+        var parts: [4][]const u8 = undefined;
+        for (&parts, 0..) |*part, e| part.* = try rawF32(raw, try std.fmt.allocPrint(a, src ++ "experts.{d}." ++ p ++ ".weight", .{e}));
+        const sh = try shapeOf(raw, src ++ "experts.0." ++ p ++ ".weight");
+        try t.put(dst ++ "mlp.switch_mlp." ++ p ++ ".weight", .{}, .F32, &.{ parts.len, sh[0], sh[1] }, try std.mem.concat(a, u8, &parts));
+    }
+}
+
+/// `mtp_config` for the head an oQ pack stores: no shortcut pre-norm tensor.
+fn mtpConfigNoShortcut(a: std.mem.Allocator) ![]u8 {
+    return std.mem.replaceOwned(u8, a, mtp_config, "\"shortcut_moe\":true", "\"shortcut_moe\":false");
+}
+
+/// The conformance pack as oMLX's oQ export (`omlx/patches/mistral_large5/oq.py`) writes it: `language_model.` names,
+/// wide-residual logits as stored, and GDP `wqkv_gate` / `w_decay_beta` / `conv1d` and DSA `qkv_proj` concatenated
+/// in release order; with `mtp`, plus the head as `language_model.mtp.*`.
+fn oqFixture(a: std.mem.Allocator, mtp: bool) !sdk_fixture.Fixture {
+    var raw = try plugin_mod.fixtureTensors(a);
+    if (mtp) try addRawMtp(&raw);
+    var t = Tensors.init(a, 0);
+    const put = oqPut;
+    const b0 = "language_model.model.layers.0.";
+    const b1 = "language_model.model.layers.1.";
+
+    try put(&t, &raw, "tok_embeddings.weight", "language_model.model.embed_tokens.weight");
+    try put(&t, &raw, "output.weight", "language_model.lm_head.weight");
+    try put(&t, &raw, "norm.weight", "language_model.model.norm.weight");
+    try put(&t, &raw, "wide_residual_readout.read_logit", "language_model.model.wide_residual_readout.read_logit");
+    inline for (.{ .{ "layers.0.attention", b0 ++ "attention" }, .{ "layers.1.ffn", b0 ++ "ffn" }, .{ "layers.2.attention", b1 ++ "attention" }, .{ "layers.2.ffn", b1 ++ "ffn" } }) |c| {
+        try put(&t, &raw, c[0] ++ "_connection.reader.read_logit", c[1] ++ "_wide_residual.read_logit");
+        try put(&t, &raw, c[0] ++ "_connection.writer.write_logit", c[1] ++ "_wide_residual.write_logit");
+        try put(&t, &raw, c[0] ++ "_connection.writer.discount.retention_logit", c[1] ++ "_wide_residual.retention_logit");
+    }
+
+    // Block 0 = sublayers 0 (GDP) + 1 (dense FFN); block 1 = sublayer 2 (DSA + MoE).
+    const gdp = "layers.0.attention.";
+    try put(&t, &raw, "layers.0.attention_norm.weight", b0 ++ "input_layernorm.weight");
+    try oqCat(a, &t, &raw, &.{ gdp ++ "wq.weight", gdp ++ "wk.weight", gdp ++ "wv.weight", gdp ++ "wo_gate.weight" }, b0 ++ "self_attn.wqkv_gate.weight", &.{});
+    try oqCat(a, &t, &raw, &.{ gdp ++ "w_decay.weight", gdp ++ "w_beta.weight" }, b0 ++ "self_attn.w_decay_beta.weight", &.{});
+    try oqCat(a, &t, &raw, &.{ gdp ++ "q_conv1d.weight", gdp ++ "k_conv1d.weight", gdp ++ "v_conv1d.weight" }, b0 ++ "self_attn.conv1d.weight", &.{1});
+    try put(&t, &raw, gdp ++ "wo.weight", b0 ++ "self_attn.o_proj.weight");
+    try put(&t, &raw, gdp ++ "decay.A_log", b0 ++ "self_attn.A_log");
+    try put(&t, &raw, gdp ++ "decay.dt_bias", b0 ++ "self_attn.dt_bias");
+    try put(&t, &raw, gdp ++ "o_norm.weight", b0 ++ "self_attn.o_norm.weight");
+    try put(&t, &raw, "layers.1.ffn_norm.weight", b0 ++ "post_attention_layernorm.weight");
+    try put(&t, &raw, "layers.1.ffn.ffn.w1.weight", b0 ++ "mlp.w1.weight");
+    try put(&t, &raw, "layers.1.ffn.ffn.w2.weight", b0 ++ "mlp.w2.weight");
+
+    try putOqDsaMoe(a, &t, &raw, "layers.2.", b1);
+    try put(&t, &raw, "layers.2.shortcut_moe_reader.read_logit", b1 ++ "mlp.shortcut_wide_residual.read_logit");
+    try put(&t, &raw, "layers.2.shortcut_moe_pre_norm.weight", b1 ++ "mlp.shortcut_norm.weight");
+
+    if (mtp) {
+        const h = "language_model.mtp.";
+        inline for (.{ .{ "mtp_linear", "eagle_linear" }, .{ "mtp_norm_e", "norm_e" }, .{ "mtp_norm_h", "norm_h" }, .{ "mtp_norm", "norm" } }) |n|
+            try put(&t, &raw, n[0] ++ ".weight", h ++ n[1] ++ ".weight");
+        try putOqDsaMoe(a, &t, &raw, "mtp_layers.0.", h ++ "layers.0.");
+    }
+
+    return .{ .files = try a.dupe(sdk_fixture.File, &.{
+        .{ .name = "config.json", .bytes = if (mtp) try std.mem.concat(a, u8, &.{ try mtpConfigNoShortcut(a), layout_cfg[1..] }) else layout_cfg },
         .{ .name = "model.safetensors", .bytes = try t.bytes() },
     }) };
 }
@@ -2154,20 +2251,52 @@ fn prefillLogits(a: std.mem.Allocator, model: *anyopaque, nblocks: u32, tokens: 
     return conformance.consumeF32(a, out.logits);
 }
 
-test "nemochonk mlx-lm layout: a pack as mlx-lm's nemochonk sanitize writes it serves the consolidated pack's logits" {
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-
+/// The pack `fx` serves the consolidated conformance pack's prefill logits.
+fn expectConsolidatedLogits(a: std.mem.Allocator, fx: sdk_fixture.Fixture) !void {
     var ref = try conformance.Pack(plugin_mod).open(a);
     defer ref.close();
-    var mlx_lm = try conformance.Loaded.open(testing.io, a, plugin_mod.plugin.name, &plugin_mod.table, try mlxLmFixture(a, false));
-    defer mlx_lm.close();
+    var other = try conformance.Loaded.open(testing.io, a, plugin_mod.plugin.name, &plugin_mod.table, fx);
+    defer other.close();
 
     const nblocks = @as(*plugin_mod.Model, @ptrCast(@alignCast(ref.model))).cfg.num_blocks;
     const tokens = [_]u32{ 3, 17, 5, 42, 9, 61, 12 };
     const want = try prefillLogits(a, ref.model, nblocks, &tokens);
-    const got = try prefillLogits(a, mlx_lm.model, nblocks, &tokens);
+    const got = try prefillLogits(a, other.model, nblocks, &tokens);
+    try testing.expectEqual(want.len, got.len);
+    for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 1e-5);
+}
+
+test "nemochonk mlx-lm layout: a pack as mlx-lm's nemochonk sanitize writes it serves the consolidated pack's logits" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try expectConsolidatedLogits(arena.allocator(), try mlxLmFixture(arena.allocator(), false));
+}
+
+test "nemochonk oQ layout: a pack as oMLX's oQ export writes it serves the consolidated pack's logits" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    try expectConsolidatedLogits(arena.allocator(), try oqFixture(arena.allocator(), false));
+}
+
+test "nemochonk oQ layout: an MTP head named `language_model.mtp.*` drafts as the consolidated `mtp_*` head" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var raw = try plugin_mod.fixtureTensors(a);
+    try addRawMtp(&raw);
+    const ref_fx: sdk_fixture.Fixture = .{ .files = try a.dupe(sdk_fixture.File, &.{
+        .{ .name = "config.json", .bytes = try std.mem.concat(a, u8, &.{ try mtpConfigNoShortcut(a), (try plugin_mod.fixtureConfig(a, 1))[1..] }) },
+        .{ .name = "model.safetensors", .bytes = try raw.bytes() },
+    }) };
+    var ref = try conformance.Loaded.open(testing.io, a, plugin_mod.plugin.name, &plugin_mod.table, ref_fx);
+    defer ref.close();
+    var oq = try conformance.Loaded.open(testing.io, a, plugin_mod.plugin.name, &plugin_mod.table, try oqFixture(a, true));
+    defer oq.close();
+
+    const ids = [_]u32{ 17, 5, 42 };
+    const want = try mtpHeadOut(a, &ref, &ids);
+    const got = try mtpHeadOut(a, &oq, &ids);
     try testing.expectEqual(want.len, got.len);
     for (want, got) |w, g| try testing.expectApproxEqAbs(w, g, 1e-5);
 }
@@ -2895,5 +3024,51 @@ test "nemochonk CUDA: dense SDPA rows stay aligned after a five-way DSA projecti
             try testing.expectEqual(0, (mlx.mlx_array_strides(v)[2] * mlx.mlx_array_itemsize(v)) % 16);
         }
         try mlx.check(mlx.mlx_array_eval(out));
+    }
+}
+
+test "nemochonk CUDA: direct BF16 head matches F32 logits and declines matrix products" {
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    const project = @import("../../sdk/blocks/linear/bf16_head_cuda.zig").project;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const a = testing.allocator;
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 731));
+
+    for ([_][2]c_int{ .{ 517, 1152 }, .{ 262144, 3072 }, .{ 262144, 5632 } }) |shape| {
+        const vocab, const width = shape;
+        // The two full heads need room for both BF16 and F32 weights.
+        if (vocab == 262144 and !@import("build_options").slow_tests) continue;
+        var sc = Scope.init(a, s);
+        defer sc.deinit();
+        var raw = mlx.mlx_array_new();
+        const w = try sc.res(mlx.mlx_random_normal(&raw, &shape, 2, .bfloat16, 0, 0.02, key, s), &raw);
+        const wt = try sc.astype(try sc.transpose(w, &.{ 1, 0 }), .float32);
+        for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dtype| {
+            // A flat F32 slice can reach GEMV at one- or two-float alignment.
+            const padding: c_int = if (dtype == .float32 and vocab == 517) 2 else 0;
+            var raw_row = mlx.mlx_array_new();
+            const row = try sc.res(mlx.mlx_random_normal(&raw_row, &.{width + padding}, 1, dtype, 0, 1, key, s), &raw_row);
+            var offset: c_int = 0;
+            while (offset <= padding) : (offset += 1) {
+                const x = try sc.reshape(try sc.slice(row, 0, offset, offset + width), &.{ 1, width });
+                const logits = try project(&sc, x, w) orelse return error.KernelDeclined;
+                try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(logits));
+                try testing.expectEqualSlices(c_int, &.{ 1, vocab }, mlx.getShape(logits));
+                const want = try readF32Slice(a, try sc.matmul(try sc.astype(x, .float32), wt), s);
+                defer a.free(want);
+                const got = try readF32Slice(a, logits, s);
+                defer a.free(got);
+                try testing.expectEqualSlices(u32, @ptrCast(want), @ptrCast(got));
+
+                try testing.expect(try project(&sc, try sc.broadcast(x, &.{ 2, width }), w) == null);
+                const narrow = try sc.slice(w, 1, 0, width - 1);
+                try testing.expect(try project(&sc, x, narrow) == null);
+                try testing.expect(try project(&sc, try sc.slice(x, 1, 0, width - 1), narrow) == null);
+                try testing.expect(try project(&sc, x, try sc.transpose(wt, &.{ 1, 0 })) == null);
+            }
+        }
     }
 }

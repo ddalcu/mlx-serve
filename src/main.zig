@@ -146,6 +146,9 @@ fn printUsage(io: std.Io) void {
         \\  dist-probe          Measure the RDMA link: --rank R [--size N]
         \\                      --coordinator <ip:port> --device <rdma_enX>
         \\                      [--ring] [--soak N | --soak-secs S] [--chain]
+        \\  dist-cut <model_dir> --in-place --rank R --size N [--stages]
+        \\                      Rewrite a copy of the pack in place for one
+        \\                      --dist tensor rank. --stages cuts DSpark too.
         \\  launch <agent>      Configure + launch a coding agent CLI against the
         \\                      local server (claude, pi, omp, opencode, codex,
         \\                      hermes, aider, zcode); starts the MLX-Serve app if the
@@ -422,14 +425,15 @@ fn printUsage(io: std.Io) void {
         \\                        hybrid and sliding-ring models when that is
         \\                        larger).
         \\                      Evicts LRU entries until the budget fits.
-        \\                      Pass 0/off to disable the byte budget.
+        \\                      Pass 0/off to disable the byte budget. A number
+        \\                        without a unit is GB.
         \\  --prefix-cache-disk <n>{{KB,MB,GB}}
         \\                      SSD tier for the prefix cache (default: off).
         \\                      Seen prefixes persist under ~/.mlx-serve/kv-cache
         \\                        and are restored across restarts and RAM
         \\                        evictions instead of recomputed. Can use many
         \\                        GB of disk, so it's opt-in; e.g. 10GB. 0/off
-        \\                        disables.
+        \\                        disables. A number without a unit is GB.
         \\  --recall             Draft from a persistent record of the token ids
         \\                        the server has read and written, so repeated
         \\                        text (a re-sent prompt, a regenerated reply,
@@ -548,7 +552,8 @@ fn printUsage(io: std.Io) void {
         \\  --max-resident-mem <n>{{KB,MB,GB}}|auto
         \\                      Summed resident-bytes cap across all loaded
         \\                        models. Default 'auto' = the GPU working-set
-        \\                        limit. Pass 0 to disable.
+        \\                        limit. Pass 0 to disable. A number without a
+        \\                        unit is GB.
         \\  --idle-evict-secs <n>
         \\                      Evict .ready entries with refcount==0 if
         \\                        idle for this many seconds. Default: off.
@@ -759,6 +764,16 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, cmd, "dist-probe")) {
             if (mlx_engine.api().cluster_probe(io, args[2..]) != null) std.process.exit(1);
             return;
+        } else if (std.mem.eql(u8, cmd, "dist-cut")) {
+            @import("sdk/weights/dist_cut.zig").run(io, allocator, args[2..]) catch |err| {
+                if (err == error.Usage)
+                    log.err("usage: mlx-serve dist-cut <model_dir> --in-place --rank R --size N [--stages] (N >= 2, 0 <= R < N)\n" ++
+                        "dist-cut rewrites the pack's files. Run it on a copy.\n", .{})
+                else
+                    log.err("dist-cut failed: {s}\n", .{@errorName(err)});
+                std.process.exit(1);
+            };
+            return;
         } else if (std.mem.eql(u8, cmd, "plugin")) {
             // `plugin check` hands a media plugin the host table, whose model claimant asks the built-ins.
             @import("host/plugins/loader.zig").process.get().builtins = &@import("plugins/registry.zig").entries;
@@ -772,7 +787,7 @@ pub fn main(init: std.process.Init) !void {
             try launch_mod.cmdLaunch(allocator, io, args[2..]);
             return;
         } else {
-            log.err("unknown command '{s}' (expected run, pull, list, launch, serve, plugin, worker, or dist-probe)\n", .{cmd});
+            log.err("unknown command '{s}' (expected run, pull, list, launch, serve, plugin, worker, dist-probe, or dist-cut)\n", .{cmd});
             std.process.exit(1);
         }
     }
@@ -1230,11 +1245,11 @@ pub fn main(init: std.process.Init) !void {
             server_mod.launch().prefix_cache_capacity = std.fmt.parseInt(u32, args[i], 10) catch 1;
         } else if (std.mem.eql(u8, args[i], "--prefix-cache-mem") and i + 1 < args.len) {
             // Wave 1.B — KV-bytes budget for the hot prefix cache. Accepts
-            // bare numbers (bytes), a suffix of `MB`/`GB`/`KB` (case-
-            // insensitive), or `0`/`off` to disable the byte budget entirely
-            // (count cap from --prefix-cache-entries still applies).
+            // `<n>{KB,MB,GB}` (a bare number is GB), or `0`/`off` to disable
+            // the byte budget entirely (count cap from --prefix-cache-entries
+            // still applies).
             i += 1;
-            server_mod.launch().prefix_cache_mem_bytes = parseSizeArg(args[i]) catch {
+            server_mod.launch().prefix_cache_mem_bytes = cli_mod.parseSizeArg(args[i]) catch {
                 log.err("--prefix-cache-mem: expected '<n>{{MB,GB,KB}}' or '0'/'off'; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
@@ -1245,7 +1260,7 @@ pub fn main(init: std.process.Init) !void {
             // and RAM evictions instead of recomputed. Byte budget with the
             // same size grammar as --prefix-cache-mem; `0`/`off` disables.
             i += 1;
-            server_mod.launch().prefix_cache_disk_bytes = parseSizeArg(args[i]) catch {
+            server_mod.launch().prefix_cache_disk_bytes = cli_mod.parseSizeArg(args[i]) catch {
                 log.err("--prefix-cache-disk: expected '<n>{{MB,GB,KB}}' or '0'/'off'; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             };
@@ -1377,7 +1392,7 @@ pub fn main(init: std.process.Init) !void {
             if (std.mem.eql(u8, args[i], "auto")) {
                 max_resident_mem = 0;
             } else {
-                max_resident_mem = parseSizeArg(args[i]) catch {
+                max_resident_mem = cli_mod.parseSizeArg(args[i]) catch {
                     log.err("--max-resident-mem: expected '<n>{{MB,GB,KB}}' or 'auto'; got '{s}'\n", .{args[i]});
                     std.process.exit(1);
                 };
@@ -2504,9 +2519,6 @@ fn runGgufOffline(
     log.info("[{s}] generated {d} tokens (max={d})\n", .{ @tagName(kind), out.generated, max_tokens });
 }
 
-/// Parse a size-style CLI argument: bare integer = bytes, suffix `KB`/`MB`/
-/// `GB` (case-insensitive) multiplies by 1024^N, "0"/"off" = 0. Used by
-/// `--prefix-cache-mem`; returns `error.InvalidSize` on malformed input.
 /// `--config-overrides` takes a JSON OBJECT (every field it names is merged into
 /// config.json). Parsed here purely to fail the launch on a typo; the merge
 /// itself happens per-config in `model.parseConfigFromJson`.
@@ -2515,27 +2527,6 @@ fn configOverridesJsonValid(raw: []const u8) bool {
     defer arena.deinit();
     const v = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), raw, .{}) catch return false;
     return v == .object;
-}
-
-fn parseSizeArg(s: []const u8) !u64 {
-    if (std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "0")) return 0;
-    var end: usize = s.len;
-    var mult: u64 = 1;
-    if (std.mem.endsWith(u8, s, "GB") or std.mem.endsWith(u8, s, "gb")) {
-        end -= 2;
-        mult = 1024 * 1024 * 1024;
-    } else if (std.mem.endsWith(u8, s, "MB") or std.mem.endsWith(u8, s, "mb")) {
-        end -= 2;
-        mult = 1024 * 1024;
-    } else if (std.mem.endsWith(u8, s, "KB") or std.mem.endsWith(u8, s, "kb")) {
-        end -= 2;
-        mult = 1024;
-    } else if (std.mem.endsWith(u8, s, "B") or std.mem.endsWith(u8, s, "b")) {
-        end -= 1;
-    }
-    if (end == 0) return error.InvalidSize;
-    const n = std.fmt.parseInt(u64, s[0..end], 10) catch return error.InvalidSize;
-    return n * mult;
 }
 
 // Tests for the GGUF path helpers (`isMmprojGgufBasename`,

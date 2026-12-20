@@ -16,6 +16,7 @@ const gather_qmm_nax = @import("../../sdk/blocks/moe/gather_qmm_nax.zig");
 const router_kernel = @import("../../sdk/blocks/moe/router_kernel.zig");
 const verify_kernels = @import("../../sdk/blocks/moe/verify_kernels.zig");
 const verifyQmmNaxAvailable = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
+const compact = @import("compact.zig");
 const config = @import("config.zig");
 const weights = @import("weights.zig");
 const kernels = @import("kernels.zig");
@@ -24,6 +25,25 @@ const Array = mlx.mlx_array;
 
 /// Widest token window using unsorted in-place `gatherExpertMm`; wider prefills sort by expert id.
 pub const UNSORTED_MAX_TOKENS = 8;
+pub const EXPERT_RUNS_MAX_TOKENS = 32;
+const DecodePath = enum { none, picks, runs };
+
+fn decodePath(w1: *const weights.ExpertBank, w2: *const weights.ExpertBank, z: Array, ids: Array, act_dt: mlx.mlx_dtype, experts: c_int) DecodePath {
+    const rows = mlx.getShape(z)[0];
+    const latent = mlx.getShape(z)[1];
+    if (rows < 1 or rows > EXPERT_RUNS_MAX_TOKENS or experts < 1 or experts > 2048 or
+        act_dt != .bfloat16 or mlx.mlx_array_dtype(z) != .bfloat16 or mlx.mlx_array_dtype(ids) != .uint32 or
+        !kernels.mxExpertFits(w1, latent) or !kernels.mxExpertFits(w2, mlx.getShape(w1.w)[1]) or
+        mlx.getShape(w1.w)[0] != experts or mlx.getShape(w2.w)[0] != experts or mlx.getShape(w2.w)[1] != latent) return .none;
+    return if (rows <= UNSORTED_MAX_TOKENS) .picks else .runs;
+}
+
+/// Whether `n_tok` tokens read their experts in place, one gather per token and pick, instead of sorted by expert id.
+/// Off-NAX, stock `gather_qmm(..., sorted=true)` falls back to per-row `gather_qmv` below 4 rows/expert.
+/// A compact layer takes the dense layer's own rule: a sorted call sums in another order than an in-place one.
+pub fn readsInPlace(n_tok: c_int, top_k: c_int, n_exp: c_int, nax_sorted: bool) bool {
+    return n_tok <= UNSORTED_MAX_TOKENS or (!nax_sorted and n_tok * top_k < 4 * n_exp);
+}
 
 pub fn clampedRelu2(sc: *Scope, z: Array, clamp_scale: f32, out_dt: mlx.mlx_dtype) !Array {
     return kernels.clampedRelu2(sc, z, clamp_scale, out_dt);
@@ -36,12 +56,27 @@ pub fn forwardDense(sc: *Scope, w: *const weights.DenseFfnWeights, x: Array, cla
     return w.w2.forward(sc, act);
 }
 
-fn gatherBank(sc: *Scope, x: Array, bank: *const weights.ExpertBank, rhs_idx: Array, sorted: bool) !Array {
-    if (!sorted and bank.mode == .mxfp4 and bank.bits == 4 and bank.group_size == 32) {
-        if (try kernels.mxUp(sc, x, bank.w, bank.s, rhs_idx)) |out| return out;
+const DenseBanks = struct { w1: weights.ExpertBank, w2: weights.ExpertBank };
+
+/// The banks the dense gathers read: the layer's own, or for a compact layer the dense ones rebuilt into `tmp`, only the
+/// experts `picks` names.
+fn denseBanks(tmp: *Scope, w: *const weights.MoeWeights, picks: Array) !DenseBanks {
+    const cb = &(w.compact orelse return .{ .w1 = w.w1, .w2 = w.w2 });
+    const d = try compact.expand(tmp, cb, picks);
+    return .{
+        .w1 = .{ .w = d.w1, .s = d.s1, .bits = 4, .group_size = 32, .mode = .mxfp4 },
+        .w2 = .{ .w = d.w2, .s = cb.s2, .bits = 4, .group_size = 32, .mode = .mxfp4 },
+    };
+}
+
+const Gather = enum { picks, unsorted, sorted };
+
+fn gatherBank(sc: *Scope, x: Array, bank: *const weights.ExpertBank, rhs_idx: Array, mode: Gather) !Array {
+    if (mode == .picks) {
+        if (try kernels.mxExpertPicks(sc, x, bank, rhs_idx)) |out| return out;
     }
     var out = mlx.mlx_array_new();
-    gatherExpertMm(&out, x, bank.w, bank.s, bank.b, .{}, rhs_idx, bank.bits, bank.group_size, bank.mode, sorted, sc.s) catch |e| {
+    gatherExpertMm(&out, x, bank.w, bank.s, bank.b, .{}, rhs_idx, bank.bits, bank.group_size, bank.mode, mode == .sorted, sc.s) catch |e| {
         _ = mlx.mlx_array_free(out);
         return e;
     };
@@ -176,18 +211,49 @@ pub fn forwardMoe(
 
     // 3. Latent down-projection + routed non-gated Clamped-ReLU² experts.
     const z = try sc.reshape(try w.down_proj.forward(sc, shortcut_in), &.{ n_tok, latent }); // [N, latent]
+
+    // 4. Weighted sum in FP32 -> latent RMSNorm -> up-projection.
+    const y_lat_f32 = try expertSum(sc, cfg, w, z, topk_ids, topk_w3, act_dt);
+    const norm_dt = mlx.mlx_array_dtype(w.expert_norm);
+    const y_lat = if (norm_dt == .float32) y_lat_f32 else try sc.astype(y_lat_f32, norm_dt);
+    const y_normed = try sc.rms(y_lat, w.expert_norm, cfg.rms_norm_eps);
+    const routed_out = try w.up_proj.forward(sc, try sc.reshape(y_normed, &.{ b, t, latent }));
+
+    return if (shared_out) |so| sc.add(routed_out, so) else routed_out;
+}
+
+fn expertSum(sc: *Scope, cfg: *const config.Config, w: *const weights.MoeWeights, z: Array, topk_ids: Array, topk_w3: Array, act_dt: mlx.mlx_dtype) !Array {
+    const n_tok = mlx.getShape(z)[0];
+    const latent = mlx.getShape(z)[1];
+    const k: c_int = @intCast(cfg.num_experts_per_tok);
     const total = n_tok * k;
     const n_exp: c_int = @intCast(cfg.num_experts);
-    const nax_avail = mlx.streamIsGpu(sc.s) and verifyQmmNaxAvailable();
-    const nax_sorted = nax_avail and total >= 16 and w.w1.s.ctx != null and (w.w1.mode == .affine or w.w1.mode.isFp4());
-    // Off-NAX, stock `gather_qmm(..., sorted=true)` falls back to per-row `gather_qmv` below 4 rows/expert.
-    const y_experts = if (n_tok <= UNSORTED_MAX_TOKENS or (!nax_sorted and total < 4 * n_exp)) blk: {
+    const metal = mlx.streamIsGpu(sc.s);
+    // A compact layer's dense banks, where a path reads them: rebuilt for this call and gone once it has run.
+    var rebuilt = Scope.init(sc.a, sc.s);
+    defer rebuilt.deinit();
+    // A compact layer must sum in the dense layer's order, so a width that runs expert runs on a dense layer rebuilds its
+    // banks and runs them too. Narrower calls read in place: `compact.decode` matches picks bit for bit.
+    const runs_banks: ?DenseBanks = if (metal and w.compact != null and n_tok > UNSORTED_MAX_TOKENS and n_tok <= EXPERT_RUNS_MAX_TOKENS)
+        try denseBanks(&rebuilt, w, topk_ids)
+    else
+        null;
+    const path = if (!metal) .none else if (runs_banks) |bk| decodePath(&bk.w1, &bk.w2, z, topk_ids, act_dt, n_exp) else if (w.compact == null) decodePath(&w.w1, &w.w2, z, topk_ids, act_dt, n_exp) else .none;
+    const nax_avail = metal and verifyQmmNaxAvailable();
+    const nax_sorted = nax_avail and total >= 16 and (w.compact != null or w.w1.s.ctx != null) and (w.w1.mode == .affine or w.w1.mode.isFp4());
+    const y_experts = if (readsInPlace(n_tok, k, n_exp, nax_sorted or path == .runs)) blk: {
+        if (w.compact) |*cb| if (try compact.decode(sc, cb, z, topk_ids, cfg.activation_tanh_clamp_scale)) |y| {
+            break :blk try sc.reshape(y, &.{ n_tok, k, latent });
+        };
+        const bk = try denseBanks(&rebuilt, w, topk_ids);
         const x_rep = try sc.reshape(z, &.{ n_tok, 1, 1, latent });
-        const h1 = try gatherBank(sc, x_rep, &w.w1, topk_ids, false);
+        const mode: Gather = if (path == .picks) .picks else .unsorted;
+        const h1 = try gatherBank(sc, x_rep, &bk.w1, topk_ids, mode);
         const h1_act = try clampedRelu2(sc, h1, cfg.activation_tanh_clamp_scale, act_dt);
-        const y2 = try gatherBank(sc, h1_act, &w.w2, topk_ids, false);
+        const y2 = try gatherBank(sc, h1_act, &bk.w2, topk_ids, mode);
         break :blk try sc.reshape(y2, &.{ n_tok, k, latent });
     } else blk: {
+        const bk = runs_banks orelse try denseBanks(&rebuilt, w, topk_ids);
         // Global sort by expert id so grouped NAX / sorted gather streams each active expert once.
         const flat_ids = try sc.reshape(topk_ids, &.{total});
         var route_pack = (try verify_kernels.moeBatchedRoutePack(sc.s, flat_ids, k, n_exp)) orelse
@@ -220,49 +286,51 @@ pub fn forwardMoe(
         }
 
         const y_sorted_raw = sorted_mm: {
-            if (nax_sorted) {
-                const x_tok = try sc.reshape(z, &.{ n_tok, 1, latent });
+            if (path == .runs or nax_sorted) {
                 const row_map = if (mlx.mlx_array_dtype(tok_idx) == .uint32) tok_idx else try sc.astype(tok_idx, .uint32);
-                const w1_mx = w.w1.mode.isFp4();
+                if (path == .runs) {
+                    const runs = try gather_qmm_nax.scanTiles(sorted_ids, total, n_exp, kernels.EXPERT_RUN_ROWS, sc.s);
+                    defer runs.deinit();
+                    const h = (try kernels.mxExpertRuns(sc, z, &bk.w1, row_map, true, runs)) orelse return error.KernelDeclined;
+                    const act = try clampedRelu2(sc, h, cfg.activation_tanh_clamp_scale, act_dt);
+                    break :sorted_mm (try kernels.mxExpertRuns(sc, act, &bk.w2, row_map, false, runs)) orelse return error.KernelDeclined;
+                }
+                const x_tok = try sc.reshape(z, &.{ n_tok, 1, latent });
+                const w1_mx = bk.w1.mode.isFp4();
                 if (shared_tiles == null and mlx.mlx_array_dtype(sorted_ids) == .uint32 and
-                    gather_qmm_nax.promptSupported(x_tok, w.w1.w, w.w1.s, w.w1.b, sorted_ids, w.w1.bits, w.w1.group_size, w1_mx, row_map))
+                    gather_qmm_nax.promptSupported(x_tok, bk.w1.w, bk.w1.s, bk.w1.b, sorted_ids, bk.w1.bits, bk.w1.group_size, w1_mx, row_map))
                 {
-                    const w1_plan = gather_qmm_nax.plan(total, n_exp, latent, mlx.getShape(w.w1.w)[1], false);
+                    const w1_plan = gather_qmm_nax.plan(total, n_exp, latent, mlx.getShape(bk.w1.w)[1], false);
                     shared_tiles = try gather_qmm_nax.scanTiles(sorted_ids, total, n_exp, w1_plan.bm, sc.s);
                     shared_tiles_bm = w1_plan.bm;
                 }
-                if (try gather_qmm_nax.sortedGatherMappedPromptWithTiles(x_tok, row_map, w.w1.w, w.w1.s, w.w1.b, sorted_ids, shared_tiles, shared_tiles_bm, w.w1.bits, w.w1.group_size, w1_mx, nax_avail, sc.s)) |h1_raw| {
+                if (try gather_qmm_nax.sortedGatherMappedPromptWithTiles(x_tok, row_map, bk.w1.w, bk.w1.s, bk.w1.b, sorted_ids, shared_tiles, shared_tiles_bm, bk.w1.bits, bk.w1.group_size, w1_mx, nax_avail, sc.s)) |h1_raw| {
                     const h1 = try sc.keep(h1_raw);
                     const h1_act = try clampedRelu2(sc, h1, cfg.activation_tanh_clamp_scale, act_dt);
-                    const y2_opt = if (w.w2.s.ctx != null and (w.w2.mode == .affine or w.w2.mode.isFp4()))
-                        try gather_qmm_nax.sortedGatherPromptWithTiles(h1_act, w.w2.w, w.w2.s, w.w2.b, sorted_ids, shared_tiles, shared_tiles_bm, w.w2.bits, w.w2.group_size, w.w2.mode.isFp4(), nax_avail, sc.s)
+                    const y2_opt = if (bk.w2.s.ctx != null and (bk.w2.mode == .affine or bk.w2.mode.isFp4()))
+                        try gather_qmm_nax.sortedGatherPromptWithTiles(h1_act, bk.w2.w, bk.w2.s, bk.w2.b, sorted_ids, shared_tiles, shared_tiles_bm, bk.w2.bits, bk.w2.group_size, bk.w2.mode.isFp4(), nax_avail, sc.s)
                     else
                         null;
-                    break :sorted_mm if (y2_opt) |y2_raw| try sc.keep(y2_raw) else try gatherBank(sc, h1_act, &w.w2, sorted_ids, true);
+                    break :sorted_mm if (y2_opt) |y2_raw| try sc.keep(y2_raw) else try gatherBank(sc, h1_act, &bk.w2, sorted_ids, .sorted);
                 }
             }
             var xs_raw = mlx.mlx_array_new();
             const x_sorted = try sc.reshape(try sc.res(mlx.mlx_take_axis(&xs_raw, z, tok_idx, 0, sc.s), &xs_raw), &.{ total, 1, latent });
-            const h1 = try gatherBank(sc, x_sorted, &w.w1, sorted_ids, true);
+            const h1 = try gatherBank(sc, x_sorted, &bk.w1, sorted_ids, .sorted);
             const h1_act = try clampedRelu2(sc, h1, cfg.activation_tanh_clamp_scale, act_dt);
-            break :sorted_mm try gatherBank(sc, h1_act, &w.w2, sorted_ids, true);
+            break :sorted_mm try gatherBank(sc, h1_act, &bk.w2, sorted_ids, .sorted);
         };
         const y_sorted = try sc.reshape(y_sorted_raw, &.{ total, latent });
         var yu_raw = mlx.mlx_array_new();
         const y_unsorted = try sc.res(mlx.mlx_take_axis(&yu_raw, y_sorted, inv_order, 0, sc.s), &yu_raw);
         break :blk try sc.reshape(y_unsorted, &.{ n_tok, k, latent });
     };
+    // A lazy gather holds the rebuilt banks until its eval, a layer group away: run it before they are handed back.
+    if (rebuilt.items.items.len > 0) try mlx.check(mlx.mlx_array_eval(y_experts));
 
-    // 4. Weighted sum in FP32 -> latent RMSNorm -> up-projection.
     const y_f32 = if (mlx.mlx_array_dtype(y_experts) == .float32) y_experts else try sc.astype(y_experts, .float32);
     var sum_raw = mlx.mlx_array_new();
-    const y_lat_f32 = try sc.res(mlx.mlx_sum_axis(&sum_raw, try sc.mul(y_f32, topk_w3), 1, false, sc.s), &sum_raw);
-    const norm_dt = mlx.mlx_array_dtype(w.expert_norm);
-    const y_lat = if (norm_dt == .float32) y_lat_f32 else try sc.astype(y_lat_f32, norm_dt);
-    const y_normed = try sc.rms(y_lat, w.expert_norm, cfg.rms_norm_eps);
-    const routed_out = try w.up_proj.forward(sc, try sc.reshape(y_normed, &.{ b, t, latent }));
-
-    return if (shared_out) |so| sc.add(routed_out, so) else routed_out;
+    return sc.res(mlx.mlx_sum_axis(&sum_raw, try sc.mul(y_f32, topk_w3), 1, false, sc.s), &sum_raw);
 }
 
 test "nemochonk Nano fused router preserves ordered ids and FP32 weights across decode, verify, and 24-user widths" {
@@ -354,4 +422,111 @@ test "nemochonk experts: BF16 clampedRelu2 in MXFP4 decode and prefill on Metal"
     defer _ = mlx.mlx_stream_free(s);
     try expectExpertRelu2(s, 1);
     try expectExpertRelu2(s, 16);
+}
+
+fn testBank(sc: *Scope, rng: std.Random, e: c_int, n: c_int, k: c_int) !weights.ExpertBank {
+    const words = try sc.a.alloc(u32, @intCast(e * n * @divExact(k, 8)));
+    defer sc.a.free(words);
+    rng.bytes(std.mem.sliceAsBytes(words));
+    const scales = try sc.a.alloc(u8, words.len / 4);
+    defer sc.a.free(scales);
+    for (scales) |*v| v.* = 118 + @as(u8, rng.int(u3));
+    return .{
+        .mode = .mxfp4,
+        .group_size = 32,
+        .bits = 4,
+        .w = try sc.keep(mlx.mlx_array_new_data(words.ptr, &.{ e, n, @divExact(k, 8) }, 3, .uint32)),
+        .s = try sc.keep(mlx.mlx_array_new_data(scales.ptr, &.{ e, n, @divExact(k, 32) }, 3, .uint8)),
+    };
+}
+
+test "nemochonk experts: decode requires matching MXFP4 g32 banks, BF16 rows and Metal" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(std.testing.allocator, s);
+    defer sc.deinit();
+    var prng = std.Random.DefaultPrng.init(12);
+    const bank = try testBank(&sc, prng.random(), 4, 256, 256);
+    var w = weights.MoeWeights{ .w1 = bank, .w2 = bank };
+    try std.testing.expect(!kernels.mxExpertFits(&try testBank(&sc, prng.random(), 4, 12, 256), 256));
+    try std.testing.expect(!kernels.mxExpertFits(&try testBank(&sc, prng.random(), 4, 256, 128), 128));
+    try std.testing.expect(!kernels.mxExpertFits(&bank, 512));
+    for (1..34) |rows| {
+        const n: c_int = @intCast(rows);
+        const z = try sc.zeros(&.{ n, 256 }, .bfloat16);
+        const ids = try sc.zeros(&.{ n, 4 }, .uint32);
+        const path = decodePath(&w.w1, &w.w2, z, ids, .bfloat16, 4);
+        try std.testing.expectEqual(@as(DecodePath, if (n <= 8) .picks else if (n <= 32) .runs else .none), path);
+        if (n == 1) try std.testing.expectEqual(null, try kernels.mxExpertPicks(&sc, try sc.reshape(z, &.{ 1, 1, 1, 256 }), &bank, ids));
+        if (n == 9) {
+            try std.testing.expectEqual(.none, decodePath(&w.w1, &w.w2, z, ids, .float32, 4));
+            try std.testing.expectEqual(.none, decodePath(&w.w1, &w.w2, try sc.astype(z, .float32), ids, .bfloat16, 4));
+            try std.testing.expectEqual(.none, decodePath(&w.w1, &w.w2, z, try sc.astype(ids, .int32), .bfloat16, 4));
+            try std.testing.expectEqual(.none, decodePath(&w.w1, &w.w2, z, ids, .bfloat16, 3));
+            inline for (.{ .{ "mode", .nvfp4 }, .{ "mode", .affine }, .{ "bits", 8 }, .{ "group_size", 16 }, .{ "s", z }, .{ "b", z } }) |change| {
+                @field(w.w2, change[0]) = change[1];
+                try std.testing.expectEqual(.none, decodePath(&w.w1, &w.w2, z, ids, .bfloat16, 4));
+                w.w2 = bank;
+            }
+        }
+    }
+    const cfg: config.Config = .{ .num_experts = 4, .num_experts_per_tok = 4 };
+    for ([_]c_int{ 1, 9, 32 }) |n| {
+        const y = try expertSum(&sc, &cfg, &w, try sc.zeros(&.{ n, 256 }, .bfloat16), try sc.zeros(&.{ n, 4 }, .uint32), try sc.zeros(&.{ n, 4, 1 }, .float32), .bfloat16);
+        try mlx.check(mlx.mlx_array_eval(y));
+        try std.testing.expectEqualSlices(c_int, &.{ n, 256 }, mlx.getShape(y));
+    }
+}
+
+test "nemochonk experts: a row's sum is the same bits alone and inside a 4, 9 or 16 row step" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const parity = @import("../../sdk/testing/parity.zig");
+    const bytes = @import("../../sdk/testing/kernel_contract/metal.zig").bytes;
+    var prng = std.Random.DefaultPrng.init(0x12b1);
+    const rng = prng.random();
+    const P = 10;
+    const E = 160;
+    const cfg: config.Config = .{ .num_experts = E, .num_experts_per_tok = P };
+    for ([_]c_int{ 768, 1536 }) |latent| {
+        var banks = Scope.init(std.testing.allocator, s);
+        defer banks.deinit();
+        const w: weights.MoeWeights = .{
+            .w1 = try testBank(&banks, rng, E, 512, latent),
+            .w2 = try testBank(&banks, rng, E, latent, 512),
+        };
+        for ([_]usize{ 4, 8, 9, 16, 32, 33 }) |rows| for ([_]usize{ E, 24, P }) |pool| {
+            if ((rows == 8 or rows > 16) and pool != 24) continue;
+            var sc = Scope.init(std.testing.allocator, s);
+            defer sc.deinit();
+            const n: c_int = @intCast(rows);
+            var ids: [33 * P]u32 = undefined;
+            for (ids[0 .. rows * P], 0..) |*id, i| id.* = @intCast((i * 13) % pool);
+            const z = try sc.keep(try parity.testRandWeightBf16(rng, &.{ n, latent }, s));
+            const id = try sc.keep(mlx.mlx_array_new_data(&ids, &.{ n, P }, 2, .uint32));
+            const weight = try sc.astype(try sc.keep(try parity.testRandWeightBf16(rng, &.{ n, P, 1 }, s)), .float32);
+            const before = kernels.expert_launches;
+            const step = try expertSum(&sc, &cfg, &w, z, id, weight, .bfloat16);
+            try mlx.check(mlx.mlx_array_eval(step));
+            try std.testing.expectEqual(before.picks + @as(usize, if (rows <= 8) 2 else 0), kernels.expert_launches.picks);
+            try std.testing.expectEqual(before.runs + @as(usize, if (rows > 8 and rows <= 32) 2 else 0), kernels.expert_launches.runs);
+            if (rows > 32) continue;
+            for (0..rows) |i| {
+                const at: c_int = @intCast(i);
+                const row = try sc.slice(z, 0, at, at + 1);
+                const picks = try sc.slice(id, 0, at, at + 1);
+                const scores = try sc.slice(weight, 0, at, at + 1);
+                const x = try sc.reshape(row, &.{ 1, 1, 1, latent });
+                const h = try gatherBank(&sc, x, &w.w1, picks, .unsorted);
+                const act = try clampedRelu2(&sc, h, cfg.activation_tanh_clamp_scale, .bfloat16);
+                const y = try gatherBank(&sc, act, &w.w2, picks, .unsorted);
+                const values = try sc.reshape(try sc.astype(y, .float32), &.{ 1, P, latent });
+                const want = try bytes(try sc.sumAxis(try sc.mul(values, scores), 1));
+                const alone = try expertSum(&sc, &cfg, &w, row, picks, scores, .bfloat16);
+                try std.testing.expectEqualSlices(u8, want, try bytes(alone));
+                try std.testing.expectEqualSlices(u8, want, try bytes(try sc.slice(step, 0, at, at + 1)));
+            }
+        };
+    }
 }

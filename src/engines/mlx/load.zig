@@ -266,13 +266,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // leaks in — then re-pin and re-decide so the hot-cache clamp and the forward read the
     // measured width.
     const resident_delta = mlxActiveBytes() -| live_before;
-    // Lazy weights under-read the delta (unmaterialized arrays hold nothing yet): a non-streamed pack's
-    // resident can never come out under its on-disk bytes, so floor there. A streamed bank is exempt —
-    // resident under the pack's size is its whole point.
-    params.config.measured_resident = if (params.config.caps().streamed_weights)
-        resident_delta
-    else
-        @max(resident_delta, model_bytes);
+    params.config.measured_resident = measuredResident(params.config.caps().streamed_weights, resident_delta, model_bytes, plugin_driver.shedBytes(xfm_ptr));
     params.config.pinned_prefill_chunk = 0;
     // The served bound re-decides only when this load decided it: a remembered record keeps
     // its number — a reload's context never moves with the memory of that moment (#1365).
@@ -1099,6 +1093,12 @@ fn mtpBill(sch: *Scheduler, params: anytype) struct { u64, u64 } {
     return .{ mtp_bytes, coarse_bytes };
 }
 
+/// What a load holds resident, for the sizers: its measured delta, floored at its shards less what its plugin shed
+/// (lazy weights under-read the delta). A streamed bank has no floor: resident under the pack's size is its point.
+fn measuredResident(streamed: bool, delta: u64, model_bytes: u64, shed: u64) u64 {
+    return if (streamed) delta else @max(delta, model_bytes -| shed);
+}
+
 /// The served context of an MLX load, before the plugin opens: from static inputs (the model's own resident bill
 /// under the context ceiling), the remembered record when the key holds. A streamed bank's is its grant at load.
 /// `declined`: the Neural Engine was wanted and the GPU serves it instead.
@@ -1412,6 +1412,15 @@ test "fitAccel: a load whose accelerators do not fit declines them, and no idle 
     try testing.expectEqual(@as(u64, 10), try fitAccel(&sch, params, billed));
     try testing.expect(config.accel_declined);
     try testing.expectEqual(model_registry_mod.LoadState.ready, idle.state);
+}
+
+// Bar: the resident a load sizes from is its delta floored at the shards less what the plugin shed; a streamed bank has no floor.
+test "measuredResident: floors at the shards less what the plugin shed" {
+    try testing.expectEqual(@as(u64, 100), measuredResident(false, 40, 100, 0));
+    try testing.expectEqual(@as(u64, 70), measuredResident(false, 40, 100, 30));
+    try testing.expectEqual(@as(u64, 90), measuredResident(false, 90, 100, 30));
+    try testing.expectEqual(@as(u64, 40), measuredResident(false, 40, 100, 200));
+    try testing.expectEqual(@as(u64, 40), measuredResident(true, 40, 100, 0));
 }
 
 // Bar: installing retained CPU state sets `drafter_ctx_bytes_per_token` on the newly installed config on both initial load and reload, and zeroes it when DFlash is absent.

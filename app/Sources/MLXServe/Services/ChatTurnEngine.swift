@@ -1768,12 +1768,11 @@ final class ChatTurnEngine: ObservableObject, TurnRunning {
         if let notice = notDownloadedNotice(repo: model.repo, name: model.name,
                                             approxGB: String(format: "%.1f", model.approxDownloadGB),
                                             window: "Audio", lanId: lanId) { return notice }
-        var req = try MediaToolArgs.speech(args, model: model,
+        let req = try MediaToolArgs.speech(args, model: model,
                                            keepResident: s.keepResident, lanId: lanId)
         // Model's own voice, deliberately: `generate_speech` takes no voice
         // argument, and the Audio window's reference clip is transient view
         // state, so there is nothing here that could honestly be cloned from.
-        req.temperature = s.temperature
         let path = try await appState.audioGen.generateForAgent(req, server: appState.server,
                                                                 onProgress: onProgress)
         let caption = "Spoke: “\(req.text)”. Saved to \(path)."
