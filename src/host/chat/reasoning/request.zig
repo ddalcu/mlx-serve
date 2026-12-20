@@ -635,8 +635,7 @@ pub fn reasoningDialect(c: *const ModelConfig) abi.ReasoningDialect {
 }
 
 pub fn promptOpensMuseHeader(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer, prompt_ids: []const u32) bool {
-    const c = lm.config orelse return false;
-    if (reasoningDialect(c) != .muse or prompt_ids.len == 0) return false;
+    if (modelSplitDialect(lm) != .muse or prompt_ids.len == 0) return false;
     const n = @min(prompt_ids.len, 8);
     const tail = decodeTokens(allocator, lm, tok, prompt_ids[prompt_ids.len - n ..], false) catch return false;
     defer allocator.free(tail);
@@ -1654,4 +1653,80 @@ test "inkling think bound: commits text channel without tools, leaves tool choic
     try addSpecial(&incomplete, a, 200099, chat_mod.BARE_THINK_CLOSER);
     try std.testing.expect(resolveThinkBoundMarkers(a, &lm, &incomplete, &.{}, false, false) == null);
     try std.testing.expect(resolveThinkBoundMarkers(a, &lm, &incomplete, &.{}, false, true) == null);
+}
+
+test "promptOpensMuseHeader: detects embedded GGUF Muse template without plugin" {
+    const a = std.testing.allocator;
+    var tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    defer tok.deinit();
+    const putTok = struct {
+        fn put(t: *Tokenizer, al: std.mem.Allocator, id: u32, text: []const u8) !void {
+            const dup = try al.dupe(u8, text);
+            t.vocab.put(dup, id) catch |err| {
+                al.free(dup);
+                return err;
+            };
+            try t.id_to_token.put(id, dup);
+        }
+    }.put;
+    const START_ID: u32 = 200001;
+    const MSG_ID: u32 = 200002;
+    const ASSIST_ID: u32 = 10;
+    const USER_HDR_ID: u32 = 11;
+    const OTHER_ID: u32 = 12;
+    try putTok(&tok, a, START_ID, "<|start|>");
+    try putTok(&tok, a, MSG_ID, "<|message|>");
+    try putTok(&tok, a, ASSIST_ID, "assistant");
+    try putTok(&tok, a, USER_HDR_ID, " to=user");
+    try putTok(&tok, a, OTHER_ID, "<|im_start|>assistant\n");
+
+    var gguf_cfg = ModelConfig{ .model_type = "gguf", .weight_prefix = "model", .head_dim = 128 };
+    var muse_cc = chat_mod.ChatConfig{
+        .chat_template = @embedFile("../../../fixtures/muse15_chat_template.jinja"),
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = a,
+    };
+    var lm = LoadedModel{
+        .allocator = a,
+        .id = "muse-gguf-test",
+        .path = "",
+        .bytes_on_disk = null,
+        .arch_hint = "",
+        .config = &gguf_cfg,
+        .weights = null,
+        .transformer = null,
+        .tokenizer = null,
+        .chat_config = &muse_cc,
+        .vision_encoder = null,
+        .drafter = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .unloaded,
+        .error_name = null,
+    };
+
+    // Bar: a pluginless GGUF with a Muse template arms the header skip on an open `<|start|>assistant`; committed headers and other dialects do not.
+    const open_prompt = [_]u32{ START_ID, ASSIST_ID };
+    const committed_prompt = [_]u32{ START_ID, ASSIST_ID, USER_HDR_ID, MSG_ID };
+    try std.testing.expectEqual(@as(?rp_mod.Kind, .muse), modelSplitDialect(&lm));
+    try std.testing.expect(promptOpensMuseHeader(a, &lm, &tok, &open_prompt));
+    try std.testing.expect(!promptOpensMuseHeader(a, &lm, &tok, &committed_prompt));
+
+    var harmony_cc = muse_cc;
+    harmony_cc.chat_template = "<|start|>assistant<|channel|>analysis<|message|>";
+    lm.chat_config = &harmony_cc;
+    try std.testing.expectEqual(@as(?rp_mod.Kind, .harmony), modelSplitDialect(&lm));
+    try std.testing.expect(!promptOpensMuseHeader(a, &lm, &tok, &open_prompt));
+
+    var other_cc = muse_cc;
+    other_cc.chat_template = "<|im_start|>assistant\n<think>\n";
+    lm.chat_config = &other_cc;
+    try std.testing.expect(!promptOpensMuseHeader(a, &lm, &tok, &open_prompt));
+    try std.testing.expect(!promptOpensMuseHeader(a, &lm, &tok, &.{OTHER_ID}));
 }
