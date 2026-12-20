@@ -9,7 +9,6 @@ const engine_pick = @import("../../sdk/quant/gguf/engine_pick.zig");
 const load_progress = @import("../registry/load_progress.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const log = @import("../../sdk/util/log.zig");
-const model_mod = @import("../../sdk/config/model.zig");
 const glp = @import("../../sdk/weights/glp.zig");
 const metrics_mod = @import("../metrics/metrics.zig");
 
@@ -186,40 +185,7 @@ pub const Served = struct {
     pub fn vocabSize(s: *const Served) u32 {
         return s.info.vocab_size;
     }
-
-    /// Architecture dimensions reported by the opened engine (`0` = unknown or non-uniform).
-    pub fn geometry(s: *const Served) abi.Geometry {
-        var g: abi.Geometry = .{ .vocab_size = s.info.vocab_size };
-        if (s.table.modelGeometry()) |f| {
-            var out: abi.Geometry = .{};
-            f(s.handle, &out);
-            if (out.vocab_size > 0) g.vocab_size = out.vocab_size;
-            g.hidden_size = out.hidden_size;
-            g.num_hidden_layers = out.num_hidden_layers;
-            g.num_attention_heads = out.num_attention_heads;
-            g.num_key_value_heads = out.num_key_value_heads;
-            g.head_dim = out.head_dim;
-        }
-        return g;
-    }
-
-    /// Copy engine-declared architecture dimensions onto `config` without overwriting
-    /// already-known metadata with 0 (unknown).
-    pub fn applyGeometry(s: *const Served, config: *model_mod.ModelConfig) void {
-        adoptGeometry(config, s.geometry());
-    }
 };
-
-/// Copy engine `Geometry` dimensions onto `config`, preserving existing values wherever
-/// the engine reports 0 (unknown or non-uniform).
-pub fn adoptGeometry(config: *model_mod.ModelConfig, g: abi.Geometry) void {
-    if (g.vocab_size > 0) config.vocab_size = g.vocab_size;
-    if (g.hidden_size > 0) config.hidden_size = g.hidden_size;
-    if (g.num_hidden_layers > 0) config.num_hidden_layers = g.num_hidden_layers;
-    if (g.num_attention_heads > 0) config.num_attention_heads = g.num_attention_heads;
-    if (g.num_key_value_heads > 0) config.num_key_value_heads = g.num_key_value_heads;
-    if (g.head_dim > 0) config.head_dim = g.head_dim;
-}
 
 /// The errors the engines' opens name: a load failure keeps its name on the entry and in the 503.
 pub const OpenError = error{ EngineOpenFailed, SplitGgufUnsupported, SessionCreateFailed, KernelExtractionFailed, OutOfMemory, AneUnavailable, UnsupportedArch, LoadFailed, InvalidSettings, GlpUnsupported };

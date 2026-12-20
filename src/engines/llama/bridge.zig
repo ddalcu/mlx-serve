@@ -106,26 +106,6 @@ pub const LlamaEngine = struct {
         return ffi.mlx_llama_n_vocab(self.handle);
     }
 
-    pub fn nEmbd(self: *LlamaEngine) i32 {
-        return ffi.mlx_llama_n_embd(self.handle);
-    }
-
-    pub fn nLayer(self: *LlamaEngine) i32 {
-        return ffi.mlx_llama_n_layer(self.handle);
-    }
-
-    pub fn nHead(self: *LlamaEngine) i32 {
-        return ffi.mlx_llama_n_head(self.handle);
-    }
-
-    pub fn nHeadKv(self: *LlamaEngine) i32 {
-        return ffi.mlx_llama_n_head_kv(self.handle);
-    }
-
-    pub fn headDim(self: *LlamaEngine) i32 {
-        return ffi.mlx_llama_head_dim(self.handle);
-    }
-
     /// An MTP head is loaded (the sidecar, or the trunk's own heads).
     pub fn hasMtp(self: *LlamaEngine) bool {
         return ffi.mlx_llama_has_mtp(self.handle);

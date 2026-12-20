@@ -1,5 +1,6 @@
 //! Minimal GGUF header reader: the KV pairs at the top of a `.gguf`, without materializing tensors. It reads
-//! `general.architecture`, `split.count` and `<arch>.context_length` (the trained window an engine opens).
+//! `general.architecture`, `split.count`, `<arch>.context_length` (the trained window an engine opens) and the
+//! `<arch>.` dimensions a GGUF row reports.
 //!
 //! Why we don't reuse libllama's metadata API: `llama_model_load_from_file`
 //! rejects unknown architectures BEFORE metadata becomes readable. A
@@ -26,6 +27,20 @@ pub const Info = struct {
     split_count: u32 = 1,
     /// `<arch>.context_length`: the window the checkpoint was trained for; 0 when absent.
     context_length: u32 = 0,
+    /// `<arch>.` dimensions, each 0 when absent or per-layer (an array).
+    block_count: u32 = 0,
+    embedding_length: u32 = 0,
+    head_count: u32 = 0,
+    head_count_kv: u32 = 0,
+    key_length: u32 = 0,
+    key_length_swa: u32 = 0,
+
+    /// The head width as llama.cpp derives it: `key_length` (0 when the sliding layers' differs), else
+    /// `embedding_length / head_count`.
+    pub fn headDim(self: *const Info) u32 {
+        if (self.key_length > 0) return if (self.key_length_swa == 0 or self.key_length_swa == self.key_length) self.key_length else 0;
+        return if (self.head_count > 0) self.embedding_length / self.head_count else 0;
+    }
 
     pub fn deinit(self: *Info, allocator: std.mem.Allocator) void {
         if (self.architecture) |a| allocator.free(a);
@@ -63,6 +78,23 @@ const TY_F64: u32 = 12;
 const MAX_KEY_LEN: u64 = 1024;
 const MAX_STR_VALUE_LEN: u64 = 16 * 1024 * 1024;
 
+/// The `<arch>.` scalars `Info` keeps: field, key after the arch.
+const arch_scalars = .{
+    .{ "context_length", "context_length" },
+    .{ "block_count", "block_count" },
+    .{ "embedding_length", "embedding_length" },
+    .{ "head_count", "attention.head_count" },
+    .{ "head_count_kv", "attention.head_count_kv" },
+    .{ "key_length", "attention.key_length" },
+    .{ "key_length_swa", "attention.key_length_swa" },
+};
+
+/// `<arch>.<suffix>`, never a sub-namespace's (`<arch>.vision.<suffix>`).
+fn isArchKey(key: []const u8, suffix: []const u8) bool {
+    const dot = std.mem.indexOfScalar(u8, key, '.') orelse return false;
+    return std.mem.eql(u8, key[dot + 1 ..], suffix);
+}
+
 /// Stream-parse metadata.
 pub fn parseInfo(allocator: std.mem.Allocator, reader: *std.Io.Reader) Error!Info {
     var info: Info = .{};
@@ -84,9 +116,10 @@ pub fn parseInfo(allocator: std.mem.Allocator, reader: *std.Io.Reader) Error!Inf
         const key_buf = takeBytes(reader, @intCast(key_len)) catch return error.Truncated;
         const is_arch = std.mem.eql(u8, key_buf, "general.architecture");
         const is_split_count = std.mem.eql(u8, key_buf, "split.count");
-        // One dot: `<arch>.context_length`, never a sub-namespace's (`<arch>.vision.context_length`).
-        const is_ctx_len = std.mem.endsWith(u8, key_buf, ".context_length") and
-            std.mem.indexOfScalar(u8, key_buf, '.').? == key_buf.len - ".context_length".len;
+        var scalar: ?*u32 = null;
+        inline for (arch_scalars) |f| {
+            if (isArchKey(key_buf, f[1])) scalar = &@field(info, f[0]);
+        }
 
         const value_type = takeIntT(reader, u32) catch return error.Truncated;
 
@@ -99,8 +132,8 @@ pub fn parseInfo(allocator: std.mem.Allocator, reader: *std.Io.Reader) Error!Inf
             info.architecture = owned;
         } else if (is_split_count and isNumeric(value_type)) {
             info.split_count = @intFromFloat(std.math.clamp(try takeNumeric(reader, value_type), 1, std.math.maxInt(u32)));
-        } else if (is_ctx_len and isNumeric(value_type)) {
-            info.context_length = @intFromFloat(std.math.clamp(try takeNumeric(reader, value_type), 0, std.math.maxInt(u32)));
+        } else if (scalar != null and isNumeric(value_type)) {
+            scalar.?.* = @intFromFloat(std.math.clamp(try takeNumeric(reader, value_type), 0, std.math.maxInt(u32)));
         } else {
             try skipValue(reader, value_type);
         }
@@ -242,6 +275,7 @@ pub const Value = union(enum) {
     u32_v: u32,
     u64_v: u64,
     str_array: []const []const u8,
+    u32_array: []const u32,
 };
 
 pub const KV = struct { key: []const u8, value: Value };
@@ -299,6 +333,12 @@ pub fn buildHeaderWithTensors(allocator: std.mem.Allocator, kvs: []const KV, ten
                 try appendU64(&buf, allocator, arr.len);
                 for (arr) |s| try appendStr(&buf, allocator, s);
             },
+            .u32_array => |arr| {
+                try appendU32(&buf, allocator, TY_ARRAY);
+                try appendU32(&buf, allocator, TY_U32);
+                try appendU64(&buf, allocator, arr.len);
+                for (arr) |v| try appendU32(&buf, allocator, v);
+            },
         }
     }
     for (tensors) |t| {
@@ -342,6 +382,32 @@ test "the trained window is read from <arch>.context_length, not from a sub-name
     var none = try parseBytes(testing.allocator, bare);
     defer none.deinit(testing.allocator);
     try testing.expectEqual(@as(u32, 0), none.context_length);
+}
+
+test "parseInfo reads the <arch>. dimensions: scalars, a per-layer array as 0, head_dim like llama.cpp" {
+    // Bar: Gemma 4's sliding width differs (head_dim 0); without key_length it is embedding_length / head_count.
+    const bytes = try buildHeader(testing.allocator, &.{
+        .{ .key = "general.architecture", .value = .{ .str = "gemma4" } },
+        .{ .key = "gemma4.block_count", .value = .{ .u32_v = 42 } },
+        .{ .key = "gemma4.embedding_length", .value = .{ .u32_v = 2560 } },
+        .{ .key = "gemma4.attention.head_count", .value = .{ .u32_v = 8 } },
+        .{ .key = "gemma4.attention.head_count_kv", .value = .{ .u32_array = &.{ 2, 2, 1 } } },
+        .{ .key = "gemma4.vision.attention.head_count", .value = .{ .u32_v = 16 } },
+        .{ .key = "gemma4.attention.key_length", .value = .{ .u32_v = 512 } },
+        .{ .key = "gemma4.attention.key_length_swa", .value = .{ .u32_v = 256 } },
+    });
+    defer testing.allocator.free(bytes);
+    var info = try parseBytes(testing.allocator, bytes);
+    defer info.deinit(testing.allocator);
+    try testing.expectEqual(@as(u32, 42), info.block_count);
+    try testing.expectEqual(@as(u32, 2560), info.embedding_length);
+    try testing.expectEqual(@as(u32, 8), info.head_count);
+    try testing.expectEqual(@as(u32, 0), info.head_count_kv);
+    try testing.expectEqual(@as(u32, 0), info.headDim());
+    info.key_length_swa = 512;
+    try testing.expectEqual(@as(u32, 512), info.headDim());
+    info.key_length = 0;
+    try testing.expectEqual(@as(u32, 320), info.headDim());
 }
 
 test "parseInfo: split.count is read past the vocab's string array" {
