@@ -54,6 +54,8 @@ const sendErrorResponse = @import("../http/errors.zig").sendErrorResponse;
 const jsonEscape = @import("format.zig").jsonEscape;
 const effort_mod = @import("../chat/effort.zig");
 const resolveThinking = @import("../chat/reasoning/request.zig").resolveThinking;
+const generation = @import("generation_settings.zig");
+const sampling = @import("sampling.zig");
 
 /// Which backend serves this entry — surfaced as `meta.engine` in /v1/models
 /// so the app's engine-aware Settings UI never has to INFER it from
@@ -175,6 +177,20 @@ fn supportedParamsPart(has_chat: bool, has_reasoning: bool) []const u8 {
     ;
     if (!has_chat) return "";
     return if (has_reasoning) chat ++ ",\"reasoning_effort\"]" else chat ++ "]";
+}
+
+fn stubReasoningPart(allocator: std.mem.Allocator, io: std.Io, entry: *LoadedModel, levels: effort_mod.ReasoningLevels, arch_default: ?bool) ![]u8 {
+    const gen = sampling.requestProfile(io, entry);
+    const thinking = resolveThinking(gen, null, null, arch_default orelse false, -1);
+    const default: ?generation.Effort = if (arch_default == null and thinking.enable != resolveThinking(gen, null, null, true, -1).enable)
+        null
+    else if (!thinking.enable)
+        .none
+    else if (thinking.effort) |e|
+        levels.aliases.get(std.meta.stringToEnum(generation.Effort, e.effort.?).?)
+    else
+        levels.default;
+    return levels.jsonPart(allocator, default);
 }
 
 pub fn loadedSupportsVideo(entry: *const LoadedModel) bool {
@@ -415,8 +431,7 @@ pub fn renderModelEntry(
     // Capabilities. Encoder-only models advertise "embeddings"; chat models get
     // chat/tool_use/streaming/json_schema (gated on chat-template presence, the
     // same rule the loaded path uses) plus "vision" when a vision config is
-    // present. Reasoning/audio stay load-gated (they need the live template /
-    // encoder), so an unloaded stub may under-report those two.
+    // present. Cached reasoning levels require a known template; audio stays load-gated.
     const is_encoder_stub = std.mem.eql(u8, entry.arch_hint, "bert") or
         (sm.found and sm.is_encoder);
     // Decoder embedding stubs (issue #116): StubMeta's pooling signal
@@ -440,6 +455,9 @@ pub fn renderModelEntry(
     // Native media-gen stub (image/audio/video) — advertise the modality from
     // the discovery-peeked arch_hint so the app can find it before loading.
     const media_modality = media_mod.modalityFromType(entry.arch_hint);
+    const stub_chat = media_modality == null and !is_encoder_stub and
+        (is_gguf_stub or (sm.found and !sm.has_transcription and !sm.is_aligner and sm.has_chat));
+    const reasoning = if (stub_chat and !is_gguf_stub and !@import("../plugins/loader.zig").engineServes(entry.path)) sm.reasoning_levels else null;
     const caps_part: []const u8 = blk: {
         if (media_modality) |m| {
             // The music backend advertises "music" beside "audio" on the stub
@@ -476,13 +494,20 @@ pub fn renderModelEntry(
         }
         if (sm.has_vision) try add(allocator, &b, &n, "vision");
         if (stub_has_embedding) try add(allocator, &b, &n, "embeddings");
+        if (reasoning != null) try add(allocator, &b, &n, "reasoning");
         try b.append(allocator, ']');
         break :blk try b.toOwnedSlice(allocator);
     };
     defer allocator.free(caps_part);
 
-    const stub_chat = media_modality == null and !is_encoder_stub and
-        (is_gguf_stub or (sm.found and !sm.has_transcription and !sm.is_aligner and sm.has_chat));
+    var params: std.ArrayList(u8) = .empty;
+    defer params.deinit(allocator);
+    try params.appendSlice(allocator, supportedParamsPart(stub_chat, reasoning != null));
+    if (reasoning) |levels| {
+        const part = try stubReasoningPart(allocator, io, entry, levels, sm.reasoning_default_on);
+        defer allocator.free(part);
+        try params.appendSlice(allocator, part);
+    }
     // No number yet, no budget: an agent bakes nothing rather than a guess.
     const stub_budget: ?u64 = if (stub_chat) (if (stub_context) |n| n else null) else null;
     const facts = try row_facts.forEntry(allocator, io, entry, entry.arch_hint, stub_budget, mlxGgufClaims(io, entry));
@@ -547,7 +572,7 @@ pub fn renderModelEntry(
     defer allocator.free(id_json);
     return std.fmt.allocPrint(allocator,
         \\{{"id":{s},"object":"model","created":0,"owned_by":"mlx-serve","loaded":false,"state":"{s}","bytes_resident":0,"bytes_on_disk":{s}{s}{s}{s}{s}{s}{s}{s},"meta":{{{s}{s}{s}{s}"bytes_on_disk":{s}}}}}
-    , .{ id_json, state_str, bytes_on_disk_str, err_part, top_ctx_part, caps_part, supportedParamsPart(stub_chat, false), mods_part, stub_speech, facts, limit_meta, arch_part, engine_part, dims_part, bytes_on_disk_str });
+    , .{ id_json, state_str, bytes_on_disk_str, err_part, top_ctx_part, caps_part, params.items, mods_part, stub_speech, facts, limit_meta, arch_part, engine_part, dims_part, bytes_on_disk_str });
 }
 
 pub fn handleModels(
@@ -585,8 +610,9 @@ pub fn renderModelsBody(allocator: std.mem.Allocator, io: std.Io, lan_filtered: 
     defer ordered.deinit(allocator);
     var alias_buf: [std.fs.max_path_bytes]u8 = undefined;
     // Start the recheck here; the per-row alias/pin reads under the registry lock below ride the refreshed copy.
-    request_model.g_model_aliases.refreshNow(io);
     try refreshStubs(allocator, io, registry);
+    request_model.g_model_aliases.refreshNow(io);
+    sampling.g_generation_settings.refreshNow(io);
     {
         registry.mutex.lockUncancelable(io);
         defer registry.mutex.unlock(io);
@@ -1442,7 +1468,6 @@ test "an unloaded row carries its agent budget, media modality and engines" {
     var stub_tools = false;
     for ((cp.value.object.get("supported_parameters") orelse return error.TestMissingSupportedParameters).array.items) |p| stub_tools = stub_tools or std.mem.eql(u8, p.string, "tools");
     try testing.expect(stub_tools);
-    // Reasoning stays load-gated: the stub cannot know the template's effort vocabulary.
     try testing.expect(cp.value.object.get("reasoning_efforts") == null);
     try testing.expect(cp.value.object.get("reasoning_default") == null);
 
@@ -1892,4 +1917,81 @@ test "reasoning efforts: a loaded thinking row lists its distinct levels and the
     try fields(a, io, &ready, null, null);
     config.is_encoder_only = true;
     try fields(a, io, &ready, null, null);
+}
+
+test "reasoning metadata: ready and unloaded rows report distinct levels and the effective default" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const tpl = @embedFile("../../fixtures/qwen38_chat_template.jinja");
+    const Check = struct {
+        fn row(alloc: std.mem.Allocator, runtime_io: std.Io, entry: *LoadedModel, want: []const []const u8, default: ?[]const u8) !void {
+            const json = try renderModelEntry(alloc, runtime_io, entry, null);
+            defer alloc.free(json);
+            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+            defer parsed.deinit();
+            const obj = parsed.value.object;
+            if (want.len == 0) {
+                try testing.expect(obj.get("reasoning_efforts") == null);
+            } else {
+                const levels = (obj.get("reasoning_efforts") orelse return error.TestMissingReasoningEfforts).array.items;
+                try testing.expectEqual(want.len, levels.len);
+                for (want, levels) |w, v| try testing.expectEqualStrings(w, v.string);
+            }
+            if (default) |d| {
+                try testing.expectEqualStrings(d, (obj.get("reasoning_default") orelse return error.TestMissingReasoningDefault).string);
+            } else try testing.expect(obj.get("reasoning_default") == null);
+        }
+    };
+    const saved_gen = @import("sampling.zig").g_generation_settings.settings;
+    @import("sampling.zig").g_generation_settings.settings = .{};
+    defer {
+        @import("sampling.zig").g_generation_settings.settings.deinit();
+        @import("sampling.zig").g_generation_settings.settings = saved_gen;
+    }
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"qwen3_5\",\"max_position_embeddings\":32768}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "chat_template.jinja", .data = tpl });
+    try tmp.dir.writeFile(io, .{ .sub_path = "generation_config.json", .data = "{\"default_chat_template_kwargs\":{\"enable_thinking\":true}}" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const reg = try ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    const stub = try reg.registerStubWithArch("m", path, 0, "qwen3_5");
+    try refreshStubs(a, io, reg);
+
+    var cfg = model_mod.ModelConfig{ .model_type = "qwen3_5", .max_position_embeddings = 32768, .gen_enable_thinking = true };
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    var ready = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "m", .path = path, .state = .ready, .config = &cfg, .chat_config = &chat_cfg, .refcount = std.atomic.Value(u32).init(0) });
+    const levels = &.{ "low", "medium", "xhigh" };
+    try Check.row(a, io, &ready, levels, "low");
+    try Check.row(a, io, stub, levels, "low");
+    try tmp.dir.deleteFile(io, "generation_config.json");
+    try refreshStubs(a, io, reg);
+    try Check.row(a, io, stub, levels, null);
+    cfg.gen_enable_thinking = false;
+    try Check.row(a, io, &ready, levels, "none");
+    cfg.gen_enable_thinking = true;
+
+    const rules = try std.fmt.allocPrint(a, "{{\"{s}\": {{\"generation_defaults\": {{\"reasoning_effort\": {{\"value\": \"high\"}}}}}}}}", .{path});
+    defer a.free(rules);
+    const saved = request_model.g_model_aliases.settings;
+    request_model.g_model_aliases.settings = try model_settings_mod.parse(a, rules);
+    defer {
+        request_model.g_model_aliases.settings.deinit();
+        request_model.g_model_aliases.settings = saved;
+    }
+    try Check.row(a, io, &ready, levels, "xhigh");
+    try Check.row(a, io, stub, levels, "xhigh");
+    chat_cfg.chat_template = @embedFile("../../fixtures/inkling2_chat_template.jinja");
+    try Check.row(a, io, &ready, &.{ "minimal", "low", "medium", "high", "max" }, "high");
+    chat_cfg.chat_template = "{{ messages }}";
+    try Check.row(a, io, &ready, &.{}, null);
+    chat_cfg.chat_template = tpl;
+    cfg.is_encoder_only = true;
+    try Check.row(a, io, &ready, &.{}, null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "[]" });
+    try refreshStubs(a, io, reg);
+    try Check.row(a, io, stub, &.{}, null);
 }
