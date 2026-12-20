@@ -30,6 +30,7 @@ const outside_quant = @import("../../sdk/quant/outside.zig");
 const moe_block = @import("../../sdk/bases/blocks/moe.zig");
 const MoeMlpWeights = @import("../../sdk/blocks/moe/weights.zig").MoeMlpWeights;
 const routed_weights = @import("../../sdk/weights/routed.zig");
+const streamed_weights = @import("../../sdk/weights/streamed.zig");
 
 pub const Trunk = struct {
     /// Borrowed: its owner (the plugin's model, or the engine's legacy shell) frees it after the trunk.
@@ -414,28 +415,15 @@ pub const Trunk = struct {
         return null;
     }
 
-    /// Materializes every non-null array in `groups` (plus `extra`) and settles the streamed expert slot pool so the
+    /// Materializes every non-null array in `groups` and settles the streamed expert slot pool so the
     /// next `fetch()` cannot overwrite still-unevaluated slot buffers. No-op when routed experts stay resident.
-    pub fn evalAndSettleStreamedGroups(self: *const Trunk, groups: []const []const mlx.mlx_array, extra: mlx.mlx_array) !void {
-        if (!self.hasStreamedExperts()) return;
-        const vec = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(vec);
-        var count: usize = 0;
-        for (groups) |slice| for (slice) |a| if (a.ctx != null) {
-            try mlx.check(mlx.mlx_vector_array_append_value(vec, a));
-            count += 1;
-        };
-        if (extra.ctx != null) {
-            try mlx.check(mlx.mlx_vector_array_append_value(vec, extra));
-            count += 1;
-        }
-        if (count > 0) try mlx.check(mlx.mlx_eval(vec));
-        if (self.streamed_routed) |r| try r.settle();
+    pub fn evalAndSettleStreamedGroups(self: *const Trunk, groups: []const []const mlx.mlx_array) !void {
+        if (self.streamed_routed) |r| try streamed_weights.evalAndSettle(r, groups);
     }
 
     /// Materializes `arrays` and settles the streamed expert slot pool. No-op when routed experts stay resident.
     pub fn evalAndSettleStreamed(self: *const Trunk, arrays: []const mlx.mlx_array) !void {
-        return self.evalAndSettleStreamedGroups(&.{arrays}, .{ .ctx = null });
+        return self.evalAndSettleStreamedGroups(&.{arrays});
     }
 
     pub fn actDtype(self: *const Trunk) mlx.mlx_dtype {
@@ -603,8 +591,8 @@ test "qwen4_exp evalAndSettleStreamed: materializes lazy graph and invokes strea
     const data = mlx.mlx_array_data_float32(lazy_sum) orelse return error.NoData;
     try testing.expectApproxEqAbs(@as(f32, 5.5), data[0], 1e-6);
 
-    // Resident trunk (`streamed_moes.len == 0`) is a clean no-op.
-    t.streamed_moes = &.{};
+    // Resident trunk (`streamed_routed == null`) is a clean no-op.
+    t.streamed_routed = null;
     try t.evalAndSettleStreamed(&.{lazy_sum});
     try testing.expectEqual(@as(usize, 1), State.settled);
 }

@@ -293,7 +293,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         if (config.of(ctx.parsed).expert_quant) return error.Qwen4OutsideStreamedExperts;
         const stream_s: mlx.mlx_stream = if (ctx.stream.ctx != null) .{ .ctx = ctx.stream.ctx } else mlx.gpuStream();
         m.cfg.stream_experts_override = st;
-        m.experts = try streamed.Streamed.forLoad(gpa, ctx, m.cfg.num_experts, stream_s);
+        m.experts = try streamed.Streamed.openPack(gpa, ctx.model_dir.slice(), stream_s, st.slotRows(m.cfg.num_experts));
     };
     errdefer if (m.experts) |*x| x.close();
     const w8a8_wanted = prompt_int8.requested(config.of(ctx.parsed), ctx.settings_json.slice());

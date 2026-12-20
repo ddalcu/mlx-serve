@@ -516,10 +516,12 @@ pub fn forwardRowAxisVerify(
         if (row_ns) |ns| ns[0] += ple_ns;
     }
     if (self.hasStreamedExperts()) {
-        try self.evalAndSettleStreamedGroups(
-            &.{ out_logits[0..token_rows.len], out_last[0..token_rows.len], out_all[0..token_rows.len] },
-            self.verify_joined_logits,
-        );
+        try self.evalAndSettleStreamedGroups(&.{
+            out_logits[0..token_rows.len],
+            out_last[0..token_rows.len],
+            out_all[0..token_rows.len],
+            &.{self.verify_joined_logits},
+        });
     }
     if (rollback_out) |out| {
         @memcpy(out[0..n_rollback], rollback[0..n_rollback]);

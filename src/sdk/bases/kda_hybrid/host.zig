@@ -7,6 +7,7 @@ const abi = @import("../../../abi/plugin.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const quant_abi = @import("../../../abi/quant.zig");
 const Layout = @import("../../quant/layout.zig").Layout;
+const bases_run = @import("../run.zig");
 const streamed = @import("../../weights/streamed.zig");
 const trunk = @import("trunk.zig");
 
@@ -119,16 +120,13 @@ pub fn finish(m: *Model, f: *const abi.Forward, hidden: Array, out: *abi.Forward
     out.logits = .{ .ctx = rows.ctx };
 }
 
-/// Frees what a failed forward left in `out`.
-pub const clear = streamed.clearForwardOut;
-
 /// One slot's rows through `fwd.hidden` (a table forward module), its head and captures into `out`.
 pub fn forwardOne(comptime name: []const u8, comptime fwd: type, m: *Model, ops: *const abi.CacheOps, f: *const abi.Forward, out: *abi.ForwardOut) abi.Verdict {
     if (f.caches.len != 1 or f.positions.len != 1) return abi.Verdict.refuse(.unsupported, name ++ ": one slot's rows at a time");
     if (f.capture_layers.len > 0 and out.captured == null) return abi.Verdict.refuse(.failed, name ++ ": capture layers without an output");
     if (f.media.ctx != null and !@hasField(fwd.Step, "media")) return abi.Verdict.refuse(.unsupported, name ++ ": no media rows");
     one(fwd, m, ops, f, out) catch |e| {
-        clear(out, f.capture_layers.len);
+        bases_run.clearForwardOut(out, f.capture_layers.len);
         return abi.Verdict.named(.failed, @errorName(e));
     };
     return .ok;

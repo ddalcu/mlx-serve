@@ -7,6 +7,7 @@
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const plugin_abi = @import("../../abi/plugin.zig");
+const bases_run = @import("../bases/run.zig");
 const err_name = @import("../util/err_name.zig");
 
 /// The stream reads into Metal buffers and waits on MTLSharedEvents: built on macOS only.
@@ -137,43 +138,30 @@ pub const Streamed = struct {
     }
 };
 
-/// Frees what a failed forward left in `out`.
-pub fn clearForwardOut(out: *plugin_abi.ForwardOut, captured: usize) void {
-    for ([_]*plugin_abi.Array{ &out.logits, &out.hidden }) |a| if (a.ctx != null) {
-        _ = mlx.mlx_array_free(.{ .ctx = a.ctx });
-        a.* = .{};
-    };
-    if (out.captured) |c| for (c[0..captured]) |*a| if (a.ctx != null) {
-        _ = mlx.mlx_array_free(.{ .ctx = a.ctx });
-        a.* = .{};
-    };
-}
-
-/// Evaluates every live output in `out` and settles `r` so the next forward cannot overwrite still-unevaluated slot buffers.
-pub fn settleOut(r: Routed, f: *const plugin_abi.Forward, out: *plugin_abi.ForwardOut) plugin_abi.Verdict {
-    settleOutInner(r, f, out) catch |e| {
-        clearForwardOut(out, f.capture_layers.len);
-        const last = err_name.last();
-        const cause = if (e == error.EngineFailed and last.len > 0) last else @errorName(e);
-        return plugin_abi.Verdict.named(.failed, cause);
-    };
-    return .ok;
-}
-
-fn settleOutInner(r: Routed, f: *const plugin_abi.Forward, out: *const plugin_abi.ForwardOut) !void {
+/// Materializes every non-null array in `groups` and settles `r` so the next `fetch()` cannot overwrite still-unevaluated slot buffers.
+pub fn evalAndSettle(r: Routed, groups: []const []const mlx.mlx_array) !void {
     const vec = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(vec);
     var count: usize = 0;
-    for ([_]plugin_abi.Array{ out.logits, out.hidden }) |a| if (a.ctx != null) {
-        try mlx.check(mlx.mlx_vector_array_append_value(vec, .{ .ctx = a.ctx }));
-        count += 1;
-    };
-    if (out.captured) |cap| for (cap[0..f.capture_layers.len]) |a| if (a.ctx != null) {
-        try mlx.check(mlx.mlx_vector_array_append_value(vec, .{ .ctx = a.ctx }));
+    for (groups) |slice| for (slice) |a| if (a.ctx != null) {
+        try mlx.check(mlx.mlx_vector_array_append_value(vec, a));
         count += 1;
     };
     if (count > 0) try mlx.check(mlx.mlx_eval(vec));
     try r.settle();
+}
+
+/// Evaluates every live output in `out` and settles `r` so the next forward cannot overwrite still-unevaluated slot buffers.
+pub fn settleOut(r: Routed, f: *const plugin_abi.Forward, out: *plugin_abi.ForwardOut) plugin_abi.Verdict {
+    comptime std.debug.assert(@sizeOf(plugin_abi.Array) == @sizeOf(mlx.mlx_array) and @alignOf(plugin_abi.Array) == @alignOf(mlx.mlx_array) and @offsetOf(plugin_abi.Array, "ctx") == @offsetOf(mlx.mlx_array, "ctx"));
+    const fixed = [_]mlx.mlx_array{ .{ .ctx = out.logits.ctx }, .{ .ctx = out.hidden.ctx } };
+    const cap: []const mlx.mlx_array = if (out.captured) |c| @as([*]const mlx.mlx_array, @ptrCast(c))[0..f.capture_layers.len] else &.{};
+    evalAndSettle(r, &.{ &fixed, cap }) catch |e| {
+        bases_run.clearForwardOut(out, f.capture_layers.len);
+        const last = err_name.last();
+        return plugin_abi.Verdict.named(.failed, if (e == error.EngineFailed and last.len > 0) last else @errorName(e));
+    };
+    return .ok;
 }
 
 // ── tests ──
@@ -218,7 +206,7 @@ test "streamed: settleOut evaluates outputs, settles routed slots, and clears Fo
     const f: plugin_abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .{}, .capture_layers = .of(&caps) };
     var cap_buf: [1]plugin_abi.Array = .{.{ .ctx = mlx.mlx_array_new_float(3.0).ctx }};
     var out: plugin_abi.ForwardOut = .{ .logits = .{ .ctx = lazy.ctx }, .hidden = .{ .ctx = mlx.mlx_array_new_float(2.0).ctx }, .captured = &cap_buf };
-    defer clearForwardOut(&out, 1);
+    defer bases_run.clearForwardOut(&out, 1);
     try std.testing.expect(!mlx.arrayIsAvailable(lazy));
     State.settled = 0;
     State.fail = false;
