@@ -2904,7 +2904,6 @@
 "The new track will be exactly as long as this clip." = "新曲目的时长将与该片段完全一致。";
 "10 seconds to 10 minutes. The new track will be the same length." = "10 秒至 10 分钟。新曲目将保持相同长度。";
 "Limit" = "上限";
-"Random" = "随机";
 "Candidates per step, 1–1000. Default 50." = "每步候选数，1–1000。默认 50。";
 "Best for editable songs (score + vocals)" = "最适合可编辑歌曲（乐谱 + 人声）";
 "Best for multilingual songs from tags (Apache-2.0)" = "最适合按标签生成多语言歌曲（Apache-2.0）";
