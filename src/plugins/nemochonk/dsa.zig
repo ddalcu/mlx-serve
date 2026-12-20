@@ -208,18 +208,23 @@ fn attend(
             shared_topk.* = sc.out(idx);
         }
     }
-    if (use_sparse and t > 1) {
-        // Fused sparse MQA prefill: zero k_sel/v_sel/logits/probs materialization, reads packed `view_k` directly.
+    if (use_sparse) {
+        // Fused sparse MQA: zero k_sel/v_sel/logits/probs materialization, reads packed `view_k` directly.
+        // `t > 1` runs the blocked prefill kernel; `t == 1` runs the split+reduce decode kernel
+        // (each selected cache row read once — no `[k_top, hd]` gather + SDPA round-trip).
         if (h_kv != 1) return error.SparseMultiKvHeadUnsupported;
         const sel = shared_topk.* orelse return error.MissingSharedIndexerTopk;
         const q_bthd = try sc.reshape(q_raw, &.{ 1, t, h_q, hd });
-        const out_bthd = try kernels.dsaSparseMqaPrefill(sc, q_bthd, view_k, view_v, sel, @intCast(offset), sm_scale);
+        const out_bthd = if (t == 1)
+            try kernels.dsaSparseMqaDecode(sc, q_bthd, view_k, view_v, sel, @intCast(offset), sm_scale)
+        else
+            try kernels.dsaSparseMqaPrefill(sc, q_bthd, view_k, view_v, sel, @intCast(offset), sm_scale);
         return sc.reshape(out_bthd, &.{ 1, t, h_q * hd });
     }
 
     const q = try sc.transpose(try sc.reshape(q_raw, &.{ 1, t, h_q, hd }), &.{ 0, 2, 1, 3 });
     const k_all = if (spec.dsa_sharing == .full) try sc.slice(view_k, 3, 0, hd) else view_k;
-    const attn = if (!use_sparse) blk: {
+    const attn = blk: {
         const k_stride_aligned = spec.dsa_sharing != .full or @rem(hd + d_idx, 8) == 0;
         if (t > 1 and t_all == @as(c_int, @intCast(offset)) + t and k_stride_aligned) {
             if (try fusedSdpa256Prefill(sc.s, q, k_all, view_v, sm_scale, 0)) |fa| {
@@ -228,17 +233,6 @@ fn attend(
         }
         var a_raw = mlx.mlx_array_new();
         break :blk try sc.res(mlx.mlx_fast_scaled_dot_product_attention(&a_raw, q, k_all, view_v, sm_scale, if (t > 1) "causal" else "", none, none, false, sc.s), &a_raw);
-    } else blk: {
-        // Decode fast path (`t == 1`): gather `[1, h_kv, k_top, hd]` and attend with fused SDPA.
-        const k_top: c_int = @intCast(cfg.dsa_topk);
-        const sel = shared_topk.* orelse return error.MissingSharedIndexerTopk;
-        const idx_1d = try sc.reshape(sel, &.{k_top});
-        var ks_raw = mlx.mlx_array_new();
-        const k_sel = try sc.res(mlx.mlx_take_axis(&ks_raw, k_all, idx_1d, 2, sc.s), &ks_raw);
-        var vs_raw = mlx.mlx_array_new();
-        const v_sel = try sc.res(mlx.mlx_take_axis(&vs_raw, view_v, idx_1d, 2, sc.s), &vs_raw);
-        var a_raw = mlx.mlx_array_new();
-        break :blk try sc.res(mlx.mlx_fast_scaled_dot_product_attention(&a_raw, q, k_sel, v_sel, sm_scale, "", none, none, false, sc.s), &a_raw);
     };
 
     return sc.reshape(try sc.transpose(attn, &.{ 0, 2, 1, 3 }), &.{ 1, t, h_q * hd });

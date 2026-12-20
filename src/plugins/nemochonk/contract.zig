@@ -1523,6 +1523,119 @@ fn depthCompact(s: Shape) usize {
     return 4 + 4 + 1 + s.k / 512 + 5;
 }
 
+/// Shape: rows the query heads, n the queries, k the picks a query (K_top). Same cache, picks and sentinel
+/// convention as `Sparse`; the split decode kernel emits `SPLITS * NSG` un-normalized `(acc, m, z)` online-softmax
+/// partials per (query, head) — slot `sp * NSG + sg` walks picks `lo + sg`, `lo + sg + NSG`, … of split `sp`'s
+/// `[sp * chunk, min(K_top, sp * chunk + chunk))` slice, `chunk = ceil(K_top / SPLITS)`.
+const SparseDecSplit = struct {
+    pub const Params = struct {};
+    const SPLITS = 16;
+    const NSG = 4;
+    const HG = 4;
+    const SLOTS = SPLITS * NSG;
+    const KCOLS = Sparse.KCOLS;
+
+    pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
+        if (s.rows == 0 or s.n == 0 or s.k == 0) return null;
+        var g = metal.Geometry{ .grid = .{ NSG * 32, ci(((s.rows + HG - 1) / HG) * SPLITS), ci(s.n) }, .tg = .{ NSG * 32, 1, 1 } };
+        g.out(&.{ ci(s.n * s.rows), SLOTS, HD }, .float32);
+        g.out(&.{ ci(s.n * s.rows), SLOTS }, .float32);
+        g.out(&.{ ci(s.n * s.rows), SLOTS }, .float32);
+        g.dtype("T", act);
+        g.int("D", HD);
+        g.int("HG", HG);
+        g.int("NSG", NSG);
+        g.int("SPLITS", SPLITS);
+        return g;
+    }
+
+    fn cached(s: Shape) usize {
+        return Sparse.cached(s);
+    }
+
+    fn poN(s: Shape) usize {
+        return s.n * s.rows * SLOTS * HD;
+    }
+
+    fn mlN(s: Shape) usize {
+        return s.n * s.rows * SLOTS;
+    }
+
+    const outs = [_]spec.Part{ .{ .elem = .f32, .count = poN }, .{ .elem = .f32, .count = mlN }, .{ .elem = .f32, .count = mlN } };
+
+    pub fn fill(c: anytype, f: Fill, rng: std.Random) !void {
+        try Sparse.fill(c, f, rng);
+    }
+
+    pub fn count(_: Params, s: Shape) usize {
+        return poN(s) + 2 * mlN(s);
+    }
+
+    pub fn compute(c: anytype, out: []f64, mag: []f64, sum: Sum) !void {
+        const a = c.scratch();
+        const hq = c.shape.rows;
+        const t = c.shape.n;
+        const kt = c.shape.k;
+        const n = cached(c.shape);
+        const off = 2 * kt;
+        const chunk = (kt + SPLITS - 1) / SPLITS;
+        const keys = try a.alloc(att.Key, kt);
+        defer a.free(keys);
+        const ends = try a.alloc(usize, 1);
+        defer a.free(ends);
+        const zero = try a.alloc(f64, HD);
+        defer a.free(zero);
+        @memset(zero, 0);
+        const o = try a.alloc(f64, HD);
+        defer a.free(o);
+        const eo = try a.alloc(f64, HD);
+        defer a.free(eo);
+        const terms = try a.alloc(f64, HD);
+        defer a.free(terms);
+        const scale = spec.roundTo(.f32, spec.roundTo(.f32, c.in(5)[0]) * spec.roundTo(.f32, std.math.log2e));
+        const sim: att.Sim = if (sum.acc) |acc| .{ .acc = acc, .order = sum.order } else null;
+        const ml0 = poN(c.shape);
+        for (0..t) |tt| for (0..hq) |h| for (0..SLOTS) |slot| {
+            const sp = slot / NSG;
+            const sg = slot % NSG;
+            const lo = sp * chunk;
+            const hi = @min(kt, lo + chunk);
+            var cnt: usize = 0;
+            var p = lo + sg;
+            while (p < hi) : (p += NSG) {
+                const pf = c.in(3)[tt * kt + p];
+                const pos: usize = @intFromFloat(pf);
+                if (pos > off + tt or pos >= n) {
+                    keys[cnt] = .{ .s = -inf, .on = false, .v = zero };
+                } else {
+                    const qrow = c.in(0)[(tt * hq + h) * HD ..][0..HD];
+                    const d = att.dot(qrow, c.in(1)[pos * KCOLS ..][0..HD], scale, HD + 1, 2, sim, terms);
+                    keys[cnt] = .{ .s = d.v, .e = d.e, .v = c.in(2)[pos * HD ..][0..HD] };
+                }
+                cnt += 1;
+            }
+            ends[0] = cnt;
+            const r = att.online(.{ .base2 = true }, .{ .m = spec.roundTo(.f32, -3.0e38) }, keys[0..cnt], ends, o, eo);
+            const at = (tt * hq + h) * SLOTS * HD + slot * HD;
+            if (r.l == 0) {
+                @memset(o, 0);
+                @memset(eo, 0);
+            }
+            for (o, eo, 0..) |x, e, i| put(out, mag, at + i, .{ .v = x, .e = e });
+            const mb = ml0 + (tt * hq + h) * SLOTS + slot;
+            put(out, mag, mb, .{ .v = r.m, .e = r.em });
+            put(out, mag, mb + mlN(c.shape), .{ .v = r.l, .e = r.el });
+        };
+    }
+
+    pub fn shipped(c: anytype, sc: *Scope, o: *Outs) !void {
+        const r = (try kernels.dsaSparseMqaDecodeSplit(sc, c.args[0], c.args[1], c.args[2], c.args[3], @intFromFloat(c.in(4)[0]), @floatCast(c.in(5)[0]))) orelse return error.SparseMqaDecodeDeclined;
+        o.add(r.part_out);
+        o.add(r.part_m);
+        o.add(r.part_l);
+    }
+};
+
 // ── launches ──
 
 /// `m12`: the least M1 and M2 limit `kernel contract offline` compiled across the launch's shapes (both families
@@ -1558,6 +1671,7 @@ const lm_wide_l = launch("nemochonk_lm_head_bf16_f32_wide", &.{ "x", "w", "V_dim
 const idx_l = launch("nemochonk_dsa_indexer_scores", &.{ "q_idx", "k_full", "w_idx", "k_col_offset", "weights_scale", "offset" }, &.{"out"}, kernels.DSA_INDEXER_SCORES_SOURCE, kernels.MMA_HEADER, false, 2 * D_IDX * 40, 1024);
 // KVs: the larger of Ks [D][BK + 2] and Vs [BK][D + 2] in T (bf16), and pos_s [BK].
 const sparse_l = launch("nemochonk_dsa_sparse_mqa_prefill", &.{ "q", "k_full", "v_all", "sel_idx", "offset", "sm_scale" }, &.{"out"}, kernels.DSA_SPARSE_MQA_PREFILL_SOURCE, kernels.MMA_HEADER, false, 2 * HD * (Sparse.BK + 2) + 4 * Sparse.BK, 1024);
+const sparse_dec_l = launch("nemochonk_dsa_sparse_mqa_dec_split", &.{ "q", "k_full", "v_all", "sel_idx", "offset", "sm_scale" }, &.{ "part_out", "part_m", "part_l" }, kernels.DSA_SPARSE_MQA_DECODE_SPLIT_SOURCE, "", false, 0, 1024);
 
 fn recurSpec(comptime name: []const u8, served: []const Shape, tiles: [3]spec.Tile) spec.Spec {
     return .{ .name = name, .accum = .f32, .depth = host.depthOne, .out = .f32, .tiles = tiles, .served = served, .sums = .{ .exact = false } };
@@ -1693,6 +1807,17 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = HQ, .n = 16, .k = 64 }, .{ .rows = HQ, .n = 32, .k = 128 } },
         .sums = .{ .exact = false },
     });
+    try kit.add(set, SparseDecSplit, &sparse_dec_l, .{}, .{
+        .name = "nemochonk dsa_sparse_mqa_dec_split",
+        .accum = .f32,
+        .depth = host.depthOne,
+        .out = .f32,
+        .outs = &SparseDecSplit.outs,
+        .tiles = .{ .{ .size = 8 }, .{}, .{ .size = 32 } },
+        .served = &.{ .{ .rows = HQ, .n = 1, .k = 64 }, .{ .rows = HQ, .n = 2, .k = 100 } },
+        .sums = .{ .exact = false },
+        .nan = .{ .stated = "a slot with no valid pick writes acc = 0, m = -3e38, z = 0 — the merge stage weights it 0" },
+    });
 }
 
 // ── tests ──
@@ -1746,6 +1871,7 @@ test "kernel contract nemochonk: each declared launch is the shipped wrapper's, 
     try expectWrapper(LmHead(true), &lm_wide_l, .{}, .{ .rows = 24, .n = 1029, .k = HID });
     try expectWrapper(Indexer, &idx_l, .{}, .{ .rows = 16, .n = 80, .k = D_IDX });
     try expectWrapper(Sparse, &sparse_l, .{}, .{ .rows = HQ, .n = 16, .k = 64 });
+    try expectWrapper(SparseDecSplit, &sparse_dec_l, .{}, .{ .rows = HQ, .n = 1, .k = 64 });
 }
 
 test "nemochonk GDP contract models the dual-die interleaved prefill grid" {
@@ -1774,5 +1900,36 @@ test "nemochonk MXFP4 verify gather matches MLX for repeated and distinct expert
         const want = try a.dupe(u8, try c.rig.bytesOf(&.{ref}));
         defer a.free(want);
         try std.testing.expectEqualSlices(u8, want, try c.rig.bytesOf(o.a[0..o.n]));
+    }
+}
+
+test "nemochonk sparse-MQA decode: the fused answer matches the ops fallback, a declined gate still answers" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var c = kit.Case(SparseDecSplit).init(a, &sparse_dec_l, .{});
+    defer c.deinit();
+    try std.testing.expect(try c.prepare(.{ .rows = HQ, .n = 1, .k = 64 }, .random, 7));
+    var sc = Scope.init(a, c.rig.stream());
+    defer sc.deinit();
+    const off: c_int = @intFromFloat(c.in(4)[0]);
+    const scale: f32 = @floatCast(c.in(5)[0]);
+    const want = try a.dupe(u8, try c.rig.bytesOf(&.{try kernels.dsaSparseMqaDecodeOps(&sc, c.args[0], c.args[1], c.args[2], c.args[3], off, scale)}));
+    defer a.free(want);
+    // The fused split + shared merge answers within bf16 rounding of the gather + SDPA path.
+    const fused = try kernels.dsaSparseMqaDecode(&sc, c.args[0], c.args[1], c.args[2], c.args[3], off, scale);
+    const fb = try c.rig.bytesOf(&.{fused});
+    try std.testing.expectEqual(want.len, fb.len);
+    for (0..want.len / 2) |i| {
+        const d = @abs(spec.read(.bf16, fb, i) - spec.read(.bf16, want, i));
+        try std.testing.expect(d <= 0.05);
+    }
+    // A sel_idx dtype the gate declines (int64 is not uint32/int32) still answers — via the ops path.
+    const sel_i64 = try sc.astype(c.args[3], .int64);
+    try std.testing.expect((try kernels.dsaSparseMqaDecodeSplit(&sc, c.args[0], c.args[1], c.args[2], sel_i64, off, scale)) == null);
+    const fb2 = try c.rig.bytesOf(&.{try kernels.dsaSparseMqaDecode(&sc, c.args[0], c.args[1], c.args[2], sel_i64, off, scale)});
+    try std.testing.expectEqual(want.len, fb2.len);
+    for (0..want.len / 2) |i| {
+        const d = @abs(spec.read(.bf16, fb2, i) - spec.read(.bf16, want, i));
+        try std.testing.expect(d <= 0.05);
     }
 }

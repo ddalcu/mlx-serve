@@ -13,6 +13,7 @@ const std = @import("std");
 const device = @import("../../mlx/device.zig");
 const KernelCfgCache = @import("../../mlx/kernel_cache.zig").KernelCfgCache;
 const mlx = @import("../../mlx/ffi.zig");
+const dec_attn = @import("../../sdk/blocks/attention/dec_attn.zig");
 const Scope = @import("../../mlx/scope.zig").Scope;
 
 const Array = mlx.mlx_array;
@@ -1446,6 +1447,253 @@ pub fn dsaSparseMqaPrefill(
     const probs = try sc.res(mlx.mlx_softmax_axis(&sm_raw, logits_masked, -1, true, sc.s), &sm_raw);
     const out_f32 = try sc.reshape(try sc.matmul(probs, v_sel), &.{ 1, t_len, h_q, d });
     return if (q_dt == .float32) out_f32 else sc.astype(out_f32, q_dt);
+}
+
+/// Fused sparse-MQA decode split (sushi v1.11.1 `sushi_m5_sparse_mqa_split`): one threadgroup covers `HG`
+/// query heads over `K_top / SPLITS` selected keys; each of its `NSG` simdgroups strides that slice and
+/// carries every head in registers (each K/V row load serves the threadgroup's `HG` heads; the
+/// `ceil(H_q / HG)` head-group threadgroups reload the same picked rows — but no `take_axis` gather of
+/// `[K_top, D]` K/V is ever materialized). Per-key online softmax (base-2, same `sm_scale * log2e`
+/// folding as the prefill kernel) yields `(m, z, acc)` partials per (head, slot). The merge is the
+/// shared `msv_dec_attn_merge` kernel (`sdk/blocks/attention/dec_attn.zig:mergePartials`).
+pub const DSA_SPARSE_MQA_DECODE_SPLIT_SOURCE: [:0]const u8 =
+    \\constexpr int DPL = D / 32;
+    \\constexpr int SLOTS = SPLITS * NSG;
+    \\const int tid = int(thread_position_in_threadgroup.x);
+    \\const int tg = int(threadgroup_position_in_grid.y);
+    \\const int t = int(threadgroup_position_in_grid.z);
+    \\const int lane = tid & 31;
+    \\const int sg = tid >> 5;
+    \\const int sp = tg % SPLITS;
+    \\const int hg = tg / SPLITS;
+    \\const int Hq = q_shape[2];
+    \\const int T_all = k_full_shape[2];
+    \\const int K_top = sel_idx_shape[1];
+    \\const int max_pos = offset + t;
+    \\const float scale_log2e = sm_scale * 1.44269504088896340736f;
+    \\const int chunk = (K_top + SPLITS - 1) / SPLITS;
+    \\const int lo = sp * chunk;
+    \\const int hi = metal::min(K_top, lo + chunk);
+    \\
+    \\const long q_s1 = q_strides[1];
+    \\const long q_s2 = q_strides[2];
+    \\const long k_s2 = k_full_strides[2];
+    \\const long v_s2 = v_all_strides[2];
+    \\const long sel_s0 = sel_idx_strides[0];
+    \\const long sel_s1 = sel_idx_strides[1];
+    \\
+    \\float qf[HG][DPL];
+    \\for (int r = 0; r < HG; ++r) {
+    \\  const int h = hg * HG + r;
+    \\  if (h < Hq) {
+    \\    const long qb = long(t) * q_s1 + long(h) * q_s2;
+    \\    for (int i = 0; i < DPL; ++i) qf[r][i] = float(q[qb + lane + 32 * i]);
+    \\  } else {
+    \\    for (int i = 0; i < DPL; ++i) qf[r][i] = 0.0f;
+    \\  }
+    \\}
+    \\
+    \\float acc[HG][DPL];
+    \\float m[HG], z[HG];
+    \\for (int r = 0; r < HG; ++r) {
+    \\  for (int i = 0; i < DPL; ++i) acc[r][i] = 0.0f;
+    \\  m[r] = -3.0e38f;
+    \\  z[r] = 0.0f;
+    \\}
+    \\
+    \\for (int p = lo + sg; p < hi; p += NSG) {
+    \\  const long raw_p = long(sel_idx[long(t) * sel_s0 + long(p) * sel_s1]);
+    \\  if (raw_p < 0 || raw_p > long(max_pos) || raw_p >= long(T_all)) continue;
+    \\  const long kb = raw_p * k_s2;
+    \\  float k[DPL];
+    \\  for (int i = 0; i < DPL; ++i) k[i] = float(k_full[kb + lane + 32 * i]);
+    \\  float resc[HG], wgt[HG];
+    \\  for (int r = 0; r < HG; ++r) {
+    \\    float dotp = 0.0f;
+    \\    for (int i = 0; i < DPL; ++i) dotp = fma(qf[r][i], k[i], dotp);
+    \\    const float s = simd_sum(dotp) * scale_log2e;
+    \\    const float m_new = metal::max(s, m[r]);
+    \\    resc[r] = (z[r] > 0.0f) ? metal::exp2(m[r] - m_new) : 0.0f;
+    \\    wgt[r] = metal::exp2(s - m_new);
+    \\    z[r] = z[r] * resc[r] + wgt[r];
+    \\    m[r] = m_new;
+    \\  }
+    \\  const long vb = raw_p * v_s2;
+    \\  for (int i = 0; i < DPL; ++i) {
+    \\    const float vv = float(v_all[vb + lane + 32 * i]);
+    \\    for (int r = 0; r < HG; ++r) acc[r][i] = fma(acc[r][i], resc[r], wgt[r] * vv);
+    \\  }
+    \\}
+    \\
+    \\const int slot = sp * NSG + sg;
+    \\for (int r = 0; r < HG; ++r) {
+    \\  const int h = hg * HG + r;
+    \\  if (h >= Hq) break;
+    \\  const long ob = ((long(t) * long(Hq) + long(h)) * long(SLOTS) + long(slot)) * long(D);
+    \\  for (int i = 0; i < DPL; ++i) part_out[ob + lane + 32 * i] = acc[r][i];
+    \\  if (lane == 0) {
+    \\    const long mb = (long(t) * long(Hq) + long(h)) * long(SLOTS) + long(slot);
+    \\    part_m[mb] = m[r];
+    \\    part_l[mb] = z[r];
+    \\  }
+    \\}
+;
+
+fn getDsaSparseMqaDecodeSplitKernel() !mlx.mlx_fast_metal_kernel {
+    const Cache = struct {
+        var kernel: ?mlx.mlx_fast_metal_kernel = null;
+    };
+    if (Cache.kernel) |k| return k;
+    const in_names = [_][*:0]const u8{ "q", "k_full", "v_all", "sel_idx", "offset", "sm_scale" };
+    const out_names = [_][*:0]const u8{ "part_out", "part_m", "part_l" };
+    const k = try compileKernelEx("nemochonk_dsa_sparse_mqa_dec_split", &in_names, &out_names, DSA_SPARSE_MQA_DECODE_SPLIT_SOURCE, "", false);
+    Cache.kernel = k;
+    return k;
+}
+
+const dsa_dec_splits: c_int = 16;
+const dsa_dec_nsg: c_int = 4;
+const dsa_dec_hg: c_int = 4;
+const DsaSparseDecKey = struct { t_len: c_int, h_q: c_int, d: c_int, dt: mlx.mlx_dtype };
+var dsa_dec_split_cfgs = KernelCfgCache(DsaSparseDecKey, 1, 8){};
+
+pub const DsaSparseDecParts = struct {
+    part_out: Array,
+    part_m: Array,
+    part_l: Array,
+};
+
+/// Split phase: `q` `[1, T, H_q, D]`, `k_full` `[1, 1, T_all, D_k_total]`, `v_all` `[1, 1, T_all, D]`,
+/// `sel_idx` `[T, K_top]` uint32/int32 -> `part_out` `[T * H_q, SPLITS * NSG, D]` f32 +
+/// `part_m`/`part_l` `[T * H_q, SPLITS * NSG]` f32 (the `msv_dec_attn_merge` partials layout), or null
+/// when the fused path declines.
+pub fn dsaSparseMqaDecodeSplit(
+    sc: *Scope,
+    q: Array,
+    k_full: Array,
+    v_all: Array,
+    sel_idx: Array,
+    offset: c_int,
+    sm_scale: f32,
+) !?DsaSparseDecParts {
+    const qsh = mlx.getShape(q); // [1, T, H_q, D]
+    const ksh = mlx.getShape(k_full); // [1, 1, T_all, D_k_total]
+    const t_len = qsh[1];
+    const h_q = qsh[2];
+    const d = qsh[3];
+    const q_dt = mlx.mlx_array_dtype(q);
+    const idx_dt = mlx.mlx_array_dtype(sel_idx);
+
+    if (!(useMetal(sc.s) and qsh.len == 4 and ksh.len == 4 and t_len > 0 and h_q >= 1 and d >= 32 and @rem(d, 32) == 0 and d <= 256 and
+        ksh[1] == 1 and ksh[3] >= d and
+        (q_dt == .bfloat16 or q_dt == .float32) and mlx.mlx_array_dtype(k_full) == q_dt and
+        mlx.mlx_array_dtype(v_all) == q_dt and (idx_dt == .uint32 or idx_dt == .int32) and
+        mlx.mlx_array_size(sel_idx) % @as(usize, @intCast(t_len)) == 0)) return null;
+
+    const k_top: c_int = @intCast(mlx.mlx_array_size(sel_idx) / @as(usize, @intCast(t_len)));
+    if (k_top <= 0) return null;
+
+    // The kernel reads `sel_idx` as `[T, K_top]`; callers may pass `[K_top]` for `T == 1`.
+    const ssh = mlx.getShape(sel_idx);
+    const sel_2d = if (ssh.len == 2 and ssh[0] == t_len) sel_idx else try sc.reshape(sel_idx, &.{ t_len, k_top });
+
+    const slots: c_int = dsa_dec_splits * dsa_dec_nsg;
+    const n_hg: c_int = @divTrunc(h_q + dsa_dec_hg - 1, dsa_dec_hg);
+
+    const kern = try getDsaSparseMqaDecodeSplitKernel();
+    const cfg_key: DsaSparseDecKey = .{ .t_len = t_len, .h_q = h_q, .d = d, .dt = q_dt };
+    const cfg = if (dsa_dec_split_cfgs.get(cfg_key)) |hit| hit[0] else blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+
+        const po_shape = [_]c_int{ t_len * h_q, slots, d };
+        const ml_shape = [_]c_int{ t_len * h_q, slots };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &po_shape, 3, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &ml_shape, 2, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &ml_shape, 2, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, dsa_dec_nsg * 32, n_hg * dsa_dec_splits, t_len));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, dsa_dec_nsg * 32, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", q_dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "D", d));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HG", dsa_dec_hg));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "NSG", dsa_dec_nsg));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "SPLITS", dsa_dec_splits));
+        dsa_dec_split_cfgs.put(cfg_key, .{c});
+        break :blk c;
+    };
+
+    const off_arr = try sc.keep(mlx.mlx_array_new_int(offset));
+    const scale_arr = try sc.keep(mlx.mlx_array_new_float(sm_scale));
+    const ins = [_]Array{ q, k_full, v_all, sel_2d, off_arr, scale_arr };
+    const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, sc.s));
+    var po_raw = mlx.mlx_array_new();
+    const part_out = try sc.res(mlx.mlx_vector_array_get(&po_raw, ov, 0), &po_raw);
+    var m_raw = mlx.mlx_array_new();
+    const part_m = try sc.res(mlx.mlx_vector_array_get(&m_raw, ov, 1), &m_raw);
+    var l_raw = mlx.mlx_array_new();
+    const part_l = try sc.res(mlx.mlx_vector_array_get(&l_raw, ov, 2), &l_raw);
+    return .{ .part_out = part_out, .part_m = part_m, .part_l = part_l };
+}
+
+/// Gather + fused SDPA decode — the exact ops path `dsaSparseMqaDecode` runs when the fused kernels
+/// decline (`[1, T, H_q, D]` in `q`'s dtype).
+pub fn dsaSparseMqaDecodeOps(
+    sc: *Scope,
+    q: Array,
+    k_full: Array,
+    v_all: Array,
+    sel_idx: Array,
+    offset: c_int,
+    sm_scale: f32,
+) !Array {
+    _ = offset;
+    const qsh = mlx.getShape(q);
+    const ksh = mlx.getShape(k_full);
+    const t_len = qsh[1];
+    const h_q = qsh[2];
+    const d = qsh[3];
+    const t_all = ksh[2];
+    const k_top: c_int = @intCast(@divExact(mlx.mlx_array_size(sel_idx), @as(usize, @intCast(t_len))));
+    const k_all = if (ksh[3] == d) k_full else try sc.slice(k_full, 3, 0, d);
+    const k_2d = try sc.reshape(k_all, &.{ t_all, d });
+    const v_2d = try sc.reshape(v_all, &.{ t_all, d });
+    const sel_flat = try sc.reshape(sel_idx, &.{t_len * k_top});
+    var ks_raw = mlx.mlx_array_new();
+    const k_sel = try sc.reshape(try sc.res(mlx.mlx_take_axis(&ks_raw, k_2d, sel_flat, 0, sc.s), &ks_raw), &.{ t_len, 1, k_top, d });
+    var vs_raw = mlx.mlx_array_new();
+    const v_sel = try sc.reshape(try sc.res(mlx.mlx_take_axis(&vs_raw, v_2d, sel_flat, 0, sc.s), &vs_raw), &.{ t_len, 1, k_top, d });
+    const q_t = try sc.reshape(q, &.{ t_len, h_q, 1, d });
+    const none = Array{ .ctx = null };
+    var a_raw = mlx.mlx_array_new();
+    const attn = try sc.res(mlx.mlx_fast_scaled_dot_product_attention(&a_raw, q_t, k_sel, v_sel, sm_scale, "", none, none, false, sc.s), &a_raw);
+    return sc.reshape(attn, &.{ 1, t_len, h_q, d });
+}
+
+/// Fused sparse-MQA decode for `t == 1` (or batched single rows): a split dispatch plus the shared
+/// `msv_dec_attn_merge` replace the `take_axis` gather of `[K_top, D]` K/V + fused SDPA, so each
+/// selected cache row is read once. Falls back to the same gather + SDPA ops path when the fused
+/// kernels decline.
+/// - `q`: `[1, T, H_q, D]` bf16/f32; `sel_idx`: `[T, K_top]` uint32/int32.
+/// Returns `[1, T, H_q, D]` in `q`'s dtype.
+pub fn dsaSparseMqaDecode(
+    sc: *Scope,
+    q: Array,
+    k_full: Array,
+    v_all: Array,
+    sel_idx: Array,
+    offset: c_int,
+    sm_scale: f32,
+) !Array {
+    if (try dsaSparseMqaDecodeSplit(sc, q, k_full, v_all, sel_idx, offset, sm_scale)) |parts| {
+        const qsh = mlx.getShape(q);
+        const out_shape = [_]c_int{ 1, qsh[1], qsh[2], qsh[3] };
+        return sc.keep(try dec_attn.mergePartials(sc.s, parts.part_out, parts.part_m, parts.part_l, &out_shape, mlx.mlx_array_dtype(q)));
+    }
+    return dsaSparseMqaDecodeOps(sc, q, k_full, v_all, sel_idx, offset, sm_scale);
 }
 
 // ── 2. Fused Wide Residual Readout+RMSNorm and Write ──

@@ -114,6 +114,33 @@ pub fn attention(s: mlx.mlx_stream, q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.m
     return out;
 }
 
+/// Merge split online-softmax partials — `pacc` `[rows, NS, BDV]` f32, `pm`/`pl` `[rows, NS]` f32 —
+/// into `out` (`out_shape`, `out_dt`): `sum_s exp2(m_s - peak) * acc_s / sum_s l_s * exp2(m_s - peak)`,
+/// a slot whose `pl` is 0 contributing nothing. Exported for a caller with its own split kernel
+/// (nemochonk's sparse-MQA decode); the launched kernel is the same `msv_dec_attn_merge`.
+pub fn mergePartials(s: mlx.mlx_stream, pacc: mlx.mlx_array, pm: mlx.mlx_array, pl: mlx.mlx_array, out_shape: []const c_int, out_dt: mlx.mlx_dtype) !mlx.mlx_array {
+    if (merge_kernel == null) merge_kernel = try makeKernel("msv_dec_attn_merge", &.{ "pacc", "pm", "pl" }, &.{"out"}, MERGE_SOURCE, "");
+    const rows = mlx.getShape(pm)[0];
+    const bdv = mlx.getShape(pacc)[2];
+    const c = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, out_shape.ptr, @intCast(out_shape.len), out_dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, bdv, rows, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, bdv, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", out_dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "BDV", bdv));
+    const ins = [_]mlx.mlx_array{ pacc, pm, pl };
+    const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    var outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, merge_kernel.?, in_vec, c, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, outs, 0));
+    return out;
+}
+
 const testing = std.testing;
 
 fn randArr(rnd: std.Random, shape: []const c_int, dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {

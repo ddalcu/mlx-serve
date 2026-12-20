@@ -366,6 +366,9 @@ from Sushi commit 9fd0c37b. The INT8 NAX affine prefill kernels and hyper-connec
 in `src/plugins/deepseek_v41/kernels/{trunk_int8,trunk_int8_header,trunk_int8_quant,hc_mix_nax}.metal`
 and `src/sdk/blocks/moe/gather_qmm_int8_nax.zig` (with its kernels under `src/kernels/moe/gather_qmm_int8_*.metal`)
 are adapted from Sushi's `affine_int8_nax` and `sushi_hc_mix_nax` under the MIT License.
+The split online-softmax sparse-MQA decode kernel in `src/plugins/nemochonk/kernels.zig`
+(`DSA_SPARSE_MQA_DECODE_SPLIT_SOURCE`) is adapted from Sushi's `sushi_m5_sparse_mqa_split`
+(commit 39e65741) under the MIT License.
 The pure-Zig WebP decoder under `src/sdk/media/webp/` is ported from Sushi's `src/webp/` (commit
 d0f43cebd44fa2959d40ff488e9e54686ba2ad2b, test helper from 23df72355c23b47d494887734765d447cd2cb2b0).
 The macOS app ships Sushi's prebuilt `libsushi_engine.dylib` and `sushi.metallib`

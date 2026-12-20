@@ -36,8 +36,8 @@ at the top level over MXFP4 `switch_mlp` banks, the head as `language_model.mtp.
   5-in-1 fused dense input projection (`[wq|wk|wv|ix.wk|ix.weights_proj]`) at load time.
   Packs `[K, k_idx]` into `CacheOps.append` (`k_dim = head_dim + index_head_dim` on `.full` layers, `head_dim` on `.shared`/`.off`).
   Runs `sdk/blocks/attention/attn256.zig:fusedSdpa256Prefill` (or fused causal SDPA) when `T_all <= index_topk` or `sharing == .off`,
-  and zero-materialization tiled `kernels.dsaIndexerScores` + `kernels.dsaSparseMqaPrefill` past `index_topk` (keeping `t == 1`
-  `take_axis` + SDPA decode fast path).
+  and zero-materialization tiled `kernels.dsaIndexerScores` + `kernels.dsaSparseMqaPrefill` past `index_topk`, with the
+  split `kernels.dsaSparseMqaDecode` + the shared `msv_dec_attn_merge` at `t == 1` (no `[k_top, hd]` gather + SDPA round-trip).
 - **FFN & Shortcut Latent MoE (`moe.zig`)**: non-gated `clamped_relu2(z, 16.0) = relu(16 * tanh(z / 16))^2` (`kernels.clampedRelu2`).
   Shortcut router reads pre-mixer `shortcut_in` in FP32 with `score` (Nano) or `logit` (Flash) bias space; weights always use unbiased `sigmoid(logits)`.
 - **Dead-neuron compaction (`compact.zig`)**: where the dense banks leave the served context memory-bound (`LoadCtx.memoryBound`), an
@@ -45,7 +45,7 @@ at the top level over MXFP4 `switch_mlp` banks, the head as `language_model.mtp.
   (`weights.compactBanks`; an E8M0 NaN scale keeps it dense); elsewhere they stay dense, as compact costs a many-chat decode a
   third. A call reads them in place only where a dense layer does (`readsInPlace`); a wider one runs the sorted path over the
   routed experts, rebuilt dense per call: an in-place sum over 9-32 rows moves the final embedding 3%.
-- **Fused Metal Kernels (`kernels.zig`)**: `dsaSparseMqaPrefill`, `dsaIndexerScores`, `gdpConvSiluL2`, `gdpHouseholderPrefill`,
+- **Fused Metal Kernels (`kernels.zig`)**: `dsaSparseMqaPrefill`, `dsaSparseMqaDecode` (split + shared `dec_attn` merge), `dsaIndexerScores`, `gdpConvSiluL2`, `gdpHouseholderPrefill`,
   `gdpHouseholder`, `wideReadRms`, `wideWrite`, `clampedRelu2`, `rmsNormGatedPostStrided` / `rmsNormGatedPost`, and
   `lmHeadBf16F32` (reads `[V, K]` BF16 weights directly into FP32 logits without a 3.22 GB FP32 head copy), all with exact MLX-ops fallbacks.
 - **MTP (`mtp.zig`)**: implements `SpecHooks.head` (`abi.HeadHooks`) for in-checkpoint `mtp_*` speculative drafting
