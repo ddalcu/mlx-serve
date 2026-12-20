@@ -485,7 +485,18 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
     var cb_g = ops.Graph.init(self.allocator, self.s);
     defer cb_g.deinit();
     if (streamed_mw) |sm| {
-        if (try moe_block.fetchCallBank(sm, &cb_g, inds)) |cb| {
+        const sx = mlx.getShape(expert_x);
+        const next_logits: ?mlx.mlx_array = if (mw.streamed_layer) |li| blk: {
+            if (!sm.streamed.?.routed.lookahead or sx[0] * sx[1] > 8 or li + 1 >= self.moe_layers.len or qwen4Standin().moe_router) break :blk null;
+            break :blk switch (self.moe_layers[li + 1].mlp) {
+                .moe => |*next_mw| try self.moeRouterLogits(expert_x, next_mw),
+                .dense => null,
+            };
+        } else null;
+        defer if (next_logits) |nl| {
+            _ = mlx.mlx_array_free(nl);
+        };
+        if (try moe_block.fetchCallBankWith(sm, &cb_g, inds, next_logits)) |cb| {
             sw_mw = mw.*;
             sw_mw.switch_gate_w = cb.banks[0].w;
             sw_mw.switch_gate_s = cb.banks[0].s;

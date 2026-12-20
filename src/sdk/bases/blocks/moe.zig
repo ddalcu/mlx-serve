@@ -569,14 +569,33 @@ pub const CallBank = struct { banks: [3]Bank, inds: Array };
 /// Fetches a streamed trunk call's experts into a single compact bank owned by `g`; null when the distinct experts
 /// exceed one fetch (`routed.max_call_experts`) so the caller falls back to `forwardRoutedStreamed`.
 pub fn fetchCallBank(w: *const Moe.Weights, g: *Graph, inds: Array) !?CallBank {
+    return fetchCallBankWith(w, g, inds, null);
+}
+
+/// `fetchCallBank` with optional next-layer router logits evaluated alongside `inds` in one GPU barrier and forwarded
+/// to the streamed source for speculative next-layer lookahead.
+pub fn fetchCallBankWith(w: *const Moe.Weights, g: *Graph, inds: Array, next_logits: ?Array) !?CallBank {
     const st = &(w.streamed orelse return null);
     if (st.routed.math != .trunk) return null;
     if (w.gate.expert_scale.ctx != null or w.up.expert_scale.ctx != null) return error.StreamedExpertScales;
     if (mlx.mlx_array_size(inds) > routed.max_call_ids) return null;
-    const ids = try hostIds(g, inds);
+    const host_inds = try g.contiguous(try g.astype(inds, .uint32));
+    var scores: []const f32 = &.{};
+    if (next_logits) |nl| {
+        const sc = try g.contiguous(try g.astype(nl, .float32));
+        try ops.evalMany(&.{ host_inds, sc });
+        scores = (mlx.mlx_array_data_float32(sc) orelse return error.NoData)[0..mlx.mlx_array_size(sc)];
+    } else {
+        try mlx.check(mlx.mlx_array_eval(host_inds));
+    }
+    const n = mlx.mlx_array_size(host_inds);
+    if (n > routed.max_call_ids) return error.StreamedCallTooWide;
+    const src = (mlx.mlx_array_data_uint32(host_inds) orelse return error.NoData)[0..n];
+    const ids = try g.a.alloc(u16, n);
     defer g.a.free(ids);
+    for (ids, src) |*d, v| d.* = @intCast(v);
     if (ids.len == 0 or distinctCount(ids) > routed.max_call_experts) return null;
-    const sl = try fetchSlots(w, st, ids);
+    const sl = try fetchSlotsWith(w, st, ids, scores);
     const sh = ops.shape(inds);
     return try callBank(g, &sl, sh);
 }

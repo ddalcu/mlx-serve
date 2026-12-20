@@ -99,7 +99,8 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
 
         /// A bank whose records' parts live apart (`B.scatter`: an MLX pack's stacked tensors): every read goes part by
         /// part (`Bank.parts(layer, expert)`, a `B.Records.Part` per component); one record per id, and no read is
-        /// speculative, pre-read or direct (those are keyed by one file's record spans). Its `sidecar` is unread.
+        /// pre-read or direct (those are keyed by one file's record spans); scatter speculative lookahead reads part by
+        /// part when `opt.lookahead` is set. Its `sidecar` is unread.
         pub const scatter = @hasDecl(B, "scatter") and B.scatter;
         comptime {
             if (scatter and @hasField(Layer, "minis")) @compileError("expert stream: a scatter bank has one record per id");
@@ -1187,7 +1188,8 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                     }
                 }
                 if (opt.event != null and opt.lookahead == null) return error.InvalidOptions;
-                if (scatter and (opt.lookahead != null or opt.pool.direct)) return error.InvalidOptions;
+                if (scatter and (opt.pool.direct or opt.event != null)) return error.InvalidOptions;
+                if (scatter) if (opt.lookahead) |la| if (la.preread) return error.InvalidOptions;
                 if (opt.event) |ev| if (ev.watchdog_ms < 50 or ev.watchdog_ms > 60_000) return error.InvalidOptions;
                 const staging_bytes = if (opt.staging_from_bank) stagingBytes(bank) else opt.pool.staging_bytes;
                 var spec = opt.pool.spec;
@@ -1993,10 +1995,33 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             }
 
             /// Settles every record read ahead for this call that it did not claim,
-            /// then reads ahead the next layer's predicted records (keyed by offset).
+            /// then reads ahead the next layer's predicted records (keyed by offset or scatter parts).
             fn speculate(self: *Stream, r: *const Route, scores: []const f32) Error!void {
                 if (comptime multi_bank) return self.speculateBanks(r, scores);
                 const next = r.layer + 1;
+                if (comptime scatter) {
+                    var parts: [expert_lookahead.max_budget][n_components]B.Records.Part = undefined;
+                    var n: usize = 0;
+                    const scores_ok = scores.len > 0 and scores.len % self.bank.n_experts == 0 and scores.len / self.bank.n_experts <= expert_lookahead.max_rows;
+                    if (scores_ok and next < self.layers.len) {
+                        const sel = &self.selector.?;
+                        var chosen: [expert_lookahead.max_budget]u16 = undefined;
+                        var ranks: [expert_lookahead.max_budget]u8 = undefined;
+                        const n_pick = self.laCount(sel.budget);
+                        const picked = sel.selectWith(scores, &self.layers[next].policy, expert_lookahead.residentIn, chosen[0..n_pick], ranks[0..n_pick]);
+                        self.la_credit.spend(@intCast(picked.len -| self.la_base));
+                        if (comptime recording) if (self.recorder) |rec| rec.spec(r.rec, picked);
+                        for (picked) |e| {
+                            parts[n] = self.bank.parts(next, e);
+                            n += 1;
+                        }
+                        self.notePending(next, picked, ranks[0..picked.len], null);
+                    }
+                    const lens_layer: u32 = if (n > 0) next else r.layer;
+                    _ = B.Records.specStepScatter(self.pool, r.tag, parts[0..n], &self.layers[lens_layer].lens) catch
+                        return self.fail(error.SpecRefused);
+                    return;
+                }
                 var bases: [expert_lookahead.max_budget]i64 = undefined;
                 var n: usize = 0;
                 var len: u64 = 0;
