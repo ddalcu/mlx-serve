@@ -6,45 +6,10 @@
 
 const std = @import("std");
 const chat_mod = @import("../../chat/chat.zig");
+const appendJsonString = @import("../../../sdk/util/json_text.zig").appendJsonString;
+const jsonEscape = @import("../format.zig").jsonEscape;
 
-// ─── small json helpers (intentionally duplicated from server.zig to avoid
-// ─── a circular import; identical behavior) ──────────────────────────────
-
-/// Escape into a JSON string literal. Every string here is built from model
-/// bytes, and a token is a BPE fragment — see the same chokepoint in server.zig.
-pub fn jsonEscape(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
-    if (!std.unicode.utf8ValidateSlice(input)) {
-        const clean = try chat_mod.utf8Sanitize(allocator, input);
-        defer allocator.free(clean);
-        return jsonEscapeValid(allocator, clean);
-    }
-    return jsonEscapeValid(allocator, input);
-}
-
-fn jsonEscapeValid(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
-    var buf = std.ArrayList(u8).empty;
-    errdefer buf.deinit(allocator);
-    try buf.append(allocator, '"');
-    for (input) |c| {
-        switch (c) {
-            '"' => try buf.appendSlice(allocator, "\\\""),
-            '\\' => try buf.appendSlice(allocator, "\\\\"),
-            '\n' => try buf.appendSlice(allocator, "\\n"),
-            '\r' => try buf.appendSlice(allocator, "\\r"),
-            '\t' => try buf.appendSlice(allocator, "\\t"),
-            0x08 => try buf.appendSlice(allocator, "\\b"),
-            0x0C => try buf.appendSlice(allocator, "\\f"),
-            0...0x07, 0x0B, 0x0E...0x1F => {
-                var hex_buf: [8]u8 = undefined;
-                const s = try std.fmt.bufPrint(&hex_buf, "\\u{x:0>4}", .{c});
-                try buf.appendSlice(allocator, s);
-            },
-            else => try buf.append(allocator, c),
-        }
-    }
-    try buf.append(allocator, '"');
-    return try buf.toOwnedSlice(allocator);
-}
+// ─── small json helpers ──────────────────────────────────────────────────
 
 pub fn serializeJsonValue(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), value: std.json.Value) !void {
     switch (value) {
@@ -60,11 +25,7 @@ pub fn serializeJsonValue(allocator: std.mem.Allocator, buf: *std.ArrayList(u8),
             const s = std.fmt.bufPrint(&n, "{d}", .{f}) catch "0";
             try buf.appendSlice(allocator, s);
         },
-        .string => |s| {
-            const e = try jsonEscape(allocator, s);
-            defer allocator.free(e);
-            try buf.appendSlice(allocator, e);
-        },
+        .string => |s| try appendJsonString(allocator, buf, s),
         .array => |arr| {
             try buf.append(allocator, '[');
             for (arr.items, 0..) |item, i| {
@@ -80,9 +41,7 @@ pub fn serializeJsonValue(allocator: std.mem.Allocator, buf: *std.ArrayList(u8),
             while (iter.next()) |entry| {
                 if (!first) try buf.append(allocator, ',');
                 first = false;
-                const ek = try jsonEscape(allocator, entry.key_ptr.*);
-                defer allocator.free(ek);
-                try buf.appendSlice(allocator, ek);
+                try appendJsonString(allocator, buf, entry.key_ptr.*);
                 try buf.append(allocator, ':');
                 try serializeJsonValue(allocator, buf, entry.value_ptr.*);
             }
@@ -278,14 +237,10 @@ fn appendNestedFunctionTool(
     name: []const u8,
 ) !void {
     const desc = if (tool.get("description")) |v| (if (v == .string) v.string else "") else "";
-    const esc_n = try jsonEscape(allocator, name);
-    defer allocator.free(esc_n);
-    const esc_d = try jsonEscape(allocator, desc);
-    defer allocator.free(esc_d);
     try buf.appendSlice(allocator, "{\"type\":\"function\",\"function\":{\"name\":");
-    try buf.appendSlice(allocator, esc_n);
+    try appendJsonString(allocator, buf, name);
     try buf.appendSlice(allocator, ",\"description\":");
-    try buf.appendSlice(allocator, esc_d);
+    try appendJsonString(allocator, buf, desc);
     try buf.appendSlice(allocator, ",\"parameters\":");
     if (tool.get("parameters")) |params_val| {
         try serializeJsonValue(allocator, buf, params_val);
@@ -1273,6 +1228,33 @@ test "inputContainsFunctionCallOutput detects tool result items" {
     defer parsed.deinit();
     try testing.expect(inputContainsFunctionCallOutput(parsed.value));
     try testing.expect(!inputContainsFunctionCallOutput(.{ .string = "hi" }));
+}
+
+test "serializeJsonValue writes nested keys and strings without scratch allocations" {
+    const json =
+        \\{"a\"b":["x\\y",{"line\nbreak":"\u0008\u000c\u001b café"}]}
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    defer parsed.deinit();
+
+    var storage: [json.len]u8 = undefined;
+    var buf = std.ArrayList(u8).initBuffer(&storage);
+    try serializeJsonValue(testing.failing_allocator, &buf, parsed.value);
+    try testing.expectEqualStrings(json, buf.items);
+}
+
+test "appendNestedFunctionTool escapes the name and description in the output buffer" {
+    const tool = try std.json.parseFromSlice(std.json.Value, testing.allocator,
+        \\{"description":"use \"x\"\n","parameters":{"required":["x"]}}
+    , .{});
+    defer tool.deinit();
+    const want =
+        \\{"type":"function","function":{"name":"a\\b","description":"use \"x\"\n","parameters":{"required":["x"]}}}
+    ;
+    var storage: [want.len]u8 = undefined;
+    var buf = std.ArrayList(u8).initBuffer(&storage);
+    try appendNestedFunctionTool(testing.failing_allocator, &buf, tool.value.object, "a\\b");
+    try testing.expectEqualStrings(want, buf.items);
 }
 
 test "buildToolsJson nests Responses-shape into OpenAI-shape" {
