@@ -37,7 +37,7 @@ pub const MIN_ROWS = 1024;
 pub const threads = 256;
 pub const kernel = cuda.Kernel{
     .name = "msv_gemm_bf16_tn_swiglu",
-    .inputs = &.{ "x", "w", "silu" },
+    .inputs = &.{ "x", "w", "sigtab" },
     .outputs = &.{"y"},
     .body = kernelSource("kernels/linear/gemm_bf16_cuda_swiglu.cu"),
     .header = HEADER,
@@ -73,7 +73,7 @@ pub fn swiglu(g: *Graph, x: Array, w: Array) !?Array {
     const extra = @divFloor(rows + 255, 256) * 256 - rows;
     const tile: Tile = if (k > 4096 or n < 6144) .{ .raster = 0 } else if (extra * 50 > rows) .{ .bm = 128, .bn = 256 } else .{};
     const grid = tile.grid(rows, n) orelse return null;
-    const table = try @import("../mlp/swiglu_cuda.zig").siluTable(g.s, .bfloat16);
+    const table = try @import("../mlp/fused_activations.zig").sigmoidTableFor(g.s, .bfloat16);
     const out = try cuda.launchGraph(g, kernel, .{
         try g.reshape(x, &.{ rows, k }), try g.transpose(w, &.{ 1, 0 }), table,
     }, .{.{ .shape = shape[0..sh.len], .dtype = .bfloat16 }}, grid, .{ threads, 1, 1 }, &tile.args(n, k), "[embed] fused SwiGLU projection engaged: rows={d} N={d} K={d}\n", .{ rows, n, k });

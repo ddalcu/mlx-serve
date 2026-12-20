@@ -7,15 +7,14 @@ __device__ __forceinline__ unsigned smem_u32(const void *p) {
   return static_cast<unsigned>(__cvta_generic_to_shared(p));
 }
 
-__device__ __forceinline__ void cp_async16(unsigned dst, const void *src, bool pred) {
+template <bool hint>
+__device__ __forceinline__ void cp_async16(unsigned dst, const void *src, bool pred, unsigned long long pol) {
   int sz = pred ? 16 : 0;
-  asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(sz));
-}
-// cp.async with an L2 cache policy (createpolicy): keeps one operand resident while the other streams.
-__device__ __forceinline__ void cp_async16_hint(unsigned dst, const void *src, bool pred, unsigned long long pol) {
-  int sz = pred ? 16 : 0;
-  asm volatile("cp.async.cg.shared.global.L2::cache_hint.L2::128B [%0], [%1], 16, %2, %3;\n" ::"r"(dst), "l"(src), "r"(sz),
-               "l"(pol));
+  if constexpr (hint)
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint.L2::128B [%0], [%1], 16, %2, %3;\n"
+                 ::"r"(dst), "l"(src), "r"(sz), "l"(pol));
+  else
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(sz));
 }
 __device__ __forceinline__ unsigned long long policy_evict_last() {
   unsigned long long p;
@@ -53,7 +52,7 @@ template <int BM, int BN, int WARPS_M, int WARPS_N, int STAGES, int GROUP_N, int
 __device__ __forceinline__ void gemm_tn(const __nv_bfloat16 *__restrict__ x, const __nv_bfloat16 *__restrict__ w,
                                         __nv_bfloat16 *__restrict__ y, int M, int N, int K, size_t lda, size_t inc,
                                         int ldy, int tile, unsigned char *smem,
-                                        const __nv_bfloat16 *__restrict__ silu) {
+                                        const __nv_bfloat16 *__restrict__ sigtab) {
   constexpr int BK = 32, CH = BK / 8, KK = BK / 16;  // 16 B chunks per row, k16 steps per stage
   constexpr int NT = WARPS_M * WARPS_N * 32;
   constexpr int WM = BM / WARPS_M, WN = BN / WARPS_N;
@@ -107,11 +106,9 @@ __device__ __forceinline__ void gemm_tn(const __nv_bfloat16 *__restrict__ x, con
   }
 
   const int KT = K / BK;
-  unsigned long long pol_a = 0, pol_b = 0;
-  if (RASTER == 1) {
-    pol_a = policy_evict_last();
-    pol_b = policy_evict_first();
-  }
+  // A row group reuses activations while the weights stream through L2.
+  const auto pol_a = RASTER ? policy_evict_last() : 0;
+  const auto pol_b = RASTER ? policy_evict_first() : 0;
   const bool aligned = inc == 1 && lda % 8 == 0 &&
                        ((reinterpret_cast<size_t>(x) | reinterpret_cast<size_t>(w)) & 15) == 0;
   auto load_stage = [&](int kt, int slot) {
@@ -128,16 +125,11 @@ __device__ __forceinline__ void gemm_tn(const __nv_bfloat16 *__restrict__ x, con
           if (row >= BM) v = w[(size_t)(n0 + row - BM) * K + ko + col];
           else v = m0 + row < M ? x[(m0 + row) * lda + (ko + col) * inc] : __float2bfloat16(0.f);
         }
-      } else if (RASTER == 0) {
-#pragma unroll
-        for (int i = 0; i < A_CH; i++) cp_async16(s + a_dst[i], a_src[i] + ko, a_ok[i]);
-#pragma unroll
-        for (int i = 0; i < B_CH; i++) cp_async16(s + b_dst[i], b_src[i] + ko, true);
       } else {
 #pragma unroll
-        for (int i = 0; i < A_CH; i++) cp_async16_hint(s + a_dst[i], a_src[i] + ko, a_ok[i], pol_a);
+        for (int i = 0; i < A_CH; i++) cp_async16<RASTER>(s + a_dst[i], a_src[i] + ko, a_ok[i], pol_a);
 #pragma unroll
-        for (int i = 0; i < B_CH; i++) cp_async16_hint(s + b_dst[i], b_src[i] + ko, true, pol_b);
+        for (int i = 0; i < B_CH; i++) cp_async16<RASTER>(s + b_dst[i], b_src[i] + ko, true, pol_b);
       }
     }
     cp_commit();
@@ -149,14 +141,7 @@ __device__ __forceinline__ void gemm_tn(const __nv_bfloat16 *__restrict__ x, con
   const int a_row = wm * WM + (lane & 15), a_hi = lane >> 4;
   const int b_row = wn * WN + (lane & 7) + ((lane >> 4) << 3), b_hi = (lane >> 3) & 1;
 
-  float acc[FM][FN][4];
-#pragma unroll
-  for (int i = 0; i < FM; i++)
-#pragma unroll
-    for (int j = 0; j < FN; j++)
-#pragma unroll
-      for (int q = 0; q < 4; q++) acc[i][j][q] = 0.f;
-
+  float acc[FM][FN][4] = {};
   unsigned af[2][FM][4], bfr[2][FN][2];
   auto load_frags = [&](int buf, int slot, int kk) {
     unsigned s = sbase + slot * STAGE_BYTES;
@@ -213,11 +198,11 @@ __device__ __forceinline__ void gemm_tn(const __nv_bfloat16 *__restrict__ x, con
 #pragma unroll
       for (int pair = 0; pair < 2; ++pair) {
         const int q = 2 * pair;
-        const auto a = silu[__bfloat16_as_ushort(__float2bfloat16(acc[i][j][q]))];
-        const auto b = silu[__bfloat16_as_ushort(__float2bfloat16(acc[i][j][q + 1]))];
+        const auto gate = __floats2bfloat162_rn(acc[i][j][q], acc[i][j][q + 1]);
+        const auto sig = __halves2bfloat162(sigtab[__bfloat16_as_ushort(gate.x)], sigtab[__bfloat16_as_ushort(gate.y)]);
         const auto up = __floats2bfloat162_rn(acc[i][j + 1][q], acc[i][j + 1][q + 1]);
         *reinterpret_cast<__nv_bfloat162 *>(smem + (lrow + 8 * pair) * SROW + lcol * 2) =
-            __hmul2(__halves2bfloat162(a, b), up);
+            __hmul2(__hmul2(gate, sig), up);
       }
     }
   }

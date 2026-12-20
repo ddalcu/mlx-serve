@@ -47,7 +47,6 @@ test {
     _ = @import("sdk/blocks/linear/verify_qmm_test.zig");
     _ = @import("sdk/blocks/mlp/activations.zig");
     _ = @import("sdk/blocks/mlp/fused_activations_test.zig");
-    _ = @import("sdk/blocks/mlp/swiglu_cuda.zig");
     _ = @import("sdk/blocks/moe/decode_test.zig");
     _ = @import("sdk/blocks/moe/verify_kernels_test.zig");
     _ = @import("sdk/blocks/moe/gqmv_fp4_test.zig");

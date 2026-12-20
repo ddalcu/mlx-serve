@@ -248,8 +248,7 @@ const clamp_drops_nan: spec.Known = .{ .gate = .nonfinite, .finding = "metal::mi
 
 pub fn register(set: *kc.Set) !void {
     const a = set.a;
-    const gu = @import("swiglu_cuda.zig");
-    try kc.limits.checkCudaAll(a, .{ .name = gu.kernel.name, .threads = gu.threads, .min_sm = 120 }, 0);
+    try kc.limits.checkCudaAll(a, .{ .name = joined_launch.name, .threads = fa.joined_cuda_threads }, 0);
     try set.add(Gated, .init(a, &silu_launch, .silu, .bfloat16), gatedSpec("swiglu bf16", .bfloat16, chain_silu, null), null);
     try set.add(Gated, .init(a, &silu_launch, .silu, .float16), gatedSpec("swiglu f16", .float16, chain_silu, null), null);
     try set.add(Gated, .init(a, &clamp_launch, .clamp, .bfloat16), gatedSpec("swiglu_clamp bf16 (limit 10)", .bfloat16, "minimum, clip -> " ++ chain_silu, clamp_drops_nan), null);

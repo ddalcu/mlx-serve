@@ -27,8 +27,6 @@ pub const Kernel = struct {
     header: [:0]const u8 = "",
     contiguous: bool = true,
     shared_bytes: c_int = 0,
-    /// Optional template parameter for the first output's dtype.
-    dtype_arg: ?[*:0]const u8 = null,
     inputs: []const [*:0]const u8,
     outputs: []const [*:0]const u8,
 
@@ -109,7 +107,6 @@ fn apply(
     defer mlx.mlx_fast_cuda_kernel_config_free(config);
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(config, grid[0], grid[1], grid[2]));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(config, block[0], block[1], block[2]));
-    if (spec.dtype_arg) |name| try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(config, name, outputs[0].dtype));
     for (args) |arg| try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(config, arg[0], arg[1]));
     for (outputs) |out| try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(config, out.shape.ptr, out.shape.len, out.dtype));
 

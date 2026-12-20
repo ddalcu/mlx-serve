@@ -170,8 +170,7 @@ pub const Joined = struct {
     }
 
     /// Keep the original projection widths where CUDA's reduction can depend on them.
-    pub fn forward(j: *const Joined, g: *Graph, x: Array) !Array {
-        if (!j.interleave8) return j.lin.forward(g, x);
+    pub fn forwardInterleaved(j: *const Joined, g: *Graph, x: Array) !Array {
         const rows = mlx.mlx_array_size(x) / @as(usize, @intCast(ops.shape(j.lin.w)[0]));
         if ((rows > 8 and rows <= 64) or rows > 96) return j.lin.forward(g, x);
         // GEMV covers up to eight rows. cuBLAS also changes reduction at 65..96.
@@ -440,7 +439,7 @@ test "linear_cuda: short interleaved projections equal separate MLX matmuls acro
         defer t.deinit();
         const shape = [_]c_int{ bs[0], bs[1], 4096 };
         const x = if (bs[0] * bs[1] <= 9) try t.ones(&shape, .bfloat16) else try randn(&t, &shape, 54, .bfloat16, 1);
-        const y = try j.forward(&t, x);
+        const y = try j.forwardInterleaved(&t, x);
         for (parts, 0..) |w, i| {
             const want = try t.matmul(x, try t.transpose(w, &.{ 1, 0 }));
             try std.testing.expect(try bf16BitEqual(try j.part(&t, y, i), want, s));

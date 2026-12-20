@@ -465,3 +465,35 @@ test "the SwiGLU sigmoid table is MLX's sigmoid on the device that asks for it" 
         try testing.expect(same);
     };
 }
+
+test "swiglu_cuda: both joined layouts match the MLX chain for every finite bf16 and f16 gate" {
+    const ops = @import("../../../mlx/ops.zig");
+    const bf16BitEqual = @import("../../testing/parity.zig").bf16BitEqual;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    var prng = std.Random.DefaultPrng.init(0x7301);
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+        var g = ops.Graph.init(testing.allocator, s);
+        defer g.deinit();
+        const patterns = try g.adopt(try all16BitPatterns(s, dt, testing.allocator));
+        const inf: c_int = if (dt == .bfloat16) 0x7f80 else 0x7c00;
+        const gate = try g.sliceAxis(try g.reshape(patterns, &.{ 2, 0x8000 }), 1, 0, inf);
+        const up = try g.adopt(try gdnParityRand(prng.random(), ops.shape(gate), 0.5, dt, s));
+        const want = try g.mul(try g.mul(gate, try g.sigmoid(gate)), up);
+        const shape = [_]c_int{ -1, 8 };
+        const pairs = try g.concat(&.{ try g.reshape(gate, &shape), try g.reshape(up, &shape) }, 1);
+        const flat = try g.reshape(pairs, &.{-1});
+        const shifted = try g.sliceAxis(try g.padAxis(flat, 0, 1, 0), 0, 1, 4 * inf + 1);
+        const halves = try g.concat(&.{ gate, up }, 1);
+        for ([_]ops.Array{ flat, shifted }) |buf| {
+            const both = try g.reshape(buf, &.{ 2, 2 * inf });
+            const a = (try swigluJoined(s, halves)) orelse return error.SwigluJoinedDeclined;
+            defer _ = mlx.mlx_array_free(a);
+            const b = (try fused_activations.swigluJoinedLayout(s, both, .interleave8)) orelse return error.SwigluJoinedDeclined;
+            defer _ = mlx.mlx_array_free(b);
+            try testing.expect(try bf16BitEqual(a, want, s));
+            try testing.expect(try bf16BitEqual(b, want, s));
+        }
+    }
+}

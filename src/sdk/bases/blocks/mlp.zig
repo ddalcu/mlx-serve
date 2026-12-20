@@ -53,19 +53,20 @@ pub const SwiGlu = struct {
 
     pub fn partial(w: *const Weights, c: *Ctx, x: Array) !Array {
         const g = c.g;
+        if (w.gu.interleave8) {
+            const gemm = @import("../../blocks/linear/gemm_bf16_cuda.zig");
+            const act = try gemm.swiglu(g, x, w.gu.lin.w) orelse blk: {
+                const both = try w.gu.forwardInterleaved(g, x);
+                if (try fused_act.swigluJoinedLayout(g.s, both, .interleave8)) |y| break :blk try g.adopt(y);
+                break :blk try swiglu(g, try w.gu.part(g, both, 0), try w.gu.part(g, both, 1));
+            };
+            return w.down.forward(g, act);
+        }
         const joined = c.mode != .batched_rows and w.rows_joined and w.gu.built() and c.rows * c.slots <= FUSED_ROWS_MAX_M;
         var gate: Array = undefined;
         var up: Array = undefined;
-        if (w.gu.interleave8 or joined) {
-            if (w.gu.interleave8) {
-                const gemm = @import("../../blocks/linear/gemm_bf16_cuda.zig");
-                if (try gemm.swiglu(g, x, w.gu.lin.w)) |act| return w.down.forward(g, act);
-            }
-            const both = try w.gu.forward(g, x);
-            if (w.gu.interleave8) {
-                const rows = @import("../../blocks/mlp/swiglu_cuda.zig");
-                if (try rows.joined(g, both)) |act| return w.down.forward(g, act);
-            }
+        if (joined) {
+            const both = try w.gu.lin.forward(g, x);
             gate = try w.gu.part(g, both, 0);
             up = try w.gu.part(g, both, 1);
         } else {
