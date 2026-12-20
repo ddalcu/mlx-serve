@@ -123,6 +123,15 @@ final class MusicGenService: ObservableObject {
             let abc = request.score.trimmingCharacters(in: .whitespacesAndNewlines)
             if request.plan != .off, !abc.isEmpty { body["abc"] = abc }
         }
+        if request.model.supportsAceMusicScore {
+            let abc = request.score.trimmingCharacters(in: .whitespacesAndNewlines)
+            if request.task == .cover {
+                body["task"] = MusicTask.cover.rawValue
+                if !abc.isEmpty { body["abc"] = abc }
+            } else if request.useAbc {
+                body["use_abc"] = true
+            }
+        }
         if request.model.supportsSampling {
             if let v = request.cfgScale { body["cfg_scale"] = min(max(v, MusicModelPreset.cfgRange.lowerBound), MusicModelPreset.cfgRange.upperBound) }
             if let v = request.temperature { body["temperature"] = min(max(v, MusicModelPreset.temperatureRange.lowerBound), MusicModelPreset.temperatureRange.upperBound) }
@@ -149,6 +158,16 @@ final class MusicGenService: ObservableObject {
             lines.append("score: \(request.plan.rawValue)")
             if request.plan != .off, !request.score.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 lines.append("score_source: edited")
+            }
+        }
+        if request.model.supportsAceMusicScore {
+            if request.task == .cover {
+                lines.append("task: cover")
+                if !request.score.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    lines.append("score_source: edited")
+                }
+            } else if request.useAbc {
+                lines.append("use_abc: true")
             }
         }
         if request.model.supportsSteps, let steps = request.steps {
@@ -243,10 +262,15 @@ final class MusicGenService: ObservableObject {
             phase = .failed("\(request.task.label) needs a source audio file.")
             return
         }
+        if request.model.supportsAceMusicScore, request.task == .cover,
+           request.score.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            phase = .failed(L10n.text("Cover needs an ABC score."))
+            return
+        }
         // TEMPORARY migration (2026-08-22): a pack downloaded before cover mode
         // lacks fsq.safetensors; fetch just that file into the pack from the
         // same repo, then generate. Drop once installs have re-downloaded.
-        if let downloads, request.lanModelId == nil, request.task == .cover,
+        if let downloads, request.model.supportsSourceAudio, request.lanModelId == nil, request.task == .cover,
            let dir = ServerManager.resolveModelDir(repo: request.model.repo),
            Self.coverWeightsMissing(packDir: dir) {
             let repo = request.model.repo

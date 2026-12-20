@@ -293,6 +293,8 @@ struct MusicGenSettings: Codable, Equatable {
     /// YuE2's score plan and the hand-edited ABC (part of the draft).
     var plan: MusicPlan = .full
     var score: String = ""
+    /// ACE-Music: plan an intermediate ABC score before rendering.
+    var useAbc: Bool = false
     /// Advanced starts OPEN. Collapsed-by-default is why tempo, key, seed and
     /// steps read as missing features — they were one unlabeled chevron away.
     var showAdvanced: Bool = true
@@ -360,6 +362,7 @@ extension MusicGenSettings {
         if let v = try c.decodeIfPresent(Bool.self, forKey: .instrumental) { instrumental = v }
         if let v = try c.decodeIfPresent(MusicPlan.self, forKey: .plan) { plan = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .score) { score = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .useAbc) { useAbc = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .showAdvanced) { showAdvanced = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .prompt) { prompt = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .lyrics) { lyrics = v }

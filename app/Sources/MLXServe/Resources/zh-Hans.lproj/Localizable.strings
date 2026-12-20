@@ -2971,6 +2971,13 @@
 "Couldn't unload %@." = "无法卸载 %@。";
 "Couldn't unload %@: %@" = "无法卸载 %@：%@";
 "Skipped unloading %@ because they are currently serving requests. Wait for them to finish and retry." = "已跳过卸载 %@，因为它们当前正在处理请求。请等待其完成后重试。";
+"Renders a new arrangement from an ABC score: melody and harmony follow the score while the prompt and lyrics decide the style." = "根据 ABC 乐谱重新编曲：旋律与和声遵循乐谱，风格与歌词由提示决定。";
+"ABC score" = "ABC 乐谱";
+"Paste ABC notation (needs a K: header and at least one bar), or click Use last score." = "粘贴 ABC 记谱（需要 K: 头和至少一个小节），或点击“使用上一份乐谱”。";
+"Tempo, key and time signature default from the score headers unless overridden in Advanced options." = "除非在高级选项中覆盖，否则速度、调性和拍号默认取自乐谱头部。";
+"Plan ABC score before rendering" = "渲染前先规划 ABC 乐谱";
+"Writes an intermediate ABC score and saves it beside the WAV so you can edit and re-render in Cover mode." = "先生成一份中间 ABC 乐谱并保存在 WAV 旁边，方便在翻唱模式中编辑并重新渲染。";
+"Cover needs an ABC score." = "翻唱模式需要 ABC 乐谱。";
 "Agent Sandbox: the RAM its virtual machine is using." = "Agent 沙盒：其虚拟机正在使用的内存。";
 "Stop the Agent Sandbox. Its terminal sessions end; the next sandboxed command starts it again." = "停止 Agent 沙盒。其中的终端会话会结束；下一条沙盒命令会重新启动它。";
 "Start the Agent Sandbox." = "启动 Agent 沙盒。";
