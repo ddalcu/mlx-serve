@@ -125,4 +125,5 @@ test {
     _ = @import("sdk/weights/lora.zig");
     _ = @import("sdk/weights/glp.zig");
     _ = @import("sdk/weights/load.zig");
+    _ = @import("sdk/weights/dist_cut.zig");
 }
