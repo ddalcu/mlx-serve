@@ -921,7 +921,7 @@ test "qwen4_exp outside trunk: a whole prompt's axis positions match the engine'
     f.mrope.ctx = lazy.ctx;
     const refusal = q4.table.forward(t.m, &f, &out);
     try testing.expectEqual(.unsupported, refusal.code);
-    try testing.expectEqualStrings("qwen4_exp: M-RoPE needs the slot's position table", refusal.why.slice());
+    try testing.expectEqualStrings("qwen4_exp: the M-RoPE position table is not evaluated on the host", refusal.why.slice());
     try testing.expect(!mlx.arrayIsAvailable(lazy));
 
     try mlx.check(mlx.mlx_array_eval(lazy));

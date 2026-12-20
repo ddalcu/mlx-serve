@@ -406,7 +406,10 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     if (f.ids.ctx == null) for (f.tokens.slice()) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "qwen4_exp: token id past the vocabulary");
     // A nested trunk can see its caller's engine context. Only the engine's rank-five angles use it.
     const axes = if (f.mrope.ctx != null and (engineCtx().* == null or mlx.mlx_array_ndim(.{ .ctx = f.mrope.ctx }) != 5))
-        promptAxes(f) orelse return Verdict.refuse(.unsupported, "qwen4_exp: M-RoPE needs the slot's position table")
+        promptAxes(f) catch |e| return switch (e) {
+            error.AxesUnfit => Verdict.refuse(.unsupported, "qwen4_exp: M-RoPE needs the slot's position table"),
+            error.AxesNotEvaluated => Verdict.refuse(.unsupported, "qwen4_exp: the M-RoPE position table is not evaluated on the host"),
+        }
     else
         null;
     // The armed vector steers only a `+glp` request's forward; the engine's direct trunk calls carry plain rows.
@@ -452,19 +455,19 @@ fn shapeLogits(m: *Model, logits: Array, all: bool) !Array {
 }
 
 // Pooled QSA keys need positions at block starts, which a chunk's precomputed angles cannot supply.
-fn promptAxes(f: *const abi.Forward) ?[]const i32 {
-    if (f.mode != .prefill or (f.positions.len != 0 and f.positions.slice()[0] != 0)) return null;
+fn promptAxes(f: *const abi.Forward) error{ AxesUnfit, AxesNotEvaluated }![]const i32 {
+    if (f.mode != .prefill or (f.positions.len != 0 and f.positions.slice()[0] != 0)) return error.AxesUnfit;
     if (f.ids.ctx != null) {
         const ids = mlx.getShape(.{ .ctx = f.ids.ctx });
-        if (ids.len != 2 or ids[0] != 1 or ids[1] != f.rows) return null;
+        if (ids.len != 2 or ids[0] != 1 or ids[1] != f.rows) return error.AxesUnfit;
     }
     const a = Array{ .ctx = f.mrope.ctx };
     const shape = mlx.getShape(a);
-    if (mlx.mlx_array_dtype(a) != .int32 or shape.len != 2 or shape[0] != 3 or shape[1] != f.rows) return null;
-    const strides = mlx.arrayStridesIfAvailable(a) orelse return null;
-    if (strides[0] != f.rows or strides[1] != 1) return null;
-    const pos = (mlx.mlx_array_data_int32(a) orelse return null)[0 .. 3 * @as(usize, f.rows)];
-    for (pos) |v| if (v < 0 or v >= f.rows) return null;
+    if (mlx.mlx_array_dtype(a) != .int32 or shape.len != 2 or shape[0] != 3 or shape[1] != f.rows) return error.AxesUnfit;
+    const strides = mlx.arrayStridesIfAvailable(a) orelse return error.AxesNotEvaluated;
+    if (strides[0] != f.rows or strides[1] != 1) return error.AxesUnfit;
+    const pos = (mlx.mlx_array_data_int32(a) orelse return error.AxesNotEvaluated)[0 .. 3 * @as(usize, f.rows)];
+    for (pos) |v| if (v < 0 or v >= f.rows) return error.AxesUnfit;
     return pos;
 }
 
