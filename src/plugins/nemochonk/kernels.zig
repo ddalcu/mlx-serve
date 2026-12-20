@@ -14,6 +14,7 @@ const device = @import("../../mlx/device.zig");
 const KernelCfgCache = @import("../../mlx/kernel_cache.zig").KernelCfgCache;
 const mlx = @import("../../mlx/ffi.zig");
 const Scope = @import("../../mlx/scope.zig").Scope;
+const kernelSource = @import("../../mlx/kernels.zig").source;
 
 const Array = mlx.mlx_array;
 
@@ -39,7 +40,7 @@ const RmsNormGatedCfgKey = struct { t: c_int, h: c_int, dv: c_int, out_dt: mlx.m
 const LmHeadCfgKey = struct { m: c_int, v: c_int, k: c_int, x_dt: mlx.mlx_dtype };
 const MxUpCfgKey = struct { a0: c_int, n: c_int };
 
-const GdpGatesCfgKey = struct { t_len: c_int, h: c_int, khh: c_int };
+const GdpGatesCfgKey = struct { t_len: c_int, h: c_int, khh: c_int, floor: c_int };
 var gdp_conv_cfgs = KernelCfgCache(GdpConvCfgKey, 1, 8){};
 var gdp_gates_cfgs = KernelCfgCache(GdpGatesCfgKey, 1, 8){};
 var gdp_blk_cfgs = KernelCfgCache(GdpBlkCfgKey, 1, 8){};
@@ -604,7 +605,9 @@ pub fn gdpConvSiluL2(
     return .{ .q_hat = q_hat, .k_hat = k_hat, .v_act = v_act, .new_conv = new_conv };
 }
 
-// ── 1c. Fused GDP gate prep: g_decay = exp(max(-exp_a * softplus(decay + dt_bias), lb)), beta = sigmoid ──
+// ── 1c. Fused GDP gate prep: g_decay = exp(max(-exp_a * softplus(decay + dt_bias), floor)), beta = sigmoid ──
+
+pub const GDP_GATES = kernelSource("plugins/nemochonk/kernels/gdp_decode_header.metal");
 
 pub const GDP_GATES_SOURCE: [:0]const u8 =
     \\const uint idx = thread_position_in_grid.x;
@@ -614,19 +617,11 @@ pub const GDP_GATES_SOURCE: [:0]const u8 =
     \\const int t = int(idx) / PER_T;
     \\const int rem = int(idx) - t * PER_T;
     \\if (rem < H) {
-    \\  const long di = long(t) * decay_strides[1] + long(rem) * decay_strides[2];
-    \\  const float u = float(decay[di]) + dt_bias[rem];
-    \\  const float sp = (u <= 20.0f) ? metal::log1p(metal::exp(u)) : u;
-    \\  const float log_g = -(exp_a[rem] * sp);
-    \\  // `lb[0] <= -inf` is the "no bound" arm: fmax(NaN, x) would heal a NaN the reference keeps.
-    \\  const float ge = (lb[0] > -INFINITY) ? metal::max(log_g, lb[0]) : log_g;
-    \\  g_decay[long(t) * long(H) + long(rem)] = metal::exp(ge);
+    \\  const float x = float(decay[long(t) * decay_strides[1] + long(rem) * decay_strides[2]]);
+    \\  g_decay[long(t) * long(H) + long(rem)] = nc_decay(x, dt_bias[rem], exp_a[rem], as_type<float>(FLOOR));
     \\} else {
     \\  const int j = rem - H;
-    \\  const long bi = long(t) * beta_in_strides[1] + long(j) * beta_in_strides[2];
-    \\  const float x = float(beta_in[bi]);
-    \\  const float e = metal::exp(-metal::abs(x));
-    \\  beta_out[long(t) * long(H * Khh) + long(j)] = (x >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e));
+    \\  beta_out[long(t) * long(H * Khh) + long(j)] = nc_beta(float(beta_in[long(t) * beta_in_strides[1] + long(j) * beta_in_strides[2]]));
     \\}
 ;
 
@@ -635,87 +630,54 @@ fn getGdpGatesKernel() !mlx.mlx_fast_metal_kernel {
         var kernel: ?mlx.mlx_fast_metal_kernel = null;
     };
     if (Cache.kernel) |k| return k;
-    const in_names = [_][*:0]const u8{ "decay", "beta_in", "exp_a", "dt_bias", "lb" };
+    const in_names = [_][*:0]const u8{ "decay", "beta_in", "exp_a", "dt_bias" };
     const out_names = [_][*:0]const u8{ "g_decay", "beta_out" };
-    const k = try compileKernelEx("nemochonk_gdp_gates", &in_names, &out_names, GDP_GATES_SOURCE, "", false);
+    const k = try compileKernelEx("nemochonk_gdp_gates", &in_names, &out_names, GDP_GATES_SOURCE, GDP_GATES, false);
     Cache.kernel = k;
     return k;
 }
 
-pub const GdpGatesResult = struct {
-    /// `exp(max(-exp_a * softplus(decay + dt_bias), lb))`: `[1, T, H]` float32.
-    g_decay: Array,
-    /// `sigmoid(beta_in)`: `[1, T, H, Khh]` float32.
-    beta: Array,
-};
+/// `decay`: `[1, T, H]`, `beta`: `[1, T, H, Khh]`, both float32.
+pub const GdpGates = struct { decay: Array, beta: Array };
 
-/// Fused decay/beta gate prep (step 2 of `gdp.forward`): one launch for what was an ~11-op chain of tiny
-/// elementwise kernels per layer per step — pure dispatch overhead at T = 1. Reads `decay`/`beta_in` strided so
-/// the fused `in_proj` slices feed it without a copy. `lb` is a `[1]` float32 array; pass `-inf` for no bound.
-/// Returns null when Metal is unavailable or the geometry/dtypes do not fit; the caller keeps the op-chain path.
-pub fn gdpGates(
-    sc: *Scope,
-    decay: Array,
-    beta_in: Array,
-    exp_a: Array,
-    dt_bias: Array,
-    lb: Array,
-    h: c_int,
-    khh: c_int,
-) !?GdpGatesResult {
+/// Step 2 of `gdp.forward` in one launch instead of ~11 tiny elementwise ones; bit-equal to `gdp.gatesF32`.
+/// Reads `decay`/`beta_in` strided so the fused `in_proj` slices feed it without a copy. Null when Metal is
+/// unavailable or the shapes or dtypes don't fit; the caller then runs `gdp.gatesF32`.
+pub fn gdpGates(sc: *Scope, decay: Array, beta_in: Array, exp_a: Array, dt_bias: Array, floor: ?f32, h: c_int, khh: c_int) !?GdpGates {
     const dsh = mlx.getShape(decay);
     const bsh = mlx.getShape(beta_in);
-    const dt = mlx.mlx_array_dtype(decay);
-    const bt = mlx.mlx_array_dtype(beta_in);
-    const t_len = if (dsh.len == 3) dsh[1] else 0;
-    const supported = dt == .float32 or dt == .bfloat16 or dt == .float16;
-    const supported_b = bt == .float32 or bt == .bfloat16 or bt == .float16;
-    if (!useMetal(sc.s) or dsh.len != 3 or bsh.len != 3 or !supported or !supported_b or
-        dsh[0] != 1 or bsh[0] != 1 or bsh[1] != t_len or dsh[2] != h or bsh[2] != h * khh or
-        t_len <= 0 or h <= 0 or khh <= 0 or
-        mlx.mlx_array_dtype(exp_a) != .float32 or mlx.mlx_array_dtype(dt_bias) != .float32 or
-        mlx.mlx_array_dtype(lb) != .float32)
-    {
+    if (!useMetal(sc.s) or dsh.len != 3 or bsh.len != 3 or dsh[0] != 1 or bsh[0] != 1 or bsh[1] != dsh[1] or
+        dsh[2] != h or bsh[2] != h * khh or mlx.mlx_array_dtype(exp_a) != .float32 or mlx.mlx_array_dtype(dt_bias) != .float32)
         return null;
-    }
-    const hz: usize = @intCast(h);
-    if (mlx.mlx_array_size(exp_a) != hz or mlx.mlx_array_size(dt_bias) != hz or
-        mlx.mlx_array_size(lb) != 1) return null;
-
+    const t_len = dsh[1];
     const total: c_int = t_len * h * (1 + khh);
-    const tg: c_int = if (total < 256) total else 256;
-
     const kern = try getGdpGatesKernel();
-    const cfg_key: GdpGatesCfgKey = .{ .t_len = t_len, .h = h, .khh = khh };
+    const cfg_key: GdpGatesCfgKey = .{ .t_len = t_len, .h = h, .khh = khh, .floor = @bitCast(floor orelse -std.math.inf(f32)) };
     const cfg = if (gdp_gates_cfgs.get(cfg_key)) |hit| hit[0] else blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
-
-        const g_shape = [_]c_int{ 1, t_len, h };
-        const b_shape = [_]c_int{ 1, t_len, h, khh };
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &g_shape, 3, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &b_shape, 4, .float32));
-
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, t_len, h }, 3, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, t_len, h, khh }, 4, .float32));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, total, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, tg, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, @min(total, 256), 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H", h));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Khh", khh));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "FLOOR", cfg_key.floor));
         gdp_gates_cfgs.put(cfg_key, .{c});
         break :blk c;
     };
 
-    const ins = [_]Array{ decay, beta_in, exp_a, dt_bias, lb };
+    const ins = [_]Array{ decay, beta_in, exp_a, dt_bias };
     const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, sc.s));
-
     var g_raw = mlx.mlx_array_new();
     const g_decay = try sc.res(mlx.mlx_vector_array_get(&g_raw, ov, 0), &g_raw);
     var b_raw = mlx.mlx_array_new();
     const beta = try sc.res(mlx.mlx_vector_array_get(&b_raw, ov, 1), &b_raw);
-    return .{ .g_decay = g_decay, .beta = beta };
+    return .{ .decay = g_decay, .beta = beta };
 }
 
 pub const GDP_HH_PRENORM_DECODE_SOURCE: [:0]const u8 =
@@ -2842,8 +2804,9 @@ test "nemochonk GDP: Nano dual-die 2048 chunk spans at least 80 threadgroups" {
     try testing.expectEqual(32, gdpBlockRows(2048, 24, 64, .{ .gen = 17 }));
 }
 
-test "nemochonk kernels: gdpGates matches the elementwise gate chain on strided slices, T=1,4,16" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+test "nemochonk kernels: gdpGates is bit-equal to the elementwise gate chain on strided slices, T=1,4,16" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const gdp = @import("gdp.zig");
     const a = testing.allocator;
     const s = mlx.gpuStream();
     const H: c_int = 24;
@@ -2852,12 +2815,15 @@ test "nemochonk kernels: gdpGates matches the elementwise gate chain on strided 
     const cols: usize = @intCast(PAD + H + H * Khh);
 
     for ([_]c_int{ 1, 4, 16 }) |T| {
-        for ([_]f32{ -9.0, -std.math.inf(f32) }) |lb_v| {
+        for ([_]?f32{ -9.0, null }) |floor| {
             var sc = Scope.init(a, s);
             defer sc.deinit();
 
             const src_buf = try randF32(a, 3001 + @as(u64, @intCast(T)), @as(usize, @intCast(T)) * cols, 24.0);
             defer a.free(src_buf);
+            // NaN logits must stay NaN through both the floor and the sigmoid, as MLX's ops keep them.
+            src_buf[@intCast(PAD)] = std.math.nan(f32);
+            src_buf[@intCast(PAD + H)] = std.math.nan(f32);
             const ea_buf = try randF32(a, 3101, H, 0.4);
             defer a.free(ea_buf);
             for (ea_buf) |*x| x.* = @abs(x.*) + 0.02;
@@ -2867,47 +2833,19 @@ test "nemochonk kernels: gdpGates matches the elementwise gate chain on strided 
             const src_bf = try sc.astype(try sc.keep(mlx.mlx_array_new_data(src_buf.ptr, &[_]c_int{ 1, T, @intCast(cols) }, 3, .float32)), .bfloat16);
             const exp_a = try sc.keep(mlx.mlx_array_new_data(ea_buf.ptr, &[_]c_int{H}, 1, .float32));
             const dt_b = try sc.keep(mlx.mlx_array_new_data(dt_buf.ptr, &[_]c_int{H}, 1, .float32));
-            const lb_a = try sc.fromF32(&.{lb_v}, &.{1});
-
             const decay = try sc.slice(src_bf, 2, PAD, PAD + H);
             const beta_in = try sc.slice(src_bf, 2, PAD + H, PAD + H + H * Khh);
-            const got = (try gdpGates(&sc, decay, beta_in, exp_a, dt_b, lb_a, H, Khh)) orelse return error.KernelDeclined;
 
-            // Reference: the elementwise chain `gdp.forward` runs when the kernel declines.
-            const decay_f32 = try sc.astype(decay, .float32);
-            const u = try sc.add(decay_f32, dt_b);
-            const thresh = try sc.scalar(20.0);
-            var le_raw = mlx.mlx_array_new();
-            const le = try sc.res(mlx.mlx_less_equal(&le_raw, u, thresh, s), &le_raw);
-            var cl_raw = mlx.mlx_array_new();
-            const cl = try sc.res(mlx.mlx_minimum(&cl_raw, u, thresh, s), &cl_raw);
-            var ex_raw = mlx.mlx_array_new();
-            const ex = try sc.res(mlx.mlx_exp(&ex_raw, cl, s), &ex_raw);
-            var lp_raw = mlx.mlx_array_new();
-            const sp = try sc.res(mlx.mlx_log1p(&lp_raw, ex, s), &lp_raw);
-            var wh_raw = mlx.mlx_array_new();
-            const sp_full = try sc.res(mlx.mlx_where(&wh_raw, le, sp, u, s), &wh_raw);
-            var log_g = try sc.neg(try sc.mul(exp_a, sp_full));
-            if (lb_v > -std.math.inf(f32)) {
-                const bound = try sc.scalar(lb_v);
-                var mx_raw = mlx.mlx_array_new();
-                log_g = try sc.res(mlx.mlx_maximum(&mx_raw, log_g, bound, s), &mx_raw);
+            const got = (try gdpGates(&sc, decay, beta_in, exp_a, dt_b, floor, H, Khh)) orelse return error.KernelDeclined;
+            const want = try gdp.gatesF32(&sc, decay, beta_in, exp_a, dt_b, floor, H, Khh);
+            for ([_][2]Array{ .{ got.decay, want.decay }, .{ got.beta, want.beta } }) |pair| {
+                try testing.expectEqualSlices(c_int, mlx.getShape(pair[1]), mlx.getShape(pair[0]));
+                const g = try hostF32(a, pair[0], s);
+                defer a.free(g);
+                const w = try hostF32(a, pair[1], s);
+                defer a.free(w);
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(w), std.mem.sliceAsBytes(g));
             }
-            var gd_raw = mlx.mlx_array_new();
-            const g_ref = try sc.res(mlx.mlx_exp(&gd_raw, log_g, s), &gd_raw);
-            const beta_ref = try sc.sigmoid(try sc.astype(beta_in, .float32));
-
-            const gg = try hostF32(a, got.g_decay, s);
-            defer a.free(gg);
-            const rg = try hostF32(a, g_ref, s);
-            defer a.free(rg);
-            try testing.expect(maxAbsDiff(gg, rg) < 1e-5);
-
-            const gb = try hostF32(a, got.beta, s);
-            defer a.free(gb);
-            const rb = try hostF32(a, beta_ref, s);
-            defer a.free(rb);
-            try testing.expect(maxAbsDiff(gb, rb) < 1e-5);
         }
     }
 }
