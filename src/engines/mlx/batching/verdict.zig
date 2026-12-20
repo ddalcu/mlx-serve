@@ -207,10 +207,9 @@ pub fn headExclusiveFor(
     return !head_released;
 }
 
-/// Per-SLOT exclusivity: the model's own bit, OR a slot that will drive a
-/// module-owned MTP head (qwen4: `Qwen4Mtp.cache` is one per model). Plain
-/// slots on the same model keep interleaving/batching beside it; two MTP
-/// slots serialize, until one of them releases the head.
+/// Per-SLOT exclusivity: the model's own bit, OR a slot that drives a
+/// module-owned MTP head (`head.moduleOwned()`); per-request heads (including
+/// Qwen4's `Qwen4MtpState`) batch freely across concurrent MTP slots.
 pub fn slotExclusiveDecode(slot: *const Slot) bool {
     const head = slot.model.mtp;
     return headExclusiveFor(

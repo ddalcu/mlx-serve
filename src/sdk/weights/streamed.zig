@@ -7,6 +7,8 @@
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const plugin_abi = @import("../../abi/plugin.zig");
+const bases_run = @import("../bases/run.zig");
+const err_name = @import("../util/err_name.zig");
 
 /// The stream reads into Metal buffers and waits on MTLSharedEvents: built on macOS only.
 pub const built = @import("builtin").os.tag == .macos;
@@ -136,6 +138,32 @@ pub const Streamed = struct {
     }
 };
 
+/// Materializes every non-null array in `groups` and settles `r` so the next `fetch()` cannot overwrite still-unevaluated slot buffers.
+pub fn evalAndSettle(r: Routed, groups: []const []const mlx.mlx_array) !void {
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var count: usize = 0;
+    for (groups) |slice| for (slice) |a| if (a.ctx != null) {
+        try mlx.check(mlx.mlx_vector_array_append_value(vec, a));
+        count += 1;
+    };
+    if (count > 0) try mlx.check(mlx.mlx_eval(vec));
+    try r.settle();
+}
+
+/// Evaluates every live output in `out` and settles `r` so the next forward cannot overwrite still-unevaluated slot buffers.
+pub fn settleOut(r: Routed, f: *const plugin_abi.Forward, out: *plugin_abi.ForwardOut) plugin_abi.Verdict {
+    comptime std.debug.assert(@sizeOf(plugin_abi.Array) == @sizeOf(mlx.mlx_array) and @alignOf(plugin_abi.Array) == @alignOf(mlx.mlx_array) and @offsetOf(plugin_abi.Array, "ctx") == @offsetOf(mlx.mlx_array, "ctx"));
+    const fixed = [_]mlx.mlx_array{ .{ .ctx = out.logits.ctx }, .{ .ctx = out.hidden.ctx } };
+    const cap: []const mlx.mlx_array = if (out.captured) |c| @as([*]const mlx.mlx_array, @ptrCast(c))[0..f.capture_layers.len] else &.{};
+    evalAndSettle(r, &.{ &fixed, cap }) catch |e| {
+        bases_run.clearForwardOut(out, f.capture_layers.len);
+        const last = err_name.last();
+        return plugin_abi.Verdict.named(.failed, if (e == error.EngineFailed and last.len > 0) last else @errorName(e));
+    };
+    return .ok;
+}
+
 // ── tests ──
 
 test "streamed: the stream_experts setting is true or a row count, a quarter of the experts when true" {
@@ -146,4 +174,52 @@ test "streamed: the stream_experts setting is true or a row count, a quarter of 
     try std.testing.expectEqual(@as(u32, 64), (Setting{ .on = {} }).slotRows(256));
     try std.testing.expectEqual(@as(u32, 1), (Setting{ .on = {} }).slotRows(2));
     try std.testing.expectEqual(@as(u32, 8), (Setting{ .rows = 300 }).slotRows(8));
+}
+
+test "streamed: settleOut evaluates outputs, settles routed slots, and clears ForwardOut on settle failure" {
+    // Bar: lazy outputs are materialized before settle runs; a failing settle clears ForwardOut and surfaces the error name.
+    const State = struct {
+        var settled: usize = 0;
+        var fail: bool = false;
+        var eval_before_settle: bool = false;
+        var watched: mlx.mlx_array = .{ .ctx = null };
+        fn fetch(_: *anyopaque, _: u32, _: []const u16, _: []const f32) routed.Ret(Fetched) {
+            return .of(error.StreamedLayerMissing);
+        }
+        fn settle(_: *anyopaque) routed.Ret(void) {
+            settled += 1;
+            eval_before_settle = watched.ctx != null and mlx.arrayIsAvailable(watched);
+            return if (fail) .of(error.StreamedPackIo) else .of({});
+        }
+    };
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const a = mlx.mlx_array_new_float(1.0);
+    defer _ = mlx.mlx_array_free(a);
+    const b = mlx.mlx_array_new_float(2.0);
+    defer _ = mlx.mlx_array_free(b);
+    var lazy = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_add(&lazy, a, b, cpu));
+    var dummy: u8 = 0;
+    const r: Routed = .{ .ctx = &dummy, .math = .{ .trunk = State.fetch }, .settle_fn = State.settle };
+    const caps = [_]u32{0};
+    const f: plugin_abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .{}, .capture_layers = .of(&caps) };
+    var cap_buf: [1]plugin_abi.Array = .{.{ .ctx = mlx.mlx_array_new_float(3.0).ctx }};
+    var out: plugin_abi.ForwardOut = .{ .logits = .{ .ctx = lazy.ctx }, .hidden = .{ .ctx = mlx.mlx_array_new_float(2.0).ctx }, .captured = &cap_buf };
+    defer bases_run.clearForwardOut(&out, 1);
+    try std.testing.expect(!mlx.arrayIsAvailable(lazy));
+    State.settled = 0;
+    State.fail = false;
+    State.eval_before_settle = false;
+    State.watched = lazy;
+    try std.testing.expect(settleOut(r, &f, &out).isOk());
+    try std.testing.expectEqual(@as(usize, 1), State.settled);
+    try std.testing.expect(State.eval_before_settle);
+    try std.testing.expect(out.logits.ctx != null and out.hidden.ctx != null and cap_buf[0].ctx != null);
+
+    State.fail = true;
+    const v = settleOut(r, &f, &out);
+    try std.testing.expect(!v.isOk());
+    try std.testing.expectEqualStrings("StreamedPackIo", v.why.slice());
+    try std.testing.expect(out.logits.ctx == null and out.hidden.ctx == null and cap_buf[0].ctx == null);
 }

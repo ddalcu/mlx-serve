@@ -169,6 +169,8 @@ test {
     _ = @import("engines/mlx/spec/mtp_replay_test.zig");
     _ = @import("engines/mlx/spec/mtp_lookup.zig");
     _ = @import("host/http/server.zig");
+    _ = @import("host/http/routes.zig");
+    _ = @import("host/api/openapi.zig");
     _ = @import("host/api/cache_rdma.zig");
     _ = @import("engines/mlx/admission/admit.zig");
     _ = @import("engines/mlx/admission/bills.zig");
@@ -349,6 +351,7 @@ test {
     _ = @import("sdk/weights/lora.zig");
     _ = @import("sdk/weights/glp.zig");
     _ = @import("sdk/weights/load.zig");
+    _ = @import("sdk/weights/dist_cut.zig");
     _ = @import("sdk/ane/offload.zig");
     _ = @import("engines/ane/dflash.zig");
     _ = @import("engines/ane/lm.zig");

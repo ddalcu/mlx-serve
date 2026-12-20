@@ -130,7 +130,9 @@ pub fn pleEmbedding(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, en
     // mid-graph eval, no GPU sync inside the layer loop.
     const pk = try self.allocator.alloc(u16, n * emb_dim);
     defer self.allocator.free(pk);
-    if (ctx.ple_defer) {
+    // A streamed MoE layer evaluates router ids mid-forward (`hostIds`), so the PLE leaf cannot stay zero-filled
+    // until `flushDeferredPle` after the forward: compute it synchronously when `stream_experts` is active.
+    if (ctx.ple_defer and !self.hasStreamedExperts()) {
         if (ctx.ple_pending != null) return error.PlePendingAlreadySet;
         @memset(pk, 0);
         const emb = mlx.mlx_array_new_data(pk.ptr, &shape, 3, .bfloat16);
@@ -326,6 +328,23 @@ fn pleSettleCtx(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array, entry:
     const slots = ctx.batch_slots orelse return self.pleSettleFromArray(token_ids, entry, capture);
     const st = self.qwen4.?;
     const S: usize = @intCast(seq_len);
+    if (mlx.mlx_array_dtype(token_ids) == .int32) {
+        // Evaluate `token_ids` directly without queuing a new contiguous op behind an
+        // in-flight trunk command buffer; read in place when already row-contiguous.
+        var sync_lap = io_util_mod.Stopwatch.init(std.Io.Threaded.global_single_threaded.io());
+        try mlx.check(mlx.mlx_array_eval(token_ids));
+        self.verify_laps.ple_sync_ns = sync_lap.read();
+        const sh = mlx.getShape(token_ids);
+        const st_arr = mlx.mlx_array_strides(token_ids);
+        const row_contig = (sh.len == 2 and st_arr[1] == 1 and st_arr[0] == @as(usize, @intCast(sh[1]))) or
+            (sh.len == 1 and st_arr[0] == 1);
+        if (row_contig) {
+            const ids = try self.pleHostIds(token_ids);
+            defer self.allocator.free(ids);
+            pleSettleBatchedHost(st, slots, layer, S, capture, ids);
+            return;
+        }
+    }
     const ids_c = try self.pleEvalIds(token_ids);
     defer _ = mlx.mlx_array_free(ids_c);
     const ids = try self.pleHostIds(ids_c);
@@ -380,11 +399,15 @@ pub fn pleHostIds(self: *Trunk, ids_c: mlx.mlx_array) ![]u32 {
 /// The gather ids as one contiguous int32 array, still LAZY: a group evaluates every
 /// row's ids together so the flush costs ONE host sync, not one per row.
 pub fn plePrepareIds(self: *Trunk, token_ids: mlx.mlx_array) !mlx.mlx_array {
+    var ids_c = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(ids_c);
+    if (mlx.mlx_array_dtype(token_ids) == .int32) {
+        try mlx.check(mlx.mlx_contiguous(&ids_c, token_ids, false, self.s));
+        return ids_c;
+    }
     var ids_i32 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ids_i32);
     try mlx.check(mlx.mlx_astype(&ids_i32, token_ids, .int32, self.s));
-    var ids_c = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(ids_c);
     try mlx.check(mlx.mlx_contiguous(&ids_c, ids_i32, false, self.s));
     return ids_c;
 }
@@ -505,9 +528,9 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
     defer _ = mlx.mlx_array_free(value4);
     try mlx.check(mlx.mlx_reshape(&value4, value, &v_shape, 4, self.s));
     const flat_shape = [_]c_int{ batch, seq_len, hc * hidden };
-    // Prefill widths: compiled kernels norm the gated value and run the conv tail, so the gated value `gv`
-    // is never stored; decode and verify keep the op chain.
-    const fused = seq_len >= PLE_TAIL_FUSED_ROWS and self.compiled_ple_gvn != null and self.compiled_ple_tail != null;
+    // Prefill and batched verify widths: compiled kernels norm the gated value and run the conv tail, so the
+    // gated value `gv` is never stored; small serial decode/verify keeps the op chain.
+    const fused = batch * seq_len >= PLE_TAIL_FUSED_ROWS and self.compiled_ple_gvn != null and self.compiled_ple_tail != null;
     var gv = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(gv);
     var gvn = mlx.mlx_array_new();
@@ -529,9 +552,13 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
     // Dilated depthwise causal conv over [state | gvn].
     const dilation: c_int = @intCast(cfg.ngram_size);
     const state_len: c_int = (@as(c_int, @intCast(cfg.ple_conv_kernel)) - 1) * dilation;
+    const sparse_aux = self.ssm_row_map.ctx != null and entry.aux_state.ctx != null and
+        mlx.getShape(entry.aux_state)[0] == self.ssm_state_cap;
     var prev_state = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(prev_state);
-    if (entry.aux_state.ctx != null) {
+    if (sparse_aux) {
+        try mlx.check(mlx.mlx_take_axis(&prev_state, entry.aux_state, self.ssm_row_map, 0, self.s));
+    } else if (entry.aux_state.ctx != null) {
         try mlx.check(mlx.mlx_array_set(&prev_state, entry.aux_state));
     } else {
         const zshape = [_]c_int{ batch, state_len, hc * hidden };
@@ -556,6 +583,14 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
     errdefer _ = mlx.mlx_array_free(out);
     // New state = the last state_len rows of the concat (materialized —
     // a view outliving `cat` pins the whole buffer).
+    var rm3: mlx.mlx_array = .{ .ctx = null };
+    defer if (rm3.ctx != null) {
+        _ = mlx.mlx_array_free(rm3);
+    };
+    if (sparse_aux) {
+        rm3 = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_reshape(&rm3, self.ssm_row_map, &[_]c_int{ batch, 1, 1 }, 3, self.s));
+    }
     {
         const total: c_int = state_len + seq_len;
         const start = [_]c_int{ 0, total - state_len, 0 };
@@ -564,14 +599,26 @@ pub fn pleForward(self: *Trunk, ctx: *ForwardCtx, stream: mlx.mlx_array, token_i
         var view = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(view);
         try mlx.check(mlx.mlx_slice(&view, cat, &start, 3, &stop, 3, &strides, 3, self.s));
-        const owned = try materializedOwnedCopy(self.s, view);
+        const owned = if (sparse_aux) blk: {
+            var put = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(put);
+            try mlx.check(mlx.mlx_put_along_axis(&put, entry.aux_state, rm3, view, 0, self.s));
+            break :blk put;
+        } else try materializedOwnedCopy(self.s, view);
         ssmFreeQsaState(entry); // PLE layer: no QSA state to lose
         entry.aux_state = owned;
     }
     if (self.spec_capture_ssm and entry.spec_ple_len > 0) {
         if (entry.spec_ple_input.ctx != null) _ = mlx.mlx_array_free(entry.spec_ple_input);
         entry.spec_ple_input = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_array_set(&entry.spec_ple_input, cat));
+        if (sparse_aux) {
+            var zeros = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(zeros);
+            try mlx.check(mlx.mlx_zeros(&zeros, &[_]c_int{ self.ssm_state_cap, state_len + seq_len, hc * hidden }, 3, mlx.mlx_array_dtype(cat), self.s));
+            try mlx.check(mlx.mlx_put_along_axis(&entry.spec_ple_input, zeros, rm3, cat, 0, self.s));
+        } else {
+            try mlx.check(mlx.mlx_array_set(&entry.spec_ple_input, cat));
+        }
     }
     if (Trunk.qwen4_trace) |tr| Qwen4Trace.set(&tr.ple_out, out);
     return out;
@@ -713,9 +760,10 @@ test "PLE compiled kernels: the normed gated value and the conv tail no worse th
     var g = ops.Graph.init(a, s);
     defer g.deinit();
     const ones_h = try g.ones(&.{@intCast(hd)}, .bfloat16);
-    for ([_][2]usize{ .{ 1, 17 }, .{ 2, 37 }, .{ 1, 1001 } }) |bn| {
+    for ([_][2]usize{ .{ 1, 17 }, .{ 2, 37 }, .{ 16, 2 }, .{ 1, 1001 } }) |bn| {
         const b = bn[0];
         const n = bn[1];
+        try std.testing.expect(@as(c_int, @intCast(b * n)) >= PLE_TAIL_FUSED_ROWS);
         const bi: c_int = @intCast(b);
         const ni: c_int = @intCast(n);
         const value4 = try g.adopt(try pleRandBf16(s, rnd, &.{ bi, ni, 1, @intCast(hd) }, 1.0));

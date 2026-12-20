@@ -389,8 +389,9 @@ fn normGate(
     if (dv != 128 or !mlx.streamOnGpuDevice(s)) return null;
     const prefill = promptRows(prompt, seq, batch) or gdnPrefillFusedFor(seq, batch);
     if (!prefill and !gdnDecodeFusedEnabled()) return null;
-    const batch_decode = seq == 1 and batch >= 1 and batch <= (if (naxAvailable()) MAX_BATCH_ROWS else GDN_FUSED_MAX_ROWS);
-    if (!prefill and !batch_decode and (seq < 1 or seq > GDN_FUSED_MAX_ROWS or batch < 1 or batch * seq > GDN_FUSED_MAX_ROWS)) return null;
+    const batch_cap: c_int = if (naxAvailable()) MAX_BATCH_ROWS else GDN_FUSED_MAX_ROWS;
+    const batch_step = batch >= 1 and batch <= batch_cap and seq >= 1 and seq <= GDN_FUSED_MAX_ROWS;
+    if (!prefill and !batch_step) return null;
     const dt = mlx.mlx_array_dtype(y);
     inline for (.{ y, z, norm_w }, 0..) |arr, i| {
         if ((dt != .bfloat16 and dt != .float16) or mlx.mlx_array_dtype(arr) != dt) {

@@ -2290,7 +2290,7 @@ test "expertBank: experts per layer, one slot row and the scratch, so rows x row
     defer hdr.deinit();
     try hdr.writer.writeAll("{\"model.embed_tokens.weight\":{\"dtype\":\"BF16\",\"shape\":[4,4],\"data_offsets\":[0,32]}");
     var off: u64 = 32;
-    for ([_]u64{ 2, 4 }, 0..) |rows, layer| for ([_][]const u8{ "gate", "up", "down" }) |proj| for ([_][]const u8{ "weight", "scales", "biases" }) |part| {
+    for ([_]u64{ 32, 64 }, 0..) |rows, layer| for ([_][]const u8{ "gate", "up", "down" }) |proj| for ([_][]const u8{ "weight", "scales", "biases" }) |part| {
         const w = std.mem.eql(u8, part, "weight");
         const len = 4 * rows * @as(u64, if (w) 16 else 2);
         try hdr.writer.print(",\"model.layers.{d}.mlp.switch_mlp.{s}_proj.{s}\":{{\"dtype\":\"{s}\",\"shape\":[4,{d},{d}],\"data_offsets\":[{d},{d}]}}", .{ layer, proj, part, if (w) "U32" else "BF16", rows, @as(u64, if (w) 4 else 1), off, off + len });
@@ -2307,9 +2307,9 @@ test "expertBank: experts per layer, one slot row and the scratch, so rows x row
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const dir = buf[0..try tmp.dir.realPath(io, &buf)];
 
-    // An expert's record: 3 x (weight + scales + biases) = 120 B at the narrow layer, 240 B at the wide one.
+    // An expert's record: 3 x (weight + scales + biases) = 1920 B at the narrow layer, 3840 B at the wide one.
     const bank = expertBank(a, dir).?;
-    try std.testing.expectEqual(ExpertBank{ .experts = 4, .row_bytes = 360, .scratch_bytes = 48 * 360 }, bank);
+    try std.testing.expectEqual(ExpertBank{ .experts = 4, .row_bytes = 5760, .scratch_bytes = 48 * 5760 }, bank);
     for ([_]u32{ 1, 3 }) |rows| {
         const bill = try streamed.Streamed.packBytes(a, dir, .{ .rows = rows });
         try std.testing.expectEqual(bank.scratch_bytes + rows * bank.row_bytes, bill.slots);
