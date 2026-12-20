@@ -2247,6 +2247,10 @@ fn prefillLogits(a: std.mem.Allocator, model: *anyopaque, nblocks: u32, tokens: 
 fn stepOutputs(a: std.mem.Allocator, model: *anyopaque, nblocks: u32, mode: abi.Mode, tokens: []const u32, hidden: ?*[]f32) ![]f32 {
     var c = try test_cache.TestCache.init(a, nblocks);
     defer c.deinit();
+    return cachedOutputs(a, model, &c, 0, mode, tokens, hidden);
+}
+
+fn cachedOutputs(a: std.mem.Allocator, model: *anyopaque, c: *test_cache.TestCache, pos: u32, mode: abi.Mode, tokens: []const u32, hidden: ?*[]f32) ![]f32 {
     var out: abi.ForwardOut = .{};
     try testing.expect(plugin_mod.table.forward(model, &.{
         .mode = mode,
@@ -2255,7 +2259,7 @@ fn stepOutputs(a: std.mem.Allocator, model: *anyopaque, nblocks: u32, mode: abi.
         .rows = @intCast(tokens.len),
         .tokens = .of(tokens),
         .slots = .of(&.{1}),
-        .positions = .of(&.{0}),
+        .positions = .of(&.{pos}),
         .caches = .of(&.{c.handle()}),
         .cache_ops = &test_cache.ops,
     }, &out).isOk());
@@ -3049,6 +3053,10 @@ fn tensorLoad(pack: *const conformance.Loaded, ops: *const abi.DistOps, fused: ?
     var res = Resident.adopt(try loadWeightsOpt(testing.io, testing.allocator, pack.staged.path, .{}));
     defer res.deinit();
     if (fused) |key| try res.weights.put(key, mlx.mlx_array_new_int(1));
+    return loadResident(&res, pack, ops);
+}
+
+fn loadResident(res: *Resident, pack: *const conformance.Loaded, ops: ?*const abi.DistOps) !*plugin_mod.Model {
     var ctx: abi.LoadCtx = .{ .model_dir = .of(pack.staged.path), .dir = &pack.staged.dir, .parsed = &pack.parsed, .stream_kind = .cpu };
     ctx.stream.ctx = pack.stream.ctx;
     ctx.weights = &res.source();
@@ -3142,17 +3150,19 @@ fn expectTensorSlices(comptime format: plugin_mod.FixtureFormat) !void {
     }
 }
 
-fn tensorStep(a: std.mem.Allocator, pack: *const conformance.Loaded, comptime n: u32, comptime ids: []const u32) ![2][]f32 {
+fn tensorStep(a: std.mem.Allocator, pack: *const conformance.Loaded, comptime n: u32, comptime ids: []const u32, pads: ?*[n]usize) ![2][]f32 {
     try testing.expect(plugin_mod.table.dist != null);
     const Step = struct {
-        fn run(group: *MockGroup, rank: u32, model: *plugin_mod.Model, alloc: std.mem.Allocator, result: *[2][]f32) void {
+        fn run(group: *MockGroup, rank: u32, model: *plugin_mod.Model, alloc: std.mem.Allocator, result: *[2][]f32, count: ?*usize) void {
             if (!group.enter(rank)) return;
             defer group.leave(rank);
             const saved = model.s;
             model.s = mlx.mlx_default_cpu_stream_new();
             defer model.s = saved;
             defer _ = mlx.mlx_stream_free(model.s);
+            PadTest.emulate_metal = count != null;
             result[0] = stepOutputs(alloc, model, model.cfg.num_blocks, if (ids.len == 1) .decode else .prefill, ids, &result[1]) catch return group.abort();
+            if (count) |dest| dest.* = PadTest.products;
         }
     };
     var group: MockGroup = undefined;
@@ -3162,11 +3172,15 @@ fn tensorStep(a: std.mem.Allocator, pack: *const conformance.Loaded, comptime n:
     defer for (models) |m| {
         if (m) |ptr| plugin_mod.table.unload(ptr);
     };
-    for (&models, 0..) |*m, r| m.* = try tensorLoad(pack, &group.distOps(@intCast(r)), null);
+    for (&models, 0..) |*m, r| {
+        var ops = group.distOps(@intCast(r));
+        if (pads != null) ops.all_sum = PadTest.sumOneRow;
+        m.* = try tensorLoad(pack, &ops, null);
+    }
     var outputs: [n][2][]f32 = undefined;
     var threads: [n]std.Thread = undefined;
     for (models, 0..) |m, r| {
-        threads[r] = std.Thread.spawn(.{}, Step.run, .{ &group, @as(u32, @intCast(r)), m.?, a, &outputs[r] }) catch |err| {
+        threads[r] = std.Thread.spawn(.{}, Step.run, .{ &group, @as(u32, @intCast(r)), m.?, a, &outputs[r], if (pads) |counts| &counts[r] else null }) catch |err| {
             group.abort();
             for (threads[0..r]) |th| th.join();
             return err;
@@ -3190,7 +3204,7 @@ test "nemochonk tensor: four ranks agree bit for bit and match one device" {
     const ids = &[_]u32{ 3, 17, 5, 42, 9 };
     var want: [2][]f32 = undefined;
     want[0] = try stepOutputs(a, pack.model, config.of(&pack.parsed).num_blocks, .prefill, ids, &want[1]);
-    for (try tensorStep(a, &pack, 4, ids), want) |first, whole| {
+    for (try tensorStep(a, &pack, 4, ids, null), want) |first, whole| {
         const stats = try cosineAndMaxDiff(first, whole);
         try testing.expect(stats.max_diff <= 1e-4 and stats.rel_l2 <= 1e-6);
     }
@@ -3213,8 +3227,8 @@ test "nemochonk tensor: BF16 decode rounds after summing 2 and 4 ranks" {
     try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(prompt[0..want.len]), std.mem.sliceAsBytes(want));
 
     inline for (.{ 1, 16 }) |rows| {
-        const pair = (try tensorStep(a, &pack, 2, ids[0..rows]))[1];
-        const quad = (try tensorStep(a, &pack, 4, ids[0..rows]))[1];
+        const pair = (try tensorStep(a, &pack, 2, ids[0..rows], null))[1];
+        const quad = (try tensorStep(a, &pack, 4, ids[0..rows], null))[1];
         inline for (.{ pair, quad }, .{ 2, 4 }) |hidden, n| {
             var equal: usize = 0;
             var max_ulp: u32 = 0;
@@ -3301,6 +3315,153 @@ test "nemochonk CUDA: direct BF16 head matches F32 logits and declines matrix pr
                 try testing.expect(try project(&sc, try sc.slice(x, 1, 0, width - 1), narrow) == null);
                 try testing.expect(try project(&sc, x, try sc.transpose(wt, &.{ 1, 0 })) == null);
             }
+        }
+    }
+}
+
+// CPU matmul can return the same bits at both widths. Count the two-row products on each rank.
+pub const PadTest = struct {
+    pub threadlocal var emulate_metal = false;
+    pub threadlocal var products: usize = 0;
+
+    fn sumOneRow(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+        const rank: *MockGroup.RankCtx = @ptrCast(@alignCast(ctx.?));
+        const shape = mlx.getShape(.{ .ctx = x.ctx });
+        for (shape[0 .. shape.len - 1]) |d| if (d != 1) return .refuse(.failed, "padding reached the rank sum");
+        if (products == 0) return .refuse(.failed, "no padded projection before the rank sum");
+        return rank.group.distOps(rank.rank).all_sum(ctx, x, out);
+    }
+};
+
+fn expectProjectionRows(s: mlx.mlx_stream, metal: bool) !void {
+    const equal = @import("../../mlx/ops.zig").expectBitEqual;
+    var sc = Scope.init(testing.allocator, s);
+    defer sc.deinit();
+    const k = 128;
+    const n = 64;
+    const rand = @import("../../sdk/testing/parity.zig").testRandWeightBf16;
+    var rng = std.Random.DefaultPrng.init(42);
+    const x = try sc.keep(try rand(rng.random(), &.{ 1, k }, s));
+    const wt = try sc.keep(try rand(rng.random(), &.{ n, k }, s));
+    const dense: weights_mod.Linear = .{ .w = try sc.transpose(wt, &.{ 1, 0 }) };
+    const pair = try sc.concat(&.{ x, try sc.neg(x) }, 0);
+    const product = try sc.matmul(pair, dense.w);
+    const first = try sc.slice(product, 0, 0, 1);
+    inline for (.{ 2, 3, 4 }) |rank| {
+        var shape: [rank]c_int = @splat(1);
+        shape[rank - 1] = k;
+        const row = try sc.reshape(x, &shape);
+        PadTest.products = 0;
+        const got = try dense.forward(&sc, row);
+        try testing.expectEqual(@as(usize, @intFromBool(metal)), PadTest.products);
+        shape[rank - 1] = n;
+        try equal(got, if (metal) try sc.reshape(first, &shape) else try sc.matmul(row, dense.w));
+    }
+    PadTest.products = 0;
+    try equal(try dense.forward(&sc, pair), product);
+    const batch = try sc.reshape(pair, &.{ 2, 1, k });
+    try equal(try dense.forward(&sc, batch), try sc.matmul(batch, dense.w));
+    var affine = try q8Linear(s, n, k, 0.3);
+    defer affine.deinit();
+    const fp8: weights_mod.Linear = .{
+        .w = try sc.zeros(&.{ n, k / 4 }, .uint32),
+        .s = try sc.zeros(&.{ n, k / 32 }, .uint8),
+        .mode = .mxfp8,
+        .bits = 8,
+        .group_size = 32,
+    };
+    for ([_]weights_mod.Linear{ affine, fp8 }) |q| {
+        const y = try q.forward(&sc, x);
+        try mlx.check(mlx.mlx_array_eval(y));
+        try testing.expectEqualSlices(c_int, &.{ 1, n }, mlx.getShape(y));
+    }
+    try testing.expectEqual(0, PadTest.products);
+}
+
+test "nemochonk one-row pad: only a dense Metal projection takes row zero of the two-row product" {
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    try expectProjectionRows(cpu, false);
+    PadTest.emulate_metal = true;
+    defer PadTest.emulate_metal = false;
+    try expectProjectionRows(cpu, true);
+}
+
+test "nemochonk one-row pad: GPU dispatch follows the stream backend" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpu = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(gpu);
+    try expectProjectionRows(gpu, mlx.metalKernelsAvailable());
+}
+
+test "nemochonk one-row pad: both tensor ranks pad locally and sum only the original row" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const ids = &[_]u32{3};
+    PadTest.emulate_metal = true;
+    defer PadTest.emulate_metal = false;
+    inline for (.{ .mxfp4, .bf16_mxfp4 }) |format| {
+        var pack = try tensorPack(a, format);
+        defer pack.close();
+        PadTest.products = 0;
+        const whole = try stepOutputs(a, pack.model, config.of(&pack.parsed).num_blocks, .decode, ids, null);
+        // GDP, DSA, dense and shared FFNs each project in and out, plus latent down and up.
+        try testing.expectEqual(10, PadTest.products);
+        var pads: [2]usize = undefined;
+        const pair = try tensorStep(a, &pack, 2, ids, &pads);
+        // BF16 ranks keep four output projections in the dedicated F32 partial kernel.
+        const expected = PadTest.products - @as(usize, if (format == .bf16_mxfp4) 4 else 0);
+        for (pads) |count| try testing.expectEqual(expected, count);
+        const stats = try cosineAndMaxDiff(pair[0], whole);
+        try testing.expect(stats.rel_l2 <= if (format == .bf16_mxfp4) @as(f64, 0.02) else 1e-6);
+    }
+}
+
+// Widen the BF16 tensors before fusion. The routed MXFP4 banks keep their packed bytes.
+fn replayModel(pack: *const conformance.Loaded) !*plugin_mod.Model {
+    var res = Resident.adopt(try loadWeightsOpt(testing.io, testing.allocator, pack.staged.path, .{}));
+    defer res.deinit();
+    var sc = Scope.init(testing.allocator, pack.stream);
+    defer sc.deinit();
+    var it = res.weights.map.iterator();
+    while (it.next()) |e| {
+        if (mlx.mlx_array_dtype(e.value_ptr.*) != .bfloat16) continue;
+        const wide = try sc.astype(e.value_ptr.*, .float32);
+        res.weights.replace(e.key_ptr.*, sc.out(wide));
+    }
+    return loadResident(&res, pack, null);
+}
+
+test "nemochonk one-row pad: F32 replay matches the same weights stored in F32 across the sparse boundary" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var bf16 = try tensorPack(a, .bf16_mxfp4);
+    defer bf16.close();
+    var reference = try tensorPack(a, .bf16_as_f32_mxfp4);
+    defer reference.close();
+    const wide = try replayModel(&bf16);
+    defer plugin_mod.table.unload(wide);
+    const tokens = [_]u32{ 3, 17, 5, 42, 9, 61, 12 };
+    var truth: [tokens.len][]f32 = undefined;
+    const Arm = enum { reference, bf16, widened };
+    for ([_]*anyopaque{ reference.model, bf16.model, wide }, [_]Arm{ .reference, .bf16, .widened }) |model, arm| {
+        var cache = try test_cache.TestCache.init(a, wide.cfg.num_blocks);
+        defer cache.deinit();
+        PadTest.emulate_metal = arm != .reference;
+        defer PadTest.emulate_metal = false;
+        for (&truth, 0..) |*want, pos| {
+            PadTest.products = 0;
+            const logits = try cachedOutputs(a, model, &cache, @intCast(pos), .decode, tokens[pos..][0..1], null);
+            if (arm == .reference) {
+                want.* = logits;
+                continue;
+            }
+            try testing.expect(PadTest.products > 0);
+            const stats = try cosineAndMaxDiff(logits, want.*);
+            errdefer std.debug.print("{t} at token {d}, relative L2 {e}\n", .{ arm, pos, stats.rel_l2 });
+            try testing.expect(if (arm == .bf16) stats.rel_l2 > 1e-4 else stats.rel_l2 <= 1e-6);
         }
     }
 }

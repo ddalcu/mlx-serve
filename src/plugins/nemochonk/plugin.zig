@@ -389,17 +389,23 @@ pub fn fixtureReps(a: std.mem.Allocator, reps: u32) !sdk.fixture.Fixture {
     return fixtureWith(a, reps, .dense);
 }
 
-pub const FixtureFormat = enum { dense, mxfp4, bf16_mxfp4 };
+pub const FixtureFormat = enum { dense, mxfp4, bf16_mxfp4, bf16_as_f32_mxfp4 };
 
 pub fn fixtureWith(a: std.mem.Allocator, reps: u32, comptime format: FixtureFormat) !sdk.fixture.Fixture {
     const mxfp4 = format != .dense;
     const t = try fixtureTensorsReps(a, reps, mxfp4);
-    if (format == .bf16_mxfp4) for (t.list.items) |*e| {
+    if (format == .bf16_mxfp4 or format == .bf16_as_f32_mxfp4) for (t.list.items) |*e| {
         if (e.dtype != .F32) continue;
         const words = try a.alloc(u16, e.bytes.len / 4);
         for (words, std.mem.bytesAsSlice(f32, e.bytes)) |*w, v| w.* = @import("../../sdk/testing/kernel_contract/spec.zig").toBf16(v);
-        e.dtype = .BF16;
-        e.bytes = std.mem.sliceAsBytes(words);
+        if (format == .bf16_as_f32_mxfp4) {
+            const floats = try a.alloc(f32, words.len);
+            for (floats, words) |*v, w| v.* = @import("../../sdk/testing/kernel_contract/spec.zig").fromBf16(w);
+            e.bytes = std.mem.sliceAsBytes(floats);
+        } else {
+            e.dtype = .BF16;
+            e.bytes = std.mem.sliceAsBytes(words);
+        }
     };
     return .{ .files = try a.dupe(sdk.fixture.File, &.{
         .{ .name = "config.json", .bytes = try fixtureConfigFor(a, reps, mxfp4) },
