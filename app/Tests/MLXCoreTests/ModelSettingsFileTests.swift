@@ -51,6 +51,27 @@ final class ModelSettingsFileTests: XCTestCase {
         XCTAssertNil(ModelOverride(json: ["mtp_greedy_tail": "yes"]).mtpGreedyTail)
     }
 
+    func testQwen4PrefillModes() throws {
+        let path = tempPath()
+        var file = ModelSettingsFile.load(path: path)
+        var o = ModelOverride(json: ["int8_prefill": false, "future": "kept"])
+        XCTAssertEqual(o.qwen4Choice, .off)
+        for mode in [Qwen4Prefill.linears, .experts, .off] {
+            let old = o
+            o.qwen4Choice = mode
+            XCTAssertTrue(o.changesLoad(from: old))
+            XCTAssertNil(o.int8Prefill)
+            XCTAssertEqual(o.json["qwen4_w8a8"] as? String, mode.rawValue)
+            file.set(o, for: "/m/a")
+            try file.save(path: path)
+            XCTAssertEqual(ModelSettingsFile.load(path: path).override(for: "/m/a"), o)
+        }
+        o.qwen4Choice = nil
+        XCTAssertNil(o.json["qwen4_w8a8"])
+        XCTAssertEqual(o.json["future"] as? String, "kept")
+        XCTAssertTrue(ModelOverride(json: ["qwen4_w8a8": "experts"]).hasSettings)
+    }
+
     func testInt8PrefillRoundTripsAsABoolean() throws {
         let path = tempPath()
         var file = ModelSettingsFile()

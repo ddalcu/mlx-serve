@@ -7,15 +7,16 @@ const model_registry_mod = @import("../../registry/registry.zig");
 const LoadedModel = model_registry_mod.LoadedModel;
 const ws_mod = @import("../../http/ws.zig");
 
-const extractResponseId = @import("handler.zig").extractResponseId;
-const extractCompletedStatus = @import("handler.zig").extractCompletedStatus;
+const handlers = @import("server_root").http_routes.responses;
+const extractResponseId = handlers.extractResponseId;
+const extractCompletedStatus = handlers.extractCompletedStatus;
 const Conn = @import("../../http/conn.zig").Conn;
 const getOrInitResponseStore = @import("store.zig").getOrInitResponseStore;
 const MAX_JSON_DEPTH = @import("../../http/request.zig").MAX_JSON_DEPTH;
 const jsonNestingDepth = @import("../../http/request.zig").jsonNestingDepth;
 const mapGenerationError = @import("../../http/errors.zig").mapGenerationError;
 const jsonEscape = @import("../format.zig").jsonEscape;
-const handleResponses = @import("handler.zig").handleResponses;
+const handleResponses = handlers.handleResponses;
 const ablation = @import("../ablation.zig");
 
 /// Bridge that lets a Conn route OpenAI-Responses output through a WebSocket

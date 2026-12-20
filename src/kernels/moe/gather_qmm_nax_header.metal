@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Ported from oMLX (jundot/omlx) omlx/patches/m5_gather_qmm_nax.py @ d6b2b92.
 // Copyright © 2025 Apple Inc. Adapted from MLX steel/gemm/nax.h.
+#ifndef MLXSERVE_TILE_SCAN_ONLY
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #define STEEL_CONST static constant constexpr const
 #define STEEL_PRAGMA_UNROLL _Pragma("clang loop unroll(full)")
@@ -157,6 +158,16 @@ struct Geo {
   static_assert(kTPR >= 1 && kTPR * kVPT == BK, "loader split");
 };
 
+// At BM32 each simdgroup loads exactly the 32 weight rows it consumes.
+template <typename G>
+METAL_FUNC void db_barrier() {
+  if constexpr (G::kBM == 32 && G::kTPR == 1) {
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  } else {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
 // Affine: w = scale * q + bias computed in fp32 and rounded once to T, as
 // mlx's dequantize() does (scale * q is exact in fp32).
 template <typename T, int GS, int BITS>
@@ -222,6 +233,8 @@ struct TileLoader {
   using WT = typename Q::WT;
   using P = typename Q::P;
   STEEL_CONST int kBits = Q::kBits;
+  STEEL_CONST int kGroup = Q::kGroup;
+  STEEL_CONST bool kSparse = G::kBM <= 64 && G::kBK == 64 && Q::kBits <= 3 && Q::kGroup >= 64;
   STEEL_CONST int kVPT = G::kVPT;
   STEEL_CONST int kWords = kVPT * kBits / 32;
   STEEL_CONST int kPer = 32 / kBits;
@@ -532,63 +545,116 @@ METAL_FUNC void gather_seg(
 // device memory (rows past the tile are clamped to its last row and never
 // stored) and 16-row fragments without rows of the tile are skipped.
 // Requires K % 64 == 0 and N % 64 == 0.
-template <typename T, typename Q, typename G>
-METAL_FUNC void gather_db(
-    const device T* x,
-    const device uint8_t* w,
-    thread Q& q,
-    const uint4 desc,
-    const int y_col,
-    device T* y,
-    const int N,
-    const int K,
-    threadgroup typename Q::WT* Ws,
-    const uint sgid,
-    const uint lane) {
-  using WT = typename Q::WT;
-  static_assert(G::kBK == 64, "db runs 64-deep K steps");
+// A NAX lane consumes four weights from each of four rows. In the lanes
+// sharing coord.y, bits 0 and 3 of the lane encode coord.x / 4.
+METAL_FUNC void exchange(thread uint& a, thread uint& b, bool high, ushort bit) {
+  const uint v = metal::simd_shuffle_xor(high ? a : b, bit);
+  if (high) a = v; else b = v;
+}
+
+template <int BITS>
+METAL_FUNC uint4 transpose_codes(const device uint* z, ushort lane) {
+  const uint lo = z[0], mid = z[1];
+  uint4 v;
+  if constexpr (BITS == 3) {
+    const uint hi = z[2];
+    const uint b = (lo >> 24) | (mid << 8);
+    const uint c = (mid >> 16) | (hi << 16);
+    const uint d = hi >> 8;
+    v[0] = (lo & 4095u) | (c << 12);
+    v[1] = ((lo >> 12) & 4095u) | (c & 0xfff000u);
+    v[2] = (b & 4095u) | (d << 12);
+    v[3] = ((b >> 12) & 4095u) | (d & 0xfff000u);
+  } else {
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < 4; i++) v[i] = ((lo >> (8*i)) & 255u) | ((mid >> (8*i)) << 8);
+  }
+  uint a = v.x, b = v.y, c = v.z, d = v.w;
+  exchange(a, b, lane & 1, 1);
+  exchange(c, d, lane & 1, 1);
+  exchange(a, c, lane & 8, 8);
+  exchange(b, d, lane & 8, 8);
+  return uint4(a, b, c, d);
+}
+
+// A SIMD group owns 32 output columns. Each lane loads a contiguous
+// weight row and the four lanes transpose the codes before dequantizing.
+template <typename T, typename Off, typename Loader>
+METAL_FUNC void sparse_dot(
+    thread NAXTile<float, kTM, kTN>& D, const device T* x,
+    const thread Off (&off)[kTM][2], const thread Loader& loader,
+    const int K, const int rows, const ushort lane) {
+  constexpr int bits = Loader::kBits;
+  dispatch_bool(rows <= 16, [&](auto one) {
+    for (int k = 0; k < K; k += 64) {
+      const int g = k / Loader::kGroup;
+      const uint sb = uint(as_type<ushort>(loader.q.scales[g])) |
+                      (uint(as_type<ushort>(loader.q.biases[g])) << 16);
+      float scale[4], bias[4];
+      STEEL_PRAGMA_UNROLL
+      for (short f = 0; f < 4; f++) {
+        const ushort src = (lane & 22) | (f & 1) | ((f & 2) << 2);
+        const uint v = metal::simd_shuffle(sb, src);
+        scale[f] = float(as_type<T>(ushort(v)));
+        bias[f] = float(as_type<T>(ushort(v >> 16)));
+      }
+      STEEL_PRAGMA_UNROLL
+      for (short step = 0; step < 64; step += 32) {
+        const uint4 codes = transpose_codes<bits>(loader.src + ((k + step) / 32) * bits, lane);
+        STEEL_PRAGMA_UNROLL
+        for (short j = 0; j < 2; j++) {
+          metal::vec<T, 8> b[2];
+          STEEL_PRAGMA_UNROLL
+          for (short f = 0; f < 4; f++) {
+            STEEL_PRAGMA_UNROLL
+            for (short c = 0; c < 4; c++) {
+              const uint q = (codes[f] >> ((j * 4 + c) * bits)) & Loader::kMask;
+              b[f / 2][(f % 2) * 4 + c] = T(scale[f] * float(q) + bias[f]);
+            }
+          }
+          STEEL_PRAGMA_UNROLL
+          for (short i = 0; i < kTM; i++) {
+            if (i == 0 || !one.value) {
+              metal::vec<T, 8> a;
+              STEEL_PRAGMA_UNROLL
+              for (short h = 0; h < 2; h++) {
+                const device T* p = x + off[i][h] + k + step + j * 16;
+                const auto av = *(const device vec<T, 4>*)p;
+                STEEL_PRAGMA_UNROLL
+                for (short c = 0; c < 4; c++) a[4 * h + c] = av[c];
+              }
+              BaseNAXFrag::mma(D.frag_at(i, 0), D.frag_at(i, 1), a,
+                  metal::bool_constant<false>{}, b[0], b[1], metal::bool_constant<true>{});
+            }
+          }
+        }
+      }
+    }
+  });
+}
+
+
+template <typename G, typename T, typename Off, typename Loader>
+METAL_FUNC void db_dot(
+    thread NAXTile<float, kTM, kTN>& D, const device T* xs,
+    const thread Off (&x_off)[kTM][2], thread Loader& loader, const int K,
+    const int rows, threadgroup T* Ws, const uint sgid, const uint lane) {
+  if constexpr (Loader::kSparse) {
+    if (rows > 0) sparse_dot(D, xs, x_off, loader, K, rows, ushort(lane));
+    return;
+  }
+  using WT = T;
   constexpr int BKP = G::kBK + 16 / sizeof(WT);
   constexpr int kTile = kBN * BKP;
-  const int row_start = int(desc.x);
-  const uint32_t expert = desc.y;
-  const int tile_rows = int(desc.z);
-
-  const int K_w = K * Q::kBits / 8;
-  const int K_g = K / Q::kGroup;
   const int K_it = K / G::kBK;
-  const int w_col = y_col;
-
-  const size_t w_row = size_t(expert) * N + w_col;
-  q.advance(w_row * K_g);
-  TileLoader<Q, G> loader(
-      w + w_row * K_w, K, q, sgid * 32 + lane);
   const bool loads = G::kLT == G::kThreads || sgid * 32 + lane < uint(G::kLT);
-
-  const int m0 = kSM * int(sgid / kWN);
-  const int rows = min(int(kSM), tile_rows - m0);
-  const device T* xs = x + size_t(row_start + max(0, min(m0, tile_rows - 1))) * K;
-
-  const short2 sc = BaseNAXFrag::get_coord();
-  int x_off[kTM][2];
-  STEEL_PRAGMA_UNROLL
-  for (short i = 0; i < kTM; i++) {
-    STEEL_PRAGMA_UNROLL
-    for (short h = 0; h < 2; h++) {
-      const int r = min(int(i * 16 + sc.y + h * 8), max(rows, 1) - 1);
-      x_off[i][h] = r * K + sc.x;
-    }
-  }
   const short m_frags = rows > 0 ? short((rows + 15) / 16) : short(0);
   const threadgroup WT* wsg = Ws + (sgid % kWN) * kSN * BKP;
-
-  NAXTile<float, kTM, kTN> D;
-  D.clear();
-
   if (loads) {
     loader.fetch(0);
     loader.store(Ws);
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  db_barrier<G>();
   for (int kb = 0; kb < K_it; kb++) {
     const bool more = kb + 1 < K_it;
     if (more && loads) {
@@ -597,6 +663,7 @@ METAL_FUNC void gather_db(
     const threadgroup WT* wb = wsg + (kb & 1) * kTile;
     STEEL_PRAGMA_UNROLL
     for (short kk1 = 0; kk1 < G::kBK; kk1 += kSK) {
+      if (rows <= 0) break;
       NAXTile<WT, kTN, 2> Btile;
       Btile.template load<WT, BKP, 1>(wb + kk1);
       const int k = kb * G::kBK + kk1;
@@ -635,8 +702,59 @@ METAL_FUNC void gather_db(
     if (more && loads) {
       loader.store(Ws + ((kb + 1) & 1) * kTile);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    db_barrier<G>();
   }
+}
+
+template <typename T, typename Q, typename G>
+METAL_FUNC void gather_db(
+    const device T* x,
+    const device uint8_t* w,
+    thread Q& q,
+    const uint4 desc,
+    const int y_col,
+    device T* y,
+    const int N,
+    const int K,
+    threadgroup typename Q::WT* Ws,
+    const uint sgid,
+    const uint lane) {
+  constexpr bool sparse = TileLoader<Q, G>::kSparse;
+  using LoadG = metal::conditional_t<sparse, Geo<32, 64>, G>;
+  static_assert(G::kBK == 64, "db runs 64-deep K steps");
+  const int row_start = int(desc.x);
+  const uint32_t expert = desc.y;
+  const int tile_rows = int(desc.z);
+
+  const int K_w = K * Q::kBits / 8;
+  const int K_g = K / Q::kGroup;
+  const int w_col = y_col;
+
+  const size_t w_row = size_t(expert) * N + w_col;
+  q.advance(w_row * K_g);
+  const short2 sc = BaseNAXFrag::get_coord();
+  const uint lid = sparse ? (sgid % kWN) * kSN + sc.y + 2 * sc.x : sgid * 32 + lane;
+  TileLoader<Q, LoadG> loader(
+      w + w_row * K_w, K, q, lid);
+
+  const int m0 = kSM * int(sgid / kWN);
+  const int rows = min(int(kSM), tile_rows - m0);
+  const device T* xs = x + size_t(row_start + max(0, min(m0, tile_rows - 1))) * K;
+
+  int x_off[kTM][2];
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < kTM; i++) {
+    STEEL_PRAGMA_UNROLL
+    for (short h = 0; h < 2; h++) {
+      const int r = min(int(i * 16 + sc.y + h * 8), max(rows, 1) - 1);
+      x_off[i][h] = r * K + sc.x;
+    }
+  }
+
+  NAXTile<float, kTM, kTN> D;
+  D.clear();
+
+  db_dot<G>(D, xs, x_off, loader, K, rows, Ws, sgid, lane);
 
   device T* yb = y + size_t(row_start + m0) * N + y_col + kSN * (sgid % kWN);
   if (rows >= kSM) D.store(yb, N);
@@ -674,6 +792,7 @@ METAL_FUNC bool tile_of(
 }
 
 } // namespace omlx_gqmm
+#endif
 
 using namespace metal;
 

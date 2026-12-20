@@ -114,6 +114,7 @@ pub const PluginStub = struct { shell: abi_plugin.Shell, caps: abi_plugin.Caps, 
 
 /// What the host reads about a loaded MLX model.
 pub const Facts = struct {
+    qwen4_w8a8: ?@import("../registry/model_settings.zig").Qwen4Mode = null,
     has_mtp: bool = false,
     has_transformer: bool = false,
     /// The model keeps per-request decode state outside the KV cache (no prompt logprobs, no prefix reuse).
@@ -155,6 +156,23 @@ pub const ModelProps = struct {
 
 /// The launch's choice for the qwen4 n-gram table read, shared host↔engine by name.
 pub const PleGpuChoice = enum { auto, on, off };
+
+/// Largest accepted decode share: at 0.9 the decoders own nine times each chunk's time.
+pub const PREFILL_DECODE_SHARE_MAX: f32 = 0.9;
+
+/// `--prefill-decode-share` / MLX_SERVE_PREFILL_DECODE_SHARE text to a share in [0, 0.9].
+/// Above 0.9 clamps; anything that is not a number >= 0 is an error.
+pub fn parseDecodeShare(text: []const u8) error{InvalidDecodeShare}!f32 {
+    const v = std.fmt.parseFloat(f32, text) catch return error.InvalidDecodeShare;
+    if (std.math.isNan(v) or v < 0) return error.InvalidDecodeShare;
+    return @min(v, PREFILL_DECODE_SHARE_MAX);
+}
+
+pub const DEFAULT_DECODE_SHARE: f32 = 0.25;
+
+pub fn resolveDecodeShare(flag: ?[]const u8) error{InvalidDecodeShare}!f32 {
+    return parseDecodeShare(flag orelse return DEFAULT_DECODE_SHARE);
+}
 
 /// The launch flags that set the engine's own process-wide settings, applied once (`configure`) before a model loads.
 pub const Flags = struct {
@@ -359,7 +377,12 @@ pub const Running = struct {
         const stream = try Stream.create(sch.allocator, sch.io);
         errdefer stream.release();
         var q = p;
-        q.sink = stream.sink();
+        q.sink = stream.sink(if (sch.metrics) |m| &m.generation_tokens_decoded_total else null);
+        if (q.return_progress) {
+            // Wire the request's flag to its embedded cell; the engine publishes
+            // through the slot's pointer copy.
+            q.progress = &stream.prefill_cell;
+        }
         stream.prompt_len = (p.full_prompt orelse p.prompt_ids).len;
         stream.engineHolds();
         var out: ?*Slot = null;

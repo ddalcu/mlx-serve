@@ -16,8 +16,11 @@ const layerCap = @import("../../engines/mlx/diag/profile.zig").layerCap;
 const env = @import("../../env.zig");
 const profileFwdOn = @import("prof.zig").profileFwdOn;
 const PREFILL_EVAL_CADENCE_DEFAULT = @import("../../engines/mlx/eval_cadence.zig").PREFILL_EVAL_CADENCE_DEFAULT;
+/// The trunk width the single-stream verify kernels and ladder were tuned and measured at (Qwen4-35B-A3B);
+/// other widths keep the stock path until measured.
+pub const SOLO_HIDDEN = 2048;
 const evalCadencePoint = @import("../../engines/mlx/eval_cadence.zig").evalCadencePoint;
-const ladderStepMulti = @import("../../engines/mlx/eval_cadence.zig").ladderStepMulti;
+const submitLadder = @import("../../engines/mlx/eval_cadence.zig").submitLadder;
 const prefillEvalCadenceApplies = @import("../../engines/mlx/eval_cadence.zig").prefillEvalCadenceApplies;
 const prefillEvalCadenceFor = @import("../../engines/mlx/eval_cadence.zig").prefillEvalCadenceFor;
 const MoeLayerWeights = @import("../../engines/mlx/layer_weights.zig").MoeLayerWeights;
@@ -25,6 +28,7 @@ const CaptureLayers = @import("../../engines/mlx/forward_ctx.zig").CaptureLayers
 const ForwardCtx = @import("../../engines/mlx/forward_ctx.zig").ForwardCtx;
 const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
 const testing = @import("../../engines/mlx/kv/cache.zig").testing;
+const glp = @import("glp.zig");
 const SSMCacheEntry = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
 const ssmFreeSpecCapture = @import("../../engines/mlx/ssm/entry.zig").ssmFreeSpecCapture;
 const ssmRollbackFromCapture = @import("../../engines/mlx/ssm/entry.zig").ssmRollbackFromCapture;
@@ -62,7 +66,7 @@ pub const QWEN4_DECODE_ASYNC_LADDER_DEFAULT: u32 = 4;
 pub fn qwen4VerifyRowsEligible(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: []const *ForwardCtx) bool {
     // A tensor shard's MoE is half of each expert until `moeTensorParallel` adds the
     // peer's half; the grouped arm calls `moeVerifyRows` directly and would skip it.
-    if (self.dist_tp != null) return false;
+    if (self.tp != null) return false;
     if (self.qwen4 == null or !mlx.streamIsGpu(self.s) or !moeRouterFusedEnabled() or
         token_rows.len < 2 or token_rows.len > 8 or token_rows.len != ctxs.len or
         self.config.hidden_size < 32 or self.config.num_experts_per_tok >= 32)
@@ -249,6 +253,7 @@ pub fn forwardQwen4VerifyRows(
             self.fwd_gen = row.generation;
             try self.hcWriteOrDefer(&row.h, value, read.inj, 1, row.seq, .{ .ctx = null }, &row.pending);
         }
+        for (rows[0..initialized]) |*row| try glp.steer(self, layer_idx, &row.h, 1, row.seq, &row.pending);
     }
 
     var join_lmhead = true;
@@ -308,14 +313,19 @@ pub fn forwardQwen4VerifyRows(
         defer _ = mlx.mlx_array_free(joined);
         try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 1, self.s));
         if (try verifyLmHeadProjection(self.s, joined, self.lm_head_w, self.lm_head_s, self.lm_head_b, lmhead_widths[0..initialized])) |logits| {
-            // The block stays published for the accept side; `out_logits`
-            // are views of it either way.
-            self.verify_joined_logits = logits;
+            var published = false;
+            errdefer if (!published) {
+                _ = mlx.mlx_array_free(logits);
+            };
             var offset: c_int = 0;
             for (rows[0..initialized], 0..) |row, i| {
                 try mlx.check(mlx.mlx_slice(&out_logits[i], logits, &.{ 0, offset, 0 }, 3, &.{ 1, offset + row.seq, mlx.getShape(logits)[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
                 offset += row.seq;
             }
+            // Publish only after every view slice succeeds so an error never strands `logits` on the trunk.
+            if (self.verify_joined_logits.ctx != null) _ = mlx.mlx_array_free(self.verify_joined_logits);
+            self.verify_joined_logits = logits;
+            published = true;
             verify_projection.mtp_verify_lmhead_rows_calls +%= 1;
             const Once = struct {
                 var logged = false;
@@ -491,11 +501,12 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
         var pre2 = try self.hcReadPending(&h, &lw.hc_mlp.?, 1, total, &pending);
         defer pre2.deinit();
         const mlp_out = switch (lw.mlp) {
-            .moe => |*mw| if (self.dist_tp) |tp| try self.moeTensorParallel(tp, pre2.mixed, mw, @intCast(layer_idx)) else try self.moeMLP(pre2.mixed, mw),
+            .moe => |*mw| if (self.tp) |tp| try self.moeTensorParallel(tp, pre2.mixed, mw) else try self.moeMLP(pre2.mixed, mw),
             .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
         };
         defer _ = mlx.mlx_array_free(mlp_out);
         try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, 1, total, if (layer_idx + 1 < n_layers) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null }, &pending);
+        try glp.steer(self, layer_idx, &h, 1, total, &pending);
         if (prefillEvalCadenceApplies(total) and ((layer_idx + 1) % eval_cadence == 0 or layer_idx + 1 == n_layers)) {
             // One sync for every row: `evalCadencePoint`'s reason to name each conv_state holds per row.
             const vec = mlx.mlx_vector_array_new();
@@ -509,6 +520,9 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
     }
 
     try self.hcFlush(&h, 1, total, &pending);
+    // Grouped cold prefill returns lazy `capture_hidden*` slices before the tail chunk runs; materialize and settle
+    // streamed expert slots now so a following chunk's `fetch()` cannot overwrite still-unevaluated slot buffers.
+    if (self.hasStreamedExperts()) try self.evalAndSettleStreamed(&.{h});
     var last_idx: [MAX_BATCH_ROWS]i32 = undefined;
     for (ctxs, 0..) |ctx, i| {
         ctx.moe_seq_offset.* += @intCast(seqs[i]);
@@ -547,6 +561,19 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
         try mlx.check(mlx.mlx_slice(&out_logits[i], logits, &.{ 0, r, 0 }, 3, &.{ 1, r + 1, vocab }, 3, &.{ 1, 1, 1 }, 3, self.s));
         done += 1;
     }
+}
+
+const CadenceAction = enum { skip, submit, wait };
+
+// Overlap graph construction with GPU work on short, single-stream verification passes.
+fn verifyLadder(seq: c_int, verify: bool, captures: bool, dual_nax: bool) u32 {
+    if (!dual_nax or !verify or seq < 2 or seq > 8) return 0;
+    return if (captures) 0 else 8;
+}
+
+fn prefillCheckpoint(seq: c_int, done: usize, layers: usize, cadence: u32, dual_nax: bool) CadenceAction {
+    if (!prefillEvalCadenceApplies(seq) or (done != layers and done % cadence != 0)) return .skip;
+    return if (dual_nax and cadence > 1 and done != layers) .submit else .wait;
 }
 
 /// `x[:, start:start+len]` of a `[1, T, D]` array.
@@ -619,6 +646,9 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         _ = mlx.mlx_array_free(h);
         h = h32;
     }
+    if (self.w8a8.mode != .off and ctx.batch_slots == null and mlx.mlx_array_dtype(h) == .bfloat16)
+        self.w8a8.begin(batch, seq_len, self.spec_capture_ssm);
+    defer if (self.w8a8.active != .off) self.w8a8.end();
     // M-RoPE chunk tables: read by every full-attn layer AND the QSA
     // indexer's queries (its pooled block keys take a strided build).
     try self.beginMropeChunk(ctx, @intCast(offset), @intCast(seq_len), mlx.mlx_array_dtype(h));
@@ -640,7 +670,23 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     var pending: ?HcPending = null;
     defer if (pending) |*pd| pd.deinit();
 
-    const ladder = if (ctx.batch_slots != null) self.decode_async_ladder_qwen4 else self.decode_async_ladder;
+    const dual_nax = if (ctx.batch_slots == null and self.dist_peer == null and mlx.streamIsGpu(self.s)) blk: {
+        const gpu = @import("../../mlx/device.zig").device();
+        break :blk gpu.nax and gpu.dies == 2;
+    } else false;
+    const solo = dual_nax and batch == 1 and cfg.hidden_size == SOLO_HIDDEN and
+        (!@import("builtin").is_test or verify_projection.single_verify_test_features[@backingInt(verify_projection.SingleVerifyFeature.solo)]);
+    const ladder = if (is_prefill)
+        (if (ctx.batch_slots != null and seq_len <= 8)
+            self.decode_async_ladder_qwen4
+        else
+            verifyLadder(seq_len, ctx.spec_verify, ctx.capture_layers != null, solo))
+    else if (ctx.batch_slots != null)
+        self.decode_async_ladder_qwen4
+    else
+        self.decode_async_ladder;
+    self.solo_decode = solo and (!is_prefill or ladder != 0);
+    defer self.solo_decode = false;
     var ladder_blocked = false;
     for (0..layerCap(cfg.num_hidden_layers)) |layer_idx| {
         const li: u32 = @intCast(layer_idx);
@@ -687,7 +733,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         defer pre2.deinit();
         try prof.lap(pre2.mixed, .hc_read);
         const mlp_out = if (si.mlp) try standinRef(pre2.mixed) else switch (lw.mlp) {
-            .moe => |*mw| if (self.dist_tp) |tp| try self.moeTensorParallel(tp, pre2.mixed, mw, li) else try self.moeMLP(pre2.mixed, mw),
+            .moe => |*mw| if (self.tp) |tp| try self.moeTensorParallel(tp, pre2.mixed, mw) else try self.moeMLP(pre2.mixed, mw),
             .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
         };
         defer _ = mlx.mlx_array_free(mlp_out);
@@ -699,9 +745,10 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
         };
         if (si.hc) h = try self.hcWrite(h, mlp_out, pre2.inj, batch, seq_len) else try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, batch, seq_len, if (layer_idx + 1 < layerCap(cfg.num_hidden_layers)) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null }, &pending);
         if (prof.timing) try self.hcFlush(&h, batch, seq_len, &pending);
+        try glp.steer(self, layer_idx, &h, batch, seq_len, &pending);
         try prof.lap(h, .hc_write);
         prof.endLayer(if (lw.ple != null) .ple else if (lw.attn == .linear) .gdn else .attn);
-        if (ladder != 0 and seq_len == 1 and (layer_idx + 1) % ladder == 0 and !ladder_blocked) {
+        if (ladder != 0 and (layer_idx + 1) % ladder == 0 and !ladder_blocked) {
             // A host-filled PLE leaf reads as zeros until `flushDeferredPle`, so fill it before the first early
             // eval; while its ids are still a lazy sample, skip the ladder for this forward rather than sync.
             if (ctx.ple_pending) |pp| if (!pp.gpu) {
@@ -709,7 +756,7 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                 if (mlx._mlx_array_is_available(&ids_avail, pp.token_ids) == 0 and ids_avail) try self.flushDeferredPle(ctx) else ladder_blocked = true;
             };
             // `mlp_out` rides along: the HC write that folds it into `h` is deferred to the next read.
-            if (!ladder_blocked) ladderStepMulti(&.{ h, mlp_out }, ladder, layer_idx, seq_len);
+            if (!ladder_blocked) submitLadder(&.{ h, mlp_out }, ladder);
         }
 
         if (!self.config.dflash_bound) if (ctx.capture_layers) |cl| {
@@ -720,9 +767,11 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                 }
             }
         };
-        if (is_prefill and prefillEvalCadenceApplies(seq_len) and ((layer_idx + 1) % eval_cadence == 0 or layer_idx + 1 == layerCap(cfg.num_hidden_layers))) {
-            try evalCadencePoint(h, ctx.ssm_entries);
-        }
+        if (is_prefill) switch (prefillCheckpoint(seq_len, layer_idx + 1, layerCap(cfg.num_hidden_layers), eval_cadence, dual_nax)) {
+            .skip => {},
+            .submit => try @import("../../engines/mlx/eval_cadence.zig").submitCadencePoint(h, ctx.ssm_entries, true),
+            .wait => try evalCadencePoint(h, ctx.ssm_entries),
+        };
         dt.layer(h, layer_idx);
     }
 
@@ -2412,6 +2461,17 @@ fn expectLogitBitsEqual(want: []const f32, got: []const f32) !void {
     return error.TestExpectedEqual;
 }
 
+test "qwen4 verify ladder overlaps short MTP rounds only on dual NAX" {
+    try testing.expectEqual(0, verifyLadder(4, true, true, true));
+    try testing.expectEqual(0, verifyLadder(4, false, true, true));
+    try testing.expect(verifyLadder(4, true, false, true) > 0);
+    try testing.expectEqual(0, verifyLadder(4, true, true, false));
+    try testing.expect(verifyLadder(2, true, false, true) > 0);
+    try testing.expect(verifyLadder(8, true, false, true) > 0);
+    try testing.expectEqual(0, verifyLadder(1, true, false, true));
+    try testing.expectEqual(0, verifyLadder(9, true, false, true));
+}
+
 test "qwen4 decode ladder: serial decode keeps the default off; an explicit stride fills host ids first, skips lazy ones" {
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     standin.qwen4_standin_override = .{ .gdn = true, .attn = true, .mlp = true, .hc = true };
@@ -2506,4 +2566,14 @@ test "qwen4 decode ladder: batched N=2 decode fills the PLE leaf first, logits a
             }
         }
     }
+}
+
+test "qwen4 prefill submits intermediate checkpoints but waits at the last layer and under memory pressure" {
+    try std.testing.expectEqual(CadenceAction.skip, prefillCheckpoint(1, 4, 40, 4, true));
+    try std.testing.expectEqual(CadenceAction.skip, prefillCheckpoint(7, 40, 40, 4, true));
+    try std.testing.expectEqual(CadenceAction.skip, prefillCheckpoint(4096, 3, 40, 4, true));
+    try std.testing.expectEqual(CadenceAction.wait, prefillCheckpoint(4096, 4, 40, 1, true));
+    try std.testing.expectEqual(CadenceAction.wait, prefillCheckpoint(4096, 4, 40, 4, false));
+    try std.testing.expectEqual(CadenceAction.wait, prefillCheckpoint(4096, 39, 39, 4, true));
+    try std.testing.expectEqual(CadenceAction.submit, prefillCheckpoint(4096, 4, 40, 4, true));
 }

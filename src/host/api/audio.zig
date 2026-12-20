@@ -39,6 +39,7 @@ const sendEnsureLoadedError = @import("../http/errors.zig").sendEnsureLoadedErro
 const countRejected = @import("../http/errors.zig").countRejected;
 const contextOverflowMessage = @import("../http/errors.zig").contextOverflowMessage;
 const sendErrorResponse = @import("../http/errors.zig").sendErrorResponse;
+const sendWrongModel = @import("../http/errors.zig").sendWrongModel;
 const MediaItem = @import("../media/placeholders.zig").MediaItem;
 const prepareMultimodalItems = @import("../media/encode.zig").prepareMultimodalItems;
 const multimodalFailure = @import("../media/encode.zig").multimodalFailure;
@@ -67,7 +68,7 @@ pub fn handleTranscriptions(allocator: std.mem.Allocator, stream: *Conn, body: [
     const hears = mlx_engine.facts(lm).hears;
     if (!hears) {
         log.warn("POST /v1/audio/transcriptions -> 400 (no audio tower)\n", .{});
-        try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "This model does not transcribe audio: target a Qwen3-ASR model (and do not run it with --no-vision, which drops its audio tower)", 400);
+        try sendWrongModel(allocator, stream, "This model does not transcribe audio: target a Qwen3-ASR model (and do not run it with --no-vision, which drops its audio tower)", 400);
         return;
     }
     const form = transcription_mod.parseForm(body, content_type) catch |err| {
@@ -229,7 +230,7 @@ fn transcribeClip(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel,
     const spec = false;
     const mtp = config.isNemoSpeech();
     var timer = Stopwatch.init(stream.io);
-    const result = nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, .{ .temperature = form.temperature }, config.eosTokenSlice(), 0, false, enable_thinking, spec, spec, mtp, spec, getTimeoutNs(), slot_ve, mm.media, 0, .{}, 0, false, null, null, null, stream) catch |err| {
+    const result = nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, .{ .temperature = form.temperature }, config.eosTokenSlice(), 0, false, enable_thinking, spec, spec, mtp, spec, getTimeoutNs(), slot_ve, mm.media, 0, .{}, 0, false, null, null, .text, stream) catch |err| {
         log.err("  -> {s}\n", .{@errorName(err)});
         sendGenerationError(allocator, stream, err, .openai) catch {};
         return null;
@@ -289,7 +290,7 @@ pub fn handleSpeech(allocator: std.mem.Allocator, stream: *Conn, body: []const u
     const max_tokens = clampMaxTokens(SPEECH_MAX_FRAMES, prompt_ids.len, effective_ctx);
     if (!try checkAttentionMemory(allocator, stream, prompt_ids, max_tokens, config, false, null, lm, false, 0)) return;
     var timer = Stopwatch.init(stream.io);
-    const result = nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, .{ .temperature = 0 }, config.eosTokenSlice(), 0, false, false, false, false, false, false, getTimeoutNs(), null, &.{}, 0, .{}, 0, false, null, null, .{}, stream) catch |err| {
+    const result = nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, .{ .temperature = 0 }, config.eosTokenSlice(), 0, false, false, false, false, false, false, getTimeoutNs(), null, &.{}, 0, .{}, 0, false, null, null, .{ .speech = .{} }, stream) catch |err| {
         log.err("  -> {s}\n", .{@errorName(err)});
         sendGenerationError(allocator, stream, err, .openai) catch {};
         return;

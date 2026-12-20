@@ -12,6 +12,7 @@ const log = @import("../../../sdk/util/log.zig");
 const gdn_decode = @import("../../../sdk/blocks/gdn/decode.zig");
 const decode_fused = @import("../../../sdk/blocks/gdn/decode_fused.zig");
 const checkpoint = @import("../../../engines/mlx/ssm/checkpoint.zig");
+const ssm_group = @import("../../../engines/mlx/ssm/group.zig");
 const Trunk = @import("../trunk.zig").Trunk;
 const LinearAttnWeights = @import("../../../sdk/blocks/gdn/gated_delta_net.zig").LinearAttnWeights;
 const GdnProj = @import("../../../sdk/blocks/gdn/gated_delta_net.zig").GdnProj;
@@ -49,6 +50,10 @@ const gdnRecurOps = kernels.gdnRecurOps;
 const gdnRouteKernel = kernels.gdnRouteKernel;
 const gdnSetGrid = kernels.gdnSetGrid;
 const getGdnKernelSeq = kernels.getGdnKernelSeq;
+
+fn widePipeline(gpu: @import("../../../mlx/device.zig").Device, batch: c_int, hk: c_int, hv: c_int, dv: c_int) bool {
+    return gpu.nax and gpu.dies == 2 and batch == 1 and hk == 16 and hv == 32 and dv == 128;
+}
 
 pub fn gatedDeltaNet(
     self: *Trunk,
@@ -100,10 +105,20 @@ pub fn gatedDeltaNetProjected(
     defer _ = mlx.mlx_array_free(z_proj);
     defer _ = mlx.mlx_array_free(a_proj);
     defer _ = mlx.mlx_array_free(b_proj);
-    const batched_fold_decode = !self.spec_capture_ssm and seq_len == 1 and batch >= 4 and
+    const sparse_rm: ?gdn_decode.RowMap = if (self.ssm_row_map.ctx != null) .{
+        .map = self.ssm_row_map,
+        .cap = self.ssm_state_cap,
+    } else null;
+    const fold_decode = !self.spec_capture_ssm and seq_len == 1 and (foldWidth(batch, la.in.w.ctx != null) or sparse_rm != null) and
         batch <= gdn_decode.recurMaxBatch() and projected == null and
         ssm.initialized and ssm.ssm_state.ctx != null and kernel == 4 and
         gdnDecodeRecurEnabled() and naxAvailable();
+    // Wide verify rows (>16) already bypass the M<=16 verify tile; join la.in into one GEMM
+    // and let `recurSeqFoldJoined` read it in place without slicing or contiguous copies.
+    const fold_verify_joined = self.spec_capture_ssm and seq_len >= 1 and seq_len <= gdn_decode.FOLD_MAX_SEQ and
+        batch * seq_len > 16 and batch <= gdn_decode.recurMaxBatch() and projected == null and
+        la.in.w.ctx != null and ssm.initialized and ssm.ssm_state.ctx != null and kernel == 4 and
+        gdnDecodeRecurEnabled() and gdnVerifyFoldEnabled() and naxAvailable();
     if (projected) |values| {
         qkv = values.qkv;
         z_proj = values.z;
@@ -187,10 +202,10 @@ pub fn gatedDeltaNetProjected(
         z_proj = try standinOnes(&[_]c_int{ batch, seq_len, value_dim }, self.s);
         a_proj = try standinOnes(&[_]c_int{ batch, seq_len, num_v_heads }, self.s);
         b_proj = try standinOnes(&[_]c_int{ batch, seq_len, num_v_heads }, self.s);
-    } else if (la.in.w.ctx != null and (self.rowGroupServes(batch * seq_len) or batched_fold_decode)) {
+    } else if (la.in.w.ctx != null and (self.rowGroupServes(batch * seq_len) or fold_decode or fold_verify_joined)) {
         const all = try self.qmatmul(x, la.in.w, la.in.s, la.in.b);
         in_all = all;
-        if (!batched_fold_decode) {
+        if (!fold_decode and !fold_verify_joined) {
             qkv = mlx.mlx_array_new();
             z_proj = mlx.mlx_array_new();
             a_proj = mlx.mlx_array_new();
@@ -237,9 +252,13 @@ pub fn gatedDeltaNetProjected(
     const inv_scale_sq = self.gdn_q_scale.?;
     const inv_sqrt_sc = self.gdn_k_scale.?;
 
-    // Batched NAX decode (B >= 4, S == 1): single-launch prework + recurrence + norm-gate
-    // reading joined `la.in` in place when available.
-    if (batched_fold_decode) {
+    // Solo decode already joins the projections. Read them in place, without changing
+    // how the two- and three-row matmuls reduce K.
+    const deferred_rb: ?gdn_decode.Rollback = if (self.deferred_rollback_idx.ctx != null and ssm.spec_state_seq.ctx != null) .{
+        .prev_state_seq = ssm.spec_state_seq,
+        .idx = self.deferred_rollback_idx,
+    } else null;
+    if (fold_decode) {
         if (self.gdn_eps == null) self.gdn_eps = mlx.mlx_array_new_float(cfg.rms_norm_eps);
         const joined: ?gdn_decode.JoinedDecode = if (in_all.ctx != null) .{
             .all = in_all,
@@ -247,7 +266,8 @@ pub fn gatedDeltaNetProjected(
             .a_off = la.in.widths[0] + la.in.widths[1],
             .b_off = la.in.widths[0] + la.in.widths[1] + la.in.widths[2],
         } else null;
-        if (try gdn_decode.recurFold(.{ .hk = num_k_heads, .hv = num_v_heads, .dk = dk, .dv = dv }, .{
+        const compiles_before = gdn_decode.kernel_compiles;
+        const rf = try gdn_decode.recurFold(.{ .hk = num_k_heads, .hv = num_v_heads, .dk = dk, .dv = dv }, .{
             .qkv = qkv,
             .z = z_proj,
             .a = a_proj,
@@ -262,15 +282,23 @@ pub fn gatedDeltaNetProjected(
             .norm_w = la.norm_w,
             .eps = self.gdn_eps.?,
             .signs = .{ .ctx = null },
-        }, joined, false, self.s)) |f| {
+            .rollback = deferred_rb,
+            .row_map = sparse_rm,
+        }, joined, false, self.s);
+        if (self.cost_trace_active and gdn_decode.kernel_compiles != compiles_before) self.cost_kernel_compiled = true;
+        if (rf) |f| {
             defer _ = mlx.mlx_array_free(f.gated);
             _ = mlx.mlx_array_free(ssm.conv_state);
             ssm.conv_state = f.conv_state;
             _ = mlx.mlx_array_free(ssm.ssm_state);
             ssm.ssm_state = f.ssm_state;
+            if (deferred_rb != null) {
+                _ = mlx.mlx_array_free(ssm.spec_state_seq);
+                ssm.spec_state_seq = .{ .ctx = null };
+            }
             if (!decode_fused.gdn_decode_fold_engaged) {
                 decode_fused.gdn_decode_fold_engaged = true;
-                log.info("[gdn] batched decode fold engaged: B={d} Hk={d} Hv={d} joined={}\n", .{ batch, num_k_heads, num_v_heads, joined != null });
+                log.info("[gdn] decode fold engaged: B={d} Hk={d} Hv={d} joined={}\n", .{ batch, num_k_heads, num_v_heads, joined != null });
             }
             return if (skip_output) standinRef(f.gated) else self.qmatmul(f.gated, la.out_w, la.out_s, la.out_b);
         }
@@ -292,6 +320,7 @@ pub fn gatedDeltaNetProjected(
     if (batch >= 1 and batch <= gdn_decode.recurMaxBatch() and seq_len == 1 and projected == null and
         !self.spec_capture_ssm and ssm.initialized and ssm.ssm_state.ctx != null and kernel == 4 and gdnDecodeRecurEnabled())
     fast: {
+        if (deferred_rb != null) try ssm_group.ssmMaterializeDeferredState(self.s, ssm, self.deferred_rollback_idx);
         if (self.gdn_eps == null) self.gdn_eps = mlx.mlx_array_new_float(cfg.rms_norm_eps);
         const r = (try gdn_decode.recur(.{ .hk = num_k_heads, .hv = num_v_heads, .dk = dk, .dv = dv }, .{
             .qkv = qkv,
@@ -330,12 +359,18 @@ pub fn gatedDeltaNetProjected(
     // MTP verify rows (spec capture, 2 <= S <= 8): the same kernel over S
     // tokens with the per-step state capture rollback reads, then the norm-gate.
     // A grouped verify's `projected` slices ride it too, or its rows round unlike a solo verify's.
-    if (batch >= 1 and batch <= 16 and seq_len >= 1 and seq_len <= gdn_decode.MAX_SEQ and
+    if (batch >= 1 and batch <= gdn_decode.recurMaxBatch() and seq_len >= 1 and seq_len <= gdn_decode.MAX_SEQ and
         self.spec_capture_ssm and ssm.initialized and ssm.ssm_state.ctx != null and kernel == 4 and gdnDecodeRecurEnabled())
     fast: {
         if (self.gdn_eps == null) self.gdn_eps = mlx.mlx_array_new_float(cfg.rms_norm_eps);
         const geo = gdn_decode.Geometry{ .hk = num_k_heads, .hv = num_v_heads, .dk = dk, .dv = dv };
-        const ins = gdn_decode.Inputs{
+        const joined_v: ?gdn_decode.JoinedDecode = if (fold_verify_joined and in_all.ctx != null) .{
+            .all = in_all,
+            .z_off = la.in.widths[0],
+            .a_off = la.in.widths[0] + la.in.widths[1],
+            .b_off = la.in.widths[0] + la.in.widths[1] + la.in.widths[2],
+        } else null;
+        var ins = gdn_decode.Inputs{
             .qkv = qkv,
             .z = z_proj,
             .a = a_proj,
@@ -350,10 +385,15 @@ pub fn gatedDeltaNetProjected(
             .norm_w = la.norm_w,
             .eps = self.gdn_eps.?,
             .signs = .{ .ctx = null },
+            .rollback = deferred_rb,
+            .row_map = sparse_rm,
         };
         // A chain in one dispatch: recurrence, norm-gate and the rollback conv input.
         if (gdnVerifyFoldEnabled()) fold: {
-            const f = (try gdn_decode.recurSeqFold(geo, seq_len, ins, false, self.s)) orelse break :fold;
+            const compiles_before = gdn_decode.kernel_compiles;
+            const rf = try gdn_decode.recurSeqFoldJoined(geo, seq_len, ins, joined_v, false, self.s);
+            if (self.cost_trace_active and gdn_decode.kernel_compiles != compiles_before) self.cost_kernel_compiled = true;
+            const f = rf orelse break :fold;
             defer _ = mlx.mlx_array_free(f.gated);
             if (ssm.spec_conv_input.ctx != null) _ = mlx.mlx_array_free(ssm.spec_conv_input);
             ssm.spec_conv_input = f.conv_input;
@@ -369,10 +409,33 @@ pub fn gatedDeltaNetProjected(
             }
             return if (skip_output) standinRef(f.gated) else self.qmatmul(f.gated, la.out_w, la.out_s, la.out_b);
         }
+        // Fallback when recurSeqFoldJoined declines: slice joined `in_all` lazily.
+        if (in_all.ctx != null and qkv.ctx == null) {
+            qkv = mlx.mlx_array_new();
+            z_proj = mlx.mlx_array_new();
+            a_proj = mlx.mlx_array_new();
+            b_proj = mlx.mlx_array_new();
+            try la.in.part(&qkv, in_all, 0, self.s);
+            try la.in.part(&z_proj, in_all, 1, self.s);
+            try la.in.part(&a_proj, in_all, 2, self.s);
+            try la.in.part(&b_proj, in_all, 3, self.s);
+        }
+        ins.qkv = qkv;
+        ins.z = z_proj;
+        ins.a = a_proj;
+        ins.b = b_proj;
+        ins.row_map = null;
         const r = (try gdn_decode.recurSeq(geo, seq_len, ins, self.s)) orelse break :fast;
         defer _ = mlx.mlx_array_free(r.y);
-        const flat = (try gdnNormGateFused(self.s, r.y, z_proj, 0, value_dim, la.norm_w, self.gdn_eps.?, false, num_v_heads, dv, 1, seq_len)) orelse {
+        var r_taken = false;
+        errdefer if (!r_taken) {
+            inline for (.{ r.conv_state, r.ssm_state, r.state_seq }) |a| {
+                _ = mlx.mlx_array_free(a);
+            }
+        };
+        const flat = (try gdnNormGateFused(self.s, r.y, z_proj, 0, value_dim, la.norm_w, self.gdn_eps.?, false, num_v_heads, dv, batch, seq_len)) orelse {
             inline for (.{ r.conv_state, r.ssm_state, r.state_seq }) |a| _ = mlx.mlx_array_free(a);
+            r_taken = true;
             break :fast;
         };
         defer _ = mlx.mlx_array_free(flat);
@@ -383,7 +446,7 @@ pub fn gatedDeltaNetProjected(
             const vec = mlx.mlx_vector_array_new_data(&arr, 2);
             defer _ = mlx.mlx_vector_array_free(vec);
             mlx.check(mlx.mlx_concatenate_axis(&conv_input, vec, 1, self.s)) catch |e| {
-                inline for (.{ conv_input, r.conv_state, r.ssm_state, r.state_seq }) |a| _ = mlx.mlx_array_free(a);
+                _ = mlx.mlx_array_free(conv_input);
                 return e;
             };
         }
@@ -395,11 +458,16 @@ pub fn gatedDeltaNetProjected(
         ssm.conv_state = r.conv_state;
         _ = mlx.mlx_array_free(ssm.ssm_state);
         ssm.ssm_state = r.ssm_state;
+        r_taken = true;
         if (!decode_fused.gdn_verify_recur_engaged) {
             decode_fused.gdn_verify_recur_engaged = true;
             log.info("[gdn] verify recur engaged: S={d} Hk={d} Hv={d}\n", .{ seq_len, num_k_heads, num_v_heads });
         }
         return if (skip_output) standinRef(flat) else self.qmatmul(flat, la.out_w, la.out_s, la.out_b);
+    }
+
+    if (self.deferred_rollback_idx.ctx != null and ssm.spec_state_seq.ctx != null) {
+        try ssm_group.ssmMaterializeDeferredState(self.s, ssm, self.deferred_rollback_idx);
     }
 
     var q_scaled = mlx.mlx_array_new();
@@ -630,11 +698,9 @@ pub fn gatedDeltaNetProjected(
             ssm.spec_state_seq = r.state_seq;
         }
     } else if (self.spec_capture_ssm) {
-        // Spec verify pass: emit per-position states so partial-accept
-        // rollback needs no re-forward. state_seq: [T, B, Hv, Dv, Dk]
-        // (last row unwritten — capture-tail trim), final state as its
-        // own [B, Hv, Dv, Dk] output.
-        const state_seq_shape = [_]c_int{ seq_len, batch, num_v_heads, dv, dk };
+        // Spec verify pass: emit per-position states [max(T-1,1), B, Hv, Dv, Dk]
+        // (t = T-1 is skipped by the kernel since final state is its own output).
+        const state_seq_shape = [_]c_int{ @max(seq_len - 1, 1), batch, num_v_heads, dv, dk };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &state_seq_shape, 5, gdn_state_dtype));
         const state_out_shape = [_]c_int{ batch, num_v_heads, dv, dk };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(config, &state_out_shape, 4, gdn_state_dtype));
@@ -694,7 +760,14 @@ pub fn gatedDeltaNetProjected(
             gdnBlockTFor(GDN_BLOCK_T, dk, gdn_in_itemsize)
         else
             null;
-        const route: GdnRoute = if (blocked_tb == null) .stock else if (gdnPipelinedEnabled(cfg.model_type)) .pipelined else .blocked;
+        const route: GdnRoute = if (blocked_tb == null)
+            .stock
+        else if (!gdnPipelinedEnabled(cfg.model_type))
+            .blocked
+        else if (widePipeline(@import("../../../mlx/device.zig").device(), batch, num_k_heads, num_v_heads, dv))
+            .pipelined_wide
+        else
+            .pipelined;
         try gdnSetGrid(config, route, dv, num_v_heads, batch);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "InT", gdn_in_dtype));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(config, "StT", gdn_state_dtype));
@@ -1007,4 +1080,26 @@ pub fn computeGdnGate(self: *const Trunk, A_log: mlx.mlx_array, a: mlx.mlx_array
         }
     }
     return gdnGateChain(A_log, a, dt_bias, gdnChainGateDtype(mlx.mlx_array_dtype(a), self.ssmStateDtype()), self.s);
+}
+
+fn foldWidth(batch: c_int, joined: bool) bool {
+    return (batch == 1 and joined) or batch >= 4;
+}
+
+test "qwen4 GDN decode fold reads a joined solo projection without changing the small batch lane" {
+    try std.testing.expect(foldWidth(1, true));
+    try std.testing.expect(!foldWidth(1, false));
+    try std.testing.expect(!foldWidth(2, true));
+    try std.testing.expect(!foldWidth(3, true));
+    try std.testing.expect(foldWidth(4, false));
+}
+
+test "qwen4 GDN prefill doubles the value tile only on the measured dual-die geometry" {
+    const gpu = @import("../../../mlx/device.zig").Device{ .nax = true, .dies = 2 };
+    try std.testing.expect(widePipeline(gpu, 1, 16, 32, 128));
+    try std.testing.expect(!widePipeline(.{ .dies = 2 }, 1, 16, 32, 128));
+    try std.testing.expect(!widePipeline(.{ .nax = true }, 1, 16, 32, 128));
+    try std.testing.expect(!widePipeline(gpu, 2, 16, 32, 128));
+    try std.testing.expect(!widePipeline(gpu, 1, 16, 48, 128));
+    try std.testing.expect(!widePipeline(gpu, 1, 16, 32, 64));
 }

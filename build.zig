@@ -9,6 +9,7 @@ const lint = @import("build/lint.zig");
 const linux = @import("build/linux.zig");
 const macos = @import("build/macos.zig");
 const plugins = @import("build/plugins.zig");
+const routes_build = @import("build/routes.zig");
 const standalone = @import("build/standalone.zig");
 
 comptime {
@@ -46,9 +47,10 @@ pub fn build(b: *std.Build) void {
     const linux_or_windows = target.result.os.tag == .linux or target.result.os.tag == .windows;
     const plugin_names = plugins.generate(b, if (linux_or_windows) units_opt orelse false else units);
 
-    // `lint`, `lint-test`, `unit-closure`.
+    // `lint`, `lint-test`, `unit-closure`, `routes-json`.
     lint.add(b);
-    // The macOS SDK and webp; on a macOS target, webp's version and the staged mlx are checked here, for every step.
+    routes_build.add(b);
+    // The macOS SDK; on a macOS target, the staged mlx is checked here, for every step.
     const host = config.Host.init(b, target);
     // `preview-test`: the hermetic JPEG / Latent2RGB tests, the only graph a Linux Cloud Agent can build. Native query:
     // it does not inherit the macOS 26.2 minos default_target.
@@ -65,12 +67,13 @@ pub fn build(b: *std.Build) void {
     // `test-build`, `test`.
     const tests = macos.addUnitTests(&graph, plugin_names);
     // `kit`, and the kit's example plugins built from it as dylibs the unit tests load; its closure's tests join `test`.
-    kit.add(b, graph.version, graph.optimize, tests.runs);
-    kit.addTests(b, tests.host_step);
+    const kit_files = kit.add(b, graph.version, graph.optimize, tests.runs);
+    kit.addTests(b, tests.host_step, kit_files);
+    routes_build.addTests(b, tests.host_step);
     // `check`.
     macos.addCheck(&graph, plugin_names);
     // `vz-agent`, `vz-agent-host`; its host-side tests join `test`.
     standalone.addVzAgent(b, target, optimize, tests.host_step);
     // `ios-lib`, `ios-lib-sim`.
-    ios.add(b, graph.version, host.brew_prefix);
+    ios.add(b, graph.version);
 }

@@ -31,6 +31,8 @@ pub const ThinkBound = struct {
         if (id == self.closer_id) {
             in_think.* = false;
             return .closed;
+        } else if (self.fired and !in_think.*) {
+            return .unchanged;
         } else if (after_opener and id == self.opener_next.?) {
             in_think.* = true;
             return .opened;
@@ -82,6 +84,7 @@ pub const ThinkBound = struct {
     /// Single token ID that flips `in_think` on the very next token, or null if no single token can.
     pub fn flipTriggerId(self: *const ThinkBound) ?u32 {
         if (self.in_think) return self.closer_id;
+        if (self.fired) return null;
         if (self.opener_seen) return self.opener_next;
         if (self.opener_next == null) return self.opener_id;
         return null;
@@ -220,5 +223,33 @@ test "ThinkBound: inThinkAfter and phaseChangeIndex track bare and two-token pha
     try testing.expectEqual(@as(?u32, OPEN), bare.flipTriggerId());
     try testing.expectEqual(@as(?u32, THOUGHT), gemma.flipTriggerId());
     gemma.opener_seen = false;
+    try testing.expectEqual(@as(?u32, null), gemma.flipTriggerId());
+}
+
+test "ThinkBound: once fired and closed, a later opener never reopens thinking" {
+    // Budget enforcement closes thinking permanently so temperature and phase tracking stay in the answer phase.
+    const OPEN: u32 = 10;
+    const CLOSE: u32 = 11;
+    const forced = [_]u32{ 30, CLOSE, 32 };
+    var tb = ThinkBound{ .budget = 2, .opener_id = OPEN, .closer_id = CLOSE, .forced = &forced, .in_think = false };
+    tb.observe(&.{ OPEN, 1, 2 });
+    try testing.expect(tb.due());
+    tb.fired = true;
+    tb.observe(&.{ OPEN, 1, 2, 30, CLOSE, 32, OPEN, 3, 4 });
+    try testing.expect(!tb.in_think);
+    try testing.expect(!tb.due());
+    try testing.expect(!tb.inThinkAfter(OPEN));
+    try testing.expectEqual(@as(?usize, null), tb.phaseChangeIndex(null, &.{ OPEN, 5 }));
+    try testing.expectEqual(@as(?u32, null), tb.flipTriggerId());
+
+    const CH: u32 = 100;
+    const THOUGHT: u32 = 45518;
+    var gemma = ThinkBound{ .budget = 1, .opener_id = CH, .opener_next = THOUGHT, .closer_id = CLOSE, .forced = &forced, .in_think = false };
+    gemma.observe(&.{ CH, THOUGHT, 1 });
+    try testing.expect(gemma.due());
+    gemma.fired = true;
+    gemma.observe(&.{ CH, THOUGHT, 1, 30, CLOSE, CH, THOUGHT, 2 });
+    try testing.expect(!gemma.in_think);
+    try testing.expect(!gemma.inThinkAfter(THOUGHT));
     try testing.expectEqual(@as(?u32, null), gemma.flipTriggerId());
 }

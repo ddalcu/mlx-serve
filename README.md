@@ -11,6 +11,22 @@ Run open models on your Mac: chat, coding agents, images, video, music, speech a
 
 **[Download for Mac](https://github.com/ddalcu/mlx-serve/releases/latest/download/MLX-Serve.dmg)** · [Homebrew](#install) · [iPhone](https://apps.apple.com/us/app/mlx-chat-local-ai/id6787603518) · [Linux](#linux-and-windows) · [mlxserve.com](https://mlxserve.com/) · [简体中文](README.zh-CN.md)
 
+<p align="center">
+  <a href="https://trendshift.io/repositories/43025"><img src="https://trendshift.io/api/badge/repositories/43025" alt="ddalcu%2Fmlx-serve | Trendshift" width="250" height="55"></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/ddalcu/mlx-serve/releases"><img src="https://img.shields.io/badge/Download-0071e3?style=for-the-badge&logo=apple&logoColor=white" alt="Download MLX-Serve"></a>
+  <a href="https://ko-fi.com/ddalcu"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white" alt="Buy me a coffee on Ko-fi"></a>
+  <a href="https://discord.gg/NJQrf3TaP"><img src="https://img.shields.io/badge/Join_our_Discord-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="Join our Discord"></a>
+  <a href="https://x.com/i/chat/group_join/g2108335256541741397/K38XS6aGRh"><img src="https://img.shields.io/badge/Join_our_X_chat-000000?style=for-the-badge&logo=x&logoColor=white" alt="Join our X chat"></a>
+  <a href="https://x.com/ddalcu"><img src="https://img.shields.io/badge/Official_X_updates-000000?style=for-the-badge&logo=x&logoColor=white" alt="Official X updates"></a>
+</p>
+
+<p align="center">
+  <strong>Help us test on more Macs.</strong> <a href="https://ko-fi.com/ddalcu">Please donate on Ko-fi</a> to help us buy hardware, test community pull requests and catch bugs before they reach you.
+</p>
+
 ![Chatting with a local model, making a picture and coding with Claude Code, all on one Mac](website/assets/demo.gif)
 
 ## Install
@@ -72,16 +88,16 @@ Thousands more run too: any MLX model with a supported architecture, and any GGU
 
 ## Speed
 
-Decode speed in v26.12.2 on an M5 Ultra with 256 GB, on a code prompt, with speculative decoding on:
+Decode speed in v26.12.3 on an M5 Ultra with 256 GB, on a code prompt, with speculative decoding on:
 
 | Model | Tokens per second |
 |---|---:|
-| Qwen3.6 35B-A3B, 4-bit | 457 |
-| Qwen3.8 27B, 4-bit | 252 |
-| Qwen4 35B-A3B, 8-bit | 236 |
-| Gemma 4 E4B, 4-bit | 199 |
-| Gemma 4 26B-A4B, 4-bit | 188 |
-| Qwen3.8-Flash-Next, 4.7 bits | 155 |
+| Qwen3.6 35B-A3B, 4-bit | 405 |
+| Qwen3.8 27B, 4-bit | 268 |
+| Qwen4 35B-A3B, 8-bit | 259 |
+| Gemma 4 E4B, 4-bit | 196 |
+| Gemma 4 26B-A4B, 4-bit | 185 |
+| Qwen3.8-Flash-Next, 4.7 bits | 168 |
 
 On an M4 Max, the same models decode 10% to 47% faster than they did in v26.8. Every release is measured the same way in [benchmarks.md](benchmarks.md); speculative decoding and tuning are in [docs/performance.md](docs/performance.md).
 
@@ -110,17 +126,17 @@ The script fetches the pinned Zig, builds MLX and llama.cpp, and signs the app a
 
 ## Community
 
-Questions, ideas and things you made: the [community chat on X](https://x.com/i/chat/group_join/g2108335256541741397/K38XS6aGRh) and [GitHub issues](https://github.com/ddalcu/mlx-serve/issues). Builds and deep dives go out on [YouTube](https://www.youtube.com/@DavidDalcu) and [X](https://x.com/ddalcu).
+Questions, ideas and things you made: our [Discord](https://discord.gg/NJQrf3TaP), the [community chat on X](https://x.com/i/chat/group_join/g2108335256541741397/K38XS6aGRh) and [GitHub issues](https://github.com/ddalcu/mlx-serve/issues). Builds and deep dives go out on [YouTube](https://www.youtube.com/@DavidDalcu) and [X](https://x.com/ddalcu).
 
 ## Thank you
 
-Thank you to the sponsors who back mlx-serve: @jcprichard, @skudinov, @davidfekke, @lojza3d, @cpko, @d-b, @alinselea, @sbusso, @Yue-Hao, @HLGRL, @iTAGXX, @abeansits, @VincentRK, @davecrist, @djnmrjnvc, @travishaby, Ivan Fioravanti, Patrik Svancara, Jaroslav, Marius, Johnny Dang, @R0xr1te, @fishright, @Beamsters1, @xm4st3r_, @adamjpush, @Siddhartha__me, @besteverfrank, @4noha_, @CicekAyhan, @JJJ40526907, @kcwolfy_, @Kevrsub and two supporters who gave anonymously. If it's useful to you, you can support it on [GitHub Sponsors](https://github.com/sponsors/ddalcu), [Ko-fi](https://ko-fi.com/ddalcu) or [Buy Me a Coffee](https://buymeacoffee.com/ddalcu). Nothing is paywalled: it's MIT now and stays MIT.
+Thank you to the sponsors who back mlx-serve: @jcprichard, @skudinov, @davidfekke, @lojza3d, @cpko, @d-b, @alinselea, @sbusso, @Yue-Hao, @HLGRL, @iTAGXX, @abeansits, @VincentRK, @davecrist, @djnmrjnvc, @travishaby, Ivan Fioravanti, Patrik Svancara, Jaroslav, Marius, Johnny Dang, @R0xr1te, @fishright, @Beamsters1, @xm4st3r_, @adamjpush, @Siddhartha__me, @besteverfrank, @4noha_, @CicekAyhan, @JJJ40526907, @kcwolfy_, @Kevrsub and everyone who gave anonymously. You can support MLX-Serve on [GitHub Sponsors](https://github.com/sponsors/ddalcu), [Ko-fi](https://ko-fi.com/ddalcu) or [Buy Me a Coffee](https://buymeacoffee.com/ddalcu). Nothing is paywalled: it's MIT now and stays MIT.
 
 Thank you also to everyone who sends code, reports and ideas. The [contributors page](https://github.com/ddalcu/mlx-serve/graphs/contributors) shows the code side, and the [changelog](CHANGELOG.md) thanks people release by release.
 
 ## Acknowledgements
 
-mlx-serve builds on [MLX](https://github.com/ml-explore/mlx), [mlx-c](https://github.com/ml-explore/mlx-c), [mlx-lm](https://github.com/ml-explore/mlx-lm), [llama.cpp](https://github.com/ggerganov/llama.cpp), [antirez/ds4](https://github.com/antirez/ds4), [mlx-stream](https://github.com/davidtai/mlx-stream), [Sushi](https://github.com/beamivalice/sushi), [nlohmann/json](https://github.com/nlohmann/json), [stb_image](https://github.com/nothings/stb), [libwebp](https://chromium.googlesource.com/webm/libwebp), [Hugging Face tokenizers](https://github.com/huggingface/tokenizers) and [Zig](https://ziglang.org). It runs the open models their authors published, and the app uses the [Anthropic](https://github.com/anthropics/swift-sdk) and [MCP](https://github.com/modelcontextprotocol/swift-sdk) Swift SDKs.
+mlx-serve builds on [MLX](https://github.com/ml-explore/mlx), [mlx-c](https://github.com/ml-explore/mlx-c), [mlx-lm](https://github.com/ml-explore/mlx-lm), [llama.cpp](https://github.com/ggerganov/llama.cpp), [antirez/ds4](https://github.com/antirez/ds4), [mlx-stream](https://github.com/davidtai/mlx-stream), [Sushi](https://github.com/beamivalice/sushi), [nlohmann/json](https://github.com/nlohmann/json), [stb_image](https://github.com/nothings/stb), [Hugging Face tokenizers](https://github.com/huggingface/tokenizers) and [Zig](https://ziglang.org). It runs the open models their authors published, and the app uses the [Anthropic](https://github.com/anthropics/swift-sdk) and [MCP](https://github.com/modelcontextprotocol/swift-sdk) Swift SDKs.
 
 Licenses and required notices are in [NOTICE](NOTICE). If we missed you, please open a PR.
 
@@ -132,8 +148,6 @@ Licenses and required notices are in [NOTICE](NOTICE). If we missed you, please 
 </picture>
 
 <!-- regenerate with: python3 scripts/star-chart.py -->
-
-[![ddalcu%2Fmlx-serve | Trendshift](https://trendshift.io/api/badge/repositories/43025)](https://trendshift.io/repositories/43025)
 
 If mlx-serve is useful to you, a star helps other people find it.
 

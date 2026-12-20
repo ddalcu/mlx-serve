@@ -158,7 +158,7 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `drafter` | `bool` | `false` |  |
 | `prefill_mask` | `bool` | `false` | The forward reads `Forward.mask_add`. |
 | `cluster_plan` | `bool` | `false` | The model reads a Thunderbolt cluster's plan itself (`distributed.planFor`); a planned pack whose plugin does not is loaded by the legacy path. |
-| `dflash_policy` | `bool` | `false` | DFlash rounds follow the round policy (`dflash_policy.zig`): a sparse target whose verify rows cost. |
+| `dflash_policy` | `bool` | `false` | DFlash rounds follow the round policy (`dflash_policy.zig`): drafting is skipped where it does not pay and probed back, and the verify rows are priced for a sparse target, where each one costs. |
 | `verify_truncates` | `bool` | `false` | A rejected draft rolls back by truncating the KV cache (an attention trunk): no snapshot, no re-forward. |
 | `merged_state` | `bool` | `false` | A batch's recurrent state is read and written only through `CacheOps.state_rows` / `set_state_rows`, so the engine may keep it merged across batched ticks instead of re-stacking every layer each tick. |
 | `slot_state` | `bool` | `false` | Module-owned state (`owns_decode_state`) kept per slot (`Forward.slots`, `release_slot`, `activate_slot`): requests interleave and batch instead of running single-flight. |
@@ -169,7 +169,9 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `lora` | `bool` | `false` | The load serves the launch's adapters for its model dir (`--lora` / `--lora-module`, `sdk/weights/lora.zig` `launchFor`) and fails when it cannot. Without it the host refuses a model the launch names adapters for, by name, before reading a weight: never served bare. |
 | `folds_prompt_tail` | `bool` | `false` | The prefill's last chunk and its final span (the last token, and the snapshot backoff's rows) are one forward, which files the backoff checkpoint inside its rows (`Forward.ssm_checkpoints`, `CacheOps.checkpoint`): a prompt costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit. The host honors it only where the NAX verify kernels are available (M5 and later): a parse cannot ask the device. |
 | `batches_prefill` | `bool` | `false` | Several slots' one-chunk prompts forward as one group (`ModelTable.forward_group`): the engine's batched prefill (`batched/prefill_rows.zig`) hands the plugin every member's prompt span in one call, and the plugin runs them as it likes (a batched trunk over the group). A prompt alone forwards as usual. |
-| `_` | `u27` | `0` |  |
+| `glp` | `bool` | `false` | The load applies its model dir's GLP control vector (`--glp` or the saved one, `sdk/weights/glp.zig` `launchFor`) at its hook site (`residual_stream_post_layer` or `hc_fold_pre_engram`) and fails when it does not fit, and steers only a forward that asks (`Forward.steered`). Without it the host refuses a model that has a vector armed, by name, before reading a weight. |
+| `dflash_whole_block` | `bool` | `false` | With `dflash_policy` and a DFlash2 assistant (a v1 block drafter keeps the fixed block): a round that drafts verifies the whole block (a dense target's rows cost next to nothing on a wide verify lane) and takes a context copy only as a quoted span, so the policy only decides whether to draft. |
+| `_` | `u25` | `0` |  |
 
 ### `ThinkingDefault` (enum(u8))
 
@@ -192,6 +194,7 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `inkling` | |  |
 | `content_thinking` | |  |
 | `ctrl_tags` | |  |
+| `mistral_think` | |  |
 
 ### `EffortVocab` (enum(u8))
 
@@ -208,6 +211,7 @@ The effort words a template understands; the tables stay in the host.
 | `glm5` | |  |
 | `k2` | |  |
 | `inkling` | |  |
+| `mistral` | |  |
 
 ### `RoundTrip` (enum(u8))
 
@@ -226,6 +230,7 @@ The dialect `tool_choice` enforcement commits an opener in; parsing stays dialec
 | `unset` | |  |
 | `qwen_xml` | |  |
 | `ctrl_json` | |  |
+| `mistral_args` | |  |
 
 ### `NoThink` (extern struct)
 
@@ -542,6 +547,7 @@ Valid during `load` only: the model keeps none of its pointers.
 | `grant` | `?*ContextGrant` | `null` | Where the load reports what it serves (`reportGrant`); null = the host reads none. |
 | `stream_kind` | `StreamKind` | `.gpu` | The kind of `stream` (`StreamKind`): the host states it from the stream it hands this load, so a load never guesses its device from the process. Read through `streamKind`. |
 | `dist` | `?*const DistOps` | `null` | Tensor-parallel collectives for a `ModelTable.dist` plugin loaded on a `--dist tensor` group; null otherwise. Read through `distOps()` so older hosts that predate this field read null. |
+| `memory_bound` | `bool` | `false` | The pack as it lies on disk leaves the served context bound by memory, under what the model is configured for: a load that can trade speed for resident bytes should. Read through `memoryBound()`. |
 
 ### `StreamKind` (enum(u8))
 
@@ -642,6 +648,7 @@ One forward. `tokens` holds `rows` tokens per slot, slot after slot; `slots`, `p
 | `settles_round` | `bool` | `false` | A native drafter's round (`NativeDrafter.step`, `verify`, `step_group`, `verify_group`): the host settles the slot's caches after the round (`NativeDrafter`'s rows rule), so a verify may leave its rejected rows behind. Read it only when `size` reaches it: a host whose `Forward` ends before it does not settle, and a model that appends every verified row must not draft there. |
 | `mask_add_global_only` | `bool` | `false` | `mask_add` reaches the full-attention layers only; a sliding layer keeps its own causal band (d1's set attention). Read it through `maskAddGlobalOnly`: an older host's `Forward` ends before it. |
 | `bidirectional` | `bool align(8)` | `false` | A whole prompt from position 0 whose full-attention layers read every row, not causally (a decision readout's bidirectional prompt); recurrent layers stay causal. Read it only when `size` reaches it. Aligned past the older struct's end: in `mask_add_global_only`'s padding an older host's `size` would already reach it. |
+| `glp` | `bool align(8)` | `false` | The request named the model's `+glp` variant: steer with the GLP vector the load armed (`Caps.glp`); unset, the forward runs unsteered. Read it through `steered`: aligned past an older host's end, as `bidirectional` is. |
 
 ### `Ablation` (extern struct)
 
@@ -1076,6 +1083,7 @@ Collective operations handed to a `ModelTable.dist` plugin loaded on a `--dist t
 | `plan` | `*const fn (p: *const Parsed, hosts: u32, out: [*]LayerSpan, cap: u32) callconv(.c) u32` |  | Optional plugin-side split advisory into `out`; the host currently partitions by free memory (`chooseSplits`). |
 | `serve` | `*const fn (m: *anyopaque, f: *const Forward, out: *ForwardOut) callconv(.c) Verdict` |  | This machine's part of a pipeline forward. |
 | `supports_tensor` | `?*const fn (p: *const Parsed, hosts: u32) callconv(.c) bool` | `null` | Whether this parsed model can be tensor-sharded across `hosts` ranks (every sharded dim divides evenly). Null = pipeline-only plugin. Read through `supportsTensor`. |
+| `supports_pipeline` | `?*const fn (p: *const Parsed, hosts: u32) callconv(.c) bool` | `null` | Whether this parsed model supports pipeline parallelism across `hosts` ranks. Null or absent on older structs = true (legacy pipeline plugins). Read through `supportsPipeline`. |
 
 ### `LayerWeight` (enum(u8))
 
@@ -1128,7 +1136,8 @@ A model plugin's table, exported as `exportName(name, version)`. `claims` and `p
 | `speech` | `?*const SpeechHooks` | `null` |  |
 | `passes` | `?*const PassHooks` | `null` | The model sizes and cuts its own prompt passes; null = the engine's chunk ladder. Read it only when `size` reaches it (`passHooks`). |
 | `ready` | `?*const fn (m: *anyopaque) callconv(.c) void` | `null` | The load's own warm-up has run and the model serves requests from now on: work the plugin does only while it warms stops here. Once per load, on the inference thread, after the load's own requests (`--warmup-full`) and before the first one it serves. Read it through `readyOf`. |
-| `forward_group` | `?*const fn (m: *anyopaque, fs: [*]const Forward, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict` | `null` | Several slots' prompt spans as one call (`Caps.batches_prefill`, the engine's batched prefill): `fs[k]` is slot k's forward exactly as a single-slot prefill would carry it, and `outs[k]` receives its result (logits and hidden rows over that slot's span). Every `fs[k]` names one slot and one position. The plugin may run them as one batched trunk; it writes every `outs[k]`. Null = the plugin prefills one slot at a time. |
+| `forward_group` | `?*const fn (m: *anyopaque, fs: [*]const Forward, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict` | `null` | Several slots' prompt spans as one call (`Caps.batches_prefill`, the engine's batched prefill): `fs[k]` is slot k's forward exactly as a single-slot prefill would carry it, and `outs[k]` receives its result (logits and hidden rows over that slot's span). Every `fs[k]` names one slot and one position. The plugin may run them as one batched trunk; it writes every `outs[k]`. Null = the plugin prefills one slot at a time. One call can mix row kinds: a 1-token span rides as a single `.decode` row among `.prefill` rows, and rows may carry different `adapter_id`s. |
+| `shed_bytes` | `?*const fn (m: *anyopaque) callconv(.c) u64` | `null` | After the load: the bytes this model holds fewer than its pack's shards (a compacted bank, a dropped tensor). The engine sizes the chunk and the context from the shards less this, where it would floor at all of them. Null = none. Read it through `shedOf`. |
 
 ### `declaresMode(caps: Caps, mode: Mode) bool`
 
@@ -2273,7 +2282,7 @@ One setting (`Manifest.options`).
 
 | Field | Type | Default | |
 |---|---|---|---|
-| `name` | `Str` |  | The plugin's name upper-cased, `_`, then [A-Z0-9_] (`optionNameOk`), never `MLX_`, `MTL_`, `METAL_` or `DYLD_`. Two plugins whose names nest (`foo`, `foo_bar`) can still declare one name: the loader sets it for the first. |
+| `name` | `Str` |  | The plugin's name upper-cased, `_`, then [A-Z0-9_] (`optionNameOk`). Reserved prefixes are `MLX_`, `MTL_`, `METAL_` and `DYLD_`. Linux also reserves the prefixes `LD_`, `CUDA_`, `NCCL_` and the exact names `GLIBC_TUNABLES`, `GCONV_PATH` and `LOCPATH`. The first plugin to set a shared option wins. |
 | `kind` | `OptionKind` |  |  |
 | `default_value` | `Str` | `.{}` | The plugin's own value when none is set ("" when it names none), else a value of `kind` (`valueOk`). |
 | `help` | `Str` | `.{}` | One line the app shows under the name. |

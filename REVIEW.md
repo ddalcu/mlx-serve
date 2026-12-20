@@ -26,6 +26,7 @@ Any one blocks the PR, whoever the author is.
 
 - Correctness bugs and regressions, security, and leftover debug code.
 - TDD: missing tests per the repo's TDD rule. No source-scan tests.
+- A change to what a cluster worker sends or expects adds one empty mark in `src/engines/mlx/cluster/wire/`.
 - Env levers only for lossy or trade-off paths, never for bit-identical wins.
 - Comments say WHY; no history.
 - Every kernel is registered in the kernel contract.

@@ -11,6 +11,7 @@ const kv = @import("../kv.zig");
 const Linear = @import("linear.zig").Linear;
 const row_exact = @import("row_exact.zig");
 const conv_window = @import("conv_window.zig");
+const mamba2_cuda = @import("../../blocks/ssm/mamba2_cuda.zig");
 const mamba2_decode = @import("../../blocks/ssm/mamba2_decode.zig");
 const RECURRENCE_EVAL_INTERVAL = @import("../run.zig").RECURRENCE_EVAL_INTERVAL;
 
@@ -35,10 +36,10 @@ pub const Mamba2 = struct {
         dt_min: f32,
         dt_max: f32,
 
-        fn inner(geo: Geo) c_int {
+        pub fn inner(geo: Geo) c_int {
             return geo.heads * geo.head_dim;
         }
-        fn convDim(geo: Geo) c_int {
+        pub fn convDim(geo: Geo) c_int {
             return geo.inner() + 2 * geo.groups * geo.state;
         }
     };
@@ -63,16 +64,18 @@ pub const Mamba2 = struct {
         const proj = try row_exact.linear(c.row_exact, g, &w.in_proj, x);
         // The test seam the legacy reads, so both arms are reachable from one proof.
         const y = if (c.rows <= fused_max_rows and w.conv_b.ctx != null)
-            (try fused(w, c, proj)) orelse try chain(w, c, proj)
+            (try fused(w, c, proj)) orelse try chain(w, c, proj, false)
         else
-            try chain(w, c, proj);
+            try chain(w, c, proj, false);
         return row_exact.linear(c.row_exact, g, &w.out_proj, try groupNorm(w, c, y));
     }
 
-    /// The gated `y` from the one-dispatch step, or null where the kernel declines.
+    /// The gated `y` from the fused step or scan, or null where both decline.
     fn fused(w: *const Weights, c: *Ctx, proj: Array) !?Array {
         const g = c.g;
         const geo = w.geo;
+        if (mamba2_cuda.supported(g.s, geo, c.rows, ops.dtype(proj)))
+            return try chain(w, c, proj, true);
         const conv_in = (try kv.state(c, .conv)) orelse try g.zeros(&.{ 1, geo.kernel - 1, geo.convDim() }, ops.dtype(proj));
         const scan = (try kv.state(c, .ssm)) orelse try g.zeros(&.{ 1, geo.heads, geo.head_dim, geo.state }, .float32);
         const out = (try mamba2_decode.step(
@@ -93,17 +96,22 @@ pub const Mamba2 = struct {
         if (c.capture_spec) {
             const x_conv = try g.sliceAxis(proj, 2, geo.inner(), geo.inner() + geo.convDim());
             try kv.setState(c, .conv_input, try g.concat(&.{ conv_in, x_conv }, 1));
-            try kv.setState(c, .state_seq, states);
         }
-        const srows = ops.shape(states)[0];
-        const last = try g.reshape(try g.sliceAxis(states, 0, srows - 1, srows), &.{ 1, geo.heads, geo.head_dim, geo.state });
-        try kv.setState(c, .ssm, last);
+        try saveStates(c, states, geo);
         try kv.setState(c, .conv, window);
         return y;
     }
 
-    /// The op chain: conv + SiLU, then the scan one row at a time in f32, `y` back in the input dtype, SiLU(z) gate.
-    fn chain(w: *const Weights, c: *Ctx, proj: Array) !Array {
+    fn saveStates(c: *Ctx, states: Array, geo: Geo) !void {
+        const g = c.g;
+        if (c.capture_spec) try kv.setState(c, .state_seq, states);
+        const srows = ops.shape(states)[0];
+        const last = try g.reshape(try g.sliceAxis(states, 0, srows - 1, srows), &.{ 1, geo.heads, geo.head_dim, geo.state });
+        try kv.setState(c, .ssm, last);
+    }
+
+    /// Both scans keep the state in f32 and round back to the input dtype before the SiLU gate.
+    fn chain(w: *const Weights, c: *Ctx, proj: Array, comptime cuda_scan: bool) !Array {
         const g = c.g;
         const geo = w.geo;
         const s = c.rows;
@@ -126,6 +134,13 @@ pub const Mamba2 = struct {
         // A = -exp(A_log) in f32, as the reference casts it to dt's dtype.
         const A = try g.astype(try g.neg(try g.exp(w.A_log)), .float32);
         const D = try g.expandDims(w.D, 1);
+
+        if (cuda_scan) {
+            const out = try mamba2_cuda.scan(g, geo, conv_out, dt, try g.exp(try g.mul(A, dt)), scan, c.capture_spec);
+            try saveStates(c, out.states, geo);
+            const y = try g.add(out.y, try g.mul(x_h, D));
+            return gated(g, gate, try g.reshape(y, &.{ 1, s, inner }), ops.dtype(x_h));
+        }
 
         const repeats = @divExact(geo.heads, geo.groups);
         const T: usize = @intCast(s);
@@ -157,7 +172,11 @@ pub const Mamba2 = struct {
 
         const stacked = try stack(g, ys);
         const y_f32 = try g.reshape(try g.transpose(stacked, &.{ 1, 0, 2, 3 }), &.{ 1, s, inner });
-        const y = try g.astype(y_f32, ops.dtype(x_h));
+        return gated(g, gate, y_f32, ops.dtype(x_h));
+    }
+
+    fn gated(g: *Graph, gate: Array, y_f32: Array, dtype: mlx.mlx_dtype) !Array {
+        const y = try g.astype(y_f32, dtype);
         return g.mul(try g.mul(gate, try g.sigmoid(gate)), y);
     }
 
@@ -187,3 +206,82 @@ pub const Mamba2 = struct {
         return g.mul(try g.reshape(normed, &.{ 1, c.rows, geo.inner() }), w.norm);
     }
 };
+
+fn sample(g: *Graph, sh: []const c_int, seed: u64, dt: mlx.mlx_dtype) !Array {
+    const key = try g.call(mlx.mlx_random_key, .{seed});
+    return g.call(mlx.mlx_random_normal, .{ sh.ptr, sh.len, dt, @as(f32, 0), @as(f32, 0.3), key });
+}
+
+test "mamba2_cuda: gated rows and every rollback state equal the MLX scan bit for bit" {
+    if (!mamba2_cuda.supportedDevice()) return error.SkipZigTest;
+    try checkScan(64, 64, 8, 128, .cuda);
+    try checkScan(128, 64, 8, 128, .cuda);
+    try checkScan(4, 32, 2, 32, .cuda);
+    try checkScan(12, 48, 4, 96, .cuda);
+    try checkScan(3, 4, 1, 4, .cuda);
+}
+
+test "mamba2_cuda: partial lanes, oversized states and incomplete blocks fall back to MLX" {
+    if (!mamba2_cuda.supportedDevice()) return error.SkipZigTest;
+    try checkScan(4, 32, 2, 30, .mlx);
+    try checkScan(4, 32, 2, 132, .mlx);
+    try checkScan(3, 34, 1, 32, .mlx);
+}
+
+fn checkScan(heads: c_int, dim: c_int, groups: c_int, state: c_int, path: enum { cuda, mlx }) !void {
+    const cache = @import("../../testing/cache_ops.zig");
+    const a = std.testing.allocator;
+    const geo = Mamba2.Geo{ .heads = heads, .groups = groups, .head_dim = dim, .state = state, .kernel = 4, .dt_min = 0, .dt_max = std.math.inf(f32) };
+    const cd = geo.convDim();
+    var g = Graph.init(a, mlx.gpuStream());
+    defer g.deinit();
+    const w = Mamba2.Weights{
+        .geo = geo,
+        .in_proj = .{},
+        .out_proj = .{},
+        .norm = .{},
+        .conv_w = try sample(&g, &.{ cd, 4, 1 }, 1, .bfloat16),
+        .conv_b = try sample(&g, &.{cd}, 2, .bfloat16),
+        .A_log = try sample(&g, &.{geo.heads}, 3, .float32),
+        .D = try sample(&g, &.{geo.heads}, 4, .float32),
+        .dt_bias = try sample(&g, &.{geo.heads}, 5, .float32),
+    };
+    const init = try sample(&g, &.{ 1, geo.heads, geo.head_dim, geo.state }, 6, .float32);
+    var shared = block.Shared.init(1e-5, 1e-5);
+    defer shared.deinit();
+    for ([_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 375, 2048 }) |rows| {
+        var t = g.scope();
+        defer t.deinit();
+        const proj = try sample(&t, &.{ 1, rows, geo.inner() + cd + geo.heads }, @intCast(10 + rows), .bfloat16);
+        var ref = try cache.TestCache.init(a, 1);
+        defer ref.deinit();
+        var got = try cache.TestCache.init(a, 1);
+        defer got.deinit();
+        const capture = rows > 1 and rows <= 16;
+        var c = Ctx{
+            .g = &t,
+            .mode = if (rows == 1) .decode else if (capture) .verify else .prefill,
+            .rows = rows,
+            .positions = &.{0},
+            .shared = &shared,
+            .cache_ops = &cache.ops,
+            .caches = &.{ref.handle()},
+            .capture_spec = capture,
+        };
+        try kv.setState(&c, .ssm, init);
+        const want = try Mamba2.chain(&w, &c, proj, false);
+        try ops.eval(want);
+        c.caches = &.{got.handle()};
+        try kv.setState(&c, .ssm, init);
+        const fused = try Mamba2.fused(&w, &c, proj);
+        try std.testing.expectEqual(path == .cuda, fused != null);
+        const y = fused orelse try Mamba2.chain(&w, &c, proj, false);
+        try ops.expectBitEqual(y, want);
+        try ops.expectBitEqual(got.layers[0].ssm, ref.layers[0].ssm);
+        try ops.expectBitEqual(got.layers[0].conv, ref.layers[0].conv);
+        if (capture) {
+            try ops.expectBitEqual(got.layers[0].state_seq, ref.layers[0].state_seq);
+            try ops.expectBitEqual(got.layers[0].conv_input, ref.layers[0].conv_input);
+        }
+    }
+}

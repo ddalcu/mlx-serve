@@ -403,3 +403,23 @@ every time, serial decode too (the model writes `{"name":"read_file"args":{"path
 `{}`. Fix: an unbalanced payload runs to its end tag (or the next call) and a body that does not parse ships the first
 `args` object that does (`salvageArgs`); a truncated one still ships `{}`. Guard: corpus `a payload missing the comma
 before args keeps its args`.
+
+### Bare `<function=` openers and re-opened `<|channel>thought` in streaming gates
+Defect: a wrapper-less Hermes `<function=NAME>` call flushed past `<function` even though `parseToolCalls` accepts it, and a `<|channel>thought` re-opened after `<channel|>` or mid-reasoning leaked raw tags, dropped later thinking blocks on `/v1/messages`, or stopped re-latching once `content_started` flipped.
+Cause: `functionOpenerHoldsForTools` skipped non-whitespace after `<function`, `trimLeakedToolMarkup` omitted bare `<function=`, `ThinkScan`/`streamThinkGate2` tracked open/close booleans without ordering, and the three stream loops left `skipped_think_open` set across closes and gated `modelThinkOpener`/`channel_armed` on `!content_started`.
+Fix: hold named/unresolved `<function=NAME>` in `functionOpenerHoldsForTools` (and cut bare `<function=` with `<parameter=`/`</function>` in `bareHermesMarkupCut`), track latest channel open vs close positions in `ThinkScan`/`streamThinkGate2`, strip interior `<|channel>thought` in `normalizeEmbeddedThinkBlocks` + `nextCleanReasoningChunk`/`nextUnstreamedCleanReasoning`, reset `skipped_think_open` on close, and classify post-close channel tails uniformly with `classifyCloseChannelAfter`.
+Guard: `bare Hermes <function=`, `re-opened <|channel>thought`, and `partialThinkCloseSuffixLen` unit tests plus corpus prefix-replay and stream-parity tests (`format_corpus_test.zig`).
+
+### Token-id erasure and cross-family splitters corrupted prose quoting tags
+Defect: Qwen4 turns quoting `` `</think>` `` inside reasoning closed thinking early, spilled thought text into `content`,
+interleaved/re-emitted `reasoning_content` at stream end, or dropped tool calls; `thinking=false` transcriptions
+containing literal `<think>`, `</think>`, or Harmony `<|channel|>final<|message|>` truncated content. Cause: streaming
+discarded `token_id` before scanning UTF-8 for `</think>` and re-ran `normalizeEmbeddedThinkBlocks` + `splitThinkBlock`
+over post-split buffers, while `splitThinkBlockKeepingMarkup` ran every family's splitter unconditionally with
+`thinking=true`. Fix: scope splitters, normalizers, stop streams, and stream gates by `?protocol.Kind`
+(`dialectForTemplate` / `modelSplitDialect`), require a pos-0 opener for `.bare_think` when `thinking=false` and the
+prompt did not open a block, route atomic `.bare_think` models by `opener`/`closer` token ID through the unified
+`ReasoningGate` (used by all three streaming handlers and replayed over `emittedIds()` in `splitNonStreamResponse`),
+and parse post-think tool calls through `parseToolCallsFromContent`. Guard: `ReasoningGate`, `splitThinkBlockFor`,
+`resolveAtomicThink and splitNonStreamResponse`, `parseToolCallsFromContent`, and the corpus `bare_think thinking=false
+and atomic routing` tests.

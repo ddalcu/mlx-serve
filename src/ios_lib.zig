@@ -22,6 +22,8 @@
 //! loop), so call it from a dedicated thread and treat a return as shutdown.
 
 const std = @import("std");
+pub const mlx_scheduler = scheduler_mod;
+pub const http_routes = @import("host/http/router.zig");
 pub const env = @import("env.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");

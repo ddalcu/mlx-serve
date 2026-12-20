@@ -115,7 +115,15 @@ pub const PromiseLedger = @import("scheduler/params.zig").PromiseLedger;
 pub const postEvictionPrefillChunk = @import("scheduler/params.zig").postEvictionPrefillChunk;
 pub const adaptiveChunkWidthFor = @import("scheduler/params.zig").adaptiveChunkWidthFor;
 pub const Slot = @import("slot.zig").Slot;
-const Planner = @import("spec/mtp_groups.zig").Planner;
+pub const step = @import("step.zig");
+pub const loop = @import("runtime/loop.zig");
+pub const loads = @import("runtime/load_requests.zig");
+pub const commit = @import("commit.zig");
+pub const finish = @import("finish.zig");
+pub const decode = @import("decode.zig");
+pub const loop_stop = @import("loop_stop.zig");
+pub const interleave = @import("prefill_interleave.zig");
+pub const Planner = @import("spec/mtp_groups.zig").Planner;
 pub const SpecTickMode = @import("spec/wiring.zig").SpecTickMode;
 pub const specTickMode = @import("spec/wiring.zig").specTickMode;
 const slotSpecMode = @import("spec/wiring.zig").slotSpecMode;
@@ -883,8 +891,8 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     // Peeked OUTSIDE the registry mutex — it stats the model dir, and no
     // other load should block on our filesystem.
     const media_peak = mediaPeakFor(self, entry);
-    const mlx_text = owned.gguf == null and gen_mod.modalityFromType(owned.config.model_type) == null and
-        !@import("../../host/plugins/loader.zig").engineServes(entry.path);
+    const engine_bills = owned.gguf == null and @import("../../host/plugins/loader.zig").engineServes(entry.path);
+    const mlx_text = owned.gguf == null and gen_mod.modalityFromType(owned.config.model_type) == null and !engine_bills;
     const validated_model_bytes: ?u64 = if (mlx_text)
         residentModelDiskBytes(self.allocator, self.io, entry.path, owned.config) catch |err| {
             self.registry.mutex.lockUncancelable(self.io);
@@ -895,9 +903,9 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     else
         null;
     const discovered_bytes = entry.bytes_on_disk;
-    var resident_model_bytes = residentGateBytes(validated_model_bytes, discovered_bytes, mlx_text);
+    var resident_model_bytes = residentGateBytes(validated_model_bytes, discovered_bytes, if (mlx_text) .mlx_text else if (engine_bills) .engine else .disk);
     // A plugin's accelerators that alone break the resident cap are declined, not the load (`declineAccel`).
-    if (validated_model_bytes) |billed| if (loadExceedsMemCap(gateEstimateBytes(0, billed, owned.config.num_hidden_layers, owned.config.hidden_size) + pleTableBill(self.io, owned.config, billed), self.registry.max_resident_mem)) {
+    if (validated_model_bytes) |billed| if (@import("runtime/preflight.zig").accelOverCap(self.io, owned.config, billed, self.registry.max_resident_mem)) {
         if (declineAccel(self.allocator, self.io, entry.path, owned.config, billed) catch null) |lean| resident_model_bytes = lean;
     };
     // A Neural Engine load holds int8 copies of the pack's 4- to 8-bit weights, and its KV.
@@ -906,6 +914,8 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     else
         null;
     const gate_model_bytes: ?u64 = if (ane_bytes) |b| @max(b, resident_model_bytes orelse 0) else resident_model_bytes;
+    // The caps' plan below picks victims by the resident models' current pins.
+    self.registry.refreshKeepResident();
 
     // ── Stage 1 (registry mutex): claim .loading, plan eviction.
     {
@@ -934,6 +944,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
 
         // Claim the slot.
         std.debug.assert(self.registry.tryBeginLoadLocked(entry));
+        entry.keep_resident = settings.keep_resident orelse false;
         // From the claim: while victims unload or the queue waits, not the last load's numbers.
         entry.load_progress.start(io_util.nowMsMonotonic(self.io));
         _ = entry.refcount.fetchAdd(1, .acq_rel);
@@ -983,6 +994,8 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
                 self.registry.max_resident_models,
                 @as(f64, @floatFromInt(self.registry.max_resident_mem)) / gb,
             });
+            if (!loadExceedsMemCap(estimated, self.registry.max_resident_mem)) if (self.registry.keptResidentLocked()) |kept|
+                log.err("  {s} is idle but kept resident (keep_resident in model-settings.json), so it was not unloaded for {s}.\n", .{ kept.id, entry.id });
             self.registry.markUnloadedLocked(entry); // releases the reservation
             self.registry.mutex.unlock(self.io);
             return error.NotEnoughMemory;
@@ -1141,6 +1154,7 @@ pub fn unloadModelOnlyIfIdle(self: *Scheduler, id_or_empty: []const u8) !void {
 
 fn unloadModelImpl(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64, refuse_busy: bool) !void {
     const entry = try self.registry.resolveEntry(id_or_empty);
+    if (idle_window_ms != null) self.registry.refreshKeepResident(); // `idleEvictable` below reads the pin
     {
         self.registry.mutex.lockUncancelable(self.io);
         wait: while (true) {
@@ -1199,6 +1213,7 @@ fn unloadModelImpl(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i
 /// The least recently used resident model nobody is holding, other than `keep`; its id
 /// outlives the unload (the entry stays registered as a stub).
 pub fn idleModelToUnload(self: *Scheduler, keep: []const u8) ?[]const u8 {
+    self.registry.refreshKeepResident();
     self.registry.mutex.lockUncancelable(self.io);
     defer self.registry.mutex.unlock(self.io);
     const entry = self.registry.pickLruEvictable(keep, false) orelse return null;
@@ -1229,7 +1244,7 @@ pub fn computeEmbeddings(self: *Scheduler, req: *EmbedRequest) ![][]f32 {
 
 /// Phase A4: synchronously encode one or more images and return the
 /// embedding tensor. Conn thread fills `req.images` (CHW float32 pixel
-/// buffers, decoded by stb_image / libwebp on the conn thread); this
+/// buffers, decoded by stb_image / the WebP decoder on the conn thread); this
 /// method posts the request to the inference thread, blocks until done,
 /// and returns the resulting `mlx_array` on success. Ownership of the
 /// returned array transfers to the caller — typically passed straight
@@ -1309,6 +1324,8 @@ fn batchable(self: *const Scheduler, slot: *const Slot) bool {
 pub fn batchVerdict(self: *const Scheduler, slot: *const Slot) BatchVerdict {
     _ = self;
     if (slot.legacy_gen != null and slot.legacy_gen.?.speech != null) return .speech;
+    // Before `.spec_active`: every group round (batched, MTP, DSpark) forwards the trunk with plain rows only.
+    if (slot.ctx.glp) return .glp;
     if (!slotTicksRegular(slot)) return .spec_active;
     // A slot whose module-head release is armed but not landed still holds the head.
     if (slotReleasePending(slot)) return .head_release_pending;
@@ -1534,4 +1551,24 @@ test "cancelAllInFlight: a request being prefilled at a chunk boundary is cancel
     sch.boundary_slot = &slot;
     cancelAllInFlight(&sch);
     try testing.expect(slot.cancelled.load(.acquire));
+}
+
+test "batchVerdict: a +glp slot decodes serial even with speculation armed, so no group round carries it" {
+    var lm: LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    lm.prefix_cache = null;
+    var cfg: ModelConfig = .{};
+    cfg.num_hidden_layers = 0;
+    var params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1 };
+    const plain = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer plain.deinit();
+    params.glp = true;
+    const steered = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer steered.deinit();
+    plain.enable_mtp = true;
+    steered.enable_mtp = true;
+    var sch: Scheduler = undefined;
+    try testing.expectEqual(BatchVerdict.spec_active, batchVerdict(&sch, plain));
+    try testing.expectEqual(BatchVerdict.glp, batchVerdict(&sch, steered));
 }

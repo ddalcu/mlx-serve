@@ -508,6 +508,7 @@ struct ModelInfo {
     /// the server loaded the native multi-token-prediction head. Drives the
     /// "+MTP" speedup badge under the model name in the tray.
     var mtpLoaded: Bool = false
+    var qwen4Prefill: Qwen4Prefill?
     /// `meta.mtp_available`: the checkpoint ships an MTP head. nil on older servers.
     var mtpAvailable: Bool? = nil
     /// `meta.spec_exact`: drafted output is byte-identical to serial decoding. nil on older servers.
@@ -556,6 +557,8 @@ struct ModelInfo {
     /// `engines`: what can serve this pack ("mlx", "ane", "llama") — the
     /// Model Settings engine picker's choices. Empty on older servers.
     var engines: [String] = []
+    /// `stream_experts`: the routed experts Model Settings can stream from SSD; nil when the pack cannot.
+    var expertBank: ExpertBank? = nil
 
     /// Whether this LAN-mirrored entry serves `capability` — the tray
     /// empty-state and the "On Your Network" pickers count through this, not
@@ -597,6 +600,7 @@ struct ModelInfo {
         case "mlx": return .mlx
         case "mlx-gguf": return .mlxGguf
         case "llama", "gguf": return .llama
+        case "sushi": return .sushi
         default: break // pre-field server or unknown future value → infer
         }
         switch architecture {
@@ -627,6 +631,7 @@ struct ModelInfo {
         case .mlx: return "MLX"
         case .llama: return "GGUF"
         case .mlxGguf: return "MLX GGUF"
+        case .sushi: return "Sushi"
         }
     }
 
@@ -697,6 +702,8 @@ enum ServerEngine: String, CaseIterable {
     case llama
     /// A `.gguf` served on the MLX path by lib/mlx-serve-gguf (`--mlx-gguf`).
     case mlxGguf
+    /// An STQ pack on Sushi's bundled engine: context, template and sampling apply; no MLX knob does.
+    case sushi
 
     /// The MLX forward, whatever the weights' container: MLX-only knobs
     /// (spec decode, kv-quant, prefix cache) apply here.
@@ -1053,6 +1060,9 @@ struct LocalModel: Identifiable, Hashable {
     var numExperts: Int? = nil
     /// Active MoE experts per token (`num_experts_per_tok`).
     var activeExperts: Int? = nil
+    var supportsQwen4Prefill = false
+    /// `expert_quant.format` is "stq": a Sushi pack, served by Sushi's engine.
+    var isStq = false
     /// The dir ships an MTP head (`DownloadManager.dirHasMtpHead`).
     var hasMtpHead: Bool = false
     /// The `.gguf` basename this model IS, when it's one quant of a GGUF repo.

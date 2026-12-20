@@ -9,6 +9,7 @@ comptime {
 pub const mlx_serve_unit = true;
 
 // What the absorbed modules read from their host root (`mlx_host`), as `main.zig` declares them.
+pub const mlx_scheduler = @import("engines/mlx/scheduler.zig");
 pub const env = @import("env.zig");
 pub const mlx = @import("mlx/ffi.zig");
 pub const io_util = @import("sdk/util/io_util.zig");

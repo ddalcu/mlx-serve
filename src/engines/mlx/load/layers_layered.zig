@@ -47,8 +47,8 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
     }
     const is_gemma4 = config.isGemma4Layers();
     const is_qwen4 = config.isQwen4();
-    // Attention projections that may ship dense bf16 beside quantized experts.
-    const probe_attn_scales = config.modelopt;
+    // Attention projections that may ship dense bf16 beside quantized experts (a mixed GGUF's BF16 attention too).
+    const probe_attn_scales = config.modelopt or is_qwen4;
 
     for (0..config.num_hidden_layers) |i| {
         const li: u32 = @intCast(i);
@@ -472,8 +472,10 @@ pub fn initMoeLayers(allocator: std.mem.Allocator, config: ModelConfig, weights:
                         mw.shared_gate_vec = vec;
                     }
                 }
-                const Bk = moe_affine4.Bank;
-                mw.bank_views = try moe_affine4.bindViews(Bk{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b }, Bk{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b }, Bk{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b }, &owned_bf16, allocator, s);
+                if (config.stream_experts_override == null) {
+                    const Bk = moe_affine4.Bank;
+                    mw.bank_views = try moe_affine4.bindViews(Bk{ .w = mw.switch_gate_w, .s = mw.switch_gate_s, .b = mw.switch_gate_b }, Bk{ .w = mw.switch_up_w, .s = mw.switch_up_s, .b = mw.switch_up_b }, Bk{ .w = mw.switch_down_w, .s = mw.switch_down_s, .b = mw.switch_down_b }, &owned_bf16, allocator, s);
+                }
             }
         } else {
             lw.mlp = .{ .dense = .{

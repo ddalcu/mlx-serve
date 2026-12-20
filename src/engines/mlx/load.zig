@@ -19,6 +19,8 @@ const warm_requests = @import("warm_requests.zig");
 const kv_disk_cache = @import("cache/ssd/disk_tier.zig");
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const lora_stack = @import("../../sdk/weights/lora.zig");
+const glp = @import("../../sdk/weights/glp.zig");
+const glp_settings = @import("../../host/registry/glp_settings.zig");
 const tokenize_cache_mod = @import("../../host/tokenizer/cache.zig");
 const model_registry_mod = @import("../../host/registry/registry.zig");
 const log = @import("../../sdk/util/log.zig");
@@ -89,7 +91,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     const Inner = if (TyInfo == .pointer) TyInfo.pointer.child else Ty;
     params.entry.load_progress.start(io_util.nowMsMonotonic(sch.io));
     // A model an outside engine plugin names is its, over every built-in.
-    if (@import("../../host/plugins/loader.zig").engineFor(std.fs.path.basename(params.model_dir))) |p| return engines_load.loadOutside(sch, params, p);
+    if (@import("../../host/plugins/loader.zig").engineFor(std.fs.path.basename(params.model_dir))) |p| return engines_load.loadOutside(sch, params, p.name(), .plugin, @ptrCast(@alignCast(p.manifest.table)));
+    // An STQ pack of a type Sushi runs is Sushi's.
+    if (@import("../../host/engines/sushi.zig").serves(params.model_dir)) return engines_load.loadOutside(sch, params, "sushi", .sushi, engines_served.table(.sushi) orelse return error.EngineUnavailable);
     const ane_declined = if (@hasField(Inner, "ane_declined")) params.ane_declined else false;
     if (params.gguf == null and engines_served.aneWanted(params.config, params.ane) and !ane_declined and engines_load.aneAdmit(sch, params) and try engines_load.aneOpen(sch, params)) return;
     if (params.gguf) |route| return engines_load.loadGguf(sch, params, route);
@@ -104,9 +108,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
     const model_bytes = try fitAccel(sch, params, params.resident_model_bytes orelse blk: {
         const scanned = try residentModelDiskBytes(sch.allocator, sch.io, params.model_dir, params.config);
-        break :blk residentGateBytes(scanned, params.entry.bytes_on_disk, true).?;
+        break :blk residentGateBytes(scanned, params.entry.bytes_on_disk, .mlx_text).?;
     });
-    try decideServedContext(params, model_bytes, ane_declined or (params.gguf == null and engines_served.aneWanted(params.config, params.ane)));
+    const declined = ane_declined or (params.gguf == null and engines_served.aneWanted(params.config, params.ane));
+    const served_prior = params.entry.served;
+    try decideServedContext(params, model_bytes, declined);
     params.config.repro_inputs = @import("repro.zig").inputsDigest(sch.io, sch.allocator, params.model_dir);
 
     // GPU-memory pre-flight (MLX path). A Metal OOM during weight load / warmup
@@ -212,6 +218,30 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             return error.LoraUnsupported;
         }
     }
+    // A GLP vector names one model the same way: the launch's, else the model's saved one.
+    const launch_armed = glp.armedOrigin(params.model_dir) == .launch;
+    if (!launch_armed) {
+        _ = glp.setSettings(params.model_dir, null);
+        if (try glp_settings.savedArm(params.model_dir, sch.io, sch.allocator)) |armed| {
+            if (!glp.setSettings(params.model_dir, armed)) {
+                log.err("[glp] {s}: too many models have GLP vectors armed\n", .{params.model_dir});
+                return error.GlpUnsupported;
+            }
+        }
+    }
+    // A load that fails past its arm leaves nothing armed for a model that is not served.
+    errdefer if (!launch_armed) {
+        _ = glp.setSettings(params.model_dir, null);
+    };
+    // A plugin that applies none is refused, never served bare.
+    if (glp.launchFor(params.model_dir)) |armed| {
+        defer glp.releaseVector(armed.vector);
+        const pb = params.config.plugin.?;
+        if (!pb.parsed.caps.glp) {
+            log.err("[glp] {s} ({s}): this pack takes no GLP vector\n", .{ params.model_dir, pb.table.name.slice() });
+            return error.GlpUnsupported;
+        }
+    }
     weights_ptr.* = if (served) Weights.init(sch.allocator) else try model_mod.loadModelWeights(sch.io, sch.allocator, params.model_dir, params.config, params.load_vision);
     errdefer weights_ptr.deinit();
     if (!served) {
@@ -227,6 +257,25 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     else
         try Transformer.init(sch.io, sch.allocator, params.config.*);
     errdefer xfm_ptr.deinit();
+
+    // The pin and the served bound above ran before the weights: they billed the static
+    // `resident_bill`, whose dequant/scratch headroom collapsed the chunk (#1651). Now that
+    // the weights are resident, stamp `measured_resident` with this load's own delta — the
+    // baseline is `live_before`, after `makeRoomInRam`, so a second resident model never
+    // leaks in — then re-pin and re-decide so the hot-cache clamp and the forward read the
+    // measured width.
+    const resident_delta = mlxActiveBytes() -| live_before;
+    params.config.measured_resident = measuredResident(params.config.caps().streamed_weights, resident_delta, model_bytes, plugin_driver.shedBytes(xfm_ptr));
+    params.config.pinned_prefill_chunk = 0;
+    // The served bound re-decides only when this load decided it: a remembered record keeps
+    // its number — a reload's context never moves with the memory of that moment (#1365).
+    const served_remembered = served_prior.key != 0 and served_prior.state == .decided and
+        served_prior.key == params.entry.served.key;
+    if (!served_remembered) {
+        const epoch = params.entry.served.epoch;
+        params.entry.served = .{ .epoch = epoch };
+    }
+    try decideServedContext(params, model_bytes, declined);
 
     served_context.logDecided(params.entry.id, &params.entry.served);
 
@@ -808,7 +857,6 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     entry.vision_encoder = vision_ptr;
     entry.drafter = drafter_ptr;
     entry.dflash = dflash_ptr;
-    if (entry.config) |c| c.drafter_ctx_bytes_per_token = if (dflash_ptr) |d| dflash_mod.ctxBytesPerToken(&d.config) else 0;
     entry.drafter_block_size = sch.drafter_block_size;
     const head_ref: ?generate_mod.MtpHeadRef = if (mtp_ptr) |h|
         generate_mod.MtpHeadRef{ .qwen = h }
@@ -841,10 +889,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // Transfer ownership of the heap-allocated CPU state from `params` to
     // the entry. The caller (main.zig) MUST NOT free these — `LoadedModel.deinit`
     // walks them in the same `*X` pointer form they came in.
-    entry.releaseRetainedCpuState();
-    entry.config = params.config;
-    entry.tokenizer = params.tok;
-    entry.chat_config = params.chat_config;
+    installRetainedCpuState(entry, params, if (dflash_ptr) |d| &d.config else null);
     // Per-model hot prefix cache (Plan 03 → Plan 05 move). Hybrid recurrent
     // archs are accepted iff `ssm_checkpoint_stride > 0` (Phase 1 of the
     // performance plan): with per-stride SSM checkpoints we can rewind both
@@ -907,13 +952,17 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             var ns_buf: [128]u8 = undefined;
             var compose_buf: [224]u8 = undefined;
             var ids_buf: [64]u8 = undefined;
-            const int8 = if (xfm_ptr.plugin) |b| lane_qmm.int8Armed(@intFromPtr(b.model)) else false;
-            // A launch's adapters change what the stored K/V mean (runtime ones at least): the launch's
-            // id joins the layout namespace, so each launch gets its own SSD root beside `base`.
-            const base_ns = kv_disk_cache.int8PrefillNamespace(&ns_buf, params.config.cacheLayoutNamespace(), int8);
+            const int8: lane_qmm.PrefillMode = if (xfm_ptr.plugin) |b| lane_qmm.prefillMode(@intFromPtr(b.model)) else .off;
+            // A launch's adapters or GLP vector change what the stored K/V mean (runtime ones at least): their
+            // ids join the layout namespace, so each launch gets its own SSD root beside `base`.
+            const base_ns = kv_disk_cache.int8PrefillNamespace(&ns_buf, params.config.cacheLayoutNamespace(), int8) catch break :attach;
+            var glp_buf: [64]u8 = undefined;
             const layout_ns: ?[]const u8 = blk: {
-                const ids = lora_stack.launchNamespace(&ids_buf, entry.path) orelse break :blk base_ns;
-                break :blk std.fmt.bufPrint(&compose_buf, "{s}|{s}", .{ base_ns orelse "", ids }) catch break :blk base_ns;
+                const adapters = lora_stack.launchNamespace(&ids_buf, entry.path);
+                const vector = glp.launchNamespace(&glp_buf, entry.path);
+                const one = adapters orelse vector orelse break :blk base_ns;
+                const both = adapters != null and vector != null;
+                break :blk std.fmt.bufPrint(&compose_buf, "{s}|{s}{s}{s}", .{ base_ns orelse "", one, if (both) "|" else "", if (both) vector.? else "" }) catch break :blk base_ns;
             };
             const fp = kv_disk_cache.modelFingerprintWithLayout(
                 sch.allocator,
@@ -1004,6 +1053,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             if (!chat or warm_requests.run(sch, entry)) warm_requests.remember(marker);
             warm_marker = null;
         }
+        if (chat) warmDsv41Full(sch, entry) catch |err| log.warn("[dsv41] full warmup failed ({s})\n", .{@errorName(err)});
         warm_requests.timeRounds(sch, entry);
     }
     // Everything the load serves itself has run: what follows is served to whoever asks.
@@ -1028,7 +1078,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
 /// this returns, so an idle model never leaves for an optional speed-up. An optional drafter is the preflight's to drop.
 fn fitAccel(sch: *Scheduler, params: anytype, billed: u64) !u64 {
     const b = params.config.plugin orelse return billed;
-    if (scheduler_mod.skip_mem_preflight or params.config.accel_declined or b.table.weights.resident_bytes == null) return billed;
+    if (params.config.accel_declined or b.table.weights.resident_bytes == null) return billed;
+    if (@import("runtime/preflight.zig").accelOverCap(sch.io, params.config, billed, sch.registry.max_resident_mem))
+        return (try declineAccel(sch.allocator, sch.io, params.model_dir, params.config, billed)) orelse billed;
+    if (scheduler_mod.skip_mem_preflight) return billed;
     const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
     const with = billed + mtp_bytes + coarse_bytes;
     if (!memInsufficientForLoad(with, availForLoad(sch.io, with))) return billed;
@@ -1041,6 +1094,12 @@ fn mtpBill(sch: *Scheduler, params: anytype) struct { u64, u64 } {
     const mtp_bytes = mtpSidecarDiskBytes(sch.io, sch.allocator, params.model_dir, mtp_on);
     const coarse_bytes = if (mtp_on) mtpCoarseBytes(params.config, mtp_mod.hasMtpHead(sch.io, sch.allocator, params.model_dir)) else 0;
     return .{ mtp_bytes, coarse_bytes };
+}
+
+/// What a load holds resident, for the sizers: its measured delta, floored at its shards less what its plugin shed
+/// (lazy weights under-read the delta). A streamed bank has no floor: resident under the pack's size is its point.
+fn measuredResident(streamed: bool, delta: u64, model_bytes: u64, shed: u64) u64 {
+    return if (streamed) delta else @max(delta, model_bytes -| shed);
 }
 
 /// The served context of an MLX load, before the plugin opens: from static inputs (the model's own resident bill
@@ -1162,7 +1221,79 @@ fn pluginMedia(a: std.mem.Allocator, config: *const model_mod.ModelConfig, xfm: 
     return .{ .hooks = hooks, .model = bound.model, .parsed = &b.parsed, .a = a };
 }
 
+// The full ladder may stop on budget or be skipped on a marker hit. A cold Engram grid splits its first chunk.
+fn warmDsv41Full(sch: *Scheduler, entry: *model_registry_mod.LoadedModel) !void {
+    const cfg = entry.config orelse return;
+    if (!cfg.isDsv41() or cfg.caps().streamed_weights or cfg.stream_experts_override != null or
+        cfg.dist_dsv41 != null or cfg.dist_shard != null or cfg.pinned_prefill_chunk != 8192) return;
+    const dev = @import("../../mlx/device.zig").device();
+    if (!dev.nax or dev.gen != 17 or dev.dies != 2) return;
+    const cap = context_mod.getEffectiveContextLength(cfg);
+    var ids: [8789]u32 = undefined;
+    if (cap != 0 and cap < ids.len + 1) return;
+    const prompts = dsv41WarmIds(&ids, cfg.vocab_size);
+    const sw = io_util.Stopwatch.init(sch.io);
+    for (prompts) |prompt| {
+        const slot = try scheduler_mod.submitNow(sch, .{
+            .model = entry,
+            .prompt_ids = prompt,
+            .sampling = .{ .temperature = 0 },
+            .eos_token_ids = &.{},
+            .max_tokens = 1,
+        });
+        defer {
+            scheduler_mod.complete(sch, slot);
+            while (scheduler_mod.loop.drainSideQueues(sch)) {}
+        }
+        slot.metrics_recorded = true;
+        slot.warm = true;
+        serving: while (true) {
+            while (slot.waitNextTimeout(0)) |next| switch (next) {
+                .token => {},
+                .done => break :serving,
+                .err => return error.WarmRequestFailed,
+            };
+            if (sw.read() > 120 * std.time.ns_per_s) return error.WarmRequestTimedOut;
+            if (scheduler_mod.step.chatPass(sch, .yield) == .shutdown) return error.Shutdown;
+        }
+    }
+    log.info("[dsv41] full warmup served {d} + {d} tokens in {d} ms\n", .{ prompts[0].len, prompts[1].len, sw.read() / std.time.ns_per_ms });
+}
+
+// The first request exercises the cold 4096 + 4096 split. Its rotated repeat misses the
+// prompt prefix cache but hits Engram, exercising the unsplit 8192-row specialization.
+fn dsv41WarmIds(ids: *[8789]u32, vocab: u32) [2][]const u32 {
+    var period: [8]u32 = undefined;
+    warm_requests.promptIds(&period, vocab, 68);
+    for (ids, 0..) |*id, i| id.* = period[(i + 1) % period.len];
+    return .{ ids[1..], ids };
+}
+
+fn installRetainedCpuState(
+    entry: *model_registry_mod.LoadedModel,
+    params: anytype,
+    dflash_cfg: ?*const dflash_mod.DflashConfig,
+) void {
+    params.config.drafter_ctx_bytes_per_token = if (dflash_cfg) |cfg| dflash_mod.ctxBytesPerToken(cfg) else 0;
+    entry.releaseRetainedCpuState();
+    entry.config = params.config;
+    entry.tokenizer = params.tok;
+    entry.chat_config = params.chat_config;
+}
+
 // ── tests ──
+
+test "dsv41 full warmup covers both CED shapes without restoring a prompt prefix" {
+    var ids: [8789]u32 = undefined;
+    const cold, const hot = dsv41WarmIds(&ids, 129280);
+    try testing.expect(cold.len == 8788 and hot.len == 8789);
+    try testing.expect(cold[0] != hot[0]);
+    for (0..16) |i| {
+        const end = (2 * i + 1) * 8192 / 32;
+        try testing.expect(std.mem.find(u32, cold[0..4096], hot[end - 16 .. end]) != null);
+    }
+    for (ids) |id| try testing.expect(id >= 1000 and id < 20000);
+}
 
 test "module pack identity follows selected weights and token map precedence" {
     var tmp = testing.tmpDir(.{ .iterate = true });
@@ -1254,5 +1385,85 @@ test "fitAccel: a load whose accelerators do not fit declines them, and no idle 
     const params = .{ .config = &config, .model_dir = dir, .mtp_enabled = false, .entry = .{ .id = @as([]const u8, "new") } };
     try testing.expectEqual(@as(u64, 10), try fitAccel(&sch, params, billed));
     try testing.expect(config.accel_declined);
+    // The startup model enters here directly, without the scheduler's resident-cap check.
+    config.accel_declined = false;
+    system.memoryOverrides().load_available = 8 << 40;
+    system.memoryOverrides().device_working_set = 8 << 40;
+    sch.registry.max_resident_mem = 0;
+    try testing.expectEqual(billed, try fitAccel(&sch, params, billed));
+    sch.registry.max_resident_mem = 8 << 30;
+    try testing.expectEqual(@as(u64, 10), try fitAccel(&sch, params, billed));
+    try testing.expect(config.accel_declined);
     try testing.expectEqual(model_registry_mod.LoadState.ready, idle.state);
+}
+
+// Bar: the resident a load sizes from is its delta floored at the shards less what the plugin shed; a streamed bank has no floor.
+test "measuredResident: floors at the shards less what the plugin shed" {
+    try testing.expectEqual(@as(u64, 100), measuredResident(false, 40, 100, 0));
+    try testing.expectEqual(@as(u64, 70), measuredResident(false, 40, 100, 30));
+    try testing.expectEqual(@as(u64, 90), measuredResident(false, 90, 100, 30));
+    try testing.expectEqual(@as(u64, 40), measuredResident(false, 40, 100, 200));
+    try testing.expectEqual(@as(u64, 40), measuredResident(true, 40, 100, 0));
+}
+
+// Bar: installing retained CPU state sets `drafter_ctx_bytes_per_token` on the newly installed config on both initial load and reload, and zeroes it when DFlash is absent.
+test "installRetainedCpuState: persists DFlash drafter_ctx_bytes_per_token across initial load, reload, and DFlash-absent reload" {
+    const a = testing.allocator;
+    const dflash_cfg: dflash_mod.DflashConfig = .{
+        .hidden_size = 1024,
+        .num_hidden_layers = 5,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 8,
+        .head_dim = 128,
+        .intermediate_size = 2048,
+        .rms_norm_eps = 1e-6,
+        .rope_theta = 1000000.0,
+        .sliding_window = 0,
+        .layer_types = &.{},
+        .block_size = 16,
+        .mask_token_id = 0,
+        .target_layer_ids = &.{},
+    };
+    const expected = dflash_mod.ctxBytesPerToken(&dflash_cfg);
+    try testing.expectEqual(@as(u64, 5 * 2 * 8 * 128 * 2), expected);
+
+    var entry = model_registry_mod.LoadedModel{
+        .allocator = a,
+        .id = "dflash-test",
+        .path = "",
+        .bytes_on_disk = null,
+        .arch_hint = "",
+        .config = null,
+        .weights = null,
+        .transformer = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .loading,
+        .error_name = null,
+    };
+    defer entry.releaseRetainedCpuState();
+
+    const cfg1 = try a.create(model_mod.ModelConfig);
+    cfg1.* = .{};
+    installRetainedCpuState(&entry, .{ .config = cfg1, .tok = null, .chat_config = null }, &dflash_cfg);
+    try testing.expectEqual(expected, entry.config.?.drafter_ctx_bytes_per_token);
+
+    const cfg2 = try a.create(model_mod.ModelConfig);
+    cfg2.* = .{};
+    installRetainedCpuState(&entry, .{ .config = cfg2, .tok = null, .chat_config = null }, &dflash_cfg);
+    try testing.expectEqual(expected, entry.config.?.drafter_ctx_bytes_per_token);
+
+    const cfg3 = try a.create(model_mod.ModelConfig);
+    cfg3.* = .{};
+    cfg3.drafter_ctx_bytes_per_token = expected;
+    installRetainedCpuState(&entry, .{ .config = cfg3, .tok = null, .chat_config = null }, null);
+    try testing.expectEqual(@as(u64, 0), entry.config.?.drafter_ctx_bytes_per_token);
 }

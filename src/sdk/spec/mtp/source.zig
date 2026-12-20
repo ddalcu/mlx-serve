@@ -165,32 +165,71 @@ pub fn resolveMtpSource(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Di
 /// Qwen3.8-Flash-Next's head is the checkpoint's own layer, loaded by the
 /// trunk (`loadQwen4Mtp`), never through `resolveMtpSource`.
 const qwen4_mtp_marker = "\"language_model.mtp.fc_hidden.weight\"";
+const qwen4_nested_mtp_marker = "\"language_model.model.mtp.fc_hidden.weight\"";
 const qwen4_root_mtp_marker = "\"mtp.fc_hidden.weight\"";
+/// Mistral 5 / NemoChonk's in-checkpoint MTP head (`mtp_linear.weight` + `mtp_layers.0.*`),
+/// loaded through `SpecHooks.head`, never through `resolveMtpSource`.
+const mistral_mtp_marker = "\"mtp_linear.weight\"";
 
-test "qwen4 root MTP head is advertised from the shard index" {
+test "qwen4 root and nested language_model.model.mtp heads are advertised from the shard index" {
     const io = testing.io;
     const allocator = testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"mtp.fc_hidden.weight\":\"model-00001.safetensors\"}}" });
-    try testing.expect(dirAdvertisesMtp(io, allocator, tmp.dir));
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     const path_len = try tmp.dir.realPath(io, &path_buf);
-    try testing.expect(!hasMtpHead(io, allocator, path_buf[0..path_len]));
+    for ([_][]const u8{ "mtp.fc_hidden.weight", "language_model.model.mtp.fc_hidden.weight" }) |key| {
+        const idx = try std.fmt.allocPrint(allocator, "{{\"weight_map\":{{\"{s}\":\"model-00001.safetensors\"}}}}", .{key});
+        defer allocator.free(idx);
+        try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = idx });
+        try testing.expect(dirAdvertisesMtp(io, allocator, tmp.dir));
+        try testing.expect(!hasMtpHead(io, allocator, path_buf[0..path_len]));
+    }
     try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = "{\"weight_map\":{\"mtp.fc_embedding.weight\":\"model-00001.safetensors\"}}" });
     try testing.expect(!dirAdvertisesMtp(io, allocator, tmp.dir));
+}
+
+test "mistral raw consolidated index advertises mtp_linear.weight without claiming generic loader" {
+    const io = testing.io;
+    const allocator = testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path_len = try tmp.dir.realPath(io, &path_buf);
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "consolidated.safetensors.index.json",
+        .data = "{\"weight_map\":{\"tok_embeddings.weight\":\"consolidated-00001.safetensors\"}}",
+    });
+    try testing.expect(!dirAdvertisesMtp(io, allocator, tmp.dir));
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "consolidated.safetensors.index.json",
+        .data = "{\"weight_map\":{\"mtp_linear.weight\":\"consolidated-00004.safetensors\"}}",
+    });
+    try testing.expect(dirAdvertisesMtp(io, allocator, tmp.dir));
+    try testing.expect(!hasMtpHead(io, allocator, path_buf[0..path_len]));
 }
 
 fn indexJsonHasQwen4Mtp(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir) bool {
     const bytes = readDirFileAlloc(io, allocator, dir, "model.safetensors.index.json", checkpoint_header_limit) orelse return false;
     defer allocator.free(bytes);
     return std.mem.indexOf(u8, bytes, qwen4_mtp_marker) != null or
+        std.mem.indexOf(u8, bytes, qwen4_nested_mtp_marker) != null or
         std.mem.indexOf(u8, bytes, qwen4_root_mtp_marker) != null;
 }
 
-/// Advertisement probe: ANY head the server can run, including qwen4's.
+fn indexJsonHasMistralMtp(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir) bool {
+    const bytes = readDirFileAlloc(io, allocator, dir, "model.safetensors.index.json", checkpoint_header_limit) orelse
+        readDirFileAlloc(io, allocator, dir, "consolidated.safetensors.index.json", checkpoint_header_limit) orelse
+        return false;
+    defer allocator.free(bytes);
+    return std.mem.indexOf(u8, bytes, mistral_mtp_marker) != null;
+}
+
+/// Advertisement probe: ANY head the server can run, including qwen4's and Mistral 5's.
 pub fn dirAdvertisesMtp(io: std.Io, allocator: std.mem.Allocator, dir: std.Io.Dir) bool {
-    return resolveMtpSource(io, allocator, dir) != null or indexJsonHasQwen4Mtp(io, allocator, dir);
+    return resolveMtpSource(io, allocator, dir) != null or
+        indexJsonHasQwen4Mtp(io, allocator, dir) or
+        indexJsonHasMistralMtp(io, allocator, dir);
 }
 
 /// True when `model_dir` carries a head for the generic MTP loader.

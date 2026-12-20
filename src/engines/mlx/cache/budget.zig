@@ -16,9 +16,10 @@ const LoadedModel = model_registry_mod.LoadedModel;
 const PressureGauge = @import("../../../host/gpu_thread/scheduler.zig").PressureGauge;
 const testing = std.testing;
 
-const Scheduler = @import("../scheduler.zig").Scheduler;
+const Scheduler = @import("../../../host/gpu_thread/scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
-const drainSideQueues = @import("../runtime/loop.zig").drainSideQueues;
+const scheduler_mod = @import("server_root").mlx_scheduler;
+const drainSideQueues = scheduler_mod.loop.drainSideQueues;
 
 /// Republish the hot cache's residency for the connection thread's admission guard.
 /// Called from the inference thread after a commit, eviction, invalidation or model switch.
@@ -65,7 +66,7 @@ pub fn reviseHotCacheBudgets(sch: *Scheduler, grow_only: bool) void {
 pub fn reclaimSqueezedCache(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache) void {
     const victim = squeezedCacheVictim(sch, hc) orelse return;
     log.info("[hot-cache] budget squeezed to {d} MB: unloading idle media model id={s}\n", .{ hc.max_kv_bytes >> 20, victim.id });
-    @import("../runtime/load_requests.zig").unloadEntry(sch, victim);
+    scheduler_mod.loads.unloadEntry(sch, victim);
     sch.budget_revise_sw = io_util.Stopwatch.init(sch.io);
 }
 
@@ -73,6 +74,7 @@ pub fn reclaimSqueezedCache(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCach
 /// media model is idle. One unload per squeeze: a shortage from outside the server must not take every media model.
 fn squeezedCacheVictim(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache) ?*LoadedModel {
     if (hc.squeezed_from == 0) return null;
+    sch.registry.refreshKeepResident();
     sch.registry.mutex.lockUncancelable(sch.io);
     defer sch.registry.mutex.unlock(sch.io);
     const victim = sch.registry.pickLruMedia() orelse return null;
@@ -510,7 +512,7 @@ test "hot-cache view: a model's cache leaving takes the view with it, to the def
     b.state = .unloaded;
     a.state = .unloaded;
     moveHotCacheViewOff(&sch, c);
-    try testing.expectEqual(@as(?*prefix_cache_mod.HotPrefixCache, null), sch.hot_prefix_cache);
+    try testing.expect(sch.hot_prefix_cache == null);
 }
 
 /// A heap cache the registry's teardown frees, as a load allocates one.
@@ -680,7 +682,7 @@ test "module live residency is counted once per model and cannot be credited as 
     for (0..2) |_| {
         const module_bytes = moduleStateBytes(&sch);
         sch.queue_mu.lockUncancelable(sch.io);
-        @import("../step.zig").publishLiveKvResidency(&sch, null, module_bytes);
+        scheduler_mod.step.publishLiveKvResidency(&sch, null, module_bytes);
         sch.queue_mu.unlock(sch.io);
         try testing.expectEqual(@as(u64, 64), sch.resident_live_kv_bytes.load(.monotonic));
     }

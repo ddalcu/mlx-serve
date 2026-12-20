@@ -66,6 +66,28 @@ pub fn classifyUnparsedArg(arg: []const u8, is_last: bool) ArgReject {
     return .unknown;
 }
 
+/// A size flag's value: `<n>KB|MB|GB` (all upper or all lower case, powers of 1024), `<n>B` for bytes, `off` = 0.
+/// A bare number is GB, so `10` is a usable cap and never ten bytes, which no cache entry fits under.
+pub fn parseSizeArg(s: []const u8) !u64 {
+    if (std.mem.eql(u8, s, "off")) return 0;
+    var end: usize = s.len;
+    var mult: u64 = 1 << 30;
+    if (std.mem.endsWith(u8, s, "GB") or std.mem.endsWith(u8, s, "gb")) {
+        end -= 2;
+    } else if (std.mem.endsWith(u8, s, "MB") or std.mem.endsWith(u8, s, "mb")) {
+        end -= 2;
+        mult = 1 << 20;
+    } else if (std.mem.endsWith(u8, s, "KB") or std.mem.endsWith(u8, s, "kb")) {
+        end -= 2;
+        mult = 1 << 10;
+    } else if (std.mem.endsWith(u8, s, "B") or std.mem.endsWith(u8, s, "b")) {
+        end -= 1;
+        mult = 1;
+    }
+    const n = std.fmt.parseInt(u64, s[0..end], 10) catch return error.InvalidSize;
+    return std.math.mul(u64, n, mult) catch error.InvalidSize;
+}
+
 // ── Alias table ─────────────────────────────────────────────────────────
 
 pub const Alias = struct {
@@ -424,7 +446,7 @@ fn modelPresentInDir(io: std.Io, dir: std.Io.Dir) bool {
         switch (entry.kind) {
             .file => {
                 if (std.mem.endsWith(u8, entry.name, ".partial")) return false;
-                if (std.mem.eql(u8, entry.name, "config.json")) has_config = true;
+                if (std.mem.eql(u8, entry.name, "config.json") or std.mem.eql(u8, entry.name, "params.json")) has_config = true;
                 if (std.mem.endsWith(u8, entry.name, ".safetensors")) has_safetensors = true;
                 if (std.mem.endsWith(u8, entry.name, ".gguf")) has_gguf = true;
             },
@@ -754,6 +776,9 @@ fn treeEntryDescends(kind: std.Io.File.Kind) bool {
 
 fn isModelDir(io: std.Io, dir: *std.Io.Dir) bool {
     if (dir.statFile(io, "config.json", .{})) |st| {
+        if (st.kind == .file) return true;
+    } else |_| {}
+    if (dir.statFile(io, "params.json", .{})) |st| {
         if (st.kind == .file) return true;
     } else |_| {}
     var it = dir.iterate();
@@ -1495,6 +1520,26 @@ test "absolutizeModelPath: absolute wins; relatives fold off the cwd" {
     // discovery registers for the same pack under --model-dir.
     try testing.expectEqualStrings("/cwd/packs/x", try absolutizeModelPath(a, "/cwd/deep", "../packs/x"));
     try testing.expectEqualStrings("/cwd/a/b", try absolutizeModelPath(a, "/cwd", "a/./b"));
+}
+
+test "parseSizeArg: a number without a unit is GB" {
+    const gib: u64 = 1024 * 1024 * 1024;
+    try testing.expectEqual(10 * gib, try parseSizeArg("10"));
+    try testing.expectEqual(10 * gib, try parseSizeArg("10GB"));
+    try testing.expectEqual(10 * gib, try parseSizeArg("10gb"));
+    try testing.expectEqual(@as(u64, 512 * 1024 * 1024), try parseSizeArg("512MB"));
+    try testing.expectEqual(@as(u64, 4096 * 1024), try parseSizeArg("4096kb"));
+    try testing.expectEqual(@as(u64, 4096), try parseSizeArg("4096B"));
+    try testing.expectEqual(@as(u64, 0), try parseSizeArg("0"));
+    try testing.expectEqual(@as(u64, 0), try parseSizeArg("off"));
+}
+
+test "parseSizeArg: a malformed or overflowing size is refused" {
+    for ([_][]const u8{ "", "B", "GB", "ten", "1.5GB", "-1", "10 GB", "10G" }) |bad|
+        try testing.expectError(error.InvalidSize, parseSizeArg(bad));
+    try testing.expectEqual(@as(u64, 0xFFFFFFFFC0000000), try parseSizeArg("17179869183GB"));
+    try testing.expectError(error.InvalidSize, parseSizeArg("17179869184GB"));
+    try testing.expectError(error.InvalidSize, parseSizeArg("18446744073709551615"));
 }
 
 test "pickMtpSidecar: the head quantized like the trunk, else the smallest" {

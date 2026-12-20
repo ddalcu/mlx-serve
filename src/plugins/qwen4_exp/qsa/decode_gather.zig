@@ -4,7 +4,6 @@
 const std = @import("std");
 const verify_gather = @import("verify_gather.zig");
 const qwen4_mod = @import("../qwen4_exp.zig");
-const device = @import("../../../mlx/device.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const kv_quant = @import("../../../engines/mlx/cache/kv_quant.zig");
 const log = @import("../../../sdk/util/log.zig");
@@ -269,16 +268,17 @@ pub fn qsaBatchedGatherAttn(
     if (out_arms.len != 0 and out_arms.len != n) return error.QsaBatchedGatherLen;
     const fused_min_s = if (n >= 2 and seq_len == 1) qsaAttnBatchedMinS() else qsaAttnMinS();
     const standin_sdpa = qwen4Standin().attn_sdpa;
-    // S=1 slots on block lists share one fused launch; a decline falls through to the per-slot arms.
+    // S=1..15 slots on block lists share one fused launch; a decline falls through to the per-slot arms.
     const all_blocks = for (blocks, 0..) |b, i| {
         if (b.ctx == null or (i < masks.len and masks[i].ctx != null)) break false;
     } else true;
-    if (n >= 2 and seq_len == 1 and all_blocks and !standin_sdpa) {
-        const chunk_max: usize = if (views[0].has_quant_triple) 4 else if (device.naxAvailable()) sparse_attn.QSA_ATTN_DSLOTS_MAX else 1;
+    const slot_arm: QsaArm = if (seq_len > 1) .verify_gather else .decode_gather;
+    if (n >= 2 and seq_len >= 1 and seq_len < FUSED256_MIN_Q_LEN and all_blocks and !standin_sdpa) {
+        const chunk_max: usize = if (views[0].has_quant_triple) 4 else sparse_attn.QSA_ATTN_DSLOTS_MAX;
         if (chunk_max > 1) {
             if (n <= chunk_max) {
                 if (try qsaSparseAttnFloor(s, q_rope, views, blocks, ratio, attn_scale, fused_min_s)) |out| {
-                    for (out_arms) |*a| a.* = .decode_gather;
+                    for (out_arms) |*a| a.* = slot_arm;
                     return out;
                 }
             } else {
@@ -322,7 +322,7 @@ pub fn qsaBatchedGatherAttn(
                     errdefer _ = mlx.mlx_array_free(stacked);
                     try mlx.check(mlx.mlx_concatenate_axis(&stacked, vec, 0, s));
                     for (chunks[0..built_c]) |c| _ = mlx.mlx_array_free(c);
-                    for (out_arms) |*a| a.* = .decode_gather;
+                    for (out_arms) |*a| a.* = slot_arm;
                     return stacked;
                 }
                 for (chunks[0..built_c]) |c| _ = mlx.mlx_array_free(c);
@@ -336,8 +336,49 @@ pub fn qsaBatchedGatherAttn(
         var fi: usize = 0;
         while (fi < built) : (fi += 1) _ = mlx.mlx_array_free(outs[fi]);
     }
-    for (views, blocks, 0..) |*kv_view, blk, i| {
+    var i: usize = 0;
+    while (i < n) {
         const slot_mask: mlx.mlx_array = if (i < masks.len) masks[i] else .{ .ctx = null };
+        const qsa_ok = blocks[i].ctx != null and slot_mask.ctx == null and !standin_sdpa;
+        // Group contiguous block-list runs in mixed-length batches so they share one multi-slot launch.
+        if (qsa_ok and seq_len >= fused_min_s and seq_len < FUSED256_MIN_Q_LEN and !(views[i].has_split_prefix and !views[i].has_quant_triple)) {
+            const chunk_max: usize = if (views[i].has_quant_triple) 4 else sparse_attn.QSA_ATTN_DSLOTS_MAX;
+            if (chunk_max > 1) {
+                var run_end = i + 1;
+                while (run_end < n and run_end - i < chunk_max) : (run_end += 1) {
+                    const rm: mlx.mlx_array = if (run_end < masks.len) masks[run_end] else .{ .ctx = null };
+                    if (blocks[run_end].ctx == null or rm.ctx != null) break;
+                    if (views[run_end].has_quant_triple != views[i].has_quant_triple) break;
+                    if (!views[run_end].has_quant_triple and views[run_end].has_split_prefix) break;
+                }
+                if (run_end - i >= 2) {
+                    var q_run = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(q_run);
+                    try mlx.check(mlx.mlx_slice(
+                        &q_run,
+                        q_rope,
+                        &[_]c_int{ @intCast(i), 0, 0, 0 },
+                        4,
+                        &[_]c_int{ @intCast(run_end), h_count, seq_len, hd },
+                        4,
+                        &[_]c_int{ 1, 1, 1, 1 },
+                        4,
+                        s,
+                    ));
+                    if (try qsaSparseAttnFloor(s, q_run, views[i..run_end], blocks[i..run_end], ratio, attn_scale, fused_min_s)) |out| {
+                        outs[built] = out;
+                        built += 1;
+                        if (out_arms.len == n) for (out_arms[i..run_end]) |*a| {
+                            a.* = slot_arm;
+                        };
+                        i = run_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        const kv_view = &views[i];
+        const blk = blocks[i];
         const i_c: c_int = @intCast(i);
         var q_slot = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(q_slot);
@@ -353,7 +394,6 @@ pub fn qsaBatchedGatherAttn(
             s,
         ));
         var gathered: ?mlx.mlx_array = null;
-        const qsa_ok = blk.ctx != null and slot_mask.ctx == null and !standin_sdpa;
         if (qsa_ok and seq_len == 1 and !kv_view.has_quant_triple and kv_view.has_split_prefix) {
             gathered = try qsa_decode.attendTwoSeg(s, q_slot, kv_view.prefix_k, kv_view.prefix_v, kv_view.tail_k, kv_view.tail_v, blk, ratio, attn_scale);
         }
@@ -367,13 +407,14 @@ pub fn qsaBatchedGatherAttn(
             gathered = try qsaVerifyGatherAttn(s, q_slot, kv_view, blk, ratio, attn_scale);
         }
         if (gathered) |g| {
-            outs[i] = g;
-            built = i + 1;
+            outs[built] = g;
+            built += 1;
             if (out_arms.len == n) out_arms[i] = switch (qsaWidthBucket(seq_len)) {
                 0 => .decode_gather,
                 1 => .verify_gather,
                 else => .prefill_gather,
             };
+            i += 1;
             continue;
         }
         var mask_tmp: mlx.mlx_array = .{ .ctx = null };
@@ -384,26 +425,29 @@ pub fn qsaBatchedGatherAttn(
             mask_tmp = try qsaMaskFromBlocks(s, blk, mlx.getShape(kv_view.k)[2], ratio);
             break :blk mask_tmp;
         } else .{ .ctx = null };
-        outs[i] = mlx.mlx_array_new();
-        built = i + 1;
+        const out_slot = &outs[built];
+        out_slot.* = mlx.mlx_array_new();
+        built += 1;
         if (out_arms.len == n) out_arms[i] = .mask;
         if (mask.ctx != null) {
             if (try fusedSdpa256Masked(s, q_slot, kv_view.k, kv_view.v, attn_scale, mask)) |fused| {
-                _ = mlx.mlx_array_free(outs[i]);
-                outs[i] = fused;
+                _ = mlx.mlx_array_free(out_slot.*);
+                out_slot.* = fused;
             } else if (try splitMaskedSdpa256(s, q_slot, kv_view.k, kv_view.v, attn_scale, mask)) |split_out| {
-                _ = mlx.mlx_array_free(outs[i]);
-                outs[i] = split_out;
+                _ = mlx.mlx_array_free(out_slot.*);
+                out_slot.* = split_out;
             } else {
-                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&outs[i], q_slot, kv_view.k, kv_view.v, attn_scale, "array", mask, .{ .ctx = null }, false, s));
+                try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(out_slot, q_slot, kv_view.k, kv_view.v, attn_scale, "array", mask, .{ .ctx = null }, false, s));
             }
         } else {
             const none = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(none);
-            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(&outs[i], q_slot, kv_view.k, kv_view.v, attn_scale, "causal", none, .{ .ctx = null }, false, s));
+            try mlx.check(mlx.mlx_fast_scaled_dot_product_attention(out_slot, q_slot, kv_view.k, kv_view.v, attn_scale, "causal", none, .{ .ctx = null }, false, s));
         }
+        i += 1;
     }
-    const vec = mlx.mlx_vector_array_new_data(outs.ptr, n);
+    if (built == 1) return outs[0];
+    const vec = mlx.mlx_vector_array_new_data(outs.ptr, built);
     defer _ = mlx.mlx_vector_array_free(vec);
     var stacked = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(stacked);
@@ -1286,13 +1330,9 @@ test "qsa batched gather S=1 dense bf16: slot-batched kernel matches solo dsplit
 
         if (n <= sparse_attn.QSA_ATTN_DSLOTS_MAX) {
             const direct = try qsaSparseAttnFloor(s, qn, views[0..n], blks[0..n], ratio, scale, 1);
-            if (device.naxAvailable()) {
-                const got_direct = direct orelse return error.DenseSlotsDeclined;
-                defer _ = mlx.mlx_array_free(got_direct);
-                try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(got_direct, want, s));
-            } else {
-                try std.testing.expect(direct == null);
-            }
+            const got_direct = direct orelse return error.DenseSlotsDeclined;
+            defer _ = mlx.mlx_array_free(got_direct);
+            try std.testing.expectEqual(@as(f32, 0), try attn256MaxDiff(got_direct, want, s));
         } else {
             // Past QSA_ATTN_DSLOTS_MAX, direct qsaSparseAttnFloor declines cleanly.
             try std.testing.expect((try qsaSparseAttnFloor(s, qn, views[0..n], blks[0..n], ratio, scale, 1)) == null);

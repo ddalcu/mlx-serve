@@ -61,6 +61,23 @@ pub fn writePack(dir: []const u8) !void {
     }
 }
 
+/// A one-shard DeepSeek V4 pack in `dir` as its release ships the experts: two routed layers, MXFP4 (`w1`/`w3`/`w2`
+/// weight and E8M0 scales, no biases), stacked on axis 0, and a shared expert beside them (not routed).
+fn writeMxPack(dir: []const u8) !void {
+    var p = fixture.Pack.init(0x5a3);
+    defer p.deinit();
+    var buf: [128]u8 = undefined;
+    for (0..2) |layer| for ([_][]const u8{ "w1", "w3", "w2" }, 0..) |w, pi| {
+        const shape: [3]c_int = if (pi == 2) .{ E, H, I } else .{ E, I, H };
+        try p.quantize(try std.fmt.bufPrint(&buf, "language_model.layers.{d}.ffn.experts.{s}", .{ layer, w }), &shape, "mxfp4", 4, 32);
+        try p.quantize(try std.fmt.bufPrint(&buf, "language_model.layers.{d}.ffn.shared_experts.{s}", .{ layer, w }), shape[1..], "mxfp4", 4, 32);
+    };
+    var nb: [600]u8 = undefined;
+    const meta = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(meta);
+    try mlx.check(mlx.mlx_save_safetensors(try std.fmt.bufPrintSentinel(&nb, "{s}/model.safetensors", .{dir}, 0), p.map, meta));
+}
+
 /// The pack's tensors as MLX reads them, every shard in one map.
 const Loaded = struct {
     maps: [2]mlx.mlx_map_string_to_array,
@@ -166,6 +183,53 @@ test "mlx pack: a fetch's slot rows hold each expert's nine parts as the pack's 
     try testing.expect(st.expert_cache_evictions > 0 and st.expert_cache_hits > 0);
 }
 
+test "mlx pack: an MXFP4 pack (DeepSeek V4's release experts) streams each expert's weight and E8M0 scales, no biases" {
+    if (!streamed.built or mlx.noGpuBackend()) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+    try writeMxPack(dir);
+    var map = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(map);
+    {
+        const cpu = mlx.mlx_default_cpu_stream_new();
+        defer _ = mlx.mlx_stream_free(cpu);
+        var meta = mlx.mlx_map_string_to_string_new();
+        defer _ = mlx.mlx_map_string_to_string_free(meta);
+        var nb: [600]u8 = undefined;
+        try mlx.check(mlx.mlx_load_safetensors(&map, &meta, try std.fmt.bufPrintSentinel(&nb, "{s}/model.safetensors", .{dir}, 0), cpu));
+    }
+    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2);
+    defer sw.close();
+    try testing.expectEqual(@as(?u32, 1), sw.layerOf("language_model.layers.1.ffn"));
+    var g = ops.Graph.init(testing.allocator, fixture.stream());
+    defer g.deinit();
+    const r = sw.routedSource();
+    for ([_][]const u16{ &.{ 0, 5, 3, 3, 1 }, &.{ 2, 4 }, &.{ 5, 0, 1, 2, 3, 4, 4 } }) |ids| for ([_]u32{ 0, 1 }) |layer| {
+        const f = try r.math.trunk(r.ctx, layer, ids, &.{}).get();
+        for (ids, f.kind, f.row) |e, k, row| {
+            const bk = f.banks[k].?;
+            for ([_]streamed.Proj{ bk.gate, bk.up, bk.down }, [_][]const u8{ "w1", "w3", "w2" }) |p, w| {
+                try testing.expect(p.biases.ctx == null);
+                for ([_]mlx.mlx_array{ p.w, p.scales }, [_][]const u8{ "weight", "scales" }) |arr, part| {
+                    var nb: [128]u8 = undefined;
+                    var want = mlx.mlx_array_new();
+                    try testing.expectEqual(@as(c_int, 0), mlx.mlx_map_string_to_array_get(&want, map, try std.fmt.bufPrintSentinel(&nb, "language_model.layers.{d}.ffn.experts.{s}.{s}", .{ layer, w, part }, 0)));
+                    const one = try g.take(try g.adopt(want), try g.fromSlice(u32, &.{e}, &.{1}), 0);
+                    try ops.expectBitEqual(try g.take(arr, try g.fromSlice(u32, &.{row}, &.{1}), 0), one);
+                }
+            }
+        }
+        try r.settle();
+    };
+    const b = try streamed.Streamed.packBytes(testing.allocator, dir, .{ .rows = 2 });
+    // A record is one expert's six parts: 4-bit words and one E8M0 scale per 32 weights, for gate, up and down.
+    const rec: u64 = 3 * (@as(u64, @intCast(H * I)) / 2 + @as(u64, @intCast(H * I)) / 32);
+    try testing.expectEqual(2 * E * rec, b.experts);
+    try testing.expectEqual(2 * 2 * rec + 48 * rec, b.slots);
+}
+
 test "mlx pack: streaming bills the slot rows and drops the routed experts' bytes" {
     if (!streamed.built) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
@@ -212,4 +276,226 @@ test "mlx pack: a pack opened on a CPU stream is refused by name (its reads land
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     try std.testing.expectError(error.StreamedNeedsGpuStream, streamed.Streamed.openPack(std.testing.allocator, dir, s, 2));
+}
+
+test "mlx pack: three distinct expert geometries stream bit-exact and bill every geometry's scratch" {
+    if (!streamed.built or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(std.testing.io, &buf)];
+    var p = fixture.Pack.init(0x5a4);
+    defer p.deinit();
+    // Three layers with three distinct bit/group geometries (mirrors DeepSeek-V4.1 R205-T6).
+    const specs = [3][2]struct { bits: c_int, gs: c_int }{
+        .{ .{ .bits = 3, .gs = 64 }, .{ .bits = 3, .gs = 64 } },
+        .{ .{ .bits = 2, .gs = 64 }, .{ .bits = 3, .gs = 64 } },
+        .{ .{ .bits = 4, .gs = 64 }, .{ .bits = 4, .gs = 64 } },
+    };
+    var nb: [128]u8 = undefined;
+    for (specs, 0..) |sp, layer| for ([_][]const u8{ "w1", "w3", "w2" }, 0..) |w, pi| {
+        const shape: [3]c_int = if (pi == 2) .{ E, H, I } else .{ E, I, H };
+        const q = if (pi == 2) sp[1] else sp[0];
+        try p.affine(try std.fmt.bufPrint(&nb, "language_model.layers.{d}.ffn.experts.{s}", .{ layer, w }), &shape, q.bits, q.gs);
+    };
+    var file_buf: [600]u8 = undefined;
+    const file = try std.fmt.bufPrintSentinel(&file_buf, "{s}/model.safetensors", .{dir}, 0);
+    const meta = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(meta);
+    try mlx.check(mlx.mlx_save_safetensors(file.ptr, p.map, meta));
+
+    var map = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(map);
+    {
+        const cpu = mlx.mlx_default_cpu_stream_new();
+        defer _ = mlx.mlx_stream_free(cpu);
+        var mt = mlx.mlx_map_string_to_string_new();
+        defer _ = mlx.mlx_map_string_to_string_free(mt);
+        try mlx.check(mlx.mlx_load_safetensors(&map, &mt, file.ptr, cpu));
+    }
+
+    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2);
+    defer sw.close();
+    var g = ops.Graph.init(testing.allocator, fixture.stream());
+    defer g.deinit();
+    const r = sw.routedSource();
+    // 5 distinct experts against 2 persistent rows forces transient spills across all three geometries.
+    for ([_][]const u16{ &.{ 0, 5, 3, 1, 4 }, &.{ 2, 0, 4 } }) |ids| for (0..3) |layer| {
+        const f = try r.math.trunk(r.ctx, @intCast(layer), ids, &.{}).get();
+        for (ids, f.kind, f.row) |e, k, row| {
+            const bk = f.banks[k].?;
+            for ([_]streamed.Proj{ bk.gate, bk.up, bk.down }, [_][]const u8{ "w1", "w3", "w2" }) |pr, w| {
+                for ([_]mlx.mlx_array{ pr.w, pr.scales, pr.biases }, parts) |arr, part| {
+                    var want = mlx.mlx_array_new();
+                    try testing.expectEqual(@as(c_int, 0), mlx.mlx_map_string_to_array_get(&want, map, try std.fmt.bufPrintSentinel(&nb, "language_model.layers.{d}.ffn.experts.{s}.{s}", .{ layer, w, part }, 0)));
+                    const one = try g.take(try g.adopt(want), try g.fromSlice(u32, &.{e}, &.{1}), 0);
+                    try ops.expectBitEqual(try g.take(arr, try g.fromSlice(u32, &.{row}, &.{1}), 0), one);
+                }
+            }
+        }
+        try r.settle();
+    };
+
+    const bill = try streamed.Streamed.packBytes(testing.allocator, dir, .{ .rows = 2 });
+    var recs: u64 = 0;
+    for (0..3) |layer| for ([_][]const u8{ "w1", "w3", "w2" }) |w| for (parts) |part| {
+        var v = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(v);
+        try testing.expectEqual(@as(c_int, 0), mlx.mlx_map_string_to_array_get(&v, map, try std.fmt.bufPrintSentinel(&nb, "language_model.layers.{d}.ffn.experts.{s}.{s}", .{ layer, w, part }, 0)));
+        recs += mlx.mlx_array_size(v) * mlx.mlx_array_itemsize(v) / E;
+    };
+    try testing.expectEqual(E * recs, bill.experts);
+    try testing.expectEqual((2 + 48) * recs, bill.slots);
+}
+
+test "mlx pack: F16 scale/bias packs convert on miss to BF16 bit-equal to MLX cast across hits and evictions" {
+    // Bar: F16-scale packs convert only on miss (never double-convert on hit) and match MLX's F16->BF16 cast bit-for-bit.
+    if (!streamed.built or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+
+    var p = fixture.Pack.init(0x5f16);
+    defer p.deinit();
+    var prng = std.Random.DefaultPrng.init(0x5f16);
+    for (projs, 0..) |proj, pi| {
+        const shape: [3]c_int = if (pi == 2) .{ E, H, I } else .{ E, I, H };
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(shape[2])));
+        const n_el: usize = @intCast(shape[0] * shape[1] * shape[2]);
+        const vals = try ar.alloc(f16, n_el);
+        for (vals) |*v| v.* = @floatCast(prng.random().floatNorm(f32) * scale);
+        const d = mlx.mlx_array_new_data(vals.ptr, &shape, 3, .float16);
+        defer _ = mlx.mlx_array_free(d);
+        var triple = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(triple);
+        try mlx.check(mlx.mlx_quantize(&triple, d, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(4), "affine", .{}, p.s));
+        for (parts, 0..) |part, ci| {
+            var arr = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(arr);
+            try mlx.check(mlx.mlx_vector_array_get(&arr, triple, ci));
+            try mlx.check(mlx.mlx_array_eval(arr));
+            if (ci != 0) try testing.expectEqual(mlx.mlx_dtype.float16, mlx.mlx_array_dtype(arr));
+            try p.put(try std.fmt.allocPrint(ar, "model.layers.0.mlp.switch_mlp.{s}.{s}", .{ proj, part }), arr);
+        }
+    }
+    const meta = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(meta);
+    const file = try std.fmt.allocPrintSentinel(ar, "{s}/model.safetensors", .{dir}, 0);
+    try mlx.check(mlx.mlx_save_safetensors(file.ptr, p.map, meta));
+
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    var ref_map = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(ref_map);
+    var mt = meta;
+    try mlx.check(mlx.mlx_load_safetensors(&ref_map, &mt, file.ptr, cpu));
+
+    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2);
+    defer sw.close();
+    const r = sw.routedSource();
+    // Repeat ids across calls so both misses (converted in-place) and resident hits (must NOT re-convert) execute.
+    for ([_][]const u16{ &.{ 0, 1 }, &.{ 0, 1 }, &.{ 2, 3 }, &.{ 0, 2 }, &.{ 4, 5 }, &.{ 4, 5 } }) |ids| {
+        const f = try r.math.trunk(r.ctx, 0, ids, &.{}).get();
+        var g = ops.Graph.init(testing.allocator, fixture.stream());
+        defer g.deinit();
+        for (ids, f.kind, f.row) |e, k, row| {
+            const bk = f.banks[k].?;
+            const arrs = [_]mlx.mlx_array{ bk.gate.w, bk.gate.scales, bk.gate.biases, bk.up.w, bk.up.scales, bk.up.biases, bk.down.w, bk.down.scales, bk.down.biases };
+            for (arrs, 0..) |arr, c| {
+                const got = try g.take(arr, try g.fromSlice(u32, &.{row}, &.{1}), 0);
+                var nb: [128]u8 = undefined;
+                const name = try std.fmt.bufPrintSentinel(&nb, "model.layers.0.mlp.switch_mlp.{s}.{s}", .{ projs[c / 3], parts[c % 3] }, 0);
+                var raw = mlx.mlx_array_new();
+                try testing.expectEqual(@as(c_int, 0), mlx.mlx_map_string_to_array_get(&raw, ref_map, name.ptr));
+                const t = try g.take(try g.adopt(raw), try g.fromSlice(u32, &.{@intCast(e)}, &.{1}), 0);
+                const want = if (c % 3 == 0) t else try g.astype(t, .bfloat16);
+                try ops.expectBitEqual(got, want);
+            }
+        }
+        try r.settle();
+    }
+    const st = sw.src.stats();
+    try testing.expect(st.expert_cache_evictions > 0 and st.expert_cache_hits > 0);
+}
+
+test "mlx pack: mismatched weight/scales/biases shapes are refused by name" {
+    // Bar: a short bias bank whose row count disagrees with weights/scales fails open-time validation with StreamedPackShape.
+    if (!streamed.built) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
+
+    var p = fixture.Pack.init(0x5bad);
+    defer p.deinit();
+    for (projs, 0..) |proj, pi| {
+        const shape: [3]c_int = if (pi == 2) .{ E, H, I } else .{ E, I, H };
+        try p.affine(try std.fmt.allocPrint(ar, "model.layers.0.mlp.switch_mlp.{s}", .{proj}), &shape, 4, 64);
+    }
+    // Replace gate_proj.biases with a 1-row tensor ([E, 1, H/64]) that has a valid safetensors byte length.
+    var short_b = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(short_b);
+    const short_shape = [_]c_int{ E, 1, @divExact(H, 64) };
+    try mlx.check(mlx.mlx_zeros(&short_b, &short_shape, 3, .bfloat16, p.s));
+    try mlx.check(mlx.mlx_array_eval(short_b));
+    try p.put("model.layers.0.mlp.switch_mlp.gate_proj.biases", short_b);
+
+    const meta = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(meta);
+    const file = try std.fmt.allocPrintSentinel(ar, "{s}/model.safetensors", .{dir}, 0);
+    try mlx.check(mlx.mlx_save_safetensors(file.ptr, p.map, meta));
+    try testing.expectError(error.StreamedPackShape, streamed.Streamed.packBytes(testing.allocator, dir, .{ .rows = 2 }));
+
+    // Equally mismatched scales AND biases: 3 cols does not divide the 16 packed u32 weight cols.
+    var bad_s = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bad_s);
+    const bad_col_shape = [_]c_int{ E, I, 3 };
+    try mlx.check(mlx.mlx_zeros(&bad_s, &bad_col_shape, 3, .bfloat16, p.s));
+    try mlx.check(mlx.mlx_array_eval(bad_s));
+    try p.put("model.layers.0.mlp.switch_mlp.gate_proj.scales", bad_s);
+    try p.put("model.layers.0.mlp.switch_mlp.gate_proj.biases", bad_s);
+    try mlx.check(mlx.mlx_save_safetensors(file.ptr, p.map, meta));
+    try testing.expectError(error.StreamedPackShape, streamed.Streamed.packBytes(testing.allocator, dir, .{ .rows = 2 }));
+
+    // Evenly dividing cols with an impossible affine u32-per-group ratio (16 / 16 = 1 < min 2).
+    var bad_ratio = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bad_ratio);
+    const bad_ratio_shape = [_]c_int{ E, I, 16 };
+    try mlx.check(mlx.mlx_zeros(&bad_ratio, &bad_ratio_shape, 3, .bfloat16, p.s));
+    try mlx.check(mlx.mlx_array_eval(bad_ratio));
+    try p.put("model.layers.0.mlp.switch_mlp.gate_proj.scales", bad_ratio);
+    try p.put("model.layers.0.mlp.switch_mlp.gate_proj.biases", bad_ratio);
+    try mlx.check(mlx.mlx_save_safetensors(file.ptr, p.map, meta));
+    try testing.expectError(error.StreamedPackShape, streamed.Streamed.packBytes(testing.allocator, dir, .{ .rows = 2 }));
+
+    // Ratio-valid (32 u32/group) yet undersized against in_dim=256 (implied gs=256): both preflight bill and openPack refuse.
+    {
+        var p2 = fixture.Pack.init(0x5bae);
+        defer p2.deinit();
+        const big_h: c_int = 256;
+        const big_i: c_int = 128;
+        for (projs, 0..) |proj, pi| {
+            const shape: [3]c_int = if (pi == 2) .{ E, big_h, big_i } else .{ E, big_i, big_h };
+            try p2.affine(try std.fmt.allocPrint(ar, "model.layers.0.mlp.switch_mlp.{s}", .{proj}), &shape, 4, 128);
+        }
+        var half_s = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(half_s);
+        const half_shape = [_]c_int{ E, big_i, 1 };
+        try mlx.check(mlx.mlx_zeros(&half_s, &half_shape, 3, .bfloat16, p2.s));
+        try mlx.check(mlx.mlx_array_eval(half_s));
+        try p2.put("model.layers.0.mlp.switch_mlp.gate_proj.scales", half_s);
+        try p2.put("model.layers.0.mlp.switch_mlp.gate_proj.biases", half_s);
+        try mlx.check(mlx.mlx_save_safetensors(file.ptr, p2.map, meta));
+        try testing.expectError(error.StreamedPackShape, streamed.Streamed.packBytes(testing.allocator, dir, .{ .rows = 2 }));
+        if (!mlx.noGpuBackend() and !mlx.virtualGpu()) {
+            try testing.expectError(error.StreamedPackShape, streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2));
+        }
+    }
 }

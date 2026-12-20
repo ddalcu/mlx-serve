@@ -17,7 +17,6 @@ const DenseMlpWeights = @import("../../../sdk/blocks/mlp/dense.zig").DenseMlpWei
 const MAX_BATCH_ROWS = @import("../../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS;
 const lastDim = @import("../../../engines/mlx/load/weights.zig").lastDim;
 const transposeBf16Weight = @import("../../../engines/mlx/load/weights.zig").transposeBf16Weight;
-const concatAxis0 = @import("../../../mlx/array.zig").concatAxis0;
 const BITS_CACHE_CAP = @import("../../../sdk/quant/params.zig").BITS_CACHE_CAP;
 const BitsCache = @import("../../../sdk/quant/params.zig").BitsCache;
 const QuantParams = @import("../../../sdk/quant/params.zig").QuantParams;
@@ -34,14 +33,18 @@ const spliceVisionRows = @import("../../../sdk/vision/splice.zig").spliceVisionR
 
 pub inline fn qmatmul(self: *const Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array) !mlx.mlx_array {
     if (self.outsideLinear(w)) |ext| return ext.matmul(x, self.s);
+    if (self.w8a8.active != .off) if (try self.w8a8.project(x, w, self.s)) |y| return y;
     if (fp8_rows.isRowScaledFp8(w, sc)) return fp8_rows.fp8Linear(x, w, sc, self.s);
-    const qp = self.quantParamsHinted(w, sc, lastDim(x));
+    const k = lastDim(x);
+    const qp = self.quantParamsHinted(w, sc, k);
     // A ternary 2-bit pack (bias == -scale on every weight) reads the 2-bit kernels; they decline other shapes.
     if (self.ternary_2bit) {
         if (try qmv_nax2.qmm(x, w, sc, bi, qp.bits, qp.group_size, self.s)) |y| return y;
         if (try qmv2.qmm(x, w, sc, bi, qp.bits, qp.group_size, true, false, self.s)) |y| return y;
     }
-    return qmatmulBits(x, w, sc, bi, qp.bits, qp.group_size, qp.mode, self.s);
+    const qm = @import("../../../sdk/blocks/linear/qmatmul.zig");
+    const solo = soloProjection(@import("../../../mlx/device.zig").device(), self.config.hidden_size, k orelse 0, mlx.mlx_array_size(x));
+    return qm.qmatmulFor(x, w, sc, bi, qp.bits, qp.group_size, qp.mode, if (solo) .solo else if (self.solo_decode) .verify else .standard, self.s);
 }
 
 /// The logits projection: a dense bf16 head is `[vocab, hidden]`, projected through a transposed view.
@@ -86,11 +89,10 @@ pub inline fn quantParamsHinted(self: *const Trunk, w: mlx.mlx_array, sc: mlx.ml
     return computeQuantParams(.of(&self.config), w, sc, in_dim);
 }
 
-/// Every row of `x` `[N, …]` projected on its own (`lm_head`: through the trunk's head), the rows stacked again.
+/// Every row of `x` `[N, …]` projected (`lm_head`: through the trunk's head): affine row kernel when eligible, else one batched matmul.
 pub fn mtpProjectionRows(self: *Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, lm_head: bool) !mlx.mlx_array {
     const sh = mlx.getShape(x);
     if (sh.len < 2 or sh.len > 8 or sh[0] < 1 or sh[0] > MAX_BATCH_ROWS) return error.MtpProjectionShape;
-    const n: usize = @intCast(sh[0]);
     var virtual_rows: c_int = 1;
     for (sh[1 .. sh.len - 1]) |d| virtual_rows *= d;
     // An outside plugin's weight has no affine rows for the row kernel.
@@ -100,23 +102,7 @@ pub fn mtpProjectionRows(self: *Trunk, x: mlx.mlx_array, w: mlx.mlx_array, sc: m
             if (try msvQmvRows(self.s, x, w, sc, bi, qp.bits, qp.group_size)) |y| return y;
         }
     }
-    var parts: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
-    defer for (parts[0..n]) |a| {
-        if (a.ctx != null) _ = mlx.mlx_array_free(a);
-    };
-    for (0..n) |row| {
-        var starts: [8]c_int = @splat(0);
-        var stops: [8]c_int = @splat(0);
-        const strides: [8]c_int = @splat(1);
-        @memcpy(stops[0..sh.len], sh);
-        starts[0] = @intCast(row);
-        stops[0] = @intCast(row + 1);
-        var xrow = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(xrow);
-        try mlx.check(mlx.mlx_slice(&xrow, x, &starts, @intCast(sh.len), &stops, @intCast(sh.len), &strides, @intCast(sh.len), self.s));
-        parts[row] = if (lm_head) try self.lmHeadProject(xrow) else try self.qmatmul(xrow, w, sc, bi);
-    }
-    return concatAxis0(self.s, parts[0..n]);
+    return if (lm_head) self.lmHeadProject(x) else self.qmatmul(x, w, sc, bi);
 }
 
 /// A single verify's fused route packing and expert reduction: only while capturing for a spec verify, 2..6 rows.
@@ -321,6 +307,7 @@ test "trunk qmatmul: a ternary 2-bit pack routes through qmv2; without the flag 
     defer @import("../../../mlx/device.zig").device_gen_override = null;
     var xfm: Trunk = undefined;
     xfm.outside = null;
+    xfm.w8a8 = .{};
     xfm.s = s;
     xfm.bits_cache = .{};
     xfm.config = std.mem.zeroes(@TypeOf(xfm.config));
@@ -352,4 +339,18 @@ test "trunk qmatmul: a ternary 2-bit pack routes through qmv2; without the flag 
         try mlx.check(mlx.mlx_array_item_bool(&same, eq));
         try std.testing.expect(same);
     }
+}
+
+fn soloProjection(d: @import("../../../mlx/device.zig").Device, hidden: u32, k: u32, elems: usize) bool {
+    return d.nax and d.dies == 2 and hidden == 2048 and elems == k and (k == 512 or k == 2048 or k == 4096);
+}
+
+test "qwen4 solo projection only narrows whole passes on the dual-die NAX GPU" {
+    const d = @import("../../../mlx/device.zig").Device{ .nax = true, .dies = 2 };
+    for ([_]u32{ 512, 2048, 4096 }) |k| try std.testing.expect(soloProjection(d, 2048, k, k));
+    try std.testing.expect(!soloProjection(d, 2048, 2048, 4096));
+    try std.testing.expect(!soloProjection(d, 2048, 1856, 1856));
+    try std.testing.expect(!soloProjection(d, 4096, 4096, 4096));
+    try std.testing.expect(!soloProjection(.{ .nax = true }, 2048, 2048, 2048));
+    try std.testing.expect(!soloProjection(.{ .dies = 2 }, 2048, 2048, 2048));
 }

@@ -2634,7 +2634,7 @@ private struct PerformanceSectionContent: View {
                 isDirty: dirty.dirty(\.maxConcurrent)
             ) {
                 VStack(alignment: .trailing, spacing: 4) {
-                    Stepper(value: opts.maxConcurrent, in: 1...8) {
+                    Stepper(value: opts.maxConcurrent, in: ServerOptions.concurrentRequestRange) {
                         Text("\(appState.serverOptions.maxConcurrent)")
                             .font(.app(.body).monospacedDigit())
                     }
@@ -2822,7 +2822,7 @@ private struct MemorySectionContent: View {
                     explainer: m.explainer + capNote,
                     isDirty: dirty.dirty(\.prefixCacheEntries)
                 ) {
-                    Stepper(value: opts.prefixCacheEntries, in: 1...16) {
+                    Stepper(value: opts.prefixCacheEntries, in: ServerOptions.prefixEntryRange) {
                         Text("\(appState.serverOptions.prefixCacheEntries)")
                             .font(.app(.body).monospacedDigit())
                     }
@@ -2839,17 +2839,20 @@ private struct MemorySectionContent: View {
                         .frame(width: 110)
                 }
             }
-            if let m = meta["pleGpuHostRead"] {
+            if let m = meta["pleGather"] {
                 SettingsRow(
                     title: m.title,
                     explainer: m.explainer,
-                    isDirty: dirty.dirty(\.pleGpuHostRead),
+                    isDirty: dirty.dirty(\.pleGather),
                     cost: m.cost,
-                    costActive: !appState.serverOptions.pleGpuHostRead
+                    costActive: appState.serverOptions.pleGather == .gpu
                 ) {
-                    Toggle("", isOn: opts.pleGpuHostRead)
-                        .labelsHidden()
-                        .toggleStyle(.switch).font(.app(.body))
+                    Picker(m.title, selection: opts.pleGather) {
+                        Text("Auto").tag(PleGather.auto)
+                        Text(verbatim: "GPU").tag(PleGather.gpu)
+                        Text("Host").tag(PleGather.host)
+                    }
+                    .labelsHidden().pickerStyle(.segmented).font(.app(.body))
                 }
             }
         }
@@ -3998,12 +4001,7 @@ private struct UpdatesSectionContent: View {
         }
     }
 
-    private var busy: Bool {
-        switch updates.phase {
-        case .checking, .downloading, .installing: return true
-        default: return false
-        }
-    }
+    private var busy: Bool { UpdateChecker.isBusy(updates.phase) }
 
     /// Friendly display name for a raw `--version` component name.
     // Label + explainer text live on EngineVersions (pure, tested —

@@ -16,11 +16,12 @@ const Generator = @import("../generate/generator.zig").Generator;
 const DrafterStepResult = @import("drafter.zig").DrafterStepResult;
 const Transformer = @import("../transformer.zig").Transformer;
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
-const Scheduler = @import("../scheduler.zig").Scheduler;
+const Scheduler = @import("../../../host/gpu_thread/scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
-const finishSlot = @import("../finish.zig").finishSlot;
-const runSingleDecodeTick = @import("../decode.zig").runSingleDecodeTick;
-const loopGuardTick = @import("../loop_stop.zig").loopGuardTick;
+const scheduler_mod = @import("server_root").mlx_scheduler;
+const finishSlot = scheduler_mod.finish.finishSlot;
+const runSingleDecodeTick = scheduler_mod.decode.runSingleDecodeTick;
+const loopGuardTick = scheduler_mod.loop_stop.loopGuardTick;
 const publishSpeculativeBlock = @import("wiring.zig").publishSpeculativeBlock;
 const slotSpecMode = @import("wiring.zig").slotSpecMode;
 const capAcceptedForTokenBudget = @import("verify.zig").capAcceptedForTokenBudget;
@@ -387,6 +388,7 @@ test "dspark_group: groupAcceptAndCap caps both stochastic and greedy slots befo
 
     var xfm: @import("../transformer.zig").Transformer = undefined;
     xfm.s = s;
+    xfm.plugin = null;
     var g0: Generator = undefined;
     g0.penalty_counts = .{};
     g0.xfm = &xfm;

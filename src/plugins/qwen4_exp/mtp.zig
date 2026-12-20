@@ -26,6 +26,7 @@ const testing = @import("../../engines/mlx/kv/cache.zig").testing;
 const init = @import("../../engines/mlx/load/init.zig").init;
 const initMoeLayers = @import("../../engines/mlx/load/layers_layered.zig").initMoeLayers;
 const weightTriple = @import("../../engines/mlx/load/weights.zig").weightTriple;
+const floatDtypeTable = @import("../../engines/mlx/load/weights.zig").floatDtypeTable;
 const SSMCacheEntry = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
 const ssmEntryBytes = @import("../../engines/mlx/ssm/entry.zig").ssmEntryBytes;
 const SSMCacheEntrySnapshot = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntrySnapshot;
@@ -34,7 +35,7 @@ const ssmRestore = @import("../../engines/mlx/ssm/entry.zig").ssmRestore;
 const ssmSnapshot = @import("../../engines/mlx/ssm/entry.zig").ssmSnapshot;
 const ssmSnapshotDeinit = @import("../../engines/mlx/ssm/entry.zig").ssmSnapshotDeinit;
 const Trunk = @import("trunk.zig").Trunk;
-const concatAxis0 = @import("../../mlx/array.zig").concatAxis0;
+const AttnVerifyInputs = @import("trunk/verify.zig").AttnVerifyInputs;
 const materializedOwnedCopy = @import("../../mlx/array.zig").materializedOwnedCopy;
 const attn256MaxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
 const attn256RandBf16 = @import("../../sdk/blocks/attention/attn256.zig").attn256RandBf16;
@@ -149,25 +150,183 @@ pub const Qwen4Mtp = struct {
 /// The prefix the pack's MTP head sits under; null when it ships none.
 pub fn headPrefix(weights: *const Weights) ?[]const u8 {
     if (weights.get("language_model.mtp.fc_hidden.weight") != null) return "language_model.mtp";
+    if (weights.get("language_model.model.mtp.fc_hidden.weight") != null) return "language_model.model.mtp";
     if (weights.get("mtp.fc_hidden.weight") != null) return "mtp";
     return null;
+}
+
+/// Whether the pack's trunk quantizes the tensor corresponding to `<mtp_prefix>.<tail>`:
+/// `layers.0.<X>` maps to the trunk's first full-attention layer (falling back to layer 0),
+/// top-level tensors map to `<trunk_prefix>.<tail>`, and head-only `fc_embedding`/`fc_hidden`
+/// follow the trunk's full-attention `k_proj`.
+fn trunkQuantizesHeadTensor(weights: *const Weights, config: ModelConfig, full_li: u32, tail: []const u8) bool {
+    var buf: [256]u8 = undefined;
+    const tp = config.weight_prefix;
+    if (std.mem.startsWith(u8, tail, "layers.0.")) {
+        const rest = tail["layers.0.".len..];
+        const k1 = std.fmt.bufPrint(&buf, "{s}.layers.{d}.{s}.scales", .{ tp, full_li, rest }) catch return false;
+        if (weights.get(k1) != null) return true;
+        if (full_li != 0) {
+            const k0 = std.fmt.bufPrint(&buf, "{s}.layers.0.{s}.scales", .{ tp, rest }) catch return false;
+            if (weights.get(k0) != null) return true;
+        }
+        return false;
+    }
+    if (std.mem.eql(u8, tail, "fc_embedding") or std.mem.eql(u8, tail, "fc_hidden")) {
+        const kk = std.fmt.bufPrint(&buf, "{s}.layers.{d}.self_attn.k_proj.scales", .{ tp, full_li }) catch return false;
+        return weights.get(kk) != null;
+    }
+    const kt = std.fmt.bufPrint(&buf, "{s}.{s}.scales", .{ tp, tail }) catch return false;
+    return weights.get(kt) != null;
+}
+
+/// Requantize an unquantized dense BF16 MTP head's projections in place to `(bits, gs, "affine")`
+/// whenever the trunk's corresponding tensor carries `.scales`. 2-D projections ride `mtp.requantizeRows`;
+/// 3-D expert banks (`[E, out, in]`) quantize along the last axis.
+fn requantizeDenseMtpHead(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights, mtp_prefix: []const u8, bits: u32, gs: u32, s: mlx.mlx_stream) !bool {
+    var full_li: u32 = 0;
+    for (0..config.num_hidden_layers) |li| {
+        if (!config.isLinearLayer(@intCast(li))) {
+            full_li = @intCast(li);
+            break;
+        }
+    }
+    // Snapshot head `.weight` stems before mutating `weights.map`.
+    var tails: std.ArrayList([]u8) = .empty;
+    defer {
+        for (tails.items) |t| allocator.free(t);
+        tails.deinit(allocator);
+    }
+    const prefix_dot_len = mtp_prefix.len + 1;
+    const weight_suf = ".weight";
+    var it = weights.map.keyIterator();
+    while (it.next()) |kp| {
+        const key = kp.*;
+        if (key.len <= prefix_dot_len + weight_suf.len) continue;
+        if (!std.mem.startsWith(u8, key, mtp_prefix) or key[mtp_prefix.len] != '.') continue;
+        if (!std.mem.endsWith(u8, key, weight_suf)) continue;
+        const tail = key[prefix_dot_len .. key.len - weight_suf.len];
+        if (!trunkQuantizesHeadTensor(weights, config, full_li, tail)) continue;
+        try tails.append(allocator, try allocator.dupe(u8, tail));
+    }
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const t0 = std.Io.Timestamp.now(io, .boot);
+    var n_quant: u32 = 0;
+    var before_bytes: u64 = 0;
+    var after_bytes: u64 = 0;
+    var k_proj_quantized = false;
+    var w_buf: [256]u8 = undefined;
+    var s_buf: [256]u8 = undefined;
+    var b_buf: [256]u8 = undefined;
+    const none = mlx.mlx_array{ .ctx = null };
+
+    for (tails.items) |tail| {
+        const w_key = try std.fmt.bufPrint(&w_buf, "{s}.{s}.weight", .{ mtp_prefix, tail });
+        const s_key = try std.fmt.bufPrint(&s_buf, "{s}.{s}.scales", .{ mtp_prefix, tail });
+        const b_key = try std.fmt.bufPrint(&b_buf, "{s}.{s}.biases", .{ mtp_prefix, tail });
+        if (weights.get(s_key) != null) continue;
+        const raw = weights.get(w_key) orelse continue;
+        const dt = mlx.mlx_array_dtype(raw);
+        if (!floatDtypeTable(dt)) continue;
+        const shape = mlx.getShape(raw);
+        if (shape.len < 2 or shape.len > 3) continue;
+        const in_dim = shape[shape.len - 1];
+        if (in_dim <= 0 or @rem(in_dim, @as(c_int, @intCast(gs))) != 0) continue;
+
+        var qw = mlx.mlx_array_new();
+        var qs = mlx.mlx_array_new();
+        var qb = mlx.mlx_array_new();
+        errdefer {
+            if (qw.ctx != null) _ = mlx.mlx_array_free(qw);
+            if (qs.ctx != null) _ = mlx.mlx_array_free(qs);
+            if (qb.ctx != null) _ = mlx.mlx_array_free(qb);
+        }
+        if (shape.len == 2) {
+            const lin = try mtp_mod.requantizeRows(s, raw, none, none, 0, 0, "affine", gs, bits, 4096);
+            qw = lin.w;
+            qs = lin.s;
+            qb = lin.b;
+        } else {
+            var src = raw;
+            var owned_bf16 = mlx.mlx_array_new();
+            defer if (owned_bf16.ctx != null) {
+                _ = mlx.mlx_array_free(owned_bf16);
+            };
+            if (dt != .bfloat16) {
+                try mlx.check(mlx.mlx_astype(&owned_bf16, raw, .bfloat16, s));
+                src = owned_bf16;
+            }
+            var q = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(q);
+            try mlx.check(mlx.mlx_quantize(&q, src, mlx.mlx_optional_int.some(@intCast(gs)), mlx.mlx_optional_int.some(@intCast(bits)), "affine", .{}, s));
+            try mlx.check(mlx.mlx_vector_array_get(&qw, q, 0));
+            try mlx.check(mlx.mlx_vector_array_get(&qs, q, 1));
+            try mlx.check(mlx.mlx_vector_array_get(&qb, q, 2));
+            try mlx.check(mlx.mlx_array_eval(qw));
+            try mlx.check(mlx.mlx_array_eval(qs));
+            try mlx.check(mlx.mlx_array_eval(qb));
+        }
+        const elems = mlx.mlx_array_size(raw);
+        before_bytes += elems * 2;
+        after_bytes += elems * bits / 8 + 2 * (elems / gs) * 2;
+        try weights.put(w_key, qw);
+        qw = mlx.mlx_array_new();
+        try weights.put(s_key, qs);
+        qs = mlx.mlx_array_new();
+        try weights.put(b_key, qb);
+        qb = mlx.mlx_array_new();
+        n_quant += 1;
+        if (std.mem.eql(u8, tail, "layers.0.self_attn.k_proj")) k_proj_quantized = true;
+    }
+    if (n_quant > 0) {
+        const ms = @divTrunc(t0.untilNow(io, .boot).nanoseconds, 1_000_000);
+        log.info("[qwen4] MTP head requantized dense bf16 -> {d}-bit affine g{d} ({d} tensors, {d:.0} -> {d:.0} MB in {d} ms)\n", .{
+            bits, gs, n_quant, @as(f64, @floatFromInt(before_bytes)) / (1024.0 * 1024.0), @as(f64, @floatFromInt(after_bytes)) / (1024.0 * 1024.0), ms,
+        });
+    }
+    return k_proj_quantized;
 }
 
 /// Load the qwen4_exp MTP head when the pack ships `mtp.*` (null otherwise).
 pub fn loadQwen4Mtp(allocator: std.mem.Allocator, config: ModelConfig, weights: *Weights, name_buf: *[256]u8, s: mlx.mlx_stream) !?Qwen4Mtp {
     const mtp_prefix = headPrefix(weights) orelse return null;
     var mcfg = config;
-    // The head's experts stay whole on a tensor-parallel rank 0 (`distributed.headOnly`).
-    if (mcfg.dist_shard) |sh| {
-        mcfg.moe_intermediate_size *= sh.size;
-        mcfg.shared_expert_intermediate_size *= sh.size;
-        mcfg.dist_shard = null;
-    }
+    // The MTP head's routed experts stay resident even when the trunk streams (`stream_experts`), so keep its bank views.
+    mcfg.stream_experts_override = null;
     mcfg.weight_prefix = mtp_prefix;
     mcfg.num_hidden_layers = 1;
     mcfg.full_attention_interval = 1; // layer 0 is the full-attention layer
     mcfg.linear_attn_tail_from = 0;
     mcfg.ple_layer_idx = -1;
+    // A quantized trunk can ship an unquantized dense BF16 MTP head (no `.scales` on the head's
+    // attention weights, e.g. raw HF MTP shard copied beside quantized trunk shards). Requantize
+    // it to the trunk's affine width at load so per-round draft reads stay bandwidth-matched.
+    var kw_buf: [96]u8 = undefined;
+    var ks_buf: [96]u8 = undefined;
+    if (config.quant_bits > 0) {
+        if (weights.get(try std.fmt.bufPrint(&kw_buf, "{s}.layers.0.self_attn.k_proj.weight", .{mtp_prefix}))) |kw| {
+            if (weights.get(try std.fmt.bufPrint(&ks_buf, "{s}.layers.0.self_attn.k_proj.scales", .{mtp_prefix})) == null and
+                floatDtypeTable(mlx.mlx_array_dtype(kw)))
+            {
+                const affine_ok = config.quant_mode == .affine and config.quant_group_size > 0 and switch (config.quant_bits) {
+                    2, 3, 4, 5, 6, 8 => true,
+                    else => false,
+                };
+                const target_bits: u32 = if (affine_ok) config.quant_bits else mtp_mod.DEFAULT_HEAD_QUANT_BITS;
+                const target_gs: u32 = if (affine_ok) config.quant_group_size else mtp_mod.HEAD_QUANT_GROUP;
+                if (try requantizeDenseMtpHead(allocator, config, weights, mtp_prefix, target_bits, target_gs, s)) {
+                    mcfg.quant_bits = target_bits;
+                    mcfg.quant_group_size = target_gs;
+                    mcfg.quant_mode = .affine;
+                    mcfg.expert_quant = false;
+                } else {
+                    mcfg.quant_bits = 0;
+                    mcfg.expert_quant = false;
+                }
+            }
+        }
+    }
     const ml = try initMoeLayers(allocator, mcfg, weights, name_buf, s);
     var owned: std.ArrayList(mlx.mlx_array) = .empty;
     errdefer owned.deinit(allocator);
@@ -628,21 +787,6 @@ pub const Qwen4MtpBatchRow = struct {
     mrope_ctx: ?mrope.PositionContext = null,
 };
 
-pub fn mtpPadSeq(self: *Trunk, arr: mlx.mlx_array, want: c_int) !mlx.mlx_array {
-    const sh = mlx.getShape(arr);
-    if (sh[1] == want) {
-        var out = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_array_set(&out, arr));
-        return out;
-    }
-    const high = [_]c_int{want - sh[1]};
-    const z = mlx.mlx_array_new_int(0);
-    defer _ = mlx.mlx_array_free(z);
-    var out = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_pad(&out, arr, &[_]c_int{1}, 1, &[_]c_int{0}, 1, &high, 1, z, "constant", self.s));
-    return out;
-}
-
 pub fn mtpHeadForceBatched() bool {
     return mtp_head_force_batched_override orelse false;
 }
@@ -658,6 +802,78 @@ pub fn mtpMoeRows(self: *Trunk, x: mlx.mlx_array, mw: *const MoeMlpWeights) !mlx
     const gate_logit = try self.mtpProjectionRows(x, mw.shared_expert_gate_w.?, mw.shared_expert_gate_s.?, mw.shared_expert_gate_b.?, false);
     defer _ = mlx.mlx_array_free(gate_logit);
     return self.moeSharedGateTail(expert_sum, gate_logit, down);
+}
+
+/// Flush per-slot QSA key rings and pooled blocks when any slot is below the sparse
+/// budget (where logits do not depend on QSA history), preventing unbounded lazy chains.
+fn asyncEvalMtpQsaHistory(self: *const Trunk, rows: []const Qwen4MtpBatchRow, extra: mlx.mlx_array) !void {
+    const budget: usize = self.config.indexer_budget;
+    const ratio: usize = @max(self.config.indexer_compress_ratio, 1);
+    const short_limit = budget + ratio - 1;
+    var any_short = false;
+    for (rows) |r| {
+        if (r.st.seq_offset <= short_limit) {
+            any_short = true;
+            break;
+        }
+    }
+    if (!any_short) return;
+    const vec = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var count: usize = 0;
+    for (rows) |r| {
+        const e = &r.st.entry;
+        inline for (.{ e.qsa_key_buf, e.aux_state, e.qsa_pooled_buf, e.qsa_pooled }) |arr| {
+            if (arr.ctx != null) {
+                _ = mlx.mlx_vector_array_append_value(vec, arr);
+                count += 1;
+            }
+        }
+    }
+    if (extra.ctx != null) {
+        _ = mlx.mlx_vector_array_append_value(vec, extra);
+        count += 1;
+    }
+    if (count == 0) return;
+    try mlx.check(mlx.mlx_async_eval(vec));
+}
+
+fn sliceMtpBatchOutputs(
+    self: *const Trunk,
+    n: usize,
+    project: Qwen4MtpProject,
+    streams_all: mlx.mlx_array,
+    mixed_all: mlx.mlx_array,
+    logits_all: mlx.mlx_array,
+) ![]Qwen4MtpOut {
+    var buf = try Qwen4MtpOutBuf.init(self.allocator, n);
+    errdefer buf.deinit();
+    const hdim = mlx.getShape(streams_all)[2];
+    const mdim = if (mixed_all.ctx != null) mlx.getShape(mixed_all)[2] else 0;
+    const vdim = if (logits_all.ctx != null) mlx.getShape(logits_all)[2] else 0;
+    for (0..n) |i| {
+        const i_c: c_int = @intCast(i);
+        var stream_i = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(stream_i);
+        try mlx.check(mlx.mlx_slice(&stream_i, streams_all, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, 1, hdim }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
+        switch (project) {
+            .none => buf.items[i] = .{ .logits = .{ .ctx = null }, .stream = stream_i },
+            .mixed_last_row => {
+                var mixed_i = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(mixed_i);
+                try mlx.check(mlx.mlx_slice(&mixed_i, mixed_all, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, 1, mdim }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
+                buf.items[i] = .{ .logits = .{ .ctx = null }, .stream = stream_i, .mixed = mixed_i };
+            },
+            else => {
+                var logits = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(logits);
+                try mlx.check(mlx.mlx_slice(&logits, logits_all, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, 1, vdim }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
+                buf.items[i] = .{ .logits = logits, .stream = stream_i };
+            },
+        }
+        buf.built = i + 1;
+    }
+    return buf.abandon();
 }
 
 pub fn qwen4MtpForwardBatched(
@@ -677,9 +893,9 @@ pub fn qwen4MtpForwardBatched(
         widths[i] = shape[1];
         if (r.mrope_ctx != null) any_mrope = true;
     }
-    const fits = mtpHeadRowsFit(widths[0..rows.len], self.config.hc_count);
-    const ragged_rows = !fits and !any_mrope and rows.len > 1 and project != .all_rows;
-    const use_batch = !any_mrope and ((fits and (rows.len > 1 or mtpHeadForceBatched())) or ragged_rows);
+    const all_s1 = mtpHeadRowsFit(widths[0..rows.len], self.config.hc_count);
+    const ragged_rows = !all_s1 and !any_mrope and rows.len > 1 and project != .all_rows;
+    const use_batch = !any_mrope and ((all_s1 and (rows.len > 1 or mtpHeadForceBatched())) or ragged_rows);
     if (!use_batch) {
         var buf = try Qwen4MtpOutBuf.init(self.allocator, rows.len);
         errdefer buf.deinit();
@@ -690,15 +906,14 @@ pub fn qwen4MtpForwardBatched(
         return buf.abandon();
     }
 
-    const pack_axis0 = fits;
     const Once = struct {
         var logged_axis0: bool = false;
         var logged_axis1: bool = false;
     };
-    if (pack_axis0 and !Once.logged_axis0) {
+    if (all_s1 and !Once.logged_axis0) {
         Once.logged_axis0 = true;
         log.info("[batched] mtp head engaged (slots={d} depth={d})\n", .{ rows.len, depth });
-    } else if (!pack_axis0 and !Once.logged_axis1) {
+    } else if (!all_s1 and !Once.logged_axis1) {
         Once.logged_axis1 = true;
         log.info("[batched] mtp head rows engaged (slots={d} depth={d})\n", .{ rows.len, depth });
     }
@@ -710,12 +925,12 @@ pub fn qwen4MtpForwardBatched(
     const hidden: c_int = @intCast(cfg.hidden_size);
     const N: c_int = @intCast(rows.len);
     var seqs: [MAX_BATCH_ROWS]c_int = undefined;
-    var s_max: c_int = 0;
+    var starts: [MAX_BATCH_ROWS]c_int = undefined;
     var total_rows: c_int = 0;
     for (rows, 0..) |r, i| {
         const sh = mlx.getShape(r.stream);
         seqs[i] = sh[1];
-        if (seqs[i] > s_max) s_max = seqs[i];
+        starts[i] = total_rows;
         total_rows += seqs[i];
         if (r.st.seq_offset == 0) r.st.pos_base = r.pos_offset;
         if (r.pos_offset != r.st.pos_base + @as(c_int, @intCast(r.st.seq_offset))) return error.MtpPositionGap;
@@ -723,9 +938,8 @@ pub fn qwen4MtpForwardBatched(
 
     var tok_parts: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
     var str_parts: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
-    defer for (tok_parts[0..rows.len], 0..) |p, i| {
+    defer for (tok_parts[0..rows.len]) |p| {
         if (p.ctx != null) _ = mlx.mlx_array_free(p);
-        if (pack_axis0 and str_parts[i].ctx != null) _ = mlx.mlx_array_free(str_parts[i]);
     };
     for (rows, 0..) |r, i| {
         var tok2 = mlx.mlx_array_new();
@@ -733,18 +947,10 @@ pub fn qwen4MtpForwardBatched(
             _ = mlx.mlx_array_free(tok2);
         };
         try mlx.check(mlx.mlx_reshape(&tok2, r.token_ids, &[_]c_int{ 1, seqs[i] }, 2, self.s));
-        if (pack_axis0) {
-            tok_parts[i] = try self.mtpPadSeq(tok2, s_max);
-            _ = mlx.mlx_array_free(tok2);
-            tok2 = .{ .ctx = null };
-            str_parts[i] = try self.mtpPadSeq(r.stream, s_max);
-        } else {
-            tok_parts[i] = tok2;
-            tok2 = .{ .ctx = null };
-            str_parts[i] = r.stream;
-        }
+        tok_parts[i] = tok2;
+        str_parts[i] = r.stream;
     }
-    const cat_axis: c_int = if (pack_axis0) 0 else 1;
+    const cat_axis: c_int = if (all_s1) 0 else 1;
     const token_ids = blk: {
         const vec = mlx.mlx_vector_array_new_data(&tok_parts, rows.len);
         defer _ = mlx.mlx_vector_array_free(vec);
@@ -764,26 +970,20 @@ pub fn qwen4MtpForwardBatched(
     };
     defer _ = mlx.mlx_array_free(stream_prev);
 
-    const b_dim: c_int = if (pack_axis0) N else 1;
-    const s_dim: c_int = if (pack_axis0) s_max else total_rows;
+    const b_dim: c_int = if (all_s1) N else 1;
+    const s_dim: c_int = if (all_s1) 1 else total_rows;
     const e = try self.embedding(token_ids);
     defer _ = mlx.mlx_array_free(e);
     const en = try self.rmsNorm(e, m.pre_norm_emb);
     defer _ = mlx.mlx_array_free(en);
-    const ep = if (pack_axis0)
-        try self.mtpProjectionRows(en, m.fc_emb_w, m.fc_emb_s, m.fc_emb_b, false)
-    else
-        try self.qmatmul(en, m.fc_emb_w, m.fc_emb_s, m.fc_emb_b);
+    const ep = try self.qmatmul(en, m.fc_emb_w, m.fc_emb_s, m.fc_emb_b);
     defer _ = mlx.mlx_array_free(ep);
     const hn = try self.rmsNorm(stream_prev, m.pre_norm_hidden);
     defer _ = mlx.mlx_array_free(hn);
     var hn4 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(hn4);
     try mlx.check(mlx.mlx_reshape(&hn4, hn, &[_]c_int{ b_dim, s_dim, hc, hidden }, 4, self.s));
-    const hp = if (pack_axis0)
-        try self.mtpProjectionRows(hn4, m.fc_hid_w, m.fc_hid_s, m.fc_hid_b, false)
-    else
-        try self.qmatmul(hn4, m.fc_hid_w, m.fc_hid_s, m.fc_hid_b);
+    const hp = try self.qmatmul(hn4, m.fc_hid_w, m.fc_hid_s, m.fc_hid_b);
     defer _ = mlx.mlx_array_free(hp);
     var ep4 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(ep4);
@@ -792,7 +992,9 @@ pub fn qwen4MtpForwardBatched(
     defer _ = mlx.mlx_array_free(x4);
     try mlx.check(mlx.mlx_add(&x4, hp, ep4, self.s));
     var h = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(h);
+    defer if (h.ctx != null) {
+        _ = mlx.mlx_array_free(h);
+    };
     try mlx.check(mlx.mlx_reshape(&h, x4, &[_]c_int{ b_dim, s_dim, hc * hidden }, 3, self.s));
 
     var slot_ctxs: [MAX_BATCH_ROWS]ForwardCtx = undefined;
@@ -817,114 +1019,293 @@ pub fn qwen4MtpForwardBatched(
         .linear => return error.MtpLayerNotAttention,
     };
 
-    var h_parts: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
-    var mlp_mix: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
-    var mlp_inj: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
-    for (h_parts[0..rows.len], 0..) |*p, i| {
-        p.* = .{ .ctx = null };
-        mlp_mix[i] = .{ .ctx = null };
-        mlp_inj[i] = .{ .ctx = null };
-    }
-    defer for (h_parts[0..rows.len], 0..) |p, i| {
-        if (p.ctx != null) _ = mlx.mlx_array_free(p);
-        if (mlp_mix[i].ctx != null) _ = mlx.mlx_array_free(mlp_mix[i]);
-        if (mlp_inj[i].ctx != null) _ = mlx.mlx_array_free(mlp_inj[i]);
-    };
-    {
-        const hsh = mlx.getShape(h);
-        var off: c_int = 0;
-        for (rows, 0..) |r, i| {
-            const i_c: c_int = @intCast(i);
-            var h_i = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(h_i);
-            const b0 = if (pack_axis0) i_c else 0;
-            const s0 = if (pack_axis0) 0 else off;
-            try mlx.check(mlx.mlx_slice(&h_i, h, &[_]c_int{ b0, s0, 0 }, 3, &[_]c_int{ b0 + 1, s0 + seqs[i], hsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
-            off += seqs[i];
-            var pre = try self.hcRead(h_i, &lw.hc_attn.?, 1, seqs[i]);
-            defer pre.deinit();
-            const ao = try self.qwen4AttnWith(slot_ptrs[i], pre.mixed, &fa, &r.st.entry, li, @intCast(r.st.seq_offset), r.st.pos_base, 1, seqs[i], seqs[i] > 1);
-            defer _ = mlx.mlx_array_free(ao);
-            h_i = try self.hcWrite(h_i, ao, pre.inj, 1, seqs[i]);
-            const pre2 = try self.hcRead(h_i, &lw.hc_mlp.?, 1, seqs[i]);
-            mlp_mix[i] = pre2.mixed;
-            mlp_inj[i] = pre2.inj;
-            h_parts[i] = h_i;
+    var pending: ?HcPending = null;
+    defer if (pending) |*pd| pd.deinit();
+
+    if (all_s1) {
+        var pre = try self.hcReadPending(&h, &lw.hc_attn.?, N, 1, &pending);
+        defer pre.deinit();
+        // Keep N=1 on the exact solo attention arm so FORCE_BATCHED stays bit-identical to solo.
+        const attn_out = if (rows.len == 1)
+            try self.qwen4AttnWith(slot_ptrs[0], pre.mixed, &fa, &rows[0].st.entry, li, @intCast(rows[0].st.seq_offset), rows[0].st.pos_base, 1, 1, false)
+        else blk: {
+            var off_buf: [MAX_BATCH_ROWS]i32 = undefined;
+            for (rows, 0..) |r, i| {
+                off_buf[i] = r.st.pos_base + @as(i32, @intCast(r.st.seq_offset));
+            }
+            const rope_offset_arr = mlx.mlx_array_new_data(&off_buf, &[_]c_int{N}, 1, .int32);
+            defer _ = mlx.mlx_array_free(rope_offset_arr);
+            var scratch_offset: usize = rows[0].st.seq_offset;
+            var bctx: ForwardCtx = .{
+                .cache = &rows[0].st.cache,
+                .moe_seq_offset = &scratch_offset,
+                .ssm_entries = null,
+                .capture_hidden = null,
+                .vision_embeddings = null,
+                .batch_slots = slot_ptrs[0..rows.len],
+                .batch_rope_offsets = rope_offset_arr,
+            };
+            break :blk try self.qwen4AttnWith(&bctx, pre.mixed, &fa, &rows[0].st.entry, li, 0, 0, N, 1, false);
+        };
+        defer _ = mlx.mlx_array_free(attn_out);
+        try self.hcWriteOrDefer(&h, attn_out, pre.inj, N, 1, lw.hc_mlp.?.inject_flat, &pending);
+        var pre2 = try self.hcReadPending(&h, &lw.hc_mlp.?, N, 1, &pending);
+        defer pre2.deinit();
+        const mo_all = switch (lw.mlp) {
+            .moe => |*mw| try self.moeMLP(pre2.mixed, mw),
+            .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
+        };
+        defer _ = mlx.mlx_array_free(mo_all);
+        for (rows, 0..) |r, i| qwen4MtpAdvance(&r.st.cache, &r.st.seq_offset, seqs[i]);
+
+        if (project == .none) {
+            h = try self.hcWrite(h, mo_all, pre2.inj, N, 1);
+            if (rows.len >= 2) try asyncEvalMtpQsaHistory(self, rows, h);
+            return sliceMtpBatchOutputs(self, rows.len, project, h, .{ .ctx = null }, .{ .ctx = null });
         }
+        try self.hcWriteOrDefer(&h, mo_all, pre2.inj, N, 1, .{ .ctx = null }, &pending);
+        const mix = try self.hcReadPending(&h, &m.mixer, N, 1, &pending);
+        if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
+        defer if (mix.mixed.ctx != null) {
+            _ = mlx.mlx_array_free(mix.mixed);
+        };
+        var logits_all: mlx.mlx_array = .{ .ctx = null };
+        defer if (logits_all.ctx != null) {
+            _ = mlx.mlx_array_free(logits_all);
+        };
+        if (project != .mixed_last_row) {
+            logits_all = try self.lmHeadProject(mix.mixed);
+        }
+        if (rows.len >= 2) {
+            try asyncEvalMtpQsaHistory(self, rows, if (logits_all.ctx != null) logits_all else mix.mixed);
+        }
+        return sliceMtpBatchOutputs(self, rows.len, project, h, mix.mixed, logits_all);
     }
-    _ = mlx.mlx_array_free(h);
-    h = .{ .ctx = null };
-    const mix_all = blk: {
-        const vec = mlx.mlx_vector_array_new_data(&mlp_mix, rows.len);
-        defer _ = mlx.mlx_vector_array_free(vec);
-        var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_concatenate_axis(&out, vec, cat_axis, self.s));
-        break :blk out;
+
+    var pre = try self.hcReadPending(&h, &lw.hc_attn.?, 1, total_rows, &pending);
+    defer pre.deinit();
+    const attn_out = blk: {
+        var attn_in: AttnVerifyInputs = .{};
+        defer attn_in.deinit();
+        if (fa.qkv.w.ctx != null and total_rows > 16) {
+            const all = try self.qmatmul(pre.mixed, fa.qkv.w, fa.qkv.s, fa.qkv.b);
+            defer _ = mlx.mlx_array_free(all);
+            attn_in.q = mlx.mlx_array_new();
+            attn_in.k = mlx.mlx_array_new();
+            attn_in.v = mlx.mlx_array_new();
+            try fa.qkv.part(&attn_in.q, all, 0, self.s);
+            try fa.qkv.part(&attn_in.k, all, 1, self.s);
+            try fa.qkv.part(&attn_in.v, all, 2, self.s);
+        } else {
+            attn_in.q = try self.attnProj(pre.mixed, fa.q_w, fa.q_s, fa.q_b, false, li);
+            attn_in.k = try self.attnProj(pre.mixed, fa.k_w, fa.k_s, fa.k_b, false, li);
+            attn_in.v = try self.attnProj(pre.mixed, fa.v_w, fa.v_s, fa.v_b, false, li);
+        }
+        if (fa.idx_qk_w.ctx != null and !qwen4Standin().attn_qsa) {
+            attn_in.idx_qk = try self.qmatmul(pre.mixed, fa.idx_qk_w, fa.idx_qk_s, fa.idx_qk_b);
+        }
+        // Fast path: all rows share one sequence length -> zero-copy reshape `[1, N*S, D] <-> [N, S, D]`.
+        const uniform_seq = blk_u: {
+            const s0 = seqs[0];
+            for (seqs[1..rows.len]) |sq| if (sq != s0) break :blk_u false;
+            break :blk_u true;
+        };
+        if (uniform_seq and rows.len > 1) {
+            const b_seq = seqs[0];
+            self.fwd_gen +%= 1;
+            var x_b = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x_b);
+            try mlx.check(mlx.mlx_reshape(&x_b, pre.mixed, &[_]c_int{ N, b_seq, hidden }, 3, self.s));
+            var b_proj: AttnVerifyInputs = .{};
+            defer b_proj.deinit();
+            b_proj.q = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_reshape(&b_proj.q, attn_in.q, &[_]c_int{ N, b_seq, mlx.getShape(attn_in.q)[2] }, 3, self.s));
+            b_proj.k = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_reshape(&b_proj.k, attn_in.k, &[_]c_int{ N, b_seq, mlx.getShape(attn_in.k)[2] }, 3, self.s));
+            b_proj.v = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_reshape(&b_proj.v, attn_in.v, &[_]c_int{ N, b_seq, mlx.getShape(attn_in.v)[2] }, 3, self.s));
+            if (attn_in.idx_qk.ctx != null) {
+                b_proj.idx_qk = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_reshape(&b_proj.idx_qk, attn_in.idx_qk, &[_]c_int{ N, b_seq, mlx.getShape(attn_in.idx_qk)[2] }, 3, self.s));
+            }
+            var b_offs: [MAX_BATCH_ROWS]i32 = undefined;
+            for (rows, 0..) |r, k| b_offs[k] = r.st.pos_base + @as(i32, @intCast(r.st.seq_offset));
+            const rope_offset_arr = mlx.mlx_array_new_data(&b_offs, &[_]c_int{N}, 1, .int32);
+            defer _ = mlx.mlx_array_free(rope_offset_arr);
+            var scratch_offset: usize = rows[0].st.seq_offset;
+            var bctx: ForwardCtx = .{
+                .cache = &rows[0].st.cache,
+                .moe_seq_offset = &scratch_offset,
+                .ssm_entries = null,
+                .capture_hidden = null,
+                .vision_embeddings = null,
+                .batch_slots = slot_ptrs[0..rows.len],
+                .batch_rope_offsets = rope_offset_arr,
+            };
+            const out_b = try self.qwen4AttnProjected(&bctx, x_b, &fa, &rows[0].st.entry, li, 0, 0, N, b_seq, b_seq > 1, &b_proj, true);
+            defer _ = mlx.mlx_array_free(out_b);
+            var joined_flat = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(joined_flat);
+            try mlx.check(mlx.mlx_reshape(&joined_flat, out_b, &[_]c_int{ 1, total_rows, mlx.getShape(out_b)[2] }, 3, self.s));
+            break :blk try self.attnProj(joined_flat, fa.o_w, fa.o_s, fa.o_b, false, li);
+        }
+        // Bucket ragged head rows by `seq_len` (at depth=1, at most two buckets: S=2 accepted
+        // and S=1 rejected) using one `take_axis` gather per bucket instead of O(N) slices.
+        var bucket_outs: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
+        var n_buckets: usize = 0;
+        defer for (bucket_outs[0..n_buckets]) |p| {
+            if (p.ctx != null) _ = mlx.mlx_array_free(p);
+        };
+        const out_perm = try self.allocator.alloc(i32, @intCast(total_rows));
+        defer self.allocator.free(out_perm);
+        var out_cursor: i32 = 0;
+        var done: [MAX_BATCH_ROWS]bool = @splat(false);
+        for (0..rows.len) |seed| {
+            if (done[seed]) continue;
+            const b_seq = seqs[seed];
+            var b_idx: [MAX_BATCH_ROWS]usize = undefined;
+            var b_n: usize = 0;
+            for (seed..rows.len) |j| {
+                if (!done[j] and seqs[j] == b_seq) {
+                    done[j] = true;
+                    b_idx[b_n] = j;
+                    b_n += 1;
+                }
+            }
+            if (b_n == 1) {
+                const i = b_idx[0];
+                const r = rows[i];
+                self.fwd_gen +%= 1;
+                var x_i = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(x_i);
+                try mlx.check(mlx.mlx_slice(&x_i, pre.mixed, &[_]c_int{ 0, starts[i], 0 }, 3, &[_]c_int{ 1, starts[i] + b_seq, hidden }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
+                var vals = try attn_in.slice(self.s, starts[i], b_seq);
+                defer vals.deinit();
+                bucket_outs[n_buckets] = try self.qwen4AttnProjected(slot_ptrs[i], x_i, &fa, &r.st.entry, li, @intCast(r.st.seq_offset), r.st.pos_base, 1, b_seq, b_seq > 1, &vals, true);
+                n_buckets += 1;
+                for (0..@as(usize, @intCast(b_seq))) |t| {
+                    out_perm[@intCast(starts[i] + @as(c_int, @intCast(t)))] = out_cursor;
+                    out_cursor += 1;
+                }
+                continue;
+            }
+            self.fwd_gen +%= 1;
+            const b_toks: usize = b_n * @as(usize, @intCast(b_seq));
+            const gather_idx = try self.allocator.alloc(i32, b_toks);
+            defer self.allocator.free(gather_idx);
+            var b_slots: [MAX_BATCH_ROWS]*ForwardCtx = undefined;
+            var b_offs: [MAX_BATCH_ROWS]i32 = undefined;
+            var gpos: usize = 0;
+            for (0..b_n) |k| {
+                const i = b_idx[k];
+                const r = rows[i];
+                b_slots[k] = slot_ptrs[i];
+                b_offs[k] = r.st.pos_base + @as(i32, @intCast(r.st.seq_offset));
+                for (0..@as(usize, @intCast(b_seq))) |t| {
+                    const pos = starts[i] + @as(c_int, @intCast(t));
+                    gather_idx[gpos] = @intCast(pos);
+                    gpos += 1;
+                    out_perm[@intCast(pos)] = out_cursor;
+                    out_cursor += 1;
+                }
+            }
+            const g_arr = mlx.mlx_array_new_data(gather_idx.ptr, &[_]c_int{@intCast(b_toks)}, 1, .int32);
+            defer _ = mlx.mlx_array_free(g_arr);
+            const bn_c: c_int = @intCast(b_n);
+            const gatherReshape = struct {
+                fn run(st: mlx.mlx_stream, src: mlx.mlx_array, idx_arr: mlx.mlx_array, bn: c_int, bs: c_int) !mlx.mlx_array {
+                    var taken = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(taken);
+                    try mlx.check(mlx.mlx_take_axis(&taken, src, idx_arr, 1, st));
+                    var out = mlx.mlx_array_new();
+                    errdefer _ = mlx.mlx_array_free(out);
+                    try mlx.check(mlx.mlx_reshape(&out, taken, &[_]c_int{ bn, bs, mlx.getShape(src)[2] }, 3, st));
+                    return out;
+                }
+            }.run;
+            const x_b = try gatherReshape(self.s, pre.mixed, g_arr, bn_c, b_seq);
+            defer _ = mlx.mlx_array_free(x_b);
+            var b_proj: AttnVerifyInputs = .{};
+            defer b_proj.deinit();
+            b_proj.q = try gatherReshape(self.s, attn_in.q, g_arr, bn_c, b_seq);
+            b_proj.k = try gatherReshape(self.s, attn_in.k, g_arr, bn_c, b_seq);
+            b_proj.v = try gatherReshape(self.s, attn_in.v, g_arr, bn_c, b_seq);
+            if (attn_in.idx_qk.ctx != null) b_proj.idx_qk = try gatherReshape(self.s, attn_in.idx_qk, g_arr, bn_c, b_seq);
+
+            const rope_offset_arr = mlx.mlx_array_new_data(&b_offs, &[_]c_int{bn_c}, 1, .int32);
+            defer _ = mlx.mlx_array_free(rope_offset_arr);
+            const r0 = rows[b_idx[0]];
+            var scratch_offset: usize = r0.st.seq_offset;
+            var bctx: ForwardCtx = .{
+                .cache = &r0.st.cache,
+                .moe_seq_offset = &scratch_offset,
+                .ssm_entries = null,
+                .capture_hidden = null,
+                .vision_embeddings = null,
+                .batch_slots = b_slots[0..b_n],
+                .batch_rope_offsets = rope_offset_arr,
+            };
+            const out_b = try self.qwen4AttnProjected(&bctx, x_b, &fa, &r0.st.entry, li, 0, 0, bn_c, b_seq, b_seq > 1, &b_proj, true);
+            defer _ = mlx.mlx_array_free(out_b);
+            var flat_b = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(flat_b);
+            try mlx.check(mlx.mlx_reshape(&flat_b, out_b, &[_]c_int{ 1, @intCast(b_toks), mlx.getShape(out_b)[2] }, 3, self.s));
+            bucket_outs[n_buckets] = flat_b;
+            n_buckets += 1;
+        }
+        var packed_out = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(packed_out);
+        if (n_buckets == 1) {
+            try mlx.check(mlx.mlx_array_set(&packed_out, bucket_outs[0]));
+        } else {
+            const vec = mlx.mlx_vector_array_new_data(&bucket_outs, n_buckets);
+            defer _ = mlx.mlx_vector_array_free(vec);
+            try mlx.check(mlx.mlx_concatenate_axis(&packed_out, vec, 1, self.s));
+        }
+        const perm_arr = mlx.mlx_array_new_data(out_perm.ptr, &[_]c_int{total_rows}, 1, .int32);
+        defer _ = mlx.mlx_array_free(perm_arr);
+        var joined_flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(joined_flat);
+        try mlx.check(mlx.mlx_take_axis(&joined_flat, packed_out, perm_arr, 1, self.s));
+        break :blk try self.attnProj(joined_flat, fa.o_w, fa.o_s, fa.o_b, false, li);
     };
-    defer _ = mlx.mlx_array_free(mix_all);
+    defer _ = mlx.mlx_array_free(attn_out);
+    try self.hcWriteOrDefer(&h, attn_out, pre.inj, 1, total_rows, lw.hc_mlp.?.inject_flat, &pending);
+    var pre2 = try self.hcReadPending(&h, &lw.hc_mlp.?, 1, total_rows, &pending);
+    defer pre2.deinit();
     const mo_all = switch (lw.mlp) {
-        .moe => |*mw| if (pack_axis0) try self.mtpMoeRows(mix_all, mw) else try self.moeMLP(mix_all, mw),
-        .dense => |*dw| try self.denseMLP(mix_all, dw),
+        .moe => |*mw| try self.moeMLP(pre2.mixed, mw),
+        .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
     };
     defer _ = mlx.mlx_array_free(mo_all);
-    {
-        const msh = mlx.getShape(mo_all);
-        var off: c_int = 0;
-        for (0..rows.len) |i| {
-            const i_c: c_int = @intCast(i);
-            const b0 = if (pack_axis0) i_c else 0;
-            const s0 = if (pack_axis0) 0 else off;
-            var mo_i = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(mo_i);
-            try mlx.check(mlx.mlx_slice(&mo_i, mo_all, &[_]c_int{ b0, s0, 0 }, 3, &[_]c_int{ b0 + 1, s0 + seqs[i], msh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
-            off += seqs[i];
-            h_parts[i] = try self.hcWrite(h_parts[i], mo_i, mlp_inj[i], 1, seqs[i]);
-        }
-    }
-    for (rows, 0..) |r, i| {
-        qwen4MtpAdvance(&r.st.cache, &r.st.seq_offset, seqs[i]);
-    }
+    h = try self.hcWrite(h, mo_all, pre2.inj, 1, total_rows);
+    for (rows, 0..) |r, i| qwen4MtpAdvance(&r.st.cache, &r.st.seq_offset, seqs[i]);
 
-    var buf = try Qwen4MtpOutBuf.init(self.allocator, rows.len);
-    errdefer buf.deinit();
-
+    const hdim = mlx.getShape(h)[2];
     if (project == .none) {
+        if (rows.len >= 2) try asyncEvalMtpQsaHistory(self, rows, h);
+        var buf = try Qwen4MtpOutBuf.init(self.allocator, rows.len);
+        errdefer buf.deinit();
         for (0..rows.len) |i| {
-            buf.items[i] = .{ .logits = .{ .ctx = null }, .stream = h_parts[i] };
-            h_parts[i] = .{ .ctx = null };
+            var stream_i = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(stream_i);
+            try mlx.check(mlx.mlx_slice(&stream_i, h, &[_]c_int{ 0, starts[i], 0 }, 3, &[_]c_int{ 1, starts[i] + seqs[i], hdim }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
+            buf.items[i] = .{ .logits = .{ .ctx = null }, .stream = stream_i };
             buf.built = i + 1;
         }
         return buf.abandon();
     }
-
-    var last_parts: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
-    for (last_parts[0..rows.len]) |*p| p.* = .{ .ctx = null };
-    defer for (last_parts[0..rows.len]) |p| {
-        if (p.ctx != null) _ = mlx.mlx_array_free(p);
-    };
-    for (0..rows.len) |i| {
-        var stream_i = h_parts[i];
-        h_parts[i] = .{ .ctx = null };
-        errdefer _ = mlx.mlx_array_free(stream_i);
-        const ssh = mlx.getShape(stream_i);
-        if ((project == .last_row or project == .mixed_last_row) and ssh[1] > 1) {
-            var last = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(last);
-            try mlx.check(mlx.mlx_slice(&last, stream_i, &[_]c_int{ 0, ssh[1] - 1, 0 }, 3, &[_]c_int{ 1, ssh[1], ssh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
-            _ = mlx.mlx_array_free(stream_i);
-            stream_i = last;
-        }
-        last_parts[i] = stream_i;
-    }
-    const last_h = try concatAxis0(self.s, last_parts[0..rows.len]);
+    var last_idx: [MAX_BATCH_ROWS]i32 = undefined;
+    for (0..rows.len) |i| last_idx[i] = starts[i] + seqs[i] - 1;
+    const idx = mlx.mlx_array_new_data(&last_idx, &[_]c_int{N}, 1, .int32);
+    defer _ = mlx.mlx_array_free(idx);
+    var lasts = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(lasts);
+    try mlx.check(mlx.mlx_take_axis(&lasts, h, idx, 1, self.s));
+    var last_h = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(last_h);
-    for (last_parts[0..rows.len]) |*part| {
-        if (part.ctx != null) _ = mlx.mlx_array_free(part.*);
-        part.* = .{ .ctx = null };
-    }
-    const n_rows: c_int = @intCast(rows.len);
-    const mix = try self.hcRead(last_h, &m.mixer, n_rows, 1);
+    try mlx.check(mlx.mlx_reshape(&last_h, lasts, &[_]c_int{ N, 1, hdim }, 3, self.s));
+    const mix = try self.hcRead(last_h, &m.mixer, N, 1);
     if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
     defer if (mix.mixed.ctx != null) {
         _ = mlx.mlx_array_free(mix.mixed);
@@ -934,28 +1315,12 @@ pub fn qwen4MtpForwardBatched(
         _ = mlx.mlx_array_free(logits_all);
     };
     if (project != .mixed_last_row) {
-        logits_all = try self.mtpProjectionRows(mix.mixed, self.lm_head_w, self.lm_head_s, self.lm_head_b, true);
+        logits_all = try self.lmHeadProject(mix.mixed);
     }
-    const lsh = if (logits_all.ctx != null) mlx.getShape(logits_all) else mlx.getShape(mix.mixed);
-    for (0..rows.len) |i| {
-        const i_c: c_int = @intCast(i);
-        var stream_i = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(stream_i);
-        try mlx.check(mlx.mlx_slice(&stream_i, last_h, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, 1, mlx.getShape(last_h)[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
-        if (project == .mixed_last_row) {
-            var mixed_i = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(mixed_i);
-            try mlx.check(mlx.mlx_slice(&mixed_i, mix.mixed, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, 1, mlx.getShape(mix.mixed)[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
-            buf.items[i] = .{ .logits = .{ .ctx = null }, .stream = stream_i, .mixed = mixed_i };
-        } else {
-            var logits = mlx.mlx_array_new();
-            errdefer _ = mlx.mlx_array_free(logits);
-            try mlx.check(mlx.mlx_slice(&logits, logits_all, &[_]c_int{ i_c, 0, 0 }, 3, &[_]c_int{ i_c + 1, 1, lsh[lsh.len - 1] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
-            buf.items[i] = .{ .logits = logits, .stream = stream_i };
-        }
-        buf.built = i + 1;
+    if (rows.len >= 2) {
+        try asyncEvalMtpQsaHistory(self, rows, if (logits_all.ctx != null) logits_all else mix.mixed);
     }
-    return buf.abandon();
+    return sliceMtpBatchOutputs(self, rows.len, project, last_h, mix.mixed, logits_all);
 }
 
 pub fn qwen4MtpForwardLive(self: *Trunk, m: *Qwen4Mtp, live: *Qwen4MtpLive, stream_prev: mlx.mlx_array, token_ids_in: mlx.mlx_array, pos_offset: c_int, mrope_ctx: ?mrope.PositionContext, project: Qwen4MtpProject, place: ?*HeadPlace) !Qwen4MtpOut {
@@ -1475,7 +1840,9 @@ const Qwen4HeadRig = struct {
         const rig = try alloc.create(Qwen4HeadRig);
         errdefer alloc.destroy(rig);
         rig.config = try model_mod.parseConfig(io, alloc, std.mem.span(model_dir));
+        errdefer rig.config.deinit(alloc);
         rig.weights = try model_mod.loadWeights(io, alloc, std.mem.span(model_dir));
+        errdefer rig.weights.deinit();
         model_mod.resolveWeightPrefix(&rig.config, &rig.weights);
         rig.xfm = try Trunk.init(io, alloc, rig.config, &rig.weights);
         rig.xfm.compileQwen4Hc();
@@ -1487,7 +1854,7 @@ const Qwen4HeadRig = struct {
     fn deinit(rig: *Qwen4HeadRig, alloc: std.mem.Allocator) void {
         rig.xfm.deinit();
         rig.weights.deinit();
-        if (rig.config.ngram_table_path) |p| alloc.free(p);
+        rig.config.deinit(alloc);
         alloc.destroy(rig);
     }
 
@@ -1730,9 +2097,9 @@ test "MTP head row widths pick the verify lane, the MoE arm and the QSA score ke
     try t.expectEqual(qsaScoreFusedActive(), qsaScoreFusedActiveFor(1, 4, 128));
 }
 
-test "MTP head: N=2/4 mlx_equal drafts/logits vs solo" {
+test "MTP head: N=2/4 parity drafts/logits vs solo" {
     const model_dir = std.c.getenv("QWEN4_TEST_MODEL") orelse return error.SkipZigTest;
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const t = std.testing;
     const allocator = t.allocator;
     const s = mlx.gpuStream();
@@ -1892,17 +2259,21 @@ test "MTP head: N=2/4 mlx_equal drafts/logits vs solo" {
                         allocator.free(bout);
                     }
                     for (0..n_use) |k| {
-                        const eq_logits = try qsaArraysAllEqual(solo_out[k].logits, bout[k].logits, s);
-                        if (!eq_logits) {
-                            const eq_stream = try qsaArraysAllEqual(solo_out[k].stream, bout[k].stream, s);
-                            var row_mix = try xfm.hcRead(bout[k].stream, &xfm.qwen4_mtp.?.mixer, 1, 1);
-                            defer row_mix.deinit();
-                            const row_logits = try xfm.lmHeadProject(row_mix.mixed);
-                            defer _ = mlx.mlx_array_free(row_logits);
-                            const eq_readout = try qsaArraysAllEqual(row_logits, bout[k].logits, s);
-                            std.debug.print("[mtp mlx_equal] N={d} depth={d} step={d} row={d} logits=NE stream={} readout={}\n", .{ N, depth, d, k, eq_stream, eq_readout });
+                        const fs = try qwen4ReadF32(allocator, solo_out[k].logits, s);
+                        defer allocator.free(fs);
+                        const fb = try qwen4ReadF32(allocator, bout[k].logits, s);
+                        defer allocator.free(fb);
+                        const cmp = qwen4CompareRows(fs, fb, 1, fs.len);
+                        if (cmp.min_cos < 0.999 or cmp.argmax_agree != 1) {
+                            std.debug.print("[mtp parity] N={d} depth={d} step={d} row={d} cos={d:.6} argmax_agree={d}\n", .{ N, depth, d, k, cmp.min_cos, cmp.argmax_agree });
                         }
-                        try t.expect(eq_logits);
+                        try t.expect(cmp.min_cos >= 0.999);
+                        try t.expectEqual(@as(usize, 1), cmp.argmax_agree);
+                        const ss = try qwen4ReadF32(allocator, solo_out[k].stream, s);
+                        defer allocator.free(ss);
+                        const sb = try qwen4ReadF32(allocator, bout[k].stream, s);
+                        defer allocator.free(sb);
+                        try t.expect(qwen4CompareRows(ss, sb, 1, ss.len).min_cos >= 0.999);
                         const ts = try H.top2(allocator, solo_out[k].logits, s);
                         const tb = try H.top2(allocator, bout[k].logits, s);
                         try t.expectEqual(ts.id, tb.id);
@@ -2682,7 +3053,12 @@ test "single-stream verify optimizations preserve native outputs and captures (Q
     }
     try testing.expectEqual(prefill_routes, verify_projection.mtp_verify_kernel_calls[2]);
     var position = prefix_len;
-    for ([_]usize{ 1, 2, 3, 4, 5, 6, 7 }) |width| {
+    const ladder = @import("../../sdk/blocks/moe/gather_qmv.zig");
+    const old_ladder = ladder.decode_ladder_engaged;
+    defer ladder.decode_ladder_engaged = old_ladder;
+    const gpu = @import("../../mlx/device.zig").device();
+    for (1..9) |width| {
+        ladder.decode_ladder_engaged = false;
         const input = mlx.mlx_array_new_data(@ptrCast(ids[position..][0..width].ptr), &.{ 1, @as(c_int, @intCast(width)) }, 2, .int32);
         defer _ = mlx.mlx_array_free(input);
         verify_projection.single_verify_test_features = @splat(false);
@@ -2690,8 +3066,10 @@ test "single-stream verify optimizations preserve native outputs and captures (Q
         defer reference.deinit();
         const before = [_]u64{ verify_projection.mtp_verify_kernel_calls[2], verify_projection.mtp_verify_indexed_input_calls, verify_projection.mtp_verify_expert_pairs_calls, verify_projection.mtp_verify_expert_reduce_calls };
         verify_projection.single_verify_test_features = @splat(true);
+        try testing.expect(!ladder.decode_ladder_engaged);
         var candidate = try singleVerifyTestRound(&shell, slots[1], input);
         defer candidate.deinit();
+        try testing.expectEqual(gpu.nax and gpu.dies == 2 and config.hidden_size == @import("forward.zig").SOLO_HIDDEN and width > 1, ladder.decode_ladder_engaged);
         const after = [_]u64{ verify_projection.mtp_verify_kernel_calls[2], verify_projection.mtp_verify_indexed_input_calls, verify_projection.mtp_verify_expert_pairs_calls, verify_projection.mtp_verify_expert_reduce_calls };
         inline for (.{ "logits", "last", "all" }) |field| try expectRowsByteEqual(a, xfm.s, @field(reference, field), @field(candidate, field), "single verify " ++ field);
         for (slots[0].entries, slots[1].entries) |*left, *right| {
@@ -2703,9 +3081,9 @@ test "single-stream verify optimizations preserve native outputs and captures (Q
                 } else try expectRowsByteEqual(a, xfm.s, x, y, "single verify " ++ field);
             }
             if (left.spec_state_seq.ctx != null) {
-                const x = try logicalSsmCapture(xfm.s, left);
+                const x = try logicalSsmCapture(xfm.s, left, @intCast(width));
                 defer _ = mlx.mlx_array_free(x);
-                const y = try logicalSsmCapture(xfm.s, right);
+                const y = try logicalSsmCapture(xfm.s, right, @intCast(width));
                 defer _ = mlx.mlx_array_free(y);
                 try expectRowsByteEqual(a, xfm.s, x, y, "single verify logical capture");
             } else try testing.expect(right.spec_state_seq.ctx == null);

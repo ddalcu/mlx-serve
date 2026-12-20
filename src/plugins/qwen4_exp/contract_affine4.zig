@@ -591,8 +591,8 @@ test "kernel contract qwen4_exp: gateupRows matches the multi-row launch bytes" 
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
     const B = moe_affine4.Bank;
-    for ([_][2]usize{ .{ 2, 1 }, .{ 5, 2 } }) |cfg| {
-        var k = Affine4.init(a, .gateup, .none, 4);
+    for ([_][3]usize{ .{ 2, 1, 4 }, .{ 5, 2, 4 }, .{ 5, 2, 8 } }) |cfg| {
+        var k = Affine4.init(a, .gateup, .none, @intCast(cfg[2]));
         defer k.deinit();
         k.tokens = cfg[0];
         k.row_tile = cfg[1];
@@ -602,10 +602,17 @@ test "kernel contract qwen4_exp: gateupRows matches the multi-row launch bytes" 
         const ours = try a.dupe(u8, k.rig.outputBytes());
         defer a.free(ours);
         const gu = k.gu;
-        const y = (try moe_affine4.gateupRows(k.rig.stream(), gu[0], B{ .w = gu[1], .s = gu[2], .b = gu[3] }, B{ .w = gu[4], .s = gu[5], .b = gu[6] }, null, gu[7], gu[8], GS)) orelse return error.Declined;
+        const gate = B{ .w = gu[1], .s = gu[2], .b = gu[3] };
+        const up = B{ .w = gu[4], .s = gu[5], .b = gu[6] };
+        const y = (try moe_affine4.gateupRows(k.rig.stream(), gu[0], gate, up, null, gu[7], gu[8], GS)) orelse return error.Declined;
         defer _ = mlx.mlx_array_free(y);
         const got = try k.rig.bytesOf(&.{y});
         try std.testing.expectEqualSlices(u8, got, ours);
+        if (cfg[2] == 8) {
+            const solo = (try moe_affine4.gateupRowsForDecode(k.rig.stream(), gu[0], gate, up, null, gu[7], gu[8], GS, true)) orelse return error.Declined;
+            defer _ = mlx.mlx_array_free(solo);
+            try std.testing.expectEqualSlices(u8, ours, try k.rig.bytesOf(&.{solo}));
+        }
     }
 }
 

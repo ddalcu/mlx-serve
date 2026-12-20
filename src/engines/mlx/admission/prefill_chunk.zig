@@ -12,7 +12,7 @@ const model_mod = @import("../../../sdk/config/model.zig");
 const dsv4_mod = @import("../../../plugins/deepseek_v4/deepseek_v4.zig");
 const log = @import("../../../sdk/util/log.zig");
 const prefix_cache_mod = @import("../cache/prefix_cache.zig");
-const scheduler_mod = @import("../scheduler.zig");
+const scheduler_mod = @import("server_root").mlx_scheduler;
 const http_server = @import("../../../host/http/server.zig");
 const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
 
@@ -26,6 +26,7 @@ const physicalMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig
 const currentGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").currentGpuMemoryCeiling;
 const safeContextForBudget = @import("context.zig").safeContextForBudget;
 const defaultKvBits = @import("bills.zig").defaultKvBits;
+const warmForwardRows = @import("bills.zig").warmForwardRows;
 const prefillTransientReserve = @import("bills.zig").prefillTransientReserve;
 const prefillTransientReserveAtKv = @import("bills.zig").prefillTransientReserveAtKv;
 const qsaMaskBytes = @import("../../../plugins/qwen4_exp/bill.zig").qsaMaskBytes;
@@ -115,9 +116,18 @@ pub fn prefillChunkCap(
     hot_cache_ask: u64,
 ) u64 {
     if (!config.longCtxGated()) {
-        // Ungated: the ask is spoken for, and a quarter of what is left is the whole cap.
         const spoken_for: u64 = active_mem +| hot_cache_ask;
-        return (ceiling -| spoken_for) / PREFILL_RESERVE_BUDGET_SHARE;
+        const available = ceiling -| spoken_for;
+        const share = available / PREFILL_RESERVE_BUDGET_SHARE;
+        // A resident V4.1 pass prices the entire context, including compressed state. Keep the
+        // widest chunk when it costs no context, avoiding another sweep of the expert banks.
+        if (config.isDsv41() and !config.caps().streamed_weights and config.stream_experts_override == null and config.passHooks() == null) {
+            const width = config.prefillChunkMax();
+            const context = config.contextCap();
+            if (context >= width and dsv41PrefillMemoryNeeded(config, context, width) <= available)
+                return @max(share, dsv41PrefillMemoryNeeded(config, width, width));
+        }
+        return share;
     }
     const serving_budget: u64 = ceiling -| active_mem;
     // Two ask-independent bars: a share of the serving budget, and whatever the pinned context leaves less a cache worth having.
@@ -188,22 +198,30 @@ pub fn sizerCtxKvBytes(config: *const model_mod.ModelConfig, kv_bits: u64) u64 {
     return sessionBytesPerToken(config, kv_bits) *| manual +| slotFixedKvBytes(config, kv_bits, chunk);
 }
 
-/// The chunk this model is billed at, from static inputs only: the context ceiling and the model's own resident
-/// bill (`ModelConfig.resident_bill`), so a reload under other memory pins the same width.
+/// The chunk this model is billed at, from the context ceiling and the bytes its weights actually hold on device
+/// (`ModelConfig.measured_resident`, stamped by the load as the delta across this model's own weight load — never
+/// a process-wide read, so a second resident model cannot leak in): a reload under other memory pins the same
+/// width, and a pack whose static bill carries dequant or scratch headroom it never holds resident cannot size the
+/// chunk down behind it (the #1651 regression). 0 `measured_resident` (tests, headless paths, pre-weights) falls
+/// back to the static `resident_bill`; `ModelConfig.sizedResident` clamps a delta above the bill at the bill —
+/// the `live_before`→weights window also holds init-live allocations that are not this pack's weights (#1694).
 pub fn staticPrefillChunk(config: *const model_mod.ModelConfig) u32 {
     if (config.pinned_prefill_chunk != 0) return config.pinned_prefill_chunk;
     const kv_bits: u64 = defaultKvBits(config);
+    const resident = config.sizedResident();
     // Which ask: the gated arch reads the resolved budget; every other arch reads the raw ask as before.
     const hot_cache_ask = if (config.longCtxGated()) resolvedPrefixCacheMem() else legacyPrefixCacheAsk();
     // The override's precedence is the second gated input: ungated, `--prefill-chunk` still outranks the pin only at
     // forward time, as before.
     const pin_override: u32 = if (config.longCtxGated()) explicitPrefillChunk() else 0;
-    return billedPrefillChunk(config, kv_bits, contextCeiling(), config.resident_bill, sizerCtxKvBytes(config, kv_bits), hot_cache_ask, pin_override);
+    return billedPrefillChunk(config, kv_bits, contextCeiling(), resident, sizerCtxKvBytes(config, kv_bits), hot_cache_ask, pin_override);
 }
 
-/// Freeze this model's prefill chunk at load (`staticPrefillChunk`). Idempotent. Runs before the served context is
+/// Freeze this model's prefill chunk at load (`staticPrefillChunk`). Runs before the served context is
 /// decided: the memory limit bills this chunk's transient reserve, and `checkAttentionMemory` and
 /// `generate.effectivePrefillChunk` then read the same frozen value, so the bill and the forward cannot drift.
+/// The load re-runs it once the weights are resident and `measured_resident` is stamped (`pinned_prefill_chunk`
+/// reset), so the final width bills what the model actually holds — and the served bound is re-decided beside it.
 pub fn pinPrefillChunk(config: *model_mod.ModelConfig) u32 {
     if (config.pinned_prefill_chunk == 0) {
         config.pinned_prefill_chunk = staticPrefillChunk(config);
@@ -212,7 +230,7 @@ pub fn pinPrefillChunk(config: *model_mod.ModelConfig) u32 {
         if (config.longCtxGated() and explicitPrefillChunk() == 0) {
             const kv_bits: u64 = defaultKvBits(config);
             const hot_cache_ask = resolvedPrefixCacheMem();
-            const share_only = resolvePrefillChunk(config, kv_bits, contextCeiling(), config.resident_bill, 0, hot_cache_ask);
+            const share_only = resolvePrefillChunk(config, kv_bits, contextCeiling(), config.sizedResident(), 0, hot_cache_ask);
             if (share_only > config.pinned_prefill_chunk) {
                 log.info("[prefill] chunk {d} (ctx bar: the --ctx-size KV bill; share-only would allow {d})\n", .{ config.pinned_prefill_chunk, share_only });
             }
@@ -236,7 +254,7 @@ fn pinPasses(config: *model_mod.ModelConfig) void {
     if (config.passHooks() == null) return;
     const kv_bits: u64 = defaultKvBits(config);
     const hot_cache_ask = if (config.longCtxGated()) resolvedPrefixCacheMem() else legacyPrefixCacheAsk();
-    const cap = prefillChunkCap(config, contextCeiling(), config.resident_bill, sizerCtxKvBytes(config, kv_bits), hot_cache_ask);
+    const cap = prefillChunkCap(config, contextCeiling(), config.sizedResident(), sizerCtxKvBytes(config, kv_bits), hot_cache_ask);
     const manual = manualServed(config);
     const context: u64 = if (manual > 0) manual else config.contextCap();
     const rows = config.passWidest(cap, context, explicitPrefillChunk(), config.pinned_prefill_chunk);
@@ -279,8 +297,9 @@ pub fn prefillNeededAtChunk(
     if (config.isDsv41()) return dsv41PrefillMemoryNeeded(config, seq, chunk);
     const drafter: u64 = (seq +| @min(@as(u64, max_tokens), transformer_mod.KVCache.RESERVE_GEN_HEADROOM)) *| config.drafter_ctx_bytes_per_token;
     if (config.isGlm5()) return glm5PrefillMemoryNeeded(config, seq, max_tokens, kv_bits, chunk, warm) +| drafter;
+    const fwd_rows = warmForwardRows(seq, warm.matched_tokens);
     return prefillMemoryNeeded(seq, heads, kv_heads, config.kvBytesPerToken(), hdim, config.prefillScoreHeadDim(), hidden, ffn, kv_bits, chunk, config.prefillAttnKeys(seq), prefillStreamBytesPerToken(config), prefillDequantWeightBytes(config), prefillRequestTerms(config, seq, max_tokens, kv_bits, chunk, warm)) +
-        qsaMaskBytes(config, @min(chunk, @max(seq, 1)), seq) +
+        qsaMaskBytes(config, @min(chunk, fwd_rows), seq) +
         drafter;
 }
 
@@ -1335,6 +1354,45 @@ test "resolvePrefillChunk: a squeezed box steps the chunk down; a roomy one keep
     }
 }
 
+test "pinPrefillChunk bills the pin's measured live resident, not the static bill's headroom (#1651)" {
+    const qsa_fused_off = qsaScoreFusedOffGuard();
+    defer qsa_fused_off.deinit();
+    const t = std.testing;
+    // The ceiling is a fixture, not the runner's box: a 256 GB-class machine and a ~209 GiB pack whose static
+    // resident_bill carries dequant/scratch headroom the device never holds — sizing the pin against it collapsed
+    // the chunk (the #1651 regression). The residents are fractions of the pinned ceiling so the fixture keeps
+    // separating the two bills whatever the runner's OS reserve is.
+    const orig_ceiling = memory_ceiling.overrides().*;
+    defer memory_ceiling.overrides().* = orig_ceiling;
+    memory_ceiling.overrides().static_ceiling = 229 * 1024 * 1024 * 1024;
+    memory_ceiling.overrides().device_working_set = 229 * 1024 * 1024 * 1024;
+    defer clearResolvedPrefixCacheMem();
+
+    var cfg = longCtxTestConfig();
+    const ceiling = contextCeiling();
+    cfg.resident_bill = ceiling * 15 / 16;
+    cfg.measured_resident = ceiling / 2;
+
+    const kv_bits: u64 = defaultKvBits(&cfg);
+    const ctx_kv: u64 = sizerCtxKvBytes(&cfg, kv_bits);
+    const hot_cache_ask = resolvedPrefixCacheMem();
+    const measured_width = billedPrefillChunk(&cfg, kv_bits, ceiling, cfg.measured_resident, ctx_kv, hot_cache_ask, 0);
+    const static_width = billedPrefillChunk(&cfg, kv_bits, ceiling, cfg.resident_bill, ctx_kv, hot_cache_ask, 0);
+    // The fixture must separate the two bills, or the pin's choice is unobservable.
+    try t.expect(measured_width != static_width);
+    // The pin takes the measured width (fails on main, where only `resident_bill` sizes the pin).
+    try t.expectEqual(measured_width, pinPrefillChunk(&cfg));
+    // 0 `measured_resident` — a test, a headless path, the pre-weights pin — falls back to the static bill.
+    cfg.pinned_prefill_chunk = 0;
+    cfg.measured_resident = 0;
+    try t.expectEqual(static_width, pinPrefillChunk(&cfg));
+    // A delta above the static bill — the `live_before`→weights window holds init-live allocations that are not
+    // the pack's weights — clamps to the static bill: the pin never narrows below the width main would give.
+    cfg.pinned_prefill_chunk = 0;
+    cfg.measured_resident = ceiling;
+    try t.expectEqual(static_width, pinPrefillChunk(&cfg));
+}
+
 test "a loaded DFlash drafter's context K/V is billed per prompt row" {
     var cfg = qwen4ExpOomConfig();
     const base = prefillNeededAtChunk(&cfg, 32768, 1024, 16, 2048, .{});
@@ -1741,11 +1799,27 @@ test "a WARM turn is not billed for the prefix it is about to SHARE (786,707 @ 1
 
     // The verdict flips: admitted outright, no eviction pass. Under-crediting is the safe direction.
     try t.expect(warm < available);
-    try t.expect(warm / mb > 6_500 and warm / mb < 8_500);
+    try t.expect(warm / mb > 3_500 and warm / mb < 6_500);
 
     // A cold prompt on the same box keeps the old refusal.
     try t.expect(prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, chunk, .{}) > available);
     try t.expect(prefillNeededAtChunk(&cfg, seq, max_tokens, kv_bits, chunk, .{ .matched_tokens = 0, .capacity_tokens = capacity, .will_donate = true }) > available);
+}
+
+test "dsv41 prefill: widen only when the entire context still fits beside the cache" {
+    const t = std.testing;
+    var cfg = try model_mod.parseConfigFromJson(t.allocator, model_mod.dsv41_release_config);
+    defer cfg.deinit(t.allocator);
+    const GiB: u64 = 1 << 30;
+    const full = dsv41PrefillMemoryNeeded(&cfg, cfg.contextCap(), 8192);
+    const wide = dsv41PrefillMemoryNeeded(&cfg, 8192, 8192);
+    const weights = 215 * GiB;
+    const cache = 2 * GiB;
+    const ceiling = weights + cache + full;
+    try t.expect(full / PREFILL_RESERVE_BUDGET_SHARE < wide);
+    try t.expectEqual(@as(u32, 8192), resolvePrefillChunk(&cfg, 16, ceiling, weights, 0, cache));
+    try t.expect(resolvePrefillChunk(&cfg, 16, ceiling, weights, 0, cache + 1) < 8192);
+    try t.expect(resolvePrefillChunk(&cfg, 16, weights, weights, 0, cache) == 512);
 }
 
 test "prefillChunkCap: the chunk sizer's two long-context changes are qwen4_exp-only" {

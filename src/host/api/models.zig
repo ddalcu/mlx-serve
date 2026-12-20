@@ -52,6 +52,8 @@ const logHttpResponse = @import("../http/respond.zig").logHttpResponse;
 const sendEnsureLoadedError = @import("../http/errors.zig").sendEnsureLoadedError;
 const sendErrorResponse = @import("../http/errors.zig").sendErrorResponse;
 const jsonEscape = @import("format.zig").jsonEscape;
+const effort_mod = @import("../chat/effort.zig");
+const resolveThinking = @import("../chat/reasoning/request.zig").resolveThinking;
 
 /// Which backend serves this entry — surfaced as `meta.engine` in /v1/models
 /// so the app's engine-aware Settings UI never has to INFER it from
@@ -59,6 +61,7 @@ const jsonEscape = @import("format.zig").jsonEscape;
 /// `--mlx-gguf` claims it at load).
 fn modelEngineName(engine: ?EngineKind, mlx_gguf_served: bool, path: []const u8, arch_hint: []const u8) []const u8 {
     if (engine) |k| return @tagName(k);
+    if (@import("../engines/sushi.zig").serves(path)) return "sushi";
     if (@import("../plugins/loader.zig").engineServes(path)) return "plugin";
     if (mlx_gguf_served) return "mlx-gguf";
     if (std.mem.endsWith(u8, path, ".gguf") or std.mem.eql(u8, arch_hint, "gguf")) return "gguf";
@@ -163,6 +166,17 @@ fn readyCapsJson(allocator: std.mem.Allocator, c: ReadyCaps) !std.ArrayList(u8) 
     return caps;
 }
 
+/// OpenRouter's `supported_parameters` for a chat row, a projection of its `capabilities`; engine-gated fields
+/// (penalties, logit_bias, logprobs) are left out since an unloaded row cannot know its engine. The tool
+/// entries follow `readyCapsJson`'s `has_chat` pairing, where `tool_use` and `json_schema` ride that gate.
+fn supportedParamsPart(has_chat: bool, has_reasoning: bool) []const u8 {
+    const chat =
+        \\,"supported_parameters":["max_tokens","temperature","top_p","top_k","min_p","stop","seed","tools","tool_choice","response_format","structured_outputs"
+    ;
+    if (!has_chat) return "";
+    return if (has_reasoning) chat ++ ",\"reasoning_effort\"]" else chat ++ "]";
+}
+
 pub fn loadedSupportsVideo(entry: *const LoadedModel) bool {
     return mlx_engine.api().supports_video(entry);
 }
@@ -220,7 +234,11 @@ pub fn renderModelEntry(
             chat_config.chat_template.len,
             entry.engineBacked(),
         );
+        const has_reasoning = has_chat and model_discovery.templateSupportsThinking(chat_config.chat_template);
         const mf = mlx_engine.facts(entry);
+        const prefill = if (mf.qwen4_w8a8) |mode| switch (mode) {
+            inline else => |m| ",\"qwen4_w8a8\":\"" ++ @tagName(m) ++ "\"",
+        } else "";
         const has_vision = mf.images;
         const has_audio = mf.audio;
         var caps = try readyCapsJson(allocator, .{
@@ -229,7 +247,7 @@ pub fn renderModelEntry(
             .has_audio = has_audio,
             .has_transcription = config.forced_aligner == null and mf.hears,
             .has_alignment = config.forced_aligner != null,
-            .has_reasoning = has_chat and model_discovery.templateSupportsThinking(chat_config.chat_template),
+            .has_reasoning = has_reasoning,
             .has_embedding = config.hasEmbeddingCapability(),
             .has_image_engine = PluginEngine.serves(entry.media_plugin, media_mod.Modality.image),
             .has_audio_engine = PluginEngine.serves(entry.media_plugin, media_mod.Modality.audio),
@@ -243,6 +261,20 @@ pub fn renderModelEntry(
             .has_speech_tools = if (config.speech()) |f| f.tools else false,
         });
         defer caps.deinit(allocator);
+        // Rides the capabilities slot: the row's format call is at std.fmt's 32-argument limit.
+        try caps.appendSlice(allocator, supportedParamsPart(has_chat, has_reasoning));
+        // Issue #1852: a thinking row also names its distinct effort levels and the level a
+        // request that omits `reasoning_effort` renders — `resolveThinking` applies the same
+        // configured override as `resolveChatThinking` does on the request path. The default is
+        // the bare-request read (no tools): `on_with_tools` families report their off arm.
+        if (has_reasoning) {
+            const gen = @import("sampling.zig").requestProfile(io, entry);
+            const thinking = resolveThinking(gen, null, null, config.defaultEnableThinking(false), -1);
+            if (try effort_mod.reasoningLevelsPart(allocator, chat_config.chat_template, if (thinking.effort) |e| e.effort else null, thinking.enable)) |levels| {
+                defer allocator.free(levels);
+                try caps.appendSlice(allocator, levels);
+            }
+        }
         // A model that speaks answers in audio too (`modalities` on chat, `/v1/audio/speech` in its voices).
         const speech_part = if (config.speech() != null) blk: {
             const voices = try speech_api.voicesJson(allocator);
@@ -298,11 +330,11 @@ pub fn renderModelEntry(
 
         // The rope recipe the plugin advertises for this pack: a client renders it instead of deciding
         // which arch scales and by how much. Absent when the plugin offers none.
-        const yarn_str = if (config.scalingRecipe()) |sc|
-            try std.fmt.allocPrint(allocator, ",\"yarn\":{{\"overrides\":{s},\"window\":{d}}}", .{ sc.overrides.slice(), sc.window })
+        const extra_meta: ?[]u8 = if (config.scalingRecipe()) |sc|
+            try std.fmt.allocPrint(allocator, "{s},\"yarn\":{{\"overrides\":{s},\"window\":{d}}}", .{ prefill, sc.overrides.slice(), sc.window })
         else
-            "";
-        defer if (yarn_str.len > 0) allocator.free(yarn_str);
+            null;
+        defer if (extra_meta) |meta| allocator.free(meta);
 
         return std.fmt.allocPrint(allocator,
             \\{{"id":{s},"object":"model","created":{d},"owned_by":"mlx-serve","loaded":true,"state":"ready","bytes_resident":{d},"bytes_on_disk":{s},"context_length":{s},"max_model_len":{s},"batched_decode":{s},"capabilities":{s},"input_modalities":{s}{s}{s},"meta":{{"architecture":"{s}","engine":"{s}","vocab_size":{d},"hidden_size":{d},"num_layers":{d},"quantization":{s},"context_length":{s},{s}"model_max_tokens":{d},"embedding_max_length":{s},"is_moe":{s},"drafter_loaded":{s},"drafter_path":{s},"mtp_loaded":{s},"mtp_available":{s},"spec_exact":{s},"kv_quant":"{s}","gen_temperature":{s},"gen_top_p":{s},"gen_top_k":{s}{s}}}}}
@@ -342,7 +374,7 @@ pub fn renderModelEntry(
             gen_temp_str,
             gen_top_p_str,
             gen_top_k_str,
-            yarn_str,
+            extra_meta orelse prefill,
         });
     }
 
@@ -507,8 +539,8 @@ pub fn renderModelEntry(
     const id_json = try jsonEscape(allocator, id_override orelse entry.id);
     defer allocator.free(id_json);
     return std.fmt.allocPrint(allocator,
-        \\{{"id":{s},"object":"model","created":0,"owned_by":"mlx-serve","loaded":false,"state":"{s}","bytes_resident":0,"bytes_on_disk":{s}{s}{s}{s}{s}{s}{s},"meta":{{{s}{s}{s}"bytes_on_disk":{s}}}}}
-    , .{ id_json, state_str, bytes_on_disk_str, err_part, top_ctx_part, caps_part, mods_part, stub_speech, facts, arch_part, engine_part, dims_part, bytes_on_disk_str });
+        \\{{"id":{s},"object":"model","created":0,"owned_by":"mlx-serve","loaded":false,"state":"{s}","bytes_resident":0,"bytes_on_disk":{s}{s}{s}{s}{s}{s}{s}{s},"meta":{{{s}{s}{s}"bytes_on_disk":{s}}}}}
+    , .{ id_json, state_str, bytes_on_disk_str, err_part, top_ctx_part, caps_part, supportedParamsPart(stub_chat, false), mods_part, stub_speech, facts, arch_part, engine_part, dims_part, bytes_on_disk_str });
 }
 
 pub fn handleModels(
@@ -572,6 +604,7 @@ pub fn renderModelsBody(allocator: std.mem.Allocator, io: std.Io, lan_filtered: 
             defer allocator.free(json);
             try appendAliasedRow(allocator, &entries_buf, json, request_model.g_model_aliases.aliasForPath(io, .{ .path = entry.path, .real = entry.real_path }, &alias_buf));
             try appendLoraAliasRows(allocator, &entries_buf, entry, io);
+            try appendGlpRow(allocator, &entries_buf, entry, io);
         }
     }
 
@@ -678,6 +711,18 @@ fn appendLoraAliasRows(allocator: std.mem.Allocator, out: *std.ArrayList(u8), en
         try out.appendSlice(allocator, ",");
         try out.appendSlice(allocator, row);
     }
+}
+
+/// The `<id>+glp` row of an entry that serves its GLP-steered variant (`request_model.glpOffered`): the base row
+/// under that id, as an adapter alias row is.
+fn appendGlpRow(allocator: std.mem.Allocator, out: *std.ArrayList(u8), entry: *LoadedModel, io: std.Io) !void {
+    if (!request_model.glpOffered(io, &request_model.g_model_aliases, entry)) return;
+    const id = try std.mem.concat(allocator, u8, &.{ entry.id, request_model.glp_suffix });
+    defer allocator.free(id);
+    const row = try renderModelEntry(allocator, io, entry, id);
+    defer allocator.free(row);
+    try out.appendSlice(allocator, ",");
+    try out.appendSlice(allocator, row);
 }
 
 /// `/v1/models` responses carry the per-process LAN token
@@ -1125,6 +1170,48 @@ test "appendLoraAliasRows: an alias row names the alias as its id, and only unde
     try testing.expectEqualStrings("base", rows[1].object.get("id").?.string);
 }
 
+test "appendGlpRow: a model with a vector armed lists its +glp row, one without lists none" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var e = model_registry_mod.LoadedModel{
+        .allocator = a,
+        .id = "qwen4",
+        .path = "/models/qwen4",
+        .bytes_on_disk = null,
+        .arch_hint = "",
+        .config = null,
+        .weights = null,
+        .transformer = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .unloaded,
+        .error_name = null,
+    };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try appendGlpRow(a, &out, &e, io);
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+
+    const glp = @import("../../sdk/weights/glp.zig");
+    const layers = [_]u32{1};
+    const directions = [_]f32{1};
+    var v: glp.Vector = .{ .width = 1, .layers = &layers, .directions = &directions, .alpha_default = 1, .name = "t" };
+    glp.setLaunch(e.path, .{ .vector = &v, .alpha = 1 });
+    defer glp.setLaunch("", null);
+    try appendGlpRow(a, &out, &e, io);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, out.items[1..], .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("qwen4+glp", parsed.value.object.get("id").?.string);
+}
+
 test "machineJson names the OS and the device model, as valid JSON" {
     const a = std.testing.allocator;
     const field = try machineJson(a);
@@ -1345,6 +1432,12 @@ test "an unloaded row carries its agent budget, media modality and engines" {
     try testing.expectEqual(@as(i64, 6144), budget.get("compaction_reserve").?.integer);
     try testing.expect(cp.value.object.get("modality") == null);
     try testing.expectEqualStrings("mlx", cp.value.object.get("engines").?.array.items[0].string);
+    var stub_tools = false;
+    for ((cp.value.object.get("supported_parameters") orelse return error.TestMissingSupportedParameters).array.items) |p| stub_tools = stub_tools or std.mem.eql(u8, p.string, "tools");
+    try testing.expect(stub_tools);
+    // Reasoning stays load-gated: the stub cannot know the template's effort vocabulary.
+    try testing.expect(cp.value.object.get("reasoning_efforts") == null);
+    try testing.expect(cp.value.object.get("reasoning_default") == null);
 
     try refreshStubs(a, io, reg);
 
@@ -1353,6 +1446,7 @@ test "an unloaded row carries its agent budget, media modality and engines" {
     const ip = try std.json.parseFromSlice(std.json.Value, a, image_json, .{});
     defer ip.deinit();
     try testing.expect(ip.value.object.get("agent_budget") == null);
+    try testing.expect(ip.value.object.get("supported_parameters") == null);
     try testing.expectEqualStrings("image", ip.value.object.get("modality").?.string);
     const engines = ip.value.object.get("engines").?.array.items;
     try testing.expectEqual(@as(usize, 1), engines.len);
@@ -1657,4 +1751,107 @@ test "modelEngineName: native dsv4 reports mlx, embedded engines report themselv
     try testing.expectEqualStrings("gguf", modelEngineName(null, false, "/m/x.gguf", ""));
     try testing.expectEqualStrings("gguf", modelEngineName(null, false, "/m/dir", "gguf"));
     try testing.expectEqualStrings("mlx", modelEngineName(null, false, "/m/gemma-4-12b", "gemma4"));
+}
+
+test "supported_parameters: a loaded chat row lists tools and, when it thinks, reasoning_effort; an encoder row omits it" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const params = struct {
+        fn of(alloc: std.mem.Allocator, runtime_io: std.Io, entry: *LoadedModel, want: []const []const u8, absent: []const []const u8) !void {
+            const json = try renderModelEntry(alloc, runtime_io, entry, null);
+            defer alloc.free(json);
+            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+            defer parsed.deinit();
+            const row = parsed.value.object;
+            if (want.len == 0) return testing.expect(row.get("supported_parameters") == null);
+            const got = (row.get("supported_parameters") orelse return error.TestMissingSupportedParameters).array.items;
+            for (want) |w| {
+                for (got) |g| {
+                    if (std.mem.eql(u8, g.string, w)) break;
+                } else return error.TestExpectedParameter;
+            }
+            for (absent) |x| for (got) |g| try testing.expect(!std.mem.eql(u8, g.string, x));
+        }
+    }.of;
+
+    var config = model_mod.ModelConfig{ .model_type = "qwen3_5", .max_position_embeddings = 32768 };
+    var chat_config = chat_mod.ChatConfig{ .chat_template = "{% if enable_thinking %}<think>{% endif %}", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    var ready = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "m", .path = "", .state = .ready, .config = &config, .chat_config = &chat_config, .refcount = std.atomic.Value(u32).init(0) });
+    try params(a, io, &ready, &.{ "tools", "tool_choice", "response_format", "structured_outputs", "reasoning_effort", "temperature", "max_tokens" }, &.{});
+    chat_config.chat_template = "{{ messages }}";
+    try params(a, io, &ready, &.{ "tools", "tool_choice", "temperature" }, &.{"reasoning_effort"});
+    config.is_encoder_only = true;
+    try params(a, io, &ready, &.{}, &.{});
+}
+
+test "reasoning efforts: a loaded thinking row lists its distinct levels and the resolved default (issue #1852)" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const fields = struct {
+        fn of(alloc: std.mem.Allocator, runtime_io: std.Io, entry: *LoadedModel, want_efforts: ?[]const []const u8, want_default: ?[]const u8) !void {
+            const json = try renderModelEntry(alloc, runtime_io, entry, null);
+            defer alloc.free(json);
+            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+            defer parsed.deinit();
+            const row = parsed.value.object;
+            const efforts = row.get("reasoning_efforts") orelse {
+                try testing.expect(want_efforts == null);
+                try testing.expect(row.get("reasoning_default") == null);
+                return;
+            };
+            const got = efforts.array.items;
+            try testing.expectEqual(want_efforts.?.len, got.len);
+            for (want_efforts.?, got) |w, g| try testing.expectEqualStrings(w, g.string);
+            try testing.expectEqualStrings(want_default.?, row.get("reasoning_default").?.string);
+        }
+    }.of;
+
+    // The default resolve reads the global generation-settings file too: keep it out of this test.
+    const saved_gen = @import("sampling.zig").g_generation_settings.settings;
+    @import("sampling.zig").g_generation_settings.settings = .{};
+    defer {
+        @import("sampling.zig").g_generation_settings.settings.deinit();
+        @import("sampling.zig").g_generation_settings.settings = saved_gen;
+    }
+
+    var config = model_mod.ModelConfig{ .model_type = "qwen3_5", .max_position_embeddings = 32768, .gen_enable_thinking = true };
+    var chat_config = chat_mod.ChatConfig{ .chat_template = "{{ messages }}<think>{% set e = reasoning_effort|default('xhigh') %}", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    var ready = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "m", .path = "/m/x", .state = .ready, .config = &config, .chat_config = &chat_config, .refcount = std.atomic.Value(u32).init(0) });
+
+    // Qwen3.8's vocabulary: high/xhigh/max collapse to xhigh; our omitted-effort default is low.
+    try fields(a, io, &ready, &.{ "low", "medium", "xhigh" }, "low");
+
+    // A thinking-off default emits the client's off word, "none" (not the family's
+    // "off" — sending that back would resolve thinking on).
+    chat_config.chat_template = "{{ messages }}<think>['xhigh', 'high', 'low', 'off']";
+    config.gen_enable_thinking = false;
+    try fields(a, io, &ready, &.{ "low", "high", "xhigh" }, "none");
+    config.gen_enable_thinking = true;
+    try fields(a, io, &ready, &.{ "low", "high", "xhigh" }, "high");
+
+    // A configured effort rule is the level a bare request renders — the request path's
+    // resolveChatThinking reads the same profile.
+    chat_config.chat_template = "{{ messages }}<think>{% set e = reasoning_effort|default('xhigh') %}";
+    {
+        const pin =
+            \\{"/m/x": {"generation_defaults": {"reasoning_effort": {"value": "high"}}}}
+        ;
+        const saved = request_model.g_model_aliases.settings;
+        request_model.g_model_aliases.settings = try model_settings_mod.parse(a, pin);
+        defer {
+            request_model.g_model_aliases.settings.deinit();
+            request_model.g_model_aliases.settings = saved;
+        }
+        try fields(a, io, &ready, &.{ "low", "medium", "xhigh" }, "xhigh");
+    }
+
+    // A thinking template that never reads `reasoning_effort` (Gemma 4, Qwen3.5) takes no level.
+    chat_config.chat_template = "{{ messages }}{% if enable_thinking %}<think>{% endif %}";
+    try fields(a, io, &ready, null, null);
+
+    // A non-thinking chat row omits both fields; an encoder row too.
+    chat_config.chat_template = "{{ messages }}";
+    try fields(a, io, &ready, null, null);
+    config.is_encoder_only = true;
+    try fields(a, io, &ready, null, null);
 }

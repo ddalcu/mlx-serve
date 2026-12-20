@@ -18,7 +18,7 @@ Native Zig server running MLX-format LMs on Apple Silicon; OpenAI/Anthropic/Olla
 
 ## Stack
 
-Zig 0.17.1 (pinned via `scripts/fetch-zig.sh`); mlx + mlx-c PINNED SUBMODULES (`lib/mlx-src`, `lib/mlxc-src`; the patches in `patches/` applied by the build scripts) self-built NAX-enabled by `scripts/build-mlx.sh` into `lib/mlx/` (FFI `src/mlx/ffi.zig`); pure-Zig Jinja2 template engine (`src/host/chat/template/`, ported from Sushi); stb_image + libwebp; safetensors; BPE. Embedded engines: libllama (`lib/llama`, GGUF), the Neural Engine runtime (`lib/ane`). Absorbed in-tree: davidtai's mlx-stream expert streamer (`src/sdk/weights/streamed/`, shipped in the kit as `kit.streamed`).
+Zig 0.17.1 (pinned via `scripts/fetch-zig.sh`); mlx + mlx-c PINNED SUBMODULES (`lib/mlx-src`, `lib/mlxc-src`; the patches in `patches/` applied by the build scripts) self-built NAX-enabled by `scripts/build-mlx.sh` into `lib/mlx/` (FFI `src/mlx/ffi.zig`); pure-Zig Jinja2 template engine (`src/host/chat/template/`, ported from Sushi); stb_image + a pure-Zig WebP decoder (`src/sdk/media/webp/`, ported from Sushi); safetensors; BPE. Embedded engines: libllama (`lib/llama`, GGUF), the Neural Engine runtime (`lib/ane`), Sushi's prebuilt engine dylib for STQ packs (`lib/sushi`, pinned in `scripts/fetch-sushi.sh`, `host/engines/sushi.zig`). Absorbed in-tree: davidtai's mlx-stream expert streamer (`src/sdk/weights/streamed/`, shipped in the kit as `kit.streamed`).
 
 ## Layout (`src/`)
 
@@ -54,14 +54,14 @@ Generation defaults for omitted fields: body > model `generation_defaults` > glo
 - First-time: `./scripts/fetch-zig.sh` stages the pinned Zig at `.zig-toolchain/`.
 - Zig caches configure-time subprocess output: after a toolchain/SDK change `rm -rf .zig-cache` or the link references a ghost path.
 - **ALWAYS `zig build -Doptimize=ReleaseFast`, never bare `zig build`** (Debug 2–4× slower ⇒ fake regressions). `zig build test` does NOT refresh `zig-out/bin/mlx-serve` — rebuild before any live A/B.
-- **Edit loop: `zig build check`** (35 s, Sema only) → `zig build test` (parallel shards, one per 16 GiB of RAM past the first 16, 1 to 8, `-Dtest-shards=N`; a `sharded:` test splits its own work) → ReleaseFast only to RUN or MEASURE. ReleaseFast is single-threaded LLVM `-O3` per object (no flag tunes it): a plugin edit rebuilds in 0:30 with `-Dunits`, 3:30 without.
-- **`-Dunits=true`** (off by default; `test`/`check` run without it) builds the host and a plugin group per core (2-8, `-Dunit-groups=N`; fewer cores, fewer and larger units) as parallel objects; a plugin edit rebuilds its group only while `zig build unit-closure` holds (the plugin's imports stay in `sdk/`, `mlx/`, `abi/`, `kernels/`).
+- **Edit loop**: `zig build check` (Sema only) → `zig build test` (parallel shards, one per 16 GiB of RAM past the first 16, 1 to 8, `-Dtest-shards=N`) → ReleaseFast to run or measure.
+- **`-Dunits=true`** (macOS default) builds the host, engine, modules and plugin groups in parallel. Keep imports local to their unit, including tests. Check rebuilds with `--summary all` and `python3 tests/test_incremental_build.py`.
   A unit copies every global it reaches: host state is `Shared` / `SharedThreadLocal` (`sdk/util/shared.zig`), checked by `zig build units-check -Dunits=true` (data AND thread-local sections).
 - **Every kernel registers with the kernel contract** (`sdk/testing/kernel_contract/REGISTERING.md`: one `contract.zig`
   per area or plugin, five gates against a float64 reference, planted controls must fail); it runs as ONE `sharded:`
   test split across the shards. Lint: `python3 scripts/lint.py --strict` (`zig build lint`) stays 0.
 - Swift app: `bash app/build.sh`. The two bundle binaries move together.
-- mlx + mlx-c: submodules built by `scripts/build-mlx.sh` (deployment target 26.2 → NAX kernels; script + `tests/test_mlx_staged_nax.sh` ASSERT `*_nax` in the metallib). Min macOS 26.2. Bump = checkout tag → rerun → re-diff `src/mlx/ffi.zig` externs. Brew: webp ≥ 1.6.0.
+- mlx + mlx-c: submodules built by `scripts/build-mlx.sh` (deployment target 26.2 → NAX kernels; script + `tests/test_mlx_staged_nax.sh` ASSERT `*_nax` in the metallib). Min macOS 26.2. Bump = checkout tag → rerun → re-diff `src/mlx/ffi.zig` externs.
 - **An MLX bump must not turn every proof tape red**: stamp the MLX build in the tape header, and on a different MLX drop a tape to a tolerance check against an f32 reference (as dsv41 `expectNoWorse` does) that asks for a re-record (`MLX_SERVE_TAPE_RECORD`).
 - **Linux/Windows CUDA**: build with `./scripts/build-linux.sh` / `scripts\build-windows.ps1`; MLX's JIT needs `CUDA_HOME`; custom MSL runs on Metal only. Kernels, per-device defaults, memory, measuring, and its rules (GPU-pool loads, graphs, kernel cache, matching MLX's bits): `docs/CUDA.md`.
 
@@ -138,7 +138,7 @@ the embedded llama.cpp engine.
 | `llama`, `mistral`, `qwen2`, `qwen3`, `qwen3_moe(_text)`, `qwen3_next` | `llama`, `qwen3`, `qwen3_next` | Standard dense / DeltaNet |
 | `qwen3_5(_text)`, `qwen3_5_moe(_text)`, `minicpmv4_7` | `qwen3_5` | GDN + optional MoE; Qwen3-VL vision; Qwen3.8 packs; MiniCPM-V 4.7 tower + canvas M-RoPE; native MTP |
 | `prism_hadamard_qwen35` | `prism_hadamard_qwen35` | Bonsai 2: qwen3_5 behind block Hadamard rotations, f16 activations, exact 2-bit GEMVs |
-| `qwen4_exp(_text)`, `qwen4(_text)`, `qwen4_moe(_text)` | `qwen4_exp` | Qwen3.8-Flash-Next + Qwen4: hyper-connections, n-gram PLE (none on dense Qwen4), QSA; batched text, exclusive MTP slot |
+| `qwen4_exp(_text)`, `qwen4(_text)`, `qwen4_moe(_text)` | `qwen4_exp` | Qwen3.8-Flash-Next + Qwen4: hyper-connections, n-gram PLE (none on dense Qwen4), QSA; batched text + batched MTP |
 | `nemotron_h`, `nemotron_h_puzzle`, `nemotron_h_omni` | `nemotron_h` | Transformer + Mamba2 hybrid, NoPE attention, RADIO vision, LiLiCorr DFlash, MTP sidecar |
 | `nemo_speechlm` | `nemotron_transcribe` | Nemotron 3.5 Transcribe: the Nemotron-H trunk (weights under `llm.`) + ASR and speaker encoders via `MediaHooks`; `/v1/audio/transcriptions` and chat `input_audio` |
 | `lfm2`, `lfm2_moe`, `lfm2_vl` (`lfm2-vl`) | `lfm2` | Gated conv + attention hybrid; SigLIP2 NaFlex tower with tiling |

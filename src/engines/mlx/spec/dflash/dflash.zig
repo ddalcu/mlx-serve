@@ -547,8 +547,8 @@ pub const BlockCap = struct {
 /// cap is a MACHINE measurement, so each row is one: the M4 row is
 /// NO_WIDE_LANE_BLOCK_CAP (see above); the M3 Ultra row is 8 on oMLX PR
 /// #2850's evidence — block-8 DFlash2 measured 1.33-1.43x over serial at
-/// T=0.7 on the same Qwen3.8-27B + incoai drafter pairing there. New
-/// silicon rows are one-liners (an M1 row lands when the user measures it).
+/// T=0.7 on the same Qwen3.8-27B + incoai drafter pairing there; the M1 Ultra
+/// row is 8 (Qwen4-35B-A3B oQ4e and 8-bit DFlash2 sweeps).
 /// `chip` is sysctl machdep.cpu.brand_string ("Apple M3 Ultra"); the GPU
 /// arch string cannot tell Ultra from Max, hence the CPU brand.
 /// `tree`: a DFlash2 draft-tree round (selector + `specTreeSupported`), whose
@@ -556,6 +556,7 @@ pub const BlockCap = struct {
 pub fn blockCapForMachine(chip: []const u8, tree: bool) BlockCap {
     if (tree) return .{ .cap = TREE_BLOCK_CAP, .label = "draft tree", .measured = true };
     if (std.mem.indexOf(u8, chip, "M3 Ultra") != null) return .{ .cap = 8, .label = "m3-ultra", .measured = true };
+    if (std.mem.indexOf(u8, chip, "M1 Ultra") != null) return .{ .cap = 8, .label = "m1-ultra", .measured = true };
     // The DEFAULT VALUE and the M4 ROW are the same number doing two
     // different jobs: on an M4 it is the measured sweep at the top of this
     // file (block 5 -> 1.97x serial, 7 -> 1.43x), on an unknown chip it is a
@@ -3340,6 +3341,31 @@ test "dflash2: muse sidecar's softcap + output_multiplier parse and transform th
     }
 }
 
+test "dflash2: meta-models' Muse-Glimmer-1.5 assistant parses as a DFlash2 drafter with no logit transforms" {
+    // Its config declares neither softcap nor multiplier: the selector reads the borrowed head's raw logits.
+    const json =
+        \\{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","hidden_size":6656,"intermediate_size":19968,
+        \\ "num_hidden_layers":5,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"rms_norm_eps":0.00001,
+        \\ "rope_parameters":{"rope_theta":500000.0,"rope_type":"default"},"vocab_size":202048,"is_causal":false,
+        \\ "num_target_layers":52,
+        \\ "dflash_config":{"block_size":16,"mask_token_id":201818,"target_layer_ids":[1,13,25,37,49],
+        \\   "conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16},
+        \\ "sliding_window":2048,"use_sliding_window":true,
+        \\ "layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention"]}
+    ;
+    var cfg = try parseConfigFromJson(testing.allocator, json);
+    defer cfg.deinit(testing.allocator);
+    try testing.expectEqualSlices(u32, &.{ 1, 13, 25, 37, 49 }, cfg.target_layer_ids);
+    try testing.expectEqual(@as(u32, 16), cfg.block_size);
+    try testing.expectEqual(@as(u32, 256), cfg.selector_rank);
+    try testing.expectEqual(@as(u32, 16), cfg.selector_top_k);
+    try testing.expectEqual(@as(u32, 2), cfg.conv_kernel_size);
+    try testing.expectEqual(@as(u32, 16), cfg.conv_group_size);
+    try testing.expectEqual(@as(f32, 0), cfg.logit_softcap);
+    try testing.expectEqual(@as(f32, 1.0), cfg.output_multiplier);
+    for (cfg.layer_types) |lt| try testing.expectEqual(LayerType.sliding_attention, lt);
+}
+
 test "dflash: a config declaring is_causal true parses and enables block-causal attention" {
     const allocator = testing.allocator;
     const causal_json =
@@ -3505,6 +3531,12 @@ test "dflash: per-silicon cap table — M3 Ultra rides oMLX's block-8 evidence" 
     const ultra = blockCapForMachine("Apple M3 Ultra", false);
     try testing.expectEqual(@as(u32, 8), ultra.cap);
     try testing.expectEqualStrings("m3-ultra", ultra.label);
+    const m1_ultra = blockCapForMachine("Apple M1 Ultra", false);
+    try testing.expectEqual(@as(u32, 8), m1_ultra.cap);
+    try testing.expectEqualStrings("m1-ultra", m1_ultra.label);
+    try testing.expect(m1_ultra.measured);
+    try testing.expectEqual(NO_WIDE_LANE_BLOCK_CAP, blockCapForMachine("Apple M1 Max", false).cap);
+    try testing.expect(!blockCapForMachine("Apple M1 Max", false).measured);
     try testing.expectEqual(NO_WIDE_LANE_BLOCK_CAP, blockCapForMachine("Apple M4 Max", false).cap);
     try testing.expectEqual(NO_WIDE_LANE_BLOCK_CAP, blockCapForMachine("Apple M3 Max", false).cap);
     try testing.expectEqual(NO_WIDE_LANE_BLOCK_CAP, blockCapForMachine("", false).cap);

@@ -5,13 +5,20 @@ const std = @import("std");
 const testing = std.testing;
 
 const TagAt = @import("think_tags.zig").TagAt;
+const Dialect = @import("think_tags.zig").Dialect;
+const isBareThinkDialect = @import("think_tags.zig").isBareThinkDialect;
 const CTRL_THINK_OPEN = @import("think_tags.zig").CTRL_THINK_OPEN;
 const CTRL_THINK_CLOSE = @import("think_tags.zig").CTRL_THINK_CLOSE;
 const CTRL_TOOL_OPEN = @import("think_tags.zig").CTRL_TOOL_OPEN;
 const CTRL_TOOL_CLOSE = @import("think_tags.zig").CTRL_TOOL_CLOSE;
+const MISTRAL_THINK_OPEN = @import("think_tags.zig").MISTRAL_THINK_OPEN;
+const MISTRAL_THINK_CLOSE = @import("think_tags.zig").MISTRAL_THINK_CLOSE;
+const MISTRAL_TOOL_OPEN = @import("think_tags.zig").MISTRAL_TOOL_OPEN;
 const isPartialSuffixedTag = @import("think_tags.zig").isPartialSuffixedTag;
+const thinkOpenTagLenAt = @import("think_tags.zig").thinkOpenTagLenAt;
 const indexOfThinkOpenTag = @import("think_tags.zig").indexOfThinkOpenTag;
 const indexOfThinkCloseTag = @import("think_tags.zig").indexOfThinkCloseTag;
+const nextCleanReasoningChunk = @import("think_tags.zig").nextCleanReasoningChunk;
 const partialThinkCloseSuffixLen = @import("think_tags.zig").partialThinkCloseSuffixLen;
 const invokeOpenerHoldsForTools = @import("../tools/markup_trim.zig").invokeOpenerHoldsForTools;
 const invokeTailHoldsForTools = @import("../tools/markup_trim.zig").invokeTailHoldsForTools;
@@ -19,6 +26,7 @@ const BARE_INVOKE = @import("../tools/invoke.zig").BARE_INVOKE;
 const FUNCTION_CALLS_TAG = @import("../tools/invoke.zig").FUNCTION_CALLS_TAG;
 const museBareHeaderHoldsForTools = @import("muse.zig").museBareHeaderHoldsForTools;
 const splitThinkBlock = @import("split.zig").splitThinkBlock;
+const splitThinkBlockFor = @import("split.zig").splitThinkBlockFor;
 const INKLING_THINKING_TAG = @import("inkling.zig").INKLING_THINKING_TAG;
 const INKLING_TEXT_TAG = @import("inkling.zig").INKLING_TEXT_TAG;
 const INKLING_END_TAG = @import("inkling.zig").INKLING_END_TAG;
@@ -46,6 +54,7 @@ const MUSE_MSG_TAG = @import("muse.zig").MUSE_MSG_TAG;
 const MUSE_EOM_TAG = @import("muse.zig").MUSE_EOM_TAG;
 const MUSE_EOT_TAG = @import("muse.zig").MUSE_EOT_TAG;
 const parseToolCalls = @import("../tools/parse.zig").parseToolCalls;
+const classifyHermesOpener = @import("../tools/hermes.zig").classifyHermesOpener;
 const inklingIsNameChar = @import("../tools/inkling.zig").inklingIsNameChar;
 const miniCpm5AttrValue = @import("../tools/minicpm5.zig").miniCpm5AttrValue;
 
@@ -56,25 +65,29 @@ const miniCpm5AttrValue = @import("../tools/minicpm5.zig").miniCpm5AttrValue;
 /// in a glued "thought" because `<|channel>` flushed before "thought"
 /// arrived and completed the opener).
 pub fn endsWithPartialThinkOpen(buf: []const u8) bool {
-    return endsWithPartialThinkOpenAt(buf, std.mem.lastIndexOfScalar(u8, buf, '<'));
+    return endsWithPartialThinkOpenAt(buf, std.mem.lastIndexOfScalar(u8, buf, '<'), null);
 }
 
 /// `last_lt` is the index of the last `<` in `buf`.
-fn endsWithPartialThinkOpenAt(buf: []const u8, last_lt: ?usize) bool {
-    const tags = [_][]const u8{ "<|channel>thought", "<think>", CTRL_THINK_OPEN };
-    for (tags) |tag| {
-        // Strictly-partial prefixes only — a COMPLETE opener in the buffer is
-        // the caller's contains-check's job; ours is the growing tail.
+pub fn endsWithPartialThinkOpenAt(buf: []const u8, last_lt: ?usize, dialect: ?Dialect) bool {
+    if (dialect == null or dialect == .gemma) {
+        const tag = "<|channel>thought";
         var l = @min(buf.len, tag.len - 1);
         while (l > 0) : (l -= 1) {
             if (std.mem.endsWith(u8, buf, tag[0..l])) return true;
         }
     }
-    // Hy3-suffixed opener mid-stream (`…<think:opensou`): everything from the
-    // last `<` must be a valid growing prefix of `<think:suffix>`.
-    if (last_lt) |lt| {
-        const tail = buf[lt..];
-        if (tail.len > "<think".len and isPartialSuffixedTag(tail, "<think")) return true;
+    if (dialect == null or isBareThinkDialect(dialect)) {
+        for ([_][]const u8{ "<think>", CTRL_THINK_OPEN, MISTRAL_THINK_OPEN }) |tag| {
+            var l = @min(buf.len, tag.len - 1);
+            while (l > 0) : (l -= 1) {
+                if (std.mem.endsWith(u8, buf, tag[0..l])) return true;
+            }
+        }
+        if (last_lt) |lt| {
+            const tail = buf[lt..];
+            if (tail.len > "<think".len and isPartialSuffixedTag(tail, "<think")) return true;
+        }
     }
     return false;
 }
@@ -88,14 +101,10 @@ fn endsWithPartialThinkOpenAt(buf: []const u8, last_lt: ?usize) bool {
 ///     accepted families: `<tool>`, `<tool …>`, `<tool_call…>`, `<tool_calls…>`,
 ///     `<tool_request…>`, `<tool_requests…>` (mirrors `parseToolCalls`).
 ///   * `buf` contains the Gemma 4 `<|tool_call` substring.
-///   * `functionOpenerHoldsForTools(buf)` — a MiniCPM5 `<function name="…">`
-///     opener still unresolved, or resolved into a real call. `<functional`,
-///     `<function>` and `<function foo>` are not this dialect and keep flowing.
-///     NOTE the bare equals-sign Hermes `<function=NAME>` form is deliberately
-///     NOT held here: `parseToolCalls` accepts it wrapper-less, so the gate is
-///     narrower than the parser for THAT dialect. Pre-existing on main, tracked
-///     separately — two attempts at closing it inside this change were both
-///     wrong, and real captures show non-adjacent `<parameter=` openers.
+///   * `functionOpenerHoldsForTools(buf)` — MiniCPM5's `<function name="…">`
+///     or bare Hermes `<function=NAME>` still unresolved or resolved with a
+///     non-empty name. `<functional`, `<function>`, `<function foo>` and
+///     empty-name forms (`<function=>`, `<function name="">`) keep flowing.
 ///   * `buf[0] == '{'` and `buf` contains `"name"` (raw JSON tool-call shape).
 ///   * `buf` ends with a partial prefix that could grow into one of the above
 ///     in the next token (`<`, `<t`, `<to`, `<too`, `<tool`, or any prefix
@@ -127,6 +136,9 @@ pub fn streamShouldBufferForTools(buf: []const u8) bool {
     // Control-tag tool calls (`<ctrl3>{...}<ctrl4>`).
     if (std.mem.indexOf(u8, buf, CTRL_TOOL_OPEN) != null) return true;
     if (std.mem.indexOf(u8, buf, CTRL_TOOL_CLOSE) != null) return true;
+
+    // Mistral v11+ / v15 tool calls (`[TOOL_CALLS]<name>[ARGS]{...}`).
+    if (std.mem.indexOf(u8, buf, MISTRAL_TOOL_OPEN) != null) return true;
 
     // Muse-Glimmer ATEM: everything from the wrapper on is call payload.
     if (std.mem.indexOf(u8, buf, "<atem:") != null) return true;
@@ -181,6 +193,9 @@ fn tailHoldsForTools(buf: []const u8) bool {
         "<functio", "<function",
         // Control-tag tool calls (`<ctrl3>`, `<ctrl4>`): complete prefix ladder
         "<c",       "<ct",       "<ctr",      "<ctrl",     "<ctrl3",    "<ctrl4",
+        // Mistral tool calls (`[TOOL_CALLS]`): complete prefix ladder from `[T`
+        "[T",       "[TO",       "[TOO",      "[TOOL",     "[TOOL_",    "[TOOL_C",
+        "[TOOL_CA", "[TOOL_CAL", "[TOOL_CALL", "[TOOL_CALLS",
         // Muse ATEM (a fused multi-char BPE fragment can end mid-marker)
         "<a",        "<at",        "<ate",
         "<atem",    "<atem:",
@@ -210,6 +225,7 @@ fn tailHoldsForTools(buf: []const u8) bool {
 /// bytes of the end (nor a `<think:` tag that was still growing) appended bytes leave the reasoning's start where it was
 /// and move its end by the rule the last full split showed: to the end, to the end less trailing `\n `, or not.
 pub const ReasoningScan = struct {
+    dialect: ?Dialect = null,
     len: usize = 0,
     opened: bool = false,
     /// The last full split's reasoning, as offsets into the buffer.
@@ -226,23 +242,24 @@ pub const ReasoningScan = struct {
     /// Past every marker and the 32-byte partial-close window a stream holds back.
     const window: usize = 64;
 
-    /// No tag has whitespace, `=` or a digit after its `<`: `a < b`, `i <= n` and `<5` settle at once.
+    /// No tag has whitespace, `=` or a digit after its `<`; `[` opens only `[THINK]`/`[/THINK]`/`[TOOL_CALLS]`.
     fn noTagAt(buf: []const u8, lt: usize) bool {
         if (lt + 1 >= buf.len) return false;
         const c = buf[lt + 1];
+        if (buf[lt] == '[') return c != 'T' and c != '/';
         return std.ascii.isWhitespace(c) or c == '=' or std.ascii.isDigit(c);
     }
 
     pub fn reset(self: *ReasoningScan) void {
-        self.* = .{};
+        self.* = .{ .dialect = self.dialect };
     }
 
     pub fn reasoning(self: *ReasoningScan, buf: []const u8, opened: bool) ?[]const u8 {
-        if (buf.len < self.len or opened != self.opened) self.* = .{ .opened = opened };
-        // Only the latest `<` that may open a tag matters: tag characters never include `<`.
+        if (buf.len < self.len or opened != self.opened) self.* = .{ .dialect = self.dialect, .opened = opened };
+        // Only the latest `<` or `[` that may open a tag matters.
         var new_live = false;
         var i = self.len;
-        while (std.mem.indexOfScalarPos(u8, buf, i, '<')) |p| : (i = p + 1) if (!noTagAt(buf, p)) {
+        while (std.mem.indexOfAnyPos(u8, buf, i, "<[")) |p| : (i = p + 1) if (!noTagAt(buf, p)) {
             self.live_lt = p;
             new_live = true;
         };
@@ -268,7 +285,7 @@ pub const ReasoningScan = struct {
         }
         self.full_splits += 1;
         self.len = buf.len;
-        const r = splitThinkBlock(buf, true, opened).reasoning_content orelse {
+        const r = splitThinkBlockFor(buf, true, opened, self.dialect).reasoning_content orelse {
             self.has = false;
             return null;
         };
@@ -301,7 +318,7 @@ pub const ToolScan = struct {
     /// Bytes examined by the last call; test-visible.
     last_scan_span: usize = 0,
 
-    const settling = [_][]const u8{ "<|tool_call", INKLING_INVOKE_TAG, "<｜DSML｜", "</｜DSML｜", CTRL_TOOL_OPEN, CTRL_TOOL_CLOSE, "<atem:", FUNCTION_CALLS_TAG };
+    const settling = [_][]const u8{ "<|tool_call", INKLING_INVOKE_TAG, "<｜DSML｜", "</｜DSML｜", CTRL_TOOL_OPEN, CTRL_TOOL_CLOSE, MISTRAL_TOOL_OPEN, "<atem:", FUNCTION_CALLS_TAG };
     const changing = [_][]const u8{ MUSE_START_TAG, HARMONY_CHANNEL_TAG, INKLING_END_TAG, INKLING_MODEL_TAG, INKLING_TEXT_TAG, "<function" };
     /// Longest marker plus the terminator byte `<tool` and `<invoke` are judged by.
     const overlap: usize = blk: {
@@ -322,7 +339,7 @@ pub const ToolScan = struct {
         if (buf[0] == '{' and std.mem.indexOfPos(u8, buf, from, "\"name\"") != null) self.held = true;
         var i = from;
         while (!self.held and !self.unsettled) : (i += 1) {
-            i = std.mem.indexOfScalarPos(u8, buf, i, '<') orelse break;
+            i = std.mem.indexOfAnyPos(u8, buf, i, "<[") orelse break;
             self.note(buf[i..]);
         }
         self.checked_upto = buf.len;
@@ -399,10 +416,20 @@ fn functionOpenerHoldsForTools(buf: []const u8) bool {
         const after = scan + rel + "<function".len;
         // Truncated mid-marker — the next token decides what this is.
         if (after >= buf.len) return true;
-        // `<functional`, `<function=NAME>` (the equals-sign Hermes form) and
-        // `<function>` are not this dialect; skip and keep scanning so ordinary
-        // prose keeps flowing. Gating the bare `<function=` dialect is a
-        // SEPARATE problem with its own evidence — see the follow-up issue.
+        if (buf[after] == '=') {
+            // Bare Hermes `<function=NAME>`: `parseToolCalls` accepts it
+            // wrapper-less with non-adjacent `<parameter=`, so hold once named
+            // and release only when an empty name (`<function=>`) resolves.
+            switch (classifyHermesOpener(buf, after + 1)) {
+                .unresolved, .named => return true,
+                .empty => |end_pos| {
+                    scan = end_pos;
+                    continue;
+                },
+            }
+        }
+        // `<functional` and `<function>` are not tool openers; skip and keep
+        // scanning so ordinary prose keeps flowing.
         if (!std.ascii.isWhitespace(buf[after])) {
             scan = after;
             continue;
@@ -512,15 +539,16 @@ const ChannelSegment = struct {
 /// a marker, nothing straddles the boundary at all. So the resume point is
 /// exact and bounded, with no overlap constant to get wrong.
 pub const ThinkScan = struct {
+    dialect: ?Dialect = null,
     /// Bytes already examined. Never trusted when the buffer is SHORTER than
     /// this (the loop reset the buffer without resetting the scan).
     checked_upto: usize = 0,
     /// Index of the last `<` seen, or null. The only position a marker can
     /// straddle the boundary from.
     last_lt: ?usize = null,
-    saw_channel_thought: bool = false,
+    last_channel_thought: ?usize = null,
     saw_open: bool = false,
-    saw_channel_close: bool = false,
+    last_channel_close: ?usize = null,
     /// Tool markup anywhere in the buffer. This is what makes a found close
     /// UNSTABLE and therefore un-latchable: `thinkCloseIsToolCallPayload`
     /// reclassifies a close as an argument value once a `</tool_call` arrives
@@ -551,6 +579,7 @@ pub const ThinkScan = struct {
         for (.{
             "<|channel>thought", "<channel|>",        "tool_call",
             CTRL_THINK_OPEN,     CTRL_THINK_CLOSE,    CTRL_TOOL_OPEN,
+            MISTRAL_THINK_OPEN,  MISTRAL_THINK_CLOSE, MISTRAL_TOOL_OPEN,
             HARMONY_START_TAG,   HARMONY_CHANNEL_TAG, HARMONY_MSG_TAG,
             HARMONY_END_TAG,     HARMONY_RETURN_TAG,  MUSE_EOM_TAG,
             MUSE_EOT_TAG,        INKLING_END_TAG,
@@ -558,7 +587,7 @@ pub const ThinkScan = struct {
     }
 
     pub fn reset(self: *ThinkScan) void {
-        self.* = .{};
+        self.* = .{ .dialect = self.dialect };
     }
 
     /// Where the next scan must start so no marker spanning the boundary is
@@ -576,7 +605,9 @@ pub const ThinkScan = struct {
             (tail.len < "<|channel>thought".len and std.mem.startsWith(u8, "<|channel>thought", tail)) or
             (tail.len < "<channel|>".len and std.mem.startsWith(u8, "<channel|>", tail)) or
             (tail.len < CTRL_THINK_OPEN.len and std.mem.startsWith(u8, CTRL_THINK_OPEN, tail)) or
-            (tail.len < CTRL_THINK_CLOSE.len and std.mem.startsWith(u8, CTRL_THINK_CLOSE, tail));
+            (tail.len < CTRL_THINK_CLOSE.len and std.mem.startsWith(u8, CTRL_THINK_CLOSE, tail)) or
+            (tail.len < MISTRAL_THINK_OPEN.len and std.mem.startsWith(u8, MISTRAL_THINK_OPEN, tail)) or
+            (tail.len < MISTRAL_THINK_CLOSE.len and std.mem.startsWith(u8, MISTRAL_THINK_CLOSE, tail));
         return if (growing) @min(lt, substr_from) else substr_from;
     }
 
@@ -588,12 +619,12 @@ pub const ThinkScan = struct {
             const from = self.resumeFrom(buf);
             self.last_scan_span = buf.len - from;
             const win = buf[from..];
-            if (std.mem.lastIndexOfScalar(u8, win, '<')) |rel| self.last_lt = from + rel;
-            if (!self.saw_channel_thought and std.mem.indexOf(u8, win, "<|channel>thought") != null)
-                self.saw_channel_thought = true;
-            if (!self.saw_channel_close and std.mem.indexOf(u8, win, "<channel|>") != null)
-                self.saw_channel_close = true;
-            if (!self.saw_tool_marker and (std.mem.indexOf(u8, win, "tool_call") != null or std.mem.indexOf(u8, win, CTRL_TOOL_OPEN) != null))
+            if (std.mem.lastIndexOfAny(u8, win, "<[")) |rel| self.last_lt = from + rel;
+            if (std.mem.lastIndexOf(u8, win, "<|channel>thought")) |rel|
+                self.last_channel_thought = from + rel;
+            if (std.mem.lastIndexOf(u8, win, "<channel|>")) |rel|
+                self.last_channel_close = from + rel;
+            if (!self.saw_tool_marker and (std.mem.indexOf(u8, win, "tool_call") != null or std.mem.indexOf(u8, win, CTRL_TOOL_OPEN) != null or std.mem.indexOf(u8, win, MISTRAL_TOOL_OPEN) != null))
                 self.saw_tool_marker = true;
             // The open scan takes the FULL buffer with a start offset: it
             // consults nothing before the match, but a windowed slice would
@@ -659,25 +690,46 @@ pub fn streamThinkGateScan(
     scan: *ThinkScan,
 ) StreamThinkGate {
     scan.advance(buf);
+    const dialect = scan.dialect;
     // Harmony (gpt_oss) decides before muse — both emit <|message|>, and only
     // the <|channel|> marker tells them apart.
-    if (scan.harmonyVerdict()) |v| return v;
-    if (scan.museVerdict(buf)) |v| return v;
-    {
+    if (dialect == null or dialect == .harmony) {
+        if (scan.harmonyVerdict()) |v| return v;
+    }
+    if (dialect == null or dialect == .muse) {
+        if (scan.museVerdict(buf)) |v| return v;
+    }
+    if (dialect == null or dialect == .inkling) {
         const ihead = inklingStripMessageHead(buf);
         if (std.mem.startsWith(u8, ihead, INKLING_TEXT_TAG)) return .flush_text;
         if (std.mem.startsWith(u8, ihead, INKLING_THINKING_TAG)) {
             return if (scan.inkling_closed) .split_think else .hold_thinking;
         }
     }
+    const is_bare = isBareThinkDialect(dialect);
+    if (is_bare and think_closed) return .flush_text;
+    const allow_gemma = dialect == null or dialect == .gemma;
+    const allow_think = dialect == null or is_bare;
+    const bare_off = is_bare and !enable_thinking and !prompt_opened_think;
+    const pos0_partial_think = !think_closed and buf.len > 0 and
+        (std.mem.startsWith(u8, "<think>", buf) or
+            std.mem.startsWith(u8, CTRL_THINK_OPEN, buf) or
+            std.mem.startsWith(u8, MISTRAL_THINK_OPEN, buf) or
+            isPartialSuffixedTag(buf, "<think"));
     const has_thinking = ((enable_thinking or prompt_opened_think) and !think_closed) or
-        scan.saw_channel_thought or
-        scan.saw_open or
-        (std.mem.startsWith(u8, buf, "<|channel>") and buf.len < 18) or
-        (std.mem.startsWith(u8, buf, "<think") and buf.len < 7) or
-        endsWithPartialThinkOpenAt(buf, scan.last_lt);
+        (allow_gemma and (scan.last_channel_thought != null or (std.mem.startsWith(u8, buf, "<|channel>") and buf.len < 18))) or
+        (allow_think and if (bare_off)
+            (!think_closed and (thinkOpenTagLenAt(buf) != null or pos0_partial_think))
+        else
+            (scan.saw_open or (std.mem.startsWith(u8, buf, "<think") and buf.len < 7))) or
+        (!bare_off and endsWithPartialThinkOpenAt(buf, scan.last_lt, dialect));
     if (!has_thinking) return .flush_text;
-    return if (scan.saw_channel_close or scan.hasThinkClose(buf)) .split_think else .hold_thinking;
+    const chan_closed = if (allow_gemma) (if (scan.last_channel_close) |c|
+        (scan.last_channel_thought == null or scan.last_channel_thought.? < c)
+    else
+        false) else false;
+    const has_close = chan_closed or (allow_think and scan.hasThinkClose(buf));
+    return if (has_close) .split_think else .hold_thinking;
 }
 
 pub fn streamThinkGate2(buf: []const u8, enable_thinking: bool, think_closed: bool, prompt_opened_think: bool) StreamThinkGate {
@@ -698,8 +750,9 @@ pub fn streamThinkGate2(buf: []const u8, enable_thinking: bool, think_closed: bo
             return if (std.mem.indexOf(u8, ihead, INKLING_END_TAG) != null) .split_think else .hold_thinking;
         }
     }
+    const last_chan_open = std.mem.lastIndexOf(u8, buf, "<|channel>thought");
     const has_thinking = ((enable_thinking or prompt_opened_think) and !think_closed) or
-        std.mem.indexOf(u8, buf, "<|channel>thought") != null or
+        last_chan_open != null or
         indexOfThinkOpenTag(buf, 0) != null or
         (std.mem.startsWith(u8, buf, "<|channel>") and buf.len < 18) or
         (std.mem.startsWith(u8, buf, "<think") and buf.len < 7) or
@@ -708,8 +761,11 @@ pub fn streamThinkGate2(buf: []const u8, enable_thinking: bool, think_closed: bo
         // fragments like a glued "thought".
         endsWithPartialThinkOpen(buf);
     if (!has_thinking) return .flush_text;
-    const has_close = std.mem.indexOf(u8, buf, "<channel|>") != null or
-        indexOfThinkCloseTag(buf, 0) != null;
+    // A `<|channel>thought` re-opened after `<channel|>` re-latches thinking
+    // until a subsequent closer ends the new thought block.
+    const last_chan_close = std.mem.lastIndexOf(u8, buf, "<channel|>");
+    const chan_closed = if (last_chan_close) |c| (last_chan_open == null or last_chan_open.? < c) else false;
+    const has_close = chan_closed or indexOfThinkCloseTag(buf, 0) != null;
     return if (has_close) .split_think else .hold_thinking;
 }
 
@@ -775,10 +831,28 @@ pub fn unstreamedReasoning(reasoning: []const u8, already: usize) ?[]const u8 {
     return reasoning[already..];
 }
 
+/// Next clean slice of `raw_reasoning` not yet emitted past `already.*` clean
+/// bytes, skipping interior `<|channel>thought` re-openers so streamed
+/// deltas match normalized non-stream reasoning bytes.
+pub fn nextUnstreamedCleanReasoning(raw_reasoning: []const u8, already: *usize, dialect: ?Dialect) ?[]const u8 {
+    var cur: usize = 0;
+    var clean_off: usize = 0;
+    while (nextCleanReasoningChunk(raw_reasoning, &cur, dialect)) |chunk| {
+        const end_clean = clean_off + chunk.len;
+        if (end_clean > already.*) {
+            const slice = chunk[already.* -| clean_off ..];
+            already.* = end_clean;
+            return slice;
+        }
+        clean_off = end_clean;
+    }
+    return null;
+}
+
 /// The part of an unclosed thought safe to stream: a close tag still arriving
 /// in pieces (`</thi`) is held back until the next token decides it.
 pub fn streamableReasoning(so_far: []const u8) []const u8 {
-    return so_far[0 .. so_far.len - partialThinkCloseSuffixLen(so_far)];
+    return so_far[0 .. so_far.len - partialThinkCloseSuffixLen(so_far, null)];
 }
 
 // ── tests ──
@@ -937,6 +1011,12 @@ test "streamThinkGate: a prompt-opened block is held even with thinking OFF" {
     // And once the block has closed, a prompt-opened flag must not re-hold the
     // visible answer — that would hide every reply after the first.
     try testing.expectEqual(StreamThinkGate.flush_text, streamThinkGate2("Hi there, how are you?", false, true, true));
+
+    // On `.bare_think`, once a real thought closes, subsequent `<think>` / `</think>` in prose
+    // never re-splits already-flushed content back into reasoning.
+    var scan: ThinkScan = .{ .dialect = .bare_think };
+    try testing.expectEqual(StreamThinkGate.flush_text, streamThinkGateScan("Use ", true, true, true, &scan));
+    try testing.expectEqual(StreamThinkGate.flush_text, streamThinkGateScan("Use <think> and </think>", true, true, true, &scan));
 }
 
 test "unstreamedReasoning: only the remainder, and never a resend" {
@@ -1513,6 +1593,9 @@ const tool_corpus = [_][]const u8{
     "prose </｜DSML｜invoke> x",
     "prose <｜DS",
     "<ctrl3>{\"name\":\"f\"}<ctrl4>",
+    "[THINK]plan[/THINK][TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\"}",
+    "[THINK]plan[TOOL_CALLS]get_weather[ARGS]{\"city\":\"Paris\"}",
+    "prose ending in [TOOL_CA",
     "<atem:function_calls>x",
     "<function name=\"get\">{}</function>",
     "<functional programming> is prose, <function> too, <function=x>",
@@ -1555,6 +1638,7 @@ test "ToolScan: random marker soup matches the fresh tool gate" {
         "<tool",       "<tool_call>",     "_",              ">",           " ",            "kit",
         "<|tool_call", "<|tool_ca",       "<invoke",        "<invo",       "<function",    "<function_calls>",
         " name=\"f\"", "<｜DSML｜",         "</｜DSML｜",       "<｜DS",        "<ctrl3>",      "<ctrl4>",
+        "[TOOL_CALLS]", "[TOOL_CA",       "[ARGS]",          "[",
         "<atem:",      "<|start|>",       "<|channel|>",    "<|message|>", " to=",         "functions.x",
         "self",        INKLING_END_TAG,   INKLING_MODEL_TAG, INKLING_TEXT_TAG, INKLING_INVOKE_TAG, "bash",
         "{",           "\"name\"",        "<",              "|",           "\n",           "a run of ordinary prose that outlasts the window ",
@@ -1618,6 +1702,8 @@ const reasoning_corpus = [_][]const u8{
     INKLING_THINKING_TAG ++ long_prose ++ long_prose ++ "\n",
     long_prose ++ "a < b and c<d " ++ long_prose ++ long_prose ++ "\t\n",
     "<think>" ++ long_prose ++ "<tool_call>{\"name\":\"f\"}</tool_call>" ++ long_prose ++ long_prose,
+    "[THINK]" ++ long_prose ++ long_prose ++ "[/THINK]" ++ long_prose,
+    "[THINK]" ++ long_prose ++ "[TOOL_CALLS]f[ARGS]{\"a\":\"[/THINK]\"}" ++ long_prose,
 } ++ tool_corpus;
 
 test "ReasoningScan: matches the fresh split under every chunking" {
@@ -1642,6 +1728,7 @@ test "ReasoningScan: random marker soup with long prose matches the fresh split"
         "<|eom|>",           " to=self",          "assistant",        INKLING_END_TAG,  INKLING_THINKING_TAG, "<tool_call>",
         "<",                 " ",                 "\n",               "\t",             "x",          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
         long_prose,          long_prose,          long_prose,         " \n ",           "<ctrl1>",    "<ctrl2>",
+        "[THINK]",           "[/THINK]",          "[TOOL_CALLS]",     "[ARGS]",           "[",          "[T",
         "a < b",             "i <= n",            "<5",               "<\n",           "<=",         "x<",
     };
     const a = testing.allocator;
@@ -1678,4 +1765,122 @@ test "ReasoningScan: a held thought of prose takes a full split only near marker
     }
     try testing.expect(buf.items.len > 12_000);
     try testing.expect(scan.full_splits <= 32);
+}
+
+test "streamThinkGateScan: dialect scoping ignores foreign markers and thinking=false prose <think>" {
+    for ([_][]const u8{
+        "Page 18: <|end|><|start|>assistant<|channel|>final<|message|>hello",
+        "Gemma uses <|channel>thought\nplan<channel|>answer",
+        "Muse uses  to=self<|message|>plan<|eom|>",
+        "Inkling uses <|content_thinking|>plan<|end_message|>",
+        "Page 2: models emit <think> to reason",
+        "Page 17: trailing <thi",
+    }) |buf| {
+        var scan: ThinkScan = .{ .dialect = .bare_think };
+        try testing.expectEqual(StreamThinkGate.flush_text, streamThinkGateScan(buf, false, false, false, &scan));
+    }
+    // Pos-0 <think> (including split prefixes) on bare_think still holds even when thinking=false,
+    // but once closed (`think_closed == true`), quoting `<think>` flushes as content.
+    for ([_][]const u8{ "<th", "<think", "<think:open", "<ctrl", "<think>plan" }) |head| {
+        var scan_open: ThinkScan = .{ .dialect = .bare_think };
+        try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGateScan(head, false, false, false, &scan_open));
+    }
+    var scan_closed: ThinkScan = .{ .dialect = .bare_think };
+    try testing.expectEqual(StreamThinkGate.flush_text, streamThinkGateScan("<think> quoted after close", false, true, false, &scan_closed));
+}
+
+test "streamShouldBufferForTools: bare Hermes <function= holds while unresolved or named, releases empty" {
+    const hold = [_][]const u8{
+        "<function=",
+        "<function=  ",
+        "<function=w",
+        "<function=write_file>",
+        "<function=read_file\n",
+        "<function=ls<parameter=limit>10",
+        "Now listing files.\n<function=ls>\n<path>\npresidents\n</parameter>\n<parameter=limit>\n100",
+        "Checking:\n<function=\nwrite_file>",
+        "<function=> then <function=bash><parameter=command>pwd",
+    };
+    for (hold) |buf| {
+        testing.expect(streamShouldBufferForTools(buf)) catch |e| {
+            std.debug.print("expected HOLD on bare Hermes prefix, got flush: '{s}'\n", .{buf});
+            return e;
+        };
+        var scan: ToolScan = .{};
+        try testing.expect(scan.holds(buf));
+    }
+
+    const release = [_][]const u8{
+        "<function=>",
+        "<function= >",
+        "<function=\n>",
+        "<function=<tag>",
+        "The syntax <function=> has an empty name, keep streaming.",
+    };
+    for (release) |buf| {
+        testing.expect(!streamShouldBufferForTools(buf)) catch |e| {
+            std.debug.print("expected RELEASE on empty-name <function=>, got hold: '{s}'\n", .{buf});
+            return e;
+        };
+        var scan: ToolScan = .{};
+        try testing.expect(!scan.holds(buf));
+    }
+}
+
+test "streamShouldBufferForTools: the gate is a strict SUPERSET of bare Hermes parseToolCalls" {
+    const accepted = [_][]const u8{
+        "\n\n<function=Write>\n<parameter=file_path>\n/tmp/index.html\n</parameter>\n<parameter=content>\n<h1>hi</h1>\n</parameter>\n</function>",
+        "<function=edit>\n<parameter=edits>\n[{\"oldText\":\"a\",\"newText\":\"b\"}]\n</parameter>\n<parameter=path>\n./flags.js\n</parameter>\n</function>",
+        "Plan.\n<function=ls>\n<path>\npresidents\n</parameter>\n<parameter=limit>\n100\n</parameter>\n</function>",
+        "<function=read_file\n<parameter=path>\n./notes.md\n</parameter>\n</function>",
+    };
+    for (accepted) |text| {
+        const calls = (try parseToolCalls(testing.allocator, text)) orelse return error.ExpectedToolCall;
+        defer {
+            for (calls) |tc| {
+                testing.allocator.free(tc.name);
+                testing.allocator.free(tc.arguments);
+            }
+            testing.allocator.free(calls);
+        }
+        const start = std.mem.indexOf(u8, text, "<function").?;
+        var scan: ToolScan = .{};
+        var end: usize = 1;
+        while (end <= text.len) : (end += 1) {
+            const got_fresh = streamShouldBufferForTools(text[0..end]);
+            const got_scan = scan.holds(text[0..end]);
+            try testing.expectEqual(got_fresh, got_scan);
+            if (end >= start + 2) {
+                testing.expect(got_fresh) catch |e| {
+                    std.debug.print("gate flushed bare Hermes prefix: '{s}'\n", .{text[0..end]});
+                    return e;
+                };
+            }
+        }
+    }
+}
+
+test "streamThinkGate: re-opened <|channel>thought after <channel|> re-latches thinking" {
+    const full = "<|channel>thought\nfirst<channel|>\n<|channel>thought\nsecond";
+    try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGate2(full, true, false, false));
+    try testing.expectEqual(StreamThinkGate.hold_thinking, streamThinkGate2(full, false, true, false));
+    var scan: ThinkScan = .{};
+    for (1..full.len + 1) |n| {
+        try testing.expectEqual(
+            streamThinkGate2(full[0..n], true, false, false),
+            streamThinkGateScan(full[0..n], true, false, false, &scan),
+        );
+    }
+    const closed_again = full ++ "<channel|>done";
+    try testing.expectEqual(StreamThinkGate.split_think, streamThinkGate2(closed_again, true, false, false));
+    var scan2: ThinkScan = .{};
+    try testing.expectEqual(StreamThinkGate.split_think, streamThinkGateScan(closed_again, true, false, false, &scan2));
+}
+
+test "partialThinkCloseSuffixLen holds back growing and trailing <|channel>thought openers inside reasoning" {
+    try testing.expectEqual(@as(usize, 10), partialThinkCloseSuffixLen("first thought\n<|channel>", null));
+    try testing.expectEqual(@as(usize, 15), partialThinkCloseSuffixLen("first thought\n<|channel>thoug", null));
+    try testing.expectEqual(@as(usize, 17), partialThinkCloseSuffixLen("first thought\n<|channel>thought", null));
+    try testing.expectEqual(@as(usize, 18), partialThinkCloseSuffixLen("first thought\n<|channel>thought\n", null));
+    try testing.expectEqual(@as(usize, 0), partialThinkCloseSuffixLen("first thought\n<|channel>thought\nsecond", null));
 }

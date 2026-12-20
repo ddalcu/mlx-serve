@@ -15,6 +15,51 @@ const Shard = @import("../../../sdk/weights/shard.zig").Shard;
 const A = mlx.mlx_array;
 const none: A = .{ .ctx = null };
 
+const Trunk = decode.in_proj.Trunk;
+const kc = @import("../../../sdk/testing/kernel_contract/root.zig");
+
+pub const widths = [_]u32{ 4, 5, 6, 8 };
+pub const groups = [_]u32{ 32, 64, 128 };
+
+/// Random raw words exercise every packing boundary. Stress rows are mirrored integers in [-7,7].
+pub fn affineWeights(rng: std.Random, q: Trunk, words: []f64, scales: []f64, biases: []f64, stress: ?[]const f64) void {
+    if (stress) |values| {
+        @memset(words, 0);
+        for (values, 0..) |v, i| kc.host.setCode(words, i, q.bits, @intFromFloat(v + 8));
+        @memset(scales, 1);
+        @memset(biases, -8);
+    } else {
+        for (words) |*v| v.* = @floatFromInt(rng.int(u32));
+        const mid: f64 = @floatFromInt(@as(u32, 1) << @intCast(q.bits - 1));
+        for (scales, biases) |*sc, *b| {
+            sc.* = (if (rng.boolean()) @as(f64, 1) else -1) * (1 + rng.float(f64)) / (32 * mid);
+            b.* = -mid * sc.* + rng.float(f64) / 128;
+        }
+    }
+}
+
+/// Float64 oracle reads across u32 words independently of the shader's byte loads.
+pub fn affineRow(k: anytype, q: Trunk, words: []const f64, scales: []const f64, biases: []const f64, n: usize, out: []f64) void {
+    // MLX affine_qmv_nax rounds the dequantized operand before the dot.
+    // The smaller-row qmv_wide keeps the scale and bias computation in f32.
+    const bf16_operand = k.p.nax and k.shape.rows >= (if (q.bits == 4) @as(usize, 4) else 6);
+    const mask = (@as(u32, 1) << @intCast(q.bits)) - 1;
+    for (out, 0..) |*v, i| {
+        const at = n * out.len + i;
+        const bit = at * q.bits;
+        const offset = bit % 32;
+        var code = @as(u32, @intFromFloat(words[bit / 32])) >> @intCast(offset);
+        if (offset + q.bits > 32) code |= @as(u32, @intFromFloat(words[bit / 32 + 1])) << @intCast(32 - offset);
+        const value = @as(f64, @floatFromInt(code & mask)) * scales[at / q.gs] + biases[at / q.gs];
+        v.* = if (bf16_operand) kc.spec.roundTo(.bf16, value) else value;
+    }
+}
+
+/// Check both sides of MLX's six-row affine crossover on the matrix path.
+pub fn affineShapes(comptime nax: bool, comptime rows: usize, comptime n: usize, comptime k: usize) []const kc.spec.Shape {
+    return if (nax) &.{ .{ .rows = 5, .n = n, .k = k }, .{ .rows = 6, .n = n, .k = k } } else &.{.{ .rows = rows, .n = n, .k = k }};
+}
+
 pub const Opts = struct {
     lo: usize = 20,
     hi: usize = 25,
@@ -31,9 +76,14 @@ pub const Opts = struct {
     experts_fp4: bool = false,
     /// This rank's slice of every expert and attention head, cut as the loader cuts it (`Shard.axis`).
     tp: ?Shard = null,
-    /// Every routed projection affine at this width over groups of 128 (the expert-pruned packs) instead of the iQ
-    /// pack's plan (gate/up 2 or 3 bits, down 3, groups of 64).
+    /// Override the mixed iQ plan with one format for every routed projection.
     experts_affine: ?u32 = null,
+    /// Trunk attention and shared experts use affine g64 while wo_a and normally the indexer stay MXFP8.
+    trunk_affine: ?u32 = null,
+    affine_indexer: bool = false,
+    affine_group: c_int = 128,
+    /// The tensor MoE row cap rank 0's plan hands a worker (`InitOpts.tp_moe_rows`); null, this GPU's own.
+    tp_moe_rows: ?usize = null,
 };
 
 pub const DraftOpts = struct {
@@ -43,6 +93,8 @@ pub const DraftOpts = struct {
     /// Committed positions the stages' windows hold.
     ctx: usize = 1024,
     act: mlx.mlx_dtype = .bfloat16,
+    /// The iQ packs route their draft stages through affine 2-bit group-64 banks.
+    affine: bool = false,
     /// This rank's slice of the stages and its rows of the heads, the draft sharded (`InitOpts.draft_shard`).
     tp: ?Shard = null,
 };
@@ -55,17 +107,21 @@ pub const Fixture = struct {
     draws: u64 = 0,
     /// The routed experts' affine group.
     group: c_int = 64,
+    trunk: Fmt = .mxfp8,
+    affine_indexer: bool = false,
 
     pub fn init(gpa: std.mem.Allocator, opts: Opts) !*Fixture {
         const fx = try gpa.create(Fixture);
         errdefer gpa.destroy(fx);
         var cfg = try releaseConfig();
         cfg.num_experts = opts.experts;
-        fx.* = .{ .gpa = gpa, .m = undefined, .w = resident.Weights.init(gpa), .seed = opts.seed, .group = if (opts.experts_affine != null) 128 else 64 };
+        fx.* = .{ .gpa = gpa, .m = undefined, .w = resident.Weights.init(gpa), .seed = opts.seed, .group = if (opts.experts_affine != null) opts.affine_group else 64 };
         errdefer fx.w.deinit();
+        if (opts.trunk_affine) |bits| fx.trunk = .{ .trunk_g64 = bits };
+        fx.affine_indexer = opts.affine_indexer;
         for (opts.lo..opts.hi) |li| try fx.putLayer(&cfg, "layers.{d}.", li, opts.experts, opts.experts_fp4, opts.experts_affine);
         if (opts.tp) |t| try fx.sliceShard(t);
-        fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .pair = .{ .lo = opts.lo, .hi = opts.hi, .worker = true }, .act = opts.act, .tp = opts.tp });
+        fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .pair = .{ .lo = opts.lo, .hi = opts.hi, .worker = true }, .act = opts.act, .tp = opts.tp, .tp_moe_rows = opts.tp_moe_rows });
         errdefer fx.m.deinit();
         if (!opts.fused) fx.m.dec.deinit();
         var p0: usize = 0;
@@ -96,12 +152,12 @@ pub const Fixture = struct {
         fx.* = .{ .gpa = gpa, .m = undefined, .w = resident.Weights.init(gpa), .seed = 1 };
         errdefer fx.w.deinit();
         try fx.putDraftHeads(&cfg);
-        for (0..cfg.dsparkStages()) |si| try fx.putLayer(&cfg, "mtp.{d}.", si, opts.experts, true, null);
+        for (0..cfg.dsparkStages()) |si| try fx.putLayer(&cfg, "mtp.{d}.", si, opts.experts, !opts.affine, if (opts.affine) 2 else null);
         if (opts.tp) |t| try fx.sliceShard(.{ .rank = t.rank, .size = t.size, .stages = true });
         const holds_nothing: dsv41.Pair = .{ .lo = 0, .hi = cfg.num_hidden_layers, .worker = false };
         fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .pair = holds_nothing, .act = opts.act, .dspark = true, .head_8bit = true, .tp = opts.tp, .draft_shard = opts.tp != null });
         errdefer fx.m.deinit();
-        fx.m.dec.deinit();
+        if (!opts.affine) fx.m.dec.deinit();
         fx.m.dec_state = try dsv41.initState(fx.m, gpa);
         try fx.fillWindows(fx.state(), opts.ctx);
         return fx;
@@ -129,6 +185,41 @@ pub const Fixture = struct {
         for (0..layers) |li| try fx.putLayer(&cfg, "layers.{d}.", li, experts, true, null);
         try fx.sliceShard(tp);
         fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{ .tp = tp });
+        return fx;
+    }
+
+    /// One rank of a two-Mac tensor split at the release's widths with `experts` experts a layer (its half of every
+    /// expert and head, summing nothing), one encoder layer deep (a KV and index source, as layer 2) and `dec` decoder
+    /// layers past the CED split (the first a KV, index and candidate source, as layer 20), over a small vocabulary.
+    pub fn initCedRank(gpa: std.mem.Allocator, dec: usize, experts: u32) !*Fixture {
+        const fx = try gpa.create(Fixture);
+        errdefer gpa.destroy(fx);
+        var cfg = try releaseConfig();
+        cfg.num_experts = experts;
+        const n = 1 + dec;
+        cfg.num_hidden_layers = @intCast(n);
+        cfg.vocab_size = 1024;
+        cfg.dsv41_n_engram_layers = 0;
+        cfg.dsv4_n_compress_ratios = @intCast(n);
+        cfg.dsv4_compress_ratios = @splat(1);
+        cfg.dsv4_compress_ratios[0] = 2;
+        cfg.dsv41_kv_sources = 0b11;
+        cfg.dsv41_index_sources = 0b11;
+        cfg.dsv41_candidate_source = 1;
+        cfg.num_attention_heads /= 2;
+        cfg.dsv4_o_groups /= 2;
+        cfg.moe_intermediate_size /= 2;
+        fx.* = .{ .gpa = gpa, .m = undefined, .w = resident.Weights.init(gpa), .seed = 1 };
+        errdefer fx.w.deinit();
+        const d: c_int = @intCast(cfg.hidden_size);
+        const v: c_int = @intCast(cfg.vocab_size);
+        try fx.putVec("embed.weight", .{}, &.{ v, d }, .bfloat16, 0, 1);
+        try fx.putVec("head.weight", .{}, &.{ v, d }, .bfloat16, 0, 0.05);
+        try fx.putVec("norm.weight", .{}, &.{d}, .bfloat16, 1, 0.1);
+        for (0..n) |li| try fx.putLayer(&cfg, "layers.{d}.", li, experts, true, null);
+        fx.m = try dsv41.init(gpa, &cfg, &fx.w, mlx.gpuStream(), .{});
+        errdefer fx.m.deinit();
+        if ((fx.m.ced_split orelse 0) != 1) return error.TestUnexpectedResult;
         return fx;
     }
 
@@ -275,9 +366,15 @@ pub const Fixture = struct {
                 try mlx.check(mlx.mlx_array_eval(d));
                 return fx.putNamed(base ++ ".weight", args, d);
             },
-            .mxfp8, .mxfp4, .affine => {
+            .mxfp8, .mxfp4, .affine, .trunk_g64 => {
                 defer _ = mlx.mlx_array_free(w);
-                const q = if (fmt == .mxfp8) try quantize(w, 32, 8, "mxfp8") else if (fmt == .mxfp4) try quantize(w, 32, 4, "mxfp4") else try quantize(w, fx.group, @intCast(fmt.affine), "affine");
+                const q = switch (fmt) {
+                    .mxfp8 => try quantize(w, 32, 8, "mxfp8"),
+                    .mxfp4 => try quantize(w, 32, 4, "mxfp4"),
+                    .affine => |bits| try quantize(w, fx.group, @intCast(bits), "affine"),
+                    .trunk_g64 => |bits| try quantize(w, 64, @intCast(bits), "affine"),
+                    else => unreachable,
+                };
                 try fx.putNamed(base ++ ".weight", args, q[0]);
                 try fx.putNamed(base ++ ".scales", args, q[1]);
                 if (q[2].ctx != null) try fx.putNamed(base ++ ".biases", args, q[2]);
@@ -318,11 +415,11 @@ pub const Fixture = struct {
             try fx.putVec(pfx ++ "hc_" ++ which ++ "_scale", .{li}, &.{3}, .float32, 0.5, 0.1);
             try fx.putVec(pfx ++ "hc_" ++ which ++ "_base", .{li}, &.{mix}, .float32, 0, 0.5);
         }
-        try fx.putLin(pfx ++ "attn.wq_a", .{li}, &.{ ql, d }, .mxfp8);
-        try fx.putLin(pfx ++ "attn.wq_b", .{li}, &.{ H * hd, ql }, .mxfp8);
-        try fx.putLin(pfx ++ "attn.wkv", .{li}, &.{ hd, d }, .mxfp8);
+        try fx.putLin(pfx ++ "attn.wq_a", .{li}, &.{ ql, d }, fx.trunk);
+        try fx.putLin(pfx ++ "attn.wq_b", .{li}, &.{ H * hd, ql }, fx.trunk);
+        try fx.putLin(pfx ++ "attn.wkv", .{li}, &.{ hd, d }, fx.trunk);
         try fx.putLin(pfx ++ "attn.wo_a", .{li}, &.{ og * ol, @divExact(H * hd, og) }, .fp8_exact);
-        try fx.putLin(pfx ++ "attn.wo_b", .{li}, &.{ d, og * ol }, .mxfp8);
+        try fx.putLin(pfx ++ "attn.wo_b", .{li}, &.{ d, og * ol }, fx.trunk);
         try fx.putVec(pfx ++ "attn.attn_sink", .{li}, &.{H}, .float32, 0, 1);
         if (kv_src) {
             try fx.putLin(pfx ++ "attn.compressor.wkv", .{li}, &.{ hd, d }, .bf16);
@@ -330,7 +427,7 @@ pub const Fixture = struct {
             try fx.putVec(pfx ++ "attn.compressor.norm.weight", .{li}, &.{hd}, .bfloat16, 1, 0.1);
         }
         if (ix_src) {
-            try fx.putLin(pfx ++ "attn.indexer.wq_b", .{li}, &.{ ih * ihd, ql }, .mxfp8);
+            try fx.putLin(pfx ++ "attn.indexer.wq_b", .{li}, &.{ ih * ihd, ql }, if (fx.affine_indexer) fx.trunk else .mxfp8);
             try fx.putLin(pfx ++ "attn.indexer.weights_proj", .{li}, &.{ ih, d }, .bf16);
             if (kv_src) {
                 try fx.putLin(pfx ++ "attn.indexer.wk", .{li}, &.{ ihd, hd }, .bf16);
@@ -340,9 +437,10 @@ pub const Fixture = struct {
         try fx.putLin(pfx ++ "ffn.gate", .{li}, &.{ e, d }, .bf16);
         try fx.putVec(pfx ++ "ffn.gate.bias", .{li}, &.{e}, .float32, 0, 0.05);
         try fx.putVec(pfx ++ "ffn.gate.bias_vl", .{li}, &.{e}, .float32, 0, 0.05);
-        try fx.putLin(pfx ++ "ffn.shared_experts.w1", .{li}, &.{ inter, d }, .mxfp8);
-        try fx.putLin(pfx ++ "ffn.shared_experts.w3", .{li}, &.{ inter, d }, .mxfp8);
-        try fx.putLin(pfx ++ "ffn.shared_experts.w2", .{li}, &.{ d, inter }, .mxfp8);
+        const shared: Fmt = if (fx.trunk == .trunk_g64) fx.trunk else .mxfp8;
+        try fx.putLin(pfx ++ "ffn.shared_experts.w1", .{li}, &.{ inter, d }, shared);
+        try fx.putLin(pfx ++ "ffn.shared_experts.w3", .{li}, &.{ inter, d }, shared);
+        try fx.putLin(pfx ++ "ffn.shared_experts.w2", .{li}, &.{ d, inter }, shared);
         // One tensor an expert (the loader stacks them), so a full 384-expert bank never exists in bf16.
         for (0..E) |x| {
             try fx.putLin(pfx ++ "ffn.experts.{d}.w1", .{ li, x }, &.{ inter, d }, if (fp4) .mxfp4 else .{ .affine = gu_bits });
@@ -352,7 +450,7 @@ pub const Fixture = struct {
     }
 };
 
-const Fmt = union(enum) { bf16, fp8_exact, mxfp8, mxfp4, affine: u32 };
+const Fmt = union(enum) { bf16, fp8_exact, mxfp8, mxfp4, affine: u32, trunk_g64: u32 };
 
 pub fn quantize(w: A, gs: c_int, bits: c_int, mode: [*:0]const u8) ![3]A {
     var qv = mlx.mlx_vector_array_new();
@@ -380,6 +478,25 @@ pub fn releaseConfig() !config.Config {
     if (!config.parse(&dir, abi.Str.of(json), .{}, null, false, &p).isOk()) return error.ConfigRefused;
     defer config.freeParsed(&p);
     return config.of(&p).*;
+}
+
+/// Whether `a` and `b` hold the same bits in the same shape and dtype, compared on the GPU.
+pub fn sameWords(a: A, b: A) !bool {
+    if (mlx.mlx_array_dtype(a) != mlx.mlx_array_dtype(b) or !std.mem.eql(c_int, mlx.getShape(a), mlx.getShape(b))) return false;
+    var sc = dsv41.Scope.init(std.testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    const bits: mlx.mlx_dtype = switch (mlx.mlx_array_itemsize(a)) {
+        1 => .uint8,
+        2 => .uint16,
+        4 => .uint32,
+        else => .uint64,
+    };
+    var eq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(eq);
+    try mlx.check(mlx.mlx_array_equal(&eq, try sc.view(a, bits), try sc.view(b, bits), false, mlx.gpuStream()));
+    var same = false;
+    try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+    return same;
 }
 
 test "dsv41 dec fixture: layers 20..25 at the release's shapes build, prefill, and decode one token through today's path" {
@@ -499,12 +616,109 @@ test "dist N-rank: four ranks on a quarter of the heads and experts, summing eac
     }
 }
 
+test "dsv41 dec batch: 1, 2, 5 and 16 states at their own positions decode the logits of a launch a state, bit for bit" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    // One rank's widths, loaded unsplit, so the calls run a single Mac's batched layer: an encoder layer that pools
+    // pairs and indexes them, then two decoder layers at ratio 1, the first a KV, index and candidate source. Eight
+    // experts keep the weights small.
+    const fx = try Fixture.initCedRank(gpa, 2, 8);
+    defer fx.deinit();
+    const m = fx.m;
+    // The load builds the batch's launches on a NAX GPU only. Each call below runs once without them (a launch a
+    // state) and once with them, built here where the load has none, so the bits are checked on every GPU.
+    try std.testing.expectEqual(device.naxAvailable(), m.dec_batch != null);
+    const batch = m.dec_batch orelse try dsv41.DecBatch.build();
+    defer m.dec_batch = batch;
+    try std.testing.expectEqual(device.naxAvailable(), batch.attn != null and m.dec.attn != null);
+    // Each state's prompt length. Some end inside the 128-row window and some past it. One is too short for a
+    // compressed row, some have fewer than 512 of them, and some have 512 picks at both ratios.
+    const lens = [16]usize{ 5, 200, 1100, 40, 131, 600, 1030, 17, 300, 1200, 1, 129, 1050, 90, 520, 1024 };
+    var today: [16]dsv41.State = undefined;
+    var batched: [16]dsv41.State = undefined;
+    var made: usize = 0;
+    defer for (today[0..made], batched[0..made]) |*x, *y| {
+        x.deinit();
+        y.deinit();
+    };
+    for (lens, 0..) |len, k| {
+        const prompt = try gpa.alloc(u32, len);
+        defer gpa.free(prompt);
+        for (prompt, 0..) |*t, i| t.* = @intCast((i * 7919 + 13 + k * 104729) % 1000);
+        today[k] = try dsv41.initState(m, gpa);
+        batched[k] = dsv41.initState(m, gpa) catch |e| {
+            today[k].deinit();
+            return e;
+        };
+        made += 1;
+        for ([_]*dsv41.State{ &today[k], &batched[k] }) |st| _ = mlx.mlx_array_free(try dsv41.extend(m, gpa, st, prompt, .last));
+    }
+    var want_of: [16]*dsv41.State = undefined;
+    var got_of: [16]*dsv41.State = undefined;
+    for (&today, &batched, &want_of, &got_of) |*x, *y, *px, *py| {
+        px.* = x;
+        py.* = y;
+    }
+    const gens: [16]u64 = @splat(0);
+    // Plain steps, one token a state. Each call leaves its states one position on, so the next call reads the rows
+    // this one wrote: a state that moved apart would show in a later call's logits.
+    for ([_]usize{ 16, 5, 2, 1, 16 }, 0..) |n, step| {
+        var ids: [16][1]u32 = undefined;
+        var chunks: [16][]const u32 = undefined;
+        for (ids[0..n], chunks[0..n], 0..) |*id, *ch, k| {
+            id[0] = @intCast((step * 31 + k * 17 + 3) % 1000);
+            ch.* = id;
+        }
+        m.dec_batch = null;
+        const want = try dsv41.extendBatched(m, gpa, want_of[0..n], gens[0..n], chunks[0..n], false);
+        defer _ = mlx.mlx_array_free(want);
+        m.dec_batch = batch;
+        const got = try dsv41.extendBatched(m, gpa, got_of[0..n], gens[0..n], chunks[0..n], false);
+        defer _ = mlx.mlx_array_free(got);
+        m.dec_batch = null;
+        try std.testing.expect(try sameWords(want, got));
+    }
+    // A verify block of three rows a state for four states, two rows of each kept, then a plain step over every state.
+    const blocks = [4][3]u32{ .{ 44, 9, 31 }, .{ 7, 70, 3 }, .{ 50, 51, 52 }, .{ 53, 54, 55 } };
+    var vchunks: [4][]const u32 = undefined;
+    for (&vchunks, &blocks) |*ch, *b| ch.* = b;
+    {
+        m.dec_batch = null;
+        const want = try dsv41.extendBatched(m, gpa, want_of[0..4], gens[0..4], &vchunks, true);
+        defer _ = mlx.mlx_array_free(want);
+        m.dec_batch = batch;
+        const got = try dsv41.extendBatched(m, gpa, got_of[0..4], gens[0..4], &vchunks, true);
+        defer _ = mlx.mlx_array_free(got);
+        m.dec_batch = null;
+        try std.testing.expect(try sameWords(want, got));
+        for (want_of[0..4], got_of[0..4]) |x, y| {
+            try dsv41.finishVerify(m, gpa, x, 2);
+            try dsv41.finishVerify(m, gpa, y, 2);
+            try std.testing.expectEqual(x.n, y.n);
+        }
+    }
+    var ids: [16][1]u32 = undefined;
+    var chunks: [16][]const u32 = undefined;
+    for (&ids, &chunks, 0..) |*id, *ch, k| {
+        id[0] = @intCast((k * 29 + 5) % 1000);
+        ch.* = id;
+    }
+    m.dec_batch = null;
+    const want = try dsv41.extendBatched(m, gpa, &want_of, &gens, &chunks, false);
+    defer _ = mlx.mlx_array_free(want);
+    m.dec_batch = batch;
+    const got = try dsv41.extendBatched(m, gpa, &got_of, &gens, &chunks, false);
+    defer _ = mlx.mlx_array_free(got);
+    m.dec_batch = null;
+    try std.testing.expect(try sameWords(want, got));
+}
+
 test "dsv41 tensor parallel: the ranks on the fused decode kernels decode no further from an f32 model than one model's chain" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
     // A bf16 rounding can flip a near-tie route and move one seed's stream by percents, the chain's too: the bar is the
     // median over seeds.
-    for ([_]usize{ 1, decode.max_rows }) |rows| {
+    for ([_]usize{ 1, decode.max_rows, dsv41.region_rows }) |rows| {
         var tp: [5]f64 = undefined;
         var chain: [5]f64 = undefined;
         for (&tp, &chain, 1..) |*e_tp, *e_chain, seed| {
@@ -525,8 +739,9 @@ test "dsv41 tensor parallel: the ranks on the fused decode kernels decode no fur
             o.fused = true;
             const g = try tpStream(gpa, o, in, 2);
             defer gpa.free(g);
-            if (seed == 1) {
-                // The kernels ran: the ranks on the chain alone land elsewhere.
+            if (seed == 1 and rows <= dsv41.tpMoeRowsWanted()) {
+                // The kernels ran where the group's cap takes the rows (all of them with NAX, 8 without): the ranks on
+                // the chain alone land elsewhere.
                 const g_chain = try tpStream(gpa, base, in, 2);
                 defer gpa.free(g_chain);
                 try std.testing.expect(!std.mem.eql(f32, g, g_chain));

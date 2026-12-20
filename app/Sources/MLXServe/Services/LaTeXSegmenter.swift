@@ -1,7 +1,6 @@
 import Foundation
 
-/// Separates TeX from assistant prose without interpreting it. Rendering is
-/// intentionally delegated to SwaTex; this type only owns delimiter safety.
+/// Separates TeX from assistant prose without interpreting it.
 enum LaTeXSegmenter {
     enum Segment: Equatable, Sendable {
         case text(String)
@@ -13,7 +12,7 @@ enum LaTeXSegmenter {
     /// typesetter. Oversized and incomplete expressions remain literal text.
     static let maximumFormulaLength = 16_384
 
-    private static let displayEnvironments: Set<String> = [
+    static let displayEnvironments: Set<String> = [
         "align", "align*", "aligned", "array", "bmatrix", "cases",
         "equation", "equation*", "gather", "gather*", "matrix",
         "multline", "multline*", "pmatrix", "smallmatrix", "split",

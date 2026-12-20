@@ -1,6 +1,7 @@
 #!/bin/bash
 # test_model_fallback_log.sh — a request naming a model id the server does not hold is served by the default, and the
-# server says so: one `[router] unknown model "<id>" -> default <id>` line and `mlx_serve:model_fallback_total` moves.
+# server says so: one `[router] unknown model "<id>" -> default <id>` info line per id (repeats log at debug) and
+# `mlx_serve:model_fallback_total` counts every request.
 # The default's own spellings (its id, an omitted `model`, "mlx-serve") are not fallbacks and move nothing.
 #
 #   ./tests/test_model_fallback_log.sh [port]        (TEST_MODEL=<dir> to pick the checkpoint)
@@ -43,10 +44,11 @@ check "the default's own spellings are not fallbacks" "$(fallbacks)" 0
 check "chat naming no-such-model-xyz -> 200 (served by the default)" "$(chat '"model":"no-such-model-xyz",')" 200
 check "/api/chat naming retired-model -> 200" \
     "$(post /api/chat '{"model":"retired-model","messages":[{"role":"user","content":"hi"}],"stream":false,"options":{"num_predict":1}}')" 200
-check "counter counts both fallbacks" "$(fallbacks)" 2
+check "a repeat of no-such-model-xyz -> 200" "$(chat '"model":"no-such-model-xyz",')" 200
+check "counter counts every fallback, repeats included" "$(fallbacks)" 3
 check "an unknown id on a route that does not exist -> 404" "$(post /v1/load '{"model":"no-such-model-xyz"}')" 404
-check "the 404 is not a fallback" "$(fallbacks)" 2
-check "log names the requested id, the default and the route" \
+check "the 404 is not a fallback" "$(fallbacks)" 3
+check "log names the requested id, the default and the route, once per id at info" \
     "$(grep -c "\[router\] unknown model \"no-such-model-xyz\" -> default $ID (POST /v1/chat/completions)" "$LOG")" 1
 check "log line for the Ollama route" "$(grep -c "\[router\] unknown model \"retired-model\" -> default $ID (POST /api/chat)" "$LOG")" 1
 

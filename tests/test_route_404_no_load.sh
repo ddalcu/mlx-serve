@@ -88,9 +88,14 @@ STATE=$(state_of)
 CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/v1/models")
 [ "$CODE" = "200" ] && run_test "GET /v1/models still 200" PASS "" \
                     || run_test "GET /v1/models still 200" FAIL "got $CODE"
-CODE=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/props")
-[ "$CODE" = "200" ] && run_test "GET /props still 200 with no default model" PASS "" \
-                    || run_test "GET /props still 200 with no default model" FAIL "got $CODE"
+CODE=$(curl -s -o /tmp/props-nomodel.json -w '%{http_code}' "$BASE/props")
+[ "$CODE" = "200" ] && jq -e '.settings != null and (.settings.ctx_size | type == "number") and (.settings.request_timeout_sec | type == "number") and (.settings.sampling_defaults | type == "object") and .batching.reason == "no_model"' /tmp/props-nomodel.json >/dev/null 2>&1 \
+                    && run_test "GET /props still 200 with settings before any model loads" PASS "" \
+                    || run_test "GET /props still 200 with settings before any model loads" FAIL "got $CODE"
+CODE=$(curl -s -o /tmp/openapi-body.json -w '%{http_code}' "$BASE/openapi.json")
+[ "$CODE" = "200" ] && jq -e '.openapi == "3.1.0" and .paths["/v1/chat/completions"] != null and .paths["/props"] != null and .paths["/openapi.json"] != null' /tmp/openapi-body.json >/dev/null 2>&1 \
+                    && run_test "GET /openapi.json -> 200 OpenAPI 3.1.0" PASS "" \
+                    || run_test "GET /openapi.json -> 200 OpenAPI 3.1.0" FAIL "got $CODE"
 
 echo ""
 echo "=== Result: $PASS/$TOTAL passed ==="

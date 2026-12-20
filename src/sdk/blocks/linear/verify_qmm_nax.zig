@@ -95,7 +95,7 @@ pub const VQMM_NAX_HEADER: [:0]const u8 = kernelSource("kernels/linear/vqmm_nax_
 /// dequants ONE output column's 16 K-values from MLX's packed byte stream per
 /// iteration); matmul2d (16x32x16 multiply_accumulate, execution_simdgroup)
 /// multiplies the row-padded activation tile against it into a cooperative
-/// fp32 accumulator; after the K loop the 8 partial C tiles reduce across
+/// fp32 accumulator; after the K loop the partial C tiles reduce across
 /// the threadgroup. T/GS/KCONST arrive as template args (MLX name-mangles
 /// template values into the host_name, so one kernel object serves every
 /// specialization — the GDN Dk/Dv precedent).
@@ -170,12 +170,17 @@ pub fn naxSliceRows(s: mlx.mlx_stream, y16: mlx.mlx_array, m: c_int, tile: c_int
     return ym;
 }
 
+// Match the two contiguous K partitions of MLX's 8-bit shared down projection.
+pub fn naxGroups(bits: u32, k: c_int, n: c_int) c_int {
+    return if (bits == 8 and k == 512 and n == 2048) 2 else 8;
+}
+
 const VqmmNaxKey = struct { tile: c_int, k: c_int, n: c_int, gs: u32, bits: u32, dtype: mlx.mlx_dtype };
 var vqmm_nax_cfgs = KernelCfgCache(VqmmNaxKey, 1, 64){};
 
 /// Run the NAX m16 tile: pad the activations to the fixed [16, K] tile
 /// ("weight streaming dominates so padded rows are nearly free" — the
-/// source ledger), grid (256, N/32), slice y back to the caller's M rows.
+/// source ledger), grid (32 * groups, N/32), slice y back to the caller's M rows.
 pub fn runVerifyQmmNax(
     s: mlx.mlx_stream,
     x: mlx.mlx_array,
@@ -206,8 +211,10 @@ pub fn runVerifyQmmNax(
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
         const y_shape = [_]c_int{ tile, N };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &y_shape, 2, xd));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 256, @divExact(N, 32), 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+        const groups = naxGroups(bits, K, N);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NSG", groups));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32 * groups, @divExact(N, 32), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32 * groups, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", xd));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BITS", @intCast(bits)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GS", @intCast(group_size)));

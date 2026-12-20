@@ -437,7 +437,7 @@ const Gather = struct {
             sg.int("NSPLIT", 4);
             var srig = metal.Rig.init(self.rig.a);
             defer srig.deinit();
-            try srig.launch(&range_launch, sg, self.args[0..self.n_args]);
+            try srig.launch(if (self.two_seg) &range_launch_2seg else &range_launch, sg, self.args[0..self.n_args]);
             const comb_ins = [_]mlx.mlx_array{ srig.output(0), srig.output(1) };
             try self.rig.launch(self.launch, self.geometry(self.shape).?, &comb_ins);
             return;
@@ -617,7 +617,6 @@ const served: []const Shape = &.{ .{ .rows = 8, .n = 2100, .k = 512 }, .{ .rows 
 const pair_served: []const Shape = &.{ .{ .rows = 16, .n = 2100, .k = 512 }, .{ .rows = 16, .n = 700, .k = 512 }, .{ .rows = 17, .n = 2100, .k = 512 }, .{ .rows = 17, .n = 8192, .k = 512 } };
 
 const inf_nan: spec.Known = .{ .gate = .nonfinite, .finding = "P reaches the tensor unit as two half pieces summing to it; a weight exact in half leaves a zero second piece, and zero times an infinite value is NaN: an infinite value comes out NaN where float64 gives the infinity" };
-const pair_inf_nan: spec.Known = .{ .gate = .nonfinite, .finding = "PAIR walks the union of two tokens' block lists and masks the peer's exclusive keys with weight 0: when a peer's exclusive V entry is infinite, 0 * inf produces NaN where float64 skips it" };
 
 /// Flash Next's 24 query heads and Qwen4's 16, each over 2 kv heads; the stock kernel pairs Qwen4's.
 const cases = [_]struct { hq: usize, arm: Arm }{
@@ -638,6 +637,14 @@ const range_launch: metal.Launch = .{
     .tg_bytes = gather.qsa_nax_pair_tg_bytes,
     .offline = false,
     .min_gen = 17,
+};
+
+const range_launch_2seg: metal.Launch = blk: {
+    var launch = range_launch;
+    launch.name = "msv_qsa_nax_range_2seg";
+    launch.inputs = &.{ "q", "pk", "pv", "k", "v", "scl", "blocks" };
+    launch.header = gather.QSA_NAX_RANGE_2SEG_HEADER;
+    break :blk launch;
 };
 
 const range_combine_launch: metal.Launch = .{
@@ -673,6 +680,33 @@ const range_combine_bad_launch: metal.Launch = .{
 
 const range_served: []const Shape = &.{ .{ .rows = 16, .n = 2100, .k = 512 }, .{ .rows = 17, .n = 8192, .k = 512 } };
 
+fn registerRange(set: *kc.Set) !void {
+    for ([_]bool{ false, true }) |two_seg| {
+        var k = Gather.init(set.a, .range, 16);
+        k.two_seg = two_seg;
+        try set.add(Gather, k, .{
+            .name = if (two_seg) "qsa_nax_range_2seg bf16, 16 heads (shared-prefix QSA prefill, NAX)" else "qsa_nax_range bf16, 16 heads (SLC range-sliced QSA prefill, NAX)",
+            .accum = .f32,
+            .depth = depth,
+            .ops = 3,
+            .out = .bf16,
+            .served = range_served,
+            .known = inf_nan,
+            .nax = true,
+        }, null);
+    }
+    try set.add(Gather, .init(set.a, .range_bad, 16), .{
+        .name = "control: qsa_nax_range_combine dropping last slice",
+        .accum = .f32,
+        .depth = depth,
+        .ops = 3,
+        .out = .bf16,
+        .served = &.{.{ .rows = 16, .n = 8192, .k = 512 }},
+        .known = inf_nan,
+        .nax = true,
+    }, .shapes);
+}
+
 pub fn register(set: *kc.Set) !void {
     inline for (cases) |c| {
         const is_nax = c.arm == .nax;
@@ -693,26 +727,7 @@ pub fn register(set: *kc.Set) !void {
             .nax = is_nax,
         }, null);
     }
-    try set.add(Gather, .init(set.a, .range, 16), .{
-        .name = "qsa_nax_range bf16, 16 heads (SLC range-sliced QSA prefill, NAX)",
-        .accum = .f32,
-        .depth = depth,
-        .ops = 3,
-        .out = .bf16,
-        .served = range_served,
-        .known = inf_nan,
-        .nax = true,
-    }, null);
-    try set.add(Gather, .init(set.a, .range_bad, 16), .{
-        .name = "control: qsa_nax_range_combine dropping last slice",
-        .accum = .f32,
-        .depth = depth,
-        .ops = 3,
-        .out = .bf16,
-        .served = &.{.{ .rows = 16, .n = 8192, .k = 512 }},
-        .known = inf_nan,
-        .nax = true,
-    }, .shapes);
+    try registerRange(set);
     inline for ([_]struct { hq: usize, arm: Arm }{
         .{ .hq = 16, .arm = .stock },
         .{ .hq = 16, .arm = .pair },
@@ -731,7 +746,7 @@ pub fn register(set: *kc.Set) !void {
             .ops = 2,
             .out = .bf16,
             .served = if (c.arm == .stock) served else pair_served,
-            .known = if (is_nax) inf_nan else if (c.arm == .pair) pair_inf_nan else null,
+            .known = if (is_nax) inf_nan else null,
             .nax = is_nax,
         }, null);
     }
@@ -745,45 +760,29 @@ test "kernel contract qwen4_exp: qsa_nax_range passes device gates, catches cont
     const a = std.testing.allocator;
     var set = kc.Set.init(a);
     defer set.deinit();
-    try set.add(Gather, .init(a, .range, 16), .{
-        .name = "qsa_nax_range bf16, 16 heads (SLC range-sliced QSA prefill, NAX)",
-        .accum = .f32,
-        .depth = depth,
-        .ops = 3,
-        .out = .bf16,
-        .served = range_served,
-        .known = inf_nan,
-        .nax = true,
-    }, null);
-    try set.add(Gather, .init(a, .range_bad, 16), .{
-        .name = "control: qsa_nax_range_combine dropping last slice",
-        .accum = .f32,
-        .depth = depth,
-        .ops = 3,
-        .out = .bf16,
-        .served = &.{.{ .rows = 16, .n = 8192, .k = 512 }},
-        .known = inf_nan,
-        .nax = true,
-    }, .shapes);
+    try registerRange(&set);
     var tally = kc.gates.Tally{};
     try kc.gates.runAll(a, set.kernels.items, 0x51C_0004, &tally);
-    try std.testing.expectEqual(@as(usize, 1), tally.passed);
+    try std.testing.expectEqual(@as(usize, 2), tally.passed);
     try std.testing.expectEqual(@as(usize, 1), tally.caught);
     try std.testing.expectEqual(@as(usize, 0), tally.problems());
 
     // Byte-for-byte wrapper drift guard against gather.qsaNaxRangeSplit.
-    var k = Gather.init(a, .range, 16);
-    defer k.deinit();
-    for (range_served) |shape| {
-        try std.testing.expect(try k.prepare(shape, .random, 9));
-        try k.run();
-        const ours = try a.dupe(u8, k.rig.outputBytes());
-        defer a.free(ours);
-        const qs = mlx.getShape(k.args[0]);
-        const theirs_arr = try gather.qsaNaxRangeSplit(k.rig.stream(), k.args[0], k.args[1], k.args[2], k.args[3], k.args[4], qs, HK, 8, 4);
-        defer _ = mlx.mlx_array_free(theirs_arr);
-        const theirs = try k.rig.bytesOf(&.{theirs_arr});
-        try std.testing.expectEqualSlices(u8, theirs, ours);
+    for ([_]bool{ false, true }) |two_seg| {
+        var k = Gather.init(a, .range, 16);
+        defer k.deinit();
+        k.two_seg = two_seg;
+        for (range_served) |shape| {
+            try std.testing.expect(try k.prepare(shape, .random, 9));
+            try k.run();
+            const ours = try a.dupe(u8, k.rig.outputBytes());
+            defer a.free(ours);
+            const qs = mlx.getShape(k.args[0]);
+            const theirs_arr = try gather.qsaNaxRangeSplit(k.rig.stream(), k.args[0..k.n_args], qs, HK, 8, 4);
+            defer _ = mlx.mlx_array_free(theirs_arr);
+            const theirs = try k.rig.bytesOf(&.{theirs_arr});
+            try std.testing.expectEqualSlices(u8, theirs, ours);
+        }
     }
 }
 

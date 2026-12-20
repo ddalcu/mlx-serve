@@ -2,13 +2,18 @@
 // Ported from oMLX (jundot/omlx) omlx/patches/m5_gather_qmm_nax.py @ d6b2b92.
 const std = @import("std");
 const env = @import("../../../env.zig");
-const kernelSource = @import("../../../mlx/kernels.zig").source;
+const kernel_text = @import("../../../mlx/kernels.zig");
+const kernelSource = kernel_text.source;
 const mlx = @import("../../../mlx/ffi.zig");
+const device_mod = @import("../../../mlx/device.zig");
 const log = @import("../../util/log.zig");
 const fp4 = @import("../../quant/fp4.zig");
 
 /// The gathers' shared header, after the one fp4 scale decode its `Fp4Q` reads.
 pub const NAX_HEADER = fp4.SCALE_HEADER ++ kernelSource("kernels/moe/gather_qmm_nax_header.metal");
+/// The integer scan also feeds portable decode kernels on pre-NAX GPUs.
+pub const SCAN_HEADER = "#define MLXSERVE_TILE_SCAN_ONLY\n" ++ kernelSource("kernels/moe/gather_qmm_nax_header.metal") ++ "\n" ++ kernel_text.tg1024_header;
+pub const SCAN_SOURCE = kernelSource("kernels/moe/gather_qmm_nax_scan.metal") ++ kernel_text.tg1024_tail;
 
 pub const Plan = struct { sched: enum { seg, db }, bm: c_int, bk: c_int, gx: c_int, pad: c_int };
 /// `mx`: an FP4 bank (uint8 scales, no biases: e8m0 per 32 for MXFP4, e4m3 per 16 for NVFP4) instead of affine.
@@ -88,7 +93,7 @@ fn kernel(scan: bool) !mlx.mlx_fast_metal_kernel {
     const out_vec = if (scan) mlx.mlx_vector_string_new_data(&out_names_scan, out_names_scan.len) else mlx.mlx_vector_string_new_data(&out_names_mm, out_names_mm.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
     const value = if (scan)
-        mlx.mlx_fast_metal_kernel_new("msv_gqmm_tile_scan", in_vec, out_vec, kernelSource("kernels/moe/gather_qmm_nax_scan.metal"), NAX_HEADER, true, false)
+        mlx.mlx_fast_metal_kernel_new("msv_gqmm_tile_scan", in_vec, out_vec, SCAN_SOURCE, SCAN_HEADER, true, false)
     else
         mlx.mlx_fast_metal_kernel_new("msv_gqmm_affine", in_vec, out_vec, kernelSource("kernels/moe/gather_qmm_nax.metal"), NAX_HEADER, true, false);
     if (value.ctx == null) return error.MetalKernelCompileFailed;
@@ -151,8 +156,11 @@ pub fn scanTiles(idx: mlx.mlx_array, m: c_int, e: c_int, bm: c_int, s: mlx.mlx_s
     return .{ .tiles = tiles, .count = try outputAt(outs, 1), .max_tiles = max_tiles };
 }
 
-/// Caller frees the config.
+var mm_configs = @import("../../../mlx/kernel_cache.zig").QsaCfgCache(MmKey, 1){};
+
+/// Gate/up and down alternate every layer. Borrow until the next launch.
 fn mmConfig(key: MmKey) !mlx.mlx_fast_metal_kernel_config {
+    if (mm_configs.get(key)) |hit| return hit[0];
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const shape = [_]c_int{ key.rows, 1, key.n };
@@ -178,6 +186,7 @@ fn mmConfig(key: MmKey) !mlx.mlx_fast_metal_kernel_config {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ESC", @intCast(key.esc)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "WEIGHTED", key.weighted));
     }
+    mm_configs.put(key, .{cfg});
     return cfg;
 }
 
@@ -252,7 +261,6 @@ fn launchMappedWithTiles(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_ar
     // An absent scale binds the sigmoid table (a bf16 array past `constant`'s size); ESC keeps it unread.
     const inputs = [_]mlx.mlx_array{ x, w, sc, biasArg(bi), pw, ps, biasArg(pb), t.tiles, t.count, params, sigtab, row_map, esc.gate orelse sigtab, esc.up orelse sigtab, wtArg(row_wt) };
     const cfg = try mmConfig(.{ .rows = m, .n = n, .k = k, .max_tiles = t.max_tiles, .plan = p, .bits = bits, .group = group, .mx = mx, .mapped = true, .paired = pair != null, .limit = if (pair) |v| v.limit else 0, .esc = esc.bits(), .weighted = row_wt.ctx != null });
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     return applyOne(try mapKernel(pair != null), &inputs, cfg, s);
 }
 
@@ -294,7 +302,6 @@ fn launchWithTiles(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ml
     defer _ = mlx.mlx_array_free(params);
     const inputs = [_]mlx.mlx_array{ x, w, sc, biasArg(bi), t.tiles, t.count, params };
     const cfg = try mmConfig(.{ .rows = m, .n = n, .k = k, .max_tiles = t.max_tiles, .plan = p, .bits = bits, .group = group, .mx = mx });
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     return applyOne(try kernel(false), &inputs, cfg, s);
 }
 
@@ -596,20 +603,26 @@ fn mappedKey(x: mlx.mlx_array, w: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, 
 }
 
 pub fn sortedGatherMapped(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return sortedGatherMappedAt(x, row_map, w, sc, bi, idx, bits, group, mx, nax_available, false, s);
+    return sortedGatherMappedAt(x, row_map, w, sc, bi, idx, null, 0, bits, group, mx, nax_available, false, s);
 }
 
 /// `sortedGatherMapped` for a prompt's rows (`sortedGatherPrompt`).
 pub fn sortedGatherMappedPrompt(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return sortedGatherMappedAt(x, row_map, w, sc, bi, idx, bits, group, mx, nax_available, true, s);
+    return sortedGatherMappedAt(x, row_map, w, sc, bi, idx, null, 0, bits, group, mx, nax_available, true, s);
 }
 
-fn sortedGatherMappedAt(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, nax_available: bool, prompt: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
+/// `sortedGatherMappedPrompt` reusing pre-scanned expert tiles when `pre_tiles` matches the chosen `plan.bm`.
+pub fn sortedGatherMappedPromptWithTiles(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, pre_bm: c_int, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
+    return sortedGatherMappedAt(x, row_map, w, sc, bi, idx, pre_tiles, pre_bm, bits, group, mx, nax_available, true, s);
+}
+
+fn sortedGatherMappedAt(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, pre_bm: c_int, bits: u32, group: u32, mx: bool, nax_available: bool, prompt: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (!nax_available or !mlx.streamIsGpu(s)) return null;
     if (!supported(x, w, sc, bi, idx, bits, group, mx, row_map, prompt)) return null;
     const key = mappedKey(x, w, idx, bits, group, mx, false);
     if (!armed(key, s) or !armedMapped(key, false, false, s)) return null;
-    const out = try launchMapped(x, row_map, w, sc, bi, idx, null, bits, group, mx, key.plan, s);
+    const use_tiles = if (pre_tiles != null and pre_bm == key.plan.bm) pre_tiles else null;
+    const out = try launchMappedWithTiles(x, row_map, w, sc, bi, idx, null, use_tiles, bits, group, mx, key.plan, s);
     if (!mapped_engaged_logged) {
         mapped_engaged_logged = true;
         log.info("[gather-nax] row map engaged: M={d} E={d} N={d} K={d} {s}\n", .{ mlx.getShape(idx)[0], mlx.getShape(w)[0], mlx.getShape(w)[1], mlx.getShape(x)[2], modeName(mx, group) });
@@ -694,8 +707,8 @@ fn sortedGateUpFusedWithWt(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_
     const xs = mlx.getShape(x);
     if (@rem(ws[1], 64) != 0) return null;
     const n = @divExact(ws[1], 2);
-    const p = plan(mlx.getShape(idx)[0], ws[0], xs[2], n, true);
     const weighted = row_wt != null;
+    const p = fusedPlan(mlx.getShape(idx)[0], ws[0], xs[2], n, bits, group, weighted, device_mod.device());
     const key: CanaryKey = .{ .plan = p, .bits = bits, .group = group, .align_n = @rem(n, 64) == 0, .align_k = @rem(xs[2], p.bk) == 0, .mx = mx };
     if (!armed(key, s) or !armedMapped(key, false, false, s) or !armedMapped(key, true, weighted, s)) return null;
     const out = try launchMapped(x, row_map, w, sc, bi, idx, .{ .w = w, .sc = sc, .bi = bi, .sigtab = sigtab, .row_wt = row_wt orelse .{ .ctx = null }, .limit = limit, .up_off = n }, bits, group, mx, p, s);
@@ -704,6 +717,47 @@ fn sortedGateUpFusedWithWt(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_
         log.info("[gather-nax] paired SwiGLU engaged (fused bank): M={d} E={d} N={d} K={d}\n", .{ mlx.getShape(idx)[0], ws[0], n, xs[2] });
     }
     return out;
+}
+
+fn fusedPlan(rows: c_int, experts: c_int, k: c_int, n: c_int, bits: u32, group: u32, weighted: bool, dev: device_mod.Device) Plan {
+    if (weighted and experts == 384 and k == 5120 and n == 2304 and
+        (bits == 2 or bits == 3) and (group == 64 or group == 128) and dev.gen == 17 and dev.dies == 2)
+    {
+        if (rows == 3328 * 6 or rows == 4096 * 6)
+            return .{ .sched = .seg, .bm = 96, .bk = 128, .gx = 32, .pad = 0 };
+        if (rows == 8192 * 6)
+            return .{ .sched = .seg, .bm = if (bits == 2) 128 else 160, .bk = 128, .gx = 32, .pad = if (bits == 3 and group == 128) 8192 else 0 };
+        const tail: c_int = if (bits == 3) 640 else 512;
+        if (rows >= 256 * 6 and rows <= tail * 6)
+            return .{ .sched = .db, .bm = 32, .bk = 64, .gx = 32, .pad = 0 };
+    }
+    return plan(rows, experts, k, n, true);
+}
+
+test "segmented NAX weighted affine gate/up on M5 Ultra" {
+    const ultra: device_mod.Device = .{ .gen = 17, .dies = 2, .nax = true };
+    const rows = 4096 * 6;
+    const old = plan(rows, 384, 5120, 2304, true);
+    for ([_]u32{ 2, 3 }) |bits| for ([_]u32{ 64, 128 }) |group| {
+        try std.testing.expectEqualDeep(Plan{ .sched = .seg, .bm = 96, .bk = 128, .gx = 32, .pad = 0 }, fusedPlan(3328 * 6, 384, 5120, 2304, bits, group, true, ultra));
+        try std.testing.expectEqualDeep(Plan{ .sched = .seg, .bm = 96, .bk = 128, .gx = 32, .pad = 0 }, fusedPlan(rows, 384, 5120, 2304, bits, group, true, ultra));
+        const full = switch (bits) {
+            2 => Plan{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 0 },
+            else => Plan{ .sched = .seg, .bm = 160, .bk = 128, .gx = 32, .pad = if (group == 128) 8192 else 0 },
+        };
+        try std.testing.expectEqualDeep(full, fusedPlan(rows * 2, 384, 5120, 2304, bits, group, true, ultra));
+        for ([_]c_int{ 256, 468, 512 }) |m|
+            try std.testing.expectEqualDeep(Plan{ .sched = .db, .bm = 32, .bk = 64, .gx = 32, .pad = 0 }, fusedPlan(m * 6, 384, 5120, 2304, bits, group, true, ultra));
+        for ([_]c_int{ 596, 597, 640 }) |m| {
+            const expected = if (bits == 3) Plan{ .sched = .db, .bm = 32, .bk = 64, .gx = 32, .pad = 0 } else plan(m * 6, 384, 5120, 2304, true);
+            try std.testing.expectEqualDeep(expected, fusedPlan(m * 6, 384, 5120, 2304, bits, group, true, ultra));
+        }
+        for ([_]c_int{ 128, 641, 2048, 3327, 3329, 8191 }) |m|
+            try std.testing.expectEqualDeep(plan(m * 6, 384, 5120, 2304, true), fusedPlan(m * 6, 384, 5120, 2304, bits, group, true, ultra));
+    };
+    try std.testing.expectEqualDeep(old, fusedPlan(rows, 384, 5120, 2304, 3, 64, true, .{ .gen = 17, .nax = true }));
+    try std.testing.expectEqualDeep(old, fusedPlan(rows, 384, 5120, 2304, 4, 64, true, ultra));
+    try std.testing.expectEqualDeep(old, fusedPlan(rows, 384, 5120, 2304, 2, 64, false, ultra));
 }
 
 fn requireNax() !void {
@@ -883,6 +937,15 @@ fn randomBank(experts: c_int, n: c_int, k: c_int, bits: u32, group: u32, mx: boo
     const bi: mlx.mlx_array = if (mx) .{ .ctx = null } else try outputAt(q, 2);
     for ([_]mlx.mlx_array{ w, sc, bi }) |a| if (a.ctx != null) try mlx.check(mlx.mlx_array_eval(a));
     return .{ .w = w, .sc = sc, .bi = bi, .key = key };
+}
+
+test "dsv41 prefill segmented NAX sorted gather matches stock on ragged low-bit banks" {
+    try requireNax();
+    if (mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    for ([_]u32{ 2, 3 }) |bits| for ([_]u32{ 64, 128 }) |group| {
+        try testCase(257, 16, 128, 512, bits, group, false, s);
+    };
 }
 
 test "segmented NAX sorted gather matches stock across Flash Next and quantization shapes" {
@@ -1480,13 +1543,13 @@ test "segmented NAX sorted gather: weighted paired SwiGLU matches unweighted tim
 
 /// `a` and `b` interleaved per rep after one warm run each: per-arm medians of the wall
 /// time of the build plus the eval of what it returns.
-fn abMedianMs(reps: comptime_int, ctx: BenchArm, a: BenchBuild, b: BenchBuild) ![2]f64 {
+fn abMedianMs(reps: comptime_int, ctx: [2]BenchArm, a: BenchBuild, b: BenchBuild) ![2]f64 {
     const io = std.Io.Threaded.global_single_threaded.io();
     var laps: [2][reps]u64 = undefined;
     for (0..reps + 1) |i| {
         for ([_]BenchBuild{ a, b }, 0..) |build, arm| {
             const mark = std.Io.Timestamp.now(io, .boot);
-            const out = try build(ctx);
+            const out = try build(ctx[arm]);
             defer _ = mlx.mlx_array_free(out);
             try mlx.check(mlx.mlx_array_eval(out));
             if (i > 0) laps[arm][i - 1] = @intCast(mark.untilNow(io, .boot).nanoseconds);
@@ -1501,7 +1564,7 @@ fn abMedianMs(reps: comptime_int, ctx: BenchArm, a: BenchBuild, b: BenchBuild) !
 }
 
 const BenchBuild = *const fn (BenchArm) anyerror!mlx.mlx_array;
-const BenchArm = struct { x: mlx.mlx_array, bank: Bank, up: ?Bank = null, row_map: mlx.mlx_array = .{ .ctx = null }, sigtab: mlx.mlx_array = .{ .ctx = null }, ids: mlx.mlx_array, plan: Plan, bits: u32, group: u32, mx: bool, s: mlx.mlx_stream };
+const BenchArm = struct { x: mlx.mlx_array, bank: Bank, up: ?Bank = null, row_map: mlx.mlx_array = .{ .ctx = null }, sigtab: mlx.mlx_array = .{ .ctx = null }, ids: mlx.mlx_array, plan: Plan, bits: u32, group: u32, mx: bool, s: mlx.mlx_stream, row_wt: mlx.mlx_array = .{ .ctx = null } };
 
 fn benchStock(c: BenchArm) anyerror!mlx.mlx_array {
     return stockGather(c.x, c.bank.w, c.bank.sc, c.bank.bi, c.ids, c.bits, c.group, c.mx, c.s);
@@ -1557,7 +1620,7 @@ fn benchPlans(buf: *[32]Plan, rows: c_int, experts: c_int, k: c_int, n: c_int, p
 }
 
 test "segmented NAX sorted gather µbench vs stock at 8192-token chunks (diag gqmm-ubench, gqmm-ubench=sweep)" {
-    if (env.get(.GQMM_UBENCH) == null) return error.SkipZigTest;
+    if (std.mem.eql(u8, env.span(.GQMM_UBENCH) orelse return error.SkipZigTest, "dsv41")) return error.SkipZigTest;
     try requireNax();
     errdefer dropOwnLatch();
     const s = mlx.gpuStream();
@@ -1607,7 +1670,7 @@ test "segmented NAX sorted gather µbench vs stock at 8192-token chunks (diag gq
             const arm: BenchArm = .{ .x = x, .bank = bank, .up = up, .row_map = row_map, .sigtab = sigtab, .ids = ids, .plan = p, .bits = shape.bits, .group = shape.group, .mx = shape.mx, .s = s };
             const stock_build: BenchBuild = if (shape.paired) benchStockGateUp else benchStock;
             const port_build: BenchBuild = if (shape.paired) benchPortGateUp else benchPort;
-            const ms = try abMedianMs(5, arm, stock_build, port_build);
+            const ms = try abMedianMs(5, .{ arm, arm }, stock_build, port_build);
             const ref = try stock_build(arm);
             defer _ = mlx.mlx_array_free(ref);
             const got = try port_build(arm);
@@ -1615,6 +1678,80 @@ test "segmented NAX sorted gather µbench vs stock at 8192-token chunks (diag gq
             std.debug.print("[gqmm-ubench] {s} M={d}: stock {d:.2} ms, port {d:.2} ms = {d:.3}x ({s} bm={d} bk={d} gx={d} pad={d}, {s})\n", .{ shape.name, rows, ms[0], ms[1], ms[0] / ms[1], @tagName(p.sched), p.bm, p.bk, p.gx, p.pad, if (try arraysEqual(got, ref, s)) @as([]const u8, "bit-equal") else "DIFFERS" });
         }
     }
+}
+
+fn benchWeighted(c: BenchArm) anyerror!mlx.mlx_array {
+    const b = c.bank;
+    return launchMapped(c.x, c.row_map, b.w, b.sc, b.bi, c.ids, .{ .w = b.w, .sc = b.sc, .bi = b.bi, .sigtab = c.sigtab, .up_off = 2304, .limit = 10, .row_wt = c.row_wt }, c.bits, c.group, false, c.plan, c.s);
+}
+
+test "segmented NAX dsv41 prefill tile benchmark (diag gqmm-ubench=dsv41)" {
+    if (!std.mem.eql(u8, env.span(.GQMM_UBENCH) orelse "", "dsv41")) return error.SkipZigTest;
+    try requireNax();
+    if (mlx.virtualGpu()) return error.SkipZigTest;
+    errdefer dropOwnLatch();
+    const s = mlx.gpuStream();
+    const sigtab = try @import("../hc/hc_prefill.zig").sigmoidTable(s);
+    const experts = 384;
+    for ([_]u32{ 2, 3 }) |bits| for ([_]u32{ 64, 128 }) |group| for ([_]bool{ true, false }) |paired| {
+        const k: c_int = if (paired) 5120 else 2304;
+        const n: c_int = if (paired) 2304 else 5120;
+        const width = if (paired) n * 2 else n;
+        // Generate the packed bank directly to avoid a temporary 18 GB bf16 tensor.
+        var b: Bank = .{ .w = mlx.mlx_array_new(), .sc = mlx.mlx_array_new(), .bi = mlx.mlx_array_new(), .key = mlx.mlx_array_new() };
+        defer b.deinit();
+        try mlx.check(mlx.mlx_random_key(&b.key, 42));
+        try mlx.check(mlx.mlx_random_bits(&b.w, &[_]c_int{ experts, width, @divExact(k, 32) * @as(c_int, @intCast(bits)) }, 3, 4, b.key, s));
+        for ([_]*mlx.mlx_array{ &b.sc, &b.bi }, [_]f32{ 0.02, -0.04 }) |a, mu|
+            try mlx.check(mlx.mlx_random_normal(a, &[_]c_int{ experts, width, @divExact(k, @as(c_int, @intCast(group))) }, 3, .bfloat16, mu, 0.01, b.key, s));
+        for ([_]c_int{ 256, 468, 512, 596, 597, 640, 3328, 4096, 8192 }) |tokens| {
+            const rows = tokens * 6;
+            const data = try std.testing.allocator.alloc(u32, @intCast(rows));
+            defer std.testing.allocator.free(data);
+            var rng = std.Random.DefaultPrng.init(42);
+            for (data) |*id| id.* = rng.random().uintLessThan(u32, experts);
+            std.mem.sort(u32, data, {}, std.sort.asc(u32));
+            const ids = mlx.mlx_array_new_data(data.ptr, &[_]c_int{rows}, 1, .uint32);
+            defer _ = mlx.mlx_array_free(ids);
+            for (data, 0..) |*id, i| id.* = @intCast(i * 73 % @as(usize, @intCast(tokens)));
+            const map = mlx.mlx_array_new_data(data.ptr, &[_]c_int{rows}, 1, .uint32);
+            defer _ = mlx.mlx_array_free(map);
+            var wt = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(wt);
+            try mlx.check(mlx.mlx_random_normal(&wt, &[_]c_int{rows}, 1, .float32, 0.2, 0.05, b.key, s));
+            var x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ if (paired) tokens else rows, 1, k }, 3, .bfloat16, 0, 0.5, b.key, s));
+            const build: BenchBuild = if (paired) benchWeighted else benchPort;
+            const base: BenchArm = .{ .x = x, .bank = b, .row_map = map, .row_wt = wt, .ids = ids, .sigtab = sigtab, .plan = plan(rows, experts, k, n, paired), .bits = bits, .group = group, .mx = false, .s = s };
+            const ref = try build(base);
+            defer _ = mlx.mlx_array_free(ref);
+            try mlx.check(mlx.mlx_array_eval(ref));
+            if (paired) {
+                const actual = (try sortedGateUpFusedWeighted(x, map, b.w, b.sc, b.bi, ids, sigtab, wt, 10, bits, group, false, true, s)) orelse return error.KernelDeclinedTestShape;
+                defer _ = mlx.mlx_array_free(actual);
+                try expectBitEqual(ref, actual, s);
+            }
+            const chosen = fusedPlan(rows, experts, k, n, bits, group, paired, device_mod.device());
+            const sweep = [_]Plan{
+                .{ .sched = .db, .bm = 64, .bk = 64, .gx = 32, .pad = 0 },
+                .{ .sched = .db, .bm = 96, .bk = 64, .gx = 0, .pad = 0 },
+                .{ .sched = .seg, .bm = 96, .bk = 128, .gx = 32, .pad = 0 },
+                if (paired and tokens == 8192) chosen else .{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 8192 },
+            };
+            const plans: []const Plan = if (tokens < 3328) &.{chosen} else &sweep;
+            for (plans) |p| {
+                if (std.meta.eql(p, base.plan)) continue;
+                var alt = base;
+                alt.plan = p;
+                const ms = try abMedianMs(5, .{ base, alt }, build, build);
+                const got = try build(alt);
+                defer _ = mlx.mlx_array_free(got);
+                try expectBitEqual(ref, got, s);
+                std.debug.print("[dsv41-tiles] {d}b g{d} M={d} {s} base {d:.3} ms {s} bm={d} bk={d} gx={d} {d:.3} ms exact\n", .{ bits, group, tokens, if (paired) "pair" else "down", ms[0], @tagName(p.sched), p.bm, p.bk, p.gx, ms[1] });
+            }
+        }
+    };
 }
 
 test "sortedGateUpPromptWithTiles and sortedGatherPromptWithTiles match separate scans" {
@@ -1651,13 +1788,18 @@ test "sortedGateUpPromptWithTiles and sortedGatherPromptWithTiles match separate
 
     const ref_act = (try sortedGateUpPrompt(x, row_map, gate.w, gate.sc, gate.bi, up.w, up.sc, up.bi, ids, sigtab, 0, 4, 64, false, true, s)) orelse return error.GateUpDeclined;
     defer _ = mlx.mlx_array_free(ref_act);
+    const before_gate = mm_configs.builds;
     const got_act = (try sortedGateUpPromptWithTiles(x, row_map, gate.w, gate.sc, gate.bi, up.w, up.sc, up.bi, ids, sigtab, 0, tiles, p.bm, 4, 64, false, true, s)) orelse return error.GateUpTilesDeclined;
     defer _ = mlx.mlx_array_free(got_act);
     try expectBitEqual(got_act, ref_act, s);
 
+    try std.testing.expect(before_gate > 0);
+    try std.testing.expectEqual(before_gate, mm_configs.builds);
     const ref_down = (try sortedGatherPrompt(ref_act, down.w, down.sc, down.bi, ids, 4, 64, false, true, s)) orelse return error.DownDeclined;
     defer _ = mlx.mlx_array_free(ref_down);
+    const before_down = mm_configs.builds;
     const got_down = (try sortedGatherPromptWithTiles(got_act, down.w, down.sc, down.bi, ids, tiles, p.bm, 4, 64, false, true, s)) orelse return error.DownTilesDeclined;
     defer _ = mlx.mlx_array_free(got_down);
     try expectBitEqual(got_down, ref_down, s);
+    try std.testing.expectEqual(before_down, mm_configs.builds);
 }

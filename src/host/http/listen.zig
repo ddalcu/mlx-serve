@@ -8,7 +8,7 @@ const ModelRegistry = model_registry_mod.ModelRegistry;
 const testing = std.testing;
 
 const Conn = @import("conn.zig").Conn;
-const isRoute = @import("router.zig").isRoute;
+const isRoute = @import("server_root").http_routes.isRoute;
 const readRequest = @import("request.zig").readRequest;
 const loadProgressBody = @import("../api/models.zig").loadProgressBody;
 const sendResponse = @import("respond.zig").sendResponse;

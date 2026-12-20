@@ -2,8 +2,10 @@
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
+const pool = @import("../../../mlx/pool.zig");
 const model_registry_mod = @import("../../../host/registry/registry.zig");
 const log = @import("../../../sdk/util/log.zig");
+const glp = @import("../../../sdk/weights/glp.zig");
 const io_util = @import("../../../sdk/util/io_util.zig");
 const LoadedModel = model_registry_mod.LoadedModel;
 
@@ -35,6 +37,7 @@ fn evictResident(sch: *Scheduler, victims: []const *LoadedModel) void {
         warm_requests.forget(sch, victim);
         cache_budget.persistForUnload(sch, victim, deadline_ms);
         victim.unloadResident();
+        _ = glp.setSettings(victim.path, null);
         sch.registry.mutex.lockUncancelable(sch.io);
         sch.registry.accountEvictedLocked(victim_bytes);
         sch.registry.finalizeEvictionLocked(victim);
@@ -53,6 +56,7 @@ pub fn makeRoomInRam(sch: *Scheduler, keep_id: []const u8, weights: u64) void {
     const room = loadRamRoom() orelse return;
     const need = loadRequirementBytes(weights);
     var victims: [16]*LoadedModel = undefined;
+    sch.registry.refreshKeepResident();
     sch.registry.mutex.lockUncancelable(sch.io);
     const n = sch.registry.planRamEvictionsLocked(keep_id, &victims, room, need);
     sch.registry.mutex.unlock(sch.io);
@@ -83,6 +87,8 @@ pub fn runLoadRequest(sch: *Scheduler, req: *LoadRequest) void {
     // mlx_arrays — same thread-stream invariant as cleanup_queue drain.
     evictResident(sch, req.evict_entries);
     req.evict_entries = &.{};
+    // Return any parked warm SSM pool buffers to the OS before loading another model.
+    if (pool.warmPoolReserveBytes() > 0) _ = mlx.mlx_clear_cache();
 
     // A Neural Engine build runs on its own thread while the GPU keeps serving; an engine plugin's model is its own.
     if (req.gguf == null and !req.ane_declined and aneWanted(req.config, req.ane) and !@import("../../../host/plugins/loader.zig").engineServes(req.model_dir)) {
@@ -204,6 +210,7 @@ pub fn unloadEntry(sch: *Scheduler, entry: *LoadedModel) void {
     warm_requests.forget(sch, entry);
     cache_budget.persistForUnload(sch, entry, cache_budget.unloadPersistDeadline(sch.io));
     entry.unloadResident();
+    _ = glp.setSettings(entry.path, null);
     // unloadResident freed the arrays into MLX's allocator cache — clear it
     // so the unload actually returns the memory to the OS (the whole point
     // of the load→generate→unload flow).

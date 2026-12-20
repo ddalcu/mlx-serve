@@ -38,9 +38,11 @@ const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
 const int8_attn = @import("../../sdk/blocks/dit/int8_attn.zig");
 const h3_glue = @import("glue.zig");
 const h3_split = @import("cluster.zig");
+const row_split = @import("../../sdk/blocks/dit/row_split.zig");
 const h3_vsa = @import("vsa.zig");
 const add_norm = @import("../../sdk/blocks/norms/add_norm.zig");
 const ane = @import("../../sdk/ane/offload.zig");
+const frame_in = @import("../../sdk/media/frame_in.zig");
 const gen_sse = @import("../../sdk/media/progress.zig");
 /// Vision presentation math (grids, adaLN tags, mRoPE), pinned against
 /// ComfyUI's own output by `fixtures/minimax_h3_vision.json`.
@@ -78,9 +80,9 @@ pub const FRAME_RESCALE: f64 = 5.0 / 3.0;
 pub const VISUAL_COND_TIMESTEP: f64 = 0.999;
 pub const AUDIO_COND_TIMESTEP: f64 = 1.0;
 
-pub const CANVAS_MULTIPLE: u32 = 32;
-pub const BASE_SHORT_EDGE: u32 = 768;
-pub const MAX_PIXELS: u32 = 768 * 1344;
+pub const CANVAS_MULTIPLE = geometry.CANVAS_MULTIPLE;
+pub const BASE_SHORT_EDGE = geometry.BASE_SHORT_EDGE;
+pub const MAX_PIXELS = geometry.MAX_PIXELS;
 pub const FPS = geometry.FPS;
 pub const AUDIO_LATENT_FPS = geometry.AUDIO_LATENT_FPS;
 
@@ -95,45 +97,14 @@ pub const PATCH_W = geometry.PATCH_W;
 
 // ── Frame ladder ────────────────────────────────────────────────────────────
 
-/// Snap DOWN to the same ladder, with the model's 5-frame floor. A ref2va
-/// reference video is TRIMMED rather than padded — the reference node drops
-/// frames off the end (`while n % 17 != 5: n -= 1`) because inventing frames
-/// for a reference would condition on content the user never supplied.
-pub fn alignRefFrameCount(n: u32) u32 {
-    if (n < 5) return 0; // below the floor: not a usable reference
-    var v = n;
-    while (v % 17 != 5) v -= 1;
-    return v;
-}
+pub const alignRefFrameCount = geometry.alignRefFrameCount;
+pub const chainTailFrames = geometry.chainTailFrames;
 
 // ── Canvas ──────────────────────────────────────────────────────────────────
 
-pub const Canvas = struct { w: u32, h: u32 };
-
-/// 768-short-edge canvas under the 768*1344 area cap, each axis rounded to 32.
-/// Note this UPSCALES a small input (640x480 -> 1024x768): it normalizes to the
-/// model's native short edge. Applied to ref2va REFERENCE videos only — the
-/// target canvas comes straight from the request.
-pub fn adaptCanvas(w: u32, h: u32) Canvas {
-    const fw: f64 = @floatFromInt(w);
-    const fh: f64 = @floatFromInt(h);
-    const ratio = fw / fh;
-    const base: f64 = @floatFromInt(BASE_SHORT_EDGE);
-    var nom_w: f64 = if (ratio >= 1.0) base * ratio else base;
-    var nom_h: f64 = if (ratio >= 1.0) base else base / ratio;
-
-    const cap: f64 = @floatFromInt(MAX_PIXELS);
-    if (nom_w * nom_h > cap) {
-        const s = @sqrt(cap / (nom_w * nom_h));
-        nom_w *= s;
-        nom_h *= s;
-    }
-    const m: f64 = @floatFromInt(CANVAS_MULTIPLE);
-    return .{
-        .w = @max(CANVAS_MULTIPLE, @as(u32, @intFromFloat(roundHalfEven(nom_w / m) * m))),
-        .h = @max(CANVAS_MULTIPLE, @as(u32, @intFromFloat(roundHalfEven(nom_h / m) * m))),
-    };
-}
+pub const Canvas = geometry.Canvas;
+pub const adaptCanvas = geometry.adaptCanvas;
+const snap32 = geometry.snap32;
 
 /// ref2va reference-image sizing. `match` scales (DOWN only) to the
 /// generation's pixel AREA; `max` scales to a 2048 short edge for identity
@@ -142,12 +113,6 @@ pub fn adaptCanvas(w: u32, h: u32) Canvas {
 /// detail, and the request docs say so.
 pub const RefImageSizing = enum { match, max };
 pub const REF_IMAGE_SHORT_EDGE: u32 = 2048;
-
-fn snap32(v: f64) u32 {
-    const m: f64 = @floatFromInt(CANVAS_MULTIPLE);
-    const r = roundHalfEven(v / m) * m;
-    return @max(CANVAS_MULTIPLE, @as(u32, @intFromFloat(r)));
-}
 
 /// The canvas a reference IMAGE is resized to before it is VAE-encoded and fed
 /// to the vision tower. Never upscales (`min(1.0, …)`) — inventing detail for
@@ -162,17 +127,7 @@ pub fn refImageCanvas(w: u32, h: u32, gen_w: u32, gen_h: u32, mode: RefImageSizi
     return .{ .w = snap32(fw * scale), .h = snap32(fh * scale) };
 }
 
-/// The canvas a reference VIDEO is resized to. `adaptCanvas` normalizes to the
-/// model's 768 short edge, which UPSCALES a small clip; the reference node
-/// declines that and falls back to plain /32 rounding, so a reference video is
-/// never enlarged.
-pub fn refVideoCanvas(w: u32, h: u32) Canvas {
-    const c = adaptCanvas(w, h);
-    if (w * h < c.w * c.h) {
-        return .{ .w = snap32(@floatFromInt(w)), .h = snap32(@floatFromInt(h)) };
-    }
-    return c;
-}
+pub const refVideoCanvas = geometry.refVideoCanvas;
 
 // ── ref2va request resolution ───────────────────────────────────────────────
 //
@@ -182,16 +137,11 @@ pub fn refVideoCanvas(w: u32, h: u32) Canvas {
 // references as `<Picture i>` / `<Video k>` / `<Audio j>`. Kept separate from
 // any decoding so it can be tested without pixels.
 
-pub const MAX_REF_IMAGES: usize = 9;
-pub const MAX_REF_VIDEOS: usize = 3;
-pub const MAX_REF_AUDIOS: usize = 3;
-/// MiniMax's own limit is 12 files ACROSS all types, which the three per-type
-/// caps do not express — they sum to 15, so a set can clear every one of them
-/// and still be a set the model was never given.
-pub const MAX_REF_TOTAL: usize = 12;
-/// The reference node's floor: below 5 frames (~0.2 s at 24 fps) there is not
-/// one latent frame to condition on.
-pub const MIN_REF_VIDEO_FRAMES: u32 = 5;
+pub const MAX_REF_IMAGES = geometry.MAX_REF_IMAGES;
+pub const MAX_REF_VIDEOS = geometry.MAX_REF_VIDEOS;
+pub const MAX_REF_AUDIOS = geometry.MAX_REF_AUDIOS;
+pub const MAX_REF_TOTAL = geometry.MAX_REF_TOTAL;
+pub const MIN_REF_VIDEO_FRAMES = geometry.MIN_REF_VIDEO_FRAMES;
 
 /// Why a reference set cannot be served. Every arm is a NAMED 400 — a silently
 /// dropped reference is worse than a refusal, because the generation succeeds
@@ -199,8 +149,10 @@ pub const MIN_REF_VIDEO_FRAMES: u32 = 5;
 pub const RefReject = enum {
     too_many_images,
     too_many_videos,
+    too_many_videos_chained,
     too_many_audios,
     too_many_refs,
+    too_many_refs_chained,
     video_too_short,
     empty_video,
 
@@ -208,8 +160,10 @@ pub const RefReject = enum {
         return switch (self) {
             .too_many_images => "too many reference images ('ref_images' takes at most 9)",
             .too_many_videos => "too many reference videos ('ref_videos' takes at most 3)",
+            .too_many_videos_chained => "too many reference videos for chained windows ('ref_videos' takes at most 2 with 'chain_windows' > 1)",
             .too_many_audios => "too many reference audios ('ref_audios' takes at most 3)",
             .too_many_refs => "too many references: at most 12 files across 'ref_images', 'ref_videos' and 'ref_audios' combined",
+            .too_many_refs_chained => "too many references for chained windows: at most 11 files across 'ref_images', 'ref_videos' and 'ref_audios' combined with 'chain_windows' > 1",
             .video_too_short => "a reference video needs at least 5 frames (~0.2s at 24 fps)",
             .empty_video => "a 'ref_videos' entry has no frames",
         };
@@ -298,6 +252,8 @@ fn audioLatentFrames(samples: u32) u32 {
 /// a video's soundtrack consumes an `<Audio j>` ordinal — so a request with one
 /// soundtracked video and one standalone audio has `<Audio 1>` on the
 /// soundtrack and `<Audio 2>` standalone, not the other way round.
+pub const ResolveOutcome = union(enum) { ok: RefResolution, reject: RefReject };
+
 pub fn resolveRefs(
     allocator: std.mem.Allocator,
     images: []const RefInput,
@@ -306,13 +262,30 @@ pub fn resolveRefs(
     gen_w: u32,
     gen_h: u32,
     mode: RefImageSizing,
-) !union(enum) { ok: RefResolution, reject: RefReject } {
+) !ResolveOutcome {
+    return resolveRefsChained(allocator, images, videos, audios, gen_w, gen_h, mode, false);
+}
+
+/// Resolve user references, reserving one video/total slot when `chained` is true
+/// so subsequent chain windows can append a continuation `ref_video` after `audios`.
+pub fn resolveRefsChained(
+    allocator: std.mem.Allocator,
+    images: []const RefInput,
+    videos: []const RefInput,
+    audios: []const RefInput,
+    gen_w: u32,
+    gen_h: u32,
+    mode: RefImageSizing,
+    chained: bool,
+) !ResolveOutcome {
     // Per-type first: "too many images" is more actionable than "too many
     // files" when it is one list that is over.
+    const max_videos = if (chained) MAX_REF_VIDEOS - 1 else MAX_REF_VIDEOS;
+    const max_total = if (chained) MAX_REF_TOTAL - 1 else MAX_REF_TOTAL;
     if (images.len > MAX_REF_IMAGES) return .{ .reject = .too_many_images };
-    if (videos.len > MAX_REF_VIDEOS) return .{ .reject = .too_many_videos };
+    if (videos.len > max_videos) return .{ .reject = if (chained) .too_many_videos_chained else .too_many_videos };
     if (audios.len > MAX_REF_AUDIOS) return .{ .reject = .too_many_audios };
-    if (images.len + videos.len + audios.len > MAX_REF_TOTAL) return .{ .reject = .too_many_refs };
+    if (images.len + videos.len + audios.len > max_total) return .{ .reject = if (chained) .too_many_refs_chained else .too_many_refs };
     for (videos) |v| {
         if (v.frames == 0) return .{ .reject = .empty_video };
         if (v.frames < MIN_REF_VIDEO_FRAMES) return .{ .reject = .video_too_short };
@@ -403,16 +376,36 @@ pub fn qwenSampledFrames(aligned_frames: u32) u32 {
     return (aligned_frames + stride - 1) / stride;
 }
 
-/// Python's `round`, i.e. half-to-even — NOT Zig's `@round`, which rounds half
-/// away from zero. `nom_w / 32` can land exactly on .5 (a 1360-wide nominal
-/// canvas gives 42.5), and there the two disagree by a whole 32-pixel step.
-/// Inputs here are non-negative, which is what keeps this simple.
-fn roundHalfEven(x: f64) f64 {
-    const fl = @floor(x);
-    const frac = x - fl;
-    if (frac > 0.5) return fl + 1;
-    if (frac < 0.5) return fl;
-    return if (@mod(fl, 2.0) == 0.0) fl else fl + 1;
+/// Build the trailing continuation `ResolvedRef` placed AFTER all user refs (including
+/// standalone `ref_audios`) so user `<Picture i>` / `<Video k>` / `<Audio j>` ordinals stay intact.
+pub fn continuationResolvedRef(
+    existing: []const ResolvedRef,
+    gen_w: u32,
+    gen_h: u32,
+    tail_frames: u32,
+    has_audio: bool,
+) ResolvedRef {
+    var n_vid: u32 = 0;
+    var n_aud: u32 = 0;
+    for (existing) |r| {
+        if (r.kind == .video) n_vid += 1;
+        if (r.kind == .audio or (r.kind == .video and r.audio_t > 0)) n_aud += 1;
+    }
+    const aligned = alignRefFrameCount(tail_frames);
+    const c = refVideoCanvas(gen_w, gen_h);
+    const aud_t: u32 = if (has_audio) temporalShape(aligned).audio_t else 0;
+    return .{
+        .kind = .video,
+        .ordinal = n_vid + 1,
+        .src_index = existing.len,
+        .canvas = c,
+        .frames = aligned,
+        .latent_t = videoLatentT(aligned),
+        .latent_h = c.h / VAE_SPATIAL,
+        .latent_w = c.w / VAE_SPATIAL,
+        .audio_t = aud_t,
+        .audio_ordinal = if (aud_t > 0) n_aud + 1 else 0,
+    };
 }
 
 // ── Dual sigma schedule ─────────────────────────────────────────────────────
@@ -659,16 +652,21 @@ pub const PackedLayout = struct {
         // text_len; the ref2va branch advances it per reference block.
         var cursor: f64 = @floatFromInt(text_len);
 
+        // Keyframes pack before the references but sit on the TARGET timeline,
+        // which starts after every reference block's span.
+        var target_origin: f64 = cursor;
+        for (refs) |b| target_origin += refTSpan(b);
+
         // fl2va keyframe condition rows, sharing the target spatial grid.
         for (keyframes) |anchor| {
             const cond_t: f64 = switch (anchor) {
-                .first => cursor,
+                .first => target_origin,
                 // The last keyframe sits at the START of the final latent
                 // frame's span, i.e. one FRAME_RESCALE unit back from the end.
                 .last => blk: {
                     var spans: f64 = 0;
                     for (0..latent_t) |k| spans += videoTSpan(k);
-                    break :blk cursor + spans - FRAME_RESCALE;
+                    break :blk target_origin + spans - FRAME_RESCALE;
                 },
             };
             try segments.append(allocator, .{ .start = row, .end = row + frame_rows, .kind = .cond });
@@ -699,7 +697,6 @@ pub const PackedLayout = struct {
                         img_row += 1;
                     }
                     row += g.rows;
-                    cursor += 1.0;
                 },
                 .audio => {
                     if (b.audio_t > 0) {
@@ -714,7 +711,6 @@ pub const PackedLayout = struct {
                         }
                         row += n;
                     }
-                    cursor += @floatFromInt(b.audio_t);
                 },
                 .video => {
                     var g = try RefGrid.init(allocator, b);
@@ -744,12 +740,12 @@ pub const PackedLayout = struct {
                         img_row += 1;
                     }
                     row += n_rows;
-                    var spans: f64 = 0;
-                    for (0..b.latent_t) |k| spans += videoTSpan(k);
-                    cursor += @max(@as(f64, @floatFromInt(b.audio_t)), spans);
                 },
             }
+            cursor += refTSpan(b);
         }
+        // The keyframes were anchored on this origin before the loop reached it.
+        std.debug.assert(cursor == target_origin);
 
         // Target audio, then target video — always the last two segments.
         try segments.append(allocator, .{ .start = row, .end = row + n_audio_rows, .kind = .audio });
@@ -830,6 +826,20 @@ pub const PackedLayout = struct {
 /// Rows one latent frame of a reference block contributes.
 fn refFrameRows(b: RefBlock) u32 {
     return (b.latent_h / PATCH_H) * (b.latent_w / PATCH_W);
+}
+
+/// Time-axis span a reference block takes ahead of the target streams: the
+/// amount `initFull`'s reference loop advances the cursor by.
+fn refTSpan(b: RefBlock) f64 {
+    return switch (b.kind) {
+        .image => 1.0,
+        .audio => @floatFromInt(b.audio_t),
+        .video => blk: {
+            var spans: f64 = 0;
+            for (0..b.latent_t) |k| spans += videoTSpan(k);
+            break :blk @max(@as(f64, @floatFromInt(b.audio_t)), spans);
+        },
+    };
 }
 
 /// A reference block's OWN area-normalized position axes. Every reference keeps
@@ -2619,6 +2629,14 @@ pub const Model = struct {
         self.adaln_tables = .{ .allocator = a, .ts = ts_copy, .blocks = tables, .final = fmods };
     }
 
+    /// The time embedding a forward modulates from. Precomputed tables serve every row here, but a row split's worker
+    /// modulates from its own AdaLN weights: it gets every timestep the tables' mod_rows index
+    /// (`buildTimestepPlanGlobal`), so its rows modulate as this Mac's would.
+    fn stepTimeEmbedding(self: *const Model, plan: *const TimestepPlan, s: S) !?mlx.mlx_array {
+        if (self.adaln_tables) |*tt| return if (self.split != null) try self.timeEmbedAs(tt.ts, s) else null;
+        return try self.timeEmbedAs(plan.unique_t[0..plan.n_unique], s);
+    }
+
     /// Sinusoidal timestep embedding, fp32 throughout, COS BEFORE SIN.
     /// The concat order is not cosmetic: swapping the halves silently shifts
     /// every modulation the model produces.
@@ -2814,17 +2832,10 @@ pub const Model = struct {
         built = 0;
         errdefer _ = mlx.mlx_array_free(h);
 
-        // t_emb is only needed when modulation still runs from weights; with
-        // precomputed tables neither the embedder nor any AdalnW exists.
-        var t_emb = mlx.mlx_array{ .ctx = null };
+        const t_emb = try self.stepTimeEmbedding(plan, s) orelse mlx.mlx_array{ .ctx = null };
         defer if (t_emb.ctx != null) {
             _ = mlx.mlx_array_free(t_emb);
         };
-        if (self.adaln_tables == null) {
-            const t_emb32 = try self.timeEmbed(plan.unique_t[0..plan.n_unique], s);
-            defer _ = mlx.mlx_array_free(t_emb32);
-            t_emb = try astype(t_emb32, self.dtype, s);
-        }
 
         // The `.adaln` profile arm replaces every block's modulation with one
         // shared zero tensor (shift=scale=gate=0, rows cover any mod_row), so
@@ -2891,6 +2902,8 @@ pub const Model = struct {
     /// Every block over the rows in `h` (all of them, or one rank's run under a row split,
     /// whose attention then gathers the other rank's keys): `h` is replaced by the output.
     pub fn runBlocks(self: *const Model, h: *mlx.mlx_array, t_emb: mlx.mlx_array, zero_mods: mlx.mlx_array, runs: []const ModRun, rope: RopeTables, layout: ?*const PackedLayout, attn_bcast: ?*AttnBroadcast, attn_refresh: bool, s: S) !void {
+        const prev_share = if (self.split) |sp| sp.judgeWhole() else row_split.share().*;
+        defer row_split.share().* = prev_share;
         const a = self.allocator;
         const cfg = self.cfg;
         // Each block ends in a gated add that the NEXT norm absorbs (`gateNormMod`), so a branch
@@ -3649,8 +3662,11 @@ pub const Keyframe = struct {
 pub const RefMedia = struct {
     ref: ResolvedRef,
     /// image `[1,3,1,H,W]` / video `[1,3,T,H,W]` at `ref.canvas`, in [-1, 1].
-    /// Null for a standalone audio.
+    /// Null for a standalone audio or when `video_latent` is already supplied.
     pixels: ?mlx.mlx_array = null,
+    /// Pre-encoded video latent `[1,24,T_lat,H_lat,W_lat]` (normalized), skipping
+    /// the video VAE encoder on REF2VA continuation clips whose canvas matches.
+    video_latent: ?mlx.mlx_array = null,
     /// What the vision tower sees, at the QWEN canvas (`h3v.fitCanvas` of
     /// `ref.canvas`): an image is `[1,3,1,qh,qw]`, a video is `[n,3,qh,qw]`
     /// with the `qwenSampledFrames(ref.frames)` frames sampled at
@@ -3658,11 +3674,16 @@ pub const RefMedia = struct {
     vision: ?mlx.mlx_array = null,
     /// 32 kHz stereo `[2, L]`: a standalone audio, or a video's soundtrack.
     waveform: ?mlx.mlx_array = null,
+    /// Pre-encoded audio latent `[1,32,2,audio_t]` (normalized), skipping the
+    /// audio VAE encoder on REF2VA continuation clips.
+    audio_latent: ?mlx.mlx_array = null,
 
     pub fn deinit(self: *RefMedia) void {
         if (self.pixels) |x| _ = mlx.mlx_array_free(x);
+        if (self.video_latent) |x| _ = mlx.mlx_array_free(x);
         if (self.vision) |x| _ = mlx.mlx_array_free(x);
         if (self.waveform) |x| _ = mlx.mlx_array_free(x);
+        if (self.audio_latent) |x| _ = mlx.mlx_array_free(x);
         self.* = undefined;
     }
 };
@@ -3706,16 +3727,13 @@ pub const GenRequest = struct {
     /// weights per generation and keeps nothing resident between requests.
     lora_paths: []const []const u8 = &.{},
     lora_scales: []const f32 = &.{},
-    /// Chained-window long clips: N back-to-back `frames`-frame windows, each
-    /// conditioned on its predecessor's last decoded frame through the
-    /// ordinary fl2va path. `frames` is the PER-WINDOW count; the clip
-    /// delivers `chainDeliveredFrames(chain_windows, frames)` frames (the
-    /// duplicate join frames are dropped) with a one-frame equal-power audio
-    /// cross-fade at each seam. Caps the packed sequence — and so the
-    /// attention S² term and the broadcast-cache footprint — at the WINDOW
-    /// size regardless of clip length. FL2VA only (a reference has no
-    /// keyframe row to chain through).
+    /// Chained-window long clips: N back-to-back `frames`-frame windows.
+    /// FL2VA packs condition window N+1 on window N's last frame via `.first`
+    /// keyframe; REF2VA packs append window N's tail segment (video + audio)
+    /// as a continuation reference alongside user `refs`.
     chain_windows: u32 = 1,
+    /// True when the loaded checkpoint partition supports `ref2va` tasks.
+    supports_refs: bool = false,
     /// fl2va keyframes (0-2: first and/or last), conditioned through their VAE
     /// latents as cond rows.
     ///
@@ -3899,6 +3917,8 @@ pub const GenPaths = struct {
 pub const GenResult = struct {
     /// [1, 3, frames, H, W] in [-1, 1].
     pixels: mlx.mlx_array,
+    /// Video latent [1, 24, latent_t, lat_h, lat_w] (normalized) for single-window runs.
+    video_latent: ?mlx.mlx_array = null,
     /// Final audio latent [1, 32, 2, audio_t], still in latent space.
     audio_latent: mlx.mlx_array,
     /// Decoded stereo waveform [2, L] at 32 kHz, when an audio VAE was given.
@@ -3909,6 +3929,7 @@ pub const GenResult = struct {
 
     pub fn deinit(self: *GenResult) void {
         _ = mlx.mlx_array_free(self.pixels);
+        if (self.video_latent) |v| _ = mlx.mlx_array_free(v);
         _ = mlx.mlx_array_free(self.audio_latent);
         if (self.audio) |a| _ = mlx.mlx_array_free(a);
     }
@@ -4148,6 +4169,31 @@ pub fn bindLoras(allocator: std.mem.Allocator, stack: *lora_mod.Stack, model: *M
     }
 }
 
+/// Whether the 4-bit pack's wide passes stay on `quantized_matmul`: on NAX it matches dq-gemm bit for bit and runs
+/// faster; the dq-gemm floor stays for the other packs and for GPUs without NAX.
+fn qmmBeatsDqGemm(model: *const Model) bool {
+    if (model.blocks.len == 0) return false;
+    const ml = switch (model.blocks[0].attn.qkv) {
+        .fused => |l| l,
+        .split => |p| switch (p[0]) {
+            .full => |l| l,
+            .low => |lr| lr.down,
+        },
+    };
+    return qmmWins(@import("../../mlx/device.zig").naxAvailable(), ml.quantized, ml.bits);
+}
+
+fn qmmWins(nax: bool, quantized: bool, bits: u32) bool {
+    return nax and quantized and bits == 4;
+}
+
+test "h3: the dq-gemm floor is dropped for a 4-bit pack on NAX only" {
+    try testing.expect(qmmWins(true, true, 4));
+    try testing.expect(!qmmWins(false, true, 4));
+    try testing.expect(!qmmWins(true, true, 8));
+    try testing.expect(!qmmWins(true, false, 0));
+}
+
 /// The DiT, with its weights map freed as soon as the model owns the arrays: a map that outlived
 /// `Model.load` would hold +1 refs on every raw file-backed array, so anything the model later
 /// frees (the 13 GB of AdaLN under precompute) would stay resident.
@@ -4238,47 +4284,69 @@ fn generateOne(
 
         var needs_visual = req.keyframes.len > 0;
         var needs_audio = false;
+        var needs_audio_encode = false;
         for (req.refs) |m| {
-            if (m.ref.kind != .audio) needs_visual = true;
-            if (m.ref.audio_t > 0) needs_audio = true;
+            if (m.ref.kind != .audio and m.video_latent == null) needs_visual = true;
+            if (m.ref.audio_t > 0) {
+                needs_audio = true;
+                if (m.audio_latent == null) needs_audio_encode = true;
+            }
         }
 
-        if (needs_visual) {
-            var vw0 = try model_mod.loadWeightsSingleFile(allocator, paths.vae);
-            defer vw0.deinit();
-            var enc = try vae_mod.Encoder.load(allocator, &vw0, s);
-            defer enc.deinit();
+        {
+            var vw0: ?Weights = null;
+            defer if (vw0) |*w| w.deinit();
+            var enc: ?vae_mod.Encoder = null;
+            defer if (enc) |*ec| ec.deinit();
+            if (needs_visual) {
+                vw0 = try model_mod.loadWeightsSingleFile(allocator, paths.vae);
+                enc = try vae_mod.Encoder.load(allocator, &vw0.?, s);
+            }
             for (req.keyframes, 0..) |kf, ki| {
                 anchors_buf[ki] = kf.anchor;
-                const lat = try enc.encodeImage(kf.pixels, req.encode_lift, allocator, s);
+                const lat = try enc.?.encodeImage(kf.pixels, req.encode_lift, allocator, s);
                 defer _ = mlx.mlx_array_free(lat);
                 try rows_list.append(allocator, try patchifyVideo(lat, s));
             }
             anchors = anchors_buf[0..req.keyframes.len];
             for (req.refs) |m| {
                 if (m.ref.kind == .audio) continue;
-                const px = m.pixels orelse return error.RefMissingPixels;
-                // encodeImage IS encodeVideo at T == 1; naming the two apart
-                // keeps the call site readable, not the behaviour different.
-                const lat = try enc.encodeVideo(px, req.encode_lift, allocator, s);
-                defer _ = mlx.mlx_array_free(lat);
-                const got_t: u32 = @intCast(mlx.getShape(lat)[2]);
+                const lat = m.video_latent orelse blk: {
+                    const px = m.pixels orelse return error.RefMissingPixels;
+                    // encodeImage IS encodeVideo at T == 1; naming the two apart
+                    // keeps the call site readable, not the behaviour different.
+                    break :blk try enc.?.encodeVideo(px, req.encode_lift, allocator, s);
+                };
+                defer if (m.video_latent == null) {
+                    _ = mlx.mlx_array_free(lat);
+                };
+                const lshp = mlx.getShape(lat);
+                const got_t: u32 = @intCast(lshp[2]);
                 const want_t: u32 = if (m.ref.kind == .image) 1 else m.ref.latent_t;
                 // The layout budgeted rows from `latent_t`; a VAE that returned
                 // a different depth would silently shift every later segment.
                 if (got_t != want_t) return error.RefLatentDepthMismatch;
+                if (@as(u32, @intCast(lshp[3])) != m.ref.latent_h or @as(u32, @intCast(lshp[4])) != m.ref.latent_w)
+                    return error.RefLatentShapeMismatch;
                 try rows_list.append(allocator, try patchifyVideo(lat, s));
             }
         }
         if (needs_audio) {
-            const apath = paths.audio_vae orelse return error.RefAudioNeedsAudioVae;
-            var aw = try model_mod.loadWeightsSingleFile(allocator, apath);
-            defer aw.deinit();
+            var aw: ?Weights = null;
+            defer if (aw) |*w| w.deinit();
+            if (needs_audio_encode) {
+                const apath = paths.audio_vae orelse return error.RefAudioNeedsAudioVae;
+                aw = try model_mod.loadWeightsSingleFile(allocator, apath);
+            }
             for (req.refs) |m| {
                 if (m.ref.audio_t == 0) continue;
-                const wav = m.waveform orelse return error.RefMissingAudio;
-                const z = try audio_mod.encode(allocator, &aw, wav, s);
-                defer _ = mlx.mlx_array_free(z);
+                const z = m.audio_latent orelse blk: {
+                    const wav = m.waveform orelse return error.RefMissingAudio;
+                    break :blk try audio_mod.encode(allocator, &aw.?, wav, s);
+                };
+                defer if (m.audio_latent == null) {
+                    _ = mlx.mlx_array_free(z);
+                };
                 if (@as(u32, @intCast(mlx.getShape(z)[3])) != m.ref.audio_t)
                     return error.RefAudioLengthMismatch;
                 try arows_list.append(allocator, try audioLatentToRows(z, s));
@@ -4618,6 +4686,7 @@ fn generateOne(
             model_local = try loadDit(allocator, paths.dit, req.geometry.dit, dt, s);
             break :lb &model_local.?;
         };
+        if (qmmBeatsDqGemm(model)) mage_flow.mf_dq_gemm_override = null;
         if (req.resident) |r| {
             if (r.lora_bound and r.stack.matches(want_paths[0..want_n], want_scales[0..want_n])) {
                 log.info("[minimax-h3] lora: resident hit ({d} adapters)\n", .{want_n});
@@ -4669,7 +4738,7 @@ fn generateOne(
         defer if (attn_bcast) |*ab| ab.deinit();
 
         // A Thunderbolt cluster serving this pack splits each step's rows with its worker.
-        var job = try h3_split.begin(std.fs.path.dirname(paths.dit) orelse "", io, model, req.turbo, req.lora_paths.len, req.resident != null, layout.seq_len, bcast_k > 1, s);
+        var job = try h3_split.begin(std.fs.path.dirname(paths.dit) orelse "", io, model, req.turbo, req.lora_paths.len, layout.seq_len, bcast_k > 1, s);
         defer if (job) |*j| j.end();
         model.split = if (job) |*j| &j.split else null;
         defer model.split = null;
@@ -4881,7 +4950,7 @@ fn generateOne(
     // Unpatchify the video rows back to a latent volume: rows are
     // (t, h/2, w/2) major with C*2*2 per row.
     const zlat = try unpatchifyVideoRows(video_x, shape.latent_t, lat_h, lat_w, s);
-    defer _ = mlx.mlx_array_free(zlat);
+    errdefer _ = mlx.mlx_array_free(zlat);
 
     if (progress) |p| p.emit("Decoding video", req.steps, req.steps);
     _ = phase_timer.lapMs();
@@ -4914,6 +4983,7 @@ fn generateOne(
     const pshape = mlx.getShape(pixels);
     return .{
         .pixels = pixels,
+        .video_latent = zlat,
         .audio_latent = audio_latent,
         .audio = audio_wave,
         .frame_count = @intCast(pshape[2]),
@@ -4945,6 +5015,114 @@ fn sliceFrames(x: mlx.mlx_array, lo: c_int, hi: c_int, s: S) !mlx.mlx_array {
     defer _ = mlx.mlx_array_free(o);
     try mlx.check(mlx.mlx_slice(&o, x, &start, 5, &stop, 5, &step, 5, s));
     return contig(o, s);
+}
+
+/// Slice the trailing `keep` elements along `axis` and materialize a contiguous copy.
+fn sliceAxisTail(x: mlx.mlx_array, axis: usize, keep: c_int, s: S) !mlx.mlx_array {
+    const ndim = mlx.mlx_array_ndim(x);
+    const shp = mlx.getShape(x);
+    var start: [8]c_int = @splat(0);
+    var stop: [8]c_int = @splat(0);
+    var step: [8]c_int = @splat(1);
+    for (0..ndim) |d| {
+        start[d] = if (d == axis) shp[d] - keep else 0;
+        stop[d] = shp[d];
+    }
+    var o = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(o);
+    try mlx.check(mlx.mlx_slice(&o, x, &start, ndim, &stop, ndim, &step, ndim, s));
+    return contig(o, s);
+}
+
+/// Build the trailing continuation `RefMedia` from window `w` for window `w + 1`:
+/// reuses window `w`'s video/audio latents directly whenever `refVideoCanvas == gen` so
+/// no encoder pass is needed, and slices vision frames on the VAE tail boundary.
+fn buildRefContinuation(
+    allocator: std.mem.Allocator,
+    base: []const RefMedia,
+    res: *const GenResult,
+    gen_w: u32,
+    gen_h: u32,
+    has_audio: bool,
+    s: S,
+) !RefMedia {
+    if (base.len >= MAX_REF_TOTAL) return error.TooManyRefs;
+    var prev_refs: [MAX_REF_TOTAL]ResolvedRef = undefined;
+    for (base, 0..) |m, i| prev_refs[i] = m.ref;
+
+    const tail_frames = chainTailFrames(res.frame_count);
+    const cref = continuationResolvedRef(prev_refs[0..base.len], gen_w, gen_h, tail_frames, has_audio);
+
+    const pshp = mlx.getShape(res.pixels);
+    const rframes: c_int = @intCast(res.frame_count);
+    const lo: c_int = rframes - @as(c_int, @intCast(tail_frames));
+    const stride: c_int = @intCast(qwenFrameStride());
+    const vstart = [_]c_int{ 0, 0, lo, 0, 0 };
+    const vstop = [_]c_int{ pshp[0], pshp[1], rframes, pshp[3], pshp[4] };
+    const vstep = [_]c_int{ 1, 1, stride, 1, 1 };
+    var vsub = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(vsub);
+    try mlx.check(mlx.mlx_slice(&vsub, res.pixels, &vstart, 5, &vstop, 5, &vstep, 5, s));
+    const vsub_t = try transpose(vsub, &[_]c_int{ 0, 2, 1, 3, 4 }, s);
+    defer _ = mlx.mlx_array_free(vsub_t);
+    const n_vis = mlx.getShape(vsub_t)[1];
+    const vsub_4d = try reshape(vsub_t, &[_]c_int{ n_vis, 3, pshp[3], pshp[4] }, s);
+    defer _ = mlx.mlx_array_free(vsub_4d);
+    const vfit = h3v.fitCanvas(cref.canvas.h, cref.canvas.w);
+    const vision = try frame_in.resizePm1(allocator, vsub_4d, vfit.h, vfit.w, .bfloat16, s);
+    errdefer _ = mlx.mlx_array_free(vision);
+
+    var pixels: ?mlx.mlx_array = null;
+    errdefer if (pixels) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    var video_latent: ?mlx.mlx_array = null;
+    errdefer if (video_latent) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    if (cref.canvas.w == res.width and cref.canvas.h == res.height) {
+        const vl = try sliceAxisTail(res.video_latent orelse return error.MissingVideoLatent, 2, @intCast(cref.latent_t), s);
+        video_latent = vl;
+        try mlx.check(mlx.mlx_array_eval(vl));
+    } else {
+        const tail_px = try sliceFrames(res.pixels, lo, rframes, s);
+        defer _ = mlx.mlx_array_free(tail_px);
+        const tr = try transpose(tail_px, &[_]c_int{ 0, 2, 1, 3, 4 }, s);
+        defer _ = mlx.mlx_array_free(tr);
+        const tf = mlx.getShape(tr)[1];
+        const bchw = try reshape(tr, &[_]c_int{ tf, 3, pshp[3], pshp[4] }, s);
+        defer _ = mlx.mlx_array_free(bchw);
+        const resz = try frame_in.resizePm1(allocator, bchw, cref.canvas.h, cref.canvas.w, .bfloat16, s);
+        defer _ = mlx.mlx_array_free(resz);
+        const r5 = try reshape(resz, &[_]c_int{ 1, tf, 3, @intCast(cref.canvas.h), @intCast(cref.canvas.w) }, s);
+        defer _ = mlx.mlx_array_free(r5);
+        const p5t = try transpose(r5, &[_]c_int{ 0, 2, 1, 3, 4 }, s);
+        defer _ = mlx.mlx_array_free(p5t);
+        const p5 = try contig(p5t, s);
+        pixels = p5;
+        try mlx.check(mlx.mlx_array_eval(p5));
+    }
+
+    var audio_latent: ?mlx.mlx_array = null;
+    errdefer if (audio_latent) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    if (cref.audio_t > 0) {
+        const al = try sliceAxisTail(res.audio_latent, 3, @intCast(cref.audio_t), s);
+        audio_latent = al;
+        try mlx.check(mlx.mlx_array_eval(al));
+    }
+
+    log.info("[minimax-h3] chain continuation video #{d} (audio #{d}): {d}x{d} {d}f, latent {d}x{d}x{d}, audio_t {d}\n", .{
+        cref.ordinal, cref.audio_ordinal, cref.canvas.w, cref.canvas.h, cref.frames, cref.latent_t, cref.latent_h, cref.latent_w, cref.audio_t,
+    });
+    return .{
+        .ref = cref,
+        .pixels = pixels,
+        .video_latent = video_latent,
+        .vision = vision,
+        .audio_latent = audio_latent,
+    };
 }
 
 /// Equal-power cross-fade join of mono sample runs: `out` is seg0, then each
@@ -5082,9 +5260,7 @@ fn generateChain(
 ) !GenResult {
     const n = req.chain_windows;
     std.debug.assert(n >= 2);
-    // A reference has no keyframe row to chain through; the handler rejects
-    // this by name, the engine refuses to silently produce it.
-    if (req.refs.len > 0) return error.ChainWithRefs;
+    if (req.refs.len > 0 and !req.supports_refs) return error.ChainWithRefs;
 
     var user_first: ?Keyframe = null;
     var user_last: ?Keyframe = null;
@@ -5112,6 +5288,13 @@ fn generateChain(
     defer if (prev_last) |x| {
         _ = mlx.mlx_array_free(x);
     };
+    var prev_cont: ?RefMedia = null;
+    defer if (prev_cont) |*c| c.deinit();
+
+    const refs_buf = try allocator.alloc(RefMedia, req.refs.len + 1);
+    defer allocator.free(refs_buf);
+    @memcpy(refs_buf[0..req.refs.len], req.refs);
+
     var out_w: u32 = 0;
     var out_h: u32 = 0;
 
@@ -5123,7 +5306,7 @@ fn generateChain(
                 kfs[nk] = kf;
                 nk += 1;
             }
-        } else {
+        } else if (!req.supports_refs) {
             kfs[nk] = .{ .anchor = .first, .pixels = prev_last.? };
             nk += 1;
         }
@@ -5141,6 +5324,10 @@ fn generateChain(
         // seed+1 (video/audio).
         wreq.seed = req.seed +% 2 * @as(u64, @intCast(w));
         wreq.keyframes = kfs[0..nk];
+        wreq.refs = if (req.supports_refs and w > 0) blk: {
+            refs_buf[req.refs.len] = prev_cont.?;
+            break :blk refs_buf[0 .. req.refs.len + 1];
+        } else refs_buf[0..req.refs.len];
 
         var cp: ChainProgress = undefined;
         var wprog: ?gen_sse.Progress = null;
@@ -5150,8 +5337,8 @@ fn generateChain(
         }
 
         const res = try generateOne(allocator, io, paths, wreq, wprog, s);
-        // Deconstructed rather than deinit'd: the join takes the parts. `rp`
-        // nulls out as ownership moves so no error path can double-free.
+        // Deconstructed rather than deinit'd: the join takes the parts. Handles
+        // null out as ownership moves so no error path can double-free or leak.
         const rframes: c_int = @intCast(res.frame_count);
         out_w = res.width;
         out_h = res.height;
@@ -5159,27 +5346,48 @@ fn generateChain(
         errdefer if (rp) |x| {
             _ = mlx.mlx_array_free(x);
         };
+        var rv: ?mlx.mlx_array = res.video_latent;
+        defer if (rv) |x| {
+            _ = mlx.mlx_array_free(x);
+        };
+        var ra: ?mlx.mlx_array = res.audio_latent;
+        errdefer if (ra) |x| {
+            _ = mlx.mlx_array_free(x);
+        };
         if (res.audio) |wave| {
             waves.append(allocator, wave) catch |e| {
                 _ = mlx.mlx_array_free(wave);
-                _ = mlx.mlx_array_free(res.audio_latent);
                 return e;
             };
         } else have_audio = false;
-        if (w == n - 1) {
-            final_latent = res.audio_latent;
-        } else {
-            _ = mlx.mlx_array_free(res.audio_latent);
-        }
 
         if (w + 1 < n) {
-            if (prev_last) |x| _ = mlx.mlx_array_free(x);
-            prev_last = try sliceFrames(rp.?, rframes - 1, rframes, s);
-            try mlx.check(mlx.mlx_array_eval(prev_last.?));
+            if (req.supports_refs) {
+                const next_cont = try buildRefContinuation(allocator, req.refs, &res, req.width, req.height, paths.audio_vae != null, s);
+                if (prev_cont) |*c| c.deinit();
+                prev_cont = next_cont;
+            } else {
+                const next_last = try sliceFrames(rp.?, rframes - 1, rframes, s);
+                errdefer _ = mlx.mlx_array_free(next_last);
+                try mlx.check(mlx.mlx_array_eval(next_last));
+                if (prev_last) |x| _ = mlx.mlx_array_free(x);
+                prev_last = next_last;
+            }
         }
-        // Drop the duplicate join frame: window w>0's frame 0 reproduces the
-        // keyframe that conditioned it, which the previous window already
-        // delivered as its last frame.
+        if (rv) |x| {
+            _ = mlx.mlx_array_free(x);
+            rv = null;
+        }
+        if (w == n - 1) {
+            final_latent = ra;
+            ra = null;
+        } else if (ra) |x| {
+            _ = mlx.mlx_array_free(x);
+            ra = null;
+        }
+
+        // Drop the duplicate join frame: window w>0's frame 0 overlaps the join
+        // seam and matches `CHAIN_OVERLAP_SAMPLES` (one frame at 24 fps).
         const seg = if (w == 0) blk: {
             const p = rp.?;
             rp = null;
@@ -5305,6 +5513,18 @@ fn jsonU32(v: std.json.Value) u32 {
         .integer => |i| @intCast(i),
         else => 0,
     };
+}
+
+/// One anchor per "cond" segment, first then last, as the reference emits them.
+fn fixtureAnchors(case: std.json.ObjectMap, buf: *[2]KeyframeAnchor) []const KeyframeAnchor {
+    var n: usize = 0;
+    for (case.get("segments").?.array.items) |seg| {
+        if (std.mem.eql(u8, seg.array.items[2].string, "cond")) {
+            buf[n] = if (n == 0) .first else .last;
+            n += 1;
+        }
+    }
+    return buf[0..n];
 }
 
 // Live end-to-end generation. Env-gated like the other weight-dependent
@@ -5902,6 +6122,22 @@ test "minimax h3: an image layout is text, one t slot per reference, then the ta
     try testing.expectEqual(ModRun{ .start = 10, .end = 14, .mod_row = 0 }, p.runs[2]);
 }
 
+test "minimax h3: a first keyframe beside an image reference sits on the target's first t" {
+    // Bar: after 4 text rows and one image reference (t 4) the target starts at t 5, and its first keyframe with it.
+    const a = testing.allocator;
+    const refs = [_]RefBlock{.{ .kind = .image, .latent_h = 4, .latent_w = 6 }};
+    var l = try PackedLayout.initFull(a, 4, 2, 4, 4, 0, &.{.first}, 5, &refs);
+    defer l.deinit();
+    const cond = for (l.segments) |sg| {
+        if (sg.kind == .cond) break sg;
+    } else return error.NoCondRows;
+    const video = for (l.segments) |sg| {
+        if (sg.kind == .video) break sg;
+    } else return error.NoVideoRows;
+    try testing.expectEqual(@as(f64, 5), l.position_ids[video.start * 3]);
+    for (cond.start..cond.end) |r| try testing.expectEqual(@as(f64, 5), l.position_ids[r * 3]);
+}
+
 test "minimax h3: the final layer reads the target's own timestep when the text span splits" {
     const a = testing.allocator;
     const refs = [_]RefBlock{.{ .kind = .image, .latent_h = 4, .latent_w = 4 }};
@@ -6045,18 +6281,7 @@ test "minimax h3: packed layout matches the reference segment table" {
         const o = item.object;
         const name = o.get("name").?.string;
 
-        // The fixture's keyframe set is implied by its segment table: the
-        // reference emits one "cond" segment per anchored keyframe, first then
-        // last. Deriving it here keeps the test honest about what it feeds in.
         var anchors: [2]KeyframeAnchor = undefined;
-        var n_anchors: usize = 0;
-        for (o.get("segments").?.array.items) |seg| {
-            if (std.mem.eql(u8, seg.array.items[2].string, "cond")) {
-                anchors[n_anchors] = if (n_anchors == 0) .first else .last;
-                n_anchors += 1;
-            }
-        }
-
         var layout = try PackedLayout.init(
             a,
             jsonU32(o.get("text_len").?),
@@ -6064,7 +6289,7 @@ test "minimax h3: packed layout matches the reference segment table" {
             jsonU32(o.get("latent_h").?),
             jsonU32(o.get("latent_w").?),
             jsonU32(o.get("audio_t").?),
-            anchors[0..n_anchors],
+            fixtureAnchors(o, &anchors),
             jsonU32(o.get("frame_count").?),
         );
         defer layout.deinit();
@@ -6532,6 +6757,8 @@ test "minimax h3: ref2va block layout matches the reference" {
             };
         }
 
+        // Hybrid cases add first/last guides beside the references.
+        var anchors: [2]KeyframeAnchor = undefined;
         var layout = try PackedLayout.initFull(
             a,
             jsonU32(o.get("text_len").?),
@@ -6539,7 +6766,7 @@ test "minimax h3: ref2va block layout matches the reference" {
             jsonU32(o.get("latent_h").?),
             jsonU32(o.get("latent_w").?),
             jsonU32(o.get("audio_t").?),
-            &.{},
+            fixtureAnchors(o, &anchors),
             jsonU32(o.get("frame_count").?),
             refs,
         );
@@ -7415,6 +7642,122 @@ test "minimax h3: chain math — delivered frames, overlap width, cross-fade sea
     try testing.expectEqualSlices(f32, &s1, j3);
 }
 
+test "minimax h3: resolveRefsChained reserves one video slot and continuation preserves user ordinals" {
+    const a = testing.allocator;
+    const img = RefInput{ .kind = .image, .w = 256, .h = 256 };
+    const vid = RefInput{ .kind = .video, .w = 256, .h = 256, .frames = 5, .soundtrack_samples = 6400 };
+    const aud = RefInput{ .kind = .audio, .audio_samples = 6400 };
+
+    const rep = struct {
+        fn f(comptime n: usize, v: RefInput) [n]RefInput {
+            var b: [n]RefInput = undefined;
+            for (&b) |*e| e.* = v;
+            return b;
+        }
+    }.f;
+    const nine_i = rep(9, img);
+    const two_v = rep(2, vid);
+    const three_v = rep(3, vid);
+    const one_a = [_]RefInput{aud};
+
+    switch (try resolveRefsChained(a, &.{}, &three_v, &.{}, 256, 256, .match, true)) {
+        .ok => return error.TestUnexpectedResult,
+        .reject => |why| {
+            try testing.expectEqual(RefReject.too_many_videos_chained, why);
+            try testing.expect(std.mem.indexOf(u8, why.message(), "at most 2") != null);
+        },
+    }
+    switch (try resolveRefsChained(a, &nine_i, &two_v, &one_a, 256, 256, .match, true)) {
+        .ok => return error.TestUnexpectedResult,
+        .reject => |why| {
+            try testing.expectEqual(RefReject.too_many_refs_chained, why);
+            try testing.expect(std.mem.indexOf(u8, why.message(), "at most 11") != null);
+        },
+    }
+
+    var ok = switch (try resolveRefsChained(a, nine_i[0..1], two_v[0..1], &one_a, 256, 256, .match, true)) {
+        .ok => |r| r,
+        .reject => return error.TestUnexpectedResult,
+    };
+    defer ok.deinit();
+    // User ordinals: image#1, video#1 (audio#1), audio#2; continuation appends video#2 (audio#3).
+    const cont = continuationResolvedRef(ok.refs, 256, 256, 22, true);
+    try testing.expectEqual(@as(u32, 2), cont.ordinal);
+    try testing.expectEqual(@as(u32, 3), cont.audio_ordinal);
+    try testing.expectEqual(@as(u32, 7), cont.latent_t);
+    try testing.expectEqual(temporalShape(22).audio_t, cont.audio_t);
+
+    const silent_cont = continuationResolvedRef(ok.refs, 256, 256, 5, false);
+    try testing.expectEqual(@as(u32, 0), silent_cont.audio_t);
+    try testing.expectEqual(@as(u32, 0), silent_cont.audio_ordinal);
+
+    var blocks: [4]RefBlock = undefined;
+    @memcpy(blocks[0..3], ok.blocks);
+    blocks[3] = refBlockFor(cont);
+    var layout = try PackedLayout.initFull(a, 10, 2, 16, 16, 8, &.{}, 5, &blocks);
+    defer layout.deinit();
+    const vsa_segs = try layout.vsaSegments(a);
+    defer a.free(vsa_segs);
+    try testing.expectEqual(SegmentKind.video, layout.videoSegment().kind);
+    try testing.expectEqual(SegmentKind.audio, layout.audioSegment().kind);
+    try testing.expect(vsa_segs[vsa_segs.len - 1] == .grid);
+}
+
+test "minimax h3: buildRefContinuation slices latent/audio tails and resizes Qwen vision canvas" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+
+    // 56-frame output (latent_t=17, audio_t=93) at 64x64 -> 22-frame continuation tail (latent_t=7, audio_t=37, 2 Qwen vision frames).
+    var px = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_zeros(&px, &[_]c_int{ 1, 3, 56, 64, 64 }, 5, .bfloat16, s));
+    defer _ = mlx.mlx_array_free(px);
+    var vl = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&vl, &[_]c_int{ 1, 24, 17, 4, 4 }, 5, .float32, s));
+    defer _ = mlx.mlx_array_free(vl);
+    var al = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&al, &[_]c_int{ 1, 32, 2, 93 }, 4, .float32, s));
+    defer _ = mlx.mlx_array_free(al);
+    const res: GenResult = .{ .pixels = px, .video_latent = vl, .audio_latent = al, .frame_count = 56, .width = 64, .height = 64 };
+
+    const user_refs = [_]RefMedia{.{ .ref = .{ .kind = .video, .ordinal = 1, .src_index = 0, .canvas = .{ .w = 64, .h = 64 }, .frames = 5, .latent_t = 2, .latent_h = 4, .latent_w = 4, .audio_t = 8, .audio_ordinal = 1 } }};
+    var cont = try buildRefContinuation(a, &user_refs, &res, 64, 64, true, s);
+    defer cont.deinit();
+    try testing.expectEqual(@as(u32, 2), cont.ref.ordinal);
+    try testing.expectEqual(@as(u32, 2), cont.ref.audio_ordinal);
+    try testing.expect(cont.pixels == null);
+    try testing.expectEqualSlices(c_int, &.{ 1, 24, 7, 4, 4 }, mlx.getShape(cont.video_latent.?));
+    try testing.expectEqualSlices(c_int, &.{ 1, 32, 2, 37 }, mlx.getShape(cont.audio_latent.?));
+    try testing.expectEqualSlices(c_int, &.{ 2, 3, 64, 64 }, mlx.getShape(cont.vision.?));
+
+    // Silent 32x32 run upscales vision canvas to Qwen's 64x64 floor and omits audio_latent.
+    var px32 = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&px32, &[_]c_int{ 1, 3, 5, 32, 32 }, 5, .float32, s));
+    defer _ = mlx.mlx_array_free(px32);
+    var vl32 = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&vl32, &[_]c_int{ 1, 24, 2, 2, 2 }, 5, .float32, s));
+    defer _ = mlx.mlx_array_free(vl32);
+    var al32 = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&al32, &[_]c_int{ 1, 32, 2, 8 }, 4, .float32, s));
+    defer _ = mlx.mlx_array_free(al32);
+    const res32: GenResult = .{ .pixels = px32, .video_latent = vl32, .audio_latent = al32, .frame_count = 5, .width = 32, .height = 32 };
+    var cont32 = try buildRefContinuation(a, &.{}, &res32, 32, 32, false, s);
+    defer cont32.deinit();
+    try testing.expect(cont32.audio_latent == null);
+    try testing.expectEqualSlices(c_int, &.{ 1, 3, 64, 64 }, mlx.getShape(cont32.vision.?));
+
+    // Oversized canvas (800x800 > 768x768) falls back to resized pixels rather than reusing video_latent.
+    var px800 = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_ones(&px800, &[_]c_int{ 1, 3, 5, 800, 800 }, 5, .bfloat16, s));
+    defer _ = mlx.mlx_array_free(px800);
+    const res800: GenResult = .{ .pixels = px800, .video_latent = null, .audio_latent = al32, .frame_count = 5, .width = 800, .height = 800 };
+    var cont800 = try buildRefContinuation(a, &.{}, &res800, 800, 800, false, s);
+    defer cont800.deinit();
+    try testing.expect(cont800.video_latent == null);
+    try testing.expectEqualSlices(c_int, &.{ 1, 3, 5, 768, 768 }, mlx.getShape(cont800.pixels.?));
+    try testing.expectEqualSlices(c_int, &.{ 1, 3, 768, 768 }, mlx.getShape(cont800.vision.?));
+}
+
 test "minimax h3: addSlot sums every attached adapter onto the base output" {
     const s = mlx.gpuStream();
     const f32t = mlx.mlx_dtype.float32;
@@ -8001,6 +8344,42 @@ test "minimax h3: a two-time embedding moves from te(t) toward the endpoint embe
     const want = try addA(ge, kt, s);
     defer _ = mlx.mlx_array_free(want);
     try expectClose(got, want, 1e-5, s);
+}
+
+test "minimax h3: a staged job's row split hands its worker the embedding of every timestep the AdaLN tables index" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    var m: Model = undefined;
+    m.cfg = .{ .timestep_input_dim = 8, .time_embed_hidden_size = 6, .time_embed_dim = 4 };
+    m.allocator = a;
+    m.dtype = .float32;
+    m.endpoint_embedder = null;
+    m.te_in_w = try randomNormal(&[_]c_int{ 6, 8 }, 1, .float32, s);
+    m.te_in_b = try randomNormal(&[_]c_int{6}, 2, .float32, s);
+    m.te_out_w = try randomNormal(&[_]c_int{ 4, 6 }, 3, .float32, s);
+    m.te_out_b = try randomNormal(&[_]c_int{4}, 4, .float32, s);
+    defer for ([_]mlx.mlx_array{ m.te_in_w, m.te_in_b, m.te_out_w, m.te_out_b }) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    // The whole schedule, as precompute keeps it; this step's own plan holds one of its timesteps, and its mod_rows
+    // index the schedule.
+    var ts = [_]TimePair{ .same(0.2), .same(0.6), .same(0.95) };
+    m.adaln_tables = .{ .allocator = a, .ts = &ts, .blocks = &.{}, .final = undefined };
+    var plan: TimestepPlan = .{ .unique_t = undefined, .n_unique = 1, .runs = &.{}, .allocator = a };
+    plan.unique_t[0] = ts[1];
+
+    m.split = null;
+    try testing.expectEqual(@as(?mlx.mlx_array, null), try m.stepTimeEmbedding(&plan, s));
+
+    var rs: h3_split.RowSplit = undefined;
+    m.split = &rs;
+    const got = (try m.stepTimeEmbedding(&plan, s)) orelse return error.TestUnexpectedResult;
+    defer _ = mlx.mlx_array_free(got);
+    const want = try m.timeEmbedAs(&ts, s);
+    defer _ = mlx.mlx_array_free(want);
+    try testing.expectEqualSlices(c_int, &.{ ts.len, 4 }, mlx.getShape(got));
+    try expectClose(got, want, 0, s);
 }
 
 // One DiT forward of a two-time pack against stable-diffusion.cpp's, on the reference's own inputs (written by

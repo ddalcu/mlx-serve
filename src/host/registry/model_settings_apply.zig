@@ -20,6 +20,7 @@ pub fn applyModelSettings(config: *ModelConfig, chat_config: *ChatConfig, o: *mo
     config.mtp_acceptance_override = o.mtp_acceptance;
     config.mtp_greedy_tail_override = o.mtp_greedy_tail;
     config.int8_prefill_override = o.int8_prefill;
+    config.qwen4_w8a8_override = o.qwen4_w8a8;
     config.lm_head_mxfp8_override = o.lm_head_mxfp8;
     config.ane_override = o.aneChoice();
     config.stream_experts_override = o.stream_experts;
@@ -30,9 +31,12 @@ pub fn applyModelSettings(config: *ModelConfig, chat_config: *ChatConfig, o: *mo
 }
 
 /// The model's whole settings entry as one hash: every field, so a setting added later joins the load key.
+/// `keep_resident` is left out: the load never reads it, so pinning a model re-decides nothing.
 pub fn settingsKey(o: model_settings.Override) u64 {
+    var keyed = o;
+    keyed.keep_resident = null;
     var h = std.hash.Wyhash.init(0);
-    @import("served_context.zig").hashAll(&h, o);
+    @import("served_context.zig").hashAll(&h, keyed);
     return h.final();
 }
 

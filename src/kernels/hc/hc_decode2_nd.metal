@@ -2,7 +2,8 @@ const uint t = thread_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const int s = int(threadgroup_position_in_grid.y) % HC;
-const int g = int(threadgroup_position_in_grid.y) / HC;
+// The injection group has an extra barrier. Start it first on single-row tiles.
+const int g = int(threadgroup_position_in_grid.y) / HC - (ROWS == 1 ? INJ : 0);
 constexpr int PER = H / 256;
 constexpr int K = HC * H;
 // A slot's 16 values are WPL words at 2/4/8 bits, else two 8-value packs of BITS bytes.
@@ -21,7 +22,7 @@ threadgroup T xs[H];
 threadgroup float npart[8];
 threadgroup float tgi[8 * HC];
 const int base = s * H;
-const bool down = g < NDG;
+const bool down = ROWS == 1 ? g >= 0 : g < NDG;
 
 // The down weights do not wait for the norm: every load of this simdgroup's rows goes out first,
 // then reused across all `ROWS` token rows so `down_w` is read from DRAM once instead of `ROWS` times.
@@ -53,7 +54,8 @@ if (down) {
 float wv[PER];
 for (int i = 0; i < PER; ++i) wv[i] = float(nw[base + int(t) + 256 * i]);
 
-const int row0 = int(threadgroup_position_in_grid.z);
+// Parallel token rows use x to keep a weight tile hot, or z to keep a token hot.
+const int row0 = int(threadgroup_position_in_grid.x + threadgroup_position_in_grid.z);
 for (int dr = 0; dr < ROWS; ++dr) {
   const int row = row0 + dr;
   const size_t xrow = (size_t)row * K;

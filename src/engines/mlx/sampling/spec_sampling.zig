@@ -12,6 +12,7 @@ const filterTopKTopP = @import("filters.zig").filterTopKTopP;
 const sampleFromProbsLazy = @import("lazy.zig").sampleFromProbsLazy;
 const sampleTokenLazy = @import("lazy.zig").sampleTokenLazy;
 const seedKey = @import("lazy.zig").seedKey;
+const MAX_BATCH_ROWS = @import("../../../sdk/bases/run.zig").MAX_BATCH_ROWS;
 
 
 /// Sample a token lazily from logits — returns a lazy MLX array (no eval).
@@ -457,17 +458,17 @@ pub fn shortlistProposalRows(
     sampling: SamplingParams,
     s: mlx.mlx_stream,
 ) !struct {
-    ids: [32]mlx.mlx_array,
-    qs: [32]mlx.mlx_array,
+    ids: [MAX_BATCH_ROWS]mlx.mlx_array,
+    qs: [MAX_BATCH_ROWS]mlx.mlx_array,
 } {
     const K = rows.len;
-    std.debug.assert(K > 0 and K <= 32);
+    std.debug.assert(K > 0 and K <= MAX_BATCH_ROWS);
     const n = mlx.getShape(shortlists[rows[0]].exact)[mlx.getShape(shortlists[rows[0]].exact).len - 1];
 
     // [K, 32] f32, for the same reason as the single-row proposal.
     var block = mlx.mlx_array_new();
     {
-        var parts: [32]mlx.mlx_array = @splat(.{ .ctx = null });
+        var parts: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
         defer for (parts[0..K]) |a| {
             if (a.ctx != null) _ = mlx.mlx_array_free(a);
         };
@@ -501,8 +502,8 @@ pub fn shortlistProposalRows(
         try mlx.check(mlx.mlx_random_categorical(&picks, logq, -1, null_key, s));
     }
 
-    var ids: [32]mlx.mlx_array = @splat(.{ .ctx = null });
-    var qs: [32]mlx.mlx_array = @splat(.{ .ctx = null });
+    var ids: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
+    var qs: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
     var done: usize = 0;
     errdefer for (0..done) |j| {
         if (ids[j].ctx != null) _ = mlx.mlx_array_free(ids[j]);
