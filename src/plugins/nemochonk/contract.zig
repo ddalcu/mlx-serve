@@ -583,7 +583,8 @@ const Relu2 = struct {
 
     pub fn compute(c: anytype, out: []f64, _: []f64, _: Sum) !void {
         for (out, c.in(0)) |*o, v| {
-            const r = if (std.math.isNan(v)) v else @max(CLAMP * std.math.tanh(v / CLAMP), 0);
+            const clamped = spec.roundTo(.bf16, CLAMP * std.math.tanh(v / CLAMP));
+            const r = if (std.math.isNan(v)) v else @max(clamped, 0);
             o.* = r * r;
         }
     }
@@ -1712,7 +1713,7 @@ fn expectWrapper(comptime D: type, l: *const metal.Launch, p: D.Params, shape: S
 }
 
 test "kernel contract nemochonk: gates 1-4 pass on every kernel" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
     var set = kc.Set.init(a);
     defer set.deinit();
@@ -1724,7 +1725,7 @@ test "kernel contract nemochonk: gates 1-4 pass on every kernel" {
 }
 
 test "kernel contract nemochonk: each declared launch is the shipped wrapper's, byte for byte" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (@import("../../mlx/device.zig").naxAvailable()) try expectWrapper(MxUp, &mx_up_l, .{}, .{ .rows = 4, .n = 32, .k = 768 });
     try expectWrapper(CompactUp, &compact_up_l, .{}, .{ .rows = 4, .n = 32, .k = 1536 });
     try expectWrapper(CompactDown, &compact_down_l, .{}, .{ .rows = 4, .n = 32, .k = 1024 });

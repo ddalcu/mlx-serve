@@ -1,5 +1,5 @@
 //! NemoChonk Dense Clamped-ReLU² FFN (`-`) and Shortcut Latent MoE (`E`):
-//! - `clamped_relu2(z, C=16.0) = relu(C * tanh(z / C))^2` (FP32 compute, cast to act_dtype)
+//! - `clamped_relu2(z, C=16.0) = relu(C * tanh(z / C))^2` (BF16 rounds after both the clamp and the square)
 //! - Dense FFN: `w2(clamped_relu2(w1(x)))`
 //! - Shortcut Latent MoE:
 //!   - Shared expert reads post-mixer `ffn_in`
@@ -33,7 +33,6 @@ pub fn readsInPlace(n_tok: c_int, top_k: c_int, n_exp: c_int, nax_sorted: bool) 
     return n_tok <= UNSORTED_MAX_TOKENS or (!nax_sorted and n_tok * top_k < 4 * n_exp);
 }
 
-/// `relu(C * tanh(z.float() / C))^2`, cast to `out_dt`.
 pub fn clampedRelu2(sc: *Scope, z: Array, clamp_scale: f32, out_dt: mlx.mlx_dtype) !Array {
     return kernels.clampedRelu2(sc, z, clamp_scale, out_dt);
 }
@@ -334,4 +333,55 @@ test "nemochonk Nano fused router preserves ordered ids and FP32 weights across 
             }
         }
     }
+}
+
+fn expectExpertRelu2(s: mlx.mlx_stream, rows: c_int) !void {
+    var sc = Scope.init(std.testing.allocator, s);
+    defer sc.deinit();
+    // Both MXFP4 matrices average the row. A large epsilon keeps RMSNorm from hiding the rounding difference.
+    const cfg: config.Config = .{ .num_experts = 1, .num_experts_per_tok = 1, .moe_latent_size = 64, .rms_norm_eps = 3 };
+    const codes: [64 * 8]u32 = @splat(0x22222222);
+    const scales: [64 * 2]u8 = @splat(127 - 6);
+    const bank: weights.ExpertBank = .{
+        .w = try sc.keep(mlx.mlx_array_new_data(&codes, &.{ 1, 64, 8 }, 3, .uint32)),
+        .s = try sc.keep(mlx.mlx_array_new_data(&scales, &.{ 1, 64, 2 }, 3, .uint8)),
+        .mode = .mxfp4,
+        .bits = 4,
+        .group_size = 32,
+    };
+    var raw = mlx.mlx_array_new();
+    const ones = try sc.res(mlx.mlx_ones(&raw, &.{64}, 1, .bfloat16, s), &raw);
+    const w: weights.MoeWeights = .{
+        .gate_f32_t = try sc.zeros(&.{ 1, 1 }, .float32),
+        .down_proj = .{ .w = try sc.reshape(ones, &.{ 1, 64 }) },
+        .up_proj = .{ .w = try sc.reshape(ones, &.{ 64, 1 }) },
+        .expert_norm = ones,
+        .w1 = bank,
+        .w2 = bank,
+    };
+    const x = try sc.reshape(try sc.slice(ones, 0, 0, rows), &.{ 1, rows, 1 });
+    const y = try forwardMoe(&sc, &cfg, &w, x, x);
+    const got = try @import("../../sdk/testing/parity.zig").hostF32(try sc.astype(y, .float32));
+    try std.testing.expectEqual(@as(usize, @intCast(rows)), got.len);
+    for (got) |v| try std.testing.expectEqual(@as(f32, 32), v);
+}
+
+test "nemochonk experts: BF16 clampedRelu2 in MXFP4 decode on CPU" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    try expectExpertRelu2(s, 1);
+}
+
+test "nemochonk experts: BF16 clampedRelu2 in sorted MXFP4 prefill on CPU" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    try expectExpertRelu2(s, 16);
+}
+
+test "nemochonk experts: BF16 clampedRelu2 in MXFP4 decode and prefill on Metal" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    try expectExpertRelu2(s, 1);
+    try expectExpertRelu2(s, 16);
 }
