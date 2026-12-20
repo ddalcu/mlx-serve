@@ -1374,3 +1374,30 @@ test "qwen4_exp served: load refuses stream_experts on a tensor split" {
         try testing.expect(std.mem.indexOf(u8, why.why.slice(), "stream_experts") != null);
     }
 }
+
+fn cudaRowsSample(g: *ops.Graph, shape: []const c_int, seed: u64) !Array {
+    const key = try g.call(mlx.mlx_random_key, .{seed});
+    return g.call(mlx.mlx_random_normal, .{ shape.ptr, shape.len, mlx.mlx_dtype.bfloat16, @as(f32, 0), @as(f32, 0.25), key });
+}
+
+test "qwen4_exp CUDA rows: nine slots retain the solo router bits at both verify positions" {
+    if (!mlx.cudaAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const p = try Pair.open(.q4, 43);
+    defer p.close();
+    const t = p.served.qwen4Trunk().?;
+    var g = ops.Graph.init(testing.allocator, t.s);
+    defer g.deinit();
+    // Only the router needs to be wide enough to expose split-K rounding.
+    var layer = t.moe_layers[0].mlp.moe;
+    layer.router_w = try g.transpose(try cudaRowsSample(&g, &.{ 256, 2048 }, 77), &.{ 1, 0 });
+    layer.router_s = .{};
+    layer.router_b = .{};
+    const x = try cudaRowsSample(&g, &.{ 9, 2, 2048 }, 55);
+    var expected: [9]Array = undefined;
+    for (&expected, 0..) |*row, i| {
+        const j: c_int = @intCast(i);
+        row.* = try g.matmul(try g.sliceAxis(x, 0, j, j + 1), layer.router_w);
+    }
+    const joined = try g.adopt(try t.moeRouterLogits(x, &layer));
+    try ops.expectBitEqual(joined, try g.concat(&expected, 0));
+}
