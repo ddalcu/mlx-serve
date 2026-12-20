@@ -22,8 +22,35 @@ pub const rope_kernel: cuda.Kernel = .{
     .outputs = &.{"out"},
 };
 
-pub const Plan = struct { width: c_int = 0, cols: c_int = 0, threads: ?c_int = null };
+pub const Plan = struct { width: c_int = 0, cols: c_int = 0, threads: ?c_int = null, prompt: c_int = 0, split: bool = false };
 const Role = enum { router, shared_gate, injection };
+
+fn probe(g: *ops.Graph, markers: []const f32, m: c_int, k: c_int, n: c_int) ![*]const f32 {
+    const x = try g.astype(try g.fromSlice(f32, markers, &.{ m, k }), .bfloat16);
+    const w = try g.transpose(try g.ones(&.{ n, k }, .bfloat16), &.{ 1, 0 });
+    const result = try g.astype(try g.matmul(x, w), .float32);
+    try ops.eval(result);
+    return mlx.mlx_array_data_float32(result) orelse error.NoData;
+}
+
+/// Detect 16 BF16 partial sums in the solo HC projection. At each split,
+/// 257 rounds to 256 before the subtraction. A midpoint must still return one.
+fn hcSplits(plan: *Plan, g: *ops.Graph, m: c_int) !bool {
+    if (plan.prompt == m) return plan.split;
+    const markers = try g.a.alloc(f32, @intCast(m * 8192));
+    defer g.a.free(markers);
+    @memset(markers, 0);
+    for (1..17) |i| {
+        const p = (i - 1) * 8192 + (if (i == 16) 256 else i * 512);
+        markers[p - 16] = 256;
+        markers[p - 8] = 1;
+        markers[p] = -256;
+    }
+    const v = try probe(g, markers, m, 8192, 4);
+    plan.prompt = m;
+    plan.split = std.mem.allEqual(f32, v[0..60], 0) and v[60] == 1;
+    return plan.split;
+}
 
 /// Measure the device-dependent lane stride once per projection. Each warp reads
 /// 32 vectors of eight BF16 values. Warp zero loses its markers to cancellation.
@@ -39,11 +66,7 @@ fn soloThreads(plan: *Plan, g: *ops.Graph, k: c_int, n: c_int) !?c_int {
     markers[0] = 0x1p40;
     markers[8] = -0x1p40;
     for (1..spans) |i| markers[i * span] = 1;
-    const x = try g.astype(try g.fromSlice(f32, markers, &.{ 1, k }), .bfloat16);
-    const w = try g.transpose(try g.ones(&.{ n, k }, .bfloat16), &.{ 1, 0 });
-    const result = try g.astype(try g.matmul(x, w), .float32);
-    try ops.eval(result);
-    const observed = (mlx.mlx_array_data_float32(result) orelse return error.NoData)[0];
+    const observed = (try probe(g, markers, 1, k, n))[0];
     plan.width = k;
     plan.cols = n;
     plan.threads = null;
@@ -57,19 +80,7 @@ fn soloThreads(plan: *Plan, g: *ops.Graph, k: c_int, n: c_int) !?c_int {
 pub fn dot(comptime role: Role, t: *Trunk, x: Array, w: Array, scales: Array) !?Array {
     if (!cuda.enabled(t.s)) return null;
     const xs = mlx.getShape(x);
-    if (xs.len == 3 and xs[0] == 1) {
-        if (t.cuda_prompts.len == 0 or scales.ctx != null) return null;
-        // A prompt's solo reference is a matrix product, including its split-K order.
-        var graph = ops.Graph.init(t.allocator, t.s);
-        defer graph.deinit();
-        var parts: [@import("../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS]Array = undefined;
-        var start: c_int = 0;
-        for (t.cuda_prompts, 0..) |len, i| {
-            parts[i] = try graph.matmul(try graph.sliceAxis(x, 1, start, start + len), w);
-            start += len;
-        }
-        return graph.escape(try graph.concat(parts[0..t.cuda_prompts.len], 1));
-    }
+    if (xs.len == 3 and xs[0] == 1 and (t.cuda_prompts.len == 0 or scales.ctx != null)) return null;
     const name = switch (role) {
         .router => "Qwen4 router",
         .shared_gate => "Qwen4 shared gate",
@@ -87,7 +98,27 @@ pub fn dot(comptime role: Role, t: *Trunk, x: Array, w: Array, scales: Array) !?
         return cuda.decline(name, "output exceeds the CUDA grid");
     var g = ops.Graph.init(t.allocator, t.s);
     defer g.deinit();
-    const threads = try soloThreads(&t.cuda_dot_plans[@backingInt(role)], &g, k, n) orelse return cuda.decline(name, "unknown solo reduction");
+    const plan = &t.cuda_dot_plans[@backingInt(role)];
+    if (xs[0] == 1) {
+        const m = t.cuda_prompts[0];
+        if (role == .injection and k == 8192 and n == 4 and m >= 17 and m <= 8192 and t.cuda_prompts.len > 1 and
+            std.mem.allEqual(c_int, t.cuda_prompts, m) and try hcSplits(plan, &g, m))
+        {
+            const a = try g.transpose(try g.reshape(x, &.{ -1, 16, 512 }), &.{ 1, 0, 2 });
+            const b = try g.reshape(w, &.{ 16, 512, 4 });
+            const partials = try g.astype(try g.matmul(a, b), .float32);
+            return g.escape(try g.astype(try g.sum(partials, 0, true), .bfloat16));
+        }
+        // Unrecognized split-K orders require the original matrix geometry.
+        var parts: [@import("../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS]Array = undefined;
+        var start: c_int = 0;
+        for (t.cuda_prompts, 0..) |len, i| {
+            parts[i] = try g.matmul(try g.sliceAxis(x, 1, start, start + len), w);
+            start += len;
+        }
+        return g.escape(try g.concat(parts[0..t.cuda_prompts.len], 1));
+    }
+    const threads = try soloThreads(plan, &g, k, n) orelse return cuda.decline(name, "unknown solo reduction");
     const y = try cuda.launchGraph(&g, dot_kernel, .{ x, try g.transpose(w, &.{ 1, 0 }) }, .{
         .{ .shape = &.{ xs[0], xs[1], n }, .dtype = .bfloat16 },
     }, .{ xs[0] * xs[1] * n * threads, 1, 1 }, .{ threads, 1, 1 }, &.{}, "[cuda] Qwen4 row dots engaged\n", .{});
@@ -176,12 +207,10 @@ pub fn Parts(comptime T: type) type {
         len: usize = 0,
 
         pub fn deinit(self: *@This()) void {
-            for (self.items[0..self.len]) |part| {
-                inline for (@typeInfo(T).@"struct".field_names) |f| {
-                    const x = @field(part, f);
-                    if (x.ctx != null) _ = mlx.mlx_array_free(x);
-                }
-            }
+            for (self.items[0..self.len]) |part| inline for (@typeInfo(T).@"struct".field_names) |f| {
+                const x = @field(part, f);
+                if (x.ctx != null) _ = mlx.mlx_array_free(x);
+            };
         }
 
         pub fn add(self: *@This(), part: T) void {

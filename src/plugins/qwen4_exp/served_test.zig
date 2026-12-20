@@ -1394,10 +1394,8 @@ test "qwen4_exp CUDA rows: nine slots retain the solo router bits at both verify
     layer.router_b = .{};
     const x = try cudaRowsSample(&g, &.{ 9, 2, 2048 }, 55);
     var expected: [9]Array = undefined;
-    for (&expected, 0..) |*row, i| {
-        const j: c_int = @intCast(i);
-        row.* = try g.matmul(try g.sliceAxis(x, 0, j, j + 1), layer.router_w);
-    }
+    for (&expected, 0..) |*row, i|
+        row.* = try g.matmul(try g.sliceAxis(x, 0, @intCast(i), @intCast(i + 1)), layer.router_w);
     const joined = try g.adopt(try t.moeRouterLogits(x, &layer));
     try ops.expectBitEqual(joined, try g.concat(&expected, 0));
 }
@@ -1415,10 +1413,8 @@ test "qwen4_exp CUDA rows: dense router, shared gate and HC equal individual BF1
         const w = try g.transpose(try cudaRowsSample(&g, &.{ n, k }, 100), &.{ 1, 0 });
         const x = try cudaRowsSample(&g, &.{ b, 1, k }, 8);
         var expected: [65]Array = undefined;
-        for (expected[0..@intCast(b)], 0..) |*row, i| {
-            const j: c_int = @intCast(i);
-            row.* = try g.matmul(try g.sliceAxis(x, 0, j, j + 1), w);
-        }
+        for (expected[0..@intCast(b)], 0..) |*row, i|
+            row.* = try g.matmul(try g.sliceAxis(x, 0, @intCast(i), @intCast(i + 1)), w);
         const got = try g.adopt((try rows.dot(.router, t, x, w, .{})) orelse return error.DotDeclined);
         try ops.expectBitEqual(got, try g.concat(expected[0..@intCast(b)], 0));
     }
@@ -1434,10 +1430,8 @@ test "qwen4_exp CUDA rows: partial and full rotations match scalar offsets" {
         defer g.deinit();
         const x = try cudaRowsSample(&g, &.{ 64, 128, 1, case[0] }, 144);
         var expected: [64]Array = undefined;
-        for (&expected, 0..) |*row, i| {
-            const j: c_int = @intCast(i);
-            row.* = try g.rope(try g.sliceAxis(x, 0, j, j + 1), case[1], 1000000, j + 35);
-        }
+        for (&expected, 0..) |*row, i|
+            row.* = try g.rope(try g.sliceAxis(x, 0, @intCast(i), @intCast(i + 1)), case[1], 1000000, @intCast(i + 35));
         const pos = try g.arange(35, 99, 1, .int32);
         const got = try g.adopt((try @import("cuda_rows.zig").rotate(t, x, case[1], .{ .value = 1000000, .has_value = true }, pos)) orelse return error.RopeDeclined);
         try ops.expectBitEqual(got, try g.concat(&expected, 0));
@@ -1482,10 +1476,8 @@ test "qwen4_exp CUDA rows: packed decode columns match solo affine matvecs" {
         const sc = try g.call(mlx.mlx_vector_array_get, .{ q, 1 });
         const bi = try g.call(mlx.mlx_vector_array_get, .{ q, 2 });
         var expected: [17]Array = undefined;
-        for (&expected, 0..) |*row, i| {
-            const j: c_int = @intCast(i);
-            row.* = try g.qmm(try g.sliceAxis(x, 0, j, j + 1), codes, sc, bi, group, bits);
-        }
+        for (&expected, 0..) |*row, i|
+            row.* = try g.qmm(try g.sliceAxis(x, 0, @intCast(i), @intCast(i + 1)), codes, sc, bi, group, bits);
         const got = (try rows.affine(&g, x, codes, sc, bi, null, @intCast(bits), @intCast(group))) orelse return error.AffineDeclined;
         const solo = try g.concat(&expected, 0);
         try ops.expectBitEqual(got, solo);
