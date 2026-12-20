@@ -125,6 +125,11 @@ fn k2EffortFor(effort: ?[]const u8) []const u8 {
     return "high";
 }
 
+/// gpt-oss prints `Reasoning: <effort>` into its system message, in K2's low|medium|high.
+fn isGptOssEffortTemplate(tpl: []const u8) bool {
+    return std.mem.indexOf(u8, tpl, "\"Reasoning: \" + reasoning_effort") != null;
+}
+
 /// `effort` is the client's raw `reasoning_effort` string (null when the
 /// request didn't send one) — today only the dsv4 family maps it into the
 /// template; other families keep their fixed vocabulary.
@@ -214,6 +219,8 @@ fn familyEffort(tpl: []const u8, effort: ?[]const u8, enable_thinking: bool) ?[]
     if (std.mem.indexOf(u8, tpl, "reasoning_effort in ['low', 'high']") != null) return glm5EffortFor(effort);
     if (isKolibriEffortTemplate(tpl)) return kolibriEffortFor(effort, enable_thinking);
     if (std.mem.indexOf(u8, tpl, "Thinking effort level") != null) return inklingEffortFor(tpl, effort, enable_thinking);
+    // It has no thinking-off arm, so thinking-off takes the cheapest level.
+    if (isGptOssEffortTemplate(tpl)) return if (enable_thinking) k2EffortFor(effort) else "low";
     return null;
 }
 
@@ -418,6 +425,28 @@ test "serializeExtraContext: glm5_next maps effort onto low|high|max" {
     };
     for (cases) |c| {
         const r = try serializeExtraContext(allocator, &glm, true, c.in);
+        defer allocator.free(r);
+        var want: [64]u8 = undefined;
+        try testing.expect(std.mem.indexOf(u8, r, try std.fmt.bufPrint(&want, "\"reasoning_effort\":\"{s}\"", .{c.out})) != null);
+    }
+}
+
+test "serializeExtraContext: gpt-oss gets the client's low|medium|high, not hy3's blanket high" {
+    const allocator = testing.allocator;
+    // The line gpt-oss's template renders the effort with.
+    const tpl = "{{- \"Reasoning: \" + reasoning_effort + \"\\n\\n\" }}";
+    const cfg = ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = allocator };
+    const cases = [_]struct { in: ?[]const u8, thinking: bool, out: []const u8 }{
+        .{ .in = "low", .thinking = true, .out = "low" },
+        .{ .in = "medium", .thinking = true, .out = "medium" },
+        .{ .in = "high", .thinking = true, .out = "high" },
+        .{ .in = "minimal", .thinking = true, .out = "low" },
+        .{ .in = "xhigh", .thinking = true, .out = "high" },
+        .{ .in = null, .thinking = true, .out = "high" },
+        .{ .in = "none", .thinking = false, .out = "low" },
+    };
+    for (cases) |c| {
+        const r = try serializeExtraContext(allocator, &cfg, c.thinking, c.in);
         defer allocator.free(r);
         var want: [64]u8 = undefined;
         try testing.expect(std.mem.indexOf(u8, r, try std.fmt.bufPrint(&want, "\"reasoning_effort\":\"{s}\"", .{c.out})) != null);

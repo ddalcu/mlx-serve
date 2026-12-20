@@ -547,6 +547,7 @@ Valid during `load` only: the model keeps none of its pointers.
 | `grant` | `?*ContextGrant` | `null` | Where the load reports what it serves (`reportGrant`); null = the host reads none. |
 | `stream_kind` | `StreamKind` | `.gpu` | The kind of `stream` (`StreamKind`): the host states it from the stream it hands this load, so a load never guesses its device from the process. Read through `streamKind`. |
 | `dist` | `?*const DistOps` | `null` | Tensor-parallel collectives for a `ModelTable.dist` plugin loaded on a `--dist tensor` group; null otherwise. Read through `distOps()` so older hosts that predate this field read null. |
+| `memory_bound` | `bool` | `false` | The pack as it lies on disk leaves the served context bound by memory, under what the model is configured for: a load that can trade speed for resident bytes should. Read through `memoryBound()`. |
 
 ### `StreamKind` (enum(u8))
 
@@ -1136,6 +1137,7 @@ A model plugin's table, exported as `exportName(name, version)`. `claims` and `p
 | `passes` | `?*const PassHooks` | `null` | The model sizes and cuts its own prompt passes; null = the engine's chunk ladder. Read it only when `size` reaches it (`passHooks`). |
 | `ready` | `?*const fn (m: *anyopaque) callconv(.c) void` | `null` | The load's own warm-up has run and the model serves requests from now on: work the plugin does only while it warms stops here. Once per load, on the inference thread, after the load's own requests (`--warmup-full`) and before the first one it serves. Read it through `readyOf`. |
 | `forward_group` | `?*const fn (m: *anyopaque, fs: [*]const Forward, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict` | `null` | Several slots' prompt spans as one call (`Caps.batches_prefill`, the engine's batched prefill): `fs[k]` is slot k's forward exactly as a single-slot prefill would carry it, and `outs[k]` receives its result (logits and hidden rows over that slot's span). Every `fs[k]` names one slot and one position. The plugin may run them as one batched trunk; it writes every `outs[k]`. Null = the plugin prefills one slot at a time. One call can mix row kinds: a 1-token span rides as a single `.decode` row among `.prefill` rows, and rows may carry different `adapter_id`s. |
+| `shed_bytes` | `?*const fn (m: *anyopaque) callconv(.c) u64` | `null` | After the load: the bytes this model holds fewer than its pack's shards (a compacted bank, a dropped tensor). The engine sizes the chunk and the context from the shards less this, where it would floor at all of them. Null = none. Read it through `shedOf`. |
 
 ### `declaresMode(caps: Caps, mode: Mode) bool`
 
