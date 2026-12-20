@@ -1614,6 +1614,91 @@ pub fn argmaxHeadEligible(xfm: *const Transformer, sampling: @import("../../../s
         (if (xfm.config.plugin) |pb| pb.parsed.caps.argmax_head else false);
 }
 
+/// Whether a built row asks the fused head for winning ids (`Logits.argmax`): a plain greedy
+/// decode draw only — the prompt's one-row final span arrives as `.decode` under `ctx.prefill`
+/// and the drafter arms read it as logits, so every verify, capture, embed-spliced row (a
+/// speech turn's mask differs), ple-deferred settle and cache-only chunk keeps real logits.
+pub fn argmaxDraw(ctx: *const ForwardCtx, mode: abi.Mode, rows: u32, capture: bool, head: bool, drop_logits: bool) bool {
+    return ctx.argmax_head and mode == .decode and rows == 1 and !ctx.prefill and !capture and !ctx.spec_verify and head and !drop_logits and !ctx.ple_defer and ctx.step_embeds == null;
+}
+
+test "driver: a fused argmax head answers only a plain greedy decode draw" {
+    const testing = std.testing;
+    const sampling_mod = @import("../../../sdk/request/sampling.zig");
+
+    var table: abi.ModelTable = undefined;
+    var binding: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .argmax_head = true } } };
+    var xfm: Transformer = undefined;
+    xfm.config = .{ .plugin = &binding };
+    const eligible = argmaxHeadEligible;
+
+    // Greedy, no logprobs, nothing reshaping the logits, plugin declares the head: eligible.
+    try testing.expect(eligible(&xfm, .{ .temperature = 0 }, 0));
+    // Every blocker keeps real logits: temperature, logprobs, penalties, a grammar
+    // constraint, a plugin that never declared the head, no plugin at all.
+    try testing.expect(!eligible(&xfm, .{ .temperature = 0.7 }, 0));
+    try testing.expect(!eligible(&xfm, .{ .temperature = 0 }, 1));
+    try testing.expect(!eligible(&xfm, .{ .temperature = 0, .repeat_penalty = 1.1 }, 0));
+    try testing.expect(!eligible(&xfm, .{ .temperature = 0, .presence_penalty = 0.5 }, 0));
+    var constraint: @import("../../../sdk/grammar/constraint.zig").Constraint = undefined;
+    try testing.expect(!eligible(&xfm, .{ .temperature = 0, .constraint = &constraint }, 0));
+    binding.parsed.caps.argmax_head = false;
+    try testing.expect(!eligible(&xfm, .{ .temperature = 0 }, 0));
+    xfm.config.plugin = null;
+    try testing.expect(!eligible(&xfm, .{ .temperature = 0 }, 0));
+
+    // The think-boundary temperature switch (`Generator.syncThinkingTemperature` re-arms
+    // `ctx.argmax_head` through this predicate): the PHASE temperature decides the head —
+    // a greedy think inside a sampled answer arms it, and a sampled think inside a greedy
+    // answer drops it.
+    binding.parsed.caps.argmax_head = true;
+    xfm.config.plugin = &binding;
+    var tb_in: @import("../../../sdk/request/forced.zig").ThinkBound = .{ .budget = 8, .opener_id = null, .closer_id = 0, .forced = &.{}, .in_think = true };
+    var tb_out = tb_in;
+    tb_out.in_think = false;
+    const phase = sampling_mod.SamplingParams.phaseTemperature;
+    try testing.expect(eligible(&xfm, .{ .temperature = phase(0.8, 0.0, &tb_in) }, 0));
+    try testing.expect(!eligible(&xfm, .{ .temperature = phase(0.8, 0.0, &tb_out) }, 0));
+    try testing.expect(!eligible(&xfm, .{ .temperature = phase(0.0, 0.7, &tb_in) }, 0));
+    try testing.expect(eligible(&xfm, .{ .temperature = phase(0.0, 0.7, &tb_out) }, 0));
+
+    // The per-row gate fires only on the one forward that IS a plain greedy draw.
+    var ctx: ForwardCtx = undefined;
+    ctx.step_embeds = null;
+    ctx.ple_defer = false;
+    ctx.spec_verify = false;
+    ctx.prefill = false;
+    ctx.argmax_head = true;
+    try testing.expect(argmaxDraw(&ctx, .decode, 1, false, true, false));
+    // Verify mode, a batched/multi-row draw, capture, a headless row and a cache-only
+    // chunk each keep real logits.
+    try testing.expect(!argmaxDraw(&ctx, .verify, 1, false, true, false));
+    try testing.expect(!argmaxDraw(&ctx, .prefill, 1, false, true, false));
+    try testing.expect(!argmaxDraw(&ctx, .decode, 2, false, true, false));
+    try testing.expect(!argmaxDraw(&ctx, .decode, 1, true, true, false));
+    try testing.expect(!argmaxDraw(&ctx, .decode, 1, false, false, false));
+    try testing.expect(!argmaxDraw(&ctx, .decode, 1, false, true, true));
+    // The prompt's one-row final span arrives as .decode under `ctx.prefill`, the drafter
+    // arms' first draw reads it as logits — so do ple-deferred settles and embed-spliced
+    // rows (a speech turn binds its own mask, not the one captured at init).
+    ctx.prefill = true;
+    try testing.expect(!argmaxDraw(&ctx, .decode, 1, false, true, false));
+    ctx.prefill = false;
+    ctx.spec_verify = true;
+    try testing.expect(!argmaxDraw(&ctx, .decode, 1, false, true, false));
+    ctx.spec_verify = false;
+    ctx.ple_defer = true;
+    try testing.expect(!argmaxDraw(&ctx, .decode, 1, false, true, false));
+    ctx.ple_defer = false;
+    var dummy: u8 = 0;
+    ctx.step_embeds = .{ .ctx = &dummy };
+    try testing.expect(!argmaxDraw(&ctx, .decode, 1, false, true, false));
+    // And the whole gate is off when the request never qualified.
+    ctx.step_embeds = null;
+    ctx.argmax_head = false;
+    try testing.expect(!argmaxDraw(&ctx, .decode, 1, false, true, false));
+}
+
 /// Builds `row`'s `Forward` for `ctx` over `token_ids` (shape `[1, rows]`, checked by the caller),
 /// exactly as `forward` builds its one row. `progress_allowed` is false on the group path: the
 /// prompt-progress pointer is per-solo-forward accounting, and a group call has no single reader.
@@ -1663,7 +1748,7 @@ fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ab
     // into `ctx.argmax_head`); verify, capture, an embed-spliced row (a speech turn's mask differs) and the
     // prompt's one-row final span keep real logits — the span arrives as `.decode`, and the drafter arms'
     // first draw reads it as logits.
-    const argmax = ctx.argmax_head and mode == .decode and rows == 1 and !ctx.prefill and !capture and !ctx.spec_verify and head and !drop_logits and !ctx.ple_defer and ctx.step_embeds == null;
+    const argmax = argmaxDraw(ctx, mode, rows, capture, head, drop_logits);
     row.f = .{
         .mode = mode,
         .row_exact = xfm.config.dflash_bound,
