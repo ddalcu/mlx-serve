@@ -28,6 +28,7 @@ const capAcceptedForTokenBudget = @import("verify.zig").capAcceptedForTokenBudge
 const dsparkCopyLen = @import("verify.zig").dsparkCopyLen;
 const mtp_lookup = @import("mtp_lookup.zig");
 const mtpBatchedAcceptGraph = @import("mtp/batched_graph.zig").mtpBatchedAcceptGraph;
+const mtpBatchedCoupledGraph = @import("mtp/batched_graph.zig").mtpBatchedCoupledGraph;
 const mtpBatchedTypicalGraph = @import("mtp/batched_graph.zig").mtpBatchedTypicalGraph;
 const mtp_acceptance = @import("../../../sdk/spec/mtp_acceptance.zig");
 const MtpBatchedGraph = @import("mtp/batched_graph.zig").MtpBatchedGraph;
@@ -44,7 +45,6 @@ const specDecodeUnsupported = @import("verify.zig").specDecodeUnsupported;
 const intree = @import("../plugin/intree.zig");
 const abi = @import("../../../abi/plugin.zig");
 const plugin_driver = @import("../plugin/driver.zig");
-
 
 /// Which DSpark accept rule (if any) the dsv4 chokepoint may arm for a
 /// request. Pure over its inputs so every arm is unit-testable.
@@ -74,14 +74,19 @@ pub fn dsparkArmFor(sampling: SamplingParams, logprobs_n: u32) DsparkArm {
 /// output distribution serial sampling's. `typical` (opt-in, LOSSY: the request's `mtp_acceptance`, `--mtp-typical
 /// <delta>`, or a served drafter's `NativeDrafter.default_typical`): draft k kept iff
 /// p_k > min(eps, delta * e^-H(p)), Medusa's form, deterministic, the first reject drawn from p
-/// (`mtpBatchedTypicalGraph`, the MTP head's graph). Greedy requests never reach either (argmax equality).
-pub const Rule = union(enum) { exact, typical: mtp_acceptance.Typical };
+/// (`mtpBatchedTypicalGraph`, the MTP head's graph). `coupled` (opt-in, exact): plasm's 1-uniform rule
+/// (ROCm/plasm #103) — one keyed categorical per verify row, the draft kept where the draw IS the draft, the
+/// disagreeing draw emitted; lossless, and a seeded request's output cannot move with batch composition
+/// (`mtpBatchedCoupledGraph`). Greedy requests never reach either (argmax equality).
+pub const Rule = union(enum) { exact, typical: mtp_acceptance.Typical, coupled };
 
 /// The one owner of a sampled round's rule: typical only where the request asked for it (`typical` set) and the drafts
 /// are the model's own proposals. A draft copied from the context (a copy round, as a prompt lookup's) is a point mass
 /// the model did not propose: typical acceptance keeps it whenever the target clears its floor, so an echo of the
-/// context would feed itself; it keeps the exact rule.
-pub fn draftRule(typical: ?mtp_acceptance.Typical, context_draft: bool) Rule {
+/// context would feed itself; it keeps the exact rule. Coupled survives a copy round — its acceptance is the target
+/// mass on the draft and the emission stays an exact row draw, so the one-draw-per-token stream is unbroken.
+pub fn draftRule(typical: ?mtp_acceptance.Typical, coupled: bool, context_draft: bool) Rule {
+    if (coupled) return .coupled;
     if (context_draft) return .exact;
     return if (typical) |t| .{ .typical = t } else .exact;
 }
@@ -282,7 +287,7 @@ fn nativeSampledRound(self: *Generator, allocator: std.mem.Allocator, plan: Nati
     errdefer if (!closed) {
         _ = plugin_driver.nativeFinish(self.xfm, &self.ctx, 0) catch 0;
     };
-    const drawn = try stochasticVerdict(self, v.logits, ids, self.xfm.config.vocab_size, ask.cap, if (v.law.ctx != null) v.law else null, draftRule(self.dspark_typical, plan.kind == .copy));
+    const drawn = try stochasticVerdict(self, v.logits, ids, self.xfm.config.vocab_size, ask.cap, if (v.law.ctx != null) v.law else null, draftRule(self.dspark_typical, self.dspark_coupled, plan.kind == .copy));
     const verdict = stopPending(drawn, ids, ask.stops);
     closed = true;
     const position = try plugin_driver.nativeFinish(self.xfm, &self.ctx, verdict.accepted);
@@ -334,9 +339,9 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         asks[i] = ask;
     }
     const xfm = gens[0].xfm;
-    // The plugin's fused round accepts by the exact rule: a slot under the typical rule takes the split round.
+    // The plugin's fused round accepts by the exact rule: a slot under the typical or coupled rule takes the split round.
     var typical = false;
-    for (gens) |gen| typical = typical or (gen.dspark_stochastic and gen.dspark_typical != null);
+    for (gens) |gen| typical = typical or (gen.dspark_stochastic and (gen.dspark_typical != null or gen.dspark_coupled));
     // Fused GPU-side draft tree + sampling + accept path (zero host-side dense prob scatter or mid-round sync).
     if (!typical and plugin_driver.nativeStepGroupAvail(xfm)) {
         var step_asks = asks;
@@ -430,8 +435,8 @@ pub fn nativeGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         if (alike) {
             const mine = try groupProbsRow(filtered, at, @intCast(ids.len), xfm.s);
             defer _ = mlx.mlx_array_free(mine);
-            pend[k] = try acceptStartProbs(gens[k], mine, gens[k].nextDraw(), ids, vocab, law, draftRule(gens[k].dspark_typical, plans[k].kind == .copy));
-        } else pend[k] = try acceptStart(gens[k], v.logits, ids, vocab, law, draftRule(gens[k].dspark_typical, plans[k].kind == .copy));
+            pend[k] = try acceptStartProbs(gens[k], mine, gens[k].nextDraw(), ids, vocab, law, draftRule(gens[k].dspark_typical, gens[k].dspark_coupled, plans[k].kind == .copy));
+        } else pend[k] = try acceptStart(gens[k], v.logits, ids, vocab, law, draftRule(gens[k].dspark_typical, gens[k].dspark_coupled, plans[k].kind == .copy));
     }
     // The greedy slots' rows pick as one block, the trunk's own argmax under the serial sampler's suppress mask.
     var picked: ?CommittedArgmax = null;
@@ -548,8 +553,8 @@ fn nativeRound(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResu
     // Fused GPU-side draft tree + accept path for solo greedy & sampled requests (bypassed for load timing and keyed serial).
     const is_timing = if (self.dspark_pol) |*p| p.timing != null else false;
     const is_keyed = self.dspark_stochastic and env.on(.MLX_SERVE_KEYED_SAMPLING) and keyedSerial(self.sampling);
-    // The plugin's fused round accepts by the exact rule: a request under the typical rule takes the split round.
-    const is_typical = self.dspark_stochastic and self.dspark_typical != null;
+    // The plugin's fused round accepts by the exact rule: a request under the typical or coupled rule takes the split round.
+    const is_typical = self.dspark_stochastic and (self.dspark_typical != null or self.dspark_coupled);
     if (!is_timing and !is_keyed and !is_typical and plugin_driver.nativeStepGroupAvail(self.xfm)) {
         var copy_slice = plan.copy;
         if (copy_slice.len == 0) {
@@ -804,7 +809,7 @@ pub fn nextDraw(self: *Generator) SamplingParams {
 pub fn dsparkStochasticRound(self: *Generator, allocator: std.mem.Allocator, comptime mod: type, mdl: anytype, t1: u32, accepted_cap: u32, copy: ?*const mod.DsparkDraft, source: DraftSource) !mod.DsparkRound {
     var pending = if (copy) |d| try mod.dsparkBeginWith(mdl, allocator, &mdl.dec_state.?, t1, d) else try mod.dsparkBegin(mdl, allocator, &mdl.dec_state.?, t1);
     defer pending.deinit();
-    const drawn = try stochasticVerdict(self, pending.vl_g, pending.verify[0 .. pending.b + 1], mdl.vocab, accepted_cap, null, draftRule(self.dspark_typical, source == .context));
+    const drawn = try stochasticVerdict(self, pending.vl_g, pending.verify[0 .. pending.b + 1], mdl.vocab, accepted_cap, null, draftRule(self.dspark_typical, self.dspark_coupled, source == .context));
     const verdict = stopPending(drawn, pending.verify[0 .. pending.b + 1], self.eos_token_ids);
     pending.lapVerify(mdl);
 
@@ -953,15 +958,20 @@ pub fn acceptStartProbs(self: *Generator, probs_all: mlx.mlx_array, sp: Sampling
         p.draft_arrs[k] = mlx.mlx_array_new_data(&idv, &idshape, 1, .int32);
         p.n_arrs += 1;
     }
-    if (law) |q| for (0..b) |k| {
-        const ki: c_int = @intCast(k);
-        p.q_rows[k] = mlx.mlx_array_new();
-        p.n_q += 1;
-        try mlx.check(mlx.mlx_slice(&p.q_rows[k], q, &[_]c_int{ ki, 0 }, 2, &[_]c_int{ ki + 1, @intCast(vocab) }, 2, &[_]c_int{ 1, 1 }, 2, s));
-    };
-    const q_in: ?[]const mlx.mlx_array = if (law != null) p.q_rows[0..b] else null;
+    if (law != null and rule != .coupled) {
+        const q = law.?;
+        for (0..b) |k| {
+            const ki: c_int = @intCast(k);
+            p.q_rows[k] = mlx.mlx_array_new();
+            p.n_q += 1;
+            try mlx.check(mlx.mlx_slice(&p.q_rows[k], q, &[_]c_int{ ki, 0 }, 2, &[_]c_int{ ki + 1, @intCast(vocab) }, 2, &[_]c_int{ 1, 1 }, 2, s));
+        }
+    }
+    const q_in: ?[]const mlx.mlx_array = if (law != null and rule != .coupled) p.q_rows[0..b] else null;
     p.bg = switch (rule) {
         .exact => try mtpBatchedAcceptGraph(probs_all, p.draft_arrs[0..b], q_in, b, sp, s),
+        // accept_p[k] = the coupled verdict (draw == draft ? 1 : 0); corr_samples[k] = row k's own draw.
+        .coupled => try mtpBatchedCoupledGraph(probs_all, p.draft_arrs[0..b], null, b, .{}, sp, s),
         // accept_p = p(draft), accept_q = the row's floor min(eps, delta * e^-H); the corrections draw from p.
         .typical => |t| try mtpBatchedTypicalGraph(probs_all, p.draft_arrs[0..b], q_in, b, mtp_acceptance.param(.{ .typical = t }), sp, s),
     };
@@ -990,7 +1000,9 @@ pub fn acceptRead(self: *Generator, p: *PendingAccept, accepted_cap: u32) !Verdi
     } else null;
     var accepted: u32 = 0;
     switch (p.rule) {
-        .exact => while (accepted < p.b) {
+        // Coupled's accept_p is already the verdict (1/0): acceptProb reads it the same way, the draw
+        // consumed is a constant.
+        .exact, .coupled => while (accepted < p.b) {
             const accept_prob = acceptProb(p_data[accepted], if (q_data) |q| q[accepted] else null);
             const u: f32 = self.prng.random().float(f32);
             if (u >= accept_prob) break;
@@ -1186,7 +1198,6 @@ test "keyed DSpark (GPU): k-row verify draws equal k sequential 1-row draws over
     try testing.expectEqual(@as(usize, 0), flips);
 }
 
-
 test "native speculation: shared DSpark environment policy" {
     const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
     defer saved.restore();
@@ -1227,7 +1238,6 @@ test "dsv4: nextPld on a chokepoint-disabled generator stays serial (DSV4_MINI)"
     const path = std.mem.span(path_z);
     const allocator = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
-
 
     // Never read by the Generator (stored only) — see the field comment.
     var tok_dummy: Tokenizer = undefined;
@@ -1404,7 +1414,6 @@ test "dsv4: stochastic dspark engages at sampled temperature and keeps the exit 
     const allocator = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
 
-
     // Never read by the Generator (stored only) — see the field comment.
     var tok_dummy: Tokenizer = undefined;
 
@@ -1555,10 +1564,15 @@ test "dspark drafting backoff: prose rounds that lose to the plain step are skip
 
 test "draftRule: typical only where the request asked for it and the drafts are the model's; a copied draft stays exact" {
     const t: mtp_acceptance.Typical = .{ .delta = 0.3, .eps = 0.09 };
-    try testing.expectEqual(Rule.exact, draftRule(null, false));
-    try testing.expectEqual(Rule.exact, draftRule(null, true));
-    try testing.expectEqual(Rule{ .typical = t }, draftRule(t, false));
-    try testing.expectEqual(Rule.exact, draftRule(t, true));
+    try testing.expectEqual(Rule.exact, draftRule(null, false, false));
+    try testing.expectEqual(Rule.exact, draftRule(null, false, true));
+    try testing.expectEqual(Rule{ .typical = t }, draftRule(t, false, false));
+    try testing.expectEqual(Rule.exact, draftRule(t, false, true));
+    // Coupled wins over a copied draft too: its copy-round acceptance is already the
+    // target mass on the draft, and only it keeps the one-draw-per-token stream.
+    try testing.expectEqual(Rule.coupled, draftRule(null, true, false));
+    try testing.expectEqual(Rule.coupled, draftRule(null, true, true));
+    try testing.expectEqual(Rule.coupled, draftRule(t, true, true));
 }
 
 // Bar: under the typical rule a draft whose p clears its row's floor min(eps, delta * e^-H) is always kept and one under
@@ -1599,6 +1613,49 @@ test "dspark typical accept (GPU): the floor decides with no uniform, and every 
     defer planted.deinit();
     acceptKick(&planted);
     try testing.expectEqual(@as(u32, 0), (try acceptRead(&gen, &planted, 1)).accepted);
+}
+
+// Bar: under the coupled rule a draft is kept iff the row's own filtered draw IS the draft (a delta row's certain draw,
+// a coin-flip row's ~p rate over seeds), and a reject emits that same draw — every emitted token one exact draw of its row.
+test "dspark coupled accept (GPU): the row's own draw carries the verdict, and a reject emits it" {
+    if (env.get(._GPU_WINDOW_LOCKED) == null) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const V = 4;
+    // A delta row: the draw is token 0 with certainty, so draft 0 is kept and any other draft is
+    // rejected with next_token the draw itself.
+    const sure = [V]f32{ 1.0, 0.0, 0.0, 0.0 };
+    var pv: [2 * V]f32 = undefined;
+    @memcpy(pv[0..V], &sure);
+    @memcpy(pv[V..], &sure);
+    const probs = mlx.mlx_array_new_data(&pv, &[_]c_int{ 1, 2, V }, 3, .float32);
+    defer _ = mlx.mlx_array_free(probs);
+    var xfm: Transformer = undefined;
+    xfm.s = mlx.gpuStream();
+    var gen: Generator = undefined;
+    gen.penalty_counts = .{};
+    gen.xfm = &xfm;
+    gen.prng = std.Random.DefaultPrng.init(7);
+    for ([_]struct { draft: u32, accepted: u32 }{ .{ .draft = 0, .accepted = 1 }, .{ .draft = 2, .accepted = 0 } }) |c| {
+        var pa = try acceptStartProbs(&gen, probs, .{ .temperature = 1, .seed = 3 }, &.{ 0, c.draft }, V, null, .coupled);
+        defer pa.deinit();
+        acceptKick(&pa);
+        const v = try acceptRead(&gen, &pa, 1);
+        try testing.expectEqual(c.accepted, v.accepted);
+        if (c.accepted == 0) try testing.expectEqual(@as(u32, 0), v.next_token);
+    }
+    // A coin-flip row: over fixed seeds the keep rate is the target mass on the draft (~0.5),
+    // never min(1, p/q)-biased.
+    const half = [V]f32{ 0.5, 0.5, 0.0, 0.0 };
+    @memcpy(pv[0..V], &half);
+    @memcpy(pv[V..], &half);
+    var kept: u32 = 0;
+    for (0..100) |trial| {
+        var pa = try acceptStartProbs(&gen, probs, .{ .temperature = 1, .seed = @intCast(1000 + trial) }, &.{ 0, 1 }, V, null, .coupled);
+        defer pa.deinit();
+        acceptKick(&pa);
+        kept += (try acceptRead(&gen, &pa, 1)).accepted;
+    }
+    try testing.expect(kept > 30 and kept < 70);
 }
 
 test "an accepted stop id is the pending token, and the drafts before it are what the round keeps" {

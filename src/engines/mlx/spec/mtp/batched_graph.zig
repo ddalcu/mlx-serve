@@ -10,7 +10,6 @@ const seedKey = @import("../../sampling/lazy.zig").seedKey;
 const verifyRows2d = @import("../../sampling/spec_sampling.zig").verifyRows2d;
 const guardedResidualRows = @import("../../sampling/spec_sampling.zig").guardedResidualRows;
 
-
 /// Batched accept/correction graph for one stochastic round. Replaces
 /// the per-position construction — m single-element gathers + concat
 /// for accept_p (again for accept_q under sharp drafts) and 1+m
@@ -174,6 +173,81 @@ pub fn mtpBatchedAcceptGraph(
     }
 
     return .{ .corr_samples = corr_samples, .accept_p = accept_p, .accept_q = accept_q };
+}
+
+/// The coupled arm's graph (plasm's 1-uniform rule, ROCm/plasm #103):
+/// ONE categorical over the whole [1+m] filtered target stack — no
+/// proposal rows, no reject residual, no draft-position gathers.
+/// `corr_samples[k]` is row k's own draw: for a kept draft it equals the
+/// draft, the first disagreeing row's draw is the exact reject emission,
+/// and row m is the bonus draw, so every emitted token is an exact draw
+/// from its row's p (lossless) while the round spends exactly one keyed
+/// draw per emitted token — a seeded request's output cannot move with
+/// batch composition or with speculation on/off. `accept_p[k]` encodes
+/// the verdict — 1.0 where row k's draw IS the draft, else 0.0 — so the
+/// unchanged `exactPrefix` walk keeps every position up to the first
+/// disagreement and `accept_q` stays empty. Acceptance is the target
+/// mass on the drafted token instead of min(1, p/q), the price for the
+/// invariance; matched drafts make it near-identical.
+pub fn mtpBatchedCoupledGraph(
+    probs_all: mlx.mlx_array,
+    draft_arrs: []const mlx.mlx_array,
+    _: ?[]const mlx.mlx_array,
+    m: u32,
+    _: mtp_acceptance.Param,
+    sampling: SamplingParams,
+    s: mlx.mlx_stream,
+) !MtpBatchedGraph {
+    const mi: c_int = @intCast(m);
+    const p2d = try verifyRows2d(probs_all, m, s);
+    defer _ = mlx.mlx_array_free(p2d);
+
+    var row_samples = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(row_samples);
+    {
+        var logp = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(logp);
+        try mlx.check(mlx.mlx_log(&logp, p2d, s));
+        const key = seedKey(sampling);
+        defer _ = mlx.mlx_array_free(key);
+        var sampled = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sampled);
+        try mlx.check(mlx.mlx_random_categorical(&sampled, logp, -1, key, s));
+        try mlx.check(mlx.mlx_astype(&row_samples, sampled, .int32, s));
+    }
+
+    var ids_2d = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ids_2d);
+    {
+        const vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        for (draft_arrs[0..m]) |arr| _ = mlx.mlx_vector_array_append_value(vec, arr);
+        var flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(flat);
+        try mlx.check(mlx.mlx_concatenate_axis(&flat, vec, 0, s));
+        const id2_shape = [_]c_int{ mi, 1 };
+        try mlx.check(mlx.mlx_reshape(&ids_2d, flat, &id2_shape, 2, s));
+    }
+
+    var accept_p = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(accept_p);
+    {
+        var head = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(head);
+        try mlx.check(mlx.mlx_slice(&head, row_samples, &[_]c_int{0}, 1, &[_]c_int{mi}, 1, &[_]c_int{1}, 1, s));
+        var head2 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(head2);
+        try mlx.check(mlx.mlx_reshape(&head2, head, &[_]c_int{ mi, 1 }, 2, s));
+        var eq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(eq);
+        try mlx.check(mlx.mlx_equal(&eq, head2, ids_2d, s));
+        var flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(flat);
+        try mlx.check(mlx.mlx_reshape(&flat, eq, &[_]c_int{mi}, 1, s));
+        try mlx.check(mlx.mlx_astype(&accept_p, flat, .float32, s));
+    }
+
+    return .{ .corr_samples = row_samples, .accept_p = accept_p, .accept_q = .{ .ctx = null } };
 }
 
 pub fn mtpBatchedTypicalGraph(
@@ -416,7 +490,6 @@ pub fn mtpBatchedLossyGraph(
 }
 
 // ── tests ──
-
 
 test "batched corrections: point-mass residuals sample deterministically, accept vec gathers draft probs" {
     const s = mlx.gpuStream();
@@ -758,4 +831,3 @@ test "batched corrections: NaN in proposal does not emit token 0 and falls back 
     try testing.expectEqual(@as(i32, 3), corr[1]);
     try testing.expectEqual(@as(i32, 1), corr[2]);
 }
-

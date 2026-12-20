@@ -12,6 +12,17 @@ pub const Mode = union(enum) {
     exact,
     typical: Typical,
     tokenv3: f32,
+    /// Plasm's coupled 1-uniform rule (ROCm/plasm #103): each verify row
+    /// draws ONE categorical from its filtered target row, the draft is
+    /// kept where the draw IS the draft, and the disagreeing draw is the
+    /// emission — every emitted token is an exact draw from its row's p
+    /// (lossless, like exact) while consuming exactly one keyed draw per
+    /// emitted token, so a seeded request's output cannot move with batch
+    /// composition or with speculation on/off. Acceptance is the target
+    /// mass on the drafted token instead of min(1, p/q), which trades a
+    /// few accepted drafts for the invariance and drops the q rows and
+    /// the reject residual entirely.
+    coupled,
 };
 
 /// What an acceptance graph reads: `value` is typical's delta or TokenV3's alpha (exact reads
@@ -20,14 +31,16 @@ pub const Param = struct { value: f32 = 0, eps: f32 = 1.0 };
 
 pub fn param(mode: Mode) Param {
     return switch (mode) {
-        .exact => .{},
+        .exact, .coupled => .{},
         .typical => |t| .{ .value = t.delta, .eps = t.eps },
         .tokenv3 => |alpha| .{ .value = alpha },
     };
 }
 
-pub fn parse(typical_raw: ?[]const u8, tokenv3_raw: ?[]const u8) !Mode {
-    if (typical_raw != null and tokenv3_raw != null) return error.ConflictingAcceptanceModes;
+pub fn parse(typical_raw: ?[]const u8, tokenv3_raw: ?[]const u8, coupled: bool) !Mode {
+    const n_modes: u8 = @as(u8, @intFromBool(typical_raw != null)) + @intFromBool(tokenv3_raw != null) + @intFromBool(coupled);
+    if (n_modes > 1) return error.ConflictingAcceptanceModes;
+    if (coupled) return .coupled;
     if (typical_raw) |raw| {
         const delta = std.fmt.parseFloat(f32, raw) catch return error.InvalidAcceptanceValue;
         if (!std.math.isFinite(delta) or delta <= 0) return error.InvalidAcceptanceValue;
@@ -49,6 +62,7 @@ pub fn fromName(s: []const u8) ?Mode {
     if (std.mem.eql(u8, s, "exact")) return .exact;
     if (std.mem.eql(u8, s, "typical")) return .{ .typical = .{ .delta = DEFAULT_TYPICAL_DELTA } };
     if (std.mem.eql(u8, s, "tokenv3")) return .{ .tokenv3 = DEFAULT_TOKENV3_ALPHA };
+    if (std.mem.eql(u8, s, "coupled")) return .coupled;
     return null;
 }
 
@@ -57,6 +71,7 @@ pub fn name(mode: Mode) []const u8 {
         .exact => "exact",
         .typical => "typical",
         .tokenv3 => "tokenv3",
+        .coupled => "coupled",
     };
 }
 
@@ -160,13 +175,16 @@ test "TokenV3 0.95 uses the full effective target for sampled q" {
 }
 
 test "acceptance launch settings are exclusive and bounded" {
-    try testing.expectEqual(Mode.exact, try parse(null, null));
-    try testing.expectEqual(Mode{ .typical = .{ .delta = 0.2, .eps = 1.0 } }, try parse("0.2", null));
-    try testing.expectEqual(Mode{ .typical = .{ .delta = 1.5, .eps = 1.0 } }, try parse("1.5", null));
-    try testing.expectEqual(Mode{ .tokenv3 = 0.95 }, try parse(null, "0.95"));
-    try testing.expectError(error.ConflictingAcceptanceModes, parse("0.2", "0.95"));
-    try testing.expectError(error.InvalidAcceptanceValue, parse("0", null));
-    try testing.expectError(error.InvalidAcceptanceValue, parse(null, "1.1"));
+    try testing.expectEqual(Mode.exact, try parse(null, null, false));
+    try testing.expectEqual(Mode{ .typical = .{ .delta = 0.2, .eps = 1.0 } }, try parse("0.2", null, false));
+    try testing.expectEqual(Mode{ .typical = .{ .delta = 1.5, .eps = 1.0 } }, try parse("1.5", null, false));
+    try testing.expectEqual(Mode{ .tokenv3 = 0.95 }, try parse(null, "0.95", false));
+    try testing.expectEqual(Mode.coupled, try parse(null, null, true));
+    try testing.expectError(error.ConflictingAcceptanceModes, parse("0.2", "0.95", false));
+    try testing.expectError(error.ConflictingAcceptanceModes, parse(null, "0.95", true));
+    try testing.expectError(error.ConflictingAcceptanceModes, parse("0.2", null, true));
+    try testing.expectError(error.InvalidAcceptanceValue, parse("0", null, false));
+    try testing.expectError(error.InvalidAcceptanceValue, parse(null, "1.1", false));
 }
 
 test "the graph reads typical's pair from the mode, and nothing for exact" {
@@ -176,6 +194,8 @@ test "the graph reads typical's pair from the mode, and nothing for exact" {
     try testing.expectEqual(Param{ .value = 0.3, .eps = 0.09 }, param(.{ .typical = .{ .delta = 0.3, .eps = 0.09 } }));
     try testing.expectEqual(Param{ .value = 0.95, .eps = 1.0 }, param(.{ .tokenv3 = 0.95 }));
     try testing.expectEqual(Param{}, param(.exact));
+    try testing.expectEqual(Param{}, param(.coupled));
+    try testing.expectEqual(Mode.coupled, fromName("coupled").?);
 }
 
 test "typical's eps caps the floor: a confident row's floor is eps, not delta" {

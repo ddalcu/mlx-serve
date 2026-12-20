@@ -352,7 +352,7 @@ fn groupAcceptAndCap(
         } else if (gen.dspark_stochastic) {
             const rows_l = try rowsOf(logits, off, ch.len, vocab, s);
             defer _ = mlx.mlx_array_free(rows_l);
-            const v = dspark.stopPending(try dspark.stochasticVerdict(gen, rows_l, ch, vocab, caps[k], null, dspark.draftRule(gen.dspark_typical, kinds[k] == .copy)), ch, gen.eos_token_ids);
+            const v = dspark.stopPending(try dspark.stochasticVerdict(gen, rows_l, ch, vocab, caps[k], null, dspark.draftRule(gen.dspark_typical, gen.dspark_coupled, kinds[k] == .copy)), ch, gen.eos_token_ids);
             accepted[k] = v.accepted;
             next[k] = v.next_token;
         } else {
