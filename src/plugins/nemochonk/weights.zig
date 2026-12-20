@@ -75,6 +75,14 @@ pub const Linear = struct {
         return sc.reshape(y, &.{ sh[0], sh[1], -1 });
     }
 
+    const PadTest = @import("proof_test.zig").PadTest;
+
+    fn padsOneRow(shape: []const c_int, s: mlx.mlx_stream) bool {
+        if (shape.len < 2) return false;
+        for (shape[0 .. shape.len - 1]) |d| if (d != 1) return false;
+        return @import("kernels.zig").useMetal(s) or (@import("builtin").is_test and PadTest.emulate_metal);
+    }
+
     /// `x @ W^T` (output kept in `sc`).
     pub fn forward(self: *const Linear, sc: *Scope, x: Array) !Array {
         if (self.s.ctx != null) {
@@ -84,7 +92,15 @@ pub const Linear = struct {
         }
         const w_dt = mlx.mlx_array_dtype(self.w);
         const x_in = if (mlx.mlx_array_dtype(x) == w_dt) x else try sc.astype(x, w_dt);
-        return sc.matmul(x_in, self.w);
+        const shape = mlx.getShape(x_in);
+        if (!padsOneRow(shape, sc.s)) return sc.matmul(x_in, self.w);
+
+        // Metal's two-row matmul beats GEMV here, with a different reduction order.
+        const axis = shape.len - 2;
+        const rows = try sc.padAxis(x_in, @intCast(axis), 0, 1);
+        const y = try sc.matmul(rows, self.w);
+        if (@import("builtin").is_test) PadTest.products += @intFromBool(mlx.getShape(y)[axis] == 2);
+        return sc.slice(y, axis, 0, 1);
     }
 };
 

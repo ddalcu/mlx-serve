@@ -11,6 +11,8 @@ at the top level over MXFP4 `switch_mlp` banks, the head as `language_model.mtp.
   `convFromMlxLm` put them back head-major before fusion; loaded as stored, the recurrence reads the wrong heads.
 - **Tensor ranks** cut GDP rows in head order before fusion and sum the shared and routed partials before the latent norm.
   Divide head counts only in the loaded model. The host checks the whole `Parsed` again to keep the ranks in lockstep.
+- **Only dense Metal matmuls pad a lone row**. Count every leading dimension and trim before the rank sum. The two-row
+  reduction can change BF16 greedy picks, so check the F32 replay when changing dispatch.
 - **CUDA reads BF16 head weights directly for one row only**. Keep the F32 copy at load so cache planning budgets for multi-row verification.
 - **An affine head's scales load as f32** (`f32HeadScales`): MLX's quantized matmul rounds through the scales' dtype,
   so bf16 scales give bf16 logits whatever `unemb_logits_in_fp32` says.
