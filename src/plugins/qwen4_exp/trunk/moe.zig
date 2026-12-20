@@ -78,25 +78,22 @@ fn qwen4MoeRowsArm(B: c_int, S: c_int, K: c_int, clamped: bool) bool {
         moeDecodeDispatchArm(1, B * S, K, false, clamped) == .rows;
 }
 
-// Keep each prompt's own expert GEMM shape. With equal lengths a globally sorted
-// run can be cut at any pair boundary. Unequal lengths are routed independently.
+// Below the solo tile crossover, one assignment uses a matvec. Preserve its
+// reduction even when the joined assignments would fill an expert GEMM.
 fn sortedPrompt(self: *Trunk, out: *mlx.mlx_array, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, lhs: mlx.mlx_array, ids: mlx.mlx_array, qp: QuantParams, top_k: c_int) !void {
-    const prompts = self.cuda_prompts;
-    if (prompts.count <= 1 or lhs.ctx != null or qp.mode != .affine)
-        return gatherExpertMm(out, x, w, sc, bi, lhs, ids, qp.bits, qp.group_size, qp.mode, true, self.s);
-    var g = @import("../../../mlx/ops.zig").Graph.init(self.allocator, self.s);
-    defer g.deinit();
-    var parts: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
-    var start: c_int = 0;
-    for (0..prompts.count) |i| {
-        const end = start + prompts.tokens * top_k;
-        var y = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(y);
-        try gatherExpertMm(&y, try g.sliceAxis(x, 0, start, end), w, sc, bi, lhs, try g.sliceAxis(ids, 0, start, end), qp.bits, qp.group_size, qp.mode, true, self.s);
-        parts[i] = try g.adopt(g.escape(y));
-        start = end;
+    const rows = @import("../cuda_rows.zig");
+    const vector = lhs.ctx == null and qp.mode == .affine and sc.ctx != null and (self.cuda_slot_tokens == 1 or
+        (self.cuda_prompts.len > 1 and !rows.expertMatrix(self.cuda_prompts[0] * top_k, mlx.getShape(w)[0])));
+    if (vector) {
+        var g = @import("../../../mlx/ops.zig").Graph.init(self.allocator, self.s);
+        defer g.deinit();
+        if (try rows.affine(&g, x, w, sc, bi, ids, qp.bits, qp.group_size)) |y| {
+            _ = mlx.mlx_array_free(out.*);
+            out.* = g.escape(y);
+            return;
+        }
     }
-    try mlx.check(mlx.mlx_array_set(out, try g.concat(parts[0..prompts.count], 0)));
+    try gatherExpertMm(out, x, w, sc, bi, lhs, ids, qp.bits, qp.group_size, qp.mode, !vector, self.s);
 }
 
 /// Whether `rows` tokens of `k` routed pairs each take the sorted gather. GGUF banks on CUDA (`gguf_cuda`) read no shared
@@ -679,7 +676,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         const nax_available = verifyQmmNaxAvailable();
         const gate_experts = mlx.getShape(mw.switch_gate_w)[0];
         const heuristic_experts: c_int = if (streamed_mw != null) @intCast(cfg.num_experts) else gate_experts;
-        const row_block = total_inds >= 16 and heuristic_experts > 0 and @divTrunc(total_inds, heuristic_experts) >= 4;
+        const row_block = @import("../cuda_rows.zig").expertMatrix(total_inds, heuristic_experts);
         // Batched decode and batched verify (B >= 2) at 0.25..4 rows/expert (M >= 128): MLX's stock
         // gather_qmm falls back to per-row gather_qmv, whereas sortedGateUpPrompt + sortedGatherPrompt
         // read each active expert once; solo verify (B == 1) keeps its own verified path.

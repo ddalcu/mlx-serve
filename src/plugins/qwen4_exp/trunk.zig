@@ -113,8 +113,8 @@ pub const Trunk = struct {
     cuda_dot_plans: [3]@import("cuda_rows.zig").Plan = @splat(.{}),
     /// Tokens in one request during a CUDA decode or verify group.
     cuda_slot_tokens: c_int = 0,
-    /// Geometry of an equal-length CUDA prompt group.
-    cuda_prompts: struct { count: usize = 0, tokens: c_int = 0 } = .{},
+    /// Original lengths within the packed CUDA prompt matrix.
+    cuda_prompts: []const c_int = &.{},
     bits_cache: BitsCache = .{},
     /// Decode-only int8/nvfp4 copies of dense attention projections, by the weight's pointer (null = ineligible).
     attn_dq: std.AutoHashMapUnmanaged(usize, ?AttnDqCopy) = .empty,

@@ -1486,8 +1486,20 @@ test "qwen4_exp CUDA rows: packed decode columns match solo affine matvecs" {
             const j: c_int = @intCast(i);
             row.* = try g.qmm(try g.sliceAxis(x, 0, j, j + 1), codes, sc, bi, group, bits);
         }
-        const got = (try rows.affine(&g, x, codes, sc, bi, @intCast(bits), @intCast(group))) orelse return error.AffineDeclined;
-        try ops.expectBitEqual(got, try g.concat(&expected, 0));
+        const got = (try rows.affine(&g, x, codes, sc, bi, null, @intCast(bits), @intCast(group))) orelse return error.AffineDeclined;
+        const solo = try g.concat(&expected, 0);
+        try ops.expectBitEqual(got, solo);
+        if (bits == 4) {
+            // Split one matrix into two experts, with unequal runs and a partial last tile.
+            const ids = try g.fromSlice(u32, &(@as([5]u32, @splat(0)) ++ @as([12]u32, @splat(1))), &.{17});
+            const bank = try g.reshape(codes, &.{ 2, 128, -1 });
+            const scales = try g.reshape(sc, &.{ 2, 128, -1 });
+            const zeros = try g.reshape(bi, &.{ 2, 128, -1 });
+            const gathered = (try rows.affine(&g, x, bank, scales, zeros, ids, 4, @intCast(group))) orelse return error.ExpertDeclined;
+            const left = try g.sliceAxis(try g.sliceAxis(solo, 0, 0, 5), 2, 0, 128);
+            const right = try g.sliceAxis(try g.sliceAxis(solo, 0, 5, 17), 2, 128, 256);
+            try ops.expectBitEqual(gathered, try g.concat(&.{ left, right }, 0));
+        }
         if (bits == 6) {
             const full = try g.qmm(x, codes, sc, bi, group, bits);
             const states = try g.reshape(x, &.{ 1, 17, 1536 });
@@ -1498,8 +1510,8 @@ test "qwen4_exp CUDA rows: packed decode columns match solo affine matvecs" {
             }
         }
         try testing.expect(try rows.promptHead(&g, x, codes, sc, bi, 4, 64) == null);
-        try testing.expect(try rows.affine(&g, x, codes, sc, bi, 3, 32) == null);
-        try testing.expect(try rows.affine(&g, x, codes, sc, bi, 8, 64) == null);
+        try testing.expect(try rows.affine(&g, x, codes, sc, bi, null, 3, 32) == null);
+        try testing.expect(try rows.affine(&g, x, codes, sc, bi, null, 8, 64) == null);
     }
 }
 
@@ -1516,7 +1528,8 @@ test "qwen4_exp CUDA rows: nine oQ4e slots preserve solo prefill, decode and MTP
     try testing.expect(t.qwen4_mtp != null);
     try t.qwen4MtpApplyKvQuant(.dense);
     const n = 9;
-    for ([_]bool{ true, false }) |verify| {
+    for ([_]u32{ 1, 1, 5 }, [_]bool{ true, false, false }) |copies, verify| {
+        const len = 7 * copies;
         var g = ops.Graph.init(alloc, x.s);
         defer g.deinit();
         var slots: [n + 1]Slot = undefined;
@@ -1529,7 +1542,7 @@ test "qwen4_exp CUDA rows: nine oQ4e slots preserve solo prefill, decode and MTP
         const solo = &slots[n].ctx;
         var ctxs: [n]*ForwardCtx = undefined;
         for (&ctxs, 0..) |*ctx, i| ctx.* = &slots[i].ctx;
-        const prefix = try tokens(&g, &.{ 4, 27, 613, 71, 19, 8, 393 });
+        const prefix = try g.repeat(try tokens(&g, &.{ 4, 27, 613, 71, 19, 8, 393 }), @intCast(copies), 1);
         var rows: [n]Array = @splat(prefix);
         var logits: [n]Array = undefined;
 
@@ -1571,10 +1584,10 @@ test "qwen4_exp CUDA rows: nine oQ4e slots preserve solo prefill, decode and MTP
             defer for (logits) |v| {
                 _ = mlx.mlx_array_free(v);
             };
-            const want = try g.sliceAxis(first, 1, 6, 7);
+            const want = try g.sliceAxis(first, 1, @intCast(len - 1), @intCast(len));
             for (logits) |row| try ops.expectBitEqual(row, want);
             const tail = try g.adopt(try t.forwardQwen4With(solo, try tokens(&g, &.{17})));
-            const got = try x.forwardMoeBatchedDecode(&@as([n]u32, @splat(17)), &ctxs, &@as([n]u32, @splat(7)), null);
+            const got = try x.forwardMoeBatchedDecode(&@as([n]u32, @splat(17)), &ctxs, &@as([n]u32, @splat(len)), null);
             defer alloc.free(got);
             defer for (got) |v| {
                 _ = mlx.mlx_array_free(v);

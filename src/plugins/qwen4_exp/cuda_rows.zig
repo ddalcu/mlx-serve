@@ -58,18 +58,17 @@ pub fn dot(comptime role: Role, t: *Trunk, x: Array, w: Array, scales: Array) !?
     if (!cuda.enabled(t.s)) return null;
     const xs = mlx.getShape(x);
     if (xs.len == 3 and xs[0] == 1) {
-        if (t.cuda_prompts.count == 0 or scales.ctx != null) return null;
+        if (t.cuda_prompts.len == 0 or scales.ctx != null) return null;
         // A prompt's solo reference is a matrix product, including its split-K order.
         var graph = ops.Graph.init(t.allocator, t.s);
         defer graph.deinit();
         var parts: [@import("../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS]Array = undefined;
         var start: c_int = 0;
-        const len = t.cuda_prompts.tokens;
-        for (0..t.cuda_prompts.count) |i| {
+        for (t.cuda_prompts, 0..) |len, i| {
             parts[i] = try graph.matmul(try graph.sliceAxis(x, 1, start, start + len), w);
             start += len;
         }
-        return graph.escape(try graph.concat(parts[0..t.cuda_prompts.count], 1));
+        return graph.escape(try graph.concat(parts[0..t.cuda_prompts.len], 1));
     }
     const name = switch (role) {
         .router => "Qwen4 router",
@@ -121,35 +120,50 @@ pub fn rotate(t: *const Trunk, x: Array, dims: c_int, base: mlx.mlx_optional_flo
 pub const affine_kernel: cuda.Kernel = .{
     .name = "msv_qwen4_row_affine",
     .body = source("plugins/qwen4_exp/kernels/row_affine.cu"),
-    .inputs = &.{ "x", "weight", "scales", "bias" },
+    .header = source("kernels/moe/moe_prefill_cuda_header.cu"),
+    .inputs = &.{ "x", "weight", "scales", "bias", "ids" },
     .outputs = &.{"out"},
 };
 
-pub fn affine(g: *ops.Graph, x: Array, w: Array, sc: Array, bi: Array, bits: u32, group: u32) !?Array {
+/// Mirror the sorted MLX gather's matrix threshold on the original assignment count.
+pub fn expertMatrix(rows: c_int, experts: c_int) bool {
+    return rows >= 16 and experts > 0 and @divTrunc(rows, experts) >= 4;
+}
+
+pub fn affine(g: *ops.Graph, x: Array, w: Array, sc: Array, bi: Array, ids: ?Array, bits: u32, group: u32) !?Array {
     if (!cuda.enabled(g.s)) return null;
-    const name = "Qwen4 affine decode";
+    const name = "Qwen4 affine rows";
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
-    if (xs.len != 3 or xs[1] != 1 or xs[0] <= 0 or ws.len != 2 or ws[0] <= 0 or sc.ctx == null or bi.ctx == null)
-        return cuda.decline(name, "expected single-token slots and an affine matrix");
+    if (xs.len != 3 or xs[1] != 1 or xs[0] <= 0 or ws.len != 2 + @as(usize, @intFromBool(ids != null)) or ws[0] <= 0 or sc.ctx == null or bi.ctx == null)
+        return cuda.decline(name, "expected [rows, 1, K] and an affine matrix or bank");
     if ((bits != 4 and bits != 6 and bits != 8) or (group != 32 and group != 64 and group != 128))
         return cuda.decline(name, "requires 4, 6 or 8 bits in groups of 32, 64 or 128");
     if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .uint32 or mlx.mlx_array_dtype(sc) != .bfloat16 or mlx.mlx_array_dtype(bi) != .bfloat16)
         return cuda.decline(name, "requires BF16 data and uint32 codes");
     const k = xs[2];
-    const n = ws[0];
+    const n = ws[ws.len - 2];
+    // A single warp span needs no loop-carried sums, leaving room for more columns.
+    const cols: c_int = if (ids == null) 1 else if (k == 32 * 16) 4 else 2;
+    if (ids) |indices| {
+        if (bits != 4 or @rem(n, cols * 4) != 0 or ws[0] > 65535 or mlx.mlx_array_dtype(indices) != .uint32 or !std.mem.eql(c_int, mlx.getShape(indices), &.{xs[0]}))
+            return cuda.decline(name, "expected sorted uint32 assignments and whole four-bit column tiles");
+    }
+    const ss = mlx.getShape(sc);
     const gs: c_int = @intCast(group);
-    if (k <= 0 or @rem(k, if (bits == 4) @as(c_int, 512) else 256) != 0 or @as(i64, ws[1]) * 32 != @as(i64, k) * bits or
-        !std.mem.eql(c_int, mlx.getShape(sc), &.{ n, @divExact(k, gs) }) or !std.mem.eql(c_int, mlx.getShape(bi), mlx.getShape(sc)))
+    if (k <= 0 or @rem(k, if (bits == 4) @as(c_int, 512) else 256) != 0 or @as(i64, ws[ws.len - 1]) * 32 != @as(i64, k) * bits or
+        ss.len != ws.len or !std.mem.eql(c_int, ss[0 .. ss.len - 1], ws[0 .. ws.len - 1]) or ss[ss.len - 1] != @divExact(k, gs) or !std.mem.eql(c_int, mlx.getShape(bi), ss))
         return cuda.decline(name, "incomplete warp or inconsistent packed widths");
-    const tile: c_int = if (bits == 4) 4 else 8;
-    if (n > (std.math.maxInt(c_int) - 127) / 32 or xs[0] > tile * 65535 or @as(i64, xs[0]) * @max(n, k) > std.math.maxInt(c_int))
+    const grouped = ids != null and expertMatrix(xs[0], ws[0]);
+    const tile: c_int = if (grouped and cols == 2) 6 else if (bits == 4) 4 else 8;
+    if (n <= 0 or n > (std.math.maxInt(c_int) - 127) / 32 or xs[0] > tile * 65535 or @as(i64, xs[0]) * @max(n, k) > std.math.maxInt(c_int))
         return cuda.decline(name, "matrix exceeds grid or indexing limit");
-    const y = try cuda.launchGraph(g, affine_kernel, .{ x, w, sc, bi }, .{
+    const grid = [3]c_int{ n * @divExact(32, cols), if (grouped) ws[0] else @divTrunc(xs[0] + tile - 1, tile), 1 };
+    const y = try cuda.launchGraph(g, affine_kernel, .{ x, w, sc, bi, ids orelse w }, .{
         .{ .shape = &.{ xs[0], 1, n }, .dtype = .bfloat16 },
-    }, .{ n * 32, @divTrunc(xs[0] + tile - 1, tile), 1 }, .{ 128, 1, 1 }, &.{
-        .{ "K", k }, .{ "GROUP", gs }, .{ "BITS", @intCast(bits) }, .{ "TILE", tile },
-    }, "[cuda] Qwen4 affine decode engaged\n", .{});
+    }, grid, .{ 128, 1, 1 }, &.{
+        .{ "K", k }, .{ "GROUP", gs }, .{ "BITS", @intCast(bits) }, .{ "TILE", tile }, .{ "EXPERT_N", if (ids != null) n else 0 }, .{ "COLS", cols }, .{ "GROUPED", @intFromBool(grouped) },
+    }, "[cuda] Qwen4 affine rows engaged\n", .{});
     return y[0];
 }
 
@@ -195,7 +209,7 @@ pub const head_kernel: cuda.Kernel = .{
     .name = "msv_qwen4_prompt_head",
     .body = source("plugins/qwen4_exp/kernels/prompt_head.cu"),
     .header = source("kernels/qmm/qmv_cuda_header.cu"),
-    .inputs = affine_kernel.inputs,
+    .inputs = &.{ "x", "weight", "scales", "bias" },
     .outputs = affine_kernel.outputs,
 };
 
