@@ -16,6 +16,7 @@ const gather_qmm_nax = @import("../../sdk/blocks/moe/gather_qmm_nax.zig");
 const router_kernel = @import("../../sdk/blocks/moe/router_kernel.zig");
 const verify_kernels = @import("../../sdk/blocks/moe/verify_kernels.zig");
 const verifyQmmNaxAvailable = @import("../../sdk/blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
+const tp = @import("tp.zig");
 const compact = @import("compact.zig");
 const config = @import("config.zig");
 const weights = @import("weights.zig");
@@ -173,6 +174,10 @@ pub fn forwardMoe(
     shortcut_in: Array,
     ffn_in: Array,
 ) !Array {
+    return forwardMoeRank(sc, cfg, w, shortcut_in, ffn_in, .{});
+}
+
+pub fn forwardMoeRank(sc: *Scope, cfg: *const config.Config, w: *const weights.MoeWeights, shortcut_in: Array, ffn_in: Array, rank: tp.Rank) !Array {
     const sh = mlx.getShape(shortcut_in);
     const b: c_int = sh[0];
     const t: c_int = sh[1];
@@ -183,7 +188,7 @@ pub fn forwardMoe(
     const latent: c_int = @intCast(cfg.moe_latent_size);
 
     // 1. Shared expert on post-mixer `ffn_in`.
-    const shared_out: ?Array = if (w.shared) |*shw|
+    var shared_out: ?Array = if (w.shared) |*shw|
         try forwardDense(sc, shw, ffn_in, cfg.activation_tanh_clamp_scale)
     else
         null;
@@ -286,7 +291,18 @@ pub fn forwardMoe(
     // 4. Weighted sum in FP32 -> latent RMSNorm -> up-projection.
     const y_f32 = if (mlx.mlx_array_dtype(y_experts) == .float32) y_experts else try sc.astype(y_experts, .float32);
     var sum_raw = mlx.mlx_array_new();
-    const y_lat_f32 = try sc.res(mlx.mlx_sum_axis(&sum_raw, try sc.mul(y_f32, topk_w3), 1, false, sc.s), &sum_raw);
+    var y_lat_f32 = try sc.res(mlx.mlx_sum_axis(&sum_raw, try sc.mul(y_f32, topk_w3), 1, false, sc.s), &sum_raw);
+    // The latent norm needs the full sum. Carry the shared partial in the same collective.
+    if (rank.active()) {
+        if (shared_out) |shared| {
+            const flat = try sc.reshape(try sc.astype(shared, .float32), &.{ n_tok, h });
+            const both = try tp.sum(rank, sc, try sc.concat(&.{ flat, y_lat_f32 }, 1));
+            shared_out = try sc.reshape(try sc.astype(try sc.slice(both, 1, 0, h), act_dt), sh);
+            y_lat_f32 = try sc.slice(both, 1, h, h + latent);
+        } else {
+            y_lat_f32 = try tp.sum(rank, sc, y_lat_f32);
+        }
+    }
     const norm_dt = mlx.mlx_array_dtype(w.expert_norm);
     const y_lat = if (norm_dt == .float32) y_lat_f32 else try sc.astype(y_lat_f32, norm_dt);
     const y_normed = try sc.rms(y_lat, w.expert_norm, cfg.rms_norm_eps);

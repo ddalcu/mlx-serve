@@ -270,6 +270,7 @@ pub fn forwardRows(
 
 fn loadHook(mp: *anyopaque, ctx: *const abi.LoadCtx) callconv(.c) Verdict {
     const m: *@import("plugin.zig").Model = @ptrCast(@alignCast(mp));
+    if (m.rank.active()) return Verdict.refuse(.unsupported, "MissingMtpWeight");
     if (m.mtp == null and ctx.weights != null) {
         m.mtp = MtpHead.load(ctx, &m.cfg) catch |e| return Verdict.named(.failed, @errorName(e));
     }

@@ -9,6 +9,8 @@ at the top level over MXFP4 `switch_mlp` banks, the head as `language_model.mtp.
 
 - **An mlx-lm pack stores GDP k/v/beta rows (and their conv rows) householder-major**: `gdpRowsFromMlxLm` /
   `convFromMlxLm` put them back head-major before fusion; loaded as stored, the recurrence reads the wrong heads.
+- **Tensor ranks** cut GDP rows in head order before fusion and sum the shared and routed partials before the latent norm.
+  Divide head counts only in the loaded model. The host checks the whole `Parsed` again to keep the ranks in lockstep.
 - **An affine head's scales load as f32** (`f32HeadScales`): MLX's quantized matmul rounds through the scales' dtype,
   so bf16 scales give bf16 logits whatever `unemb_logits_in_fp32` says.
 
