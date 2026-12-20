@@ -311,6 +311,17 @@ fn inside(root: []const u8, path: []const u8) bool {
     return path.len == root.len or std.fs.path.isSep(root[root.len - 1]) or std.fs.path.isSep(path[root.len]);
 }
 
+fn checkSourceFile(a: Allocator, io: Io, dir: Io.Dir, src: []const u8, name: []const u8, out: *Io.Writer) !void {
+    if (!inside(src, try dir.realPathFileAlloc(io, name, a))) {
+        try out.print("{s}: file outside the source directory\n", .{name});
+        return error.WeightOutsideSource;
+    }
+    if ((try dir.statFile(io, name, .{})).kind != .file) {
+        try out.print("{s}: expected a regular file\n", .{name});
+        return error.NotFile;
+    }
+}
+
 fn openOutput(a: Allocator, io: Io, src: []const u8, path: []const u8, out: *Io.Writer) !Io.Dir {
     const base = Io.Dir.cwd();
     // A missing leaf must be checked through its real parent before mkdir, including symlinked parents.
@@ -339,6 +350,8 @@ fn cutDir(gpa: Allocator, io: Io, dir: Io.Dir, sh: Shard, out_dir: ?[]const u8, 
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
+    const src = if (out_dir != null) try dir.realPathFileAlloc(io, ".", a) else null;
+    if (src) |root| checkSourceFile(a, io, dir, root, index_name, out) catch |err| if (err != error.FileNotFound) return err;
     const raw = dir.readFileAlloc(io, index_name, a, .limited(64 * 1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
@@ -355,8 +368,8 @@ fn cutDir(gpa: Allocator, io: Io, dir: Io.Dir, sh: Shard, out_dir: ?[]const u8, 
             for (v.string, 0..) |c, i| if (c == '/') try dirs.put(a, v.string[0..i], {});
         }
     }
-    // Include indexed subdirectories (Engram), without following arbitrary paths supplied by the index.
-    const src = if (out_dir != null) try dir.realPathFileAlloc(io, ".", a) else null;
+    // Repacked Engram tables and projections can be named only by their own manifest or loader.
+    if (out_dir != null) try dirs.put(a, "engram", {});
     const Input = struct { name: []const u8, weight: bool, symlink: bool };
     var files: std.ArrayList(Input) = .empty;
     var subdirs: std.ArrayList([]const u8) = .empty;
@@ -370,12 +383,12 @@ fn cutDir(gpa: Allocator, io: Io, dir: Io.Dir, sh: Shard, out_dir: ?[]const u8, 
             try it.enter(io, entry);
         }
         if (entry.kind != .file and entry.kind != .sym_link) continue;
-        const weight = std.mem.endsWith(u8, entry.basename, ".safetensors");
+        const weight = std.mem.endsWith(u8, entry.basename, ".safetensors") and (entry.depth() == 1 or referenced.contains(entry.path));
         if (weight) {
-            if (referenced.contains(entry.path)) indexed = true else if (entry.depth() > 1) continue;
+            if (referenced.contains(entry.path)) indexed = true;
             have_weights = true;
         } else {
-            if (out_dir == null or entry.kind != .file or entry.depth() > 1) continue;
+            if (out_dir == null or (entry.depth() > 1 and !std.mem.startsWith(u8, entry.path, "engram/"))) continue;
             if (std.mem.eql(u8, entry.path, index_name) or std.mem.endsWith(u8, entry.path, ".cut.tmp")) continue;
         }
         try files.append(a, .{ .name = try a.dupe(u8, entry.path), .weight = weight, .symlink = entry.kind == .sym_link });
@@ -395,11 +408,11 @@ fn cutDir(gpa: Allocator, io: Io, dir: Io.Dir, sh: Shard, out_dir: ?[]const u8, 
         for (files.items) |file| {
             const name = file.name;
             const selected = file.weight and (!indexed or referenced.contains(name));
-            if (!selected and (dest == null or file.symlink)) continue;
-            if (src != null and file.symlink and !inside(src.?, try dir.realPathFileAlloc(io, name, a))) {
-                try out.print("{s}: weight file outside the source directory\n", .{name});
-                return error.WeightOutsideSource;
+            if (file.symlink and src != null) {
+                if (file.weight and !selected) continue;
+                try checkSourceFile(a, io, dir, src.?, name, out);
             }
+            if (!selected and dest == null) continue;
             const result = cutFile(gpa, io, dir, name, if (selected) sh else null, apply, dest, out) catch |err| {
                 try out.print("{s}: {t}\n", .{ name, err });
                 return err;
@@ -923,4 +936,31 @@ test "dist-cut --out refuses an indexed shard symlink outside the source" {
     try tmp.dir.symLink(testing.io, "../../outside", table, .{});
     try testing.expectError(error.WeightOutsideSource, testCut(tmp.dir, "src", "out"));
     try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "out", .{}));
+}
+
+test "dist-cut --out preserves Engram files outside the shard index" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try outFixture(tmp.dir, "src");
+    try tmp.dir.deleteFile(io, "src/" ++ index_name);
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/engram/engram-manifest.json", .data = "{}" });
+    try testCut(tmp.dir, "src", "out");
+    try expectSameTree(tmp.dir, "src/engram", "out/engram", false);
+}
+
+test "dist-cut --out copies linked config files only from within the source" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try outFixture(tmp.dir, "src");
+    try tmp.dir.rename("src/config.json", tmp.dir, "src/base.json", io);
+    try tmp.dir.symLink(io, "base.json", "src/config.json", .{});
+    try testCut(tmp.dir, "src", "out");
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("{}\n", try tmp.dir.readFile(io, "out/config.json", &buf));
+    try tmp.dir.rename("src/" ++ index_name, tmp.dir, "index", io);
+    try tmp.dir.symLink(io, "../index", "src/" ++ index_name, .{});
+    try testing.expectError(error.WeightOutsideSource, testCut(tmp.dir, "src", "other"));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "other", .{}));
 }
