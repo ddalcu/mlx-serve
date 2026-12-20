@@ -797,7 +797,6 @@
 "Hey Loki" = "嘿 Loki";
 "High" = "高";
 "Higher = finer mesh, more memory and time." = "数值越高，网格越精细，占用内存与耗时也越多。";
-"Higher = more expressive and varied." = "数值越高，表现力越强、变化越多。";
 "Hindi" = "印地语";
 "History" = "历史";
 "Host" = "主机";
@@ -1199,7 +1198,6 @@
 "Open the mlx-serve repository on GitHub" = "在 GitHub 上打开 mlx-serve 仓库";
 "Open the server status page in your browser" = "在浏览器中打开服务器状态页";
 "Optional" = "可选";
-"Optional — the reference audio alone clones the voice" = "可选 —— 仅凭参考音频即可克隆音色";
 "Options" = "选项";
 "Organization Name" = "组织名称";
 "Osaurus Models" = "Osaurus 模型";
@@ -1555,7 +1553,6 @@
 "Speculative-decoding drafter — pairs with a Gemma 4 base model in Settings, not loadable on its own." = "投机解码草稿模型 —— 需在设置中与 Gemma 4 基础模型搭配使用，无法单独加载。";
 "Speech & sound" = "语音与声音";
 "Speech recognition unavailable for this locale." = "当前语言区域不支持语音识别。";
-"Speed (%@)" = "速度（%@）";
 "Spotlight-style prompt panel on %@: summon it from any app, ask the local model, and press ⌘↩ to continue in the chat window. If nothing happens on %@, macOS may be using it for input-source switching (System Settings → Keyboard → Keyboard Shortcuts → Input Sources)." = "%@ 上的 Spotlight 式提示词面板：在任何应用中唤出它，向本地模型提问，按 ⌘↩ 即可在聊天窗口中继续。如果在 %@ 上没有任何反应，macOS 可能把它用于切换输入法（系统设置 → 键盘 → 键盘快捷键 → 输入法）。";
 "Stadium rock" = "体育场摇滚";
 "Star on GitHub" = "在 GitHub 上点亮 Star";
@@ -1631,7 +1628,6 @@
 "Telegram conversation (view only)" = "Telegram 会话（仅供查看）";
 "Telegram conversation — view only. Reply from your phone." = "Telegram 会话 —— 仅可查看。请在手机上回复。";
 "Temperature" = "温度";
-"Temperature (%@)" = "温度（%@）";
 "Templates" = "模板";
 "Tempo (BPM)" = "速度（BPM）";
 "Tempo and key are written into the style prompt for this model — it has no separate fields for them." = "速度与调性会写进这个模型的风格提示词 —— 它没有单独的字段来设置这两项。";
@@ -1749,7 +1745,6 @@
 "Tools are confined to this path. Use an absolute path. Suggestion: ~/.mlx-serve/workspace (the default cwd for all MCP servers)." = "工具被限制在此路径内。请使用绝对路径。建议：~/.mlx-serve/workspace（所有 MCP 服务器的默认工作目录）。";
 "Tools · %@" = "工具 · %@";
 "Tools — run a tool-calling loop" = "工具 —— 运行工具调用循环";
-"Transcript of reference (optional)" = "参考音频的文字稿（可选）";
 "Trap" = "陷阱乐";
 "Try Again" = "重试";
 "Try a smaller resolution" = "试试更小的分辨率";
