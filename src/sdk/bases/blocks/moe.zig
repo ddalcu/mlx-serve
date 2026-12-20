@@ -1363,6 +1363,50 @@ test "moe: swigluClampOut is min(silu(g), L) * clamp(u, -L, L) at Ling-3.1's L =
     }
 }
 
+fn testBank(g: *Graph, experts: c_int, n: c_int, k: c_int, qp: QuantParams, seed: u64) !Bank {
+    const key = try g.call(mlx.mlx_random_key, .{seed});
+    const w = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ experts, n, k }, 3, .bfloat16, 0, 0.05, key });
+    var q = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(q);
+    try mlx.check(mlx.mlx_quantize(&q, w, mlx.mlx_optional_int.some(@intCast(qp.group_size)), mlx.mlx_optional_int.some(@intCast(qp.bits)), @tagName(qp.mode), .{ .ctx = null }, g.s));
+    const b: Array = if (mlx.mlx_vector_array_size(q) > 2) try g.call(mlx.mlx_vector_array_get, .{ q, 2 }) else .{ .ctx = null };
+    return .{ .w = try g.call(mlx.mlx_vector_array_get, .{ q, 0 }), .s = try g.call(mlx.mlx_vector_array_get, .{ q, 1 }), .b = b, .qp = qp };
+}
+
+test "moe: experts clamped after the SiLU (limit_out) decline the CUDA fused decode, which does not apply the clamp" {
+    if (!mlx.cudaAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    const testing = std.testing;
+    var g = Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const D = 256;
+    const I = 128;
+    const E = 8;
+    const key = try g.call(mlx.mlx_random_key, .{7});
+    const router = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ D, E }, 2, .bfloat16, 0, 0.1, key });
+    const bias = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{E}, 1, .float32, 0, 0.1, key });
+    const x = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ 1, 1, D }, 3, .bfloat16, 0, 1, key });
+    for ([_]QuantParams{ .{ .mode = .mxfp8, .bits = 8, .group_size = 32 }, .{ .bits = 4, .group_size = 64 } }) |qp| {
+        var w: Moe.Weights = .{
+            .router = .{ .w = router },
+            .route = .{ .sigmoid_bias = .{ .expert_bias = bias, .norm = true, .scale = 2.5 } },
+            .gate = try testBank(&g, E, I, D, qp, 1),
+            .up = try testBank(&g, E, I, D, qp, 2),
+            .down = try testBank(&g, E, D, I, qp, 3),
+            .top_k = 2,
+            .experts = E,
+        };
+        // The plain SwiGLU takes the fused arm, so the clamped layer below reaches the same branch.
+        const before = moe_cuda.served;
+        _ = try mlp(&w, &g, x);
+        try testing.expectEqual(before + 1, moe_cuda.served);
+        // As a Ling-3.1 layer loads: no kernel claims the clamp and clamp_limit stays 0.
+        w.clamp = null;
+        w.limit_out = 0.05;
+        _ = try mlp(&w, &g, x);
+        try testing.expectEqual(before + 1, moe_cuda.served);
+    }
+}
+
 /// A streamed source whose routed sum is each row times its routing weights' sum; it counts its calls and their rows.
 const RowsSource = struct {
     var calls: u32 = 0;
