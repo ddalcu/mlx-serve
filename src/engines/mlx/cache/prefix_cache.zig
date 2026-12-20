@@ -1580,9 +1580,9 @@ pub const HotPrefixCache = struct {
             const effective = if (require_ssm_checkpoint) blk: {
                 const cps = e.ssm_checkpoints orelse continue;
                 const cp = highestCheckpointAtOrBelow(cps, shared) orelse continue;
-                if (!ringRestores(&e.snapshot, cp.pos, prompt_ids.len) and !(tail != null and tailRestores(tail.?, cp.pos))) continue;
+                if (!ringRestores(&e.snapshot, cp.pos, prompt_ids.len) and !(tail != null and tailRestores(tail.?, cp.pos, prompt_ids.len))) continue;
                 break :blk cp.pos;
-            } else if (ringRestores(&e.snapshot, shared, prompt_ids.len)) shared else if (tail != null and tailRestores(tail.?, @min(shared, tail.?.step))) @min(shared, tail.?.step) else continue;
+            } else if (ringRestores(&e.snapshot, shared, prompt_ids.len)) shared else if (tail != null and tailRestores(tail.?, @min(shared, tail.?.step), prompt_ids.len)) @min(shared, tail.?.step) else continue;
             if (effective > best_effective or
                 (effective == best_effective and shared > best_shared))
             {
@@ -2255,9 +2255,10 @@ pub const HotPrefixCache = struct {
         return matched - @intFromBool(matched == prompt_len and matched > 0) >= snap.ringFloor();
     }
 
-    /// Whether a `ringTail` holds the window behind `pos`.
-    fn tailRestores(tail: *const KVCacheSnapshot, pos: usize) bool {
-        return pos > 0 and pos <= tail.step and pos >= tail.ringFloor();
+    /// Whether a `ringTail` holds the window behind `pos`, keeping the row a full match re-forwards (`prompt_len`);
+    /// checkpoint retention passes null, having no prompt to replay.
+    fn tailRestores(tail: *const KVCacheSnapshot, pos: usize, prompt_len: ?usize) bool {
+        return pos > 0 and pos <= tail.step and ringRestores(tail, pos, prompt_len orelse 0);
     }
 
     fn findBestMatch(self: *const HotPrefixCache, prompt_ids: []const u32, has_tools: bool, media: []const MediaSpan, quant_config: kv_quant.KVQuantConfig) ?struct { idx: usize, shared: usize } {
@@ -2626,7 +2627,7 @@ pub const HotPrefixCache = struct {
         var ring_from_tail = false;
         if (effective_matched > 0 and !ringRestores(&e.snapshot, effective_matched, prompt_ids.len)) if (e.ring_tail) |*t| {
             if (target_ssm_entries == null) effective_matched = @min(effective_matched, t.step);
-            if (tailRestores(t, effective_matched)) {
+            if (tailRestores(t, effective_matched, prompt_ids.len)) {
                 try target_cache.restoreRingTail(t);
                 ring_from_tail = true;
             }
@@ -4536,7 +4537,7 @@ pub const HotPrefixCache = struct {
         var reachable: usize = 0;
         for (merged.items) |c| {
             var cp = c;
-            if (cp.pos < ring_floor and !(tail != null and tailRestores(tail.?, cp.pos))) cp.deinit(self.allocator) else {
+            if (cp.pos < ring_floor and !(tail != null and tailRestores(tail.?, cp.pos, null))) cp.deinit(self.allocator) else {
                 merged.items[reachable] = cp;
                 reachable += 1;
             }
@@ -7597,6 +7598,98 @@ test "HotPrefixCache: a plain-attention ring restores at the prompt's end after 
     const rows = try pcRingRows(&target_cache.entries[0], s);
     try testing.expectEqual(@as(usize, 160), rows.base);
     try testing.expectApproxEqAbs(@as(f32, 7180), rows.sum, 1e-3);
+}
+
+test "HotPrefixCache: a full match at the ring tail's floor falls to a shorter entry" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var toks: [1000]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 11);
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try pcFillRing(&cache, s, 0, 4);
+    const tail = try cache.ringTail(null, s);
+    try pcFillRing(&cache, s, 200, 16);
+    _ = try hc.commitWithMediaState(&cache, &toks, false, &.{}, 0, null, null, null, 200, tail);
+    var other = toks;
+    other[166] = 9;
+    var short = try KVCache.init(testing.allocator, 1);
+    defer short.deinit();
+    try pcFillRing(&short, s, 0, 4);
+    _ = try hc.commit(&short, other[0..200], false);
+
+    // Bar: a full match on the tail's floor (168) cannot re-forward its last token, so the shorter entry serves 166.
+    var dst = try KVCache.init(testing.allocator, 1);
+    defer dst.deinit();
+    var off: usize = 0;
+    try testing.expectEqual(@as(usize, 166), (try hc.lookupAndRestore(&dst, &off, null, s, toks[0..168], false, &.{}, null, null)).matched);
+    var partial = toks;
+    partial[168] = 7;
+    try testing.expectEqual(@as(usize, 168), (try hc.lookupAndRestore(&dst, &off, null, s, partial[0..169], false, &.{}, null, null)).matched);
+}
+
+test "HotPrefixCache: hybrid checkpoint at ring tail full-match floor does not shadow a shorter entry" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var toks: [1000]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 11);
+    var prior = toks;
+    prior[166] = 9;
+    var srcs: [2][3]SSMCacheEntry = .{ pcBuildHybrid(s, 100.0, 500.0), pcBuildHybrid(s, 200.0, 900.0) };
+    defer for (&srcs) |*e| pcFreeHybrid(e);
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+
+    // Long hybrid entry whose checkpoint sits at the tail floor (168).
+    var long_cache = try KVCache.init(testing.allocator, 1);
+    defer long_cache.deinit();
+    try pcFillRing(&long_cache, s, 0, 4);
+    const tail = blk: {
+        var snap = (try long_cache.ringTail(null, s)) orelse return error.MissingTail;
+        errdefer snap.deinit();
+        try testing.expectEqual(@as(usize, 168), snap.ringFloor());
+        try pcFillRing(&long_cache, s, 200, 16);
+        break :blk snap;
+    };
+    const long_cps = blk: {
+        errdefer {
+            var owned_tail = tail;
+            owned_tail.deinit();
+        }
+        const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
+        errdefer testing.allocator.free(cps);
+        cps[0] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &srcs[0], 168, s);
+        break :blk cps;
+    };
+    _ = try hc.commitWithMediaState(&long_cache, &toks, false, &.{}, 0, long_cps, null, null, 200, tail);
+
+    // Shorter hybrid entry usable at 160.
+    var short_cache = try KVCache.init(testing.allocator, 1);
+    defer short_cache.deinit();
+    try pcFillRing(&short_cache, s, 0, 4);
+    const short_cps = blk: {
+        const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
+        errdefer testing.allocator.free(cps);
+        cps[0] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &srcs[1], 160, s);
+        break :blk cps;
+    };
+    _ = try hc.commitWithMediaState(&short_cache, prior[0..200], false, &.{}, 0, short_cps, null, null, 0, null);
+
+    // Bar: full match at 168 cannot replay from the 168 floor, so selection falls back to 160; partial 169 still restores 168.
+    try testing.expectEqual(@as(usize, 160), hc.peekMatchedTokens(toks[0..168], false, kv_quant.KVQuantConfig.dense, true));
+    var dst = try KVCache.init(testing.allocator, 1);
+    defer dst.deinit();
+    var dst_ssm = pcEmptySsm();
+    defer pcFreeHybrid(&dst_ssm);
+    var off: usize = 0;
+    const hit_full = try hc.lookupAndRestore(&dst, &off, &dst_ssm, s, toks[0..168], false, &.{}, null, null);
+    try testing.expectEqual(@as(usize, 160), hit_full.matched);
+    var partial = toks;
+    partial[168] = 7;
+    const hit_partial = try hc.lookupAndRestore(&dst, &off, &dst_ssm, s, partial[0..169], false, &.{}, null, null);
+    try testing.expectEqual(@as(usize, 168), hit_partial.matched);
 }
 
 test "HotPrefixCache: the cap thins the checkpoint the ring tail restores at last" {
