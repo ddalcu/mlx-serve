@@ -12,7 +12,8 @@ const appendJsonString = @import("../../sdk/util/json_text.zig").appendJsonStrin
 const isMuseEffortTemplate = @import("reasoning/muse.zig").isMuseEffortTemplate;
 
 /// Qwen3.8's effort vocabulary (xhigh|medium|low); `qwen38EffortFor` maps an
-/// absent effort to low on this family.
+/// absent effort to low on this family. Sniffed on the jinja STRING LITERAL
+/// 'xhigh'.
 pub fn isQwen38EffortTemplate(tpl: []const u8) bool {
     // Kolibri's and Qwen4's effort lists also spell 'xhigh' but have their own vocabularies.
     return std.mem.indexOf(u8, tpl, "'xhigh'") != null and !isKolibriEffortTemplate(tpl) and !isQwen4EffortTemplate(tpl);
@@ -180,6 +181,96 @@ fn inklingEffortFor(tpl: []const u8, effort: ?[]const u8, enable_thinking: bool)
     return "high";
 }
 
+/// The `reasoning_effort` word `serializeExtraContext` emits: the client's
+/// OpenAI-vocabulary `effort` mapped onto the template family's own. Each
+/// family is sniffed on a jinja literal unique to it — the ORDER is
+/// load-bearing (Muse 1.5 and Qwen3.8 both spell 'xhigh'; Qwen4 adds 'off').
+///
+/// Inkling's template reads `reasoning_effort` with a different vocabulary
+/// (none/minimal/low/medium/high/max) and raise_exception's on anything else —
+/// hy3's "no_think" would fail the render and silently swap in
+/// fallbackFormatChat (wrong-family tags). Its thinking-off word is "none";
+/// sniffed by the effort header string unique to that family.
+/// Qwen3.8 reads it too, with a THIRD vocabulary (xhigh|medium|low,
+/// default xhigh) and its own raise_exception — hy3's "high"/"no_think"
+/// fail the render on every request, thinking on or off.
+/// DeepSeek-V4-0731's encoder made `reasoning_effort` a THREE-level
+/// vocabulary (low|high|max) whose high/max levels PREPEND a verbose
+/// "Reasoning Effort: …" preamble to the whole conversation, with low (=
+/// nothing) as the reference default. hy3's blanket "high" would inject
+/// that preamble into every thinking request on this family, so dsv4 maps
+/// the CLIENT's effort string through `dsv4EffortFor` — high/max opt in,
+/// everything else (incl. absent) stays the reference default.
+fn familyEffort(tpl: []const u8, effort: ?[]const u8, enable_thinking: bool) ?[]const u8 {
+    if (templateRequiresReasoningField(tpl)) return k2EffortFor(effort);
+    if (std.mem.indexOf(u8, tpl, "thinking_mode") != null)
+        // V4.1 renders a numeric budget for every thinking turn (its own ladder).
+        return if (std.mem.indexOf(u8, tpl, "(range 1-100") != null) dsv41EffortFor(effort) else dsv4EffortFor(effort);
+    if (isQwen4EffortTemplate(tpl)) return qwen4EffortFor(effort, enable_thinking);
+    // Before Qwen3.8's sniff: Muse 1.5 also spells 'xhigh', but its vocabulary keeps high.
+    if (isMuseEffortTemplate(tpl)) return muse15EffortFor(effort, enable_thinking);
+    if (isQwen38EffortTemplate(tpl)) return qwen38EffortFor(effort, enable_thinking);
+    if (std.mem.indexOf(u8, tpl, "[MODEL_SETTINGS]") != null) return mistralEffortFor(effort, enable_thinking);
+    if (std.mem.indexOf(u8, tpl, "reasoning_effort in ['low', 'high']") != null) return glm5EffortFor(effort);
+    if (isKolibriEffortTemplate(tpl)) return kolibriEffortFor(effort, enable_thinking);
+    if (std.mem.indexOf(u8, tpl, "Thinking effort level") != null) return inklingEffortFor(tpl, effort, enable_thinking);
+    return null;
+}
+
+/// `familyEffort`, else hy3's pair; a template that reads neither ignores the value.
+fn mappedEffort(tpl: []const u8, effort: ?[]const u8, enable_thinking: bool) []const u8 {
+    return familyEffort(tpl, effort, enable_thinking) orelse if (enable_thinking) "high" else "no_think";
+}
+
+/// The client vocabulary `reasoning_effort` accepts, weakest→strongest;
+/// "none" is the enable_thinking off switch, not a level, so the list skips it.
+const effort_words = [_][]const u8{ "minimal", "low", "medium", "high", "xhigh", "max" };
+
+/// The /v1/models effort fields (issue #1852): `reasoning_efforts` is the
+/// DISTINCT levels `mappedEffort` can emit on the thinking arm — aliases that
+/// share a template word (qwen3.8's high/xhigh) collapse to one entry, so a
+/// client picker only offers what differs; every emitted word is client
+/// vocabulary, sendable back as `reasoning_effort`. `reasoning_default` is
+/// the level a request that omits `reasoning_effort` renders — the caller
+/// passes the resolveThinking result, so a configured override shows — or
+/// "none" when that default is thinking off (the client's off word; the
+/// family's own would resolve thinking ON if sent back). Null when the template
+/// takes no effort level at all.
+pub fn reasoningLevelsPart(allocator: std.mem.Allocator, tpl: []const u8, default_effort: ?[]const u8, default_thinking: bool) !?[]u8 {
+    // Outside the known families only hy3 reads `reasoning_effort`; a thinking template
+    // that never names it (Gemma 4, Qwen3.5) renders the same with any value, so the
+    // fallback's "high" would advertise a level that changes nothing.
+    if (familyEffort(tpl, null, true) == null and std.mem.indexOf(u8, tpl, "reasoning_effort") == null) return null;
+    var buf = std.ArrayList(u8).empty;
+    errdefer buf.deinit(allocator);
+    try buf.appendSlice(allocator, ",\"reasoning_efforts\":[");
+    var seen: [effort_words.len][]const u8 = undefined;
+    var n: usize = 0;
+    for (effort_words) |w| {
+        const level = mappedEffort(tpl, w, true);
+        for (seen[0..n]) |s| {
+            if (std.mem.eql(u8, s, level)) break;
+        } else {
+            seen[n] = level;
+            n += 1;
+            if (n > 1) try buf.append(allocator, ',');
+            try buf.append(allocator, '"');
+            try buf.appendSlice(allocator, level);
+            try buf.append(allocator, '"');
+        }
+    }
+    try buf.appendSlice(allocator, "],\"reasoning_default\":\"");
+    // The default is emitted in the CLIENT vocabulary, since a client preselecting
+    // it sends it back as `reasoning_effort`: thinking-off reads "none" there —
+    // the family's own off word ("no_think"/"off") would resolve thinking ON.
+    try buf.appendSlice(allocator, if (!default_thinking)
+        "none"
+    else
+        mappedEffort(tpl, default_effort, true));
+    try buf.append(allocator, '"');
+    return try buf.toOwnedSlice(allocator);
+}
+
 pub fn serializeExtraContext(allocator: std.mem.Allocator, chat_config: *const ChatConfig, enable_thinking: bool, effort: ?[]const u8) ![]const u8 {
     var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
@@ -198,12 +289,6 @@ pub fn serializeExtraContext(allocator: std.mem.Allocator, chat_config: *const C
         try appendJsonString(allocator, &buf, eos);
         need_comma = true;
     }
-    // Qwen3.8's effort vocabulary, sniffed on the jinja STRING LITERAL 'xhigh'
-    // — it appears in both the `reasoning_effort|default('xhigh')` line and the
-    // accepted-values tuple, so a reworded raise message can't drift the
-    // detection. EVERY 3.8 template raises on OpenAI's "high", so this keys the
-    // mapping for the whole family.
-    const qwen38_style = isQwen38EffortTemplate(chat_config.chat_template);
     // Whether the template REFUSES thinking-off is a SEPARATE question from the
     // effort vocabulary, and the two split inside one family: 2.4T-A95B raises
     // ("Disabling thinking is not supported"), the 27B answers that arm the 3.6
@@ -223,67 +308,9 @@ pub fn serializeExtraContext(allocator: std.mem.Allocator, chat_config: *const C
     // no_think), not enable_thinking — and default HIGH when the var is
     // absent. Always supply the mapped value so thinking-off requests
     // actually close the think block; templates that don't read it ignore it.
-    //
-    // Inkling's template ALSO reads `reasoning_effort` but with a different
-    // vocabulary (none/minimal/low/medium/high/max) and raise_exception's on
-    // anything else — hy3's "no_think" would fail the render and silently
-    // swap in fallbackFormatChat (wrong-family tags). Its thinking-off word
-    // is "none"; sniffed by the effort header string unique to that family.
-    // Qwen3.8 reads it too, with a THIRD vocabulary (xhigh|medium|low,
-    // default xhigh) and its own raise_exception — hy3's "high"/"no_think"
-    // fail the render on every request, thinking on or off.
-    // DeepSeek-V4-0731's encoder made `reasoning_effort` a THREE-level
-    // vocabulary (low|high|max) whose high/max levels PREPEND a verbose
-    // "Reasoning Effort: …" preamble to the whole conversation, with low (=
-    // nothing) as the reference default. hy3's blanket "high" would inject
-    // that preamble into every thinking request on this family, so dsv4 maps
-    // the CLIENT's effort string through `dsv4EffortFor` — high/max opt in,
-    // everything else (incl. absent) stays the reference default.
-    const dsv4_style = std.mem.indexOf(u8, chat_config.chat_template, "thinking_mode") != null;
-    const inkling_style = std.mem.indexOf(u8, chat_config.chat_template, "Thinking effort level") != null;
-    if (templateRequiresReasoningField(chat_config.chat_template)) {
-        try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
-        try buf.appendSlice(allocator, k2EffortFor(effort));
-        try buf.append(allocator, '"');
-    } else if (dsv4_style) {
-        // V4.1 renders a numeric budget for every thinking turn (its own ladder).
-        const v41 = std.mem.indexOf(u8, chat_config.chat_template, "(range 1-100") != null;
-        try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
-        try buf.appendSlice(allocator, if (v41) dsv41EffortFor(effort) else dsv4EffortFor(effort));
-        try buf.append(allocator, '"');
-    } else if (isQwen4EffortTemplate(chat_config.chat_template)) {
-        try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
-        try buf.appendSlice(allocator, qwen4EffortFor(effort, enable_thinking));
-        try buf.append(allocator, '"');
-    } else if (isMuseEffortTemplate(chat_config.chat_template)) {
-        // Before Qwen3.8's sniff: Muse 1.5 also spells 'xhigh', but its vocabulary keeps high.
-        try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
-        try buf.appendSlice(allocator, muse15EffortFor(effort, enable_thinking));
-        try buf.append(allocator, '"');
-    } else if (qwen38_style) {
-        try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
-        try buf.appendSlice(allocator, qwen38EffortFor(effort, enable_thinking));
-        try buf.append(allocator, '"');
-    } else if (std.mem.indexOf(u8, chat_config.chat_template, "[MODEL_SETTINGS]") != null) {
-        try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
-        try buf.appendSlice(allocator, mistralEffortFor(effort, enable_thinking));
-        try buf.append(allocator, '"');
-    } else if (std.mem.indexOf(u8, chat_config.chat_template, "reasoning_effort in ['low', 'high']") != null) {
-        try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
-        try buf.appendSlice(allocator, glm5EffortFor(effort));
-        try buf.append(allocator, '"');
-    } else if (isKolibriEffortTemplate(chat_config.chat_template)) {
-        try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
-        try buf.appendSlice(allocator, kolibriEffortFor(effort, enable_thinking));
-        try buf.append(allocator, '"');
-    } else if (inkling_style) {
-        try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
-        try buf.appendSlice(allocator, inklingEffortFor(chat_config.chat_template, effort, enable_thinking));
-        try buf.append(allocator, '"');
-    } else try buf.appendSlice(allocator, if (enable_thinking)
-        ",\"reasoning_effort\":\"high\""
-    else
-        ",\"reasoning_effort\":\"no_think\"");
+    try buf.appendSlice(allocator, ",\"reasoning_effort\":\"");
+    try buf.appendSlice(allocator, mappedEffort(chat_config.chat_template, effort, enable_thinking));
+    try buf.append(allocator, '"');
 
     // DeepSeek-V4's template switches on `thinking_mode` ("chat"|"thinking",
     // the reference encoder's own vocabulary). Only emitted when the template
@@ -685,4 +712,104 @@ test "K2-Horizon: assistant history always carries a thinking field, and the eff
     const extra = try serializeExtraContext(testing.allocator, &cfg, true, "xhigh");
     defer testing.allocator.free(extra);
     try testing.expect(std.mem.indexOf(u8, extra, "\"reasoning_effort\":\"high\"") != null);
+}
+
+test "reasoningLevelsPart: the thinking arm's distinct levels, weakest first; aliases collapse" {
+    const a = testing.allocator;
+    const efforts = ",\"reasoning_efforts\":[";
+    const default = "],\"reasoning_default\":\"";
+    const cases = [_]struct { tpl: []const u8, effort: ?[]const u8, thinking: bool, want: []const u8 }{
+        // Qwen3.8: high/xhigh/max all land on xhigh; the omitted-effort default is our low.
+        .{ .tpl = "{{ messages }}{% set e = reasoning_effort|default('xhigh') %}", .effort = null, .thinking = true, .want = efforts ++ "\"low\",\"medium\",\"xhigh\"" ++ default ++ "low\"" },
+        // A configured "high" override renders xhigh (the alias collapse the issue asks about).
+        .{ .tpl = "{{ messages }}{% set e = reasoning_effort|default('xhigh') %}", .effort = "high", .thinking = true, .want = efforts ++ "\"low\",\"medium\",\"xhigh\"" ++ default ++ "xhigh\"" },
+        // Thinking off reports the client's off word "none" (Qwen3.8 has no off level).
+        .{ .tpl = "{{ messages }}{% set e = reasoning_effort|default('xhigh') %}", .effort = null, .thinking = false, .want = efforts ++ "\"low\",\"medium\",\"xhigh\"" ++ default ++ "none\"" },
+        // DeepSeek-V4: low|high|max, reference default low; medium maps low deliberately.
+        .{ .tpl = "{%- set mode = thinking_mode|default('chat') -%}", .effort = null, .thinking = true, .want = efforts ++ "\"low\",\"high\",\"max\"" ++ default ++ "low\"" },
+        // DeepSeek-V4.1 adds medium; its encoder default is high.
+        .{ .tpl = @embedFile("../../fixtures/dsv41_chat_template.jinja"), .effort = null, .thinking = true, .want = efforts ++ "\"low\",\"medium\",\"high\",\"max\"" ++ default ++ "high\"" },
+        // Qwen4: xhigh|high|low|off — "off" is the thinking-off word, never a level.
+        .{ .tpl = "{{ messages }}['xhigh', 'high', 'low', 'off']", .effort = null, .thinking = true, .want = efforts ++ "\"low\",\"high\",\"xhigh\"" ++ default ++ "high\"" },
+        .{ .tpl = "{{ messages }}['xhigh', 'high', 'low', 'off']", .effort = null, .thinking = false, .want = efforts ++ "\"low\",\"high\",\"xhigh\"" ++ default ++ "none\"" },
+        // Muse-Glimmer 1.5: low|medium|high|xhigh, server default high; thinking-off reports "none".
+        .{ .tpl = "{%- set reasoning_effort_map = {} -%}<|start|>assistant to=self<|message|>", .effort = null, .thinking = true, .want = efforts ++ "\"low\",\"medium\",\"high\",\"xhigh\"" ++ default ++ "high\"" },
+        .{ .tpl = "{%- set reasoning_effort_map = {} -%}<|start|>assistant to=self<|message|>", .effort = null, .thinking = false, .want = efforts ++ "\"low\",\"medium\",\"high\",\"xhigh\"" ++ default ++ "none\"" },
+        // Mistral v15: low|high|max + the off word "none"; its default is high.
+        .{ .tpl = "{{ messages }}[MODEL_SETTINGS]", .effort = null, .thinking = true, .want = efforts ++ "\"low\",\"high\",\"max\"" ++ default ++ "high\"" },
+        .{ .tpl = "{{ messages }}[MODEL_SETTINGS]", .effort = null, .thinking = false, .want = efforts ++ "\"low\",\"high\",\"max\"" ++ default ++ "none\"" },
+        // GLM-5-Next: low|high|max, the template's own default is max.
+        .{ .tpl = "reasoning_effort in ['low', 'high']", .effort = null, .thinking = true, .want = efforts ++ "\"low\",\"high\",\"max\"" ++ default ++ "max\"" },
+        // Kolibri-1: the whole vocabulary passes through; "none" is its off word.
+        .{ .tpl = "{%- set _sv_reasoning_effort = reasoning_effort -%}", .effort = null, .thinking = true, .want = efforts ++ "\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\"" ++ default ++ "high\"" },
+        .{ .tpl = "{%- set _sv_reasoning_effort = reasoning_effort -%}", .effort = null, .thinking = false, .want = efforts ++ "\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\"" ++ default ++ "none\"" },
+        // K2-Horizon: high|medium|low, default high.
+        .{ .tpl = "{%- set think_tag = 'ifm|think' -%}", .effort = null, .thinking = true, .want = efforts ++ "\"low\",\"medium\",\"high\"" ++ default ++ "high\"" },
+        // Inkling: a word only lists if the template's effort_map defines it (Inkling 2 adds xhigh).
+        .{ .tpl = "{%- set effort_map = {\"none\": 0.0, \"minimal\": 0.1, \"low\": 0.2, \"medium\": 0.7, \"high\": 0.9, \"max\": 0.99} -%}Thinking effort level: ", .effort = null, .thinking = true, .want = efforts ++ "\"minimal\",\"low\",\"medium\",\"high\",\"max\"" ++ default ++ "high\"" },
+        .{ .tpl = "{%- set effort_map = {\"none\": 0.0, \"minimal\": 0.1, \"low\": 0.2, \"medium\": 0.7, \"high\": 0.9, \"xhigh\": 0.99, \"max\": 0.99} -%}Thinking effort level: ", .effort = null, .thinking = true, .want = efforts ++ "\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\"" ++ default ++ "high\"" },
+        .{ .tpl = "{%- set effort_map = {\"none\": 0.0, \"minimal\": 0.1, \"low\": 0.2, \"medium\": 0.7, \"high\": 0.9, \"max\": 0.99} -%}Thinking effort level: ", .effort = null, .thinking = false, .want = efforts ++ "\"minimal\",\"low\",\"medium\",\"high\",\"max\"" ++ default ++ "none\"" },
+        // hy3 reads `reasoning_effort` outside every family sniff: one level; off reports "none".
+        .{ .tpl = "{{ reasoning_effort }}{% if enable_thinking %}<think>{% endif %}", .effort = null, .thinking = true, .want = efforts ++ "\"high\"" ++ default ++ "high\"" },
+        .{ .tpl = "{{ reasoning_effort }}{% if enable_thinking %}<think>{% endif %}", .effort = null, .thinking = false, .want = efforts ++ "\"high\"" ++ default ++ "none\"" },
+    };
+    for (cases) |c| {
+        const part = (try reasoningLevelsPart(a, c.tpl, c.effort, c.thinking)).?;
+        defer a.free(part);
+        try testing.expectEqualStrings(c.want, part);
+    }
+}
+
+test "reasoningLevelsPart: a thinking template that never reads reasoning_effort lists no levels" {
+    // Gemma 4's and Qwen3.5's shape: thinking toggles on enable_thinking alone.
+    for ([_][]const u8{ "{% if enable_thinking %}<think>{% endif %}", "{{ messages }}<|channel>thought" }) |tpl| {
+        for ([_]?[]const u8{ null, "low" }) |effort| {
+            for ([_]bool{ true, false }) |thinking|
+                try testing.expectEqual(null, try reasoningLevelsPart(testing.allocator, tpl, effort, thinking));
+        }
+    }
+}
+
+test "reasoningLevelsPart: every advertised value, sent back as reasoning_effort, renders its level" {
+    const a = testing.allocator;
+    const tpls = [_][]const u8{
+        "{{ messages }}{% set e = reasoning_effort|default('xhigh') %}",
+        "{%- set mode = thinking_mode|default('chat') -%}",
+        @embedFile("../../fixtures/dsv41_chat_template.jinja"),
+        "{{ messages }}['xhigh', 'high', 'low', 'off']",
+        "{%- set reasoning_effort_map = {} -%}<|start|>assistant to=self<|message|>",
+        "{{ messages }}[MODEL_SETTINGS]",
+        "reasoning_effort in ['low', 'high']",
+        "{%- set _sv_reasoning_effort = reasoning_effort -%}",
+        "{%- set think_tag = 'ifm|think' -%}",
+        @embedFile("../../fixtures/inkling_chat_template.jinja"),
+        "{{ reasoning_effort }}{% if enable_thinking %}<think>{% endif %}",
+    };
+    for (tpls) |tpl| {
+        const part = (try reasoningLevelsPart(a, tpl, null, true)).?;
+        defer a.free(part);
+        const json = try std.fmt.allocPrint(a, "{{{s}}}", .{part[1..]});
+        defer a.free(json);
+        var parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+        defer parsed.deinit();
+        const row = parsed.value.object;
+        var cfg = ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+        // Each advertised value goes back through the request emit path the way a
+        // client's `reasoning_effort` does: "none" is the off switch, a level word
+        // must render the level it stands for.
+        var words = std.ArrayList([]const u8).empty;
+        defer words.deinit(a);
+        for (row.get("reasoning_efforts").?.array.items) |l| try words.append(a, l.string);
+        if (std.mem.eql(u8, row.get("reasoning_default").?.string, "none")) try words.append(a, "none");
+        for (words.items) |w| {
+            const enable = !std.mem.eql(u8, w, "none");
+            const extra = try serializeExtraContext(a, &cfg, enable, w);
+            defer a.free(extra);
+            const rendered = mappedEffort(tpl, w, enable);
+            const want = try std.fmt.allocPrint(a, "\"reasoning_effort\":\"{s}\"", .{rendered});
+            defer a.free(want);
+            try testing.expect(std.mem.indexOf(u8, extra, want) != null);
+            if (enable) try testing.expectEqualStrings(w, rendered);
+        }
+    }
 }
