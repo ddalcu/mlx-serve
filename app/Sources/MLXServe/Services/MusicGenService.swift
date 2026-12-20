@@ -23,6 +23,9 @@ final class MusicGenService: ObservableObject {
     @Published private(set) var lastScore: String?
 
     private var task: Task<Void, Never>?
+    /// The cover-weights fetch a cover run is waiting on: `id` tells its
+    /// completion it is still the pending one, `stop` lets Cancel end the transfer.
+    private var coverFetch: (id: UUID, stop: () -> Void)?
     private let api = APIClient()
 
     init() {
@@ -270,11 +273,11 @@ final class MusicGenService: ObservableObject {
         if let downloads, request.model.supportsSourceAudio, request.lanModelId == nil, request.task == .cover,
            let dir = ServerManager.resolveModelDir(repo: request.model.repo),
            Self.coverWeightsMissing(packDir: dir) {
-            task?.cancel()
-            phase = .running(step: 0, total: 0, message: L10n.format("Downloading cover weights (%@)…", Self.coverWeightsFile))
-            downloads.startPackFile(repoId: request.model.repo, fileName: Self.coverWeightsFile) { [weak self] in
-                self?.generate(request, server: server)
-            }
+            let repo = request.model.repo
+            fetchCoverWeights(
+                start: { downloads.startPackFile(repoId: repo, fileName: Self.coverWeightsFile, onFinish: $0) },
+                stop: { downloads.cancelPackFile(repoId: repo) },
+                then: { [weak self] in self?.generate(request, server: server) })
             return
         }
         if !MusicGenRequest.lyricsSatisfied(model: request.model, lyrics: request.lyrics,
@@ -449,6 +452,28 @@ final class MusicGenService: ObservableObject {
     func cancel() {
         task?.cancel()
         task = nil
+        if let fetch = coverFetch {
+            coverFetch = nil
+            fetch.stop()
+            phase = .idle
+        }
+    }
+
+    /// Fetch the tokenizer a pre-cover pack lacks, then run `then`. `start`'s
+    /// completion also fires when the transfer is cancelled or fails, so it
+    /// runs the job only while this fetch is still the pending one: Cancel, or
+    /// a newer fetch, has replaced it otherwise.
+    func fetchCoverWeights(start: (@escaping @MainActor () -> Void) -> Void,
+                           stop: @escaping () -> Void, then: @escaping () -> Void) {
+        task?.cancel()
+        phase = .running(step: 0, total: 0, message: L10n.format("Downloading cover weights (%@)…", Self.coverWeightsFile))
+        let id = UUID()
+        coverFetch = (id, stop)
+        start { [weak self] in
+            guard let self, self.coverFetch?.id == id else { return }
+            self.coverFetch = nil
+            then()
+        }
     }
 
     // MARK: - Private

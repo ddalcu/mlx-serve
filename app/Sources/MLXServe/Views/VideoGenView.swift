@@ -144,6 +144,10 @@ struct VideoGenView: View {
                 didHydrate = true
                 DispatchQueue.main.async { hydrating = false }
             }
+            // The service keeps `.completed` across navigation while this
+            // pane unmounts, and no phase change follows: appearing is what
+            // brings the player back for the clip you just made.
+            syncPlayer(with: service.phase)
             speechPreset = Self.resolveSpeechPreset()
             // Freshen the network-model list so LAN entries are current in
             // the picker (discovery lands seconds after the server boots).
@@ -161,10 +165,7 @@ struct VideoGenView: View {
         .onChange(of: customWidthText) { _, _ in guard !hydrating else { return }; clampFramesToRAM(); persist() }
         .onChange(of: customHeightText) { _, _ in guard !hydrating else { return }; clampFramesToRAM(); persist() }
         .onChange(of: service.phase) { _, phase in
-            if case .completed(let path) = phase {
-                player = AVPlayer(url: URL(fileURLWithPath: path))
-                player?.play()
-            }
+            syncPlayer(with: phase)
             // Load/unload just happened (or a cancel left the model resident)
             // — reflect it in the residency row right away.
             let repo = model.repo
@@ -2469,6 +2470,13 @@ struct VideoGenView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func syncPlayer(with phase: VideoGenService.Phase) {
+        let loaded = (player?.currentItem?.asset as? AVURLAsset)?.url
+        guard let url = VideoGenService.clipToLoad(phase, loaded: loaded) else { return }
+        player = AVPlayer(url: url)
+        player?.play()
     }
 
     private func completedPreview(path: String) -> some View {

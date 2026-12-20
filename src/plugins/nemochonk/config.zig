@@ -632,7 +632,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     }
 
     // Optional MTP (Multi-Token Prediction) speculative decoding head (`mtp` or HF `mtp_config`).
-    const mtp_obj: ?std.json.ObjectMap = optObj(root, "mtp") orelse optObj(cfg, "mtp") orelse optObj(root, "mtp_config");
+    const mtp_obj: ?std.json.ObjectMap = optObj(cfg, "mtp") orelse optObj(cfg, "mtp_config") orelse optObj(root, "mtp") orelse optObj(root, "mtp_config");
     if (mtp_obj) |mo| {
         var mc: MtpConfig = .{
             .dsa_topk = c.dsa_topk,
@@ -667,6 +667,8 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     }
 
     var p: abi.Parsed = .{
+        // Only the draft shortlist uses this width. The trunk re-scores the candidates.
+        .mtp_coarse_bits = if (c.mtp != null and c.hidden_size == 3072 and c.vocab_size == 262144) 2 else 0,
         .caps = .{
             .batches_decode = true,
             .batch_pads_kv = false,
@@ -682,7 +684,6 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
             .mtp_default_depth = @intCast(mc.depth),
             .mtp_layout = .in_checkpoint,
             .head_reads_final_norm = true,
-            .policy = .{ .mtp_group_solo = true },
         } else .{},
         .chat = .{
             .thinking_default = .on,
@@ -859,6 +860,7 @@ test "nemochonk config: real Nano 95B-A7B params.json parses all 72 sublayers in
     try testing.expectEqual(@as(u32, 12), v.image_break_token_id);
     try testing.expectEqual(@as(u32, 13), v.image_end_token_id);
     try testing.expectEqual(abi.MtpLayout.in_checkpoint, p.spec.mtp_layout);
+    try testing.expectEqual(@as(u8, 2), p.mtpCoarseBitsOf());
     try testing.expectEqual(@as(u8, 3), p.spec.mtp_default_depth);
     try testing.expect(p.spec.head_reads_final_norm);
     const mc = c.mtp.?;
@@ -886,18 +888,31 @@ test "nemochonk config: real Nano 95B-A7B params.json parses all 72 sublayers in
     try testing.expectEqual(@as(u32, 256), lay[3].v_dim);
 }
 
+const flash_ok =
+    \\{"model_type":"pixtral","text_config":{"model_type":"mistral_large5","hidden_size":5632,"intermediate_size":22528,
+    \\"vocab_size":262144,"num_attention_heads":32,"num_key_value_heads":1,"head_dim":256,"rms_norm_eps":1e-5,
+    \\"max_position_embeddings":1048576,"residual_in_fp32":true,"head_dtype":"float32","num_residual_streams":3,
+    \\"wide_residual_max_forget":0.1,"activation_tanh_clamp_scale":16.0,"hybrid_layer_pattern":"M-M*E*E",
+    \\"linear_num_key_heads":40,"linear_num_value_heads":40,"linear_key_head_dim":128,"linear_value_head_dim":64,
+    \\"linear_conv_kernel_dim":4,"linear_num_householder":3,"linear_decay_lower_bound":-20.0,
+    \\"index_topk":2048,"index_n_heads":8,"index_head_dim":128,"indexer_norm_eps":1e-6,"index_topk_pattern":"DDFS",
+    \\"n_routed_experts":512,"num_experts_per_tok":10,"moe_intermediate_size":7168,"moe_latent_size":1536,
+    \\"n_shared_experts":1,"routed_scaling_factor":3.16,"router_bias_space":"logit","use_load_balancing_bias":true}}
+;
+
+test "nemochonk config: an oQ pack's mtp_config inside text_config declares its head" {
+    const with_head = try std.mem.replaceOwned(u8, testing.allocator, flash_ok, "\"use_load_balancing_bias\":true}}", "\"use_load_balancing_bias\":true," ++
+        "\"mtp_config\":{\"n_layers\":1,\"depth\":3,\"norm_strategy\":\"megatron\",\"is_moe\":true,\"dsa\":{\"topk\":2048,\"n_heads\":8,\"head_dim\":128}}}}");
+    defer testing.allocator.free(with_head);
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(with_head, true, &p).isOk());
+    defer freeParsed(&p);
+    try testing.expect(of(&p).mtp != null);
+    try testing.expectEqual(abi.MtpLayout.in_checkpoint, p.spec.mtp_layout);
+    try testing.expectEqual(@as(u8, 3), p.spec.mtp_default_depth);
+}
+
 test "nemochonk config: Flash 422B-A24B options (residual_in_fp32, logit bias space, decay_lower_bound) and HF pixtral wrapper" {
-    const flash_ok =
-        \\{"model_type":"pixtral","text_config":{"model_type":"mistral_large5","hidden_size":5632,"intermediate_size":22528,
-        \\"vocab_size":262144,"num_attention_heads":32,"num_key_value_heads":1,"head_dim":256,"rms_norm_eps":1e-5,
-        \\"max_position_embeddings":1048576,"residual_in_fp32":true,"head_dtype":"float32","num_residual_streams":3,
-        \\"wide_residual_max_forget":0.1,"activation_tanh_clamp_scale":16.0,"hybrid_layer_pattern":"M-M*E*E",
-        \\"linear_num_key_heads":40,"linear_num_value_heads":40,"linear_key_head_dim":128,"linear_value_head_dim":64,
-        \\"linear_conv_kernel_dim":4,"linear_num_householder":3,"linear_decay_lower_bound":-20.0,
-        \\"index_topk":2048,"index_n_heads":8,"index_head_dim":128,"indexer_norm_eps":1e-6,"index_topk_pattern":"DDFS",
-        \\"n_routed_experts":512,"num_experts_per_tok":10,"moe_intermediate_size":7168,"moe_latent_size":1536,
-        \\"n_shared_experts":1,"routed_scaling_factor":3.16,"router_bias_space":"logit","use_load_balancing_bias":true}}
-    ;
     const mem: fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = flash_ok }} };
     const dir = mem.packDir();
     try testing.expectEqual(abi.Claim.by_marker, claims(.of("pixtral"), .of(flash_ok), &dir));

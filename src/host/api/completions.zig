@@ -51,6 +51,7 @@ const requestCacheKey = @import("request_text.zig").requestCacheKey;
 const echoModelName = @import("request_text.zig").echoModelName;
 const requestPld = @import("request_options.zig").requestPld;
 const StopStream = @import("../chat/stops.zig").StopStream;
+const stopSequenceCut = @import("../chat/stops.zig").stopSequenceCut;
 const nonStreamingViaScheduler = @import("submit.zig").nonStreamingViaScheduler;
 const StreamingTokenStream = @import("chat_stream.zig").StreamingTokenStream;
 const requestEnableDrafter = @import("request_options.zig").requestEnableDrafter;
@@ -439,7 +440,7 @@ fn handleNonStreamingCompletion(
     const use_pld = spec.use_pld;
 
     // Every failure class propagates to the surface's one error arm (`sendGenerationError`), shared with the streaming twin.
-    var result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, false, false, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), null, &.{}, cache_key, .{}, logprobs_n, prompt_logprobs, null, null, null, stream);
+    var result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, false, false, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), null, &.{}, cache_key, .{}, logprobs_n, prompt_logprobs, null, null, .text, stream);
     _ = &result;
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);
@@ -456,12 +457,28 @@ fn handleNonStreamingCompletion(
     const raw_text = try decodeTokens(allocator, lm, tok, result.token_ids, false);
     defer allocator.free(raw_text);
 
+    var replay: std.ArrayList(u8) = .empty;
+    defer replay.deinit(allocator);
     var final_text: []const u8 = raw_text;
     var finish_reason = result.finish_reason;
-    for (stop_sequences) |stop_seq| {
-        if (std.mem.indexOf(u8, final_text, stop_seq)) |idx| {
-            final_text = final_text[0..idx];
-            finish_reason = "stop";
+    if (stopSequenceCut(raw_text, raw_text.len, stop_sequences)) |cut| {
+        final_text = raw_text[0..cut.index];
+        finish_reason = "stop";
+        // Only a stop nested strictly inside this one can start later but finish earlier.
+        // Resolve that race at token boundaries, just as the stream sees it.
+        for (stop_sequences) |stop| {
+            if (stop.len == 0 or stop.len + 2 > cut.matched.len or std.mem.indexOf(u8, cut.matched[1 .. cut.matched.len - 1], stop) == null) continue;
+            var emitted: usize = 0;
+            for (result.token_ids) |id| {
+                try decodeTokenAppend(allocator, lm, tok, id, &replay);
+                const end = replay.items.len - utf8TrailingIncomplete(replay.items[emitted..]);
+                if (end == emitted) continue;
+                if (stopSequenceCut(replay.items[0..end], end - emitted, stop_sequences)) |first| {
+                    final_text = replay.items[0..first.index];
+                    break;
+                }
+                emitted = end;
+            }
             break;
         }
     }

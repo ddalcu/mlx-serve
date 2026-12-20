@@ -1027,10 +1027,6 @@ fn samplePipelined(
     return .limit;
 }
 
-/// Draft tokens per round, the reference's `DRAFT_CAP` at one request.
-const DRAFT_PLAN: c_int = 7;
-const DRAFT_MUSIC: c_int = 4;
-
 /// `sample` with the drafter (mlx-dspark's sampled round with `sampled_round.py`'s additions): each round draws
 /// `cap` tokens row by row from the drafter's distributions q (the Markov bias of the token before, the same window
 /// penalty and truncation, but no blocked ids), runs them through the LM in one forward, and accepts each with
@@ -1052,7 +1048,7 @@ fn sampleDrafted(
     stage: []const u8,
     tick: Tick,
 ) !Stop {
-    const cap: c_int = if (head == .music) DRAFT_MUSIC else DRAFT_PLAN;
+    const cap: c_int = if (head == .music) lm_mod.DRAFT_MUSIC else lm_mod.DRAFT_PLAN;
     var sess = try m.session(prefix.len + @max(limit, ids.items.len) + @as(usize, @intCast(cap)) + 2);
     defer sess.deinit();
     var ctx = try dr.context(@intCast(sess.cap));
@@ -1760,7 +1756,7 @@ test "acemusic lm: a verify committed to k rows leaves the session where feeding
     const root = try @import("plugin.zig").stageKernelLmPack(arena.allocator(), &tmp);
     const m = try lm_mod.Lm.load(testing.io, testing.allocator, try std.fs.path.join(arena.allocator(), &.{ root, "lm" }), 4, 2, mlx.gpuStream());
     defer m.deinit();
-    try testing.expect(m.verifies());
+    if (!try m.verifies()) return error.SkipZigTest; // this GPU refuses the verify fold's threadgroup
     const prefix = [_]u32{ 257, 10, 65, 66, 67, 258, 10 };
     const rows = [_]u32{ 70, 71, 72, 73, 74 };
     for ([_]c_int{ 1, 3, 5 }) |kept| {
@@ -1808,7 +1804,7 @@ test "acemusic stages: drafted rounds are seeded, and draw the plain loop's code
     const m = try lm_mod.Lm.load(testing.io, testing.allocator, try std.fs.path.join(arena.allocator(), &.{ root, "lm" }), 4, 2, mlx.gpuStream());
     defer m.deinit();
     try m.attachDrafter(testing.io, try std.fs.path.join(arena.allocator(), &.{ root, "drafter" }), 4);
-    const dr = m.drafter orelse return error.NoDrafter;
+    const dr = m.drafter orelse return error.SkipZigTest; // left out where this GPU refuses the verify fold
     const prefix = [_]u32{ 257, 10, 65, 66, 67, 258, 10 };
     var twice: [2]std.ArrayList(u32) = .{ .empty, .empty };
     defer for (&twice) |*r| r.deinit(testing.allocator);
@@ -1837,6 +1833,29 @@ test "acemusic stages: drafted rounds are seeded, and draw the plain loop's code
     for (hist[0][0..bins], hist[1][0..bins]) |x, y| tv += @abs(x - y) / 2;
     std.debug.print("[acemusic-test] drafted vs plain codes: total variation {d:.4}\n", .{tv});
     try testing.expect(tv < 0.08);
+}
+
+test "acemusic stages: a GPU that refuses the verify fold leaves the drafter out and samples plainly" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try @import("plugin.zig").stageKernelLmPack(arena.allocator(), &tmp);
+    try @import("plugin.zig").stageDrafter(arena.allocator(), &tmp);
+    const m = try lm_mod.Lm.load(testing.io, testing.allocator, try std.fs.path.join(arena.allocator(), &.{ root, "lm" }), 4, 2, mlx.gpuStream());
+    defer m.deinit();
+    // 2048 threads exceed every Apple GPU's per-threadgroup limit, the way 1024 exceeds some.
+    const gdn_decode = @import("../../sdk/blocks/gdn/decode.zig");
+    gdn_decode.fold_nt_override = 2048;
+    defer gdn_decode.fold_nt_override = null;
+    try m.attachDrafter(testing.io, try std.fs.path.join(arena.allocator(), &.{ root, "drafter" }), 4);
+    const prefix = [_]u32{ 257, 10, 65, 66, 67, 258, 10 };
+    var ids: std.ArrayList(u32) = .empty;
+    defer ids.deinit(testing.allocator);
+    _ = try sample(m, testing.allocator, &prefix, &ids, .music, Sampling.music, 64, 11, &keepNone, "test", .{});
+    try testing.expect(m.drafter == null);
+    try testing.expect(ids.items.len > 0);
 }
 
 fn distance(x: []const f32, y: []const f32) f64 {

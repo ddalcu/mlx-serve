@@ -670,3 +670,21 @@ test "rowqmv.router: rows are width-invariant bit for bit and match f32 truth" {
     try mlx.check(mlx.mlx_subtract(&d, gf, truth, s));
     try testing.expect(@sqrt(try sumSq(d, s) / try sumSq(truth, s)) < 1e-2);
 }
+
+test "nemochonk rowqmv solo latent down matches native 8-bit GEMV bit for bit" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var prng = std.Random.DefaultPrng.init(1234);
+    const wf = try randBf16(testing.allocator, &.{ 768, 3072 }, 0.02, prng.random(), s);
+    defer _ = mlx.mlx_array_free(wf);
+    const q = try quantize(wf, 64, 8, s);
+    defer q.deinit();
+    const x = try randBf16(testing.allocator, &.{ 1, 1, 3072 }, 1.0, prng.random(), s);
+    defer _ = mlx.mlx_array_free(x);
+    const got = (try solo(x, q.w, q.sc, q.bi, 8, 64, s)) orelse return error.Declined;
+    defer _ = mlx.mlx_array_free(got);
+    var want = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(want);
+    try mlx.check(mlx.mlx_quantized_matmul(&want, x, q.w, q.sc, q.bi, true, .some(64), .some(8), "affine", s));
+    try expectBitEqual(got, want, s);
+}

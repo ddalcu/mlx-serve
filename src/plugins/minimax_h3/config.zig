@@ -109,8 +109,89 @@ pub fn peakBytes(te: u64, dit_resident: u64, video_vae: u64, audio_vae: u64) u64
 /// frame of rows per keyframe. Prompt and reference rows ride the margin.
 pub fn requestRows(width: u32, height: u32, frames: u32, keyframes: u32) u64 {
     const shape = h3.temporalShape(frames);
-    const frame_rows: u64 = (height / (h3.VAE_SPATIAL * h3.PATCH_H)) * (width / (h3.VAE_SPATIAL * h3.PATCH_W));
-    return (shape.latent_t + keyframes) * frame_rows + 2 * @as(u64, shape.audio_t);
+    return (shape.latent_t + keyframes) * h3.gridRows(width, height) + 2 * @as(u64, shape.audio_t);
+}
+
+pub const RefRowItem = struct {
+    is_image: bool,
+    width: u32,
+    height: u32,
+    frames: u32 = 0,
+    latent_t: u32,
+    audio_t: u32,
+};
+
+/// DiT sequence rows contributed by user references.
+pub fn refRows(items: []const RefRowItem) u64 {
+    var total: u64 = 0;
+    for (items) |it| {
+        if (it.is_image) {
+            total += h3.gridRows(it.width, it.height);
+        } else {
+            total += @as(u64, it.latent_t) * h3.gridRows(it.width, it.height) + 2 * @as(u64, it.audio_t);
+        }
+    }
+    return total;
+}
+
+/// DiT sequence rows added by the previous window's continuation ref_video on `w > 0`.
+pub fn chainContinuationRows(width: u32, height: u32, window_frames: u32, has_audio: bool) u64 {
+    const tail = h3.temporalShape(h3.chainTailFrames(h3.temporalShape(window_frames).frame_count));
+    const c = h3.refVideoCanvas(width, height);
+    const aud: u64 = if (has_audio) 2 * @as(u64, tail.audio_t) else 0;
+    return @as(u64, tail.latent_t) * h3.gridRows(c.w, c.h) + aud;
+}
+
+/// Worst-case DiT rows across all windows of a request, including references, FL2VA chain keyframes,
+/// and REF2VA chain continuation rows.
+pub fn worstChainRows(
+    width: u32,
+    height: u32,
+    frames: u32,
+    keyframes: u32,
+    has_last_keyframe: bool,
+    chain_windows: u32,
+    supports_refs: bool,
+    refs: []const RefRowItem,
+    has_audio_vae: bool,
+) u64 {
+    const max_kfs: u32 = if (chain_windows > 1 and !supports_refs)
+        @max(keyframes, @as(u32, if (has_last_keyframe) 2 else 1))
+    else
+        keyframes;
+    const cont = if (chain_windows > 1 and supports_refs)
+        chainContinuationRows(width, height, frames, has_audio_vae)
+    else
+        0;
+    return requestRows(width, height, frames, max_kfs) + refRows(refs) + cont;
+}
+
+/// Peak video-VAE encode buffer held beside the lifted pool: `init_video`, the largest visual
+/// user reference, or an oversized REF2VA continuation tail that falls back to pixel encoding.
+pub fn requestEncodeHeld(
+    width: u32,
+    height: u32,
+    frames: u32,
+    has_init: bool,
+    chain_windows: u32,
+    supports_refs: bool,
+    refs: []const RefRowItem,
+) u64 {
+    const snapped = h3.temporalShape(frames).frame_count;
+    var held = if (has_init) encodeHeldBytes(width, height, snapped) else h3.encodePassBytes();
+    for (refs) |it| {
+        const nf: u32 = if (it.is_image) 1 else it.frames;
+        if (nf > 0 and it.width > 0 and it.height > 0) {
+            held = @max(held, encodeHeldBytes(it.width, it.height, nf));
+        }
+    }
+    if (chain_windows > 1 and supports_refs) {
+        const rc = h3.refVideoCanvas(width, height);
+        if (rc.w != width or rc.h != height) {
+            held = @max(held, encodeHeldBytes(rc.w, rc.h, h3.chainTailFrames(snapped)));
+        }
+    }
+    return held;
 }
 
 /// The request's activations: the per-step transients, plus the fast recipe's per-block attention cache
@@ -570,4 +651,49 @@ test "h3 plan: other apps' memory shrinks the lift, and an encode that cannot fi
     try std.testing.expectEqual(busy.billed, plan(in).lift);
     // Without init_video the same memory refuses nothing on the encode's account.
     try std.testing.expect(flashPlan(64 * GB, flash8.video_vae + idle.held - 1, 0, 768, 768, 124, false).p.refused == null);
+}
+
+test "h3 plan: worstChainRows bills user references and chain continuations across FL2VA and REF2VA" {
+    const base = requestRows(768, 448, 56, 0);
+    const fl2va_chain = worstChainRows(768, 448, 56, 0, false, 2, false, &.{}, true);
+    try std.testing.expectEqual(base + h3.gridRows(768, 448), fl2va_chain);
+
+    const cont_rows = chainContinuationRows(768, 448, 56, true);
+    const tail = h3.temporalShape(22);
+    try std.testing.expectEqual(@as(u64, tail.latent_t) * h3.gridRows(768, 448) + 2 * @as(u64, tail.audio_t), cont_rows);
+    // Unsnapped frame counts snap UP like `requestRows` (10 -> 22 -> 22-frame tail).
+    try std.testing.expectEqual(cont_rows, chainContinuationRows(768, 448, 10, true));
+
+    const refs = [_]RefRowItem{
+        .{ .is_image = true, .width = 768, .height = 448, .latent_t = 1, .audio_t = 0 },
+        .{ .is_image = false, .width = 0, .height = 0, .latent_t = 0, .audio_t = 12 },
+    };
+    const ref_chain = worstChainRows(768, 448, 56, 0, false, 2, true, &refs, true);
+    try std.testing.expectEqual(base + refRows(&refs) + cont_rows, ref_chain);
+    const silent_ref_chain = worstChainRows(768, 448, 56, 0, false, 2, true, &refs, false);
+    try std.testing.expectEqual(ref_chain - 2 * @as(u64, tail.audio_t), silent_ref_chain);
+}
+
+test "h3 plan: stock 768x448 REF2VA image+video request bills user refs on single-window and adds continuation when chained" {
+    const ref_vid_shape = h3.temporalShape(22);
+    const refs = [_]RefRowItem{
+        .{ .is_image = true, .width = 768, .height = 448, .frames = 1, .latent_t = 1, .audio_t = 0 },
+        .{ .is_image = false, .width = 768, .height = 448, .frames = 22, .latent_t = ref_vid_shape.latent_t, .audio_t = ref_vid_shape.audio_t },
+    };
+    const base_rows = requestRows(768, 448, 124, 0);
+    try std.testing.expectEqual(@as(u64, 12846), base_rows);
+
+    // Single-window REF2VA adds image (336) + 22f soundtracked video (7*336 + 2*37 = 2426) = +2762 rows
+    // and bills the 22f video reference's clip copies above a single tile pass.
+    const single_rows = worstChainRows(768, 448, 124, 0, false, 1, true, &refs, true);
+    try std.testing.expectEqual(base_rows + 336 + 2426, single_rows);
+    const base_held = h3.encodePassBytes();
+    const single_held = requestEncodeHeld(768, 448, 124, false, 1, true, &refs);
+    try std.testing.expectEqual(encodeHeldBytes(768, 448, 22), single_held);
+    try std.testing.expectEqual(h3.encodeClipBytes(768, 448, 22), single_held - base_held);
+
+    // Chaining adds one 22f continuation tail (+2426 rows) with no extra pixel-encode clip when refVideoCanvas == gen.
+    const chained_rows = worstChainRows(768, 448, 124, 0, false, 2, true, &refs, true);
+    try std.testing.expectEqual(single_rows + 2426, chained_rows);
+    try std.testing.expectEqual(single_held, requestEncodeHeld(768, 448, 124, false, 2, true, &refs));
 }

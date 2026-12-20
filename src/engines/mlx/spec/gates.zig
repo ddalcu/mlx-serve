@@ -68,9 +68,11 @@ pub const DFLASH_THINKING_GATE_MIN_ACCEPTED_PER_ROUND: f32 = 1.0;
 pub const DFLASH_MOE_GATE_MIN_ACCEPTED_PER_ROUND: f32 = 1.8;
 
 /// The round policy (`dflash_policy.zig`) drives DFlash where the model declares it (`Caps.dflash_policy`); every
-/// other model keeps the fixed block until it is A/B'd on its own.
-pub fn dflashPolicyFor(config: *const model_mod.ModelConfig) bool {
-    return config.caps().dflash_policy;
+/// other model keeps the fixed block until it is A/B'd on its own. A whole-block target was A/B'd with a DFlash2
+/// assistant, so its v1 block drafter keeps the fixed block.
+pub fn dflashPolicyFor(config: *const model_mod.ModelConfig, dflash2: bool) bool {
+    const caps = config.caps();
+    return caps.dflash_policy and (dflash2 or !caps.dflash_whole_block);
 }
 
 pub fn dflashGateShouldDisable(attempted: u64, accepted: u64, min_avg: f32) bool {
@@ -196,6 +198,15 @@ pub fn dflashRetireMtpStandby(self: *Generator, allocator: std.mem.Allocator) !v
 
 // ── tests ──
 
+
+test "Generator.dflashPolicyFor: a whole-block target runs the round policy only with a DFlash2 assistant" {
+    var cfg: model_mod.ModelConfig = .{};
+    try testing.expect(!dflashPolicyFor(&cfg, true));
+    cfg.legacy.caps.dflash_policy = true;
+    try testing.expect(dflashPolicyFor(&cfg, false) and dflashPolicyFor(&cfg, true));
+    cfg.legacy.caps.dflash_whole_block = true;
+    try testing.expect(!dflashPolicyFor(&cfg, false) and dflashPolicyFor(&cfg, true));
+}
 
 test "Generator.runtimeGateShouldDisable below warmup never trips" {
     // Even with zero accepts, before the warmup count we trust the prompt-time

@@ -24,6 +24,27 @@ pub const MUSE_EOM_TAG = "<|eom|>";
 pub const MUSE_EOT_TAG = "<|eot|>";
 
 pub const BARE_THINK_OPENER = "<think>";
+
+/// A Muse-Glimmer chat template, 1.0 or 1.5. 1.0 reads `reasoning_strength` (low|medium|high); 1.5 renamed it to
+/// `reasoning_effort` (low|medium|high|xhigh), so the sniff keys on the reasoning segment the template writes for both.
+pub fn isMuseTemplate(tpl: []const u8) bool {
+    return std.mem.indexOf(u8, tpl, "reasoning_strength") != null or
+        std.mem.indexOf(u8, tpl, "<|start|>assistant to=self<|message|>") != null;
+}
+
+/// Muse-Glimmer 1.5's effort vocabulary: `reasoning_effort` in low|medium|high|xhigh, rendered as a numeric
+/// "Reasoning strength" line. The template raises on any other word and has no thinking-off arm.
+pub fn isMuseEffortTemplate(tpl: []const u8) bool {
+    return isMuseTemplate(tpl) and std.mem.indexOf(u8, tpl, "reasoning_effort_map") != null;
+}
+
+test "isMuseTemplate: 1.0 by reasoning_strength, 1.5 by its to=self segment; only 1.5 has the effort map" {
+    const v10 = "{%- set rs = reasoning_strength if reasoning_strength is defined else 'high' -%}";
+    const v15 = "{%- set reasoning_effort_map = {'low': 8} -%}{{- '<|start|>assistant to=self<|message|>' -}}";
+    try testing.expect(isMuseTemplate(v10) and !isMuseEffortTemplate(v10));
+    try testing.expect(isMuseTemplate(v15) and isMuseEffortTemplate(v15));
+    try testing.expect(!isMuseTemplate("{{ reasoning_effort | default('xhigh') }}<|channel|>analysis<|message|>"));
+}
 pub const BARE_THINK_CLOSER = "</think>";
 
 pub fn museIsRecipientChar(c: u8) bool {
@@ -49,6 +70,41 @@ fn museSegmentAt(text: []const u8, seg_start: usize, seg_end: usize) ?MuseSegmen
     if (std.mem.indexOf(u8, body, MUSE_EOM_TAG)) |e| body = body[0..e];
     if (std.mem.indexOf(u8, body, MUSE_EOT_TAG)) |e| body = body[0..e];
     return .{ .recipient = recipient, .body = body };
+}
+
+/// The generation without its `to=self` (reasoning) segments, for the tool parser: the model may write the ATEM
+/// block it plans inside its reasoning before making the call in a tool segment. null when no reasoning segment
+/// resolved (the text is used as is); caller frees.
+pub fn withoutMuseReasoning(allocator: std.mem.Allocator, text: []const u8) !?[]u8 {
+    if (std.mem.indexOf(u8, text, MUSE_MSG_TAG) == null) return null;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var dropped = false;
+    var seg_start: usize = 0;
+    while (seg_start < text.len) {
+        const next = std.mem.indexOfPos(u8, text, seg_start + 1, MUSE_START_TAG) orelse text.len;
+        const seg = museSegmentAt(text, seg_start, next);
+        if (seg != null and std.mem.eql(u8, seg.?.recipient, "self")) {
+            dropped = true;
+        } else try out.appendSlice(allocator, text[seg_start..next]);
+        seg_start = next;
+    }
+    if (!dropped) {
+        out.deinit(allocator);
+        return null;
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+test "withoutMuseReasoning drops every to=self segment and keeps the rest byte-exact" {
+    const a = testing.allocator;
+    const text = " to=self<|message|>plan <atem:invoke><|eom|><|start|>assistant to=commentary<|message|>hi<|eom|>" ++
+        "<|start|>assistant to=self<|message|>more<|eom|><|start|>assistant to=f<|message|><atem:invoke>";
+    const got = (try withoutMuseReasoning(a, text)).?;
+    defer a.free(got);
+    try testing.expectEqualStrings("<|start|>assistant to=commentary<|message|>hi<|eom|><|start|>assistant to=f<|message|><atem:invoke>", got);
+    try testing.expect(try withoutMuseReasoning(a, "<|start|>assistant to=f<|message|>x") == null);
+    try testing.expect(try withoutMuseReasoning(a, "no channels here") == null);
 }
 
 /// Muse channel split. Claims the text only when `<|message|>` is present —

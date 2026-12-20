@@ -2,7 +2,8 @@
 // Ported from oMLX (jundot/omlx) omlx/patches/m5_gather_qmm_nax.py @ d6b2b92.
 const std = @import("std");
 const env = @import("../../../env.zig");
-const kernelSource = @import("../../../mlx/kernels.zig").source;
+const kernel_text = @import("../../../mlx/kernels.zig");
+const kernelSource = kernel_text.source;
 const mlx = @import("../../../mlx/ffi.zig");
 const device_mod = @import("../../../mlx/device.zig");
 const log = @import("../../util/log.zig");
@@ -10,6 +11,9 @@ const fp4 = @import("../../quant/fp4.zig");
 
 /// The gathers' shared header, after the one fp4 scale decode its `Fp4Q` reads.
 pub const NAX_HEADER = fp4.SCALE_HEADER ++ kernelSource("kernels/moe/gather_qmm_nax_header.metal");
+/// The integer scan also feeds portable decode kernels on pre-NAX GPUs.
+pub const SCAN_HEADER = "#define MLXSERVE_TILE_SCAN_ONLY\n" ++ kernelSource("kernels/moe/gather_qmm_nax_header.metal") ++ "\n" ++ kernel_text.tg1024_header;
+pub const SCAN_SOURCE = kernelSource("kernels/moe/gather_qmm_nax_scan.metal") ++ kernel_text.tg1024_tail;
 
 pub const Plan = struct { sched: enum { seg, db }, bm: c_int, bk: c_int, gx: c_int, pad: c_int };
 /// `mx`: an FP4 bank (uint8 scales, no biases: e8m0 per 32 for MXFP4, e4m3 per 16 for NVFP4) instead of affine.
@@ -89,7 +93,7 @@ fn kernel(scan: bool) !mlx.mlx_fast_metal_kernel {
     const out_vec = if (scan) mlx.mlx_vector_string_new_data(&out_names_scan, out_names_scan.len) else mlx.mlx_vector_string_new_data(&out_names_mm, out_names_mm.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
     const value = if (scan)
-        mlx.mlx_fast_metal_kernel_new("msv_gqmm_tile_scan", in_vec, out_vec, kernelSource("kernels/moe/gather_qmm_nax_scan.metal"), NAX_HEADER, true, false)
+        mlx.mlx_fast_metal_kernel_new("msv_gqmm_tile_scan", in_vec, out_vec, SCAN_SOURCE, SCAN_HEADER, true, false)
     else
         mlx.mlx_fast_metal_kernel_new("msv_gqmm_affine", in_vec, out_vec, kernelSource("kernels/moe/gather_qmm_nax.metal"), NAX_HEADER, true, false);
     if (value.ctx == null) return error.MetalKernelCompileFailed;
@@ -599,20 +603,26 @@ fn mappedKey(x: mlx.mlx_array, w: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, 
 }
 
 pub fn sortedGatherMapped(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return sortedGatherMappedAt(x, row_map, w, sc, bi, idx, bits, group, mx, nax_available, false, s);
+    return sortedGatherMappedAt(x, row_map, w, sc, bi, idx, null, 0, bits, group, mx, nax_available, false, s);
 }
 
 /// `sortedGatherMapped` for a prompt's rows (`sortedGatherPrompt`).
 pub fn sortedGatherMappedPrompt(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return sortedGatherMappedAt(x, row_map, w, sc, bi, idx, bits, group, mx, nax_available, true, s);
+    return sortedGatherMappedAt(x, row_map, w, sc, bi, idx, null, 0, bits, group, mx, nax_available, true, s);
 }
 
-fn sortedGatherMappedAt(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, nax_available: bool, prompt: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
+/// `sortedGatherMappedPrompt` reusing pre-scanned expert tiles when `pre_tiles` matches the chosen `plan.bm`.
+pub fn sortedGatherMappedPromptWithTiles(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, pre_bm: c_int, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
+    return sortedGatherMappedAt(x, row_map, w, sc, bi, idx, pre_tiles, pre_bm, bits, group, mx, nax_available, true, s);
+}
+
+fn sortedGatherMappedAt(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, pre_bm: c_int, bits: u32, group: u32, mx: bool, nax_available: bool, prompt: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (!nax_available or !mlx.streamIsGpu(s)) return null;
     if (!supported(x, w, sc, bi, idx, bits, group, mx, row_map, prompt)) return null;
     const key = mappedKey(x, w, idx, bits, group, mx, false);
     if (!armed(key, s) or !armedMapped(key, false, false, s)) return null;
-    const out = try launchMapped(x, row_map, w, sc, bi, idx, null, bits, group, mx, key.plan, s);
+    const use_tiles = if (pre_tiles != null and pre_bm == key.plan.bm) pre_tiles else null;
+    const out = try launchMappedWithTiles(x, row_map, w, sc, bi, idx, null, use_tiles, bits, group, mx, key.plan, s);
     if (!mapped_engaged_logged) {
         mapped_engaged_logged = true;
         log.info("[gather-nax] row map engaged: M={d} E={d} N={d} K={d} {s}\n", .{ mlx.getShape(idx)[0], mlx.getShape(w)[0], mlx.getShape(w)[1], mlx.getShape(x)[2], modeName(mx, group) });

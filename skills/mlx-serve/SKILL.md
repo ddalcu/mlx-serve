@@ -18,6 +18,7 @@ Ollama compatible chat, plus native endpoints for images, speech, music, sound e
 - CORS is open (`Access-Control-Allow-Origin: *`): a browser game can call it
   directly.
 - Up? `curl -s "$MLX_SERVE_URL/health"`
+- Machine-readable API spec: `GET /openapi.json` (OpenAPI 3.1.0, generated from the server's route table).
 
 ## Pick models from `/v1/models`, never guess ids
 

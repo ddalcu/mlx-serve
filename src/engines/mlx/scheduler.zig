@@ -914,6 +914,8 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     else
         null;
     const gate_model_bytes: ?u64 = if (ane_bytes) |b| @max(b, resident_model_bytes orelse 0) else resident_model_bytes;
+    // The caps' plan below picks victims by the resident models' current pins.
+    self.registry.refreshKeepResident();
 
     // ── Stage 1 (registry mutex): claim .loading, plan eviction.
     {
@@ -942,6 +944,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
 
         // Claim the slot.
         std.debug.assert(self.registry.tryBeginLoadLocked(entry));
+        entry.keep_resident = settings.keep_resident orelse false;
         // From the claim: while victims unload or the queue waits, not the last load's numbers.
         entry.load_progress.start(io_util.nowMsMonotonic(self.io));
         _ = entry.refcount.fetchAdd(1, .acq_rel);
@@ -991,6 +994,8 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
                 self.registry.max_resident_models,
                 @as(f64, @floatFromInt(self.registry.max_resident_mem)) / gb,
             });
+            if (!loadExceedsMemCap(estimated, self.registry.max_resident_mem)) if (self.registry.keptResidentLocked()) |kept|
+                log.err("  {s} is idle but kept resident (keep_resident in model-settings.json), so it was not unloaded for {s}.\n", .{ kept.id, entry.id });
             self.registry.markUnloadedLocked(entry); // releases the reservation
             self.registry.mutex.unlock(self.io);
             return error.NotEnoughMemory;
@@ -1149,6 +1154,7 @@ pub fn unloadModelOnlyIfIdle(self: *Scheduler, id_or_empty: []const u8) !void {
 
 fn unloadModelImpl(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64, refuse_busy: bool) !void {
     const entry = try self.registry.resolveEntry(id_or_empty);
+    if (idle_window_ms != null) self.registry.refreshKeepResident(); // `idleEvictable` below reads the pin
     {
         self.registry.mutex.lockUncancelable(self.io);
         wait: while (true) {
@@ -1207,6 +1213,7 @@ fn unloadModelImpl(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i
 /// The least recently used resident model nobody is holding, other than `keep`; its id
 /// outlives the unload (the entry stays registered as a stub).
 pub fn idleModelToUnload(self: *Scheduler, keep: []const u8) ?[]const u8 {
+    self.registry.refreshKeepResident();
     self.registry.mutex.lockUncancelable(self.io);
     defer self.registry.mutex.unlock(self.io);
     const entry = self.registry.pickLruEvictable(keep, false) orelse return null;
@@ -1237,7 +1244,7 @@ pub fn computeEmbeddings(self: *Scheduler, req: *EmbedRequest) ![][]f32 {
 
 /// Phase A4: synchronously encode one or more images and return the
 /// embedding tensor. Conn thread fills `req.images` (CHW float32 pixel
-/// buffers, decoded by stb_image / libwebp on the conn thread); this
+/// buffers, decoded by stb_image / the WebP decoder on the conn thread); this
 /// method posts the request to the inference thread, blocks until done,
 /// and returns the resulting `mlx_array` on success. Ownership of the
 /// returned array transfers to the caller — typically passed straight

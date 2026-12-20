@@ -1,5 +1,52 @@
 # Changelog
 
+## Unreleased
+
+- **Music generation is faster on NVIDIA GPUs.** ACE-Step, YuE2 and HeartMuLa run their fused kernels and tensor-core paths on CUDA, and on Blackwell cards (RTX 50-series and later) their DiT linears run in MXFP8 by default (lossy; `--no-w8a8` turns it off).
+- **On Linux, compiled CUDA kernels survive a reboot**: MLX's PTX cache now lives under `~/.mlx-serve/cache` instead of `/tmp`.
+- **Muse-Glimmer 1.5 decodes code and JSON about 4x faster with Meta's DFlash2 assistant drafter**, and a reply that explains first and codes after keeps drafting once the code starts; the app offers the 1.5 assistant for 1.5 packs.
+- **`/v1/models` thinking rows whose template takes an effort list their distinct reasoning effort levels and the default one** (`reasoning_efforts`, `reasoning_default`), so clients can offer a model's real picker levels without parsing its chat template; the default includes a configured `reasoning_effort` rule when one applies and reports `none` when a bare request resolves thinking off.
+- **`/v1/models` chat rows list OpenRouter-style `supported_parameters`** (`tools`, `tool_choice`, `response_format`, sampling fields, `reasoning_effort`), so clients that pick a model by that list find the tool-capable ones.
+- **`"keep_resident": true` in a model's `model-settings.json` entry keeps it loaded**: once loaded, the resident caps, `--idle-evict-secs` and the free-RAM unload of idle models never pick it; an explicit unload still does.
+- **The chat window's model picker filters as you type.** Clicking the model pill opens the ⌘L switcher beside it: type to narrow a long list, ↑/↓ and Return to pick, click outside to close. Each row shows its author, and the Custom Folder heading shows its path.
+- **Removed: Apple Intelligence as a chat model, and Create ▸ Quick Create.**
+- **A streaming chat request can ask for live prefill progress.** Setting `return_progress: true` makes `/v1/chat/completions` interleave llama.cpp/vLLM-compatible `prompt_progress` frames while the prompt forwards, so clients can tell a slow prefill from a hang.
+- **A size flag with no unit now means GB.** `--prefix-cache-mem 10`, `--prefix-cache-disk 100` and `--max-resident-mem 64` read a bare number as GB, not bytes (`10B` still means bytes); a `10` typed into the app's prefix cache memory field used to leave a 10-byte cache that saved nothing.
+- **NemoChonk Flash serves oMLX's oQ4e pack and drafts with its MTP head.** The export's fused projections, MXFP4 experts under an affine top level and `mtp_config` inside `text_config` all load; one chat decodes at 59 tokens per second with the head against 38 without it, on an M5 Ultra.
+- **NemoChonk Flash takes 31 GiB less memory where it needs it.** When the dense experts would leave less than the context it is set to serve, their dead channels are dropped at load with the outputs unchanged, so the oQ4e pack holds 187 GiB instead of 218 GiB and a 256 GB Mac serves its whole 1M-token context; decoding nine chats at once pays for it (88 against 57 tokens per second). With `--ctx-size` at or under what the dense pack fits, it stays dense and fast.
+
+## v26.12.6 — NemoChonk, lighter and faster
+
+> **v26.12.6 updates v26.12.5 for NemoChonk.** NemoChonk Nano now reads long prompts and large pictures without running out of memory, and answers many chats at once about five times faster. Everything else is v26.12.5, below.
+
+![MLX-Serve v26.12.5 — NemoChonk](https://raw.githubusercontent.com/ddalcu/mlx-serve/main/media/v26.12.5/banner.png)
+
+**564 tokens per second across 24 simultaneous NemoChonk Nano chats**, up from **104** in v26.12.5, on one M5 Ultra with 256 GB of memory.
+
+### Highlights
+
+- **Serve many NemoChonk chats at once.** Chats running at the same time now share expert and output-head reads and draft their MTP tokens together. Each chat keeps its own history and rolls back its own rejected drafts. At 24 chats, total output went from **104 to 564 tokens per second**. One chat on its own went from about **121 to 128**.
+- **Read long prompts faster.** On the same Mac, NemoChonk Nano read a 30,000-token prompt at **3,930 tokens per second**, up from **2,760**.
+- **Faster MXFP4 experts on M5 Macs.** NemoChonk’s experts use a dedicated Metal MXFP4 path on NAX-capable Macs, and MTP drafts are shortlisted with a 2-bit head before the model’s own head scores the top 32.
+
+### Fixes
+
+- **NemoChonk no longer runs out of memory on its first long prompt.** Each prompt chunk used to keep every layer’s temporary arrays alive, so a 4,096-token chunk could need about 50 GB on top of the weights. The request failed with `Insufficient Memory` and every request after it failed too (#1863). A 30,000-token prompt now peaks at about **70 GB** instead of about **130 GB**.
+- **One large picture no longer needs 150 GB.** A 1540 × 1540 image went from a **147.7 GB** peak to **67.4 GB**, and the request from **3.32 s** to **2.03 s**.
+- **NVIDIA:** fixed an occasional CUDA error 700 in quantized matrix multiplies with a short inner dimension, seen on GB10 when prefilling MTP proof packs.
+
+### Before you upgrade
+
+| If you use | What’s changed |
+|---|---|
+| MTP with a 2-bit draft shortlist | Drafts now use the shortlist on dense BF16 output heads too. A shortlist miss can lower draft acceptance. Every token is still checked against the model’s own head. |
+
+### Thank you
+
+**Thank you to @d-b, @ddalcu, @ivanfioravanti and @thoro** for the fixes in this release, and to @luijoc for spotting the large-image memory peak.
+
+---
+
 ## v26.12.5 — Meet NemoChonk
 
 ![MLX-Serve v26.12.5 — NemoChonk, DeepSeek-V4.1 expert streaming from SSD, GLP steering and Thunderbolt](https://raw.githubusercontent.com/ddalcu/mlx-serve/main/media/v26.12.5/banner.png)

@@ -173,6 +173,43 @@ pub fn sendSSEUsageChunk(
     try stream.flush();
 }
 
+/// The `return_progress` prefill frame: the usage-chunk shape (EMPTY
+/// `choices`, no delta) beside a top-level `prompt_progress` object — the
+/// llama.cpp/vLLM convention a progress bar renders from. `processed` and
+/// `total` are ABSOLUTE (the restored cache included), `time_ms` counts
+/// prompt-processing time from prefill start.
+pub fn sendSSEPrefillProgressChunk(
+    allocator: std.mem.Allocator,
+    stream: *Conn,
+    chat_id: i64,
+    model_name: []const u8,
+    total: u64,
+    cached: u64,
+    processed: u64,
+    time_ms: i64,
+) !void {
+    var stack_buf: [2048]u8 = undefined;
+    var bfa: std.heap.BufferFirstAllocator = .init(&stack_buf, allocator);
+    var out: std.Io.Writer.Allocating = try .initCapacity(bfa.allocator(), stack_buf.len);
+    defer out.deinit();
+
+    out.writer.print(
+        \\{{"id":"chatcmpl-{d}","object":"chat.completion.chunk","created":{d},"model":"{s}","system_fingerprint":"mlx-serve","choices":[],"prompt_progress":{{"total":{d},"cache":{d},"processed":{d},"time_ms":{d}
+        , .{ chat_id, nowSecs(stream.io), model_name, total, cached, processed, time_ms },
+    ) catch return error.OutOfMemory;
+    // Close prompt_progress, then the frame's root object: two explicit appends,
+    // so no escaped-brace question hangs over the literal above.
+    try out.writer.writeByte('}');
+    try out.writer.writeByte('}');
+
+    const chunk = out.written();
+    logHttpSseData(chunk);
+    try stream.writeAllNoFlush("data: ");
+    try stream.writeAllNoFlush(chunk);
+    try stream.writeAllNoFlush("\n\n");
+    try stream.flush();
+}
+
 // ── Shared utilities ──
 
 /// SSE comment keepalive for the OpenAI-style streaming surfaces. Comments
@@ -208,6 +245,23 @@ pub fn beatStreamKeepalive(stream: *Conn, style: KeepaliveStyle) !void {
 }
 
 // ── tests ──
+
+test "sendSSEPrefillProgressChunk: exact wire format, zero heap allocations" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const capture = @import("../media_jobs/plugin/test_conn.zig").capture;
+    const raw = try capture(a, struct {
+        fn run(conn: *Conn) !void {
+            try sendSSEPrefillProgressChunk(testing.failing_allocator, conn, 7, "m/test", 27_300, 11_715, 17_859, 3_400);
+        }
+    }.run, .{});
+    defer a.free(raw);
+    try testing.expect(std.mem.startsWith(u8, raw, "data: {\"id\":\"chatcmpl-7\",\"object\":\"chat.completion.chunk\",\"created\":"));
+    try testing.expect(std.mem.indexOf(u8, raw, "\"choices\":[]") != null);
+    try testing.expect(std.mem.indexOf(u8, raw, "\"prompt_progress\":{\"total\":27300,\"cache\":11715,\"processed\":17859,\"time_ms\":3400}") != null);
+    // The frame closes BOTH objects: prompt_progress then the root.
+    try testing.expect(std.mem.endsWith(u8, raw, "3400}}\n\n"));
+}
 
 test "sendSSEChunk and sendSSEUsageChunk: zero heap allocations on normal chunks, exact wire format, and >4 KiB heap fallback" {
     const testing = std.testing;

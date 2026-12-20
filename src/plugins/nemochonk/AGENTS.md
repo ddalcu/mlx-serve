@@ -4,9 +4,12 @@ Owns Mistral 5 / NemoChonk (`mistral_large5`, `pixtral` wrapper carrying `mistra
 raw Mistral consolidated `params.json` checkpoints with `hybrid_layer_pattern` + `gdp`), covering Nano 95B-A7B and
 Flash 422B-A24B (text-only and multimodal Pixtral Vision). Also mlx-lm's `nemochonk` layout (ml-explore/mlx-lm#2203):
 `model.layers.<block>.*` names, wide-residual factors stored resolved, MTP as `mtp.layer.*`, vision under Mistral's names.
+And oMLX's oQ export: `language_model.*` names, GDP/DSA projections fused (`wqkv_gate`, `w_decay_beta`, `qkv_proj`), affine
+at the top level over MXFP4 `switch_mlp` banks, the head as `language_model.mtp.*`.
 
 - **An mlx-lm pack stores GDP k/v/beta rows (and their conv rows) householder-major**: `gdpRowsFromMlxLm` /
   `convFromMlxLm` put them back head-major before fusion; loaded as stored, the recurrence reads the wrong heads.
+- **CUDA reads BF16 head weights directly for one row only**. Keep the F32 copy at load so cache planning budgets for multi-row verification.
 - **An affine head's scales load as f32** (`f32HeadScales`): MLX's quantized matmul rounds through the scales' dtype,
   so bf16 scales give bf16 logits whatever `unemb_logits_in_fp32` says.
 
@@ -38,6 +41,14 @@ Flash 422B-A24B (text-only and multimodal Pixtral Vision). Also mlx-lm's `nemoch
   `take_axis` + SDPA decode fast path).
 - **FFN & Shortcut Latent MoE (`moe.zig`)**: non-gated `clamped_relu2(z, 16.0) = relu(16 * tanh(z / 16))^2` (`kernels.clampedRelu2`).
   Shortcut router reads pre-mixer `shortcut_in` in FP32 with `score` (Nano) or `logit` (Flash) bias space; weights always use unbiased `sigmoid(logits)`.
+- **MXFP4 decode keeps MLX's one-row sum order** in both picks and runs. A lane reads 16 columns when K is a multiple of
+  512 and 8 otherwise (`qmv_fast_k_alignment`). Random BF16 outputs rarely expose the wrong order. Guard with the cancellation test.
+- **Dead-neuron compaction (`compact.zig`)**: where the dense banks leave the served context memory-bound (`LoadCtx.memoryBound`), an
+  MXFP4 g32 routed layer with ≥10% dead channels (a W2 column all ±0) keeps only its live W1 rows and W2 columns
+  (`weights.compactBanks`; an E8M0 NaN scale keeps it dense); elsewhere they stay dense, as compact costs a many-chat decode a
+  third. A call reads them in place only where a dense layer does (`readsInPlace`); a wider one runs the dense layer's own path
+  (expert runs up to 32 rows, then the sorted one) over the routed experts, rebuilt dense per call: an in-place sum over 9-32
+  rows moves the final embedding 3%.
 - **Fused Metal Kernels (`kernels.zig`)**: `dsaSparseMqaPrefill`, `dsaIndexerScores`, `gdpConvSiluL2`, `gdpHouseholderPrefill`,
   `gdpHouseholder`, `wideReadRms`, `wideWrite`, `clampedRelu2`, `rmsNormGatedPostStrided` / `rmsNormGatedPost`, and
   `lmHeadBf16F32` (reads `[V, K]` BF16 weights directly into FP32 logits without a 3.22 GB FP32 head copy), all with exact MLX-ops fallbacks.
@@ -51,6 +62,9 @@ Flash 422B-A24B (text-only and multimodal Pixtral Vision). Also mlx-lm's `nemoch
   `tok_embeddings.weight` and `mm_embeddings.tok_embeddings.weight`. Stacks per-expert packed OCP MXFP4 (`uint8 [N, K/2]`
   + `uint8 [N, K/32]` E8M0) via zero-copy `view(uint32)` into MLX `mxfp4` g32 `gatherExpertMm` banks; loads BF16, raw
   FP8+`qscale_weight` MXFP8, and MLX quantized packs.
+- **Eval boundaries release scope pins**: a kept `mlx_array` handle pins its buffer past eval; `forwardSlot`
+  calls `Scope.releaseExcept` (only the live wide stream survives a boundary) at every `eval_every` point, and
+  results crossing the slot loop own out-of-scope handles. Guard: `nemochonk forward: an eval boundary releases earlier blocks' activations`.
 - **Proof (`proof_test.zig`)**: hermetic prefill==decode, batched==serial, Pixtral grid/placeholder, and GDP verify
   capture-rollback checks, plus parity against PyTorch vLLM goldens from `tests/dump_nemochonk_fixtures.py` (Nano, Flash,
   multi-image Vision, and MTP depth=3 + end-to-end speculative vs greedy decode).

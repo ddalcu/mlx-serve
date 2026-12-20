@@ -39,7 +39,7 @@ struct ModelLoadProgressRow: View {
     var chatTargetOnly = false
 
     var body: some View {
-        if ChatModelSelection.showsLocalLoadProgress(lanChatModelId: server.lanChatModelId, apple: appState.useAppleModel,
+        if ChatModelSelection.showsLocalLoadProgress(lanChatModelId: server.lanChatModelId,
                                                      chatTargetOnly: chatTargetOnly) {
             loads
         }

@@ -106,6 +106,30 @@ pub const Scope = struct {
         };
         return x;
     }
+    /// Frees every kept handle except the named ones (matched by handle value): the buffers they alone
+    /// kept alive return to the allocator. For an eval boundary, where everything kept is evaluated and
+    /// only the listed arrays are read by later blocks.
+    pub fn releaseExcept(self: *Scope, keepers: []const A) void {
+        var w: usize = 0;
+        for (self.items.items) |x| {
+            var live = false;
+            if (keepers.len > 0) {
+                const x_ptr: usize = if (x.ctx) |p| @intFromPtr(p) else 0;
+                for (keepers) |k| {
+                    if (x_ptr == (if (k.ctx) |p| @intFromPtr(p) else 0)) {
+                        live = true;
+                        break;
+                    }
+                }
+            }
+            if (live) {
+                self.items.items[w] = x;
+                w += 1;
+            } else _ = mlx.mlx_array_free(x);
+        }
+        self.items.shrinkRetainingCapacity(w);
+    }
+
     /// An op's output handle `o`, after the op returned `rc`.
     pub fn res(self: *Scope, rc: c_int, o: *const A) !A {
         if (rc != 0) {
@@ -352,3 +376,37 @@ pub const Scope = struct {
         return sc.keep(mlx.mlx_array_new_data(data.ptr, shape.ptr, @intCast(shape.len), .float32));
     }
 };
+
+test "Scope.releaseExcept unpins every evaluated buffer it does not name" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const testing = std.testing;
+    const s = mlx.gpuStream();
+    var sc = Scope.init(testing.allocator, s);
+    defer sc.deinit(); // a released handle must not be freed twice here.
+
+    const MiB: usize = 1 << 20;
+    var kept: [8]A = undefined;
+    for (&kept) |*x| {
+        var raw = mlx.mlx_array_new();
+        try testing.expectEqual(@as(c_int, 0), mlx.mlx_arange(&raw, 0, @floatFromInt(MiB / 4), 1, .float32, s));
+        x.* = try sc.keep(raw);
+    }
+    const vec = mlx.mlx_vector_array_new_data(&kept, kept.len);
+    _ = mlx.mlx_vector_array_free(vec); // the vector's copies are +1 refs; they must die before the measurement
+    for (&kept) |x| try mlx.check(mlx.mlx_array_eval(x));
+    _ = mlx.mlx_synchronize(s);
+    var before: usize = 0;
+    try mlx.check(mlx.mlx_get_active_memory(&before));
+
+    sc.releaseExcept(&.{kept[3]});
+
+    // Freed buffers leave `active` only once the allocator's free list is flushed.
+    _ = mlx.mlx_clear_cache();
+    var after: usize = 0;
+    try mlx.check(mlx.mlx_get_active_memory(&after));
+    std.debug.print("[scope] releaseExcept unpinned {d} KiB of {d}\n", .{ (before -| after) >> 10, before >> 10 });
+    try testing.expect(before - after >= 7 * MiB);
+    // The survivor is intact and still reads its buffer.
+    const data = mlx.mlx_array_data_float32(kept[3]) orelse return error.NoData;
+    try testing.expectEqual(@as(f32, 1000.0), data[1000]);
+}

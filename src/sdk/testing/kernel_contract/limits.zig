@@ -101,6 +101,19 @@ pub fn cuda(l: CudaLaunch, u: Usage, t: Sm, out: *std.ArrayList(u8), a: std.mem.
     return n;
 }
 
+/// Check the block even if the compiler allocates the most registers each target permits.
+pub fn checkCudaAll(a: std.mem.Allocator, launch: CudaLaunch, static_bytes: u32) !void {
+    var issues: std.ArrayList(u8) = .empty;
+    defer issues.deinit(a);
+    for (sms) |sm| {
+        _ = try cuda(launch, .{ .regs = sm.regs_thread, .static = static_bytes }, sm, &issues, a);
+    }
+    if (issues.items.len != 0) {
+        std.debug.print("{s}", .{issues.items});
+        return error.CudaLaunchLimit;
+    }
+}
+
 /// The table's row for `sm` (a target the records cover).
 pub fn target(sm: u32) ?Sm {
     for (sms) |t| if (t.sm == sm) return t;

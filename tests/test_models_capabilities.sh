@@ -274,6 +274,60 @@ print("ok")
 run_test "engines list what can serve each row" \
     "$( [ "$ENGINES" = ok ] && echo PASS || echo FAIL )" "$ENGINES"
 
+# ── Test 4f: chat rows carry OpenRouter-style supported_parameters, from their capabilities ──
+PARAMS=$(echo "$RESULT" | python3 -c '
+import sys, json
+r = json.loads(sys.stdin.read())
+for m in r["data"]:
+    if m.get("lan_peer") or m.get("provider"):
+        continue
+    caps = m.get("capabilities") or []
+    p = m.get("supported_parameters")
+    if "chat" not in caps:
+        if p is not None:
+            print("fail:params_on_non_chat_row:%s" % m.get("id")); sys.exit()
+        continue
+    want = {"max_tokens", "temperature", "stop"}
+    if "tool_use" in caps: want |= {"tools", "tool_choice"}
+    if "json_schema" in caps: want |= {"response_format"}
+    if "reasoning" in caps: want |= {"reasoning_effort"}
+    if not isinstance(p, list) or not want <= set(p):
+        print("fail:%s:%r missing %r" % (m.get("id"), p, sorted(want - set(p or [])))); sys.exit()
+print("ok")
+' 2>&1)
+run_test "chat rows list supported_parameters derived from capabilities" \
+    "$( [ "$PARAMS" = ok ] && echo PASS || echo FAIL )" "$PARAMS"
+
+# ── Test 4g: reasoning rows carry distinct effort levels and the resolved default ──
+EFFORTS=$(echo "$RESULT" | python3 -c '
+import sys, json
+r = json.loads(sys.stdin.read())
+for m in r["data"]:
+    if m.get("lan_peer") or m.get("provider"):
+        continue
+    caps = m.get("capabilities") or []
+    efforts = m.get("reasoning_efforts")
+    default = m.get("reasoning_default")
+    if "reasoning" not in caps or not m.get("loaded"):
+        if efforts is not None or default is not None:
+            print("fail:efforts_on_non_reasoning_row:%s" % m.get("id")); sys.exit()
+        continue
+    if efforts is None and default is None:
+        continue  # a template that never reads reasoning_effort (Gemma 4, Qwen3.5) takes no level
+    if not isinstance(efforts, list) or not efforts or len(set(efforts)) != len(efforts):
+        print("fail:bad_efforts:%s:%r" % (m.get("id"), efforts)); sys.exit()
+    vocab = {"minimal", "low", "medium", "high", "xhigh", "max"}
+    if not set(efforts) <= vocab:
+        print("fail:unknown_effort_word:%s:%r" % (m.get("id"), efforts)); sys.exit()
+    if not isinstance(default, str) or not default:
+        print("fail:bad_default:%s:%r" % (m.get("id"), default)); sys.exit()
+    if default != "none" and default not in efforts:
+        print("fail:default_not_advertised:%s:%r not in %r" % (m.get("id"), default, efforts)); sys.exit()
+print("ok")
+' 2>&1)
+run_test "reasoning rows list distinct effort levels and the default" \
+    "$( [ "$EFFORTS" = ok ] && echo PASS || echo FAIL )" "$EFFORTS"
+
 # ── Test 5: existing meta block still present (no regression) ──
 META=$(echo "$RESULT" | python3 -c '
 import sys, json
