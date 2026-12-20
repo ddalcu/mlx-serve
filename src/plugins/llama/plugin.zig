@@ -250,7 +250,7 @@ pub fn Table(comptime D: type) type {
         pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
             const m: *Loaded(D) = @ptrCast(@alignCast(mp));
             // The wire carries rank 0's logits request. An untied worker released its head and drains the hidden rows.
-            if (D == Dense and m.base.tp.rank != 0 and m.base.weights.head.w.ctx == null) {
+            if (m.base.tp.rank != 0 and m.base.weights.head.w.ctx == null) {
                 var worker = f.*;
                 worker.logits = .none;
                 worker.want_hidden = true;
