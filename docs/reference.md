@@ -355,6 +355,25 @@ Settings that follow the MODEL instead of the process. The server reads the file
 - **Report**: `/v1/models` `meta.kv_quant` beside `context_length` / `mtp_loaded`, and `meta.yarn` (a plugin's `Parsed.scaling`: `overrides` + `window`) on a ready row whose plugin offers a rope scaling — absent for a stub, which runs no plugin parse.
 - **App**: `ModelSettingsFile`/`ModelOverride` (unknown keys survive a save), `ModelSettingsSheet` from the My Models row (context menu "Model Settings…", a `slider.horizontal.3` button when overrides exist) and from the context-overflow card when the model has an override (`ContextIncreaseTarget`). `AgentEngine.effectiveContextLength` prefers the SERVER's advertised context over the slider. `ConfigOverrides.edit`/`rejection` is the box's whole decision (empty or `{}` clears, half-typed text keeps and blocks); the section's one-click button renders the recipe the SERVING PLUGIN advertises (`meta.yarn`: the document + the window it resolves to), so which arch scales and how far stays the plugin's knowledge.
 - **Guards**: `host/registry/model_settings.zig` unit tests, `engines/mlx/plugin/config.zig` (the per-model read, the merge order, the launch flag winning a shared key), `tests/test_model_settings.sh` (boot + second model keeps globals + edit/unload/load + malformed file + a `config_overrides` rope block), Swift `ModelSettingsFileTests` + `ConfigOverridesFieldTests`.
+
+### Limit requests for a model
+
+In `~/.mlx-serve/model-settings.json`, set a positive integer `max_concurrent` under the model's absolute path. If you use `--model-dir`, pass an absolute path there too. Discovery keeps relative paths as given, so they miss absolute settings keys. Aliases and LoRA adapters share the base model's slots. Models without a cap remain unlimited.
+
+```json
+{
+  "/models/speech": { "max_concurrent": 16, "queue": 32, "queue_timeout_s": 120 }
+}
+```
+
+The default queue holds four times the active limit. Set `queue` to a nonnegative integer to change its size, or zero to reject immediately when busy. Set `queue_timeout_s` to a positive number of whole seconds (default 120). The server reads the body and resolves the local model before admission. Each waiter retains a thread and its request body, so size the queue for the largest uploads you expect.
+
+The settings cache checks for edits at most once a second during requests and waits. Running requests finish. Raising the cap lets more waiters start in arrival order. Lowering it pauses new starts until there is room. Existing waiters keep their places and deadlines when the queue shrinks or the timeout changes. Removing the cap releases the waiters. If you restore it, requests still holding a slot count again. Requests that started while unlimited never count against a later cap.
+
+A slot covers a whole HTTP response, including streamed events and every transcription piece, or one WebSocket `response.create` turn. Idle sockets, status and model management use none. Full queues and expired waits return HTTP 429 with `Retry-After: 1`. OpenAI and Anthropic report `queue_full` or `queue_timeout`, Ollama returns an error string and WebSockets receive an error frame.
+
+Check `meta.max_concurrent` in `GET /v1/models` before or after loading. With `--metrics`, each capped model has `mlx_serve:model_requests_in_flight`, `mlx_serve:model_requests_queued` and `mlx_serve:model_requests_rejected_total` series labeled by canonical model ID.
+
 ## Observability (`--metrics`) + optional API key (`--api-key`)
 
 Opt-in, performance-safe. Design contract: **zero cost when off** (metrics checks per request, never per token), negligible when on (per-request accounting, one relaxed add per accepted token event, and a 2 s gauge sampler thread).

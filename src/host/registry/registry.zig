@@ -892,13 +892,17 @@ pub const ModelRegistry = struct {
     /// set. The returned pointer is borrowed; valid for the registry's
     /// lifetime.
     pub fn resolveEntry(self: *ModelRegistry, id_or_empty: []const u8) !*LoadedModel {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.resolveEntryLocked(id_or_empty);
+    }
+
+    fn resolveEntryLocked(self: *ModelRegistry, id_or_empty: []const u8) !*LoadedModel {
         const id = if (id_or_empty.len == 0 or std.mem.eql(u8, id_or_empty, "mlx-serve"))
             self.default_id
         else
             id_or_empty;
         if (id.len == 0) return error.NoDefaultModel;
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
         return self.entries.get(id) orelse error.UnknownModelId;
     }
 
@@ -913,17 +917,9 @@ pub const ModelRegistry = struct {
     ///
     /// Caller MUST call `release(lm)` once done with the returned pointer.
     pub fn ensureLoaded(self: *ModelRegistry, id_or_empty: []const u8) !*LoadedModel {
-        const id = if (id_or_empty.len == 0 or std.mem.eql(u8, id_or_empty, "mlx-serve"))
-            self.default_id
-        else
-            id_or_empty;
-
-        if (id.len == 0) return error.NoDefaultModel;
-
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-
-        const entry = self.entries.get(id) orelse return error.UnknownModelId;
+        const entry = try self.resolveEntryLocked(id_or_empty);
 
         while (true) {
             switch (entry.state) {
@@ -1471,14 +1467,9 @@ pub const ModelRegistry = struct {
     /// route to the default), or null when the entry isn't in `.error_state`.
     /// Caller frees. Feeds the HTTP "Model load failed: <name>" message (#144).
     pub fn loadErrorNameDupe(self: *ModelRegistry, alloc: std.mem.Allocator, id_or_empty: []const u8) ?[]u8 {
-        const id = if (id_or_empty.len == 0 or std.mem.eql(u8, id_or_empty, "mlx-serve"))
-            self.default_id
-        else
-            id_or_empty;
-        if (id.len == 0) return null;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const entry = self.entries.get(id) orelse return null;
+        const entry = self.resolveEntryLocked(id_or_empty) catch return null;
         if (entry.state != .error_state) return null;
         const name = entry.error_name orelse return null;
         return alloc.dupe(u8, name) catch null;
@@ -2841,4 +2832,33 @@ test "keep_resident: pinning and unpinning a resident model applies without a re
         for (buf[0..n]) |v| reg.markUnloadedLocked(v);
         try testing.expectEqual(@as(usize, 2), n);
     }
+}
+
+test "model queue: a default promoted during lock contention is visible to lookup and acquisition" {
+    const Promote = struct {
+        var registry: *ModelRegistry = undefined;
+
+        fn onWait(_: ?*anyopaque, _: *const u32, _: u32) void {
+            registry.default_id = registry.peekLocked("new").?.id;
+            registry.mutex.unlock(testing.io);
+        }
+    };
+    var io = testing.io;
+    var vt = io.vtable.*;
+    vt.futexWaitUncancelable = Promote.onWait;
+    io.vtable = &vt;
+    const reg = try ModelRegistry.init(testing.allocator, io, null, 2, 0, null);
+    defer reg.deinit();
+    Promote.registry = reg;
+    (try reg.registerStub("old", "/old", 1)).state = .ready;
+    const new = try reg.registerStub("new", "/new", 1);
+    new.state = .ready;
+    try reg.setDefault("old");
+    reg.mutex.lockUncancelable(io);
+    try testing.expectEqual(new, try reg.resolveEntry(""));
+    try reg.setDefault("old");
+    reg.mutex.lockUncancelable(io);
+    const held = try reg.ensureLoaded("mlx-serve");
+    defer reg.release(held);
+    try testing.expectEqual(new, held);
 }

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Set `max_concurrent` in `model-settings.json` to cap active requests per local model and queue the rest in order, with HTTP 429 when the queue fills or the wait expires.
 - **Music generation is faster on NVIDIA GPUs.** ACE-Step, YuE2 and HeartMuLa run their fused kernels and tensor-core paths on CUDA, and on Blackwell cards (RTX 50-series and later) their DiT linears run in MXFP8 by default (lossy; `--no-w8a8` turns it off).
 - **On Linux, compiled CUDA kernels survive a reboot**: MLX's PTX cache now lives under `~/.mlx-serve/cache` instead of `/tmp`.
 - **Muse-Glimmer 1.5 decodes code and JSON about 4x faster with Meta's DFlash2 assistant drafter**, and a reply that explains first and codes after keeps drafting once the code starts; the app offers the 1.5 assistant for 1.5 packs.

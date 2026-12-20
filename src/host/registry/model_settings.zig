@@ -92,6 +92,29 @@ pub const Override = struct {
 /// real path the registry resolved then ("" when it could not), so a lookup does no I/O.
 pub const ModelPath = struct { path: []const u8, real: []const u8 = "" };
 
+pub const RequestLimit = struct {
+    max_concurrent: u32,
+    queue: u32,
+    queue_timeout_s: u32,
+
+    fn fromValue(v: std.json.Value) ?RequestLimit {
+        if (v != .object) return null;
+        const max = uint(v.object.get("max_concurrent")) orelse return null;
+        if (max == 0) return null;
+        const timeout = uint(v.object.get("queue_timeout_s")) orelse 0;
+        return .{
+            .max_concurrent = max,
+            .queue = uint(v.object.get("queue")) orelse max *| 4,
+            .queue_timeout_s = if (timeout > 0) timeout else 120,
+        };
+    }
+
+    fn uint(value: ?std.json.Value) ?u32 {
+        const v = value orelse return null;
+        return if (v == .integer) std.math.cast(u32, v.integer) else null;
+    }
+};
+
 pub const Settings = struct {
     parsed: ?std.json.Parsed(std.json.Value) = null,
 
@@ -148,6 +171,12 @@ pub const Settings = struct {
         if (g.object.get("enabled")) |on| if (on == .bool and !on.bool) return null;
         const path = g.object.get("path") orelse return null;
         return if (path == .string) path.string else null;
+    }
+
+    fn hasRequestLimits(self: *const Settings) bool {
+        const root = self.rootObject() orelse return false;
+        for (root.values()) |v| if (RequestLimit.fromValue(v) != null) return true;
+        return false;
     }
 
     /// The valid alias set for `model_path`, borrowed from the parsed file.
@@ -341,7 +370,8 @@ pub const Cache = struct {
     mutex: std.Io.Mutex = .init,
     settings: Settings = .{},
     stamp: ?Stamp = null,
-    checked_ms: ?i64 = null,
+    checked_ms: std.atomic.Value(i64) = .init(-1),
+    has_request_limits: std.atomic.Value(bool) = .init(false),
 
     const Stamp = struct { size: u64, mtime: i96, inode: u64 };
 
@@ -372,6 +402,13 @@ pub const Cache = struct {
         defer self.mutex.unlock(io);
         self.refresh(io);
         return copyInto(buf, self.settings.glpPath(self.settings.keyOf(model)));
+    }
+
+    pub fn requestLimit(self: *Cache, io: std.Io, model: ModelPath) ?RequestLimit {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.refresh(io);
+        return RequestLimit.fromValue(self.settings.entry(self.settings.keyOf(model)) orelse return null);
     }
 
     /// The `ctx_size` pinned for `model`, 0 when none: the window a load
@@ -410,17 +447,24 @@ pub const Cache = struct {
     /// Re-read the file if it changed; lookups call it, and a caller that must
     /// not do I/O later (under another lock) can call it first.
     pub fn refreshNow(self: *Cache, io: std.Io) void {
+        if (self.fresh(std.Io.Timestamp.now(io, .boot).toMilliseconds())) return;
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.refresh(io);
+    }
+
+    fn fresh(self: *const Cache, now: i64) bool {
+        const checked = self.checked_ms.load(.acquire);
+        return checked >= 0 and now - checked < self.recheck_ms;
     }
 
     fn refresh(self: *Cache, io: std.Io) void {
         const alloc = self.alloc orelse return;
         if (self.path.len == 0) return;
         const now = std.Io.Timestamp.now(io, .boot).toMilliseconds();
-        if (self.checked_ms) |c| if (now - c < self.recheck_ms) return;
-        self.checked_ms = now;
+        if (self.fresh(now)) return;
+        // Lock-free readers must see the new limits before they see this check.
+        defer self.checked_ms.store(now, .release);
         const stamp: ?Stamp = if (std.Io.Dir.cwd().statFile(io, self.path, .{})) |st|
             .{ .size = st.size, .mtime = st.mtime.nanoseconds, .inode = @intCast(st.inode) }
         else |_|
@@ -429,6 +473,7 @@ pub const Cache = struct {
         self.stamp = stamp;
         self.settings.deinit();
         self.settings = load(alloc, io, self.path);
+        self.has_request_limits.store(self.settings.hasRequestLimits(), .release);
         if (self.settings.duplicateAlias()) |d|
             log.warn("[model-settings] alias \"{s}\" claimed by {s} and {s}; the lower path wins\n", .{ d.alias, d.a, d.b });
     }
@@ -947,4 +992,28 @@ test "model_settings: an alias two models claim is named with both paths" {
     );
     defer one.deinit();
     try std.testing.expect(one.duplicateAlias() == null);
+}
+
+test "model queue: the registered path wins, defaults are bounded and only a positive integer limits requests" {
+    const io = std.testing.io;
+    var c: Cache = .{ .path = "", .settings = try parse(std.testing.allocator,
+        \\{"/m/speech/":{"max_concurrent":16},"/link":{"max_concurrent":2,"queue":0,"queue_timeout_s":3},
+        \\ "/bad":{"max_concurrent":1,"queue":-1,"queue_timeout_s":0},
+        \\ "/zero":{"max_concurrent":0},"/big":{"max_concurrent":4294967296},"/text":{"max_concurrent":"2"},
+        \\ "/partial":{"queue":8,"queue_timeout_s":5}}
+    ) };
+    defer c.deinit();
+    const defaults = c.requestLimit(io, .{ .path = "/alias", .real = "/m/speech" }) orelse return error.MissingDefaultLimit;
+    try std.testing.expectEqual(16, defaults.max_concurrent);
+    try std.testing.expectEqual(64, defaults.queue);
+    try std.testing.expectEqual(120, defaults.queue_timeout_s);
+    const explicit = c.requestLimit(io, .{ .path = "/link", .real = "/m/speech" }).?;
+    try std.testing.expectEqual(2, explicit.max_concurrent);
+    try std.testing.expectEqual(0, explicit.queue);
+    try std.testing.expectEqual(3, explicit.queue_timeout_s);
+    const bad = c.requestLimit(io, .{ .path = "/bad" }).?;
+    try std.testing.expectEqual(4, bad.queue);
+    try std.testing.expectEqual(120, bad.queue_timeout_s);
+    for ([_][]const u8{ "/zero", "/text", "/big", "/partial", "/absent" }) |path|
+        try std.testing.expectEqual(null, c.requestLimit(io, .{ .path = path }));
 }
