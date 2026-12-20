@@ -940,7 +940,8 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
     if (nemotron) meta.has_vision = radio;
     meta.has_video = (meta.has_vision and cfgU32(root, text_cfg, "video_token_id") > 0) or radio;
     meta.is_aligner = isForcedAligner(root);
-    meta.has_transcription = std.mem.eql(u8, mt, "qwen3_asr") and !meta.is_aligner;
+    const nemo_speech = std.mem.eql(u8, mt, "nemo_speechlm") or std.mem.eql(u8, mt, "nemotron_transcribe");
+    meta.has_transcription = (std.mem.eql(u8, mt, "qwen3_asr") and !meta.is_aligner) or nemo_speech;
     const bidirectional = blk: {
         const cfgBool = struct {
             fn get(r: std.json.ObjectMap, tc: ?std.json.ObjectMap, key: []const u8) bool {
@@ -969,7 +970,7 @@ pub fn parseStubMeta(allocator: std.mem.Allocator, config_json: []const u8, has_
         }
         break :blk mt;
     } else mt;
-    const embeds_template = std.mem.eql(u8, mt, "deepseek_v41") or template_load.familyFallbackTemplate(chat_mt) != null;
+    const embeds_template = std.mem.eql(u8, mt, "deepseek_v41") or nemo_speech or template_load.familyFallbackTemplate(chat_mt) != null;
     meta.has_chat = (has_chat_template or embeds_template) and !meta.is_encoder;
     meta.has_embedding = meta.is_encoder;
     if (root.get("pooling_mode")) |v| {

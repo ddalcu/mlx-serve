@@ -452,7 +452,7 @@ pub fn renderModelEntry(
         }
         if (is_encoder_stub) break :blk try allocator.dupe(u8, ",\"capabilities\":[\"embeddings\"]");
         if (is_gguf_stub) break :blk try allocator.dupe(u8, ",\"capabilities\":[\"chat\",\"tool_use\",\"streaming\",\"json_schema\"]");
-        if (sm.found and sm.has_transcription) break :blk try allocator.dupe(u8, ",\"capabilities\":[\"transcription\"]");
+        if (sm.found and sm.has_transcription and !sm.has_chat) break :blk try allocator.dupe(u8, ",\"capabilities\":[\"transcription\"]");
         if (sm.found and sm.is_aligner) break :blk try allocator.dupe(u8, ",\"capabilities\":[\"alignment\"]");
         if (!sm.found or !(sm.has_chat or sm.has_vision or stub_has_embedding)) break :blk try allocator.dupe(u8, "");
         var b = std.ArrayList(u8).empty;
@@ -475,6 +475,7 @@ pub fn renderModelEntry(
             try add(allocator, &b, &n, "json_schema");
         }
         if (sm.has_vision) try add(allocator, &b, &n, "vision");
+        if (sm.has_transcription) try add(allocator, &b, &n, "transcription");
         if (stub_has_embedding) try add(allocator, &b, &n, "embeddings");
         try b.append(allocator, ']');
         break :blk try b.toOwnedSlice(allocator);
@@ -482,7 +483,7 @@ pub fn renderModelEntry(
     defer allocator.free(caps_part);
 
     const stub_chat = media_modality == null and !is_encoder_stub and
-        (is_gguf_stub or (sm.found and !sm.has_transcription and !sm.is_aligner and sm.has_chat));
+        (is_gguf_stub or (sm.found and !sm.is_aligner and sm.has_chat));
     // No number yet, no budget: an agent bakes nothing rather than a guess.
     const stub_budget: ?u64 = if (stub_chat) (if (stub_context) |n| n else null) else null;
     const facts = try row_facts.forEntry(allocator, io, entry, entry.arch_hint, stub_budget, mlxGgufClaims(io, entry));
@@ -1892,4 +1893,21 @@ test "reasoning efforts: a loaded thinking row lists its distinct levels and the
     try fields(a, io, &ready, null, null);
     config.is_encoder_only = true;
     try fields(a, io, &ready, null, null);
+}
+
+test "an unloaded Nemotron Transcribe pack lists transcription beside its chat set" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"nemo_speechlm\",\"llm_config\":{\"model_type\":\"nemotron_h\",\"hidden_size\":64,\"num_hidden_layers\":2}}" });
+    var path_buf: [512]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("nemo", path, 0);
+    try refreshStubs(a, io, reg);
+    const json = try renderModelEntry(a, io, entry, null);
+    defer a.free(json);
+    try testing.expect(std.mem.indexOf(u8, json, "\"capabilities\":[\"chat\",\"tool_use\",\"streaming\",\"json_schema\",\"transcription\"]") != null);
 }
