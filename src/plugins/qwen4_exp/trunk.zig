@@ -108,6 +108,8 @@ pub const Trunk = struct {
     bits_cache: BitsCache = .{},
     /// Token rows in one request, while joining compatible CUDA slots. Zero keeps normal dispatch.
     sequence_rows: c_int = 0,
+    row_layout_ok: ?bool = null,
+    row_decline_logged: bool = false,
 
     /// Decode-only int8/nvfp4 copies of dense attention projections, by the weight's pointer (null = ineligible).
     attn_dq: std.AutoHashMapUnmanaged(usize, ?AttnDqCopy) = .empty,
@@ -335,15 +337,84 @@ pub const Trunk = struct {
     pub const gdnVerifyRows = @import("trunk/verify.zig").gdnVerifyRows;
     pub const forwardRowAxisVerify = @import("trunk/verify.zig").forwardRowAxisVerify;
     pub const takeJoinedVerifyLogits = @import("trunk/verify.zig").takeJoinedVerifyLogits;
-    pub fn preserveRows(self: *const Trunk, ctxs: []const *ForwardCtx) bool {
-        if (!mlx.cudaAvailable() or !mlx.streamOnGpuDevice(self.s) or mlx.cudaComputeCapability(.major) != 12 or mlx.cudaComputeCapability(.minor) > 1) return false;
+
+    fn affineRows(w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, axes: []const c_int, k: c_int, bits: u32) bool {
+        if (w.ctx == null or sc.ctx == null or bi.ctx == null or mlx.mlx_array_dtype(w) != .uint32 or
+            mlx.mlx_array_dtype(sc) != .bfloat16 or mlx.mlx_array_dtype(bi) != .bfloat16) return false;
+        const ws = mlx.getShape(w);
+        const ss = mlx.getShape(sc);
+        if (ws.len != axes.len + 1 or ss.len != ws.len or !std.mem.eql(c_int, axes, ws[0..axes.len]) or
+            !std.mem.eql(c_int, axes, ss[0..axes.len]) or !std.mem.eql(c_int, ss, mlx.getShape(bi))) return false;
+        const n = axes[axes.len - 1];
+        if (n <= 0 or @rem(n, 8) != 0) return false;
+        const qp = @import("../../sdk/quant/params.zig").affineParamsFromGeometry(w, sc, @intCast(k)) orelse return false;
+        return qp.bits == bits and (qp.group_size == 64 or qp.group_size == 128);
+    }
+
+    // Only the loaded banks reveal per-weight quantization overrides. Check them once per trunk.
+    fn rowLayoutDecline(self: *const Trunk) ?[]const u8 {
         const c = &self.config;
-        if (self.outside != null or self.tp != null or self.dist_peer != null or c.dist_shard != null or c.hidden_size != 2048 or
-            c.num_experts != 256 or c.num_experts_per_tok != 8 or c.quant_mode != .affine or c.quant_bits != 4 or
-            c.quant_group_size != 64 or self.lm_head_s.ctx == null) return false;
-        const head = mlx.getShape(self.lm_head_w);
-        if (head.len != 2 or head[1] != 384) return false;
-        for (ctxs) |ctx| if (ctx.cache.config.scheme != .off or ctx.mrope_pos != null) return false;
+        const cc = @import("../../mlx/device.zig").device().cuda_cc;
+        if (cc[0] != 12 or cc[1] > 1) return "unsupported CUDA compute capability";
+        if (self.outside != null) return "external quantization";
+        if (c.quant_mode != .affine) return "non-affine quantization";
+        if (self.tp != null or self.dist_peer != null or c.dist_shard != null or c.dist_span != null) return "distributed weights";
+        if (c.head_dim != 256 or c.num_attention_heads != 16 or c.num_key_value_heads != 2 or c.partial_rotary_factor != 0.25)
+            return "attention outside the 16:2 quarter-rotary layout";
+        if (self.moe_layers.len == 0) return "missing expert layers";
+        if (c.hc_count != 4) return "hyper-connection count other than four";
+        const max_experts = 256;
+        const expert_tile = 32 * 16; // packed codes per warp in affineBatch
+        for (self.moe_layers, 0..) |*layer, i| {
+            if (layer.mlp != .moe) return "dense MLP";
+            const mw = &layer.mlp.moe;
+            if (mw.switch_gate_w.ctx == null or mw.switch_down_w.ctx == null) return "missing expert bank";
+            const gate = mlx.getShape(mw.switch_gate_w);
+            const down = mlx.getShape(mw.switch_down_w);
+            if (gate.len != 3 or down.len != 3) return "unstacked expert banks";
+            const experts = gate[0];
+            const inter = gate[1];
+            const hidden = down[1];
+            if (experts != c.num_experts or hidden != c.hidden_size) return "expert banks disagree with the model config";
+            if (experts <= 0 or @rem(experts, 32) != 0 or experts > max_experts) return "router outside 1–8 whole warps";
+            if (c.num_experts_per_tok == 0 or c.num_experts_per_tok > 32) return "router top-k outside 1–32";
+            if (hidden <= 0 or inter <= 0 or @rem(hidden, expert_tile) != 0 or @rem(inter, expert_tile) != 0)
+                return "expert widths outside whole four-bit warp tiles";
+            if (!affineRows(mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, &.{ experts, inter }, hidden, 4) or
+                !affineRows(mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, &.{ experts, inter }, hidden, 4) or
+                !affineRows(mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, &.{ experts, hidden }, inter, 4))
+                return "expert banks outside four-bit affine g64/g128";
+            const shared = mw.shared_expert_gate_w orelse return "missing shared expert gate";
+            if (mw.router_w.ctx == null or shared.ctx == null) return "missing router or shared gate";
+            if (mlx.mlx_array_dtype(mw.router_w) != .bfloat16 or !std.mem.eql(c_int, mlx.getShape(mw.router_w), &.{ hidden, experts }) or
+                mlx.mlx_array_dtype(shared) != .bfloat16 or !std.mem.eql(c_int, mlx.getShape(shared), &.{ hidden, 1 }))
+                return "incompatible BF16 router or shared gate";
+            if (i == 0 and !affineRows(self.lm_head_w, self.lm_head_s, self.lm_head_b, &.{@intCast(c.vocab_size)}, hidden, 6))
+                return "output head outside six-bit affine g64/g128";
+        }
+        return null;
+    }
+
+    fn declineRows(self: *Trunk, reason: []const u8) bool {
+        if (!self.row_decline_logged) {
+            @import("../../sdk/util/log.zig").warn("[qwen4] CUDA row preservation declined: {s}\n", .{reason});
+            self.row_decline_logged = true;
+        }
+        return false;
+    }
+
+    pub fn preserveRows(self: *Trunk, ctxs: []const *ForwardCtx) bool {
+        if (!mlx.cudaAvailable() or !mlx.streamOnGpuDevice(self.s)) return false;
+        if (self.row_layout_ok == null) {
+            const reason = self.rowLayoutDecline();
+            self.row_layout_ok = reason == null;
+            if (reason) |why| return self.declineRows(why);
+        }
+        if (!self.row_layout_ok.?) return false;
+        for (ctxs) |ctx| {
+            if (ctx.cache.config.scheme != .off) return self.declineRows("quantized KV cache");
+            if (ctx.mrope_pos != null) return self.declineRows("multimodal RoPE");
+        }
         return true;
     }
 

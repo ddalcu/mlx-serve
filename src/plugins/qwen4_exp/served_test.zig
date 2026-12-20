@@ -1201,7 +1201,8 @@ test "qwen4_exp CUDA rows: broadcasting HC, router and shared gate preserves eac
     for ([_][3]c_int{
         .{ 1, 2048, 256 }, .{ 2, 2048, 256 },  .{ 7, 2048, 256 },  .{ 8, 2048, 256 },
         .{ 9, 2048, 256 }, .{ 16, 2048, 256 }, .{ 35, 2048, 256 }, .{ 229, 2048, 256 },
-        .{ 33, 8192, 4 },  .{ 473, 8192, 4 },  .{ 473, 2048, 1 },
+        .{ 33, 8192, 4 },  .{ 473, 8192, 4 },  .{ 473, 2048, 1 },  .{ 9, 1536, 128 },
+        .{ 1, 1536, 128 }, .{ 33, 6144, 4 },   .{ 35, 1536, 1 },
     }) |dims| {
         const m, const k, const n = dims;
         var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
@@ -1250,11 +1251,12 @@ test "qwen4_exp CUDA rows: nine oQ4e slots preserve solo prefill, decode and MTP
     const alloc = testing.allocator;
     var cfg = try model.parseConfig(testing.io, alloc, dir);
     defer cfg.deinit(alloc);
-    if (!cfg.isQwen4() or cfg.hidden_size != 2048 or cfg.quant_bits != 4) return error.SkipZigTest;
+    if (!cfg.isQwen4() or !cfg.isMoe() or cfg.quant_bits != 4) return error.SkipZigTest;
     var x = try driver.load(testing.io, alloc, &cfg, dir, mlx.gpuStream());
     defer x.deinit();
     const t = x.qwen4Trunk().?;
     try testing.expect(t.qwen4_mtp != null);
+    try testing.expect(t.preserveRows(&.{}));
     try t.qwen4MtpApplyKvQuant(.dense);
     const n = 9;
     for ([_]bool{ true, false }) |verify| {
@@ -1367,4 +1369,48 @@ test "qwen4_exp CUDA rows: packed projections and sorted experts retain the solo
             try ops.expectBitEqual(try g.adopt(try t.qmatmul(x, w, sc, bi)), solo);
         }
     }
+}
+
+test "qwen4_exp CUDA rows: read every bank before admitting a second geometry" {
+    if (!cudaRowsDevice()) return error.SkipZigTest;
+    const p = try Pair.open(.q4, 43);
+    defer p.close();
+    var t = p.served.qwen4Trunk().?.*;
+    var g = ops.Graph.init(testing.allocator, t.s);
+    defer g.deinit();
+    t.config = .{
+        .hidden_size = 1536,
+        .num_experts = 128,
+        .num_experts_per_tok = 4,
+        .vocab_size = 128,
+        .hc_count = 4,
+        .head_dim = 256,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 2,
+        .partial_rotary_factor = 0.25,
+    };
+    t.lm_head_w = try g.zeros(&.{ 128, 288 }, .uint32);
+    t.lm_head_s = try g.zeros(&.{ 128, 12 }, .bfloat16);
+    t.lm_head_b = t.lm_head_s;
+    var layers: [2]@TypeOf(t.moe_layers[0]) = @splat(t.moe_layers[0]);
+    t.moe_layers = &layers;
+    const mw = &layers[0].mlp.moe;
+    mw.router_w = try g.zeros(&.{ 1536, 128 }, .bfloat16);
+    mw.shared_expert_gate_w = try g.zeros(&.{ 1536, 1 }, .bfloat16);
+    mw.switch_gate_w = try g.zeros(&.{ 128, 512, 192 }, .uint32);
+    mw.switch_gate_s = try g.zeros(&.{ 128, 512, 12 }, .bfloat16);
+    mw.switch_gate_b = mw.switch_gate_s;
+    mw.switch_up_w = mw.switch_gate_w;
+    mw.switch_up_s = mw.switch_gate_s;
+    mw.switch_up_b = mw.switch_gate_b;
+    mw.switch_down_w = try g.zeros(&.{ 128, 1536, 64 }, .uint32);
+    mw.switch_down_s = try g.zeros(&.{ 128, 1536, 4 }, .bfloat16);
+    mw.switch_down_b = mw.switch_down_s;
+    layers[1] = layers[0];
+    var mixed = t;
+    try testing.expect(t.preserveRows(&.{}));
+    layers[1].mlp.moe.switch_up_s = try g.zeros(&.{ 128, 512, 48 }, .bfloat16);
+    layers[1].mlp.moe.switch_up_b = layers[1].mlp.moe.switch_up_s;
+    try testing.expect(!mixed.preserveRows(&.{}));
+    try testing.expect(!mixed.preserveRows(&.{}));
 }

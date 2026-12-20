@@ -76,9 +76,9 @@ fn qwen4MoeRowsArm(B: c_int, S: c_int, K: c_int, clamped: bool) bool {
         moeDecodeDispatchArm(1, B * S, K, false, clamped) == .rows;
 }
 
-fn sortedProjection(self: *Trunk, out: *mlx.mlx_array, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, lhs: mlx.mlx_array, ids: mlx.mlx_array, qp: QuantParams) !void {
+fn sortedProjection(self: *Trunk, out: *mlx.mlx_array, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, lhs: mlx.mlx_array, ids: mlx.mlx_array, qp: QuantParams, top_k: c_int) !void {
     // At four assignments per expert MLX changes the accumulation order for sorted IDs.
-    const vector = self.sequence_rows > 0 and self.sequence_rows * 8 < 4 * mlx.getShape(w)[0] and qp.bits == 4 and qp.mode == .affine;
+    const vector = self.sequence_rows > 0 and self.sequence_rows * top_k < 4 * mlx.getShape(w)[0] and qp.bits == 4 and qp.mode == .affine;
     if (vector and lhs.ctx == null) {
         if (try @import("../../../sdk/blocks/moe/moe_prefill_cuda.zig").affineBatch(self.s, x, w, sc, bi, ids, qp.bits, qp.group_size, self.sequence_rows)) |y| {
             _ = mlx.mlx_array_free(out.*);
@@ -712,7 +712,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             var gate_out_3d = mapped_gate orelse mlx.mlx_array_new();
             mapped_gate = null;
             defer _ = mlx.mlx_array_free(gate_out_3d);
-            if (!use_mapped_gate) try sortedProjection(self, &gate_out_3d, x_rep, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, projection_lhs, sorted_inds, gate_qp);
+            if (!use_mapped_gate) try sortedProjection(self, &gate_out_3d, x_rep, mw.switch_gate_w, mw.switch_gate_s, mw.switch_gate_b, projection_lhs, sorted_inds, gate_qp, K);
             var gate_out = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(gate_out);
             try mlx.check(mlx.mlx_squeeze(&gate_out, gate_out_3d, self.s));
@@ -722,7 +722,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
             var up_out_3d = mapped_up orelse mlx.mlx_array_new();
             mapped_up = null;
             defer _ = mlx.mlx_array_free(up_out_3d);
-            if (!use_mapped_up) try sortedProjection(self, &up_out_3d, x_rep, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, projection_lhs, sorted_inds, up_qp);
+            if (!use_mapped_up) try sortedProjection(self, &up_out_3d, x_rep, mw.switch_up_w, mw.switch_up_s, mw.switch_up_b, projection_lhs, sorted_inds, up_qp, K);
             var up_out = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(up_out);
             try mlx.check(mlx.mlx_squeeze(&up_out, up_out_3d, self.s));
@@ -762,9 +762,9 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
                 _ = mlx.mlx_array_free(down_3d);
                 down_3d = out;
             } else {
-                try sortedProjection(self, &down_3d, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, no_idx, sorted_inds, down_qp);
+                try sortedProjection(self, &down_3d, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, no_idx, sorted_inds, down_qp, K);
             }
-        } else try sortedProjection(self, &down_3d, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, no_idx, sorted_inds, down_qp);
+        } else try sortedProjection(self, &down_3d, act_exp, mw.switch_down_w, mw.switch_down_s, mw.switch_down_b, no_idx, sorted_inds, down_qp, K);
         var down_squeezed = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(down_squeezed);
         try mlx.check(mlx.mlx_squeeze(&down_squeezed, down_3d, self.s)); // [N, hidden]
