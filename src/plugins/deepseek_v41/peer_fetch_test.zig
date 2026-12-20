@@ -1343,7 +1343,7 @@ test "dsv41 peer fetch: a transfer never starts the hash, and without one answer
     try testing.expect(h.entry.pack_identity == null);
 }
 
-test "peer fetch: a model without transfer hooks answers unsupported_model, not transfer_unsupported" {
+test "peer fetch: deepseek_v4 keeps its snapshots in RAM, so a transfer answers transfer_unsupported, not unsupported_model" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1353,9 +1353,9 @@ test "peer fetch: a model without transfer hooks answers unsupported_model, not 
 
     const prompt = buildPrompt(25);
     const exp = try peer_transfer.exportWireModule(testing.allocator, h.sch.io, &h.sch, h.entry, &prompt, false, null, 0, 0, router.max_cache_export_bytes);
-    try testing.expectEqual(@as(@TypeOf(exp), .unsupported_model), exp);
+    try testing.expectEqual(@as(@TypeOf(exp), .transfer_unsupported), exp);
     const imp = try peer_transfer.importWireModule(testing.allocator, h.sch.io, &h.sch, h.entry, "abc");
-    try testing.expectEqual(@as(@TypeOf(imp), .{ .refused = .unsupported_model }), imp);
+    try testing.expectEqual(@as(@TypeOf(imp), .{ .refused = .transfer_unsupported }), imp);
 }
 
 test "peer fetch: a model another engine serves (no MLX transformer) answers unsupported_model on export and import" {
