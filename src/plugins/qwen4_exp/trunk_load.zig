@@ -33,6 +33,10 @@ const firstNonTernaryBias = @import("../../sdk/quant/ternary.zig").firstNonTerna
 const plugin_abi = @import("../../abi/plugin.zig");
 const outside_mod = @import("outside.zig");
 const headPrefix = @import("mtp.zig").headPrefix;
+const streamed = @import("../../sdk/weights/streamed.zig");
+const Routed = @import("../../sdk/weights/routed.zig").Routed;
+const moe_block = @import("../../sdk/bases/blocks/moe.zig");
+const computeQuantParams = @import("../../sdk/quant/params.zig").computeQuantParams;
 
 /// A config field or bound weight the trunk's forward never reads (its arms are another family's), named; null when
 /// none. The plugin's config and the layer binder produce none of these for a qwen4_exp pack, so a hit is a layout
@@ -73,6 +77,8 @@ pub const Options = struct {
     kv_bits: u64 = 16,
     /// Resident bytes reserved for opt-in W8A8 prefill copies built immediately after trunk load.
     w8a8_extra_bytes: u64 = 0,
+    /// Routed experts streamed from the MLX pack (`stream_experts`); null when experts stay resident.
+    experts: ?*streamed.Streamed = null,
 
     fn pleMode(opts: Options) ple_gpu.Mode {
         const mode = ple_gpu.pleGpu().mode;
@@ -195,6 +201,41 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         var bb: [160]u8 = undefined;
         _ = try o.bindBanks(try std.fmt.bufPrint(&bb, "{s}.layers.{d}.mlp.switch_mlp", .{ prefix, li }), &lw.mlp.moe, config.hidden_size, config.moe_intermediate_size);
     };
+    var streamed_moes: []?moe_block.Moe.Weights = &.{};
+    errdefer if (streamed_moes.len > 0) a.free(streamed_moes);
+    var streamed_routed: ?Routed = null;
+    if (opts.experts) |ex| {
+        streamed_moes = try a.alloc(?moe_block.Moe.Weights, ml.moe_layers.len);
+        @memset(streamed_moes, null);
+        streamed_routed = ex.routedSource();
+        for (ml.moe_layers, 0..) |*lw, li| if (lw.mlp == .moe) {
+            if (streamed_moes[li] != null) return error.StreamedLayerDuplicate;
+            const mw = &lw.mlp.moe;
+            const gate_qp = computeQuantParams(.of(config), mw.switch_gate_w, mw.switch_gate_s, config.hidden_size);
+            const up_qp = computeQuantParams(.of(config), mw.switch_up_w, mw.switch_up_s, config.hidden_size);
+            const gsh = mlx.getShape(mw.switch_gate_w);
+            const inter: ?u32 = if (gsh.len == 3 and gsh[1] > 0) @intCast(gsh[1]) else if (config.moe_intermediate_size > 0) config.moe_intermediate_size else null;
+            const down_qp = computeQuantParams(.of(config), mw.switch_down_w, mw.switch_down_s, inter);
+            var sm: moe_block.Moe.Weights = .{
+                .router = .{},
+                .route = .softmax,
+                .gate = .{ .w = .{ .ctx = null }, .qp = gate_qp, .expert_scale = mw.gate_expert_scale },
+                .up = .{ .w = .{ .ctx = null }, .qp = up_qp, .expert_scale = mw.up_expert_scale },
+                .down = .{ .w = .{ .ctx = null }, .qp = down_qp },
+                .top_k = @intCast(config.num_experts_per_tok),
+                .experts = @intCast(config.num_experts),
+            };
+            var sb: [160]u8 = undefined;
+            const layer_prefix = try std.fmt.bufPrint(&sb, "{s}.layers.{d}.mlp", .{ prefix, li });
+            try moe_block.bindStreamed(&sm, ex, layer_prefix);
+            streamed_moes[li] = sm;
+            mw.streamed_layer = @intCast(li);
+            // Detach lazy routed expert arrays so the per-layer eval below never materializes them into RAM.
+            inline for (.{ &mw.switch_gate_w, &mw.switch_gate_s, &mw.switch_gate_b, &mw.switch_up_w, &mw.switch_up_s, &mw.switch_up_b, &mw.switch_down_w, &mw.switch_down_s, &mw.switch_down_b }) |p_arr| {
+                p_arr.* = .{ .ctx = null };
+            }
+        };
+    }
     if (fused_rows.fused_row_groups > 0) log.info("[load] row-joined projection groups: {d}\n", .{fused_rows.fused_row_groups});
     fused_rows.fused_row_groups = 0;
 
@@ -323,7 +364,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
 
     // Prism's ternary codec writes every affine bias as exactly -scale; only then do the 2-bit kernels serve.
     var ternary_2bit = false;
-    if (ternaryKernelCandidate(config.hadamard_block, .of(config))) {
+    if (opts.experts == null and ternaryKernelCandidate(config.hadamard_block, .of(config))) {
         // An embedding that is not also the lm_head is only ever gathered.
         const gather_only = if (lm_head_b.ctx == emb_b.ctx) mlx.mlx_array{ .ctx = null } else emb_b;
         if (try firstNonTernaryBias(weights, gather_only, s)) |key| {
@@ -339,7 +380,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         break :blk if (sh.len == 2) sh[0] else 0;
     };
     // An outside plugin's pack keeps only a nominal affine block: no affine cost profile is its.
-    const calibrated = ext == null and mtp_nax_profile.mtpNaxCalibratedModelFrom(config, head_n) and config.quant_group_size == 64 and config.quant_mode == .affine;
+    const calibrated = ext == null and opts.experts == null and mtp_nax_profile.mtpNaxCalibratedModelFrom(config, head_n) and config.quant_group_size == 64 and config.quant_mode == .affine;
     const uniform_bits = config.quant_bits == 4 or config.quant_bits == 6 or config.quant_bits == 8;
     return .{
         .config = config.*,
@@ -368,6 +409,8 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         .mtp_uniform_affine_trunk = calibrated and uniform_bits and mtp_nax_profile.mtpNaxUniformAffineTrunkFrom(config, ml.moe_layers),
         .mtp_oqe_affine_trunk = calibrated and config.quant_bits == 4 and mtp_nax_profile.mtpNaxOqeAffineTrunkFrom(config, ml.moe_layers),
         .outside = ext,
+        .streamed_moes = streamed_moes,
+        .streamed_routed = streamed_routed,
     };
 }
 

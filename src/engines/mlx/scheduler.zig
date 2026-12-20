@@ -1244,7 +1244,7 @@ pub fn computeEmbeddings(self: *Scheduler, req: *EmbedRequest) ![][]f32 {
 
 /// Phase A4: synchronously encode one or more images and return the
 /// embedding tensor. Conn thread fills `req.images` (CHW float32 pixel
-/// buffers, decoded by stb_image / libwebp on the conn thread); this
+/// buffers, decoded by stb_image / the WebP decoder on the conn thread); this
 /// method posts the request to the inference thread, blocks until done,
 /// and returns the resulting `mlx_array` on success. Ownership of the
 /// returned array transfers to the caller — typically passed straight

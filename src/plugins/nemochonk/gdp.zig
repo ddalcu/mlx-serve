@@ -72,8 +72,15 @@ pub fn forward(
         qkv_src = all;
         gate_src = all;
         gate_col_offset = conv_dim;
-        decay_raw = try sc.slice(all, 2, conv_dim + gate_dim, conv_dim + gate_dim + h);
-        beta_raw = try sc.slice(all, 2, conv_dim + gate_dim + h, conv_dim + gate_dim + h + h * khh);
+        var db_src = all;
+        var db_off: c_int = conv_dim + gate_dim;
+        if (w.decay_beta.w.ctx != null) {
+            const db = try w.decay_beta.forward(sc, input);
+            db_src = if (caches.len == 1) db else try sc.reshape(db, &.{ 1, total, -1 });
+            db_off = 0;
+        }
+        decay_raw = try sc.slice(db_src, 2, db_off, db_off + h);
+        beta_raw = try sc.slice(db_src, 2, db_off + h, db_off + h + h * khh);
     } else {
         const x = if (caches.len == 1) input else try sc.reshape(input, &.{ 1, total, sh[2] });
         const q_raw = try w.wq.forward(sc, x);

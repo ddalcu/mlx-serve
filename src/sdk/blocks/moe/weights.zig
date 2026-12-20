@@ -53,4 +53,6 @@ pub const MoeMlpWeights = struct {
     shared_ungated: bool = false,
     // One-expert views of the affine-4 banks the decode kernels bind (`moe_affine4.bindViews`).
     bank_views: ?moe_affine4.Views = null,
+    /// Explicit trunk layer index when routed experts are streamed (`stream_experts`); survives value copies.
+    streamed_layer: ?u32 = null,
 };

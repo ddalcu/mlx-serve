@@ -38,6 +38,9 @@ pub const CONTEXT: c_int = 24576;
 pub const MUSIC_TOKENS = 32768;
 /// Prompt tokens per prefill forward (bounds the activations on small machines).
 pub const PREFILL_CHUNK: usize = 1024;
+/// Draft tokens per round, the reference's `DRAFT_CAP` at one request; a round verifies one row more.
+pub const DRAFT_PLAN: c_int = 7;
+pub const DRAFT_MUSIC: c_int = 4;
 
 const Layer = struct {
     attention: bool,
@@ -731,14 +734,29 @@ pub const Lm = struct {
 
     /// Loads the drafter at `dir` (the pack's `drafter/`) at the LM's bits; a drafter this LM cannot verify is left out.
     pub fn attachDrafter(m: *Lm, io: std.Io, dir: []const u8, bits: c_int) !void {
-        if (!m.verifies()) return;
+        if (!try m.verifies()) return;
         m.drafter = try drafter_mod.Drafter.load(io, m.a, dir, bits, m.depth, m.visitCount(), m.music_ids, m.s);
         try m.drafter.?.shareTables(m.embed, m.music_head);
     }
 
-    /// Whether this LM can verify draft rows (`gdnVerify`'s kernel: dk = dv = 128 on the GPU).
-    pub fn verifies(m: *const Lm) bool {
-        return mlx.streamIsGpu(m.s) and m.geo.dk == 128 and m.geo.dv == 128 and @rem(m.geo.v_heads, m.geo.k_heads) == 0;
+    /// Whether this LM can verify draft rows (`gdnVerify`'s kernel: dk = dv = 128 on the GPU). Whether this GPU runs
+    /// the kernel's threadgroup is known only once a width has been dispatched (`gdn_decode.foldDeclined`), so each
+    /// verify width runs once on a scratch session.
+    pub fn verifies(m: *const Lm) !bool {
+        if (!mlx.streamIsGpu(m.s) or m.geo.dk != 128 or m.geo.dv != 128 or @rem(m.geo.v_heads, m.geo.k_heads) != 0) return false;
+        const zeros: [DRAFT_PLAN + 1]u32 = @splat(0);
+        for ([_]c_int{ DRAFT_PLAN + 1, DRAFT_MUSIC + 1 }) |rows| {
+            var sess = try m.session(@intCast(rows + 1));
+            defer sess.deinit();
+            m.a.free(try m.feed(&sess, zeros[0..1], .full));
+            var g = Graph.init(m.a, m.s);
+            defer g.deinit();
+            _ = m.forward(&sess, try g.fromSlice(u32, zeros[0..@intCast(rows)], &.{rows}), null, .{ .all_rows = true, .capture = true }) catch |e| switch (e) {
+                error.VerifyDeclined => return false,
+                else => return e,
+            };
+        }
+        return true;
     }
 
     /// The attention and GDN projections include narrow outputs that change reduction at multiple rows.

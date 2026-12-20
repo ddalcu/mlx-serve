@@ -42,6 +42,8 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 
 ## CLI 选项
 
+容量参数（`N{KB,MB,GB}`）按 1024 进制计：不带单位的 `N` 为 GB，`NB` 为字节。
+
 | 参数 | 默认值 | 说明 |
 |---|---|---|
 | `--model PATH` | 必填 | 模型目录或 `.gguf` 文件的路径 |

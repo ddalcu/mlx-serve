@@ -33,6 +33,11 @@ final class DrafterGemsTests: XCTestCase {
                        [DrafterGem(kind: .gemmaAssistant, repo: GemmaVariant.E4B.drafterRepoId, subfolder: nil, sizeGB: 0.16)])
         XCTAssertEqual(DrafterGems.gems(forRepoId: "ddalcu/Muse-Glimmer-30B-MLX-Serve-4bit", packFiles: nil, localDrafter: false, mtpAvailable: false).first?.repo,
                        DrafterGems.museAssistantRepo)
+        // A 1.5 trunk takes its own assistant, whoever packed it.
+        for repo in ["ddalcu/Muse-Glimmer-1.5-30B-MLX-Serve-4bit", "seudonym/Muse-Glimmer-1.5-30B-QAD-INT4-MLX-4bit", "meta-models/Muse-Glimmer-1.5-30B"] {
+            XCTAssertEqual(DrafterGems.gems(forRepoId: repo, packFiles: nil, localDrafter: false, mtpAvailable: false).first?.repo,
+                           DrafterGems.muse15AssistantRepo, repo)
+        }
         XCTAssertEqual(DrafterGems.gems(forRepoId: "LiquidAI/LFM2.5-2.6B-MLX-4bit", packFiles: nil, localDrafter: false, mtpAvailable: false),
                        [DrafterGem(kind: .dspark, repo: "LiquidAI/LFM2.5-2.6B-DSpark", subfolder: nil, sizeGB: 0.66)])
         XCTAssertEqual(DrafterGems.gems(forRepoId: "LiquidAI/LFM2.5-8B-A1B-MLX-8bit", packFiles: nil, localDrafter: false, mtpAvailable: false).first?.repo,
@@ -47,7 +52,7 @@ final class DrafterGemsTests: XCTestCase {
         }
         // The MoE Gemma regresses with a drafter; a drafter never pulls itself; GGUF has no drafter path.
         for repo in ["mlx-community/gemma-4-26b-a4b-it-4bit", GemmaVariant.E4B.drafterRepoId, DrafterGems.museAssistantRepo,
-                     "LiquidAI/LFM2.5-2.6B-DSpark", "openbmb/MiniCPM-V-4.7-1B-DSpark", "mlx-community/LFM2.5-VL-1.6B-4bit",
+                     DrafterGems.muse15AssistantRepo, "LiquidAI/LFM2.5-2.6B-DSpark", "openbmb/MiniCPM-V-4.7-1B-DSpark", "mlx-community/LFM2.5-VL-1.6B-4bit",
                      DrafterGems.qwen38DFlash2Repo, DrafterGems.glmDFlash2Repo, "unsloth/Qwen3.8-27B-GGUF",
                      "mlx-community/gemma-3-12b-it-4bit"] {
             XCTAssertEqual(DrafterGems.gems(forRepoId: repo, packFiles: nil, localDrafter: false, mtpAvailable: false), [], repo)
