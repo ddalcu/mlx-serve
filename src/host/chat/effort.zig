@@ -201,7 +201,7 @@ fn inklingEffortFor(tpl: []const u8, effort: ?[]const u8, enable_thinking: bool)
 /// that preamble into every thinking request on this family, so dsv4 maps
 /// the CLIENT's effort string through `dsv4EffortFor` — high/max opt in,
 /// everything else (incl. absent) stays the reference default.
-fn mappedEffort(tpl: []const u8, effort: ?[]const u8, enable_thinking: bool) []const u8 {
+fn familyEffort(tpl: []const u8, effort: ?[]const u8, enable_thinking: bool) ?[]const u8 {
     if (templateRequiresReasoningField(tpl)) return k2EffortFor(effort);
     if (std.mem.indexOf(u8, tpl, "thinking_mode") != null)
         // V4.1 renders a numeric budget for every thinking turn (its own ladder).
@@ -214,7 +214,12 @@ fn mappedEffort(tpl: []const u8, effort: ?[]const u8, enable_thinking: bool) []c
     if (std.mem.indexOf(u8, tpl, "reasoning_effort in ['low', 'high']") != null) return glm5EffortFor(effort);
     if (isKolibriEffortTemplate(tpl)) return kolibriEffortFor(effort, enable_thinking);
     if (std.mem.indexOf(u8, tpl, "Thinking effort level") != null) return inklingEffortFor(tpl, effort, enable_thinking);
-    return if (enable_thinking) "high" else "no_think";
+    return null;
+}
+
+/// `familyEffort`, else hy3's pair; a template that reads neither ignores the value.
+fn mappedEffort(tpl: []const u8, effort: ?[]const u8, enable_thinking: bool) []const u8 {
+    return familyEffort(tpl, effort, enable_thinking) orelse if (enable_thinking) "high" else "no_think";
 }
 
 /// The client vocabulary `reasoning_effort` accepts, weakest→strongest;
@@ -229,8 +234,13 @@ const effort_words = [_][]const u8{ "minimal", "low", "medium", "high", "xhigh",
 /// the level a request that omits `reasoning_effort` renders — the caller
 /// passes the resolveThinking result, so a configured override shows — or
 /// "none" when that default is thinking off (the client's off word; the
-/// family's own would resolve thinking ON if sent back).
-pub fn reasoningLevelsPart(allocator: std.mem.Allocator, tpl: []const u8, default_effort: ?[]const u8, default_thinking: bool) ![]u8 {
+/// family's own would resolve thinking ON if sent back). Null when the template
+/// takes no effort level at all.
+pub fn reasoningLevelsPart(allocator: std.mem.Allocator, tpl: []const u8, default_effort: ?[]const u8, default_thinking: bool) !?[]u8 {
+    // Outside the known families only hy3 reads `reasoning_effort`; a thinking template
+    // that never names it (Gemma 4, Qwen3.5) renders the same with any value, so the
+    // fallback's "high" would advertise a level that changes nothing.
+    if (familyEffort(tpl, null, true) == null and std.mem.indexOf(u8, tpl, "reasoning_effort") == null) return null;
     var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
     try buf.appendSlice(allocator, ",\"reasoning_efforts\":[");
@@ -258,7 +268,7 @@ pub fn reasoningLevelsPart(allocator: std.mem.Allocator, tpl: []const u8, defaul
     else
         mappedEffort(tpl, default_effort, true));
     try buf.append(allocator, '"');
-    return buf.toOwnedSlice(allocator);
+    return try buf.toOwnedSlice(allocator);
 }
 
 pub fn serializeExtraContext(allocator: std.mem.Allocator, chat_config: *const ChatConfig, enable_thinking: bool, effort: ?[]const u8) ![]const u8 {
@@ -739,14 +749,24 @@ test "reasoningLevelsPart: the thinking arm's distinct levels, weakest first; al
         .{ .tpl = "{%- set effort_map = {\"none\": 0.0, \"minimal\": 0.1, \"low\": 0.2, \"medium\": 0.7, \"high\": 0.9, \"max\": 0.99} -%}Thinking effort level: ", .effort = null, .thinking = true, .want = efforts ++ "\"minimal\",\"low\",\"medium\",\"high\",\"max\"" ++ default ++ "high\"" },
         .{ .tpl = "{%- set effort_map = {\"none\": 0.0, \"minimal\": 0.1, \"low\": 0.2, \"medium\": 0.7, \"high\": 0.9, \"xhigh\": 0.99, \"max\": 0.99} -%}Thinking effort level: ", .effort = null, .thinking = true, .want = efforts ++ "\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\"" ++ default ++ "high\"" },
         .{ .tpl = "{%- set effort_map = {\"none\": 0.0, \"minimal\": 0.1, \"low\": 0.2, \"medium\": 0.7, \"high\": 0.9, \"max\": 0.99} -%}Thinking effort level: ", .effort = null, .thinking = false, .want = efforts ++ "\"minimal\",\"low\",\"medium\",\"high\",\"max\"" ++ default ++ "none\"" },
-        // A generic thinking template gets the hy3 pair: one level; off reports "none".
-        .{ .tpl = "{% if enable_thinking %}<think>{% endif %}", .effort = null, .thinking = true, .want = efforts ++ "\"high\"" ++ default ++ "high\"" },
-        .{ .tpl = "{% if enable_thinking %}<think>{% endif %}", .effort = null, .thinking = false, .want = efforts ++ "\"high\"" ++ default ++ "none\"" },
+        // hy3 reads `reasoning_effort` outside every family sniff: one level; off reports "none".
+        .{ .tpl = "{{ reasoning_effort }}{% if enable_thinking %}<think>{% endif %}", .effort = null, .thinking = true, .want = efforts ++ "\"high\"" ++ default ++ "high\"" },
+        .{ .tpl = "{{ reasoning_effort }}{% if enable_thinking %}<think>{% endif %}", .effort = null, .thinking = false, .want = efforts ++ "\"high\"" ++ default ++ "none\"" },
     };
     for (cases) |c| {
-        const part = try reasoningLevelsPart(a, c.tpl, c.effort, c.thinking);
+        const part = (try reasoningLevelsPart(a, c.tpl, c.effort, c.thinking)).?;
         defer a.free(part);
         try testing.expectEqualStrings(c.want, part);
+    }
+}
+
+test "reasoningLevelsPart: a thinking template that never reads reasoning_effort lists no levels" {
+    // Gemma 4's and Qwen3.5's shape: thinking toggles on enable_thinking alone.
+    for ([_][]const u8{ "{% if enable_thinking %}<think>{% endif %}", "{{ messages }}<|channel>thought" }) |tpl| {
+        for ([_]?[]const u8{ null, "low" }) |effort| {
+            for ([_]bool{ true, false }) |thinking|
+                try testing.expectEqual(null, try reasoningLevelsPart(testing.allocator, tpl, effort, thinking));
+        }
     }
 }
 
@@ -763,11 +783,10 @@ test "reasoningLevelsPart: every advertised value, sent back as reasoning_effort
         "{%- set _sv_reasoning_effort = reasoning_effort -%}",
         "{%- set think_tag = 'ifm|think' -%}",
         @embedFile("../../fixtures/inkling_chat_template.jinja"),
-        "{% if enable_thinking %}<think>{% endif %}",
-        "{{ messages }}",
+        "{{ reasoning_effort }}{% if enable_thinking %}<think>{% endif %}",
     };
     for (tpls) |tpl| {
-        const part = try reasoningLevelsPart(a, tpl, null, true);
+        const part = (try reasoningLevelsPart(a, tpl, null, true)).?;
         defer a.free(part);
         const json = try std.fmt.allocPrint(a, "{{{s}}}", .{part[1..]});
         defer a.free(json);

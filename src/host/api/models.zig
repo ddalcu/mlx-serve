@@ -270,9 +270,10 @@ pub fn renderModelEntry(
         if (has_reasoning) {
             const gen = @import("sampling.zig").requestProfile(io, entry);
             const thinking = resolveThinking(gen, null, null, config.defaultEnableThinking(false), -1);
-            const levels = try effort_mod.reasoningLevelsPart(allocator, chat_config.chat_template, if (thinking.effort) |e| e.effort else null, thinking.enable);
-            defer allocator.free(levels);
-            try caps.appendSlice(allocator, levels);
+            if (try effort_mod.reasoningLevelsPart(allocator, chat_config.chat_template, if (thinking.effort) |e| e.effort else null, thinking.enable)) |levels| {
+                defer allocator.free(levels);
+                try caps.appendSlice(allocator, levels);
+            }
         }
         // A model that speaks answers in audio too (`modalities` on chat, `/v1/audio/speech` in its voices).
         const speech_part = if (config.speech() != null) blk: {
@@ -1843,6 +1844,10 @@ test "reasoning efforts: a loaded thinking row lists its distinct levels and the
         }
         try fields(a, io, &ready, &.{ "low", "medium", "xhigh" }, "xhigh");
     }
+
+    // A thinking template that never reads `reasoning_effort` (Gemma 4, Qwen3.5) takes no level.
+    chat_config.chat_template = "{{ messages }}{% if enable_thinking %}<think>{% endif %}";
+    try fields(a, io, &ready, null, null);
 
     // A non-thinking chat row omits both fields; an encoder row too.
     chat_config.chat_template = "{{ messages }}";

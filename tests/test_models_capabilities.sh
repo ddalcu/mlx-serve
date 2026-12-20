@@ -312,6 +312,8 @@ for m in r["data"]:
         if efforts is not None or default is not None:
             print("fail:efforts_on_non_reasoning_row:%s" % m.get("id")); sys.exit()
         continue
+    if efforts is None and default is None:
+        continue  # a template that never reads reasoning_effort (Gemma 4, Qwen3.5) takes no level
     if not isinstance(efforts, list) or not efforts or len(set(efforts)) != len(efforts):
         print("fail:bad_efforts:%s:%r" % (m.get("id"), efforts)); sys.exit()
     vocab = {"minimal", "low", "medium", "high", "xhigh", "max"}
