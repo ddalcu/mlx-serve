@@ -965,6 +965,31 @@ final class MediaGenServiceTests: XCTestCase {
         XCTAssertEqual(audioTracks.count, 0)
     }
 
+    // MARK: - The player's clip
+
+    /// The pane's player dies with the pane on navigation, while the service
+    /// keeps `.completed`: coming back with nothing loaded must load the clip.
+    func testClipIsReloadedWhenThePaneReappears() {
+        let clip = URL(fileURLWithPath: "/tmp/a.mp4")
+        XCTAssertEqual(VideoGenService.clipToLoad(.completed(path: "/tmp/a.mp4"), loaded: nil), clip)
+    }
+
+    /// Appearing again over a player already on the clip must not restart it;
+    /// a newly finished clip replaces the old one.
+    func testClipLoadsOnlyWhenItDiffersFromTheLoadedOne() {
+        let a = URL(fileURLWithPath: "/tmp/a.mp4")
+        XCTAssertNil(VideoGenService.clipToLoad(.completed(path: "/tmp/a.mp4"), loaded: a))
+        XCTAssertEqual(VideoGenService.clipToLoad(.completed(path: "/tmp/b.mp4"), loaded: a),
+                       URL(fileURLWithPath: "/tmp/b.mp4"))
+    }
+
+    func testNoClipLoadsBeforeARunCompletes() {
+        XCTAssertNil(VideoGenService.clipToLoad(.idle, loaded: nil))
+        XCTAssertNil(VideoGenService.clipToLoad(.running(step: 1, total: 2, message: "Composing"), loaded: nil))
+        XCTAssertNil(VideoGenService.clipToLoad(.cancelled, loaded: nil))
+        XCTAssertNil(VideoGenService.clipToLoad(.failed(.plain("boom")), loaded: nil))
+    }
+
     // MARK: - Model resolution (moved from NativeGenServer to ServerManager)
 
     func testResolveModelDirMissingRepoIsNil() {
