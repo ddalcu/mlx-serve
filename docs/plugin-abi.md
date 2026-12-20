@@ -1107,7 +1107,7 @@ A layer projection the engine reads beside the forward (`WeightHooks.layer_weigh
 |---|---|---|---|
 | `size` | `u32` | `@sizeOf(WeightHooks)` |  |
 | `transform` | `?*const fn (m: *anyopaque) callconv(.c) Verdict` | `null` | After the weights load: folds, narrows, residents. |
-| `keep_key` | `?*const fn (p: *const Parsed, key: Str) callconv(.c) bool` | `null` | Whether the loader keeps tensor `key`; null = all. |
+| `keep_key` | `?*const fn (p: *const Parsed, key: Str) callconv(.c) bool` | `null` | Whether the loader keeps tensor `key` (null keeps all). A plugin that reads its own weights may return false for every key. |
 | `layer_weight` | `?*const fn (m: *anyopaque, layer: u32, which: LayerWeight, out: *quant.Weight) callconv(.c) Verdict` | `null` | Layer `layer`'s projection `which` as loaded (borrowed until `unload`); refused where the layer has none. |
 | `resident_bytes` | `?*const fn (p: *const Parsed, model_dir: Str, settings_json: Str, shards: u64, out: *u64) callconv(.c) Verdict` | `null` | The bytes a load of the pack at `model_dir` holds resident, from `shards` (the safetensors bytes its index names) and the load's `settings_json` (`LoadCtx.settings_json`); null = `shards`. |
 

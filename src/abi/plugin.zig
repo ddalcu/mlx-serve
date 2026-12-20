@@ -1491,7 +1491,7 @@ pub const WeightHooks = extern struct {
     size: u32 = @sizeOf(WeightHooks),
     /// After the weights load: folds, narrows, residents.
     transform: ?*const fn (m: *anyopaque) callconv(.c) Verdict = null,
-    /// Whether the loader keeps tensor `key`; null = all.
+    /// Whether the loader keeps tensor `key` (null keeps all). A plugin that reads its own weights may return false for every key.
     keep_key: ?*const fn (p: *const Parsed, key: Str) callconv(.c) bool = null,
     /// Layer `layer`'s projection `which` as loaded (borrowed until `unload`); refused where the layer has none.
     layer_weight: ?*const fn (m: *anyopaque, layer: u32, which: LayerWeight, out: *quant.Weight) callconv(.c) Verdict = null,

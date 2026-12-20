@@ -374,6 +374,14 @@ test "plugin load: a table that keeps none of the pack's tensors reads its own, 
         }
         fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
             lent = ctx.weights != null;
+            if (ctx.weights) |src| {
+                if (src.tensor("model.norm.weight").ctx != null) return null;
+                var own = model.loadWeightsFile(testing.allocator, ctx.model_dir.slice(), "model.safetensors") catch return null;
+                defer own.deinit();
+                var local = ctx.*;
+                local.weights = &own.source();
+                return llama.table.load(&local, out);
+            }
             out.* = abi.Verdict.refuse(.failed, "the fixture reads only its load context");
             return null;
         }
@@ -395,6 +403,19 @@ test "plugin load: a table that keeps none of the pack's tensors reads its own, 
     defer b.cfg.plugin.?.table = llama_table;
     try testing.expectError(error.PluginLoadFailed, driver.load(io, testing.allocator, &b.cfg, b.dir, fixture.stream()));
     try testing.expectEqual(@as(?bool, false), T.lent);
+
+    // A tensor worker still scans the pack, with or without a shard index.
+    b.cfg.dist_shard = .{ .rank = 1, .size = 2 };
+    const dist: abi.DistOps = .{ .rank = 1, .world_size = 2, .all_sum = undefined, .all_gather = undefined };
+    for ([_]bool{ true, false }) |indexed| {
+        if (!indexed) try b.tmp.dir.deleteFile(io, "model.safetensors.index.json");
+        var worker = try driver.loadWithDist(io, testing.allocator, &b.cfg, b.dir, mlx.mlx_default_cpu_stream_new(), &dist);
+        defer worker.deinit();
+        try mlx.checkError();
+        try testing.expectEqual(@as(?bool, true), T.lent);
+    }
+    try b.tmp.dir.deleteFile(io, "model.safetensors");
+    try testing.expectError(error.NoWeightFiles, model.loadModelWeights(io, testing.allocator, b.dir, &b.cfg, false));
 }
 
 test "plugin driver: a load is handed the kind of the stream it loads on (LoadCtx.stream_kind), GPU and CPU" {
