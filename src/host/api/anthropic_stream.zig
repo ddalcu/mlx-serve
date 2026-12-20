@@ -29,7 +29,6 @@ const Utf8Carry = @import("tokenize.zig").Utf8Carry;
 const countTextTokens = @import("tokenize.zig").countTextTokens;
 const GateEvent = @import("../chat/reasoning/gate.zig").Event;
 const promptOpensMuseHeader = @import("../chat/reasoning/request.zig").promptOpensMuseHeader;
-const reasoningDialect = @import("../chat/reasoning/request.zig").reasoningDialect;
 const ReasoningPolicy = @import("../chat/reasoning/request.zig").ReasoningPolicy;
 const resolveReasoningPolicy = @import("../chat/reasoning/request.zig").resolveReasoningPolicy;
 const toolCallFinishReason = @import("../chat/tools/pipeline.zig").toolCallFinishReason;
@@ -260,7 +259,7 @@ pub fn handleAnthropicStreaming(
     const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
     const rp = resolveReasoningPolicy(allocator, lm, tok, prompt_ids, enable_thinking, constrained_proto);
     const dialect = rp.dialect;
-    const gated_stream = has_tools or (sampling.constraint == null and reasoningDialect(config) == .harmony);
+    const gated_stream = has_tools or (sampling.constraint == null and dialect == .harmony);
     var gate = initAnthropicReasoningGate(rp, enable_thinking, constrained_proto, gated_stream, has_tools, promptOpensMuseHeader(allocator, lm, tok, prompt_ids), reasoning_budget);
     defer gate.deinit(allocator);
     var delivery: ?rp_mod.Delivery = if (constrained_proto) rp_mod.Delivery.init(sampling.constraint.?.proto.?) else null;

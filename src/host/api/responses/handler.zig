@@ -36,6 +36,7 @@ const getTimeoutNs = @import("../../http/server.zig").getTimeoutNs;
 const Utf8Carry = @import("../tokenize.zig").Utf8Carry;
 const armThinkBound = @import("../../chat/reasoning/request.zig").armThinkBound;
 const armToolForce = @import("../../chat/reasoning/request.zig").armToolForce;
+const promptOpensMuseHeader = @import("../../chat/reasoning/request.zig").promptOpensMuseHeader;
 const resolveReasoningProtocol = @import("../../chat/reasoning/request.zig").resolveReasoningProtocol;
 const DEFAULT_STRUCTURED_OUTPUT_MAX_TOKENS = @import("store.zig").DEFAULT_STRUCTURED_OUTPUT_MAX_TOKENS;
 const omittedMaxTokensDefault = @import("../sampling.zig").omittedMaxTokensDefault;
@@ -979,6 +980,7 @@ fn handleResponsesInner(
             .split_thinking = rp.split_thinking,
             .gated = active_has_tools,
             .has_tools = active_has_tools,
+            .muse_skip_header = promptOpensMuseHeader(allocator, lm, tok, prompt_ids),
             .hold_content = active_has_tools,
             .keep_reasoning_buf = true,
             .keep_raw_buf = true,

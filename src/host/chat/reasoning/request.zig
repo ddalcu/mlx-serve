@@ -9,6 +9,8 @@ const chat_mod = @import("../chat.zig");
 const inkling_mod = @import("inkling.zig");
 const rp_mod = @import("../../../sdk/grammar/protocol.zig");
 const abi = @import("../../../abi/plugin.zig");
+const engine_abi = @import("../../../abi/engine.zig");
+const served_mod = @import("../../engines/served.zig");
 const ModelConfig = @import("../../../sdk/config/model.zig").ModelConfig;
 const log = @import("../../../sdk/util/log.zig");
 const model_registry_mod = @import("../../registry/registry.zig");
@@ -635,8 +637,7 @@ pub fn reasoningDialect(c: *const ModelConfig) abi.ReasoningDialect {
 }
 
 pub fn promptOpensMuseHeader(allocator: std.mem.Allocator, lm: *LoadedModel, tok: *const Tokenizer, prompt_ids: []const u32) bool {
-    const c = lm.config orelse return false;
-    if (reasoningDialect(c) != .muse or prompt_ids.len == 0) return false;
+    if (modelSplitDialect(lm) != .muse or prompt_ids.len == 0) return false;
     const n = @min(prompt_ids.len, 8);
     const tail = decodeTokens(allocator, lm, tok, prompt_ids[prompt_ids.len - n ..], false) catch return false;
     defer allocator.free(tail);
@@ -1654,4 +1655,351 @@ test "inkling think bound: commits text channel without tools, leaves tool choic
     try addSpecial(&incomplete, a, 200099, chat_mod.BARE_THINK_CLOSER);
     try std.testing.expect(resolveThinkBoundMarkers(a, &lm, &incomplete, &.{}, false, false) == null);
     try std.testing.expect(resolveThinkBoundMarkers(a, &lm, &incomplete, &.{}, false, true) == null);
+}
+
+test "promptOpensMuseHeader: detects embedded GGUF Muse template without plugin" {
+    const a = std.testing.allocator;
+    var tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    defer tok.deinit();
+    const putTok = struct {
+        fn put(t: *Tokenizer, al: std.mem.Allocator, id: u32, text: []const u8) !void {
+            const dup = try al.dupe(u8, text);
+            t.vocab.put(dup, id) catch |err| {
+                al.free(dup);
+                return err;
+            };
+            try t.id_to_token.put(id, dup);
+        }
+    }.put;
+    const START_ID: u32 = 200001;
+    const MSG_ID: u32 = 200002;
+    const ASSIST_ID: u32 = 10;
+    const USER_HDR_ID: u32 = 11;
+    const OTHER_ID: u32 = 12;
+    try putTok(&tok, a, START_ID, "<|start|>");
+    try putTok(&tok, a, MSG_ID, "<|message|>");
+    try putTok(&tok, a, ASSIST_ID, "assistant");
+    try putTok(&tok, a, USER_HDR_ID, " to=user");
+    try putTok(&tok, a, OTHER_ID, "<|im_start|>assistant\n");
+
+    var gguf_cfg = ModelConfig{ .model_type = "gguf", .weight_prefix = "model", .head_dim = 128 };
+    var muse_cc = chat_mod.ChatConfig{
+        .chat_template = @embedFile("../../../fixtures/muse15_chat_template.jinja"),
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = a,
+    };
+    var lm = LoadedModel{
+        .allocator = a,
+        .id = "muse-gguf-test",
+        .path = "",
+        .bytes_on_disk = null,
+        .arch_hint = "",
+        .config = &gguf_cfg,
+        .weights = null,
+        .transformer = null,
+        .tokenizer = null,
+        .chat_config = &muse_cc,
+        .vision_encoder = null,
+        .drafter = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .unloaded,
+        .error_name = null,
+    };
+
+    // Bar: GGUF Muse prompt ending in `<|start|>assistant` arms muse_skip_header via template or engine tokenizer; committed headers and non-Muse templates do not.
+    const open_prompt = [_]u32{ START_ID, ASSIST_ID };
+    const committed_prompt = [_]u32{ START_ID, ASSIST_ID, USER_HDR_ID, MSG_ID };
+    try std.testing.expectEqual(@as(?rp_mod.Kind, .muse), modelSplitDialect(&lm));
+    try std.testing.expect(promptOpensMuseHeader(a, &lm, &tok, &open_prompt));
+    try std.testing.expect(!promptOpensMuseHeader(a, &lm, &tok, &committed_prompt));
+
+    var empty_tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    defer empty_tok.deinit();
+    const FakeTok = struct {
+        fn tokenBytes(_: *anyopaque, id: u32) callconv(.c) engine_abi.Str {
+            const s: []const u8 = switch (id) {
+                START_ID => "<|start|>",
+                MSG_ID => "<|message|>",
+                ASSIST_ID => "assistant",
+                USER_HDR_ID => " to=user",
+                else => "",
+            };
+            return .{ .ptr = s.ptr, .len = s.len };
+        }
+    };
+    var fake_table: engine_abi.Engine = std.mem.zeroes(engine_abi.Engine);
+    fake_table.token_bytes = FakeTok.tokenBytes;
+    var dummy_handle: u8 = 0;
+    var fake_served: served_mod.Served = .{
+        .gpa = a,
+        .kind = .llama,
+        .table = &fake_table,
+        .handle = &dummy_handle,
+        .info = .{
+            .name = .{},
+            .version = .{},
+            .caps = .{ .owns_tokenizer = true },
+            .threading = .own_thread,
+            .context_window = 8192,
+            .max_concurrent = 1,
+            .embedding_dims = 0,
+            .eos = .{},
+            .startup = .{},
+        },
+        .host = undefined,
+        .progress = undefined,
+        .gauges = undefined,
+        .metrics = null,
+    };
+    lm.engine = &fake_served;
+    try std.testing.expect(promptOpensMuseHeader(a, &lm, &empty_tok, &open_prompt));
+    try std.testing.expect(!promptOpensMuseHeader(a, &lm, &empty_tok, &committed_prompt));
+    lm.engine = null;
+
+    var harmony_cc = muse_cc;
+    harmony_cc.chat_template = "<|start|>assistant<|channel|>analysis<|message|>";
+    lm.chat_config = &harmony_cc;
+    try std.testing.expectEqual(@as(?rp_mod.Kind, .harmony), modelSplitDialect(&lm));
+    try std.testing.expect(!promptOpensMuseHeader(a, &lm, &tok, &open_prompt));
+
+    var other_cc = muse_cc;
+    other_cc.chat_template = "<|im_start|>assistant\n<think>\n";
+    lm.chat_config = &other_cc;
+    try std.testing.expect(!promptOpensMuseHeader(a, &lm, &tok, &open_prompt));
+    try std.testing.expect(!promptOpensMuseHeader(a, &lm, &tok, &.{OTHER_ID}));
+
+    var plug_buf: abi.ModelTable = undefined;
+    const Binding = @typeInfo(@typeInfo(@FieldType(ModelConfig, "plugin")).optional.child).pointer.child;
+    var parsed_buf: Binding = .{
+        .table = &plug_buf,
+        .parsed = .{ .chat = .{ .reasoning_dialect = .muse } },
+    };
+    var plug_cfg = ModelConfig{ .model_type = "muse", .plugin = &parsed_buf };
+    var empty_cc = muse_cc;
+    empty_cc.chat_template = "";
+    lm.config = &plug_cfg;
+    lm.chat_config = &empty_cc;
+    try std.testing.expect(promptOpensMuseHeader(a, &lm, &tok, &open_prompt));
+}
+
+test "promptOpensMuseHeader: armed ReasoningGate splits embedded GGUF Muse reasoning, content, and ATEM tools" {
+    const a = std.testing.allocator;
+    var empty_tok = Tokenizer.initEmptyForTests(a, .byte_level_bpe);
+    defer empty_tok.deinit();
+    const START_ID: u32 = 200001;
+    const ASSIST_ID: u32 = 10;
+    const FakeTok = struct {
+        fn tokenBytes(_: *anyopaque, id: u32) callconv(.c) engine_abi.Str {
+            const s: []const u8 = switch (id) {
+                START_ID => "<|start|>",
+                ASSIST_ID => "assistant",
+                else => "",
+            };
+            return .{ .ptr = s.ptr, .len = s.len };
+        }
+    };
+    var fake_table: engine_abi.Engine = std.mem.zeroes(engine_abi.Engine);
+    fake_table.token_bytes = FakeTok.tokenBytes;
+    var dummy_handle: u8 = 0;
+    var fake_served: served_mod.Served = .{
+        .gpa = a,
+        .kind = .llama,
+        .table = &fake_table,
+        .handle = &dummy_handle,
+        .info = .{
+            .name = .{},
+            .version = .{},
+            .caps = .{ .owns_tokenizer = true },
+            .threading = .own_thread,
+            .context_window = 8192,
+            .max_concurrent = 1,
+            .embedding_dims = 0,
+            .eos = .{},
+            .startup = .{},
+        },
+        .host = undefined,
+        .progress = undefined,
+        .gauges = undefined,
+        .metrics = null,
+    };
+    var gguf_cfg = ModelConfig{ .model_type = "gguf", .weight_prefix = "model", .head_dim = 128 };
+    var muse_cc = chat_mod.ChatConfig{
+        .chat_template = @embedFile("../../../fixtures/muse15_chat_template.jinja"),
+        .bos_token = null,
+        .eos_token = null,
+        .add_bos_token = false,
+        .allocator = a,
+    };
+    var lm = LoadedModel{
+        .allocator = a,
+        .id = "muse-gguf-stream-test",
+        .path = "",
+        .bytes_on_disk = null,
+        .arch_hint = "",
+        .config = &gguf_cfg,
+        .weights = null,
+        .transformer = null,
+        .tokenizer = null,
+        .chat_config = &muse_cc,
+        .vision_encoder = null,
+        .drafter = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .engine = &fake_served,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .unloaded,
+        .error_name = null,
+    };
+
+    // Bar: embedded GGUF Muse resolves dialect + muse_skip_header via engine tokenizer and splits SSE deltas cleanly across plain, direct, and ATEM tool turns.
+    const open_prompt = [_]u32{ START_ID, ASSIST_ID };
+    const rp = resolveReasoningPolicy(a, &lm, &empty_tok, &open_prompt, true, false);
+    const muse_skip = promptOpensMuseHeader(a, &lm, &empty_tok, &open_prompt);
+    try std.testing.expectEqual(@as(?chat_mod.Dialect, .muse), rp.dialect);
+    try std.testing.expect(muse_skip);
+
+    for ([_]bool{ false, true }) |has_tools| {
+        var gate = chat_mod.ReasoningGate.init(.{
+            .dialect = rp.dialect,
+            .atomic = rp.atomic,
+            .enable_thinking = true,
+            .prompt_opened_think = rp.opens_think,
+            .split_thinking = rp.split_thinking,
+            .gated = has_tools,
+            .has_tools = has_tools,
+            .muse_skip_header = muse_skip,
+        });
+        defer gate.deinit(a);
+        var rc = std.ArrayList(u8).empty;
+        defer rc.deinit(a);
+        var vis = std.ArrayList(u8).empty;
+        defer vis.deinit(a);
+        for ([_][]const u8{
+            " ",
+            "to",
+            "=",
+            "self",
+            "<|message|>",
+            "Plan: 20+22",
+            "<|eom|>",
+            "<|start|>",
+            "assistant",
+            " to",
+            "=",
+            "user",
+            "<|message|>",
+            "{\"sum\":",
+            "42}",
+        }) |ch| {
+            for (try gate.step(a, null, ch, &.{}, 0)) |ev| switch (ev) {
+                .reasoning, .reasoning_bulk => |r| try rc.appendSlice(a, r),
+                .content => |c| try vis.appendSlice(a, c),
+                else => {},
+            };
+        }
+        for (try gate.finish(a)) |ev| switch (ev) {
+            .reasoning, .reasoning_bulk => |r| try rc.appendSlice(a, r),
+            .content => |c| try vis.appendSlice(a, c),
+            else => {},
+        };
+        try std.testing.expectEqualStrings("Plan: 20+22", rc.items);
+        try std.testing.expectEqualStrings("{\"sum\":42}", vis.items);
+        try std.testing.expect(std.mem.indexOf(u8, vis.items, "to=self") == null);
+    }
+
+    {
+        var gate = chat_mod.ReasoningGate.init(.{
+            .dialect = rp.dialect,
+            .atomic = rp.atomic,
+            .enable_thinking = true,
+            .prompt_opened_think = rp.opens_think,
+            .split_thinking = rp.split_thinking,
+            .gated = false,
+            .has_tools = false,
+            .muse_skip_header = muse_skip,
+        });
+        defer gate.deinit(a);
+        var rc = std.ArrayList(u8).empty;
+        defer rc.deinit(a);
+        var vis = std.ArrayList(u8).empty;
+        defer vis.deinit(a);
+        for ([_][]const u8{ " to", "=", "user", "<|message|>", "Direct answer" }) |ch| {
+            for (try gate.step(a, null, ch, &.{}, 0)) |ev| switch (ev) {
+                .reasoning, .reasoning_bulk => |r| try rc.appendSlice(a, r),
+                .content => |c| try vis.appendSlice(a, c),
+                else => {},
+            };
+        }
+        for (try gate.finish(a)) |ev| switch (ev) {
+            .reasoning, .reasoning_bulk => |r| try rc.appendSlice(a, r),
+            .content => |c| try vis.appendSlice(a, c),
+            else => {},
+        };
+        try std.testing.expectEqualStrings("", rc.items);
+        try std.testing.expectEqualStrings("Direct answer", vis.items);
+    }
+
+    {
+        var gate = chat_mod.ReasoningGate.init(.{
+            .dialect = rp.dialect,
+            .atomic = rp.atomic,
+            .enable_thinking = true,
+            .prompt_opened_think = rp.opens_think,
+            .split_thinking = rp.split_thinking,
+            .gated = true,
+            .has_tools = true,
+            .muse_skip_header = muse_skip,
+        });
+        defer gate.deinit(a);
+        var rc = std.ArrayList(u8).empty;
+        defer rc.deinit(a);
+        var vis = std.ArrayList(u8).empty;
+        defer vis.deinit(a);
+        for ([_][]const u8{
+            " to",
+            "=self",
+            "<|message|>",
+            "check weather",
+            "<|eom|>",
+            "<|start|>",
+            "assistant to=functions.get_weather",
+            "<|message|>",
+            "<atem:invoke name=\"get_weather\"><atem:parameter name=\"city\">Berlin</atem:parameter></atem:invoke>",
+            "<|eom|>",
+        }) |ch| {
+            for (try gate.step(a, null, ch, &.{}, 0)) |ev| switch (ev) {
+                .reasoning, .reasoning_bulk => |r| try rc.appendSlice(a, r),
+                .content => |c| try vis.appendSlice(a, c),
+                else => {},
+            };
+        }
+        for (try gate.finish(a)) |ev| switch (ev) {
+            .reasoning, .reasoning_bulk => |r| try rc.appendSlice(a, r),
+            .content => |c| try vis.appendSlice(a, c),
+            else => {},
+        };
+        try std.testing.expectEqualStrings("check weather", rc.items);
+        try std.testing.expectEqualStrings("", vis.items);
+        const parsed = (try chat_mod.parseToolCalls(a, gate.text_buf.items)).?;
+        defer {
+            for (parsed) |tc| {
+                a.free(tc.name);
+                a.free(tc.arguments);
+            }
+            a.free(parsed);
+        }
+        try std.testing.expectEqual(@as(usize, 1), parsed.len);
+        try std.testing.expectEqualStrings("get_weather", parsed[0].name);
+        try std.testing.expectEqualStrings("{\"city\":\"Berlin\"}", parsed[0].arguments);
+    }
 }
