@@ -362,6 +362,10 @@ fn resolveAtomicThinkFromTail(
         break :blk .{
             .opener = if (d.openerText()) |o| tok.specialTokenId(o) else null,
             .closer = closer,
+            .tool_open = if (std.mem.eql(u8, d.closerText(), chat_mod.MISTRAL_THINK_CLOSE))
+                tok.specialTokenId(chat_mod.MISTRAL_TOOL_OPEN) orelse return .{}
+            else
+                null,
             .turn_end = if (d.turn_end) |te| tok.specialTokenId(te) else null,
         };
     };
@@ -470,7 +474,7 @@ pub fn splitFromStreamGate(
     };
 }
 
-const ContentByteSpan = struct { tok_start: usize, tok_end: usize, start: usize, end: usize };
+const ContentByteSpan = struct { token: usize, end: usize };
 
 fn contentRangeFromSpans(full_content: []const u8, visible: []const u8, spans: []const ContentByteSpan) ContentTokenRange {
     if (visible.len == 0 or spans.len == 0) return .{ .start = 0, .end = 0 };
@@ -485,9 +489,9 @@ fn contentRangeFromSpans(full_content: []const u8, visible: []const u8, spans: [
     var tok_end: usize = 0;
     for (spans) |sp| {
         if (sp.end <= v_start) continue;
-        if (sp.start >= v_end) break;
-        if (tok_start == null) tok_start = sp.tok_start;
-        tok_end = sp.tok_end;
+        if (tok_start == null) tok_start = sp.token;
+        tok_end = sp.token + 1;
+        if (sp.end >= v_end) break;
     }
     const s = tok_start orelse return .{ .start = 0, .end = 0 };
     return .{ .start = s, .end = @max(tok_end, s) };
@@ -530,41 +534,32 @@ pub fn splitNonStreamResponse(
         defer tok_raw.deinit(allocator);
         var spans: std.ArrayList(ContentByteSpan) = .empty;
         defer spans.deinit(allocator);
-        var pending_tok_start: ?usize = null;
 
         for (emitted_ids, 0..) |tid, i| {
             const dec = try carry.decodeAppend(allocator, lm, tok, tid, gate.dropsCarryBefore(tid), &tok_raw);
             if (dec.text.len == 0) {
                 gate.noteCarryToken();
-                continue;
+            } else {
+                _ = try gate.step(allocator, tid, dec.text, stop_sequences, carry.len);
             }
-            const before_len = gate.text_buf.items.len;
-            const had_hold = gate.lead_ws_buf.items.len > 0 or gate.holdingStop();
-            _ = try gate.step(allocator, tid, dec.text, stop_sequences, carry.len);
             if (want_token_range) {
-                if (!had_hold and (gate.lead_ws_buf.items.len > 0 or gate.holdingStop())) pending_tok_start = i;
-                if (gate.atomicInThink()) pending_tok_start = null;
-                if (gate.text_buf.items.len > before_len) {
-                    const s = pending_tok_start orelse i;
-                    pending_tok_start = if (gate.holdingStop()) i else null;
-                    try spans.append(allocator, .{ .tok_start = s, .tok_end = i + 1, .start = before_len, .end = gate.text_buf.items.len });
+                // Record byte ownership before a later token releases a held stop prefix.
+                // Leading whitespace is discarded if the next token opens a thought.
+                if (gate.atomicInThink()) {
+                    spans.clearRetainingCapacity();
+                } else {
+                    const end = gate.text_buf.items.len + gate.stop_stream.held.items.len + gate.lead_ws_buf.items.len + carry.len;
+                    if (end > (if (spans.last()) |last| last.end else 0))
+                        try spans.append(allocator, .{ .token = i, .end = end });
                 }
             }
             if (gate.stopped) break;
         }
         if (!gate.stopped and gate.holdingStop()) {
-            const before_len = gate.text_buf.items.len;
             const tail = try gate.takeHeldStopInto(allocator, &tok_raw);
             _ = try gate.step(allocator, null, tail, stop_sequences, 0);
-            if (want_token_range and gate.text_buf.items.len > before_len and emitted_ids.len > 0) {
-                try spans.append(allocator, .{ .tok_start = pending_tok_start orelse (emitted_ids.len - 1), .tok_end = emitted_ids.len, .start = before_len, .end = gate.text_buf.items.len });
-            }
         }
-        const before_fin = gate.text_buf.items.len;
         _ = try gate.finish(allocator);
-        if (want_token_range and gate.text_buf.items.len > before_fin) {
-            try spans.append(allocator, .{ .tok_start = pending_tok_start orelse 0, .tok_end = emitted_ids.len, .start = before_fin, .end = gate.text_buf.items.len });
-        }
 
         var out = try splitFromStreamGate(allocator, &gate, keep_markup);
         if (want_token_range) {
@@ -1227,7 +1222,13 @@ test "resolveAtomicThink and splitNonStreamResponse: atomic boundaries, stops, d
     const CTRL_OPEN: u32 = 1003;
     const CTRL_CLOSE: u32 = 1004;
     const CTRL_END: u32 = 1005;
+    const M_OPEN = 1006;
+    const M_CLOSE = 1007;
+    const M_CALL = 1008;
     for ([_]struct { id: u32, text: []const u8, special: bool }{
+        .{ .id = M_OPEN, .text = "[THINK]", .special = true },
+        .{ .id = M_CLOSE, .text = "[/THINK]", .special = true },
+        .{ .id = M_CALL, .text = "[TOOL_CALLS]", .special = true },
         .{ .id = OPENER, .text = "<think>", .special = true },
         .{ .id = CLOSER, .text = "</think>", .special = true },
         .{ .id = BPE_CLOSE, .text = "</think>", .special = false },
@@ -1295,6 +1296,12 @@ test "resolveAtomicThink and splitNonStreamResponse: atomic boundaries, stops, d
     // Token range covers `h`..`!` (indices 5..9), never tokens inside reasoning or past stop.
     try std.testing.expectEqual(@as(usize, 5), res.content_token_range.?.start);
     try std.testing.expectEqual(@as(usize, 9), res.content_token_range.?.end);
+
+    // Only the first S survives the overlapping ST stop.
+    var overlap = try splitNonStreamResponse(a, &lm, &tok, "", &.{ CLOSER, 'S', 'S', 'T' }, true, .{}, null, &stops, true, rp, false, true);
+    defer overlap.deinit(a);
+    try std.testing.expectEqualStrings("S", overlap.split.content);
+    try std.testing.expectEqual(@as(usize, 2), overlap.content_token_range.?.end);
 
     // Loop-trimmed prefix (`emittedIds()`) splits directly without decoding search.
     const trimmed_text = try tok.decode(a, ids[0..3], false);
@@ -1373,6 +1380,49 @@ test "resolveAtomicThink and splitNonStreamResponse: atomic boundaries, stops, d
             try std.testing.expectEqualStrings("write", calls[0].name);
             try std.testing.expectEqualStrings("{\"text\":\"</think>\"}", calls[0].arguments);
         }
+    }
+
+    // A Markdown document can quote the closer inside a DeepSeek write argument.
+    inline for (.{ "", " " }) |space| {
+        const open = "<｜DSML｜" ++ space;
+        const close = "</｜DSML｜" ++ space;
+        const prefix = open ++ "invoke name=\"write\">" ++ open ++ "parameter name=\"content\" string=\"true\">";
+        const suffix = close ++ "parameter>" ++ close ++ "invoke>";
+        var g = chat_mod.ReasoningGate.init(.{ .dialect = rp.dialect, .atomic = rp.atomic, .enable_thinking = true, .prompt_opened_think = true, .split_thinking = true, .gated = true, .has_tools = true });
+        defer g.deinit(a);
+        _ = try g.step(a, CLOSER, "</think>", &.{}, 0);
+        _ = try g.step(a, 1, prefix, &.{}, 0);
+        _ = try g.step(a, 2, "at `", &.{}, 0);
+        _ = try g.step(a, CLOSER, "</think>", &.{}, 0);
+        _ = try g.step(a, 3, "`; Claude Code looks frozen", &.{}, 0);
+        _ = try g.step(a, 4, suffix, &.{}, 0);
+        _ = try g.finish(a);
+        const plan = try g.toolParsePlan(a);
+        defer plan.deinit(a);
+        const calls = (try pipeline.parseToolCallsFromPlan(a, plan, rp.dialect, false, null, true)) orelse return error.ExpectedToolCall;
+        defer {
+            for (calls) |call| {
+                a.free(call.name);
+                a.free(call.arguments);
+            }
+            a.free(calls);
+        }
+        try std.testing.expectEqualStrings("write", calls[0].name);
+        try std.testing.expectEqualStrings("{\"content\":\"at `</think>`; Claude Code looks frozen\"}", calls[0].arguments);
+    }
+
+    {
+        const ids_m = resolveAtomicThinkFromTail(a, &lm, &tok, &.{M_OPEN}, "[THINK]", .bare_think, true);
+        var g = chat_mod.ReasoningGate.init(.{ .dialect = .bare_think, .atomic = ids_m, .enable_thinking = true, .prompt_opened_think = true, .split_thinking = true, .gated = true, .has_tools = true });
+        defer g.deinit(a);
+        _ = try g.step(a, 'x', "plan", &.{}, 0);
+        try std.testing.expect(ids_m.active());
+        _ = try g.step(a, M_CALL, "[TOOL_CALLS]", &.{}, 0);
+        _ = try g.step(a, 'y', "fn[ARGS]{}", &.{}, 0);
+        _ = try g.finish(a);
+        const plan = try g.toolParsePlan(a);
+        defer plan.deinit(a);
+        try std.testing.expectEqualStrings("[TOOL_CALLS]fn[ARGS]{}", plan.text);
     }
 
     // Prose example after quoted `</think>` must not be promoted to a bare-JSON `read_file` call

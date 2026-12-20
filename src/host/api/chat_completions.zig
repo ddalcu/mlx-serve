@@ -1116,8 +1116,15 @@ fn handleNonStreamingGeneration(
         ve_local = null;
         break :blk v;
     };
+    // Template-opened think block (Qwen 3.5/3.6): unclosed output is reasoning.
+    // Not ANDed with enable_thinking: generated reasoning is always DELIVERED,
+    // never paid-for-and-dropped — thinking-off is enforced on the PROMPT side
+    // (chat.noThinkTailSuffix commits the channel), so any reasoning that
+    // still shows up here is real work the client gets to see.
+    const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
+    const rp = resolveReasoningPolicy(allocator, lm, tok, prompt_ids, enable_thinking, constrained_proto or speech != null);
     // Propagates to `handleChatCompletions`' one error arm, shared with the streaming twin.
-    const result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media, cache_key, mrope, logprobs_n, false, kv_quant_override, kv_attn_explicit, if (speech != null) .{} else null, stream);
+    const result = try nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, sampling, eos_token_ids, 0, has_tools, enable_thinking, use_pld, use_drafter, use_mtp, allow_batch_mtp, getTimeoutNs(), slot_ve, media, cache_key, mrope, logprobs_n, false, kv_quant_override, kv_attn_explicit, if (speech != null) .{ .speech = .{} } else if (rp.atomic.active()) .token_ids else .text, stream);
     defer allocator.free(result.text);
     defer allocator.free(result.token_ids);
     defer if (result.logprobs) |lps| {
@@ -1127,13 +1134,6 @@ fn handleNonStreamingGeneration(
     defer if (result.audio_samples) |x| allocator.free(x);
     defer if (result.audio_codes) |x| allocator.free(x);
 
-    // Template-opened think block (Qwen 3.5/3.6): unclosed output is reasoning.
-    // Not ANDed with enable_thinking: generated reasoning is always DELIVERED,
-    // never paid-for-and-dropped — thinking-off is enforced on the PROMPT side
-    // (chat.noThinkTailSuffix commits the channel), so any reasoning that
-    // still shows up here is real work the client gets to see.
-    const constrained_proto = sampling.constraint != null and sampling.constraint.?.proto != null;
-    const rp = resolveReasoningPolicy(allocator, lm, tok, prompt_ids, enable_thinking, constrained_proto or speech != null);
     var resp_split = try splitNonStreamResponse(allocator, lm, tok, result.text, result.emittedIds(), result.logprobs != null, sampling, result.constraint_payload_byte, stop_sequences, enable_thinking, rp, has_tools, !has_tools);
     defer resp_split.deinit(allocator);
 

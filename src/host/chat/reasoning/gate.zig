@@ -49,6 +49,8 @@ pub const AtomicThink = struct {
     opener: ?u32 = null,
     closer: ?u32 = null,
     turn_end: ?u32 = null,
+    /// Mistral v15 starts a call without necessarily emitting [/THINK].
+    tool_open: ?u32 = null,
 
     pub fn active(self: AtomicThink) bool {
         return self.closer != null;
@@ -57,6 +59,7 @@ pub const AtomicThink = struct {
     pub fn isBoundaryId(self: AtomicThink, id: u32) bool {
         return (self.opener != null and id == self.opener.?) or
             (self.closer != null and id == self.closer.?) or
+            self.tool_open == id or
             (self.turn_end != null and id == self.turn_end.?);
     }
 };
@@ -99,11 +102,11 @@ pub const AtomicThinkRouter = struct {
         if (self.ids.turn_end) |tid| if (token_id == tid) return .skip;
         switch (self.phase) {
             .reasoning => {
-                if (self.ids.closer) |cid| if (token_id == cid) {
+                if (self.ids.closer == token_id or self.ids.tool_open == token_id) {
                     self.phase = .content;
                     self.closed = true;
-                    return .skip;
-                };
+                    return if (self.ids.tool_open == token_id) .content else .skip;
+                }
                 if (is_first) if (self.ids.opener) |oid| if (token_id == oid) return .skip;
                 return .reasoning;
             },
@@ -535,6 +538,20 @@ pub const ReasoningGate = struct {
     ) !void {
         const was_in_think = self.router.inThink();
         const route: AtomicRoute = if (token_id) |tid| self.router.step(tid, token_text) else .content;
+        if (was_in_think and !self.router.inThink()) {
+            self.think_closed = true;
+            self.trail_ws_buf.clearRetainingCapacity();
+            if ((self.has_tools or self.keep_reasoning_buf) and self.reasoning_buf.items.len > 0 and !self.budget_exhausted) {
+                const base = std.mem.trimEnd(u8, self.reasoning_buf.items, "\n ");
+                const trimmed = if (self.has_tools) trimLeakedToolMarkup(base) else base;
+                if (unstreamedReasoning(trimmed, self.reasoning_streamed)) |fresh| {
+                    try self.pushReasoning(allocator, fresh, false);
+                    self.reasoning_streamed = trimmed.len;
+                }
+            }
+            self.think_tool_scan.reset();
+            try self.raw_events.append(allocator, .thought_closed);
+        }
         switch (route) {
             .hold_ws => {
                 try self.lead_ws_buf.appendSlice(allocator, token_text);
@@ -543,20 +560,6 @@ pub const ReasoningGate = struct {
                 if (!was_in_think and self.router.inThink() and self.lead_ws_buf.items.len > 0) {
                     try self.raw_events.append(allocator, .{ .lps_sent = .{ .bytes = self.lead_ws_buf.items.len, .carry = 0 } });
                     self.lead_ws_buf.clearRetainingCapacity();
-                }
-                if (was_in_think and !self.router.inThink()) {
-                    self.think_closed = true;
-                    self.trail_ws_buf.clearRetainingCapacity();
-                    if ((self.has_tools or self.keep_reasoning_buf) and self.reasoning_buf.items.len > 0 and !self.budget_exhausted) {
-                        const base = std.mem.trimEnd(u8, self.reasoning_buf.items, "\n ");
-                        const trimmed = if (self.has_tools) trimLeakedToolMarkup(base) else base;
-                        if (unstreamedReasoning(trimmed, self.reasoning_streamed)) |fresh| {
-                            try self.pushReasoning(allocator, fresh, false);
-                            self.reasoning_streamed = trimmed.len;
-                        }
-                    }
-                    self.think_tool_scan.reset();
-                    try self.raw_events.append(allocator, .thought_closed);
                 }
                 try self.raw_events.append(allocator, .{ .lps_sent = .{ .bytes = token_text.len, .carry = utf8_carry_len } });
                 if (self.token_slab.items.len == 0 and self.lead_ws_buf.items.len == 0) {
