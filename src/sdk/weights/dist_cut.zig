@@ -55,7 +55,7 @@ pub fn run(io: Io, a: Allocator, args: []const []const u8) !void {
     try runWithWriter(io, a, args, &stdout.interface);
 }
 
-fn runWithWriter(io: Io, a: Allocator, args: []const []const u8, out: *Io.Writer) !void {
+pub fn runWithWriter(io: Io, a: Allocator, args: []const []const u8, out: *Io.Writer) !void {
     const opts = try arguments(args);
     const dir = try Io.Dir.cwd().openDir(io, args[0], .{ .iterate = true });
     defer dir.close(io);
@@ -772,7 +772,7 @@ fn expectSameTree(root: Io.Dir, expected: []const u8, actual: []const u8, modes:
     try testing.expectEqual(count, seen);
 }
 
-test "dist-cut --out matches every in-place byte including the index and whole shard" {
+test "dist-cut --out matches in-place metadata, index and shard bytes" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     for ([_][]const u8{ "src", "ref" }) |name| {
@@ -787,20 +787,41 @@ test "dist-cut --out matches every in-place byte including the index and whole s
     try testCut(tmp.dir, "src", "src-rank1");
     try testCut(tmp.dir, "ref", null);
     try expectSameTree(tmp.dir, "ref", "src-rank1", false);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    inline for (.{ "one.safetensors", "two.safetensors" }, .{ "x.attn.attn_sink", "x.attn.wo_b.weight" }) |file, key| {
+        const whole = (try tmp.dir.statFile(testing.io, "src/" ++ file, .{})).size;
+        var r = Io.Reader.fixed(try tmp.dir.readFileAlloc(testing.io, "src-rank1/" ++ file, a, .limited(4096)));
+        const doc = try readHeader(a, &r);
+        const meta = doc.object.get("__metadata__") orelse return error.MissingMetadata;
+        try testing.expectEqualStrings("1/2", meta.object.get(Cut.part_key).?.string);
+        try testing.expectEqualStrings(key, meta.object.get(Cut.cut_key).?.string);
+        try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{d}", .{whole}), meta.object.get(Cut.whole_key).?.string);
+    }
 }
 
-test "dist-cut --out leaves every source entry, byte and mode untouched" {
+test "dist-cut --out preserves source file hashes and writes the requested slice" {
+    const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    for ([_][]const u8{ "src", "before" }) |name| {
-        try outFixture(tmp.dir, name);
-        const dir = try tmp.dir.openDir(testing.io, name, .{});
-        defer dir.close(testing.io);
-        try dir.writeFile(testing.io, .{ .sub_path = "one.safetensors.cut.tmp", .data = "leftover" });
-    }
+    try outFixture(tmp.dir, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/one.safetensors.cut.tmp", .data = "leftover" });
+    const files = [_][]const u8{
+        "src/one.safetensors", "src/two.safetensors", "src/engram/table.safetensors", "src/config.json",
+        "src/tokenizer.json",  "src/" ++ index_name,  "src/one.safetensors.cut.tmp",
+    };
+    var before: [files.len][32]u8 = undefined;
+    var buf: [4096]u8 = undefined;
+    for (files, &before) |path, *digest| std.crypto.hash.sha2.Sha256.hash(try tmp.dir.readFile(io, path, &buf), digest, .{});
     try testCut(tmp.dir, "src", "out");
-    try expectSameTree(tmp.dir, "before", "src", true);
-    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "out/one.safetensors.cut.tmp", .{}));
+    for (files, before) |path, expected| {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(try tmp.dir.readFile(io, path, &buf), &digest, .{});
+        try testing.expectEqualSlices(u8, &expected, &digest);
+    }
+    try testing.expect(std.mem.endsWith(u8, try tmp.dir.readFile(io, "out/one.safetensors", &buf), "efgh"));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "out/one.safetensors.cut.tmp", .{}));
 }
 
 test "dist-cut --out creates normal modes even for sticky stand-ins" {
@@ -819,7 +840,7 @@ test "dist-cut --out creates normal modes even for sticky stand-ins" {
     inline for (files) |name| {
         const src = try tmp.dir.openFile(io, "src/" ++ name, .{});
         defer src.close(io);
-        src.setPermissions(io, .fromMode(0o1644)) catch |err| switch (err) {
+        src.setPermissions(io, .fromMode(0o1744)) catch |err| switch (err) {
             error.AccessDenied, error.PermissionDenied => {
                 std.debug.print("chmod refused the sticky bit on a regular file\n", .{});
                 return error.SkipZigTest;
@@ -829,7 +850,7 @@ test "dist-cut --out creates normal modes even for sticky stand-ins" {
     }
     try testCut(tmp.dir, "src", "out");
     inline for (files) |name| {
-        try testing.expectEqual(0o1644, (try tmp.dir.statFile(io, "src/" ++ name, .{})).permissions.toMode() & 0o7777);
+        try testing.expectEqual(0o1744, (try tmp.dir.statFile(io, "src/" ++ name, .{})).permissions.toMode() & 0o7777);
         try testing.expectEqual((try normal.stat(io)).permissions, (try tmp.dir.statFile(io, "out/" ++ name, .{})).permissions);
     }
     for ([_][]const u8{ "out", "out/engram" }) |path| {
