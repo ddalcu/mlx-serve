@@ -8,6 +8,7 @@ const sdk = @import("../../sdk/root.zig");
 const generation = @import("../../sdk/config/generation.zig");
 const quant_config = @import("../../sdk/config/quantization_config.zig");
 const llama = @import("../llama/config.zig");
+const sliding_ring = @import("../../sdk/config/sliding_ring.zig");
 
 const field = llama.field;
 const int = llama.int;
@@ -135,6 +136,8 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         p.placeholder_ids.image = @intCast(id);
     };
     p.chat = .{ .thinking_default = .on_with_tools, .reasoning_dialect = .muse, .reasoning_round_trip = .drop_prior_turns };
+    // The sliding layers keep a ring, not every row: the hot cache bills and sizes an entry for it.
+    p.cache.sliding_ring = sliding_ring.rows(c.sliding_window);
     const s = &p.shell;
     s.* = .{
         .vocab_size = c.vocab_size,
@@ -210,6 +213,13 @@ test "muse_glimmer config: NoPE full layers, one theta for every roped layer, th
     try testing.expectEqual(@as(f32, 20.0), c.softcap);
     try testing.expectEqualSlices(u32, &.{ 200001, 200008 }, p.shell.eos[0..p.shell.eos_count]);
     try testing.expectEqual(abi.ThinkingDefault.on_with_tools, p.chat.thinking_default);
+}
+
+test "muse_glimmer config: the sliding layers declare a ring of window + slack rows" {
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(muse, &p).isOk());
+    defer freeParsed(&p);
+    try testing.expectEqual(sliding_ring.rows(2048), p.cache.sliding_ring);
 }
 
 test "muse_glimmer config: DFlash rounds follow the round policy with the whole block, not the sticky yield gate" {
