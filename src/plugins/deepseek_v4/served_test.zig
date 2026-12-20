@@ -378,6 +378,7 @@ const Requests = struct {
         h.sch.pending = .empty;
         h.sch.cleanup_queue = .empty;
         h.sch.offloaded = .empty;
+        h.sch.gen_queue = .empty;
         h.sch.vision_queue = .empty;
         h.sch.embed_queue = .empty;
         h.sch.cache_export_queue = .empty;
