@@ -3052,10 +3052,36 @@ fn tensorLoad(pack: *const conformance.Loaded, ops: *const abi.DistOps, fused: ?
     return plugin_mod.loadModel(&ctx);
 }
 
+fn expectContiguousRows(a: Array, s: mlx.mlx_stream) !void {
+    try mlx.check(mlx.mlx_array_eval(a));
+    const shape = mlx.getShape(a);
+    const strides = mlx.mlx_array_strides(a);
+    var stride: usize = 1;
+    var i = shape.len;
+    while (i > 0) {
+        i -= 1;
+        if (shape[i] > 1) try testing.expectEqual(stride, strides[i]);
+        stride *= @intCast(shape[i]);
+    }
+
+    // A row-contiguous read must reuse the cut's buffer.
+    var rows = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(rows);
+    try mlx.check(mlx.mlx_contiguous(&rows, a, false, s));
+    try mlx.check(mlx.mlx_array_eval(rows));
+    const data = mlx.mlx_array_data_uint8(a) orelse return error.NoData;
+    try testing.expectEqual(data, mlx.mlx_array_data_uint8(rows) orelse return error.NoData);
+}
+
 test "nemochonk tensor: every weight slice matches the whole pack bit for bit at 2 and 4 ranks" {
+    try expectTensorSlices(.mxfp4);
+    try expectTensorSlices(.bf16_mxfp4);
+}
+
+fn expectTensorSlices(comptime format: plugin_mod.FixtureFormat) !void {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    var pack = try tensorPack(arena.allocator(), .mxfp4);
+    var pack = try tensorPack(arena.allocator(), format);
     defer pack.close();
     const ref: *plugin_mod.Model = @ptrCast(@alignCast(pack.model));
     const a = ref.w.blocks[0];
@@ -3075,6 +3101,11 @@ test "nemochonk tensor: every weight slice matches the whole pack bit for bit at
             const y = m.w.blocks[1];
             const h = x.mixer.gdp;
             const f = y.ffn.moe;
+            for ([_]Array{ f.w1.w, f.w1.s, f.w2.w, f.w2.s }) |bank|
+                try expectContiguousRows(bank, pack.stream);
+            // Linear.partial reads the stored [out, in] rows through the transpose.
+            for ([_]Array{ h.wo.w, y.mixer.dsa.wo.w, x.ffn.dense.w2.w, f.shared.?.w2.w }) |w|
+                try expectContiguousRows(try sc.transpose(w, &.{ 1, 0 }), pack.stream);
             const widths = [_]c_int{ 128, 384, 192, 64, 4, 12 }; // q, k, v, gate, decay, beta
             const Cut = struct { Array, Array, usize, []const c_int };
             for ([_]Cut{

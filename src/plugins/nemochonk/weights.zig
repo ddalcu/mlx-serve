@@ -8,6 +8,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const Scope = @import("../../mlx/scope.zig").Scope;
 const params = @import("../../sdk/quant/params.zig");
 const qmatmulProjected = @import("../../sdk/blocks/linear/qmatmul.zig").qmatmulProjected;
+const takeContig = @import("../../mlx/array.zig").takeContig;
 const transposeBf16Weight = @import("../../mlx/array.zig").transposeBf16Weight;
 const log = @import("../../sdk/util/log.zig");
 const config = @import("config.zig");
@@ -587,15 +588,16 @@ pub const Reader = struct {
         return .{ first, first + width };
     }
 
-    // Gather into independent storage. Adding zero to force a copy can change the sign of a floating zero.
+    // A strided take makes each gather copy the whole bank. Adding zero to force a copy can change signed zeros.
     fn sliceAxis(self: *const Reader, a: *Array, axis: usize) !void {
         var sc = Scope.init(gpa, self.s);
         defer sc.deinit();
         const lo, const hi = try self.bounds(a.*, axis);
-        const part = try sc.takeAxis(a.*, try sc.arange(lo, hi, 1), @intCast(axis));
+        const part = try takeContig(self.s, a.*, try sc.arange(lo, hi, 1), @intCast(axis));
+        errdefer _ = mlx.mlx_array_free(part);
         try mlx.check(mlx.mlx_array_eval(part));
         _ = mlx.mlx_array_free(a.*);
-        a.* = sc.out(part);
+        a.* = part;
     }
 
     fn sliceHeads(self: *const Reader, a: *Array, axis: usize, key: []const u8) !void {
@@ -1259,4 +1261,18 @@ test "nemochonk weights: a packed expert bank outlives its individual resident t
     const q = mlx.mlx_array_data_uint32(bank.w).?;
     try testing.expectEqual(0x01010101, q[0]);
     try testing.expectEqual(0x02020202, q[7]);
+}
+
+test "nemochonk tensor: a BF16 column cut stores signed zeros in row order" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var weights = @import("../../sdk/weights/resident.zig").Weights.init(std.testing.allocator);
+    defer weights.deinit();
+    var r = Reader.init(&weights.source(), &.{}, s);
+    r.rank = .{ .rank = 1, .world_size = 2 };
+    const bits = [_]u16{ 0, 0, 0x8000, 0, 0, 0, 0x8000, 0 };
+    var a = mlx.mlx_array_new_data(&bits, &[_]c_int{ 2, 4 }, 2, .bfloat16);
+    defer _ = mlx.mlx_array_free(a);
+    try r.sliceAxis(&a, 1);
+    try std.testing.expectEqualSlices(u16, &.{ 0x8000, 0, 0x8000, 0 }, mlx.mlx_array_data_bfloat16(a).?[0..4]);
 }
