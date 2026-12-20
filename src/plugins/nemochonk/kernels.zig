@@ -37,7 +37,7 @@ const WideWriteCfgKey = struct { b: c_int, t: c_int, s_cnt: c_int, h: c_int, r_d
 const Relu2CfgKey = struct { shape: ShapeKey, out_dt: mlx.mlx_dtype };
 const RmsNormGatedCfgKey = struct { t: c_int, h: c_int, dv: c_int, out_dt: mlx.mlx_dtype, per_head_w: bool };
 const LmHeadCfgKey = struct { m: c_int, v: c_int, k: c_int, x_dt: mlx.mlx_dtype };
-const MxUpCfgKey = struct { a0: c_int, n: c_int };
+const MxExpertKey = struct { runs: bool, mapped: bool, rows: c_int, picks: c_int, slots: c_int, n: c_int, k: c_int };
 
 var gdp_conv_cfgs = KernelCfgCache(GdpConvCfgKey, 1, 8){};
 var gdp_blk_cfgs = KernelCfgCache(GdpBlkCfgKey, 1, 8){};
@@ -48,7 +48,7 @@ var clamped_relu2_cfgs = KernelCfgCache(Relu2CfgKey, 1, 8){};
 var rms_norm_gated_cfgs = KernelCfgCache(RmsNormGatedCfgKey, 1, 8){};
 var lm_head_small_cfgs = KernelCfgCache(LmHeadCfgKey, 1, 8){};
 var lm_head_wide_cfgs = KernelCfgCache(LmHeadCfgKey, 1, 8){};
-var mx_up_cfgs = KernelCfgCache(MxUpCfgKey, 1, 8){};
+var mx_expert_cfgs = KernelCfgCache(MxExpertKey, 1, 8){};
 
 pub const GdpResult = struct {
     /// Output `[1, T, H, Dv]` float32.
@@ -2061,69 +2061,111 @@ pub fn lmHeadBf16F32(sc: *Scope, x: Array, w: Array) !Array {
     return sc.concat(parts, 1);
 }
 
-/// Three full 256-column stripes. Preserve MLX's two four-term dots per lane and its SIMD reduction.
-pub const MX_UP_SOURCE: [:0]const u8 =
-    \\const uint slot = threadgroup_position_in_grid.z, lane = thread_index_in_simdgroup;
-    \\const uint row = threadgroup_position_in_grid.y * 8 + simdgroup_index_in_threadgroup * 4;
-    \\const uint base = ids[slot] * N + row;
-    \\float sums[4] = {};
-    \\#pragma unroll
-    \\for (uint k = 0; k < 3; ++k) {
-    \\    uint t = k * 32 + lane;
-    \\    float v[8];
-    \\    for (uint j = 0; j < 8; ++j) v[j] = float(x[slot / 10 * 768 + t * 8 + j]);
-    \\    for (uint r = 0; r < 4; ++r) {
-    \\        uint z = w[(base+r)*96 + t], e = s[(base+r)*24 + t/4];
-    \\        float scale = as_type<float>(e == 0 ? 0x400000u : e == 255 ? 0x7fc00000u : e << 23);
-    \\        float d[8];
-    \\        for (uint j = 0; j < 8; ++j) {
-    \\            uint a = z >> (j*4);
-    \\            d[j] = float(as_type<half>(ushort(((a & 7) << 9) | ((a & 8) << 12))) * 16384.0h);
-    \\        }
-    \\        sums[r] += scale * ((v[0]*d[0] + v[1]*d[1] + v[2]*d[2] + v[3]*d[3]) +
-    \\                            (v[4]*d[4] + v[5]*d[5] + v[6]*d[6] + v[7]*d[7]));
-    \\    }
-    \\}
-    \\for (uint r = 0; r < 4; ++r) {
-    \\    float u = simd_sum(sums[r]);
-    \\    if (lane == 0) out[slot*N + row+r] = bfloat(u);
-    \\}
-;
+pub const EXPERT_RUN_ROWS = 4;
+pub const MX_PICKS_INS = [_][*:0]const u8{ "x", "w", "s", "ids" };
+pub const MX_RUNS_INS = [_][*:0]const u8{ "x", "w", "s", "lhs", "tiles", "tile_count" };
 
-pub fn mxUp(sc: *Scope, x: Array, w: Array, scales: Array, ids: Array) !?Array {
-    const a = mlx.getShape(x);
-    const b = mlx.getShape(w);
-    if (a.len != 4 or a[0] < 1 or a[0] > 8 or a[1] != 1 or a[2] != 1 or a[3] != 768 or
-        b.len != 3 or b[0] < 1 or b[0] > 512 or b[1] <= 0 or b[1] > 4096 or @mod(b[1], 8) != 0 or b[2] != 96 or
-        !std.mem.eql(c_int, mlx.getShape(scales), &.{ b[0], b[1], 24 }) or !std.mem.eql(c_int, mlx.getShape(ids), &.{ a[0], 10 }) or
-        mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .uint32 or mlx.mlx_array_dtype(scales) != .uint8 or
-        mlx.mlx_array_dtype(ids) != .uint32 or !useMetal(sc.s) or !device.naxAvailable()) return null;
+const kernelSource = @import("../../mlx/kernels.zig").source;
+pub const MX_EXPERT_HEADER = @import("../../sdk/quant/fp4.zig").SCALE_HEADER ++ kernelSource("plugins/nemochonk/kernels/mx_expert_header.metal");
+pub const MX_PICKS_SOURCE = kernelSource("plugins/nemochonk/kernels/mx_expert_picks.metal");
+pub const MX_RUNS_SOURCE = kernelSource("plugins/nemochonk/kernels/mx_expert_runs.metal");
 
+const ExpertBank = @import("weights.zig").ExpertBank;
+const Tiles = @import("../../sdk/blocks/moe/gather_qmm_nax.zig").Tiles;
+
+pub fn mxExpertFits(bank: *const ExpertBank, k: c_int) bool {
+    if (bank.mode != .mxfp4 or bank.group_size != 32 or bank.bits != 4 or bank.b.ctx != null or
+        bank.w.ctx == null or bank.s.ctx == null or mlx.mlx_array_dtype(bank.w) != .uint32 or mlx.mlx_array_dtype(bank.s) != .uint8) return false;
+    const w = mlx.getShape(bank.w);
+    return k > 0 and @rem(k, 256) == 0 and w.len == 3 and w[0] > 0 and w[1] > 0 and @rem(w[1], 8) == 0 and
+        w[2] == @divExact(k, 8) and mlx.mlx_array_size(bank.w) <= std.math.maxInt(u32) and
+        std.mem.eql(c_int, mlx.getShape(bank.s), &.{ w[0], w[1], @divExact(k, 32) });
+}
+
+pub fn mxExpertGrid(runs: bool, n: c_int, slots: c_int) struct { grid: [3]c_int, tg: [3]c_int } {
+    // The run count lives on the GPU. Wider groups reduce the cost of the empty slots.
+    const cols: c_int = if (runs and @rem(n, 32) == 0) 32 else 8;
+    return .{ .grid = .{ cols * 8, @divExact(n, cols), slots }, .tg = .{ cols * 8, 1, 1 } };
+}
+
+pub var expert_launches: struct { picks: usize = 0, runs: usize = 0 } = .{};
+
+fn mxExpertLaunch(sc: *Scope, key: MxExpertKey, inputs: []const Array) !Array {
     const Cache = struct {
-        var kernel: ?mlx.mlx_fast_metal_kernel = null;
+        var kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
     };
-    if (Cache.kernel == null) {
-        Cache.kernel = try compileKernel("nemochonk_mx_up", &.{ "x", "w", "s", "ids" }, &.{"out"}, MX_UP_SOURCE);
-        @import("../../sdk/util/log.zig").info("[nemochonk] MXFP4 expert up projection engaged K=768 N={d}\n", .{b[1]});
+    const slot = &Cache.kernels[@intFromBool(key.runs)];
+    if (slot.* == null) {
+        slot.* = if (key.runs)
+            try compileKernelEx("nemochonk_mx_expert_runs", &MX_RUNS_INS, &.{"out"}, MX_RUNS_SOURCE, MX_EXPERT_HEADER, true)
+        else
+            try compileKernelEx("nemochonk_mx_expert_picks", &MX_PICKS_INS, &.{"out"}, MX_PICKS_SOURCE, MX_EXPERT_HEADER, true);
+        @import("../../sdk/util/log.zig").info("[nemochonk] MXFP4 expert {s} engaged K={d} N={d}\n", .{ if (key.runs) "runs" else "picks", key.k, key.n });
     }
-    const cfg_key: MxUpCfgKey = .{ .a0 = a[0], .n = b[1] };
-    const cfg = if (mx_up_cfgs.get(cfg_key)) |hit| hit[0] else blk: {
+    const cfg = if (mx_expert_cfgs.get(key)) |hit| hit[0] else blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N", b[1]));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ a[0], 10, 1, b[1] }, 4, .bfloat16));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 64, @divExact(b[1], 8), a[0] * 10));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 64, 1, 1));
-        mx_up_cfgs.put(cfg_key, .{c});
+        const g = mxExpertGrid(key.runs, key.n, key.slots);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &.{ key.rows, key.picks, 1, key.n }, 4, .bfloat16));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, g.grid[0], g.grid[1], g.grid[2]));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, g.tg[0], 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "N", key.n));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "K", key.k));
+        if (key.runs) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(c, "MAPPED", key.mapped));
+        } else {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "PICKS", if (key.mapped) key.picks else 1));
+        }
+        mx_expert_cfgs.put(key, .{c});
         break :blk c;
     };
-    const iv = mlx.mlx_vector_array_new_data(&[_]Array{ x, w, scales, ids }, 4);
+    const iv = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, Cache.kernel.?, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, slot.*.?, iv, cfg, sc.s));
+    if (@import("builtin").is_test) {
+        if (key.runs) expert_launches.runs += 1 else expert_launches.picks += 1;
+    }
     var raw = mlx.mlx_array_new();
-    return try sc.res(mlx.mlx_vector_array_get(&raw, ov, 0), &raw);
+    return sc.res(mlx.mlx_vector_array_get(&raw, ov, 0), &raw);
+}
+
+/// w1 shares one input across the token's picks. w2 has a separate input per pick.
+pub fn mxExpertPicks(sc: *Scope, x: Array, bank: *const ExpertBank, ids: Array) !?Array {
+    if (!useMetal(sc.s) or mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(ids) != .uint32) return null;
+    const xs = mlx.getShape(x);
+    const is = mlx.getShape(ids);
+    if (xs.len != 4 or is.len != 2 or is[0] <= 0 or is[1] <= 0 or xs[0] != is[0] or
+        (xs[1] != 1 and xs[1] != is[1]) or xs[2] != 1 or !mxExpertFits(bank, xs[3])) return null;
+    const key: MxExpertKey = .{
+        .runs = false,
+        .mapped = xs[1] == 1,
+        .rows = is[0],
+        .picks = is[1],
+        .slots = is[0] * is[1],
+        .n = mlx.getShape(bank.w)[1],
+        .k = xs[3],
+    };
+    return try mxExpertLaunch(sc, key, &.{ x, bank.w, bank.s, ids });
+}
+
+/// w1 uses the sort's row map. w2 reads the already sorted activations.
+pub fn mxExpertRuns(sc: *Scope, x: Array, bank: *const ExpertBank, lhs: Array, mapped: bool, runs: Tiles) !?Array {
+    if (!useMetal(sc.s) or mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(lhs) != .uint32) return null;
+    const xs = mlx.getShape(x);
+    if (xs.len == 0 or mlx.mlx_array_ndim(lhs) != 1 or !mxExpertFits(bank, xs[xs.len - 1])) return null;
+    const rows = mlx.getShape(lhs)[0];
+    const key: MxExpertKey = .{
+        .runs = true,
+        .mapped = mapped,
+        .rows = rows,
+        .picks = 1,
+        .slots = @min(runs.max_tiles, rows),
+        .n = mlx.getShape(bank.w)[1],
+        .k = xs[xs.len - 1],
+    };
+    return try mxExpertLaunch(sc, key, &.{ x, bank.w, bank.s, lhs, runs.tiles, runs.count });
 }
 
 // ── Tests ──

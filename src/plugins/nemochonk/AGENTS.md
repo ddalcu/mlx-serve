@@ -38,6 +38,8 @@ Flash 422B-A24B (text-only and multimodal Pixtral Vision). Also mlx-lm's `nemoch
   `take_axis` + SDPA decode fast path).
 - **FFN & Shortcut Latent MoE (`moe.zig`)**: non-gated `clamped_relu2(z, 16.0) = relu(16 * tanh(z / 16))^2` (`kernels.clampedRelu2`).
   Shortcut router reads pre-mixer `shortcut_in` in FP32 with `score` (Nano) or `logit` (Flash) bias space; weights always use unbiased `sigmoid(logits)`.
+- **MXFP4 decode keeps MLX's one-row sum order** in both picks and runs. A lane reads 16 columns when K is a multiple of
+  512 and 8 otherwise (`qmv_fast_k_alignment`). Random BF16 outputs rarely expose the wrong order. Guard with the cancellation test.
 - **Fused Metal Kernels (`kernels.zig`)**: `dsaSparseMqaPrefill`, `dsaIndexerScores`, `gdpConvSiluL2`, `gdpHouseholderPrefill`,
   `gdpHouseholder`, `wideReadRms`, `wideWrite`, `clampedRelu2`, `rmsNormGatedPostStrided` / `rmsNormGatedPost`, and
   `lmHeadBf16F32` (reads `[V, K]` BF16 weights directly into FP32 logits without a 3.22 GB FP32 head copy), all with exact MLX-ops fallbacks.

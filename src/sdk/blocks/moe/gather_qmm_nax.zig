@@ -2,7 +2,8 @@
 // Ported from oMLX (jundot/omlx) omlx/patches/m5_gather_qmm_nax.py @ d6b2b92.
 const std = @import("std");
 const env = @import("../../../env.zig");
-const kernelSource = @import("../../../mlx/kernels.zig").source;
+const kernel_text = @import("../../../mlx/kernels.zig");
+const kernelSource = kernel_text.source;
 const mlx = @import("../../../mlx/ffi.zig");
 const device_mod = @import("../../../mlx/device.zig");
 const log = @import("../../util/log.zig");
@@ -10,6 +11,9 @@ const fp4 = @import("../../quant/fp4.zig");
 
 /// The gathers' shared header, after the one fp4 scale decode its `Fp4Q` reads.
 pub const NAX_HEADER = fp4.SCALE_HEADER ++ kernelSource("kernels/moe/gather_qmm_nax_header.metal");
+/// The integer scan also feeds portable decode kernels on pre-NAX GPUs.
+pub const SCAN_HEADER = "#define MLXSERVE_TILE_SCAN_ONLY\n" ++ kernelSource("kernels/moe/gather_qmm_nax_header.metal") ++ "\n" ++ kernel_text.tg1024_header;
+pub const SCAN_SOURCE = kernelSource("kernels/moe/gather_qmm_nax_scan.metal") ++ kernel_text.tg1024_tail;
 
 pub const Plan = struct { sched: enum { seg, db }, bm: c_int, bk: c_int, gx: c_int, pad: c_int };
 /// `mx`: an FP4 bank (uint8 scales, no biases: e8m0 per 32 for MXFP4, e4m3 per 16 for NVFP4) instead of affine.
@@ -89,7 +93,7 @@ fn kernel(scan: bool) !mlx.mlx_fast_metal_kernel {
     const out_vec = if (scan) mlx.mlx_vector_string_new_data(&out_names_scan, out_names_scan.len) else mlx.mlx_vector_string_new_data(&out_names_mm, out_names_mm.len);
     defer _ = mlx.mlx_vector_string_free(out_vec);
     const value = if (scan)
-        mlx.mlx_fast_metal_kernel_new("msv_gqmm_tile_scan", in_vec, out_vec, kernelSource("kernels/moe/gather_qmm_nax_scan.metal"), NAX_HEADER, true, false)
+        mlx.mlx_fast_metal_kernel_new("msv_gqmm_tile_scan", in_vec, out_vec, SCAN_SOURCE, SCAN_HEADER, true, false)
     else
         mlx.mlx_fast_metal_kernel_new("msv_gqmm_affine", in_vec, out_vec, kernelSource("kernels/moe/gather_qmm_nax.metal"), NAX_HEADER, true, false);
     if (value.ctx == null) return error.MetalKernelCompileFailed;
@@ -1323,7 +1327,7 @@ test "segmented NAX gathers on every fp4 code: all 16 e2m1 codes, every e4m3 / e
     try mlx.check(mlx.mlx_random_key(&key, 0xC0DE));
     var xn = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(xn);
-    try mlx.check(mlx.mlx_random_normal(&xn, &[_]c_int{ tokens * k }, 1, .bfloat16, 0, 0.5, key, s));
+    try mlx.check(mlx.mlx_random_normal(&xn, &[_]c_int{tokens * k}, 1, .bfloat16, 0, 0.5, key, s));
     try mlx.check(mlx.mlx_array_eval(xn));
     // Token 3 is all NaN, token 7 has one NaN: NaN must reach every output it feeds.
     const xh = try alloc.alloc(u16, @intCast(tokens * k));

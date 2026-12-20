@@ -2213,7 +2213,7 @@ const nax_map_in = [_][*:0]const u8{ "x", "w", "scales", "biases", "up_w", "up_s
 
 /// `Ws` at the largest plan: seg 128 x 128, one 64 x (128 + 8) bf16 tile and its 8 KiB pad.
 const nax_tg: u32 = 64 * 136 * 2 + 8192;
-const scan_launch = metal.Launch{ .name = "msv_gqmm_tile_scan", .inputs = &.{ "idx", "params" }, .outputs = &.{ "tiles", "tile_count" }, .source = ksrc("kernels/moe/gather_qmm_nax_scan.metal"), .header = nax_header, .tg_bytes = 2 * 2048 * 4 + 32 * 4, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 };
+const scan_launch = metal.Launch{ .name = "msv_gqmm_tile_scan", .inputs = &.{ "idx", "params" }, .outputs = &.{ "tiles", "tile_count" }, .source = gqn.SCAN_SOURCE, .header = gqn.SCAN_HEADER, .tg_bytes = 2 * 2048 * 4 + 32 * 4, .m1 = 1024, .m2 = 1024 };
 const NaxKind = enum { mm, mapped, paired };
 const nax_launches = [3]metal.Launch{
     .{ .name = "msv_gqmm_affine", .inputs = &nax_mm_in, .outputs = &.{"y"}, .source = ksrc("kernels/moe/gather_qmm_nax.metal"), .header = nax_header, .tg_bytes = nax_tg, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 },
@@ -2241,7 +2241,7 @@ fn raggedIds(ids: []f64, ne: usize) void {
 
 /// The tile scan on the host: per expert in order its run cut into tiles of at most `bm` rows
 /// (start, expert, rows, 0); the count capped at `max_tiles`.
-fn hostTiles(ids: []const f64, ne: usize, bm: usize, max_tiles: usize, tiles: []u32) u32 {
+pub fn hostTiles(ids: []const f64, ne: usize, bm: usize, max_tiles: usize, tiles: []u32) u32 {
     @memset(tiles, 0);
     var t: usize = 0;
     for (0..ne) |e| {
@@ -2263,12 +2263,12 @@ fn hostTiles(ids: []const f64, ne: usize, bm: usize, max_tiles: usize, tiles: []
     return @intCast(@min(t, max_tiles));
 }
 
-fn naxMaxTiles(rows: usize, ne: usize, bm: usize) usize {
+pub fn naxMaxTiles(rows: usize, ne: usize, bm: usize) usize {
     return (rows + bm - 1) / bm + @min(ne, rows);
 }
 
 /// `msv_gqmm_tile_scan`: the expert runs of the sorted ids cut into BM-row tiles. Rows are routed rows, n the BM
-/// (64, 96 or 128), k unused; the experts are the registration's.
+/// (4 for decode, 64, 96 or 128 for prefill), k unused; the experts are the registration's.
 const NaxScan = struct {
     rig: metal.Rig,
     launch: *const metal.Launch = &scan_launch,
@@ -2296,7 +2296,7 @@ const NaxScan = struct {
     }
 
     pub fn geometry(self: *const NaxScan, shape: Shape) ?metal.Geometry {
-        if (shape.rows == 0 or self.ne > 2048 or (shape.n != 64 and shape.n != 96 and shape.n != 128)) return null;
+        if (shape.rows == 0 or self.ne > 2048 or (shape.n != 4 and shape.n != 64 and shape.n != 96 and shape.n != 128)) return null;
         var g = metal.Geometry{ .grid = .{ 1024, 1, 1 }, .tg = .{ 1024, 1, 1 } };
         g.out(&.{@intCast(4 * self.maxTiles(shape))}, .uint32);
         g.out(&.{1}, .uint32);
@@ -2674,7 +2674,7 @@ fn registerNax(set: *kc.Set) !void {
     const plans: []const Shape = &.{ .{ .rows = 1024, .n = 128, .k = 256 }, .{ .rows = 4096, .n = 128, .k = 512 }, .{ .rows = 1280, .n = 128, .k = 1024 }, .{ .rows = 2048, .n = 96, .k = 256 } };
     // The scan's n is BM: each tile height its plans use.
     try set.add(NaxScan, .init(a, 32), .{ .name = "gather_qmm_nax tile scan (32 experts)", .accum = .none, .depth = routeDepth, .out = .f32, .nan = .{ .stated = nax_rule }, .served = &.{ .{ .rows = 1024, .n = 64, .k = 1 }, .{ .rows = 4096, .n = 96, .k = 1 }, .{ .rows = 4096, .n = 128, .k = 1 }, .{ .rows = 33, .n = 64, .k = 1 } } }, null);
-    try set.add(NaxScan, .init(a, 512), .{ .name = "gather_qmm_nax tile scan (512 experts)", .accum = .none, .depth = routeDepth, .out = .f32, .nan = .{ .stated = nax_rule }, .served = &.{ .{ .rows = 81920, .n = 96, .k = 1 }, .{ .rows = 2000, .n = 64, .k = 1 } } }, null);
+    try set.add(NaxScan, .init(a, 512), .{ .name = "gather_qmm_nax tile scan (512 experts)", .accum = .none, .depth = routeDepth, .out = .f32, .nan = .{ .stated = nax_rule }, .served = &.{ .{ .rows = 81920, .n = 96, .k = 1 }, .{ .rows = 2000, .n = 64, .k = 1 }, .{ .rows = 320, .n = 4, .k = 1 } } }, null);
     const gather = "MLX gather_qmm (sorted rhs indices)";
     const Case = struct { name: []const u8, f: Fmt, bits: u32, gs: usize, served: []const Shape };
     const cases = [_]Case{
