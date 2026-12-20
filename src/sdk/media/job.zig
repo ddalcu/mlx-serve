@@ -140,13 +140,10 @@ pub fn base64Decode(a: std.mem.Allocator, text: []const u8) ![]u8 {
 /// (alpha kept), anything else exactly as sent. Caller frees.
 pub fn imageUpload(a: std.mem.Allocator, text: []const u8) ![]u8 {
     const bytes = try base64Decode(a, text);
-    var w: c_int = 0;
-    var h: c_int = 0;
-    const rgba = webp.WebPDecodeRGBA(bytes.ptr, bytes.len, &w, &h) orelse return bytes;
-    defer webp.WebPFree(rgba);
+    const img = webp.decodeRgbaAlloc(a, bytes) catch return bytes;
+    defer a.free(img.rgba);
     defer a.free(bytes);
-    const n = @as(usize, @intCast(w)) * @as(usize, @intCast(h)) * 4;
-    return png.encodeRgba(a, rgba[0..n], @intCast(w), @intCast(h));
+    return png.encodeRgba(a, img.rgba, img.width, img.height);
 }
 
 // ── tests ──
