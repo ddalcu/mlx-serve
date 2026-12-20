@@ -56,12 +56,11 @@ pub fn companyStreak(streak: u8, has_company: bool) u8 {
 }
 
 /// Spec modes that give way to the batched group once a slot has company: DSpark unless a slot it can share a
-/// group round with is among it (`dspark_company`), DFlash on a sparse target (its wide verify reads every expert
-/// the block routes to), PLD (its serial verify round stalls the batched tick, and pays only past N+1 accepted). A
-/// dense DFlash slot yields only to a crowd (`crowd` others): below it the yielded slot ticks plain beside the MTP
-/// verify group instead of inside it, which costs everyone a forward.
+/// group round with is among it (`dspark_company`); DFlash and PLD on a sparse target (a wide verify reads every
+/// expert the block routes to). On a dense target they yield only to a crowd (`crowd` others): below it the slot's
+/// serial verify round still pays (Muse Glimmer copy x2: 60 tok/s drafting vs 48 batched), past it the batched tick wins.
 pub fn yieldsToCompany(mode: SpecTickMode, sparse_target: bool, others: usize, crowd: usize, dspark_company: bool) bool {
-    return (mode == .dspark and !dspark_company) or (mode == .dflash and (sparse_target or others >= crowd)) or mode == .pld;
+    return (mode == .dspark and !dspark_company) or ((mode == .dflash or mode == .pld) and (sparse_target or others >= crowd));
 }
 
 const Company = struct { others: usize = 0, dspark: bool = false };
@@ -1005,19 +1004,24 @@ test "companyStreak: only consecutive ticks with company count" {
     try testing.expectEqual(@as(u8, 0), companyStreak(1, false));
 }
 
-test "yieldsToCompany: DSpark, sparse-target DFlash and PLD yield to any company" {
+test "yieldsToCompany: DSpark, sparse-target DFlash and sparse-target PLD yield to any company" {
     try testing.expect(yieldsToCompany(.dspark, false, 1, 5, false));
     try testing.expect(yieldsToCompany(.dspark, true, 1, 5, false));
     try testing.expect(yieldsToCompany(.dflash, true, 1, 5, false));
-    try testing.expect(yieldsToCompany(.pld, false, 1, 5, false));
+    try testing.expect(yieldsToCompany(.pld, true, 1, 5, false));
     for ([_]SpecTickMode{ .mtp, .drafter, .regular }) |m| try testing.expect(!yieldsToCompany(m, true, 9, 5, false));
 }
 
-test "yieldsToCompany: a dense DFlash slot keeps speculating until the others are a crowd" {
-    try testing.expect(!yieldsToCompany(.dflash, false, 1, 5, false));
-    try testing.expect(!yieldsToCompany(.dflash, false, 4, 5, false));
-    try testing.expect(yieldsToCompany(.dflash, false, 5, 5, false));
-    try testing.expect(yieldsToCompany(.dflash, false, 7, 5, false));
+test "yieldsToCompany: a dense DFlash or PLD slot keeps speculating until the others are a crowd" {
+    for ([_]SpecTickMode{ .dflash, .pld }) |m| {
+        try testing.expect(!yieldsToCompany(m, false, 1, 5, false));
+        try testing.expect(!yieldsToCompany(m, false, 4, 5, false));
+        try testing.expect(yieldsToCompany(m, false, 5, 5, false));
+        try testing.expect(yieldsToCompany(m, false, 7, 5, false));
+    }
+    // A dense model's crowd is 2: one partner keeps PLD drafting, two take the batched tick.
+    try testing.expect(!yieldsToCompany(.pld, false, 1, 2, false));
+    try testing.expect(yieldsToCompany(.pld, false, 2, 2, false));
 }
 
 test "yieldsToCompany: a DSpark slot keeps drafting beside a slot it can group with, and yields to any other company" {
