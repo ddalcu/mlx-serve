@@ -170,6 +170,9 @@ pub const MtpRoundOpen = struct {
 pub const MtpRoundBegin = union(enum) { done: ?DrafterStepResult, verify: MtpRoundState, open: MtpRoundOpen };
 
 pub fn nextMtp(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
+    // A verify forward is a fresh graph every round, so CUDA graph capture is pure cost here; the serial step keeps them.
+    const graphs_were = mlx.setCudaGraphs(false);
+    defer _ = mlx.setCudaGraphs(graphs_were);
     var st = switch (try self.mtpRoundBegin(allocator)) {
         .done => |r| return r,
         .verify => |v| v,

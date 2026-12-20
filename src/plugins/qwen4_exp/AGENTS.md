@@ -59,6 +59,9 @@ attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. P
   config's (`ngram_eos`). One YaRN mscale on every indexer arm; pooled keys rope with attention's M-RoPE table.
 - Past the budget a solo dense-KV decode row skips mask, gather and SDPA (`sparse_block/decode.zig` `attend`): reduce BEFORE the
   select (a shuffle in divergent code returns garbage).
+- On CUDA an IQ4_NL table is pinned host memory read by `ple_gather.cu` (`loadCuda`), RAM no gate gets back: auto takes
+  the Metal arm's room test (`chooseCudaArm`), since Linux bills weights and prompts against host RAM; table + 8 GB alone
+  left prompts refused. Guard: `ple gpu CUDA arm gate`.
 - A host read inside the layer loop is a GPU barrier: PLE defers (`ple_defer` + `flushDeferredPle`) and claims its
   spec slot at build time; the GPU arm settles its n-gram history at the NEXT forward.
 - PLE read path is calibrated on the inference thread before and after warming, median of 5 (`calibrateArm`); a cold

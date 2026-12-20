@@ -919,6 +919,13 @@ Defect: a `model_type: "nemochonk"` pack failed at load with `PluginDeclinedNoLe
 ### NemoChonk's first real prefill died in the Metal driver though the pack loaded clean
 Defect: 53 GB Nano on a 128 GB Mac — load, warmup and admission all fine; the first 4096-token chunk died with `kIOGPUCommandBufferCallbackErrorOutOfMemory`, and every later request failed on the poisoned device. Cause: `runForward` kept every activation of the whole chunk's block loop in one `Scope`; an evaluated handle pins its buffer, so the `eval_every` boundaries materialized a chunk's activations without ever unpinning them — ~50 GB of transient over the weights. Fix: `Scope.releaseExcept` at each boundary (only the live wide stream survives it) and out-of-scope handles for the slot results that cross the slot loop. Guards: `nemochonk forward: an eval boundary releases earlier blocks' activations` (16-block fixture, eval-every-block pins under half of never-releasing), `Scope.releaseExcept unpins every evaluated buffer it does not name`.
 
+### Qwen4 on CUDA refused 517-token prompts beside its pinned n-gram table
+Defect: on a 16 GB card in a 30 GB Linux box, every server whose PLE gather ran on the GPU refused prompts at
+admission (a 517-token one included); `--no-ple-gpu` refused none. Cause: the CUDA arm pins the 10.7 GB IQ4_NL table
+in host RAM and auto asked only that table + 8 GB fit in RAM, while native Linux bills weights and prompts against
+that same RAM (`memoryPool`). Fix: auto asks the Metal arm's room test (weights + table + headroom + a 256k-token
+context, `chooseCudaArm`). Guard: `ple gpu CUDA arm gate`.
+
 ### oMLX's oQ export of NemoChonk Flash failed with `MissingWeight`, and its experts would then have loaded as MXFP8
 Defect: `NemoChonk-Flash-422B-A24B-Preview-oQ4e-mtp` refused to load with `MissingWeight`, and the experts it would have reached next resolved to the wrong format. Cause: the oQ export names its tensors differently from mlx-lm's layout — one fused `self_attn.wqkv_gate` + `w_decay_beta` + a single `conv1d` per GDP layer, one fused `qkv_proj` per DSA layer — and the loader read only the split names. Its quantization is affine at the top level over MXFP4 g32 expert banks (u32 words, u8 scales), and `computeQuantParams` sent every fp-shaped tensor in an affine model to its MXFP8 fallback, which reads the same words as 8-bit.
 Fix: the loader takes the fused names where the pack has them, and `computeQuantParams` asks the tensor's geometry first (`quantParamsFromGeometry` against the input width) before falling back to MXFP8.

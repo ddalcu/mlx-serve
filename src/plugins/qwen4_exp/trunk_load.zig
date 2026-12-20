@@ -333,8 +333,8 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
         if (config.pleLocalLayer() != null) {
             st.gpu = ple_gpu.load(table, ple_gpu.pleGpu().mode, pleGpuModelBytes(config, weights_bytes, opts.w8a8_extra_bytes), ple_gpu.autoCtxRoom(config, opts.kv_bits));
             if (st.gpu == null) table.calibrateArm();
-            // The weights load just evicted the table from page cache; an embedded pack's GPU arm holds its own copy.
-            if (st.gpu == null or table.embedded == null) table.startWarm();
+            // The weights load just evicted the table from page cache; an embedded pack's and the CUDA GPU arm hold their own copy.
+            if (st.gpu == null or (table.embedded == null and st.gpu.?.pinned == null)) table.startWarm();
         }
     }
     // A pipeline split's head would read the last layer's stream, which lives on the worker; a tensor worker's

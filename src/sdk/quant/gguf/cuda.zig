@@ -12,7 +12,7 @@ const GgmlType = quants.GgmlType;
 const kernels = @import("kernels.zig");
 const env = @import("../../../env.zig");
 
-pub const Kind = enum { dequant, matvec, gather, gather_swiglu, gather_mma, matvec_q8, matvec_iq4nl, matvec_q4k, matvec_q6k, matvec_q5k, matvec_iq4xs, quant_q8_1, matvec_q4k_dp4a, matvec_q8_dp4a, matvec_q6k_dp4a, matvec_q5k_dp4a, matvec_iq4nl_dp4a, matvec_iq4xs_dp4a, mmq_mma };
+pub const Kind = enum { dequant, matvec, gather, gather_swiglu, gather_mma, matvec_q8, matvec_iq4nl, matvec_q4k, matvec_q6k, matvec_q5k, matvec_iq4xs, quant_q8_1, matvec_q4k_dp4a, matvec_q8_dp4a, matvec_q6k_dp4a, matvec_q5k_dp4a, matvec_iq4nl_dp4a, matvec_iq4xs_dp4a, gather_dp4a, gather_swiglu_dp4a, mmq_mma };
 
 /// Warps per block of the matvec arms.
 pub const MATVEC_WARPS: c_int = 4;
@@ -172,6 +172,54 @@ pub fn gatherSwiGLU(ty: GgmlType, x: mlx.mlx_array, wg: mlx.mlx_array, wu: mlx.m
     return out;
 }
 
+/// Whether the int8 gathers (`gatherDp4a`, `gatherSwiGLUDp4a`) serve `ty` at `in` inputs: the lever on and a type whose
+/// integer decoder `dp4a_iq.cuh` carries.
+pub fn int8Gather(ty: GgmlType, in: c_int) bool {
+    if (!env.on(.MLX_SERVE_GGUF_INT8_ACT) or @mod(in, 32) != 0) return false;
+    return switch (ty) {
+        .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s => true,
+        else => false,
+    };
+}
+
+/// One launch of the int8 gathers: `xq` is `quantizeQ8_1` of x, `inputs` the kind's arrays in its input order.
+fn gatherInt8(comptime kind: Kind, ty: GgmlType, inputs: []const mlx.mlx_array, in: c_int, row_bytes: c_int, rows: c_int, n_out: c_int, xdiv: c_int, dt: mlx.mlx_dtype, out_shape: []const c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    const sh = gatherShape(rows, n_out, if (kind == .gather_swiglu_dp4a) 256 else 64);
+    const groups = @divFloor(rows + sh.rpt * sh.warps - 1, sh.rpt * sh.warps);
+    var key = cfgKey(kind, ty, in, row_bytes, rows, n_out, dt, out_shape);
+    key.extra = xdiv;
+    const config = cachedCfg(key) orelse blk: {
+        const c = mlx.mlx_fast_cuda_kernel_config_new();
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(c, out_shape.ptr, out_shape.len, dt));
+        for (kernels.layoutConsts(ty, in, row_bytes) ++ [_]kernels.Const{ .{ "N", rows }, .{ "RPT", sh.rpt }, .{ "XDIV", xdiv } }) |cst|
+            try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, cst[0], cst[1]));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(c, kernels.SIMD_WIDTH, sh.warps * groups, n_out));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(c, kernels.SIMD_WIDTH, sh.warps, 1));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(c, "T", dt));
+        rememberCfg(key, c);
+        break :blk c;
+    };
+    const in_vec = mlx.mlx_vector_array_new_data(inputs.ptr, inputs.len);
+    defer _ = mlx.mlx_vector_array_free(in_vec);
+    var outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outs);
+    try mlx.check(mlx.mlx_fast_cuda_kernel_apply(&outs, try kernel(kind, ty), in_vec, config, s));
+    var out = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_vector_array_get(&out, outs, 0));
+    return out;
+}
+
+/// `gather` over q8_1 activations `xq` (rows of `in` values, quantized by `quantizeQ8_1`), `dp4a` arithmetic.
+pub fn gatherDp4a(ty: GgmlType, xq: mlx.mlx_array, w: mlx.mlx_array, ids: mlx.mlx_array, in: c_int, row_bytes: c_int, rows: c_int, n_out: c_int, xdiv: c_int, dt: mlx.mlx_dtype, out_shape: []const c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    return gatherInt8(.gather_dp4a, ty, &.{ xq, w, ids }, in, row_bytes, rows, n_out, xdiv, dt, out_shape, s);
+}
+
+/// `gatherSwiGLU` over q8_1 activations `xq`, `dp4a` arithmetic.
+pub fn gatherSwiGLUDp4a(ty: GgmlType, xq: mlx.mlx_array, wg: mlx.mlx_array, wu: mlx.mlx_array, ids: mlx.mlx_array, sigtab: mlx.mlx_array, in: c_int, row_bytes: c_int, rows: c_int, n_out: c_int, xdiv: c_int, dt: mlx.mlx_dtype, out_shape: []const c_int, s: mlx.mlx_stream) !mlx.mlx_array {
+    return gatherInt8(.gather_swiglu_dp4a, ty, &.{ xq, wg, wu, ids, sigtab }, in, row_bytes, rows, n_out, xdiv, dt, out_shape, s);
+}
+
 /// Rows per token tile of `gatherMma` (16, 32 or 64), what `runStarts` is asked to cut runs by: a tile pays one decode
 /// of the expert's weights, so the taller the better until the runs are shorter than the tile.
 pub fn mmaTileRows(pairs: c_int, experts: c_int) c_int {
@@ -267,8 +315,12 @@ pub fn serves(ty: GgmlType) bool {
 
 /// The Metal decoders behind the dialect shim. Same per-type file list as `kernels.headerFor`, so a
 /// new codebook or decoder lands once.
-fn headerFor(comptime ty: GgmlType) [:0]const u8 {
-    return @embedFile("cuda/common_header.cu") ++ kernels.blocksFor(ty);
+fn headerFor(comptime kind: Kind, comptime ty: GgmlType) [:0]const u8 {
+    const base = @embedFile("cuda/common_header.cu") ++ kernels.blocksFor(ty);
+    return switch (kind) {
+        .gather_dp4a, .gather_swiglu_dp4a => base ++ std.fmt.comptimePrint("#define TY {d}\n", .{@intFromEnum(ty)}) ++ @embedFile("cuda/dp4a_iq.cuh"),
+        else => base,
+    };
 }
 
 /// The weight side of the int8 mma GEMM, per type: how a group's 4-weight word and its two scales
@@ -373,6 +425,9 @@ fn source(comptime kind: Kind, comptime ty: GgmlType) [:0]const u8 {
         // once for both kinds and both backends.
         .gather => "#define GG_W (w + (size_t)ids[z] * N * ROWB)\n#define GG_X (x + (size_t)(z / XDIV) * K)\n" ++ stagedGrid(ty) ++ gatherBody(ty),
         .gather_swiglu => stagedGrid(ty) ++ @embedFile("cuda/gather_swiglu.cu"),
+        // The same two over q8_1 activations and `__dp4a`: the codebook is staged by the body itself (`dp_grid`).
+        .gather_dp4a => "#define PAIR 0\n" ++ @embedFile("cuda/gather_dp4a.cu"),
+        .gather_swiglu_dp4a => "#define PAIR 1\n" ++ @embedFile("cuda/gather_dp4a.cu"),
         .gather_mma => stagedGrid(ty) ++ @embedFile("cuda/gather_mma.cu"),
         .matvec_q8 => "#define GG_W w\n#define GG_X (x + (size_t)z * M * K)\n" ++ @embedFile("cuda/matvec_q8.cu"),
         .matvec_iq4nl => "#define GG_W w\n#define GG_X (x + (size_t)z * M * K)\n" ++ @embedFile("cuda/matvec_iq4nl.cu"),
@@ -444,6 +499,8 @@ fn kernelFor(comptime kind: Kind, comptime ty: GgmlType) Error!mlx.mlx_fast_cuda
         .matvec, .matvec_q8, .matvec_iq4nl, .matvec_q4k, .matvec_q6k, .matvec_q5k, .matvec_iq4xs => [_][*:0]const u8{ "x", "w" },
         .gather => [_][*:0]const u8{ "x", "w", "ids" },
         .gather_swiglu => [_][*:0]const u8{ "x", "wg", "wu", "ids", "sigtab" },
+        .gather_dp4a => [_][*:0]const u8{ "xq", "w", "ids" },
+        .gather_swiglu_dp4a => [_][*:0]const u8{ "xq", "wg", "wu", "ids", "sigtab" },
         .gather_mma => [_][*:0]const u8{ "x", "w", "offs", "tiles", "lhs" },
         .quant_q8_1 => [_][*:0]const u8{"x"},
         .matvec_q4k_dp4a, .matvec_q8_dp4a, .matvec_q6k_dp4a, .matvec_q5k_dp4a, .matvec_iq4nl_dp4a, .matvec_iq4xs_dp4a, .mmq_mma => [_][*:0]const u8{ "xq", "w" },
@@ -462,7 +519,7 @@ fn kernelFor(comptime kind: Kind, comptime ty: GgmlType) Error!mlx.mlx_fast_cuda
         in_vec,
         out_vec,
         comptime source(kind, ty),
-        comptime headerFor(ty),
+        comptime headerFor(kind, ty),
         true,
         shared,
     );
@@ -1256,33 +1313,97 @@ test "int8-activation kernels agree with the exact ones (cos and rms, the lossy 
         defer _ = mlx.mlx_array_free(lossy);
         q8_kernel_force = null;
 
-        var e32 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(e32);
-        var l32 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(l32);
-        try mlx.check(mlx.mlx_astype(&e32, exact, .float32, s));
-        try mlx.check(mlx.mlx_astype(&l32, lossy, .float32, s));
-        try mlx.check(mlx.mlx_array_eval(e32));
-        try mlx.check(mlx.mlx_array_eval(l32));
-        const ep = (mlx.mlx_array_data_float32(e32) orelse return error.BadShape)[0..@intCast(N)];
-        const lp = (mlx.mlx_array_data_float32(l32) orelse return error.BadShape)[0..@intCast(N)];
-
-        var dot: f64 = 0;
-        var ne: f64 = 0;
-        var nl: f64 = 0;
-        var se: f64 = 0;
-        for (ep, lp) |e, l| {
-            dot += @as(f64, e) * @as(f64, l);
-            ne += @as(f64, e) * @as(f64, e);
-            nl += @as(f64, l) * @as(f64, l);
-            se += (@as(f64, e) - @as(f64, l)) * (@as(f64, e) - @as(f64, l));
-        }
-        const cos = dot / (@sqrt(ne) * @sqrt(nl));
-        const rrms = @sqrt(se / @as(f64, @floatFromInt(ep.len))) / @sqrt(ne / @as(f64, @floatFromInt(ep.len)));
-        std.debug.print("\n[int8-act {s}] cos={d:.6} relative rms={d:.4}\n", .{ @tagName(c.ty), cos, rrms });
-        try std.testing.expect(cos > 0.999);
-        try std.testing.expect(rrms < 0.05);
+        try expectAgree(@tagName(c.ty), exact, lossy, s);
     }
+}
+
+/// The lossy arms' bar: the int8 output's direction (cos) and magnitude (relative rms) against the exact kernel's.
+fn expectAgree(tag: []const u8, exact: mlx.mlx_array, lossy: mlx.mlx_array, s: mlx.mlx_stream) !void {
+    var e32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(e32);
+    var l32 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(l32);
+    try mlx.check(mlx.mlx_astype(&e32, exact, .float32, s));
+    try mlx.check(mlx.mlx_astype(&l32, lossy, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(e32));
+    try mlx.check(mlx.mlx_array_eval(l32));
+    const n = mlx.mlx_array_size(e32);
+    try std.testing.expectEqual(n, mlx.mlx_array_size(l32));
+    const ep = (mlx.mlx_array_data_float32(e32) orelse return error.BadShape)[0..n];
+    const lp = (mlx.mlx_array_data_float32(l32) orelse return error.BadShape)[0..n];
+
+    var dot: f64 = 0;
+    var ne: f64 = 0;
+    var nl: f64 = 0;
+    var se: f64 = 0;
+    for (ep, lp) |e, l| {
+        dot += @as(f64, e) * @as(f64, l);
+        ne += @as(f64, e) * @as(f64, e);
+        nl += @as(f64, l) * @as(f64, l);
+        se += (@as(f64, e) - @as(f64, l)) * (@as(f64, e) - @as(f64, l));
+    }
+    const cos = dot / (@sqrt(ne) * @sqrt(nl));
+    const rrms = @sqrt(se / @as(f64, @floatFromInt(n))) / @sqrt(ne / @as(f64, @floatFromInt(n)));
+    std.debug.print("\n[int8-act {s}] cos={d:.6} relative rms={d:.4}\n", .{ tag, cos, rrms });
+    try std.testing.expect(cos > 0.999);
+    try std.testing.expect(rrms < 0.05);
+}
+
+test "int8 IQ gathers and SwiGLU agree with the exact ones at K 256 and 2048" {
+    // Every IQ2/IQ3 type the dp4a gathers serve; K 256 is a lane per slice group, 2048 a full warp per row.
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const s = mlx.gpuStream();
+    const N: c_int = 48;
+    const experts = 4;
+    const pairs: c_int = 6;
+    var prng = std.Random.DefaultPrng.init(0x1D4);
+    const sigtab = try @import("../../blocks/mlp/fused_activations.zig").swigluSigTable(s, .bfloat16, a);
+    defer _ = mlx.mlx_array_free(sigtab);
+    inline for ([_]GgmlType{ .iq2_xxs, .iq2_xs, .iq2_s, .iq3_xxs, .iq3_s }) |ty| for ([_]c_int{ 256, 2048 }) |K| {
+        const bb = ty.blockBytes();
+        const nb: usize = @intCast(@divExact(K, 256));
+        const rb = kernels.rowBytes(ty, @intCast(K));
+        // Real blocks (finite scales, valid codebook indices) from the fixture, one per row slot.
+        const fixture = @embedFile("fixtures/" ++ @tagName(ty) ++ ".bin");
+        var banks: [2]mlx.mlx_array = undefined;
+        for (&banks, 0..) |*bank, i| {
+            const raw = try a.alloc(u8, experts * @as(usize, @intCast(N)) * rb);
+            defer a.free(raw);
+            for (0..experts * @as(usize, @intCast(N)) * nb) |blk| @memcpy(raw[blk * bb ..][0..bb], fixture[((blk + i * 3) % 4) * bb ..][0..bb]);
+            bank.* = mlx.mlx_array_new_data(raw.ptr, &[_]c_int{ experts, N, @intCast(rb) }, 3, .uint8);
+        }
+        defer for (banks) |b| {
+            _ = mlx.mlx_array_free(b);
+        };
+        const xv = try a.alloc(f32, @as(usize, @intCast(pairs * K)));
+        defer a.free(xv);
+        for (xv) |*v| v.* = prng.random().float(f32) * 2.0 - 1.0;
+        const x32 = mlx.mlx_array_new_data(xv.ptr, &[_]c_int{ pairs, K }, 2, .float32);
+        defer _ = mlx.mlx_array_free(x32);
+        var x = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x);
+        try mlx.check(mlx.mlx_astype(&x, x32, .bfloat16, s));
+        const idv = [pairs]u32{ 2, 0, 3, 3, 1, 0 };
+        const ids = mlx.mlx_array_new_data(&idv, &[_]c_int{pairs}, 1, .uint32);
+        defer _ = mlx.mlx_array_free(ids);
+        const xq = try quantizeQ8_1(x, K, pairs, s);
+        defer _ = mlx.mlx_array_free(xq);
+
+        const shape = [_]c_int{ pairs, 1, N };
+        const exact = try gather(ty, x, banks[0], ids, K, @intCast(rb), N, pairs, 1, &shape, s);
+        defer _ = mlx.mlx_array_free(exact);
+        const lossy = try gatherDp4a(ty, xq, banks[0], ids, K, @intCast(rb), N, pairs, 1, .bfloat16, &shape, s);
+        defer _ = mlx.mlx_array_free(lossy);
+        try expectAgree(@tagName(ty) ++ " gather", exact, lossy, s);
+
+        const swiglu_shape = [_]c_int{ pairs, N };
+        const exact_fused = try gatherSwiGLU(ty, x, banks[0], banks[1], ids, sigtab, K, @intCast(rb), N, pairs, 1, &swiglu_shape, s);
+        defer _ = mlx.mlx_array_free(exact_fused);
+        const lossy_fused = try gatherSwiGLUDp4a(ty, xq, banks[0], banks[1], ids, sigtab, K, @intCast(rb), N, pairs, 1, .bfloat16, &swiglu_shape, s);
+        defer _ = mlx.mlx_array_free(lossy_fused);
+        try expectAgree(@tagName(ty) ++ " swiglu", exact_fused, lossy_fused, s);
+    };
 }
 
 test "tiled int8 GEMM agrees with materialize + GEMM at prefill widths (MLX_SERVE_GGUF_INT8_ACT)" {
