@@ -8,6 +8,7 @@
 const std = @import("std");
 const kernelSource = @import("../../../mlx/kernels.zig").source;
 const mlx = @import("../../../mlx/ffi.zig");
+const device = @import("../../../mlx/device.zig");
 const log = @import("../../util/log.zig");
 
 pub const Format = enum(c_int) { mxfp8 = 1, mxfp4 = 2, nvfp4 = 3 };
@@ -137,7 +138,9 @@ pub fn affineWidth(bits: u32, group: u32) bool {
 pub const tail_targets = [_]usize{ 120, 121 };
 
 fn affineTails() bool {
-    const sm = mlx.cudaComputeCapability(.major) * 10 + mlx.cudaComputeCapability(.minor);
+    // A live MLX device query refreshes free memory even for static attributes.
+    const cc = device.device().cuda_cc;
+    const sm = @as(usize, cc[0]) * 10 + cc[1];
     return std.mem.indexOfScalar(usize, &tail_targets, sm) != null;
 }
 
@@ -831,7 +834,7 @@ var batch_kernel: ?mlx.mlx_fast_cuda_kernel = null;
 pub fn affineBatch(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, ids: ?mlx.mlx_array, bits: u32, group: u32, width: c_int) !?mlx.mlx_array {
     if (!mlx.cudaAvailable() or !mlx.streamOnGpuDevice(s) or !affineTails() or width < 1) return null;
     const expert = ids != null;
-    const cap: c_int = if (mlx.cudaComputeCapability(.minor) == 1) 6 else 1;
+    const cap: c_int = if (device.device().cuda_cc[1] == 1) 6 else 1;
     if (expert) {
         if (bits != 4 or mlx.mlx_array_dtype(ids.?) != .uint32) return null;
     } else if (width >= 8 or (bits != 6 and bits != 8)) return null;
@@ -870,7 +873,7 @@ pub fn affineBatch(s: mlx.mlx_stream, x: mlx.mlx_array, w: mlx.mlx_array, sc: ml
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(cfg, &[_]c_int{ xs[0], xs[1], n }, 3, .bfloat16));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(cfg, n * @as(c_int, if (expert) 16 else 32), if (by_expert) ws[0] else @divTrunc(m + tile - 1, tile), 1));
     try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(cfg, 128, 1, 1));
-    for ([_]struct { [*:0]const u8, c_int }{ .{ "K", k }, .{ "GS", @intCast(group) }, .{ "BITS", @intCast(bits) }, .{ "CHUNK", @intFromBool(!expert and width > 1 and width <= cap) }, .{ "TILE", tile }, .{ "BY_EXPERT", @intFromBool(by_expert) } }) |arg|
+    for ([_]struct { [*:0]const u8, c_int }{ .{ "K", k }, .{ "GS", @intCast(group) }, .{ "BITS", @intCast(bits) }, .{ "CHUNK", @intFromBool(!expert and width > 1 and width <= cap) }, .{ "TILE", tile }, .{ "BY_EXPERT", @intFromBool(by_expert) }, .{ "EXPERT_WIDTH", if (expert) n else 0 } }) |arg|
         try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(cfg, arg[0], arg[1]));
     const args = [_]mlx.mlx_array{ x, w, sc, bi, ids orelse w };
     const inputs = mlx.mlx_vector_array_new_data(&args, args.len);

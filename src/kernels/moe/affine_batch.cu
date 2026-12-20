@@ -6,13 +6,13 @@ constexpr int pack = BITS == 4 ? 16 : 8;
 const int lane = threadIdx.x & 31;
 const int base = (4 * blockIdx.x + threadIdx.x / 32) * columns;
 const int count = BITS == 4 ? ids_shape[0] : x_shape[0] * x_shape[1];
-const int n = w_shape[w_ndim - 2];
+const int n = BITS == 4 ? EXPERT_WIDTH : w_shape[w_ndim - 2];
 __shared__ int bounds[2];
 if constexpr (BY_EXPERT) msv_expert_range(ids, count, blockIdx.y, bounds);
 int row = BY_EXPERT ? bounds[0] : blockIdx.y * TILE;
 const int limit = BY_EXPERT ? bounds[1] : min(count, row + TILE);
 while (row < limit) {
-  const int expert = BITS == 4 ? ids[row] : 0;
+  const int expert = BY_EXPERT ? blockIdx.y : (BITS == 4 ? ids[row] : 0);
   int active = min(TILE, limit - row);
   if constexpr (BITS == 4 && !BY_EXPERT) {
     while (ids[row + active - 1] != expert) --active;
@@ -31,7 +31,7 @@ while (row < limit) {
     }
     #pragma unroll
     for (int c = 0; c < columns; c++) {
-      const long long i = (static_cast<long long>(expert) * n + base + c) * K + offset;
+      const auto i = (static_cast<unsigned long long>(expert) * n + base + c) * K + offset;
       const Pair scale = __bfloat162bfloat162(s[i / GS]), bias = __bfloat162bfloat162(z[i / GS]);
       unsigned long long codes;
       if constexpr (BITS == 6) {
