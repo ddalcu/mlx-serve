@@ -16,6 +16,21 @@ const Message = @import("types.zig").Message;
 const ChatConfig = @import("types.zig").ChatConfig;
 const renderChatTemplate = @import("render.zig").renderChatTemplate;
 const templateRendersToolTurn = @import("render.zig").templateRendersToolTurn;
+const qwenLateSystemTemplate = @import("render.zig").qwenLateSystemTemplate;
+const template_mod = @import("template/template.zig");
+
+/// `chat_template` (and its late-system adaptation, when the whitelist adapts it) parsed once for the
+/// model's life — best-effort like the tool-turn probe: a source that fails keeps its per-render diagnostic.
+fn compileChatTemplates(allocator: std.mem.Allocator, chat_template: []const u8, config: *ChatConfig) void {
+    var diag = template_mod.Diagnostic{};
+    config.compiled_template = template_mod.Template.compile(allocator, chat_template, &diag) catch null;
+    const adapted = qwenLateSystemTemplate(allocator, chat_template) catch null;
+    defer if (adapted) |a| allocator.free(a);
+    if (adapted) |a| {
+        var d2 = template_mod.Diagnostic{};
+        config.compiled_adapted = template_mod.Template.compile(allocator, a, &d2) catch null;
+    }
+}
 
 /// `<model_dir>/config.json` (or Mistral's `params.json`) model_type (caller frees), or null. Any read/parse
 /// failure is null — this only ARMS a family template, never blocks a load.

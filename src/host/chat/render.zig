@@ -239,7 +239,7 @@ pub fn hasExtraSystemMessages(messages: []const Message) bool {
 
 /// Only byte-pinned Qwen templates accept this ChatML extension. Unknown
 /// revisions retain their native contract and use late-system consolidation.
-fn qwenLateSystemTemplate(allocator: std.mem.Allocator, tpl: []const u8) !?[]const u8 {
+pub fn qwenLateSystemTemplate(allocator: std.mem.Allocator, tpl: []const u8) !?[]const u8 {
     const templates = [_]struct { source: []const u8, content: []const u8 }{
         .{ .source = @embedFile("../../fixtures/qwen38_27b_chat_template.jinja"), .content = "render_content(message.content, false, true)|trim" },
         .{ .source = @embedFile("../../fixtures/qwen38_chat_template.jinja"), .content = "content" },
@@ -290,9 +290,14 @@ pub fn renderJinjaAt(
     const arena = arena_state.allocator();
     const json = try serializeMessagesJsonFor(arena, messages, empty_content, config);
     const adapted = if (hasExtraSystemMessages(messages)) try qwenLateSystemTemplate(arena, config.chat_template) else null;
+    const compiled: ?*const template.Template = if (adapted != null)
+        (if (config.compiled_adapted) |*t| t else null)
+    else
+        (if (config.compiled_template) |*t| t else null);
     var diag = template.Diagnostic{};
     const rendered = template.renderJson(arena, .{
         .template = adapted orelse config.chat_template,
+        .compiled = compiled,
         .messages_json = json,
         .tools_json = tools_json,
         .extra_json = extra_json,
