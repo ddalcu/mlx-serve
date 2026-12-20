@@ -73,6 +73,7 @@ final class MonitoringPaneTests: XCTestCase {
         XCTAssertFalse(MonitorConsole.needsLoad(shown: URL(string: "http://localhost:8002/#chat"), target: target))
         XCTAssertTrue(MonitorConsole.needsLoad(shown: URL(string: "http://localhost:8003/#monitor"), target: target))
         XCTAssertTrue(MonitorConsole.needsLoad(shown: URL(string: "http://127.0.0.1:8002/#monitor"), target: target))
+        XCTAssertTrue(MonitorConsole.needsLoad(shown: URL(string: "https://localhost:8002/#monitor"), target: target))
         XCTAssertTrue(MonitorConsole.needsLoad(shown: nil, target: target))
     }
 }

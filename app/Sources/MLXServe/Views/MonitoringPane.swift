@@ -7,9 +7,10 @@ enum MonitorConsole {
         EndpointsSection.rootURL(baseURL).flatMap { URL(string: $0.absoluteString + "#monitor") }
     }
 
-    /// A page from another host or port belongs to another server; the console's own routes stay put.
+    /// A page from another scheme, host or port belongs to another server (the same port can come back with TLS
+    /// toggled); the console's own routes stay put.
     static func needsLoad(shown: URL?, target: URL) -> Bool {
-        shown?.host != target.host || shown?.port != target.port
+        shown?.scheme != target.scheme || shown?.host != target.host || shown?.port != target.port
     }
 }
 
