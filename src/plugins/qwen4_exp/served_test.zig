@@ -1383,7 +1383,9 @@ fn expectVerifyDelta(p: *Pair, trunk: anytype) !void {
     const x = &p.served;
     var slots: [2]Slot = undefined;
     for (&slots) |*slot| try slot.init(p.scfg.num_hidden_layers);
-    defer for (&slots) |*slot| { slot.deinit(x); };
+    defer for (&slots) |*slot| {
+        slot.deinit(x);
+    };
     var g = ops.Graph.init(a, mlx.gpuStream());
     defer g.deinit();
     const prompt = try tokens(&g, &.{ 4, 8, 15, 16 });
@@ -1391,7 +1393,9 @@ fn expectVerifyDelta(p: *Pair, trunk: anytype) !void {
     var ctxs: [2]*ForwardCtx = .{ &slots[0].ctx, &slots[1].ctx };
     var pre: [2]Array = undefined;
     try trunk.forwardQwen4PrefillRows(&.{ prompt, prompt }, &ctxs, &pre);
-    defer for (pre) |v| { _ = mlx.mlx_array_free(v); };
+    defer for (pre) |v| {
+        _ = mlx.mlx_array_free(v);
+    };
     slots[0].off = 4;
     slots[1].off = 4;
 
