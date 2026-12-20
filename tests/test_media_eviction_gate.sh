@@ -5,7 +5,7 @@
 # resolves to on a 48 GB Mac) must NOT 503 and must log no refusal; an 8 GB cap must refuse, name
 # --max-resident-mem in the body and log an estimate in the 24-29 GB band (the staged peak + 10%, never the 41.3 GiB
 # sum). Also the H3 request-surface arms that fire before any weight is read: turbo without its file or below 4 steps,
-# chain_windows out of 1-6 and chaining on a ref2va pack are named 400s; a malformed lora_paths reaches the shared
+# chain_windows out of 1-6 and a chained ref2va request past its reference caps are named 400s; a malformed lora_paths reaches the shared
 # parser; a relative path is the handler's own named 400.
 #
 #   ./tests/test_media_eviction_gate.sh [port]
