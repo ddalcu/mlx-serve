@@ -21,8 +21,8 @@ pub const CopyStats = spec_rounds.CopyStats;
 /// GLM-5.3-Flash verify ladder on an M5 Ultra at 1k context (ms by rows, linear between).
 const LADDER = [_][2]f32{ .{ 1, 17.7 }, .{ 2, 25.5 }, .{ 3, 29.6 }, .{ 4, 33.6 }, .{ 5, 36.8 }, .{ 6, 42.4 }, .{ 7, 44.8 }, .{ 8, 47.9 }, .{ 9, 51.1 }, .{ 12, 60.5 }, .{ 16, 69.1 } };
 
-/// NemoChonk-Nano-95B-A7B verify ladder on M5 Max (ms by rows, linear between;
-/// dense BF16 trunk + MXFP4 routed experts makes verify much flatter: 1.00x..1.71x).
+/// NemoChonk-Nano-95B-A7B (MXFP4 routed experts + BF16 dense trunk) verify ladder on M5 Max 128 GB
+/// at kv=0, measured with tests/fwd_ubench.sh (ms by rows, linear between; 1.00x..1.71x across 1..16 rows).
 const NEMOCHONK_LADDER = [_][2]f32{
     .{ 1, 24.83 }, .{ 2, 27.20 }, .{ 3, 29.10 }, .{ 4, 30.87 },
     .{ 5, 32.00 }, .{ 6, 32.90 }, .{ 7, 33.60 }, .{ 8, 34.25 },

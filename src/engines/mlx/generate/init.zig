@@ -1132,7 +1132,7 @@ pub fn initWithOptions(
         else
             0;
         const dflash_whole_block = xfm.config.caps().dflash_whole_block;
-        const dflash_ladder: dflash_policy.VerifyLadder = if (std.mem.eql(u8, xfm.config.model_type, "mistral_large5") or std.mem.eql(u8, xfm.config.model_type, "nemochonk")) .nemochonk else .glm;
+        const dflash_ladder: dflash_policy.VerifyLadder = if (xfm.config.caps().dflash_flat_verify) .nemochonk else .glm;
         var gen = Generator{
             .xfm = xfm,
             .model_has_mtp = options.model_has_mtp,

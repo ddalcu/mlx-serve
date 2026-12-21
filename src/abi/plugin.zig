@@ -176,7 +176,10 @@ pub const Caps = packed struct(u64) {
     /// verifies the whole block (a dense target's rows cost next to nothing on a wide verify lane) and takes a context
     /// copy only as a quoted span, so the policy only decides whether to draft.
     dflash_whole_block: bool = false,
-    _: u25 = 0,
+    /// With `dflash_policy`: verify cost scales flatly with row count (~1.0x..1.7x across 1..16 rows for dense trunk +
+    /// narrow MXFP4 MoE vs GLM's ~1.0x..3.9x), so EVICT prices rows with the flat verify ladder (`VerifyLadder.nemochonk`).
+    dflash_flat_verify: bool = false,
+    _: u24 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -1604,9 +1607,15 @@ test "abi plugin: an older plugin's caps word ends at lora, and reads folds_prom
 
 test "abi plugin: an older plugin's caps word ends at glp, and reads dflash_whole_block unset" {
     try testing.expectEqual(@bitOffsetOf(Caps, "glp") + 1, @bitOffsetOf(Caps, "dflash_whole_block"));
-    try testing.expectEqual(@bitOffsetOf(Caps, "dflash_whole_block") + 1, @bitOffsetOf(Caps, "_"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "dflash_whole_block")) - 1);
     try testing.expect(older.glp and !older.dflash_whole_block);
+}
+
+test "abi plugin: an older plugin's caps word ends at dflash_whole_block, and reads dflash_flat_verify unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "dflash_whole_block") + 1, @bitOffsetOf(Caps, "dflash_flat_verify"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "dflash_flat_verify") + 1, @bitOffsetOf(Caps, "_"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "dflash_flat_verify")) - 1);
+    try testing.expect(older.dflash_whole_block and !older.dflash_flat_verify);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {

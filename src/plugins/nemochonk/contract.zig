@@ -90,7 +90,7 @@ const Outs = struct {
 
 // ── GDP: the Householder recurrence (decay, Khh delta-rule steps, one read-out a token) ──
 
-const Route = enum { hh, hh_seq, dec, blk };
+const Route = enum { hh, hh_seq, dec, dec_seq, blk };
 
 /// Shape: rows the heads, n the tokens, k the key width.
 const Recur = struct {
@@ -107,7 +107,7 @@ const Recur = struct {
             metal.Geometry{ .grid = .{ 32, DV, ci(h) }, .tg = .{ 32, 4, 1 } };
         g.out(&.{ 1, ci(t), ci(h), DV }, .float32);
         // The rig holds four dims: the kernels index their outputs flat, so [T, 1, H, Dv, Dk] lands as [T, H, Dv, Dk].
-        if (p.route == .hh_seq) g.out(&.{ ci(t), ci(h), DV, DK }, .float32);
+        if (p.route == .hh_seq or p.route == .dec_seq) g.out(&.{ ci(t), ci(h), DV, DK }, .float32);
         g.out(&.{ 1, ci(h), DV, DK }, .float32);
         g.int("Dk", DK);
         g.int("Dv", DV);
@@ -174,7 +174,7 @@ const Recur = struct {
 
     pub fn count(p: Params, s: Shape) usize {
         const plane = s.rows * DV * DK;
-        return s.n * s.rows * DV + (if (p.route == .hh_seq) s.n * plane else 0) + plane;
+        return s.n * s.rows * DV + (if (p.route == .hh_seq or p.route == .dec_seq) s.n * plane else 0) + plane;
     }
 
     pub fn compute(c: anytype, out: []f64, mag: []f64, sum: Sum) !void {
@@ -190,7 +190,7 @@ const Recur = struct {
         const terms = try a.alloc(f64, DK);
         defer a.free(terms);
         const nrm = normed(c.p);
-        const seq = c.p.route == .hh_seq;
+        const seq = c.p.route == .hh_seq or c.p.route == .dec_seq;
         const y_len = t * h * DV;
         const plane = h * DV * DK;
         const qs = Val{ .v = 1 / @sqrt(@as(f64, DK)), .e = 2 * U / @sqrt(@as(f64, DK)) };
@@ -226,9 +226,10 @@ const Recur = struct {
         const r = switch (c.p.route) {
             .hh, .hh_seq => try kernels.gdpHouseholder(sc, x[0], k, v, x[3], x[4], x[5], c.p.route == .hh_seq),
             .dec, .blk => try kernels.gdpHouseholderPrefill(sc, x[0], k, v, x[3], x[4], x[5]),
+            .dec_seq => try kernels.gdpHouseholderPrenormSeq(sc, x[0], k, v, x[3], x[4], x[5]),
         };
         o.add(r.y);
-        if (c.p.route == .hh_seq) o.add(r.state_seq);
+        if (c.p.route == .hh_seq or c.p.route == .dec_seq) o.add(r.state_seq);
         o.add(r.state);
     }
 };
@@ -1627,6 +1628,7 @@ const prenorm_ins = [_][*:0]const u8{ "q_hat", "k_hat", "v_act", "g_decay", "bet
 const hh_l = launch("nemochonk_gdp_hh", &recur_ins, &.{ "y", "state_out" }, kernels.gdpHouseholderSource(false), "", true, 0, 1024);
 const hh_seq_l = launch("nemochonk_gdp_hh_seq", &recur_seq_ins, &.{ "y", "state_seq", "state_out" }, kernels.gdpHouseholderSource(true), "", true, 0, 1024);
 const dec_l = launch("nemochonk_gdp_hh_prenorm_dec", &prenorm_ins, &.{ "y", "state_out" }, kernels.GDP_HH_PRENORM_DECODE_SOURCE, "", false, 0, 1024);
+const dec_seq_l = launch("nemochonk_gdp_hh_prenorm_seq", &prenorm_ins, &.{ "y", "state_seq", "state_out" }, kernels.GDP_HH_PRENORM_SEQ_SOURCE, "", false, 0, 1024);
 // k_s, q_s, v_s, g_s and b_s in f32 at TB 8, Khh 3, Dk 128, DB 32.
 const blk_l = launch("nemochonk_gdp_hh_prefill_blk", &prenorm_ins, &.{ "y", "state_out" }, kernels.GDP_HH_PREFILL_BLOCKED_SOURCE, "", false, 4 * 8 * (KHH * (DK + 4) + (DK + 4) + KHH * (32 + 4) + 1 + KHH), 448);
 const conv_l = launch("nemochonk_gdp_conv_silu_l2", &.{ "prev_conv", "qkv_src", "conv_w" }, &.{ "q_hat", "k_hat", "v_act", "new_conv" }, kernels.GDP_CONV_SILU_L2_SOURCE, "", false, 0, 1024);
@@ -1701,6 +1703,7 @@ pub fn register(set: *kc.Set) !void {
     try kit.add(set, Recur, &hh_l, .{ .route = .hh }, recurSpec("nemochonk gdp_hh (in-kernel l2 norms)", &.{ .{ .rows = H, .n = 1, .k = DK }, .{ .rows = H, .n = 4, .k = DK } }, .{ .{}, .{}, .{} }));
     try kit.add(set, Recur, &hh_seq_l, .{ .route = .hh_seq }, recurSpec("nemochonk gdp_hh_seq (verify, per-token states)", &.{ .{ .rows = H, .n = 1, .k = DK }, .{ .rows = H, .n = 4, .k = DK } }, .{ .{}, .{}, .{} }));
     try kit.add(set, Recur, &dec_l, .{ .route = .dec }, recurSpec("nemochonk gdp_hh_prenorm_dec (T < 16)", &.{ .{ .rows = H, .n = 1, .k = DK }, .{ .rows = H, .n = 15, .k = DK } }, .{ .{}, .{}, .{} }));
+    try kit.add(set, Recur, &dec_seq_l, .{ .route = .dec_seq }, recurSpec("nemochonk gdp_hh_prenorm_seq (verify, per-token states)", &.{ .{ .rows = H, .n = 1, .k = DK }, .{ .rows = H, .n = 4, .k = DK }, .{ .rows = H, .n = 16, .k = DK } }, .{ .{}, .{}, .{} }));
     try kit.add(set, Recur, &blk_l, .{ .route = .blk }, recurSpec("nemochonk gdp_hh_prefill_blk (T >= 16)", &.{ .{ .rows = H, .n = 16, .k = DK }, .{ .rows = 2, .n = 64, .k = DK } }, .{ .{}, .{ .size = 24, .min = 16 }, .{} }));
     try kit.add(set, Conv, &conv_l, .{}, .{
         .name = "nemochonk gdp_conv_silu_l2",
@@ -1833,6 +1836,7 @@ test "kernel contract nemochonk: each declared launch is the shipped wrapper's, 
     try expectWrapper(Recur, &hh_l, .{ .route = .hh }, .{ .rows = H, .n = 4, .k = DK });
     try expectWrapper(Recur, &hh_seq_l, .{ .route = .hh_seq }, .{ .rows = H, .n = 4, .k = DK });
     try expectWrapper(Recur, &dec_l, .{ .route = .dec }, .{ .rows = H, .n = 4, .k = DK });
+    try expectWrapper(Recur, &dec_seq_l, .{ .route = .dec_seq }, .{ .rows = H, .n = 4, .k = DK });
     try expectWrapper(Recur, &blk_l, .{ .route = .blk }, .{ .rows = 2, .n = 20, .k = DK });
     try expectWrapper(Conv, &conv_l, .{}, .{ .rows = 9, .n = H, .k = DK });
     try expectWrapper(NormGate, &norm_l, .{}, .{ .rows = 3, .n = H, .k = DV });

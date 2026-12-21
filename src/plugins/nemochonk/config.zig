@@ -676,6 +676,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
             .prefix_cache = true,
             .dflash_capture = true,
             .dflash_policy = true,
+            .dflash_flat_verify = true,
             .images = c.vision != null,
             .prompt_last_row = true,
         },

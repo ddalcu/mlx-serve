@@ -225,22 +225,6 @@ pub fn forwardRows(
     media: Array,
     media_offset: u32,
     capture_verify: bool,
-    trace: ?*DebugTrace,
-) !Array {
-    return forwardRowsWithCapture(sc, m, ids, ops, caches, positions, eval_every, media, media_offset, capture_verify, .{}, trace);
-}
-
-pub fn forwardRowsWithCapture(
-    sc: *Scope,
-    m: *const Model,
-    ids: Array,
-    ops: *const abi.CacheOps,
-    caches: []const abi.Handle,
-    positions: []const u32,
-    eval_every: u32,
-    media: Array,
-    media_offset: u32,
-    capture_verify: bool,
     layer_capture: LayerCapture,
     trace: ?*DebugTrace,
 ) !Array {
@@ -412,7 +396,7 @@ fn runForward(m: *const Model, f: *const abi.Forward, ops: *const abi.CacheOps, 
         .{ .ids = f.capture_layers.slice(), .out = out.captured.?[0..f.capture_layers.len] }
     else
         .{};
-    const hidden = try forwardRowsWithCapture(&sc, m, ids, ops, f.caches.slice(), f.positions.slice(), f.eval_every, media, f.media_offset, capture, lc, null);
+    const hidden = try forwardRows(&sc, m, ids, ops, f.caches.slice(), f.positions.slice(), f.eval_every, media, f.media_offset, capture, lc, null);
     if (f.logits != .none) {
         const selected = if (f.logits == .last_row and rows > 1) try sc.slice(hidden, 1, rows - 1, rows) else hidden;
         const logits = try projectLmHead(&sc, m, try sc.reshape(selected, &.{ -1, hidden_dim }));

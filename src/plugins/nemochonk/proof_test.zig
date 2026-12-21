@@ -922,7 +922,7 @@ fn verifyParityFixture(dir_path: []const u8, label: []const u8) !void {
     var sc = Scope.init(testing.allocator, s);
     defer sc.deinit();
     const ids_arr = try sc.keep(mlx.mlx_array_new_data(tokens.ptr, &[_]c_int{ 1, @intCast(tokens.len) }, 2, .uint32));
-    const h_full = try plugin_mod.forwardRows(&sc, m, ids_arr, ops, &.{c_full.handle()}, &.{0}, 0, .{}, 0, false, &trace);
+    const h_full = try plugin_mod.forwardRows(&sc, m, ids_arr, ops, &.{c_full.handle()}, &.{0}, 0, .{}, 0, false, .{}, &trace);
     const got_hidden = try readF32Slice(a, h_full, s);
 
     for (0..nb) |bi| {
@@ -3316,6 +3316,7 @@ test "nemochonk capture_layers: returns post-block wide-residual readouts across
 
     try testing.expect(pack.parsed.caps.dflash_capture);
     try testing.expect(pack.parsed.caps.dflash_policy);
+    try testing.expect(pack.parsed.caps.dflash_flat_verify);
 
     const last_block: u32 = @intCast(m.cfg.num_blocks - 1);
     const mid_block: u32 = last_block / 2;
