@@ -260,6 +260,7 @@ test {
     _ = @import("host/api/responses/model.zig");
     _ = @import("host/http/ws.zig");
     _ = @import("sdk/spec/pld_index.zig");
+    _ = @import("sdk/spec/sam_index.zig");
     _ = @import("sdk/util/token_scan.zig");
     _ = @import("sdk/spec/rounds.zig");
     _ = @import("sdk/blocks/attention/kv_quant.zig");
