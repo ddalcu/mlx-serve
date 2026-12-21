@@ -1160,6 +1160,19 @@ pub fn unloadModelOnlyIfIdle(self: *Scheduler, id_or_empty: []const u8) !void {
 }
 
 fn unloadModelImpl(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64, refuse_busy: bool) !void {
+    try unloadEntry(self, id_or_empty, idle_window_ms, refuse_busy);
+    // The aligner and diarizer a transcription loaded take no slot, so only this frees them.
+    self.registry.refreshKeepResident();
+    while (orphanCompanion(self)) |id| unloadEntry(self, id, 0, true) catch break;
+}
+
+fn orphanCompanion(self: *Scheduler) ?[]const u8 {
+    self.registry.mutex.lockUncancelable(self.io);
+    defer self.registry.mutex.unlock(self.io);
+    return (self.registry.pickOrphanCompanionLocked() orelse return null).id;
+}
+
+fn unloadEntry(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64, refuse_busy: bool) !void {
     const entry = try self.registry.resolveEntry(id_or_empty);
     if (idle_window_ms != null) self.registry.refreshKeepResident(); // `idleEvictable` below reads the pin
     {
