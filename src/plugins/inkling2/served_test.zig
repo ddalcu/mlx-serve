@@ -202,3 +202,35 @@ test "inkling2 served: a greedy prompt that does not fit is refused as a sampled
     }
     try testing.expectEqual(looks[1], looks[0]);
 }
+
+// Bar: a looped pack with no drafter weights claims one self-draft stage under the loopspec opt-in, none without it.
+test "inkling2 served: a looped pack claims a self-draft stage only under the loopspec opt-in" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const fx = try @import("plugin.zig").conformanceFixture(arena.allocator());
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (fx.files) |f| try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+
+    {
+        const ov = env.override(.MLX_SERVE_INKLING2_LOOPSPEC, "1");
+        defer ov.restore();
+        var cfg = try model.parseConfig(io, a, dir);
+        defer cfg.deinit(a);
+        var xfm = try driver.load(io, a, &cfg, dir, mlx.gpuStream());
+        defer xfm.deinit();
+        try testing.expectEqual(@as(u32, 1), driver.nativeStages(&xfm));
+    }
+    {
+        var cfg = try model.parseConfig(io, a, dir);
+        defer cfg.deinit(a);
+        var xfm = try driver.load(io, a, &cfg, dir, mlx.gpuStream());
+        defer xfm.deinit();
+        try testing.expectEqual(@as(u32, 0), driver.nativeStages(&xfm));
+    }
+}
