@@ -22,6 +22,16 @@ pub const VisionItem = @import("../../host/gpu_thread/requests.zig").VisionItem;
 pub const VisionEncodeRequest = @import("../../host/gpu_thread/requests.zig").VisionEncodeRequest;
 pub const EmbedRequest = @import("../../host/gpu_thread/requests.zig").EmbedRequest;
 
+/// Move up to `batch.len` requests off `vision_queue`, oldest first; returns how many. Caller holds `queue_mu`.
+pub fn takeVisionLocked(sch: *Scheduler, batch: []*VisionEncodeRequest) usize {
+    var n: usize = 0;
+    while (n < batch.len and sch.vision_queue.items.len > 0) {
+        batch[n] = sch.vision_queue.orderedRemove(0);
+        n += 1;
+    }
+    return n;
+}
+
 /// Phase A4: encode one or more images on the inference thread. Mirrors the
 /// existing `processVisionImages` shape but writes the result into a request
 /// struct + signals done, so the conn thread (blocked in `encodeVision`)

@@ -335,14 +335,17 @@ const BatchRun = struct {
 /// decode and finish early waves instead of overcommitting memory across 64 cold prompts).
 const COLD_PREFILL_TICK_CAP: usize = 16;
 
-/// How many pending candidates this tick may admit into `to_prefill`: up to `MAX_BATCH_ROWS`
-/// for short-suffix batched-prefill groups fitting within `GROUP_MAX_TOKENS`, capped at
-/// `COLD_PREFILL_TICK_CAP` (16) otherwise so cold long prompts stay wave-paced.
-fn tickAdmitCap(facts: []const prefill_rows.Fact) usize {
-    var order: [MAX_BATCH_ROWS]usize = undefined;
+/// What this tick admits from `pending`. A batched-prefill group led by the queue's head is admitted alone (`cap` =
+/// its size, its pending indices in `order[0..cap]`), so the live decoders tick before the next wave forms from what
+/// is left: one forward per wave instead of a group plus a serial rest. Otherwise up to `COLD_PREFILL_TICK_CAP` in
+/// queue order, so a head that cannot group is never passed over and cold long prompts stay wave-paced.
+const TickAdmit = struct { cap: usize, group: bool };
+
+fn tickAdmitCap(facts: []const prefill_rows.Fact, order: []usize) TickAdmit {
     const n = @min(facts.len, MAX_BATCH_ROWS);
     const group_n = prefill_rows.groupOrder(facts[0..n], order[0..n]);
-    return @min(n, @max(COLD_PREFILL_TICK_CAP, group_n));
+    if (group_n >= prefill_rows.GROUP_MIN_ROWS and order[0] == 0) return .{ .cap = group_n, .group = true };
+    return .{ .cap = @min(n, COLD_PREFILL_TICK_CAP), .group = false };
 }
 
 pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
@@ -391,7 +394,8 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
             cand_buf[i] = .{ .model = @intFromPtr(s.model), .exclusive = slotSingleFlight(sch.no_batched_decode, s) };
             cand_facts[i] = prefill_rows.factOf(s, sch.no_batched_decode);
         }
-        const admit_cap = tickAdmitCap(cand_facts[0..n_cands]);
+        var group_order: [MAX_BATCH_ROWS]usize = undefined;
+        const admit = tickAdmitCap(cand_facts[0..n_cands], &group_order);
         var admit_idx: [to_prefill.len]usize = undefined;
         var n_admit: usize = 0;
         if (warm_requests.liveSlot(sch)) |warm| {
@@ -404,7 +408,16 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
             }
         } else {
             n_admit = admitPendingTick(cand_buf[0..n_cands], live_buf[0..n_live], &admit_idx);
-            n_admit = @min(n_admit, admit_cap);
+            if (admit.group) {
+                // Only the group's own rows: an ineligible slot queued between them waits for the next tick.
+                var kept: usize = 0;
+                for (admit_idx[0..n_admit]) |idx| {
+                    if (std.mem.indexOfScalar(usize, group_order[0..admit.cap], idx) == null) continue;
+                    admit_idx[kept] = idx;
+                    kept += 1;
+                }
+                n_admit = kept;
+            } else n_admit = @min(n_admit, admit.cap);
         }
         for (admit_idx[0..n_admit]) |idx| {
             to_prefill[n_prefill] = sch.pending.items[idx];
@@ -1028,15 +1041,32 @@ test "a slot held past the bound runs although small requests keep arriving" {
     for (&slots) |*s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
 }
 
-test "tickAdmitCap: cold long prompts cap at 16 per wave while short suffixes admit up to MAX_BATCH_ROWS" {
+test "tickAdmitCap: a group led by the queue's head is admitted alone, anything else in queue order" {
+    var order: [MAX_BATCH_ROWS]usize = undefined;
     const cold: [MAX_BATCH_ROWS]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = false, .tail = 2200 });
-    try testing.expectEqual(COLD_PREFILL_TICK_CAP, tickAdmitCap(&cold));
+    try testing.expectEqual(TickAdmit{ .cap = COLD_PREFILL_TICK_CAP, .group = false }, tickAdmitCap(&cold, &order));
 
-    const long_eligible: [MAX_BATCH_ROWS]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = true, .tail = prefill_rows.GROUP_MAX_TAIL });
-    try testing.expectEqual(COLD_PREFILL_TICK_CAP, tickAdmitCap(&long_eligible));
+    // 16 distinct ~900-token prompts: the first wave fills the token budget, the rest wait for the next tick.
+    const burst: [16]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = true, .tail = 900 });
+    const wave = tickAdmitCap(&burst, &order);
+    try testing.expect(wave.group);
+    try testing.expectEqual(prefill_rows.GROUP_MAX_TOKENS / 900, wave.cap);
 
-    const short_suffix: [MAX_BATCH_ROWS]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = true, .tail = 64 });
-    try testing.expectEqual(@as(usize, MAX_BATCH_ROWS), tickAdmitCap(&short_suffix));
+    // Ineligible slots between the group's rows are not its members.
+    var mixed: [6]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = true, .tail = 64 });
+    mixed[1].eligible = false;
+    const m = tickAdmitCap(&mixed, &order);
+    try testing.expectEqual(TickAdmit{ .cap = 5, .group = true }, m);
+    try testing.expectEqual(@as(?usize, null), std.mem.indexOfScalar(usize, order[0..m.cap], 1));
+
+    // A head that cannot group is admitted in queue order, not passed over by the group behind it.
+    var blocked: [6]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = true, .tail = 64 });
+    blocked[0].eligible = false;
+    try testing.expectEqual(TickAdmit{ .cap = 6, .group = false }, tickAdmitCap(&blocked, &order));
+
+    // Two eligible rows are below GROUP_MIN_ROWS: the cold path.
+    const pair: [2]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = true, .tail = 64 });
+    try testing.expect(!tickAdmitCap(&pair, &order).group);
 }
 
 test "prefillBatch: driving more rows than memory fits requeues excess slots instead of refusing" {

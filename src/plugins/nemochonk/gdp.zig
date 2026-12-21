@@ -63,6 +63,7 @@ pub fn forward(
     layer: u32,
     capture_verify: bool,
     parts: []Array,
+    f32_parts: bool,
 ) !Array {
     const sh = mlx.getShape(input);
     const t = sh[1];
@@ -178,5 +179,5 @@ pub fn forward(
 
     // 4. Fused strided gate-first RMSNormGated(norm_before_gate=False, silu) -> flat `[1, T, H*Dv]` -> `wo`.
     const flat = try kernels.rmsNormGatedPostStrided(sc, y, gate_src, gate_col_offset, w.o_norm_f32, cfg.rms_norm_eps, act_dt);
-    return w.wo.forward(sc, if (caches.len == 1) flat else try sc.reshape(flat, &.{ sh[0], t, gate_dim }));
+    return w.wo.partial(sc, if (caches.len == 1) flat else try sc.reshape(flat, &.{ sh[0], t, gate_dim }), f32_parts);
 }

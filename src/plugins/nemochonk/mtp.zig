@@ -251,14 +251,14 @@ pub fn forwardRows(
     // NoPE DSA causal mask indexes the head's own KV cache length.
     for (caches, 0..) |cache, i| offsets[i] = @intCast(ops.len(cache, 0));
     const spec: config.BlockSpec = .{ .mixer = .dsa, .dsa_sharing = .full };
-    const attn_out = try dsa.forward(sc, &h.dsa_cfg, spec, &h.dsa_w, normed_attn, ops, caches, 0, offsets, topk, parts);
+    const attn_out = try dsa.forward(sc, &h.dsa_cfg, spec, &h.dsa_w, normed_attn, ops, caches, 0, offsets, topk, parts, false);
     if (trace) |tr| tr.attn_out = sc.out(attn_out);
 
     const x1 = try sc.add(x, attn_out);
     const normed_ffn = try sc.rms(x1, h.ffn_norm, cfg.rms_norm_eps);
     const ffn_out = switch (h.ffn) {
         .moe => |*mw| try moe.forwardMoe(sc, cfg, mw, shortcut_in orelse normed_ffn, normed_ffn),
-        .dense => |*df| try moe.forwardDense(sc, df, normed_ffn, cfg.activation_tanh_clamp_scale),
+        .dense => |*df| try moe.forwardDense(sc, df, normed_ffn, cfg.activation_tanh_clamp_scale, false),
         .none => unreachable,
     };
     if (trace) |tr| tr.ffn_out = sc.out(ffn_out);
@@ -270,6 +270,7 @@ pub fn forwardRows(
 
 fn loadHook(mp: *anyopaque, ctx: *const abi.LoadCtx) callconv(.c) Verdict {
     const m: *@import("plugin.zig").Model = @ptrCast(@alignCast(mp));
+    if (m.rank.active()) return Verdict.refuse(.unsupported, "MissingMtpWeight");
     if (m.mtp == null and ctx.weights != null) {
         m.mtp = MtpHead.load(ctx, &m.cfg) catch |e| return Verdict.named(.failed, @errorName(e));
     }

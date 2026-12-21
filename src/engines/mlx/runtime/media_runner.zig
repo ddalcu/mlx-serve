@@ -13,12 +13,17 @@ const testing = std.testing;
 
 const decodeShareBudgetNs = @import("../prefill_interleave.zig").decodeShareBudgetNs;
 const invalidateDecodeClocks = @import("../prefill_interleave.zig").invalidateDecodeClocks;
+const interleaveDecodeTick = @import("../prefill_interleave.zig").interleaveDecodeTick;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const ChatPassResult = @import("../step.zig").ChatPassResult;
 const chatPass = @import("../step.zig").chatPass;
 const GenRequest = @import("../../../host/gpu_thread/requests.zig").GenRequest;
 const MAX_MERGED_WEIGHT = @import("../../../host/gpu_thread/requests.zig").MAX_MERGED_WEIGHT;
+const takeMergeable = @import("../../../host/gpu_thread/requests.zig").takeMergeable;
 const scheduler_mod = @import("../scheduler.zig");
+const VisionEncodeRequest = @import("../media_encode.zig").VisionEncodeRequest;
+const runVisionEncode = @import("../media_encode.zig").runVisionEncode;
+const takeVisionLocked = @import("../media_encode.zig").takeVisionLocked;
 
 /// Chat's share of wall time while a media job runs: equal, so neither side starves.
 const GEN_CHAT_SHARE: f32 = 0.5;
@@ -30,9 +35,16 @@ const GenYield = struct {
     sch: *Scheduler,
     step_sw: io_util.Stopwatch,
     engaged: bool = false,
+    /// The job started inside a chat prefill's chunk boundary: that prefill is paused with its
+    /// state in `sch.prefilling` and `boundary_*`, which a full `chatPass` admission would
+    /// overwrite. Only the decoding streams tick; pending requests wait for the job.
+    decode_only: bool = false,
 
     fn pass(gy: *GenYield) ChatPassResult {
-        const r = chatPass(gy.sch, .yield);
+        const r = if (gy.decode_only)
+            (if (interleaveDecodeTick(gy.sch) > 0) ChatPassResult.ran else ChatPassResult.idle)
+        else
+            chatPass(gy.sch, .yield);
         if (r == .ran and !gy.engaged) {
             gy.engaged = true;
             log.debug("[gen-yield] engaged: chat runs between media steps\n", .{});
@@ -77,6 +89,69 @@ const GenYield = struct {
     }
 };
 
+/// Pop the head of `gen_queue` plus the jobs that merge with it into `batch`; 0 when none
+/// is queued. Caller holds `queue_mu`.
+pub fn takeGenBatchLocked(sch: *Scheduler, batch: *[MAX_MERGED_WEIGHT]*GenRequest) usize {
+    if (sch.gen_queue.items.len == 0) return 0;
+    batch[0] = sch.gen_queue.orderedRemove(0);
+    var n = takeMergeable(&sch.gen_queue, batch, 1);
+    const window_us = if (batch[0].merge) |m| m.window_us else 0;
+    if (window_us > 0 and n < batch.len) {
+        const deadline = (std.Io.Timeout{ .duration = .{
+            .raw = .fromMicroseconds(window_us),
+            .clock = .awake,
+        } }).toDeadline(sch.io);
+        while (!sch.shutdown.load(.acquire)) {
+            sch.queue_cond.waitTimeout(sch.io, &sch.queue_mu, deadline) catch break;
+            n = takeMergeable(&sch.gen_queue, batch, n);
+        }
+        n = takeMergeable(&sch.gen_queue, batch, n);
+    }
+    return n;
+}
+
+/// A chat prefill's chunk boundary is the only point the inference thread is free while it
+/// runs, so a queued media job starts here instead of after the whole prefill (minutes at
+/// 100K+ tokens). Not from inside a media job (it owns the thread; its own yields already
+/// serve chat) or a nested prefill, and not on CUDA, where chat beside a job is off.
+/// The prefill's partial KV stays resident for the job, and chat admits nothing new meanwhile
+/// (`GenYield.decode_only`), so no second prefill is sized against memory the paused one holds.
+pub fn runQueuedGenAtBoundary(sch: *Scheduler) void {
+    runQueuedGen(sch, runGenAtBoundary);
+}
+
+fn runQueuedGen(sch: *Scheduler, comptime runBatch: fn (*Scheduler, []*GenRequest) void) void {
+    if (sch.boundary_depth > 0 or media_progress.genYield().* != null or !genYieldEnabled(mlx.cudaAvailable())) return;
+    var batch: [MAX_MERGED_WEIGHT]*GenRequest = undefined;
+    var n: usize = 0;
+    {
+        sch.queue_mu.lockUncancelable(sch.io);
+        defer sch.queue_mu.unlock(sch.io);
+        n = takeGenBatchLocked(sch, &batch);
+    }
+    if (n > 0) runBatch(sch, batch[0..n]);
+}
+
+/// Encoder work (an image, a clip) queued behind a chat prefill runs at its chunk boundary too:
+/// the request that needs it is not submitted until it is done, so its own admission at a boundary
+/// never comes otherwise. FIFO, a few at a time, like the loop-top drain; not from a nested prefill
+/// or inside a media job, which run their own drain.
+pub fn runQueuedVisionAtBoundary(sch: *Scheduler) void {
+    runQueuedVision(sch, runVisionEncode);
+}
+
+fn runQueuedVision(sch: *Scheduler, comptime runOne: fn (*Scheduler, *VisionEncodeRequest) void) void {
+    if (sch.boundary_depth > 0 or media_progress.genYield().* != null) return;
+    var batch: [4]*VisionEncodeRequest = undefined;
+    var n: usize = 0;
+    {
+        sch.queue_mu.lockUncancelable(sch.io);
+        defer sch.queue_mu.unlock(sch.io);
+        n = takeVisionLocked(sch, &batch);
+    }
+    for (batch[0..n]) |req| runOne(sch, req);
+}
+
 /// Chat interleaves with media jobs except on CUDA, where a decode inside a job faulted the context.
 pub fn genYieldEnabled(cuda: bool) bool {
     return !cuda;
@@ -88,9 +163,18 @@ pub fn genYieldEnabled(cuda: bool) bool {
 /// and signal `done` so the conn thread in `runGeneration` wakes. Several
 /// merged jobs (`takeMergeable`) run as one `run_many` call.
 pub fn runGenRequests(sch: *Scheduler, reqs: []*GenRequest) void {
+    runGenRequestsIn(sch, reqs, false);
+}
+
+/// `runGenRequests` for a job started at a prefill's chunk boundary.
+fn runGenAtBoundary(sch: *Scheduler, reqs: []*GenRequest) void {
+    runGenRequestsIn(sch, reqs, true);
+}
+
+fn runGenRequestsIn(sch: *Scheduler, reqs: []*GenRequest, decode_only: bool) void {
     const req = reqs[0];
     req.model.gen_busy = true;
-    var gy = GenYield{ .sch = sch, .step_sw = io_util.Stopwatch.init(sch.io) };
+    var gy = GenYield{ .sch = sch, .step_sw = io_util.Stopwatch.init(sch.io), .decode_only = decode_only };
     const hook = gen_sse.Yield{ .ctx = &gy, .step = GenYield.step, .serve_until = GenYield.serveUntil, .wake = GenYield.wake };
     if (scheduler_mod.gen_yield_enabled) media_progress.genYield().* = &hook;
     // The whole estimated peak, though live memory already holds part of it: the side that
@@ -209,4 +293,76 @@ test "runGenJobs: a latch the job raised is dropped, one from before the job sta
 test "genYieldEnabled: off on CUDA, on elsewhere" {
     try std.testing.expect(!genYieldEnabled(true));
     try std.testing.expect(genYieldEnabled(false));
+}
+
+test "runQueuedGen: a queued job runs at a prefill chunk boundary, once, and never nested" {
+    const Fake = struct {
+        var ran: usize = 0;
+        fn run(_: *Scheduler, reqs: []*GenRequest) void {
+            ran += reqs.len;
+        }
+    };
+    var sch: Scheduler = undefined;
+    sch.allocator = testing.allocator;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.queue_cond = .init;
+    sch.shutdown = .init(false);
+    sch.gen_queue = .empty;
+    sch.boundary_depth = 0;
+    defer sch.gen_queue.deinit(testing.allocator);
+    var dummy: u8 = 0;
+    const noop = struct {
+        fn run(_: *anyopaque) void {}
+    };
+    const m: *model_registry_mod.LoadedModel = @ptrFromInt(0x1000);
+    var req: GenRequest = .{ .ctx = &dummy, .run = noop.run, .model = m };
+    try sch.gen_queue.append(testing.allocator, &req);
+
+    sch.boundary_depth = 1;
+    runQueuedGen(&sch, Fake.run);
+    try testing.expectEqual(@as(usize, 0), Fake.ran);
+    try testing.expectEqual(@as(usize, 1), sch.gen_queue.items.len);
+
+    sch.boundary_depth = 0;
+    runQueuedGen(&sch, Fake.run);
+    try testing.expectEqual(@as(usize, 1), Fake.ran);
+    try testing.expectEqual(@as(usize, 0), sch.gen_queue.items.len);
+
+    runQueuedGen(&sch, Fake.run);
+    try testing.expectEqual(@as(usize, 1), Fake.ran);
+}
+
+test "runQueuedVision: queued encodes run at a prefill chunk boundary, oldest first, never nested" {
+    const Fake = struct {
+        var order: [3]?*VisionEncodeRequest = .{ null, null, null };
+        var ran: usize = 0;
+        fn run(_: *Scheduler, req: *VisionEncodeRequest) void {
+            order[ran] = req;
+            ran += 1;
+        }
+    };
+    var sch: Scheduler = undefined;
+    sch.allocator = testing.allocator;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.boundary_depth = 0;
+    sch.vision_queue = .empty;
+    defer sch.vision_queue.deinit(testing.allocator);
+    var reqs: [3]VisionEncodeRequest = undefined;
+    for (&reqs) |*r| {
+        r.* = undefined;
+        try sch.vision_queue.append(testing.allocator, r);
+    }
+
+    sch.boundary_depth = 1;
+    runQueuedVision(&sch, Fake.run);
+    try testing.expectEqual(@as(usize, 0), Fake.ran);
+    try testing.expectEqual(@as(usize, 3), sch.vision_queue.items.len);
+
+    sch.boundary_depth = 0;
+    runQueuedVision(&sch, Fake.run);
+    try testing.expectEqual(@as(usize, 3), Fake.ran);
+    try testing.expectEqual(@as(usize, 0), sch.vision_queue.items.len);
+    for (&reqs, 0..) |*r, i| try testing.expectEqual(r, Fake.order[i].?);
 }

@@ -763,6 +763,29 @@ pub fn of(p: *const abi.Parsed) *const Config {
     return @ptrCast(@alignCast(p.private.?));
 }
 
+pub fn checkTensor(c: *const Config, size: u32) !void {
+    if (size < 2 or size > 8) return error.DistBadWorldSize;
+    if (c.tie_word_embeddings) return error.DistTiedHeadUnsupported;
+    if (c.quant.bits != 0) return error.DistQuantUnsupported;
+    if (c.vocab_size % size != 0) return error.DistShardUneven;
+    for (c.blocks[0..c.num_blocks]) |block| {
+        if (block.mixer == .dsa and c.num_key_value_heads != 1) return error.DistNeedsMqa;
+        const heads = if (block.mixer == .gdp) c.gdp_num_heads else c.num_attention_heads;
+        if (heads % size != 0) return error.DistShardUneven;
+        const width = switch (block.ffn) {
+            .none => continue,
+            .dense => c.intermediate_size,
+            .moe => c.moe_intermediate_size,
+        };
+        if (width % size != 0) return error.DistShardUneven;
+    }
+}
+
+pub fn supportsTensor(p: *const abi.Parsed, size: u32) callconv(.c) bool {
+    checkTensor(of(p), size) catch return false;
+    return true;
+}
+
 /// Per-block cache layout: GDP layers keep recurrent state (`.linear`); DSA layers cache `[K, k_idx]` in `k`
 /// (`k_dim = head_dim + index_head_dim` when `.full`, else `head_dim`) and `V` in `v` (`v_dim = head_dim`), NoPE.
 pub fn layout(p: *const abi.Parsed, span: ?*const abi.LayerSpan, out: [*]abi.LayerCache, cap: u32) callconv(.c) u32 {

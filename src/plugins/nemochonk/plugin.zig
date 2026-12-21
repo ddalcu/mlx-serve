@@ -13,6 +13,7 @@ const bf16_head = @import("../../sdk/blocks/linear/bf16_head_cuda.zig");
 const qmatmulBits = @import("../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
 const gatherQuantizedRows = @import("../../sdk/blocks/embedding.zig").gatherQuantizedRows;
 const spliceVisionRows = @import("../../sdk/vision/splice.zig").spliceVisionRows;
+const tp = @import("tp.zig");
 const wide = @import("wide_residual.zig");
 const weights_mod = @import("weights.zig");
 const gdp = @import("gdp.zig");
@@ -39,7 +40,21 @@ pub const table = abi.ModelTable{
     .weights = &.{ .keep_key = &weights_mod.keepKey },
     .spec = &.{ .trunk_weight = &trunkWeight, .head = &mtp.hooks },
     .shed_bytes = &shedBytes,
+    .dist = &.{
+        .plan = &@import("../../sdk/bases/span.zig").planByEngine,
+        .serve = &servePipeline,
+        .supports_tensor = &config.supportsTensor,
+        .supports_pipeline = &supportsPipeline,
+    },
 };
+
+fn supportsPipeline(_: *const abi.Parsed, _: u32) callconv(.c) bool {
+    return false;
+}
+
+fn servePipeline(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+    return .refuse(.unsupported, "nemochonk: pipeline unsupported");
+}
 
 const gpa = std.heap.c_allocator;
 const Verdict = abi.Verdict;
@@ -47,6 +62,7 @@ const Array = mlx.mlx_array;
 
 pub const Model = struct {
     cfg: config.Config,
+    rank: tp.Rank = .{},
     caps: abi.Caps,
     s: mlx.mlx_stream,
     w: weights_mod.TrunkWeights,
@@ -72,10 +88,17 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
 }
 
 pub fn loadModel(ctx: *const abi.LoadCtx) !*Model {
-    const cfg = config.of(ctx.parsed).*;
+    var cfg = config.of(ctx.parsed).*;
+    const rank = try tp.fromLoadCtx(ctx);
+    if (rank.active()) try config.checkTensor(&cfg, rank.world_size);
     const s: mlx.mlx_stream = .{ .ctx = ctx.stream.ctx };
-    var tw = try weights_mod.loadTrunk(ctx, &cfg);
+    var tw = try weights_mod.loadTrunk(ctx, &cfg, rank);
     errdefer tw.deinit();
+    // The host rechecks tensor support on the whole Parsed after load.
+    if (rank.active()) {
+        if (cfg.gdpLayerCount() > 0) cfg.gdp_num_heads /= rank.world_size;
+        if (cfg.dsaLayerCount() > 0) cfg.num_attention_heads /= rank.world_size;
+    }
 
     // Prepare transposed dense LM head view when not taking the fused BF16->FP32 Metal kernel path
     // (avoids allocating a 3.22 GB FP32 copy of `[262144, 3072]` BF16 weights on Nano 95B GPU loads).
@@ -101,14 +124,14 @@ pub fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     };
     if (cfg.unemb_logits_in_fp32) try f32HeadScales(&tw, s);
 
-    var vt = try vision.VisionTower.load(ctx, &cfg);
+    var vt = if (rank.active()) null else try vision.VisionTower.load(ctx, &cfg);
     errdefer if (vt) |*v| v.deinit();
 
-    var mh = try mtp.MtpHead.load(ctx, &cfg);
+    var mh = if (rank.active()) null else try mtp.MtpHead.load(ctx, &cfg);
     errdefer if (mh) |*h| h.deinit();
 
     const m = try gpa.create(Model);
-    m.* = .{ .cfg = cfg, .caps = ctx.parsed.caps, .s = s, .w = tw, .lm_head_t = lm_head_t, .vision = vt, .mtp = mh };
+    m.* = .{ .cfg = cfg, .rank = rank, .caps = ctx.parsed.caps, .s = s, .w = tw, .lm_head_t = lm_head_t, .vision = vt, .mtp = mh };
     return m;
 }
 
@@ -125,6 +148,7 @@ fn shedBytes(mp: *anyopaque) callconv(.c) u64 {
 
 fn trunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *quant_abi.Weight) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
+    if (m.rank.active()) return Verdict.refuse(.unsupported, "nemochonk tensor: drafters unsupported");
     const l = switch (which) {
         .embed => &m.w.embed,
         .head => &m.w.lm_head,
@@ -210,6 +234,7 @@ pub fn forwardRows(
         const spliced = try spliceVisionRows(sc.out(emb), ids, media_3d, img_id, 0, 0, media_offset, sc.s);
         emb = try sc.keep(spliced);
     }
+    const f32_parts = tp.f32Parts(m.rank, emb);
     var r_streams = try wide.initStreams(sc, emb, cfg.num_residual_streams, cfg.residual_in_fp32);
 
     var stack_parts: [64]Array = undefined;
@@ -235,10 +260,11 @@ pub fn forwardRows(
         };
 
         // 2. Mixer (GDP or DSA Sparse MQA).
-        const mixer_out = switch (blk.mixer) {
-            .gdp => |*gw| try gdp.forward(sc, cfg, gw, mixer_in, ops, caches, li, capture_verify, parts),
-            .dsa => |*dw| try dsa.forward(sc, cfg, spec, dw, mixer_in, ops, caches, li, positions, topk, parts),
+        const partial = switch (blk.mixer) {
+            .gdp => |*gw| try gdp.forward(sc, cfg, gw, mixer_in, ops, caches, li, capture_verify, parts, f32_parts),
+            .dsa => |*dw| try dsa.forward(sc, cfg, spec, dw, mixer_in, ops, caches, li, positions, topk, parts, f32_parts),
         };
+        const mixer_out = try tp.sum(m.rank, sc, partial, if (f32_parts) mixer_in else null);
         if (trace) |tr| if (bi < tr.mixer_outs.len) {
             tr.mixer_outs[bi] = sc.out(mixer_out);
         };
@@ -251,7 +277,8 @@ pub fn forwardRows(
             .none => {},
             .dense => |*df| {
                 const ffn_in = try wide.readNormed(sc, r_streams, &blk.ffn_conn.readout, blk.ffn_norm, cfg.rms_norm_eps);
-                const ffn_out = try moe.forwardDense(sc, df, ffn_in, cfg.activation_tanh_clamp_scale);
+                const dense = try moe.forwardDense(sc, df, ffn_in, cfg.activation_tanh_clamp_scale, f32_parts);
+                const ffn_out = try tp.sum(m.rank, sc, dense, if (f32_parts) ffn_in else null);
                 if (trace) |tr| if (bi < tr.ffn_outs.len) {
                     tr.ffn_outs[bi] = sc.out(ffn_out);
                 };
@@ -259,7 +286,7 @@ pub fn forwardRows(
             },
             .moe => |*mw| {
                 const ffn_in = try wide.readNormed(sc, r_streams, &blk.ffn_conn.readout, blk.ffn_norm, cfg.rms_norm_eps);
-                const ffn_out = try moe.forwardMoe(sc, cfg, mw, shortcut_in.?, ffn_in);
+                const ffn_out = try moe.forwardMoeRank(sc, cfg, mw, shortcut_in.?, ffn_in, m.rank);
                 if (trace) |tr| if (bi < tr.ffn_outs.len) {
                     tr.ffn_outs[bi] = sc.out(ffn_out);
                 };
@@ -292,6 +319,11 @@ pub fn forwardRows(
 
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
+    if (m.rank.active()) {
+        if (f.mode == .verify or (f.mode == .batched_rows and f.rows > 1)) return Verdict.refuse(.unsupported, "nemochonk tensor: verify unsupported");
+        if (f.caches.len > 1 or f.slots.len > 1) return Verdict.refuse(.unsupported, "nemochonk tensor: multiple slots unsupported");
+        if (f.media.ctx != null) return Verdict.refuse(.unsupported, "nemochonk tensor: media unsupported");
+    }
     if (!abi.declaresMode(m.caps, f.mode)) return Verdict.refuse(.unsupported, "nemochonk: forward mode not declared");
     if (f.capture_layers.len > 0) return Verdict.refuse(.unsupported, "nemochonk: no layer capture");
     const ops = f.cache_ops orelse return Verdict.refuse(.failed, "nemochonk: cache_ops required");
@@ -340,13 +372,13 @@ fn runForward(m: *const Model, f: *const abi.Forward, ops: *const abi.CacheOps, 
     if (f.logits != .none) {
         const selected = if (f.logits == .last_row and rows > 1) try sc.slice(hidden, 1, rows - 1, rows) else hidden;
         const logits = try projectLmHead(&sc, m, try sc.reshape(selected, &.{ -1, hidden_dim }));
-        out.logits = .{ .ctx = sc.out(logits).ctx };
+        out.logits = .{ .ctx = sc.out(try tp.gather(m.rank, &sc, logits)).ctx };
     }
-    if (f.want_hidden) out.hidden = .{ .ctx = sc.out(hidden).ctx };
+    if (f.want_hidden or (m.rank.rank != 0 and f.logits == .none)) out.hidden = .{ .ctx = sc.out(hidden).ctx };
 }
 
 /// Tiny synthetic consolidated NemoChonk pack for the plugin conformance suite:
-/// `hybrid_layer_pattern = "M-*E"` (2 blocks: GDP + Dense, DSA(full) + Shortcut Latent MoE with MXFP4 experts).
+/// `hybrid_layer_pattern = "M-*E"` (2 blocks: GDP + Dense, DSA(full) + Shortcut Latent MoE with dense experts).
 pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
     return fixtureReps(a, 1);
 }
@@ -354,25 +386,39 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
 /// The conformance pack's pattern repeated `reps` times: a deep stack makes the blocks a forward
 /// pins between its eval boundaries dominate that forward's peak.
 pub fn fixtureReps(a: std.mem.Allocator, reps: u32) !sdk.fixture.Fixture {
-    const t = try fixtureTensorsReps(a, reps);
+    return fixtureWith(a, reps, .dense);
+}
+
+pub const FixtureFormat = enum { dense, mxfp4, bf16_mxfp4 };
+
+pub fn fixtureWith(a: std.mem.Allocator, reps: u32, comptime format: FixtureFormat) !sdk.fixture.Fixture {
+    const mxfp4 = format != .dense;
+    const t = try fixtureTensorsReps(a, reps, mxfp4);
+    if (format == .bf16_mxfp4) for (t.list.items) |*e| {
+        if (e.dtype != .F32) continue;
+        const words = try a.alloc(u16, e.bytes.len / 4);
+        for (words, std.mem.bytesAsSlice(f32, e.bytes)) |*w, v| w.* = @import("../../sdk/testing/kernel_contract/spec.zig").toBf16(v);
+        e.dtype = .BF16;
+        e.bytes = std.mem.sliceAsBytes(words);
+    };
     return .{ .files = try a.dupe(sdk.fixture.File, &.{
-        .{ .name = "config.json", .bytes = try fixtureConfig(a, reps) },
+        .{ .name = "config.json", .bytes = try fixtureConfigFor(a, reps, mxfp4) },
         .{ .name = "model.safetensors", .bytes = try t.bytes() },
     }) };
 }
 
 /// The conformance pack's tensors, in Mistral's consolidated layout.
 pub fn fixtureTensors(a: std.mem.Allocator) !sdk.tensors.Tensors {
-    return fixtureTensorsReps(a, 1);
+    return fixtureTensorsReps(a, 1, false);
 }
 
-fn fixtureTensorsReps(a: std.mem.Allocator, reps: u32) !sdk.tensors.Tensors {
+fn fixtureTensorsReps(a: std.mem.Allocator, reps: u32, comptime mxfp4: bool) !sdk.tensors.Tensors {
     const V = 64;
     const H = 64;
     const INTER = 128;
-    const N_HEADS = 2;
+    const N_HEADS = if (mxfp4) 4 else 2;
     const HD = 32;
-    const GDP_H = 2;
+    const GDP_H = N_HEADS;
     const GDP_DK = 32;
     const GDP_DV = 16;
     const KHH = 3;
@@ -380,7 +426,7 @@ fn fixtureTensorsReps(a: std.mem.Allocator, reps: u32) !sdk.tensors.Tensors {
     const IDX_H = 2;
     const IDX_D = 32;
     const E = 4;
-    const MOE_INTER = 32;
+    const MOE_INTER = if (mxfp4) 128 else 32;
     const LATENT = 32;
     const S = 3;
 
@@ -451,6 +497,17 @@ fn fixtureTensorsReps(a: std.mem.Allocator, reps: u32) !sdk.tensors.Tensors {
         try t.rand("layers.{d}.shared_experts.w1.weight", .{li_dsa}, &.{ MOE_INTER, H }, .F32, 0.1);
         try t.rand("layers.{d}.shared_experts.w2.weight", .{li_dsa}, &.{ H, MOE_INTER }, .F32, 0.1);
         for (0..E) |e| {
+            if (mxfp4) {
+                inline for (.{ "w1", "w2" }, .{ MOE_INTER, LATENT }, .{ LATENT, MOE_INTER }) |name, rows, cols| {
+                    const words = try a.alloc(u8, rows * cols / 2);
+                    t.prng.random().bytes(words);
+                    const scales = try a.alloc(u8, rows * cols / 32);
+                    for (scales) |*v| v.* = t.prng.random().intRangeAtMost(u8, 120, 123);
+                    try t.put("layers.{d}.experts.{d}." ++ name ++ ".weight", .{ li_dsa, e }, .U8, &.{ rows, cols / 2 }, words);
+                    try t.put("layers.{d}.experts.{d}." ++ name ++ ".weight_scale", .{ li_dsa, e }, .U8, &.{ rows, cols / 32 }, scales);
+                }
+                continue;
+            }
             try t.rand("layers.{d}.experts.{d}.w1.weight", .{ li_dsa, e }, &.{ MOE_INTER, LATENT }, .F32, 0.1);
             try t.rand("layers.{d}.experts.{d}.w2.weight", .{ li_dsa, e }, &.{ LATENT, MOE_INTER }, .F32, 0.1);
         }
@@ -462,6 +519,11 @@ fn fixtureTensorsReps(a: std.mem.Allocator, reps: u32) !sdk.tensors.Tensors {
 /// The fixture config with `hybrid_layer_pattern = "M-*E"` and its indexer sharing repeated
 /// `reps` times (`n_layers = 4 * reps`).
 pub fn fixtureConfig(a: std.mem.Allocator, reps: u32) ![]const u8 {
+    return fixtureConfigFor(a, reps, false);
+}
+
+fn fixtureConfigFor(a: std.mem.Allocator, reps: u32, comptime mxfp4: bool) ![]const u8 {
+    const heads = if (mxfp4) 4 else 2;
     var pattern: std.ArrayList(u8) = .empty;
     defer pattern.deinit(a);
     var sharing: std.ArrayList(u8) = .empty;
@@ -473,14 +535,14 @@ pub fn fixtureConfig(a: std.mem.Allocator, reps: u32) ![]const u8 {
     }
     return std.fmt.allocPrint(a,
         \\{{"model_type":"mistral_large5","dim":64,"hidden_dim":128,"n_layers":{d},"vocab_size":64,
-        \\"n_heads":2,"n_kv_heads":1,"head_dim":32,"norm_eps":1e-5,"max_position_embeddings":4096,
+        \\"n_heads":{d},"n_kv_heads":1,"head_dim":32,"norm_eps":1e-5,"max_position_embeddings":4096,
         \\"tied_embeddings":false,"nope":"nope","layer_naming_convention":"megatron","ffn_type":"squared_relu",
         \\"squared_relu_tanh_clamp_scale":16.0,"unemb_logits_in_fp32":true,"hybrid_layer_pattern":"{s}",
-        \\"gdp":{{"n_qk_heads":2,"n_v_heads":2,"qk_head_dim":32,"v_head_dim":16,"conv_kernel_size":4,"num_householder":3,"output_gate":"mamba2","decay":{{"activation":"softplus","lower_bound":null}}}},
+        \\"gdp":{{"n_qk_heads":{d},"n_v_heads":{d},"qk_head_dim":32,"v_head_dim":16,"conv_kernel_size":4,"num_householder":3,"output_gate":"mamba2","decay":{{"activation":"softplus","lower_bound":null}}}},
         \\"dsa":{{"topk":4,"n_heads":2,"head_dim":32,"norm_eps":1e-6,"sharing":"{s}"}},
-        \\"moe":{{"num_experts":4,"num_experts_per_tok":2,"expert_hidden_dim":32,"expert_latent_dim":32,"num_shared_experts":1,"routed_scale":3.16,"renorm_strategy":"NORMALIZED_SIGMOID","use_load_balancing_bias":true,"router_bias_space":"score","shortcut_moe_pos1":true,"expert_latent_rms_norm":true}},
+        \\"moe":{{"num_experts":4,"num_experts_per_tok":2,"expert_hidden_dim":{d},"expert_latent_dim":32,"num_shared_experts":1,"routed_scale":3.16,"renorm_strategy":"NORMALIZED_SIGMOID","use_load_balancing_bias":true,"router_bias_space":"score","shortcut_moe_pos1":true,"expert_latent_rms_norm":true}},
         \\"residual":{{"wide_residual":{{"num_residuals":3,"retention":{{"max_forget":0.1}}}}}}}}
-    , .{ 4 * reps, pattern.items, sharing.items });
+    , .{ 4 * reps, heads, pattern.items, heads, heads, sharing.items, if (mxfp4) 128 else 32 });
 }
 
 // ── tests ──
