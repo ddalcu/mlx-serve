@@ -222,7 +222,7 @@ fn streamedParity(n_experts: u32, fp4: bool) !void {
         // Streamed: every expert's row (all reads land in the prompt rows), then 3 rows a layer (misses through the
         // other banks every call); each with the compiled stretches and without.
         for ([_]?u32{ null, 3 }) |rows| {
-            var sw = try streamed_w.Streamed.openPack(testing.allocator, dir, s, rows);
+            var sw = try streamed_w.Streamed.openPack(testing.allocator, dir, s, rows, false);
             defer sw.close();
             resident.m.streamed = sw.routedSource();
             defer resident.m.streamed = null;

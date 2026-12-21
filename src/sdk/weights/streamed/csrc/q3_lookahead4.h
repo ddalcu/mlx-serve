@@ -59,7 +59,7 @@ int q3ld_start(int32_t nw, const uint64_t *staging_ptrs, int64_t sbytes, int64_t
 int q3ld_submit(int32_t fd, int64_t file_size, int64_t deadline, int32_t n, int32_t ngu, int32_t ndown,
                 const int64_t *offsets, const uint64_t *const *rows, const int64_t *lens, int64_t first);
 /* q3ld_submit's jobs with each record's part c read from its own file: fds / sizes / offsets[i * (ngu + ndown) + c].
- * No speculative claim, no pre-range bind. */
+ * Claims matching scatter speculative records; no pre-range bind. */
 int q3ld_submit_scatter(int32_t n, int32_t ngu, int32_t ndown, const int32_t *fds, const int64_t *sizes,
                         const int64_t *offsets, const uint64_t *const *rows, const int64_t *lens, int64_t first);
 /* The submit whose first ticket is `first`, while no worker has started it, leaves the queue unread: every range job of
@@ -73,6 +73,10 @@ int32_t q3ld_spec_step(int32_t fd, int64_t file_size, int64_t cur, int32_t n, co
 int32_t q3ld_spec_step_len(int32_t fd, int64_t file_size, int64_t cur, int32_t n, const int64_t *bases, int64_t len);
 int32_t q3ld_spec_step_lens(int32_t fd, int64_t file_size, int64_t cur, int32_t n, const int64_t *bases,
                              const int64_t *lens);
+/* Scatter speculative step: settle unclaimed records with tag <= cur, then queue n scatter records of nc components
+ * each (fds/sizes/offsets[k * nc + c], lens[c]) tagged cur + 1. Queued count, -1 off / not running / invalid args. */
+int32_t q3ld_spec_step_scatter(int64_t cur, int32_t n, int32_t nc, const int32_t *fds, const int64_t *sizes,
+                               const int64_t *offsets, const int64_t *lens);
 int32_t q3ld_spec_stepn(int32_t fd, int64_t file_size, int64_t cur, int32_t nh, const int32_t *nval,
                         const int64_t *val, const int32_t *nissue, const int64_t *iss);
 int32_t q3ld_spec_state(int64_t *out);      /* 11 words per slot x MAX_SPEC; returns the slot count */
