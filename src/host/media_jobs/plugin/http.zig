@@ -799,7 +799,7 @@ test "plugin arm: a refused load keeps the plugin's own error name; a diarizer r
     try testing.expectEqualSlices(f32, &probs, r.probs);
 }
 
-test "plugin arm: memory refusals and OOMs emit typed out_of_memory on HTTP and SSE, while unsupported and lost GPU do not" {
+test "plugin arm: memory refusals and OOMs emit typed out_of_memory on HTTP and SSE, while unsupported and lost GPU do not; only a 503 asks for a retry" {
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -812,6 +812,7 @@ test "plugin arm: memory refusals and OOMs emit typed out_of_memory on HTTP and 
     defer a.free(too_large);
     try testing.expect(std.mem.startsWith(u8, too_large, "HTTP/1.1 400 "));
     try testing.expect(std.mem.indexOf(u8, too_large, "\"type\":\"out_of_memory\"") != null);
+    try testing.expect(std.mem.indexOf(u8, too_large, "\r\nRetry-After: 1\r\n") == null);
 
     // Unsupported stays untyped HTTP 400.
     const unsupported = try capture(a, imageRoute, .{ a, "{\"bad\":1,\"stream\":true}", e });
@@ -824,11 +825,13 @@ test "plugin arm: memory refusals and OOMs emit typed out_of_memory on HTTP and 
     defer a.free(oom_http);
     try testing.expect(std.mem.startsWith(u8, oom_http, "HTTP/1.1 503 "));
     try testing.expect(std.mem.indexOf(u8, oom_http, "\"type\":\"out_of_memory\"") != null);
+    try testing.expect(std.mem.indexOf(u8, oom_http, "\r\nRetry-After: 1\r\n") != null);
 
     const oom_sse = try capture(a, imageRoute, .{ a, "{\"oom\":1,\"stream\":true}", e });
     defer a.free(oom_sse);
     try testing.expect(std.mem.indexOf(u8, oom_sse, "Content-Type: text/event-stream") != null);
     try testing.expect(std.mem.indexOf(u8, oom_sse, "\"type\":\"error\",\"code\":\"out_of_memory\"") != null);
+    try testing.expect(std.mem.indexOf(u8, oom_sse, "\r\nRetry-After: 1\r\n") == null);
 
     // A lost GPU context is never classified as out_of_memory (unloading models cannot fix it).
     var stale: [512]u8 = undefined;
@@ -840,6 +843,7 @@ test "plugin arm: memory refusals and OOMs emit typed out_of_memory on HTTP and 
     defer a.free(lost);
     try testing.expect(std.mem.startsWith(u8, lost, "HTTP/1.1 503 "));
     try testing.expect(std.mem.indexOf(u8, lost, "out_of_memory") == null);
+    try testing.expect(std.mem.indexOf(u8, lost, "\r\nRetry-After: 1\r\n") == null);
 
     // Busy LoRA set_loras answers 503 out_of_memory (untyped 503 when GPU is lost); other errors stay 400.
     const LoraHook = struct {
@@ -859,12 +863,14 @@ test "plugin arm: memory refusals and OOMs emit typed out_of_memory on HTTP and 
     defer a.free(lora_lost);
     try testing.expect(std.mem.startsWith(u8, lora_lost, "HTTP/1.1 503 "));
     try testing.expect(std.mem.indexOf(u8, lora_lost, "out_of_memory") == null);
+    try testing.expect(std.mem.indexOf(u8, lora_lost, "\r\nRetry-After: 1\r\n") == null);
 
     mlx.resetGpuContextLostForTest();
     const lora_busy = try capture(a, imageRoute, .{ a, "{\"lora_path\":\"/tmp/a.safetensors\"}", le });
     defer a.free(lora_busy);
     try testing.expect(std.mem.startsWith(u8, lora_busy, "HTTP/1.1 503 "));
     try testing.expect(std.mem.indexOf(u8, lora_busy, "\"type\":\"out_of_memory\"") != null);
+    try testing.expect(std.mem.indexOf(u8, lora_busy, "\r\nRetry-After: 1\r\n") != null);
 
     LoraHook.code = .unsupported;
     const lora_bad = try capture(a, imageRoute, .{ a, "{\"lora_path\":\"/tmp/a.safetensors\"}", le });
