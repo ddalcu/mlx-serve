@@ -157,6 +157,7 @@ pub const DflashConfig = struct {
 /// be present — `model_type` (`*_assistant`) is only the discovery-level
 /// "this is a drafter" signal, never the DFlash detection.
 pub const isDflashConfigJson = dflash_contract.isDflashConfigJson;
+pub const isDspine2ConfigJson = dflash_contract.isDspine2ConfigJson;
 
 /// The object holding the DFlash contract triple: DFlash2 checkpoints nest it
 /// under `dflash_config`, v1 assistants declare it at the root. Null when
@@ -190,6 +191,18 @@ pub fn probeIsDflash(io: std.Io, allocator: std.mem.Allocator, model_dir: []cons
     defer parsed.deinit();
     if (parsed.value != .object) return false;
     return isDflashConfigJson(parsed.value.object);
+}
+
+/// Read `<dir>/config.json` and answer whether it is a DSpine2 assistant.
+/// A DSpine2 config also satisfies `probeIsDflash`, so callers that must
+/// not misroute it into the DFlash loader probe this first.
+pub fn probeIsDspine2(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) bool {
+    const content = readConfigFile(io, allocator, model_dir) catch return false;
+    defer allocator.free(content);
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    return isDspine2ConfigJson(parsed.value.object);
 }
 
 fn readConfigFile(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) ![]u8 {
