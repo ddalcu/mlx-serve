@@ -6,10 +6,10 @@
 //! - `clampedRelu2` / `rmsNormGatedPostStrided`: fused Clamped-ReLU² and strided multi-SG gate-first RMSNormGated
 //! - `lmHeadBf16F32`: BF16-weight -> FP32-logits GEMV / small-GEMM directly on row-major `[V, K]` BF16 weights.
 //!
-//! Every entry point dispatches its Metal kernel on Apple Silicon GPU streams when geometry qualifies, and
-//! falls back to exact MLX ops on non-Metal / CPU streams or unaligned shapes.
+//! The expert activation and wide residuals also dispatch on CUDA. Unsupported streams and shapes use MLX ops.
 
 const std = @import("std");
+const fusion = @import("fusion_cuda.zig");
 const device = @import("../../mlx/device.zig");
 const KernelCfgCache = @import("../../mlx/kernel_cache.zig").KernelCfgCache;
 const mlx = @import("../../mlx/ffi.zig");
@@ -1512,7 +1512,6 @@ pub fn wideReadRms(sc: *Scope, r_streams: Array, w_r: Array, norm_w: Array, eps:
     const t = sh[1];
     const s_cnt = sh[2];
     const h = sh[3];
-    const r_dt = mlx.mlx_array_dtype(r_streams);
     const out_dt = mlx.mlx_array_dtype(norm_w);
 
     if (useMetal(sc.s) and s_cnt >= 1 and s_cnt <= 16 and h >= 1 and h <= 16384 and b * t > 0) {
@@ -1546,6 +1545,13 @@ pub fn wideReadRms(sc: *Scope, r_streams: Array, w_r: Array, norm_w: Array, eps:
         return sc.res(mlx.mlx_vector_array_get(&raw, ov, 0), &raw);
     }
 
+    if (try fusion.read(sc, r_streams, w_r, norm_w, eps)) |out| return out;
+    return wideReadOps(sc, r_streams, w_r, norm_w, eps);
+}
+
+fn wideReadOps(sc: *Scope, r_streams: Array, w_r: Array, norm_w: Array, eps: f32) !Array {
+    const r_dt = mlx.mlx_array_dtype(r_streams);
+    const out_dt = mlx.mlx_array_dtype(norm_w);
     const r_f32 = if (r_dt == .float32) r_streams else try sc.astype(r_streams, .float32);
     const weighted = try sc.mul(r_f32, w_r);
     var summed = mlx.mlx_array_new();
@@ -1618,6 +1624,12 @@ pub fn wideWrite(sc: *Scope, r_streams: Array, u: Array, ret: Array, w_w: Array)
         return sc.res(mlx.mlx_vector_array_get(&raw, ov, 0), &raw);
     }
 
+    if (try fusion.write(sc, r_streams, u, ret, w_w)) |out| return out;
+    return wideWriteOps(sc, r_streams, u, ret, w_w);
+}
+
+fn wideWriteOps(sc: *Scope, r_streams: Array, u: Array, ret: Array, w_w: Array) !Array {
+    const r_dt = mlx.mlx_array_dtype(r_streams);
     const r_f32 = if (r_dt == .float32) r_streams else try sc.astype(r_streams, .float32);
     const u_f32 = if (mlx.mlx_array_dtype(u) == .float32) u else try sc.astype(u, .float32);
     var u_exp_raw = mlx.mlx_array_new();
@@ -1701,6 +1713,11 @@ pub fn clampedRelu2(sc: *Scope, z: Array, clamp_scale: f32, out_dt: mlx.mlx_dtyp
         return sc.res(mlx.mlx_vector_array_get(&raw, ov, 0), &raw);
     }
 
+    if (try fusion.activation(sc, z, clamp_scale, out_dt)) |out| return out;
+    return clampedRelu2Ops(sc, z, clamp_scale, out_dt);
+}
+
+fn clampedRelu2Ops(sc: *Scope, z: Array, clamp_scale: f32, out_dt: mlx.mlx_dtype) !Array {
     const zf = if (mlx.mlx_array_dtype(z) == .float32) z else try sc.astype(z, .float32);
     const scaled = try sc.mulS(zf, 1.0 / clamp_scale);
     const clamped = try sc.mulS(try sc.tanh(scaled), clamp_scale);
@@ -2767,4 +2784,109 @@ test "nemochonk GDP: Nano dual-die 2048 chunk spans at least 80 threadgroups" {
     try testing.expect(24 * @divExact(@as(c_int, 64), gdpBlockRows(2048, 24, 64, ultra)) >= 80);
     try testing.expectEqual(32, gdpBlockRows(4096, 24, 64, ultra));
     try testing.expectEqual(32, gdpBlockRows(2048, 24, 64, .{ .gen = 17 }));
+}
+
+test "nemochonk CUDA: the activation and residuals pin no full-size intermediates" {
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(testing.allocator, s);
+    defer sc.deinit();
+
+    const z = try sc.zeros(&.{ 4, 10, 4096 }, .bfloat16);
+    const r = try sc.zeros(&.{ 1, 4, 3, 3072 }, .bfloat16);
+    const w = try sc.zeros(&.{ 1, 1, 3, 1 }, .float32);
+    const norm = try sc.zeros(&.{3072}, .bfloat16);
+    const start = sc.items.items.len;
+    const act = try clampedRelu2(&sc, z, 16, .bfloat16);
+    const x = try wideReadRms(&sc, r, w, norm, 1e-5);
+    const next = try wideWrite(&sc, r, x, w, w);
+    try mlx.check(mlx.mlx_array_eval(act));
+    try mlx.check(mlx.mlx_array_eval(next));
+
+    // The forward scope keeps each intermediate alive until the next eval boundary.
+    for (sc.items.items[start..]) |a| {
+        if (a.ctx == act.ctx or a.ctx == x.ctx or a.ctx == next.ctx) continue;
+        try testing.expect(mlx.mlx_array_size(a) < mlx.mlx_array_size(x));
+    }
+}
+
+fn expectSameBits(want: Array, got: Array) !void {
+    try testing.expectEqualSlices(c_int, mlx.getShape(want), mlx.getShape(got));
+    try testing.expectEqual(mlx.mlx_array_dtype(want), mlx.mlx_array_dtype(got));
+    try mlx.check(mlx.mlx_array_eval(want));
+    try mlx.check(mlx.mlx_array_eval(got));
+    const n = mlx.mlx_array_size(want);
+    switch (mlx.mlx_array_dtype(want)) {
+        .bfloat16 => try testing.expectEqualSlices(u16, mlx.mlx_array_data_bfloat16(want).?[0..n], mlx.mlx_array_data_bfloat16(got).?[0..n]),
+        .float32 => try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(mlx.mlx_array_data_float32(want).?[0..n]), std.mem.sliceAsBytes(mlx.mlx_array_data_float32(got).?[0..n])),
+        else => unreachable,
+    }
+}
+
+test "nemochonk CUDA: clamped ReLU squared keeps the clamp and square rounding points" {
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(testing.allocator, s);
+    defer sc.deinit();
+
+    const n = 1 << 16;
+    const words = try testing.allocator.alloc(u16, n);
+    defer testing.allocator.free(words);
+    for (words, 0..) |*w, i| w.* = @intCast(i);
+    const all = try sc.keep(mlx.mlx_array_new_data(words.ptr, &.{n}, 1, .bfloat16));
+    const tail = try randF32(testing.allocator, 42, 3 * 257, 32);
+    defer testing.allocator.free(tail);
+    const z = try sc.keep(mlx.mlx_array_new_data(tail.ptr, &.{ 1, 3, 257 }, 3, .float32));
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dt| {
+        try expectSameBits(try clampedRelu2Ops(&sc, all, 16, dt), (try fusion.activation(&sc, all, 16, dt)).?);
+        try expectSameBits(try clampedRelu2Ops(&sc, z, 7, dt), (try fusion.activation(&sc, z, 7, dt)).?);
+    }
+}
+
+test "nemochonk CUDA: wide read RMS and write keep the stream order and separate products" {
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const a = testing.allocator;
+    {
+        var sc = Scope.init(a, s);
+        defer sc.deinit();
+        const zeros: [512]f32 = @splat(-0.0);
+        const ones: [512]f32 = @splat(1);
+        const r = try sc.keep(mlx.mlx_array_new_data(&zeros, &.{ 1, 1, 1, 512 }, 4, .float32));
+        const w = try sc.keep(mlx.mlx_array_new_data(&ones, &.{ 1, 1, 1, 1 }, 4, .float32));
+        const norm = try sc.keep(mlx.mlx_array_new_data(&ones, &.{512}, 1, .float32));
+        try expectSameBits(try wideReadOps(&sc, r, w, norm, 1e-5), try wideReadRms(&sc, r, w, norm, 1e-5));
+    }
+    for ([_]c_int{ 1, 4, 33 }) |rows| {
+        for ([_]c_int{ 512, 3072, 5632 }) |h| {
+            var sc = Scope.init(a, s);
+            defer sc.deinit();
+            const r_buf = try randF32(a, 123, @intCast(rows * 3 * h), 3);
+            defer a.free(r_buf);
+            const u_buf = try randF32(a, 456, @intCast(rows * h), 1);
+            defer a.free(u_buf);
+            const r32 = try sc.keep(mlx.mlx_array_new_data(r_buf.ptr, &.{ 1, rows, 3, h }, 4, .float32));
+            const u32_in = try sc.keep(mlx.mlx_array_new_data(u_buf.ptr, &.{ 1, rows, h }, 3, .float32));
+            const norm32 = try sc.keep(mlx.mlx_array_new_data(u_buf.ptr, &.{h}, 1, .float32));
+            const norm = try sc.astype(norm32, .bfloat16);
+            const w = try sc.keep(mlx.mlx_array_new_data(&[_]f32{ 0.31, 0.52, 0.77 }, &.{ 1, 1, 3, 1 }, 4, .float32));
+            const ret = try sc.keep(mlx.mlx_array_new_data(&[_]f32{ 0.991, 0.985, 0.998 }, &.{ 1, 1, 3, 1 }, 4, .float32));
+            for ([_]Array{ try sc.astype(r32, .bfloat16), r32 }) |r| {
+                try expectSameBits(try wideReadOps(&sc, r, w, norm, 1e-5), (try fusion.read(&sc, r, w, norm, 1e-5)).?);
+                const read32 = try fusion.read(&sc, r, w, norm32, 1e-5);
+                if (h <= 4096) {
+                    try expectSameBits(try wideReadOps(&sc, r, w, norm32, 1e-5), read32.?);
+                } else {
+                    try testing.expect(read32 == null);
+                    try expectSameBits(try wideReadOps(&sc, r, w, norm32, 1e-5), try wideReadRms(&sc, r, w, norm32, 1e-5));
+                }
+                for ([_]Array{ try sc.astype(u32_in, .bfloat16), u32_in }) |u| {
+                    try expectSameBits(try wideWriteOps(&sc, r, u, ret, w), (try fusion.write(&sc, r, u, ret, w)).?);
+                }
+            }
+        }
+    }
 }

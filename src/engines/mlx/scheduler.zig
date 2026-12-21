@@ -1160,6 +1160,19 @@ pub fn unloadModelOnlyIfIdle(self: *Scheduler, id_or_empty: []const u8) !void {
 }
 
 fn unloadModelImpl(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64, refuse_busy: bool) !void {
+    try unloadEntry(self, id_or_empty, idle_window_ms, refuse_busy);
+    // The aligner and diarizer a transcription loaded take no slot, so only this frees them.
+    self.registry.refreshKeepResident();
+    while (orphanCompanion(self)) |id| unloadEntry(self, id, 0, true) catch break;
+}
+
+fn orphanCompanion(self: *Scheduler) ?[]const u8 {
+    self.registry.mutex.lockUncancelable(self.io);
+    defer self.registry.mutex.unlock(self.io);
+    return (self.registry.pickOrphanCompanionLocked() orelse return null).id;
+}
+
+fn unloadEntry(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64, refuse_busy: bool) !void {
     const entry = try self.registry.resolveEntry(id_or_empty);
     if (idle_window_ms != null) self.registry.refreshKeepResident(); // `idleEvictable` below reads the pin
     {
@@ -1338,7 +1351,8 @@ pub fn batchVerdict(self: *const Scheduler, slot: *const Slot) BatchVerdict {
     if (slotReleasePending(slot)) return .head_release_pending;
     if (slot.sampling.constraint != null) return .grammar;
     if (slot.logprobs_n > 0) return .logprobs;
-    if (slot.sampling.penalized()) return .penalty;
+    // A penalized slot batches: the tick penalizes its row from its own `PenaltyCounts` before `sampleRows`
+    // (batching/tick.zig). `.penalty` stays in the enum so `decode_serial_total{reason="penalty"}` keeps its series.
     // A runtime adapter is one per forward (`Forward.adapter_id`): it never joins a group.
     if (slot.ctx.adapter_id != 0) return .adapter;
     const cfg = slot.model.config orelse return .arch;

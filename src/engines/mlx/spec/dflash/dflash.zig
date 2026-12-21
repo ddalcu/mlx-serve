@@ -157,6 +157,7 @@ pub const DflashConfig = struct {
 /// be present — `model_type` (`*_assistant`) is only the discovery-level
 /// "this is a drafter" signal, never the DFlash detection.
 pub const isDflashConfigJson = dflash_contract.isDflashConfigJson;
+pub const isDspine2ConfigJson = dflash_contract.isDspine2ConfigJson;
 
 /// The object holding the DFlash contract triple: DFlash2 checkpoints nest it
 /// under `dflash_config`, v1 assistants declare it at the root. Null when
@@ -184,12 +185,21 @@ pub fn sidecarQuantBits(io: std.Io, allocator: std.mem.Allocator, dir: []const u
 /// read/parse failure is a quiet false — the caller falls through to the
 /// gemma drafter loader, whose own errors are the user-facing ones.
 pub fn probeIsDflash(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) bool {
+    return probeConfig(io, allocator, model_dir, isDflashConfigJson);
+}
+
+/// A DSpine2 config also satisfies `probeIsDflash`, so callers that must
+/// not misroute it into the DFlash loader probe this first.
+pub fn probeIsDspine2(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) bool {
+    return probeConfig(io, allocator, model_dir, isDspine2ConfigJson);
+}
+
+fn probeConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, comptime is: fn (std.json.ObjectMap) bool) bool {
     const content = readConfigFile(io, allocator, model_dir) catch return false;
     defer allocator.free(content);
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch return false;
     defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    return isDflashConfigJson(parsed.value.object);
+    return parsed.value == .object and is(parsed.value.object);
 }
 
 fn readConfigFile(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) ![]u8 {

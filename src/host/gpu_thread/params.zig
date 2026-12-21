@@ -232,6 +232,10 @@ pub const SubmitParams = struct {
     media: []const MediaSpan = &.{},
     /// Workload key for hot-cache eviction (`server.requestCacheKey`, 0 = anonymous).
     cache_key: u64 = 0,
+    /// The request's `X-Cache-Group` (`Conn.cache_group`): a client-chosen salt folded into the
+    /// slot's cache variant, so prefix-cache entries stored under one group never restore into
+    /// another (RL rollouts pin it to their policy epoch + rollout group). 0 = the shared namespace.
+    cache_group: u64 = 0,
     /// Optional `X-Session-Key` tag (0 = none): tags the module entries the request commits.
     session: u64 = 0,
     /// A prefix cache of the request's own, in place of the model's (a warm request leaves the model's untouched).

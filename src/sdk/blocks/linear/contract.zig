@@ -472,6 +472,8 @@ fn qmmSpec(comptime name: []const u8, q: Qmm, served: []const Shape, replaces: ?
 
 pub fn register(set: *kc.Set) !void {
     const a = set.a;
+    const gu = @import("gemm_bf16_cuda.zig");
+    try kc.limits.checkCudaAll(a, .{ .name = gu.kernel.name, .threads = gu.threads, .dynamic = gu.kernel.shared_bytes, .opt_in = true, .min_sm = 120 }, 0);
     const head = @import("bf16_head_cuda.zig");
     inline for (.{ mlx.mlx_dtype.bfloat16, mlx.mlx_dtype.float32 }) |dtype| {
         try kc.limits.checkCudaAll(a, .{ .name = head.kernel(dtype).name, .threads = head.threads }, 0);

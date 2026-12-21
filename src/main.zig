@@ -146,9 +146,10 @@ fn printUsage(io: std.Io) void {
         \\  dist-probe          Measure the RDMA link: --rank R [--size N]
         \\                      --coordinator <ip:port> --device <rdma_enX>
         \\                      [--ring] [--soak N | --soak-secs S] [--chain]
-        \\  dist-cut <model_dir> --in-place --rank R --size N [--stages]
-        \\                      Rewrite a copy of the pack in place for one
-        \\                      --dist tensor rank. --stages cuts DSpark too.
+        \\  dist-cut <model_dir> (--in-place | --out <dir>) --rank R --size N [--stages]
+        \\                      --in-place rewrites a copy of the pack.
+        \\                      --out writes one rank's pack to a new or empty
+        \\                      directory outside the source. --stages cuts DSpark too.
         \\  launch <agent>      Configure + launch a coding agent CLI against the
         \\                      local server (claude, pi, omp, opencode, codex,
         \\                      hermes, aider, zcode); starts the MLX-Serve app if the
@@ -767,8 +768,8 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, cmd, "dist-cut")) {
             @import("sdk/weights/dist_cut.zig").run(io, allocator, args[2..]) catch |err| {
                 if (err == error.Usage)
-                    log.err("usage: mlx-serve dist-cut <model_dir> --in-place --rank R --size N [--stages] (N >= 2, 0 <= R < N)\n" ++
-                        "dist-cut rewrites the pack's files. Run it on a copy.\n", .{})
+                    log.err("usage: mlx-serve dist-cut <model_dir> (--in-place | --out <dir>) --rank R --size N [--stages] (N >= 2, 0 <= R < N)\n" ++
+                        "--in-place rewrites the given directory. --out requires a new or empty directory outside the source.\n", .{})
                 else
                     log.err("dist-cut failed: {s}\n", .{@errorName(err)});
                 std.process.exit(1);

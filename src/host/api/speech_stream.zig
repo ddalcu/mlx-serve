@@ -77,6 +77,7 @@ pub fn handle(
         .vision_embeddings = vision_embeddings,
         .media = media,
         .cache_key = cache_key,
+        .cache_group = stream.cache_group,
         .client = stream.client,
         .priority = stream.priority,
         .ablation = stream.ablation,

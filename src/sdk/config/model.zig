@@ -10466,3 +10466,30 @@ test "loadSafetensorsFile: dist-cut metadata and bytes match on cached and nocac
         try testing.expectError(error.InvalidTensorCut, loadSafetensorsFile(a, &w, bad, s, opts));
     }
 }
+
+test "dist-cut --out loads only as the requested tensor rank without slicing twice" {
+    const io = testing.io;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const src = try tmp.dir.createDirPathOpen(io, "src", .{});
+    defer src.close(io);
+    const name = "layers.0.ffn.experts.w2.weight";
+    try writeRankWeight(src, "model.safetensors", name, false);
+    const path = try tmp.dir.realPathFileAlloc(io, "src", a);
+    defer a.free(path);
+    const dst = try std.mem.concat(a, u8, &.{ path, "-rank1" });
+    defer a.free(dst);
+    var out: std.Io.Writer.Discarding = .init(&.{});
+    try @import("../weights/dist_cut.zig").runWithWriter(io, a, &.{ path, "--out", dst, "--rank", "1", "--size", "2" }, &out.writer);
+
+    var cfg: ModelConfig = .{ .model_type = "deepseek_v41", .dist_shard = .{ .rank = 1, .size = 2 } };
+    var w = try loadModelWeights(io, a, dst, &cfg, false);
+    defer w.deinit();
+    const arr = w.get(name) orelse return error.MissingWeight;
+    try testing.expectEqualSlices(c_int, &.{ 1, 2 }, mlx.getShape(arr));
+    try mlx.check(mlx.mlx_array_eval(arr));
+    try testing.expectEqualSlices(f32, &.{ 3, 4 }, (mlx.mlx_array_data_float32(arr) orelse return error.NoData)[0..2]);
+    cfg.dist_shard.?.rank = 0;
+    try testing.expectError(error.DistTensorPartMismatch, loadModelWeights(io, a, dst, &cfg, false));
+}

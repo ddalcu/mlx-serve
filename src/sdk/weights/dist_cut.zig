@@ -1,6 +1,7 @@
-//! Cut a safetensors pack in place for one tensor-parallel rank.
+//! Cut a safetensors pack for one tensor-parallel rank.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Value = std.json.Value;
@@ -8,11 +9,14 @@ const shard = @import("shard.zig");
 const Shard = shard.Shard;
 const Cut = shard.TensorCut;
 
-fn arguments(args: []const []const u8) !Shard {
+const Arguments = struct { sh: Shard, out_dir: ?[]const u8 };
+
+fn arguments(args: []const []const u8) !Arguments {
     if (args.len == 0 or args[0].len == 0 or args[0][0] == '-') return error.Usage;
     var rank: ?u32 = null;
     var size: ?u32 = null;
     var in_place = false;
+    var out_dir: ?[]const u8 = null;
     var stages = false;
     var i: usize = 1;
     while (i < args.len) : (i += 1) {
@@ -27,6 +31,11 @@ fn arguments(args: []const []const u8) !Shard {
         }
         i += 1;
         if (i == args.len) return error.Usage;
+        if (std.mem.eql(u8, flag, "--out") and out_dir == null) {
+            if (args[i].len == 0 or args[i][0] == '-') return error.Usage;
+            out_dir = args[i];
+            continue;
+        }
         const n = Cut.decimal(u32, args[i]) catch return error.Usage;
         if (std.mem.eql(u8, flag, "--rank") and rank == null) {
             rank = n;
@@ -35,18 +44,22 @@ fn arguments(args: []const []const u8) !Shard {
         } else return error.Usage;
     }
     const sh: Shard = .{ .rank = rank orelse return error.Usage, .size = size orelse return error.Usage, .stages = stages };
-    if (!in_place or sh.size < 2 or sh.rank >= sh.size) return error.Usage;
-    return sh;
+    if (in_place == (out_dir != null) or sh.size < 2 or sh.rank >= sh.size) return error.Usage;
+    return .{ .sh = sh, .out_dir = out_dir };
 }
 
 pub fn run(io: Io, a: Allocator, args: []const []const u8) !void {
-    const sh = try arguments(args);
-    var dir = try Io.Dir.cwd().openDir(io, args[0], .{ .iterate = true });
-    defer dir.close(io);
     var buf: [4096]u8 = undefined;
     var stdout = Io.File.stdout().writerStreaming(io, &buf);
     defer stdout.interface.flush() catch {};
-    try cutDir(a, io, dir, sh, &stdout.interface);
+    try runWithWriter(io, a, args, &stdout.interface);
+}
+
+pub fn runWithWriter(io: Io, a: Allocator, args: []const []const u8, out: *Io.Writer) !void {
+    const opts = try arguments(args);
+    const dir = try Io.Dir.cwd().openDir(io, args[0], .{ .iterate = true });
+    defer dir.close(io);
+    try cutDir(a, io, dir, opts.sh, opts.out_dir, out);
 }
 
 fn readHeader(a: Allocator, r: *Io.Reader) !Value {
@@ -225,8 +238,10 @@ fn createTemp(io: Io, dir: Io.Dir, name: []const u8, permissions: Io.File.Permis
 }
 
 const Result = struct { payload: usize, saved: i128 = 0 };
+const file_mode: Io.File.Permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o644);
+const dir_mode: Io.File.Permissions = if (builtin.os.tag == .windows) .default_dir else .fromMode(0o755);
 
-fn cutFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, sh: Shard, apply: bool, out: *Io.Writer) !Result {
+fn cutFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, sh: ?Shard, apply: bool, dest: ?Io.Dir, out: *Io.Writer) !Result {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -234,40 +249,91 @@ fn cutFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, sh: Shard, app
     defer file.close(io);
     const stat = try file.stat(io);
     var reader = file.reader(io, try a.alloc(u8, 256 * 1024));
-    var doc = try readHeader(a, &reader.interface);
+    var doc = if (sh != null) try readHeader(a, &reader.interface) else Value.null;
     const base = reader.logicalPos();
-    const p = try plan(a, &doc, stat.size, base, sh, out);
-    if (!apply or p.count == 0) return .{ .payload = p.bytes };
+    const p = if (sh) |rank| try plan(a, &doc, stat.size, base, rank, out) else Plan{ .bytes = 0 };
+    if (!apply or (p.count == 0 and dest == null)) return .{ .payload = p.bytes };
 
+    const target = dest orelse dir;
     const tmp = try std.mem.concat(a, u8, &.{ name, ".cut.tmp" });
-    const dst = try createTemp(io, dir, tmp, stat.permissions);
+    const dst = try createTemp(io, target, tmp, if (dest != null) file_mode else stat.permissions);
     defer dst.close(io);
     var writer = dst.writer(io, try a.alloc(u8, 1024 * 1024));
-    try writeHeader(a, doc, &writer.interface);
     reader.mode = .positional_simple;
-    for (p.tensors) |t| {
-        if (t.take == 0) continue;
-        const stride = (t.end - t.start) / t.runs;
-        for (0..t.runs) |i| {
-            try reader.seekTo(base + t.start + i * stride + t.skip);
-            try reader.interface.streamExact(&writer.interface, t.take);
+    if (p.count == 0) {
+        try reader.seekTo(0);
+        try reader.interface.streamExact64(&writer.interface, stat.size);
+    } else {
+        try writeHeader(a, doc, &writer.interface);
+        for (p.tensors) |t| {
+            if (t.take == 0) continue;
+            const stride = (t.end - t.start) / t.runs;
+            for (0..t.runs) |i| {
+                try reader.seekTo(base + t.start + i * stride + t.skip);
+                try reader.interface.streamExact(&writer.interface, t.take);
+            }
         }
     }
     try writer.interface.flush();
     try dst.sync(io);
-    try dir.rename(tmp, dir, name, io);
+    try target.rename(tmp, target, name, io);
     const after = writer.logicalPos();
-    try out.print("{s}: {d} tensors cut, {d} -> {d} bytes\n", .{ name, p.count, stat.size, after });
+    if (p.count == 0)
+        try out.print("{s}: copied {d} bytes\n", .{ name, after })
+    else
+        try out.print("{s}: {d} tensors cut, {d} -> {d} bytes\n", .{ name, p.count, stat.size, after });
     try out.flush();
     return .{ .payload = p.bytes, .saved = @as(i128, stat.size) - after };
 }
 
 const index_name = "model.safetensors.index.json";
 
-fn cutDir(gpa: Allocator, io: Io, dir: Io.Dir, sh: Shard, out: *Io.Writer) !void {
+fn inside(root: []const u8, path: []const u8) bool {
+    if (!std.mem.startsWith(u8, path, root)) return false;
+    return path.len == root.len or std.fs.path.isSep(root[root.len - 1]) or std.fs.path.isSep(path[root.len]);
+}
+
+fn checkSourceFile(a: Allocator, io: Io, dir: Io.Dir, src: []const u8, name: []const u8, out: *Io.Writer) !void {
+    if (!inside(src, try dir.realPathFileAlloc(io, name, a))) {
+        try out.print("{s}: file outside the source directory\n", .{name});
+        return error.WeightOutsideSource;
+    }
+    if ((try dir.statFile(io, name, .{})).kind != .file) {
+        try out.print("{s}: expected a regular file\n", .{name});
+        return error.NotFile;
+    }
+}
+
+fn openOutput(a: Allocator, io: Io, src: []const u8, path: []const u8, out: *Io.Writer) !Io.Dir {
+    const base = Io.Dir.cwd();
+    // A missing leaf must be checked through its real parent before mkdir, including symlinked parents.
+    var missing = false;
+    const resolved = base.realPathFileAlloc(io, path, a) catch |err| blk: {
+        if (err != error.FileNotFound) return err;
+        missing = true;
+        break :blk try base.realPathFileAlloc(io, std.fs.path.dirname(path) orelse ".", a);
+    };
+    if (inside(src, resolved)) {
+        try out.print("--out {s} must be outside the source directory {s}\n", .{ path, src });
+        return error.OutputInsideSource;
+    }
+    if (missing) try base.createDir(io, path, dir_mode);
+    const dir = try base.openDir(io, path, .{ .iterate = true });
+    errdefer dir.close(io);
+    var it = dir.iterate();
+    if (try it.next(io) != null) {
+        try out.print("--out {s} must be an empty directory\n", .{path});
+        return error.OutputNotEmpty;
+    }
+    return dir;
+}
+
+fn cutDir(gpa: Allocator, io: Io, dir: Io.Dir, sh: Shard, out_dir: ?[]const u8, out: *Io.Writer) !void {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
+    const src = if (out_dir != null) try dir.realPathFileAlloc(io, ".", a) else null;
+    if (src) |root| checkSourceFile(a, io, dir, root, index_name, out) catch |err| if (err != error.FileNotFound) return err;
     const raw = dir.readFileAlloc(io, index_name, a, .limited(64 * 1024 * 1024)) catch |err| switch (err) {
         error.FileNotFound => null,
         else => return err,
@@ -284,27 +350,52 @@ fn cutDir(gpa: Allocator, io: Io, dir: Io.Dir, sh: Shard, out: *Io.Writer) !void
             for (v.string, 0..) |c, i| if (c == '/') try dirs.put(a, v.string[0..i], {});
         }
     }
-    // Include indexed subdirectories (Engram), without following arbitrary paths supplied by the index.
-    var files: std.ArrayList([]const u8) = .empty;
+    // Repacked Engram tables and projections can be named only by their own manifest or loader.
+    if (out_dir != null) try dirs.put(a, "engram", {});
+    const Input = struct { name: []const u8, weight: bool, symlink: bool };
+    var files: std.ArrayList(Input) = .empty;
+    var subdirs: std.ArrayList([]const u8) = .empty;
     var it = try dir.walkSelectively(a);
     defer it.deinit();
     var indexed = false;
+    var have_weights = false;
     while (try it.next(io)) |entry| {
-        if (entry.kind == .directory and dirs.contains(entry.path)) try it.enter(io, entry);
+        if (entry.kind == .directory and dirs.contains(entry.path)) {
+            if (out_dir != null) try subdirs.append(a, try a.dupe(u8, entry.path));
+            try it.enter(io, entry);
+        }
         if (entry.kind != .file and entry.kind != .sym_link) continue;
-        if (!std.mem.endsWith(u8, entry.basename, ".safetensors")) continue;
-        if (referenced.contains(entry.path)) indexed = true else if (entry.depth() > 1) continue;
-        try files.append(a, try a.dupe(u8, entry.path));
+        const weight = std.mem.endsWith(u8, entry.basename, ".safetensors") and (entry.depth() == 1 or referenced.contains(entry.path));
+        if (weight) {
+            if (referenced.contains(entry.path)) indexed = true;
+            have_weights = true;
+        } else {
+            if (out_dir == null or (entry.depth() > 1 and !std.mem.startsWith(u8, entry.path, "engram/"))) continue;
+            if (std.mem.eql(u8, entry.path, index_name) or std.mem.endsWith(u8, entry.path, ".cut.tmp")) continue;
+        }
+        try files.append(a, .{ .name = try a.dupe(u8, entry.path), .weight = weight, .symlink = entry.kind == .sym_link });
     }
-    if (files.items.len == 0) return error.NoWeightFiles;
+    if (!have_weights) return error.NoWeightFiles;
 
     // Check every header before changing the first file, especially on a restart with the wrong rank.
     var saved: i128 = 0;
     var payload: usize = 0;
+    var dest: ?Io.Dir = null;
+    defer if (dest) |d| d.close(io);
     for ([_]bool{ false, true }) |apply| {
-        for (files.items) |name| {
-            if (indexed and !referenced.contains(name)) continue;
-            const result = cutFile(gpa, io, dir, name, sh, apply, out) catch |err| {
+        if (apply and out_dir != null) {
+            dest = try openOutput(a, io, src.?, out_dir.?, out);
+            for (subdirs.items) |path| try dest.?.createDir(io, path, dir_mode);
+        }
+        for (files.items) |file| {
+            const name = file.name;
+            const selected = file.weight and (!indexed or referenced.contains(name));
+            if (file.symlink and src != null) {
+                if (file.weight and !selected) continue;
+                try checkSourceFile(a, io, dir, src.?, name, out);
+            }
+            if (!selected and dest == null) continue;
+            const result = cutFile(gpa, io, dir, name, if (selected) sh else null, apply, dest, out) catch |err| {
                 try out.print("{s}: {t}\n", .{ name, err });
                 return err;
             };
@@ -315,23 +406,35 @@ fn cutDir(gpa: Allocator, io: Io, dir: Io.Dir, sh: Shard, out: *Io.Writer) !void
         }
     }
 
-    try updateIndex(a, io, dir, &index, payload);
+    if (raw) |bytes| {
+        const size = try updateIndex(a, io, dir, dest, &index, payload);
+        if (dest != null) {
+            if (size) |n| {
+                saved += @as(i128, bytes.len) - n;
+            } else {
+                _ = try cutFile(gpa, io, dir, index_name, null, true, dest, out);
+            }
+        }
+    }
     try out.print("Total saved: {d} bytes\n", .{saved});
 }
 
 /// Count every shard, including those renamed before an interrupted run.
-fn updateIndex(a: Allocator, io: Io, dir: Io.Dir, index: *Value, payload: usize) !void {
-    const meta = index.object.getPtr("metadata") orelse return;
-    if (meta.* != .object) return;
-    const total = meta.object.getPtr("total_size") orelse return;
-    if (total.* == .integer and total.integer == payload) return;
+fn updateIndex(a: Allocator, io: Io, dir: Io.Dir, dest: ?Io.Dir, index: *Value, payload: usize) !?usize {
+    const meta = index.object.getPtr("metadata") orelse return null;
+    if (meta.* != .object) return null;
+    const total = meta.object.getPtr("total_size") orelse return null;
+    if (total.* == .integer and total.integer == payload) return null;
     total.* = .{ .integer = std.math.cast(i64, payload) orelse return error.Overflow };
+    const target = dest orelse dir;
     const tmp = index_name ++ ".cut.tmp";
-    const dst = try createTemp(io, dir, tmp, (try dir.statFile(io, index_name, .{})).permissions);
+    const dst = try createTemp(io, target, tmp, if (dest != null) file_mode else (try dir.statFile(io, index_name, .{})).permissions);
     defer dst.close(io);
-    try dst.writeStreamingAll(io, try std.json.Stringify.valueAlloc(a, index.*, .{}));
+    const data = try std.json.Stringify.valueAlloc(a, index.*, .{});
+    try dst.writeStreamingAll(io, data);
     try dst.sync(io);
-    try dir.rename(tmp, dir, index_name, io);
+    try target.rename(tmp, target, index_name, io);
+    return data.len;
 }
 
 const testing = std.testing;
@@ -357,7 +460,7 @@ pub fn writeTestPack(dir: Io.Dir, file: []const u8, rank: ?u32, comptime fc_byte
     const whole = (try dir.statFile(testing.io, file, .{})).size;
     if (rank) |r| {
         var out: Io.Writer.Discarding = .init(&.{});
-        try cutDir(testing.allocator, testing.io, dir, .{ .rank = r, .size = 2, .stages = true }, &out.writer);
+        try cutDir(testing.allocator, testing.io, dir, .{ .rank = r, .size = 2, .stages = true }, null, &out.writer);
         try testing.expect((try dir.statFile(testing.io, file, .{})).size < whole);
     }
     return whole;
@@ -438,7 +541,7 @@ test "dist-cut 3-D and 2-D rows, columns and sinks match Shard.slice for every r
         try fixture(tmp.dir, file, raw, &data);
         const sh: Shard = .{ .rank = @intCast(rank), .size = 4 };
         var out = Io.Writer.Allocating.init(a);
-        try cutDir(testing.allocator, testing.io, tmp.dir, sh, &out.writer);
+        try cutDir(testing.allocator, testing.io, tmp.dir, sh, null, &out.writer);
         const got = try tmp.dir.readFileAlloc(testing.io, file, a, .limited(4096));
         var r = Io.Reader.fixed(got);
         const doc = try readHeader(a, &r);
@@ -486,11 +589,11 @@ test "dist-cut opts prefixed DSpark stages in, leaving heads and Engram whole" {
     defer a.free(before);
     var out = Io.Writer.Allocating.init(a);
     defer out.deinit();
-    try cutDir(a, io, tmp.dir, .{ .rank = 1, .size = 2 }, &out.writer);
+    try cutDir(a, io, tmp.dir, .{ .rank = 1, .size = 2 }, null, &out.writer);
     const whole = try tmp.dir.readFileAlloc(io, file, a, .limited(4096));
     defer a.free(whole);
     try testing.expectEqualSlices(u8, before, whole);
-    try cutDir(a, io, tmp.dir, .{ .rank = 1, .size = 2, .stages = true }, &out.writer);
+    try cutDir(a, io, tmp.dir, .{ .rank = 1, .size = 2, .stages = true }, null, &out.writer);
     const cut = try tmp.dir.readFileAlloc(io, file, a, .limited(4096));
     defer a.free(cut);
     try testing.expect(std.mem.endsWith(u8, cut, "cdghijkLMN"));
@@ -524,14 +627,14 @@ test "dist-cut resumes past a leftover temp, repairs the index and refuses a dif
     try tmp.dir.writeFile(io, .{ .sub_path = file ++ ".cut.tmp", .data = "partial" });
     var out = Io.Writer.Allocating.init(a);
     defer out.deinit();
-    try cutDir(a, io, tmp.dir, sh, &out.writer);
+    try cutDir(a, io, tmp.dir, sh, null, &out.writer);
     try testing.expectError(error.FileNotFound, tmp.dir.access(io, file ++ ".cut.tmp", .{}));
     const first = try tmp.dir.readFileAlloc(io, file, a, .limited(4096));
     defer a.free(first);
     try testing.expect(std.mem.endsWith(u8, first, "efgh"));
     try testing.expect(std.mem.indexOf(u8, out.written(), file) != null);
     try tmp.dir.writeFile(io, .{ .sub_path = index, .data = ix });
-    try cutDir(a, io, tmp.dir, sh, &out.writer);
+    try cutDir(a, io, tmp.dir, sh, null, &out.writer);
     const second = try tmp.dir.readFileAlloc(io, file, a, .limited(4096));
     defer a.free(second);
     try testing.expectEqualSlices(u8, first, second);
@@ -543,7 +646,7 @@ test "dist-cut resumes past a leftover temp, repairs the index and refuses a dif
     try testing.expectEqual(@as(i64, 8), meta.get("total_size").?.integer);
     try testing.expectEqual(@as(i64, 3), meta.get("other").?.integer);
     try testing.expectEqualStrings(file, parsed.value.object.get("weight_map").?.object.get("x.attn.attn_sink").?.string);
-    try testing.expectError(error.DistTensorPartMismatch, cutDir(a, io, tmp.dir, .{ .rank = 0, .size = 2 }, &out.writer));
+    try testing.expectError(error.DistTensorPartMismatch, cutDir(a, io, tmp.dir, .{ .rank = 0, .size = 2 }, null, &out.writer));
 }
 
 test "dist-cut refuses an uneven width or truncated data without replacing the file" {
@@ -558,14 +661,14 @@ test "dist-cut refuses an uneven width or truncated data without replacing the f
     var out = Io.Writer.Allocating.init(a);
     defer out.deinit();
     try fixture(tmp.dir, file, hdr, "123456");
-    try testing.expectError(error.DistShardUneven, cutDir(a, io, tmp.dir, .{ .rank = 0, .size = 2 }, &out.writer));
+    try testing.expectError(error.DistShardUneven, cutDir(a, io, tmp.dir, .{ .rank = 0, .size = 2 }, null, &out.writer));
     try testing.expect(std.mem.indexOf(u8, out.written(), "2 ranks cannot split x.attn.wo_b.weight (3 wide) evenly") != null);
     try fixture(tmp.dir, file, hdr, "12345");
-    try testing.expectError(error.InvalidSafetensors, cutDir(a, io, tmp.dir, .{ .rank = 0, .size = 3 }, &out.writer));
+    try testing.expectError(error.InvalidSafetensors, cutDir(a, io, tmp.dir, .{ .rank = 0, .size = 3 }, null, &out.writer));
     try testing.expectEqual(@as(u64, 8 + hdr.len + 5), (try tmp.dir.statFile(io, file, .{})).size);
 }
 
-test "dist-cut requires a directory, --in-place and valid rank and size, with optional --stages" {
+test "dist-cut requires a directory, a destination and valid rank and size, with optional --stages" {
     for ([_][]const []const u8{
         &.{},
         &.{"dir"},
@@ -579,6 +682,267 @@ test "dist-cut requires a directory, --in-place and valid rank and size, with op
         &.{ "dir", "--in-place", "--size", "2", "--rank", "1", "--stage" },
         &.{ "dir", "--in-place", "--size", "2", "--rank", "1", "--in-place" },
     }) |bad| try testing.expectError(error.Usage, arguments(bad));
-    try testing.expectEqual(Shard{ .rank = 0, .size = 2 }, try arguments(&.{ "dir", "--in-place", "--rank", "0", "--size", "2" }));
-    try testing.expectEqual(Shard{ .rank = 2, .size = 4, .stages = true }, try arguments(&.{ "dir", "--size", "4", "--stages", "--rank", "2", "--in-place" }));
+    try testing.expectEqual(Shard{ .rank = 0, .size = 2 }, (try arguments(&.{ "dir", "--in-place", "--rank", "0", "--size", "2" })).sh);
+    try testing.expectEqual(Shard{ .rank = 2, .size = 4, .stages = true }, (try arguments(&.{ "dir", "--size", "4", "--stages", "--rank", "2", "--in-place" })).sh);
+}
+
+test "dist-cut --out takes a directory and excludes --in-place" {
+    const opts = try arguments(&.{ "dir", "--out", "rank1", "--rank", "1", "--size", "2", "--stages" });
+    try testing.expectEqualStrings("rank1", opts.out_dir.?);
+    try testing.expectEqual(Shard{ .rank = 1, .size = 2, .stages = true }, opts.sh);
+    for ([_][]const []const u8{
+        &.{ "dir", "--size", "2", "--rank", "1" },
+        &.{ "dir", "--size", "2", "--rank", "1", "--out" },
+        &.{ "dir", "--size", "2", "--rank", "1", "--out", "" },
+        &.{ "dir", "--size", "2", "--rank", "1", "--out", "--stages" },
+        &.{ "dir", "--out", "rank1", "--in-place", "--size", "2", "--rank", "1" },
+        &.{ "dir", "--in-place", "--size", "2", "--rank", "1", "--out", "rank1" },
+        &.{ "dir", "--out", "rank1", "--size", "2", "--rank", "1", "--out", "again" },
+    }) |bad| try testing.expectError(error.Usage, arguments(bad));
+}
+
+fn outFixture(root: Io.Dir, name: []const u8) !void {
+    const io = testing.io;
+    const dir = try root.createDirPathOpen(io, name, .{});
+    defer dir.close(io);
+    try fixture(dir, "one.safetensors",
+        \\{"x.attn.attn_sink":{"dtype":"U8","shape":[8],"data_offsets":[0,8]}}
+    , "abcdefgh");
+    try fixture(dir, "two.safetensors",
+        \\{"x.attn.wo_b.weight":{"dtype":"U8","shape":[2,4],"data_offsets":[0,8]}}
+    , "ijklmnop");
+    try dir.createDir(io, "engram", .default_dir);
+    try fixture(dir, "engram/table.safetensors",
+        \\{ "table": {"dtype":"U8","shape":[4],"data_offsets":[0,4]} }
+    , "qrst");
+    try dir.writeFile(io, .{ .sub_path = "config.json", .data = "{}\n" });
+    try dir.writeFile(io, .{ .sub_path = "tokenizer.json", .data = "{ \"id\": 42 }" });
+    try dir.writeFile(io, .{ .sub_path = index_name, .data =
+        \\{ "metadata": {"total_size":20}, "weight_map": {"x.attn.attn_sink":"one.safetensors",
+        \\"x.attn.wo_b.weight":"two.safetensors","table":"engram/table.safetensors"} }
+    });
+}
+
+fn testCut(root: Io.Dir, source: []const u8, dest: ?[]const u8) !void {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const base = try root.realPathFileAlloc(testing.io, ".", a);
+    const src = try std.fs.path.join(a, &.{ base, source });
+    const flags = [_][]const u8{ src, "--rank", "1", "--size", "2" };
+    var out: Io.Writer.Discarding = .init(&.{});
+    if (dest) |path| {
+        const dst = try std.fs.path.join(a, &.{ base, path });
+        return runWithWriter(testing.io, testing.allocator, &(flags ++ .{ "--out", dst }), &out.writer);
+    }
+    return runWithWriter(testing.io, testing.allocator, &(flags ++ .{"--in-place"}), &out.writer);
+}
+
+fn expectSameTree(root: Io.Dir, expected: []const u8, actual: []const u8, modes: bool) !void {
+    const io = testing.io;
+    const a = testing.allocator;
+    const ref = try root.openDir(io, expected, .{ .iterate = true });
+    defer ref.close(io);
+    const got = try root.openDir(io, actual, .{ .iterate = true });
+    defer got.close(io);
+    var count: usize = 0;
+    var it = try ref.walk(a);
+    defer it.deinit();
+    while (try it.next(io)) |entry| {
+        count += 1;
+        const stat = try got.statFile(io, entry.path, .{ .follow_symlinks = false });
+        try testing.expectEqual(entry.kind, stat.kind);
+        if (modes) try testing.expectEqual((try ref.statFile(io, entry.path, .{})).permissions, stat.permissions);
+        if (entry.kind != .file) continue;
+        const before = try ref.readFileAlloc(io, entry.path, a, .limited(4096));
+        defer a.free(before);
+        const after = try got.readFileAlloc(io, entry.path, a, .limited(4096));
+        defer a.free(after);
+        try testing.expectEqualSlices(u8, before, after);
+    }
+    var seen: usize = 0;
+    var check = try got.walk(a);
+    defer check.deinit();
+    while (try check.next(io) != null) seen += 1;
+    try testing.expectEqual(count, seen);
+}
+
+test "dist-cut --out matches in-place metadata, index and shard bytes" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "src", "ref" }) |name| {
+        try outFixture(tmp.dir, name);
+        const dir = try tmp.dir.openDir(testing.io, name, .{});
+        defer dir.close(testing.io);
+        try dir.writeFile(testing.io, .{ .sub_path = "stray.safetensors", .data = "unindexed" });
+    }
+    try tmp.dir.symLink(testing.io, "missing", "src/unused.safetensors", .{});
+    try tmp.dir.createDir(testing.io, "src/ignored", .default_dir);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/ignored/bad.safetensors", .data = "unindexed" });
+    try testCut(tmp.dir, "src", "src-rank1");
+    try testCut(tmp.dir, "ref", null);
+    try expectSameTree(tmp.dir, "ref", "src-rank1", false);
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    inline for (.{ "one.safetensors", "two.safetensors" }, .{ "x.attn.attn_sink", "x.attn.wo_b.weight" }) |file, key| {
+        const whole = (try tmp.dir.statFile(testing.io, "src/" ++ file, .{})).size;
+        var r = Io.Reader.fixed(try tmp.dir.readFileAlloc(testing.io, "src-rank1/" ++ file, a, .limited(4096)));
+        const doc = try readHeader(a, &r);
+        const meta = doc.object.get("__metadata__") orelse return error.MissingMetadata;
+        try testing.expectEqualStrings("1/2", meta.object.get(Cut.part_key).?.string);
+        try testing.expectEqualStrings(key, meta.object.get(Cut.cut_key).?.string);
+        try testing.expectEqualStrings(try std.fmt.allocPrint(a, "{d}", .{whole}), meta.object.get(Cut.whole_key).?.string);
+    }
+}
+
+test "dist-cut --out preserves source file hashes and writes the requested slice" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try outFixture(tmp.dir, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/one.safetensors.cut.tmp", .data = "leftover" });
+    const files = [_][]const u8{
+        "src/one.safetensors", "src/two.safetensors", "src/engram/table.safetensors", "src/config.json",
+        "src/tokenizer.json",  "src/" ++ index_name,  "src/one.safetensors.cut.tmp",
+    };
+    var before: [files.len][32]u8 = undefined;
+    var buf: [4096]u8 = undefined;
+    for (files, &before) |path, *digest| std.crypto.hash.sha2.Sha256.hash(try tmp.dir.readFile(io, path, &buf), digest, .{});
+    try testCut(tmp.dir, "src", "out");
+    for (files, before) |path, expected| {
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(try tmp.dir.readFile(io, path, &buf), &digest, .{});
+        try testing.expectEqualSlices(u8, &expected, &digest);
+    }
+    try testing.expect(std.mem.endsWith(u8, try tmp.dir.readFile(io, "out/one.safetensors", &buf), "efgh"));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "out/one.safetensors.cut.tmp", .{}));
+}
+
+test "dist-cut --out creates normal modes even for sticky stand-ins" {
+    if (!@hasDecl(Io.File.Permissions, "fromMode")) {
+        std.debug.print("this platform cannot set a sticky bit on a regular file\n", .{});
+        return error.SkipZigTest;
+    }
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try outFixture(tmp.dir, "src");
+    const normal = try tmp.dir.createFile(io, "normal", .{ .permissions = .fromMode(0o644) });
+    defer normal.close(io);
+    try tmp.dir.createDir(io, "normal-dir", .fromMode(0o755));
+    const files = [_][]const u8{ "one.safetensors", "engram/table.safetensors", "config.json", index_name };
+    inline for (files) |name| {
+        const src = try tmp.dir.openFile(io, "src/" ++ name, .{});
+        defer src.close(io);
+        src.setPermissions(io, .fromMode(0o1744)) catch |err| switch (err) {
+            error.AccessDenied, error.PermissionDenied => {
+                std.debug.print("chmod refused the sticky bit on a regular file\n", .{});
+                return error.SkipZigTest;
+            },
+            else => return err,
+        };
+    }
+    try testCut(tmp.dir, "src", "out");
+    inline for (files) |name| {
+        try testing.expectEqual(0o1744, (try tmp.dir.statFile(io, "src/" ++ name, .{})).permissions.toMode() & 0o7777);
+        try testing.expectEqual((try normal.stat(io)).permissions, (try tmp.dir.statFile(io, "out/" ++ name, .{})).permissions);
+    }
+    for ([_][]const u8{ "out", "out/engram" }) |path| {
+        try testing.expectEqual((try tmp.dir.statFile(io, "normal-dir", .{})).permissions, (try tmp.dir.statFile(io, path, .{})).permissions);
+    }
+}
+
+test "dist-cut --out refuses the resolved source and its descendants before writing" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try outFixture(tmp.dir, "src");
+    try outFixture(tmp.dir, "before");
+    try tmp.dir.symLink(testing.io, "src", "alias", .{ .is_directory = true });
+    for ([_][]const u8{ "src", "src/engram", "src/new", "alias", "alias/new" }) |path| {
+        try testing.expectError(error.OutputInsideSource, testCut(tmp.dir, "src", path));
+    }
+    try testing.expectError(error.FileNotFound, testCut(tmp.dir, "src", "missing/new"));
+    try expectSameTree(tmp.dir, "before", "src", true);
+}
+
+test "dist-cut --out refuses a non-empty directory without changing any entries" {
+    const io = testing.io;
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try outFixture(tmp.dir, "src");
+    for ([_][]const u8{ "before", "out" }) |name| {
+        const dir = try tmp.dir.createDirPathOpen(io, name, .{});
+        defer dir.close(io);
+        try dir.writeFile(io, .{ .sub_path = "config.json", .data = "keep" });
+        try dir.writeFile(io, .{ .sub_path = "one.safetensors.cut.tmp", .data = "partial" });
+    }
+    const src = try tmp.dir.realPathFileAlloc(io, "src", a);
+    defer a.free(src);
+    const dst = try tmp.dir.realPathFileAlloc(io, "out", a);
+    defer a.free(dst);
+    var out = Io.Writer.Allocating.init(a);
+    defer out.deinit();
+    try testing.expectError(error.OutputNotEmpty, runWithWriter(io, a, &.{ src, "--out", dst, "--rank", "1", "--size", "2" }, &out.writer));
+    try testing.expect(std.mem.indexOf(u8, out.written(), dst) != null);
+    try testing.expect(std.mem.indexOf(u8, out.written(), "empty") != null);
+    try expectSameTree(tmp.dir, "before", "out", true);
+}
+
+test "dist-cut --out accepts an empty directory and copies an already cut rank" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try outFixture(tmp.dir, "src");
+    try tmp.dir.createDir(testing.io, "first", .default_dir);
+    try testCut(tmp.dir, "src", "first");
+    try testCut(tmp.dir, "first", "same-rank");
+    try expectSameTree(tmp.dir, "first", "same-rank", true);
+}
+
+test "dist-cut --out checks all headers before creating the destination" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try outFixture(tmp.dir, "src");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "src/two.safetensors", .data = "bad" });
+    try testing.expectError(error.EndOfStream, testCut(tmp.dir, "src", "out"));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "out", .{}));
+}
+
+test "dist-cut --out refuses an indexed shard symlink outside the source" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try outFixture(tmp.dir, "src");
+    const table = "src/engram/table.safetensors";
+    try tmp.dir.rename(table, tmp.dir, "outside", testing.io);
+    try tmp.dir.symLink(testing.io, "../../outside", table, .{});
+    try testing.expectError(error.WeightOutsideSource, testCut(tmp.dir, "src", "out"));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "out", .{}));
+}
+
+test "dist-cut --out preserves Engram files outside the shard index" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try outFixture(tmp.dir, "src");
+    try tmp.dir.deleteFile(io, "src/" ++ index_name);
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/engram/engram-manifest.json", .data = "{}" });
+    try testCut(tmp.dir, "src", "out");
+    try expectSameTree(tmp.dir, "src/engram", "out/engram", false);
+}
+
+test "dist-cut --out copies linked config files only from within the source" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try outFixture(tmp.dir, "src");
+    try tmp.dir.rename("src/config.json", tmp.dir, "src/base.json", io);
+    try tmp.dir.symLink(io, "base.json", "src/config.json", .{});
+    try testCut(tmp.dir, "src", "out");
+    var buf: [16]u8 = undefined;
+    try testing.expectEqualStrings("{}\n", try tmp.dir.readFile(io, "out/config.json", &buf));
+    try tmp.dir.rename("src/" ++ index_name, tmp.dir, "index", io);
+    try tmp.dir.symLink(io, "../index", "src/" ++ index_name, .{});
+    try testing.expectError(error.WeightOutsideSource, testCut(tmp.dir, "src", "other"));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "other", .{}));
 }
