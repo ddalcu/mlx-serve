@@ -59,23 +59,7 @@ pub fn runWithWriter(io: Io, a: Allocator, args: []const []const u8, out: *Io.Wr
     const opts = try arguments(args);
     const dir = try Io.Dir.cwd().openDir(io, args[0], .{ .iterate = true });
     defer dir.close(io);
-    if (opts.out_dir == null) return cutDir(a, io, dir, opts.sh, null, out);
-    var table = io.vtable.*;
-    if (builtin.os.tag == .linux or builtin.os.tag == .macos) table.fileReadPositional = pread;
-    try cutDir(a, .{ .userdata = io.userdata, .vtable = &table }, dir, opts.sh, opts.out_dir, out);
-}
-
-// The pack reader intercepts pread. Threaded uses preadv even for a single buffer.
-fn pread(_: ?*anyopaque, file: Io.File, data: []const []u8, offset: u64) Io.File.ReadPositionalError!usize {
-    const buf = data[0];
-    while (true) {
-        const n = std.posix.system.pread(file.handle, buf.ptr, buf.len, @intCast(offset));
-        switch (std.posix.errno(n)) {
-            .SUCCESS => return @intCast(n),
-            .INTR => continue,
-            else => return error.InputOutput,
-        }
-    }
+    try cutDir(a, io, dir, opts.sh, opts.out_dir, out);
 }
 
 fn readHeader(a: Allocator, r: *Io.Reader) !Value {
@@ -286,8 +270,6 @@ fn cutFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8, sh: ?Shard, ap
             const stride = (t.end - t.start) / t.runs;
             for (0..t.runs) |i| {
                 try reader.seekTo(base + t.start + i * stride + t.skip);
-                // Scalar pread needs explicit read-ahead to avoid a syscall per narrow row.
-                if (dest != null and t.runs > 1 and stride < reader.interface.buffer.len) try reader.interface.fill(t.take);
                 try reader.interface.streamExact(&writer.interface, t.take);
             }
         }
