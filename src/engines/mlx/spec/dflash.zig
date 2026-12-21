@@ -361,9 +361,11 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     // ALL rows starting at the anchor — so DSpark needs only m noise rows
     // for the same m drafts and the same verify width.
     const lazy_rerank = use_selector and !use_markov and !stochastic and !serial and
-        !model.selector.?.pred_codebook.isQuantized() and !model.selector.?.succ_codebook.isQuantized() and
         self.dflash_pol != null and model.rerank_coarse != null and
         model.lilicorr == null and !model.config.anchor_row_drafts and mlx.streamIsGpu(s);
+    const rerank_lattice = use_selector and !use_markov and !lazy_rerank and
+        model.rerank_coarse != null and model.lilicorr == null and
+        !model.config.anchor_row_drafts and mlx.streamIsGpu(s);
     var m_plan: u32 = m_draft;
     if (lazy_rerank) {
         m_plan = dflashLazyPlanWidth(&self.dflash_pol.?, m_draft, self.dflashPlainMs());
@@ -423,6 +425,60 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
             .watch = dflash_kv_watch,
             .draft_ids = lazy_ids,
             .sel_path = null,
+            .draft_q = .{ .ctx = null },
+        });
+    }
+    if (rerank_lattice) {
+        if (tree_round) {
+            return try self.dflashTreeRound(allocator, model, dctx, blk_hidden, null, t1, m, anchor_pos, kv_step_snap, serial, &.{});
+        }
+        const sel_temp: f32 = if (stochastic) self.sampling.temperature else 0.0;
+        var lat = try dflash_mod.latticeRerank(allocator, model, xfm, blk_hidden, m_draft, t1, s);
+        defer lat.deinit(allocator);
+        var sel_path = try dflash_mod.selectPathFromLattice(allocator, &lat, sel_temp, self.prng.random());
+        defer sel_path.deinit(allocator);
+        if (self.dflash_pol) |*pol| {
+            const draft_ms = @as(f32, @floatFromInt(dflash_kv_watch.read())) / @as(f32, std.time.ns_per_ms);
+            pol.draft.sample(draft_ms);
+            m = self.dflashPolicyRows(&sel_path, m_draft) - 1;
+            self.dflash_round_width = m;
+            if (m == 0) {
+                self.dflash_unobserved = true;
+                const plain_watch = io_util.Stopwatch.init(self.timer.io);
+                const plain = try self.dflashPlainRound(allocator, t1, serial, stochastic, false);
+                const plain_ms = @as(f32, @floatFromInt(plain_watch.read())) / @as(f32, std.time.ns_per_ms);
+                pol.plain.sample(plain_ms);
+                self.dflashRecordDrafted(1, dflash_kv_watch.read());
+                return plain;
+            }
+        }
+        const ids_i32 = try allocator.alloc(i32, m);
+        defer allocator.free(ids_i32);
+        for (sel_path.ids[0..m], ids_i32) |v, *d| d.* = @intCast(v);
+        const row_shape = [_]c_int{ 1, @intCast(m) };
+        const host_arr = mlx.mlx_array_new_data(ids_i32.ptr, &row_shape, 2, .int32);
+        defer _ = mlx.mlx_array_free(host_arr);
+        var rerank_ids = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(rerank_ids);
+        try mlx.check(mlx.mlx_array_set(&rerank_ids, host_arr));
+        if (tracing) {
+            try mlx.check(mlx.mlx_array_eval(rerank_ids));
+            self.dflash_trace.add(.head, ph.read());
+            ph.reset();
+        }
+        return try self.dflashVerify(allocator, .{
+            .t1 = t1,
+            .m = m,
+            .m_draft = m_draft,
+            .anchor_pos = anchor_pos,
+            .kv_step_snap = kv_step_snap,
+            .serial = serial,
+            .stochastic = stochastic,
+            .tracing = tracing,
+            .ph = &ph,
+            .watch = dflash_kv_watch,
+            .draft_ids = rerank_ids,
+            .sel_path = &sel_path,
             .draft_q = .{ .ctx = null },
         });
     }

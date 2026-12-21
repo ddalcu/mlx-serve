@@ -86,7 +86,10 @@ pub fn dflashTreeRound(
     depth[0] = 0;
     toks[0] = @intCast(t1);
     if (copy.len == 0) {
-        var lat = try dflash_mod.lattice(allocator, &model.selector.?, model.config.selector_top_k, blk_hidden.?, draft_logits.?, t1, s);
+        var lat = if (draft_logits) |dl|
+            try dflash_mod.lattice(allocator, &model.selector.?, model.config.selector_top_k, blk_hidden.?, dl, t1, s)
+        else
+            try dflash_mod.latticeRerank(allocator, model, xfm, blk_hidden.?, m, t1, s);
         defer lat.deinit(allocator);
         // A sampled target's scores carry its own noise at each position's candidates.
         const noise: ?[]f32 = if (serial) try self.treeNoise(allocator, &lat) else null;
