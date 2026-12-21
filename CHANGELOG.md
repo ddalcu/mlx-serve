@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Requests with `repeat_penalty`, `presence_penalty` or `frequency_penalty` batch-decode with the other requests on their model** instead of decoding one at a time (`decode_serial_total{reason="penalty"}`); each row is penalized from its own history before the batched draw.
+
 - **Reasoning effort options appear before a model is loaded** when its template is readable; Inkling2's identical numeric `xhigh` and `max` levels collapse to one option.
 
 - **`X-Cache-Group: <id>` partitions the prefix cache per request**: entries committed under one group never restore into another, and requests sharing a group share hits. The SSD cache's model fingerprint now covers the weight files, so a checkpoint rewritten in place under the same path no longer restores K/V the old weights computed.
