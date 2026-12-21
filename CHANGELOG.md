@@ -4,6 +4,8 @@
 
 - **An embedding request posted during a long chat prefill no longer waits for the whole prompt** (#1959): it runs at the next chunk boundary, as queued image encodes do.
 
+- **An unloaded Nemotron 3.5 Transcribe pack lists `transcription` in `/v1/models`** beside its chat capabilities, as the loaded row does (#1952).
+
 - **A DSpine2 drafter passed to `--drafter` no longer stops the load**: the server warns and serves without a drafter until DSpine2 drafting lands (#1878).
 
 - **Requests with `repeat_penalty`, `presence_penalty` or `frequency_penalty` batch-decode with the other requests on their model** instead of decoding one at a time (`decode_serial_total{reason="penalty"}`); each row is penalized from its own history before the batched draw.
