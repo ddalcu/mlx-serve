@@ -94,16 +94,10 @@ pub const MAX_JSON_DEPTH = 4096;
 pub fn jsonNestingDepth(body: []const u8) usize {
     var depth: usize = 0;
     var max: usize = 0;
-    var in_str = false;
     var i: usize = 0;
     while (i < body.len) : (i += 1) {
-        const c = body[i];
-        if (in_str) {
-            if (c == '\\') i += 1 else if (c == '"') in_str = false;
-            continue;
-        }
-        switch (c) {
-            '"' => in_str = true,
+        switch (body[i]) {
+            '"' => i = jsonStringEnd(body, i + 1),
             '[', '{' => {
                 depth += 1;
                 max = @max(max, depth);
@@ -113,6 +107,29 @@ pub fn jsonNestingDepth(body: []const u8) usize {
         }
     }
     return max;
+}
+
+/// The closing quote, or body.len for an unterminated string.
+fn jsonStringEnd(body: []const u8, start: usize) usize {
+    const width = 16;
+    const quotes: @Vector(width, u8) = @splat('"');
+    const escapes: @Vector(width, u8) = @splat('\\');
+    var i = start;
+    while (i < body.len) {
+        const end = @min(i + width, body.len);
+        if (end - i == width) {
+            const block: @Vector(width, u8) = body[i..][0..width].*;
+            if (!@reduce(.Or, block == quotes) and !@reduce(.Or, block == escapes)) {
+                i = end;
+                continue;
+            }
+        }
+        // A backslash in the last lane also consumes the first byte of the next block.
+        while (i < end) : (i += 1) {
+            if (body[i] == '\\') i += 1 else if (body[i] == '"') return i;
+        }
+    }
+    return body.len;
 }
 
 /// A request's head, read before anything is allocated for its body.
@@ -681,6 +698,18 @@ test "jsonNestingDepth: brackets inside strings never count" {
     const open: [5000]u8 = @splat('[');
     const close: [5000]u8 = @splat(']');
     try testing.expectEqual(@as(usize, 5000), jsonNestingDepth(&(open ++ close)));
+}
+
+test "jsonNestingDepth: an escape can straddle a block boundary" {
+    try testing.expectEqual(@as(usize, 3), jsonNestingDepth(
+        \\["0123456789abcdef0123456789abcde\"[[[[", [["end"]]]
+    ));
+    try testing.expectEqual(@as(usize, 3), jsonNestingDepth(
+        \\["0123456789abcdef0123456789abcde\\", [["end"]]]
+    ));
+    try testing.expectEqual(@as(usize, 1), jsonNestingDepth(
+        \\["unterminated\"[[[\
+    ));
 }
 
 test "findContentLength parses header" {

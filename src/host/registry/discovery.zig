@@ -30,6 +30,9 @@ const FsPackDir = pack_dir.FsPackDir;
 const registry = @import("../../plugins/registry.zig");
 const sdk_plugin = @import("../../sdk/plugin.zig");
 const template_load = @import("../chat/template_load.zig");
+const effort = @import("../chat/effort.zig");
+const generation = @import("../../sdk/config/generation.zig");
+const abi_plugin = @import("../../abi/plugin.zig");
 
 /// The file whose presence makes a media pack of `model_type` COMPLETE (its plugin's `required_file`), or null. Every
 /// H3/LTX download holds a valid config.json for the tens of minutes its big weights are still `.partial`: registering
@@ -825,6 +828,8 @@ pub const StubMeta = struct {
     is_aligner: bool = false,
     /// The chat template can open a reasoning block (`templateSupportsThinking`).
     has_thinking: bool = false,
+    reasoning_levels: ?effort.ReasoningLevels = null,
+    reasoning_default_on: ?bool = null,
     /// bert, or a bidirectional embedding model (EmbeddingGemma) — the stub
     /// advertises "embeddings" and no chat capabilities.
     is_encoder: bool = false,
@@ -1023,10 +1028,34 @@ pub fn readStubMeta(io: std.Io, allocator: std.mem.Allocator, abs_path: []const 
 
     const sniff = sniffChatTemplate(io, allocator, dir);
     var meta = parseStubMeta(allocator, bytes, sniff.present);
-    if (mlx_engine.api().plugin_stub(io, allocator, trimmed, bytes)) |st| applyServedStub(&meta, st);
+    const plugin_stub = mlx_engine.api().plugin_stub(io, allocator, trimmed, bytes);
+    if (plugin_stub) |p| applyServedStub(&meta, p);
     if (meta.experts_stream) meta.expert_bank = expertBank(allocator, trimmed);
     // A chat pack with no template of its own runs the embedded one, and each of those thinks.
     meta.has_thinking = meta.has_chat and (sniff.thinking or !sniff.present);
+    if (meta.has_chat) {
+        if (template_load.loadChatConfigForMetadata(io, allocator, trimmed)) |loaded| {
+            var chat = loaded;
+            defer chat.deinit();
+            if (templateSupportsThinking(chat.chat_template)) meta.reasoning_levels = effort.reasoningLevels(chat.chat_template);
+        } else |_| {}
+        if (meta.reasoning_levels != null) {
+            var shell: abi_plugin.Shell = .{};
+            if (dir.readFileAlloc(io, "generation_config.json", allocator, .limited(1 << 20))) |gen| {
+                defer allocator.free(gen);
+                generation.applyJson(gen, &shell);
+            } else |_| {}
+            meta.reasoning_default_on = switch (shell.gen.enable_thinking) {
+                .on => true,
+                .off => false,
+                .unset => switch (if (plugin_stub) |p| p.thinking_default else .unset) {
+                    .on => true,
+                    .off, .on_with_tools => false,
+                    .unset => null,
+                },
+            };
+        }
+    }
     meta.has_mtp = mtp.dirAdvertisesMtp(io, allocator, dir);
     // A sentence-transformers pooling sidecar marks embedding capability even
     // when config.json says nothing (the load path parses its mode; the stub
@@ -1047,7 +1076,8 @@ pub fn templateSupportsThinking(tmpl: []const u8) bool {
         std.mem.indexOf(u8, tmpl, "[THINK]") != null or
         std.mem.indexOf(u8, tmpl, "<ifm|think") != null or
         std.mem.indexOf(u8, tmpl, "thought") != null or
-        std.mem.indexOf(u8, tmpl, "<|channel>") != null;
+        std.mem.indexOf(u8, tmpl, "<|channel>") != null or
+        std.mem.indexOf(u8, tmpl, "<|content_thinking|>") != null;
 }
 
 const TemplateSniff = struct { present: bool = false, thinking: bool = false };

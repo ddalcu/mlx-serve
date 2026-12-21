@@ -2389,8 +2389,12 @@ const BufferSplit = sdk_host.BufferSplit;
 
 /// Whether the bundled drafter loads: with the kernels on (only they serve a verify) and on an Apple9+ GPU (M3 on) or
 /// an unknown one. On an M1 a few-row verify costs so much more than a step that drafted decode ran under serial.
+/// M2 (gen 14) drafts only under `MLX_SERVE_INKLING2_DRAFT=1`: it wins on repetitive text and loses on prose.
 fn draftsOn(gen: u32, fused: bool) bool {
-    return fused and (gen == 0 or gen >= 15);
+    if (!fused) return false;
+    if (gen == 0 or gen >= 15) return true;
+    if (gen == 14) return env.one(.MLX_SERVE_INKLING2_DRAFT);
+    return false;
 }
 
 fn loadLayer(at: At, c: *const config.Config, i: u32) !layers.Layer {
@@ -2726,6 +2730,15 @@ test "inkling2: the bundled drafter loads on Apple9 and later only" {
     for ([_]u32{ 13, 14 }) |g| try std.testing.expect(!draftsOn(g, true));
     for ([_]u32{ 0, 15, 16, 17 }) |g| try std.testing.expect(draftsOn(g, true));
     try std.testing.expect(!draftsOn(17, false));
+}
+
+test "inkling2: MLX_SERVE_INKLING2_DRAFT=1 opts M2 (gen 14) in only, and never M1" {
+    const ov = env.override(.MLX_SERVE_INKLING2_DRAFT, "1");
+    defer ov.restore();
+    try std.testing.expect(draftsOn(14, true));
+    try std.testing.expect(!draftsOn(13, true));
+    try std.testing.expect(!draftsOn(14, false));
+    try std.testing.expect(draftsOn(15, true));
 }
 
 // Bar: a GPU that loads no drafter keeps no drafter context, so its memory plan holds no bytes a token for one.

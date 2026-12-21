@@ -241,7 +241,7 @@ pub fn stubOf(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, raw_json:
     var p: abi.Parsed = .{};
     if (!table.parse(&dir, abi.Str.of(config_json), .{}, null, true, &p).isOk()) return null;
     defer table.free_parsed(&p);
-    return .{ .shell = p.shell, .caps = p.caps, .speaks = p.speech.codebooks != 0 };
+    return .{ .shell = p.shell, .caps = p.caps, .speaks = p.speech.codebooks != 0, .thinking_default = p.chat.thinking_default };
 }
 
 fn optF32(v: f32) ?f32 {

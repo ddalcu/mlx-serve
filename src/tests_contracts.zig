@@ -34,6 +34,7 @@ test {
     _ = @import("sdk/blocks/ssm/mamba2_decode.zig");
     _ = @import("sdk/blocks/hc/hc_decode2_test.zig");
     _ = @import("sdk/blocks/linear/qmatmul_test.zig");
+    _ = @import("sdk/blocks/linear/gemm_bf16_cuda.zig");
     _ = @import("sdk/blocks/linear/qmv_rows_test.zig");
     _ = @import("sdk/blocks/linear/verify_projection_test.zig");
     _ = @import("sdk/blocks/linear/verify_qmm_test.zig");

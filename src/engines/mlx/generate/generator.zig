@@ -771,6 +771,7 @@ pub const Generator = struct {
     pub const drainPipelineForBatch = @import("pipeline.zig").drainPipelineForBatch;
     pub const noteSampleDraw = @import("pipeline.zig").noteSampleDraw;
     pub const sampleLazy = @import("pipeline.zig").sampleLazy;
+    pub const penalizedLogits = @import("pipeline.zig").penalizedLogits;
     pub const upcomingToken = @import("pipeline.zig").upcomingToken;
     pub const resolvePendingToken = @import("pipeline.zig").resolvePendingToken;
     const DrainResult = @import("pipeline.zig").DrainResult;

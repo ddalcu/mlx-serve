@@ -1656,6 +1656,22 @@ fn recurSpec(comptime name: []const u8, served: []const Shape, tiles: [3]spec.Ti
 const one_step: spec.Sums = .{ .f16 = 0, .bf16 = 0, .exact = false, .why = "one fused multiply-add an element: no sums" };
 
 pub fn register(set: *kc.Set) !void {
+    const check = kc.limits.checkCudaAll;
+    try check(set.a, .{ .name = "nemochonk_gdp_prework", .threads = 32 }, 0);
+    try check(set.a, .{ .name = "nemochonk_gdp_gatenorm", .threads = 32 }, 0);
+    // Four rows of Q, K, V, reads, decay and beta at the largest fused geometry.
+    const shared = 4 * (128 + 64 + 1) * (8 + 1) * @sizeOf(f32);
+    inline for (.{ "", "_seq" }) |suffix| {
+        try check(set.a, .{ .name = "nemochonk_gdp_decode" ++ suffix, .threads = 256 }, shared);
+        try check(set.a, .{ .name = "nemochonk_gdp_recur" ++ suffix, .threads = 128 }, 0);
+    }
+
+    const fusion = @import("fusion_cuda.zig");
+    inline for (.{ fusion.activation_kernel, fusion.write_kernel }) |k| {
+        try kc.limits.checkCudaAll(set.a, .{ .name = k.name, .threads = fusion.threads }, 0);
+    }
+    try kc.limits.checkCudaAll(set.a, .{ .name = fusion.read_kernel.name, .threads = fusion.rms_threads }, 4 * @sizeOf(f32));
+
     try kit.add(set, Expert, &picks_l, .{ .runs = false }, expertSpec(false));
     try kit.add(set, Expert, &runs_l, .{ .runs = true }, expertSpec(true));
     try kit.add(set, CompactUp, &compact_up_l, .{}, .{

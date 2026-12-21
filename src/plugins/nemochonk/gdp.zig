@@ -12,6 +12,8 @@ const mlx = @import("../../mlx/ffi.zig");
 const Scope = @import("../../mlx/scope.zig").Scope;
 const config = @import("config.zig");
 const weights = @import("weights.zig");
+const cuda = @import("cuda.zig");
+const gpu = @import("../../sdk/blocks/cuda_launch.zig");
 const kernels = @import("kernels.zig");
 
 const Array = mlx.mlx_array;
@@ -28,6 +30,24 @@ fn stableSoftplusF32(sc: *Scope, x: Array) !Array {
     const sp = try sc.res(mlx.mlx_log1p(&log1p_raw, ex, sc.s), &log1p_raw);
     var out_raw = mlx.mlx_array_new();
     return sc.res(mlx.mlx_where(&out_raw, le, sp, x, sc.s), &out_raw);
+}
+
+pub fn gatesF32(sc: *Scope, decay_raw: Array, beta_raw: Array, exp_a: Array, dt_bias: Array, floor: ?f32, h: c_int, khh: c_int) !struct { decay: Array, beta: Array } {
+    const decay_f32 = if (mlx.mlx_array_dtype(decay_raw) == .float32) decay_raw else try sc.astype(decay_raw, .float32);
+    const u = try sc.add(decay_f32, dt_bias);
+    const sp = try stableSoftplusF32(sc, u);
+    var log_g = try sc.neg(try sc.mul(exp_a, sp));
+    if (floor) |lb| {
+        const lb_arr = try sc.scalar(lb);
+        var clamp_raw = mlx.mlx_array_new();
+        log_g = try sc.res(mlx.mlx_maximum(&clamp_raw, log_g, lb_arr, sc.s), &clamp_raw);
+    }
+    var g_dec_raw = mlx.mlx_array_new();
+    const g_decay = try sc.res(mlx.mlx_exp(&g_dec_raw, log_g, sc.s), &g_dec_raw);
+
+    const beta_f32 = if (mlx.mlx_array_dtype(beta_raw) == .float32) beta_raw else try sc.astype(beta_raw, .float32);
+    const beta = try sc.reshape(try sc.sigmoid(beta_f32), &.{ 1, mlx.getShape(decay_raw)[1], h, khh });
+    return .{ .decay = g_decay, .beta = beta };
 }
 
 /// Forward one GDP linear-attention layer with independent per-slot states and joined projections.
@@ -93,28 +113,26 @@ pub fn forward(
         beta_raw = try w.w_beta.forward(sc, x);
     }
 
-    // 2. Gates (`g`, `beta`) in FP32 (`w.exp_a` precomputed at load).
-    const decay_f32 = if (mlx.mlx_array_dtype(decay_raw) == .float32) decay_raw else try sc.astype(decay_raw, .float32);
-    const u = try sc.add(decay_f32, w.dt_bias);
-    const sp = try stableSoftplusF32(sc, u);
-    var log_g = try sc.neg(try sc.mul(w.exp_a, sp));
-    if (cfg.gdp_decay_lower_bound) |lb| {
-        const lb_arr = try sc.scalar(lb);
-        var clamp_raw = mlx.mlx_array_new();
-        log_g = try sc.res(mlx.mlx_maximum(&clamp_raw, log_g, lb_arr, sc.s), &clamp_raw);
+    if (gpu.enabled(sc.s)) {
+        const bf16 = act_dt == .bfloat16 and for ([_]Array{ qkv_src, gate_src, decay_raw, beta_raw }) |x| {
+            if (mlx.mlx_array_dtype(x) != .bfloat16) break false;
+        } else true;
+        if (bf16) {
+            const rows = if (w.in_proj.w.ctx != null) qkv_src else try sc.concat(&.{ qkv_src, gate_src, decay_raw, beta_raw }, 2);
+            if (try cuda.forward(sc, cfg, w, rows, ops, caches, layer, capture_verify, parts, t)) |flat|
+                return w.wo.partial(sc, flat, f32_parts);
+        } else _ = gpu.decline("NemoChonk GDP", "expected BF16 input and projections");
     }
-    var g_dec_raw = mlx.mlx_array_new();
-    const g_decay = try sc.res(mlx.mlx_exp(&g_dec_raw, log_g, sc.s), &g_dec_raw);
 
-    const beta_f32 = if (mlx.mlx_array_dtype(beta_raw) == .float32) beta_raw else try sc.astype(beta_raw, .float32);
-    const beta = try sc.reshape(try sc.sigmoid(beta_f32), &.{ 1, total, h, khh });
+    // 2. Gates (`g`, `beta`) in FP32 (`w.exp_a` precomputed at load).
+    const gates = try gatesF32(sc, decay_raw, beta_raw, w.exp_a, w.dt_bias, cfg.gdp_decay_lower_bound, h, khh);
 
     // 3. Depthwise causal Conv1d + SiLU + L2-norm + K_hh Householder recurrence.
     for (caches, 0..) |cache, i| {
         const start = @as(c_int, @intCast(i)) * t;
         const qkv_row = if (caches.len == 1) qkv_src else try sc.slice(qkv_src, 1, start, start + t);
-        const g_row = if (caches.len == 1) g_decay else try sc.slice(g_decay, 1, start, start + t);
-        const beta_row = if (caches.len == 1) beta else try sc.slice(beta, 1, start, start + t);
+        const g_row = if (caches.len == 1) gates.decay else try sc.slice(gates.decay, 1, start, start + t);
+        const beta_row = if (caches.len == 1) gates.beta else try sc.slice(gates.beta, 1, start, start + t);
         const prev_conv_raw = ops.state(cache, layer, .conv);
         const prev_conv: Array = if (prev_conv_raw.ctx != null)
             .{ .ctx = prev_conv_raw.ctx }

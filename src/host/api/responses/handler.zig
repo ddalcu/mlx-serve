@@ -949,6 +949,7 @@ fn handleResponsesInner(
             .vision_embeddings = slot_ve_resp,
             .media = mm.media,
             .cache_key = cache_key,
+            .cache_group = stream.cache_group,
             .client = stream.client,
             .priority = stream.priority,
             .mrope_pos = slot_mrope.pos,

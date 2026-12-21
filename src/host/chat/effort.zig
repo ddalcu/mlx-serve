@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const testing = std.testing;
+const Effort = @import("../api/generation_settings.zig").Effort;
 
 const Message = @import("types.zig").Message;
 const ChatConfig = @import("types.zig").ChatConfig;
@@ -229,53 +230,82 @@ fn mappedEffort(tpl: []const u8, effort: ?[]const u8, enable_thinking: bool) []c
     return familyEffort(tpl, effort, enable_thinking) orelse if (enable_thinking) "high" else "no_think";
 }
 
-/// The client vocabulary `reasoning_effort` accepts, weakest→strongest;
-/// "none" is the enable_thinking off switch, not a level, so the list skips it.
-const effort_words = [_][]const u8{ "minimal", "low", "medium", "high", "xhigh", "max" };
+/// Positive levels and their request aliases, cached without borrowing the template.
+pub const ReasoningLevels = struct {
+    levels: std.EnumSet(Effort),
+    aliases: std.EnumArray(Effort, Effort),
+    default: Effort,
 
-/// The /v1/models effort fields (issue #1852): `reasoning_efforts` is the
-/// DISTINCT levels `mappedEffort` can emit on the thinking arm — aliases that
-/// share a template word (qwen3.8's high/xhigh) collapse to one entry, so a
-/// client picker only offers what differs; every emitted word is client
-/// vocabulary, sendable back as `reasoning_effort`. `reasoning_default` is
-/// the level a request that omits `reasoning_effort` renders — the caller
-/// passes the resolveThinking result, so a configured override shows — or
-/// "none" when that default is thinking off (the client's off word; the
-/// family's own would resolve thinking ON if sent back). Null when the template
-/// takes no effort level at all.
-pub fn reasoningLevelsPart(allocator: std.mem.Allocator, tpl: []const u8, default_effort: ?[]const u8, default_thinking: bool) !?[]u8 {
-    // Outside the known families only hy3 reads `reasoning_effort`; a thinking template
-    // that never names it (Gemma 4, Qwen3.5) renders the same with any value, so the
-    // fallback's "high" would advertise a level that changes nothing.
-    if (familyEffort(tpl, null, true) == null and std.mem.indexOf(u8, tpl, "reasoning_effort") == null) return null;
-    var buf = std.ArrayList(u8).empty;
-    errdefer buf.deinit(allocator);
-    try buf.appendSlice(allocator, ",\"reasoning_efforts\":[");
-    var seen: [effort_words.len][]const u8 = undefined;
-    var n: usize = 0;
-    for (effort_words) |w| {
-        const level = mappedEffort(tpl, w, true);
-        for (seen[0..n]) |s| {
-            if (std.mem.eql(u8, s, level)) break;
-        } else {
-            seen[n] = level;
-            n += 1;
-            if (n > 1) try buf.append(allocator, ',');
-            try buf.append(allocator, '"');
-            try buf.appendSlice(allocator, level);
-            try buf.append(allocator, '"');
+    pub fn jsonPart(self: ReasoningLevels, allocator: std.mem.Allocator, default: ?Effort) ![]u8 {
+        var buf = std.ArrayList(u8).empty;
+        errdefer buf.deinit(allocator);
+        try buf.appendSlice(allocator, ",\"reasoning_efforts\":[");
+        var levels = self.levels.iterator();
+        var first = true;
+        while (levels.next()) |level| {
+            if (!first) try buf.append(allocator, ',');
+            first = false;
+            try buf.print(allocator, "\"{s}\"", .{@tagName(level)});
         }
+        try buf.append(allocator, ']');
+        if (default) |level| try buf.print(allocator, ",\"reasoning_default\":\"{s}\"", .{@tagName(level)});
+        return buf.toOwnedSlice(allocator);
     }
-    try buf.appendSlice(allocator, "],\"reasoning_default\":\"");
-    // The default is emitted in the CLIENT vocabulary, since a client preselecting
-    // it sends it back as `reasoning_effort`: thinking-off reads "none" there —
-    // the family's own off word ("no_think"/"off") would resolve thinking ON.
-    try buf.appendSlice(allocator, if (!default_thinking)
-        "none"
-    else
-        mappedEffort(tpl, default_effort, true));
-    try buf.append(allocator, '"');
-    return try buf.toOwnedSlice(allocator);
+};
+
+fn inklingMap(tpl: []const u8) ?[]const u8 {
+    if (std.mem.indexOf(u8, tpl, "Thinking effort level") == null) return null;
+    const decl = std.mem.indexOf(u8, tpl, "set effort_map") orelse return null;
+    const eq = std.mem.indexOfPos(u8, tpl, decl, "=") orelse return null;
+    const literal = std.mem.trimStart(u8, tpl[eq + 1 ..], " \t\r\n");
+    if (!std.mem.startsWith(u8, literal, "{")) return null;
+    const end = std.mem.indexOf(u8, literal, "}") orelse return null;
+    return literal[0 .. end + 1];
+}
+
+fn inklingNumber(map: []const u8, word: []const u8) ?f64 {
+    var buf: [16]u8 = undefined;
+    const key = std.fmt.bufPrint(&buf, "\"{s}\":", .{word}) catch unreachable;
+    const pos = std.mem.indexOf(u8, map, key) orelse return null;
+    const value = std.mem.trimStart(u8, map[pos + key.len ..], " \t\r\n");
+    const end = std.mem.indexOfAny(u8, value, ",}") orelse return null;
+    const number = std.fmt.parseFloat(f64, std.mem.trim(u8, value[0..end], " \t\r\n")) catch return null;
+    return if (std.math.isFinite(number)) number else null;
+}
+
+fn advertisedEffort(tpl: []const u8, effort: ?[]const u8) ?Effort {
+    const word = mappedEffort(tpl, effort, true);
+    // Inkling's words render numeric strengths; prefer the highest name for equal strengths.
+    if (inklingMap(tpl)) |map| if (inklingNumber(map, word)) |number| {
+        for ([_]Effort{ .max, .xhigh, .high, .medium, .low, .minimal }) |candidate| {
+            const name = @tagName(candidate);
+            if (!std.mem.eql(u8, mappedEffort(tpl, name, true), name)) continue;
+            if (inklingNumber(map, name)) |value| if (value == number) return candidate;
+        }
+    };
+    return std.meta.stringToEnum(Effort, word);
+}
+
+pub fn reasoningLevels(tpl: []const u8) ?ReasoningLevels {
+    if (familyEffort(tpl, null, true) == null and std.mem.indexOf(u8, tpl, "reasoning_effort") == null) return null;
+    var info: ReasoningLevels = .{
+        .levels = .empty,
+        .aliases = .initFill(.none),
+        .default = advertisedEffort(tpl, null) orelse return null,
+    };
+    for (std.enums.values(Effort)) |e| {
+        const mapped = advertisedEffort(tpl, @tagName(e)) orelse return null;
+        info.aliases.set(e, mapped);
+        if (e != .none) info.levels.insert(mapped);
+    }
+    return info;
+}
+
+/// The default is in client vocabulary, so selecting it sends back the same effective level.
+pub fn reasoningLevelsPart(allocator: std.mem.Allocator, tpl: []const u8, default_effort: ?[]const u8, default_thinking: bool) !?[]u8 {
+    const info = reasoningLevels(tpl) orelse return null;
+    const default = if (default_thinking) advertisedEffort(tpl, default_effort) else .none;
+    return try info.jsonPart(allocator, default);
 }
 
 pub fn serializeExtraContext(allocator: std.mem.Allocator, chat_config: *const ChatConfig, enable_thinking: bool, effort: ?[]const u8) ![]const u8 {
@@ -774,9 +804,9 @@ test "reasoningLevelsPart: the thinking arm's distinct levels, weakest first; al
         .{ .tpl = "{%- set _sv_reasoning_effort = reasoning_effort -%}", .effort = null, .thinking = false, .want = efforts ++ "\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\"" ++ default ++ "none\"" },
         // K2-Horizon: high|medium|low, default high.
         .{ .tpl = "{%- set think_tag = 'ifm|think' -%}", .effort = null, .thinking = true, .want = efforts ++ "\"low\",\"medium\",\"high\"" ++ default ++ "high\"" },
-        // Inkling: a word only lists if the template's effort_map defines it (Inkling 2 adds xhigh).
+        // Inkling: distinct numeric strengths, including Inkling 2's xhigh/max alias.
         .{ .tpl = "{%- set effort_map = {\"none\": 0.0, \"minimal\": 0.1, \"low\": 0.2, \"medium\": 0.7, \"high\": 0.9, \"max\": 0.99} -%}Thinking effort level: ", .effort = null, .thinking = true, .want = efforts ++ "\"minimal\",\"low\",\"medium\",\"high\",\"max\"" ++ default ++ "high\"" },
-        .{ .tpl = "{%- set effort_map = {\"none\": 0.0, \"minimal\": 0.1, \"low\": 0.2, \"medium\": 0.7, \"high\": 0.9, \"xhigh\": 0.99, \"max\": 0.99} -%}Thinking effort level: ", .effort = null, .thinking = true, .want = efforts ++ "\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\"" ++ default ++ "high\"" },
+        .{ .tpl = "{%- set effort_map = {\"none\": 0.0, \"minimal\": 0.1, \"low\": 0.2, \"medium\": 0.7, \"high\": 0.9, \"xhigh\": 0.99, \"max\": 0.99} -%}Thinking effort level: ", .effort = null, .thinking = true, .want = efforts ++ "\"minimal\",\"low\",\"medium\",\"high\",\"max\"" ++ default ++ "high\"" },
         .{ .tpl = "{%- set effort_map = {\"none\": 0.0, \"minimal\": 0.1, \"low\": 0.2, \"medium\": 0.7, \"high\": 0.9, \"max\": 0.99} -%}Thinking effort level: ", .effort = null, .thinking = false, .want = efforts ++ "\"minimal\",\"low\",\"medium\",\"high\",\"max\"" ++ default ++ "none\"" },
         // hy3 reads `reasoning_effort` outside every family sniff: one level; off reports "none".
         .{ .tpl = "{{ reasoning_effort }}{% if enable_thinking %}<think>{% endif %}", .effort = null, .thinking = true, .want = efforts ++ "\"high\"" ++ default ++ "high\"" },
@@ -841,4 +871,33 @@ test "reasoningLevelsPart: every advertised value, sent back as reasoning_effort
             if (enable) try testing.expectEqualStrings(w, rendered);
         }
     }
+}
+
+test "reasoning metadata: Inkling2 numeric aliases collapse without changing request words" {
+    const a = testing.allocator;
+    const tpl = @embedFile("../../fixtures/inkling2_chat_template.jinja");
+    const cfg = ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    for ([_][]const u8{ "xhigh", "max" }) |word| {
+        const part = (try reasoningLevelsPart(a, tpl, word, true)).?;
+        defer a.free(part);
+        try testing.expectEqualStrings(",\"reasoning_efforts\":[\"minimal\",\"low\",\"medium\",\"high\",\"max\"],\"reasoning_default\":\"max\"", part);
+        const context = try serializeExtraContext(a, &cfg, true, word);
+        defer a.free(context);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, context, .{});
+        defer parsed.deinit();
+        try testing.expectEqualStrings(word, parsed.value.object.get("reasoning_effort").?.string);
+    }
+    const render = @import("render.zig").renderChatTemplate;
+    const messages = [_]Message{.{ .role = "user", .content = "Hi" }};
+    const xhigh = try render(a, &messages, &cfg, null, null, true, "xhigh", false);
+    defer a.free(xhigh);
+    const max = try render(a, &messages, &cfg, null, null, true, "max", false);
+    defer a.free(max);
+    try testing.expect(std.mem.indexOf(u8, xhigh, "Thinking effort level: 0.99") != null);
+    try testing.expectEqualStrings(xhigh, max);
+
+    const expression = "{%- set effort_map = {\"none\": 0.0, \"minimal\": 0.1, \"low\": 0.2, \"medium\": 0.7, \"high\": 0.9, \"xhigh\": 0.9 + 0.08, \"max\": 0.99} -%}Thinking effort level: ";
+    const part = (try reasoningLevelsPart(a, expression, "xhigh", true)).?;
+    defer a.free(part);
+    try testing.expectEqualStrings(",\"reasoning_efforts\":[\"minimal\",\"low\",\"medium\",\"high\",\"xhigh\",\"max\"],\"reasoning_default\":\"xhigh\"", part);
 }

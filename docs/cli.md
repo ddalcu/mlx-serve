@@ -25,9 +25,10 @@ Short names, `org/repo` HuggingFace ids, and `name:tag` all work. Models land in
 
 ## Preparing a pack for each tensor rank
 
-`mlx-serve dist-cut <model_dir> --in-place --rank R --size N [--stages]` cuts a pack for one
-tensor rank, one safetensors file at a time. **Run it on a copy.** The command requires
-`--in-place` because it rewrites the pack's files. Rerun the same command to resume.
+`mlx-serve dist-cut <model_dir> (--in-place | --out <dir>) --rank R --size N [--stages]` cuts a pack for one
+tensor rank, one safetensors file at a time. Use `--out <dir>` to write the rank's pack to a new
+or empty directory outside the source and leave the source untouched. The parent must exist.
+`--in-place` rewrites the pack's files. **Run it on a copy.** Rerun the same command to resume.
 A cut copy pairs with a whole copy of the same pack, so you can cut one Mac at a time.
 Use each Mac's own rank (starting at 0) and the same size and stage setting across Macs.
 `--stages` cuts the DSpark stages and requires them to split at load. Engram tables and

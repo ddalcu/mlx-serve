@@ -4455,6 +4455,11 @@ pub fn modelFingerprint(allocator: std.mem.Allocator, io: std.Io, model_dir: []c
 /// (`ModelConfig.cacheLayoutNamespace`). A layout that changes what the stored
 /// K/V mean gets a versioned marker, so an old SSD root is never restored into
 /// it; null keeps the historical fingerprint.
+///
+/// The weight shards' (name, size, mtime) stats ride in the fingerprint too, so a hot
+/// weight reload under the same path — an RL loop rewriting its checkpoint in place —
+/// rolls the root instead of restoring K/V computed by the previous weights (the LoRA
+/// namespace's `hashAdapter` makes the same promise for a retrained adapter).
 pub fn modelFingerprintWithLayout(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -4472,6 +4477,7 @@ pub fn modelFingerprintWithLayout(
         const mt: i128 = st.mtime.nanoseconds;
         h.update(std.mem.asBytes(&mt));
     }
+    try hashWeightFiles(allocator, io, model_dir, &h);
     if (model.getConfigOverrides()) |raw| h.update(raw);
     // A per-model `config_overrides` re-shapes the same geometry (a rope scaling, a window), so it rolls the root:
     // keys stored under another rope mean something else. It is the document the LOAD parsed, not a fresh read of
@@ -4539,6 +4545,45 @@ fn statFile(io: std.Io, abs_path: []const u8) ?std.Io.File.Stat {
     const f = std.Io.Dir.openFileAbsolute(io, abs_path, .{}) catch return null;
     defer f.close(io);
     return f.stat(io) catch null;
+}
+
+/// The file kinds whose bytes decide the K/V: sharded or single-file weight sets.
+fn isWeightFileName(name: []const u8) bool {
+    return std.mem.endsWith(u8, name, ".safetensors") or
+        std.mem.endsWith(u8, name, ".gguf") or
+        std.mem.endsWith(u8, name, ".npz") or
+        std.mem.endsWith(u8, name, ".bin");
+}
+
+/// Fold every weight file's (name, size, mtime) in `model_dir`'s top level into `h`,
+/// sorted by name so the digest does not depend on directory iteration order. A dir that
+/// cannot be scanned contributes nothing — its load would fail before the cache is asked.
+fn hashWeightFiles(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u8, h: *std.hash.XxHash64) !void {
+    var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var names = std.ArrayList([]const u8).empty;
+    defer {
+        for (names.items) |n| allocator.free(n);
+        names.deinit(allocator);
+    }
+    var it = dir.iterate();
+    while (it.next(io) catch null) |entry| {
+        if (entry.kind != .file or !isWeightFileName(entry.name)) continue;
+        try names.append(allocator, try allocator.dupe(u8, entry.name));
+    }
+    std.mem.sort([]const u8, names.items, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+    h.update("\x00mlx-serve-weights\x00");
+    for (names.items) |name| {
+        h.update(name);
+        const st = dir.statFile(io, name, .{}) catch continue;
+        h.update(std.mem.asBytes(&st.size));
+        const mt: i128 = st.mtime.nanoseconds;
+        h.update(std.mem.asBytes(&mt));
+    }
 }
 
 fn fileSize(io: std.Io, abs_path: []const u8) ?u64 {
@@ -6727,6 +6772,51 @@ test "modelFingerprint: stable per path, rolls with config.json changes" {
 
     try testing.expectError(error.BadModelDir, modelFingerprint(testing.allocator, io, ""));
     try testing.expectError(error.BadModelDir, modelFingerprint(testing.allocator, io, "rel/path"));
+}
+
+// Bar: a checkpoint rewritten in place under the same path (an RL trainer's hot
+// weight reload) rolls the SSD root, so entries the old weights computed can
+// never restore into the new weights — while a re-read of untouched files keeps it.
+test "modelFingerprint: rolls when a weight shard is rewritten in place" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var buf: [512]u8 = undefined;
+    const base = try tmpRoot(&tmp, io, &buf);
+
+    try tmp.dir.createDirPath(io, "model-a");
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-a/config.json", .data = "{\"model_type\":\"x\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-a/model-00001-of-00002.safetensors", .data = "aaaa" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-a/model-00002-of-00002.safetensors", .data = "bbbb" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-a/tokenizer.json", .data = "{}" });
+    const dir_a = try std.fmt.allocPrint(testing.allocator, "{s}/model-a", .{base});
+    defer testing.allocator.free(dir_a);
+
+    const fp1 = try modelFingerprint(testing.allocator, io, dir_a);
+    defer testing.allocator.free(fp1);
+    // An untouched set keeps its root, and a non-weight file is not the weights.
+    const fp_again = try modelFingerprint(testing.allocator, io, dir_a);
+    defer testing.allocator.free(fp_again);
+    try testing.expectEqualStrings(fp1, fp_again);
+    std.Io.sleep(io, .fromMilliseconds(20), .real) catch {};
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-a/tokenizer.json", .data = "{\"x\":1}" });
+    const fp_tok = try modelFingerprint(testing.allocator, io, dir_a);
+    defer testing.allocator.free(fp_tok);
+    try testing.expectEqualStrings(fp1, fp_tok);
+
+    // A new checkpoint at the same path — same config, same shard names, new bytes.
+    std.Io.sleep(io, .fromMilliseconds(20), .real) catch {};
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-a/model-00002-of-00002.safetensors", .data = "cccc" });
+    const fp2 = try modelFingerprint(testing.allocator, io, dir_a);
+    defer testing.allocator.free(fp2);
+    try testing.expect(!std.mem.eql(u8, fp1, fp2));
+
+    // A GGUF set reloads the same way.
+    std.Io.sleep(io, .fromMilliseconds(20), .real) catch {};
+    try tmp.dir.writeFile(io, .{ .sub_path = "model-a/pack.gguf", .data = "zz" });
+    const fp3 = try modelFingerprint(testing.allocator, io, dir_a);
+    defer testing.allocator.free(fp3);
+    try testing.expect(!std.mem.eql(u8, fp2, fp3));
 }
 
 // Bar: a Nemotron-H SSD root written before its keys became NoPE is never
