@@ -9,6 +9,7 @@
 //! measures faster than the full head on this machine. Non-finite input or bounds decline to the plain head.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const env = @import("../../../env.zig");
 const os_mutex = @import("../../util/os_mutex.zig");
 const mlx = @import("../../../mlx/ffi.zig");
@@ -311,8 +312,18 @@ fn build(a: std.mem.Allocator, l: *const Linear, s: mlx.mlx_stream) !*Built {
     return b;
 }
 
+extern "kernel32" fn QueryPerformanceCounter(count: *i64) callconv(.winapi) c_int;
+extern "kernel32" fn QueryPerformanceFrequency(freq: *i64) callconv(.winapi) c_int;
+
 /// Nanosecond monotonic clock for the one-time calibration lap (no `Io` reaches this unit).
 fn nowNs() i128 {
+    if (comptime builtin.os.tag == .windows) {
+        var count: i64 = 0;
+        var freq: i64 = 0;
+        _ = QueryPerformanceCounter(&count);
+        _ = QueryPerformanceFrequency(&freq);
+        return @as(i128, @intCast(count)) * 1_000_000_000 / @as(i128, @intCast(freq));
+    }
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
     return @as(i128, @intCast(ts.sec)) * 1_000_000_000 + @as(i128, @intCast(ts.nsec));
