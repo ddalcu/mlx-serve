@@ -111,7 +111,7 @@ pub const Offline = struct {
 };
 
 /// What discovery reads of a served pack: the stub parse's shell and caps.
-pub const PluginStub = struct { shell: abi_plugin.Shell, caps: abi_plugin.Caps, speaks: bool = false };
+pub const PluginStub = struct { shell: abi_plugin.Shell, caps: abi_plugin.Caps, speaks: bool = false, thinking_default: abi_plugin.ThinkingDefault = .unset };
 
 /// What the host reads about a loaded MLX model.
 pub const Facts = struct {

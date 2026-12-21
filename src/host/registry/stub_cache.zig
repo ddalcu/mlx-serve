@@ -66,6 +66,17 @@ pub fn stampOf(io: std.Io, abs_path: []const u8) ?u64 {
         h.update(std.mem.asBytes(&st.size));
         h.update(std.mem.asBytes(&st.mtime.nanoseconds));
         stamp +%= h.final();
+        if (std.mem.eql(u8, entry.name, "tokenizer-compat")) {
+            // Editing an existing sidecar leaves the subdirectory's own mtime unchanged.
+            for ([_][]const u8{ "tokenizer-compat/tokenizer_config.json", "tokenizer-compat/chat_template.jinja" }) |name| {
+                const sidecar = dir.statFile(io, name, .{}) catch continue;
+                var nested = std.hash.Wyhash.init(0);
+                nested.update(name);
+                nested.update(std.mem.asBytes(&sidecar.size));
+                nested.update(std.mem.asBytes(&sidecar.mtime.nanoseconds));
+                stamp +%= nested.final();
+            }
+        }
     }
     return stamp;
 }
@@ -148,4 +159,25 @@ test "stub cache: a dir that is gone answers not found and is not kept" {
     try testing.expect(!c.get(testing.io, testing.allocator, "/nonexistent/mlx-serve-stub-cache").found);
     try testing.expect(!c.get(testing.io, testing.allocator, "").found);
     try testing.expectEqual(@as(u32, 0), c.rows.count());
+}
+
+test "stub cache: editing an existing tokenizer-compat template refreshes reasoning metadata" {
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = dense });
+    try tmp.dir.createDirPath(io, "tokenizer-compat");
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer-compat/tokenizer.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer-compat/tokenizer_config.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer-compat/chat_template.jinja", .data = "{{ messages }}" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try tmpPath(&tmp, &buf);
+    var c: Cache = .{ .gpa = testing.allocator };
+    defer c.deinit();
+    try testing.expect(c.get(io, testing.allocator, path).reasoning_levels == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer-compat/chat_template.jinja", .data = @embedFile("../../fixtures/qwen4_chat_template.jinja") });
+    const meta = c.get(io, testing.allocator, path);
+    try testing.expect(meta.reasoning_levels != null);
+    try testing.expect(meta.reasoning_levels.?.levels.contains(.xhigh));
+    try testing.expectEqual(@as(u64, 2), c.reads);
 }
