@@ -42,6 +42,7 @@ const MxExpertKey = struct { runs: bool, mapped: bool, rows: c_int, picks: c_int
 var gdp_conv_cfgs = KernelCfgCache(GdpConvCfgKey, 1, 8){};
 var gdp_blk_cfgs = KernelCfgCache(GdpBlkCfgKey, 1, 8){};
 var gdp_dec_cfgs = KernelCfgCache(GdpDecCfgKey, 1, 8){};
+var gdp_dec_seq_cfgs = KernelCfgCache(GdpDecCfgKey, 1, 8){};
 var wide_read_cfgs = KernelCfgCache(WideReadCfgKey, 1, 8){};
 var wide_write_cfgs = KernelCfgCache(WideWriteCfgKey, 1, 8){};
 var clamped_relu2_cfgs = KernelCfgCache(Relu2CfgKey, 1, 8){};
@@ -602,52 +603,65 @@ pub fn gdpConvSiluL2(
     return .{ .q_hat = q_hat, .k_hat = k_hat, .v_act = v_act, .new_conv = new_conv };
 }
 
-pub const GDP_HH_PRENORM_DECODE_SOURCE: [:0]const u8 =
-    \\const uint dk_idx = thread_position_in_threadgroup.x;
-    \\const uint dv_idx = thread_position_in_grid.y;
-    \\const uint h_idx  = thread_position_in_grid.z;
-    \\constexpr int N = Dk / 32;
-    \\const int T_len = q_hat_shape[1];
-    \\const size_t st_off = (size_t(h_idx) * size_t(Dv) + size_t(dv_idx)) * size_t(Dk);
-    \\float state[N];
-    \\for (int i = 0; i < N; ++i) {
-    \\  state[i] = state_in[st_off + uint(i) * 32 + dk_idx];
-    \\}
-    \\for (int t = 0; t < T_len; ++t) {
-    \\  const size_t th = size_t(t) * size_t(H) + size_t(h_idx);
-    \\  const float gd = g_decay[long(t) * g_decay_strides[1] + long(h_idx) * g_decay_strides[2]];
-    \\  for (int i = 0; i < N; ++i) state[i] *= gd;
-    \\  const size_t khh_base = th * size_t(Khh);
-    \\  for (int j = 0; j < Khh; ++j) {
-    \\    const size_t k_off = (khh_base + size_t(j)) * size_t(Dk);
-    \\    float kv[N];
-    \\    float kv_mem = 0.0f;
-    \\    for (int i = 0; i < N; ++i) {
-    \\      const float x = k_hat[k_off + uint(i) * 32 + dk_idx];
-    \\      kv[i] = x;
-    \\      kv_mem = fma(state[i], x, kv_mem);
-    \\    }
-    \\    const float v_val = v_act[(khh_base + size_t(j)) * size_t(Dv) + size_t(dv_idx)];
-    \\    const float b_val = beta[long(t) * beta_strides[1] + long(h_idx) * beta_strides[2] + long(j) * beta_strides[3]];
-    \\    const float delta = (v_val - simd_sum(kv_mem)) * b_val;
-    \\    for (int i = 0; i < N; ++i) {
-    \\      state[i] = fma(kv[i], delta, state[i]);
-    \\    }
-    \\  }
-    \\  const size_t q_off = th * size_t(Dk);
-    \\  float out = 0.0f;
-    \\  for (int i = 0; i < N; ++i) {
-    \\    out = fma(state[i], q_hat[q_off + uint(i) * 32 + dk_idx], out);
-    \\  }
-    \\  out = simd_sum(out);
-    \\  if (thread_index_in_simdgroup == 0) {
-    \\    y[th * size_t(Dv) + size_t(dv_idx)] = out;
-    \\  }
-    \\}
-    \\for (int i = 0; i < N; ++i) {
-    \\  state_out[st_off + uint(i) * 32 + dk_idx] = state[i];
-    \\}
-;
+pub fn gdpHouseholderPrenormSource(comptime capture_seq: bool) [:0]const u8 {
+    const seq_write = if (capture_seq)
+        \\  const size_t seq_off = size_t(t) * (size_t(H) * size_t(Dv) * size_t(Dk)) + st_off;
+        \\  for (int i = 0; i < N; ++i) {
+        \\    state_seq[seq_off + uint(i) * 32 + dk_idx] = state[i];
+        \\  }
+        \\
+    else
+        "";
+    return std.fmt.comptimePrint(
+        \\const uint dk_idx = thread_position_in_threadgroup.x;
+        \\const uint dv_idx = thread_position_in_grid.y;
+        \\const uint h_idx  = thread_position_in_grid.z;
+        \\constexpr int N = Dk / 32;
+        \\const int T_len = q_hat_shape[1];
+        \\const size_t st_off = (size_t(h_idx) * size_t(Dv) + size_t(dv_idx)) * size_t(Dk);
+        \\float state[N];
+        \\for (int i = 0; i < N; ++i) {{
+        \\  state[i] = state_in[st_off + uint(i) * 32 + dk_idx];
+        \\}}
+        \\for (int t = 0; t < T_len; ++t) {{
+        \\  const size_t th = size_t(t) * size_t(H) + size_t(h_idx);
+        \\  const float gd = g_decay[long(t) * g_decay_strides[1] + long(h_idx) * g_decay_strides[2]];
+        \\  for (int i = 0; i < N; ++i) state[i] *= gd;
+        \\  const size_t khh_base = th * size_t(Khh);
+        \\  for (int j = 0; j < Khh; ++j) {{
+        \\    const size_t k_off = (khh_base + size_t(j)) * size_t(Dk);
+        \\    float kv[N];
+        \\    float kv_mem = 0.0f;
+        \\    for (int i = 0; i < N; ++i) {{
+        \\      const float x = k_hat[k_off + uint(i) * 32 + dk_idx];
+        \\      kv[i] = x;
+        \\      kv_mem = fma(state[i], x, kv_mem);
+        \\    }}
+        \\    const float v_val = v_act[(khh_base + size_t(j)) * size_t(Dv) + size_t(dv_idx)];
+        \\    const float b_val = beta[long(t) * beta_strides[1] + long(h_idx) * beta_strides[2] + long(j) * beta_strides[3]];
+        \\    const float delta = (v_val - simd_sum(kv_mem)) * b_val;
+        \\    for (int i = 0; i < N; ++i) {{
+        \\      state[i] = fma(kv[i], delta, state[i]);
+        \\    }}
+        \\  }}
+        \\  const size_t q_off = th * size_t(Dk);
+        \\  float out = 0.0f;
+        \\  for (int i = 0; i < N; ++i) {{
+        \\    out = fma(state[i], q_hat[q_off + uint(i) * 32 + dk_idx], out);
+        \\  }}
+        \\  out = simd_sum(out);
+        \\  if (thread_index_in_simdgroup == 0) {{
+        \\    y[th * size_t(Dv) + size_t(dv_idx)] = out;
+        \\  }}
+        \\{s}}}
+        \\for (int i = 0; i < N; ++i) {{
+        \\  state_out[st_off + uint(i) * 32 + dk_idx] = state[i];
+        \\}}
+    , .{seq_write});
+}
+
+pub const GDP_HH_PRENORM_DECODE_SOURCE: [:0]const u8 = gdpHouseholderPrenormSource(false);
+pub const GDP_HH_PRENORM_SEQ_SOURCE: [:0]const u8 = gdpHouseholderPrenormSource(true);
 
 pub const GDP_HH_PREFILL_BLOCKED_SOURCE: [:0]const u8 =
     \\const int tid = int(thread_position_in_threadgroup.x);
@@ -773,6 +787,18 @@ fn getGdpPrenormDecodeKernel() !mlx.mlx_fast_metal_kernel {
     return k;
 }
 
+fn getGdpPrenormSeqKernel() !mlx.mlx_fast_metal_kernel {
+    const Cache = struct {
+        var kernel: ?mlx.mlx_fast_metal_kernel = null;
+    };
+    if (Cache.kernel) |k| return k;
+    const in_names = [_][*:0]const u8{ "q_hat", "k_hat", "v_act", "g_decay", "beta", "state_in" };
+    const out_names = [_][*:0]const u8{ "y", "state_seq", "state_out" };
+    const k = try compileKernelEx("nemochonk_gdp_hh_prenorm_seq", &in_names, &out_names, GDP_HH_PRENORM_SEQ_SOURCE, "", false);
+    Cache.kernel = k;
+    return k;
+}
+
 fn getGdpPrefillBlockedKernel() !mlx.mlx_fast_metal_kernel {
     const Cache = struct {
         var kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -793,6 +819,7 @@ fn gdpHouseholderPrenormOps(
     g_decay: Array,
     beta: Array,
     state_in: Array,
+    capture_seq: bool,
 ) !GdpResult {
     const qsh = mlx.getShape(q_hat);
     const ksh = mlx.getShape(k_hat);
@@ -806,6 +833,8 @@ fn gdpHouseholderPrenormOps(
     var state = state_in;
     const ys = try sc.a.alloc(Array, @intCast(t_len));
     defer sc.a.free(ys);
+    const seqs = try sc.a.alloc(Array, if (capture_seq) @intCast(t_len) else 0);
+    defer sc.a.free(seqs);
 
     var t: c_int = 0;
     while (t < t_len) : (t += 1) {
@@ -829,9 +858,16 @@ fn gdpHouseholderPrenormOps(
 
         const qt = try sc.reshape(try sc.slice(q_hat, 1, t, t + 1), &.{ 1, h, dk, 1 });
         ys[@intCast(t)] = try sc.reshape(try sc.matmul(state, qt), &.{ 1, 1, h, dv });
+        if (capture_seq) seqs[@intCast(t)] = state;
     }
     const y_all = if (t_len == 1) ys[0] else try sc.concat(ys, 1);
-    return .{ .y = y_all, .state = state };
+    const seq_all: Array = if (capture_seq) blk: {
+        const vec = mlx.mlx_vector_array_new_data(seqs.ptr, seqs.len);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var st_seq = mlx.mlx_array_new();
+        break :blk try sc.res(mlx.mlx_stack_axis(&st_seq, vec, 0, sc.s), &st_seq);
+    } else .{};
+    return .{ .y = y_all, .state = state, .state_seq = seq_all };
 }
 
 pub fn gdpBlockRows(t_len: c_int, h: c_int, dv: c_int, dev: device.Device) c_int {
@@ -938,7 +974,73 @@ pub fn gdpHouseholderPrefill(
         const st = try sc.res(mlx.mlx_vector_array_get(&st_raw, ov, 1), &st_raw);
         return .{ .y = y, .state = st };
     }
-    return gdpHouseholderPrenormOps(sc, q_hat, k_hat, v_act, g_decay, beta, state_in);
+    return gdpHouseholderPrenormOps(sc, q_hat, k_hat, v_act, g_decay, beta, state_in, false);
+}
+
+/// Fast GDP Householder verify recurrence on pre-normalized contiguous inputs from `gdpConvSiluL2`:
+/// emits `y`, per-token rollback `state_seq` (`[T, 1, H, Dv, Dk]`), and final `state` in one cached Metal dispatch.
+pub fn gdpHouseholderPrenormSeq(
+    sc: *Scope,
+    q_hat: Array,
+    k_hat: Array,
+    v_act: Array,
+    g_decay: Array,
+    beta: Array,
+    state_in: Array,
+) !GdpResult {
+    const qsh = mlx.getShape(q_hat);
+    const ksh = mlx.getShape(k_hat);
+    const vsh = mlx.getShape(v_act);
+    const t_len = qsh[1];
+    const h = qsh[2];
+    const dk = qsh[3];
+    const khh = ksh[3];
+    const dv = vsh[4];
+
+    if (useMetal(sc.s) and dk >= 32 and @rem(dk, 32) == 0 and dk <= 128 and dv >= 1 and khh >= 1 and khh <= 4 and
+        mlx.mlx_array_dtype(q_hat) == .float32 and mlx.mlx_array_dtype(k_hat) == .float32 and
+        mlx.mlx_array_dtype(v_act) == .float32 and mlx.mlx_array_dtype(g_decay) == .float32 and
+        mlx.mlx_array_dtype(beta) == .float32 and mlx.mlx_array_dtype(state_in) == .float32)
+    {
+        const y_shape = [_]c_int{ 1, t_len, h, dv };
+        const seq_shape = [_]c_int{ t_len, 1, h, dv, dk };
+        const st_shape = [_]c_int{ 1, h, dv, dk };
+        const ins = [_]Array{ q_hat, k_hat, v_act, g_decay, beta, state_in };
+
+        const kern = try getGdpPrenormSeqKernel();
+        const cfg_key: GdpDecCfgKey = .{ .t_len = t_len, .h = h, .dk = dk, .dv = dv, .khh = khh };
+        const cfg = if (gdp_dec_seq_cfgs.get(cfg_key)) |hit| hit[0] else blk: {
+            const c = mlx.mlx_fast_metal_kernel_config_new();
+            errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+
+            const tg_y: c_int = if (@rem(dv, 4) == 0) 4 else if (@rem(dv, 2) == 0) 2 else 1;
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &y_shape, 4, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &seq_shape, 5, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &st_shape, 4, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32, dv, h));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, tg_y, 1));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Dk", dk));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Dv", dv));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H", h));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "Khh", khh));
+            gdp_dec_seq_cfgs.put(cfg_key, .{c});
+            break :blk c;
+        };
+
+        const iv = mlx.mlx_vector_array_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_array_free(iv);
+        var ov = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ov);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, sc.s));
+        var y_raw = mlx.mlx_array_new();
+        const y = try sc.res(mlx.mlx_vector_array_get(&y_raw, ov, 0), &y_raw);
+        var sq_raw = mlx.mlx_array_new();
+        const sq = try sc.res(mlx.mlx_vector_array_get(&sq_raw, ov, 1), &sq_raw);
+        var st_raw = mlx.mlx_array_new();
+        const st = try sc.res(mlx.mlx_vector_array_get(&st_raw, ov, 2), &st_raw);
+        return .{ .y = y, .state = st, .state_seq = sq };
+    }
+    return gdpHouseholderPrenormOps(sc, q_hat, k_hat, v_act, g_decay, beta, state_in, true);
 }
 
 // ── 1c. Fused MMA DSA Lightning Indexer & Zero-Materialization Sparse MQA Prefill ──
@@ -2588,6 +2690,16 @@ test "nemochonk kernels: gdpConvSiluL2 and gdpHouseholderPrefill match exact ref
         const rs = try hostF32(a, r_ref.state, s);
         defer a.free(rs);
         try testing.expect(maxAbsDiff(gs, rs) < 1e-4);
+
+        if (T <= 16) {
+            const r_seq = try gdpHouseholderPrenormSeq(&sc, c_got.q_hat, c_got.k_hat, c_got.v_act, g, beta, state_in);
+            const r_seq_ref = try gdpHouseholder(&sc, q_c, k_c, v_c, g, beta, state_in, true);
+            const gsq = try hostF32(a, r_seq.state_seq, s);
+            defer a.free(gsq);
+            const rsq = try hostF32(a, r_seq_ref.state_seq, s);
+            defer a.free(rsq);
+            try testing.expect(maxAbsDiff(gsq, rsq) < 1e-4);
+        }
     }
 }
 
