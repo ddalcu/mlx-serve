@@ -26,6 +26,7 @@ struct Model3DGenView: View {
     @State private var steps: Int = 30
     @State private var guidance: Double = 5.0
     @State private var resolution: Int = 384
+    @State private var seed: Int = -1
     @State private var keepResident: Bool = false
     @State private var turntable: Bool = true
     @State private var texture: Bool = false
@@ -207,6 +208,11 @@ struct Model3DGenView: View {
                 case .trellis2, .pixal3d: cascadeControls
                 case .idol: splatControls
                 }
+                // The request has always carried a seed and the service drew a
+                // random one per run, so a mesh you liked could never be made
+                // again. Same control as the other media panes.
+                SeedField(label: "Seed", placeholder: "random", range: SeedText.range, value: $seed,
+                          help: "Same seed + same settings reproduces the mesh. Paste one to rerun someone else's; leave it empty for a new one each time.")
             }
         }
     }
@@ -480,6 +486,7 @@ struct Model3DGenView: View {
         steps = s.steps
         guidance = s.guidance
         resolution = s.resolution
+        seed = s.seed
         keepResident = s.keepResident
         turntable = s.turntable
         texture = s.texture
@@ -504,6 +511,7 @@ struct Model3DGenView: View {
         s.steps = steps
         s.guidance = guidance
         s.resolution = resolution
+        s.seed = seed
         s.keepResident = keepResident
         s.turntable = turntable
         s.texture = texture
@@ -532,6 +540,7 @@ struct Model3DGenView: View {
             steps: steps,
             guidanceScale: guidance,
             octreeResolution: resolution,
+            seed: seed,
             keepResident: keepResident,
             lanModelId: lanModel,
             texture: texture,

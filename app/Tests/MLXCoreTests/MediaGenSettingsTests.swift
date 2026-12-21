@@ -332,6 +332,7 @@ final class MediaGenSettingsTests: XCTestCase {
         s.steps = 45
         s.guidance = 6.5
         s.resolution = 128
+        s.seed = 987654
         s.keepResident = true
         s.turntable = false
         s.texture = true
@@ -425,6 +426,7 @@ final class MediaGenSettingsTests: XCTestCase {
         XCTAssertEqual(s.steps, 30)
         XCTAssertEqual(s.guidance, 5.0)
         XCTAssertEqual(s.resolution, 384)
+        XCTAssertEqual(s.seed, -1)
         XCTAssertTrue(s.turntable)
         XCTAssertFalse(s.keepResident)
     }
@@ -433,10 +435,12 @@ final class MediaGenSettingsTests: XCTestCase {
         var obj = try JSONSerialization.jsonObject(
             with: try JSONEncoder().encode(Model3DGenSettings())) as! [String: Any]
         obj.removeValue(forKey: "resolution")
+        obj.removeValue(forKey: "seed")
         obj.removeValue(forKey: "turntable")
         let decoded = try JSONDecoder().decode(
             Model3DGenSettings.self, from: try JSONSerialization.data(withJSONObject: obj))
         XCTAssertEqual(decoded.resolution, Model3DGenSettings().resolution)
+        XCTAssertEqual(decoded.seed, Model3DGenSettings().seed)
         XCTAssertEqual(decoded.turntable, Model3DGenSettings().turntable)
     }
 
