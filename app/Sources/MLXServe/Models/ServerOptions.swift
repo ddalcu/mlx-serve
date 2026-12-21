@@ -357,6 +357,8 @@ struct ServerOptions: Codable, Equatable {
     /// `WakeWord.normalizePhrase` (blank → default). App-side like the other
     /// voice fields — never a server-launch flag.
     var wakePhrase: String = WakeWord.defaultPhrase
+    /// Plays the soft loading cue while voice mode waits on the model or a tool call (app-side, live).
+    var thinkingSound: Bool = true
 
     // MARK: Transcribe (app-level, like the voice fields: never a launch flag)
     /// The chat model that writes a tray transcript's notes: a model path, ""
@@ -1048,6 +1050,7 @@ extension ServerOptions {
         if let v = try c.decodeIfPresent(String.self, forKey: .kokoroVoice) { kokoroVoice = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .lfm3Voice) { lfm3Voice = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .wakePhrase) { wakePhrase = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .thinkingSound) { thinkingSound = v }
         if let v = try c.decodeIfPresent(TranscribeEngine.self, forKey: .transcribeEngine) { transcribeEngine = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .transcriptNotesModel) { transcriptNotesModel = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .transcriptAutoStopMinutes) { transcriptAutoStopMinutes = v }

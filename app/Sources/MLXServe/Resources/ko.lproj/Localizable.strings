@@ -2544,3 +2544,5 @@
 "Agent Sandbox: the RAM its virtual machine is using." = "에이전트 샌드박스: 가상 머신이 사용 중인 RAM입니다.";
 "Stop the Agent Sandbox. Its terminal sessions end; the next sandboxed command starts it again." = "에이전트 샌드박스를 중지합니다. 터미널 세션이 종료되며, 다음 샌드박스 명령이 다시 시작합니다.";
 "Start the Agent Sandbox." = "에이전트 샌드박스를 시작합니다.";
+"Thinking sound" = "생각 중 알림음";
+"Plays a soft tone while voice mode waits on the model or a tool call." = "음성 모드가 모델이나 도구 호출을 기다리는 동안 부드러운 알림음을 재생합니다.";

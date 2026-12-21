@@ -933,6 +933,21 @@ extension ServerOptionsTests {
         XCTAssertEqual(back.wakePhrase, "hey jarvis")
     }
 
+    func testThinkingSoundDefaultsDecodesTolerantlyAndNeedsNoRestart() throws {
+        let defaults = ServerOptions()
+        XCTAssertTrue(defaults.thinkingSound)
+
+        let legacy = try JSONDecoder().decode(ServerOptions.self, from: Data("{}".utf8))
+        XCTAssertTrue(legacy.thinkingSound)
+
+        var muted = defaults
+        muted.thinkingSound = false
+        let back = try JSONDecoder().decode(ServerOptions.self, from: JSONEncoder().encode(muted))
+        XCTAssertFalse(back.thinkingSound)
+        XCTAssertTrue(defaults.serverLaunchEquals(muted))
+        XCTAssertEqual(muted.toCLIArgs(), defaults.toCLIArgs())
+    }
+
     // MARK: - LAN sharing flags
 
     /// Everything LAN defaults OFF: a default launch must stay flag-free

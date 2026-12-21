@@ -173,6 +173,15 @@ struct SettingsView: View {
         ) {
             WakePhraseSectionContent()
             VoiceCloneSectionContent()
+            SettingsRow(
+                title: "Thinking sound",
+                explainer: "Plays a soft tone while voice mode waits on the model or a tool call."
+            ) {
+                Toggle("", isOn: $appState.serverOptions.thinkingSound)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .font(.app(.body))
+            }
             TranscribeSectionContent()
         }
 
