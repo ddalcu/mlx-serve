@@ -22,23 +22,10 @@ pub const VisionItem = @import("../../host/gpu_thread/requests.zig").VisionItem;
 pub const VisionEncodeRequest = @import("../../host/gpu_thread/requests.zig").VisionEncodeRequest;
 pub const EmbedRequest = @import("../../host/gpu_thread/requests.zig").EmbedRequest;
 
-/// Move up to `batch.len` requests off `vision_queue`, oldest first; returns how many. Caller holds `queue_mu`.
-pub fn takeVisionLocked(sch: *Scheduler, batch: []*VisionEncodeRequest) usize {
+/// Move up to `batch.len` requests off `queue`, oldest first; returns how many. Caller holds `queue_mu`.
+pub fn takeOldestLocked(comptime T: type, queue: *std.ArrayList(*T), batch: []*T) usize {
     var n: usize = 0;
-    while (n < batch.len and sch.vision_queue.items.len > 0) {
-        batch[n] = sch.vision_queue.orderedRemove(0);
-        n += 1;
-    }
-    return n;
-}
-
-/// Move up to `batch.len` requests off `embed_queue`, oldest first; returns how many. Caller holds `queue_mu`.
-pub fn takeEmbedLocked(sch: *Scheduler, batch: []*EmbedRequest) usize {
-    var n: usize = 0;
-    while (n < batch.len and sch.embed_queue.items.len > 0) {
-        batch[n] = sch.embed_queue.orderedRemove(0);
-        n += 1;
-    }
+    while (n < batch.len and queue.items.len > 0) : (n += 1) batch[n] = queue.orderedRemove(0);
     return n;
 }
 
