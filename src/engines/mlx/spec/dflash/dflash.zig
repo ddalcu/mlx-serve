@@ -132,6 +132,8 @@ pub const DflashConfig = struct {
     draft_vocab_size: u32 = 0,
     /// Owned when `lilicorr` (same length as `target_layer_ids`). Empty otherwise.
     capture_ids: []u32 = &.{},
+    /// Per-layer NoPE mask (`no_rope_layers` in config.json); length `num_hidden_layers` when present.
+    no_rope_layers: []bool = &.{},
 
     pub fn isDflash2(self: *const DflashConfig) bool {
         return self.selector_rank > 0 or self.conv_kernel_size > 0;
@@ -150,6 +152,7 @@ pub const DflashConfig = struct {
         allocator.free(self.layer_types);
         allocator.free(self.target_layer_ids);
         if (self.capture_ids.len != 0) allocator.free(self.capture_ids);
+        if (self.no_rope_layers.len != 0) allocator.free(self.no_rope_layers);
     }
 };
 
@@ -445,6 +448,22 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
         if (layer_types[i] == .sliding_attention and sliding == 0) return error.IncompleteDflashConfig;
     }
 
+    var no_rope_layers: []bool = &.{};
+    errdefer if (no_rope_layers.len != 0) allocator.free(no_rope_layers);
+    if (root.get("no_rope_layers") orelse contract.get("no_rope_layers")) |nr_val| {
+        if (nr_val == .array) {
+            no_rope_layers = try allocator.alloc(bool, num_layers);
+            @memset(no_rope_layers, false);
+            for (nr_val.array.items) |elem| {
+                const idx = try jsonU32(elem);
+                if (idx >= num_layers) return error.InvalidDflashConfigValue;
+                no_rope_layers[idx] = true;
+            }
+        } else if (nr_val != .null) {
+            return error.InvalidDflashConfigValue;
+        }
+    }
+
     return DflashConfig{
         .hidden_size = hidden_size,
         .num_hidden_layers = num_layers,
@@ -482,6 +501,7 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
         .has_own_lm_head = has_own_lm_head,
         .draft_vocab_size = draft_vocab_size,
         .capture_ids = capture_ids,
+        .no_rope_layers = no_rope_layers,
     };
 }
 
@@ -837,6 +857,7 @@ pub const MarkovHead = struct {
 
 pub const DflashLayer = struct {
     layer_type: LayerType,
+    no_rope: bool = false,
 
     input_norm: mlx.mlx_array,
     post_attn_norm: mlx.mlx_array,
@@ -1406,6 +1427,7 @@ pub fn loadDflashQuant(
     while (li < cfg.num_hidden_layers) : (li += 1) {
         layers[li] = .{
             .layer_type = cfg.layer_types[li],
+            .no_rope = cfg.no_rope_layers.len > li and cfg.no_rope_layers[li],
             .input_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.input_layernorm.weight", .{li})),
             .post_attn_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.post_attention_layernorm.weight", .{li})),
             .q = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.q_proj", .{li}), hidden, bits, s),
@@ -2766,10 +2788,10 @@ pub fn appendContext(
             defer _ = mlx.mlx_array_free(v_raw);
             try mlx.check(mlx.mlx_slice(&k_raw, kv_all, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, enc_len, kv_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             try mlx.check(mlx.mlx_slice(&v_raw, kv_all, &[_]c_int{ 0, 0, kv_dim }, 3, &[_]c_int{ 1, enc_len, 2 * kv_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-            k = try finishHeads(k_raw, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, first_pos, true, cfg.rope_traditional, s);
+            k = try finishHeads(k_raw, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, first_pos, !lw.no_rope, cfg.rope_traditional, s);
             v = try finishHeadsNoNorm(v_raw, cfg.num_key_value_heads, cfg.head_dim, s);
         } else {
-            k = try projectHeads(enc, &lw.k, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, first_pos, true, cfg.rope_traditional, s);
+            k = try projectHeads(enc, &lw.k, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, first_pos, !lw.no_rope, cfg.rope_traditional, s);
             v = try projectHeadsNoNorm(enc, &lw.v, cfg.num_key_value_heads, cfg.head_dim, s);
         }
         defer _ = mlx.mlx_array_free(k);
@@ -2922,12 +2944,12 @@ pub fn forwardBlock(
             try mlx.check(mlx.mlx_slice(&q_raw, qkv_all, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, q_len_c, q_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             try mlx.check(mlx.mlx_slice(&k_raw, qkv_all, &[_]c_int{ 0, 0, q_dim }, 3, &[_]c_int{ 1, q_len_c, q_dim + kv_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             try mlx.check(mlx.mlx_slice(&v_raw, qkv_all, &[_]c_int{ 0, 0, q_dim + kv_dim }, 3, &[_]c_int{ 1, q_len_c, q_dim + 2 * kv_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-            q = try finishHeads(q_raw, lw.q_norm, cfg.num_attention_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, true, cfg.rope_traditional, s);
-            bk = try finishHeads(k_raw, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, true, cfg.rope_traditional, s);
+            q = try finishHeads(q_raw, lw.q_norm, cfg.num_attention_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, !lw.no_rope, cfg.rope_traditional, s);
+            bk = try finishHeads(k_raw, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, !lw.no_rope, cfg.rope_traditional, s);
             bv = try finishHeadsNoNorm(v_raw, cfg.num_key_value_heads, cfg.head_dim, s);
         } else {
-            q = try projectHeads(attn_in, &lw.q, lw.q_norm, cfg.num_attention_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, true, cfg.rope_traditional, s);
-            bk = try projectHeads(attn_in, &lw.k, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, true, cfg.rope_traditional, s);
+            q = try projectHeads(attn_in, &lw.q, lw.q_norm, cfg.num_attention_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, !lw.no_rope, cfg.rope_traditional, s);
+            bk = try projectHeads(attn_in, &lw.k, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, !lw.no_rope, cfg.rope_traditional, s);
             bv = try projectHeadsNoNorm(attn_in, &lw.v, cfg.num_key_value_heads, cfg.head_dim, s);
         }
         defer _ = mlx.mlx_array_free(q);
@@ -3300,6 +3322,31 @@ test "dflash: DFlash2 nested dflash_config contract parses with selector + conv 
     try testing.expectEqual(@as(u32, 0), v1.conv_kernel_size);
     try testing.expectEqual(@as(f32, 0), v1.logit_softcap);
     try testing.expectEqual(@as(f32, 1.0), v1.output_multiplier);
+}
+
+test "dflash: no_rope_layers parses per-layer NoPE mask and rejects out-of-range indices" {
+    const allocator = testing.allocator;
+    const nemochonk_df2 =
+        \\{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","is_causal":false,
+        \\ "dflash_config":{"block_size":16,"mask_token_id":999,"target_layer_ids":[0,10,19,29,39],
+        \\   "conv_kernel_size":4,"conv_group_size":16,"selector_rank":256,"selector_top_k":32,
+        \\   "tap_mode":"block_readout"},
+        \\ "hidden_size":3072,"num_hidden_layers":5,"num_attention_heads":24,"num_key_value_heads":8,
+        \\ "head_dim":128,"intermediate_size":12288,"rms_norm_eps":1e-6,"sliding_window":4096,
+        \\ "rope_parameters":{"rope_theta":10000.0,"rope_type":"default"},
+        \\ "no_rope_layers":[4],
+        \\ "layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention"]}
+    ;
+    var cfg = try parseConfigFromJson(allocator, nemochonk_df2);
+    defer cfg.deinit(allocator);
+    try testing.expectEqual(@as(u32, 16), cfg.block_size);
+    try testing.expectEqual(@as(u32, 4), cfg.conv_kernel_size);
+    try testing.expectEqual(@as(u32, 32), cfg.selector_top_k);
+    try testing.expectEqualSlices(bool, &[_]bool{ false, false, false, false, true }, cfg.no_rope_layers);
+
+    const bad = try std.mem.replaceOwned(u8, allocator, nemochonk_df2, "\"no_rope_layers\":[4]", "\"no_rope_layers\":[5]");
+    defer allocator.free(bad);
+    try testing.expectError(error.InvalidDflashConfigValue, parseConfigFromJson(allocator, bad));
 }
 
 test "dflash2: muse sidecar's softcap + output_multiplier parse and transform the draft logits" {
