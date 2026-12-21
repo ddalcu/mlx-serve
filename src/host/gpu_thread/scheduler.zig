@@ -483,3 +483,56 @@ test "memory pressure gauge: critical applies on its second reading, warning and
     try expectEqual(@as(u2, 0), g.level);
     try std.testing.expect(!g.settling());
 }
+
+test "unloading the last model that transcribes frees the idle aligner and diarizer it loaded" {
+    const cpu_state = @import("../registry/cpu_state.zig");
+    const t = std.testing;
+    const io = t.io;
+    var reg = try ModelRegistry.init(t.allocator, io, null, 4, 0, null);
+    defer reg.deinit();
+    var asr_cfg = ModelConfig{};
+    asr_cfg.qwen_audio = .{};
+    var chat_cfg = ModelConfig{};
+    const ids = [_][]const u8{ "asr", "asr2", "chat", "aligner", "diarizer" };
+    const archs = [_][]const u8{ "qwen3_asr", "qwen3_asr", "qwen3", "qwen3_forced_aligner", "nemotron_diarization" };
+    var e: [ids.len]*LoadedModel = undefined;
+    for (ids, archs, &e) |id, arch, *slot| {
+        slot.* = try reg.registerStubWithArch(id, id, 10, arch);
+        if (std.mem.eql(u8, arch, "qwen3_asr")) slot.*.config = &asr_cfg;
+        if (std.mem.eql(u8, id, "chat")) slot.*.config = &chat_cfg;
+        reg.mutex.lockUncancelable(io);
+        reg.markReadyLocked(slot.*, 10);
+        reg.mutex.unlock(io);
+    }
+    // Stack configs: detach before the registry frees what it owns.
+    defer for (e) |m| {
+        m.config = null;
+    };
+    const asr, const asr2, const chat, const aligner, const diarizer = e;
+
+    var stub = try cpu_state.buildGgufStubCpuState(t.allocator, .llama, 0);
+    defer cpu_state.freeCpuState(t.allocator, &stub);
+    const sch = try mlx_engine.start(t.allocator, io, .{
+        .registry = reg,
+        .entry = chat,
+        .config = stub.config,
+        .tok = stub.tok,
+        .chat_config = stub.chat_config,
+        .model_dir = "",
+        .no_initial_load = true,
+        .warmup_eager = false,
+    }, 1);
+    defer sch.deinit();
+
+    // Another ASR model still resident keeps them.
+    try sch.unloadModel(asr.id);
+    try t.expectEqual(model_registry_mod.LoadState.ready, aligner.state);
+    try t.expectEqual(model_registry_mod.LoadState.ready, diarizer.state);
+    // The last one frees them, except one a request still holds; a chat model never keeps them.
+    _ = diarizer.refcount.fetchAdd(1, .acq_rel);
+    try sch.unloadModel(asr2.id);
+    _ = diarizer.refcount.fetchSub(1, .acq_rel);
+    try t.expectEqual(model_registry_mod.LoadState.unloaded, aligner.state);
+    try t.expectEqual(model_registry_mod.LoadState.ready, diarizer.state);
+    try t.expectEqual(model_registry_mod.LoadState.ready, chat.state);
+}

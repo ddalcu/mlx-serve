@@ -1022,6 +1022,22 @@ pub const ModelRegistry = struct {
         return !model_discovery.isTranscriptionCompanion(entry.arch_hint);
     }
 
+    /// A ready companion nobody holds or pins, once no ready model that transcribes with one is left:
+    /// taking no slot, nothing else would free it. Nemotron Transcribe times and diarizes itself. Caller holds `mutex`.
+    pub fn pickOrphanCompanionLocked(self: *ModelRegistry) ?*LoadedModel {
+        var orphan: ?*LoadedModel = null;
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry_ptr| {
+            const entry = entry_ptr.*;
+            if (entry.state != .ready) continue;
+            if (takesSlot(entry)) {
+                const cfg = entry.config orelse continue;
+                if (cfg.qwen_audio != null or cfg.speech() != null) return null;
+            } else if (entry.refcount.load(.acquire) == 0 and !entry.keep_resident) orphan = entry;
+        }
+        return orphan;
+    }
+
     /// Resident and loading entries that take a slot, `exclude_id` aside.
     /// Caller holds `mutex`.
     fn countSlotsLocked(self: *const ModelRegistry, exclude_id: []const u8) u32 {
