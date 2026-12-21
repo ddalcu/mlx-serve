@@ -8,7 +8,6 @@
 
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
-const log = @import("../../util/log.zig");
 const expert = @import("expert.zig");
 const io = expert.io;
 
@@ -156,6 +155,11 @@ fn Format(comptime mx: bool) type {
             }
         };
 
+        /// Top-K plus two runner-ups so near-tie predictions still fill the lookahead budget when top-K are resident.
+        const lookahead_top_k: u32 = routed_top_k + 2;
+        /// `Pool.demandFirst` mode 2: demand workers help read untaken scatter parts of claimed records instead of blocking.
+        const demand_first_cooperative: u32 = 2;
+
         /// The stream over a pack's routed experts: a layer call's distinct experts (at most `S.max_route_ids`) made
         /// resident in slot rows, each routed pair's bank and row; in the decode phase from the start, as the
         /// experts.bin source runs.
@@ -183,12 +187,9 @@ fn Format(comptime mx: bool) type {
                 errdefer a.free(self.rows);
                 @memset(self.rows, per_layer);
                 const use_lookahead = enable_lookahead and b.layers.len >= 2 and per_layer < b.n_experts and b.n_experts >= F.routed_top_k;
+                // Reuses `S.Lookahead` defaults (tau=inf, budget=2, chunks=4, idle_busy=0); scatter parts disable contiguous preread.
                 const la_opt: ?S.Lookahead = if (use_lookahead) .{
-                    .k = @min(b.n_experts, 10),
-                    .tau = std.math.inf(f32),
-                    .budget = 2,
-                    .chunks = 4,
-                    .idle_busy = 0,
+                    .k = @min(b.n_experts, lookahead_top_k),
                     .preread = false,
                 } else null;
                 self.stream = try S.Stream.init(a, &self.bank, .{
@@ -202,42 +203,11 @@ fn Format(comptime mx: bool) type {
                 });
                 errdefer self.stream.deinit();
                 try self.stream.grow(self.rows);
-                if (use_lookahead) self.stream.demandFirst(2);
+                if (use_lookahead) self.stream.demandFirst(demand_first_cooperative);
                 return self;
             }
 
             pub fn deinit(self: *Source) void {
-                if (self.stream.selector != null) if (self.stream.pool.quiesce(5 * std.time.ns_per_s)) |_| {
-                    const st = self.stream.stats();
-                    if (st.route_calls > 0) {
-                        const br = self.stream.lookaheadByRank();
-                        var pred_total: u64 = 0;
-                        var pred_hit: u64 = 0;
-                        for (br[0]) |pair| {
-                            pred_total += pair[0];
-                            pred_hit += pair[1];
-                        }
-                        log.info("[stream-experts] routes={d} hits={d} misses={d} bytes={d} read_s={d:.3} wait_ms={d:.1} spec_issued={d} spec_landed={d} claimed={d} inflight={d} adopt_ranges={d} adopt_bytes={d} cancelled={d} abandoned={d} discarded={d} pred_hit={d}/{d}\n", .{
-                            st.route_calls,
-                            st.expert_cache_hits,
-                            st.expert_cache_misses,
-                            st.expert_bytes_read,
-                            st.expert_read_seconds,
-                            @as(f64, @floatFromInt(st.read_wait_ns)) / 1e6,
-                            st.spec_issued,
-                            st.spec_landed,
-                            st.claimed,
-                            st.spec_claimed_inflight,
-                            st.adopt_ranges,
-                            st.adopt_bytes,
-                            st.spec_cancelled,
-                            st.spec_abandoned,
-                            st.spec_discarded,
-                            pred_hit,
-                            pred_total,
-                        });
-                    }
-                } else |_| {};
                 self.stream.deinit();
                 self.bank.deinit();
                 self.a.free(self.rows);
@@ -329,12 +299,7 @@ pub const AnySource = union(enum) {
     mxfp4: *Mxfp4.Source,
 
     /// The pack in `dir` with `rows` slot rows per layer (null: every expert), slot arrays on `s`.
-    pub fn open(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream, rows: ?u32) !AnySource {
-        return openWithLookahead(a, dir, s, rows, false);
-    }
-
-    /// `open` with opt-in scatter next-layer lookahead for models that pass next-layer predictor scores.
-    pub fn openWithLookahead(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream, rows: ?u32, enable_lookahead: bool) !AnySource {
+    pub fn open(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream, rows: ?u32, enable_lookahead: bool) !AnySource {
         return switch (try AnyBank.open(a, dir)) {
             .affine => |b| .{ .affine = try Affine.Source.open(a, b, s, rows, enable_lookahead) },
             .mxfp4 => |b| .{ .mxfp4 = try Mxfp4.Source.open(a, b, s, rows, enable_lookahead) },

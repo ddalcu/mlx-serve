@@ -496,7 +496,7 @@ pub fn moeMLP2WithRouter(self: *Trunk, router_x: mlx.mlx_array, expert_x_in: mlx
         defer if (next_logits) |nl| {
             _ = mlx.mlx_array_free(nl);
         };
-        if (try moe_block.fetchCallBankWith(sm, &cb_g, inds, next_logits)) |cb| {
+        if (try moe_block.fetchCallBank(sm, &cb_g, inds, next_logits)) |cb| {
             sw_mw = mw.*;
             sw_mw.switch_gate_w = cb.banks[0].w;
             sw_mw.switch_gate_s = cb.banks[0].s;

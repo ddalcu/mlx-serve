@@ -188,7 +188,7 @@ test "mlx pack: a fetch's slot rows hold each expert's nine parts as the pack's 
     const dir = try tmpPack(&tmp, &buf);
     var l = try Loaded.init(dir);
     defer l.deinit();
-    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2);
+    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2, false);
     defer sw.close();
     try testing.expectEqual(@as(?u32, 0), sw.layerOf("model.layers.0.mlp"));
     try testing.expectEqual(@as(?u32, 1), sw.layerOf("model.layers.1.mlp"));
@@ -216,7 +216,7 @@ test "mlx pack: an MXFP4 pack (DeepSeek V4's release experts) streams each exper
         var nb: [600]u8 = undefined;
         try mlx.check(mlx.mlx_load_safetensors(&map, &meta, try std.fmt.bufPrintSentinel(&nb, "{s}/model.safetensors", .{dir}, 0), cpu));
     }
-    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2);
+    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2, false);
     defer sw.close();
     try testing.expectEqual(@as(?u32, 1), sw.layerOf("language_model.layers.1.ffn"));
     var g = ops.Graph.init(testing.allocator, fixture.stream());
@@ -291,7 +291,7 @@ test "mlx pack: a pack opened on a CPU stream is refused by name (its reads land
     try writePack(dir);
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
-    try std.testing.expectError(error.StreamedNeedsGpuStream, streamed.Streamed.openPack(std.testing.allocator, dir, s, 2));
+    try std.testing.expectError(error.StreamedNeedsGpuStream, streamed.Streamed.openPack(std.testing.allocator, dir, s, 2, false));
 }
 
 test "mlx pack: three distinct expert geometries stream bit-exact and bill every geometry's scratch" {
@@ -330,7 +330,7 @@ test "mlx pack: three distinct expert geometries stream bit-exact and bill every
         try mlx.check(mlx.mlx_load_safetensors(&map, &mt, file.ptr, cpu));
     }
 
-    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2);
+    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2, false);
     defer sw.close();
     var g = ops.Graph.init(testing.allocator, fixture.stream());
     defer g.deinit();
@@ -410,7 +410,7 @@ test "mlx pack: F16 scale/bias packs convert on miss to BF16 bit-equal to MLX ca
     var mt = meta;
     try mlx.check(mlx.mlx_load_safetensors(&ref_map, &mt, file.ptr, cpu));
 
-    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2);
+    var sw = try streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2, false);
     defer sw.close();
     const r = sw.routedSource();
     // Repeat ids across calls so both misses (converted in-place) and resident hits (must NOT re-convert) execute.
@@ -511,7 +511,7 @@ test "mlx pack: mismatched weight/scales/biases shapes are refused by name" {
         try mlx.check(mlx.mlx_save_safetensors(file.ptr, p2.map, meta));
         try testing.expectError(error.StreamedPackShape, streamed.Streamed.packBytes(testing.allocator, dir, .{ .rows = 2 }));
         if (!mlx.noGpuBackend() and !mlx.virtualGpu()) {
-            try testing.expectError(error.StreamedPackShape, streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2));
+            try testing.expectError(error.StreamedPackShape, streamed.Streamed.openPack(testing.allocator, dir, fixture.stream(), 2, false));
         }
     }
 }
@@ -524,24 +524,28 @@ test "mlx pack: scatter lookahead is opt-in, adopts landed affine/F16/MXFP4 reco
     const s = fixture.stream();
     const n_exp: c_int = 10;
 
-    // 1) Affine (BF16 scales/biases) AND Affine with F16 scales/biases (converted in-place on adopted miss).
-    for ([_]bool{ false, true }) |disk_f16| {
+    inline for (.{ .{ false, false, 0x5a77 }, .{ false, true, 0x5a78 }, .{ true, false, 0x5a79 } }) |case| {
+        const is_mx, const disk_f16, const seed = case;
         var tmp = testing.tmpDir(.{});
         defer tmp.cleanup();
         var buf: [512]u8 = undefined;
         const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
 
-        var p = fixture.Pack.init(if (disk_f16) 0x5a78 else 0x5a77);
+        var p = fixture.Pack.init(seed);
         defer p.deinit();
         const ref_map = mlx.mlx_map_string_to_array_new();
         defer _ = mlx.mlx_map_string_to_array_free(ref_map);
+        const pnames = if (is_mx) [_][]const u8{ "w1", "w3", "w2" } else projs;
+        const pfmt = if (is_mx) "language_model.layers.{d}.ffn.experts.{s}" else "model.layers.{d}.mlp.switch_mlp.{s}";
         for (0..2) |li| {
-            for (projs, 0..) |proj, pi| {
+            for (pnames, 0..) |proj, pi| {
                 const shape: [3]c_int = if (pi == 2) .{ n_exp, H, I } else .{ n_exp, I, H };
-                const base = try std.fmt.allocPrint(ar, "model.layers.{d}.mlp.switch_mlp.{s}", .{ li, proj });
-                try p.affine(base, &shape, 4, 64);
-                if (disk_f16) {
-                    for ([_][]const u8{ "scales", "biases" }) |sb| {
+                const base = try std.fmt.allocPrint(ar, pfmt, .{ li, proj });
+                if (is_mx) {
+                    try p.quantize(base, &shape, "mxfp4", 4, 32);
+                } else {
+                    try p.affine(base, &shape, 4, 64);
+                    if (disk_f16) for ([_][]const u8{ "scales", "biases" }) |sb| {
                         const k = try std.fmt.allocPrintSentinel(ar, "{s}.{s}", .{ base, sb }, 0);
                         var bf = mlx.mlx_array_new();
                         defer _ = mlx.mlx_array_free(bf);
@@ -556,7 +560,7 @@ test "mlx pack: scatter lookahead is opt-in, adopts landed affine/F16/MXFP4 reco
                         try mlx.check(mlx.mlx_astype(&rt, f16_arr, .bfloat16, p.s));
                         try mlx.check(mlx.mlx_array_eval(rt));
                         _ = mlx.mlx_map_string_to_array_insert(ref_map, k.ptr, rt);
-                    }
+                    };
                 }
             }
         }
@@ -565,15 +569,15 @@ test "mlx pack: scatter lookahead is opt-in, adopts landed affine/F16/MXFP4 reco
         const file = try std.fmt.allocPrintSentinel(ar, "{s}/model.safetensors", .{dir}, 0);
         try mlx.check(mlx.mlx_save_safetensors(file.ptr, p.map, meta));
 
-        // Bar: default openPack keeps lookahead off so non-predictor models pay zero speculative overhead.
-        if (!disk_f16) {
-            var sw_off = try streamed.Streamed.openPack(testing.allocator, dir, s, 4);
+        // Bar: lookahead stays off when enable_lookahead is false so non-predictor models pay zero overhead.
+        if (!is_mx and !disk_f16) {
+            var sw_off = try streamed.Streamed.openPack(testing.allocator, dir, s, 4, false);
             defer sw_off.close();
             try testing.expect(!sw_off.routedSource().lookahead);
         }
 
-        // Bar: opt-in scatter lookahead lands predicted experts, adopts all 4 ranges, and serves bit-exact BF16 rows.
-        var sw = try streamed.Streamed.openPackWithLookahead(testing.allocator, dir, s, 4, true);
+        // Bar: opt-in scatter lookahead lands predicted experts, adopts all 4 ranges, and serves bit-exact rows.
+        var sw = try streamed.Streamed.openPack(testing.allocator, dir, s, 4, true);
         defer sw.close();
         const r = sw.routedSource();
         try testing.expect(r.lookahead);
@@ -589,69 +593,16 @@ test "mlx pack: scatter lookahead is opt-in, adopts landed affine/F16/MXFP4 reco
         for ([_]usize{ 2, 3 }, 0..) |e, idx| {
             const banks = got.banks[got.kind[idx]].?;
             const row = got.row[idx];
-            for (projs, [_]streamed.Proj{ banks.gate, banks.up, banks.down }) |proj, pr| {
-                for (parts, [_]mlx.mlx_array{ pr.w, pr.scales, pr.biases }) |part, arr| {
-                    const key = try std.fmt.allocPrintSentinel(ar, "model.layers.1.mlp.switch_mlp.{s}.{s}", .{ proj, part }, 0);
+            for (pnames, [_]streamed.Proj{ banks.gate, banks.up, banks.down }) |proj, pr| {
+                if (is_mx) try testing.expect(pr.biases.ctx == null);
+                const cnames = if (is_mx) [_][]const u8{ "weight", "scales" } else parts;
+                const carrs = if (is_mx) [_]mlx.mlx_array{ pr.w, pr.scales } else [_]mlx.mlx_array{ pr.w, pr.scales, pr.biases };
+                for (cnames, carrs) |part, arr| {
+                    const key = try std.fmt.allocPrintSentinel(ar, pfmt ++ ".{s}", .{ @as(usize, 1), proj, part }, 0);
                     var ref = mlx.mlx_array_new();
                     defer _ = mlx.mlx_array_free(ref);
                     const src_map = if (disk_f16 and !std.mem.eql(u8, part, "weight")) ref_map else p.map;
                     try testing.expectEqual(@as(c_int, 0), mlx.mlx_map_string_to_array_get(&ref, src_map, key.ptr));
-                    const want = try g.take(ref, try g.fromSlice(u32, &.{@intCast(e)}, &.{1}), 0);
-                    const actual = try g.take(arr, try g.fromSlice(u32, &.{row}, &.{1}), 0);
-                    try ops.expectBitEqual(actual, want);
-                }
-            }
-        }
-        try r.settle();
-        const st = sw.src.stats();
-        try testing.expect(st.spec_issued >= 2);
-        try testing.expect(st.claimed >= 2);
-        try testing.expect(st.adopt_ranges >= 4);
-    }
-
-    // 2) MXFP4 6-component scatter lookahead adoption + bit-exact rows.
-    {
-        var tmp = testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var buf: [512]u8 = undefined;
-        const dir = buf[0..try tmp.dir.realPath(testing.io, &buf)];
-        var p = fixture.Pack.init(0x5a79);
-        defer p.deinit();
-        for (0..2) |li| {
-            for ([_][]const u8{ "w1", "w3", "w2" }, 0..) |wname, pi| {
-                const shape: [3]c_int = if (pi == 2) .{ n_exp, H, I } else .{ n_exp, I, H };
-                const base = try std.fmt.allocPrint(ar, "language_model.layers.{d}.ffn.experts.{s}", .{ li, wname });
-                try p.quantize(base, &shape, "mxfp4", 4, 32);
-            }
-        }
-        const meta = mlx.mlx_map_string_to_string_new();
-        defer _ = mlx.mlx_map_string_to_string_free(meta);
-        const file = try std.fmt.allocPrintSentinel(ar, "{s}/model.safetensors", .{dir}, 0);
-        try mlx.check(mlx.mlx_save_safetensors(file.ptr, p.map, meta));
-
-        var sw = try streamed.Streamed.openPackWithLookahead(testing.allocator, dir, s, 4, true);
-        defer sw.close();
-        const r = sw.routedSource();
-        try testing.expect(r.lookahead);
-        var scores: [10]f32 = @splat(-10.0);
-        scores[2] = 10.0;
-        scores[3] = 9.0;
-        _ = try r.math.trunk(r.ctx, 0, &.{ 0, 1 }, &scores).get();
-        try r.settle();
-        try waitSpecLanded(2);
-        const got = try r.math.trunk(r.ctx, 1, &.{ 2, 3 }, &.{}).get();
-        var g = ops.Graph.init(testing.allocator, s);
-        defer g.deinit();
-        for ([_]usize{ 2, 3 }, 0..) |e, idx| {
-            const banks = got.banks[got.kind[idx]].?;
-            const row = got.row[idx];
-            for ([_][]const u8{ "w1", "w3", "w2" }, [_]streamed.Proj{ banks.gate, banks.up, banks.down }) |wname, pr| {
-                try testing.expect(pr.biases.ctx == null);
-                for ([_][]const u8{ "weight", "scales" }, [_]mlx.mlx_array{ pr.w, pr.scales }) |part, arr| {
-                    const key = try std.fmt.allocPrintSentinel(ar, "language_model.layers.1.ffn.experts.{s}.{s}", .{ wname, part }, 0);
-                    var ref = mlx.mlx_array_new();
-                    defer _ = mlx.mlx_array_free(ref);
-                    try testing.expectEqual(@as(c_int, 0), mlx.mlx_map_string_to_array_get(&ref, p.map, key.ptr));
                     const want = try g.take(ref, try g.fromSlice(u32, &.{@intCast(e)}, &.{1}), 0);
                     const actual = try g.take(arr, try g.fromSlice(u32, &.{row}, &.{1}), 0);
                     try ops.expectBitEqual(actual, want);

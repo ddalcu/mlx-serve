@@ -1766,7 +1766,7 @@ test "io scatter spec: landed multi-shard record serves demand with zero preadv 
         const f = files[(i + k) % 2];
         p.* = .{ .fd = f.ufd, .offset = (i * 977 + k * 1301) % (f.image.len - lens[k]) };
     };
-    try testing.expectEqual(@as(u32, 2), try R96.specStepScatter(pool, 0, &parts, &lens));
+    try testing.expectEqual(@as(u32, 2), try R96.specStepScatter(0, &parts, &lens));
     try waitFor(@as(i64, @intCast(parts[0][0].offset)), specSettledAt);
     try waitFor(@as(i64, @intCast(parts[1][0].offset)), specSettledAt);
     try testing.expectEqual(@as(i64, 2), pool.counter(.landed));
@@ -1826,7 +1826,7 @@ test "io scatter spec: mode 2 helps slowed in-flight claim, EIO falls back, bad 
         p.* = .{ .fd = files[k % 2].ufd, .offset = (k + 3) * page + 64 };
     }
     injectFault(3 * page, 5, 80 * std.time.ns_per_ms);
-    try testing.expectEqual(@as(u32, 1), try R96.specStepScatter(pool, 0, &help_parts, &lens));
+    try testing.expectEqual(@as(u32, 1), try R96.specStepScatter(0, &help_parts, &lens));
     try waitFor(@as(i64, @intCast(help_parts[0][0].offset)), specInflightAt);
     const th = try R96.submitScatter(pool, &help_parts, dh.rows[0..1], &lens);
     try pool.wait(th, 2, 10 * std.time.ns_per_s);
@@ -1849,7 +1849,7 @@ test "io scatter spec: mode 2 helps slowed in-flight claim, EIO falls back, bad 
         p.* = .{ .fd = files[k % 2].ufd, .offset = (k + 1) * page + 128 };
     }
     injectFault(page, 2, 0);
-    try testing.expectEqual(@as(u32, 1), try R96.specStepScatter(pool, 1, &bad_parts, &lens));
+    try testing.expectEqual(@as(u32, 1), try R96.specStepScatter(1, &bad_parts, &lens));
     try waitFor(@as(i64, @intCast(bad_parts[0][0].offset)), specSettledAt);
     try testing.expectEqual(@as(i64, 1), pool.counter(.failed));
     const t0 = try R96.submitScatter(pool, &bad_parts, d.rows[0..1], &lens);
@@ -1864,7 +1864,7 @@ test "io scatter spec: mode 2 helps slowed in-flight claim, EIO falls back, bad 
     // Part 3: component past file extent and overflowing length sum are refused before queueing.
     var oob = bad_parts;
     oob[0][0].offset = f0.image.len;
-    try testing.expectError(error.SpecRefused, R96.specStepScatter(pool, 2, &oob, &lens));
+    try testing.expectError(error.SpecRefused, R96.specStepScatter(2, &oob, &lens));
     const huge_lens = [n_components]u64{ std.math.maxInt(i64) - 10, 100, 1, 1, 1, 1, 1, 1, 1 };
-    try testing.expectError(error.SpecRefused, R96.specStepScatter(pool, 2, &bad_parts, &huge_lens));
+    try testing.expectError(error.SpecRefused, R96.specStepScatter(2, &bad_parts, &huge_lens));
 }

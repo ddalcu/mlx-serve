@@ -567,34 +567,18 @@ pub fn forwardRoutedStreamed(w: *const Moe.Weights, a: std.mem.Allocator, s: ops
 pub const CallBank = struct { banks: [3]Bank, inds: Array };
 
 /// Fetches a streamed trunk call's experts into a single compact bank owned by `g`; null when the distinct experts
-/// exceed one fetch (`routed.max_call_experts`) so the caller falls back to `forwardRoutedStreamed`.
-pub fn fetchCallBank(w: *const Moe.Weights, g: *Graph, inds: Array) !?CallBank {
-    return fetchCallBankWith(w, g, inds, null);
-}
-
-/// `fetchCallBank` with optional next-layer router logits evaluated alongside `inds` in one GPU barrier and forwarded
-/// to the streamed source for speculative next-layer lookahead.
-pub fn fetchCallBankWith(w: *const Moe.Weights, g: *Graph, inds: Array, next_logits: ?Array) !?CallBank {
+/// exceed one fetch (`routed.max_call_experts`) so the caller falls back to `forwardRoutedStreamed`. Optional
+/// `next_logits` is evaluated alongside `inds` in one GPU barrier and forwarded for speculative next-layer lookahead.
+pub fn fetchCallBank(w: *const Moe.Weights, g: *Graph, inds: Array, next_logits: ?Array) !?CallBank {
     const st = &(w.streamed orelse return null);
     if (st.routed.math != .trunk) return null;
     if (w.gate.expert_scale.ctx != null or w.up.expert_scale.ctx != null) return error.StreamedExpertScales;
     if (mlx.mlx_array_size(inds) > routed.max_call_ids) return null;
-    const host_inds = try g.contiguous(try g.astype(inds, .uint32));
-    var scores: []const f32 = &.{};
-    if (next_logits) |nl| {
-        const sc = try g.contiguous(try g.astype(nl, .float32));
-        try ops.evalMany(&.{ host_inds, sc });
-        scores = (mlx.mlx_array_data_float32(sc) orelse return error.NoData)[0..mlx.mlx_array_size(sc)];
-    } else {
-        try mlx.check(mlx.mlx_array_eval(host_inds));
-    }
-    const n = mlx.mlx_array_size(host_inds);
-    if (n > routed.max_call_ids) return error.StreamedCallTooWide;
-    const src = (mlx.mlx_array_data_uint32(host_inds) orelse return error.NoData)[0..n];
-    const ids = try g.a.alloc(u16, n);
+    const sc = if (next_logits) |nl| try g.contiguous(try g.astype(nl, .float32)) else null;
+    const ids = try hostIds(g, inds, sc);
     defer g.a.free(ids);
-    for (ids, src) |*d, v| d.* = @intCast(v);
     if (ids.len == 0 or distinctCount(ids) > routed.max_call_experts) return null;
+    const scores: []const f32 = if (sc) |s| (mlx.mlx_array_data_float32(s) orelse return error.NoData)[0..mlx.mlx_array_size(s)] else &.{};
     const sl = try fetchSlotsWith(w, st, ids, scores);
     const sh = ops.shape(inds);
     return try callBank(g, &sl, sh);
@@ -1023,10 +1007,10 @@ const Slots = struct { banks: [3]?[3]Bank = @splat(null), kind: []const u8, row:
 /// A streamed call's slots and the call's routed pairs, whose count sets the sorted gathers' kernel class.
 const SlotCall = struct { sl: *const Slots, n: usize };
 
-/// The routes `inds` as host expert ids (owned by `g.a`).
-fn hostIds(g: *Graph, inds: Array) ![]u16 {
+/// The routes `inds` as host expert ids (owned by `g.a`), optionally evaluating `extra` in the same GPU barrier.
+fn hostIds(g: *Graph, inds: Array, extra: ?Array) ![]u16 {
     const host = try g.contiguous(try g.astype(inds, .uint32));
-    try mlx.check(mlx.mlx_array_eval(host));
+    if (extra) |x| try ops.evalMany(&.{ host, x }) else try mlx.check(mlx.mlx_array_eval(host));
     const n = mlx.mlx_array_size(host);
     if (n > routed.max_call_ids) return error.StreamedCallTooWide;
     const src = (mlx.mlx_array_data_uint32(host) orelse return error.NoData)[0..n];
@@ -1096,7 +1080,7 @@ fn streamedRouted(w: *const Moe.Weights, st: *const Streamed, g: *Graph, x: Arra
     if (w.gate.expert_scale.ctx != null or w.up.expert_scale.ctx != null) return error.StreamedExpertScales;
     if (@as(usize, @intCast(B * S * K)) > routed.max_call_ids) return wideCall(w, st, g, x, r, S, K);
     const scores = try nextScores(st, g, x, r.inds);
-    const ids = try hostIds(g, r.inds);
+    const ids = try hostIds(g, r.inds, null);
     defer g.a.free(ids);
     const n: usize = ids.len;
     const gq = w.gate.qp;

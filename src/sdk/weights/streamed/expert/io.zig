@@ -694,8 +694,7 @@ pub fn Records(comptime components: usize, comptime gate_up: usize) type {
 
         /// A scatter layer call's speculative step: settles every unclaimed record tagged <= `cur`, then queues up to
         /// `parts.len` scatter records of `components` parts tagged `cur + 1`. Returns newly queued count.
-        pub fn specStepScatter(pool: *Pool, cur: i64, parts: []const [components]Part, lens: *const Rows) !u32 {
-            _ = pool;
+        pub fn specStepScatter(cur: i64, parts: []const [components]Part, lens: *const Rows) !u32 {
             const n = parts.len;
             if (n > max_spec) return error.SpecRefused;
             if (n == 0) {

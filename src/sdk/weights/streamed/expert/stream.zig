@@ -1999,50 +1999,32 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             fn speculate(self: *Stream, r: *const Route, scores: []const f32) Error!void {
                 if (comptime multi_bank) return self.speculateBanks(r, scores);
                 const next = r.layer + 1;
-                if (comptime scatter) {
-                    var parts: [expert_lookahead.max_budget][n_components]B.Records.Part = undefined;
-                    var n: usize = 0;
-                    const scores_ok = scores.len > 0 and scores.len % self.bank.n_experts == 0 and scores.len / self.bank.n_experts <= expert_lookahead.max_rows;
-                    if (scores_ok and next < self.layers.len) {
-                        const sel = &self.selector.?;
-                        var chosen: [expert_lookahead.max_budget]u16 = undefined;
-                        var ranks: [expert_lookahead.max_budget]u8 = undefined;
-                        const n_pick = self.laCount(sel.budget);
-                        const picked = sel.selectWith(scores, &self.layers[next].policy, expert_lookahead.residentIn, chosen[0..n_pick], ranks[0..n_pick]);
-                        self.la_credit.spend(@intCast(picked.len -| self.la_base));
-                        if (comptime recording) if (self.recorder) |rec| rec.spec(r.rec, picked);
-                        for (picked) |e| {
-                            parts[n] = self.bank.parts(next, e);
-                            n += 1;
-                        }
-                        self.notePending(next, picked, ranks[0..picked.len], null);
-                    }
-                    const lens_layer: u32 = if (n > 0) next else r.layer;
-                    _ = B.Records.specStepScatter(self.pool, r.tag, parts[0..n], &self.layers[lens_layer].lens) catch
-                        return self.fail(error.SpecRefused);
-                    return;
-                }
-                var bases: [expert_lookahead.max_budget]i64 = undefined;
-                var n: usize = 0;
-                var len: u64 = 0;
-                if (scores.len > 0 and next < self.layers.len) {
+                var chosen: [expert_lookahead.max_budget]u16 = undefined;
+                var picked: []const u16 = &.{};
+                const scores_ok = scores.len > 0 and (!scatter or (scores.len % self.bank.n_experts == 0 and scores.len / self.bank.n_experts <= expert_lookahead.max_rows));
+                if (scores_ok and next < self.layers.len) {
                     const sel = &self.selector.?;
-                    var chosen: [expert_lookahead.max_budget]u16 = undefined;
                     var ranks: [expert_lookahead.max_budget]u8 = undefined;
                     // The lookahead credit: the call's base, past it what its credit allows; the credit spent by what
                     // was read past the base.
                     const n_pick = self.laCount(sel.budget);
-                    const picked = sel.selectWith(scores, &self.layers[next].policy, expert_lookahead.residentIn, chosen[0..n_pick], ranks[0..n_pick]);
+                    picked = sel.selectWith(scores, &self.layers[next].policy, expert_lookahead.residentIn, chosen[0..n_pick], ranks[0..n_pick]);
                     self.la_credit.spend(@intCast(picked.len -| self.la_base));
                     if (comptime recording) if (self.recorder) |rec| rec.spec(r.rec, picked);
-                    for (picked) |e| {
-                        bases[n] = @intCast(self.bank.recordOffset(next, e));
-                        n += 1;
-                    }
                     self.notePending(next, picked, ranks[0..picked.len], null);
-                    len = spanOf(&self.bank.layers[next]);
                 }
-                _ = self.pool.specStep(self.bank.sidecar, r.tag, bases[0..n], len) catch
+                if (comptime scatter) {
+                    var parts: [expert_lookahead.max_budget][n_components]B.Records.Part = undefined;
+                    for (picked, 0..) |e, i| parts[i] = self.bank.parts(next, e);
+                    const lens_layer: u32 = if (picked.len > 0) next else r.layer;
+                    _ = B.Records.specStepScatter(r.tag, parts[0..picked.len], &self.layers[lens_layer].lens) catch
+                        return self.fail(error.SpecRefused);
+                    return;
+                }
+                var bases: [expert_lookahead.max_budget]i64 = undefined;
+                for (picked, 0..) |e, i| bases[i] = @intCast(self.bank.recordOffset(next, e));
+                const len: u64 = if (picked.len > 0) spanOf(&self.bank.layers[next]) else 0;
+                _ = self.pool.specStep(self.bank.sidecar, r.tag, bases[0..picked.len], len) catch
                     return self.fail(error.SpecRefused);
             }
             /// A route's read-ahead step after its waves, its scores read then (the scores off the routing
