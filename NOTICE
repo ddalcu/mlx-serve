@@ -569,6 +569,27 @@ cos/sin by a probe row through stock `mlx_fast_rope` instead of re-deriving the
 angles.
 
 --------------------------------------------------------------------------------
+mlxfast-qwen4-35b-a3b-engine
+https://github.com/Layr-Labs/mlxfast-qwen4-35b-a3b-engine
+Copyright (c) 2026 Layr Labs, Inc. (MIT)
+
+MLX Metal kernel patches ported from commits 849bcac through 636b0d5:
+
+  * `patches/mlx-metal-sdpa-vector-aggregate.patch` (`sdpa_vector.h`: padded
+    threadgroup buffer, four values per barrier pair, lane-parallel store).
+  * `patches/mlx-metal-quantized-wide.patch` (`quantized.h`: `qdot6_fast_pair`
+    and `dequantize_wide8` aligned 4/6/8-bit batch QMV).
+  * `patches/mlx-metal-quantized-nax-staged.patch` (`quantized_nax.h`: g128
+    scale/bias reuse, bank-conflict-free 4-row interleaved TGP layout, and
+    final-iteration prefetch/barrier cleanup).
+  * `patches/mlx-metal-rms-norm-vec4.patch` (`rms_norm.metal`: aligned
+    `vec<T, 4>` device loads/stores).
+  * `patches/mlx-metal-softmax-vec4.patch` (`softmax.h`: aligned `vec<T, 4>`
+    device loads/stores).
+  * `patches/mlx-metal-steel-nax-vec4.patch` (`steel/attn/nax.h` and
+    `steel/gemm/nax.h`: aligned `BaseNAXFrag::load4`/`store4`).
+
+--------------------------------------------------------------------------------
 qwen-3.8-mtp-challenge
 https://github.com/Layr-Labs/qwen-3.8-mtp-challenge
 Copyright (c) 2026 Layr Labs, Inc. and the challenge submitters

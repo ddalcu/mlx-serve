@@ -1,0 +1,250 @@
+--- a/mlx/backend/metal/kernels/steel/attn/nax.h
++++ b/mlx/backend/metal/kernels/steel/attn/nax.h
+@@ -25,6 +25,69 @@
+ ///////////////////////////////////////////////////////////////////////////////
+ 
+ struct BaseNAXFrag {
++  template <typename U>
++  static constexpr constant bool is_vec4_scalar_v =
++      metal::is_same_v<U, float> || metal::is_same_v<U, half> ||
++      metal::is_same_v<U, bfloat>;
++
++  template <typename T, typename U>
++  METAL_FUNC static metal::vec<T, 4> load4(const device U* p) {
++    metal::vec<T, 4> out;
++    if constexpr (is_vec4_scalar_v<U>) {
++      if ((reinterpret_cast<ulong>(p) & (alignof(metal::vec<U, 4>) - 1)) == 0) {
++        const auto v = *(const device metal::vec<U, 4>*)p;
++        STEEL_PRAGMA_UNROLL
++        for (short j = 0; j < 4; j++) {
++          out[j] = static_cast<T>(v[j]);
++        }
++        return out;
++      }
++    }
++    STEEL_PRAGMA_UNROLL
++    for (short j = 0; j < 4; j++) {
++      out[j] = static_cast<T>(p[j]);
++    }
++    return out;
++  }
++
++  template <typename T, typename Ptr>
++  METAL_FUNC static metal::vec<T, 4> load4(Ptr p) {
++    metal::vec<T, 4> out;
++    STEEL_PRAGMA_UNROLL
++    for (short j = 0; j < 4; j++) {
++      out[j] = static_cast<T>(p[j]);
++    }
++    return out;
++  }
++
++  template <typename T, typename U>
++  METAL_FUNC static void store4(device U* p, metal::vec<T, 4> src) {
++    if constexpr (is_vec4_scalar_v<U>) {
++      if ((reinterpret_cast<ulong>(p) & (alignof(metal::vec<U, 4>) - 1)) == 0) {
++        metal::vec<U, 4> v;
++        STEEL_PRAGMA_UNROLL
++        for (short j = 0; j < 4; j++) {
++          v[j] = static_cast<U>(src[j]);
++        }
++        *(device metal::vec<U, 4>*)p = v;
++        return;
++      }
++    }
++    STEEL_PRAGMA_UNROLL
++    for (short j = 0; j < 4; j++) {
++      p[j] = static_cast<U>(src[j]);
++    }
++  }
++
++  template <typename T, typename Ptr>
++  METAL_FUNC static void store4(Ptr p, metal::vec<T, 4> src) {
++    using U = pointer_element_t<Ptr>;
++    STEEL_PRAGMA_UNROLL
++    for (short j = 0; j < 4; j++) {
++      p[j] = static_cast<U>(src[j]);
++    }
++  }
++
+   STEEL_CONST short kFragRows = 16;
+   STEEL_CONST short kFragCols = 16;
+ 
+@@ -81,9 +144,10 @@
+       const auto c = off_y;
+ 
+       if constexpr (metal::is_same_v<StrY, Int<1>>) {
++        const auto v = load4<T>(src + r * str_x + c);
+         STEEL_PRAGMA_UNROLL
+         for (short j = 0; j < kElemCols; j++) {
+-          dst[i * kElemCols + j] = static_cast<T>(src[r * str_x + c + j]);
++          dst[i * kElemCols + j] = v[j];
+         }
+       } else {
+         STEEL_PRAGMA_UNROLL
+@@ -122,9 +186,10 @@
+ 
+       if (r < lx) {
+         if constexpr (metal::is_same_v<StrY, Int<1>>) {
++          const auto v = load4<T>(src + r * str_x + c);
+           STEEL_PRAGMA_UNROLL
+           for (short j = 0; j < kElemCols; j++) {
+-            dst[i * kElemCols + j] = static_cast<T>(src[r * str_x + (c + j)]);
++            dst[i * kElemCols + j] = v[j];
+           }
+         } else {
+           STEEL_PRAGMA_UNROLL
+@@ -207,10 +272,12 @@
+       const auto c = off_y;
+ 
+       if constexpr (metal::is_same_v<StrY, Int<1>>) {
++        metal::vec<T, kElemCols> v;
+         STEEL_PRAGMA_UNROLL
+         for (short j = 0; j < kElemCols; j++) {
+-          dst[r * str_x + c + j] = static_cast<U>(src[i * kElemCols + j]);
+-        }
++          v[j] = src[i * kElemCols + j];
++        }
++        store4(dst + r * str_x + c, v);
+       } else {
+         STEEL_PRAGMA_UNROLL
+         for (short j = 0; j < kElemCols; j++) {
+@@ -250,10 +317,12 @@
+ 
+       if (r < lx) {
+         if constexpr (metal::is_same_v<StrY, Int<1>>) {
++          metal::vec<T, kElemCols> v;
+           STEEL_PRAGMA_UNROLL
+           for (short j = 0; j < kElemCols; j++) {
+-            dst[r * str_x + c + j] = static_cast<U>(src[i * kElemCols + j]);
++            v[j] = src[i * kElemCols + j];
+           }
++          store4(dst + r * str_x + c, v);
+         } else {
+           STEEL_PRAGMA_UNROLL
+           for (short j = 0; j < kElemCols; j++) {
+--- a/mlx/backend/metal/kernels/steel/gemm/nax.h
++++ b/mlx/backend/metal/kernels/steel/gemm/nax.h
+@@ -25,6 +25,69 @@
+ ///////////////////////////////////////////////////////////////////////////////
+ 
+ struct BaseNAXFrag {
++  template <typename U>
++  static constexpr constant bool is_vec4_scalar_v =
++      metal::is_same_v<U, float> || metal::is_same_v<U, half> ||
++      metal::is_same_v<U, bfloat>;
++
++  template <typename T, typename U>
++  METAL_FUNC static metal::vec<T, 4> load4(const device U* p) {
++    metal::vec<T, 4> out;
++    if constexpr (is_vec4_scalar_v<U>) {
++      if ((reinterpret_cast<ulong>(p) & (alignof(metal::vec<U, 4>) - 1)) == 0) {
++        const auto v = *(const device metal::vec<U, 4>*)p;
++        STEEL_PRAGMA_UNROLL
++        for (short j = 0; j < 4; j++) {
++          out[j] = static_cast<T>(v[j]);
++        }
++        return out;
++      }
++    }
++    STEEL_PRAGMA_UNROLL
++    for (short j = 0; j < 4; j++) {
++      out[j] = static_cast<T>(p[j]);
++    }
++    return out;
++  }
++
++  template <typename T, typename Ptr>
++  METAL_FUNC static metal::vec<T, 4> load4(Ptr p) {
++    metal::vec<T, 4> out;
++    STEEL_PRAGMA_UNROLL
++    for (short j = 0; j < 4; j++) {
++      out[j] = static_cast<T>(p[j]);
++    }
++    return out;
++  }
++
++  template <typename T, typename U>
++  METAL_FUNC static void store4(device U* p, metal::vec<T, 4> src) {
++    if constexpr (is_vec4_scalar_v<U>) {
++      if ((reinterpret_cast<ulong>(p) & (alignof(metal::vec<U, 4>) - 1)) == 0) {
++        metal::vec<U, 4> v;
++        STEEL_PRAGMA_UNROLL
++        for (short j = 0; j < 4; j++) {
++          v[j] = static_cast<U>(src[j]);
++        }
++        *(device metal::vec<U, 4>*)p = v;
++        return;
++      }
++    }
++    STEEL_PRAGMA_UNROLL
++    for (short j = 0; j < 4; j++) {
++      p[j] = static_cast<U>(src[j]);
++    }
++  }
++
++  template <typename T, typename Ptr>
++  METAL_FUNC static void store4(Ptr p, metal::vec<T, 4> src) {
++    using U = pointer_element_t<Ptr>;
++    STEEL_PRAGMA_UNROLL
++    for (short j = 0; j < 4; j++) {
++      p[j] = static_cast<U>(src[j]);
++    }
++  }
++
+   STEEL_CONST short kFragRows = 16;
+   STEEL_CONST short kFragCols = 16;
+ 
+@@ -81,9 +144,10 @@
+       const auto c = off_y;
+ 
+       if constexpr (metal::is_same_v<StrY, Int<1>>) {
++        const auto v = load4<T>(src + r * str_x + c);
+         STEEL_PRAGMA_UNROLL
+         for (short j = 0; j < kElemCols; j++) {
+-          dst[i * kElemCols + j] = static_cast<T>(src[r * str_x + c + j]);
++          dst[i * kElemCols + j] = v[j];
+         }
+       } else {
+         STEEL_PRAGMA_UNROLL
+@@ -122,9 +186,10 @@
+ 
+       if (r < lx) {
+         if constexpr (metal::is_same_v<StrY, Int<1>>) {
++          const auto v = load4<T>(src + r * str_x + c);
+           STEEL_PRAGMA_UNROLL
+           for (short j = 0; j < kElemCols; j++) {
+-            dst[i * kElemCols + j] = static_cast<T>(src[r * str_x + (c + j)]);
++            dst[i * kElemCols + j] = v[j];
+           }
+         } else {
+           STEEL_PRAGMA_UNROLL
+@@ -207,10 +272,12 @@
+       const auto c = off_y;
+ 
+       if constexpr (metal::is_same_v<StrY, Int<1>>) {
++        metal::vec<T, kElemCols> v;
+         STEEL_PRAGMA_UNROLL
+         for (short j = 0; j < kElemCols; j++) {
+-          dst[r * str_x + c + j] = static_cast<U>(src[i * kElemCols + j]);
+-        }
++          v[j] = src[i * kElemCols + j];
++        }
++        store4(dst + r * str_x + c, v);
+       } else {
+         STEEL_PRAGMA_UNROLL
+         for (short j = 0; j < kElemCols; j++) {
+@@ -250,10 +317,12 @@
+ 
+       if (r < lx) {
+         if constexpr (metal::is_same_v<StrY, Int<1>>) {
++          metal::vec<T, kElemCols> v;
+           STEEL_PRAGMA_UNROLL
+           for (short j = 0; j < kElemCols; j++) {
+-            dst[r * str_x + c + j] = static_cast<U>(src[i * kElemCols + j]);
++            v[j] = src[i * kElemCols + j];
+           }
++          store4(dst + r * str_x + c, v);
+         } else {
+           STEEL_PRAGMA_UNROLL
+           for (short j = 0; j < kElemCols; j++) {
