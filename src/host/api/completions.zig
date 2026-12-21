@@ -591,6 +591,7 @@ fn handleStreamingCompletion(
         .kv_attn_verify_fused = kv_attn.verify_fused,
         .logprobs_n = logprobs_n,
         .cache_key = cache_key,
+        .cache_group = stream.cache_group,
         .client = stream.client,
         .priority = stream.priority,
         .ablation = stream.ablation,

@@ -187,6 +187,7 @@ MLX text models with a prefix cache transfer (Llama, Qwen 3, Qwen 3.5 dense and 
 
 - **Auth:** `--cache-transfer` admits loopback peers only (`403` from remote IPs; honors `--api-key-strict`). `--cache-transfer-key-file <path>` requires `Authorization: Bearer <key>` from any IP (including loopback), validated in constant time against a `0600` file (>= 32 bytes, owned by the server user, distinct from `--api-key`; `401` on mismatch).
 - **Session tagging:** passing `X-Session-Key: <id>` on chat requests tags the committed prefix-cache entry (and SSD session index) for bodyless session export; untrusted remote peers cannot tag sessions.
+- **Cache groups:** `X-Cache-Group: <id>` partitions the prefix cache for that request — entries committed under one group never restore into another (they miss, they are not evicted), and requests sharing a group share hits. An RL trainer pins it to a policy epoch + rollout group so a hot weight reload's rollouts keep their hits across reloads while stale-group entries can never be restored. `0` (absent) is the shared namespace.
 
 ### HTTP transport
 

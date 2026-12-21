@@ -4,6 +4,7 @@
 
 - **Reasoning effort options appear before a model is loaded** when its template is readable; Inkling2's identical numeric `xhigh` and `max` levels collapse to one option.
 
+- **`X-Cache-Group: <id>` partitions the prefix cache per request**: entries committed under one group never restore into another, and requests sharing a group share hits. The SSD cache's model fingerprint now covers the weight files, so a checkpoint rewritten in place under the same path no longer restores K/V the old weights computed.
 - Set `max_concurrent` in `model-settings.json` to cap active requests per local model and queue the rest in order, with HTTP 429 when the queue fills or the wait expires.
 - **Music generation is faster on NVIDIA GPUs.** ACE-Step, YuE2 and HeartMuLa run their fused kernels and tensor-core paths on CUDA, and on Blackwell cards (RTX 50-series and later) their DiT linears run in MXFP8 by default (lossy; `--no-w8a8` turns it off).
 - **On Linux, compiled CUDA kernels survive a reboot**: MLX's PTX cache now lives under `~/.mlx-serve/cache` instead of `/tmp`.

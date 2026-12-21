@@ -101,6 +101,9 @@ pub const Conn = struct {
     fallback_from: ?[]const u8 = null,
     /// The current request's `X-Session-Key`, hashed by `sessionTag` (0 = none).
     session_key: u64 = 0,
+    /// The current request's `X-Cache-Group`, hashed by `cacheGroupTag` (0 = none): a client-chosen
+    /// prefix-cache partition; every submit surface folds it into the slot's cache variant.
+    cache_group: u64 = 0,
     cache_deadline_ms: ?u64 = null,
     cache_deadline_invalid: bool = false,
     /// The current request's `X-MLX-Priority: high`, from loopback only, like a LoRA path: it may be prefilled at a
@@ -123,6 +126,7 @@ pub const Conn = struct {
         c.length_framed = false;
         c.retry_after = false;
         c.session_key = 0;
+        c.cache_group = 0;
         c.fallback_from = null;
         c.cache_deadline_ms = null;
         c.cache_deadline_invalid = false;
@@ -153,6 +157,7 @@ pub const Conn = struct {
         c.clearAblation();
         c.ablation_key = findHeaderValue(headers, "x-ablation-key");
         c.session_key = if (findHeaderValue(headers, "x-session-key")) |v| sessionTag(v) else 0;
+        c.cache_group = if (findHeaderValue(headers, "x-cache-group")) |v| cacheGroupTag(v) else 0;
         c.cache_deadline_ms = null;
         c.cache_deadline_invalid = false;
         if (findHeaderValue(headers, "x-cache-deadline-ms")) |v| {
@@ -174,6 +179,15 @@ pub const Conn = struct {
     pub fn sessionTag(key: []const u8) u64 {
         if (key.len == 0) return 0;
         const h = std.hash.Wyhash.hash(0x7365_7373_696f_6e31, key);
+        return if (h == 0) 1 else h;
+    }
+
+    /// The group salt a request's entries are partitioned by: a hash of `X-Cache-Group`, never 0
+    /// (0 means the shared namespace). Distinct seed from `sessionTag`: the session tag names a
+    /// conversation for export, the group partitions what KV may be restored.
+    pub fn cacheGroupTag(key: []const u8) u64 {
+        if (key.len == 0) return 0;
+        const h = std.hash.Wyhash.hash(0x6361_6368_6567_7270, key);
         return if (h == 0) 1 else h;
     }
 
@@ -559,6 +573,22 @@ test "Conn tags a request with its X-Session-Key and clears it when the next req
 
     conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n");
     try testing.expectEqual(@as(u64, 0), conn.session_key);
+}
+
+test "Conn partitions a request with its X-Cache-Group and clears it when the next request has none" {
+    const peer: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 10, 0, 0, 9 }, .port = 4242 } };
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = -1, .address = peer } }, std.Io.Threaded.global_single_threaded.io());
+    try testing.expectEqual(@as(u64, 0), conn.cache_group);
+
+    conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nX-Cache-Group: step-7/grp-2\r\n\r\n");
+    try testing.expectEqual(Conn.cacheGroupTag("step-7/grp-2"), conn.cache_group);
+    try testing.expect(conn.cache_group != 0);
+    try testing.expect(Conn.cacheGroupTag("step-7/grp-2") != Conn.cacheGroupTag("step-8/grp-2"));
+    try testing.expectEqual(@as(u64, 0), Conn.cacheGroupTag(""));
+
+    conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n");
+    try testing.expectEqual(@as(u64, 0), conn.cache_group);
     try testing.expectEqual(@as(u64, 0), Conn.sessionTag(""));
 }
 

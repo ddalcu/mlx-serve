@@ -801,7 +801,7 @@ pub fn handleChatCompletions(
             prompt_ids_raw,
             has_tools,
             kv_quant_override,
-            if (stream.ablation) |a| a.key else 0,
+            (if (stream.ablation) |a| a.key else 0) ^ stream.cache_group,
             cache_key,
             stream.cache_deadline_ms,
         );
