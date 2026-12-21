@@ -169,12 +169,15 @@ struct StatusMenuView: View {
         VStack(alignment: .leading, spacing: 0) {
             header
 
-            // "Update available" card — hidden until the daily GitHub releases
-            // check finds a newer version. A self-observing subview so updater
-            // phase changes re-render only this row, which is also why it sits
+            // Update card — shows a newer release from the daily GitHub check,
+            // or the live phase of a check the user started from the tray
+            // (checking / up to date / failed), so a manual check always has
+            // somewhere to report. A self-observing subview so updater phase
+            // changes re-render only this row, which is also why it sits
             // OUTSIDE the spaced stack below: a subview that renders nothing
             // still claims a slot, and the section gap would double when there
-            // is no update (i.e. almost always). It carries its own bottom gap.
+            // is nothing to say (i.e. almost always). It carries its own bottom
+            // gap.
             UpdateTrayRow(updates: appState.updates)
                 .padding(.horizontal, TrayMetrics.gutter)
 
@@ -778,24 +781,45 @@ struct StatusMenuView: View {
     }
 }
 
-/// One-click in-app update banner for the tray menu. Visible only when the
-/// daily `UpdateChecker` run found a newer GitHub release; the button
-/// downloads the notarized DMG, swaps the installed bundle, and relaunches.
-/// Failures render inline with the releases page as the manual escape hatch.
+/// In-app update card for the tray menu. Shown for a newer release found by
+/// the daily check, and for any non-idle phase (checking, up to date, failed),
+/// so a manual check always has somewhere to report. The install button
+/// downloads the notarized DMG, swaps the installed bundle, and relaunches;
+/// failures render inline.
 struct UpdateTrayRow: View {
     @ObservedObject var updates: UpdateChecker
 
-    var body: some View {
+    /// One line that carries both the version in play and what is happening.
+    private var statusLine: String {
         if let update = updates.available {
+            switch updates.phase {
+            case .downloading: return L10n.format("Downloading MLX-Serve v%@…", update.version)
+            case .installing: return L10n.format("Installing MLX-Serve v%@…", update.version)
+            default: return L10n.format("MLX-Serve v%@ is available", update.version)
+            }
+        }
+        switch updates.phase {
+        case .checking: return L10n.text("Checking for updates…")
+        case .upToDate: return L10n.format("v%@ is up to date", updates.currentVersion)
+        case .failed: return L10n.text("Update check failed")
+        case .downloading: return L10n.text("Downloading update…")
+        case .installing: return L10n.text("Installing update…")
+        case .idle: return "v\(updates.currentVersion)"
+        }
+    }
+
+    var body: some View {
+        if updates.available != nil || updates.phase != .idle {
             // A tinted card, not a banner with its own divider: it's the one
             // thing in the panel that wants to be noticed, and tint is how the
             // rest of the design says "look here".
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
-                    Image(systemName: "sparkles")
-                        .foregroundStyle(.blue)
+                    Image(systemName: updates.available == nil
+                          ? "arrow.triangle.2.circlepath" : "sparkles")
+                        .foregroundStyle(updates.available == nil ? Color.secondary : Color.blue)
                     VStack(alignment: .leading, spacing: 1) {
-                        Text("MLX-Serve v\(update.version) is available")
+                        Text(statusLine)
                             .font(.app(.subheadline).weight(.medium))
                         if case .failed(let message) = updates.phase {
                             Text(message)
@@ -803,25 +827,13 @@ struct UpdateTrayRow: View {
                                 .foregroundStyle(.red)
                                 .lineLimit(3)
                                 .textSelection(.enabled)
-                        } else if let page = update.releasePageURL {
+                        } else if let update = updates.available, let page = update.releasePageURL {
                             Link("Release notes", destination: page)
                                 .font(.app(.caption2))
                         }
                     }
                     Spacer()
-                    switch updates.phase {
-                    case .downloading, .installing:
-                        ProgressView()
-                            .controlSize(.small)
-                    default:
-                        Button {
-                            Task { await updates.downloadAndInstall() }
-                        } label: { Text("Update")
-                            .font(.app(.body)) }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .help("Download v\(update.version), install, and relaunch")
-                    }
+                    trailingControl
                 }
                 if case .downloading(let fraction) = updates.phase {
                     ProgressView(value: max(0, min(1, fraction)))
@@ -832,21 +844,60 @@ struct UpdateTrayRow: View {
                         .font(.app(.caption2))
                         .foregroundStyle(.secondary)
                 }
+                HStack(spacing: 6) {
+                    if let relative = UpdateChecker.relativeLastCheck(
+                        now: Date(), last: updates.lastCheck) {
+                        Text(L10n.format("Last checked %@", relative))
+                            .font(.app(.caption2))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 0)
+                    if !UpdateChecker.isBusy(updates.phase) {
+                        Button("Check Now") {
+                            Task { await updates.check(userInitiated: true) }
+                        }
+                        .buttonStyle(.plain)
+                        .font(.app(.caption2))
+                        .foregroundStyle(.blue)
+                    }
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(TrayMetrics.cardPadding)
             .background(
                 RoundedRectangle(cornerRadius: TrayMetrics.cardRadius, style: .continuous)
-                    .fill(Color.blue.opacity(0.12))
+                    .fill((updates.available == nil ? Color.primary : Color.blue).opacity(0.12))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: TrayMetrics.cardRadius, style: .continuous)
-                    .strokeBorder(Color.blue.opacity(0.25), lineWidth: 1)
+                    .strokeBorder(
+                        (updates.available == nil ? Color.primary : Color.blue).opacity(0.25),
+                        lineWidth: 1)
             )
             // The gap to the next section belongs to the card, not to the stack
-            // above — with no update this view renders nothing and costs
-            // nothing. See the call site.
+            // above. See the call site.
             .padding(.bottom, TrayMetrics.sectionSpacing)
+        }
+    }
+
+    /// Busy states spin; an available update offers its install button;
+    /// everything else (a check that found nothing, a failure) leaves the
+    /// trailing slot to the footer's Check Now.
+    @ViewBuilder
+    private var trailingControl: some View {
+        switch updates.phase {
+        case .checking, .downloading, .installing:
+            ProgressView()
+                .controlSize(.small)
+        default:
+            if let update = updates.available {
+                Button("Update") {
+                    Task { await updates.downloadAndInstall() }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .help("Download v\(update.version), install, and relaunch")
+            }
         }
     }
 }

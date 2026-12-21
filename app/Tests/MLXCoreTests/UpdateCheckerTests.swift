@@ -192,6 +192,45 @@ final class UpdateCheckerTests: XCTestCase {
             now: now, lastCheck: now.addingTimeInterval(48 * 3600)))
     }
 
+    // MARK: - Relative "last checked"
+
+    func testRelativeLastCheckNilWithoutATimestamp() {
+        XCTAssertNil(UpdateChecker.relativeLastCheck(now: Date(), last: nil))
+    }
+
+    /// Same backward-clock case as the throttle: a future stamp reads as
+    /// "now", never as "in 2 hours".
+    func testRelativeLastCheckClampsFutureTimestamps() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let atNow = UpdateChecker.relativeLastCheck(now: now, last: now)
+        XCTAssertEqual(UpdateChecker.relativeLastCheck(now: now, last: now.addingTimeInterval(2 * 3600)), atNow)
+        XCTAssertNotEqual(UpdateChecker.relativeLastCheck(now: now, last: now.addingTimeInterval(-3 * 86400)), atNow)
+    }
+
+    // MARK: - Check-for-updates menu prompt
+
+    func testCheckPromptMapsEveryOutcome() {
+        let update = AppUpdate(
+            version: "26.9.0", tagName: "v26.9.0",
+            dmgURL: URL(string: "https://example.com/MLX-Serve.dmg")!,
+            releaseNotes: "", releasePageURL: nil)
+        XCTAssertEqual(
+            UpdateCheckPrompt.outcome(update: update, phase: .idle, currentVersion: "26.8.0"),
+            .update(version: "26.9.0"))
+        XCTAssertEqual(
+            UpdateCheckPrompt.outcome(update: nil, phase: .failed("offline"), currentVersion: "26.8.0"),
+            .failed("offline"))
+        XCTAssertEqual(
+            UpdateCheckPrompt.outcome(update: nil, phase: .upToDate, currentVersion: "26.8.0"),
+            .upToDate(currentVersion: "26.8.0"))
+        XCTAssertNil(
+            UpdateCheckPrompt.outcome(update: nil, phase: .checking, currentVersion: "26.8.0"),
+            "a check that never ran has no outcome to report")
+        XCTAssertNil(
+            UpdateCheckPrompt.outcome(update: nil, phase: .downloading(0.4), currentVersion: "26.8.0"),
+            "an install in flight must not be reported as an up-to-date check")
+    }
+
     // MARK: - Installer helpers
 
     private func makeTempDir() throws -> URL {
@@ -346,7 +385,49 @@ final class UpdateCheckerTests: XCTestCase {
         }
     }
 
+    /// A user-initiated check that found nothing shows `.upToDate` briefly,
+    /// then drops back to `.idle`, so the tray card is not permanent.
+    @MainActor
+    func testUpToDatePhaseDropsBackToIdle() async throws {
+        let checker = UpdateChecker(upToDateDisplay: 0.1)
+        try await withStubbedRelease(status: 200, body: releaseJSON(tag: "v0.0.0")) {
+            _ = await checker.check(userInitiated: true)
+            XCTAssertEqual(checker.phase, .upToDate)
+            let deadline = Date().addingTimeInterval(2)
+            while checker.phase != .idle && Date() < deadline {
+                try await Task.sleep(nanoseconds: 50_000_000)
+            }
+            XCTAssertEqual(checker.phase, .idle)
+        }
+    }
+
+    /// A second Check Now inside the display window owns the `.upToDate` it
+    /// just set: the first check's timer must not clear it early.
+    @MainActor
+    func testAnEarlierChecksTimerDoesNotClearALaterUpToDate() async throws {
+        let checker = UpdateChecker(upToDateDisplay: 0.6)
+        try await withStubbedRelease(status: 200, body: releaseJSON(tag: "v0.0.0")) {
+            _ = await checker.check(userInitiated: true)
+            try await Task.sleep(nanoseconds: 350_000_000)
+            _ = await checker.check(userInitiated: true)
+            // The first timer would have fired by now (0.7 s after it started).
+            try await Task.sleep(nanoseconds: 350_000_000)
+            XCTAssertEqual(checker.phase, .upToDate)
+        }
+    }
+
     // MARK: - In-flight state
+
+    /// Every in-flight phase is busy and every resting one is not: the tray
+    /// card, Settings and both entry points read this one predicate.
+    func testIsBusyCoversExactlyTheInFlightPhases() {
+        for phase: UpdateChecker.Phase in [.checking, .downloading(0.4), .installing] {
+            XCTAssertTrue(UpdateChecker.isBusy(phase), "\(phase)")
+        }
+        for phase: UpdateChecker.Phase in [.idle, .upToDate, .failed("x")] {
+            XCTAssertFalse(UpdateChecker.isBusy(phase), "\(phase)")
+        }
+    }
 
     /// An install asked for while a check is in flight must leave the check
     /// alone rather than switch the phase to `.downloading` under it.

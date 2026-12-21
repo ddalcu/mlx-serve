@@ -72,8 +72,15 @@ final class UpdateChecker: ObservableObject {
 
     private var timer: Timer?
 
+    /// How long a user-initiated check's `.upToDate` stays up before dropping
+    /// back to `.idle`, so the tray card does not outlive the answer.
+    private let upToDateDisplay: TimeInterval
+    /// Only the newest check may clear its own `.upToDate`.
+    private var upToDateReset: Task<Void, Never>?
+
     /// The daily throttle outlives a relaunch, so what the last check found must too.
-    init() {
+    init(upToDateDisplay: TimeInterval = 4) {
+        self.upToDateDisplay = upToDateDisplay
         guard BuildFeatures.current.selfUpdate,
               let saved = UserDefaults.standard.data(forKey: Self.lastReleaseKey) else { return }
         available = Self.findUpdate(inReleaseJSON: saved, currentVersion: currentVersion,
@@ -112,6 +119,13 @@ final class UpdateChecker: ObservableObject {
 
     var currentVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
+    }
+
+    /// When the last check ran (written by `check`), for display. Read-only:
+    /// the throttle's own reader is `maybeAutoCheck`, and nothing outside
+    /// should be able to move the timestamp without a check behind it.
+    var lastCheck: Date? {
+        UserDefaults.standard.object(forKey: Self.lastCheckKey) as? Date
     }
 
     // MARK: - Pure logic (unit-tested)
@@ -232,6 +246,14 @@ final class UpdateChecker: ObservableObject {
         return now.timeIntervalSince(last) >= interval
     }
 
+    /// Display-only age of the last check, localized by the system. A FUTURE
+    /// timestamp (clock stepped backward) clamps to now rather than reading
+    /// "in 3 hours".
+    nonisolated static func relativeLastCheck(now: Date, last: Date?) -> String? {
+        guard let last else { return nil }
+        return RelativeDateTimeFormatter().localizedString(for: min(last, now), relativeTo: now)
+    }
+
     /// The one real `.app` bundle at the top of a mounted DMG (skips the
     /// /Applications symlink and metadata entries).
     nonisolated static func findAppBundle(inMountedDMG dir: URL) -> URL? {
@@ -297,6 +319,7 @@ final class UpdateChecker: ObservableObject {
         // network check, no install path.
         guard BuildFeatures.current.selfUpdate else { return nil }
         guard !Self.isBusy(phase) else { return available }
+        upToDateReset?.cancel()
         phase = .checking
         let beta = includePrereleases
         do {
@@ -313,6 +336,13 @@ final class UpdateChecker: ObservableObject {
                                          includePrereleases: beta)
             available = update
             phase = (update == nil && userInitiated) ? .upToDate : .idle
+            if phase == .upToDate {
+                upToDateReset = Task { [weak self, upToDateDisplay] in
+                    try? await Task.sleep(for: .seconds(upToDateDisplay))
+                    guard !Task.isCancelled, let self, self.phase == .upToDate else { return }
+                    self.phase = .idle
+                }
+            }
             // The channel changed while this check was in flight: its answer is for the old one.
             if includePrereleases != beta { return await check(userInitiated: userInitiated) }
             return update

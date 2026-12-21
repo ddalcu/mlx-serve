@@ -2544,3 +2544,16 @@
 "Agent Sandbox: the RAM its virtual machine is using." = "에이전트 샌드박스: 가상 머신이 사용 중인 RAM입니다.";
 "Stop the Agent Sandbox. Its terminal sessions end; the next sandboxed command starts it again." = "에이전트 샌드박스를 중지합니다. 터미널 세션이 종료되며, 다음 샌드박스 명령이 다시 시작합니다.";
 "Start the Agent Sandbox." = "에이전트 샌드박스를 시작합니다.";
+"Checking for updates…" = "업데이트 확인 중…";
+"v%@ is up to date" = "v%@이 최신 버전입니다";
+"Update check failed" = "업데이트 확인 실패";
+"Downloading update…" = "업데이트 다운로드 중…";
+"Installing update…" = "업데이트 설치 중…";
+"Downloading MLX-Serve v%@…" = "MLX-Serve v%@ 다운로드 중…";
+"Installing MLX-Serve v%@…" = "MLX-Serve v%@ 설치 중…";
+"Last checked %@" = "마지막 확인: %@";
+"Check for Updates…" = "업데이트 확인…";
+"Couldn't check for updates." = "업데이트를 확인할 수 없습니다.";
+"Later" = "나중에";
+"MLX-Serve v%@ is the latest version." = "MLX-Serve v%@이 최신 버전입니다.";
+"You're up to date." = "최신 상태입니다.";
