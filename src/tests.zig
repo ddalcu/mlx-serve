@@ -95,6 +95,7 @@ test {
     _ = @import("plugins/flint/proof_test.zig");
     _ = @import("plugins/llama/proof_test.zig");
     _ = @import("engines/mlx/kv/cache_ops.zig");
+    _ = @import("engines/mlx/kv/branches.zig");
     _ = @import("plugins/registry.zig");
     _ = @import("host/plugins/loader.zig");
     _ = @import("host/plugins/kit_test.zig");

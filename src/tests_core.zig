@@ -25,6 +25,7 @@ test {
     _ = @import("sdk/vision/qwen_vision_test.zig");
     _ = @import("sdk/vision/splice_test.zig");
     _ = @import("engines/mlx/kv/cache_ops.zig");
+    _ = @import("engines/mlx/kv/branches.zig");
     _ = @import("host/plugins/loader.zig");
     _ = @import("host/registry/glp_settings.zig");
     _ = @import("host/plugins/kit_test.zig");

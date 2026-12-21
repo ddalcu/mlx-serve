@@ -959,7 +959,7 @@ fn kvAppendPacked(n: c_int, seq: c_int, seed: u32, s: mlx.mlx_stream) !mlx.mlx_a
     return out;
 }
 
-fn kvAppendPrefill(cache: *KVCache, tokens: usize, seed: u32, s: mlx.mlx_stream) !void {
+pub fn kvAppendPrefill(cache: *KVCache, tokens: usize, seed: u32, s: mlx.mlx_stream) !void {
     const k = try kvAppendPacked(1, @intCast(tokens), seed, s);
     defer _ = mlx.mlx_array_free(k);
     const v = try kvAppendPacked(1, @intCast(tokens), seed ^ 0x9E3779B9, s);
