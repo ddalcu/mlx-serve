@@ -2487,8 +2487,9 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         m.base.weights.spec = &m.spec;
     };
     // The pass-1 self-draft (LoopSpec, `MLX_SERVE_INKLING2_LOOPSPEC`): a looped pack with no drafter drafts
-    // from its own first pass under a truncated config — the verify machinery needs the fused kernels.
-    if (m.drafter == null and m.drafter2 == null and draftsOn(device.deviceGeneration().gen, config.fusedOn()) and config.loopSpecOn(c)) {
+    // from its own first pass under a truncated config — the verify machinery needs the fused kernels. An
+    // opt-in, it skips `draftsOn`'s generation gate as `MLX_SERVE_INKLING2_DRAFT` does on M2.
+    if (m.drafter == null and m.drafter2 == null and config.fusedOn() and config.loopSpecOn(c)) {
         m.ls_cfg = config.loopSpecCfg(c);
         m.base.weights.spec = &m.spec;
         log.info("[inkling2] loopspec: pass-1 drafts, top_k={d} block={d}\n", .{ m.ls_cfg.?.top_k, config.loop_block });
