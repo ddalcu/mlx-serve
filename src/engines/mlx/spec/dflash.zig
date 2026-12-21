@@ -437,50 +437,7 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         defer lat.deinit(allocator);
         var sel_path = try dflash_mod.selectPathFromLattice(allocator, &lat, sel_temp, self.prng.random());
         defer sel_path.deinit(allocator);
-        if (self.dflash_pol) |*pol| {
-            const draft_ms = @as(f32, @floatFromInt(dflash_kv_watch.read())) / @as(f32, std.time.ns_per_ms);
-            pol.draft.sample(draft_ms);
-            m = self.dflashPolicyRows(&sel_path, m_draft) - 1;
-            self.dflash_round_width = m;
-            if (m == 0) {
-                self.dflash_unobserved = true;
-                const plain_watch = io_util.Stopwatch.init(self.timer.io);
-                const plain = try self.dflashPlainRound(allocator, t1, serial, stochastic, false);
-                const plain_ms = @as(f32, @floatFromInt(plain_watch.read())) / @as(f32, std.time.ns_per_ms);
-                pol.plain.sample(plain_ms);
-                self.dflashRecordDrafted(1, dflash_kv_watch.read());
-                return plain;
-            }
-        }
-        const ids_i32 = try allocator.alloc(i32, m);
-        defer allocator.free(ids_i32);
-        for (sel_path.ids[0..m], ids_i32) |v, *d| d.* = @intCast(v);
-        const row_shape = [_]c_int{ 1, @intCast(m) };
-        const host_arr = mlx.mlx_array_new_data(ids_i32.ptr, &row_shape, 2, .int32);
-        defer _ = mlx.mlx_array_free(host_arr);
-        var rerank_ids = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(rerank_ids);
-        try mlx.check(mlx.mlx_array_set(&rerank_ids, host_arr));
-        if (tracing) {
-            try mlx.check(mlx.mlx_array_eval(rerank_ids));
-            self.dflash_trace.add(.head, ph.read());
-            ph.reset();
-        }
-        return try self.dflashVerify(allocator, .{
-            .t1 = t1,
-            .m = m,
-            .m_draft = m_draft,
-            .anchor_pos = anchor_pos,
-            .kv_step_snap = kv_step_snap,
-            .serial = serial,
-            .stochastic = stochastic,
-            .tracing = tracing,
-            .ph = &ph,
-            .watch = dflash_kv_watch,
-            .draft_ids = rerank_ids,
-            .sel_path = &sel_path,
-            .draft_q = .{ .ctx = null },
-        });
+        return try dflashSelectorVerify(self, allocator, &sel_path, t1, m, m_draft, anchor_pos, kv_step_snap, serial, stochastic, tracing, &ph, dflash_kv_watch);
     }
     const pre_sliced = model.lilicorr == null and !model.config.anchor_row_drafts;
     var blk_for_head = mlx.mlx_array_new();
@@ -554,8 +511,6 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     if (tree_round) {
         return try self.dflashTreeRound(allocator, model, dctx, blk_hidden, draft_logits, t1, m, anchor_pos, kv_step_snap, serial, &.{});
     }
-    var sel_path: ?dflash_mod.SelectedPath = null;
-    defer if (sel_path) |*sp| sp.deinit(allocator);
     var draft_q: mlx.mlx_array = .{ .ctx = null }; // [m, V] proposal density
     defer if (draft_q.ctx != null) {
         _ = mlx.mlx_array_free(draft_q);
@@ -635,7 +590,7 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         // A serial-sampled request drafts the greedy path: over 20 seeds it
         // kept more drafts than paths scored with the verify rows' noise.
         const sel_temp: f32 = if (stochastic) self.sampling.temperature else 0.0;
-        sel_path = try dflash_mod.selectPath(
+        var sp = try dflash_mod.selectPath(
             allocator,
             &model.selector.?,
             model.config.selector_top_k,
@@ -646,31 +601,8 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
             self.prng.random(),
             s,
         );
-        // The policy verifies the rows the selector's confidence pays for; none at all makes this a plain round.
-        if (self.dflash_pol) |*pol| {
-            const draft_ms = @as(f32, @floatFromInt(dflash_kv_watch.read())) / @as(f32, std.time.ns_per_ms);
-            pol.draft.sample(draft_ms);
-            m = self.dflashPolicyRows(&sel_path.?, m_draft) - 1;
-            self.dflash_round_width = m;
-            if (m == 0) {
-                self.dflash_unobserved = true;
-                const plain_watch = io_util.Stopwatch.init(self.timer.io);
-                const plain = try self.dflashPlainRound(allocator, t1, serial, stochastic, false);
-                // Measure the plain 1-row step itself so `pol.plain` learns the real machine speed
-                // instead of staying stuck at the seeded prior while discarding every draft block.
-                const plain_ms = @as(f32, @floatFromInt(plain_watch.read())) / @as(f32, std.time.ns_per_ms);
-                pol.plain.sample(plain_ms);
-                self.dflashRecordDrafted(1, dflash_kv_watch.read());
-                return plain;
-            }
-        }
-        const ids_i32 = try allocator.alloc(i32, m);
-        defer allocator.free(ids_i32);
-        for (sel_path.?.ids[0..m], ids_i32) |v, *d| d.* = @intCast(v);
-        const row_shape = [_]c_int{ 1, @intCast(m) };
-        const host_arr = mlx.mlx_array_new_data(ids_i32.ptr, &row_shape, 2, .int32);
-        defer _ = mlx.mlx_array_free(host_arr);
-        try mlx.check(mlx.mlx_array_set(&draft_ids, host_arr));
+        defer sp.deinit(allocator);
+        return try dflashSelectorVerify(self, allocator, &sp, t1, m, m_draft, anchor_pos, kv_step_snap, serial, stochastic, tracing, &ph, dflash_kv_watch);
     } else {
         var draft_amax = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(draft_amax);
@@ -695,8 +627,74 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
         .ph = &ph,
         .watch = dflash_kv_watch,
         .draft_ids = draft_ids,
-        .sel_path = if (sel_path) |*sp| sp else null,
+        .sel_path = null,
         .draft_q = draft_q,
+    });
+}
+
+/// Apply the round policy to a traced selector path, pack `draft_ids`, and run verify (or plain fallback).
+fn dflashSelectorVerify(
+    self: *Generator,
+    allocator: std.mem.Allocator,
+    sel_path: *dflash_mod.SelectedPath,
+    t1: u32,
+    m_in: u32,
+    m_draft: u32,
+    anchor_pos: usize,
+    kv_step_snap: usize,
+    serial: bool,
+    stochastic: bool,
+    tracing: bool,
+    ph: *io_util.Stopwatch,
+    watch: io_util.Stopwatch,
+) !DrafterStepResult {
+    var m = m_in;
+    // The policy verifies the rows the selector's confidence pays for; none at all makes this a plain round.
+    if (self.dflash_pol) |*pol| {
+        const draft_ms = @as(f32, @floatFromInt(watch.read())) / @as(f32, std.time.ns_per_ms);
+        pol.draft.sample(draft_ms);
+        m = self.dflashPolicyRows(sel_path, m_draft) - 1;
+        self.dflash_round_width = m;
+        if (m == 0) {
+            self.dflash_unobserved = true;
+            const plain_watch = io_util.Stopwatch.init(self.timer.io);
+            const plain = try self.dflashPlainRound(allocator, t1, serial, stochastic, false);
+            // Measure the plain 1-row step itself so `pol.plain` learns the real machine speed
+            // instead of staying stuck at the seeded prior while discarding every draft block.
+            const plain_ms = @as(f32, @floatFromInt(plain_watch.read())) / @as(f32, std.time.ns_per_ms);
+            pol.plain.sample(plain_ms);
+            self.dflashRecordDrafted(1, watch.read());
+            return plain;
+        }
+    }
+    const ids_i32 = try allocator.alloc(i32, m);
+    defer allocator.free(ids_i32);
+    for (sel_path.ids[0..m], ids_i32) |v, *d| d.* = @intCast(v);
+    const row_shape = [_]c_int{ 1, @intCast(m) };
+    const host_arr = mlx.mlx_array_new_data(ids_i32.ptr, &row_shape, 2, .int32);
+    defer _ = mlx.mlx_array_free(host_arr);
+    var draft_ids = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(draft_ids);
+    try mlx.check(mlx.mlx_array_set(&draft_ids, host_arr));
+    if (tracing) {
+        try mlx.check(mlx.mlx_array_eval(draft_ids));
+        self.dflash_trace.add(.head, ph.read());
+        ph.reset();
+    }
+    return try self.dflashVerify(allocator, .{
+        .t1 = t1,
+        .m = m,
+        .m_draft = m_draft,
+        .anchor_pos = anchor_pos,
+        .kv_step_snap = kv_step_snap,
+        .serial = serial,
+        .stochastic = stochastic,
+        .tracing = tracing,
+        .ph = ph,
+        .watch = watch,
+        .draft_ids = draft_ids,
+        .sel_path = sel_path,
+        .draft_q = .{ .ctx = null },
     });
 }
 
