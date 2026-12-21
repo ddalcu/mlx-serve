@@ -42,6 +42,7 @@ pub const Config = struct {
     max_position_embeddings: u32 = 0,
     tie_word_embeddings: bool = false,
     embedding_pack: bool = false,
+    join_gate_up: bool = false,
     num_experts: u32 = 0,
     num_experts_per_tok: u32 = 0,
     moe_intermediate_size: u32 = 0,
@@ -291,6 +292,8 @@ pub fn parseAs(comptime asr: bool, dir: *const abi.PackDir, config_json: abi.Str
     // The MoE layout's loader streams and routes every layer's experts; only the dense trunk loads a span.
     if (moe and span != null) return unsupported(P, "a layer span of the MoE layout");
     c.span = Span.of(span, c.num_hidden_layers) catch return unsupported(P, "a layer span past the checkpoint");
+    c.join_gate_up = !stub and span == null and c.embedding_pack and !c.tie_word_embeddings and
+        field(outer, "quantization") == null and field(outer, "quantization_config") == null;
 
     var p: abi.Parsed = .{ .caps = .{ .batches_decode = !moe and c.rope != .dynamic, .moe = moe, .dflash_capture = true, .experts_stream = moe } };
     const s = &p.shell;
