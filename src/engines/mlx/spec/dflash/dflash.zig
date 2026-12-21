@@ -44,6 +44,7 @@ const lane_qmm = @import("../../../../sdk/blocks/qmm/lane_qmm.zig");
 const ane_mod = @import("../../../../sdk/ane/offload.zig");
 const lilicorr_mod = @import("lilicorr.zig");
 const qmatmulBits = @import("../../../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
+const gatherQuantizedRows = @import("../../../../sdk/blocks/embedding.zig").gatherQuantizedRows;
 
 const Weights = model_mod.Weights;
 const ModelConfig = model_mod.ModelConfig;
@@ -619,6 +620,8 @@ pub const DEFAULT_DRAFT_HEAD_BITS: u32 = 0;
 /// Preferred affine group size, narrowed to 32 when 64 does not divide the
 /// contraction dim, dense when neither does.
 pub const QUANT_GROUP: u32 = 64;
+/// Load-time affine width for selector codebooks when quantizing a dense pack (8-bit preserves edge ranking).
+pub const CODEBOOK_QUANT_BITS: u32 = 8;
 
 /// A NAX chip (M5) drafts faster from a 4-bit assistant; M1-M4 keep 8-bit.
 pub fn defaultQuantBits(nax: bool) u32 {
@@ -766,23 +769,74 @@ pub const DynConv = struct {
     }
 };
 
+/// One selector codebook table: dense `[vocab, rank]` or affine-quantized
+/// (`w` uint32 packed + `scales`/`biases` float), gathered per candidate row without full-table dequant.
+pub const Codebook = struct {
+    w: mlx.mlx_array,
+    scales: mlx.mlx_array = .{ .ctx = null },
+    biases: mlx.mlx_array = .{ .ctx = null },
+    bits: u32 = 0,
+    group_size: u32 = 0,
+    vocab: u32 = 0,
+    rank: u32 = 0,
+
+    pub fn fromDense(arr: mlx.mlx_array) Codebook {
+        const sh = mlx.getShape(arr);
+        return .{
+            .w = arr,
+            .vocab = if (sh.len >= 1 and sh[0] > 0) @intCast(sh[0]) else 0,
+            .rank = if (sh.len >= 2 and sh[1] > 0) @intCast(sh[1]) else 0,
+        };
+    }
+
+    pub fn isQuantized(self: *const Codebook) bool {
+        return self.bits != 0;
+    }
+
+    pub fn floatDtype(self: *const Codebook) mlx.mlx_dtype {
+        return if (self.isQuantized()) mlx.mlx_array_dtype(self.scales) else mlx.mlx_array_dtype(self.w);
+    }
+
+    pub fn deinit(self: *Codebook) void {
+        _ = mlx.mlx_array_free(self.w);
+        if (self.scales.ctx != null) _ = mlx.mlx_array_free(self.scales);
+        if (self.biases.ctx != null) _ = mlx.mlx_array_free(self.biases);
+    }
+
+    pub fn appendEval(self: *const Codebook, vec: mlx.mlx_vector_array) void {
+        _ = mlx.mlx_vector_array_append_value(vec, self.w);
+        if (!self.isQuantized()) return;
+        _ = mlx.mlx_vector_array_append_value(vec, self.scales);
+        _ = mlx.mlx_vector_array_append_value(vec, self.biases);
+    }
+
+    pub fn gatherRows(self: *const Codebook, ids: mlx.mlx_array, out_dt: mlx.mlx_dtype, s: mlx.mlx_stream) !mlx.mlx_array {
+        if (self.isQuantized()) {
+            return gatherQuantizedRows(s, self.w, self.scales, self.biases, ids, self.group_size, self.bits, .affine, .{ .ctx = null }, .{ .value = out_dt, .has_value = true });
+        }
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try mlx.check(mlx.mlx_take_axis(&out, self.w, ids, 0, s));
+        return out;
+    }
+};
+
 /// DFlash2 path selector: per-position top-k candidates scored pairwise
-/// through two per-token codebooks + a hidden→rank projection. Codebooks are
-/// GATHER-read tables — bf16, never quantized (the NEVER_QUANTIZE class).
+/// through two per-token codebooks + a hidden→rank projection.
 pub const Selector = struct {
-    pred_codebook: mlx.mlx_array, // [vocab, rank] bf16
-    succ_codebook: mlx.mlx_array, // [vocab, rank] bf16
+    pred_codebook: Codebook,
+    succ_codebook: Codebook,
     hidden_projection: DflashLinear, // [rank ← hidden]
 
     fn deinit(self: *Selector) void {
-        _ = mlx.mlx_array_free(self.pred_codebook);
-        _ = mlx.mlx_array_free(self.succ_codebook);
+        self.pred_codebook.deinit();
+        self.succ_codebook.deinit();
         self.hidden_projection.deinit();
     }
 
     fn appendEval(self: *const Selector, vec: mlx.mlx_vector_array) void {
-        _ = mlx.mlx_vector_array_append_value(vec, self.pred_codebook);
-        _ = mlx.mlx_vector_array_append_value(vec, self.succ_codebook);
+        self.pred_codebook.appendEval(vec);
+        self.succ_codebook.appendEval(vec);
         self.hidden_projection.appendEval(vec);
     }
 };
@@ -1042,7 +1096,7 @@ pub const DflashModel = struct {
         if (self.selector) |*sel| {
             // Candidate ids come from the TRUNK head's logits and gather
             // codebook rows — a trunk vocab wider than the tables reads OOB.
-            const rows: u32 = @intCast(mlx.getShape(sel.pred_codebook)[0]);
+            const rows: u32 = @min(sel.pred_codebook.vocab, sel.succ_codebook.vocab);
             if (target.config.vocab_size > rows) {
                 log.err("[dflash] selector codebook rows {d} < target vocab {d}\n", .{
                     rows, target.config.vocab_size,
@@ -1238,14 +1292,91 @@ fn ownWeightEither(w: *const Weights, key: []const u8, alt: []const u8) !mlx.mlx
     return ownWeight(w, alt);
 }
 
-/// The selector gathers codebook rows with a dense take, so a table shipped
-/// quantized (packed uint32 rows) is refused here instead of failing every draft.
-fn checkCodebook(arr: mlx.mlx_array, which: []const u8, rank: u32) !void {
-    const sh = mlx.getShape(arr);
-    if (sh.len == 2 and sh[1] == @as(c_int, @intCast(rank))) return;
-    log.err("[dflash] candidate_selector.{s}_codebook is {any} {s}, expected [vocab, {d}]: " ++
-        "re-export the drafter with its codebooks left unquantized (bf16)\n", .{ which, sh, @tagName(mlx.mlx_array_dtype(arr)), rank });
-    return error.InvalidDflashCodebook;
+/// Load a selector codebook (`<prefix>` or `<prefix>.weight`), accepting pre-quantized affine
+/// packs (`<prefix>.scales` + `<prefix>.biases`) or dense float tables. Dense tables quantize to
+/// 8-bit affine when `quant_bits > 0` and `rank` divides a supported group size, freeing the BF16 source.
+fn loadCodebook(
+    w: *Weights,
+    prefix: []const u8,
+    which: []const u8,
+    rank: u32,
+    quant_bits: u32,
+    s: mlx.mlx_stream,
+) !Codebook {
+    var sb: [256]u8 = undefined;
+    const scales_key = try std.fmt.bufPrint(&sb, "{s}.scales", .{prefix});
+    if (w.get(scales_key)) |_| {
+        var kb: [256]u8 = undefined;
+        const biases_key = try std.fmt.bufPrint(&kb, "{s}.biases", .{prefix});
+        if (w.get(biases_key) == null) {
+            log.err("[dflash] candidate_selector.{s}_codebook is quantized without biases\n", .{which});
+            return error.InvalidDflashCodebook;
+        }
+        var wb: [256]u8 = undefined;
+        const w_key = try std.fmt.bufPrint(&wb, "{s}.weight", .{prefix});
+        const cw = ownWeight(w, w_key) catch return error.InvalidDflashCodebook;
+        errdefer _ = mlx.mlx_array_free(cw);
+        const cs = ownWeight(w, scales_key) catch return error.InvalidDflashCodebook;
+        errdefer _ = mlx.mlx_array_free(cs);
+        const cb = ownWeight(w, biases_key) catch return error.InvalidDflashCodebook;
+        errdefer _ = mlx.mlx_array_free(cb);
+        const wsh = mlx.getShape(cw);
+        const ssh = mlx.getShape(cs);
+        const bsh = mlx.getShape(cb);
+        if (mlx.mlx_array_dtype(cw) != .uint32 or !transformer_mod.floatDtypeTable(mlx.mlx_array_dtype(cs)) or
+            mlx.mlx_array_dtype(cs) != mlx.mlx_array_dtype(cb) or wsh.len != 2 or ssh.len != 2 or
+            ssh[0] != wsh[0] or !std.mem.eql(c_int, ssh, bsh))
+        {
+            log.err("[dflash] candidate_selector.{s}_codebook has invalid quantized layout {any}\n", .{ which, wsh });
+            return error.InvalidDflashCodebook;
+        }
+        const qp = transformer_mod.affineParamsFromGeometry(cw, cs, rank) orelse {
+            log.err("[dflash] candidate_selector.{s}_codebook packed geometry does not match rank {d}\n", .{ which, rank });
+            return error.InvalidDflashCodebook;
+        };
+        return .{
+            .w = cw,
+            .scales = cs,
+            .biases = cb,
+            .bits = qp.bits,
+            .group_size = qp.group_size,
+            .vocab = @intCast(wsh[0]),
+            .rank = rank,
+        };
+    }
+
+    var wb: [256]u8 = undefined;
+    const alt_key = try std.fmt.bufPrint(&wb, "{s}.weight", .{prefix});
+    const matched_key = if (w.get(prefix) != null) prefix else alt_key;
+    const raw = try ownWeightEither(w, prefix, alt_key);
+    errdefer _ = mlx.mlx_array_free(raw);
+    const sh = mlx.getShape(raw);
+    if (sh.len != 2 or sh[1] != @as(c_int, @intCast(rank)) or !transformer_mod.floatDtypeTable(mlx.mlx_array_dtype(raw))) {
+        log.err("[dflash] candidate_selector.{s}_codebook is {any} {s}, expected [vocab, {d}]\n", .{ which, sh, @tagName(mlx.mlx_array_dtype(raw)), rank });
+        return error.InvalidDflashCodebook;
+    }
+    if (quant_bits != 0) {
+        if (quantGroupFor(rank)) |group| {
+            var q = try quantizeDense(raw, CODEBOOK_QUANT_BITS, group, s);
+            errdefer q.deinit();
+            const vec = mlx.mlx_vector_array_new();
+            defer _ = mlx.mlx_vector_array_free(vec);
+            q.appendEval(vec);
+            try mlx.check(mlx.mlx_eval(vec));
+            _ = mlx.mlx_array_free(raw);
+            w.replace(matched_key, mlx.mlx_array_new());
+            return .{
+                .w = q.w,
+                .scales = q.scales,
+                .biases = q.biases,
+                .bits = q.bits,
+                .group_size = q.group_size,
+                .vocab = @intCast(sh[0]),
+                .rank = rank,
+            };
+        }
+    }
+    return Codebook.fromDense(raw);
 }
 
 /// Load `<prefix>.weight` as an assistant linear. A checkpoint that already
@@ -1471,12 +1602,10 @@ pub fn loadDflashQuant(
     var selector: ?Selector = null;
     errdefer if (selector) |*sel| sel.deinit();
     if (cfg.selector_rank > 0) {
-        const pred = try ownWeightEither(&weights, "candidate_selector.predecessor_codebook", "candidate_selector.predecessor_codebook.weight");
-        errdefer _ = mlx.mlx_array_free(pred);
-        const succ = try ownWeightEither(&weights, "candidate_selector.successor_codebook", "candidate_selector.successor_codebook.weight");
-        errdefer _ = mlx.mlx_array_free(succ);
-        try checkCodebook(pred, "predecessor", cfg.selector_rank);
-        try checkCodebook(succ, "successor", cfg.selector_rank);
+        var pred = try loadCodebook(&weights, "candidate_selector.predecessor_codebook", "predecessor", cfg.selector_rank, bits, s);
+        errdefer pred.deinit();
+        var succ = try loadCodebook(&weights, "candidate_selector.successor_codebook", "successor", cfg.selector_rank, bits, s);
+        errdefer succ.deinit();
         const hp = try loadLinear(&weights, "candidate_selector.hidden_projection", hidden, bits, s);
         selector = .{ .pred_codebook = pred, .succ_codebook = succ, .hidden_projection = hp };
     }
@@ -2340,13 +2469,12 @@ pub fn lattice(
     defer _ = mlx.mlx_array_free(succ_rows);
     var pred_rows = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(pred_rows);
+    const cb_dt = mlx.mlx_array_dtype(hp);
     {
-        var succ_flat = mlx.mlx_array_new();
+        const succ_flat = try sel.succ_codebook.gatherRows(cands_flat, cb_dt, s);
         defer _ = mlx.mlx_array_free(succ_flat);
-        try mlx.check(mlx.mlx_take_axis(&succ_flat, sel.succ_codebook, cands_flat, 0, s));
-        var pred_flat = mlx.mlx_array_new();
+        const pred_flat = try sel.pred_codebook.gatherRows(cands_flat, cb_dt, s);
         defer _ = mlx.mlx_array_free(pred_flat);
-        try mlx.check(mlx.mlx_take_axis(&pred_flat, sel.pred_codebook, cands_flat, 0, s));
         const rows_shape = [_]c_int{ @intCast(m), @intCast(k), rank };
         try mlx.check(mlx.mlx_reshape(&succ_rows, succ_flat, &rows_shape, 3, s));
         try mlx.check(mlx.mlx_reshape(&pred_rows, pred_flat, &rows_shape, 3, s));
@@ -2360,9 +2488,8 @@ pub fn lattice(
         const a_shape = [_]c_int{1};
         const aid_arr = mlx.mlx_array_new_data(&aid, &a_shape, 1, .int32);
         defer _ = mlx.mlx_array_free(aid_arr);
-        var anchor_row = mlx.mlx_array_new();
+        const anchor_row = try sel.pred_codebook.gatherRows(aid_arr, cb_dt, s); // [1, rank]
         defer _ = mlx.mlx_array_free(anchor_row);
-        try mlx.check(mlx.mlx_take_axis(&anchor_row, sel.pred_codebook, aid_arr, 0, s)); // [1, rank]
         var h0 = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(h0);
         {
@@ -2821,7 +2948,7 @@ pub fn selectPathLazyRerank(
     const aid_arr = mlx.mlx_array_new_data(&aid, &[_]c_int{1}, 1, .int32);
     defer _ = mlx.mlx_array_free(aid_arr);
 
-    return rerankSelectApply(hidden_rows, hp, cands, target.lm_head_w, target.lm_head_s, target.lm_head_b, sel.pred_codebook, sel.succ_codebook, aid_arr, m, k, RERANK_SHORTLIST_K, hidden, rank, head_qp.bits, head_qp.group_size, s);
+    return rerankSelectApply(hidden_rows, hp, cands, target.lm_head_w, target.lm_head_s, target.lm_head_b, sel.pred_codebook.w, sel.succ_codebook.w, aid_arr, m, k, RERANK_SHORTLIST_K, hidden, rank, head_qp.bits, head_qp.group_size, s);
 }
 
 // ── Context append + block forward ──
@@ -4485,9 +4612,10 @@ test "dflash2: loader picks up selector + dyn convs; v1 assistant loads with nei
     try testing.expectEqual(@as(u32, TinyFix.SEL_RANK), m.config.selector_rank);
     try testing.expectEqual(@as(u32, TinyFix.SEL_TOPK), m.config.selector_top_k);
     const sel = m.selector orelse return error.TestExpectedSelector;
-    // Codebooks are gather tables: bf16, NEVER quantized, [vocab, rank].
-    try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(sel.pred_codebook));
-    try testing.expectEqualSlices(c_int, &[_]c_int{ TinyFix.VOCAB, TinyFix.SEL_RANK }, mlx.getShape(sel.succ_codebook));
+    // Dense bf16 load (`bits=0`) keeps selector codebooks dense [vocab, rank].
+    try testing.expect(!sel.pred_codebook.isQuantized());
+    try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(sel.pred_codebook.w));
+    try testing.expectEqualSlices(c_int, &[_]c_int{ TinyFix.VOCAB, TinyFix.SEL_RANK }, mlx.getShape(sel.succ_codebook.w));
     for (m.layers) |*lw| {
         const ac = lw.attention_conv orelse return error.TestExpectedConv;
         const mc = lw.mlp_conv orelse return error.TestExpectedConv;
@@ -4714,8 +4842,8 @@ test "dflash2: selectPath traces the pairwise-scored path, edges outvote unary l
     const eye = [_]f32{ 1, 0, 0, 1 };
     const eye_shape = [_]c_int{ 2, 2 };
     var sel = Selector{
-        .pred_codebook = mlx.mlx_array_new_data(&pred_data, &cb_shape, 2, .float32),
-        .succ_codebook = mlx.mlx_array_new_data(&succ_data, &cb_shape, 2, .float32),
+        .pred_codebook = Codebook.fromDense(mlx.mlx_array_new_data(&pred_data, &cb_shape, 2, .float32)),
+        .succ_codebook = Codebook.fromDense(mlx.mlx_array_new_data(&succ_data, &cb_shape, 2, .float32)),
         .hidden_projection = .{ .w = mlx.mlx_array_new_data(&eye, &eye_shape, 2, .float32), .scales = mlx.mlx_array_new(), .biases = mlx.mlx_array_new() },
     };
     defer sel.deinit();
@@ -5573,8 +5701,8 @@ test "dflash: rerankSelectApply matches CPU selectPath when true top-K lies insi
     try mlx.check(mlx.mlx_astype(&hp_w, hp_raw, .bfloat16, s));
 
     const sel = Selector{
-        .pred_codebook = pred_cb,
-        .succ_codebook = succ_cb,
+        .pred_codebook = Codebook.fromDense(pred_cb),
+        .succ_codebook = Codebook.fromDense(succ_cb),
         .hidden_projection = .{ .w = hp_w, .scales = mlx.mlx_array_new(), .biases = mlx.mlx_array_new() },
     };
     defer {
@@ -5719,4 +5847,132 @@ test "dflash2: DflashCtx caches sliding-window mask past sliding_window with bit
     try mlx.check(mlx.mlx_array_eval(eq));
     try mlx.check(mlx.mlx_array_item_bool(&ok, eq));
     try testing.expect(ok);
+}
+
+test "dflash2: affine 8-bit selector codebooks load cleanly, drop bf16 source, and match dense lattice" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    // Rank 64 divides QUANT_GROUP=64 so both load-time quantization and pre-quantized packs exercise.
+    const RANK: usize = 64;
+    const cfg_json = try std.mem.replaceOwned(u8, allocator, TinyFix.ASSISTANT2_CONFIG, "\"selector_rank\": 16", "\"selector_rank\": 64");
+    defer allocator.free(cfg_json);
+
+    // 1. Write a dense BF16 rank-64 DFlash2 checkpoint.
+    var tmp_dense = std.testing.tmpDir(.{});
+    defer tmp_dense.cleanup();
+    var dbuf: [512]u8 = undefined;
+    const dense_path = dbuf[0..try tmp_dense.dir.realPath(io, &dbuf)];
+    try tmp_dense.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+    {
+        const st_path = try std.fmt.allocPrintSentinel(allocator, "{s}/model.safetensors", .{dense_path}, 0);
+        defer allocator.free(st_path);
+        const map = mlx.mlx_map_string_to_array_new();
+        defer _ = mlx.mlx_map_string_to_array_free(map);
+        const meta = mlx.mlx_map_string_to_string_new();
+        defer _ = mlx.mlx_map_string_to_string_free(meta);
+        try TinyFix.putV1AssistantWeights(map, s, false, TinyFix.HIDDEN);
+        try TinyFix.putW(map, "candidate_selector.predecessor_codebook", TinyFix.VOCAB, RANK, 600, s);
+        try TinyFix.putW(map, "candidate_selector.successor_codebook", TinyFix.VOCAB, RANK, 601, s);
+        try TinyFix.putW(map, "candidate_selector.hidden_projection.weight", RANK, TinyFix.HIDDEN, 602, s);
+        const groups = TinyFix.HIDDEN / TinyFix.CONV_GS;
+        var key_buf: [128]u8 = undefined;
+        for (0..TinyFix.ASSISTANT_LAYERS) |li| {
+            inline for (.{ "attention_conv", "mlp_conv" }) |which| {
+                const base = try TinyFix.bf16ArrShaped(&.{ 2, TinyFix.CONV_K, TinyFix.HIDDEN }, 610 + li * 7 + which.len, s);
+                defer _ = mlx.mlx_array_free(base);
+                try TinyFix.put(map, try std.fmt.bufPrint(&key_buf, "layers.{d}." ++ which ++ ".base_kernel", .{li}), base);
+                try TinyFix.putW(map, try std.fmt.bufPrint(&key_buf, "layers.{d}." ++ which ++ ".kernel_projection.weight", .{li}), 2 * TinyFix.CONV_K * groups, TinyFix.HIDDEN, 630 + li * 7 + which.len, s);
+            }
+        }
+        try mlx.check(mlx.mlx_save_safetensors(st_path.ptr, map, meta));
+    }
+
+    // 2. Write a pre-quantized 8-bit/gs64 codebook checkpoint from the same weights.
+    var tmp_pre = std.testing.tmpDir(.{});
+    defer tmp_pre.cleanup();
+    var pbuf: [512]u8 = undefined;
+    const pre_path = pbuf[0..try tmp_pre.dir.realPath(io, &pbuf)];
+    try tmp_pre.dir.writeFile(io, .{ .sub_path = "config.json", .data = cfg_json });
+    {
+        const st_path = try std.fmt.allocPrintSentinel(allocator, "{s}/model.safetensors", .{pre_path}, 0);
+        defer allocator.free(st_path);
+        const map = mlx.mlx_map_string_to_array_new();
+        defer _ = mlx.mlx_map_string_to_array_free(map);
+        const meta = mlx.mlx_map_string_to_string_new();
+        defer _ = mlx.mlx_map_string_to_string_free(meta);
+        try TinyFix.putV1AssistantWeights(map, s, false, TinyFix.HIDDEN);
+        inline for (.{ .{ "predecessor", 600 }, .{ "successor", 601 } }) |cb| {
+            const dense_cb = try TinyFix.bf16Arr(TinyFix.VOCAB, RANK, cb[1], s);
+            defer _ = mlx.mlx_array_free(dense_cb);
+            var q = try quantizeDense(dense_cb, 8, 64, s);
+            defer q.deinit();
+            try TinyFix.put(map, "candidate_selector." ++ cb[0] ++ "_codebook.weight", q.w);
+            try TinyFix.put(map, "candidate_selector." ++ cb[0] ++ "_codebook.scales", q.scales);
+            try TinyFix.put(map, "candidate_selector." ++ cb[0] ++ "_codebook.biases", q.biases);
+        }
+        try TinyFix.putW(map, "candidate_selector.hidden_projection.weight", RANK, TinyFix.HIDDEN, 602, s);
+        const groups = TinyFix.HIDDEN / TinyFix.CONV_GS;
+        var key_buf: [128]u8 = undefined;
+        for (0..TinyFix.ASSISTANT_LAYERS) |li| {
+            inline for (.{ "attention_conv", "mlp_conv" }) |which| {
+                const base = try TinyFix.bf16ArrShaped(&.{ 2, TinyFix.CONV_K, TinyFix.HIDDEN }, 610 + li * 7 + which.len, s);
+                defer _ = mlx.mlx_array_free(base);
+                try TinyFix.put(map, try std.fmt.bufPrint(&key_buf, "layers.{d}." ++ which ++ ".base_kernel", .{li}), base);
+                try TinyFix.putW(map, try std.fmt.bufPrint(&key_buf, "layers.{d}." ++ which ++ ".kernel_projection.weight", .{li}), 2 * TinyFix.CONV_K * groups, TinyFix.HIDDEN, 630 + li * 7 + which.len, s);
+            }
+        }
+        try mlx.check(mlx.mlx_save_safetensors(st_path.ptr, map, meta));
+    }
+
+    var m_dense = try loadDflashQuant(io, allocator, s, dense_path, 0);
+    defer m_dense.deinit();
+    var m_loadq = try loadDflashQuant(io, allocator, s, dense_path, 4);
+    defer m_loadq.deinit();
+    var m_preq = try loadDflashQuant(io, allocator, s, pre_path, 0);
+    defer m_preq.deinit();
+
+    try testing.expect(!m_dense.selector.?.pred_codebook.isQuantized());
+    try testing.expect(m_loadq.selector.?.pred_codebook.isQuantized());
+    try testing.expectEqual(@as(u32, 8), m_loadq.selector.?.pred_codebook.bits);
+    try testing.expectEqual(@as(u32, 64), m_loadq.selector.?.pred_codebook.group_size);
+    try testing.expect(m_preq.selector.?.pred_codebook.isQuantized());
+    try testing.expectEqual(@as(u32, 8), m_preq.selector.?.pred_codebook.bits);
+
+    // Compare lattice edge scores between dense BF16 and pre-quantized 8-bit/gs64 codebooks.
+    const blk_h = try TinyFix.capArr(TinyFix.BLOCK, 700, s);
+    defer _ = mlx.mlx_array_free(blk_h);
+    const logits_2d = try TinyFix.bf16Arr(TinyFix.BLOCK - 1, TinyFix.VOCAB, 701, s);
+    defer _ = mlx.mlx_array_free(logits_2d);
+    var logits = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(logits);
+    try mlx.check(mlx.mlx_reshape(&logits, logits_2d, &.{ 1, TinyFix.BLOCK - 1, TinyFix.VOCAB }, 3, s));
+
+    var lat_ref = try lattice(allocator, &m_dense.selector.?, TinyFix.SEL_TOPK, blk_h, logits, 3, s);
+    defer lat_ref.deinit(allocator);
+    var lat_q = try lattice(allocator, &m_preq.selector.?, TinyFix.SEL_TOPK, blk_h, logits, 3, s);
+    defer lat_q.deinit(allocator);
+
+    try testing.expectEqualSlices(i32, lat_ref.cands, lat_q.cands);
+    var max_err: f32 = 0;
+    for (lat_ref.e0, lat_q.e0) |a, b| max_err = @max(max_err, @abs(a - b));
+    for (lat_ref.e, lat_q.e) |a, b| max_err = @max(max_err, @abs(a - b));
+    try testing.expect(max_err < 0.05);
+
+    // Bias-less quantized codebook must still be refused with InvalidDflashCodebook.
+    var bad_w = Weights.init(allocator);
+    defer bad_w.deinit();
+    const raw_cb = try TinyFix.bf16Arr(TinyFix.VOCAB, RANK, 600, s);
+    defer _ = mlx.mlx_array_free(raw_cb);
+    var bad_q = try quantizeDense(raw_cb, 8, 64, s);
+    defer bad_q.deinit();
+    var w_copy = mlx.mlx_array_new();
+    var s_copy = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_array_set(&w_copy, bad_q.w));
+    try mlx.check(mlx.mlx_array_set(&s_copy, bad_q.scales));
+    try bad_w.map.put(try allocator.dupe(u8, "cb.weight"), w_copy);
+    try bad_w.map.put(try allocator.dupe(u8, "cb.scales"), s_copy);
+    try testing.expectError(error.InvalidDflashCodebook, loadCodebook(&bad_w, "cb", "test", RANK, 0, s));
 }

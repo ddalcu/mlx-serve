@@ -361,6 +361,7 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     // ALL rows starting at the anchor — so DSpark needs only m noise rows
     // for the same m drafts and the same verify width.
     const lazy_rerank = use_selector and !use_markov and !stochastic and !serial and
+        !model.selector.?.pred_codebook.isQuantized() and !model.selector.?.succ_codebook.isQuantized() and
         self.dflash_pol != null and model.rerank_coarse != null and
         model.lilicorr == null and !model.config.anchor_row_drafts and mlx.streamIsGpu(s);
     var m_plan: u32 = m_draft;
