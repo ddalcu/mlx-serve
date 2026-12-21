@@ -1585,8 +1585,12 @@ fn loadDynConv(
     var key_buf: [256]u8 = undefined;
     const base = try ownWeight(w, try std.fmt.bufPrint(&key_buf, "layers.{d}." ++ which ++ ".base_kernel", .{li}));
     errdefer _ = mlx.mlx_array_free(base);
+    const base0 = try baseKernelHalf(base, 0, s);
+    errdefer _ = mlx.mlx_array_free(base0);
+    const base1 = try baseKernelHalf(base, 1, s);
+    errdefer _ = mlx.mlx_array_free(base1);
     const proj = try loadLinear(w, try std.fmt.bufPrint(&key_buf, "layers.{d}." ++ which ++ ".kernel_projection", .{li}), hidden, bits, s);
-    return .{ .base_kernel = base, .kernel_projection = proj };
+    return .{ .base_kernel = base, .base0 = base0, .base1 = base1, .kernel_projection = proj };
 }
 
 // ── Per-request context cache ──
@@ -1595,6 +1599,14 @@ fn loadDynConv(
 pub fn ctxBytesPerToken(cfg: *const DflashConfig) u64 {
     return @as(u64, cfg.num_hidden_layers) * 2 * cfg.num_key_value_heads * cfg.head_dim * 2;
 }
+
+const SwaMaskKey = struct {
+    q_len: u32,
+    ctx_slice_len: usize,
+    rel_anchor: usize,
+    window: u32,
+    is_causal: bool,
+};
 
 /// The assistant's context K/V, one entry per ASSISTANT layer, dense.
 /// Grows with committed trunk tokens; block K/V transit through spare
@@ -1610,6 +1622,10 @@ pub const DflashCtx = struct {
     /// Last encoded context row. LiLiCorr scores slot 0 against this feature,
     /// which is the token before the next draft anchor.
     anchor: mlx.mlx_array = .{ .ctx = null },
+    /// One-entry cache for the steady-state sliding-window block mask past `sliding_window`.
+    swa_mask_key: ?SwaMaskKey = null,
+    swa_mask: mlx.mlx_array = .{ .ctx = null },
+    swa_mask_hits: u64 = 0,
 
     pub fn init(allocator: std.mem.Allocator, model: *const DflashModel, base_pos: usize) !DflashCtx {
         return .{
@@ -1621,6 +1637,7 @@ pub const DflashCtx = struct {
     pub fn deinit(self: *DflashCtx) void {
         self.cache.deinit();
         if (self.anchor.ctx != null) _ = mlx.mlx_array_free(self.anchor);
+        if (self.swa_mask.ctx != null) _ = mlx.mlx_array_free(self.swa_mask);
     }
 
     /// Absolute trunk position one past the last cached context token.
@@ -1843,9 +1860,58 @@ pub fn groupedDynConv(
 // product and sum rounded to T as the op chain's elementwise kernels do.
 const DYN_CONV_SOURCE = kernelSource("kernels/spec/dflash_dyn_conv.metal");
 var dyn_conv_kernel: ?mlx.mlx_fast_metal_kernel = null;
-const DynConvKey = struct { l: c_int, h: c_int, ks: c_int, gs: c_int, dt: mlx.mlx_dtype };
-var dyn_conv_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
-var dyn_conv_key: ?DynConvKey = null;
+const DynConvKey = struct { l: c_int, h: c_int, ks: c_int, gs: c_int, stages: c_int, stage: c_int, add_res: c_int, dt: mlx.mlx_dtype };
+var dyn_conv_cfgs: std.AutoHashMapUnmanaged(DynConvKey, mlx.mlx_fast_metal_kernel_config) = .{};
+
+fn dynConvLaunch(
+    hidden: mlx.mlx_array,
+    dynamic: mlx.mlx_array,
+    base: mlx.mlx_array,
+    res: mlx.mlx_array,
+    key: DynConvKey,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (dyn_conv_kernel == null) {
+        const ins = [_][*:0]const u8{ "x", "dyn", "base", "res" };
+        const outs = [_][*:0]const u8{"y"};
+        const in_vec = mlx.mlx_vector_string_new_data(&ins, ins.len);
+        defer _ = mlx.mlx_vector_string_free(in_vec);
+        const out_vec = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        defer _ = mlx.mlx_vector_string_free(out_vec);
+        const k = mlx.mlx_fast_metal_kernel_new("msv_dflash_dyn_conv", in_vec, out_vec, DYN_CONV_SOURCE, "", true, false);
+        if (k.ctx == null) return error.MetalKernelCompileFailed;
+        dyn_conv_kernel = k;
+    }
+    const cfg = dyn_conv_cfgs.get(key) orelse blk: {
+        const c = mlx.mlx_fast_metal_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &[_]c_int{ 1, key.l, key.h }, 3, key.dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, key.l * key.h, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", key.dt));
+        inline for (.{
+            .{ "L", key.l },
+            .{ "H", key.h },
+            .{ "KS", key.ks },
+            .{ "GS", key.gs },
+            .{ "STAGES", key.stages },
+            .{ "STAGE", key.stage },
+            .{ "ADD_RES", key.add_res },
+        }) |kv|
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, kv[0], kv[1]));
+        try dyn_conv_cfgs.put(std.heap.c_allocator, key, c);
+        break :blk c;
+    };
+    const ins = [_]mlx.mlx_array{ hidden, dynamic, base, res };
+    const vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
+    defer _ = mlx.mlx_vector_array_free(vec);
+    var outs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, dyn_conv_kernel.?, vec, cfg, s));
+    var y = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_vector_array_get(&y, outs, 0));
+    return y;
+}
 
 fn dynConvFused(hidden: mlx.mlx_array, dynamic: mlx.mlx_array, base: mlx.mlx_array, group_size: u32, s: mlx.mlx_stream) !?mlx.mlx_array {
     if (!mlx.streamIsGpu(s)) return null;
@@ -1856,42 +1922,48 @@ fn dynConvFused(hidden: mlx.mlx_array, dynamic: mlx.mlx_array, base: mlx.mlx_arr
     const dsh = mlx.getShape(dynamic);
     if (hsh.len != 3 or hsh[0] != 1 or bsh.len != 2 or dsh.len != 4) return null;
     const gs: c_int = @intCast(group_size);
-    const key = DynConvKey{ .l = hsh[1], .h = hsh[2], .ks = bsh[0], .gs = gs, .dt = dt };
+    const key = DynConvKey{ .l = hsh[1], .h = hsh[2], .ks = bsh[0], .gs = gs, .stages = 1, .stage = 0, .add_res = 0, .dt = dt };
     if (@rem(key.h, gs) != 0 or bsh[1] != key.h or dsh[0] != 1 or dsh[1] != key.l or dsh[2] != key.ks or dsh[3] != @divExact(key.h, gs)) return null;
-    if (dyn_conv_kernel == null) {
-        const ins = [_][*:0]const u8{ "x", "dyn", "base" };
-        const outs = [_][*:0]const u8{"y"};
-        const in_vec = mlx.mlx_vector_string_new_data(&ins, ins.len);
-        defer _ = mlx.mlx_vector_string_free(in_vec);
-        const out_vec = mlx.mlx_vector_string_new_data(&outs, outs.len);
-        defer _ = mlx.mlx_vector_string_free(out_vec);
-        const k = mlx.mlx_fast_metal_kernel_new("msv_dflash_dyn_conv", in_vec, out_vec, DYN_CONV_SOURCE, "", true, false);
-        if (k.ctx == null) return error.MetalKernelCompileFailed;
-        dyn_conv_kernel = k;
+    return try dynConvLaunch(hidden, dynamic, base, hidden, key, s);
+}
+
+/// Fused 2-stage dynamic causal conv directly over un-sliced `dyn_flat` `[1, L, 2*KS*G]` and
+/// `base_kernel` `[2, KS, H]`, with optional residual add when `res` is non-null.
+pub fn dynConvStage(
+    hidden: mlx.mlx_array,
+    dyn_flat: mlx.mlx_array,
+    base_kernel: mlx.mlx_array,
+    res: ?mlx.mlx_array,
+    stage: u32,
+    group_size: u32,
+    s: mlx.mlx_stream,
+) !?mlx.mlx_array {
+    if (!mlx.streamIsGpu(s) or stage > 1) return null;
+    const dt = mlx.mlx_array_dtype(hidden);
+    if (mlx.mlx_array_dtype(dyn_flat) != dt or mlx.mlx_array_dtype(base_kernel) != dt) return null;
+    const hsh = mlx.getShape(hidden);
+    const bsh = mlx.getShape(base_kernel);
+    const dsh = mlx.getShape(dyn_flat);
+    if (hsh.len != 3 or hsh[0] != 1 or bsh.len != 3 or bsh[0] != 2 or dsh.len != 3) return null;
+    const gs: c_int = @intCast(group_size);
+    if (gs <= 0 or @rem(hsh[2], gs) != 0) return null;
+    const ks = bsh[1];
+    const groups = @divExact(hsh[2], gs);
+    if (bsh[2] != hsh[2] or dsh[0] != 1 or dsh[1] != hsh[1] or dsh[2] != 2 * ks * groups) return null;
+    if (res) |r| {
+        if (mlx.mlx_array_dtype(r) != dt or !std.mem.eql(c_int, mlx.getShape(r), hsh)) return null;
     }
-    if (dyn_conv_key == null or !std.meta.eql(dyn_conv_key.?, key)) {
-        if (dyn_conv_cfg) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
-        dyn_conv_cfg = null;
-        const cfg = mlx.mlx_fast_metal_kernel_config_new();
-        errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ 1, key.l, key.h }, 3, dt));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, key.l * key.h, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
-        inline for (.{ .{ "L", key.l }, .{ "H", key.h }, .{ "KS", key.ks }, .{ "GS", key.gs } }) |kv|
-            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
-        dyn_conv_cfg = cfg;
-        dyn_conv_key = key;
-    }
-    const ins = [_]mlx.mlx_array{ hidden, dynamic, base };
-    const vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
-    defer _ = mlx.mlx_vector_array_free(vec);
-    var outs = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outs);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outs, dyn_conv_kernel.?, vec, dyn_conv_cfg.?, s));
-    var y = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_vector_array_get(&y, outs, 0));
-    return y;
+    const key = DynConvKey{
+        .l = hsh[1],
+        .h = hsh[2],
+        .ks = ks,
+        .gs = gs,
+        .stages = 2,
+        .stage = @intCast(stage),
+        .add_res = @intFromBool(res != null),
+        .dt = dt,
+    };
+    return try dynConvLaunch(hidden, dyn_flat, base_kernel, res orelse hidden, key, s);
 }
 
 pub fn groupedDynConvOps(
@@ -2004,13 +2076,16 @@ fn convPrepare(
     group_size: u32,
     s: mlx.mlx_stream,
 ) !ConvPrep {
+    const dyn_flat = try conv.kernel_projection.apply(normed, s);
+    errdefer _ = mlx.mlx_array_free(dyn_flat);
+    if (try dynConvStage(normed, dyn_flat, conv.base_kernel, null, 0, group_size, s)) |hidden_out| {
+        return .{ .hidden = hidden_out, .finish_dyn = dyn_flat };
+    }
+    defer _ = mlx.mlx_array_free(dyn_flat);
     const nsh = mlx.getShape(normed);
     const len = nsh[1];
     const h = nsh[2];
     const groups = @divExact(h, @as(c_int, @intCast(group_size)));
-
-    const dyn_flat = try conv.kernel_projection.apply(normed, s);
-    defer _ = mlx.mlx_array_free(dyn_flat);
     var dyn = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(dyn);
     const dyn_shape = [_]c_int{ 1, len, 2, @intCast(ksize), groups };
@@ -2046,9 +2121,31 @@ fn convFinish(
     group_size: u32,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
+    if (mlx.getShape(finish_dyn).len == 3) {
+        if (try dynConvStage(sub_out, finish_dyn, conv.base_kernel, null, 1, group_size, s)) |y| return y;
+    }
     const base1 = if (conv.base1.ctx != null) conv.base1 else try baseKernelHalf(conv.base_kernel, 1, s);
     defer if (conv.base1.ctx == null) { _ = mlx.mlx_array_free(base1); };
     return groupedDynConv(sub_out, finish_dyn, base1, group_size, s);
+}
+
+/// Fused `res + convFinish(sub_out)` in one GPU launch when `finish_dyn` is flat `[1, L, 2*KS*G]`.
+fn convFinishAdd(
+    conv: *const DynConv,
+    sub_out: mlx.mlx_array,
+    res: mlx.mlx_array,
+    finish_dyn: mlx.mlx_array,
+    group_size: u32,
+    s: mlx.mlx_stream,
+) !mlx.mlx_array {
+    if (mlx.getShape(finish_dyn).len == 3) {
+        if (try dynConvStage(sub_out, finish_dyn, conv.base_kernel, res, 1, group_size, s)) |y| return y;
+    }
+    const fin = try convFinish(conv, sub_out, finish_dyn, group_size, s);
+    defer _ = mlx.mlx_array_free(fin);
+    var out = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_add(&out, res, fin, s));
+    return out;
 }
 
 /// `base_kernel[half]` → `[ksize, H]`.
@@ -2855,6 +2952,35 @@ fn projectHeadsNoNorm(
     return finishHeadsNoNorm(proj, n_heads, head_dim, s);
 }
 
+/// Cached sliding-window mask on `ctx`: `buildBlockMask` depends only on relative anchor offset
+/// `(anchor_pos - (base_pos + swa_skip))`, so steady-state rounds past `sliding_window` reuse one mask.
+fn cachedSwaMask(
+    ctx: *DflashCtx,
+    ctx_slice_len: usize,
+    rel_anchor: usize,
+    q_len: u32,
+    window: u32,
+    is_causal: bool,
+    s: mlx.mlx_stream,
+) !?mlx.mlx_array {
+    const key = SwaMaskKey{
+        .q_len = q_len,
+        .ctx_slice_len = ctx_slice_len,
+        .rel_anchor = rel_anchor,
+        .window = window,
+        .is_causal = is_causal,
+    };
+    if (ctx.swa_mask_key) |prev| if (std.meta.eql(prev, key)) {
+        ctx.swa_mask_hits += 1;
+        return if (ctx.swa_mask.ctx != null) ctx.swa_mask else null;
+    };
+    const built = try buildBlockMask(.sliding_attention, 0, ctx_slice_len, rel_anchor, q_len, window, is_causal, s);
+    if (ctx.swa_mask.ctx != null) _ = mlx.mlx_array_free(ctx.swa_mask);
+    ctx.swa_mask = built orelse .{ .ctx = null };
+    ctx.swa_mask_key = key;
+    return if (ctx.swa_mask.ctx != null) ctx.swa_mask else null;
+}
+
 /// One assistant forward over the noise block. `noise_embeds` is the RAW
 /// trunk embedding lookup `[1, q_len, hidden]` of `[anchor, mask…]`;
 /// `anchor_pos` is the anchor's absolute position (== trunk `cache.step`).
@@ -2882,7 +3008,7 @@ pub fn forwardBlock(
     var x = try toDrafterDtype(noise_embeds, model.enc_norm, s);
     errdefer _ = mlx.mlx_array_free(x);
 
-    // Build the exact sliding-window mask once for all sliding layers in the block.
+    // Build or reuse the exact sliding-window mask once for all sliding layers in the block.
     const swa_skip: usize = @min(ctx_len, (anchor_pos -| (cfg.sliding_window - 1)) -| ctx.base_pos);
     var has_swa = false;
     for (model.layers) |*lw| if (lw.layer_type == .sliding_attention) {
@@ -2890,12 +3016,9 @@ pub fn forwardBlock(
         break;
     };
     const shared_swa_mask: ?mlx.mlx_array = if (has_swa)
-        try buildBlockMask(.sliding_attention, ctx.base_pos + swa_skip, ctx_len - swa_skip, anchor_pos, q_len, cfg.sliding_window, cfg.is_causal, s)
+        try cachedSwaMask(ctx, ctx_len - swa_skip, anchor_pos - (ctx.base_pos + swa_skip), q_len, cfg.sliding_window, cfg.is_causal, s)
     else
         null;
-    defer if (shared_swa_mask) |m| {
-        _ = mlx.mlx_array_free(m);
-    };
 
     for (model.layers, 0..) |*lw, li| {
         const normed = try rmsNormFn(x, lw.input_norm, cfg.rms_norm_eps, s);
@@ -2990,18 +3113,13 @@ pub fn forwardBlock(
         try mlx.check(mlx.mlx_reshape(&attn_flat, attn_t, &flat_shape, 3, s));
         const o_out = try lw.o.apply(attn_flat, s);
         defer _ = mlx.mlx_array_free(o_out);
-        var attn_fin: mlx.mlx_array = .{ .ctx = null };
-        defer if (attn_fin.ctx != null) {
-            _ = mlx.mlx_array_free(attn_fin);
-        };
-        var attn_add = o_out;
+        var h_new: mlx.mlx_array = undefined;
         if (lw.attention_conv) |*cv| {
-            attn_fin = try convFinish(cv, o_out, attn_prep.?.finish_dyn, cfg.conv_group_size, s);
-            attn_add = attn_fin;
+            h_new = try convFinishAdd(cv, o_out, x, attn_prep.?.finish_dyn, cfg.conv_group_size, s);
+        } else {
+            h_new = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_add(&h_new, x, o_out, s));
         }
-
-        var h_new = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_add(&h_new, x, attn_add, s));
         _ = mlx.mlx_array_free(x);
         x = h_new;
 
@@ -3036,18 +3154,13 @@ pub fn forwardBlock(
         defer _ = mlx.mlx_array_free(act);
         const down = try lw.down.apply(act, s);
         defer _ = mlx.mlx_array_free(down);
-        var mlp_fin: mlx.mlx_array = .{ .ctx = null };
-        defer if (mlp_fin.ctx != null) {
-            _ = mlx.mlx_array_free(mlp_fin);
-        };
-        var mlp_add = down;
+        var h_next: mlx.mlx_array = undefined;
         if (lw.mlp_conv) |*cv| {
-            mlp_fin = try convFinish(cv, down, mlp_prep.?.finish_dyn, cfg.conv_group_size, s);
-            mlp_add = mlp_fin;
+            h_next = try convFinishAdd(cv, down, x, mlp_prep.?.finish_dyn, cfg.conv_group_size, s);
+        } else {
+            h_next = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_add(&h_next, x, down, s));
         }
-
-        var h_next = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_add(&h_next, x, mlp_add, s));
         _ = mlx.mlx_array_free(x);
         x = h_next;
     }
@@ -5489,4 +5602,121 @@ test "dflash: rerankSelectApply matches CPU selectPath when true top-K lies insi
     try mlx.check(mlx.mlx_array_eval(gpu));
     const got = mlx.mlx_array_data_int32(gpu).?[0..M];
     for (0..M) |t| try testing.expectEqual(@as(i32, @intCast(cpu.ids[t])), got[t]);
+}
+
+test "dflash2: fused 2-stage dynConvStage + residual add equals op chain bit for bit at KS=4 H=3072" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const L: c_int = 16;
+    const H: c_int = 3072;
+    const KS: c_int = 4;
+    const GS: c_int = 16;
+    const G: c_int = @divExact(H, GS);
+    const shapes = [_][]const c_int{ &.{ 1, L, H }, &.{ 1, L, 2 * KS * G }, &.{ 2, KS, H }, &.{ 1, L, H } };
+    var in: [4]mlx.mlx_array = undefined;
+    for (&in, shapes, 0..) |*a, sh, i| {
+        var key = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(key);
+        try mlx.check(mlx.mlx_random_key(&key, 0x2F00 + i));
+        var f = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(f);
+        try mlx.check(mlx.mlx_random_normal(&f, sh.ptr, sh.len, .float32, 0.0, 1.0, key, s));
+        a.* = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_astype(a, f, .bfloat16, s));
+    }
+    defer for (in) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+
+    inline for (.{ .{ 0, false }, .{ 1, false }, .{ 1, true } }) |case| {
+        const st: c_int = case[0];
+        const add_res: bool = case[1];
+        const fused = (try dynConvStage(in[0], in[1], in[2], if (add_res) in[3] else null, @intCast(st), @intCast(GS), s)) orelse return error.FusedDeclined;
+        defer _ = mlx.mlx_array_free(fused);
+
+        var dyn5 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(dyn5);
+        try mlx.check(mlx.mlx_reshape(&dyn5, in[1], &.{ 1, L, 2, KS, G }, 5, s));
+        var dcut = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(dcut);
+        try mlx.check(mlx.mlx_slice(&dcut, dyn5, &.{ 0, 0, st, 0, 0 }, 5, &.{ 1, L, st + 1, KS, G }, 5, &.{ 1, 1, 1, 1, 1 }, 5, s));
+        var d4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(d4);
+        try mlx.check(mlx.mlx_reshape(&d4, dcut, &.{ 1, L, KS, G }, 4, s));
+        const b2 = try baseKernelHalf(in[2], st, s);
+        defer _ = mlx.mlx_array_free(b2);
+        const ref_conv = try groupedDynConvOps(in[0], d4, b2, @intCast(GS), s);
+        defer _ = mlx.mlx_array_free(ref_conv);
+        var ref = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ref);
+        if (add_res) {
+            try mlx.check(mlx.mlx_add(&ref, ref_conv, in[3], s));
+        } else {
+            try mlx.check(mlx.mlx_array_set(&ref, ref_conv));
+        }
+
+        var eq = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(eq);
+        try mlx.check(mlx.mlx_array_equal(&eq, fused, ref, false, s));
+        var ok = false;
+        try mlx.check(mlx.mlx_array_eval(eq));
+        try mlx.check(mlx.mlx_array_item_bool(&ok, eq));
+        try testing.expect(ok);
+    }
+}
+
+test "dflash2: DflashCtx caches sliding-window mask past sliding_window with bit-exact parity" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [512]u8 = undefined;
+    const dir_path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    try TinyFix.writeAssistant2(io, tmp.dir, dir_path, s, false);
+
+    var m = try loadDflashQuant(io, allocator, s, dir_path, 0);
+    defer m.deinit();
+    var dctx = try DflashCtx.init(allocator, &m, 0);
+    defer dctx.deinit();
+
+    // Sliding window is 8: append 10 context tokens, run round 1 (miss), append 2 more, run round 2 (hit).
+    const c1 = try TinyFix.capArr(10, 10, s);
+    defer _ = mlx.mlx_array_free(c1);
+    const c2 = try TinyFix.capArr(10, 20, s);
+    defer _ = mlx.mlx_array_free(c2);
+    try appendContext(&m, &dctx, &.{ c1, c2 }, 0);
+
+    const noise = try TinyFix.capArr(TinyFix.BLOCK, 30, s);
+    defer _ = mlx.mlx_array_free(noise);
+    const out1 = try forwardBlock(&m, &dctx, noise, 10);
+    defer _ = mlx.mlx_array_free(out1);
+    try mlx.check(mlx.mlx_array_eval(out1));
+    try testing.expectEqual(@as(u64, 0), dctx.swa_mask_hits);
+    try testing.expect(dctx.swa_mask.ctx != null);
+
+    const c3 = try TinyFix.capArr(2, 40, s);
+    defer _ = mlx.mlx_array_free(c3);
+    const c4 = try TinyFix.capArr(2, 50, s);
+    defer _ = mlx.mlx_array_free(c4);
+    try appendContext(&m, &dctx, &.{ c3, c4 }, 10);
+
+    const out2 = try forwardBlock(&m, &dctx, noise, 12);
+    defer _ = mlx.mlx_array_free(out2);
+    try mlx.check(mlx.mlx_array_eval(out2));
+    try testing.expectEqual(@as(u64, 1), dctx.swa_mask_hits);
+
+    // Cached mask must equal a freshly constructed buildBlockMask at anchor_pos = 12 bit-for-bit.
+    const swa_skip: usize = 12 - (m.config.sliding_window - 1);
+    const fresh = (try buildBlockMask(.sliding_attention, swa_skip, 12 - swa_skip, 12, TinyFix.BLOCK, m.config.sliding_window, m.config.is_causal, s)) orelse return error.ExpectedMask;
+    defer _ = mlx.mlx_array_free(fresh);
+    var eq = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(eq);
+    try mlx.check(mlx.mlx_array_equal(&eq, dctx.swa_mask, fresh, false, s));
+    var ok = false;
+    try mlx.check(mlx.mlx_array_eval(eq));
+    try mlx.check(mlx.mlx_array_item_bool(&ok, eq));
+    try testing.expect(ok);
 }

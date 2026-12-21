@@ -17,7 +17,7 @@ const Shape = spec.Shape;
 
 const dyn_conv_launch: metal.Launch = .{
     .name = "msv_dflash_dyn_conv",
-    .inputs = &.{ "x", "dyn", "base" },
+    .inputs = &.{ "x", "dyn", "base", "res" },
     .outputs = &.{"y"},
     .source = kernelSource("kernels/spec/dflash_dyn_conv.metal"),
     .tg_bytes = 0,
@@ -93,15 +93,23 @@ const DynConv = struct {
     rig: metal.Rig,
     launch: *const metal.Launch,
     gs: usize,
+    stages: usize,
+    stage: usize,
+    add_res: bool,
     arena: std.heap.ArenaAllocator,
     shape: Shape = undefined,
     x: []f64 = &.{},
     dyn: []f64 = &.{},
     base: []f64 = &.{},
-    args: [3]mlx.mlx_array = undefined,
+    res: []f64 = &.{},
+    args: [4]mlx.mlx_array = undefined,
 
     fn init(a: std.mem.Allocator, gs: usize) DynConv {
-        return .{ .rig = metal.Rig.init(a), .launch = &dyn_conv_launch, .gs = gs, .arena = .init(a) };
+        return initStage(a, gs, 1, 0, false);
+    }
+
+    fn initStage(a: std.mem.Allocator, gs: usize, stages: usize, stage: usize, add_res: bool) DynConv {
+        return .{ .rig = metal.Rig.init(a), .launch = &dyn_conv_launch, .gs = gs, .stages = stages, .stage = stage, .add_res = add_res, .arena = .init(a) };
     }
 
     pub fn deinit(self: *DynConv) void {
@@ -120,6 +128,9 @@ const DynConv = struct {
         g.int("H", h);
         g.int("KS", shape.k);
         g.int("GS", self.gs);
+        g.int("STAGES", self.stages);
+        g.int("STAGE", self.stage);
+        g.int("ADD_RES", @intFromBool(self.add_res));
         return g;
     }
 
@@ -134,15 +145,25 @@ const DynConv = struct {
         const h = shape.n;
         const groups = h / self.gs;
         self.x = try host.uniform(a, rng, l * h, -3, 3, .bfloat16);
-        self.dyn = try host.uniform(a, rng, l * shape.k * groups, -1, 1, .bfloat16);
-        self.base = try host.uniform(a, rng, shape.k * h, -1, 1, .bfloat16);
+        self.dyn = try host.uniform(a, rng, l * self.stages * shape.k * groups, -1, 1, .bfloat16);
+        self.base = try host.uniform(a, rng, self.stages * shape.k * h, -1, 1, .bfloat16);
+        self.res = try host.uniform(a, rng, l * h, -2, 2, .bfloat16);
         if (fill == .nonfinite) host.plant(self.x, l, h);
         const rig = &self.rig;
         rig.reset();
+        const dyn_arr = if (self.stages == 1)
+            try rig.input(.bfloat16, &.{ 1, @intCast(l), @intCast(shape.k), @intCast(groups) }, self.dyn)
+        else
+            try rig.input(.bfloat16, &.{ 1, @intCast(l), @intCast(self.stages * shape.k * groups) }, self.dyn);
+        const base_arr = if (self.stages == 1)
+            try rig.input(.bfloat16, &.{ @intCast(shape.k), @intCast(h) }, self.base)
+        else
+            try rig.input(.bfloat16, &.{ @intCast(self.stages), @intCast(shape.k), @intCast(h) }, self.base);
         self.args = .{
             try rig.input(.bfloat16, &.{ 1, @intCast(l), @intCast(h) }, self.x),
-            try rig.input(.bfloat16, &.{ 1, @intCast(l), @intCast(shape.k), @intCast(groups) }, self.dyn),
-            try rig.input(.bfloat16, &.{ @intCast(shape.k), @intCast(h) }, self.base),
+            dyn_arr,
+            base_arr,
+            try rig.input(.bfloat16, &.{ 1, @intCast(l), @intCast(h) }, self.res),
         };
         return true;
     }
@@ -165,12 +186,17 @@ const DynConv = struct {
             var m: f64 = 0;
             for (0..taps) |tap| {
                 const v = if (t >= tap) self.x[(t - tap) * h + c] else 0;
-                const b = host.rt(.bfloat16, self.base[tap * h + c] * v);
+                const b = host.rt(.bfloat16, self.base[(self.stage * taps + tap) * h + c] * v);
                 acc = host.rt(.bfloat16, acc + b);
-                const d = host.rt(.bfloat16, self.dyn[(t * taps + tap) * groups + c / self.gs] * v);
+                const d = host.rt(.bfloat16, self.dyn[((t * self.stages + self.stage) * taps + tap) * groups + c / self.gs] * v);
                 acc = acc + d;
-                if (tap + 1 < taps) acc = host.rt(.bfloat16, acc);
+                if (tap + 1 < taps or self.add_res) acc = host.rt(.bfloat16, acc);
                 m += @abs(b) + @abs(d);
+            }
+            if (self.add_res) {
+                const r = self.res[t * h + c];
+                acc = acc + r;
+                m += @abs(r);
             }
             want[t * h + c] = acc;
             mag[t * h + c] = m;
@@ -178,13 +204,46 @@ const DynConv = struct {
     }
 
     pub fn replaced(self: *DynConv) ![]const u8 {
-        const y = try dflash.groupedDynConvOps(self.args[0], self.args[1], self.args[2], @intCast(self.gs), self.rig.stream());
+        if (self.stages == 1) {
+            const y = try dflash.groupedDynConvOps(self.args[0], self.args[1], self.args[2], @intCast(self.gs), self.rig.stream());
+            defer _ = mlx.mlx_array_free(y);
+            return self.rig.bytesOf(&.{y});
+        }
+        const s = self.rig.stream();
+        const l: c_int = @intCast(self.shape.rows);
+        const h: c_int = @intCast(self.shape.n);
+        const ks: c_int = @intCast(self.shape.k);
+        const groups: c_int = @divExact(h, @as(c_int, @intCast(self.gs)));
+        const st: c_int = @intCast(self.stage);
+        var dyn5 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(dyn5);
+        try mlx.check(mlx.mlx_reshape(&dyn5, self.args[1], &.{ 1, l, @intCast(self.stages), ks, groups }, 5, s));
+        var dcut = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(dcut);
+        try mlx.check(mlx.mlx_slice(&dcut, dyn5, &.{ 0, 0, st, 0, 0 }, 5, &.{ 1, l, st + 1, ks, groups }, 5, &.{ 1, 1, 1, 1, 1 }, 5, s));
+        var d4 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(d4);
+        try mlx.check(mlx.mlx_reshape(&d4, dcut, &.{ 1, l, ks, groups }, 4, s));
+        var bcut = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(bcut);
+        try mlx.check(mlx.mlx_slice(&bcut, self.args[2], &.{ st, 0, 0 }, 3, &.{ st + 1, ks, h }, 3, &.{ 1, 1, 1 }, 3, s));
+        var b2 = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(b2);
+        try mlx.check(mlx.mlx_reshape(&b2, bcut, &.{ ks, h }, 2, s));
+        const conv = try dflash.groupedDynConvOps(self.args[0], d4, b2, @intCast(self.gs), s);
+        defer _ = mlx.mlx_array_free(conv);
+        if (!self.add_res) return self.rig.bytesOf(&.{conv});
+        var y = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(y);
+        try mlx.check(mlx.mlx_add(&y, conv, self.args[3], s));
         return self.rig.bytesOf(&.{y});
     }
 
     fn wrapper(self: *DynConv) ![]const u8 {
-        const y = try dflash.groupedDynConv(self.args[0], self.args[1], self.args[2], @intCast(self.gs), self.rig.stream());
+        const y = if (self.stages == 1)
+            try dflash.groupedDynConv(self.args[0], self.args[1], self.args[2], @intCast(self.gs), self.rig.stream())
+        else
+            (try dflash.dynConvStage(self.args[0], self.args[1], self.args[2], if (self.add_res) self.args[3] else null, @intCast(self.stage), @intCast(self.gs), self.rig.stream())) orelse return error.FusedDeclined;
         defer _ = mlx.mlx_array_free(y);
         return self.rig.bytesOf(&.{y});
     }
@@ -707,6 +766,26 @@ pub fn register(set: *kc.Set) !void {
         .replaces = "per tap: multiply -> add, multiply -> add (bf16)",
         .served = block_rows,
     }, null);
+    const stage_rows: []const Shape = &.{
+        .{ .rows = 8, .n = 3072, .k = 4 },
+        .{ .rows = 16, .n = 3072, .k = 4 },
+    };
+    try set.add(DynConv, .initStage(a, 16, 2, 0, false), .{
+        .name = "dflash_dyn_conv bf16 stage-0 prepare (4 taps, groups of 16)",
+        .accum = .bf16,
+        .depth = convDepth,
+        .out = .bf16,
+        .replaces = "slice dyn[0] + per tap: multiply -> add (bf16)",
+        .served = stage_rows,
+    }, null);
+    try set.add(DynConv, .initStage(a, 16, 2, 1, true), .{
+        .name = "dflash_dyn_conv bf16 stage-1 finish+res (4 taps, groups of 16)",
+        .accum = .bf16,
+        .depth = convDepth,
+        .out = .bf16,
+        .replaces = "slice dyn[1] + per tap: multiply -> add + residual add (bf16)",
+        .served = stage_rows,
+    }, null);
     try set.add(TopK, .init(a, 16, .bfloat16), selection("dflash_topk_rows bf16 (K 16)", topk_rule, draft_vocab), null);
     try set.add(TopK, .init(a, 32, .float32), selection("dflash_topk_rows f32 (K 32)", topk_rule, draft_vocab[1..]), null);
     try set.add(Top32, .init(a, false, .bfloat16), selection("mtp_top32_partial bf16", top32_rule, vocab_row), null);
@@ -732,6 +811,15 @@ test "kernel contract spec: each declared launch is the shipped wrapper's, byte 
         var t = DynConv.init(a, 16);
         defer t.deinit();
         try std.testing.expect(try t.prepare(block_rows[0], .random, 5));
+        try t.run();
+        const ours = try a.dupe(u8, t.rig.outputBytes());
+        defer a.free(ours);
+        try std.testing.expectEqualSlices(u8, try t.wrapper(), ours);
+    }
+    for ([_]struct { stage: usize, add_res: bool }{ .{ .stage = 0, .add_res = false }, .{ .stage = 1, .add_res = true } }) |scfg| {
+        var t = DynConv.initStage(a, 16, 2, scfg.stage, scfg.add_res);
+        defer t.deinit();
+        try std.testing.expect(try t.prepare(.{ .rows = 16, .n = 3072, .k = 4 }, .random, 50 + scfg.stage));
         try t.run();
         const ours = try a.dupe(u8, t.rig.outputBytes());
         defer a.free(ours);
