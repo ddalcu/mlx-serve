@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Audit and pre-quantize a dense BF16 DFlash2 drafter safetensors pack for mlx-serve.
 
-Produces a new MLX-affine mixed-precision pack directory (never overwriting --in):
+Produces a new MLX-affine pack directory (never overwriting --in):
   - high-acc (default): 4-bit/gs64 on MLP/Attn, 8-bit/gs64 on outlier projections (fc, conv kernel_projection, hidden_projection, codebooks), BF16 on norms/base_kernel.
   - balanced:           4-bit/gs64 on all 2D linears, 8-bit/gs64 on selector codebooks, BF16 on norms/base_kernel.
+  - q8:                 8-bit/gs64 on all 2D linears and selector codebooks, BF16 on norms/base_kernel.
 """
 
 from __future__ import annotations
@@ -46,7 +47,7 @@ FLOAT_DTYPES = (mx.float16, mx.bfloat16, mx.float32)
 def target_bits_for(key: str, arr: mx.array, preset: str, group_size: int) -> int:
     if arr.ndim != 2 or arr.dtype not in FLOAT_DTYPES or arr.shape[1] % group_size != 0:
         return 0
-    if is_codebook_key(key):
+    if preset == "q8" or is_codebook_key(key):
         return 8
     if preset == "high-acc":
         pref = base_prefix(key)
@@ -127,7 +128,7 @@ def convert_pack(weights: dict[str, mx.array], in_dir: Path, out_dir: Path, pres
 
     with cfg_in.open("r", encoding="utf-8") as f:
         cfg = json.load(f)
-    cfg["quantization"] = {"group_size": group_size, "bits": 4, "mode": "affine"}
+    cfg["quantization"] = {"group_size": group_size, "bits": 8 if preset == "q8" else 4, "mode": "affine"}
     with (out_dir / "config.json").open("w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2)
         f.write("\n")
@@ -170,7 +171,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Audit and pre-quantize a DFlash2 drafter safetensors pack.")
     ap.add_argument("--in", dest="in_dir", required=True, help="Source BF16 DFlash2 directory")
     ap.add_argument("--out", dest="out_dir", help="Destination directory for pre-quantized pack")
-    ap.add_argument("--preset", choices=("high-acc", "balanced"), default="high-acc")
+    ap.add_argument("--preset", choices=("high-acc", "balanced", "q8"), default="high-acc")
     ap.add_argument("--group-size", type=int, default=64)
     ap.add_argument("--audit-only", action="store_true")
     args = ap.parse_args()
