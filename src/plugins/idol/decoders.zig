@@ -301,25 +301,7 @@ pub const GaussianDecoder = struct {
 };
 
 /// The decoded Gaussians, activated: the object is z-up inside [-0.5, 0.5]^3.
-pub const Splats = struct {
-    n: usize,
-    xyz: []f32,
-    /// Degree-0 SH colour coefficients.
-    dc: []f32,
-    /// Standard deviations per axis.
-    scale: []f32,
-    /// Unit quaternions (w, x, y, z).
-    rot: []f32,
-    opacity: []f32,
-
-    pub fn deinit(self: *Splats, gpa: std.mem.Allocator) void {
-        gpa.free(self.xyz);
-        gpa.free(self.dc);
-        gpa.free(self.scale);
-        gpa.free(self.rot);
-        gpa.free(self.opacity);
-    }
-};
+pub const Splats = @import("../../sdk/mesh/splat.zig").Splats;
 
 fn softplus(x: f32) f32 {
     return if (x > 20) x else std.math.log1p(@exp(x));

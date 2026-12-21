@@ -254,6 +254,108 @@ pub fn writeGlbTextured(alloc: std.mem.Allocator, tm: *const TexturedMesh) ![]u8
     return out.toOwnedSlice(alloc);
 }
 
+/// Vertex-colored triangle mesh for glTF 2.0 export (`COLOR_0` as linear float32 VEC3).
+pub const VertexColorMesh = struct {
+    positions: []const f32, // N*3
+    normals: []const f32, // N*3
+    colors: []const f32, // N*3, linear RGB in [0, 1]
+    indices: []const u32, // M*3
+    double_sided: bool = true,
+    metallic_factor: f32 = 0.0,
+    roughness_factor: f32 = 0.8,
+};
+
+/// Serialize a vertex-colored triangle mesh to GLB: POSITION/NORMAL/COLOR_0 (VEC3 float32) + u32 indices
+/// + a PBR metallic-roughness material (no textures). Same container discipline as `writeGlb`.
+pub fn writeGlbVertexColor(alloc: std.mem.Allocator, m: *const VertexColorMesh) ![]u8 {
+    const nverts: u32 = @intCast(m.positions.len / 3);
+    const nidx: u32 = @intCast(m.indices.len);
+    std.debug.assert(m.normals.len == m.positions.len);
+    std.debug.assert(m.colors.len == m.positions.len);
+
+    const pos_bytes: u32 = @intCast(m.positions.len * @sizeOf(f32));
+    const nrm_bytes: u32 = @intCast(m.normals.len * @sizeOf(f32));
+    const col_bytes: u32 = @intCast(m.colors.len * @sizeOf(f32));
+    const idx_bytes: u32 = @intCast(m.indices.len * @sizeOf(u32));
+
+    const pos_off: u32 = 0;
+    const nrm_off: u32 = pos_off + pos_bytes;
+    const col_off: u32 = nrm_off + nrm_bytes;
+    const idx_off: u32 = col_off + col_bytes;
+    const bin_len: u32 = idx_off + idx_bytes;
+
+    var pmin = [3]f32{ std.math.inf(f32), std.math.inf(f32), std.math.inf(f32) };
+    var pmax = [3]f32{ -std.math.inf(f32), -std.math.inf(f32), -std.math.inf(f32) };
+    var vi: usize = 0;
+    while (vi < m.positions.len) : (vi += 3) {
+        for (0..3) |c| {
+            const val = m.positions[vi + c];
+            pmin[c] = @min(pmin[c], val);
+            pmax[c] = @max(pmax[c], val);
+        }
+    }
+    if (nverts == 0) {
+        pmin = .{ 0, 0, 0 };
+        pmax = .{ 0, 0, 0 };
+    }
+
+    var json: std.ArrayList(u8) = .empty;
+    defer json.deinit(alloc);
+    try json.print(alloc,
+        \\{{"asset":{{"version":"2.0","generator":"mlx-serve"}},
+    , .{});
+    try json.print(alloc,
+        \\"buffers":[{{"byteLength":{d}}}],
+    , .{bin_len});
+    try json.print(alloc,
+        \\"bufferViews":[{{"buffer":0,"byteOffset":{d},"byteLength":{d},"target":{d}}},{{"buffer":0,"byteOffset":{d},"byteLength":{d},"target":{d}}},{{"buffer":0,"byteOffset":{d},"byteLength":{d},"target":{d}}},{{"buffer":0,"byteOffset":{d},"byteLength":{d},"target":{d}}}],
+    , .{
+        pos_off, pos_bytes, TARGET_ARRAY,
+        nrm_off, nrm_bytes, TARGET_ARRAY,
+        col_off, col_bytes, TARGET_ARRAY,
+        idx_off, idx_bytes, TARGET_ELEMENT,
+    });
+    try json.print(alloc,
+        \\"accessors":[{{"bufferView":0,"componentType":{d},"count":{d},"type":"VEC3","min":[{d},{d},{d}],"max":[{d},{d},{d}]}},{{"bufferView":1,"componentType":{d},"count":{d},"type":"VEC3"}},{{"bufferView":2,"componentType":{d},"count":{d},"type":"VEC3"}},{{"bufferView":3,"componentType":{d},"count":{d},"type":"SCALAR"}}],
+    , .{
+        COMPONENT_FLOAT, nverts, pmin[0], pmin[1], pmin[2], pmax[0], pmax[1], pmax[2],
+        COMPONENT_FLOAT, nverts,
+        COMPONENT_FLOAT, nverts,
+        COMPONENT_UINT,  nidx,
+    });
+    try json.print(alloc,
+        \\"materials":[{{"pbrMetallicRoughness":{{"metallicFactor":{d},"roughnessFactor":{d}}},"doubleSided":{s}}}],
+    , .{ m.metallic_factor, m.roughness_factor, if (m.double_sided) "true" else "false" });
+    try json.print(alloc,
+        \\"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0,"NORMAL":1,"COLOR_0":2}},"indices":3,"mode":4,"material":0}}]}}],
+    , .{});
+    try json.print(alloc,
+        \\"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0}}
+    , .{});
+
+    const json_pad: u32 = pad4(@intCast(json.items.len));
+    const total: u32 = 12 + 8 + json_pad + 8 + bin_len;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.ensureTotalCapacity(alloc, total);
+
+    try appendU32(&out, alloc, MAGIC);
+    try appendU32(&out, alloc, VERSION);
+    try appendU32(&out, alloc, total);
+    try appendU32(&out, alloc, json_pad);
+    try appendU32(&out, alloc, CHUNK_JSON);
+    try out.appendSlice(alloc, json.items);
+    try out.appendNTimes(alloc, ' ', json_pad - @as(u32, @intCast(json.items.len)));
+    try appendU32(&out, alloc, bin_len);
+    try appendU32(&out, alloc, CHUNK_BIN);
+    try out.appendSlice(alloc, std.mem.sliceAsBytes(m.positions));
+    try out.appendSlice(alloc, std.mem.sliceAsBytes(m.normals));
+    try out.appendSlice(alloc, std.mem.sliceAsBytes(m.colors));
+    try out.appendSlice(alloc, std.mem.sliceAsBytes(m.indices));
+
+    return out.toOwnedSlice(alloc);
+}
+
 inline fn pad4(n: u32) u32 {
     return (n + 3) & ~@as(u32, 3);
 }
@@ -603,4 +705,42 @@ test "glb: write swift fixture" {
     const file = try std.Io.Dir.createFileAbsolute(io, out_path, .{});
     defer file.close(io);
     try file.writeStreamingAll(io, glb);
+}
+
+test "glb: writeGlbVertexColor round-trips positions, normals, COLOR_0, indices, and material" {
+    const a = testing.allocator;
+    const pos = [_]f32{ 0, 0, 0, 1, 0, 0, 0, 1, 0 };
+    const nrm = [_]f32{ 0, 0, 1, 0, 0, 1, 0, 0, 1 };
+    const col = [_]f32{ 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+    const idx = [_]u32{ 0, 1, 2 };
+    const glb = try writeGlbVertexColor(a, &.{
+        .positions = &pos,
+        .normals = &nrm,
+        .colors = &col,
+        .indices = &idx,
+    });
+    defer a.free(glb);
+
+    try testing.expectEqual(@as(u32, MAGIC), readU32(glb, 0));
+    try testing.expectEqual(@as(u32, VERSION), readU32(glb, 4));
+    try testing.expectEqual(@as(u32, @intCast(glb.len)), readU32(glb, 8));
+    const json_len = readU32(glb, 12);
+    try testing.expectEqual(@as(u32, 0), json_len % 4);
+    const bin_data_off = 20 + json_len + 8;
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, glb[20 .. 20 + json_len], .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    const prim = root.get("meshes").?.array.items[0].object.get("primitives").?.array.items[0].object;
+    try testing.expectEqual(@as(i64, 4), prim.get("mode").?.integer);
+    try testing.expectEqual(@as(i64, 2), prim.get("attributes").?.object.get("COLOR_0").?.integer);
+    const mat = root.get("materials").?.array.items[0].object;
+    try testing.expect(mat.get("doubleSided").?.bool);
+    const pbr = mat.get("pbrMetallicRoughness").?.object;
+    try testing.expectApproxEqAbs(@as(f64, 0.0), jsonNum(pbr.get("metallicFactor").?), 1e-6);
+    try testing.expectApproxEqAbs(@as(f64, 0.8), jsonNum(pbr.get("roughnessFactor").?), 1e-6);
+    const col_bv = root.get("bufferViews").?.array.items[2].object;
+    const col_off: usize = @intCast(col_bv.get("byteOffset").?.integer);
+    const col_len: usize = @intCast(col_bv.get("byteLength").?.integer);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(&col), glb[bin_data_off + col_off ..][0..col_len]);
 }

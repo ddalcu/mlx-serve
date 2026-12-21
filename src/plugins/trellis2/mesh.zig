@@ -4,7 +4,7 @@
 //! `fill_holes` / `unify_face_orientations` and `o_voxel.postprocess.to_glb` (microsoft/TRELLIS.2, MIT).
 
 const std = @import("std");
-const sparse = @import("sparse.zig");
+const sparse = @import("../../sdk/mesh/sparse.zig");
 const mc = @import("../../sdk/mesh/marching_cubes.zig");
 const rasterize = @import("../../sdk/mesh/rasterize.zig");
 const mesh_simplify = @import("../../sdk/mesh/mesh_simplify.zig");
