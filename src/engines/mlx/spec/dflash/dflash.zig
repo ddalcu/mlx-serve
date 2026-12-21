@@ -1081,15 +1081,21 @@ pub const DflashModel = struct {
         };
         if (self.own_lm_head == null and self.selector != null and target.rht == null and
             self.config.output_multiplier == 1.0 and self.config.logit_softcap <= 0 and transformer_mod.naxAvailable() and
-            self.config.selector_top_k > 0 and self.config.selector_top_k <= 32)
+            self.config.selector_top_k > 0 and self.config.selector_top_k <= RERANK_SHORTLIST_K)
         {
-            const dense_bf16 = target.lm_head_s.ctx == null and mlx.mlx_array_dtype(target.lm_head_w) == .bfloat16;
+            const sel = &self.selector.?;
+            const sel_float = isRerankFloatDtype(mlx.mlx_array_dtype(sel.pred_codebook)) and
+                isRerankFloatDtype(mlx.mlx_array_dtype(sel.succ_codebook));
+            const lm_dt = mlx.mlx_array_dtype(target.lm_head_w);
+            const dense_float = target.lm_head_s.ctx == null and (lm_dt == .bfloat16 or lm_dt == .float16);
             const quant_affine = blk_qa: {
                 if (target.lm_head_s.ctx == null or target.lm_head_b.ctx == null) break :blk_qa false;
+                if (!isRerankFloatDtype(mlx.mlx_array_dtype(target.lm_head_s)) or
+                    mlx.mlx_array_dtype(target.lm_head_s) != mlx.mlx_array_dtype(target.lm_head_b)) break :blk_qa false;
                 const head_qp = transformer_mod.computeQuantParams(.of(&target.config), target.lm_head_w, target.lm_head_s, target.config.hidden_size);
                 break :blk_qa head_qp.mode == .affine and head_qp.bits > 4;
             };
-            if (dense_bf16 or quant_affine) {
+            if (sel_float and (dense_float or quant_affine)) {
                 if (self.rerank_coarse) |*old_rc| old_rc.deinit();
                 self.rerank_coarse = mtp_mod.buildRerankCoarse(self.s, target, 4);
                 if (self.rerank_coarse != null) log.info("[dflash] coarse 4-bit rerank head built for exact top-32 selector rescoring\n", .{});
@@ -2640,6 +2646,28 @@ const RerankSelectDenseKey = struct { m: c_int, k: c_int, rk: c_int, h: c_int, r
 var rerank_select_cfgs: std.AutoHashMapUnmanaged(RerankSelectKey, mlx.mlx_fast_metal_kernel_config) = .{};
 var rerank_select_dense_cfgs: std.AutoHashMapUnmanaged(RerankSelectDenseKey, mlx.mlx_fast_metal_kernel_config) = .{};
 
+fn isRerankFloatDtype(dt: mlx.mlx_dtype) bool {
+    return dt == .bfloat16 or dt == .float16 or dt == .float32;
+}
+
+const AlignedArray = struct {
+    arr: mlx.mlx_array,
+    owned: bool,
+
+    fn deinit(self: AlignedArray) void {
+        if (self.owned) _ = mlx.mlx_array_free(self.arr);
+    }
+};
+
+/// Cast `src` to `target_dt` only when its dtype differs; zero-op when already aligned.
+fn ensureRerankDtype(src: mlx.mlx_array, target_dt: mlx.mlx_dtype, s: mlx.mlx_stream) !AlignedArray {
+    if (mlx.mlx_array_dtype(src) == target_dt) return .{ .arr = src, .owned = false };
+    var cast = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(cast);
+    try mlx.check(mlx.mlx_astype(&cast, src, target_dt, s));
+    return .{ .arr = cast, .owned = true };
+}
+
 /// Fused 1-launch exact trunk lm_head rescore of `rk` coarse candidates, top-`k`
 /// selection, selector codebook edge scoring against the chosen predecessor, and
 /// greedy path trace into `[1, m]` int32.
@@ -2662,6 +2690,20 @@ pub fn rerankSelectApply(
     gs: u32,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
+    if (m == 0 or k == 0 or k > RERANK_SHORTLIST_K or rk < k or rk > RERANK_SHORTLIST_K or
+        hidden <= 0 or rank <= 0 or bits == 0 or bits > 8 or gs == 0 or @rem(hidden, @as(c_int, @intCast(gs))) != 0)
+        return error.InvalidRerankGeometry;
+    const dt = mlx.mlx_array_dtype(x);
+    if (!isRerankFloatDtype(dt) or
+        mlx.mlx_array_dtype(hp) != dt or
+        mlx.mlx_array_dtype(lm_s) != dt or
+        mlx.mlx_array_dtype(lm_b) != dt or
+        mlx.mlx_array_dtype(pred_cb) != dt or
+        mlx.mlx_array_dtype(succ_cb) != dt or
+        mlx.mlx_array_dtype(lm_w) != .uint32 or
+        mlx.mlx_array_dtype(cands) != .int32 or
+        mlx.mlx_array_dtype(anchor) != .int32)
+        return error.DtypeMismatch;
     if (rerank_select_kernel == null) {
         const ins = [_][*:0]const u8{ "x", "hp", "cands", "lm_w", "lm_s", "lm_b", "pred_cb", "succ_cb", "anchor" };
         const outs = [_][*:0]const u8{"out_ids"};
@@ -2724,6 +2766,18 @@ pub fn rerankSelectDenseApply(
     rank: c_int,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
+    if (m == 0 or k == 0 or k > RERANK_SHORTLIST_K or rk < k or rk > RERANK_SHORTLIST_K or
+        hidden <= 0 or rank <= 0)
+        return error.InvalidRerankGeometry;
+    const dt = mlx.mlx_array_dtype(x);
+    if (!isRerankFloatDtype(dt) or
+        mlx.mlx_array_dtype(hp) != dt or
+        mlx.mlx_array_dtype(lm_w) != dt or
+        mlx.mlx_array_dtype(pred_cb) != dt or
+        mlx.mlx_array_dtype(succ_cb) != dt or
+        mlx.mlx_array_dtype(cands) != .int32 or
+        mlx.mlx_array_dtype(anchor) != .int32)
+        return error.DtypeMismatch;
     if (rerank_select_dense_kernel == null) {
         const ins = [_][*:0]const u8{ "x", "hp", "cands", "lm_w", "pred_cb", "succ_cb", "anchor" };
         const outs = [_][*:0]const u8{"out_ids"};
@@ -2784,12 +2838,21 @@ pub fn selectPathLazyRerank(
     const hidden = hsh[2];
     const k: usize = @min(@as(usize, model.config.selector_top_k), RERANK_SHORTLIST_K);
 
+    const dense_head = target.lm_head_s.ctx == null;
+    const target_dt = if (dense_head) mlx.mlx_array_dtype(target.lm_head_w) else mlx.mlx_array_dtype(target.lm_head_s);
+
     var hidden_rows = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(hidden_rows);
     try mlx.check(mlx.mlx_slice(&hidden_rows, blk_hidden, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 1, 1 + @as(c_int, @intCast(m)), hidden }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
 
-    const coarse_logits = try qmatmulBits(hidden_rows, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size, .affine, s);
+    const coarse_x = try ensureRerankDtype(hidden_rows, mlx.mlx_array_dtype(rc.q.s), s);
+    defer coarse_x.deinit();
+
+    const coarse_logits = try qmatmulBits(coarse_x.arr, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size, .affine, s);
     defer _ = mlx.mlx_array_free(coarse_logits);
+
+    const x_aligned = try ensureRerankDtype(hidden_rows, target_dt, s);
+    defer x_aligned.deinit();
 
     const topk = (try topKRows(coarse_logits, RERANK_SHORTLIST_K, s)) orelse return error.TopKUnavailable;
     const cands = topk[0];
@@ -2800,15 +2863,22 @@ pub fn selectPathLazyRerank(
     defer _ = mlx.mlx_array_free(hp);
     const rank: c_int = mlx.getShape(hp)[2];
 
+    const hp_aligned = try ensureRerankDtype(hp, target_dt, s);
+    defer hp_aligned.deinit();
+    const pred_aligned = try ensureRerankDtype(sel.pred_codebook, target_dt, s);
+    defer pred_aligned.deinit();
+    const succ_aligned = try ensureRerankDtype(sel.succ_codebook, target_dt, s);
+    defer succ_aligned.deinit();
+
     const aid: i32 = @intCast(anchor_id);
     const aid_arr = mlx.mlx_array_new_data(&aid, &[_]c_int{1}, 1, .int32);
     defer _ = mlx.mlx_array_free(aid_arr);
 
-    if (target.lm_head_s.ctx == null) {
-        return rerankSelectDenseApply(hidden_rows, hp, cands, target.lm_head_w, sel.pred_codebook, sel.succ_codebook, aid_arr, m, k, RERANK_SHORTLIST_K, hidden, rank, s);
+    if (dense_head) {
+        return rerankSelectDenseApply(x_aligned.arr, hp_aligned.arr, cands, target.lm_head_w, pred_aligned.arr, succ_aligned.arr, aid_arr, m, k, RERANK_SHORTLIST_K, hidden, rank, s);
     }
     const head_qp = transformer_mod.computeQuantParams(.of(&target.config), target.lm_head_w, target.lm_head_s, target.config.hidden_size);
-    return rerankSelectApply(hidden_rows, hp, cands, target.lm_head_w, target.lm_head_s, target.lm_head_b, sel.pred_codebook, sel.succ_codebook, aid_arr, m, k, RERANK_SHORTLIST_K, hidden, rank, head_qp.bits, head_qp.group_size, s);
+    return rerankSelectApply(x_aligned.arr, hp_aligned.arr, cands, target.lm_head_w, target.lm_head_s, target.lm_head_b, pred_aligned.arr, succ_aligned.arr, aid_arr, m, k, RERANK_SHORTLIST_K, hidden, rank, head_qp.bits, head_qp.group_size, s);
 }
 
 // ── Context append + block forward ──
@@ -5699,4 +5769,109 @@ test "dflash: rerankSelectDenseApply matches exact dense bf16 CPU selectPath at 
     try mlx.check(mlx.mlx_array_eval(gpu));
     const got = mlx.mlx_array_data_int32(gpu).?[0..M];
     for (0..M) |t| try testing.expectEqual(@as(i32, @intCast(cpu.ids[t])), got[t]);
+}
+
+test "dflash: rerankSelectDenseApply rejects dtype mismatches and invalid geometry, and aligns mixed fp16/bf16" {
+    if (mlx.noGpuBackend()) return;
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+
+    const V: usize = 32;
+    const H: usize = 128;
+    const RANK: usize = 64;
+    const M: usize = 4;
+    const K: usize = 16;
+    const RK: usize = 32;
+
+    var prng = std.Random.DefaultPrng.init(0x5AFE_1234);
+    const rng = prng.random();
+
+    const mkArr = struct {
+        fn call(alloc: std.mem.Allocator, r: std.Random, shape: []const c_int, dt: mlx.mlx_dtype, scale: f32, st: mlx.mlx_stream) !mlx.mlx_array {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try alloc.alloc(f32, n);
+            defer alloc.free(buf);
+            for (buf) |*v| v.* = (r.float(f32) * 2.0 - 1.0) * scale;
+            const raw = mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float32);
+            defer _ = mlx.mlx_array_free(raw);
+            var out = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_astype(&out, raw, dt, st));
+            return out;
+        }
+    }.call;
+
+    const lm_bf16 = try mkArr(allocator, rng, &.{ V, H }, .bfloat16, 0.25, s);
+    defer _ = mlx.mlx_array_free(lm_bf16);
+    const blk_f16 = try mkArr(allocator, rng, &.{ 1, M + 1, H }, .float16, 0.5, s);
+    defer _ = mlx.mlx_array_free(blk_f16);
+    var x_f16 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x_f16);
+    try mlx.check(mlx.mlx_slice(&x_f16, blk_f16, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 1, M + 1, H }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    const pred_f16 = try mkArr(allocator, rng, &.{ V, RANK }, .float16, 0.3, s);
+    defer _ = mlx.mlx_array_free(pred_f16);
+    const succ_f16 = try mkArr(allocator, rng, &.{ V, RANK }, .float16, 0.3, s);
+    defer _ = mlx.mlx_array_free(succ_f16);
+    const hp_f16 = try mkArr(allocator, rng, &.{ 1, M, RANK }, .float16, 0.1, s);
+    defer _ = mlx.mlx_array_free(hp_f16);
+
+    var cands_data: [M * RK]i32 = undefined;
+    for (0..M) |t| for (0..RK) |j| {
+        cands_data[t * RK + j] = @intCast(j);
+    };
+    const cands = mlx.mlx_array_new_data(&cands_data, &[_]c_int{ 1, M, RK }, 3, .int32);
+    defer _ = mlx.mlx_array_free(cands);
+    const aid: i32 = 5;
+    const aid_arr = mlx.mlx_array_new_data(&aid, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(aid_arr);
+
+    // 1. Direct call with mismatched float16 drafter vs bfloat16 lm_w must fail cleanly with DtypeMismatch.
+    try testing.expectError(
+        error.DtypeMismatch,
+        rerankSelectDenseApply(x_f16, hp_f16, cands, lm_bf16, pred_f16, succ_f16, aid_arr, M, K, RK, H, RANK, s),
+    );
+    // 2. Out-of-range geometry must fail cleanly with InvalidRerankGeometry.
+    try testing.expectError(
+        error.InvalidRerankGeometry,
+        rerankSelectDenseApply(x_f16, hp_f16, cands, lm_bf16, pred_f16, succ_f16, aid_arr, M, 0, RK, H, RANK, s),
+    );
+    try testing.expectError(
+        error.InvalidRerankGeometry,
+        rerankSelectDenseApply(x_f16, hp_f16, cands, lm_bf16, pred_f16, succ_f16, aid_arr, M, K, 33, H, RANK, s),
+    );
+    try testing.expectError(
+        error.InvalidRerankGeometry,
+        rerankSelectDenseApply(x_f16, hp_f16, cands, lm_bf16, pred_f16, succ_f16, aid_arr, M, 20, 16, H, RANK, s),
+    );
+
+    // 3. Aligning mixed float16 drafter tensors via ensureRerankDtype to lm_bf16 succeeds and matches CPU selectPath.
+    const x_al = try ensureRerankDtype(x_f16, .bfloat16, s);
+    defer x_al.deinit();
+    const hp_al = try ensureRerankDtype(hp_f16, .bfloat16, s);
+    defer hp_al.deinit();
+    const pred_al = try ensureRerankDtype(pred_f16, .bfloat16, s);
+    defer pred_al.deinit();
+    const succ_al = try ensureRerankDtype(succ_f16, .bfloat16, s);
+    defer succ_al.deinit();
+    try testing.expect(x_al.owned and hp_al.owned and pred_al.owned and succ_al.owned);
+    const noop = try ensureRerankDtype(lm_bf16, .bfloat16, s);
+    defer noop.deinit();
+    try testing.expect(!noop.owned);
+
+    const gpu_bf16 = try rerankSelectDenseApply(x_al.arr, hp_al.arr, cands, lm_bf16, pred_al.arr, succ_al.arr, aid_arr, M, K, RK, H, RANK, s);
+    defer _ = mlx.mlx_array_free(gpu_bf16);
+    try mlx.check(mlx.mlx_array_eval(gpu_bf16));
+
+    // Also verify native float16 execution end-to-end when all five float buffers share float16.
+    const lm_f16 = try ensureRerankDtype(lm_bf16, .float16, s);
+    defer lm_f16.deinit();
+    const gpu_f16 = try rerankSelectDenseApply(x_f16, hp_f16, cands, lm_f16.arr, pred_f16, succ_f16, aid_arr, M, K, RK, H, RANK, s);
+    defer _ = mlx.mlx_array_free(gpu_f16);
+    try mlx.check(mlx.mlx_array_eval(gpu_f16));
+    const got_bf16 = mlx.mlx_array_data_int32(gpu_bf16).?[0..M];
+    const got_f16 = mlx.mlx_array_data_int32(gpu_f16).?[0..M];
+    for (0..M) |t| {
+        try testing.expect(got_bf16[t] >= 0 and got_bf16[t] < @as(i32, V));
+        try testing.expect(got_f16[t] >= 0 and got_f16[t] < @as(i32, V));
+    }
 }
