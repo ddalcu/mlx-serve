@@ -1345,17 +1345,6 @@ fn loadCodebook(
     which: []const u8,
     rank: u32,
     quant_bits: u32,
-    s: mlx.mlx_stream,
-) !Codebook {
-    return loadCodebookBatched(w, prefix, which, rank, quant_bits, null, s);
-}
-
-fn loadCodebookBatched(
-    w: *Weights,
-    prefix: []const u8,
-    which: []const u8,
-    rank: u32,
-    quant_bits: u32,
     batch: ?*QuantBatch,
     s: mlx.mlx_stream,
 ) !Codebook {
@@ -1450,16 +1439,6 @@ fn loadLinear(
     prefix: []const u8,
     in_features: u32,
     bits: u32,
-    s: mlx.mlx_stream,
-) !DflashLinear {
-    return loadLinearBatched(w, prefix, in_features, bits, null, s);
-}
-
-fn loadLinearBatched(
-    w: *Weights,
-    prefix: []const u8,
-    in_features: u32,
-    bits: u32,
     batch: ?*QuantBatch,
     s: mlx.mlx_stream,
 ) !DflashLinear {
@@ -1532,7 +1511,7 @@ fn loadOwnHead(weights: *Weights, cfg: *const DflashConfig, bits: u32, s: mlx.ml
     } else if (shape[1] != cfg.hidden_size or !transformer_mod.floatDtypeTable(mlx.mlx_array_dtype(raw))) {
         return error.InvalidDflashHeadWeights;
     }
-    return loadLinear(weights, "lm_head", cfg.hidden_size, bits, s);
+    return loadLinear(weights, "lm_head", cfg.hidden_size, bits, null, s);
 }
 
 /// Affine-quantize a dense `[out, in]` weight in place of a transpose — the
@@ -1602,9 +1581,11 @@ pub fn loadDflashQuant(
     // Two encoder spellings in the wild: transformers assistants (muse) ship
     // `encoder.fc` + `encoder.output_norm_enc`, z-lab DFlash2 ships root
     // `fc` + `hidden_norm`. Same tensors, keyed on which one the file has.
-    const outlier_bits: u32 = if (bits > 0) @max(bits, OUTLIER_QUANT_BITS) else 0;
+    // Keep DFlash v1 at the requested bit width (same fc bandwidth as main);
+    // protect high-outlier projections at 8-bit only on DFlash2 assistants.
+    const outlier_bits: u32 = if (bits > 0 and cfg.isDflash2()) @max(bits, OUTLIER_QUANT_BITS) else bits;
     const zlab_names = weights.get("fc.weight") != null;
-    var fc = try loadLinear(&weights, if (zlab_names) "fc" else "encoder.fc", fc_in, outlier_bits, s);
+    var fc = try loadLinear(&weights, if (zlab_names) "fc" else "encoder.fc", fc_in, outlier_bits, null, s);
     errdefer fc.deinit();
     const enc_norm = try ownWeight(&weights, if (zlab_names) "hidden_norm.weight" else "encoder.output_norm_enc.weight");
     errdefer _ = mlx.mlx_array_free(enc_norm);
@@ -1628,15 +1609,15 @@ pub fn loadDflashQuant(
             .layer_type = cfg.layer_types[li],
             .input_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.input_layernorm.weight", .{li})),
             .post_attn_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.post_attention_layernorm.weight", .{li})),
-            .q = try loadLinearBatched(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.q_proj", .{li}), hidden, bits, &layer_batch, s),
+            .q = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.q_proj", .{li}), hidden, bits, &layer_batch, s),
             .q_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.q_norm.weight", .{li})),
-            .k = try loadLinearBatched(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.k_proj", .{li}), hidden, bits, &layer_batch, s),
+            .k = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.k_proj", .{li}), hidden, bits, &layer_batch, s),
             .k_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.k_norm.weight", .{li})),
-            .v = try loadLinearBatched(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.v_proj", .{li}), hidden, bits, &layer_batch, s),
-            .o = try loadLinearBatched(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.o_proj", .{li}), q_out, bits, &layer_batch, s),
-            .gate = try loadLinearBatched(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.gate_proj", .{li}), hidden, bits, &layer_batch, s),
-            .up = try loadLinearBatched(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.up_proj", .{li}), hidden, bits, &layer_batch, s),
-            .down = try loadLinearBatched(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.down_proj", .{li}), cfg.intermediate_size, bits, &layer_batch, s),
+            .v = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.v_proj", .{li}), hidden, bits, &layer_batch, s),
+            .o = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.o_proj", .{li}), q_out, bits, &layer_batch, s),
+            .gate = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.gate_proj", .{li}), hidden, bits, &layer_batch, s),
+            .up = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.up_proj", .{li}), hidden, bits, &layer_batch, s),
+            .down = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.down_proj", .{li}), cfg.intermediate_size, bits, &layer_batch, s),
         };
         layers_inited += 1;
         if (cfg.conv_kernel_size > 0) {
@@ -1685,11 +1666,11 @@ pub fn loadDflashQuant(
     if (cfg.selector_rank > 0) {
         var sel_batch = QuantBatch.init();
         defer sel_batch.deinit();
-        var pred = try loadCodebookBatched(&weights, "candidate_selector.predecessor_codebook", "predecessor", cfg.selector_rank, bits, &sel_batch, s);
+        var pred = try loadCodebook(&weights, "candidate_selector.predecessor_codebook", "predecessor", cfg.selector_rank, bits, &sel_batch, s);
         errdefer pred.deinit();
-        var succ = try loadCodebookBatched(&weights, "candidate_selector.successor_codebook", "successor", cfg.selector_rank, bits, &sel_batch, s);
+        var succ = try loadCodebook(&weights, "candidate_selector.successor_codebook", "successor", cfg.selector_rank, bits, &sel_batch, s);
         errdefer succ.deinit();
-        var hp = try loadLinearBatched(&weights, "candidate_selector.hidden_projection", hidden, outlier_bits, &sel_batch, s);
+        var hp = try loadLinear(&weights, "candidate_selector.hidden_projection", hidden, outlier_bits, &sel_batch, s);
         errdefer hp.deinit();
         try sel_batch.flush(&weights);
         selector = .{ .pred_codebook = pred, .succ_codebook = succ, .hidden_projection = hp };
@@ -1700,7 +1681,7 @@ pub fn loadDflashQuant(
     if (cfg.markov_rank > 0) {
         const w1 = try ownWeight(&weights, "markov_head.markov_w1.weight");
         errdefer _ = mlx.mlx_array_free(w1);
-        const w2 = try loadLinear(&weights, "markov_head.markov_w2", cfg.markov_rank, bits, s);
+        const w2 = try loadLinear(&weights, "markov_head.markov_w2", cfg.markov_rank, bits, null, s);
         markov = .{ .w1 = w1, .w2 = w2 };
         // The confidence head trims the drafted block per request in the
         // reference's ragged-verify mode; we serve a STATIC block, so its
@@ -1805,7 +1786,7 @@ fn loadDynConv(
     var key_buf: [256]u8 = undefined;
     const base = try ownWeight(w, try std.fmt.bufPrint(&key_buf, "layers.{d}." ++ which ++ ".base_kernel", .{li}));
     errdefer _ = mlx.mlx_array_free(base);
-    const proj = try loadLinearBatched(w, try std.fmt.bufPrint(&key_buf, "layers.{d}." ++ which ++ ".kernel_projection", .{li}), hidden, bits, batch, s);
+    const proj = try loadLinear(w, try std.fmt.bufPrint(&key_buf, "layers.{d}." ++ which ++ ".kernel_projection", .{li}), hidden, bits, batch, s);
     return .{ .base_kernel = base, .kernel_projection = proj };
 }
 
@@ -5279,7 +5260,7 @@ test "dflash: a load-time quantized linear no longer pins its bf16 source in the
     var weights = Weights.init(testing.allocator);
     defer weights.deinit();
     try weights.map.put(try testing.allocator.dupe(u8, "lin.weight"), try TinyFix.bf16Arr(128, 256, 1, s));
-    var lin = try loadLinear(&weights, "lin", 256, 4, s);
+    var lin = try loadLinear(&weights, "lin", 256, 4, null, s);
     defer lin.deinit();
     try testing.expect(lin.isQuantized());
     try testing.expect(weights.get("lin.weight").?.ctx == null);
@@ -6547,7 +6528,7 @@ test "dflash2: affine 8-bit selector codebooks load cleanly, drop bf16 source, a
     try mlx.check(mlx.mlx_array_set(&s_copy, bad_q.scales));
     try bad_w.map.put(try allocator.dupe(u8, "cb.weight"), w_copy);
     try bad_w.map.put(try allocator.dupe(u8, "cb.scales"), s_copy);
-    try testing.expectError(error.InvalidDflashCodebook, loadCodebook(&bad_w, "cb", "test", RANK, 0, s));
+    try testing.expectError(error.InvalidDflashCodebook, loadCodebook(&bad_w, "cb", "test", RANK, 0, null, s));
 }
 
 test "dflash: parallel rescore + quantized-codebook selectorTraceApply and latticeRerank match exact selectPath" {
@@ -6855,7 +6836,7 @@ test "dflash2: SWA mask cache invalidates when block width or context length cha
     try testing.expect(ctx.swa_mask_hits > hits_before_resize);
 }
 
-test "dflash: loadLinearBatched matches immediate loadLinear bit-for-bit and releases raw weights" {
+test "dflash: batched loadLinear matches immediate eval bit-for-bit and releases raw weights" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const allocator = testing.allocator;
     const s = mlx.gpuStream();
@@ -6878,16 +6859,16 @@ test "dflash: loadLinearBatched matches immediate loadLinear bit-for-bit and rel
         try w_bat.map.put(try allocator.dupe(u8, kv[0]), c2);
     }
 
-    var imm0 = try loadLinear(&w_imm, "p0", 128, 4, s);
+    var imm0 = try loadLinear(&w_imm, "p0", 128, 4, null, s);
     defer imm0.deinit();
-    var imm1 = try loadLinear(&w_imm, "p1", 128, 4, s);
+    var imm1 = try loadLinear(&w_imm, "p1", 128, 4, null, s);
     defer imm1.deinit();
 
     var batch = QuantBatch.init();
     defer batch.deinit();
-    var bat0 = try loadLinearBatched(&w_bat, "p0", 128, 4, &batch, s);
+    var bat0 = try loadLinear(&w_bat, "p0", 128, 4, &batch, s);
     defer bat0.deinit();
-    var bat1 = try loadLinearBatched(&w_bat, "p1", 128, 4, &batch, s);
+    var bat1 = try loadLinear(&w_bat, "p1", 128, 4, &batch, s);
     defer bat1.deinit();
     try testing.expectEqual(@as(usize, 2), batch.len);
     try batch.flush(&w_bat);
@@ -6937,4 +6918,14 @@ test "dflash2: load-time quantization protects outlier projections at 8-bit whil
         try testing.expectEqual(@as(u32, OUTLIER_QUANT_BITS), lw.attention_conv.?.kernel_projection.bits);
         try testing.expectEqual(@as(u32, OUTLIER_QUANT_BITS), lw.mlp_conv.?.kernel_projection.bits);
     }
+
+    // DFlash v1 assistants must stay at the requested bit width (4-bit fc, matching main).
+    var tmp_v1 = std.testing.tmpDir(.{});
+    defer tmp_v1.cleanup();
+    var v1buf: [512]u8 = undefined;
+    const v1_path = v1buf[0..try tmp_v1.dir.realPath(io, &v1buf)];
+    try TinyFix.writeAssistant(io, tmp_v1.dir, v1_path, s);
+    var m_v1 = try loadDflashQuant(io, allocator, s, v1_path, 4);
+    defer m_v1.deinit();
+    try testing.expectEqual(@as(u32, 4), m_v1.fc.bits);
 }
