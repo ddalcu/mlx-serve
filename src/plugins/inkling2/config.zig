@@ -248,6 +248,36 @@ fn kernelsServe(metal: bool, raw: ?[]const u8) bool {
     return metal and !(r.len > 0 and r[0] == '0');
 }
 
+/// A pass-1 draft row's expert picks: the router's unbiased scores renormalize over the pick (weights
+/// x `route_scale` / their sum), so four experts stay well scaled at a narrower bank read.
+pub const loop_top_k: u32 = 4;
+
+/// The block a pass-1 self-draft verifies: the committed row plus its drafts.
+pub const loop_block: u32 = 5;
+
+/// Whether a pack may self-draft with its pass-1 states (`MLX_SERVE_INKLING2_LOOPSPEC`): a looped
+/// trunk (`passes > 1`) asked to. Load arms it only with the step kernels on and no drafter's weights.
+pub fn loopSpecOn(c: *const Config) bool {
+    return c.core() > 0 and c.passes >= 2 and @import("../../env.zig").one(.MLX_SERVE_INKLING2_LOOPSPEC);
+}
+
+/// The trunk config a pass-1 draft forward runs under: the prelude and one core pass — every visit's
+/// cache entry is the trunk's pass-0 visit's (the coda's entries sit past them) — the MoE pick cut to
+/// `loop_top_k`, no LoopCD.
+pub fn loopSpecCfg(c: *const Config) Config {
+    var d = c.*;
+    d.num_hidden_layers = c.core_end;
+    d.passes = 1;
+    d.top_k = @min(loop_top_k, c.num_experts);
+    d.loopcd = .{};
+    d.draft = null;
+    d.dflash2 = null;
+    d.vision = null;
+    d.cache_ns = "";
+    d.block_json = "{}";
+    return d;
+}
+
 const gpa = std.heap.c_allocator;
 
 fn modelopt(root: std.json.ObjectMap) bool {
@@ -561,6 +591,11 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         p.spec.native_stages = d.layers;
         p.spec.native_block = d.block;
     };
+    // The pass-1 self-draft ships no weights: claimed, it serves any looped pack under the opt-in.
+    if (p.spec.native_stages == 0 and loopSpecOn(&c)) {
+        p.spec.native_stages = 1;
+        p.spec.native_block = loop_block;
+    }
     if (c.vision != null) p.placeholder_ids.image = int(field(root, "image_token_id")) orelse 200054;
     // The release thinks unless asked not to: its template's effort defaults to high (0.9).
     p.chat.thinking_default = .on;
@@ -997,4 +1032,46 @@ test "inkling2 config: LoopCD sizes reference coda caches, namespaces SSD state 
         try testing.expect(!v.isOk() and p.private == null);
         try testing.expect(std.mem.indexOf(u8, v.why.slice(), "loopcd") != null);
     }
+}
+
+test "inkling2 loopspec: the pass-1 draft cfg covers the prelude and one core pass" {
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(fixture_config, &p).isOk());
+    defer freeParsed(&p);
+    const c = of(&p);
+    const d = loopSpecCfg(c);
+    // The fixture loops layers 2..6 three times: the draft sees layers 0..5 once, each visit's
+    // cache entry the trunk's pass-0 visit's.
+    try testing.expectEqual(c.core_end, d.num_hidden_layers);
+    try testing.expectEqual(@as(u32, 6), d.visits());
+    try testing.expectEqual(@as(u32, 6), d.cacheEntries());
+    try testing.expectEqual(@as(u32, @min(loop_top_k, c.num_experts)), d.top_k);
+    try testing.expect(d.loopcd.mode == .off and !d.usesRefCoda());
+    for (0..d.visits()) |v| {
+        const at = d.visit(@intCast(v));
+        try testing.expectEqual(@as(u32, @intCast(v)), at.layer);
+        try testing.expectEqual(@as(u32, 0), at.pass);
+    }
+    // A pack without a loop is refused by the opt-in's own predicate.
+    var flat = c.*;
+    flat.passes = 1;
+    try testing.expect(!loopSpecOn(&flat));
+}
+
+test "inkling2 loopspec: a looped pack with no drafter claims a self-draft stage under the opt-in" {
+    const e = @import("../../env.zig");
+    var o = e.override(.MLX_SERVE_INKLING2_LOOPSPEC, "1");
+    defer o.restore();
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(fixture_config, &p).isOk());
+    defer freeParsed(&p);
+    try testing.expectEqual(@as(u32, 1), p.spec.native_stages);
+    try testing.expectEqual(loop_block, p.spec.native_block);
+    // Off: the parse claims nothing, so the pack declines no engine-side draft.
+    var off = e.override(.MLX_SERVE_INKLING2_LOOPSPEC, "0");
+    defer off.restore();
+    var q: abi.Parsed = .{};
+    try testing.expect(parseJson(fixture_config, &q).isOk());
+    defer freeParsed(&q);
+    try testing.expectEqual(@as(u32, 0), q.spec.native_stages);
 }

@@ -88,6 +88,9 @@ pub const Spec = struct {
     /// Decayed acceptance counts for sampled bundled-drafter group sizing (`stepGroupBundled`).
     group_hit: f32 = 0,
     group_seen: f32 = 0,
+    /// The slot's pass-1 self-draft ledger (`loopSpecDrafts`): decayed counts of rows offered and kept.
+    ls_hit: f32 = 0,
+    ls_seen: f32 = 0,
     parked: [max_open - 1]Parked = @splat(.{}),
     clock: u64 = 0,
     /// Set for a verify: the visits read the caches without appending and leave their rows here.
@@ -97,7 +100,7 @@ pub const Spec = struct {
     /// Set when a drafter layer attends every committed position: a push hands it each forward's rows, all of them.
     full: ?*const draft.Drafter = null,
 
-    const Parked = struct { owner: u32 = 0, ring: Array = .{}, ring_start: c_int = 0, ring_len: c_int = 0, end: u64 = 0, at: u64 = 0, context: draft.ContextKv = .{}, calib: rounds.Calibration = .{ .head = true }, tree_calib: TreeCalib = .{}, group_hit: f32 = 0, group_seen: f32 = 0 };
+    const Parked = struct { owner: u32 = 0, ring: Array = .{}, ring_start: c_int = 0, ring_len: c_int = 0, end: u64 = 0, at: u64 = 0, context: draft.ContextKv = .{}, calib: rounds.Calibration = .{ .head = true }, tree_calib: TreeCalib = .{}, group_hit: f32 = 0, group_seen: f32 = 0, ls_hit: f32 = 0, ls_seen: f32 = 0 };
 
     /// Makes slot `from`'s ring slot `slot`'s, valid for the positions before `agree` (`Forward.adopt_slot`): a new
     /// request that repeats `from`'s sequence that far continues its drafter.
@@ -122,6 +125,8 @@ pub const Spec = struct {
             sp.tree_calib = .{};
             sp.group_hit = 0;
             sp.group_seen = 0;
+            sp.ls_hit = 0;
+            sp.ls_seen = 0;
             sp.owner = 0;
             return;
         }
@@ -141,7 +146,7 @@ pub const Spec = struct {
         var to: usize = 0;
         var found = false;
         for (sp.parked, 0..) |p, i| {
-            if (p.owner == slot and (p.ring.ctx != null or p.context.full_end > 0)) {
+            if (p.owner == slot and (p.ring.ctx != null or p.context.full_end > 0 or p.ls_seen > 0)) {
                 to = i;
                 found = true;
                 break;
@@ -161,6 +166,8 @@ pub const Spec = struct {
                 sp.tree_calib = theirs.tree_calib;
                 sp.group_hit = theirs.group_hit;
                 sp.group_seen = theirs.group_seen;
+                sp.ls_hit = theirs.ls_hit;
+                sp.ls_seen = theirs.ls_seen;
             }
             sp.owner = slot;
             return;
@@ -170,7 +177,7 @@ pub const Spec = struct {
             if (theirs.ring.ctx != null) _ = mlx.mlx_array_free(theirs.ring);
             theirs.context.release();
         }
-        sp.parked[to] = .{ .owner = sp.owner, .ring = sp.ring, .ring_start = sp.ring_start, .ring_len = sp.ring_len, .end = sp.end, .at = sp.clock, .context = sp.context, .calib = sp.calib, .tree_calib = sp.tree_calib, .group_hit = sp.group_hit, .group_seen = sp.group_seen };
+        sp.parked[to] = .{ .owner = sp.owner, .ring = sp.ring, .ring_start = sp.ring_start, .ring_len = sp.ring_len, .end = sp.end, .at = sp.clock, .context = sp.context, .calib = sp.calib, .tree_calib = sp.tree_calib, .group_hit = sp.group_hit, .group_seen = sp.group_seen, .ls_hit = sp.ls_hit, .ls_seen = sp.ls_seen };
         sp.ring = if (found) theirs.ring else .{};
         sp.ring_start = if (found) theirs.ring_start else 0;
         sp.ring_len = if (found) theirs.ring_len else 0;
@@ -180,6 +187,8 @@ pub const Spec = struct {
         sp.tree_calib = if (found) theirs.tree_calib else .{};
         sp.group_hit = if (found) theirs.group_hit else 0;
         sp.group_seen = if (found) theirs.group_seen else 0;
+        sp.ls_hit = if (found) theirs.ls_hit else 0;
+        sp.ls_seen = if (found) theirs.ls_seen else 0;
         sp.owner = slot;
     }
 
@@ -191,6 +200,23 @@ pub const Spec = struct {
     /// Zero-copy view of the live window `[1, ring_len - ring_start, taps * hidden]`.
     pub fn ringView(sp: *const Spec, g: *ops.Graph) !Array {
         return g.sliceAxis(sp.ring, 1, sp.ring_start, sp.ring_len);
+    }
+
+    /// The cross-loop guard: a slot whose pass-1 drafts the deeper passes keep refusing stops paying
+    /// draft forwards. Frozen rounds decay the ledger so a thawed slot probes again.
+    pub fn lsFrozen(sp: *const Spec) bool {
+        return sp.ls_seen >= 12 and sp.ls_hit * 16 < sp.ls_seen;
+    }
+
+    /// One round's ledger entry: `offered` draft rows proposed, `accepted` committed by the verify.
+    pub fn lsObserve(sp: *Spec, offered: u32, accepted: u32) void {
+        sp.ls_hit = sp.ls_hit * 0.92 + @as(f32, @floatFromInt(accepted));
+        sp.ls_seen = sp.ls_seen * 0.92 + @as(f32, @floatFromInt(offered));
+    }
+
+    /// A skipped round still decays, so the guard re-arms a frozen slot after a few.
+    fn lsCool(sp: *Spec) void {
+        sp.ls_seen *= 0.92;
     }
 
     const ReserveCtx = struct { c: *const block.Ctx, cfg: *const config.Config };
@@ -475,7 +501,7 @@ pub const Model = struct {
         }
         const stepped: ?ops.Array = try kernels.finalStream(g, &w.body, h, blocks, w.final_norm);
         var final = stepped orelse try g.astype(try g.rmsNorm(try layers.finalInput(g, &w.body, h, blocks), w.final_norm, cfg.rms_norm_eps), ops.dtype(h));
-        if (spec) |sp| {
+        if (spec) |sp| if (sp.visits.len > 0) {
             // The newest rows' taps, side by side; a verify's wait for its accept.
             taps[sp.visits.len] = final;
             const from = if (sp.full != null or grouped) 0 else @max(0, run.rows - sp.keep);
@@ -486,7 +512,7 @@ pub const Model = struct {
                 if (sp.held.ctx != null) _ = mlx.mlx_array_free(sp.held);
                 sp.held = g.escape(try g.concat(parts[0 .. sp.visits.len + 1], 2));
             } else try sp.pushImpl(g, run.positions[0] + @as(u64, @intCast(from)), parts[0 .. sp.visits.len + 1], true, true, .{ .c = &c, .cfg = cfg });
-        }
+        };
         if (batched) final = try g.reshape(final, &.{ run.slots, 1, -1 });
         var res = try run.finish(g, &c, final, layers.Head, &w.head);
         if (cfg.usesRefCoda()) {
@@ -686,10 +712,12 @@ const Lane = struct {
     first: ops.Array = .{},
     proposed: ops.Array = .{},
     want: ?Want = null,
+    /// The lane's drafts come from the pass-1 self-draft (`loopSpecDrafts`), not a drafter.
+    ls: bool = false,
 };
 
 /// A lane's call on the drafter: `t1`'s normed embedding, the drafts it may make, the law to draw them from.
-const Want = struct { anchor: ops.Array, cap: u32, law: ?draft.Drafter.Law, round_ms: []const f32, stops: []const u32 };
+const Want = struct { anchor: ops.Array, cap: u32, law: ?draft.Drafter.Law, round_ms: []const f32, stops: []const u32, suppress: abi.Array = .{} };
 
 /// A round's open verify (or its plain step) of one slot or several: the trunk read each slot's `t1` and the drafts the
 /// drafter was sure of as ONE forward that appends nothing, `rows` rows a slot (the shorter blocks padded), its graph
@@ -759,6 +787,13 @@ fn draftLane(m: *Loaded, o: *Opened, lane: *Lane, f: *const abi.Forward) !void {
             lane.drafts += 1;
         }
         if (lane.drafts > 0) lane.proposed = try g.fromSlice(i32, ids[0..lane.drafts], &.{@intCast(lane.drafts)});
+    } else if (cap > 0 and m.ls_cfg != null) {
+        // The pass-1 self-draft reads the caches, not the tap ring: a frozen slot skips and cools.
+        const s = sp.?;
+        if (s.lsFrozen()) s.lsCool() else {
+            lane.want = .{ .anchor = .{}, .cap = cap, .law = law, .round_ms = round_ms, .stops = stops, .suppress = f.suppress_mask };
+            lane.ls = true;
+        }
     } else if (cap > 0 and context > 0) {
         const pos = [_]u32{position};
         const r: run_mod.Run = .{ .mode = .verify, .rows = 1, .positions = &pos, .caches = f.caches.slice(), .cache_ops = f.cache_ops };
@@ -781,6 +816,7 @@ fn draftWanted(m: *Loaded, o: *Opened) !void {
         n += 1;
     };
     if (n == 0) return;
+    if (m.ls_cfg != null) return loopSpecDrafts(m, o, asking[0..n]);
     if (m.drafter2) |d2| {
         var batched = n > 1;
         for (asking[0..n]) |lane| batched = batched and lane.want.?.law != null;
@@ -890,6 +926,88 @@ fn adoptDrafted(g: *ops.Graph, sp: *Spec, lane: *Lane, drafted: draft.Drafter.Bl
     return g.sliceAxis(drafted.tokens, 0, 0, @intCast(lane.drafts));
 }
 
+/// The pass-1 pick whose own probability falls below this stops a draft chain: deeper passes would
+/// only spend a verify row on noise.
+const ls_sure_floor: f32 = 0.02;
+
+/// Each lane's pass-1 self-draft: the truncated trunk (`ls_cfg`, the prelude and one core pass,
+/// `loop_top_k` experts) run as a growing open chain — rows read the caches without appending and
+/// attend the drafts before them — its last row's law proposing the next row. An argmax chain ends
+/// where its pick repeats the row before it (the pass-1 stream's fixed point) or goes quiet
+/// (`ls_sure_floor`); a drawn chain rides the GPU like `adoptDrafted` and ends at its cap.
+fn loopSpecDrafts(m: *Loaded, o: *Opened, asking: []*Lane) !void {
+    var dw = m.base.weights;
+    dw.body.cfg = m.ls_cfg.?;
+    const sp = m.base.weights.spec.?;
+    const opens = try gpa.alloc(kernels.Open, dw.body.cfg.cacheEntries());
+    defer gpa.free(opens);
+    var feed: [abi.max_round_tokens]i32 = undefined;
+    var toks: [abi.max_round_tokens]i32 = undefined;
+    var law_rows: [rounds.MAX_DRAFTS]ops.Array = undefined;
+    var drawn_ids: [rounds.MAX_DRAFTS]ops.Array = undefined;
+    for (asking) |lane| {
+        sp.select(lane.slot);
+        const want = lane.want.?;
+        const pos = [_]u32{lane.position};
+        const cache = [_]abi.Handle{lane.cache.?};
+        feed[0] = @intCast(lane.ids[0]);
+        var ids = try o.g.reshape(lane.first, &.{ 1, 1 });
+        var n: u32 = 0;
+        while (n < want.cap and n < rounds.MAX_DRAFTS) {
+            @memset(opens, .{ .g = o.g });
+            sp.opens = opens;
+            const out = Model.forward(&dw, &m.base.shared, o.g, ids, .{
+                .mode = .verify,
+                .rows = @intCast(n + 1),
+                .positions = &pos,
+                .caches = &cache,
+                .cache_ops = o.cache_ops,
+                .logits = .last_row,
+                .pipeline_every = pipeline_layers,
+            }) catch |e| {
+                sp.opens = null;
+                return e;
+            };
+            sp.opens = null;
+            const logits = out.logits;
+            if (want.law) |lw| {
+                const scaled = try o.g.mulScalar(try o.g.astype(logits, .float32), 1.0 / lw.temperature);
+                const key = try o.g.call(mlx.mlx_random_key, .{lw.seed +% @as(u64, n) *% 0x9E3779B97F4A7C15});
+                law_rows[n] = try o.g.softmax(scaled, -1, true);
+                const drawn = try o.g.astype(try o.g.call(mlx.mlx_random_categorical, .{ scaled, @as(c_int, -1), key }), .int32);
+                drawn_ids[n] = try o.g.reshape(drawn, &.{1});
+                ids = try o.g.concat(&.{ ids, try o.g.reshape(drawn, &.{ 1, 1 }) }, 1);
+                n += 1;
+                continue;
+            }
+            const picked = try picks(o.g, logits, want.suppress);
+            const prob = try o.g.takeAlong(try o.g.softmax(try o.g.astype(logits, .float32), -1, true), try o.g.reshape(picked, &.{ 1, 1 }), -1);
+            try ops.evalMany(&.{ picked, prob });
+            const tok = mlx.mlx_array_data_int32(picked) orelse return error.Inkling2DraftRound;
+            const sure = mlx.mlx_array_data_float32(prob) orelse return error.Inkling2DraftRound;
+            const prev: i32 = if (n == 0) feed[0] else toks[n - 1];
+            toks[n] = tok[0];
+            lane.sure[n] = sure[0];
+            n += 1;
+            feed[n] = tok[0];
+            if (tok[0] == prev or sure[0] < ls_sure_floor) break;
+            ids = try o.g.fromSlice(i32, feed[0 .. n + 1], &.{ 1, @intCast(n + 1) });
+        }
+        if (want.law != null) {
+            if (n == 0) continue;
+            lane.drafts = n;
+            lane.pending = try o.g.concat(drawn_ids[0..n], 0);
+            lane.law = try o.g.concat(law_rows[0..n], 0);
+            lane.proposed = lane.pending;
+        } else if (n > 0) {
+            lane.drafts = draftsToVerify(lane.sure[0..n], toks[0..n], want.stops, &sp.calib, want.round_ms);
+            for (0..lane.drafts) |k| lane.ids[1 + k] = @intCast(toks[k]);
+            lane.sure_n = lane.drafts;
+            lane.proposed = if (lane.drafts > 0) try o.g.fromSlice(i32, toks[0..lane.drafts], &.{@intCast(lane.drafts)}) else .{};
+        }
+    }
+}
+
 /// Drafts after each of `fs`' tokens (a slot each) and reads their blocks as one forward (or steps plainly): `fo.logits`
 /// are the rows', `rows` a slot.
 fn openGroup(m: *Loaded, fs: []const abi.Forward) !*Opened {
@@ -995,6 +1113,7 @@ fn commitLanes(m: *Loaded, o: *Opened, accepted: []const u32) !void {
         if (a > lane.drafts) return error.Inkling2DraftRound;
         sp.select(lane.slot);
         for (lane.sure[0..@min(lane.sure_n, a + 1)], 0..) |c, k| sp.calib.observe(c, k < a);
+        if (lane.ls) sp.lsObserve(lane.drafts, a);
         paths[i] = chain[0 .. 1 + a];
         slots[i] = lane.slot;
         positions[i] = lane.position;
@@ -1022,7 +1141,7 @@ fn keepPaths(m: *Loaded, g: *ops.Graph, opens: []const kernels.Open, held: ops.A
         total += 1;
         chains = chains and r == k;
     };
-    const taps = if (chains) held else try g.take(held, try g.fromSlice(i32, idx[0..total], &.{@intCast(total)}), 1);
+    const taps = if (held.ctx == null) held else if (chains) held else try g.take(held, try g.fromSlice(i32, idx[0..total], &.{@intCast(total)}), 1);
     var to_eval: [max_open + max_open * 2 * draft.max_layers]ops.Array = undefined;
     var n_eval: usize = 0;
     var contexts: [max_open]draft.ContextKv = undefined;
@@ -1031,14 +1150,16 @@ fn keepPaths(m: *Loaded, g: *ops.Graph, opens: []const kernels.Open, held: ops.A
     for (paths, slots, positions, 0..) |path, slot, position, i| {
         const from: c_int = if (chains) @intCast(i * rows) else at;
         const kept: c_int = @intCast(path.len);
-        const lane_taps = try g.sliceAxis(taps, 1, from, from + kept);
         sp.select(slot);
-        try sp.pushImpl(g, position, &.{lane_taps}, false, false, null);
-        to_eval[n_eval] = sp.ring;
-        n_eval += 1;
-        if (sp.full != null) {
-            contexts[i] = sp.context;
-            full_lanes[i] = .{ .cc = &contexts[i], .taps = lane_taps, .first = position };
+        if (taps.ctx != null) {
+            const lane_taps = try g.sliceAxis(taps, 1, from, from + kept);
+            try sp.pushImpl(g, position, &.{lane_taps}, false, false, null);
+            to_eval[n_eval] = sp.ring;
+            n_eval += 1;
+            if (sp.full != null) {
+                contexts[i] = sp.context;
+                full_lanes[i] = .{ .cc = &contexts[i], .taps = lane_taps, .first = position };
+            }
         }
         at += kept;
     }
@@ -1702,6 +1823,9 @@ pub const Loaded = struct {
     drafter: ?*draft.Drafter = null,
     /// The DFlash2 draft beside the pack, which serves in place of the bundled one.
     drafter2: ?*dflash2.Drafter = null,
+    /// The pass-1 self-draft's truncated trunk (`config.loopSpecCfg`), armed on a looped pack with
+    /// no drafter of its own under `MLX_SERVE_INKLING2_LOOPSPEC`.
+    ls_cfg: ?config.Config = null,
     /// A sampled round's verify, of one slot or a group, open until its finish.
     opened: ?*Opened = null,
     spec: Spec = .{ .visits = &.{}, .keep = 0 },
@@ -1718,6 +1842,7 @@ pub const Loaded = struct {
     fn blockWidth(m: *const Loaded) u32 {
         if (m.drafter2) |d| return d.cfg.block;
         if (m.drafter) |d| return d.cfg.block;
+        if (m.ls_cfg != null) return config.loop_block;
         return 0;
     }
 
@@ -2361,6 +2486,13 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
         if (dc.fullBytesPerToken() > 0) m.spec.full = d;
         m.base.weights.spec = &m.spec;
     };
+    // The pass-1 self-draft (LoopSpec, `MLX_SERVE_INKLING2_LOOPSPEC`): a looped pack with no drafter drafts
+    // from its own first pass under a truncated config — the verify machinery needs the fused kernels.
+    if (m.drafter == null and m.drafter2 == null and draftsOn(device.deviceGeneration().gen, config.fusedOn()) and config.loopSpecOn(c)) {
+        m.ls_cfg = config.loopSpecCfg(c);
+        m.base.weights.spec = &m.spec;
+        log.info("[inkling2] loopspec: pass-1 drafts, top_k={d} block={d}\n", .{ m.ls_cfg.?.top_k, config.loop_block });
+    }
     // The parse's quant block and cache namespace are freed with it; the forward reads none of them.
     m.base.weights.body.cfg.block_json = "{}";
     m.base.weights.body.cfg.cache_ns = "";
@@ -2974,4 +3106,54 @@ test "inkling2 plugin: kv_attn_auto_crossover declares 0 on NAX and host default
     const p: abi.Parsed = .{};
     const want: ?usize = if (device.naxAvailable()) 0 else null;
     try std.testing.expectEqual(want, table.cache.kvAttnAutoCrossover(&p));
+}
+
+// Bar: the self-draft ledger freezes a slot the deeper passes keep refusing, a skipped round decays it, and a thawed
+// slot's state survives the park/swap a batch puts it through; `blockWidth`/`draftActive` answer the native claim.
+test "inkling2 loopspec: the guard freezes a refused lane and a cold round re-arms it" {
+    var sp: Spec = .{ .visits = &.{}, .keep = 0 };
+    defer sp.deinit();
+    sp.select(7);
+    try std.testing.expect(!sp.lsFrozen());
+    // Four rounds offering four drafts that the verify never keeps freeze the lane.
+    for (0..4) |_| sp.lsObserve(4, 0);
+    try std.testing.expect(sp.lsFrozen());
+    // A quarter of the drafts landing lifts the lane back out.
+    for (0..3) |_| sp.lsObserve(4, 1);
+    try std.testing.expect(!sp.lsFrozen());
+    // A refused run freezes it again.
+    for (0..8) |_| sp.lsObserve(4, 0);
+    try std.testing.expect(sp.lsFrozen());
+    // Skipped rounds decay the ledger until the lane probes again.
+    var cooled = false;
+    for (0..200) |_| {
+        sp.lsCool();
+        if (!sp.lsFrozen()) {
+            cooled = true;
+            break;
+        }
+    }
+    try std.testing.expect(cooled);
+    // A lane that lands its drafts never freezes; a long refused run still does.
+    sp.release(7);
+    sp.select(7);
+    for (0..30) |_| sp.lsObserve(4, 3);
+    try std.testing.expect(!sp.lsFrozen());
+    for (0..60) |_| sp.lsObserve(4, 0);
+    try std.testing.expect(sp.lsFrozen());
+    // The ledger parks with the slot: drafting 7 again sees the counters it left.
+    sp.select(9);
+    try std.testing.expect(!sp.lsFrozen());
+    sp.select(7);
+    try std.testing.expect(sp.lsFrozen());
+
+    // A self-draft claims the loop_block width like a drafter's block does.
+    var m: Loaded = undefined;
+    m.drafter = null;
+    m.drafter2 = null;
+    m.ls_cfg = null;
+    try std.testing.expectEqual(@as(u32, 0), m.blockWidth());
+    m.ls_cfg = std.mem.zeroes(config.Config);
+    try std.testing.expectEqual(config.loop_block, m.blockWidth());
+    try std.testing.expect(draftActive(@ptrCast(&m)));
 }
