@@ -1688,6 +1688,7 @@ fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ab
         .adopt_len = if (ctx.prefill) ctx.adopt_len else 0,
         .adapter_id = ctx.adapter_id,
         .glp = ctx.glp,
+        .certified_k = ctx.certified_k,
     };
 }
 
@@ -2476,6 +2477,14 @@ fn batchAdapter(ctxs: []const *const ForwardCtx) u64 {
     return a;
 }
 
+/// The group-wide `certified_k`: the smallest row bound, 0 when any row's consumers read the full vocab (an
+/// unbounded row could draw a row another bound would prune, and the batch emits one logits tensor).
+fn batchBound(ctxs: []const *const ForwardCtx) u32 {
+    var k: u32 = std.math.maxInt(u32);
+    for (ctxs) |c| k = @min(k, c.certified_k);
+    return k;
+}
+
 pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ctxs: []const *ForwardCtx, rope_offsets: []const u32, hidden_rows: ?*?[]Array) ![]Array {
     const n = next_tokens.len;
     if (n > MAX_BATCH_ROWS) return error.PluginForwardUnsupported;
@@ -2513,6 +2522,7 @@ pub fn forwardBatched(xfm: *Transformer, b: *Bound, next_tokens: []const u32, ct
         .cache_ops = &cache_ops.ops,
         .ablation = try ablated.init(ctxs),
         .adapter_id = batchAdapter(ctxs),
+        .certified_k = batchBound(ctxs),
     };
     var out: abi.ForwardOut = .{};
     intree.enterBatch(ctxs);

@@ -421,6 +421,7 @@ pub const Slot = struct {
             .ablation = params.ablation,
             .adapter_id = params.adapter_id,
             .glp = params.glp,
+            .certified_k = params.sampling.certifiedLogitBound(params.logprobs_n),
         };
 
         return slot;

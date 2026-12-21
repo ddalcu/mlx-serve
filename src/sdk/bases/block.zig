@@ -92,6 +92,9 @@ pub const Ctx = struct {
     offload: ?*const abi.Offload = null,
     /// A verify whose rows form a draft tree (`Forward.tree`); null = a chain.
     tree: ?Tree = null,
+    /// The largest logit rank the forward's consumers observe (`Forward.certified_k`); the head screen emits -inf
+    /// for rows certified below it. 0 = unbounded.
+    certified_k: u32 = 0,
     /// Tensor-parallel collective context; inactive (`world_size == 1`) when standalone.
     tp: @import("tp.zig").Tp = .{},
 

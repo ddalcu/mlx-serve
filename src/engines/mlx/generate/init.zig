@@ -193,6 +193,8 @@ pub fn initWithOptions(
     // `&ctx` to every forward call below; the cache/moe/ssm fields
     // mutate in-place through their pointers.
     var ctx: ForwardCtx = options.ctx orelse xfm.defaultCtx();
+    // The default-ctx path (run/oneshot, no scheduler slot) stamps the bound a scheduler slot stamped at init.
+    if (options.ctx == null) ctx.certified_k = sampling.certifiedLogitBound(options.logprobs_n);
     // Release only a plugin slot this call allocated; caller-owned module slots stay alive for cancelled-prefill commit.
     const caller_plugin_slot = ctx.plugin_slot;
     errdefer if (ctx.plugin_slot != caller_plugin_slot) plugin_settle.release(xfm, &ctx);

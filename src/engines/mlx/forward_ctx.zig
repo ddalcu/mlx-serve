@@ -130,6 +130,9 @@ pub const ForwardCtx = struct {
     prompt_spans: []const u64 = &.{},
     ssm_cp_positions: []const u64 = &.{},
     cp_sink: ?*const CheckpointSink = null,
+    /// The largest logit rank this request's consumers observe (`SamplingParams.certifiedLogitBound`); stamped on
+    /// `Forward.certified_k` so the head screen may emit -inf for rows certified below it. 0 = unbounded.
+    certified_k: u32 = 0,
     /// The caches a native drafter's open verify commits through at its finish (`NativeDrafter.verify`).
     native_slot: CacheSlot = undefined,
     /// The position the open verify started from: its finish settles the caches from it, not from `cache.step`, which

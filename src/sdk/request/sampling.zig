@@ -80,6 +80,20 @@ pub const SamplingParams = struct {
         const think_stochastic = self.think_bound != null and (self.thinking_temperature orelse 0) >= 0.01;
         return self.seed != null or (self.temperature < 0.01 and !think_stochastic) or self.top_k == 1;
     }
+
+    /// The largest logit rank this request's consumers can observe (`Forward.certified_k`): `top_k` bounds the
+    /// draw shortlist at any temperature (the nucleus can't leave it), greedy reads rank 0, a top-N logprobs ask
+    /// rides along. 0 = unbounded: unbounded stochastic sampling (the nucleus reads every row) or a bias/penalty
+    /// that can reorder rows against the emitted logits (`logit_bias`, any token penalty: it lowers observed rows,
+    /// which can lift a pruned row into the draw).
+    pub fn certifiedLogitBound(self: SamplingParams, logprobs_n: u32) u32 {
+        if (self.logit_bias.len != 0 or self.penalized()) return 0;
+        const floor: u32 = @max(64, logprobs_n);
+        if (self.top_k >= 1) return @max(self.top_k, floor);
+        // Unbounded sampling keeps a row only while every phase is greedy.
+        const greedy = self.temperature < 0.01 and (self.thinking_temperature == null or self.think_bound == null or self.thinking_temperature.? < 0.01);
+        return if (greedy) floor else 0;
+    }
 };
 
 test "SamplingParams: phaseTemperature and repeats respect thinking_temperature" {
@@ -93,4 +107,27 @@ test "SamplingParams: phaseTemperature and repeats respect thinking_temperature"
     try testing.expect(!(SamplingParams{ .temperature = 0.0, .thinking_temperature = 0.9, .think_bound = &tb }).repeats());
     try testing.expect((SamplingParams{ .temperature = 0.0, .thinking_temperature = 0.9 }).repeats());
     try testing.expect((SamplingParams{ .temperature = 0.0, .thinking_temperature = 0.0, .think_bound = &tb }).repeats());
+}
+
+test "SamplingParams: certifiedLogitBound bounds only what the consumer reads" {
+    const testing = @import("std").testing;
+    const forced = [_]u32{11};
+    var tb = ThinkBound{ .budget = 100, .opener_id = 10, .closer_id = 11, .forced = &forced, .in_think = true };
+    // Greedy reads rank 0 (plus a logprobs ask); the floor keeps the screen's seeds a full dispatch.
+    try testing.expectEqual(@as(u32, 64), (SamplingParams{ .temperature = 0 }).certifiedLogitBound(0));
+    try testing.expectEqual(@as(u32, 96), (SamplingParams{ .temperature = 0 }).certifiedLogitBound(96));
+    // top_k bounds the draw at any temperature — the nucleus can't leave it.
+    try testing.expectEqual(@as(u32, 200), (SamplingParams{ .temperature = 0.7, .top_k = 200 }).certifiedLogitBound(0));
+    try testing.expectEqual(@as(u32, 64), (SamplingParams{ .temperature = 0.7, .top_k = 3 }).certifiedLogitBound(0));
+    // Unbounded stochastic sampling reads the full vocab; a think-phase temperature lift unbounds it too.
+    try testing.expectEqual(@as(u32, 0), (SamplingParams{ .temperature = 0.7 }).certifiedLogitBound(0));
+    try testing.expectEqual(@as(u32, 0), (SamplingParams{ .temperature = 0.0, .thinking_temperature = 0.9, .think_bound = &tb }).certifiedLogitBound(0));
+    try testing.expectEqual(@as(u32, 64), (SamplingParams{ .temperature = 0.0, .thinking_temperature = 0.0, .think_bound = &tb }).certifiedLogitBound(0));
+    // A bias/penalty arm can raise a pruned row into the draw — decline.
+    const bias = [_]Bias{.{ .token = 1, .bias = 0.5 }};
+    try testing.expectEqual(@as(u32, 0), (SamplingParams{ .temperature = 0, .logit_bias = &bias }).certifiedLogitBound(0));
+    try testing.expectEqual(@as(u32, 0), (SamplingParams{ .temperature = 0, .repeat_penalty = 0.9 }).certifiedLogitBound(0));
+    // A penalty > 1 lowers observed rows — a pruned row can be lifted into the draw all the same.
+    try testing.expectEqual(@as(u32, 0), (SamplingParams{ .temperature = 0, .repeat_penalty = 1.1 }).certifiedLogitBound(0));
+    try testing.expectEqual(@as(u32, 0), (SamplingParams{ .temperature = 0, .presence_penalty = 0.5 }).certifiedLogitBound(0));
 }

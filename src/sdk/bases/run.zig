@@ -57,6 +57,8 @@ pub const Run = struct {
     mrope: ?[2]Array = null,
     /// `Ctx.tree` (`Forward.tree`).
     tree: ?block.Tree = null,
+    /// `Ctx.certified_k` (`Forward.certified_k`).
+    certified_k: u32 = 0,
     /// Hand the residual to the GPU every this many layers (`Forward.pipeline_every`; 0 = never).
     pipeline_every: u32 = 0,
     /// Media rows spliced after the embedding at the placeholder ids, from row `media_offset` (`Forward.media`).
@@ -76,7 +78,7 @@ pub const Run = struct {
     stage: Stage = .whole,
 
     pub fn ctx(r: *const Run, g: *Graph, shared: *const block.Shared) Ctx {
-        return .{ .g = g, .mode = r.mode, .rows = r.rows, .slots = r.slots, .positions = r.positions, .caches = r.caches, .cache_ops = r.cache_ops, .shared = shared, .mask = r.mask, .mask_add = r.mask_add, .mask_add_global_only = r.mask_add_global_only, .bidirectional = r.bidirectional, .capture_spec = r.capture_spec, .mrope = r.mrope, .row_exact = r.row_exact, .offload = r.offload, .tree = r.tree, .tp = r.tp };
+        return .{ .g = g, .mode = r.mode, .rows = r.rows, .slots = r.slots, .positions = r.positions, .caches = r.caches, .cache_ops = r.cache_ops, .shared = shared, .mask = r.mask, .mask_add = r.mask_add, .mask_add_global_only = r.mask_add_global_only, .bidirectional = r.bidirectional, .capture_spec = r.capture_spec, .mrope = r.mrope, .row_exact = r.row_exact, .offload = r.offload, .tree = r.tree, .certified_k = r.certified_k, .tp = r.tp };
     }
 
     /// The embedded rows `h` with the media rows at their placeholders (a prompt chunk only, as the engine splices).
@@ -300,6 +302,7 @@ fn run(comptime Base: type, m: *Model(Base), f: *const abi.Forward, out: *abi.Fo
             .attn = .{ .depth = .{ .ctx = f.tree.depth.ctx }, .path = .{ .ctx = f.tree.path.ctx }, .max_depth = f.tree.max_depth },
         },
         .pipeline_every = f.pipeline_every,
+        .certified_k = if (f.size >= @offsetOf(abi.Forward, "certified_k") + @sizeOf(u32)) f.certified_k else 0,
         .prompt_checkpoints = promptCheckpoints(f),
         .tp = m.tp,
         .stage = stage,

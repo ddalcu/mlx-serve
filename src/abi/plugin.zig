@@ -889,6 +889,11 @@ pub const Forward = extern struct {
     /// The request named the model's `+glp` variant: steer with the GLP vector the load armed (`Caps.glp`); unset,
     /// the forward runs unsteered. Read it through `steered`: aligned past an older host's end, as `bidirectional` is.
     glp: bool align(8) = false,
+    /// The largest logit rank this forward's consumers can observe: the sampled token and up to `top_k`/top-N
+    /// logprob ranks (`sampling's certifiedLogitBound`; 0 = unbounded, every row's value is read). A head may emit
+    /// -inf for rows it can prove rank below it (the certified screen, `sdk/bases/blocks/head_screen.zig`). Read it
+    /// only when `size` reaches it.
+    certified_k: u32 align(8) = 0,
 
     pub fn maskAddGlobalOnly(f: *const Forward) bool {
         return f.size >= @offsetOf(Forward, "mask_add_global_only") + @sizeOf(bool) and f.mask_add_global_only;

@@ -1,10 +1,12 @@
 //! copied_from: sdk/blocks/linear/qmatmul.zig (`lmHeadProject`) and engines/mlx/forward/encoder_head.zig
 //! (`denseHead`, `embedProjection`). The output projections: the LM head and the embedding projection head.
 
+const std = @import("std");
 const ops = @import("../../../mlx/ops.zig");
 const block = @import("../block.zig");
 const Linear = @import("linear.zig").Linear;
 const row_exact = @import("row_exact.zig");
+const head_screen = @import("head_screen.zig");
 
 const Array = ops.Array;
 const Graph = ops.Graph;
@@ -32,6 +34,13 @@ pub const LmHead = struct {
 
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
         if (w.w.ctx == null) return error.LmHeadAbsent;
+        // A solo bounded decode row: rows provably below the observed rank emit -inf without their exact dot.
+        // A screen fault degrades to the plain head (its partial ops are dead graph work), never a failed request.
+        if (c.certified_k != 0 and c.mode == .decode and c.slots == 1 and c.rows == 1)
+            if (head_screen.forward(c.g, w, c.row_exact, x, c.certified_k) catch |e| blk: {
+                std.log.scoped(.head_screen).warn("screen fault ({s}); full head\n", .{@errorName(e)});
+                break :blk null;
+            }) |y| return y;
         if (w.s.ctx != null) return row_exact.linear(c.row_exact, c.g, w, x);
         return project(c.g, w, x);
     }

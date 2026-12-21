@@ -578,7 +578,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             // one attends over the previous ones' rows) and skips the lm_head,
             // which a real intermediate chunk never evaluates.
             ctx.skip_lm_head = prefill_rows;
-            log.info("[fwd-ubench] rows={d} capture={} prefill={}\n", .{ tok_slice.len, ctx.capture_ssm_seq, prefill_rows });
+            // diag decode-fwd-ubench-k=<certified_k>: stamp a consumer bound so the head screen engages.
+            if (env.get(.DECODE_FWD_UBENCH_K)) |k_raw| ctx.certified_k = std.fmt.parseInt(u32, std.mem.sliceTo(k_raw, 0), 10) catch 0;
+            log.info("[fwd-ubench] rows={d} capture={} prefill={} certified_k={d}\n", .{ tok_slice.len, ctx.capture_ssm_seq, prefill_rows, ctx.certified_k });
             // Warm: first forward pays kernel JIT + lazy weight materialization.
             for (0..3) |_| {
                 if (prefill_rows) try xfm_ptr.resetCache();
