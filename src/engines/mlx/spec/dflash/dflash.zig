@@ -622,6 +622,8 @@ pub const DEFAULT_DRAFT_HEAD_BITS: u32 = 0;
 pub const QUANT_GROUP: u32 = 64;
 /// Load-time affine width for selector codebooks when quantizing a dense pack (8-bit preserves edge ranking).
 pub const CODEBOOK_QUANT_BITS: u32 = 8;
+/// Load-time affine width for high-outlier DFlash2 projections (fc, dyn-conv kernel_projection, hidden_projection).
+pub const OUTLIER_QUANT_BITS: u32 = 8;
 
 /// A NAX chip (M5) drafts faster from a 4-bit assistant; M1-M4 keep 8-bit.
 pub fn defaultQuantBits(nax: bool) u32 {
@@ -1312,6 +1314,43 @@ fn ownWeightEither(w: *const Weights, key: []const u8, alt: []const u8) !mlx.mlx
     return ownWeight(w, alt);
 }
 
+/// Batches load-time affine quantization evals per layer so `loadDflashQuant` runs one
+/// GPU sync per layer instead of one per tensor, freeing raw BF16 handles on flush.
+const QuantBatch = struct {
+    vec: mlx.mlx_vector_array,
+    key_bufs: [16][256]u8 = undefined,
+    key_lens: [16]usize = undefined,
+    len: usize = 0,
+
+    fn init() QuantBatch {
+        return .{ .vec = mlx.mlx_vector_array_new() };
+    }
+
+    fn deinit(self: *QuantBatch) void {
+        _ = mlx.mlx_vector_array_free(self.vec);
+    }
+
+    fn record(self: *QuantBatch, w: *Weights, key: []const u8, q: *const DflashLinear) !void {
+        if (self.len == self.key_bufs.len) try self.flush(w);
+        q.appendEval(self.vec);
+        const n = @min(key.len, self.key_bufs[self.len].len);
+        @memcpy(self.key_bufs[self.len][0..n], key[0..n]);
+        self.key_lens[self.len] = n;
+        self.len += 1;
+    }
+
+    fn flush(self: *QuantBatch, w: *Weights) !void {
+        if (self.len == 0) return;
+        try mlx.check(mlx.mlx_eval(self.vec));
+        for (0..self.len) |i| {
+            w.replace(self.key_bufs[i][0..self.key_lens[i]], mlx.mlx_array_new());
+        }
+        self.len = 0;
+        _ = mlx.mlx_vector_array_free(self.vec);
+        self.vec = mlx.mlx_vector_array_new();
+    }
+};
+
 /// Load a selector codebook (`<prefix>` or `<prefix>.weight`), accepting pre-quantized affine
 /// packs (`<prefix>.scales` + `<prefix>.biases`) or dense float tables. Dense tables quantize to
 /// 8-bit affine when `quant_bits > 0` and `rank` divides a supported group size, freeing the BF16 source.
@@ -1321,6 +1360,18 @@ fn loadCodebook(
     which: []const u8,
     rank: u32,
     quant_bits: u32,
+    s: mlx.mlx_stream,
+) !Codebook {
+    return loadCodebookBatched(w, prefix, which, rank, quant_bits, null, s);
+}
+
+fn loadCodebookBatched(
+    w: *Weights,
+    prefix: []const u8,
+    which: []const u8,
+    rank: u32,
+    quant_bits: u32,
+    batch: ?*QuantBatch,
     s: mlx.mlx_stream,
 ) !Codebook {
     var sb: [256]u8 = undefined;
@@ -1379,12 +1430,17 @@ fn loadCodebook(
         if (quantGroupFor(rank)) |group| {
             var q = try quantizeDense(raw, CODEBOOK_QUANT_BITS, group, s);
             errdefer q.deinit();
-            const vec = mlx.mlx_vector_array_new();
-            defer _ = mlx.mlx_vector_array_free(vec);
-            q.appendEval(vec);
-            try mlx.check(mlx.mlx_eval(vec));
-            _ = mlx.mlx_array_free(raw);
-            w.replace(matched_key, mlx.mlx_array_new());
+            if (batch) |b| {
+                try b.record(w, matched_key, &q);
+                _ = mlx.mlx_array_free(raw);
+            } else {
+                const vec = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(vec);
+                q.appendEval(vec);
+                try mlx.check(mlx.mlx_eval(vec));
+                _ = mlx.mlx_array_free(raw);
+                w.replace(matched_key, mlx.mlx_array_new());
+            }
             return .{
                 .w = q.w,
                 .scales = q.scales,
@@ -1409,6 +1465,17 @@ fn loadLinear(
     prefix: []const u8,
     in_features: u32,
     bits: u32,
+    s: mlx.mlx_stream,
+) !DflashLinear {
+    return loadLinearBatched(w, prefix, in_features, bits, null, s);
+}
+
+fn loadLinearBatched(
+    w: *Weights,
+    prefix: []const u8,
+    in_features: u32,
+    bits: u32,
+    batch: ?*QuantBatch,
     s: mlx.mlx_stream,
 ) !DflashLinear {
     var key_buf: [256]u8 = undefined;
@@ -1445,13 +1512,17 @@ fn loadLinear(
         if (quantGroupFor(in_features)) |group| {
             var q = try quantizeDense(raw, bits, group, s);
             errdefer q.deinit();
-            // Materialize now and drop the map's handle, so the load peaks at
-            // one bf16 tensor, not the whole checkpoint.
-            const vec = mlx.mlx_vector_array_new();
-            defer _ = mlx.mlx_vector_array_free(vec);
-            q.appendEval(vec);
-            try mlx.check(mlx.mlx_eval(vec));
-            w.replace(wkey, mlx.mlx_array_new());
+            if (batch) |b| {
+                try b.record(w, wkey, &q);
+            } else {
+                // Materialize now and drop the map's handle, so the load peaks at
+                // one bf16 tensor, not the whole checkpoint.
+                const vec = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(vec);
+                q.appendEval(vec);
+                try mlx.check(mlx.mlx_eval(vec));
+                w.replace(wkey, mlx.mlx_array_new());
+            }
             return q;
         }
     }
@@ -1546,8 +1617,9 @@ pub fn loadDflashQuant(
     // Two encoder spellings in the wild: transformers assistants (muse) ship
     // `encoder.fc` + `encoder.output_norm_enc`, z-lab DFlash2 ships root
     // `fc` + `hidden_norm`. Same tensors, keyed on which one the file has.
+    const outlier_bits: u32 = if (bits > 0) @max(bits, OUTLIER_QUANT_BITS) else 0;
     const zlab_names = weights.get("fc.weight") != null;
-    var fc = try loadLinear(&weights, if (zlab_names) "fc" else "encoder.fc", fc_in, bits, s);
+    var fc = try loadLinear(&weights, if (zlab_names) "fc" else "encoder.fc", fc_in, outlier_bits, s);
     errdefer fc.deinit();
     const enc_norm = try ownWeight(&weights, if (zlab_names) "hidden_norm.weight" else "encoder.output_norm_enc.weight");
     errdefer _ = mlx.mlx_array_free(enc_norm);
@@ -1563,23 +1635,31 @@ pub fn loadDflashQuant(
     }
 
     var key_buf: [256]u8 = undefined;
+    var layer_batch = QuantBatch.init();
+    defer layer_batch.deinit();
     var li: u32 = 0;
     while (li < cfg.num_hidden_layers) : (li += 1) {
         layers[li] = .{
             .layer_type = cfg.layer_types[li],
             .input_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.input_layernorm.weight", .{li})),
             .post_attn_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.post_attention_layernorm.weight", .{li})),
-            .q = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.q_proj", .{li}), hidden, bits, s),
+            .q = try loadLinearBatched(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.q_proj", .{li}), hidden, bits, &layer_batch, s),
             .q_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.q_norm.weight", .{li})),
-            .k = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.k_proj", .{li}), hidden, bits, s),
+            .k = try loadLinearBatched(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.k_proj", .{li}), hidden, bits, &layer_batch, s),
             .k_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.k_norm.weight", .{li})),
-            .v = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.v_proj", .{li}), hidden, bits, s),
-            .o = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.o_proj", .{li}), q_out, bits, s),
-            .gate = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.gate_proj", .{li}), hidden, bits, s),
-            .up = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.up_proj", .{li}), hidden, bits, s),
-            .down = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.down_proj", .{li}), cfg.intermediate_size, bits, s),
+            .v = try loadLinearBatched(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.v_proj", .{li}), hidden, bits, &layer_batch, s),
+            .o = try loadLinearBatched(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.o_proj", .{li}), q_out, bits, &layer_batch, s),
+            .gate = try loadLinearBatched(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.gate_proj", .{li}), hidden, bits, &layer_batch, s),
+            .up = try loadLinearBatched(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.up_proj", .{li}), hidden, bits, &layer_batch, s),
+            .down = try loadLinearBatched(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.mlp.down_proj", .{li}), cfg.intermediate_size, bits, &layer_batch, s),
         };
         layers_inited += 1;
+        if (cfg.conv_kernel_size > 0) {
+            layers[li].attention_conv = try loadDynConv(&weights, li, "attention_conv", hidden, outlier_bits, &layer_batch, s);
+            layers[li].mlp_conv = try loadDynConv(&weights, li, "mlp_conv", hidden, outlier_bits, &layer_batch, s);
+        }
+        // One batched eval materializes all quantized linears in this layer and drops their BF16 handles before row fusion.
+        try layer_batch.flush(&weights);
         if (try DflashLinear.concatRows(&.{ &layers[li].q, &layers[li].k, &layers[li].v }, s)) |fused_qkv| {
             const q_rows = mlx.getShape(layers[li].q.w)[0];
             const k_rows = mlx.getShape(layers[li].k.w)[0];
@@ -1603,10 +1683,6 @@ pub fn loadDflashQuant(
             layers[li].gate = try layers[li].gate_up.?.sliceRows(0, g_rows, s);
             layers[li].up = try layers[li].gate_up.?.sliceRows(g_rows, g_rows + u_rows, s);
         }
-        if (cfg.conv_kernel_size > 0) {
-            layers[li].attention_conv = try loadDynConv(&weights, li, "attention_conv", hidden, bits, s);
-            layers[li].mlp_conv = try loadDynConv(&weights, li, "mlp_conv", hidden, bits, s);
-        }
         if (cfg.has_attn_sinks) {
             const sink = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.attention_sink_bias", .{li}));
             const sh = mlx.getShape(sink);
@@ -1622,11 +1698,15 @@ pub fn loadDflashQuant(
     var selector: ?Selector = null;
     errdefer if (selector) |*sel| sel.deinit();
     if (cfg.selector_rank > 0) {
-        var pred = try loadCodebook(&weights, "candidate_selector.predecessor_codebook", "predecessor", cfg.selector_rank, bits, s);
+        var sel_batch = QuantBatch.init();
+        defer sel_batch.deinit();
+        var pred = try loadCodebookBatched(&weights, "candidate_selector.predecessor_codebook", "predecessor", cfg.selector_rank, bits, &sel_batch, s);
         errdefer pred.deinit();
-        var succ = try loadCodebook(&weights, "candidate_selector.successor_codebook", "successor", cfg.selector_rank, bits, s);
+        var succ = try loadCodebookBatched(&weights, "candidate_selector.successor_codebook", "successor", cfg.selector_rank, bits, &sel_batch, s);
         errdefer succ.deinit();
-        const hp = try loadLinear(&weights, "candidate_selector.hidden_projection", hidden, bits, s);
+        var hp = try loadLinearBatched(&weights, "candidate_selector.hidden_projection", hidden, outlier_bits, &sel_batch, s);
+        errdefer hp.deinit();
+        try sel_batch.flush(&weights);
         selector = .{ .pred_codebook = pred, .succ_codebook = succ, .hidden_projection = hp };
     }
 
@@ -1682,7 +1762,12 @@ pub fn loadDflashQuant(
     // instead of leaving them in MLX's buffer pool.
     _ = mlx.mlx_clear_cache();
 
-    if (fc.isQuantized()) {
+    const trunk_lin = if (layers.len > 0) &layers[0].q else &fc;
+    if (trunk_lin.isQuantized()) {
+        log.info("[dflash] loaded {d} layers, hidden={d}, block_size={d}, targets={any}, weights={d}-bit/gs{d} (fc={d}-bit)\n", .{
+            cfg.num_hidden_layers, cfg.hidden_size, cfg.block_size, cfg.target_layer_ids, trunk_lin.bits, trunk_lin.group_size, fc.bits,
+        });
+    } else if (fc.isQuantized()) {
         log.info("[dflash] loaded {d} layers, hidden={d}, block_size={d}, targets={any}, weights={d}-bit/gs{d}\n", .{
             cfg.num_hidden_layers, cfg.hidden_size, cfg.block_size, cfg.target_layer_ids, fc.bits, fc.group_size,
         });
@@ -1729,6 +1814,7 @@ fn loadDynConv(
     comptime which: []const u8,
     hidden: u32,
     bits: u32,
+    batch: ?*QuantBatch,
     s: mlx.mlx_stream,
 ) !DynConv {
     var key_buf: [256]u8 = undefined;
@@ -1738,7 +1824,7 @@ fn loadDynConv(
     errdefer _ = mlx.mlx_array_free(base0);
     const base1 = try baseKernelHalf(base, 1, s);
     errdefer _ = mlx.mlx_array_free(base1);
-    const proj = try loadLinear(w, try std.fmt.bufPrint(&key_buf, "layers.{d}." ++ which ++ ".kernel_projection", .{li}), hidden, bits, s);
+    const proj = try loadLinearBatched(w, try std.fmt.bufPrint(&key_buf, "layers.{d}." ++ which ++ ".kernel_projection", .{li}), hidden, bits, batch, s);
     return .{ .base_kernel = base, .base0 = base0, .base1 = base1, .kernel_projection = proj };
 }
 
@@ -6841,4 +6927,88 @@ test "dflash2: SWA mask cache invalidates when block width or context length cha
     const h4 = try forwardBlock(&m, &ctx, n_short, ctx_len);
     defer _ = mlx.mlx_array_free(h4);
     try testing.expect(ctx.swa_mask_hits > hits_before_resize);
+}
+
+test "dflash: loadLinearBatched matches immediate loadLinear bit-for-bit and releases raw weights" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+
+    var w_imm = Weights.init(allocator);
+    defer w_imm.deinit();
+    var w_bat = Weights.init(allocator);
+    defer w_bat.deinit();
+
+    const a_arr = try TinyFix.bf16Arr(64, 128, 811, s);
+    defer _ = mlx.mlx_array_free(a_arr);
+    const b_arr = try TinyFix.bf16Arr(64, 128, 812, s);
+    defer _ = mlx.mlx_array_free(b_arr);
+    inline for (.{ .{ "p0.weight", a_arr }, .{ "p1.weight", b_arr } }) |kv| {
+        var c1 = mlx.mlx_array_new();
+        var c2 = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&c1, kv[1]));
+        try mlx.check(mlx.mlx_array_set(&c2, kv[1]));
+        try w_imm.map.put(try allocator.dupe(u8, kv[0]), c1);
+        try w_bat.map.put(try allocator.dupe(u8, kv[0]), c2);
+    }
+
+    var imm0 = try loadLinear(&w_imm, "p0", 128, 4, s);
+    defer imm0.deinit();
+    var imm1 = try loadLinear(&w_imm, "p1", 128, 4, s);
+    defer imm1.deinit();
+
+    var batch = QuantBatch.init();
+    defer batch.deinit();
+    var bat0 = try loadLinearBatched(&w_bat, "p0", 128, 4, &batch, s);
+    defer bat0.deinit();
+    var bat1 = try loadLinearBatched(&w_bat, "p1", 128, 4, &batch, s);
+    defer bat1.deinit();
+    try testing.expectEqual(@as(usize, 2), batch.len);
+    try batch.flush(&w_bat);
+    try testing.expectEqual(@as(usize, 0), batch.len);
+    try testing.expect(w_bat.get("p0.weight").?.ctx == null);
+    try testing.expect(w_bat.get("p1.weight").?.ctx == null);
+
+    inline for (.{ .{ &imm0, &bat0 }, .{ &imm1, &bat1 } }) |pair| {
+        inline for (.{ .{ pair[0].w, pair[1].w }, .{ pair[0].scales, pair[1].scales }, .{ pair[0].biases, pair[1].biases } }) |arrs| {
+            var eq = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(eq);
+            try mlx.check(mlx.mlx_array_equal(&eq, arrs[0], arrs[1], false, s));
+            try mlx.check(mlx.mlx_array_eval(eq));
+            var ok = false;
+            try mlx.check(mlx.mlx_array_item_bool(&ok, eq));
+            try testing.expect(ok);
+        }
+    }
+}
+
+test "dflash2: load-time quantization protects outlier projections at 8-bit while keeping attn/mlp at 4-bit" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var pbuf: [512]u8 = undefined;
+    const dir_path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    try TinyFix.writeAssistant2(io, tmp.dir, dir_path, s, false);
+
+    var m = try loadDflashQuant(io, allocator, s, dir_path, 4);
+    defer m.deinit();
+
+    // High-outlier projections (fc, dyn-conv kernel_projection, selector hidden_projection) stay at 8-bit.
+    try testing.expectEqual(@as(u32, OUTLIER_QUANT_BITS), m.fc.bits);
+    try testing.expectEqual(@as(u32, OUTLIER_QUANT_BITS), m.selector.?.hidden_projection.bits);
+    for (m.layers) |*lw| {
+        try testing.expectEqual(@as(u32, 4), lw.q.bits);
+        try testing.expectEqual(@as(u32, 4), lw.k.bits);
+        try testing.expectEqual(@as(u32, 4), lw.v.bits);
+        try testing.expectEqual(@as(u32, 4), lw.o.bits);
+        try testing.expectEqual(@as(u32, 4), lw.gate.bits);
+        try testing.expectEqual(@as(u32, 4), lw.up.bits);
+        try testing.expectEqual(@as(u32, 4), lw.down.bits);
+        try testing.expectEqual(@as(u32, OUTLIER_QUANT_BITS), lw.attention_conv.?.kernel_projection.bits);
+        try testing.expectEqual(@as(u32, OUTLIER_QUANT_BITS), lw.mlp_conv.?.kernel_projection.bits);
+    }
 }
