@@ -4969,7 +4969,7 @@ fn slotPrefill(sc: *Scope, m: *const Dsv41Model, sl: *const Slots, x: A, wts: A,
         const e = &sl.banks[c.b].?;
         const xr = try sc.op2(mlx.mlx_floor_divide, c.pairs, kk);
         o.* = if (c.sorted)
-            try sc.concat(&.{ try sortedBank(sc, x3, xr, &e.gate, c.rows), try sortedBank(sc, x3, xr, &e.up, c.rows) }, -1)
+            try sc.concat(&.{ try sortedBank(sc, m, x3, xr, &e.gate, c.rows), try sortedBank(sc, m, x3, xr, &e.up, c.rows) }, -1)
         else blk: {
             const xs = try sc.take(x3, xr, 0);
             break :blk try sc.concat(&.{ try gatherMm(sc, xs, &e.gate, none, c.rows, false), try gatherMm(sc, xs, &e.up, none, c.rows, false) }, -1);
@@ -4982,7 +4982,7 @@ fn slotPrefill(sc: *Scope, m: *const Dsv41Model, sl: *const Slots, x: A, wts: A,
     for (calls.items, parts) |c, *o| {
         const e = &sl.banks[c.b].?;
         const xs = try sc.take(act, c.pairs, 0);
-        o.* = if (c.sorted) try sortedBank(sc, xs, null, &e.down, c.rows) else try gatherMm(sc, xs, &e.down, none, c.rows, false);
+        o.* = if (c.sorted) try sortedBank(sc, m, xs, null, &e.down, c.rows) else try gatherMm(sc, xs, &e.down, none, c.rows, false);
     }
     const dn = try sc.take(try sc.concat(parts, 0), inv_a, 0);
     var ar = mlx.mlx_array_new();
@@ -5079,16 +5079,27 @@ fn ggufGateUp(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x3: A, rows: 
     return try sc.reshape(try sc.keep(a), &.{ ci(dim(sidx, 0)), 1, ci(dim(e.gate.w, 1)) });
 }
 
-fn sortedBank(sc: *Scope, x: A, row_map: ?A, b: *const Bank, idx: A) !A {
-    if (verify_qmm_nax.verifyQmmNaxAvailable() and b.s.ctx != null and (b.qp.mode == .affine or b.qp.mode.isFp4())) {
+fn sortedBank(sc: *Scope, m: *const Dsv41Model, x: A, row_map: ?A, b: *const Bank, idx: A) !A {
+    const nax_ok = verify_qmm_nax.verifyQmmNaxAvailable() and (b.qp.mode == .affine or b.qp.mode.isFp4());
+    if (nax_ok) if (b.packed_s) |ps| {
+        const pk: gather_nax.PackedScales = .{ .codes = ps.codes, .raw = ps.raw, .meta = ps.meta, .n_direct = ps.n_direct, .n_raw = ps.n_raw };
         const nax = if (row_map) |map|
-            try gather_nax.sortedGatherMappedPrompt(x, map, b.w, b.s, b.b, idx, b.qp.bits, b.qp.group_size, b.qp.mode.isFp4(), true, sc.s)
+            try gather_nax.sortedGatherMappedPackedPrompt(x, map, b.w, pk, idx, true, sc.s)
         else
-            try gather_nax.sortedGatherPrompt(x, b.w, b.s, b.b, idx, b.qp.bits, b.qp.group_size, b.qp.mode.isFp4(), true, sc.s);
+            try gather_nax.sortedGatherPackedPrompt(x, b.w, pk, idx, true, sc.s);
+        if (nax) |y| return sc.keep(y);
+    };
+    const mb = try materializeScales(m, b, sc.s);
+    defer mb.deinit();
+    if (nax_ok and mb.bank.s.ctx != null) {
+        const nax = if (row_map) |map|
+            try gather_nax.sortedGatherMappedPrompt(x, map, mb.bank.w, mb.bank.s, mb.bank.b, idx, mb.bank.qp.bits, mb.bank.qp.group_size, mb.bank.qp.mode.isFp4(), true, sc.s)
+        else
+            try gather_nax.sortedGatherPrompt(x, mb.bank.w, mb.bank.s, mb.bank.b, idx, mb.bank.qp.bits, mb.bank.qp.group_size, mb.bank.qp.mode.isFp4(), true, sc.s);
         if (nax) |y| return sc.keep(y);
     }
     const xs = if (row_map) |map| try sc.take(x, map, 0) else x;
-    return gatherMm(sc, xs, b, none, idx, true);
+    return gatherMm(sc, xs, &mb.bank, none, idx, true);
 }
 
 pub const Tmpl = struct { name: [*:0]const u8, v: c_int };
@@ -5152,18 +5163,15 @@ fn routedPrefill(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x3: A, row
     const dt = mlx.mlx_array_dtype(x3);
     const act = (try gateUpPaired(sc, m, e, x3, rows, sidx, w_sorted)) orelse blk: {
         if (try ggufGateUp(sc, m, e, x3, rows, sidx, w_sorted)) |a| break :blk a;
-        const y = if (e.gu) |*gu| blk2: {
-            const mg = try materializeScales(m, gu, sc.s);
-            defer mg.deinit();
-            break :blk2 try sortedBank(sc, x3, rows, &mg.bank, sidx);
-        } else try sc.concat(&.{ try sortedBank(sc, x3, rows, &e.gate, sidx), try sortedBank(sc, x3, rows, &e.up, sidx) }, -1); // [n, 1, 2 inter]
+        const y = if (e.gu) |*gu|
+            try sortedBank(sc, m, x3, rows, gu, sidx)
+        else
+            try sc.concat(&.{ try sortedBank(sc, m, x3, rows, &e.gate, sidx), try sortedBank(sc, m, x3, rows, &e.up, sidx) }, -1); // [n, 1, 2 inter]
         const inter = dim(y, -1) / 2;
         const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.dsv4_swiglu_limit}, &[_]c_int{1}, 1, .float32));
         break :blk try flatKernel(sc, m.moe_act_kernel, &.{ try sc.reshape(y, &.{ ci(n), ci(2 * inter) }), w_sorted, lim }, &.{ ci(n), 1, ci(inter) }, dt, n * inter, &.{.{ .name = "N", .v = ci(inter) }});
     };
-    const md = try materializeScales(m, &e.down, sc.s);
-    defer md.deinit();
-    return sortedBank(sc, act, null, &md.bank, sidx);
+    return sortedBank(sc, m, act, null, &e.down, sidx);
 }
 
 pub const Routes = struct { idx: A, wts: A };
@@ -13103,6 +13111,95 @@ test "dsv41 pack_scales: malformed MXFP4 bank expert count is rejected" {
     // Bar: packBankScales rejects expert axes that disagree with n_experts.
     var bank: Bank = .{ .w = w_arr, .s = s_arr, .qp = .{ .mode = .mxfp4, .bits = 4, .group_size = 32 } };
     try testing.expectError(error.InvalidExpertBankShape, packBankScales(&m, &w_map, &bank, 4));
+}
+
+test "dsv41 pack_scales: sortedBank uses packed NAX in-place without materializing and falls back cleanly" {
+    // Bar: sortedBank runs packed MXFP4 on NAX with unpack kernel disabled and falls back via materializeScales when packed NAX declines.
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var sc = Scope.init(testing.allocator, s);
+    defer sc.deinit();
+    var m: Dsv41Model = undefined;
+    m.gpa = testing.allocator;
+    m.s = s;
+    m.act = .bfloat16;
+    m.owned = .empty;
+    m.e8m0_unpack_kernel = try e8m0_pack.buildUnpack();
+    defer {
+        if (m.e8m0_unpack_kernel.ctx != null) _ = mlx.mlx_fast_metal_kernel_free(m.e8m0_unpack_kernel);
+        for (m.owned.items) |x| _ = mlx.mlx_array_free(x);
+        m.owned.deinit(testing.allocator);
+    }
+    const cases = [_]struct { ne: usize, tokens: usize, forbid_unpack: bool }{
+        .{ .ne = 4, .tokens = 12, .forbid_unpack = false }, // E < 8 declines packed NAX -> materializes & matches raw
+        .{ .ne = 16, .tokens = 32, .forbid_unpack = true }, // NAX runs in-place without materializeScales
+    };
+    for (cases) |c| {
+        if (c.forbid_unpack and !verify_qmm_nax.verifyQmmNaxAvailable()) continue;
+        const n_rows: usize = 64;
+        const k: usize = 128;
+        const k_g: usize = k / 32;
+        const rows: usize = c.tokens * 2;
+        const w_len = c.ne * n_rows * (k / 8);
+        const w_host = try testing.allocator.alloc(u32, w_len);
+        defer testing.allocator.free(w_host);
+        for (w_host, 0..) |*v, i| v.* = @truncate(i *% 0x9e37_79b9 +% 0x1357_2468);
+        const s_host = try testing.allocator.alloc(u8, c.ne * n_rows * k_g);
+        defer testing.allocator.free(s_host);
+        for (0..c.ne) |e| {
+            const sl = s_host[e * n_rows * k_g ..][0 .. n_rows * k_g];
+            if (e % 4 != 3) {
+                const base: u8 = @intCast(122 + (e * 3) % 10);
+                for (sl, 0..) |*v, i| v.* = base + @as(u8, @intCast((e + i) & 3));
+            } else {
+                for (sl, 0..) |*v, i| v.* = @intCast(116 + (i * 5 + e) % 18);
+            }
+        }
+        const x_host = try testing.allocator.alloc(u16, c.tokens * k);
+        defer testing.allocator.free(x_host);
+        for (x_host, 0..) |*v, i| v.* = @bitCast(@as(u16, @truncate(@as(u32, @bitCast(@as(f32, @floatFromInt(@as(i32, @intCast(i % 17)) - 8)) * 0.125)) >> 16)));
+        const ids_host = try testing.allocator.alloc(u32, rows);
+        defer testing.allocator.free(ids_host);
+        const map_host = try testing.allocator.alloc(u32, rows);
+        defer testing.allocator.free(map_host);
+        for (0..rows) |i| {
+            ids_host[i] = @intCast((i * c.ne) / rows);
+            map_host[i] = @intCast(i % c.tokens);
+        }
+        const w_arr = try sc.keep(mlx.mlx_array_new_data(w_host.ptr, &[_]c_int{ ci(c.ne), ci(n_rows), ci(k / 8) }, 3, .uint32));
+        const s_arr = try sc.keep(mlx.mlx_array_new_data(s_host.ptr, &[_]c_int{ ci(c.ne), ci(n_rows), ci(k_g) }, 3, .uint8));
+        const x_tok = try sc.keep(mlx.mlx_array_new_data(x_host.ptr, &[_]c_int{ ci(c.tokens), 1, ci(k) }, 3, .bfloat16));
+        const ids = try sc.keep(mlx.mlx_array_new_data(ids_host.ptr, &[_]c_int{ci(rows)}, 1, .uint32));
+        const row_map = try sc.keep(mlx.mlx_array_new_data(map_host.ptr, &[_]c_int{ci(rows)}, 1, .uint32));
+        const x_rep = try sc.take(x_tok, row_map, 0);
+
+        const raw_bank: Bank = .{ .w = w_arr, .s = s_arr, .qp = .{ .mode = .mxfp4, .bits = 4, .group_size = 32 } };
+        const ps = (try e8m0_pack.packArray(testing.allocator, s_arr, s, false)) orelse return error.PackFailed;
+        defer ps.free();
+        const pk_bank: Bank = .{ .w = w_arr, .s = none, .packed_s = ps, .qp = raw_bank.qp };
+
+        const saved_kern = m.e8m0_unpack_kernel;
+        defer m.e8m0_unpack_kernel = saved_kern;
+        if (c.forbid_unpack) m.e8m0_unpack_kernel = .{ .ctx = null };
+
+        for ([_]?A{ null, row_map }) |rm| {
+            const xi = if (rm != null) x_tok else x_rep;
+            const raw_out = try sortedBank(&sc, &m, xi, rm, &raw_bank, ids);
+            const pk_out = try sortedBank(&sc, &m, xi, rm, &pk_bank, ids);
+            var u_ref = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(u_ref);
+            var u_got = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(u_got);
+            try mlx.check(mlx.mlx_view(&u_ref, raw_out, .uint16, s));
+            try mlx.check(mlx.mlx_view(&u_got, pk_out, .uint16, s));
+            var eq = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(eq);
+            try mlx.check(mlx.mlx_array_equal(&eq, u_ref, u_got, false, s));
+            var same = false;
+            try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+            try testing.expect(same);
+        }
+    }
 }
 
 test "dsv41 vocab head: each tensor rank takes ceil(vocab / size) rows, the last rank what remains" {
