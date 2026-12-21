@@ -21,7 +21,6 @@ const Planner = @import("../spec/mtp_groups.zig").Planner;
 const plannerShape = @import("../spec/mtp_groups.zig").plannerShape;
 const tickPriceable = @import("../spec/mtp_groups.zig").tickPriceable;
 const plannerOutputClock = @import("../spec/wiring.zig").plannerOutputClock;
-const applyPenaltiesCounted = @import("../sampling/filters.zig").applyPenaltiesCounted;
 
 pub fn runBatchedDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     var inner_err: ?anyerror = null;
@@ -231,16 +230,7 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     for (batch, 0..) |slot, i| {
         const gen = &slot.legacy_gen.?;
         sample_params[i] = gen.sampling;
-        sample_rows[i] = logits_arr[i];
-        if (!committed[i] or !gen.sampling.penalized() or gen.generated_ids.items.len == 0) continue;
-        pen_rows[i] = mlx.mlx_array_new();
-        if (applyPenaltiesCounted(&pen_rows[i], logits_arr[i], gen.generated_ids.items, gen.sampling, &gen.penalty_counts, xfm_ptr.s)) |_| {
-            sample_rows[i] = pen_rows[i];
-        } else |err| {
-            _ = mlx.mlx_array_free(pen_rows[i]);
-            pen_rows[i] = .{ .ctx = null };
-            log.warn("[sampling] repeat penalty failed ({s}); this draw is unpenalized\n", .{@errorName(err)});
-        }
+        sample_rows[i] = if (committed[i]) gen.penalizedLogits(&pen_rows[i], logits_arr[i]) else logits_arr[i];
     }
     if (live_n > 0) {
         try generate_mod.sampleRows(sample_ids[0..live_n], sample_rows[0..live_n], sample_params[0..live_n], xfm_ptr.s);

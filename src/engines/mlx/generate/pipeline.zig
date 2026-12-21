@@ -81,6 +81,20 @@ pub fn noteSampleDraw(self: *Generator) void {
     self.sampling.draw +%= 1;
 }
 
+/// `logits` penalized from this request's history into `pen` (the caller frees it), or `logits` itself when the
+/// request is unpenalized or the penalty fails: a failed penalty costs one unpenalized draw, not the request.
+pub fn penalizedLogits(self: *Generator, pen: *mlx.mlx_array, logits: mlx.mlx_array) mlx.mlx_array {
+    if (!self.sampling.penalized() or self.generated_ids.items.len == 0) return logits;
+    pen.* = mlx.mlx_array_new();
+    applyPenaltiesCounted(pen, logits, self.generated_ids.items, self.sampling, &self.penalty_counts, self.xfm.s) catch |err| {
+        _ = mlx.mlx_array_free(pen.*);
+        pen.* = .{ .ctx = null };
+        log.warn("[sampling] repeat penalty failed ({s}); this draw is unpenalized\n", .{@errorName(err)});
+        return logits;
+    };
+    return pen.*;
+}
+
 /// The ONE lazy sampler for a slot's own draws: advances the seed draw index.
 pub fn sampleLazy(self: *Generator, logits: mlx.mlx_array) mlx.mlx_array {
     defer self.noteSampleDraw();
@@ -88,17 +102,7 @@ pub fn sampleLazy(self: *Generator, logits: mlx.mlx_array) mlx.mlx_array {
     defer if (pen.ctx != null) {
         _ = mlx.mlx_array_free(pen);
     };
-    const effective = if (self.sampling.penalized() and self.generated_ids.items.len > 0) blk: {
-        pen = mlx.mlx_array_new();
-        if (applyPenaltiesCounted(&pen, logits, self.generated_ids.items, self.sampling, &self.penalty_counts, self.xfm.s)) |_| {
-            break :blk pen;
-        } else |err| {
-            _ = mlx.mlx_array_free(pen);
-            pen = .{ .ctx = null };
-            log.warn("[sampling] repeat penalty failed ({s}); this draw is unpenalized\n", .{@errorName(err)});
-            break :blk logits;
-        }
-    } else logits;
+    const effective = self.penalizedLogits(&pen, logits);
     if (self.has_pending_token) if (self.pipelinedPhaseSplit()) |split| {
         return sampleTokenLazySplit(effective, self.sampling, split.alt_temp, self.pending_token, split.trigger_id, self.xfm.s);
     };
