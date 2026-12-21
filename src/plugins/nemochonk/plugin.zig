@@ -208,6 +208,11 @@ pub const DebugTrace = struct {
     streams: []Array = &.{},
 };
 
+pub const LayerCapture = struct {
+    ids: []const u32 = &.{},
+    out: []abi.Array = &.{},
+};
+
 /// Share projections across slots, keeping recurrence and attention history private.
 pub fn forwardRows(
     sc: *Scope,
@@ -220,6 +225,23 @@ pub fn forwardRows(
     media: Array,
     media_offset: u32,
     capture_verify: bool,
+    trace: ?*DebugTrace,
+) !Array {
+    return forwardRowsWithCapture(sc, m, ids, ops, caches, positions, eval_every, media, media_offset, capture_verify, .{}, trace);
+}
+
+pub fn forwardRowsWithCapture(
+    sc: *Scope,
+    m: *const Model,
+    ids: Array,
+    ops: *const abi.CacheOps,
+    caches: []const abi.Handle,
+    positions: []const u32,
+    eval_every: u32,
+    media: Array,
+    media_offset: u32,
+    capture_verify: bool,
+    layer_capture: LayerCapture,
     trace: ?*DebugTrace,
 ) !Array {
     const cfg = &m.cfg;
@@ -297,10 +319,23 @@ pub fn forwardRows(
             tr.streams[bi] = sc.out(r_streams);
         };
 
+        if (layer_capture.ids.len > 0) {
+            for (layer_capture.ids, layer_capture.out) |cid, *dst| {
+                if (cid == li) {
+                    const ro = if (bi + 1 < m.w.blocks.len) &m.w.blocks[bi + 1].attn_conn.readout else &m.w.final_read;
+                    const tap = try wide.readMix(sc, r_streams, ro, m.w.act_dtype);
+                    dst.* = .{ .ctx = sc.out(tap).ctx };
+                }
+            }
+        }
+
         if (eval_every > 0 and ((bi + 1) % eval_every == 0 or bi + 1 == m.w.blocks.len)) {
             const vec = mlx.mlx_vector_array_new();
             defer _ = mlx.mlx_vector_array_free(vec);
             _ = mlx.mlx_vector_array_append_value(vec, r_streams);
+            for (layer_capture.out) |cap| if (cap.ctx != null) {
+                _ = mlx.mlx_vector_array_append_value(vec, .{ .ctx = cap.ctx });
+            };
             for (caches) |cache| for (0..bi + 1) |k| {
                 const c = ops.state(cache, @intCast(k), .conv);
                 if (c.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, .{ .ctx = c.ctx });
@@ -325,7 +360,8 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
         if (f.media.ctx != null) return Verdict.refuse(.unsupported, "nemochonk tensor: media unsupported");
     }
     if (!abi.declaresMode(m.caps, f.mode)) return Verdict.refuse(.unsupported, "nemochonk: forward mode not declared");
-    if (f.capture_layers.len > 0) return Verdict.refuse(.unsupported, "nemochonk: no layer capture");
+    if (f.capture_layers.len > 0 and out.captured == null) return Verdict.refuse(.failed, "nemochonk: capture_layers without output buffer");
+    if (out.captured) |caps| @memset(caps[0..f.capture_layers.len], .{});
     const ops = f.cache_ops orelse return Verdict.refuse(.failed, "nemochonk: cache_ops required");
     const slots = f.caches.len;
     if (slots == 0 or f.rows == 0 or f.positions.len != slots) return Verdict.refuse(.failed, "nemochonk: invalid slot geometry");
@@ -344,6 +380,10 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
             _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
             out.hidden = .{};
         }
+        if (out.captured) |caps| for (caps[0..f.capture_layers.len]) |*cap| if (cap.ctx != null) {
+            _ = mlx.mlx_array_free(.{ .ctx = cap.ctx });
+            cap.* = .{};
+        };
         return .{ .code = .failed, .why = abi.Str.of(@errorName(e)) };
     };
     return .ok;
@@ -368,7 +408,11 @@ fn runForward(m: *const Model, f: *const abi.Forward, ops: *const abi.CacheOps, 
     const media: Array = if (slots == 1) .{ .ctx = f.media.ctx } else .{};
     // The engine sends grouped verification as a multi-row batched forward.
     const capture = f.mode == .verify or (f.mode == .batched_rows and rows > 1);
-    const hidden = try forwardRows(&sc, m, ids, ops, f.caches.slice(), f.positions.slice(), f.eval_every, media, f.media_offset, capture, null);
+    const lc: LayerCapture = if (f.capture_layers.len > 0)
+        .{ .ids = f.capture_layers.slice(), .out = out.captured.?[0..f.capture_layers.len] }
+    else
+        .{};
+    const hidden = try forwardRowsWithCapture(&sc, m, ids, ops, f.caches.slice(), f.positions.slice(), f.eval_every, media, f.media_offset, capture, lc, null);
     if (f.logits != .none) {
         const selected = if (f.logits == .last_row and rows > 1) try sc.slice(hidden, 1, rows - 1, rows) else hidden;
         const logits = try projectLmHead(&sc, m, try sc.reshape(selected, &.{ -1, hidden_dim }));
