@@ -839,6 +839,9 @@ and they are listed because they made that work possible.
     `GaussianDecoderXv`, `MeshDecoder_v2`, and FlexiCubes dual contouring (using
     Meta DINOv2 Apache-2.0 and TRELLIS v1 `ss_dec` MIT weights). Written in Zig
     here; weights are downloaded separately and not redistributed.
+  * NVIDIA FlexiCubes (Apache-2.0), via microsoft/TRELLIS, the source of the
+    lookup tables in `src/plugins/flito/flexicubes_tables.zig` and the reference
+    for the dual contouring in `flexicubes.zig`. Ported to Zig here.
 
 Model weights downloaded at runtime carry their own licenses from their
 publishers. mlx-serve does not redistribute them.
