@@ -87,6 +87,7 @@ pub fn release(xfm: *Transformer, ctx: *ForwardCtx) void {
     const b = xfm.plugin orelse return;
     if (ctx.plugin_slot == 0) return;
     if (!b.isRetainedSlot(ctx.plugin_slot)) {
+        if (b.dist_peer) |p| if (p.mirror_prefix) @import("../cluster/tensor_prefix.zig").release(p, ctx.plugin_slot);
         if (b.table.release_slot) |f| f(b.model, ctx.plugin_slot);
     }
     ctx.plugin_slot = 0;

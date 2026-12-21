@@ -1439,6 +1439,10 @@ pub const DistOps = extern struct {
     }
 };
 
+/// Tensor ranks can cache complete text prompts in RAM when every rank sets `Caps.owns_decode_state` and
+/// `Caps.prefix_cache`, provides `release_slot` and enables `CacheHooks.aux`. Each rank keeps its snapshot at
+/// `prompt.len - 1` across slot releases. IDs and prefix keys must agree. Hooks run locally without collectives.
+/// A refused restore or prompt setup restarts every rank at zero. Slot numbers are local to each rank.
 pub const DistHooks = extern struct {
     /// The smallest table the loader admits: `size`, `plan`, and `serve`. Trailing capability predicates
     /// (`supports_tensor`, `supports_pipeline`) default to false / true respectively on older structs.

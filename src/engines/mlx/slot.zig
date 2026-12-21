@@ -468,6 +468,11 @@ pub const Slot = struct {
         self.allocator.destroy(self);
     }
 
+    pub fn tensorPrefixEligible(self: *const Slot) bool {
+        return !self.skip_prefix_cache and self.full_prompt.len > 1 and self.cache_variant == 0 and
+            self.media.len == 0 and self.vision_embeddings == null and self.mrope_pos == null;
+    }
+
     /// Inference thread: the echo sink, emptied first, since a retried prefill starts over.
     pub fn freshPromptLogprobs(self: *Slot) *std.ArrayList(generate_mod.LogprobResult) {
         for (self.prompt_logprobs_buf.items) |*lp| self.allocator.free(lp.top_logprobs);

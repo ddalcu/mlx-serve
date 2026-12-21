@@ -42,6 +42,11 @@ pub const PrefillCache = struct {
 
 /// Reset all caches for a new request (KV cache + SSM state for MoE).
 pub fn resetCache(self: *Transformer) !void {
+    // Bare warmup passes use the shell slot and have no Generator to release it.
+    if (@import("plugin/driver.zig").tensorPeer(self)) |p| if (p.mirror_prefix) {
+        var ctx = self.defaultCtx();
+        @import("plugin/settle.zig").release(self, &ctx);
+    };
     const prev_config = self.cache.config;
     try self.cache.reinit(self.config.num_hidden_layers, prev_config);
     if (self.ssm_entries) |entries| {
