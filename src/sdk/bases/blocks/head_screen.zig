@@ -322,7 +322,7 @@ fn nowNs() i128 {
         var freq: i64 = 0;
         _ = QueryPerformanceCounter(&count);
         _ = QueryPerformanceFrequency(&freq);
-        return @as(i128, @intCast(count)) * 1_000_000_000 / @as(i128, @intCast(freq));
+        return @divTrunc(@as(i128, @intCast(count)) * 1_000_000_000, @as(i128, @intCast(freq)));
     }
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(.MONOTONIC, &ts);
