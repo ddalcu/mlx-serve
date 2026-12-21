@@ -120,7 +120,7 @@ pub fn forward(
         if (bf16) {
             const rows = if (w.in_proj.w.ctx != null) qkv_src else try sc.concat(&.{ qkv_src, gate_src, decay_raw, beta_raw }, 2);
             if (try cuda.forward(sc, cfg, w, rows, ops, caches, layer, capture_verify, parts, t)) |flat|
-                return w.wo.forward(sc, flat);
+                return w.wo.partial(sc, flat, f32_parts);
         } else _ = gpu.decline("NemoChonk GDP", "expected BF16 input and projections");
     }
 

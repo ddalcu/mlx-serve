@@ -197,8 +197,8 @@ test "nemochonk CUDA: a mismatched second GDP state falls back before either slo
 
     // Broadcasting restores the full state shape. The second call can use CUDA.
     for (0..2) |_| {
-        const ref = try gdp.forward(&sc, &cfg, &composed, x, &cache.ops, &control, 0, true, &parts);
-        const got = try gdp.forward(&sc, &cfg, &w, x, &cache.ops, &candidate, 0, true, &parts);
+        const ref = try gdp.forward(&sc, &cfg, &composed, x, &cache.ops, &control, 0, true, &parts, false);
+        const got = try gdp.forward(&sc, &cfg, &w, x, &cache.ops, &candidate, 0, true, &parts, false);
         try exact(got, ref);
         for (slots[0..2], slots[2..]) |want, actual| {
             inline for (.{ "conv", "ssm", "conv_input", "state_seq" }) |field| {
