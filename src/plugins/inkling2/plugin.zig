@@ -2389,9 +2389,7 @@ const BufferSplit = sdk_host.BufferSplit;
 
 /// Whether the bundled drafter loads: with the kernels on (only they serve a verify) and on an Apple9+ GPU (M3 on) or
 /// an unknown one. On an M1 a few-row verify costs so much more than a step that drafted decode ran under serial.
-/// On M2 (gen 14) the gate stays off by default (drafted decode measured a loss on prose, a win on repetitive
-/// text), but `MLX_SERVE_INKLING2_DRAFT=1` opts in so M2 owners can measure it with the gate's own `[spec-stats]`.
-/// M1 (gen 13) has no opt-in: the loss was measured there too, and no M1 datapoint shows a win.
+/// M2 (gen 14) drafts only under `MLX_SERVE_INKLING2_DRAFT=1`: it wins on repetitive text and loses on prose.
 fn draftsOn(gen: u32, fused: bool) bool {
     if (!fused) return false;
     if (gen == 0 or gen >= 15) return true;
@@ -2735,7 +2733,8 @@ test "inkling2: the bundled drafter loads on Apple9 and later only" {
 }
 
 test "inkling2: MLX_SERVE_INKLING2_DRAFT=1 opts M2 (gen 14) in only, and never M1" {
-    defer _ = env.override(.MLX_SERVE_INKLING2_DRAFT, "1");
+    const ov = env.override(.MLX_SERVE_INKLING2_DRAFT, "1");
+    defer ov.restore();
     try std.testing.expect(draftsOn(14, true));
     try std.testing.expect(!draftsOn(13, true));
     try std.testing.expect(!draftsOn(14, false));
