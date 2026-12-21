@@ -16,8 +16,8 @@
 const std = @import("std");
 const env = @import("../../env.zig");
 const mlx = @import("../../mlx/ffi.zig");
-const log = @import("../../sdk/util/log.zig");
-const model_mod = @import("../../sdk/weights/load.zig");
+const log = @import("../util/log.zig");
+const model_mod = @import("../weights/load.zig");
 const scope_mod = @import("../../mlx/scope.zig");
 
 const A = mlx.mlx_array;

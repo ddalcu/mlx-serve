@@ -774,6 +774,8 @@ pub const vars = struct {
     pub const IDOL_IMAGE: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/idol", .since = "26.11.1", .doc = "idol end to end: an image becomes a splat (PLY + GLB)" };
     pub const IDOL_OUT: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/idol", .since = "26.11.1", .doc = "idol end to end: the dir the PLY and GLB are written to" };
     pub const IDOL_STEPS: Var = .{ .kind = .fixture, .type = .int, .default = "the test's own", .owner = "plugins/idol", .since = "26.11.1", .doc = "idol end to end: sampler steps" };
+    pub const FLITO_ORACLE_PACK: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/flito", .since = "26.12.1", .doc = "FLiTo pack dir the oracle tests load" };
+    pub const FLITO_ORACLE_DIR: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/flito", .since = "26.12.1", .doc = "FLiTo reference oracle fixtures dir" };
     pub const PIXAL3D_TEX: Var = .{ .kind = .fixture, .type = .int, .default = "the test's own", .owner = "plugins/pixal3d", .since = "26.10.3", .doc = "pixal3d end to end: a cutout (PIXAL3D_IMAGE) or posed views (PIXAL3D_VIEWS) become a textured GLB…" };
     pub const PIXAL3D_VIEWS: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/pixal3d", .since = "26.10.3", .doc = "pixal3d end to end: a cutout (PIXAL3D_IMAGE) or posed views (PIXAL3D_VIEWS) become a textured GLB…" };
     pub const PIXAL3D_WEIGHTS: Var = .{ .kind = .fixture, .type = .text, .default = "unset: the test skips", .owner = "plugins/pixal3d", .since = "26.10.3", .doc = "test input read by `ditOracle`" };

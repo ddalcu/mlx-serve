@@ -23,7 +23,7 @@ const L = @import("layers.zig");
 const den = @import("denoiser.zig");
 const dec = @import("decoders.zig");
 const img = @import("image.zig");
-const birefnet = @import("birefnet.zig");
+const birefnet = @import("../../sdk/vision/birefnet.zig");
 const config = @import("config.zig");
 
 const A = mlx.mlx_array;
@@ -165,7 +165,9 @@ pub const Engine = struct {
         errdefer self.vae.deinit();
         self.matte = null;
         if (packHas(io, dir, "birefnet.safetensors")) {
-            self.matte = try birefnet.Net.load(gpa, s, try model_mod.loadWeightsFile(gpa, dir, "birefnet.safetensors"));
+            var net = try birefnet.Net.load(gpa, s, try model_mod.loadWeightsFile(gpa, dir, "birefnet.safetensors"));
+            net.deform_cols = glue.deformCols;
+            self.matte = net;
         }
         return self;
     }
@@ -410,7 +412,7 @@ test "idol: decode_camera reads a direction, an inverse distance and a half widt
 
 const env = @import("../../env.zig");
 const t2 = @import("../trellis2/trellis2.zig");
-const splat = @import("splat.zig");
+const splat = @import("../../sdk/mesh/splat.zig");
 const glue = @import("glue.zig");
 
 fn envDir(comptime name: []const u8) ![]const u8 {
@@ -677,6 +679,7 @@ test "idol oracle: BiRefNet's matte of the resized image matches the reference's
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     var net = try birefnet.Net.load(gpa, s, try model_mod.loadWeightsFile(gpa, try envDir("IDOL_PACK"), "birefnet.safetensors"));
+    net.deform_cols = glue.deformCols;
     defer net.deinit();
     const rgb_in = try hostRgb(gpa, fx, "rgb_in");
     defer gpa.free(rgb_in);

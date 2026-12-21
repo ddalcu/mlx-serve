@@ -17,9 +17,9 @@ places the anchors (a CPU systematic-sampling descent) -> the Gaussian decoder t
 | `plugin.zig` | the media table, the request fields and their named refusals, the tiny pack |
 | `idol.zig` | the engine: load, conditioning, the sampler, decode; the env-gated oracles |
 | `denoiser.zig` / `decoders.zig` / `layers.zig` | the three transformers, the octree descent and Gaussian activation, their shared blocks |
-| `birefnet.zig` | BiRefNet (Swin-L, deformable ASPP decoder), f16 channels-last |
+| `birefnet.zig` | moved to `src/sdk/vision/birefnet.zig` (Swin-L, deformable ASPP decoder, f16 channels-last; `idol` wires `glue.deformCols`) |
 | `image.zig` | `preprocess_image` in Pillow's arithmetic (premultiplied resize, `MinFilter(3)`, `paste`) |
-| `splat.zig` | the disc-mesh GLB, the splat GLB (glTF y-up) and the standard 3DGS `.ply` (the reference's `save_ply` axes) |
+| `splat.zig` | moved to `src/sdk/mesh/splat.zig` (disc-mesh GLB, splat GLB glTF y-up, standard 3DGS `.ply`) |
 | `glue.zig` / `kernels/` / `contract.zig` | the fused passes (qkv bias + q/k RoPE + head norm + head-major layout, LayerNorm + adaLN, bias + gate + residual, fc1 bias + tanh GELU, the RePo norm fold and angles, BiRefNet's deformable columns, the biased NAX attention), their launchers and kernel-contract registrations |
 
 ## Rules

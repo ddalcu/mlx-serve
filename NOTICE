@@ -833,6 +833,12 @@ and they are listed because they made that work possible.
     `audio_output.py`. Written in Zig here, not shipped as their source; the
     ACE-Music-V1-Flash weights carry the ACE Music v1 Flash Community License
     and are downloaded at runtime, not redistributed.
+  * apple/ml-flito (Apple Machine Learning Research Model License for weights,
+    https://huggingface.co/apple/FLiTo), the reference for `src/plugins/flito/`:
+    SpatialDINOv2 conditioning, `dit_imf` / `dit` generators, `SSLatentDecoder`,
+    `GaussianDecoderXv`, `MeshDecoder_v2`, and FlexiCubes dual contouring (using
+    Meta DINOv2 Apache-2.0 and TRELLIS v1 `ss_dec` MIT weights). Written in Zig
+    here; weights are downloaded separately and not redistributed.
 
 Model weights downloaded at runtime carry their own licenses from their
 publishers. mlx-serve does not redistribute them.

@@ -1,15 +1,14 @@
-//! BiRefNet (ZhengPeng7/BiRefNet, Swin-L backbone, as Idol ships it): the background matte of a photo with no alpha.
+//! BiRefNet (ZhengPeng7/BiRefNet, Swin-L backbone): the background matte of a photo with no alpha.
 //! The image runs through the Swin-L twice, at 1024 and at 512, the two feature pyramids are concatenated, and a
 //! decoder of deformable-ASPP blocks (the sampling is a gather, the offsets and masks come from convs) turns them
-//! into one alpha plane. f16 as the reference runs it on a Mac, channels-last; the deformable sampling positions in f32.
+//! into one alpha plane. f16 channels-last; the deformable sampling positions in f32.
 //! The released tensors load as they are (OIHW convs are turned to OHWI here, batch norms folded to a scale and shift
 //! in f32 first).
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const scope_mod = @import("../../mlx/scope.zig");
-const model_mod = @import("../../sdk/weights/load.zig");
-const glue = @import("glue.zig");
+const model_mod = @import("../weights/load.zig");
 
 const A = mlx.mlx_array;
 const Scope = scope_mod.Scope;
@@ -30,6 +29,9 @@ const ACT: mlx.mlx_dtype = .float16;
 /// The padded planes of a 1024 image's two passes (1024 and 512) through the four stages; a shift mask per size.
 const PLANES = [_]c_int{ 264, 132, 72, 36, 24 };
 
+/// Optional fused deformable-column gather hook (returns null to fall back to the pure-MLX op chain).
+pub const DeformColsFn = *const fn (x: A, off: A, msk: A, k: c_int, h: c_int, w: c_int, s: mlx.mlx_stream) anyerror!?A;
+
 pub const Net = struct {
     gpa: std.mem.Allocator,
     s: mlx.mlx_stream,
@@ -38,6 +40,7 @@ pub const Net = struct {
     bias: [4][]A,
     /// The shifted windows' additive mask per padded plane in `PLANES`, built at first use.
     masks: [PLANES.len]?A = @splat(null),
+    deform_cols: ?DeformColsFn = null,
 
     /// Takes ownership of `w` (a `birefnet.safetensors`).
     pub fn load(gpa: std.mem.Allocator, s: mlx.mlx_stream, w_in: Weights) !Net {
@@ -45,13 +48,21 @@ pub const Net = struct {
         errdefer net.w.deinit();
         try net.prepare();
         var made: usize = 0;
-        errdefer for (0..made) |i| for (net.bias[i]) |b| {
-            _ = mlx.mlx_array_free(b);
+        errdefer for (0..made) |i| {
+            for (net.bias[i]) |b| _ = mlx.mlx_array_free(b);
+            gpa.free(net.bias[i]);
         };
         for (0..4) |stage| {
             net.bias[stage] = try gpa.alloc(A, DEPTHS[stage]);
-            errdefer gpa.free(net.bias[stage]);
-            for (net.bias[stage], 0..) |*b, blk| b.* = try net.relativeBias(stage, blk);
+            var blk_made: usize = 0;
+            errdefer {
+                for (net.bias[stage][0..blk_made]) |b| _ = mlx.mlx_array_free(b);
+                gpa.free(net.bias[stage]);
+            }
+            for (net.bias[stage], 0..) |*b, blk| {
+                b.* = try net.relativeBias(stage, blk);
+                blk_made += 1;
+            }
             made += 1;
         }
         return net;
@@ -385,7 +396,8 @@ pub const Net = struct {
         const off = try sc.astype(try self.conv(sc, x, fmt ++ ".offset_conv", args, 1, pad), .float32); // [1, H, W, 2 K]
         const msk = try sc.mulLike(try sc.sigmoid(try self.conv(sc, x, fmt ++ ".modulator_conv", args, 1, pad)), 2);
         const x2 = try sc.reshape(x, &.{ h * w, c });
-        const stacked = if (try glue.deformCols(x2, off, msk, k, h, w, sc.s)) |cols| try sc.keep(cols) else try tapColumns(sc, x2, off, msk, k, h, w); // [HW, K*C]
+        const fused = if (self.deform_cols) |f| try f(x2, off, msk, k, h, w, sc.s) else null;
+        const stacked = if (fused) |cols| try sc.keep(cols) else try tapColumns(sc, x2, off, msk, k, h, w); // [HW, K*C]
         // weight [O, k, k, C] -> [K*C, O] in tap-major order
         const wt = try self.get(fmt ++ ".regular_conv.weight", args);
         const o = mlx.getShape(wt)[0];
