@@ -7,9 +7,5 @@ lib/mlx-src patches/mlx-metal-wire-user-buffers.patch
 lib/mlx-src patches/mlx-metal-wide-reserve.patch
 lib/mlx-src patches/mlx-jaccl-wide-rdma.patch
 lib/mlx-src patches/mlx-metal-fp4-block-loader.patch
-lib/mlx-src patches/mlx-metal-sdpa-vector-aggregate.patch
 lib/mlx-src patches/mlx-metal-quantized-wide.patch
 lib/mlx-src patches/mlx-metal-quantized-nax-staged.patch
-lib/mlx-src patches/mlx-metal-rms-norm-vec4.patch
-lib/mlx-src patches/mlx-metal-softmax-vec4.patch
-lib/mlx-src patches/mlx-metal-steel-nax-vec4.patch
