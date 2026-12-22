@@ -21,7 +21,25 @@ const Conn = server_mod.Conn;
 
 /// Serves `route` on `e`'s table; the response (or nothing, when the client left) is written to `conn`.
 pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *Engine, route: gen.GenRoute, model_id: []const u8) !void {
+    return advance(allocator, conn, body, e, route, model_id, null);
+}
+
+pub const Live = struct {
+    state: ?*anyopaque = null,
+    job: Job = undefined,
+};
+
+pub fn canTick(a: std.mem.Allocator, body: []const u8, e: *Engine) bool {
     const t = e.table;
+    // CUDA fixes the memory limit for one request before the first tick.
+    return e.caps.pcm_stream and !mlx.cudaAvailable() and t.size >= @sizeOf(abi.MediaTable) and t.pcm_tick != null and
+        t.set_loras == null and sse.bodyWantsTrue(body, "stream") and wantsPcm(a, body);
+}
+
+pub fn advance(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *Engine, route: gen.GenRoute, model_id: []const u8, stream: ?*Live) !void {
+    const t = e.table;
+    // Even a disconnected stream must resume once for the plugin to free its state.
+    if (stream) |s| if (s.state != null) return tick(s, e, conn, model_id);
     // A job that waited in the queue may have lost its client already: it never reaches the GPU.
     if (conn.peerClosed()) return logLeft(t, " before the job started");
     if (routeHint(e, route)) |hint| return gen.sendError(conn, 400, hint);
@@ -52,6 +70,14 @@ pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *E
         }
     }
 
+    if (stream) |s| {
+        s.job = Job.init(allocator, conn, body, model_id, false);
+        s.job.sink.live = true;
+        s.job.wire();
+        s.job.req.dir = &e.pack;
+        s.job.pcm = true;
+        return tick(s, e, conn, model_id);
+    }
     var inputs: std.ArrayList([]u8) = .empty;
     defer {
         for (inputs.items) |b| allocator.free(b);
@@ -76,13 +102,7 @@ pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *E
     if (job.sink.prog.cancelled()) return logLeft(t, " after the last step");
     // A failure latched during the job is the job's, even when the plugin answered ok: never a 200 over it.
     if (!had_error and mlx.errorPending()) return job.fail(abi.Verdict.refuse(.failed, "generation failed"));
-    if (live and pcm) {
-        if (!job.sink.began) return job.fail(.refuse(.failed, "no audio frames"));
-        try conn.writeAll("0\r\n\r\n");
-        conn.length_framed = true;
-        if (server_mod.g_metrics) |metrics| metrics.recordMediaJob(model_id, job.started.read());
-        return;
-    }
+    if (live and pcm) return finishPcm(&job, conn, model_id);
     var out: abi.Str = .{};
     const ev = t.encode(e.handle, &out);
     if (!ev.isOk()) return job.fail(ev);
@@ -90,6 +110,31 @@ pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *E
     var extra: abi.Str = .{};
     if (t.extras) |x| x(e.handle, &extra);
     return job.send(t.modality, out.slice(), extra.slice());
+}
+
+fn tick(stream: *Live, e: *Engine, conn: *Conn, model_id: []const u8) !void {
+    const job = &stream.job;
+    const had_error = mlx.errorPending();
+    const v = e.table.pcm_tick.?(e.handle, &job.req, &job.sink.progress(), &stream.state);
+    if (stream.state != null) {
+        if (had_error or !mlx.errorPending()) return;
+        // A frame latched a device failure. Drain the plugin through its
+        // cancellation path before another stream can consume this error.
+        job.sink.left = true;
+        _ = e.table.pcm_tick.?(e.handle, &job.req, &job.sink.progress(), &stream.state);
+        return job.fail(.refuse(.failed, "generation failed"));
+    }
+    if (job.sink.left) return logLeft(e.table, "");
+    if (!v.isOk()) return job.fail(v);
+    if (!had_error and mlx.errorPending()) return job.fail(.refuse(.failed, "generation failed"));
+    return finishPcm(job, conn, model_id);
+}
+
+fn finishPcm(job: *Job, conn: *Conn, model_id: []const u8) !void {
+    if (!job.sink.began) return job.fail(.refuse(.failed, "no audio frames"));
+    try conn.writeAll("0\r\n\r\n");
+    conn.length_framed = true;
+    if (server_mod.g_metrics) |metrics| metrics.recordMediaJob(model_id, job.started.read());
 }
 
 fn logLeft(t: *const abi.MediaTable, comptime when: []const u8) void {
@@ -392,7 +437,7 @@ const Sink = struct {
 
     fn boundary(ctx: ?*anyopaque) callconv(.c) bool {
         const self: *Sink = @ptrCast(@alignCast(ctx.?));
-        if (self.prog.boundary()) self.left = true;
+        if (!self.left and self.prog.boundary()) self.left = true;
         return self.left;
     }
 };

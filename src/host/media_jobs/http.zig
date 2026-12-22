@@ -23,6 +23,7 @@ const GenJob = struct {
     body: []const u8,
     lm: *model_registry_mod.LoadedModel,
     route: media_mod.GenRoute,
+    live: ?plugin_http.Live = null,
 };
 
 /// Inference-thread entry point for a gen job. Dispatches on the engine slot
@@ -31,7 +32,7 @@ fn genJobRun(ctx: *anyopaque) void {
     const job: *GenJob = @ptrCast(@alignCast(ctx));
     if (job.route == .decisions) return genJobRunMany(&.{ctx});
     const p = job.lm.media_plugin orelse return;
-    plugin_http.handle(job.allocator, job.conn, job.body, p, job.route, job.lm.id) catch |err| {
+    plugin_http.advance(job.allocator, job.conn, job.body, p, job.route, job.lm.id, if (job.live) |*l| l else null) catch |err| {
         if (err == error.OutOfMemory) {
             if (job.conn.sse_headers_sent) {
                 sse_mod.sendTypedError(job.conn, "out_of_memory", "out of memory");
@@ -71,7 +72,13 @@ pub fn handleGen(allocator: std.mem.Allocator, stream: *Conn, body: []const u8, 
     }
     var job = GenJob{ .allocator = allocator, .conn = stream, .body = body, .lm = lm, .route = route };
     var req = scheduler_mod.GenRequest{ .ctx = &job, .run = genJobRun, .model = lm, .decision = route == .decisions };
-    if (lm.media_plugin) |p| req.peak_bytes = p.requestPeak(body);
+    if (lm.media_plugin) |p| {
+        req.peak_bytes = p.requestPeak(body);
+        if (route == .speech and plugin_http.canTick(allocator, body, p)) {
+            job.live = .{};
+            req.pcm_slot = &job.live.?.state;
+        }
+    }
     if (route == .decisions) if (lm.media_plugin) |p| {
         req.merge = .{ .run_many = genJobRunMany, .weight = plugin_http.questionCount(body), .window_us = p.batch_window_us };
     };

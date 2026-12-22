@@ -18,6 +18,7 @@ pub const table = abi.MediaTable{
     .load = load,
     .unload = unload,
     .step = step,
+    .pcm_tick = pcmTick,
     .encode = encode,
 };
 const a = std.heap.c_allocator;
@@ -60,6 +61,22 @@ const Output = struct {
 };
 fn step(ptr: *anyopaque, r: *const abi.Request, p: *const abi.Progress) callconv(.c) Verdict {
     const e: *Engine = @ptrCast(@alignCast(ptr));
+    var raw = false;
+    var stream: Model.Stream = undefined;
+    const v = begin(e, r, &stream, &raw);
+    if (!v.isOk()) return v;
+    defer stream.deinit();
+    var output = Output{ .p = p, .raw = raw and p.size >= @sizeOf(abi.Progress) and p.pcm != null };
+    defer output.samples.deinit(a);
+    a.free(e.bytes);
+    e.bytes = &.{};
+    p.report(p.ctx, .{}, 0, 0);
+    while (stream.tick(&e.model, &output) catch |err| return failure(err)) {}
+    if (!output.raw) e.bytes = wav.encodePcm16Mono(a, output.samples.items, 24000) catch |err| return job.failure(err, "WAV encoding failed");
+    return .ok;
+}
+
+fn begin(e: *Engine, r: *const abi.Request, stream: *Model.Stream, raw: ?*bool) Verdict {
     var b = job.Body.parse(a, r.body.slice()) orelse return .refuse(.unsupported, "invalid JSON");
     defer b.deinit();
     const text = b.str("input") orelse b.str("text") orelse return .refuse(.unsupported, "missing 'input'");
@@ -76,20 +93,41 @@ fn step(ptr: *anyopaque, r: *const abi.Request, p: *const abi.Progress) callconv
     if (!(temp >= 0 and temp <= 2)) return .refuse(.unsupported, "invalid temperature");
     const fmt = b.str("response_format") orelse "wav";
     if (!std.mem.eql(u8, fmt, "wav") and !std.mem.eql(u8, fmt, "pcm")) return .refuse(.unsupported, "Phonon supports wav and pcm");
-    var output = Output{ .p = p, .raw = b.flag("stream") and std.mem.eql(u8, fmt, "pcm") and p.size >= @sizeOf(abi.Progress) and p.pcm != null };
-    defer output.samples.deinit(a);
-    a.free(e.bytes);
-    e.bytes = &.{};
-    p.report(p.ctx, .{}, 0, 0);
-    e.model.synth(text, b.str("voice") orelse "default", temp, b.uint("seed") orelse 4242424242424242, &output) catch |err| return switch (err) {
+    if (raw) |out| out.* = b.flag("stream") and std.mem.eql(u8, fmt, "pcm");
+    stream.init(&e.model, text, b.str("voice") orelse "default", temp, b.uint("seed") orelse 4242424242424242) catch |err| return failure(err);
+    return .ok;
+}
+
+fn failure(err: anyerror) Verdict {
+    return switch (err) {
         error.Cancelled => job.client_left,
         error.EmptyText => .refuse(.unsupported, "empty input"),
         error.InvalidVoice => .refuse(.unsupported, "unknown Phonon voice"),
         else => job.failure(err, "phonon: synthesis failed"),
     };
-    if (!output.raw) e.bytes = wav.encodePcm16Mono(a, output.samples.items, 24000) catch |err| return job.failure(err, "WAV encoding failed");
+}
+
+fn pcmTick(ptr: *anyopaque, r: *const abi.Request, p: *const abi.Progress, slot: *?*anyopaque) callconv(.c) Verdict {
+    const e: *Engine = @ptrCast(@alignCast(ptr));
+    const stream: *Model.Stream = if (slot.*) |s| @ptrCast(@alignCast(s)) else blk: {
+        const s = a.create(Model.Stream) catch return failure(error.OutOfMemory);
+        const v = begin(e, r, s, null);
+        if (!v.isOk()) {
+            a.destroy(s);
+            return v;
+        }
+        break :blk s;
+    };
+    slot.* = null;
+    defer if (slot.* == null) {
+        stream.deinit();
+        a.destroy(stream);
+    };
+    var output = Output{ .p = p, .raw = true };
+    if (stream.tick(&e.model, &output) catch |err| return failure(err)) slot.* = stream;
     return .ok;
 }
+
 fn encode(ptr: *anyopaque, out: *abi.Str) callconv(.c) Verdict {
     const e: *Engine = @ptrCast(@alignCast(ptr));
     if (e.bytes.len == 0) return .refuse(.failed, "no buffered audio");
@@ -159,4 +197,52 @@ test "phonon: the tiny decoder produces four frames through EOS and resets" {
     try std.testing.expect((try pack.run("{\"input\":\"hi\",\"language\":\"de\"}")) == .refused);
     try std.testing.expect((try pack.run("{\"input\":\"hi\",\"speed\":1.5}")) == .refused);
     try std.testing.expect((try pack.run("{\"input\":\"hi\",\"instructions\":\"whisper\"}")) == .refused);
+}
+
+test "phonon: interleaved PCM streams match serial voices, cancellation only releases its stream" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    var pack = try MediaPack.open(alloc);
+    defer pack.close();
+    const Capture = struct {
+        state: ?*anyopaque = null,
+        frames: usize = 0,
+        bytes: [3840 * 4]u8 = undefined,
+        cancel: bool = false,
+        fn report(_: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {}
+        fn boundary(ctx: ?*anyopaque) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            return self.cancel;
+        }
+        fn emit(ctx: ?*anyopaque, data: abi.Str) callconv(.c) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            if (self.frames >= 4 or data.len != 3840) return false;
+            @memcpy(self.bytes[self.frames * 3840 ..][0..3840], data.slice());
+            self.frames += 1;
+            return true;
+        }
+        fn tick(self: *@This(), ptr: *anyopaque, body: []const u8) bool {
+            return table.pcm_tick.?(ptr, &.{ .body = .of(body) }, &.{ .ctx = self, .boundary = boundary, .report = report, .pcm = emit }, &self.state).isOk();
+        }
+    };
+    const bodies = [_][]const u8{ "{\"input\":\"hello\",\"voice\":\"amy\"}", "{\"input\":\"hello\",\"voice\":\"ben\",\"seed\":3}" };
+    var expected: [2][]const u8 = undefined;
+    for (bodies, &expected) |body, *bytes| bytes.* = try alloc.dupe(u8, (try pack.run(body)).ok[44..]);
+    var streams = [_]Capture{ .{}, .{} };
+    var dropped: Capture = .{};
+    try std.testing.expect(dropped.tick(pack.engine, bodies[0]));
+    dropped.cancel = true;
+    for (1..5) |n| {
+        for (&streams, bodies) |*s, body| {
+            try std.testing.expect(s.tick(pack.engine, body));
+            try std.testing.expectEqual(n, s.frames);
+            try std.testing.expectEqual(n < 4, s.state != null);
+        }
+        if (n == 1) {
+            try std.testing.expect(!dropped.tick(pack.engine, bodies[0]));
+            try std.testing.expect(dropped.state == null);
+        }
+    }
+    for (&streams, expected) |*s, bytes| try std.testing.expectEqualSlices(u8, bytes, &s.bytes);
 }

@@ -475,56 +475,83 @@ pub const Model = struct {
         }
         return flow(e, g, z, noise);
     }
-    pub fn synth(e: *Model, text: Str, voice: Str, temperature: f32, seed: u64, sink: anytype) !void {
-        var arena = std.heap.ArenaAllocator.init(gpa);
-        defer arena.deinit();
-        const a = arena.allocator();
-        var g = G.init(gpa, e.stream);
-        defer g.deinit();
-        var prompt = e.voice;
-        if (prompt.ctx == null and !isDefault(voice)) {
-            for (e.cfg.conditioners) |c| {
-                if (std.mem.eql(u8, c.name, "voice_name")) break;
-            } else return error.InvalidVoice;
+    /// One utterance. Only immutable weights and compiled ops are shared.
+    pub const Stream = struct {
+        arena: std.heap.ArenaAllocator,
+        graph: G,
+        prompt: A = .{},
+        sum: A = .{},
+        tokens: []const i32 = &.{},
+        ids: []const i32 = &.{},
+        temp: f32,
+        prng: std.Random.DefaultPrng,
+        state: State = .{},
+        tail: usize = 0,
+        stop: usize = 0,
+        index: usize = 0,
+
+        pub fn init(self: *Stream, e: *Model, text: Str, voice: Str, temperature: f32, seed: u64) !void {
+            self.* = .{ .arena = .init(gpa), .graph = .init(gpa, e.stream), .temp = temperature, .prng = .init(seed) };
+            errdefer self.deinit();
+            const a = self.arena.allocator();
+            const g = &self.graph;
+            var prompt = e.voice;
+            if (prompt.ctx == null and !isDefault(voice)) {
+                for (e.cfg.conditioners) |c| {
+                    if (std.mem.eql(u8, c.name, "voice_name")) break;
+                } else return error.InvalidVoice;
+            }
+            if (prompt.ctx != null and !isDefault(voice)) {
+                if (voice.len > 96) return error.InvalidVoice;
+                for (voice) |b| if (!std.ascii.isAlphanumeric(b) and b != '_' and b != '-') return error.InvalidVoice;
+                prompt = try e.loadVoice(g, try std.fmt.allocPrint(a, "voices/{s}.safetensors", .{voice}));
+            }
+            const sum = try condition(g, e, voice);
+            const tokens = try e.tok.encode(a, text);
+            if (e.sampler.ctx == null and mlx.streamOnGpuDevice(e.stream)) e.sampler = compiled.compile(Sampler, .{ .model = e }, 1, sampleGraph, false);
+
+            self.tokens = tokens;
+            self.prompt = prompt;
+            self.sum = sum;
         }
-        if (prompt.ctx != null and !isDefault(voice)) {
-            if (voice.len > 96) return error.InvalidVoice;
-            for (voice) |b| if (!std.ascii.isAlphanumeric(b) and b != '_' and b != '-') return error.InvalidVoice;
-            prompt = try e.loadVoice(&g, try std.fmt.allocPrint(a, "voices/{s}.safetensors", .{voice}));
+        pub fn deinit(self: *Stream) void {
+            self.state.deinit();
+            self.graph.deinit();
+            self.arena.deinit();
         }
-        const sum = try condition(&g, e, voice);
-        const tokens = try e.tok.encode(a, text);
-        if (e.sampler.ctx == null and mlx.streamOnGpuDevice(e.stream)) e.sampler = compiled.compile(Sampler, .{ .model = e }, 1, sampleGraph, false);
-        var prng = std.Random.DefaultPrng.init(seed);
-        var start: usize = 0;
-        while (start < tokens.len) {
-            const part = e.tok.chunk(tokens[start..]);
-            try e.chunk(tokens[start..][0..part.len], part.tail, prompt, sum, temperature, prng.random(), sink);
-            start += part.len;
-        }
-    }
-    fn chunk(e: *Model, ids: []const i32, tail: usize, prompt: A, sum: A, temp: f32, rng: std.Random, sink: anytype) !void {
-        const f = e.cfg.flow_lm;
-        const lm = Layer{ .w = &e.w, .prefix = "flow_lm." };
-        var state = State{};
-        defer state.deinit();
-        const use_prefix = prompt.ctx != null and prompt.ctx == e.voice.ctx;
-        if (use_prefix) {
-            state.lm.offset = e.primed.offset;
-            for (e.primed.slots, &state.lm.slots) |src, *dst| if (src.ctx != null) {
-                dst.* = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_array_set(dst, src));
-            };
-        }
-        const budget = (ids.len * 25 + 5) / 6 + 25;
-        var stop = budget;
-        var i: usize = 0;
-        while (i < stop) : (i += 1) {
+        pub fn tick(self: *Stream, e: *Model, sink: anytype) !bool {
             if (sink.cancelled()) return error.Cancelled;
+            const prompt = self.prompt;
+            const state = &self.state;
+            const use_prefix = prompt.ctx != null and prompt.ctx == e.voice.ctx;
+            if (self.index == self.stop) {
+                if (self.tokens.len == 0) return false;
+                state.deinit();
+                state.* = .{};
+                const part = e.tok.chunk(self.tokens);
+                self.ids = self.tokens[0..part.len];
+                self.tokens = self.tokens[part.len..];
+                self.index = 0;
+                self.stop = (part.len * 25 + 5) / 6 + 25;
+                self.tail = part.tail;
+                if (use_prefix) {
+                    state.lm.offset = e.primed.offset;
+                    for (e.primed.slots, &state.lm.slots) |src, *dst| if (src.ctx != null) {
+                        dst.* = mlx.mlx_array_new();
+                        try mlx.check(mlx.mlx_array_set(dst, src));
+                    };
+                }
+            }
+            const ids = self.ids;
+            const i = self.index;
+            const f = e.cfg.flow_lm;
+            const lm = Layer{ .w = &e.w, .prefix = "flow_lm." };
+            const rng = self.prng.random();
+            const temp = self.temp;
             var g = G.init(gpa, e.stream);
             defer g.deinit();
             const prev = if (i == 0) try g.reshape(try lm.get("bos_emb"), &.{ 1, 1, f.ldim }) else state.latent;
-            var x = try g.add(try lm.lin(&g, prev, "input_linear", false), sum);
+            var x = try g.add(try lm.lin(&g, prev, "input_linear", false), self.sum);
             if (i == 0) {
                 const table = try weight(&e.w, conditions ++ "transcript_in_segment.embed.weight");
                 const idx = try g.fromSlice(i32, ids, &.{ 1, @intCast(ids.len) });
@@ -544,7 +571,7 @@ pub const Model = struct {
             const pcm = try g.contiguous(try state.decode(&g, e));
             try ops.evalMany(&.{ pcm, eos });
             if (mlx.mlx_array_size(pcm) != 1920) return error.BadFrame;
-            if ((mlx.mlx_array_data_float32(eos) orelse return error.BadFrame)[0] > e.cfg.eos_threshold) stop = @min(stop, i + tail + 1);
+            if ((mlx.mlx_array_data_float32(eos) orelse return error.BadFrame)[0] > e.cfg.eos_threshold) self.stop = @min(self.stop, i + self.tail + 1);
             const samples = (mlx.mlx_array_data_float32(pcm) orelse return error.BadFrame)[0..1920];
             for (samples) |v| if (!std.math.isFinite(v)) return error.BadFrame;
             if (i == 0) {
@@ -553,6 +580,9 @@ pub const Model = struct {
                 for (first[0..480], 0..) |*v, j| v.* *= 0.5 - 0.5 * @cos(std.math.pi * (@as(f32, @floatFromInt(j)) / 480));
                 try sink.send(&first);
             } else try sink.send(samples);
+
+            self.index += 1;
+            return self.index < self.stop or self.tokens.len != 0;
         }
-    }
+    };
 };

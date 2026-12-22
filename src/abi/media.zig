@@ -194,6 +194,10 @@ pub const MediaTable = extern struct {
     /// The last job's extra response members (`,"key":value`, valid as `encode`'s result) that a streamed audio
     /// result's `complete` event carries beside the WAV; null or empty = none.
     extras: ?*const fn (e: *anyopaque, out: *Str) callconv(.c) void = null,
+    /// Raw PCM only. Advance one frame on the inference thread. Null state
+    /// starts a stream. Release and clear it at EOS, cancellation or error.
+    pcm_tick: ?*const fn (*anyopaque, *const Request, *const Progress, *?*anyopaque) callconv(.c) Verdict = null,
+    pub const min_size = @offsetOf(MediaTable, "pcm_tick");
 };
 
 // ── tests ──
