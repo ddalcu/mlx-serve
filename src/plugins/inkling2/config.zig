@@ -255,10 +255,9 @@ pub const loop_top_k: u32 = 4;
 /// The block a pass-1 self-draft verifies: the committed row plus its drafts.
 pub const loop_block: u32 = 5;
 
-/// Whether a pack may self-draft with its pass-1 states (`MLX_SERVE_INKLING2_LOOPSPEC`): a looped
-/// trunk (`passes > 1`) asked to. Load arms it only with the step kernels on and no drafter's weights.
+/// Self-drafts verify several rows at once, which requires the fused step kernels.
 pub fn loopSpecOn(c: *const Config) bool {
-    return c.core() > 0 and c.passes >= 2 and @import("../../env.zig").one(.MLX_SERVE_INKLING2_LOOPSPEC);
+    return c.core() > 0 and c.passes >= 2 and fusedOn() and @import("../../env.zig").one(.MLX_SERVE_INKLING2_LOOPSPEC);
 }
 
 /// The trunk config a pass-1 draft forward runs under: the prelude and one core pass — every visit's
@@ -1065,8 +1064,16 @@ test "inkling2 loopspec: a looped pack with no drafter claims a self-draft stage
     var p: abi.Parsed = .{};
     try testing.expect(parseJson(fixture_config, &p).isOk());
     defer freeParsed(&p);
-    try testing.expectEqual(@as(u32, 1), p.spec.native_stages);
-    try testing.expectEqual(loop_block, p.spec.native_block);
+    try testing.expectEqual(@as(u32, @intFromBool(fusedOn())), p.spec.native_stages);
+    if (fusedOn()) try testing.expectEqual(loop_block, p.spec.native_block);
+    {
+        const unfused = e.override(.MLX_SERVE_INKLING2_FUSED, "0");
+        defer unfused.restore();
+        var plain: abi.Parsed = .{};
+        try testing.expect(parseJson(fixture_config, &plain).isOk());
+        defer freeParsed(&plain);
+        try testing.expectEqual(@as(u32, 0), plain.spec.native_stages);
+    }
     // Off: the parse claims nothing, so the pack declines no engine-side draft.
     var off = e.override(.MLX_SERVE_INKLING2_LOOPSPEC, "0");
     defer off.restore();

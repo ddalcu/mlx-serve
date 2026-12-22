@@ -203,9 +203,8 @@ test "inkling2 served: a greedy prompt that does not fit is refused as a sampled
     try testing.expectEqual(looks[1], looks[0]);
 }
 
-// Bar: a looped pack with no drafter weights claims one self-draft stage under the loopspec opt-in, none without it.
-test "inkling2 served: a looped pack claims a self-draft stage only under the loopspec opt-in" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+test "inkling2 served: loopspec verifies pass-1 drafts and emits the serial greedy reply" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !@import("config.zig").fusedOn()) return error.SkipZigTest;
     const a = testing.allocator;
     const io = testing.io;
     var arena = std.heap.ArenaAllocator.init(a);
@@ -217,20 +216,34 @@ test "inkling2 served: a looped pack claims a self-draft stage only under the lo
     var buf: [512]u8 = undefined;
     const dir = buf[0..try tmp.dir.realPath(io, &buf)];
 
-    {
-        const ov = env.override(.MLX_SERVE_INKLING2_LOOPSPEC, "1");
+    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5 };
+    var serial: [12]u32 = undefined;
+    for ([_]bool{ false, true }) |draft| {
+        const ov = env.override(.MLX_SERVE_INKLING2_LOOPSPEC, if (draft) "1" else "0");
         defer ov.restore();
         var cfg = try model.parseConfig(io, a, dir);
         defer cfg.deinit(a);
         var xfm = try driver.load(io, a, &cfg, dir, mlx.gpuStream());
         defer xfm.deinit();
-        try testing.expectEqual(@as(u32, 1), driver.nativeStages(&xfm));
-    }
-    {
-        var cfg = try model.parseConfig(io, a, dir);
-        defer cfg.deinit(a);
-        var xfm = try driver.load(io, a, &cfg, dir, mlx.gpuStream());
-        defer xfm.deinit();
-        try testing.expectEqual(@as(u32, 0), driver.nativeStages(&xfm));
+        try testing.expectEqual(@as(u32, @intFromBool(draft)), driver.nativeStages(&xfm));
+        var tok: Tokenizer = undefined;
+        var gen = try Generator.initWithOptions(io, a, &xfm, &tok, &prompt, serial.len, .{ .temperature = 0 }, &.{}, .{ .mtp_enabled = draft });
+        defer gen.deinit(a);
+        if (!draft) {
+            for (&serial) |*id| id.* = (try gen.next(a)) orelse return error.ShortReply;
+            continue;
+        }
+        var next = gen.next_token_id;
+        var verified: usize = 0;
+        var n: usize = 0;
+        while (n < serial.len) {
+            const cap: u32 = @intCast(@min(4, serial.len - n - 1));
+            const r = try driver.nativeRound(&xfm, &gen.ctx, next, .{ .cap = cap });
+            verified += r.rows - 1;
+            try testing.expectEqualSlices(u32, serial[n..][0..r.n], r.tokens[0..r.n]);
+            n += r.n;
+            next = r.next_token;
+        }
+        try testing.expect(verified > 0);
     }
 }

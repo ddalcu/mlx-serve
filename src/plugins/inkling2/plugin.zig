@@ -955,21 +955,24 @@ fn loopSpecDrafts(m: *Loaded, o: *Opened, asking: []*Lane) !void {
         var n: u32 = 0;
         while (n < want.cap and n < rounds.MAX_DRAFTS) {
             @memset(opens, .{ .g = o.g });
+            // Open attention needs at least two rows. A causal pad after the first
+            // token cannot affect its logits and never enters the draft chain.
+            const input = if (n == 0) try o.g.concat(&.{ ids, ids }, 1) else ids;
             sp.opens = opens;
-            const out = Model.forward(&dw, &m.base.shared, o.g, ids, .{
+            const out = Model.forward(&dw, &m.base.shared, o.g, input, .{
                 .mode = .verify,
-                .rows = @intCast(n + 1),
+                .rows = @intCast(@max(2, n + 1)),
                 .positions = &pos,
                 .caches = &cache,
                 .cache_ops = o.cache_ops,
-                .logits = .last_row,
+                .logits = if (n == 0) .all_rows else .last_row,
                 .pipeline_every = pipeline_layers,
             }) catch |e| {
                 sp.opens = null;
                 return e;
             };
             sp.opens = null;
-            const logits = out.logits;
+            const logits = if (n == 0) try o.g.sliceAxis(try o.g.reshape(out.logits, &.{ 2, -1 }), 0, 0, 1) else out.logits;
             if (want.law) |lw| {
                 const scaled = try o.g.mulScalar(try o.g.astype(logits, .float32), 1.0 / lw.temperature);
                 const key = try o.g.call(mlx.mlx_random_key, .{lw.seed +% @as(u64, n) *% 0x9E3779B97F4A7C15});
@@ -2489,7 +2492,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     // The pass-1 self-draft (LoopSpec, `MLX_SERVE_INKLING2_LOOPSPEC`): a looped pack with no drafter drafts
     // from its own first pass under a truncated config — the verify machinery needs the fused kernels. An
     // opt-in, it skips `draftsOn`'s generation gate as `MLX_SERVE_INKLING2_DRAFT` does on M2.
-    if (m.drafter == null and m.drafter2 == null and config.fusedOn() and config.loopSpecOn(c)) {
+    if (m.drafter == null and m.drafter2 == null and !m.lora.any() and config.loopSpecOn(c)) {
         m.ls_cfg = config.loopSpecCfg(c);
         m.base.weights.spec = &m.spec;
         log.info("[inkling2] loopspec: pass-1 drafts, top_k={d} block={d}\n", .{ m.ls_cfg.?.top_k, config.loop_block });
