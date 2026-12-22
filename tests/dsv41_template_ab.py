@@ -45,6 +45,9 @@ PARALLEL = [
     {"role": "tool", "content": "Paris: sunny, 22C", "tool_call_id": "a"},
     {"role": "tool", "content": "Rome: cloudy, 19C", "tool_call_id": "b"},
 ]
+IMAGE = {"type": "image_url", "image_url": {"url": "data:,"}}
+IMAGES = [{"role": "user", "content": [{"type": "text", "text": "Before:"}, IMAGE, {"type": "text", "text": "After:\ncropped"}, IMAGE,
+                                       IMAGE, {"type": "text", "text": "What changed?"}]}]
 
 # (label, messages, tools, thinking_mode, reasoning_effort)
 CASES = [
@@ -60,6 +63,7 @@ CASES = [
     ("history drops thinking/thinking", HISTORY, None, "thinking", "high"),
     ("history/chat", HISTORY, None, "chat", "low"),
     ("parallel calls/thinking", PARALLEL, TOOLS, "thinking", "high"),
+    ("images between text/chat", IMAGES, None, "chat", "low"),
 ]
 
 
@@ -87,9 +91,16 @@ def reference(enc, messages, tools, mode, effort):
     return enc.encode_messages(msgs, thinking_mode=mode, reasoning_effort=effort)
 
 
+def joined(m):
+    # The template gets one string. No two texts are neighbours here: the server joins those with a single newline.
+    if isinstance(m.get("content"), list):
+        m = dict(m, content="\n\n".join(p.get("text", "<｜deepseek_image｜>") for p in m["content"]))
+    return m
+
+
 def context(messages, tools, mode, effort):
     # `chat.serializeExtraContext` sends both switches; a template reads either.
-    return {"messages": [{k: v for k, v in m.items() if v is not None} for m in messages], "tools": tools,
+    return {"messages": [{k: v for k, v in joined(m).items() if v is not None} for m in messages], "tools": tools,
             "add_generation_prompt": True, "enable_thinking": mode == "thinking", "thinking_mode": mode,
             "reasoning_effort": effort}
 

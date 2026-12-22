@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A prompt keeps each image where the request put it** between the message's text parts, on every vision model, so a caption or "the picture above" points at the right image. A request that sends its text first now gets the image after the text. Beside video or audio, all media still come before the text.
+
 - **New speech models and a live microphone API**: Phonon (in the Voice pane and voice mode, with streaming audio) and Supertonic 3 on `/v1/audio/speech`, and a `/v1/audio/conversation` WebSocket with speech detection, interruption and live transcripts.
 
 - **FLiTo turns one photo into a Gaussian splat in seconds** in the app's 3D pane (research and non-commercial use only), and cutting the subject out of a photo takes about half the memory it did.

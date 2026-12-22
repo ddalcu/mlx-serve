@@ -205,21 +205,22 @@ fn writeModelField(w: *std.Io.Writer, root: std.json.ObjectMap) !void {
 }
 
 /// `content` + optional Ollama base64 `images` → OpenAI content (plain
-/// string, or a content-block array with data-URL image_url entries).
+/// string, or a content-block array with data-URL image_url entries, which
+/// lead: Ollama's `images` carry no position).
 fn writeContentWithImages(w: *std.Io.Writer, content: []const u8, images: ?std.json.Value) !void {
     if (images) |iv| {
-        try w.writeAll("\"content\":[{\"type\":\"text\",\"text\":");
-        try writeJsonString(w, content);
-        try w.writeAll("}");
+        try w.writeAll("\"content\":[");
         for (iv.array.items) |img| {
             if (img != .string) continue;
-            try w.writeAll(",{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,");
+            try w.writeAll("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,");
             // Escape defensively — a hostile "b64" string must not break
             // out of the JSON string (same class as the control-byte gotcha).
             try json_text.writeBody(w, img.string);
-            try w.writeAll("\"}}");
+            try w.writeAll("\"}},");
         }
-        try w.writeAll("]");
+        try w.writeAll("{\"type\":\"text\",\"text\":");
+        try writeJsonString(w, content);
+        try w.writeAll("}]");
     } else {
         try w.writeAll("\"content\":");
         try writeJsonString(w, content);
@@ -1171,11 +1172,11 @@ test "ollama: chat history tool_calls, images and tool role translate" {
     const msgs = parsed.value.object.get("messages").?.array.items;
     try testing.expectEqual(@as(usize, 3), msgs.len);
 
-    // images → content-block array with a data-URL image_url entry.
+    // images → content-block array with a data-URL image_url entry ahead of the text.
     const blocks = msgs[0].object.get("content").?.array.items;
-    try testing.expectEqualStrings("text", blocks[0].object.get("type").?.string);
-    try testing.expectEqualStrings("pic", blocks[0].object.get("text").?.string);
-    const url = blocks[1].object.get("image_url").?.object.get("url").?.string;
+    try testing.expectEqualStrings("text", blocks[1].object.get("type").?.string);
+    try testing.expectEqualStrings("pic", blocks[1].object.get("text").?.string);
+    const url = blocks[0].object.get("image_url").?.object.get("url").?.string;
     try testing.expectEqualStrings("data:image/jpeg;base64,QUJD", url);
 
     // Ollama object arguments → OpenAI JSON-string arguments.
@@ -1201,7 +1202,7 @@ test "ollama: image data stays inside one JSON string even with escapes" {
     var parsed = try parseTestJson(testing.allocator, tr.body);
     defer parsed.deinit();
     const msg = parsed.value.object.get("messages").?.array.items[0].object;
-    const image = msg.get("content").?.array.items[1].object.get("image_url").?.object;
+    const image = msg.get("content").?.array.items[0].object.get("image_url").?.object;
     try testing.expectEqualStrings("data:image/jpeg;base64,0123456789abcde雪\"\\\x1b\n", image.get("url").?.string);
 }
 
