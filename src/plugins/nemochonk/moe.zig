@@ -504,12 +504,13 @@ test "nemochonk experts: decode requires matching MXFP4 g32 banks, BF16 rows and
     try std.testing.expect(!kernels.mxExpertFits(&try testBank(&sc, prng.random(), 4, 12, 256), 256));
     try std.testing.expect(!kernels.mxExpertFits(&try testBank(&sc, prng.random(), 4, 256, 128), 128));
     try std.testing.expect(!kernels.mxExpertFits(&bank, 512));
-    for (1..34) |rows| {
+    const max = expertRunsMaxTokens();
+    for (1..@intCast(max + 2)) |rows| {
         const n: c_int = @intCast(rows);
         const z = try sc.zeros(&.{ n, 256 }, .bfloat16);
         const ids = try sc.zeros(&.{ n, 4 }, .uint32);
         const path = decodePath(&w.w1, &w.w2, z, ids, .bfloat16, 4);
-        try std.testing.expectEqual(@as(DecodePath, if (n <= 8) .picks else if (n <= 32) .runs else .none), path);
+        try std.testing.expectEqual(@as(DecodePath, if (n <= 8) .picks else if (n <= max) .runs else .none), path);
         if (n == 1) try std.testing.expectEqual(null, try kernels.mxExpertPicks(&sc, try sc.reshape(z, &.{ 1, 1, 1, 256 }), &bank, ids));
         if (n == 9) {
             try std.testing.expectEqual(.none, decodePath(&w.w1, &w.w2, z, ids, .float32, 4));
@@ -549,12 +550,12 @@ test "nemochonk experts: a row's sum is the same bits alone and inside a 4, 9 or
             .w1 = try testBank(&banks, rng, E, 512, latent),
             .w2 = try testBank(&banks, rng, E, latent, 512),
         };
-        for ([_]usize{ 4, 8, 9, 16, 32, 33 }) |rows| for ([_]usize{ E, 24, P }) |pool| {
+        for ([_]usize{ 4, 8, 9, 16, 32, 33, 64 }) |rows| for ([_]usize{ E, 24, P }) |pool| {
             if ((rows == 8 or rows > 16) and pool != 24) continue;
             var sc = Scope.init(std.testing.allocator, s);
             defer sc.deinit();
             const n: c_int = @intCast(rows);
-            var ids: [33 * P]u32 = undefined;
+            var ids: [64 * P]u32 = undefined;
             for (ids[0 .. rows * P], 0..) |*id, i| id.* = @intCast((i * 13) % pool);
             const z = try sc.keep(try parity.testRandWeightBf16(rng, &.{ n, latent }, s));
             const id = try sc.keep(mlx.mlx_array_new_data(&ids, &.{ n, P }, 2, .uint32));
@@ -563,8 +564,8 @@ test "nemochonk experts: a row's sum is the same bits alone and inside a 4, 9 or
             const step = try expertSum(&sc, &cfg, &w, z, id, weight, .bfloat16, false);
             try mlx.check(mlx.mlx_array_eval(step));
             try std.testing.expectEqual(before.picks + @as(usize, if (rows <= 8) 2 else 0), kernels.expert_launches.picks);
-            try std.testing.expectEqual(before.runs + @as(usize, if (rows > 8 and rows <= 32) 2 else 0), kernels.expert_launches.runs);
-            if (rows > 32) continue;
+            try std.testing.expectEqual(before.runs + @as(usize, if (rows > 8 and rows <= expertRunsMaxTokens()) 2 else 0), kernels.expert_launches.runs);
+            if (rows > expertRunsMaxTokens()) continue;
             for (0..rows) |i| {
                 const at: c_int = @intCast(i);
                 const row = try sc.slice(z, 0, at, at + 1);
