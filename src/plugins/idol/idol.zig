@@ -165,9 +165,7 @@ pub const Engine = struct {
         errdefer self.vae.deinit();
         self.matte = null;
         if (packHas(io, dir, "birefnet.safetensors")) {
-            var net = try birefnet.Net.load(gpa, s, try model_mod.loadWeightsFile(gpa, dir, "birefnet.safetensors"));
-            net.deform_cols = glue.deformCols;
-            self.matte = net;
+            self.matte = try birefnet.Net.load(gpa, s, try model_mod.loadWeightsFile(gpa, dir, "birefnet.safetensors"));
         }
         return self;
     }
@@ -679,7 +677,6 @@ test "idol oracle: BiRefNet's matte of the resized image matches the reference's
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     var net = try birefnet.Net.load(gpa, s, try model_mod.loadWeightsFile(gpa, try envDir("IDOL_PACK"), "birefnet.safetensors"));
-    net.deform_cols = glue.deformCols;
     defer net.deinit();
     const rgb_in = try hostRgb(gpa, fx, "rgb_in");
     defer gpa.free(rgb_in);
