@@ -1499,7 +1499,6 @@ const RefinerBlockW = struct {
 
 // ── Attention ───────────────────────────────────────────────────────────────
 
-/// Precomputed rotary tables for one packed layout. cos/sin are [S, rot/2].
 const realita = @import("realita_plan.zig");
 const StreamingCache = @import("realita_cache.zig").Cache;
 
@@ -1509,6 +1508,7 @@ const StreamingAttention = struct {
     layer: usize = 0,
 };
 
+/// Precomputed rotary tables for one packed layout. cos/sin are [S, rot/2].
 pub const RopeTables = struct {
     streaming: ?StreamingAttention = null,
     cos: mlx.mlx_array,
