@@ -252,6 +252,37 @@ test "deepseek_v41 aux: overlapping captures survive either release order and re
     }
 }
 
+test "deepseek_v41 aux: a cut of a long snapshot holds buffers sized for its own rows" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var long: [512]u32 = undefined;
+    for (&long, 0..) |*x, i| x.* = @intCast(3 + (i * 37 + i * i) % 90);
+    const wide = try WideTwin.open(try fixture.v41Files(arena.allocator(), 7));
+    defer wide.close();
+    const t = wide.t;
+    const aux = v41.table.cache.aux orelse return error.MissingAuxHooks;
+    try testing.expect(aux.begin_prompt(t.m, 1, .of(&long), .{}, 0, true).isOk());
+    var lo: usize = 0;
+    while (lo < long.len) : (lo += 64) testing.allocator.free(try slotForward(t, .prefill, &.{1}, long[lo..][0..64], &.{@intCast(lo)}));
+    var sn: abi.Handle = null;
+    try testing.expect(aux.snapshot(t.m, 1, &sn).isOk());
+    defer aux.free(t.m, sn);
+    var cut: abi.Handle = null;
+    try testing.expect(aux.slice(t.m, sn, 24, &cut).isOk());
+    defer aux.free(t.m, cut);
+    const src: *const dsv41.Snap = @ptrCast(@alignCast(sn.?));
+    const short: *const dsv41.Snap = @ptrCast(@alignCast(cut.?));
+    var longer: usize = 0;
+    for (short.layers, src.layers) |cl, sl| inline for (.{ "comp", "idx_k" }) |f| if (@field(cl, f)) |rows| {
+        const donor = @field(sl, f).?;
+        try testing.expect(rows.cap <= 64);
+        try expectRowsEqual(rows.buf, donor.buf, 0, rows.used, rows.used);
+        if (donor.cap > 64) longer += 1;
+    };
+    try testing.expect(longer > 0);
+}
+
 test "deepseek_v41 aux: a snapshot sliced short of its end restores there by replaying its window" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
