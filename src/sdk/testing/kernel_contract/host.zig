@@ -106,6 +106,13 @@ pub fn silu(x: Val) Val {
     return .{ .v = v, .e = @abs(sig * (1 + x.v * (1 - sig))) * x.e + @abs(v) * (fastExp(x.v) * e * sig + U + 2.5 * 0x1p-23) };
 }
 
+/// MLX's Metal sigmoid mirrors exp(abs(x)) and rounds each operation to the tensor dtype.
+pub fn mlxSilu(e: spec.Elem, x: f64) f64 {
+    const exp = spec.roundTo(e, @exp(@abs(x)));
+    const z = spec.roundTo(e, 1 / spec.roundTo(e, 1 + exp));
+    return spec.roundTo(e, x * if (x < 0) z else spec.roundTo(e, 1 - z));
+}
+
 /// One ulp of `dt` relative to the value, at its widest.
 pub fn ulpOf(dt: mlx.mlx_dtype) f64 {
     return switch (dt) {

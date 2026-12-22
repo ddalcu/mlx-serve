@@ -210,9 +210,27 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     var sample_ids: [MAX_BATCH_GROUP]i32 = undefined;
     std.debug.assert(live_n == logits_arr.len);
     std.debug.assert(live_n <= sample_params.len);
+    // The fed token joins the history before its successor's draw, as in serial `next()` and
+    // `drainPipelineForBatch`: a penalty counts it, so a penalized row draws its solo token.
+    var committed: [MAX_BATCH_GROUP]bool = @splat(false);
     for (batch, 0..) |slot, i| {
-        sample_params[i] = slot.legacy_gen.?.sampling;
-        sample_rows[i] = logits_arr[i];
+        const gen = &slot.legacy_gen.?;
+        gen.generated_ids.append(slot.allocator, gen.next_token_id) catch |err| {
+            slot.markError(@errorName(err));
+            continue;
+        };
+        committed[i] = true;
+    }
+    // A penalized row samples its own penalized copy (float32 once presence/frequency apply); the
+    // copies live until the draw is evaluated.
+    var pen_rows: [MAX_BATCH_GROUP]mlx.mlx_array = @splat(.{ .ctx = null });
+    defer for (pen_rows[0..live_n]) |a| {
+        if (a.ctx != null) _ = mlx.mlx_array_free(a);
+    };
+    for (batch, 0..) |slot, i| {
+        const gen = &slot.legacy_gen.?;
+        sample_params[i] = gen.sampling;
+        sample_rows[i] = if (committed[i]) gen.penalizedLogits(&pen_rows[i], logits_arr[i]) else logits_arr[i];
     }
     if (live_n > 0) {
         try generate_mod.sampleRows(sample_ids[0..live_n], sample_rows[0..live_n], sample_params[0..live_n], xfm_ptr.s);
@@ -227,11 +245,9 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         const act = batchedTickAction(slot.cancelled.load(.acquire));
         const sampled: ?i32 = if (act.publish) sample_ids[i] else null;
 
+        // Already in `generated_ids` (committed above, before the draw).
+        if (!committed[i]) continue;
         const emit = gen.next_token_id;
-        gen.generated_ids.append(slot.allocator, emit) catch |err| {
-            slot.markError(@errorName(err));
-            continue;
-        };
         gen.advanceStep(1);
         if (emit != 0) slot.was_pad_only = false;
         const val = sampled orelse continue;

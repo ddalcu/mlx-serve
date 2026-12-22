@@ -44,6 +44,7 @@ const lane_qmm = @import("../../../../sdk/blocks/qmm/lane_qmm.zig");
 const ane_mod = @import("../../../../sdk/ane/offload.zig");
 const lilicorr_mod = @import("lilicorr.zig");
 const qmatmulBits = @import("../../../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
+const quant_block = @import("../../../../sdk/quant/block.zig");
 
 const Weights = model_mod.Weights;
 const ModelConfig = model_mod.ModelConfig;
@@ -160,6 +161,7 @@ pub const DflashConfig = struct {
 /// be present — `model_type` (`*_assistant`) is only the discovery-level
 /// "this is a drafter" signal, never the DFlash detection.
 pub const isDflashConfigJson = dflash_contract.isDflashConfigJson;
+pub const isDspine2ConfigJson = dflash_contract.isDspine2ConfigJson;
 
 /// The object holding the DFlash contract triple: DFlash2 checkpoints nest it
 /// under `dflash_config`, v1 assistants declare it at the root. Null when
@@ -187,12 +189,21 @@ pub fn sidecarQuantBits(io: std.Io, allocator: std.mem.Allocator, dir: []const u
 /// read/parse failure is a quiet false — the caller falls through to the
 /// gemma drafter loader, whose own errors are the user-facing ones.
 pub fn probeIsDflash(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) bool {
+    return probeConfig(io, allocator, model_dir, isDflashConfigJson);
+}
+
+/// A DSpine2 config also satisfies `probeIsDflash`, so callers that must
+/// not misroute it into the DFlash loader probe this first.
+pub fn probeIsDspine2(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) bool {
+    return probeConfig(io, allocator, model_dir, isDspine2ConfigJson);
+}
+
+fn probeConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, comptime is: fn (std.json.ObjectMap) bool) bool {
     const content = readConfigFile(io, allocator, model_dir) catch return false;
     defer allocator.free(content);
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch return false;
     defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    return isDflashConfigJson(parsed.value.object);
+    return parsed.value == .object and is(parsed.value.object);
 }
 
 fn readConfigFile(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) ![]u8 {
@@ -221,7 +232,7 @@ pub const IN_DIR_SUBDIR = "drafter";
 pub fn resolveInDirDrafter(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) ?[]u8 {
     if (model_dir.len == 0 or !std.fs.path.isAbsolute(model_dir)) return null;
     const own = std.fs.path.join(allocator, &.{ model_dir, IN_DIR_SUBDIR }) catch return null;
-    if (probeIsDflash(io, allocator, own)) return own;
+    if (probeIsDflash(io, allocator, own) and hasSupportedDrafterQuant(io, allocator, own)) return own;
     allocator.free(own);
     var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true }) catch return null;
     defer dir.close(io);
@@ -244,26 +255,53 @@ pub fn resolveInDirDrafter(io: std.Io, allocator: std.mem.Allocator, model_dir: 
     return pick;
 }
 
+fn hasSupportedDrafterQuant(io: std.Io, allocator: std.mem.Allocator, dir: []const u8) bool {
+    const content = readConfigFile(io, allocator, dir) catch return false;
+    defer allocator.free(content);
+    const bad = quant_block.refusal(allocator, content, &.{}, quant_block.affine_builtins, null) catch return false;
+    if (bad) |r| {
+        defer allocator.free(r.name);
+        log.info("[dflash] skip in-dir drafter {s}: unsupported quantization '{s}'\n", .{ dir, r.name });
+        return false;
+    }
+    return true;
+}
+
 fn servesAsDrafter(io: std.Io, allocator: std.mem.Allocator, dir: []const u8) bool {
     if (!probeIsDflash(io, allocator, dir)) return false;
-    var cfg = parseConfig(io, allocator, dir) catch return false;
+    var cfg = parseConfigWith(io, allocator, dir, false) catch return false;
     cfg.deinit(allocator);
     return true;
 }
 
 pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !DflashConfig {
+    return parseConfigWith(io, allocator, model_dir, true);
+}
+
+fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, log_err: bool) !DflashConfig {
     const content = try readConfigFile(io, allocator, model_dir);
     defer allocator.free(content);
-    return parseConfigFromJson(allocator, content);
+    return parseConfigFromJsonWith(allocator, content, log_err);
 }
 
 pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !DflashConfig {
+    return parseConfigFromJsonWith(allocator, content, true);
+}
+
+fn parseConfigFromJsonWith(allocator: std.mem.Allocator, content: []const u8, log_err: bool) !DflashConfig {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.NotDflashConfig;
     const root = parsed.value.object;
 
     const contract = dflashContractObject(root) orelse return error.NotDflashConfig;
+    if (try quant_block.refusal(allocator, content, &.{}, quant_block.affine_builtins, null)) |r| {
+        defer allocator.free(r.name);
+        if (log_err) {
+            log.err("[dflash] unsupported drafter quantization '{s}': DFlash sidecars load dense or affine quantization only; pass --no-drafter to serve the model without it\n", .{r.name});
+        }
+        return error.UnsupportedDflashQuant;
+    }
     const has_own_lm_head = if (root.get("has_own_lm_head")) |v| switch (v) {
         .bool => v.bool,
         .null => false,
@@ -4052,7 +4090,11 @@ const OwnHeadFix = struct {
 
 test "dflash own head: official Super config and malformed declarations" {
     const alloc = testing.allocator;
-    var super = try parseConfigFromJson(alloc, @embedFile("../../../../fixtures/model-configs/nemotron_h_super_drafter.json"));
+    const raw_super = @embedFile("../../../../fixtures/model-configs/nemotron_h_super_drafter.json");
+    try testing.expectError(error.UnsupportedDflashQuant, parseConfigFromJson(alloc, raw_super));
+    const dense_super = try std.mem.replaceOwned(u8, alloc, raw_super, "\"quantization_config\"", "\"quantization_config_off\"");
+    defer alloc.free(dense_super);
+    var super = try parseConfigFromJson(alloc, dense_super);
     defer super.deinit(alloc);
     try testing.expect(super.has_own_lm_head);
     try testing.expectEqual(@as(u32, 131072), super.draft_vocab_size);
@@ -5392,20 +5434,61 @@ test "dflash2: a quantized selector codebook is refused at load, not at the firs
 }
 
 test "dflash: native LiLiCorr configs preserve borrowed and own output heads" {
-    const cases = [_]struct { source: []const u8, own_head: bool, captures: []const u32 }{
-        .{ .source = @embedFile("../../../../fixtures/lilicorr_config.json"), .own_head = false, .captures = &.{ 0, 17, 34, 50, 67, 84 } },
-        .{ .source = @embedFile("../../../../fixtures/model-configs/nemotron_h_super_drafter.json"), .own_head = true, .captures = &.{ 0, 21, 42, 63, 84 } },
+    const cases = [_]struct { source: []const u8, own_head: bool, captures: []const u32, foreign_quant: bool }{
+        .{ .source = @embedFile("../../../../fixtures/lilicorr_config.json"), .own_head = false, .captures = &.{ 0, 17, 34, 50, 67, 84 }, .foreign_quant = false },
+        .{ .source = @embedFile("../../../../fixtures/model-configs/nemotron_h_super_drafter.json"), .own_head = true, .captures = &.{ 0, 21, 42, 63, 84 }, .foreign_quant = true },
     };
     for (cases) |case| {
         var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, case.source, .{});
         defer parsed.deinit();
         try testing.expect(isDflashConfigJson(parsed.value.object));
-        var config = try parseConfigFromJson(testing.allocator, case.source);
+        const parse_src = if (case.foreign_quant) blk: {
+            try testing.expectError(error.UnsupportedDflashQuant, parseConfigFromJson(testing.allocator, case.source));
+            break :blk try std.mem.replaceOwned(u8, testing.allocator, case.source, "\"quantization_config\"", "\"quantization_config_off\"");
+        } else case.source;
+        defer if (case.foreign_quant) testing.allocator.free(parse_src);
+        var config = try parseConfigFromJson(testing.allocator, parse_src);
         defer config.deinit(testing.allocator);
         try testing.expect(config.lilicorr);
         try testing.expectEqual(case.own_head, config.has_own_lm_head);
         if (case.own_head) try testing.expectEqual(@as(u32, 131072), config.draft_vocab_size);
         try testing.expectEqualSlices(u32, case.captures, config.captureIds());
+    }
+}
+
+test "dflash: unsupported drafter quant blocks are refused at config parse and skipped in-dir" {
+    const alloc = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const super_raw = @embedFile("../../../../fixtures/model-configs/nemotron_h_super_drafter.json");
+    try testing.expectError(error.UnsupportedDflashQuant, parseConfigFromJson(alloc, super_raw));
+
+    const begin = TinyFix.ASSISTANT_CONFIG[0 .. TinyFix.ASSISTANT_CONFIG.len - 1];
+    for ([_][]const u8{
+        ",\"quantization\":{\"bits\":4,\"group_size\":16,\"mode\":\"nvfp4\"}}",
+        ",\"quantization\":{\"bits\":4,\"group_size\":64,\"mode\":\"affine\",\"layers.0.mlp\":{\"mode\":\"mxfp4\"}}}",
+        ",\"quantization\":{\"bits\":7,\"group_size\":64,\"mode\":\"affine\"}}",
+    }) |suffix| {
+        const raw = try std.fmt.allocPrint(alloc, "{s}{s}", .{ begin, suffix });
+        defer alloc.free(raw);
+        try testing.expectError(error.UnsupportedDflashQuant, parseConfigFromJson(alloc, raw));
+    }
+
+    inline for (.{ IN_DIR_SUBDIR, "dflash" }) |subdir| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, subdir);
+        const cfg_sub = subdir ++ "/config.json";
+        try tmp.dir.writeFile(io, .{ .sub_path = cfg_sub, .data = super_raw });
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+        try testing.expectEqual(@as(?[]u8, null), resolveInDirDrafter(io, alloc, root));
+
+        const ok_drafter = try std.fmt.allocPrint(alloc, "{s},\"quantization\":{{\"bits\":4,\"group_size\":64,\"mode\":\"affine\"}}}}", .{begin});
+        defer alloc.free(ok_drafter);
+        try tmp.dir.writeFile(io, .{ .sub_path = cfg_sub, .data = ok_drafter });
+        const found = resolveInDirDrafter(io, alloc, root) orelse return error.TestExpectedDrafter;
+        defer alloc.free(found);
+        try testing.expect(std.mem.endsWith(u8, found, "/" ++ subdir));
     }
 }
 

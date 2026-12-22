@@ -4,7 +4,9 @@
 
 const std = @import("std");
 const abi = @import("../../../abi/plugin.zig");
+const abi_quant = @import("../../../abi/quant.zig");
 const common = @import("../../../abi/common.zig");
+const quant_block = @import("../../../sdk/quant/block.zig");
 const sdk_plugin = @import("../../../sdk/plugin.zig");
 const registry = @import("../../../plugins/registry.zig");
 const served = @import("served.zig");
@@ -13,7 +15,8 @@ const log = @import("../../../sdk/util/log.zig");
 const env = @import("../../../env.zig");
 const json_text = @import("../../../sdk/util/json_text.zig");
 const shard_mod = @import("../../../sdk/weights/shard.zig");
-const FsPackDir = @import("../../../host/registry/pack_dir.zig").FsPackDir;
+const pack_dir_mod = @import("../../../host/registry/pack_dir.zig");
+const FsPackDir = pack_dir_mod.FsPackDir;
 const intree = @import("intree.zig");
 const outside = @import("../../../host/plugins/loader.zig");
 const model_settings = @import("../../../host/registry/model_settings.zig");
@@ -100,19 +103,13 @@ pub fn adapted(b: *Binding) ModelConfig {
 }
 
 /// The plugin's claim and parse of the pack at `model_dir` (caller owns the binding); null for a pack of a type no
-/// plugin serves, `error.PluginDeclinedNoLegacy` for a served type's pack
-/// its plugin declines. The engine's config of a served pack is the legacy parse with this binding attached.
+/// plugin serves, `error.UnsupportedQuantMode`/`error.UnsupportedQuantBits` for an unsupported quantization block, or
+/// `error.PluginDeclinedNoLegacy` for a served type's pack its plugin declines.
 pub fn bindServed(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, config_json: []const u8, per_model: ?[]const u8) !?*Binding {
-    const why = switch (try resolve(io, a, model_dir, config_json, per_model)) {
-        .bound => |b| return b,
-        .declined => |why| why,
+    return switch (try resolveCore(io, a, model_dir, config_json, per_model, true)) {
+        .bound => |b| b,
+        .declined => null,
     };
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const model_type = sdk_plugin.modelTypeOf(arena.allocator(), config_json) catch return null;
-    if (!served.serves(model_type)) return null;
-    log.err("[plugin] {s}: {s}; no other path serves it\n", .{ model_type, why });
-    return error.PluginDeclinedNoLegacy;
 }
 
 /// `table`'s parse of the pack at `dir` (caller owns the binding), for an engine that serves a pack through one named
@@ -186,40 +183,66 @@ pub const Outcome = union(enum) { bound: *Binding, declined: []const u8 };
 /// `per_model` is the pack's `config_overrides` document; null when `raw_json` already has it merged
 /// (`model.parseConfigWith`), so one load merges the layer ONCE and the fingerprint hashes what was parsed.
 pub fn resolve(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, raw_json: []const u8, per_model: ?[]const u8) !Outcome {
+    return resolveCore(io, a, model_dir, raw_json, per_model, false);
+}
+
+fn resolveCore(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, raw_json: []const u8, per_model: ?[]const u8, strict: bool) !Outcome {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
+    const aa = arena.allocator();
     // The plugin parses what the legacy parse reads: the overrides land in both.
     var pack = model_settings.settingsForPack(a, io, model_dir);
     defer pack.deinit(a);
-    const config_json = try mergeOverrides(arena.allocator(), raw_json, per_model, model.getConfigOverrides());
-    const model_type = try sdk_plugin.modelTypeOf(arena.allocator(), config_json);
-    if (!served.serves(model_type) and outside.loaded().len == 0) return .{ .declined = "type not served" };
-    var fs = FsPackDir.open(io, model_dir) catch return .{ .declined = "pack dir unreadable" };
-    defer fs.close();
-    const dir = fs.packDir();
-    const table = claimant(model_type, config_json, &dir) orelse
-        return .{ .declined = if (served.serves(model_type)) "no single claimant" else "type not served" };
-    const settings = try parseSettingsOf(arena.allocator(), pack);
-    const b = try a.create(Binding);
-    b.* = .{ .table = table, .outside = outside.ownerOf(table) != null };
-    const v = table.parse(&dir, abi.Str.of(config_json), .of(settings), null, false, &b.parsed);
-    if (!v.isOk()) {
-        if (settings.len > 0) log.err("[plugin] {s}: refused under its model settings {s}\n", .{ model_type, settings });
-        a.destroy(b);
-        return .{ .declined = v.why.slice() };
+    const config_json = try mergeOverrides(aa, raw_json, per_model, model.getConfigOverrides());
+    const model_type = try sdk_plugin.modelTypeOf(aa, config_json);
+    const is_served = served.serves(model_type);
+    var fs = FsPackDir.open(io, model_dir) catch null;
+    defer if (fs) |*f| f.close();
+    const dir = if (fs) |*f| f.packDir() else pack_dir_mod.none;
+    const outside_model: ?*const abi.ModelTable = if (outside.winner(model_type, config_json, &dir)) |p| p.entry().model else null;
+    if (strict and outside_model == null) {
+        var out_quant: [16]*const abi_quant.QuantTable = undefined;
+        if (try quant_block.refusal(aa, config_json, outside.quantTables(&out_quant), &quant_block.builtins, &dir)) |r| {
+            log.err("[quant] {s}: unsupported quantization '{s}'\n", .{ model_type, r.name });
+            return switch (r.kind) {
+                .mode => error.UnsupportedQuantMode,
+                .bits => error.UnsupportedQuantBits,
+            };
+        }
     }
-    if (!ringCoversWindows(table, &b.parsed)) {
-        b.destroy(a);
-        return .{ .declined = "sliding ring narrower than a sliding window" };
+    const declined_why: []const u8 = blk: {
+        if (!is_served and outside.loaded().len == 0) break :blk "type not served";
+        if (fs == null) break :blk "pack dir unreadable";
+        const table = outside_model orelse
+            claimantIn(&registry.entries, model_type, config_json, &dir) orelse
+            break :blk if (is_served) "no single claimant" else "type not served";
+        const settings = try parseSettingsOf(aa, pack);
+        const b = try a.create(Binding);
+        b.* = .{ .table = table, .outside = outside_model != null };
+        const v = table.parse(&dir, abi.Str.of(config_json), .of(settings), null, false, &b.parsed);
+        if (!v.isOk()) {
+            if (settings.len > 0) log.err("[plugin] {s}: refused under its model settings {s}\n", .{ model_type, settings });
+            a.destroy(b);
+            break :blk v.why.slice();
+        }
+        if (!ringCoversWindows(table, &b.parsed)) {
+            b.destroy(a);
+            break :blk "sliding ring narrower than a sliding window";
+        }
+        // The engine reads an embedding pack's pooling from its folder name, which `parse` never sees: an encoder serves
+        // under that config's pooling, a decoder only where its plugin serves the embedding batch.
+        if (!b.parsed.caps.embed and !served.servesDecoderEmbedding(model_type) and model.poolingFromDirName(std.fs.path.basename(model_dir), model_type) != null) {
+            b.destroy(a);
+            break :blk "an embedding pack by its folder name";
+        }
+        b.readBillTerms();
+        return .{ .bound = b };
+    };
+    if (strict and is_served) {
+        log.err("[plugin] {s}: {s}; no other path serves it\n", .{ model_type, declined_why });
+        return error.PluginDeclinedNoLegacy;
     }
-    // The engine reads an embedding pack's pooling from its folder name, which `parse` never sees: an encoder serves
-    // under that config's pooling, a decoder only where its plugin serves the embedding batch.
-    if (!b.parsed.caps.embed and !served.servesDecoderEmbedding(model_type) and model.poolingFromDirName(std.fs.path.basename(model_dir), model_type) != null) {
-        b.destroy(a);
-        return .{ .declined = "an embedding pack by its folder name" };
-    }
-    b.readBillTerms();
-    return .{ .bound = b };
+    return .{ .declined = declined_why };
 }
 
 /// What discovery reads of a served pack: the stub parse's shell and caps.
@@ -241,7 +264,7 @@ pub fn stubOf(io: std.Io, a: std.mem.Allocator, model_dir: []const u8, raw_json:
     var p: abi.Parsed = .{};
     if (!table.parse(&dir, abi.Str.of(config_json), .{}, null, true, &p).isOk()) return null;
     defer table.free_parsed(&p);
-    return .{ .shell = p.shell, .caps = p.caps, .speaks = p.speech.codebooks != 0 };
+    return .{ .shell = p.shell, .caps = p.caps, .speaks = p.speech.codebooks != 0, .thinking_default = p.chat.thinking_default };
 }
 
 fn optF32(v: f32) ?f32 {
@@ -1096,4 +1119,63 @@ test "spannedResidentBytes bills rank-0 unsharded embed and FP32 head accurately
     try testing.expect(rank0_bill > naive_rank0 + 10 * GiB);
     try testing.expectEqual((shards - embed_head_disk) * 20 / 64 + embed_head_disk + head_extra, rank0_bill);
     try testing.expectEqual((shards - embed_head_disk) * 22 / 64, worker_bill);
+}
+
+test "bindServed refuses unclaimed quant blocks by name and honors loaded outside quant plugins" {
+    const a = testing.allocator;
+    const io = testing.io;
+    const cases = [_]struct { json: []const u8, err: anyerror }{
+        .{ .json = @embedFile("../../../fixtures/model-configs/mistral.json"), .err = error.UnsupportedQuantMode },
+        .{ .json = @embedFile("../../../fixtures/model-configs/nemotron-h.json"), .err = error.UnsupportedQuantMode },
+        .{ .json = "{\"model_type\":\"deepseek_v41\",\"quantization_config\":{\"quant_method\":\"bitsandbytes\"}}", .err = error.UnsupportedQuantMode },
+        .{ .json = "{\"model_type\":\"qwen4_exp\",\"quantization_config\":{\"quant_method\":\"compressed-tensors\"}}", .err = error.UnsupportedQuantMode },
+        .{ .json = "{\"model_type\":\"qwen3\",\"quantization\":{\"bits\":7,\"group_size\":64}}", .err = error.UnsupportedQuantBits },
+    };
+    for (cases) |c| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = c.json });
+        var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+        try testing.expectError(c.err, bindServed(io, a, dir, c.json, null));
+    }
+
+    const ToyQuant = struct {
+        fn claims(blk: abi_quant.Str, _: abi_quant.Str) callconv(.c) abi_quant.Claim {
+            return if (std.mem.indexOf(u8, blk.slice(), "\"toy_quant\"") != null) .by_type else .no;
+        }
+        fn validate(_: abi_quant.Str, _: abi_quant.Str, _: *const abi_quant.PackDir) callconv(.c) abi_quant.Verdict {
+            return .ok;
+        }
+        const table: abi_quant.QuantTable = .{
+            .name = abi_quant.Str.of("toy_quant"),
+            .claims = &claims,
+            .validate = &validate,
+            .bill = undefined,
+            .open = undefined,
+            .close = undefined,
+            .load_tensor = undefined,
+            .load_bank = undefined,
+            .release = undefined,
+            .matmul = undefined,
+            .moe = undefined,
+        };
+    };
+    const qwen4_toy = try std.mem.replaceOwned(u8, a, @embedFile("../../../fixtures/model-configs/qwen4_exp-nvidia-fp4.json"), "\"modelopt\"", "\"toy_quant\"");
+    defer a.free(qwen4_toy);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = qwen4_toy });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    try testing.expectError(error.UnsupportedQuantMode, bindServed(io, a, dir, qwen4_toy, null));
+
+    const st = outside.process.get();
+    const saved = st.*;
+    defer st.* = saved;
+    var entries: [1]sdk_plugin.Entry = undefined;
+    st.* = .{ .set = .{ .entries = .initBuffer(&entries) } };
+    st.set.entries.appendAssumeCapacity(.{ .plugin = .{ .name = "toy_quant", .kind = .quant }, .quant = &ToyQuant.table });
+    const b = (try bindServed(io, a, dir, qwen4_toy, null)) orelse return error.TestExpectedBound;
+    b.destroy(a);
 }

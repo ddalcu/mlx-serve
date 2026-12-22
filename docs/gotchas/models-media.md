@@ -282,6 +282,26 @@ tokens, while every single response was fluent and no token window repeated. Fix
 
 ## Media backends and parity
 
+### A valid portrait hid a missing audio weight
+
+The H3 reference decoder prepared a formatted refusal before decoding. Even on success it filled the host's
+message buffer, so a missing Realita audio weight appeared as a bad photo. Format the refusal only on failure.
+The image and video tests check the empty buffer after decoding. The shared media fixture checks it after every successful step.
+
+### Adding avatar speed presets changed the reference render
+
+Packing extra diffusion times into Realita's four-step table switched the quantized matrix multiply at load time.
+Even the original modulation rows changed. Project the reference schedule separately and join the results before
+freeing each block's weights. The Realita time table test compares all six projections with a standalone schedule
+on a real pack supplied through `MINIMAX_H3_DIR`.
+
+### Portrait size changed later avatar requests
+
+Realita's Qwen vision tower produced different features for the same portrait depending on the first grid after startup.
+MLX cached a shape-dependent default for padding 72- and 80-wide attention heads to 96. The Metal patch caches only
+the override and computes the automatic choice on each call. `tests/test_mlx_sdpa_padding.sh` compares alternating
+grids against explicitly selected kernels.
+
 ### A faithful port that made the model worse (H3 `<Picture i>` splice)
 Defect: splicing fl2va keyframes into the text conditioning as the reference does inverted frame 0 (+215 → -98
 contrast). Cause: the tower's rows carry 41x a token embedding's norm in the residual stream, competing with the

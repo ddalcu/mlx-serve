@@ -72,6 +72,7 @@ const schemaMasksThinking = @import("../chat/reasoning/request.zig").schemaMasks
 const continueFinalMessageRequested = @import("request_text.zig").continueFinalMessageRequested;
 const continuationRejectReason = @import("request_text.zig").continuationRejectReason;
 const joinedTextParts = @import("request_text.zig").joinedTextParts;
+const partLines = @import("request_text.zig").partLines;
 const requestCacheKey = @import("request_text.zig").requestCacheKey;
 const echoModelName = @import("request_text.zig").echoModelName;
 const nChoicesRejectReason = @import("completions.zig").nChoicesRejectReason;
@@ -229,8 +230,10 @@ pub fn handleChatCompletions(
                 const img_slot = try media.openImages();
                 const vid_slot = try media.openVideos();
                 const aud_slot = try media.openAudio();
+                var lines: usize = 0;
                 for (arr.items) |part| {
                     if (part != .object) continue;
+                    lines += partLines(part, &.{"text"});
                     const ptype = part.object.get("type") orelse continue;
                     if (ptype != .string) continue;
                     if (export_mode and (std.mem.eql(u8, ptype.string, "image_url") or std.mem.eql(u8, ptype.string, "video_url") or std.mem.eql(u8, ptype.string, "input_audio"))) {
@@ -242,7 +245,9 @@ pub fn handleChatCompletions(
                             image_decode_failed = true;
                             continue;
                         };
+                        const n = media.images(img_slot).items.len;
                         if (!appendImageUrlContent(allocator, media.images(img_slot), url, visionPreprocFromConfig(config))) image_decode_failed = true;
+                        for (media.images(img_slot).items[n..]) |*img| img.text_lines = lines;
                     } else if (std.mem.eql(u8, ptype.string, "video_url")) {
                         // A video is, on the wire, an ordered array of already-
                         // decoded frame images — no video codec exists anywhere
@@ -801,7 +806,7 @@ pub fn handleChatCompletions(
             prompt_ids_raw,
             has_tools,
             kv_quant_override,
-            if (stream.ablation) |a| a.key else 0,
+            (if (stream.ablation) |a| a.key else 0) ^ stream.cache_group,
             cache_key,
             stream.cache_deadline_ms,
         );

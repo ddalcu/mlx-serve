@@ -309,6 +309,8 @@ pub const ModelConfig = struct {
     dist_dsv41: ?@import("../../plugins/deepseek_v41/deepseek_v41.zig").Pair = null,
     /// Tensor-parallel rank: its slice of each MoE expert (`applyShard`).
     dist_shard: ?distributed.Shard = null,
+    /// Negotiated rank-zero plugin limit. Zero keeps the worker's single shared cache.
+    dist_tensor_slots: ?u32 = null,
     partial_rotary_factor: f32 = 1.0,
     attn_output_gate: bool = false,
 

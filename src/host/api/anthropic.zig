@@ -63,6 +63,7 @@ const resolveReasoningPolicy = @import("../chat/reasoning/request.zig").resolveR
 const splitNonStreamResponse = @import("../chat/reasoning/request.zig").splitNonStreamResponse;
 const continuationRejectReason = @import("request_text.zig").continuationRejectReason;
 const joinedTextParts = @import("request_text.zig").joinedTextParts;
+const partLines = @import("request_text.zig").partLines;
 const requestCacheKey = @import("request_text.zig").requestCacheKey;
 const echoModelName = @import("request_text.zig").echoModelName;
 const requestPld = @import("request_options.zig").requestPld;
@@ -369,8 +370,12 @@ pub fn handleAnthropicMessages(
                                 if (joined.owned) try content_allocs.append(allocator, joined.text);
                                 result_text = joined.text;
                                 // Claude Code's Read tool returns an image as a block here.
+                                var lines: usize = 0;
                                 for (result_arr.items) |part| {
+                                    lines += partLines(part, &.{"text"});
+                                    const n = media.images(result_imgs).items.len;
                                     if (!try appendAnthropicImageBlock(allocator, media.images(result_imgs), part, visionPreprocFromConfig(config))) image_decode_failed = true;
+                                    for (media.images(result_imgs).items[n..]) |*img| img.text_lines = lines;
                                 }
                             },
                             else => {},
@@ -383,8 +388,11 @@ pub fn handleAnthropicMessages(
                     var msg_text = std.ArrayList(u8).empty;
                     defer msg_text.deinit(allocator);
                     const img_slot = try media.openImages();
+                    var lines: usize = 0;
                     for (arr.items) |block| {
                         if (block != .object) continue;
+                        lines += partLines(block, &.{"text"});
+                        const n = media.images(img_slot).items.len;
                         const btype = if (block.object.get("type")) |t| (if (t == .string) t.string else "") else "";
                         if (std.mem.eql(u8, btype, "text")) {
                             const text = if (block.object.get("text")) |t| (if (t == .string) t.string else "") else "";
@@ -395,6 +403,7 @@ pub fn handleAnthropicMessages(
                         } else if (!try appendAnthropicImageBlock(allocator, media.images(img_slot), block, visionPreprocFromConfig(config))) {
                             image_decode_failed = true;
                         }
+                        for (media.images(img_slot).items[n..]) |*img| img.text_lines = lines;
                     }
                     if (msg_text.items.len > 0 or media.images(img_slot).items.len > 0) {
                         const owned_text = if (msg_text.items.len > 0) blk: {

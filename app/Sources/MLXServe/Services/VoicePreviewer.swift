@@ -69,7 +69,12 @@ final class VoicePreviewer: ObservableObject {
         inFlight = Task { [weak self] in
             guard let self else { return }
             let text = KokoroVoiceCatalog.previewSentence(for: voice)
-            let data = await self.synthesize(text, engine == .lfm3 ? .lfm3(voice: voice) : .kokoro(voice: voice))
+            let selection: NeuralVoice = switch engine {
+            case .phonon: .phonon
+            case .lfm3: .lfm3(voice: voice)
+            default: .kokoro(voice: voice)
+            }
+            let data = await self.synthesize(text, selection)
             // A newer preview started while this one was synthesizing — drop it
             // rather than talking over the voice the user actually wants.
             guard self.generation == gen else { return }

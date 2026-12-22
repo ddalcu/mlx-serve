@@ -1022,6 +1022,22 @@ pub const ModelRegistry = struct {
         return !model_discovery.isTranscriptionCompanion(entry.arch_hint);
     }
 
+    /// A ready companion nobody holds or pins, once no ready model that transcribes with one is left:
+    /// taking no slot, nothing else would free it. Nemotron Transcribe times and diarizes itself. Caller holds `mutex`.
+    pub fn pickOrphanCompanionLocked(self: *ModelRegistry) ?*LoadedModel {
+        var orphan: ?*LoadedModel = null;
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry_ptr| {
+            const entry = entry_ptr.*;
+            if (entry.state != .ready) continue;
+            if (takesSlot(entry)) {
+                const cfg = entry.config orelse continue;
+                if (cfg.qwen_audio != null or cfg.speech() != null) return null;
+            } else if (entry.refcount.load(.acquire) == 0 and !entry.keep_resident) orphan = entry;
+        }
+        return orphan;
+    }
+
     /// Resident and loading entries that take a slot, `exclude_id` aside.
     /// Caller holds `mutex`.
     fn countSlotsLocked(self: *const ModelRegistry, exclude_id: []const u8) u32 {
@@ -1406,13 +1422,15 @@ pub const ModelRegistry = struct {
     /// Merge note: this arm came from the branch's
     /// `scheduler.loadErrorFor`, which this function replaced — the name-based
     /// half survived the refactor, the second name did not.
-    pub fn loadErrorFromName(name: ?[]const u8) error{ LoadFailed, InsufficientMemory, DistWorkerNotJoined, GpuTimeout, GpuContextLost } {
+    pub fn loadErrorFromName(name: ?[]const u8) error{ LoadFailed, InsufficientMemory, DistWorkerNotJoined, GpuTimeout, GpuContextLost, UnsupportedQuantMode, UnsupportedQuantBits } {
         if (name) |n| {
             if (std.mem.eql(u8, n, "GpuContextLost")) return error.GpuContextLost;
             if (std.mem.eql(u8, n, "GpuTimeout")) return error.GpuTimeout;
             if (std.mem.eql(u8, n, "InsufficientMemory")) return error.InsufficientMemory;
             if (std.mem.eql(u8, n, "OutOfMemory")) return error.InsufficientMemory;
             if (std.mem.eql(u8, n, "DistWorkerNotJoined")) return error.DistWorkerNotJoined;
+            if (std.mem.eql(u8, n, "UnsupportedQuantMode")) return error.UnsupportedQuantMode;
+            if (std.mem.eql(u8, n, "UnsupportedQuantBits")) return error.UnsupportedQuantBits;
         }
         return error.LoadFailed;
     }
@@ -1430,6 +1448,8 @@ pub const ModelRegistry = struct {
         try std.testing.expectEqual(error.GpuTimeout, loadErrorFromName("GpuTimeout"));
         // And a lost GPU context surfaces its own 503 instead of a generic load failure.
         try std.testing.expectEqual(error.GpuContextLost, loadErrorFromName("GpuContextLost"));
+        try std.testing.expectEqual(error.UnsupportedQuantMode, loadErrorFromName("UnsupportedQuantMode"));
+        try std.testing.expectEqual(error.UnsupportedQuantBits, loadErrorFromName("UnsupportedQuantBits"));
         // Everything else stays a load failure — guessing a diagnosis is worse
         // than reporting the honest generic one.
         try std.testing.expectEqual(error.LoadFailed, loadErrorFromName("FileNotFound"));

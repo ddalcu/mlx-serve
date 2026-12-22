@@ -949,6 +949,7 @@ fn handleResponsesInner(
             .vision_embeddings = slot_ve_resp,
             .media = mm.media,
             .cache_key = cache_key,
+            .cache_group = stream.cache_group,
             .client = stream.client,
             .priority = stream.priority,
             .mrope_pos = slot_mrope.pos,
@@ -1115,6 +1116,8 @@ fn handleResponsesInner(
             log.info("  <- {d}+{d} tokens streamed [client_disconnect]\n", .{ ts.prompt_tokens, ts.completion_tokens });
             return;
         }
+
+        log.debug("  reply ({d}b): {s}\n", .{ gate.raw_buf.items.len, gate.raw_buf.items });
 
         tool_reasoning_streamed = gate.reasoning_streamed;
         if (!constrained_proto) {

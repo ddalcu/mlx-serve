@@ -1239,6 +1239,7 @@ const ZH: Record<string, string> = {
   "Waiting…": "等待中…",
   "WebM encoder returned no data.": "WebM 编码器未返回数据。",
   "WebM recording failed.": "WebM 录制失败。",
+  "Live microphone · speech boundaries, interruptions and streaming transcripts": "实时麦克风 · 语音边界检测、打断和流式转写",
   "WebSocket transport · per-connection store-false cache · sequential turns":
     "WebSocket 传输 · 每连接 store=false 缓存 · 顺序轮次",
   "What makes it, the material, the space…": "声源、材质、空间…",

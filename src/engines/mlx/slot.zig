@@ -1,6 +1,7 @@
 //! A request slot: per-request state the inference thread drives and the connection thread drains.
 
 const std = @import("std");
+const log = @import("../../sdk/util/log.zig");
 const abi = @import("../../abi/engine.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const transformer_mod = @import("transformer.zig");
@@ -328,7 +329,8 @@ pub const Slot = struct {
             .cache_key = params.cache_key,
             .session = params.session,
             .client = params.client,
-            .request_id = metrics_mod.nextRequestId(),
+            // The submitting connection's id, so log lines and the dashboard agree.
+            .request_id = if (log.requestId() != 0) log.requestId() else metrics_mod.nextRequestId(),
             .mrope_pos = params.mrope_pos,
             .mrope_total = params.mrope_total,
             .mrope_delta = params.mrope_delta,
@@ -399,7 +401,7 @@ pub const Slot = struct {
             .prompt_logprobs = params.prompt_logprobs,
             .prompt_logprobs_buf = .empty,
             .skip_prefix_cache = params.prompt_logprobs,
-            .cache_variant = (if (params.ablation) |a| a.key else params.adapter_id) ^ (if (params.glp) glp.cache_variant else 0),
+            .cache_variant = (if (params.ablation) |a| a.key else params.adapter_id) ^ (if (params.glp) glp.cache_variant else 0) ^ params.cache_group,
             .priority = params.priority,
         };
 
@@ -798,4 +800,32 @@ test "a +glp request keys its own prefix-cache variant and asks its forwards to 
     defer steered.deinit();
     try testing.expect(!plain.ctx.glp and plain.cache_variant == 0);
     try testing.expect(steered.ctx.glp and steered.cache_variant != 0);
+}
+
+test "a request's X-Cache-Group salts its prefix-cache variant; two groups never share entries" {
+    const testing = std.testing;
+    var lm: model_registry_mod.LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    lm.prefix_cache = null;
+    var cfg: ModelConfig = .{};
+    cfg.num_hidden_layers = 0;
+    var params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1 };
+    const plain = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer plain.deinit();
+    params.cache_group = 77;
+    const grouped = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer grouped.deinit();
+    params.cache_group = 78;
+    const other = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer other.deinit();
+    try testing.expect(plain.cache_variant == 0);
+    try testing.expectEqual(@as(u64, 77), grouped.cache_variant);
+    try testing.expectEqual(@as(u64, 78), other.cache_variant);
+    // The group composes with the adapter/variant salts instead of replacing them.
+    params.cache_group = 77;
+    params.adapter_id = 9;
+    const grouped_adapter = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer grouped_adapter.deinit();
+    try testing.expectEqual(@as(u64, 9) ^ 77, grouped_adapter.cache_variant);
 }

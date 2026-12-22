@@ -50,7 +50,8 @@ at the top level over MXFP4 `switch_mlp` banks, the head as `language_model.mtp.
   MXFP4 g32 routed layer with ≥10% dead channels (a W2 column all ±0) keeps only its live W1 rows and W2 columns
   (`weights.compactBanks`; an E8M0 NaN scale keeps it dense); elsewhere they stay dense, as compact costs a many-chat decode a
   third. A call reads them in place only where a dense layer does (`readsInPlace`); a wider one runs the dense layer's own path
-  (expert runs up to 32 rows, then the sorted one) over the routed experts, rebuilt dense per call: an in-place sum over 9-32
+  (expert runs up to 32 rows, 64 off NAX, then the sorted one; a quantized bank sorts even under 4 rows/expert, where the per-row fallback
+  still walks an expert's duplicates adjacently for L2) over the routed experts, rebuilt dense per call: an in-place sum over 9-32
   rows moves the final embedding 3%.
 - **Fused Metal Kernels (`kernels.zig`)**: `dsaSparseMqaPrefill`, `dsaIndexerScores`, `gdpConvSiluL2`, `gdpHouseholderPrefill`,
   `gdpHouseholderPrenormSeq`,

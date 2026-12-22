@@ -1668,6 +1668,12 @@ pub fn register(set: *kc.Set) !void {
         try check(set.a, .{ .name = "nemochonk_gdp_recur" ++ suffix, .threads = 128 }, 0);
     }
 
+    const fusion = @import("fusion_cuda.zig");
+    inline for (.{ fusion.activation_kernel, fusion.write_kernel }) |k| {
+        try kc.limits.checkCudaAll(set.a, .{ .name = k.name, .threads = fusion.threads }, 0);
+    }
+    try kc.limits.checkCudaAll(set.a, .{ .name = fusion.read_kernel.name, .threads = fusion.rms_threads }, 4 * @sizeOf(f32));
+
     try kit.add(set, Expert, &picks_l, .{ .runs = false }, expertSpec(false));
     try kit.add(set, Expert, &runs_l, .{ .runs = true }, expertSpec(true));
     try kit.add(set, CompactUp, &compact_up_l, .{}, .{

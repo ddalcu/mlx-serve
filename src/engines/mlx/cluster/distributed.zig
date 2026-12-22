@@ -582,6 +582,9 @@ pub const OP_DSV41_TP_DRAFT = wire.op("dsv41_tp_draft");
 pub const OP_DSV41_TP_PIPE = wire.op("dsv41_tp_pipe");
 /// Tensor parallel for a `ModelTable.dist` plugin: one lockstep forward step (rows, pos, mode, logits, tok0/ids).
 pub const OP_PLUGIN_TP = wire.op("plugin_tp");
+pub const OP_PLUGIN_TP_BATCH = wire.op("plugin_tp_batch");
+pub const OP_PLUGIN_TP_SELECT = wire.op("plugin_tp_select");
+pub const OP_PLUGIN_TP_FREE = wire.op("plugin_tp_free");
 pub const OP_RELEASE = wire.OP_RELEASE;
 
 comptime {
@@ -715,6 +718,8 @@ const Plan = struct {
     moe_rows: u8 = 0,
     /// Both ranks must submit the same number of sums in the same order.
     prefill_overlap: bool = false,
+    /// Zero keeps the single-cache plugin protocol.
+    tensor_slots: u32 = 0,
 
     fn msg(p: Plan, name_len: usize) Msg {
         return .{ MAGIC, @backingInt(p.mode), @intCast(p.span.start), @intCast(p.span.end), @intCast(p.span.total), @intCast(name_len), p.hidden, p.experts };
@@ -734,7 +739,8 @@ const Plan = struct {
 
     /// The plan's second message: the model's identity, then rank 0's choices for the group.
     fn idMsg(p: Plan, id: u64) Msg {
-        return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.sum, @intFromBool(p.head8), p.moe_rows, @intFromBool(p.prefill_overlap) };
+        const flags = (p.tensor_slots << 1) | @intFromBool(p.prefill_overlap);
+        return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.sum, @intFromBool(p.head8), p.moe_rows, @bitCast(flags) };
     }
 
     /// `idMsg` read back into `p`: the identity it names. A cap past this build's fused MoE is refused.
@@ -746,8 +752,8 @@ const Plan = struct {
         p.sum = @intCast(idm[4]);
         p.head8 = idm[5] != 0;
         p.moe_rows = @intCast(idm[6]);
-        if (idm[7] != 0 and idm[7] != 1) return error.DistBadMessage;
-        p.prefill_overlap = idm[7] == 1;
+        p.prefill_overlap = idm[7] & 1 != 0;
+        p.tensor_slots = @as(u32, @bitCast(idm[7])) >> 1;
         return @as(u64, @as(u32, @bitCast(idm[1]))) | @as(u64, @as(u32, @bitCast(idm[2]))) << 32;
     }
 
@@ -923,7 +929,7 @@ pub const Peer = struct {
     /// DeepSeek-V4.1: the worker's layers in the middle or tail of the trunk.
     remote: ?LayerSpan = null,
     ready: bool = false,
-    /// A worker refused or failed its load: it has left, and nothing waits on it again.
+    /// A failed load or partial broadcast leaves the group unable to accept another step.
     failed: bool = false,
     /// Exchanges with the worker since the group formed (`/props` cluster).
     exchanges: u64 = 0,
@@ -933,7 +939,9 @@ pub const Peer = struct {
     /// per microsecond a rank receives through an all_gather.
     host_calib_us: u64 = 0,
     link_bytes_per_us: f64 = 0,
-    /// `link` as the rows job talks over it (`rowsPair`).
+    tensor_slots: u32 = 0,
+    selected: u32 = 0,
+    /// Control and payload link for rows jobs and tensor plugins.
     split_link: wire.Link = undefined,
 
     /// A pair's worker (rank 1).
@@ -1320,12 +1328,22 @@ fn samePlannedStages(planned: Shard, wants: bool) !void {
 pub const Part = union(enum) { span: LayerSpan, shard: Shard, remote: LayerSpan };
 
 pub fn planFor(model_dir: []const u8, config: *const model_mod.ModelConfig) !?Part {
+    return planForSlots(model_dir, config, 1);
+}
+
+pub fn tensorSlots(caps: abi.Caps, limit: u32) u32 {
+    if (!caps.tensor_batched or !caps.batches_decode or caps.streamed_weights) return 0;
+    if (caps.owns_decode_state and !caps.slot_state) return 0;
+    return @min(limit, std.math.maxInt(i32));
+}
+
+pub fn planForSlots(model_dir: []const u8, config: *const model_mod.ModelConfig, limit: u32) !?Part {
     if (!serves(model_dir)) return null;
     const p = try join();
     if (p.planned) {
         try p.samePlannedCopy(model_dir);
-        if (p.shard) |sh| if (config.isDsv41()) try samePlannedStages(sh, dsv41DraftShard(cluster().group.?.io, config, model_dir));
-    } else try plan(p, config, model_dir);
+        if (p.shard) |sh| if (nativeDsv41(config, p.mode)) try samePlannedStages(sh, dsv41DraftShard(cluster().group.?.io, config, model_dir));
+    } else try plan(p, config, model_dir, limit);
     if (p.remote) |r| return .{ .remote = r };
     return if (p.shard) |sh| .{ .shard = sh } else .{ .span = p.span };
 }
@@ -1392,6 +1410,11 @@ pub fn pluginSupportsTensor(config: *const model_mod.ModelConfig, size: u32) boo
     return plugin_config.supportsTensor(config, size);
 }
 
+// A plugin can claim the same model type with its own private parse and tensor layout.
+fn nativeDsv41(config: *const model_mod.ModelConfig, mode: Mode) bool {
+    return config.isDsv41() and (mode != .tensor or !pluginHasDist(config));
+}
+
 /// Whether every rank of a `size`-Mac tensor group runs the plugin's whole forward on its slice, summing over the
 /// group's collectives (`makeDistOps`): a `ModelTable.dist` plugin, or Qwen4's expert split when `size` divides
 /// every expert evenly.
@@ -1414,7 +1437,7 @@ pub fn shareForRanks(g: Group, config: *const model_mod.ModelConfig, whole: u64,
     const n: u64 = config.num_hidden_layers;
     if (n == 0 or avail.len < 2 or avail.len > max_ranks or avail.len != g.size) return whole;
     for (avail[1..]) |m| if (m == 0) return whole;
-    if (config.isDsv41()) {
+    if (nativeDsv41(config, g.mode)) {
         if (g.mode == .tensor) return tensorShare(whole, g.size);
         if (g.mode != .pipeline or g.size != 2) return whole;
         const r = dsv41_mod.pairRange(config, avail[0], avail[1]) orelse return whole;
@@ -1563,7 +1586,7 @@ fn groupFits(mode: Mode, config: *const model_mod.ModelConfig, size: u32) !void 
         .rows => {},
         .tensor => {
             if (pluginSupportsTensor(config, size)) return;
-            if (size > 2 and !config.isDsv41() and !config.isQwen4()) {
+            if (size > 2 and !nativeDsv41(config, mode) and !config.isQwen4()) {
                 log.err("[dist] {d} Macs with --dist tensor serve only DeepSeek-V4.1, Qwen4 or a tensor-capable plugin; {s} pairs two\n", .{ size, config.model_type });
                 return error.DistNeedsPair;
             }
@@ -1596,9 +1619,9 @@ fn tensorPlanShard(config: *const model_mod.ModelConfig, size: u32) !Shard {
     return .{ .rank = 0, .size = size };
 }
 
-fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8) !void {
+fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8, limit: u32) !void {
     try groupFits(self.mode, config, cluster().group.?.size);
-    if (config.isDsv41()) return planDsv41(self, config, model_dir);
+    if (nativeDsv41(config, self.mode)) return planDsv41(self, config, model_dir);
     const can_pipe = self.mode == .pipeline and supportsPipeline(config);
     const can_tensor = self.mode == .tensor and lockstepTensor(config, self.link.size);
     if (!can_pipe and !can_tensor) {
@@ -1612,6 +1635,11 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
             self.shard = try tensorPlanShard(config, self.link.size);
             pl.prefill_overlap = self.link.size == 2 and env.one(.MLX_SERVE_TP_PREFILL_OVERLAP);
             self.prefill_overlap = pl.prefill_overlap;
+            self.split_link = wireOf(&self.link);
+            self.selected = 0;
+            self.tensor_slots = if (pluginSupportsTensor(config, self.link.size)) tensorSlots(config.caps(), limit) else 0;
+            pl.tensor_slots = self.tensor_slots;
+            log.info("[dist] tensor plugin: {d} live text slot(s)\n", .{@max(1, pl.tensor_slots)});
             if (pluginSupportsTensor(config, self.link.size))
                 log.info("[dist] tensor (plugin): {s} sharded across {d} Macs\n", .{ std.fs.path.basename(self.model), self.link.size })
             else
@@ -2460,7 +2488,13 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
         fail.send(link, MISMATCH);
         return error.DistModelMismatch;
     }
-    if (config.isDsv41()) return serveDsv41(io, allocator, link, dir, &config, pl) catch |err| {
+    if (pl.tensor_slots != 0 and (pl.mode != .tensor or !pluginSupportsTensor(&config, link.size) or
+        tensorSlots(config.caps(), pl.tensor_slots) != pl.tensor_slots))
+    {
+        fail.send(link, MISMATCH);
+        return error.DistArchUnsupported;
+    }
+    if (nativeDsv41(&config, pl.mode)) return serveDsv41(io, allocator, link, dir, &config, pl) catch |err| {
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
     };
@@ -2468,7 +2502,7 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
     };
-    if (pl.mode == .tensor and lockstepTensor(&config, link.size)) return servePluginTensor(io, allocator, link, dir, &config, pl.prefill_overlap) catch |err| {
+    if (pl.mode == .tensor and lockstepTensor(&config, link.size)) return servePluginTensor(io, allocator, link, dir, &config, pl) catch |err| {
         log.err("[dist] worker: {s}\n", .{@errorName(err)});
         return err;
     };
@@ -2702,32 +2736,248 @@ pub fn tensorOps(link: *const Link, prefill_overlap: bool) abi.DistOps {
     return d;
 }
 
-/// Host (rank 0): broadcasts one lockstep tensor-parallel plugin forward step to every worker rank (`1..size-1`).
-pub fn broadcastPluginTpStep(self: *Peer, mode: abi.Mode, logits: abi.Logits, pos: usize, tokens: []const u32) !void {
+const max_tensor_batch = @import("../batched/layered.zig").MAX_BATCH_ROWS;
+
+/// Complete the header and payload on each link before moving to the next rank.
+fn sendPluginStep(link: wire.Link, m: Msg, body: []const i32) !void {
+    if (body.len == 0) return link.sendOpAll(m);
+    const a = mlx.mlx_array_new_data(body.ptr, &.{@intCast(body.len)}, 1, .int32);
+    defer _ = mlx.mlx_array_free(a);
+    for (1..link.size) |r| {
+        try link.sendOp(m, @intCast(r));
+        try link.sendNow(a, @intCast(r));
+    }
+}
+
+pub fn broadcastPluginTpFree(self: *Peer, gen: u32) void {
+    if (!self.ready) return;
+    if (self.selected == gen) self.selected = 0;
+    for (1..self.split_link.size) |r| {
+        self.split_link.sendOp(.{ OP_PLUGIN_TP_FREE, @bitCast(gen), 0, 0, 0, 0, 0, 0 }, @intCast(r)) catch |err| {
+            self.failed = true;
+            self.ready = false;
+            log.err("[dist] tensor slot release failed on rank {d}: {s}\n", .{ r, @errorName(err) });
+        };
+    }
+}
+
+/// Rank zero sends the step before any rank enters the plugin's collectives.
+pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
+    const ids = f.slots.slice();
+    const tokens = f.tokens.slice();
+    const n = ids.len;
+    if (n == 0 or f.positions.len != n or f.rows == 0 or tokens.len != n * f.rows) return error.DistBadMessage;
+    // Workers infer hidden output from the logits mode and never receive layer captures.
+    if (self.tensor_slots != 0 and (f.mode == .verify or f.media.ctx != null or f.mrope.ctx != null or
+        f.capture_layers.len != 0 or f.want_hidden != (f.logits == .none) or
+        f.embeds.ctx != null or f.mask_add.ctx != null or f.ablation != null or f.adapter_id != 0 or f.glp))
+        return error.PluginForwardUnsupported;
+    if (f.mode == .batched_rows) {
+        if (n > self.tensor_slots or n > max_tensor_batch or f.rows != 1) return error.DistBadMessage;
+    } else if (n != 1) return error.DistBadMessage;
     if (!self.ready) try self.awaitReady();
-    if (tokens.len == 0) return error.DistBadMessage;
-    const rows_i32 = std.math.cast(i32, tokens.len) orelse return error.DistBadMessage;
-    const tok0: i32 = if (tokens.len == 1) @intCast(tokens[0]) else 0;
-    sendAll(&self.link, .{
-        OP_PLUGIN_TP,
-        rows_i32,
-        @intCast(pos & 0x7fffffff),
-        @intCast(pos >> 31),
-        @intFromEnum(mode),
-        tok0,
-        @intFromEnum(logits),
-        0,
-    });
-    if (tokens.len > 1) {
-        const a = mlx.mlx_array_new_data(tokens.ptr, &[_]c_int{@intCast(tokens.len)}, 1, .int32);
-        defer _ = mlx.mlx_array_free(a);
-        for (1..self.link.size) |r| try sendNow(&self.link, a, @intCast(r));
+    errdefer {
+        self.failed = true;
+        self.ready = false;
+    }
+    const flags: i32 = if (self.tensor_slots == 0) 0 else @as(i32, @intFromBool(f.prefill)) | (@as(i32, @intFromBool(f.row_exact)) << 1);
+    if (f.mode == .batched_rows) {
+        var gens: [max_tensor_batch]u64 = undefined;
+        var starts: [max_tensor_batch]usize = undefined;
+        var chunks: [max_tensor_batch][]const u32 = undefined;
+        for (ids, f.positions.slice(), 0..) |gen, pos, i| {
+            gens[i] = gen;
+            starts[i] = pos;
+            chunks[i] = tokens[i..][0..1];
+        }
+        var buf: [tpBatchLen(max_tensor_batch, max_tensor_batch)]i32 = undefined;
+        const body = buf[0..tpBatchLen(n, n)];
+        tpBatchPack(body, gens[0..n], starts[0..n], chunks[0..n]);
+        try sendPluginStep(self.split_link, .{ OP_PLUGIN_TP_BATCH, @intCast(n), @intCast(n), 0, @backingInt(f.mode), 0, @backingInt(f.logits), flags }, body);
+    } else {
+        if (self.tensor_slots != 0 and self.selected != ids[0]) {
+            try self.split_link.sendOpAll(.{ OP_PLUGIN_TP_SELECT, @bitCast(ids[0]), 0, 0, 0, 0, 0, 0 });
+            self.selected = ids[0];
+        }
+        const rows = std.math.cast(i32, tokens.len) orelse return error.DistBadMessage;
+        const pos = f.positions.slice()[0];
+        const tok0: i32 = if (rows == 1) @intCast(tokens[0]) else 0;
+        try sendPluginStep(self.split_link, .{
+            OP_PLUGIN_TP,        rows, @intCast(pos & 0x7fffffff), @intCast(pos >> 31),
+            @backingInt(f.mode), tok0, @backingInt(f.logits),      flags,
+        }, if (rows == 1) &.{} else @ptrCast(tokens));
     }
     self.exchanges += 1;
 }
 
-/// Worker (`rank > 0`): loads a tensor-sharded `ModelTable.dist` plugin and runs lockstep forwards on `OP_PLUGIN_TP`.
-fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: []const u8, config: *model_mod.ModelConfig, prefill_overlap: bool) !bool {
+const TensorWorker = struct {
+    allocator: std.mem.Allocator,
+    config: *const model_mod.ModelConfig,
+    bound: *const plugin_driver.Bound,
+    s: mlx.mlx_stream,
+    base: cache_ops.Slot,
+    limit: u32,
+    selected: u32 = 0,
+    newest: u32 = 0,
+    legacy_pos: usize = 0,
+    states: std.AutoHashMapUnmanaged(u32, State) = .empty,
+
+    const State = struct {
+        kv: KVCache,
+        ssm: []SSMCacheEntry,
+        pos: usize = 0,
+
+        fn slot(st: *State) cache_ops.Slot {
+            return .{ .kv = &st.kv, .ssm = st.ssm };
+        }
+    };
+
+    fn deinit(self: *TensorWorker) void {
+        var it = self.states.iterator();
+        while (it.next()) |e| self.drop(e.key_ptr.*, e.value_ptr);
+        self.states.deinit(self.allocator);
+    }
+
+    fn drop(self: *TensorWorker, gen: u32, st: *State) void {
+        if (self.bound.table.release_slot) |release_slot| release_slot(self.bound.model, gen);
+        for (st.ssm) |*e| Loaded.freeEntry(e);
+        self.allocator.free(st.ssm);
+        st.kv.deinit();
+    }
+
+    /// New generations start with a singleton prompt. A delayed step cannot reopen a freed generation.
+    fn state(self: *TensorWorker, gen: u32, pos: u32) !*State {
+        if (self.states.getPtr(gen)) |st| return st;
+        if (gen == 0 or pos != 0 or self.states.count() >= self.limit) return error.DistBadMessage;
+        if (gen != ForwardCtx.shell_slot and @as(i32, @bitCast(gen -% self.newest)) <= 0) return error.DistBadMessage;
+        const a = self.allocator;
+        try self.states.ensureUnusedCapacity(a, 1);
+        var kv = try KVCache.initWithConfig(a, @intCast(self.base.kv.entries.len), self.base.kv.config);
+        errdefer kv.deinit();
+        const ssm = try a.alloc(SSMCacheEntry, self.base.ssm.len);
+        for (ssm) |*e| e.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
+        self.states.putAssumeCapacityNoClobber(gen, .{ .kv = kv, .ssm = ssm });
+        if (gen != ForwardCtx.shell_slot) self.newest = gen;
+        return self.states.getPtr(gen).?;
+    }
+
+    fn payloadLen(self: *const TensorWorker, m: Msg) !c_int {
+        if (m[0] == OP_PLUGIN_TP) return if (m[1] > 1) m[1] else 0;
+        if (m[0] != OP_PLUGIN_TP_BATCH) return 0;
+        if (m[1] <= 0 or m[1] > max_tensor_batch or m[1] > self.limit or m[2] != m[1] or
+            m[4] != @backingInt(abi.Mode.batched_rows)) return error.DistBadMessage;
+        return @intCast(tpBatchLen(@intCast(m[1]), @intCast(m[2])));
+    }
+
+    fn handle(self: *TensorWorker, m: Msg, body: []const i32) !void {
+        if (body.len != try self.payloadLen(m)) return error.DistBadMessage;
+        switch (m[0]) {
+            OP_PLUGIN_TP_SELECT, OP_PLUGIN_TP_FREE => {
+                if (self.limit == 0 or m[1] == 0) return error.DistBadMessage;
+                const gen: u32 = @bitCast(m[1]);
+                if (m[0] == OP_PLUGIN_TP_SELECT) {
+                    self.selected = gen;
+                } else {
+                    if (self.selected == gen) self.selected = 0;
+                    if (self.states.fetchRemove(gen)) |e| {
+                        var st = e.value;
+                        self.drop(gen, &st);
+                    }
+                }
+            },
+            OP_PLUGIN_TP_BATCH => try self.batch(m, body),
+            OP_PLUGIN_TP => try self.single(m, body),
+            else => return error.DistBadMessage,
+        }
+    }
+
+    fn single(self: *TensorWorker, m: Msg, body: []const i32) !void {
+        if (m[1] <= 0 or m[2] < 0 or m[3] < 0 or m[3] > 1 or m[5] < 0) return error.DistBadMessage;
+        const rows: u32 = @intCast(m[1]);
+        const pos: u32 = @intCast(joined(m[2], m[3]));
+        const mode = std.enums.fromInt(abi.Mode, m[4]) orelse return error.DistBadMessage;
+        const logits = std.enums.fromInt(abi.Logits, m[6]) orelse return error.DistBadMessage;
+        const gen = self.selected;
+        var slot = self.base;
+        var off = &self.legacy_pos;
+        if (self.limit != 0) {
+            if (mode == .verify or mode == .batched_rows) return error.DistBadMessage;
+            const st = try self.state(gen, pos);
+            slot = st.slot();
+            off = &st.pos;
+            if (pos != off.* and gen != ForwardCtx.shell_slot) return error.DistPeerDiverged;
+        }
+        if (pos == 0 and (self.limit == 0 or off.* != 0)) {
+            try slot.kv.reinit(@intCast(slot.kv.entries.len), slot.kv.config);
+            for (slot.ssm) |*e| {
+                Loaded.freeEntry(e);
+                e.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
+            }
+        } else if (pos < off.*) {
+            try slot.kv.truncate(pos, self.s);
+        } else if (pos > off.*) return error.DistPeerDiverged;
+        const end = @as(usize, pos) + rows;
+        const tok = [_]u32{@intCast(m[5])};
+        try self.call(&.{
+            .mode = mode,
+            .logits = logits,
+            .want_hidden = logits == .none,
+            .prefill = m[7] & 1 != 0,
+            .row_exact = m[7] & 2 != 0,
+            .rows = rows,
+            .tokens = .of(if (rows == 1) &tok else @ptrCast(body)),
+            .slots = .of(&.{gen}),
+            .positions = .of(&.{pos}),
+            .caches = .of(&.{slot.handle()}),
+            .cache_ops = &cache_ops.ops,
+            .eval_every = plugin_driver.evalEvery(self.config, self.bound.positions, rows, end, slot.kv.config.scheme != .off),
+        });
+        off.* = end;
+    }
+
+    fn batch(self: *TensorWorker, m: Msg, body: []const i32) !void {
+        const n: usize = @intCast(m[1]);
+        const logits = std.enums.fromInt(abi.Logits, m[6]) orelse return error.DistBadMessage;
+        var slots: [max_tensor_batch]cache_ops.Slot = undefined;
+        var handles: [max_tensor_batch]abi.Handle = undefined;
+        var gens: [max_tensor_batch]u32 = undefined;
+        var positions: [max_tensor_batch]u32 = undefined;
+        for (body) |v| if (v < 0) return error.DistBadMessage;
+        for (0..n) |i| {
+            if (body[5 * i + 4] != 1) return error.DistBadMessage;
+            const e = tpBatchState(body, n, i);
+            const gen = std.math.cast(u32, e.gen) orelse return error.DistBadMessage;
+            const st = self.states.getPtr(gen) orelse return error.DistBadMessage;
+            if (e.p0 != st.pos or std.mem.indexOfScalar(u32, gens[0..i], gen) != null) return error.DistBadMessage;
+            gens[i] = gen;
+            positions[i] = std.math.cast(u32, e.p0) orelse return error.DistBadMessage;
+            slots[i] = st.slot();
+            handles[i] = slots[i].handle();
+        }
+        try self.call(&.{
+            .mode = .batched_rows,
+            .logits = logits,
+            .want_hidden = logits == .none,
+            .row_exact = m[7] & 2 != 0,
+            .rows = 1,
+            .tokens = .of(@ptrCast(body[5 * n ..])),
+            .slots = .of(gens[0..n]),
+            .positions = .of(positions[0..n]),
+            .caches = .of(handles[0..n]),
+            .cache_ops = &cache_ops.ops,
+        });
+        for (gens[0..n]) |gen| self.states.getPtr(gen).?.pos += 1;
+    }
+
+    fn call(self: *TensorWorker, f: *const abi.Forward) !void {
+        var out: abi.ForwardOut = .{};
+        try plugin_driver.callTensor(self.bound, null, f, &out, &.{});
+        plugin_driver.freeOut(&out, &.{});
+    }
+};
+
+/// Worker (`rank > 0`): loads a tensor-sharded `ModelTable.dist` plugin and runs lockstep forwards.
+fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: []const u8, config: *model_mod.ModelConfig, pl: Plan) !bool {
     const fail = struct {
         fn send(l: *const Link, code: i32) void {
             sendMsg(l, .{ MAGIC, code, 0, 0, 0, 0, 0, 0 }, 0) catch {};
@@ -2739,7 +2989,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
         return error.NotPluginServed;
     };
     const s = mlx.gpuStream();
-    var dist_ops = tensorOps(link, prefill_overlap);
+    var dist_ops = tensorOps(link, pl.prefill_overlap);
     var xfm = plugin_driver.loadWithDist(io, allocator, config, dir, s, &dist_ops) catch |err| {
         log.err("[dist] worker tensor load failed: {s}\n", .{@errorName(err)});
         fail.send(link, LOAD_FAILED);
@@ -2770,94 +3020,39 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
     try sendMsg(link, .{ MAGIC, 0, mib(active), 0, 0, 0, 0, 0 }, 0);
     log.info("[dist] worker rank {d} ready ({d} MiB resident, tensor 1/{d})\n", .{ link.rank, active >> 20, link.size });
 
-    var tok_buf: std.ArrayList(u32) = .empty;
-    defer tok_buf.deinit(allocator);
-    var off: usize = 0;
+    var worker: TensorWorker = .{
+        .allocator = allocator,
+        .config = config,
+        .bound = bound,
+        .s = s,
+        .base = .{ .kv = &xfm.cache, .ssm = xfm.ssm_entries orelse &.{} },
+        .limit = pl.tensor_slots,
+    };
+    defer worker.deinit();
     var forwards: u64 = 0;
     while (true) {
         const m = try recvMsg(link, 0);
-        switch (m[0]) {
-            OP_STOP => break,
-            OP_RELEASE => return true,
-            OP_PLUGIN_TP => {
-                if (m[1] <= 0 or m[2] < 0 or m[3] < 0) return error.DistBadMessage;
-                const rows: u32 = @intCast(m[1]);
-                const pos: usize = @as(usize, @intCast(m[2])) | (@as(usize, @intCast(m[3])) << 31);
-                const pos_u32 = std.math.cast(u32, pos) orelse return error.DistBadMessage;
-                const mode = std.enums.fromInt(abi.Mode, m[4]) orelse return error.DistBadMessage;
-                const logits_mode = std.enums.fromInt(abi.Logits, m[6]) orelse return error.DistBadMessage;
-
-                tok_buf.clearRetainingCapacity();
-                try tok_buf.resize(allocator, rows);
-                if (rows == 1) {
-                    if (m[5] < 0) return error.DistBadMessage;
-                    tok_buf.items[0] = @intCast(m[5]);
-                } else {
-                    const id_arr = try recvNow(link, &.{@intCast(rows)}, .int32, 0);
-                    defer _ = mlx.mlx_array_free(id_arr);
-                    const raw_ids = mlx.mlx_array_data_int32(id_arr) orelse return error.DistBadMessage;
-                    for (0..rows) |i| tok_buf.items[i] = @intCast(raw_ids[i]);
-                }
-
-                if (pos == 0) {
-                    try xfm.cache.reinit(cache_layers, xfm.cache.config);
-                    if (xfm.ssm_entries) |entries| for (entries) |*e| {
-                        Loaded.freeEntry(e);
-                        e.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
-                    };
-                    off = 0;
-                } else if (pos < off) {
-                    try xfm.cache.truncate(pos, s);
-                    off = pos;
-                } else if (pos > off) {
-                    log.err("[dist] tensor forward at {d} but worker rank {d} holds {d} tokens\n", .{ pos, link.rank, off });
-                    return error.DistPeerDiverged;
-                }
-
-                var slot: cache_ops.Slot = .{ .kv = &xfm.cache, .ssm = xfm.ssm_entries orelse &.{} };
-                const handles = [_]abi.Handle{slot.handle()};
-                const slot_ids = [_]u32{0};
-                const positions = [_]u32{pos_u32};
-                const f: abi.Forward = .{
-                    .mode = mode,
-                    .logits = logits_mode,
-                    .want_hidden = logits_mode == .none,
-                    .rows = rows,
-                    .tokens = .of(tok_buf.items),
-                    .slots = .of(&slot_ids),
-                    .positions = .of(&positions),
-                    .caches = .of(&handles),
-                    .cache_ops = &cache_ops.ops,
-                    .eval_every = plugin_driver.evalEvery(config, bound.positions, rows, pos + rows, xfm.cache.config.scheme != .off),
-                };
-                var out: abi.ForwardOut = .{};
-                const v = bound.table.forward(bound.model, &f, &out);
-                if (!v.isOk()) {
-                    if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
-                    if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
-                    if (out.draft_probs.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.draft_probs.ctx });
-                    log.err("[dist] worker rank {d}: tensor forward failed: {s}\n", .{ link.rank, v.why.slice() });
-                    return error.PluginForwardFailed;
-                }
-                defer {
-                    if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
-                    if (out.hidden.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.hidden.ctx });
-                    if (out.draft_probs.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.draft_probs.ctx });
-                }
-                if (out.logits.ctx != null) {
-                    try evalOne(.{ .ctx = out.logits.ctx });
-                } else if (out.hidden.ctx != null) {
-                    try evalOne(.{ .ctx = out.hidden.ctx });
-                }
-                off += rows;
-                forwards += 1;
-                if (rows > 1 or forwards % 256 == 0) {
-                    var peak: usize = 0;
-                    _ = mlx.mlx_get_peak_memory(&peak);
-                    log.info("[dist] worker rank {d}: tensor forward {d}: {d} rows, now at {d} tokens, peak_bytes={d}\n", .{ link.rank, forwards, rows, off, peak });
-                }
-            },
-            else => return error.DistBadMessage,
+        if (m[0] == OP_STOP) break;
+        if (m[0] == OP_RELEASE) return true;
+        const len = try worker.payloadLen(m);
+        if (len == 0) {
+            try worker.handle(m, &.{});
+        } else {
+            const payload = try recvNow(link, &.{len}, .int32, 0);
+            defer _ = mlx.mlx_array_free(payload);
+            const data = mlx.mlx_array_data_int32(payload) orelse return error.DistBadMessage;
+            try worker.handle(m, data[0..@intCast(len)]);
+        }
+        if (m[0] == OP_PLUGIN_TP or m[0] == OP_PLUGIN_TP_BATCH) {
+            forwards += 1;
+            if (forwards % 256 == 0 or (m[0] == OP_PLUGIN_TP and m[1] > 1)) {
+                var peak: usize = 0;
+                _ = mlx.mlx_get_peak_memory(&peak);
+                if (m[0] == OP_PLUGIN_TP) {
+                    const end = joined(m[2], m[3]) + @as(usize, @intCast(m[1]));
+                    log.info("[dist] worker rank {d}: tensor forward {d}: {d} rows, now at {d} tokens, peak_bytes={d}\n", .{ link.rank, forwards, m[1], end, peak });
+                } else log.info("[dist] worker rank {d}: tensor forward {d}: {d} rows, peak_bytes={d}\n", .{ link.rank, forwards, m[1], peak });
+            }
         }
     }
     log.info("[dist] worker rank {d}: stopped by rank 0 after {d} tensor forwards\n", .{ link.rank, forwards });
@@ -3888,7 +4083,7 @@ test "dist: hello accepts our wire identity and refuses other identities and leg
     try t.expectEqual(WIRE_ID, m[1]);
     try t.expectEqual(here, try Hello.parse(m));
     try t.expectEqual(null, otherWireId(m));
-    for ([_]i32{ 7, 8, 9, 10, m[1] ^ 1 }) |id| {
+    for ([_]i32{ 7, 8, 9, 10, 0x5408_760d, m[1] ^ 1 }) |id| {
         m[1] = id;
         try t.expectError(error.DistProtocolMismatch, Hello.parse(m));
         try t.expectEqual(id, otherWireId(m).?);
@@ -4128,6 +4323,8 @@ test "dist N-rank: plugin with DistHooks.supports_tensor takes tensor mode and 1
     try std.testing.expectError(error.DistNeedsPair, groupFits(.tensor, &tp_cfg, 3));
     try std.testing.expectEqual(@as(u64, 800), shareForRanks(g3, &tp_cfg, 800, &.{ 60, 40, 40 }));
     try std.testing.expectError(error.DistArchUnsupported, tensorPlanShard(&tp_cfg, 3));
+    tp_cfg.model_type = "deepseek_v41";
+    try std.testing.expectError(error.DistNeedsPair, groupFits(.tensor, &tp_cfg, 3));
 
     // Pipeline-only plugin without `supports_tensor` is refused for N=4 tensor and takes full share.
     try std.testing.expectError(error.DistNeedsPair, groupFits(.tensor, &pp_cfg, 4));
@@ -4554,11 +4751,190 @@ test "dist: prefill overlap follows rank zero's tensor pair plan" {
     for ([_]bool{ false, true }) |on| {
         const pl: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = 2, .total = 2 }, .hidden = 128, .experts = 0, .prefill_overlap = on };
         var got = try Plan.parse(pl.msg(4));
-        try std.testing.expectEqual(@as(u64, 42), try got.takeIdMsg(pl.idMsg(42)));
+        for ([_]u32{ 0, 1, 32, std.math.maxInt(i32) }) |slots| {
+            var sent = pl;
+            sent.tensor_slots = slots;
+            try std.testing.expectEqual(@as(u64, 42), try got.takeIdMsg(sent.idMsg(42)));
+            try std.testing.expectEqual(slots, got.tensor_slots);
+            try std.testing.expectEqual(on, got.prefill_overlap);
+        }
         for ([_]u32{ 2, 4 }) |n| {
             const link: Link = .{ .rank = 1, .size = n, .group = undefined };
             const d = tensorOps(&link, got.prefill_overlap);
             try std.testing.expectEqual(on and n == 2, d.prefill_halves != null);
         }
     }
+}
+
+test "dist: plugin tensor batch preserves slot order and frees each generation before reuse" {
+    const settle = @import("../plugin/settle.zig");
+    const Fixture = struct {
+        worker: TensorWorker,
+        msg: Msg = undefined,
+        batches: usize = 0,
+        freed: usize = 0,
+        const vt: wire.Link.VTable = .{ .send_op = send, .send_now = body, .recv_op = undefined, .recv_now = undefined };
+        fn get(ctx: *const anyopaque) *@This() {
+            return @ptrCast(@alignCast(@constCast(ctx)));
+        }
+        fn send(ctx: *const anyopaque, m: Msg, _: u32) !void {
+            const f = get(ctx);
+            f.msg = m;
+            if (try f.worker.payloadLen(m) == 0) try f.worker.handle(m, &.{});
+        }
+        fn body(ctx: *const anyopaque, a: mlx.mlx_array, _: u32) !void {
+            const f = get(ctx);
+            try f.worker.handle(f.msg, mlx.mlx_array_data_int32(a).?[0..mlx.mlx_array_size(a)]);
+        }
+        fn release(ctx: *anyopaque, _: u32) callconv(.c) void {
+            get(ctx).freed += 1;
+        }
+        fn forward(ctx: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            if (f.want_hidden and f.logits != .none) return .refuse(.unsupported, "no hidden rows with logits");
+            if (f.mode == .decode and !f.prefill) return .refuse(.failed, "lost prompt tail");
+            if (f.mode == .batched_rows) {
+                if (!std.mem.eql(u32, f.slots.slice(), &.{ 3, 1, 2 }) or !std.mem.eql(u32, f.positions.slice(), &.{ 1, 3, 2 }) or
+                    !std.mem.eql(u32, f.tokens.slice(), &.{ 9, 7, 8 })) return .refuse(.failed, "wrong row order");
+                for (f.slots.slice(), f.caches.slice()) |id, h| {
+                    const slot: *cache_ops.Slot = @ptrCast(@alignCast(h.?));
+                    if (slot.kv != get(ctx).worker.base.kv and slot.kv != &get(ctx).worker.states.getPtr(id).?.kv) return .refuse(.failed, "wrong cache");
+                }
+                get(ctx).batches += 1;
+            }
+            out.logits = .{ .ctx = mlx.mlx_array_new_data(f.tokens.ptr.?, &.{@intCast(f.tokens.len)}, 1, .int32).ctx };
+            return .ok;
+        }
+    };
+    var table: abi.ModelTable = undefined;
+    table.forward = &Fixture.forward;
+    table.release_slot = &Fixture.release;
+    table.name = .of("fixture");
+    var binding: plugin_config.Binding = .{ .table = &table };
+    var xfm: @import("../transformer.zig").Transformer = undefined;
+    xfm.allocator = std.testing.allocator;
+    xfm.config = .{ .plugin = &binding };
+    xfm.batched_kv_append_override = null;
+    xfm.s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(xfm.s);
+    var kv = try KVCache.init(std.testing.allocator, 1);
+    defer kv.deinit();
+    const sent: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = 1, .total = 1 }, .hidden = 1, .experts = 0, .tensor_slots = 3 };
+    var received = try Plan.parse(sent.msg(0));
+    _ = try received.takeIdMsg(sent.idMsg(7));
+    var ssm: [1]SSMCacheEntry = undefined;
+    var fixture: Fixture = undefined;
+    var host_peer: Peer = .{ .mode = .tensor, .link = undefined, .model = "", .split = null, .ready = true, .tensor_slots = sent.tensor_slots, .split_link = .{ .vt = &Fixture.vt, .ctx = &fixture, .rank = 0, .size = 2 } };
+    var bound: plugin_driver.Bound = .{ .table = &table, .model = &fixture, .dist_peer = &host_peer };
+    xfm.plugin = &bound;
+    fixture = .{ .worker = .{ .allocator = std.testing.allocator, .config = &xfm.config, .bound = &bound, .s = xfm.s, .base = .{ .kv = &kv, .ssm = &ssm }, .limit = received.tensor_slots } };
+    defer fixture.worker.deinit();
+    try broadcastPluginTpStep(&host_peer, &.{ .mode = .prefill, .rows = 1, .tokens = .of(&.{5}), .slots = .of(&.{ForwardCtx.shell_slot}), .positions = .of(&.{0}) });
+    var ctx: [3]ForwardCtx = @splat(.{ .cache = &kv, .moe_seq_offset = undefined, .capture_hidden = null, .vision_embeddings = null, .ssm_entries = null });
+    for (0..16) |cycle| {
+        for (&ctx, 0..) |*c, i| {
+            const id = settle.slotId(&bound, c);
+            const tokens = ([_]u32{ 5, 6, 7 })[i..];
+            try broadcastPluginTpStep(&host_peer, &.{ .mode = if (i == 2) .decode else .prefill, .prefill = true, .rows = @intCast(tokens.len), .tokens = .of(tokens), .slots = .of(&.{id}), .positions = .of(&.{0}) });
+        }
+        try std.testing.expectEqual(3, fixture.worker.states.count());
+        if (cycle == 0) {
+            const order = [_]*ForwardCtx{ &ctx[2], &ctx[0], &ctx[1] };
+            var hidden: ?[]mlx.mlx_array = null;
+            try std.testing.expectError(error.PluginForwardUnsupported, plugin_driver.forwardBatched(&xfm, &bound, &.{ 9, 7, 8 }, &order, &.{ 1, 3, 2 }, &hidden));
+            try std.testing.expectEqual(0, fixture.batches);
+            const rows = try plugin_driver.forwardBatched(&xfm, &bound, &.{ 9, 7, 8 }, &order, &.{ 1, 3, 2 }, null);
+            defer {
+                for (rows) |r| _ = mlx.mlx_array_free(r);
+                std.testing.allocator.free(rows);
+            }
+            try std.testing.expectEqual(2, fixture.batches);
+        }
+        for (&ctx) |*c| settle.release(&xfm, c);
+        try std.testing.expectEqual(0, fixture.worker.states.count());
+        try std.testing.expectEqual(0, bound.tensor_live);
+    }
+    try std.testing.expectEqual(2 + 16 * 3 * 2, fixture.freed);
+    try std.testing.expectError(error.DistBadMessage, fixture.worker.state(1, 0));
+}
+
+test "dist: plugin tensor batch refuses layer capture before rank one waits in a sum" {
+    const Pair = struct {
+        worker: TensorWorker,
+        step: ?Msg = null,
+
+        const Rank = struct { id: u32, host_sum: *std.Io.Event };
+        const vt: wire.Link.VTable = .{ .send_op = send, .send_now = undefined, .recv_op = undefined, .recv_now = undefined };
+        fn send(ctx: *const anyopaque, m: Msg, dst: u32) !void {
+            const pair: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
+            try std.testing.expectEqual(1, dst);
+            if (m[0] == OP_PLUGIN_TP_SELECT) return pair.worker.handle(m, &.{});
+            // Deliver the queued step after rank zero has either joined the sum or refused.
+            pair.step = m;
+        }
+        fn forward(ctx: *anyopaque, f: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const rank: *const Rank = @ptrCast(@alignCast(ctx));
+            if (f.capture_layers.len != 0) return .refuse(.unsupported, "no layer capture");
+            if (rank.id == 0) {
+                rank.host_sum.set(std.testing.io);
+            } else {
+                rank.host_sum.waitTimeout(std.testing.io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }) catch |err| {
+                    std.debug.print("rank one waiting for rank zero in the first sum: {t}\n", .{err});
+                    return .refuse(.failed, "rank one timed out in the first sum");
+                };
+            }
+            return .ok;
+        }
+    };
+    var table: abi.ModelTable = undefined;
+    table.forward = &Pair.forward;
+    table.release_slot = null;
+    table.name = .of("pair");
+    var sum: std.Io.Event = .unset;
+    var rank0: Pair.Rank = .{ .id = 0, .host_sum = &sum };
+    var rank1: Pair.Rank = .{ .id = 1, .host_sum = &sum };
+    const bound: plugin_driver.Bound = .{ .table = &table, .model = &rank0 };
+    const worker_bound: plugin_driver.Bound = .{ .table = &table, .model = &rank1 };
+    var kv = try KVCache.init(std.testing.allocator, 1);
+    defer kv.deinit();
+    var pair: Pair = .{ .worker = .{
+        .allocator = std.testing.allocator,
+        .config = &.{},
+        .bound = &worker_bound,
+        .s = mlx.mlx_default_cpu_stream_new(),
+        .base = .{ .kv = &kv },
+        .limit = 2,
+    } };
+    defer _ = mlx.mlx_stream_free(pair.worker.s);
+    defer pair.worker.deinit();
+    var host: Peer = .{
+        .mode = .tensor,
+        .link = undefined,
+        .model = "",
+        .split = null,
+        .ready = true,
+        .tensor_slots = 2,
+        .split_link = .{ .vt = &Pair.vt, .ctx = &pair, .rank = 0, .size = 2 },
+    };
+    var f: abi.Forward = .{
+        .mode = .prefill,
+        .rows = 1,
+        .tokens = .of(&.{5}),
+        .slots = .of(&.{1}),
+        .positions = .of(&.{0}),
+        .caches = .of(&.{pair.worker.base.handle()}),
+        .capture_layers = .of(&.{0}),
+    };
+    var captured = [_]abi.Array{.{}};
+    var out: abi.ForwardOut = .{ .captured = &captured };
+    const result = plugin_driver.callTensor(&bound, &host, &f, &out, &captured);
+    if (pair.step) |step| try pair.worker.handle(step, &.{});
+    try std.testing.expectError(error.PluginForwardUnsupported, result);
+    try std.testing.expect(pair.step == null and pair.worker.selected == 0 and host.ready and !host.failed);
+
+    f.capture_layers = .{};
+    f.logits = .none;
+    f.want_hidden = true;
+    try plugin_driver.callTensor(&bound, &host, &f, &out, &.{});
+    try pair.worker.handle(pair.step.?, &.{});
+    try std.testing.expectEqual(1, pair.worker.states.get(1).?.pos);
 }

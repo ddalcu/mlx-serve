@@ -591,6 +591,7 @@ fn handleStreamingCompletion(
         .kv_attn_verify_fused = kv_attn.verify_fused,
         .logprobs_n = logprobs_n,
         .cache_key = cache_key,
+        .cache_group = stream.cache_group,
         .client = stream.client,
         .priority = stream.priority,
         .ablation = stream.ablation,
@@ -621,6 +622,8 @@ fn handleStreamingCompletion(
     defer text_buf.deinit(allocator);
     var raw_buf = std.ArrayList(u8).empty;
     defer raw_buf.deinit(allocator);
+    var reply: log.ReplyTap = .{};
+    defer reply.flush(allocator);
     var tok_buf = std.ArrayList(u8).empty;
     defer tok_buf.deinit(allocator);
     var stopped = false;
@@ -685,6 +688,7 @@ fn handleStreamingCompletion(
             if (token_text.len == 0) continue;
         }
         lps.sent(token_text.len, utf8_carry_c_len);
+        reply.add(allocator, token_text);
 
         // Legacy `logprobs` is a sibling of `text` on the choice. OpenAI sends
         // `null` on a chunk that has none, never an absent key.

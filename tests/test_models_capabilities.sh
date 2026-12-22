@@ -38,7 +38,7 @@ echo ""
 
 echo "Starting server..."
 ./zig-out/bin/mlx-serve \
-    --model "$MODEL_DIR" --serve --port $PORT --log-level info \
+    --model "$MODEL_DIR" --serve --host 127.0.0.1 --port $PORT --log-level info \
     >/tmp/mlx-serve-models-test.log 2>&1 &
 SERVER_PID=$!
 sleep 2
@@ -308,7 +308,7 @@ for m in r["data"]:
     caps = m.get("capabilities") or []
     efforts = m.get("reasoning_efforts")
     default = m.get("reasoning_default")
-    if "reasoning" not in caps or not m.get("loaded"):
+    if "reasoning" not in caps:
         if efforts is not None or default is not None:
             print("fail:efforts_on_non_reasoning_row:%s" % m.get("id")); sys.exit()
         continue
@@ -319,6 +319,8 @@ for m in r["data"]:
     vocab = {"minimal", "low", "medium", "high", "xhigh", "max"}
     if not set(efforts) <= vocab:
         print("fail:unknown_effort_word:%s:%r" % (m.get("id"), efforts)); sys.exit()
+    if default is None and not m.get("loaded"):
+        continue  # the template vocabulary is known, but its on/off default may depend on the loaded engine
     if not isinstance(default, str) or not default:
         print("fail:bad_default:%s:%r" % (m.get("id"), default)); sys.exit()
     if default != "none" and default not in efforts:
@@ -354,11 +356,21 @@ EOF
 echo '{{ messages }}' > "$PACK/chat_template.jinja"
 # A second pack with no pin: it advertises the launch --ctx-size.
 cp -R "$PACK" "$PIN_HOME/.mlx-serve/models/flag-stub"
+REASONING_PACK="$PIN_HOME/.mlx-serve/models/reasoning-stub"
+cp -R "$PACK" "$REASONING_PACK"
+cp src/fixtures/qwen38_chat_template.jinja "$REASONING_PACK/chat_template.jinja"
+echo '{}' > "$REASONING_PACK/tokenizer_config.json"
+echo '{"default_chat_template_kwargs":{"enable_thinking":true}}' > "$REASONING_PACK/generation_config.json"
+cp -R "$REASONING_PACK" "$PIN_HOME/.mlx-serve/models/reasoning-global-stub"
+INKLING_PACK="$PIN_HOME/.mlx-serve/models/inkling-stub"
+cp -R "$REASONING_PACK" "$INKLING_PACK"
+cp src/fixtures/inkling2_chat_template.jinja "$INKLING_PACK/chat_template.jinja"
+echo '{"reasoning_effort":{"value":"medium"}}' > "$PIN_HOME/.mlx-serve/generation-settings.json"
 cat > "$PIN_HOME/.mlx-serve/model-settings.json" <<EOF
-{"$PACK": {"ctx_size": 262144}}
+{"$PACK": {"ctx_size": 262144}, "$REASONING_PACK": {"generation_defaults":{"reasoning_effort":{"value":"high"}}}, "$INKLING_PACK": {"generation_defaults":{"reasoning_effort":{"value":"xhigh"}}}}
 EOF
 PIN_PORT=$((PORT + 1))
-HOME="$PIN_HOME" ./zig-out/bin/mlx-serve --serve --port $PIN_PORT --ctx-size 131072 --log-level info \
+HOME="$PIN_HOME" ./zig-out/bin/mlx-serve --serve --host 127.0.0.1 --port $PIN_PORT --ctx-size 131072 --log-level info \
     >/tmp/mlx-serve-models-test-pin.log 2>&1 &
 PIN_PID=$!
 PIN_OK="fail:pin-server-did-not-start"
@@ -391,6 +403,25 @@ print("ok" if not bad else "fail:" + repr(bad))
 done
 run_test "unloaded stub advertises the ctx_size pin, else --ctx-size; model_max_tokens stays native" \
     "$( [ "$PIN_OK" = ok ] && echo PASS || echo FAIL )" "$PIN_OK"
+
+STUB_REASONING=$(curl -sf "http://127.0.0.1:$PIN_PORT/v1/models" | python3 -c '
+import json, sys
+rows = {m["id"].split("/")[-1]: m for m in json.load(sys.stdin)["data"]}
+qwen = ["low", "medium", "xhigh"]
+inkling = ["minimal", "low", "medium", "high", "max"]
+for name, levels, default in [("reasoning-stub", qwen, "xhigh"), ("reasoning-global-stub", qwen, "medium"), ("inkling-stub", inkling, "max")]:
+    m = rows[name]
+    assert m["loaded"] is False, m
+    assert m["reasoning_efforts"] == levels, m
+    assert m["reasoning_default"] == default, m
+    assert "reasoning_effort" in m["supported_parameters"], m
+    assert "reasoning" in m["capabilities"], m
+assert "reasoning_efforts" not in rows["flag-stub"]
+assert "reasoning_default" not in rows["flag-stub"]
+print("ok")
+' 2>&1)
+run_test "unloaded rows expose distinct effort levels and resolved defaults without loading weights" \
+    "$( [ "$STUB_REASONING" = ok ] && echo PASS || echo FAIL )" "$STUB_REASONING"
 
 echo ""
 echo "=== Result: $PASS/$TOTAL passed ==="

@@ -173,6 +173,15 @@ struct SettingsView: View {
         ) {
             WakePhraseSectionContent()
             VoiceCloneSectionContent()
+            SettingsRow(
+                title: "Thinking sound",
+                explainer: "Plays a soft tone while voice mode waits on the model or a tool call."
+            ) {
+                Toggle("", isOn: $appState.serverOptions.thinkingSound)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .font(.app(.body))
+            }
             TranscribeSectionContent()
         }
 
@@ -2588,6 +2597,49 @@ private struct SpecDecodeSectionContent: View {
                     .toggleStyle(.switch).font(.app(.body))
             }
         }
+
+        SettingsSubheader("Recall — Persistent Drafting")
+        if let m = meta["enableRecall"] {
+            SettingsRow(
+                title: m.title,
+                explainer: m.explainer,
+                isDirty: dirty.dirty(\.enableRecall),
+                cost: m.cost,
+                costActive: appState.serverOptions.enableRecall
+            ) {
+                Toggle("", isOn: opts.enableRecall)
+                    .labelsHidden()
+                    .toggleStyle(.switch).font(.app(.body))
+            }
+        }
+        if let m = meta["recallGiB"] {
+            SettingsRow(
+                title: m.title,
+                explainer: m.explainer,
+                isDirty: dirty.dirty(\.effectiveRecallGiB)
+            ) {
+                Picker("", selection: opts.recallGiB) {
+                    ForEach(ServerOptions.recallGiBChoices(including: appState.serverOptions.recallGiB), id: \.self) { gib in
+                        Text(verbatim: ServerOptions.recallGiBLabel(gib)).font(.app(.body)).tag(gib)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .disabled(!appState.serverOptions.enableRecall).font(.app(.body))
+            }
+        }
+        if let m = meta["recallShared"] {
+            SettingsRow(
+                title: m.title,
+                explainer: m.explainer,
+                isDirty: dirty.dirty(\.recallSharedActive)
+            ) {
+                Toggle("", isOn: opts.recallShared)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .disabled(!appState.serverOptions.enableRecall).font(.app(.body))
+            }
+        }
     }
 }
 
@@ -2638,12 +2690,23 @@ private struct PerformanceSectionContent: View {
                         Text("\(appState.serverOptions.maxConcurrent)")
                             .font(.app(.body).monospacedDigit())
                     }
-                    if let b = server.batching {
+                    if let b = server.batching, appState.serverOptions.batchedDecode {
                         Text(L10n.text(b.label))
                             .font(.app(.caption))
                             .foregroundStyle(b.supported ? .secondary : Color.orange)
                     }
                 }
+            }
+        }
+        if let m = meta["batchedDecode"] {
+            SettingsRow(
+                title: m.title,
+                explainer: m.explainer,
+                isDirty: dirty.dirty(\.batchedDecode)
+            ) {
+                Toggle("", isOn: opts.batchedDecode)
+                    .labelsHidden()
+                    .toggleStyle(.switch).font(.app(.body))
             }
         }
         if let m = meta["decodeAttnQuant"] {
@@ -3354,13 +3417,15 @@ private struct VoiceCloneSectionContent: View {
             return "Copies the voice from the clip below using Qwen3-TTS. Slower and much heavier than Kokoro, and it needs the model downloaded from the Audio tile."
         case .kokoro:
             return "A small, very fast model (about 17x realtime, a tenth of the memory of the cloning model) with 54 built-in voices you can blend. It can't copy your voice."
+        case .phonon:
+            return "Gradium's Phonon 31M reads English aloud using its built-in voice."
         case .lfm3:
             return "LiquidAI's speech model: 19 languages, a female and a male voice each. When your chat model is LFM3 Audio or Omni, that same model reads the answers, with no second model."
         }
     }
 
     var body: some View {
-        SearchableRow(searchText: ["Voice engine", "Kokoro", "LFM3", "cloned"]) {
+        SearchableRow(searchText: ["Voice engine", "Kokoro", "LFM3", "Phonon", "cloned"]) {
             engineBody
         }
         // The clip control only makes sense for the backend that can USE it —
@@ -3369,6 +3434,13 @@ private struct VoiceCloneSectionContent: View {
         if appState.serverOptions.voiceEngine == .clone {
             SearchableRow(searchText: ["Voice clone clip", Self.explainer, "Record", "Choose file"]) {
                 clipBody
+            }
+        }
+        if appState.serverOptions.voiceEngine == .phonon {
+            let bundle = AudioModelPreset.phonon31M.bundle
+            BundleDownloadBar(bundle: bundle)
+            if downloads.bundleReady(bundle) {
+                Button("Preview Phonon") { previewer.preview("default", engine: .phonon) }
             }
         }
         if appState.serverOptions.voiceEngine == .kokoro {
@@ -3421,19 +3493,9 @@ private struct VoiceCloneSectionContent: View {
             // width; the row needs an explicit leading alignment plus a Spacer
             // to sit against the left edge like every other control here.
             HStack(spacing: 8) {
-                Picker("", selection: $appState.serverOptions.kokoroVoice) {
-                    // Grouped by language so 54 entries are navigable, and named
-                    // rather than shown as raw wire ids.
-                    ForEach(KokoroVoiceCatalog.grouped(), id: \.language) { group in
-                        Section(L10n.text(group.language)) {
-                            ForEach(group.voices, id: \.self) { v in
-                                Text(KokoroVoiceCatalog.displayName(for: v)).font(.app(.body)).tag(v)
-                            }
-                        }
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 260)
+                KokoroVoicePicker(selection: $appState.serverOptions.kokoroVoice)
+                    .labelsHidden()
+                    .frame(width: 260)
 
                 Button {
                     previewer.preview(appState.serverOptions.kokoroVoice)

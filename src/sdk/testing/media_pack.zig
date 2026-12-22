@@ -152,9 +152,17 @@ pub fn MediaPack(comptime M: type) type {
 
         fn runWithProgress(self: *@This(), body: []const u8, inputs: []const media_abi.Str, progress: *const media_abi.Progress) !Outcome {
             const dir = self.mem.packDir();
-            const req: media_abi.Request = .{ .body = .of(body), .inputs = .{ .ptr = inputs.ptr, .len = inputs.len }, .dir = &dir };
+            var message: [256]u8 = undefined;
+            var len: usize = 0;
+            const req: media_abi.Request = .{
+                .body = .of(body),
+                .inputs = .{ .ptr = inputs.ptr, .len = inputs.len },
+                .dir = &dir,
+                .message = .{ .ptr = &message, .cap = message.len, .len = &len },
+            };
             const v = M.table.step(self.engine, &req, progress);
             if (!v.isOk()) return .{ .refused = v };
+            try testing.expectEqualStrings("", message[0..len]);
             var out: media_abi.Str = .{};
             const e = M.table.encode(self.engine, &out);
             if (!e.isOk()) return .{ .refused = e };

@@ -44,7 +44,7 @@ fn Format(comptime mx: bool) type {
         pub const scatter = true;
         /// mlx-lm's mixed recipes give a pack at most two expert geometries (a layer at the higher width).
         pub const per_geometry_transients = true;
-        /// Read by the lookahead selector only, which a scatter bank never installs.
+        /// Used by the scatter lookahead selector when rows < n_experts.
         pub const routed_top_k = 8;
         pub const mlxDtype = dtypeOf;
         pub const BankArrays = Arrays;
@@ -155,6 +155,11 @@ fn Format(comptime mx: bool) type {
             }
         };
 
+        /// Top-K plus two runner-ups so near-tie predictions still fill the lookahead budget when top-K are resident.
+        const lookahead_top_k: u32 = routed_top_k + 2;
+        /// `Pool.demandFirst` mode 2: demand workers help read untaken scatter parts of claimed records instead of blocking.
+        const demand_first_cooperative: u32 = 2;
+
         /// The stream over a pack's routed experts: a layer call's distinct experts (at most `S.max_route_ids`) made
         /// resident in slot rows, each routed pair's bank and row; in the decode phase from the start, as the
         /// experts.bin source runs.
@@ -169,7 +174,7 @@ fn Format(comptime mx: bool) type {
             /// The stream over `bank` (closed with the source, or here when the open fails) with `rows` slot rows per
             /// layer (null: every expert), slot arrays on `s`. Takes the process's one expert reader (refused by name
             /// while another holds it).
-            fn open(a: std.mem.Allocator, bank: Bank, s: mlx.mlx_stream, rows: ?u32) !*Source {
+            fn open(a: std.mem.Allocator, bank: Bank, s: mlx.mlx_stream, rows: ?u32, enable_lookahead: bool) !*Source {
                 var b = bank;
                 errdefer b.deinit();
                 try expert.takeReader();
@@ -181,16 +186,24 @@ fn Format(comptime mx: bool) type {
                 self.* = .{ .a = a, .bank = b, .stream = undefined, .rows = try a.alloc(u32, b.layers.len) };
                 errdefer a.free(self.rows);
                 @memset(self.rows, per_layer);
+                const use_lookahead = enable_lookahead and b.layers.len >= 2 and per_layer < b.n_experts and b.n_experts >= F.routed_top_k;
+                // Reuses `S.Lookahead` defaults (tau=inf, budget=2, chunks=4, idle_busy=0); scatter parts disable contiguous preread.
+                const la_opt: ?S.Lookahead = if (use_lookahead) .{
+                    .k = @min(b.n_experts, lookahead_top_k),
+                    .preread = false,
+                } else null;
                 self.stream = try S.Stream.init(a, &self.bank, .{
                     .rows = self.rows,
                     .transient_rows = S.max_route_ids,
                     .records_per_part = 2,
                     .pool = .{ .workers = 4, .tickets = 512 },
                     .staging_from_bank = true,
+                    .lookahead = la_opt,
                     .slot_memory = .{ .mlx = s },
                 });
                 errdefer self.stream.deinit();
                 try self.stream.grow(self.rows);
+                if (use_lookahead) self.stream.demandFirst(demand_first_cooperative);
                 return self;
             }
 
@@ -203,8 +216,10 @@ fn Format(comptime mx: bool) type {
             }
 
             /// Routed layer `layer`'s pairs `ids` (the router's flat order) made resident, their reads waited on the
-            /// host. The previous call's slots are released first (`ids` came from an eval that consumed them).
-            pub fn fetch(self: *Source, layer: u32, ids: []const u16) !Fetched {
+            /// host. The previous call's slots are released first (`ids` came from an eval that consumed them). `scores`
+            /// carries optional next-layer router logits (`rows x n_experts` f32) to prefetch predicted non-resident
+            /// experts while GPU runs.
+            pub fn fetch(self: *Source, layer: u32, ids: []const u16, scores: []const f32) !Fetched {
                 if (ids.len > max_call_ids) return error.StreamedCallTooWide;
                 try self.stream.flush();
                 var distinct: [S.max_route_ids]u16 = undefined;
@@ -217,7 +232,7 @@ fn Format(comptime mx: bool) type {
                     distinct[n] = e;
                     n += 1;
                 }
-                const r = try self.stream.route(layer, distinct[0..n], &.{});
+                const r = try self.stream.route(layer, distinct[0..n], scores);
                 var refs: [S.max_route_ids]expert.SlotRef = undefined;
                 const rf = self.stream.refsOf(r, &refs);
                 for (0..r.n_parts) |p| {
@@ -284,10 +299,10 @@ pub const AnySource = union(enum) {
     mxfp4: *Mxfp4.Source,
 
     /// The pack in `dir` with `rows` slot rows per layer (null: every expert), slot arrays on `s`.
-    pub fn open(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream, rows: ?u32) !AnySource {
+    pub fn open(a: std.mem.Allocator, dir: []const u8, s: mlx.mlx_stream, rows: ?u32, enable_lookahead: bool) !AnySource {
         return switch (try AnyBank.open(a, dir)) {
-            .affine => |b| .{ .affine = try Affine.Source.open(a, b, s, rows) },
-            .mxfp4 => |b| .{ .mxfp4 = try Mxfp4.Source.open(a, b, s, rows) },
+            .affine => |b| .{ .affine = try Affine.Source.open(a, b, s, rows, enable_lookahead) },
+            .mxfp4 => |b| .{ .mxfp4 = try Mxfp4.Source.open(a, b, s, rows, enable_lookahead) },
         };
     }
 

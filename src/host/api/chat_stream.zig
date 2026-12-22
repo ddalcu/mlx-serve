@@ -308,6 +308,7 @@ pub fn handleStreamingGeneration(
         .vision_embeddings = slot_ve_s,
         .media = media,
         .cache_key = cache_key,
+        .cache_group = stream.cache_group,
         .session = if (@import("../http/auth.zig").sessionTagAllowed(stream)) stream.session_key else 0,
         .client = stream.client,
         .priority = stream.priority,
@@ -343,6 +344,8 @@ pub fn handleStreamingGeneration(
 
     var raw_buf = std.ArrayList(u8).empty;
     defer raw_buf.deinit(allocator);
+    var reply: log.ReplyTap = .{};
+    defer reply.flush(allocator);
     var utf8_carry: Utf8Carry = .{};
     var client_gone = false;
     // Progress-frame state: throttle spacing; rendering ends at the first token.
@@ -415,6 +418,8 @@ pub fn handleStreamingGeneration(
             }
             break :blk dec.text;
         } else try gate.takeHeldStopInto(allocator, &raw_buf);
+        // A tool stream logs its raw text before the parse.
+        if (!gated_stream) reply.add(allocator, token_text);
 
         if (delivery) |*d| {
             const fed = try gate.feedStopOnly(allocator, token_text, stop_sequences);

@@ -16,8 +16,12 @@ const scheduler_mod = @import("../scheduler.zig");
 /// Cold bill against live memory; the gated arch runs its own warm pass inside `runPrefill`.
 pub fn slotHoldsForMemory(sch: *Scheduler, slot: *Slot) bool {
     const cfg = slot.model.config orelse return false;
+    const xfm = slot.model.transformer orelse return false;
+    // The submit queue has extra places. Count live generations even inside a chunk-boundary admission.
+    if (xfm.plugin) |b| if (b.dist_peer) |p| {
+        if (p.tensor_slots != 0 and b.tensor_live >= p.tensor_slots) return true;
+    };
     if (cfg.longCtxGated()) return false;
-    if (slot.model.transformer == null) return false;
     const numbers_fn = scheduler_mod.prefill_admission_numbers orelse return false;
     // A prefill hosting a nested admission holds memory but is in no list: it is company too.
     const live = liveDecodingCount(sch) + @intFromBool(sch.boundary_outer != null);

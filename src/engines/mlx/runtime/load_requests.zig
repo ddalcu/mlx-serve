@@ -182,7 +182,7 @@ fn loadFailureCause(err: anyerror, had_error: bool) anyerror {
 fn failureRetries(name: []const u8) bool {
     return switch (model_registry_mod.ModelRegistry.loadErrorFromName(name)) {
         error.InsufficientMemory, error.DistWorkerNotJoined, error.GpuTimeout => true,
-        error.GpuContextLost, error.LoadFailed => false,
+        error.GpuContextLost, error.LoadFailed, error.UnsupportedQuantMode, error.UnsupportedQuantBits => false,
     };
 }
 

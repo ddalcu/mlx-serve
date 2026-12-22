@@ -17,10 +17,10 @@ places the anchors (a CPU systematic-sampling descent) -> the Gaussian decoder t
 | `plugin.zig` | the media table, the request fields and their named refusals, the tiny pack |
 | `idol.zig` | the engine: load, conditioning, the sampler, decode; the env-gated oracles |
 | `denoiser.zig` / `decoders.zig` / `layers.zig` | the three transformers, the octree descent and Gaussian activation, their shared blocks |
-| `birefnet.zig` | BiRefNet (Swin-L, deformable ASPP decoder), f16 channels-last |
+| `birefnet.zig` | moved to `src/sdk/vision/birefnet.zig` (Swin-L, deformable ASPP decoder, f16 channels-last; its deformable columns are `src/sdk/vision/deform.zig`) |
 | `image.zig` | `preprocess_image` in Pillow's arithmetic (premultiplied resize, `MinFilter(3)`, `paste`) |
-| `splat.zig` | the disc-mesh GLB, the splat GLB (glTF y-up) and the standard 3DGS `.ply` (the reference's `save_ply` axes) |
-| `glue.zig` / `kernels/` / `contract.zig` | the fused passes (qkv bias + q/k RoPE + head norm + head-major layout, LayerNorm + adaLN, bias + gate + residual, fc1 bias + tanh GELU, the RePo norm fold and angles, BiRefNet's deformable columns, the biased NAX attention), their launchers and kernel-contract registrations |
+| `splat.zig` | moved to `src/sdk/mesh/splat.zig` (disc-mesh GLB, splat GLB glTF y-up, standard 3DGS `.ply`) |
+| `glue.zig` / `kernels/` / `contract.zig` | the fused passes (qkv bias + q/k RoPE + head norm + head-major layout, LayerNorm + adaLN, bias + gate + residual, fc1 bias + tanh GELU, the RePo norm fold and angles, the biased NAX attention), their launchers and kernel-contract registrations |
 
 ## Rules
 
@@ -49,8 +49,7 @@ places the anchors (a CPU systematic-sampling descent) -> the Gaussian decoder t
   (a fused multiply-add flips f16 roundings), MLX's `rms_single_row` sum order. `bias_gelu`, `norm_mod` round once in f32
   (a cancelling shift made the chain's f16 roundings miss the bound); `repo_angles`' final map is exact f32, not TF32.
 - DINOv3 runs bf16 and BiRefNet f16, as the reference does on a Mac (its batch norms fold in f32 first); BiRefNet's
-  deformable sampling positions stay f32 (f16 has a quarter-pixel step at 256). The tap-by-tap gather chain was
-  ~34k ops per matte: `deform_cols.metal` writes the columns in one pass.
+  deformable sampling positions stay f32 (f16 has a quarter-pixel step at 256).
 - `--w8a8` converts the joint blocks' linears (`blocks.*`) to int8 copies at load (`Weights.w8`). Bar: cos 0.9994 to the
   packed velocity; attention stays f16 (`int8_attn`'s error per call, compounded over the blocks, misses it by far).
   Dense block linears left are stored `.weight_t` (`transposeLinears`): MLX's GEMM reads that faster.

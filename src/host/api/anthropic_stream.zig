@@ -223,6 +223,7 @@ pub fn handleAnthropicStreaming(
         .vision_embeddings = slot_ve_anth,
         .media = media,
         .cache_key = cache_key,
+        .cache_group = stream.cache_group,
         .client = stream.client,
         .priority = stream.priority,
         .mrope_pos = mrope.pos,
@@ -268,6 +269,8 @@ pub fn handleAnthropicStreaming(
 
     var raw_buf = std.ArrayList(u8).empty;
     defer raw_buf.deinit(allocator);
+    var reply: log.ReplyTap = .{};
+    defer reply.flush(allocator);
     var utf8_carry: Utf8Carry = .{};
     var client_gone = false;
 
@@ -311,6 +314,8 @@ pub fn handleAnthropicStreaming(
             }
             break :blk dec.text;
         } else try gate.takeHeldStopInto(allocator, &raw_buf);
+        // A tool stream logs its raw text before the parse.
+        if (!gated_stream) reply.add(allocator, token_text);
 
         if (delivery) |*d| {
             const fed = try gate.feedStopOnly(allocator, token_text, stop_sequences);

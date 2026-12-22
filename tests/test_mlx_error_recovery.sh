@@ -174,5 +174,26 @@ N=$(grep -c 'GPU context lost' "$LOG7")
 [ "$N" = "1" ] && ok "the loss is logged once" || bad "the loss is logged $N times"
 
 kill $SRV 2>/dev/null; wait $SRV 2>/dev/null
+
+echo "[8] Ollama returns the decode error, not a successful stop"
+for stream in true false; do
+  MLX_SERVE_DIAG=mlx-fault-step=5 ./zig-out/bin/mlx-serve serve --no-warmup-eager --model "$MODEL" \
+    --host 127.0.0.1 --port "$PORT" --log-level info > "$LOG.ollama" 2>&1 &
+  SRV=$!
+  srv_wait_health "$BASE" 120 1 "$SRV" || true
+  CODE=$(curl -sS -m 300 -o "$LOG.ndjson" -w '%{http_code}' -H 'content-type: application/json' \
+    -d '{"model":"mlx-serve","raw":true,"prompt":"Once upon a time in a distant land","stream":'"$stream"',"options":{"num_predict":32,"temperature":0}}' \
+    "$BASE/api/generate")
+  python3 - "$LOG.ndjson" "$stream" "$CODE" <<'PY' && ok "Ollama stream=$stream" || bad "Ollama stream=$stream: $(tail -c 300 "$LOG.ndjson")"
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1])]
+if sys.argv[2] == "true":
+    assert sys.argv[3] == "200" and len(rows) > 1 and all(row["done"] is False for row in rows[:-1])
+else:
+    assert sys.argv[3] == "503" and len(rows) == 1
+assert "ran out of GPU memory" in rows[-1]["error"]
+PY
+  kill $SRV 2>/dev/null; wait $SRV 2>/dev/null
+done
 echo "---- $PASS passed, $FAIL failed ----"
 [ "$FAIL" -eq 0 ]

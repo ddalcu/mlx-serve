@@ -410,6 +410,16 @@ pub fn entries() []const sdk_plugin.Entry {
     return process.get().set.entries.items;
 }
 
+/// The loaded outside quant tables (into `buf`), for config preflight outside the engine.
+pub fn quantTables(buf: *[16]*const @import("../../abi/quant.zig").QuantTable) []const *const @import("../../abi/quant.zig").QuantTable {
+    var n: usize = 0;
+    for (entries()) |e| if (e.quant) |q| if (n < buf.len) {
+        buf[n] = q;
+        n += 1;
+    };
+    return buf[0..n];
+}
+
 /// The loaded outside plugin that serves a pack over the built-ins (`outsideWinner`), or null (at once when none
 /// is loaded).
 pub fn winner(model_type: []const u8, config_json: []const u8, dir: *const common.PackDir) ?*const Plugin {

@@ -61,22 +61,33 @@ pub fn joinedTextParts(allocator: std.mem.Allocator, parts: []const std.json.Val
     errdefer buf.deinit(allocator);
     var n: usize = 0;
     for (parts) |part| {
-        if (part != .object) continue;
-        const ptype = part.object.get("type") orelse continue;
-        if (ptype != .string or !std.mem.eql(u8, ptype.string, "text")) continue;
-        const tv = part.object.get("text") orelse continue;
-        if (tv != .string or tv.string.len == 0) continue;
+        const text = partText(part, &.{"text"}) orelse continue;
         n += 1;
         if (n == 1) {
-            single = tv.string;
+            single = text;
             continue;
         }
         if (n == 2) try buf.appendSlice(allocator, single);
         try buf.append(allocator, '\n');
-        try buf.appendSlice(allocator, tv.string);
+        try buf.appendSlice(allocator, text);
     }
     if (n <= 1) return .{ .text = single, .owned = false };
     return .{ .text = try buf.toOwnedSlice(allocator), .owned = true };
+}
+
+/// The text a content part of one of the types `kinds` adds to its message, null for none.
+pub fn partText(part: std.json.Value, kinds: []const []const u8) ?[]const u8 {
+    if (part != .object) return null;
+    const ptype = part.object.get("type") orelse return null;
+    const text = part.object.get("text") orelse return null;
+    if (ptype != .string or text != .string or text.string.len == 0) return null;
+    for (kinds) |k| if (std.mem.eql(u8, k, ptype.string)) return text.string;
+    return null;
+}
+
+/// The lines `partText` adds to a text whose parts are joined with '\n'.
+pub fn partLines(part: std.json.Value, kinds: []const []const u8) usize {
+    return if (partText(part, kinds)) |text| 1 + std.mem.count(u8, text, "\n") else 0;
 }
 
 /// Workload key for hot-cache eviction (#378): `prompt_cache_key` (OpenAI's own

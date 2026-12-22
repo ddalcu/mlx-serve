@@ -99,6 +99,7 @@ pub fn nonStreamingViaScheduler(
         .vision_embeddings = vision_embeddings,
         .media = media,
         .cache_key = cache_key,
+        .cache_group = if (conn) |c| c.cache_group else 0,
         .session = if (conn) |c| (if (@import("../http/auth.zig").sessionTagAllowed(c)) c.session_key else 0) else 0,
         .client = if (conn) |c| c.client else .other,
         .priority = if (conn) |c| c.priority else false,

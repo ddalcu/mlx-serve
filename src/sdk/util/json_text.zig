@@ -175,7 +175,8 @@ inline fn flushRun(w: *std.Io.Writer, slice: []const u8) std.Io.Writer.Error!voi
     try w.writeAll(slice);
 }
 
-fn writeInner(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
+/// Escape a fragment of a larger JSON string without adding surrounding quotes.
+pub fn writeBody(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
     const V16 = @Vector(16, u8);
     const I16 = @Vector(16, i8);
     const B16 = @Vector(16, bool);
@@ -260,7 +261,7 @@ fn writeInner(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
 /// and replaces ill-formed UTF-8 subparts with U+FFFD.
 pub fn write(w: *std.Io.Writer, s: []const u8) std.Io.Writer.Error!void {
     try w.writeByte('"');
-    try writeInner(w, s);
+    try writeBody(w, s);
     try w.writeByte('"');
 }
 

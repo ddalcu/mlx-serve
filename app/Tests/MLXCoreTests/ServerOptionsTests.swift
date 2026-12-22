@@ -67,11 +67,16 @@ final class ServerOptionsTests: XCTestCase {
         XCTAssertEqual(d.apiKey, "")                  // server.zig g_api_key (null = open)
         XCTAssertEqual(d.apiKeyStrict, false)         // server.zig g_api_key_strict
         XCTAssertEqual(d.enablePrefixCacheDisk, false) // server.zig prefix_cache_disk_bytes (0 = off)
+        XCTAssertEqual(d.enableRecall, false)         // mlx.zig Flags.recall
+        XCTAssertEqual(d.recallGiB, 0.0625)           // recall.zig cap_bytes (64 MiB)
+        XCTAssertEqual(d.recallShared, false)         // mlx.zig Flags.recall_shared
+        XCTAssertEqual(d.batchedDecode, true)         // main.zig no_batched_decode = false
 
         // Corollary: with defaults matching the server, a fresh launch omits
         // every match-default flag (each guard fires only on a real change).
         let args = d.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB)
         for flag in ["--ctx-size", "--timeout", "--no-vision", "--max-concurrent",
+                     "--no-batched-decode", "--recall", "--recall-gib", "--recall-shared",
                      "--kv-quant", "--prefix-cache-mem", "--tokenize-cache-entries",
                      "--llama-kv-quant", "--llama-cache-entries", "--skip-mem-preflight",
                      "--mlx-gguf", "--top-k", "--drafter"] {
@@ -579,7 +584,11 @@ extension ServerOptionsTests {
         o.enablePLD = false
         o.pldDraftLen = 7
         o.pldKeyLen = 4
+        o.enableRecall = true
+        o.recallGiB = 1
+        o.recallShared = true
         o.maxConcurrent = 4
+        o.batchedDecode = false
         o.aneSlots = 3
         o.kvQuant = .int8
         o.hotPrefixCacheEnabled = false
@@ -933,6 +942,21 @@ extension ServerOptionsTests {
         XCTAssertEqual(back.wakePhrase, "hey jarvis")
     }
 
+    func testThinkingSoundDefaultsDecodesTolerantlyAndNeedsNoRestart() throws {
+        let defaults = ServerOptions()
+        XCTAssertTrue(defaults.thinkingSound)
+
+        let legacy = try JSONDecoder().decode(ServerOptions.self, from: Data("{}".utf8))
+        XCTAssertTrue(legacy.thinkingSound)
+
+        var muted = defaults
+        muted.thinkingSound = false
+        let back = try JSONDecoder().decode(ServerOptions.self, from: JSONEncoder().encode(muted))
+        XCTAssertFalse(back.thinkingSound)
+        XCTAssertTrue(defaults.serverLaunchEquals(muted))
+        XCTAssertEqual(muted.toCLIArgs(), defaults.toCLIArgs())
+    }
+
     // MARK: - LAN sharing flags
 
     /// Everything LAN defaults OFF: a default launch must stay flag-free
@@ -1123,5 +1147,85 @@ extension ServerOptionsTests {
         XCTAssertEqual(ServerOptions.idleEvictLabel(1800), "30 min")
         XCTAssertEqual(ServerOptions.idleEvictLabel(3600), "1 hr")
         XCTAssertEqual(ServerOptions.idleEvictLabel(7200), "2 hr")
+    }
+
+    /// Bar: --recall-* flags imply --recall server-side, so sub-options never emit or dirty launch while Recall is off.
+    func testRecallFlagsEmitOnlyWhenRecallIsEnabled() throws {
+        var opts = ServerOptions()
+        opts.recallGiB = 1
+        opts.recallShared = true
+        let offArgs = opts.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB)
+        XCTAssertFalse(offArgs.contains("--recall"))
+        XCTAssertFalse(offArgs.contains("--recall-gib"))
+        XCTAssertFalse(offArgs.contains("--recall-shared"))
+        XCTAssertTrue(ServerOptions().serverLaunchEquals(opts))
+
+        opts.enableRecall = true
+        opts.recallGiB = ServerOptions.defaultRecallGiB
+        opts.recallShared = false
+        let baseOnArgs = opts.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB)
+        XCTAssertTrue(baseOnArgs.contains("--recall"))
+        XCTAssertFalse(baseOnArgs.contains("--recall-gib"))
+        XCTAssertFalse(baseOnArgs.contains("--recall-shared"))
+        XCTAssertFalse(ServerOptions().serverLaunchEquals(opts))
+
+        opts.recallGiB = 0.25
+        opts.recallShared = true
+        let customArgs = opts.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB)
+        XCTAssertTrue(customArgs.contains("--recall"))
+        XCTAssertTrue(contains(customArgs, flag: "--recall-gib", value: "0.25"))
+        XCTAssertTrue(customArgs.contains("--recall-shared"))
+
+        opts.recallGiB = 2
+        XCTAssertTrue(contains(opts.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB),
+                               flag: "--recall-gib", value: "2"))
+
+        // Out-of-range stored values must never trap or pass a flag that main.zig exits(1) on.
+        for raw in ["-1", "0", "1e-7", "1e20"] {
+            let malformed = try JSONDecoder().decode(
+                ServerOptions.self, from: Data("{\"enableRecall\":true,\"recallGiB\":\(raw)}".utf8))
+            XCTAssertEqual(malformed.recallGiB, ServerOptions.defaultRecallGiB, "raw: \(raw)")
+            XCTAssertFalse(malformed.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB).contains("--recall-gib"))
+        }
+    }
+
+    /// Bar: presets ascend, cover the 64 MiB default, format humanly, and expose metadata with the disk-record disclosure.
+    func testRecallPresetsLabelsAndMetadata() throws {
+        let presets = ServerOptions.recallGiBPresets
+        XCTAssertTrue(presets.contains(ServerOptions.defaultRecallGiB))
+        XCTAssertEqual(presets, presets.sorted())
+        XCTAssertEqual(ServerOptions.recallGiBLabel(0.0625), "64 MB")
+        XCTAssertEqual(ServerOptions.recallGiBLabel(0.5), "512 MB")
+        XCTAssertEqual(ServerOptions.recallGiBLabel(2), "2 GB")
+        XCTAssertTrue(ServerOptions.recallGiBChoices(including: 0.75).contains(0.75))
+
+        for key in ["enableRecall", "recallGiB", "recallShared"] {
+            let field = try XCTUnwrap(ServerOptions.serverFlagFields[key], key)
+            XCTAssertFalse(field.title.isEmpty)
+            XCTAssertFalse(field.explainer.isEmpty)
+            XCTAssertTrue(field.needsRestart)
+        }
+        let cost = try XCTUnwrap(ServerOptions.serverFlagFields["enableRecall"]?.cost)
+        XCTAssertTrue(cost.lowercased().contains("prompt") && cost.lowercased().contains("token"))
+    }
+
+    /// Bar: batchedDecode defaults on (flag omitted), emits --no-batched-decode when off, and decodes legacy blobs on.
+    func testBatchedDecodeEmitsOptOutAndTriggersRestart() throws {
+        let base = ServerOptions()
+        XCTAssertTrue(base.batchedDecode)
+        XCTAssertFalse(base.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB).contains("--no-batched-decode"))
+
+        var serial = base
+        serial.batchedDecode = false
+        XCTAssertTrue(serial.toCLIArgs(physicalMemoryBytes: 64 * Self.GiB).contains("--no-batched-decode"))
+        XCTAssertFalse(base.serverLaunchEquals(serial))
+
+        let legacy = try JSONDecoder().decode(ServerOptions.self, from: Data("{}".utf8))
+        XCTAssertTrue(legacy.batchedDecode)
+
+        let field = try XCTUnwrap(ServerOptions.serverFlagFields["batchedDecode"])
+        XCTAssertFalse(field.title.isEmpty)
+        XCTAssertFalse(field.explainer.isEmpty)
+        XCTAssertTrue(field.needsRestart)
     }
 }

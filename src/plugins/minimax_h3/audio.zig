@@ -19,6 +19,7 @@
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
+const Graph = @import("../../mlx/ops.zig").Graph;
 const model_mod = @import("../../sdk/weights/load.zig");
 const log = @import("../../sdk/util/log.zig");
 const ltxa = @import("../ltx/audio.zig");
@@ -119,6 +120,7 @@ fn actAt(w: *const Weights, a: std.mem.Allocator, base: []const u8, x: mlx.mlx_a
     const beta = try getReq(w, a, "{s}.act.beta", .{base});
     const uf = try getReq(w, a, "{s}.upsample.filter", .{base});
     const df = try getReq(w, a, "{s}.downsample.lowpass.filter", .{base});
+    if (try @import("glue.zig").snake(x, alpha, beta, uf, df, s)) |y| return y;
     return ltxa.antiAliasSnakeBeta(x, alpha, beta, uf, df, s);
 }
 
@@ -153,12 +155,79 @@ fn ampBlock(w: *const Weights, a: std.mem.Allocator, idx: usize, kernel: c_int, 
     return x;
 }
 
+// Back-propagate the required context through the vocoder. Each SnakeBeta
+// needs five neighbours per side. The widest residual branch determines the sum.
+const decoder_halo = blk: {
+    var keep: [UP_RATES.len + 1]u32 = undefined;
+    const snake = 5;
+    var branch: u32 = 0;
+    for (RES_DILATIONS) |d| branch += 2 * snake + (RES_KERNELS[RES_KERNELS.len - 1] / 2) * (d + 1);
+    keep[UP_RATES.len] = snake + 3; // activation_post and conv_post
+    for (0..UP_RATES.len) |j| {
+        const i = UP_RATES.len - 1 - j;
+        const rate: u32 = UP_RATES[i];
+        const pad = (UP_KERNELS[i] - rate) / 2;
+        keep[i] = (keep[i + 1] + branch + pad + rate - 1) / rate;
+    }
+    break :blk keep;
+};
+
+/// Delay only the samples whose receptive field still reaches into the future.
+pub const RealitaDecoder = struct {
+    const context = decoder_halo[0] + 3; // conv_pre
+    tail: ?mlx.mlx_array = null,
+    received: u32 = 0,
+    emitted: u32 = 0,
+
+    pub fn deinit(self: *RealitaDecoder) void {
+        if (self.tail) |z| _ = mlx.mlx_array_free(z);
+        self.* = .{};
+    }
+
+    // Publish the stable prefix as soon as the first pictures are available.
+    fn stableEnd(self: RealitaDecoder, received: u32, last: bool) u32 {
+        if (last) return received;
+        return @max(self.emitted, received -| context);
+    }
+
+    pub fn push(self: *RealitaDecoder, a: std.mem.Allocator, w: *const Weights, z: mlx.mlx_array, total: u32, s: S) !?mlx.mlx_array {
+        var g = Graph.init(a, s);
+        defer g.deinit();
+        const joined = if (self.tail) |t| try g.concat(&.{ t, z }, 3) else z;
+        const start = self.emitted -| context;
+        const received = self.received + @as(u32, @intCast(mlx.getShape(z)[3]));
+        const last = received == total;
+        const end = self.stableEnd(received, last);
+        if (end == self.emitted) {
+            const pending = g.escape(joined);
+            if (self.tail) |old| _ = mlx.mlx_array_free(old);
+            self.tail = pending;
+            self.received = received;
+            return null;
+        }
+        const output = try g.adopt(try decodeWindow(a, w, joined, .float32, self.emitted - start, received - end, total, s));
+        if (mlx.getShape(output)[1] != (end - self.emitted) * HOP_LENGTH) return error.RealitaAudioLength;
+        const tail = if (last) null else try g.contiguous(try g.sliceAxis(joined, 3, @intCast((end -| context) - start), @intCast(received - start)));
+        if (self.tail) |old| _ = mlx.mlx_array_free(old);
+        self.tail = if (tail) |t| g.escape(t) else null;
+        self.received = received;
+        self.emitted = end;
+        return g.escape(output);
+    }
+};
+
 /// Normalized latents [1, 32, 2, T] -> stereo waveform [2, L] f32 in [-1, 1].
 ///
 /// Works in MLX's NLC layout throughout; the stereo channels ride the BATCH
 /// axis because the decoder is mono.
 pub fn decode(allocator: std.mem.Allocator, w: *const Weights, z_norm: mlx.mlx_array, dt: mlx.mlx_dtype, s: S) !mlx.mlx_array {
+    return decodeWindow(allocator, w, z_norm, dt, 0, 0, 0, s);
+}
+
+fn decodeWindow(allocator: std.mem.Allocator, w: *const Weights, z_norm: mlx.mlx_array, dt: mlx.mlx_dtype, left: u32, right: u32, total: u32, s: S) !mlx.mlx_array {
     const a = allocator;
+    var before = left;
+    var after = right;
     const shp = mlx.getShape(z_norm);
     const stereo: c_int = @intCast(shp[2]);
     const t: c_int = @intCast(shp[3]);
@@ -190,7 +259,7 @@ pub fn decode(allocator: std.mem.Allocator, w: *const Weights, z_norm: mlx.mlx_a
 
     // dec_in_proj: 32 -> 2048, kernel 1.
     var x = try convPt(w, a, "{s}", .{"dec_in_proj"}, zdt, 1, 0, 1, s);
-    errdefer _ = mlx.mlx_array_free(x);
+    defer _ = mlx.mlx_array_free(x);
 
     // conv_pre: 2048 -> 1024, kernel 7, pad 3.
     {
@@ -202,6 +271,7 @@ pub fn decode(allocator: std.mem.Allocator, w: *const Weights, z_norm: mlx.mlx_a
     const inv_k = try scalarLike(1.0 / @as(f32, @floatFromInt(RES_KERNELS.len)), dt, s);
     defer _ = mlx.mlx_array_free(inv_k);
 
+    var full_rows: c_int = if (total != 0 and !@import("../../mlx/device.zig").tf32Matmul()) @intCast(total) else 0;
     for (UP_RATES, 0..) |rate, i| {
         const kern = UP_KERNELS[i];
         // ConvTranspose1d, padding (k - u) / 2. The weight is [I, O, k] in
@@ -212,9 +282,25 @@ pub fn decode(allocator: std.mem.Allocator, w: *const Weights, z_norm: mlx.mlx_a
         defer a.free(bk);
         const wpt = try getReq(w, a, "{s}", .{wk});
         const bias = w.get(bk);
-        const up = try ltxa.convTranspose1d(x, wpt, bias, rate, @divFloor(kern - rate, 2), 0, 1, s);
+        // Only the first two upsamplers can cross MLX's split-K threshold (2048
+        // 16x16 output tiles on Max/Ultra). Match the full clip's reduction order.
+        const rows = mlx.getShape(x)[1];
+        const target = if (i < 2 and full_rows > rows)
+            @min(full_rows, 1 + @divTrunc(2048 * 16 * 16, stereo * rate * mlx.getShape(wpt)[1]))
+        else
+            rows;
+        full_rows *= rate;
+        var g = Graph.init(a, s);
+        defer g.deinit();
+        const input = if (target > rows) try g.padAxis(x, 1, 0, target - rows) else x;
+        const up = try ltxa.convTranspose1d(input, wpt, bias, rate, @divFloor(kern - rate, 2), 0, 1, s);
         _ = mlx.mlx_array_free(x);
         x = up;
+        if (target > rows) {
+            const trimmed = try sliceSeq(x, 0, rows * rate, s);
+            _ = mlx.mlx_array_free(x);
+            x = trimmed;
+        }
 
         // The stage's 3 AMPBlocks are AVERAGED (the reference divides by
         // num_kernels); summing them scales the signal by 3 and clips.
@@ -226,6 +312,7 @@ pub fn decode(allocator: std.mem.Allocator, w: *const Weights, z_norm: mlx.mlx_a
             const idx = i * RES_KERNELS.len + j;
             const blk = try ampBlock(w, a, idx, rk, x, s);
             if (acc) |v| {
+                acc = null;
                 defer _ = mlx.mlx_array_free(v);
                 defer _ = mlx.mlx_array_free(blk);
                 acc = try addA(v, blk, s);
@@ -239,6 +326,18 @@ pub fn decode(allocator: std.mem.Allocator, w: *const Weights, z_norm: mlx.mlx_a
         const avg = try mulA(summed, inv_k, s);
         _ = mlx.mlx_array_free(x);
         x = avg;
+        // Trim before the next upsample multiplies work on discarded samples.
+        before *= @intCast(rate);
+        after *= @intCast(rate);
+        const drop_l = before -| decoder_halo[i + 1];
+        const drop_r = after -| decoder_halo[i + 1];
+        if (drop_l + drop_r != 0) {
+            const inner = try sliceSeq(x, @intCast(drop_l), mlx.getShape(x)[1] - @as(c_int, @intCast(drop_r)), s);
+            _ = mlx.mlx_array_free(x);
+            x = inner;
+            before -= drop_l;
+            after -= drop_r;
+        }
     }
 
     // activation_post -> conv_post -> clamp
@@ -252,8 +351,12 @@ pub fn decode(allocator: std.mem.Allocator, w: *const Weights, z_norm: mlx.mlx_a
         _ = mlx.mlx_array_free(x);
         x = nx;
     }
+    if (before + after != 0) {
+        const inner = try sliceSeq(x, @intCast(before), mlx.getShape(x)[1] - @as(c_int, @intCast(after)), s);
+        _ = mlx.mlx_array_free(x);
+        x = inner;
+    }
     const xf = try astype(x, mlx.mlx_dtype.float32, s);
-    _ = mlx.mlx_array_free(x);
     defer _ = mlx.mlx_array_free(xf);
     const lo = mlx.mlx_array_new_float(-1.0);
     defer _ = mlx.mlx_array_free(lo);
@@ -346,22 +449,18 @@ fn layerNormAt(w: *const Weights, a: std.mem.Allocator, base: []const u8, x: mlx
     return o;
 }
 
-/// PyTorch Linear weight [out, in] applied to NLC `x`: x @ Wᵀ (+ bias).
+/// A width-one convolution keeps the encoder's f32 products on NAX, where
+/// matmul rounds both operands to TF32. [O,I] views as [O,1,I] without copying.
+fn project(x: mlx.mlx_array, weight: mlx.mlx_array, bias: ?mlx.mlx_array, s: S) !mlx.mlx_array {
+    const shape = mlx.getShape(weight);
+    const kernel = try reshape(weight, &.{ shape[0], 1, shape[1] }, s);
+    defer _ = mlx.mlx_array_free(kernel);
+    return ltxa.conv1dMlx(x, kernel, bias, 1, 0, 1, 1, s);
+}
+
 fn linAt(w: *const Weights, a: std.mem.Allocator, base: []const u8, x: mlx.mlx_array, s: S) !mlx.mlx_array {
     const wp = try getReq(w, a, "{s}.weight", .{base});
-    const wt = try transpose(wp, &[_]c_int{ 1, 0 }, s);
-    defer _ = mlx.mlx_array_free(wt);
-    const wtc = try contig(wt, s);
-    defer _ = mlx.mlx_array_free(wtc);
-    var o = mlx.mlx_array_new();
-    try mlx.check(mlx.mlx_matmul(&o, x, wtc, s));
-    const bk = try std.fmt.allocPrint(a, "{s}.bias", .{base});
-    defer a.free(bk);
-    if (w.get(bk)) |b| {
-        defer _ = mlx.mlx_array_free(o);
-        return addA(o, b, s);
-    }
-    return o;
+    return project(x, wp, try getOpt(w, a, "{s}.bias", .{base}), s);
 }
 
 /// `Snake1d`: x + sin²(αx) / (α + 1e-9), per channel. α is stored [1, C, 1]
@@ -475,14 +574,7 @@ fn causalAttention(w: *const Weights, a: std.mem.Allocator, x: mlx.mlx_array, s:
     defer _ = mlx.mlx_array_free(bias);
 
     const wp = try getReq(w, a, "{s}", .{"pre_block.attn.qkv.weight"});
-    const wt = try transpose(wp, &[_]c_int{ 1, 0 }, s);
-    defer _ = mlx.mlx_array_free(wt);
-    const wtc = try contig(wt, s);
-    defer _ = mlx.mlx_array_free(wtc);
-    var qkv = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(qkv);
-    try mlx.check(mlx.mlx_matmul(&qkv, x, wtc, s));
-    const qkvb = try addA(qkv, bias, s);
+    const qkvb = try project(x, wp, bias, s);
     defer _ = mlx.mlx_array_free(qkvb);
 
     // [B, T, 3, H, D] -> (3, B, H, T, D)
@@ -592,6 +684,113 @@ pub fn latentFrames(samples: u32) u32 {
 /// the decode side. Treating them as a feature dimension runs and produces
 /// mono-ish mush.
 pub fn encode(allocator: std.mem.Allocator, w: *const Weights, waveform: mlx.mlx_array, s: S) !mlx.mlx_array {
+    const rows = try encodeRows(allocator, w, waveform, s);
+    defer _ = mlx.mlx_array_free(rows);
+    const shape = mlx.getShape(rows);
+    const channels = try transpose(rows, &.{ 2, 0, 1 }, s);
+    defer _ = mlx.mlx_array_free(channels);
+    const flat = try contig(channels, s);
+    defer _ = mlx.mlx_array_free(flat);
+    return reshape(flat, &.{ 1, VAE_LATENT_CHANNELS, shape[0], shape[1] }, s);
+}
+
+/// RefA2V uses clean, channel-major rows [1, 2*(end-start), 32]. The
+/// convolutional encoder must see no samples past the current chunk.
+pub fn encodeRealita(allocator: std.mem.Allocator, w: *const Weights, waveform: mlx.mlx_array, start: u32, end: u32, s: S) !mlx.mlx_array {
+    var g = Graph.init(allocator, s);
+    defer g.deinit();
+    const window = try realitaWindow(&g, waveform, start, end);
+    const z = try g.adopt(try encodeRows(allocator, w, window, s));
+    return g.escape(try realitaRows(&g, z, @divExact(mlx.getShape(window)[1], HOP_LENGTH), @intCast(end - start)));
+}
+
+/// Keep only the current 15-second convolution output. Attention still sees
+/// every row of the same causal window, including fresh padding at both ends.
+pub const RealitaEncoder = struct {
+    features: ?mlx.mlx_array = null,
+
+    // Each stage adds 39 samples from dilated residuals plus its downsampler.
+    // The outer k7 and k3 add 3 input samples and one latent on either side.
+    const halo: c_int = blk: {
+        var stride: c_int = 1;
+        var radius: c_int = 3;
+        for (ENC_RATES) |rate| {
+            radius += (39 + 2 * rate - 1 - @divFloor(rate + 1, 2)) * stride;
+            stride *= rate;
+        }
+        break :blk 1 + @divFloor(radius + stride - 1, stride);
+    };
+
+    pub fn deinit(self: *RealitaEncoder) void {
+        if (self.features) |f| _ = mlx.mlx_array_free(f);
+        self.features = null;
+    }
+
+    pub fn push(self: *RealitaEncoder, a: std.mem.Allocator, w: *const Weights, waveform: mlx.mlx_array, start: u32, end: u32, s: S) !mlx.mlx_array {
+        var g = Graph.init(a, s);
+        defer g.deinit();
+        const window = try realitaWindow(&g, waveform, start, end);
+        const n = @divExact(mlx.getShape(window)[1], HOP_LENGTH);
+        const fresh: c_int = @intCast(end - start);
+        const shared = n - fresh;
+        const features = blk: {
+            const prev = self.features orelse break :blk try g.adopt(try convFeatures(a, w, window, s));
+            const drop = mlx.getShape(prev)[1] - shared;
+            if (drop < 0 or shared <= 2 * halo) break :blk try g.adopt(try convFeatures(a, w, window, s));
+            const tail = try g.sliceAxis(window, 1, (shared - 2 * halo) * HOP_LENGTH, n * HOP_LENGTH);
+            const right = try g.adopt(try convFeatures(a, w, tail, s));
+            const suffix = try g.sliceAxis(right, 1, halo, 2 * halo + fresh);
+            if (drop == 0) break :blk try g.concat(&.{ try g.sliceAxis(prev, 1, 0, shared - halo), suffix }, 1);
+            const head = try g.sliceAxis(window, 1, 0, 2 * halo * HOP_LENGTH);
+            const left = try g.adopt(try convFeatures(a, w, head, s));
+            const middle = try g.sliceAxis(prev, 1, drop + halo, drop + shared - halo);
+            break :blk try g.concat(&.{ try g.sliceAxis(left, 1, 0, halo), middle, suffix }, 1);
+        };
+        const z = try g.adopt(try projectRows(a, w, features, s));
+        const rows = try realitaRows(&g, z, n, fresh);
+        self.deinit();
+        self.features = g.escape(features);
+        return g.escape(rows);
+    }
+};
+
+fn realitaWindow(g: *Graph, waveform: mlx.mlx_array, start: u32, end: u32) !mlx.mlx_array {
+    const limit = 15 * LATENTS_PER_SECOND;
+    if (end <= start or end - start > limit) return error.BadAudioWindow;
+    const shape = mlx.getShape(waveform);
+    if (shape.len != 2 or shape[0] < 1 or shape[1] < 1) return error.BadAudioShape;
+    const channels = @min(shape[0], 2);
+    const n: c_int = @intCast(outputSamples(@min(end, limit)));
+    const offset = @as(u64, end -| limit) * HOP_LENGTH;
+    if (offset >= shape[1]) return g.zeros(&.{ channels, n }, .float32);
+    const lo: c_int = @intCast(offset);
+    const avail = @min(shape[1] - lo, n);
+    const pcm = try g.slice(waveform, &.{ 0, lo }, &.{ channels, lo + avail });
+    if (n == avail) return pcm;
+    const pad = try g.zeros(&.{ channels, n - avail }, .float32);
+    return g.concat(&.{ pcm, pad }, 1);
+}
+
+fn realitaRows(g: *Graph, z: mlx.mlx_array, expected: c_int, count: c_int) !mlx.mlx_array {
+    if (mlx.getShape(z)[1] < expected) return error.BadAudioShape;
+    const tail = try g.sliceAxis(z, 1, expected - count, expected);
+    // The VAE processes channels independently, so encode mono speech once.
+    const stereo = try g.broadcast(tail, &.{ 2, count, VAE_LATENT_CHANNELS });
+    return g.reshape(try g.contiguous(stereo), &.{ 1, 2 * count, VAE_LATENT_CHANNELS });
+}
+
+fn encodeRows(allocator: std.mem.Allocator, w: *const Weights, waveform: mlx.mlx_array, s: S) !mlx.mlx_array {
+    const features = try convFeatures(allocator, w, waveform, s);
+    defer _ = mlx.mlx_array_free(features);
+    return projectRows(allocator, w, features, s);
+}
+
+fn adv(cur: *mlx.mlx_array, next: mlx.mlx_array) void {
+    _ = mlx.mlx_array_free(cur.*);
+    cur.* = next;
+}
+
+fn convFeatures(allocator: std.mem.Allocator, w: *const Weights, waveform: mlx.mlx_array, s: S) !mlx.mlx_array {
     const a = allocator;
     const shp = mlx.getShape(waveform);
     if (shp.len != 2) return error.BadAudioShape;
@@ -617,13 +816,6 @@ pub fn encode(allocator: std.mem.Allocator, w: *const Weights, waveform: mlx.mlx
     var x = try reshape(x0, &[_]c_int{ stereo, padded_len, 1 }, s);
     errdefer _ = mlx.mlx_array_free(x);
 
-    const adv = struct {
-        fn f(cur: *mlx.mlx_array, next: mlx.mlx_array) void {
-            _ = mlx.mlx_array_free(cur.*);
-            cur.* = next;
-        }
-    }.f;
-
     adv(&x, try convPt(w, a, "{s}", .{"encoder.block.0"}, x, 1, 3, 1, s));
 
     for (ENC_RATES, 0..) |stride, i| {
@@ -644,9 +836,12 @@ pub fn encode(allocator: std.mem.Allocator, w: *const Weights, waveform: mlx.mlx
 
     adv(&x, try snake1d(w, a, "encoder.block.6", x, s));
     adv(&x, try convPt(w, a, "{s}", .{"encoder.block.7"}, x, 1, 1, 1, s));
+    return x;
+}
 
-    // AttnProjection then mean_proj (a 1x1 conv, i.e. a per-frame linear).
-    adv(&x, try attnProjection(w, a, x, s));
+fn projectRows(a: std.mem.Allocator, w: *const Weights, features: mlx.mlx_array, s: S) !mlx.mlx_array {
+    var x = try attnProjection(w, a, features, s);
+    errdefer _ = mlx.mlx_array_free(x);
     adv(&x, try convPt(w, a, "{s}", .{"mean_proj"}, x, 1, 0, 1, s));
 
     // Normalize by the stored per-channel statistics.
@@ -666,13 +861,7 @@ pub fn encode(allocator: std.mem.Allocator, w: *const Weights, waveform: mlx.mlx
         adv(&x, q);
     }
 
-    // [S, T, C] -> [1, C, S, T]
-    const t: c_int = mlx.getShape(x)[1];
-    adv(&x, try transpose(x, &[_]c_int{ 2, 0, 1 }, s));
-    adv(&x, try contig(x, s));
-    const out = try reshape(x, &[_]c_int{ 1, ch, stereo, t }, s);
-    _ = mlx.mlx_array_free(x);
-    return out;
+    return x;
 }
 
 fn concatAxis(arrs: []const mlx.mlx_array, axis: c_int, s: S) !mlx.mlx_array {
@@ -739,7 +928,8 @@ test "minimax h3 audio: the encoder rate ladder maps samples to latent frames" {
 //   MINIMAX_H3_MODEL=~/.mlx-serve/models/ddalcu/MiniMax-H3-FL2VA-MLX-Serve-8bit \
 //   MINIMAX_H3_AUDIO_ENC_FIXTURE=~/claude-tmp/h3-build/minimax_h3_audio_enc_fixture.safetensors \
 //   zig build test -Doptimize=ReleaseFast -Dtest-filter="audio encoder parity"
-test "minimax h3 audio live: encoder parity vs the executed reference" {
+test "minimax h3 realita audio live: encoder parity vs the executed reference" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const raw_model = std.c.getenv("MINIMAX_H3_MODEL") orelse return error.SkipZigTest;
     const raw_fix = std.c.getenv("MINIMAX_H3_AUDIO_ENC_FIXTURE") orelse return error.SkipZigTest;
     const model_dir = std.mem.sliceTo(raw_model, 0);
@@ -785,6 +975,14 @@ test "minimax h3 audio live: encoder parity vs the executed reference" {
         // scale (the baseline measures ~1e-6 on values with std ~0.6), which
         // both of those arms fail by orders of magnitude.
         try testing.expect(std.math.isFinite(mx) and mx < 1e-3);
+        const end: u32 = @intCast(ws[3]);
+        const rows = try encodeRealita(a, &vw, wav, 2, end, s);
+        defer _ = mlx.mlx_array_free(rows);
+        var g = Graph.init(a, s);
+        defer g.deinit();
+        const tail = try g.sliceAxis(want, 3, 2, ws[3]);
+        const expected = try g.reshape(try g.transpose(tail, &.{ 0, 2, 3, 1 }), mlx.getShape(rows));
+        try testing.expect(try maxAbsDiffA(rows, expected, s) < 1e-3);
     }
 }
 
@@ -848,4 +1046,129 @@ test "minimax h3 audio: AMPBlock activation indices interleave" {
     // 7 stages x 3 kernels = 21 resblocks, matching the checkpoint's 63
     // convs1 (21 x 3 sublayers) and 126 activations (21 x 6).
     try testing.expectEqual(@as(usize, 21), UP_RATES.len * RES_KERNELS.len);
+}
+
+test "minimax h3 realita streams stable speech with the first video batch" {
+    const d = RealitaDecoder{};
+    try testing.expectEqual(0, d.stableEnd(29, false));
+    try testing.expectEqual(28, d.stableEnd(57, false));
+    try testing.expectEqual(56, d.stableEnd(85, false));
+    try testing.expectEqual(85, d.stableEnd(114, false));
+    const next = RealitaDecoder{ .emitted = 85 };
+    try testing.expectEqual(113, next.stableEnd(142, false));
+    try testing.expectEqual(141, next.stableEnd(170, false));
+    try testing.expectEqual(178, next.stableEnd(178, true));
+    try testing.expectEqual(37, d.stableEnd(37, true));
+}
+
+test "minimax h3 realita live: partial vocoder windows match a full waveform" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const dir = std.mem.span(std.c.getenv("MINIMAX_H3_MODEL") orelse return error.SkipZigTest);
+    if (dir.len == 0) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    const path = try std.fs.path.join(a, &.{ dir, "audio_vae.safetensors" });
+    defer a.free(path);
+    var w = try model_mod.loadWeightsSingleFile(a, path);
+    defer w.deinit();
+    try checkVocoderWindows(&w, &.{ 29, 57, 65 }, s);
+    try checkVocoderWindows(&w, &.{ 29, 57, 85, 114, 142, 170, 178 }, s);
+}
+
+fn checkVocoderWindows(w: *const Weights, ends: []const u32, s: S) !void {
+    const a = testing.allocator;
+    const total = ends[ends.len - 1];
+    var g = Graph.init(a, s);
+    defer g.deinit();
+    const z = try g.adopt(try @import("h3.zig").randomNormal(&.{ 1, 32, 2, @intCast(total) }, 425, .float32, s));
+    const full = try g.adopt(try decode(a, w, z, .float32, s));
+    var decoder = RealitaDecoder{};
+    defer decoder.deinit();
+    for (ends) |n| {
+        const first = decoder.emitted * HOP_LENGTH;
+        const part = try g.sliceAxis(z, 3, @intCast(decoder.received), @intCast(n));
+        const got = try decoder.push(a, w, part, total, s) orelse {
+            try testing.expectEqual(29, n);
+            continue;
+        };
+        defer _ = mlx.mlx_array_free(got);
+        const want = try g.contiguous(try g.sliceAxis(full, 1, @intCast(first), @intCast(decoder.emitted * HOP_LENGTH)));
+        try @import("../../mlx/ops.zig").evalMany(&.{ want, got });
+        const len = mlx.mlx_array_size(want);
+        try testing.expectEqual(len, mlx.mlx_array_size(got));
+        try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(want).?[0..len], mlx.mlx_array_data_float32(got).?[0..len]);
+    }
+    try testing.expectEqual(total, decoder.emitted);
+}
+
+test "minimax h3 realita audio: pre-block projection preserves sub-TF32 input bits" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var g = Graph.init(testing.allocator, s);
+    defer g.deinit();
+    const x = try g.full(&.{ 2, 20, 256 }, try g.scalar(1.0 + 1.0 / 4096.0, .float32), .float32);
+    const weight = try g.ones(&.{ 32, 256 }, .float32);
+    const y = try g.adopt(try project(x, weight, null, s));
+    try mlx.check(mlx.mlx_array_eval(y));
+    try testing.expectEqual(@as(f32, 256.0625), mlx.mlx_array_data_float32(y).?[0]);
+}
+
+test "minimax h3 realita audio: only the 15s causal prefix, zero-padded at EOF" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var g = Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const samples = try g.reshape(try g.arange(0, 1603, 1, .float32), &.{ 1, 1603 });
+    const first = try realitaWindow(&g, samples, 0, 1);
+    try testing.expectEqualSlices(c_int, &.{ 1, 800 }, mlx.getShape(first));
+    const tail = try realitaWindow(&g, samples, 590, 602);
+    try testing.expectEqualSlices(c_int, &.{ 1, 480000 }, mlx.getShape(tail));
+    try mlx.check(mlx.mlx_array_eval(tail));
+    try testing.expectEqualSlices(f32, &.{ 1600, 1601, 1602, 0 }, mlx.mlx_array_data_float32(tail).?[0..4]);
+    try testing.expectError(error.BadAudioWindow, realitaWindow(&g, samples, 1, 1));
+    try testing.expectError(error.BadAudioWindow, realitaWindow(&g, samples, 0, 601));
+}
+
+test "minimax h3 realita audio: return only new rows, left before right" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var g = Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const latents = try g.reshape(try g.arange(0, 192, 1, .float32), &.{ 2, 3, 32 });
+    for (1..3) |channels| {
+        const z = try g.sliceAxis(latents, 0, 0, @intCast(channels));
+        const rows = try realitaRows(&g, z, 3, 2);
+        try testing.expectEqualSlices(c_int, &.{ 1, 4, 32 }, mlx.getShape(rows));
+        try mlx.check(mlx.mlx_array_eval(rows));
+        const p = mlx.mlx_array_data_float32(rows).?;
+        try testing.expectEqual(@as(f32, 32), p[0]);
+        try testing.expectEqual(@as(f32, 95), p[63]);
+        try testing.expectEqual(@as(f32, if (channels == 1) 32 else 128), p[64]);
+    }
+}
+
+test "minimax h3 realita live: rolling audio features match full causal windows" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const dir = std.mem.span(std.c.getenv("MINIMAX_H3_MODEL") orelse return error.SkipZigTest);
+    if (dir.len == 0) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.gpuStream();
+    const path = try std.fs.path.join(a, &.{ dir, "audio_vae.safetensors" });
+    defer a.free(path);
+    var w = try model_mod.loadWeightsSingleFile(a, path);
+    defer w.deinit();
+    const wav = try @import("h3.zig").randomNormal(&.{ 2, 632 * HOP_LENGTH - 37 }, 91, .float32, s);
+    defer _ = mlx.mlx_array_free(wav);
+    var enc = RealitaEncoder{};
+    defer enc.deinit();
+    var start: u32 = 0;
+    for ([_]u32{ 29, 57, 85, 114, 595, 624, 632 }) |end| {
+        const want = try encodeRealita(a, &w, wav, start, end, s);
+        defer _ = mlx.mlx_array_free(want);
+        const got = try enc.push(a, &w, wav, start, end, s);
+        defer _ = mlx.mlx_array_free(got);
+        try @import("../../mlx/ops.zig").evalMany(&.{ want, got });
+        try testing.expectEqualSlices(c_int, mlx.getShape(want), mlx.getShape(got));
+        const n = mlx.mlx_array_size(got);
+        try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(want).?[0..n], mlx.mlx_array_data_float32(got).?[0..n]);
+        start = end;
+    }
 }

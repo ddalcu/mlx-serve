@@ -19,7 +19,7 @@
 //! is ignored (residency is managed by the registry's LRU).
 
 const std = @import("std");
-const chat_mod = @import("../../chat/chat.zig");
+const json_text = @import("../../../sdk/util/json_text.zig");
 const ALLOW_HEADERS = @import("../../http/respond.zig").ALLOW_HEADERS;
 
 // ── Request translation ─────────────────────────────────────────────────
@@ -205,21 +205,22 @@ fn writeModelField(w: *std.Io.Writer, root: std.json.ObjectMap) !void {
 }
 
 /// `content` + optional Ollama base64 `images` → OpenAI content (plain
-/// string, or a content-block array with data-URL image_url entries).
+/// string, or a content-block array with data-URL image_url entries, which
+/// lead: Ollama's `images` carry no position).
 fn writeContentWithImages(w: *std.Io.Writer, content: []const u8, images: ?std.json.Value) !void {
     if (images) |iv| {
-        try w.writeAll("\"content\":[{\"type\":\"text\",\"text\":");
-        try writeJsonString(w, content);
-        try w.writeAll("}");
+        try w.writeAll("\"content\":[");
         for (iv.array.items) |img| {
             if (img != .string) continue;
-            try w.writeAll(",{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,");
+            try w.writeAll("{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,");
             // Escape defensively — a hostile "b64" string must not break
             // out of the JSON string (same class as the control-byte gotcha).
-            try writeJsonStringBody(w, img.string);
-            try w.writeAll("\"}}");
+            try json_text.writeBody(w, img.string);
+            try w.writeAll("\"}},");
         }
-        try w.writeAll("]");
+        try w.writeAll("{\"type\":\"text\",\"text\":");
+        try writeJsonString(w, content);
+        try w.writeAll("}]");
     } else {
         try w.writeAll("\"content\":");
         try writeJsonString(w, content);
@@ -365,38 +366,7 @@ fn passNumberOpt(w: *std.Io.Writer, opts: std.json.ObjectMap, ollama_key: []cons
 
 // ── JSON writing helpers ────────────────────────────────────────────────
 
-/// Escape + quote. `\u`-escapes ALL control bytes (see the hand-rolled-JSON
-/// control-byte gotcha in CLAUDE.md — one raw byte < 0x20 breaks nlohmann).
-pub fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
-    try w.writeByte('"');
-    try writeJsonStringBody(w, s);
-    try w.writeByte('"');
-}
-
-/// Bytes >= 0x80 walk by UTF-8 sequence; an invalid one becomes U+FFFD (`chat.utf8Next`).
-fn writeJsonStringBody(w: *std.Io.Writer, s: []const u8) !void {
-    var i: usize = 0;
-    while (i < s.len) {
-        const ch = s[i];
-        if (ch >= 0x80) {
-            const seq = chat_mod.utf8Next(s, i);
-            try w.writeAll(if (seq.valid) s[i..seq.end] else "\u{FFFD}");
-            i = seq.end;
-            continue;
-        }
-        i += 1;
-        switch (ch) {
-            '"' => try w.writeAll("\\\""),
-            '\\' => try w.writeAll("\\\\"),
-            '\n' => try w.writeAll("\\n"),
-            '\r' => try w.writeAll("\\r"),
-            '\t' => try w.writeAll("\\t"),
-            else => {
-                if (ch < 0x20) try w.print("\\u{x:0>4}", .{ch}) else try w.writeByte(ch);
-            },
-        }
-    }
-}
+pub const writeJsonString = json_text.write;
 
 fn writeJsonValue(w: *std.Io.Writer, v: std.json.Value) !void {
     var jws: std.json.Stringify = .{ .writer = w, .options = .{} };
@@ -552,7 +522,7 @@ fn writeTagModel(w: *std.Io.Writer, e: TagEntry, resident: ?u64) !void {
 
 fn writeTaggedName(w: *std.Io.Writer, id: []const u8) !void {
     try w.writeByte('"');
-    try writeJsonStringBody(w, id);
+    try json_text.writeBody(w, id);
     try w.writeAll(":latest\"");
 }
 
@@ -597,7 +567,7 @@ pub fn renderShowJson(allocator: std.mem.Allocator, info: ShowInfo) ![]u8 {
     try writeJsonString(w, info.tag.id);
     if (info.context_length > 0) {
         try w.writeAll(",\"");
-        try writeJsonStringBody(w, info.tag.family);
+        try json_text.writeBody(w, info.tag.family);
         try w.print(".context_length\":{d}", .{info.context_length});
     }
     try w.writeAll("},\"capabilities\":[");
@@ -706,6 +676,7 @@ pub const Sink = struct {
     /// Status line after "HTTP/1.1 " (owned), e.g. "400 Bad Request".
     inner_status: ?[]u8 = null,
     started: bool = false,
+    failed: bool = false,
     finish_reason: ?[]u8 = null,
     prompt_tokens: u64 = 0,
     completion_tokens: u64 = 0,
@@ -778,6 +749,7 @@ pub const Sink = struct {
     fn handleEvent(self: *Sink, event: []const u8) !void {
         var lines = std.mem.splitScalar(u8, event, '\n');
         while (lines.next()) |line_raw| {
+            if (self.failed) return;
             const line = std.mem.trimEnd(u8, line_raw, "\r");
             if (line.len == 0) continue;
             if (line[0] == ':') {
@@ -789,7 +761,7 @@ pub const Sink = struct {
             if (!std.mem.startsWith(u8, line, "data: ")) continue;
             const payload = line["data: ".len..];
             if (std.mem.eql(u8, payload, "[DONE]")) continue;
-            self.handleChunk(payload) catch continue; // tolerate odd chunks
+            try self.handleChunk(payload);
         }
     }
 
@@ -798,6 +770,18 @@ pub const Sink = struct {
         defer parsed.deinit();
         if (parsed.value != .object) return;
         const root = parsed.value.object;
+
+        if (root.get("error")) |err| {
+            self.failed = true;
+            var status: std.http.Status = .internal_server_error;
+            if (err == .object) if (err.object.get("code")) |code| {
+                if (code == .integer and code.integer >= 400 and code.integer < 600)
+                    status = @fromBackingInt(@intCast(code.integer));
+            };
+            var buf: [64]u8 = undefined;
+            const line = try std.fmt.bufPrint(&buf, "{d} {s}", .{ @backingInt(status), status.phrase() orelse "Error" });
+            return self.sendError(line, errorMessage(err) orelse "upstream error");
+        }
 
         if (root.get("usage")) |u| {
             if (u == .object) {
@@ -976,6 +960,7 @@ pub const Sink = struct {
     /// client is still owed (final NDJSON line, aggregate JSON, or a
     /// translated error).
     pub fn finish(self: *Sink) anyerror!void {
+        if (self.failed) return;
         if (!self.headers_done) {
             try self.sendError("500 Internal Server Error", "empty upstream response");
             return;
@@ -1023,18 +1008,21 @@ pub const Sink = struct {
         try self.sendHttpJson("200 OK", rendered);
     }
 
+    fn errorMessage(err: std.json.Value) ?[]const u8 {
+        if (err != .object) return null;
+        const msg = err.object.get("message") orelse return null;
+        return if (msg == .string) msg.string else null;
+    }
+
     fn extractErrorMessage(self: *Sink) ?[]const u8 {
         const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, self.buf.items, .{}) catch return null;
         defer parsed.deinit();
         if (parsed.value != .object) return null;
-        const err = parsed.value.object.get("error") orelse return null;
-        if (err != .object) return null;
-        const msg = err.object.get("message") orelse return null;
-        if (msg != .string) return null;
+        const msg = errorMessage(parsed.value.object.get("error") orelse return null) orelse return null;
         // Copy into buf-independent storage: reuse content buffer (unused
         // on error paths) so the slice stays valid after parsed.deinit().
         self.content.clearRetainingCapacity();
-        self.content.appendSlice(self.allocator, msg.string) catch return null;
+        self.content.appendSlice(self.allocator, msg) catch return null;
         return self.content.items;
     }
 
@@ -1045,6 +1033,11 @@ pub const Sink = struct {
         try w.writeAll("{\"error\":");
         try writeJsonString(w, message);
         try w.writeAll("}");
+        // Once a token or keepalive went out, only a final NDJSON line can carry the error.
+        if (self.started) {
+            try w.writeByte('\n');
+            return self.outFn(self.out_impl, out.written());
+        }
         try self.sendHttpJson(status, out.written());
     }
 
@@ -1179,11 +1172,11 @@ test "ollama: chat history tool_calls, images and tool role translate" {
     const msgs = parsed.value.object.get("messages").?.array.items;
     try testing.expectEqual(@as(usize, 3), msgs.len);
 
-    // images → content-block array with a data-URL image_url entry.
+    // images → content-block array with a data-URL image_url entry ahead of the text.
     const blocks = msgs[0].object.get("content").?.array.items;
-    try testing.expectEqualStrings("text", blocks[0].object.get("type").?.string);
-    try testing.expectEqualStrings("pic", blocks[0].object.get("text").?.string);
-    const url = blocks[1].object.get("image_url").?.object.get("url").?.string;
+    try testing.expectEqualStrings("text", blocks[1].object.get("type").?.string);
+    try testing.expectEqualStrings("pic", blocks[1].object.get("text").?.string);
+    const url = blocks[0].object.get("image_url").?.object.get("url").?.string;
     try testing.expectEqualStrings("data:image/jpeg;base64,QUJD", url);
 
     // Ollama object arguments → OpenAI JSON-string arguments.
@@ -1199,6 +1192,18 @@ test "ollama: chat history tool_calls, images and tool role translate" {
     // tool role passes through.
     try testing.expectEqualStrings("tool", msgs[2].object.get("role").?.string);
     try testing.expectEqualStrings("sunny", msgs[2].object.get("content").?.string);
+}
+
+test "ollama: image data stays inside one JSON string even with escapes" {
+    var tr = try translateChatRequest(testing.allocator,
+        \\{"messages":[{"role":"user","content":"pic","images":["0123456789abcde雪\"\\\u001b\n"]}]}
+    );
+    defer tr.deinit(testing.allocator);
+    var parsed = try parseTestJson(testing.allocator, tr.body);
+    defer parsed.deinit();
+    const msg = parsed.value.object.get("messages").?.array.items[0].object;
+    const image = msg.get("content").?.array.items[0].object.get("image_url").?.object;
+    try testing.expectEqualStrings("data:image/jpeg;base64,0123456789abcde雪\"\\\x1b\n", image.get("url").?.string);
 }
 
 test "ollama: chat content control bytes stay valid JSON" {
@@ -1571,6 +1576,32 @@ test "ollama: sink maps inner error to ollama error shape" {
     var parsed = try parseTestJson(allocator, out.body());
     defer parsed.deinit();
     try testing.expectEqualStrings("boom", parsed.value.object.get("error").?.string);
+}
+
+test "ollama: an inner SSE error terminates the reply instead of becoming a successful stop" {
+    const allocator = testing.allocator;
+    const failure = "data: {\"error\":{\"message\":\"GPU \\\"busy\\\"\",\"code\":503},\"choices\":[{\"delta\":{},\"finish_reason\":\"error\"}]}\n\ndata: [DONE]\n\n";
+    for ([_]bool{ false, true }) |stream| {
+        var out = TestOut{ .allocator = allocator };
+        defer out.deinit();
+        var sink = makeTestSink(&out, .chat, stream);
+        defer sink.deinit();
+        try sink.feed(SSE_HEADERS ++ "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n");
+        try sink.feed(failure);
+        try sink.finish();
+
+        var lines = try ndjsonLines(allocator, out.body());
+        defer lines.deinit(allocator);
+        try testing.expectEqual(@as(usize, if (stream) 2 else 1), lines.items.len);
+        try testing.expectEqualStrings("{\"error\":\"GPU \\\"busy\\\"\"}", lines.items[lines.items.len - 1]);
+        if (stream) {
+            try testing.expect(std.mem.indexOf(u8, lines.items[0], "partial") != null);
+            try testing.expect(!sink.length_framed);
+        } else {
+            try testing.expect(std.mem.startsWith(u8, out.buf.items, "HTTP/1.1 503 Service Unavailable\r\n"));
+            try testing.expect(sink.length_framed);
+        }
+    }
 }
 
 test "ollama: sink survives split feeds across header and event boundaries" {
