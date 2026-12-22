@@ -73,7 +73,7 @@ fn rankedBefore(_: void, a: TokenLogprob, b: TokenLogprob) bool {
 /// Row r of `logits` ([rows, V]) scores `chosen[r]` and lists its `top_n` best; an id past
 /// the vocab scores -100. log_softmax is a per-row shift, so ranks and gathers read the f32
 /// logits and only the gathered values subtract the row's logsumexp.
-fn rowLogprobs(allocator: std.mem.Allocator, logits: mlx.mlx_array, chosen: []const u32, top_n: u32, s: mlx.mlx_stream, out: *std.ArrayList(LogprobResult), comptime allow_shortlist: bool) !void {
+fn rowLogprobs(allocator: std.mem.Allocator, logits: mlx.mlx_array, chosen: []const u32, top_n: u32, s: mlx.mlx_stream, out: *std.ArrayList(LogprobResult), allow_shortlist: bool) !void {
     const shape = mlx.getShape(logits);
     const rows: c_int = @intCast(chosen.len);
     const vocab: usize = @intCast(shape[shape.len - 1]);
@@ -174,7 +174,8 @@ pub fn promptLogprobs(allocator: std.mem.Allocator, logits: mlx.mlx_array, next_
         var flat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(flat);
         try mlx.check(mlx.mlx_reshape(&flat, head, &.{ @intCast(end - start), shape[2] }, 2, s));
-        try rowLogprobs(allocator, flat, next_ids[start..end], top_n, s, out, true);
+        // One tile's worth measured slower shortlisted on a fresh server: it keeps the partition.
+        try rowLogprobs(allocator, flat, next_ids[start..end], top_n, s, out, next_ids.len > tile);
     }
 }
 
@@ -268,7 +269,9 @@ test "promptLogprobs: Metal cutoff ties and a NaN outside the chosen column matc
     if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
     const a = testing.allocator;
     const vocab = 65536;
-    const ids = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    // Past one tile, so both the full tile and the 8-row one shortlist.
+    var ids: [72]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i);
     const data = try a.alloc(f32, ids.len * vocab);
     defer a.free(data);
     @memset(data, 1);
