@@ -70,6 +70,15 @@ the PDD sampler in src/plugins/minimax_h3/h3.zig follows `fastvideo/layers/pdd.p
 tests/dump_h3_vsa_fixtures.py executes the reference to validate the port.
 
 --------------------------------------------------------------------------------
+SenseNova-Realita
+https://github.com/OpenSenseNova/SenseNova-Realita
+Licensed under the Apache License, Version 2.0.
+
+The RefA2V path in src/plugins/minimax_h3 adapts the streaming plan, cache eviction,
+causal audio conditioning, decoder overlap and four-step sampler to Zig and MLX.
+Model weights are separate and subject to the MiniMax H3 Community License Agreement.
+
+--------------------------------------------------------------------------------
 HyperFlow H3 Flash
 https://github.com/Video-Rebirth/hyperflow-h3-flash
 Copyright 2026 The HyperFlow authors
