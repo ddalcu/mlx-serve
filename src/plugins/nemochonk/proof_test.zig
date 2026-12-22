@@ -2665,7 +2665,7 @@ test "nemochonk unified 24-slot batched decode matches serial decode across GDP,
     try batchedDecodeMatchesSerial(24);
 }
 
-test "nemochonk unified 48-slot batched decode matches serial past the expert-runs window" {
+test "nemochonk unified 48-slot batched decode matches serial past 32 rows" {
     try batchedDecodeMatchesSerial(48);
 }
 

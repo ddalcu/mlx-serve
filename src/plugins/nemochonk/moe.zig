@@ -29,13 +29,17 @@ pub const UNSORTED_MAX_TOKENS = 8;
 /// Batched rows at or past this width sort their routes even off NAX: the sorted gather's per-row
 /// fallback still walks each expert's duplicate routes adjacently, so the repeats hit L2.
 pub const SORTED_MIN_TOKENS: c_int = 16;
-pub const EXPERT_RUNS_MAX_TOKENS = 64;
+/// Widest batch the expert-runs kernel takes: 64 rows off NAX. Matrix-unit chips keep 32, past which their sorted
+/// NAX gather is unmeasured against the runs kernel.
+pub fn expertRunsMaxTokens() c_int {
+    return if (verifyQmmNaxAvailable()) 32 else 64;
+}
 const DecodePath = enum { none, picks, runs };
 
 fn decodePath(w1: *const weights.ExpertBank, w2: *const weights.ExpertBank, z: Array, ids: Array, act_dt: mlx.mlx_dtype, experts: c_int) DecodePath {
     const rows = mlx.getShape(z)[0];
     const latent = mlx.getShape(z)[1];
-    if (rows < 1 or rows > EXPERT_RUNS_MAX_TOKENS or experts < 1 or experts > 2048 or
+    if (rows < 1 or rows > expertRunsMaxTokens() or experts < 1 or experts > 2048 or
         act_dt != .bfloat16 or mlx.mlx_array_dtype(z) != .bfloat16 or mlx.mlx_array_dtype(ids) != .uint32 or
         !kernels.mxExpertFits(w1, latent) or !kernels.mxExpertFits(w2, mlx.getShape(w1.w)[1]) or
         mlx.getShape(w1.w)[0] != experts or mlx.getShape(w2.w)[0] != experts or mlx.getShape(w2.w)[1] != latent) return .none;
@@ -267,7 +271,7 @@ fn expertSum(sc: *Scope, cfg: *const config.Config, w: *const weights.MoeWeights
     defer rebuilt.deinit();
     // A compact layer must sum in the dense layer's order, so a width that runs expert runs on a dense layer rebuilds its
     // banks and runs them too. Narrower calls read in place: `compact.decode` matches picks bit for bit.
-    const runs_banks: ?DenseBanks = if (metal and w.compact != null and n_tok > UNSORTED_MAX_TOKENS and n_tok <= EXPERT_RUNS_MAX_TOKENS)
+    const runs_banks: ?DenseBanks = if (metal and w.compact != null and n_tok > UNSORTED_MAX_TOKENS and n_tok <= expertRunsMaxTokens())
         try denseBanks(&rebuilt, w, topk_ids)
     else
         null;
@@ -370,7 +374,7 @@ fn expertSum(sc: *Scope, cfg: *const config.Config, w: *const weights.MoeWeights
 }
 
 test "nemochonk experts: the sorted preference past the runs window is for quantized banks only" {
-    // 48+ rows: the runs kernel no longer covers them, so a quantized bank sorts for L2 reuse.
+    // Past the runs window a quantized bank sorts for L2 reuse.
     try std.testing.expect(sortPastRuns(48, false, false, true, true));
     try std.testing.expect(sortPastRuns(16, false, false, true, true));
     // A runs path is already sorted; a dense bank's gather ignores the hint; NAX sorts anyway.
