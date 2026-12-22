@@ -1576,7 +1576,7 @@ test "inkling2 kernels: at its narrowest group the mid kernel folds every sum" {
         const messages: ?ops.Array = if (case.messages) try randomRow(&g, a, seed + 4, &.{ 4, 1, hidden }, 1.0, .float32) else null;
         const st = try randomRow(&g, a, seed + 5, &.{ 1, taps - 1, 2 * @as(c_int, @intCast(cfg.kvDim())) + 2 * hidden }, 1.0, .float32);
         const got = try kernels.mid(&g, L, body, attn, null, h, normed, blocks, st, messages);
-        const want = try layers.mid(&g, L, body, attn, h, normed, blocks, st, if (messages) |m| try g.contiguous(try g.transpose(try g.reshape(m, &.{ 4, 1, 1, hidden }), &.{ 2, 1, 0, 3 })) else null);
+        const want = try layers.mid(&g, L, body, attn, h, normed, blocks, st, if (messages) |m| try g.contiguous(try g.transpose(try g.reshape(m, &.{ 4, 1, 1, hidden }), &.{ 2, 1, 0, 3 })) else null, body.cfg.top_k);
         try expectClose(got.residual, want.residual, 1e-4, "residual at 32 threads");
         try expectClose(got.x, want.x, 2e-2, "mlp input at 32 threads");
     }
@@ -1608,7 +1608,7 @@ test "inkling2 kernels: the mid kernels serve the values of the chain they repla
         const st = try randomRow(&g, a, seed + 5, &.{ 1, taps - 1, 2 * @as(c_int, @intCast(cfg.kvDim())) + 2 * hidden }, 1.0, .float32);
         const got = try kernels.mid(&g, L, body, attn, null, h, normed, blocks, st, messages);
         // The chain's messages are `[1, S, 4, D]`.
-        const want = try layers.mid(&g, L, body, attn, try g.astype(h, .float32), normed, blocks, st, if (messages) |m| try g.contiguous(try g.transpose(try g.reshape(m, &.{ 4, rows, 1, hidden }), &.{ 2, 1, 0, 3 })) else null);
+        const want = try layers.mid(&g, L, body, attn, try g.astype(h, .float32), normed, blocks, st, if (messages) |m| try g.contiguous(try g.transpose(try g.reshape(m, &.{ 4, rows, 1, hidden }), &.{ 2, 1, 0, 3 })) else null, body.cfg.top_k);
         const tol: f32 = if (dt == .float32) 1e-4 else 0.1;
         try expectClose(got.residual, want.residual, tol, "residual");
         try expectClose(got.x, want.x, @max(tol, 2e-2), "mlp input");
@@ -1672,7 +1672,7 @@ test "inkling2 kernels: wide prefill 1-TG stream kernels and looped router GEMM 
         const attn = try randomRow(&g, a, seed + 4, &.{ 1, rows, q_dim }, 1.0, .bfloat16);
         const st = try randomRow(&g, a, seed + 5, &.{ 1, taps - 1, 2 * @as(c_int, @intCast(cfg.kvDim())) + 2 * hidden }, 1.0, .float32);
         const got_mid = try kernels.mid(&g, L, body, attn, null, h, got_pre.normed, blocks, st, got_pre.messages);
-        const want_mid = try layers.mid(&g, L, body, attn, try g.astype(h, .float32), want_pre.normed, blocks, st, msgs_want);
+        const want_mid = try layers.mid(&g, L, body, attn, try g.astype(h, .float32), want_pre.normed, blocks, st, msgs_want, body.cfg.top_k);
         try expectClose(got_mid.residual, want_mid.residual, 0.1, "wide mid residual");
         try expectClose(got_mid.x, want_mid.x, 0.1, "wide mid x");
         const want_scores = try g.matmul(try g.astype(got_mid.x, .float32), try g.transpose(L.router, &.{ 1, 0 }));
@@ -1799,7 +1799,7 @@ test "inkling2 kernels: the expert tail kernels serve the stream and the conv st
         const op = try randomRow(&g, a, seed + 9, &.{ 1, rows, hidden }, 1.0, dt);
         const scores = try g.matmul(try g.astype(x, .float32), try g.transpose(L.router, &.{ 1, 0 }));
         const got = try kernels.experts(&g, &L, cfg, &.{ .x = x, .scores = scores, .residual = residual, .blocks = null, .op = op }, kp, vp, st, null);
-        const want = try layers.tail(&g, &L, &body, &.{ .x = x, .idx = r.idx, .weights = r.weights, .residual = residual, .blocks = null, .attn_state = x }, st);
+        const want = try layers.tail(&g, &L, &body, &.{ .x = x, .idx = r.idx, .weights = r.weights, .residual = residual, .blocks = null, .attn_state = x }, st, body.cfg.top_k);
         // The bf16 sums reach 20 and over, where one bf16 step is 0.125: a last-bit flip or two is not a miss.
         const tol: f32 = if (dt == .float32) 2e-3 else 0.3;
         var label: [96]u8 = undefined;
@@ -6099,7 +6099,7 @@ test "inkling2 kernels: calibrated top-k and token_alpha agree across topK, ups,
             .blocks = null,
             .attn_state = op,
         };
-        const ref_tail = try layers.tail(&g, &L, &ref_body, &ref_mid, st);
+        const ref_tail = try layers.tail(&g, &L, &ref_body, &ref_mid, st, ref_body.cfg.top_k);
         try expectClose(tail.h, ref_tail.h, 5e-2, "calibrated experts() matches layer reference");
     }
 }

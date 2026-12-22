@@ -380,6 +380,7 @@ test "keyOf: every launch flag and every per-model setting field but keep_reside
         .chat_template_kwargs = "{}",
         .drafter = "off",
         .loopcd = "{}",
+        .pass_topk = "[]",
         .glp = "{\"path\":\"/v.gguf\"}",
         .config_overrides = "{}",
         .keep_resident = true,
