@@ -812,6 +812,7 @@ pub const Generator = struct {
     pub const dflashFlushPending = @import("../spec/dflash.zig").dflashFlushPending;
     pub const dflashContextLen = @import("../spec/dflash.zig").dflashContextLen;
     pub const dflashSettle = @import("../spec/dflash.zig").dflashSettle;
+    pub const rearmDflashAfterCompany = @import("../spec/dflash.zig").rearmDflashAfterCompany;
     pub const dflashRecordDrafted = @import("../spec/dflash.zig").dflashRecordDrafted;
     pub const dflashMtpFallbackActive = @import("../spec/dflash.zig").dflashMtpFallbackActive;
     pub const dflashDrainMtpToDflash = @import("../spec/dflash.zig").dflashDrainMtpToDflash;

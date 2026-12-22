@@ -87,7 +87,6 @@ fn groupRoundSlot(slot: *const Slot) bool {
 pub fn specYieldTick(active: []const *Slot) void {
     for (active) |s| {
         const gen = if (s.legacy_gen) |*g| g else continue;
-        if (gen.spec_disabled_runtime) continue;
         const mode = slotSpecMode(s, gen);
         // An exact-solo model batches no decode (`dspark_group.exactSolo`): its DSpark slots keep drafting beside company.
         if (mode == .dspark) if (s.model.transformer) |t| if (dspark_group.exactSolo(t)) {
@@ -99,7 +98,20 @@ pub fn specYieldTick(active: []const *Slot) void {
         if (s.model.transformer) |t| if (native_group.slotGroupable(s) and company.others + 1 > plugin_driver.nativeGroupWidth(t)) {
             company.dspark = false;
         };
-        if (!yieldsToCompany(mode, s.model.config.?.isMoe(), company.others, mtpCrowdThresholdFor(s), company.dspark)) {
+        const yields = yieldsToCompany(mode, s.model.config.?.isMoe(), company.others, mtpCrowdThresholdFor(s), company.dspark);
+        if (gen.spec_disabled_runtime) {
+            // A `.company` yield answered an overlap, not the request: once the slot stops
+            // yielding (solo, or below the crowd) a company-disabled DFlash slot re-arms on
+            // a fresh assistant window — plain rounds never extended `dflash_ctx`, so its
+            // pre-yield rows were stale by the overlap's length. Other disable reasons
+            // (acceptance, think/tool bounds, adaptive) stay sticky.
+            if (gen.spec_disable_reason == .company and mode == .dflash and !(yields and company.others > 0)) {
+                gen.rearmDflashAfterCompany(s.allocator) catch {};
+                if (!gen.spec_disabled_runtime) s.company_ticks = 0;
+            }
+            continue;
+        }
+        if (!yields) {
             s.company_ticks = 0;
             continue;
         }
