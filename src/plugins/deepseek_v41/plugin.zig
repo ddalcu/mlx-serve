@@ -896,11 +896,12 @@ fn snapOf(handle: abi.Handle) ?*dsv41.Snap {
     return @ptrCast(@alignCast(handle));
 }
 
-fn auxDescribe(_: *anyopaque, handle: abi.Handle, out: *abi.AuxSnapshotInfo) callconv(.c) Verdict {
+fn auxDescribe(mp: *anyopaque, handle: abi.Handle, out: *abi.AuxSnapshotInfo) callconv(.c) Verdict {
     const sn = snapOf(handle) orelse return Verdict.refuse(.unsupported, "deepseek_v41: no snapshot to describe");
     if (out.size < @sizeOf(abi.AuxSnapshotInfo)) return Verdict.refuse(.unsupported, "deepseek_v41: snapshot metadata is too short");
     if (sn.n != sn.ids.len) return Verdict.refuse(.failed, "deepseek_v41: snapshot boundary differs from its ids");
-    out.* = .{ .n = sn.n, .ids = .of(sn.ids), .prefix_key = sn.vision_key };
+    const m: *Model = @ptrCast(@alignCast(mp));
+    out.* = .{ .n = sn.n, .ids = .of(sn.ids), .prefix_key = sn.vision_key, .capacity = sn.capacity(m.mdl) };
     return .ok;
 }
 

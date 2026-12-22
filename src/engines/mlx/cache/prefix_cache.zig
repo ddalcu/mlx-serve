@@ -2162,6 +2162,33 @@ pub const HotPrefixCache = struct {
         return 0;
     }
 
+    /// Restore by move: the capacity the plugin reports for the entry a slot was restored whole from at `n`, when
+    /// dropping it would leave the live state its buffers' sole owner; null when an owed export keeps the snapshot.
+    pub fn restoredModuleCapacity(self: *HotPrefixCache, binding: ModuleBinding, n: usize) ?u64 {
+        const i = self.movableRestoredModule(binding, n) orelse return null;
+        var info: plugin_abi.AuxSnapshotInfo = .{};
+        if (!plugin_driver.auxDescribe(binding.xfm, self.entries.items[i].module.?.snapshot, &info).isOk() or info.capacity <= n) return null;
+        return info.capacity;
+    }
+
+    /// Drops the entry `restoredModuleCapacity` named, so the slot's appends write in place. Idempotent.
+    pub fn moveRestoredModule(self: *HotPrefixCache, binding: ModuleBinding, n: usize) void {
+        const i = self.movableRestoredModule(binding, n) orelse return;
+        self.last_restored_used = null;
+        self.evictAt(i, "restored by move");
+    }
+
+    fn movableRestoredModule(self: *const HotPrefixCache, binding: ModuleBinding, n: usize) ?usize {
+        const used = self.last_restored_used orelse return null;
+        for (self.entries.items, 0..) |*e, i| {
+            if (e.last_used != used) continue;
+            const m = e.module orelse return null;
+            if (m.n != n or !ModuleBinding.same(m.binding, binding) or self.moduleExportOwed(m)) return null;
+            return i;
+        }
+        return null;
+    }
+
     /// `restoreModule` of an entry that outruns the prompt or leaves it: the plugin cuts a snapshot of at most `cut`
     /// tokens off the entry's, the slot is restored from that, and the entry stays as it was. Returns where the slot
     /// stands; zero when the plugin holds no such prefix, with nothing restored and no entry lost.
@@ -13278,6 +13305,7 @@ const ModuleFake = struct {
         key: u64,
         bytes: u64 = 40,
         frees: usize = 0,
+        capacity: u64 = 0,
 
         fn put(self: *Snap, cache: *HotPrefixCache, binding: ModuleBinding, media: []const MediaSpan) !ModuleCommitStatus {
             return self.putSession(cache, binding, media, 0);
@@ -13305,7 +13333,7 @@ const ModuleFake = struct {
     fn describe(m: *anyopaque, snap: plugin_abi.Handle, out: *plugin_abi.AuxSnapshotInfo) callconv(.c) plugin_abi.Verdict {
         const s = snapOf(snap);
         std.debug.assert(s.owner == get(m) and s.frees == 0);
-        out.* = .{ .n = s.ids.len, .ids = .of(s.ids), .prefix_key = s.key };
+        out.* = .{ .n = s.ids.len, .ids = .of(s.ids), .prefix_key = s.key, .capacity = s.capacity };
         return .ok;
     }
     fn prefixKey(m: *anyopaque, ids: plugin_abi.Span(u32), rows: plugin_abi.Array, out: *u64) callconv(.c) plugin_abi.Verdict {
@@ -13597,6 +13625,53 @@ test "HotPrefixCache module: a decode-end entry lasts until its conversation com
     try testing.expectEqual(ModuleCommitStatus.declined, try cache.commitModuleTail(binding, &tail3, tail3.ids, tail3.key, &.{}, false, dense, 0, 0, 3, 0));
     try testing.expectEqual(@as(usize, 1), tail3.frees);
     try testing.expectEqual(@as(usize, 0), far.frees + next.frees);
+}
+
+test "HotPrefixCache module: a restore taken over for admission leaves the cache and is billed once" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 4);
+    defer cache.deinit();
+    var snap: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10, .capacity = 8 };
+    var other: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 7, 8 }, .key = 15, .capacity = 8 };
+    _ = try snap.put(&cache, binding, &.{});
+    _ = try other.put(&cache, binding, &.{});
+    try testing.expectEqual(@as(u64, 80), cache.current_kv_bytes);
+    // Nothing restored yet: nothing to take over.
+    try testing.expect(cache.restoredModuleCapacity(binding, 4) == null);
+    const hit = cache.findModuleMatch(binding, &.{ 1, 2, 3, 4, 5 }, false, &.{}, null, kv_quant.KVQuantConfig.dense).?;
+    try testing.expectEqual(@as(usize, 4), cache.restoreModule(binding, hit.entry_id, 0));
+    // Another position than the restore's is not this restore's entry.
+    try testing.expect(cache.restoredModuleCapacity(binding, 3) == null);
+    try testing.expectEqual(@as(?u64, 8), cache.restoredModuleCapacity(binding, 4));
+    // Asking drops nothing.
+    try testing.expectEqual(@as(usize, 0), snap.frees);
+    cache.moveRestoredModule(binding, 4);
+    try testing.expectEqual(@as(usize, 1), snap.frees);
+    try testing.expectEqual(@as(usize, 0), other.frees);
+    try testing.expectEqual(@as(u64, 40), cache.current_kv_bytes);
+    try testing.expect(cache.findModuleMatch(binding, &.{ 1, 2, 3, 4, 5 }, false, &.{}, null, kv_quant.KVQuantConfig.dense) == null);
+    try testing.expect(cache.restoredModuleCapacity(binding, 4) == null);
+    cache.moveRestoredModule(binding, 4);
+    try testing.expectEqual(@as(usize, 0), other.frees);
+}
+
+test "HotPrefixCache module: a restore the plugin reports no spare capacity for keeps its entry" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 4);
+    defer cache.deinit();
+    var snap: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10, .capacity = 4 };
+    _ = try snap.put(&cache, binding, &.{});
+    const hit = cache.findModuleMatch(binding, &.{ 1, 2, 3, 4, 5 }, false, &.{}, null, kv_quant.KVQuantConfig.dense).?;
+    try testing.expectEqual(@as(usize, 4), cache.restoreModule(binding, hit.entry_id, 0));
+    try testing.expect(cache.restoredModuleCapacity(binding, 4) == null);
+    try testing.expectEqual(@as(usize, 0), snap.frees);
+    try testing.expectEqual(@as(u64, 40), cache.current_kv_bytes);
 }
 
 test "HotPrefixCache module: a restore shares the checkpoint, so a request that never commits leaves it resumable" {
