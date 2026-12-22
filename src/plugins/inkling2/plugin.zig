@@ -401,10 +401,16 @@ pub const Model = struct {
             const L = &w.body.layers[at.layer];
             const messaged = at.pass > 0;
             const open: ?*kernels.Open = if (spec) |sp| (if (sp.opens) |o| &o[v] else null) else null;
-            const stepped: ?layers.Post = try kernels.visit(&c, L, &w.body, h, blocks, if (messaged) .{ bank, bank_partial } else null, open);
+            var visit_body: layers.Body = undefined;
+            const body_ptr: *const layers.Body = if (cfg.hasPassTopK()) blk: {
+                visit_body = w.body;
+                visit_body.cfg.top_k = cfg.topKForLayer(at.layer, at.pass);
+                break :blk &visit_body;
+            } else &w.body;
+            const stepped: ?layers.Post = try kernels.visit(&c, L, body_ptr, h, blocks, if (messaged) .{ bank, bank_partial } else null, open);
             // A verify's rows must not reach the caches, nor batched slots the one-sequence chain.
             if (stepped == null and (open != null or batched)) return error.Inkling2KernelVisit;
-            const out = stepped orelse try layers.layerForward(L, &w.body, &c, h, blocks, if (messaged) try layers.messagesFor(&lg, L, bank, bank_partial) else null);
+            const out = stepped orelse try layers.layerForward(L, body_ptr, &c, h, blocks, if (messaged) try layers.messagesFor(&lg, L, bank, bank_partial) else null);
             c.g = g;
             const old = h;
             h = try g.keep(out.h);
@@ -503,9 +509,15 @@ pub const Model = struct {
                 c.layer = @intCast(v_ref);
                 const L = &w.body.layers[layer_idx];
                 const open: ?*kernels.Open = if (spec) |sp| (if (sp.opens) |o| &o[v_ref] else null) else null;
-                const stepped_ref: ?layers.Post = try kernels.visit(&c, L, &w.body, rh, rblocks, null, open);
+                var ref_body: layers.Body = undefined;
+                const ref_body_ptr: *const layers.Body = if (cfg.hasPassTopK()) blk: {
+                    ref_body = w.body;
+                    ref_body.cfg.top_k = cfg.topKForLayer(layer_idx, 0);
+                    break :blk &ref_body;
+                } else &w.body;
+                const stepped_ref: ?layers.Post = try kernels.visit(&c, L, ref_body_ptr, rh, rblocks, null, open);
                 if (stepped_ref == null and (open != null or batched)) return error.Inkling2KernelVisit;
-                const post = stepped_ref orelse try layers.layerForward(L, &w.body, &c, rh, rblocks, null);
+                const post = stepped_ref orelse try layers.layerForward(L, ref_body_ptr, &c, rh, rblocks, null);
                 c.g = g;
                 const old_r = rh;
                 rh = try g.keep(post.h);
@@ -2367,6 +2379,12 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Loaded {
     m.split = BufferSplit.of(ctx.host, command_buffer_mb);
     m.host = ctx.host;
     kernels.setHost(ctx.host);
+    if (c.hasPassTopK()) {
+        log.info("[inkling2] pass-graded moe top-k: prelude={d} pass0={d} pass1={d} pass2={d} coda={d} (k_train={d}, token_alpha={s}, k_norm={d})\n", .{
+            c.pass_top_k[0], c.pass_top_k[1], c.pass_top_k[2], c.pass_top_k[3], c.pass_top_k[4],
+            c.top_k,         if (c.token_alpha) "on" else "off", c.k_norm,
+        });
+    }
     if (c.loopcd.mode != .off) {
         log.info("[inkling2] loopcd: mode={s} omega={d:.3} ref_pass={d} passes={d} (visits={d} caches={d})\n", .{
             @tagName(c.loopcd.mode), c.loopcd.omega, c.loopcd.ref_pass, c.passes, c.visits(), c.cacheEntries(),

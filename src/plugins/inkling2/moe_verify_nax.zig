@@ -88,6 +88,10 @@ fn packedFormat(w: *const Bank, k_dim: c_int) ?c_int {
 
 /// Fused top-k routing + BM=16 expert tile grouping (`vmoe_group.metal`).
 pub fn topKGroup16(g: *Graph, scores: Array, bias: Array, scale: Array, k: c_int, num_experts: u32) ![5]Array {
+    return topKGroup16Calibrated(g, scores, bias, scale, k, k, num_experts);
+}
+
+pub fn topKGroup16Calibrated(g: *Graph, scores: Array, bias: Array, scale: Array, k: c_int, k_norm: c_int, num_experts: u32) ![5]Array {
     const sh = ops.shape(scores);
     const s = sh[sh.len - 2];
     const e: c_int = @intCast(num_experts);
@@ -97,6 +101,7 @@ pub fn topKGroup16(g: *Graph, scores: Array, bias: Array, scale: Array, k: c_int
     const rpar: c_int = @min(s, @divTrunc(512, e));
     const tg: c_int = rpar * e;
     const maxn: c_int = if (n <= 64) 64 else if (n <= 256) 256 else if (n <= 512) 512 else max_picks;
+    const k_rank = @max(k, k_norm);
     return kernels.launch(g, &vmoe_group_kernel, &.{ sc2, bias, scale }, 5, .{
         .{ .shape = &.{ 1, s, k }, .dtype = .uint32 },
         .{ .shape = &.{ 1, s, k }, .dtype = .float32 },
@@ -104,7 +109,8 @@ pub fn topKGroup16(g: *Graph, scores: Array, bias: Array, scale: Array, k: c_int
         .{ .shape = &.{max_tiles}, .dtype = .uint32 },
         .{ .shape = &.{max_tiles * tile_bm}, .dtype = .uint32 },
     }, tg, tg, &.{
-        .{ "E", .{ .int = e } }, .{ "KSEL", .{ .int = k } }, .{ "MAXN", .{ .int = maxn } }, .{ "TG", .{ .int = tg } },
+        .{ "E", .{ .int = e } }, .{ "KSEL", .{ .int = k } }, .{ "KNORM", .{ .int = k_norm } }, .{ "KRANK", .{ .int = k_rank } },
+        .{ "MAXN", .{ .int = maxn } }, .{ "TG", .{ .int = tg } },
     });
 }
 
@@ -220,12 +226,13 @@ pub fn forward(
     const fmts = eligible(g, L, cfg, dt, s, open != null) orelse return null;
 
     const top_k: c_int = @intCast(cfg.top_k);
+    const k_norm: c_int = @intCast(cfg.routeNormK());
     const inter: c_int = @intCast(cfg.moe_intermediate_size);
     const hidden: c_int = @intCast(cfg.hidden_size);
     const n = s * top_k;
 
     const route_scale = if (consts != null and consts.?.route_scale.ctx != null) consts.?.route_scale else try g.fromSlice(f32, &.{cfg.route_scale}, &.{1});
-    const tkg = try topKGroup16(g, m.scores, L.router_bias, route_scale, top_k, cfg.num_experts);
+    const tkg = try topKGroup16Calibrated(g, m.scores, L.router_bias, route_scale, top_k, k_norm, cfg.num_experts);
     const sel = try g.reshape(tkg[0], &.{n});
     const weights = tkg[1];
     const grp: [3]Array = .{ tkg[2], tkg[3], tkg[4] };

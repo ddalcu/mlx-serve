@@ -16,8 +16,8 @@ const uint e = thread_position_in_grid.z;
 const uint tid = thread_position_in_threadgroup.x + 32 * thread_position_in_threadgroup.y;
 constexpr uint TGN = 32 * SGS;
 threadgroup float key[E];
-threadgroup float raw[KSEL];
-threadgroup uint pick[KSEL];
+threadgroup float raw[KRANK];
+threadgroup uint pick[KRANK];
 uint ex = 0;
 if (ROUTE) {
     const uint srow0 = (e / KSEL) * E;
@@ -27,19 +27,19 @@ if (ROUTE) {
         key[f] = sig[j] + RB[f];
     }
     // A NaN score ranks nowhere: every slot keeps an expert that exists.
-    if (tid < KSEL) { pick[tid] = tid; raw[tid] = 0.0f; }
+    for (uint j = tid; j < KRANK; j += TGN) { pick[j] = j; raw[j] = 0.0f; }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint f = tid, j = 0; f < E; f += TGN, j++) {
         const float mine = key[f];
         uint rank = 0;
         for (uint h = 0; h < E; h++) rank += (key[h] > mine || (key[h] == mine && h < f)) ? 1u : 0u;
-        if (rank < KSEL && mine == mine) { pick[rank] = f; raw[rank] = sig[j]; }
+        if (rank < KRANK && mine == mine) { pick[rank] = f; raw[rank] = sig[j]; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     ex = pick[e % KSEL];
     if (thread_position_in_grid.y == 0 && tid == 0) {
         float tot = 0.0f;
-        for (uint k = 0; k < KSEL; k++) tot += raw[k];
+        for (uint k = 0; k < KNORM; k++) tot += raw[k];
         PIDX[e] = ex;
         PWTS[e] = raw[e % KSEL] / (tot + 1e-20f) * RS[0];
     }

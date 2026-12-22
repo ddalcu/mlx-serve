@@ -9,6 +9,7 @@ const sdk = @import("../../sdk/root.zig");
 const generation = @import("../../sdk/config/generation.zig");
 const sliding_ring = @import("../../sdk/config/sliding_ring.zig");
 const quant_config = @import("../../sdk/config/quantization_config.zig");
+const env = @import("../../env.zig");
 const llama = @import("../llama/config.zig");
 
 const field = llama.field;
@@ -173,6 +174,11 @@ pub const Config = struct {
     block_every: u32,
     num_experts: u32,
     top_k: u32,
+    /// Calibration denominator width for overridden top-k (0 defaults to `top_k`).
+    k_norm: u32 = 0,
+    token_alpha: bool = false,
+    /// Optional per-phase top-k schedule: [prelude, pass0, pass1, pass2, coda]; all zeros = uniform `top_k`.
+    pass_top_k: [5]u32 = @splat(0),
     moe_intermediate_size: u32,
     gate_softcap: f32,
     up_softcap: f32,
@@ -234,13 +240,41 @@ pub const Config = struct {
     pub fn kvDim(c: *const Config) u32 {
         return c.num_key_value_heads * c.head_dim;
     }
+
+    pub fn routeNormK(c: *const Config) u32 {
+        return if (c.k_norm > 0) c.k_norm else c.top_k;
+    }
+
+    pub fn hasPassTopK(c: *const Config) bool {
+        return c.pass_top_k[0] > 0;
+    }
+
+    pub fn hasNonStockPassTopK(c: *const Config) bool {
+        if (!c.hasPassTopK()) return false;
+        for (c.pass_top_k) |k| if (k != c.top_k) return true;
+        return false;
+    }
+
+    pub fn maxPassTopK(c: *const Config) u32 {
+        if (!c.hasPassTopK()) return c.top_k;
+        var m: u32 = 0;
+        for (c.pass_top_k) |k| m = @max(m, k);
+        return m;
+    }
+
+    pub fn topKForLayer(c: *const Config, layer: u32, pass: u32) u32 {
+        if (!c.hasPassTopK() or c.core() == 0) return c.top_k;
+        if (layer < c.core_start) return c.pass_top_k[0];
+        if (layer >= c.core_end) return c.pass_top_k[4];
+        return c.pass_top_k[1 + @min(pass, 2)];
+    }
 };
 
 /// The one-row step kernels: Metal only (as `mlx.metalKernelsAvailable`), on unless `MLX_SERVE_INKLING2_FUSED=0`. Only
 /// they serve a verified or a batched visit, so without them (CUDA, the switch off) the pack loads no drafter and
 /// batches no slots.
 pub fn fusedOn() bool {
-    return kernelsServe(@import("builtin").os.tag.isDarwin(), @import("../../env.zig").span(.MLX_SERVE_INKLING2_FUSED));
+    return kernelsServe(@import("builtin").os.tag.isDarwin(), env.span(.MLX_SERVE_INKLING2_FUSED));
 }
 
 fn kernelsServe(metal: bool, raw: ?[]const u8) bool {
@@ -429,9 +463,81 @@ fn readSettingsLoopCd(a: std.mem.Allocator, settings_json: []const u8) !?LoopCd 
     return out;
 }
 
-/// The `loopcd` setting the model runs: `ref_pass` names a pass before the checkpoint's last.
+fn parsePassTopK(raw: []const u8, num_experts: u32) ![5]u32 {
+    if (raw.len == 0) return @splat(0);
+    var out: [5]u32 = @splat(0);
+    var it = std.mem.splitScalar(u8, raw, ',');
+    var idx: usize = 0;
+    while (it.next()) |tok| : (idx += 1) {
+        if (idx >= 5) return error.InvalidPassTopK;
+        const trimmed = std.mem.trim(u8, tok, " \t");
+        const val = std.fmt.parseInt(u32, trimmed, 10) catch return error.InvalidPassTopK;
+        if (val == 0 or val > 16 or val > num_experts) return error.InvalidPassTopK;
+        out[idx] = val;
+    }
+    if (idx != 5) return error.InvalidPassTopK;
+    return out;
+}
+
+fn readEnvPassTopK(num_experts: u32) ![5]u32 {
+    const raw = env.span(.MLX_SERVE_INKLING2_PASS_TOPK) orelse return @splat(0);
+    return parsePassTopK(raw, num_experts);
+}
+
+fn parseEnvLoopCd(raw: []const u8) !?LoopCd {
+    if (raw.len == 0) return null;
+    var it = std.mem.splitScalar(u8, raw, ':');
+    const mode_s = it.next() orelse return error.InvalidLoopCd;
+    const mode = std.meta.stringToEnum(LoopCd.Mode, mode_s) orelse return error.InvalidLoopCd;
+    var out: LoopCd = .{ .mode = mode, .omega = LoopCd.defaultOmega(mode) };
+    if (it.next()) |ws| {
+        const w = std.fmt.parseFloat(f32, ws) catch return error.InvalidLoopCd;
+        if (!std.math.isFinite(w) or w < 0) return error.InvalidLoopCd;
+        out.omega = w;
+    }
+    if (it.next()) |rs| {
+        const rp = std.fmt.parseInt(u32, rs, 10) catch return error.InvalidLoopCd;
+        if (rp == 0) return error.InvalidLoopCd;
+        out.ref_pass = rp;
+    }
+    if (it.next() != null) return error.InvalidLoopCd;
+    return out;
+}
+
+fn readEnvLoopCd() !?LoopCd {
+    const raw = env.span(.MLX_SERVE_INKLING2_LOOPCD) orelse return null;
+    return parseEnvLoopCd(raw);
+}
+
+fn omegaBits(w: f32) u32 {
+    return @bitCast(if (w == 0) @as(f32, 0.0) else w);
+}
+
+fn buildCacheNs(a: std.mem.Allocator, c: *const Config) ![]const u8 {
+    const has_lc = c.loopcd.mode != .off;
+    const has_pk = c.hasNonStockPassTopK();
+    if (!has_lc and !has_pk) return "";
+    const alpha_bit: u8 = if (c.token_alpha) 1 else 0;
+    if (has_lc and has_pk) {
+        return std.fmt.allocPrint(a, "loopcd-{s}-r{d}-w{x:0>8}-pk{d}_{d}_{d}_{d}_{d}-a{d}", .{
+            @tagName(c.loopcd.mode), c.loopcd.ref_pass, omegaBits(c.loopcd.omega),
+            c.pass_top_k[0],         c.pass_top_k[1],   c.pass_top_k[2],
+            c.pass_top_k[3],         c.pass_top_k[4],   alpha_bit,
+        });
+    }
+    if (has_lc) {
+        return std.fmt.allocPrint(a, "loopcd-{s}-r{d}-w{x:0>8}", .{
+            @tagName(c.loopcd.mode), c.loopcd.ref_pass, omegaBits(c.loopcd.omega),
+        });
+    }
+    return std.fmt.allocPrint(a, "pk{d}_{d}_{d}_{d}_{d}-a{d}", .{
+        c.pass_top_k[0], c.pass_top_k[1], c.pass_top_k[2], c.pass_top_k[3], c.pass_top_k[4], alpha_bit,
+    });
+}
+
+/// The `loopcd` setting the model runs: launch env override takes precedence over `model-settings.json`.
 fn loopCdFor(a: std.mem.Allocator, settings_json: []const u8, c: *const Config) !LoopCd {
-    const lc = (try readSettingsLoopCd(a, settings_json)) orelse return .{};
+    const lc = (try readEnvLoopCd()) orelse (try readSettingsLoopCd(a, settings_json)) orelse return .{};
     if (lc.mode == .off) return lc;
     if (c.core() == 0 or c.passes < 2) return error.LoopCdNeedsTwoPasses;
     if (lc.ref_pass >= c.passes) return error.LoopCdRefPassOutOfRange;
@@ -483,6 +589,9 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     c.passes = 1;
     c.gate_rank = 0;
     c.loopcd = .{};
+    c.k_norm = 0;
+    c.token_alpha = false;
+    c.pass_top_k = @splat(0);
     c.cache_ns = "";
     c.quant = .{};
     c.block_json = "{}";
@@ -539,6 +648,10 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         error.LoopCdRefPassOutOfRange => unsupported("the loopcd model setting's ref_pass is not a pass before the last"),
         else => unsupported("the loopcd model setting is not a mode or {mode, omega, ref_pass}"),
     };
+    c.pass_top_k = readEnvPassTopK(c.num_experts) catch return unsupported("MLX_SERVE_INKLING2_PASS_TOPK must be 5 comma-separated widths in 1..min(16,num_experts)");
+    if (c.hasPassTopK() and (c.core() == 0 or c.passes != 3)) return unsupported("MLX_SERVE_INKLING2_PASS_TOPK requires a 3-pass looped model");
+    c.token_alpha = env.on(.MLX_SERVE_INKLING2_TOKEN_ALPHA);
+    if (c.token_alpha and c.hasNonStockPassTopK()) c.k_norm = c.top_k;
     if (c.cacheEntries() > max_visits) return unsupported("too many layer visits");
 
     if (field(root, "vision_config")) |vc| if (vc == .object) {
@@ -574,7 +687,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         .num_attention_heads = c.num_attention_heads,
         .num_key_value_heads = c.num_key_value_heads,
         .head_dim = c.head_dim,
-        .num_experts_per_tok = c.top_k,
+        .num_experts_per_tok = if (c.hasPassTopK()) c.maxPassTopK() else c.top_k,
         .moe_intermediate_size = c.moe_intermediate_size,
         .act_dtype = .bf16,
         .model_type = abi.Str.of(model_types[0]),
@@ -597,11 +710,9 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         gpa.destroy(cfg_out);
         return abi.Verdict.refuse(.failed, "inkling2_loop: out of memory");
     };
-    // LoopCD changes the logits the cached rows were served with and adds the coda's entries: a fresh SSD root.
-    if (c.loopcd.mode != .off) {
-        cfg_out.cache_ns = std.fmt.allocPrint(gpa, "loopcd-{s}-r{d}-w{d:.4}", .{
-            @tagName(c.loopcd.mode), c.loopcd.ref_pass, c.loopcd.omega,
-        }) catch {
+    // LoopCD or a non-stock pass top-k schedule changes the logits cached rows were served with: a fresh SSD root.
+    if (c.loopcd.mode != .off or c.hasNonStockPassTopK()) {
+        cfg_out.cache_ns = buildCacheNs(gpa, &c) catch {
             gpa.free(cfg_out.block_json);
             gpa.destroy(cfg_out);
             return abi.Verdict.refuse(.failed, "inkling2_loop: out of memory");
@@ -997,4 +1108,80 @@ test "inkling2 config: LoopCD sizes reference coda caches, namespaces SSD state 
         try testing.expect(!v.isOk() and p.private == null);
         try testing.expect(std.mem.indexOf(u8, v.why.slice(), "loopcd") != null);
     }
+}
+
+test "inkling2 config: pass-graded top-k parsing, layer routing, billing and exact omega namespace" {
+    try testing.expectEqual([5]u32{ 8, 4, 8, 12, 8 }, try parsePassTopK("8, 4, 8, 12, 8", 128));
+    try testing.expectEqual([5]u32{ 0, 0, 0, 0, 0 }, try parsePassTopK("", 128));
+    for ([_][]const u8{ "8,4,8,12", "8,4,8,12,8,8", "0,4,8,12,8", "17,4,8,12,8", "9,4,8,12,8", "a,4,8,12,8" }) |bad| {
+        try testing.expectError(error.InvalidPassTopK, parsePassTopK(bad, 8));
+    }
+
+    try testing.expectEqual(@as(?LoopCd, .{ .mode = .hidden, .omega = 0.3, .ref_pass = 1 }), try parseEnvLoopCd("hidden:0.3"));
+    try testing.expectEqual(@as(?LoopCd, .{ .mode = .logits, .omega = 0.5, .ref_pass = 2 }), try parseEnvLoopCd("logits:0.5:2"));
+    try testing.expectEqual(@as(?LoopCd, null), try parseEnvLoopCd(""));
+    for ([_][]const u8{ "bogus", "hidden:-0.1", "hidden:nan", "hidden:0.3:0", "hidden:0.3:1:extra" }) |bad| {
+        try testing.expectError(error.InvalidLoopCd, parseEnvLoopCd(bad));
+    }
+
+    // Signed zero normalizes to the same exact u32 bits in cache_ns; close omegas stay distinct.
+    try testing.expectEqual(omegaBits(0.0), omegaBits(-0.0));
+    try testing.expect(omegaBits(0.30001) != omegaBits(0.30002));
+
+    var c: Config = undefined;
+    c.core_start = 2;
+    c.core_end = 6;
+    c.passes = 3;
+    c.top_k = 8;
+    c.k_norm = 0;
+    c.token_alpha = true;
+    c.pass_top_k = .{ 8, 4, 8, 12, 8 };
+    c.loopcd = .{ .mode = .hidden, .omega = 0.3, .ref_pass = 1 };
+    try testing.expect(c.hasPassTopK());
+    try testing.expect(c.hasNonStockPassTopK());
+    try testing.expectEqual(@as(u32, 12), c.maxPassTopK());
+    try testing.expectEqual(@as(u32, 8), c.topKForLayer(0, 0));
+    try testing.expectEqual(@as(u32, 4), c.topKForLayer(2, 0));
+    try testing.expectEqual(@as(u32, 8), c.topKForLayer(3, 1));
+    try testing.expectEqual(@as(u32, 12), c.topKForLayer(5, 2));
+    try testing.expectEqual(@as(u32, 8), c.topKForLayer(6, 0));
+    const ns = try buildCacheNs(testing.allocator, &c);
+    defer testing.allocator.free(ns);
+    try testing.expect(std.mem.indexOf(u8, ns, "loopcd-hidden-r1-w") != null);
+    try testing.expect(std.mem.endsWith(u8, ns, "-pk8_4_8_12_8-a1"));
+
+    // All-stock schedule emits no pk suffix; reduced-only schedule bills its max scheduled width (4 < 8).
+    c.pass_top_k = .{ 4, 4, 4, 4, 4 };
+    try testing.expectEqual(@as(u32, 4), c.maxPassTopK());
+    c.pass_top_k = .{ 8, 8, 8, 8, 8 };
+    try testing.expect(!c.hasNonStockPassTopK());
+    c.loopcd = .{};
+    try testing.expectEqualStrings("", try buildCacheNs(testing.allocator, &c));
+}
+
+test "inkling2 config: pass-graded env overrides require 3 passes, set max billing and isolate cache_ns" {
+    const parseEnv = struct {
+        fn run(json: []const u8, settings: []const u8, out: *abi.Parsed) abi.Verdict {
+            const mem: fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = json }} };
+            const dir = mem.packDir();
+            return parse(&dir, abi.Str.of(json), abi.Str.of(settings), null, true, out);
+        }
+    }.run;
+
+    var o_pk = env.override(.MLX_SERVE_INKLING2_PASS_TOPK, "2,1,2,4,2");
+    defer o_pk.restore();
+    var o_al = env.override(.MLX_SERVE_INKLING2_TOKEN_ALPHA, "1");
+    defer o_al.restore();
+    var o_lc = env.override(.MLX_SERVE_INKLING2_LOOPCD, "hidden:0.3");
+    defer o_lc.restore();
+
+    // Launch env overrides model-settings.json `loopcd`, bills max width 4, sets k_norm = k_train, and namespaces SSD state.
+    var p: abi.Parsed = .{};
+    try testing.expect(parseEnv(fixture_config, "{\"loopcd\":\"logits\"}", &p).isOk());
+    defer freeParsed(&p);
+    const c = of(&p);
+    try testing.expect(c.loopcd.mode == .hidden);
+    try testing.expectEqual(@as(u32, 4), p.shell.num_experts_per_tok);
+    try testing.expectEqual(c.top_k, c.k_norm);
+    try testing.expect(std.mem.indexOf(u8, p.cache.layout_namespace.slice(), "pk2_1_2_4_2-a1") != null);
 }

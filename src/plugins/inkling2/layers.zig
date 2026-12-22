@@ -598,11 +598,23 @@ pub const Route = struct { idx: Array, weights: Array };
 
 pub fn route(g: *Graph, L: *const Layer, cfg: *const Config, x: Array) !Route {
     const top_k: c_int = @intCast(cfg.top_k);
+    const k_norm: c_int = @intCast(cfg.routeNormK());
     const scores = try g.sigmoid(try g.matmul(try g.astype(x, .float32), try g.transpose(L.router, &.{ 1, 0 })));
-    const picked = try g.argpartition(try g.neg(try g.add(scores, L.router_bias)), top_k - 1, -1);
-    const idx = try g.astype(try g.sliceAxis(picked, 2, 0, top_k), .uint32);
-    const raw = try g.takeAlong(scores, idx, -1);
-    return .{ .idx = idx, .weights = try g.mulScalar(try g.div(raw, try g.addScalar(try g.sum(raw, -1, true), 1e-20)), cfg.route_scale) };
+    const key = try g.add(scores, L.router_bias);
+    if (k_norm == top_k) {
+        const picked = try g.argpartition(try g.neg(key), top_k - 1, -1);
+        const idx = try g.astype(try g.sliceAxis(picked, 2, 0, top_k), .uint32);
+        const raw = try g.takeAlong(scores, idx, -1);
+        return .{ .idx = idx, .weights = try g.mulScalar(try g.div(raw, try g.addScalar(try g.sum(raw, -1, true), 1e-20)), cfg.route_scale) };
+    }
+    const k_rank = @max(top_k, k_norm);
+    const ordered = try g.argsort(try g.neg(key), -1);
+    const idx_rank = try g.astype(try g.sliceAxis(ordered, 2, 0, k_rank), .uint32);
+    const raw_rank = try g.takeAlong(scores, idx_rank, -1);
+    const denom = try g.addScalar(try g.sum(try g.sliceAxis(raw_rank, 2, 0, k_norm), -1, true), 1e-20);
+    const idx = if (top_k == k_rank) idx_rank else try g.sliceAxis(idx_rank, 2, 0, top_k);
+    const raw = if (top_k == k_rank) raw_rank else try g.sliceAxis(raw_rank, 2, 0, top_k);
+    return .{ .idx = idx, .weights = try g.mulScalar(try g.div(raw, denom), cfg.route_scale) };
 }
 
 /// A call's (row, pick) pairs as the banks read them: `rows` `[N, 1, D]` (or one row broadcast over its picks) and

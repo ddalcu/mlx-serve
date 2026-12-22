@@ -5,8 +5,8 @@
 constexpr uint NSG = TG / 32;
 constexpr uint RPAR = TG / E;
 threadgroup float key[RPAR * E];
-threadgroup float raw[RPAR * KSEL];
-threadgroup uint sel_r[RPAR * KSEL];
+threadgroup float raw[RPAR * KRANK];
+threadgroup uint sel_r[RPAR * KRANK];
 threadgroup uint idx_s[MAXN];
 threadgroup uint sg_sums[NSG];
 const uint tid = thread_position_in_threadgroup.x;
@@ -25,9 +25,9 @@ for (uint r0 = 0; r0 < S; r0 += RPAR) {
     if (r < S) {
         sig = 1.0f / (1.0f + exp(-SC[r * uint(E) + e]));
         key[slot_r * uint(E) + e] = sig + rb_e;
-        if (e < uint(KSEL)) {
-            sel_r[slot_r * uint(KSEL) + e] = e;
-            raw[slot_r * uint(KSEL) + e] = 0.0f;
+        if (e < uint(KRANK)) {
+            sel_r[slot_r * uint(KRANK) + e] = e;
+            raw[slot_r * uint(KRANK) + e] = 0.0f;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -38,19 +38,19 @@ for (uint r0 = 0; r0 < S; r0 += RPAR) {
         for (uint f = 0; f < uint(E); ++f) {
             rank += (key[kb + f] > mine || (key[kb + f] == mine && f < e)) ? 1u : 0u;
         }
-        if (rank < uint(KSEL) && mine == mine) {
-            sel_r[slot_r * uint(KSEL) + rank] = e;
-            raw[slot_r * uint(KSEL) + rank] = sig;
+        if (rank < uint(KRANK) && mine == mine) {
+            sel_r[slot_r * uint(KRANK) + rank] = e;
+            raw[slot_r * uint(KRANK) + rank] = sig;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (r < S && e < uint(KSEL)) {
         float tot = 0.0f;
-        for (uint k = 0; k < uint(KSEL); ++k) tot += raw[slot_r * uint(KSEL) + k];
-        const uint ex = sel_r[slot_r * uint(KSEL) + e];
+        for (uint k = 0; k < uint(KNORM); ++k) tot += raw[slot_r * uint(KRANK) + k];
+        const uint ex = sel_r[slot_r * uint(KRANK) + e];
         idx_s[r * uint(KSEL) + e] = ex;
         IDX[r * uint(KSEL) + e] = ex;
-        WTS[r * uint(KSEL) + e] = raw[slot_r * uint(KSEL) + e] / (tot + 1e-20f) * PR[0];
+        WTS[r * uint(KSEL) + e] = raw[slot_r * uint(KRANK) + e] / (tot + 1e-20f) * PR[0];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
