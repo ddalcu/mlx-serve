@@ -2580,7 +2580,7 @@ test "nemochonk batched verify: ragged histories roll back independently before 
     }
 }
 
-test "nemochonk unified 24-slot batched decode matches serial decode across GDP, DSA, and MoE" {
+fn batchedDecodeMatchesSerial(comptime slots: usize) !void {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -2589,7 +2589,6 @@ test "nemochonk unified 24-slot batched decode matches serial decode across GDP,
     defer pack.close();
     const m: *plugin_mod.Model = @ptrCast(@alignCast(pack.model));
 
-    const slots = 24;
     var caches: [slots]test_cache.TestCache = undefined;
     var handles: [slots]abi.Handle = undefined;
     var positions: [slots]u32 = undefined;
@@ -2660,6 +2659,14 @@ test "nemochonk unified 24-slot batched decode matches serial decode across GDP,
             for (want_hidden, got_hidden[i * want_hidden.len ..][0..want_hidden.len]) |w, g| try testing.expectApproxEqAbs(w, g, 1e-4);
         }
     }
+}
+
+test "nemochonk unified 24-slot batched decode matches serial decode across GDP, DSA, and MoE" {
+    try batchedDecodeMatchesSerial(24);
+}
+
+test "nemochonk unified 48-slot batched decode matches serial past the expert-runs window" {
+    try batchedDecodeMatchesSerial(48);
 }
 
 test "nemochonk MTP lanes past 8 (n=9) match independent drafts and validate lane contracts" {

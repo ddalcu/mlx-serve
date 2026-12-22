@@ -26,6 +26,9 @@ const Array = mlx.mlx_array;
 
 /// Widest token window using unsorted in-place `gatherExpertMm`; wider prefills sort by expert id.
 pub const UNSORTED_MAX_TOKENS = 8;
+/// Batched rows at or past this width sort their routes even off NAX: the sorted gather's per-row
+/// fallback still walks each expert's duplicate routes adjacently, so the repeats hit L2.
+pub const SORTED_MIN_TOKENS: c_int = 16;
 pub const EXPERT_RUNS_MAX_TOKENS = 32;
 const DecodePath = enum { none, picks, runs };
 
@@ -44,6 +47,13 @@ fn decodePath(w1: *const weights.ExpertBank, w2: *const weights.ExpertBank, z: A
 /// A compact layer takes the dense layer's own rule: a sorted call sums in another order than an in-place one.
 pub fn readsInPlace(n_tok: c_int, top_k: c_int, n_exp: c_int, nax_sorted: bool) bool {
     return n_tok <= UNSORTED_MAX_TOKENS or (!nax_sorted and n_tok * top_k < 4 * n_exp);
+}
+
+/// Off NAX past the expert-runs window a quantized bank still sorts: the sorted gather's per-row
+/// fallback walks each expert's duplicate routes adjacently, so the repeats hit L2. A dense bank's
+/// gather ignores the sorted hint, so it keeps the in-place path (and skips the route pack).
+pub fn sortPastRuns(n_tok: c_int, nax_sorted: bool, runs_path: bool, has_bank: bool, quantized: bool) bool {
+    return n_tok >= SORTED_MIN_TOKENS and !nax_sorted and !runs_path and has_bank and quantized;
 }
 
 pub fn clampedRelu2(sc: *Scope, z: Array, clamp_scale: f32, out_dt: mlx.mlx_dtype) !Array {
@@ -264,7 +274,8 @@ fn expertSum(sc: *Scope, cfg: *const config.Config, w: *const weights.MoeWeights
     const path = if (!metal) .none else if (runs_banks) |bk| decodePath(&bk.w1, &bk.w2, z, topk_ids, act_dt, n_exp) else if (w.compact == null) decodePath(&w.w1, &w.w2, z, topk_ids, act_dt, n_exp) else .none;
     const nax_avail = metal and verifyQmmNaxAvailable();
     const nax_sorted = nax_avail and total >= 16 and (w.compact != null or w.w1.s.ctx != null) and (w.w1.mode == .affine or w.w1.mode.isFp4());
-    const y_experts = if (readsInPlace(n_tok, k, n_exp, nax_sorted or path == .runs)) blk: {
+    const sort_past_runs = sortPastRuns(n_tok, nax_sorted, path == .runs, w.compact != null or w.w1.s.ctx != null, w.w1.mode == .affine or w.w1.mode.isFp4());
+    const y_experts = if (readsInPlace(n_tok, k, n_exp, nax_sorted or path == .runs) and !sort_past_runs) blk: {
         if (w.compact) |*cb| if (try compact.decode(sc, cb, z, topk_ids, cfg.activation_tanh_clamp_scale)) |y| {
             break :blk try sc.reshape(y, &.{ n_tok, k, latent });
         };
@@ -356,6 +367,19 @@ fn expertSum(sc: *Scope, cfg: *const config.Config, w: *const weights.MoeWeights
     const y_f32 = if (mlx.mlx_array_dtype(y_experts) == .float32) y_experts else try sc.astype(y_experts, .float32);
     var sum_raw = mlx.mlx_array_new();
     return sc.res(mlx.mlx_sum_axis(&sum_raw, try sc.mul(y_f32, topk_w3), 1, false, sc.s), &sum_raw);
+}
+
+test "nemochonk experts: the sorted preference past the runs window is for quantized banks only" {
+    // 48+ rows: the runs kernel no longer covers them, so a quantized bank sorts for L2 reuse.
+    try std.testing.expect(sortPastRuns(48, false, false, true, true));
+    try std.testing.expect(sortPastRuns(16, false, false, true, true));
+    // A runs path is already sorted; a dense bank's gather ignores the hint; NAX sorts anyway.
+    try std.testing.expect(!sortPastRuns(48, false, true, true, true));
+    try std.testing.expect(!sortPastRuns(48, false, false, false, true));
+    try std.testing.expect(!sortPastRuns(48, false, false, true, false));
+    try std.testing.expect(!sortPastRuns(48, true, false, true, true));
+    // Narrow rows keep the in-place path.
+    try std.testing.expect(!sortPastRuns(8, false, false, true, true));
 }
 
 test "nemochonk Nano fused router preserves ordered ids and FP32 weights across decode, verify, and 24-user widths" {
