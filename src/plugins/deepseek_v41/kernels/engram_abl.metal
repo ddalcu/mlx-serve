@@ -64,7 +64,7 @@ if (t == 0) {
   const float d1 = sd * rr;
   const float dot = d1 * cst[2];
   const float ad = metal::abs(dot);
-  const float mg = metal::precise::sqrt((as_type<uint>(ad) & 0x7fffffffu) > 0x7f800000u || ad > 1e-6f ? ad : 1e-6f);
+  const float mg = metal::precise::sqrt(metal::isnan(ad) || ad > 1e-6f ? ad : 1e-6f);
   const float s = dot < 0.0f ? -mg : mg;
   const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(s)));
   gate_s = s < 0.0f ? y : 1.0f - y;

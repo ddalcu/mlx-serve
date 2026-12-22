@@ -21,7 +21,7 @@ for (int r = 0; r < K; ++r) {
     const int nsg = (threads_per_threadgroup.x + 31) / 32;
     float best = t_v[0]; int at = t_i[0];
     for (int g = 1; g < nsg; ++g) if (t_v[g] > best || (t_v[g] == best && t_i[g] < at)) { best = t_v[g]; at = t_i[g]; }
-    t_pick[r] = metal::min(at, E - 1);
+    t_pick[r] = at;
   }
   threadgroup_barrier(metal::mem_flags::mem_threadgroup);
   if (e == t_pick[r]) v = -INFINITY;

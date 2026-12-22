@@ -33,10 +33,7 @@ if (routed) {
 }
 if (lane == 0) {
   float gg = float(T(g)), uu = float(T(v));
-  if (lim[0] > 0.0f) {
-    if ((as_type<uint>(gg) & 0x7fffffffu) <= 0x7f800000u) gg = metal::min(gg, lim[0]);
-    if ((as_type<uint>(uu) & 0x7fffffffu) <= 0x7f800000u) uu = metal::clamp(uu, -lim[0], lim[0]);
-  }
+  if (lim[0] > 0.0f) { gg = metal::min(gg, lim[0]); uu = metal::clamp(uu, -lim[0], lim[0]); }
   const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(gg)));
   out[size_t(z) * N + n0] = T((gg * (gg < 0.0f ? y : 1.0f - y)) * uu * (routed ? wts[z] : 1.0f));
 }

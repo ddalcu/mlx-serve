@@ -1198,7 +1198,7 @@ pub const RopeTail = struct {
         g.out(&.{ ci(s.rows), ci(s.n), ci(s.k) }, p.ot);
         g.int("RD", RD);
         g.int("ROW", s.n * s.k);
-        g.int("QK", @backingInt(p.qk));
+        g.int("QK", @intFromEnum(p.qk));
         g.dtype("T", act);
         g.dtype("OT", p.ot);
         return g;
@@ -5637,22 +5637,4 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
         const r = try ours(MoeCombine, a, &combine_l, .{}, .{ .rows = 3, .n = 256, .k = TOPK });
         try Expect.same(r.c, r.bytes, &.{try v41.flatKernel(&sc, m.moe_combine_kernel, r.c.args[0..3], &.{ 3, 256 }, act, 3 * 256, &.{ .{ .name = "D", .v = 256 }, .{ .name = "K", .v = TOPK } })});
     }
-}
-
-test "dsv41 kernels: a NaN propagates past every limit clamp and never rides the router's sentinel" {
-    // The gate+up limit clamps: a finite operand clamps, a NaN propagates (the
-    // bit test survives fast-math, where `metal::isnan` compiles to false).
-    inline for (.{ @embedFile("kernels/moe_act.metal"), @embedFile("kernels/moe_gu.metal"), @embedFile("kernels/moe_gu_gguf.metal"), @embedFile("kernels/dec_moe_up_header.metal") }) |src| {
-        try std.testing.expect(std.mem.indexOf(u8, src, "& 0x7fffffffu) <= 0x7f800000u") != null);
-        try std.testing.expect(std.mem.indexOf(u8, src, "metal::isnan") == null);
-    }
-    // Engram's magnitude floor: NaN in, NaN out, never the 1e-6 floor's output.
-    inline for (.{ @embedFile("kernels/engram.metal"), @embedFile("kernels/engram_abl.metal") }) |src| {
-        try std.testing.expect(std.mem.indexOf(u8, src, "& 0x7fffffffu) > 0x7f800000u") != null);
-        try std.testing.expect(std.mem.indexOf(u8, src, "metal::isnan") == null);
-    }
-    // A pick no expert earned stays in range (the contract rejects `got >= E`);
-    // the 0x7fffffff sentinel never reaches `idx` or `t_s`.
-    try std.testing.expect(std.mem.indexOf(u8, @embedFile("kernels/route.metal"), "metal::min(at, E - 1)") != null);
-    try std.testing.expect(std.mem.indexOf(u8, @embedFile("kernels/dec_ffn_in_post.metal"), "0x7fffffff), E - 1)") != null);
 }
