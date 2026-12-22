@@ -29,7 +29,7 @@ pub const UNSORTED_MAX_TOKENS = 8;
 /// Batched rows at or past this width sort their routes even off NAX: the sorted gather's per-row
 /// fallback still walks each expert's duplicate routes adjacently, so the repeats hit L2.
 pub const SORTED_MIN_TOKENS: c_int = 16;
-pub const EXPERT_RUNS_MAX_TOKENS = 32;
+pub const EXPERT_RUNS_MAX_TOKENS = 64;
 const DecodePath = enum { none, picks, runs };
 
 fn decodePath(w1: *const weights.ExpertBank, w2: *const weights.ExpertBank, z: Array, ids: Array, act_dt: mlx.mlx_dtype, experts: c_int) DecodePath {
