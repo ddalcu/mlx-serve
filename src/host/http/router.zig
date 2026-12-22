@@ -243,6 +243,9 @@ pub fn handleConnection(
     // carries its model in a multipart FIELD, which only the content-type's
     // boundary lets us find (`parseModelFromRequest`).
     const request_content_type = findHeaderValue(request[0..header_end_pos], "content-type") orelse "";
+    const polling = @import("respond.zig").isPollingRoute(method, path);
+    const scope = log.beginRequest(if (polling) 0 else log.nextRequestId(), polling);
+    defer log.endRequest(scope);
     logHttpRequest(method, logSafePath(raw_path), logSafeBody(method, path, request_content_type, request_body));
     if (!isRoute(path, "/v1/cache/import") and multipart.boundaryFromContentType(request_content_type) == null and jsonNestingDepth(request_body) > MAX_JSON_DEPTH) {
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request JSON nests deeper than 4096 levels", 400);
@@ -314,18 +317,15 @@ pub fn handleConnection(
     //    of the Responses API are pure registry/store reads — no model
     //    needed.
     if (std.mem.eql(u8, method, "HEAD") and isRoute(path, "/")) {
-        log.debug("HEAD / -> 200\n", .{});
         try sendResponse(stream, "200 OK", "text/plain", "");
         return;
     }
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/health")) {
         const reply = healthReply(mlx.gpuContextLost(), startup_work.pending());
-        log.debug("GET  /health -> {s}\n", .{reply.status});
         try sendResponse(stream, reply.status, "application/json", reply.body);
         return;
     }
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/openapi.json")) {
-        log.debug("GET  /openapi.json -> 200\n", .{});
         const body = try openapi_api.renderJson(allocator);
         defer allocator.free(body);
         try sendResponseQuiet(stream, "200 OK", "application/json", body);
@@ -339,7 +339,6 @@ pub fn handleConnection(
     // root — the first page a person opens. Everything it renders from
     // the model it now fetches from /v1/models + /props client-side.
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/")) {
-        log.debug("GET  / -> 200 (console)\n", .{});
         try handleStatusPage(stream);
         return;
     }
@@ -375,12 +374,10 @@ pub fn handleConnection(
         return;
     }
     if (std.mem.eql(u8, method, "OPTIONS")) {
-        log.debug("OPTIONS {s} -> 204\n", .{path});
         try sendResponse(stream, "204 No Content", "text/plain", "");
         return;
     }
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/v1/models")) {
-        log.debug("GET  /v1/models -> 200\n", .{});
         // A keyless LAN peer sees only shared models and never the remote
         // stubs (a mirrored entry would invite multi-hop loops). Peer
         // discovery fetches self-identify with the X-MLX-LAN marker and get
@@ -416,7 +413,6 @@ pub fn handleConnection(
         // Phase E: explicit cold-load. Keep strict semantics — unknown ids
         // get a 404 here even though the main dispatch path below falls
         // back to default for SDK compatibility.
-        log.debug("POST /v1/load-model -> 200\n", .{});
         try handleLoadModelStrict(allocator, stream, request_body);
         return;
     }
@@ -433,7 +429,6 @@ pub fn handleConnection(
     if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/unload-model")) {
         // Free a model's resident GPU state (the app's load→generate→unload
         // default). The stub stays registered so it can reload. Idempotent.
-        log.debug("POST /v1/unload-model -> 200\n", .{});
         try handleUnloadModelStrict(allocator, stream, request_body);
         return;
     }
@@ -694,7 +689,6 @@ pub fn handleConnection(
     const text_gen_reject: ?[]const u8 = textGenRejectReason(textGenTargetOf(lm));
 
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/props")) {
-        log.debug("GET  /props -> 200\n", .{});
         try handleProps(allocator, stream, lm);
     } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/chat/completions")) {
         if (text_gen_reject) |reason| {

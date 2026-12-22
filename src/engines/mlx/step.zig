@@ -107,6 +107,8 @@ pub fn prefillAdmitted(sch: *Scheduler, slot: *Slot) AdmitOutcome {
 }
 
 fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
+    const scope = log.beginRequest(slot.request_id, false);
+    defer log.endRequest(scope);
     if (slot.cancelled.load(.acquire)) {
         // finishSlot (not raw markFinished) so the metrics sink
         // counts the cancellation; safe pre-prefill — commit

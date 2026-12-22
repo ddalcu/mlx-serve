@@ -364,6 +364,8 @@ pub const vars = struct {
 
     // ── diagnostics ──
     pub const ANE_DRAFT_DEBUG: Var = .{ .kind = .diag, .type = .flag, .default = "off", .owner = "engines/ane", .since = "26.10.3", .doc = "keeps the ANE drafter program's intermediate tensors for the parity test" };
+    pub const LOG_TRACE: Var = .{ .kind = .diag, .type = .flag, .default = "off", .owner = "sdk/util", .since = "26.12.7", .doc = "debug log also gets stream chunks and polling routes (/metrics, /props, /v1/models)" };
+    pub const NO_COLOR: Var = .{ .kind = .public, .type = .flag, .default = "unset", .owner = "sdk/util", .since = "-", .doc = "set: the terminal log is not colored" };
     pub const ANE_TRACE: Var = .{ .kind = .diag, .type = .flag, .default = "off", .owner = "engines/ane", .since = "26.10.3", .doc = "ANE engine per-call timings in the log" };
     pub const DECODE_FWD_UBENCH: Var = .{ .kind = .diag, .type = .int, .default = "0", .owner = "engines/mlx", .since = "26.7.12", .doc = "time N decode-width forwards after load (tests/fwd_ubench.sh)" };
     pub const DECODE_FWD_UBENCH_KV: Var = .{ .kind = .diag, .type = .int, .default = "0", .owner = "engines/mlx", .since = "26.8.11", .doc = "KV tokens prefilled before the forward ubench" };

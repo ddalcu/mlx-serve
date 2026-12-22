@@ -192,6 +192,8 @@ pub fn finishSlot(sch: *Scheduler, slot: *Slot, reason: []const u8) void {
 }
 
 pub fn finishSlotWithCommit(sch: *Scheduler, slot: *Slot, reason: []const u8, commit_cache: bool) void {
+    const scope = log.beginRequest(slot.request_id, false);
+    defer log.endRequest(scope);
     // Emit the `[spec-stats]` summary (no-op for non-speculative slots).
     // The legacy generate() path logs this itself; scheduler-driven slots
     // finalize here instead.

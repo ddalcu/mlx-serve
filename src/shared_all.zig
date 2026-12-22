@@ -49,6 +49,7 @@ pub const cells = .{
     @import("sdk/blocks/moe/gather_qmv_rows.zig").moeStats_shared,
     @import("sdk/quant/gguf/claim.zig").claimState_shared,
     @import("sdk/util/log.zig").sinks_shared,
+    @import("sdk/util/log.zig").scope_tls,
     @import("sdk/util/startup_work.zig").shared,
     @import("sdk/config/model.zig").modelCli_shared,
     @import("sdk/ane/offload.zig").aneState_shared,

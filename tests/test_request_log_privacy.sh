@@ -66,10 +66,10 @@ echo "== default level (info) =="
 run info
 expect "stderr lines with the marker" "$(grep -c -- "$MARK" "$WORK/info.err")" 0
 expect "log-file lines with the marker" "$(grep -c -- "$MARK" "$WORK/info.log")" 0
-expect "log-file POST lines" "$(grep -c -E '^POST /v1/(chat/completions|messages|completions) ' "$WORK/info.log")" 3
+expect "log-file POST lines" "$(grep -c -E ' INFO  #[0-9]+ POST /v1/(chat/completions|messages|completions) ' "$WORK/info.log")" 3
 
 echo "== --log-level debug =="
 run debug --log-level debug
-expect "log-file request previews" "$(grep -c -- "^  > \"$MARK" "$WORK/debug.log")" 3
+expect "log-file request previews" "$(grep -c -- "DEBUG #[0-9]* *  > \"$MARK" "$WORK/debug.log")" 3
 
 [ "$FAIL" -eq 0 ] && echo "PASS" || { echo "FAIL"; exit 1; }

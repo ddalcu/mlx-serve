@@ -60,19 +60,16 @@ pub fn handleOllamaEarly(allocator: std.mem.Allocator, stream: *Conn, method: []
     const is_get = std.mem.eql(u8, method, "GET");
     const is_post = std.mem.eql(u8, method, "POST");
     if ((is_get or std.mem.eql(u8, method, "HEAD")) and isRoute(path, "/api/version")) {
-        log.debug("{s} /api/version -> 200\n", .{method});
         const vbody = try std.fmt.allocPrint(allocator, "{{\"version\":\"{s}\"}}", .{build_options.version});
         defer allocator.free(vbody);
         try sendResponse(stream, "200 OK", "application/json", if (is_get) vbody else "");
         return true;
     }
     if (is_get and isRoute(path, "/api/tags")) {
-        log.debug("GET  /api/tags -> 200\n", .{});
         try handleOllamaTags(allocator, stream, false);
         return true;
     }
     if (is_get and isRoute(path, "/api/ps")) {
-        log.debug("GET  /api/ps -> 200\n", .{});
         try handleOllamaTags(allocator, stream, true);
         return true;
     }

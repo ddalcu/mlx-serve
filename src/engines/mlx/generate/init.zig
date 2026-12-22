@@ -1013,7 +1013,7 @@ pub fn initWithOptions(
         const last_ns = prefill_sw.read() - last_start_ns;
         const total_ns = prefill_sw.read();
         const ms = std.time.ns_per_ms;
-        std.debug.print(
+        log.info(
             "  [prefill-trace] tokens={d} chunks={d} chunk_size={d} chunk_widths={d}..{d} chunked={d}ms eval={d}ms last_token={d}ms total={d}ms{s}{s}{s}\n",
             .{
                 prompt_ids.len,
