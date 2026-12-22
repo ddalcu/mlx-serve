@@ -1468,6 +1468,7 @@ test "minimax_h3 plugin: ref-only Omni pack enforces chained ref caps and bills 
 const MediaPack = @import("../../sdk/testing/media_pack.zig").MediaPack(@This());
 
 test "minimax_h3 resident video: keep the decoder for a second regular H3 clip and release it with the model" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     if (!config.residentEnabled()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
