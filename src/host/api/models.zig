@@ -123,8 +123,9 @@ const ReadyCaps = struct {
 /// hid the peer's model as "no chat models" while chatting on it (live
 /// ). The unloaded GGUF stub path already advertises the chat set
 /// unconditionally; loaded must never advertise less than its stub.
-fn readyHasChat(is_encoder_only: bool, chat_template_len: usize, has_embedded_lm: bool) bool {
-    if (is_encoder_only) return false;
+/// An embedding model never chats: a decoder embedder (Qwen3-Embedding) ships a chat template too.
+fn readyHasChat(serves_embeddings: bool, chat_template_len: usize, has_embedded_lm: bool) bool {
+    if (serves_embeddings) return false;
     return chat_template_len > 0 or has_embedded_lm;
 }
 
@@ -253,7 +254,7 @@ pub fn renderModelEntry(
         defer if (limits) |fields| allocator.free(fields);
 
         const has_chat = readyHasChat(
-            config.is_encoder_only,
+            config.hasEmbeddingCapability(),
             chat_config.chat_template.len,
             entry.engineBacked(),
         );
@@ -455,7 +456,7 @@ pub fn renderModelEntry(
     // Native media-gen stub (image/audio/video) — advertise the modality from
     // the discovery-peeked arch_hint so the app can find it before loading.
     const media_modality = media_mod.modalityFromType(entry.arch_hint);
-    const stub_chat = media_modality == null and !is_encoder_stub and
+    const stub_chat = media_modality == null and !is_encoder_stub and !stub_has_embedding and
         (is_gguf_stub or (sm.found and !sm.is_aligner and sm.has_chat));
     const reasoning = if (stub_chat and !is_gguf_stub and !@import("../plugins/loader.zig").engineServes(entry.path)) sm.reasoning_levels else null;
     const caps_part: []const u8 = blk: {
@@ -486,7 +487,7 @@ pub fn renderModelEntry(
                 cnt.* += 1;
             }
         }.call;
-        if (sm.has_chat) {
+        if (stub_chat) {
             try add(allocator, &b, &n, "chat");
             try add(allocator, &b, &n, "tool_use");
             try add(allocator, &b, &n, "streaming");
@@ -1694,15 +1695,13 @@ test "the /v1/models render reads no pack under the registry lock; a row the off
     try testing.expect(lp.value.object.get("agent_budget") == null);
 }
 
-test "readyCapsJson: embeddings capability — encoders alone, decoders beside chat" {
+test "readyCapsJson: embeddings alone, or beside any chat flags it is given" {
     const a = std.testing.allocator;
     // Encoder-only (BERT/EmbeddingGemma): embeddings, nothing else.
     var enc = try readyCapsJson(a, .{ .has_embedding = true });
     defer enc.deinit(a);
     try std.testing.expectEqualStrings("[\"embeddings\"]", enc.items);
-    // A pooling-contracted decoder (Qwen3-Embedding, issue #116) keeps its
-    // chat set AND advertises embeddings — a READY model never advertises
-    // less capability than its stub.
+    // The composer itself pairs any flags it is given.
     var both = try readyCapsJson(a, .{ .has_chat = true, .has_embedding = true });
     defer both.deinit(a);
     try std.testing.expect(std.mem.indexOf(u8, both.items, "\"chat\"") != null);
@@ -1751,6 +1750,47 @@ test "readyCapsJson: every resident media engine surfaces its capability (mesh -
         "[\"chat\",\"tool_use\",\"streaming\",\"reasoning\",\"json_schema\"]",
         chat.items,
     );
+}
+
+test "a loaded decoder embedding model advertises embeddings only, template or not" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var config = model_mod.ModelConfig{ .model_type = "qwen3", .max_position_embeddings = 32768, .pooling_mode = .last_token };
+    var chat_config = chat_mod.ChatConfig{ .chat_template = "{% if enable_thinking %}<think>{% endif %}", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    var ready = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "Qwen3-Embedding-0.6B", .path = "", .state = .ready, .config = &config, .chat_config = &chat_config, .refcount = std.atomic.Value(u32).init(0) });
+    const json = try renderModelEntry(a, io, &ready, null);
+    defer a.free(json);
+    const p = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer p.deinit();
+    const caps = p.value.object.get("capabilities").?.array.items;
+    try testing.expectEqual(@as(usize, 1), caps.len);
+    try testing.expectEqualStrings("embeddings", caps[0].string);
+}
+
+test "an unloaded decoder embedding stub advertises embeddings only" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "Qwen3-Embedding-0.6B");
+    try tmp.dir.writeFile(io, .{ .sub_path = "Qwen3-Embedding-0.6B/config.json", .data = "{\"model_type\":\"qwen3\",\"max_position_embeddings\":32768}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Qwen3-Embedding-0.6B/chat_template.jinja", .data = "{{ messages }}" });
+    var root_buf: [512]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const path = try std.fs.path.join(a, &.{ root, "Qwen3-Embedding-0.6B" });
+    defer a.free(path);
+    const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStubWithArch("Qwen3-Embedding-0.6B", path, 0, "qwen3");
+    try refreshStubs(a, io, reg);
+
+    const json = try renderModelEntry(a, io, entry, null);
+    defer a.free(json);
+    const p = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer p.deinit();
+    const caps = p.value.object.get("capabilities").?.array.items;
+    try testing.expectEqual(@as(usize, 1), caps.len);
+    try testing.expectEqualStrings("embeddings", caps[0].string);
 }
 
 test "readyHasChat: embedded-engine GGUF without a chat template still advertises chat" {
