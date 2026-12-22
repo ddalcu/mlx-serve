@@ -13,7 +13,6 @@ pub const GATE_SOURCE = kernelSource("plugins/idol/kernels/gate_residual.metal")
 pub const NORM_MOD_SOURCE = kernelSource("plugins/idol/kernels/norm_mod.metal");
 pub const REPO_FOLD_SOURCE = kernelSource("plugins/idol/kernels/repo_fold.metal");
 pub const REPO_ANGLES_SOURCE = kernelSource("plugins/idol/kernels/repo_angles.metal");
-pub const DEFORM_SOURCE = kernelSource("plugins/idol/kernels/deform_cols.metal");
 pub const ATTN_SOURCE = kernelSource("plugins/idol/kernels/attention.metal");
 pub const ATTN_HEADER = kernelSource("kernels/common/mpp_tensor_ops.metal");
 
@@ -61,7 +60,6 @@ var gate_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var norm_mod_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var repo_fold_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var repo_angles_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var deform_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var attn_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 /// softmax(q k^T * scale + kbias) v for q, k, v f16 heads-major `[1, H, L, 64]` and `kbias` f32 `[L]` in base 2 (the
@@ -98,40 +96,6 @@ pub fn attention(q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array, scale: f3
     defer _ = mlx.mlx_array_free(sc);
     var out: [1]mlx.mlx_array = undefined;
     try apply(attn_kernel.?, cfg, &.{ q, k, v, sc, kbias }, &out, s);
-    return out[0];
-}
-
-/// torchvision `deform_conv2d`'s columns for BiRefNet's decoder: `x` `[h*w, C]` (f16 or bf16, C a multiple of 4),
-/// `off` f32 `[h*w, 2K]` (each tap's row then column offset), `msk` `[h*w, K]` of x's dtype, K = k*k taps. Out
-/// `[h*w, K*C]`, tap-major: each tap's bilinear sample (zero outside the plane) times its modulator.
-pub fn deformCols(x: mlx.mlx_array, off: mlx.mlx_array, msk: mlx.mlx_array, k: c_int, h: c_int, w: c_int, s: mlx.mlx_stream) !?mlx.mlx_array {
-    if (disabled_for_test or !mlx.streamIsGpu(s)) return null;
-    const dt = mlx.mlx_array_dtype(x);
-    if (!eligible(dt) or mlx.mlx_array_dtype(msk) != dt or mlx.mlx_array_dtype(off) != .float32) return null;
-    const hw: usize = @intCast(h * w);
-    const taps = k * k;
-    const c: c_int = @intCast(mlx.mlx_array_size(x) / @max(hw, 1));
-    if (hw == 0 or @rem(c, 4) != 0 or mlx.mlx_array_size(x) != hw * @as(usize, @intCast(c))) return null;
-    if (mlx.mlx_array_size(off) != hw * @as(usize, @intCast(2 * taps)) or mlx.mlx_array_size(msk) != hw * @as(usize, @intCast(taps))) return null;
-    const x2 = try rowsOf(x, c, s);
-    defer _ = mlx.mlx_array_free(x2);
-    const off2 = try rowsOf(off, 2 * taps, s);
-    defer _ = mlx.mlx_array_free(off2);
-    const msk2 = try rowsOf(msk, taps, s);
-    defer _ = mlx.mlx_array_free(msk2);
-    if (deform_kernel == null) deform_kernel = try makeKernel("msv_idol_deform_cols", &.{ "X", "OFF", "MSK" }, &.{"O"}, DEFORM_SOURCE);
-    const cfg = mlx.mlx_fast_metal_kernel_config_new();
-    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ h * w, taps * c }, 2, dt));
-    const cx = @min(@divExact(c, 4), 32);
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divExact(c, 4), taps, h * w));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, cx, 1, @divTrunc(256, cx)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KS", k));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H", h));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "W", w));
-    var out: [1]mlx.mlx_array = undefined;
-    try apply(deform_kernel.?, cfg, &.{ x2, off2, msk2 }, &out, s);
     return out[0];
 }
 

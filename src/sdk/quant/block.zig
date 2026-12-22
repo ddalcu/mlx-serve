@@ -5,6 +5,8 @@ const std = @import("std");
 const abi = @import("../../abi/quant.zig");
 const common = @import("../../abi/common.zig");
 const fp8_grid = @import("fp8_block128_gemv.zig");
+const json_text = @import("../util/json_text.zig");
+const pack_dir_mod = @import("../util/pack_dir.zig");
 
 const Str = abi.Str;
 const Claim = abi.Claim;
@@ -117,14 +119,120 @@ const Scratch = struct {
     }
 };
 
+/// The built-in slice for loaders that serve affine quantization only (drafter sidecars).
+pub const affine_builtins = builtins[0..1];
+
+/// An unsupported quantization block named for logs and errors (`name` owned by caller).
+pub const Refusal = struct {
+    name: []u8,
+    kind: Kind = .mode,
+
+    pub const Kind = enum { mode, bits };
+};
+
+/// Refuses any `quantization` or `quantization_config` block in `config_json` that neither `outside_tables` nor
+/// `allowed_builtins` claims and validates, returning the offending format name and kind, or null when served/absent.
+pub fn refusal(
+    a: std.mem.Allocator,
+    config_json: []const u8,
+    outside_tables: []const *const abi.QuantTable,
+    allowed_builtins: []const Builtin,
+    dir: ?*const abi.PackDir,
+) !?Refusal {
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    const clean = json_text.quoteNonFiniteIfNeeded(aa, config_json) catch return null;
+    const root = parseObject(aa, clean) orelse return null;
+    const pd = dir orelse &pack_dir_mod.none;
+    const affine_only = allowed_builtins.len == 1 and std.mem.eql(u8, allowed_builtins[0].name, "affine");
+    for ([_][]const u8{ "quantization", "quantization_config" }) |key| {
+        const v = root.get(key) orelse continue;
+        if (v != .object) continue;
+        const o = v.object;
+        const b_json = try std.json.Stringify.valueAlloc(aa, v, .{});
+        if (outside_tables.len > 0) {
+            var out_claims: [16]Claim = undefined;
+            const n = @min(outside_tables.len, out_claims.len);
+            for (outside_tables[0..n], out_claims[0..n]) |t, *c| c.* = t.claims(.of(b_json), .of(clean));
+            if (common.pick(out_claims[0..n]) catch null) |idx| {
+                const verdict = outside_tables[idx].validate(.of(b_json), .of(clean), pd);
+                if (verdict.isOk()) continue;
+                return try describeBlock(a, o, outside_tables[idx].name.slice(), false);
+            }
+        }
+        var got: [builtins.len]Claim = undefined;
+        const bn = @min(allowed_builtins.len, got.len);
+        for (allowed_builtins[0..bn], got[0..bn]) |b, *c| c.* = b.claims(.of(b_json), .of(clean));
+        const picked = common.pick(got[0..bn]) catch return try describeBlock(a, o, "ambiguous", affine_only);
+        if (picked) |idx| {
+            const verdict = allowed_builtins[idx].validate(.of(b_json), .of(clean), pd);
+            if (verdict.isOk()) {
+                if (affine_only) if (try describeBlock(a, o, null, true)) |r| return r;
+                continue;
+            }
+            return try describeBlock(a, o, allowed_builtins[idx].name, affine_only);
+        }
+        if (try describeBlock(a, o, null, affine_only)) |r| return r;
+    }
+    return null;
+}
+
+fn describeBlock(a: std.mem.Allocator, o: std.json.ObjectMap, fallback: ?[]const u8, affine_only: bool) !?Refusal {
+    if (o.get("quant_method")) |m| switch (m) {
+        .null => {},
+        .string => |s| if (s.len > 0) return .{ .name = try a.dupe(u8, s) } else return .{ .name = try std.json.Stringify.valueAlloc(a, m, .{}) },
+        else => return .{ .name = try std.json.Stringify.valueAlloc(a, m, .{}) },
+    };
+    if (o.get("mode")) |m| switch (m) {
+        .null => {},
+        .string => |s| {
+            const ok = if (affine_only) std.mem.eql(u8, s, "affine") else (mlxMode(s) or std.mem.eql(u8, s, "gguf"));
+            if (!ok) return .{ .name = try a.dupe(u8, s) };
+        },
+        else => return .{ .name = try std.json.Stringify.valueAlloc(a, m, .{}) },
+    };
+    var it = o.iterator();
+    while (it.next()) |kv| {
+        if (kv.value_ptr.* != .object) continue;
+        const sub = kv.value_ptr.object;
+        if (sub.get("mode")) |m| switch (m) {
+            .null => {},
+            .string => |s| {
+                const ok = if (affine_only) std.mem.eql(u8, s, "affine") else (mlxMode(s) or fp8_grid.isEntry(sub));
+                if (!ok) return .{ .name = try a.dupe(u8, s) };
+            },
+            else => return .{ .name = try std.json.Stringify.valueAlloc(a, m, .{}) },
+        };
+        if (affine_only) if (sub.get("bits")) |b| if (b != .null) {
+            if (uintField(sub, "bits")) |bits| {
+                if (bits != 0 and !affineBits(bits)) return .{ .name = try std.fmt.allocPrint(a, "{d}-bit affine", .{bits}), .kind = .bits };
+            } else return .{ .name = try std.json.Stringify.valueAlloc(a, b, .{}), .kind = .bits };
+        };
+    }
+    const mode: []const u8 = if (o.get("mode")) |m| (if (m == .string) m.string else "affine") else "affine";
+    if (std.mem.eql(u8, mode, "affine")) if (o.get("bits")) |b| if (b != .null) {
+        if (uintField(o, "bits")) |bits| {
+            if (bits != 0 and !affineBits(bits)) return .{ .name = try std.fmt.allocPrint(a, "{d}-bit affine", .{bits}), .kind = .bits };
+        } else return .{ .name = try std.json.Stringify.valueAlloc(a, b, .{}), .kind = .bits };
+    };
+    if (fallback) |f| return .{ .name = try a.dupe(u8, f) };
+    return null;
+}
+
 /// An MLX-style block (`bits`, `group_size`, `mode`; no `quant_method`) whose mode is one of `modes`. Without
 /// `bits` the pack loads dense.
 fn mlxBlockOf(block_json: Str, comptime modes: []const []const u8) bool {
     var sc: Scratch = .{};
     defer sc.arena.deinit();
     const o = parseObject(sc.a(), block_json.slice()) orelse return false;
-    if (o.get("quant_method") != null or uintField(o, "bits") == null) return false;
-    const mode: []const u8 = if (o.get("mode")) |m| (if (m == .string) m.string else return false) else "affine";
+    if (o.get("quant_method")) |m| if (m != .null) return false;
+    if (uintField(o, "bits") == null) return false;
+    const mode: []const u8 = if (o.get("mode")) |m| switch (m) {
+        .null => "affine",
+        .string => |s| s,
+        else => return false,
+    } else "affine";
     for (modes) |m| if (std.mem.eql(u8, mode, m)) return true;
     return false;
 }
@@ -210,7 +318,8 @@ fn validateGguf(_: Str, _: Str, _: *const abi.PackDir) callconv(.c) Verdict {
 // ── JSON readers ──
 
 fn parseObject(a: std.mem.Allocator, json: []const u8) ?std.json.ObjectMap {
-    const v = std.json.parseFromSliceLeaky(Value, a, json, .{}) catch return null;
+    const clean = json_text.quoteNonFiniteIfNeeded(a, json) catch return null;
+    const v = std.json.parseFromSliceLeaky(Value, a, clean, .{}) catch return null;
     return if (v == .object) v.object else null;
 }
 

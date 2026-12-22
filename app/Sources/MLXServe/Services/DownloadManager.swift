@@ -377,6 +377,7 @@ class DownloadManager: ObservableObject {
         case "trellis2": return "microsoft/TRELLIS-image-large/ckpts/ss_dec_conv3d_16l8_fp16.safetensors"
         case "pixal3d": return "ckpts/tex_dec_next_dc_f16c32_fp16.safetensors"
         case "idol": return "vae/model.safetensors"
+        case "flito": return "generator.safetensors"
         default: return nil
         }
     }

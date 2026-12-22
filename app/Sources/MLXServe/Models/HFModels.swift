@@ -94,7 +94,7 @@ private let mediaModelTypePrefixes: [String] = ["flux2", "krea", "mage_flow", "q
 private let mediaModelTypeExactValues: Set<String> = [
     "qwen3_tts", "dense", "AudioVideo", "acestep", "acemusic", "minimax_h3", "minimax_h3_image", "minimax_music3", "kokoro",
     "mageflow", "stable_audio3", "clef", "d1", "yue2", "heartmula", "nemotron_diarization", "trellis2", "pixal3d",
-    "idol", "bailingmm_moe_v2_lite",
+    "idol", "flito", "bailingmm_moe_v2_lite",
 ]
 
 /// `dense` is a generic `model_type`: the server's ming_tts claims it only beside `ditar_config` and
@@ -172,7 +172,7 @@ enum MediaModality: CaseIterable {
             || modelType.hasPrefix("mage_flow") || modelType == "mageflow"
             || modelType.hasPrefix("qwen_image") || modelType == "moss_image" || modelType == "minimax_h3_image"
             || modelType == "bailingmm_moe_v2_lite" { self = .image; return }
-        if modelType.hasPrefix("hunyuan3d") || modelType == "trellis2" || modelType == "pixal3d" || modelType == "idol" { self = .mesh; return }
+        if modelType.hasPrefix("hunyuan3d") || modelType == "trellis2" || modelType == "pixal3d" || modelType == "idol" || modelType == "flito" { self = .mesh; return }
         switch modelType {
         case "qwen3_tts", "kokoro", "dense": self = .voice
         case "acestep", "acemusic", "minimax_music3", "yue2", "heartmula": self = .music

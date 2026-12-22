@@ -871,6 +871,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         self.registry.mutex.lockUncancelable(self.io);
         self.registry.markErrorLocked(entry, @errorName(err));
         self.registry.mutex.unlock(self.io);
+        if (err == error.UnsupportedQuantMode or err == error.UnsupportedQuantBits) return err;
         return error.LoadFailed;
     };
     // Ownership: on success transfers to the entry inside the

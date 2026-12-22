@@ -23,7 +23,9 @@ const takeMergeable = @import("../../../host/gpu_thread/requests.zig").takeMerge
 const scheduler_mod = @import("../scheduler.zig");
 const VisionEncodeRequest = @import("../media_encode.zig").VisionEncodeRequest;
 const runVisionEncode = @import("../media_encode.zig").runVisionEncode;
-const takeVisionLocked = @import("../media_encode.zig").takeVisionLocked;
+const takeOldestLocked = @import("../media_encode.zig").takeOldestLocked;
+const EmbedRequest = @import("../media_encode.zig").EmbedRequest;
+const runEmbedRequest = @import("../media_encode.zig").runEmbedRequest;
 
 /// Chat's share of wall time while a media job runs: equal, so neither side starves.
 const GEN_CHAT_SHARE: f32 = 0.5;
@@ -137,17 +139,23 @@ fn runQueuedGen(sch: *Scheduler, comptime runBatch: fn (*Scheduler, []*GenReques
 /// never comes otherwise. FIFO, a few at a time, like the loop-top drain; not from a nested prefill
 /// or inside a media job, which run their own drain.
 pub fn runQueuedVisionAtBoundary(sch: *Scheduler) void {
-    runQueuedVision(sch, runVisionEncode);
+    runQueued(sch, VisionEncodeRequest, "vision_queue", runVisionEncode);
 }
 
-fn runQueuedVision(sch: *Scheduler, comptime runOne: fn (*Scheduler, *VisionEncodeRequest) void) void {
+/// An embedding request is one short forward on its model's own cache, never a slot's, so it runs at a
+/// chat prefill's chunk boundary instead of waiting out the prompt. Same limits as the encodes above.
+pub fn runQueuedEmbedAtBoundary(sch: *Scheduler) void {
+    runQueued(sch, EmbedRequest, "embed_queue", runEmbedRequest);
+}
+
+fn runQueued(sch: *Scheduler, comptime T: type, comptime queue: []const u8, comptime runOne: fn (*Scheduler, *T) void) void {
     if (sch.boundary_depth > 0 or media_progress.genYield().* != null) return;
-    var batch: [4]*VisionEncodeRequest = undefined;
+    var batch: [4]*T = undefined;
     var n: usize = 0;
     {
         sch.queue_mu.lockUncancelable(sch.io);
         defer sch.queue_mu.unlock(sch.io);
-        n = takeVisionLocked(sch, &batch);
+        n = takeOldestLocked(T, &@field(sch, queue), &batch);
     }
     for (batch[0..n]) |req| runOne(sch, req);
 }
@@ -333,36 +341,39 @@ test "runQueuedGen: a queued job runs at a prefill chunk boundary, once, and nev
     try testing.expectEqual(@as(usize, 1), Fake.ran);
 }
 
-test "runQueuedVision: queued encodes run at a prefill chunk boundary, oldest first, never nested" {
-    const Fake = struct {
-        var order: [3]?*VisionEncodeRequest = .{ null, null, null };
-        var ran: usize = 0;
-        fn run(_: *Scheduler, req: *VisionEncodeRequest) void {
-            order[ran] = req;
-            ran += 1;
+test "runQueued: queued encodes and embeddings run at a prefill chunk boundary, oldest first, never nested" {
+    inline for (.{ .{ VisionEncodeRequest, "vision_queue" }, .{ EmbedRequest, "embed_queue" } }) |c| {
+        const T = c[0];
+        const Fake = struct {
+            var order: [3]?*T = .{ null, null, null };
+            var ran: usize = 0;
+            fn run(_: *Scheduler, req: *T) void {
+                order[ran] = req;
+                ran += 1;
+            }
+        };
+        var sch: Scheduler = undefined;
+        sch.allocator = testing.allocator;
+        sch.io = testing.io;
+        sch.queue_mu = .init;
+        const q = &@field(sch, c[1]);
+        q.* = .empty;
+        defer q.deinit(testing.allocator);
+        var reqs: [3]T = undefined;
+        for (&reqs) |*r| {
+            r.* = undefined;
+            try q.append(testing.allocator, r);
         }
-    };
-    var sch: Scheduler = undefined;
-    sch.allocator = testing.allocator;
-    sch.io = testing.io;
-    sch.queue_mu = .init;
-    sch.boundary_depth = 0;
-    sch.vision_queue = .empty;
-    defer sch.vision_queue.deinit(testing.allocator);
-    var reqs: [3]VisionEncodeRequest = undefined;
-    for (&reqs) |*r| {
-        r.* = undefined;
-        try sch.vision_queue.append(testing.allocator, r);
+
+        sch.boundary_depth = 1;
+        runQueued(&sch, T, c[1], Fake.run);
+        try testing.expectEqual(@as(usize, 0), Fake.ran);
+        try testing.expectEqual(@as(usize, 3), q.items.len);
+
+        sch.boundary_depth = 0;
+        runQueued(&sch, T, c[1], Fake.run);
+        try testing.expectEqual(@as(usize, 3), Fake.ran);
+        try testing.expectEqual(@as(usize, 0), q.items.len);
+        for (&reqs, 0..) |*r, i| try testing.expectEqual(r, Fake.order[i].?);
     }
-
-    sch.boundary_depth = 1;
-    runQueuedVision(&sch, Fake.run);
-    try testing.expectEqual(@as(usize, 0), Fake.ran);
-    try testing.expectEqual(@as(usize, 3), sch.vision_queue.items.len);
-
-    sch.boundary_depth = 0;
-    runQueuedVision(&sch, Fake.run);
-    try testing.expectEqual(@as(usize, 3), Fake.ran);
-    try testing.expectEqual(@as(usize, 0), sch.vision_queue.items.len);
-    for (&reqs, 0..) |*r, i| try testing.expectEqual(r, Fake.order[i].?);
 }

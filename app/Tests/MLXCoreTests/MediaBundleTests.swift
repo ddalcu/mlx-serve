@@ -706,6 +706,20 @@ final class MediaBundleTests: XCTestCase {
         XCTAssertEqual(DownloadManager.requiredMediaMarker(modelType: "idol"), "vae/model.safetensors")
     }
 
+    func testFLiToIsAPublishedPackWhoseBundleNamesEveryFileTheServerLoads() {
+        let p = Model3DModelPreset.flito_fp16
+        XCTAssertEqual(p.repo, "ddalcu/FLiTo-MLX-Serve-fp16")
+        XCTAssertEqual(p.family, .flito)
+        XCTAssertTrue(Model3DModelPreset.all.contains(p))
+        let comp = p.bundle.components[0]
+        for f in ["config.json", "generator.safetensors", "dinov2.safetensors", "gs_decoder.safetensors",
+                  "mesh_decoder.safetensors", "birefnet.safetensors"] {
+            XCTAssertTrue(comp.readyMarkers.contains(f), f)
+        }
+        // Twin of the flito plugin's `required_file`.
+        XCTAssertEqual(DownloadManager.requiredMediaMarker(modelType: "flito"), "generator.safetensors")
+    }
+
     func testThePublishedTrellisPacksAreCatalogEntriesThatFetchOnlyWhatTheyServe() {
         XCTAssertEqual(Model3DModelPreset.trellis2_8bit.repo, "ddalcu/TRELLIS.2-4B-MLX-Serve-8bit")
         XCTAssertEqual(Model3DModelPreset.pixal3d_8bit.repo, "ddalcu/Pixal3D-MLX-Serve-8bit")
