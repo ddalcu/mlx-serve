@@ -701,12 +701,7 @@ pub fn mid(g: *Graph, L: *const Layer, w: *const Body, attn: Array, stream: Arra
     if (messages) |msg| m = try messageGate(g, w, &(L.gates orelse return error.Inkling2NoMessageGate), 3, m, try row(g, msg, 3));
     const x = try g.astype(try g.rmsNorm(m, L.post_norm, cfg.rms_norm_eps), dt);
     var vcfg: Config = undefined;
-    const moe_cfg: *const Config = if (visit_top_k == cfg.top_k) cfg else blk: {
-        vcfg = cfg.*;
-        vcfg.top_k = visit_top_k;
-        break :blk &vcfg;
-    };
-    const r = try route(g, L, moe_cfg, x);
+    const r = try route(g, L, cfg.withTopK(visit_top_k, &vcfg), x);
     return .{ .x = x, .idx = r.idx, .weights = r.weights, .residual = residual, .blocks = opened, .attn_state = ac.state };
 }
 
@@ -719,12 +714,7 @@ pub fn tail(g: *Graph, L: *const Layer, w: *const Body, m: *const Mid, st: ?Arra
     const kv_dim: c_int = @intCast(cfg.kvDim());
     const hidden: c_int = @intCast(cfg.hidden_size);
     var vcfg: Config = undefined;
-    const moe_cfg: *const Config = if (visit_top_k == cfg.top_k) cfg else blk: {
-        vcfg = cfg.*;
-        vcfg.top_k = visit_top_k;
-        break :blk &vcfg;
-    };
-    const y = try expertSum(g, L, moe_cfg, m.x, .{ .idx = m.idx, .weights = m.weights });
+    const y = try expertSum(g, L, cfg.withTopK(visit_top_k, &vcfg), m.x, .{ .idx = m.idx, .weights = m.weights });
     const mc = try shortConv(g, y, L.mlp_conv, try stateColumns(g, st, 2 * kv_dim + hidden, hidden));
     return .{ .h = try g.astype(try g.add(m.residual, try g.astype(mc.out, .float32)), ops.dtype(m.x)), .mlp_state = mc.state };
 }

@@ -2787,12 +2787,7 @@ pub fn visit(c: *block.Ctx, L: *const Layer, w: *const Body, h: Array, blocks: ?
     const read = if (batch or long_one) try attendSlots(c, L, cfg, &w.consts, &p, f.proj[3]) else try attend(c, L, cfg, &w.consts, &p, f.proj[3], open, fuse);
     const m = try midWith(g, L, w, read, if (fuse) p.gate else null, h, f.normed, blocks, st, f.messages, tree_parent);
     var vcfg: Config = undefined;
-    const moe_cfg: *const Config = if (visit_top_k == cfg.top_k) cfg else blk: {
-        vcfg = cfg.*;
-        vcfg.top_k = visit_top_k;
-        break :blk &vcfg;
-    };
-    const t = try expertsWithConsts(g, L, moe_cfg, &w.consts, &m, f.proj[4], f.proj[5], st, open);
+    const t = try expertsWithConsts(g, L, cfg.withTopK(visit_top_k, &vcfg), &w.consts, &m, f.proj[4], f.proj[5], st, open);
     if (open == null) {
         if (batch) try slot_state.put(c, .conv, t.state) else try kv.setState(c, .conv, t.state);
     }

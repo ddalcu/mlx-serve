@@ -251,17 +251,22 @@ pub const Config = struct {
 
     pub fn hasNonStockPassTopK(c: *const Config) bool {
         if (!c.hasPassTopK()) return false;
-        const n: usize = if (c.coda() > 0) 5 else 4;
-        for (c.pass_top_k[0..n]) |k| if (k != c.top_k) return true;
+        for (activePassTopK(&c.pass_top_k, c.coda() > 0)) |k| if (k != c.top_k) return true;
         return false;
     }
 
     pub fn maxPassTopK(c: *const Config) u32 {
         if (!c.hasPassTopK()) return c.top_k;
-        const n: usize = if (c.coda() > 0) 5 else 4;
         var m: u32 = 0;
-        for (c.pass_top_k[0..n]) |k| m = @max(m, k);
+        for (activePassTopK(&c.pass_top_k, c.coda() > 0)) |k| m = @max(m, k);
         return m;
+    }
+
+    pub fn withTopK(c: *const Config, visit_top_k: u32, buf: *Config) *const Config {
+        if (visit_top_k == c.top_k) return c;
+        buf.* = c.*;
+        buf.top_k = visit_top_k;
+        return buf;
     }
 
     pub fn topKForLayer(c: *const Config, layer: u32, pass: u32) u32 {
@@ -476,6 +481,10 @@ fn parsePassTopKWidths(items: []const std.json.Value, num_experts: u32) ![5]u32 
     return out;
 }
 
+fn activePassTopK(widths: *const [5]u32, has_coda: bool) []const u32 {
+    return widths[0..if (has_coda) 5 else 4];
+}
+
 const PassTopK = struct {
     widths: [5]u32 = @splat(0),
     token_alpha: bool = false,
@@ -507,8 +516,7 @@ fn readSettingsPassTopK(a: std.mem.Allocator, settings_json: []const u8, num_exp
         else => return error.InvalidPassTopK,
     }
     var non_stock = false;
-    const active_n: usize = if (has_coda) 5 else 4;
-    for (out.widths[0..active_n]) |w| if (w != k_train) {
+    for (activePassTopK(&out.widths, has_coda)) |w| if (w != k_train) {
         non_stock = true;
         break;
     };
