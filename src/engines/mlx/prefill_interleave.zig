@@ -125,9 +125,8 @@ pub const resolveDecodeShare = flags.resolveDecodeShare;
 /// Prefill width while a decode share is live and someone decodes.
 pub const DECODE_SHARE_PREFILL_CHUNK: u32 = 1024;
 
-/// An echo prefill ranks every row against the whole vocab: the top-k sort peaks at five
-/// [chunk, vocab] 4-byte arrays (1.25 GiB at 256 rows of Gemma's 262k vocab), beside the
-/// chunk's own bf16 logits (128 MiB).
+/// Echo keeps the whole chunk's logits (128 MiB for 256 bf16 rows at 262k vocab)
+/// live beside the tiled top-k sort.
 const PROMPT_LOGPROBS_CHUNK: u32 = 256;
 
 pub fn promptLogprobsWidthCap(echo: bool, cap: u32) u32 {

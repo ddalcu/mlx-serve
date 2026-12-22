@@ -143,14 +143,19 @@ pub fn promptLogprobs(allocator: std.mem.Allocator, logits: mlx.mlx_array, next_
     if (next_ids.len == 0) return;
     const shape = mlx.getShape(logits);
     if (shape.len != 3 or shape[1] < next_ids.len) return error.PromptLogprobsUnavailable;
-    const rows: c_int = @intCast(next_ids.len);
-    var head = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(head);
-    try mlx.check(mlx.mlx_slice(&head, logits, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, rows, shape[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-    var flat = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(flat);
-    try mlx.check(mlx.mlx_reshape(&flat, head, &[_]c_int{ rows, shape[2] }, 2, s));
-    try rowLogprobs(allocator, flat, next_ids, top_n, s, out);
+    // Bound the sort's six vocab-wide arrays without narrowing the model forward.
+    const tile = if (top_n == 0) next_ids.len else 64;
+    var start: usize = 0;
+    while (start < next_ids.len) : (start += tile) {
+        const end = @min(start + tile, next_ids.len);
+        var head = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(head);
+        try mlx.check(mlx.mlx_slice(&head, logits, &.{ 0, @intCast(start), 0 }, 3, &.{ 1, @intCast(end), shape[2] }, 3, &.{ 1, 1, 1 }, 3, s));
+        var flat = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(flat);
+        try mlx.check(mlx.mlx_reshape(&flat, head, &.{ @intCast(end - start), shape[2] }, 2, s));
+        try rowLogprobs(allocator, flat, next_ids[start..end], top_n, s, out);
+    }
 }
 
 // ── tests ──
@@ -236,12 +241,12 @@ test "computeLogprobs: an id past the vocab reports -100, top_n 0 lists none, [1
     try testing.expectEqual(@as(u32, 1), d.top_logprobs[2].token_id);
 }
 
-test "promptLogprobs: no vocab-wide array outlives its use, so the top-k sort is the peak" {
+test "promptLogprobs: scoring a partial final tile stays within one 64-row sort" {
     // Over the bar on GitHub's virtual GPU: https://github.com/ddalcu/mlx-serve/actions/runs/40896964158
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
-    const rows = 64;
+    const rows = 72;
     const vocab = 65536;
     // The logits from host data (bf16 bits of a seeded normal draw), so no GPU temporary of their own making is
     // still waiting to be freed when `base` is read.
@@ -268,9 +273,8 @@ test "promptLogprobs: no vocab-wide array outlives its use, so the top-k sort is
     try promptLogprobs(allocator, logits, &ids, 5, s, &out);
     var peak: usize = 0;
     try mlx.check(mlx.mlx_get_peak_memory(&peak));
-    // Bar: the sort's six [rows, vocab] 4-byte arrays (its f32 input, its output, four scratch) and 1 MiB for its small
-    // arrays above what was live before; one more vocab-wide array kept alive is 15 MiB over it.
-    const bar: usize = 6 * rows * vocab * 4 + (1 << 20);
+    // Six f32-sized arrays per sort (input, output, four scratch) plus 1 MiB for small arrays.
+    const bar: usize = 6 * 64 * vocab * 4 + (1 << 20);
     std.debug.print("promptLogprobs peak - base {d} B, bar {d} B\n", .{ peak - base, bar });
     try testing.expect(peak - base <= bar);
     try testing.expectEqual(@as(usize, rows), out.items.len);
@@ -280,14 +284,19 @@ test "promptLogprobs: every row scores its NEXT token, ranks tie on the lower id
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     const allocator = testing.allocator;
-    const rows = [3][8]f32{
+    const pattern = [3][8]f32{
         .{ 1, 1, 1, 1, 1, 1, 2, 3 },
         .{ 0, 0, 0, 0, 0, 3, 0, 3 },
         .{ -1.5, 0.25, 4, -3, 2, 0, 1, 0.5 },
     };
-    const logits = mlx.mlx_array_new_data(&rows, &[_]c_int{ 1, 3, 8 }, 3, .float32);
+    var rows: [129][8]f32 = undefined;
+    var next: [rows.len]u32 = undefined;
+    for (&rows, &next, 0..) |*row, *id, i| {
+        row.* = pattern[i % pattern.len];
+        id.* = @intCast(i % 7);
+    }
+    const logits = mlx.mlx_array_new_data(&rows, &[_]c_int{ 1, rows.len, 8 }, 3, .float32);
     defer _ = mlx.mlx_array_free(logits);
-    const next = [_]u32{ 7, 5, 3 };
 
     var out: std.ArrayList(LogprobResult) = .empty;
     defer {
@@ -295,7 +304,7 @@ test "promptLogprobs: every row scores its NEXT token, ranks tie on the lower id
         out.deinit(allocator);
     }
     try promptLogprobs(allocator, logits, &next, 2, s, &out);
-    try testing.expectEqual(@as(usize, 3), out.items.len);
+    try testing.expectEqual(rows.len, out.items.len);
     for (rows, next, out.items) |row, id, r| {
         var lse: f64 = 0;
         for (row) |v| lse += @exp(@as(f64, v));
@@ -310,7 +319,7 @@ test "promptLogprobs: every row scores its NEXT token, ranks tie on the lower id
     try testing.expectEqual(@as(u32, 7), out.items[1].top_logprobs[1].token_id);
     try testing.expectEqual(@as(u32, 2), out.items[2].top_logprobs[0].token_id);
 
-    const too_many = [_]u32{ 1, 2, 3, 4 };
+    const too_many: [rows.len + 1]u32 = @splat(0);
     try testing.expectError(error.PromptLogprobsUnavailable, promptLogprobs(allocator, logits, &too_many, 2, s, &out));
 }
 
