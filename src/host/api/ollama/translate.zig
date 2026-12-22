@@ -19,7 +19,7 @@
 //! is ignored (residency is managed by the registry's LRU).
 
 const std = @import("std");
-const chat_mod = @import("../../chat/chat.zig");
+const json_text = @import("../../../sdk/util/json_text.zig");
 const ALLOW_HEADERS = @import("../../http/respond.zig").ALLOW_HEADERS;
 
 // ── Request translation ─────────────────────────────────────────────────
@@ -216,7 +216,7 @@ fn writeContentWithImages(w: *std.Io.Writer, content: []const u8, images: ?std.j
             try w.writeAll(",{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,");
             // Escape defensively — a hostile "b64" string must not break
             // out of the JSON string (same class as the control-byte gotcha).
-            try writeJsonStringBody(w, img.string);
+            try json_text.writeBody(w, img.string);
             try w.writeAll("\"}}");
         }
         try w.writeAll("]");
@@ -365,38 +365,7 @@ fn passNumberOpt(w: *std.Io.Writer, opts: std.json.ObjectMap, ollama_key: []cons
 
 // ── JSON writing helpers ────────────────────────────────────────────────
 
-/// Escape + quote. `\u`-escapes ALL control bytes (see the hand-rolled-JSON
-/// control-byte gotcha in CLAUDE.md — one raw byte < 0x20 breaks nlohmann).
-pub fn writeJsonString(w: *std.Io.Writer, s: []const u8) !void {
-    try w.writeByte('"');
-    try writeJsonStringBody(w, s);
-    try w.writeByte('"');
-}
-
-/// Bytes >= 0x80 walk by UTF-8 sequence; an invalid one becomes U+FFFD (`chat.utf8Next`).
-fn writeJsonStringBody(w: *std.Io.Writer, s: []const u8) !void {
-    var i: usize = 0;
-    while (i < s.len) {
-        const ch = s[i];
-        if (ch >= 0x80) {
-            const seq = chat_mod.utf8Next(s, i);
-            try w.writeAll(if (seq.valid) s[i..seq.end] else "\u{FFFD}");
-            i = seq.end;
-            continue;
-        }
-        i += 1;
-        switch (ch) {
-            '"' => try w.writeAll("\\\""),
-            '\\' => try w.writeAll("\\\\"),
-            '\n' => try w.writeAll("\\n"),
-            '\r' => try w.writeAll("\\r"),
-            '\t' => try w.writeAll("\\t"),
-            else => {
-                if (ch < 0x20) try w.print("\\u{x:0>4}", .{ch}) else try w.writeByte(ch);
-            },
-        }
-    }
-}
+pub const writeJsonString = json_text.write;
 
 fn writeJsonValue(w: *std.Io.Writer, v: std.json.Value) !void {
     var jws: std.json.Stringify = .{ .writer = w, .options = .{} };
@@ -552,7 +521,7 @@ fn writeTagModel(w: *std.Io.Writer, e: TagEntry, resident: ?u64) !void {
 
 fn writeTaggedName(w: *std.Io.Writer, id: []const u8) !void {
     try w.writeByte('"');
-    try writeJsonStringBody(w, id);
+    try json_text.writeBody(w, id);
     try w.writeAll(":latest\"");
 }
 
@@ -597,7 +566,7 @@ pub fn renderShowJson(allocator: std.mem.Allocator, info: ShowInfo) ![]u8 {
     try writeJsonString(w, info.tag.id);
     if (info.context_length > 0) {
         try w.writeAll(",\"");
-        try writeJsonStringBody(w, info.tag.family);
+        try json_text.writeBody(w, info.tag.family);
         try w.print(".context_length\":{d}", .{info.context_length});
     }
     try w.writeAll("},\"capabilities\":[");
@@ -1199,6 +1168,18 @@ test "ollama: chat history tool_calls, images and tool role translate" {
     // tool role passes through.
     try testing.expectEqualStrings("tool", msgs[2].object.get("role").?.string);
     try testing.expectEqualStrings("sunny", msgs[2].object.get("content").?.string);
+}
+
+test "ollama: image data stays inside one JSON string even with escapes" {
+    var tr = try translateChatRequest(testing.allocator,
+        \\{"messages":[{"role":"user","content":"pic","images":["0123456789abcde雪\"\\\u001b\n"]}]}
+    );
+    defer tr.deinit(testing.allocator);
+    var parsed = try parseTestJson(testing.allocator, tr.body);
+    defer parsed.deinit();
+    const msg = parsed.value.object.get("messages").?.array.items[0].object;
+    const image = msg.get("content").?.array.items[1].object.get("image_url").?.object;
+    try testing.expectEqualStrings("data:image/jpeg;base64,0123456789abcde雪\"\\\x1b\n", image.get("url").?.string);
 }
 
 test "ollama: chat content control bytes stay valid JSON" {
