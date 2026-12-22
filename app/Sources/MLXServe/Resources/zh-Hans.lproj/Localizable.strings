@@ -341,6 +341,7 @@
 "Best for full songs with vocals" = "最适合带人声的完整歌曲";
 "Best for speech and voice cloning" = "最适合语音和语音克隆";
 "Best for turning a photo into a 3D model" = "最适合把照片变成 3D 模型";
+"Best for a splat in seconds (research use only)" = "几秒生成高斯点云（仅限研究使用）";
 "Best for video" = "最适合视频";
 "Best for video with sound" = "最适合带声音的视频";
 "Big, but efficient" = "体积大，但高效";

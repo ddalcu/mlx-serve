@@ -94,6 +94,7 @@ enum CustomMediaModels {
         case "trellis2": return .trellis2Family
         case "pixal3d": return .pixal3dFamily
         case "idol": return .idolFamily
+        case "flito": return .flitoFamily
         default: return nil
         }
     }
