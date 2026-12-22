@@ -449,6 +449,26 @@ extension MediaBundle {
         )
     }
 
+    /// FLiTo: the generator, its image encoder, the splat and mesh decoders, and BiRefNet for the cutout.
+    static func flito(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+        let files = [
+            "generator.safetensors", "dinov2.safetensors", "gs_decoder.safetensors", "mesh_decoder.safetensors",
+            "birefnet.safetensors",
+        ]
+        return MediaBundle(
+            id: "flito:\(repo)",
+            displayName: displayName,
+            components: [
+                MediaComponent(
+                    repo: repo,
+                    selection: FileSelection(recursive: true, keepSafetensors: Set(files)),
+                    readyMarkers: ["config.json"] + files
+                ),
+            ],
+            sizeEstimateGB: sizeGB
+        )
+    }
+
     private static func cascade3D(kind: String, repo: String, displayName: String, sizeGB: Double, files: [String]) -> MediaBundle {
         MediaBundle(
             id: "\(kind):\(repo)",
@@ -784,6 +804,7 @@ extension Model3DModelPreset {
         case .trellis2: return .trellis2(repo: repo, displayName: name, sizeGB: approxDownloadGB)
         case .pixal3d: return .pixal3d(repo: repo, displayName: name, sizeGB: approxDownloadGB)
         case .idol: return .idol(repo: repo, displayName: name, sizeGB: approxDownloadGB)
+        case .flito: return .flito(repo: repo, displayName: name, sizeGB: approxDownloadGB)
         }
     }
 }

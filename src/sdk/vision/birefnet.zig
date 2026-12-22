@@ -8,6 +8,7 @@
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const scope_mod = @import("../../mlx/scope.zig");
+const deform_kernel = @import("deform.zig");
 const model_mod = @import("../weights/load.zig");
 
 const A = mlx.mlx_array;
@@ -29,9 +30,6 @@ const ACT: mlx.mlx_dtype = .float16;
 /// The padded planes of a 1024 image's two passes (1024 and 512) through the four stages; a shift mask per size.
 const PLANES = [_]c_int{ 264, 132, 72, 36, 24 };
 
-/// Optional fused deformable-column gather hook (returns null to fall back to the pure-MLX op chain).
-pub const DeformColsFn = *const fn (x: A, off: A, msk: A, k: c_int, h: c_int, w: c_int, s: mlx.mlx_stream) anyerror!?A;
-
 pub const Net = struct {
     gpa: std.mem.Allocator,
     s: mlx.mlx_stream,
@@ -40,7 +38,6 @@ pub const Net = struct {
     bias: [4][]A,
     /// The shifted windows' additive mask per padded plane in `PLANES`, built at first use.
     masks: [PLANES.len]?A = @splat(null),
-    deform_cols: ?DeformColsFn = null,
 
     /// Takes ownership of `w` (a `birefnet.safetensors`).
     pub fn load(gpa: std.mem.Allocator, s: mlx.mlx_stream, w_in: Weights) !Net {
@@ -396,7 +393,7 @@ pub const Net = struct {
         const off = try sc.astype(try self.conv(sc, x, fmt ++ ".offset_conv", args, 1, pad), .float32); // [1, H, W, 2 K]
         const msk = try sc.mulLike(try sc.sigmoid(try self.conv(sc, x, fmt ++ ".modulator_conv", args, 1, pad)), 2);
         const x2 = try sc.reshape(x, &.{ h * w, c });
-        const fused = if (self.deform_cols) |f| try f(x2, off, msk, k, h, w, sc.s) else null;
+        const fused = try deform_kernel.deformCols(x2, off, msk, k, h, w, sc.s);
         const stacked = if (fused) |cols| try sc.keep(cols) else try tapColumns(sc, x2, off, msk, k, h, w); // [HW, K*C]
         // weight [O, k, k, C] -> [K*C, O] in tap-major order
         const wt = try self.get(fmt ++ ".regular_conv.weight", args);

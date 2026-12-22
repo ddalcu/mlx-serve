@@ -419,9 +419,10 @@ def load_torch_state_dict(path):
 
 
 NOTICE = """\
-FLiTo (apple/FLiTo)
-Weights redistributed or converted locally from https://huggingface.co/apple/FLiTo
-are governed by the Apple Machine Learning Research Model License (AMLR, non-commercial research).
+Apple Machine Learning Research Model is licensed under the Apple Machine Learning Research Model License Agreement.
+
+This pack is a Model Derivative of apple/FLiTo (https://huggingface.co/apple/FLiTo), for non-commercial research
+use only: converted to safetensors, EMA generator weights only, tensor keys and layouts changed, fp16.
 
 Bundled component weights:
 - DINOv2 ViT-L/14 with registers (facebook/dinov2_vitl14_reg4_pretrain.pth): Apache License 2.0.

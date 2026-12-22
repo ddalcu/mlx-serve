@@ -658,6 +658,7 @@
 "GitHub Personal Access Token" = "GitHub 개인 액세스 토큰";
 "British English" = "영국 영어";
 "Best for turning a photo into a 3D model" = "사진을 3D 모델로 변환하는 데 최적";
+"Best for a splat in seconds (research use only)" = "몇 초 만에 가우시안 스플랫 만들기(연구용 전용)";
 "In use" = "사용 중";
 "Refine steps" = "정제 스텝";
 "Manage…" = "관리…";

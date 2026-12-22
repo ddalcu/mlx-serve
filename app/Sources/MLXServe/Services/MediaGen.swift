@@ -1684,6 +1684,12 @@ struct Model3DModelPreset: Identifiable, Hashable {
         approxRAMGB: 6, approxDownloadGB: 3.0, family: .idol,
         description: "Recommended. Turns one photo or render into a 3D Gaussian splat: a cloud of coloured points you can orbit in the app, save as .ply or open in any viewer. It cuts the subject out of the picture itself and is light on memory.")
 
+    /// FLiTo, float16: one photo to a 3D Gaussian splat in one step, background cutout included. ~10 GB at peak
+    /// while it cuts a photo out. Apple licenses the weights for non-commercial research only.
+    static let flito_fp16 = Model3DModelPreset(
+        id: "flito-fp16", name: "FLiTo (fp16)", repo: "ddalcu/FLiTo-MLX-Serve-fp16",
+        approxRAMGB: 10, approxDownloadGB: 3.8, family: .flito)
+
     /// Family templates for a pack on disk: it joins the picker through `CustomMediaModels`, synthesized from these.
     static let trellis2Family = Model3DModelPreset(
         id: "trellis2", name: "TRELLIS.2", repo: "", approxRAMGB: 22, approxDownloadGB: 0, family: .trellis2)
@@ -1691,12 +1697,14 @@ struct Model3DModelPreset: Identifiable, Hashable {
         id: "pixal3d", name: "Pixal3D", repo: "", approxRAMGB: 22, approxDownloadGB: 0, family: .pixal3d)
     static let idolFamily = Model3DModelPreset(
         id: "idol", name: "Idol", repo: "", approxRAMGB: 6, approxDownloadGB: 0, family: .idol)
+    static let flitoFamily = Model3DModelPreset(
+        id: "flito", name: "FLiTo", repo: "", approxRAMGB: 10, approxDownloadGB: 0, family: .flito)
 
     /// The recommended model: first in the picker, and what a pane nobody has used (or whose saved model is gone) starts on.
     static let recommended = idol_8bit
 
     /// Catalog. Order matters: the picker leads with the first of the largest that fits (`MediaModelPicks.featured`).
-    static let all: [Model3DModelPreset] = [.recommended, .hunyuan3d21_8bit, .trellis2_8bit, .pixal3d_8bit]
+    static let all: [Model3DModelPreset] = [.recommended, .hunyuan3d21_8bit, .trellis2_8bit, .pixal3d_8bit, .flito_fp16]
 
     /// What the Models browser's Media tab lists for 3D: the recommended model alone.
     static let modelBrowserCatalog: [Model3DModelPreset] = [.recommended]
@@ -1704,17 +1712,20 @@ struct Model3DModelPreset: Identifiable, Hashable {
 
 /// The 3D backends behind one endpoint. They share `image` and `seed` and nothing else.
 enum Model3DFamily: Hashable {
-    case hunyuan3d, trellis2, pixal3d, idol
+    case hunyuan3d, trellis2, pixal3d, idol, flito
 
-    /// Hunyuan3D textures in a separate paint pass; TRELLIS.2 and Pixal3D always texture (Idol makes splats).
+    /// Hunyuan3D textures in a separate paint pass; TRELLIS.2 and Pixal3D always texture.
     var hasPaintStage: Bool { self == .hunyuan3d }
 
     /// TRELLIS.2 and Pixal3D read the cutout's alpha as the subject (a white background would become part of
     /// the object); Hunyuan3D composites on white itself.
     var cutoutKeepsAlpha: Bool { self == .trellis2 || self == .pixal3d }
 
-    /// Idol cuts the subject out itself (BiRefNet), so it gets the photo as it is.
-    var sendsRawPhoto: Bool { self == .idol }
+    /// Idol and FLiTo answer with a Gaussian splat, which the pane can also save as a PLY.
+    var makesSplats: Bool { self == .idol || self == .flito }
+
+    /// Idol and FLiTo cut the subject out themselves (BiRefNet), so they get the photo as it is.
+    var sendsRawPhoto: Bool { makesSplats }
 
     /// TRELLIS.2 and Pixal3D share one cascade and its request fields: resolution, faces, texture size, finish.
     var hasCascadeControls: Bool { self == .trellis2 || self == .pixal3d }

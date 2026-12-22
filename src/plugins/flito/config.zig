@@ -253,7 +253,7 @@ pub fn billLoad(dir: *const abi.PackDir, m: *const abi.Machine) callconv(.c) u64
 /// Activation headroom on top of resident weights (9662-token DiT + voxel/GS decoders).
 pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str) callconv(.c) u64 {
     _ = .{ dir, m, body };
-    return 4 << 30;
+    return 6 << 30;
 }
 
 // ── tests ──
@@ -311,5 +311,5 @@ test "flito config: PackConfig parses defaults, arch overrides, and synthetic di
 test "flito config: billLoad and billRequest" {
     const dir: fixture.MemDir = .{ .files = &.{.{ .name = "generator.safetensors", .bytes = "01234567" }} };
     try testing.expect(billLoad(&dir.packDir(), &.{}) > 0);
-    try testing.expectEqual(@as(u64, 4 << 30), billRequest(&dir.packDir(), &.{}, .of("{}")));
+    try testing.expectEqual(@as(u64, 6 << 30), billRequest(&dir.packDir(), &.{}, .of("{}")));
 }
