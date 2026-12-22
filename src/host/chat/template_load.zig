@@ -575,6 +575,23 @@ test "formatChat: a media placeholder spelled in an assistant's answer or reason
     try std.testing.expect(std.mem.indexOf(u8, text, "accent <image> for the strip") != null);
 }
 
+test "formatChat: an image keeps its place after text that spells a control token" {
+    const a = std.testing.allocator;
+    var tok = try radioTestTokenizer(a);
+    defer tok.deinit();
+    const config = ChatConfig{
+        .chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}",
+        .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a, .image_placeholder = "<image>", .media_ids = .{ 1000, 0, 0 },
+    };
+    const images = [_]ImageData{.{ .pixels = "", .width = 32, .height = 32, .text_lines = 2 }};
+    const ids = try formatChat(a, &tok, &.{.{ .role = "user", .content = "The <image> tag\nmarks this:\nWhat is it?", .images = &images }}, &config, null, null, true, null, false);
+    defer a.free(ids);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u32, ids, &.{1000}));
+    const text = try tok.decode(a, ids, false);
+    defer a.free(text);
+    try std.testing.expectEqualStrings("The <image> tag\nmarks this:\n\n<image>\n\nWhat is it?", text);
+}
+
 test "loadChatConfig: a pack whose HF tokenizer sits in tokenizer-compat/ reads its config and template there" {
     const allocator = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();

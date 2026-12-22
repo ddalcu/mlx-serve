@@ -538,21 +538,11 @@ pub fn serve(
         }
     }
 
-    // `--max-concurrent N` is honored when the model can ride the batched
-    // decode kernel (pure-attention, no SSM/MoE/encoder). Hybrid / MoE /
-    // encoder architectures clamp to 1 — they need single-slot serial
-    // because the batched kernel doesn't model their state. DSV4 is
-    // honored (per-slot LatentKVCache landed in Plan 04 Section 4
-    // Phase A+B; Section B fix excludes DSV4 from
-    // `Scheduler.batchable` so two DSV4 slots fall through to per-slot
-    // `runSingleDecodeTick` — sequential through the inference thread,
-    // safe).
-    // `--max-concurrent` sizes the submit queue; requests decode together at
-    // any value unless `--no-batched-decode` holds each model to one. Whether
-    // concurrent requests share ONE forward is the model's answer, printed at
-    // every value so a default-1 boot does not read as "one at a time".
+    // Tensor workers also use the submit limit to bound their live caches.
     if (load_params.no_batched_decode) {
         log.info("Concurrency: --max-concurrent={d}, --no-batched-decode: one request decodes at a time\n", .{max_concurrent});
+    } else if (config.dist_tensor_slots != null and !mlx_engine.api().batches_decode(config)) {
+        log.info("Concurrency: --max-concurrent={d}, batched decode off (one live tensor slot)\n", .{max_concurrent});
     } else if (mlx_engine.api().batches_decode(config)) {
         log.info("Concurrency: --max-concurrent={d}, batched decode on\n", .{max_concurrent});
         if (launch().prefix_cache_capacity > 0 and launch().prefix_cache_capacity < max_concurrent) launch().prefix_cache_capacity = max_concurrent;

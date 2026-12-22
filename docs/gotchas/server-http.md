@@ -34,6 +34,15 @@ never saw. Cause: the parser skipped any part whose `image_url` was not an objec
 too. Fix: `imageUrlOfPart` reads the object and string forms; any other shape is the named decode 400, on chat and
 embeddings. Guard: its unit test + `tests/test_api_edges.sh`.
 
+### Every image of a message came before its text
+
+Defect: with "Anna:", an image, "Bert:", an image, a question about Bert's image was answered about Anna's, on every
+vision model and every chat API. Cause: the parsers joined the text parts and attached the images beside them without a
+position, so the serializer put all images first. Fix: `ImageData.text_lines` counts the text lines ahead of an image,
+and both serializers cut the text there; lines, because control-token markers move byte offsets. Text the host puts in
+front of a message moves the count (`imagesAfter`). Guard: `media: an image keeps its place...` over every vision
+template, against jinja2.
+
 ### Only the latest turn's images reached the model
 Defect: pi reading pages 1-3 saw page 3 only (Flash invented a SKU, the 27B OCR'd the screenshots with tesseract);
 images in an Anthropic `tool_result` never reached the model. Cause: only the active turn's media was encoded, spliced

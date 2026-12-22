@@ -21,6 +21,33 @@ final class DeckActionsTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testVoicePreviewStopsAndNextMusicTrackStillUsesRadio() async throws {
+        let player = AudioClipPlayer()
+        player.volume = 0
+        let clip = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+        try AudioReference.wavData(fromMonoFloat: Array(repeating: 0, count: 2400), sampleRate: 24000).write(to: clip)
+        let savedAutoNext = player.autoNext
+        defer {
+            player.stop()
+            player.autoNext = savedAutoNext
+            try? FileManager.default.removeItem(at: clip)
+        }
+        player.queue = [clip.path]
+        player.autoNext = true
+        var finishes = 0
+        for once in [true, false] {
+            player.onNaturalFinish = { finishes += 1; return !once }
+            player.play(clip.path, once: once)
+            XCTAssertEqual(player.playingPath, clip.path)
+            for _ in 0..<100 where player.playingPath != nil {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertNil(player.playingPath)
+            XCTAssertEqual(finishes, once ? 0 : 1)
+        }
+    }
+
     func testOnlyTheLockedRouteLocks() {
         XCTAssertTrue(DeckKey.shuffle.isLocked(radioOn: true))
         XCTAssertFalse(DeckKey.shuffle.isLocked(radioOn: false))

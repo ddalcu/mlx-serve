@@ -64,7 +64,13 @@ pub fn encodePcm16(
     @memcpy(buf[36..40], "data");
     writeU32LE(buf[40..44], data_bytes);
 
-    var off: usize = 44;
+    writePcm16(buf[44..], samples);
+    return buf;
+}
+
+pub fn writePcm16(buf: []u8, samples: []const f32) void {
+    std.debug.assert(buf.len == samples.len * 2);
+    var off: usize = 0;
     for (samples) |s| {
         const clamped = std.math.clamp(s, -1.0, 1.0);
         // Symmetric scale by 32767 (matches common float→PCM16 conventions and
@@ -74,8 +80,6 @@ pub fn encodePcm16(
         writeI16LE(buf[off .. off + 2], v);
         off += 2;
     }
-
-    return buf;
 }
 
 /// Decode a 16-bit PCM mono WAV → f32 samples in [-1, 1]. Scans the RIFF
@@ -220,6 +224,53 @@ pub fn resampleLinear(
         const frac: f32 = @floatCast(src - @floor(src));
         for (0..ch) |c| {
             out[i * ch + c] = pcm[f0 * ch + c] * (1.0 - frac) + pcm[f1 * ch + c] * frac;
+        }
+    }
+    return out;
+}
+
+/// torchaudio.transforms.Resample (sinc_interp_hann, lowpass_filter_width 6,
+/// rolloff 0.99), as ported to NumPy in engine-mlx `audio.py`. Output length
+/// ceil(new * len / orig). Caller frees.
+/// Mono.
+pub fn resampleSinc(a: std.mem.Allocator, x: []const f32, orig_sr: u32, new_sr: u32) ![]f32 {
+    if (orig_sr == new_sr) return a.dupe(f32, x);
+    const g = std.math.gcd(orig_sr, new_sr);
+    const orig: usize = orig_sr / g;
+    const new: usize = new_sr / g;
+    const base: f64 = @as(f64, @floatFromInt(@min(orig, new))) * 0.99;
+    const width: usize = @intFromFloat(@ceil(6.0 * @as(f64, @floatFromInt(orig)) / base));
+    const K = 2 * width + orig;
+    const kernel = try a.alloc(f32, new * K);
+    defer a.free(kernel);
+    for (0..new) |i| {
+        // (arange(0, -new, -1, f32) / new) in f32, then promoted to f64.
+        const ti: f64 = @floatCast(-@as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(new)));
+        for (0..K) |k| {
+            const idx = (@as(f64, @floatFromInt(k)) - @as(f64, @floatFromInt(width))) / @as(f64, @floatFromInt(orig));
+            var t = std.math.clamp((ti + idx) * base, -6.0, 6.0);
+            const w = std.math.pow(f64, @cos(t * std.math.pi / 6.0 / 2.0), 2);
+            t *= std.math.pi;
+            const sinc: f64 = if (t == 0) 1.0 else @sin(t) / t;
+            kernel[i * K + k] = @floatCast(sinc * w * (base / @as(f64, @floatFromInt(orig))));
+        }
+    }
+    const len = x.len;
+    const lp = len + 2 * width + orig;
+    const J = (lp - K) / orig + 1;
+    const n_out: usize = (new * len + orig - 1) / orig;
+    const out = try a.alloc(f32, n_out);
+    for (0..J) |j| {
+        for (0..new) |i| {
+            const o = j * new + i;
+            if (o >= n_out) break;
+            var acc: f64 = 0;
+            for (0..K) |k| {
+                const p = j * orig + k; // index into the padded signal
+                if (p < width or p >= width + len) continue;
+                acc += @as(f64, x[p - width]) * @as(f64, kernel[i * K + k]);
+            }
+            out[o] = @floatCast(acc);
         }
     }
     return out;

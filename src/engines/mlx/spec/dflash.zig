@@ -79,6 +79,8 @@ pub const DflashPol = struct {
     drafting: dflash_policy.Drafting = .{},
     /// Verify exactly this many rows (t1 included) whenever the draft has them; 0 = the policy chooses.
     pin_rows: u32 = 0,
+    /// Verify cost ladder shape for this target (`.glm` default; `.nemochonk` for flat dense+MXFP4 MoE).
+    ladder: dflash_policy.VerifyLadder = .glm,
     /// What a plain tick costs on this machine at this context, from this request's own pipelined ticks.
     /// The shared round-cost table is no source: its plain cell folds transition ticks and, once stale,
     /// takes one outlier at half weight.
@@ -1022,11 +1024,11 @@ pub const DFLASH_COPY_MAX: u32 = dflash_policy.MAX_DRAFTS;
 /// the record's own landing bands (the band its last proposal matched in),
 /// against this request's measured plain cost. `pol.copy` is deliberately
 /// untouched — that ladder stays trained by in-context copies alone.
-fn recordRowsFor(rd: *const recall_mod.Reader, avail: usize, plain_ms: f32) u32 {
+fn recordRowsFor(ladder: dflash_policy.VerifyLadder, rd: *const recall_mod.Reader, avail: usize, plain_ms: f32) u32 {
     var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
     const n = @min(avail, p.len);
     @memset(p[0..n], @floatCast(rd.landingRate()));
-    return dflash_policy.chooseRows(p[0..n], &dflash_policy.priorCosts(plain_ms)).rows;
+    return dflash_policy.chooseRows(p[0..n], &dflash_policy.priorCostsFor(ladder, plain_ms)).rows;
 }
 
 /// A round whose drafts are the context's own continuation after `t1` (an echo, an edit, a repeated block):
@@ -1060,9 +1062,9 @@ pub fn dflashCopyRound(self: *Generator, allocator: std.mem.Allocator, t1: u32, 
     const avail: usize = @min(f.draft.len, DFLASH_COPY_MAX, @as(usize, self.max_tokens -| self.completion_tokens -| 1));
     if (avail == 0) return null;
     const rows = pinnedRows(pol, avail) orelse if (from_record)
-        recordRowsFor(&self.recall.?, avail, pol.plain.ms)
+        recordRowsFor(pol.ladder, &self.recall.?, avail, pol.plain.ms)
     else
-        dflash_policy.copyRowsFor(&pol.copy, f.suffix, avail, pol.plain.ms);
+        dflash_policy.copyRowsForLadder(pol.ladder, &pol.copy, f.suffix, avail, pol.plain.ms);
     if (rows < 2) return null;
     const m: u32 = rows - 1;
     var ids: [dflash_policy.MAX_DRAFTS]i32 = undefined;
@@ -1406,7 +1408,7 @@ pub fn dflashLazyPlanWidth(pol: *DflashPol, m_draft: u32, plain_ms: f32) u32 {
     if (pol.pin_rows > 0) return @max(@as(u32, 1), @min(pol.pin_rows, m_draft + 1) - 1);
     var p_acc: [dflash_policy.MAX_DRAFTS]f32 = undefined;
     pol.acc.fill(p_acc[0..m_draft]);
-    var costs = dflash_policy.priorCosts(plain_ms);
+    var costs = dflash_policy.priorCostsFor(pol.ladder, plain_ms);
     const draft_sunk: f32 = if (pol.draft.ms > 0) pol.draft.ms else DFLASH_LAZY_DRAFT_SUNK_SHARE * plain_ms;
     for (1..costs.len) |r| costs[r] += draft_sunk;
     // Once drafting is committed for this round, verify at least one draft row (R >= 2).
@@ -1441,7 +1443,7 @@ pub fn dflashPolicyRows(self: *Generator, sel: *const dflash_mod.SelectedPath, m
     const pol = &self.dflash_pol.?;
     var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
     for (sel.conf[0..m_draft], p[0..m_draft]) |c, *out| out.* = pol.calib.probability(c);
-    var costs = dflash_policy.priorCosts(self.dflashPlainMs());
+    var costs = dflash_policy.priorCostsFor(pol.ladder, self.dflashPlainMs());
     // The assistant draft forward + head + selector is already paid on this round:
     // include the measured sunk draft time when choosing R so we maximize
     // E[tokens(R)] / (draft_ms + verify_ms(R)) instead of discarding usable drafts for R=1.

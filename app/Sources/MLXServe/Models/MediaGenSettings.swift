@@ -256,7 +256,7 @@ extension AudioGenSettings {
     var resolvedModel: AudioModelPreset { resolvedModel(models: []) }
 
     func resolvedModel(models: [ModelInfo]) -> AudioModelPreset {
-        AudioModelPreset.all.first { $0.id == modelId }
+        AudioModelPreset.allIncludingVoiceOnly.first { $0.id == modelId }
             ?? CustomMediaModels.audioPreset(for: modelId, from: models)
             ?? .qwen3TTS06B8bit
     }

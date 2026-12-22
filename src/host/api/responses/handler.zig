@@ -1117,6 +1117,8 @@ fn handleResponsesInner(
             return;
         }
 
+        log.debug("  reply ({d}b): {s}\n", .{ gate.raw_buf.items.len, gate.raw_buf.items });
+
         tool_reasoning_streamed = gate.reasoning_streamed;
         if (!constrained_proto) {
             stream_split = try splitFromStreamGate(allocator, &gate, !has_tools);

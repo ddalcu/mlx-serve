@@ -193,11 +193,12 @@ pub fn loadWeightsFromOpenDir(io: std.Io, allocator: std.mem.Allocator, dir: std
     defer scan_arena.deinit();
     var owners: ?Owners = indexOwners(io, scan_arena.allocator(), dir);
     var kept_shards: ?std.StringHashMapUnmanaged(void) = null;
+    var plugin_filtered = false;
     if (referenced != null) if (owners) |o| {
         var ks: std.StringHashMapUnmanaged(void) = .empty;
         var oit = o.iterator();
         while (oit.next()) |e| {
-            if (keepsShardKey(e.key_ptr.*, opts)) try ks.put(scan_arena.allocator(), e.value_ptr.*, {});
+            if (keepsShardKey(e.key_ptr.*, opts, &plugin_filtered)) try ks.put(scan_arena.allocator(), e.value_ptr.*, {});
         }
         kept_shards = ks;
     };
@@ -260,7 +261,7 @@ pub fn loadWeightsFromOpenDir(io: std.Io, allocator: std.mem.Allocator, dir: std
             shard_opts.owners = o;
             shard_opts.carriers = &carriers;
         }
-        try loadSafetensorsFile(allocator, &weights, path, s, shard_opts);
+        try loadShard(allocator, &weights, path, s, shard_opts, &plugin_filtered);
         file_count += 1;
     }
     // A ModelOpt index may name shards in a subdirectory (NVIDIA's `tensors/`); the scan above sees the root only.
@@ -276,7 +277,7 @@ pub fn loadWeightsFromOpenDir(io: std.Io, allocator: std.mem.Allocator, dir: std
             shard_opts.shard = name.*;
             shard_opts.nocache = uncached;
             if (owners) |_| shard_opts.carriers = &carriers;
-            try loadSafetensorsFile(allocator, &weights, path, s, shard_opts);
+            try loadShard(allocator, &weights, path, s, shard_opts, &plugin_filtered);
             file_count += 1;
         }
     };
@@ -289,7 +290,7 @@ pub fn loadWeightsFromOpenDir(io: std.Io, allocator: std.mem.Allocator, dir: std
     // weight looked up) + `unreachable`, pointing at the model arch instead of
     // the download. Fail here with an actionable message, mirroring the
     // tokenizer path's "incomplete download?" hint (see main.zig).
-    if (weights.count() == 0) {
+    if (weights.count() == 0 and !plugin_filtered) {
         log.err("no usable weights loaded from {s} ({d} *.safetensors file(s) found) — the checkpoint looks like an incomplete download (config/tokenizer present, weight shards missing). Re-download the model (e.g. `mlx-serve pull <model>`) or delete the dir and re-fetch.\n", .{ model_dir, file_count });
         return error.NoWeightFiles;
     }
@@ -433,6 +434,11 @@ pub fn loadSafetensorsFile(
     s: mlx.mlx_stream,
     opts: LoadOpts,
 ) !void {
+    var plugin_filtered = false;
+    try loadShard(allocator, weights, path, s, opts, &plugin_filtered);
+}
+
+fn loadShard(allocator: std.mem.Allocator, weights: *Weights, path: [*:0]const u8, s: mlx.mlx_stream, opts: LoadOpts, plugin_filtered: *bool) !void {
     var tensor_map = mlx.mlx_map_string_to_array_new();
     defer _ = mlx.mlx_map_string_to_array_free(tensor_map);
 
@@ -501,7 +507,7 @@ pub fn loadSafetensorsFile(
             _ = mlx.mlx_array_free(value);
             continue;
         }
-        if (!keepsShardKey(key_str, opts)) {
+        if (!keepsShardKey(key_str, opts, plugin_filtered)) {
             _ = mlx.mlx_array_free(value);
             continue;
         }
@@ -627,11 +633,14 @@ pub fn qwen4NormNeedsFold(key: []const u8) bool {
     return false;
 }
 
-fn keepsShardKey(key: []const u8, opts: LoadOpts) bool {
+fn keepsShardKey(key: []const u8, opts: LoadOpts, plugin_filtered: *bool) bool {
     if (!keepsTensor(key, opts)) return false;
     if (opts.skip) |skip| if (skip(key)) return false;
-    if (opts.keep_key) |kk| if (!kk.keep(kk.ctx, key)) return false;
     if (opts.dsv41 and dsv41DropsKey(key, opts.vision)) return false;
+    if (opts.keep_key) |kk| if (!kk.keep(kk.ctx, key)) {
+        plugin_filtered.* = true;
+        return false;
+    };
     return true;
 }
 

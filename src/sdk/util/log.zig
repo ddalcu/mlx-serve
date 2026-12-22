@@ -15,6 +15,8 @@ const std = @import("std");
 const os_mutex = @import("os_mutex.zig");
 const crt = @import("crt.zig");
 const rtfmt = @import("rtfmt.zig");
+const env = @import("../../env.zig");
+const shared = @import("shared.zig");
 const builtin = @import("builtin");
 
 pub const Level = enum {
@@ -60,8 +62,13 @@ const SinksState = struct {
     ///
     /// Flip it locally (see the file-sink test) when a test must assert on logging.
     stderr_enabled: bool = !builtin.is_test,
+    /// Resolved on first use: stderr is a terminal and NO_COLOR is unset.
+    color: ?bool = null,
+    /// Resolved on first use: `MLX_SERVE_DIAG=log-trace`.
+    trace: ?bool = null,
+    request_counter: std.atomic.Value(u64) = .init(0),
 };
-pub const sinks_shared = @import("shared.zig").Shared(SinksState, "log_state", .{}, @This());
+pub const sinks_shared = shared.Shared(SinksState, "log_state", .{}, @This());
 inline fn sinks() *SinksState {
     return sinks_shared.get();
 }
@@ -72,6 +79,57 @@ pub fn setLevel(level: Level) void {
 
 pub fn isDebug() bool {
     return @backingInt(sinks().current_level) >= @backingInt(Level.debug);
+}
+
+// ── Request scope ──
+
+pub const Scope = struct {
+    /// 0: no request, no `#id` on the line.
+    id: u64 = 0,
+    /// A polling route: its debug lines are written under `log-trace` only.
+    quiet: bool = false,
+};
+pub const scope_tls = shared.SharedThreadLocal(Scope, "log_scope", .{}, @This());
+
+/// Stamp this thread's lines with `id` until `endRequest`.
+pub fn beginRequest(id: u64, quiet: bool) Scope {
+    const prev = scope_tls.get().*;
+    scope_tls.get().* = .{ .id = id, .quiet = quiet };
+    return prev;
+}
+
+pub fn endRequest(prev: Scope) void {
+    scope_tls.get().* = prev;
+}
+
+pub fn requestId() u64 {
+    return scope_tls.get().id;
+}
+
+pub fn nextRequestId() u64 {
+    return sinks().request_counter.fetchAdd(1, .monotonic) + 1;
+}
+
+fn traceOn() bool {
+    return sinks().trace orelse {
+        const on = env.on(.LOG_TRACE);
+        sinks().trace = on;
+        return on;
+    };
+}
+
+/// null re-reads the environment.
+pub fn setTrace(on: ?bool) void {
+    sinks().trace = on;
+}
+
+fn colorOn() bool {
+    return sinks().color orelse {
+        // A Windows console needs VT mode turned on first, so it stays plain.
+        const on = builtin.os.tag != .windows and std.c.isatty(2) != 0 and env.get(.NO_COLOR) == null;
+        sinks().color = on;
+        return on;
+    };
 }
 
 // ── File sink ──
@@ -212,63 +270,123 @@ pub fn enableStderr() void {
     sinks().stderr_enabled = true;
 }
 
+/// Where the parts of a line's prefix end, for the terminal colors.
+const Prefix = struct { time: usize, level: usize, id: usize };
+
+fn writePrefix(w: *std.Io.Writer, level: Level) Prefix {
+    const t = crt.wallClock();
+    w.print("{d:0>2}:{d:0>2}:{d:0>2}.{d:0>3} ", .{ t.hour, t.minute, t.second, t.ms }) catch {};
+    const time = w.end;
+    w.writeAll(switch (level) {
+        .err => "ERROR ",
+        .warn => "WARN  ",
+        .info => "INFO  ",
+        .debug => "DEBUG ",
+    }) catch {};
+    const lvl = w.end;
+    const id = requestId();
+    if (id != 0) w.print("#{d} ", .{id}) catch {};
+    return .{ .time = time, .level = lvl, .id = w.end };
+}
+
 /// Format once, fan out to stderr and (when open) the file. A format `rtfmt` accepts is walked at run time, so a
 /// call site costs its packed arguments, not its own instance of the formatter.
-fn emit(comptime fmt: []const u8, args: anytype) void {
+fn emit(level: Level, comptime fmt: []const u8, args: anytype) void {
     if (!sinks().stderr_enabled and !@atomicLoad(bool, &sinks().sink_active, .acquire)) return;
+    // Blank lines a format opens with go before the prefix, not after it.
+    const lead = comptime blk: {
+        var n: usize = 0;
+        while (n < fmt.len and fmt[n] == '\n') n += 1;
+        break :blk n;
+    };
+    const body = fmt[lead..];
     var buf: [line_buf_len]u8 = undefined;
     // Format into everything but the marker's reserved tail, so an overlong line stays ONE `write(2)`: two writes
     // could interleave with another thread's line between them.
     var w = std.Io.Writer.fixed(buf[0 .. buf.len - truncation_marker.len]);
-    const whole = if (comptime rtfmt.supported(fmt, @TypeOf(args))) blk: {
+    w.writeAll(fmt[0..lead]) catch {};
+    var prefix = writePrefix(&w, level);
+    prefix.time += lead;
+    const whole = if (comptime rtfmt.supported(body, @TypeOf(args))) blk: {
         const packed_args = rtfmt.pack(args);
-        break :blk if (rtfmt.print(&w, fmt, &packed_args)) |_| true else |_| false;
-    } else if (w.print(fmt, args)) |_| true else |_| false;
-    writeLine(&buf, w.buffered().len, whole);
+        break :blk if (rtfmt.print(&w, body, &packed_args)) |_| true else |_| false;
+    } else if (w.print(body, args)) |_| true else |_| false;
+    var len = w.end;
+    if (!whole) {
+        @memcpy(buf[len..][0..truncation_marker.len], truncation_marker);
+        len += truncation_marker.len;
+    } else if (buf[len - 1] != '\n') {
+        buf[len] = '\n';
+        len += 1;
+    }
+    if (sinks().stderr_enabled) writeStderr(level, buf[0..len], lead, prefix);
+    if (@atomicLoad(bool, &sinks().sink_active, .acquire)) writeToSink(buf[0..len]);
 }
 
-fn writeLine(buf: *[line_buf_len]u8, len: usize, whole: bool) void {
-    var n = len;
-    if (!whole) {
-        @memcpy(buf[n..][0..truncation_marker.len], truncation_marker);
-        n += truncation_marker.len;
-    }
-    if (sinks().stderr_enabled) std.debug.print("{s}", .{buf[0..n]});
-    if (@atomicLoad(bool, &sinks().sink_active, .acquire)) writeToSink(buf[0..n]);
+fn writeStderr(level: Level, line: []const u8, lead: usize, p: Prefix) void {
+    if (!colorOn()) return std.debug.print("{s}", .{line});
+    const hue = switch (level) {
+        .err => "\x1b[31m",
+        .warn => "\x1b[33m",
+        .info => "\x1b[32m",
+        .debug => "\x1b[2m",
+    };
+    std.debug.print("{s}\x1b[2m{s}\x1b[0m{s}{s}\x1b[0m\x1b[36m{s}\x1b[0m{s}{s}\x1b[0m", .{
+        line[0..lead],                                  line[lead..p.time],
+        hue,                                            line[p.time..p.level],
+        line[p.level..p.id],                            if (level == .err or level == .warn) hue else "",
+        line[p.id..],
+    });
+}
+
+fn passes(level: Level) bool {
+    if (@backingInt(sinks().current_level) < @backingInt(level)) return false;
+    return level != .debug or !scope_tls.get().quiet or traceOn();
 }
 
 pub fn info(comptime fmt: []const u8, args: anytype) void {
-    if (@backingInt(sinks().current_level) >= @backingInt(Level.info)) {
-        emit(fmt, args);
-    }
+    if (passes(.info)) emit(.info, fmt, args);
 }
 
 pub fn warn(comptime fmt: []const u8, args: anytype) void {
-    if (@backingInt(sinks().current_level) >= @backingInt(Level.warn)) {
-        emit(fmt, args);
-    }
+    if (passes(.warn)) emit(.warn, fmt, args);
 }
 
 pub fn err(comptime fmt: []const u8, args: anytype) void {
-    if (@backingInt(sinks().current_level) >= @backingInt(Level.err)) {
-        emit(fmt, args);
-    }
+    if (passes(.err)) emit(.err, fmt, args);
 }
 
 pub fn debug(comptime fmt: []const u8, args: anytype) void {
-    if (@backingInt(sinks().current_level) >= @backingInt(Level.debug)) {
-        emit(fmt, args);
-    }
+    if (passes(.debug)) emit(.debug, fmt, args);
 }
+
+/// Debug lines too many to read by default (stream chunks): `--log-level debug` plus `MLX_SERVE_DIAG=log-trace`.
+pub fn trace(comptime fmt: []const u8, args: anytype) void {
+    if (isDebug() and traceOn()) emit(.debug, fmt, args);
+}
+
+/// A streamed reply collected for one debug line when it ends.
+pub const ReplyTap = struct {
+    buf: std.ArrayList(u8) = .empty,
+
+    pub fn add(self: *ReplyTap, gpa: std.mem.Allocator, text: []const u8) void {
+        if (isDebug()) self.buf.appendSlice(gpa, text) catch {};
+    }
+
+    pub fn flush(self: *ReplyTap, gpa: std.mem.Allocator) void {
+        if (self.buf.items.len > 0) debug("  reply ({d}b): {s}\n", .{ self.buf.items.len, self.buf.items });
+        self.buf.deinit(gpa);
+    }
+};
 
 /// Would a line at `level` be written? Ask first when the arguments are costly to build.
 pub fn enabled(level: Level) bool {
-    return @backingInt(sinks().current_level) >= @backingInt(level);
+    return passes(level);
 }
 
 /// `info`/`debug`/`warn` with the level chosen at runtime.
 pub fn atLevel(level: Level, comptime fmt: []const u8, args: anytype) void {
-    if (enabled(level)) emit(fmt, args);
+    if (passes(level)) emit(level, fmt, args);
 }
 
 /// Copy up to `dst.len` bytes of `src` for a single-line log preview without splitting a trailing
@@ -504,4 +622,80 @@ test "sanitizePreview strips NUL, ANSI escapes, C0/C1 controls, and respects UTF
     try testing.expectEqualStrings("a?", sanitizePreview(&exact, "a\xc2\x9b"));
     var emoji_cut: [3]u8 = undefined;
     try testing.expectEqualStrings("a", sanitizePreview(&emoji_cut, "a\xf0\x9f\x98\x80"));
+}
+
+/// Runs `body` against a fresh file sink at `level` and returns what it wrote.
+fn capture(level: Level, comptime body: fn () void) ![]u8 {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var root: [512]u8 = undefined;
+    var path: [600]u8 = undefined;
+    const p = try std.fmt.bufPrint(&path, "{s}/c.log", .{root[0..try tmp.dir.realPath(io, &root)]});
+    const before = sinks().current_level;
+    defer setLevel(before);
+    setLevel(level);
+    try openFile(p, 0);
+    defer closeFile();
+    body();
+    return tmp.dir.readFileAlloc(io, "c.log", testing.allocator, .limited(1 << 16));
+}
+
+test "every line starts with a time and a level, and carries the request id while one is set" {
+    const out = try capture(.info, struct {
+        fn f() void {
+            info("plain\n", .{});
+            const scope = beginRequest(7, false);
+            defer endRequest(scope);
+            warn("\nof a request", .{});
+        }
+    }.f);
+    defer testing.allocator.free(out);
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    const first = lines.next().?;
+    try testing.expect(first[2] == ':' and first[5] == ':' and first[8] == '.');
+    try testing.expectEqualStrings(" INFO  plain", first[12..]);
+    try testing.expectEqualStrings("", lines.next().?);
+    try testing.expectEqualStrings(" WARN  #7 of a request", lines.next().?[12..]);
+}
+
+test "a polling request drops its debug lines and keeps its warnings; trace brings them back" {
+    const body = struct {
+        fn f() void {
+            const scope = beginRequest(0, true);
+            defer endRequest(scope);
+            debug("poll\n", .{});
+            trace("chunk\n", .{});
+            warn("bad\n", .{});
+        }
+    }.f;
+    setTrace(false);
+    defer setTrace(null);
+    const quiet = try capture(.debug, body);
+    defer testing.allocator.free(quiet);
+    try testing.expect(std.mem.indexOf(u8, quiet, "poll") == null);
+    try testing.expect(std.mem.indexOf(u8, quiet, "chunk") == null);
+    try testing.expect(std.mem.indexOf(u8, quiet, "bad") != null);
+    setTrace(true);
+    const loud = try capture(.debug, body);
+    defer testing.allocator.free(loud);
+    try testing.expect(std.mem.indexOf(u8, loud, "poll") != null);
+    try testing.expect(std.mem.indexOf(u8, loud, "chunk") != null);
+}
+
+test "ReplyTap writes the assembled reply once, at debug only" {
+    const body = struct {
+        fn f() void {
+            var tap: ReplyTap = .{};
+            defer tap.flush(testing.allocator);
+            tap.add(testing.allocator, "Hel");
+            tap.add(testing.allocator, "lo");
+        }
+    }.f;
+    const at_debug = try capture(.debug, body);
+    defer testing.allocator.free(at_debug);
+    try testing.expect(std.mem.indexOf(u8, at_debug, "reply (5b): Hello") != null);
+    const at_info = try capture(.info, body);
+    defer testing.allocator.free(at_info);
+    try testing.expectEqual(@as(usize, 0), at_info.len);
 }

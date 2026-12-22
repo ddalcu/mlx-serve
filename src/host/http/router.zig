@@ -243,6 +243,9 @@ pub fn handleConnection(
     // carries its model in a multipart FIELD, which only the content-type's
     // boundary lets us find (`parseModelFromRequest`).
     const request_content_type = findHeaderValue(request[0..header_end_pos], "content-type") orelse "";
+    const polling = @import("respond.zig").isPollingRoute(method, path);
+    const scope = log.beginRequest(if (polling) 0 else log.nextRequestId(), polling);
+    defer log.endRequest(scope);
     logHttpRequest(method, logSafePath(raw_path), logSafeBody(method, path, request_content_type, request_body));
     if (!isRoute(path, "/v1/cache/import") and multipart.boundaryFromContentType(request_content_type) == null and jsonNestingDepth(request_body) > MAX_JSON_DEPTH) {
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request JSON nests deeper than 4096 levels", 400);
@@ -314,18 +317,15 @@ pub fn handleConnection(
     //    of the Responses API are pure registry/store reads — no model
     //    needed.
     if (std.mem.eql(u8, method, "HEAD") and isRoute(path, "/")) {
-        log.debug("HEAD / -> 200\n", .{});
         try sendResponse(stream, "200 OK", "text/plain", "");
         return;
     }
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/health")) {
         const reply = healthReply(mlx.gpuContextLost(), startup_work.pending());
-        log.debug("GET  /health -> {s}\n", .{reply.status});
         try sendResponse(stream, reply.status, "application/json", reply.body);
         return;
     }
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/openapi.json")) {
-        log.debug("GET  /openapi.json -> 200\n", .{});
         const body = try openapi_api.renderJson(allocator);
         defer allocator.free(body);
         try sendResponseQuiet(stream, "200 OK", "application/json", body);
@@ -339,7 +339,6 @@ pub fn handleConnection(
     // root — the first page a person opens. Everything it renders from
     // the model it now fetches from /v1/models + /props client-side.
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/")) {
-        log.debug("GET  / -> 200 (console)\n", .{});
         try handleStatusPage(stream);
         return;
     }
@@ -375,12 +374,10 @@ pub fn handleConnection(
         return;
     }
     if (std.mem.eql(u8, method, "OPTIONS")) {
-        log.debug("OPTIONS {s} -> 204\n", .{path});
         try sendResponse(stream, "204 No Content", "text/plain", "");
         return;
     }
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/v1/models")) {
-        log.debug("GET  /v1/models -> 200\n", .{});
         // A keyless LAN peer sees only shared models and never the remote
         // stubs (a mirrored entry would invite multi-hop loops). Peer
         // discovery fetches self-identify with the X-MLX-LAN marker and get
@@ -416,7 +413,6 @@ pub fn handleConnection(
         // Phase E: explicit cold-load. Keep strict semantics — unknown ids
         // get a 404 here even though the main dispatch path below falls
         // back to default for SDK compatibility.
-        log.debug("POST /v1/load-model -> 200\n", .{});
         try handleLoadModelStrict(allocator, stream, request_body);
         return;
     }
@@ -433,7 +429,6 @@ pub fn handleConnection(
     if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/unload-model")) {
         // Free a model's resident GPU state (the app's load→generate→unload
         // default). The stub stays registered so it can reload. Idempotent.
-        log.debug("POST /v1/unload-model -> 200\n", .{});
         try handleUnloadModelStrict(allocator, stream, request_body);
         return;
     }
@@ -508,10 +503,8 @@ pub fn handleConnection(
     var query_model_buf: [512]u8 = undefined;
     // The proxies splice over the value as written, so they also get the raw slice.
     const body_model = if (isRoute(path, "/v1/cache/import")) null else parseModelFromRequest(request_body, request_content_type);
-    var requested_model_id = lan_mod.unescapeJsonSlashes(
-        &model_id_buf,
-        body_model orelse queryModel(&query_model_buf, raw_path) orelse "",
-    );
+    const query_model = if (body_model == null) queryModel(&query_model_buf, raw_path) else null;
+    var requested_model_id = lan_mod.unescapeJsonSlashes(&model_id_buf, body_model orelse query_model orelse "");
     // ── LAN-discovered remote model (`<id>@<peer>`) → proxy the request to
     //    its host byte-for-byte, model field rewritten to the bare id.
     //    Any DIRECT client may initiate the hop (loopback app, the
@@ -640,6 +633,17 @@ pub fn handleConnection(
             return;
         }
     }
+    if (isRoute(path, "/v1/audio/conversation")) {
+        if (!std.mem.eql(u8, method, "GET") or !ws_mod.isUpgrade(request[0..header_end_pos]))
+            return sendBadRequest(allocator, stream, path, "Use a WebSocket upgrade for live microphone audio");
+        if (stream.fallback_from != null or query_model == null or requested_model_id.len == 0)
+            return sendBadRequest(allocator, stream, path, "Specify a registered recognition model with ?model=");
+        if (http_server.shutdown_requested.load(.acquire))
+            return sendAdmissionError(allocator, stream, path, 503, "server_shutting_down", "The server is shutting down.");
+        const lang = if (queryParamValue(raw_path, "language")) |code| @import("../api/audio/transcription.zig").languageName(code) orelse
+            return sendBadRequest(allocator, stream, path, "Unsupported recognition language") else null;
+        return @import("../api/audio/conversation.zig").handle(stream, request[0..header_end_pos], scheduler, requested_model_id, lang);
+    }
     const status_read = isStatusRoute(method, path);
     if (!status_read and requested_model_id.len == 0)
         return sendEnsureLoadedError(allocator, stream, scheduler, requested_model_id, error.NoDefaultModel);
@@ -685,7 +689,6 @@ pub fn handleConnection(
     const text_gen_reject: ?[]const u8 = textGenRejectReason(textGenTargetOf(lm));
 
     if (std.mem.eql(u8, method, "GET") and isRoute(path, "/props")) {
-        log.debug("GET  /props -> 200\n", .{});
         try handleProps(allocator, stream, lm);
     } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/chat/completions")) {
         if (text_gen_reject) |reason| {
@@ -854,8 +857,8 @@ fn isTextGenRoute(method: []const u8, path: []const u8) bool {
         for (routes) |r| if (std.mem.eql(u8, path, r)) return true;
         return false;
     }
-    // WebSocket upgrade handshake for /v1/responses.
-    return std.mem.eql(u8, method, "GET") and isRoute(path, "/v1/responses");
+    // WebSocket upgrades that submit text generation or transcription work.
+    return std.mem.eql(u8, method, "GET") and (isRoute(path, "/v1/responses") or isRoute(path, "/v1/audio/conversation"));
 }
 
 /// Is the model `id` names (the default for "") resident right now?
@@ -1042,6 +1045,7 @@ test "isTextGenRoute covers exactly the guarded surfaces" {
     try std.testing.expect(isTextGenRoute("GET", "/v1/responses")); // WS upgrade
     // Transcription decodes text on the LM trunk: a media model is refused before it loads.
     try std.testing.expect(isTextGenRoute("POST", "/v1/audio/transcriptions"));
+    try std.testing.expect(isTextGenRoute("GET", "/v1/audio/conversation"));
     // Media + embedding routes must NOT be gated — they serve these models.
     try std.testing.expect(!isTextGenRoute("POST", "/v1/images/generations"));
     try std.testing.expect(!isTextGenRoute("POST", "/v1/audio/speech"));
@@ -1831,6 +1835,7 @@ test {
     _ = @import("../api/anthropic.zig");
     _ = @import("../api/anthropic_stream.zig");
     _ = @import("../api/audio.zig");
+    _ = @import("../api/audio/activity.zig");
     _ = @import("../api/chat_completions.zig");
     _ = @import("../api/cache_transfer.zig");
     _ = @import("../api/cache_rdma.zig");

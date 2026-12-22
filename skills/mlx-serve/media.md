@@ -133,6 +133,14 @@ Response: raw `audio/wav` bytes (44.1 kHz stereo) or SSE. About a second per
 clip, so a game can generate variations up front (several seeds of one prompt)
 and pick at random at play time.
 
+## Live microphone: WebSocket `/v1/audio/conversation`
+
+For voice apps: `ws://.../v1/audio/conversation?model=<a transcription model>&language=en`. Wait for
+`{"type":"ready"}`, then send 20 ms binary frames of 16 kHz PCM16 (320 mic samples, or 320 interleaved
+mic + playback pairs for echo removal). Events: `speech.started` (`turn`, `interrupt`: stop your reply),
+`transcript.partial`, `speech.stopped`, `transcript.final`. Send `{"type":"response.start","turn":N}` before
+playing a reply and `response.stop` after; `{"type":"commit"}` ends a turn early. Chat and speech are your calls.
+
 ## Speech to text: `POST /v1/audio/transcriptions`
 
 Qwen3-ASR, in OpenAI's multipart form (the OpenAI SDK's transcription call works):

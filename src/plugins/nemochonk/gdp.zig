@@ -144,30 +144,19 @@ pub fn forward(
         else
             try sc.zeros(&.{ 1, h, dv, dk }, .float32);
 
-        const rec: kernels.GdpResult = if (!capture_verify) blk: {
-            // Fused zero-copy Conv1d+SiLU+L2Norm (reads `qkv_row` strided; skips concat / 3x FP32 buffers)
-            // + pre-normalized recurrence (blocked-SRAM prefill for T >= 16, fast decode for T < 16).
-            const conv = try kernels.gdpConvSiluL2(sc, prev_conv, qkv_row, w.conv_w_f32, h, dk, dv, khh);
-            if (!ops.set_state(cache, layer, .conv, .{ .ctx = conv.new_conv.ctx }).isOk()) return error.CacheOpFailed;
-            break :blk try kernels.gdpHouseholderPrefill(sc, conv.q_hat, conv.k_hat, conv.v_act, g_row, beta_row, state_in);
-        } else blk: {
-            // Verify path (`Mode.verify`): also records `.conv_input` and `.state_seq` for partial-accept rollback.
+        // Fused zero-copy Conv1d+SiLU+L2Norm (reads `qkv_row` strided; skips 3x FP32 conv buffers).
+        const conv = try kernels.gdpConvSiluL2(sc, prev_conv, qkv_row, w.conv_w_f32, h, dk, dv, khh);
+
+        const rec: kernels.GdpResult = if (!capture_verify)
+            try kernels.gdpHouseholderPrefill(sc, conv.q_hat, conv.k_hat, conv.v_act, g_row, beta_row, state_in)
+        else blk: {
+            // Verify path (`Mode.verify`): build BF16 `.conv_input` BEFORE replacing `.conv` (which frees `prev_conv`).
             const qkv = if (w.in_proj.w.ctx != null) try sc.slice(qkv_row, 2, 0, conv_dim) else qkv_row;
             const conv_in = try sc.concat(&.{ prev_conv, qkv }, 1);
-            const new_conv = try sc.slice(conv_in, 1, t, t + k_w - 1);
-            if (!ops.set_state(cache, layer, .conv, .{ .ctx = new_conv.ctx }).isOk()) return error.CacheOpFailed;
             if (!ops.set_state(cache, layer, .conv_input, .{ .ctx = conv_in.ctx }).isOk()) return error.CacheOpFailed;
-
-            const conv_in_f32 = if (mlx.mlx_array_dtype(conv_in) == .float32) conv_in else try sc.astype(conv_in, .float32);
-            var conv_raw = mlx.mlx_array_new();
-            const conv_y = try sc.res(mlx.mlx_conv1d(&conv_raw, conv_in_f32, w.conv_w_f32, 1, 0, 1, conv_dim, sc.s), &conv_raw);
-            const conv_act = try sc.silu(conv_y);
-
-            const q_c = try sc.reshape(try sc.slice(conv_act, 2, 0, q_dim), &.{ 1, t, h, dk });
-            const k_c = try sc.reshape(try sc.slice(conv_act, 2, q_dim, q_dim + k_dim), &.{ 1, t, h, khh, dk });
-            const v_c = try sc.reshape(try sc.slice(conv_act, 2, q_dim + k_dim, conv_dim), &.{ 1, t, h, khh, dv });
-            break :blk try kernels.gdpHouseholder(sc, q_c, k_c, v_c, g_row, beta_row, state_in, true);
+            break :blk try kernels.gdpHouseholderPrenormSeq(sc, conv.q_hat, conv.k_hat, conv.v_act, g_row, beta_row, state_in);
         };
+        if (!ops.set_state(cache, layer, .conv, .{ .ctx = conv.new_conv.ctx }).isOk()) return error.CacheOpFailed;
         if (!ops.set_state(cache, layer, .ssm, .{ .ctx = rec.state.ctx }).isOk()) return error.CacheOpFailed;
         if (capture_verify) {
             if (!ops.set_state(cache, layer, .state_seq, .{ .ctx = rec.state_seq.ctx }).isOk()) return error.CacheOpFailed;

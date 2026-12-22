@@ -171,7 +171,8 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `batches_prefill` | `bool` | `false` | Several slots' one-chunk prompts forward as one group (`ModelTable.forward_group`): the engine's batched prefill (`batched/prefill_rows.zig`) hands the plugin every member's prompt span in one call, and the plugin runs them as it likes (a batched trunk over the group). A prompt alone forwards as usual. |
 | `glp` | `bool` | `false` | The load applies its model dir's GLP control vector (`--glp` or the saved one, `sdk/weights/glp.zig` `launchFor`) at its hook site (`residual_stream_post_layer` or `hc_fold_pre_engram`) and fails when it does not fit, and steers only a forward that asks (`Forward.steered`). Without it the host refuses a model that has a vector armed, by name, before reading a weight. |
 | `dflash_whole_block` | `bool` | `false` | With `dflash_policy` and a DFlash2 assistant (a v1 block drafter keeps the fixed block): a round that drafts verifies the whole block (a dense target's rows cost next to nothing on a wide verify lane) and takes a context copy only as a quoted span, so the policy only decides whether to draft. |
-| `_` | `u25` | `0` |  |
+| `tensor_batched` | `bool` | `false` | On a tensor group, opt in alongside `batches_decode` to interleaved text requests and `Mode.batched_rows`. See `DistHooks` for the per-rank contract. Older plugins keep one live request. |
+| `_` | `u24` | `0` |  |
 
 ### `ThinkingDefault` (enum(u8))
 
@@ -607,7 +608,7 @@ One forward. `tokens` holds `rows` tokens per slot, slot after slot; `slots`, `p
 | `want_hidden` | `bool` | `false` |  |
 | `rows` | `u32` |  |  |
 | `tokens` | `Span(u32)` |  |  |
-| `slots` | `Span(u32)` | `.{}` |  |
+| `slots` | `Span(u32)` | `.{}` | With `tensor_batched`, every rank gets the same ordered generations, including on interleaved singleton forwards. In `batched_rows` decode, `rows` is one. Process `tokens[i]` at `positions[i]` with `caches[i]` for `slots[i]`. Positions can differ. Keep that order through every collective and output row. Only rank zero samples. |
 | `positions` | `Span(u32)` | `.{}` |  |
 | `caches` | `Span(Handle)` | `.{}` |  |
 | `capture_layers` | `Span(u32)` | `.{}` | Layers whose hidden rows the forward publishes (DFlash); filled into `ForwardOut.captured`. |
@@ -1078,6 +1079,8 @@ Collective operations handed to a `ModelTable.dist` plugin loaded on a `--dist t
 
 ### `DistHooks` (extern struct)
 
+For batched text decode under `--dist tensor`, supply `ModelTable.dist`, return true from `supports_tensor` for the group size and set both `Caps.batches_decode` and `Caps.tensor_batched` on every rank. Streamed weights stay single-flight. For plugin-owned decode state also declare `Caps.slot_state` and implement `ModelTable.release_slot`.  Rank zero admits up to `--max-concurrent` requests (one with `--no-batched-decode`). Each starts at position zero. The host calls `ModelTable.forward` on every rank with the same mode, tokens, slots and positions. It can switch between singletons and batches. Follow `Forward.slots` order and use `LoadCtx.dist` for matching collectives. Return logits or a hidden result that depends on the last collective so the host can evaluate it before the next step. This protocol covers plain text prefill and decode. Prompt resume and speculative verification stay off.
+
 | Field | Type | Default | |
 |---|---|---|---|
 | `size` | `u32` | `@sizeOf(DistHooks)` |  |
@@ -1104,7 +1107,7 @@ A layer projection the engine reads beside the forward (`WeightHooks.layer_weigh
 |---|---|---|---|
 | `size` | `u32` | `@sizeOf(WeightHooks)` |  |
 | `transform` | `?*const fn (m: *anyopaque) callconv(.c) Verdict` | `null` | After the weights load: folds, narrows, residents. |
-| `keep_key` | `?*const fn (p: *const Parsed, key: Str) callconv(.c) bool` | `null` | Whether the loader keeps tensor `key`; null = all. |
+| `keep_key` | `?*const fn (p: *const Parsed, key: Str) callconv(.c) bool` | `null` | Whether the loader keeps tensor `key` (null keeps all). A plugin that reads its own weights may return false for every key. |
 | `layer_weight` | `?*const fn (m: *anyopaque, layer: u32, which: LayerWeight, out: *quant.Weight) callconv(.c) Verdict` | `null` | Layer `layer`'s projection `which` as loaded (borrowed until `unload`); refused where the layer has none. |
 | `resident_bytes` | `?*const fn (p: *const Parsed, model_dir: Str, settings_json: Str, shards: u64, out: *u64) callconv(.c) Verdict` | `null` | The bytes a load of the pack at `model_dir` holds resident, from `shards` (the safetensors bytes its index names) and the load's `settings_json` (`LoadCtx.settings_json`); null = `shards`. |
 
@@ -1125,7 +1128,7 @@ A model plugin's table, exported as `exportName(name, version)`. `claims` and `p
 | `unload` | `*const fn (m: *anyopaque) callconv(.c) void` |  |  |
 | `forward` | `*const fn (m: *anyopaque, f: *const Forward, out: *ForwardOut) callconv(.c) Verdict` |  | A mode the model does not declare is refused `unsupported`. |
 | `forward_settle` | `?*const fn (m: *anyopaque, slots: Span(u32), how: Settle, tokens: *const Span(u32)) callconv(.c) Verdict` | `null` | Settles what `slots` were left owed: `.flush` reads the tokens off the device once for every slot, or takes `tokens` (one slot's rows, already read); `.discard` drops it (the forward is abandoned). `tokens` by pointer: a trailing by-value span past the argument registers miscompiles on x86_64 (LLVM byval). |
-| `release_slot` | `?*const fn (m: *anyopaque, slot: u32) callconv(.c) void` | `null` | A slot id the engine handed in `Forward.slots` is gone: per-slot state the plugin keeps for it is freed. |
+| `release_slot` | `?*const fn (m: *anyopaque, slot: u32) callconv(.c) void` | `null` | A slot id the engine handed in `Forward.slots` is gone: per-slot state the plugin keeps for it is freed. With `tensor_batched` the host owns a separate KV and recurrent cache per live generation on each rank. Key additional state by generation. The host calls this hook on every participating rank at completion or cancellation, before reusing capacity for a new generation. |
 | `activate_slot` | `?*const fn (m: *anyopaque, slot: u32) callconv(.c) Verdict` | `null` | Engine code is about to drive the model's module directly for `slot` (a native draft round, `Caps.slot_state`): its state becomes the module's current one. |
 | `cache` | `*const CacheHooks` |  |  |
 | `spec` | `?*const SpecHooks` | `null` |  |

@@ -514,13 +514,15 @@ final class MediaBundleTests: XCTestCase {
         XCTAssertEqual(b.primaryRepo, "ddalcu/Kokoro-82M-MLX-Serve")
     }
 
-    /// Class guard: the `.audio` slot hosts three architectures with different
-    /// repo shapes, and `isMing` and `supportsCloning` are the discriminators.
-    /// Another audio backend must not silently inherit the wrong bundle.
+    /// Each speech backend has its own required files.
     func testAudioBundleDispatchFollowsTheDeclaredCapability() {
         for p in AudioModelPreset.allIncludingVoiceOnly {
             let m = p.bundle.components[0].readyMarkers
-            if p.isMing {
+            if p.id == AudioModelPreset.phonon31M.id {
+                XCTAssertEqual(p.repo, "gradium/phonon-31m-en")
+                XCTAssertEqual(m, ["config.json", "model.safetensors", "tokenizer.json", "default-voice.safetensors"])
+                XCTAssertFalse(p.supportsCloning)
+            } else if p.backend == .ming {
                 XCTAssertTrue(m.contains("campplus.safetensors"), "\(p.id) clones with CAM++")
                 XCTAssertFalse(m.contains("speech_tokenizer"), "\(p.id) has no codec tokenizer: it would never read as ready")
             } else if p.supportsCloning {
@@ -531,18 +533,17 @@ final class MediaBundleTests: XCTestCase {
         }
     }
 
-    /// Kokoro is voice-mode only. `.all` is what the MEDIA panes offer, and
-    /// both AudioGenView's reference-clip control and VideoGenView's "Speak
-    /// text" composer send `ref_audio` — which Kokoro answers with a named 400.
-    /// Keeping it out of `.all` makes that unreachable by construction; a
-    /// future "tidy up the catalog" that re-adds it would only show up as a
-    /// runtime 400 in the Video pane.
-    func testKokoroIsAbsentFromTheMediaGenCatalog() {
-        XCTAssertFalse(AudioModelPreset.all.contains { $0.id == AudioModelPreset.kokoro82M.id })
-        XCTAssertTrue(AudioModelPreset.all.allSatisfy(\.supportsCloning),
-                      "every preset a media pane can pick must accept ref_audio")
-        XCTAssertTrue(AudioModelPreset.allIncludingVoiceOnly.contains { $0.id == AudioModelPreset.kokoro82M.id },
-                      "still downloadable from the model browser")
+    func testVoicePaneAndCloneOnlyPresets() {
+        XCTAssertTrue(AudioModelPreset.all.allSatisfy(\.supportsCloning))
+        let speech = AudioModelPreset.allIncludingVoiceOnly
+        for preset in [AudioModelPreset.kokoro82M, .phonon31M] {
+            XCTAssertTrue(speech.contains(preset))
+            var settings = AudioGenSettings()
+            settings.modelId = preset.id
+            XCTAssertEqual(settings.resolvedModel, preset)
+            XCTAssertFalse(VoiceGenInputs.showsReference(preset))
+            XCTAssertFalse(preset.capabilityLabel.contains("cloning"))
+        }
     }
 
     /// The readiness contract the download bar reads, against a real temp dir:
