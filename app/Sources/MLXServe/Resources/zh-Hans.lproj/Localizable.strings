@@ -2984,3 +2984,13 @@
 "Start the Agent Sandbox." = "启动 Agent 沙盒。";
 "Thinking sound" = "思考提示音";
 "Plays a soft tone while voice mode waits on the model or a tool call." = "语音模式等待模型或工具调用时播放轻柔提示音。";
+"Recall — Persistent Drafting" = "Recall —— 跨会话持久草稿";
+"Enable Recall" = "启用 Recall";
+"Speeds up repeated prompts, code and regenerations across conversations from a saved token record, with identical output." = "基于已保存的词元记录加速跨对话的重复提示词、代码和重新生成，输出完全一致。";
+"Disk: saves every prompt and reply as token IDs in ~/.cache/mlx-serve/recall, up to the size below per tokenizer." = "磁盘：会将所有提示词和回复以词元 ID 形式保存在 ~/.cache/mlx-serve/recall 中，每个分词器最多占用下方设定的空间。";
+"Recall disk size" = "Recall 磁盘空间上限";
+"The most disk space each tokenizer's record may use; the oldest tokens are removed first." = "每个分词器的记录最多可占用的磁盘空间；最旧的词元会先被移除。";
+"Share Recall with network clients" = "与网络客户端共享 Recall";
+"Let requests from other devices or with an API key use the record too; leave off on shared Macs so other clients can't tell by speed whether text was seen before." = "允许来自其他设备或携带 API 密钥的请求也使用该记录；在多人共用的 Mac 上请保持关闭，以免其他客户端通过响应速度推测某段文本是否出现过。";
+"Batched decode" = "批量解码";
+"Generate replies for simultaneous requests together; turn off to answer one at a time for deterministic greedy output and full single-request speculative speed." = "同时处理并发请求的回复生成；关闭后将逐个响应请求，以获得确定性的贪心输出和完整的单请求投机解码速度。";

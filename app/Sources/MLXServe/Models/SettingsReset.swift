@@ -81,6 +81,9 @@ enum SettingsReset {
                 f("enableMTP") { $0.enableMTP = $1.enableMTP },
                 f("mtpDepth") { $0.mtpDepth = $1.mtpDepth },
                 f("enableDSpark") { $0.enableDSpark = $1.enableDSpark },
+                f("enableRecall") { $0.enableRecall = $1.enableRecall },
+                f("recallGiB") { $0.recallGiB = $1.recallGiB },
+                f("recallShared") { $0.recallShared = $1.recallShared },
             ]
 
         case .memory:
@@ -103,6 +106,7 @@ enum SettingsReset {
                 f("tokenizeCacheEntries") { $0.tokenizeCacheEntries = $1.tokenizeCacheEntries },
                 f("prefillChunk") { $0.prefillChunk = $1.prefillChunk },
                 f("maxConcurrent") { $0.maxConcurrent = $1.maxConcurrent },
+                f("batchedDecode") { $0.batchedDecode = $1.batchedDecode },
                 f("decodeAttnQuantChoice") { $0.decodeAttnQuantChoice = $1.decodeAttnQuantChoice },
                 f("enablePrefixCacheDisk") { $0.enablePrefixCacheDisk = $1.enablePrefixCacheDisk },
                 f("prefixCacheDisk") { $0.prefixCacheDisk = $1.prefixCacheDisk },
