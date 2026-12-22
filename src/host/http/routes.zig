@@ -89,6 +89,10 @@ pub const ROUTES = [_]Route{
     .{ .method = .post, .path = "/v1/images/generations", .tag = "Media", .description = "FLUX.2, Krea & Mage-Flow text-to-image · img2img + instruction edit · runtime LoRA · base64 PNG", .request_content_type = "application/json", .streams_sse = true },
     .{ .method = .post, .path = "/v1/images/edits", .tag = "Media", .description = "OpenAI-compatible image editing · multipart form · one or more reference images + an instruction", .request_content_type = "multipart/form-data" },
     .{ .method = .post, .path = "/v1/audio/speech", .tag = "Media", .description = "Qwen3-TTS (zero-shot voice cloning) or Kokoro (54 blendable voices) · WAV", .request_content_type = "application/json", .response_content_type = "audio/wav", .alt_response_content_type = "audio/pcm", .streams_sse = true },
+    .{ .method = .ws, .path = "/v1/audio/conversation", .tag = "Media", .description = "Live microphone · speech boundaries, interruptions and streaming transcripts", .query_params = &.{
+        .{ .name = "model", .description = "Speech recognition model", .required = true },
+        .{ .name = "language", .description = "Recognition language code (auto-detect when omitted)" },
+    } },
     .{ .method = .post, .path = "/v1/audio/transcriptions", .tag = "Media", .description = "Qwen3-ASR speech to text · WAV in, OpenAI form", .request_content_type = "multipart/form-data", .alt_response_content_type = "text/plain" },
     .{ .method = .post, .path = "/v1/audio/music-generations", .tag = "Media", .description = "ACE-Step text-to-music · 48 kHz stereo WAV", .request_content_type = "application/json", .response_content_type = "audio/wav", .streams_sse = true },
     .{ .method = .post, .path = "/v1/audio/sound-generations", .tag = "Media", .description = "Stable Audio 3 text-to-audio · sound effects · 44.1 kHz stereo WAV", .request_content_type = "application/json", .response_content_type = "audio/wav", .streams_sse = true },

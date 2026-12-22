@@ -15,13 +15,28 @@ final class CustomMediaModelsTests: XCTestCase {
                   architecture: arch, capabilities: caps, lanPeer: lan)
     }
 
+    func testLocalPhononPacksAppearOnceAndRestoreTheirOwnBundle() throws {
+        let ids = ["gradium/phonon-40m-en", "gradium/phonon-40m-multilingual"]
+        let models = (ids + [AudioModelPreset.phonon31M.repo]).map {
+            info($0, arch: "gradium_phonon_tts", caps: ["audio"])
+        } + [info(AudioModelPreset.kokoro82M.repo, arch: "kokoro", caps: ["audio"])]
+        XCTAssertEqual(CustomMediaModels.audioPresets(from: models).map(\.id), ids)
+        for id in ids {
+            var settings = AudioGenSettings()
+            settings.modelId = id
+            let preset = settings.resolvedModel(models: models)
+            XCTAssertEqual(preset.repo, id)
+            XCTAssertFalse(preset.supportsCloning)
+            XCTAssertEqual(preset.bundle.primaryRepo, id)
+            XCTAssertEqual(preset.bundle.components[0].readyMarkers, AudioModelPreset.phonon31M.bundle.components[0].readyMarkers)
+            XCTAssertNil(AudioGenRequest.clonableReference(.init(model: preset, text: "hi", refAudioPath: "/tmp/old.wav")))
+        }
+    }
+
     // MARK: - Arch → family mapping
 
     /// Every media arch the server serves maps to the family preset whose
     /// capability declarations describe that backend — and nothing else does.
-    /// Kokoro stays nil: the audio pane's catalog is cloning-capable ONLY
-    /// (`ref_audio` on Kokoro is a named 400), and voice mode names its preset
-    /// directly, so a custom Kokoro must not enter the pane through this door.
     func testEverySupportedMediaArchMapsToItsOwnFamilyPreset() {
         let models = [
             info("me/flux-finetune", arch: "flux2-klein-4b", caps: ["image"]),
@@ -55,10 +70,9 @@ final class CustomMediaModelsTests: XCTestCase {
         // reference fields sent to an fl2va DiT are the 400 class.
         XCTAssertEqual(videos.first { $0.id == "me/h3-requant" }?.supportsReferences, false)
 
-        // Audio pane: cloning-capable TTS only — no Kokoro, no ACE-Step (music
-        // advertises "audio" too, but it answers a different endpoint).
+        // Music and speech both advertise audio and use separate endpoints.
         XCTAssertEqual(CustomMediaModels.audioPresets(from: models).map(\.id),
-                       ["me/ming-requant", "me/tts-finetune"])
+                       ["me/kokoro-custom", "me/ming-requant", "me/tts-finetune"])
         XCTAssertEqual(CustomMediaModels.musicPresets(from: models).map(\.id),
                        ["me/acestep-custom"])
         XCTAssertEqual(CustomMediaModels.meshPresets(from: models).map(\.id),

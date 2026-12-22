@@ -51,6 +51,7 @@ final class AudioClipPlayer: NSObject, ObservableObject, NSSoundDelegate {
     @Published var volume = 0.8 { didSet { sound?.volume = Float(volume) } }
 
     private var sound: NSSound?
+    private var playOnce = false
 
     /// Where the next `play` of `loadedPath` starts: a track restored from the last run.
     private(set) var resumeAt: TimeInterval?
@@ -95,13 +96,15 @@ final class AudioClipPlayer: NSObject, ObservableObject, NSSoundDelegate {
     }
 
     /// Play `path` from the start, replacing whatever is playing.
-    func play(_ path: String) {
+    /// Voice previews play once even when Music has repeat or radio enabled.
+    func play(_ path: String, once: Bool = false) {
         let offset = path == loadedPath ? resumeAt : nil
         stop()
         guard let s = NSSound(contentsOfFile: path, byReference: true) else { return }
         s.delegate = self
         s.volume = Float(volume)
         if let offset { s.currentTime = offset }
+        playOnce = once
         sound = s
         playingPath = path
         loadedPath = path
@@ -144,7 +147,7 @@ final class AudioClipPlayer: NSObject, ObservableObject, NSSoundDelegate {
             if self.sound === sound {
                 self.sound = nil
                 self.playingPath = nil
-                if finished {
+                if finished && !self.playOnce {
                     if self.onNaturalFinish?() == true { return }
                     if self.autoNext { self.advance(1, wrap: true) }
                 }

@@ -12,18 +12,20 @@ enum VoiceEngine: String, Codable, CaseIterable, Sendable {
     case clone
     /// Kokoro-82M with a built-in or blended voice.
     case kokoro
+    case phonon
     /// LFM3-Audio / Omni's own voices (19 languages, female and male).
     case lfm3
 
     /// What Settings and an agent's voice menu offer. `.system` stays for saved agents and as the fallback that keeps
     /// a failed synthesis from going silent; a saved global `.system` reads as Kokoro.
-    static let selectable: [VoiceEngine] = [.clone, .kokoro, .lfm3]
+    static let selectable: [VoiceEngine] = [.clone, .kokoro, .lfm3, .phonon]
 
     var label: String {
         switch self {
         case .system: return "System voice"
         case .clone: return "My cloned voice"
         case .kokoro: return "Kokoro (fast, built-in voices)"
+        case .phonon: return "Phonon (English)"
         case .lfm3: return "LFM3 (19 languages)"
         }
     }

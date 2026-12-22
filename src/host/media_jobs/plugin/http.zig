@@ -26,7 +26,8 @@ pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *E
     if (conn.peerClosed()) return logLeft(t, " before the job started");
     if (routeHint(e, route)) |hint| return gen.sendError(conn, 400, hint);
     const pcm = route == .speech and wantsPcm(allocator, body);
-    if (pcm and sse.bodyWantsTrue(body, "stream")) return gen.sendError(conn, 400, "a streamed answer is WAV: 'response_format' must be \"wav\"");
+    const live = route == .speech and e.caps.pcm_stream and sse.bodyWantsTrue(body, "stream");
+    if (pcm and !live and sse.bodyWantsTrue(body, "stream")) return gen.sendError(conn, 400, "a streamed answer is WAV: 'response_format' must be \"wav\"");
 
     var path_bufs: [lora_mod.MAX_LORAS][]u8 = undefined;
     var scales: [lora_mod.MAX_LORAS]f32 = undefined;
@@ -61,7 +62,8 @@ pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *E
     defer allocator.free(spans);
     for (inputs.items, spans) |b, *s| s.* = .of(b);
 
-    var job = Job.init(allocator, conn, body, model_id, t.modality != .decision);
+    var job = Job.init(allocator, conn, body, model_id, t.modality != .decision and !(live and pcm));
+    job.sink.live = live;
     job.wire();
     job.req.inputs = .of(spans);
     job.req.dir = &e.pack;
@@ -74,6 +76,13 @@ pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *E
     if (job.sink.prog.cancelled()) return logLeft(t, " after the last step");
     // A failure latched during the job is the job's, even when the plugin answered ok: never a 200 over it.
     if (!had_error and mlx.errorPending()) return job.fail(abi.Verdict.refuse(.failed, "generation failed"));
+    if (live and pcm) {
+        if (!job.sink.began) return job.fail(.refuse(.failed, "no audio frames"));
+        try conn.writeAll("0\r\n\r\n");
+        conn.length_framed = true;
+        if (server_mod.g_metrics) |metrics| metrics.recordMediaJob(model_id, job.started.read());
+        return;
+    }
     var out: abi.Str = .{};
     const ev = t.encode(e.handle, &out);
     if (!ev.isOk()) return job.fail(ev);
@@ -268,6 +277,8 @@ const Job = struct {
         const conn = self.sink.sctx.conn;
         const msg = self.text(v);
         log.err("[gen] job failed: {s}\n", .{msg});
+        // No final zero chunk on failure so a reader detects a truncated PCM stream.
+        if (self.sink.live and self.sink.began and !self.sink.sctx.stream) return;
         const refusal = v.code == .unsupported or v.code == .too_large;
         const err_type: ?[]const u8 = if (isOutOfMemory(v)) "out_of_memory" else null;
         if (self.sink.sctx.stream and (self.sink.began or !refusal)) {
@@ -307,16 +318,45 @@ const Sink = struct {
     prog: sse.Progress = undefined,
     began: bool = false,
     left: bool = false,
+    live: bool = false,
 
     fn progress(self: *Sink) abi.Progress {
         const o = self.prog.preview_opts;
         return .{
             .ctx = self,
             .report = report,
+            .pcm = if (self.live) emitPcm else null,
             .boundary = boundary,
             .preview_opts = .{ .enabled = self.prog.wantsPreview(), .frames = o.frames, .max_side = o.max_side },
             .preview = if (self.prog.wantsPreview()) preview else null,
         };
+    }
+
+    fn emitPcm(ctx: ?*anyopaque, bytes: abi.Str) callconv(.c) bool {
+        const self: *Sink = @ptrCast(@alignCast(ctx.?));
+        self.writePcm(bytes.slice()) catch {
+            self.left = true;
+            return false;
+        };
+        return true;
+    }
+
+    fn writePcm(self: *Sink, pcm: []const u8) !void {
+        if (pcm.len == 0) return;
+        try self.begin();
+        const conn = self.sctx.conn;
+        if (self.sctx.stream) {
+            const encoder = std.base64.standard.Encoder;
+            const data = try std.heap.c_allocator.alloc(u8, encoder.calcSize(pcm.len));
+            defer std.heap.c_allocator.free(data);
+            try conn.writeAllNoFlush("data: {\"type\":\"audio\",\"format\":\"pcm16\",\"sample_rate\":24000,\"data\":\"");
+            try conn.writeAllNoFlush(encoder.encode(data, pcm));
+            return conn.writeAll("\"}\n\n");
+        }
+        var size: [24]u8 = undefined;
+        try conn.writeAllNoFlush(try std.fmt.bufPrint(&size, "{x}\r\n", .{pcm.len}));
+        try conn.writeAllNoFlush(pcm);
+        try conn.writeAll("\r\n");
     }
 
     fn begin(self: *Sink) !void {
@@ -325,6 +365,8 @@ const Sink = struct {
         if (self.sctx.stream) {
             try self.sctx.conn.writeAll(sse.headers);
             self.sctx.conn.sse_headers_sent = true;
+        } else if (self.live) {
+            try self.sctx.conn.writeAll("HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
         }
     }
 
@@ -709,6 +751,32 @@ test "plugin arm: an audio result's extras ride the streamed complete event besi
         defer a.free(want);
         try testing.expectEqualStrings(want, got);
     }
+}
+
+test "phonon: a streaming speech backend writes raw PCM chunks during step and can still refuse before audio" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var t = Fake.table(.audio, false);
+    t.step = struct {
+        fn run(_: *anyopaque, req: *const abi.Request, p: *const abi.Progress) callconv(.c) abi.Verdict {
+            const v = Fake.one(req);
+            if (!v.isOk()) return v;
+            const send = p.pcm orelse return .refuse(.failed, "no sink");
+            if (!send(p.ctx, .of("abcd")) or !send(p.ctx, .of("ef"))) return .refuse(.failed, "write");
+            return .ok;
+        }
+    }.run;
+    const e = try fakeEngine(&tmp, &t);
+    defer e.deinit();
+    e.caps.routes.speech = true;
+    e.caps.pcm_stream = true;
+    const got = try capture(a, audioRoute, .{ a, "{\"stream\":true,\"response_format\":\"pcm\"}", e });
+    defer a.free(got);
+    try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\n4\r\nabcd\r\n2\r\nef\r\n0\r\n\r\n"));
+    const bad = try capture(a, audioRoute, .{ a, "{\"stream\":true,\"response_format\":\"pcm\",\"input\":\"bad\"}", e });
+    defer a.free(bad);
+    try testing.expect(std.mem.startsWith(u8, bad, "HTTP/1.1 400"));
 }
 
 test "plugin arm: response_format pcm answers the WAV's samples with no header on speech only; a pcm stream is a named 400" {

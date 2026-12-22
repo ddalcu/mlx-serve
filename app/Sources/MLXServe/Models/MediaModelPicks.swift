@@ -76,10 +76,9 @@ extension VideoModelPreset {
 }
 
 extension AudioModelPreset {
-    /// One job: speech (and every entry in `.all` can clone a voice — the
-    /// voice-only backends live in `allIncludingVoiceOnly` and never reach a
-    /// pane's picker).
-    var capabilityLabel: String { "Best for speech and voice cloning" }
+    var capabilityLabel: String {
+        supportsCloning ? "Best for speech and voice cloning" : "Speech with built-in voices"
+    }
 }
 
 extension MusicModelPreset {

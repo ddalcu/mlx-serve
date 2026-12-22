@@ -1088,6 +1088,8 @@ private struct AgentEditor: View {
     /// sentence, and the system voice speaks one.
     private func previewVoice() {
         switch agent.voice {
+        case .phonon:
+            previewer.preview("default", engine: .phonon)
         case .kokoro(let v) where !v.trimmingCharacters(in: .whitespaces).isEmpty:
             previewer.preview(v)
         case .clone(let path) where !path.isEmpty:
@@ -1200,6 +1202,7 @@ private struct AgentVoiceMenu: View {
                         }
                     }
                 }
+                choice("Phonon (English)", isOn: voice == .phonon) { voice = .phonon }
                 Menu("LFM3") {
                     ForEach(lfm3Voices, id: \.self) { v in
                         choice(LFM3Voice.displayName(v), isOn: voice == .lfm3(v)) { voice = .lfm3(v) }
@@ -1247,6 +1250,7 @@ private struct AgentVoiceMenu: View {
         switch voice {
         case .none:
             return "App voice"
+        case .phonon: return "Phonon (English)"
         case .kokoro(let v):
             return v.trimmingCharacters(in: .whitespaces).isEmpty
                 ? "App voice" : KokoroVoiceCatalog.displayName(for: v)

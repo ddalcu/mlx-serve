@@ -508,10 +508,8 @@ pub fn handleConnection(
     var query_model_buf: [512]u8 = undefined;
     // The proxies splice over the value as written, so they also get the raw slice.
     const body_model = if (isRoute(path, "/v1/cache/import")) null else parseModelFromRequest(request_body, request_content_type);
-    var requested_model_id = lan_mod.unescapeJsonSlashes(
-        &model_id_buf,
-        body_model orelse queryModel(&query_model_buf, raw_path) orelse "",
-    );
+    const query_model = if (body_model == null) queryModel(&query_model_buf, raw_path) else null;
+    var requested_model_id = lan_mod.unescapeJsonSlashes(&model_id_buf, body_model orelse query_model orelse "");
     // ── LAN-discovered remote model (`<id>@<peer>`) → proxy the request to
     //    its host byte-for-byte, model field rewritten to the bare id.
     //    Any DIRECT client may initiate the hop (loopback app, the
@@ -639,6 +637,17 @@ pub fn handleConnection(
             }
             return;
         }
+    }
+    if (isRoute(path, "/v1/audio/conversation")) {
+        if (!std.mem.eql(u8, method, "GET") or !ws_mod.isUpgrade(request[0..header_end_pos]))
+            return sendBadRequest(allocator, stream, path, "Use a WebSocket upgrade for live microphone audio");
+        if (stream.fallback_from != null or query_model == null or requested_model_id.len == 0)
+            return sendBadRequest(allocator, stream, path, "Specify a registered recognition model with ?model=");
+        if (http_server.shutdown_requested.load(.acquire))
+            return sendAdmissionError(allocator, stream, path, 503, "server_shutting_down", "The server is shutting down.");
+        const lang = if (queryParamValue(raw_path, "language")) |code| @import("../api/audio/transcription.zig").languageName(code) orelse
+            return sendBadRequest(allocator, stream, path, "Unsupported recognition language") else null;
+        return @import("../api/audio/conversation.zig").handle(stream, request[0..header_end_pos], scheduler, requested_model_id, lang);
     }
     const status_read = isStatusRoute(method, path);
     if (!status_read and requested_model_id.len == 0)
@@ -854,8 +863,8 @@ fn isTextGenRoute(method: []const u8, path: []const u8) bool {
         for (routes) |r| if (std.mem.eql(u8, path, r)) return true;
         return false;
     }
-    // WebSocket upgrade handshake for /v1/responses.
-    return std.mem.eql(u8, method, "GET") and isRoute(path, "/v1/responses");
+    // WebSocket upgrades that submit text generation or transcription work.
+    return std.mem.eql(u8, method, "GET") and (isRoute(path, "/v1/responses") or isRoute(path, "/v1/audio/conversation"));
 }
 
 /// Is the model `id` names (the default for "") resident right now?
@@ -1042,6 +1051,7 @@ test "isTextGenRoute covers exactly the guarded surfaces" {
     try std.testing.expect(isTextGenRoute("GET", "/v1/responses")); // WS upgrade
     // Transcription decodes text on the LM trunk: a media model is refused before it loads.
     try std.testing.expect(isTextGenRoute("POST", "/v1/audio/transcriptions"));
+    try std.testing.expect(isTextGenRoute("GET", "/v1/audio/conversation"));
     // Media + embedding routes must NOT be gated — they serve these models.
     try std.testing.expect(!isTextGenRoute("POST", "/v1/images/generations"));
     try std.testing.expect(!isTextGenRoute("POST", "/v1/audio/speech"));
@@ -1831,6 +1841,7 @@ test {
     _ = @import("../api/anthropic.zig");
     _ = @import("../api/anthropic_stream.zig");
     _ = @import("../api/audio.zig");
+    _ = @import("../api/audio/activity.zig");
     _ = @import("../api/chat_completions.zig");
     _ = @import("../api/cache_transfer.zig");
     _ = @import("../api/cache_rdma.zig");

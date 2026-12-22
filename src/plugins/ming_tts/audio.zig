@@ -1,4 +1,4 @@
-//! Host-side audio for Ming-3.0-tts: WAV loading, the torchaudio resampler,
+//! Host-side audio for Ming-3.0-tts: WAV loading, the fbank front end,
 //! the Kaldi 80-bin fbank CAM++ consumes, and trailing-silence trimming.
 //! Pure Zig, no MLX.
 
@@ -18,52 +18,6 @@ pub fn decodeMono(a: std.mem.Allocator, bytes: []const u8) !struct { pcm: []f32,
         out[i] = acc / @as(f32, @floatFromInt(d.channels));
     }
     return .{ .pcm = out, .sample_rate = d.sample_rate };
-}
-
-/// torchaudio.transforms.Resample (sinc_interp_hann, lowpass_filter_width 6,
-/// rolloff 0.99), as ported to NumPy in engine-mlx `audio.py`. Output length
-/// ceil(new * len / orig). Caller frees.
-pub fn resample(a: std.mem.Allocator, x: []const f32, orig_sr: u32, new_sr: u32) ![]f32 {
-    if (orig_sr == new_sr) return a.dupe(f32, x);
-    const g = std.math.gcd(orig_sr, new_sr);
-    const orig: usize = orig_sr / g;
-    const new: usize = new_sr / g;
-    const base: f64 = @as(f64, @floatFromInt(@min(orig, new))) * 0.99;
-    const width: usize = @intFromFloat(@ceil(6.0 * @as(f64, @floatFromInt(orig)) / base));
-    const K = 2 * width + orig;
-    const kernel = try a.alloc(f32, new * K);
-    defer a.free(kernel);
-    for (0..new) |i| {
-        // (arange(0, -new, -1, f32) / new) in f32, then promoted to f64.
-        const ti: f64 = @floatCast(-@as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(new)));
-        for (0..K) |k| {
-            const idx = (@as(f64, @floatFromInt(k)) - @as(f64, @floatFromInt(width))) / @as(f64, @floatFromInt(orig));
-            var t = std.math.clamp((ti + idx) * base, -6.0, 6.0);
-            const w = std.math.pow(f64, @cos(t * std.math.pi / 6.0 / 2.0), 2);
-            t *= std.math.pi;
-            const sinc: f64 = if (t == 0) 1.0 else @sin(t) / t;
-            kernel[i * K + k] = @floatCast(sinc * w * (base / @as(f64, @floatFromInt(orig))));
-        }
-    }
-    const len = x.len;
-    const lp = len + 2 * width + orig;
-    const J = (lp - K) / orig + 1;
-    const n_out: usize = (new * len + orig - 1) / orig;
-    const out = try a.alloc(f32, n_out);
-    for (0..J) |j| {
-        for (0..new) |i| {
-            const o = j * new + i;
-            if (o >= n_out) break;
-            var acc: f64 = 0;
-            for (0..K) |k| {
-                const p = j * orig + k; // index into the padded signal
-                if (p < width or p >= width + len) continue;
-                acc += @as(f64, x[p - width]) * @as(f64, kernel[i * K + k]);
-            }
-            out[o] = @floatCast(acc);
-        }
-    }
-    return out;
 }
 
 // ── Kaldi fbank (torchaudio.compliance.kaldi.fbank / kaldi-native-fbank) ──
@@ -314,7 +268,7 @@ test "ming_tts audio: resample keeps a DC level and the torchaudio output length
     const a = std.testing.allocator;
     var x: [4800]f32 = undefined;
     @memset(&x, 0.5);
-    const y = try resample(a, &x, 48000, 16000);
+    const y = try wav_mod.resampleSinc(a, &x, 48000, 16000);
     defer a.free(y);
     try std.testing.expectEqual(@as(usize, 1600), y.len);
     try std.testing.expectApproxEqAbs(@as(f32, 0.5), y[800], 1e-3);

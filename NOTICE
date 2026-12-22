@@ -852,5 +852,17 @@ and they are listed because they made that work possible.
     lookup tables in `src/plugins/flito/flexicubes_tables.zig` and the reference
     for the dual contouring in `flexicubes.zig`. Ported to Zig here.
 
+  * Gradium Phonon / xn-ptts (Apache-2.0 or MIT, https://github.com/gradium-ai/xn-ptts)
+    and Kyutai Pocket TTS with its Mimi codec (MIT,
+    https://github.com/kyutai-labs/pocket-tts), the reference for
+    `src/plugins/phonon/`: the flow LM, the Mimi decoder, the sentence chunking and
+    the voice catalog layout in `PhononVoiceCatalog.swift`. Written in Zig and Swift
+    here; weights and voices are downloaded at runtime, not redistributed.
+  * Supertonic 3 (code MIT, Copyright (c) 2025 Supertone Inc.,
+    https://github.com/supertone-inc/supertonic; weights BigScience Open RAIL-M), the
+    reference for `src/plugins/supertonic/` and
+    `tests/convert_supertonic_weights.py`. Written in Zig here; weights are not
+    redistributed.
+
 Model weights downloaded at runtime carry their own licenses from their
 publishers. mlx-serve does not redistribute them.

@@ -2994,3 +2994,16 @@
 "Let requests from other devices or with an API key use the record too; leave off on shared Macs so other clients can't tell by speed whether text was seen before." = "允许来自其他设备或携带 API 密钥的请求也使用该记录；在多人共用的 Mac 上请保持关闭，以免其他客户端通过响应速度推测某段文本是否出现过。";
 "Batched decode" = "批量解码";
 "Generate replies for simultaneous requests together; turn off to answer one at a time for deterministic greedy output and full single-request speculative speed." = "同时处理并发请求的回复生成；关闭后将逐个响应请求，以获得确定性的贪心输出和完整的单请求投机解码速度。";
+"Phonon (English)" = "Phonon（英语）";
+"Preparing voice…" = "正在准备语音…";
+"Additional voices download on first use (~250 KB each)." = "其他语音会在首次使用时下载（每个约 250 KB）。";
+"Speech with built-in voices" = "使用内置语音朗读";
+"Enter text and press Generate." = "输入文本后按“生成”。";
+"Preview Phonon" = "试听 Phonon";
+"Unsupported Phonon voice." = "不支持的 Phonon 语音。";
+"Invalid Phonon voice file." = "Phonon 语音文件无效。";
+"Couldn’t download Phonon voices. Check your connection or use the default voice." = "无法下载 Phonon 语音。请检查网络连接或使用默认语音。";
+"Built-in" = "内置";
+"Characters" = "角色";
+"Gradium's compact English speech model with a built-in voice." = "Gradium 的小型英语语音模型，自带内置语音。";
+"Gradium's Phonon 31M reads English aloud using its built-in voice." = "Gradium 的 Phonon 31M 使用内置语音朗读英语。";
