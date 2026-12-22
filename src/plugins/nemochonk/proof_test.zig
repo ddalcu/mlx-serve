@@ -922,7 +922,7 @@ fn verifyParityFixture(dir_path: []const u8, label: []const u8) !void {
     var sc = Scope.init(testing.allocator, s);
     defer sc.deinit();
     const ids_arr = try sc.keep(mlx.mlx_array_new_data(tokens.ptr, &[_]c_int{ 1, @intCast(tokens.len) }, 2, .uint32));
-    const h_full = try plugin_mod.forwardRows(&sc, m, ids_arr, ops, &.{c_full.handle()}, &.{0}, 0, .{}, 0, false, &trace);
+    const h_full = try plugin_mod.forwardRows(&sc, m, ids_arr, ops, &.{c_full.handle()}, &.{0}, 0, .{}, 0, false, .{}, &trace);
     const got_hidden = try readF32Slice(a, h_full, s);
 
     for (0..nb) |bi| {
@@ -3309,5 +3309,99 @@ test "nemochonk CUDA: direct BF16 head matches F32 logits and declines matrix pr
                 try testing.expect(try project(&sc, x, try sc.transpose(wt, &.{ 1, 0 })) == null);
             }
         }
+    }
+}
+
+test "nemochonk capture_layers: returns post-block wide-residual readouts across eval boundaries" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    var pack = try conformance.Pack(plugin_mod).open(a);
+    defer pack.close();
+    const m: *plugin_mod.Model = @ptrCast(@alignCast(pack.model));
+
+    try testing.expect(pack.parsed.caps.dflash_capture);
+    try testing.expect(pack.parsed.caps.dflash_policy);
+    try testing.expect(pack.parsed.caps.dflash_flat_verify);
+
+    const last_block: u32 = @intCast(m.cfg.num_blocks - 1);
+    const mid_block: u32 = last_block / 2;
+    const cap_ids = [_]u32{ 0, mid_block, last_block };
+    const toks = [_]u32{ 1, 5, 9, 12 };
+
+    // Run 1: eval_every = 2 (crosses eval boundaries while preserving captured tensors).
+    var cap_out = [_]abi.Array{ .{}, .{}, .{} };
+    var c1 = try test_cache.TestCache.init(a, m.cfg.num_blocks);
+    defer c1.deinit();
+    var out1: abi.ForwardOut = .{ .captured = &cap_out };
+    try testing.expect(plugin_mod.table.forward(pack.model, &.{
+        .mode = .prefill,
+        .logits = .last_row,
+        .rows = toks.len,
+        .tokens = .of(&toks),
+        .slots = .of(&.{1}),
+        .positions = .of(&.{0}),
+        .caches = .of(&.{c1.handle()}),
+        .capture_layers = .of(&cap_ids),
+        .cache_ops = &test_cache.ops,
+        .eval_every = 2,
+    }, &out1).isOk());
+    defer {
+        if (out1.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out1.logits.ctx });
+    }
+
+    // Run 2: eval_every = 0 (single graph) must match Run 1 on both logits and captures.
+    var cap_ref = [_]abi.Array{ .{}, .{}, .{} };
+    var c2 = try test_cache.TestCache.init(a, m.cfg.num_blocks);
+    defer c2.deinit();
+    var out2: abi.ForwardOut = .{ .captured = &cap_ref };
+    try testing.expect(plugin_mod.table.forward(pack.model, &.{
+        .mode = .prefill,
+        .logits = .last_row,
+        .rows = toks.len,
+        .tokens = .of(&toks),
+        .slots = .of(&.{2}),
+        .positions = .of(&.{0}),
+        .caches = .of(&.{c2.handle()}),
+        .capture_layers = .of(&cap_ids),
+        .cache_ops = &test_cache.ops,
+        .eval_every = 0,
+    }, &out2).isOk());
+    defer {
+        if (out2.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out2.logits.ctx });
+    }
+
+    for (cap_out, cap_ref) |got, ref| {
+        try testing.expect(got.ctx != null);
+        try testing.expect(ref.ctx != null);
+        const got_arr: Array = .{ .ctx = got.ctx };
+        try testing.expectEqualSlices(c_int, &.{ 1, @intCast(toks.len), @intCast(m.cfg.hidden_size) }, mlx.getShape(got_arr));
+        const got_f = try conformance.consumeF32(a, got);
+        const ref_f = try conformance.consumeF32(a, ref);
+        try testing.expectEqual(ref_f.len, got_f.len);
+        for (got_f, ref_f) |g, r| try testing.expectApproxEqAbs(r, g, 1e-4);
+    }
+
+    // Verify prompt_drops_logits (.none) skips logits allocation while still capturing layers.
+    var cap_none = [_]abi.Array{ .{}, .{}, .{} };
+    var c3 = try test_cache.TestCache.init(a, m.cfg.num_blocks);
+    defer c3.deinit();
+    var out3: abi.ForwardOut = .{ .captured = &cap_none };
+    try testing.expect(plugin_mod.table.forward(pack.model, &.{
+        .mode = .prefill,
+        .logits = .none,
+        .rows = toks.len,
+        .tokens = .of(&toks),
+        .slots = .of(&.{3}),
+        .positions = .of(&.{0}),
+        .caches = .of(&.{c3.handle()}),
+        .capture_layers = .of(&cap_ids),
+        .cache_ops = &test_cache.ops,
+    }, &out3).isOk());
+    try testing.expect(out3.logits.ctx == null);
+    for (cap_none) |c| {
+        try testing.expect(c.ctx != null);
+        _ = mlx.mlx_array_free(.{ .ctx = c.ctx });
     }
 }

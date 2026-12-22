@@ -33,8 +33,8 @@ at the top level over MXFP4 `switch_mlp` banks, the head as `language_model.mtp.
 - **CUDA GDP (`cuda.zig`)** keeps raw BF16 QKV history and post-update F32 checkpoints for rollback. Check every slot before writing any state.
 - **GDP (`gdp.zig`)**: 6-in-1 fused dense input projection (`in_proj`) + precomputed `exp(A_log)` at load time, fused zero-copy
   strided FP32 depthwise causal Conv1d (`W = 4`) + SiLU + L2-norm (`kernels.gdpConvSiluL2`), pre-normalized Householder recurrence
-  (`kernels.gdpHouseholderPrefill`, blocked-SRAM prefill for `T >= 16` + fast decode for `T < 16`; `kernels.gdpHouseholder` on
-  `Mode.verify` with `state_seq` capture), and fused strided multi-simdgroup gate-first `RMSNormGated(norm_before_gate=false, silu)`
+  (`kernels.gdpHouseholderPrefill`, blocked-SRAM prefill for `T >= 16` + fast decode for `T < 16`; `kernels.gdpHouseholderPrenormSeq`
+  on `Mode.verify` with `state_seq` capture), and fused strided multi-simdgroup gate-first `RMSNormGated(norm_before_gate=false, silu)`
   (`kernels.rmsNormGatedPostStrided`).
 - **DSA (`dsa.zig`)**: NoPE Sparse MQA (`1` KV head, `head_dim = 256`) + Lightning Indexer (`q_input_norm` / `k_norm` LayerNorm with bias),
   5-in-1 fused dense input projection (`[wq|wk|wv|ix.wk|ix.weights_proj]`) at load time.
@@ -54,6 +54,7 @@ at the top level over MXFP4 `switch_mlp` banks, the head as `language_model.mtp.
   still walks an expert's duplicates adjacently for L2) over the routed experts, rebuilt dense per call: an in-place sum over 9-32
   rows moves the final embedding 3%.
 - **Fused Metal Kernels (`kernels.zig`)**: `dsaSparseMqaPrefill`, `dsaIndexerScores`, `gdpConvSiluL2`, `gdpHouseholderPrefill`,
+  `gdpHouseholderPrenormSeq`,
   `gdpHouseholder`, `wideReadRms`, `wideWrite`, `clampedRelu2`, `rmsNormGatedPostStrided` / `rmsNormGatedPost`, and
   `lmHeadBf16F32` (reads `[V, K]` BF16 weights directly into FP32 logits without a 3.22 GB FP32 head copy), all with exact MLX-ops fallbacks.
 - **MTP (`mtp.zig`)**: implements `SpecHooks.head` (`abi.HeadHooks`) for in-checkpoint `mtp_*` speculative drafting
