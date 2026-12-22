@@ -217,7 +217,7 @@ if (is_mix) {
         }
       }
       const float gv = metal::simd_max(bv);
-      const int pick = metal::simd_min(bv == gv ? be : 0x7fffffff);
+      const int pick = metal::min(metal::simd_min(bv == gv ? be : 0x7fffffff), E - 1);
       const float s = metal::simd_shuffle(bs, ushort(pick & 31));
       if (int(lane) == t) { mine_s = s; mine_e = pick; }
       for (int i = 0; i < N; ++i) if (pick == int(lane) + i * 32) keys[i] = -INFINITY;

@@ -602,13 +602,14 @@ fn variantRefused() Verdict {
 /// where the module runs no batch (a Thunderbolt pair, a streamed bank, an open verify, a slot starting at 0).
 fn forwardBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) Verdict {
     const n = f.slots.len;
-    if (n == 0 or n > max_batch or f.rows != 1 or f.tokens.len != n or f.logits == .all_rows or f.want_hidden)
+    if (n == 0 or f.rows != 1 or f.tokens.len != n or f.logits == .all_rows or f.want_hidden)
         return Verdict.refuse(.unsupported, "deepseek_v41: a batch is one host token per slot");
-    var specs: [max_batch]?ablation.Spec = undefined;
-    for (&specs) |*sp| sp.* = null;
-    for (specs[0..n], 0..) |*spec, k| if (slotAblation(m, f, k, spec)) |refused| return refused;
-    var states: [max_batch]*dsv41.State = undefined;
-    var gens: [max_batch]u64 = undefined;
+    // The engine's groups run to MAX_BATCH_ROWS (64); the module's batched kernels stage at most `max_batch`
+    // rows a launch, so a wider group forwards in `max_batch` windows and concatenates along the slot axis.
+    for (0..n) |k| {
+        var drop: ?ablation.Spec = null;
+        if (slotAblation(m, f, k, &drop)) |refused| return refused;
+    }
     var alone = m.mdl.pair != null or m.mdl.streamed != null or (m.mdl.stream_tap != null and (m.tap_mode.capturesDecode() or m.probe != null));
     for (f.slots.slice(), 0..) |slot, k| {
         if (f.positions.len == n and f.positions.slice()[k] == 0) {
@@ -616,22 +617,64 @@ fn forwardBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) Verdic
             continue;
         }
         const live = stateOf(m, slot) orelse return Verdict.refuse(.failed, "deepseek_v41: a batched slot has no state");
-        states[k] = live.st;
-        gens[k] = live.gen;
-        if (f.positions.len == n and f.positions.slice()[k] != states[k].n) return Verdict.refuse(.failed, "deepseek_v41: the position does not follow the slot's state");
-        if (!ablation.fits(states[k].n, states[k].variant, specs[k])) return variantRefused();
-        if (states[k].verify != null) alone = true;
+        if (f.positions.len == n and f.positions.slice()[k] != live.st.n) return Verdict.refuse(.failed, "deepseek_v41: the position does not follow the slot's state");
+        var spec: ?ablation.Spec = null;
+        _ = slotAblation(m, f, k, &spec);
+        if (!ablation.fits(live.st.n, live.st.variant, spec)) return variantRefused();
+        if (live.st.verify != null) alone = true;
     }
     for (f.tokens.slice()) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "deepseek_v41: token id past the vocabulary");
-    var chunks: [max_batch][]const u32 = undefined;
-    for (chunks[0..n], f.tokens.slice()) |*ch, *t| ch.* = t[0..1];
-    if (!alone) for (states[0..n], specs[0..n]) |st, spec| ablation.stateArm(st, spec, m.cfg.hidden_size, m.s) catch return Verdict.refuse(.failed, "deepseek_v41: the ablation could not be armed");
-    const logits = if (alone) eachAlone(m, f, specs[0..n]) else dsv41.extendBatched(m.mdl, gpa, states[0..n], gens[0..n], chunks[0..n], false);
+    const logits = if (alone) eachAlone(m, f) else batched(m, f);
     out.logits = .{ .ctx = (logits catch return Verdict.refuse(.failed, "deepseek_v41: the batched forward failed")).ctx };
     return .ok;
 }
 
 const max_batch = 16;
+
+/// `part`'s rows after `acc`'s on axis 0 (`acc` null starts the run). `acc` is released; the caller
+/// keeps owning `part`, and the concatenation's lazy graph keeps what it reads.
+fn joinRows(m: *Model, acc: ?mlx.mlx_array, part: mlx.mlx_array) !mlx.mlx_array {
+    const a = acc orelse return part;
+    var pair = [2]mlx.mlx_array{ a, part };
+    const v = mlx.mlx_vector_array_new_data(&pair, 2);
+    defer _ = mlx.mlx_vector_array_free(v);
+    defer _ = mlx.mlx_array_free(a);
+    var o = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(o);
+    try mlx.check(mlx.mlx_concatenate_axis(&o, v, 0, m.s));
+    return o;
+}
+
+/// `forwardBatched`'s batched arm one `max_batch` window at a time. Every slot here carries live state: a
+/// slot at position 0 or mid-verify routes the whole call to `eachAlone` first.
+fn batched(m: *Model, f: *const abi.Forward) !mlx.mlx_array {
+    var acc: ?mlx.mlx_array = null;
+    errdefer {
+        if (acc) |a| _ = mlx.mlx_array_free(a);
+    }
+    var off: usize = 0;
+    while (off < f.slots.len) {
+        const cnt = @min(max_batch, f.slots.len - off);
+        var specs: [max_batch]?ablation.Spec = @splat(null);
+        var states: [max_batch]*dsv41.State = undefined;
+        var gens: [max_batch]u64 = undefined;
+        var chunks: [max_batch][]const u32 = undefined;
+        for (0..cnt) |j| {
+            const k = off + j;
+            _ = slotAblation(m, f, k, &specs[j]); // validated in `forwardBatched`'s first pass
+            const live = stateOf(m, f.slots.slice()[k]).?;
+            states[j] = live.st;
+            gens[j] = live.gen;
+            chunks[j] = f.tokens.slice()[k..][0..1];
+        }
+        for (states[0..cnt], specs[0..cnt]) |st, spec| try ablation.stateArm(st, spec, m.cfg.hidden_size, m.s);
+        const part = try dsv41.extendBatched(m.mdl, gpa, states[0..cnt], gens[0..cnt], chunks[0..cnt], false);
+        defer _ = mlx.mlx_array_free(part);
+        acc = try joinRows(m, acc, part);
+        off += cnt;
+    }
+    return acc.?;
+}
 
 /// `slot`'s live state and its identity: the module's own when the slot owns it, else the one parked for it.
 fn stateOf(m: *Model, slot: u32) ?struct { st: *dsv41.State, gen: u64 } {
@@ -655,24 +698,38 @@ pub fn slotStates(mp: *anyopaque, slots: []const u32, states: []*dsv41.State, ge
 }
 
 /// `forwardBatched`'s rows one slot at a time, as each slot's own decode step under its own ablation (`specs`).
-fn eachAlone(m: *Model, f: *const abi.Forward, specs: []const ?ablation.Spec) !mlx.mlx_array {
-    var rows: [max_batch]mlx.mlx_array = undefined;
-    var done: usize = 0;
-    defer for (rows[0..done]) |r| {
-        _ = mlx.mlx_array_free(r);
-    };
-    for (f.slots.slice(), f.tokens.slice(), 0..) |slot, t, k| {
-        try activate(m, slot);
-        const pos = if (f.positions.len == f.slots.len) f.positions.slice()[k] else if (m.mdl.dec_state) |st| st.n else 0;
-        const cap = m.tap_mode.captures(false) or m.probe != null;
-        rows[done] = try run(m, &.{t}, pos, .last_row, null, .{ .ctx = null }, specs[k], cap, .decode);
-        done += 1;
+fn eachAlone(m: *Model, f: *const abi.Forward) !mlx.mlx_array {
+    var acc: ?mlx.mlx_array = null;
+    errdefer {
+        if (acc) |a| _ = mlx.mlx_array_free(a);
     }
-    var o = mlx.mlx_array_new();
-    const v = mlx.mlx_vector_array_new_data(&rows, done);
-    defer _ = mlx.mlx_vector_array_free(v);
-    try mlx.check(mlx.mlx_concatenate_axis(&o, v, 0, m.s));
-    return o;
+    var off: usize = 0;
+    while (off < f.slots.len) {
+        const cnt = @min(max_batch, f.slots.len - off);
+        var rows: [max_batch]mlx.mlx_array = undefined;
+        var done: usize = 0;
+        defer for (rows[0..done]) |r| {
+            _ = mlx.mlx_array_free(r);
+        };
+        for (0..cnt) |j| {
+            const k = off + j;
+            var spec: ?ablation.Spec = null;
+            _ = slotAblation(m, f, k, &spec); // validated in `forwardBatched`'s first pass
+            try activate(m, f.slots.slice()[k]);
+            const pos = if (f.positions.len == f.slots.len) f.positions.slice()[k] else if (m.mdl.dec_state) |st| st.n else 0;
+            const cap = m.tap_mode.captures(false) or m.probe != null;
+            rows[done] = try run(m, f.tokens.slice()[k..][0..1], pos, .last_row, null, .{ .ctx = null }, spec, cap, .decode);
+            done += 1;
+        }
+        const v = mlx.mlx_vector_array_new_data(&rows, done);
+        var part = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(part);
+        defer _ = mlx.mlx_vector_array_free(v);
+        try mlx.check(mlx.mlx_concatenate_axis(&part, v, 0, m.s));
+        acc = try joinRows(m, acc, part);
+        off += cnt;
+    }
+    return acc.?;
 }
 
 /// The legacy seam's arms: position 0 starts a request (a resumed one arrives past 0); a decode token stays on the
