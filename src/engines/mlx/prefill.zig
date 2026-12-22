@@ -60,6 +60,8 @@ fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, n: us
 
 fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding) !usize {
     const id = plugin_settle.slotId(slot.model.transformer.?.plugin.?, &slot.ctx);
+    // Only a RAM restore names its entry; a disk restore or a miss must not inherit the previous request's.
+    if (slot.prefix_cache) |hc| hc.last_restored_used = null;
     var selected = modulePromptMatch(slot, binding, true);
     var n = if (selected) |match| restoreModuleMatch(sch, slot, binding, match, id) else 0;
     // The plugin holds no such cut: what an entry restores whole.
@@ -516,9 +518,9 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                     probe.warm_capacity = cap;
                     probe.warm_will_donate = true;
                     fits = Probe.call(&probe);
+                    if (fits) fits = slot.prefix_cache.?.moveRestoredModule(binding, hot_matched);
                     if (fits) {
-                        log.info("[hot-cache] module restore of {d} tokens takes its entry over for admission (capacity {d})\n", .{ hot_matched, cap });
-                        slot.prefix_cache.?.moveRestoredModule(binding, hot_matched);
+                        log.info("[hot-cache] module restore of {d} tokens took its entry over for admission (capacity {d})\n", .{ hot_matched, cap });
                         moved_capacity = cap;
                         publishHotCacheResidency(sch);
                     }

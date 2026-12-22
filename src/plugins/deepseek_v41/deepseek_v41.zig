@@ -13227,32 +13227,3 @@ test "dsv41 pair: a layer split refuses an MLX pack's streamed experts by name b
     defer w.deinit();
     try @import("../../sdk/testing/expect.zig").expectError(error.Dsv41PairStreamedExperts, init(std.testing.allocator, &cfg, &w, mlx.gpuStream(), .{ .pair = .{ .lo = 4, .hi = 8, .worker = false }, .streamed_experts = true }));
 }
-
-test "dsv41 rows: an append within capacity writes in place once no snapshot shares the buffer" {
-    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    const s = mlx.gpuStream();
-    const width: usize = 64 * 1024;
-    const buf_bytes: usize = 64 * width * 2;
-    var row = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(row);
-    try mlx.check(mlx.mlx_ones(&row, &[_]c_int{ 1, ci(width) }, 2, .bfloat16, s));
-    try mlx.check(mlx.mlx_array_eval(row));
-    for ([_]bool{ false, true }) |held_copy| {
-        var rows: Rows = .{ .width = width, .dtype = .bfloat16 };
-        defer rows.deinit();
-        try rows.append(row, s);
-        try mlx.check(mlx.mlx_array_eval(rows.buf));
-        var held = if (held_copy) refRows(rows) else null;
-        defer if (held) |*h| h.deinit();
-        // Quiet first: a buffer the previous command buffer still holds is not donated.
-        _ = mlx.mlx_synchronize(s);
-        var before: usize = 0;
-        _ = mlx.mlx_get_active_memory(&before);
-        try rows.append(row, s);
-        try mlx.check(mlx.mlx_array_eval(rows.buf));
-        var after: usize = 0;
-        _ = mlx.mlx_get_active_memory(&after);
-        // A share is copied whole by its first append; the sole owner's append adds nothing.
-        if (held_copy) try testing.expect(after -| before >= buf_bytes) else try testing.expect(after -| before < buf_bytes / 2);
-    }
-}

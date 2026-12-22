@@ -1955,8 +1955,9 @@ test "dsv41 prefill: a warm turn whose cold prefill fits is admitted when its re
     const cold = prefillNeededAtChunk(&cfg, seq, 118, 16, chunk, .{});
     // The room the cold prefill fits in once it may evict the restored entry, which a shared restore keeps.
     const room = cold - entry;
-    const shared = prefillNeededAtChunk(&cfg, seq, 118, 16, chunk, .{ .matched_tokens = matched, .capacity_tokens = 0 });
-    try t.expect(shared > room);
+    // A share is credited nothing: its first append copies the rows.
+    const shared = prefillNeededAtChunk(&cfg, seq, 118, 16, chunk, .{ .matched_tokens = matched, .capacity_tokens = 719_815 });
+    try t.expectEqual(cold, shared);
     const moved = prefillNeededAtChunk(&cfg, seq, 118, 16, chunk, .{ .matched_tokens = matched, .capacity_tokens = 719_815, .will_donate = true });
     try t.expect(moved <= room);
     // A prompt past the moved buffers' capacity regrows them beside the old ones: no credit.

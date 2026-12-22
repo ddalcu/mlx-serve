@@ -2171,11 +2171,12 @@ pub const HotPrefixCache = struct {
         return info.capacity;
     }
 
-    /// Drops the entry `restoredModuleCapacity` named, so the slot's appends write in place. Idempotent.
-    pub fn moveRestoredModule(self: *HotPrefixCache, binding: ModuleBinding, n: usize) void {
-        const i = self.movableRestoredModule(binding, n) orelse return;
+    /// Drops the entry `restoredModuleCapacity` named, so the slot's appends write in place; false when none.
+    pub fn moveRestoredModule(self: *HotPrefixCache, binding: ModuleBinding, n: usize) bool {
+        const i = self.movableRestoredModule(binding, n) orelse return false;
         self.last_restored_used = null;
         self.evictAt(i, "restored by move");
+        return true;
     }
 
     fn movableRestoredModule(self: *const HotPrefixCache, binding: ModuleBinding, n: usize) ?usize {
@@ -13648,13 +13649,13 @@ test "HotPrefixCache module: a restore taken over for admission leaves the cache
     try testing.expectEqual(@as(?u64, 8), cache.restoredModuleCapacity(binding, 4));
     // Asking drops nothing.
     try testing.expectEqual(@as(usize, 0), snap.frees);
-    cache.moveRestoredModule(binding, 4);
+    try testing.expect(cache.moveRestoredModule(binding, 4));
     try testing.expectEqual(@as(usize, 1), snap.frees);
     try testing.expectEqual(@as(usize, 0), other.frees);
     try testing.expectEqual(@as(u64, 40), cache.current_kv_bytes);
     try testing.expect(cache.findModuleMatch(binding, &.{ 1, 2, 3, 4, 5 }, false, &.{}, null, kv_quant.KVQuantConfig.dense) == null);
     try testing.expect(cache.restoredModuleCapacity(binding, 4) == null);
-    cache.moveRestoredModule(binding, 4);
+    try testing.expect(!cache.moveRestoredModule(binding, 4));
     try testing.expectEqual(@as(usize, 0), other.frees);
 }
 
