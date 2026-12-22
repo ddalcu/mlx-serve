@@ -675,6 +675,7 @@ pub const Sink = struct {
     /// Status line after "HTTP/1.1 " (owned), e.g. "400 Bad Request".
     inner_status: ?[]u8 = null,
     started: bool = false,
+    failed: bool = false,
     finish_reason: ?[]u8 = null,
     prompt_tokens: u64 = 0,
     completion_tokens: u64 = 0,
@@ -747,6 +748,7 @@ pub const Sink = struct {
     fn handleEvent(self: *Sink, event: []const u8) !void {
         var lines = std.mem.splitScalar(u8, event, '\n');
         while (lines.next()) |line_raw| {
+            if (self.failed) return;
             const line = std.mem.trimEnd(u8, line_raw, "\r");
             if (line.len == 0) continue;
             if (line[0] == ':') {
@@ -758,7 +760,7 @@ pub const Sink = struct {
             if (!std.mem.startsWith(u8, line, "data: ")) continue;
             const payload = line["data: ".len..];
             if (std.mem.eql(u8, payload, "[DONE]")) continue;
-            self.handleChunk(payload) catch continue; // tolerate odd chunks
+            try self.handleChunk(payload);
         }
     }
 
@@ -767,6 +769,18 @@ pub const Sink = struct {
         defer parsed.deinit();
         if (parsed.value != .object) return;
         const root = parsed.value.object;
+
+        if (root.get("error")) |err| {
+            self.failed = true;
+            var status: std.http.Status = .internal_server_error;
+            if (err == .object) if (err.object.get("code")) |code| {
+                if (code == .integer and code.integer >= 400 and code.integer < 600)
+                    status = @fromBackingInt(@intCast(code.integer));
+            };
+            var buf: [64]u8 = undefined;
+            const line = try std.fmt.bufPrint(&buf, "{d} {s}", .{ @backingInt(status), status.phrase() orelse "Error" });
+            return self.sendError(line, errorMessage(err) orelse "upstream error");
+        }
 
         if (root.get("usage")) |u| {
             if (u == .object) {
@@ -945,6 +959,7 @@ pub const Sink = struct {
     /// client is still owed (final NDJSON line, aggregate JSON, or a
     /// translated error).
     pub fn finish(self: *Sink) anyerror!void {
+        if (self.failed) return;
         if (!self.headers_done) {
             try self.sendError("500 Internal Server Error", "empty upstream response");
             return;
@@ -992,18 +1007,21 @@ pub const Sink = struct {
         try self.sendHttpJson("200 OK", rendered);
     }
 
+    fn errorMessage(err: std.json.Value) ?[]const u8 {
+        if (err != .object) return null;
+        const msg = err.object.get("message") orelse return null;
+        return if (msg == .string) msg.string else null;
+    }
+
     fn extractErrorMessage(self: *Sink) ?[]const u8 {
         const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, self.buf.items, .{}) catch return null;
         defer parsed.deinit();
         if (parsed.value != .object) return null;
-        const err = parsed.value.object.get("error") orelse return null;
-        if (err != .object) return null;
-        const msg = err.object.get("message") orelse return null;
-        if (msg != .string) return null;
+        const msg = errorMessage(parsed.value.object.get("error") orelse return null) orelse return null;
         // Copy into buf-independent storage: reuse content buffer (unused
         // on error paths) so the slice stays valid after parsed.deinit().
         self.content.clearRetainingCapacity();
-        self.content.appendSlice(self.allocator, msg.string) catch return null;
+        self.content.appendSlice(self.allocator, msg) catch return null;
         return self.content.items;
     }
 
@@ -1014,6 +1032,11 @@ pub const Sink = struct {
         try w.writeAll("{\"error\":");
         try writeJsonString(w, message);
         try w.writeAll("}");
+        // Once a token or keepalive went out, only a final NDJSON line can carry the error.
+        if (self.started) {
+            try w.writeByte('\n');
+            return self.outFn(self.out_impl, out.written());
+        }
         try self.sendHttpJson(status, out.written());
     }
 
@@ -1552,6 +1575,32 @@ test "ollama: sink maps inner error to ollama error shape" {
     var parsed = try parseTestJson(allocator, out.body());
     defer parsed.deinit();
     try testing.expectEqualStrings("boom", parsed.value.object.get("error").?.string);
+}
+
+test "ollama: an inner SSE error terminates the reply instead of becoming a successful stop" {
+    const allocator = testing.allocator;
+    const failure = "data: {\"error\":{\"message\":\"GPU \\\"busy\\\"\",\"code\":503},\"choices\":[{\"delta\":{},\"finish_reason\":\"error\"}]}\n\ndata: [DONE]\n\n";
+    for ([_]bool{ false, true }) |stream| {
+        var out = TestOut{ .allocator = allocator };
+        defer out.deinit();
+        var sink = makeTestSink(&out, .chat, stream);
+        defer sink.deinit();
+        try sink.feed(SSE_HEADERS ++ "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n");
+        try sink.feed(failure);
+        try sink.finish();
+
+        var lines = try ndjsonLines(allocator, out.body());
+        defer lines.deinit(allocator);
+        try testing.expectEqual(@as(usize, if (stream) 2 else 1), lines.items.len);
+        try testing.expectEqualStrings("{\"error\":\"GPU \\\"busy\\\"\"}", lines.items[lines.items.len - 1]);
+        if (stream) {
+            try testing.expect(std.mem.indexOf(u8, lines.items[0], "partial") != null);
+            try testing.expect(!sink.length_framed);
+        } else {
+            try testing.expect(std.mem.startsWith(u8, out.buf.items, "HTTP/1.1 503 Service Unavailable\r\n"));
+            try testing.expect(sink.length_framed);
+        }
+    }
 }
 
 test "ollama: sink survives split feeds across header and event boundaries" {
