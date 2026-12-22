@@ -4,6 +4,8 @@ Shared rules for configs, tokenizers, weights, quant, vision, media and parity. 
 
 ## Rules
 
+- Call `Request.refuseFmt` only when returning a refusal. It writes the host's message immediately and overrides any later error.
+
 Configs, templates, tokenizers:
 - **Config JSON is untrusted**: use the checked readers in `model.zig`; optional nulls retain defaults, explicit disable sentinels and guarded skips remain valid, and unsafe narrowing or dimensions return named errors.
 - **A marker family that is GLM/`<think>` under another spelling is ALIASED at decode, never re-parsed** (K2 `<ifm|…>` → `Tokenizer.marker_aliases`); only the rendered prompt keeps the pack's spelling (`k2ThinkOpenerAt`). JSON-schema + thinking on K2 keeps thinking off (known).

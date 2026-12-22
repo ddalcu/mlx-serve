@@ -87,6 +87,8 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
         _ = sch.registry.tryBeginLoadLocked(params.entry);
         sch.registry.mutex.unlock(sch.io);
         if (doLoadOnInferenceThread(sch, params)) |_| {
+            // A media boot bypasses both the transformer loader and runLoadRequest.
+            if (params.entry.media_plugin != null) _ = mlx.applyWiredPolicy();
             log.info("Model ready (loaded on inference thread).\n", .{});
             signalStarted(sch);
         } else |err| {

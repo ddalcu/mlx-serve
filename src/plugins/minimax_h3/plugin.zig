@@ -48,6 +48,7 @@ const Engine = struct {
     geometry: h3.Geometry,
     /// The REF2VA partition (the pack's declared tasks; its files are the FL2VA ones).
     supports_refs: bool,
+    realita: bool,
     /// A pack declaring ref2va without t2va (FastH3 Omni) needs an image or video reference on every request.
     supports_t2va: bool,
     pdd: ?h3.Pdd,
@@ -68,7 +69,6 @@ const Engine = struct {
     fn path(e: *const Engine, comptime name: []const u8) ![]u8 {
         return std.fmt.allocPrint(gpa, "{s}/" ++ name, .{e.model_dir});
     }
-
 };
 
 fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
@@ -84,6 +84,8 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     const geometry = config.geometry(gpa, cfg) catch |err| return fail(out, err);
     const pdd = h3.Pdd.fromConfig(gpa, cfg) catch |err| return fail(out, err);
     const contract = vsa.Contract.fromConfig(gpa, cfg) catch |err| return fail(out, err);
+    const realita = config.declaresTask(gpa, cfg, "refa2v");
+    if (realita and (pdd != null or contract != null or geometry.two_time != null)) return fail(out, error.InvalidRealitaConfig);
     const e = gpa.create(Engine) catch return fail(out, error.OutOfMemory);
     const owns = ctx.stream.ctx == null;
     e.* = .{
@@ -95,7 +97,8 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         .owns_stream = owns,
         .machine = if (ctx.machine) |m| m.* else .{},
         .geometry = geometry,
-        .supports_refs = config.declaresTask(gpa, cfg, "ref2va"),
+        .realita = realita,
+        .supports_refs = realita or config.declaresTask(gpa, cfg, "ref2va"),
         .supports_t2va = config.declaresTask(gpa, cfg, "t2va"),
         .pdd = pdd,
         .vsa = contract,
@@ -200,14 +203,23 @@ fn wav32kStereo(b64: []const u8) ![]f32 {
 
 /// `[2, L]` f32 from interleaved stereo: the channels ride the batch axis.
 fn planar(pcm: []const f32) !A {
-    const frames = pcm.len / 2;
-    const p = try gpa.alloc(f32, pcm.len);
+    return planarSized(pcm, null);
+}
+
+fn planarSized(pcm: []const f32, driving_frames: ?usize) !A {
+    const frames = driving_frames orelse pcm.len / 2;
+    const p = try gpa.alloc(f32, frames * 2);
     defer gpa.free(p);
-    for (0..frames) |i| {
+    const n = @min(frames, pcm.len / 2);
+    @memset(p[n..frames], 0);
+    @memset(p[frames + n ..], 0);
+    for (0..n) |i| {
         p[i] = pcm[i * 2];
         p[frames + i] = pcm[i * 2 + 1];
     }
-    return mlx.mlx_array_new_data(p.ptr, &[_]c_int{ 2, @intCast(frames) }, 2, .float32);
+    // Realita expands mono *after* encoding. Reference tracks always need two channels.
+    const mono = driving_frames != null and std.mem.eql(f32, p[0..n], p[frames..][0..n]);
+    return mlx.mlx_array_new_data(p.ptr, &[_]c_int{ if (mono) 1 else 2, @intCast(frames) }, 2, .float32);
 }
 
 /// Every `stride`-th frame at `th`x`tw`: `[1,3,T,H,W]` for the VAE (`cat_axis` 2) or `[n,3,H,W]` for the tower (0).
@@ -225,9 +237,17 @@ fn videoFrames(frames: []const []u8, th: u32, tw: u32, stride: u32, cat_axis: c_
     return g.escape(try g.concat(parts.items, cat_axis));
 }
 
+fn badRefImage(req: *const abi.Request, index: usize) Verdict {
+    return req.refuseFmt(.unsupported, "a 'ref_images' entry could not be decoded (PNG/JPEG expected)", "could not decode 'ref_images'[{d}] (PNG/JPEG expected)", .{index});
+}
+
+fn badRefVideo(req: *const abi.Request, index: usize) Verdict {
+    return req.refuseFmt(.unsupported, "a 'ref_videos' frame could not be decoded (PNG/JPEG expected)", "could not decode a 'ref_videos'[{d}] frame (PNG/JPEG expected)", .{index});
+}
+
 /// The REF2VA references decoded into `out` in `resolveRefs` order; a reference the server cannot use is a named
 /// refusal, never dropped (the generation would succeed and ignore what the user asked it to follow).
-fn references(req: *const abi.Request, b: *const job.Body, gen_w: u32, gen_h: u32, gen_frames: u32, chained: bool, s: mlx.mlx_stream, out: *std.ArrayList(h3.RefMedia)) !?Verdict {
+fn references(req: *const abi.Request, b: *const job.Body, gen_w: u32, gen_h: u32, gen_frames: u32, chained: bool, voice_ref: bool, s: mlx.mlx_stream, out: *std.ArrayList(h3.RefMedia)) !?Verdict {
     const mode: h3.RefImageSizing = blk: {
         const raw = b.str("ref_image_size") orelse break :blk .match;
         if (std.mem.eql(u8, raw, "match")) break :blk .match;
@@ -268,6 +288,11 @@ fn references(req: *const abi.Request, b: *const job.Body, gen_w: u32, gen_h: u3
     if (b.get("ref_audios")) |v| if (v == .array) for (v.array.items, 0..) |item, i| {
         if (item != .string) return bad("'ref_audios' must be an array of base64 WAV strings");
         const pcm = wav32kStereo(item.string) catch return req.refuseFmt(.unsupported, "a 'ref_audios' entry could not be decoded", "'ref_audios'[{d}] must be a PCM16/PCM24/float32 WAV", .{i});
+        errdefer gpa.free(pcm);
+        if (voice_ref and (pcm.len == 0 or pcm.len / 2 > 15 * @import("audio.zig").SAMPLE_RATE)) {
+            gpa.free(pcm);
+            return bad("Realita 'ref_audios' must contain a nonempty voice sample up to 15 seconds");
+        }
         try audios.append(a, pcm);
     };
     if (images.items.len + videos.items.len + audios.items.len == 0) return null;
@@ -275,7 +300,7 @@ fn references(req: *const abi.Request, b: *const job.Body, gen_w: u32, gen_h: u3
     // Source dimensions are all `resolveRefs` sizes from: an unmeasurable reference is refused here, by field.
     const in_i = try a.alloc(h3.RefInput, images.items.len);
     for (images.items, in_i, 0..) |bytes, *r, i| {
-        const sz = image_pixels.nativeSize(bytes) orelse return req.refuseFmt(.unsupported, "a 'ref_images' entry could not be decoded (PNG/JPEG expected)", "could not decode 'ref_images'[{d}] (PNG/JPEG expected)", .{i});
+        const sz = image_pixels.nativeSize(bytes) orelse return badRefImage(req, i);
         r.* = .{ .kind = .image, .w = sz.w, .h = sz.h };
     }
     const in_v = try a.alloc(h3.RefInput, videos.items.len);
@@ -301,23 +326,21 @@ fn references(req: *const abi.Request, b: *const job.Body, gen_w: u32, gen_h: u3
             .image => {
                 const bytes = images.items[r.src_index];
                 const vfit = h3.h3v.fitCanvas(r.canvas.h, r.canvas.w);
-                const undecodable = req.refuseFmt(.unsupported, "a 'ref_images' entry could not be decoded (PNG/JPEG expected)", "could not decode 'ref_images'[{d}] (PNG/JPEG expected)", .{r.src_index});
-                media.pixels = pm1Frame(bytes, r.canvas.h, r.canvas.w, .bfloat16, s) orelse return undecodable;
-                media.vision = pm1Frame(bytes, vfit.h, vfit.w, .bfloat16, s) orelse return undecodable;
+                media.pixels = pm1Frame(bytes, r.canvas.h, r.canvas.w, .bfloat16, s) orelse return badRefImage(req, r.src_index);
+                media.vision = pm1Frame(bytes, vfit.h, vfit.w, .bfloat16, s) orelse return badRefImage(req, r.src_index);
             },
             .video => {
                 const fr = videos.items[r.src_index];
                 const vfit = h3.h3v.fitCanvas(r.canvas.h, r.canvas.w);
-                const undecodable = req.refuseFmt(.unsupported, "a 'ref_videos' frame could not be decoded (PNG/JPEG expected)", "could not decode a 'ref_videos'[{d}] frame (PNG/JPEG expected)", .{r.src_index});
-                media.pixels = try videoFrames(fr[0..r.frames], r.canvas.h, r.canvas.w, 1, 2, s) orelse return undecodable;
-                media.vision = try videoFrames(fr[0..r.frames], vfit.h, vfit.w, h3.qwenFrameStride(), 0, s) orelse return undecodable;
+                media.pixels = try videoFrames(fr[0..r.frames], r.canvas.h, r.canvas.w, 1, 2, s) orelse return badRefVideo(req, r.src_index);
+                media.vision = try videoFrames(fr[0..r.frames], vfit.h, vfit.w, h3.qwenFrameStride(), 0, s) orelse return badRefVideo(req, r.src_index);
                 if (tracks.items[r.src_index]) |pcm| media.waveform = try planar(pcm);
             },
             .audio => media.waveform = try planar(audios.items[r.src_index]),
         }
         log.info("[video] minimax-h3 reference {s} #{d}: {d}x{d} {d}f, latent {d}x{d}x{d}, audio_t {d}\n", .{
-            @tagName(r.kind), r.ordinal,   r.canvas.w, r.canvas.h,
-            r.frames,        r.latent_t, r.latent_h, r.latent_w,
+            @tagName(r.kind), r.ordinal,  r.canvas.w, r.canvas.h,
+            r.frames,         r.latent_t, r.latent_h, r.latent_w,
             r.audio_t,
         });
     }
@@ -435,7 +458,7 @@ fn initClip(req: *const abi.Request, b: *const job.Body, need: InitNeeds, s: mlx
 }
 
 /// Live memory: host RAM (what the OS will grant, and the total) from the request's machine, and the GPU's
-/// working-set room. Unknown host RAM keeps nothing resident and skips the staged-canvas check.
+/// working-set room. Unknown host RAM keeps nothing resident.
 pub const Mem = struct { host_avail: u64 = 0, total: u64 = 0, gpu_limit: u64, gpu_active: u64 };
 
 pub fn memNow(req: *const abi.Request) Mem {
@@ -443,6 +466,33 @@ pub fn memNow(req: *const abi.Request) Mem {
     _ = mlx.mlx_get_active_memory(&active);
     const m = req.machine orelse &abi.Machine{};
     return .{ .host_avail = m.ram_available, .total = m.ram_total, .gpu_limit = mlx.maxRecommendedWorkingSet(), .gpu_active = active };
+}
+
+const RealitaTask = enum { refa2v, ref2va, refa2va };
+const Motions = std.MultiArrayList(struct { start: u32, text: []const u8 });
+
+// Realita's manifest uses inclusive end frames. Each segment occupies
+// whole 17-frame chunks, with five extra decoder frames at the very end.
+fn parseSegments(value: std.json.Value, out: *Motions, frames: *u32) ?Verdict {
+    if (value != .array or value.array.items.len == 0) return bad("'segments' must be a nonempty list");
+    var last: i64 = -1;
+    var chunks: u32 = 0;
+    for (value.array.items, 0..) |item, i| {
+        if (item != .object) return bad("Realita 'segments' must contain objects");
+        const text = item.object.get("motion_text") orelse return bad("each segment needs 'motion_text'");
+        if (text != .string or std.mem.trim(u8, text.string, " \t\r\n").len == 0) return bad("'motion_text' must be a nonempty string");
+        const end = item.object.get("end_frame") orelse return bad("each segment needs an inclusive 'end_frame'");
+        if (end != .integer or end.integer <= last or end.integer >= 1 << 24) return bad("'end_frame' must be an increasing frame index");
+        const tail: u32 = if (i + 1 == value.array.items.len) 5 else 0;
+        const length: u32 = @intCast(end.integer - last);
+        if (length < 17 + tail) return bad("'end_frame' must allow 17 frames per segment and 22 for the last");
+        if ((length - tail) % 17 != 0) return bad("'end_frame' must align to 17-frame chunks with five extra frames at the end");
+        out.append(gpa, .{ .start = chunks, .text = text.string }) catch return Verdict.refuse(.busy, "out of memory");
+        chunks += (length - tail) / 17;
+        last = end.integer;
+    }
+    frames.* = 17 * chunks + 5;
+    return null;
 }
 
 fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) callconv(.c) Verdict {
@@ -456,30 +506,105 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     // H3 is CFG-distilled and single-pipeline, so there is nothing they could have selected.
 
     const turbo = b.flag("turbo");
-    const pdd_steps: ?u32 = if (e.pdd) |p| p.steps() else null;
+    const motion = b.str("motion_prompt");
+    var segments: Motions = .empty;
+    defer segments.deinit(gpa);
+    var segment_frames: u32 = 0;
+    if (fieldSet(&b, "segments")) {
+        if (!e.realita) return bad("'segments' requires a Realita pack");
+        if (fieldSet(&b, "motion_prompt")) return bad("use 'segments' or 'motion_prompt', not both");
+        if (parseSegments(b.get("segments").?, &segments, &segment_frames)) |v| return v;
+        if (fieldSet(&b, "num_frames") and b.uint("num_frames") != segment_frames)
+            return bad("'num_frames' must match the aligned segment duration or be omitted");
+    }
+    const preview_only = b.flag("preview_only");
+    if (preview_only and (!e.realita or !job.progressOf(progress).wantsPreview()))
+        return bad("'preview_only' requires a Realita pack with 'stream' and 'preview' enabled");
+    const task = if (e.realita and fieldSet(&b, "task"))
+        std.meta.stringToEnum(RealitaTask, b.str("task") orelse "") orelse return bad("Realita 'task' must be refa2v, ref2va or refa2va")
+    else
+        .refa2v;
+    if (e.realita) {
+        if (turbo or e.lora_n > 0) return bad("Realita does not support turbo or LoRAs");
+        if (b.get("fast")) |v| if (v != .bool) return bad("Realita 'fast' must be a boolean");
+        if (task != .refa2v and fieldSet(&b, "driving_audio"))
+            return bad("'driving_audio' is only used with task refa2v");
+        if (task == .refa2va) {
+            const voices = b.get("ref_audios") orelse return bad("refa2va requires one WAV in 'ref_audios'");
+            if (voices != .array or voices.array.items.len != 1 or voices.array.items[0] != .string or voices.array.items[0].string.len == 0)
+                return bad("refa2va requires one WAV in 'ref_audios'");
+        } else if (fieldSet(&b, "ref_audios")) return bad("'ref_audios' requires task refa2va");
+        if (task != .refa2v and segments.len == 0) {
+            if (motion == null) return bad("Native speech needs 'motion_prompt' containing the dialogue");
+            if (!fieldSet(&b, "num_frames")) return bad("Native speech needs 'num_frames' to set the clip duration");
+        }
+        inline for (.{ "ref_videos", "first_frame_image", "last_frame_image", "init_video", "init_step" }) |key| {
+            if (fieldSet(&b, key)) return bad("Realita does not support '" ++ key ++ "'");
+        }
+        inline for (.{ "width", "height", "num_frames", "chain_windows" }) |key| {
+            if (fieldSet(&b, key) and (b.uint(key) orelse 0) == 0) return bad("'" ++ key ++ "' must be a positive integer");
+        }
+        if (fieldSet(&b, "motion_prompt") and (motion == null or std.mem.trim(u8, motion.?, " \t\n\r").len == 0)) return bad("'motion_prompt' must be a nonempty string");
+    } else if (fieldSet(&b, "driving_audio") or fieldSet(&b, "motion_prompt")) return bad("'driving_audio' and 'motion_prompt' require a Realita pack");
+    const student = e.realita or e.pdd != null;
     const two_time = if (e.geometry.two_time) |*tt| tt else null;
-    if (turbo and (pdd_steps != null or two_time != null)) return bad("'turbo' is the base model's few-step adapter — this pack is already a distilled student and runs its own trained steps");
+    if (turbo and (student or two_time != null)) return bad("'turbo' is the base model's few-step adapter — this pack is already a distilled student and runs its own trained steps");
     if (two_time != null and e.lora_n > 0) return bad("'lora_paths' targets the base model's blocks — a two-time pack has dropped and factored some of them");
     if (turbo and dir.fileBytes("turbo_lora.safetensors") == 0) return bad("this pack has no turbo_lora.safetensors — download minimax_h3_turbo_4step_ema_ckpt850.safetensors from hf.co/larryvrh/MiniMax-H3-Turbo-Lora (Apache-2.0) into the model folder as turbo_lora.safetensors");
 
     const width = u32Field(&b, "width", h3.geometry.DEFAULT_SIDE);
     const height = u32Field(&b, "height", h3.geometry.DEFAULT_SIDE);
-    const steps = if (pdd_steps) |n|
-        stepsIn(&b, n, n, n) orelse return req.refuseFmt(.unsupported, "this pack runs a fixed step count — omit 'steps'", "this pack is a distilled student that runs exactly {d} steps — omit 'steps' or send {d}", .{ n, n })
-    else if (two_time) |tt| tts: {
+    const steps = if (e.realita)
+        stepsIn(&b, 4, 2, 4) orelse return bad("Realita supports 2, 3 or 4 steps (default 4)")
+    else if (e.pdd) |p| blk: {
+        const n = p.steps();
+        break :blk stepsIn(&b, n, n, n) orelse return req.refuseFmt(.unsupported, "this pack runs a fixed step count — omit 'steps'", "this pack is a distilled student that runs exactly {d} steps — omit 'steps' or send {d}", .{ n, n });
+    } else if (two_time) |tt| tts: {
         const n = stepsIn(&b, tt.default_steps, 1, h3.TwoTime.MAX_STEPS) orelse 0;
         if (tt.grid(n) == null) return req.refuseFmt(.unsupported, "this pack samples only the step counts it was trained for", "this pack samples only the step counts it was trained for ({any}) — omit 'steps' for {d}", .{ tt.steps[0..tt.n_grids], tt.default_steps });
         break :tts n;
-    } else
-        stepsIn(&b, if (turbo) 4 else 30, 1, 100) orelse return bad("'steps' must be in [1,100]");
+    } else stepsIn(&b, if (turbo) 4 else 30, 1, 100) orelse return bad("'steps' must be in [1,100]");
     const seed = b.uint("seed") orelse 0;
-    const requested_frames = u32Field(&b, "num_frames", h3.geometry.DEFAULT_FRAMES);
+    var requested_frames = u32Field(&b, "num_frames", if (segments.len > 0) segment_frames else h3.geometry.DEFAULT_FRAMES);
     if (width % 32 != 0 or height % 32 != 0) return bad("width and height must be multiples of 32");
     if (turbo and steps < 4) return bad("turbo needs at least 4 steps (the distillation's own floor, and its default)");
 
     // Chained windows: FL2VA carries `.first` keyframes, REF2VA appends the previous window's tail; `num_frames` is per window.
     const chain_windows = u32Field(&b, "chain_windows", 1);
     if (chain_windows < 1 or chain_windows > 6) return bad("chain_windows must be 1-6");
+
+    var driving: ?A = null;
+    defer if (driving) |arr| {
+        _ = mlx.mlx_array_free(arr);
+    };
+    if (e.realita) {
+        if (chain_windows != 1) return bad("Realita does not support 'chain_windows' > 1");
+        const explicit = segments.len > 0 or fieldSet(&b, "num_frames");
+        if (explicit and requested_frames < 22) return bad("Realita needs at least 22 frames — omit 'num_frames' to fit the WAV");
+        const minimum = if (explicit) h3.temporalShape(requested_frames).frame_count else 22;
+        if (@as(u64, width) * height > video_out.MAX_RGB_BYTES / (3 * minimum)) return bad(video_out.TOO_LARGE);
+        const portraits = b.get("ref_images") orelse return bad("Realita requires exactly one portrait in 'ref_images'");
+        if (portraits != .array or portraits.array.items.len != 1 or portraits.array.items[0] != .string or portraits.array.items[0].string.len == 0) return bad("Realita requires exactly one portrait in 'ref_images'");
+        if (task == .refa2v and b.str("driving_audio") == null) return bad("Realita requires 'driving_audio' (base64 WAV)");
+        if (dir.fileBytes("audio_vae.safetensors") == 0) return bad("Realita requires audio_vae.safetensors");
+    }
+    if (e.realita and task == .refa2v) {
+        const explicit = segments.len > 0 or fieldSet(&b, "num_frames");
+        const wav_b64 = b.str("driving_audio").?;
+        const pcm = wav32kStereo(wav_b64) catch return bad("'driving_audio' must be a PCM16/PCM24/float32 WAV");
+        defer gpa.free(pcm);
+        if (pcm.len == 0) return bad("'driving_audio' cannot be empty");
+        const rate = @import("audio.zig").SAMPLE_RATE;
+        const have = pcm.len / 2;
+        if (!explicit) requested_frames = @intCast(@max(22, (have * h3.FPS + rate - 1) / rate));
+        const hop = @import("audio.zig").HOP_LENGTH;
+        const want = @as(usize, h3.temporalShape(requested_frames).audio_t) * hop;
+        // The last video chunk is padded to a full rung. An explicit frame count describes the unpadded clip.
+        const requested_samples = @as(u64, requested_frames) * rate / h3.FPS;
+        if (explicit and (@max(have, requested_samples) - @min(have, requested_samples) > hop))
+            return bad("'driving_audio' duration does not match 'num_frames' — omit 'num_frames' to fit the WAV");
+        driving = planarSized(pcm, want) catch |err| return job.failure(err, "Realita audio preparation failed");
+    }
 
     // Snapped to the model's own ladder, and said so: a silently different length drifts the client's audio mux.
     const shape = h3.temporalShape(requested_frames);
@@ -499,7 +624,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     }
     const has_refs = fieldSet(&b, "ref_images") or fieldSet(&b, "ref_videos") or fieldSet(&b, "ref_audios");
     if (has_refs and !e.supports_refs) return bad("this MiniMax-H3 pack does not support references (it declares no 'ref2va' task) — load a REF2VA checkpoint");
-    if (has_refs) if (references(req, &b, width, height, shape.frame_count, chain_windows > 1, s, &refs) catch |err| return job.failure(err, "MiniMax-H3 generation failed")) |v| return v;
+    if (has_refs) if (references(req, &b, width, height, shape.frame_count, chain_windows > 1, task == .refa2va, s, &refs) catch |err| return job.failure(err, "MiniMax-H3 generation failed")) |v| return v;
     if (e.supports_refs and !e.supports_t2va) {
         const visual = for (refs.items) |m| {
             if (m.ref.kind != .audio) break true;
@@ -517,7 +642,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .requested_frames = requested_frames,
         .audio_t = shape.audio_t,
         .steps = steps,
-        .pdd = pdd_steps != null,
+        .pdd = student,
         .chain_windows = chain_windows,
         .audio_vae = dir.fileBytes("audio_vae.safetensors") > 0,
     }, s, &init) catch |err| return job.failure(err, "MiniMax-H3 generation failed")) |v| return v;
@@ -527,7 +652,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
 
     // The request's own activations price the resident plan; when it does not fit, the staged DiT stage is checked
     // here, before any stage loads, since a Metal OOM mid-step is uncatchable.
-    const distilled = turbo or pdd_steps != null or two_time != null;
+    const distilled = turbo or student or two_time != null;
     const fast: ?bool = if (b.get("fast")) |v| (if (v == .bool) v.bool else null) else null;
     const speed = h3.resolveSpeed(fast, distilled);
     const bcast_row: u64 = if (speed.bcast_k > 0) @as(u64, e.geometry.dit.num_layers) * e.geometry.dit.hidden_size * 2 else 0;
@@ -544,12 +669,31 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         if (kf.anchor == .last) break true;
     } else false;
     const has_audio_vae = dir.fileBytes("audio_vae.safetensors") > 0;
-    const rows = config.worstChainRows(width, height, shape.frame_count, @intCast(kfs.n), has_last_kf, chain_windows, e.supports_refs, ref_rows_buf[0..refs.items.len], has_audio_vae);
-    const activations = config.activationBytes(rows, bcast_row);
+    const ref_rows = ref_rows_buf[0..refs.items.len];
+    const motions: []const []const u8 = if (!e.realita) &.{} else if (segments.len > 0) segments.items(.text) else &.{motion orelse "The person speaks naturally."};
+    const starts: []const u32 = if (segments.len > 0) segments.items(.start) else &.{0};
+    const rows, const activations = if (e.realita) blk: {
+        const image = refs.items[0].ref.canvas;
+        const vision = @import("vision.zig").gridFor(image.h, image.w).mergedTokens();
+        var motion_bytes: usize = 0;
+        for (motions) |line| motion_bytes += line.len;
+        const input = config.StreamingInputs{
+            .width = width,
+            .height = height,
+            .conditions = config.refRows(ref_rows) + vision + prompt.len + motion_bytes + 128,
+            .starts = starts,
+        };
+        const budget = input.cost(shape.frame_count, preview_only, e.geometry.dit);
+        break :blk .{ budget.rows, budget.bytes };
+    } else blk: {
+        const n = config.worstChainRows(width, height, shape.frame_count, @intCast(kfs.n), has_last_kf, chain_windows, e.supports_refs, ref_rows, has_audio_vae);
+        break :blk .{ n, config.activationBytes(n, bcast_row) };
+    };
     const mem = memNow(req);
     const vae_file = dir.fileBytes("video_vae.safetensors");
-    const encode_held = config.requestEncodeHeld(width, height, shape.frame_count, init.pixels != null, chain_windows, e.supports_refs, ref_rows_buf[0..refs.items.len]);
+    const encode_held = config.requestEncodeHeld(width, height, shape.frame_count, init.pixels != null, chain_windows, e.supports_refs, ref_rows);
     const plan = config.plan(.{
+        .streaming = e.realita,
         .sizes = .{
             .te = dir.fileBytes("text_encoder.safetensors"),
             .dit_file = config.ditFileBytes(dir, &e.machine),
@@ -579,11 +723,14 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         return switch (r.what) {
             .encode => req.refuseFmt(.too_large, "the 'init_video' encode does not fit in memory", "the 'init_video' encode needs ~{d:.1} GB (the video VAE and its 256-px tile passes) but {d:.1} GB is available", .{ @as(f64, @floatFromInt(r.need)) / gb, @as(f64, @floatFromInt(r.avail)) / gb }),
             .canvas => canvas: {
+                if (e.realita) break :canvas req.refuseFmt(.too_large, "Realita needs more memory", "Realita {d}x{d} x {d} frames needs ~{d:.1} GB but {d:.1} GB is available. Streaming keeps both video and audio codecs loaded. Use a smaller canvas or free memory.", .{
+                    width, height, shape.frame_count, @as(f64, @floatFromInt(r.need)) / gb, @as(f64, @floatFromInt(r.avail)) / gb,
+                });
                 const cache = bcast_row > 0;
                 break :canvas req.refuseFmt(.too_large, "the canvas does not fit in memory: use a smaller canvas or fewer frames", "{d}x{d} x {d} frames needs ~{d:.1} GB ({d:.1} GB DiT{s} + {d:.1} GB for {d} sequence rows{s}) but {d:.1} GB is available: use a smaller canvas or fewer frames{s}", .{
-                    width,                                     height,                                 shape.frame_count,
-                    @as(f64, @floatFromInt(r.need)) / gb,      @as(f64, @floatFromInt(r.dit)) / gb,    if (mlx.cudaAvailable()) " paged to RAM" else "",
-                    @as(f64, @floatFromInt(activations)) / gb, rows,                                   if (cache) " with the fast recipe's attention cache" else "",
+                    width,                                     height,                                                              shape.frame_count,
+                    @as(f64, @floatFromInt(r.need)) / gb,      @as(f64, @floatFromInt(r.dit)) / gb,                                 if (mlx.cudaAvailable()) " paged to RAM" else "",
+                    @as(f64, @floatFromInt(activations)) / gb, rows,                                                                if (cache) " with the fast recipe's attention cache" else "",
                     @as(f64, @floatFromInt(r.avail)) / gb,     if (cache) ", or \"turbo\", which keeps no attention cache" else "",
                 });
             },
@@ -605,11 +752,27 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     for (e.lora_paths[0..e.lora_n], 0..) |p, i| paths_c[i] = p;
     const io = std.Io.Threaded.global_single_threaded.io();
     var res = h3.generate(gpa, io, paths, .{
+        .condition_key = if (e.realita and plan.resident != null) @import("realita_cache.zig").conditionKey(
+            b.get("ref_images").?.array.items[0].string,
+            if (task == .refa2va) b.get("ref_audios").?.array.items[0].string else "",
+            prompt,
+            seed,
+            width,
+            height,
+            refs.items[0].ref.canvas.w,
+            refs.items[0].ref.canvas.h,
+        ) else null,
         .geometry = e.geometry,
         .resident = if (plan.resident != null) &e.resident else null,
         .resident_bytes = plan.resident orelse 0,
         .encode_lift = plan.lift,
         .prompt = prompt,
+        .driving_audio = driving,
+        .preview_only = preview_only,
+        .fast_decode = if (e.realita) fast orelse true else speed.bcast_k != 0,
+        .motions = motions,
+        .motion_starts = starts,
+        .shift_video = if (e.realita) h3.realitaShift(steps, @max(width, height), fast orelse true) else h3.SIGMA_SHIFT_VIDEO,
         .width = width,
         .height = height,
         .frames = requested_frames,
@@ -628,6 +791,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .init = init.clip(),
     }, job.progressOf(progress), s) catch |err| return switch (err) {
         error.Cancelled => job.client_left,
+        error.MissingMiniMaxH3AudioWeight => Verdict.refuse(.failed, "MiniMax-H3 audio_vae.safetensors is missing required weights. Use a complete audio VAE for this pack."),
         // The LoRA failures are the user's to fix, each with its own remedy.
         error.LoraNoMatch => bad("a LoRA has no modules matching MiniMax-H3's DiT — wrong architecture for this adapter?"),
         error.BadLoraPath => bad("'lora_paths' must be absolute paths to .safetensors files"),
@@ -636,7 +800,10 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         else => if (lora.lokrRefusal(err)) |why| Verdict.named(.unsupported, why) else job.failure(err, "MiniMax-H3 generation failed"),
     };
     defer res.deinit();
-    const members = encodeResult(&res, s) catch |err| return job.failure(err, "MiniMax-H3 generation failed");
+    const members = if (preview_only)
+        std.fmt.allocPrint(gpa, "\"frames\":{d},\"height\":{d},\"width\":{d},\"fps\":{d},\"format\":\"jpeg\"", .{ res.frame_count, height, width, h3.FPS }) catch return job.failure(error.OutOfMemory, "out of memory")
+    else
+        encodeResult(&res, s) catch |err| return job.failure(err, "MiniMax-H3 generation failed");
     gpa.free(e.result);
     e.result = members;
     return .ok;
@@ -841,6 +1008,7 @@ test "minimax_h3 plugin: a seeded clip on the tiny pack is deterministic JSON me
     try testing.expectEqualStrings(first, (try pack.run(pack.fx.body)).ok);
     inline for (.{
         .{ "{}", "missing 'prompt'" },
+        .{ "{\"prompt\":\"x\",\"driving_audio\":\"AAAA\",\"width\":70}", "'driving_audio' and 'motion_prompt' require a Realita pack" },
         .{ "{\"prompt\":\"x\",\"width\":70}", "width and height must be multiples of 32" },
         .{ "{\"prompt\":\"x\",\"steps\":0}", "'steps' must be in [1,100]" },
         .{ "{\"prompt\":\"x\",\"chain_windows\":7}", "chain_windows must be 1-6" },
@@ -870,6 +1038,21 @@ test "minimax_h3 plugin: a canvas past the live memory is refused before any sta
     try testing.expect(v.code == .too_large);
     try testing.expect(std.mem.startsWith(u8, buf[0..len], "64x64 x 5 frames needs ~"));
     try testing.expect(std.mem.endsWith(u8, buf[0..len], "GB is available: use a smaller canvas or fewer frames"));
+
+    const a = arena.allocator();
+    var fx = try refTasksFixture(a, false, "\"tasks\":[\"refa2v\"]");
+    fx.files = try std.mem.concat(a, sdk.fixture.File, &.{ fx.files, &.{.{ .name = "audio_vae.safetensors", .bytes = "unused" }} });
+    var avatar = try MediaPack.openFixture(a, fx);
+    defer avatar.close();
+    const avatar_dir = avatar.mem.packDir();
+    var joint = req;
+    joint.dir = &avatar_dir;
+    joint.body = .of(try std.fmt.allocPrint(a, "{{\"task\":\"ref2va\",\"prompt\":\"A speaker\",\"motion_prompt\":\"Hello\",\"steps\":2,\"width\":672,\"height\":672,\"num_frames\":56,\"ref_images\":{s}}}", .{try testFrames(a, 1, 64, 64)}));
+    const refusal = table.step(avatar.engine, &joint, &.{ .ctx = null, .report = Quiet.report, .boundary = Quiet.boundary });
+    try testing.expectEqual(@TypeOf(refusal.code).too_large, refusal.code);
+    try testing.expect(std.mem.indexOf(u8, buf[0..len], "video and audio codecs") != null);
+    const engine: *Engine = @ptrCast(@alignCast(avatar.engine));
+    try testing.expect(!engine.resident.held());
 }
 
 test "minimax_h3 plugin: a reference the server cannot use is refused by name, never dropped" {
@@ -897,7 +1080,7 @@ test "minimax_h3 plugin: a reference the server cannot use is refused by name, n
             out.deinit(gpa);
         }
         len = 0;
-        const v = (try references(&req, &b, 864, 480, 124, false, s, &out)) orelse return error.ExpectedRejection;
+        const v = (try references(&req, &b, 864, 480, 124, false, false, s, &out)) orelse return error.ExpectedRejection;
         const msg = if (len > 0) buf[0..len] else v.why.slice();
         testing.expect(std.mem.indexOf(u8, msg, c.needle) != null) catch |e| {
             std.debug.print("{s}: {s}\n", .{ c.body, msg });
@@ -909,8 +1092,36 @@ test "minimax_h3 plugin: a reference the server cannot use is refused by name, n
     defer none_b.deinit();
     var none: std.ArrayList(h3.RefMedia) = .empty;
     defer none.deinit(gpa);
-    try testing.expect((try references(&req, &none_b, 864, 480, 124, false, s, &none)) == null);
+    try testing.expect((try references(&req, &none_b, 864, 480, 124, false, false, s, &none)) == null);
     try testing.expectEqual(@as(usize, 0), none.items.len);
+}
+
+test "minimax_h3 plugin: valid references leave no refusal to mask a later failure" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const image = try testFrames(a, 1, 64, 64);
+    const video = try testFrames(a, 5, 64, 64);
+    for ([_][]const u8{
+        try std.fmt.allocPrint(a, "{{\"ref_images\":{s}}}", .{image}),
+        try std.fmt.allocPrint(a, "{{\"ref_videos\":[{{\"frames\":{s}}}]}}", .{video}),
+    }) |body| {
+        var buf: [256]u8 = undefined;
+        var len: usize = 0;
+        const req: abi.Request = .{ .body = .of(body), .message = .{ .ptr = &buf, .cap = buf.len, .len = &len } };
+        var b = job.Body.parse(testing.allocator, body).?;
+        defer b.deinit();
+        var out: std.ArrayList(h3.RefMedia) = .empty;
+        defer {
+            for (out.items) |*ref| ref.deinit();
+            out.deinit(gpa);
+        }
+        try testing.expect(try references(&req, &b, 64, 64, 5, false, false, s, &out) == null);
+        try testing.expectEqual(@as(usize, 1), out.items.len);
+        try testing.expectEqualStrings("", buf[0..len]);
+    }
 }
 
 test "minimax_h3 plugin: reference audio arrives as 32 kHz stereo in the encoder's planar shape" {
@@ -1166,10 +1377,9 @@ test "minimax_h3 plugin: an init_video run starts from the clip at init_step; a 
     try testing.expectEqualStrings(first, (try pack.run(body)).ok);
 }
 
-fn refTasksFixture(a: std.mem.Allocator, with_encoder: bool, t2va: bool) !sdk.fixture.Fixture {
+fn refTasksFixture(a: std.mem.Allocator, with_encoder: bool, tasks: []const u8) !sdk.fixture.Fixture {
     var fx = if (with_encoder) try EncoderPackRoot.conformanceFixture(a) else try conformanceFixture(a);
     const files = try a.dupe(sdk.fixture.File, fx.files);
-    const tasks: []const u8 = if (t2va) "\"tasks\":[\"t2va\",\"ref2va\"]" else "\"tasks\":[\"ref2va\"]";
     for (files) |*f| if (std.mem.eql(u8, f.name, "config.json")) {
         const s1 = try std.mem.replaceOwned(u8, a, f.bytes, "\"partition\":\"fl2va\"", "\"partition\":\"ref2va\"");
         f.bytes = try std.mem.replaceOwned(u8, a, s1, "\"tasks\":[\"t2va\",\"fl2va\"]", tasks);
@@ -1182,7 +1392,7 @@ const RefChainPackRoot = struct {
     pub const plugin = config.plugin;
     pub const table = @import("plugin.zig").table;
     pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
-        return refTasksFixture(a, false, true);
+        return refTasksFixture(a, false, "\"tasks\":[\"t2va\",\"ref2va\"]");
     }
 };
 
@@ -1190,7 +1400,7 @@ const OmniChainPackRoot = struct {
     pub const plugin = config.plugin;
     pub const table = @import("plugin.zig").table;
     pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
-        return refTasksFixture(a, true, false);
+        return refTasksFixture(a, true, "\"tasks\":[\"ref2va\"]");
     }
 };
 
@@ -1256,3 +1466,91 @@ test "minimax_h3 plugin: ref-only Omni pack enforces chained ref caps and bills 
 }
 
 const MediaPack = @import("../../sdk/testing/media_pack.zig").MediaPack(@This());
+
+test "minimax_h3 resident video: keep the decoder for a second regular H3 clip and release it with the model" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!config.residentEnabled()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack.open(arena.allocator());
+    defer pack.close();
+    const dir = pack.mem.packDir();
+    const memory = abi.Machine{ .ram_total = 64 << 30, .ram_available = 60 << 30 };
+    const req = abi.Request{ .body = .of(pack.fx.body), .machine = &memory, .dir = &dir };
+    const Quiet = struct {
+        fn report(_: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {}
+        fn boundary(_: ?*anyopaque) callconv(.c) bool {
+            return false;
+        }
+    };
+    const progress = abi.Progress{ .ctx = null, .report = Quiet.report, .boundary = Quiet.boundary };
+    const e: *Engine = @ptrCast(@alignCast(pack.engine));
+    try testing.expect(table.step(pack.engine, &req, &progress).code == .ok);
+    try testing.expect(e.resident.dit != null);
+    try testing.expect(e.resident.video_decoder != null);
+    try testing.expect(e.resident.tokenizer != null);
+    const vocabulary = e.resident.tokenizer.?.id_to_token.get(0).?.ptr;
+    const first = e.resident.video_decoder.?.blocks.ptr;
+    try testing.expect(table.step(pack.engine, &req, &progress).code == .ok);
+    try testing.expect(first == e.resident.video_decoder.?.blocks.ptr);
+    try testing.expectEqual(vocabulary, e.resident.tokenizer.?.id_to_token.get(0).?.ptr);
+    _ = e.resident.release();
+    try testing.expect(e.resident.tokenizer == null);
+    try testing.expect(!e.resident.held());
+}
+
+test "minimax_h3 realita driving audio collapses identical channels only" {
+    const same = [_]f32{ 1, 1, -0.5, -0.5 };
+    const mono = try planarSized(&same, 3);
+    defer _ = mlx.mlx_array_free(mono);
+    try testing.expectEqualSlices(c_int, &.{ 1, 3 }, mlx.getShape(mono));
+    try testing.expectEqualSlices(f32, &.{ 1, -0.5, 0 }, mlx.mlx_array_data_float32(mono).?[0..3]);
+    const stereo = try planarSized(&.{ 1, 1, -0.5, -0.4 }, 3);
+    defer _ = mlx.mlx_array_free(stereo);
+    try testing.expectEqualSlices(c_int, &.{ 2, 3 }, mlx.getShape(stereo));
+    const reference = try planar(&same);
+    defer _ = mlx.mlx_array_free(reference);
+    try testing.expectEqualSlices(c_int, &.{ 2, 2 }, mlx.getShape(reference));
+}
+
+test "minimax_h3 plugin: Realita requires a portrait, driving WAV and a supported step count" {
+    const RealitaPack = struct {
+        pub const plugin = config.plugin;
+        pub const table = @import("plugin.zig").table;
+        pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
+            return refTasksFixture(a, false, "\"tasks\":[\"refa2v\"]");
+        }
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try @import("../../sdk/testing/media_pack.zig").MediaPack(RealitaPack).open(arena.allocator());
+    defer pack.close();
+    inline for (.{
+        .{ "{\"prompt\":\"x\"}", "ref_images" },
+        .{ "{\"prompt\":\"x\",\"ref_images\":[\"AAAA\"]}", "driving_audio" },
+        .{ "{\"prompt\":\"x\",\"steps\":3}", "ref_images" },
+        .{ "{\"prompt\":\"x\",\"steps\":2}", "ref_images" },
+        .{ "{\"prompt\":\"x\",\"steps\":5}", "2, 3 or 4 steps" },
+        .{ "{\"prompt\":\"x\",\"steps\":1}", "2, 3 or 4 steps" },
+        .{ "{\"prompt\":\"x\",\"num_frames\":5}", "22" },
+        .{ "{\"prompt\":\"x\",\"height\":0}", "height" },
+        .{ "{\"prompt\":\"x\",\"chain_windows\":2}", "chain_windows" },
+        .{ "{\"prompt\":\"x\",\"motion_prompt\":1}", "motion_prompt" },
+        .{ "{\"prompt\":\"x\",\"task\":\"other\"}", "task" },
+        .{ "{\"prompt\":\"x\",\"preview_only\":true}", "preview_only" },
+        .{ "{\"prompt\":\"x\",\"task\":\"ref2va\",\"driving_audio\":\"AAA\"}", "driving_audio" },
+        .{ "{\"prompt\":\"x\",\"task\":\"refa2va\"}", "ref_audios" },
+        .{ "{\"prompt\":\"x\",\"task\":\"ref2va\",\"ref_audios\":[\"bad\"]}", "ref_audios" },
+        .{ "{\"prompt\":\"x\",\"task\":\"ref2va\"}", "motion_prompt" },
+        .{ "{\"prompt\":\"x\",\"task\":\"ref2va\",\"motion_prompt\":\"hi\"}", "num_frames" },
+        .{ "{\"prompt\":\"x\",\"task\":\"ref2va\",\"segments\":[]}", "segments" },
+        .{ "{\"prompt\":\"x\",\"task\":\"ref2va\",\"segments\":[{\"end_frame\":21,\"motion_text\":\"hello\"}]}", "ref_images" },
+        .{ "{\"prompt\":\"x\",\"task\":\"ref2va\",\"segments\":[{\"end_frame\":20,\"motion_text\":\"hello\"}]}", "end_frame" },
+        .{ "{\"prompt\":\"x\",\"task\":\"ref2va\",\"segments\":[{\"end_frame\":22,\"motion_text\":\"hello\"}]}", "end_frame" },
+        .{ "{\"prompt\":\"x\",\"task\":\"ref2va\",\"segments\":[{\"end_frame\":17,\"motion_text\":\"a\"},{\"end_frame\":39,\"motion_text\":\"b\"}]}", "end_frame" },
+    }) |c| {
+        const outcome = try pack.run(c[0]);
+        try testing.expect(outcome == .refused);
+        try testing.expect(std.mem.indexOf(u8, outcome.refused.why.slice(), c[1]) != null);
+    }
+}

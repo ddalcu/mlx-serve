@@ -27,6 +27,28 @@ fn eligibleDtype(dt: mlx.mlx_dtype) bool {
     return dt == .bfloat16 or dt == .float16;
 }
 
+pub const SNAKE_SOURCE = kernelSource("plugins/minimax_h3/kernels/snake.metal");
+var snake_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+pub fn snake(x: mlx.mlx_array, alpha: mlx.mlx_array, beta: mlx.mlx_array, up: mlx.mlx_array, down: mlx.mlx_array, s: mlx.mlx_stream) !?mlx.mlx_array {
+    if (!enabled() or !mlx.streamIsGpu(s)) return null;
+    const shape = mlx.getShape(x);
+    if (shape.len != 3 or shape[2] < 8 or @mod(shape[2], 8) != 0 or shape[1] <= 0) return null;
+    const inputs = [_]mlx.mlx_array{ x, alpha, beta, up, down };
+    for (inputs) |v| if (mlx.mlx_array_dtype(v) != .float32) return null;
+    const c: usize = @intCast(shape[2]);
+    if (mlx.mlx_array_size(alpha) != c or mlx.mlx_array_size(beta) != c or mlx.mlx_array_size(up) != 12 or mlx.mlx_array_size(down) != 12) return null;
+    if (snake_kernel == null) snake_kernel = try makeKernel("msv_h3_snake", &.{ "x", "alpha", "beta", "up", "down" }, &.{"y"}, SNAKE_SOURCE, "");
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, shape.ptr, 3, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(shape[1] + 31, 32) * 256, @divExact(shape[2], 8), shape[0]));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    var out: [1]mlx.mlx_array = undefined;
+    try apply(snake_kernel.?, cfg, &inputs, &out, s);
+    return out[0];
+}
+
 pub fn makeKernel(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, src: [*:0]const u8, header: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
     const in_vec = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
     defer _ = mlx.mlx_vector_string_free(in_vec);
@@ -67,23 +89,25 @@ pub fn apply(kernel: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fast_metal_kernel_c
 pub const QKV_SOURCE = kernelSource("plugins/minimax_h3/kernels/qkv_prep.metal");
 
 var qkv_kernel: ?mlx.mlx_fast_metal_kernel = null;
-const QkvKey = struct { h: c_int, half: c_int, seq: c_int, dt: mlx.mlx_dtype };
+pub const QkvMode = enum { dit, streaming, vae };
+const QkvKey = struct { mode: QkvMode, h: c_int, half: c_int, seq: c_int, dt: mlx.mlx_dtype };
 var qkv_key: ?QkvKey = null;
 var qkv_cfg: mlx.mlx_fast_metal_kernel_config = .{ .ctx = null };
 var qkv_engaged = false;
 
 pub const Qkv = struct { q: mlx.mlx_array, k: mlx.mlx_array, v: mlx.mlx_array };
 
-/// qkv [S, 3*H*128] (q | k | v thirds, head-major inside each); cos/sin [.., S, half] (any shape
-/// of S*half elements). Null outside the envelope — the caller keeps the chain.
-pub fn qkvPrep(qkv: mlx.mlx_array, q_w: mlx.mlx_array, k_w: mlx.mlx_array, cos: mlx.mlx_array, sin: mlx.mlx_array, eps: f32, heads: c_int, half: c_int, s: mlx.mlx_stream) !?Qkv {
+/// The DiT packs Q|K|V in thirds. The VAE interleaves them per head and has no norm weights.
+pub fn qkvPrep(mode: QkvMode, qkv: mlx.mlx_array, q_w: mlx.mlx_array, k_w: mlx.mlx_array, cos: mlx.mlx_array, sin: mlx.mlx_array, eps: f32, heads: c_int, half: c_int, s: mlx.mlx_stream) !?Qkv {
     if (!enabled() or !mlx.streamIsGpu(s)) return null;
     const dt = mlx.mlx_array_dtype(qkv);
     if (!eligibleDtype(dt)) return null;
-    for ([_]mlx.mlx_array{ q_w, k_w, cos, sin }) |a| if (mlx.mlx_array_dtype(a) != dt) return null;
+    const hd: c_int = if (mode == .vae) 64 else 128;
+    if (mlx.mlx_array_dtype(cos) != dt or mlx.mlx_array_dtype(sin) != dt) return null;
+    if (mode != .vae and (mlx.mlx_array_dtype(q_w) != dt or mlx.mlx_array_dtype(k_w) != dt)) return null;
     const sh = mlx.getShape(qkv);
-    if (sh.len != 2 or sh[1] != 3 * heads * 128) return null;
-    if (half <= 0 or @rem(half, 4) != 0 or half * 2 > 128) return null;
+    if (sh.len != 2 or sh[1] != 3 * heads * hd) return null;
+    if (half <= 0 or @rem(half, 4) != 0 or half * 2 > hd) return null;
     const seq = sh[0];
     if (mlx.mlx_array_size(cos) != @as(usize, @intCast(seq)) * @as(usize, @intCast(half)) or mlx.mlx_array_size(sin) != mlx.mlx_array_size(cos)) return null;
 
@@ -96,17 +120,19 @@ pub fn qkvPrep(qkv: mlx.mlx_array, q_w: mlx.mlx_array, k_w: mlx.mlx_array, cos: 
     try mlx.check(mlx.mlx_reshape(&sin2, sin, &tab_shape, 2, s));
 
     if (qkv_kernel == null) qkv_kernel = try makeKernel("msv_h3_qkv_prep", &[_][*:0]const u8{ "QKV", "QW", "KW", "COS", "SIN", "eps" }, &[_][*:0]const u8{ "OQ", "OK", "OV" }, QKV_SOURCE, "");
-    const key = QkvKey{ .h = heads, .half = half, .seq = seq, .dt = dt };
+    const key = QkvKey{ .mode = mode, .h = heads, .half = half, .seq = seq, .dt = dt };
     if (qkv_key == null or !std.meta.eql(qkv_key.?, key)) {
         const c = mlx.mlx_fast_metal_kernel_config_new();
         errdefer _ = mlx.mlx_fast_metal_kernel_config_free(c);
-        const out_shape = [_]c_int{ 1, heads, seq, 128 };
+        const out_shape = [_]c_int{ 1, heads, seq, hd };
         for (0..3) |_| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(c, &out_shape, 4, dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(c, 32 * 3 * heads, seq, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(c, 32, 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "H", heads));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "HALF", half));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(c, "STREAMING", mode == .streaming));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(c, "VAE", mode == .vae));
         if (qkv_cfg.ctx != null) _ = mlx.mlx_fast_metal_kernel_config_free(qkv_cfg);
         qkv_cfg = c;
         qkv_key = key;
@@ -115,7 +141,8 @@ pub fn qkvPrep(qkv: mlx.mlx_array, q_w: mlx.mlx_array, k_w: mlx.mlx_array, cos: 
     const eps_a = mlx.mlx_array_new_float(eps);
     defer _ = mlx.mlx_array_free(eps_a);
     var outs: [3]mlx.mlx_array = undefined;
-    try apply(qkv_kernel.?, qkv_cfg, &[_]mlx.mlx_array{ qkv, q_w, k_w, cos2, sin2, eps_a }, &outs, s);
+    // The decoder specialization never reads the two norm buffers.
+    try apply(qkv_kernel.?, qkv_cfg, &[_]mlx.mlx_array{ qkv, if (mode == .vae) cos2 else q_w, if (mode == .vae) sin2 else k_w, cos2, sin2, eps_a }, &outs, s);
     if (!qkv_engaged) {
         qkv_engaged = true;
         log.info("[minimax-h3] fused q/k norm+rope+layout engaged: rows={d} heads={d} rope={d}\n", .{ seq, heads, half * 2 });
@@ -127,7 +154,7 @@ pub fn qkvPrep(qkv: mlx.mlx_array, q_w: mlx.mlx_array, k_w: mlx.mlx_array, cos: 
 //
 // y [S, 2F] = gate | up; out = silu(gate) * up, with silu = x * sigmoid(x) rounded like the chain's
 // sigmoid -> multiply -> multiply (each result rounded to T). `sigm` is MLX's own expression.
-pub const SWIGLU_HEADER = kernelSource("plugins/minimax_h3/kernels/swiglu_header.metal");
+pub const SWIGLU_HEADER = kernelSource("kernels/dit/swiglu_header.metal");
 pub const SWIGLU_SOURCE = kernelSource("plugins/minimax_h3/kernels/swiglu.metal");
 
 var swiglu_kernel: ?mlx.mlx_fast_metal_kernel = null;

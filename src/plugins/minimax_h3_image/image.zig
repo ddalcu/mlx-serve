@@ -278,7 +278,7 @@ fn encodeReferences(a: std.mem.Allocator, paths: Paths, req: Request, blocks: []
         const lw = fs[4] - @mod(fs[4], 2);
         const m = try rg.slice(full, &.{ 0, 0, 0, 0, 0 }, &.{ fs[0], fs[1], fs[2], lh, lw });
         b.* = .{ .kind = .image, .latent_h = @intCast(lh), .latent_w = @intCast(lw) };
-        const lat = try samplePosterior(&rg, m, req.seed +% 2 +% i);
+        const lat = try vae.samplePosterior(&rg, m, req.seed +% 2 +% i);
         const norm = try rg.adopt(try enc.normalize(lat, s));
         rows[i] = try g.keep(try rg.adopt(try h3.patchifyVideo(norm, s)));
     }
@@ -288,21 +288,6 @@ fn encodeReferences(a: std.mem.Allocator, paths: Paths, req: Request, blocks: []
     const out = try g.add(try g.mul(cat, try g.scalar(@floatCast(REFERENCE_T), .float32)), try g.mul(noise, try g.scalar(@floatCast(1.0 - REFERENCE_T), .float32)));
     try ops.eval(out);
     return g.escape(out);
-}
-
-/// `mean + exp(0.5 * clamp(logvar, -30, 20)) * eps` over [1, 48, ...] moments, rounded through f16 like the
-/// release: f32 [1, 24, ...], owned by `g`.
-fn samplePosterior(g: *ops.Graph, moments: A, seed: u64) !A {
-    var sg = g.scope();
-    defer sg.deinit();
-    const half = @divExact(ops.shape(moments)[1], 2);
-    const mean = try sg.sliceAxis(moments, 1, 0, half);
-    const logvar = try sg.sliceAxis(moments, 1, half, 2 * half);
-    const lv = try sg.call(mlx.mlx_clip, .{ logvar, try sg.scalar(-30, .float32), try sg.scalar(20, .float32) });
-    const sd = try sg.exp(try sg.mul(lv, try sg.scalar(0.5, .float32)));
-    const eps = try sg.adopt(try h3.randomNormal(ops.shape(mean), seed, mlx.mlx_dtype.float32, sg.s));
-    const z = try sg.add(mean, try sg.mul(sd, eps));
-    return g.keep(try sg.astype(try sg.astype(z, .float16), .float32));
 }
 
 test "minimax_h3_image: the image VAE reconstructs a smooth picture through its posterior mean (MINIMAX_H3_IMAGE_MODEL)" {
@@ -425,4 +410,3 @@ test "minimax_h3_image live: the Latent2RGB preview resembles the decoded image 
     try std.testing.expect(chroma_fit > 0.7);
     try std.testing.expect(chroma_fit > chroma_ctrl + 0.3);
 }
-

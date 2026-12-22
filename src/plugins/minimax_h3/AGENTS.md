@@ -15,7 +15,8 @@ REF2VA (references), FastH3 Omni (REF2VA's 8-step PDD student with trained VSA s
 - `geometry.zig`: MLX-free geometry and arithmetic shared by the bills and the forward (frame ladder, configs, speed).
 - `h3.zig`: encoders, DiT, sampler, PDD, residency, `generate`. `vae.zig` / `audio.zig` / `vision.zig`: the VAEs and
   the vision presentation. `vsa.zig`: VSA. `glue.zig`: fused glue kernels. `cluster.zig`: the Thunderbolt step split.
-- `contract.zig`: kernel contract registrations (qkv_prep, swiglu, VSA pool/assemble/simdgroup/NAX).
+- `realita_plan.zig`, `realita_cache.zig`, `realita_rope.zig`: SenseNova-Realita's chunk schedule, history and rotary positions.
+- `contract.zig`: kernel contract registrations (qkv_prep, swiglu, VSA, Realita RoPE and SnakeBeta).
 
 ## Request contract
 `prompt`, `width`/`height` (multiples of 32), `num_frames` (snapped UP to 17k+5, said so in the log), `steps` ([1,100];
@@ -36,8 +37,9 @@ client that wants it bit-for-bit muxes it back over the output.
 - A request is billed on its OWN sequence (`requestRows` x `ROW_BYTES` + the fast recipe's attention cache): it prices
   the resident plan, and the staged plan's DiT stage is refused by name before any stage loads (Metal OOM is
   uncatchable). Live RAM comes from `Request.machine`.
-- A resident DiT skips the AdaLN precompute and keeps its adapters in the cache (`h3.Resident`): precompute frees the
-  modulation weights for ONE schedule. Residency is all-or-nothing; another load releases it before refusing.
+- A resident DiT keeps its modulation weights. Realita projects its four-step reference schedule at its original width, then the additional clocks, before releasing those weights.
+- A Realita clean history pass excludes the motion prompt. Cache rotated keys only while their temporal positions remain fixed.
+- Check the vision tower in both portrait-size orders. MLX caches configuration defaults, including ones derived from a grid.
 - Two reuse levers never stack: a forward after a step-cache skip recomputes attention (`attnBroadcastRefresh`).
 - The converted layouts BAKE OUT per-head interleaves; a sparse-attention pattern cannot be tuned into correctness.
 - A two-time DiT keys modulation rows by the PAIR (t, r): at step 0 video and audio share t = 0 but aim at different r.
