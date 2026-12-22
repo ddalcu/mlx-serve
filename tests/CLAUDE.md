@@ -162,7 +162,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_qwen_vision_parity.sh`, `test_qwen_preprocessing_parity.sh` Qwen3-VL vs mlx-vlm · `test_muse_vision.sh` · `test_lfm2_vision.sh`
 - `test_dense_vision.sh` · `test_vision_moe_regression.sh` · `test_gemma4_unified_vision.sh`, `test_gemma4_unified_audio.sh`
 - `test_vision_chunked_prefill.sh` · `test_vision_prefix_cache.sh` · `test_multi_image_history.sh` · `test_decode_end_media_reuse.sh`
-- `test_embeddings.sh` /v1/embeddings · `test_transcriptions.sh` ASR + aligner + diarization
+- `test_embeddings.sh` /v1/embeddings · `test_embed_boundary.sh` **E** an embed posted mid-prefill runs at the next chunk boundary · `test_transcriptions.sh` ASR + aligner + diarization
 - `test_lfm3.sh` **E** LFM3 text/VL/Audio/Omni: tools, images, speech out (chat audio, stream, TTS, ASR round trip)
 - `test_nemotron_transcribe.sh` **E** Nemotron 3.5 Transcribe: transcription, long clip, chat `input_audio`, translation, speaker tags, word times, `diarized_json` turn boundaries
 - `dump_ctc_align_fixtures.py` NVIDIA's aligner on seeded scenarios → `src/plugins/nemotron_transcribe/fixtures/ctc_align.json` (user-run; needs a NeMo Speech checkout, numpy, scipy, torch)

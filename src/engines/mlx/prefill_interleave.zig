@@ -563,6 +563,7 @@ pub fn interleaveDecodeTickCb(opaque_ctx: *anyopaque) void {
     // Last, so the job's time is not read as the next chunk's.
     media_runner.runQueuedGenAtBoundary(ic.sch);
     media_runner.runQueuedVisionAtBoundary(ic.sch);
+    media_runner.runQueuedEmbedAtBoundary(ic.sch);
     ic.chunk_sw.reset();
 }
 
