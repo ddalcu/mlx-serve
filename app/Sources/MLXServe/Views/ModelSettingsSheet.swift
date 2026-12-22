@@ -74,10 +74,10 @@ enum ModelSettingsApply {
         !isGguf && (engine.map { $0 != .sushi } ?? !isStq)
     }
 
-    /// The packs whose plugin declares `Caps.glp` (`qwen4_exp` and `deepseek_v41`).
+    /// The packs whose plugin declares `Caps.glp` (`qwen4_exp`, `deepseek_v41`, and `nemochonk`).
     /// Keep equal to their `model_types`, and add a plugin here when it gains `Caps.glp`.
     static func hasGlpRoute(modelType: String?) -> Bool {
-        ["qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text", "deepseek_v41"].contains(modelType ?? "")
+        ["qwen4_exp", "qwen4_exp_text", "qwen4", "qwen4_text", "qwen4_moe", "qwen4_moe_text", "deepseek_v41", "mistral_large5", "nemochonk"].contains(modelType ?? "")
     }
 
     static let glpBrowseURL = URL(string: "https://huggingface.co/models?library=gguf&sort=created&search=glp")!

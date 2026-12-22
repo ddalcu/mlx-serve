@@ -47,6 +47,8 @@ final class GlpControlTests: XCTestCase {
         XCTAssertTrue(ModelSettingsApply.hasGlpRoute(modelType: "qwen4_exp"))
         XCTAssertTrue(ModelSettingsApply.hasGlpRoute(modelType: "qwen4_moe_text"))
         XCTAssertTrue(ModelSettingsApply.hasGlpRoute(modelType: "deepseek_v41"))
+        XCTAssertTrue(ModelSettingsApply.hasGlpRoute(modelType: "mistral_large5"))
+        XCTAssertTrue(ModelSettingsApply.hasGlpRoute(modelType: "nemochonk"))
         XCTAssertFalse(ModelSettingsApply.hasGlpRoute(modelType: "qwen3_5"))
         XCTAssertFalse(ModelSettingsApply.hasGlpRoute(modelType: nil))
         XCTAssertEqual(ModelSettingsApply.glpBrowseURL.absoluteString,
