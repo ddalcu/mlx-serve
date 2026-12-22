@@ -81,7 +81,7 @@ fn shortlistChunkWidth(v: usize, m: usize) usize {
 /// full-row `mlx_argsort_axis` is a multi-block merge sort over the whole
 /// vocabulary — and so are `mlx_topk` and `mlx_argpartition`, which mlx routes to
 /// that same sort, so neither of those buys a shortlist.
-fn topRanksDescending(
+pub fn topRanksDescending(
     vals: *mlx.mlx_array,
     ids: *mlx.mlx_array,
     logits: mlx.mlx_array,

@@ -44,7 +44,7 @@ pub fn firstTokenLogprobs(allocator: std.mem.Allocator, logits: mlx.mlx_array, c
 /// knob the client set (and at temp 0 the distribution SATURATES, so most
 /// entries report exactly 0.0).
 ///
-/// Ids travel WITH their values through `mlx_argpartition_axis` + a gather.
+/// Ids travel WITH their values through ranking and gathering.
 /// Recovering them afterwards by scanning the vocab for float equality — what
 /// this did — is ambiguous the moment two logits tie, which under the
 /// saturation above is everywhere: rank 1 was measured to be the chosen token
@@ -59,7 +59,7 @@ pub fn computeLogprobs(allocator: std.mem.Allocator, logits: mlx.mlx_array, chos
     try mlx.check(mlx.mlx_reshape(&row, logits, &[_]c_int{ 1, shape[shape.len - 1] }, 2, s));
     var one: std.ArrayList(LogprobResult) = .empty;
     defer one.deinit(allocator);
-    try rowLogprobs(allocator, row, &.{chosen_token}, top_n, s, &one);
+    try rowLogprobs(allocator, row, &.{chosen_token}, top_n, s, &one, false);
     return one.items[0];
 }
 
@@ -72,15 +72,13 @@ fn rankedBefore(_: void, a: TokenLogprob, b: TokenLogprob) bool {
 
 /// Row r of `logits` ([rows, V]) scores `chosen[r]` and lists its `top_n` best; an id past
 /// the vocab scores -100. log_softmax is a per-row shift, so ranks and gathers read the f32
-/// logits and only the gathered values subtract the row's logsumexp. Every intermediate
-/// handle is gone before the one eval, so the peak is the top-k argpartition: its f32
-/// input, its output and the sort's four scratch arrays, six [rows, V] 4-byte arrays (none
-/// at top_n 0).
-fn rowLogprobs(allocator: std.mem.Allocator, logits: mlx.mlx_array, chosen: []const u32, top_n: u32, s: mlx.mlx_stream, out: *std.ArrayList(LogprobResult)) !void {
+/// logits and only the gathered values subtract the row's logsumexp.
+fn rowLogprobs(allocator: std.mem.Allocator, logits: mlx.mlx_array, chosen: []const u32, top_n: u32, s: mlx.mlx_stream, out: *std.ArrayList(LogprobResult), comptime allow_shortlist: bool) !void {
     const shape = mlx.getShape(logits);
     const rows: c_int = @intCast(chosen.len);
     const vocab: usize = @intCast(shape[shape.len - 1]);
     const k: usize = @min(@as(usize, @min(top_n, MAX_TOP_LOGPROBS)), vocab);
+    const shortlist = allow_shortlist and rows >= 8 and vocab >= 65536 and k > 0 and k <= 20 and mlx.streamIsGpu(s);
     const clamped = try allocator.alloc(u32, chosen.len);
     defer allocator.free(clamped);
     for (chosen, clamped) |c, *d| d.* = @min(c, @as(u32, @intCast(vocab - 1)));
@@ -105,7 +103,23 @@ fn rowLogprobs(allocator: std.mem.Allocator, logits: mlx.mlx_array, chosen: []co
         defer _ = mlx.mlx_array_free(picked);
         try mlx.check(mlx.mlx_take_along_axis(&picked, logits32, ids, -1, s));
         try mlx.check(mlx.mlx_subtract(&chosen_lp, picked, lse, s));
-        if (k > 0) {
+        if (shortlist) {
+            // Metal's stable ascending partition keeps the highest ids on a cutoff tie.
+            // The shortlist prefers the lowest, so rank reversed columns and map back.
+            const last: c_int = @intCast(vocab - 1);
+            var reversed = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(reversed);
+            try mlx.check(mlx.mlx_slice(&reversed, logits32, &.{ 0, last }, 2, &.{ rows, -last - 2 }, 2, &.{ 1, -1 }, 2, s));
+            var vals = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(vals);
+            var rev_ids = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(rev_ids);
+            try @import("filters.zig").topRanksDescending(&vals, &rev_ids, reversed, @intCast(k), s);
+            const last_id = mlx.mlx_array_new_int(last);
+            defer _ = mlx.mlx_array_free(last_id);
+            try mlx.check(mlx.mlx_subtract(&top_ids, last_id, rev_ids, s));
+            try mlx.check(mlx.mlx_subtract(&top_vals, vals, lse, s));
+        } else if (k > 0) {
             // Ascending partition at V - k leaves the k largest in the tail.
             var part = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(part);
@@ -126,6 +140,12 @@ fn rowLogprobs(allocator: std.mem.Allocator, logits: mlx.mlx_array, chosen: []co
     try mlx.check(mlx.mlx_eval(vec));
 
     const chosen_ptr = mlx.mlx_array_data_float32(chosen_lp) orelse return error.LogprobsUnreadable;
+    // A NaN anywhere in a row poisons its logsumexp. Retry before publishing any rows.
+    if (shortlist) {
+        for (chosen_ptr[0..chosen.len]) |lp| {
+            if (!std.math.isFinite(lp)) return rowLogprobs(allocator, logits, chosen, top_n, s, out, false);
+        }
+    }
     const val_ptr: [*]const f32 = if (k > 0) mlx.mlx_array_data_float32(top_vals) orelse return error.LogprobsUnreadable else undefined;
     const id_ptr: [*]const i32 = if (k > 0) mlx.mlx_array_data_int32(top_ids) orelse return error.LogprobsUnreadable else undefined;
     try out.ensureUnusedCapacity(allocator, chosen.len);
@@ -154,7 +174,7 @@ pub fn promptLogprobs(allocator: std.mem.Allocator, logits: mlx.mlx_array, next_
         var flat = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(flat);
         try mlx.check(mlx.mlx_reshape(&flat, head, &.{ @intCast(end - start), shape[2] }, 2, s));
-        try rowLogprobs(allocator, flat, next_ids[start..end], top_n, s, out);
+        try rowLogprobs(allocator, flat, next_ids[start..end], top_n, s, out, true);
     }
 }
 
@@ -239,6 +259,41 @@ test "computeLogprobs: an id past the vocab reports -100, top_n 0 lists none, [1
     try testing.expectApproxEqAbs(2.0 - lse, d.token_logprob, 1e-5);
     try testing.expectEqual(@as(usize, 3), d.top_logprobs.len);
     try testing.expectEqual(@as(u32, 1), d.top_logprobs[2].token_id);
+}
+
+test "promptLogprobs: Metal cutoff ties and a NaN outside the chosen column match single-row scores" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    if (!mlx.streamIsGpu(s)) return error.SkipZigTest;
+    const a = testing.allocator;
+    const vocab = 65536;
+    const ids = [_]u32{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    const data = try a.alloc(f32, ids.len * vocab);
+    defer a.free(data);
+    @memset(data, 1);
+    for (ids, 0..) |id, i| data[i * vocab + id] = @floatFromInt(i + 1);
+
+    for ([_]f32{ 1, std.math.nan(f32) }) |value| {
+        data[7 * vocab + vocab / 2] = value;
+        const logits = mlx.mlx_array_new_data(data.ptr, &.{ 1, ids.len, vocab }, 3, .float32);
+        defer _ = mlx.mlx_array_free(logits);
+        var out: std.ArrayList(LogprobResult) = .empty;
+        defer {
+            for (out.items) |r| a.free(r.top_logprobs);
+            out.deinit(a);
+        }
+        try promptLogprobs(a, logits, &ids, 5, s, &out);
+        try testing.expectEqual(ids.len, out.items.len);
+        for (out.items, ids, 0..) |r, id, i| {
+            const row = mlx.mlx_array_new_data(data[i * vocab ..].ptr, &.{ 1, vocab }, 2, .float32);
+            defer _ = mlx.mlx_array_free(row);
+            const ref = try computeLogprobs(a, row, id, 5, s);
+            defer a.free(ref.top_logprobs);
+            try testing.expectEqual(@as(u32, @bitCast(ref.token_logprob)), @as(u32, @bitCast(r.token_logprob)));
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref.top_logprobs), std.mem.sliceAsBytes(r.top_logprobs));
+        }
+    }
 }
 
 test "promptLogprobs: scoring a partial final tile stays within one 64-row sort" {
