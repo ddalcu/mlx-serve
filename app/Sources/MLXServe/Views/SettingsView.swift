@@ -2597,6 +2597,49 @@ private struct SpecDecodeSectionContent: View {
                     .toggleStyle(.switch).font(.app(.body))
             }
         }
+
+        SettingsSubheader("Recall — Persistent Drafting")
+        if let m = meta["enableRecall"] {
+            SettingsRow(
+                title: m.title,
+                explainer: m.explainer,
+                isDirty: dirty.dirty(\.enableRecall),
+                cost: m.cost,
+                costActive: appState.serverOptions.enableRecall
+            ) {
+                Toggle("", isOn: opts.enableRecall)
+                    .labelsHidden()
+                    .toggleStyle(.switch).font(.app(.body))
+            }
+        }
+        if let m = meta["recallGiB"] {
+            SettingsRow(
+                title: m.title,
+                explainer: m.explainer,
+                isDirty: dirty.dirty(\.effectiveRecallGiB)
+            ) {
+                Picker("", selection: opts.recallGiB) {
+                    ForEach(ServerOptions.recallGiBChoices(including: appState.serverOptions.recallGiB), id: \.self) { gib in
+                        Text(verbatim: ServerOptions.recallGiBLabel(gib)).font(.app(.body)).tag(gib)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .disabled(!appState.serverOptions.enableRecall).font(.app(.body))
+            }
+        }
+        if let m = meta["recallShared"] {
+            SettingsRow(
+                title: m.title,
+                explainer: m.explainer,
+                isDirty: dirty.dirty(\.recallSharedActive)
+            ) {
+                Toggle("", isOn: opts.recallShared)
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .disabled(!appState.serverOptions.enableRecall).font(.app(.body))
+            }
+        }
     }
 }
 
@@ -2647,12 +2690,23 @@ private struct PerformanceSectionContent: View {
                         Text("\(appState.serverOptions.maxConcurrent)")
                             .font(.app(.body).monospacedDigit())
                     }
-                    if let b = server.batching {
+                    if let b = server.batching, appState.serverOptions.batchedDecode {
                         Text(L10n.text(b.label))
                             .font(.app(.caption))
                             .foregroundStyle(b.supported ? .secondary : Color.orange)
                     }
                 }
+            }
+        }
+        if let m = meta["batchedDecode"] {
+            SettingsRow(
+                title: m.title,
+                explainer: m.explainer,
+                isDirty: dirty.dirty(\.batchedDecode)
+            ) {
+                Toggle("", isOn: opts.batchedDecode)
+                    .labelsHidden()
+                    .toggleStyle(.switch).font(.app(.body))
             }
         }
         if let m = meta["decodeAttnQuant"] {
