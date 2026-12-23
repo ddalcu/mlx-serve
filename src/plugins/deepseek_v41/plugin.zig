@@ -514,10 +514,9 @@ pub fn bankDecoding(m: *const Model) bool {
 }
 /// A plain pack's bank holds fixed slot rows: the asked context, else its top rung under the host's bound.
 pub fn packBankContext(ask: BankAsk) u64 {
-    if (ask.exact) |n| return n;
+    if (ask.exact orelse ask.at_most) |n| return n;
     const top = bill_mod.stream_context_rungs[0];
-    const cap = ask.at_most orelse ask.bound;
-    return if (cap > 0) @min(cap, top) else top;
+    return if (ask.bound > 0) @min(ask.bound, top) else top;
 }
 
 /// The per-model `ctx_size` setting: the prompt positions a streamed bank bills.
@@ -1134,6 +1133,8 @@ test "deepseek_v41 bank: a plain pack's bank serves the asked context or its top
     try std.testing.expectEqual(@as(u64, 262_144), packBankContext(.{ .bound = 1_048_576 }));
     try std.testing.expectEqual(@as(u64, 131_072), packBankContext(.{ .bound = 131_072 }));
     try std.testing.expectEqual(@as(u64, 100_000), packBankContext(.{ .at_most = 100_000 }));
+    // `--ctx-size` past the top rung is an ask, not a bound: the pack's rows do not grow with it.
+    try std.testing.expectEqual(@as(u64, 1_048_576), packBankContext(.{ .at_most = 1_048_576 }));
     try std.testing.expectEqual(@as(u64, 500_000), packBankContext(.{ .exact = 500_000 }));
 }
 
