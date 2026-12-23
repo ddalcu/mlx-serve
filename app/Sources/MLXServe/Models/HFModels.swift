@@ -94,7 +94,7 @@ private let mediaModelTypePrefixes: [String] = ["flux2", "krea", "mage_flow", "q
 private let mediaModelTypeExactValues: Set<String> = [
     "qwen3_tts", "dense", "AudioVideo", "acestep", "acemusic", "minimax_h3", "minimax_h3_image", "minimax_music3", "kokoro",
     "mageflow", "stable_audio3", "clef", "d1", "yue2", "heartmula", "nemotron_diarization", "trellis2", "pixal3d",
-    "idol", "flito", "bailingmm_moe_v2_lite", "gradium_phonon_tts", "supertonic",
+    "idol", "flito", "bailingmm_moe_v2_lite", "gradium_phonon_tts", "supertonic", "stella_gnm_motion",
 ]
 
 /// `dense` is a generic `model_type`: the server's ming_tts claims it only beside `ditar_config` and

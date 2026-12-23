@@ -58,6 +58,15 @@ pub const WsBridge = struct {
         try self.socket.writeText(data);
     }
 
+    /// A binary frame on a duplex socket, never interleaved with its text frames.
+    pub fn sendBinary(self: *WsBridge, data: []const u8) !void {
+        const d = self.duplex.?;
+        d.writing.lockUncancelable(self.socket.conn.io);
+        defer d.writing.unlock(self.socket.conn.io);
+        if (d.closed.load(.acquire)) return;
+        try self.socket.writeBinary(data);
+    }
+
     pub fn queuedAlive(self: *WsBridge) bool {
         if (self.duplex) |d| return !d.closed.load(.acquire) and !self.socket.conn.peerClosed();
         return self.socket.pollControls(self.allocator) catch |err| {

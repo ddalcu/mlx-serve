@@ -132,6 +132,7 @@ const inferenceLoop = @import("runtime/loop.zig").inferenceLoop;
 pub const LoadRequest = @import("../../host/gpu_thread/requests.zig").LoadRequest;
 pub const GenRequest = @import("../../host/gpu_thread/requests.zig").GenRequest;
 pub const MAX_MERGED_WEIGHT = @import("../../host/gpu_thread/requests.zig").MAX_MERGED_WEIGHT;
+const enqueueGen = @import("../../host/gpu_thread/requests.zig").enqueueGen;
 pub const UnloadRequest = @import("../../host/gpu_thread/requests.zig").UnloadRequest;
 const ThreadCtx = @import("runtime/thread.zig").ThreadCtx;
 pub const genYieldEnabled = @import("runtime/media_runner.zig").genYieldEnabled;
@@ -1125,7 +1126,7 @@ pub fn runGeneration(self: *Scheduler, req: *GenRequest) !void {
         self.queue_mu.lockUncancelable(self.io);
         defer self.queue_mu.unlock(self.io);
         if (self.shutdown.load(.acquire)) return error.Shutdown;
-        try self.gen_queue.append(self.allocator, req);
+        try enqueueGen(&self.gen_queue, self.allocator, req);
         self.queue_cond.broadcast(self.io);
     }
     req.done_mu.lockUncancelable(self.io);

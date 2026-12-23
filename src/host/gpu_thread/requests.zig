@@ -142,10 +142,29 @@ pub const GenRequest = struct {
     /// This job's own MLX peak when the request moves it (a 1536 cascade peaks 12 GB above a 1024 one);
     /// 0 bills the model's resident estimate.
     peak_bytes: u64 = 0,
+    /// A short job a live stream waits on (a motion chunk): queued ahead of other media jobs, and run between a
+    /// media job's steps and at a prefill's chunk boundaries.
+    live: bool = false,
     done: bool = false,
     done_mu: std.Io.Mutex = .init,
     done_cond: std.Io.Condition = .init,
 };
+
+/// Queue `req`: a live job goes behind the live jobs already waiting and ahead of the rest.
+pub fn enqueueGen(queue: *std.ArrayList(*GenRequest), a: std.mem.Allocator, req: *GenRequest) !void {
+    var at = queue.items.len;
+    if (req.live) {
+        at = 0;
+        while (at < queue.items.len and queue.items[at].live) at += 1;
+    }
+    try queue.insert(a, at, req);
+}
+
+/// The live job at the head of `queue`, taken; null when the head is none.
+pub fn takeLive(queue: *std.ArrayList(*GenRequest)) ?*GenRequest {
+    if (queue.items.len == 0 or !queue.items[0].live) return null;
+    return queue.orderedRemove(0);
+}
 
 pub const Merge = struct {
     run_many: *const fn (ctxs: []const *anyopaque) void,
@@ -249,6 +268,25 @@ test "takeMergeable: merges the contiguous run of same-model decision jobs withi
     batch[0] = &media;
     try q.append(a, &r[1]);
     try testing.expectEqual(@as(usize, 1), takeMergeable(&q, &batch, 1));
+}
+
+test "enqueueGen: live jobs run first, in the order they came" {
+    const a = testing.allocator;
+    const noop = struct {
+        fn run(_: *anyopaque) void {}
+    };
+    var dummy: u8 = 0;
+    const m: *model_registry_mod.LoadedModel = @ptrFromInt(0x1000);
+    var slow: [2]GenRequest = @splat(.{ .ctx = &dummy, .run = noop.run, .model = m });
+    var live: [2]GenRequest = @splat(.{ .ctx = &dummy, .run = noop.run, .model = m, .live = true });
+    var q: std.ArrayList(*GenRequest) = .empty;
+    defer q.deinit(a);
+    for ([_]*GenRequest{ &slow[0], &live[0], &slow[1], &live[1] }) |r| try enqueueGen(&q, a, r);
+    try testing.expectEqualSlices(*GenRequest, &.{ &live[0], &live[1], &slow[0], &slow[1] }, q.items);
+    try testing.expectEqual(&live[0], takeLive(&q).?);
+    try testing.expectEqual(&live[1], takeLive(&q).?);
+    try testing.expectEqual(@as(?*GenRequest, null), takeLive(&q));
+    try testing.expectEqual(@as(usize, 2), q.items.len);
 }
 
 /// Phase A4: pixel data for a single image, decoded by the connection

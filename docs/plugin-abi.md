@@ -172,7 +172,8 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `glp` | `bool` | `false` | The load applies its model dir's GLP control vector (`--glp` or the saved one, `sdk/weights/glp.zig` `launchFor`) at its hook site (`residual_stream_post_layer` or `hc_fold_pre_engram`) and fails when it does not fit, and steers only a forward that asks (`Forward.steered`). Without it the host refuses a model that has a vector armed, by name, before reading a weight. |
 | `dflash_whole_block` | `bool` | `false` | With `dflash_policy` and a DFlash2 assistant (a v1 block drafter keeps the fixed block): a round that drafts verifies the whole block (a dense target's rows cost next to nothing on a wide verify lane) and takes a context copy only as a quoted span, so the policy only decides whether to draft. |
 | `tensor_batched` | `bool` | `false` | On a tensor group, opt in alongside `batches_decode` to interleaved text requests and `Mode.batched_rows`. See `DistHooks` for the per-rank contract. Older plugins keep one live request. |
-| `_` | `u24` | `0` |  |
+| `dflash_flat_verify` | `bool` | `false` | With `dflash_policy`: verify cost scales flatly with row count (~1.0x..1.7x across 1..16 rows for dense trunk + narrow MXFP4 MoE vs GLM's ~1.0x..3.9x), so EVICT prices rows with the flat verify ladder (`VerifyLadder.nemochonk`). |
+| `_` | `u23` | `0` |  |
 
 ### `ThinkingDefault` (enum(u8))
 
@@ -831,6 +832,7 @@ Snapshot metadata; `ids` is borrowed until the snapshot's `free`, and `n == ids.
 | `n` | `u64` | `0` |  |
 | `ids` | `Span(u32)` | `.{}` |  |
 | `prefix_key` | `u64` | `0` |  |
+| `capacity` | `u64` | `0` | Tokens the snapshot's buffers hold before an append regrows them; 0 when the plugin does not say. A state restored from it and left the sole owner appends in place up to here. |
 
 ### `AuxTensor` (extern struct)
 
@@ -1171,6 +1173,7 @@ The media plugin table (`MediaTable`): image, audio, video and mesh backends, an
 | `mesh` | |  |
 | `decision` | |  |
 | `diarization` | |  |
+| `motion` | |  |
 
 ### `Routes` (extern struct)
 
@@ -1201,6 +1204,7 @@ What one pack supports. Read from the pack (a distilled and a base checkpoint of
 | `edit_ref_cap` | `u32` | `0` | Reference images an edit takes; 0 = edits take none. |
 | `lora_arch` | `Str` | `.{}` | The LoRA key family the pack's adapters are written for; empty = no LoRA. |
 | `routes` | `Routes` | `.{}` |  |
+| `pcm_stream` | `bool` | `false` | Can deliver 24 kHz mono PCM16 frames as they are decoded. |
 
 ### `Machine` (extern struct)
 
@@ -1253,7 +1257,7 @@ Host memory a plugin writes a refusal text into when the text is composed at run
 
 ### `Request` (extern struct)
 
-One job. `inputs` by modality, in body order: image = `image` then each `ref_images` entry, mesh = `image` or each `images` entry (base64-decoded; a WebP arrives as a PNG of the same pixels), diarization = the clip as f32 mono PCM at 16 kHz (native byte order); audio, video and decision jobs read their uploads from `body`.
+One job. `inputs` by modality, in body order: image = `image` then each `ref_images` entry, mesh = `image` or each `images` entry (base64-decoded; a WebP arrives as a PNG of the same pixels), diarization = the clip as f32 mono PCM at 16 kHz (native byte order), motion = the speaker's f32 mono PCM then optionally the partner's (`samples` in `body` is a long clip's length); audio, video and decision jobs read their uploads from `body`.
 
 | Field | Type | Default | |
 |---|---|---|---|
@@ -1300,6 +1304,7 @@ The host's callbacks into a running job, on the GPU thread.
 | `boundary` | `*const fn (ctx: ?*anyopaque) callconv(.c) bool` |  | Between steps: the host serves chat for its share of the step, then answers whether the client left (stop). |
 | `preview_opts` | `PreviewOpts` | `.{}` |  |
 | `preview` | `?*const fn (ctx: ?*anyopaque, stage: Str, step: u32, total: u32, frame: *const PreviewFrame) callconv(.c) void` | `null` | A step's progress with its preview; null (or `preview_opts.enabled` false) = previews are not wanted. |
+| `pcm` | `?*const fn (ctx: ?*anyopaque, bytes: Str) callconv(.c) bool` | `null` | Synchronous, little-endian PCM16. False stops the job. Check size on older hosts. |
 
 ### `MediaTable` (extern struct)
 
@@ -1320,9 +1325,10 @@ A media plugin's table, exported as `exportName(name, version)`. `claims`, `caps
 | `unload` | `*const fn (e: *anyopaque) callconv(.c) void` |  |  |
 | `set_loras` | `?*const fn (e: *anyopaque, loras: Span(Lora)) callconv(.c) Verdict` | `null` | Installs the stack for the next job (summed, never merged); an empty span clears it. |
 | `step` | `*const fn (e: *anyopaque, req: *const Request, progress: *const Progress) callconv(.c) Verdict` |  | Runs one job to its result, calling `progress` at every step boundary. |
-| `encode` | `*const fn (e: *anyopaque, out: *Str) callconv(.c) Verdict` |  | The last job's result, in memory the plugin owns until its next `step` or `unload`: image = PNG, audio = WAV, mesh = GLB, video = the response's JSON members (`"frames":…,"data":"…"`, no braces), decision = the response JSON, diarization = the speaker count (u32 little-endian) then f32 probabilities [frames][speakers]. |
+| `encode` | `*const fn (e: *anyopaque, out: *Str) callconv(.c) Verdict` |  | The last job's result, in memory the plugin owns until its next `step` or `unload`: image = PNG, audio = WAV, mesh = GLB, video = the response's JSON members (`"frames":…,"data":"…"`, no braces), decision = the response JSON, diarization = the speaker count (u32 little-endian) then f32 probabilities [frames][speakers], motion = the frame rate, the first frame's index and the frame count (u32 little-endian) then f32 [frames][dimensions]. |
 | `step_batch` | `?*const fn (e: *anyopaque, reqs: Span(Request), out: [*]Verdict, results: [*]Str, progress: *const Progress) callconv(.c) void` | `null` | Several queued jobs in one pass (cross-request merging): `out[i]` is job i's verdict, `results[i]` its result (as `encode`'s). Null: the host runs `step` and `encode` per job. |
 | `extras` | `?*const fn (e: *anyopaque, out: *Str) callconv(.c) void` | `null` | The last job's extra response members (`,"key":value`, valid as `encode`'s result) that a streamed audio result's `complete` event carries beside the WAV; null or empty = none. |
+| `pcm_tick` | `?*const fn (*anyopaque, *const Request, *const Progress, *?*anyopaque) callconv(.c) Verdict` | `null` | Raw PCM only. Advance one frame on the inference thread. Null state starts a stream. Release and clear it at EOS, cancellation or error. |
 
 ## `quant.zig`
 

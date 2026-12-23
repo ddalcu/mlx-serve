@@ -198,7 +198,7 @@ fn failAll(queued: []const Queued) void {
 fn quietReport(_: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {}
 
 /// A merged pass belongs to no one client: its boundary gives chat its turn and never stops the pass.
-fn chatTurn(_: ?*anyopaque) callconv(.c) bool {
+pub fn chatTurn(_: ?*anyopaque) callconv(.c) bool {
     if (media_progress.genYield().*) |y| y.step(y.ctx);
     return false;
 }
@@ -213,26 +213,47 @@ pub fn questionCount(body: []const u8) u32 {
     return if (q == .object) @intCast(@max(1, q.object.count())) else 1;
 }
 
+/// One job straight through the table, with no generation response around it: the encoded result (owned by `a`) or
+/// the plugin's refusal, whose text is static or in `msg`.
+pub const Direct = union(enum) {
+    ok: []u8,
+    refused: struct { code: abi.Verdict.Code, why: []const u8 },
+};
+
+pub fn direct(e: *Engine, a: std.mem.Allocator, body: []const u8, inputs: []const abi.Str, progress: *const abi.Progress, msg: []u8) error{OutOfMemory}!Direct {
+    var msg_len: usize = 0;
+    const mach = engine.machine();
+    const req: abi.Request = .{ .body = .of(body), .inputs = .of(inputs), .message = .{ .ptr = msg.ptr, .cap = msg.len, .len = &msg_len }, .machine = &mach, .dir = &e.pack };
+    const v = e.table.step(e.handle, &req, progress);
+    var out: abi.Str = .{};
+    const ev = if (v.isOk()) e.table.encode(e.handle, &out) else v;
+    if (!ev.isOk()) return .{ .refused = .{ .code = ev.code, .why = if (msg_len > 0) msg[0..msg_len] else ev.why.slice() } };
+    return .{ .ok = try a.dupe(u8, out.slice()) };
+}
+
+/// A job's progress when nothing may run between its steps (a live job can itself be a guest of another job).
+pub const no_yield: abi.Progress = .{ .ctx = null, .report = quietReport, .boundary = stay };
+
+fn stay(_: ?*anyopaque) callconv(.c) bool {
+    return false;
+}
+
 /// Speaker activity over `pcm` (f32 mono, 16 kHz) through a diarization plugin: one probability per speaker per frame
 /// (owned by `a`) and the speaker count; null after logging a failure.
 pub fn diarize(e: *Engine, a: std.mem.Allocator, pcm: []const f32) ?struct { probs: []f32, speakers: u32 } {
-    const t = e.table;
     const inputs = [_]abi.Str{.of(std.mem.sliceAsBytes(pcm))};
-    var msg_buf: [512]u8 = undefined;
-    var msg_len: usize = 0;
-    const mach = engine.machine();
-    const req: abi.Request = .{ .body = .of("{}"), .inputs = .of(&inputs), .message = .{ .ptr = &msg_buf, .cap = msg_buf.len, .len = &msg_len }, .machine = &mach, .dir = &e.pack };
+    var msg: [512]u8 = undefined;
     const turn: abi.Progress = .{ .ctx = null, .report = quietReport, .boundary = chatTurn };
-    const v = t.step(e.handle, &req, &turn);
-    var out: abi.Str = .{};
-    const ev = if (v.isOk()) t.encode(e.handle, &out) else v;
-    if (!ev.isOk()) {
-        log.err("  diarization failed: {s}\n", .{if (msg_len > 0) msg_buf[0..msg_len] else ev.why.slice()});
-        return null;
-    }
-    const bytes = out.slice();
+    const bytes = switch (direct(e, a, "{}", &inputs, &turn, &msg) catch return null) {
+        .ok => |b| b,
+        .refused => |r| {
+            log.err("  diarization failed: {s}\n", .{r.why});
+            return null;
+        },
+    };
+    defer a.free(bytes);
     if (bytes.len < 4 or (bytes.len - 4) % 4 != 0) {
-        log.err("  diarization failed: {s} returned {d} bytes\n", .{ t.name.slice(), bytes.len });
+        log.err("  diarization failed: {s} returned {d} bytes\n", .{ e.table.name.slice(), bytes.len });
         return null;
     }
     const probs = a.alloc(f32, (bytes.len - 4) / 4) catch return null;
@@ -349,8 +370,8 @@ const Job = struct {
             .mesh => gen.sendGlbResult(self.allocator, conn, bytes, stream),
             .video => gen.sendJsonMembers(self.allocator, conn, bytes, stream),
             .decision => gen.sendBytesJson(conn, self.allocator, bytes),
-            // No route reaches a diarizer (`diarize` serves the transcription companion).
-            .diarization => unreachable,
+            // Neither runs as a generation job: `diarize` serves the transcription companion, `api/audio/motion.zig` motion.
+            .diarization, .motion => unreachable,
         };
         if (server_mod.g_metrics) |m| m.recordMediaJob(self.req.model_id.slice(), self.started.read());
     }

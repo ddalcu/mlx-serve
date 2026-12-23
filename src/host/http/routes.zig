@@ -92,6 +92,17 @@ pub const ROUTES = [_]Route{
     .{ .method = .ws, .path = "/v1/audio/conversation", .tag = "Media", .description = "Live microphone · speech boundaries, interruptions and streaming transcripts", .query_params = &.{
         .{ .name = "model", .description = "Speech recognition model", .required = true },
         .{ .name = "language", .description = "Recognition language code (auto-detect when omitted)" },
+        .{ .name = "motion_model", .description = "Motion model: also send the listener's facial and head motion as binary frames" },
+    } },
+    .{ .method = .post, .path = "/v1/audio/motion", .tag = "Media", .description = "Stella GNM · speech → face and head motion · raw f32 in and out", .request_content_type = "application/octet-stream", .response_content_type = "application/octet-stream", .query_params = &.{
+        .{ .name = "model", .description = "Motion model", .required = true },
+        .{ .name = "sample_rate", .description = "PCM rate", .enum_values = &.{ "16000", "24000" } },
+        .{ .name = "session", .description = "Keep one continuous timeline across chunks" },
+        .{ .name = "reset", .description = "1 starts the session over" },
+        .{ .name = "final", .description = "1 emits every frame the audio covers" },
+        .{ .name = "cfg", .description = "Guidance, 0 to 10 (default 2)" },
+        .{ .name = "steps", .description = "Sampler steps, 1 to 32 (default 6)" },
+        .{ .name = "affect", .description = "Comma-separated affect values, one per model dimension" },
     } },
     .{ .method = .post, .path = "/v1/audio/transcriptions", .tag = "Media", .description = "Qwen3-ASR speech to text · WAV in, OpenAI form", .request_content_type = "multipart/form-data", .alt_response_content_type = "text/plain" },
     .{ .method = .post, .path = "/v1/audio/music-generations", .tag = "Media", .description = "ACE-Step text-to-music · 48 kHz stereo WAV", .request_content_type = "application/json", .response_content_type = "audio/wav", .streams_sse = true },

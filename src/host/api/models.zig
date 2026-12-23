@@ -98,6 +98,8 @@ const ReadyCaps = struct {
     has_alignment: bool = false,
     /// Nemotron 3 Diarization, which labels their speakers.
     has_diarization: bool = false,
+    /// Speech-driven facial and head motion.
+    has_motion: bool = false,
     has_reasoning: bool = false,
     /// Encoder-only (BERT/EmbeddingGemma) OR a decoder with a pooling contract
     /// (Qwen3-Embedding) — `config.hasEmbeddingCapability()`. Issue #116.
@@ -155,6 +157,7 @@ fn readyCapsJson(allocator: std.mem.Allocator, c: ReadyCaps) !std.ArrayList(u8) 
     if (c.has_speech_tools) try append_cap(allocator, &caps, &n_caps, "speech_tools");
     if (c.has_alignment) try append_cap(allocator, &caps, &n_caps, "alignment");
     if (c.has_diarization) try append_cap(allocator, &caps, &n_caps, "diarization");
+    if (c.has_motion) try append_cap(allocator, &caps, &n_caps, "motion");
     if (c.has_reasoning) try append_cap(allocator, &caps, &n_caps, "reasoning");
     if (c.has_chat) try append_cap(allocator, &caps, &n_caps, "json_schema");
     if (c.has_embedding) try append_cap(allocator, &caps, &n_caps, "embeddings");
@@ -282,6 +285,7 @@ pub fn renderModelEntry(
             .has_mesh_engine = PluginEngine.serves(entry.media_plugin, media_mod.Modality.mesh),
             .has_decision_engine = PluginEngine.serves(entry.media_plugin, media_mod.Modality.decision),
             .has_diarization = PluginEngine.serves(entry.media_plugin, media_mod.Modality.diarization),
+            .has_motion = PluginEngine.serves(entry.media_plugin, media_mod.Modality.motion),
             .has_speech = config.speech() != null,
             .has_speech_tools = if (config.speech()) |f| f.tools else false,
         });

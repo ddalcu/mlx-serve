@@ -199,6 +199,7 @@ pub const ModelKind = enum {
     mesh,
     decision,
     diarization,
+    motion,
     embed,
     drafter,
     unsupported,
@@ -213,6 +214,7 @@ pub const ModelKind = enum {
             .mesh => "3d",
             .decision => "decision",
             .diarization => "diarizer",
+            .motion => "motion",
             .embed => "embed",
             .drafter => "drafter",
             .unsupported => "unsupported",
@@ -229,6 +231,7 @@ pub const ModelKind = enum {
             .mesh => "a 3D generation model",
             .decision => "a typed-decision model (use /v1/decisions)",
             .diarization => "a speaker diarizer (it labels the speakers of /v1/audio/transcriptions with response_format=diarized_json)",
+            .motion => "a speech-driven motion model (use /v1/audio/motion)",
             .embed => "an embedding encoder (use /v1/embeddings)",
             .drafter => "a speculative-decoding drafter sidecar, not a standalone model (load it via --drafter beside a Gemma 4 target)",
             .unsupported => "an architecture mlx-serve does not support",
@@ -243,6 +246,7 @@ pub const ModelKind = enum {
             .video => "/v1/video/generations",
             .mesh => "/v1/3d/generations",
             .decision => "/v1/decisions",
+            .motion => "/v1/audio/motion",
             else => null,
         };
     }
@@ -259,6 +263,7 @@ fn modelKindFromType(model_type: []const u8) ModelKind {
         .mesh => .mesh,
         .decision => .decision,
         .diarization => .diarization,
+        .motion => .motion,
     };
     if (std.mem.endsWith(u8, model_type, "_assistant")) return .drafter;
     if (std.mem.eql(u8, model_type, "gguf")) return .chat;

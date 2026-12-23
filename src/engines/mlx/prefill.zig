@@ -25,6 +25,7 @@ const publishHotCacheResidency = @import("cache/budget.zig").publishHotCacheResi
 const prefillDecodeShare = @import("prefill_interleave.zig").prefillDecodeShare;
 const InterleaveCtx = @import("prefill_interleave.zig").InterleaveCtx;
 const companyPrefillChunk = @import("prefill_interleave.zig").companyPrefillChunk;
+const liveStreams = @import("prefill_interleave.zig").liveStreams;
 const promptLogprobsWidthCap = @import("prefill_interleave.zig").promptLogprobsWidthCap;
 const decodeShareAdmissionCap = @import("prefill_interleave.zig").decodeShareAdmissionCap;
 const resetRestoredSlot = @import("prefill_interleave.zig").resetRestoredSlot;
@@ -596,7 +597,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // What this request's numerics read, and where live memory or another request moved its width off the pin.
     if (slot.model.config) |cfg| repro.logLine(cfg.repro_inputs, .{
         .planned = if (cfg.pinned_prefill_chunk > 0) cfg.pinned_prefill_chunk else req_prefill_chunk,
-        .width = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch)),
+        .width = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch) + liveStreams(sch)),
         .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
         .repeats = slot.sampling.repeats(),
         .seed = slot.sampling.seed,
@@ -687,8 +688,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             else
                 0,
             // The width the admission guard billed for this request; the forward can never run wider.
-            .pinned_prefill_chunk = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch)),
-            .decode_share_width_cap = promptLogprobsWidthCap(slot.prompt_logprobs, decodeShareAdmissionCap(scheduler_mod.liveDecodingCount(sch), prefillDecodeShare())),
+            .pinned_prefill_chunk = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch) + liveStreams(sch)),
+            .decode_share_width_cap = promptLogprobsWidthCap(slot.prompt_logprobs, decodeShareAdmissionCap(scheduler_mod.liveDecodingCount(sch) + liveStreams(sch), prefillDecodeShare())),
             .dflash_ctx_restored = dflash_pass,
             .mtp_cache_restored = mtp_pass,
             // Abandoned-prefill abort: the conn thread sets slot.cancelled

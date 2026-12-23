@@ -123,6 +123,12 @@ pub fn specYieldTick(active: []const *Slot) void {
 /// Prefill width while other streams decode: a chunk boundary is their only yield point.
 const COMPANY_PREFILL_CHUNK: u32 = 2048;
 
+/// A live stream ran a job in the last two seconds: a prefill narrows as beside a decoding stream, since a chunk
+/// boundary is the only point its next job can run.
+pub fn liveStreams(sch: *const Scheduler) usize {
+    return @intFromBool(io_util.nowMsMonotonic(sch.io) -| sch.live_gen_ms < 2000);
+}
+
 pub fn companyPrefillChunk(chunk: u32, decoding: usize) u32 {
     if (decoding == 0) return chunk;
     return if (chunk == 0) COMPANY_PREFILL_CHUNK else @min(chunk, COMPANY_PREFILL_CHUNK);
@@ -524,7 +530,7 @@ pub fn chunkWidthCb(
     const next = pick(cfg, wc.kv_bits, pos, cur, cap, st, chunkWidthStagedBytes(wc));
     // Only a live adaptive width may move; elsewhere the admitted width stands.
     if (!adaptiveChunkWidthFor(cfg)) return next;
-    return decodeShareWidthCap(next, scheduler_mod.liveDecodingCount(wc.sch), prefillDecodeShare());
+    return decodeShareWidthCap(next, scheduler_mod.liveDecodingCount(wc.sch) + liveStreams(wc.sch), prefillDecodeShare());
 }
 
 /// A chunk boundary of `ic.slot`'s prefill after a chunk of `chunk_ns`: the chunk joins the outer's own time, and

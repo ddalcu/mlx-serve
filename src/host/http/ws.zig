@@ -126,6 +126,10 @@ pub fn WsConn(comptime ConnT: type) type {
             try writeFrame(self.conn, .text, true, payload);
         }
 
+        pub fn writeBinary(self: *Self, payload: []const u8) !void {
+            try writeFrame(self.conn, .binary, true, payload);
+        }
+
         pub fn writePong(self: *Self, payload: []const u8) !void {
             try writeFrame(self.conn, .pong, true, payload);
         }

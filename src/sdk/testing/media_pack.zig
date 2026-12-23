@@ -150,7 +150,7 @@ pub fn MediaPack(comptime M: type) type {
             try testing.expectEqual(cap_on.count, cap_off.plain_count);
         }
 
-        fn runWithProgress(self: *@This(), body: []const u8, inputs: []const media_abi.Str, progress: *const media_abi.Progress) !Outcome {
+        pub fn runWithProgress(self: *@This(), body: []const u8, inputs: []const media_abi.Str, progress: *const media_abi.Progress) !Outcome {
             const dir = self.mem.packDir();
             var message: [256]u8 = undefined;
             var len: usize = 0;
