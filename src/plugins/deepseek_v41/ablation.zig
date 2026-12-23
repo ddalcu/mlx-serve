@@ -27,8 +27,8 @@ pub const supported = @hasField(abi.Forward, "ablation");
 
 /// One slot's ablation as the forward hands it: the directions table (`[slots, hidden]` f32, or `[slots, R, hidden]`
 /// beside its `reads`), the slot's row of it, its strength and the host's key (equal keys ablate identically; 0 = none
-/// given), whether it shares the unablated requests'
-/// cache (`abi.Ablation.shared`); of a layered table the `rows` it uses (0 = its row 0 for every write), and its `sites` (0 = all).
+/// given), whether it shares the unablated requests' cache (`abi.Ablation.shared`); of a layered table the `rows` it uses
+/// (0 = its row 0 for every write) and its `sites` (0 = all).
 pub const Spec = struct { directions: abi.Array, row: usize = 0, strength: f32, key: u64 = 0, rows: u32 = 0, reads: abi.Array = .{}, sites: u8 = 0, shared: bool = false };
 
 /// Where a write lands: its site and, past the embedding, its layer (a DSpark stage's index runs past the trunk's).
@@ -155,11 +155,8 @@ fn reshaped(x: A, shape: []const c_int, s: S) !A {
 
 /// New handles on `a`'s arrays: a snapshot's own, or the ablation of a state restored from one.
 pub fn retain(a: ?Ablation) ?Ablation {
-    var x = a orelse return null;
-    x.r = ref(x.r);
-    x.col = ref(x.col);
-    x.s = ref(x.s);
-    return x;
+    const x = a orelse return null;
+    return .{ .r = ref(x.r), .col = ref(x.col), .s = ref(x.s), .key = x.key, .rows = x.rows, .sites = x.sites };
 }
 
 /// An ablation as it crosses to the other tensor ranks (`dsv41.tpArm`): its write and read rows `[max(rows, 1), dim]`

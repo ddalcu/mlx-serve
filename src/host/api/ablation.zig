@@ -7,9 +7,9 @@ const std = @import("std");
 const log = @import("../../sdk/util/log.zig");
 const abi = @import("../../abi/plugin.zig");
 const keyfile = @import("../keyfile.zig");
-const ablation_req = @import("../../sdk/request/ablation.zig");
-const Request = ablation_req.Request;
-const Prefix = ablation_req.Prefix;
+const Request = @import("../../sdk/request/ablation.zig").Request;
+const Prefix = @import("../../sdk/request/ablation.zig").Prefix;
+const field_mod = @import("../../sdk/request/ablation.zig");
 const Conn = @import("../http/conn.zig").Conn;
 const http_server = @import("../http/server.zig");
 const LoadedModel = @import("../registry/registry.zig").LoadedModel;
@@ -166,7 +166,7 @@ pub fn parseProfile(a: std.mem.Allocator, name: []const u8, manifest: []const u8
     var p: Profile = .{ .name = name };
     if (version.integer >= 2) {
         if (root.get("layers")) |l| {
-            if (l != .integer or l.integer < 1 or l.integer > ablation_req.max_rows) return .{ .name = name, .refused = "layers is out of range" };
+            if (l != .integer or l.integer < 1 or l.integer > field_mod.max_rows) return .{ .name = name, .refused = "layers is out of range" };
             p.rows = @intCast(l.integer);
         }
         if (root.get("sites")) |v| p.sites = parseSites(v) orelse return .{ .name = name, .refused = "sites must name embed, attn, ffn or engram" };
@@ -175,8 +175,7 @@ pub fn parseProfile(a: std.mem.Allocator, name: []const u8, manifest: []const u8
     }
     const bytes = tensor orelse return .{ .name = name, .refused = "direction.safetensors is missing" };
     for (&p.config_sha256, sha.string) |*o, c| o.* = std.ascii.toLower(c);
-    const h_dim: u32 = @intCast(hidden.integer);
-    readTensors(a, &p, bytes, h_dim) catch |e| return .{ .name = name, .refused = switch (e) {
+    readTensors(a, &p, bytes, @intCast(hidden.integer)) catch |e| return .{ .name = name, .refused = switch (e) {
         error.ZeroDirection => "the direction is zero",
         error.ShapeMismatch => "the direction's shape is not [hidden_size] (or [layers, hidden_size])",
         error.UnsupportedDtype => "the direction's dtype is not F32, F16 or BF16",
@@ -346,14 +345,14 @@ pub fn resolve(set: ?*const Set, v: std.json.Value, presented_key: ?[]const u8, 
     const key = presented_key orelse return unauthorized("ablation key missing (X-Ablation-Key header)");
     if (!s.keyMatches(key)) return unauthorized("ablation key rejected");
     // A request names `profile` and `strength`; `prefix_cache` belongs to a model setting.
-    const f = switch (ablation_req.parseField(v, msg_buf, .{})) {
+    const f = switch (field_mod.parseField(v, msg_buf, .{})) {
         .ok => |f| f,
         .bad => |m| return bad(m),
     };
     return select(s, f, served, msg_buf);
 }
 
-fn select(s: *const Set, f: ablation_req.Field, served: Served, msg_buf: []u8) Outcome {
+fn select(s: *const Set, f: field_mod.Field, served: Served, msg_buf: []u8) Outcome {
     const name = f.profile;
     const p = s.find(name) orelse return bad(std.fmt.bufPrint(msg_buf, "unknown ablation profile '{s}'", .{clip(name)}) catch "unknown ablation profile");
     if (p.refused) |why| return bad(std.fmt.bufPrint(msg_buf, "ablation profile '{s}' was refused at load: {s}", .{ p.name, why }) catch "ablation profile was refused at load");
@@ -447,12 +446,7 @@ pub fn resolveSetting(io: std.Io, lm: *LoadedModel, msg_buf: []u8) SettingOutcom
 fn servedFor(io: std.Io, lm: *LoadedModel) Served {
     const config = lm.config orelse return .{ .hidden = 0, .serves = false, .config_sha256 = null };
     const serves = if (config.plugin) |pb| pb.parsed.caps.ablation else false;
-    return .{
-        .hidden = config.hidden_size,
-        .serves = serves,
-        .layers = serves and config.plugin.?.parsed.caps.ablation_layers,
-        .config_sha256 = if (serves) modelDigest(io, lm) else null,
-    };
+    return .{ .hidden = config.hidden_size, .serves = serves, .layers = serves and config.plugin.?.parsed.caps.ablation_layers, .config_sha256 = if (serves) modelDigest(io, lm) else null };
 }
 
 fn settingFor(entry: *const AblationSetting, set: ?*const Set, served: Served, msg_buf: []u8) SettingOutcome {
@@ -601,14 +595,13 @@ test "ablation profile v2: a bad layer count, site, row shape or an all-zero tab
     defer arena.deinit();
     const a = arena.allocator();
     const ok = try tables(a, &layered_rows, &.{});
-    const zeros12: [12]f32 = @splat(0);
     const head = "{\"format\":\"mlx-serve-ablation\",\"version\":2,\"hidden_size\":4,\"base_config_sha256\":\"" ++ sha_a ++ "\"";
     const cases = [_]struct { m: []const u8, t: []const u8, why: []const u8 }{
         .{ .m = head ++ ",\"layers\":0}", .t = ok, .why = "layers" },
         .{ .m = head ++ ",\"layers\":3,\"sites\":[\"mlp\"]}", .t = ok, .why = "sites" },
         .{ .m = head ++ ",\"layers\":3,\"sites\":[]}", .t = ok, .why = "sites" },
         .{ .m = head ++ ",\"layers\":2}", .t = ok, .why = "shape" },
-        .{ .m = head ++ ",\"layers\":3}", .t = try tables(a, &zeros12, &.{}), .why = "zero" },
+        .{ .m = head ++ ",\"layers\":3}", .t = try tables(a, &@as([12]f32, @splat(0)), &.{}), .why = "zero" },
     };
     for (cases) |c| {
         const p = try parseProfile(a, "bad", c.m, c.t);
