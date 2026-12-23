@@ -25,6 +25,7 @@ const followMemoryPressure = @import("cache/budget.zig").followMemoryPressure;
 const holdsSleepWhileParked = @import("cache/budget.zig").holdsSleepWhileParked;
 const runDecodeTick = @import("decode.zig").runDecodeTick;
 const finishSlot = @import("finish.zig").finishSlot;
+const commitPromptBoundary = @import("commit.zig").commitPromptBoundary;
 const runPrefill = @import("prefill.zig").runPrefill;
 const sumInflightGeneratedTokens = @import("prefill.zig").sumInflightGeneratedTokens;
 const prefillDecodeShare = @import("prefill_interleave.zig").prefillDecodeShare;
@@ -169,6 +170,7 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     // here rather than derived by subtraction in finishSlot, so a
     // slot that finishes mid-tick can't skew it (metrics TTFT fix).
     slot.first_token_ns = @intCast(slot.request_start_ts.untilNow(sch.io, .boot).nanoseconds);
+    commitPromptBoundary(sch, slot);
     sch.queue_mu.lockUncancelable(sch.io);
     sch.decoding.append(sch.allocator, slot) catch |err| {
         sch.queue_mu.unlock(sch.io);
