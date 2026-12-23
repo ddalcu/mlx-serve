@@ -275,7 +275,7 @@ pub fn committedTextBytes(model_bytes: u64, config: *const model_mod.ModelConfig
 pub fn availForLoad(io: std.Io, need: u64) u64 {
     var avail = loadAvail(io);
     if (memInsufficientForLoad(need, avail)) {
-        const released = gen_mod.releaseMediaResidency();
+        const released = gen_mod.releaseMediaResidency(null);
         if (released > 0) {
             model_registry_mod.generations().last_unload.record(model_registry_mod.monotonicMs(), released);
             avail = loadAvail(io);
@@ -294,7 +294,7 @@ fn waitForUnload(need: u64, avail: u64, mark: model_registry_mod.UnloadMark, now
     return !memInsufficientForLoad(need, avail +| mark.bytes);
 }
 
-fn loadAvail(_: std.Io) u64 {
+pub fn loadAvail(_: std.Io) u64 {
     return effectiveAvailableBytes(status.getLoadAvailableMemBytes(), status.getProcAvailableMemBytes(), loadGpuLimit());
 }
 

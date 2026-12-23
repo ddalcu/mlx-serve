@@ -28,6 +28,7 @@
 
 const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
+const pool = @import("../../mlx/pool.zig");
 const model_mod = @import("../../sdk/weights/load.zig");
 const log = @import("../../sdk/util/log.zig");
 const mage_flow = @import("../mage_flow/mage_flow.zig");
@@ -36,6 +37,8 @@ const mage_flow = @import("../mage_flow/mage_flow.zig");
 const lora_mod = @import("../../sdk/weights/lora.zig");
 const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
 const int8_attn = @import("../../sdk/blocks/dit/int8_attn.zig");
+const config = @import("config.zig");
+const system = @import("../../sdk/util/system.zig");
 const h3_glue = @import("glue.zig");
 const h3_split = @import("cluster.zig");
 const row_split = @import("../../sdk/blocks/dit/row_split.zig");
@@ -2667,7 +2670,8 @@ pub const Model = struct {
         return self.precomputeTables(ts, ts.len, s);
     }
 
-    fn precomputeTables(self: *Model, ts: []const TimePair, first: usize, s: S) !void {
+    /// `precomputeAdaln` with the first `first` timesteps projected as their own group: the rest never changes their bits.
+    pub fn precomputeTables(self: *Model, ts: []const TimePair, first: usize, s: S) !void {
         std.debug.assert(self.adaln_tables == null);
         const a = self.allocator;
         const ts_copy = try a.dupe(TimePair, ts);
@@ -3907,8 +3911,9 @@ pub fn cachedAudioAdvance(distilled: bool, stored_slope: f64, sigma: f64, sigma_
 }
 
 /// The text encoder and the whole DiT, kept loaded between requests while the engine stays loaded
-/// and `config.keepResident` says memory allows. The DiT keeps its AdaLN weights (no per-schedule
-/// precompute) so it serves any request. Inference thread only: every free is an MLX free.
+/// and `config.keepResident` says memory allows. A video DiT keeps its AdaLN weights (no per-schedule
+/// precompute) so it serves any request; the image pack's has one schedule and frees them.
+/// Inference thread only: every free is an MLX free.
 pub const Resident = struct {
     allocator: std.mem.Allocator,
     in_use: bool = false,
@@ -3925,6 +3930,8 @@ pub const Resident = struct {
     /// File bytes of what is held, for the "held" figure the policy and the log read:
     /// stamped once the DiT is in, never from the plan (a failed load holds nothing).
     bytes: u64 = 0,
+    /// The plugin handle this set belongs to: how the host names it.
+    owner: ?*const anyopaque = null,
 
     pub fn init(allocator: std.mem.Allocator) Resident {
         return .{ .allocator = allocator, .stack = .{ .allocator = allocator } };
@@ -3934,13 +3941,13 @@ pub const Resident = struct {
         return self.tokenizer != null or self.te != null or self.dit != null or self.audio_vae != null or self.video_decoder != null or self.realita_prefix != null;
     }
 
-    fn videoDecoder(self: *Resident, path: []const u8, cfg: geometry.DecCfg, s: S) !*const @import("vae.zig").Decoder {
+    pub fn videoDecoder(self: *Resident, path: []const u8, cfg: geometry.DecCfg, dt: mlx.mlx_dtype, s: S) !*const @import("vae.zig").Decoder {
         if (self.video_decoder) |*d| return d;
         var vw = try model_mod.loadWeightsSingleFile(self.allocator, path);
         defer vw.deinit();
-        var dec = try @import("vae.zig").Decoder.load(self.allocator, &vw, cfg, .bfloat16, s);
+        var dec = try @import("vae.zig").Decoder.load(self.allocator, &vw, cfg, dt, s);
         errdefer dec.deinit();
-        if (w8a8.w8a8State().enabled and mlx.streamIsGpu(s) and w8a8.nax() and !ane.aneState().media_offload.video) {
+        if (dt == .bfloat16 and w8a8.w8a8State().enabled and mlx.streamIsGpu(s) and w8a8.nax() and !ane.aneState().media_offload.video) {
             try dec.toW8a8(&vw, s);
             if (dec.blocks.len > 0 and dec.blocks[0].qkv_w.w8 != null)
                 log.info("[minimax-h3] W8A8 video decoder ready\n", .{});
@@ -3954,9 +3961,57 @@ pub const Resident = struct {
         return &self.audio_vae.?;
     }
 
+    /// The text encoder, read from `path` when it is not held; `vision` adds the 1.2 GB tower that reads pictures.
+    pub fn textEncoder(self: *Resident, path: []const u8, cfg: TeConfig, vision: bool, dt: mlx.mlx_dtype, s: S) !*TextEncoder {
+        if (self.te) |*te| if (!vision or te.vision != null) {
+            log.info("[minimax-h3] text encoder: resident hit\n", .{});
+            return te;
+        };
+        var w = try model_mod.loadWeightsSingleFile(self.allocator, path);
+        defer w.deinit();
+        if (self.te == null) self.te = try TextEncoder.load(self.allocator, &w, cfg, dt, s);
+        if (vision) try self.te.?.loadVision(&w, s);
+        return &self.te.?;
+    }
+
+    pub fn dropTextEncoder(self: *Resident) void {
+        if (self.te) |*t| t.deinit();
+        self.te = null;
+    }
+
+    /// The DiT goes before the adapters its slots point into.
+    pub fn dropDit(self: *Resident) void {
+        if (self.dit) |*m| m.deinit();
+        self.dit = null;
+        self.lora_bound = false;
+        self.stack.deinit();
+        self.bytes = 0;
+    }
+
     fn dropPrefix(self: *Resident) void {
         if (self.realita_prefix) |*prefix| prefix.cache.deinit();
         self.realita_prefix = null;
+    }
+
+    /// `config.plan` with this set in `in.cache_now`; a staged plan frees the set. The other engines' idle sets go
+    /// only for a request that fits without them.
+    pub fn plan(self: *Resident, in: config.PlanIn) config.Plan {
+        const p = config.plan(in);
+        if (p.resident == null) _ = self.release();
+        if (p.refused == null) return p;
+        const idle = idleResidentBytes();
+        var again = in;
+        if (in.host_avail > 0) again.host_avail +|= idle; // 0 is unknown
+        again.gpu_active -|= idle;
+        const retry = config.plan(again);
+        if (idle == 0 or retry.refused != null) return p;
+        _ = releaseAllResidents(null);
+        return retry;
+    }
+
+    /// Lifts the load bill a CUDA media job runs under to this plan's own, beside what the other models hold.
+    pub fn liftLimit(self: *const Resident, p: config.Plan) pool.Limit {
+        return .raise(pool.Limit.beside(p.ceiling, system.memoryNow().active -| self.bytes, pool.Limit.base()));
     }
 
     /// Frees everything held; returns the bytes it was holding.
@@ -3969,13 +4024,8 @@ pub const Resident = struct {
         self.audio_vae = null;
         if (self.video_decoder) |*d| d.deinit();
         self.video_decoder = null;
-        if (self.te) |*t| t.deinit();
-        self.te = null;
-        if (self.dit) |*m| m.deinit();
-        self.dit = null;
-        self.lora_bound = false;
-        self.stack.deinit();
-        self.bytes = 0;
+        self.dropTextEncoder();
+        self.dropDit();
         if (freed > 0) _ = mlx.mlx_clear_cache();
         return freed;
     }
@@ -4004,13 +4054,29 @@ pub fn unregisterResident(r: *Resident) void {
     };
 }
 
-/// A chat prefill can request memory while a video job has yielded between denoising steps.
-pub fn releaseAllResidents() u64 {
+/// Every set but `keep`'s and one in use: a chat prefill can request memory while a video job has yielded between
+/// denoising steps.
+pub fn releaseAllResidents(keep: ?*const anyopaque) u64 {
     var freed: u64 = 0;
     for (residents().live_residents) |slot| if (slot) |r| {
-        if (!r.in_use) freed += r.release();
+        if (!r.in_use and (keep == null or r.owner != keep)) freed += r.release();
     };
     return freed;
+}
+
+/// What `releaseAllResidents(null)` would free.
+fn idleResidentBytes() u64 {
+    var held: u64 = 0;
+    for (residents().live_residents) |slot| if (slot) |r| if (!r.in_use) {
+        held += r.bytes;
+    };
+    return held;
+}
+
+/// What the engine at `owner` keeps loaded now, null for one without a set.
+pub fn residentBytes(owner: *const anyopaque) ?u64 {
+    for (residents().live_residents) |slot| if (slot) |r| if (r.owner == owner) return r.bytes;
+    return null;
 }
 
 pub const GenPaths = struct {
@@ -4688,24 +4754,11 @@ fn generateOne(
         const needs_vision = for (present.items) |it| {
             if (it == .vision) break true;
         } else false;
-        // The weights map is opened only when something has to be read from it.
-        var tw: ?Weights = null;
-        defer if (tw) |*w| w.deinit();
-        if (req.resident == null or req.resident.?.te == null or (needs_vision and req.resident.?.te.?.vision == null))
-            tw = try model_mod.loadWeightsSingleFile(allocator, paths.text_encoder);
-        var te_local: ?TextEncoder = null;
-        defer if (te_local) |*t| t.deinit();
-        const te: *TextEncoder = if (req.resident) |r| rb: {
-            if (r.te == null) r.te = try TextEncoder.load(allocator, &tw.?, req.geometry.te, dt, s) else log.info("[minimax-h3] text encoder: resident hit\n", .{});
-            break :rb &r.te.?;
-        } else lb: {
-            te_local = try TextEncoder.load(allocator, &tw.?, req.geometry.te, dt, s);
-            break :lb &te_local.?;
-        };
-        // The tower is 1.2 GB and only the presentation knows whether anything
-        // needs it — a keyframe with vision blocks off, or an audio-only ref
-        // set, does not.
-        if (needs_vision and te.vision == null) try te.loadVision(&tw.?, s);
+        var staged = Resident.init(allocator);
+        defer staged.dropTextEncoder();
+        // Only the presentation knows whether anything needs the tower — a keyframe with vision blocks off, or an
+        // audio-only ref set, does not.
+        const te = try (req.resident orelse &staged).textEncoder(paths.text_encoder, req.geometry.te, needs_vision, dt, s);
         motions = try encodeMotions(allocator, tok, te, req.motions, s);
         var e = try te.encodeItems(allocator, present.items, s);
         errdefer e.deinit();
@@ -5103,7 +5156,7 @@ fn generateOne(
         _ = local.release();
     };
     const codecs = req.resident orelse &local;
-    const dec = try codecs.videoDecoder(paths.vae, req.geometry.vae, s);
+    const dec = try codecs.videoDecoder(paths.vae, req.geometry.vae, .bfloat16, s);
     const pixels = try vae_mod.decode(dec, zlat, req.fast_decode, allocator, s);
     errdefer _ = mlx.mlx_array_free(pixels);
     try mlx.check(mlx.mlx_array_eval(pixels));
@@ -8143,10 +8196,28 @@ test "minimax h3 residents: releaseAll frees every registered cache and reports 
     registerResident(&b);
     defer unregisterResident(&a);
     defer unregisterResident(&b);
-    try std.testing.expectEqual(@as(u64, 30), releaseAllResidents());
+    try std.testing.expectEqual(@as(u64, 30), releaseAllResidents(null));
     try std.testing.expectEqual(@as(u64, 0), a.bytes);
     try std.testing.expectEqual(@as(u64, 0), b.bytes);
-    try std.testing.expectEqual(@as(u64, 0), releaseAllResidents()); // nothing left to give back
+    try std.testing.expectEqual(@as(u64, 0), releaseAllResidents(null)); // nothing left to give back
+}
+
+test "minimax h3 residents: a job keeps its own engine's set and asks it for its size" {
+    var own = Resident.init(std.testing.allocator);
+    var other = Resident.init(std.testing.allocator);
+    own.owner = &own;
+    other.owner = &other;
+    registerResident(&own);
+    defer unregisterResident(&own);
+    registerResident(&other);
+    defer unregisterResident(&other);
+    own.bytes = 5;
+    other.bytes = 6;
+    try std.testing.expectEqual(@as(u64, 6), releaseAllResidents(&own));
+    try std.testing.expectEqual(@as(?u64, 5), residentBytes(&own));
+    try std.testing.expectEqual(@as(?u64, 0), residentBytes(&other));
+    var stranger: u8 = 0;
+    try std.testing.expectEqual(@as(?u64, null), residentBytes(&stranger));
 }
 
 test "minimax h3 residents: an unregistered cache is left alone" {
@@ -8154,7 +8225,7 @@ test "minimax h3 residents: an unregistered cache is left alone" {
     a.bytes = 7;
     registerResident(&a);
     unregisterResident(&a);
-    try std.testing.expectEqual(@as(u64, 0), releaseAllResidents());
+    try std.testing.expectEqual(@as(u64, 0), releaseAllResidents(null));
     try std.testing.expectEqual(@as(u64, 7), a.bytes);
 }
 
@@ -8168,10 +8239,52 @@ test "minimax h3 residents: a chat prefill at a media boundary can only evict id
     active.bytes = 7;
     active.in_use = true;
     idle.bytes = 9;
-    try std.testing.expectEqual(9, releaseAllResidents());
+    try std.testing.expectEqual(9, releaseAllResidents(null));
     try std.testing.expectEqual(7, active.bytes);
     active.in_use = false;
-    try std.testing.expectEqual(7, releaseAllResidents());
+    try std.testing.expectEqual(7, releaseAllResidents(null));
+}
+
+test "minimax h3 residents: a refused plan makes another engine's idle set let go only when that helps, a busy one stays" {
+    const gb = 1 << 30;
+    var own = Resident.init(std.testing.allocator);
+    var other = Resident.init(std.testing.allocator);
+    registerResident(&own);
+    defer unregisterResident(&own);
+    registerResident(&other);
+    defer unregisterResident(&other);
+    own.bytes = 2 * gb;
+    other.bytes = 30 * gb;
+    const in: config.PlanIn = .{
+        .sizes = .{ .te = 15 * gb, .dit_file = 20 * gb, .video_vae = 2 * gb, .audio_vae = 0, .turbo_lora = 0 },
+        .precompute = false,
+        .turbo = false,
+        .may_keep = true,
+        .cache_now = own.bytes,
+        .host_avail = 10 * gb,
+        .total_ram = 64 * gb,
+        .gpu_limit = 0,
+        .gpu_active = 32 * gb,
+        .weights_page = false,
+        .activations = gb,
+        .encode_held = 0,
+        .init = false,
+        .billed_lift = 0,
+    };
+    other.in_use = true;
+    try std.testing.expect(own.plan(in).refused != null);
+    try std.testing.expectEqual(@as(u64, 0), own.bytes);
+    try std.testing.expectEqual(@as(u64, 30 * gb), other.bytes);
+
+    other.in_use = false;
+    var never_fits = in;
+    never_fits.activations = 60 * gb;
+    try std.testing.expect(own.plan(never_fits).refused != null);
+    try std.testing.expectEqual(@as(u64, 30 * gb), other.bytes);
+
+    own.bytes = 2 * gb;
+    try std.testing.expect(own.plan(in).refused == null);
+    try std.testing.expectEqual(@as(u64, 0), other.bytes);
 }
 
 fn testPaths(turbo: ?[]const u8) GenPaths {
@@ -8577,7 +8690,7 @@ test "minimax h3 flash parity: one DiT forward matches the stable-diffusion.cpp 
     const io = std.Io.Threaded.global_single_threaded.io();
     const s = mlx.gpuStream();
     var cbuf: [1 << 16]u8 = undefined;
-    const g = try @import("config.zig").geometry(a, try @import("../../sdk/media/config_fields.zig").read(io, &cbuf, dir, "config.json"));
+    const g = try config.geometry(a, try @import("../../sdk/media/config_fields.zig").read(io, &cbuf, dir, "config.json"));
     var fw = try model_mod.loadWeightsSingleFile(a, fix);
     defer fw.deinit();
     const meta_a = try ownWeight(&fw, "meta");
@@ -9025,7 +9138,7 @@ fn generateRealita(model: *Model, io: std.Io, paths: GenPaths, req: GenRequest, 
     log.info("[realita] DiT setup {d} ms, condition prefill {d} ms, {d} chunks, W8A8={}, BF16 attention\n", .{ load_ms, setup.lapMs(), plan.count(), w8a8.w8a8State().enabled });
     const vae = @import("vae.zig");
     const audio_weights = try codecs.audioWeights(paths.audio_vae orelse return error.RefAudioNeedsAudioVae);
-    const decoder = try codecs.videoDecoder(paths.vae, req.geometry.vae, s);
+    const decoder = try codecs.videoDecoder(paths.vae, req.geometry.vae, .bfloat16, s);
     var stream = vae.RealitaDecoder{ .fast = req.fast_decode };
     defer stream.deinit();
     var soundtrack = audio_mod.RealitaDecoder{};
@@ -9341,6 +9454,28 @@ test "realita tiny DiT reuses clean history and responds to driving audio" {
         for (values) |v| try testing.expect(std.math.isFinite(v));
         if (run == 0) @memcpy(&baseline, values) else try testing.expectEqual(run == 1, std.mem.eql(f32, &baseline, values));
     }
+}
+
+test "minimax_h3: beside other models a kept set lifts the job's limit to MLX's own, not to the whole device" {
+    const gb = 1 << 30;
+    const saved = system.memoryOverrides().*;
+    defer system.memoryOverrides().* = saved;
+    system.memoryOverrides().device_working_set = 64 * gb;
+    system.memoryOverrides().mlx = .{ .active = 13 * gb, .pool = 0 };
+    var orig: usize = 0;
+    try mlx.check(mlx.mlx_set_memory_limit(&orig, 60 * gb));
+    var t: usize = 0;
+    defer _ = mlx.mlx_set_memory_limit(&t, orig);
+    var r = Resident.init(testing.allocator);
+    r.bytes = gb;
+    const job = pool.Limit.set(20 * gb);
+    for ([_]u64{ 30, 50, 62 }, [_]usize{ 42, 60, 62 }) |ceiling, want| {
+        const lift = r.liftLimit(.{ .ceiling = ceiling * gb });
+        try testing.expectEqual(if (mlx.cudaAvailable()) want * gb else 20 * gb, pool.Limit.now());
+        lift.restore();
+    }
+    job.restore();
+    try testing.expectEqual(@as(usize, 60 * gb), pool.Limit.base());
 }
 
 test "minimax_h3 releases resident codecs even after partial load" {

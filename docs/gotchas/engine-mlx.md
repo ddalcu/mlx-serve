@@ -1978,3 +1978,11 @@ whether 128 columns could split four ways into whole groups of 64. That failed a
 collectives. A pair hid the bug because its 256 columns still divide by twice the group width.
 Use the validated shard size when binding the leader. Guard: `dist N-rank: Qwen4 stays in lockstep after the host
 applies its expert shard` (groups of two, four and eight, before and after sharding).
+
+### An image job on CUDA ran 1.5 times as long when another model was loaded
+Defect: a MiniMax-H3-Image request took about 45 s beside an idle Krea 2 and 30 s alone. Cause: a media job on CUDA runs
+under an MLX memory limit equal to its own bill, and MLX compares that limit with every live array of the process, the
+other models' weights included. Past it, MLX empties its buffer pool at each allocation and waits for work in flight.
+Fix: `JobMemory` (`runtime/media_runner.zig`) adds what the other models hold, up to MLX's own limit, and a kept H3 set
+lifts it to its plan (`Resident.liftLimit`). Guard: `a media job's limit leaves room for what other models hold, never
+twice for its own weights`.

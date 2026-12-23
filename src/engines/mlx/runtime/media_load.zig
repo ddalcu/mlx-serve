@@ -13,6 +13,7 @@ const genLoadResidentBytes = @import("preflight.zig").genLoadResidentBytes;
 const availForLoad = @import("preflight.zig").availForLoad;
 const memInsufficientForLoad = @import("preflight.zig").memInsufficientForLoad;
 const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
+const mlxActiveBytes = @import("preflight.zig").mlxActiveBytes;
 const scheduler_mod = @import("../scheduler.zig");
 
 /// Media-gen load on the inference thread:
@@ -82,7 +83,9 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
         log.err("[gen] no media plugin claims the {s} pack at {s}\n", .{ @tagName(modality), params.model_dir });
         return error.UnsupportedMediaPack;
     };
+    const active_before = mlxActiveBytes();
     entry.media_plugin = try plugin_engine.Engine.load(sch.io, sch.allocator, params.model_dir, t, mlx.mlx_default_gpu_stream_new());
+    entry.gen_held = mlxActiveBytes() -| active_before;
 
     // Install stub CPU state (infallible from here).
     entry.releaseRetainedCpuState();

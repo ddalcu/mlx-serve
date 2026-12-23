@@ -109,7 +109,7 @@ pub fn billLoad(dir: *const abi.PackDir, m: *const abi.Machine) callconv(.c) u64
     return h3_bill.peakBytes(dir.fileBytes("text_encoder.safetensors"), dit, dir.fileBytes("image_vae.safetensors"), 0);
 }
 
-/// The step refuses a canvas that does not fit against live memory, by name (`h3_bill.canvasBill`).
+/// The step refuses a canvas that does not fit against live memory, by name (`h3_bill.plan`).
 pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str) callconv(.c) u64 {
     _ = dir;
     _ = m;

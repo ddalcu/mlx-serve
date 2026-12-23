@@ -3,7 +3,8 @@
 # preflight's NUMBER (the text encoder stage binds the 4-bit pack, never the ~37 GB sum), named 400s (a step count, a
 # side past 6272, a bad `min_generation_area`), a seeded text-to-image PNG at the requested size that is a picture (no
 # seams on the 16-px latent grid), a small request generated on the minimum-area canvas and resized back (logged), and
-# an edit of that image that keeps its size, counts one reference and is a picture too.
+# an edit of that image that keeps its size, counts one reference and is a picture too, and a repeated request that
+# loads nothing.
 #
 #   H3_IMAGE_MODEL=<dir> ./tests/test_minimax_h3_image.sh [port]   # default ddalcu/MiniMax-H3-Image-MLX-Serve-4bit; SKIP without
 #
@@ -205,6 +206,17 @@ if [ "$d0" = "512x384" ] && [ "$d1" = "512x384" ] && ! cmp -s "$OUT/lora_s0.png"
 else
   echo "FAIL: runtime LoRA check (d0=$d0 d1=$d1)"; rc=1
 fi
+
+# [8] the same request twice in a row: the second loads neither the text encoder nor the DiT and draws the same picture.
+B='{"prompt":"a lighthouse on a cliff","size":"512x384","seed":3,"min_generation_area":196608}'
+k1=$(post "$B" "$OUT/keep1.png")
+n=$(grep -c "resident hit" "$LOG")
+k2=$(post "$B" "$OUT/keep2.png")
+free=$(grep -o 'available [0-9]*' "$LOG" | head -1 | tr -dc 0-9)
+if [ "$k1$k2" != 512x384512x384 ] || ! cmp -s "$OUT/keep1.png" "$OUT/keep2.png"; then echo "FAIL: a request failed or the second drew another picture ($k1, $k2)"; rc=1
+elif [ "${free:-0}" -lt 60 ]; then echo "SKIP: the set, a request and the margin need up to 60 GB free, ${free:-?} GB were"
+elif [ $(($(grep -c "resident hit" "$LOG") - n)) = 2 ]; then echo "PASS: the second request hit the text encoder and the DiT, same picture"
+else echo "FAIL: the second request loaded the model again"; rc=1; fi
 
 echo "outputs: $OUT"
 exit $rc

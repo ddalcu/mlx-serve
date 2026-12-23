@@ -267,6 +267,8 @@ pub const LoadedModel = struct {
     /// (the sole mlx caller), so gen-vs-gen is already serial; this flag makes
     /// the in-flight state visible (set around the gen job).
     gen_busy: bool = false,
+    /// MLX bytes this media model holds, measured at its load and after each job (`JobMemory`).
+    gen_held: u64 = 0,
 
     /// Requests holding one of the engine's sessions (a llama.cpp sequence, a Neural Engine slot), taken
     /// in `Scheduler.submit`, released in `complete`, both under the scheduler's `queue_mu`. Bounded by

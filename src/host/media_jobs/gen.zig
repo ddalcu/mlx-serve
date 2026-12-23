@@ -686,10 +686,15 @@ fn sumSafetensorsIn(io: std.Io, dir: std.Io.Dir) u64 {
 
 const h3_bill = @import("../../plugins/minimax_h3/config.zig");
 
-/// Frees every H3 engine's resident cache; returns the bytes released. For a load that would
-/// otherwise be refused for memory.
-pub fn releaseMediaResidency() u64 {
-    return minimax_h3.releaseAllResidents();
+/// Frees every H3 engine's resident cache but the one of the plugin handle `keep`; returns the bytes released.
+/// For work that would otherwise be refused for memory.
+pub fn releaseMediaResidency(keep: ?*const anyopaque) u64 {
+    return minimax_h3.releaseAllResidents(keep);
+}
+
+/// What the H3 engine at `handle` keeps loaded now; null for any other plugin.
+pub fn residentSetBytes(handle: *const anyopaque) ?u64 {
+    return minimax_h3.residentBytes(handle);
 }
 
 /// The generation peak a media load preflight bills: the media plugin's load bill, else the pack's safetensors —
