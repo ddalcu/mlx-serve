@@ -1,13 +1,7 @@
 import XCTest
 @testable import MLXCore
 
-/// `DownloadManager.isReady` — the gate Recommended / Discover rows read to
-/// decide between a Download button and "Use" / "✓ On disk".
-///
-/// Qwen4 packs (`mlx-community/Qwen4-35B-A3B-oQ4e-mtp`) ship no `tokenizer.json`
-/// or `tokenizer.model`: their tokenizer is `tiktoken.model` +
-/// `tokenizer_config.json` (the server's `loadTiktokenPack` path). The gate used
-/// to reject them, so a complete 32.8 GB pack kept offering "Download".
+/// `DownloadManager.isReady`: the gate between a Download button and "Use" in Recommended / Discover.
 @MainActor
 final class DownloadManagerReadyTests: XCTestCase {
     private var tempRoot: String!

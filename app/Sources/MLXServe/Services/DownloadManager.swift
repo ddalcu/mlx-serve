@@ -788,13 +788,8 @@ class DownloadManager: ObservableObject {
         // Must have config.json
         guard fm.fileExists(atPath: (modelDir as NSString).appendingPathComponent("config.json")) else { return false }
 
-        // Must have a tokenizer the server can load. Besides HF `tokenizer.json`
-        // and SentencePiece `tokenizer.model`, Qwen4 packs (oMLX's
-        // mlx-community/Qwen4-35B-A3B-oQ4e-mtp) ship only a tiktoken tokenizer:
-        // `tiktoken.model` with its specials and split regex in
-        // `tokenizer_config.json` (the server's `loadTiktokenPack`). Without this
-        // gate a fully downloaded Qwen4 never reads as ready → Recommended and
-        // Discover keep offering Download over a complete pack.
+        // Must have a tokenizer the server can load. A tiktoken pack (Qwen4) keeps its
+        // split regex and specials in `tokenizer_config.json` (`loadTiktokenPack`).
         let hasFile = { (name: String) in
             fm.fileExists(atPath: (modelDir as NSString).appendingPathComponent(name))
         }
