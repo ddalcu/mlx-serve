@@ -962,6 +962,114 @@ test "deepseek_v41 served: a request that ends inside a decode tick is charged t
     try testing.expect(charged <= total);
 }
 
+/// Byte forms for a few of the V4.1 fixture's 96 ids: every character of either answer of `answer_schema` and pieces of
+/// several lengths, so any prefix can go on; id 1 is the stop.
+fn answerBytes() [96]?[]const u8 {
+    var bytes: [96]?[]const u8 = @splat(null);
+    for ([_]struct { u32, []const u8 }{ .{ 10, "{\"a\":\"" }, .{ 11, "{" }, .{ 12, "\"a\"" }, .{ 13, ":" }, .{ 14, "\"" }, .{ 15, "yes" }, .{ 16, "no" }, .{ 17, "\"}" }, .{ 18, "}" }, .{ 19, "y" }, .{ 20, "es" }, .{ 21, "a" }, .{ 22, "e" }, .{ 23, "s" }, .{ 24, "n" }, .{ 25, "o" } }) |e| bytes[e[0]] = e[1];
+    return bytes;
+}
+
+const answer_schema = "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"string\",\"enum\":[\"yes\",\"no\"]}},\"required\":[\"a\"],\"additionalProperties\":false}";
+
+/// The json-schema requests `prompts` (max tokens `caps`), each decoding alone or all together; their tokens into
+/// `out` (caller frees), and the widest batched group a tick ran.
+fn schemaRequests(h: *Requests, m: *metrics_mod.Metrics, prompts: []const []const u32, caps: []const u32, together: bool, out: [][]u32) !u64 {
+    const a = testing.allocator;
+    const SchemaConstraint = @import("../../sdk/grammar/constraint.zig").SchemaConstraint;
+    const bytes = answerBytes();
+    var tb = try @import("../../sdk/grammar/token_mask.zig").TokenBytes.init(.init(a), &bytes, 1);
+    defer tb.deinit();
+    var schema = try std.json.parseFromSlice(std.json.Value, a, answer_schema, .{});
+    defer schema.deinit();
+    // A reasoning-capable model with thinking off: the protocol starts in the JSON body, so the payload span is armed at
+    // token 0 and the response cuts the content by it (the server's `deferWithProtocol`).
+    const proto: @import("../../sdk/grammar/protocol.zig").Protocol = .{ .kind = .bare_think, .initial_phase = .json_body };
+    var scs: [4]SchemaConstraint = undefined;
+    var slots: [4]*RequestSlot = undefined;
+    var made: usize = 0;
+    defer for (slots[0..made], scs[0..made]) |sl, *sc| {
+        sl.deinit();
+        sc.deinit();
+    };
+    var widest: u64 = 0;
+    var start: usize = 0;
+    while (start < prompts.len) {
+        const end = if (together) prompts.len else start + 1;
+        for (start..end) |i| {
+            try scs[i].initFromValue(a, schema.value, &tb);
+            scs[i].deferWithProtocol(&proto);
+            slots[i] = RequestSlot.init(a, h.sch.io, h.entry.config.?, .{
+                .model = h.entry,
+                .prompt_ids = prompts[i],
+                .sampling = .{ .temperature = 0, .constraint = &scs[i].constraint },
+                .eos_token_ids = &.{1},
+                .max_tokens = caps[i],
+            }, KVQuantConfig.dense) catch |e| {
+                scs[i].deinit();
+                return e;
+            };
+            made = i + 1;
+            try testing.expectEqual(.decoding, @import("../../engines/mlx/step.zig").prefillAdmitted(&h.sch, slots[i]));
+        }
+        for (0..64) |_| {
+            if (for (slots[start..end]) |sl| {
+                if (!sl.finished) break false;
+            } else true) break;
+            _ = @import("../../engines/mlx/prefill_interleave.zig").interleaveDecodeTick(&h.sch);
+            widest = @max(widest, m.batched_group_size.load());
+        }
+        for (slots[start..end], start..) |sl, i| {
+            try testing.expect(sl.finished and sl.error_code == null);
+            // The payload starts at the first token: without it the response cuts the content to nothing.
+            const span = sl.constraintPayloadStart() orelse return error.TestExpectedPayloadStart;
+            try testing.expectEqual(@as(u32, 0), span.token_index);
+            out[i] = try a.dupe(u32, sl.out_buf.items);
+        }
+        // Finished slots leave the decoding list before they are freed.
+        h.sch.decoding.clearRetainingCapacity();
+        start = end;
+    }
+    return widest;
+}
+
+test "deepseek_v41 served: json-schema requests decode batched together, each to its schema and token for token as alone" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, try fixture.v41Files(arena.allocator(), 7), "");
+    defer p.close();
+    const h = try Requests.open(p);
+    defer h.close();
+    var m = metrics_mod.Metrics.init();
+    h.sch.metrics = &m;
+    h.sch.force_batched = false;
+    h.sch.inflight_generated_tokens = .init(0);
+    defer h.sch.decoding.deinit(testing.allocator);
+    const prompts = [_][]const u32{ &.{ 3, 17, 42, 9, 7, 25, 1, 60 }, &.{ 5, 8, 13, 21, 34, 55, 89, 4 }, &.{ 2, 4, 6, 8, 10, 12, 14, 16 } };
+    // The first two stop early, so the last leaves the batch and finishes on the serial step.
+    const caps = [_]u32{ 2, 3, 16 };
+    var alone: [3][]u32 = undefined;
+    _ = try schemaRequests(h, &m, &prompts, &caps, false, &alone);
+    defer for (alone) |o| testing.allocator.free(o);
+    const grammar_serial = verdict.BatchVerdict.grammar;
+    const serial_before = m.decode_serial_total[@backingInt(grammar_serial)].load();
+    var together: [3][]u32 = undefined;
+    const widest = try schemaRequests(h, &m, &prompts, &caps, true, &together);
+    defer for (together) |o| testing.allocator.free(o);
+    try testing.expect(widest >= 2);
+    try testing.expectEqual(serial_before, m.decode_serial_total[@backingInt(grammar_serial)].load());
+    const bytes = answerBytes();
+    for (alone, together, caps) |a, t, cap| {
+        try testing.expectEqualSlices(u32, a, t);
+        if (cap < 16) continue;
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(testing.allocator);
+        for (t) |id| try text.appendSlice(testing.allocator, bytes[id].?);
+        try testing.expect(std.mem.eql(u8, text.items, "{\"a\":\"yes\"}") or std.mem.eql(u8, text.items, "{\"a\":\"no\"}"));
+    }
+}
+
 test "deepseek_v41 served: restored state is discarded once when only cold prefill fits" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
