@@ -1525,7 +1525,8 @@ test "ReasoningGate text mode: dialect=null plain, Responses hold_content, trim_
             else => {},
         };
         try testing.expectEqualStrings("Second thought", got_r.items);
-        try testing.expectEqualStrings("Done.", got_c.items);
+        // "Hello. "'s space was held until this text followed it.
+        try testing.expectEqualStrings(" Done.", got_c.items);
     }
 }
 
