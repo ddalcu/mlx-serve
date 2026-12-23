@@ -35,6 +35,10 @@ single-stream DiT, FlowMatchEuler, the 32-channel VAE with its encoder. Port of 
   where one scope over the whole encoder first-touched every intermediate and the norm's op chain made a dozen passes.
 - `--w8a8` converts the block linears (not modulation/embedders) and drops each block's packed arrays as it goes;
   the bill reads the DiT at its int8 size (`pack_bytes.residentWeights(.., converts = true)`).
+- On CUDA `modulated` rounds what a DiT block's linears read to bf16 (f32 on Metal): the tensor-core
+  `quantized_matmul` and fused SDPA take no f32. A CPU stream keeps f32 and is the test's reference.
+- The encoder, steps and decode evaluate through `ops.evalWide`, without CUDA graphs on an integrated GPU: measure
+  another DiT before it does.
 - LoRA arch `flux2`: diffusers, BFL and kohya spellings resolve onto `transformer_blocks.N.attn.to_q` etc.,
   stacked and summed at forward (`lora.deltaSum`), never merged. A LoKr (LyCORIS, SimpleTuner, PEFT) rides the
   same slots as `kron(W1, W2)` applied factor by factor (`lora.kronApply`); one over a fused BFL `qkv` is refused.
