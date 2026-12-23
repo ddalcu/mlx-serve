@@ -88,6 +88,7 @@ test {
     _ = @import("host/api/generation_settings.zig");
     _ = @import("sdk/config/model.zig");
     _ = @import("engines/mlx/generate.zig");
+    _ = @import("engines/mlx/prefill_interleave_rearm_test.zig");
     _ = @import("engines/mlx/transformer.zig");
     _ = @import("engines/mlx/vision_encoder.zig");
     _ = @import("sdk/vision/qwen_vision.zig");

@@ -297,9 +297,11 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     // drawn with the verify row's key, rows kept only while they match.
     const serial = self.sampling.keyed and self.sampling.temperature > 0.01 and self.sampling.seed != null;
     const stochastic = self.sampling.temperature > 0.01 and !serial;
-    // Prefix snapshots keep assistant K/V without the LiLiCorr anchor.
-    // A plain round supplies a fresh committed row for the next draft.
-    if (m_draft == 0 or (model.lilicorr != null and dctx.anchor.ctx == null))
+    // Prefix snapshots keep assistant K/V without the LiLiCorr anchor, and a `.company`
+    // re-arm starts on an empty window. A plain round supplies a fresh committed row for
+    // the next draft in both cases.
+    const empty_window = dctx.absLen() == dctx.base_pos and self.dflash_pending_rows == 0;
+    if (m_draft == 0 or (model.lilicorr != null and dctx.anchor.ctx == null) or empty_window)
         return try self.dflashPlainRound(allocator, t1, serial, stochastic, mtp_seed_round);
     if (self.dflash_pol != null) if (try self.dflashCopyRound(allocator, t1, anchor_pos, kv_step_snap, serial, stochastic, tracing, &ph, dflash_kv_watch)) |res| return res;
     // DFlash2 path selector: when the sidecar ships one, drafts come from
@@ -1330,6 +1332,32 @@ pub fn dflashSettle(self: *Generator, allocator: std.mem.Allocator, covers: usiz
     const dctx = if (self.dflash_ctx) |*d| d else return;
     try self.dflashFlushPending(allocator);
     if (dctx.absLen() > covers and covers >= dctx.base_pos) try dctx.cache.truncate(covers - dctx.base_pos, self.xfm.s);
+}
+
+/// Back from the batched group after a `.company` yield (`specYieldTick` calls this once the slot
+/// stops yielding): re-arm on a FRESH assistant window. Plain rounds never extended `dflash_ctx`,
+/// so its pre-yield rows are stale by the overlap's length — a late-starting window at the live
+/// position is self-consistent (sliding-window semantics, the same rule hot-prefix reuse leans on).
+/// The first round back seeds it through `dflashPlainRound` via the empty-window gate, so the
+/// re-arm costs one plain forward and recovers drafting as captures accumulate.
+pub fn rearmDflashAfterCompany(self: *Generator, allocator: std.mem.Allocator) !void {
+    std.debug.assert(self.spec_disabled_runtime and self.spec_disable_reason == .company);
+    const model = self.dflash orelse return;
+    // Parked captures cover positions behind the fresh window — drop them.
+    for (self.dflash_pending.items) |a| _ = mlx.mlx_array_free(a);
+    self.dflash_pending.clearRetainingCapacity();
+    self.dflash_pending_rounds = 0;
+    self.dflash_pending_rows = 0;
+    const moe_path = self.xfm.moe_layers != null or plugin_driver.positionsOf(self.xfm) == .gdn;
+    const hybrid_path = plugin_driver.positionsOf(self.xfm) == .hybrid;
+    const anchor_pos: usize = if (moe_path or hybrid_path) self.ctx.moe_seq_offset.* else self.ctx.cache.step;
+    var fresh = try dflash_mod.DflashCtx.init(allocator, model, anchor_pos);
+    errdefer fresh.deinit();
+    if (self.dflash_ctx) |*d| d.deinit();
+    self.dflash_ctx = fresh;
+    self.spec_disabled_runtime = false;
+    self.spec_disable_reason = .none;
+    log.info("  dflash=re-armed (company left; assistant window restarts at {d})\n", .{anchor_pos});
 }
 
 pub fn dflashMtpFallbackActive(self: *const Generator) bool {
