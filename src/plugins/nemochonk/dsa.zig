@@ -10,12 +10,33 @@ const abi = @import("../../abi/plugin.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const Scope = @import("../../mlx/scope.zig").Scope;
 const fusedSdpa256Prefill = @import("../../sdk/blocks/attention/attn256.zig").fusedSdpa256Prefill;
+const qsaSelectTopBlocks = @import("../../sdk/blocks/attention/sparse_block/select.zig").qsaSelectTopBlocks;
 const config = @import("config.zig");
 const weights = @import("weights.zig");
 const kernels = @import("kernels.zig");
 
 const Array = mlx.mlx_array;
 const INDEXER_Q_TILE: c_int = 512;
+
+/// Each row's `k` best columns of F32 `[R, N]`, `R <= INDEXER_Q_TILE`, as uint32 `[R, k]`: score down, then position up.
+/// MLX's Metal argpartition sorts the whole row, so there the radix select finds the picks and only they are sorted.
+/// The select ranks a NaN score first, the sort last.
+fn topPicks(sc: *Scope, scores: Array, k: c_int) !Array {
+    const sh = mlx.getShape(scores);
+    // A few rows, or not many more positions than picks, sort as fast as they select.
+    if (sh[0] >= 32 and sh[1] > 2 * k and kernels.useMetal(sc.s)) {
+        // The scores already hold the causal mask as -inf, so every column stays selectable, as in the sort.
+        const all: [INDEXER_Q_TILE]i32 = @splat(sh[1]);
+        const bounds = try sc.fromI32(all[0..@intCast(sh[0])], &.{sh[0]});
+        if (try qsaSelectTopBlocks(sc.s, try sc.reshape(scores, &.{ 1, sh[0], sh[1] }), bounds, k)) |raw| {
+            const by_position = try sc.reshape(try sc.keep(raw), &.{ sh[0], k });
+            var order = mlx.mlx_array_new();
+            const by_score = try sc.res(mlx.mlx_argsort_axis(&order, try sc.neg(try sc.takeAlong(scores, by_position, -1)), -1, sc.s), &order);
+            return sc.astype(try sc.takeAlong(by_position, by_score, -1), .uint32);
+        }
+    }
+    return sc.slice(try sc.argpartition(try sc.neg(scores), k - 1, -1), 1, 0, k);
+}
 
 /// Compute Lightning Indexer top-`k_top` causal token indices `[T, k_top]` (uint32) in FP32.
 /// Tiles query rows in blocks of `INDEXER_Q_TILE` so score buffers stay bounded (`<= 32 MB` at 16K ctx).
@@ -46,10 +67,7 @@ fn selectIndexerTopk(
 
     if (t <= INDEXER_Q_TILE) {
         const scores = try kernels.dsaIndexerScores(sc, q_3d, view_k, k_col_offset, wp, w_scale, offset);
-        const neg_scores = try sc.neg(scores);
-        var part_raw = mlx.mlx_array_new();
-        const part = try sc.res(mlx.mlx_argpartition_axis(&part_raw, neg_scores, k_top - 1, -1, sc.s), &part_raw);
-        return sc.slice(part, 1, 0, k_top);
+        return topPicks(sc, scores, k_top);
     }
 
     const n_tiles: usize = @intCast(@divTrunc(t + INDEXER_Q_TILE - 1, INDEXER_Q_TILE));
@@ -62,10 +80,7 @@ fn selectIndexerTopk(
         const q_tile = try sc.slice(q_3d, 0, q0, q1);
         const w_tile = try sc.slice(wp, 1, q0, q1);
         const scores = try kernels.dsaIndexerScores(sc, q_tile, view_k, k_col_offset, w_tile, w_scale, offset + q0);
-        const neg_scores = try sc.neg(scores);
-        var part_raw = mlx.mlx_array_new();
-        const part = try sc.res(mlx.mlx_argpartition_axis(&part_raw, neg_scores, k_top - 1, -1, sc.s), &part_raw);
-        parts[ci] = try sc.slice(part, 1, 0, k_top);
+        parts[ci] = try topPicks(sc, scores, k_top);
         q0 = q1;
     }
     return sc.concat(parts, 0);
@@ -243,4 +258,50 @@ fn attend(
     };
 
     return sc.reshape(try sc.transpose(attn, &.{ 0, 2, 1, 3 }), &.{ 1, t, h_q * hd });
+}
+
+const testing = std.testing;
+
+test "nemochonk dsa: the radix select gives argpartition's picks in argpartition's order" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const select = @import("../../sdk/blocks/attention/sparse_block/select.zig");
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var prng = std.Random.DefaultPrng.init(53);
+    const rng = prng.random();
+    // A prompt's last rows, then full tiles.
+    for ([_][3]c_int{ .{ 32, 4097, 2048 }, .{ 45, 129, 64 }, .{ 40, 70000, 2048 }, .{ 512, 4097, 2048 }, .{ 512, 24576, 2048 } }) |shape| {
+        const rows, const cols, const k = shape;
+        errdefer std.debug.print("rows={d} cols={d} k={d}\n", .{ rows, cols, k });
+        var sc = Scope.init(testing.allocator, s);
+        defer sc.deinit();
+        const n: usize = @intCast(cols);
+        const host = try testing.allocator.alloc(f32, @as(usize, @intCast(rows)) * n);
+        defer testing.allocator.free(host);
+        // Smooth, tied at the cut, coarse, zeros of both signs, then the causal mask with none to a few positions open.
+        for (host, 0..) |*v, i| {
+            const u = rng.float(f32);
+            const row = i / n;
+            v.* = switch (row % 5) {
+                0 => u * 3 - 1,
+                1 => if (u > 0.02) 0 else u,
+                2 => @round(u * 9) / 7,
+                3 => if (u < 0.4) -0.0 else if (u < 0.99) 0 else u,
+                else => if (i % n + 4 < row) u else -std.math.inf(f32),
+            };
+        }
+        const scores = try sc.keep(mlx.mlx_array_new_data(host.ptr, &.{ rows, cols }, 2, .float32));
+        const picks = try topPicks(&sc, scores, k);
+        // The select keeps a NaN and the sort drops it, so each arm shows that it ran.
+        host[n - 1] = std.math.nan(f32);
+        const marked = try sc.keep(mlx.mlx_array_new_data(host.ptr, &.{ rows, cols }, 2, .float32));
+        const selected = try topPicks(&sc, marked, k);
+        select.qsa_select_kernel_override = false;
+        defer select.qsa_select_kernel_override = null;
+        for ([_]Array{ selected, try topPicks(&sc, marked, k) }, [_]bool{ true, false }) |arm, kept| {
+            try mlx.check(mlx.mlx_array_eval(arm));
+            try testing.expectEqual(kept, std.mem.findScalar(u32, mlx.mlx_array_data_uint32(arm).?[0..@intCast(k)], @intCast(n - 1)) != null);
+        }
+        try @import("../../mlx/ops.zig").expectBitEqual(picks, try topPicks(&sc, scores, k));
+    }
 }
