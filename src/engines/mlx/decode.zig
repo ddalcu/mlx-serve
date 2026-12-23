@@ -314,7 +314,7 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot) !void {
         gen.mtp != null,
         slot.enable_drafter,
         gen.drafter != null,
-        gen.dflash != null,
+        gen.dflash != null or gen.dspine2 != null,
         slot.enable_pld,
         gen.pld_enabled,
         gen.dspark_enabled,
@@ -358,7 +358,10 @@ fn runSingleDecodeTickInner(sch: *Scheduler, slot: *Slot) !void {
     }
 
     if (tick_mode == .dflash) {
-        const result = try gen.nextDflash(slot.allocator);
+        const result = if (gen.dspine2 != null and gen.dflash == null)
+            try gen.nextDspine2(slot.allocator)
+        else
+            try gen.nextDflash(slot.allocator);
         if (result == null) {
             finishSlot(sch, slot, gen.finish_reason);
             return;

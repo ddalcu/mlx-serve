@@ -93,4 +93,5 @@ test {
     _ = @import("engines/mlx/spec/dspine2/manifest.zig");
     _ = @import("engines/mlx/spec/dspine2/weights.zig");
     _ = @import("engines/mlx/spec/dspine2/graph.zig");
+    _ = @import("engines/mlx/spec/dspine2/model.zig");
 }

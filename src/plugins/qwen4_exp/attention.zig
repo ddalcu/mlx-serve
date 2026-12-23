@@ -46,6 +46,23 @@ pub fn qwen4AttnProjected(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: 
         else
             try self.qsaMask(ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len);
     }
+    // DSpine2 drafter: retain this layer's QSA block picks for the round's target tap. Batched
+    // slots select against their own history (`sc.qsa_blocks`), so skip the tap (DSpine2 v1
+    // declines batched slots); null picks = dense/all-visible, synthesized at commit.
+    if (ctx.batch_slots == null) if (ctx.dspine2_qsa) |q| if (q.slotFor(layer)) |slot| {
+        if (ctx.qsa_blocks.ctx != null) {
+            if (q.blocks[slot].ctx != null) {
+                _ = mlx.mlx_array_free(q.blocks[slot]);
+                q.blocks[slot] = .{ .ctx = null };
+            }
+            _ = mlx.mlx_array_set(&q.blocks[slot], ctx.qsa_blocks);
+        } else {
+            if (q.blocks[slot].ctx != null) _ = mlx.mlx_array_free(q.blocks[slot]);
+            q.blocks[slot] = .{ .ctx = null };
+        }
+        q.kv_len[slot] = cache_len + seq_len;
+        q.complete_blocks[slot] = @divTrunc(q.kv_len[slot], @as(c_int, @intCast(self.config.indexer_compress_ratio)));
+    };
     if (prof) Qwen4AttnProf.lap(if (ctx.qsa_blocks.ctx != null) ctx.qsa_blocks else ctx.qsa_mask, .indexer);
     if (ctx.head_place) |p| if (ctx.qsa_blocks.ctx == null) {
         const vis = try headPlaceVisibility(self.s, ctx.qsa_mask, p, @intCast(self.config.indexer_compress_ratio), cache_len + seq_len);

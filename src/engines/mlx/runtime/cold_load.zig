@@ -45,15 +45,48 @@ pub fn coldLoadDrafterDir(
     return drafter_dir;
 }
 
-/// The drafter a load uses: "" = none, null = the in-dir probe decides.
-/// `--no-drafter`/`--drafter` win over the per-model `drafter` setting.
-pub fn drafterFor(no_drafter: bool, explicit: []const u8, setting: ?[]const u8) ?[]const u8 {
-    if (no_drafter) return "";
-    if (explicit.len > 0) return explicit;
-    const s = setting orelse return null;
-    if (std.mem.eql(u8, s, "off")) return "";
-    if (std.mem.eql(u8, s, "auto")) return null;
-    return s;
+/// What a load's drafter selection resolved to.
+pub const DrafterChoice = union(enum) {
+    /// `--no-drafter` or the per-model setting "off".
+    none,
+    /// The checkpoint's own `drafter/` subdir probe decides.
+    auto,
+    /// The literal "dspine2": the checkpoint's own `drafter/` subdir, which
+    /// must probe as a DSpine2 sidecar.
+    dspine2_in_dir,
+    /// An explicit directory (the per-model setting path or `--drafter <dir>`).
+    path: []const u8,
+
+    /// The explicit path this choice names: "" = no drafter, null = the
+    /// in-dir probe decides.
+    pub fn explicitPath(self: DrafterChoice) ?[]const u8 {
+        return switch (self) {
+            .none => "",
+            .auto, .dspine2_in_dir => null,
+            .path => |p| p,
+        };
+    }
+
+    /// True when the choice demands the checkpoint's own DSpine2 sidecar.
+    pub fn isDspine2InDir(self: DrafterChoice) bool {
+        return switch (self) {
+            .dspine2_in_dir => true,
+            else => false,
+        };
+    }
+};
+
+/// The drafter a load uses. `--no-drafter`/`--drafter` win over the
+/// per-model `drafter` setting; "dspine2" names the checkpoint's own
+/// `drafter/` subdir and requires it to probe as DSpine2.
+pub fn drafterFor(no_drafter: bool, explicit: []const u8, setting: ?[]const u8) DrafterChoice {
+    if (no_drafter) return .none;
+    if (explicit.len > 0) return if (std.mem.eql(u8, explicit, "dspine2")) .dspine2_in_dir else .{ .path = explicit };
+    const s = setting orelse return .auto;
+    if (std.mem.eql(u8, s, "off")) return .none;
+    if (std.mem.eql(u8, s, "auto")) return .auto;
+    if (std.mem.eql(u8, s, "dspine2")) return .dspine2_in_dir;
+    return .{ .path = s };
 }
 
 /// What the engine's sidecar loader does with a found drafter on this load. A served model whose plugin
@@ -94,12 +127,24 @@ test "coldLoadDrafterDir: --no-drafter wins, an explicit --drafter belongs to it
 }
 
 test "drafterFor: launch flags win, then the per-model setting, then the in-dir probe" {
-    try testing.expectEqualStrings("", drafterFor(true, "/d", "/s").?);
-    try testing.expectEqualStrings("/d", drafterFor(false, "/d", "off").?);
-    try testing.expectEqualStrings("", drafterFor(false, "", "off").?);
-    try testing.expectEqualStrings("/s", drafterFor(false, "", "/s").?);
-    try testing.expectEqual(@as(?[]const u8, null), drafterFor(false, "", "auto"));
-    try testing.expectEqual(@as(?[]const u8, null), drafterFor(false, "", null));
+    try testing.expectEqual(DrafterChoice.none, drafterFor(true, "/d", "/s"));
+    try testing.expectEqualStrings("", drafterFor(true, "/d", "/s").explicitPath().?);
+    try testing.expectEqualStrings("/d", drafterFor(false, "/d", "off").path);
+    try testing.expectEqual(DrafterChoice.none, drafterFor(false, "", "off"));
+    try testing.expectEqualStrings("/s", drafterFor(false, "", "/s").path);
+    try testing.expectEqual(DrafterChoice.auto, drafterFor(false, "", "auto"));
+    try testing.expectEqual(DrafterChoice.auto, drafterFor(false, "", null));
+    try testing.expectEqual(@as(?[]const u8, null), drafterFor(false, "", "auto").explicitPath());
+    // The literal "dspine2" (launch flag or setting) names the checkpoint's
+    // own `drafter/` subdir; it is not a path itself and does not probe as one.
+    try testing.expectEqual(DrafterChoice.dspine2_in_dir, drafterFor(false, "dspine2", "off"));
+    try testing.expectEqual(DrafterChoice.dspine2_in_dir, drafterFor(false, "", "dspine2"));
+    try testing.expectEqual(@as(?[]const u8, null), drafterFor(false, "dspine2", "off").explicitPath());
+    try testing.expect(drafterFor(false, "dspine2", "off").isDspine2InDir());
+    try testing.expect(!drafterFor(false, "", "auto").isDspine2InDir());
+    // Any other explicit/setting string is a directory path, even if it were "dspine2" cased differently.
+    try testing.expectEqualStrings("dspine2/", drafterFor(false, "dspine2/", "off").path);
+    try testing.expectEqualStrings("DSpine2", drafterFor(false, "", "DSpine2").path);
 }
 
 test "sidecarUse: a served model that drafts natively is not reported as losing its drafter" {

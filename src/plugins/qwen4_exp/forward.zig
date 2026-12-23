@@ -728,6 +728,15 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                 if (cid + 1 == li) _ = mlx.mlx_array_set(slot, pre.mixed);
             }
         };
+        // DSpine2 drafter: retain the GDN boundary mixer input at the two GDN layers.
+        if (ctx.batch_slots == null) if (ctx.dspine2_gdn) |g| if (g.slotFor(li)) |slot| if (lw.attn == .linear) {
+            if (g.rows[slot].ctx != null) {
+                _ = mlx.mlx_array_free(g.rows[slot]);
+                g.rows[slot] = .{ .ctx = null };
+            }
+            _ = mlx.mlx_array_set(&g.rows[slot], pre.mixed);
+            g.seq_len[slot] = seq_len;
+        };
         try prof.lap(pre.mixed, .hc_read);
         const attn_out = switch (lw.attn) {
             .linear => |la| if (si.gdn) try standinRef(pre.mixed) else try self.gatedDeltaNet(pre.mixed, &la, entry, layer_idx, batch, seq_len, is_prefill),

@@ -21,8 +21,8 @@ const ModelConfig = model_mod.ModelConfig;
 const Generator = generate_mod.Generator;
 const SamplingParams = generate_mod.SamplingParams;
 const DrafterModel = drafter_mod.DrafterModel;
-const dflash_mod = @import("spec/dflash/dflash.zig");
-const DflashModel = dflash_mod.DflashModel;
+const block_drafter = @import("spec/block_drafter.zig");
+const BlockDrafter = block_drafter.BlockDrafter;
 
 const SubmitParams = @import("scheduler/params.zig").SubmitParams;
 const assistantSidecarEnabledForRequest = @import("spec/wiring.zig").assistantSidecarEnabledForRequest;
@@ -118,7 +118,7 @@ pub const Slot = struct {
     recall_loopback: bool = false,
     enable_drafter: bool,
     drafter: ?*DrafterModel,
-    dflash: ?*DflashModel,
+    dflash: ?*BlockDrafter,
     drafter_block_size: u32,
     enable_mtp: bool,
     allow_batch_mtp: bool,

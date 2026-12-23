@@ -17,6 +17,9 @@ const dflash_policy = @import("dflash/policy.zig");
 const Transformer = transformer_mod.Transformer;
 const Tokenizer = tokenizer_mod.Tokenizer;
 const dflash_mod = @import("dflash/dflash.zig");
+const block_drafter = @import("block_drafter.zig");
+const Dspine2Model = @import("dspine2/model.zig").Dspine2Model;
+const dspine2_taps = @import("dspine2/taps.zig");
 const plugin_driver = @import("../plugin/driver.zig");
 const lilicorr_mod = @import("dflash/lilicorr.zig");
 const testing = std.testing;
@@ -667,10 +670,22 @@ pub const VerifyIn = struct {
 
 /// Phases 2-4 of a DFlash round: verify `[t1, drafts]` with the layer taps, accept, roll back and commit.
 pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn) !DrafterStepResult {
+    return verifyRoundImpl(self, allocator, r, false);
+}
+
+/// Phases 2-4 of a DSpine2 round: same verify machinery, the taps come from the
+/// DSpine2 capture ids + round-tap structs, and the commit rolls the DSpine2 tap
+/// context (`dspine2_ctx`) forward over the committed rows.
+pub fn dspine2Verify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn) !DrafterStepResult {
+    return verifyRoundImpl(self, allocator, r, true);
+}
+
+fn verifyRoundImpl(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn, is_dspine2: bool) !DrafterStepResult {
     const xfm = self.xfm;
     const s = xfm.s;
-    const model = self.dflash.?;
-    const dctx = &self.dflash_ctx.?;
+    const model = if (is_dspine2) null else self.dflash.?;
+    const dsp2_model: ?*Dspine2Model = if (is_dspine2) self.dspine2.? else null;
+    const dctx: ?*dflash_mod.DflashCtx = if (is_dspine2) null else &self.dflash_ctx.?;
     const moe_path = xfm.moe_layers != null or plugin_driver.positionsOf(xfm) == .gdn;
     const hybrid_path = plugin_driver.positionsOf(xfm) == .hybrid;
     const t1 = r.t1;
@@ -705,15 +720,30 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
 
     // Verify forward with layer captures — this round's verify IS the
     // next round's context producer.
-    const cap_out = try allocator.alloc(mlx.mlx_array, model.config.target_layer_ids.len);
+    const tap_ids: []const u32 = if (dsp2_model) |dm| dm.captureIds() else model.?.config.captureIds();
+    const cap_out = try allocator.alloc(mlx.mlx_array, tap_ids.len);
     defer {
         for (cap_out) |a| _ = mlx.mlx_array_free(a);
         allocator.free(cap_out);
     }
     for (cap_out) |*a| a.* = mlx.mlx_array_new();
-    var cl = transformer_mod.CaptureLayers{ .ids = model.config.captureIds(), .out = cap_out };
+    var cl = transformer_mod.CaptureLayers{ .ids = tap_ids, .out = cap_out };
     self.ctx.capture_layers = &cl;
     defer self.ctx.capture_layers = null;
+    // DSpine2: the round's QSA picks (target layers) and GDN boundary mixer
+    // inputs ride the same verify forward; the commit below consumes them.
+    var dsp2_qsa_tap: dspine2_taps.QsaRoundTap = .{};
+    var dsp2_gdn_tap: dspine2_taps.GdnRoundTap = .{};
+    if (dsp2_model != null) {
+        self.ctx.dspine2_qsa = &dsp2_qsa_tap;
+        self.ctx.dspine2_gdn = &dsp2_gdn_tap;
+    }
+    defer {
+        self.ctx.dspine2_qsa = null;
+        self.ctx.dspine2_gdn = null;
+        dsp2_qsa_tap.deinit();
+        dsp2_gdn_tap.deinit();
+    }
     // Per-position SSM capture on a GDN trunk so partial accept can roll
     // back the recurrent state without re-forwarding (mirrors nextMtp).
     self.ctx.ple_defer = true;
@@ -731,7 +761,7 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     defer if (self.ctx.ssm_entries) |entries| {
         for (entries) |*entry| transformer_mod.ssmFreeSpecCapture(entry);
     };
-    self.dflash_attempted += 1;
+    if (!is_dspine2) self.dflash_attempted += 1;
     if (tracing) {
         // Captures ride the same forward — eval them here or their cost
         // is billed to `append`.
@@ -739,6 +769,14 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
         defer _ = mlx.mlx_vector_array_free(vec);
         _ = mlx.mlx_vector_array_append_value(vec, verify_logits);
         for (cap_out) |a| _ = mlx.mlx_vector_array_append_value(vec, a);
+        if (is_dspine2) {
+            for (dsp2_qsa_tap.blocks) |a| {
+                if (a.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, a);
+            }
+            for (dsp2_gdn_tap.rows) |a| {
+                if (a.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, a);
+            }
+        }
         try mlx.check(mlx.mlx_eval(vec));
         self.dflash_trace.add(.verify, ph.read());
         ph.reset();
@@ -810,10 +848,10 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     // Append all 1+m verify captures into the assistant cache inside the verify
     // dispatch; partial accept trims the tail with an O(1) truncate (same path
     // under tracing).
-    const pre_append = model.lilicorr == null and sel_path == null;
-    const dctx_step_snap = dctx.cache.step;
+    const pre_append = !is_dspine2 and model.?.lilicorr == null and sel_path == null;
+    const dctx_step_snap = if (dctx) |d| d.cache.step else 0;
     if (pre_append) {
-        try dflash_mod.appendContext(model, dctx, cap_out, anchor_pos);
+        try dflash_mod.appendContext(model.?, dctx.?, cap_out, anchor_pos);
     }
 
     // One batched dispatch, then read (drafts branch + verify branch are
@@ -823,7 +861,7 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
         const eval_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(eval_vec);
         _ = mlx.mlx_vector_array_append_value(eval_vec, draft_ids);
-        if (pre_append) dctx.appendEvalArrays(eval_vec);
+        if (pre_append) dctx.?.appendEvalArrays(eval_vec);
         if (batched_accept) |*bg| {
             _ = mlx.mlx_vector_array_append_value(eval_vec, bg.accept_p);
             if (bg.accept_q.ctx != null) _ = mlx.mlx_vector_array_append_value(eval_vec, bg.accept_q);
@@ -935,15 +973,32 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
             self.ctx.moe_seq_offset.* = anchor_pos + n_commit;
         }
     }
-    if (pre_append) {
-        if (accepted < m) try dctx.cache.truncate(dctx_step_snap + n_commit, s);
+    if (is_dspine2) {
+        // DSpine2: roll the rolling tap context forward over the committed rows.
+        // `commit` slices + evaluates the retained rows itself (dense or QSA-pick).
+        const tap_ctx = &self.dspine2_ctx.?;
+        try tap_ctx.commit(
+            cap_out,
+            dsp2_gdn_tap.rows,
+            dsp2_qsa_tap.blocks,
+            dsp2_qsa_tap.kv_len,
+            anchor_pos,
+            n_commit,
+            s,
+        );
+        if (tracing) {
+            self.dflash_trace.add(.append, ph.read());
+            ph.reset();
+        }
+    } else if (pre_append) {
+        if (accepted < m) try dctx.?.cache.truncate(dctx_step_snap + n_commit, s);
         if (tracing) {
             self.dflash_trace.add(.append, ph.read());
             ph.reset();
         }
     } else {
         if (accepted == m) {
-            try dflash_mod.appendContext(model, dctx, cap_out, anchor_pos);
+            try dflash_mod.appendContext(model.?, dctx.?, cap_out, anchor_pos);
         } else {
             const sliced = try allocator.alloc(mlx.mlx_array, cap_out.len);
             var sliced_n: usize = 0;
@@ -960,11 +1015,11 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
                 const strides = [_]c_int{ 1, 1, 1 };
                 try mlx.check(mlx.mlx_slice(out, full, &start, 3, &stop, 3, &strides, 3, s));
             }
-            try dflash_mod.appendContext(model, dctx, sliced, anchor_pos);
+            try dflash_mod.appendContext(model.?, dctx.?, sliced, anchor_pos);
         }
         const eval_vec = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(eval_vec);
-        dctx.appendEvalArrays(eval_vec);
+        dctx.?.appendEvalArrays(eval_vec);
         if (tracing) {
             try mlx.check(mlx.mlx_eval(eval_vec));
             self.dflash_trace.add(.append, ph.read());
@@ -981,10 +1036,12 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
     for (drafts[0..accepted]) |d| try self.generated_ids.append(allocator, d);
     allocator.free(drafts);
 
-    self.dflash_accepted_tokens += accepted;
     self.next_token_id = next_pending;
     self.advanceStep(@intCast(n_commit));
-    self.dflash_stats.record(m, accepted);
+    if (!is_dspine2) {
+        self.dflash_accepted_tokens += accepted;
+        self.dflash_stats.record(m, accepted);
+    }
     if (self.dflash_pol) |*pol| {
         dflashLazyObserve(pol, m, m_draft, accepted);
         if (sel_path) |sp| {
@@ -995,16 +1052,18 @@ pub fn dflashVerify(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn)
             if (log.enabled(.debug)) self.logDflashRound(sp.conf[0..m_draft], m, accepted);
         }
     }
-    self.dflashRecordDrafted(n_commit, dflash_kv_watch.read());
-    // The calibrated sticky gate stays as the bootstrap that gets serial
-    // MEASURED (the chooser picks serial only from a measured w0 cell).
-    self.checkDflashRuntimeGate();
+    if (!is_dspine2) {
+        self.dflashRecordDrafted(n_commit, dflash_kv_watch.read());
+        // The calibrated sticky gate stays as the bootstrap that gets serial
+        // MEASURED (the chooser picks serial only from a measured w0 cell).
+        self.checkDflashRuntimeGate();
+    }
     if (self.completion_tokens >= self.max_tokens) {
         self.done = true;
         self.finish_reason = "length";
     }
 
-    if (tracing) {
+    if (tracing and !is_dspine2) {
         self.dflashTraceRoundEnd(accepted);
         self.dflash_gap_watch = io_util.Stopwatch.init(self.timer.io);
     }
@@ -1528,9 +1587,10 @@ test "dflash sliding-window prefill skip matches full capture on first draft blo
     var skip_acc: u32 = 0;
     {
         dm.config.sliding_window = 6;
+        var bd: block_drafter.BlockDrafter = .{ .dflash = &dm };
         var gen_skip = try Generator.initWithOptions(io, a, &xfm, &tok, &prompt, 8, .{ .temperature = 0 }, &.{}, .{
             .dflash_enabled = true,
-            .dflash = &dm,
+            .dflash = &bd,
             .dflash_min_accepted_per_round = 0,
             .pinned_prefill_chunk = 4,
         });
@@ -1546,9 +1606,10 @@ test "dflash sliding-window prefill skip matches full capture on first draft blo
     // 2) Reference: full capture (window = 64 during prefill so nothing is skipped, then restore window = 6 before drafting).
     try xfm.resetCache();
     dm.config.sliding_window = 64;
+    var bd: block_drafter.BlockDrafter = .{ .dflash = &dm };
     var gen_full = try Generator.initWithOptions(io, a, &xfm, &tok, &prompt, 8, .{ .temperature = 0 }, &.{}, .{
         .dflash_enabled = true,
-        .dflash = &dm,
+        .dflash = &bd,
         .dflash_min_accepted_per_round = 0,
         .pinned_prefill_chunk = 4,
     });
@@ -1591,9 +1652,10 @@ test "lilicorr missing restored anchor takes a plain round and recovers it" {
     try dm.bind(&xfm);
     var tok: Tokenizer = undefined;
     const prompt = [_]u32{ 3, 7, 1, 12, 30, 5 };
+    var bd: block_drafter.BlockDrafter = .{ .dflash = &dm };
     var gen = try Generator.initWithOptions(io, a, &xfm, &tok, &prompt, 8, .{ .temperature = 0 }, &.{}, .{
         .dflash_enabled = true,
-        .dflash = &dm,
+        .dflash = &bd,
         .dflash_min_accepted_per_round = 0,
     });
     defer gen.deinit(a);
@@ -1679,9 +1741,10 @@ test "dflash: nextDflash greedy equals serial decode, invariants exact each roun
         defer dm.deinit();
         try dm.bind(&xfm);
 
+        var bd: block_drafter.BlockDrafter = .{ .dflash = &dm };
         var gen = try Generator.initWithOptions(io, allocator, &xfm, &tok_dummy, &prompt, @intCast(want), greedy, &.{}, .{
             .dflash_enabled = true,
-            .dflash = &dm,
+            .dflash = &bd,
             // This is the numeric DFlash guard, not the economics-gate test:
             // every emitted token must pass through nextDflash itself.
             .dflash_min_accepted_per_round = 0,
@@ -1735,9 +1798,10 @@ test "dflash: nextDflash greedy equals serial decode, invariants exact each roun
         try testing.expect(dm.selector != null);
         try dm.bind(&xfm);
 
+        var bd: block_drafter.BlockDrafter = .{ .dflash = &dm };
         var gen = try Generator.initWithOptions(io, allocator, &xfm, &tok_dummy, &prompt, @intCast(want), greedy, &.{}, .{
             .dflash_enabled = true,
-            .dflash = &dm,
+            .dflash = &bd,
             .dflash_min_accepted_per_round = 0,
         });
         defer gen.deinit(allocator);
@@ -1864,9 +1928,10 @@ fn policyArm(arm: PolicyArm, serial: []const u32) !dflash_policy.PositionStats {
     const reference: []const u32 = if (arm.copy) &copy_serial else if (arm.record) &record_serial else serial;
     const sampling = if (arm.sampled) SamplingParams{ .temperature = 1.0, .seed = 7 } else SamplingParams{ .temperature = 0.0 };
     const want: u32 = 16;
+    var bd: block_drafter.BlockDrafter = .{ .dflash = &dm };
     var gen = try Generator.initWithOptions(io, allocator, &xfm, &tok_dummy, prompt, want, sampling, &.{}, .{
         .dflash_enabled = true,
-        .dflash = &dm,
+        .dflash = &bd,
         .dflash_policy = true,
     });
     defer gen.deinit(allocator);
@@ -2193,9 +2258,10 @@ test "dflash: lazy MTP fallback inside DFlashPol preserves both cache cursors an
     try mm.bind(&xfm);
     xfm.config.attn_output_gate = false;
 
+    var bd: block_drafter.BlockDrafter = .{ .dflash = &dm };
     var gen = try Generator.initWithOptions(io, allocator, &xfm, &tok_dummy, &prompt, @intCast(want), greedy, &.{}, .{
         .dflash_enabled = true,
-        .dflash = &dm,
+        .dflash = &bd,
         .dflash_policy = true,
         .dflash_min_accepted_per_round = 0,
         .mtp_enabled = false,
@@ -2308,9 +2374,10 @@ test "dflash: a standby MTP round that trips the head's acceptance gate retires 
     try mm.bind(&xfm);
     xfm.config.attn_output_gate = false;
 
+    var bd: block_drafter.BlockDrafter = .{ .dflash = &dm };
     var gen = try Generator.initWithOptions(io, allocator, &xfm, &tok_dummy, &prompt, @intCast(want), greedy, &.{}, .{
         .dflash_enabled = true,
-        .dflash = &dm,
+        .dflash = &bd,
         .dflash_policy = true,
         .dflash_min_accepted_per_round = 0,
         .mtp_enabled = false,

@@ -154,6 +154,12 @@ pub const ForwardCtx = struct {
     /// (prefill), `qsaVerifyGatherAttn` (S = 2..15) and `qsaDecodeGatherAttn`
     /// (S == 1); set INSTEAD of `qsa_mask`. Null-ctx = not selected.
     qsa_blocks: mlx.mlx_array = .{ .ctx = null },
+    /// DSpine2 drafter: per-round trunk capture taps. `dspine2_qsa` retains
+    /// this forward's QSA block picks at layers [23,27,31,35,39];
+    /// `dspine2_gdn` retains the GDN mixer input `pre.mixed` at layers [34,38].
+    /// Null unless a DSpine2 sidecar binds the target; the round owns them.
+    dspine2_qsa: ?*@import("spec/dspine2/taps.zig").QsaRoundTap = null,
+    dspine2_gdn: ?*@import("spec/dspine2/taps.zig").GdnRoundTap = null,
     /// Which QSA arm served each full-attention call of THIS request. The
     /// `[qsa-arms]` line is a per-request meter, so the tally is owned by the
     /// seam that logs it (`Generator.logQsaArms` over the Generator's own

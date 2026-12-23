@@ -1,0 +1,275 @@
+//! DSpine2 round runner: build the draft graph inputs from the per-request tap
+//! context + target caches, run `graph.draft`, then verify the 7 drafts through
+//! the standard verify machinery (`dflash.dspine2Verify`).
+
+const std = @import("std");
+const mlx = @import("../../../../mlx/ffi.zig");
+const log = @import("../../../../sdk/util/log.zig");
+const io_util = @import("../../../../sdk/util/io_util.zig");
+const graph = @import("graph.zig");
+const model_mod = @import("model.zig");
+const taps = @import("taps.zig");
+const dflash_mod = @import("../dflash.zig");
+const dr = @import("../drafter.zig");
+const verify_mod = @import("../verify.zig");
+const trace_mod = @import("../mtp/trace.zig");
+const plugin_driver = @import("../../plugin/driver.zig");
+
+const A = mlx.mlx_array;
+const S = mlx.mlx_stream;
+const Generator = @import("../../generate/generator.zig").Generator;
+const DrafterStepResult = dr.DrafterStepResult;
+const Dspine2Model = model_mod.Dspine2Model;
+const Dspine2TapCtx = taps.Dspine2TapCtx;
+
+/// One draft round: build inputs, run the coarse draft graph, verify `[t1, d0..d6]`.
+pub fn nextDspine2(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepResult {
+    // The budget's last token is the previous verify's: emit it without a round.
+    if (!self.done and !self.spec_disabled_runtime and self.max_tokens -| self.completion_tokens == 1 and !self.has_pending_logits and !self.has_pending_token) {
+        if (try self.checkStop()) return null;
+        const tokens = try allocator.alloc(u32, 1);
+        errdefer allocator.free(tokens);
+        tokens[0] = self.next_token_id;
+        try self.generated_ids.append(allocator, tokens[0]);
+        self.advanceStep(1);
+        self.unforwarded_tail = 1;
+        self.done = true;
+        self.finish_reason = "length";
+        return DrafterStepResult{ .tokens = tokens, .accepted_tokens = 0 };
+    }
+    if (self.done) return null;
+    if (verify_mod.specDecodeUnsupported(self.sampling, self.logprobs_n)) return error.SpecDecodeUnsupported;
+    if (self.completion_tokens >= self.max_tokens) {
+        self.done = true;
+        self.finish_reason = "length";
+        return null;
+    }
+    const plain_step = struct {
+        fn run(g: *Generator, alloc: std.mem.Allocator) !?DrafterStepResult {
+            const tok_opt = try g.next(alloc);
+            if (tok_opt == null) return null;
+            const tokens = try alloc.alloc(u32, 1);
+            tokens[0] = tok_opt.?;
+            return DrafterStepResult{ .tokens = tokens, .accepted_tokens = 0 };
+        }
+    }.run;
+    if (self.spec_disabled_runtime) return try plain_step(self, allocator);
+
+    const model = self.dspine2 orelse return error.Dspine2NotBound;
+    const xfm = self.xfm;
+    const s = xfm.s;
+    const moe_path = xfm.moe_layers != null or plugin_driver.positionsOf(xfm) == .gdn;
+    const hybrid_path = plugin_driver.positionsOf(xfm) == .hybrid;
+    const anchor_pos: usize = if (moe_path or hybrid_path) self.ctx.moe_seq_offset.* else self.ctx.cache.step;
+    const kv_step_snap = self.ctx.cache.step;
+    const tap_ctx: *Dspine2TapCtx = if (self.dspine2_ctx) |*t| t else return error.Dspine2TapMissing;
+    if (tap_ctx.committed_len != anchor_pos) {
+        // The prefill tap capture did not reach this request (e.g. a batched
+        // prefill path that does not run the trunk capture): a plain step keeps
+        // the request correct; the next round would still need a fresh tap.
+        log.warn("[dspine2] tap state at {d} lags anchor {d}; plain step\n", .{ tap_ctx.committed_len, anchor_pos });
+        return try plain_step(self, allocator);
+    }
+    if (try self.checkStop()) return null;
+
+    const t1: u32 = self.next_token_id;
+    const m: u32 = if (model.block_size > 1) model.block_size - 1 else 7;
+    const serial = self.sampling.keyed and self.sampling.temperature > 0.01 and self.sampling.seed != null;
+    const stochastic = self.sampling.temperature > 0.01 and !serial;
+    const tracing = trace_mod.dflashTraceEnabled();
+    var ph: io_util.Stopwatch = if (tracing) io_util.Stopwatch.init(self.timer.io) else undefined;
+    const kv_watch = io_util.Stopwatch.init(self.timer.io);
+
+    var built = try buildInputs(allocator, model, tap_ctx, self, anchor_pos, s);
+    defer built.deinit(allocator);
+
+    var out = try graph.draft(allocator, s, &model.pack, built.inp);
+    defer {
+        _ = mlx.mlx_array_free(out.h_raw);
+        _ = mlx.mlx_array_free(out.cand);
+    }
+    try mlx.check(mlx.mlx_array_eval(out.tokens));
+    const tshape = mlx.getShape(out.tokens);
+    if (tshape.len != 2 or tshape[0] != 1 or tshape[1] != @as(c_int, @intCast(m))) {
+        _ = mlx.mlx_array_free(out.tokens);
+        return error.Dspine2DraftShape;
+    }
+    const tdata = mlx.mlx_array_data_int32(out.tokens) orelse {
+        _ = mlx.mlx_array_free(out.tokens);
+        return error.MlxArrayDataNull;
+    };
+    var draft_host: [16]i32 = undefined;
+    for (0..@intCast(m)) |i| draft_host[i] = tdata[i];
+    _ = mlx.mlx_array_free(out.tokens);
+    out.tokens = .{ .ctx = null };
+
+    // The draft ids array for the verify forward `[1, m]` i32.
+    const draft_ids = mlx.mlx_array_new_data(&draft_host, &[_]c_int{ 1, @intCast(m) }, 2, .int32);
+    defer _ = mlx.mlx_array_free(draft_ids);
+
+    // Draft inputs are no longer needed once the draft outputs are evaluated.
+    built.deinit(allocator);
+
+    return try dflash_mod.dspine2Verify(self, allocator, .{
+        .t1 = t1,
+        .m = m,
+        .m_draft = m,
+        .anchor_pos = anchor_pos,
+        .kv_step_snap = kv_step_snap,
+        .serial = serial,
+        .stochastic = stochastic,
+        .tracing = tracing,
+        .ph = &ph,
+        .watch = kv_watch,
+        .draft_ids = draft_ids,
+        .sel_path = null,
+        .draft_q = .{ .ctx = null },
+    });
+}
+
+/// `graph.Inputs` plus the transient handles this module created for it.
+const Built = struct {
+    inp: graph.Inputs,
+    owned: std.ArrayList(A) = .empty,
+    freed: bool = false,
+
+    fn track(self: *Built, allocator: std.mem.Allocator, x: A) !A {
+        errdefer _ = mlx.mlx_array_free(x);
+        try self.owned.append(allocator, x);
+        return x;
+    }
+
+    fn deinit(self: *Built, allocator: std.mem.Allocator) void {
+        if (self.freed) return;
+        self.freed = true;
+        for (self.owned.items) |x| _ = mlx.mlx_array_free(x);
+        self.owned.deinit(allocator);
+        self.owned = .empty;
+    }
+};
+
+fn boolArr(ptr: *const anyopaque, shape: []const c_int) A {
+    return mlx.mlx_array_new_data(ptr, shape.ptr, @intCast(shape.len), .bool_);
+}
+
+fn i32Arr(ptr: *const anyopaque, shape: []const c_int) A {
+    return mlx.mlx_array_new_data(ptr, shape.ptr, @intCast(shape.len), .int32);
+}
+
+fn buildInputs(
+    allocator: std.mem.Allocator,
+    model: *const Dspine2Model,
+    tap: *const Dspine2TapCtx,
+    gen: *const Generator,
+    anchor_pos: usize,
+    s: S,
+) !Built {
+    if (tap.h_last.ctx == null) return error.Dspine2TapShape;
+    for (tap.aux_last) |a| if (a.ctx == null) return error.Dspine2TapShape;
+    for (tap.bnd_x) |a| if (a.ctx == null) return error.Dspine2TapShape;
+
+    var self = Built{ .inp = undefined, .owned = .empty };
+    errdefer self.deinit(allocator);
+
+    // anc_tok [1] i32, anc_pos [1] i32, valid_prev [1] bool.
+    const anc_tok_v: i32 = @intCast(gen.next_token_id);
+    const anc_tok = try self.track(allocator, i32Arr(&anc_tok_v, &[_]c_int{1}));
+    const anc_pos_i: i64 = @as(i64, @intCast(anchor_pos)) + @as(i64, gen.ctx.mrope_delta);
+    const anc_pos_v: i32 = @intCast(anc_pos_i);
+    const anc_pos_a = try self.track(allocator, i32Arr(&anc_pos_v, &[_]c_int{1}));
+    const vp_v: bool = anchor_pos > 0;
+    const valid_prev = try self.track(allocator, boolArr(&vp_v, &[_]c_int{1}));
+
+    // aux_prev [1,5,H]: stack of the 5 aux_last taps along axis 1.
+    const aux_prev: A = blk: {
+        const vec = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(vec);
+        for (tap.aux_last) |a| _ = mlx.mlx_vector_array_append_value(vec, a);
+        var cat = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(cat);
+        try mlx.check(mlx.mlx_concatenate_axis(&cat, vec, 1, s));
+        break :blk try self.track(allocator, cat);
+    };
+
+    // qsa_k/v[l] [L_c,2,256], qsa_sel[l] [1,2048] i32, qsa_cnt[l] [1] i32.
+    var qsa_k: [5]A = undefined;
+    var qsa_v: [5]A = undefined;
+    var qsa_sel: [5]A = undefined;
+    var qsa_cnt: [5]A = undefined;
+    for (0..5) |l| {
+        const layer = model.qsa_layers[l];
+        var dv = try gen.ctx.cache.denseView(layer, s);
+        defer dv.deinit();
+        const ksh = mlx.getShape(dv.k);
+        const vsh = mlx.getShape(dv.v);
+        if (ksh.len != 4 or vsh.len != 4 or ksh[0] != 1 or vsh[0] != 1 or ksh[1] != 2 or vsh[1] != 2 or
+            ksh[3] != 256 or vsh[3] != 256)
+        {
+            return error.Dspine2CacheShape;
+        }
+        if (ksh[2] != vsh[2] or @as(usize, @intCast(ksh[2])) != anchor_pos) return error.Dspine2CacheLenMismatch;
+        const L: c_int = ksh[2];
+        // [1,2,L,256] → reshape [2,L,256] → transpose(1,0,2) → [L,2,256]
+        var sk = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sk);
+        try mlx.check(mlx.mlx_reshape(&sk, dv.k, &[_]c_int{ 2, L, 256 }, 3, s));
+        var tk = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(tk);
+        try mlx.check(mlx.mlx_transpose_axes(&tk, sk, &[_]c_int{ 1, 0, 2 }, 3, s));
+        qsa_k[l] = try self.track(allocator, tk);
+
+        var sv = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sv);
+        try mlx.check(mlx.mlx_reshape(&sv, dv.v, &[_]c_int{ 2, L, 256 }, 3, s));
+        var tv = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(tv);
+        try mlx.check(mlx.mlx_transpose_axes(&tv, sv, &[_]c_int{ 1, 0, 2 }, 3, s));
+        qsa_v[l] = try self.track(allocator, tv);
+
+        const sel_a = mlx.mlx_array_new_data(@ptrCast(&tap.sel[l]), &[_]c_int{ 1, @intCast(taps.MAX_SEL) }, 2, .int32);
+        qsa_sel[l] = try self.track(allocator, sel_a);
+        const cnt_a = mlx.mlx_array_new_data(&tap.cnt[l], &[_]c_int{1}, 1, .int32);
+        qsa_cnt[l] = try self.track(allocator, cnt_a);
+    }
+
+    // GDN state tables (borrowed from the target's SSM entries) + boundary ring.
+    const entries = gen.ctx.ssm_entries orelse return error.Dspine2NoSsm;
+    var gdn_ssm: [2]A = undefined;
+    var gdn_bnd_x: [2]A = undefined;
+    for (0..2) |g| {
+        const layer = model.gdn_layers[g];
+        if (@as(usize, layer) >= entries.len) return error.Dspine2NoSsm;
+        const e = &entries[layer];
+        if (!e.initialized or e.ssm_state.ctx == null) return error.Dspine2NoSsm;
+        gdn_ssm[g] = e.ssm_state;
+        gdn_bnd_x[g] = tap.bnd_x[g];
+    }
+    const gdn_slot_v: i32 = 0;
+    const gdn_slot = try self.track(allocator, i32Arr(&gdn_slot_v, &[_]c_int{1}));
+    var bv: [3]bool = .{ false, false, false };
+    {
+        const nv: usize = @min(@as(usize, tap.bnd_valid[0]), 3);
+        for (0..nv) |i| bv[3 - nv + i] = true;
+    }
+    const gdn_bnd_valid = try self.track(allocator, boolArr(&bv, &[_]c_int{ 1, 3 }));
+
+    self.inp = .{
+        .anc_tok = anc_tok,
+        .anc_pos = anc_pos_a,
+        .valid_prev = valid_prev,
+        .h_prev = tap.h_last,
+        .aux_prev = aux_prev,
+        .qsa_k = qsa_k,
+        .qsa_v = qsa_v,
+        .qsa_sel = qsa_sel,
+        .qsa_cnt = qsa_cnt,
+        .gdn_ssm = gdn_ssm,
+        .gdn_slot = gdn_slot,
+        .gdn_bnd_x = gdn_bnd_x,
+        .gdn_bnd_valid = gdn_bnd_valid,
+        .emb = model.emb,
+        .lm_head = model.lm_head,
+        .c = 1,
+    };
+    return self;
+}

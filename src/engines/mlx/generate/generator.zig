@@ -42,6 +42,7 @@ const DrafterModel = drafter_mod.DrafterModel;
 const dflash_mod = @import("../spec/dflash/dflash.zig");
 const lilicorr_mod = @import("../spec/dflash/lilicorr.zig");
 const DflashModel = dflash_mod.DflashModel;
+const Dspine2Model = @import("../spec/dspine2/model.zig").Dspine2Model;
 const gdn_decode = @import("../../../sdk/blocks/gdn/decode.zig");
 const KVCache = transformer_mod.KVCache;
 const KVCacheSnapshot = @import("../kv/cache.zig").KVCacheSnapshot;
@@ -226,6 +227,15 @@ pub const Generator = struct {
     // (`dflash_ctx`) is OWNED by the Generator — built during prefill from
     // the trunk's capture_layers hiddens, freed in `deinit`.
     dflash: ?*DflashModel = null,
+    /// DSpine2 block-drafter sidecar (the union handle `options.dflash`
+    /// is unpacked at Generator init; mutually exclusive with `dflash`).
+    dspine2: ?*Dspine2Model = null,
+    /// Effective DSpine2 block size (its checkpoint `block_size`); 0 = none.
+    dspine2_block_size: u32 = 0,
+    /// DSpine2 per-request tap state: rolled taps from the last committed target
+    /// forward (`h_last`/`aux_last`/`bnd_x`/`qsa_picks` + normalized `sel`/`cnt`).
+    /// Built during prefill, committed after every verify round, freed in `deinit`.
+    dspine2_ctx: ?@import("../spec/dspine2/taps.zig").Dspine2TapCtx = null,
     dflash_ctx: ?dflash_mod.DflashCtx = null,
     /// Effective block size (assistant config, clamped by --draft-block-size).
     /// Drafts per round = dflash_block_size - 1.
@@ -698,6 +708,10 @@ pub const Generator = struct {
             dc.deinit();
             self.dflash_ctx = null;
         }
+        if (self.dspine2_ctx) |*dc| {
+            dc.deinit();
+            self.dspine2_ctx = null;
+        }
         for (self.dflash_pending.items) |a| _ = mlx.mlx_array_free(a);
         self.dflash_pending.deinit(allocator);
         self.dflash_pending = .empty;
@@ -799,6 +813,7 @@ pub const Generator = struct {
     pub const correctionDraw = @import("../spec/drafter.zig").correctionDraw;
     pub const nextDrafter = @import("../spec/drafter.zig").nextDrafter;
     pub const nextDflash = @import("../spec/dflash.zig").nextDflash;
+    pub const nextDspine2 = @import("../spec/dspine2/round.zig").nextDspine2;
     const VerifyIn = @import("../spec/dflash.zig").VerifyIn;
     pub const dflashVerify = @import("../spec/dflash.zig").dflashVerify;
     const DFLASH_COPY_MAX = @import("../spec/dflash.zig").DFLASH_COPY_MAX;

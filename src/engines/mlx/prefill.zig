@@ -281,11 +281,18 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     const pr_group = @import("batched/prefill_rows.zig").forSlot(slot);
     const use_drafter = wiring.use_drafter;
     const use_dflash = wiring.use_dflash;
+    // The slot's sidecar handle is the block-drafter union; the DFlash path
+    // reads the model only on its `.dflash` arm (a `.dspine2` handle takes
+    // the DFlash policy / standby path off until its own wiring lands).
+    const dflash_model: ?*dflash_mod.DflashModel = if (slot.dflash) |bd| switch (bd.*) {
+        .dflash => |m| m,
+        .dspine2 => null,
+    } else null;
     // Resident MTP head for lazy fallback inside DFlashPol when both are loaded.
     // Gated on M5 NAX (measured silicon) so non-NAX default behaviour stays unchanged;
     // no MTP prefill runs up front (mtp_cache initializes lazily only if DFlash falls back).
-    const dflash_policy_on = use_dflash and generate_mod.Generator.dflashPolicyFor(slot.model.config.?, slot.dflash.?.config.isDflash2());
-    const dflash_mtp_standby = dflash_policy_on and transformer_mod.verifyQmmNaxAvailable() and slot.dflash != null and slot.mtp != null and slot.dflash.?.lilicorr == null and slot.dflash.?.markov == null;
+    const dflash_policy_on = use_dflash and dflash_model != null and generate_mod.Generator.dflashPolicyFor(slot.model.config.?, dflash_model.?.config.isDflash2());
+    const dflash_mtp_standby = dflash_policy_on and transformer_mod.verifyQmmNaxAvailable() and dflash_model != null and slot.mtp != null and dflash_model.?.lilicorr == null and dflash_model.?.markov == null;
     const use_pld = wiring.use_pld;
     const dsv4_spec_intent = wiring.native_intent;
     log.debug("[spec-wiring] mtp={} dflash={} drafter={} pld={} (slot: drafter_flag={} dflash_handle={} drafter_handle={})\n", .{
@@ -356,8 +363,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             // Only build a restore target when this request will actually
             // draft — a non-dflash turn leaves the payload in the entry for
             // the next one that does.
-            var dfl_target: ?dflash_mod.DflashCtx = if (use_dflash and slot.dflash != null)
-                dflash_mod.DflashCtx.init(slot.allocator, slot.dflash.?, 0) catch null
+            var dfl_target: ?dflash_mod.DflashCtx = if (use_dflash and dflash_model != null)
+                dflash_mod.DflashCtx.init(slot.allocator, dflash_model.?, 0) catch null
             else
                 null;
             errdefer if (dfl_target) |*dc| dc.deinit();
@@ -663,7 +670,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             .drafter_block_size = slot.drafter_block_size,
             .dflash_enabled = use_dflash,
             .dflash = if (use_dflash) slot.dflash else null,
-            .dflash_policy = use_dflash and generate_mod.Generator.dflashPolicyFor(slot.model.config.?, slot.dflash.?.config.isDflash2()),
+            .dflash_policy = use_dflash and dflash_model != null and generate_mod.Generator.dflashPolicyFor(slot.model.config.?, dflash_model.?.config.isDflash2()),
             // The dflash-resolved block rides the shared drafter_block_size.
             .dflash_block_size = slot.drafter_block_size,
             // Use the resolved thinking mode and normalize the M5/block-16

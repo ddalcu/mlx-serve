@@ -255,9 +255,12 @@ fn printUsage(io: std.Io) void {
         \\  --pld-key-len <n>   N-gram match key length for PLD (default: 3).
         \\  --drafter <dir>     Path to an assistant drafter checkpoint —
         \\                        either a Gemma 4 cross-attention drafter or
-        \\                        a DFlash block-drafter (auto-detected from
-        \\                        its config: block_size + mask_token_id +
-        \\                        target_layer_ids). Loaded at startup, bound
+        \\                        a DFlash / DSpine2 block-drafter
+        \\                        (auto-detected from its config: block_size +
+        \\                        mask_token_id + target_layer_ids). The literal
+        \\                        "dspine2" selects the target model's own
+        \\                        drafter/ subdir and requires it to be a
+        \\                        DSpine2 checkpoint. Loaded at startup, bound
         \\                        to the target model, default draft source
         \\                        for new requests (priority: MTP > dflash >
         \\                        drafter > PLD > regular).

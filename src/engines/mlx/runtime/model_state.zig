@@ -40,7 +40,10 @@ pub fn freeMlx(self: *LoadedModel) void {
         self.drafter = null;
     }
     if (self.dflash) |d| {
-        d.deinit();
+        switch (d.*) {
+            .dflash => |m| m.deinit(),
+            .dspine2 => |m| m.deinit(),
+        }
         self.allocator.destroy(d);
         self.dflash = null;
     }
