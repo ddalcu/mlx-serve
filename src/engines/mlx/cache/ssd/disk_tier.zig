@@ -589,8 +589,6 @@ pub const DiskTier = struct {
 
     /// Reserve one immutable identity. A decline never takes the caller's snapshot or tensor references.
     pub fn registerModule(self: *DiskTier, input: ModuleRegistration) !?u64 {
-        // --kv-anchor: the record serializes ONE scheme per cache — refused by name.
-        if (input.quant.anchored()) return error.KVAnchorUnsupported;
         const context = self.module_context orelse return null;
         if (!self.moduleWriterAvailable() or input.tokens.len < MIN_PERSIST_TOKENS) return null;
         const n = std.math.cast(u32, input.tokens.len) orelse return null;
@@ -950,9 +948,6 @@ pub const DiskTier = struct {
     /// `out` uses the tier's allocator. Recompute each candidate's key against the live binding.
     pub fn moduleCandidates(self: *DiskTier, prompt: []const u32, tools: bool, quant: kv_quant.KVQuantConfig, media: []const MediaSpan, out: *std.ArrayList(ModuleCandidate)) !void {
         out.clearRetainingCapacity();
-        // --kv-anchor: the tier cannot persist per-layer formats — an anchored
-        // cache has no disk candidates, ever.
-        if (quant.anchored()) return;
         self.pollModuleWrites();
         for (self.entries.items) |*e| {
             if (e.kind != .module or e.poisoned or e.module.?.state != .committed) continue;
@@ -1227,7 +1222,6 @@ pub const DiskTier = struct {
     /// Would a commit of this record resume an entry a failed write invalidated? Attributes the
     /// writer's failures first. A flush gives such a record up instead of rewriting it in a loop.
     pub fn resumesPoisoned(self: *DiskTier, tokens: []const u32, has_tools: bool, media: []const MediaSpan, config: kv_quant.KVQuantConfig) bool {
-        if (config.anchored()) return false; // --kv-anchor: nothing of an anchored cache is ever on disk
         _ = self.harvestWriteFailures();
         const media_in = spansBelow(media, tokens.len);
         for (self.entries.items) |*e| {
@@ -1500,7 +1494,6 @@ pub const DiskTier = struct {
     /// Views are left empty — identical contract to `KVCache.restore` (the
     /// next `update`/`truncate` rebuilds them). Returns kv_len.
     pub fn restoreInto(self: *DiskTier, cache: *KVCache, idx: usize, s: mlx.mlx_stream) !u32 {
-        if (cache.config.anchored()) return error.KVAnchorUnsupported;
         try self.requireKvIndex(idx);
         const kv_len = self.entries.items[idx].kv_len;
         try self.restorePrefixInto(cache, idx, kv_len, s);
@@ -1513,7 +1506,6 @@ pub const DiskTier = struct {
     /// diverged-prefix "hit" that would otherwise read every stored chunk to
     /// serve a few hundred tokens — slower than a cold prefill).
     pub fn restorePrefixInto(self: *DiskTier, cache: *KVCache, idx: usize, limit: u32, s: mlx.mlx_stream) !void {
-        if (cache.config.anchored()) return error.KVAnchorUnsupported;
         try self.requireKvIndex(idx);
         // Callers swallow a restore failure and prefill cold; the latch it raised must not fail that prefill.
         const had_error = mlx.errorPending();
@@ -1542,7 +1534,6 @@ pub const DiskTier = struct {
         cp_pos: u32,
         s: mlx.mlx_stream,
     ) !u32 {
-        if (cache.config.anchored()) return error.KVAnchorUnsupported;
         try self.requireKvIndex(idx);
         const had_error = mlx.errorPending();
         errdefer mlx.dropLatchedErrorUnless(had_error);
@@ -1629,7 +1620,6 @@ pub const DiskTier = struct {
         floor: u32,
         s: mlx.mlx_stream,
     ) !u32 {
-        if (cache.config.anchored()) return error.KVAnchorUnsupported;
         try self.requireKvIndex(idx);
         var pos = cp_pos;
         while (true) {
@@ -2046,10 +2036,6 @@ pub const DiskTier = struct {
         s: mlx.mlx_stream,
         flush_bound: u64,
     ) !PersistOutcome {
-        // --kv-anchor: the record serializes ONE scheme per cache — refused by
-        // name, in both directions (dense anchors hold no scale arrays, and an
-        // all-quantized anchor still loses its per-layer layout on readback).
-        if (config.anchored()) return error.KVAnchorUnsupported;
         // Every production caller swallows our error (the disk tier is best-effort end to
         // end), and three writers inside can raise: persistSsmCheckpoints, writeChunkFile,
         // appendSsmOnly. Drop the latch THIS call raised at the one funnel they all pass
@@ -2438,7 +2424,6 @@ pub const DiskTier = struct {
         config: kv_quant.KVQuantConfig,
         media: []const MediaSpan,
     ) ?u64 {
-        if (config.anchored()) return null; // --kv-anchor: an anchored cache is never persisted
         const target = persistTargetLen(kv_entries, step, tokens.len);
         if (target == 0) return null;
         for (self.entries.items) |*e| {
@@ -2674,7 +2659,6 @@ pub const DiskTier = struct {
         /// Decode-end carry row (`{prefix}tail`), or null when absent or unreadable.
         tail_hidden: ?mlx.mlx_array = null,
     } {
-        if (target_config.anchored()) return null; // --kv-anchor: no anchored spec snapshot exists
         if (idx >= self.entries.items.len or self.entries.items[idx].kind != .kv) return null;
         const e = &self.entries.items[idx];
         const meta = (switch (which) {
@@ -3651,7 +3635,6 @@ pub const DiskTier = struct {
         // `media` (v9): chunks may only be linked below the point where the two
         // span lists can diverge — above it the donor's rows describe different
         // pixels, not this commit's state.
-        if (config.anchored()) return null; // --kv-anchor: no disk donor exists for an anchored cache
         var best: ?ChunkDonor = null;
         for (self.entries.items, 0..) |*e, i| {
             if (e.kind != .kv) continue;

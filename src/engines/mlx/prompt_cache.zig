@@ -92,7 +92,9 @@ pub fn tryRestoreCache(self: *Transformer, new_ids: []const u32) !usize {
             }
             if (src.keys.ctx != null) try mlx.check(mlx.mlx_array_set(&self.cache.entries[i].keys, src.keys));
             if (src.values.ctx != null) try mlx.check(mlx.mlx_array_set(&self.cache.entries[i].values, src.values));
-            if (prev_config.scheme == .affine) {
+            // Per-layer schemes: an anchored cache's dense anchor layers hold no
+            // scale arrays, so a cache-wide affine check would copy nulls.
+            if (prev_config.layerConfig(@intCast(i), self.config.num_hidden_layers).scheme == .affine) {
                 try mlx.check(mlx.mlx_array_set(&self.cache.entries[i].keys_scales, src.keys_scales));
                 try mlx.check(mlx.mlx_array_set(&self.cache.entries[i].keys_biases, src.keys_biases));
                 try mlx.check(mlx.mlx_array_set(&self.cache.entries[i].values_scales, src.values_scales));
@@ -145,7 +147,6 @@ pub fn savePromptCache(self: *Transformer, prompt_ids: []const u32) void {
         self.allocator.free(kv);
         return;
     };
-    const scheme = self.cache.config.scheme;
     for (self.cache.entries, kv, 0..) |src, *dst, i| {
         dst.* = newEmptyKVEntry();
         dst.offset = src.offset;
@@ -157,7 +158,8 @@ pub fn savePromptCache(self: *Transformer, prompt_ids: []const u32) void {
             }
             if (src.keys.ctx != null) _ = mlx.mlx_array_set(&dst.keys, src.keys);
             if (src.values.ctx != null) _ = mlx.mlx_array_set(&dst.values, src.values);
-            if (scheme == .affine) {
+            // Per-layer schemes: dense anchor layers carry no scale arrays.
+            if (self.cache.config.layerConfig(@intCast(i), num_layers).scheme == .affine) {
                 _ = mlx.mlx_array_set(&dst.keys_scales, src.keys_scales);
                 _ = mlx.mlx_array_set(&dst.keys_biases, src.keys_biases);
                 _ = mlx.mlx_array_set(&dst.values_scales, src.values_scales);

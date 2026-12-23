@@ -857,3 +857,11 @@ test "sendEnsureLoadedError returns HTTP 400 for unsupported quant errors across
         try testing.expect(std.mem.indexOf(u8, resp, "\"invalid_request_error\"") != null);
     }
 }
+
+test "an anchor refusal maps to a 400 invalid-request wire error" {
+    const t = std.testing;
+    var buf: [256]u8 = undefined;
+    const wire = mapGenerationError(error.KVAnchorUnsupported, &buf);
+    try t.expectEqual(@as(u32, 400), wire.code);
+    try t.expectEqualStrings("400 Bad Request", wire.status_line);
+}

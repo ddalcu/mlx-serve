@@ -57,8 +57,6 @@ pub fn encode(allocator: std.mem.Allocator, m: prefix_cache_mod.HotPrefixCache.K
 
     var snap = try m.entry.snapshot.trimmedCopy(m.n, s);
     defer snap.deinit();
-    // --kv-anchor: per-layer formats cannot ride the wire — refused by name.
-    if (snap.config.anchored()) return error.KVAnchorUnsupported;
 
     var names: std.ArrayList([]const u8) = .empty;
     var arrays: std.ArrayList(mlx.mlx_array) = .empty;

@@ -1230,3 +1230,21 @@ test "quantAttention causal mask matches dense SDPA (prefill, T_q=T_k=4)" {
     }
     try testing.expect(max_err < 0.05);
 }
+
+test "anchor 0:1 goes dense only on the first and last layers" {
+    const t = std.testing;
+    var cfg = KVQuantConfig.affine(4);
+    cfg.anchor_bits = 0;
+    cfg.anchor_layers = 1;
+    try t.expectEqual(Scheme.off, cfg.layerConfig(0, 6).scheme);
+    try t.expectEqual(Scheme.affine, cfg.layerConfig(1, 6).scheme);
+    try t.expectEqual(Scheme.affine, cfg.layerConfig(4, 6).scheme);
+    try t.expectEqual(Scheme.off, cfg.layerConfig(5, 6).scheme);
+    // 8:2 keeps the quantized base everywhere; only the anchor bits move.
+    var q8 = KVQuantConfig.affine(4);
+    q8.anchor_bits = 8;
+    q8.anchor_layers = 2;
+    try t.expectEqual(@as(u8, 8), q8.layerConfig(0, 8).bits);
+    try t.expectEqual(@as(u8, 4), q8.layerConfig(3, 8).bits);
+    try t.expectEqual(@as(u8, 8), q8.layerConfig(7, 8).bits);
+}

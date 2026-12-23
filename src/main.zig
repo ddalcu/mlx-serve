@@ -1424,22 +1424,13 @@ pub fn main(init: std.process.Init) !void {
                 std.process.exit(1);
             }
         } else if (std.mem.eql(u8, args[i], "--kv-anchor") and i + 1 < args.len) {
-            // Allotrope (arXiv:2612.14202) anchor layers: "<bits>:<layers>" —
-            // first and last <layers> attention layers store <bits>
-            // (0 = dense) while the middle keeps the --kv-quant base.
             i += 1;
-            const sep = std.mem.indexOfScalar(u8, args[i], ':') orelse {
-                log.err("--kv-anchor: expected <bits>:<layers>; got '{s}'\n", .{args[i]});
-                std.process.exit(1);
-            };
-            const abits = std.fmt.parseInt(u8, args[i][0..sep], 10) catch 255;
-            const alayers = std.fmt.parseInt(u16, args[i][sep + 1 ..], 10) catch 0;
-            if ((abits != 0 and abits != 4 and abits != 8) or alayers == 0) {
+            const spec = parseKvAnchorSpec(args[i]) orelse {
                 log.err("--kv-anchor: expected <bits>:<layers> with bits in {{0, 4, 8}} and layers > 0; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
-            }
-            kv_quant_config.anchor_bits = abits;
-            kv_quant_config.anchor_layers = alayers;
+            };
+            kv_quant_config.anchor_bits = spec.bits;
+            kv_quant_config.anchor_layers = spec.layers;
         } else if (std.mem.eql(u8, args[i], "--engine") and i + 1 < args.len) {
             i += 1;
             if (std.mem.eql(u8, args[i], "auto")) {
@@ -1847,6 +1838,10 @@ pub fn main(init: std.process.Init) !void {
         }
         if (mtp_head_kv_quant) {
             log.err("--kv-anchor is unsupported with --mtp-head-kv-quant: the head KV would inherit a per-layer policy it cannot serve\n", .{});
+            std.process.exit(1);
+        }
+        if (dist_mode != null) {
+            log.err("--kv-anchor is unsupported with --dist: each pipeline stage rebuilds its cache from the shared config, so every stage would anchor its own first and last layers instead of the model's\n", .{});
             std.process.exit(1);
         }
         log.info("[args] kv-anchor: first+last {d} layers at {s} (Allotrope anchor policy)\n", .{
@@ -2381,6 +2376,32 @@ fn runHeadlessServe(
 }
 
 /// A `--llama-*` integer in [lo, hi]; anything else exits naming the flag.
+pub const KvAnchorSpec = struct { bits: u8, layers: u16 };
+
+/// `--kv-anchor <bits>:<layers>` — Allotrope (arXiv:2612.14202): the first and
+/// last <layers> attention layers store <bits> (0 = dense) while the middle
+/// keeps the --kv-quant base. Null for anything else.
+pub fn parseKvAnchorSpec(raw: []const u8) ?KvAnchorSpec {
+    const sep = std.mem.indexOfScalar(u8, raw, ':') orelse return null;
+    const bits = std.fmt.parseInt(u8, raw[0..sep], 10) catch return null;
+    const layers = std.fmt.parseInt(u16, raw[sep + 1 ..], 10) catch return null;
+    if ((bits != 0 and bits != 4 and bits != 8) or layers == 0) return null;
+    return .{ .bits = bits, .layers = layers };
+}
+
+test "kv-anchor spec: the documented forms parse, everything else is refused" {
+    const t = std.testing;
+    try t.expectEqual(KvAnchorSpec{ .bits = 8, .layers = 2 }, parseKvAnchorSpec("8:2").?);
+    try t.expectEqual(KvAnchorSpec{ .bits = 0, .layers = 1 }, parseKvAnchorSpec("0:1").?);
+    try t.expectEqual(KvAnchorSpec{ .bits = 4, .layers = 16 }, parseKvAnchorSpec("4:16").?);
+    try t.expect(parseKvAnchorSpec("3:4") == null); // bits outside {0, 4, 8}
+    try t.expect(parseKvAnchorSpec("8:0") == null); // layers must be > 0
+    try t.expect(parseKvAnchorSpec("8") == null); // missing :<layers>
+    try t.expect(parseKvAnchorSpec("") == null);
+    try t.expect(parseKvAnchorSpec("x:2") == null);
+    try t.expect(parseKvAnchorSpec("8:2:1") == null); // "2:1" after the first colon is not a number
+}
+
 fn parseLlamaInt(raw: []const u8, flag: []const u8, lo: u32, hi: u32) u32 {
     const v = std.fmt.parseInt(u32, raw, 10) catch hi + 1;
     if (v < lo or v > hi) {
