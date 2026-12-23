@@ -46,6 +46,11 @@ pub fn decodeTokenAppend(
 pub const Utf8Carry = struct {
     buf: [3]u8 = undefined,
     len: u8 = 0,
+    /// Drop ONE leading ' ' from the first text a SentencePiece stream emits —
+    /// the strip `decodeSentencePiece` applies to a buffered decode — so stream
+    /// and non-stream start on the same byte. Off under a proto constraint,
+    /// where the buffered decode keeps the space too.
+    strip_lead_space: bool = false,
 
     pub const Decoded = struct {
         text: []const u8,
@@ -81,7 +86,13 @@ pub const Utf8Carry = struct {
             self.len = @intCast(tail);
             out.shrinkRetainingCapacity(out.items.len - tail);
         }
-        return .{ .text = out.items, .raw_token_len = raw_len, .dropped_carry = dropped };
+        var text = out.items;
+        if (self.strip_lead_space and text.len > 0) {
+            self.strip_lead_space = false;
+            const via_tok = lm.engine == null or !lm.engine.?.caps().owns_tokenizer;
+            if (via_tok and tok.tok_type == .sentencepiece_bpe and text[0] == ' ') text = text[1..];
+        }
+        return .{ .text = text, .raw_token_len = raw_len, .dropped_carry = dropped };
     }
 };
 
@@ -259,4 +270,42 @@ test "detokenizeResponseJson escapes arbitrary token bytes (control-byte class)"
     const plain = try detokenizeResponseJson(allocator, "hello");
     defer allocator.free(plain);
     try testing.expectEqualStrings("{\"content\":\"hello\"}", plain);
+}
+
+test "Utf8Carry ships the SentencePiece lead space like the buffered decode" {
+    const a = testing.allocator;
+    var tok = Tokenizer.initEmptyForTests(a, .sentencepiece_bpe);
+    defer tok.deinit();
+    try tok.id_to_token.put(1, "\xe2\x96\x81Hello");
+    try tok.id_to_token.put(2, "\xe2\x96\x81world");
+    var lm: LoadedModel = undefined;
+    lm.engine = null;
+
+    const ids = [_]u32{ 1, 2 };
+    const want = try tok.decode(a, &ids, true); // "Hello world"
+    defer a.free(want);
+
+    var carry: Utf8Carry = .{ .strip_lead_space = true };
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(a);
+    for (ids) |id| {
+        const dec = try carry.decodeAppend(a, &lm, &tok, id, false, &buf);
+        try got.appendSlice(a, dec.text);
+    }
+    try testing.expectEqualStrings(want, got.items);
+
+    // An empty first decode (an unknown or silent id) does not spend the strip.
+    var carry2: Utf8Carry = .{ .strip_lead_space = true };
+    const silent = try carry2.decodeAppend(a, &lm, &tok, 999, false, &buf);
+    try testing.expectEqual(@as(usize, 0), silent.text.len);
+    const first = try carry2.decodeAppend(a, &lm, &tok, 1, false, &buf);
+    try testing.expectEqualStrings("Hello", first.text);
+
+    // The proto-constraint arm ships the raw piece, like the buffered decode.
+    var keep: Utf8Carry = .{};
+    _ = try keep.decodeAppend(a, &lm, &tok, 1, false, &buf);
+    const second = try keep.decodeAppend(a, &lm, &tok, 2, false, &buf);
+    try testing.expectEqualStrings(" world", second.text);
 }
