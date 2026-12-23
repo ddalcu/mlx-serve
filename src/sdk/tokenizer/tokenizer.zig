@@ -109,6 +109,15 @@ fn isAllWhitespace(bytes: []const u8) bool {
     return true;
 }
 
+/// DeepSeek's control-token form: `<`, U+FF5C, a name, U+FF5C, `>`. DeepSeek ships some flagged `special: false` that
+/// its template never writes (the task and latest-reminder tokens); its reference encoder (`encoding/encoding.py` in
+/// `deepseek-ai/DeepSeek-V4.1-Flash`) encodes all message text as text, so here the form is control, flagged or not.
+fn isFullwidthBarTag(bytes: []const u8) bool {
+    const open = "<\u{FF5C}";
+    const close = "\u{FF5C}>";
+    return bytes.len > open.len + close.len and std.mem.startsWith(u8, bytes, open) and std.mem.endsWith(u8, bytes, close);
+}
+
 /// BPE tokenizer supporting both SentencePiece (Gemma) and byte-level (GPT-2/Qwen3) modes.
 /// `.llama3` is Muse-Glimmer's CASED Llama-3 variant; the plain Llama-3 regex is `.gpt2`.
 /// `.cased` is Flint's: the same word branches, a punctuation tail of newlines only (no `/`).
@@ -473,21 +482,27 @@ pub const Tokenizer = struct {
     pub const CONTROL_END = "\u{F0001}";
 
     /// A control token: flagged `special: true`, or an added token the chat template writes itself, unless it
-    /// is all whitespace (Gemma's "\n" runs are ordinary text). Transformers' `_get_control_tokens` default.
+    /// is all whitespace (Gemma's "\n" runs are ordinary text). Transformers' `_get_control_tokens` default,
+    /// plus DeepSeek's fullwidth-bar form (`isFullwidthBarTag`), flagged or not.
     fn isControlToken(self: *const Tokenizer, token: SpecialIndex.Cand, template: []const u8) bool {
         for (self.flagged_specials) |f| {
             if (f.id == token.id) return true;
         }
+        if (isFullwidthBarTag(token.bytes)) return true;
         return !isAllWhitespace(token.bytes) and std.mem.indexOf(u8, template, token.bytes) != null;
     }
 
     /// What `markControlTokens` wraps: the control tokens of `template` (null = none) and the tokens `ids` names (0 = none).
     pub const Marks = struct { template: ?[]const u8 = null, ids: []const u32 = &.{} };
 
-    /// `text` with every token `marks` names wrapped in CONTROL_START/CONTROL_END for `encodeMarked`, and the markers
+    /// `content` with every token `marks` names wrapped in CONTROL_START/CONTROL_END for `encodeMarked`, and the markers
     /// already in it dropped so content cannot forge a pair; null when that changes nothing.
-    pub fn markControlTokens(self: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8, marks: Marks) !?[]u8 {
+    pub fn markControlTokens(self: *const Tokenizer, allocator: std.mem.Allocator, content: []const u8, marks: Marks) !?[]u8 {
         if (marks.template == null and std.mem.allEqual(u32, marks.ids, 0)) return null;
+        // Strip first: a marker inside a control spelling would hide the spelling from the scan.
+        const stripped = try stripControlMarkers(allocator, content);
+        errdefer if (stripped) |s| allocator.free(s);
+        const text = stripped orelse content;
         var local_index: ?SpecialIndex = null;
         defer if (local_index) |*x| x.deinit(allocator);
         const index = try self.specialIndex(allocator, &local_index);
@@ -496,12 +511,6 @@ pub const Tokenizer = struct {
         var copied: usize = 0;
         var pos: usize = 0;
         scan: while (pos < text.len) {
-            if (std.mem.startsWith(u8, text[pos..], CONTROL_START) or std.mem.startsWith(u8, text[pos..], CONTROL_END)) {
-                try out.appendSlice(allocator, text[copied..pos]);
-                pos += CONTROL_START.len;
-                copied = pos;
-                continue;
-            }
             for (index.candidates(text[pos])) |c| {
                 if (!std.mem.startsWith(u8, text[pos..], c.bytes)) continue;
                 const marked = (c.id != 0 and std.mem.indexOfScalar(u32, marks.ids, c.id) != null) or
@@ -517,8 +526,28 @@ pub const Tokenizer = struct {
             }
             pos += 1;
         }
-        if (copied == 0) return null;
+        if (copied == 0) return stripped;
         try out.appendSlice(allocator, text[copied..]);
+        const result = try out.toOwnedSlice(allocator);
+        if (stripped) |s| allocator.free(s);
+        return result;
+    }
+
+    /// `text` without CONTROL_START/CONTROL_END, also those a drop joins from the bytes around it; null when it holds
+    /// none. One pass: the two markers cannot overlap, so dropping each as it completes leaves none in any order.
+    fn stripControlMarkers(allocator: std.mem.Allocator, text: []const u8) !?[]u8 {
+        if (std.mem.indexOf(u8, text, CONTROL_START[0..3]) == null) return null; // both markers share it
+        var out = try std.ArrayList(u8).initCapacity(allocator, text.len);
+        errdefer out.deinit(allocator);
+        for (text) |byte| {
+            out.appendAssumeCapacity(byte);
+            const tail = out.items[out.items.len -| CONTROL_START.len ..];
+            if (std.mem.eql(u8, tail, CONTROL_START) or std.mem.eql(u8, tail, CONTROL_END)) out.shrinkRetainingCapacity(out.items.len - CONTROL_START.len);
+        }
+        if (out.items.len == text.len) {
+            out.deinit(allocator);
+            return null;
+        }
         return try out.toOwnedSlice(allocator);
     }
 
