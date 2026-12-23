@@ -379,6 +379,29 @@ pub fn slotUncachedTail(slot: *Slot) usize {
     return total - @min(total, hc.peekMatchedTokens(slot.full_prompt, slot.has_tools, slot.cache.config, slot.ssm_entries != null));
 }
 
+/// `slotUncachedTail`, which knows only the server's own entries, for a slot whose plugin may own them.
+pub fn slotJoinTail(slot: *Slot) usize {
+    const xfm = slot.model.transformer orelse return slotUncachedTail(slot);
+    const binding = prefix_cache_mod.ModuleBinding.forVariant(xfm, slot.cache_variant) orelse return slotUncachedTail(slot);
+    const total = slot.full_prompt.len;
+    if (slot.skip_prefix_cache or slot.media.len > 0 or (binding.peer != null and !slot.tensorPrefixEligible())) return total;
+    const hc = slot.prefix_cache orelse return total;
+    return total - @min(total, hc.peekModuleTokens(binding, slot.full_prompt, slot.has_tools, slot.cache.config));
+}
+
+/// The most a request may have left to read to join the decoders without a tick before it.
+const JOIN_SMALL_TAIL: usize = 64;
+
+/// Whether the decoders get a tick before `next`, a request of an admitted batch, prefills. Not while `next` has little
+/// to read and the requests prefilled since the last tick (`joined_ns`) leave the decoders their share of the time: a
+/// tick before every cached prompt made the last of 32 wait for 31 rounds. `tick_ns`: that tick's time, null before any.
+/// A share of 0 leaves them the old schedule's quarter, as `interleaveTicksFor` does.
+pub fn joinTickOwed(share: f32, tick_ns: ?u64, joined_ns: u64, next: *Slot) bool {
+    const last = tick_ns orelse return true;
+    const owed_ns = if (share > 0) decodeShareBudgetNs(joined_ns, share) else joined_ns / 3;
+    return owed_ns >= last or slotJoinTail(next) > JOIN_SMALL_TAIL;
+}
+
 pub const OwedTicks = struct { ticks: u32, spent_ns: u64 };
 
 /// The ticks after a boundary's first one: run until none is owed or the decoders run out

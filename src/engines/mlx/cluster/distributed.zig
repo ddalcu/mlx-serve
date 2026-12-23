@@ -1304,18 +1304,30 @@ fn noteJob(split: [2]u32, line: []const u8) void {
 pub fn shutdown() void {
     const p = peer() orelse return;
     if (cluster().stopping.swap(true, .acq_rel)) return;
-    if (p.mirror_prefix and p.failed) return;
+    stopWorkers(p, LinkStop{ .peer = p });
+}
+
+fn stopWorkers(p: *Peer, group: anytype) void {
+    // A worker blocked sending its reply to the plan takes no stop, so that reply is read first. One that refused or
+    // left gets none: the rest leave when this server's bells close.
+    if (p.planned and !p.ready) {
+        if (p.failed or cluster().lost_rank.load(.acquire) != 0) return;
+        group.awaitReady() catch return;
+    }
     // The stopped workers post no more receives: a later message (the model's unload) would wait forever.
     p.ready = false;
     // Every worker gets its stop, even past one it did not reach.
-    const stopped = sendEach(p.link.size, LinkStop{ .link = &p.link });
+    const stopped = sendEach(p.link.size, group);
     if (stopped > 0) log.info("[dist] {d} of {d} workers released\n", .{ stopped, p.link.size - 1 });
 }
 
 const LinkStop = struct {
-    link: *const Link,
+    peer: *Peer,
+    fn awaitReady(self: LinkStop) !void {
+        return self.peer.awaitReady();
+    }
     fn send(self: LinkStop, rank: u32) !void {
-        return sendMsg(self.link, .{ OP_STOP, 0, 0, 0, 0, 0, 0, 0 }, rank);
+        return sendMsg(&self.peer.link, .{ OP_STOP, 0, 0, 0, 0, 0, 0, 0 }, rank);
     }
 };
 
@@ -4526,6 +4538,30 @@ test "after the stop message rank 0 sends the worker nothing more" {
     shutdown();
     try std.testing.expect(!peer().?.ready); // the model's unload at teardown must not message a stopped worker
     try std.testing.expect(cluster().stopping.load(.acquire));
+}
+
+test "shutdown reads a worker's reply to the plan before its stop, and sends none to one that refused" {
+    const Workers = struct {
+        refuses: bool,
+        owed: bool = true,
+        stops: u32 = 0,
+        // A worker blocked sending its reply takes no message: a stop sent first would wait forever.
+        blocked_stops: u32 = 0,
+        fn awaitReady(w: *@This()) !void {
+            w.owed = false;
+            if (w.refuses) return error.DistWorkerLoadFailed;
+        }
+        fn send(w: *@This(), _: u32) !void {
+            if (w.owed) w.blocked_stops += 1 else w.stops += 1;
+        }
+    };
+    for ([_]bool{ false, true }) |refuses| {
+        var p: Peer = .{ .link = .{ .group = undefined, .rank = 0, .size = 2 }, .mode = .tensor, .model = "/m/N", .split = null, .planned = true };
+        var w: Workers = .{ .refuses = refuses };
+        stopWorkers(&p, &w);
+        try std.testing.expectEqual(@as(u32, 0), w.blocked_stops);
+        try std.testing.expectEqual(@as(u32, @intFromBool(!refuses)), w.stops);
+    }
 }
 
 test "dist N-rank: ring next and prev peer indexing forms a single cycle for N = 2, 3, 4, 8" {
