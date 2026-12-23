@@ -1764,6 +1764,12 @@ pub fn main(init: std.process.Init) !void {
 
     if (mlx_gguf_path == null and isGgufPath(io, model_dir)) {
         const chosen: gguf_meta.Engine = gguf_setting orelse engine_override orelse .llama;
+        // Refused here, where `--model` still names what the launch keyed on: llama.cpp opens the file inside it.
+        const unapplied: ?[]const u8 = if (lora_single != null or lora_module_n > 0) "LoRA adapter" else if (glp_path != null) "GLP vector" else null;
+        if (unapplied) |what| {
+            log.err("{s}: {s} applies no {s}; serve it on MLX (--mlx-gguf) or drop the flag\n", .{ model_dir, engines_served.displayName(engines_served.fromGguf(chosen)), what });
+            std.process.exit(1);
+        }
         if (serve_mode) {
             const discovery_for_registry = discovery_storage;
             discovery_storage = null; // ownership moves to the registry
