@@ -1,5 +1,8 @@
 //! A request's directional ablation (`abi.Ablation`), resolved by the host from a profile the server loaded at launch.
 
+const std = @import("std");
+const glp = @import("../weights/glp.zig");
+
 pub const Request = struct {
     /// The profile's unit direction, `[hidden]` f32; owned by the server's profile set, which outlives every request.
     direction: []const f32,
@@ -8,3 +11,26 @@ pub const Request = struct {
     /// The profile's content hash with the strength folded in (`abi.Ablation.key`).
     key: u64,
 };
+
+/// The prefix-cache variant a request runs under: its ablation's key, else its adapter's id, salted by `+glp` and the
+/// cache group; 0 = plain rows. `of` is the request as its holder has it (`SubmitParams`, `Conn`), so a slot and a
+/// cache export key by the same fields.
+pub fn cacheVariant(of: anytype) u64 {
+    const ablation: ?Request = of.ablation;
+    const own: u64 = if (ablation) |a| a.key else of.adapter_id;
+    return own ^ (if (of.glp) glp.cache_variant else 0) ^ of.cache_group;
+}
+
+test "ablation cache variant: the ablation's key or the adapter's id, salted by +glp and the cache group" {
+    const Holder = struct { ablation: ?Request = null, adapter_id: u64 = 0, glp: bool = false, cache_group: u64 = 0 };
+    const ablated: Request = .{ .direction = &.{ 1, 0 }, .strength = 1, .key = 9 };
+    try std.testing.expectEqual(@as(u64, 0), cacheVariant(Holder{}));
+    for ([_]?Request{ null, ablated }, [_]u64{ 5, 9 }) |ablation, own| {
+        var r: Holder = .{ .ablation = ablation, .adapter_id = 5 };
+        try std.testing.expectEqual(own, cacheVariant(r));
+        r.glp = true;
+        try std.testing.expectEqual(own ^ glp.cache_variant, cacheVariant(r));
+        r.cache_group = 77;
+        try std.testing.expectEqual(own ^ glp.cache_variant ^ 77, cacheVariant(&r));
+    }
+}

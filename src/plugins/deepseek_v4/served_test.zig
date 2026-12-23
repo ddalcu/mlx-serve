@@ -1290,10 +1290,13 @@ test "deepseek_v41 served: an excluded instance keeps legacy resume through requ
     h.entry.prefix_cache = null;
     h.sch.hot_prefix_cache = null;
     const prompt = [_]u32{ 3, 17, 42, 9, 7, 25, 1, 60 };
-    for (0..2) |i| {
-        const s = try h.prefill(&prompt);
+    // Under a cache variant a request neither resumes the plain state nor leaves one for the plain request after it.
+    for ([_]u64{ 0, 0, 77, 0 }, [_]u32{ 0, 7, 0, 0 }) |variant, resumed| {
+        const s = try h.newSlot(&prompt);
         defer s.deinit();
-        try testing.expectEqual(@as(u32, if (i == 0) 0 else 7), s.cached_tokens);
+        s.cache_variant = variant;
+        try prefill_request.runPrefill(&h.sch, s);
+        try testing.expectEqual(resumed, s.cached_tokens);
         finish_request.releasePluginSlot(s);
     }
 }
