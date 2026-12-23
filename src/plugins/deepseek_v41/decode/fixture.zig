@@ -675,8 +675,8 @@ test "dsv41 tensor parallel: on the fused decode kernels a layered profile empti
     for (base.lo..base.hi) |li| host[(li + 1) * hidden + col] = 1;
     const table = mlx.mlx_array_new_data(host.ptr, &[_]c_int{ 1, @intCast(rows), @intCast(hidden) }, 3, .float32);
     defer _ = mlx.mlx_array_free(table);
-    const attn = @intFromEnum(abl.Site.attn);
-    const ffn = @intFromEnum(abl.Site.ffn);
+    const attn = @backingInt(abl.Site.attn);
+    const ffn = @backingInt(abl.Site.ffn);
     for ([_]usize{ 1, decode.max_rows }) |n| {
         const raw = try Input.of(whole, n);
         defer raw.deinit();

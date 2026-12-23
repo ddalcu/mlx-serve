@@ -830,4 +830,12 @@ test "a request's X-Cache-Group salts its prefix-cache variant; two groups never
     const grouped_adapter = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
     defer grouped_adapter.deinit();
     try testing.expectEqual(@as(u64, 9) ^ 77, grouped_adapter.cache_variant);
+    // An isolated ablation keys its own entries, a shared one joins the adapter's, each inside the group and `+glp`.
+    params.glp = true;
+    inline for (.{ .{ .isolated, 5 }, .{ .shared, 9 } }) |c| {
+        params.ablation = .{ .direction = &.{ 1, 0 }, .strength = 1, .key = 5, .prefix = c[0] };
+        const ablated = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+        defer ablated.deinit();
+        try testing.expectEqual(@as(u64, c[1]) ^ 77 ^ glp.cache_variant, ablated.cache_variant);
+    }
 }

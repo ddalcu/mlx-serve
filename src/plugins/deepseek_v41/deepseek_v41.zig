@@ -11411,7 +11411,7 @@ test "dsv41 engram: an ablation that leaves Engram out writes it as none does; a
     const plain = try hostF32(try engramApply(&sc, &m, &e, t[0], t[1]));
     defer gpa.free(plain);
     var left_out = one;
-    left_out.sites = @intFromEnum(abl.Site.embed) | @intFromEnum(abl.Site.attn) | @intFromEnum(abl.Site.ffn);
+    left_out.sites = @backingInt(abl.Site.embed) | @backingInt(abl.Site.attn) | @backingInt(abl.Site.ffn);
     m.ablation = left_out;
     const kept = try hostF32(try engramApply(&sc, &m, &e, t[0], t[1]));
     defer gpa.free(kept);

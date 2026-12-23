@@ -297,12 +297,12 @@ pub fn ablateWith(sc: *Scope, ab: Ablation, at: At, y: A) !A {
 /// Whether `ab` ablates the write at `at` by its one unit row `r`, read and written (what `engramGateAbl` fuses): no
 /// layered table, and `at`'s site among its sites.
 pub fn oneRowAt(ab: Ablation, at: At) bool {
-    return ab.rows == 0 and (ab.sites == 0 or ab.sites & @intFromEnum(at.site) != 0);
+    return ab.rows == 0 and (ab.sites == 0 or ab.sites & @backingInt(at.site) != 0);
 }
 
 /// The write `r` `[dim]` and read column `[dim, 1]` `ab` applies at `at`; null where it leaves the write alone.
 fn pick(sc: *Scope, ab: Ablation, at: At) !?struct { r: A, col: A } {
-    if (ab.sites != 0 and ab.sites & @intFromEnum(at.site) == 0) return null;
+    if (ab.sites != 0 and ab.sites & @backingInt(at.site) == 0) return null;
     if (ab.rows == 0) return .{ .r = ab.r, .col = ab.col };
     const row: usize = if (at.site == .embed) 0 else at.layer + 1;
     if (row >= ab.rows) return null;
