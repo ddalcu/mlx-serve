@@ -970,7 +970,7 @@ fn handleResponsesInner(
         defer decode_buf.deinit(allocator);
         var token_ids_buf = std.ArrayList(u32).empty;
         defer token_ids_buf.deinit(allocator);
-        var utf8_carry: Utf8Carry = .{};
+        var utf8_carry: Utf8Carry = .{ .strip_lead_space = !constrained_proto };
         var client_gone = false;
 
         var gate = chat_mod.ReasoningGate.init(.{

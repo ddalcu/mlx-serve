@@ -271,7 +271,7 @@ pub fn handleAnthropicStreaming(
     defer raw_buf.deinit(allocator);
     var reply: log.ReplyTap = .{};
     defer reply.flush(allocator);
-    var utf8_carry: Utf8Carry = .{};
+    var utf8_carry: Utf8Carry = .{ .strip_lead_space = !constrained_proto };
     var client_gone = false;
 
     while (true) {

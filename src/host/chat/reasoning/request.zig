@@ -529,7 +529,7 @@ pub fn splitNonStreamResponse(
         });
         defer gate.deinit(allocator);
 
-        var carry: Utf8Carry = .{};
+        var carry: Utf8Carry = .{ .strip_lead_space = sampling.constraint == null or sampling.constraint.?.proto == null };
         var tok_raw: std.ArrayList(u8) = .empty;
         defer tok_raw.deinit(allocator);
         var spans: std.ArrayList(ContentByteSpan) = .empty;
