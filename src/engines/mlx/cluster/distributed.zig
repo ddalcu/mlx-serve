@@ -2523,8 +2523,9 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
         fail.send(link, MISMATCH);
         return error.DistModelMismatch;
     }
-    if (pl.tensor_slots != 0 and (pl.mode != .tensor or !pluginSupportsTensor(&config, link.size) or
-        tensorSlots(config.caps(), pl.tensor_slots) != pl.tensor_slots or config.caps().tensor_media != pl.tensor_media))
+    if ((pl.mode == .tensor and config.caps().tensor_media != pl.tensor_media) or
+        (pl.tensor_slots != 0 and (pl.mode != .tensor or !pluginSupportsTensor(&config, link.size) or
+            tensorSlots(config.caps(), pl.tensor_slots) != pl.tensor_slots)))
     {
         fail.send(link, MISMATCH);
         return error.DistArchUnsupported;
@@ -2814,7 +2815,8 @@ pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
     const n = ids.len;
     if (n == 0 or f.positions.len != n or f.rows == 0 or tokens.len != n * f.rows) return error.DistBadMessage;
     // Workers infer hidden output from the logits mode and never receive layer captures.
-    if (self.tensor_slots != 0 and (f.mode == .verify or (f.media.ctx != null and !f.prefill) or f.mrope.ctx != null or
+    if (f.media.ctx != null and !f.prefill) return error.PluginForwardUnsupported;
+    if (self.tensor_slots != 0 and (f.mode == .verify or f.mrope.ctx != null or
         f.capture_layers.len != 0 or f.want_hidden != (f.logits == .none) or
         f.embeds.ctx != null or f.mask_add.ctx != null or f.ablation != null or f.adapter_id != 0 or f.glp))
         return error.PluginForwardUnsupported;
@@ -2822,7 +2824,7 @@ pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
     if (f.mode == .batched_rows) {
         if (n > self.tensor_slots or n > max_tensor_batch or f.rows != 1) return error.DistBadMessage;
     } else if (n != 1) return error.DistBadMessage;
-    const media: mlx.mlx_array = if (self.tensor_slots == 0) .{} else .{ .ctx = f.media.ctx };
+    const media: mlx.mlx_array = .{ .ctx = f.media.ctx };
     const media_flags = try mediaFlags(media);
     if (!self.ready) try self.awaitReady();
     errdefer {
@@ -2830,7 +2832,7 @@ pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
         self.ready = false;
     }
     // A one-token prompt suffix runs in decode mode but still belongs to prefill.
-    const flags: i32 = if (self.tensor_slots == 0 and !self.mirror_prefix) 0 else @as(i32, @intFromBool(f.prefill)) |
+    const flags: i32 = if (self.tensor_slots == 0 and !self.mirror_prefix and media_flags == 0) 0 else @as(i32, @intFromBool(f.prefill)) |
         (@as(i32, @intFromBool(f.row_exact)) << 1) | (@as(i32, @intFromBool(self.mirror_prefix)) << 2) | media_flags;
     if (f.mode == .batched_rows) {
         var gens: [max_tensor_batch]u64 = undefined;
@@ -2932,7 +2934,7 @@ const TensorWorker = struct {
         const c = self.config;
         const k = @import("../generate.zig").countSpliceRows(if (m[1] == 1) m[5..6] else body, c.image_token_id, c.audio_token_id, c.video_token_id);
         const dtype: usize = @intCast((m[7] >> 3) & 3);
-        if (self.limit == 0 or !c.caps().tensor_media or m[7] & 1 == 0 or dtype == 0 or k == 0 or m[7] >> 5 != k) return error.DistPeerDiverged;
+        if (!c.caps().tensor_media or m[7] & 1 == 0 or dtype == 0 or k == 0 or m[7] >> 5 != k) return error.DistPeerDiverged;
         return .{ .shape = .{ 1, @intCast(k), @intCast(c.hidden_size) }, .dtype = media_dtypes[dtype - 1] };
     }
 
@@ -5196,7 +5198,10 @@ test "dist: a prompt step brings each tensor rank the media rows of its own plac
     defer _ = mlx.mlx_array_free(wide);
     const ints = mlx.mlx_array_new_data(&@as([8]i32, @splat(1)), &.{ 1, 4, 2 }, 3, .int32);
     defer _ = mlx.mlx_array_free(ints);
-    for ([_]mlx.mlx_dtype{ .bfloat16, .float32 }) |dtype| {
+    // Two live requests, then the one-request group of a plugin without `tensor_batched`.
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float32, .bfloat16 }, [_]u32{ 2, 2, 0 }) |dtype, slots| {
+        worker.limit = slots;
+        host.tensor_slots = slots;
         var media = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(media);
         try mlx.check(mlx.mlx_astype(&media, values, dtype, s));
@@ -5216,6 +5221,7 @@ test "dist: a prompt step brings each tensor rank the media rows of its own plac
             .{ .ctx = &image, .ids = &.{ 7, 8 }, .offset = 3 },
             .{ .ctx = &image, .ids = &.{9}, .offset = 3, .prefill = false },
         }) |step| {
+            if (slots == 0 and step.ctx == &text) continue;
             const ids = mlx.mlx_array_new_data(step.ids.ptr, &.{ 1, @intCast(step.ids.len) }, 2, .int32);
             defer _ = mlx.mlx_array_free(ids);
             step.ctx.prefill = step.prefill;
@@ -5258,9 +5264,12 @@ test "dist: a tensor worker refuses a media header that disagrees with its own s
     // One placeholder: one bf16 row fits it.
     const fits = 1 | 1 << 3 | 1 << 5;
     const headers = [_]i32{ 1 | 1 << 3, 1 | 1 << 5, 1 << 3 | 1 << 5, 1 | 1 << 3 | 2 << 5, std.math.maxInt(i32), std.math.minInt(i32) | fits };
-    for (headers) |flags| try t.expectError(error.DistPeerDiverged, worker.take(pipe.link(1), .{ OP_PLUGIN_TP, 1, 0, 0, 0, 9, 0, flags }));
-    try t.expectError(error.DistPeerDiverged, worker.take(pipe.link(1), .{ OP_PLUGIN_TP, 1, 0, 0, 0, 7, 0, fits }));
-    try t.expectError(error.WouldHang, worker.take(pipe.link(1), .{ OP_PLUGIN_TP, 1, 0, 0, 0, 9, 0, fits }));
+    for ([_]u32{ 2, 0 }) |limit| {
+        worker.limit = limit;
+        for (headers) |flags| try t.expectError(error.DistPeerDiverged, worker.take(pipe.link(1), .{ OP_PLUGIN_TP, 1, 0, 0, 0, 9, 0, flags }));
+        try t.expectError(error.DistPeerDiverged, worker.take(pipe.link(1), .{ OP_PLUGIN_TP, 1, 0, 0, 0, 7, 0, fits }));
+        try t.expectError(error.WouldHang, worker.take(pipe.link(1), .{ OP_PLUGIN_TP, 1, 0, 0, 0, 9, 0, fits }));
+    }
     // The bit of a mirrored prompt's step announces no rows.
     try t.expect(try worker.mediaOf(.{ OP_PLUGIN_TP, 1, 0, 0, 0, 9, 0, 1 | 4 }, &.{}) == null);
     binding.parsed.caps.tensor_media = false;

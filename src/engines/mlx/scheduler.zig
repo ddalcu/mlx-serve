@@ -1268,10 +1268,9 @@ pub fn computeEmbeddings(self: *Scheduler, req: *EmbedRequest) ![][]f32 {
 /// the rows, and never M-RoPE axes.
 fn ranksTakeMedia(model: *const LoadedModel) bool {
     const config = model.config orelse return true;
-    const slots = config.dist_tensor_slots orelse return true;
-    if (!@import("plugin/config.zig").hasDist(config)) return true;
+    if (config.dist_tensor_slots == null or !@import("plugin/config.zig").hasDist(config)) return true;
     const p = &config.plugin.?.parsed;
-    return slots != 0 and p.caps.tensor_media and p.mrope.rope_dims == 0;
+    return p.caps.tensor_media and p.mrope.rope_dims == 0;
 }
 
 /// Phase A4: synchronously encode one or more images and return the
@@ -1627,7 +1626,8 @@ test "encodeVision: a tensor group whose workers never get the rows refuses medi
     for ([_]Case{
         .{ .slots = null, .refused = false },
         .{ .slots = 0, .dist = false, .refused = false },
-        .{ .slots = 0, .bit = true, .refused = true },
+        .{ .slots = 0, .refused = true },
+        .{ .slots = 0, .bit = true, .refused = false },
         .{ .slots = 2, .refused = true },
         .{ .slots = 2, .bit = true, .rope_dims = 8, .refused = true },
         .{ .slots = 2, .bit = true, .refused = false },

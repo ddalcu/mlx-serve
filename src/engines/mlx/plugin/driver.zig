@@ -1573,7 +1573,7 @@ fn forwardDistTensor(
     defer if (media.ctx != null) {
         _ = mlx.mlx_array_free(media);
     };
-    if (peer.tensor_slots != 0 and f.media.ctx != null) {
+    if (f.media.ctx != null) {
         if (!config.caps().tensor_media) return error.PluginForwardUnsupported;
         // A slot keeps its request's rows through decode, where no token takes one.
         if (f.prefill) media = try stepMediaRows(config, toks, .{ .ctx = f.media.ctx }, f.media_offset, s);

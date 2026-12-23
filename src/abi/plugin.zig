@@ -182,8 +182,8 @@ pub const Caps = packed struct(u64) {
     /// With `dflash_policy`: verify cost scales flatly with row count (~1.0x..1.7x across 1..16 rows for dense trunk +
     /// narrow MXFP4 MoE vs GLM's ~1.0x..3.9x), so EVICT prices rows with the flat verify ladder (`VerifyLadder.nemochonk`).
     dflash_flat_verify: bool = false,
-    /// With `tensor_batched`, take a prompt step's encoded media rows on every tensor rank (see `DistHooks`). Without it
-    /// the host refuses media for a `ModelTable.dist` plugin on a tensor group.
+    /// Take a prompt step's encoded media rows on every tensor rank (see `DistHooks`). Without it the host refuses media
+    /// for a `ModelTable.dist` plugin on a tensor group.
     tensor_media: bool = false,
     _: u22 = 0,
 };

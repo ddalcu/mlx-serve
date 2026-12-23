@@ -678,6 +678,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
             .dflash_policy = true,
             .dflash_flat_verify = true,
             .images = c.vision != null,
+            .tensor_media = c.vision != null,
             .prompt_last_row = true,
         },
         .placeholder_ids = .{
@@ -874,7 +875,7 @@ test "nemochonk config: real Nano 95B-A7B params.json parses all 72 sublayers in
     try testing.expectEqual(abi.EffortVocab.mistral, p.chat.effort_vocab);
     try testing.expectEqual(@as(f32, 0.005), p.shell.gen.min_p);
 
-    try testing.expect(p.caps.images);
+    try testing.expect(p.caps.images and p.caps.tensor_media);
     try testing.expect(p.caps.prompt_last_row);
     try testing.expectEqual(@as(u32, 10), p.placeholder_ids.image);
     const v = c.vision.?;
@@ -947,7 +948,7 @@ test "nemochonk config: Flash 422B-A24B options (residual_in_fp32, logit bias sp
     try testing.expect(parseJson(flash_ok, true, &p).isOk());
     defer freeParsed(&p);
     const c = of(&p);
-    try testing.expect(!p.caps.images);
+    try testing.expect(!p.caps.images and !p.caps.tensor_media);
     try testing.expect(c.vision == null);
     try testing.expect(c.mtp == null);
     try testing.expectEqual(abi.MtpLayout.none, p.spec.mtp_layout);
