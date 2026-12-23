@@ -2410,7 +2410,8 @@ pub fn tensorPrefixCapable(xfm: *const Transformer) bool {
 
 pub fn auxEnabled(xfm: *const Transformer) bool {
     const b = auxBinding(xfm) orelse return false;
-    if (tensorPeer(xfm)) |p| return p.mirror_prefix;
+    // With batched slots rank zero keeps its own prompt hook. It has no cache there (`shouldUseInstance`).
+    if (tensorPeer(xfm)) |p| if (p.tensor_slots == 0) return p.mirror_prefix;
     return b.hooks.enabled(b.model);
 }
 
@@ -2981,6 +2982,11 @@ test "tensor prefix requires worker agreement before binding" {
     peer.remotes[2].prefix_capable = true;
     peer.mirror_prefix = peer.workersSupportPrefix();
     try std.testing.expect(cache.HotPrefixCache.shouldUseInstance(&x.config, false, &x));
+    try std.testing.expect(cache.ModuleBinding.init(&x).?.peer == &peer);
+    peer.tensor_slots = 2;
+    peer.mirror_prefix = peer.workersSupportPrefix();
+    try std.testing.expect(cache.ModuleBinding.init(&x).?.peer == null);
+    try std.testing.expect(!cache.HotPrefixCache.shouldUseInstance(&x.config, false, &x));
     bound.dist_peer = null;
     try std.testing.expectEqual(2, resumePrompt(&x, &ctx, &fake.ids, null).?);
     try std.testing.expect(nativeDrafter(&x) != null);

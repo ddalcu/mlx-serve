@@ -262,7 +262,8 @@ pub const ModuleBinding = struct {
     pub fn init(xfm: *const transformer_mod.Transformer) ?ModuleBinding {
         const aux = plugin_driver.auxBinding(xfm) orelse return null;
         if (!plugin_driver.auxEnabled(xfm)) return null;
-        return .{ .xfm = xfm, .aux = aux, .peer = plugin_driver.tensorPeer(xfm) };
+        const peer = plugin_driver.tensorPeer(xfm);
+        return .{ .xfm = xfm, .aux = aux, .peer = if (peer) |p| (if (p.mirror_prefix) p else null) else null };
     }
 
     pub fn forVariant(xfm: *const transformer_mod.Transformer, variant: u64) ?ModuleBinding {
@@ -1218,7 +1219,7 @@ pub const HotPrefixCache = struct {
     /// commit/restore functions; their disk tier, if any, is a module tier (`DiskTier.initWithModule`).
     pub fn shouldUseInstance(config: *const model_mod.ModelConfig, enable_ssm_checkpoints: bool, xfm: *const transformer_mod.Transformer) bool {
         // A lockstep worker can restore only its own module snapshot, never rank zero's KV.
-        if (plugin_driver.tensorPeer(xfm) != null) return ModuleBinding.init(xfm) != null;
+        if (plugin_driver.tensorPeer(xfm)) |p| return p.mirror_prefix;
         if (plugin_driver.auxBinding(xfm) != null) {
             if (config.dist_span != null) return false;
             // The plugin's eligibility hook also excludes paired and streamed loaded instances.

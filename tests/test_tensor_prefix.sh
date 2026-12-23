@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # bash tests/test_tensor_prefix.sh http://127.0.0.1:11234 [model]
-# Running --dist tensor group with an AuxHooks plugin, RAM enabled and --prefix-cache-entries >= 2.
+# Running --dist tensor group with an AuxHooks plugin without batched slots, RAM enabled and --prefix-cache-entries >= 2.
 set -euo pipefail
 url=${1:?pass the running server URL}
 model=${2:-}
