@@ -1008,7 +1008,9 @@ test "deepseek_v41 served: restored state is discarded once when only cold prefi
     try testing.expect(std.mem.indexOf(u8, text, "dropped for admission; prefilling 8 tokens cold") != null);
     try testing.expectEqual(@as(u32, 0), next.cached_tokens);
     try testing.expectEqual(@as(usize, prompt.len), next.cache.step);
-    try testing.expect(Guard.calls <= 7);
+    // Billing the move is one more ask before the cold one.
+    try testing.expect(std.mem.indexOf(u8, text, "took its entry over") == null);
+    try testing.expect(Guard.calls <= 8);
     try testing.expectEqual(@as(usize, 0), h.entry.prefix_cache.?.entries.items.len);
     commit_request.commitSlotIfApplicable(&h.sch, next);
     finish_request.releasePluginSlot(next);
@@ -1017,9 +1019,96 @@ test "deepseek_v41 served: restored state is discarded once when only cold prefi
     const refused = try h.newSlot(&prompt);
     defer refused.deinit();
     try testing.expectError(error.PrefillDoesNotFit, prefill_request.runPrefill(&h.sch, refused));
-    try testing.expect(Guard.calls <= 6);
+    try testing.expect(Guard.calls <= 7);
     try testing.expectEqual(@as(usize, 0), refused.cache.step);
     finish_request.releasePluginSlot(refused);
+}
+
+test "deepseek_v41 served: a restore that fits only by taking its entry over is served warm" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, try fixture.v41Files(arena.allocator(), 7), "");
+    defer p.close();
+    const h = try Requests.open(p);
+    defer h.close();
+    const prompt = [_]u32{ 3, 17, 42, 9, 7, 25, 1, 60 };
+    const first = try h.prefill(&prompt);
+    defer first.deinit();
+    commit_request.commitSlotIfApplicable(&h.sch, first);
+    finish_request.releasePluginSlot(first);
+    const cold_step = first.cache.step;
+    const Guard = struct {
+        /// Admits only a warm bill whose rows the slot owns and whose prompt fits the buffers they hold.
+        fn fits(_: *const model.ModelConfig, seq: usize, _: u32, _: KVQuantConfig, n: u64, cap: u64, donate: bool, _: bool) bool {
+            return n > 0 and donate and seq <= cap;
+        }
+    };
+    const old = scheduler.prefill_admission_fits;
+    defer scheduler.prefill_admission_fits = old;
+    scheduler.prefill_admission_fits = &Guard.fits;
+    const next = try h.prefill(&prompt);
+    defer next.deinit();
+    try testing.expectEqual(@as(u32, prompt.len - 1), next.cached_tokens);
+    try testing.expectEqual(cold_step, next.cache.step);
+    // The entry it moved is gone, so its bytes are billed once, to the slot.
+    try testing.expectEqual(@as(usize, 0), h.entry.prefix_cache.?.entries.items.len);
+    try testing.expectEqual(@as(u64, 0), h.entry.prefix_cache.?.current_kv_bytes);
+    commit_request.commitSlotIfApplicable(&h.sch, next);
+    finish_request.releasePluginSlot(next);
+}
+
+test "deepseek_v41 served: a disk restore refused for admission never takes another request's entry over" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, try fixture.v41Files(arena.allocator(), 7), "");
+    defer p.close();
+    const h = try Requests.open(p);
+    defer h.close();
+    try h.attachDisk(p);
+    const prompt = diskPrompt();
+    _ = try h.seedDisk(&prompt);
+    const hc = h.entry.prefix_cache.?;
+    // Another conversation of the same length, written to disk and still in RAM.
+    var other: [513]u32 = undefined;
+    for (&other, 0..) |*id, i| id.* = @intCast(5 + i % 70);
+    // Extended by a few rows from a shorter turn, so its buffers hold room past the prompt.
+    for ([_][]const u32{ other[0..505], &other }) |turn| {
+        const seed = try h.prefill(turn);
+        defer seed.deinit();
+        commit_request.commitSlotIfApplicable(&h.sch, seed);
+        finish_request.releasePluginSlot(seed);
+        try h.finishDisk();
+    }
+    // A RAM restore of it that never commits leaves its restore marker behind.
+    const visit = try h.prefill(&other);
+    defer visit.deinit();
+    try testing.expectEqual(@as(u32, 512), visit.cached_tokens);
+    finish_request.releasePluginSlot(visit);
+    try testing.expect(hc.restoredModuleCapacity(prefix_cache.ModuleBinding.init(&p.xfm).?, 512) != null);
+    const Guard = struct {
+        /// Refuses only a shared warm bill, as the reported turn's was.
+        fn fits(_: *const model.ModelConfig, _: usize, _: u32, _: KVQuantConfig, n: u64, _: u64, donate: bool, _: bool) bool {
+            return n == 0 or donate;
+        }
+    };
+    const old = scheduler.prefill_admission_fits;
+    defer scheduler.prefill_admission_fits = old;
+    scheduler.prefill_admission_fits = &Guard.fits;
+    var root_buf: [512]u8 = undefined;
+    var log_buf: [600]u8 = undefined;
+    const root = root_buf[0..try p.tmp.dir.realPath(h.sch.io, &root_buf)];
+    try log.openFile(try std.fmt.bufPrint(&log_buf, "{s}/move.log", .{root}), 0);
+    defer log.closeFile();
+    const next = try h.prefill(&prompt);
+    defer next.deinit();
+    const text = try p.tmp.dir.readFileAlloc(testing.io, "move.log", testing.allocator, .limited(1 << 16));
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "source=disk") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "took its entry over") == null);
+    try testing.expectEqual(@as(u32, 0), next.cached_tokens);
+    finish_request.releasePluginSlot(next);
 }
 
 test "deepseek_v41 served: two models retain separate histories even with a foreign current-cache view" {

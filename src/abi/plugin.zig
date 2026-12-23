@@ -1114,6 +1114,9 @@ pub const AuxSnapshotInfo = extern struct {
     n: u64 = 0,
     ids: Span(u32) = .{},
     prefix_key: u64 = 0,
+    /// Tokens the snapshot's buffers hold before an append regrows them; 0 when the plugin does not say. A state
+    /// restored from it and left the sole owner appends in place up to here.
+    capacity: u64 = 0,
 };
 
 /// A named array reference. Export transfers the reference to the caller; import borrows it and the name.

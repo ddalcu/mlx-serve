@@ -7394,6 +7394,20 @@ pub const Snap = struct {
 
     const LSnap = struct { win: A, comp: ?Rows, idx_k: ?Rows, pend_kv: A, pend_gate: A };
 
+    /// Tokens its compressed rows hold before an append regrows them; 0 for a slice, whose restore rebuilds them.
+    pub fn capacity(self: *const Snap, m: *const Dsv41Model) usize {
+        if (!self.whole) return 0;
+        var cap: usize = std.math.maxInt(usize);
+        for (self.layers, 0..) |l, li| {
+            const r = m.ratio(li);
+            if (r == 0) continue;
+            for ([_]?Rows{ l.comp, l.idx_k }) |rows| if (rows) |rw| {
+                cap = @min(cap, rw.cap * r);
+            };
+        }
+        return if (cap == std.math.maxInt(usize)) 0 else cap;
+    }
+
     pub fn deinit(self: *Snap, gpa: std.mem.Allocator) void {
         for (self.layers) |*l| {
             for ([_]A{ l.win, l.pend_kv, l.pend_gate }) |a| if (a.ctx != null) {

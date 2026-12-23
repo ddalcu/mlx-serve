@@ -60,6 +60,8 @@ fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, n: us
 
 fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding) !usize {
     const id = plugin_settle.slotId(slot.model.transformer.?.plugin.?, &slot.ctx);
+    // Only a RAM restore names its entry; a disk restore or a miss must not inherit the previous request's.
+    if (slot.prefix_cache) |hc| hc.last_restored_used = null;
     var selected = modulePromptMatch(slot, binding, true);
     var n = if (selected) |match| restoreModuleMatch(sch, slot, binding, match, id) else 0;
     // The plugin holds no such cut: what an entry restores whole.
@@ -294,6 +296,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     var hot_matched: u32 = 0;
     // Are the restored rows the slot's own? A RAM checkout or a disk restore both credit them.
     var hot_checked_out: bool = false;
+    // Past 0, the restored module state took its entry over and holds this many tokens before it regrows.
+    var moved_capacity: u64 = 0;
     // The DFlash assistant's context rides the prefix cache: a restore
     // forwards no trunk layers, so without it the assistant starts every
     // reused turn blind and drafts against nothing. Measured on Muse 4-bit,
@@ -507,6 +511,20 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 // What the allocator returned, not what the cache was billed for.
                 evicted_live_bytes = report.bytes;
                 fits = report.admitted;
+                // A shared module restore is billed a whole second copy; taking its entry over moves it instead.
+                // Billed before the entry goes (the pass above left nothing else to evict): while the slot shares
+                // it, dropping it frees nothing.
+                if (!fits and hot_matched > 0) if (module_binding) |binding| if (slot.prefix_cache.?.restoredModuleCapacity(binding, hot_matched)) |cap| if (cap >= slot.full_prompt.len) {
+                    probe.warm_capacity = cap;
+                    probe.warm_will_donate = true;
+                    fits = Probe.call(&probe);
+                    if (fits) fits = slot.prefix_cache.?.moveRestoredModule(binding, hot_matched);
+                    if (fits) {
+                        log.info("[hot-cache] module restore of {d} tokens took its entry over for admission (capacity {d})\n", .{ hot_matched, cap });
+                        moved_capacity = cap;
+                        publishHotCacheResidency(sch);
+                    }
+                };
                 if (!fits and hot_matched > 0) if (module_binding) |binding| {
                     log.info("[hot-cache] module restore of {d} tokens dropped for admission; prefilling {d} tokens cold\n", .{ hot_matched, slot.full_prompt.len });
                     // The live state pins the buffers it shares with its entry. Drop it once.
@@ -557,8 +575,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             slot.max_tokens,
             slot.cache.config,
             hot_matched,
-            if (will_split) @max(slot.cache.residentCapacityTokens(), slot.full_prompt.len) else slot.cache.residentCapacityTokens(),
-            hot_checked_out or will_split,
+            if (moved_capacity > 0) moved_capacity else if (will_split) @max(slot.cache.residentCapacityTokens(), slot.full_prompt.len) else slot.cache.residentCapacityTokens(),
+            moved_capacity > 0 or hot_checked_out or will_split,
             slot.enable_mtp,
         );
         const decision = postEvictionPrefillChunk(admitted_prefill_chunk, reasked);
