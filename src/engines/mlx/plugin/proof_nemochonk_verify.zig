@@ -1,11 +1,12 @@
-//! Prompt lookup on a NemoChonk tensor group: rank zero's generator against the workers' own step handler, every rank a
-//! thread of this process over `MockGroup` sums.
+//! Prompt lookup and the MTP head on a NemoChonk tensor group: rank zero's generator against the workers' own step
+//! handler, every rank a thread of this process over `MockGroup` sums.
 
 const std = @import("std");
 const testing = std.testing;
 const abi = @import("../../../abi/plugin.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const dist = @import("../cluster/distributed.zig");
+const tensor_head = @import("../cluster/tensor_head.zig");
 const wire = @import("../../../sdk/util/wire.zig");
 const parity = @import("../../../sdk/testing/parity.zig");
 const MockGroup = @import("../../../sdk/bases/tp_test.zig").MockGroup;
@@ -18,6 +19,9 @@ const ModelConfig = @import("../../../sdk/config/model.zig").ModelConfig;
 const Generator = @import("../generate/generator.zig").Generator;
 const driver = @import("driver.zig");
 const settle = @import("settle.zig");
+const head = @import("head.zig");
+const depth_bounds = @import("../spec/mtp_depth_bounds.zig");
+const trace = @import("../spec/mtp/trace.zig");
 
 const vocab = 64;
 const max_ranks = 4;
@@ -33,6 +37,9 @@ const Cluster = struct {
 
     arena: std.heap.ArenaAllocator,
     tmp: testing.TmpDir,
+    dir: []const u8,
+    /// The pack has an MTP head and every rank loads its part of it.
+    heads: bool,
     s: mlx.mlx_stream,
     gpu: bool,
     n: u32,
@@ -43,17 +50,21 @@ const Cluster = struct {
     /// Rank zero's messages to every worker. `MockGroup` runs one rank at a time, so no worker outruns them.
     steps: std.ArrayList(Step),
     failure: ?anyerror,
+    /// Rows a worker's head history held at the end of the last run.
+    head_rows: usize,
 
     /// `n` ranks, or for 1 the whole model without a group.
-    fn open(self: *Cluster, n: u32, comptime format: plugin.FixtureFormat, gpu: bool) !void {
+    fn open(self: *Cluster, n: u32, comptime format: plugin.FixtureFormat, gpu: bool, heads: bool) !void {
         self.arena = .init(testing.allocator);
         errdefer self.arena.deinit();
         const a = self.arena.allocator();
         self.tmp = testing.tmpDir(.{});
         errdefer self.tmp.cleanup();
-        const fx = try plugin.fixtureWith(a, 1, format);
+        const fx = if (heads) try plugin.fixtureMtp(a, format, .hits) else try plugin.fixtureWith(a, 1, format);
         for (fx.files) |f| try self.tmp.dir.writeFile(testing.io, .{ .sub_path = f.name, .data = f.bytes });
         const dir = try self.tmp.dir.realPathFileAlloc(testing.io, ".", a);
+        self.dir = dir;
+        self.heads = heads;
         self.s = stream(gpu);
         self.gpu = gpu;
         self.n = n;
@@ -113,6 +124,9 @@ const Cluster = struct {
             _ = mlx.mlx_stream_free(m.s);
             m.s = saved;
         }
+        var h = try tensor_head.Worker.load(testing.io, testing.allocator, r.xfm.plugin.?, &r.cfg.plugin.?.parsed, self.dir, m.s);
+        defer if (h) |*x| x.deinit();
+        if ((h != null) != self.heads) return error.TestUnexpectedHead;
         var w: dist.TensorWorker = .{
             .allocator = testing.allocator,
             .config = &r.cfg,
@@ -120,16 +134,19 @@ const Cluster = struct {
             .s = m.s,
             .base = .{ .kv = &r.xfm.cache, .ssm = r.xfm.ssm_entries orelse &.{} },
             .limit = 0,
+            .head = if (h) |*x| x else null,
         };
         defer w.deinit();
         var at: usize = 0;
         while (self.steps.items[at].msg[0] != wire.OP_RELEASE) : (at += 1) try w.handle(self.steps.items[at].msg, self.steps.items[at].body);
+        if (h) |*x| _ = @atomicRmw(usize, &self.head_rows, .Max, x.ref.kv.seqLen(0), .monotonic);
     }
 
     /// Runs `ctx.play(rank zero)` with every worker serving its steps.
     fn run(self: *Cluster, ctx: anytype) !void {
         self.steps = .empty;
         self.failure = null;
+        self.head_rows = 0;
         self.group.resetStep();
         self.peer = .{
             .link = .{ .group = undefined, .rank = 0, .size = self.n },
@@ -137,6 +154,7 @@ const Cluster = struct {
             .model = "test",
             .split = null,
             .ready = true,
+            .head_steps = self.heads,
             .split_link = .{ .ctx = self, .rank = 0, .size = self.n, .vt = &.{ .send_op = send, .send_now = put, .recv_op = undefined, .recv_now = undefined } },
         };
         const xfm = &self.ranks[0].xfm;
@@ -247,7 +265,7 @@ const Accept = struct {
 /// The worst relative error of a verify's kept rows and the two tokens after them against plain decode, on `n` ranks.
 fn worstError(n: u32, comptime format: plugin.FixtureFormat, gpu: bool) !f64 {
     var c: Cluster = undefined;
-    try c.open(n, format, gpu);
+    try c.open(n, format, gpu, false);
     defer c.close();
     var worst: f64 = 0;
     for (1..Accept.draft.len + 1) |kept| {
@@ -330,7 +348,7 @@ const Twice = struct {
 test "nemochonk tensor: greedy tokens copied from the prompt equal plain decode" {
     for ([_]u32{ 2, 4 }) |n| {
         var c: Cluster = undefined;
-        try c.open(n, .mxfp4, false);
+        try c.open(n, .mxfp4, false, false);
         defer c.close();
         const a = c.arena.allocator();
         var plain: Greedy = .{ .a = a };
@@ -370,7 +388,7 @@ const BadRewind = struct {
 
 test "nemochonk tensor: a worker refuses to go back over a plain step or a whole verify" {
     var c: Cluster = undefined;
-    try c.open(2, .mxfp4, false);
+    try c.open(2, .mxfp4, false, false);
     defer c.close();
     for ([_]BadRewind{
         .{ .a = c.arena.allocator(), .rows = 1, .verify = false, .dropped = 1 },
@@ -379,4 +397,223 @@ test "nemochonk tensor: a worker refuses to go back over a plain step or a whole
         var ctx = bad;
         try testing.expectError(error.DistPeerDiverged, c.run(&ctx));
     }
+}
+
+/// What rank zero's generator asks the model to check, in order: each round's pending token and its drafts.
+const checked = struct {
+    var rows: [512]i32 = undefined;
+    var len: usize = 0;
+
+    const table = blk: {
+        var t = plugin.table;
+        t.forward = forward;
+        break :blk t;
+    };
+
+    fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+        if (f.mode == .verify) note(f) catch |e| return abi.Verdict.named(.failed, @errorName(e));
+        return plugin.table.forward(m, f, out);
+    }
+
+    fn note(f: *const abi.Forward) !void {
+        if (f.ids.ctx == null) {
+            for (f.tokens.slice(), rows[len..][0..f.tokens.len]) |id, *r| r.* = @intCast(id);
+            len += f.tokens.len;
+            return;
+        }
+        const s = mlx.mlx_default_cpu_stream_new();
+        defer _ = mlx.mlx_stream_free(s);
+        var x = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x);
+        try mlx.check(mlx.mlx_astype(&x, .{ .ctx = f.ids.ctx }, .int32, s));
+        try mlx.check(mlx.mlx_array_eval(x));
+        const n = mlx.mlx_array_size(x);
+        @memcpy(rows[len..][0..n], mlx.mlx_array_data_int32(x).?[0..n]);
+        len += n;
+    }
+};
+
+const MtpGreedy = struct {
+    /// What the trunk runs without the head in the middle of the reply.
+    const Gap = enum { none, plain, forced };
+
+    a: std.mem.Allocator,
+    dir: []const u8,
+    mtp: bool = true,
+    gap: Gap = .none,
+    /// Drafts built at a round's end take the pending history with them. Without them a gap finds it pending.
+    early: bool = true,
+    out: []u32,
+    accepted: std.ArrayList(u32) = .empty,
+    /// Drafts kept after the gap.
+    resumed: u32 = 0,
+    checks: []const i32 = &.{},
+
+    fn play(self: *MtpGreedy, xfm: *Transformer) !void {
+        checked.len = 0;
+        xfm.plugin.?.table = &checked.table;
+        defer xfm.plugin.?.table = &plugin.table;
+        defer self.checks = self.a.dupe(i32, checked.rows[0..checked.len]) catch &.{};
+        const h = if (self.mtp) head.load(testing.io, testing.allocator, xfm, self.dir) orelse return error.TestHeadNotLoaded else null;
+        defer if (h) |x| head.destroy(x, testing.allocator);
+        var live: Live = undefined;
+        try live.open(xfm);
+        defer live.close();
+        var tok: @import("../../../sdk/tokenizer/tokenizer.zig").Tokenizer = undefined; // only token ids enter the generator
+        var gen = try Generator.initWithOptions(testing.io, self.a, xfm, &tok, &Greedy.prompt, @intCast(self.out.len), .{ .temperature = 0 }, &.{}, .{
+            .ctx = live.ctx,
+            .mtp_enabled = self.mtp,
+            .mtp = if (h) |x| .{ .plugin = x } else null,
+            .model_has_mtp = self.mtp,
+            .mtp_depth = 3,
+        });
+        defer gen.deinit(self.a);
+        trace.mtp_predraft_override = self.early;
+        defer trace.mtp_predraft_override = null;
+        var n: usize = 0;
+        var gap = self.gap;
+        while (n < self.out.len) {
+            if (gap != .none and n >= 12) {
+                if (gap == .plain) gen.mtp_serial_left = 4 else {
+                    const r = try gen.commitForcedTokens(self.a, &.{ 62, 12, 28 });
+                    @memcpy(self.out[n..][0..r.emitted.len], r.emitted);
+                    n += r.emitted.len;
+                    try testing.expect(try gen.mtpResumeAfterForced(self.a));
+                }
+                gap = .none;
+            }
+            if (!self.mtp) {
+                self.out[n] = (try gen.next(self.a)) orelse break;
+                n += 1;
+                continue;
+            }
+            const r = (try gen.nextMtp(self.a)) orelse break;
+            @memcpy(self.out[n..][0..r.tokens.len], r.tokens);
+            n += r.tokens.len;
+            try self.accepted.append(self.a, r.accepted_tokens);
+            if (gap != self.gap) self.resumed += r.accepted_tokens;
+        }
+        try testing.expectEqual(self.out.len, n);
+    }
+};
+
+/// Requests one after the other on the same workers.
+const InTurn = struct {
+    requests: [7]MtpGreedy,
+
+    fn init(a: std.mem.Allocator, dir: []const u8, tokens: usize) !InTurn {
+        const drafted: MtpGreedy = .{ .a = a, .dir = dir, .out = &.{} };
+        var t: InTurn = .{ .requests = @splat(drafted) };
+        for (&t.requests) |*r| r.out = try a.alloc(u32, tokens);
+        for (t.requests[1..5], 0..) |*r, i| {
+            r.gap = if (i < 2) .plain else .forced;
+            r.early = i % 2 == 0;
+        }
+        t.requests[6].mtp = false;
+        return t;
+    }
+
+    fn play(self: *InTurn, xfm: *Transformer) !void {
+        for (&self.requests) |*r| try r.play(xfm);
+    }
+};
+
+fn mtpGreedy(comptime format: plugin.FixtureFormat, gpu: bool) !void {
+    // Without a pinned depth a round drafts as many as the measured times favour.
+    depth_bounds.active = .{ .min = 3, .max = 3 };
+    defer depth_bounds.active = .{};
+    // On Metal a verify rounds unlike single steps, on one Mac too, and the pack's 29th token is a near tie.
+    const tokens: usize = if (gpu) 28 else 48;
+    var one: Cluster = undefined;
+    try one.open(1, format, gpu, true);
+    defer one.close();
+    var alone: InTurn = try .init(one.arena.allocator(), one.dir, tokens);
+    try one.run(&alone);
+    // Some rounds keep a draft, so the head's history grows by one row and by more.
+    for (alone.requests[0..6]) |r| try testing.expect(std.mem.findNone(u32, r.accepted.items, &.{0}) != null);
+    for ([_]u32{ 2, 4 }) |n| {
+        var c: Cluster = undefined;
+        try c.open(n, format, gpu, true);
+        defer c.close();
+        var ranks: InTurn = try .init(c.arena.allocator(), c.dir, tokens);
+        try c.run(&ranks);
+        const plain = ranks.requests[6];
+        for (&ranks.requests, &alone.requests, 0..) |*r, *whole, i| {
+            errdefer std.debug.print("{d} ranks, request {d}: gap {t}, early drafts {}\n", .{ n, i, r.gap, r.early });
+            try testing.expectEqualSlices(u32, if (r.gap == .forced) whole.out else plain.out, r.out);
+            if (r.gap != .none) try testing.expect(r.resumed > 0);
+            // A rank that read other hidden rows would still emit the right tokens, from other drafts. A group drops the
+            // history pending at forced tokens, so its drafts after them differ.
+            if (r.gap != .forced or r.early) try testing.expectEqualSlices(i32, whole.checks, r.checks);
+        }
+        // The last request drafts nothing, and the workers hold none of the earlier ones' history.
+        try testing.expectEqual(0, c.head_rows);
+    }
+}
+
+/// A prompt, then a step that fails on rank zero after the workers entered it.
+const Failing = struct {
+    a: std.mem.Allocator,
+
+    const table = blk: {
+        var t = plugin.table;
+        t.forward = refuse;
+        break :blk t;
+    };
+
+    fn refuse(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+        return .refuse(.failed, "a planted failure");
+    }
+
+    fn play(self: *Failing, xfm: *Transformer) !void {
+        var live: Live = undefined;
+        try live.open(xfm);
+        defer live.close();
+        _ = try live.forward(self.a, &.{ 3, 17, 5 }, false);
+        xfm.plugin.?.table = &table;
+        defer xfm.plugin.?.table = &plugin.table;
+        _ = try live.forward(self.a, &.{25}, false);
+    }
+};
+
+/// Loads the head of a pack that ships none, on rank zero of a group planned to draft.
+const Headless = struct {
+    c: *Cluster,
+
+    fn play(self: *Headless, xfm: *Transformer) !void {
+        self.c.peer.head_steps = true;
+        if (head.load(testing.io, testing.allocator, xfm, self.c.dir)) |h| {
+            head.destroy(h, testing.allocator);
+            return error.TestUnexpectedHead;
+        }
+        try testing.expect(!self.c.peer.head_steps);
+    }
+};
+
+test "nemochonk tensor: a group whose pack ships no head drafts nothing" {
+    var c: Cluster = undefined;
+    try c.open(2, .mxfp4, false, false);
+    defer c.close();
+    var ctx: Headless = .{ .c = &c };
+    try c.run(&ctx);
+}
+
+test "nemochonk tensor: a step that fails on rank zero ends a group that drafts" {
+    for ([_]bool{ true, false }) |drafts| {
+        var c: Cluster = undefined;
+        try c.open(2, .mxfp4, false, drafts);
+        defer c.close();
+        var bad: Failing = .{ .a = c.arena.allocator() };
+        if (c.run(&bad)) |_| return error.TestStepDidNotFail else |_| {}
+        try testing.expectEqual(drafts, c.peer.failed);
+    }
+}
+
+test "nemochonk tensor: the split MTP head drafts what the whole one drafts, and the reply equals plain decode" {
+    try mtpGreedy(.mxfp4, false);
+}
+
+test "nemochonk tensor: Metal, the split MTP head drafts what the whole one drafts, and the reply equals plain decode" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    try mtpGreedy(.mxfp4, true);
 }

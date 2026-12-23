@@ -175,7 +175,8 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `dflash_flat_verify` | `bool` | `false` | With `dflash_policy`: verify cost scales flatly with row count (~1.0x..1.7x across 1..16 rows for dense trunk + narrow MXFP4 MoE vs GLM's ~1.0x..3.9x), so EVICT prices rows with the flat verify ladder (`VerifyLadder.nemochonk`). |
 | `tensor_media` | `bool` | `false` | Take a prompt step's encoded media rows on every tensor rank (see `DistHooks`). Without it the host refuses media for a `ModelTable.dist` plugin on a tensor group. |
 | `tensor_follows_verify` | `bool` | `false` | On a tensor group with one live request, rank zero may check drafts with `Mode.verify`. Its next position tells each worker how many of the first rows stay, at least one: the host cuts the worker's KV and restores its recurrent state from `StateSlot.state_seq` and `.conv_input`, so every recurrent layer files both. |
-| `_` | `u21` | `0` |  |
+| `tensor_drafts` | `bool` | `false` | Every drafter this load can use runs on every rank of a tensor group: a rank loads its own part of it and takes rank zero's draft steps in order. The host binds no sidecar drafter there. |
+| `_` | `u20` | `0` |  |
 
 ### `ThinkingDefault` (enum(u8))
 

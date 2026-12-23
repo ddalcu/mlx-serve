@@ -342,6 +342,8 @@ pub const TrunkWeights = struct {
     /// Kept in stored `[V, H]` layout (dense or MLX quantized); `lm_head_t` holds `[H, V]` for dense matmul.
     lm_head: Linear = .{},
     lm_head_tied: bool = false,
+    /// Rank zero's whole head beside its slice of it: the engine reads the MTP head's drafts through this one.
+    draft_head: Linear = .{},
     /// Activation dtype inferred from `embed_tokens` / `norm.weight` (bf16 on real packs, f32 on synthetic tests).
     act_dtype: mlx.mlx_dtype = .bfloat16,
     /// Bytes this load holds fewer than the pack's shards: what compaction dropped.
@@ -354,6 +356,7 @@ pub const TrunkWeights = struct {
         self.final_read.deinit();
         if (self.final_norm.ctx != null) _ = mlx.mlx_array_free(self.final_norm);
         if (!self.lm_head_tied) self.lm_head.deinit();
+        self.draft_head.deinit();
         self.* = .{};
     }
 };
@@ -627,7 +630,7 @@ pub const Reader = struct {
         a.* = view;
     }
 
-    fn sliceFfn(self: *const Reader, w: *DenseFfnWeights, width: u32) !void {
+    pub fn sliceFfn(self: *const Reader, w: *DenseFfnWeights, width: u32) !void {
         if (!self.rank.active()) return;
         try self.sliceDense(&w.w1.w, .rows, self.cfg.hidden_size, width);
         try self.sliceDense(&w.w2.w, .cols, width, self.cfg.hidden_size);
@@ -1013,6 +1016,7 @@ pub fn loadTrunk(ctx: *const abi.LoadCtx, cfg: *const config.Config, rank: Rank)
         if (rank.active()) {
             const shape = mlx.getShape(tw.lm_head.w);
             if (shape.len != 2 or shape[0] != cfg.vocab_size or shape[1] != cfg.hidden_size) return error.DistBadShape;
+            if (rank.rank == 0 and config.rankHead(ctx.parsed)) try mlx.check(mlx.mlx_array_set(&tw.draft_head.w, tw.lm_head.w));
             try r.sliceAxis(&tw.lm_head.w, 0);
         }
     } else if (cfg.tie_word_embeddings) {
