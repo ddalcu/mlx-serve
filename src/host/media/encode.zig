@@ -261,6 +261,7 @@ pub fn prepareMultimodalItems(allocator: std.mem.Allocator, lm: *LoadedModel, co
 /// The error response for a failed `prepareMultimodalPrompt`.
 pub fn multimodalFailure(err: anyerror) struct { status: []const u8, code: u16, kind: []const u8, message: []const u8 } {
     if (err == error.VideoUnsupported) return .{ .status = "400 Bad Request", .code = 400, .kind = "invalid_request_error", .message = "video input is not supported by this model's loaded vision tower" };
+    if (err == error.DistTensorMediaUnsupported) return .{ .status = "400 Bad Request", .code = 400, .kind = "invalid_request_error", .message = "this model takes no image, video or audio input on a tensor group; run it on one machine" };
     if (err == error.MediaPlaceholderMismatch) return .{ .status = "400 Bad Request", .code = 400, .kind = "invalid_request_error", .message = MEDIA_PLACEHOLDER_REJECT };
     return .{ .status = "500 Internal Server Error", .code = 500, .kind = "server_error", .message = "media encoding failed" };
 }
@@ -403,4 +404,11 @@ test "parseAudioContent decodes base64 float32 PCM and rejects bad lengths" {
 
     // 6 decoded bytes is not a whole number of float32s → rejected.
     try testing.expect(parseAudioContent(testing.allocator, "AAAAAAAA") == null);
+}
+
+test "a tensor group's media refusal reaches the client as a named 400" {
+    const failure = multimodalFailure(@import("../../sdk/util/err_name.zig").toError("DistTensorMediaUnsupported"));
+    try testing.expectEqual(@as(u16, 400), failure.code);
+    try testing.expectEqualStrings("invalid_request_error", failure.kind);
+    try testing.expect(std.mem.indexOf(u8, failure.message, "tensor group") != null);
 }

@@ -14,6 +14,7 @@ pub const Known = error{
     GpuContextLost,
     GpuTimeout,
     InsufficientMemory,
+    DistTensorMediaUnsupported,
     DistWorkerNotJoined,
     LoadFailed,
     NoDefaultModel,
