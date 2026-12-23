@@ -21,12 +21,31 @@ const Conn = server_mod.Conn;
 
 /// Serves `route` on `e`'s table; the response (or nothing, when the client left) is written to `conn`.
 pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *Engine, route: gen.GenRoute, model_id: []const u8) !void {
+    return advance(allocator, conn, body, e, route, model_id, null);
+}
+
+pub const Live = struct {
+    state: ?*anyopaque = null,
+    job: Job = undefined,
+};
+
+pub fn canTick(a: std.mem.Allocator, body: []const u8, e: *Engine) bool {
     const t = e.table;
+    // CUDA fixes the memory limit for one request before the first tick.
+    return e.caps.pcm_stream and !mlx.cudaAvailable() and t.size >= @sizeOf(abi.MediaTable) and t.pcm_tick != null and
+        t.set_loras == null and sse.bodyWantsTrue(body, "stream") and wantsPcm(a, body);
+}
+
+pub fn advance(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *Engine, route: gen.GenRoute, model_id: []const u8, stream: ?*Live) !void {
+    const t = e.table;
+    // Even a disconnected stream must resume once for the plugin to free its state.
+    if (stream) |s| if (s.state != null) return tick(s, e, conn, model_id);
     // A job that waited in the queue may have lost its client already: it never reaches the GPU.
     if (conn.peerClosed()) return logLeft(t, " before the job started");
     if (routeHint(e, route)) |hint| return gen.sendError(conn, 400, hint);
     const pcm = route == .speech and wantsPcm(allocator, body);
-    if (pcm and sse.bodyWantsTrue(body, "stream")) return gen.sendError(conn, 400, "a streamed answer is WAV: 'response_format' must be \"wav\"");
+    const live = route == .speech and e.caps.pcm_stream and sse.bodyWantsTrue(body, "stream");
+    if (pcm and !live and sse.bodyWantsTrue(body, "stream")) return gen.sendError(conn, 400, "a streamed answer is WAV: 'response_format' must be \"wav\"");
 
     var path_bufs: [lora_mod.MAX_LORAS][]u8 = undefined;
     var scales: [lora_mod.MAX_LORAS]f32 = undefined;
@@ -51,6 +70,14 @@ pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *E
         }
     }
 
+    if (stream) |s| {
+        s.job = Job.init(allocator, conn, body, model_id, false);
+        s.job.sink.live = true;
+        s.job.wire();
+        s.job.req.dir = &e.pack;
+        s.job.pcm = true;
+        return tick(s, e, conn, model_id);
+    }
     var inputs: std.ArrayList([]u8) = .empty;
     defer {
         for (inputs.items) |b| allocator.free(b);
@@ -61,7 +88,8 @@ pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *E
     defer allocator.free(spans);
     for (inputs.items, spans) |b, *s| s.* = .of(b);
 
-    var job = Job.init(allocator, conn, body, model_id, t.modality != .decision);
+    var job = Job.init(allocator, conn, body, model_id, t.modality != .decision and !(live and pcm));
+    job.sink.live = live;
     job.wire();
     job.req.inputs = .of(spans);
     job.req.dir = &e.pack;
@@ -74,6 +102,7 @@ pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *E
     if (job.sink.prog.cancelled()) return logLeft(t, " after the last step");
     // A failure latched during the job is the job's, even when the plugin answered ok: never a 200 over it.
     if (!had_error and mlx.errorPending()) return job.fail(abi.Verdict.refuse(.failed, "generation failed"));
+    if (live and pcm) return finishPcm(&job, conn, model_id);
     var out: abi.Str = .{};
     const ev = t.encode(e.handle, &out);
     if (!ev.isOk()) return job.fail(ev);
@@ -81,6 +110,31 @@ pub fn handle(allocator: std.mem.Allocator, conn: *Conn, body: []const u8, e: *E
     var extra: abi.Str = .{};
     if (t.extras) |x| x(e.handle, &extra);
     return job.send(t.modality, out.slice(), extra.slice());
+}
+
+fn tick(stream: *Live, e: *Engine, conn: *Conn, model_id: []const u8) !void {
+    const job = &stream.job;
+    const had_error = mlx.errorPending();
+    const v = e.table.pcm_tick.?(e.handle, &job.req, &job.sink.progress(), &stream.state);
+    if (stream.state != null) {
+        if (had_error or !mlx.errorPending()) return;
+        // A frame latched a device failure. Drain the plugin through its
+        // cancellation path before another stream can consume this error.
+        job.sink.left = true;
+        _ = e.table.pcm_tick.?(e.handle, &job.req, &job.sink.progress(), &stream.state);
+        return job.fail(.refuse(.failed, "generation failed"));
+    }
+    if (job.sink.left) return logLeft(e.table, "");
+    if (!v.isOk()) return job.fail(v);
+    if (!had_error and mlx.errorPending()) return job.fail(.refuse(.failed, "generation failed"));
+    return finishPcm(job, conn, model_id);
+}
+
+fn finishPcm(job: *Job, conn: *Conn, model_id: []const u8) !void {
+    if (!job.sink.began) return job.fail(.refuse(.failed, "no audio frames"));
+    try conn.writeAll("0\r\n\r\n");
+    conn.length_framed = true;
+    if (server_mod.g_metrics) |metrics| metrics.recordMediaJob(model_id, job.started.read());
 }
 
 fn logLeft(t: *const abi.MediaTable, comptime when: []const u8) void {
@@ -268,6 +322,8 @@ const Job = struct {
         const conn = self.sink.sctx.conn;
         const msg = self.text(v);
         log.err("[gen] job failed: {s}\n", .{msg});
+        // No final zero chunk on failure so a reader detects a truncated PCM stream.
+        if (self.sink.live and self.sink.began and !self.sink.sctx.stream) return;
         const refusal = v.code == .unsupported or v.code == .too_large;
         const err_type: ?[]const u8 = if (isOutOfMemory(v)) "out_of_memory" else null;
         if (self.sink.sctx.stream and (self.sink.began or !refusal)) {
@@ -307,16 +363,45 @@ const Sink = struct {
     prog: sse.Progress = undefined,
     began: bool = false,
     left: bool = false,
+    live: bool = false,
 
     fn progress(self: *Sink) abi.Progress {
         const o = self.prog.preview_opts;
         return .{
             .ctx = self,
             .report = report,
+            .pcm = if (self.live) emitPcm else null,
             .boundary = boundary,
             .preview_opts = .{ .enabled = self.prog.wantsPreview(), .frames = o.frames, .max_side = o.max_side },
             .preview = if (self.prog.wantsPreview()) preview else null,
         };
+    }
+
+    fn emitPcm(ctx: ?*anyopaque, bytes: abi.Str) callconv(.c) bool {
+        const self: *Sink = @ptrCast(@alignCast(ctx.?));
+        self.writePcm(bytes.slice()) catch {
+            self.left = true;
+            return false;
+        };
+        return true;
+    }
+
+    fn writePcm(self: *Sink, pcm: []const u8) !void {
+        if (pcm.len == 0) return;
+        try self.begin();
+        const conn = self.sctx.conn;
+        if (self.sctx.stream) {
+            const encoder = std.base64.standard.Encoder;
+            const data = try std.heap.c_allocator.alloc(u8, encoder.calcSize(pcm.len));
+            defer std.heap.c_allocator.free(data);
+            try conn.writeAllNoFlush("data: {\"type\":\"audio\",\"format\":\"pcm16\",\"sample_rate\":24000,\"data\":\"");
+            try conn.writeAllNoFlush(encoder.encode(data, pcm));
+            return conn.writeAll("\"}\n\n");
+        }
+        var size: [24]u8 = undefined;
+        try conn.writeAllNoFlush(try std.fmt.bufPrint(&size, "{x}\r\n", .{pcm.len}));
+        try conn.writeAllNoFlush(pcm);
+        try conn.writeAll("\r\n");
     }
 
     fn begin(self: *Sink) !void {
@@ -325,6 +410,8 @@ const Sink = struct {
         if (self.sctx.stream) {
             try self.sctx.conn.writeAll(sse.headers);
             self.sctx.conn.sse_headers_sent = true;
+        } else if (self.live) {
+            try self.sctx.conn.writeAll("HTTP/1.1 200 OK\r\nContent-Type: audio/pcm\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
         }
     }
 
@@ -350,7 +437,7 @@ const Sink = struct {
 
     fn boundary(ctx: ?*anyopaque) callconv(.c) bool {
         const self: *Sink = @ptrCast(@alignCast(ctx.?));
-        if (self.prog.boundary()) self.left = true;
+        if (!self.left and self.prog.boundary()) self.left = true;
         return self.left;
     }
 };
@@ -711,6 +798,32 @@ test "plugin arm: an audio result's extras ride the streamed complete event besi
     }
 }
 
+test "phonon: a streaming speech backend writes raw PCM chunks during step and can still refuse before audio" {
+    const a = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var t = Fake.table(.audio, false);
+    t.step = struct {
+        fn run(_: *anyopaque, req: *const abi.Request, p: *const abi.Progress) callconv(.c) abi.Verdict {
+            const v = Fake.one(req);
+            if (!v.isOk()) return v;
+            const send = p.pcm orelse return .refuse(.failed, "no sink");
+            if (!send(p.ctx, .of("abcd")) or !send(p.ctx, .of("ef"))) return .refuse(.failed, "write");
+            return .ok;
+        }
+    }.run;
+    const e = try fakeEngine(&tmp, &t);
+    defer e.deinit();
+    e.caps.routes.speech = true;
+    e.caps.pcm_stream = true;
+    const got = try capture(a, audioRoute, .{ a, "{\"stream\":true,\"response_format\":\"pcm\"}", e });
+    defer a.free(got);
+    try testing.expect(std.mem.endsWith(u8, got, "\r\n\r\n4\r\nabcd\r\n2\r\nef\r\n0\r\n\r\n"));
+    const bad = try capture(a, audioRoute, .{ a, "{\"stream\":true,\"response_format\":\"pcm\",\"input\":\"bad\"}", e });
+    defer a.free(bad);
+    try testing.expect(std.mem.startsWith(u8, bad, "HTTP/1.1 400"));
+}
+
 test "plugin arm: response_format pcm answers the WAV's samples with no header on speech only; a pcm stream is a named 400" {
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
@@ -799,7 +912,7 @@ test "plugin arm: a refused load keeps the plugin's own error name; a diarizer r
     try testing.expectEqualSlices(f32, &probs, r.probs);
 }
 
-test "plugin arm: memory refusals and OOMs emit typed out_of_memory on HTTP and SSE, while unsupported and lost GPU do not" {
+test "plugin arm: memory refusals and OOMs emit typed out_of_memory on HTTP and SSE, while unsupported and lost GPU do not; only a 503 asks for a retry" {
     const a = testing.allocator;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -812,6 +925,7 @@ test "plugin arm: memory refusals and OOMs emit typed out_of_memory on HTTP and 
     defer a.free(too_large);
     try testing.expect(std.mem.startsWith(u8, too_large, "HTTP/1.1 400 "));
     try testing.expect(std.mem.indexOf(u8, too_large, "\"type\":\"out_of_memory\"") != null);
+    try testing.expect(std.mem.indexOf(u8, too_large, "\r\nRetry-After: 1\r\n") == null);
 
     // Unsupported stays untyped HTTP 400.
     const unsupported = try capture(a, imageRoute, .{ a, "{\"bad\":1,\"stream\":true}", e });
@@ -824,11 +938,13 @@ test "plugin arm: memory refusals and OOMs emit typed out_of_memory on HTTP and 
     defer a.free(oom_http);
     try testing.expect(std.mem.startsWith(u8, oom_http, "HTTP/1.1 503 "));
     try testing.expect(std.mem.indexOf(u8, oom_http, "\"type\":\"out_of_memory\"") != null);
+    try testing.expect(std.mem.indexOf(u8, oom_http, "\r\nRetry-After: 1\r\n") != null);
 
     const oom_sse = try capture(a, imageRoute, .{ a, "{\"oom\":1,\"stream\":true}", e });
     defer a.free(oom_sse);
     try testing.expect(std.mem.indexOf(u8, oom_sse, "Content-Type: text/event-stream") != null);
     try testing.expect(std.mem.indexOf(u8, oom_sse, "\"type\":\"error\",\"code\":\"out_of_memory\"") != null);
+    try testing.expect(std.mem.indexOf(u8, oom_sse, "\r\nRetry-After: 1\r\n") == null);
 
     // A lost GPU context is never classified as out_of_memory (unloading models cannot fix it).
     var stale: [512]u8 = undefined;
@@ -840,6 +956,7 @@ test "plugin arm: memory refusals and OOMs emit typed out_of_memory on HTTP and 
     defer a.free(lost);
     try testing.expect(std.mem.startsWith(u8, lost, "HTTP/1.1 503 "));
     try testing.expect(std.mem.indexOf(u8, lost, "out_of_memory") == null);
+    try testing.expect(std.mem.indexOf(u8, lost, "\r\nRetry-After: 1\r\n") == null);
 
     // Busy LoRA set_loras answers 503 out_of_memory (untyped 503 when GPU is lost); other errors stay 400.
     const LoraHook = struct {
@@ -859,12 +976,14 @@ test "plugin arm: memory refusals and OOMs emit typed out_of_memory on HTTP and 
     defer a.free(lora_lost);
     try testing.expect(std.mem.startsWith(u8, lora_lost, "HTTP/1.1 503 "));
     try testing.expect(std.mem.indexOf(u8, lora_lost, "out_of_memory") == null);
+    try testing.expect(std.mem.indexOf(u8, lora_lost, "\r\nRetry-After: 1\r\n") == null);
 
     mlx.resetGpuContextLostForTest();
     const lora_busy = try capture(a, imageRoute, .{ a, "{\"lora_path\":\"/tmp/a.safetensors\"}", le });
     defer a.free(lora_busy);
     try testing.expect(std.mem.startsWith(u8, lora_busy, "HTTP/1.1 503 "));
     try testing.expect(std.mem.indexOf(u8, lora_busy, "\"type\":\"out_of_memory\"") != null);
+    try testing.expect(std.mem.indexOf(u8, lora_busy, "\r\nRetry-After: 1\r\n") != null);
 
     LoraHook.code = .unsupported;
     const lora_bad = try capture(a, imageRoute, .{ a, "{\"lora_path\":\"/tmp/a.safetensors\"}", le });

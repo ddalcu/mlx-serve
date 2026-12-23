@@ -8,6 +8,7 @@ const log = @import("../../sdk/util/log.zig");
 const model_registry_mod = @import("../registry/registry.zig");
 const model_discovery = @import("../registry/discovery.zig");
 const stubMeta = @import("../registry/stub_cache.zig").stubMeta;
+const stubServesEmbeddings = @import("../registry/stub_cache.zig").servesEmbeddings;
 const ModelRegistry = model_registry_mod.ModelRegistry;
 const LoadedModel = model_registry_mod.LoadedModel;
 const io_util = @import("../../sdk/util/io_util.zig");
@@ -60,19 +61,16 @@ pub fn handleOllamaEarly(allocator: std.mem.Allocator, stream: *Conn, method: []
     const is_get = std.mem.eql(u8, method, "GET");
     const is_post = std.mem.eql(u8, method, "POST");
     if ((is_get or std.mem.eql(u8, method, "HEAD")) and isRoute(path, "/api/version")) {
-        log.debug("{s} /api/version -> 200\n", .{method});
         const vbody = try std.fmt.allocPrint(allocator, "{{\"version\":\"{s}\"}}", .{build_options.version});
         defer allocator.free(vbody);
         try sendResponse(stream, "200 OK", "application/json", if (is_get) vbody else "");
         return true;
     }
     if (is_get and isRoute(path, "/api/tags")) {
-        log.debug("GET  /api/tags -> 200\n", .{});
         try handleOllamaTags(allocator, stream, false);
         return true;
     }
     if (is_get and isRoute(path, "/api/ps")) {
-        log.debug("GET  /api/ps -> 200\n", .{});
         try handleOllamaTags(allocator, stream, true);
         return true;
     }
@@ -282,13 +280,11 @@ fn showJson(io: std.Io, allocator: std.mem.Allocator, registry: *ModelRegistry, 
     // `chat_template` is copied into the response body.
     const e_ready = e.state != .loading;
     const template: []const u8 = if (e_ready and e.chat_config != null) e.chat_config.?.chat_template else if (on_disk) |c| c.chat_template else "";
-    const is_encoder = if (e_ready and e.config != null) e.config.?.is_encoder_only else std.mem.eql(u8, e.arch_hint, "bert");
-    // Embedding capability is wider than encoder-ness: a pooling-
-    // contracted decoder (Qwen3-Embedding) reports it too (issue #116).
-    const has_embedding = if (e_ready and e.config != null) e.config.?.hasEmbeddingCapability() else std.mem.eql(u8, e.arch_hint, "bert");
-    const has_chat = !is_encoder;
     // An entry that is not resident has no live template or tower; its files still say what it can do.
     const sm: model_discovery.StubMeta = if (e.state != .ready) stubMeta(io, allocator, e.path) else .{};
+    // An embedding model never chats, as on `/v1/models`: a decoder embedder ships a chat template too.
+    const has_embedding = if (e_ready and e.config != null) e.config.?.hasEmbeddingCapability() else stubServesEmbeddings(sm, e.path, e.arch_hint);
+    const has_chat = !has_embedding;
     return try ollama_mod.renderShowJson(allocator, .{
         .tag = ollamaTagEntryOf(io, e),
         .context_length = if (e_ready and e.config != null) getEffectiveContextLength(e.config.?) else 0,
@@ -561,6 +557,30 @@ test "/api/show reports the template on disk for a model not loaded yet" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings(tmpl, parsed.value.object.get("template").?.string);
     try std.testing.expect((try showJson(io, a, reg, "unknown")) == null);
+}
+
+test "/api/show lists no chat for an unloaded decoder embedding pack" {
+    const a = std.testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"qwen3\"}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "chat_template.jinja", .data = "{{ messages }}" });
+    try tmp.dir.createDirPath(io, "1_Pooling");
+    try tmp.dir.writeFile(io, .{ .sub_path = "1_Pooling/config.json", .data = "{\"pooling_mode_lasttoken\":true}" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    _ = try reg.registerStubWithArch("m", path, 0, "qwen3");
+
+    const json = (try showJson(io, a, reg, "m")).?;
+    defer a.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer parsed.deinit();
+    const caps = parsed.value.object.get("capabilities").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), caps.len);
+    try std.testing.expectEqualStrings("embedding", caps[0].string);
 }
 
 test "quantizationJson: a declared width is N-bit, an undeclared one is null" {

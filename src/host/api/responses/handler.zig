@@ -970,7 +970,7 @@ fn handleResponsesInner(
         defer decode_buf.deinit(allocator);
         var token_ids_buf = std.ArrayList(u32).empty;
         defer token_ids_buf.deinit(allocator);
-        var utf8_carry: Utf8Carry = .{};
+        var utf8_carry: Utf8Carry = .{ .strip_lead_space = !constrained_proto };
         var client_gone = false;
 
         var gate = chat_mod.ReasoningGate.init(.{
@@ -1116,6 +1116,8 @@ fn handleResponsesInner(
             log.info("  <- {d}+{d} tokens streamed [client_disconnect]\n", .{ ts.prompt_tokens, ts.completion_tokens });
             return;
         }
+
+        log.debug("  reply ({d}b): {s}\n", .{ gate.raw_buf.items.len, gate.raw_buf.items });
 
         tool_reasoning_streamed = gate.reasoning_streamed;
         if (!constrained_proto) {

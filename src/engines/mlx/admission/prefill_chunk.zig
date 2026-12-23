@@ -55,6 +55,13 @@ const PREFILL_RUNTIME_FLOOR_BYTES = @import("bills.zig").PREFILL_RUNTIME_FLOOR_B
 pub fn dsv41PrefillMemoryNeeded(config: *const model_mod.ModelConfig, seq: u64, chunk: u64) u64 {
     return dsv41_mod.prefillBytes(config, config.kvBytesPerToken(), seq, chunk, PREFILL_RUNTIME_FLOOR_BYTES);
 }
+
+/// The rows a moved restore already holds (`WarmPrefix.will_donate`), at the bill's own margin; none for a share,
+/// which the first append copies, or for a prompt past the buffers' capacity, whose grow allocates beside them.
+fn dsv41WarmCredit(config: *const model_mod.ModelConfig, warm: WarmPrefix, seq: u64) u64 {
+    if (warm.grows(seq)) return 0;
+    return warm.creditedRows(seq) *| config.kvBytesPerToken() * 5 / 4;
+}
 const prefillStreamBytesPerToken = @import("bills.zig").prefillStreamBytesPerToken;
 const prefillDequantWeightBytes = @import("bills.zig").prefillDequantWeightBytes;
 const prefillFfnWidth = @import("bills.zig").prefillFfnWidth;
@@ -294,7 +301,7 @@ pub fn prefillNeededAtChunk(
     if (config.plugin) |b| if (b.parsed.caps.streamed_weights) return 0;
     // A model that sizes its own prompt passes (`ModelTable.passes`) bills them.
     if (config.passPromptBill(seq, chunk, kv_bits)) |b| return b;
-    if (config.isDsv41()) return dsv41PrefillMemoryNeeded(config, seq, chunk);
+    if (config.isDsv41()) return dsv41PrefillMemoryNeeded(config, seq, chunk) -| dsv41WarmCredit(config, warm, seq);
     const drafter: u64 = (seq +| @min(@as(u64, max_tokens), transformer_mod.KVCache.RESERVE_GEN_HEADROOM)) *| config.drafter_ctx_bytes_per_token;
     if (config.isGlm5()) return glm5PrefillMemoryNeeded(config, seq, max_tokens, kv_bits, chunk, warm) +| drafter;
     const fwd_rows = warmForwardRows(seq, warm.matched_tokens);
@@ -1935,4 +1942,25 @@ test "prefill chunk: a model's own prompt passes set the pin, the cut and the bi
     // A table from before the field plans nothing and bills nothing of its own.
     table.size = @offsetOf(abi.ModelTable, "passes");
     try t.expect(cfg.passHooks() == null and cfg.passPromptBill(4096, 4096, 16) == null);
+}
+
+test "dsv41 prefill: a warm turn whose cold prefill fits is admitted when its restore takes the entry over" {
+    const t = std.testing;
+    var cfg = try model_mod.parseConfigFromJson(t.allocator, model_mod.dsv41_release_config);
+    defer cfg.deinit(t.allocator);
+    const seq: u64 = 576_345;
+    const matched: u64 = 575_852;
+    const chunk: u64 = 8192;
+    const entry = matched * cfg.kvBytesPerToken();
+    const cold = prefillNeededAtChunk(&cfg, seq, 118, 16, chunk, .{});
+    // The room the cold prefill fits in once it may evict the restored entry, which a shared restore keeps.
+    const room = cold - entry;
+    // A share is credited nothing: its first append copies the rows.
+    const shared = prefillNeededAtChunk(&cfg, seq, 118, 16, chunk, .{ .matched_tokens = matched, .capacity_tokens = 719_815 });
+    try t.expectEqual(cold, shared);
+    const moved = prefillNeededAtChunk(&cfg, seq, 118, 16, chunk, .{ .matched_tokens = matched, .capacity_tokens = 719_815, .will_donate = true });
+    try t.expect(moved <= room);
+    // A prompt past the moved buffers' capacity regrows them beside the old ones: no credit.
+    const grows = prefillNeededAtChunk(&cfg, seq, 118, 16, chunk, .{ .matched_tokens = matched, .capacity_tokens = seq - 1, .will_donate = true });
+    try t.expectEqual(cold, grows);
 }

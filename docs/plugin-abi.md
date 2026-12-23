@@ -171,7 +171,9 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `batches_prefill` | `bool` | `false` | Several slots' one-chunk prompts forward as one group (`ModelTable.forward_group`): the engine's batched prefill (`batched/prefill_rows.zig`) hands the plugin every member's prompt span in one call, and the plugin runs them as it likes (a batched trunk over the group). A prompt alone forwards as usual. |
 | `glp` | `bool` | `false` | The load applies its model dir's GLP control vector (`--glp` or the saved one, `sdk/weights/glp.zig` `launchFor`) at its hook site (`residual_stream_post_layer` or `hc_fold_pre_engram`) and fails when it does not fit, and steers only a forward that asks (`Forward.steered`). Without it the host refuses a model that has a vector armed, by name, before reading a weight. |
 | `dflash_whole_block` | `bool` | `false` | With `dflash_policy` and a DFlash2 assistant (a v1 block drafter keeps the fixed block): a round that drafts verifies the whole block (a dense target's rows cost next to nothing on a wide verify lane) and takes a context copy only as a quoted span, so the policy only decides whether to draft. |
-| `_` | `u25` | `0` |  |
+| `tensor_batched` | `bool` | `false` | On a tensor group, opt in alongside `batches_decode` to interleaved text requests and `Mode.batched_rows`. See `DistHooks` for the per-rank contract. Older plugins keep one live request. |
+| `dflash_flat_verify` | `bool` | `false` | With `dflash_policy`: verify cost scales flatly with row count (~1.0x..1.7x across 1..16 rows for dense trunk + narrow MXFP4 MoE vs GLM's ~1.0x..3.9x), so EVICT prices rows with the flat verify ladder (`VerifyLadder.nemochonk`). |
+| `_` | `u23` | `0` |  |
 
 ### `ThinkingDefault` (enum(u8))
 
@@ -607,7 +609,7 @@ One forward. `tokens` holds `rows` tokens per slot, slot after slot; `slots`, `p
 | `want_hidden` | `bool` | `false` |  |
 | `rows` | `u32` |  |  |
 | `tokens` | `Span(u32)` |  |  |
-| `slots` | `Span(u32)` | `.{}` |  |
+| `slots` | `Span(u32)` | `.{}` | With `tensor_batched`, every rank gets the same ordered generations, including on interleaved singleton forwards. In `batched_rows` decode, `rows` is one. Process `tokens[i]` at `positions[i]` with `caches[i]` for `slots[i]`. Positions can differ. Keep that order through every collective and output row. Only rank zero samples. |
 | `positions` | `Span(u32)` | `.{}` |  |
 | `caches` | `Span(Handle)` | `.{}` |  |
 | `capture_layers` | `Span(u32)` | `.{}` | Layers whose hidden rows the forward publishes (DFlash); filled into `ForwardOut.captured`. |
@@ -830,6 +832,7 @@ Snapshot metadata; `ids` is borrowed until the snapshot's `free`, and `n == ids.
 | `n` | `u64` | `0` |  |
 | `ids` | `Span(u32)` | `.{}` |  |
 | `prefix_key` | `u64` | `0` |  |
+| `capacity` | `u64` | `0` | Tokens the snapshot's buffers hold before an append regrows them; 0 when the plugin does not say. A state restored from it and left the sole owner appends in place up to here. |
 
 ### `AuxTensor` (extern struct)
 
@@ -1078,7 +1081,7 @@ Collective operations handed to a `ModelTable.dist` plugin loaded on a `--dist t
 
 ### `DistHooks` (extern struct)
 
-Tensor ranks can cache complete text prompts in RAM when every rank sets `Caps.owns_decode_state` and `Caps.prefix_cache`, provides `release_slot` and enables `CacheHooks.aux`. Each rank keeps its snapshot at `prompt.len - 1` across slot releases. IDs and prefix keys must agree. Hooks run locally without collectives. A refused restore or prompt setup restarts every rank at zero. Slot numbers are local to each rank.
+For batched text decode under `--dist tensor`, supply `ModelTable.dist`, return true from `supports_tensor` for the group size and set both `Caps.batches_decode` and `Caps.tensor_batched` on every rank. Streamed weights stay single-flight. For plugin-owned decode state also declare `Caps.slot_state` and implement `ModelTable.release_slot`.  Rank zero admits up to `--max-concurrent` requests (one with `--no-batched-decode`). Each starts at position zero. The host calls `ModelTable.forward` on every rank with the same mode, tokens, slots and positions. It can switch between singletons and batches. Follow `Forward.slots` order and use `LoadCtx.dist` for matching collectives. Return logits or a hidden result that depends on the last collective so the host can evaluate it before the next step. This protocol covers plain text prefill and decode. Prompt resume and speculative verification stay off.  Without `Caps.tensor_batched`, tensor ranks can cache complete text prompts in RAM when every rank sets `Caps.owns_decode_state` and `Caps.prefix_cache`, provides `release_slot` and enables `CacheHooks.aux`. Each rank keeps its snapshot at `prompt.len - 1` across slot releases. IDs and prefix keys must agree. Hooks run locally without collectives. A refused restore or prompt setup restarts every rank at zero. Slot numbers are local to each rank.
 
 | Field | Type | Default | |
 |---|---|---|---|
@@ -1106,7 +1109,7 @@ A layer projection the engine reads beside the forward (`WeightHooks.layer_weigh
 |---|---|---|---|
 | `size` | `u32` | `@sizeOf(WeightHooks)` |  |
 | `transform` | `?*const fn (m: *anyopaque) callconv(.c) Verdict` | `null` | After the weights load: folds, narrows, residents. |
-| `keep_key` | `?*const fn (p: *const Parsed, key: Str) callconv(.c) bool` | `null` | Whether the loader keeps tensor `key`; null = all. |
+| `keep_key` | `?*const fn (p: *const Parsed, key: Str) callconv(.c) bool` | `null` | Whether the loader keeps tensor `key` (null keeps all). A plugin that reads its own weights may return false for every key. |
 | `layer_weight` | `?*const fn (m: *anyopaque, layer: u32, which: LayerWeight, out: *quant.Weight) callconv(.c) Verdict` | `null` | Layer `layer`'s projection `which` as loaded (borrowed until `unload`); refused where the layer has none. |
 | `resident_bytes` | `?*const fn (p: *const Parsed, model_dir: Str, settings_json: Str, shards: u64, out: *u64) callconv(.c) Verdict` | `null` | The bytes a load of the pack at `model_dir` holds resident, from `shards` (the safetensors bytes its index names) and the load's `settings_json` (`LoadCtx.settings_json`); null = `shards`. |
 
@@ -1127,7 +1130,7 @@ A model plugin's table, exported as `exportName(name, version)`. `claims` and `p
 | `unload` | `*const fn (m: *anyopaque) callconv(.c) void` |  |  |
 | `forward` | `*const fn (m: *anyopaque, f: *const Forward, out: *ForwardOut) callconv(.c) Verdict` |  | A mode the model does not declare is refused `unsupported`. |
 | `forward_settle` | `?*const fn (m: *anyopaque, slots: Span(u32), how: Settle, tokens: *const Span(u32)) callconv(.c) Verdict` | `null` | Settles what `slots` were left owed: `.flush` reads the tokens off the device once for every slot, or takes `tokens` (one slot's rows, already read); `.discard` drops it (the forward is abandoned). `tokens` by pointer: a trailing by-value span past the argument registers miscompiles on x86_64 (LLVM byval). |
-| `release_slot` | `?*const fn (m: *anyopaque, slot: u32) callconv(.c) void` | `null` | A slot id the engine handed in `Forward.slots` is gone: per-slot state the plugin keeps for it is freed. |
+| `release_slot` | `?*const fn (m: *anyopaque, slot: u32) callconv(.c) void` | `null` | A slot id the engine handed in `Forward.slots` is gone: per-slot state the plugin keeps for it is freed. With `tensor_batched` the host owns a separate KV and recurrent cache per live generation on each rank. Key additional state by generation. The host calls this hook on every participating rank at completion or cancellation, before reusing capacity for a new generation. |
 | `activate_slot` | `?*const fn (m: *anyopaque, slot: u32) callconv(.c) Verdict` | `null` | Engine code is about to drive the model's module directly for `slot` (a native draft round, `Caps.slot_state`): its state becomes the module's current one. |
 | `cache` | `*const CacheHooks` |  |  |
 | `spec` | `?*const SpecHooks` | `null` |  |
@@ -1200,6 +1203,7 @@ What one pack supports. Read from the pack (a distilled and a base checkpoint of
 | `edit_ref_cap` | `u32` | `0` | Reference images an edit takes; 0 = edits take none. |
 | `lora_arch` | `Str` | `.{}` | The LoRA key family the pack's adapters are written for; empty = no LoRA. |
 | `routes` | `Routes` | `.{}` |  |
+| `pcm_stream` | `bool` | `false` | Can deliver 24 kHz mono PCM16 frames as they are decoded. |
 
 ### `Machine` (extern struct)
 
@@ -1299,6 +1303,7 @@ The host's callbacks into a running job, on the GPU thread.
 | `boundary` | `*const fn (ctx: ?*anyopaque) callconv(.c) bool` |  | Between steps: the host serves chat for its share of the step, then answers whether the client left (stop). |
 | `preview_opts` | `PreviewOpts` | `.{}` |  |
 | `preview` | `?*const fn (ctx: ?*anyopaque, stage: Str, step: u32, total: u32, frame: *const PreviewFrame) callconv(.c) void` | `null` | A step's progress with its preview; null (or `preview_opts.enabled` false) = previews are not wanted. |
+| `pcm` | `?*const fn (ctx: ?*anyopaque, bytes: Str) callconv(.c) bool` | `null` | Synchronous, little-endian PCM16. False stops the job. Check size on older hosts. |
 
 ### `MediaTable` (extern struct)
 
@@ -1322,6 +1327,7 @@ A media plugin's table, exported as `exportName(name, version)`. `claims`, `caps
 | `encode` | `*const fn (e: *anyopaque, out: *Str) callconv(.c) Verdict` |  | The last job's result, in memory the plugin owns until its next `step` or `unload`: image = PNG, audio = WAV, mesh = GLB, video = the response's JSON members (`"frames":…,"data":"…"`, no braces), decision = the response JSON, diarization = the speaker count (u32 little-endian) then f32 probabilities [frames][speakers]. |
 | `step_batch` | `?*const fn (e: *anyopaque, reqs: Span(Request), out: [*]Verdict, results: [*]Str, progress: *const Progress) callconv(.c) void` | `null` | Several queued jobs in one pass (cross-request merging): `out[i]` is job i's verdict, `results[i]` its result (as `encode`'s). Null: the host runs `step` and `encode` per job. |
 | `extras` | `?*const fn (e: *anyopaque, out: *Str) callconv(.c) void` | `null` | The last job's extra response members (`,"key":value`, valid as `encode`'s result) that a streamed audio result's `complete` event carries beside the WAV; null or empty = none. |
+| `pcm_tick` | `?*const fn (*anyopaque, *const Request, *const Progress, *?*anyopaque) callconv(.c) Verdict` | `null` | Raw PCM only. Advance one frame on the inference thread. Null state starts a stream. Release and clear it at EOS, cancellation or error. |
 
 ## `quant.zig`
 

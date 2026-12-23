@@ -344,7 +344,9 @@ pub fn handleStreamingGeneration(
 
     var raw_buf = std.ArrayList(u8).empty;
     defer raw_buf.deinit(allocator);
-    var utf8_carry: Utf8Carry = .{};
+    var reply: log.ReplyTap = .{};
+    defer reply.flush(allocator);
+    var utf8_carry: Utf8Carry = .{ .strip_lead_space = !constrained_proto };
     var client_gone = false;
     // Progress-frame state: throttle spacing; rendering ends at the first token.
     var gen_started = false;
@@ -416,6 +418,8 @@ pub fn handleStreamingGeneration(
             }
             break :blk dec.text;
         } else try gate.takeHeldStopInto(allocator, &raw_buf);
+        // A tool stream logs its raw text before the parse.
+        if (!gated_stream) reply.add(allocator, token_text);
 
         if (delivery) |*d| {
             const fed = try gate.feedStopOnly(allocator, token_text, stop_sequences);

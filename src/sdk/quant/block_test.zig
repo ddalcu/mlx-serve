@@ -26,7 +26,7 @@ test "quant block: each fixture config's quantization block is claimed by one bu
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // Blocks today's parser ignores (bitsandbytes, compressed-tensors, `modelopt_fp4`) have no claimant.
+    // Unclaimed foreign quant blocks (bitsandbytes, compressed-tensors, `modelopt_fp4`, `exl3`) have no built-in claimant.
     const served = [_]struct { file: []const u8, key: []const u8, format: []const u8 }{
         .{ .file = "nemotron_h_super_omni.json", .key = "quantization", .format = "affine" },
         .{ .file = "nemotron_h_super_omni.json", .key = "quantization_config", .format = "affine" },
@@ -150,4 +150,74 @@ test "quant block: the declared defaults follow the block; ModelOpt is NVFP4 g16
     try testing.expectEqual(@as(u32, 0), declared(a, "{}").bits);
     try testing.expectEqual(@as(?u32, 1024), hadamardBlock(a, "{\"modules\":[{\"block\":1024},{\"block\":1024}]}"));
     try testing.expectEqual(@as(?u32, null), hadamardBlock(a, "{\"modules\":[{\"block\":1024},{\"block\":512}]}"));
+}
+
+test "quant block: refusal names unclaimed or invalid quant blocks and honors outside plugins and affine-only callers" {
+    const a = testing.allocator;
+    const Kind = block_mod.Refusal.Kind;
+    const cases = [_]struct { json: []const u8, want: ?[]const u8, kind: Kind = .mode, affine_only: bool = false }{
+        .{ .json = @embedFile("../../fixtures/model-configs/mistral.json"), .want = "bitsandbytes" },
+        .{ .json = @embedFile("../../fixtures/model-configs/nemotron-h.json"), .want = "compressed-tensors" },
+        .{ .json = @embedFile("../../fixtures/model-configs/nemotron_h_super_drafter.json"), .want = "modelopt_fp4" },
+        .{ .json = @embedFile("../../fixtures/model-configs/bailing_hybrid-ling-3.1-flash-exl3-2.60bpw.json"), .want = "exl3" },
+        .{ .json = "{\"max_val\":Infinity,\"quantization_config\":{\"quant_method\":\"bitsandbytes\"}}", .want = "bitsandbytes" },
+        .{ .json = "{\"quantization_config\":{\"quant_method\":42}}", .want = "42" },
+        .{ .json = @embedFile("../../fixtures/model-configs/nemochonk.json"), .want = null },
+        .{ .json = @embedFile("../../fixtures/model-configs/glm5_next-nvidia-fp4-local.json"), .want = null },
+        .{ .json = @embedFile("../../fixtures/model-configs/qwen4_exp-nvidia-fp4.json"), .want = null },
+        .{ .json = @embedFile("../../fixtures/model-configs/gemma-4-e4b-it-4bit.json"), .want = null },
+        .{ .json = "{\"quantization_config\":{\"quant_method\":null,\"bits\":4,\"group_size\":64}}", .want = null },
+        .{ .json = "{\"quantization\":{\"bits\":4,\"mode\":null,\"group_size\":64}}", .want = null },
+        .{ .json = "{\"quantization\":{\"bits\":7,\"group_size\":64}}", .want = "7-bit affine", .kind = .bits },
+        .{ .json = "{\"quantization\":{\"mode\":\"int4\",\"bits\":4}}", .want = "int4" },
+        .{ .json = "{\"quantization\":{\"bits\":4,\"mode\":\"nvfp4\",\"x.experts\":{\"mode\":\"iq2_xxs\"}}}", .want = "iq2_xxs" },
+        .{ .json = "{\"quantization_config\":{\"quant_method\":\"fp8\",\"weight_block_size\":[64,64]}}", .want = "fp8" },
+        .{ .json = "{\"quantization_config\":{\"quant_method\":\"fp8\",\"weight_block_size\":[128,128]}}", .want = null },
+        .{ .json = "{\"quantization\":{\"group_size\":64}}", .want = null },
+        .{ .json = "{\"quantization\":{\"bits\":4,\"group_size\":16,\"mode\":\"nvfp4\"}}", .want = "nvfp4", .affine_only = true },
+        .{ .json = "{\"quantization\":{\"bits\":4,\"mode\":\"affine\",\"layers.0\":{\"bits\":7}}}", .want = "7-bit affine", .kind = .bits, .affine_only = true },
+        .{ .json = "{\"quantization\":{\"bits\":4,\"mode\":\"affine\",\"layers.0\":{\"mode\":\"mxfp4\"}}}", .want = "mxfp4", .affine_only = true },
+        .{ .json = "{\"quantization\":{\"bits\":4,\"group_size\":64,\"mode\":\"affine\"}}", .want = null, .affine_only = true },
+    };
+    for (cases) |c| {
+        const allowed = if (c.affine_only) block_mod.affine_builtins else &builtins;
+        const got = try block_mod.refusal(a, c.json, &.{}, allowed, null);
+        defer if (got) |r| a.free(r.name);
+        if (c.want) |w| {
+            try testing.expect(got != null);
+            try testing.expectEqualStrings(w, got.?.name);
+            try testing.expectEqual(c.kind, got.?.kind);
+        } else {
+            try testing.expectEqual(@as(?block_mod.Refusal, null), got);
+        }
+    }
+
+    try expectClaimant("affine", "{\"quant_method\":null,\"bits\":4,\"group_size\":64}", "{}");
+    try expectClaimant("hadamard", "{\"mode\":null,\"bits\":2,\"group_size\":128}", "{\"modules\":[{\"block\":1024}]}");
+
+    const ToyExl3 = struct {
+        fn claims(blk: abi.Str, _: abi.Str) callconv(.c) abi.Claim {
+            return if (std.mem.indexOf(u8, blk.slice(), "\"exl3\"") != null) .by_type else .no;
+        }
+        fn validate(_: abi.Str, _: abi.Str, _: *const abi.PackDir) callconv(.c) Verdict {
+            return .ok;
+        }
+        const table: abi.QuantTable = .{
+            .name = abi.Str.of("toy_exl3"),
+            .claims = &claims,
+            .validate = &validate,
+            .bill = undefined,
+            .open = undefined,
+            .close = undefined,
+            .load_tensor = undefined,
+            .load_bank = undefined,
+            .release = undefined,
+            .matmul = undefined,
+            .moe = undefined,
+        };
+    };
+    const outside_tables = [_]*const abi.QuantTable{&ToyExl3.table};
+    const exl3_res = try block_mod.refusal(a, @embedFile("../../fixtures/model-configs/bailing_hybrid-ling-3.1-flash-exl3-2.60bpw.json"), &outside_tables, &builtins, null);
+    defer if (exl3_res) |r| a.free(r.name);
+    try testing.expectEqual(@as(?block_mod.Refusal, null), exl3_res);
 }

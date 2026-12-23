@@ -1,6 +1,7 @@
 //! A request slot: per-request state the inference thread drives and the connection thread drains.
 
 const std = @import("std");
+const log = @import("../../sdk/util/log.zig");
 const abi = @import("../../abi/engine.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const transformer_mod = @import("transformer.zig");
@@ -328,7 +329,8 @@ pub const Slot = struct {
             .cache_key = params.cache_key,
             .session = params.session,
             .client = params.client,
-            .request_id = metrics_mod.nextRequestId(),
+            // The submitting connection's id, so log lines and the dashboard agree.
+            .request_id = if (log.requestId() != 0) log.requestId() else metrics_mod.nextRequestId(),
             .mrope_pos = params.mrope_pos,
             .mrope_total = params.mrope_total,
             .mrope_delta = params.mrope_delta,

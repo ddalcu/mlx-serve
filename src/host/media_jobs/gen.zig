@@ -772,8 +772,10 @@ pub fn sendTypedError(conn: *Conn, code: u16, err_type: ?[]const u8, msg: []cons
         std.fmt.bufPrint(&body_buf, "{{\"error\":{{\"message\":\"{s}\",\"type\":\"{s}\"}}}}", .{ esc, t }) catch return
     else
         std.fmt.bufPrint(&body_buf, "{{\"error\":{{\"message\":\"{s}\"}}}}", .{esc}) catch return;
+    // Short of memory now is worth a retry, as a full admission queue is; a 400 too_large never is.
+    if (code == 503 and err_type != null and std.mem.eql(u8, err_type.?, "out_of_memory")) conn.retry_after = true;
     var hdr: [256]u8 = undefined;
-    const head = std.fmt.bufPrint(&hdr, "HTTP/1.1 {d} Error\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n", .{ code, body.len }) catch return;
+    const head = std.fmt.bufPrint(&hdr, "HTTP/1.1 {d} Error\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n{s}\r\n", .{ code, body.len, if (conn.retry_after) "Retry-After: 1\r\n" else "" }) catch return;
     try conn.writeAllNoFlush(head);
     conn.length_framed = true;
     try conn.writeAll(body);

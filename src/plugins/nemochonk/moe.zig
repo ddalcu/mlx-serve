@@ -26,13 +26,20 @@ const Array = mlx.mlx_array;
 
 /// Widest token window using unsorted in-place `gatherExpertMm`; wider prefills sort by expert id.
 pub const UNSORTED_MAX_TOKENS = 8;
-pub const EXPERT_RUNS_MAX_TOKENS = 32;
+/// Batched rows at or past this width sort their routes even off NAX: the sorted gather's per-row
+/// fallback still walks each expert's duplicate routes adjacently, so the repeats hit L2.
+pub const SORTED_MIN_TOKENS: c_int = 16;
+/// Widest batch the expert-runs kernel takes: 64 rows off NAX. Matrix-unit chips keep 32, past which their sorted
+/// NAX gather is unmeasured against the runs kernel.
+pub fn expertRunsMaxTokens() c_int {
+    return if (verifyQmmNaxAvailable()) 32 else 64;
+}
 const DecodePath = enum { none, picks, runs };
 
 fn decodePath(w1: *const weights.ExpertBank, w2: *const weights.ExpertBank, z: Array, ids: Array, act_dt: mlx.mlx_dtype, experts: c_int) DecodePath {
     const rows = mlx.getShape(z)[0];
     const latent = mlx.getShape(z)[1];
-    if (rows < 1 or rows > EXPERT_RUNS_MAX_TOKENS or experts < 1 or experts > 2048 or
+    if (rows < 1 or rows > expertRunsMaxTokens() or experts < 1 or experts > 2048 or
         act_dt != .bfloat16 or mlx.mlx_array_dtype(z) != .bfloat16 or mlx.mlx_array_dtype(ids) != .uint32 or
         !kernels.mxExpertFits(w1, latent) or !kernels.mxExpertFits(w2, mlx.getShape(w1.w)[1]) or
         mlx.getShape(w1.w)[0] != experts or mlx.getShape(w2.w)[0] != experts or mlx.getShape(w2.w)[1] != latent) return .none;
@@ -44,6 +51,13 @@ fn decodePath(w1: *const weights.ExpertBank, w2: *const weights.ExpertBank, z: A
 /// A compact layer takes the dense layer's own rule: a sorted call sums in another order than an in-place one.
 pub fn readsInPlace(n_tok: c_int, top_k: c_int, n_exp: c_int, nax_sorted: bool) bool {
     return n_tok <= UNSORTED_MAX_TOKENS or (!nax_sorted and n_tok * top_k < 4 * n_exp);
+}
+
+/// Off NAX past the expert-runs window a quantized bank still sorts: the sorted gather's per-row
+/// fallback walks each expert's duplicate routes adjacently, so the repeats hit L2. A dense bank's
+/// gather ignores the sorted hint, so it keeps the in-place path (and skips the route pack).
+pub fn sortPastRuns(n_tok: c_int, nax_sorted: bool, runs_path: bool, has_bank: bool, quantized: bool) bool {
+    return n_tok >= SORTED_MIN_TOKENS and !nax_sorted and !runs_path and has_bank and quantized;
 }
 
 pub fn clampedRelu2(sc: *Scope, z: Array, clamp_scale: f32, out_dt: mlx.mlx_dtype) !Array {
@@ -257,14 +271,15 @@ fn expertSum(sc: *Scope, cfg: *const config.Config, w: *const weights.MoeWeights
     defer rebuilt.deinit();
     // A compact layer must sum in the dense layer's order, so a width that runs expert runs on a dense layer rebuilds its
     // banks and runs them too. Narrower calls read in place: `compact.decode` matches picks bit for bit.
-    const runs_banks: ?DenseBanks = if (metal and w.compact != null and n_tok > UNSORTED_MAX_TOKENS and n_tok <= EXPERT_RUNS_MAX_TOKENS)
+    const runs_banks: ?DenseBanks = if (metal and w.compact != null and n_tok > UNSORTED_MAX_TOKENS and n_tok <= expertRunsMaxTokens())
         try denseBanks(&rebuilt, w, topk_ids)
     else
         null;
     const path = if (!metal) .none else if (runs_banks) |bk| decodePath(&bk.w1, &bk.w2, z, topk_ids, act_dt, n_exp) else if (w.compact == null) decodePath(&w.w1, &w.w2, z, topk_ids, act_dt, n_exp) else .none;
     const nax_avail = metal and verifyQmmNaxAvailable();
     const nax_sorted = nax_avail and total >= 16 and (w.compact != null or w.w1.s.ctx != null) and (w.w1.mode == .affine or w.w1.mode.isFp4());
-    const y_experts = if (readsInPlace(n_tok, k, n_exp, nax_sorted or path == .runs)) blk: {
+    const sort_past_runs = sortPastRuns(n_tok, nax_sorted, path == .runs, w.compact != null or w.w1.s.ctx != null, w.w1.mode == .affine or w.w1.mode.isFp4());
+    const y_experts = if (readsInPlace(n_tok, k, n_exp, nax_sorted or path == .runs) and !sort_past_runs) blk: {
         if (w.compact) |*cb| if (try compact.decode(sc, cb, z, topk_ids, cfg.activation_tanh_clamp_scale)) |y| {
             break :blk try sc.reshape(y, &.{ n_tok, k, latent });
         };
@@ -356,6 +371,19 @@ fn expertSum(sc: *Scope, cfg: *const config.Config, w: *const weights.MoeWeights
     const y_f32 = if (mlx.mlx_array_dtype(y_experts) == .float32) y_experts else try sc.astype(y_experts, .float32);
     var sum_raw = mlx.mlx_array_new();
     return sc.res(mlx.mlx_sum_axis(&sum_raw, try sc.mul(y_f32, topk_w3), 1, false, sc.s), &sum_raw);
+}
+
+test "nemochonk experts: the sorted preference past the runs window is for quantized banks only" {
+    // Past the runs window a quantized bank sorts for L2 reuse.
+    try std.testing.expect(sortPastRuns(48, false, false, true, true));
+    try std.testing.expect(sortPastRuns(16, false, false, true, true));
+    // A runs path is already sorted; a dense bank's gather ignores the hint; NAX sorts anyway.
+    try std.testing.expect(!sortPastRuns(48, false, true, true, true));
+    try std.testing.expect(!sortPastRuns(48, false, false, false, true));
+    try std.testing.expect(!sortPastRuns(48, false, false, true, false));
+    try std.testing.expect(!sortPastRuns(48, true, false, true, true));
+    // Narrow rows keep the in-place path.
+    try std.testing.expect(!sortPastRuns(8, false, false, true, true));
 }
 
 test "nemochonk Nano fused router preserves ordered ids and FP32 weights across decode, verify, and 24-user widths" {
@@ -476,12 +504,13 @@ test "nemochonk experts: decode requires matching MXFP4 g32 banks, BF16 rows and
     try std.testing.expect(!kernels.mxExpertFits(&try testBank(&sc, prng.random(), 4, 12, 256), 256));
     try std.testing.expect(!kernels.mxExpertFits(&try testBank(&sc, prng.random(), 4, 256, 128), 128));
     try std.testing.expect(!kernels.mxExpertFits(&bank, 512));
-    for (1..34) |rows| {
+    const max = expertRunsMaxTokens();
+    for (1..@intCast(max + 2)) |rows| {
         const n: c_int = @intCast(rows);
         const z = try sc.zeros(&.{ n, 256 }, .bfloat16);
         const ids = try sc.zeros(&.{ n, 4 }, .uint32);
         const path = decodePath(&w.w1, &w.w2, z, ids, .bfloat16, 4);
-        try std.testing.expectEqual(@as(DecodePath, if (n <= 8) .picks else if (n <= 32) .runs else .none), path);
+        try std.testing.expectEqual(@as(DecodePath, if (n <= 8) .picks else if (n <= max) .runs else .none), path);
         if (n == 1) try std.testing.expectEqual(null, try kernels.mxExpertPicks(&sc, try sc.reshape(z, &.{ 1, 1, 1, 256 }), &bank, ids));
         if (n == 9) {
             try std.testing.expectEqual(.none, decodePath(&w.w1, &w.w2, z, ids, .float32, 4));
@@ -521,12 +550,12 @@ test "nemochonk experts: a row's sum is the same bits alone and inside a 4, 9 or
             .w1 = try testBank(&banks, rng, E, 512, latent),
             .w2 = try testBank(&banks, rng, E, latent, 512),
         };
-        for ([_]usize{ 4, 8, 9, 16, 32, 33 }) |rows| for ([_]usize{ E, 24, P }) |pool| {
+        for ([_]usize{ 4, 8, 9, 16, 32, 33, 64 }) |rows| for ([_]usize{ E, 24, P }) |pool| {
             if ((rows == 8 or rows > 16) and pool != 24) continue;
             var sc = Scope.init(std.testing.allocator, s);
             defer sc.deinit();
             const n: c_int = @intCast(rows);
-            var ids: [33 * P]u32 = undefined;
+            var ids: [64 * P]u32 = undefined;
             for (ids[0 .. rows * P], 0..) |*id, i| id.* = @intCast((i * 13) % pool);
             const z = try sc.keep(try parity.testRandWeightBf16(rng, &.{ n, latent }, s));
             const id = try sc.keep(mlx.mlx_array_new_data(&ids, &.{ n, P }, 2, .uint32));
@@ -535,8 +564,8 @@ test "nemochonk experts: a row's sum is the same bits alone and inside a 4, 9 or
             const step = try expertSum(&sc, &cfg, &w, z, id, weight, .bfloat16, false);
             try mlx.check(mlx.mlx_array_eval(step));
             try std.testing.expectEqual(before.picks + @as(usize, if (rows <= 8) 2 else 0), kernels.expert_launches.picks);
-            try std.testing.expectEqual(before.runs + @as(usize, if (rows > 8 and rows <= 32) 2 else 0), kernels.expert_launches.runs);
-            if (rows > 32) continue;
+            try std.testing.expectEqual(before.runs + @as(usize, if (rows > 8 and rows <= expertRunsMaxTokens()) 2 else 0), kernels.expert_launches.runs);
+            if (rows > expertRunsMaxTokens()) continue;
             for (0..rows) |i| {
                 const at: c_int = @intCast(i);
                 const row = try sc.slice(z, 0, at, at + 1);

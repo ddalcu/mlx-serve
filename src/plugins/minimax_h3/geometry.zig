@@ -6,8 +6,9 @@ const env = @import("../../env.zig");
 const pool_rule = @import("../../sdk/media/pool.zig");
 
 pub const FPS: u32 = 24;
-/// A request's canvas side and `num_frames` when it names none.
-pub const DEFAULT_SIDE: u32 = 256;
+/// A request's canvas when it names none: the trained 1344x768 (the largest
+/// landscape under the 768x1344 area cap).
+pub const DEFAULT_CANVAS: Canvas = .{ .w = 1344, .h = 768 };
 pub const DEFAULT_FRAMES: u32 = 56;
 pub const AUDIO_LATENT_FPS: u32 = 40;
 /// Spatial compression: VAE 16x, then the DiT's 2x2 patch → 32x effective.

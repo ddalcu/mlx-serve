@@ -103,6 +103,15 @@ pub fn initStreams(sc: *Scope, emb: Array, num_streams: u32, residual_in_fp32: b
     return sc.res(mlx.mlx_broadcast_to(&out, e4, &[_]c_int{ sh[0], sh[1], @intCast(num_streams), sh[2] }, 4, sc.s), &out);
 }
 
+/// Read weighted sum across streams in FP32 and cast to `out_dt` (no RMSNorm).
+pub fn readMix(sc: *Scope, r_streams: Array, ro: *const Readout, out_dt: mlx.mlx_dtype) !Array {
+    const r_f32 = if (mlx.mlx_array_dtype(r_streams) == .float32) r_streams else try sc.astype(r_streams, .float32);
+    const weighted = try sc.mul(r_f32, ro.w_r);
+    var summed = mlx.mlx_array_new();
+    const mix = try sc.res(mlx.mlx_sum_axis(&summed, weighted, 2, false, sc.s), &summed);
+    return if (mlx.mlx_array_dtype(mix) == out_dt) mix else sc.astype(mix, out_dt);
+}
+
 /// Read weighted sum across streams in FP32, cast to `norm_w`'s dtype, and apply RMSNorm.
 pub fn readNormed(sc: *Scope, r_streams: Array, ro: *const Readout, norm_w: Array, eps: f32) !Array {
     return kernels.wideReadRms(sc, r_streams, ro.w_r, norm_w, eps);

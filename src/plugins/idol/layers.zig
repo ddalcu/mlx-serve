@@ -8,6 +8,8 @@ const scope_mod = @import("../../mlx/scope.zig");
 const model_mod = @import("../../sdk/weights/load.zig");
 const graph_call = @import("../../sdk/media/graph_call.zig").call;
 const gelu_blk = @import("../../sdk/blocks/mlp/gelu.zig");
+const modulate_blk = @import("../../sdk/blocks/dit/modulate.zig");
+const ln_blk = @import("../../sdk/blocks/norms/layer_norm_f32.zig");
 const glue = @import("glue.zig");
 
 pub const A = mlx.mlx_array;
@@ -37,15 +39,11 @@ pub fn geluTanh(sc: *Scope, x: A) !A {
 }
 
 /// `LayerNorm32`: statistics in f32 whatever x's dtype, no affine unless `w`/`b` are given, out in x's dtype.
-pub fn layerNorm32(sc: *Scope, x: A, w: A, b: A, eps: f32) !A {
-    return sc.layerNorm(x, w, b, eps);
-}
+pub const layerNorm32 = ln_blk.layerNorm32;
 
 /// `x * (1 + scale) + shift` with `scale` and `shift` `[1, C]`, broadcast over tokens; the 1 in x's dtype.
 pub fn modulate(sc: *Scope, x: A, shift: A, scale: A) !A {
-    const one = try sc.scalarLike(x, 1);
-    const s = try sc.add(try asLike(sc, scale, x), one);
-    return sc.add(try sc.mul(x, s), try asLike(sc, shift, x));
+    return modulate_blk.modulateScope(sc, x, scale, shift);
 }
 
 /// `modulation` `[1, 6C]` split into its six `[1, 1, C]` chunks (shift/scale/gate for attention then MLP).

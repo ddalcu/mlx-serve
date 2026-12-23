@@ -449,6 +449,26 @@ extension MediaBundle {
         )
     }
 
+    /// FLiTo: the generator, its image encoder, the splat and mesh decoders, and BiRefNet for the cutout.
+    static func flito(repo: String, displayName: String, sizeGB: Double) -> MediaBundle {
+        let files = [
+            "generator.safetensors", "dinov2.safetensors", "gs_decoder.safetensors", "mesh_decoder.safetensors",
+            "birefnet.safetensors",
+        ]
+        return MediaBundle(
+            id: "flito:\(repo)",
+            displayName: displayName,
+            components: [
+                MediaComponent(
+                    repo: repo,
+                    selection: FileSelection(recursive: true, keepSafetensors: Set(files)),
+                    readyMarkers: ["config.json"] + files
+                ),
+            ],
+            sizeEstimateGB: sizeGB
+        )
+    }
+
     private static func cascade3D(kind: String, repo: String, displayName: String, sizeGB: Double, files: [String]) -> MediaBundle {
         MediaBundle(
             id: "\(kind):\(repo)",
@@ -752,14 +772,20 @@ extension ImageModelPreset {
 }
 
 extension AudioModelPreset {
-    /// The `.audio` slot hosts THREE architectures with different repo shapes, so
-    /// this dispatches instead of assuming Qwen3-TTS. `isMing` and `supportsCloning`
-    /// are the discriminators the preset declares.
     var bundle: MediaBundle {
-        if isMing { return .ming(repo: repo, displayName: name, sizeGB: approxDownloadGB) }
-        return supportsCloning
-            ? .tts(repo: repo, displayName: name, sizeGB: approxDownloadGB)
-            : .kokoro(repo: repo, displayName: name, sizeGB: approxDownloadGB)
+        switch backend {
+        case .phonon:
+            return MediaBundle(
+                id: "phonon:\(repo)", displayName: name,
+                components: [MediaComponent(
+                    repo: repo, selection: FileSelection(excludeSubstrings: [".gguf"]),
+                    readyMarkers: ["config.json", "model.safetensors", "tokenizer.json", "default-voice.safetensors"]
+                )], sizeEstimateGB: approxDownloadGB
+            )
+        case .ming: return .ming(repo: repo, displayName: name, sizeGB: approxDownloadGB)
+        case .kokoro: return .kokoro(repo: repo, displayName: name, sizeGB: approxDownloadGB)
+        case .qwen3: return .tts(repo: repo, displayName: name, sizeGB: approxDownloadGB)
+        }
     }
 }
 
@@ -784,6 +810,7 @@ extension Model3DModelPreset {
         case .trellis2: return .trellis2(repo: repo, displayName: name, sizeGB: approxDownloadGB)
         case .pixal3d: return .pixal3d(repo: repo, displayName: name, sizeGB: approxDownloadGB)
         case .idol: return .idol(repo: repo, displayName: name, sizeGB: approxDownloadGB)
+        case .flito: return .flito(repo: repo, displayName: name, sizeGB: approxDownloadGB)
         }
     }
 }

@@ -76,10 +76,9 @@ extension VideoModelPreset {
 }
 
 extension AudioModelPreset {
-    /// One job: speech (and every entry in `.all` can clone a voice — the
-    /// voice-only backends live in `allIncludingVoiceOnly` and never reach a
-    /// pane's picker).
-    var capabilityLabel: String { "Best for speech and voice cloning" }
+    var capabilityLabel: String {
+        supportsCloning ? "Best for speech and voice cloning" : "Speech with built-in voices"
+    }
 }
 
 extension MusicModelPreset {
@@ -96,8 +95,12 @@ extension MusicModelPreset {
 
 extension Model3DModelPreset {
     /// A splat is a different job from a mesh (a point cloud of Gaussians, not a surface to texture), so Idol
-    /// is featured on its own beside the best mesh model.
+    /// is featured on its own beside the best mesh model. FLiTo has its own line so that it never outranks Idol.
     var capabilityLabel: String {
-        family == .idol ? "Best for turning a photo into a Gaussian splat" : "Best for turning a photo into a 3D model"
+        switch family {
+        case .idol: "Best for turning a photo into a Gaussian splat"
+        case .flito: "Best for a splat in seconds (research use only)"
+        case .hunyuan3d, .trellis2, .pixal3d: "Best for turning a photo into a 3D model"
+        }
     }
 }

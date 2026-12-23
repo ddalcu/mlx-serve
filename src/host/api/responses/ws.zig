@@ -34,7 +34,22 @@ pub const WsBridge = struct {
     /// or null if no terminal event was seen.
     captured_status: ?[]u8 = null,
 
+    /// Duplex audio has a dedicated microphone reader. It handles Ping/Close
+    /// and shares the writer with the ASR worker, without a Responses store.
+    duplex: ?*Duplex = null,
+
+    pub const Duplex = struct {
+        writing: std.Io.Mutex = .init,
+        closed: std.atomic.Value(bool) = .init(false),
+    };
+
     pub fn sendText(self: *WsBridge, data: []const u8) !void {
+        if (self.duplex) |d| {
+            d.writing.lockUncancelable(self.socket.conn.io);
+            defer d.writing.unlock(self.socket.conn.io);
+            if (d.closed.load(.acquire)) return;
+            return self.socket.writeText(data);
+        }
         if (self.captured_resp_id == null) self.captured_resp_id = extractResponseId(self.allocator, data);
         if (extractCompletedStatus(self.allocator, data)) |st| {
             if (self.captured_status) |old| self.allocator.free(old);
@@ -44,6 +59,7 @@ pub const WsBridge = struct {
     }
 
     pub fn queuedAlive(self: *WsBridge) bool {
+        if (self.duplex) |d| return !d.closed.load(.acquire) and !self.socket.conn.peerClosed();
         return self.socket.pollControls(self.allocator) catch |err| {
             if (err == error.WsProtocol) self.socket.writeClose(1002, "protocol error") catch {};
             return false;

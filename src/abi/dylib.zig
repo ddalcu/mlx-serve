@@ -178,7 +178,7 @@ pub fn negotiate(m: *const Manifest, host_mlx: []const u8) Verdict {
         },
         .media => {
             if (head.version != media_abi.version) return Verdict.refuse(.unsupported, "media table version is not this host's");
-            if (head.size < @sizeOf(media_abi.MediaTable)) return Verdict.refuse(.unsupported, "media table is older than this host's");
+            if (head.size < media_abi.MediaTable.min_size) return Verdict.refuse(.unsupported, "media table is older than this host's");
         },
         .quant => {
             if (head.version != quant_abi.version) return Verdict.refuse(.unsupported, "quant table version is not this host's");

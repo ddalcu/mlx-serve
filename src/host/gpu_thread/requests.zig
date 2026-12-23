@@ -136,6 +136,9 @@ pub const GenRequest = struct {
     /// Set on jobs that can share one pass (decision requests): jobs queued
     /// back to back for the same model and `run_many` run as one call.
     merge: ?Merge = null,
+    /// If present, run advances a live PCM stream one frame. A non-null
+    /// value after a call means the job has more frames and must be resumed.
+    pcm_slot: ?*?*anyopaque = null,
     /// This job's own MLX peak when the request moves it (a 1536 cascade peaks 12 GB above a 1024 one);
     /// 0 bills the model's resident estimate.
     peak_bytes: u64 = 0,

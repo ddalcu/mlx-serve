@@ -637,6 +637,8 @@ pub const Lan = struct {
             old.deinit(l.alloc);
         }
         if (moved) _ = l.changes.fetchAdd(1, .monotonic);
+        // Once a change, not once a refresh.
+        if (moved and needs_key) log.debug("[lan] \"{s}\" needs an API key (lan-keys.json)\n", .{display});
         const p = Peer{ .display = owned, .ip4 = ip4, .port = port, .models = models, .needs_key = needs_key, .machine = machine };
         l.peers.put(p.display, p) catch {
             var tmp = p;
@@ -700,7 +702,6 @@ pub const Lan = struct {
                 // service; the real record, if any, re-registers via browse.
                 error.SelfFetch => return .self_ad,
                 error.Unauthorized => blk: {
-                    log.debug("[lan] \"{s}\" needs an API key (lan-keys.json)\n", .{display});
                     needs_key = true;
                     break :blk null;
                 },

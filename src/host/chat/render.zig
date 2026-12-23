@@ -9,6 +9,7 @@ const testing = std.testing;
 
 const ToolCall = @import("types.zig").ToolCall;
 const ImageData = @import("types.zig").ImageData;
+const imagesAfter = @import("types.zig").imagesAfter;
 const VideoData = @import("types.zig").VideoData;
 const foldSystemMessages = @import("types.zig").foldSystemMessages;
 const Message = @import("types.zig").Message;
@@ -227,6 +228,7 @@ fn systemInFirstUser(a: std.mem.Allocator, messages: []const Message) !?[]const 
     const out = try a.alloc(Message, messages.len - 1);
     @memcpy(out, messages[1..]);
     out[u - 1].content = try std.mem.concat(a, u8, &.{ messages[0].content, "\n\n", messages[u].content });
+    out[u - 1].images = try imagesAfter(a, messages[u].images, 2 + std.mem.count(u8, messages[0].content, "\n"));
     return out;
 }
 
@@ -538,7 +540,7 @@ pub fn synthesizeToolFallbackMessages(
             try out.append(arena, .{
                 .role = "user",
                 .content = wrapped,
-                .images = msg.images,
+                .images = try imagesAfter(arena, msg.images, 1),
                 .videos = msg.videos,
                 .audio = msg.audio,
             });
@@ -2391,6 +2393,61 @@ test "media renders one template placeholder per item, a tool image inside its t
         try testing.expectEqual(@as(usize, 4), std.mem.count(u8, rendered, c.ph));
         try testing.expect(std.mem.indexOf(u8, rendered, c.tool_image) != null);
     }
+}
+
+test "media: an image keeps its place between the text parts in every vision template, as with jinja2" {
+    // Reference: each template through jinja2 on the parts "Anna:", image, "Bert:", image, "Who is older?".
+    const a = testing.allocator;
+    const qwen = "Anna:<|vision_start|><|image_pad|><|vision_end|>Bert:<|vision_start|><|image_pad|><|vision_end|>Who is older?<|im_end|>";
+    const glm = "Anna:<|begin_of_image|><|image|><|end_of_image|>Bert:<|begin_of_image|><|image|><|end_of_image|>Who is older?<|assistant|>";
+    const muse = "Anna:<|patch|>Bert:<|patch|>Who is older?<|eot|>";
+    const img = "<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>";
+    const inkling = "<|content_text|>Anna:" ++ img ++ "Bert:" ++ img ++ "Who is older?<|end_message|>";
+    const cases = [_][2][]const u8{
+        .{ @embedFile("../../fixtures/qwen38_27b_chat_template.jinja"), qwen },
+        .{ @embedFile("../../fixtures/qwen4_chat_template.jinja"), qwen },
+        .{ @embedFile("../../fixtures/glm5_next_chat_template.jinja"), glm },
+        .{ @embedFile("../../fixtures/glm5_next_chat_template_1015.jinja"), glm },
+        .{ @embedFile("../../fixtures/inkling_chat_template.jinja"), inkling },
+        .{ @embedFile("../../fixtures/inkling2_chat_template.jinja"), inkling },
+        .{ @embedFile("../../fixtures/lfm2_vl_chat_template.jinja"), "Anna:<image>Bert:<image>Who is older?<|im_end|>" },
+        .{ @embedFile("../../fixtures/minicpmv4_7_chat_template.jinja"), "Anna:\n<|image_pad|>\nBert:\n<|image_pad|>\nWho is older?<|im_end|>" },
+        .{ @embedFile("../../fixtures/muse_chat_template.jinja"), muse },
+        .{ @embedFile("../../fixtures/muse15_chat_template.jinja"), muse },
+    };
+    const images = [_]ImageData{ .{ .pixels = "", .width = 1, .height = 1, .text_lines = 1 }, .{ .pixels = "", .width = 1, .height = 1, .text_lines = 2 } };
+    const messages = [_]Message{.{ .role = "user", .content = "Anna:\nBert:\nWho is older?", .images = &images }};
+    for (cases) |c| {
+        const config = ChatConfig{ .chat_template = c[0], .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+        const out = try renderChatTemplate(a, &messages, &config, null, null, false, null, false);
+        defer a.free(out);
+        testing.expect(std.mem.indexOf(u8, out, c[1]) != null) catch |err| {
+            std.debug.print("{s}\n", .{out});
+            return err;
+        };
+    }
+}
+
+test "media: an image keeps its place when system text or a tool wrapper goes in front of its message" {
+    const a = testing.allocator;
+    // Rejects a system turn and names no tools.
+    const tpl = "{% for m in messages %}{% if m.role == 'system' %}{{ raise_exception('no system') }}{% endif %}[{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{{ p.text if p.type == 'text' else '<img>' }}|{% endfor %}{% endif %}]{% endfor %}";
+    const lead = ImageData{ .pixels = "", .width = 1, .height = 1 };
+    var second = lead;
+    second.text_lines = 1;
+    const images = [_]ImageData{ lead, second };
+    const calls = [_]ToolCall{.{ .id = "c1", .name = "read", .arguments = "{}" }};
+    const messages = [_]Message{
+        .{ .role = "system", .content = "Be brief.\nBe kind." },
+        .{ .role = "user", .content = "page 1\npage 2", .images = &images },
+        .{ .role = "assistant", .content = "", .tool_calls = &calls },
+        .{ .role = "tool", .content = "page 1\npage 2", .tool_call_id = "c1", .images = &images },
+    };
+    const config = ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    const out = try renderChatTemplate(a, &messages, &config, null, null, false, null, false);
+    defer a.free(out);
+    try testing.expect(std.mem.startsWith(u8, out, "[<img>|Be brief.\nBe kind.\n\npage 1|<img>|page 2|]"));
+    try testing.expect(std.mem.endsWith(u8, out, "[<img>|<tool_response>\npage 1|<img>|page 2\n</tool_response>|]"));
 }
 
 test "renderChatTemplate: Flint's template renders tools, tool history and reasoning byte-exact with jinja2" {

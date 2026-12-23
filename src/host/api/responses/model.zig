@@ -8,6 +8,7 @@ const std = @import("std");
 const chat_mod = @import("../../chat/chat.zig");
 const appendJsonString = @import("../../../sdk/util/json_text.zig").appendJsonString;
 const jsonEscape = @import("../format.zig").jsonEscape;
+const request_text = @import("../request_text.zig");
 
 // ─── small json helpers ──────────────────────────────────────────────────
 
@@ -724,6 +725,8 @@ fn joinReasoningTurn(
     pi.messages.items.len = before;
 }
 
+const text_kinds = [_][]const u8{ "input_text", "text", "output_text" };
+
 /// Join the text parts (`input_text`/`text`/`output_text`) of a Responses
 /// content array into `dest` in order, newline-separated; empty parts are
 /// skipped, matching the `joinedTextParts` convention in server.zig.
@@ -733,15 +736,9 @@ fn appendTextParts(
     parts: []const std.json.Value,
 ) !void {
     for (parts) |part| {
-        if (part != .object) continue;
-        const pt_val = part.object.get("type") orelse continue;
-        if (pt_val != .string) continue;
-        const pt = pt_val.string;
-        if (!std.mem.eql(u8, pt, "input_text") and !std.mem.eql(u8, pt, "text") and !std.mem.eql(u8, pt, "output_text")) continue;
-        const tx = part.object.get("text") orelse continue;
-        if (tx != .string or tx.string.len == 0) continue;
+        const text = request_text.partText(part, &text_kinds) orelse continue;
         if (dest.items.len > 0) try dest.append(allocator, '\n');
-        try dest.appendSlice(allocator, tx.string);
+        try dest.appendSlice(allocator, text);
     }
 }
 
@@ -758,7 +755,9 @@ fn appendImageParts(
         for (image_list.items) |img| allocator.free(img.pixels);
         image_list.deinit(allocator);
     }
+    var lines: usize = 0;
     for (parts) |part| {
+        lines += request_text.partLines(part, &text_kinds);
         if (part != .object) continue;
         const pt_val = part.object.get("type") orelse continue;
         if (pt_val != .string) continue;
@@ -769,9 +768,11 @@ fn appendImageParts(
             .object => |io| if (io.get("url")) |u| (if (u == .string) u.string else continue) else continue,
             else => continue,
         };
+        const n = image_list.items.len;
         if (image_decoder) |dec| if (!dec(allocator, &image_list, url, vp)) {
             pi.image_decode_failed = true;
         };
+        for (image_list.items[n..]) |*img| img.text_lines = lines;
     }
     if (image_list.items.len == 0) {
         image_list.deinit(allocator);
@@ -1649,6 +1650,35 @@ test "parseInput keeps a user message input_image" {
     try std.testing.expectEqualStrings("user", pi.messages.items[0].role);
     try std.testing.expectEqualStrings("what is this", pi.messages.items[0].content);
     try std.testing.expectEqual(@as(usize, 1), pi.messages.items[0].images.?.len);
+}
+
+test "parseInput: an image keeps its place between the text parts, as DeepSeek's encoder renders it" {
+    const allocator = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\[{"role":"user","content":[{"type":"input_text","text":"Before:"},{"type":"input_image","image_url":"data:,"},{"type":"input_image","file_id":"skipped"},{"type":"input_text","text":"After:\ncropped"},{"type":"input_image","image_url":"data:,"},{"type":"input_image","image_url":"data:,"},{"type":"input_text","text":"What changed?"}]},
+        \\ {"type":"function_call_output","call_id":"call_1","output":[{"type":"input_image","image_url":"data:,"},{"type":"input_text","text":"page 1"},{"type":"input_image","image_url":"data:,"}]}]
+    , .{});
+    defer parsed.deinit();
+    var pi = try parseInput(allocator, parsed.value, null, null, null, testAcceptingDecoder, .{});
+    defer pi.deinit();
+    const cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = allocator, .image_placeholder = "<｜deepseek_image｜>" };
+    const json = try chat_mod.serializeMessagesJsonFor(allocator, pi.messages.items, .null_literal, &cfg);
+    defer allocator.free(json);
+    const out = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer out.deinit();
+    const msgs = out.value.array.items;
+    try std.testing.expectEqual(@as(usize, 2), msgs.len);
+    try std.testing.expectEqualStrings("<｜deepseek_image｜>\n\npage 1\n\n<｜deepseek_image｜>", msgs[1].object.get("content").?.string);
+    // The same parts through the release's encoding.py (tests/dsv41_template_ab.py).
+    const cases = try std.json.parseFromSlice(std.json.Value, allocator, @embedFile("../../../fixtures/dsv41_template_cases.json"), .{});
+    defer cases.deinit();
+    const prompt = try std.mem.concat(allocator, u8, &.{ "<｜begin▁of▁sentence｜><｜User｜>", msgs[0].object.get("content").?.string, "<｜Assistant｜></think>" });
+    defer allocator.free(prompt);
+    for (cases.value.array.items) |c| {
+        if (std.mem.eql(u8, c.object.get("label").?.string, "images between text/chat"))
+            return std.testing.expectEqualStrings(c.object.get("expected").?.string, prompt);
+    }
+    return error.CaseMissing;
 }
 
 test "parseInput records a function_call_output image the decoder could not read" {

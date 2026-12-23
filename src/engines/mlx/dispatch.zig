@@ -81,6 +81,7 @@ pub fn moduleSpecWiring(self: *const Transformer) bool {
     // through `ownsModuleDecodeState` while rewinding rejected drafts via lockstep `cache.truncate`, so sidecar
     // DFlash/DSpark speculation engages normally.
     if (self.plugin) |b| if (b.dist_peer) |p| if (p.mode == .tensor) {
+        if (p.tensor_slots != 0) return true;
         if (servedCaps(self)) |c| if (c.verify_truncates and !c.owns_decode_state) return false;
     };
     return self.ownsModuleDecodeState() or self.sharesModuleReadonlyState();

@@ -37,7 +37,8 @@ final class SettingsSectionResetTests: XCTestCase {
         o.apiKey = "hunter2"; o.apiKeyStrict = true; o.toolAutocorrect = false; o.skipMemPreflight = true
         o.enablePLD = false; o.pldDraftLen = 9; o.pldKeyLen = 9
         o.enableMTP = false; o.mtpDepth = 6
-        o.maxConcurrent = 8; o.kvQuant = .int4; o.hotPrefixCacheEnabled = false; o.prefixCacheEntries = 99
+        o.enableRecall = true; o.recallGiB = 2; o.recallShared = true
+        o.maxConcurrent = 8; o.batchedDecode = false; o.kvQuant = .int4; o.hotPrefixCacheEnabled = false; o.prefixCacheEntries = 99
         o.prefixCacheMem = "9GB"; o.enablePrefixCacheDisk = true; o.prefixCacheDisk = "99GB"
         o.llamaKvQuant = .q4; o.llamaCacheEntries = 9; o.llamaMtpDrafts = 0; o.llamaUbatch = 2048
         o.tokenizeCacheEntries = 9; o.prefillChunk = 16384; o.idleEvictSecs = 900
@@ -49,7 +50,7 @@ final class SettingsSectionResetTests: XCTestCase {
         o.telegram.allowedChatIds = [42]; o.telegram.agentMode = true
         o.sandbox.enabled = true; o.toolsOnlyWhenAsked = true
         o.voiceClonePath = "/tmp/clip.wav"; o.voiceCloneEnabled = false
-        o.voiceCloneLabel = "My clip"; o.wakePhrase = "hey robot"
+        o.voiceCloneLabel = "My clip"; o.wakePhrase = "hey robot"; o.thinkingSound = false
         o.transcribeEngine = .nemotron; o.transcriptNotesModel = ServerOptions.notesOff; o.transcriptAutoStopMinutes = 60; o.transcriptAutoStartCamera = true
         return o
     }
@@ -106,6 +107,7 @@ final class SettingsSectionResetTests: XCTestCase {
 
         // Voice fields went back to default…
         XCTAssertEqual(after.wakePhrase, ServerOptions().wakePhrase)
+        XCTAssertTrue(after.thinkingSound)
         XCTAssertEqual(after.voiceClonePath, "")
         XCTAssertEqual(after.transcribeEngine, .combo)
         XCTAssertEqual(after.transcriptNotesModel, "")

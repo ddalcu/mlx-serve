@@ -46,6 +46,15 @@ pub fn sendResponseFramed(stream: *Conn, status: []const u8, content_type: []con
     if (body.len > 0) try stream.writeAll(body);
 }
 
+/// Routes a dashboard or a peer asks every few seconds.
+pub fn isPollingRoute(method: []const u8, path: []const u8) bool {
+    if (std.mem.eql(u8, method, "OPTIONS")) return true;
+    if (!std.mem.eql(u8, method, "GET")) return false;
+    const polled = [_][]const u8{ "/health", "/metrics", "/metrics.json", "/props", "/v1/models", "/v1/load-progress", "/api/tags", "/api/ps", "/api/version" };
+    for (polled) |p| if (std.mem.eql(u8, path, p)) return true;
+    return false;
+}
+
 pub fn logHttpRequest(method: []const u8, path: []const u8, body: []const u8) void {
     if (!log.isDebug()) return;
     log.debug("[http] -> {s} {s} body={d}b\n", .{ method, path, body.len });
@@ -115,15 +124,13 @@ fn logHttpStreamStart(kind: []const u8) void {
 }
 
 pub fn logHttpSseEvent(event_name: []const u8, data: []const u8) void {
-    if (!log.isDebug()) return;
-    log.debug("[http] <- sse event={s} data={d}b\n", .{ event_name, data.len });
-    logHttpBody("[http] sse data", data);
+    log.trace("[http] <- sse event={s} data={d}b\n", .{ event_name, data.len });
+    log.trace("[http] sse data: {s}\n", .{data});
 }
 
 pub fn logHttpSseData(data: []const u8) void {
-    if (!log.isDebug()) return;
-    log.debug("[http] <- sse data={d}b\n", .{data.len});
-    logHttpBody("[http] sse data", data);
+    log.trace("[http] <- sse data={d}b\n", .{data.len});
+    log.trace("[http] sse data: {s}\n", .{data});
 }
 
 /// Cap on how much of a BINARY body reaches the debug log.
@@ -315,4 +322,11 @@ test "debug body log bounds BINARY but never truncates text (multipart PNG class
     // generous buffer can't reintroduce the megabyte dump.
     var huge: [BODY_LOG_LIMIT * 2]u8 = undefined;
     try testing.expectEqual(@as(usize, BODY_LOG_LIMIT), bodyPreview(&huge, big).len);
+}
+
+test "polling routes are the dashboard's GETs, not a request's" {
+    try testing.expect(isPollingRoute("GET", "/metrics.json"));
+    try testing.expect(isPollingRoute("GET", "/v1/models"));
+    try testing.expect(!isPollingRoute("POST", "/v1/chat/completions"));
+    try testing.expect(!isPollingRoute("GET", "/v1/responses/abc"));
 }

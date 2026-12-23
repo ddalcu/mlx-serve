@@ -15,6 +15,7 @@ const model_registry_mod = @import("../registry/registry.zig");
 const model_discovery = @import("../registry/discovery.zig");
 const peekStubMeta = @import("../registry/stub_cache.zig").peek;
 const stubMeta = @import("../registry/stub_cache.zig").stubMeta;
+const stubServesEmbeddings = @import("../registry/stub_cache.zig").servesEmbeddings;
 const served_context = @import("../registry/served_context.zig");
 const served_stub = @import("../registry/served_stub.zig");
 const model_settings_mod = @import("../registry/model_settings.zig");
@@ -123,8 +124,9 @@ const ReadyCaps = struct {
 /// hid the peer's model as "no chat models" while chatting on it (live
 /// ). The unloaded GGUF stub path already advertises the chat set
 /// unconditionally; loaded must never advertise less than its stub.
-fn readyHasChat(is_encoder_only: bool, chat_template_len: usize, has_embedded_lm: bool) bool {
-    if (is_encoder_only) return false;
+/// An embedding model never chats: a decoder embedder (Qwen3-Embedding) ships a chat template too.
+fn readyHasChat(serves_embeddings: bool, chat_template_len: usize, has_embedded_lm: bool) bool {
+    if (serves_embeddings) return false;
     return chat_template_len > 0 or has_embedded_lm;
 }
 
@@ -253,7 +255,7 @@ pub fn renderModelEntry(
         defer if (limits) |fields| allocator.free(fields);
 
         const has_chat = readyHasChat(
-            config.is_encoder_only,
+            config.hasEmbeddingCapability(),
             chat_config.chat_template.len,
             entry.engineBacked(),
         );
@@ -434,12 +436,7 @@ pub fn renderModelEntry(
     // present. Cached reasoning levels require a known template; audio stays load-gated.
     const is_encoder_stub = std.mem.eql(u8, entry.arch_hint, "bert") or
         (sm.found and sm.is_encoder);
-    // Decoder embedding stubs (issue #116): StubMeta's pooling signal
-    // (config key / sidecar), plus the known-family name rule for the
-    // metadata-less mlx-community conversions — the SAME `poolingFromDirName`
-    // the load path uses, so stub and loaded capability can't disagree.
-    const stub_has_embedding = (sm.found and sm.has_embedding) or
-        model_mod.poolingFromDirName(std.fs.path.basename(entry.path), entry.arch_hint) != null;
+    const stub_has_embedding = stubServesEmbeddings(sm, entry.path, entry.arch_hint);
     // GGUF discovery stub (issue #59): no config.json to read StubMeta from,
     // but the embedded llama.cpp engine always serves chat (the GGUF's own
     // template is adopted at load), so advertise the chat capability set the
@@ -455,8 +452,8 @@ pub fn renderModelEntry(
     // Native media-gen stub (image/audio/video) — advertise the modality from
     // the discovery-peeked arch_hint so the app can find it before loading.
     const media_modality = media_mod.modalityFromType(entry.arch_hint);
-    const stub_chat = media_modality == null and !is_encoder_stub and
-        (is_gguf_stub or (sm.found and !sm.has_transcription and !sm.is_aligner and sm.has_chat));
+    const stub_chat = media_modality == null and !is_encoder_stub and !stub_has_embedding and
+        (is_gguf_stub or (sm.found and !sm.is_aligner and sm.has_chat));
     const reasoning = if (stub_chat and !is_gguf_stub and !@import("../plugins/loader.zig").engineServes(entry.path)) sm.reasoning_levels else null;
     const caps_part: []const u8 = blk: {
         if (media_modality) |m| {
@@ -470,7 +467,7 @@ pub fn renderModelEntry(
         }
         if (is_encoder_stub) break :blk try allocator.dupe(u8, ",\"capabilities\":[\"embeddings\"]");
         if (is_gguf_stub) break :blk try allocator.dupe(u8, ",\"capabilities\":[\"chat\",\"tool_use\",\"streaming\",\"json_schema\"]");
-        if (sm.found and sm.has_transcription) break :blk try allocator.dupe(u8, ",\"capabilities\":[\"transcription\"]");
+        if (sm.found and sm.has_transcription and !sm.has_chat) break :blk try allocator.dupe(u8, ",\"capabilities\":[\"transcription\"]");
         if (sm.found and sm.is_aligner) break :blk try allocator.dupe(u8, ",\"capabilities\":[\"alignment\"]");
         if (!sm.found or !(sm.has_chat or sm.has_vision or stub_has_embedding)) break :blk try allocator.dupe(u8, "");
         var b = std.ArrayList(u8).empty;
@@ -486,13 +483,14 @@ pub fn renderModelEntry(
                 cnt.* += 1;
             }
         }.call;
-        if (sm.has_chat) {
+        if (stub_chat) {
             try add(allocator, &b, &n, "chat");
             try add(allocator, &b, &n, "tool_use");
             try add(allocator, &b, &n, "streaming");
             try add(allocator, &b, &n, "json_schema");
         }
         if (sm.has_vision) try add(allocator, &b, &n, "vision");
+        if (sm.has_transcription) try add(allocator, &b, &n, "transcription");
         if (stub_has_embedding) try add(allocator, &b, &n, "embeddings");
         if (reasoning != null) try add(allocator, &b, &n, "reasoning");
         try b.append(allocator, ']');
@@ -1693,15 +1691,13 @@ test "the /v1/models render reads no pack under the registry lock; a row the off
     try testing.expect(lp.value.object.get("agent_budget") == null);
 }
 
-test "readyCapsJson: embeddings capability — encoders alone, decoders beside chat" {
+test "readyCapsJson: embeddings alone, or beside any chat flags it is given" {
     const a = std.testing.allocator;
     // Encoder-only (BERT/EmbeddingGemma): embeddings, nothing else.
     var enc = try readyCapsJson(a, .{ .has_embedding = true });
     defer enc.deinit(a);
     try std.testing.expectEqualStrings("[\"embeddings\"]", enc.items);
-    // A pooling-contracted decoder (Qwen3-Embedding, issue #116) keeps its
-    // chat set AND advertises embeddings — a READY model never advertises
-    // less capability than its stub.
+    // The composer itself pairs any flags it is given.
     var both = try readyCapsJson(a, .{ .has_chat = true, .has_embedding = true });
     defer both.deinit(a);
     try std.testing.expect(std.mem.indexOf(u8, both.items, "\"chat\"") != null);
@@ -1750,6 +1746,61 @@ test "readyCapsJson: every resident media engine surfaces its capability (mesh -
         "[\"chat\",\"tool_use\",\"streaming\",\"reasoning\",\"json_schema\"]",
         chat.items,
     );
+}
+
+test "a loaded decoder embedding model advertises embeddings only, template or not" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var config = model_mod.ModelConfig{ .model_type = "qwen3", .max_position_embeddings = 32768, .pooling_mode = .last_token };
+    var chat_config = chat_mod.ChatConfig{ .chat_template = "{% if enable_thinking %}<think>{% endif %}", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    var ready = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "Qwen3-Embedding-0.6B", .path = "", .state = .ready, .config = &config, .chat_config = &chat_config, .refcount = std.atomic.Value(u32).init(0) });
+    const json = try renderModelEntry(a, io, &ready, null);
+    defer a.free(json);
+    const p = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer p.deinit();
+    const caps = p.value.object.get("capabilities").?.array.items;
+    try testing.expectEqual(@as(usize, 1), caps.len);
+    try testing.expectEqualStrings("embeddings", caps[0].string);
+}
+
+test "an unloaded decoder embedding stub advertises embeddings only" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // The name rule, a `1_Pooling` sidecar, an explicit `pooling_mode`: each beside a chat template.
+    const Case = struct { dir: []const u8, config: []const u8, sidecar: bool };
+    const cases = [_]Case{
+        .{ .dir = "Qwen3-Embedding-0.6B", .config = "{\"model_type\":\"qwen3\",\"max_position_embeddings\":32768}", .sidecar = false },
+        .{ .dir = "my-pack", .config = "{\"model_type\":\"qwen3\",\"max_position_embeddings\":32768}", .sidecar = true },
+        .{ .dir = "other-pack", .config = "{\"model_type\":\"qwen3\",\"max_position_embeddings\":32768,\"pooling_mode\":\"last_token\"}", .sidecar = false },
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [512]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    for (cases) |c| {
+        try tmp.dir.createDirPath(io, c.dir);
+        var sub: [64]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&sub, "{s}/config.json", .{c.dir}), .data = c.config });
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&sub, "{s}/chat_template.jinja", .{c.dir}), .data = "{{ messages }}" });
+        if (c.sidecar) {
+            try tmp.dir.createDirPath(io, try std.fmt.bufPrint(&sub, "{s}/1_Pooling", .{c.dir}));
+            try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&sub, "{s}/1_Pooling/config.json", .{c.dir}), .data = "{\"pooling_mode_lasttoken\":true}" });
+        }
+        const path = try std.fs.path.join(a, &.{ root, c.dir });
+        defer a.free(path);
+        const entry = try reg.registerStubWithArch(c.dir, path, 0, "qwen3");
+        try refreshStubs(a, io, reg);
+
+        const json = try renderModelEntry(a, io, entry, null);
+        defer a.free(json);
+        const p = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+        defer p.deinit();
+        const caps = p.value.object.get("capabilities").?.array.items;
+        try testing.expectEqual(@as(usize, 1), caps.len);
+        try testing.expectEqualStrings("embeddings", caps[0].string);
+    }
 }
 
 test "readyHasChat: embedded-engine GGUF without a chat template still advertises chat" {
@@ -1917,6 +1968,23 @@ test "reasoning efforts: a loaded thinking row lists its distinct levels and the
     try fields(a, io, &ready, null, null);
     config.is_encoder_only = true;
     try fields(a, io, &ready, null, null);
+}
+
+test "an unloaded Nemotron Transcribe pack lists transcription beside its chat set" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"nemo_speechlm\",\"llm_config\":{\"model_type\":\"nemotron_h\",\"hidden_size\":64,\"num_hidden_layers\":2}}" });
+    var path_buf: [512]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("nemo", path, 0);
+    try refreshStubs(a, io, reg);
+    const json = try renderModelEntry(a, io, entry, null);
+    defer a.free(json);
+    try testing.expect(std.mem.indexOf(u8, json, "\"capabilities\":[\"chat\",\"tool_use\",\"streaming\",\"json_schema\",\"transcription\"]") != null);
 }
 
 test "reasoning metadata: ready and unloaded rows report distinct levels and the effective default" {

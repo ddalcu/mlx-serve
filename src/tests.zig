@@ -185,6 +185,7 @@ test {
     _ = @import("host/api/generation_settings.zig");
     _ = @import("sdk/config/model.zig");
     _ = @import("engines/mlx/generate.zig");
+    _ = @import("engines/mlx/prefill_interleave_rearm_test.zig");
     _ = @import("engines/mlx/transformer.zig");
     _ = @import("engines/mlx/vision_encoder.zig");
     _ = @import("sdk/vision/qwen_vision.zig");
@@ -392,8 +393,10 @@ test {
     _ = @import("host/media_jobs/plugin/http.zig");
     _ = @import("plugins/yue2/yue2.zig");
     _ = @import("sdk/bases/dit.zig");
-    _ = @import("plugins/trellis2/sparse.zig");
+    _ = @import("sdk/mesh/sparse.zig");
+    _ = @import("sdk/mesh/ss_decoder.zig");
     _ = @import("plugins/trellis2/trellis2.zig");
+    _ = @import("sdk/vision/dinov2.zig");
     _ = @import("sdk/vision/dinov3.zig");
     _ = @import("plugins/trellis2/mesh.zig");
     _ = @import("plugins/trellis2/remesh.zig");

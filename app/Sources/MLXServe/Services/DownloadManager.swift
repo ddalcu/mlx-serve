@@ -377,6 +377,7 @@ class DownloadManager: ObservableObject {
         case "trellis2": return "microsoft/TRELLIS-image-large/ckpts/ss_dec_conv3d_16l8_fp16.safetensors"
         case "pixal3d": return "ckpts/tex_dec_next_dc_f16c32_fp16.safetensors"
         case "idol": return "vae/model.safetensors"
+        case "flito": return "generator.safetensors"
         default: return nil
         }
     }
@@ -1451,7 +1452,11 @@ class DownloadManager: ObservableObject {
         guard let dir = existingModelDir(rootDir: modelsRoot, repoId: comp.repo) else { return false }
         let fm = FileManager.default
         for marker in comp.readyMarkers {
-            guard fm.fileExists(atPath: (dir as NSString).appendingPathComponent(marker)) else { return false }
+            if fm.fileExists(atPath: (dir as NSString).appendingPathComponent(marker)) { continue }
+            // Phonon packs with a speaker table store their voices in the model itself.
+            guard marker == "default-voice.safetensors",
+                  let config = try? PhononVoiceCatalog.Config.read(URL(fileURLWithPath: dir)),
+                  !config.builtIn.isEmpty else { return false }
         }
         // A pack that names its weight index as a marker is ready only
         // with every shard the index declares; its head alone is a .safetensors.

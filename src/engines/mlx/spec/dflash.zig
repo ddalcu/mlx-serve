@@ -79,6 +79,8 @@ pub const DflashPol = struct {
     drafting: dflash_policy.Drafting = .{},
     /// Verify exactly this many rows (t1 included) whenever the draft has them; 0 = the policy chooses.
     pin_rows: u32 = 0,
+    /// Verify cost ladder shape for this target (`.glm` default; `.nemochonk` for flat dense+MXFP4 MoE).
+    ladder: dflash_policy.VerifyLadder = .glm,
     /// What a plain tick costs on this machine at this context, from this request's own pipelined ticks.
     /// The shared round-cost table is no source: its plain cell folds transition ticks and, once stale,
     /// takes one outlier at half weight.
@@ -295,9 +297,11 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     // drawn with the verify row's key, rows kept only while they match.
     const serial = self.sampling.keyed and self.sampling.temperature > 0.01 and self.sampling.seed != null;
     const stochastic = self.sampling.temperature > 0.01 and !serial;
-    // Prefix snapshots keep assistant K/V without the LiLiCorr anchor.
-    // A plain round supplies a fresh committed row for the next draft.
-    if (m_draft == 0 or (model.lilicorr != null and dctx.anchor.ctx == null))
+    // Prefix snapshots keep assistant K/V without the LiLiCorr anchor, and a `.company`
+    // re-arm starts on an empty window. A plain round supplies a fresh committed row for
+    // the next draft in both cases.
+    const empty_window = dctx.absLen() == dctx.base_pos and self.dflash_pending_rows == 0;
+    if (m_draft == 0 or (model.lilicorr != null and dctx.anchor.ctx == null) or empty_window)
         return try self.dflashPlainRound(allocator, t1, serial, stochastic, mtp_seed_round);
     if (self.dflash_pol != null) if (try self.dflashCopyRound(allocator, t1, anchor_pos, kv_step_snap, serial, stochastic, tracing, &ph, dflash_kv_watch)) |res| return res;
     // DFlash2 path selector: when the sidecar ships one, drafts come from
@@ -1022,11 +1026,11 @@ pub const DFLASH_COPY_MAX: u32 = dflash_policy.MAX_DRAFTS;
 /// the record's own landing bands (the band its last proposal matched in),
 /// against this request's measured plain cost. `pol.copy` is deliberately
 /// untouched — that ladder stays trained by in-context copies alone.
-fn recordRowsFor(rd: *const recall_mod.Reader, avail: usize, plain_ms: f32) u32 {
+fn recordRowsFor(ladder: dflash_policy.VerifyLadder, rd: *const recall_mod.Reader, avail: usize, plain_ms: f32) u32 {
     var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
     const n = @min(avail, p.len);
     @memset(p[0..n], @floatCast(rd.landingRate()));
-    return dflash_policy.chooseRows(p[0..n], &dflash_policy.priorCosts(plain_ms)).rows;
+    return dflash_policy.chooseRows(p[0..n], &dflash_policy.priorCostsFor(ladder, plain_ms)).rows;
 }
 
 /// A round whose drafts are the context's own continuation after `t1` (an echo, an edit, a repeated block):
@@ -1060,9 +1064,9 @@ pub fn dflashCopyRound(self: *Generator, allocator: std.mem.Allocator, t1: u32, 
     const avail: usize = @min(f.draft.len, DFLASH_COPY_MAX, @as(usize, self.max_tokens -| self.completion_tokens -| 1));
     if (avail == 0) return null;
     const rows = pinnedRows(pol, avail) orelse if (from_record)
-        recordRowsFor(&self.recall.?, avail, pol.plain.ms)
+        recordRowsFor(pol.ladder, &self.recall.?, avail, pol.plain.ms)
     else
-        dflash_policy.copyRowsFor(&pol.copy, f.suffix, avail, pol.plain.ms);
+        dflash_policy.copyRowsForLadder(pol.ladder, &pol.copy, f.suffix, avail, pol.plain.ms);
     if (rows < 2) return null;
     const m: u32 = rows - 1;
     var ids: [dflash_policy.MAX_DRAFTS]i32 = undefined;
@@ -1330,6 +1334,32 @@ pub fn dflashSettle(self: *Generator, allocator: std.mem.Allocator, covers: usiz
     if (dctx.absLen() > covers and covers >= dctx.base_pos) try dctx.cache.truncate(covers - dctx.base_pos, self.xfm.s);
 }
 
+/// Back from the batched group after a `.company` yield (`specYieldTick` calls this once the slot
+/// stops yielding): re-arm on a FRESH assistant window. Plain rounds never extended `dflash_ctx`,
+/// so its pre-yield rows are stale by the overlap's length — a late-starting window at the live
+/// position is self-consistent (sliding-window semantics, the same rule hot-prefix reuse leans on).
+/// The first round back seeds it through `dflashPlainRound` via the empty-window gate, so the
+/// re-arm costs one plain forward and recovers drafting as captures accumulate.
+pub fn rearmDflashAfterCompany(self: *Generator, allocator: std.mem.Allocator) !void {
+    std.debug.assert(self.spec_disabled_runtime and self.spec_disable_reason == .company);
+    const model = self.dflash orelse return;
+    // Parked captures cover positions behind the fresh window — drop them.
+    for (self.dflash_pending.items) |a| _ = mlx.mlx_array_free(a);
+    self.dflash_pending.clearRetainingCapacity();
+    self.dflash_pending_rounds = 0;
+    self.dflash_pending_rows = 0;
+    const moe_path = self.xfm.moe_layers != null or plugin_driver.positionsOf(self.xfm) == .gdn;
+    const hybrid_path = plugin_driver.positionsOf(self.xfm) == .hybrid;
+    const anchor_pos: usize = if (moe_path or hybrid_path) self.ctx.moe_seq_offset.* else self.ctx.cache.step;
+    var fresh = try dflash_mod.DflashCtx.init(allocator, model, anchor_pos);
+    errdefer fresh.deinit();
+    if (self.dflash_ctx) |*d| d.deinit();
+    self.dflash_ctx = fresh;
+    self.spec_disabled_runtime = false;
+    self.spec_disable_reason = .none;
+    log.info("  dflash=re-armed (company left; assistant window restarts at {d})\n", .{anchor_pos});
+}
+
 pub fn dflashMtpFallbackActive(self: *const Generator) bool {
     return self.dflash_pol != null and self.mtp != null and self.dflash != null and !self.dflash_mtp_retired and
         self.dflash.?.lilicorr == null and self.dflash.?.markov == null and
@@ -1406,7 +1436,7 @@ pub fn dflashLazyPlanWidth(pol: *DflashPol, m_draft: u32, plain_ms: f32) u32 {
     if (pol.pin_rows > 0) return @max(@as(u32, 1), @min(pol.pin_rows, m_draft + 1) - 1);
     var p_acc: [dflash_policy.MAX_DRAFTS]f32 = undefined;
     pol.acc.fill(p_acc[0..m_draft]);
-    var costs = dflash_policy.priorCosts(plain_ms);
+    var costs = dflash_policy.priorCostsFor(pol.ladder, plain_ms);
     const draft_sunk: f32 = if (pol.draft.ms > 0) pol.draft.ms else DFLASH_LAZY_DRAFT_SUNK_SHARE * plain_ms;
     for (1..costs.len) |r| costs[r] += draft_sunk;
     // Once drafting is committed for this round, verify at least one draft row (R >= 2).
@@ -1441,7 +1471,7 @@ pub fn dflashPolicyRows(self: *Generator, sel: *const dflash_mod.SelectedPath, m
     const pol = &self.dflash_pol.?;
     var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
     for (sel.conf[0..m_draft], p[0..m_draft]) |c, *out| out.* = pol.calib.probability(c);
-    var costs = dflash_policy.priorCosts(self.dflashPlainMs());
+    var costs = dflash_policy.priorCostsFor(pol.ladder, self.dflashPlainMs());
     // The assistant draft forward + head + selector is already paid on this round:
     // include the measured sunk draft time when choosing R so we maximize
     // E[tokens(R)] / (draft_ms + verify_ms(R)) instead of discarding usable drafts for R=1.

@@ -105,6 +105,7 @@ pub const Worker = struct {
     prompt: std.ArrayList(u32) = .empty,
     active: bool = false,
     off: usize = 0,
+    width: u32 = 1,
 
     pub fn deinit(w: *Worker) void {
         w.releaseSlot();

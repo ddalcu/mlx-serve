@@ -9,6 +9,7 @@ const ple = @import("../../../plugins/qwen4_exp/ple.zig");
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
 const Transformer = @import("../transformer.zig").Transformer;
 const Bound = @import("driver.zig").Bound;
+const tensor_prefix = @import("../cluster/tensor_prefix.zig");
 
 const MAX_GROUP = 64;
 
@@ -18,6 +19,11 @@ pub fn slotId(b: *Bound, ctx: *ForwardCtx) u32 {
         b.next_slot +%= 1;
         if (b.next_slot == 0 or b.next_slot == ForwardCtx.shell_slot) b.next_slot = 1;
         ctx.plugin_slot = b.next_slot;
+        if (b.dist_peer) |p| if (p.tensor_slots != 0) {
+            // Warmup's shell never passes through request teardown.
+            if (p.selected == ForwardCtx.shell_slot) releaseId(b, p.selected);
+            b.tensor_live += 1;
+        };
     }
     return ctx.plugin_slot;
 }
@@ -86,11 +92,19 @@ pub fn defersHost(xfm: *const Transformer) bool {
 pub fn release(xfm: *Transformer, ctx: *ForwardCtx) void {
     const b = xfm.plugin orelse return;
     if (ctx.plugin_slot == 0) return;
-    if (!b.isRetainedSlot(ctx.plugin_slot)) {
-        if (b.dist_peer) |p| if (p.mirror_prefix) @import("../cluster/tensor_prefix.zig").release(p, ctx.plugin_slot);
-        if (b.table.release_slot) |f| f(b.model, ctx.plugin_slot);
-    }
+    releaseId(b, ctx.plugin_slot);
     ctx.plugin_slot = 0;
+}
+
+fn releaseId(b: *Bound, id: u32) void {
+    if (b.dist_peer) |p| if (p.tensor_slots != 0) {
+        @import("../cluster/distributed.zig").broadcastPluginTpFree(p, id);
+        if (id != ForwardCtx.shell_slot) b.tensor_live -= 1;
+    };
+    if (!b.isRetainedSlot(id)) {
+        if (b.dist_peer) |p| if (p.mirror_prefix) tensor_prefix.release(p, id);
+        if (b.table.release_slot) |f| f(b.model, id);
+    }
 }
 
 /// Engine code is about to drive the plugin's module directly for this slot (DSpark): its state becomes the module's.

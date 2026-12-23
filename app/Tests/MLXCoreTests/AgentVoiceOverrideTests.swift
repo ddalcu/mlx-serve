@@ -24,9 +24,17 @@ final class AgentVoiceOverrideTests: XCTestCase {
             .clone(clipPath: "/c.wav"))
     }
 
-    /// Settings offers Qwen3-TTS, Kokoro and LFM3 only; Kokoro is the default, and a saved system voice becomes it.
+    @MainActor func testPhononVoice() throws {
+        let options = options { $0.voiceEngine = .phonon }
+        XCTAssertEqual(ActiveAgentVoice.neuralVoice(agent: nil, options: options), .phonon)
+        let body = VoiceCloneTTS.requestBody(model: "phonon", text: "Hello", voice: .phonon)
+        XCTAssertEqual(body["voice"] as? String, "default")
+        XCTAssertNil(body["ref_audio"])
+        XCTAssertEqual(try JSONDecoder().decode(AgentVoice.self, from: JSONEncoder().encode(AgentVoice.phonon)), .phonon)
+    }
+
     func testSettingsOfferNoSystemVoiceAndASavedOneBecomesKokoro() throws {
-        XCTAssertEqual(VoiceEngine.selectable, [.clone, .kokoro, .lfm3])
+        XCTAssertEqual(VoiceEngine.selectable, [.clone, .kokoro, .lfm3, .phonon])
         XCTAssertEqual(ServerOptions().voiceEngine, .kokoro)
         let saved = try JSONDecoder().decode(ServerOptions.self, from: Data(#"{"voiceEngine":"system"}"#.utf8))
         XCTAssertEqual(saved.voiceEngine, .kokoro)

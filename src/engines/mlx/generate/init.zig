@@ -1013,7 +1013,7 @@ pub fn initWithOptions(
         const last_ns = prefill_sw.read() - last_start_ns;
         const total_ns = prefill_sw.read();
         const ms = std.time.ns_per_ms;
-        std.debug.print(
+        log.info(
             "  [prefill-trace] tokens={d} chunks={d} chunk_size={d} chunk_widths={d}..{d} chunked={d}ms eval={d}ms last_token={d}ms total={d}ms{s}{s}{s}\n",
             .{
                 prompt_ids.len,
@@ -1132,6 +1132,7 @@ pub fn initWithOptions(
         else
             0;
         const dflash_whole_block = xfm.config.caps().dflash_whole_block;
+        const dflash_ladder: dflash_policy.VerifyLadder = if (xfm.config.caps().dflash_flat_verify) .nemochonk else .glm;
         var gen = Generator{
             .xfm = xfm,
             .model_has_mtp = options.model_has_mtp,
@@ -1174,7 +1175,7 @@ pub fn initWithOptions(
             .dflash = if (dflash_active) options.dflash else null,
             .dflash_ctx = dflash_ctx,
             .dflash_block_size = dflash_bs,
-            .dflash_pol = if (dflash_active and options.dflash_policy) .{ .plain = .seeded, .pin_rows = if (dflash_whole_block) dflash_bs else 0, .drafting = .{ .whole_block = dflash_whole_block } } else null,
+            .dflash_pol = if (dflash_active and options.dflash_policy) .{ .ladder = dflash_ladder, .plain = dflash_policy.PlainCost.seededFor(dflash_ladder.priorPlainMs()), .pin_rows = if (dflash_whole_block) dflash_bs else 0, .drafting = .{ .whole_block = dflash_whole_block } } else null,
             .dflash_min_accepted_per_round = options.dflash_min_accepted_per_round,
             .mtp = if (mtp_active or mtp_fallback_on) options.mtp else null,
             .mtp_accept_graph = accept_route.graph,

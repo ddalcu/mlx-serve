@@ -7394,6 +7394,20 @@ pub const Snap = struct {
 
     const LSnap = struct { win: A, comp: ?Rows, idx_k: ?Rows, pend_kv: A, pend_gate: A };
 
+    /// Tokens its compressed rows hold before an append regrows them; 0 for a slice, whose restore rebuilds them.
+    pub fn capacity(self: *const Snap, m: *const Dsv41Model) usize {
+        if (!self.whole) return 0;
+        var cap: usize = std.math.maxInt(usize);
+        for (self.layers, 0..) |l, li| {
+            const r = m.ratio(li);
+            if (r == 0) continue;
+            for ([_]?Rows{ l.comp, l.idx_k }) |rows| if (rows) |rw| {
+                cap = @min(cap, rw.cap * r);
+            };
+        }
+        return if (cap == std.math.maxInt(usize)) 0 else cap;
+    }
+
     pub fn deinit(self: *Snap, gpa: std.mem.Allocator) void {
         for (self.layers) |*l| {
             for ([_]A{ l.win, l.pend_kv, l.pend_gate }) |a| if (a.ctx != null) {
@@ -7475,8 +7489,8 @@ pub fn sliceSnap(m: *const Dsv41Model, gpa: std.mem.Allocator, sn: *const Snap, 
     out.n = n;
     out.whole = false;
     for (out.layers, m.layers[0..out.layers.len]) |*l, *ly| {
-        if (l.comp) |*r| r.used = n / ly.ratio;
-        if (l.idx_k) |*r| r.used = n / ly.ratio;
+        if (l.comp) |*r| try cutRows(r, n / ly.ratio, m.s);
+        if (l.idx_k) |*r| try cutRows(r, n / ly.ratio, m.s);
         for ([_]*A{ &l.pend_kv, &l.pend_gate }) |a| hold(a, none);
     }
     return out;
@@ -7629,6 +7643,21 @@ fn importedRows(used: usize, width: usize, dt: mlx.mlx_dtype, s: S) !Rows {
     try mlx.check(mlx.mlx_zeros(&buf, &[_]c_int{ ci(cap), ci(width) }, 2, dt, s));
     try evalImported(buf);
     return .{ .buf = buf, .used = used, .cap = cap, .width = width, .dtype = dt };
+}
+
+/// Keeps rows [0, n) in a buffer sized for them: a cut that kept its donor's would hold, bill and copy all of it.
+fn cutRows(rows: *Rows, n: usize, s: S) !void {
+    if (try cache_codec.rowCapacity(n, n + 1) >= rows.cap) {
+        rows.used = n;
+        return;
+    }
+    const kept = try rows.view(n, s);
+    defer _ = mlx.mlx_array_free(kept);
+    var out = try importedRows(n, rows.width, rows.dtype, s);
+    errdefer out.deinit();
+    try fillImportedRows(&out, kept, s);
+    rows.deinit();
+    rows.* = out;
 }
 
 fn evalImported(x: A) !void {

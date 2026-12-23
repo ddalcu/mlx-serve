@@ -48,6 +48,7 @@ const graph_call = @import("../../sdk/media/graph_call.zig").call;
 const gelu_blk = @import("../../sdk/blocks/mlp/gelu.zig");
 const timestep = @import("../../sdk/blocks/dit/timestep.zig");
 const int8_attn = @import("../../sdk/blocks/dit/int8_attn.zig");
+const dinov2 = @import("../../sdk/vision/dinov2.zig");
 const S = mlx.mlx_stream;
 
 const LN_EPS: f32 = 1e-6;
@@ -607,229 +608,24 @@ pub fn preprocessImage(allocator: std.mem.Allocator, rgba: []const u8, w: u32, h
 }
 
 // ════════════════════════════════════════════════════════════════════════
-// Conditioner — DINOv2-Large ViT (24 layers, layerscale, CLS+patch tokens).
+// Conditioner — DINOv2-Large ViT (lifted to sdk/vision/dinov2.zig).
 // ════════════════════════════════════════════════════════════════════════
 
-const DinoLayer = struct {
-    ln1_w: mlx.mlx_array,
-    ln1_b: mlx.mlx_array,
-    q: MixedLinear,
-    k: MixedLinear,
-    v: MixedLinear,
-    o: MixedLinear,
-    ls1: mlx.mlx_array,
-    ln2_w: mlx.mlx_array,
-    ln2_b: mlx.mlx_array,
-    fc1: MixedLinear,
-    fc2: MixedLinear,
-    ls2: mlx.mlx_array,
-    fn deinit(self: *DinoLayer) void {
-        _ = mlx.mlx_array_free(self.ln1_w);
-        _ = mlx.mlx_array_free(self.ln1_b);
-        self.q.deinit();
-        self.k.deinit();
-        self.v.deinit();
-        self.o.deinit();
-        _ = mlx.mlx_array_free(self.ls1);
-        _ = mlx.mlx_array_free(self.ln2_w);
-        _ = mlx.mlx_array_free(self.ln2_b);
-        self.fc1.deinit();
-        self.fc2.deinit();
-        _ = mlx.mlx_array_free(self.ls2);
-    }
-};
-
-pub const DinoEncoder = struct {
-    cfg: Hy3dConfig,
-    allocator: std.mem.Allocator,
-    s: S,
-    cls_token: mlx.mlx_array, // [1,1,1024] f16
-    pos_embed: mlx.mlx_array, // [1,1370,1024] f16
-    patch_w: mlx.mlx_array, // [1024,14,14,3] f16 (MLX conv layout)
-    patch_b: mlx.mlx_array, // [1024] f16
-    layers: []DinoLayer,
-    norm_w: mlx.mlx_array,
-    norm_b: mlx.mlx_array,
-
-    pub fn deinit(self: *DinoEncoder) void {
-        _ = mlx.mlx_array_free(self.cls_token);
-        _ = mlx.mlx_array_free(self.pos_embed);
-        _ = mlx.mlx_array_free(self.patch_w);
-        _ = mlx.mlx_array_free(self.patch_b);
-        for (self.layers) |*l| l.deinit();
-        self.allocator.free(self.layers);
-        _ = mlx.mlx_array_free(self.norm_w);
-        _ = mlx.mlx_array_free(self.norm_b);
-    }
-
-    /// pixels [1,3,S,S] f32 (post-preprocess) → features [1,1370,1024] f16.
-    pub fn encode(self: *DinoEncoder, pixels: mlx.mlx_array) !mlx.mlx_array {
-        const s = self.s;
-        const c = self.cfg;
-        const heads: c_int = @intCast(c.dino_heads);
-        const hd: c_int = @intCast(c.dino_hidden / c.dino_heads);
-        const side: c_int = @intCast(c.dino_image_size / c.dino_patch);
-        const H: c_int = @intCast(c.dino_hidden);
-
-        // NCHW → NHWC f16, patch conv (stride = patch), → [1, side², H].
-        const nhwc0 = try transpose(pixels, &[_]c_int{ 0, 2, 3, 1 }, s);
-        defer _ = mlx.mlx_array_free(nhwc0);
-        const nhwc1 = try contig(nhwc0, s);
-        defer _ = mlx.mlx_array_free(nhwc1);
-        const nhwc = try astype(nhwc1, .float16, s);
-        defer _ = mlx.mlx_array_free(nhwc);
-        var convd = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(convd);
-        const p: c_int = @intCast(c.dino_patch);
-        try mlx.check(mlx.mlx_conv2d(&convd, nhwc, self.patch_w, p, p, 0, 0, 1, 1, 1, s));
-        const flat = try reshape(convd, &[_]c_int{ 1, side * side, H }, s);
-        defer _ = mlx.mlx_array_free(flat);
-        const patched = try addA(flat, self.patch_b, s);
-        defer _ = mlx.mlx_array_free(patched);
-
-        // CLS first, + learned pos embed.
-        const with_cls = try concat(&[_]mlx.mlx_array{ self.cls_token, patched }, 1, s);
-        defer _ = mlx.mlx_array_free(with_cls);
-        var x = try addA(with_cls, self.pos_embed, s);
-
-        for (self.layers) |*layer| {
-            const nx = try self.layerForward(x, layer, heads, hd, s);
-            _ = mlx.mlx_array_free(x);
-            x = nx;
-        }
-        defer _ = mlx.mlx_array_free(x);
-        return layerNorm(x, self.norm_w, self.norm_b, s);
-    }
-
-    fn layerForward(self: *DinoEncoder, x: mlx.mlx_array, layer: *const DinoLayer, heads: c_int, hd: c_int, s: S) !mlx.mlx_array {
-        _ = self;
-        const n1 = try layerNorm(x, layer.ln1_w, layer.ln1_b, s);
-        defer _ = mlx.mlx_array_free(n1);
-        const q0 = try layer.q.forward(n1, s);
-        defer _ = mlx.mlx_array_free(q0);
-        const k0 = try layer.k.forward(n1, s);
-        defer _ = mlx.mlx_array_free(k0);
-        const v0 = try layer.v.forward(n1, s);
-        defer _ = mlx.mlx_array_free(v0);
-        const q = try splitHeads(q0, heads, hd, s);
-        defer _ = mlx.mlx_array_free(q);
-        const k = try splitHeads(k0, heads, hd, s);
-        defer _ = mlx.mlx_array_free(k);
-        const v = try splitHeads(v0, heads, hd, s);
-        defer _ = mlx.mlx_array_free(v);
-        const scale: f32 = 1.0 / std.math.sqrt(@as(f32, @floatFromInt(@as(u32, @intCast(hd)))));
-        const attn = try sdpa(q, k, v, scale, s);
-        defer _ = mlx.mlx_array_free(attn);
-        const merged = try mergeHeads(attn, s);
-        defer _ = mlx.mlx_array_free(merged);
-        const o = try layer.o.forward(merged, s);
-        defer _ = mlx.mlx_array_free(o);
-        const o_ls = try mulA(o, layer.ls1, s);
-        defer _ = mlx.mlx_array_free(o_ls);
-        const h1 = try addA(x, o_ls, s);
-        defer _ = mlx.mlx_array_free(h1);
-        const n2 = try layerNorm(h1, layer.ln2_w, layer.ln2_b, s);
-        defer _ = mlx.mlx_array_free(n2);
-        const f1 = try layer.fc1.forward(n2, s);
-        defer _ = mlx.mlx_array_free(f1);
-        const g = try geluErf(f1, s);
-        defer _ = mlx.mlx_array_free(g);
-        const f2 = try layer.fc2.forward(g, s);
-        defer _ = mlx.mlx_array_free(f2);
-        const f_ls = try mulA(f2, layer.ls2, s);
-        defer _ = mlx.mlx_array_free(f_ls);
-        return addA(h1, f_ls, s);
-    }
-};
+pub const DinoEncoder = dinov2.Encoder;
 
 pub fn loadDino(allocator: std.mem.Allocator, cfg: Hy3dConfig, model_dir: []const u8, s: S) !DinoEncoder {
-    var w = try loadFileWeights(allocator, model_dir, "conditioner.safetensors");
-    defer w.deinit();
-    var d: DinoEncoder = undefined;
-    d.cfg = cfg;
-    d.allocator = allocator;
-    d.s = s;
-    d.cls_token = blk: {
-        const raw = try ownWeight(&w, "cls_token");
-        defer _ = mlx.mlx_array_free(raw);
-        break :blk try astype(raw, .float16, s);
+    const dcfg: dinov2.Cfg = .{
+        .hidden = cfg.dino_hidden,
+        .layers = cfg.dino_layers,
+        .heads = cfg.dino_heads,
+        .patch = cfg.dino_patch,
+        .image_size = cfg.dino_image_size,
+        .act_dtype = .float16,
+        .layout = .split_qkv,
+        .apply_final_norm = true,
+        .ln_eps = LN_EPS,
     };
-    d.pos_embed = blk: {
-        const raw = try ownWeight(&w, "pos_embed");
-        defer _ = mlx.mlx_array_free(raw);
-        break :blk try astype(raw, .float16, s);
-    };
-    if (mlx.getShape(d.pos_embed)[1] != @as(c_int, @intCast(cfg.dinoTokens()))) {
-        log.err("[hy3d] pos_embed token count {d} != expected {d}\n", .{ mlx.getShape(d.pos_embed)[1], cfg.dinoTokens() });
-        return error.BadHy3dWeights;
-    }
-    d.patch_w = blk: {
-        // torch [O,I,kH,kW] → MLX conv2d [O,kH,kW,I], materialized.
-        const raw = try ownWeight(&w, "patch_embed.weight");
-        defer _ = mlx.mlx_array_free(raw);
-        const t = try transpose(raw, &[_]c_int{ 0, 2, 3, 1 }, s);
-        defer _ = mlx.mlx_array_free(t);
-        const tc = try contig(t, s);
-        defer _ = mlx.mlx_array_free(tc);
-        break :blk try astype(tc, .float16, s);
-    };
-    d.patch_b = blk: {
-        const raw = try ownWeight(&w, "patch_embed.bias");
-        defer _ = mlx.mlx_array_free(raw);
-        break :blk try astype(raw, .float16, s);
-    };
-    d.layers = try allocator.alloc(DinoLayer, cfg.dino_layers);
-    const H = cfg.dino_hidden;
-    for (d.layers, 0..) |*layer, i| {
-        const kq = try fmtKey(allocator, "layers.{d}.attn.q", .{i});
-        defer allocator.free(kq);
-        const kk = try fmtKey(allocator, "layers.{d}.attn.k", .{i});
-        defer allocator.free(kk);
-        const kv = try fmtKey(allocator, "layers.{d}.attn.v", .{i});
-        defer allocator.free(kv);
-        const ko = try fmtKey(allocator, "layers.{d}.attn.out", .{i});
-        defer allocator.free(ko);
-        const kf1 = try fmtKey(allocator, "layers.{d}.mlp.fc1", .{i});
-        defer allocator.free(kf1);
-        const kf2 = try fmtKey(allocator, "layers.{d}.mlp.fc2", .{i});
-        defer allocator.free(kf2);
-        const n1w = try fmtKey(allocator, "layers.{d}.norm1.weight", .{i});
-        defer allocator.free(n1w);
-        const n1b = try fmtKey(allocator, "layers.{d}.norm1.bias", .{i});
-        defer allocator.free(n1b);
-        const n2w = try fmtKey(allocator, "layers.{d}.norm2.weight", .{i});
-        defer allocator.free(n2w);
-        const n2b = try fmtKey(allocator, "layers.{d}.norm2.bias", .{i});
-        defer allocator.free(n2b);
-        const l1 = try fmtKey(allocator, "layers.{d}.ls1", .{i});
-        defer allocator.free(l1);
-        const l2 = try fmtKey(allocator, "layers.{d}.ls2", .{i});
-        defer allocator.free(l2);
-        layer.* = .{
-            .ln1_w = try normVec(&w, n1w, s),
-            .ln1_b = try normVec(&w, n1b, s),
-            .q = try MixedLinear.load(&w, allocator, kq, H, s),
-            .k = try MixedLinear.load(&w, allocator, kk, H, s),
-            .v = try MixedLinear.load(&w, allocator, kv, H, s),
-            .o = try MixedLinear.load(&w, allocator, ko, H, s),
-            .ls1 = blk: {
-                const raw = try ownWeight(&w, l1);
-                defer _ = mlx.mlx_array_free(raw);
-                break :blk try astype(raw, .float16, s);
-            },
-            .ln2_w = try normVec(&w, n2w, s),
-            .ln2_b = try normVec(&w, n2b, s),
-            .fc1 = try MixedLinear.load(&w, allocator, kf1, H, s),
-            .fc2 = try MixedLinear.load(&w, allocator, kf2, H * 4, s),
-            .ls2 = blk: {
-                const raw = try ownWeight(&w, l2);
-                defer _ = mlx.mlx_array_free(raw);
-                break :blk try astype(raw, .float16, s);
-            },
-        };
-    }
-    d.norm_w = try normVec(&w, "norm.weight", s);
-    d.norm_b = try normVec(&w, "norm.bias", s);
+    const d = try dinov2.Encoder.loadFile(allocator, dcfg, model_dir, "conditioner.safetensors", s);
     log.info("[hy3d] DINOv2-L conditioner ready ({d} layers)\n", .{cfg.dino_layers});
     return d;
 }
@@ -2187,7 +1983,7 @@ pub const Engine = struct {
         const psh = [_]c_int{ 1, 3, side, side };
         const parr = mlx.mlx_array_new_data(pixels.ptr, &psh, 4, .float32);
         defer _ = mlx.mlx_array_free(parr);
-        const cond = try self.dino.encode(parr);
+        const cond = try self.dino.encodeNchw(self.s, parr);
         defer _ = mlx.mlx_array_free(cond);
         _ = mlx.mlx_array_eval(cond);
         if (progress) |p| {
@@ -2587,7 +2383,7 @@ test "hy3d oracle: DINO features match reference" {
     const psh = [_]c_int{ 1, 3, side, side };
     const parr = mlx.mlx_array_new_data(in_d.ptr, &psh, 4, .float32);
     defer _ = mlx.mlx_array_free(parr);
-    const feats = try dino.encode(parr);
+    const feats = try dino.encodeNchw(s, parr);
     defer _ = mlx.mlx_array_free(feats);
     const corr = try arrayCosine(a, feats, ref, s);
     std.debug.print("[hy3d-dino] corr={d:.6}\n", .{corr});

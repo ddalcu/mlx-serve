@@ -30,6 +30,7 @@ pub const cells = [_]struct { []const u8, []const u8 }{
     .{ "hot_cache_mem_resolved", "engines/mlx/admission/hot_cache_plan.zig" },
     .{ "lane_qmm_int8_owners", "sdk/blocks/qmm/lane_qmm.zig" },
     .{ "launch", "host/http/server.zig" },
+    .{ "log_scope", "sdk/util/log.zig" },
     .{ "log_state", "sdk/util/log.zig" },
     .{ "lora_launch", "sdk/weights/lora.zig" },
     .{ "lora_props", "sdk/weights/lora.zig" },
