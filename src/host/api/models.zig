@@ -15,6 +15,7 @@ const model_registry_mod = @import("../registry/registry.zig");
 const model_discovery = @import("../registry/discovery.zig");
 const peekStubMeta = @import("../registry/stub_cache.zig").peek;
 const stubMeta = @import("../registry/stub_cache.zig").stubMeta;
+const stubServesEmbeddings = @import("../registry/stub_cache.zig").servesEmbeddings;
 const served_context = @import("../registry/served_context.zig");
 const served_stub = @import("../registry/served_stub.zig");
 const model_settings_mod = @import("../registry/model_settings.zig");
@@ -435,12 +436,7 @@ pub fn renderModelEntry(
     // present. Cached reasoning levels require a known template; audio stays load-gated.
     const is_encoder_stub = std.mem.eql(u8, entry.arch_hint, "bert") or
         (sm.found and sm.is_encoder);
-    // Decoder embedding stubs (issue #116): StubMeta's pooling signal
-    // (config key / sidecar), plus the known-family name rule for the
-    // metadata-less mlx-community conversions — the SAME `poolingFromDirName`
-    // the load path uses, so stub and loaded capability can't disagree.
-    const stub_has_embedding = (sm.found and sm.has_embedding) or
-        model_mod.poolingFromDirName(std.fs.path.basename(entry.path), entry.arch_hint) != null;
+    const stub_has_embedding = stubServesEmbeddings(sm, entry.path, entry.arch_hint);
     // GGUF discovery stub (issue #59): no config.json to read StubMeta from,
     // but the embedded llama.cpp engine always serves chat (the GGUF's own
     // template is adopted at load), so advertise the chat capability set the
@@ -1770,27 +1766,41 @@ test "a loaded decoder embedding model advertises embeddings only, template or n
 test "an unloaded decoder embedding stub advertises embeddings only" {
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
+    // The name rule, a `1_Pooling` sidecar, an explicit `pooling_mode`: each beside a chat template.
+    const Case = struct { dir: []const u8, config: []const u8, sidecar: bool };
+    const cases = [_]Case{
+        .{ .dir = "Qwen3-Embedding-0.6B", .config = "{\"model_type\":\"qwen3\",\"max_position_embeddings\":32768}", .sidecar = false },
+        .{ .dir = "my-pack", .config = "{\"model_type\":\"qwen3\",\"max_position_embeddings\":32768}", .sidecar = true },
+        .{ .dir = "other-pack", .config = "{\"model_type\":\"qwen3\",\"max_position_embeddings\":32768,\"pooling_mode\":\"last_token\"}", .sidecar = false },
+    };
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "Qwen3-Embedding-0.6B");
-    try tmp.dir.writeFile(io, .{ .sub_path = "Qwen3-Embedding-0.6B/config.json", .data = "{\"model_type\":\"qwen3\",\"max_position_embeddings\":32768}" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "Qwen3-Embedding-0.6B/chat_template.jinja", .data = "{{ messages }}" });
     var root_buf: [512]u8 = undefined;
     const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
-    const path = try std.fs.path.join(a, &.{ root, "Qwen3-Embedding-0.6B" });
-    defer a.free(path);
     const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 1, 0, null);
     defer reg.deinit();
-    const entry = try reg.registerStubWithArch("Qwen3-Embedding-0.6B", path, 0, "qwen3");
-    try refreshStubs(a, io, reg);
+    for (cases) |c| {
+        try tmp.dir.createDirPath(io, c.dir);
+        var sub: [64]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&sub, "{s}/config.json", .{c.dir}), .data = c.config });
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&sub, "{s}/chat_template.jinja", .{c.dir}), .data = "{{ messages }}" });
+        if (c.sidecar) {
+            try tmp.dir.createDirPath(io, try std.fmt.bufPrint(&sub, "{s}/1_Pooling", .{c.dir}));
+            try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&sub, "{s}/1_Pooling/config.json", .{c.dir}), .data = "{\"pooling_mode_lasttoken\":true}" });
+        }
+        const path = try std.fs.path.join(a, &.{ root, c.dir });
+        defer a.free(path);
+        const entry = try reg.registerStubWithArch(c.dir, path, 0, "qwen3");
+        try refreshStubs(a, io, reg);
 
-    const json = try renderModelEntry(a, io, entry, null);
-    defer a.free(json);
-    const p = try std.json.parseFromSlice(std.json.Value, a, json, .{});
-    defer p.deinit();
-    const caps = p.value.object.get("capabilities").?.array.items;
-    try testing.expectEqual(@as(usize, 1), caps.len);
-    try testing.expectEqualStrings("embeddings", caps[0].string);
+        const json = try renderModelEntry(a, io, entry, null);
+        defer a.free(json);
+        const p = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+        defer p.deinit();
+        const caps = p.value.object.get("capabilities").?.array.items;
+        try testing.expectEqual(@as(usize, 1), caps.len);
+        try testing.expectEqualStrings("embeddings", caps[0].string);
+    }
 }
 
 test "readyHasChat: embedded-engine GGUF without a chat template still advertises chat" {

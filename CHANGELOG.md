@@ -12,7 +12,7 @@
 
 - **An unloaded Nemotron 3.5 Transcribe pack lists `transcription` in `/v1/models`** beside its chat capabilities, as the loaded row does (#1952).
 
-- **A decoder embedding model such as Qwen3-Embedding lists only `embeddings` in `/v1/models`**, loaded or not, so clients no longer offer it as a chat model (#1952).
+- **A decoder embedding model such as Qwen3-Embedding no longer lists `chat`, `tool_use`, `streaming`, `reasoning` or `json_schema` beside `embeddings` in `/v1/models`**, loaded or not, and Ollama `/api/show` no longer lists `completion`, `tools` or `thinking` for it, so clients that pick a chat model from either list skip it (#1952).
 
 - **A DSpine2 drafter passed to `--drafter` no longer stops the load**: the server warns and serves without a drafter until DSpine2 drafting lands (#1878).
 
