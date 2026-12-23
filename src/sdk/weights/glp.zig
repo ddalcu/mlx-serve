@@ -239,22 +239,18 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, label: []const u8, why: []
         while (tok_it.next()) |raw| {
             const tok = std.mem.trim(u8, raw, " \t\r\n");
             if (tok.len == 0 or j >= rank) {
-                a.free(out);
                 return refuse(why, "{s}: glp.dir_scales count does not match glp.rank {d}", .{ label, rank });
             }
             const val = std.fmt.parseFloat(f32, tok) catch {
-                a.free(out);
                 return refuse(why, "{s}: glp.dir_scales has invalid number '{s}'", .{ label, clip(tok) });
             };
             if (!std.math.isFinite(val)) {
-                a.free(out);
                 return refuse(why, "{s}: glp.dir_scales is not finite", .{label});
             }
             out[j] = val;
             j += 1;
         }
         if (j != rank) {
-            a.free(out);
             return refuse(why, "{s}: glp.dir_scales has {d} entries, expected glp.rank {d}", .{ label, j, rank });
         }
         break :blk out;
@@ -273,23 +269,18 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, label: []const u8, why: []
         while (tok_it.next()) |raw| {
             const tok = std.mem.trim(u8, raw, " \t\r\n");
             if (tok.len == 0) {
-                a.free(out);
                 return refuse(why, "{s}: glp.layer_scales has an empty entry", .{label});
             }
             const colon = std.mem.indexOfScalar(u8, tok, ':') orelse {
-                a.free(out);
                 return refuse(why, "{s}: glp.layer_scales entry '{s}' must be L:m", .{ label, clip(tok) });
             };
             const lid = std.fmt.parseInt(u32, std.mem.trim(u8, tok[0..colon], " \t"), 10) catch {
-                a.free(out);
                 return refuse(why, "{s}: glp.layer_scales has invalid layer id in '{s}'", .{ label, clip(tok) });
             };
             const mul = std.fmt.parseFloat(f32, std.mem.trim(u8, tok[colon + 1 ..], " \t")) catch {
-                a.free(out);
                 return refuse(why, "{s}: glp.layer_scales has invalid scale in '{s}'", .{ label, clip(tok) });
             };
             if (!std.math.isFinite(mul)) {
-                a.free(out);
                 return refuse(why, "{s}: glp.layer_scales is not finite", .{label});
             }
             const li = std.sort.binarySearch(u32, layers, lid, struct {
@@ -297,11 +288,9 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, label: []const u8, why: []
                     return std.math.order(want, have);
                 }
             }.cmp) orelse {
-                a.free(out);
                 return refuse(why, "{s}: glp.layer_scales names unsteered layer {d}", .{ label, lid });
             };
             if (seen[li]) {
-                a.free(out);
                 return refuse(why, "{s}: glp.layer_scales lists layer {d} twice", .{ label, lid });
             }
             seen[li] = true;
@@ -702,8 +691,8 @@ test "glp reader: rank-k orthonormal basis with dir_scales and layer_scales pars
         .{ .says = "glp.layer_scales", .kvs = try with(a, &rank3_kvs, "glp.layer_scales", .{ .str = "99:1.0" }), .dirs = &rank3_dirs },
     };
     for (bad_cases) |c| {
-        const kvs = if (std.mem.eql(u8, c.says, "direction 0")) c.kvs else c.kvs;
-        try testing.expectError(error.GlpRefused, parse(a, try glp_file.bytes(a, kvs, c.dirs, 3), "bad.gguf", &why_buf));
+        // testing.allocator: a refusal frees what it allocated, and only once.
+        try testing.expectError(error.GlpRefused, parse(testing.allocator, try glp_file.bytes(a, c.kvs, c.dirs, 3), "bad.gguf", &why_buf));
         const msg = std.mem.sliceTo(&why_buf, 0);
         if (std.mem.indexOf(u8, msg, c.says) == null) {
             std.debug.print("wanted '{s}' in: {s}\n", .{ c.says, msg });
