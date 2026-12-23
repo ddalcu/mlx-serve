@@ -159,7 +159,7 @@ pub fn savePromptCache(self: *Transformer, prompt_ids: []const u32) void {
             if (src.keys.ctx != null) _ = mlx.mlx_array_set(&dst.keys, src.keys);
             if (src.values.ctx != null) _ = mlx.mlx_array_set(&dst.values, src.values);
             // Per-layer schemes: dense anchor layers carry no scale arrays.
-            if (self.cache.config.layerConfig(@intCast(i), num_layers).scheme == .affine) {
+            if (self.cache.config.layerConfig(@intCast(i), @intCast(num_layers)).scheme == .affine) {
                 _ = mlx.mlx_array_set(&dst.keys_scales, src.keys_scales);
                 _ = mlx.mlx_array_set(&dst.keys_biases, src.keys_biases);
                 _ = mlx.mlx_array_set(&dst.values_scales, src.values_scales);

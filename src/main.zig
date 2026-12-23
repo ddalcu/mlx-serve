@@ -2375,7 +2375,6 @@ fn runHeadlessServe(
     });
 }
 
-/// A `--llama-*` integer in [lo, hi]; anything else exits naming the flag.
 pub const KvAnchorSpec = struct { bits: u8, layers: u16 };
 
 /// `--kv-anchor <bits>:<layers>` — Allotrope (arXiv:2612.14202): the first and
@@ -2402,6 +2401,7 @@ test "kv-anchor spec: the documented forms parse, everything else is refused" {
     try t.expect(parseKvAnchorSpec("8:2:1") == null); // "2:1" after the first colon is not a number
 }
 
+/// A `--llama-*` integer in [lo, hi]; anything else exits naming the flag.
 fn parseLlamaInt(raw: []const u8, flag: []const u8, lo: u32, hi: u32) u32 {
     const v = std.fmt.parseInt(u32, raw, 10) catch hi + 1;
     if (v < lo or v > hi) {
