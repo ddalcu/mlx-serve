@@ -84,3 +84,22 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
 test {
     _ = config;
 }
+
+test "k2_horizon: a worker without its untied head returns hidden rows for rank 0's logits request" {
+    const conformance = @import("../../sdk/testing/conformance.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var pack = try conformance.Pack(@This()).open(arena.allocator());
+    defer pack.close();
+    const m: *llama.Loaded(Dense) = @ptrCast(@alignCast(pack.model));
+    m.base.tp = .{ .rank = 1, .world_size = 2 };
+    m.base.weights.head = .{};
+
+    var out: abi.ForwardOut = .{};
+    const v = table.forward(m, &.{ .mode = .prefill, .logits = .last_row, .rows = 2, .tokens = .of(&.{ 1, 2 }), .positions = .of(&.{0}) }, &out);
+    if (!v.isOk()) std.debug.print("rank 1: {s}\n", .{v.why.slice()});
+    try std.testing.expect(v.isOk());
+    try std.testing.expect(out.logits.ctx == null and out.hidden.ctx != null);
+    const hidden = try conformance.consumeF32(arena.allocator(), out.hidden);
+    try std.testing.expectEqual(2 * pack.parsed.shell.hidden_size, hidden.len);
+}

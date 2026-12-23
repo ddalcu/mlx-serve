@@ -13,6 +13,7 @@ const qmv_nax2 = @import("../../blocks/qmm/qmv_nax2.zig");
 const qmm_int8 = @import("../../blocks/qmm/qmm_int8.zig");
 const rht = @import("../../quant/hadamard/rht.zig");
 const outside = @import("../../quant/outside.zig");
+const gemm_cuda = @import("../../blocks/linear/gemm_bf16_cuda.zig");
 
 const Array = ops.Array;
 const Graph = ops.Graph;
@@ -161,13 +162,38 @@ pub fn eachRows(x: Array, width: c_int, s: ops.Stream, ctx: anytype, comptime f:
 pub const Joined = struct {
     lin: Linear = .{},
     widths: [4]c_int = @splat(0),
+    /// Gate and up alternate in groups of eight. Neither has a separate weight.
+    interleave8: bool = false,
 
     pub fn built(j: *const Joined) bool {
         return j.lin.w.ctx != null;
     }
 
+    /// Keep the original projection widths where CUDA's reduction can depend on them.
+    pub fn forwardInterleaved(j: *const Joined, g: *Graph, x: Array) !Array {
+        const rows = mlx.mlx_array_size(x) / @as(usize, @intCast(ops.shape(j.lin.w)[0]));
+        if ((rows > 8 and rows <= 64) or rows > 96) return j.lin.forward(g, x);
+        // GEMV covers up to eight rows. cuBLAS also changes reduction at 65..96.
+        // Splitting the physical interleave in half preserves both the widths and the block order.
+        var t = g.scope();
+        defer t.deinit();
+        const f = j.widths[0];
+        const left = try t.matmul(x, try t.sliceAxis(j.lin.w, 1, 0, f));
+        const right = try t.matmul(x, try t.sliceAxis(j.lin.w, 1, f, 2 * f));
+        return g.concat(&.{ left, right }, -1);
+    }
+
     /// Columns of part `i` of a joined matmul result `y`.
     pub fn part(j: *const Joined, g: *Graph, y: Array, i: usize) !Array {
+        if (j.interleave8) {
+            const sh = ops.shape(y);
+            const blocks = try g.reshape(y, &.{ -1, 2, 8 });
+            const half = try g.sliceAxis(blocks, 1, @intCast(i), @intCast(i + 1));
+            var shape: [8]c_int = undefined;
+            @memcpy(shape[0..sh.len], sh);
+            shape[sh.len - 1] = j.widths[i];
+            return g.reshape(half, shape[0..sh.len]);
+        }
         var start: c_int = 0;
         for (j.widths[0..i]) |w| start += w;
         var out = mlx.mlx_array_new();
@@ -363,4 +389,60 @@ test "linear: an adapted rotated projection adds scale*(x.A).B to its base, read
     }
     reg.dropMemo();
     try ops.expectBitEqual(try l.forwardRows(&g, x), try g.concat(&one_rows, 1));
+}
+
+test "bases linear: an 8-row interleaved join's parts are its gate and up columns, in order" {
+    const testing = std.testing;
+    var g = Graph.init(testing.allocator, mlx.mlx_default_cpu_stream_new());
+    defer _ = mlx.mlx_stream_free(g.s);
+    defer g.deinit();
+    var vals: [2][128 * 2]f32 = undefined;
+    for (&vals, 0..) |*v, which| for (v, 0..) |*e, i| {
+        e.* = @floatFromInt(which * 1000 + i);
+    };
+    const gate = try g.fromSlice(f32, &vals[0], &.{ 128, 2 });
+    const up = try g.fromSlice(f32, &vals[1], &.{ 128, 2 });
+    const il = try gemm_cuda.interleaveGateUp(&g, gate, up);
+    const y = try g.transpose(il, &.{ 1, 0 }); // [2, 256]: a joined matmul's output columns
+    const j: Joined = .{ .interleave8 = true, .widths = .{ 128, 128, 0, 0 } };
+    for ([_]Array{ gate, up }, 0..) |want_rows, i| {
+        try ops.expectBitEqual(try j.part(&g, y, i), try g.transpose(want_rows, &.{ 1, 0 }));
+    }
+}
+
+test "linear_cuda: short interleaved projections equal separate MLX matmuls across reduction boundaries" {
+    const randn = @import("../../blocks/dit/testkit.zig").randn;
+    const bf16BitEqual = @import("../../testing/parity.zig").bf16BitEqual;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    if (!@import("../../blocks/embed_device.zig").enabled(s)) return error.SkipZigTest;
+    var g = Graph.init(std.testing.allocator, s);
+    defer g.deinit();
+    var row: [4096]f32 = @splat(0);
+    row[0] = 1;
+    row[256] = 0x1p-25;
+    row[512] = -1;
+    const cancel = try g.astype(try g.fromSlice(f32, &row, &.{ 1, 4096 }), .bfloat16);
+    var parts: [2]Array = undefined;
+    for (&parts, 0..) |*w, i| {
+        const base = try randn(&g, &.{ 12288, 4096 }, 61 + i, .bfloat16, 0.02);
+        w.* = try g.sliceUpdate(base, cancel, &.{ 0, 0 }, &.{ 1, 4096 });
+    }
+    const joined = try gemm_cuda.interleaveGateUp(&g, parts[0], parts[1]);
+    const j: Joined = .{ .lin = .{ .w = try g.transpose(joined, &.{ 1, 0 }) }, .widths = .{ 12288, 12288, 0, 0 }, .interleave8 = true };
+    try ops.eval(j.lin.w);
+    for ([_][2]c_int{
+        .{ 1, 1 }, .{ 1, 2 },  .{ 4, 1 },  .{ 1, 8 },  .{ 2, 4 },  .{ 1, 9 },   .{ 1, 16 },  .{ 1, 17 },
+        .{ 8, 8 }, .{ 1, 65 }, .{ 16, 5 }, .{ 4, 24 }, .{ 1, 97 }, .{ 1, 232 }, .{ 3, 341 },
+    }) |bs| {
+        var t = g.scope();
+        defer t.deinit();
+        const shape = [_]c_int{ bs[0], bs[1], 4096 };
+        const x = if (bs[0] * bs[1] <= 9) try t.ones(&shape, .bfloat16) else try randn(&t, &shape, 54, .bfloat16, 1);
+        const y = try j.forwardInterleaved(&t, x);
+        for (parts, 0..) |w, i| {
+            const want = try t.matmul(x, try t.transpose(w, &.{ 1, 0 }));
+            try std.testing.expect(try bf16BitEqual(try j.part(&t, y, i), want, s));
+        }
+    }
 }

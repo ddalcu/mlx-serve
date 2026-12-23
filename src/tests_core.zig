@@ -46,6 +46,7 @@ test {
     _ = @import("host/chat/chat.zig");
     _ = @import("engines/llama/engine.zig");
     _ = @import("host/engines/served.zig");
+    _ = @import("host/engines/sushi.zig");
     _ = @import("engines/mlx/runtime/offload.zig");
     _ = @import("host/engines/stream.zig");
     _ = @import("host/engines/refusal.zig");
@@ -72,6 +73,8 @@ test {
     _ = @import("engines/mlx/spec/mtp_replay_test.zig");
     _ = @import("engines/mlx/spec/mtp_lookup.zig");
     _ = @import("host/http/server.zig");
+    _ = @import("host/http/routes.zig");
+    _ = @import("host/api/openapi.zig");
     _ = @import("engines/mlx/admission/admit.zig");
     _ = @import("engines/mlx/admission/bills.zig");
     _ = @import("engines/mlx/admission/bills_test.zig");
@@ -85,6 +88,7 @@ test {
     _ = @import("host/api/generation_settings.zig");
     _ = @import("sdk/config/model.zig");
     _ = @import("engines/mlx/generate.zig");
+    _ = @import("engines/mlx/prefill_interleave_rearm_test.zig");
     _ = @import("engines/mlx/transformer.zig");
     _ = @import("engines/mlx/vision_encoder.zig");
     _ = @import("sdk/vision/qwen_vision.zig");
@@ -154,6 +158,7 @@ test {
     _ = @import("engines/ane/qwen35.zig");
     _ = @import("engines/ane/rt.zig");
     _ = @import("engines/mlx/cluster/distributed.zig");
+    _ = @import("engines/mlx/cluster/overlap_test.zig");
     _ = @import("host/media_jobs/plugin/http.zig");
     _ = @import("host/http/multipart.zig");
     _ = @import("host/media_jobs/gen.zig");

@@ -2,6 +2,7 @@
 //! the chat config, and the system-turn fold.
 
 const std = @import("std");
+const template_mod = @import("template/template.zig");
 
 pub const ToolCall = struct {
     id: []const u8,
@@ -30,6 +31,9 @@ pub const ImageData = struct {
     tile_rows: u16 = 0,
     tile_cols: u16 = 0,
     tile_index: u16 = 0,
+    /// Lines of the message's text that stand before the image (0 = the image leads), counted at the parse. A rewrite
+    /// that puts text in front moves it with `imagesAfter`.
+    text_lines: usize = 0,
 };
 
 /// Per-request image preprocessing selector, derived from the loaded model's
@@ -67,6 +71,15 @@ pub const VisionPreproc = struct {
     /// dsv41: an image wider than this many heights is stretched into the capped canvas (0 = no cap).
     max_wh_ratio: u32 = 0,
 };
+
+/// A message's images after `lines` lines of text went in front of its own. An image that leads still leads.
+pub fn imagesAfter(a: std.mem.Allocator, images: ?[]const ImageData, lines: usize) !?[]const ImageData {
+    const out = try a.dupe(ImageData, images orelse return null);
+    for (out) |*img| {
+        if (img.text_lines > 0) img.text_lines += lines;
+    }
+    return out;
+}
 
 /// Raw mono 16 kHz audio samples for the Gemma 4 12B unified audio embedder.
 /// Bytes are little-endian float32 PCM; the encoder frames them into 640-sample
@@ -170,8 +183,15 @@ pub const ChatConfig = struct {
     image_placeholder: ?[]const u8 = null,
     /// `ModelConfig.mediaPlaceholderIds`: only an attached item renders one, so in any turn's text they are text.
     media_ids: [3]u32 = @splat(0),
+    /// `chat_template` parsed ONCE at load: every render reads this tree instead of lexing and
+    /// parsing the source again per request.
+    compiled_template: ?template_mod.Template = null,
+    /// The `qwenLateSystemTemplate` adaptation, parsed once at load when it adapts at all.
+    compiled_adapted: ?template_mod.Template = null,
 
     pub fn deinit(self: *ChatConfig) void {
+        if (self.compiled_template) |*t| t.deinit();
+        if (self.compiled_adapted) |*t| t.deinit();
         self.allocator.free(self.chat_template);
         if (self.chat_template_kwargs) |k| self.allocator.free(k);
         if (self.bos_token) |t| self.allocator.free(t);

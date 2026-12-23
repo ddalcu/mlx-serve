@@ -45,8 +45,8 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
 
 ## Facts the table declares
 - `owns_decode_state`, `slot_state` + `batches_decode` (streamed: single-flight): active state in `dec_state`, other
-  live slots in `parked`; decode and DSpark rounds batch through `extendBatched` (rows a state, projections shared,
-  attention per state) and `dsparkDraftBatched`. Each State owns its pending capture.
+  live slots in `parked`; decode and DSpark rounds batch through `extendBatched` (window, compressor and indexer per
+  state, the rest over the batch on a NAX GPU: `dec_batch`) and `dsparkDraftBatched`. Each State owns its pending capture.
 - `ablation`: a request's `Forward.ablation` is armed on the slot's state (`stateArm`) and freed with it; embedding,
   attention, FFN/MoE, Engram value, rewind replays and DSpark rounds ablate; a tensor split arms every rank (`tpArm`)
   and ablates after `tpSum`, a layer pair refuses; a snapshot resumes its variant, an unkeyed one never continues rows.

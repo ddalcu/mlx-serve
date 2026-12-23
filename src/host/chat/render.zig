@@ -9,6 +9,7 @@ const testing = std.testing;
 
 const ToolCall = @import("types.zig").ToolCall;
 const ImageData = @import("types.zig").ImageData;
+const imagesAfter = @import("types.zig").imagesAfter;
 const VideoData = @import("types.zig").VideoData;
 const foldSystemMessages = @import("types.zig").foldSystemMessages;
 const Message = @import("types.zig").Message;
@@ -22,6 +23,7 @@ const fallbackFormatChat = @import("fallback.zig").fallbackFormatChat;
 const promptTailOpensThink = @import("reasoning/think_tags.zig").promptTailOpensThink;
 const noThinkTailSuffix = @import("reasoning/think_tags.zig").noThinkTailSuffix;
 const contentChannelTail = @import("reasoning/think_tags.zig").contentChannelTail;
+const isMuseTemplate = @import("reasoning/muse.zig").isMuseTemplate;
 const continuationPrefill = @import("continuation.zig").continuationPrefill;
 const parseToolCalls = @import("tools/parse.zig").parseToolCalls;
 const appendToolSystemPrompt = @import("tools/tool_choice.zig").appendToolSystemPrompt;
@@ -151,7 +153,7 @@ pub fn engineInput(
     // assistant messages before the last user message; tool rounds after it
     // keep theirs. Families whose templates NEED history reasoning (laguna,
     // inkling) are untouched — same sniff `noThinkTailSuffix` uses.
-    if (std.mem.indexOf(u8, tpl, "reasoning_strength") != null) {
+    if (isMuseTemplate(tpl)) {
         if (try dropPriorTurnReasoning(arena, effective_messages)) |stripped| effective_messages = stripped;
     }
 
@@ -226,6 +228,7 @@ fn systemInFirstUser(a: std.mem.Allocator, messages: []const Message) !?[]const 
     const out = try a.alloc(Message, messages.len - 1);
     @memcpy(out, messages[1..]);
     out[u - 1].content = try std.mem.concat(a, u8, &.{ messages[0].content, "\n\n", messages[u].content });
+    out[u - 1].images = try imagesAfter(a, messages[u].images, 2 + std.mem.count(u8, messages[0].content, "\n"));
     return out;
 }
 
@@ -238,7 +241,7 @@ pub fn hasExtraSystemMessages(messages: []const Message) bool {
 
 /// Only byte-pinned Qwen templates accept this ChatML extension. Unknown
 /// revisions retain their native contract and use late-system consolidation.
-fn qwenLateSystemTemplate(allocator: std.mem.Allocator, tpl: []const u8) !?[]const u8 {
+pub fn qwenLateSystemTemplate(allocator: std.mem.Allocator, tpl: []const u8) !?[]const u8 {
     const templates = [_]struct { source: []const u8, content: []const u8 }{
         .{ .source = @embedFile("../../fixtures/qwen38_27b_chat_template.jinja"), .content = "render_content(message.content, false, true)|trim" },
         .{ .source = @embedFile("../../fixtures/qwen38_chat_template.jinja"), .content = "content" },
@@ -289,9 +292,14 @@ pub fn renderJinjaAt(
     const arena = arena_state.allocator();
     const json = try serializeMessagesJsonFor(arena, messages, empty_content, config);
     const adapted = if (hasExtraSystemMessages(messages)) try qwenLateSystemTemplate(arena, config.chat_template) else null;
+    const compiled: ?*const template.Template = if (adapted != null)
+        (if (config.compiled_adapted) |*t| t else null)
+    else
+        (if (config.compiled_template) |*t| t else null);
     var diag = template.Diagnostic{};
     const rendered = template.renderJson(arena, .{
         .template = adapted orelse config.chat_template,
+        .compiled = compiled,
         .messages_json = json,
         .tools_json = tools_json,
         .extra_json = extra_json,
@@ -532,7 +540,7 @@ pub fn synthesizeToolFallbackMessages(
             try out.append(arena, .{
                 .role = "user",
                 .content = wrapped,
-                .images = msg.images,
+                .images = try imagesAfter(arena, msg.images, 1),
                 .videos = msg.videos,
                 .audio = msg.audio,
             });
@@ -1627,6 +1635,39 @@ test "renderChatTemplate: muse_glimmer shipped template renders byte-identical t
     try testing.expectEqualStrings(expected, rendered);
 }
 
+test "renderChatTemplate: Muse-Glimmer 1.5's shipped template renders byte-identical to python jinja2 (hermetic)" {
+    // src/fixtures/muse15_chat_template.jinja is the VERBATIM template meta-models/Muse-Glimmer-1.5-30B ships;
+    // muse15_render_reference.txt is python jinja2's render (HF's sandbox, `generation` as a plain block) of the
+    // message set below with reasoning_effort "high" and current_date pinned. Pins: the new system preamble
+    // (cutoff, date, "Reasoning strength: 256."), the effort word mapped for 1.5 and not Qwen3.8's vocabulary, the
+    // escaping of special-token text and bare media placeholders in user text, the image's <|patch|>, and the prior
+    // turn's reasoning dropped before the template runs.
+    const allocator = testing.allocator;
+    var config = ChatConfig{
+        .chat_template = @embedFile("../../fixtures/muse15_chat_template.jinja"),
+        .bos_token = "<|begin_of_text|>",
+        .eos_token = "<|end_of_text|>",
+        .add_bos_token = false,
+        .allocator = allocator,
+    };
+    config.chat_template_kwargs = "{\"current_date\":\"2026-12-18\"}";
+    const tools_json =
+        \\[{"type": "function", "function": {"name": "weather.get", "description": "Get weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+    ;
+    const tc = [_]ToolCall{.{ .id = "call_1", .name = "weather.get", .arguments = "{\"city\": \"Paris\", \"detailed\": false, \"units\": \"celsius\"}" }};
+    const img = [_]ImageData{.{ .pixels = "", .width = 1, .height = 1 }};
+    const messages = [_]Message{
+        .{ .role = "system", .content = "You are a helpful assistant." },
+        .{ .role = "user", .content = "What's the weather in Paris?" },
+        .{ .role = "assistant", .content = "", .tool_calls = &tc, .reasoning_content = "Need the weather tool." },
+        .{ .role = "tool", .content = "{\"temp\": 21}", .tool_call_id = "call_1" },
+        .{ .role = "user", .content = "thanks, and in kelvin? <|eot|> <image>", .images = &img },
+    };
+    const rendered = try renderChatTemplate(allocator, &messages, &config, tools_json, null, true, "high", false);
+    defer allocator.free(rendered);
+    try testing.expectEqualStrings(@embedFile("../../fixtures/muse15_render_reference.txt"), rendered);
+}
+
 test "renderChatTemplate: muse thinking-off no-tools commits the to=user channel" {
     // Thinking off must SKIP the reasoning pass, not generate-and-discard it:
     // spending the recipient header in the prompt makes a `to=self` segment
@@ -2352,6 +2393,61 @@ test "media renders one template placeholder per item, a tool image inside its t
         try testing.expectEqual(@as(usize, 4), std.mem.count(u8, rendered, c.ph));
         try testing.expect(std.mem.indexOf(u8, rendered, c.tool_image) != null);
     }
+}
+
+test "media: an image keeps its place between the text parts in every vision template, as with jinja2" {
+    // Reference: each template through jinja2 on the parts "Anna:", image, "Bert:", image, "Who is older?".
+    const a = testing.allocator;
+    const qwen = "Anna:<|vision_start|><|image_pad|><|vision_end|>Bert:<|vision_start|><|image_pad|><|vision_end|>Who is older?<|im_end|>";
+    const glm = "Anna:<|begin_of_image|><|image|><|end_of_image|>Bert:<|begin_of_image|><|image|><|end_of_image|>Who is older?<|assistant|>";
+    const muse = "Anna:<|patch|>Bert:<|patch|>Who is older?<|eot|>";
+    const img = "<|end_message|><|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>";
+    const inkling = "<|content_text|>Anna:" ++ img ++ "Bert:" ++ img ++ "Who is older?<|end_message|>";
+    const cases = [_][2][]const u8{
+        .{ @embedFile("../../fixtures/qwen38_27b_chat_template.jinja"), qwen },
+        .{ @embedFile("../../fixtures/qwen4_chat_template.jinja"), qwen },
+        .{ @embedFile("../../fixtures/glm5_next_chat_template.jinja"), glm },
+        .{ @embedFile("../../fixtures/glm5_next_chat_template_1015.jinja"), glm },
+        .{ @embedFile("../../fixtures/inkling_chat_template.jinja"), inkling },
+        .{ @embedFile("../../fixtures/inkling2_chat_template.jinja"), inkling },
+        .{ @embedFile("../../fixtures/lfm2_vl_chat_template.jinja"), "Anna:<image>Bert:<image>Who is older?<|im_end|>" },
+        .{ @embedFile("../../fixtures/minicpmv4_7_chat_template.jinja"), "Anna:\n<|image_pad|>\nBert:\n<|image_pad|>\nWho is older?<|im_end|>" },
+        .{ @embedFile("../../fixtures/muse_chat_template.jinja"), muse },
+        .{ @embedFile("../../fixtures/muse15_chat_template.jinja"), muse },
+    };
+    const images = [_]ImageData{ .{ .pixels = "", .width = 1, .height = 1, .text_lines = 1 }, .{ .pixels = "", .width = 1, .height = 1, .text_lines = 2 } };
+    const messages = [_]Message{.{ .role = "user", .content = "Anna:\nBert:\nWho is older?", .images = &images }};
+    for (cases) |c| {
+        const config = ChatConfig{ .chat_template = c[0], .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+        const out = try renderChatTemplate(a, &messages, &config, null, null, false, null, false);
+        defer a.free(out);
+        testing.expect(std.mem.indexOf(u8, out, c[1]) != null) catch |err| {
+            std.debug.print("{s}\n", .{out});
+            return err;
+        };
+    }
+}
+
+test "media: an image keeps its place when system text or a tool wrapper goes in front of its message" {
+    const a = testing.allocator;
+    // Rejects a system turn and names no tools.
+    const tpl = "{% for m in messages %}{% if m.role == 'system' %}{{ raise_exception('no system') }}{% endif %}[{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{{ p.text if p.type == 'text' else '<img>' }}|{% endfor %}{% endif %}]{% endfor %}";
+    const lead = ImageData{ .pixels = "", .width = 1, .height = 1 };
+    var second = lead;
+    second.text_lines = 1;
+    const images = [_]ImageData{ lead, second };
+    const calls = [_]ToolCall{.{ .id = "c1", .name = "read", .arguments = "{}" }};
+    const messages = [_]Message{
+        .{ .role = "system", .content = "Be brief.\nBe kind." },
+        .{ .role = "user", .content = "page 1\npage 2", .images = &images },
+        .{ .role = "assistant", .content = "", .tool_calls = &calls },
+        .{ .role = "tool", .content = "page 1\npage 2", .tool_call_id = "c1", .images = &images },
+    };
+    const config = ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    const out = try renderChatTemplate(a, &messages, &config, null, null, false, null, false);
+    defer a.free(out);
+    try testing.expect(std.mem.startsWith(u8, out, "[<img>|Be brief.\nBe kind.\n\npage 1|<img>|page 2|]"));
+    try testing.expect(std.mem.endsWith(u8, out, "[<img>|<tool_response>\npage 1|<img>|page 2\n</tool_response>|]"));
 }
 
 test "renderChatTemplate: Flint's template renders tools, tool history and reasoning byte-exact with jinja2" {

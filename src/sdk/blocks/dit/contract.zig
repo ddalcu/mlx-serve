@@ -846,11 +846,12 @@ fn attnSpec(comptime name: []const u8, known: ?spec.Known) spec.Spec {
 
 // ── w8a8: rotate + quantize ──
 
-const rq_launch = metal.Launch{ .name = "msv_w8a8_rq", .inputs = &.{ "x", "signs" }, .outputs = &.{ "xq", "xs" }, .source = w8.RQ_SOURCE, .tg_bytes = 32, .m1 = 512, .m2 = 512 };
+const rq_launch = metal.Launch{ .name = "msv_w8a8_rq", .inputs = &.{ "x", "signs" }, .outputs = &.{ "xq", "xs" }, .source = w8.RQ_SOURCE, .header = w8.RQ_HEADER, .tg_bytes = 32, .m1 = 512, .m2 = 512 };
 
 const Rq = struct {
     rig: metal.Rig,
     launch: *const metal.Launch = &rq_launch,
+    swiglu: bool,
     dt: mlx.mlx_dtype = .bfloat16,
     shape: Shape = undefined,
     x: []f64 = &.{},
@@ -858,8 +859,8 @@ const Rq = struct {
     args: [2]mlx.mlx_array = undefined,
     msg: [256]u8 = undefined,
 
-    fn init(a: std.mem.Allocator) Rq {
-        return .{ .rig = metal.Rig.init(a) };
+    fn init(a: std.mem.Allocator, swiglu: bool) Rq {
+        return .{ .rig = metal.Rig.init(a), .swiglu = swiglu };
     }
 
     pub fn deinit(self: *Rq) void {
@@ -876,6 +877,7 @@ const Rq = struct {
         g.out(&.{@intCast(shape.rows)}, .float32);
         g.dtype("T", self.dt);
         g.int("CH", (shape.k / 256 + 7) / 8);
+        g.flag("SWIGLU", self.swiglu);
         return g;
     }
 
@@ -887,15 +889,16 @@ const Rq = struct {
         a.free(self.signs);
         self.x = &.{};
         self.signs = &.{};
-        self.x = try a.alloc(f64, shape.rows * shape.k);
+        const width = if (self.swiglu) 2 * shape.k else shape.k;
+        self.x = try a.alloc(f64, shape.rows * width);
         // The served signs: every activation and weight of one width is rotated by the same vector.
         const signs = try w8.signsFor(@intCast(shape.k), self.dt, self.rig.stream());
         self.signs = try host.read(a, signs, self.rig.stream());
         var prng = std.Random.DefaultPrng.init(seed);
         host.uniformInto(prng.random(), self.x, -4, 4, self.dt);
-        if (fill == .nonfinite) plant(self.x, shape.rows, shape.k, .{ 3, 300, 600, 900 });
+        if (fill == .nonfinite) plant(self.x, shape.rows, width, .{ 3, 300, 600, 900 });
         self.rig.reset();
-        self.args[0] = try self.rig.input(self.dt, &.{ @intCast(shape.rows), @intCast(shape.k) }, self.x);
+        self.args[0] = try self.rig.input(self.dt, &.{ @intCast(shape.rows), @intCast(width) }, self.x);
         self.args[1] = try self.rig.input(self.dt, &.{@intCast(shape.k)}, self.signs);
         return true;
     }
@@ -905,7 +908,7 @@ const Rq = struct {
     }
 
     pub fn count(self: *const Rq) usize {
-        return self.x.len;
+        return self.shape.rows * self.shape.k;
     }
 
     pub fn reference(_: *const Rq, want: []f64, mag: []f64) !void {
@@ -920,7 +923,7 @@ const Rq = struct {
         const a = self.rig.a;
         const k = self.shape.k;
         const out = self.rig.outputBytes();
-        const n = self.x.len;
+        const n = self.count();
         const v = try a.alloc(f64, k);
         defer a.free(v);
         const err_v = try a.alloc(f64, k / 256);
@@ -933,7 +936,16 @@ const Rq = struct {
             var emax: f64 = 0;
             for (0..k / 256) |b| {
                 const blk = v[b * 256 ..][0..256];
-                for (blk, 0..) |*o, j| o.* = self.x[r * k + b * 256 + j] * self.signs[b * 256 + j];
+                for (blk, 0..) |*o, j| {
+                    const col = b * 256 + j;
+                    const idx = r * (self.x.len / self.shape.rows) + col;
+                    var x = self.x[idx];
+                    if (self.swiglu) {
+                        const e = host.elemOf(self.dt);
+                        x = spec.roundTo(e, host.mlxSilu(e, x) * self.x[idx + k]);
+                    }
+                    o.* = x * self.signs[col];
+                }
                 err_v[b] = gamma(8) * host.sumAbs(blk) / 16;
                 host.fwht(blk);
                 for (blk) |*o| {
@@ -960,13 +972,13 @@ const Rq = struct {
     }
 
     fn wrapper(self: *Rq) ![]const u8 {
-        var act = try w8.quantize(self.args[0], self.rig.stream());
+        var act = if (self.swiglu) try w8.quantizeSwiglu(self.args[0], self.rig.stream()) else try w8.quantize(self.args[0], self.rig.stream());
         defer act.deinit();
         return self.rig.bytesOf(&.{ act.xq, act.xs });
     }
 };
 
-fn rqSpec(comptime name: []const u8, known: ?spec.Known) spec.Spec {
+fn rqSpec(comptime name: []const u8) spec.Spec {
     return .{
         .name = name,
         .accum = .none,
@@ -976,7 +988,6 @@ fn rqSpec(comptime name: []const u8, known: ?spec.Known) spec.Spec {
         // Eight 256-wide blocks a pass of the threadgroup.
         .tiles = .{ .{}, .{}, .{ .size = 2048, .step = 256, .min = 256 } },
         .served = &.{ .{ .rows = 300, .n = 1, .k = 3072 }, .{ .rows = 64, .n = 1, .k = 12288 } },
-        .known = known,
     };
 }
 
@@ -986,6 +997,12 @@ fn gemmLaunch(comptime name: [:0]const u8, comptime epi: [:0]const u8) metal.Lau
     return .{ .name = name, .inputs = &.{ "xq", "wq", "xs", "ws" }, .outputs = &.{"y"}, .source = w8.GEMM_BODY ++ epi, .header = w8.HEADER, .tg_bytes = 0, .m1 = 1024, .m2 = 1024, .offline = false, .min_gen = 17 };
 }
 const gemm_plain = gemmLaunch("msv_w8a8_gemm", w8.EPI_PLAIN);
+const gemm_bias = blk: {
+    var l = gemmLaunch("msv_w8a8_bias", w8.EPI_PLAIN);
+    l.source = w8.BIAS_BODY;
+    l.inputs = &.{ "xq", "wq", "xs", "ws", "bias" };
+    break :blk l;
+};
 const gemm_swiglu = gemmLaunch("msv_w8a8_swiglu", w8.EPI_SWIGLU);
 
 fn expertLaunch(comptime name: [:0]const u8, comptime epi: [:0]const u8) metal.Launch {
@@ -1008,10 +1025,15 @@ const Gemm = struct {
     wq: []f64 = &.{},
     xs: []f64 = &.{},
     ws: []f64 = &.{},
+    bias: []f64 = &.{},
     args: [6]mlx.mlx_array = undefined,
 
     fn init(a: std.mem.Allocator, swiglu: bool) Gemm {
         return .{ .rig = metal.Rig.init(a), .launch = if (swiglu) &gemm_swiglu else &gemm_plain, .swiglu = swiglu };
+    }
+
+    fn biased(a: std.mem.Allocator) Gemm {
+        return .{ .rig = metal.Rig.init(a), .launch = &gemm_bias, .swiglu = false };
     }
 
     fn prompt(a: std.mem.Allocator, kind: w8.GemmKind, swiglu: bool) Gemm {
@@ -1024,7 +1046,7 @@ const Gemm = struct {
     pub fn deinit(self: *Gemm) void {
         const a = self.rig.a;
         self.rig.deinit();
-        for ([_][]f64{ self.xq, self.wq, self.xs, self.ws }) |v| a.free(v);
+        for ([_][]f64{ self.xq, self.wq, self.xs, self.ws, self.bias }) |v| a.free(v);
     }
 
     fn outN(self: *const Gemm, shape: Shape) usize {
@@ -1042,7 +1064,7 @@ const Gemm = struct {
         g.dtype("T", self.dt);
         g.int("BM", bm);
         g.int("BN", bn);
-        if (self.kind == .expert) g.int("E", 2);
+        if (self.kind == .expert) g.int("E", 2) else g.flag("GROUPED", w8.groupTiles(self.kind, m, n, @intCast(shape.k)));
         return g;
     }
 
@@ -1080,6 +1102,12 @@ const Gemm = struct {
         self.args[1] = try self.rig.input(.int8, &.{ n, k }, self.wq);
         self.args[2] = try self.rig.input(.float32, &.{m}, self.xs);
         self.args[3] = try self.rig.input(.float32, &.{n}, self.ws);
+        if (self.launch == &gemm_bias) {
+            a.free(self.bias);
+            self.bias = &.{};
+            self.bias = try host.uniform(a, rng, shape.n, -1, 1, self.dt);
+            self.args[4] = try self.rig.input(self.dt, &.{n}, self.bias);
+        }
         if (self.kind == .expert) {
             const cap = self.geometry(shape).?.grid[1];
             const tiles = try a.alloc([4]u32, @intCast(cap));
@@ -1118,7 +1146,7 @@ const Gemm = struct {
             want[m * on + j] = if (self.swiglu) blk: {
                 const g = self.acc(m, 2 * j);
                 break :blk g / (1 + @exp(-g)) * self.acc(m, 2 * j + 1);
-            } else self.acc(m, j);
+            } else if (self.bias.len != 0) host.rt(self.dt, self.acc(m, j)) + self.bias[j] else self.acc(m, j);
             mag[m * on + j] = 0;
         };
     }
@@ -1127,7 +1155,8 @@ const Gemm = struct {
         const act = w8.Act{ .xq = self.args[0], .xs = self.args[2] };
         const w = w8.Weight{ .wq = self.args[1], .ws = self.args[3], .n = @intCast(self.ws.len), .k = @intCast(self.shape.k) };
         const runs: ?w8.Runs = if (self.kind == .expert) .{ .tiles = self.args[4], .count = self.args[5], .max_tiles = self.geometry(self.shape).?.grid[1], .experts = 2 } else null;
-        const y = if (self.kind == .media) try w8.gemm(act, &w, self.dt, self.swiglu, self.rig.stream()) else try w8.promptGemm(act, &w, self.dt, self.swiglu, self.rig.stream(), runs);
+        const s = self.rig.stream();
+        const y = if (self.bias.len != 0) try w8.gemmBias(act, &w, self.dt, self.args[4], s) else if (self.kind == .media) try w8.gemm(act, &w, self.dt, self.swiglu, s) else try w8.promptGemm(act, &w, self.dt, self.swiglu, s, runs);
         defer _ = mlx.mlx_array_free(y);
         return self.rig.bytesOf(&.{y});
     }
@@ -1170,7 +1199,9 @@ pub fn register(set: *kc.Set) !void {
     }, null);
     try set.add(Attn, .init(a, 8, 8, true), attnSpec("int8_attn bf16 (NAX; 8 heads)", attn_drops_nan), null);
     try set.add(Attn, .init(a, 2, 1, false), attnSpec("int8_attn bf16 (NAX; 2 heads over 1 kv head)", null), null);
-    try set.add(Rq, .init(a), rqSpec("w8a8_rq bf16", scale_drops_nan), null);
+    try set.add(Rq, .init(a, false), rqSpec("w8a8_rq bf16"), null);
+    try set.add(Rq, .init(a, true), rqSpec("w8a8_rq SwiGLU bf16"), null);
+    try set.add(Gemm, .biased(a), gemmSpec("w8a8 gemm + bias bf16 (NAX)", false, &.{.{ .rows = 129, .n = 256, .k = 2048 }}), null);
     try set.add(Gemm, .init(a, false), gemmSpec("w8a8 gemm bf16 (NAX; BM 128)", false, &.{ .{ .rows = 129, .n = 256, .k = 3072 }, .{ .rows = 300, .n = 320, .k = 512 } }), null);
     try set.add(Gemm, .init(a, false), gemmSpec("w8a8 gemm bf16 (NAX; BM 64 past 8192 rows)", false, &.{.{ .rows = 8200, .n = 128, .k = 256 }}), null);
     try set.add(Gemm, .init(a, true), gemmSpec("w8a8 gemm + swiglu bf16 (NAX; BM 128)", true, &.{ .{ .rows = 129, .n = 256, .k = 3072 }, .{ .rows = 300, .n = 320, .k = 512 } }), null);
@@ -1180,6 +1211,29 @@ pub fn register(set: *kc.Set) !void {
 }
 
 // ── tests ──
+
+test "w8a8 bias epilogue preserves the separate rounded projection and add" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !w8.nax()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    for ([_]mlx.mlx_dtype{ .bfloat16, .float16 }) |dt| {
+        var gm = Gemm.biased(a);
+        defer gm.deinit();
+        gm.dt = dt;
+        try std.testing.expect(try gm.prepare(.{ .rows = 129, .n = 320, .k = 2048 }, .random, 5));
+        try gm.run();
+        const got = try a.dupe(u8, gm.rig.outputBytes());
+        defer a.free(got);
+        const s = gm.rig.stream();
+        const act = w8.Act{ .xq = gm.args[0], .xs = gm.args[2] };
+        const w = w8.Weight{ .wq = gm.args[1], .ws = gm.args[3], .n = 320, .k = 2048 };
+        const plain = try w8.gemm(act, &w, dt, false, s);
+        defer _ = mlx.mlx_array_free(plain);
+        var want = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(want);
+        try mlx.check(mlx.mlx_add(&want, plain, gm.args[4], s));
+        try std.testing.expectEqualSlices(u8, try gm.rig.bytesOf(&.{want}), got);
+    }
+}
 
 test "kernel contract dit: each declared launch is the shipped wrapper's, byte for byte" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;

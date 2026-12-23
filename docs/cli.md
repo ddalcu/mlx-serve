@@ -23,6 +23,17 @@ Outside plugins (dylibs built with the plugin kit, [plugins.md](plugins.md)) loa
 
 Short names, `org/repo` HuggingFace ids, and `name:tag` all work. Models land in a shared `~/.mlx-serve/models` store the MLX-Serve app uses too.
 
+## Preparing a pack for each tensor rank
+
+`mlx-serve dist-cut <model_dir> (--in-place | --out <dir>) --rank R --size N [--stages]` cuts a pack for one
+tensor rank, one safetensors file at a time. Use `--out <dir>` to write the rank's pack to a new
+or empty directory outside the source and leave the source untouched. The parent must exist.
+`--in-place` rewrites the pack's files. **Run it on a copy.** Rerun the same command to resume.
+A cut copy pairs with a whole copy of the same pack, so you can cut one Mac at a time.
+Use each Mac's own rank (starting at 0) and the same size and stage setting across Macs.
+`--stages` cuts the DSpark stages and requires them to split at load. Engram tables and
+vocabulary heads stay whole. A cut copy loads only as its own rank on the built-in `--dist tensor` split.
+
 ## Driving the server directly
 
 What you want for scripts, launchd, or a headless Mac:
@@ -49,13 +60,15 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 
 ## CLI options
 
+A size flag (`N{KB,MB,GB}`) counts in powers of 1024: a bare `N` is GB, `NB` is bytes.
+
 | Flag | Default | Description |
 |---|---|---|
 | `--model PATH` | none (serve: every model in `~/.mlx-serve/models`) | Path to the model directory or a `.gguf` file |
 | `--api-key-file PATH` | none | Read the key from a file instead of argv or the environment (root/system daemons): the file must be a regular file owned by the server's user, mode 0600, non-empty and at most 4095 bytes after trimming; a bad file stops the launch. Give one of `--api-key`, `--api-key-env`, `--api-key-file` |
 | `--lora SPEC` | off | Apply a LoRA adapter to the model: a directory holding `adapter_config.json` beside `adapter_model.safetensors` (Hugging Face PEFT) or `adapters.safetensors` (mlx-lm), or the safetensors file itself. A trailing `:SCALE` overrides the adapter's own scale (PEFT `lora_alpha / r`, mlx-lm `lora_parameters.scale`). Served on Inkling 2 (`thinkingmachines/Inkling-2-Mini`), dense `qwen3_5` packs (affine, `mxfp4`/`nvfp4`/`mxfp8`, bf16, Prism), resident Ling 3.0 (`bailing_hybrid`) packs, and `gemma4` packs (dense and 26B-A4B shared MLP/PLE), where routed experts and the router are not targets; any other pack is refused by name before a weight is read. Inkling 2 folds a dense bf16 target at load (no decode cost; a quantized target must come through `--lora-module`); `qwen3_5`, `bailing_hybrid`, and `gemma4` serve it unfused, so a 2-bit pack keeps a delta smaller than its step, and an adapted model makes no row-exact claim (speculative decoding stays greedy-correct, not byte-equal to serial decode). A module no projection of the pack takes fails the load |
 | `--lora-module ALIAS=SPEC` | off (repeatable) | Serve an adapter as its own model named `ALIAS` beside the base — one resident base model, each alias its own request-time adapter (vLLM-style). Request `"model": "ALIAS"`; aliases appear in `/v1/models`. Same `SPEC[:SCALE]` shape as `--lora`. Adapter requests skip the KV prefix cache and speculative decoding |
-| `--glp FILE` | off | Steer the model with a GLP control vector ([spec](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md)): a GGUF v3 file of per-layer unit directions, `direction.N` for layer `N`, project mode at `residual_stream_post_layer`, so every request runs `h <- h - alpha (h . d) d` at the output of each steered layer ([api.md](api.md#glp-control-vector)). Served on `qwen4_exp` packs (Qwen3.8-Flash-Next, Qwen4, Qwen4-MoE); needs `--model`. A file the reader cannot apply as written (mode, hook, rank, version, a non-unit or corrupt direction) stops the launch; a vector of another width or past the model's depth, a model whose plugin takes no vector, and every engine beside MLX are refused at the load, each by name: never served unsteered. A vector keeps its own SSD cache namespace |
+| `--glp FILE` | off | Steer the model with a GLP control vector ([spec](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md)): a GGUF v3 file of per-layer unit directions, `direction.N` for layer `N`, project mode, so a request naming `<model>+glp` runs `h <- h - alpha (h . d) d` at each steered layer (the plain name stays stock) ([api.md](api.md#glp-control-vector)). Served on `qwen4_exp` packs (Qwen3.8-Flash-Next, Qwen4, Qwen4-MoE) at `residual_stream_post_layer` and on DeepSeek-V4.1 at `hc_fold_pre_engram`; needs `--model`. A file the reader cannot apply as written (mode, hook, rank, version, a non-unit or corrupt direction) stops the launch; a vector of another width or past the model's depth, a model whose plugin takes no vector, and every engine beside MLX are refused at the load, each by name: never served unsteered. A vector keeps its own SSD cache namespace |
 | `--glp-alpha X` | the file's `glp.alpha_default` | Strength of `--glp`: 1.0 removes the component exactly, 0 is the stock model bit for bit. Needs `--glp` |
 | `--serve` | on unless `--prompt` | Start the HTTP server (implied; kept for older scripts) |
 | `--host ADDR` | `0.0.0.0` | Bind address: an IPv4 address or `localhost` (`0.0.0.0` = all interfaces, `127.0.0.1` = strictly local) |
@@ -122,13 +135,13 @@ mlx-serve --model /path/to/model --prompt "What is 2+2?"
 | `--gpu-ceiling-gib N` | the machine's | Plan every memory bill (load, context, a streamed expert bank) as if the GPU's working set were N GiB, 4 to 4096: serve as a smaller Mac would. Never above this Mac's own Metal working set: a larger value plans with the Mac's, with one warning naming both numbers. It wins over `MLX_SERVE_GPU_CEILING_MB` |
 | `--memory-preset m5-96\|m5-128\|m5-256` | none | `--gpu-ceiling-gib` for a named Mac, its RAM less 16 GiB: `m5-96` = 80, `m5-128` = 112, `m5-256` = 240. Give it or `--gpu-ceiling-gib`, not both. It sets the ceiling only, never the model: any model runs under any preset |
 | `--max-resident-mem N{MB,GB}` | auto | Summed memory cap across loaded models; decides whether a model may load at all (auto = the GPU working-set limit, `0` disables) |
-| `--max-resident-models N` | `3` | How many models stay loaded at once (LRU-evicted) |
-| `--idle-evict-secs N` | off | Unload models nobody is using after this many idle seconds |
+| `--max-resident-models N` | `3` | How many models stay loaded at once (LRU-evicted; a model with `keep_resident` in `model-settings.json` is never picked) |
+| `--idle-evict-secs N` | off | Unload models nobody is using after this many idle seconds (never a `keep_resident` model) |
 | `--no-warmup-eager` | off | Skip the eager warmup at boot and the warm-up a build owes a model the first time it loads it (the first prompts then compile its Metal kernels) |
 | `--warmup-full` | off | Compile a model's Metal kernels before it reports ready: the first time a build loads a model it serves itself a ladder of prompt sizes first (seconds to a minute, that one load only). **Strongly recommended when benchmarking.** Without it the model is ready at once, a short warm-up runs when the server is idle, and the first long prompts still compile |
 | `--skip-mem-preflight` | off | Skip the free-RAM pre-flight on load (the cap above is checked first, and still applies). Either way, a load that would not fit in free RAM first unloads idle models when that makes it fit |
 | `--no-tool-autocorrect` | off | Turn off schema-driven repair of model-emitted tool arguments |
-| `--log-level` | `info` | Log level (error, warn, info, debug) |
+| `--log-level` | `info` | Log level (error, warn, info, debug). Request and reply text is logged at debug only; `MLX_SERVE_DIAG=log-trace` adds stream chunks and polling routes |
 | `--log-file PATH` | `~/.mlx-serve/logs/mlx-serve-<port>.log` | Where the server log goes (`off` disables) |
 
 ### DeepSeek-V4.1 EXL3 pack per memory preset

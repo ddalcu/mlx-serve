@@ -62,7 +62,8 @@ pub fn swigluSigTable(s: mlx.mlx_stream, dt: mlx.mlx_dtype, allocator: std.mem.A
         .float16 => 1,
         else => return error.UnsupportedSwigluDtype,
     };
-    const cached = &swiglu_sig_tables[@intFromBool(mlx.streamIsGpu(s))][slot];
+    // streamIsGpu gates Metal. A CUDA stream needs the GPU sigmoid rounding too.
+    const cached = &swiglu_sig_tables[@intFromBool(mlx.streamOnGpuDevice(s))][slot];
     if (cached.*) |t| return t;
 
     const vals = try all16BitPatterns(s, dt, allocator);
@@ -127,18 +128,21 @@ pub fn all16BitPatterns(s: mlx.mlx_stream, dt: mlx.mlx_dtype, allocator: std.mem
     return vals;
 }
 
-var gelu_erf_tables: [2]?mlx.mlx_array = @splat(null);
+/// GELU-erf chains tabulated [CPU, GPU][bf16, f16]: the devices round apart,
+/// and a Metal kernel may not read a buffer the CPU stream materialized.
+var gelu_erf_tables: [2][2]?mlx.mlx_array = @splat(@splat(null));
 
-fn geluErfTable(s: mlx.mlx_stream, dt: mlx.mlx_dtype, one: mlx.mlx_array, half: mlx.mlx_array) !mlx.mlx_array {
+pub fn geluErfTable(s: mlx.mlx_stream, dt: mlx.mlx_dtype, one: mlx.mlx_array, half: mlx.mlx_array) !mlx.mlx_array {
     const slot: usize = if (dt == .bfloat16) 0 else 1;
-    if (gelu_erf_tables[slot]) |t| return t;
+    const cached = &gelu_erf_tables[@intFromBool(mlx.streamOnGpuDevice(s))][slot];
+    if (cached.*) |t| return t;
     const vals = try all16BitPatterns(s, dt, std.heap.c_allocator);
     defer _ = mlx.mlx_array_free(vals);
     const table = try geluErfChain(vals, one, half, s);
     errdefer _ = mlx.mlx_array_free(table);
     if (mlx.mlx_array_dtype(table) != dt) return error.GeluTableDtype;
     try mlx.check(mlx.mlx_array_eval(table));
-    gelu_erf_tables[slot] = table;
+    cached.* = table;
     return table;
 }
 
@@ -267,7 +271,9 @@ var swiglu_joined_key: GateMulCfgKey = std.mem.zeroes(GateMulCfgKey);
 pub const SWIGLU_JOINED_CUDA_SOURCE = kernelSource("kernels/mlp/swiglu_joined.cu");
 var swiglu_joined_cuda_kernel: ?mlx.mlx_fast_cuda_kernel = null;
 var swiglu_joined_cuda_cfg: ?mlx.mlx_fast_cuda_kernel_config = null;
-var swiglu_joined_cuda_key: GateMulCfgKey = std.mem.zeroes(GateMulCfgKey);
+const JoinedCudaKey = struct { shape: ShapeKey, dtype: mlx.mlx_dtype, group: c_int };
+var swiglu_joined_cuda_key: JoinedCudaKey = undefined;
+pub const joined_cuda_threads = 256;
 
 const SWIGLU_CUDA_SOURCE = kernelSource("kernels/mlp/swiglu.cu");
 var swiglu_cuda_kernel: ?mlx.mlx_fast_cuda_kernel = null;
@@ -317,8 +323,9 @@ fn swigluCuda(s: mlx.mlx_stream, gate: mlx.mlx_array, up: mlx.mlx_array, sigtab:
     return y;
 }
 
-/// `swigluJoined` on MLX's CUDA backend. Same table, so the same bits; N and F are template ints.
-fn swigluJoinedCuda(s: mlx.mlx_stream, both: mlx.mlx_array, dt: mlx.mlx_dtype, out_shape: []const c_int, f: c_int, ni: c_int) !?mlx.mlx_array {
+fn swigluJoinedCuda(s: mlx.mlx_stream, both: mlx.mlx_array, dt: mlx.mlx_dtype, out_shape: []const c_int, group: c_int, ni: c_int) !?mlx.mlx_array {
+    const threads = if (group == 8) @divExact(ni, 8) else ni;
+    if (threads > std.math.maxInt(c_int) - (joined_cuda_threads - 1)) return null;
     if (swiglu_joined_cuda_kernel == null) {
         const in_names = [_][*:0]const u8{ "both", "sigtab" };
         const out_names = [_][*:0]const u8{"y"};
@@ -331,17 +338,18 @@ fn swigluJoinedCuda(s: mlx.mlx_stream, both: mlx.mlx_array, dt: mlx.mlx_dtype, o
         swiglu_joined_cuda_kernel = k;
     }
     // Reused across applies: one decode forward issues one of these per layer.
-    if (swiglu_joined_cuda_cfg == null or !std.meta.eql(swiglu_joined_cuda_key, .{ .shape = ShapeKey.from(out_shape), .dtype = dt })) {
-        if (swiglu_joined_cuda_cfg) |c| _ = mlx.mlx_fast_cuda_kernel_config_free(c);
+    const key = JoinedCudaKey{ .shape = ShapeKey.from(out_shape), .dtype = dt, .group = group };
+    if (swiglu_joined_cuda_cfg == null or !std.meta.eql(swiglu_joined_cuda_key, key)) {
         const c = mlx.mlx_fast_cuda_kernel_config_new();
+        errdefer _ = mlx.mlx_fast_cuda_kernel_config_free(c);
         try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(c, out_shape.ptr, out_shape.len, dt));
         try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_dtype(c, "T", dt));
-        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "F", f));
-        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "NSZ", ni));
-        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(c, @divTrunc(ni + 255, 256) * 256, 1, 1));
-        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(c, 256, 1, 1));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_template_arg_int(c, "G", group));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(c, threads, 1, 1));
+        try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(c, joined_cuda_threads, 1, 1));
+        if (swiglu_joined_cuda_cfg) |old| _ = mlx.mlx_fast_cuda_kernel_config_free(old);
         swiglu_joined_cuda_cfg = c;
-        swiglu_joined_cuda_key = .{ .shape = ShapeKey.from(out_shape), .dtype = dt };
+        swiglu_joined_cuda_key = key;
     }
     const config = swiglu_joined_cuda_cfg.?;
 
@@ -359,6 +367,10 @@ fn swigluJoinedCuda(s: mlx.mlx_stream, both: mlx.mlx_array, dt: mlx.mlx_dtype, o
 
 /// `fusedSwiGLU(gate, up)` for `both` = [..., gate | up] (equal halves), bit-equal to it.
 pub fn swigluJoined(s: mlx.mlx_stream, both: mlx.mlx_array) !?mlx.mlx_array {
+    return swigluJoinedLayout(s, both, .halves);
+}
+
+pub fn swigluJoinedLayout(s: mlx.mlx_stream, both: mlx.mlx_array, layout: enum { halves, interleave8 }) !?mlx.mlx_array {
     // `streamIsGpu` means "GPU stream AND Metal kernels"; this one has a CUDA arm below too.
     if (!mlx.streamOnGpuDevice(s)) return null;
     if (!swigluFusedEnabled()) return null;
@@ -376,8 +388,11 @@ pub fn swigluJoined(s: mlx.mlx_stream, both: mlx.mlx_array) !?mlx.mlx_array {
     const ni: c_int = @intCast(n);
     if (!mlx.metalKernelsAvailable()) {
         if (!mlx.cudaAvailable()) return null;
-        return swigluJoinedCuda(s, both, dt, out_shape[0..sh.len], f, ni);
+        const group = if (layout == .interleave8) 8 else f;
+        if (@rem(f, group) != 0) return null;
+        return swigluJoinedCuda(s, both, dt, out_shape[0..sh.len], group, ni);
     }
+    if (layout != .halves) return null;
     const key = GateMulCfgKey{ .shape = ShapeKey.from(sh), .dtype = dt };
     if (swiglu_joined_cfg == null or !std.meta.eql(swiglu_joined_key, key)) {
         if (swiglu_joined_cfg) |c| _ = mlx.mlx_fast_metal_kernel_config_free(c);
@@ -434,9 +449,9 @@ pub fn fusedClampedSwiGLU(s: mlx.mlx_stream, gate: mlx.mlx_array, up: mlx.mlx_ar
 }
 
 /// `gelu_tanh(x)` (whatever `Transformer.gelu` runs: compiled or the op
-/// chain) tabulated per dtype. Null when the chain does not return `dt`.
-pub var gelu_tanh_tables: [2]?mlx.mlx_array = @splat(null);
-pub var gelu_tanh_declined: [2]bool = @splat(false);
+/// chain) tabulated per dtype AND device. Null when the chain does not return `dt`.
+pub var gelu_tanh_tables: [2][2]?mlx.mlx_array = @splat(@splat(null));
+pub var gelu_tanh_declined: [2][2]bool = @splat(@splat(false));
 
 /// `gelu_erf(gate) * up` in one dispatch, the activation tabulated from the
 /// op chain itself (`geluErfTable`). Null → caller keeps the chain.

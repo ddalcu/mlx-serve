@@ -61,18 +61,21 @@ refused. Make the key with
 
 ### GLP control vector
 
-`--glp <file>` steers the whole model with a GLP control vector (the
+`--glp <file>` arms a GLP control vector (the
 [GLP spec](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md)): a GGUF v3 file of per-layer unit
-directions, `direction.N` for layer `N`, applied in project mode at `residual_stream_post_layer`, so every request
-runs as `h <- h - alpha (h . d) d` at the output of each steered layer. `--glp-alpha` overrides the file's
-`glp.alpha_default`; `0` is the stock model, bit for bit. Served on `qwen4_exp` packs (Qwen3.8-Flash-Next, Qwen4,
-Qwen4-MoE), where a direction is `hc_count x hidden_size` wide (the concatenated hyper-connection streams); it needs
-`--model`. `GET /props` reports what is armed: `"glp": {"name", "layers", "first_layer", "last_layer", "alpha"}`.
+directions, `direction.N` for layer `N`, applied in project mode. A request whose `model` is `<id>+glp` (or
+`<alias>+glp`; `GET /v1/models` lists the row) runs as `h <- h - alpha (h . d) d` at each steered layer; the plain id
+stays the stock model, so any client switches by model name. A `+glp` request for a model with no vector is a 400.
+Steered requests decode alone; DeepSeek-V4.1 keeps a prefix cache of their own, `qwen4_exp` reuses none for them.
+`--glp-alpha` overrides the file's `glp.alpha_default`; `0` is the stock model, bit for bit. Served on `qwen4_exp`
+packs (Qwen3.8-Flash-Next, Qwen4, Qwen4-MoE) at `residual_stream_post_layer`, a direction `hc_count x hidden_size`
+wide (the concatenated hyper-connection streams), and on DeepSeek-V4.1 at `hc_fold_pre_engram` (GLP v3), a direction
+`hidden_size` wide; it needs `--model`. `GET /props` reports what is armed: `"glp": {"name", "layers", "first_layer", "last_layer", "alpha"}`.
 
 A model can keep a vector in `~/.mlx-serve/model-settings.json`, keyed by its pack path:
 `"glp": {"path": "/vectors/qwen.gguf", "alpha": 1.0}` (`alpha` optional, the file's own by default). The app's Model
-Settings dialog edits it. A load without `--glp` arms it, a change applies on the next load, and there is no
-per-request override; `--glp` wins for that launch.
+Settings dialog edits it. A load without `--glp` arms it, a change applies on the next load (`"enabled": false`
+withdraws the `+glp` row), and `--glp` wins for that launch.
 
 A file the reader cannot apply as written (another mode, hook point, spec version or rank, a non-unit or corrupt
 direction, a content hash that does not match) stops the launch by name; a vector of another width or past the
@@ -89,6 +92,22 @@ prompt has read for as long as the priority requests it already hosted plus this
 tokens): the long prompt keeps at least half its speed, and a shorter one never hosts it. A small request arriving
 meanwhile waits for it, up to about eight chunks. `--prefill-decode-share 0` turns it off with the rest of the
 chunk-boundary admission; any other value of the header is a normal request.
+
+### Prefill progress (`return_progress`)
+
+A streaming `/v1/chat/completions` request may set `"return_progress": true`. While the prompt forwards, the response interleaves `prompt_progress` frames — `chat.completion.chunk` objects with an EMPTY `choices` array and a top-level `prompt_progress` object, the shape llama.cpp and vLLM report and pi-prefill renders a bar from:
+
+```json
+{"id":"chatcmpl-…","object":"chat.completion.chunk","created":…,"model":"…","system_fingerprint":"mlx-serve","choices":[],"prompt_progress":{"total":27300,"cache":11715,"processed":17859,"time_ms":3400}}
+```
+
+- `total` / `cache` / `processed` are ABSOLUTE: `processed` counts the restored prefix plus everything forwarded, so `processed - cache` is the work done.
+- `time_ms` is prompt-PROCESSING time, stamped when this request's prefill starts — queue wait and tokenization are excluded, llama.cpp-style.
+- Cadence: the engine publishes once per prefill chunk (a batched multi-slot prefill moves a whole slot's row at once); the connection thread renders at most one frame a second. A mostly-cached prompt forwards little and its frames are brief.
+- Opt-in and streaming-only: without the flag the prefill path executes no extra instruction and no frame ever appears. Non-streaming requests, `/v1/completions`, `/v1/messages` and `/v1/responses` ignore the field.
+- Reporting engines: frames come from the MLX engine's prefill loop. Models served through the ds4 or llama.cpp GGUF engines, and proxied providers, ignore `return_progress` — no frames arrive; treat that silence as "not reported", not "stuck".
+
+Guard: `tests/test_return_progress.sh`.
 
 ## POST /v1/messages (Anthropic)
 
@@ -127,17 +146,21 @@ Stateful chains via `previous_response_id`, full streaming SSE with per-event `s
 
 - `GET /` — built-in web console (MLX Serve Studio): chat, image/audio/video generation, Library, Monitoring, API reference
 - `GET /health` — health check: 200 `{"status":"ok"}` once the model serves at full speed; 503 `loading` while it loads and `warming` while its start-up work (first-load warm requests, a native drafter's round timing, a background table warm) still runs
-- `GET /v1/models` — list loaded models with capabilities + engine info
+- `GET /v1/models` — list loaded and unloaded models with capabilities + engine info; a chat row also carries OpenRouter's `supported_parameters`, derived from its capabilities (`tools`, `tool_choice`, `response_format`, `structured_outputs`, the core sampling fields, and `reasoning_effort` when known). Thinking rows with a recognized effort vocabulary carry `reasoning_efforts`, the distinct levels their template renders (including numerically identical aliases such as Inkling2's `xhigh` and `max`, which collapse to `max`), and `reasoning_default`, the effective level for a bare chat request, including configured overrides, or `none` when thinking is off. Unloaded rows report levels when their template can be read from disk without loading weights and omit the default when it cannot be resolved yet. Advertised values can be sent as `reasoning_effort`.
 - `POST /v1/completions` — text completions; `prompt` is a string or token ids (`[1, 2, 3]`, as lm-eval sends them), one prompt per request. `echo: true` returns the prompt ahead of the completion and, with `logprobs`, every prompt token's logprob (the first is `null`); it is refused with `stream`
 - `POST /v1/embeddings` — text embeddings (BERT, EmbeddingGemma, and last-token pooling models like Qwen3-Embedding; pooling follows the checkpoint's sentence-transformers metadata, `dimensions` truncates and renormalizes; EmbeddingGemma 2 wants its task prefix in the text, `task: search result | query: …` for a query and `title: none | text: …` for a document). EmbeddingGemma 2 also embeds images and video: send `messages` (one prompt, one embedding, like vLLM's chat embeddings) instead of `input`, with `{"type": "text"}`, `{"type": "image_url", "image_url": {"url": "data:image/png;base64,…"}}` and `{"type": "video_url", "video_url": {"frames": ["data:image/jpeg;base64,…", …]}}` parts. The parts are concatenated in order (system turns first, as the model's own template does), images keep their aspect ratio and are sized to 280 soft tokens and video frames to 140 (`processor_config.json`), at most 32 frames of a longer clip are kept, and the whole prompt must fit the 8192-token window. Remote URLs are not fetched and audio is refused by name.
-- `POST /v1/decisions` — typed decisions (d1, Clef): `{"model", "state": <string|object>, "questions": {id: {"type": "choice"|"score"|"noul", "instructions", "criteria"}}}` returns `answers` (`choice`+`confidence`+`probabilities`, `score`+`confidence`+`legend`+`probabilities`, or `noul`). An object state is serialized like Python's `json.dumps`. Limits: 64 questions (`MLX_SERVE_LAYA_MAX_QUESTIONS`), 32768 input tokens (`MLX_SERVE_LAYA_MAX_INPUT_TOKENS`), 4 MB body. A d1-2B pack also takes up to 16 `images` (base64 or data URLs); `audio` and `video` are a 400, as are images on D1-3B; `choice` criteria is an object or a list of labels, up to 255 options. d1-2B and d1-Omni-2B also take `"multiple": true` on a choice (answers `choices` and each option's P(yes) in `probabilities`) and `{"type": "number", "range": [low, high], "step"?, "unit"?}` (answers `number`, the median, and `interval`, the central 80%); `text`, `date`, `box` and a `number` without a `range` are a 400. A Clef pack also takes `truncate` (default true) and up to 16 `images` (base64 or data URLs).
+- `POST /v1/decisions` — typed decisions (d1, Clef): `{"model", "state": <string|object>, "questions": {id: {"type": "choice"|"score"|"noul", "instructions", "criteria"}}}` returns `answers` (`choice`+`confidence`+`probabilities`, `score`+`confidence`+`legend`+`probabilities`, or `noul`). An object state is serialized like Python's `json.dumps`. Limits: 64 questions (`MLX_SERVE_LAYA_MAX_QUESTIONS`), 32768 input tokens (`MLX_SERVE_LAYA_MAX_INPUT_TOKENS`), 4 MB body. A d1-2B pack also takes up to 16 `images` (base64 or data URLs); `audio` and `video` are a 400, as are images on D1-3B; `choice` criteria is an object or a list of labels, up to 255 options. d1-2B and d1-Omni-2B also take `"multiple": true` on a choice (answers `choices` and each option's P(yes) in `probabilities`) and `{"type": "number", "range": [low, high], "step"?, "unit"?}` (answers `number`, the median, and `interval`, the central 80%); `text`, `date`, `box` and a `number` without a `range` are a 400. A Clef pack also takes up to 16 `images` (base64 or data URLs).
+  - Clef’s `max_length` budgets the entire input, including the prompt, images and schema. The default and maximum are 16,384 tokens, reduced by any lower server or backbone limit. Values outside the integer range from 1 to that maximum return HTTP 400. By default Clef cuts the end of the state to fit and reports the number of dropped tokens in `usage.truncated_tokens` only when it cuts. Set `"truncate": false` to get HTTP 400 instead. If the fixed content alone exceeds the budget, Clef always returns HTTP 400.
 - `POST /v1/images/generations`, `POST /v1/images/edits` — image generation and instruction edits; the edits endpoint speaks the OpenAI SDK's multipart shape (`client.images.edit`), including repeated `image[]` for multi-reference. Opt-in `"preview": true` on `/v1/images/generations` with `"stream": true` attaches a Latent2RGB JPEG (`preview_max_side`, default 256, `0` = latent native) to each denoise `progress` event (MiniMax-H3-Image, FLUX.2, MOSS-Image, Krea, Qwen-Image, Ming-Image; not Mage-Flow)
-- `POST /v1/audio/speech` — Qwen3-TTS (Base: `ref_audio` clones a voice; CustomVoice: `voice` names a built-in speaker, `instructions` style it; VoiceDesign: `instructions` describe the voice; `seed`), Kokoro (`voice` picks or blends one of 54) or Ming-3.0-tts (below), WAV out; on Qwen3-TTS and Kokoro `response_format: "pcm"` answers the same samples with no header (`audio/pcm`, not with `stream`)
+- `POST /v1/audio/speech` — Qwen3-TTS (Base: `ref_audio` clones a voice; CustomVoice: `voice` names a built-in speaker, `instructions` style it; VoiceDesign: `instructions` describe the voice; `seed`), Kokoro (`voice` picks or blends one of 54), [Phonon](#phonon-speech) (streaming PCM), [Supertonic](#supertonic-speech) or Ming-3.0-tts (below), WAV by default; on Qwen3-TTS and Kokoro `response_format: "pcm"` answers the same samples with no header (`audio/pcm`, not with `stream`)
+- [Live microphone and interruption events](#live-conversation) via WebSocket at `/v1/audio/conversation`
 - `POST /v1/audio/transcriptions` — speech to text with Qwen3-ASR (mlx-community's `Qwen3-ASR-0.6B`/`1.7B` packs), the OpenAI SDK's multipart form (`client.audio.transcriptions.create`): a WAV `file` (any rate and channel count; one past 20 minutes is transcribed in pieces cut where it is quietest), optional `language` (ISO code or name; omitted, the model detects it), `prompt` (context such as names to spell), `temperature`, `response_format` `json`, `text`, `verbose_json`, `srt`, `vtt` or `diarized_json`, and `timestamp_granularities[]` (`word` adds `words`). Times come from Qwen3-ForcedAligner (`mlx-community/Qwen3-ForcedAligner-0.6B-8bit`, listed with the `alignment` capability and loaded when a request asks for times): `verbose_json` segments end at sentences and pauses, every word carries `start`/`end`, `srt`/`vtt` are those segments, and a clip past 180 s is cut where it is quietest and each piece transcribed and timed, as the official toolkit does. It times Chinese, Cantonese, English, German, Spanish, French, Italian, Portuguese, Russian, Korean and Japanese; another language, or no aligner on disk, gives one segment over the clip (`srt`/`vtt` without an aligner are a named 400). `diarized_json` is OpenAI's speaker-labelled shape (`segments` with `speaker` "A", "B", … in the order they first speak) from Nemotron 3 Diarization (`mlx-community/Nemotron-3-Diarization-8bit`, up to eight speakers, listed with the `diarization` capability), run once over the whole clip; a segment also closes where the speaker changes. Without the diarizer on disk it is a named 400; `known_speaker_names[]` is too. With Nemotron 3.5 Transcribe loaded none of this needs a companion: it times every word with its own CTC head (NVIDIA's banded aligner; a pack converted without the head, like mlx-audio's, answers `verbose_json` untimed and `srt`/`vtt` with a named 400), `diarized_json` asks it for the card's speaker-tagged transcript and names each word's speaker from its own speaker model, and it drafts with its MTP head. No `stream`; other audio formats are named 400s
+  - With `timestamp_granularities[]=word`, `diarized_json` includes a top-level `words` array only for models that score words (currently Nemotron 3.5 Transcribe with a CTC head). Qwen3-ASR omits this array.
+  - In both `verbose_json` and `diarized_json`, Nemotron's `words` array includes entries such as `{"word":"spoken","start":0.480,"end":0.880,"confidence":0.995}`. Each score measures acoustic support for the written word on a scale from 0 to 1, rounded to three decimals. It is the geometric mean of the aligned label probabilities over nonblank frames. An unaligned word scores zero. Use low scores to flag words for review. The scores are uncalibrated.
 - `POST /v1/audio/music-generations` — text-to-music, WAV out: ACE-Step (48 kHz stereo, fast) MiniMax Music 3 (`lyrics` required, 44.1 kHz, songs up to six minutes) or YuE2 (`lyrics` required, 48 kHz, plans an editable ABC score: `cot` and `abc`), or ACE-Music-V1-Flash by [ACE Music](https://acemusic.ai) (48 kHz stereo, up to 10 minutes; the model plans tempo, key and length unless you give them)
 - `POST /v1/video/generations` — LTX-Video 2.3 / 2.5 or MiniMax-H3; base64 `rgb8` frames plus `pcm_s16le` audio, mux on your side. LTX 2.5 takes `"decoder": "diffusion"` for its sharper diffusion decoder; long H3 clips chain via `chain_windows`. Opt-in `"preview": true` on `"stream": true` attaches a Latent2RGB JPEG to each denoise `progress` event (`preview_frames`, `preview_max_side`)
-- `POST /v1/3d/generations` — Hunyuan3D-2.1, TRELLIS.2, Pixal3D and Idol (an image to a 3D Gaussian splat: a GLB with `KHR_gaussian_splatting`), base64 GLB
-- `POST /v1/load-model`, `POST /v1/unload-model` — load a discovered model (or one by absolute path), free one now; `"default": true` makes the loaded model the serving default without a restart, and `"if_idle": true` on unload returns 409 `model_busy` instead of waiting on or evicting a busy or loading model
+- `POST /v1/3d/generations` — Hunyuan3D-2.1, TRELLIS.2, Pixal3D, Idol and FLiTo (image to 3D Gaussian splat `KHR_gaussian_splatting` / disc mesh or vertex-colored SDF mesh), base64 GLB
+- `POST /v1/load-model`, `POST /v1/unload-model` — load a discovered model (or one by absolute path), free one now; `"default": true` makes the loaded model the serving default without a restart, and `"if_idle": true` on unload returns 409 `model_busy` instead of waiting on or evicting a busy or loading model; unloading the last model that transcribes also unloads the idle forced aligner and diarizer
 - `POST /v1/models/rescan` — pick up models downloaded while the server runs (the app calls it after every download)
 - `POST /tokenize`, `POST /detokenize`, `GET /props` — tokenizer round-trip and llama.cpp-style server props
 - `GET /metrics`, `GET /metrics.json` — Prometheus + JSON (needs `--metrics`)
@@ -155,6 +178,41 @@ On `POST /v1/audio/speech`, Qwen3-TTS uses `ref_audio` (a base64-encoded WAV) to
 - A non-empty `ref_audio` must be a decodable WAV and the model must have a speaker encoder. Invalid base64/WAV or a missing encoder returns HTTP 400 before synthesis or SSE headers. Omit `ref_audio` (or send an empty string) to use the plain voice.
 - `voice` (or `speaker`) and `instructions` are honoured or refused, never dropped. A CustomVoice pack needs `voice`, one of its `talker_config.spk_id` names (the 400 lists them); its 1.7B size also takes `instructions` as a speaking style. A VoiceDesign pack needs `instructions`, a description of the voice. A Base pack takes neither (`voice` may be absent or `default`).
 - To check a reference without generating speech, send `"warm_only": true` with `ref_audio` to the same endpoint. Missing or undecodable reference audio and a missing speaker encoder return HTTP 400 instead of silently falling back. This checks reference handling, not pronunciation or accent quality.
+
+### Live conversation
+
+Connect a WebSocket to `/v1/audio/conversation?model=mlx-community/Qwen3-ASR-0.6B-8bit&language=en`. Use the registered speech recognition model's ID. Omit `language` for automatic language detection.
+
+1. Wait for `{"type":"ready","sample_rate":16000,"frame_samples":320,...}`. Send one 20 ms binary message at a time, including silence during playback. Use signed little-endian PCM16 at 16 kHz. Send either 320 microphone samples (640 bytes) or 320 interleaved microphone and playback-reference pairs (1280 bytes). Enable device echo cancellation too. The reference helps suppress a delayed copy of the speaker signal up to 240 ms.
+2. `speech.started` carries a new `turn` number and `interrupt` flag. Cancel any outstanding reply, including queued playback. Replace the draft for that turn on each `transcript.partial`. Recognition runs in a worker that re-decodes a growing speech segment. The server can skip intermediate drafts under load.
+3. After 440 ms of quiet, 24 seconds of audio or a client `{"type":"commit"}`, the server emits `speech.stopped`. A short noise burst marked `discarded:true` gets no transcript. Otherwise expect `transcript.final`. Both transcript events contain `turn`, `text` and `language`. A newer onset can arrive before an older final. Keep the earlier text for context and answer the latest turn.
+4. Send `{"type":"response.start","turn":1}` with that turn's number before starting chat or playback. Stream the reply with `POST /v1/chat/completions` and [Phonon speech](#phonon-speech). During a reply the microphone stays live and 120 ms of speech triggers an interruption. Send `{"type":"response.stop","turn":1}` when playback finishes or is cancelled. Stale controls are ignored.
+5. Handle `type:"error"` or an API `error` object and release the microphone when closing the socket. Malformed audio or controls close the socket with code 1002. A full queue of committed turns closes it with 1013.
+
+The WebSocket handles input, speech detection and transcription. The client owns the conversation history, response requests, cancellation and playback. The file transcription API is unchanged.
+
+### Phonon speech
+
+`POST /v1/audio/speech` accepts a local Phonon safetensors pack. The app offers [Phonon 31M English](https://huggingface.co/gradium/phonon-31m-en). Keep `config.json`, `model.safetensors`, `tokenizer.json` and the checkpoint's `default-voice.safetensors` together. Models with a voice table use the names from their configuration instead of a voice file. Exclude GGUF alternatives when downloading.
+
+```json
+{"model":"phonon-31m-en","input":"Hello, how are you today?","stream":true,"response_format":"pcm"}
+```
+
+- Streamed PCM uses HTTP chunked transfer with signed little-endian 16-bit mono samples at 24 kHz. Queue samples as they arrive. The decoder emits 1,920 samples (80 ms) per frame. Network reads can split or combine frames.
+- With `stream: true` and the default WAV format, SSE `audio` events contain base64 PCM in `data`, `format: "pcm16"` and `sample_rate: 24000`. The final `complete` event carries the entire WAV for compatibility. Play either the frames or the final file once.
+- Without streaming, choose WAV (default) or PCM. Omit `voice` to use the checkpoint’s default speaker.
+- In **Audio & Music → Voice**, select a local Phonon model to see its built-in voices or compatible speakers from [Gradium’s voice catalog](https://huggingface.co/gradium/phonon-voices). The app downloads each selected embedding on first use and saves it under `voices/<voice_id>.safetensors` in the model directory.
+- The standalone API reads local files. For example, once Zoey’s embedding is installed, pass `"voice":"NbpkqMVS3CJeq2j8"` for either streamed or buffered speech. For a model with a built-in speaker table, use a `voice_name` value from its configuration. Phonon does not clone reference audio.
+- `language` checks the checkpoint's language list. Provide text in the desired language, spelling out numbers and abbreviations for predictable pronunciation. `temperature` defaults to 0.3. Set it to 0 for deterministic comparisons without sampling noise. The random generator differs from Gradium's. Phonon takes no `instructions`, and `speed` only as 1.
+- Run `python tests/test_phonon_tts.py <pack-directory>` with NumPy and Gradium's `ptts` installed to compare the warm local server with the CPU FP32 reference and check the audio transports.
+
+### Supertonic speech
+
+`POST /v1/audio/speech` on a Supertonic 3 pack. There is no published MLX pack: convert the official weights with `tests/convert_supertonic_weights.py` (its docstring has the commands) into your model directory. The weights carry the BigScience Open RAIL-M license.
+
+- `voice` is `F1`-`F5` or `M1`-`M5` (default `F1`), `language` an ISO code (default `en`), `speed` 0.5 to 2 (default 1.05), `seed` reproducible. `ref_audio` and `instructions` are a 400.
+- A buffered WAV is 44.1 kHz mono. `response_format: "pcm"` and streamed audio are 24 kHz mono PCM16; a streamed request is sent a phrase at a time.
 
 ### Ming-3.0-tts speech
 
@@ -187,6 +245,7 @@ MLX text models with a prefix cache transfer (Llama, Qwen 3, Qwen 3.5 dense and 
 
 - **Auth:** `--cache-transfer` admits loopback peers only (`403` from remote IPs; honors `--api-key-strict`). `--cache-transfer-key-file <path>` requires `Authorization: Bearer <key>` from any IP (including loopback), validated in constant time against a `0600` file (>= 32 bytes, owned by the server user, distinct from `--api-key`; `401` on mismatch).
 - **Session tagging:** passing `X-Session-Key: <id>` on chat requests tags the committed prefix-cache entry (and SSD session index) for bodyless session export; untrusted remote peers cannot tag sessions.
+- **Cache groups:** `X-Cache-Group: <id>` partitions the prefix cache for that request — entries committed under one group never restore into another (they miss, they are not evicted), and requests sharing a group share hits. An RL trainer pins it to a policy epoch + rollout group so a hot weight reload's rollouts keep their hits across reloads while stale-group entries can never be restored. `0` (absent) is the shared namespace.
 
 ### HTTP transport
 

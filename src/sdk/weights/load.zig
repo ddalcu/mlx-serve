@@ -6,6 +6,7 @@ const builtin = @import("builtin");
 const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../util/log.zig");
 const resident = @import("resident.zig");
+const shard_mod = @import("shard.zig");
 const pd = @import("../util/pack_dir.zig");
 const modelopt_pack = @import("../quant/nvfp4/modelopt_pack.zig");
 const system = @import("../util/system.zig");
@@ -44,6 +45,8 @@ pub const LoadOpts = struct {
     defer_qwen4_norms: bool = false,
     dsv41: bool = false,
     nocache: bool = false,
+    /// Only the generic tensor split consumes weights cut on disk.
+    shard_experts: bool = false,
     shard: []const u8 = "",
     owners: ?*const Owners = null,
     carriers: ?*const Carriers = null,
@@ -65,7 +68,8 @@ pub const Carriers = std.StringHashMapUnmanaged(?[]const u8);
 
 /// tensor -> shard from the index's `weight_map`, strings owned by `arena`.
 pub fn indexOwners(io: std.Io, arena: std.mem.Allocator, dir: std.Io.Dir) ?Owners {
-    const raw = dir.readFileAlloc(io, "model.safetensors.index.json", arena, .limited(64 * 1024 * 1024)) catch return null;
+    const raw = dir.readFileAlloc(io, "model.safetensors.index.json", arena, .limited(64 * 1024 * 1024)) catch
+        dir.readFileAlloc(io, "consolidated.safetensors.index.json", arena, .limited(64 * 1024 * 1024)) catch return null;
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch return null;
     if (parsed != .object) return null;
     const wm = parsed.object.get("weight_map") orelse return null;
@@ -189,11 +193,12 @@ pub fn loadWeightsFromOpenDir(io: std.Io, allocator: std.mem.Allocator, dir: std
     defer scan_arena.deinit();
     var owners: ?Owners = indexOwners(io, scan_arena.allocator(), dir);
     var kept_shards: ?std.StringHashMapUnmanaged(void) = null;
+    var plugin_filtered = false;
     if (referenced != null) if (owners) |o| {
         var ks: std.StringHashMapUnmanaged(void) = .empty;
         var oit = o.iterator();
         while (oit.next()) |e| {
-            if (keepsShardKey(e.key_ptr.*, opts)) try ks.put(scan_arena.allocator(), e.value_ptr.*, {});
+            if (keepsShardKey(e.key_ptr.*, opts, &plugin_filtered)) try ks.put(scan_arena.allocator(), e.value_ptr.*, {});
         }
         kept_shards = ks;
     };
@@ -256,7 +261,7 @@ pub fn loadWeightsFromOpenDir(io: std.Io, allocator: std.mem.Allocator, dir: std
             shard_opts.owners = o;
             shard_opts.carriers = &carriers;
         }
-        try loadSafetensorsFile(allocator, &weights, path, s, shard_opts);
+        try loadShard(allocator, &weights, path, s, shard_opts, &plugin_filtered);
         file_count += 1;
     }
     // A ModelOpt index may name shards in a subdirectory (NVIDIA's `tensors/`); the scan above sees the root only.
@@ -272,7 +277,7 @@ pub fn loadWeightsFromOpenDir(io: std.Io, allocator: std.mem.Allocator, dir: std
             shard_opts.shard = name.*;
             shard_opts.nocache = uncached;
             if (owners) |_| shard_opts.carriers = &carriers;
-            try loadSafetensorsFile(allocator, &weights, path, s, shard_opts);
+            try loadShard(allocator, &weights, path, s, shard_opts, &plugin_filtered);
             file_count += 1;
         }
     };
@@ -285,7 +290,7 @@ pub fn loadWeightsFromOpenDir(io: std.Io, allocator: std.mem.Allocator, dir: std
     // weight looked up) + `unreachable`, pointing at the model arch instead of
     // the download. Fail here with an actionable message, mirroring the
     // tokenizer path's "incomplete download?" hint (see main.zig).
-    if (weights.count() == 0) {
+    if (weights.count() == 0 and !plugin_filtered) {
         log.err("no usable weights loaded from {s} ({d} *.safetensors file(s) found) — the checkpoint looks like an incomplete download (config/tokenizer present, weight shards missing). Re-download the model (e.g. `mlx-serve pull <model>`) or delete the dir and re-fetch.\n", .{ model_dir, file_count });
         return error.NoWeightFiles;
     }
@@ -416,6 +421,12 @@ fn packBytesBeatCache(pack_bytes: u64, avail_bytes: u64) bool {
     return pack_bytes >= avail_bytes;
 }
 
+fn metaGet(meta: mlx.mlx_map_string_to_string, key: [*:0]const u8) ?[]const u8 {
+    var value: [*:0]const u8 = undefined;
+    if (mlx.mlx_map_string_to_string_get(&value, meta, key) != 0) return null;
+    return std.mem.span(value);
+}
+
 pub fn loadSafetensorsFile(
     allocator: std.mem.Allocator,
     weights: *Weights,
@@ -423,6 +434,11 @@ pub fn loadSafetensorsFile(
     s: mlx.mlx_stream,
     opts: LoadOpts,
 ) !void {
+    var plugin_filtered = false;
+    try loadShard(allocator, weights, path, s, opts, &plugin_filtered);
+}
+
+fn loadShard(allocator: std.mem.Allocator, weights: *Weights, path: [*:0]const u8, s: mlx.mlx_stream, opts: LoadOpts, plugin_filtered: *bool) !void {
     var tensor_map = mlx.mlx_map_string_to_array_new();
     defer _ = mlx.mlx_map_string_to_array_free(tensor_map);
 
@@ -434,6 +450,9 @@ pub fn loadSafetensorsFile(
     else
         try mlx.check(mlx.mlx_load_safetensors(&tensor_map, &meta_map, path, s));
 
+    const Cut = shard_mod.TensorCut;
+    var cut = try Cut.parse(allocator, metaGet(meta_map, Cut.part_key), metaGet(meta_map, Cut.cut_key));
+    defer cut.names.deinit(allocator);
     const iter = mlx.mlx_map_string_to_array_iterator_new(tensor_map);
     defer _ = mlx.mlx_map_string_to_array_iterator_free(iter);
 
@@ -448,6 +467,7 @@ pub fn loadSafetensorsFile(
         }
 
         const key_str = std.mem.span(key.?);
+        const sliced = cut.names.remove(key_str);
 
         // Placement follows the scan's carrier of record (`Carriers`' rules):
         // a foreign copy drops, a retired leaf is shed below once the placed
@@ -487,7 +507,7 @@ pub fn loadSafetensorsFile(
             _ = mlx.mlx_array_free(value);
             continue;
         }
-        if (!keepsShardKey(key_str, opts)) {
+        if (!keepsShardKey(key_str, opts, plugin_filtered)) {
             _ = mlx.mlx_array_free(value);
             continue;
         }
@@ -507,8 +527,7 @@ pub fn loadSafetensorsFile(
             if (ndim == 1) narrowed_1d += 1;
         }
 
-        // oMLX's V4.1 packs nest the text model under `language_model.`: kept under the release's names.
-        const name = if (opts.dsv41 and std.mem.startsWith(u8, key_str, dsv41_text_prefix)) key_str[dsv41_text_prefix.len..] else key_str;
+        const name = if (opts.dsv41) shard_mod.dsv41Name(key_str) else key_str;
         const owned_key = try allocator.dupe(u8, name);
         const gpe = weights.map.getOrPut(owned_key) catch |e| {
             allocator.free(owned_key);
@@ -523,6 +542,16 @@ pub fn loadSafetensorsFile(
             gpe.key_ptr.* = owned_key;
         }
         gpe.value_ptr.* = final_value;
+        if (sliced) {
+            const part = cut.part.?;
+            if (!opts.shard_experts) {
+                log.err("[dist] {s} holds {s} for {d}/{d} and loads only as that tensor rank\n", .{ std.mem.span(path), name, part.rank, part.size });
+                return error.DistTensorPartMismatch;
+            }
+            try weights.tensor_parts.put(weights.allocator, gpe.key_ptr.*, part);
+        } else if (gpe.found_existing) {
+            _ = weights.tensor_parts.remove(name);
+        }
 
         if (std.mem.endsWith(u8, name, ".weight")) {
             // A float winner over a packed copy sheds the pair it retired.
@@ -541,6 +570,7 @@ pub fn loadSafetensorsFile(
             }
         }
     }
+    if (cut.names.count() != 0) return error.InvalidTensorCut;
 }
 
 /// Whether this shard's own tensors hold `key`.
@@ -592,7 +622,7 @@ fn shedQuantPairIfFloat(weights: *Weights, weight_key: []const u8, owners: ?*con
     }
 }
 
-pub const dsv41_text_prefix = "language_model.";
+pub const dsv41_text_prefix = shard_mod.dsv41_text_prefix;
 
 pub fn qwen4NormNeedsFold(key: []const u8) bool {
     const suffixes = [_][]const u8{
@@ -603,11 +633,14 @@ pub fn qwen4NormNeedsFold(key: []const u8) bool {
     return false;
 }
 
-fn keepsShardKey(key: []const u8, opts: LoadOpts) bool {
+fn keepsShardKey(key: []const u8, opts: LoadOpts, plugin_filtered: *bool) bool {
     if (!keepsTensor(key, opts)) return false;
     if (opts.skip) |skip| if (skip(key)) return false;
-    if (opts.keep_key) |kk| if (!kk.keep(kk.ctx, key)) return false;
     if (opts.dsv41 and dsv41DropsKey(key, opts.vision)) return false;
+    if (opts.keep_key) |kk| if (!kk.keep(kk.ctx, key)) {
+        plugin_filtered.* = true;
+        return false;
+    };
     return true;
 }
 
@@ -657,7 +690,18 @@ pub fn shouldKeepWeightKey(key: []const u8, load_vision: bool) bool {
         std.mem.startsWith(u8, key, "vision_projection.") or
         // avlp12's Qwen3.8 "Alis" packs spell the Qwen3-VL tower
         // `model.visual.` (pure rename of `vision_tower.`).
-        std.mem.startsWith(u8, key, "model.visual."))) return false;
+        std.mem.startsWith(u8, key, "model.visual.") or
+        // Pixtral / Mistral 5 vision tower & projector (raw and `mm_embeddings.` trainer layout).
+        std.mem.startsWith(u8, key, "vision_encoder.") or
+        std.mem.startsWith(u8, key, "pre_mm_projector_norm.") or
+        std.mem.startsWith(u8, key, "patch_merger.") or
+        std.mem.startsWith(u8, key, "vision_language_adapter.") or
+        std.mem.startsWith(u8, key, "vision_language_projection.") or
+        std.mem.startsWith(u8, key, "mm_embeddings.vision_encoder.") or
+        std.mem.startsWith(u8, key, "mm_embeddings.pre_mm_projector_norm.") or
+        std.mem.startsWith(u8, key, "mm_embeddings.patch_merger.") or
+        std.mem.startsWith(u8, key, "mm_embeddings.vision_language_adapter.") or
+        std.mem.startsWith(u8, key, "mm_embeddings.vision_language_projection."))) return false;
     if (is_vision and !load_vision) return false;
     return true;
 }

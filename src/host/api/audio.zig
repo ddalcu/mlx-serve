@@ -182,7 +182,7 @@ pub fn handleTranscriptions(allocator: std.mem.Allocator, stream: *Conn, body: [
             try sendResponse(stream, "200 OK", "text/plain; charset=utf-8", response);
         },
         .diarized_json => {
-            const response = try tl.diarizedJson(allocator, seconds);
+            const response = try tl.diarizedJson(allocator, seconds, form.words);
             defer allocator.free(response);
             try sendResponse(stream, "200 OK", "application/json", response);
         },
@@ -193,7 +193,7 @@ pub fn handleTranscriptions(allocator: std.mem.Allocator, stream: *Conn, body: [
 const Heard = struct { raw: []u8, t: transcription_mod.Transcript };
 
 /// One pass of the ASR over `pcm`; null when it already sent the error.
-fn transcribeClip(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, form: transcription_mod.Form, pcm: []const f32) !?Heard {
+pub fn transcribeClip(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, form: transcription_mod.Form, pcm: []const f32) !?Heard {
     const config = lm.config.?;
     const tok = lm.tokenizer.?;
     const audio = chat_mod.AudioData{ .samples = std.mem.sliceAsBytes(pcm) };
@@ -230,7 +230,7 @@ fn transcribeClip(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel,
     const spec = false;
     const mtp = config.isNemoSpeech();
     var timer = Stopwatch.init(stream.io);
-    const result = nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, .{ .temperature = form.temperature }, config.eosTokenSlice(), 0, false, enable_thinking, spec, spec, mtp, spec, getTimeoutNs(), slot_ve, mm.media, 0, .{}, 0, false, null, null, null, stream) catch |err| {
+    const result = nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, .{ .temperature = form.temperature }, config.eosTokenSlice(), 0, false, enable_thinking, spec, spec, mtp, spec, getTimeoutNs(), slot_ve, mm.media, 0, .{}, 0, false, null, null, .text, stream) catch |err| {
         log.err("  -> {s}\n", .{@errorName(err)});
         sendGenerationError(allocator, stream, err, .openai) catch {};
         return null;
@@ -290,7 +290,7 @@ pub fn handleSpeech(allocator: std.mem.Allocator, stream: *Conn, body: []const u
     const max_tokens = clampMaxTokens(SPEECH_MAX_FRAMES, prompt_ids.len, effective_ctx);
     if (!try checkAttentionMemory(allocator, stream, prompt_ids, max_tokens, config, false, null, lm, false, 0)) return;
     var timer = Stopwatch.init(stream.io);
-    const result = nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, .{ .temperature = 0 }, config.eosTokenSlice(), 0, false, false, false, false, false, false, getTimeoutNs(), null, &.{}, 0, .{}, 0, false, null, null, .{}, stream) catch |err| {
+    const result = nonStreamingViaScheduler(allocator, http_server.launch().global_scheduler.?, lm, tok, prompt_ids, prompt_ids, max_tokens, .{ .temperature = 0 }, config.eosTokenSlice(), 0, false, false, false, false, false, false, getTimeoutNs(), null, &.{}, 0, .{}, 0, false, null, null, .{ .speech = .{} }, stream) catch |err| {
         log.err("  -> {s}\n", .{@errorName(err)});
         sendGenerationError(allocator, stream, err, .openai) catch {};
         return;
@@ -521,26 +521,14 @@ fn alignOwn(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, pcm: 
         return null;
     };
     defer allocator.free(got);
-    // 2 values a unit for the host's words (tag entries dropped), and the speakers the head named.
-    const ms = try allocator.alloc(u32, 2 * units.items.len);
-    defer allocator.free(ms);
     const said_by = try allocator.alloc(u8, units.items.len);
     defer allocator.free(said_by);
-    var named = false;
-    for (slot, 0..) |sl, i| {
-        if (sl < 0) continue;
-        const k: usize = @intCast(sl);
-        ms[2 * k] = got[3 * i];
-        ms[2 * k + 1] = got[3 * i + 1];
-        const col = got[3 * i + 2];
-        said_by[k] = if (col == std.math.maxInt(u32)) 255 else @intCast(@min(col, 254));
-        named = named or col != std.math.maxInt(u32);
-    }
-    const words = try forced_align_mod.timedWords(allocator, units.items, ms, .spaced);
+    const words = try ownWords(allocator, units.items, slot, got, said_by);
     errdefer allocator.free(words);
     // A word no turn tag covers (or any word, when the transcript has none) is whoever the activity says spoke it.
     const by_overlap = if (who) |w| try w.wordSpeakers(allocator, words, offset_ms) else null;
     defer if (by_overlap) |x| allocator.free(x);
+    const named = std.mem.indexOfNone(u8, said_by, &.{255}) != null;
     for (said_by, 0..) |*x, k| if (x.* == 255) {
         x.* = if (by_overlap) |o| o[k] else 0;
     };
@@ -548,6 +536,27 @@ fn alignOwn(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel, pcm: 
     const segments = try forced_align_mod.segments(allocator, shown, words, if (named or by_overlap != null) said_by else null);
     log.info("  timed {d} words into {d} segments ({d}ms)\n", .{ words.len, segments.len, timer.read() / std.time.ns_per_ms });
     return .{ .words = words, .segments = segments, .text = if (tagged) try clean.toOwnedSlice(allocator) else null };
+}
+
+/// Speaker tags have a slot in both parts of the plugin answer but no word in the transcript.
+fn ownWords(a: std.mem.Allocator, units: []const forced_align_mod.Unit, slot: []const i64, got: []const u32, said_by: []u8) ![]forced_align_mod.Timed {
+    const n = slot.len;
+    if (got.len != 3 * n and got.len != 4 * n) return error.InvalidWordTimes;
+    const words = try a.alloc(forced_align_mod.Timed, units.len);
+    errdefer a.free(words);
+    for (slot, 0..) |sl, i| {
+        if (sl < 0) continue;
+        const k: usize = @intCast(sl);
+        const col = got[3 * i + 2];
+        said_by[k] = if (col == std.math.maxInt(u32)) 255 else @intCast(@min(col, 254));
+        words[k] = .{ .start_ms = got[3 * i], .end_ms = got[3 * i + 1], .start = units[k].start, .end = units[k].end };
+        if (got.len == 4 * n) {
+            const score = got[3 * n + i];
+            if (score > 1000) return error.InvalidWordTimes;
+            words[k].confidence = @as(f32, @floatFromInt(score)) / 1000;
+        }
+    }
+    return words;
 }
 
 const OwnTimesJob = struct {
@@ -660,4 +669,27 @@ fn diarizeJobRun(ctx: *anyopaque) void {
     const r = plugin_http.diarize(p, job.allocator, job.pcm) orelse return;
     job.probs = r.probs;
     job.speakers = r.speakers;
+}
+
+test "acoustic confidence: a tag owns its slot and legacy word times carry no score" {
+    const a = std.testing.allocator;
+    const units = [_]forced_align_mod.Unit{
+        .{ .text = &.{}, .start = 0, .end = 3, .word = 0 },
+        .{ .text = &.{}, .start = 4, .end = 8, .word = 1 },
+    };
+    const slots = [_]i64{ 0, -1, 1 };
+    const times = [_]u32{ 40, 120, 2, 0, 0, 0, 160, 240, 1, 997, 0, 432 };
+    var speakers: [2]u8 = undefined;
+    const scored = try ownWords(a, &units, &slots, &times, &speakers);
+    defer a.free(scored);
+    try std.testing.expectEqualSlices(u8, &.{ 2, 1 }, &speakers);
+    try std.testing.expectEqual(@as(f32, 0.997), scored[0].confidence.?);
+    try std.testing.expectEqual(@as(f32, 0.432), scored[1].confidence.?);
+    const legacy = try ownWords(a, &units, &slots, times[0..9], &speakers);
+    defer a.free(legacy);
+    for (scored, legacy) |*s, l| {
+        s.confidence = null;
+        try std.testing.expectEqual(l, s.*);
+    }
+    try std.testing.expectError(error.InvalidWordTimes, ownWords(a, &units, &slots, times[0..8], &speakers));
 }

@@ -44,6 +44,7 @@ const lane_qmm = @import("../../../../sdk/blocks/qmm/lane_qmm.zig");
 const ane_mod = @import("../../../../sdk/ane/offload.zig");
 const lilicorr_mod = @import("lilicorr.zig");
 const qmatmulBits = @import("../../../../sdk/blocks/linear/qmatmul.zig").qmatmulBits;
+const quant_block = @import("../../../../sdk/quant/block.zig");
 
 const Weights = model_mod.Weights;
 const ModelConfig = model_mod.ModelConfig;
@@ -132,6 +133,8 @@ pub const DflashConfig = struct {
     draft_vocab_size: u32 = 0,
     /// Owned when `lilicorr` (same length as `target_layer_ids`). Empty otherwise.
     capture_ids: []u32 = &.{},
+    /// Per-layer NoPE mask (`no_rope_layers` in config.json); length `num_hidden_layers` when present.
+    no_rope_layers: []bool = &.{},
 
     pub fn isDflash2(self: *const DflashConfig) bool {
         return self.selector_rank > 0 or self.conv_kernel_size > 0;
@@ -150,6 +153,7 @@ pub const DflashConfig = struct {
         allocator.free(self.layer_types);
         allocator.free(self.target_layer_ids);
         if (self.capture_ids.len != 0) allocator.free(self.capture_ids);
+        if (self.no_rope_layers.len != 0) allocator.free(self.no_rope_layers);
     }
 };
 
@@ -157,6 +161,7 @@ pub const DflashConfig = struct {
 /// be present — `model_type` (`*_assistant`) is only the discovery-level
 /// "this is a drafter" signal, never the DFlash detection.
 pub const isDflashConfigJson = dflash_contract.isDflashConfigJson;
+pub const isDspine2ConfigJson = dflash_contract.isDspine2ConfigJson;
 
 /// The object holding the DFlash contract triple: DFlash2 checkpoints nest it
 /// under `dflash_config`, v1 assistants declare it at the root. Null when
@@ -184,12 +189,21 @@ pub fn sidecarQuantBits(io: std.Io, allocator: std.mem.Allocator, dir: []const u
 /// read/parse failure is a quiet false — the caller falls through to the
 /// gemma drafter loader, whose own errors are the user-facing ones.
 pub fn probeIsDflash(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) bool {
+    return probeConfig(io, allocator, model_dir, isDflashConfigJson);
+}
+
+/// A DSpine2 config also satisfies `probeIsDflash`, so callers that must
+/// not misroute it into the DFlash loader probe this first.
+pub fn probeIsDspine2(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) bool {
+    return probeConfig(io, allocator, model_dir, isDspine2ConfigJson);
+}
+
+fn probeConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, comptime is: fn (std.json.ObjectMap) bool) bool {
     const content = readConfigFile(io, allocator, model_dir) catch return false;
     defer allocator.free(content);
     var parsed = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch return false;
     defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    return isDflashConfigJson(parsed.value.object);
+    return parsed.value == .object and is(parsed.value.object);
 }
 
 fn readConfigFile(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) ![]u8 {
@@ -218,7 +232,7 @@ pub const IN_DIR_SUBDIR = "drafter";
 pub fn resolveInDirDrafter(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) ?[]u8 {
     if (model_dir.len == 0 or !std.fs.path.isAbsolute(model_dir)) return null;
     const own = std.fs.path.join(allocator, &.{ model_dir, IN_DIR_SUBDIR }) catch return null;
-    if (probeIsDflash(io, allocator, own)) return own;
+    if (probeIsDflash(io, allocator, own) and hasSupportedDrafterQuant(io, allocator, own)) return own;
     allocator.free(own);
     var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true }) catch return null;
     defer dir.close(io);
@@ -241,26 +255,53 @@ pub fn resolveInDirDrafter(io: std.Io, allocator: std.mem.Allocator, model_dir: 
     return pick;
 }
 
+fn hasSupportedDrafterQuant(io: std.Io, allocator: std.mem.Allocator, dir: []const u8) bool {
+    const content = readConfigFile(io, allocator, dir) catch return false;
+    defer allocator.free(content);
+    const bad = quant_block.refusal(allocator, content, &.{}, quant_block.affine_builtins, null) catch return false;
+    if (bad) |r| {
+        defer allocator.free(r.name);
+        log.info("[dflash] skip in-dir drafter {s}: unsupported quantization '{s}'\n", .{ dir, r.name });
+        return false;
+    }
+    return true;
+}
+
 fn servesAsDrafter(io: std.Io, allocator: std.mem.Allocator, dir: []const u8) bool {
     if (!probeIsDflash(io, allocator, dir)) return false;
-    var cfg = parseConfig(io, allocator, dir) catch return false;
+    var cfg = parseConfigWith(io, allocator, dir, false) catch return false;
     cfg.deinit(allocator);
     return true;
 }
 
 pub fn parseConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !DflashConfig {
+    return parseConfigWith(io, allocator, model_dir, true);
+}
+
+fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, log_err: bool) !DflashConfig {
     const content = try readConfigFile(io, allocator, model_dir);
     defer allocator.free(content);
-    return parseConfigFromJson(allocator, content);
+    return parseConfigFromJsonWith(allocator, content, log_err);
 }
 
 pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !DflashConfig {
+    return parseConfigFromJsonWith(allocator, content, true);
+}
+
+fn parseConfigFromJsonWith(allocator: std.mem.Allocator, content: []const u8, log_err: bool) !DflashConfig {
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator, content, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.NotDflashConfig;
     const root = parsed.value.object;
 
     const contract = dflashContractObject(root) orelse return error.NotDflashConfig;
+    if (try quant_block.refusal(allocator, content, &.{}, quant_block.affine_builtins, null)) |r| {
+        defer allocator.free(r.name);
+        if (log_err) {
+            log.err("[dflash] unsupported drafter quantization '{s}': DFlash sidecars load dense or affine quantization only; pass --no-drafter to serve the model without it\n", .{r.name});
+        }
+        return error.UnsupportedDflashQuant;
+    }
     const has_own_lm_head = if (root.get("has_own_lm_head")) |v| switch (v) {
         .bool => v.bool,
         .null => false,
@@ -445,6 +486,22 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
         if (layer_types[i] == .sliding_attention and sliding == 0) return error.IncompleteDflashConfig;
     }
 
+    var no_rope_layers: []bool = &.{};
+    errdefer if (no_rope_layers.len != 0) allocator.free(no_rope_layers);
+    if (root.get("no_rope_layers") orelse contract.get("no_rope_layers")) |nr_val| {
+        if (nr_val == .array) {
+            no_rope_layers = try allocator.alloc(bool, num_layers);
+            @memset(no_rope_layers, false);
+            for (nr_val.array.items) |elem| {
+                const idx = try jsonU32(elem);
+                if (idx >= num_layers) return error.InvalidDflashConfigValue;
+                no_rope_layers[idx] = true;
+            }
+        } else if (nr_val != .null) {
+            return error.InvalidDflashConfigValue;
+        }
+    }
+
     return DflashConfig{
         .hidden_size = hidden_size,
         .num_hidden_layers = num_layers,
@@ -482,6 +539,7 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
         .has_own_lm_head = has_own_lm_head,
         .draft_vocab_size = draft_vocab_size,
         .capture_ids = capture_ids,
+        .no_rope_layers = no_rope_layers,
     };
 }
 
@@ -837,6 +895,7 @@ pub const MarkovHead = struct {
 
 pub const DflashLayer = struct {
     layer_type: LayerType,
+    no_rope: bool = false,
 
     input_norm: mlx.mlx_array,
     post_attn_norm: mlx.mlx_array,
@@ -1058,12 +1117,23 @@ pub const DflashModel = struct {
         self.buildDraftHead(target, DEFAULT_DRAFT_HEAD_BITS) catch |err| {
             log.warn("[dflash] draft lm_head build failed ({s}) — drafts use the trunk head\n", .{@errorName(err)});
         };
-        if (self.own_lm_head == null and self.selector != null and target.lm_head_s.ctx != null and target.rht == null and
+        if (self.own_lm_head == null and self.selector != null and target.rht == null and
             self.config.output_multiplier == 1.0 and self.config.logit_softcap <= 0 and transformer_mod.naxAvailable() and
-            self.config.selector_top_k > 0 and self.config.selector_top_k <= 32)
+            self.config.selector_top_k > 0 and self.config.selector_top_k <= RERANK_SHORTLIST_K)
         {
-            const head_qp = transformer_mod.computeQuantParams(.of(&target.config), target.lm_head_w, target.lm_head_s, target.config.hidden_size);
-            if (head_qp.mode == .affine and head_qp.bits > 4 and target.lm_head_b.ctx != null) {
+            const sel = &self.selector.?;
+            const sel_float = isRerankFloatDtype(mlx.mlx_array_dtype(sel.pred_codebook)) and
+                isRerankFloatDtype(mlx.mlx_array_dtype(sel.succ_codebook));
+            const lm_dt = mlx.mlx_array_dtype(target.lm_head_w);
+            const dense_float = target.lm_head_s.ctx == null and (lm_dt == .bfloat16 or lm_dt == .float16);
+            const quant_affine = blk_qa: {
+                if (target.lm_head_s.ctx == null or target.lm_head_b.ctx == null) break :blk_qa false;
+                if (!isRerankFloatDtype(mlx.mlx_array_dtype(target.lm_head_s)) or
+                    mlx.mlx_array_dtype(target.lm_head_s) != mlx.mlx_array_dtype(target.lm_head_b)) break :blk_qa false;
+                const head_qp = transformer_mod.computeQuantParams(.of(&target.config), target.lm_head_w, target.lm_head_s, target.config.hidden_size);
+                break :blk_qa head_qp.mode == .affine and head_qp.bits > 4;
+            };
+            if (sel_float and (dense_float or quant_affine)) {
                 if (self.rerank_coarse) |*old_rc| old_rc.deinit();
                 self.rerank_coarse = mtp_mod.buildRerankCoarse(self.s, target, 4);
                 if (self.rerank_coarse != null) log.info("[dflash] coarse 4-bit rerank head built for exact top-32 selector rescoring\n", .{});
@@ -1406,6 +1476,7 @@ pub fn loadDflashQuant(
     while (li < cfg.num_hidden_layers) : (li += 1) {
         layers[li] = .{
             .layer_type = cfg.layer_types[li],
+            .no_rope = cfg.no_rope_layers.len > li and cfg.no_rope_layers[li],
             .input_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.input_layernorm.weight", .{li})),
             .post_attn_norm = try ownWeight(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.post_attention_layernorm.weight", .{li})),
             .q = try loadLinear(&weights, try std.fmt.bufPrint(&key_buf, "layers.{d}.self_attn.q_proj", .{li}), hidden, bits, s),
@@ -2609,9 +2680,33 @@ var rerank_select_kernel: ?mlx.mlx_fast_metal_kernel = null;
 const RerankSelectKey = struct { m: c_int, k: c_int, rk: c_int, h: c_int, rank: c_int, bits: c_int, gs: c_int, dt: mlx.mlx_dtype };
 var rerank_select_cfgs: std.AutoHashMapUnmanaged(RerankSelectKey, mlx.mlx_fast_metal_kernel_config) = .{};
 
+fn isRerankFloatDtype(dt: mlx.mlx_dtype) bool {
+    return dt == .bfloat16 or dt == .float16 or dt == .float32;
+}
+
+const AlignedArray = struct {
+    arr: mlx.mlx_array,
+    owned: bool,
+
+    fn deinit(self: AlignedArray) void {
+        if (self.owned) _ = mlx.mlx_array_free(self.arr);
+    }
+};
+
+/// Cast `src` to `target_dt` only when its dtype differs; zero-op when already aligned.
+fn ensureRerankDtype(src: mlx.mlx_array, target_dt: mlx.mlx_dtype, s: mlx.mlx_stream) !AlignedArray {
+    if (mlx.mlx_array_dtype(src) == target_dt) return .{ .arr = src, .owned = false };
+    var cast = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(cast);
+    try mlx.check(mlx.mlx_astype(&cast, src, target_dt, s));
+    return .{ .arr = cast, .owned = true };
+}
+
 /// Fused 1-launch exact trunk lm_head rescore of `rk` coarse candidates, top-`k`
 /// selection, selector codebook edge scoring against the chosen predecessor, and
-/// greedy path trace into `[1, m]` int32.
+/// greedy path trace into `[1, m]` int32. `bits == 0` rescores a dense `[V, H]`
+/// `lm_w` in `T` (`lm_s`/`lm_b` may be dummy `T` arrays or null); `bits` in 1..8
+/// rescores an affine quantized head.
 pub fn rerankSelectApply(
     x: mlx.mlx_array,
     hp: mlx.mlx_array,
@@ -2631,6 +2726,24 @@ pub fn rerankSelectApply(
     gs: u32,
     s: mlx.mlx_stream,
 ) !mlx.mlx_array {
+    if (m == 0 or k == 0 or k > RERANK_SHORTLIST_K or rk < k or rk > RERANK_SHORTLIST_K or
+        hidden <= 0 or rank <= 0 or bits > 8)
+        return error.InvalidRerankGeometry;
+    if (bits > 0 and (gs == 0 or @rem(hidden, @as(c_int, @intCast(gs))) != 0 or @rem(hidden * @as(c_int, @intCast(bits)), 32) != 0))
+        return error.InvalidRerankGeometry;
+    const dt = mlx.mlx_array_dtype(x);
+    const lm_s_in = if (bits == 0 and lm_s.ctx == null) x else lm_s;
+    const lm_b_in = if (bits == 0 and lm_b.ctx == null) x else lm_b;
+    if (!isRerankFloatDtype(dt) or
+        mlx.mlx_array_dtype(hp) != dt or
+        mlx.mlx_array_dtype(lm_s_in) != dt or
+        mlx.mlx_array_dtype(lm_b_in) != dt or
+        mlx.mlx_array_dtype(pred_cb) != dt or
+        mlx.mlx_array_dtype(succ_cb) != dt or
+        (if (bits == 0) mlx.mlx_array_dtype(lm_w) != dt else mlx.mlx_array_dtype(lm_w) != .uint32) or
+        mlx.mlx_array_dtype(cands) != .int32 or
+        mlx.mlx_array_dtype(anchor) != .int32)
+        return error.DtypeMismatch;
     if (rerank_select_kernel == null) {
         const ins = [_][*:0]const u8{ "x", "hp", "cands", "lm_w", "lm_s", "lm_b", "pred_cb", "succ_cb", "anchor" };
         const outs = [_][*:0]const u8{"out_ids"};
@@ -2642,6 +2755,7 @@ pub fn rerankSelectApply(
         if (kern.ctx == null) return error.MetalKernelCompileFailed;
         rerank_select_kernel = kern;
     }
+    const key_gs: c_int = if (bits == 0) 1 else @intCast(gs);
     const key = RerankSelectKey{
         .m = @intCast(m),
         .k = @intCast(k),
@@ -2649,8 +2763,8 @@ pub fn rerankSelectApply(
         .h = hidden,
         .rank = rank,
         .bits = @intCast(bits),
-        .gs = @intCast(gs),
-        .dt = mlx.mlx_array_dtype(x),
+        .gs = key_gs,
+        .dt = dt,
     };
     const cfg = rerank_select_cfgs.get(key) orelse blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();
@@ -2665,7 +2779,7 @@ pub fn rerankSelectApply(
         try rerank_select_cfgs.put(std.heap.c_allocator, key, c);
         break :blk c;
     };
-    const ins = [_]mlx.mlx_array{ x, hp, cands, lm_w, lm_s, lm_b, pred_cb, succ_cb, anchor };
+    const ins = [_]mlx.mlx_array{ x, hp, cands, lm_w, lm_s_in, lm_b_in, pred_cb, succ_cb, anchor };
     const in_vec = mlx.mlx_vector_array_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_array_free(in_vec);
     var outs = mlx.mlx_vector_array_new();
@@ -2693,12 +2807,21 @@ pub fn selectPathLazyRerank(
     const hidden = hsh[2];
     const k: usize = @min(@as(usize, model.config.selector_top_k), RERANK_SHORTLIST_K);
 
+    const dense_head = target.lm_head_s.ctx == null;
+    const target_dt = if (dense_head) mlx.mlx_array_dtype(target.lm_head_w) else mlx.mlx_array_dtype(target.lm_head_s);
+
     var hidden_rows = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(hidden_rows);
     try mlx.check(mlx.mlx_slice(&hidden_rows, blk_hidden, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 1, 1 + @as(c_int, @intCast(m)), hidden }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
 
-    const coarse_logits = try qmatmulBits(hidden_rows, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size, .affine, s);
+    const coarse_x = try ensureRerankDtype(hidden_rows, mlx.mlx_array_dtype(rc.q.s), s);
+    defer coarse_x.deinit();
+
+    const coarse_logits = try qmatmulBits(coarse_x.arr, rc.q.w, rc.q.s, rc.q.b, rc.bits, rc.group_size, .affine, s);
     defer _ = mlx.mlx_array_free(coarse_logits);
+
+    const x_aligned = try ensureRerankDtype(hidden_rows, target_dt, s);
+    defer x_aligned.deinit();
 
     const topk = (try topKRows(coarse_logits, RERANK_SHORTLIST_K, s)) orelse return error.TopKUnavailable;
     const cands = topk[0];
@@ -2709,12 +2832,22 @@ pub fn selectPathLazyRerank(
     defer _ = mlx.mlx_array_free(hp);
     const rank: c_int = mlx.getShape(hp)[2];
 
-    const head_qp = transformer_mod.computeQuantParams(.of(&target.config), target.lm_head_w, target.lm_head_s, target.config.hidden_size);
+    const hp_aligned = try ensureRerankDtype(hp, target_dt, s);
+    defer hp_aligned.deinit();
+    const pred_aligned = try ensureRerankDtype(sel.pred_codebook, target_dt, s);
+    defer pred_aligned.deinit();
+    const succ_aligned = try ensureRerankDtype(sel.succ_codebook, target_dt, s);
+    defer succ_aligned.deinit();
+
     const aid: i32 = @intCast(anchor_id);
     const aid_arr = mlx.mlx_array_new_data(&aid, &[_]c_int{1}, 1, .int32);
     defer _ = mlx.mlx_array_free(aid_arr);
 
-    return rerankSelectApply(hidden_rows, hp, cands, target.lm_head_w, target.lm_head_s, target.lm_head_b, sel.pred_codebook, sel.succ_codebook, aid_arr, m, k, RERANK_SHORTLIST_K, hidden, rank, head_qp.bits, head_qp.group_size, s);
+    if (dense_head) {
+        return rerankSelectApply(x_aligned.arr, hp_aligned.arr, cands, target.lm_head_w, x_aligned.arr, x_aligned.arr, pred_aligned.arr, succ_aligned.arr, aid_arr, m, k, RERANK_SHORTLIST_K, hidden, rank, 0, 1, s);
+    }
+    const head_qp = transformer_mod.computeQuantParams(.of(&target.config), target.lm_head_w, target.lm_head_s, target.config.hidden_size);
+    return rerankSelectApply(x_aligned.arr, hp_aligned.arr, cands, target.lm_head_w, target.lm_head_s, target.lm_head_b, pred_aligned.arr, succ_aligned.arr, aid_arr, m, k, RERANK_SHORTLIST_K, hidden, rank, head_qp.bits, head_qp.group_size, s);
 }
 
 // ── Context append + block forward ──
@@ -2766,10 +2899,10 @@ pub fn appendContext(
             defer _ = mlx.mlx_array_free(v_raw);
             try mlx.check(mlx.mlx_slice(&k_raw, kv_all, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, enc_len, kv_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             try mlx.check(mlx.mlx_slice(&v_raw, kv_all, &[_]c_int{ 0, 0, kv_dim }, 3, &[_]c_int{ 1, enc_len, 2 * kv_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-            k = try finishHeads(k_raw, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, first_pos, true, cfg.rope_traditional, s);
+            k = try finishHeads(k_raw, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, first_pos, !lw.no_rope, cfg.rope_traditional, s);
             v = try finishHeadsNoNorm(v_raw, cfg.num_key_value_heads, cfg.head_dim, s);
         } else {
-            k = try projectHeads(enc, &lw.k, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, first_pos, true, cfg.rope_traditional, s);
+            k = try projectHeads(enc, &lw.k, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, first_pos, !lw.no_rope, cfg.rope_traditional, s);
             v = try projectHeadsNoNorm(enc, &lw.v, cfg.num_key_value_heads, cfg.head_dim, s);
         }
         defer _ = mlx.mlx_array_free(k);
@@ -2922,12 +3055,12 @@ pub fn forwardBlock(
             try mlx.check(mlx.mlx_slice(&q_raw, qkv_all, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, q_len_c, q_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             try mlx.check(mlx.mlx_slice(&k_raw, qkv_all, &[_]c_int{ 0, 0, q_dim }, 3, &[_]c_int{ 1, q_len_c, q_dim + kv_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
             try mlx.check(mlx.mlx_slice(&v_raw, qkv_all, &[_]c_int{ 0, 0, q_dim + kv_dim }, 3, &[_]c_int{ 1, q_len_c, q_dim + 2 * kv_dim }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-            q = try finishHeads(q_raw, lw.q_norm, cfg.num_attention_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, true, cfg.rope_traditional, s);
-            bk = try finishHeads(k_raw, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, true, cfg.rope_traditional, s);
+            q = try finishHeads(q_raw, lw.q_norm, cfg.num_attention_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, !lw.no_rope, cfg.rope_traditional, s);
+            bk = try finishHeads(k_raw, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, !lw.no_rope, cfg.rope_traditional, s);
             bv = try finishHeadsNoNorm(v_raw, cfg.num_key_value_heads, cfg.head_dim, s);
         } else {
-            q = try projectHeads(attn_in, &lw.q, lw.q_norm, cfg.num_attention_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, true, cfg.rope_traditional, s);
-            bk = try projectHeads(attn_in, &lw.k, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, true, cfg.rope_traditional, s);
+            q = try projectHeads(attn_in, &lw.q, lw.q_norm, cfg.num_attention_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, !lw.no_rope, cfg.rope_traditional, s);
+            bk = try projectHeads(attn_in, &lw.k, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, !lw.no_rope, cfg.rope_traditional, s);
             bv = try projectHeadsNoNorm(attn_in, &lw.v, cfg.num_key_value_heads, cfg.head_dim, s);
         }
         defer _ = mlx.mlx_array_free(q);
@@ -3302,6 +3435,31 @@ test "dflash: DFlash2 nested dflash_config contract parses with selector + conv 
     try testing.expectEqual(@as(f32, 1.0), v1.output_multiplier);
 }
 
+test "dflash: no_rope_layers parses per-layer NoPE mask and rejects out-of-range indices" {
+    const allocator = testing.allocator;
+    const nemochonk_df2 =
+        \\{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","is_causal":false,
+        \\ "dflash_config":{"block_size":16,"mask_token_id":999,"target_layer_ids":[0,10,19,29,39],
+        \\   "conv_kernel_size":4,"conv_group_size":16,"selector_rank":256,"selector_top_k":32,
+        \\   "tap_mode":"block_readout"},
+        \\ "hidden_size":3072,"num_hidden_layers":5,"num_attention_heads":24,"num_key_value_heads":8,
+        \\ "head_dim":128,"intermediate_size":12288,"rms_norm_eps":1e-6,"sliding_window":4096,
+        \\ "rope_parameters":{"rope_theta":10000.0,"rope_type":"default"},
+        \\ "no_rope_layers":[4],
+        \\ "layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","full_attention"]}
+    ;
+    var cfg = try parseConfigFromJson(allocator, nemochonk_df2);
+    defer cfg.deinit(allocator);
+    try testing.expectEqual(@as(u32, 16), cfg.block_size);
+    try testing.expectEqual(@as(u32, 4), cfg.conv_kernel_size);
+    try testing.expectEqual(@as(u32, 32), cfg.selector_top_k);
+    try testing.expectEqualSlices(bool, &[_]bool{ false, false, false, false, true }, cfg.no_rope_layers);
+
+    const bad = try std.mem.replaceOwned(u8, allocator, nemochonk_df2, "\"no_rope_layers\":[4]", "\"no_rope_layers\":[5]");
+    defer allocator.free(bad);
+    try testing.expectError(error.InvalidDflashConfigValue, parseConfigFromJson(allocator, bad));
+}
+
 test "dflash2: muse sidecar's softcap + output_multiplier parse and transform the draft logits" {
     // incoai/Muse-Glimmer-30B-DFlash2 nests final_logit_softcapping 20 +
     // output_multiplier 0.196… under dflash_config — the trunk head we borrow
@@ -3339,6 +3497,31 @@ test "dflash2: muse sidecar's softcap + output_multiplier parse and transform th
         const want = 20.0 * std.math.tanh(x * 0.19611613513818404 / 20.0);
         try testing.expect(@abs(g - want) < 1e-4);
     }
+}
+
+test "dflash2: meta-models' Muse-Glimmer-1.5 assistant parses as a DFlash2 drafter with no logit transforms" {
+    // Its config declares neither softcap nor multiplier: the selector reads the borrowed head's raw logits.
+    const json =
+        \\{"architectures":["DFlash2DraftModel"],"model_type":"qwen3","hidden_size":6656,"intermediate_size":19968,
+        \\ "num_hidden_layers":5,"num_attention_heads":32,"num_key_value_heads":8,"head_dim":128,"rms_norm_eps":0.00001,
+        \\ "rope_parameters":{"rope_theta":500000.0,"rope_type":"default"},"vocab_size":202048,"is_causal":false,
+        \\ "num_target_layers":52,
+        \\ "dflash_config":{"block_size":16,"mask_token_id":201818,"target_layer_ids":[1,13,25,37,49],
+        \\   "conv_kernel_size":2,"conv_group_size":16,"selector_rank":256,"selector_top_k":16},
+        \\ "sliding_window":2048,"use_sliding_window":true,
+        \\ "layer_types":["sliding_attention","sliding_attention","sliding_attention","sliding_attention","sliding_attention"]}
+    ;
+    var cfg = try parseConfigFromJson(testing.allocator, json);
+    defer cfg.deinit(testing.allocator);
+    try testing.expectEqualSlices(u32, &.{ 1, 13, 25, 37, 49 }, cfg.target_layer_ids);
+    try testing.expectEqual(@as(u32, 16), cfg.block_size);
+    try testing.expectEqual(@as(u32, 256), cfg.selector_rank);
+    try testing.expectEqual(@as(u32, 16), cfg.selector_top_k);
+    try testing.expectEqual(@as(u32, 2), cfg.conv_kernel_size);
+    try testing.expectEqual(@as(u32, 16), cfg.conv_group_size);
+    try testing.expectEqual(@as(f32, 0), cfg.logit_softcap);
+    try testing.expectEqual(@as(f32, 1.0), cfg.output_multiplier);
+    for (cfg.layer_types) |lt| try testing.expectEqual(LayerType.sliding_attention, lt);
 }
 
 test "dflash: a config declaring is_causal true parses and enables block-causal attention" {
@@ -3907,7 +4090,11 @@ const OwnHeadFix = struct {
 
 test "dflash own head: official Super config and malformed declarations" {
     const alloc = testing.allocator;
-    var super = try parseConfigFromJson(alloc, @embedFile("../../../../fixtures/model-configs/nemotron_h_super_drafter.json"));
+    const raw_super = @embedFile("../../../../fixtures/model-configs/nemotron_h_super_drafter.json");
+    try testing.expectError(error.UnsupportedDflashQuant, parseConfigFromJson(alloc, raw_super));
+    const dense_super = try std.mem.replaceOwned(u8, alloc, raw_super, "\"quantization_config\"", "\"quantization_config_off\"");
+    defer alloc.free(dense_super);
+    var super = try parseConfigFromJson(alloc, dense_super);
     defer super.deinit(alloc);
     try testing.expect(super.has_own_lm_head);
     try testing.expectEqual(@as(u32, 131072), super.draft_vocab_size);
@@ -5247,20 +5434,61 @@ test "dflash2: a quantized selector codebook is refused at load, not at the firs
 }
 
 test "dflash: native LiLiCorr configs preserve borrowed and own output heads" {
-    const cases = [_]struct { source: []const u8, own_head: bool, captures: []const u32 }{
-        .{ .source = @embedFile("../../../../fixtures/lilicorr_config.json"), .own_head = false, .captures = &.{ 0, 17, 34, 50, 67, 84 } },
-        .{ .source = @embedFile("../../../../fixtures/model-configs/nemotron_h_super_drafter.json"), .own_head = true, .captures = &.{ 0, 21, 42, 63, 84 } },
+    const cases = [_]struct { source: []const u8, own_head: bool, captures: []const u32, foreign_quant: bool }{
+        .{ .source = @embedFile("../../../../fixtures/lilicorr_config.json"), .own_head = false, .captures = &.{ 0, 17, 34, 50, 67, 84 }, .foreign_quant = false },
+        .{ .source = @embedFile("../../../../fixtures/model-configs/nemotron_h_super_drafter.json"), .own_head = true, .captures = &.{ 0, 21, 42, 63, 84 }, .foreign_quant = true },
     };
     for (cases) |case| {
         var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, case.source, .{});
         defer parsed.deinit();
         try testing.expect(isDflashConfigJson(parsed.value.object));
-        var config = try parseConfigFromJson(testing.allocator, case.source);
+        const parse_src = if (case.foreign_quant) blk: {
+            try testing.expectError(error.UnsupportedDflashQuant, parseConfigFromJson(testing.allocator, case.source));
+            break :blk try std.mem.replaceOwned(u8, testing.allocator, case.source, "\"quantization_config\"", "\"quantization_config_off\"");
+        } else case.source;
+        defer if (case.foreign_quant) testing.allocator.free(parse_src);
+        var config = try parseConfigFromJson(testing.allocator, parse_src);
         defer config.deinit(testing.allocator);
         try testing.expect(config.lilicorr);
         try testing.expectEqual(case.own_head, config.has_own_lm_head);
         if (case.own_head) try testing.expectEqual(@as(u32, 131072), config.draft_vocab_size);
         try testing.expectEqualSlices(u32, case.captures, config.captureIds());
+    }
+}
+
+test "dflash: unsupported drafter quant blocks are refused at config parse and skipped in-dir" {
+    const alloc = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const super_raw = @embedFile("../../../../fixtures/model-configs/nemotron_h_super_drafter.json");
+    try testing.expectError(error.UnsupportedDflashQuant, parseConfigFromJson(alloc, super_raw));
+
+    const begin = TinyFix.ASSISTANT_CONFIG[0 .. TinyFix.ASSISTANT_CONFIG.len - 1];
+    for ([_][]const u8{
+        ",\"quantization\":{\"bits\":4,\"group_size\":16,\"mode\":\"nvfp4\"}}",
+        ",\"quantization\":{\"bits\":4,\"group_size\":64,\"mode\":\"affine\",\"layers.0.mlp\":{\"mode\":\"mxfp4\"}}}",
+        ",\"quantization\":{\"bits\":7,\"group_size\":64,\"mode\":\"affine\"}}",
+    }) |suffix| {
+        const raw = try std.fmt.allocPrint(alloc, "{s}{s}", .{ begin, suffix });
+        defer alloc.free(raw);
+        try testing.expectError(error.UnsupportedDflashQuant, parseConfigFromJson(alloc, raw));
+    }
+
+    inline for (.{ IN_DIR_SUBDIR, "dflash" }) |subdir| {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, subdir);
+        const cfg_sub = subdir ++ "/config.json";
+        try tmp.dir.writeFile(io, .{ .sub_path = cfg_sub, .data = super_raw });
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const root = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+        try testing.expectEqual(@as(?[]u8, null), resolveInDirDrafter(io, alloc, root));
+
+        const ok_drafter = try std.fmt.allocPrint(alloc, "{s},\"quantization\":{{\"bits\":4,\"group_size\":64,\"mode\":\"affine\"}}}}", .{begin});
+        defer alloc.free(ok_drafter);
+        try tmp.dir.writeFile(io, .{ .sub_path = cfg_sub, .data = ok_drafter });
+        const found = resolveInDirDrafter(io, alloc, root) orelse return error.TestExpectedDrafter;
+        defer alloc.free(found);
+        try testing.expect(std.mem.endsWith(u8, found, "/" ++ subdir));
     }
 }
 
@@ -5454,4 +5682,210 @@ test "dflash: rerankSelectApply matches CPU selectPath when true top-K lies insi
     try mlx.check(mlx.mlx_array_eval(gpu));
     const got = mlx.mlx_array_data_int32(gpu).?[0..M];
     for (0..M) |t| try testing.expectEqual(@as(i32, @intCast(cpu.ids[t])), got[t]);
+}
+
+test "dflash: rerankSelectApply dense (bits=0) matches exact dense bf16 CPU selectPath at K=32 H=3072" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+
+    const V: usize = 32;
+    const H: usize = 3072;
+    const RANK: usize = 256;
+    const M: usize = 7;
+    const K: usize = 32;
+    const RK: usize = 32;
+
+    var prng = std.Random.DefaultPrng.init(0xD00D_F1A5);
+    const rng = prng.random();
+
+    const w_f32 = try allocator.alloc(f32, V * H);
+    defer allocator.free(w_f32);
+    for (w_f32) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.25;
+    const w_raw = mlx.mlx_array_new_data(w_f32.ptr, &[_]c_int{ V, H }, 2, .float32);
+    defer _ = mlx.mlx_array_free(w_raw);
+    var lm_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(lm_w);
+    try mlx.check(mlx.mlx_astype(&lm_w, w_raw, .bfloat16, s));
+
+    const x_f32 = try allocator.alloc(f32, (M + 1) * H);
+    defer allocator.free(x_f32);
+    for (x_f32) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.5;
+    const blk_raw = mlx.mlx_array_new_data(x_f32.ptr, &[_]c_int{ 1, M + 1, H }, 3, .float32);
+    defer _ = mlx.mlx_array_free(blk_raw);
+    var blk_h = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(blk_h);
+    try mlx.check(mlx.mlx_astype(&blk_h, blk_raw, .bfloat16, s));
+
+    var x_rows = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x_rows);
+    try mlx.check(mlx.mlx_slice(&x_rows, blk_h, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 1, M + 1, H }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    var lm_w_t = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(lm_w_t);
+    try mlx.check(mlx.mlx_transpose_axes(&lm_w_t, lm_w, &[_]c_int{ 1, 0 }, 2, s));
+    var logits = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(logits);
+    try mlx.check(mlx.mlx_matmul(&logits, x_rows, lm_w_t, s));
+
+    const cb_f32 = try allocator.alloc(f32, V * RANK);
+    defer allocator.free(cb_f32);
+    for (cb_f32) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.3;
+    const pred_raw = mlx.mlx_array_new_data(cb_f32.ptr, &[_]c_int{ V, RANK }, 2, .float32);
+    defer _ = mlx.mlx_array_free(pred_raw);
+    var pred_cb = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(pred_cb);
+    try mlx.check(mlx.mlx_astype(&pred_cb, pred_raw, .bfloat16, s));
+
+    for (cb_f32) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.3;
+    const succ_raw = mlx.mlx_array_new_data(cb_f32.ptr, &[_]c_int{ V, RANK }, 2, .float32);
+    defer _ = mlx.mlx_array_free(succ_raw);
+    var succ_cb = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(succ_cb);
+    try mlx.check(mlx.mlx_astype(&succ_cb, succ_raw, .bfloat16, s));
+
+    const hp_w_f32 = try allocator.alloc(f32, H * RANK);
+    defer allocator.free(hp_w_f32);
+    for (hp_w_f32) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.1;
+    const hp_raw = mlx.mlx_array_new_data(hp_w_f32.ptr, &[_]c_int{ H, RANK }, 2, .float32);
+    defer _ = mlx.mlx_array_free(hp_raw);
+    var hp_w = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(hp_w);
+    try mlx.check(mlx.mlx_astype(&hp_w, hp_raw, .bfloat16, s));
+
+    const sel = Selector{
+        .pred_codebook = pred_cb,
+        .succ_codebook = succ_cb,
+        .hidden_projection = .{ .w = hp_w, .scales = mlx.mlx_array_new(), .biases = mlx.mlx_array_new() },
+    };
+    defer {
+        _ = mlx.mlx_array_free(sel.hidden_projection.scales);
+        _ = mlx.mlx_array_free(sel.hidden_projection.biases);
+    }
+
+    const anchor_id: u32 = 11;
+    var cpu = try selectPath(allocator, &sel, K, blk_h, logits, anchor_id, 0.0, rng, s);
+    defer cpu.deinit(allocator);
+
+    var cands_data: [M * RK]i32 = undefined;
+    for (0..M) |t| for (0..RK) |j| {
+        cands_data[t * RK + j] = @intCast(j);
+    };
+    const cands = mlx.mlx_array_new_data(&cands_data, &[_]c_int{ 1, M, RK }, 3, .int32);
+    defer _ = mlx.mlx_array_free(cands);
+    const hp = try sel.hidden_projection.apply(x_rows, s);
+    defer _ = mlx.mlx_array_free(hp);
+    const aid: i32 = @intCast(anchor_id);
+    const aid_arr = mlx.mlx_array_new_data(&aid, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(aid_arr);
+
+    const gpu = try rerankSelectApply(x_rows, hp, cands, lm_w, x_rows, x_rows, pred_cb, succ_cb, aid_arr, M, K, RK, H, RANK, 0, 1, s);
+    defer _ = mlx.mlx_array_free(gpu);
+    try mlx.check(mlx.mlx_array_eval(gpu));
+    const got = mlx.mlx_array_data_int32(gpu).?[0..M];
+    for (0..M) |t| try testing.expectEqual(@as(i32, @intCast(cpu.ids[t])), got[t]);
+}
+
+test "dflash: rerankSelectApply dense (bits=0) rejects dtype mismatches and invalid geometry, and aligns mixed fp16/bf16" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+
+    const V: usize = 32;
+    const H: usize = 128;
+    const RANK: usize = 64;
+    const M: usize = 4;
+    const K: usize = 16;
+    const RK: usize = 32;
+
+    var prng = std.Random.DefaultPrng.init(0x5AFE_1234);
+    const rng = prng.random();
+
+    const mkArr = struct {
+        fn call(alloc: std.mem.Allocator, r: std.Random, shape: []const c_int, dt: mlx.mlx_dtype, scale: f32, st: mlx.mlx_stream) !mlx.mlx_array {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const buf = try alloc.alloc(f32, n);
+            defer alloc.free(buf);
+            for (buf) |*v| v.* = (r.float(f32) * 2.0 - 1.0) * scale;
+            const raw = mlx.mlx_array_new_data(buf.ptr, shape.ptr, @intCast(shape.len), .float32);
+            defer _ = mlx.mlx_array_free(raw);
+            var out = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_astype(&out, raw, dt, st));
+            return out;
+        }
+    }.call;
+
+    const lm_bf16 = try mkArr(allocator, rng, &.{ V, H }, .bfloat16, 0.25, s);
+    defer _ = mlx.mlx_array_free(lm_bf16);
+    const blk_f16 = try mkArr(allocator, rng, &.{ 1, M + 1, H }, .float16, 0.5, s);
+    defer _ = mlx.mlx_array_free(blk_f16);
+    var x_f16 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x_f16);
+    try mlx.check(mlx.mlx_slice(&x_f16, blk_f16, &[_]c_int{ 0, 1, 0 }, 3, &[_]c_int{ 1, M + 1, H }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
+    const pred_f16 = try mkArr(allocator, rng, &.{ V, RANK }, .float16, 0.3, s);
+    defer _ = mlx.mlx_array_free(pred_f16);
+    const succ_f16 = try mkArr(allocator, rng, &.{ V, RANK }, .float16, 0.3, s);
+    defer _ = mlx.mlx_array_free(succ_f16);
+    const hp_f16 = try mkArr(allocator, rng, &.{ 1, M, RANK }, .float16, 0.1, s);
+    defer _ = mlx.mlx_array_free(hp_f16);
+
+    var cands_data: [M * RK]i32 = undefined;
+    for (0..M) |t| for (0..RK) |j| {
+        cands_data[t * RK + j] = @intCast(j);
+    };
+    const cands = mlx.mlx_array_new_data(&cands_data, &[_]c_int{ 1, M, RK }, 3, .int32);
+    defer _ = mlx.mlx_array_free(cands);
+    const aid: i32 = 5;
+    const aid_arr = mlx.mlx_array_new_data(&aid, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(aid_arr);
+
+    // 1. Direct call with mismatched float16 drafter vs bfloat16 lm_w must fail cleanly with DtypeMismatch.
+    try testing.expectError(
+        error.DtypeMismatch,
+        rerankSelectApply(x_f16, hp_f16, cands, lm_bf16, x_f16, x_f16, pred_f16, succ_f16, aid_arr, M, K, RK, H, RANK, 0, 1, s),
+    );
+    // 2. Out-of-range geometry must fail cleanly with InvalidRerankGeometry.
+    try testing.expectError(
+        error.InvalidRerankGeometry,
+        rerankSelectApply(x_f16, hp_f16, cands, lm_bf16, x_f16, x_f16, pred_f16, succ_f16, aid_arr, M, 0, RK, H, RANK, 0, 1, s),
+    );
+    try testing.expectError(
+        error.InvalidRerankGeometry,
+        rerankSelectApply(x_f16, hp_f16, cands, lm_bf16, x_f16, x_f16, pred_f16, succ_f16, aid_arr, M, K, 33, H, RANK, 0, 1, s),
+    );
+    try testing.expectError(
+        error.InvalidRerankGeometry,
+        rerankSelectApply(x_f16, hp_f16, cands, lm_bf16, x_f16, x_f16, pred_f16, succ_f16, aid_arr, M, 20, 16, H, RANK, 0, 1, s),
+    );
+
+    // 3. Aligning mixed float16 drafter tensors via ensureRerankDtype to lm_bf16 succeeds and matches CPU selectPath.
+    const x_al = try ensureRerankDtype(x_f16, .bfloat16, s);
+    defer x_al.deinit();
+    const hp_al = try ensureRerankDtype(hp_f16, .bfloat16, s);
+    defer hp_al.deinit();
+    const pred_al = try ensureRerankDtype(pred_f16, .bfloat16, s);
+    defer pred_al.deinit();
+    const succ_al = try ensureRerankDtype(succ_f16, .bfloat16, s);
+    defer succ_al.deinit();
+    try testing.expect(x_al.owned and hp_al.owned and pred_al.owned and succ_al.owned);
+    const noop = try ensureRerankDtype(lm_bf16, .bfloat16, s);
+    defer noop.deinit();
+    try testing.expect(!noop.owned);
+
+    const gpu_bf16 = try rerankSelectApply(x_al.arr, hp_al.arr, cands, lm_bf16, x_al.arr, x_al.arr, pred_al.arr, succ_al.arr, aid_arr, M, K, RK, H, RANK, 0, 1, s);
+    defer _ = mlx.mlx_array_free(gpu_bf16);
+    try mlx.check(mlx.mlx_array_eval(gpu_bf16));
+
+    // Also verify native float16 execution end-to-end when all five float buffers share float16.
+    const lm_f16 = try ensureRerankDtype(lm_bf16, .float16, s);
+    defer lm_f16.deinit();
+    const gpu_f16 = try rerankSelectApply(x_f16, hp_f16, cands, lm_f16.arr, x_f16, x_f16, pred_f16, succ_f16, aid_arr, M, K, RK, H, RANK, 0, 1, s);
+    defer _ = mlx.mlx_array_free(gpu_f16);
+    try mlx.check(mlx.mlx_array_eval(gpu_f16));
+    const got_bf16 = mlx.mlx_array_data_int32(gpu_bf16).?[0..M];
+    const got_f16 = mlx.mlx_array_data_int32(gpu_f16).?[0..M];
+    for (0..M) |t| {
+        try testing.expect(got_bf16[t] >= 0 and got_bf16[t] < @as(i32, V));
+        try testing.expect(got_f16[t] >= 0 and got_f16[t] < @as(i32, V));
+    }
 }

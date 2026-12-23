@@ -3,11 +3,10 @@
 //! Design contract (the whole point — mlx-serve's pitch is best-in-class
 //! serving performance, so observability must never touch that):
 //!
-//!   * OFF  — a single `?*Metrics` null-check per REQUEST (never per token).
+//!   * OFF  — metrics checks per request, never per token.
 //!            No allocation, no atomics, no work. Unmeasurable.
-//!   * ON   — a handful of RELAXED atomic adds per request, recorded at the
-//!            `finishSlot` funnel which is already off the per-token decode
-//!            path. The inference thread never locks, waits, or blocks on the
+//!   * ON   — relaxed atomic adds at request end and once per accepted token
+//!            event at the stream sink. The inference thread never blocks on the
 //!            metrics subsystem. Gauges are sampled on a separate thread;
 //!            `/metrics` renders on the scrape connection thread.
 //!
@@ -18,6 +17,7 @@
 //! per-model table's CLAIM of a row, taken the first time a model id is seen.
 
 const std = @import("std");
+const log = @import("../../sdk/util/log.zig");
 
 // ---------------------------------------------------------------------------
 // Histogram bounds (comptime constants shared by Metrics.init)
@@ -131,6 +131,7 @@ pub const Metrics = struct {
     /// Invariant: prefill_tokens_total + prefix_cache_tokens_total == prompt_tokens_total.
     prefix_cache_tokens_total: Counter,
     generation_tokens_total: Counter,
+    generation_tokens_decoded_total: Counter,
     requests_success_total: Counter,
     requests_cancelled_total: Counter,
     requests_failed_total: Counter,
@@ -164,6 +165,9 @@ pub const Metrics = struct {
     /// Post-cache tail the in-flight prefill will forward, same scale as
     /// `prefill_tokens_live`; 0 when idle.
     prefill_tokens_expected: Gauge,
+    /// Server monotonic ms when the sampler last set the live token gauges: a client divides their change by this
+    /// clock's, not its own poll times, which alias against the 2 s sampler.
+    live_sampled_ms: Gauge,
     // Slots currently in prefill. Flips as soon as prefill starts, so the panel
     // can name the phase without waiting for the first chunk's token count.
     requests_prefilling: Gauge,
@@ -224,6 +228,7 @@ pub const Metrics = struct {
             .prefill_tokens_total = Counter.init(),
             .prefix_cache_tokens_total = Counter.init(),
             .generation_tokens_total = Counter.init(),
+            .generation_tokens_decoded_total = Counter.init(),
             .requests_success_total = Counter.init(),
             .requests_cancelled_total = Counter.init(),
             .requests_failed_total = Counter.init(),
@@ -240,6 +245,7 @@ pub const Metrics = struct {
             .generation_tokens_live = Gauge.init(),
             .prefill_tokens_live = Gauge.init(),
             .prefill_tokens_expected = Gauge.init(),
+            .live_sampled_ms = Gauge.init(),
             .requests_prefilling = Gauge.init(),
             .mlx_active_bytes = Gauge.init(),
             .mlx_cache_bytes = Gauge.init(),
@@ -444,6 +450,7 @@ pub fn renderPrometheus(m: *const Metrics, w: *std.Io.Writer) !void {
     try writeCounter(w, "vllm:prompt_tokens_total", "Total prompt tokens processed", m.prompt_tokens_total.load());
     try writeCounter(w, "mlx_serve:prefill_tokens_total", "Prompt tokens actually forwarded through prefill (excludes prefix-cache restores) — the correct numerator for prefill tok/s", m.prefill_tokens_total.load());
     try writeCounter(w, "mlx_serve:prefix_cache_tokens_total", "Prompt tokens restored from the hot prefix cache instead of being computed", m.prefix_cache_tokens_total.load());
+    try writeCounter(w, "mlx_serve:generation_tokens_decoded_total", "Accepted generation tokens, including in-flight, cancelled and failed requests", m.generation_tokens_decoded_total.load());
     try writeCounter(w, "vllm:generation_tokens_total", "Total generated tokens", m.generation_tokens_total.load());
     try writeCounter(w, "vllm:request_success_total", "Completed requests", m.requests_success_total.load());
     try writeCounter(w, "vllm:request_cancelled_total", "Requests cancelled by client disconnect", m.requests_cancelled_total.load());
@@ -542,11 +549,10 @@ pub const Client = enum {
     }
 };
 
-var request_counter = std.atomic.Value(u64).init(0);
 
 /// Process-wide request id: monotonic, never 0.
 pub fn nextRequestId() u64 {
-    return request_counter.fetchAdd(1, .monotonic) + 1;
+    return log.nextRequestId();
 }
 
 /// One live request's context occupancy, published by the inference thread.
@@ -598,6 +604,7 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
             "\"prefill_tokens_total\":{d}," ++
             "\"prefix_cache_tokens_total\":{d}," ++
             "\"generation_tokens_total\":{d}," ++
+            "\"generation_tokens_decoded_total\":{d}," ++
             "\"requests_success_total\":{d}," ++
             "\"requests_cancelled_total\":{d}," ++
             "\"requests_failed_total\":{d}," ++
@@ -612,6 +619,7 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
             "\"gpu_utilization_pct\":{d}," ++
             "\"memory_mb\":{d}," ++
             "\"process_start_time_seconds\":{d}," ++
+            "\"live_sampled_ms\":{d}," ++
             "\"generation_tokens_live\":{d}," ++
             "\"prefill_tokens_live\":{d}," ++
             "\"prefill_tokens_expected\":{d}," ++
@@ -626,6 +634,7 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
             m.prefill_tokens_total.load(),
             m.prefix_cache_tokens_total.load(),
             m.generation_tokens_total.load(),
+            m.generation_tokens_decoded_total.load(),
             m.requests_success_total.load(),
             m.requests_cancelled_total.load(),
             m.requests_failed_total.load(),
@@ -639,6 +648,7 @@ pub fn renderJson(m: *const Metrics, sessions: []const Session, w: *std.Io.Write
             m.gpu_utilization_pct.load(),
             m.memory_mb.load(),
             m.process_start_time_seconds.load(),
+            m.live_sampled_ms.load(),
             m.generation_tokens_live.load(),
             m.prefill_tokens_live.load(),
             m.prefill_tokens_expected.load(),
@@ -1041,6 +1051,7 @@ test "renderPrometheus emits well-formed Prometheus text" {
     const out = buf[0..w.end];
 
     // Counter TYPE + value line present
+    try testing.expect(std.mem.indexOf(u8, out, "# TYPE mlx_serve:generation_tokens_decoded_total counter") != null);
     try testing.expect(std.mem.indexOf(u8, out, "# TYPE vllm:prompt_tokens_total counter") != null);
     try testing.expect(std.mem.indexOf(u8, out, "vllm:prompt_tokens_total 42") != null);
     // Gauge TYPE + value line present
@@ -1165,6 +1176,7 @@ test "renderJson emits valid JSON with correct structure" {
     m.requests_success_total.inc();
     m.prompt_tokens_total.add(100);
     m.generation_tokens_live.set(55);
+    m.live_sampled_ms.set(123_456);
     m.ttft_ns.observe(50_000_000); // 50ms
 
     var buf: [64 * 1024]u8 = undefined;
@@ -1182,6 +1194,7 @@ test "renderJson emits valid JSON with correct structure" {
     try testing.expect(std.mem.indexOf(u8, out, "\"requests_success_total\":1") != null);
     try testing.expect(std.mem.indexOf(u8, out, "\"prompt_tokens_total\":100") != null);
     try testing.expect(std.mem.indexOf(u8, out, "\"generation_tokens_live\":55") != null);
+    try testing.expect(std.mem.indexOf(u8, out, "\"live_sampled_ms\":123456") != null);
     try testing.expect(std.mem.indexOf(u8, out, "\"time_to_first_token_seconds\"") != null);
     try testing.expect(std.mem.indexOf(u8, out, "\"bucket_counts\"") != null);
 }

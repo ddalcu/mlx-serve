@@ -3,9 +3,12 @@
 const std = @import("std");
 
 const ThinkSplit = @import("think_tags.zig").ThinkSplit;
+const Dialect = @import("think_tags.zig").Dialect;
 const CTRL_THINK_OPEN = @import("think_tags.zig").CTRL_THINK_OPEN;
 const CTRL_THINK_CLOSE = @import("think_tags.zig").CTRL_THINK_CLOSE;
 const CTRL_TURN_END = @import("think_tags.zig").CTRL_TURN_END;
+const MISTRAL_THINK_OPEN = @import("think_tags.zig").MISTRAL_THINK_OPEN;
+const MISTRAL_THINK_CLOSE = @import("think_tags.zig").MISTRAL_THINK_CLOSE;
 const MUSE_START_TAG = @import("muse.zig").MUSE_START_TAG;
 const MUSE_MSG_TAG = @import("muse.zig").MUSE_MSG_TAG;
 const MUSE_EOM_TAG = @import("muse.zig").MUSE_EOM_TAG;
@@ -22,15 +25,30 @@ pub const INKLING_INVOKE_TAG = "<|content_invoke_tool_json|>";
 /// delta. Every entry is a single special token in its family's vocab, so
 /// exact-match filtering at the delta level is complete — a marker can't be
 /// split across deltas. Shared by every streaming surface's flush path.
-pub fn isChannelMarkerToken(tt: []const u8) bool {
-    return std.mem.eql(u8, tt, "<|channel>") or std.mem.eql(u8, tt, "<channel|>") or
-        std.mem.eql(u8, tt, "<think>") or std.mem.eql(u8, tt, "</think>") or
-        std.mem.eql(u8, tt, CTRL_THINK_OPEN) or std.mem.eql(u8, tt, CTRL_THINK_CLOSE) or
-        std.mem.eql(u8, tt, CTRL_TURN_END) or
-        std.mem.eql(u8, tt, INKLING_TEXT_TAG) or std.mem.eql(u8, tt, INKLING_END_TAG) or
-        std.mem.eql(u8, tt, INKLING_MODEL_TAG) or std.mem.eql(u8, tt, INKLING_THINKING_TAG) or
-        std.mem.eql(u8, tt, MUSE_START_TAG) or std.mem.eql(u8, tt, MUSE_MSG_TAG) or
-        std.mem.eql(u8, tt, MUSE_EOM_TAG) or std.mem.eql(u8, tt, MUSE_EOT_TAG);
+pub fn isChannelMarkerToken(tt: []const u8, dialect: ?Dialect) bool {
+    const d = dialect orelse {
+        return std.mem.eql(u8, tt, "<|channel>") or std.mem.eql(u8, tt, "<channel|>") or
+            std.mem.eql(u8, tt, "<think>") or std.mem.eql(u8, tt, "</think>") or
+            std.mem.eql(u8, tt, CTRL_THINK_OPEN) or std.mem.eql(u8, tt, CTRL_THINK_CLOSE) or
+            std.mem.eql(u8, tt, MISTRAL_THINK_OPEN) or std.mem.eql(u8, tt, MISTRAL_THINK_CLOSE) or
+            std.mem.eql(u8, tt, CTRL_TURN_END) or
+            std.mem.eql(u8, tt, INKLING_TEXT_TAG) or std.mem.eql(u8, tt, INKLING_END_TAG) or
+            std.mem.eql(u8, tt, INKLING_MODEL_TAG) or std.mem.eql(u8, tt, INKLING_THINKING_TAG) or
+            std.mem.eql(u8, tt, MUSE_START_TAG) or std.mem.eql(u8, tt, MUSE_MSG_TAG) or
+            std.mem.eql(u8, tt, MUSE_EOM_TAG) or std.mem.eql(u8, tt, MUSE_EOT_TAG);
+    };
+    return switch (d) {
+        .bare_think, .suffixed_think => std.mem.eql(u8, tt, "<think>") or std.mem.eql(u8, tt, "</think>") or
+            std.mem.eql(u8, tt, CTRL_THINK_OPEN) or std.mem.eql(u8, tt, CTRL_THINK_CLOSE) or
+            std.mem.eql(u8, tt, MISTRAL_THINK_OPEN) or std.mem.eql(u8, tt, MISTRAL_THINK_CLOSE) or
+            std.mem.eql(u8, tt, CTRL_TURN_END),
+        .gemma => std.mem.eql(u8, tt, "<|channel>") or std.mem.eql(u8, tt, "<channel|>"),
+        .inkling => std.mem.eql(u8, tt, INKLING_TEXT_TAG) or std.mem.eql(u8, tt, INKLING_END_TAG) or
+            std.mem.eql(u8, tt, INKLING_MODEL_TAG) or std.mem.eql(u8, tt, INKLING_THINKING_TAG),
+        .muse => std.mem.eql(u8, tt, MUSE_START_TAG) or std.mem.eql(u8, tt, MUSE_MSG_TAG) or
+            std.mem.eql(u8, tt, MUSE_EOM_TAG) or std.mem.eql(u8, tt, MUSE_EOT_TAG),
+        .harmony => false,
+    };
 }
 
 /// Strip a leading `<|message_model|>` (and, on raw completions, a leading
@@ -62,6 +80,16 @@ pub fn splitInklingChannels(text: []const u8) ?ThinkSplit {
         if (std.mem.indexOf(u8, body, INKLING_END_TAG)) |em| {
             const reasoning = std.mem.trim(u8, body[0..em], "\n ");
             var content = inklingStripMessageHead(body[em + INKLING_END_TAG.len ..]);
+            while (std.mem.startsWith(u8, content, INKLING_THINKING_TAG)) {
+                const next_body = content[INKLING_THINKING_TAG.len..];
+                const next_em = std.mem.indexOf(u8, next_body, INKLING_END_TAG) orelse {
+                    return .{
+                        .reasoning_content = if (reasoning.len > 0) reasoning else null,
+                        .content = "",
+                    };
+                };
+                content = inklingStripMessageHead(next_body[next_em + INKLING_END_TAG.len ..]);
+            }
             if (std.mem.startsWith(u8, content, INKLING_TEXT_TAG)) content = content[INKLING_TEXT_TAG.len..];
             return .{
                 .reasoning_content = if (reasoning.len > 0) reasoning else null,
@@ -97,8 +125,8 @@ const PlainArm = struct { visible: []const u8, latched: bool };
 fn replayPlainArm(buf: []u8, tokens: []const []const u8) PlainArm {
     var n: usize = 0;
     for (tokens) |tt| {
-        if (n == 0 and modelThinkOpener(false, tt) != null) return .{ .visible = buf[0..n], .latched = true };
-        if (isChannelMarkerToken(tt)) continue;
+        if (n == 0 and modelThinkOpener(false, tt, null) != null) return .{ .visible = buf[0..n], .latched = true };
+        if (isChannelMarkerToken(tt, null)) continue;
         @memcpy(buf[n..][0..tt.len], tt);
         n += tt.len;
     }
@@ -127,4 +155,20 @@ test "an answer in a committed Inkling text message streams and splits as the sa
 test "an Inkling tool call message is left to the tool parser" {
     try testing.expect(splitInklingChannels("<|message_model|>get_time<|content_invoke_tool_json|>{\"args\":{},\"name\":\"get_time\"}<|end_message|>") == null);
     try testing.expect(splitInklingChannels("get_time<|content_invoke_tool_json|>{\"args\":{}}") == null);
+}
+
+test "splitInklingChannels: reopened thinking never leaks into visible content or drops the answer" {
+    // A second `<|content_thinking|>` block after closure is skipped so visible content keeps the real answer.
+    const reopened = "<|message_model|><|content_thinking|>first<|end_message|>" ++
+        "<|message_model|><|content_thinking|>second<|end_message|>" ++
+        "<|message_model|><|content_text|>42<|end_message|>";
+    const split = splitInklingChannels(reopened) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("first", split.reasoning_content.?);
+    try testing.expectEqualStrings("42", split.content);
+
+    const truncated = "<|message_model|><|content_thinking|>first<|end_message|>" ++
+        "<|message_model|><|content_thinking|>unclosed";
+    const split_trunc = splitInklingChannels(truncated) orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("first", split_trunc.reasoning_content.?);
+    try testing.expectEqualStrings("", split_trunc.content);
 }

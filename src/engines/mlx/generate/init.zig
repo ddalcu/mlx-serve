@@ -23,6 +23,7 @@ const SSMCheckpoint = transformer_mod.SSMCheckpoint;
 const captureSsmCheckpoint = transformer_mod.captureSsmCheckpoint;
 const dflash_mod = @import("../spec/dflash/dflash.zig");
 const generate_mod = @import("../generate.zig");
+const finish_mod = @import("../finish.zig");
 const AdaptiveWidthState = @import("prefill_chunk.zig").AdaptiveWidthState;
 const DsparkArm = @import("../spec/dspark.zig").DsparkArm;
 const Generator = @import("generator.zig").Generator;
@@ -656,7 +657,7 @@ pub fn initWithOptions(
                 }
                 _ = mlx.mlx_eval(eval_vec);
             }
-            if (!from_prefill_rows) _ = mlx.mlx_clear_cache();
+            if (finish_mod.clearsPoolAfterPrefillChunk(from_prefill_rows, xfm, prompt_ids.len)) _ = mlx.mlx_clear_cache();
             if (trace_enabled) eval_ns += prefill_sw.read() - eval_start_ns;
 
             // This chunk's latch, read before anything persists it, snapshots it or yields
@@ -699,6 +700,9 @@ pub fn initWithOptions(
             // Publish progress once per chunk — same cadence discipline as
             // `inflight_generated_tokens` (once per decode tick), never per token.
             if (options.prefill_progress) |p| p.store(@intCast(pos), .monotonic);
+            // Store the ABSOLUTE position (restored prefix + forwarded) into the
+            // request's cell once per chunk - the scale prompt_progress reports.
+            if (options.progress_cell) |pc| pc.processed.store(@intCast(pos + ssm_cp_offset), .monotonic);
             // Persist this chunk now: the KV bytes for [0, pos) are final.
             if (options.write_through_hook) |wt| {
                 wt.call(wt.ctx, pos + ssm_cp_offset, ssm_checkpoints.items);
@@ -1009,7 +1013,7 @@ pub fn initWithOptions(
         const last_ns = prefill_sw.read() - last_start_ns;
         const total_ns = prefill_sw.read();
         const ms = std.time.ns_per_ms;
-        std.debug.print(
+        log.info(
             "  [prefill-trace] tokens={d} chunks={d} chunk_size={d} chunk_widths={d}..{d} chunked={d}ms eval={d}ms last_token={d}ms total={d}ms{s}{s}{s}\n",
             .{
                 prompt_ids.len,
@@ -1127,6 +1131,8 @@ pub fn initWithOptions(
             options.dflash_block_size
         else
             0;
+        const dflash_whole_block = xfm.config.caps().dflash_whole_block;
+        const dflash_ladder: dflash_policy.VerifyLadder = if (xfm.config.caps().dflash_flat_verify) .nemochonk else .glm;
         var gen = Generator{
             .xfm = xfm,
             .model_has_mtp = options.model_has_mtp,
@@ -1169,7 +1175,7 @@ pub fn initWithOptions(
             .dflash = if (dflash_active) options.dflash else null,
             .dflash_ctx = dflash_ctx,
             .dflash_block_size = dflash_bs,
-            .dflash_pol = if (dflash_active and options.dflash_policy) .{ .plain = .seeded } else null,
+            .dflash_pol = if (dflash_active and options.dflash_policy) .{ .ladder = dflash_ladder, .plain = dflash_policy.PlainCost.seededFor(dflash_ladder.priorPlainMs()), .pin_rows = if (dflash_whole_block) dflash_bs else 0, .drafting = .{ .whole_block = dflash_whole_block } } else null,
             .dflash_min_accepted_per_round = options.dflash_min_accepted_per_round,
             .mtp = if (mtp_active or mtp_fallback_on) options.mtp else null,
             .mtp_accept_graph = accept_route.graph,
@@ -1372,7 +1378,7 @@ test "initWithOptions: suppress_cjk wires the CJK mask and fails without one" {
     var tok: Tokenizer = undefined;
     const prompt = [_]u32{ 3, 7, 1 };
     const cjk: SamplingParams = .{ .temperature = 0, .suppress_cjk = true };
-    try testing.expectError(error.SuppressCjkUnavailable, initWithOptions(io, a, &xfm, &tok, &prompt, 4, cjk, &.{}, .{}));
+    try @import("../../../sdk/testing/expect.zig").expectError(error.SuppressCjkUnavailable, initWithOptions(io, a, &xfm, &tok, &prompt, 4, cjk, &.{}, .{}));
     const mask_buf = try a.alloc(bool, cfg.vocab_size);
     defer a.free(mask_buf);
     @memset(mask_buf, false);

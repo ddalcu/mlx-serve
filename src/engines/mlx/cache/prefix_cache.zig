@@ -1261,8 +1261,9 @@ pub const HotPrefixCache = struct {
     /// costs after a `trimmedCopy` materializes exactly `len` rows. Derived
     /// from each array's own shape (bytes / capacity rows), so it prices
     /// quantized triples correctly too.
-    fn snapshotRowBytes(snap: *const KVCacheSnapshot) u64 {
+    fn snapshotRows(snap: *const KVCacheSnapshot) struct { width: u64, dropped: u64 } {
         var total: u64 = 0;
+        var dropped: u64 = 0;
         for (snap.entries) |e| {
             if (!e.initialized) continue;
             const k_src = if (e.prefix_len > 0) e.prefix_keys else e.keys;
@@ -1272,12 +1273,14 @@ pub const HotPrefixCache = struct {
                 if (arr.ctx != null and mlx.mlx_array_ndim(arr) > 2) {
                     const rows: u64 = @intCast(mlx.mlx_array_shape(arr)[2]);
                     if (rows > 0) {
-                        total += (@as(u64, mlx.mlx_array_size(arr)) * @as(u64, mlx.mlx_array_itemsize(arr))) / rows;
+                        const width = (@as(u64, mlx.mlx_array_size(arr)) * @as(u64, mlx.mlx_array_itemsize(arr))) / rows;
+                        total += width;
+                        dropped +|= width *| @as(u64, e.base);
                     }
                 }
             }
         }
-        return total;
+        return .{ .width = total, .dropped = dropped };
     }
 
     /// Positions printed by the trim-inputs line before it elides; the count is always exact.
@@ -1580,9 +1583,9 @@ pub const HotPrefixCache = struct {
             const effective = if (require_ssm_checkpoint) blk: {
                 const cps = e.ssm_checkpoints orelse continue;
                 const cp = highestCheckpointAtOrBelow(cps, shared) orelse continue;
-                if (!ringRestores(&e.snapshot, cp.pos, prompt_ids.len) and !(tail != null and tailRestores(tail.?, cp.pos))) continue;
+                if (!ringRestores(&e.snapshot, cp.pos, prompt_ids.len) and !(tail != null and tailRestores(tail.?, cp.pos, prompt_ids.len))) continue;
                 break :blk cp.pos;
-            } else if (ringRestores(&e.snapshot, shared, prompt_ids.len)) shared else if (tail != null and tailRestores(tail.?, @min(shared, tail.?.step))) @min(shared, tail.?.step) else continue;
+            } else if (ringRestores(&e.snapshot, shared, prompt_ids.len)) shared else if (tail != null and tailRestores(tail.?, @min(shared, tail.?.step), prompt_ids.len)) @min(shared, tail.?.step) else continue;
             if (effective > best_effective or
                 (effective == best_effective and shared > best_shared))
             {
@@ -2159,6 +2162,34 @@ pub const HotPrefixCache = struct {
         return 0;
     }
 
+    /// Restore by move: the capacity the plugin reports for the entry a slot was restored whole from at `n`, when
+    /// dropping it would leave the live state its buffers' sole owner; null when an owed export keeps the snapshot.
+    pub fn restoredModuleCapacity(self: *HotPrefixCache, binding: ModuleBinding, n: usize) ?u64 {
+        const i = self.movableRestoredModule(binding, n) orelse return null;
+        var info: plugin_abi.AuxSnapshotInfo = .{};
+        if (!plugin_driver.auxDescribe(binding.xfm, self.entries.items[i].module.?.snapshot, &info).isOk() or info.capacity <= n) return null;
+        return info.capacity;
+    }
+
+    /// Drops the entry `restoredModuleCapacity` named, so the slot's appends write in place; false when none.
+    pub fn moveRestoredModule(self: *HotPrefixCache, binding: ModuleBinding, n: usize) bool {
+        const i = self.movableRestoredModule(binding, n) orelse return false;
+        self.last_restored_used = null;
+        self.evictAt(i, "restored by move");
+        return true;
+    }
+
+    fn movableRestoredModule(self: *const HotPrefixCache, binding: ModuleBinding, n: usize) ?usize {
+        const used = self.last_restored_used orelse return null;
+        for (self.entries.items, 0..) |*e, i| {
+            if (e.last_used != used) continue;
+            const m = e.module orelse return null;
+            if (m.n != n or !ModuleBinding.same(m.binding, binding) or self.moduleExportOwed(m)) return null;
+            return i;
+        }
+        return null;
+    }
+
     /// `restoreModule` of an entry that outruns the prompt or leaves it: the plugin cuts a snapshot of at most `cut`
     /// tokens off the entry's, the slot is restored from that, and the entry stays as it was. Returns where the slot
     /// stands; zero when the plugin holds no such prefix, with nothing restored and no entry lost.
@@ -2255,9 +2286,10 @@ pub const HotPrefixCache = struct {
         return matched - @intFromBool(matched == prompt_len and matched > 0) >= snap.ringFloor();
     }
 
-    /// Whether a `ringTail` holds the window behind `pos`.
-    fn tailRestores(tail: *const KVCacheSnapshot, pos: usize) bool {
-        return pos > 0 and pos <= tail.step and pos >= tail.ringFloor();
+    /// Whether a `ringTail` holds the window behind `pos`, keeping the row a full match re-forwards (`prompt_len`);
+    /// checkpoint retention passes null, having no prompt to replay.
+    fn tailRestores(tail: *const KVCacheSnapshot, pos: usize, prompt_len: ?usize) bool {
+        return pos > 0 and pos <= tail.step and ringRestores(tail, pos, prompt_len orelse 0);
     }
 
     fn findBestMatch(self: *const HotPrefixCache, prompt_ids: []const u32, has_tools: bool, media: []const MediaSpan, quant_config: kv_quant.KVQuantConfig) ?struct { idx: usize, shared: usize } {
@@ -2626,7 +2658,7 @@ pub const HotPrefixCache = struct {
         var ring_from_tail = false;
         if (effective_matched > 0 and !ringRestores(&e.snapshot, effective_matched, prompt_ids.len)) if (e.ring_tail) |*t| {
             if (target_ssm_entries == null) effective_matched = @min(effective_matched, t.step);
-            if (tailRestores(t, effective_matched)) {
+            if (tailRestores(t, effective_matched, prompt_ids.len)) {
                 try target_cache.restoreRingTail(t);
                 ring_from_tail = true;
             }
@@ -3348,6 +3380,7 @@ pub const HotPrefixCache = struct {
             return .{ .disk_only = tokens.len };
         }
 
+        var new_snap = try source_cache.snapshot();
         var replace_idx: ?usize = null;
         for (self.entries.items, 0..) |*e, i| {
             if (e.module != null) continue;
@@ -3357,12 +3390,12 @@ pub const HotPrefixCache = struct {
             if (e.tokens.len <= tokens.len) {
                 if (std.mem.eql(u32, e.tokens, tokens[0..e.tokens.len])) {
                     replace_idx = i;
-                    break;
+                    // A shorter fork may coexist with a compacted entry for this exact prompt.
+                    if (self.hybrid or e.tokens.len >= new_snap.ringFloor()) break;
                 }
             }
         }
 
-        var new_snap = try source_cache.snapshot();
         // A tail the entry's own rings already restore is not worth its bytes.
         if (new_tail) |*t| if (ringRestores(&new_snap, t.step, t.step + 1)) {
             t.deinit();
@@ -3421,13 +3454,17 @@ pub const HotPrefixCache = struct {
             var limit = tokens.len;
             var inputs_logged = false;
             trim_blk: while (true) {
-                const row_bytes = snapshotRowBytes(&new_snap);
-                const tl_opt = self.trimLenForBudget(self.max_kv_bytes, limit, row_bytes, eff_cps);
+                const rows = snapshotRows(&new_snap);
+                const row_bytes = rows.width;
+                // Plain attention copies only [base, len) in each layer. Keep checkpoint pricing unchanged.
+                const dropped = if (!self.hybrid and (eff_cps == null or eff_cps.?.len == 0)) rows.dropped else 0;
+                const tl_opt = self.trimLenForBudget(self.max_kv_bytes +| dropped, limit, row_bytes, eff_cps);
                 if (!inputs_logged) {
                     inputs_logged = true;
                     logTrimInputs(tokens.len, row_bytes, self.max_kv_bytes, eff_cps, tl_opt, self.cp_thin != .min_span);
                 }
                 const tl = tl_opt orelse break :trim_blk;
+                if (dropped > 0 and tl < new_snap.ringFloor()) break :trim_blk;
                 // One-shot: when the resident covered entry already retains
                 // the trim target, keep it and drop the candidate — the
                 // target is budget-derived and stable, so replacing would
@@ -3458,7 +3495,18 @@ pub const HotPrefixCache = struct {
                     }
                 }
                 // A capped bank: the copy is live beside the cache, and nothing evicts on live memory.
-                if (self.evict_before_copy) replace_idx = self.roomBeforeCopy(trimmedEntryBytes(tl, row_bytes, eff_cps), replace_idx, cache_key);
+                const compact_bytes = trimmedEntryBytes(tl, row_bytes, eff_cps) -| dropped;
+                const tail_bytes = if (new_tail) |*t| t.bytes() else 0;
+                const retain_tail = dropped > 0 and tl == tokens.len and tail_bytes <= self.max_kv_bytes -| compact_bytes;
+                const bill = compact_bytes +| if (retain_tail) tail_bytes else 0;
+                // An earlier fork cannot use the advanced ring. Keep its entry when both fit.
+                if (replace_idx) |idx| {
+                    const prior = self.entries.items[idx];
+                    if (dropped > 0 and prior.checked_out_by == null and prior.tokens.len < new_snap.ringFloor() and
+                        self.entries.items.len < self.max_entries and self.current_kv_bytes +| bill <= self.max_kv_bytes)
+                        replace_idx = null;
+                }
+                if (self.evict_before_copy) replace_idx = self.roomBeforeCopy(bill, replace_idx, cache_key);
                 const trimmed = new_snap.trimmedCopy(tl, mlx.gpuStream()) catch |err| {
                     // A copy that failed at this width is not a verdict on the entry: retry at the next-lower checkpoint.
                     decline = .snapshot_copy_failed;
@@ -3510,12 +3558,14 @@ pub const HotPrefixCache = struct {
                         eff_cps = shrunk;
                     }
                 }
-                if (new_tail) |*t| t.deinit();
-                new_tail = null;
+                if (!retain_tail) {
+                    if (new_tail) |*t| t.deinit();
+                    new_tail = null;
+                }
                 eff_tokens = tokens[0..tl];
                 // The entry keeps only the items whose rows it still holds.
                 eff_media = spansBelow(eff_media, tl);
-                new_kv_bytes = snapshotBytes(&new_snap);
+                new_kv_bytes = snapshotBytes(&new_snap) + if (retain_tail) tail_bytes else 0;
                 new_ssm_bytes = 0;
                 if (eff_cps) |cps| {
                     for (cps) |*cp| new_ssm_bytes += ssmCheckpointBytes(cp);
@@ -4536,7 +4586,7 @@ pub const HotPrefixCache = struct {
         var reachable: usize = 0;
         for (merged.items) |c| {
             var cp = c;
-            if (cp.pos < ring_floor and !(tail != null and tailRestores(tail.?, cp.pos))) cp.deinit(self.allocator) else {
+            if (cp.pos < ring_floor and !(tail != null and tailRestores(tail.?, cp.pos, null))) cp.deinit(self.allocator) else {
                 merged.items[reachable] = cp;
                 reachable += 1;
             }
@@ -7599,6 +7649,299 @@ test "HotPrefixCache: a plain-attention ring restores at the prompt's end after 
     try testing.expectApproxEqAbs(@as(f32, 7180), rows.sum, 1e-3);
 }
 
+test "HotPrefixCache: a full match at the ring tail's floor falls to a shorter entry" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var toks: [1000]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 11);
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+    var cache = try KVCache.init(testing.allocator, 1);
+    defer cache.deinit();
+    try pcFillRing(&cache, s, 0, 4);
+    const tail = try cache.ringTail(null, s);
+    try pcFillRing(&cache, s, 200, 16);
+    _ = try hc.commitWithMediaState(&cache, &toks, false, &.{}, 0, null, null, null, 200, tail);
+    var other = toks;
+    other[166] = 9;
+    var short = try KVCache.init(testing.allocator, 1);
+    defer short.deinit();
+    try pcFillRing(&short, s, 0, 4);
+    _ = try hc.commit(&short, other[0..200], false);
+
+    // Bar: a full match on the tail's floor (168) cannot re-forward its last token, so the shorter entry serves 166.
+    var dst = try KVCache.init(testing.allocator, 1);
+    defer dst.deinit();
+    var off: usize = 0;
+    try testing.expectEqual(@as(usize, 166), (try hc.lookupAndRestore(&dst, &off, null, s, toks[0..168], false, &.{}, null, null)).matched);
+    var partial = toks;
+    partial[168] = 7;
+    try testing.expectEqual(@as(usize, 168), (try hc.lookupAndRestore(&dst, &off, null, s, partial[0..169], false, &.{}, null, null)).matched);
+}
+
+test "HotPrefixCache: hybrid checkpoint at ring tail full-match floor does not shadow a shorter entry" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var toks: [1000]u32 = undefined;
+    for (&toks, 0..) |*t, i| t.* = @intCast(i + 11);
+    var prior = toks;
+    prior[166] = 9;
+    var srcs: [2][3]SSMCacheEntry = .{ pcBuildHybrid(s, 100.0, 500.0), pcBuildHybrid(s, 200.0, 900.0) };
+    defer for (&srcs) |*e| pcFreeHybrid(e);
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 0);
+    defer hc.deinit();
+
+    // Long hybrid entry whose checkpoint sits at the tail floor (168).
+    var long_cache = try KVCache.init(testing.allocator, 1);
+    defer long_cache.deinit();
+    try pcFillRing(&long_cache, s, 0, 4);
+    const tail = blk: {
+        var snap = (try long_cache.ringTail(null, s)) orelse return error.MissingTail;
+        errdefer snap.deinit();
+        try testing.expectEqual(@as(usize, 168), snap.ringFloor());
+        try pcFillRing(&long_cache, s, 200, 16);
+        break :blk snap;
+    };
+    const long_cps = blk: {
+        errdefer {
+            var owned_tail = tail;
+            owned_tail.deinit();
+        }
+        const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
+        errdefer testing.allocator.free(cps);
+        cps[0] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &srcs[0], 168, s);
+        break :blk cps;
+    };
+    _ = try hc.commitWithMediaState(&long_cache, &toks, false, &.{}, 0, long_cps, null, null, 200, tail);
+
+    // Shorter hybrid entry usable at 160.
+    var short_cache = try KVCache.init(testing.allocator, 1);
+    defer short_cache.deinit();
+    try pcFillRing(&short_cache, s, 0, 4);
+    const short_cps = blk: {
+        const cps = try testing.allocator.alloc(SSMCheckpoint, 1);
+        errdefer testing.allocator.free(cps);
+        cps[0] = try transformer_mod.captureSsmCheckpoint(testing.allocator, &srcs[1], 160, s);
+        break :blk cps;
+    };
+    _ = try hc.commitWithMediaState(&short_cache, prior[0..200], false, &.{}, 0, short_cps, null, null, 0, null);
+
+    // Bar: full match at 168 cannot replay from the 168 floor, so selection falls back to 160; partial 169 still restores 168.
+    try testing.expectEqual(@as(usize, 160), hc.peekMatchedTokens(toks[0..168], false, kv_quant.KVQuantConfig.dense, true));
+    var dst = try KVCache.init(testing.allocator, 1);
+    defer dst.deinit();
+    var dst_ssm = pcEmptySsm();
+    defer pcFreeHybrid(&dst_ssm);
+    var off: usize = 0;
+    const hit_full = try hc.lookupAndRestore(&dst, &off, &dst_ssm, s, toks[0..168], false, &.{}, null, null);
+    try testing.expectEqual(@as(usize, 160), hit_full.matched);
+    var partial = toks;
+    partial[168] = 7;
+    const hit_partial = try hc.lookupAndRestore(&dst, &off, &dst_ssm, s, partial[0..169], false, &.{}, null, null);
+    try testing.expectEqual(@as(usize, 168), hit_partial.matched);
+}
+
+fn pcBudgetFill(c: *KVCache, s: mlx.mlx_stream, ring: bool, with_tail: bool) !?KVCacheSnapshot {
+    const k = pcArange(s, &.{ 1, 1, 1000, 1 }, 2000);
+    defer _ = mlx.mlx_array_free(k);
+    const v = pcArange(s, &.{ 1, 1, 1000, 1 }, 4000);
+    defer _ = mlx.mlx_array_free(v);
+    var tail: ?KVCacheSnapshot = null;
+    errdefer if (tail) |*t| t.deinit();
+    if (ring) {
+        try pcFillRing(c, s, 0, 4);
+        if (with_tail) tail = try c.ringTail(null, s);
+        try pcFillRing(c, s, 200, 16);
+    } else {
+        var first = try c.update(0, k, v, s, 1000);
+        first.deinit();
+    }
+    var global = try c.update(1, k, v, s, 1000);
+    global.deinit();
+    c.step = 1000;
+    return tail;
+}
+
+fn pcBudgetCheck(hc: *HotPrefixCache, s: mlx.mlx_stream, tokens: []const u32, n: usize, base: usize) !void {
+    var dst = try KVCache.init(testing.allocator, 2);
+    defer dst.deinit();
+    var off: usize = 0;
+    const hit = try hc.lookupAndRestore(&dst, &off, null, s, tokens, false, &.{}, null, null);
+    try testing.expectEqual(n, hit.matched);
+    try testing.expectEqual(n, dst.step);
+    try testing.expectEqual(n, off);
+    for (dst.entries, 0..) |e, i| {
+        try testing.expectEqual(n, e.offset);
+        try testing.expectEqual(if (i == 0) base else 0, e.base);
+        if (n == 0) {
+            try testing.expect(!e.initialized);
+            continue;
+        }
+        try testing.expect(e.initialized);
+        for ([_]mlx.mlx_array{ e.keys, e.values }, 0..) |arr, which| {
+            const start = if (i == 0 and e.window > 0) e.base else 2000 * (1 + which);
+            const rows = n - e.base;
+            const want = pcArange(s, &.{ 1, 1, @intCast(rows), 1 }, @floatFromInt(start));
+            defer _ = mlx.mlx_array_free(want);
+            try pcExpectRowsEqual(s, want, arr, rows);
+        }
+    }
+}
+
+test "HotPrefixCache: ring trim budget leaves full-attention and untrimmed mixed entries unchanged" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var tokens: [1001]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 11);
+    // Bar: full attention trims at 625 and untrimmed mixed entries keep all 1000 rows.
+    for ([_]bool{ false, true }) |ring| {
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, if (ring) 10240 else 10000);
+        defer hc.deinit();
+        var c = try KVCache.init(testing.allocator, 2);
+        defer c.deinit();
+        _ = try pcBudgetFill(&c, s, ring, false);
+        _ = try hc.commit(&c, tokens[0..1000], false);
+        try testing.expectEqual(hc.max_kv_bytes, hc.current_kv_bytes);
+        try pcBudgetCheck(&hc, s, &tokens, if (ring) 1000 else 625, if (ring) 768 else 0);
+    }
+}
+
+test "HotPrefixCache: ring trim budget admits the longest safe compact prefix down to byte boundaries" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var tokens: [1001]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 11);
+    // Bar: subtracting dropped ring rows admits exact prefixes at 6272/9840/9856 B and declines 1 B below the ring floor.
+    for ([_]u64{ 6271, 6272, 9839, 9840, 9855, 9856, 10000 }, [_]usize{ 0, 776, 998, 999, 999, 1000, 1000 }) |limit, n| {
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, limit);
+        defer hc.deinit();
+        var c = try KVCache.init(testing.allocator, 2);
+        defer c.deinit();
+        _ = try pcBudgetFill(&c, s, true, false);
+        const status = try hc.commit(&c, tokens[0..1000], false);
+        try testing.expectEqual(n, if (status == .ok) status.ok else @as(usize, 0));
+        if (n == 0) try testing.expect(status == .declined);
+        try testing.expectEqual(@as(u64, if (n == 0) 0 else n * 16 - 6144), hc.current_kv_bytes);
+        try testing.expect(hc.current_kv_bytes <= limit);
+        try pcBudgetCheck(&hc, s, &tokens, n, if (n > 0) 768 else 0);
+    }
+}
+
+test "HotPrefixCache: ring trim budget retains prompt ring tail only when compact state plus tail fit" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var tokens: [1001]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 11);
+    var early = tokens;
+    early[200] = 9;
+    // Bar: at 10176 B both compact state (9856 B) and tail (320 B) stay; 1 B less drops only the tail.
+    for ([_]u64{ 10176, 10175 }) |limit| {
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, limit);
+        defer hc.deinit();
+        var c = try KVCache.init(testing.allocator, 2);
+        defer c.deinit();
+        const tail = try pcBudgetFill(&c, s, true, true);
+        const status = try hc.commitWithMediaState(&c, tokens[0..1000], false, &.{}, 0, null, null, null, 200, tail);
+        try testing.expect(status == .ok);
+        const keep = limit == 10176;
+        try testing.expectEqual(@as(u64, if (keep) 10176 else 9856), hc.current_kv_bytes);
+        try testing.expectEqual(keep, hc.entries.items[0].ring_tail != null);
+        try pcBudgetCheck(&hc, s, &tokens, 1000, 768);
+        try pcBudgetCheck(&hc, s, early[0..260], if (keep) 200 else 0, if (keep) 160 else 0);
+    }
+}
+
+test "HotPrefixCache: ring trim copy reservation keeps room for an unrelated resident entry" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var tokens: [1001]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 11);
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 10000);
+    defer hc.deinit();
+    hc.evict_before_copy = true;
+    var c = try KVCache.init(testing.allocator, 2);
+    defer c.deinit();
+    _ = try pcBudgetFill(&c, s, false, false);
+    var snap = try c.snapshot();
+    defer snap.deinit();
+    var small = try snap.trimmedCopy(8, s);
+    defer small.deinit();
+    try c.restore(&small);
+    const prior: [9]u32 = @splat(9);
+    _ = try hc.commit(&c, prior[0..8], false);
+    try testing.expectEqual(@as(u64, 128), hc.current_kv_bytes);
+    var big = try KVCache.init(testing.allocator, 2);
+    defer big.deinit();
+    _ = try pcBudgetFill(&big, s, true, false);
+    // Bar: billing the net compacted bytes (9856 B) instead of full width keeps the 128 B resident unevicted.
+    const status = try hc.commit(&big, tokens[0..1000], false);
+    try testing.expect(status == .ok);
+    try testing.expectEqual(@as(usize, 2), hc.entryCount());
+    try testing.expectEqual(@as(u64, 9984), hc.current_kv_bytes);
+    try pcBudgetCheck(&hc, s, &prior, 8, 0);
+    try pcBudgetCheck(&hc, s, &tokens, 1000, 768);
+}
+
+test "HotPrefixCache: ring trim preserves an earlier fork below ringFloor when both states fit" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var tokens: [1001]u32 = undefined;
+    for (&tokens, 0..) |*t, i| t.* = @intCast(i + 11);
+    var fork = tokens;
+    fork[8] = 9;
+    // Bar: a shorter prefix below ringFloor coexists with the compacted entry across repeated commits when both fit.
+    for ([_]bool{ false, true, false, true }, [_]u64{ 9984, 9984, 10000, 10000 }) |capped, limit| {
+        var hc = HotPrefixCache.initWithMem(testing.allocator, 4, limit);
+        defer hc.deinit();
+        hc.evict_before_copy = capped;
+        var small = try KVCache.init(testing.allocator, 2);
+        defer small.deinit();
+        const key = pcArange(s, &.{ 1, 1, 8, 1 }, 0);
+        defer _ = mlx.mlx_array_free(key);
+        const k = pcArange(s, &.{ 1, 1, 8, 1 }, 2000);
+        defer _ = mlx.mlx_array_free(k);
+        const v = pcArange(s, &.{ 1, 1, 8, 1 }, 4000);
+        defer _ = mlx.mlx_array_free(v);
+        var sliding = try small.updateSliding(0, key, key, s, 15, 8, 64);
+        sliding.deinit();
+        var global = try small.update(1, k, v, s, 8);
+        global.deinit();
+        small.step = 8;
+        var snap = try small.snapshot();
+        defer snap.deinit();
+        var packed_snap = try snap.trimmedCopy(8, s);
+        defer packed_snap.deinit();
+        try small.restore(&packed_snap);
+        _ = try hc.commit(&small, tokens[0..8], false);
+        try pcBudgetCheck(&hc, s, fork[0..10], 8, 0);
+        var big = try KVCache.init(testing.allocator, 2);
+        defer big.deinit();
+        _ = try pcBudgetFill(&big, s, true, false);
+        for (0..2) |_| {
+            _ = try hc.commit(&big, tokens[0..1000], false);
+            try pcBudgetCheck(&hc, s, fork[0..10], 8, 0);
+            try pcBudgetCheck(&hc, s, &tokens, 1000, 768);
+            try testing.expectEqual(@as(u64, 9984), hc.current_kv_bytes);
+        }
+    }
+}
+
+test "HotPrefixCache: ring trim budget keeps hybrid policy unchanged without checkpoints" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    var hc = HotPrefixCache.initWithMem(testing.allocator, 4, 10000);
+    defer hc.deinit();
+    hc.hybrid = true;
+    var c = try KVCache.init(testing.allocator, 2);
+    defer c.deinit();
+    _ = try pcBudgetFill(&c, s, true, false);
+    const tokens: [1000]u32 = @splat(11);
+    // Bar: hybrid caches keep their existing conservative budget policy.
+    const status = try hc.commit(&c, &tokens, false);
+    try testing.expect(status == .declined);
+    try testing.expectEqual(@as(u64, 0), hc.current_kv_bytes);
+}
+
 test "HotPrefixCache: the cap thins the checkpoint the ring tail restores at last" {
     const a = testing.allocator;
     var hc = HotPrefixCache.initWithMem(a, 4, 0);
@@ -8952,7 +9295,7 @@ test "HotPrefixCache: oversized QSA trim bills the transferred bank and stays re
             for (cps, 0..) |*cp, i| cp.* = try transformer_mod.captureSsmCheckpoint(testing.allocator, &live, (i + 1) * 256, s);
             try transformer_mod.attachQsaHistoryToLatest(cps, &live, s);
             // 768 KV rows and all small checkpoints fit, but the 768-row bank does not.
-            const budget = HotPrefixCache.snapshotRowBytes(&snap) * 768 + ssmCheckpointBytes(&cps[0]) * 4 + 1024;
+            const budget = HotPrefixCache.snapshotRows(&snap).width * 768 + ssmCheckpointBytes(&cps[0]) * 4 + 1024;
             var hc = HotPrefixCache.initWithMem(testing.allocator, 1, budget);
             defer hc.deinit();
             hc.cp_thin = policy;
@@ -8966,7 +9309,7 @@ test "HotPrefixCache: oversized QSA trim bills the transferred bank and stays re
                 try sliceQsaHistoryOntoCheckpoint(&seed_cps[0], &cps[3], 256, s);
                 _ = try hc.commitWithState(&seed, toks[0..256], false, &.{}, seed_cps, null, null);
             }
-            const chosen = hc.trimLenForBudget(budget, toks.len, HotPrefixCache.snapshotRowBytes(&snap), cps);
+            const chosen = hc.trimLenForBudget(budget, toks.len, HotPrefixCache.snapshotRows(&snap).width, cps);
             _ = try hc.commitWithState(&cache, &toks, false, &.{}, cps, null, null);
             try testing.expectEqual(@as(?usize, 512), chosen);
             try testing.expectEqual(@as(usize, 1), hc.entryCount());
@@ -10238,7 +10581,7 @@ test "probes: a snapshot parked for the SSD tier is counted while it waits and g
     defer cache.deinit();
     try testFillCache(&cache, s, 1, 1200);
     var probe = try cache.snapshot();
-    const row_bytes = HotPrefixCache.snapshotRowBytes(&probe);
+    const row_bytes = HotPrefixCache.snapshotRows(&probe).width;
     probe.deinit();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -10512,7 +10855,7 @@ test "SSD-first: the disk flush carries the full prefix while RAM keeps a trim" 
     defer cache.deinit();
     try testFillCache(&cache, s, 1, 1200);
     var probe = try cache.snapshot();
-    const row_bytes = HotPrefixCache.snapshotRowBytes(&probe);
+    const row_bytes = HotPrefixCache.snapshotRows(&probe).width;
     probe.deinit();
     try testing.expect(row_bytes > 0);
     const budget: u64 = row_bytes * 768;
@@ -10576,7 +10919,7 @@ test "SSD-first: a bounded flush keeps its snapshot and lands it whole over late
     defer cache.deinit();
     try testFillCache(&cache, s, 1, 1200);
     var probe = try cache.snapshot();
-    const row_bytes = HotPrefixCache.snapshotRowBytes(&probe);
+    const row_bytes = HotPrefixCache.snapshotRows(&probe).width;
     probe.deinit();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -10615,7 +10958,7 @@ test "SSD-first: a different session's commit parks the pending snapshot; later 
     defer cache.deinit();
     try testFillCache(&cache, s, 1, 1200);
     var probe = try cache.snapshot();
-    const row_bytes = HotPrefixCache.snapshotRowBytes(&probe);
+    const row_bytes = HotPrefixCache.snapshotRows(&probe).width;
     probe.deinit();
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -11511,7 +11854,7 @@ test "prefix cache: the trim's row price is the entry's own bytes divided by its
         var snap = try cache.snapshot();
         defer snap.deinit();
 
-        const row_bytes = HotPrefixCache.snapshotRowBytes(&snap);
+        const row_bytes = HotPrefixCache.snapshotRows(&snap).width;
         const total = HotPrefixCache.snapshotBytes(&snap);
         try testing.expect(row_bytes > 0);
 
@@ -12963,6 +13306,7 @@ const ModuleFake = struct {
         key: u64,
         bytes: u64 = 40,
         frees: usize = 0,
+        capacity: u64 = 0,
 
         fn put(self: *Snap, cache: *HotPrefixCache, binding: ModuleBinding, media: []const MediaSpan) !ModuleCommitStatus {
             return self.putSession(cache, binding, media, 0);
@@ -12990,7 +13334,7 @@ const ModuleFake = struct {
     fn describe(m: *anyopaque, snap: plugin_abi.Handle, out: *plugin_abi.AuxSnapshotInfo) callconv(.c) plugin_abi.Verdict {
         const s = snapOf(snap);
         std.debug.assert(s.owner == get(m) and s.frees == 0);
-        out.* = .{ .n = s.ids.len, .ids = .of(s.ids), .prefix_key = s.key };
+        out.* = .{ .n = s.ids.len, .ids = .of(s.ids), .prefix_key = s.key, .capacity = s.capacity };
         return .ok;
     }
     fn prefixKey(m: *anyopaque, ids: plugin_abi.Span(u32), rows: plugin_abi.Array, out: *u64) callconv(.c) plugin_abi.Verdict {
@@ -13282,6 +13626,53 @@ test "HotPrefixCache module: a decode-end entry lasts until its conversation com
     try testing.expectEqual(ModuleCommitStatus.declined, try cache.commitModuleTail(binding, &tail3, tail3.ids, tail3.key, &.{}, false, dense, 0, 0, 3, 0));
     try testing.expectEqual(@as(usize, 1), tail3.frees);
     try testing.expectEqual(@as(usize, 0), far.frees + next.frees);
+}
+
+test "HotPrefixCache module: a restore taken over for admission leaves the cache and is billed once" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 4);
+    defer cache.deinit();
+    var snap: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10, .capacity = 8 };
+    var other: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 7, 8 }, .key = 15, .capacity = 8 };
+    _ = try snap.put(&cache, binding, &.{});
+    _ = try other.put(&cache, binding, &.{});
+    try testing.expectEqual(@as(u64, 80), cache.current_kv_bytes);
+    // Nothing restored yet: nothing to take over.
+    try testing.expect(cache.restoredModuleCapacity(binding, 4) == null);
+    const hit = cache.findModuleMatch(binding, &.{ 1, 2, 3, 4, 5 }, false, &.{}, null, kv_quant.KVQuantConfig.dense).?;
+    try testing.expectEqual(@as(usize, 4), cache.restoreModule(binding, hit.entry_id, 0));
+    // Another position than the restore's is not this restore's entry.
+    try testing.expect(cache.restoredModuleCapacity(binding, 3) == null);
+    try testing.expectEqual(@as(?u64, 8), cache.restoredModuleCapacity(binding, 4));
+    // Asking drops nothing.
+    try testing.expectEqual(@as(usize, 0), snap.frees);
+    try testing.expect(cache.moveRestoredModule(binding, 4));
+    try testing.expectEqual(@as(usize, 1), snap.frees);
+    try testing.expectEqual(@as(usize, 0), other.frees);
+    try testing.expectEqual(@as(u64, 40), cache.current_kv_bytes);
+    try testing.expect(cache.findModuleMatch(binding, &.{ 1, 2, 3, 4, 5 }, false, &.{}, null, kv_quant.KVQuantConfig.dense) == null);
+    try testing.expect(cache.restoredModuleCapacity(binding, 4) == null);
+    try testing.expect(!cache.moveRestoredModule(binding, 4));
+    try testing.expectEqual(@as(usize, 0), other.frees);
+}
+
+test "HotPrefixCache module: a restore the plugin reports no spare capacity for keeps its entry" {
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 4);
+    defer cache.deinit();
+    var snap: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10, .capacity = 4 };
+    _ = try snap.put(&cache, binding, &.{});
+    const hit = cache.findModuleMatch(binding, &.{ 1, 2, 3, 4, 5 }, false, &.{}, null, kv_quant.KVQuantConfig.dense).?;
+    try testing.expectEqual(@as(usize, 4), cache.restoreModule(binding, hit.entry_id, 0));
+    try testing.expect(cache.restoredModuleCapacity(binding, 4) == null);
+    try testing.expectEqual(@as(usize, 0), snap.frees);
+    try testing.expectEqual(@as(u64, 40), cache.current_kv_bytes);
 }
 
 test "HotPrefixCache module: a restore shares the checkpoint, so a request that never commits leaves it resumable" {

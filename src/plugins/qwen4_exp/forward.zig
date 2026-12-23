@@ -37,6 +37,7 @@ const ssmLiveAux = @import("../../engines/mlx/ssm/group.zig").ssmLiveAux;
 const Trunk = @import("trunk.zig").Trunk;
 const attn256RandBf16 = @import("../../sdk/blocks/attention/attn256.zig").attn256RandBf16;
 const verifyLmHeadProjection = @import("../../sdk/blocks/linear/verify_projection.zig").verifyLmHeadProjection;
+const lora = @import("../../sdk/weights/lora.zig");
 const moeRouterFusedEnabled = @import("../../sdk/blocks/moe/router_kernel.zig").moeRouterFusedEnabled;
 const endMropeChunk = @import("../../engines/mlx/methods/mrope.zig").endMropeChunk;
 const qwen4Standin = @import("../../sdk/diag/standin.zig").qwen4Standin;
@@ -312,15 +313,28 @@ pub fn forwardQwen4VerifyRows(
         var joined = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(joined);
         try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 1, self.s));
-        if (try verifyLmHeadProjection(self.s, joined, self.lm_head_w, self.lm_head_s, self.lm_head_b, lmhead_widths[0..initialized])) |logits| {
-            // The block stays published for the accept side; `out_logits`
-            // are views of it either way.
-            self.verify_joined_logits = logits;
+        if (try verifyLmHeadProjection(self.s, joined, self.lm_head_w, self.lm_head_s, self.lm_head_b, lmhead_widths[0..initialized])) |raw| {
+            // The `--lora` head delta is per row of the joined input, applied before the per-slot
+            // slices so every verify reads the same adjusted logits.
+            const logits = if (self.lm_head_lora.at.ctx == null) raw else blk: {
+                errdefer _ = mlx.mlx_array_free(raw);
+                const adapted = try lora.addTo(raw, joined, &.{self.lm_head_lora}, self.s);
+                _ = mlx.mlx_array_free(raw);
+                break :blk adapted;
+            };
+            var published = false;
+            errdefer if (!published) {
+                _ = mlx.mlx_array_free(logits);
+            };
             var offset: c_int = 0;
             for (rows[0..initialized], 0..) |row, i| {
                 try mlx.check(mlx.mlx_slice(&out_logits[i], logits, &.{ 0, offset, 0 }, 3, &.{ 1, offset + row.seq, mlx.getShape(logits)[2] }, 3, &.{ 1, 1, 1 }, 3, self.s));
                 offset += row.seq;
             }
+            // Publish only after every view slice succeeds so an error never strands `logits` on the trunk.
+            if (self.verify_joined_logits.ctx != null) _ = mlx.mlx_array_free(self.verify_joined_logits);
+            self.verify_joined_logits = logits;
+            published = true;
             verify_projection.mtp_verify_lmhead_rows_calls +%= 1;
             const Once = struct {
                 var logged = false;
@@ -515,6 +529,9 @@ pub fn forwardQwen4PrefillRows(self: *Trunk, token_rows: []const mlx.mlx_array, 
     }
 
     try self.hcFlush(&h, 1, total, &pending);
+    // Grouped cold prefill returns lazy `capture_hidden*` slices before the tail chunk runs; materialize and settle
+    // streamed expert slots now so a following chunk's `fetch()` cannot overwrite still-unevaluated slot buffers.
+    if (self.hasStreamedExperts()) try self.evalAndSettleStreamed(&.{h});
     var last_idx: [MAX_BATCH_ROWS]i32 = undefined;
     for (ctxs, 0..) |ctx, i| {
         ctx.moe_seq_offset.* += @intCast(seqs[i]);
@@ -561,6 +578,11 @@ const CadenceAction = enum { skip, submit, wait };
 fn verifyLadder(seq: c_int, verify: bool, captures: bool, dual_nax: bool) u32 {
     if (!dual_nax or !verify or seq < 2 or seq > 8) return 0;
     return if (captures) 0 else 8;
+}
+
+// CUDA has no NAX tile and an MTP round's verify always carries captures, so only the row count gates the ladder.
+fn cudaVerifyLadder(seq: c_int, verify: bool) u32 {
+    return if (verify and seq >= 2 and seq <= 8) 4 else 0;
 }
 
 fn prefillCheckpoint(seq: c_int, done: usize, layers: usize, cadence: u32, dual_nax: bool) CadenceAction {
@@ -669,7 +691,12 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     const solo = dual_nax and batch == 1 and cfg.hidden_size == SOLO_HIDDEN and
         (!@import("builtin").is_test or verify_projection.single_verify_test_features[@backingInt(verify_projection.SingleVerifyFeature.solo)]);
     const ladder = if (is_prefill)
-        verifyLadder(seq_len, ctx.spec_verify, ctx.capture_layers != null, solo)
+        (if (ctx.batch_slots != null and seq_len <= 8)
+            self.decode_async_ladder_qwen4
+        else if (mlx.cudaAvailable())
+            cudaVerifyLadder(seq_len, ctx.spec_verify)
+        else
+            verifyLadder(seq_len, ctx.spec_verify, ctx.capture_layers != null, solo))
     else if (ctx.batch_slots != null)
         self.decode_async_ladder_qwen4
     else
@@ -742,7 +769,11 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
             // eval; while its ids are still a lazy sample, skip the ladder for this forward rather than sync.
             if (ctx.ple_pending) |pp| if (!pp.gpu) {
                 var ids_avail = false;
-                if (mlx._mlx_array_is_available(&ids_avail, pp.token_ids) == 0 and ids_avail) try self.flushDeferredPle(ctx) else ladder_blocked = true;
+                if (mlx._mlx_array_is_available(&ids_avail, pp.token_ids) == 0 and ids_avail) try self.flushDeferredPle(ctx) else if (mlx.cudaAvailable() and ctx.spec_verify) {
+                    // The pre-draft chain is short: waiting for its ids costs less than the build overlap it buys.
+                    try mlx.check(mlx.mlx_array_eval(pp.token_ids));
+                    try self.flushDeferredPle(ctx);
+                } else ladder_blocked = true;
             };
             // `mlp_out` rides along: the HC write that folds it into `h` is deferred to the next read.
             if (!ladder_blocked) submitLadder(&.{ h, mlp_out }, ladder);
@@ -2337,7 +2368,8 @@ const Qwen4LadderRig = struct {
     const Step = struct { logits: []f32, pending: bool };
 
     fn init(self: *Qwen4LadderRig) !void {
-        try self.fx.init(null);
+        // The rig runs the host gather, so it wraps no table (CUDA has no zero-copy wrap).
+        try self.fx.init(false);
         self.n = 0;
         try self.fx.arm(false);
         const x = self.fx.xfm();
@@ -2416,6 +2448,17 @@ const Qwen4LadderRig = struct {
         return .{ .logits = try qwen4ReadF32(testing.allocator, logits, x.s), .pending = pending };
     }
 
+    /// One MTP verify forward of `ids` (a few rows) on a deferred PLE leaf, at the verify ladder's own stride.
+    fn verifyStep(self: *Qwen4LadderRig, slot: *Slot, ids: mlx.mlx_array) !Step {
+        const x = self.fx.xfm();
+        var ctx: ForwardCtx = .{ .cache = @ptrCast(&self.fx.cache_bytes), .moe_seq_offset = &slot.off, .ssm_entries = &slot.entries, .capture_hidden = null, .vision_embeddings = null, .ple_defer = true, .spec_verify = true };
+        const logits = try x.forwardQwen4With(&ctx, ids);
+        defer _ = mlx.mlx_array_free(logits);
+        const pending = ctx.ple_pending != null;
+        try x.flushDeferredPle(&ctx);
+        return .{ .logits = try qwen4ReadF32(testing.allocator, logits, x.s), .pending = pending };
+    }
+
     fn prefill(self: *Qwen4LadderRig, sl: *Qwen4TestSlot, ids: []const i32) !void {
         const shape = [_]c_int{ 1, @intCast(ids.len) };
         const arr = mlx.mlx_array_new_data(@ptrCast(ids.ptr), &shape, 2, .int32);
@@ -2459,6 +2502,47 @@ test "qwen4 verify ladder overlaps short MTP rounds only on dual NAX" {
     try testing.expect(verifyLadder(8, true, false, true) > 0);
     try testing.expectEqual(0, verifyLadder(1, true, false, true));
     try testing.expectEqual(0, verifyLadder(9, true, false, true));
+}
+
+test "qwen4 CUDA verify ladder: only the row count gates it" {
+    try testing.expect(cudaVerifyLadder(2, true) > 0);
+    try testing.expect(cudaVerifyLadder(8, true) > 0);
+    try testing.expectEqual(0, cudaVerifyLadder(4, false));
+    try testing.expectEqual(0, cudaVerifyLadder(1, true));
+    try testing.expectEqual(0, cudaVerifyLadder(9, true));
+}
+
+test "qwen4 CUDA verify ladder: lazy host-PLE ids are evaluated, not skipped; logits bit-identical to host-ready ids" {
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    standin.qwen4_standin_override = .{ .gdn = true, .attn = true, .mlp = true, .hc = true };
+    defer standin.qwen4_standin_override = null;
+    var rig: Qwen4LadderRig = undefined;
+    try rig.init();
+    defer rig.deinit();
+    var ready = Qwen4LadderRig.Slot.init();
+    defer ready.deinit();
+    var lazy = Qwen4LadderRig.Slot.init();
+    defer lazy.deinit();
+    const ids = pleArmIds(&[_]u32{ 11, 42, 7, 5 }, 1);
+    defer _ = mlx.mlx_array_free(ids);
+
+    gather_qmv.decode_ladder_engaged = false;
+    const want = try rig.verifyStep(&ready, ids);
+    defer testing.allocator.free(want.logits);
+    try testing.expect(!want.pending);
+    try testing.expect(gather_qmv.decode_ladder_engaged);
+
+    const zero = mlx.mlx_array_new_int(0);
+    defer _ = mlx.mlx_array_free(zero);
+    var lazy_ids = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(lazy_ids);
+    try mlx.check(mlx.mlx_add(&lazy_ids, ids, zero, rig.fx.xfm().s));
+    gather_qmv.decode_ladder_engaged = false;
+    const got = try rig.verifyStep(&lazy, lazy_ids);
+    defer testing.allocator.free(got.logits);
+    try expectLogitBitsEqual(want.logits, got.logits);
+    try testing.expect(!got.pending);
+    try testing.expect(gather_qmv.decode_ladder_engaged);
 }
 
 test "qwen4 decode ladder: serial decode keeps the default off; an explicit stride fills host ids first, skips lazy ones" {

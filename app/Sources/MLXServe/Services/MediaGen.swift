@@ -1475,16 +1475,10 @@ struct AudioModelPreset: Identifiable, Hashable {
     let recommendedRefSeconds: Int
     /// Plain-English explanation shown under the model in the Media pane.
     let description: String
-    /// Whether the backend can clone from a reference clip. Kokoro CANNOT —
-    /// asking it to is a named 400, not a silently plain-voiced answer — so the
-    /// preset declares it and the UI hides the clip control rather than
-    /// offering a dead one (the `ImageModelPreset.supportsImg2Img` rule).
-    var supportsCloning: Bool = true
-    /// Built-in voice ids, empty when the backend has none. A comma-separated
-    /// selection BLENDS them server-side.
-    var builtInVoices: [String] = []
-    /// A Ming-3.0-tts pack: picks the download bundle, whose files differ from Qwen3-TTS.
-    var isMing: Bool = false
+    /// A discovered pack keeps its backend when its ID and repo change.
+    enum Backend { case qwen3, ming, kokoro, phonon }
+    var backend: Backend = .qwen3
+    var supportsCloning: Bool { backend == .qwen3 || backend == .ming }
 
     static func == (lhs: Self, rhs: Self) -> Bool { lhs.id == rhs.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
@@ -1547,7 +1541,7 @@ struct AudioModelPreset: Identifiable, Hashable {
         approxRAMGB: 4,
         recommendedRefSeconds: 10,
         description: "Clear 44.1 kHz speech in English, Chinese, French and more, faster than real time, with voice cloning from a clip of up to 20 seconds.",
-        isMing: true
+        backend: .ming
     )
 
     /// Ming-3.0-tts 0.5B bf16 — the quality reference, on the fused kernels.
@@ -1559,16 +1553,13 @@ struct AudioModelPreset: Identifiable, Hashable {
         approxRAMGB: 6,
         recommendedRefSeconds: 10,
         description: "The same Ming voice model at full precision — the fastest Ming build on a Mac GPU, at more memory than the 8-bit build.",
-        isMing: true
+        backend: .ming
     )
 
     /// Kokoro-82M — the fast path. Non-autoregressive, so it is ~17x realtime
     /// against Qwen3-TTS's ~1.3x, at a fifth of the download and a tenth of the
     /// RAM. No cloning; instead 54 built-in voices that BLEND by naming several
     /// (`"af_bella,af_sky"`).
-    ///
-    /// VOICE MODE ONLY — deliberately absent from `all` (see below). Everything
-    /// that speaks with it names this preset directly.
     static let kokoro82M = AudioModelPreset(
         id: "kokoro/kokoro-82m",
         name: "Kokoro 82M (fastest, ~330 MB)",
@@ -1577,8 +1568,15 @@ struct AudioModelPreset: Identifiable, Hashable {
         approxRAMGB: 1,
         recommendedRefSeconds: 0,
         description: "A tiny, very fast voice model with 54 built-in voices you can blend together. No cloning — pick or mix a voice instead.",
-        supportsCloning: false,
-        builtInVoices: kokoroVoices
+        backend: .kokoro
+    )
+
+    static let phonon31M = AudioModelPreset(
+        id: "phonon/31m-en", name: "Phonon 31M (English)",
+        repo: "gradium/phonon-31m-en",
+        approxDownloadGB: 0.11, approxRAMGB: 1, recommendedRefSeconds: 0,
+        description: "Gradium's compact English speech model with a built-in voice.",
+        backend: .phonon
     )
 
     /// The 54 published Kokoro voices. Prefix = language + gender
@@ -1599,19 +1597,11 @@ struct AudioModelPreset: Identifiable, Hashable {
         "zm_yunjian", "zm_yunxi", "zm_yunxia", "zm_yunyang",
     ]
 
-    /// Presets the MEDIA panes may offer, ordered lightest → heaviest. Default
-    /// (`first`) is the 8-bit Qwen3-TTS 0.6B; bf16 builds stay as fidelity
-    /// fallbacks.
-    ///
-    /// Cloning-capable ONLY: AudioGenView's reference-clip control and
-    /// AudioGenService's `ref_audio` both assume it, and Kokoro answers
-    /// `ref_audio` with a named 400. Keeping Kokoro out makes that impossible
-    /// BY CONSTRUCTION rather than by list ordering.
+    /// Cloning-capable presets for reference clips and the video composer.
     static let all: [AudioModelPreset] = [.qwen3TTS06B8bit, .qwen3TTS06B, .mingTTS8bit, .qwen3TTS17B8bit, .mingTTS, .qwen3TTS17B]
 
-    /// Every audio preset including voice-mode-only backends — for the model
-    /// browser and the catalogue guards, never for a media pane's picker.
-    static let allIncludingVoiceOnly: [AudioModelPreset] = all + [.kokoro82M]
+    /// The Voice pane and model browser also offer built-in speakers.
+    static let allIncludingVoiceOnly: [AudioModelPreset] = all + [.kokoro82M, .phonon31M]
 }
 
 // MARK: - 3D presets (image → mesh)
@@ -1684,6 +1674,12 @@ struct Model3DModelPreset: Identifiable, Hashable {
         approxRAMGB: 6, approxDownloadGB: 3.0, family: .idol,
         description: "Recommended. Turns one photo or render into a 3D Gaussian splat: a cloud of coloured points you can orbit in the app, save as .ply or open in any viewer. It cuts the subject out of the picture itself and is light on memory.")
 
+    /// FLiTo, float16: one photo to a 3D Gaussian splat in one step, background cutout included. ~10 GB at peak
+    /// while it cuts a photo out. Apple licenses the weights for non-commercial research only.
+    static let flito_fp16 = Model3DModelPreset(
+        id: "flito-fp16", name: "FLiTo (fp16)", repo: "ddalcu/FLiTo-MLX-Serve-fp16",
+        approxRAMGB: 10, approxDownloadGB: 3.8, family: .flito)
+
     /// Family templates for a pack on disk: it joins the picker through `CustomMediaModels`, synthesized from these.
     static let trellis2Family = Model3DModelPreset(
         id: "trellis2", name: "TRELLIS.2", repo: "", approxRAMGB: 22, approxDownloadGB: 0, family: .trellis2)
@@ -1691,12 +1687,14 @@ struct Model3DModelPreset: Identifiable, Hashable {
         id: "pixal3d", name: "Pixal3D", repo: "", approxRAMGB: 22, approxDownloadGB: 0, family: .pixal3d)
     static let idolFamily = Model3DModelPreset(
         id: "idol", name: "Idol", repo: "", approxRAMGB: 6, approxDownloadGB: 0, family: .idol)
+    static let flitoFamily = Model3DModelPreset(
+        id: "flito", name: "FLiTo", repo: "", approxRAMGB: 10, approxDownloadGB: 0, family: .flito)
 
     /// The recommended model: first in the picker, and what a pane nobody has used (or whose saved model is gone) starts on.
     static let recommended = idol_8bit
 
     /// Catalog. Order matters: the picker leads with the first of the largest that fits (`MediaModelPicks.featured`).
-    static let all: [Model3DModelPreset] = [.recommended, .hunyuan3d21_8bit, .trellis2_8bit, .pixal3d_8bit]
+    static let all: [Model3DModelPreset] = [.recommended, .hunyuan3d21_8bit, .trellis2_8bit, .pixal3d_8bit, .flito_fp16]
 
     /// What the Models browser's Media tab lists for 3D: the recommended model alone.
     static let modelBrowserCatalog: [Model3DModelPreset] = [.recommended]
@@ -1704,17 +1702,20 @@ struct Model3DModelPreset: Identifiable, Hashable {
 
 /// The 3D backends behind one endpoint. They share `image` and `seed` and nothing else.
 enum Model3DFamily: Hashable {
-    case hunyuan3d, trellis2, pixal3d, idol
+    case hunyuan3d, trellis2, pixal3d, idol, flito
 
-    /// Hunyuan3D textures in a separate paint pass; TRELLIS.2 and Pixal3D always texture (Idol makes splats).
+    /// Hunyuan3D textures in a separate paint pass; TRELLIS.2 and Pixal3D always texture.
     var hasPaintStage: Bool { self == .hunyuan3d }
 
     /// TRELLIS.2 and Pixal3D read the cutout's alpha as the subject (a white background would become part of
     /// the object); Hunyuan3D composites on white itself.
     var cutoutKeepsAlpha: Bool { self == .trellis2 || self == .pixal3d }
 
-    /// Idol cuts the subject out itself (BiRefNet), so it gets the photo as it is.
-    var sendsRawPhoto: Bool { self == .idol }
+    /// Idol and FLiTo answer with a Gaussian splat, which the pane can also save as a PLY.
+    var makesSplats: Bool { self == .idol || self == .flito }
+
+    /// Idol and FLiTo cut the subject out themselves (BiRefNet), so they get the photo as it is.
+    var sendsRawPhoto: Bool { makesSplats }
 
     /// TRELLIS.2 and Pixal3D share one cascade and its request fields: resolution, faces, texture size, finish.
     var hasCascadeControls: Bool { self == .trellis2 || self == .pixal3d }
@@ -1902,6 +1903,16 @@ struct MusicModelPreset: Identifiable, Hashable {
     /// list in the instruction). Music 3 names both fields a 400. Gates the
     /// mode control AND every field it brings.
     var supportsSourceAudio: Bool { family == .acestep }
+    /// Tasks offered in the Music pane's mode picker.
+    var availableTasks: [MusicTask] {
+        switch family {
+        case .acestep: return MusicTask.allCases
+        case .acemusic: return [.text2music, .cover]
+        default: return [.text2music]
+        }
+    }
+    /// ACE-Music-V1-Flash: optional ABC score planning (`use_abc`) and symbolic ABC cover (`task: "cover"` + `abc`).
+    var supportsAceMusicScore: Bool { family == .acemusic }
 
     /// ACE-Step v1.5 XL Turbo, 8-bit — 4B-class DiT, 8-step distilled.
     /// Published converted repo (DiT+encoders, Oobleck VAE, Qwen3-Embedding
@@ -2696,10 +2707,10 @@ extension ImageModelPreset {
     }
 
     /// Runtime LoRA adapters attach to the DiT (`gen.ImageEngine.setLoras`).
-    /// Mage-Flow has no LoRA path, so a picked adapter matches 0 modules → 400.
+    /// Mage-Flow and Ming-Image have no LoRA path, so a picked adapter matches 0 modules → 400.
     var supportsLoRA: Bool {
         switch variant {
-        case .mageFlowTurbo, .mageFlowEditTurbo, .minimaxH3Image, .mingImage: return false
+        case .mageFlowTurbo, .mageFlowEditTurbo, .mingImage: return false
         default: return true
         }
     }
@@ -2908,16 +2919,12 @@ struct AudioGenRequest {
     var model: AudioModelPreset
     /// The text to speak.
     var text: String
+    var voice: String? = nil
     /// Path to a normalized 24 kHz mono WAV of the voice to clone. `nil` falls
     /// back to the model's default voice (no cloning).
     var refAudioPath: String? = nil
-    /// Transcript of the reference clip. Optional — supplying it can make voice
-    /// cloning more stable.
-    var refText: String = ""
     /// Playback speed multiplier.
     var speed: Double = 1.0
-    /// Sampling temperature — higher is more expressive/varied.
-    var temperature: Double = 0.7
     /// Keep the model resident after this generation (default off → unload).
     var keepResident: Bool = false
     /// Max-quality opt-out of the server's fast recipe ("fast": false — every
@@ -2972,6 +2979,8 @@ struct MusicGenRequest {
     /// `supportsScore`.
     var plan: MusicPlan = .full
     var score: String = ""
+    /// ACE-Music: plan an ABC score before music tokens (`use_abc: true`) on Text to music.
+    var useAbc: Bool = false
     /// Max-quality opt-out of the server's fast recipe ("fast": false — every
     /// forward dense, ~2.8x slower at 768p, "just a smidge better").
     var bestQuality: Bool = false

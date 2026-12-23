@@ -133,7 +133,9 @@ fn expectServed(comptime P: type, files: []const sdk.fixture.File, tape: []const
     // V4.1 batches its slots (`Caps.slot_state`).
     const sx = &p.xfm;
     try testing.expect(sx.ownsModuleDecodeState() and sx.moduleSpecWiring() and !sx.moduleStateSpecRollback() and !sx.supportsLayerCapture());
-    try testing.expectEqual(p.cfg.plugin.?.parsed.caps.slot_state, prefix_cache.HotPrefixCache.shouldUseInstance(&p.cfg, true, sx));
+    // Both carry an auxiliary snapshot table now, so the hot cache engages for
+    // either; only V4.1 batches its slots.
+    try testing.expect(prefix_cache.HotPrefixCache.shouldUseInstance(&p.cfg, true, sx));
     try testing.expectEqual(p.cfg.plugin.?.parsed.caps.slot_state, verdict.modelBatchable(&p.cfg));
     try testing.expectEqual(@as(usize, 0), sx.dsparkStages());
     // The hatch hands engine code the plugin's own module.
@@ -221,6 +223,52 @@ test "deepseek_v41 served: disk-disabled requests retain alternating RAM convers
         try testing.expectEqual(@as(usize, @min(i + 1, 2)), h.entry.prefix_cache.?.entries.items.len);
         // A separately initialized cold slot must choose the same first token.
         const warm_token = s.legacy_gen.?.next_token_id;
+        const cold = try h.newSlot(prompt);
+        defer cold.deinit();
+        cold.skip_prefix_cache = true;
+        try prefill_request.runPrefill(&h.sch, cold);
+        try testing.expectEqual(@as(u32, 0), cold.cached_tokens);
+        try testing.expectEqual(warm_token, cold.legacy_gen.?.next_token_id);
+        const cold_logits = try g.adopt(try p.xfm.forwardWith(&cold.legacy_gen.?.ctx, probe));
+        try testing.expect(try sameValues(&g, warm_logits, cold_logits));
+        finish_request.releasePluginSlot(cold);
+    }
+}
+
+test "deepseek_v4 served: the auxiliary table restores a repeated prompt serially (#1845)" {
+    // V4 is single-flight (no slot_state), but the auxiliary snapshot table is
+    // what the hot prefix cache needs: each finished request commits its armed
+    // boundary and the next identical prompt restores there instead of
+    // prefilling cold — the issue #1845 "disabled by scheduler" path.
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const p = try Served.open(&@import("plugin.zig").table, try fixture.v4Files(arena.allocator(), 11), "");
+    defer p.close();
+    const h = try Requests.open(p);
+    defer h.close();
+    try testing.expect(h.entry.prefix_cache.?.disk == null);
+    const a = [_]u32{ 3, 17, 42, 9, 7, 25, 1, 60 };
+    const b = [_]u32{ 5, 8, 13, 21, 34, 55, 6, 4 };
+    for ([_][]const u32{ &a, &b, &a, &b, &a, &b }, 0..) |prompt, i| {
+        var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
+        defer g.deinit();
+        const s = try h.prefill(prompt);
+        defer s.deinit();
+        try testing.expectEqual(@as(u32, if (i < 2) 0 else 7), s.cached_tokens);
+        try testing.expectEqual(@as(usize, prompt.len), s.cache.step);
+        const probe = try g.fromSlice(i32, &.{44}, &.{ 1, 1 });
+        const warm_logits = try g.adopt(try p.xfm.forwardWith(&s.legacy_gen.?.ctx, probe));
+        try ops.eval(warm_logits);
+        const warm_token = s.legacy_gen.?.next_token_id;
+        finish_request.finishSlot(&h.sch, s, "length");
+        finish_request.releasePluginSlot(s);
+        try testing.expectEqual(@as(u32, 0), s.ctx.plugin_slot);
+        try testing.expectEqual(@as(u32, 0), s.legacy_gen.?.ctx.plugin_slot);
+        try testing.expectEqual(@as(u64, 0), driver.stateBytes(&p.xfm));
+        try testing.expectEqual(@as(usize, @min(i + 1, 2)), h.entry.prefix_cache.?.entries.items.len);
+        // A separately initialized cold slot must choose the same first token.
         const cold = try h.newSlot(prompt);
         defer cold.deinit();
         cold.skip_prefix_cache = true;
@@ -330,6 +378,7 @@ const Requests = struct {
         h.sch.pending = .empty;
         h.sch.cleanup_queue = .empty;
         h.sch.offloaded = .empty;
+        h.sch.gen_queue = .empty;
         h.sch.vision_queue = .empty;
         h.sch.embed_queue = .empty;
         h.sch.cache_export_queue = .empty;
@@ -959,7 +1008,9 @@ test "deepseek_v41 served: restored state is discarded once when only cold prefi
     try testing.expect(std.mem.indexOf(u8, text, "dropped for admission; prefilling 8 tokens cold") != null);
     try testing.expectEqual(@as(u32, 0), next.cached_tokens);
     try testing.expectEqual(@as(usize, prompt.len), next.cache.step);
-    try testing.expect(Guard.calls <= 7);
+    // Billing the move is one more ask before the cold one.
+    try testing.expect(std.mem.indexOf(u8, text, "took its entry over") == null);
+    try testing.expect(Guard.calls <= 8);
     try testing.expectEqual(@as(usize, 0), h.entry.prefix_cache.?.entries.items.len);
     commit_request.commitSlotIfApplicable(&h.sch, next);
     finish_request.releasePluginSlot(next);
@@ -968,9 +1019,96 @@ test "deepseek_v41 served: restored state is discarded once when only cold prefi
     const refused = try h.newSlot(&prompt);
     defer refused.deinit();
     try testing.expectError(error.PrefillDoesNotFit, prefill_request.runPrefill(&h.sch, refused));
-    try testing.expect(Guard.calls <= 6);
+    try testing.expect(Guard.calls <= 7);
     try testing.expectEqual(@as(usize, 0), refused.cache.step);
     finish_request.releasePluginSlot(refused);
+}
+
+test "deepseek_v41 served: a restore that fits only by taking its entry over is served warm" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, try fixture.v41Files(arena.allocator(), 7), "");
+    defer p.close();
+    const h = try Requests.open(p);
+    defer h.close();
+    const prompt = [_]u32{ 3, 17, 42, 9, 7, 25, 1, 60 };
+    const first = try h.prefill(&prompt);
+    defer first.deinit();
+    commit_request.commitSlotIfApplicable(&h.sch, first);
+    finish_request.releasePluginSlot(first);
+    const cold_step = first.cache.step;
+    const Guard = struct {
+        /// Admits only a warm bill whose rows the slot owns and whose prompt fits the buffers they hold.
+        fn fits(_: *const model.ModelConfig, seq: usize, _: u32, _: KVQuantConfig, n: u64, cap: u64, donate: bool, _: bool) bool {
+            return n > 0 and donate and seq <= cap;
+        }
+    };
+    const old = scheduler.prefill_admission_fits;
+    defer scheduler.prefill_admission_fits = old;
+    scheduler.prefill_admission_fits = &Guard.fits;
+    const next = try h.prefill(&prompt);
+    defer next.deinit();
+    try testing.expectEqual(@as(u32, prompt.len - 1), next.cached_tokens);
+    try testing.expectEqual(cold_step, next.cache.step);
+    // The entry it moved is gone, so its bytes are billed once, to the slot.
+    try testing.expectEqual(@as(usize, 0), h.entry.prefix_cache.?.entries.items.len);
+    try testing.expectEqual(@as(u64, 0), h.entry.prefix_cache.?.current_kv_bytes);
+    commit_request.commitSlotIfApplicable(&h.sch, next);
+    finish_request.releasePluginSlot(next);
+}
+
+test "deepseek_v41 served: a disk restore refused for admission never takes another request's entry over" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const p = try Served.open(&@import("../deepseek_v41/plugin.zig").table, try fixture.v41Files(arena.allocator(), 7), "");
+    defer p.close();
+    const h = try Requests.open(p);
+    defer h.close();
+    try h.attachDisk(p);
+    const prompt = diskPrompt();
+    _ = try h.seedDisk(&prompt);
+    const hc = h.entry.prefix_cache.?;
+    // Another conversation of the same length, written to disk and still in RAM.
+    var other: [513]u32 = undefined;
+    for (&other, 0..) |*id, i| id.* = @intCast(5 + i % 70);
+    // Extended by a few rows from a shorter turn, so its buffers hold room past the prompt.
+    for ([_][]const u32{ other[0..505], &other }) |turn| {
+        const seed = try h.prefill(turn);
+        defer seed.deinit();
+        commit_request.commitSlotIfApplicable(&h.sch, seed);
+        finish_request.releasePluginSlot(seed);
+        try h.finishDisk();
+    }
+    // A RAM restore of it that never commits leaves its restore marker behind.
+    const visit = try h.prefill(&other);
+    defer visit.deinit();
+    try testing.expectEqual(@as(u32, 512), visit.cached_tokens);
+    finish_request.releasePluginSlot(visit);
+    try testing.expect(hc.restoredModuleCapacity(prefix_cache.ModuleBinding.init(&p.xfm).?, 512) != null);
+    const Guard = struct {
+        /// Refuses only a shared warm bill, as the reported turn's was.
+        fn fits(_: *const model.ModelConfig, _: usize, _: u32, _: KVQuantConfig, n: u64, _: u64, donate: bool, _: bool) bool {
+            return n == 0 or donate;
+        }
+    };
+    const old = scheduler.prefill_admission_fits;
+    defer scheduler.prefill_admission_fits = old;
+    scheduler.prefill_admission_fits = &Guard.fits;
+    var root_buf: [512]u8 = undefined;
+    var log_buf: [600]u8 = undefined;
+    const root = root_buf[0..try p.tmp.dir.realPath(h.sch.io, &root_buf)];
+    try log.openFile(try std.fmt.bufPrint(&log_buf, "{s}/move.log", .{root}), 0);
+    defer log.closeFile();
+    const next = try h.prefill(&prompt);
+    defer next.deinit();
+    const text = try p.tmp.dir.readFileAlloc(testing.io, "move.log", testing.allocator, .limited(1 << 16));
+    defer testing.allocator.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "source=disk") != null);
+    try testing.expect(std.mem.indexOf(u8, text, "took its entry over") == null);
+    try testing.expectEqual(@as(u32, 0), next.cached_tokens);
+    finish_request.releasePluginSlot(next);
 }
 
 test "deepseek_v41 served: two models retain separate histories even with a foreign current-cache view" {
@@ -1102,9 +1240,9 @@ fn sameValues(g: *ops.Graph, x: Array, y: Array) !bool {
 }
 
 /// DSpark rounds through the generator (the fixture's peaked head makes drafts agree: rounds accept none, some and
-/// all) on `machine`: each round's tokens, accepted drafts, next token and position equal the tape; at least
-/// `min_accepted` drafts accepted over the run. The greedy tapes are the legacy shell's. The seeded-sampling tapes
-/// come from the served path: the Gumbel-Max verify draws differently from the legacy CPU acceptance chain.
+/// all) on `machine`: each round's tokens, accepted drafts, next token and position equal the legacy shell's (the
+/// tape); at least `min_accepted` drafts accepted over the run. Seeded DeepSeek rounds keep the legacy categorical
+/// draw chain (`stochasticVerdict` skips the Gumbel-Max kernel for them), so the seeded tapes are the legacy shell's too.
 fn expectDspark(comptime P: type, machine: std.Io, files: []const sdk.fixture.File, sampling: SamplingParams, min_accepted: u64, tape: []const u8) !void {
     if (mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
@@ -1423,14 +1561,14 @@ test "deepseek_v41 served: a slot's greedy DSpark group rounds emit the same tok
 
 test "deepseek_v4 served: mlx-community's withdrawn preview pack is refused by the legacy parse and, at load, by name" {
     const preview = @embedFile("fixtures/real/mlx-community_DeepSeek-V4-Flash-4bit.json");
-    try testing.expectError(error.UnsupportedDsv4Config, model.parseConfigFromJson(testing.allocator, preview));
+    try @import("../../sdk/testing/expect.zig").expectError(error.UnsupportedDsv4Config, model.parseConfigFromJson(testing.allocator, preview));
     const io = std.Io.Threaded.global_single_threaded.io();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = preview });
     var buf: [512]u8 = undefined;
     const dir = buf[0..try tmp.dir.realPath(io, &buf)];
-    try testing.expectError(error.PluginDeclinedNoLegacy, model.parseConfig(io, testing.allocator, dir));
+    try @import("../../sdk/testing/expect.zig").expectError(error.PluginDeclinedNoLegacy, model.parseConfig(io, testing.allocator, dir));
 }
 
 

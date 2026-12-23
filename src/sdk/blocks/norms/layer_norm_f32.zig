@@ -1,14 +1,22 @@
-//! LayerNorm over the last axis computed by hand in f32 (mean, centred square mean, + eps,
-//! rsqrt), optional affine in f32, cast to `out`. FLUX.2's `layerNormNA` (out bf16) and
-//! mage_flow's `layerNormLast` (out = the input dtype). `mlx_fast_layer_norm` with null or
-//! all-ones weights (qwen_image, ltx, trellis2) is a different kernel and stays separate.
+//! LayerNorm helpers over the last axis:
+//! - `layerNormF32`: manual f32 math (mean, centred square mean, + eps, rsqrt), optional affine in f32,
+//!   cast to `out`. Used by FLUX.2 (`layerNormNA`, out bf16) and mage_flow (`layerNormLast`, out = input dtype).
+//! - `layerNorm32`: Scope wrapper around `mlx_fast_layer_norm` (f32 statistics, optional affine weights
+//!   when `ctx != null`, returns `x`'s dtype when `w`/`b` match `x`'s dtype or `ctx == null`).
 
 const std = @import("std");
 const ops = @import("../../../mlx/ops.zig");
+const scope_mod = @import("../../../mlx/scope.zig");
 
 const Graph = ops.Graph;
 const Array = ops.Array;
 const Dtype = ops.Dtype;
+
+/// `mlx_fast_layer_norm` with optional affine weights (`ctx == null` disables them):
+/// statistics in f32 whatever `x`'s dtype; returns `x`'s dtype when `w`/`b` match `x`'s dtype or are null.
+pub fn layerNorm32(sc: *scope_mod.Scope, x: Array, w: Array, b: Array, eps: f32) !Array {
+    return sc.layerNorm(x, w, b, eps);
+}
 
 pub fn layerNormF32(parent: *Graph, x: Array, w: ?Array, b: ?Array, eps: f32, out: Dtype) !Array {
     var g = parent.scope();
@@ -114,4 +122,23 @@ test "media blocks: layerNormF32 is bit-equal to flux layerNormNA and mage_flow 
         try ops.expectBitEqual(try layerNormF32(&g, x, w, null, 1e-5, dt), try kit.own(&g, try mageLayerNormLast(x, w, null, 1e-5, s)));
         try ops.expectBitEqual(try layerNormF32(&g, x, w, b, 1e-5, dt), try kit.own(&g, try mageLayerNormLast(x, w, b, 1e-5, s)));
     }
+}
+
+test "media blocks: layerNorm32 normalizes with and without affine weights" {
+    const s = kit.cpu();
+    var sc = scope_mod.Scope.init(testing.allocator, s);
+    defer sc.deinit();
+    const x = try sc.fromF32(&.{ 1.0, 2.0, 3.0, 4.0 }, &.{ 1, 4 });
+    const null_a = Array{ .ctx = null };
+    const y_na = try layerNorm32(&sc, x, null_a, null_a, 1e-5);
+    const w = try sc.fromF32(&.{ 2.0, 2.0, 2.0, 2.0 }, &.{4});
+    const b = try sc.fromF32(&.{ 1.0, 1.0, 1.0, 1.0 }, &.{4});
+    const y_aff = try layerNorm32(&sc, x, w, b, 1e-5);
+    try mlx.check(mlx.mlx_array_eval(y_na));
+    try mlx.check(mlx.mlx_array_eval(y_aff));
+    const d_na = mlx.mlx_array_data_float32(y_na) orelse return error.NoData;
+    const d_aff = mlx.mlx_array_data_float32(y_aff) orelse return error.NoData;
+    try testing.expectApproxEqAbs(@as(f32, -1.341635), d_na[0], 1e-4);
+    try testing.expectApproxEqAbs(@as(f32, 1.341635), d_na[3], 1e-4);
+    for (0..4) |i| try testing.expectApproxEqAbs(d_na[i] * 2.0 + 1.0, d_aff[i], 1e-4);
 }

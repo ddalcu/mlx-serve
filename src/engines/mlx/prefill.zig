@@ -43,6 +43,7 @@ const Slot = @import("slot.zig").Slot;
 const dflashGateMinimum = @import("spec/dflash_gate.zig").dflashGateMinimum;
 const specInitWiring = @import("spec/wiring.zig").specInitWiring;
 const publishLiveKvResidency = @import("step.zig").publishLiveKvResidency;
+const finish_mod = @import("finish.zig");
 const scheduler_mod = @import("scheduler.zig");
 const intree = @import("plugin/intree.zig");
 
@@ -60,6 +61,8 @@ fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, n: us
 
 fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding) !usize {
     const id = plugin_settle.slotId(slot.model.transformer.?.plugin.?, &slot.ctx);
+    // Only a RAM restore names its entry; a disk restore or a miss must not inherit the previous request's.
+    if (slot.prefix_cache) |hc| hc.last_restored_used = null;
     var selected = modulePromptMatch(slot, binding, true);
     var n = if (selected) |match| restoreModuleMatch(sch, slot, binding, match, id) else 0;
     // The plugin holds no such cut: what an entry restores whole.
@@ -270,7 +273,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // Resident MTP head for lazy fallback inside DFlashPol when both are loaded.
     // Gated on M5 NAX (measured silicon) so non-NAX default behaviour stays unchanged;
     // no MTP prefill runs up front (mtp_cache initializes lazily only if DFlash falls back).
-    const dflash_policy_on = use_dflash and generate_mod.Generator.dflashPolicyFor(slot.model.config.?);
+    const dflash_policy_on = use_dflash and generate_mod.Generator.dflashPolicyFor(slot.model.config.?, slot.dflash.?.config.isDflash2());
     const dflash_mtp_standby = dflash_policy_on and transformer_mod.verifyQmmNaxAvailable() and slot.dflash != null and slot.mtp != null and slot.dflash.?.lilicorr == null and slot.dflash.?.markov == null;
     const use_pld = wiring.use_pld;
     const dsv4_spec_intent = wiring.native_intent;
@@ -294,6 +297,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     var hot_matched: u32 = 0;
     // Are the restored rows the slot's own? A RAM checkout or a disk restore both credit them.
     var hot_checked_out: bool = false;
+    // Past 0, the restored module state took its entry over and holds this many tokens before it regrows.
+    var moved_capacity: u64 = 0;
     // The DFlash assistant's context rides the prefix cache: a restore
     // forwards no trunk layers, so without it the assistant starts every
     // reused turn blind and drafts against nothing. Measured on Muse 4-bit,
@@ -508,6 +513,20 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 // What the allocator returned, not what the cache was billed for.
                 evicted_live_bytes = report.bytes;
                 fits = report.admitted;
+                // A shared module restore is billed a whole second copy; taking its entry over moves it instead.
+                // Billed before the entry goes (the pass above left nothing else to evict): while the slot shares
+                // it, dropping it frees nothing.
+                if (!fits and hot_matched > 0) if (module_binding) |binding| if (slot.prefix_cache.?.restoredModuleCapacity(binding, hot_matched)) |cap| if (cap >= slot.full_prompt.len) {
+                    probe.warm_capacity = cap;
+                    probe.warm_will_donate = true;
+                    fits = Probe.call(&probe);
+                    if (fits) fits = slot.prefix_cache.?.moveRestoredModule(binding, hot_matched);
+                    if (fits) {
+                        log.info("[hot-cache] module restore of {d} tokens took its entry over for admission (capacity {d})\n", .{ hot_matched, cap });
+                        moved_capacity = cap;
+                        publishHotCacheResidency(sch);
+                    }
+                };
                 if (!fits and hot_matched > 0) if (module_binding) |binding| {
                     log.info("[hot-cache] module restore of {d} tokens dropped for admission; prefilling {d} tokens cold\n", .{ hot_matched, slot.full_prompt.len });
                     // The live state pins the buffers it shares with its entry. Drop it once.
@@ -558,8 +577,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             slot.max_tokens,
             slot.cache.config,
             hot_matched,
-            if (will_split) @max(slot.cache.residentCapacityTokens(), slot.full_prompt.len) else slot.cache.residentCapacityTokens(),
-            hot_checked_out or will_split,
+            if (moved_capacity > 0) moved_capacity else if (will_split) @max(slot.cache.residentCapacityTokens(), slot.full_prompt.len) else slot.cache.residentCapacityTokens(),
+            moved_capacity > 0 or hot_checked_out or will_split,
             slot.enable_mtp,
         );
         const decision = postEvictionPrefillChunk(admitted_prefill_chunk, reasked);
@@ -607,6 +626,14 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // Everything above can still refuse and `releaseCheckout` then hands the entry back whole;
     // nothing between here and `initWithOptions` may fail.
     if (slot.prefix_cache) |hc| hc.donateCheckout(@intFromPtr(slot));
+    // Seed the progress cell: time_ms starts HERE (queue wait and tokenization
+    // excluded, llama.cpp semantics); counts before start_ns, release-ordered.
+    if (slot.progress) |pc| {
+        pc.total.store(@intCast(hot_matched + prefill_tokens.len), .release);
+        pc.cached.store(@intCast(hot_matched), .release);
+        pc.processed.store(@intCast(hot_matched), .release);
+        pc.start_ns.store(@intCast(std.Io.Timestamp.now(slot.io, .boot).nanoseconds), .release);
+    }
     const graphs_were = mlx.setCudaGraphs(mlx.prefillKeepsCudaGraphs());
     defer _ = mlx.setCudaGraphs(graphs_were);
     var gen = Generator.initWithOptions(
@@ -626,7 +653,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             .drafter_block_size = slot.drafter_block_size,
             .dflash_enabled = use_dflash,
             .dflash = if (use_dflash) slot.dflash else null,
-            .dflash_policy = use_dflash and generate_mod.Generator.dflashPolicyFor(slot.model.config.?),
+            .dflash_policy = use_dflash and generate_mod.Generator.dflashPolicyFor(slot.model.config.?, slot.dflash.?.config.isDflash2()),
             // The dflash-resolved block rides the shared drafter_block_size.
             .dflash_block_size = slot.drafter_block_size,
             // Use the resolved thinking mode and normalize the M5/block-16
@@ -677,6 +704,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             .cancelled_checkpoint_sink = &slot.cancelled_prefill,
             .prefill_progress = if (publish_progress) &sch.inflight_prefill_tokens else null,
             .prefill_expected = if (publish_progress) &sch.inflight_prefill_expected else null,
+            .progress_cell = slot.progress,
             .interleave_hook = .{ .ctx = &interleave_ctx, .call = interleaveDecodeTickCb },
             .prefill_rows = @import("batched/prefill_rows.zig").forSlot(slot),
             .write_through_hook = if (writeThroughArmed(slot, prefill_tokens.len))
@@ -709,8 +737,12 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     slot.legacy_gen = gen;
     // The last chunks' transient is freed AFTER the loop's own per-chunk clear, so it
     // parks in MLX's pool up to the cap and the first decode tick allocates on top of
-    // it. Returned once here, at the handover — long-context gate only.
-    if (slot.legacy_gen) |*g| g.clearPoolBeforeDecode();
+    // it. Returned once here at the handover of a long prefill when no batch is decoding.
+    if (slot.legacy_gen) |*g| {
+        if (finish_mod.returnsPoolBeforeDecode(sch, slot.model.transformer, g.prompt_tokens)) {
+            g.clearPoolBeforeDecode();
+        }
+    }
     // The conn thread's `cached_tokens` counted against `xfm.cache` (legacy
     // global cache) which the slot doesn't use. The slot's `cached_tokens`
     // is the hot-cache match (or 0 if the hot cache missed / isn't

@@ -9,7 +9,6 @@ const abi = @import("../../abi/plugin.zig");
 const sdk = @import("../../sdk/root.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const dsv41 = @import("deepseek_v41.zig");
-const vision = @import("vision.zig");
 const media = @import("media.zig");
 const bill_mod = @import("bill.zig");
 const fixture = @import("../deepseek_v4/fixture.zig");
@@ -89,9 +88,7 @@ pub const Model = struct {
     weights: Weights,
     mdl: *dsv41.Dsv41Model,
     flash_mode: flash_attn.Mode = .off,
-    tower: ?vision.Dsv41Vision,
-    /// the pack whose vision tower the media hook reads for each image (`tower`
-    /// then null).
+    /// The pack whose vision tower the media hook reads for each image.
     vision_dir: ?[:0]u8,
     caps: abi.Caps,
     s: mlx.mlx_stream,
@@ -410,7 +407,6 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream) !*Model {
     errdefer closeBank(m);
     m.vision_dir = if (lazy_tower) try gpa.dupeSentinel(u8, ctx.model_dir.slice(), 0) else null;
     errdefer if (m.vision_dir) |d| gpa.free(d);
-    m.tower = if (c.dsv41_vision and taken == null and !lazy_tower) try vision.Dsv41Vision.init(gpa, m.cfg, &m.weights) else null;
     if (lazy_tower) std.log.info("deepseek_v41: the vision tower is read from the pack for each image, not resident", .{});
     return m;
 }
@@ -486,7 +482,7 @@ fn openPackBank(m: *Model, dir: []const u8, ask: BankAsk, settings_json: []const
     if (comptime !streamed.built) return error.StreamedWeightsUnsupported;
     const rows = (streamed.Setting.parse(settings_json) orelse return error.StreamedWeightsUnsupported).slotRows(m.cfg.num_experts);
     _ = mlx.mlx_synchronize(m.s);
-    var st = try streamed.Streamed.openPack(gpa, dir, m.s, rows);
+    var st = try streamed.Streamed.openPack(gpa, dir, m.s, rows, false);
     errdefer st.close();
     m.bank = .{ .pack = st };
     m.bank_context = packBankContext(ask);
@@ -536,7 +532,6 @@ fn ctxSetting(settings_json: []const u8) ?u64 {
 fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
     closeBank(m);
-    if (m.tower) |*t| t.deinit();
     if (m.vision_dir) |d| gpa.free(d);
     var it = m.parked.valueIterator();
     while (it.next()) |k| k.deinit();
@@ -554,6 +549,9 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     if (f.capture_layers.len > 0) return Verdict.refuse(.unsupported, "deepseek_v41: no layer capture");
     // Before any forward: a position-0 run would reset the live state for rows nobody reads.
     if (f.want_hidden) return Verdict.refuse(.unsupported, "deepseek_v41: no hidden-state output (embeddings)");
+    // The armed vector steers only a `+glp` request's forward.
+    m.mdl.glp_on = f.steered();
+    defer m.mdl.glp_on = false;
     if (f.mode == .batched_rows) return forwardBatched(m, f, out);
     if (f.slots.len > 1 or f.rows == 0) return Verdict.refuse(.unsupported, "deepseek_v41: one slot's rows at a time");
     var spec: ?ablation.Spec = null;
@@ -606,13 +604,13 @@ fn variantRefused() Verdict {
 /// where the module runs no batch (a Thunderbolt pair, a streamed bank, an open verify, a slot starting at 0).
 fn forwardBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) Verdict {
     const n = f.slots.len;
-    if (n == 0 or n > max_batch or f.rows != 1 or f.tokens.len != n or f.logits == .all_rows or f.want_hidden)
+    if (n == 0 or n > MAX_BATCH_ROWS or f.rows != 1 or f.tokens.len != n or f.logits == .all_rows or f.want_hidden)
         return Verdict.refuse(.unsupported, "deepseek_v41: a batch is one host token per slot");
-    var specs: [max_batch]?ablation.Spec = undefined;
+    var specs: [MAX_BATCH_ROWS]?ablation.Spec = undefined;
     for (&specs) |*sp| sp.* = null;
     for (specs[0..n], 0..) |*spec, k| if (slotAblation(m, f, k, spec)) |refused| return refused;
-    var states: [max_batch]*dsv41.State = undefined;
-    var gens: [max_batch]u64 = undefined;
+    var states: [MAX_BATCH_ROWS]*dsv41.State = undefined;
+    var gens: [MAX_BATCH_ROWS]u64 = undefined;
     var alone = m.mdl.pair != null or m.mdl.streamed != null or (m.mdl.stream_tap != null and (m.tap_mode.capturesDecode() or m.probe != null));
     for (f.slots.slice(), 0..) |slot, k| {
         if (f.positions.len == n and f.positions.slice()[k] == 0) {
@@ -627,15 +625,40 @@ fn forwardBatched(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) Verdic
         if (states[k].verify != null) alone = true;
     }
     for (f.tokens.slice()) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "deepseek_v41: token id past the vocabulary");
-    var chunks: [max_batch][]const u32 = undefined;
+    var chunks: [MAX_BATCH_ROWS][]const u32 = undefined;
     for (chunks[0..n], f.tokens.slice()) |*ch, *t| ch.* = t[0..1];
     if (!alone) for (states[0..n], specs[0..n]) |st, spec| ablation.stateArm(st, spec, m.cfg.hidden_size, m.s) catch return Verdict.refuse(.failed, "deepseek_v41: the ablation could not be armed");
-    const logits = if (alone) eachAlone(m, f, specs[0..n]) else dsv41.extendBatched(m.mdl, gpa, states[0..n], gens[0..n], chunks[0..n], false);
+    const logits = if (alone) eachAlone(m, f, specs[0..n]) else extendWindows(m, states[0..n], gens[0..n], chunks[0..n]);
     out.logits = .{ .ctx = (logits catch return Verdict.refuse(.failed, "deepseek_v41: the batched forward failed")).ctx };
     return .ok;
 }
 
-const max_batch = 16;
+const MAX_BATCH_ROWS = @import("../../sdk/bases/run.zig").MAX_BATCH_ROWS;
+/// The widest launch of the batched kernels; a wider group of the engine's runs in windows of it.
+const max_batch = dsv41.region_rows;
+
+fn extendWindows(m: *Model, states: []const *dsv41.State, gens: []const u64, chunks: []const []const u32) !mlx.mlx_array {
+    var parts: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
+    var done: usize = 0;
+    defer for (parts[0..done]) |part| {
+        _ = mlx.mlx_array_free(part);
+    };
+    var at: usize = 0;
+    while (at < states.len) : (at += max_batch) {
+        const end = @min(at + max_batch, states.len);
+        parts[done] = try dsv41.extendBatched(m.mdl, gpa, states[at..end], gens[at..end], chunks[at..end], false);
+        done += 1;
+    }
+    return stackRows(m, parts[0..done]);
+}
+
+fn stackRows(m: *Model, parts: []const mlx.mlx_array) !mlx.mlx_array {
+    var o = mlx.mlx_array_new();
+    const v = mlx.mlx_vector_array_new_data(parts.ptr, parts.len);
+    defer _ = mlx.mlx_vector_array_free(v);
+    try mlx.check(mlx.mlx_concatenate_axis(&o, v, 0, m.s));
+    return o;
+}
 
 /// `slot`'s live state and its identity: the module's own when the slot owns it, else the one parked for it.
 fn stateOf(m: *Model, slot: u32) ?struct { st: *dsv41.State, gen: u64 } {
@@ -660,7 +683,7 @@ pub fn slotStates(mp: *anyopaque, slots: []const u32, states: []*dsv41.State, ge
 
 /// `forwardBatched`'s rows one slot at a time, as each slot's own decode step under its own ablation (`specs`).
 fn eachAlone(m: *Model, f: *const abi.Forward, specs: []const ?ablation.Spec) !mlx.mlx_array {
-    var rows: [max_batch]mlx.mlx_array = undefined;
+    var rows: [MAX_BATCH_ROWS]mlx.mlx_array = undefined;
     var done: usize = 0;
     defer for (rows[0..done]) |r| {
         _ = mlx.mlx_array_free(r);
@@ -672,11 +695,7 @@ fn eachAlone(m: *Model, f: *const abi.Forward, specs: []const ?ablation.Spec) !m
         rows[done] = try run(m, &.{t}, pos, .last_row, null, .{ .ctx = null }, specs[k], cap, .decode);
         done += 1;
     }
-    var o = mlx.mlx_array_new();
-    const v = mlx.mlx_vector_array_new_data(&rows, done);
-    defer _ = mlx.mlx_vector_array_free(v);
-    try mlx.check(mlx.mlx_concatenate_axis(&o, v, 0, m.s));
-    return o;
+    return stackRows(m, rows[0..done]);
 }
 
 /// The legacy seam's arms: position 0 starts a request (a resumed one arrives past 0); a decode token stays on the
@@ -879,11 +898,12 @@ fn snapOf(handle: abi.Handle) ?*dsv41.Snap {
     return @ptrCast(@alignCast(handle));
 }
 
-fn auxDescribe(_: *anyopaque, handle: abi.Handle, out: *abi.AuxSnapshotInfo) callconv(.c) Verdict {
+fn auxDescribe(mp: *anyopaque, handle: abi.Handle, out: *abi.AuxSnapshotInfo) callconv(.c) Verdict {
     const sn = snapOf(handle) orelse return Verdict.refuse(.unsupported, "deepseek_v41: no snapshot to describe");
     if (out.size < @sizeOf(abi.AuxSnapshotInfo)) return Verdict.refuse(.unsupported, "deepseek_v41: snapshot metadata is too short");
     if (sn.n != sn.ids.len) return Verdict.refuse(.failed, "deepseek_v41: snapshot boundary differs from its ids");
-    out.* = .{ .n = sn.n, .ids = .of(sn.ids), .prefix_key = sn.vision_key };
+    const m: *Model = @ptrCast(@alignCast(mp));
+    out.* = .{ .n = sn.n, .ids = .of(sn.ids), .prefix_key = sn.vision_key, .capacity = sn.capacity(m.mdl) };
     return .ok;
 }
 

@@ -38,6 +38,7 @@ enum ActiveAgentVoice {
             switch agent {
             case .system:
                 return nil
+            case .phonon: return .phonon
             case .kokoro(let v):
                 let name = v.trimmingCharacters(in: .whitespaces)
                 if !name.isEmpty { return .kokoro(voice: name) }
@@ -53,6 +54,7 @@ enum ActiveAgentVoice {
         switch options.voiceEngine {
         case .system:
             return nil
+        case .phonon: return .phonon
         case .kokoro:
             let v = options.kokoroVoice.trimmingCharacters(in: .whitespaces)
             return .kokoro(voice: v.isEmpty ? "af_heart" : v)

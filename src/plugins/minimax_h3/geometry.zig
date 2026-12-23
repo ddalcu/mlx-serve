@@ -6,8 +6,9 @@ const env = @import("../../env.zig");
 const pool_rule = @import("../../sdk/media/pool.zig");
 
 pub const FPS: u32 = 24;
-/// A request's canvas side and `num_frames` when it names none.
-pub const DEFAULT_SIDE: u32 = 256;
+/// A request's canvas when it names none: the trained 1344x768 (the largest
+/// landscape under the 768x1344 area cap).
+pub const DEFAULT_CANVAS: Canvas = .{ .w = 1344, .h = 768 };
 pub const DEFAULT_FRAMES: u32 = 56;
 pub const AUDIO_LATENT_FPS: u32 = 40;
 /// Spatial compression: VAE 16x, then the DiT's 2x2 patch → 32x effective.
@@ -71,6 +72,82 @@ pub fn temporalShape(length: u32) TemporalShape {
         .latent_t = videoLatentT(frame_count),
         .audio_t = @intFromFloat(audio_t),
     };
+}
+
+pub const CANVAS_MULTIPLE: u32 = 32;
+pub const BASE_SHORT_EDGE: u32 = 768;
+pub const MAX_PIXELS: u32 = 768 * 1344;
+pub const MAX_REF_IMAGES: usize = 9;
+pub const MAX_REF_VIDEOS: usize = 3;
+pub const MAX_REF_AUDIOS: usize = 3;
+pub const MAX_REF_TOTAL: usize = 12;
+pub const MIN_REF_VIDEO_FRAMES: u32 = 5;
+
+pub const Canvas = struct { w: u32, h: u32 };
+
+/// Spatial DiT tokens per video frame on an aligned `(width, height)` canvas.
+pub fn gridRows(width: u32, height: u32) u64 {
+    return @as(u64, height / (VAE_SPATIAL * PATCH_H)) * @as(u64, width / (VAE_SPATIAL * PATCH_W));
+}
+
+/// Snap DOWN to the model's `17k + 5` ladder (0 below the 5-frame floor).
+pub fn alignRefFrameCount(n: u32) u32 {
+    if (n < 5) return 0;
+    var v = n;
+    while (v % 17 != 5) v -= 1;
+    return v;
+}
+
+/// Continuation clip frames carried from window `w` to `w + 1` in REF2VA chains:
+/// 5 on 5-frame runs, 22 (one 17k+5 rung) on longer runs so tail latent slicing stays aligned.
+pub fn chainTailFrames(window_frames: u32) u32 {
+    return @max(alignRefFrameCount(@min(window_frames, 22)), MIN_REF_VIDEO_FRAMES);
+}
+
+/// Python half-to-even rounding for non-negative inputs so 32-px snapping matches `nom_w / 32 = .5`.
+pub fn roundHalfEven(x: f64) f64 {
+    const fl = @floor(x);
+    const frac = x - fl;
+    if (frac > 0.5) return fl + 1;
+    if (frac < 0.5) return fl;
+    return if (@mod(fl, 2.0) == 0.0) fl else fl + 1;
+}
+
+pub fn snap32(v: f64) u32 {
+    const m: f64 = @floatFromInt(CANVAS_MULTIPLE);
+    const r = roundHalfEven(v / m) * m;
+    return @max(CANVAS_MULTIPLE, @as(u32, @intFromFloat(r)));
+}
+
+/// 768-short-edge canvas under the 768*1344 area cap, each axis rounded to 32.
+pub fn adaptCanvas(w: u32, h: u32) Canvas {
+    const fw: f64 = @floatFromInt(w);
+    const fh: f64 = @floatFromInt(h);
+    const ratio = fw / fh;
+    const base: f64 = @floatFromInt(BASE_SHORT_EDGE);
+    var nom_w: f64 = if (ratio >= 1.0) base * ratio else base;
+    var nom_h: f64 = if (ratio >= 1.0) base else base / ratio;
+
+    const cap: f64 = @floatFromInt(MAX_PIXELS);
+    if (nom_w * nom_h > cap) {
+        const s = @sqrt(cap / (nom_w * nom_h));
+        nom_w *= s;
+        nom_h *= s;
+    }
+    const m: f64 = @floatFromInt(CANVAS_MULTIPLE);
+    return .{
+        .w = @max(CANVAS_MULTIPLE, @as(u32, @intFromFloat(roundHalfEven(nom_w / m) * m))),
+        .h = @max(CANVAS_MULTIPLE, @as(u32, @intFromFloat(roundHalfEven(nom_h / m) * m))),
+    };
+}
+
+/// Reference video canvas: caps down past 768*1344 via `adaptCanvas`, never upscales smaller inputs.
+pub fn refVideoCanvas(w: u32, h: u32) Canvas {
+    const c = adaptCanvas(w, h);
+    if (w * h < c.w * c.h) {
+        return .{ .w = snap32(@floatFromInt(w)), .h = snap32(@floatFromInt(h)) };
+    }
+    return c;
 }
 
 pub const Config = struct {
@@ -245,4 +322,15 @@ test "h3 encode lift: twice the tile pass where the headroom holds it, less wher
     try std.testing.expectEqual(2 * encodePassBytes(), encodeLiftBytes(36 * GB, 200 * GB));
     try std.testing.expectEqual(5 * GB, encodeLiftBytes(36 * GB, 5 * GB));
     try std.testing.expectEqual(@as(u64, 0), encodeLiftBytes(16 * GB, 200 * GB));
+}
+
+test "h3 geometry: chainTailFrames and refVideoCanvas keep ladder and area invariants" {
+    try std.testing.expectEqual(@as(u32, 5), chainTailFrames(5));
+    try std.testing.expectEqual(@as(u32, 22), chainTailFrames(22));
+    try std.testing.expectEqual(@as(u32, 22), chainTailFrames(56));
+    try std.testing.expectEqual(@as(u32, 22), chainTailFrames(124));
+    try std.testing.expectEqual(Canvas{ .w = 64, .h = 64 }, refVideoCanvas(64, 64));
+    try std.testing.expectEqual(Canvas{ .w = 960, .h = 544 }, refVideoCanvas(960, 544));
+    const large = refVideoCanvas(1280, 1024);
+    try std.testing.expect(large.w * large.h <= MAX_PIXELS);
 }

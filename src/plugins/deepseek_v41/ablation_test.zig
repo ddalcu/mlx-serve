@@ -3,7 +3,7 @@
 //! records and file header; and the plugin's forward on the fixture pack, where an ablated prompt, decode step and
 //! DSpark draft leave the stream nothing along the direction at any layer (a layered profile only at the writes its
 //! sites name and its rows reach), a strength of 0 changes no bit, and a batched tick runs each slot as its own
-//! decode step.
+//! decode step. An armed GLP vector steers only a `+glp` forward.
 
 const std = @import("std");
 const abi = @import("../../abi/plugin.zig");
@@ -14,6 +14,7 @@ const v41 = @import("plugin.zig");
 const sdk = @import("../../sdk/root.zig");
 const request = @import("../../sdk/request/ablation.zig");
 const fixture = @import("../deepseek_v4/fixture.zig");
+const glp_mod = @import("../../sdk/weights/glp.zig");
 
 /// The plugin's table over the tiny fixture pack, without the proof tape. The shared harness in
 /// `../deepseek_v4/proof_test.zig` pulls `engines/mlx/plugin/tape.zig`, which would leave this plugin's unit closure;
@@ -957,6 +958,55 @@ test "deepseek_v41 ablation forward: a table at strength 0 runs the prompt and i
     const got_step = try forwardUnder(zero, .decode, &.{1}, &.{44}, &.{pos}, &table.abl);
     defer testing.allocator.free(got_step);
     try testing.expectEqualSlices(f32, want_step, got_step);
+}
+
+/// The plugin's logits for slot `slot`'s `toks` at `pos`, as a `+glp` request's forward when `steer`.
+fn glpForward(t: *Twin, mode: abi.Mode, slot: u32, toks: []const u32, pos: u32, steer: bool) ![]f32 {
+    var out: abi.ForwardOut = .{};
+    const v = v41.table.forward(t.m, &.{ .mode = mode, .rows = @intCast(toks.len), .tokens = .of(toks), .slots = .of(&.{slot}), .positions = .of(&.{pos}), .prefill = mode == .prefill, .glp = steer }, &out);
+    if (!v.isOk()) {
+        std.debug.print("forward: {s}\n", .{v.why.slice()});
+        return error.PluginForward;
+    }
+    const l: A = .{ .ctx = out.logits.ctx };
+    defer _ = mlx.mlx_array_free(l);
+    return dsv41.hostF32(l);
+}
+
+test "deepseek_v41 glp forward: an armed vector steers a +glp request's prompt and decode, and leaves a plain request's bit for bit" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try fixture.v41Files(arena.allocator(), 7);
+    const stock = try Twin.open(files, "");
+    defer stock.close();
+    const armed = try Twin.open(files, "");
+    defer armed.close();
+    const m: *v41.Model = @ptrCast(@alignCast(armed.m));
+    const width = m.cfg.hidden_size;
+    const layers = [_]u32{ 1, 3, 5 };
+    const dirs = try arena.allocator().alloc(f32, layers.len * width);
+    @memset(dirs, 0);
+    for (0..layers.len) |i| dirs[i * width + col + i] = 1;
+    const v: glp_mod.Vector = .{ .width = width, .layers = &layers, .directions = dirs, .alpha_default = 1, .name = "t", .hook = .hc_fold_pre_engram };
+    try dsv41.glp.arm(m.mdl, .{ .vector = &v, .alpha = 1 });
+    const pos: u32 = short_prompt.len;
+    const want = try glpForward(stock, .prefill, 1, &short_prompt, 0, false);
+    defer testing.allocator.free(want);
+    const want_step = try glpForward(stock, .decode, 1, &.{44}, pos, false);
+    defer testing.allocator.free(want_step);
+    // Steered first: a plain request after it must find nothing of the vector left behind.
+    const steered = try glpForward(armed, .prefill, 2, &short_prompt, 0, true);
+    defer testing.allocator.free(steered);
+    const steered_step = try glpForward(armed, .decode, 2, &.{44}, pos, true);
+    defer testing.allocator.free(steered_step);
+    try testing.expect(maxAbsDiff(want, steered) > 0 and maxAbsDiff(want_step, steered_step) > 0);
+    const plain = try glpForward(armed, .prefill, 1, &short_prompt, 0, false);
+    defer testing.allocator.free(plain);
+    const plain_step = try glpForward(armed, .decode, 1, &.{44}, pos, false);
+    defer testing.allocator.free(plain_step);
+    try testing.expectEqualSlices(f32, want, plain);
+    try testing.expectEqualSlices(f32, want_step, plain_step);
 }
 
 test "deepseek_v41 ablation forward: a decode step at strength 1 leaves the stream nothing along r at any layer (the region path at one row)" {

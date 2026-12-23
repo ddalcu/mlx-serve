@@ -15,6 +15,7 @@ const parseTokenIds = @import("completions.zig").parseTokenIds;
 const sendResponse = @import("../http/respond.zig").sendResponse;
 const sendErrorResponse = @import("../http/errors.zig").sendErrorResponse;
 const jsonEscape = @import("format.zig").jsonEscape;
+const utf8TrailingIncomplete = @import("format.zig").utf8TrailingIncomplete;
 
 /// Decode a slice of token IDs to bytes through the model's own vocabulary: a GGUF engine's, else the loaded
 /// tokenizer. Used by the request handlers' streaming + final-decode paths.
@@ -40,6 +41,60 @@ pub fn decodeTokenAppend(
     if (lm.engine) |e| if (e.caps().owns_tokenizer) return e.decodeAppend(allocator, id, out);
     return tok.decodeAppend(allocator, id, out);
 }
+
+/// Decode a single token into `out`, carrying incomplete trailing UTF-8 codepoints across tokens.
+pub const Utf8Carry = struct {
+    buf: [3]u8 = undefined,
+    len: u8 = 0,
+    /// Drop ONE leading ' ' from the first text a SentencePiece stream emits —
+    /// the strip `decodeSentencePiece` applies to a buffered decode — so stream
+    /// and non-stream start on the same byte. Off under a proto constraint,
+    /// where the buffered decode keeps the space too.
+    strip_lead_space: bool = false,
+
+    pub const Decoded = struct {
+        text: []const u8,
+        raw_token_len: usize,
+        dropped_carry: usize,
+    };
+
+    pub fn decodeAppend(
+        self: *Utf8Carry,
+        allocator: std.mem.Allocator,
+        lm: *LoadedModel,
+        tok: *const Tokenizer,
+        token_id: u32,
+        drop_carry: bool,
+        out: *std.ArrayList(u8),
+    ) !Decoded {
+        out.clearRetainingCapacity();
+        var dropped: usize = 0;
+        if (self.len > 0) {
+            if (drop_carry) {
+                dropped = self.len;
+            } else {
+                try out.appendSlice(allocator, self.buf[0..self.len]);
+            }
+            self.len = 0;
+        }
+        const raw_start = out.items.len;
+        try decodeTokenAppend(allocator, lm, tok, token_id, out);
+        const raw_len = out.items.len - raw_start;
+        const tail = utf8TrailingIncomplete(out.items);
+        if (tail > 0) {
+            @memcpy(self.buf[0..tail], out.items[out.items.len - tail ..]);
+            self.len = @intCast(tail);
+            out.shrinkRetainingCapacity(out.items.len - tail);
+        }
+        var text = out.items;
+        if (self.strip_lead_space and text.len > 0) {
+            self.strip_lead_space = false;
+            const via_tok = lm.engine == null or !lm.engine.?.caps().owns_tokenizer;
+            if (via_tok and tok.tok_type == .sentencepiece_bpe and text[0] == ' ') text = text[1..];
+        }
+        return .{ .text = text, .raw_token_len = raw_len, .dropped_carry = dropped };
+    }
+};
 
 /// Text -> ids through the model's own vocabulary: an embedded engine's GGUF
 /// vocab, else the loaded BPE tokenizer (an engine model's `tok` is an empty stub).
@@ -215,4 +270,42 @@ test "detokenizeResponseJson escapes arbitrary token bytes (control-byte class)"
     const plain = try detokenizeResponseJson(allocator, "hello");
     defer allocator.free(plain);
     try testing.expectEqualStrings("{\"content\":\"hello\"}", plain);
+}
+
+test "Utf8Carry ships the SentencePiece lead space like the buffered decode" {
+    const a = testing.allocator;
+    var tok = Tokenizer.initEmptyForTests(a, .sentencepiece_bpe);
+    defer tok.deinit();
+    try tok.id_to_token.put(1, "\xe2\x96\x81Hello");
+    try tok.id_to_token.put(2, "\xe2\x96\x81world");
+    var lm: LoadedModel = undefined;
+    lm.engine = null;
+
+    const ids = [_]u32{ 1, 2 };
+    const want = try tok.decode(a, &ids, true); // "Hello world"
+    defer a.free(want);
+
+    var carry: Utf8Carry = .{ .strip_lead_space = true };
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(a);
+    var got: std.ArrayList(u8) = .empty;
+    defer got.deinit(a);
+    for (ids) |id| {
+        const dec = try carry.decodeAppend(a, &lm, &tok, id, false, &buf);
+        try got.appendSlice(a, dec.text);
+    }
+    try testing.expectEqualStrings(want, got.items);
+
+    // An empty first decode (an unknown or silent id) does not spend the strip.
+    var carry2: Utf8Carry = .{ .strip_lead_space = true };
+    const silent = try carry2.decodeAppend(a, &lm, &tok, 999, false, &buf);
+    try testing.expectEqual(@as(usize, 0), silent.text.len);
+    const first = try carry2.decodeAppend(a, &lm, &tok, 1, false, &buf);
+    try testing.expectEqualStrings("Hello", first.text);
+
+    // The proto-constraint arm ships the raw piece, like the buffered decode.
+    var keep: Utf8Carry = .{};
+    _ = try keep.decodeAppend(a, &lm, &tok, 1, false, &buf);
+    const second = try keep.decodeAppend(a, &lm, &tok, 2, false, &buf);
+    try testing.expectEqualStrings(" world", second.text);
 }

@@ -45,8 +45,10 @@ const areas = .{
     @import("../../../plugins/acemusic/contract.zig"),
     @import("../../../plugins/acestep/contract.zig"),
     @import("../../blocks/vae/contract.zig"),
+    @import("../../vision/contract.zig"),
     @import("../../../plugins/yue2/contract.zig"),
     @import("../../../plugins/trellis2/contract.zig"),
+    @import("../../../plugins/nemochonk/contract.zig"),
 };
 
 pub const Set = @import("set.zig").Set;
@@ -54,7 +56,11 @@ pub const Set = @import("set.zig").Set;
 pub fn build(a: std.mem.Allocator) !Set {
     var set = Set.init(a);
     errdefer set.deinit();
-    inline for (areas) |area| try area.register(&set);
+    inline for (areas) |area| {
+        const first = set.kernels.items.len;
+        try area.register(&set);
+        for (set.kernels.items[first..]) |*k| k.area = @typeName(area);
+    }
     return set;
 }
 
@@ -172,6 +178,7 @@ test "sharded: kernel contract gates 1-4: every registered kernel passes, every 
     for (set.kernels.items, 0..) |k, i| if (sh.owns(i)) try mine.append(a, k);
     var t: gates.Tally = .{};
     try gates.runAll(a, mine.items, 0xc0de, &t);
+    if (t.cached != 0) std.debug.print("[test-cache] {d} cached kernels\n", .{t.cached});
     std.debug.print("SUMMARY kernel contract: {d}/{d} kernels pass gates 1-4, {d} known findings, {d}/{d} controls red, {d} need NAX\n", .{ t.passed, t.kernels, t.known, t.caught, t.controls, t.skipped });
     try std.testing.expectEqual(@as(usize, 0), t.problems());
 }

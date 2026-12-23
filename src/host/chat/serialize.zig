@@ -61,55 +61,89 @@ pub fn isImageItemStart(img: ImageData) bool {
     return img.tile_rows == 0 or img.tile_index == 0;
 }
 
-/// Media as content parts, so the model's own template renders one
-/// placeholder per item where the message sits: images, videos, audio (the
-/// order the server encodes them), then the text.
-/// `content` as one string: an `atom` per image, then the text, all joined by blank lines (DeepSeek's
-/// `process_image_messages`). Video and audio have no atom on such a template.
+/// Walks a message's text from image to image.
+const TextCut = struct {
+    text: []const u8,
+    at: usize = 0,
+    lines: usize = 0,
+
+    /// The text since the last cut that stands before `img` (`text_lines`), without the newline at the cut.
+    fn before(self: *TextCut, img: ImageData) []const u8 {
+        const from = self.at;
+        while (self.lines < img.text_lines and self.at <= self.text.len) : (self.lines += 1)
+            self.at = (std.mem.indexOfScalarPos(u8, self.text, self.at, '\n') orelse self.text.len) + 1;
+        return if (self.at > from) self.text[from .. self.at - 1] else "";
+    }
+
+    fn rest(self: TextCut) []const u8 {
+        return self.text[@min(self.at, self.text.len)..];
+    }
+};
+
+/// `content` as one string: an `atom` per image where it stands in the text, all joined by blank lines
+/// (DeepSeek's `process_image_messages`). Video and audio have no atom on such a template.
 fn appendImageAtomsText(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), msg: Message, atom: []const u8) !void {
     var text = std.ArrayList(u8).empty;
     defer text.deinit(allocator);
+    var cut = TextCut{ .text = msg.content };
     for (msg.images orelse &[_]ImageData{}) |img| {
         if (!isImageItemStart(img)) continue;
-        if (text.items.len > 0) try text.appendSlice(allocator, "\n\n");
-        try text.appendSlice(allocator, atom);
+        try appendBlock(allocator, &text, cut.before(img));
+        try appendBlock(allocator, &text, atom);
     }
-    if (msg.content.len > 0) {
-        if (text.items.len > 0) try text.appendSlice(allocator, "\n\n");
-        try text.appendSlice(allocator, msg.content);
-    }
+    try appendBlock(allocator, &text, cut.rest());
     try appendJsonString(allocator, buf, text.items);
 }
 
+fn appendBlock(allocator: std.mem.Allocator, text: *std.ArrayList(u8), block: []const u8) !void {
+    if (block.len == 0) return;
+    if (text.items.len > 0) try text.appendSlice(allocator, "\n\n");
+    try text.appendSlice(allocator, block);
+}
+
+/// Media as content parts, so the model's own template renders one
+/// placeholder per item where the message sits. Images keep their place in the
+/// text; beside video or audio, which record none, all media lead: images,
+/// videos, audio (the order the server encodes them).
 fn appendMediaContentParts(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), msg: Message, video_placeholder: ?[]const u8) !void {
     try buf.append(allocator, '[');
     var first = true;
+    var cut = TextCut{ .text = msg.content };
+    const videos = msg.videos orelse &[_]VideoData{};
+    const audio = msg.audio orelse &[_]AudioData{};
+    const media_lead = videos.len > 0 or audio.len > 0;
     for (msg.images orelse &[_]ImageData{}) |img| {
         if (!isImageItemStart(img)) continue;
+        if (!media_lead) try appendTextPart(allocator, buf, &first, cut.before(img));
         if (!first) try buf.append(allocator, ',');
         first = false;
         try buf.appendSlice(allocator, "{\"type\":\"image\"}");
     }
-    for (msg.videos orelse &[_]VideoData{}) |_| {
+    for (videos) |_| {
+        if (video_placeholder) |atom| {
+            try appendTextPart(allocator, buf, &first, atom);
+            continue;
+        }
         if (!first) try buf.append(allocator, ',');
         first = false;
-        if (video_placeholder) |atom| {
-            try buf.appendSlice(allocator, "{\"type\":\"text\",\"text\":");
-            try appendJsonString(allocator, buf, atom);
-            try buf.append(allocator, '}');
-        } else try buf.appendSlice(allocator, "{\"type\":\"video\"}");
+        try buf.appendSlice(allocator, "{\"type\":\"video\"}");
     }
-    for (msg.audio orelse &[_]AudioData{}) |_| {
+    for (audio) |_| {
         if (!first) try buf.append(allocator, ',');
         first = false;
         try buf.appendSlice(allocator, "{\"type\":\"audio\"}");
     }
-    if (msg.content.len > 0) {
-        try buf.appendSlice(allocator, ",{\"type\":\"text\",\"text\":");
-        try appendJsonString(allocator, buf, msg.content);
-        try buf.append(allocator, '}');
-    }
+    try appendTextPart(allocator, buf, &first, cut.rest());
     try buf.append(allocator, ']');
+}
+
+fn appendTextPart(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), first: *bool, text: []const u8) !void {
+    if (text.len == 0) return;
+    if (!first.*) try buf.append(allocator, ',');
+    first.* = false;
+    try buf.appendSlice(allocator, "{\"type\":\"text\",\"text\":");
+    try appendJsonString(allocator, buf, text);
+    try buf.append(allocator, '}');
 }
 
 fn serializeMessagesJsonImpl(allocator: std.mem.Allocator, messages: []const Message, empty_content: EmptyContent, reasoning_required: bool, video_placeholder: ?[]const u8, image_placeholder: ?[]const u8) ![]const u8 {
@@ -322,6 +356,36 @@ test "serializeMessagesJson: a string-content template gets each image as its at
     const parts = try serializeMessagesJsonFor(a, &msgs, .null_literal, &cfg);
     defer a.free(parts);
     try std.testing.expect(std.mem.indexOf(u8, parts, "{\"type\":\"image\"}") != null);
+}
+
+test "serializeMessagesJson: content parts keep each image at its place between the text parts" {
+    const a = std.testing.allocator;
+    const px = ImageData{ .pixels = &.{}, .width = 1, .height = 1 };
+    var second = px;
+    second.text_lines = 2;
+    // The pieces of one tiled source are one image.
+    var tiles: [3]ImageData = @splat(second);
+    for (&tiles, 0..) |*tile, i| {
+        tile.tile_rows = 1;
+        tile.tile_cols = 2;
+        tile.tile_index = @intCast(i);
+    }
+    const images = [_]ImageData{ px, second } ++ tiles;
+    const videos = [_]VideoData{.{ .pixels = &.{}, .grid_t = 1, .grid_h = 1, .grid_w = 1 }};
+    const msgs = [_]Message{
+        .{ .role = "user", .content = "one\ntwo\nthree", .images = &images },
+        .{ .role = "user", .content = "one\ntwo", .images = images[1..2] },
+        .{ .role = "user", .content = "one\ntwo\nthree", .images = images[0..2], .videos = &videos },
+    };
+    const json = try serializeMessagesJson(a, &msgs);
+    defer a.free(json);
+    try std.testing.expectEqualStrings(
+        \\[{"role":"user","content":[{"type":"image"},{"type":"text","text":"one\ntwo"},{"type":"image"},{"type":"image"},{"type":"text","text":"three"}]},
+    ++
+        \\{"role":"user","content":[{"type":"text","text":"one\ntwo"},{"type":"image"}]},
+    ++
+        \\{"role":"user","content":[{"type":"image"},{"type":"image"},{"type":"video"},{"type":"text","text":"one\ntwo\nthree"}]}]
+    , json);
 }
 
 test "serializeMessagesJson with tool_calls" {

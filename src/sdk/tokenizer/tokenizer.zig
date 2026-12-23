@@ -5,6 +5,8 @@ pub const isLetter = @import("pretokenize.zig").isLetter;
 pub const isDigit = @import("pretokenize.zig").isDigit;
 pub const isCjkExtended = @import("pretokenize.zig").isCjkExtended;
 pub const loadTokenizer = @import("load.zig").loadTokenizer;
+pub const loadTekken = @import("load.zig").loadTekken;
+pub const parseTekkenContent = @import("load.zig").parseTekkenContent;
 pub const loadTiktoken = @import("load.zig").loadTiktoken;
 pub const loadTokenizerAny = @import("load.zig").loadTokenizerAny;
 const isolatedRunsPreTokenize = @import("pretokenize.zig").isolatedRunsPreTokenize;
@@ -55,6 +57,20 @@ fn isOutputOnlySpecial(content: []const u8) bool {
     inline for (.{ "<spk:", "<ev:", "<sty:" }) |prefix| {
         if (std.mem.startsWith(u8, content, prefix)) return true;
     }
+    // DeepSeek-V4.1's visual-grounding tags (`special: true` in tokenizer.json, omitted by the chat template):
+    // assistant replies emit and replay them, while `markControlTokens` still isolates them in untrusted turns.
+    inline for (.{
+        "<\xef\xbd\x9cref\xef\xbd\x9c>",
+        "<\xef\xbd\x9c/ref\xef\xbd\x9c>",
+        "<\xef\xbd\x9cbox\xef\xbd\x9c>",
+        "<\xef\xbd\x9c/box\xef\xbd\x9c>",
+        "<\xef\xbd\x9cpoint\xef\xbd\x9c>",
+        "<\xef\xbd\x9c/point\xef\xbd\x9c>",
+        "<\xef\xbd\x9cpolygon\xef\xbd\x9c>",
+        "<\xef\xbd\x9c/polygon\xef\xbd\x9c>",
+    }) |tag| {
+        if (std.mem.eql(u8, content, tag)) return true;
+    }
     return false;
 }
 
@@ -96,7 +112,8 @@ fn isAllWhitespace(bytes: []const u8) bool {
 /// BPE tokenizer supporting both SentencePiece (Gemma) and byte-level (GPT-2/Qwen3) modes.
 /// `.llama3` is Muse-Glimmer's CASED Llama-3 variant; the plain Llama-3 regex is `.gpt2`.
 /// `.cased` is Flint's: the same word branches, a punctuation tail of newlines only (no `/`).
-pub const PretokStyle = enum { gpt2, llama3, cased };
+/// `.tekken` is Mistral Tekken v15: cased words without English contractions, right-to-left 3-digit grouping.
+pub const PretokStyle = enum { gpt2, llama3, cased, tekken };
 
 /// Runs that a tokenizer.json Split entry of their own isolates before the main regex runs (DeepSeek-V4,
 /// Hunyuan, Spark-X2.5): `digits` = `\p{N}{1,3}`, `cjk` = their CJK class, U+4E00-9FA5 and U+3040-30FF.
@@ -139,6 +156,9 @@ pub const Tokenizer = struct {
     fuse_unk: bool = false,
     /// HF BPE `ignore_merges`: a word the vocab holds whole is that one token, before any merge.
     ignore_merges: bool = false,
+    /// Tiktoken / Tekken rank-based BPE: adjacent symbols merge iff their concatenation is in `vocab`,
+    /// ordered by ascending vocab token id (needs no `merge_ranks` table).
+    rank_bpe: bool = false,
     /// HF WordPiece `max_input_chars_per_word`: a longer word is one `[UNK]` (the greedy match is cubic in its length).
     wordpiece_max_chars: usize = 100,
     unk_id: ?u32 = null,
@@ -740,7 +760,12 @@ pub const Tokenizer = struct {
 
         // Metaspace `split: true` = SplitDelimiterBehavior::MergedWithNext on
         // ▁: every piece starts at a ▁ (a run of ▁ yields lone "▁" pieces) and
-        // BPE never merges across pieces.
+        // BPE never merges across pieces. Each piece merges into its own list
+        // (an unk fuses only within its piece), the buffers reused across pieces.
+        var scratch: BpeScratch = .{};
+        defer scratch.deinit(allocator);
+        var piece_ids: std.ArrayList(u32) = .empty;
+        defer piece_ids.deinit(allocator);
         var ids: std.ArrayList(u32) = .empty;
         errdefer ids.deinit(allocator);
         const n = normalized.items;
@@ -750,9 +775,9 @@ pub const Tokenizer = struct {
             const at_sep = i + sep.len <= n.len and std.mem.eql(u8, n[i .. i + sep.len], sep);
             if (i == n.len or at_sep) {
                 if (i > start) {
-                    const piece = try self.bpeMerge(allocator, n[start..i]);
-                    defer allocator.free(piece);
-                    try ids.appendSlice(allocator, piece);
+                    piece_ids.clearRetainingCapacity();
+                    try self.bpeMergeInto(allocator, &scratch, n[start..i], &piece_ids);
+                    try ids.appendSlice(allocator, piece_ids.items);
                 }
                 start = i;
                 if (i == n.len) break;
@@ -936,6 +961,8 @@ pub const Tokenizer = struct {
         const unk_id = self.vocab.get("[UNK]") orelse 0;
 
         // WordPiece: greedy longest-match with ## prefix
+        var candidate = std.ArrayList(u8).empty;
+        defer candidate.deinit(allocator);
         for (words.items) |word| {
             if ((std.unicode.utf8CountCodepoints(word) catch word.len) > self.wordpiece_max_chars) {
                 try result.append(allocator, unk_id);
@@ -947,8 +974,7 @@ pub const Tokenizer = struct {
                 var found = false;
                 while (end > pos) {
                     // Build candidate: "##substr" for continuations, "substr" for first piece
-                    var candidate = std.ArrayList(u8).empty;
-                    defer candidate.deinit(allocator);
+                    candidate.clearRetainingCapacity();
                     if (pos > 0) try candidate.appendSlice(allocator, "##");
                     try candidate.appendSlice(allocator, word[pos..end]);
 
@@ -1037,6 +1063,10 @@ pub const Tokenizer = struct {
     const BpeHeap = std.PriorityQueue(BpeCand, void, BpeCand.order);
 
     fn bpePushCand(self: *const Tokenizer, allocator: std.mem.Allocator, heap: *BpeHeap, nodes: []const BpeNode, input: []const u8, l: u32, r: u32) !void {
+        if (self.rank_bpe) {
+            const id = self.vocab.get(input[nodes[l].start..nodes[r].end]) orelse return;
+            return heap.push(allocator, .{ .rank = id, .left = l, .right = r, .lver = nodes[l].ver, .rver = nodes[r].ver, .merged = id });
+        }
         if (self.id_merges) |m| {
             if (nodes[l].id == no_id or nodes[r].id == no_id) return;
             const got = m.get(@as(u64, nodes[l].id) << 32 | nodes[r].id) orelse return;

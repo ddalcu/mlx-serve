@@ -70,6 +70,15 @@ the PDD sampler in src/plugins/minimax_h3/h3.zig follows `fastvideo/layers/pdd.p
 tests/dump_h3_vsa_fixtures.py executes the reference to validate the port.
 
 --------------------------------------------------------------------------------
+SenseNova-Realita
+https://github.com/OpenSenseNova/SenseNova-Realita
+Licensed under the Apache License, Version 2.0.
+
+The RefA2V path in src/plugins/minimax_h3 adapts the streaming plan, cache eviction,
+causal audio conditioning, decoder overlap and four-step sampler to Zig and MLX.
+Model weights are separate and subject to the MiniMax H3 Community License Agreement.
+
+--------------------------------------------------------------------------------
 HyperFlow H3 Flash
 https://github.com/Video-Rebirth/hyperflow-h3-flash
 Copyright 2026 The HyperFlow authors
@@ -366,6 +375,10 @@ from Sushi commit 9fd0c37b. The INT8 NAX affine prefill kernels and hyper-connec
 in `src/plugins/deepseek_v41/kernels/{trunk_int8,trunk_int8_header,trunk_int8_quant,hc_mix_nax}.metal`
 and `src/sdk/blocks/moe/gather_qmm_int8_nax.zig` (with its kernels under `src/kernels/moe/gather_qmm_int8_*.metal`)
 are adapted from Sushi's `affine_int8_nax` and `sushi_hc_mix_nax` under the MIT License.
+The pure-Zig WebP decoder under `src/sdk/media/webp/` is ported from Sushi's `src/webp/` (commit
+d0f43cebd44fa2959d40ff488e9e54686ba2ad2b, test helper from 23df72355c23b47d494887734765d447cd2cb2b0).
+The macOS app ships Sushi's prebuilt `libsushi_engine.dylib` and `sushi.metallib`
+(the release tarball pinned in `scripts/fetch-sushi.sh`) under the MIT License.
 
 --------------------------------------------------------------------------------
 mlx-stream
@@ -538,7 +551,7 @@ in ggml/src/ggml-quants.c, and `fixtures/*.bin` hold ggml's own dequant output
 
 `src/sdk/quant/gguf/cuda/` (the CUDA arm, opt-in through `MLX_SERVE_GGUF_INT8_ACT`):
 `quant_q8_1.cu` is a port of `quantize_q8_1` in ggml/src/ggml-cuda/quantize.cu, and
-`matvec_*_dp4a.cu` port the `vec_dot_*_q8_1` arithmetic from
+`matvec_*_dp4a.cu`, `gather_dp4a.cu` and `dp4a_iq.cuh` port the `vec_dot_*_q8_1` arithmetic from
 ggml/src/ggml-cuda/vecdotq.cuh, whose `get_int_from_table_16` (the __byte_perm
 codebook lookup) is reproduced in `cuda/common_header.cu`.
 
@@ -655,37 +668,6 @@ Hugging Face repackages the released weights.
 ================================================================================
 Other licenses
 ================================================================================
-
---------------------------------------------------------------------------------
-libwebp
-https://chromium.googlesource.com/webm/libwebp
-Copyright (c) 2010, Google Inc. All rights reserved.
-Licensed under the BSD 3-Clause License.
-
-Linked into the mlx-serve binary for WebP image decoding. Unmodified.
-
-Redistribution and use in source and binary forms, with or without
-modification, are permitted provided that the following conditions are met:
-
-  * Redistributions of source code must retain the above copyright notice, this
-    list of conditions and the following disclaimer.
-  * Redistributions in binary form must reproduce the above copyright notice,
-    this list of conditions and the following disclaimer in the documentation
-    and/or other materials provided with the distribution.
-  * Neither the name of Google nor the names of its contributors may be used to
-    endorse or promote products derived from this software without specific
-    prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
-ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
-WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
-DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
-FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
-DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
-SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
-CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
-OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
-OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 --------------------------------------------------------------------------------
 DINOv3 (Meta)
@@ -860,6 +842,27 @@ and they are listed because they made that work possible.
     `audio_output.py`. Written in Zig here, not shipped as their source; the
     ACE-Music-V1-Flash weights carry the ACE Music v1 Flash Community License
     and are downloaded at runtime, not redistributed.
+  * apple/ml-flito (Apple Machine Learning Research Model License for weights,
+    https://huggingface.co/apple/FLiTo), the reference for `src/plugins/flito/`:
+    SpatialDINOv2 conditioning, `dit_imf` / `dit` generators, `SSLatentDecoder`,
+    `GaussianDecoderXv`, `MeshDecoder_v2`, and FlexiCubes dual contouring (using
+    Meta DINOv2 Apache-2.0 and TRELLIS v1 `ss_dec` MIT weights). Written in Zig
+    here; weights are downloaded separately and not redistributed.
+  * NVIDIA FlexiCubes (Apache-2.0), via microsoft/TRELLIS, the source of the
+    lookup tables in `src/plugins/flito/flexicubes_tables.zig` and the reference
+    for the dual contouring in `flexicubes.zig`. Ported to Zig here.
+
+  * Gradium Phonon / xn-ptts (Apache-2.0 or MIT, https://github.com/gradium-ai/xn-ptts)
+    and Kyutai Pocket TTS with its Mimi codec (MIT,
+    https://github.com/kyutai-labs/pocket-tts), the reference for
+    `src/plugins/phonon/`: the flow LM, the Mimi decoder, the sentence chunking and
+    the voice catalog layout in `PhononVoiceCatalog.swift`. Written in Zig and Swift
+    here; weights and voices are downloaded at runtime, not redistributed.
+  * Supertonic 3 (code MIT, Copyright (c) 2025 Supertone Inc.,
+    https://github.com/supertone-inc/supertonic; weights BigScience Open RAIL-M), the
+    reference for `src/plugins/supertonic/` and
+    `tests/convert_supertonic_weights.py`. Written in Zig here; weights are not
+    redistributed.
 
 Model weights downloaded at runtime carry their own licenses from their
 publishers. mlx-serve does not redistribute them.

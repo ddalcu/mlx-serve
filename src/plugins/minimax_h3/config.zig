@@ -52,17 +52,17 @@ pub fn geometry(a: std.mem.Allocator, config_json: []const u8) !h3.Geometry {
     const root = parsed.value.object;
     var g: h3.Geometry = .{};
     try config_fields.fill(h3.Config, .{
-        .{ "hidden_size", "hidden_size" },             .{ "num_layers", "num_layers" },
+        .{ "hidden_size", "hidden_size" },                           .{ "num_layers", "num_layers" },
         .{ "token_refiner_num_layers", "token_refiner_num_layers" }, .{ "num_attention_heads", "num_attention_heads" },
-        .{ "attention_head_dim", "attention_head_dim" }, .{ "ffn_hidden_size", "ffn_hidden_size" },
-        .{ "latents_dim", "latents_dim" },             .{ "audio_latents_dim", "audio_latents_dim" },
-        .{ "text_dim", "text_dim" },                   .{ "timestep_input_dim", "timestep_input_dim" },
-        .{ "time_embed_hidden_size", "time_embed_hidden_size" }, .{ "time_embed_dim", "time_embed_dim" },
+        .{ "attention_head_dim", "attention_head_dim" },             .{ "ffn_hidden_size", "ffn_hidden_size" },
+        .{ "latents_dim", "latents_dim" },                           .{ "audio_latents_dim", "audio_latents_dim" },
+        .{ "text_dim", "text_dim" },                                 .{ "timestep_input_dim", "timestep_input_dim" },
+        .{ "time_embed_hidden_size", "time_embed_hidden_size" },     .{ "time_embed_dim", "time_embed_dim" },
         .{ "rope_inv_freq_len", "rope_inv_freq_len" },
     }, try config_fields.section(root, "transformer"), &g.dit);
     try config_fields.fill(h3.TeConfig, .{
-        .{ "hidden", "hidden" },     .{ "layers", "layers" },             .{ "heads", "heads" },
-        .{ "kv_heads", "kv_heads" }, .{ "head_dim", "head_dim" },         .{ "intermediate", "intermediate" },
+        .{ "hidden", "hidden" },     .{ "layers", "layers" },     .{ "heads", "heads" },
+        .{ "kv_heads", "kv_heads" }, .{ "head_dim", "head_dim" }, .{ "intermediate", "intermediate" },
         .{ "theta", "theta" },
     }, try config_fields.section(root, "text_encoder"), &g.te);
     try config_fields.fill(@TypeOf(g.vae), .{ .{ "layers", "layers" }, .{ "heads", "heads" }, .{ "head_dim", "head_dim" } }, try config_fields.section(root, "video_vae"), &g.vae);
@@ -109,8 +109,89 @@ pub fn peakBytes(te: u64, dit_resident: u64, video_vae: u64, audio_vae: u64) u64
 /// frame of rows per keyframe. Prompt and reference rows ride the margin.
 pub fn requestRows(width: u32, height: u32, frames: u32, keyframes: u32) u64 {
     const shape = h3.temporalShape(frames);
-    const frame_rows: u64 = (height / (h3.VAE_SPATIAL * h3.PATCH_H)) * (width / (h3.VAE_SPATIAL * h3.PATCH_W));
-    return (shape.latent_t + keyframes) * frame_rows + 2 * @as(u64, shape.audio_t);
+    return (shape.latent_t + keyframes) * h3.gridRows(width, height) + 2 * @as(u64, shape.audio_t);
+}
+
+pub const RefRowItem = struct {
+    is_image: bool,
+    width: u32,
+    height: u32,
+    frames: u32 = 0,
+    latent_t: u32,
+    audio_t: u32,
+};
+
+/// DiT sequence rows contributed by user references.
+pub fn refRows(items: []const RefRowItem) u64 {
+    var total: u64 = 0;
+    for (items) |it| {
+        if (it.is_image) {
+            total += h3.gridRows(it.width, it.height);
+        } else {
+            total += @as(u64, it.latent_t) * h3.gridRows(it.width, it.height) + 2 * @as(u64, it.audio_t);
+        }
+    }
+    return total;
+}
+
+/// DiT sequence rows added by the previous window's continuation ref_video on `w > 0`.
+pub fn chainContinuationRows(width: u32, height: u32, window_frames: u32, has_audio: bool) u64 {
+    const tail = h3.temporalShape(h3.chainTailFrames(h3.temporalShape(window_frames).frame_count));
+    const c = h3.refVideoCanvas(width, height);
+    const aud: u64 = if (has_audio) 2 * @as(u64, tail.audio_t) else 0;
+    return @as(u64, tail.latent_t) * h3.gridRows(c.w, c.h) + aud;
+}
+
+/// Worst-case DiT rows across all windows of a request, including references, FL2VA chain keyframes,
+/// and REF2VA chain continuation rows.
+pub fn worstChainRows(
+    width: u32,
+    height: u32,
+    frames: u32,
+    keyframes: u32,
+    has_last_keyframe: bool,
+    chain_windows: u32,
+    supports_refs: bool,
+    refs: []const RefRowItem,
+    has_audio_vae: bool,
+) u64 {
+    const max_kfs: u32 = if (chain_windows > 1 and !supports_refs)
+        @max(keyframes, @as(u32, if (has_last_keyframe) 2 else 1))
+    else
+        keyframes;
+    const cont = if (chain_windows > 1 and supports_refs)
+        chainContinuationRows(width, height, frames, has_audio_vae)
+    else
+        0;
+    return requestRows(width, height, frames, max_kfs) + refRows(refs) + cont;
+}
+
+/// Peak video-VAE encode buffer held beside the lifted pool: `init_video`, the largest visual
+/// user reference, or an oversized REF2VA continuation tail that falls back to pixel encoding.
+pub fn requestEncodeHeld(
+    width: u32,
+    height: u32,
+    frames: u32,
+    has_init: bool,
+    chain_windows: u32,
+    supports_refs: bool,
+    refs: []const RefRowItem,
+) u64 {
+    const snapped = h3.temporalShape(frames).frame_count;
+    var held = if (has_init) encodeHeldBytes(width, height, snapped) else h3.encodePassBytes();
+    for (refs) |it| {
+        const nf: u32 = if (it.is_image) 1 else it.frames;
+        if (nf > 0 and it.width > 0 and it.height > 0) {
+            held = @max(held, encodeHeldBytes(it.width, it.height, nf));
+        }
+    }
+    if (chain_windows > 1 and supports_refs) {
+        const rc = h3.refVideoCanvas(width, height);
+        if (rc.w != width or rc.h != height) {
+            held = @max(held, encodeHeldBytes(rc.w, rc.h, h3.chainTailFrames(snapped)));
+        }
+    }
+    return held;
 }
 
 /// The request's activations: the per-step transients, plus the fast recipe's per-block attention cache
@@ -118,6 +199,24 @@ pub fn requestRows(width: u32, height: u32, frames: u32, keyframes: u32) u64 {
 pub fn activationBytes(rows: u64, bcast_row_bytes: u64) u64 {
     return REQUEST_BASE_BYTES + rows * (ROW_BYTES + bcast_row_bytes);
 }
+
+pub const StreamingInputs = struct {
+    width: u32,
+    height: u32,
+    conditions: u64,
+    starts: []const u32 = &.{0},
+
+    pub fn cost(self: StreamingInputs, frames: u32, preview_only: bool, cfg: h3.Config) struct { rows: u64, bytes: u64 } {
+        const shape = h3.temporalShape(frames);
+        const chunks = @import("realita_plan.zig").Plan{ .video_t = shape.latent_t, .audio_t = shape.audio_t, .starts = self.starts };
+        const window = chunks.maxPositionRows(@intCast(h3.gridRows(self.width, self.height)));
+        const rows = self.conditions + window;
+        // BF16 K/V for the active window plus the shifted copy of past keys.
+        const kv = (4 * rows + if (chunks.rolling()) 2 * window else 0) * cfg.innerDim() * cfg.num_layers;
+        const rgb = if (preview_only) 0 else @as(u64, shape.frame_count) * self.width * self.height * 3 * 4 * 2;
+        return .{ .rows = rows, .bytes = activationBytes(rows, 0) + kv + rgb };
+    }
+};
 
 /// What H3 holds when it keeps every piece loaded between requests: the text encoder, the WHOLE DiT (the AdaLN
 /// weights stay, since they serve any schedule), both VAEs, the LoRA and the request's activations. Zero when a size
@@ -139,6 +238,8 @@ pub fn availBytes(host_avail: u64, gpu_limit: u64, gpu_active: u64) u64 {
 /// weights in managed memory that pages to host RAM, so there the DiT is billed to RAM and only the activations to
 /// the GPU.
 pub fn canvasBill(dit: u64, activations: u64, host_avail: u64, gpu_limit: u64, gpu_active: u64, weights_page: bool) struct { need: u64, avail: u64 } {
+    if (host_avail == 0 and gpu_limit != 0)
+        return .{ .need = if (weights_page) activations else dit + activations, .avail = gpu_limit -| gpu_active };
     if (!weights_page) return .{ .need = dit + activations, .avail = availBytes(host_avail, gpu_limit, gpu_active) };
     if (dit > host_avail) return .{ .need = dit, .avail = host_avail };
     return .{ .need = activations, .avail = if (gpu_limit == 0) host_avail else gpu_limit -| gpu_active };
@@ -169,8 +270,16 @@ pub fn ditFileBytes(dir: *const abi.PackDir, m: *const abi.Machine) u64 {
 
 /// The staged plan's peak; the Turbo LoRA (when shipped) rides the DiT term at full size.
 pub fn billLoad(dir: *const abi.PackDir, m: *const abi.Machine) callconv(.c) u64 {
-    const dit = ditResidentBytes(ditFileBytes(dir, m), true) + dir.fileBytes("turbo_lora.safetensors");
-    return peakBytes(dir.fileBytes("text_encoder.safetensors"), dit, dir.fileBytes("video_vae.safetensors"), dir.fileBytes("audio_vae.safetensors"));
+    const file = ditFileBytes(dir, m);
+    const dit = ditResidentBytes(file, true) + dir.fileBytes("turbo_lora.safetensors");
+    const video = dir.fileBytes("video_vae.safetensors");
+    const audio = dir.fileBytes("audio_vae.safetensors");
+    const peak = peakBytes(dir.fileBytes("text_encoder.safetensors"), dit, video, audio);
+    var cfg: [64 * 1024]u8 = undefined;
+    var why: abi.Verdict = undefined;
+    const json = dir.readFile("config.json", &cfg, &why) orelse return peak;
+    if (!declaresTask(std.heap.page_allocator, json, "refa2v")) return peak;
+    return @max(peak, file, dit + video + audio + REQUEST_BASE_BYTES);
 }
 
 /// What a video VAE encode holds beside the VAE and its lifted pool: one tile pass, and the clip's own copies for an
@@ -207,6 +316,7 @@ pub const PackSizes = struct { te: u64, dit_file: u64, video_vae: u64, audio_vae
 
 pub const PlanIn = struct {
     sizes: PackSizes,
+    streaming: bool = false,
     /// The DiT term of the staged plan: AdaLN precompute on (not a two-time pack), the Turbo LoRA in use.
     precompute: bool,
     turbo: bool,
@@ -238,28 +348,32 @@ pub const Plan = struct {
 /// lift then takes what the plan leaves of live free memory less that margin, never past the billed lift.
 pub fn plan(in: PlanIn) Plan {
     const sz = in.sizes;
-    const avail = availBytes(in.host_avail, in.gpu_limit, in.gpu_active);
+    // A staged retry releases this model before loading a stage.
+    const host = if (in.host_avail == 0) 0 else in.host_avail +| in.cache_now;
+    const gpu = in.gpu_active -| in.cache_now;
+    const avail = availBytes(host, in.gpu_limit, gpu);
+    const full = in.gpu_limit != 0 and gpu >= in.gpu_limit;
     const init_held = if (in.init) in.encode_held else 0;
     const need = residentBytes(sz.te, sz.dit_file, sz.video_vae + sz.audio_vae, sz.turbo_lora, @max(in.activations, init_held));
     const margin = residentMargin(in.total_ram);
-    if (in.may_keep and keepResident(avail, in.cache_now, need, margin)) {
+    if (in.may_keep and keepResident(avail, 0, need, margin)) {
         const set = need - @max(in.activations, init_held);
-        const lift = encodeLift(in.billed_lift, in.total_ram, (avail +| in.cache_now) -| margin, set + in.encode_held);
-        // What the cache holds afterwards: the weights and the request's activations. The clip's f32 copies and the
-        // encode's lift are freed when the request ends, so counting them would let the next request keep the set
-        // on room that is not there.
-        return .{ .resident = set + in.activations, .lift = lift };
+        const lift = encodeLift(in.billed_lift, in.total_ram, avail -| margin, set + in.encode_held);
+        // Only credit the core weights. Codecs can be partial or quantized and
+        // a Realita resident releases the AdaLN matrices after precomputation.
+        return .{ .resident = sz.te + ditResidentBytes(sz.dit_file, in.streaming), .lift = lift };
     }
-    if (in.init and avail > 0 and sz.video_vae + in.encode_held > avail)
+    if (in.init and (avail > 0 or full) and sz.video_vae + in.encode_held > avail)
         return .{ .refused = .{ .what = .encode, .need = sz.video_vae + in.encode_held, .avail = avail } };
+    const codecs = if (in.streaming) sz.video_vae + sz.audio_vae else 0;
     const dit = ditResidentBytes(sz.dit_file, in.precompute) + (if (in.turbo) sz.turbo_lora else 0);
-    const bill = canvasBill(dit, in.activations, in.host_avail, in.gpu_limit, in.gpu_active, in.weights_page);
-    if (dit > 0 and bill.avail > 0 and bill.need > bill.avail)
+    const bill = canvasBill(dit, in.activations + codecs, host, in.gpu_limit, gpu, in.weights_page);
+    if (dit > 0 and (bill.avail > 0 or full) and bill.need > bill.avail)
         return .{ .refused = .{ .what = .canvas, .need = bill.need, .avail = bill.avail, .dit = dit } };
     return .{ .lift = encodeLift(in.billed_lift, in.total_ram, avail -| margin, sz.video_vae + in.encode_held) };
 }
 
-const InitCanvas = struct { width: u32 = h3.DEFAULT_SIDE, height: u32 = h3.DEFAULT_SIDE, frames: u32 = h3.DEFAULT_FRAMES };
+const InitCanvas = struct { width: u32 = h3.DEFAULT_CANVAS.w, height: u32 = h3.DEFAULT_CANVAS.h, frames: u32 = h3.DEFAULT_FRAMES };
 
 /// The canvas of a body that carries `init_video`, read without copying its frames; null without one.
 fn initCanvas(body: []const u8) ?InitCanvas {
@@ -471,7 +585,7 @@ test "h3 init_video bill: a request with a clip reserves its encode stage and th
     // A small-RAM Mac, or RAM the host could not read, bills no pool lift: it never gets one.
     try std.testing.expectEqual(8 + held, billRequest(&d, &.{ .ram_total = 16 * GB, .ram_available = 15 * GB }, .of(body)));
     try std.testing.expectEqual(8 + held, billRequest(&d, &.{ .ram_total = 256 * GB }, .of(body)));
-    const default_held = encodeHeldBytes(h3.DEFAULT_SIDE, h3.DEFAULT_SIDE, h3.DEFAULT_FRAMES);
+    const default_held = encodeHeldBytes(h3.DEFAULT_CANVAS.w, h3.DEFAULT_CANVAS.h, h3.DEFAULT_FRAMES);
     try std.testing.expectEqual(8 + default_held + 2 * h3.encodePassBytes(), billRequest(&d, &.{ .ram_total = 256 * GB, .ram_available = 240 * GB }, .of("{\"init_video\":{\"frames\":[]}}")));
     try std.testing.expectEqual(@as(u64, 0), billRequest(&d, &.{ .ram_total = 256 * GB, .ram_available = 240 * GB }, .of("{\"width\":1344,\"init_video\":null}")));
     try std.testing.expectEqual(@as(u64, 0), billRequest(&d, &.{ .ram_total = 256 * GB, .ram_available = 240 * GB }, .of("{\"width\":1344,\"height\":768}")));
@@ -535,16 +649,60 @@ test "h3 plan: the encode lifts into what the plan leaves of free memory less th
     };
 }
 
-test "h3 plan: the resident set's bytes leave out the init clip and the encode lift" {
+test "h3 plan: exhausted GPU room is distinct from an unknown limit" {
+    const GB: u64 = 1 << 30;
+    var req = flashPlan(64 * GB, 60 * GB, 0, 256, 256, 22, false).in;
+    req.gpu_limit = 48 * GB;
+    req.gpu_active = req.gpu_limit;
+    try std.testing.expect(plan(req).refused != null);
+    req.gpu_active += GB;
+    try std.testing.expect(plan(req).refused != null);
+    req.cache_now = 24 * GB;
+    try std.testing.expect(plan(req).refused == null);
+    req.cache_now = 0;
+    req.gpu_limit = 0;
+    try std.testing.expect(plan(req).refused == null);
+    req.host_avail = 0;
+    req.gpu_limit = req.gpu_active + GB;
+    try std.testing.expect(plan(req).refused != null);
+    req.gpu_limit = 0;
+    try std.testing.expect(plan(req).refused == null);
+}
+
+test "h3 plan: Realita stages both codecs beside the streaming DiT" {
+    const GB: u64 = 1 << 30;
+    var req = flashPlan(64 * GB, 18 * GB, 0, 256, 256, 22, false).in;
+    try std.testing.expect(plan(req).refused == null);
+    req.streaming = true;
+    const denial = plan(req).refused orelse return error.ExpectedRefusal;
+    try std.testing.expectEqual(flash8.dit_file + flash8.video_vae + flash8.audio_vae + req.activations, denial.need);
+}
+
+test "h3 plan: rolling history plateaus and only a raw request retains every decoded frame" {
+    const args = StreamingInputs{ .width = 448, .height = 448, .conditions = 987 };
+    const long = args.cost(379, true, .{});
+    const longer = args.cost(787, true, .{});
+    try std.testing.expectEqual(long, longer);
+    try std.testing.expect(long.rows > 987 + 2 * 5 * h3.gridRows(448, 448));
+    try std.testing.expect(long.bytes > long.rows * 4 * 50 * 7168);
+    try std.testing.expect(args.cost(787, false, .{}).bytes > args.cost(379, false, .{}).bytes);
+    try std.testing.expect(long.bytes > args.cost(22, true, .{}).bytes);
+    var multi = args;
+    multi.starts = &.{ 0, 1 };
+    try std.testing.expect(multi.cost(39, true, .{}).bytes > args.cost(39, true, .{}).bytes);
+}
+
+test "h3 plan: warming up with a long clip never credits transient memory" {
     const GB: u64 = 1 << 30;
     // 256 GB Mac, nothing else running: resident either way, and the init request really gets a lift.
     const plain = flashPlan(256 * GB, 240 * GB, 0, 1344, 768, 124, false);
     const clip = flashPlan(256 * GB, 240 * GB, 0, 1344, 768, 124, true);
     try std.testing.expect(plain.p.resident != null and clip.p.resident != null);
     try std.testing.expect(clip.p.lift > 0);
-    // The cache keeps weights + activations after either request; the clip and the lift are gone by then.
+    // A second request can only credit persistent model weights.
     try std.testing.expectEqual(plain.p.resident.?, clip.p.resident.?);
-    try std.testing.expectEqual(residentBytes(flash8.te, flash8.dit_file, flash8.video_vae + flash8.audio_vae, 0, clip.in.activations), clip.p.resident.?);
+    try std.testing.expect(clip.p.resident.? <= flash8.te + flash8.dit_file + flash8.video_vae + flash8.audio_vae);
+    try std.testing.expectEqual(clip.p.resident.?, flashPlan(256 * GB, 240 * GB, 0, 256, 256, 22, false).p.resident.?);
 }
 
 test "h3 plan: other apps' memory shrinks the lift, and an encode that cannot fit even unlifted is refused" {
@@ -570,4 +728,49 @@ test "h3 plan: other apps' memory shrinks the lift, and an encode that cannot fi
     try std.testing.expectEqual(busy.billed, plan(in).lift);
     // Without init_video the same memory refuses nothing on the encode's account.
     try std.testing.expect(flashPlan(64 * GB, flash8.video_vae + idle.held - 1, 0, 768, 768, 124, false).p.refused == null);
+}
+
+test "h3 plan: worstChainRows bills user references and chain continuations across FL2VA and REF2VA" {
+    const base = requestRows(768, 448, 56, 0);
+    const fl2va_chain = worstChainRows(768, 448, 56, 0, false, 2, false, &.{}, true);
+    try std.testing.expectEqual(base + h3.gridRows(768, 448), fl2va_chain);
+
+    const cont_rows = chainContinuationRows(768, 448, 56, true);
+    const tail = h3.temporalShape(22);
+    try std.testing.expectEqual(@as(u64, tail.latent_t) * h3.gridRows(768, 448) + 2 * @as(u64, tail.audio_t), cont_rows);
+    // Unsnapped frame counts snap UP like `requestRows` (10 -> 22 -> 22-frame tail).
+    try std.testing.expectEqual(cont_rows, chainContinuationRows(768, 448, 10, true));
+
+    const refs = [_]RefRowItem{
+        .{ .is_image = true, .width = 768, .height = 448, .latent_t = 1, .audio_t = 0 },
+        .{ .is_image = false, .width = 0, .height = 0, .latent_t = 0, .audio_t = 12 },
+    };
+    const ref_chain = worstChainRows(768, 448, 56, 0, false, 2, true, &refs, true);
+    try std.testing.expectEqual(base + refRows(&refs) + cont_rows, ref_chain);
+    const silent_ref_chain = worstChainRows(768, 448, 56, 0, false, 2, true, &refs, false);
+    try std.testing.expectEqual(ref_chain - 2 * @as(u64, tail.audio_t), silent_ref_chain);
+}
+
+test "h3 plan: stock 768x448 REF2VA image+video request bills user refs on single-window and adds continuation when chained" {
+    const ref_vid_shape = h3.temporalShape(22);
+    const refs = [_]RefRowItem{
+        .{ .is_image = true, .width = 768, .height = 448, .frames = 1, .latent_t = 1, .audio_t = 0 },
+        .{ .is_image = false, .width = 768, .height = 448, .frames = 22, .latent_t = ref_vid_shape.latent_t, .audio_t = ref_vid_shape.audio_t },
+    };
+    const base_rows = requestRows(768, 448, 124, 0);
+    try std.testing.expectEqual(@as(u64, 12846), base_rows);
+
+    // Single-window REF2VA adds image (336) + 22f soundtracked video (7*336 + 2*37 = 2426) = +2762 rows
+    // and bills the 22f video reference's clip copies above a single tile pass.
+    const single_rows = worstChainRows(768, 448, 124, 0, false, 1, true, &refs, true);
+    try std.testing.expectEqual(base_rows + 336 + 2426, single_rows);
+    const base_held = h3.encodePassBytes();
+    const single_held = requestEncodeHeld(768, 448, 124, false, 1, true, &refs);
+    try std.testing.expectEqual(encodeHeldBytes(768, 448, 22), single_held);
+    try std.testing.expectEqual(h3.encodeClipBytes(768, 448, 22), single_held - base_held);
+
+    // Chaining adds one 22f continuation tail (+2426 rows) with no extra pixel-encode clip when refVideoCanvas == gen.
+    const chained_rows = worstChainRows(768, 448, 124, 0, false, 2, true, &refs, true);
+    try std.testing.expectEqual(single_rows + 2426, chained_rows);
+    try std.testing.expectEqual(single_held, requestEncodeHeld(768, 448, 124, false, 2, true, &refs));
 }

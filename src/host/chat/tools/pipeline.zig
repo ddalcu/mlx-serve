@@ -49,7 +49,7 @@ pub fn shouldParseToolCalls(finish_details: ?[]const u8) bool {
 /// never closed is reasoning to its last byte, so a call written in it is not work, also when the generation
 /// ended on EOS (finish "stop"): a call inside the think block is never recovered (docs/gotchas/tool-calling.md).
 pub fn toolParseText(text: []const u8, opened_by_template: bool) []const u8 {
-    if (opened_by_template and chat_mod.splitThinkBlockKeepingMarkup(text, true, true).content.len == 0) return "";
+    if (opened_by_template and chat_mod.splitThinkBlockKeepingMarkup(text, true, true, null).content.len == 0) return "";
     return text;
 }
 
@@ -131,7 +131,89 @@ pub fn parseToolCallsForRequest(
     /// client-requested behavior, not a repair heuristic.
     allow_parallel: bool,
 ) !?[]chat_mod.ParsedToolCall {
-    var parsed_calls = try chat_mod.parseToolCalls(allocator, text);
+    return parseToolCallsForRequestOpts(allocator, text, tools_json, allow_parallel, true, true);
+}
+
+/// Same chokepoint for post-think content whose reasoning block was already removed.
+pub fn parseToolCallsForRequestContent(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    tools_json: ?[]const u8,
+    allow_parallel: bool,
+) !?[]chat_mod.ParsedToolCall {
+    return parseToolCallsForRequestOpts(allocator, text, tools_json, allow_parallel, false, false);
+}
+
+const SplitResponse = @import("../reasoning/request.zig").SplitResponse;
+
+/// Parse tool calls after splitting reasoning once by dialect: `.bare_think` and `.gemma` pass
+/// only the separated answer without re-scanning for reasoning tags; channel-header dialects
+/// keep their segment headers (with Muse's `to=self` reasoning stripped before parsing).
+pub fn parseToolCallsForDialect(
+    allocator: std.mem.Allocator,
+    raw_text: []const u8,
+    split_content: []const u8,
+    dialect: ?chat_mod.Dialect,
+    opens_think: bool,
+    tools_json: ?[]const u8,
+    allow_parallel: bool,
+) !?[]chat_mod.ParsedToolCall {
+    const d = dialect orelse return parseToolCallsForRequest(allocator, toolParseText(raw_text, opens_think), tools_json, allow_parallel);
+    return switch (d) {
+        .bare_think, .suffixed_think, .gemma => parseToolCallsForRequestContent(allocator, split_content, tools_json, allow_parallel),
+        .muse => parseToolCallsForRequestOpts(allocator, raw_text, tools_json, allow_parallel, false, true),
+        .harmony, .inkling => parseToolCallsForRequestContent(allocator, raw_text, tools_json, allow_parallel),
+    };
+}
+
+/// Shared end-of-stream tool parse over `ReasoningGate.toolParsePlan`.
+pub fn parseToolCallsFromPlan(
+    allocator: std.mem.Allocator,
+    plan: chat_mod.ToolParsePlan,
+    dialect: ?chat_mod.Dialect,
+    opens_think: bool,
+    tools_json: ?[]const u8,
+    allow_parallel: bool,
+) !?[]chat_mod.ParsedToolCall {
+    if (plan.content_only) {
+        if (plan.text.len == 0) return null;
+        return parseToolCallsForRequestContent(allocator, plan.text, tools_json, allow_parallel);
+    }
+    return parseToolCallsForDialect(allocator, plan.raw_text, plan.text, dialect, opens_think, tools_json, allow_parallel);
+}
+
+/// Shared non-stream / Responses tool parse over `SplitResponse`.
+pub fn parseToolCallsFromSplit(
+    allocator: std.mem.Allocator,
+    split: SplitResponse,
+    dialect: ?chat_mod.Dialect,
+    opens_think: bool,
+    tools_json: ?[]const u8,
+    allow_parallel: bool,
+) !?[]chat_mod.ParsedToolCall {
+    if (split.parse_content_only) {
+        if (split.content_for_tools.len == 0) return null;
+        return parseToolCallsForRequestContent(allocator, split.content_for_tools, tools_json, allow_parallel);
+    }
+    return parseToolCallsForDialect(allocator, split.final_text, split.content_for_tools, dialect, opens_think, tools_json, allow_parallel);
+}
+
+fn parseToolCallsForRequestOpts(
+    allocator: std.mem.Allocator,
+    text: []const u8,
+    tools_json: ?[]const u8,
+    allow_parallel: bool,
+    strip_think: bool,
+    strip_muse_reasoning: bool,
+) !?[]chat_mod.ParsedToolCall {
+    // Muse plans its call inside the private to=self segment before making it: only the other segments call.
+    const stripped = if (strip_muse_reasoning) try chat_mod.withoutMuseReasoning(allocator, text) else null;
+    defer if (stripped) |t| allocator.free(t);
+    const src = stripped orelse text;
+    var parsed_calls = if (strip_think)
+        try chat_mod.parseToolCalls(allocator, src)
+    else
+        try chat_mod.parseToolCallsFromContent(allocator, src);
     // Heuristically-inferred raw-JSON calls must name a DECLARED tool — a
     // truncated data object ({"name": "George Washington", …}) is not a call.
     // Deliberately NOT gated on g_tool_autocorrect: this corrects our own
@@ -140,7 +222,13 @@ pub fn parseToolCallsForRequest(
         if (tools_json) |tj| parsed_calls = try chat_mod.filterInferredBySchema(allocator, c, tj);
     }
     var calls = parsed_calls orelse
-        (if (tools_json) |tj| try chat_mod.inferBareJsonToolCalls(allocator, text, tj) else null) orelse
+        (if (tools_json) |tj|
+            (if (strip_think)
+                try chat_mod.inferBareJsonToolCalls(allocator, src, tj)
+            else
+                try chat_mod.inferBareJsonToolCallsFromContent(allocator, src, tj))
+        else
+            null) orelse
         return null;
     if (!allow_parallel and calls.len > 1) {
         log.info("  parallel_tool_calls=false: clamping {d} parsed calls to the first\n", .{calls.len});
@@ -568,6 +656,45 @@ test "a call in a thought the template opened and the model never closed is not 
     }
 }
 
+test "parseToolCallsForRequest: an ATEM block planned in Muse's to=self reasoning is not a call" {
+    // Muse-Glimmer 1.5 4-bit packs write the call they plan inside the reasoning segment, then make it in the tool
+    // segment: one call, not two.
+    const allocator = std.testing.allocator;
+    const tools =
+        \\[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"city":{"type":"string"},"units":{"type":"string"}},"required":["city"]}}}]
+    ;
+    const block = "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n" ++
+        "<atem:parameter name=\"units\">celsius</atem:parameter>\n</atem:invoke>\n</atem:function_calls>";
+    const text = " to=self<|message|>Probably:\n\n" ++ block ++ "\n\nWe should do that.<|eom|>" ++
+        "<|start|>assistant to=commentary<|message|>Checking the weather.<|eom|>" ++
+        "<|start|>assistant to=get_weather<|message|>" ++ block;
+    const calls = (try parseToolCallsForRequest(allocator, text, tools, true)).?;
+    defer {
+        for (calls) |tc| {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        allocator.free(calls);
+    }
+    try std.testing.expectEqual(@as(usize, 1), calls.len);
+    try std.testing.expectEqualStrings("get_weather", calls[0].name);
+    // A plan alone, with no tool segment, calls nothing.
+    const plan_only = " to=self<|message|>Plan: " ++ block ++ "<|eom|><|start|>assistant to=user<|message|>Done.";
+    try std.testing.expect(try parseToolCallsForRequest(allocator, plan_only, tools, true) == null);
+    // The dialect-routed chokepoint strips Muse `to=self` reasoning the same way.
+    const d_calls = (try parseToolCallsForDialect(allocator, text, "", .muse, false, tools, true)).?;
+    defer {
+        for (d_calls) |tc| {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        allocator.free(d_calls);
+    }
+    try std.testing.expectEqual(@as(usize, 1), d_calls.len);
+    try std.testing.expectEqualStrings("get_weather", d_calls[0].name);
+    try std.testing.expect(try parseToolCallsForDialect(allocator, plan_only, "Done.", .muse, false, tools, true) == null);
+}
+
 test "parseToolCallsForRequest: bare <invoke> string params keep their bytes (package.json class)" {
     const allocator = std.testing.allocator;
     const tools =
@@ -591,4 +718,246 @@ test "parseToolCallsForRequest: bare <invoke> string params keep their bytes (pa
     try std.testing.expectEqualStrings("{\n  \"name\": \"x\"\n}", obj.get("content").?.string);
     try std.testing.expectEqualStrings("\"version\"", obj.get("old").?.string);
     try std.testing.expectEqual(true, obj.get("replace_all").?.bool);
+}
+
+test "parseToolCallsForRequestContent: prose JSON after quoted </think> is not promoted, foreign <channel|> preserves call" {
+    const allocator = std.testing.allocator;
+    const read_tools =
+        \\[{"type":"function","function":{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}}]
+    ;
+    // Prose example quoting `</think>` before a JSON snippet must not trigger bare-JSON inference.
+    const prose = "Example after </think> {\"path\":\"demo\"}";
+    try std.testing.expect(try parseToolCallsForRequestContent(allocator, prose, read_tools, true) == null);
+
+    // Non-atomic bare-think thinking-off answer mentioning foreign `<channel|>` keeps its tool call.
+    const write_tools =
+        \\[{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{}}}}]
+    ;
+    const raw = "<tool_call>{\"name\":\"write\",\"arguments\":{}}</tool_call> mention <channel|>";
+    const split = chat_mod.splitThinkBlockKeepingMarkup(raw, false, false, .bare_think);
+    const calls = (try parseToolCallsForDialect(allocator, raw, split.content, .bare_think, false, write_tools, true)) orelse
+        return error.TestExpectedEqual;
+    defer {
+        for (calls) |tc| {
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        allocator.free(calls);
+    }
+    try std.testing.expectEqual(@as(usize, 1), calls.len);
+    try std.testing.expectEqualStrings("write", calls[0].name);
+    try std.testing.expectEqualStrings("{}", calls[0].arguments);
+}
+
+test "parseToolCallsForRequest: raw JSON, ATEM, and Mistral [TOOL_CALLS] nesting with schema filter" {
+    const allocator = std.testing.allocator;
+    const tools =
+        \\[{"type":"function","function":{"name":"write","parameters":{"type":"object","properties":{"text":{"type":"string"},"name":{"type":"string"},"arguments":{"type":"object"}}}}}]
+    ;
+    const freeCalls = struct {
+        fn free(a: std.mem.Allocator, calls: []chat_mod.ParsedToolCall) void {
+            for (calls) |tc| {
+                a.free(tc.name);
+                a.free(tc.arguments);
+            }
+            a.free(calls);
+        }
+    }.free;
+
+    // 1. Repro A: raw JSON object containing quoted `[TOOL_CALLS]` keeps outer `write` (`inferred=true`).
+    {
+        const text = "{\"name\":\"write\",\"arguments\":{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}}";
+        const calls = (try parseToolCallsForRequest(allocator, text, tools, true)).?;
+        defer freeCalls(allocator, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("write", calls[0].name);
+        try std.testing.expect(calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("[TOOL_CALLS]example[ARGS]{}", parsed.value.object.get("text").?.string);
+    }
+
+    // 2. Raw JSON array with Repro A + second call preserves BOTH outer calls (`inferred=true`).
+    {
+        const text = "[{\"name\":\"write\",\"arguments\":{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}},{\"name\":\"write\",\"arguments\":{\"text\":\"ok\"}}]";
+        const calls = (try parseToolCallsForRequest(allocator, text, tools, true)).?;
+        defer freeCalls(allocator, calls);
+        try std.testing.expectEqual(@as(usize, 2), calls.len);
+        try std.testing.expectEqualStrings("write", calls[0].name);
+        try std.testing.expect(calls[0].inferred);
+        try std.testing.expectEqualStrings("write", calls[1].name);
+        try std.testing.expect(calls[1].inferred);
+        const p0 = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer p0.deinit();
+        try std.testing.expectEqualStrings("[TOOL_CALLS]example[ARGS]{}", p0.value.object.get("text").?.string);
+        const p1 = try std.json.parseFromSlice(std.json.Value, allocator, calls[1].arguments, .{});
+        defer p1.deinit();
+        try std.testing.expectEqualStrings("ok", p1.value.object.get("text").?.string);
+    }
+
+    // 3. Repro B: Mistral wrapping `<atem:invoke>` stays Mistral `write` (`inferred=false`).
+    {
+        const text = "[TOOL_CALLS]write[ARGS]{\"text\":\"<atem:invoke name='example'></atem:invoke>\"}";
+        const calls = (try parseToolCallsForRequest(allocator, text, tools, true)).?;
+        defer freeCalls(allocator, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("write", calls[0].name);
+        try std.testing.expect(!calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("<atem:invoke name='example'></atem:invoke>", parsed.value.object.get("text").?.string);
+    }
+
+    // 4. Reverse ATEM wrapping `[TOOL_CALLS]` stays ATEM `write`.
+    {
+        const text = "<atem:invoke name=\"write\"><atem:parameter name=\"text\">[TOOL_CALLS]example[ARGS]{}</atem:parameter></atem:invoke>";
+        const calls = (try parseToolCallsForRequest(allocator, text, tools, true)).?;
+        defer freeCalls(allocator, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("write", calls[0].name);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("[TOOL_CALLS]example[ARGS]{}", parsed.value.object.get("text").?.string);
+    }
+
+    // 5. Legitimate Mistral wrapper whose args themselves contain `name`/`arguments` stays Mistral (`inferred=false`).
+    {
+        const text = "[TOOL_CALLS]write[ARGS]{\"name\":\"inner\",\"arguments\":{\"k\":1}}";
+        const calls = (try parseToolCallsForRequest(allocator, text, tools, true)).?;
+        defer freeCalls(allocator, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("write", calls[0].name);
+        try std.testing.expect(!calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("inner", parsed.value.object.get("name").?.string);
+    }
+
+    // 6. Deferred fallback: unparsed `<function=` prose + raw JSON containing quoted `[TOOL_CALLS]` keeps raw JSON `write` (`inferred=true`).
+    {
+        const text = "Do not use <function=foo> here: {\"name\":\"write\",\"arguments\":{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}}";
+        const calls = (try parseToolCallsForRequest(allocator, text, tools, true)).?;
+        defer freeCalls(allocator, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("write", calls[0].name);
+        try std.testing.expect(calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("[TOOL_CALLS]example[ARGS]{}", parsed.value.object.get("text").?.string);
+    }
+
+    // 7. Prefix sweep: truncated raw JSON wrapping quoted `[TOOL_CALLS]` must NEVER emit `example` on any prefix.
+    {
+        const full = "{\"name\":\"write\",\"arguments\":{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}}";
+        for (0..full.len + 1) |n| {
+            if (try parseToolCallsForRequest(allocator, full[0..n], tools, true)) |calls| {
+                defer freeCalls(allocator, calls);
+                try std.testing.expectEqual(@as(usize, 1), calls.len);
+                try std.testing.expectEqualStrings("write", calls[0].name);
+                try std.testing.expect(calls[0].inferred);
+            }
+        }
+        const full_calls = (try parseToolCallsForRequest(allocator, full, tools, true)).?;
+        defer freeCalls(allocator, full_calls);
+        try std.testing.expectEqual(@as(usize, 1), full_calls.len);
+        try std.testing.expectEqualStrings("write", full_calls[0].name);
+        try std.testing.expect(full_calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, full_calls[0].arguments, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("[TOOL_CALLS]example[ARGS]{}", parsed.value.object.get("text").?.string);
+    }
+
+    // 8. Prefix sweep: truncated Mistral wrapping quoted `[TOOL_CALLS]` must NEVER emit `example` on any prefix.
+    {
+        const full = "[TOOL_CALLS]write[ARGS]{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}";
+        for (0..full.len + 1) |n| {
+            if (try parseToolCallsForRequest(allocator, full[0..n], tools, true)) |calls| {
+                defer freeCalls(allocator, calls);
+                try std.testing.expectEqual(@as(usize, 1), calls.len);
+                try std.testing.expectEqualStrings("write", calls[0].name);
+                try std.testing.expect(!calls[0].inferred);
+            }
+        }
+        const full_calls = (try parseToolCallsForRequest(allocator, full, tools, true)).?;
+        defer freeCalls(allocator, full_calls);
+        try std.testing.expectEqual(@as(usize, 1), full_calls.len);
+        try std.testing.expectEqualStrings("write", full_calls[0].name);
+        try std.testing.expect(!full_calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, full_calls[0].arguments, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("[TOOL_CALLS]example[ARGS]{}", parsed.value.object.get("text").?.string);
+    }
+
+    // 9. Prose tag mentions before an outer Mistral call wrapping ATEM / XML / Hermes / JSON stay Mistral `write`.
+    const prose_mistral_cases = [_]struct { text: []const u8, expected_text: []const u8 }{
+        .{
+            .text = "I'll write the <tool_call> example. [TOOL_CALLS]write[ARGS]{\"text\":\"<atem:invoke name='example'></atem:invoke>\"}",
+            .expected_text = "<atem:invoke name='example'></atem:invoke>",
+        },
+        .{
+            .text = "I'll write the <function=foo> example. [TOOL_CALLS]write[ARGS]{\"text\":\"<atem:invoke name='example'></atem:invoke>\"}",
+            .expected_text = "<atem:invoke name='example'></atem:invoke>",
+        },
+        .{
+            .text = "I'll write the <atem:invoke> example. [TOOL_CALLS]write[ARGS]{\"text\":\"<atem:invoke name='example'></atem:invoke>\"}",
+            .expected_text = "<atem:invoke name='example'></atem:invoke>",
+        },
+        .{
+            .text = "I'll write the <atem:invoke ...> example. [TOOL_CALLS]write[ARGS]{\"text\":\"<atem:invoke name='example'></atem:invoke>\"}",
+            .expected_text = "<atem:invoke name='example'></atem:invoke>",
+        },
+        .{
+            .text = "I'll write the <tool_call> example. [TOOL_CALLS]write[ARGS]{\"text\":\"<tool_call>{\\\"name\\\":\\\"example\\\",\\\"arguments\\\":{}}</tool_call>\"}",
+            .expected_text = "<tool_call>{\"name\":\"example\",\"arguments\":{}}</tool_call>",
+        },
+        .{
+            .text = "I'll write the <tool_call> example. [TOOL_CALLS]write[ARGS]{\"text\":\"<function=example><parameter=a>1</parameter></function>\"}",
+            .expected_text = "<function=example><parameter=a>1</parameter></function>",
+        },
+    };
+    for (prose_mistral_cases) |tc| {
+        const calls = (try parseToolCallsForRequest(allocator, tc.text, tools, true)).?;
+        defer freeCalls(allocator, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("write", calls[0].name);
+        try std.testing.expect(!calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(tc.expected_text, parsed.value.object.get("text").?.string);
+    }
+
+    // 10. Prose `<atem:invoke>` before `<tool_call>` wrapping `[TOOL_CALLS]` keeps `<tool_call>` `write`.
+    {
+        const text = "I'll mention <atem:invoke> in prose. <tool_call>{\"name\":\"write\",\"arguments\":{\"text\":\"[TOOL_CALLS]example[ARGS]{}\"}}</tool_call>";
+        const calls = (try parseToolCallsForRequest(allocator, text, tools, true)).?;
+        defer freeCalls(allocator, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("write", calls[0].name);
+        try std.testing.expect(!calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("[TOOL_CALLS]example[ARGS]{}", parsed.value.object.get("text").?.string);
+    }
+
+    // 11. Prose edge cases (`{x}`, `"[a]"`, unbalanced delimiters, prior JSON/array, stray `{"k": "val`) before real Mistral call.
+    const prose_prefixes = [_][]const u8{
+        "Note {x} here. ",
+        "Quote \"[a]\" here. ",
+        "Unbalanced { and [ and \" here. ",
+        "Prior {\"a\":\"x\\\"\"} done. ",
+        "Array [\"a\",\"b\"] done. ",
+        "Stray unclosed {\"k\": \"val ",
+    };
+    for (prose_prefixes) |prefix| {
+        const text = try std.fmt.allocPrint(allocator, "{s}[TOOL_CALLS]write[ARGS]{{\"text\":\"ok\"}}", .{prefix});
+        defer allocator.free(text);
+        const calls = (try parseToolCallsForRequest(allocator, text, tools, true)).?;
+        defer freeCalls(allocator, calls);
+        try std.testing.expectEqual(@as(usize, 1), calls.len);
+        try std.testing.expectEqualStrings("write", calls[0].name);
+        try std.testing.expect(!calls[0].inferred);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, calls[0].arguments, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("ok", parsed.value.object.get("text").?.string);
+    }
 }

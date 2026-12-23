@@ -17,7 +17,7 @@ const mlx = @import("../../mlx/ffi.zig");
 const log = @import("../../sdk/util/log.zig");
 const model_mod = @import("../../sdk/weights/load.zig");
 const scope_mod = @import("../../mlx/scope.zig");
-const sparse = @import("sparse.zig");
+const sparse = @import("../../sdk/mesh/sparse.zig");
 const graph_call = @import("../../sdk/media/graph_call.zig").call;
 const gelu_blk = @import("../../sdk/blocks/mlp/gelu.zig");
 const modulate_blk = @import("../../sdk/blocks/dit/modulate.zig");
@@ -25,6 +25,7 @@ const timestep = @import("../../sdk/blocks/dit/timestep.zig");
 const flow_match = @import("../../sdk/blocks/schedulers/flow_match.zig");
 const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
 const kern = @import("kernels.zig");
+const ss_decoder = @import("../../sdk/mesh/ss_decoder.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const int8_attn = @import("../../sdk/blocks/dit/int8_attn.zig");
 
@@ -563,138 +564,8 @@ fn readFile(io: std.Io, gpa: std.mem.Allocator, path: []const u8) ![]u8 {
 
 // ── Sparse-structure decoder ────────────────────────────────────────────────
 
-/// `SparseStructureDecoder` (the TRELLIS v1 `ss_dec_conv3d_16l8_fp16` checkpoint): the 16^3 x 8 latent
-/// through conv3d ResBlocks and two pixel-shuffle upsamples to 64^3 occupancy logits. Channels-last.
-pub const SsDecoder = struct {
-    gpa: std.mem.Allocator,
-    act: mlx.mlx_dtype,
-    input: Conv3d,
-    res: []ResBlock,
-    ups: []Conv3d,
-    out_norm_w: A,
-    out_norm_b: A,
-    out_conv: Conv3d,
-    owned: std.ArrayList(A) = .empty,
-
-    const Conv3d = struct { w: A, b: A };
-
-    const ResBlock = struct { n1w: A, n1b: A, c1: Conv3d, n2w: A, n2b: A, c2: Conv3d };
-
-    /// Layer order of the published checkpoint: the middle block, then per stage two ResBlocks and
-    /// (between stages) the upsample conv, all numbered in one `blocks.N` sequence.
-    pub fn load(gpa: std.mem.Allocator, w: *const Weights, act: mlx.mlx_dtype) !SsDecoder {
-        var d = SsDecoder{ .gpa = gpa, .act = act, .input = undefined, .res = &.{}, .ups = &.{}, .out_norm_w = undefined, .out_norm_b = undefined, .out_conv = undefined };
-        errdefer d.deinit();
-        d.input = try d.conv(w, "input_layer");
-        d.out_norm_w = try scope_mod.getW(w, "out_layer.0.weight", .{});
-        d.out_norm_b = try scope_mod.getW(w, "out_layer.0.bias", .{});
-        d.out_conv = try d.conv(w, "out_layer.2");
-        var key: [64]u8 = undefined;
-        var n_blocks: usize = 0;
-        while (w.get(try std.fmt.bufPrint(&key, "blocks.{d}.norm1.weight", .{n_blocks})) != null or w.get(try std.fmt.bufPrint(&key, "blocks.{d}.conv.weight", .{n_blocks})) != null) n_blocks += 1;
-        var n_up: usize = 0;
-        for (0..n_blocks) |i| n_up += @intFromBool(w.get(try std.fmt.bufPrint(&key, "blocks.{d}.conv.weight", .{i})) != null);
-        d.res = try gpa.alloc(ResBlock, 2 + n_blocks - n_up);
-        d.ups = try gpa.alloc(Conv3d, n_up);
-        var ri: usize = 0;
-        var ui: usize = 0;
-        for (0..2) |i| {
-            d.res[ri] = try d.resBlock(w, "middle_block.{d}", i);
-            ri += 1;
-        }
-        for (0..n_blocks) |i| {
-            if (w.get(try std.fmt.bufPrint(&key, "blocks.{d}.conv.weight", .{i})) != null) {
-                d.ups[ui] = try d.convAt(w, "blocks.{d}.conv", i);
-                ui += 1;
-            } else {
-                d.res[ri] = try d.resBlock(w, "blocks.{d}", i);
-                ri += 1;
-            }
-        }
-        return d;
-    }
-
-    /// Conv weight `[O, I, 3, 3, 3]` -> channels-last `[O, 3, 3, 3, I]`, kept in `owned`.
-    fn conv(self: *SsDecoder, w: *const Weights, comptime name: []const u8) !Conv3d {
-        return self.convAt(w, name, 0);
-    }
-
-    fn convAt(self: *SsDecoder, w: *const Weights, comptime fmt: []const u8, i: usize) !Conv3d {
-        const s = mlx.gpuStream();
-        defer _ = mlx.mlx_stream_free(s);
-        const src = if (comptime std.mem.indexOf(u8, fmt, "{d}") != null) try scope_mod.getW(w, fmt ++ ".weight", .{i}) else try scope_mod.getW(w, fmt ++ ".weight", .{});
-        var o = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_transpose_axes(&o, src, &[_]c_int{ 0, 2, 3, 4, 1 }, 5, s));
-        errdefer _ = mlx.mlx_array_free(o);
-        try mlx.check(mlx.mlx_array_eval(o));
-        try self.owned.append(self.gpa, o);
-        const b = if (comptime std.mem.indexOf(u8, fmt, "{d}") != null) try scope_mod.getW(w, fmt ++ ".bias", .{i}) else try scope_mod.getW(w, fmt ++ ".bias", .{});
-        return .{ .w = o, .b = b };
-    }
-
-    fn resBlock(self: *SsDecoder, w: *const Weights, comptime fmt: []const u8, i: usize) !ResBlock {
-        return .{
-            .n1w = try scope_mod.getW(w, fmt ++ ".norm1.weight", .{i}),
-            .n1b = try scope_mod.getW(w, fmt ++ ".norm1.bias", .{i}),
-            .c1 = try self.convAt(w, fmt ++ ".conv1", i),
-            .n2w = try scope_mod.getW(w, fmt ++ ".norm2.weight", .{i}),
-            .n2b = try scope_mod.getW(w, fmt ++ ".norm2.bias", .{i}),
-            .c2 = try self.convAt(w, fmt ++ ".conv2", i),
-        };
-    }
-
-    pub fn deinit(self: *SsDecoder) void {
-        self.gpa.free(self.res);
-        self.gpa.free(self.ups);
-        for (self.owned.items) |a| _ = mlx.mlx_array_free(a);
-        self.owned.deinit(self.gpa);
-    }
-
-    fn apply(sc: *Scope, c: Conv3d, x: A) !A {
-        var o = mlx.mlx_array_new();
-        const y = try sc.res(mlx.mlx_conv3d(&o, x, try asLike(sc, c.w, x), 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, sc.s), &o);
-        return sc.add(y, try asLike(sc, c.b, x));
-    }
-
-    fn norm(sc: *Scope, x: A, w: A, b: A) !A {
-        return layerNorm(sc, x, try asLike(sc, w, x), try asLike(sc, b, x), FINAL_LN_EPS);
-    }
-
-    fn resForward(sc: *Scope, r: ResBlock, x: A) !A {
-        var h = try apply(sc, r.c1, try sc.silu(try norm(sc, x, r.n1w, r.n1b)));
-        h = try apply(sc, r.c2, try sc.silu(try norm(sc, h, r.n2w, r.n2b)));
-        return sc.add(h, x);
-    }
-
-    /// `[B, D, H, W, 8C]` -> `[B, 2D, 2H, 2W, C]`: channel `c*8 + (a*4 + b*2 + e)` lands at offset (a, b, e).
-    fn pixelShuffle(sc: *Scope, x: A) !A {
-        const sh = mlx.getShape(x);
-        const c = @divExact(sh[4], 8);
-        const split = try sc.reshape(x, &.{ sh[0], sh[1], sh[2], sh[3], c, 2, 2, 2 });
-        const moved = try sc.transpose(split, &.{ 0, 1, 5, 2, 6, 3, 7, 4 });
-        return sc.reshape(moved, &.{ sh[0], sh[1] * 2, sh[2] * 2, sh[3] * 2, c });
-    }
-
-    /// `z` `[1, C, D, H, W]` f32 (the layout the flow produces). Returns `[1, 64, 64, 64]` logits (f32).
-    pub fn forward(self: *const SsDecoder, sc: *Scope, z: A) !A {
-        const x = try sc.transpose(z, &.{ 0, 2, 3, 4, 1 });
-        var h = try sc.astype(try apply(sc, self.input, x), self.act);
-        h = try resForward(sc, self.res[0], h);
-        h = try resForward(sc, self.res[1], h);
-        // Per stage: two ResBlocks, then the upsample conv (all but the last stage).
-        var ri: usize = 2;
-        for (0..self.ups.len + 1) |stage| {
-            h = try resForward(sc, self.res[ri], h);
-            h = try resForward(sc, self.res[ri + 1], h);
-            ri += 2;
-            if (stage < self.ups.len) h = try pixelShuffle(sc, try apply(sc, self.ups[stage], h));
-        }
-        h = try sc.astype(h, .float32);
-        h = try apply(sc, self.out_conv, try sc.silu(try norm(sc, h, self.out_norm_w, self.out_norm_b)));
-        const sh = mlx.getShape(h);
-        return sc.reshape(h, &.{ sh[0], sh[1], sh[2], sh[3] });
-    }
-};
+/// Shared TRELLIS v1 `SparseStructureDecoder` (`src/sdk/mesh/ss_decoder.zig`).
+pub const SsDecoder = ss_decoder.SsDecoder;
 
 /// The cells where `logits` (`[res^3]`, x slowest) are positive, as `[n, 4]` (batch 0, x, y, z) at
 /// `target` resolution: a coarser target keeps a cell when ANY of its `(res/target)^3` children is

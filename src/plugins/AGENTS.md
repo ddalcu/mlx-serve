@@ -4,6 +4,8 @@ Shared rules for configs, tokenizers, weights, quant, vision, media and parity. 
 
 ## Rules
 
+- Call `Request.refuseFmt` only when returning a refusal. It writes the host's message immediately and overrides any later error.
+
 Configs, templates, tokenizers:
 - **Config JSON is untrusted**: use the checked readers in `model.zig`; optional nulls retain defaults, explicit disable sentinels and guarded skips remain valid, and unsafe narrowing or dimensions return named errors.
 - **A marker family that is GLM/`<think>` under another spelling is ALIASED at decode, never re-parsed** (K2 `<ifm|…>` → `Tokenizer.marker_aliases`); only the rendered prompt keeps the pack's spelling (`k2ThinkOpenerAt`). JSON-schema + thinking on K2 keeps thinking off (known).
@@ -40,6 +42,9 @@ Weights, quant, loading:
 - **A GGUF weight is `.gguf` ONLY when its scales are the bool TYPE SENTINEL**: affine-coded types load as MLX affine
   triples and floats dense, so a reader keying on "GGUF set + scales" sent affine codes to `gather_qmm` as `gguf`
   (`ggufProj`, llama `modeOf`). Raw ggml bytes only through `kernels.infoOf`; such a weight has no biases.
+- **A `model_type` a plugin claims is also listed in `engines/mlx/plugin/served.zig`**: the claimant lookup asks that
+  list first, so an unlisted type is refused as `PluginDeclinedNoLegacy` with no reason logged, while fixture tests
+  (which skip it) pass. Guard: `plugin claimant: every type a registered model plugin claims is served`.
 - **A claim checks what the model reads IN PLACE too** (`gguf.Arch.readsInPlace`): a tensor the loader skips is not
   type-checked by `serves`, so a DeepSeek-V4.1 set with a Q5_K Engram table passed the claim though its reader
   refuses it at load (`EngramTableGeometry`); a decline hands the set to llama.cpp. Guard: `unsupportedReason: a

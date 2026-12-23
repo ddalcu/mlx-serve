@@ -88,6 +88,7 @@ pub fn armGlp(self: *Trunk, armed: glp_mod.Armed) !void {
 /// The end of decoder layer `layer`: a vector that steers it folds the layer's deferred write in and takes the
 /// direction out of the stream; an unsteered layer keeps the write deferred for the next read's kernel.
 pub fn steer(self: *Trunk, layer: usize, h: *mlx.mlx_array, batch: c_int, seq_len: c_int, pending: *?HcPending) !void {
+    if (!self.glp_on) return;
     const g = if (self.glp) |*g| g else return;
     const l = (if (layer < g.layers.len) g.layers[layer] else null) orelse return;
     try self.hcFlush(h, batch, seq_len, pending);

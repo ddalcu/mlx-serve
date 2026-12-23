@@ -29,7 +29,6 @@ const mlx_gguf = @import("../../sdk/quant/gguf/claim.zig");
 const media_mod = @import("../media_jobs/gen.zig");
 const transcription_mod = @import("../api/audio/transcription.zig");
 const stb = @import("stb");
-const webp = @import("webp");
 const metrics = @import("../status.zig");
 const instr = @import("../metrics/metrics.zig");
 
@@ -48,6 +47,8 @@ pub var active_conn_threads = std.atomic.Value(u32).init(0);
 /// otherwise. Gates the gauge-sampler thread and the /metrics + /metrics.json
 /// routes. When null, `/metrics*` return 503, which the console reads as "metrics off".
 pub var g_metrics: ?*instr.Metrics = null;
+/// Guarded by the registry mutex. Permits outlive map growth, settings edits and unloads.
+pub var model_queues: std.StringHashMapUnmanaged(*@import("model_queue.zig").Queue) = .empty;
 /// Optional global API key (`--api-key`). When set, every NON-LOOPBACK request
 /// (i.e. from another machine over the network) except the `/health` probe and
 /// CORS preflight requires the key — the OpenAI/Anthropic/Ollama APIs AND the
@@ -500,8 +501,10 @@ pub fn serve(
 
     global_registry = scheduler.registry;
     defer global_registry = null;
+    defer @import("model_queue.zig").deinit(scheduler.registry.allocator);
     request_model.g_model_aliases.alloc = scheduler.registry.allocator;
     request_model.g_model_aliases.path = model_settings_mod.defaultPath(&request_model.g_model_aliases_path);
+    scheduler.registry.pin_settings = &request_model.g_model_aliases;
     sampling.g_generation_settings.alloc = scheduler.registry.allocator;
     sampling.g_generation_settings.path = model_settings_mod.homeFile(&sampling.g_generation_settings_path, "generation-settings.json");
 
@@ -535,21 +538,11 @@ pub fn serve(
         }
     }
 
-    // `--max-concurrent N` is honored when the model can ride the batched
-    // decode kernel (pure-attention, no SSM/MoE/encoder). Hybrid / MoE /
-    // encoder architectures clamp to 1 — they need single-slot serial
-    // because the batched kernel doesn't model their state. DSV4 is
-    // honored (per-slot LatentKVCache landed in Plan 04 Section 4
-    // Phase A+B; Section B fix excludes DSV4 from
-    // `Scheduler.batchable` so two DSV4 slots fall through to per-slot
-    // `runSingleDecodeTick` — sequential through the inference thread,
-    // safe).
-    // `--max-concurrent` sizes the submit queue; requests decode together at
-    // any value unless `--no-batched-decode` holds each model to one. Whether
-    // concurrent requests share ONE forward is the model's answer, printed at
-    // every value so a default-1 boot does not read as "one at a time".
+    // Tensor workers also use the submit limit to bound their live caches.
     if (load_params.no_batched_decode) {
         log.info("Concurrency: --max-concurrent={d}, --no-batched-decode: one request decodes at a time\n", .{max_concurrent});
+    } else if (config.dist_tensor_slots != null and !mlx_engine.api().batches_decode(config)) {
+        log.info("Concurrency: --max-concurrent={d}, batched decode off (one live tensor slot)\n", .{max_concurrent});
     } else if (mlx_engine.api().batches_decode(config)) {
         log.info("Concurrency: --max-concurrent={d}, batched decode on\n", .{max_concurrent});
         if (launch().prefix_cache_capacity > 0 and launch().prefix_cache_capacity < max_concurrent) launch().prefix_cache_capacity = max_concurrent;
@@ -746,15 +739,9 @@ pub fn serve(
         sch.cancelAllInFlight();
     }
     @import("../api/cache_rdma.zig").quiesceGlobal(io);
-    {
-        var waited_ms: u64 = 0;
-        while (active_conn_threads.load(.acquire) > 0 and waited_ms < 30_000) {
-            crt.sleepMs(20);
-            waited_ms += 20;
-        }
-        const remaining = active_conn_threads.load(.acquire);
-        if (remaining > 0)
-            log.warn("shutdown: {d} connection thread(s) still active after {d}ms — proceeding\n", .{ remaining, waited_ms });
+    if (!drainConnections(30_000)) {
+        // Detached handlers may still borrow the scheduler and model queues. Skip native finalizers too.
+        _exit(1);
     }
     @import("../api/cache_rdma.zig").quiesceGlobal(io);
 
@@ -768,6 +755,20 @@ pub fn serve(
 pub fn armShutdownDeadline(slot: *std.atomic.Value(i64), now_ms: i64, secs: u32) void {
     if (secs == 0) return;
     _ = slot.cmpxchgStrong(0, now_ms + @as(i64, secs) * 1000, .acq_rel, .acquire);
+}
+
+extern "c" fn _exit(code: c_int) noreturn;
+
+fn drainConnections(timeout_ms: u64) bool {
+    var waited_ms: u64 = 0;
+    while (active_conn_threads.load(.acquire) > 0 and waited_ms < timeout_ms) {
+        crt.sleepMs(20);
+        waited_ms += 20;
+    }
+    if (active_conn_threads.load(.acquire) == 0) return true;
+    log.warn("Connection drain timed out. Stopping inference without freeing live request state.\n", .{});
+    if (launch().global_scheduler) |sch| mlx_engine.api().stop_inference(sch);
+    return false;
 }
 
 /// Poll interval for the idle-eviction sweep, given the configured window.
@@ -846,6 +847,7 @@ fn sampleGauges(ctx: GaugeSamplerCtx) void {
     ctx.metrics.prefill_tokens_live.set(ctx.scheduler.inflight_prefill_tokens.load(.monotonic) + ctx.scheduler.engine_gauges.prefill_done.load(.monotonic));
     ctx.metrics.prefill_tokens_expected.set(ctx.scheduler.inflight_prefill_expected.load(.monotonic) + ctx.scheduler.engine_gauges.prefill_todo.load(.monotonic));
     ctx.metrics.requests_prefilling.set(ctx.scheduler.requests_prefilling.load(.monotonic) + ctx.scheduler.engine_gauges.prefilling.load(.monotonic));
+    ctx.metrics.live_sampled_ms.set(@intCast(crt.monotonicMs()));
 }
 
 const IdleEvictCtx = struct {
@@ -885,6 +887,8 @@ fn idleEvictLoop(ctx: IdleEvictCtx) void {
         // One victim per sweep. `unloadModelIfIdle` blocks on the inference
         // thread, so holding the registry mutex across it would stall every
         // request; the next sweep takes anything else that has gone idle.
+        // A model pinned or unpinned in model-settings.json since its load gets no request to notice it by.
+        sch.registry.refreshKeepResident();
         const now_ms = io_util.nowMsMonotonic(sch.io);
         sch.registry.mutex.lockUncancelable(sch.io);
         const victim = sch.registry.pickIdleEvictable(now_ms, ctx.window_ms);
@@ -972,4 +976,45 @@ test "idleEvictTickMs: sweeps well inside the window without spinning" {
     try testing.expectEqual(@as(i64, 1000), idleEvictTickMs(2000));
     try testing.expectEqual(@as(i64, 30_000), idleEvictTickMs(28_800_000));
     try testing.expect(idleEvictTickMs(0) >= 1000);
+}
+
+test "model queue: drain timeout does not permit teardown while a handler is alive" {
+    active_conn_threads.store(1, .release);
+    defer active_conn_threads.store(0, .release);
+    try std.testing.expect(!drainConnections(0));
+    active_conn_threads.store(0, .release);
+    try std.testing.expect(drainConnections(0));
+}
+
+test "model queue: a drain timeout waits for the inference loop's persistence step without freeing borrowed state" {
+    var sch: Scheduler = undefined;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.queue_cond = .init;
+    sch.submit_cond = .init;
+    sch.shutdown = .init(false);
+    sch.shutdown_deadline_ms = .init(0);
+    sch.inference_done = .init(false);
+    armShutdownDeadline(&sch.shutdown_deadline_ms, nowMsMonotonic(sch.io), 45);
+    const prev = launch().global_scheduler;
+    launch().global_scheduler = &sch;
+    defer launch().global_scheduler = prev;
+    active_conn_threads.store(1, .release);
+    defer active_conn_threads.store(0, .release);
+    sch.inference_thread = try std.Thread.spawn(.{}, struct {
+        fn run(s: *Scheduler) void {
+            s.queue_mu.lockUncancelable(s.io);
+            defer s.queue_mu.unlock(s.io);
+            if (!s.shutdown.load(.acquire)) s.queue_cond.waitTimeout(s.io, &s.queue_mu, .{ .duration = .{
+                .raw = .fromMilliseconds(1000),
+                .clock = .awake,
+            } }) catch return;
+            if (s.shutdown_deadline_ms.load(.acquire) != 0) s.inference_done.store(true, .release);
+        }
+    }.run, .{&sch});
+    defer sch.inference_thread.?.join();
+    try testing.expect(!drainConnections(0));
+    try testing.expect(sch.shutdown.load(.acquire));
+    try testing.expect(sch.inference_done.load(.acquire));
+    try testing.expectEqual(1, active_conn_threads.load(.acquire));
 }

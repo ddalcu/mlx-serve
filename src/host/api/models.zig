@@ -15,6 +15,7 @@ const model_registry_mod = @import("../registry/registry.zig");
 const model_discovery = @import("../registry/discovery.zig");
 const peekStubMeta = @import("../registry/stub_cache.zig").peek;
 const stubMeta = @import("../registry/stub_cache.zig").stubMeta;
+const stubServesEmbeddings = @import("../registry/stub_cache.zig").servesEmbeddings;
 const served_context = @import("../registry/served_context.zig");
 const served_stub = @import("../registry/served_stub.zig");
 const model_settings_mod = @import("../registry/model_settings.zig");
@@ -52,6 +53,10 @@ const logHttpResponse = @import("../http/respond.zig").logHttpResponse;
 const sendEnsureLoadedError = @import("../http/errors.zig").sendEnsureLoadedError;
 const sendErrorResponse = @import("../http/errors.zig").sendErrorResponse;
 const jsonEscape = @import("format.zig").jsonEscape;
+const effort_mod = @import("../chat/effort.zig");
+const resolveThinking = @import("../chat/reasoning/request.zig").resolveThinking;
+const generation = @import("generation_settings.zig");
+const sampling = @import("sampling.zig");
 
 /// Which backend serves this entry — surfaced as `meta.engine` in /v1/models
 /// so the app's engine-aware Settings UI never has to INFER it from
@@ -59,6 +64,7 @@ const jsonEscape = @import("format.zig").jsonEscape;
 /// `--mlx-gguf` claims it at load).
 fn modelEngineName(engine: ?EngineKind, mlx_gguf_served: bool, path: []const u8, arch_hint: []const u8) []const u8 {
     if (engine) |k| return @tagName(k);
+    if (@import("../engines/sushi.zig").serves(path)) return "sushi";
     if (@import("../plugins/loader.zig").engineServes(path)) return "plugin";
     if (mlx_gguf_served) return "mlx-gguf";
     if (std.mem.endsWith(u8, path, ".gguf") or std.mem.eql(u8, arch_hint, "gguf")) return "gguf";
@@ -118,8 +124,9 @@ const ReadyCaps = struct {
 /// hid the peer's model as "no chat models" while chatting on it (live
 /// ). The unloaded GGUF stub path already advertises the chat set
 /// unconditionally; loaded must never advertise less than its stub.
-fn readyHasChat(is_encoder_only: bool, chat_template_len: usize, has_embedded_lm: bool) bool {
-    if (is_encoder_only) return false;
+/// An embedding model never chats: a decoder embedder (Qwen3-Embedding) ships a chat template too.
+fn readyHasChat(serves_embeddings: bool, chat_template_len: usize, has_embedded_lm: bool) bool {
+    if (serves_embeddings) return false;
     return chat_template_len > 0 or has_embedded_lm;
 }
 
@@ -163,6 +170,31 @@ fn readyCapsJson(allocator: std.mem.Allocator, c: ReadyCaps) !std.ArrayList(u8) 
     return caps;
 }
 
+/// OpenRouter's `supported_parameters` for a chat row, a projection of its `capabilities`; engine-gated fields
+/// (penalties, logit_bias, logprobs) are left out since an unloaded row cannot know its engine. The tool
+/// entries follow `readyCapsJson`'s `has_chat` pairing, where `tool_use` and `json_schema` ride that gate.
+fn supportedParamsPart(has_chat: bool, has_reasoning: bool) []const u8 {
+    const chat =
+        \\,"supported_parameters":["max_tokens","temperature","top_p","top_k","min_p","stop","seed","tools","tool_choice","response_format","structured_outputs"
+    ;
+    if (!has_chat) return "";
+    return if (has_reasoning) chat ++ ",\"reasoning_effort\"]" else chat ++ "]";
+}
+
+fn stubReasoningPart(allocator: std.mem.Allocator, io: std.Io, entry: *LoadedModel, levels: effort_mod.ReasoningLevels, arch_default: ?bool) ![]u8 {
+    const gen = sampling.requestProfile(io, entry);
+    const thinking = resolveThinking(gen, null, null, arch_default orelse false, -1);
+    const default: ?generation.Effort = if (arch_default == null and thinking.enable != resolveThinking(gen, null, null, true, -1).enable)
+        null
+    else if (!thinking.enable)
+        .none
+    else if (thinking.effort) |e|
+        levels.aliases.get(std.meta.stringToEnum(generation.Effort, e.effort.?).?)
+    else
+        levels.default;
+    return levels.jsonPart(allocator, default);
+}
+
 pub fn loadedSupportsVideo(entry: *const LoadedModel) bool {
     return mlx_engine.api().supports_video(entry);
 }
@@ -199,6 +231,11 @@ pub fn renderModelEntry(
     entry: *LoadedModel,
     id_override: ?[]const u8,
 ) ![]u8 {
+    var limit_buf: [40]u8 = undefined;
+    const limit_meta = if (request_model.g_model_aliases.requestLimit(io, .{ .path = entry.path, .real = entry.real_path })) |limit|
+        try std.fmt.bufPrint(&limit_buf, "\"max_concurrent\":{d},", .{limit.max_concurrent})
+    else
+        "";
     var quant_buf: [16]u8 = undefined;
     if (entry.state == .ready and entry.config != null and entry.chat_config != null) {
         const config = entry.config.?;
@@ -214,12 +251,15 @@ pub fn renderModelEntry(
         defer allocator.free(ctx_meta.number);
         defer allocator.free(ctx_meta.meta);
         const ctx_meta_part: []const u8 = if (config.served != null) ctx_meta.meta else "";
+        const limits = if (limit_meta.len != 0) try std.mem.concat(allocator, u8, &.{ limit_meta, ctx_meta_part }) else null;
+        defer if (limits) |fields| allocator.free(fields);
 
         const has_chat = readyHasChat(
-            config.is_encoder_only,
+            config.hasEmbeddingCapability(),
             chat_config.chat_template.len,
             entry.engineBacked(),
         );
+        const has_reasoning = has_chat and model_discovery.templateSupportsThinking(chat_config.chat_template);
         const mf = mlx_engine.facts(entry);
         const prefill = if (mf.qwen4_w8a8) |mode| switch (mode) {
             inline else => |m| ",\"qwen4_w8a8\":\"" ++ @tagName(m) ++ "\"",
@@ -232,7 +272,7 @@ pub fn renderModelEntry(
             .has_audio = has_audio,
             .has_transcription = config.forced_aligner == null and mf.hears,
             .has_alignment = config.forced_aligner != null,
-            .has_reasoning = has_chat and model_discovery.templateSupportsThinking(chat_config.chat_template),
+            .has_reasoning = has_reasoning,
             .has_embedding = config.hasEmbeddingCapability(),
             .has_image_engine = PluginEngine.serves(entry.media_plugin, media_mod.Modality.image),
             .has_audio_engine = PluginEngine.serves(entry.media_plugin, media_mod.Modality.audio),
@@ -246,6 +286,20 @@ pub fn renderModelEntry(
             .has_speech_tools = if (config.speech()) |f| f.tools else false,
         });
         defer caps.deinit(allocator);
+        // Rides the capabilities slot: the row's format call is at std.fmt's 32-argument limit.
+        try caps.appendSlice(allocator, supportedParamsPart(has_chat, has_reasoning));
+        // Issue #1852: a thinking row also names its distinct effort levels and the level a
+        // request that omits `reasoning_effort` renders — `resolveThinking` applies the same
+        // configured override as `resolveChatThinking` does on the request path. The default is
+        // the bare-request read (no tools): `on_with_tools` families report their off arm.
+        if (has_reasoning) {
+            const gen = @import("sampling.zig").requestProfile(io, entry);
+            const thinking = resolveThinking(gen, null, null, config.defaultEnableThinking(false), -1);
+            if (try effort_mod.reasoningLevelsPart(allocator, chat_config.chat_template, if (thinking.effort) |e| e.effort else null, thinking.enable)) |levels| {
+                defer allocator.free(levels);
+                try caps.appendSlice(allocator, levels);
+            }
+        }
         // A model that speaks answers in audio too (`modalities` on chat, `/v1/audio/speech` in its voices).
         const speech_part = if (config.speech() != null) blk: {
             const voices = try speech_api.voicesJson(allocator);
@@ -332,7 +386,7 @@ pub fn renderModelEntry(
             config.num_hidden_layers,
             quantizationJson(&quant_buf, config.quant_bits),
             ctx_str,
-            ctx_meta_part,
+            limits orelse ctx_meta_part,
             config.max_position_embeddings,
             embed_limit_str,
             if (config.isMoe()) "true" else "false",
@@ -379,16 +433,10 @@ pub fn renderModelEntry(
     // Capabilities. Encoder-only models advertise "embeddings"; chat models get
     // chat/tool_use/streaming/json_schema (gated on chat-template presence, the
     // same rule the loaded path uses) plus "vision" when a vision config is
-    // present. Reasoning/audio stay load-gated (they need the live template /
-    // encoder), so an unloaded stub may under-report those two.
+    // present. Cached reasoning levels require a known template; audio stays load-gated.
     const is_encoder_stub = std.mem.eql(u8, entry.arch_hint, "bert") or
         (sm.found and sm.is_encoder);
-    // Decoder embedding stubs (issue #116): StubMeta's pooling signal
-    // (config key / sidecar), plus the known-family name rule for the
-    // metadata-less mlx-community conversions — the SAME `poolingFromDirName`
-    // the load path uses, so stub and loaded capability can't disagree.
-    const stub_has_embedding = (sm.found and sm.has_embedding) or
-        model_mod.poolingFromDirName(std.fs.path.basename(entry.path), entry.arch_hint) != null;
+    const stub_has_embedding = stubServesEmbeddings(sm, entry.path, entry.arch_hint);
     // GGUF discovery stub (issue #59): no config.json to read StubMeta from,
     // but the embedded llama.cpp engine always serves chat (the GGUF's own
     // template is adopted at load), so advertise the chat capability set the
@@ -404,6 +452,9 @@ pub fn renderModelEntry(
     // Native media-gen stub (image/audio/video) — advertise the modality from
     // the discovery-peeked arch_hint so the app can find it before loading.
     const media_modality = media_mod.modalityFromType(entry.arch_hint);
+    const stub_chat = media_modality == null and !is_encoder_stub and !stub_has_embedding and
+        (is_gguf_stub or (sm.found and !sm.is_aligner and sm.has_chat));
+    const reasoning = if (stub_chat and !is_gguf_stub and !@import("../plugins/loader.zig").engineServes(entry.path)) sm.reasoning_levels else null;
     const caps_part: []const u8 = blk: {
         if (media_modality) |m| {
             // The music backend advertises "music" beside "audio" on the stub
@@ -416,7 +467,7 @@ pub fn renderModelEntry(
         }
         if (is_encoder_stub) break :blk try allocator.dupe(u8, ",\"capabilities\":[\"embeddings\"]");
         if (is_gguf_stub) break :blk try allocator.dupe(u8, ",\"capabilities\":[\"chat\",\"tool_use\",\"streaming\",\"json_schema\"]");
-        if (sm.found and sm.has_transcription) break :blk try allocator.dupe(u8, ",\"capabilities\":[\"transcription\"]");
+        if (sm.found and sm.has_transcription and !sm.has_chat) break :blk try allocator.dupe(u8, ",\"capabilities\":[\"transcription\"]");
         if (sm.found and sm.is_aligner) break :blk try allocator.dupe(u8, ",\"capabilities\":[\"alignment\"]");
         if (!sm.found or !(sm.has_chat or sm.has_vision or stub_has_embedding)) break :blk try allocator.dupe(u8, "");
         var b = std.ArrayList(u8).empty;
@@ -432,21 +483,29 @@ pub fn renderModelEntry(
                 cnt.* += 1;
             }
         }.call;
-        if (sm.has_chat) {
+        if (stub_chat) {
             try add(allocator, &b, &n, "chat");
             try add(allocator, &b, &n, "tool_use");
             try add(allocator, &b, &n, "streaming");
             try add(allocator, &b, &n, "json_schema");
         }
         if (sm.has_vision) try add(allocator, &b, &n, "vision");
+        if (sm.has_transcription) try add(allocator, &b, &n, "transcription");
         if (stub_has_embedding) try add(allocator, &b, &n, "embeddings");
+        if (reasoning != null) try add(allocator, &b, &n, "reasoning");
         try b.append(allocator, ']');
         break :blk try b.toOwnedSlice(allocator);
     };
     defer allocator.free(caps_part);
 
-    const stub_chat = media_modality == null and !is_encoder_stub and
-        (is_gguf_stub or (sm.found and !sm.has_transcription and !sm.is_aligner and sm.has_chat));
+    var params: std.ArrayList(u8) = .empty;
+    defer params.deinit(allocator);
+    try params.appendSlice(allocator, supportedParamsPart(stub_chat, reasoning != null));
+    if (reasoning) |levels| {
+        const part = try stubReasoningPart(allocator, io, entry, levels, sm.reasoning_default_on);
+        defer allocator.free(part);
+        try params.appendSlice(allocator, part);
+    }
     // No number yet, no budget: an agent bakes nothing rather than a guess.
     const stub_budget: ?u64 = if (stub_chat) (if (stub_context) |n| n else null) else null;
     const facts = try row_facts.forEntry(allocator, io, entry, entry.arch_hint, stub_budget, mlxGgufClaims(io, entry));
@@ -510,8 +569,8 @@ pub fn renderModelEntry(
     const id_json = try jsonEscape(allocator, id_override orelse entry.id);
     defer allocator.free(id_json);
     return std.fmt.allocPrint(allocator,
-        \\{{"id":{s},"object":"model","created":0,"owned_by":"mlx-serve","loaded":false,"state":"{s}","bytes_resident":0,"bytes_on_disk":{s}{s}{s}{s}{s}{s}{s},"meta":{{{s}{s}{s}"bytes_on_disk":{s}}}}}
-    , .{ id_json, state_str, bytes_on_disk_str, err_part, top_ctx_part, caps_part, mods_part, stub_speech, facts, arch_part, engine_part, dims_part, bytes_on_disk_str });
+        \\{{"id":{s},"object":"model","created":0,"owned_by":"mlx-serve","loaded":false,"state":"{s}","bytes_resident":0,"bytes_on_disk":{s}{s}{s}{s}{s}{s}{s}{s},"meta":{{{s}{s}{s}{s}"bytes_on_disk":{s}}}}}
+    , .{ id_json, state_str, bytes_on_disk_str, err_part, top_ctx_part, caps_part, params.items, mods_part, stub_speech, facts, limit_meta, arch_part, engine_part, dims_part, bytes_on_disk_str });
 }
 
 pub fn handleModels(
@@ -549,8 +608,9 @@ pub fn renderModelsBody(allocator: std.mem.Allocator, io: std.Io, lan_filtered: 
     defer ordered.deinit(allocator);
     var alias_buf: [std.fs.max_path_bytes]u8 = undefined;
     // Start the recheck here; the per-row alias/pin reads under the registry lock below ride the refreshed copy.
-    request_model.g_model_aliases.refreshNow(io);
     try refreshStubs(allocator, io, registry);
+    request_model.g_model_aliases.refreshNow(io);
+    sampling.g_generation_settings.refreshNow(io);
     {
         registry.mutex.lockUncancelable(io);
         defer registry.mutex.unlock(io);
@@ -575,6 +635,7 @@ pub fn renderModelsBody(allocator: std.mem.Allocator, io: std.Io, lan_filtered: 
             defer allocator.free(json);
             try appendAliasedRow(allocator, &entries_buf, json, request_model.g_model_aliases.aliasForPath(io, .{ .path = entry.path, .real = entry.real_path }, &alias_buf));
             try appendLoraAliasRows(allocator, &entries_buf, entry, io);
+            try appendGlpRow(allocator, &entries_buf, entry, io);
         }
     }
 
@@ -681,6 +742,18 @@ fn appendLoraAliasRows(allocator: std.mem.Allocator, out: *std.ArrayList(u8), en
         try out.appendSlice(allocator, ",");
         try out.appendSlice(allocator, row);
     }
+}
+
+/// The `<id>+glp` row of an entry that serves its GLP-steered variant (`request_model.glpOffered`): the base row
+/// under that id, as an adapter alias row is.
+fn appendGlpRow(allocator: std.mem.Allocator, out: *std.ArrayList(u8), entry: *LoadedModel, io: std.Io) !void {
+    if (!request_model.glpOffered(io, &request_model.g_model_aliases, entry)) return;
+    const id = try std.mem.concat(allocator, u8, &.{ entry.id, request_model.glp_suffix });
+    defer allocator.free(id);
+    const row = try renderModelEntry(allocator, io, entry, id);
+    defer allocator.free(row);
+    try out.appendSlice(allocator, ",");
+    try out.appendSlice(allocator, row);
 }
 
 /// `/v1/models` responses carry the per-process LAN token
@@ -1128,6 +1201,48 @@ test "appendLoraAliasRows: an alias row names the alias as its id, and only unde
     try testing.expectEqualStrings("base", rows[1].object.get("id").?.string);
 }
 
+test "appendGlpRow: a model with a vector armed lists its +glp row, one without lists none" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var e = model_registry_mod.LoadedModel{
+        .allocator = a,
+        .id = "qwen4",
+        .path = "/models/qwen4",
+        .bytes_on_disk = null,
+        .arch_hint = "",
+        .config = null,
+        .weights = null,
+        .transformer = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .unloaded,
+        .error_name = null,
+    };
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(a);
+    try appendGlpRow(a, &out, &e, io);
+    try testing.expectEqual(@as(usize, 0), out.items.len);
+
+    const glp = @import("../../sdk/weights/glp.zig");
+    const layers = [_]u32{1};
+    const directions = [_]f32{1};
+    var v: glp.Vector = .{ .width = 1, .layers = &layers, .directions = &directions, .alpha_default = 1, .name = "t" };
+    glp.setLaunch(e.path, .{ .vector = &v, .alpha = 1 });
+    defer glp.setLaunch("", null);
+    try appendGlpRow(a, &out, &e, io);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, out.items[1..], .{});
+    defer parsed.deinit();
+    try testing.expectEqualStrings("qwen4+glp", parsed.value.object.get("id").?.string);
+}
+
 test "machineJson names the OS and the device model, as valid JSON" {
     const a = std.testing.allocator;
     const field = try machineJson(a);
@@ -1348,6 +1463,11 @@ test "an unloaded row carries its agent budget, media modality and engines" {
     try testing.expectEqual(@as(i64, 6144), budget.get("compaction_reserve").?.integer);
     try testing.expect(cp.value.object.get("modality") == null);
     try testing.expectEqualStrings("mlx", cp.value.object.get("engines").?.array.items[0].string);
+    var stub_tools = false;
+    for ((cp.value.object.get("supported_parameters") orelse return error.TestMissingSupportedParameters).array.items) |p| stub_tools = stub_tools or std.mem.eql(u8, p.string, "tools");
+    try testing.expect(stub_tools);
+    try testing.expect(cp.value.object.get("reasoning_efforts") == null);
+    try testing.expect(cp.value.object.get("reasoning_default") == null);
 
     try refreshStubs(a, io, reg);
 
@@ -1356,6 +1476,7 @@ test "an unloaded row carries its agent budget, media modality and engines" {
     const ip = try std.json.parseFromSlice(std.json.Value, a, image_json, .{});
     defer ip.deinit();
     try testing.expect(ip.value.object.get("agent_budget") == null);
+    try testing.expect(ip.value.object.get("supported_parameters") == null);
     try testing.expectEqualStrings("image", ip.value.object.get("modality").?.string);
     const engines = ip.value.object.get("engines").?.array.items;
     try testing.expectEqual(@as(usize, 1), engines.len);
@@ -1570,15 +1691,13 @@ test "the /v1/models render reads no pack under the registry lock; a row the off
     try testing.expect(lp.value.object.get("agent_budget") == null);
 }
 
-test "readyCapsJson: embeddings capability — encoders alone, decoders beside chat" {
+test "readyCapsJson: embeddings alone, or beside any chat flags it is given" {
     const a = std.testing.allocator;
     // Encoder-only (BERT/EmbeddingGemma): embeddings, nothing else.
     var enc = try readyCapsJson(a, .{ .has_embedding = true });
     defer enc.deinit(a);
     try std.testing.expectEqualStrings("[\"embeddings\"]", enc.items);
-    // A pooling-contracted decoder (Qwen3-Embedding, issue #116) keeps its
-    // chat set AND advertises embeddings — a READY model never advertises
-    // less capability than its stub.
+    // The composer itself pairs any flags it is given.
     var both = try readyCapsJson(a, .{ .has_chat = true, .has_embedding = true });
     defer both.deinit(a);
     try std.testing.expect(std.mem.indexOf(u8, both.items, "\"chat\"") != null);
@@ -1629,6 +1748,61 @@ test "readyCapsJson: every resident media engine surfaces its capability (mesh -
     );
 }
 
+test "a loaded decoder embedding model advertises embeddings only, template or not" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var config = model_mod.ModelConfig{ .model_type = "qwen3", .max_position_embeddings = 32768, .pooling_mode = .last_token };
+    var chat_config = chat_mod.ChatConfig{ .chat_template = "{% if enable_thinking %}<think>{% endif %}", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    var ready = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "Qwen3-Embedding-0.6B", .path = "", .state = .ready, .config = &config, .chat_config = &chat_config, .refcount = std.atomic.Value(u32).init(0) });
+    const json = try renderModelEntry(a, io, &ready, null);
+    defer a.free(json);
+    const p = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+    defer p.deinit();
+    const caps = p.value.object.get("capabilities").?.array.items;
+    try testing.expectEqual(@as(usize, 1), caps.len);
+    try testing.expectEqualStrings("embeddings", caps[0].string);
+}
+
+test "an unloaded decoder embedding stub advertises embeddings only" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    // The name rule, a `1_Pooling` sidecar, an explicit `pooling_mode`: each beside a chat template.
+    const Case = struct { dir: []const u8, config: []const u8, sidecar: bool };
+    const cases = [_]Case{
+        .{ .dir = "Qwen3-Embedding-0.6B", .config = "{\"model_type\":\"qwen3\",\"max_position_embeddings\":32768}", .sidecar = false },
+        .{ .dir = "my-pack", .config = "{\"model_type\":\"qwen3\",\"max_position_embeddings\":32768}", .sidecar = true },
+        .{ .dir = "other-pack", .config = "{\"model_type\":\"qwen3\",\"max_position_embeddings\":32768,\"pooling_mode\":\"last_token\"}", .sidecar = false },
+    };
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buf: [512]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    for (cases) |c| {
+        try tmp.dir.createDirPath(io, c.dir);
+        var sub: [64]u8 = undefined;
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&sub, "{s}/config.json", .{c.dir}), .data = c.config });
+        try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&sub, "{s}/chat_template.jinja", .{c.dir}), .data = "{{ messages }}" });
+        if (c.sidecar) {
+            try tmp.dir.createDirPath(io, try std.fmt.bufPrint(&sub, "{s}/1_Pooling", .{c.dir}));
+            try tmp.dir.writeFile(io, .{ .sub_path = try std.fmt.bufPrint(&sub, "{s}/1_Pooling/config.json", .{c.dir}), .data = "{\"pooling_mode_lasttoken\":true}" });
+        }
+        const path = try std.fs.path.join(a, &.{ root, c.dir });
+        defer a.free(path);
+        const entry = try reg.registerStubWithArch(c.dir, path, 0, "qwen3");
+        try refreshStubs(a, io, reg);
+
+        const json = try renderModelEntry(a, io, entry, null);
+        defer a.free(json);
+        const p = try std.json.parseFromSlice(std.json.Value, a, json, .{});
+        defer p.deinit();
+        const caps = p.value.object.get("capabilities").?.array.items;
+        try testing.expectEqual(@as(usize, 1), caps.len);
+        try testing.expectEqualStrings("embeddings", caps[0].string);
+    }
+}
+
 test "readyHasChat: embedded-engine GGUF without a chat template still advertises chat" {
     const t = std.testing;
     // MLX model with a template — chat.
@@ -1660,4 +1834,232 @@ test "modelEngineName: native dsv4 reports mlx, embedded engines report themselv
     try testing.expectEqualStrings("gguf", modelEngineName(null, false, "/m/x.gguf", ""));
     try testing.expectEqualStrings("gguf", modelEngineName(null, false, "/m/dir", "gguf"));
     try testing.expectEqualStrings("mlx", modelEngineName(null, false, "/m/gemma-4-12b", "gemma4"));
+}
+
+test "supported_parameters: a loaded chat row lists tools and, when it thinks, reasoning_effort; an encoder row omits it" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const params = struct {
+        fn of(alloc: std.mem.Allocator, runtime_io: std.Io, entry: *LoadedModel, want: []const []const u8, absent: []const []const u8) !void {
+            const json = try renderModelEntry(alloc, runtime_io, entry, null);
+            defer alloc.free(json);
+            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+            defer parsed.deinit();
+            const row = parsed.value.object;
+            if (want.len == 0) return testing.expect(row.get("supported_parameters") == null);
+            const got = (row.get("supported_parameters") orelse return error.TestMissingSupportedParameters).array.items;
+            for (want) |w| {
+                for (got) |g| {
+                    if (std.mem.eql(u8, g.string, w)) break;
+                } else return error.TestExpectedParameter;
+            }
+            for (absent) |x| for (got) |g| try testing.expect(!std.mem.eql(u8, g.string, x));
+        }
+    }.of;
+
+    var config = model_mod.ModelConfig{ .model_type = "qwen3_5", .max_position_embeddings = 32768 };
+    var chat_config = chat_mod.ChatConfig{ .chat_template = "{% if enable_thinking %}<think>{% endif %}", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    var ready = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "m", .path = "", .state = .ready, .config = &config, .chat_config = &chat_config, .refcount = std.atomic.Value(u32).init(0) });
+    try params(a, io, &ready, &.{ "tools", "tool_choice", "response_format", "structured_outputs", "reasoning_effort", "temperature", "max_tokens" }, &.{});
+    chat_config.chat_template = "{{ messages }}";
+    try params(a, io, &ready, &.{ "tools", "tool_choice", "temperature" }, &.{"reasoning_effort"});
+    config.is_encoder_only = true;
+    try params(a, io, &ready, &.{}, &.{});
+}
+
+test "model queue: only the limited entry advertises a cap, loaded or not" {
+    const a = testing.allocator;
+    const cache = &request_model.g_model_aliases;
+    const saved = cache.settings;
+    cache.settings = try model_settings_mod.parse(a,
+        \\{"/packs/speech/":{"max_concurrent":16},"/packs/chat":{"queue":1}}
+    );
+    defer {
+        cache.settings.deinit();
+        cache.settings = saved;
+    }
+    var config = model_mod.ModelConfig{ .model_type = "llama" };
+    var chat = chat_mod.ChatConfig{ .chat_template = "t", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    var entry = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "speech", .path = "/packs/chat", .state = .unloaded, .config = &config, .chat_config = &chat, .refcount = std.atomic.Value(u32).init(0) });
+    const baseline = try renderModelEntry(a, testing.io, &entry, null);
+    defer a.free(baseline);
+    try testing.expect(std.mem.indexOf(u8, baseline, "max_concurrent") == null);
+    entry.path = "/link";
+    entry.real_path = "/packs/speech";
+    for ([_]bool{ false, true }) |loaded| {
+        if (loaded) entry.state = .ready;
+        const row = try renderModelEntry(a, testing.io, &entry, null);
+        defer a.free(row);
+        const parsed = try std.json.parseFromSlice(std.json.Value, a, row, .{});
+        defer parsed.deinit();
+        const meta = parsed.value.object.get("meta").?.object;
+        try testing.expect(meta.contains("max_concurrent"));
+        try testing.expectEqual(16, meta.get("max_concurrent").?.integer);
+    }
+}
+
+test "reasoning efforts: a loaded thinking row lists its distinct levels and the resolved default (issue #1852)" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const fields = struct {
+        fn of(alloc: std.mem.Allocator, runtime_io: std.Io, entry: *LoadedModel, want_efforts: ?[]const []const u8, want_default: ?[]const u8) !void {
+            const json = try renderModelEntry(alloc, runtime_io, entry, null);
+            defer alloc.free(json);
+            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+            defer parsed.deinit();
+            const row = parsed.value.object;
+            const efforts = row.get("reasoning_efforts") orelse {
+                try testing.expect(want_efforts == null);
+                try testing.expect(row.get("reasoning_default") == null);
+                return;
+            };
+            const got = efforts.array.items;
+            try testing.expectEqual(want_efforts.?.len, got.len);
+            for (want_efforts.?, got) |w, g| try testing.expectEqualStrings(w, g.string);
+            try testing.expectEqualStrings(want_default.?, row.get("reasoning_default").?.string);
+        }
+    }.of;
+
+    // The default resolve reads the global generation-settings file too: keep it out of this test.
+    const saved_gen = @import("sampling.zig").g_generation_settings.settings;
+    @import("sampling.zig").g_generation_settings.settings = .{};
+    defer {
+        @import("sampling.zig").g_generation_settings.settings.deinit();
+        @import("sampling.zig").g_generation_settings.settings = saved_gen;
+    }
+
+    var config = model_mod.ModelConfig{ .model_type = "qwen3_5", .max_position_embeddings = 32768, .gen_enable_thinking = true };
+    var chat_config = chat_mod.ChatConfig{ .chat_template = "{{ messages }}<think>{% set e = reasoning_effort|default('xhigh') %}", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    var ready = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "m", .path = "/m/x", .state = .ready, .config = &config, .chat_config = &chat_config, .refcount = std.atomic.Value(u32).init(0) });
+
+    // Qwen3.8's vocabulary: high/xhigh/max collapse to xhigh; our omitted-effort default is low.
+    try fields(a, io, &ready, &.{ "low", "medium", "xhigh" }, "low");
+
+    // A thinking-off default emits the client's off word, "none" (not the family's
+    // "off" — sending that back would resolve thinking on).
+    chat_config.chat_template = "{{ messages }}<think>['xhigh', 'high', 'low', 'off']";
+    config.gen_enable_thinking = false;
+    try fields(a, io, &ready, &.{ "low", "high", "xhigh" }, "none");
+    config.gen_enable_thinking = true;
+    try fields(a, io, &ready, &.{ "low", "high", "xhigh" }, "high");
+
+    // A configured effort rule is the level a bare request renders — the request path's
+    // resolveChatThinking reads the same profile.
+    chat_config.chat_template = "{{ messages }}<think>{% set e = reasoning_effort|default('xhigh') %}";
+    {
+        const pin =
+            \\{"/m/x": {"generation_defaults": {"reasoning_effort": {"value": "high"}}}}
+        ;
+        const saved = request_model.g_model_aliases.settings;
+        request_model.g_model_aliases.settings = try model_settings_mod.parse(a, pin);
+        defer {
+            request_model.g_model_aliases.settings.deinit();
+            request_model.g_model_aliases.settings = saved;
+        }
+        try fields(a, io, &ready, &.{ "low", "medium", "xhigh" }, "xhigh");
+    }
+
+    // A thinking template that never reads `reasoning_effort` (Gemma 4, Qwen3.5) takes no level.
+    chat_config.chat_template = "{{ messages }}{% if enable_thinking %}<think>{% endif %}";
+    try fields(a, io, &ready, null, null);
+
+    // A non-thinking chat row omits both fields; an encoder row too.
+    chat_config.chat_template = "{{ messages }}";
+    try fields(a, io, &ready, null, null);
+    config.is_encoder_only = true;
+    try fields(a, io, &ready, null, null);
+}
+
+test "an unloaded Nemotron Transcribe pack lists transcription beside its chat set" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"nemo_speechlm\",\"llm_config\":{\"model_type\":\"nemotron_h\",\"hidden_size\":64,\"num_hidden_layers\":2}}" });
+    var path_buf: [512]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const reg = try model_registry_mod.ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("nemo", path, 0);
+    try refreshStubs(a, io, reg);
+    const json = try renderModelEntry(a, io, entry, null);
+    defer a.free(json);
+    try testing.expect(std.mem.indexOf(u8, json, "\"capabilities\":[\"chat\",\"tool_use\",\"streaming\",\"json_schema\",\"transcription\"]") != null);
+}
+
+test "reasoning metadata: ready and unloaded rows report distinct levels and the effective default" {
+    const a = testing.allocator;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const tpl = @embedFile("../../fixtures/qwen38_chat_template.jinja");
+    const Check = struct {
+        fn row(alloc: std.mem.Allocator, runtime_io: std.Io, entry: *LoadedModel, want: []const []const u8, default: ?[]const u8) !void {
+            const json = try renderModelEntry(alloc, runtime_io, entry, null);
+            defer alloc.free(json);
+            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+            defer parsed.deinit();
+            const obj = parsed.value.object;
+            if (want.len == 0) {
+                try testing.expect(obj.get("reasoning_efforts") == null);
+            } else {
+                const levels = (obj.get("reasoning_efforts") orelse return error.TestMissingReasoningEfforts).array.items;
+                try testing.expectEqual(want.len, levels.len);
+                for (want, levels) |w, v| try testing.expectEqualStrings(w, v.string);
+            }
+            if (default) |d| {
+                try testing.expectEqualStrings(d, (obj.get("reasoning_default") orelse return error.TestMissingReasoningDefault).string);
+            } else try testing.expect(obj.get("reasoning_default") == null);
+        }
+    };
+    const saved_gen = @import("sampling.zig").g_generation_settings.settings;
+    @import("sampling.zig").g_generation_settings.settings = .{};
+    defer {
+        @import("sampling.zig").g_generation_settings.settings.deinit();
+        @import("sampling.zig").g_generation_settings.settings = saved_gen;
+    }
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"model_type\":\"qwen3_5\",\"max_position_embeddings\":32768}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "{}" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "chat_template.jinja", .data = tpl });
+    try tmp.dir.writeFile(io, .{ .sub_path = "generation_config.json", .data = "{\"default_chat_template_kwargs\":{\"enable_thinking\":true}}" });
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const reg = try ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    const stub = try reg.registerStubWithArch("m", path, 0, "qwen3_5");
+    try refreshStubs(a, io, reg);
+
+    var cfg = model_mod.ModelConfig{ .model_type = "qwen3_5", .max_position_embeddings = 32768, .gen_enable_thinking = true };
+    var chat_cfg = chat_mod.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a };
+    var ready = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .id = "m", .path = path, .state = .ready, .config = &cfg, .chat_config = &chat_cfg, .refcount = std.atomic.Value(u32).init(0) });
+    const levels = &.{ "low", "medium", "xhigh" };
+    try Check.row(a, io, &ready, levels, "low");
+    try Check.row(a, io, stub, levels, "low");
+    try tmp.dir.deleteFile(io, "generation_config.json");
+    try refreshStubs(a, io, reg);
+    try Check.row(a, io, stub, levels, null);
+    cfg.gen_enable_thinking = false;
+    try Check.row(a, io, &ready, levels, "none");
+    cfg.gen_enable_thinking = true;
+
+    const rules = try std.fmt.allocPrint(a, "{{\"{s}\": {{\"generation_defaults\": {{\"reasoning_effort\": {{\"value\": \"high\"}}}}}}}}", .{path});
+    defer a.free(rules);
+    const saved = request_model.g_model_aliases.settings;
+    request_model.g_model_aliases.settings = try model_settings_mod.parse(a, rules);
+    defer {
+        request_model.g_model_aliases.settings.deinit();
+        request_model.g_model_aliases.settings = saved;
+    }
+    try Check.row(a, io, &ready, levels, "xhigh");
+    try Check.row(a, io, stub, levels, "xhigh");
+    chat_cfg.chat_template = @embedFile("../../fixtures/inkling2_chat_template.jinja");
+    try Check.row(a, io, &ready, &.{ "minimal", "low", "medium", "high", "max" }, "high");
+    chat_cfg.chat_template = "{{ messages }}";
+    try Check.row(a, io, &ready, &.{}, null);
+    chat_cfg.chat_template = tpl;
+    cfg.is_encoder_only = true;
+    try Check.row(a, io, &ready, &.{}, null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "tokenizer_config.json", .data = "[]" });
+    try refreshStubs(a, io, reg);
+    try Check.row(a, io, stub, &.{}, null);
 }

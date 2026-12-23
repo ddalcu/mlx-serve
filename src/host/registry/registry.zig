@@ -33,6 +33,7 @@ const gen_mod = @import("../media_jobs/gen.zig");
 const log = @import("../../sdk/util/log.zig");
 const handles = @import("../../abi/mlx_handles.zig");
 const mlx_engine = @import("../engines/mlx.zig");
+const model_settings = @import("model_settings.zig");
 
 /// Bumped every time a model becomes `.ready`; readers compare against the value they last acted on.
 pub const Generations = struct { load: std.atomic.Value(u64) = .init(0), last_unload: UnloadMark = .{} };
@@ -274,6 +275,10 @@ pub const LoadedModel = struct {
 
     // ── Bookkeeping. Updated under `ModelRegistry.mutex`. ──
 
+    /// `keep_resident` in model-settings.json, set by the load that claims the entry and re-read for a resident model by
+    /// `refreshKeepResident`: no automatic eviction (caps, idle sweep, RAM preflight) picks this model once `.ready`; an
+    /// explicit unload still does.
+    keep_resident: bool = false,
     /// Number of in-flight callers holding a borrowed pointer. Incremented
     /// by `ensureLoaded`, decremented by `release`. Eviction is blocked
     /// while refcount > 0. Atomic so the inference thread can observe it
@@ -554,6 +559,9 @@ pub const ModelRegistry = struct {
     /// refcount == 0 whose `last_used_ms` is older than this window. Read
     /// there, not here — the registry only carries the setting.
     idle_evict_secs: ?u32,
+    /// The model-settings.json the request path keeps (`server.zig` sets it), for `refreshKeepResident`; null = a pin
+    /// changes only at a load.
+    pin_settings: ?*model_settings.Cache = null,
 
     mutex: std.Io.Mutex,
     /// Broadcast whenever an entry's `state` changes. Connection threads
@@ -884,13 +892,17 @@ pub const ModelRegistry = struct {
     /// set. The returned pointer is borrowed; valid for the registry's
     /// lifetime.
     pub fn resolveEntry(self: *ModelRegistry, id_or_empty: []const u8) !*LoadedModel {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.resolveEntryLocked(id_or_empty);
+    }
+
+    fn resolveEntryLocked(self: *ModelRegistry, id_or_empty: []const u8) !*LoadedModel {
         const id = if (id_or_empty.len == 0 or std.mem.eql(u8, id_or_empty, "mlx-serve"))
             self.default_id
         else
             id_or_empty;
         if (id.len == 0) return error.NoDefaultModel;
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
         return self.entries.get(id) orelse error.UnknownModelId;
     }
 
@@ -905,17 +917,9 @@ pub const ModelRegistry = struct {
     ///
     /// Caller MUST call `release(lm)` once done with the returned pointer.
     pub fn ensureLoaded(self: *ModelRegistry, id_or_empty: []const u8) !*LoadedModel {
-        const id = if (id_or_empty.len == 0 or std.mem.eql(u8, id_or_empty, "mlx-serve"))
-            self.default_id
-        else
-            id_or_empty;
-
-        if (id.len == 0) return error.NoDefaultModel;
-
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-
-        const entry = self.entries.get(id) orelse return error.UnknownModelId;
+        const entry = try self.resolveEntryLocked(id_or_empty);
 
         while (true) {
             switch (entry.state) {
@@ -1018,6 +1022,22 @@ pub const ModelRegistry = struct {
         return !model_discovery.isTranscriptionCompanion(entry.arch_hint);
     }
 
+    /// A ready companion nobody holds or pins, once no ready model that transcribes with one is left:
+    /// taking no slot, nothing else would free it. Nemotron Transcribe times and diarizes itself. Caller holds `mutex`.
+    pub fn pickOrphanCompanionLocked(self: *ModelRegistry) ?*LoadedModel {
+        var orphan: ?*LoadedModel = null;
+        var it = self.entries.valueIterator();
+        while (it.next()) |entry_ptr| {
+            const entry = entry_ptr.*;
+            if (entry.state != .ready) continue;
+            if (takesSlot(entry)) {
+                const cfg = entry.config orelse continue;
+                if (cfg.qwen_audio != null or cfg.speech() != null) return null;
+            } else if (entry.refcount.load(.acquire) == 0 and !entry.keep_resident) orphan = entry;
+        }
+        return orphan;
+    }
+
     /// Resident and loading entries that take a slot, `exclude_id` aside.
     /// Caller holds `mutex`.
     fn countSlotsLocked(self: *const ModelRegistry, exclude_id: []const u8) u32 {
@@ -1094,7 +1114,7 @@ pub const ModelRegistry = struct {
         while (it.next()) |entry_ptr| {
             const entry = entry_ptr.*;
             if (entry.state != .ready) continue;
-            if (entry.refcount.load(.acquire) != 0) continue;
+            if (entry.refcount.load(.acquire) != 0 or entry.keep_resident) continue;
             if (std.mem.eql(u8, entry.id, exclude_id)) continue;
             switch (which) {
                 .any => {},
@@ -1114,7 +1134,7 @@ pub const ModelRegistry = struct {
     /// and untouched for at least `window_ms`. The sweep's pick and its commit
     /// both ask THIS, so the two can never drift apart. Caller holds `mutex`.
     pub fn idleEvictable(entry: *LoadedModel, now_ms: i64, window_ms: i64) bool {
-        if (entry.state != .ready) return false;
+        if (entry.state != .ready or entry.keep_resident) return false;
         if (entry.refcount.load(.acquire) != 0) return false;
         if (mlx_engine.api().holds_pair(entry.path)) return false;
         // `now_ms - used` and not `used < deadline`: the boot clock's epoch
@@ -1277,6 +1297,45 @@ pub const ModelRegistry = struct {
         }
     }
 
+    /// Re-reads `keep_resident` for every resident model, so pinning or unpinning a loaded model applies at the next
+    /// eviction decision instead of its next load. The file is read outside `mutex`, the pins are set under it.
+    pub fn refreshKeepResident(self: *ModelRegistry) void {
+        const cache = self.pin_settings orelse return;
+        if (cache.alloc == null) return; // not read yet: an empty file would unpin every model
+        var ready: [64]*LoadedModel = undefined;
+        var pins: [64]bool = undefined;
+        var n: usize = 0;
+        self.mutex.lockUncancelable(self.io);
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| if (e.*.state == .ready and n < ready.len) {
+            ready[n] = e.*;
+            n += 1;
+        };
+        self.mutex.unlock(self.io);
+        for (ready[0..n], pins[0..n]) |e, *pin| {
+            var o = cache.overrideFor(self.io, self.allocator, e.path);
+            defer o.deinit(self.allocator);
+            pin.* = o.keep_resident orelse false;
+        }
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (ready[0..n], pins[0..n]) |e, pin| if (e.state == .ready) {
+            e.keep_resident = pin;
+        };
+    }
+
+    /// An idle model the caps' planner would have picked but `keep_resident` holds, for a refusal to name.
+    /// Caller holds `mutex`.
+    pub fn keptResidentLocked(self: *ModelRegistry) ?*LoadedModel {
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| {
+            const m = e.*;
+            if (m.state != .ready or !m.keep_resident or m.refcount.load(.acquire) != 0) continue;
+            if (!mlx_engine.api().holds_pair(m.path)) return m;
+        }
+        return null;
+    }
+
     fn unloadInFlightLocked(self: *ModelRegistry) ?*LoadedModel {
         var it = self.entries.valueIterator();
         while (it.next()) |entry_ptr| {
@@ -1315,7 +1374,7 @@ pub const ModelRegistry = struct {
         var it = self.entries.valueIterator();
         while (it.next()) |entry_ptr| {
             const e = entry_ptr.*;
-            if (e.state != .ready or e.refcount.load(.acquire) != 0 or std.mem.eql(u8, e.id, exclude_id)) continue;
+            if (e.state != .ready or e.refcount.load(.acquire) != 0 or e.keep_resident or std.mem.eql(u8, e.id, exclude_id)) continue;
             if (e.servesGguf() or n_idle == idle.len) continue;
             if (mlx_engine.api().holds_pair(e.path)) continue;
             idle[n_idle] = e;
@@ -1363,12 +1422,15 @@ pub const ModelRegistry = struct {
     /// Merge note: this arm came from the branch's
     /// `scheduler.loadErrorFor`, which this function replaced — the name-based
     /// half survived the refactor, the second name did not.
-    pub fn loadErrorFromName(name: ?[]const u8) error{ LoadFailed, InsufficientMemory, DistWorkerNotJoined, GpuTimeout } {
+    pub fn loadErrorFromName(name: ?[]const u8) error{ LoadFailed, InsufficientMemory, DistWorkerNotJoined, GpuTimeout, GpuContextLost, UnsupportedQuantMode, UnsupportedQuantBits } {
         if (name) |n| {
+            if (std.mem.eql(u8, n, "GpuContextLost")) return error.GpuContextLost;
             if (std.mem.eql(u8, n, "GpuTimeout")) return error.GpuTimeout;
             if (std.mem.eql(u8, n, "InsufficientMemory")) return error.InsufficientMemory;
             if (std.mem.eql(u8, n, "OutOfMemory")) return error.InsufficientMemory;
             if (std.mem.eql(u8, n, "DistWorkerNotJoined")) return error.DistWorkerNotJoined;
+            if (std.mem.eql(u8, n, "UnsupportedQuantMode")) return error.UnsupportedQuantMode;
+            if (std.mem.eql(u8, n, "UnsupportedQuantBits")) return error.UnsupportedQuantBits;
         }
         return error.LoadFailed;
     }
@@ -1384,6 +1446,10 @@ pub const ModelRegistry = struct {
         try std.testing.expectEqual(error.DistWorkerNotJoined, loadErrorFromName("DistWorkerNotJoined"));
         // So does a GPU timeout: the load is retried once memory settles.
         try std.testing.expectEqual(error.GpuTimeout, loadErrorFromName("GpuTimeout"));
+        // And a lost GPU context surfaces its own 503 instead of a generic load failure.
+        try std.testing.expectEqual(error.GpuContextLost, loadErrorFromName("GpuContextLost"));
+        try std.testing.expectEqual(error.UnsupportedQuantMode, loadErrorFromName("UnsupportedQuantMode"));
+        try std.testing.expectEqual(error.UnsupportedQuantBits, loadErrorFromName("UnsupportedQuantBits"));
         // Everything else stays a load failure — guessing a diagnosis is worse
         // than reporting the honest generic one.
         try std.testing.expectEqual(error.LoadFailed, loadErrorFromName("FileNotFound"));
@@ -1424,14 +1490,9 @@ pub const ModelRegistry = struct {
     /// route to the default), or null when the entry isn't in `.error_state`.
     /// Caller frees. Feeds the HTTP "Model load failed: <name>" message (#144).
     pub fn loadErrorNameDupe(self: *ModelRegistry, alloc: std.mem.Allocator, id_or_empty: []const u8) ?[]u8 {
-        const id = if (id_or_empty.len == 0 or std.mem.eql(u8, id_or_empty, "mlx-serve"))
-            self.default_id
-        else
-            id_or_empty;
-        if (id.len == 0) return null;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const entry = self.entries.get(id) orelse return null;
+        const entry = self.resolveEntryLocked(id_or_empty) catch return null;
         if (entry.state != .error_state) return null;
         const name = entry.error_name orelse return null;
         return alloc.dupe(u8, name) catch null;
@@ -2720,4 +2781,107 @@ test "UnloadMark: models unloaded together count as one pending release" {
     try testing.expectEqual(@as(u64, 87), m.bytes);
     m.record(1_200 + UNLOAD_SETTLE_MS + 1, 5);
     try testing.expectEqual(@as(u64, 5), m.bytes);
+}
+
+test "keep_resident: no resident cap, idle sweep or RAM preflight unloads a pinned model" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var reg = try ModelRegistry.init(testing.allocator, io, null, 1, 0, null);
+    defer reg.deinit();
+    const pinned = try makeReadyStub(reg, "pinned", 40); // oldest
+    pinned.keep_resident = true;
+    const b = try makeReadyStub(reg, "b", 40);
+    const c = try beginLoad(reg, "c", 40);
+
+    reg.mutex.lockUncancelable(io);
+    defer reg.mutex.unlock(io);
+    try testing.expectEqual(b, reg.pickLruEvictable(c.id, false).?);
+    const far = b.last_used_ms.load(.acquire) + 900_000;
+    try testing.expectEqual(b, reg.pickIdleEvictable(far, 900_000).?);
+    try testing.expect(!ModelRegistry.idleEvictable(pinned, far, 900_000));
+    var buf: [16]*LoadedModel = undefined;
+    // RAM: only b's 40 bytes are reachable, so a load needing 80 unloads nothing.
+    try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, 0, 80));
+    // Cap 1: c fits only by unloading the pinned model too, so the plan refuses and rolls back.
+    try testing.expectEqual(@as(?usize, null), reg.planEvictionsLocked(c.id, &buf, 0));
+    try testing.expectEqual(LoadState.ready, pinned.state);
+    try testing.expectEqual(LoadState.ready, b.state);
+    try testing.expectEqual(pinned, reg.keptResidentLocked().?);
+    reg.markUnloadedLocked(c);
+}
+
+test "keep_resident: pinning and unpinning a resident model applies without a reload" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var reg = try ModelRegistry.init(testing.allocator, io, null, 1, 0, null);
+    defer reg.deinit();
+    const a = try makeReadyStub(reg, "a", 40); // oldest
+    const b = try makeReadyStub(reg, "b", 40);
+    const c = try beginLoad(reg, "c", 40);
+    defer {
+        reg.mutex.lockUncancelable(io);
+        reg.markUnloadedLocked(c);
+        reg.mutex.unlock(io);
+    }
+    var cache: model_settings.Cache = .{ .path = "", .alloc = testing.allocator };
+    defer cache.deinit();
+    reg.pin_settings = &cache;
+    a.last_used_ms.store(b.last_used_ms.load(.acquire) - 1_000, .release); // stubs made in one ms would tie
+    var buf: [16]*LoadedModel = undefined;
+    const far = b.last_used_ms.load(.acquire) + 900_000;
+
+    // Pinned in the file while `.ready`: no reload, and every automatic picker passes it over.
+    cache.settings = try model_settings.parse(testing.allocator, "{\"a\": {\"keep_resident\": true}}");
+    reg.refreshKeepResident();
+    {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        try testing.expectEqual(LoadState.ready, a.state);
+        try testing.expectEqual(b, reg.pickLruEvictable(c.id, false).?);
+        try testing.expectEqual(b, reg.pickIdleEvictable(far, 900_000).?);
+        try testing.expect(!ModelRegistry.idleEvictable(a, far, 900_000));
+        try testing.expectEqual(@as(usize, 0), reg.planRamEvictionsLocked(c.id, &buf, 0, 80));
+    }
+
+    // Unpinned the same way: it is the oldest idle model again.
+    cache.settings.deinit();
+    cache.settings = try model_settings.parse(testing.allocator, "{\"a\": {\"keep_resident\": false}}");
+    reg.refreshKeepResident();
+    {
+        reg.mutex.lockUncancelable(io);
+        defer reg.mutex.unlock(io);
+        try testing.expectEqual(a, reg.pickLruEvictable(c.id, false).?);
+        try testing.expectEqual(a, reg.pickIdleEvictable(far, 900_000).?);
+        try testing.expect(ModelRegistry.idleEvictable(a, far, 900_000));
+        const n = reg.planRamEvictionsLocked(c.id, &buf, 0, 80);
+        for (buf[0..n]) |v| reg.markUnloadedLocked(v);
+        try testing.expectEqual(@as(usize, 2), n);
+    }
+}
+
+test "model queue: a default promoted during lock contention is visible to lookup and acquisition" {
+    const Promote = struct {
+        var registry: *ModelRegistry = undefined;
+
+        fn onWait(_: ?*anyopaque, _: *const u32, _: u32) void {
+            registry.default_id = registry.peekLocked("new").?.id;
+            registry.mutex.unlock(testing.io);
+        }
+    };
+    var io = testing.io;
+    var vt = io.vtable.*;
+    vt.futexWaitUncancelable = Promote.onWait;
+    io.vtable = &vt;
+    const reg = try ModelRegistry.init(testing.allocator, io, null, 2, 0, null);
+    defer reg.deinit();
+    Promote.registry = reg;
+    (try reg.registerStub("old", "/old", 1)).state = .ready;
+    const new = try reg.registerStub("new", "/new", 1);
+    new.state = .ready;
+    try reg.setDefault("old");
+    reg.mutex.lockUncancelable(io);
+    try testing.expectEqual(new, try reg.resolveEntry(""));
+    try reg.setDefault("old");
+    reg.mutex.lockUncancelable(io);
+    const held = try reg.ensureLoaded("mlx-serve");
+    defer reg.release(held);
+    try testing.expectEqual(new, held);
 }

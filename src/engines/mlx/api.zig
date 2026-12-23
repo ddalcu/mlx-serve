@@ -25,6 +25,7 @@ pub const table: host.Api = .{
     .admission = &@import("engine_admission.zig").table,
     .start = start,
     .stop = scheduler.deinit,
+    .stop_inference = scheduler.stopInference,
     .cancel_all = scheduler.cancelAllInFlight,
     .has_company = scheduler.hasCompany,
     .submit = submit,

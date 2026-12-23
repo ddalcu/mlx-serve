@@ -152,6 +152,9 @@ test "splitCausalSdpa: gqa-aware groups match one causal sdpa across widths, kv 
         .{ .hq = 6, .hkv = 2, .ql = 11, .kv = 100, .hd = 256 },
         // gqa 8 (gemma-like hd 256): 4-row groups.
         .{ .hq = 16, .hkv = 2, .ql = 5, .kv = 1, .hd = 256 },
+        // hd 128 gqa 16 (Muse-Glimmer): a 9..16-row verify block in 8-row groups.
+        .{ .hq = 32, .hkv = 2, .ql = 16, .kv = 2100, .hd = 128 },
+        .{ .hq = 32, .hkv = 2, .ql = 12, .kv = 2100, .hd = 128 },
     };
     const scale: f32 = 1.0 / 16.0;
     for (cases) |c| {
@@ -227,6 +230,10 @@ test "splitCausalSdpa: declines outside its envelope" {
         .{ .hq = 32, .hkv = 4, .ql = 6, .kv = 64, .hd = 128 },
         .{ .hq = 24, .hkv = 2, .ql = 4, .kv = 64, .hd = 128 },
         .{ .hq = 16, .hkv = 2, .ql = 5, .kv = 64, .hd = 64 },
+        // hd 128 splits only at gqa 16 over 2+ KV heads past 2K keys.
+        .{ .hq = 32, .hkv = 2, .ql = 16, .kv = 1000, .hd = 128 },
+        .{ .hq = 32, .hkv = 4, .ql = 16, .kv = 2100, .hd = 128 },
+        .{ .hq = 16, .hkv = 1, .ql = 16, .kv = 2100, .hd = 128 },
         // qL >= 16: fusedSdpa256Prefill's range.
         .{ .hq = 24, .hkv = 2, .ql = 16, .kv = 64, .hd = 256 },
         // hd 192: MLX prefers its unfused path there.

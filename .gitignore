@@ -24,6 +24,10 @@ zig-out/
 # leaving lib/mlx pointing at itself. Ignore both spellings.
 /lib/llama
 
+# Sushi's engine dylib, staged by scripts/fetch-sushi.sh (not vendored)
+/lib/sushi/
+/lib/sushi
+
 # mlx + mlx-c, built from the pinned submodules by scripts/build-mlx.sh
 # (lib/mlx-src + lib/mlxc-src are the vendored sources; these are outputs)
 /lib/mlx/

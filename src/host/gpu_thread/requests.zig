@@ -136,6 +136,9 @@ pub const GenRequest = struct {
     /// Set on jobs that can share one pass (decision requests): jobs queued
     /// back to back for the same model and `run_many` run as one call.
     merge: ?Merge = null,
+    /// If present, run advances a live PCM stream one frame. A non-null
+    /// value after a call means the job has more frames and must be resumed.
+    pcm_slot: ?*?*anyopaque = null,
     /// This job's own MLX peak when the request moves it (a 1536 cascade peaks 12 GB above a 1024 one);
     /// 0 bills the model's resident estimate.
     peak_bytes: u64 = 0,
@@ -249,7 +252,7 @@ test "takeMergeable: merges the contiguous run of same-model decision jobs withi
 }
 
 /// Phase A4: pixel data for a single image, decoded by the connection
-/// thread (CPU only — stb_image / libwebp). The inference thread wraps this
+/// thread (CPU only — stb_image / the WebP decoder). The inference thread wraps this
 /// in an `mlx_array` via `mlx_array_new_data` and runs the vision encoder.
 pub const VisionImagePixels = struct {
     /// Raw bytes holding float32 pixel data. Gemma: CHW (3 × H × W × 4). Qwen3-VL:

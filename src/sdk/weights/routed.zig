@@ -35,6 +35,8 @@ pub const Routed = struct {
     read_ahead_fn: ?*const fn (*anyopaque, u32, []const u16) Ret(void) = null,
     /// Routed ids a decode-phase call takes: a wider call is a prompt pass, which a source refuses in decode.
     decode_ids: usize = max_call_ids,
+    /// True when the source installed a next-layer lookahead selector and consumes predictor scores.
+    lookahead: bool = false,
     /// A `source` call of at most `decode_ids` ids gives each row the bytes that row's call alone gets.
     exact_rows: bool = false,
     /// A prompt call of `source` (more ids than `decode_ids`) sums each routed row by itself (its bytes do not depend on

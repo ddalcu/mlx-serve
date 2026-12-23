@@ -19,11 +19,13 @@ const warm_requests = @import("warm_requests.zig");
 const kv_disk_cache = @import("cache/ssd/disk_tier.zig");
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const lora_stack = @import("../../sdk/weights/lora.zig");
+const outside_quant = @import("../../sdk/quant/outside.zig");
 const glp = @import("../../sdk/weights/glp.zig");
 const glp_settings = @import("../../host/registry/glp_settings.zig");
 const tokenize_cache_mod = @import("../../host/tokenizer/cache.zig");
 const model_registry_mod = @import("../../host/registry/registry.zig");
 const log = @import("../../sdk/util/log.zig");
+const err_name = @import("../../sdk/util/err_name.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const json_text = @import("../../sdk/util/json_text.zig");
 const status = @import("../../host/status.zig");
@@ -45,7 +47,8 @@ const engines_served = @import("../../host/engines/served.zig");
 const engines_load = @import("runtime/engine_load.zig");
 const publishHotCacheResidency = @import("cache/budget.zig").publishHotCacheResidency;
 const Scheduler = @import("scheduler.zig").Scheduler;
-const makeRoomInRam = @import("runtime/load_requests.zig").makeRoomInRam;
+const load_requests = @import("runtime/load_requests.zig");
+const makeRoomInRam = load_requests.makeRoomInRam;
 const doLoadGenOnInferenceThread = @import("runtime/media_load.zig").doLoadGenOnInferenceThread;
 const drafterFor = @import("runtime/cold_load.zig").drafterFor;
 const sidecarUse = @import("runtime/cold_load.zig").sidecarUse;
@@ -91,7 +94,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     const Inner = if (TyInfo == .pointer) TyInfo.pointer.child else Ty;
     params.entry.load_progress.start(io_util.nowMsMonotonic(sch.io));
     // A model an outside engine plugin names is its, over every built-in.
-    if (@import("../../host/plugins/loader.zig").engineFor(std.fs.path.basename(params.model_dir))) |p| return engines_load.loadOutside(sch, params, p);
+    if (@import("../../host/plugins/loader.zig").engineFor(std.fs.path.basename(params.model_dir))) |p| return engines_load.loadOutside(sch, params, p.name(), .plugin, @ptrCast(@alignCast(p.manifest.table)));
+    // An STQ pack of a type Sushi runs is Sushi's.
+    if (@import("../../host/engines/sushi.zig").serves(params.model_dir)) return engines_load.loadOutside(sch, params, "sushi", .sushi, engines_served.table(.sushi) orelse return error.EngineUnavailable);
     const ane_declined = if (@hasField(Inner, "ane_declined")) params.ane_declined else false;
     if (params.gguf == null and engines_served.aneWanted(params.config, params.ane) and !ane_declined and engines_load.aneAdmit(sch, params) and try engines_load.aneOpen(sch, params)) return;
     if (params.gguf) |route| return engines_load.loadGguf(sch, params, route);
@@ -106,7 +111,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
     const model_bytes = try fitAccel(sch, params, params.resident_model_bytes orelse blk: {
         const scanned = try residentModelDiskBytes(sch.allocator, sch.io, params.model_dir, params.config);
-        break :blk residentGateBytes(scanned, params.entry.bytes_on_disk, true).?;
+        break :blk residentGateBytes(scanned, params.entry.bytes_on_disk, .mlx_text).?;
     });
     const declined = ane_declined or (params.gguf == null and engines_served.aneWanted(params.config, params.ane));
     const served_prior = params.entry.served;
@@ -136,7 +141,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     if (!scheduler_mod.skip_mem_preflight) {
         const gb = 1024.0 * 1024.0 * 1024.0;
         const sidecar: []const u8 = chosen_drafter orelse in_dir_drafter orelse "";
-        const drafter_bytes: u64 = if (sidecar.len == 0) 0 else drafterResidentBytes(modelDiskBytes(sch.io, sidecar), dflash_mod.sidecarQuantBits(sch.io, sch.allocator, sidecar));
+        const drafter_bytes: u64 = if (sidecar.len == 0 or dflash_mod.probeIsDspine2(sch.io, sch.allocator, sidecar)) 0 else drafterResidentBytes(modelDiskBytes(sch.io, sidecar), dflash_mod.sidecarQuantBits(sch.io, sch.allocator, sidecar));
         const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
         const weights_bytes = model_bytes + drafter_bytes + mtp_bytes + coarse_bytes;
         const avail_bytes = availForLoad(sch.io, weights_bytes);
@@ -201,7 +206,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     const weights_ptr = try sch.allocator.create(Weights);
     errdefer sch.allocator.destroy(weights_ptr);
     // A Thunderbolt pair plans the model before it loads (a type with no multi-Mac path is refused by name there).
-    if (params.config.plugin != null) _ = try distributed.planFor(params.model_dir, params.config);
+    if (params.config.plugin != null) _ = try distributed.planForSlots(params.model_dir, params.config, if (sch.no_batched_decode) 1 else sch.max_concurrent);
     // A served plugin reads the pack's tensors itself (`plugin/driver.zig`): the entry's map holds only the vision
     // tower, for the encoder below.
     const served = params.config.plugin != null;
@@ -263,13 +268,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // leaks in — then re-pin and re-decide so the hot-cache clamp and the forward read the
     // measured width.
     const resident_delta = mlxActiveBytes() -| live_before;
-    // Lazy weights under-read the delta (unmaterialized arrays hold nothing yet): a non-streamed pack's
-    // resident can never come out under its on-disk bytes, so floor there. A streamed bank is exempt —
-    // resident under the pack's size is its whole point.
-    params.config.measured_resident = if (params.config.caps().streamed_weights)
-        resident_delta
-    else
-        @max(resident_delta, model_bytes);
+    params.config.measured_resident = measuredResident(params.config.caps().streamed_weights, resident_delta, model_bytes, plugin_driver.shedBytes(xfm_ptr));
     params.config.pinned_prefill_chunk = 0;
     // The served bound re-decides only when this load decided it: a remembered record keeps
     // its number — a reload's context never moves with the memory of that moment (#1365).
@@ -341,19 +340,15 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         v.* = VisionEncoder.initPluginMedia(sch.allocator, params.config.*, pm);
         vision_ptr = v;
     };
-    if (params.load_vision and vision_ptr == null) {
-        const v = try sch.allocator.create(VisionEncoder);
-        if (VisionEncoder.init(sch.allocator, params.config.*, weights_ptr)) |encoder| {
-            v.* = encoder;
-            vision_ptr = v;
-        } else |err| {
-            sch.allocator.destroy(v);
-            if (err == error.MissingVisionWeights) {
-                log.warn("Vision weights missing — vision disabled (model may have been quantized without vision tower)\n", .{});
-            } else {
-                return err;
-            }
-        }
+    if (params.load_vision and vision_ptr == null) vision: {
+        // DeepSeek-V4.1's tower can keep projections in an outside quant table's format instead of the safetensors.
+        var pf: outside_quant.PackFormat = undefined;
+        if (params.config.dsv41_vision) pf.open(sch.allocator, sch.io, params.model_dir, weights_ptr.source(), xfm_ptr.s) catch |err| {
+            if (visionTextOnly(err)) break :vision;
+            return err;
+        };
+        defer if (params.config.dsv41_vision) pf.close();
+        vision_ptr = try visionTower(sch.allocator, params.config, weights_ptr, if (params.config.dsv41_vision) pf.quant else null);
     }
     errdefer if (vision_ptr) |v| {
         v.deinit();
@@ -412,7 +407,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             break :blk "";
         },
     };
-    if (drafter_dir.len > 0 and dflash_mod.probeIsDflash(sch.io, sch.allocator, drafter_dir)) {
+    if (drafter_dir.len > 0 and dflash_mod.probeIsDspine2(sch.io, sch.allocator, drafter_dir)) {
+        log.warn("[drafter] {s} is a DSpine2 assistant, which is not supported yet; serving without a drafter\n", .{drafter_dir});
+    } else if (drafter_dir.len > 0 and dflash_mod.probeIsDflash(sch.io, sch.allocator, drafter_dir)) {
         {
             const d = try sch.allocator.create(DflashModel);
             d.* = dflash_mod.loadDflash(sch.io, sch.allocator, mlx.gpuStream(), drafter_dir) catch |err| {
@@ -831,16 +828,30 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             .kv_bits = kv_quant_config.bits,
         });
         // The sweep runs here only ahead of the full plan; the minimal one runs it once the model is ready.
-        xfm_ptr.warmup(if (params.warmup_full and warm_marker != null) verify_rows else 0) catch |err| {
+        const warmup_had_error = mlx.errorPending();
+        if (xfm_ptr.warmup(if (params.warmup_full and warm_marker != null) verify_rows else 0)) |_| {
+            if (try checkWarmupLatch(warmup_had_error)) {
+                log.warn("Warmup failed (MlxError); continuing without it — first request may be slow.\n", .{});
+            } else {
+                const warmup_ns: u64 = @intCast(warmup_start.untilNow(sch.io, .awake).nanoseconds);
+                log.info("Warmup complete ({d} ms).\n", .{warmup_ns / std.time.ns_per_ms});
+            }
+        } else |err| {
+            _ = try checkWarmupLatch(warmup_had_error);
             log.warn("Warmup failed ({s}); continuing without it — first request may be slow.\n", .{@errorName(err)});
-        };
-        const warmup_ns: u64 = @intCast(warmup_start.untilNow(sch.io, .awake).nanoseconds);
-        log.info("Warmup complete ({d} ms).\n", .{warmup_ns / std.time.ns_per_ms});
+        }
         if (mtp_enabled) if (xfm_ptr.qwen4Trunk()) |t| if (t.qwen4_mtp != null) {
             const cap = generate_mod.Generator.resolveMtpDepthCapForProfile(params.mtp_depth, mtp_cost_profile);
-            modules.call("qwen4_warmup_spec_verify", .{ t, cap, params.kv_quant_config }) catch |err| {
-                log.warn("[spec-warmup] failed ({s}); the first round at each width pays its kernel compile inside the round.\n", .{@errorName(err)});
-            };
+            const spec_had_error = mlx.errorPending();
+            if (modules.call("qwen4_warmup_spec_verify", .{ t, cap, params.kv_quant_config })) |_| {
+                if (try checkWarmupLatch(spec_had_error)) {
+                    log.warn("[spec-warmup] failed (MlxError); the first round at each width pays its kernel compile inside the round.\n", .{});
+                }
+            } else |err| {
+                _ = try checkWarmupLatch(spec_had_error);
+                const err_str = if (err == error.EngineFailed) err_name.last() else @errorName(err);
+                log.warn("[spec-warmup] failed ({s}); the first round at each width pays its kernel compile inside the round.\n", .{err_str});
+            }
         };
     }
 
@@ -861,7 +872,6 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     entry.vision_encoder = vision_ptr;
     entry.drafter = drafter_ptr;
     entry.dflash = dflash_ptr;
-    if (entry.config) |c| c.drafter_ctx_bytes_per_token = if (dflash_ptr) |d| dflash_mod.ctxBytesPerToken(&d.config) else 0;
     entry.drafter_block_size = sch.drafter_block_size;
     const head_ref: ?generate_mod.MtpHeadRef = if (mtp_ptr) |h|
         generate_mod.MtpHeadRef{ .qwen = h }
@@ -894,10 +904,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // Transfer ownership of the heap-allocated CPU state from `params` to
     // the entry. The caller (main.zig) MUST NOT free these — `LoadedModel.deinit`
     // walks them in the same `*X` pointer form they came in.
-    entry.releaseRetainedCpuState();
-    entry.config = params.config;
-    entry.tokenizer = params.tok;
-    entry.chat_config = params.chat_config;
+    installRetainedCpuState(entry, params, if (dflash_ptr) |d| &d.config else null);
     // Per-model hot prefix cache (Plan 03 → Plan 05 move). Hybrid recurrent
     // archs are accepted iff `ssm_checkpoint_stride > 0` (Phase 1 of the
     // performance plan): with per-stride SSM checkpoints we can rewind both
@@ -1104,6 +1111,12 @@ fn mtpBill(sch: *Scheduler, params: anytype) struct { u64, u64 } {
     return .{ mtp_bytes, coarse_bytes };
 }
 
+/// What a load holds resident, for the sizers: its measured delta, floored at its shards less what its plugin shed
+/// (lazy weights under-read the delta). A streamed bank has no floor: resident under the pack's size is its point.
+fn measuredResident(streamed: bool, delta: u64, model_bytes: u64, shed: u64) u64 {
+    return if (streamed) delta else @max(delta, model_bytes -| shed);
+}
+
 /// The served context of an MLX load, before the plugin opens: from static inputs (the model's own resident bill
 /// under the context ceiling), the remembered record when the key holds. A streamed bank's is its grant at load.
 /// `declined`: the Neural Engine was wanted and the GPU serves it instead.
@@ -1214,6 +1227,42 @@ fn configuredPackFiles(a: std.mem.Allocator, names: *std.ArrayList([]const u8), 
     }
 }
 
+/// The engine's vision tower, or null when the load runs text-only (`visionTextOnly`).
+fn visionTower(a: std.mem.Allocator, config: *const model_mod.ModelConfig, weights: *const Weights, quant: ?*outside_quant.Format) !?*VisionEncoder {
+    var enc = VisionEncoder.initWithQuant(a, config.*, weights, quant) catch |err| {
+        if (visionTextOnly(err)) return null;
+        return err;
+    };
+    errdefer enc.deinit();
+    const v = try a.create(VisionEncoder);
+    v.* = enc;
+    return v;
+}
+
+/// A pack without vision weights, or whose outside quant table refuses them, still serves text; any other error
+/// fails the load.
+fn visionTextOnly(err: anyerror) bool {
+    if (err != error.MissingVisionWeights and err != error.OutsideQuantRefused) return false;
+    log.warn("Vision weights unavailable ({s}) — vision disabled\n", .{@errorName(err)});
+    return true;
+}
+
+/// Returns true when a non-fatal MLX error latched during warmup (after draining the GPU and
+/// dropping its latch); GPU context loss, memory exhaustion, and watchdog timeouts abort the load.
+fn checkWarmupLatch(had_error: bool) !bool {
+    if (!had_error and mlx.errorPending()) {
+        mlx.drainGpu();
+        defer mlx.dropLatchedErrorUnless(had_error);
+        if (load_requests.latchedLoadAbort(had_error)) |abort| return abort;
+        return true;
+    }
+    if (mlx.gpuContextLost()) {
+        mlx.drainGpu();
+        return error.GpuContextLost;
+    }
+    return false;
+}
+
 /// The towers of a plugin that declares media hooks, over its loaded model.
 fn pluginMedia(a: std.mem.Allocator, config: *const model_mod.ModelConfig, xfm: *const Transformer) ?plugin_media.PluginMedia {
     if (!config.plugin_media) return null;
@@ -1269,6 +1318,18 @@ fn dsv41WarmIds(ids: *[8789]u32, vocab: u32) [2][]const u32 {
     warm_requests.promptIds(&period, vocab, 68);
     for (ids, 0..) |*id, i| id.* = period[(i + 1) % period.len];
     return .{ ids[1..], ids };
+}
+
+fn installRetainedCpuState(
+    entry: *model_registry_mod.LoadedModel,
+    params: anytype,
+    dflash_cfg: ?*const dflash_mod.DflashConfig,
+) void {
+    params.config.drafter_ctx_bytes_per_token = if (dflash_cfg) |cfg| dflash_mod.ctxBytesPerToken(cfg) else 0;
+    entry.releaseRetainedCpuState();
+    entry.config = params.config;
+    entry.tokenizer = params.tok;
+    entry.chat_config = params.chat_config;
 }
 
 // ── tests ──
@@ -1385,4 +1446,127 @@ test "fitAccel: a load whose accelerators do not fit declines them, and no idle 
     try testing.expectEqual(@as(u64, 10), try fitAccel(&sch, params, billed));
     try testing.expect(config.accel_declined);
     try testing.expectEqual(model_registry_mod.LoadState.ready, idle.state);
+}
+
+// Bar: the resident a load sizes from is its delta floored at the shards less what the plugin shed; a streamed bank has no floor.
+test "measuredResident: floors at the shards less what the plugin shed" {
+    try testing.expectEqual(@as(u64, 100), measuredResident(false, 40, 100, 0));
+    try testing.expectEqual(@as(u64, 70), measuredResident(false, 40, 100, 30));
+    try testing.expectEqual(@as(u64, 90), measuredResident(false, 90, 100, 30));
+    try testing.expectEqual(@as(u64, 40), measuredResident(false, 40, 100, 200));
+    try testing.expectEqual(@as(u64, 40), measuredResident(true, 40, 100, 0));
+}
+
+// Bar: installing retained CPU state sets `drafter_ctx_bytes_per_token` on the newly installed config on both initial load and reload, and zeroes it when DFlash is absent.
+test "installRetainedCpuState: persists DFlash drafter_ctx_bytes_per_token across initial load, reload, and DFlash-absent reload" {
+    const a = testing.allocator;
+    const dflash_cfg: dflash_mod.DflashConfig = .{
+        .hidden_size = 1024,
+        .num_hidden_layers = 5,
+        .num_attention_heads = 16,
+        .num_key_value_heads = 8,
+        .head_dim = 128,
+        .intermediate_size = 2048,
+        .rms_norm_eps = 1e-6,
+        .rope_theta = 1000000.0,
+        .sliding_window = 0,
+        .layer_types = &.{},
+        .block_size = 16,
+        .mask_token_id = 0,
+        .target_layer_ids = &.{},
+    };
+    const expected = dflash_mod.ctxBytesPerToken(&dflash_cfg);
+    try testing.expectEqual(@as(u64, 5 * 2 * 8 * 128 * 2), expected);
+
+    var entry = model_registry_mod.LoadedModel{
+        .allocator = a,
+        .id = "dflash-test",
+        .path = "",
+        .bytes_on_disk = null,
+        .arch_hint = "",
+        .config = null,
+        .weights = null,
+        .transformer = null,
+        .tokenizer = null,
+        .chat_config = null,
+        .vision_encoder = null,
+        .drafter = null,
+        .drafter_path = "",
+        .drafter_block_size = 0,
+        .prefix_cache = null,
+        .refcount = std.atomic.Value(u32).init(0),
+        .last_used_ns = 0,
+        .bytes_resident = 0,
+        .state = .loading,
+        .error_name = null,
+    };
+    defer entry.releaseRetainedCpuState();
+
+    const cfg1 = try a.create(model_mod.ModelConfig);
+    cfg1.* = .{};
+    installRetainedCpuState(&entry, .{ .config = cfg1, .tok = null, .chat_config = null }, &dflash_cfg);
+    try testing.expectEqual(expected, entry.config.?.drafter_ctx_bytes_per_token);
+
+    const cfg2 = try a.create(model_mod.ModelConfig);
+    cfg2.* = .{};
+    installRetainedCpuState(&entry, .{ .config = cfg2, .tok = null, .chat_config = null }, &dflash_cfg);
+    try testing.expectEqual(expected, entry.config.?.drafter_ctx_bytes_per_token);
+
+    const cfg3 = try a.create(model_mod.ModelConfig);
+    cfg3.* = .{};
+    cfg3.drafter_ctx_bytes_per_token = expected;
+    installRetainedCpuState(&entry, .{ .config = cfg3, .tok = null, .chat_config = null }, null);
+    try testing.expectEqual(@as(u64, 0), entry.config.?.drafter_ctx_bytes_per_token);
+}
+
+test "load: a DeepSeek-V4.1 tower whose outside quant table refuses its weights leaves the load text-only" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const qa = @import("../../abi/quant.zig");
+    const Refuses = struct {
+        fn load(_: *const qa.LoadCtx, _: qa.Str, _: u32, _: *qa.Weight) callconv(.c) qa.Verdict {
+            return qa.Verdict.refuse(.failed, "corrupt shard");
+        }
+        const table: qa.QuantTable = .{ .name = .of("test_refuses"), .claims = undefined, .validate = undefined, .bill = undefined, .open = undefined, .close = undefined, .load_tensor = load, .load_bank = undefined, .release = undefined, .matmul = undefined, .moe = undefined };
+    };
+    var w = Weights.init(testing.allocator);
+    defer w.deinit();
+    var fmt: outside_quant.Format = .{ .a = testing.allocator, .t = &Refuses.table, .config = undefined, .block = undefined, .source = w.source(), .ctx = undefined };
+    fmt.ctx = .{ .block_json = .of("{}"), .source = &fmt.source };
+    const config: model_mod.ModelConfig = .{ .has_vision = true, .dsv41_vision = true };
+    // Bar: a refusal and missing weights both serve text; an error outside those two still fails the load.
+    try testing.expect(try visionTower(testing.allocator, &config, &w, &fmt) == null);
+    try testing.expect(try visionTower(testing.allocator, &config, &w, null) == null);
+    try testing.expect(!visionTextOnly(error.OutOfMemory));
+}
+
+// Bar: non-MLX declines continue; swallowed MLX errors clear their latch; memory, timeout, and GPU loss abort and clear the latch.
+test "load: checkWarmupLatch clears swallowed MLX latches and aborts on GPU memory, timeout, or context loss" {
+    var buf: [512]u8 = undefined;
+    defer _ = mlx.takeError(&buf);
+    defer mlx.resetGpuContextLostForTest();
+    _ = mlx.takeError(&buf);
+
+    try testing.expect(!try checkWarmupLatch(false));
+
+    mlx.latchErrorForTest("[matmul] Last dimension of first input must match.");
+    try testing.expect(try checkWarmupLatch(false));
+    try testing.expect(!mlx.errorPending());
+
+    mlx.latchErrorForTest("[matmul] pre-existing latch");
+    try testing.expect(!try checkWarmupLatch(true));
+    try testing.expect(mlx.errorPending());
+    _ = mlx.takeError(&buf);
+
+    mlx.latchErrorForTest("[METAL] Command buffer execution failed: Insufficient Memory. at transforms.cpp:73");
+    try testing.expectError(error.InsufficientMemory, checkWarmupLatch(false));
+    try testing.expect(!mlx.errorPending());
+
+    mlx.latchErrorForTest("[METAL] Command buffer execution failed: Caused GPU Timeout Error (00000002:kIOGPUCommandBufferCallbackErrorTimeout). at transforms.cpp:73");
+    try testing.expectError(error.GpuTimeout, checkWarmupLatch(false));
+    try testing.expect(!mlx.errorPending());
+
+    mlx.latchErrorForTest("[METAL] Command buffer execution failed: Ignored (for causing prior/excessive GPU errors) (00000004:kIOGPUCommandBufferCallbackErrorSubmissionsIgnored). at array.cpp:352");
+    try testing.expectError(error.GpuContextLost, checkWarmupLatch(false));
+    try testing.expect(!mlx.errorPending());
+    try testing.expectError(error.GpuContextLost, checkWarmupLatch(true));
 }

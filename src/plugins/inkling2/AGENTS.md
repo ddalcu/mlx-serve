@@ -133,7 +133,9 @@ a `dspark-*.gguf` beside it is the bundled drafter, its weights in the set's own
   back to the restore. The engine picks the newest record agreeing over half the prompt (`adoptFor`); the state moves.
 - **The draft head loads on Apple9+ only, with the kernels on** (`draftsOn`, told to the engine by `NativeDrafter.active`):
   on an M1 a few-row verify costs so much more than a step that drafted decode ran under serial, and only the kernels
-  serve a verified or batched visit (`MLX_SERVE_INKLING2_FUSED=0` also batches no slots).
+  serve a verified or batched visit (`MLX_SERVE_INKLING2_FUSED=0` also batches no slots). M2 (gen 14) is the one
+  exception with an opt-in: `MLX_SERVE_INKLING2_DRAFT=1` loads the drafter there (measured a loss on prose, a win on
+  repetitive text); the default stays off.
 - **A one-row read of a quantized cache runs off the packed words** (`layers.packedRead`: the SDK's decode kernel under a bias a
   head and the sinks, from `KV_ATTN_FUSED_MIN_TK` keys; on NAX too, where only this read takes the simdgroup-matrix kernel):
   dense, every global visit dequantized its whole cache each token (-30% at 32K). `auto` engages it from an 8192-token prompt.

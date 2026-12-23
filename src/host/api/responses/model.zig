@@ -6,45 +6,11 @@
 
 const std = @import("std");
 const chat_mod = @import("../../chat/chat.zig");
+const appendJsonString = @import("../../../sdk/util/json_text.zig").appendJsonString;
+const jsonEscape = @import("../format.zig").jsonEscape;
+const request_text = @import("../request_text.zig");
 
-// ─── small json helpers (intentionally duplicated from server.zig to avoid
-// ─── a circular import; identical behavior) ──────────────────────────────
-
-/// Escape into a JSON string literal. Every string here is built from model
-/// bytes, and a token is a BPE fragment — see the same chokepoint in server.zig.
-pub fn jsonEscape(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
-    if (!std.unicode.utf8ValidateSlice(input)) {
-        const clean = try chat_mod.utf8Sanitize(allocator, input);
-        defer allocator.free(clean);
-        return jsonEscapeValid(allocator, clean);
-    }
-    return jsonEscapeValid(allocator, input);
-}
-
-fn jsonEscapeValid(allocator: std.mem.Allocator, input: []const u8) ![]const u8 {
-    var buf = std.ArrayList(u8).empty;
-    errdefer buf.deinit(allocator);
-    try buf.append(allocator, '"');
-    for (input) |c| {
-        switch (c) {
-            '"' => try buf.appendSlice(allocator, "\\\""),
-            '\\' => try buf.appendSlice(allocator, "\\\\"),
-            '\n' => try buf.appendSlice(allocator, "\\n"),
-            '\r' => try buf.appendSlice(allocator, "\\r"),
-            '\t' => try buf.appendSlice(allocator, "\\t"),
-            0x08 => try buf.appendSlice(allocator, "\\b"),
-            0x0C => try buf.appendSlice(allocator, "\\f"),
-            0...0x07, 0x0B, 0x0E...0x1F => {
-                var hex_buf: [8]u8 = undefined;
-                const s = try std.fmt.bufPrint(&hex_buf, "\\u{x:0>4}", .{c});
-                try buf.appendSlice(allocator, s);
-            },
-            else => try buf.append(allocator, c),
-        }
-    }
-    try buf.append(allocator, '"');
-    return try buf.toOwnedSlice(allocator);
-}
+// ─── small json helpers ──────────────────────────────────────────────────
 
 pub fn serializeJsonValue(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), value: std.json.Value) !void {
     switch (value) {
@@ -60,11 +26,7 @@ pub fn serializeJsonValue(allocator: std.mem.Allocator, buf: *std.ArrayList(u8),
             const s = std.fmt.bufPrint(&n, "{d}", .{f}) catch "0";
             try buf.appendSlice(allocator, s);
         },
-        .string => |s| {
-            const e = try jsonEscape(allocator, s);
-            defer allocator.free(e);
-            try buf.appendSlice(allocator, e);
-        },
+        .string => |s| try appendJsonString(allocator, buf, s),
         .array => |arr| {
             try buf.append(allocator, '[');
             for (arr.items, 0..) |item, i| {
@@ -80,9 +42,7 @@ pub fn serializeJsonValue(allocator: std.mem.Allocator, buf: *std.ArrayList(u8),
             while (iter.next()) |entry| {
                 if (!first) try buf.append(allocator, ',');
                 first = false;
-                const ek = try jsonEscape(allocator, entry.key_ptr.*);
-                defer allocator.free(ek);
-                try buf.appendSlice(allocator, ek);
+                try appendJsonString(allocator, buf, entry.key_ptr.*);
                 try buf.append(allocator, ':');
                 try serializeJsonValue(allocator, buf, entry.value_ptr.*);
             }
@@ -278,14 +238,10 @@ fn appendNestedFunctionTool(
     name: []const u8,
 ) !void {
     const desc = if (tool.get("description")) |v| (if (v == .string) v.string else "") else "";
-    const esc_n = try jsonEscape(allocator, name);
-    defer allocator.free(esc_n);
-    const esc_d = try jsonEscape(allocator, desc);
-    defer allocator.free(esc_d);
     try buf.appendSlice(allocator, "{\"type\":\"function\",\"function\":{\"name\":");
-    try buf.appendSlice(allocator, esc_n);
+    try appendJsonString(allocator, buf, name);
     try buf.appendSlice(allocator, ",\"description\":");
-    try buf.appendSlice(allocator, esc_d);
+    try appendJsonString(allocator, buf, desc);
     try buf.appendSlice(allocator, ",\"parameters\":");
     if (tool.get("parameters")) |params_val| {
         try serializeJsonValue(allocator, buf, params_val);
@@ -564,7 +520,7 @@ pub const ParsedInput = struct {
 
 /// Decode a single image_url string into preprocessed pixels. Provided as a
 /// callback because the actual decoder lives in `server.zig` (uses stb_image
-/// + libwebp). Returns whether it appended anything; a false is recorded as
+/// + the WebP decoder). Returns whether it appended anything; a false is recorded as
 /// `image_decode_failed` so the surface can refuse the request by name.
 /// Appends one entry per tower call an `image_url` expands into — usually one,
 /// but LFM2-VL splits a large source into tiles plus a thumbnail. Appending
@@ -769,6 +725,8 @@ fn joinReasoningTurn(
     pi.messages.items.len = before;
 }
 
+const text_kinds = [_][]const u8{ "input_text", "text", "output_text" };
+
 /// Join the text parts (`input_text`/`text`/`output_text`) of a Responses
 /// content array into `dest` in order, newline-separated; empty parts are
 /// skipped, matching the `joinedTextParts` convention in server.zig.
@@ -778,15 +736,9 @@ fn appendTextParts(
     parts: []const std.json.Value,
 ) !void {
     for (parts) |part| {
-        if (part != .object) continue;
-        const pt_val = part.object.get("type") orelse continue;
-        if (pt_val != .string) continue;
-        const pt = pt_val.string;
-        if (!std.mem.eql(u8, pt, "input_text") and !std.mem.eql(u8, pt, "text") and !std.mem.eql(u8, pt, "output_text")) continue;
-        const tx = part.object.get("text") orelse continue;
-        if (tx != .string or tx.string.len == 0) continue;
+        const text = request_text.partText(part, &text_kinds) orelse continue;
         if (dest.items.len > 0) try dest.append(allocator, '\n');
-        try dest.appendSlice(allocator, tx.string);
+        try dest.appendSlice(allocator, text);
     }
 }
 
@@ -803,7 +755,9 @@ fn appendImageParts(
         for (image_list.items) |img| allocator.free(img.pixels);
         image_list.deinit(allocator);
     }
+    var lines: usize = 0;
     for (parts) |part| {
+        lines += request_text.partLines(part, &text_kinds);
         if (part != .object) continue;
         const pt_val = part.object.get("type") orelse continue;
         if (pt_val != .string) continue;
@@ -814,9 +768,11 @@ fn appendImageParts(
             .object => |io| if (io.get("url")) |u| (if (u == .string) u.string else continue) else continue,
             else => continue,
         };
+        const n = image_list.items.len;
         if (image_decoder) |dec| if (!dec(allocator, &image_list, url, vp)) {
             pi.image_decode_failed = true;
         };
+        for (image_list.items[n..]) |*img| img.text_lines = lines;
     }
     if (image_list.items.len == 0) {
         image_list.deinit(allocator);
@@ -1275,6 +1231,33 @@ test "inputContainsFunctionCallOutput detects tool result items" {
     try testing.expect(!inputContainsFunctionCallOutput(.{ .string = "hi" }));
 }
 
+test "serializeJsonValue writes nested keys and strings without scratch allocations" {
+    const json =
+        \\{"a\"b":["x\\y",{"line\nbreak":"\u0008\u000c\u001b café"}]}
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
+    defer parsed.deinit();
+
+    var storage: [json.len]u8 = undefined;
+    var buf = std.ArrayList(u8).initBuffer(&storage);
+    try serializeJsonValue(testing.failing_allocator, &buf, parsed.value);
+    try testing.expectEqualStrings(json, buf.items);
+}
+
+test "appendNestedFunctionTool escapes the name and description in the output buffer" {
+    const tool = try std.json.parseFromSlice(std.json.Value, testing.allocator,
+        \\{"description":"use \"x\"\n","parameters":{"required":["x"]}}
+    , .{});
+    defer tool.deinit();
+    const want =
+        \\{"type":"function","function":{"name":"a\\b","description":"use \"x\"\n","parameters":{"required":["x"]}}}
+    ;
+    var storage: [want.len]u8 = undefined;
+    var buf = std.ArrayList(u8).initBuffer(&storage);
+    try appendNestedFunctionTool(testing.failing_allocator, &buf, tool.value.object, "a\\b");
+    try testing.expectEqualStrings(want, buf.items);
+}
+
 test "buildToolsJson nests Responses-shape into OpenAI-shape" {
     const json =
         \\[{"type":"function","name":"get_weather","description":"Get weather","parameters":{"type":"object","properties":{"city":{"type":"string"}}}}]
@@ -1667,6 +1650,35 @@ test "parseInput keeps a user message input_image" {
     try std.testing.expectEqualStrings("user", pi.messages.items[0].role);
     try std.testing.expectEqualStrings("what is this", pi.messages.items[0].content);
     try std.testing.expectEqual(@as(usize, 1), pi.messages.items[0].images.?.len);
+}
+
+test "parseInput: an image keeps its place between the text parts, as DeepSeek's encoder renders it" {
+    const allocator = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\[{"role":"user","content":[{"type":"input_text","text":"Before:"},{"type":"input_image","image_url":"data:,"},{"type":"input_image","file_id":"skipped"},{"type":"input_text","text":"After:\ncropped"},{"type":"input_image","image_url":"data:,"},{"type":"input_image","image_url":"data:,"},{"type":"input_text","text":"What changed?"}]},
+        \\ {"type":"function_call_output","call_id":"call_1","output":[{"type":"input_image","image_url":"data:,"},{"type":"input_text","text":"page 1"},{"type":"input_image","image_url":"data:,"}]}]
+    , .{});
+    defer parsed.deinit();
+    var pi = try parseInput(allocator, parsed.value, null, null, null, testAcceptingDecoder, .{});
+    defer pi.deinit();
+    const cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = allocator, .image_placeholder = "<｜deepseek_image｜>" };
+    const json = try chat_mod.serializeMessagesJsonFor(allocator, pi.messages.items, .null_literal, &cfg);
+    defer allocator.free(json);
+    const out = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer out.deinit();
+    const msgs = out.value.array.items;
+    try std.testing.expectEqual(@as(usize, 2), msgs.len);
+    try std.testing.expectEqualStrings("<｜deepseek_image｜>\n\npage 1\n\n<｜deepseek_image｜>", msgs[1].object.get("content").?.string);
+    // The same parts through the release's encoding.py (tests/dsv41_template_ab.py).
+    const cases = try std.json.parseFromSlice(std.json.Value, allocator, @embedFile("../../../fixtures/dsv41_template_cases.json"), .{});
+    defer cases.deinit();
+    const prompt = try std.mem.concat(allocator, u8, &.{ "<｜begin▁of▁sentence｜><｜User｜>", msgs[0].object.get("content").?.string, "<｜Assistant｜></think>" });
+    defer allocator.free(prompt);
+    for (cases.value.array.items) |c| {
+        if (std.mem.eql(u8, c.object.get("label").?.string, "images between text/chat"))
+            return std.testing.expectEqualStrings(c.object.get("expected").?.string, prompt);
+    }
+    return error.CaseMissing;
 }
 
 test "parseInput records a function_call_output image the decoder could not read" {

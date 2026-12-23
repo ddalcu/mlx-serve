@@ -374,6 +374,14 @@ test "plugin load: a table that keeps none of the pack's tensors reads its own, 
         }
         fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
             lent = ctx.weights != null;
+            if (ctx.weights) |src| {
+                if (src.tensor("model.norm.weight").ctx != null) return null;
+                var own = model.loadWeightsFile(testing.allocator, ctx.model_dir.slice(), "model.safetensors") catch return null;
+                defer own.deinit();
+                var local = ctx.*;
+                local.weights = &own.source();
+                return llama.table.load(&local, out);
+            }
             out.* = abi.Verdict.refuse(.failed, "the fixture reads only its load context");
             return null;
         }
@@ -395,6 +403,19 @@ test "plugin load: a table that keeps none of the pack's tensors reads its own, 
     defer b.cfg.plugin.?.table = llama_table;
     try testing.expectError(error.PluginLoadFailed, driver.load(io, testing.allocator, &b.cfg, b.dir, fixture.stream()));
     try testing.expectEqual(@as(?bool, false), T.lent);
+
+    // A tensor worker still scans the pack, with or without a shard index.
+    b.cfg.dist_shard = .{ .rank = 1, .size = 2 };
+    const dist: abi.DistOps = .{ .rank = 1, .world_size = 2, .all_sum = undefined, .all_gather = undefined };
+    for ([_]bool{ true, false }) |indexed| {
+        if (!indexed) try b.tmp.dir.deleteFile(io, "model.safetensors.index.json");
+        var worker = try driver.loadWithDist(io, testing.allocator, &b.cfg, b.dir, mlx.mlx_default_cpu_stream_new(), &dist);
+        defer worker.deinit();
+        try mlx.checkError();
+        try testing.expectEqual(@as(?bool, true), T.lent);
+    }
+    try b.tmp.dir.deleteFile(io, "model.safetensors");
+    try testing.expectError(error.NoWeightFiles, model.loadModelWeights(io, testing.allocator, b.dir, &b.cfg, false));
 }
 
 test "plugin driver: a load is handed the kind of the stream it loads on (LoadCtx.stream_kind), GPU and CPU" {
@@ -1017,6 +1038,34 @@ test "plugin load: the ready hook reaches the model once, and a table without it
     b.xfm.plugin.?.table = &T.older;
     driver.ready(&b.xfm);
     try testing.expectEqual(@as(u32, 1), T.calls);
+}
+
+// Bar: the load asks a model what it holds under its shards (`driver.shedBytes`); a table built before the hook, or
+// without one, sheds none.
+test "plugin load: the shed hook reports what the model holds under its shards, and a table without it sheds none" {
+    const T = struct {
+        fn shed(_: *anyopaque) callconv(.c) u64 {
+            return 4096;
+        }
+        const table: abi.ModelTable = blk: {
+            var t = llama.table;
+            t.shed_bytes = &shed;
+            break :blk t;
+        };
+        const older: abi.ModelTable = blk: {
+            var t = table;
+            t.size = @offsetOf(abi.ModelTable, "shed_bytes");
+            break :blk t;
+        };
+    };
+    var b: Served = undefined;
+    try b.open(.{}, 0x5a1c);
+    defer b.close();
+    try testing.expectEqual(@as(u64, 0), driver.shedBytes(&b.xfm));
+    b.xfm.plugin.?.table = &T.table;
+    try testing.expectEqual(@as(u64, 4096), driver.shedBytes(&b.xfm));
+    b.xfm.plugin.?.table = &T.older;
+    try testing.expectEqual(@as(u64, 0), driver.shedBytes(&b.xfm));
 }
 
 test "plugin forward: an ablated request hands every forward and draft round its direction, a plain one none, a plugin without the cap refuses" {

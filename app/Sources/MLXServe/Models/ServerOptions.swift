@@ -12,18 +12,20 @@ enum VoiceEngine: String, Codable, CaseIterable, Sendable {
     case clone
     /// Kokoro-82M with a built-in or blended voice.
     case kokoro
+    case phonon
     /// LFM3-Audio / Omni's own voices (19 languages, female and male).
     case lfm3
 
     /// What Settings and an agent's voice menu offer. `.system` stays for saved agents and as the fallback that keeps
     /// a failed synthesis from going silent; a saved global `.system` reads as Kokoro.
-    static let selectable: [VoiceEngine] = [.clone, .kokoro, .lfm3]
+    static let selectable: [VoiceEngine] = [.clone, .kokoro, .lfm3, .phonon]
 
     var label: String {
         switch self {
         case .system: return "System voice"
         case .clone: return "My cloned voice"
         case .kokoro: return "Kokoro (fast, built-in voices)"
+        case .phonon: return "Phonon (English)"
         case .lfm3: return "LFM3 (19 languages)"
         }
     }
@@ -133,6 +135,22 @@ struct ServerOptions: Codable, Equatable {
     /// fit-gate still applies and disables with a log when the box can't hold
     /// trunk + stages + headroom). Off, matching the server default.
     var enableDSpark: Bool = false
+    /// `--recall`: persistent token-id record for cross-request speculative drafting.
+    var enableRecall: Bool = false
+    static let defaultRecallGiB: Double = 0.0625
+    static let recallGiBPresets: [Double] = [0.0625, 0.125, 0.25, 0.5, 1, 2, 4, 8]
+    static func isValidRecallGiB(_ gib: Double) -> Bool {
+        gib.isFinite && (0.001...65_536).contains(gib)
+    }
+    var recallGiB: Double = ServerOptions.defaultRecallGiB
+    /// `--recall-shared`: allow non-loopback and API-key clients to read and write the record.
+    var recallShared: Bool = false
+    var effectiveRecallGiB: Double {
+        (enableRecall && Self.isValidRecallGiB(recallGiB)) ? recallGiB : Self.defaultRecallGiB
+    }
+    var recallSharedActive: Bool {
+        enableRecall && recallShared
+    }
     /// `--ane-prefill`. Neural Engine prefill offload: part of every long
     /// prompt's prefill (dense MLP rows + GatedDeltaNet input projections on
     /// Qwen 3.5-family models) runs on the ANE in parallel with the GPU.
@@ -168,6 +186,8 @@ struct ServerOptions: Codable, Equatable {
     /// Sizes the queue and limits admission during prefill. Decode batches independently.
     var maxConcurrent: Int = 1
     static let concurrentRequestRange = 1...64
+    /// `--no-batched-decode` when false: decode one request at a time per model.
+    var batchedDecode: Bool = true
     /// KV-cache quantization scheme. `off` = dense bf16. `int4` / `int8` apply
     /// affine quant.
     var kvQuant: KVQuant = .off
@@ -357,6 +377,8 @@ struct ServerOptions: Codable, Equatable {
     /// `WakeWord.normalizePhrase` (blank → default). App-side like the other
     /// voice fields — never a server-launch flag.
     var wakePhrase: String = WakeWord.defaultPhrase
+    /// Plays the soft loading cue while voice mode waits on the model or a tool call (app-side, live).
+    var thinkingSound: Bool = true
 
     // MARK: Transcribe (app-level, like the voice fields: never a launch flag)
     /// The chat model that writes a tray transcript's notes: a model path, ""
@@ -572,6 +594,9 @@ struct ServerOptions: Codable, Equatable {
         enableMTP == other.enableMTP &&
         mtpDepth == other.mtpDepth &&
         enableDSpark == other.enableDSpark &&
+        enableRecall == other.enableRecall &&
+        effectiveRecallGiB == other.effectiveRecallGiB &&
+        recallSharedActive == other.recallSharedActive &&
         anePrefill == other.anePrefill &&
         aneImage == other.aneImage &&
         aneVideo == other.aneVideo &&
@@ -579,6 +604,7 @@ struct ServerOptions: Codable, Equatable {
         w8a8 == other.w8a8 &&
         aneSlots == other.aneSlots &&
         maxConcurrent == other.maxConcurrent &&
+        batchedDecode == other.batchedDecode &&
         kvQuant == other.kvQuant &&
         hotPrefixCacheEnabled == other.hotPrefixCacheEnabled &&
         prefixCacheEntries == other.prefixCacheEntries &&
@@ -641,6 +667,31 @@ struct ServerOptions: Codable, Equatable {
         if secs <= 0 { return "Off" }
         if secs < 3600 { return "\(secs / 60) min" }
         return "\(secs / 3600) hr"
+    }
+
+    static func recallGiBChoices(including current: Double) -> [Double] {
+        guard isValidRecallGiB(current), !recallGiBPresets.contains(current) else {
+            return recallGiBPresets
+        }
+        return (recallGiBPresets + [current]).sorted()
+    }
+
+    static func recallGiBLabel(_ gib: Double) -> String {
+        if gib < 1, let wholeMiB = Int(exactly: gib * 1024) {
+            return "\(wholeMiB) MB"
+        }
+        if let wholeGiB = Int(exactly: gib) {
+            return "\(wholeGiB) GB"
+        }
+        return "\(recallGiBArg(gib)) GB"
+    }
+
+    static func recallGiBArg(_ gib: Double) -> String {
+        if let wholeGiB = Int(exactly: gib) { return "\(wholeGiB)" }
+        var s = String(format: "%.6f", locale: Locale(identifier: "en_US_POSIX"), gib)
+        while s.hasSuffix("0") { s.removeLast() }
+        if s.hasSuffix(".") { s.removeLast() }
+        return s
     }
 
     static func ramCappedPrefixCacheEntries(_ requested: Int, physicalMemoryBytes: UInt64) -> Int {
@@ -744,6 +795,16 @@ struct ServerOptions: Codable, Equatable {
         if enableDSpark {
             args += ["--dspark"]
         }
+        // All --recall-* flags imply --recall server-side, so emit them only while enabled.
+        if enableRecall {
+            args += ["--recall"]
+            if effectiveRecallGiB != Self.defaultRecallGiB {
+                args += ["--recall-gib", Self.recallGiBArg(effectiveRecallGiB)]
+            }
+            if recallShared {
+                args += ["--recall-shared"]
+            }
+        }
         // ANE prefill offload: server default is OFF (opt-in — the int8 ANE
         // copy is ~11 GB on a 27B under the channel split), so only ON emits.
         if anePrefill {
@@ -766,6 +827,9 @@ struct ServerOptions: Codable, Equatable {
         // readable in log lines and `ps`. Server defaults are 1 / off / auto.
         if maxConcurrent > 1 {
             args += ["--max-concurrent", "\(maxConcurrent)"]
+        }
+        if !batchedDecode {
+            args += ["--no-batched-decode"]
         }
         if kvQuant != .off {
             args += ["--kv-quant", kvQuant.cliValue]
@@ -977,6 +1041,9 @@ extension ServerOptions {
         }
         if let v = try c.decodeIfPresent(Int.self, forKey: .mtpDepth) { mtpDepth = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .enableDSpark) { enableDSpark = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .enableRecall) { enableRecall = v }
+        if let v = try c.decodeIfPresent(Double.self, forKey: .recallGiB), Self.isValidRecallGiB(v) { recallGiB = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .recallShared) { recallShared = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .anePrefill) { anePrefill = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .aneImage) { aneImage = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .aneVideo) { aneVideo = v }
@@ -984,6 +1051,7 @@ extension ServerOptions {
         if let v = try c.decodeIfPresent(Bool.self, forKey: .w8a8) { w8a8 = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .aneSlots) { aneSlots = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .maxConcurrent) { maxConcurrent = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .batchedDecode) { batchedDecode = v }
         if let v = try c.decodeIfPresent(KVQuant.self, forKey: .kvQuant) { kvQuant = v }
         let storedPrefixEntries = try c.decodeIfPresent(Int.self, forKey: .prefixCacheEntries)
         if let v = try c.decodeIfPresent(Bool.self, forKey: .hotPrefixCacheEnabled) {
@@ -1048,6 +1116,7 @@ extension ServerOptions {
         if let v = try c.decodeIfPresent(String.self, forKey: .kokoroVoice) { kokoroVoice = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .lfm3Voice) { lfm3Voice = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .wakePhrase) { wakePhrase = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .thinkingSound) { thinkingSound = v }
         if let v = try c.decodeIfPresent(TranscribeEngine.self, forKey: .transcribeEngine) { transcribeEngine = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .transcriptNotesModel) { transcriptNotesModel = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .transcriptAutoStopMinutes) { transcriptAutoStopMinutes = v }
@@ -1216,6 +1285,19 @@ extension ServerOptions {
             title: "DSpark draft stages (DeepSeek‑V4)",
             explainer: "Faster DeepSeek-V4 replies for about 11 GB of extra memory.",
             needsRestart: true),
+        "enableRecall": .init(
+            title: "Enable Recall",
+            explainer: "Speeds up repeated prompts, code and regenerations across conversations from a saved token record, with identical output.",
+            needsRestart: true,
+            cost: "Disk: saves every prompt and reply as token IDs in ~/.cache/mlx-serve/recall, up to the size below per tokenizer."),
+        "recallGiB": .init(
+            title: "Recall disk size",
+            explainer: "The most disk space each tokenizer's record may use; the oldest tokens are removed first.",
+            needsRestart: true),
+        "recallShared": .init(
+            title: "Share Recall with network clients",
+            explainer: "Let requests from other devices or with an API key use the record too; leave off on shared Macs so other clients can't tell by speed whether text was seen before.",
+            needsRestart: true),
         "anePrefill": .init(
             title: "Neural Engine prefill boost",
             explainer: "Read long prompts faster with the Neural Engine (little gain on M5 Macs); the server declines if this Mac can't fit it.",
@@ -1259,6 +1341,10 @@ extension ServerOptions {
         "maxConcurrent": .init(
             title: "Concurrent requests",
             explainer: "Larger values let more requests queue and more short prompts start during a long prompt. Even at 1, replies can be generated together.",
+            needsRestart: true),
+        "batchedDecode": .init(
+            title: "Batched decode",
+            explainer: "Generate replies for simultaneous requests together; turn off to answer one at a time for deterministic greedy output and full single-request speculative speed.",
             needsRestart: true),
         "decodeAttnQuant": .init(
             title: "Fast decode for bf16-attention models (recommended)",

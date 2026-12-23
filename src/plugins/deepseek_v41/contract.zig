@@ -1161,13 +1161,35 @@ pub fn ropeIv(x1: Iv, x2: Iv, theta: f64, even: bool) Iv {
 
 // ── rope tail (+ QAT): the last RD channels of each D-wide vector roped at position scal * (row + off) ──
 
+/// Row `l`'s position in a launch whose rows each carry their own (`Dsv41Model.dec_batch`): states apart, not a run.
+pub fn rowPos(base: usize, l: usize) usize {
+    return base + 517 * (l % 5) + l / 5;
+}
+
+fn perRow(k: anytype) bool {
+    return @hasField(@TypeOf(k.p), "rows") and k.p.rows;
+}
+
+/// A contract model for the shipped wrappers a per-row launch is measured against.
+fn rowModel(s: mlx.mlx_stream) v41.Dsv41Model {
+    var m: v41.Dsv41Model = undefined;
+    m.s = s;
+    m.cfg = .{};
+    m.cfg.dsv4_rope_head_dim = RD;
+    m.cfg.rms_norm_eps = EPS_RMS;
+    m.act = act;
+    m.qat_off = false;
+    return m;
+}
+
 /// The release's rope periods (`10000^(k / 32)`), negated for the inverse rope.
 pub fn periodsFill(p: []f64, sign: f64) void {
     for (p, 0..) |*v, k| v.* = sign * std.math.pow(f64, 10000, @as(f64, @floatFromInt(k)) / @as(f64, @floatFromInt(p.len)));
 }
 
 pub const RopeTail = struct {
-    pub const Params = struct { qk: Qk, ot: mlx.mlx_dtype = act, scal: f64 = 1, off: i32, sign: f64 = 1 };
+    /// `rows`: `off` is a position a row (`rope_rows_l`), row l at `rowPos(off, l)`; else row l is at `off + l`.
+    pub const Params = struct { qk: Qk, ot: mlx.mlx_dtype = act, scal: f64 = 1, off: i32, sign: f64 = 1, rows: bool = false };
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         const n = s.rows * s.n * s.k;
@@ -1185,11 +1207,11 @@ pub const RopeTail = struct {
     pub fn fill(k: anytype, f: Fill, rng: std.Random) !void {
         const x = try k.add(act, &.{ k.shape.rows, k.shape.n, k.shape.k });
         const periods = try k.add(.float32, &.{RD / 2});
-        const off = try k.add(.int32, &.{});
+        const off = try k.add(.int32, if (perRow(k)) &.{k.shape.rows} else &.{});
         const scal = try k.add(.float32, &.{1});
         kit.uniform(rng, x, -3, 3);
         periodsFill(periods, k.p.sign);
-        off[0] = @floatFromInt(k.p.off);
+        for (off, 0..) |*v, l| v.* = @floatFromInt(if (perRow(k)) rowPos(@intCast(k.p.off), l) else @as(usize, @intCast(k.p.off)));
         scal[0] = k.p.scal;
         if (f == .nonfinite) kit.plantRows(x, k.shape.rows, k.shape.n * k.shape.k);
     }
@@ -1199,7 +1221,32 @@ pub const RopeTail = struct {
     }
 
     fn theta(k: anytype, row: usize, pair: usize) f64 {
-        return k.p.scal * (@as(f64, @floatFromInt(row)) + @as(f64, @floatFromInt(k.p.off))) / spec.roundTo(.f32, k.in(1)[pair]);
+        const pos = if (perRow(k)) k.in(2)[row] else @as(f64, @floatFromInt(row)) + @as(f64, @floatFromInt(k.p.off));
+        return k.p.scal * pos / spec.roundTo(.f32, k.in(1)[pair]);
+    }
+
+    fn qat(qk: Qk) ?v41.Qat {
+        return switch (qk) {
+            .none => null,
+            .fp8 => .fp8_ue8m0,
+            .fp4 => .fp4_ue8m0,
+            .fp4_e4m3 => .fp4_e4m3,
+        };
+    }
+
+    pub fn replaced(k: anytype) ![]const u8 {
+        var sc = v41.Scope.init(k.rig.a, k.rig.stream());
+        defer sc.deinit();
+        var m = rowModel(k.rig.stream());
+        m.rope_kernel = try v41.buildKernel("dsv41_rope_tail", rope_l.inputs, rope_l.outputs, v41.ROPE_TAIL_SOURCE, v41.FP8_HEADER);
+        defer _ = mlx.mlx_fast_metal_kernel_free(m.rope_kernel);
+        var rows: [REGION]A = undefined;
+        if (!k.p.rows or k.shape.rows > rows.len) return error.NoBaseline;
+        for (rows[0..k.shape.rows], 0..) |*y, l| {
+            const pos = try sc.i(@intFromFloat(k.in(2)[l]));
+            y.* = try v41.ropeQat(&sc, &m, try sc.slice(k.args[0], 0, l, l + 1), k.args[1], pos, @floatCast(k.p.scal), qat(k.p.qk), k.p.ot);
+        }
+        return k.rig.bytesOf(&.{try sc.concat(rows[0..k.shape.rows], 0)});
     }
 
     /// Element `i`'s value before the round trip: as an interval, or (point) in float64.
@@ -2150,7 +2197,8 @@ const RopeTailOnly = struct {
 // ── the window row: rms norm, the tail rope at its position, the fp8 round trip ──
 
 const KvRow = struct {
-    pub const Params = struct { off: i32 = 3001 };
+    /// `rows`: `off` is a position a row (`kv_rows_l`), row l at `rowPos(off, l)`; else row l is at `off + l`.
+    pub const Params = struct { off: i32 = 3001, rows: bool = false };
 
     pub fn geometry(_: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or s.k == 0 or s.k > 1024 or s.k % 32 != 0 or s.k < RD) return null;
@@ -2168,12 +2216,12 @@ const KvRow = struct {
         const x = try k.add(act, &.{ L, D });
         const w = try k.add(act, &.{D});
         const periods = try k.add(.float32, &.{RD / 2});
-        const off = try k.add(.int32, &.{});
+        const off = try k.add(.int32, if (k.p.rows) &.{L} else &.{});
         const eps = try k.add(.float32, &.{1});
         kit.uniform(rng, x, -3, 3);
         kit.uniform(rng, w, 0.5, 1.5);
         periodsFill(periods, 1);
-        off[0] = @floatFromInt(k.p.off);
+        for (off, 0..) |*v, l| v.* = @floatFromInt(if (k.p.rows) rowPos(@intCast(k.p.off), l) else @as(usize, @intCast(k.p.off)));
         eps[0] = EPS_RMS;
         switch (f) {
             .random => {},
@@ -2215,7 +2263,8 @@ const KvRow = struct {
                 continue;
             }
             const b = d - (d - head) % 2;
-            const th = (@as(f64, @floatFromInt(l)) + @as(f64, @floatFromInt(k.p.off))) / spec.roundTo(.f32, k.in(2)[(d - head) / 2]);
+            const pos = if (k.p.rows) k.in(3)[l] else @as(f64, @floatFromInt(l)) + @as(f64, @floatFromInt(k.p.off));
+            const th = pos / spec.roundTo(.f32, k.in(2)[(d - head) / 2]);
             const even = (d - head) % 2 == 0;
             if (point) {
                 const x1 = y[b].lo;
@@ -2223,6 +2272,23 @@ const KvRow = struct {
                 out[d] = Iv.pt(bf(if (even) x1 * @cos(th) - x2 * @sin(th) else x1 * @sin(th) + x2 * @cos(th)));
             } else out[d] = ropeIv(y[b], y[b + 1], th, even).round(act);
         }
+    }
+
+    pub fn replaced(k: anytype) ![]const u8 {
+        var sc = v41.Scope.init(k.rig.a, k.rig.stream());
+        defer sc.deinit();
+        var m = rowModel(k.rig.stream());
+        m.cfg.rms_norm_eps = @floatCast(k.in(4)[0]);
+        m.kv_row_kernel = try v41.buildKernel("dsv41_kv_row", kv_l.inputs, kv_l.outputs, v41.KV_ROW_SOURCE, v41.FP8_HEADER);
+        defer _ = mlx.mlx_fast_metal_kernel_free(m.kv_row_kernel);
+        var ly: v41.Layer = undefined;
+        ly.kv_norm = k.args[1];
+        var rows: [64]A = undefined;
+        if (!k.p.rows or k.shape.rows > rows.len) return error.NoBaseline;
+        for (rows[0..k.shape.rows], 0..) |*y, l| {
+            y.* = try v41.kvRow(&sc, &m, &ly, k.args[2], try sc.slice(k.args[0], 0, l, l + 1), try sc.i(@intFromFloat(k.in(3)[l])));
+        }
+        return k.rig.bytesOf(&.{try sc.concat(rows[0..k.shape.rows], 0)});
     }
 
     pub fn compute(k: anytype, out: []f64, mag: []f64, sum: Sum) !void {
@@ -3063,7 +3129,9 @@ pub const AttnSplit = struct {
 };
 
 const AttnMerge = struct {
-    pub const Params = struct { rd: usize, s: usize, p0: usize = 3001 };
+    /// `rows`: `meta` is `dec_batch_meta` ints a query (`merge_rows_l`), its position first, query i at
+    /// `rowPos(p0, i)`; else query i is at `p0 + i`.
+    pub const Params = struct { rd: usize, s: usize, p0: usize = 3001, rows: bool = false };
 
     pub fn geometry(p: Params, s: Shape) ?metal.Geometry {
         if (s.rows == 0 or s.n == 0) return null;
@@ -3084,7 +3152,7 @@ const AttnMerge = struct {
         const pm = try k.add(.float32, &.{ L, H, S });
         const pl = try k.add(.float32, &.{ L, H, S });
         const sink = try k.add(.float32, &.{H});
-        const meta = try k.add(.int32, &.{6});
+        const meta = try k.add(.int32, if (k.p.rows) &.{ L, v41.dec_batch_meta } else &.{6});
         const periods = try k.add(.float32, &.{RD / 2});
         kit.uniform(rng, pm, -2, 4);
         kit.uniform(rng, pl, 0.5, 20);
@@ -3100,9 +3168,34 @@ const AttnMerge = struct {
                 v.* *= l.*;
             }
         }
-        meta[0] = @floatFromInt(k.p.p0);
+        if (k.p.rows) {
+            for (0..L) |i| meta[i * v41.dec_batch_meta] = @floatFromInt(rowPos(k.p.p0, i));
+        } else meta[0] = @floatFromInt(k.p.p0);
         periodsFill(periods, -1);
         if (f == .nonfinite) kit.plantRows(pacc, L * H * S, HD);
+    }
+
+    fn pos(k: anytype, i: usize) usize {
+        return if (k.p.rows) @intFromFloat(k.in(4)[i * v41.dec_batch_meta]) else k.p.p0 + i;
+    }
+
+    pub fn replaced(k: anytype) ![]const u8 {
+        var sc = v41.Scope.init(k.rig.a, k.rig.stream());
+        defer sc.deinit();
+        var m = rowModel(k.rig.stream());
+        const kern = try v41.buildKernel("dsv41_attn_merge", merge_l.inputs, merge_l.outputs, v41.ATTN_MERGE_SOURCE, v41.UNROPE_HEADER);
+        defer _ = mlx.mlx_fast_metal_kernel_free(kern);
+        var ly: v41.Layer = undefined;
+        ly.sink = k.args[3];
+        var rows: [REGION]A = undefined;
+        if (!k.p.rows or k.shape.rows > rows.len) return error.NoBaseline;
+        for (rows[0..k.shape.rows], 0..) |*y, i| {
+            const parts = [3]A{ try sc.slice(k.args[0], 0, i, i + 1), try sc.slice(k.args[1], 0, i, i + 1), try sc.slice(k.args[2], 0, i, i + 1) };
+            const meta_v = [6]i32{ @intCast(pos(k, i)), 0, 0, 0, 0, 0 };
+            const meta = try sc.ints(&meta_v, &.{6});
+            y.* = try v41.attnMergeOn(&sc, &m, kern, &ly, parts, @intCast(k.p.s), meta, if (k.p.rd != 0) k.args[5] else null);
+        }
+        return k.rig.bytesOf(&.{try sc.concat(rows[0..k.shape.rows], 0)});
     }
 
     pub fn count(_: Params, s: Shape) usize {
@@ -3136,7 +3229,7 @@ const AttnMerge = struct {
             const y = v / total;
             x.* = if (point) Iv.pt(y) else Iv.of(y, m / total * rel + @abs(y) * rel);
         }
-        unropeIv(&iv, k.p.rd, k.p.p0 + i, k.in(5), out, point);
+        unropeIv(&iv, k.p.rd, pos(k, i), k.in(5), out, point);
     }
 
     pub fn compute(k: anytype, out: []f64, mag: []f64, _: Sum) !void {
@@ -4320,6 +4413,10 @@ const engram_abl_l = launch("dsv41_engram_abl", &v41.ENGRAM_ABL_INS, &.{"out"}, 
 const dec_l = launch("dsv41_attn_decode", attn_ins ++ &[_][*:0]const u8{"periods"}, &.{"out"}, v41.ATTN_DEC_SOURCE, v41.UNROPE_HEADER, 4 * (AttnDec.NSG * HD + 2 * AttnDec.NSG), 768, false);
 const split_attn_l = launch("dsv41_attn_split", attn_ins, &.{ "pacc", "pm", "pl" }, v41.ATTN_SPLIT_SOURCE, "", 4 * (AttnSplit.NSG * HD + 2 * AttnSplit.NSG), 768, false);
 const merge_l = launch("dsv41_attn_merge", &.{ "pacc", "pm", "pl", "sink", "meta", "periods" }, &.{"out"}, v41.ATTN_MERGE_SOURCE, v41.UNROPE_HEADER, 0, 928, false);
+/// `Dsv41Model.dec_batch`'s launches: each is the launch above it with a position a row, so it records that one's limits.
+const rope_rows_l = launch("dsv41_rope_rows", rope_l.inputs, rope_l.outputs, v41.ROPE_ROWS_SOURCE, v41.FP8_HEADER, 0, 1024, false);
+const kv_rows_l = launch("dsv41_kv_rows", kv_l.inputs, kv_l.outputs, v41.KV_ROWS_SOURCE, v41.FP8_HEADER, 4 * (32 + 1024), 1024, false);
+const merge_rows_l = launch("dsv41_attn_merge_rows", merge_l.inputs, merge_l.outputs, v41.ATTN_MERGE_ROWS_SOURCE, v41.UNROPE_HEADER, 0, 928, false);
 const softmax_l = launch("dsv41_attn_softmax", &.{ "lw", "lc", "topk", "sink", "meta", "scal" }, &.{ "pw", "pc" }, v41.ATTN_SOFTMAX_SOURCE, "", 0, 928, false);
 const qk_l = metal.Launch{ .name = "dsv41_attn_qk", .inputs = &.{ "q", "kw", "comp", "picks", "meta" }, .outputs = &.{"s"}, .source = v41.ATTN_QK_SOURCE, .header = v41.MPP_HEADER, .tg_bytes = 2 * 64 * 64 * 2, .offline = false, .min_gen = 17 };
 const sm_l = metal.Launch{ .name = "dsv41_attn_sm", .inputs = &.{ "s", "picks", "sink", "meta", "scal" }, .outputs = &.{"p"}, .source = v41.ATTN_SM_SOURCE, .tg_bytes = 0, .offline = false, .min_gen = 17 };
@@ -4507,6 +4604,7 @@ pub fn register(set: *kc.Set) !void {
     try registerTrunk(set);
     try @import("decode/decode.zig").register(set);
     try registerStreamed(set);
+    try registerBatch(set);
     try kit.add(set, Gate, &gate_l, .{}, .{
         .name = "dsv41 gate (router logits)",
         .accum = .f32,
@@ -4975,6 +5073,38 @@ fn depthNK(s: Shape) usize {
     return s.n + s.k;
 }
 
+fn registerBatch(set: *kc.Set) !void {
+    try kit.add(set, RopeTail, &rope_rows_l, .{ .qk = .none, .off = 3001, .rows = true }, .{
+        .name = "dsv41 rope_rows q (a position a row)",
+        .accum = .none,
+        .depth = depthOne,
+        .out = .bf16,
+        .replaces = "rope_tail on each row alone at its position",
+        .nan = quant_nan,
+        .served = &.{ .{ .rows = 2, .n = 8, .k = HD }, .{ .rows = REGION, .n = 8, .k = HD } },
+    });
+    try kit.add(set, KvRow, &kv_rows_l, .{ .rows = true }, .{
+        .name = "dsv41 kv_rows (a position a row)",
+        .accum = .f32,
+        .depth = depthK,
+        .out = .bf16,
+        .replaces = "kv_row on each row alone at its position",
+        .nan = quant_nan,
+        .known = nan_code,
+        .served = &.{ .{ .rows = 2, .n = 1, .k = HD }, .{ .rows = REGION, .n = 1, .k = HD } },
+        .sums = squares,
+    });
+    try kit.add(set, AttnMerge, &merge_rows_l, .{ .rd = RD, .s = 8, .rows = true }, .{
+        .name = "dsv41 attn_merge_rows S=8 (a position a row, inverse rope)",
+        .accum = .none,
+        .depth = depthOne,
+        .out = .bf16,
+        .replaces = "attn_merge on each query alone at its position",
+        .nan = .{ .stated = "classes as float64 gives them; outputs within the intervals of the online softmax's roundings" },
+        .served = &.{ .{ .rows = 2, .n = HEADS, .k = 512 }, .{ .rows = REGION, .n = HEADS, .k = 512 } },
+    });
+}
+
 fn registerStreamed(set: *kc.Set) !void {
     inline for (.{ true, false }) |qt| try kit.add(set, AttnFlash, &flash_l, .{ .qt = qt }, .{
         .name = if (qt) "dsv41 attn_flash (one launch, f16 weights, the roped tail from qt)" else "dsv41 attn_flash (one launch, f16 weights)",
@@ -5205,6 +5335,24 @@ test "kernel contract dsv41: each declared launch is the shipped wrapper's, byte
         const y = (try gtwin.linearWith(m.s, r.c.args[0], r.c.args[1], v)).?;
         defer _ = mlx.mlx_array_free(y);
         try Expect.same(r.c, r.bytes, &.{y});
+    }
+    {
+        var batch = try v41.DecBatch.build();
+        defer batch.deinit();
+        {
+            const r = try ours(RopeTail, a, &rope_rows_l, .{ .qk = .none, .off = 3001, .rows = true }, .{ .rows = 5, .n = 4, .k = HD });
+            try Expect.same(r.c, r.bytes, &.{try v41.ropeRows(&sc, m, &batch, r.c.args[0], r.c.args[1], r.c.args[2])});
+        }
+        {
+            const r = try ours(KvRow, a, &kv_rows_l, .{ .rows = true }, .{ .rows = 5, .n = 1, .k = HD });
+            ly.kv_norm = r.c.args[1];
+            try Expect.same(r.c, r.bytes, &.{try v41.kvRows(&sc, m, &batch, &ly, r.c.args[2], r.c.args[0], r.c.args[3])});
+        }
+        {
+            const r = try ours(AttnMerge, a, &merge_rows_l, .{ .rd = RD, .s = 8, .rows = true }, .{ .rows = 5, .n = 4, .k = 512 });
+            ly.sink = r.c.args[3];
+            try Expect.same(r.c, r.bytes, &.{try v41.attnMergeOn(&sc, m, batch.merge, &ly, .{ r.c.args[0], r.c.args[1], r.c.args[2] }, 8, r.c.args[4], r.c.args[5])});
+        }
     }
     if (@import("../../mlx/device.zig").naxAvailable()) {
         const r = try ours(GateGemm, a, &gate_gemm_l, .{}, .{ .rows = 100, .n = 384, .k = 768 });

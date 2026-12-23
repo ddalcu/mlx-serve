@@ -162,7 +162,7 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `drafter` | `bool` | `false` |  |
 | `prefill_mask` | `bool` | `false` | The forward reads `Forward.mask_add`. |
 | `cluster_plan` | `bool` | `false` | The model reads a Thunderbolt cluster's plan itself (`distributed.planFor`); a planned pack whose plugin does not is loaded by the legacy path. |
-| `dflash_policy` | `bool` | `false` | DFlash rounds follow the round policy (`dflash_policy.zig`): a sparse target whose verify rows cost. |
+| `dflash_policy` | `bool` | `false` | DFlash rounds follow the round policy (`dflash_policy.zig`): drafting is skipped where it does not pay and probed back, and the verify rows are priced for a sparse target, where each one costs. |
 | `verify_truncates` | `bool` | `false` | A rejected draft rolls back by truncating the KV cache (an attention trunk): no snapshot, no re-forward. |
 | `merged_state` | `bool` | `false` | A batch's recurrent state is read and written only through `CacheOps.state_rows` / `set_state_rows`, so the engine may keep it merged across batched ticks instead of re-stacking every layer each tick. |
 | `slot_state` | `bool` | `false` | Module-owned state (`owns_decode_state`) kept per slot (`Forward.slots`, `release_slot`, `activate_slot`): requests interleave and batch instead of running single-flight. |
@@ -173,8 +173,11 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `lora` | `bool` | `false` | The load serves the launch's adapters for its model dir (`--lora` / `--lora-module`, `sdk/weights/lora.zig` `launchFor`) and fails when it cannot. Without it the host refuses a model the launch names adapters for, by name, before reading a weight: never served bare. |
 | `folds_prompt_tail` | `bool` | `false` | The prefill's last chunk and its final span (the last token, and the snapshot backoff's rows) are one forward, which files the backoff checkpoint inside its rows (`Forward.ssm_checkpoints`, `CacheOps.checkpoint`): a prompt costs one forward fewer, and its rows then agree with a restore of it in the order class, not bit for bit. The host honors it only where the NAX verify kernels are available (M5 and later): a parse cannot ask the device. |
 | `batches_prefill` | `bool` | `false` | Several slots' one-chunk prompts forward as one group (`ModelTable.forward_group`): the engine's batched prefill (`batched/prefill_rows.zig`) hands the plugin every member's prompt span in one call, and the plugin runs them as it likes (a batched trunk over the group). A prompt alone forwards as usual. |
-| `glp` | `bool` | `false` | The load applies its model dir's GLP control vector (`--glp` or the saved one, `sdk/weights/glp.zig` `launchFor`) at `residual_stream_post_layer` and fails when it does not fit. Without it the host refuses a model that has a vector armed, by name, before reading a weight: never served bare. |
-| `_` | `u26` | `0` |  |
+| `glp` | `bool` | `false` | The load applies its model dir's GLP control vector (`--glp` or the saved one, `sdk/weights/glp.zig` `launchFor`) at its hook site (`residual_stream_post_layer` or `hc_fold_pre_engram`) and fails when it does not fit, and steers only a forward that asks (`Forward.steered`). Without it the host refuses a model that has a vector armed, by name, before reading a weight. |
+| `dflash_whole_block` | `bool` | `false` | With `dflash_policy` and a DFlash2 assistant (a v1 block drafter keeps the fixed block): a round that drafts verifies the whole block (a dense target's rows cost next to nothing on a wide verify lane) and takes a context copy only as a quoted span, so the policy only decides whether to draft. |
+| `tensor_batched` | `bool` | `false` | On a tensor group, opt in alongside `batches_decode` to interleaved text requests and `Mode.batched_rows`. See `DistHooks` for the per-rank contract. Older plugins keep one live request. |
+| `dflash_flat_verify` | `bool` | `false` | With `dflash_policy`: verify cost scales flatly with row count (~1.0x..1.7x across 1..16 rows for dense trunk + narrow MXFP4 MoE vs GLM's ~1.0x..3.9x), so EVICT prices rows with the flat verify ladder (`VerifyLadder.nemochonk`). |
+| `_` | `u23` | `0` |  |
 
 ### `ThinkingDefault` (enum(u8))
 
@@ -197,6 +200,7 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `inkling` | |  |
 | `content_thinking` | |  |
 | `ctrl_tags` | |  |
+| `mistral_think` | |  |
 
 ### `EffortVocab` (enum(u8))
 
@@ -213,6 +217,7 @@ The effort words a template understands; the tables stay in the host.
 | `glm5` | |  |
 | `k2` | |  |
 | `inkling` | |  |
+| `mistral` | |  |
 
 ### `RoundTrip` (enum(u8))
 
@@ -231,6 +236,7 @@ The dialect `tool_choice` enforcement commits an opener in; parsing stays dialec
 | `unset` | |  |
 | `qwen_xml` | |  |
 | `ctrl_json` | |  |
+| `mistral_args` | |  |
 
 ### `NoThink` (extern struct)
 
@@ -547,6 +553,7 @@ Valid during `load` only: the model keeps none of its pointers.
 | `grant` | `?*ContextGrant` | `null` | Where the load reports what it serves (`reportGrant`); null = the host reads none. |
 | `stream_kind` | `StreamKind` | `.gpu` | The kind of `stream` (`StreamKind`): the host states it from the stream it hands this load, so a load never guesses its device from the process. Read through `streamKind`. |
 | `dist` | `?*const DistOps` | `null` | Tensor-parallel collectives for a `ModelTable.dist` plugin loaded on a `--dist tensor` group; null otherwise. Read through `distOps()` so older hosts that predate this field read null. |
+| `memory_bound` | `bool` | `false` | The pack as it lies on disk leaves the served context bound by memory, under what the model is configured for: a load that can trade speed for resident bytes should. Read through `memoryBound()`. |
 
 ### `StreamKind` (enum(u8))
 
@@ -606,13 +613,13 @@ One forward. `tokens` holds `rows` tokens per slot, slot after slot; `slots`, `p
 | `want_hidden` | `bool` | `false` |  |
 | `rows` | `u32` |  |  |
 | `tokens` | `Span(u32)` |  |  |
-| `slots` | `Span(u32)` | `.{}` |  |
+| `slots` | `Span(u32)` | `.{}` | With `tensor_batched`, every rank gets the same ordered generations, including on interleaved singleton forwards. In `batched_rows` decode, `rows` is one. Process `tokens[i]` at `positions[i]` with `caches[i]` for `slots[i]`. Positions can differ. Keep that order through every collective and output row. Only rank zero samples. |
 | `positions` | `Span(u32)` | `.{}` |  |
 | `caches` | `Span(Handle)` | `.{}` |  |
 | `capture_layers` | `Span(u32)` | `.{}` | Layers whose hidden rows the forward publishes (DFlash); filled into `ForwardOut.captured`. |
 | `media` | `Array` | `.{}` | Media rows `[1, n, hidden]` to splice at the placeholder ids (`Parsed.placeholder_ids`) in token order, from row `media_offset` on (a chunked prefill resumes there). |
 | `media_offset` | `u32` | `0` |  |
-| `mrope` | `Array` | `.{}` | A prompt chunk's M-RoPE angles, cos and sin stacked `[2, 1, 1, rows, rope_dims]` (built from `Parsed.mrope`); null = 1-D positions, which then carry the slot's M-RoPE delta. |
+| `mrope` | `Array` | `.{}` | A chunk's M-RoPE cos and sin stacked `[2, 1, 1, rows, rope_dims]`, or null for 1-D positions with the slot's delta. A trunk taking whole-prompt axes accepts contiguous host-readable int32 `[3, rows]` values in `[0, rows)` at offset zero (prefill only, release before reuse with `release_slot`). |
 | `cache_ops` | `?*const CacheOps` | `null` | How the forward reads and writes `caches`; null = a forward that keeps no state (an encoder). |
 | `ids` | `Array` | `.{}` | The token ids as a device array `[slots, rows]` (a still-lazy sampled token); when set, `tokens` is empty. |
 | `eval_every` | `u32` | `0` | A wide forward evaluates its residual after every this many layers and after the last (0 = never): the engine's bound on a prompt chunk's transient memory. |
@@ -647,6 +654,7 @@ One forward. `tokens` holds `rows` tokens per slot, slot after slot; `slots`, `p
 | `settles_round` | `bool` | `false` | A native drafter's round (`NativeDrafter.step`, `verify`, `step_group`, `verify_group`): the host settles the slot's caches after the round (`NativeDrafter`'s rows rule), so a verify may leave its rejected rows behind. Read it only when `size` reaches it: a host whose `Forward` ends before it does not settle, and a model that appends every verified row must not draft there. |
 | `mask_add_global_only` | `bool` | `false` | `mask_add` reaches the full-attention layers only; a sliding layer keeps its own causal band (d1's set attention). Read it through `maskAddGlobalOnly`: an older host's `Forward` ends before it. |
 | `bidirectional` | `bool align(8)` | `false` | A whole prompt from position 0 whose full-attention layers read every row, not causally (a decision readout's bidirectional prompt); recurrent layers stay causal. Read it only when `size` reaches it. Aligned past the older struct's end: in `mask_add_global_only`'s padding an older host's `size` would already reach it. |
+| `glp` | `bool align(8)` | `false` | The request named the model's `+glp` variant: steer with the GLP vector the load armed (`Caps.glp`); unset, the forward runs unsteered. Read it through `steered`: aligned past an older host's end, as `bidirectional` is. |
 
 ### `Ablation` (extern struct)
 
@@ -832,6 +840,7 @@ Snapshot metadata; `ids` is borrowed until the snapshot's `free`, and `n == ids.
 | `n` | `u64` | `0` |  |
 | `ids` | `Span(u32)` | `.{}` |  |
 | `prefix_key` | `u64` | `0` |  |
+| `capacity` | `u64` | `0` | Tokens the snapshot's buffers hold before an append regrows them; 0 when the plugin does not say. A state restored from it and left the sole owner appends in place up to here. |
 
 ### `AuxTensor` (extern struct)
 
@@ -1028,7 +1037,7 @@ Every hook runs on the inference thread, `tower` in the same encode as the `prep
 | `placeholder_rows` | `?*const fn (p: *const Parsed, item: *const MediaItem, tok: *const TextTokens, out: [*]u32, cap: u32) callconv(.c) u32` | `null` | Writes the token run replacing the item's one placeholder into `out` (`cap` entries); returns its length, 0 when it does not fit. Null: `rows` of the kind's placeholder id. |
 | `positions` | `?*const fn (p: *const Parsed, ids: Span(u32), items: Span(MediaItem), out: *Array) callconv(.c) Verdict` | `null` | The M-RoPE table over the expanded prompt `ids`. |
 | `video_prune` | `?*const fn (m: *anyopaque, item: *const MediaItem, rows: Array, out: *Array) callconv(.c) Verdict` | `null` |  |
-| `word_times` | `?*const fn (m: *anyopaque, pcm: Span(f32), units: Span(Str), activity: Span(f32), speakers: u32, out: *Span(u32)) callconv(.c) Verdict` | `null` | Times a transcript over its clip (16 kHz mono f32 `pcm`): `units` are its words in spoken order (a `<spk:N>` turn tag is a unit of its own); `activity` is the clip's `[frames][speakers]` 10 ms speaker probabilities (empty = no speaker information). Writes 3 values per unit into `out`, plugin-owned until the next call: a start and an end in ms from the clip's start, and the speaker's column (`u32` max = none). |
+| `word_times` | `?*const fn (m: *anyopaque, pcm: Span(f32), units: Span(Str), activity: Span(f32), speakers: u32, out: *Span(u32)) callconv(.c) Verdict` | `null` | Times a transcript over its clip (16 kHz mono f32 `pcm`): `units` are its words in spoken order (a `<spk:N>` turn tag is a unit of its own); `activity` is the clip's `[frames][speakers]` 10 ms speaker probabilities (empty = no speaker information). Writes 3 values per unit into `out`, plugin-owned until the next call: a start and an end in ms from the clip's start, and the speaker's column (`u32` max = none). An optional tail after all triples holds one acoustic confidence per unit in thousandths (0..1000). |
 | `diarize` | `?*const fn (m: *anyopaque, pcm: Span(f32), speakers: *u32, out: *Span(f32)) callconv(.c) Verdict` | `null` | Speaker activity over the clip: `speakers` and f32 probabilities [frames][speakers], one row per 10 ms into `out` (plugin-owned until the next call). |
 
 ### `SpeechSampling` (extern struct)
@@ -1076,8 +1085,11 @@ Collective operations handed to a `ModelTable.dist` plugin loaded on a `--dist t
 | `world_size` | `u32` | `1` |  |
 | `all_sum` | `*const fn (ctx: ?*anyopaque, x: Array, out: *Array) callconv(.c) Verdict` |  | Elementwise sum of `x` across every rank in the group; returns a new owned `Array` reference in `out`. |
 | `all_gather` | `*const fn (ctx: ?*anyopaque, x: Array, out: *Array) callconv(.c) Verdict` |  | Concatenates every rank's `x` on axis 0 in rank order; returns a new owned `Array` reference in `out`. |
+| `prefill_halves` | `?*const fn (d: *const DistOps, stream: Stream, rows: u32, ctx: *anyopaque, produce: Producer, out: [*]Array) callconv(.c) Verdict` | `null` | Calls produce twice in row order, starting each sum immediately. On success out receives two owned references on stream. The producer lends each partial until the call returns. |
 
 ### `DistHooks` (extern struct)
+
+For batched text decode under `--dist tensor`, supply `ModelTable.dist`, return true from `supports_tensor` for the group size and set both `Caps.batches_decode` and `Caps.tensor_batched` on every rank. Streamed weights stay single-flight. For plugin-owned decode state also declare `Caps.slot_state` and implement `ModelTable.release_slot`.  Rank zero admits up to `--max-concurrent` requests (one with `--no-batched-decode`). Each starts at position zero. The host calls `ModelTable.forward` on every rank with the same mode, tokens, slots and positions. It can switch between singletons and batches. Follow `Forward.slots` order and use `LoadCtx.dist` for matching collectives. Return logits or a hidden result that depends on the last collective so the host can evaluate it before the next step. This protocol covers plain text prefill and decode. Prompt resume and speculative verification stay off.
 
 | Field | Type | Default | |
 |---|---|---|---|
@@ -1085,6 +1097,7 @@ Collective operations handed to a `ModelTable.dist` plugin loaded on a `--dist t
 | `plan` | `*const fn (p: *const Parsed, hosts: u32, out: [*]LayerSpan, cap: u32) callconv(.c) u32` |  | Optional plugin-side split advisory into `out`; the host currently partitions by free memory (`chooseSplits`). |
 | `serve` | `*const fn (m: *anyopaque, f: *const Forward, out: *ForwardOut) callconv(.c) Verdict` |  | This machine's part of a pipeline forward. |
 | `supports_tensor` | `?*const fn (p: *const Parsed, hosts: u32) callconv(.c) bool` | `null` | Whether this parsed model can be tensor-sharded across `hosts` ranks (every sharded dim divides evenly). Null = pipeline-only plugin. Read through `supportsTensor`. |
+| `supports_pipeline` | `?*const fn (p: *const Parsed, hosts: u32) callconv(.c) bool` | `null` | Whether this parsed model supports pipeline parallelism across `hosts` ranks. Null or absent on older structs = true (legacy pipeline plugins). Read through `supportsPipeline`. |
 
 ### `LayerWeight` (enum(u8))
 
@@ -1104,7 +1117,7 @@ A layer projection the engine reads beside the forward (`WeightHooks.layer_weigh
 |---|---|---|---|
 | `size` | `u32` | `@sizeOf(WeightHooks)` |  |
 | `transform` | `?*const fn (m: *anyopaque) callconv(.c) Verdict` | `null` | After the weights load: folds, narrows, residents. |
-| `keep_key` | `?*const fn (p: *const Parsed, key: Str) callconv(.c) bool` | `null` | Whether the loader keeps tensor `key`; null = all. |
+| `keep_key` | `?*const fn (p: *const Parsed, key: Str) callconv(.c) bool` | `null` | Whether the loader keeps tensor `key` (null keeps all). A plugin that reads its own weights may return false for every key. |
 | `layer_weight` | `?*const fn (m: *anyopaque, layer: u32, which: LayerWeight, out: *quant.Weight) callconv(.c) Verdict` | `null` | Layer `layer`'s projection `which` as loaded (borrowed until `unload`); refused where the layer has none. |
 | `resident_bytes` | `?*const fn (p: *const Parsed, model_dir: Str, settings_json: Str, shards: u64, out: *u64) callconv(.c) Verdict` | `null` | The bytes a load of the pack at `model_dir` holds resident, from `shards` (the safetensors bytes its index names) and the load's `settings_json` (`LoadCtx.settings_json`); null = `shards`. |
 
@@ -1125,7 +1138,7 @@ A model plugin's table, exported as `exportName(name, version)`. `claims` and `p
 | `unload` | `*const fn (m: *anyopaque) callconv(.c) void` |  |  |
 | `forward` | `*const fn (m: *anyopaque, f: *const Forward, out: *ForwardOut) callconv(.c) Verdict` |  | A mode the model does not declare is refused `unsupported`. |
 | `forward_settle` | `?*const fn (m: *anyopaque, slots: Span(u32), how: Settle, tokens: *const Span(u32)) callconv(.c) Verdict` | `null` | Settles what `slots` were left owed: `.flush` reads the tokens off the device once for every slot, or takes `tokens` (one slot's rows, already read); `.discard` drops it (the forward is abandoned). `tokens` by pointer: a trailing by-value span past the argument registers miscompiles on x86_64 (LLVM byval). |
-| `release_slot` | `?*const fn (m: *anyopaque, slot: u32) callconv(.c) void` | `null` | A slot id the engine handed in `Forward.slots` is gone: per-slot state the plugin keeps for it is freed. |
+| `release_slot` | `?*const fn (m: *anyopaque, slot: u32) callconv(.c) void` | `null` | A slot id the engine handed in `Forward.slots` is gone: per-slot state the plugin keeps for it is freed. With `tensor_batched` the host owns a separate KV and recurrent cache per live generation on each rank. Key additional state by generation. The host calls this hook on every participating rank at completion or cancellation, before reusing capacity for a new generation. |
 | `activate_slot` | `?*const fn (m: *anyopaque, slot: u32) callconv(.c) Verdict` | `null` | Engine code is about to drive the model's module directly for `slot` (a native draft round, `Caps.slot_state`): its state becomes the module's current one. |
 | `cache` | `*const CacheHooks` |  |  |
 | `spec` | `?*const SpecHooks` | `null` |  |
@@ -1138,6 +1151,7 @@ A model plugin's table, exported as `exportName(name, version)`. `claims` and `p
 | `passes` | `?*const PassHooks` | `null` | The model sizes and cuts its own prompt passes; null = the engine's chunk ladder. Read it only when `size` reaches it (`passHooks`). |
 | `ready` | `?*const fn (m: *anyopaque) callconv(.c) void` | `null` | The load's own warm-up has run and the model serves requests from now on: work the plugin does only while it warms stops here. Once per load, on the inference thread, after the load's own requests (`--warmup-full`) and before the first one it serves. Read it through `readyOf`. |
 | `forward_group` | `?*const fn (m: *anyopaque, fs: [*]const Forward, outs: [*]ForwardOut, n: u32) callconv(.c) Verdict` | `null` | Several slots' prompt spans as one call (`Caps.batches_prefill`, the engine's batched prefill): `fs[k]` is slot k's forward exactly as a single-slot prefill would carry it, and `outs[k]` receives its result (logits and hidden rows over that slot's span). Every `fs[k]` names one slot and one position. The plugin may run them as one batched trunk; it writes every `outs[k]`. Null = the plugin prefills one slot at a time. One call can mix row kinds: a 1-token span rides as a single `.decode` row among `.prefill` rows, and rows may carry different `adapter_id`s. |
+| `shed_bytes` | `?*const fn (m: *anyopaque) callconv(.c) u64` | `null` | After the load: the bytes this model holds fewer than its pack's shards (a compacted bank, a dropped tensor). The engine sizes the chunk and the context from the shards less this, where it would floor at all of them. Null = none. Read it through `shedOf`. |
 
 ### `declaresMode(caps: Caps, mode: Mode) bool`
 
@@ -1197,6 +1211,7 @@ What one pack supports. Read from the pack (a distilled and a base checkpoint of
 | `edit_ref_cap` | `u32` | `0` | Reference images an edit takes; 0 = edits take none. |
 | `lora_arch` | `Str` | `.{}` | The LoRA key family the pack's adapters are written for; empty = no LoRA. |
 | `routes` | `Routes` | `.{}` |  |
+| `pcm_stream` | `bool` | `false` | Can deliver 24 kHz mono PCM16 frames as they are decoded. |
 
 ### `Machine` (extern struct)
 
@@ -1296,6 +1311,7 @@ The host's callbacks into a running job, on the GPU thread.
 | `boundary` | `*const fn (ctx: ?*anyopaque) callconv(.c) bool` |  | Between steps: the host serves chat for its share of the step, then answers whether the client left (stop). |
 | `preview_opts` | `PreviewOpts` | `.{}` |  |
 | `preview` | `?*const fn (ctx: ?*anyopaque, stage: Str, step: u32, total: u32, frame: *const PreviewFrame) callconv(.c) void` | `null` | A step's progress with its preview; null (or `preview_opts.enabled` false) = previews are not wanted. |
+| `pcm` | `?*const fn (ctx: ?*anyopaque, bytes: Str) callconv(.c) bool` | `null` | Synchronous, little-endian PCM16. False stops the job. Check size on older hosts. |
 
 ### `MediaTable` (extern struct)
 
@@ -1319,6 +1335,7 @@ A media plugin's table, exported as `exportName(name, version)`. `claims`, `caps
 | `encode` | `*const fn (e: *anyopaque, out: *Str) callconv(.c) Verdict` |  | The last job's result, in memory the plugin owns until its next `step` or `unload`: image = PNG, audio = WAV, mesh = GLB, video = the response's JSON members (`"frames":…,"data":"…"`, no braces), decision = the response JSON, diarization = the speaker count (u32 little-endian) then f32 probabilities [frames][speakers]. |
 | `step_batch` | `?*const fn (e: *anyopaque, reqs: Span(Request), out: [*]Verdict, results: [*]Str, progress: *const Progress) callconv(.c) void` | `null` | Several queued jobs in one pass (cross-request merging): `out[i]` is job i's verdict, `results[i]` its result (as `encode`'s). Null: the host runs `step` and `encode` per job. |
 | `extras` | `?*const fn (e: *anyopaque, out: *Str) callconv(.c) void` | `null` | The last job's extra response members (`,"key":value`, valid as `encode`'s result) that a streamed audio result's `complete` event carries beside the WAV; null or empty = none. |
+| `pcm_tick` | `?*const fn (*anyopaque, *const Request, *const Progress, *?*anyopaque) callconv(.c) Verdict` | `null` | Raw PCM only. Advance one frame on the inference thread. Null state starts a stream. Release and clear it at EOS, cancellation or error. |
 
 ## `quant.zig`
 

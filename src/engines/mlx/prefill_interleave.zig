@@ -12,6 +12,7 @@ const log = @import("../../sdk/util/log.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const testing = std.testing;
 
+const media_runner = @import("runtime/media_runner.zig");
 const slotSingleFlight = @import("batching/verdict.zig").slotSingleFlight;
 const runDecodeTick = @import("decode.zig").runDecodeTick;
 const Scheduler = @import("../../host/gpu_thread/scheduler.zig").Scheduler;
@@ -55,11 +56,11 @@ pub fn companyStreak(streak: u8, has_company: bool) u8 {
 }
 
 /// Spec modes that give way to the batched group once a slot has company: DSpark unless a slot it can share a
-/// group round with is among it (`dspark_company`), DFlash on a sparse target (its wide verify reads every expert
-/// the block routes to), PLD on CUDA. A dense DFlash slot yields only to a crowd (`crowd` others): below it the
-/// yielded slot ticks plain beside the MTP verify group instead of inside it, which costs everyone a forward.
-pub fn yieldsToCompany(mode: SpecTickMode, cuda: bool, sparse_target: bool, others: usize, crowd: usize, dspark_company: bool) bool {
-    return (mode == .dspark and !dspark_company) or (mode == .dflash and (sparse_target or others >= crowd)) or (mode == .pld and cuda);
+/// group round with is among it (`dspark_company`); DFlash and PLD on a sparse target (a wide verify reads every
+/// expert the block routes to). On a dense target they yield only to a crowd (`crowd` others): below it the slot's
+/// serial verify round still pays (Muse Glimmer copy x2: 60 tok/s drafting vs 48 batched), past it the batched tick wins.
+pub fn yieldsToCompany(mode: SpecTickMode, sparse_target: bool, others: usize, crowd: usize, dspark_company: bool) bool {
+    return (mode == .dspark and !dspark_company) or ((mode == .dflash or mode == .pld) and (sparse_target or others >= crowd));
 }
 
 const Company = struct { others: usize = 0, dspark: bool = false };
@@ -86,7 +87,6 @@ fn groupRoundSlot(slot: *const Slot) bool {
 pub fn specYieldTick(active: []const *Slot) void {
     for (active) |s| {
         const gen = if (s.legacy_gen) |*g| g else continue;
-        if (gen.spec_disabled_runtime) continue;
         const mode = slotSpecMode(s, gen);
         // An exact-solo model batches no decode (`dspark_group.exactSolo`): its DSpark slots keep drafting beside company.
         if (mode == .dspark) if (s.model.transformer) |t| if (dspark_group.exactSolo(t)) {
@@ -98,7 +98,20 @@ pub fn specYieldTick(active: []const *Slot) void {
         if (s.model.transformer) |t| if (native_group.slotGroupable(s) and company.others + 1 > plugin_driver.nativeGroupWidth(t)) {
             company.dspark = false;
         };
-        if (!yieldsToCompany(mode, mlx.cudaAvailable(), s.model.config.?.isMoe(), company.others, mtpCrowdThresholdFor(s), company.dspark)) {
+        const yields = yieldsToCompany(mode, s.model.config.?.isMoe(), company.others, mtpCrowdThresholdFor(s), company.dspark);
+        if (gen.spec_disabled_runtime) {
+            // A `.company` yield answered an overlap, not the request: once the slot stops
+            // yielding (solo, or below the crowd) a company-disabled DFlash slot re-arms on
+            // a fresh assistant window — plain rounds never extended `dflash_ctx`, so its
+            // pre-yield rows were stale by the overlap's length. Other disable reasons
+            // (acceptance, think/tool bounds, adaptive) stay sticky.
+            if (gen.spec_disable_reason == .company and mode == .dflash and !(yields and company.others > 0)) {
+                gen.rearmDflashAfterCompany(s.allocator) catch {};
+                if (!gen.spec_disabled_runtime) s.company_ticks = 0;
+            }
+            continue;
+        }
+        if (!yields) {
             s.company_ticks = 0;
             continue;
         }
@@ -124,9 +137,8 @@ pub const resolveDecodeShare = flags.resolveDecodeShare;
 /// Prefill width while a decode share is live and someone decodes.
 pub const DECODE_SHARE_PREFILL_CHUNK: u32 = 1024;
 
-/// An echo prefill ranks every row against the whole vocab: the top-k sort peaks at five
-/// [chunk, vocab] 4-byte arrays (1.25 GiB at 256 rows of Gemma's 262k vocab), beside the
-/// chunk's own bf16 logits (128 MiB).
+/// Echo keeps the whole chunk's logits (128 MiB for 256 bf16 rows at 262k vocab)
+/// live beside the tiled top-k sort.
 const PROMPT_LOGPROBS_CHUNK: u32 = 256;
 
 pub fn promptLogprobsWidthCap(echo: bool, cap: u32) u32 {
@@ -175,7 +187,6 @@ pub const PRIORITY_MAX_TAIL: usize = 8 * BOUNDARY_MAX_TAIL;
 /// What the boundary gate reads about a pending request.
 pub const BoundaryCand = struct {
     exclusive: bool,
-    has_media: bool,
     prompt_logprobs: bool,
     generator_path: bool,
     /// Module-side per-request state (`Caps.shared_readonly_state`) that a declined restore would reset under the outer.
@@ -219,7 +230,7 @@ pub fn priorityCostNs(tail: usize, chunk_ns: u64) u64 {
 /// May this pending request be prefilled at the outer prefill's chunk boundary?
 pub fn boundaryEligible(c: BoundaryCand, x: BoundaryCtx) bool {
     if (x.share <= 0 or x.nested or x.outer_exclusive) return false;
-    if (c.exclusive or c.has_media or c.prompt_logprobs or !c.generator_path or c.module_state) return false;
+    if (c.exclusive or c.prompt_logprobs or !c.generator_path or c.module_state) return false;
     if (x.decoding >= x.max_concurrent) return false;
     if (c.tail <= x.max_tail) return true;
     return c.priority and c.tail <= PRIORITY_MAX_TAIL and priorityCostNs(c.tail, x.chunk_ns) <= x.priority_room_ns;
@@ -302,7 +313,6 @@ fn takeBoundaryCandidate(sch: *Scheduler, outer: *Slot, priority_room_ns: u64, c
         if (s.cancelled.load(.acquire)) continue;
         const c: BoundaryCand = .{
             .exclusive = slotSingleFlight(sch.no_batched_decode, s),
-            .has_media = s.vision_embeddings != null or s.media.len > 0,
             .prompt_logprobs = s.prompt_logprobs,
             .generator_path = s.model.transformer != null,
             .module_state = if (s.model.transformer) |xf| xf.config.caps().shared_readonly_state else false,
@@ -561,6 +571,10 @@ pub fn interleaveDecodeTickCb(opaque_ctx: *anyopaque) void {
         defer ic.sch.queue_mu.unlock(ic.sch.io);
         publishLiveKvResidency(ic.sch, ic.slot, module_bytes);
     }
+    // Last, so the job's time is not read as the next chunk's.
+    media_runner.runQueuedGenAtBoundary(ic.sch);
+    media_runner.runQueuedVisionAtBoundary(ic.sch);
+    media_runner.runQueuedEmbedAtBoundary(ic.sch);
     ic.chunk_sw.reset();
 }
 
@@ -648,7 +662,7 @@ test "module disk tiers never arm or execute KV prefill write-through" {
 }
 
 test "boundaryEligible: a small plain request is admitted only under a share, never nested, never beside an exclusive model" {
-    const base_cand: BoundaryCand = .{ .exclusive = false, .has_media = false, .prompt_logprobs = false, .generator_path = true, .module_state = false, .tail = 31 };
+    const base_cand: BoundaryCand = .{ .exclusive = false, .prompt_logprobs = false, .generator_path = true, .module_state = false, .tail = 31 };
     const base_ctx: BoundaryCtx = .{ .share = 0.5, .nested = false, .outer_exclusive = false, .decoding = 2, .max_concurrent = 8, .max_tail = BOUNDARY_MAX_TAIL };
     try testing.expect(boundaryEligible(base_cand, base_ctx));
 
@@ -669,9 +683,6 @@ test "boundaryEligible: a small plain request is admitted only under a share, ne
     c.exclusive = true;
     try testing.expect(!boundaryEligible(c, base_ctx));
     c = base_cand;
-    c.has_media = true;
-    try testing.expect(!boundaryEligible(c, base_ctx));
-    c = base_cand;
     c.prompt_logprobs = true;
     try testing.expect(!boundaryEligible(c, base_ctx));
     c = base_cand;
@@ -690,7 +701,7 @@ test "boundaryEligible: a small plain request is admitted only under a share, ne
 }
 
 test "boundaryEligible: a priority request past the boundary tail needs room for its price and at most PRIORITY_MAX_TAIL" {
-    const cand: BoundaryCand = .{ .exclusive = false, .has_media = false, .prompt_logprobs = false, .generator_path = true, .module_state = false, .tail = BOUNDARY_MAX_TAIL + 1, .priority = true };
+    const cand: BoundaryCand = .{ .exclusive = false, .prompt_logprobs = false, .generator_path = true, .module_state = false, .tail = BOUNDARY_MAX_TAIL + 1, .priority = true };
     const ctx: BoundaryCtx = .{ .share = 0.25, .nested = false, .outer_exclusive = false, .decoding = 1, .max_concurrent = 8, .max_tail = BOUNDARY_MAX_TAIL, .priority_room_ns = 8 * 100, .chunk_ns = 100 };
     try testing.expect(boundaryEligible(cand, ctx));
 
@@ -721,9 +732,6 @@ test "boundaryEligible: a priority request past the boundary tail needs room for
     x = ctx;
     x.nested = true;
     try testing.expect(!boundaryEligible(cand, x));
-    c = cand;
-    c.has_media = true;
-    try testing.expect(!boundaryEligible(c, ctx));
 }
 
 test "PriorityShare: the room is the outer's own time less what it hosted, never below zero" {
@@ -859,6 +867,26 @@ const FakePrefill = struct {
         return .decoding;
     }
 };
+
+test "boundary admission: a request carrying encoded media is admitted like a text one, its rows counting whole toward the tail" {
+    var f: BoundaryFixture = undefined;
+    f.init();
+    defer f.deinit();
+    var ic = f.outer();
+    var span = [_]@import("cache/prefix_cache.zig").MediaSpan{undefined};
+    const clip = f.slot(BOUNDARY_MAX_TAIL, false);
+    clip.vision_embeddings = .{ .ctx = null };
+    clip.media = &span;
+    try f.pend(clip);
+    f.boundary(&ic);
+    try testing.expectEqual(@as(?usize, 0), FakePrefill.admittedAt(clip));
+    // A media request over the limit waits like any other.
+    const big = f.slot(BOUNDARY_MAX_TAIL + 1, false);
+    big.media = &span;
+    try f.pend(big);
+    f.boundary(&ic);
+    try testing.expectEqual(@as(?usize, null), FakePrefill.admittedAt(big));
+}
 
 test "boundary admission: a 2-chunk prefill never hosts an 8-chunk priority request" {
     var f: BoundaryFixture = undefined;
@@ -1001,28 +1029,31 @@ test "companyStreak: only consecutive ticks with company count" {
     try testing.expectEqual(@as(u8, 0), companyStreak(1, false));
 }
 
-test "yieldsToCompany: DSpark and sparse-target DFlash everywhere, PLD only on CUDA" {
-    try testing.expect(yieldsToCompany(.dspark, false, false, 1, 5, false));
-    try testing.expect(yieldsToCompany(.dspark, true, true, 1, 5, false));
-    try testing.expect(yieldsToCompany(.dflash, false, true, 1, 5, false));
-    try testing.expect(yieldsToCompany(.dflash, true, true, 1, 5, false));
-    try testing.expect(yieldsToCompany(.pld, true, false, 1, 5, false));
-    try testing.expect(!yieldsToCompany(.pld, false, false, 1, 5, false));
-    for ([_]SpecTickMode{ .mtp, .drafter, .regular }) |m| try testing.expect(!yieldsToCompany(m, true, true, 9, 5, false));
+test "yieldsToCompany: DSpark, sparse-target DFlash and sparse-target PLD yield to any company" {
+    try testing.expect(yieldsToCompany(.dspark, false, 1, 5, false));
+    try testing.expect(yieldsToCompany(.dspark, true, 1, 5, false));
+    try testing.expect(yieldsToCompany(.dflash, true, 1, 5, false));
+    try testing.expect(yieldsToCompany(.pld, true, 1, 5, false));
+    for ([_]SpecTickMode{ .mtp, .drafter, .regular }) |m| try testing.expect(!yieldsToCompany(m, true, 9, 5, false));
 }
 
-test "yieldsToCompany: a dense DFlash slot keeps speculating until the others are a crowd" {
-    try testing.expect(!yieldsToCompany(.dflash, false, false, 1, 5, false));
-    try testing.expect(!yieldsToCompany(.dflash, true, false, 4, 5, false));
-    try testing.expect(yieldsToCompany(.dflash, false, false, 5, 5, false));
-    try testing.expect(yieldsToCompany(.dflash, false, false, 7, 5, false));
+test "yieldsToCompany: a dense DFlash or PLD slot keeps speculating until the others are a crowd" {
+    for ([_]SpecTickMode{ .dflash, .pld }) |m| {
+        try testing.expect(!yieldsToCompany(m, false, 1, 5, false));
+        try testing.expect(!yieldsToCompany(m, false, 4, 5, false));
+        try testing.expect(yieldsToCompany(m, false, 5, 5, false));
+        try testing.expect(yieldsToCompany(m, false, 7, 5, false));
+    }
+    // A dense model's crowd is 2: one partner keeps PLD drafting, two take the batched tick.
+    try testing.expect(!yieldsToCompany(.pld, false, 1, 2, false));
+    try testing.expect(yieldsToCompany(.pld, false, 2, 2, false));
 }
 
 test "yieldsToCompany: a DSpark slot keeps drafting beside a slot it can group with, and yields to any other company" {
-    try testing.expect(!yieldsToCompany(.dspark, false, true, 1, 5, true));
-    try testing.expect(!yieldsToCompany(.dspark, false, true, 9, 5, true));
-    try testing.expect(yieldsToCompany(.dspark, false, true, 3, 5, false));
-    try testing.expect(yieldsToCompany(.dflash, false, true, 1, 5, true));
+    try testing.expect(!yieldsToCompany(.dspark, true, 1, 5, true));
+    try testing.expect(!yieldsToCompany(.dspark, true, 9, 5, true));
+    try testing.expect(yieldsToCompany(.dspark, true, 3, 5, false));
+    try testing.expect(yieldsToCompany(.dflash, true, 1, 5, true));
 }
 
 test "modelCompany: only another slot on the same model that can join its group round is DSpark company" {

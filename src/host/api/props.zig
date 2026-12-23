@@ -9,6 +9,8 @@ const model_mod = @import("../../sdk/config/model.zig");
 const scheduler_mod = @import("../gpu_thread/scheduler.zig");
 const mlx_engine = @import("../engines/mlx.zig");
 const model_registry_mod = @import("../registry/registry.zig");
+const cpu_state = @import("../registry/cpu_state.zig");
+const served_mod = @import("../engines/served.zig");
 const metrics = @import("../status.zig");
 const LoadedModel = model_registry_mod.LoadedModel;
 const build_options = @import("build_options");
@@ -389,6 +391,11 @@ pub fn glpPropsJson(allocator: std.mem.Allocator, armed: ?glp_stack.Armed) ![]u8
     return std.fmt.allocPrint(allocator, ",\"glp\":{{\"name\":{s},\"layers\":{d},\"first_layer\":{d},\"last_layer\":{d},\"alpha\":{d:.4}}}", .{ name, v.layers.len, v.layers[0], v.layers[v.layers.len - 1], a.alpha });
 }
 
+fn propsSafeContext(lm: *const LoadedModel, config: *const model_mod.ModelConfig, ctx_len: u32) u32 {
+    if (lm.servesGguf()) return ctx_len;
+    return computeMaxSafeContext(config);
+}
+
 pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel) !void {
     const config = lm.config.?;
     const ctx_len = getEffectiveContextLength(config);
@@ -397,7 +404,7 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     } else try std.fmt.allocPrint(allocator, "0", .{});
     defer allocator.free(ctx_str);
 
-    const safe_ctx = computeMaxSafeContext(config);
+    const safe_ctx = propsSafeContext(lm, config, ctx_len);
 
     // Query memory usage: mlx's allocator counters, or a GGUF engine's own figure.
     var active_mem: usize = 0;
@@ -975,4 +982,16 @@ test "mlxPropsSettingsWithProfile overrides no-model defaults with loaded model 
     try testing.expectApproxEqAbs(@as(f32, 0.5), loaded.sampling_defaults.thinking_temperature.?, 1e-4);
     try testing.expectApproxEqAbs(@as(f32, 0.85), loaded.sampling_defaults.top_p.?, 1e-4);
     try testing.expectEqual(@as(?u32, 30), loaded.sampling_defaults.top_k);
+}
+
+test "/props: a GGUF's safe context is the window llama.cpp opened, not MLX's KV estimate off a header without head_dim" {
+    // Bar: heads known, head_dim 0 (Gemma 4) made MLX's estimate fall back to 1024.
+    const a = testing.allocator;
+    var stub = try cpu_state.buildGgufStubCpuState(a, .llama, 8192);
+    defer cpu_state.freeCpuState(a, &stub);
+    stub.config.num_attention_heads = 8;
+    var served: served_mod.Served = undefined;
+    served.kind = .llama;
+    const lm = std.mem.zeroInit(LoadedModel, .{ .allocator = a, .config = stub.config, .engine = &served, .refcount = std.atomic.Value(u32).init(0) });
+    try testing.expectEqual(@as(u32, 8192), propsSafeContext(&lm, stub.config, 8192));
 }

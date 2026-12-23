@@ -74,6 +74,7 @@ pub fn reclaimSqueezedCache(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCach
 /// media model is idle. One unload per squeeze: a shortage from outside the server must not take every media model.
 fn squeezedCacheVictim(sch: *Scheduler, hc: *prefix_cache_mod.HotPrefixCache) ?*LoadedModel {
     if (hc.squeezed_from == 0) return null;
+    sch.registry.refreshKeepResident();
     sch.registry.mutex.lockUncancelable(sch.io);
     defer sch.registry.mutex.unlock(sch.io);
     const victim = sch.registry.pickLruMedia() orelse return null;
@@ -511,7 +512,7 @@ test "hot-cache view: a model's cache leaving takes the view with it, to the def
     b.state = .unloaded;
     a.state = .unloaded;
     moveHotCacheViewOff(&sch, c);
-    try testing.expectEqual(@as(?*prefix_cache_mod.HotPrefixCache, null), sch.hot_prefix_cache);
+    try testing.expect(sch.hot_prefix_cache == null);
 }
 
 /// A heap cache the registry's teardown frees, as a load allocates one.

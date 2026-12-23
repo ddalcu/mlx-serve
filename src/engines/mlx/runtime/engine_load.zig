@@ -9,6 +9,7 @@ const generate_mod = @import("../generate.zig");
 const dflash_mod = @import("../spec/dflash/dflash.zig");
 const log = @import("../../../sdk/util/log.zig");
 const served_mod = @import("../../../host/engines/served.zig");
+const chat_mod = @import("../../../host/chat/chat.zig");
 const Served = served_mod.Served;
 const Kind = served_mod.Kind;
 const GgufRoute = @import("thread.zig").GgufRoute;
@@ -21,9 +22,9 @@ const availForLoad = @import("preflight.zig").availForLoad;
 const memInsufficientForLoad = @import("preflight.zig").memInsufficientForLoad;
 const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
 const AneSettings = @import("../../ane/engine.zig").Settings;
-const outside = @import("../../../host/plugins/loader.zig");
 const owner = @import("../../../host/registry/served_context.zig");
 const gguf_pick = @import("../../../sdk/quant/gguf/engine_pick.zig");
+const ModelConfig = @import("../../../sdk/config/model.zig").ModelConfig;
 
 /// A GGUF on llama.cpp: decide the served context (the GGUF's trained length, the engine's `context_for`),
 /// open at it, confirm, install, ready.
@@ -31,11 +32,9 @@ pub fn loadGguf(sch: *Scheduler, params: anytype, route: GgufRoute) !void {
     const kind = served_mod.fromGguf(route.engine);
     const settings = try std.json.Stringify.valueAlloc(sch.allocator, params.llama, .{});
     defer sch.allocator.free(settings);
-    const trained: u32 = blk: {
-        var info = gguf_pick.readFromFile(sch.io, sch.allocator, route.path) catch break :blk 0;
-        defer info.deinit(sch.allocator);
-        break :blk info.context_length;
-    };
+    var info = gguf_pick.readFromFile(sch.io, sch.allocator, route.path) catch gguf_pick.Info{};
+    defer info.deinit(sch.allocator);
+    const trained = info.context_length;
     const spec: Served.Spec = .{ .model_dir = route.path, .max_concurrent = sch.queue_cap, .settings_json = settings };
     const ctx = try decideEngineContext(params, served_mod.table(kind) orelse return error.EngineUnavailable, spec, trained, .llama);
     var at = spec;
@@ -43,15 +42,9 @@ pub fn loadGguf(sch: *Scheduler, params: anytype, route: GgufRoute) !void {
     const s = try Served.open(sch.allocator, kind, at, &params.entry.load_progress, &sch.engine_gauges, sch.metrics);
     errdefer s.close();
     try confirmEngineContext(params, s);
-    // The stub's geometry is a placeholder: the row's model maximum is the GGUF's own.
-    params.config.max_position_embeddings = if (trained > 0) trained else s.info.context_window;
+    adoptGguf(params.config, &info, s.info.vocab_size, s.info.context_window);
     // The host renders a GGUF's embedded template through its own Jinja (tool synthesis included).
-    if (s.chatTemplate()) |tmpl| {
-        const cc = params.chat_config;
-        const dup = try cc.allocator.dupe(u8, tmpl);
-        cc.allocator.free(cc.chat_template);
-        cc.chat_template = dup;
-    }
+    if (s.chatTemplate()) |tmpl| try chat_mod.adoptChatTemplate(params.chat_config, tmpl);
     install(sch, params, s, "");
     // A GGUF load takes the scheduler's current model, as the inference thread once decoded it.
     sch.current_model = params.entry;
@@ -64,10 +57,9 @@ pub fn loadGguf(sch: *Scheduler, params: anytype, route: GgufRoute) !void {
     if (scheduler_mod.hot_cache_budget_invalidate) |f| f();
 }
 
-/// A model an outside engine plugin names (`loader.engineFor`): its probe, its bill against what fits, then open and
-/// install as the Neural Engine's models are. The engine runs its own runtime on its own thread and never calls MLX.
-pub fn loadOutside(sch: *Scheduler, params: anytype, p: *const outside.Plugin) !void {
-    const t: *const abi.Engine = @ptrCast(@alignCast(p.manifest.table));
+/// A model an outside engine plugin names (`loader.engineFor`), or Sushi's: its probe, its bill against what fits, then
+/// open and install as the Neural Engine's models are. The engine runs its own runtime on its own thread and never calls MLX.
+pub fn loadOutside(sch: *Scheduler, params: anytype, name: []const u8, kind: Kind, t: *const abi.Engine) !void {
     const gpa = sch.allocator;
     const cfg_path = try std.fs.path.join(gpa, &.{ params.model_dir, "config.json" });
     defer gpa.free(cfg_path);
@@ -75,7 +67,7 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, p: *const outside.Plugin) !
     defer gpa.free(cfg);
     var v: abi.Verdict = .{};
     if (!t.probe(.of(params.model_dir), .of(cfg), &v)) {
-        log.err("[plugin] {s} refuses {s}: {s}\n", .{ p.name(), params.model_dir, v.why.slice() });
+        log.err("[plugin] {s} refuses {s}: {s}\n", .{ name, params.model_dir, v.why.slice() });
         return error.EngineProbeRefused;
     }
     const host = served_mod.loadHost(sch);
@@ -83,7 +75,7 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, p: *const outside.Plugin) !
     var need: u64 = 0;
     const bill = t.load_bytes(&o, &need);
     if (bill.code != .ok) {
-        log.err("[plugin] {s} cannot bill {s}: {s}\n", .{ p.name(), params.model_dir, bill.why.slice() });
+        log.err("[plugin] {s} cannot bill {s}: {s}\n", .{ name, params.model_dir, bill.why.slice() });
         return error.EngineProbeRefused;
     }
     makeRoomInRam(sch, params.entry.id, need);
@@ -91,18 +83,24 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, p: *const outside.Plugin) !
     const spec: Served.Spec = .{ .model_dir = params.model_dir, .model_type = params.config.model_type, .max_concurrent = sch.queue_cap, .config_json = cfg };
     var at = spec;
     // The engine's own window is its to say: no model maximum of ours to check it against.
-    at.context = try decideEngineContext(params, t, spec, 0, .outside);
-    const s = try Served.openTable(gpa, .plugin, t, at, &params.entry.load_progress, &sch.engine_gauges, sch.metrics);
+    at.context = openContext(kind, try decideEngineContext(params, t, spec, 0, .outside), params.entry.served.source);
+    const s = try Served.openTable(gpa, kind, t, at, &params.entry.load_progress, &sch.engine_gauges, sch.metrics);
     errdefer s.close();
-    log.info("[plugin] {s} serves {s}\n", .{ p.name(), params.entry.id });
+    log.info("[plugin] {s} serves {s}\n", .{ name, params.entry.id });
     try confirmEngineContext(params, s);
-    if (s.chatTemplate()) |tmpl| {
-        const cc = params.chat_config;
-        const dup = try cc.allocator.dupe(u8, tmpl);
-        cc.allocator.free(cc.chat_template);
-        cc.chat_template = dup;
-    }
+    if (s.chatTemplate()) |tmpl| try chat_mod.adoptChatTemplate(params.chat_config, tmpl);
     install(sch, params, s, "");
+}
+
+/// The stub's zeroed geometry takes the GGUF's own: the header's dimensions and trained window, the engine's vocab.
+fn adoptGguf(config: *ModelConfig, info: *const gguf_pick.Info, vocab: u32, window: u32) void {
+    config.vocab_size = vocab;
+    config.hidden_size = info.embedding_length;
+    config.num_hidden_layers = info.block_count;
+    config.num_attention_heads = info.head_count;
+    config.num_key_value_heads = info.head_count_kv;
+    config.head_dim = info.headDim();
+    config.max_position_embeddings = if (info.context_length > 0) info.context_length else window;
 }
 
 /// The served context of an engine beside MLX, decided before it opens: the model's maximum, an operator's context
@@ -141,6 +139,13 @@ fn decideEngineContext(params: anytype, t: *const abi.Engine, spec: Served.Spec,
         return error.ContextUnservable;
     }
     return if (!r.manual() and r.tokens == r.runtime_limit) 0 else r.tokens;
+}
+
+/// What an outside engine opens at. Sushi reserves an explicit context up front, out of its expert cache (a 1M one
+/// leaves a quarter of the experts on SSD): only a per-model `ctx_size` asks it for one, and a launch `--ctx-size`
+/// stays the host's cap, clamped to what Sushi opens (`confirmEngineContext`).
+fn openContext(kind: Kind, decided: u32, source: owner.Source) u32 {
+    return if (kind == .sushi and source != .model_setting) 0 else decided;
 }
 
 /// The window the engine opened, through the owner: more than the record is kept (the host enforces the record),
@@ -279,6 +284,20 @@ test "a GGUF stub decides what llama.cpp will open: its own 8192, not the header
     }
 }
 
+test "a GGUF row reports its header's dimensions and its engine's vocab, never the stub's" {
+    // Bar: every dimension /v1/models and /props read is set, none left at the stub's.
+    var config: ModelConfig = .{ .model_type = "gguf" };
+    const info: gguf_pick.Info = .{ .block_count = 42, .embedding_length = 2560, .head_count = 8, .head_count_kv = 2, .key_length = 256 };
+    adoptGguf(&config, &info, 262144, 8192);
+    try std.testing.expectEqual(@as(u32, 262144), config.vocab_size);
+    try std.testing.expectEqual(@as(u32, 2560), config.hidden_size);
+    try std.testing.expectEqual(@as(u32, 42), config.num_hidden_layers);
+    try std.testing.expectEqual(@as(u32, 8), config.num_attention_heads);
+    try std.testing.expectEqual(@as(u32, 2), config.num_key_value_heads);
+    try std.testing.expectEqual(@as(u32, 256), config.head_dim);
+    try std.testing.expectEqual(@as(u32, 8192), config.max_position_embeddings);
+}
+
 test "an engine that opens less than a per-model ctx_size fails the load by name; one under --ctx-size clamps" {
     const testing = std.testing;
     // The outside engine's own window (4096, the kit's example), known only once it opens.
@@ -288,4 +307,10 @@ test "an engine that opens less than a per-model ctx_size fails the load by name
     const flag = owner.confirm(owner.decide(.{ .launch_ctx = 8192, .runtime_limit = null, .runtime = .outside }), 4096, "example engine");
     try testing.expectEqual(@as(?u32, 4096), flag.advertised());
     try testing.expectEqual(owner.Source.launch_flag_clamped, flag.source);
+}
+
+test "Sushi opens at its own window unless the model's ctx_size asks for one" {
+    try std.testing.expectEqual(@as(u32, 0), openContext(.sushi, 1 << 20, .launch_flag));
+    try std.testing.expectEqual(@as(u32, 65536), openContext(.sushi, 65536, .model_setting));
+    try std.testing.expectEqual(@as(u32, 1 << 20), openContext(.plugin, 1 << 20, .launch_flag));
 }

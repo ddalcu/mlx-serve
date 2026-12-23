@@ -79,6 +79,8 @@ pub const DflashPol = struct {
     drafting: dflash_policy.Drafting = .{},
     /// Verify exactly this many rows (t1 included) whenever the draft has them; 0 = the policy chooses.
     pin_rows: u32 = 0,
+    /// Verify cost ladder shape for this target (`.glm` default; `.nemochonk` for flat dense+MXFP4 MoE).
+    ladder: dflash_policy.VerifyLadder = .glm,
     /// What a plain tick costs on this machine at this context, from this request's own pipelined ticks.
     /// The shared round-cost table is no source: its plain cell folds transition ticks and, once stale,
     /// takes one outlier at half weight.
@@ -295,9 +297,11 @@ pub fn nextDflash(self: *Generator, allocator: std.mem.Allocator) !?DrafterStepR
     // drawn with the verify row's key, rows kept only while they match.
     const serial = self.sampling.keyed and self.sampling.temperature > 0.01 and self.sampling.seed != null;
     const stochastic = self.sampling.temperature > 0.01 and !serial;
-    // Prefix snapshots keep assistant K/V without the LiLiCorr anchor.
-    // A plain round supplies a fresh committed row for the next draft.
-    if (m_draft == 0 or (model.lilicorr != null and dctx.anchor.ctx == null))
+    // Prefix snapshots keep assistant K/V without the LiLiCorr anchor, and a `.company`
+    // re-arm starts on an empty window. A plain round supplies a fresh committed row for
+    // the next draft in both cases.
+    const empty_window = dctx.absLen() == dctx.base_pos and self.dflash_pending_rows == 0;
+    if (m_draft == 0 or (model.lilicorr != null and dctx.anchor.ctx == null) or empty_window)
         return try self.dflashPlainRound(allocator, t1, serial, stochastic, mtp_seed_round);
     if (self.dflash_pol != null) if (try self.dflashCopyRound(allocator, t1, anchor_pos, kv_step_snap, serial, stochastic, tracing, &ph, dflash_kv_watch)) |res| return res;
     // DFlash2 path selector: when the sidecar ships one, drafts come from
@@ -1022,21 +1026,23 @@ pub const DFLASH_COPY_MAX: u32 = dflash_policy.MAX_DRAFTS;
 /// the record's own landing bands (the band its last proposal matched in),
 /// against this request's measured plain cost. `pol.copy` is deliberately
 /// untouched — that ladder stays trained by in-context copies alone.
-fn recordRowsFor(rd: *const recall_mod.Reader, avail: usize, plain_ms: f32) u32 {
+fn recordRowsFor(ladder: dflash_policy.VerifyLadder, rd: *const recall_mod.Reader, avail: usize, plain_ms: f32) u32 {
     var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
     const n = @min(avail, p.len);
     @memset(p[0..n], @floatCast(rd.landingRate()));
-    return dflash_policy.chooseRows(p[0..n], &dflash_policy.priorCosts(plain_ms)).rows;
+    return dflash_policy.chooseRows(p[0..n], &dflash_policy.priorCostsFor(ladder, plain_ms)).rows;
 }
 
 /// A round whose drafts are the context's own continuation after `t1` (an echo, an edit, a repeated block):
 /// no assistant forward, and as many rows as the cost ladder and the copies' record pay for.
 pub fn dflashCopyRound(self: *Generator, allocator: std.mem.Allocator, t1: u32, anchor_pos: usize, kv_step_snap: usize, serial: bool, stochastic: bool, tracing: bool, ph: *io_util.Stopwatch, watch: io_util.Stopwatch) !?DrafterStepResult {
     const pol = &self.dflash_pol.?;
+    // A whole-block target's assistant out-drafts a short match: it takes a copy only as a quoted span.
+    const min_suffix = if (self.xfm.config.caps().dflash_whole_block) mtp_lookup.STRONG_SUFFIX else mtp_lookup.MIN_SUFFIX;
     const idx = try self.mtpLookupIndex(allocator);
     var found = idx.matchBest(t1, DFLASH_COPY_MAX);
     var from_record = false;
-    if (found == null or found.?.draft.len == 0 or found.?.suffix < mtp_lookup.MIN_SUFFIX) {
+    if (found == null or found.?.draft.len == 0 or found.?.suffix < min_suffix) {
         // Recall (sdk/recall): the persistent record's continuation when the
         // request's own context backs none — a regenerated reply or a re-sent
         // turn. Same round, same verify. The record is priced by its own
@@ -1054,13 +1060,13 @@ pub fn dflashCopyRound(self: *Generator, allocator: std.mem.Allocator, t1: u32, 
         }
     }
     const f = found orelse return null;
-    if (f.suffix < mtp_lookup.MIN_SUFFIX or f.draft.len == 0) return null;
+    if (f.suffix < min_suffix or f.draft.len == 0) return null;
     const avail: usize = @min(f.draft.len, DFLASH_COPY_MAX, @as(usize, self.max_tokens -| self.completion_tokens -| 1));
     if (avail == 0) return null;
     const rows = pinnedRows(pol, avail) orelse if (from_record)
-        recordRowsFor(&self.recall.?, avail, pol.plain.ms)
+        recordRowsFor(pol.ladder, &self.recall.?, avail, pol.plain.ms)
     else
-        dflash_policy.copyRowsFor(&pol.copy, f.suffix, avail, pol.plain.ms);
+        dflash_policy.copyRowsForLadder(pol.ladder, &pol.copy, f.suffix, avail, pol.plain.ms);
     if (rows < 2) return null;
     const m: u32 = rows - 1;
     var ids: [dflash_policy.MAX_DRAFTS]i32 = undefined;
@@ -1328,6 +1334,32 @@ pub fn dflashSettle(self: *Generator, allocator: std.mem.Allocator, covers: usiz
     if (dctx.absLen() > covers and covers >= dctx.base_pos) try dctx.cache.truncate(covers - dctx.base_pos, self.xfm.s);
 }
 
+/// Back from the batched group after a `.company` yield (`specYieldTick` calls this once the slot
+/// stops yielding): re-arm on a FRESH assistant window. Plain rounds never extended `dflash_ctx`,
+/// so its pre-yield rows are stale by the overlap's length — a late-starting window at the live
+/// position is self-consistent (sliding-window semantics, the same rule hot-prefix reuse leans on).
+/// The first round back seeds it through `dflashPlainRound` via the empty-window gate, so the
+/// re-arm costs one plain forward and recovers drafting as captures accumulate.
+pub fn rearmDflashAfterCompany(self: *Generator, allocator: std.mem.Allocator) !void {
+    std.debug.assert(self.spec_disabled_runtime and self.spec_disable_reason == .company);
+    const model = self.dflash orelse return;
+    // Parked captures cover positions behind the fresh window — drop them.
+    for (self.dflash_pending.items) |a| _ = mlx.mlx_array_free(a);
+    self.dflash_pending.clearRetainingCapacity();
+    self.dflash_pending_rounds = 0;
+    self.dflash_pending_rows = 0;
+    const moe_path = self.xfm.moe_layers != null or plugin_driver.positionsOf(self.xfm) == .gdn;
+    const hybrid_path = plugin_driver.positionsOf(self.xfm) == .hybrid;
+    const anchor_pos: usize = if (moe_path or hybrid_path) self.ctx.moe_seq_offset.* else self.ctx.cache.step;
+    var fresh = try dflash_mod.DflashCtx.init(allocator, model, anchor_pos);
+    errdefer fresh.deinit();
+    if (self.dflash_ctx) |*d| d.deinit();
+    self.dflash_ctx = fresh;
+    self.spec_disabled_runtime = false;
+    self.spec_disable_reason = .none;
+    log.info("  dflash=re-armed (company left; assistant window restarts at {d})\n", .{anchor_pos});
+}
+
 pub fn dflashMtpFallbackActive(self: *const Generator) bool {
     return self.dflash_pol != null and self.mtp != null and self.dflash != null and !self.dflash_mtp_retired and
         self.dflash.?.lilicorr == null and self.dflash.?.markov == null and
@@ -1378,7 +1410,7 @@ pub fn dflashRecordDrafted(self: *Generator, tokens: usize, wall_ns: u64) void {
         pol.mtp_wall / pol.mtp_tok
     else
         self.dflashPlainMs();
-    pol.drafting.record(tok * ref_ms, wall_ms);
+    pol.drafting.recordAgainst(tok * ref_ms, wall_ms, ref_ms);
 }
 
 /// ms of a plain round for this request (policy rounds only).
@@ -1404,7 +1436,7 @@ pub fn dflashLazyPlanWidth(pol: *DflashPol, m_draft: u32, plain_ms: f32) u32 {
     if (pol.pin_rows > 0) return @max(@as(u32, 1), @min(pol.pin_rows, m_draft + 1) - 1);
     var p_acc: [dflash_policy.MAX_DRAFTS]f32 = undefined;
     pol.acc.fill(p_acc[0..m_draft]);
-    var costs = dflash_policy.priorCosts(plain_ms);
+    var costs = dflash_policy.priorCostsFor(pol.ladder, plain_ms);
     const draft_sunk: f32 = if (pol.draft.ms > 0) pol.draft.ms else DFLASH_LAZY_DRAFT_SUNK_SHARE * plain_ms;
     for (1..costs.len) |r| costs[r] += draft_sunk;
     // Once drafting is committed for this round, verify at least one draft row (R >= 2).
@@ -1439,7 +1471,7 @@ pub fn dflashPolicyRows(self: *Generator, sel: *const dflash_mod.SelectedPath, m
     const pol = &self.dflash_pol.?;
     var p: [dflash_policy.MAX_DRAFTS]f32 = undefined;
     for (sel.conf[0..m_draft], p[0..m_draft]) |c, *out| out.* = pol.calib.probability(c);
-    var costs = dflash_policy.priorCosts(self.dflashPlainMs());
+    var costs = dflash_policy.priorCostsFor(pol.ladder, self.dflashPlainMs());
     // The assistant draft forward + head + selector is already paid on this round:
     // include the measured sunk draft time when choosing R so we maximize
     // E[tokens(R)] / (draft_ms + verify_ms(R)) instead of discarding usable drafts for R=1.
@@ -1736,9 +1768,13 @@ const PolicyArm = struct {
     pin_rows: u32 = 0,
     /// Pre-train the calibration to trust every draft, so the policy verifies the whole block.
     trust: bool = false,
+    /// The target declares `Caps.dflash_whole_block`: the generator itself pins the rows to its block.
+    whole_block: bool = false,
     sampled: bool = false,
     /// A prompt that ends mid-repeat, so the first round copies the context's continuation.
     copy: bool = false,
+    /// With `copy`: the repeat is one pattern long, a match of 10 tokens, short of a quoted span.
+    short: bool = false,
     record: bool = false,
 };
 
@@ -1766,6 +1802,7 @@ fn policyArm(arm: PolicyArm, serial: []const u32) !dflash_policy.PositionStats {
     try dflash_mod.TinyFix.writeTrunk(io, tmp_trunk.dir, trunk_path, s);
     var config = try model_mod.parseConfig(io, allocator, trunk_path);
     defer config.deinit(allocator);
+    config.plugin.?.parsed.caps.dflash_whole_block = arm.whole_block;
 
     var tmp_asst = std.testing.tmpDir(.{});
     defer tmp_asst.cleanup();
@@ -1781,8 +1818,9 @@ fn policyArm(arm: PolicyArm, serial: []const u32) !dflash_policy.PositionStats {
 
     var tok_dummy: Tokenizer = undefined; // never read by the Generator
     const copy_prompt = COPY_PATTERN ++ COPY_PATTERN ++ COPY_PATTERN[0..9].*;
+    const short_prompt = COPY_PATTERN ++ COPY_PATTERN[0..9].*;
     const plain_prompt = [_]u32{ 3, 7, 1, 12, 30, 5, 9, 22, 4, 17, 2, 28 };
-    const prompt: []const u32 = if (arm.copy) &copy_prompt else if (arm.record) &RECORD_PROMPT else &plain_prompt;
+    const prompt: []const u32 = if (arm.copy and arm.short) &short_prompt else if (arm.copy) &copy_prompt else if (arm.record) &RECORD_PROMPT else &plain_prompt;
     var copy_serial: [16]u32 = undefined;
     if (arm.copy) {
         var sx = try plugin_driver.load(io, allocator, &config, trunk_path, mlx.gpuStream());
@@ -1833,7 +1871,7 @@ fn policyArm(arm: PolicyArm, serial: []const u32) !dflash_policy.PositionStats {
     });
     defer gen.deinit(allocator);
     const pol = &gen.dflash_pol.?;
-    pol.pin_rows = arm.pin_rows;
+    if (arm.whole_block) try testing.expectEqual(gen.dflash_block_size, pol.pin_rows) else pol.pin_rows = arm.pin_rows;
     pol.drafting.owed = if (arm.copy or arm.record) 0 else 3;
     // The test IS a trusted peer: the record lane would otherwise keep the
     // grafts off (recall_loopback defaults false, as for keyed/LAN requests).
@@ -1870,7 +1908,8 @@ fn policyArm(arm: PolicyArm, serial: []const u32) !dflash_policy.PositionStats {
         _ = last;
     }
     try testing.expect(gen.dflash_plain >= plain_rounds);
-    if (arm.copy) try testing.expect(gen.dflash_copies > 0);
+    // A whole-block target leaves a short match to its assistant.
+    if (arm.copy) try testing.expectEqual(!(arm.short and arm.whole_block), gen.dflash_copies > 0);
     if (arm.record) {
         try testing.expect(gen.dflash_recalls > 0);
         try testing.expect(gen.dflash_copies >= gen.dflash_recalls);
@@ -1923,9 +1962,16 @@ test "dflash: the round policy runs plain rounds between drafted ones, the strea
     try testing.expect(two.rows[2] > 0 and two.rows[3] == 0 and two.rows[4] == 0);
     const trusted = try policyArm(.{ .v2 = true, .trust = true }, &serial);
     try testing.expect(trusted.rows[4] > 0);
+    // A target declaring `dflash_whole_block` pins its own rows to the block: no calibration needed.
+    const whole = try policyArm(.{ .v2 = true, .whole_block = true }, &serial);
+    try testing.expect(whole.rows[4] > 0);
     // A copied continuation (no assistant forward) is verified like any draft.
     _ = try policyArm(.{ .v2 = false, .copy = true }, &serial);
     _ = try policyArm(.{ .v2 = false, .copy = true, .sampled = true }, &serial);
+    // A whole-block target takes a quoted span's copy, and leaves a 10-token match to its assistant.
+    _ = try policyArm(.{ .v2 = false, .copy = true, .whole_block = true }, &serial);
+    _ = try policyArm(.{ .v2 = false, .copy = true, .short = true }, &serial);
+    _ = try policyArm(.{ .v2 = false, .copy = true, .short = true, .whole_block = true }, &serial);
     // The record graft: with no in-context continuation, the persistent
     // record's reply drafts the round and the output stays byte-identical.
     // pin_rows: the ladder prices copy rounds off measured plain-tick ms,

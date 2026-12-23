@@ -26,6 +26,7 @@ const dflash_policy = @import("../spec/dflash/policy.zig");
 const group_cost = @import("../spec/mtp_group_cost.zig");
 const group_planner = @import("../spec/mtp_group_planner.zig");
 const ane_mod = @import("../../../sdk/ane/offload.zig");
+const finish_mod = @import("../finish.zig");
 const recall_mod = @import("../spec/recall.zig");
 
 const Transformer = transformer_mod.Transformer;
@@ -589,7 +590,7 @@ pub const Generator = struct {
         self.completion_tokens += n;
         self.step += n;
         if (shouldClearAllocatorCache(self.step, self.last_cache_clear_step, CACHE_CLEAR_INTERVAL)) {
-            _ = mlx.mlx_clear_cache();
+            if (!finish_mod.keepsWarmPool(self.xfm)) _ = mlx.mlx_clear_cache();
             self.last_cache_clear_step = self.step;
         }
     }
@@ -770,6 +771,7 @@ pub const Generator = struct {
     pub const drainPipelineForBatch = @import("pipeline.zig").drainPipelineForBatch;
     pub const noteSampleDraw = @import("pipeline.zig").noteSampleDraw;
     pub const sampleLazy = @import("pipeline.zig").sampleLazy;
+    pub const penalizedLogits = @import("pipeline.zig").penalizedLogits;
     pub const upcomingToken = @import("pipeline.zig").upcomingToken;
     pub const resolvePendingToken = @import("pipeline.zig").resolvePendingToken;
     const DrainResult = @import("pipeline.zig").DrainResult;
@@ -810,6 +812,7 @@ pub const Generator = struct {
     pub const dflashFlushPending = @import("../spec/dflash.zig").dflashFlushPending;
     pub const dflashContextLen = @import("../spec/dflash.zig").dflashContextLen;
     pub const dflashSettle = @import("../spec/dflash.zig").dflashSettle;
+    pub const rearmDflashAfterCompany = @import("../spec/dflash.zig").rearmDflashAfterCompany;
     pub const dflashRecordDrafted = @import("../spec/dflash.zig").dflashRecordDrafted;
     pub const dflashMtpFallbackActive = @import("../spec/dflash.zig").dflashMtpFallbackActive;
     pub const dflashDrainMtpToDflash = @import("../spec/dflash.zig").dflashDrainMtpToDflash;

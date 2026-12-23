@@ -1,7 +1,8 @@
-//! Zig 0.17's test runner (lib/compiler/test_runner.zig) with one change: `MLX_SERVE_TEST_SHARD=k/n` keeps every
-//! n-th test from index k, and every test named `sharded: …` (which splits its own work by the same variable), so
+//! Zig 0.17's test runner (lib/compiler/test_runner.zig) with one change: `MLX_SERVE_TEST_SHARD=k/n` keeps shard k
+//! plus every test named `sharded: …` (which splits its own work by the same variable), so
 //! `zig build test` runs n copies of one binary in parallel. Unset = every test, as std's runner. And it runs the
 //! test root's process setup (`msv_test_process_init`) before the first test.
+pub const test_memo = @import("test_memo.zig");
 const builtin = @import("builtin");
 
 const std = @import("std");
@@ -18,7 +19,7 @@ pub const std_options: std.Options = .{
 
 var log_err_count: usize = 0;
 var fba: std.heap.FixedBufferAllocator = .init(&fba_buffer);
-var fba_buffer: [8192]u8 = undefined;
+var fba_buffer: [32768]u8 = undefined;
 var stdin_buffer: [4096]u8 = undefined;
 var stdout_buffer: [4096]u8 = undefined;
 var stdin_reader: Io.File.Reader = undefined;
@@ -60,6 +61,7 @@ fn belongsToSuite(name: []const u8, media_plugins: []const u8) Suite {
         std.mem.startsWith(u8, name, "sdk.media.") or
         std.mem.startsWith(u8, name, "sdk.mesh.") or
         std.mem.startsWith(u8, name, "sdk.decision.") or
+        std.mem.startsWith(u8, name, "sdk.vision.dinov2.") or
         std.mem.startsWith(u8, name, "sdk.vision.dinov3.") or
         std.mem.startsWith(u8, name, "sdk.bases.dit.") or
         std.mem.startsWith(u8, name, "sdk.blocks.dit.linear.") or
@@ -101,6 +103,17 @@ fn belongsToSuite(name: []const u8, media_plugins: []const u8) Suite {
     return .core;
 }
 
+fn ownsTest(suite: ?Suite, name: []const u8, i: usize, k: usize, n: usize) bool {
+    if (n == 1 or std.mem.indexOf(u8, name, ".sharded: ") != null) return true;
+    // Spread expensive sibling proofs by name. Pair the early, heavy kernel partitions
+    // with the opposite end of the standalone contract tests.
+    return switch (suite orelse .core) {
+        .llm => std.hash.Fnv1a_64.hash(name) % n == k,
+        .contracts => i % n == n - 1 - k,
+        .core, .media => i % n == k,
+    };
+}
+
 fn shardTests() void {
     tests = builtin.test_functions;
     if (builtin.os.tag == .windows) return;
@@ -131,7 +144,7 @@ fn shardTests() void {
     var suite_idx: usize = 0;
     for (all) |t| {
         if (suite_opt) |want| if (belongsToSuite(t.name, media_plugins) != want) continue;
-        const keep = shard_n == 1 or (suite_idx % shard_n == shard_k) or std.mem.indexOf(u8, t.name, ".sharded: ") != null;
+        const keep = ownsTest(suite_opt, t.name, suite_idx, shard_k, shard_n);
         suite_idx += 1;
         if (!keep) continue;
         mine[len] = t;
@@ -165,6 +178,8 @@ pub fn main(init: std.process.Init.Minimal) void {
     for (args[1..]) |arg| {
         if (std.mem.eql(u8, arg, "--listen=-")) {
             listen = true;
+        } else if (std.mem.cutPrefix(u8, arg, "--memo=")) |manifest| {
+            test_memo.init(manifest);
         } else if (std.mem.startsWith(u8, arg, "--seed=")) {
             testing.random_seed = std.fmt.parseUnsigned(u32, arg["--seed=".len..], 0) catch
                 @panic("unable to parse --seed command line argument");
@@ -212,6 +227,16 @@ fn mainServer(init: std.process.Init.Minimal) !void {
                 defer string_bytes.deinit(gpa);
                 try string_bytes.append(gpa, 0); // Reserve 0 for null.
 
+                // Filter after sharding: a hit never moves a different test to another process.
+                const active = try std.heap.page_allocator.alloc(std.builtin.TestFn, tests.len);
+                var kept: usize = 0;
+                for (tests) |f| {
+                    if (test_memo.plugin(f.name)) |entry| if (entry.cached()) continue;
+                    active[kept] = f;
+                    kept += 1;
+                }
+                if (kept != tests.len) std.debug.print("[test-cache] {d} cached plugin tests\n", .{tests.len - kept});
+                tests = active[0..kept];
                 const test_fns = tests;
                 const names = try gpa.alloc(u32, test_fns.len);
                 defer gpa.free(names);
@@ -267,6 +292,11 @@ fn mainServer(init: std.process.Init.Minimal) !void {
                 };
                 testing.io_instance.deinit();
                 const leak_count = testing.allocator_instance.deinit();
+                const clean = status == .pass and leak_count == 0 and log_err_count == 0 and !is_fuzz_test;
+                test_memo.finish(clean);
+                if (clean) {
+                    if (test_memo.plugin(test_fn.name)) |entry| entry.passed();
+                }
                 try server.serveTestResults(.{
                     .index = index,
                     .flags = .{
@@ -737,4 +767,19 @@ pub fn fuzz(
     // string as a smoke test.
     var smith: testing.Smith = .{ .in = "" };
     try testOne(context, &smith);
+}
+
+test "ordinary cases have one owner and sharded cases keep all workers" {
+    for ([_]?Suite{ .core, .llm, .media, .contracts, null }) |suite| {
+        for (1..9) |n| {
+            for (0..40) |i| {
+                var count: usize = 0;
+                for (0..n) |k| {
+                    count += @intFromBool(ownsTest(suite, "plugins.bert.test.case", i, k, n));
+                    try testing.expect(ownsTest(suite, "registry.test.sharded: gates", i, k, n));
+                }
+                try testing.expectEqual(1, count);
+            }
+        }
+    }
 }

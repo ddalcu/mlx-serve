@@ -410,6 +410,16 @@ pub fn entries() []const sdk_plugin.Entry {
     return process.get().set.entries.items;
 }
 
+/// The loaded outside quant tables (into `buf`), for config preflight outside the engine.
+pub fn quantTables(buf: *[16]*const @import("../../abi/quant.zig").QuantTable) []const *const @import("../../abi/quant.zig").QuantTable {
+    var n: usize = 0;
+    for (entries()) |e| if (e.quant) |q| if (n < buf.len) {
+        buf[n] = q;
+        n += 1;
+    };
+    return buf[0..n];
+}
+
 /// The loaded outside plugin that serves a pack over the built-ins (`outsideWinner`), or null (at once when none
 /// is loaded).
 pub fn winner(model_type: []const u8, config_json: []const u8, dir: *const common.PackDir) ?*const Plugin {
@@ -457,9 +467,9 @@ pub fn engineFor(folder: []const u8) ?*const Plugin {
     return engineIn(loaded(), folder);
 }
 
-/// Whether a loaded engine plugin serves the model at `path`: no MLX parse, bill or route applies to it.
+/// Whether a loaded engine plugin, or Sushi, serves the model at `path`: no MLX parse, bill or route applies to it.
 pub fn engineServes(path: []const u8) bool {
-    return engineFor(std.fs.path.basename(path)) != null;
+    return engineFor(std.fs.path.basename(path)) != null or @import("../engines/sushi.zig").serves(path);
 }
 
 /// The name of the loaded outside plugin serving the pack at absolute `path` (its `/v1/models` badge), or null.

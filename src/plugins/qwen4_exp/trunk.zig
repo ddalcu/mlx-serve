@@ -20,12 +20,18 @@ const HcWeights = @import("weights.zig").HcWeights;
 const QsaPooledRope = @import("qsa/pooled.zig").QsaPooledRope;
 const QsaBlockConsts = @import("qsa/pooled.zig").QsaBlockConsts;
 const BitsCache = @import("../../sdk/quant/params.zig").BitsCache;
+const QuantParams = @import("../../sdk/quant/params.zig").QuantParams;
 const AttnDqCopy = @import("../../sdk/blocks/attention/decode_attn_quant.zig").AttnDqCopy;
 const QkAngleSlot = @import("../../sdk/blocks/rope/qk_norm_rope.zig").QkAngleSlot;
 const DtypeCastCache = @import("../../mlx/dtype.zig").DtypeCastCache;
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
+const lora = @import("../../sdk/weights/lora.zig");
 const Outside = @import("outside.zig").Outside;
 const outside_quant = @import("../../sdk/quant/outside.zig");
+const moe_block = @import("../../sdk/bases/blocks/moe.zig");
+const MoeMlpWeights = @import("../../sdk/blocks/moe/weights.zig").MoeMlpWeights;
+const routed_weights = @import("../../sdk/weights/routed.zig");
+const streamed_weights = @import("../../sdk/weights/streamed.zig");
 
 pub const Trunk = struct {
     /// Borrowed: its owner (the plugin's model, or the engine's legacy shell) frees it after the trunk.
@@ -39,6 +45,10 @@ pub const Trunk = struct {
     lm_head_w: mlx.mlx_array,
     lm_head_s: mlx.mlx_array,
     lm_head_b: mlx.mlx_array,
+    /// A `--lora` adapter on the output projection, served unfused: `lora.delta` on the head's input
+    /// at every projection site — the joined vocabulary verify and the MTP draft head read the same
+    /// adjusted logits. `no_ref` when the launch names none.
+    lm_head_lora: lora.Ref = lora.no_ref,
     /// A ternary 2-bit pack: its projections read the 2-bit kernels (`trunk/linear.zig` `qmatmul`).
     ternary_2bit: bool = false,
     moe_layers: []MoeLayerWeights,
@@ -67,6 +77,8 @@ pub const Trunk = struct {
     qwen4_stream_f32: bool = false,
     /// The launch's GLP vector, steered out of each layer's post-layer stream (`glp.zig`); null = none armed.
     glp: ?@import("glp.zig").Glp = null,
+    /// The forward running now is a `+glp` request's (`abi.Forward.steered`): only then does `glp` steer.
+    glp_on: bool = false,
     qsa_consts: QsaBlockConsts = .{},
     qsa_pooled_rope: QsaPooledRope = .{},
     /// Bumped by every forward entry that can reach QSA; keys the per-forward QSA scratch.
@@ -95,16 +107,35 @@ pub const Trunk = struct {
     gdn_eps: ?mlx.mlx_array = null,
     /// A verify forward in flight: the recurrent layers keep each row's state for the partial-accept rollback.
     spec_capture_ssm: bool = false,
+    /// Borrowed `[B]` int32 rollback index for the current batched forward when the previous
+    /// verify round deferred its GDN `ssm_state` rollback into the next recurrence read.
+    deferred_rollback_idx: mlx.mlx_array = .{ .ctx = null },
+    /// Borrowed `[B]` int32 map from active batch row to persistent `ssm_group` row (`0..cap-1`)
+    /// when tombstoned rows are retained in place to avoid tail-shrink Metal buffer-pool misses.
+    ssm_row_map: mlx.mlx_array = .{ .ctx = null },
+    ssm_state_cap: c_int = 0,
     solo_decode: bool = false,
     bits_cache: BitsCache = .{},
     /// Decode-only int8/nvfp4 copies of dense attention projections, by the weight's pointer (null = ineligible).
     attn_dq: std.AutoHashMapUnmanaged(usize, ?AttnDqCopy) = .empty,
     w8a8: @import("w8a8.zig").Bank = .{},
     qk_angle_cache: [2]QkAngleSlot = .{ .{}, .{} },
+    /// Per-forward cached batched RoPE angles for `fusedQkNormRope256Batched` (keyed by `fwd_gen`).
+    batched_qk_angles: struct {
+        arr: mlx.mlx_array = .{ .ctx = null },
+        fwd_gen: u64 = 0,
+        offsets_ctx: ?*anyopaque = null,
+        family: usize = 0,
+        batch: c_int = 0,
+        rows: c_int = 0,
+        rd: c_int = 0,
+        mscale: f32 = 0,
+    } = .{},
     /// The round-cost tracer's per-forward arm bits.
     cost_trace_active: bool = false,
     cost_attention: u8 = 0,
     cost_moe: u8 = 0,
+    cost_kernel_compiled: bool = false,
     verify_laps: VerifyLaps = .{},
     /// The joined `[1, sum(rows), V]` logits of the last grouped verify whose head ran once (released by the next).
     verify_joined_logits: mlx.mlx_array = .{ .ctx = null },
@@ -120,6 +151,10 @@ pub const Trunk = struct {
     mtp_oqe_affine_trunk: bool = false,
     /// The outside quant plugin claiming the pack: the linears and routed banks it runs (null: none claims it).
     outside: ?*Outside = null,
+    /// Routed MoE layers bound to `stream_experts`, indexed by trunk layer (`mw.streamed_layer`); empty when resident.
+    streamed_moes: []?moe_block.Moe.Weights = &.{},
+    /// Streamed expert source handle for settling slot pins at forward / multi-slot boundaries; null when resident.
+    streamed_routed: ?routed_weights.Routed = null,
 
     pub var qwen4_trace: ?*mtp.Qwen4Trace = null;
     pub var qsa_engaged_logged: bool = false;
@@ -157,7 +192,6 @@ pub const Trunk = struct {
     pub const loadQwen4Mtp = @import("mtp.zig").loadQwen4Mtp;
     pub const mtpHeadForceBatched = @import("mtp.zig").mtpHeadForceBatched;
     pub const mtpMoeRows = @import("mtp.zig").mtpMoeRows;
-    pub const mtpPadSeq = @import("mtp.zig").mtpPadSeq;
     pub const qwen4BuildDraftRerank = @import("mtp.zig").qwen4BuildDraftRerank;
     pub const qwen4DraftRerankReady = @import("mtp.zig").qwen4DraftRerankReady;
     pub const qwen4DraftSelect = @import("mtp.zig").qwen4DraftSelect;
@@ -255,6 +289,7 @@ pub const Trunk = struct {
     pub const gatedFullAttnProjected = @import("trunk/attn.zig").gatedFullAttnProjected;
     pub const gatedAttnTail = @import("trunk/attn.zig").gatedAttnTail;
     pub const qkAngleRowsFor = @import("trunk/attn.zig").qkAngleRowsFor;
+    pub const batchedQkAngleRowsFor = @import("trunk/attn.zig").batchedQkAngleRowsFor;
     pub const qkAngleFor = @import("trunk/attn.zig").qkAngleFor;
     pub const ropeCosSinFromFreqs = @import("trunk/attn.zig").ropeCosSinFromFreqs;
     pub const ropeInvFreq = @import("trunk/attn.zig").ropeInvFreq;
@@ -367,6 +402,35 @@ pub const Trunk = struct {
         return o.linearOf(w);
     }
 
+    pub fn hasStreamedExperts(self: *const Trunk) bool {
+        return self.streamed_moes.len > 0;
+    }
+
+    /// The streamed MoE block bound for `mw` (`stream_experts`); null when `mw` is resident (e.g. MTP head).
+    /// Fails closed when `mw` names an out-of-range/unbound layer or carries detached resident expert handles.
+    pub fn streamedMoeOf(self: *const Trunk, mw: *const MoeMlpWeights) !?*const moe_block.Moe.Weights {
+        if (mw.streamed_layer) |layer_idx| {
+            if (layer_idx >= self.streamed_moes.len) return error.StreamedLayerUnbound;
+            const slot = &(self.streamed_moes[layer_idx] orelse return error.StreamedLayerUnbound);
+            return slot;
+        }
+        if (self.hasStreamedExperts() and mw.switch_gate_w.ctx == null and self.outside == null) {
+            return error.StreamedLayerUnbound;
+        }
+        return null;
+    }
+
+    /// Materializes every non-null array in `groups` and settles the streamed expert slot pool so the
+    /// next `fetch()` cannot overwrite still-unevaluated slot buffers. No-op when routed experts stay resident.
+    pub fn evalAndSettleStreamedGroups(self: *const Trunk, groups: []const []const mlx.mlx_array) !void {
+        if (self.streamed_routed) |r| try streamed_weights.evalAndSettle(r, groups);
+    }
+
+    /// Materializes `arrays` and settles the streamed expert slot pool. No-op when routed experts stay resident.
+    pub fn evalAndSettleStreamed(self: *const Trunk, arrays: []const mlx.mlx_array) !void {
+        return self.evalAndSettleStreamedGroups(&.{arrays});
+    }
+
     pub fn actDtype(self: *const Trunk) mlx.mlx_dtype {
         return self.config.actDtype();
     }
@@ -389,6 +453,8 @@ pub const Trunk = struct {
 
     pub fn deinit(self: *Trunk) void {
         self.w8a8.deinit(self.allocator);
+        if (self.lm_head_lora.at.ctx != null) _ = mlx.mlx_array_free(self.lm_head_lora.at);
+        if (self.lm_head_lora.bt.ctx != null) _ = mlx.mlx_array_free(self.lm_head_lora.bt);
         if (self.verify_joined_logits.ctx != null) _ = mlx.mlx_array_free(self.verify_joined_logits);
         lane_qmm.release(@intFromPtr(self));
         inline for (.{ self.compiled_moe_routing, self.compiled_gdn_gate, self.compiled_hc_silu, self.compiled_hc_mix, self.compiled_hc_inj, self.compiled_hc_write, self.compiled_ple_gvn, self.compiled_ple_tail, self.compiled_moe_shared_tail }) |c| {
@@ -417,6 +483,7 @@ pub const Trunk = struct {
         for (&self.qk_angle_cache) |*slot| {
             if (slot.arr.ctx != null) _ = mlx.mlx_array_free(slot.arr);
         }
+        if (self.batched_qk_angles.arr.ctx != null) _ = mlx.mlx_array_free(self.batched_qk_angles.arr);
         self.ssm_group.deinit();
         self.allocator.free(self.moe_layers);
         if (self.qwen4_mtp) |*m| {
@@ -432,5 +499,153 @@ pub const Trunk = struct {
         self.allocator.free(self.moe_owned_bf16);
         if (self.outside) |o| o.destroy();
         self.outside = null;
+        if (self.streamed_moes.len > 0) self.allocator.free(self.streamed_moes);
     }
 };
+
+test "qwen4_exp streamedMoeOf: explicit layer index resolves across value copies and fails closed" {
+    // Bar: `streamed_layer` resolves across value copies and fails closed on unbound, out-of-range, or detached layers.
+    const testing = std.testing;
+    const none = mlx.mlx_array{ .ctx = null };
+    var sentinel_val: f32 = 1.0;
+    const resident_gate = mlx.mlx_array_new_data(&sentinel_val, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(resident_gate);
+
+    const slots = try testing.allocator.alloc(?moe_block.Moe.Weights, 2);
+    const qp: QuantParams = .{ .bits = 4, .group_size = 64 };
+    slots[0] = .{
+        .router = .{},
+        .route = .softmax,
+        .gate = .{ .w = none, .qp = qp },
+        .up = .{ .w = none, .qp = qp },
+        .down = .{ .w = none, .qp = qp },
+        .top_k = 2,
+        .experts = 4,
+    };
+    slots[1] = null;
+    defer testing.allocator.free(slots);
+
+    var t: Trunk = undefined;
+    t.outside = null;
+    t.streamed_moes = slots;
+    t.streamed_routed = null;
+
+    var mw = std.mem.zeroes(MoeMlpWeights);
+    mw.streamed_layer = 0;
+    const bound = (try t.streamedMoeOf(&mw)).?;
+    try testing.expectEqual(@as(c_int, 4), bound.experts);
+
+    var copy = mw;
+    copy.shared_expert_gate_w = null;
+    try testing.expectEqual(bound, (try t.streamedMoeOf(&copy)).?);
+
+    mw.streamed_layer = 1;
+    try testing.expectError(error.StreamedLayerUnbound, t.streamedMoeOf(&mw));
+    mw.streamed_layer = 99;
+    try testing.expectError(error.StreamedLayerUnbound, t.streamedMoeOf(&mw));
+
+    var detached = std.mem.zeroes(MoeMlpWeights);
+    try testing.expectError(error.StreamedLayerUnbound, t.streamedMoeOf(&detached));
+
+    var mtp_mw = std.mem.zeroes(MoeMlpWeights);
+    mtp_mw.switch_gate_w = resident_gate;
+    try testing.expectEqual(@as(?*const moe_block.Moe.Weights, null), try t.streamedMoeOf(&mtp_mw));
+}
+
+test "qwen4_exp evalAndSettleStreamed: materializes lazy graph and invokes streamed settle" {
+    // Bar: streamed settle evaluates lazy outputs before calling `settle()` and is a no-op on resident trunks.
+    const testing = std.testing;
+    const State = struct {
+        var settled: usize = 0;
+        fn fetch(_: *anyopaque, _: u32, _: []const u16, _: []const f32) routed_weights.Ret(routed_weights.Fetched) {
+            unreachable;
+        }
+        fn settle(_: *anyopaque) routed_weights.Ret(void) {
+            settled += 1;
+            return .{};
+        }
+    };
+    State.settled = 0;
+    var dummy: u8 = 0;
+    const slots = try testing.allocator.alloc(?moe_block.Moe.Weights, 1);
+    slots[0] = null;
+    defer testing.allocator.free(slots);
+
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+
+    var t: Trunk = undefined;
+    t.streamed_moes = slots;
+    t.streamed_routed = .{
+        .ctx = &dummy,
+        .math = .{ .trunk = State.fetch },
+        .settle_fn = State.settle,
+    };
+
+    var va: f32 = 3.5;
+    var vb: f32 = 2.0;
+    const a = mlx.mlx_array_new_data(&va, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(a);
+    const b = mlx.mlx_array_new_data(&vb, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(b);
+    var lazy_sum = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(lazy_sum);
+    try mlx.check(mlx.mlx_add(&lazy_sum, a, b, cpu));
+
+    // Must materialize the lazy graph before returning AND invoke settle.
+    try t.evalAndSettleStreamed(&.{ lazy_sum, .{ .ctx = null } });
+    try testing.expectEqual(@as(usize, 1), State.settled);
+    const data = mlx.mlx_array_data_float32(lazy_sum) orelse return error.NoData;
+    try testing.expectApproxEqAbs(@as(f32, 5.5), data[0], 1e-6);
+
+    // Resident trunk (`streamed_routed == null`) is a clean no-op.
+    t.streamed_routed = null;
+    try t.evalAndSettleStreamed(&.{lazy_sum});
+    try testing.expectEqual(@as(usize, 1), State.settled);
+}
+
+test "qwen4_exp bindRouted: refuses non-null gate/up expert projection scales" {
+    // Bar: binding streamed routed experts refuses non-null gate/up projection scales by name.
+    const testing = std.testing;
+    const State = struct {
+        fn fetch(_: *anyopaque, _: u32, _: []const u16, _: []const f32) routed_weights.Ret(routed_weights.Fetched) {
+            unreachable;
+        }
+        fn settle(_: *anyopaque) routed_weights.Ret(void) {
+            return .{};
+        }
+    };
+    var dummy: u8 = 0;
+    const r: routed_weights.Routed = .{
+        .ctx = &dummy,
+        .math = .{ .trunk = State.fetch },
+        .settle_fn = State.settle,
+    };
+    var s_val: f32 = 1.0;
+    const scale = mlx.mlx_array_new_data(&s_val, &[_]c_int{1}, 1, .float32);
+    defer _ = mlx.mlx_array_free(scale);
+    const none = mlx.mlx_array{ .ctx = null };
+    const qp: QuantParams = .{ .bits = 4, .group_size = 64 };
+
+    var sm_gate: moe_block.Moe.Weights = .{
+        .router = .{},
+        .route = .softmax,
+        .gate = .{ .w = none, .qp = qp, .expert_scale = scale },
+        .up = .{ .w = none, .qp = qp },
+        .down = .{ .w = none, .qp = qp },
+        .top_k = 2,
+        .experts = 4,
+    };
+    try testing.expectError(error.StreamedExpertScales, moe_block.bindRouted(&sm_gate, r, 0));
+
+    var sm_up: moe_block.Moe.Weights = .{
+        .router = .{},
+        .route = .softmax,
+        .gate = .{ .w = none, .qp = qp },
+        .up = .{ .w = none, .qp = qp, .expert_scale = scale },
+        .down = .{ .w = none, .qp = qp },
+        .top_k = 2,
+        .experts = 4,
+    };
+    try testing.expectError(error.StreamedExpertScales, moe_block.bindRouted(&sm_up, r, 0));
+}

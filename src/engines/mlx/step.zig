@@ -107,6 +107,8 @@ pub fn prefillAdmitted(sch: *Scheduler, slot: *Slot) AdmitOutcome {
 }
 
 fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
+    const scope = log.beginRequest(slot.request_id, false);
+    defer log.endRequest(scope);
     if (slot.cancelled.load(.acquire)) {
         // finishSlot (not raw markFinished) so the metrics sink
         // counts the cancellation; safe pre-prefill — commit
@@ -335,14 +337,17 @@ const BatchRun = struct {
 /// decode and finish early waves instead of overcommitting memory across 64 cold prompts).
 const COLD_PREFILL_TICK_CAP: usize = 16;
 
-/// How many pending candidates this tick may admit into `to_prefill`: up to `MAX_BATCH_ROWS`
-/// for short-suffix batched-prefill groups fitting within `GROUP_MAX_TOKENS`, capped at
-/// `COLD_PREFILL_TICK_CAP` (16) otherwise so cold long prompts stay wave-paced.
-fn tickAdmitCap(facts: []const prefill_rows.Fact) usize {
-    var order: [MAX_BATCH_ROWS]usize = undefined;
+/// What this tick admits from `pending`. A batched-prefill group led by the queue's head is admitted alone (`cap` =
+/// its size, its pending indices in `order[0..cap]`), so the live decoders tick before the next wave forms from what
+/// is left: one forward per wave instead of a group plus a serial rest. Otherwise up to `COLD_PREFILL_TICK_CAP` in
+/// queue order, so a head that cannot group is never passed over and cold long prompts stay wave-paced.
+const TickAdmit = struct { cap: usize, group: bool };
+
+fn tickAdmitCap(facts: []const prefill_rows.Fact, order: []usize) TickAdmit {
     const n = @min(facts.len, MAX_BATCH_ROWS);
     const group_n = prefill_rows.groupOrder(facts[0..n], order[0..n]);
-    return @min(n, @max(COLD_PREFILL_TICK_CAP, group_n));
+    if (group_n >= prefill_rows.GROUP_MIN_ROWS and order[0] == 0) return .{ .cap = group_n, .group = true };
+    return .{ .cap = @min(n, COLD_PREFILL_TICK_CAP), .group = false };
 }
 
 pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
@@ -391,7 +396,8 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
             cand_buf[i] = .{ .model = @intFromPtr(s.model), .exclusive = slotSingleFlight(sch.no_batched_decode, s) };
             cand_facts[i] = prefill_rows.factOf(s, sch.no_batched_decode);
         }
-        const admit_cap = tickAdmitCap(cand_facts[0..n_cands]);
+        var group_order: [MAX_BATCH_ROWS]usize = undefined;
+        const admit = tickAdmitCap(cand_facts[0..n_cands], &group_order);
         var admit_idx: [to_prefill.len]usize = undefined;
         var n_admit: usize = 0;
         if (warm_requests.liveSlot(sch)) |warm| {
@@ -404,7 +410,16 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
             }
         } else {
             n_admit = admitPendingTick(cand_buf[0..n_cands], live_buf[0..n_live], &admit_idx);
-            n_admit = @min(n_admit, admit_cap);
+            if (admit.group) {
+                // Only the group's own rows: an ineligible slot queued between them waits for the next tick.
+                var kept: usize = 0;
+                for (admit_idx[0..n_admit]) |idx| {
+                    if (std.mem.indexOfScalar(usize, group_order[0..admit.cap], idx) == null) continue;
+                    admit_idx[kept] = idx;
+                    kept += 1;
+                }
+                n_admit = kept;
+            } else n_admit = @min(n_admit, admit.cap);
         }
         for (admit_idx[0..n_admit]) |idx| {
             to_prefill[n_prefill] = sch.pending.items[idx];
@@ -622,6 +637,12 @@ fn slotHoldingKvBytes(bytes: usize) !Slot {
     return s;
 }
 
+// A slot may be only partially initialized. Compare its address without formatting its contents.
+fn expectSlots(expected: []const *Slot, actual: []const *Slot) !void {
+    try testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |want, got| try testing.expectEqual(want, got);
+}
+
 test "live residency bills the slots held off the decode list" {
     // The under-read: a shed or queued slot keeps its KV while invisible to
     // the decode walk. Listed once is billed once; a finished, committed
@@ -763,8 +784,8 @@ test "a slot held for memory does not hold back the rest of its batch" {
     Stub.n = 0;
 
     try testing.expect(prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, HELD_DRAIN_AFTER_NS, 0));
-    try testing.expectEqualSlices(*Slot, &.{small}, Stub.prefilled[0..Stub.n]);
-    try testing.expectEqualSlices(*Slot, &.{ warm_a, warm_c, queued }, sch.pending.items);
+    try expectSlots(&.{small}, Stub.prefilled[0..Stub.n]);
+    try expectSlots(&.{ warm_a, warm_c, queued }, sch.pending.items);
     for (batch) |s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
     try testing.expectEqual(@as(usize, 0), sch.n_prefilling);
 }
@@ -799,8 +820,8 @@ test "a batched prefill's members all reach the joint forward before any finishe
     sch.n_prefilling = batch.len;
 
     try testing.expect(prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, HELD_DRAIN_AFTER_NS, 3));
-    try testing.expectEqualSlices(*Slot, &batch, Stub.started[0..Stub.n_started]);
-    try testing.expectEqualSlices(*Slot, &.{ &slots[2], &slots[1], &slots[0], &slots[3] }, Stub.finished[0..Stub.n_finished]);
+    try expectSlots(&batch, Stub.started[0..Stub.n_started]);
+    try expectSlots(&.{ &slots[2], &slots[1], &slots[0], &slots[3] }, Stub.finished[0..Stub.n_finished]);
     for (batch) |s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
     try testing.expect(prefill_rows.active == null);
 }
@@ -872,8 +893,8 @@ test "a lone request takes the requests queued behind it into its batched prefil
     try sch.pending.appendSlice(testing.allocator, &.{ &slots[1], &slots[2], &slots[3] });
 
     try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1));
-    try testing.expectEqualSlices(*Slot, &.{ &slots[0], &slots[1], &slots[2], &slots[3] }, RecruitStub.started[0..RecruitStub.n_started]);
-    try testing.expectEqualSlices(*Slot, &.{ &slots[3], &slots[2], &slots[1], &slots[0] }, RecruitStub.finished[0..RecruitStub.n_finished]);
+    try expectSlots(&.{ &slots[0], &slots[1], &slots[2], &slots[3] }, RecruitStub.started[0..RecruitStub.n_started]);
+    try expectSlots(&.{ &slots[3], &slots[2], &slots[1], &slots[0] }, RecruitStub.finished[0..RecruitStub.n_finished]);
     try testing.expectEqual(@as(usize, 4), RecruitStub.widest);
     try testing.expectEqual(@as(usize, 0), sch.pending.items.len);
     for (&slots) |*s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
@@ -897,7 +918,7 @@ test "a lone request with nothing to take prefills alone; one it took and was he
     defer sch.pending.deinit(testing.allocator);
 
     try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1));
-    try testing.expectEqualSlices(*Slot, &.{&slots[0]}, RecruitStub.started[0..RecruitStub.n_started]);
+    try expectSlots(&.{&slots[0]}, RecruitStub.started[0..RecruitStub.n_started]);
     try testing.expectEqual(@as(usize, 0), RecruitStub.joins_asked);
 
     RecruitStub.reset();
@@ -908,8 +929,8 @@ test "a lone request with nothing to take prefills alone; one it took and was he
     recruitTestScheduler(&sch, buf[0..1]);
     try sch.pending.appendSlice(testing.allocator, &.{ &slots[2], &slots[1] });
     _ = prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1);
-    try testing.expectEqualSlices(*Slot, &.{ &slots[0], &slots[1] }, RecruitStub.started[0..RecruitStub.n_started]);
-    try testing.expectEqualSlices(*Slot, &.{ &slots[1], &slots[2] }, sch.pending.items);
+    try expectSlots(&.{ &slots[0], &slots[1] }, RecruitStub.started[0..RecruitStub.n_started]);
+    try expectSlots(&.{ &slots[1], &slots[2] }, sch.pending.items);
     for (&slots) |*s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
 }
 
@@ -930,7 +951,7 @@ test "a lone request with one queued behind it prefills both one by one, as an u
     try sch.pending.append(testing.allocator, &slots[1]);
 
     try testing.expect(prefillBatch(&sch, &buf, 1, RecruitStub.prefill, RecruitStub.joins, HELD_DRAIN_AFTER_NS, 1));
-    try testing.expectEqualSlices(*Slot, &.{ &slots[0], &slots[1] }, RecruitStub.finished[0..RecruitStub.n_finished]);
+    try expectSlots(&.{ &slots[0], &slots[1] }, RecruitStub.finished[0..RecruitStub.n_finished]);
     try testing.expectEqual(@as(usize, 0), RecruitStub.widest);
     try testing.expectEqual(@as(usize, 0), sch.pending.items.len);
     for (&slots) |*s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
@@ -970,7 +991,7 @@ test "a held slot that leaves `pending` mid-batch does not misplace the next one
     Stub.held = .{ &slots[0], &slots[2] };
 
     _ = prefillBatch(&sch, &batch, batch.len, Stub.prefill, joinsNone, HELD_DRAIN_AFTER_NS, 0);
-    try testing.expectEqualSlices(*Slot, &.{&slots[2]}, sch.pending.items);
+    try expectSlots(&.{&slots[2]}, sch.pending.items);
 }
 
 test "a slot held past the bound runs although small requests keep arriving" {
@@ -1022,15 +1043,32 @@ test "a slot held past the bound runs although small requests keep arriving" {
     for (&slots) |*s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
 }
 
-test "tickAdmitCap: cold long prompts cap at 16 per wave while short suffixes admit up to MAX_BATCH_ROWS" {
+test "tickAdmitCap: a group led by the queue's head is admitted alone, anything else in queue order" {
+    var order: [MAX_BATCH_ROWS]usize = undefined;
     const cold: [MAX_BATCH_ROWS]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = false, .tail = 2200 });
-    try testing.expectEqual(COLD_PREFILL_TICK_CAP, tickAdmitCap(&cold));
+    try testing.expectEqual(TickAdmit{ .cap = COLD_PREFILL_TICK_CAP, .group = false }, tickAdmitCap(&cold, &order));
 
-    const long_eligible: [MAX_BATCH_ROWS]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = true, .tail = prefill_rows.GROUP_MAX_TAIL });
-    try testing.expectEqual(COLD_PREFILL_TICK_CAP, tickAdmitCap(&long_eligible));
+    // 16 distinct ~900-token prompts: the first wave fills the token budget, the rest wait for the next tick.
+    const burst: [16]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = true, .tail = 900 });
+    const wave = tickAdmitCap(&burst, &order);
+    try testing.expect(wave.group);
+    try testing.expectEqual(prefill_rows.GROUP_MAX_TOKENS / 900, wave.cap);
 
-    const short_suffix: [MAX_BATCH_ROWS]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = true, .tail = 64 });
-    try testing.expectEqual(@as(usize, MAX_BATCH_ROWS), tickAdmitCap(&short_suffix));
+    // Ineligible slots between the group's rows are not its members.
+    var mixed: [6]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = true, .tail = 64 });
+    mixed[1].eligible = false;
+    const m = tickAdmitCap(&mixed, &order);
+    try testing.expectEqual(TickAdmit{ .cap = 5, .group = true }, m);
+    try testing.expectEqual(@as(?usize, null), std.mem.indexOfScalar(usize, order[0..m.cap], 1));
+
+    // A head that cannot group is admitted in queue order, not passed over by the group behind it.
+    var blocked: [6]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = true, .tail = 64 });
+    blocked[0].eligible = false;
+    try testing.expectEqual(TickAdmit{ .cap = 6, .group = false }, tickAdmitCap(&blocked, &order));
+
+    // Two eligible rows are below GROUP_MIN_ROWS: the cold path.
+    const pair: [2]prefill_rows.Fact = @splat(.{ .model = 1, .eligible = true, .tail = 64 });
+    try testing.expect(!tickAdmitCap(&pair, &order).group);
 }
 
 test "prefillBatch: driving more rows than memory fits requeues excess slots instead of refusing" {

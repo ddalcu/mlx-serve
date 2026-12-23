@@ -363,7 +363,10 @@ test "scheduler: shutdown waits for the inference thread past the flush deadline
     try std.testing.expectEqual(@as(i64, 90_000 + JOIN_GRACE_MS), joinDeadlineMs(46_000, 90_000));
 }
 
-pub fn deinit(self: *Scheduler) void {
+extern "c" fn _exit(code: c_int) noreturn;
+
+/// Allow the inference loop to persist its caches without freeing state a handler may still borrow.
+pub fn stopInference(self: *Scheduler) void {
     self.shutdown.store(true, .release);
     // Wake inference thread if it's waiting on queue_cond.
     self.queue_mu.lockUncancelable(self.io);
@@ -371,7 +374,7 @@ pub fn deinit(self: *Scheduler) void {
     self.submit_cond.broadcast(self.io);
     self.queue_mu.unlock(self.io);
 
-    if (self.inference_thread) |t| {
+    if (self.inference_thread != null) {
         // A step that never returns (a receive from a cluster worker that left) or runs for minutes (a streamed pass
         // on a slow SSD) would hold the join forever: past the flush deadline and a grace, exit without it.
         const start = io_util.nowMsMonotonic(self.io);
@@ -379,12 +382,16 @@ pub fn deinit(self: *Scheduler) void {
         while (!self.inference_done.load(.acquire)) {
             if (io_util.nowMsMonotonic(self.io) >= until) {
                 log.err("[shutdown] the inference thread is still inside a step after {d} s; exiting without it\n", .{@divTrunc(until - start, 1000)});
-                std.process.exit(1);
+                _exit(1);
             }
             std.Io.sleep(self.io, .fromMilliseconds(20), .real) catch {};
         }
-        t.join();
     }
+}
+
+pub fn deinit(self: *Scheduler) void {
+    stopInference(self);
+    if (self.inference_thread) |t| t.join();
     // Past the join: the cluster's last message is this process's last MLX call on the link.
     @import("cluster/distributed.zig").shutdown();
     // A build in flight still writes its entry and request.
@@ -864,6 +871,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
         self.registry.mutex.lockUncancelable(self.io);
         self.registry.markErrorLocked(entry, @errorName(err));
         self.registry.mutex.unlock(self.io);
+        if (err == error.UnsupportedQuantMode or err == error.UnsupportedQuantBits) return err;
         return error.LoadFailed;
     };
     // Ownership: on success transfers to the entry inside the
@@ -891,8 +899,8 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     // Peeked OUTSIDE the registry mutex — it stats the model dir, and no
     // other load should block on our filesystem.
     const media_peak = mediaPeakFor(self, entry);
-    const mlx_text = owned.gguf == null and gen_mod.modalityFromType(owned.config.model_type) == null and
-        !@import("../../host/plugins/loader.zig").engineServes(entry.path);
+    const engine_bills = owned.gguf == null and @import("../../host/plugins/loader.zig").engineServes(entry.path);
+    const mlx_text = owned.gguf == null and gen_mod.modalityFromType(owned.config.model_type) == null and !engine_bills;
     const validated_model_bytes: ?u64 = if (mlx_text)
         residentModelDiskBytes(self.allocator, self.io, entry.path, owned.config) catch |err| {
             self.registry.mutex.lockUncancelable(self.io);
@@ -903,7 +911,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     else
         null;
     const discovered_bytes = entry.bytes_on_disk;
-    var resident_model_bytes = residentGateBytes(validated_model_bytes, discovered_bytes, mlx_text);
+    var resident_model_bytes = residentGateBytes(validated_model_bytes, discovered_bytes, if (mlx_text) .mlx_text else if (engine_bills) .engine else .disk);
     // A plugin's accelerators that alone break the resident cap are declined, not the load (`declineAccel`).
     if (validated_model_bytes) |billed| if (@import("runtime/preflight.zig").accelOverCap(self.io, owned.config, billed, self.registry.max_resident_mem)) {
         if (declineAccel(self.allocator, self.io, entry.path, owned.config, billed) catch null) |lean| resident_model_bytes = lean;
@@ -914,6 +922,8 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
     else
         null;
     const gate_model_bytes: ?u64 = if (ane_bytes) |b| @max(b, resident_model_bytes orelse 0) else resident_model_bytes;
+    // The caps' plan below picks victims by the resident models' current pins.
+    self.registry.refreshKeepResident();
 
     // ── Stage 1 (registry mutex): claim .loading, plan eviction.
     {
@@ -942,6 +952,7 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
 
         // Claim the slot.
         std.debug.assert(self.registry.tryBeginLoadLocked(entry));
+        entry.keep_resident = settings.keep_resident orelse false;
         // From the claim: while victims unload or the queue waits, not the last load's numbers.
         entry.load_progress.start(io_util.nowMsMonotonic(self.io));
         _ = entry.refcount.fetchAdd(1, .acq_rel);
@@ -991,6 +1002,8 @@ fn ensureLoadedOnce(self: *Scheduler, id_or_empty: []const u8) !*LoadedModel {
                 self.registry.max_resident_models,
                 @as(f64, @floatFromInt(self.registry.max_resident_mem)) / gb,
             });
+            if (!loadExceedsMemCap(estimated, self.registry.max_resident_mem)) if (self.registry.keptResidentLocked()) |kept|
+                log.err("  {s} is idle but kept resident (keep_resident in model-settings.json), so it was not unloaded for {s}.\n", .{ kept.id, entry.id });
             self.registry.markUnloadedLocked(entry); // releases the reservation
             self.registry.mutex.unlock(self.io);
             return error.NotEnoughMemory;
@@ -1148,7 +1161,21 @@ pub fn unloadModelOnlyIfIdle(self: *Scheduler, id_or_empty: []const u8) !void {
 }
 
 fn unloadModelImpl(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64, refuse_busy: bool) !void {
+    try unloadEntry(self, id_or_empty, idle_window_ms, refuse_busy);
+    // The aligner and diarizer a transcription loaded take no slot, so only this frees them.
+    self.registry.refreshKeepResident();
+    while (orphanCompanion(self)) |id| unloadEntry(self, id, 0, true) catch break;
+}
+
+fn orphanCompanion(self: *Scheduler) ?[]const u8 {
+    self.registry.mutex.lockUncancelable(self.io);
+    defer self.registry.mutex.unlock(self.io);
+    return (self.registry.pickOrphanCompanionLocked() orelse return null).id;
+}
+
+fn unloadEntry(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i64, refuse_busy: bool) !void {
     const entry = try self.registry.resolveEntry(id_or_empty);
+    if (idle_window_ms != null) self.registry.refreshKeepResident(); // `idleEvictable` below reads the pin
     {
         self.registry.mutex.lockUncancelable(self.io);
         wait: while (true) {
@@ -1207,6 +1234,7 @@ fn unloadModelImpl(self: *Scheduler, id_or_empty: []const u8, idle_window_ms: ?i
 /// The least recently used resident model nobody is holding, other than `keep`; its id
 /// outlives the unload (the entry stays registered as a stub).
 pub fn idleModelToUnload(self: *Scheduler, keep: []const u8) ?[]const u8 {
+    self.registry.refreshKeepResident();
     self.registry.mutex.lockUncancelable(self.io);
     defer self.registry.mutex.unlock(self.io);
     const entry = self.registry.pickLruEvictable(keep, false) orelse return null;
@@ -1237,7 +1265,7 @@ pub fn computeEmbeddings(self: *Scheduler, req: *EmbedRequest) ![][]f32 {
 
 /// Phase A4: synchronously encode one or more images and return the
 /// embedding tensor. Conn thread fills `req.images` (CHW float32 pixel
-/// buffers, decoded by stb_image / libwebp on the conn thread); this
+/// buffers, decoded by stb_image / the WebP decoder on the conn thread); this
 /// method posts the request to the inference thread, blocks until done,
 /// and returns the resulting `mlx_array` on success. Ownership of the
 /// returned array transfers to the caller — typically passed straight
@@ -1317,18 +1345,24 @@ fn batchable(self: *const Scheduler, slot: *const Slot) bool {
 pub fn batchVerdict(self: *const Scheduler, slot: *const Slot) BatchVerdict {
     _ = self;
     if (slot.legacy_gen != null and slot.legacy_gen.?.speech != null) return .speech;
+    // Before `.spec_active`: every group round (batched, MTP, DSpark) forwards the trunk with plain rows only.
+    if (slot.ctx.glp) return .glp;
     if (!slotTicksRegular(slot)) return .spec_active;
     // A slot whose module-head release is armed but not landed still holds the head.
     if (slotReleasePending(slot)) return .head_release_pending;
     if (slot.sampling.constraint != null) return .grammar;
     if (slot.logprobs_n > 0) return .logprobs;
-    if (slot.sampling.penalized()) return .penalty;
+    // A penalized slot batches: the tick penalizes its row from its own `PenaltyCounts` before `sampleRows`
+    // (batching/tick.zig). `.penalty` stays in the enum so `decode_serial_total{reason="penalty"}` keeps its series.
     // A runtime adapter is one per forward (`Forward.adapter_id`): it never joins a group.
     if (slot.ctx.adapter_id != 0) return .adapter;
     const cfg = slot.model.config orelse return .arch;
     // A DeepSeek-V4.1 model under MLX_SERVE_DSV41_EXACT=solo decodes every request alone: a batched row's bits depend
     // on its company, and the mode promises each request its solo plain decode's tokens.
     if (slot.model.transformer) |t| if (@import("spec/dspark_group.zig").exactSolo(t)) return .arch;
+    if (slot.model.transformer) |t| if (t.plugin) |b| if (b.dist_peer) |p| {
+        if (p.tensor_slots <= 1) return .arch;
+    };
     if (modelBatchable(cfg)) return .ok;
     // A GatedDeltaNet trunk is rejected by the pure-config predicate (it is
     // a hybrid), but has its own batched kernel. Ask the transformer, never
@@ -1542,4 +1576,24 @@ test "cancelAllInFlight: a request being prefilled at a chunk boundary is cancel
     sch.boundary_slot = &slot;
     cancelAllInFlight(&sch);
     try testing.expect(slot.cancelled.load(.acquire));
+}
+
+test "batchVerdict: a +glp slot decodes serial even with speculation armed, so no group round carries it" {
+    var lm: LoadedModel = undefined;
+    lm.engine = null;
+    lm.transformer = null;
+    lm.prefix_cache = null;
+    var cfg: ModelConfig = .{};
+    cfg.num_hidden_layers = 0;
+    var params: SubmitParams = .{ .model = &lm, .prompt_ids = &.{ 5, 6, 7 }, .sampling = .{ .temperature = 0 }, .eos_token_ids = &.{}, .max_tokens = 1 };
+    const plain = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer plain.deinit();
+    params.glp = true;
+    const steered = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer steered.deinit();
+    plain.enable_mtp = true;
+    steered.enable_mtp = true;
+    var sch: Scheduler = undefined;
+    try testing.expectEqual(BatchVerdict.spec_active, batchVerdict(&sch, plain));
+    try testing.expectEqual(BatchVerdict.glp, batchVerdict(&sch, steered));
 }

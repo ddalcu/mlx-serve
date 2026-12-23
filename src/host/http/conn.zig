@@ -75,6 +75,7 @@ pub const Conn = struct {
     /// True once this connection has written a response head with a `Content-Length`: the body
     /// ends by its length, not at the close, so `close` need not wait for the peer.
     length_framed: bool = false,
+    retry_after: bool = false,
     /// Non-null while an Ollama /api/* handler runs an inner /v1 handler:
     /// every write the inner handler makes is fed to the sink (SSE → NDJSON
     /// re-framing) instead of the socket. The sink writes its translated
@@ -93,11 +94,16 @@ pub const Conn = struct {
     /// The current request's LoRA adapter (`--lora-module` alias named as the `model`, hashed at launch):
     /// stamped by the router off the raw client string, read by every submit surface. 0 = the base model.
     adapter_id: u64 = 0,
+    /// The current request named the model's `+glp` variant (`request_model.glpBase`), stamped by the router.
+    glp: bool = false,
     /// The id the current request named when the registry did not know it and the router fell back to the default,
     /// borrowed from the router's frame; null when the request named a registered model or none.
     fallback_from: ?[]const u8 = null,
     /// The current request's `X-Session-Key`, hashed by `sessionTag` (0 = none).
     session_key: u64 = 0,
+    /// The current request's `X-Cache-Group`, hashed by `cacheGroupTag` (0 = none): a client-chosen
+    /// prefix-cache partition; every submit surface folds it into the slot's cache variant.
+    cache_group: u64 = 0,
     cache_deadline_ms: ?u64 = null,
     cache_deadline_invalid: bool = false,
     /// The current request's `X-MLX-Priority: high`, from loopback only, like a LoRA path: it may be prefilled at a
@@ -118,7 +124,9 @@ pub const Conn = struct {
         c.ollama_sink = null;
         c.sse_headers_sent = false;
         c.length_framed = false;
+        c.retry_after = false;
         c.session_key = 0;
+        c.cache_group = 0;
         c.fallback_from = null;
         c.cache_deadline_ms = null;
         c.cache_deadline_invalid = false;
@@ -149,6 +157,7 @@ pub const Conn = struct {
         c.clearAblation();
         c.ablation_key = findHeaderValue(headers, "x-ablation-key");
         c.session_key = if (findHeaderValue(headers, "x-session-key")) |v| sessionTag(v) else 0;
+        c.cache_group = if (findHeaderValue(headers, "x-cache-group")) |v| cacheGroupTag(v) else 0;
         c.cache_deadline_ms = null;
         c.cache_deadline_invalid = false;
         if (findHeaderValue(headers, "x-cache-deadline-ms")) |v| {
@@ -170,6 +179,15 @@ pub const Conn = struct {
     pub fn sessionTag(key: []const u8) u64 {
         if (key.len == 0) return 0;
         const h = std.hash.Wyhash.hash(0x7365_7373_696f_6e31, key);
+        return if (h == 0) 1 else h;
+    }
+
+    /// The group salt a request's entries are partitioned by: a hash of `X-Cache-Group`, never 0
+    /// (0 means the shared namespace). Distinct seed from `sessionTag`: the session tag names a
+    /// conversation for export, the group partitions what KV may be restored.
+    pub fn cacheGroupTag(key: []const u8) u64 {
+        if (key.len == 0) return 0;
+        const h = std.hash.Wyhash.hash(0x6361_6368_6567_7270, key);
         return if (h == 0) 1 else h;
     }
 
@@ -228,11 +246,32 @@ pub const Conn = struct {
     /// Uses `readVec` because `readSliceShort` blocks until the buffer is full or EOF —
     /// wrong semantics for HTTP request parsing where we read until headers terminate.
     pub fn read(c: *Conn, buf: []u8) !usize {
+        if (c.ws_mode != null) {
+            while (!http_server.shutdown_requested.load(.acquire)) {
+                if (c.awaitReadable(250)) break;
+            } else return error.Shutdown;
+            const n = @min(buf.len, c.reader().bufferedLen());
+            if (n != 0) {
+                @memcpy(buf[0..n], try c.reader().take(n));
+                return n;
+            }
+        }
         var bufs: [1][]u8 = .{buf};
         return c.reader().readVec(&bufs) catch |err| switch (err) {
             error.EndOfStream => 0,
             else => |e| e,
         };
+    }
+
+    /// Peek without waiting for the rest of a partial frame. The reader can hold bytes
+    /// past the last message even when the kernel socket buffer is empty.
+    pub fn peekReady(c: *Conn, n: usize) !?[]const u8 {
+        const r = c.reader();
+        while (r.bufferedLen() < n) {
+            if (!try socketReadable(c.stream.socket.handle, 0)) return null;
+            _ = try r.peek(r.bufferedLen() + 1);
+        }
+        return try r.peek(n);
     }
 
     /// Waits up to `ms` for bytes to read; false when none came. Bytes the reader already
@@ -534,6 +573,22 @@ test "Conn tags a request with its X-Session-Key and clears it when the next req
 
     conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n");
     try testing.expectEqual(@as(u64, 0), conn.session_key);
+}
+
+test "Conn partitions a request with its X-Cache-Group and clears it when the next request has none" {
+    const peer: std.Io.net.IpAddress = .{ .ip4 = .{ .bytes = .{ 10, 0, 0, 9 }, .port = 4242 } };
+    var conn: Conn = undefined;
+    Conn.init(&conn, .{ .socket = .{ .handle = -1, .address = peer } }, std.Io.Threaded.global_single_threaded.io());
+    try testing.expectEqual(@as(u64, 0), conn.cache_group);
+
+    conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nX-Cache-Group: step-7/grp-2\r\n\r\n");
+    try testing.expectEqual(Conn.cacheGroupTag("step-7/grp-2"), conn.cache_group);
+    try testing.expect(conn.cache_group != 0);
+    try testing.expect(Conn.cacheGroupTag("step-7/grp-2") != Conn.cacheGroupTag("step-8/grp-2"));
+    try testing.expectEqual(@as(u64, 0), Conn.cacheGroupTag(""));
+
+    conn.noteRequestHeaders("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\n\r\n");
+    try testing.expectEqual(@as(u64, 0), conn.cache_group);
     try testing.expectEqual(@as(u64, 0), Conn.sessionTag(""));
 }
 

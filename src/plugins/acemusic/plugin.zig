@@ -1,7 +1,6 @@
-//! ACE-Music-V1-Flash on the media table: `/v1/audio/music-generations` text-to-song (caption + lyrics, or
-//! instrumental), 48 kHz stereo 24-bit WAV, up to 10 minutes. The model plans the song itself (tempo, key, time
-//! signature, length, language); values the request gives are written into that plan. ACE-Step's cover, complete
-//! and reference-audio fields are named refusals.
+//! ACE-Music-V1-Flash on the media table: `/v1/audio/music-generations` text-to-song and symbolic-score cover
+//! (caption + lyrics or instrumental; optional `use_abc` score planning or `abc` score conditioning),
+//! 48 kHz stereo 24-bit WAV, up to 10 minutes.
 //!
 //! Model by ACE Music (acemusic.ai), Apache-2.0: huggingface.co/ACE-Music/ACE-Music-V1-Flash.
 
@@ -10,7 +9,9 @@ const log = @import("../../sdk/util/log.zig");
 const abi = @import("../../abi/media.zig");
 const sdk = @import("../../sdk/root.zig");
 const job = @import("../../sdk/media/job.zig");
+const json_str = @import("../../sdk/util/json_text.zig");
 const engine = @import("engine.zig");
+const stages = @import("stages.zig");
 pub const config = @import("config.zig");
 
 pub const plugin = config.plugin;
@@ -27,6 +28,7 @@ pub const table = abi.MediaTable{
     .unload = &unload,
     .step = &step,
     .encode = &encode,
+    .extras = &extras,
 };
 
 const gpa = std.heap.c_allocator;
@@ -35,6 +37,14 @@ const Verdict = abi.Verdict;
 const Engine = struct {
     e: *engine.Engine,
     wav: []u8 = &.{},
+    /// `,"abc":"…"` for the song's score, or empty.
+    members: std.ArrayList(u8) = .empty,
+
+    fn dropSong(self: *Engine) void {
+        self.members.clearRetainingCapacity();
+        gpa.free(self.wav);
+        self.wav = &.{};
+    }
 };
 
 fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
@@ -55,7 +65,8 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
 
 fn unload(ep: *anyopaque) callconv(.c) void {
     const self: *Engine = @ptrCast(@alignCast(ep));
-    gpa.free(self.wav);
+    self.dropSong();
+    self.members.deinit(gpa);
     self.e.deinit();
     gpa.destroy(self);
 }
@@ -67,23 +78,62 @@ fn bad(comptime why: []const u8) Verdict {
 /// A request's fields, validated before any forward (strings borrow the body).
 fn parse(b: *const job.Body) union(enum) { ok: engine.MusicRequest, bad: Verdict } {
     const none: []const u8 = "";
-    inline for (.{ "src_audio", "ref_audio" }) |f| if ((b.str(f) orelse none).len > 0)
-        return .{ .bad = bad("'" ++ f ++ "' is not supported by this model (ACE-Music-V1-Flash is text-to-song only) — it is an ACE-Step field") };
-    if (b.str("task")) |t| if (!std.mem.eql(u8, t, "text2music"))
-        return .{ .bad = bad("'task' is not supported by this model (ACE-Music-V1-Flash is text-to-song only) — cover / complete are ACE-Step tasks") };
+    if ((b.str("ref_audio") orelse none).len > 0)
+        return .{ .bad = bad("'ref_audio' is not supported by ACE-Music-V1-Flash — it is an ACE-Step timbre field") };
+    if ((b.str("src_audio") orelse none).len > 0)
+        return .{ .bad = bad("'src_audio' is not supported by ACE-Music-V1-Flash — covers take an ABC score in 'abc'") };
     inline for (.{ "cover_strength", "cover_noise_strength", "track_classes" }) |f| if (b.get(f) != null)
-        return .{ .bad = bad("'" ++ f ++ "' is an ACE-Step field; ACE-Music-V1-Flash has no cover or complete mode") };
+        return .{ .bad = bad("'" ++ f ++ "' is an ACE-Step field; ACE-Music-V1-Flash covers use symbolic ABC scores ('abc')") };
+
+    var is_cover = false;
+    if (b.get("task") != null) {
+        const t = b.str("task") orelse return .{ .bad = bad("'task' must be \"text2music\" or \"cover\" on ACE-Music-V1-Flash") };
+        if (std.mem.eql(u8, t, "text2music")) {
+            is_cover = false;
+        } else if (std.mem.eql(u8, t, "cover")) {
+            is_cover = true;
+        } else {
+            return .{ .bad = bad("'task' must be \"text2music\" or \"cover\" on ACE-Music-V1-Flash") };
+        }
+    }
+
+    var use_abc = false;
+    if (b.get("use_abc")) |v| {
+        if (v != .bool) return .{ .bad = bad("'use_abc' must be a boolean") };
+        use_abc = v.bool;
+    }
+
     const prompt = b.str("prompt") orelse return .{ .bad = bad("missing 'prompt' (style/genre/mood description)") };
     if (std.mem.trim(u8, prompt, " \t\r\n").len == 0) return .{ .bad = bad("empty 'prompt'") };
     const lyrics = b.str("lyrics") orelse "";
     const instrumental = b.flag("instrumental");
     if (job.instrumentalConflicts(instrumental, lyrics)) return .{ .bad = bad("'instrumental' is true but 'lyrics' is non-empty — send one or the other") };
+
+    var abc_opt: ?[]const u8 = null;
+    if (b.get("abc") != null) {
+        const s = b.str("abc") orelse return .{ .bad = bad("'abc' must be a string") };
+        const trimmed = std.mem.trim(u8, s, " \t\r\n");
+        if (trimmed.len > 0) {
+            if (!is_cover)
+                return .{ .bad = bad("'abc' requires task \"cover\" on ACE-Music-V1-Flash") };
+            abc_opt = switch (stages.validateScore(trimmed)) {
+                .ok => |complete| complete,
+                .err => |why| return .{ .bad = Verdict.named(.unsupported, why) },
+            };
+        }
+    }
+
+    if (is_cover and abc_opt == null)
+        return .{ .bad = bad("task \"cover\" needs an ABC score in 'abc'") };
+
     var req: engine.MusicRequest = .{
         .caption = prompt,
         .lyrics = if (instrumental) "" else lyrics,
         .seed = b.uint("seed") orelse 42,
         .vocal_language = b.str("vocal_language") orelse "en",
         .steps = config.DEFAULT_STEPS,
+        .use_abc = use_abc,
+        .abc = abc_opt,
     };
     if (b.get("duration_seconds") != null) {
         const d = b.float("duration_seconds") orelse return .{ .bad = bad("'duration_seconds' must be a number in [5,600]") };
@@ -119,20 +169,40 @@ fn step(ep: *anyopaque, r: *const abi.Request, progress: *const abi.Progress) ca
         .ok => |q| q,
         .bad => |v| return v,
     };
-    log.info("[acemusic] generating seed={d} steps={d} duration={?d} lyrics={d}ch\n", .{ req.seed, req.steps, req.duration_seconds, req.lyrics.len });
-    const out = self.e.generateWav(gpa, req, job.progressOf(progress)) catch |err| return switch (err) {
+    log.info("[acemusic] generating task={s} seed={d} steps={d} duration={?d} lyrics={d}ch use_abc={}\n", .{
+        if (req.abc != null) "cover" else "text2music", req.seed, req.steps, req.duration_seconds, req.lyrics.len, req.use_abc,
+    });
+    const out = self.e.generate(gpa, req, job.progressOf(progress)) catch |err| return switch (err) {
         error.Cancelled => job.client_left,
+        error.ScoreTooLong => Verdict.named(.unsupported, stages.SCORE_TOO_LONG_MSG),
         error.NoPlan => Verdict.refuse(.failed, "the model did not write a usable song plan in 5 tries (try another seed)"),
         error.NoMusic => Verdict.refuse(.failed, "the model wrote no music tokens (try another seed)"),
         else => job.failure(err, "music generation failed"),
     };
+    defer if (out.abc) |t| gpa.free(t);
     if (job.latched()) |v| {
-        gpa.free(out);
+        gpa.free(out.wav);
         return v;
     }
-    gpa.free(self.wav);
-    self.wav = out;
+    self.dropSong();
+    self.wav = out.wav;
+    if (out.abc) |score| {
+        self.members.appendSlice(gpa, ",\"abc\":") catch {
+            self.dropSong();
+            return job.failure(error.OutOfMemory, "music generation failed");
+        };
+        json_str.appendJsonString(gpa, &self.members, score) catch {
+            self.dropSong();
+            return job.failure(error.OutOfMemory, "music generation failed");
+        };
+    }
     return .ok;
+}
+
+/// The ABC score the song was rendered from, beside the WAV in a streamed result.
+fn extras(ep: *anyopaque, out: *abi.Str) callconv(.c) void {
+    const self: *Engine = @ptrCast(@alignCast(ep));
+    out.* = .of(self.members.items);
 }
 
 fn encode(ep: *anyopaque, out: *abi.Str) callconv(.c) Verdict {
@@ -226,11 +296,18 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
     for (0..3) |i| try towerLayer(&lm, lp, i, i == 1, 0, true);
     try lm.fill("model.language_model.norm.weight", .{}, &.{H}, .BF16, 0);
     {
-        // The tied table: "\n" points along channel 0, "</think>" far along it; music rows lean on channel 1.
+        // The tied table: "\n" -> "</think>" (closes the plan), then "</abc>" (closes the ABC stage);
+        // music rows lean on channel 1.
         const rows = try a.alloc(f32, vocab * H);
         @memset(rows, 0);
         rows['\n' * H] = 1;
-        rows[260 * H] = 10;
+        const chain = [_]usize{ 260, '<', '/', 'a', 'b', 'c', '>' };
+        var scale: f32 = 2;
+        for (chain, 0..) |tok, k| {
+            rows[tok * H + (if (k == 0) 0 else k + 1)] = scale;
+            if (k + 1 < chain.len) rows[tok * H + k + 2] = scale;
+            scale *= 2.5;
+        }
         var prng = std.Random.DefaultPrng.init(52);
         for (first_music..vocab) |r| {
             rows[r * H] = 0.5;
@@ -437,9 +514,21 @@ const testing = std.testing;
 
 test "acemusic plugin: a request is validated before any forward, by name" {
     inline for (.{
-        .{ "{\"prompt\":\"p\",\"ref_audio\":\"AAAA\"}", "'ref_audio' is not supported by this model (ACE-Music-V1-Flash is text-to-song only) — it is an ACE-Step field" },
-        .{ "{\"prompt\":\"p\",\"task\":\"cover\"}", "'task' is not supported by this model (ACE-Music-V1-Flash is text-to-song only) — cover / complete are ACE-Step tasks" },
-        .{ "{\"prompt\":\"p\",\"cover_strength\":0.5}", "'cover_strength' is an ACE-Step field; ACE-Music-V1-Flash has no cover or complete mode" },
+        .{ "{\"prompt\":\"p\",\"ref_audio\":\"AAAA\"}", "'ref_audio' is not supported by ACE-Music-V1-Flash — it is an ACE-Step timbre field" },
+        .{ "{\"prompt\":\"p\",\"src_audio\":\"AAAA\"}", "'src_audio' is not supported by ACE-Music-V1-Flash — covers take an ABC score in 'abc'" },
+        .{ "{\"prompt\":\"p\",\"task\":\"complete\"}", "'task' must be \"text2music\" or \"cover\" on ACE-Music-V1-Flash" },
+        .{ "{\"prompt\":\"p\",\"task\":123}", "'task' must be \"text2music\" or \"cover\" on ACE-Music-V1-Flash" },
+        .{ "{\"prompt\":\"p\",\"cover_strength\":0.5}", "'cover_strength' is an ACE-Step field; ACE-Music-V1-Flash covers use symbolic ABC scores ('abc')" },
+        .{ "{\"prompt\":\"p\",\"cover_noise_strength\":0.5}", "'cover_noise_strength' is an ACE-Step field; ACE-Music-V1-Flash covers use symbolic ABC scores ('abc')" },
+        .{ "{\"prompt\":\"p\",\"track_classes\":[\"vocals\"]}", "'track_classes' is an ACE-Step field; ACE-Music-V1-Flash covers use symbolic ABC scores ('abc')" },
+        .{ "{\"prompt\":\"p\",\"use_abc\":\"yes\"}", "'use_abc' must be a boolean" },
+        .{ "{\"prompt\":\"p\",\"abc\":123}", "'abc' must be a string" },
+        .{ "{\"prompt\":\"p\",\"abc\":\"X:1\\nM:4/4\\nK:C\\nC4D4E4F4|\"}", "'abc' requires task \"cover\" on ACE-Music-V1-Flash" },
+        .{ "{\"prompt\":\"p\",\"task\":\"text2music\",\"abc\":\"X:1\\nM:4/4\\nK:C\\nC4D4E4F4|\"}", "'abc' requires task \"cover\" on ACE-Music-V1-Flash" },
+        .{ "{\"prompt\":\"p\",\"task\":\"cover\",\"abc\":\"X:1\\nT:\\n\"}", "'abc' needs a K: header and at least one complete bar" },
+        .{ "{\"prompt\":\"p\",\"task\":\"cover\",\"abc\":\"X:1\\nK:C\\nC4|</abc>\\nD4|\"}", "'abc' must not contain '</abc>'" },
+        .{ "{\"prompt\":\"p\",\"task\":\"cover\",\"abc\":\"X:1\\nK:C\\nC4|<|im_end|>\\nD4|\"}", "'abc' must not contain '<|im_end|>'" },
+        .{ "{\"prompt\":\"p\",\"task\":\"cover\"}", "task \"cover\" needs an ABC score in 'abc'" },
         .{ "{}", "missing 'prompt' (style/genre/mood description)" },
         .{ "{\"prompt\":\"  \"}", "empty 'prompt'" },
         .{ "{\"prompt\":\"p\",\"instrumental\":true,\"lyrics\":\"la\"}", "'instrumental' is true but 'lyrics' is non-empty — send one or the other" },
@@ -462,6 +551,22 @@ test "acemusic plugin: a request is validated before any forward, by name" {
     try testing.expectEqualStrings("A minor", r.keyscale.?);
     try testing.expectEqual(@as(?f64, 61.5), r.duration_seconds);
     try testing.expectEqual(@as(u32, config.DEFAULT_STEPS), r.steps);
+    try testing.expect(!r.use_abc);
+
+    var cov = job.Body.parse(testing.allocator, "{\"prompt\":\"jazz\",\"task\":\"cover\",\"abc\":\"X:1\\nM:4/4\\nK:C\\nC<D E>F|trailing\"}").?;
+    defer cov.deinit();
+    const cr = parse(&cov).ok;
+    try testing.expect(!cr.use_abc);
+    try testing.expectEqualStrings("X:1\nM:4/4\nK:C\nC<D E>F|", cr.abc.?);
+
+    var big_json: std.ArrayList(u8) = .empty;
+    defer big_json.deinit(testing.allocator);
+    try big_json.appendSlice(testing.allocator, "{\"prompt\":\"jazz\",\"task\":\"cover\",\"abc\":\"X:1\\nK:C\\n");
+    for (0..(stages.MAX_ABC_BYTES / 3) + 2) |_| try big_json.appendSlice(testing.allocator, "C4|");
+    try big_json.appendSlice(testing.allocator, "\"}");
+    var big = job.Body.parse(testing.allocator, big_json.items).?;
+    defer big.deinit();
+    try testing.expectEqualStrings("'abc' exceeds the 32 KiB / 8192-token score limit", parse(&big).bad.why.slice());
 }
 
 test "acemusic plugin: a seeded song on the tiny pack is a deterministic 24-bit stereo WAV of the asked length" {
@@ -474,6 +579,16 @@ test "acemusic plugin: a seeded song on the tiny pack is a deterministic 24-bit 
     // 5 s at 25 Hz = 125 latents x 1920 samples, 6 bytes a stereo frame.
     try testing.expectEqual(@as(usize, 44 + 125 * 1920 * 6), first.len);
     try testing.expectEqualSlices(u8, first, (try pack.run(pack.fx.body)).ok);
+
+    // Symbolic ABC cover returns a deterministic WAV and exposes the score on MediaTable.extras.
+    const cover_body = "{\"prompt\":\"jazz\",\"task\":\"cover\",\"instrumental\":true,\"duration_seconds\":5,\"steps\":2,\"seed\":3,\"abc\":\"X:1\\nM:4/4\\nK:C\\nC4D4E4F4|\"}";
+    const cover_wav = try arena.allocator().dupe(u8, (try pack.run(cover_body)).ok);
+    try testing.expectEqualStrings("RIFF", cover_wav[0..4]);
+    try testing.expectEqual(@as(usize, 44 + 125 * 1920 * 6), cover_wav.len);
+    var ext: abi.Str = .{};
+    table.extras.?(pack.engine, &ext);
+    try testing.expectEqualStrings(",\"abc\":\"X:1\\nM:4/4\\nK:C\\nC4D4E4F4|\\n\"", ext.slice());
+    try testing.expectEqualSlices(u8, cover_wav, (try pack.run(cover_body)).ok);
 }
 
 const MediaPack = @import("../../sdk/testing/media_pack.zig").MediaPack(@This());

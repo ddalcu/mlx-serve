@@ -34,6 +34,7 @@ test {
     _ = @import("sdk/blocks/ssm/mamba2_decode.zig");
     _ = @import("sdk/blocks/hc/hc_decode2_test.zig");
     _ = @import("sdk/blocks/linear/qmatmul_test.zig");
+    _ = @import("sdk/blocks/linear/gemm_bf16_cuda.zig");
     _ = @import("sdk/blocks/linear/qmv_rows_test.zig");
     _ = @import("sdk/blocks/linear/verify_projection_test.zig");
     _ = @import("sdk/blocks/linear/verify_qmm_test.zig");
@@ -104,6 +105,7 @@ test {
     _ = @import("sdk/quant/bank_fit_key.zig");
     _ = @import("sdk/quant/nvfp4/modelopt_pack.zig");
     _ = @import("sdk/quant/formats.zig");
+    _ = @import("sdk/quant/params.zig");
     _ = @import("sdk/blocks/qmm/mxfp8_qmv.zig");
     _ = @import("sdk/blocks/attention/dec_attn.zig");
     _ = @import("sdk/blocks/conv/gated_conv_step.zig");
@@ -124,4 +126,5 @@ test {
     _ = @import("sdk/weights/lora.zig");
     _ = @import("sdk/weights/glp.zig");
     _ = @import("sdk/weights/load.zig");
+    _ = @import("sdk/weights/dist_cut.zig");
 }

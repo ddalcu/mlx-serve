@@ -403,7 +403,9 @@ class ServerManager: ObservableObject {
     /// conversation's own text into the log — its content can match any error
     /// needle without being the crash cause.
     nonisolated static func isRequestPreviewLine(_ line: String) -> Bool {
-        line.trimmingCharacters(in: .whitespaces).hasPrefix("> \"")
+        // Past the server's `HH:MM:SS.mmm LEVEL #id` prefix, when the line has one.
+        line.replacing(#/^\d\d:\d\d:\d\d\.\d{3} [A-Z]+ +(#\d+ )?/#, with: "")
+            .trimmingCharacters(in: .whitespaces).hasPrefix("> \"")
     }
 
     /// Whether a crashed server's log is a memory failure — either our own

@@ -11,16 +11,19 @@ const testing = std.testing;
 const reviseHotCacheBudgets = @import("../scheduler.zig").reviseHotCacheBudgets;
 const persistAtShutdown = @import("../scheduler.zig").persistAtShutdown;
 const commitSlotIfApplicable = @import("../commit.zig").commitSlotIfApplicable;
-const recordSlotCleanup = @import("../finish.zig").recordSlotCleanup;
-const releasePluginSlot = @import("../finish.zig").releasePluginSlot;
+const finish_mod = @import("../finish.zig");
+const recordSlotCleanup = finish_mod.recordSlotCleanup;
+const releasePluginSlot = finish_mod.releasePluginSlot;
 const publishHotCacheResidency = @import("../cache/budget.zig").publishHotCacheResidency;
 const doLoadOnInferenceThread = @import("../load.zig").doLoadOnInferenceThread;
 const loadErrorName = @import("../../../host/media_jobs/plugin/engine.zig").loadErrorName;
 const VisionEncodeRequest = @import("../media_encode.zig").VisionEncodeRequest;
 const EmbedRequest = @import("../media_encode.zig").EmbedRequest;
 const runVisionEncode = @import("../media_encode.zig").runVisionEncode;
+const takeOldestLocked = @import("../media_encode.zig").takeOldestLocked;
 const runEmbedRequest = @import("../media_encode.zig").runEmbedRequest;
 const Scheduler = @import("../scheduler.zig").Scheduler;
+const Transformer = @import("../transformer.zig").Transformer;
 const MAX_BATCH_GROUP = @import("../scheduler.zig").MAX_BATCH_GROUP;
 const Slot = @import("../slot.zig").Slot;
 const chatPass = @import("../step.zig").chatPass;
@@ -30,7 +33,6 @@ const runUnloadRequest = @import("load_requests.zig").runUnloadRequest;
 const LoadRequest = @import("../../../host/gpu_thread/requests.zig").LoadRequest;
 const GenRequest = @import("../../../host/gpu_thread/requests.zig").GenRequest;
 const MAX_MERGED_WEIGHT = @import("../../../host/gpu_thread/requests.zig").MAX_MERGED_WEIGHT;
-const takeMergeable = @import("../../../host/gpu_thread/requests.zig").takeMergeable;
 const UnloadRequest = @import("../../../host/gpu_thread/requests.zig").UnloadRequest;
 const CacheExportRequest = @import("../../../host/gpu_thread/requests.zig").CacheExportRequest;
 const CacheImportRequest = @import("../../../host/gpu_thread/requests.zig").CacheImportRequest;
@@ -39,6 +41,7 @@ const ThreadCtx = @import("thread.zig").ThreadCtx;
 const signalStarted = @import("thread.zig").signalStarted;
 const recordLoadError = @import("thread.zig").recordLoadError;
 const runGenRequests = @import("media_runner.zig").runGenRequests;
+const takeGenBatchLocked = @import("media_runner.zig").takeGenBatchLocked;
 
 pub fn hasWorkPendingLocked(sch: *const Scheduler) bool {
     return sch.pending.items.len > 0 or
@@ -84,6 +87,8 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
         _ = sch.registry.tryBeginLoadLocked(params.entry);
         sch.registry.mutex.unlock(sch.io);
         if (doLoadOnInferenceThread(sch, params)) |_| {
+            // A media boot bypasses both the transformer loader and runLoadRequest.
+            if (params.entry.media_plugin != null) _ = mlx.applyWiredPolicy();
             log.info("Model ready (loaded on inference thread).\n", .{});
             signalStarted(sch);
         } else |err| {
@@ -119,22 +124,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
             if (sch.unload_queue.items.len > 0) {
                 unload_req = sch.unload_queue.orderedRemove(0);
             }
-            if (sch.gen_queue.items.len > 0) {
-                gen_batch[0] = sch.gen_queue.orderedRemove(0);
-                gen_n = takeMergeable(&sch.gen_queue, &gen_batch, 1);
-                const window_us = if (gen_batch[0].merge) |m| m.window_us else 0;
-                if (window_us > 0 and gen_n < gen_batch.len) {
-                    const deadline = (std.Io.Timeout{ .duration = .{
-                        .raw = .fromMicroseconds(window_us),
-                        .clock = .awake,
-                    } }).toDeadline(sch.io);
-                    while (!sch.shutdown.load(.acquire)) {
-                        sch.queue_cond.waitTimeout(sch.io, &sch.queue_mu, deadline) catch break;
-                        gen_n = takeMergeable(&sch.gen_queue, &gen_batch, gen_n);
-                    }
-                    gen_n = takeMergeable(&sch.gen_queue, &gen_batch, gen_n);
-                }
-            }
+            gen_n = takeGenBatchLocked(sch, &gen_batch);
         }
         _ = drainSideQueues(sch);
         if (load_req) |req| runLoadRequest(sch, req);
@@ -178,14 +168,8 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
             cleanup_batch[cleanup_n] = sch.cleanup_queue.orderedRemove(0);
             cleanup_n += 1;
         }
-        while (vision_n < vision_batch.len and sch.vision_queue.items.len > 0) {
-            vision_batch[vision_n] = sch.vision_queue.orderedRemove(0);
-            vision_n += 1;
-        }
-        while (embed_n < embed_batch.len and sch.embed_queue.items.len > 0) {
-            embed_batch[embed_n] = sch.embed_queue.orderedRemove(0);
-            embed_n += 1;
-        }
+        vision_n = takeOldestLocked(VisionEncodeRequest, &sch.vision_queue, &vision_batch);
+        embed_n = takeOldestLocked(EmbedRequest, &sch.embed_queue, &embed_batch);
         while (export_n < export_batch.len and sch.cache_export_queue.items.len > 0) {
             export_batch[export_n] = sch.cache_export_queue.orderedRemove(0);
             export_n += 1;
@@ -195,7 +179,9 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
             import_n += 1;
         }
     }
-    for (cleanup_batch[0..cleanup_n]) |s| {
+    var cleanup_xfms: [MAX_BATCH_GROUP]?*const Transformer = undefined;
+    for (cleanup_batch[0..cleanup_n], 0..) |s, i| {
+        cleanup_xfms[i] = s.model.transformer;
         // Decode-phase cancel: `complete()` pulled this slot straight
         // into the cleanup queue, so it never went through finishSlot
         // and its committed KV (prompt + every emitted token) would die
@@ -223,8 +209,13 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
     }
     if (cleanup_n > 0) {
         publishHotCacheResidency(sch);
+        // Sample after `s.deinit()` so cancelling a group's final live slot drops its warm pool first.
+        var warm_ssm_pool = false;
+        for (cleanup_xfms[0..cleanup_n]) |xfm| {
+            warm_ssm_pool = warm_ssm_pool or finish_mod.keepsWarmPool(xfm);
+        }
         // finishSlot's clear ran before these slots were freed, and a decode-phase cancel never reached it.
-        _ = mlx.mlx_clear_cache();
+        if (finish_mod.returnsPoolOnCleanup(warm_ssm_pool)) _ = mlx.mlx_clear_cache();
     }
     for (vision_batch[0..vision_n]) |req| runVisionEncode(sch, req);
     for (embed_batch[0..embed_n]) |req| runEmbedRequest(sch, req);

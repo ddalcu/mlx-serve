@@ -18,6 +18,7 @@ const status = @import("../../../host/status.zig");
 const memory_ceiling = @import("../../../host/registry/memory_ceiling.zig");
 const streamed = @import("../../../sdk/weights/streamed.zig");
 const defaultKvBits = @import("../admission/bills.zig").defaultKvBits;
+const wholeFileBytes = @import("../../../sdk/weights/dist_cut.zig").wholeFileBytes;
 const testing = std.testing;
 
 /// A load whose own bill exceeds the memory cap is refused whatever else is resident.
@@ -100,7 +101,7 @@ pub fn pleTableBill(io: std.Io, config: *const model_mod.ModelConfig, model_byte
     return bytes;
 }
 
-/// Sum of `*.safetensors` bytes in `model_dir` — the MLX weight footprint used
+/// Whole-pack `*.safetensors` bytes in `model_dir` — the MLX weight footprint used
 /// by the load pre-flight. Returns 0 if the dir can't be read (treated as
 /// "unknown" by the caller, which then skips the check). Symlinked weights
 /// count (statFile follows links) — an HF hub-cache snapshot is ALL symlinks.
@@ -118,16 +119,13 @@ pub fn modelDiskBytes(io: std.Io, model_dir: []const u8) u64 {
         if (entry.kind != .file and entry.kind != .sym_link) continue;
         if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
         if (referenced) |r| if (!r.contains(entry.name)) continue;
-        const st = dir.statFile(io, entry.name, .{}) catch continue;
-        if (st.kind != .file) continue;
-        total += @intCast(st.size);
+        total +|= wholeFileBytes(io, dir, entry.name);
     }
     if (referenced) |r| {
         var kit = r.keyIterator();
         while (kit.next()) |name| {
             if (std.mem.indexOfScalar(u8, name.*, '/') == null or std.mem.indexOf(u8, name.*, "..") != null) continue;
-            const st = dir.statFile(io, name.*, .{}) catch continue;
-            if (st.kind == .file) total += @intCast(st.size);
+            total +|= wholeFileBytes(io, dir, name.*);
         }
     }
     return total;
@@ -243,10 +241,19 @@ pub fn declineAccel(allocator: std.mem.Allocator, io: std.Io, model_dir: []const
     return lean;
 }
 
-pub fn residentGateBytes(validated: ?u64, discovered: ?u64, mlx_text: bool) ?u64 {
-    if (!mlx_text) return discovered;
-    if (validated) |bytes| if (bytes > 0) return bytes;
-    return discovered orelse 0;
+/// What a cold load's eviction gate bills: an MLX text pack its validated weights, an engine beside MLX nothing (it
+/// bills its own load when it opens, `loadOutside`), anything else its size on disk.
+pub const GateBill = enum { mlx_text, engine, disk };
+
+pub fn residentGateBytes(validated: ?u64, discovered: ?u64, bill: GateBill) ?u64 {
+    switch (bill) {
+        .disk => return discovered,
+        .engine => return 0,
+        .mlx_text => {
+            if (validated) |bytes| if (bytes > 0) return bytes;
+            return discovered orelse 0;
+        },
+    }
 }
 
 pub fn committedTextBytes(model_bytes: u64, config: *const model_mod.ModelConfig) u64 {
@@ -351,8 +358,7 @@ pub fn mtpSidecarDiskBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: 
     var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return 0;
     defer dir.close(io);
     const rel = mtp_mod.resolveMtpSidecarInDir(io, allocator, dir) orelse return 0;
-    const st = dir.statFile(io, rel, .{}) catch return 0;
-    return @intCast(st.size);
+    return wholeFileBytes(io, dir, rel);
 }
 
 /// The coarse shortlist head an MTP bind builds from the trunk head (`mtp.buildRerankCoarse`, or the draft-only head
@@ -440,6 +446,34 @@ test "pleTableBill: the GPU arm bills the n-gram table, embedded shards included
     try std.testing.expectEqual(@as(u64, 0), pleTableBill(io, &config, 0));
 }
 
+test "residentModelDiskBytes: whole and pre-cut packs cost the same on either tensor rank" {
+    const writeTestPack = @import("../../../sdk/weights/dist_cut.zig").writeTestPack;
+    const io = testing.io;
+    const a = testing.allocator;
+    const config: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .num_hidden_layers = 1 };
+    inline for (.{ "mtp.safetensors", "mtp/weights.safetensors" }) |file| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(io, "mtp");
+        var path: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = path[0..try tmp.dir.realPath(io, &path)];
+        const pair: GroupShare = .{
+            .group = .{ .io = io, .allocator = a, .mode = .tensor, .model = dir, .split = null },
+            .avail = &.{ 100, 100 },
+        };
+        try tmp.dir.writeFile(io, .{
+            .sub_path = "model.safetensors.index.json",
+            .data = "{\"weight_map\":{\"mtp.fc.weight\":\"" ++ file ++ "\",\"mtp.0.attn.attn_sink\":\"" ++ file ++ "\"}}",
+        });
+        for ([_]?u32{ null, 0, 1 }) |rank| {
+            const whole = try writeTestPack(tmp.dir, file, rank, 4);
+            try testing.expectEqual(whole, try residentModelDiskBytes(a, io, dir, &config));
+            try testing.expectEqual(whole / 2 + whole / 10, try residentModelDiskBytesCore(a, io, dir, &config, null, pair));
+            try testing.expectEqual(whole, mtpSidecarDiskBytes(io, a, dir, true));
+        }
+    }
+}
+
 test "residentModelDiskBytes: a ModelOpt pack is billed its decoded expert banks" {
     const a = std.testing.allocator;
     const io = std.testing.io;
@@ -459,13 +493,18 @@ test "residentModelDiskBytes: a ModelOpt pack is billed its decoded expert banks
 
 test "GGUF and unavailable media peak retain discovery bytes at the eviction gate" {
     const GB: u64 = 1024 * 1024 * 1024;
-    try std.testing.expectEqual(@as(?u64, 100 * GB), residentGateBytes(null, 100 * GB, false));
-    try std.testing.expectEqual(110 * GB, gateEstimateBytes(0, residentGateBytes(null, 100 * GB, false), 48, 2560));
-    try std.testing.expectEqual(24 * GB, gateEstimateBytes(24 * GB, residentGateBytes(null, 100 * GB, false), 0, 0));
-    try std.testing.expectEqual(@as(?u64, 70 * GB), residentGateBytes(70 * GB, 100 * GB, true));
-    try std.testing.expectEqual(@as(?u64, 100 * GB), residentGateBytes(0, 100 * GB, true));
-    try std.testing.expectEqual(@as(?u64, 0), residentGateBytes(0, null, true));
-    try std.testing.expectEqual(@as(?u64, 0), residentGateBytes(null, 0, false));
+    try std.testing.expectEqual(@as(?u64, 100 * GB), residentGateBytes(null, 100 * GB, .disk));
+    try std.testing.expectEqual(110 * GB, gateEstimateBytes(0, residentGateBytes(null, 100 * GB, .disk), 48, 2560));
+    try std.testing.expectEqual(24 * GB, gateEstimateBytes(24 * GB, residentGateBytes(null, 100 * GB, .disk), 0, 0));
+    try std.testing.expectEqual(@as(?u64, 70 * GB), residentGateBytes(70 * GB, 100 * GB, .mlx_text));
+    try std.testing.expectEqual(@as(?u64, 100 * GB), residentGateBytes(0, 100 * GB, .mlx_text));
+    try std.testing.expectEqual(@as(?u64, 0), residentGateBytes(0, null, .mlx_text));
+    try std.testing.expectEqual(@as(?u64, 0), residentGateBytes(null, 0, .disk));
+}
+
+test "an engine beside MLX is not billed its pack's disk size at the eviction gate" {
+    const GB: u64 = 1024 * 1024 * 1024;
+    try std.testing.expectEqual(@as(?u64, 0), residentGateBytes(null, 373 * GB, .engine));
 }
 
 test "a text pack's gate margin stops growing with its weights" {

@@ -26,6 +26,7 @@ pub const Api = struct {
     // ── the GPU thread
     start: *const fn (std.mem.Allocator, std.Io, *const params.LoadParams, u32, *?*Scheduler) Err,
     stop: *const fn (*Scheduler) void,
+    stop_inference: *const fn (*Scheduler) void,
     cancel_all: *const fn (*Scheduler) void,
     has_company: *const fn (*Scheduler) bool,
     // ── requests
@@ -110,7 +111,7 @@ pub const Offline = struct {
 };
 
 /// What discovery reads of a served pack: the stub parse's shell and caps.
-pub const PluginStub = struct { shell: abi_plugin.Shell, caps: abi_plugin.Caps, speaks: bool = false };
+pub const PluginStub = struct { shell: abi_plugin.Shell, caps: abi_plugin.Caps, speaks: bool = false, thinking_default: abi_plugin.ThinkingDefault = .unset };
 
 /// What the host reads about a loaded MLX model.
 pub const Facts = struct {
@@ -377,7 +378,12 @@ pub const Running = struct {
         const stream = try Stream.create(sch.allocator, sch.io);
         errdefer stream.release();
         var q = p;
-        q.sink = stream.sink();
+        q.sink = stream.sink(if (sch.metrics) |m| &m.generation_tokens_decoded_total else null);
+        if (q.return_progress) {
+            // Wire the request's flag to its embedded cell; the engine publishes
+            // through the slot's pointer copy.
+            q.progress = &stream.prefill_cell;
+        }
         stream.prompt_len = (p.full_prompt orelse p.prompt_ids).len;
         stream.engineHolds();
         var out: ?*Slot = null;
