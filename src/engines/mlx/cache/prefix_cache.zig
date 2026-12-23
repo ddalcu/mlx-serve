@@ -254,6 +254,8 @@ pub const ModuleBinding = struct {
     xfm: *const transformer_mod.Transformer,
     aux: plugin_driver.AuxBinding,
     peer: ?*@import("../cluster/distributed.zig").Peer = null,
+    /// The live slot a commit's snapshot is of, for the other ranks to take theirs from.
+    slot: u32 = 0,
     /// What the request changes about the model's state (a directional ablation's key; 0 = nothing): folded into every
     /// prefix key it stores and looks up (`variantKey`), so an entry is restored only by a request of the same variant.
     variant: u64 = 0,
@@ -2148,7 +2150,7 @@ pub const HotPrefixCache = struct {
             if (!ModuleBinding.same(payload.binding, binding)) return 0;
             const had_error = mlx.errorPending();
             if (!plugin_driver.auxRestoreAt(binding.xfm, slot, payload.snapshot, payload.n).isOk() or
-                (binding.peer != null and (mlx.errorPending() or !tensor_prefix.restore(binding.peer.?, payload.mirror_id, payload.n))))
+                (binding.peer != null and (mlx.errorPending() or !tensor_prefix.restore(binding.peer.?, slot, payload.mirror_id, payload.n))))
             {
                 mlx.dropLatchedErrorUnless(had_error);
                 self.evictAt(i, "module restore failed");
@@ -2875,7 +2877,7 @@ pub const HotPrefixCache = struct {
             if (tail_from != 0 or media.len != 0 or binding.variant != 0 or self.disk != null or info.size < @sizeOf(plugin_abi.AuxSnapshotInfo)) return .declined;
             var key: u64 = 0;
             if (!plugin_driver.auxPrefixKey(binding.xfm, ids, null, &key).isOk() or key != prefix_key or mlx.errorPending()) return .declined;
-            mirror_id = try tensor_prefix.store(p, ids.len, key, &aux_bytes) orelse return .declined;
+            mirror_id = try tensor_prefix.store(p, binding.slot, ids.len, key, &aux_bytes) orelse return .declined;
         }
         defer if (!retained and mirror_id != 0) tensor_prefix.drop(binding.peer.?, mirror_id);
         if (aux_bytes > std.math.maxInt(u64) - self.current_kv_bytes) return .declined;

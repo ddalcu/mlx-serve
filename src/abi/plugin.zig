@@ -1455,16 +1455,18 @@ pub const DistOps = extern struct {
 /// the group size and set both `Caps.batches_decode` and `Caps.tensor_batched` on every rank. Streamed weights stay
 /// single-flight. For plugin-owned decode state also declare `Caps.slot_state` and implement `ModelTable.release_slot`.
 ///
-/// Rank zero admits up to `--max-concurrent` requests (one with `--no-batched-decode`). Each starts at position zero.
+/// Rank zero admits up to `--max-concurrent` requests (one with `--no-batched-decode`). Each starts at position zero
+/// unless every rank restored its prompt.
 /// The host calls `ModelTable.forward` on every rank with the same mode, tokens, slots and positions. It can switch
 /// between singletons and batches. Follow `Forward.slots` order and use `LoadCtx.dist` for matching collectives.
 /// Return logits or a hidden result that depends on the last collective so the host can evaluate it before the next
-/// step. This protocol covers plain text prefill and decode. Prompt resume and speculative verification stay off.
+/// step. This protocol covers plain text prefill and decode. `resume_prompt` and speculative verification stay off.
 ///
-/// A group without batched slots can cache complete text prompts in RAM when every rank sets `Caps.owns_decode_state`
-/// and `Caps.prefix_cache`, provides `release_slot` and enables `CacheHooks.aux`. Each rank keeps its snapshot at
-/// `prompt.len - 1` across slot releases. IDs and prefix keys must agree. Hooks run locally without collectives. A
-/// refused restore or prompt setup restarts every rank at zero. Slot numbers are local to each rank.
+/// Tensor ranks can cache complete text prompts in RAM when every rank sets `Caps.owns_decode_state` and
+/// `Caps.prefix_cache`, provides `release_slot` and enables `CacheHooks.aux`, with or without `Caps.tensor_batched`.
+/// Each rank keeps its snapshot at `prompt.len - 1` across slot releases. IDs and prefix keys must agree. Hooks run
+/// locally without collectives and name one slot, by the same number on every rank: the other live slots keep their
+/// state. A refused restore, or a refused prompt setup after one, restarts that slot at zero on every rank.
 pub const DistHooks = extern struct {
     /// The smallest table the loader admits: `size`, `plan`, and `serve`. Trailing capability predicates
     /// (`supports_tensor`, `supports_pipeline`) default to false / true respectively on older structs.
