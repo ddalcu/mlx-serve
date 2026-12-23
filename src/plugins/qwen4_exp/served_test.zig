@@ -1511,10 +1511,12 @@ test "qwen4_exp served: --lora refuses a module it does not serve, a shape that 
     defer qwen4.table.free_parsed(&parsed);
     lora.setLaunch(dir, .{ .path = adapter_dir }, &.{});
 
-    const cases = [_]struct { t: Target, tp_size: u32 = 1, want: ?[]const u8 }{
+    const half: abi.LayerSpan = .{ .first = 0, .count = 2 };
+    const cases = [_]struct { t: Target, tp_size: u32 = 1, span: ?*const abi.LayerSpan = null, want: ?[]const u8 }{
         .{ .t = attn_targets[0], .want = null },
         .{ .t = .{ .module = "lm_head", .in = 64, .out = 128 }, .tp_size = 2, .want = null },
         .{ .t = attn_targets[0], .tp_size = 2, .want = "LoraOnPair" },
+        .{ .t = attn_targets[0], .span = &half, .want = "LoraOnPair" },
         .{ .t = .{ .module = attn_targets[0].module, .in = 64, .out = 128 }, .want = "LoraShape" },
         // Layer 0 is a GDN layer.
         .{ .t = .{ .module = "model.layers.0.self_attn.q_proj", .in = 64, .out = 256 }, .want = "LoraUnmatched" },
@@ -1531,6 +1533,7 @@ test "qwen4_exp served: --lora refuses a module it does not serve, a shape that 
             .stream = .{ .ctx = mlx.gpuStream().ctx },
             .tp_rank = 0,
             .tp_size = c.tp_size,
+            .span = c.span,
         };
         var why: abi.Verdict = .{};
         const loaded = qwen4.table.load(&ctx, &why);

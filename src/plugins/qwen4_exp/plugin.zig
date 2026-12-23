@@ -271,7 +271,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     const armed = glp_stack.launchFor(ctx.model_dir.slice());
     defer if (armed) |a| glp_stack.releaseVector(a.vector);
     const stream_setting = streamed.Setting.parse(ctx.settings_json.slice());
-    var split = ctx.tp_size > 1 or ctx.distOps() != null;
+    var split = ctx.span != null or ctx.tp_size > 1 or ctx.distOps() != null;
     if (taken != null) if (try distributed.planFor(ctx.model_dir.slice(), &m.cfg)) |part| {
         split = true;
         // Each Mac of a pair loads under its own launch: a vector armed here would steer this Mac's part alone.
@@ -292,7 +292,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     if (taken != null and ctx.tp_size > 1) try m.cfg.applyShard(.{ .rank = ctx.tp_rank, .size = ctx.tp_size });
     model.resolveWeightPrefix(&m.cfg, &m.weights);
     if (stream_setting) |st| if (m.cfg.num_experts > 0) {
-        if (split) {
+        if (ctx.tp_size > 1 or ctx.distOps() != null) {
             log.err("[qwen4] stream_experts is not served on a tensor split\n", .{});
             return error.Qwen4PairStreamedExperts;
         }
