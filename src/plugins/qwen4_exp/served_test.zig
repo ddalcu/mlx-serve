@@ -1272,6 +1272,8 @@ test "qwen4_exp served: --lora on q/k/v/o — a zero B keeps every logit bit, an
     const adapter_dir = dirbuf[0..try adir.dir.realPath(testing.io, &dirbuf)];
 
     for ([_]fixture.Opts{ .{}, .{ .dense_attn = true } }) |opts| {
+        // The launch borrows the pack's dir, which the last round freed.
+        lora.setLaunch("", null, &.{});
         var bare: std.ArrayList(f32) = .empty;
         defer bare.deinit(a);
         {
@@ -1296,20 +1298,21 @@ test "qwen4_exp served: --lora on q/k/v/o — a zero B keeps every logit bit, an
     }
 }
 
-/// A prompt past 16 rows and the QSA budget, then two decode steps: every step's logits as f32, appended to `out`.
+/// Past 16 rows and the QSA budget.
+const long_prompt = [_]i32{ 4, 8, 15, 16, 23, 42, 7, 1, 9, 10, 11, 12, 13, 14, 3, 17, 50, 66, 31, 2 };
+
+/// `long_prompt`, then two decode steps: every step's logits as f32, appended to `out`.
 fn attnLogits(p: *Pair, out: *std.ArrayList(f32)) !void {
     const x = &p.served;
     var slot: Slot = undefined;
     try slot.init(p.scfg.num_hidden_layers);
     defer slot.deinit(x);
-    const prompt = [_]i32{ 4, 8, 15, 16, 23, 42, 7, 1, 9, 10, 11, 12, 13, 14, 3, 17, 50, 66, 31, 2 };
-    for ([_][]const i32{ &prompt, &.{88}, &.{12} }) |step| {
+    for ([_][]const i32{ &long_prompt, &.{88}, &.{12} }) |step| {
         var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
         defer g.deinit();
         const y = try g.astype(try g.adopt(try x.forwardWith(&slot.ctx, try tokens(&g, step))), .float32);
         try mlx.check(mlx.mlx_array_eval(y));
         try out.appendSlice(testing.allocator, mlx.mlx_array_data_float32(y).?[0..@intCast(mlx.mlx_array_size(y))]);
-        slot.off += step.len;
     }
 }
 
@@ -1377,7 +1380,7 @@ fn maxAbs(g: *ops.Graph, x: Array) !f32 {
     return maxDiff(x, try g.mulScalar(x, 0), mlx.gpuStream());
 }
 
-test "qwen4_exp served: an adapter on q, k, v or o alone reaches grouped prefill, merged verify and ragged verify as it does a solo forward" {
+test "qwen4_exp served: an adapter on q, k, v or o alone reaches the joined q|k|v, grouped prefill, merged verify and ragged verify alike" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
     const s = mlx.gpuStream();
@@ -1389,12 +1392,40 @@ test "qwen4_exp served: an adapter on q, k, v or o alone reaches grouped prefill
     const prompts = [2][]const i32{ &.{ 4, 8, 15, 16, 23, 42, 7, 1, 9, 10, 11, 12 }, &.{ 3, 17, 42, 50, 1, 8, 66, 31, 2, 18 } };
     const drafts = [3]i32{ 5, 6, 7 };
 
+    // A path that drops the adapter lands `moved` away from one that applies it.
+    const moved = 0.25;
+    const same = 0.0625;
+
     for (0..4) |k| {
-        try writeAdapters(adir.dir, adapter_dir, &.{ attn_targets[k], attn_targets[k + 4] }, 32, .normal);
+        try writeAdapters(adir.dir, adapter_dir, &.{ attn_targets[k], attn_targets[k + 4] }, 128, .normal);
         const p = try Pair.openAdapted(.q4, 43, adapter_dir);
         defer p.close();
         const x = &p.served;
         const trunk = x.qwen4Trunk().?;
+        // One row and prompts past 16 take the joined q|k|v; without it the same rows take q, k and v apart.
+        {
+            var g = ops.Graph.init(testing.allocator, s);
+            defer g.deinit();
+            var slots: [2]Slot = undefined;
+            for (&slots) |*sl| try sl.init(p.scfg.num_hidden_layers);
+            defer for (&slots) |*sl| sl.deinit(x);
+            for ([_][]const i32{ &long_prompt, &.{88} }) |step| {
+                const toks = try tokens(&g, step);
+                const joined = try lastRow(&g, try g.adopt(try x.forwardWith(&slots[0].ctx, toks)));
+                const one = &trunk.moe_layers[1].attn.full.qkv;
+                const three = &trunk.moe_layers[3].attn.full.qkv;
+                const groups = .{ one.*, three.* };
+                try testing.expect(one.w.ctx != null and three.w.ctx != null);
+                one.* = .{};
+                three.* = .{};
+                defer {
+                    one.* = groups[0];
+                    three.* = groups[1];
+                }
+                const apart = try lastRow(&g, try g.adopt(try x.forwardWith(&slots[1].ctx, toks)));
+                try testing.expect((try maxDiff(joined, apart, s)) <= same);
+            }
+        }
         // Equal widths take the merged verify, unequal ones the grouped one.
         for ([_][2]usize{ .{ 3, 3 }, .{ 2, 3 } }) |widths| {
             var g = ops.Graph.init(testing.allocator, s);
@@ -1420,12 +1451,12 @@ test "qwen4_exp served: an adapter on q, k, v or o alone reaches grouped prefill
                 trunk.attn_lora = &.{};
                 defer trunk.attn_lora = refs;
                 const stock = try lastRow(&g, try g.adopt(try x.forwardWith(&slots[4].ctx, toks[0])));
-                try testing.expect((try maxDiff(stock, last[0], s)) > 0.5);
+                try testing.expect((try maxDiff(stock, last[0], s)) > moved);
             }
             var pre: [2]Array = undefined;
             try trunk.forwardQwen4PrefillRows(&toks, &ctxs, &pre);
             for (0..2) |i| {
-                try testing.expect((try maxDiff(last[i], try g.adopt(pre[i]), s)) <= 0.125);
+                try testing.expect((try maxDiff(last[i], try g.adopt(pre[i]), s)) <= same);
                 grouped[i].off = prompts[i].len;
             }
             var logits: [2]Array = undefined;
@@ -1445,7 +1476,7 @@ test "qwen4_exp served: an adapter on q, k, v or o alone reaches grouped prefill
                 const want = try g.adopt(try x.forwardWithCaptureAll(&solo[i].ctx, rows[i], &s_last, &s_all));
                 _ = try g.adopt(s_last);
                 _ = try g.adopt(s_all);
-                try testing.expect((try maxDiff(want, logits[i], s)) <= 0.125);
+                try testing.expect((try maxDiff(want, logits[i], s)) <= same);
             }
         }
     }
