@@ -616,6 +616,30 @@ fn gdnConv(o: *Ops, cur: A, bnd: A, bnd_valid: A, w: A) !A {
     return acc.?;
 }
 
+/// Readonly GDN contraction in the reference's shape (`bhk,hvk->bhv`, one
+/// request at a time). The 4-D batched form (`cqhk,chvk->cqhv`) lowers to a
+/// different contraction order in MLX and drifts ~1 ULP from the reference,
+/// which the GDN norm's rsqrt then amplifies.
+fn gdnReadonlyEinsum(o: *Ops, q_f: A, Sb: A, c: c_int) !A {
+    const nc: usize = @intCast(c);
+    if (nc == 1) {
+        const q3 = try o.reshape(q_f, &[3]c_int{ 7, 32, 128 });
+        const s3 = try o.reshape(Sb, &[3]c_int{ 32, 128, 128 });
+        const out = try o.einsum("bhk,hvk->bhv", &[_]A{ q3, s3 });
+        return o.reshape(out, &[4]c_int{ 1, 7, 32, 128 });
+    }
+    if (nc > 8) return error.Unsupported;
+    var rows: [8]A = undefined;
+    for (0..nc) |r| {
+        const q1 = try o.sliceAxis(q_f, 0, @intCast(r), @intCast(r + 1)); // [1,7,32,128]
+        const s1 = try o.sliceAxis(Sb, 0, @intCast(r), @intCast(r + 1)); // [1,32,128,128]
+        const q3 = try o.reshape(q1, &[3]c_int{ 7, 32, 128 });
+        const s3 = try o.reshape(s1, &[3]c_int{ 32, 128, 128 });
+        rows[r] = try o.einsum("bhk,hvk->bhv", &[_]A{ q3, s3 }); // [7,32,128]
+    }
+    return o.stack(rows[0..nc], 0); // [c,7,32,128]
+}
+
 /// repeat each of the 16 key heads twice -> 32 value heads (`hv = hk*2 + r`).
 fn repeatHeads(o: *Ops, x: A, c: c_int) !A {
     const y = try o.reshape(x, &[5]c_int{ c, 7, 16, 1, 128 });
@@ -659,7 +683,7 @@ fn gdnReader(
         const q = try repeatHeads(o, ql, c);
         const q_f = try o.astype(try o.astype(q, .bfloat16), .float32);
         const Sb = try o.astype(try o.astype(Sf, .bfloat16), .float32);
-        out = try o.mulConst(try o.einsum("cqhk,chvk->cqhv", &[_]A{ q_f, Sb }), 0.08838834764831845);
+        out = try o.mulConst(try gdnReadonlyEinsum(o, q_f, Sb, c), 0.08838834764831845);
     } else {
         const kv = try o.lin(hn_conv, gp.wkv); // [c,7,6144]
         const a = try o.astype(try o.lin(hn_conv, gp.wa), .float32); // [c,7,32]
@@ -727,7 +751,7 @@ fn gdnReader(
         const qk_mat = try o.mul(qkT, try o.add(pd, eyeB));
         const intra = try o.matmul(qk_mat, delta);
         const ot = try o.add(
-            try o.mulConst(try o.mul(r_q, ecg), 0.08838834764831845),
+            try o.mul(try o.mulConst(r_q, 0.08838834764831845), ecg),
             intra,
         );
         out = try o.transpose(ot, &[4]c_int{ 0, 2, 1, 3 }); // [c,7,32,128]
@@ -1064,7 +1088,7 @@ pub fn draftTrace(a: std.mem.Allocator, s: S, p: *const Pack, inp: Inputs, tr: ?
             const hf = try o.astype(h, .float32);
             const hsq = try o.meanAxis(try o.square(hf), -1, true);
             const rmsv = try o.sqrt(try o.maxWithConst(hsq, 1e-30));
-            const dh = try o.mulConst(try o.mul(rmsv, wproj), hv.write_scale);
+            const dh = try o.mul(try o.mulConst(rmsv, hv.write_scale), wproj);
             h = try o.astype(try o.add(hf, dh), .bfloat16);
             h = try o.where(v_b3, try o.astype(try o.add(h, cd[li + 1]), .bfloat16), h);
             hn = try o.rmsNorm(h, p.layers[li + 1].in_norm, EPS);
@@ -1137,12 +1161,31 @@ pub fn draftTrace(a: std.mem.Allocator, s: S, p: *const Pack, inp: Inputs, tr: ?
             const n: usize = si + 1;
             const kk = try o.stack(ks[0..n], 1); // [c,n,16,128]
             const vv = try o.stack(vs_arr[0..n], 1);
-            const sc0 = try o.mulConst(try o.einsum("chd,cjhd->chj", &[_]A{ q, kk }), 0.08838834764831845);
             var alf = try o.sliceAxis(p.tail_alibi, 1, s_i, s_i + 1); // [16,1,7]
             alf = try o.sliceAxis(alf, 2, 0, @intCast(n)); // [16,1,n]
-            alf = try o.reshape(alf, &[3]c_int{ 1, 16, @intCast(n) });
-            const pr = try o.softmax(try o.add(sc0, alf), 2);
-            const aoh = try o.einsum("chj,cjhd->chd", &[_]A{ pr, vv }); // [c,16,128]
+            alf = try o.reshape(alf, &[2]c_int{ 16, @intCast(n) }); // [16,n]
+            // Reference shape: `hd,hjd->hj` then `hj,hjd->hd` per request.
+            var ao_rows: [8]A = undefined;
+            const nc: usize = @intCast(c);
+            if (nc > 8) return error.Unsupported;
+            for (0..nc) |r| {
+                const q1 = try o.reshape(try o.sliceAxis(q, 0, @intCast(r), @intCast(r + 1)), &[2]c_int{ 16, 128 });
+                const k1 = try o.transpose(
+                    try o.reshape(try o.sliceAxis(kk, 0, @intCast(r), @intCast(r + 1)), &[3]c_int{ @intCast(n), 16, 128 }),
+                    &[3]c_int{ 1, 0, 2 },
+                ); // [16,n,128]
+                const v1 = try o.transpose(
+                    try o.reshape(try o.sliceAxis(vv, 0, @intCast(r), @intCast(r + 1)), &[3]c_int{ @intCast(n), 16, 128 }),
+                    &[3]c_int{ 1, 0, 2 },
+                );
+                const sc = try o.mulConst(try o.einsum("hd,hjd->hj", &[_]A{ q1, k1 }), 0.08838834764831845);
+                const pr = try o.softmax(try o.add(sc, alf), 1);
+                ao_rows[r] = try o.einsum("hj,hjd->hd", &[_]A{ pr, v1 }); // [16,128]
+            }
+            const aoh = if (nc == 1)
+                try o.reshape(ao_rows[0], &[3]c_int{ 1, 16, 128 })
+            else
+                try o.stack(ao_rows[0..nc], 0); // [c,16,128]
             ao = try o.astype(try o.reshape(aoh, &[2]c_int{ c, H }), .bfloat16);
         }
         const x = try o.astype(try o.add(m2, try o.lin(ao, p.tail_pfx_o)), .bfloat16);
@@ -1316,13 +1359,21 @@ test "dspine2 graph: draft matches the dspine2-mlx reference case" {
             const ref_c = w.get(try std.fmt.bufPrint(&b0, "ref_cand.{d}", .{si})).?;
             try mlx.check(mlx.mlx_array_eval(ref_c));
             const cr = mlx.mlx_array_data_int32(ref_c) orelse return error.MlxArrayDataNull;
+            // `argpartition` returns an unsorted top-k (its order is an implementation
+            // detail), so compare the shortlist as a set: sort both rows first.
             var mism: usize = 0;
+            var a_buf: [K_CAND]i32 = undefined;
+            var b_buf: [K_CAND]i32 = undefined;
             for (0..@as(usize, @intCast(c))) |r| {
+                @memcpy(a_buf[0..], cg[(r * 7 + si) * K_CAND ..][0..K_CAND]);
+                @memcpy(b_buf[0..], cr[r * K_CAND ..][0..K_CAND]);
+                std.mem.sort(i32, &a_buf, {}, std.sort.asc(i32));
+                std.mem.sort(i32, &b_buf, {}, std.sort.asc(i32));
                 for (0..K_CAND) |k| {
-                    if (cg[(r * 7 + si) * K_CAND + k] != cr[r * K_CAND + k]) mism += 1;
+                    if (a_buf[k] != b_buf[k]) mism += 1;
                 }
             }
-            std.debug.print("cand step {d} mismatches: {d}\n", .{ si, mism });
+            std.debug.print("cand step {d} set mismatches: {d}\n", .{ si, mism });
         }
     }
 
