@@ -2245,6 +2245,10 @@ fn prefillLogits(a: std.mem.Allocator, model: *anyopaque, nblocks: u32, tokens: 
 }
 
 fn stepOutputs(a: std.mem.Allocator, model: *anyopaque, nblocks: u32, mode: abi.Mode, tokens: []const u32, hidden: ?*[]f32) ![]f32 {
+    return stepOutputsWith(a, model, nblocks, mode, tokens, .{}, hidden);
+}
+
+fn stepOutputsWith(a: std.mem.Allocator, model: *anyopaque, nblocks: u32, mode: abi.Mode, tokens: []const u32, media: Array, hidden: ?*[]f32) ![]f32 {
     var c = try test_cache.TestCache.init(a, nblocks);
     defer c.deinit();
     var out: abi.ForwardOut = .{};
@@ -2257,6 +2261,7 @@ fn stepOutputs(a: std.mem.Allocator, model: *anyopaque, nblocks: u32, mode: abi.
         .slots = .of(&.{1}),
         .positions = .of(&.{0}),
         .caches = .of(&.{c.handle()}),
+        .media = .{ .ctx = media.ctx },
         .cache_ops = &test_cache.ops,
     }, &out).isOk());
     if (hidden) |dst| dst.* = try conformance.consumeF32(a, out.hidden);
@@ -3056,6 +3061,24 @@ fn tensorLoad(pack: *const conformance.Loaded, ops: *const abi.DistOps, fused: ?
     var res = Resident.adopt(try loadWeightsOpt(testing.io, testing.allocator, pack.staged.path, .{}));
     defer res.deinit();
     if (fused) |key| try res.weights.put(key, mlx.mlx_array_new_int(1));
+    if (config.of(&pack.parsed).vision) |v| {
+        const d: c_int = @intCast(v.hidden_size);
+        const h: c_int = @intCast(config.of(&pack.parsed).hidden_size);
+        const Key = struct { []const u8, []const c_int };
+        for ([_]Key{
+            .{ "vision_encoder.patch_conv.weight", &.{ d, 3, 1, 1 } },
+            .{ "vision_encoder.ln_pre.weight", &.{d} },
+            .{ "pre_mm_projector_norm.weight", &.{d} },
+            .{ "patch_merger.merging_layer.weight", &.{ d, 4 * d } },
+            .{ "vision_language_adapter.w_in.weight", &.{ h, d } },
+            .{ "vision_language_adapter.w_out.weight", &.{ h, h } },
+        }) |key| {
+            var x = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_ones(&x, key[1].ptr, key[1].len, .float32, pack.stream));
+            try res.weights.put(key[0], x);
+        }
+    }
     var ctx: abi.LoadCtx = .{ .model_dir = .of(pack.staged.path), .dir = &pack.staged.dir, .parsed = &pack.parsed, .stream_kind = .cpu };
     ctx.stream.ctx = pack.stream.ctx;
     ctx.weights = &res.source();
@@ -3150,16 +3173,20 @@ fn expectTensorSlices(comptime format: plugin_mod.FixtureFormat) !void {
 }
 
 fn tensorStep(a: std.mem.Allocator, pack: *const conformance.Loaded, comptime n: u32, comptime ids: []const u32) ![2][]f32 {
+    return tensorStepWith(a, pack, n, ids, .{});
+}
+
+fn tensorStepWith(a: std.mem.Allocator, pack: *const conformance.Loaded, comptime n: u32, comptime ids: []const u32, media: Array) ![2][]f32 {
     try testing.expect(plugin_mod.table.dist != null);
     const Step = struct {
-        fn run(group: *MockGroup, rank: u32, model: *plugin_mod.Model, alloc: std.mem.Allocator, result: *[2][]f32) void {
+        fn run(group: *MockGroup, rank: u32, model: *plugin_mod.Model, alloc: std.mem.Allocator, rows: Array, result: *[2][]f32) void {
             if (!group.enter(rank)) return;
             defer group.leave(rank);
             const saved = model.s;
             model.s = mlx.mlx_default_cpu_stream_new();
             defer model.s = saved;
             defer _ = mlx.mlx_stream_free(model.s);
-            result[0] = stepOutputs(alloc, model, model.cfg.num_blocks, if (ids.len == 1) .decode else .prefill, ids, &result[1]) catch return group.abort();
+            result[0] = stepOutputsWith(alloc, model, model.cfg.num_blocks, if (ids.len == 1) .decode else .prefill, ids, rows, &result[1]) catch return group.abort();
         }
     };
     var group: MockGroup = undefined;
@@ -3173,7 +3200,7 @@ fn tensorStep(a: std.mem.Allocator, pack: *const conformance.Loaded, comptime n:
     var outputs: [n][2][]f32 = undefined;
     var threads: [n]std.Thread = undefined;
     for (models, 0..) |m, r| {
-        threads[r] = std.Thread.spawn(.{}, Step.run, .{ &group, @as(u32, @intCast(r)), m.?, a, &outputs[r] }) catch |err| {
+        threads[r] = std.Thread.spawn(.{}, Step.run, .{ &group, @as(u32, @intCast(r)), m.?, a, media, &outputs[r] }) catch |err| {
             group.abort();
             for (threads[0..r]) |th| th.join();
             return err;
@@ -3201,6 +3228,41 @@ test "nemochonk tensor: four ranks agree bit for bit and match one device" {
         const stats = try cosineAndMaxDiff(first, whole);
         try testing.expect(stats.max_diff <= 1e-4 and stats.rel_l2 <= 1e-6);
     }
+}
+
+test "nemochonk tensor: rank zero alone loads the image tower, and image rows give every rank one device's output" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try tensorPack(a, .mxfp4);
+    defer pack.close();
+    const ids = &[_]u32{ 3, 10, 10, 42, 9 };
+    const vision: config.VisionConfig = .{ .hidden_size = 4, .num_hidden_layers = 0, .num_attention_heads = 1, .patch_size = 1 };
+    const whole: *plugin_mod.Model = @ptrCast(@alignCast(pack.model));
+    whole.cfg.vision = vision;
+    @constCast(config.of(&pack.parsed)).vision = vision;
+
+    var group: MockGroup = undefined;
+    group.init(2, pack.stream);
+    defer group.deinit();
+    for (0..2) |r| {
+        const m = try tensorLoad(&pack, &group.distOps(@intCast(r)), null);
+        defer plugin_mod.table.unload(m);
+        try testing.expectEqual(r == 0, m.vision != null);
+    }
+
+    var values: [2 * 64]f32 = undefined;
+    for (&values, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 7)) * 0.2 - 0.5;
+    const rows = mlx.mlx_array_new_data(&values, &.{ 1, 2, 64 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(rows);
+    var want: [2][]f32 = undefined;
+    want[0] = try stepOutputsWith(a, whole, whole.cfg.num_blocks, .prefill, ids, rows, &want[1]);
+    inline for (.{ 2, 4 }) |n| for (try tensorStepWith(a, &pack, n, ids, rows), want) |first, one| {
+        const stats = try cosineAndMaxDiff(first, one);
+        try testing.expect(stats.max_diff <= 1e-4 and stats.rel_l2 <= 1e-6);
+    };
+    const text = try stepOutputs(a, whole, whole.cfg.num_blocks, .prefill, ids, null);
+    try testing.expect((try cosineAndMaxDiff(text, want[0])).max_diff > 1e-2);
 }
 
 test "nemochonk tensor: BF16 decode rounds after summing 2 and 4 ranks" {

@@ -182,7 +182,10 @@ pub const Caps = packed struct(u64) {
     /// With `dflash_policy`: verify cost scales flatly with row count (~1.0x..1.7x across 1..16 rows for dense trunk +
     /// narrow MXFP4 MoE vs GLM's ~1.0x..3.9x), so EVICT prices rows with the flat verify ladder (`VerifyLadder.nemochonk`).
     dflash_flat_verify: bool = false,
-    _: u23 = 0,
+    /// Take a prompt step's encoded media rows on every tensor rank (see `DistHooks`). Without it the host refuses media
+    /// for a `ModelTable.dist` plugin on a tensor group.
+    tensor_media: bool = false,
+    _: u22 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -1199,7 +1202,8 @@ pub const CacheHooks = extern struct {
     /// Module-owned conversation state (`Caps.owns_decode_state`): called before slot `slot`'s prefill with the whole
     /// prompt and its media rows (empty = none); returns the prompt tokens the slot's state already holds, from which
     /// the engine prefills and which it reports as cached. 0 = none held: the plugin has reset that state for a cold
-    /// prefill.
+    /// prefill. Not called for a request under a cache variant (an ablation, `+glp`, an adapter, a cache group): its
+    /// forward at position 0 starts the state.
     resume_prompt: ?*const fn (m: *anyopaque, slot: u32, prompt: Span(u32), media_rows: Array) callconv(.c) u64 = null,
     /// Bytes that module-owned state holds now (the cache budget's resident figures).
     state_bytes: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,
@@ -1455,16 +1459,22 @@ pub const DistOps = extern struct {
 /// the group size and set both `Caps.batches_decode` and `Caps.tensor_batched` on every rank. Streamed weights stay
 /// single-flight. For plugin-owned decode state also declare `Caps.slot_state` and implement `ModelTable.release_slot`.
 ///
-/// Rank zero admits up to `--max-concurrent` requests (one with `--no-batched-decode`). Each starts at position zero.
+/// Rank zero admits up to `--max-concurrent` requests (one with `--no-batched-decode`). Each starts at position zero
+/// unless every rank restored its prompt.
 /// The host calls `ModelTable.forward` on every rank with the same mode, tokens, slots and positions. It can switch
 /// between singletons and batches. Follow `Forward.slots` order and use `LoadCtx.dist` for matching collectives.
 /// Return logits or a hidden result that depends on the last collective so the host can evaluate it before the next
-/// step. This protocol covers plain text prefill and decode. Prompt resume and speculative verification stay off.
+/// step. This protocol covers plain text prefill and decode. `resume_prompt` and speculative verification stay off.
 ///
-/// A group without batched slots can cache complete text prompts in RAM when every rank sets `Caps.owns_decode_state`
-/// and `Caps.prefix_cache`, provides `release_slot` and enables `CacheHooks.aux`. Each rank keeps its snapshot at
-/// `prompt.len - 1` across slot releases. IDs and prefix keys must agree. Hooks run locally without collectives. A
-/// refused restore or prompt setup restarts every rank at zero. Slot numbers are local to each rank.
+/// Tensor ranks can cache complete text prompts in RAM when every rank sets `Caps.owns_decode_state` and
+/// `Caps.prefix_cache`, provides `release_slot` and enables `CacheHooks.aux`, with or without `Caps.tensor_batched`.
+/// Each rank keeps its snapshot at `prompt.len - 1` across slot releases. IDs and prefix keys must agree. Hooks run
+/// locally without collectives and name one slot, by the same number on every rank: the other live slots keep their
+/// state. A refused restore, or a refused prompt setup after one, restarts that slot at zero on every rank.
+///
+/// With `Caps.tensor_media`, a prompt step whose tokens hold `Parsed.placeholder_ids` brings `Forward.media` on every
+/// rank: `[1, k, hidden]`, that step's k rows alone, with `media_offset` zero. Every other step's `media` is null.
+/// `MediaHooks` run on rank zero alone. A model with M-RoPE axes (`Parsed.mrope`) is still refused media.
 pub const DistHooks = extern struct {
     /// The smallest table the loader admits: `size`, `plan`, and `serve`. Trailing capability predicates
     /// (`supports_tensor`, `supports_pipeline`) default to false / true respectively on older structs.
@@ -1642,9 +1652,15 @@ test "abi plugin: an older plugin's caps word ends at glp, and reads dflash_whol
 
 test "abi plugin: an older plugin's caps word ends at tensor_batched, and reads dflash_flat_verify unset" {
     try testing.expectEqual(@bitOffsetOf(Caps, "tensor_batched") + 1, @bitOffsetOf(Caps, "dflash_flat_verify"));
-    try testing.expectEqual(@bitOffsetOf(Caps, "dflash_flat_verify") + 1, @bitOffsetOf(Caps, "_"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "dflash_flat_verify") + 1, @bitOffsetOf(Caps, "tensor_media"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "dflash_flat_verify")) - 1);
     try testing.expect(older.tensor_batched and !older.dflash_flat_verify);
+}
+
+test "abi plugin: an older plugin's caps word ends at dflash_flat_verify, and reads tensor_media unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_media") + 1, @bitOffsetOf(Caps, "_"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_media")) - 1);
+    try testing.expect(older.dflash_flat_verify and !older.tensor_media);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {

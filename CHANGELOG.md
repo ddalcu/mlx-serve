@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **`X-Ablation` works on DeepSeek-V4.1 under `--dist tensor`**: every Mac runs the request's ablation.
+
+- **NemoChonk takes images on `--dist tensor`**, with or without batched decode, and a plugin that cannot is refused by name instead of giving its ranks different rows.
+
+- **A request under a cache variant starts cold on a model that keeps its own conversation state** (DeepSeek-V4.1 streamed or split): `+glp`, adapter and `X-Cache-Group` requests no longer resume another request's rows.
+
+- **DeepSeek-V4.1 prompts match DeepSeek's encoder for multi-part messages**: text parts are joined by a blank line, and chat completions gives each system message its own turn instead of merging them (#2020).
+
+- **A downloaded Qwen4 tiktoken pack shows as downloaded** in Recommended and Discover instead of keeping its Download button (#2018).
+
+- **`--lora` and `--glp` are refused where nothing would apply them** (llama.cpp GGUFs and the other engines beside MLX) instead of being silently ignored; a pack on the Neural Engine falls back to the GPU (#2013).
+
 - **Live facial and head motion from speech**: `stella_gnm_motion` packs (15 or 30 fps) serve `POST /v1/audio/motion` in chunks or whole clips, and `/v1/audio/conversation?motion_model=` streams the listener's motion.
 
 - **A chat request to an embedding model is refused** with a pointer to `/v1/embeddings`, instead of answering with repeated noise, and such a model is no longer picked as the default.

@@ -10,6 +10,7 @@ const load_progress = @import("../registry/load_progress.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const log = @import("../../sdk/util/log.zig");
 const glp = @import("../../sdk/weights/glp.zig");
+const lora = @import("../../sdk/weights/lora.zig");
 const metrics_mod = @import("../metrics/metrics.zig");
 
 /// Which engine serves an opened model: the Model Settings `engine` spellings, and `plugin` (an outside engine plugin,
@@ -90,6 +91,10 @@ pub const Served = struct {
             defer glp.releaseVector(armed.vector);
             log.err("[glp] {s}: {s} applies no GLP vector; serve the model on the MLX path or drop --glp\n", .{ spec.model_dir, displayName(kind) });
             return error.GlpUnsupported;
+        }
+        if (lora.launchFor(spec.model_dir).any()) {
+            log.err("[lora] {s}: {s} applies no LoRA adapter; serve the model on the MLX path or drop --lora\n", .{ spec.model_dir, displayName(kind) });
+            return error.LoraUnsupported;
         }
         const s = try gpa.create(Served);
         errdefer gpa.destroy(s);
@@ -265,6 +270,15 @@ test "openTable: a launch's GLP vector is never dropped on an engine beside MLX"
     glp.setLaunch("/m.gguf", .{ .vector = &v, .alpha = 1 });
     defer glp.setLaunch("", null);
     try testing.expectError(error.GlpUnsupported, Served.openTable(std.testing.allocator, .llama, fake, .{ .model_dir = "/m.gguf" }, &progress, &gauges, null));
+}
+
+test "openTable: a launch's --lora is never dropped on an engine beside MLX" {
+    var progress: load_progress.Progress = .{};
+    var gauges: Gauges = .{};
+    lora.setLaunch("/m.gguf", .{ .path = "/adapters/pi" }, &.{});
+    defer lora.setLaunch("", null, &.{});
+    const fake = &@import("../../testing/fake_engine.zig").own_thread;
+    try testing.expectError(error.LoraUnsupported, Served.openTable(std.testing.allocator, .llama, fake, .{ .model_dir = "/m.gguf" }, &progress, &gauges, null));
 }
 
 test "table: each engine this build carries; MLX has none" {

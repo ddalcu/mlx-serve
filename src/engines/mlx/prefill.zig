@@ -60,7 +60,7 @@ fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, n: us
         return error.PluginForwardFailed;
     }
     if (binding.peer) |p| {
-        if (mlx.errorPending() or !try tensor_prefix.begin(p, slot.full_prompt, n, capture))
+        if (mlx.errorPending() or !try tensor_prefix.begin(p, id, slot.full_prompt, n, capture))
             return error.PluginForwardFailed;
     }
     slot.cache.step = n;
@@ -70,7 +70,6 @@ fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, n: us
 /// Even a cache bypass must reset every rank's live prompt, including a retry on the same slot.
 pub fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding) !usize {
     const id = plugin_settle.slotId(slot.model.transformer.?.plugin.?, &slot.ctx);
-    if (binding.peer) |p| try tensor_prefix.claim(p, id);
     // Only a RAM restore names its entry; a disk restore or a miss must not inherit the previous request's.
     if (slot.prefix_cache) |hc| hc.last_restored_used = null;
     var selected = modulePromptMatch(slot, binding, true);
@@ -340,7 +339,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         publishHotCacheResidency(sch);
     } else {
         // DeepSeek-V4.1 keeps its own state: a prompt that extends its last one resumes there.
-        const resume_at = if (slot.ctx.ablation == null) plugin_driver.resumePrompt(xfm_ptr, &slot.ctx, slot.full_prompt, slot.vision_embeddings) else null;
+        const resume_at = plugin_driver.resumePrompt(xfm_ptr, &slot.ctx, slot.cache_variant, slot.full_prompt, slot.vision_embeddings);
         const resumed: u64 = resume_at orelse 0;
         if (resumed > 0) {
             hot_matched = @intCast(resumed);
