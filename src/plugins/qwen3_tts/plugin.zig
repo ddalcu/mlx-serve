@@ -1,6 +1,6 @@
-//! Qwen3-TTS on the media table: `/v1/audio/speech` from text, with zero-shot cloning from a reference WAV on the
-//! `-Base` checkpoints (ECAPA speaker encoder) and a `warm_only` pre-embed. The result is a 24 kHz mono WAV, or the
-//! warm-up's JSON.
+//! Qwen3-TTS on the media table: `/v1/audio/speech` from text, with zero-shot cloning on the `-Base` checkpoints from a
+//! reference WAV (its voice) or the WAV and its transcript (its delivery too), and a `warm_only` that readies a clip.
+//! The result is a 24 kHz mono WAV, or the warm-up's JSON.
 
 const std = @import("std");
 const abi = @import("../../abi/media.zig");
@@ -78,13 +78,49 @@ const unknown_voice = "'voice' must be one of this model's voices";
 const no_instructions = "this model takes no 'instructions' (VoiceDesign and 1.7B CustomVoice checkpoints do)";
 const needs_instructions = "a VoiceDesign model needs 'instructions' describing the voice";
 
-/// `ref_audio` as samples: a base64 24 kHz mono PCM16 WAV (the app normalizes it). Null when absent or empty.
-fn refSamples(b: *const job.Body) union(enum) { none, samples: []f32, bad_base64, bad_wav } {
-    const b64 = b.str("ref_audio") orelse return .none;
-    if (b64.len == 0) return .none;
-    const bytes = job.base64Decode(gpa, b64) catch return .bad_base64;
+const no_encoder = "this pack has no speech tokenizer encoder: leave 'ref_text' out to clone from 'ref_audio' alone";
+
+/// Samples: 0.1 s, clear of the 5 mel frames the speaker encoder's widest reflect pad reads.
+const min_clip = 2400;
+/// The most a transcript clone encodes and reads back.
+const max_clip_s = 30;
+
+/// The voice to clone: samples (owned) and, when the request sends it, what they say.
+const Clip = struct { samples: []f32, text: ?[]const u8 };
+
+/// `ref_audio` (a base64 24 kHz mono PCM16 WAV; the app normalizes it) and its transcript `ref_text`. An absent or
+/// empty field is not sent; a reference that cannot be used is refused, never answered in a different voice.
+fn clipOf(e: *const Engine, b: *const job.Body) union(enum) { none, clip: Clip, bad: Verdict } {
+    const text = optText(b, "ref_text") catch return .{ .bad = bad("'ref_text' must be a string") };
+    const b64 = b.str("ref_audio") orelse "";
+    if (b64.len == 0) return if (text == null) .none else .{ .bad = bad("'ref_text' is what 'ref_audio' says: send both") };
+    const bytes = job.base64Decode(gpa, b64) catch return .{ .bad = bad("ref_audio is not valid base64") };
     defer gpa.free(bytes);
-    return .{ .samples = wav.decodePcm16Mono(gpa, bytes) catch return .bad_wav };
+    const samples = wav.decodePcm16Mono(gpa, bytes) catch return .{ .bad = bad("ref_audio is not a decodable WAV") };
+    const why: ?Verdict = if (!e.synth.supportsCloning())
+        bad("ref_audio requires a model with a speaker encoder")
+    else if (samples.len < min_clip)
+        bad("ref_audio is too short to hold a voice")
+    else if (text != null and samples.len > max_clip_s * 24000)
+        bad(std.fmt.comptimePrint("ref_audio with 'ref_text' is longer than the {d} s limit", .{max_clip_s}))
+    else if (text != null and !e.synth.codec.has_encoder)
+        bad(no_encoder)
+    else
+        null;
+    if (why) |v| {
+        gpa.free(samples);
+        return .{ .bad = v };
+    }
+    return .{ .clip = .{ .samples = samples, .text = text } };
+}
+
+/// A string field; null when absent, null or empty.
+fn optText(b: *const job.Body, key: []const u8) error{NotText}!?[]const u8 {
+    return switch (b.get(key) orelse return null) {
+        .null => null,
+        .string => |s| if (s.len == 0) null else s,
+        else => error.NotText,
+    };
 }
 
 /// `language`: absent or `auto` (null) lets the model infer it from the text; otherwise a name the checkpoint declares.
@@ -118,20 +154,12 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
 
     const text = body.str("input") orelse body.str("text") orelse return bad("missing 'input'");
     if (text.len == 0) return bad("empty 'input'");
-    // A reference that cannot be used is refused, never answered in a different voice.
-    var ref: ?[]f32 = null;
-    defer if (ref) |r| gpa.free(r);
-    switch (refSamples(&body)) {
-        .none => {},
-        .samples => |smp| if (e.synth.supportsCloning()) {
-            ref = smp;
-        } else {
-            gpa.free(smp);
-            return bad("ref_audio requires a model with a speaker encoder");
-        },
-        .bad_base64 => return bad("ref_audio is not valid base64"),
-        .bad_wav => return bad("ref_audio is not a decodable WAV"),
-    }
+    const clip: ?Clip = switch (clipOf(e, &body)) {
+        .none => null,
+        .clip => |c| c,
+        .bad => |v| return v,
+    };
+    defer if (clip) |c| gpa.free(c.samples);
     const language = languageOf(e, &body) catch return bad("language is not one this model supports (auto, or a name in its codec_language_id)");
     const cfg = &e.synth.model.cfg;
     const speaker = switch (voiceOf(cfg, &body)) {
@@ -144,15 +172,12 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
             return req.refuseFmt(.unsupported, unknown_voice, "'voice' must be one of this model's voices ({s}), got '{s}'", .{ w.buffered(), name });
         },
     };
-    const instruct: ?[]const u8 = if (body.get("instructions")) |v| switch (v) {
-        .null => null,
-        .string => |text_| if (text_.len == 0) null else text_,
-        else => return bad("'instructions' must be a string"),
-    } else null;
+    const instruct = optText(&body, "instructions") catch return bad("'instructions' must be a string");
     if (instruct != null and !cfg.takesInstruct()) return bad(no_instructions);
     if (instruct == null and cfg.kind == .voice_design) return bad(needs_instructions);
     const out = e.synth.synthesizeWav(text, max_frames, job.progressOf(progress), .{
-        .ref_audio = ref,
+        .ref_audio = if (clip) |c| c.samples else null,
+        .ref_text = if (clip) |c| c.text else null,
         .speaker = speaker,
         .instruct = instruct,
         .language = language,
@@ -165,19 +190,21 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     return .ok;
 }
 
-/// Embeds and caches the clone voice without synthesizing, so the first sentence of a voice session skips the cold
-/// ECAPA forward. Misuse is refused by name, never a silent no-op.
+const hit = "{\"warmed\":true,\"cache\":\"hit\"}";
+const miss = "{\"warmed\":true,\"cache\":\"miss\"}";
+
+/// Embeds and caches the clone voice without synthesizing (and its codes, with `ref_text`), so the first sentence in
+/// it skips the encoders. Misuse is refused by name, never a silent no-op.
 fn warm(e: *Engine, body: *const job.Body) Verdict {
     if (!e.synth.supportsCloning()) return bad("this model has no speaker encoder; nothing to warm");
-    const samples = switch (refSamples(body)) {
+    const clip = switch (clipOf(e, body)) {
         .none => return bad("warm_only requires ref_audio"),
-        .samples => |smp| smp,
-        .bad_base64 => return bad("ref_audio is not valid base64"),
-        .bad_wav => return bad("ref_audio is not a decodable WAV"),
+        .clip => |c| c,
+        .bad => |v| return v,
     };
-    defer gpa.free(samples);
-    const was_cached = e.synth.warmSpeaker(samples) catch |err| return job.failure(err, "speaker embedding failed");
-    e.setOut(if (was_cached) "{\"warmed\":true,\"cache\":\"hit\"}" else "{\"warmed\":true,\"cache\":\"miss\"}", false);
+    defer gpa.free(clip.samples);
+    const was_cached = e.synth.warmSpeaker(clip.samples, clip.text != null) catch |err| return job.failure(err, "speaker embedding failed");
+    e.setOut(if (was_cached) hit else miss, false);
     return .ok;
 }
 
@@ -192,6 +219,11 @@ fn encode(ep: *anyopaque, out: *abi.Str) callconv(.c) Verdict {
 /// speech-tokenizer decoder at latent 16 / decoder 32 with the published upsampling (1920 samples a frame). The
 /// codec head's bias makes EOS likely within a few frames, so a seeded job stays short.
 pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
+    return tinyPack(a, .{});
+}
+
+/// `speaker` adds the ECAPA encoder, `codes` the speech tokenizer's: a Base checkpoint has both.
+fn tinyPack(a: std.mem.Allocator, with: struct { speaker: bool = false, codes: bool = false }) !sdk.fixture.Fixture {
     const T = sdk.tensors.Tensors;
     var t = T.init(a, 21);
     const h = 32; // talker = predictor hidden (no small_to_mtp projection)
@@ -275,6 +307,8 @@ pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
     }
     try snake(&c, "decoder.decoder.5", .{}, dd >> 4);
     try conv(&c, "decoder.decoder.6.conv", 1, dd >> 4, 7);
+    if (with.speaker) try speakerEncoder(&t, h);
+    if (with.codes) try codecEncoder(&c);
 
     return .{
         .files = try a.dupe(sdk.fixture.File, &.{
@@ -311,6 +345,56 @@ fn conv(t: *sdk.tensors.Tensors, comptime p: []const u8, out: u64, in: u64, k: u
 fn snake(t: *sdk.tensors.Tensors, comptime p: []const u8, args: anytype, ch: u64) !void {
     try t.rand(p ++ ".alpha", args, &.{ch}, .F32, 0.3);
     try t.rand(p ++ ".beta", args, &.{ch}, .F32, 0.3);
+}
+
+/// The ECAPA speaker encoder at 8 channels (MLX conv layout), its embedding `h` wide.
+fn speakerEncoder(t: *sdk.tensors.Tensors, h: u64) !void {
+    const Conv = struct { []const u8, u64, u64, u64 };
+    for ([_]Conv{ .{ "blocks.0", 8, 5, 128 }, .{ "mfa", 8, 1, 24 }, .{ "asp.tdnn", 4, 1, 24 }, .{ "asp", 8, 1, 4 } }) |c| try spkConv(t, "{s}.conv", .{c[0]}, c[1], c[2], c[3]);
+    try spkConv(t, "fc", .{}, h, 1, 16);
+    for (1..4) |b| {
+        try spkConv(t, "blocks.{d}.tdnn1.conv", .{b}, 8, 1, 8);
+        for (0..7) |i| try spkConv(t, "blocks.{d}.res2net_block.blocks.{d}.conv", .{ b, i }, 1, 3, 1);
+        try spkConv(t, "blocks.{d}.tdnn2.conv", .{b}, 8, 1, 8);
+        try spkConv(t, "blocks.{d}.se_block.conv1", .{b}, 4, 1, 8);
+        try spkConv(t, "blocks.{d}.se_block.conv2", .{b}, 8, 1, 4);
+    }
+}
+
+fn spkConv(t: *sdk.tensors.Tensors, comptime p: []const u8, args: anytype, out: u64, k: u64, in: u64) !void {
+    try t.rand("speaker_encoder." ++ p ++ ".weight", args, &.{ out, k, in }, .F32, 0.3);
+    try t.rand("speaker_encoder." ++ p ++ ".bias", args, &.{out}, .F32, 0.1);
+}
+
+/// The speech tokenizer's encoder: 2 channels doubling to 32, one 64-wide transformer layer, codebooks of 8.
+fn codecEncoder(t: *sdk.tensors.Tensors) !void {
+    try conv(t, "encoder.encoder.layers.0.conv", 2, 1, 7);
+    inline for (.{ 4, 5, 6, 8 }, 0..) |ratio, i| {
+        const ch = 2 << i;
+        const layer = std.fmt.comptimePrint("encoder.encoder.layers.{d}", .{3 * i + 1});
+        try conv(t, layer ++ ".block.1.conv", ch / 2, ch, 3);
+        try conv(t, layer ++ ".block.3.conv", ch, ch / 2, 1);
+        try conv(t, std.fmt.comptimePrint("encoder.encoder.layers.{d}.conv", .{3 * i + 3}), 2 * ch, ch, 2 * ratio);
+    }
+    try conv(t, "encoder.encoder.layers.14.conv", 64, 32, 3);
+    const p = "encoder.encoder_transformer.layers.0.";
+    inline for (.{ "input_layernorm", "post_attention_layernorm" }) |n| {
+        try t.fill(p ++ n ++ ".weight", .{}, &.{64}, .F32, 1);
+        try t.fill(p ++ n ++ ".bias", .{}, &.{64}, .F32, 0);
+    }
+    inline for (.{ "q", "k", "v", "o" }) |n| try t.rand(p ++ "self_attn." ++ n ++ "_proj.weight", .{}, &.{ 64, 64 }, .F32, 0.1);
+    inline for (.{ "self_attn", "mlp" }) |n| try t.fill(p ++ n ++ "_layer_scale.scale", .{}, &.{64}, .F32, 0.5);
+    try t.rand(p ++ "mlp.fc1.weight", .{}, &.{ 128, 64 }, .F32, 0.1);
+    try t.rand(p ++ "mlp.fc2.weight", .{}, &.{ 64, 128 }, .F32, 0.1);
+    try t.rand("encoder.downsample.conv.weight", .{}, &.{ 64, 64, 4 }, .F32, 0.1);
+    inline for (.{ "semantic", "acoustic" }, .{ 1, 15 }) |group, n| {
+        const q = "encoder.quantizer." ++ group ++ "_residual_vector_quantizer.";
+        try t.rand(q ++ "input_proj.weight", .{}, &.{ 8, 64, 1 }, .F32, 0.2);
+        for (0..n) |i| {
+            try t.rand(q ++ "layers.{d}.codebook.embed_sum", .{i}, &.{ 2048, 8 }, .F32, 1);
+            try t.fill(q ++ "layers.{d}.codebook.cluster_usage", .{i}, &.{2048}, .F32, 1);
+        }
+    }
 }
 
 /// A Qwen3 decoder layer at hidden `h` (2 heads x 16, 1 KV head, MLP 64), bf16.
@@ -410,9 +494,20 @@ fn wavOf(a: std.mem.Allocator, pack: *MediaPack, body: []const u8) ![]const u8 {
     return a.dupe(u8, out.ok);
 }
 
+/// A job's refusal, made before any progress: the first event commits a streamed reply to a 200.
 fn whyOf(pack: *MediaPack, body: []const u8) ![]const u8 {
-    const out = try pack.run(body);
+    const Events = struct {
+        fn report(ctx: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {
+            @as(*u32, @ptrCast(@alignCast(ctx.?))).* += 1;
+        }
+        fn boundary(_: ?*anyopaque) callconv(.c) bool {
+            return false;
+        }
+    };
+    var events: u32 = 0;
+    const out = try pack.runWithProgress(body, &.{}, &.{ .ctx = &events, .report = Events.report, .boundary = Events.boundary });
     try testing.expect(out == .refused);
+    try testing.expectEqual(0, events);
     return out.refused.why.slice();
 }
 
@@ -485,6 +580,100 @@ test "qwen3_tts plugin: a VoiceDesign pack speaks in the described voice and nee
     try testing.expectEqualStrings(needs_instructions, try whyOf(&pack, "{\"input\":\"hi\"}"));
     try testing.expectEqualStrings(needs_instructions, try whyOf(&pack, "{\"input\":\"hi\",\"instructions\":\"\"}"));
     try testing.expectEqualStrings(no_voices, try whyOf(&pack, "{\"input\":\"hi\",\"voice\":\"ryan\",\"instructions\":\"A calm man.\"}"));
+}
+
+/// `n` samples of a tone at `hz` under a slow swell, as a request's base64 WAV.
+fn clipB64(a: std.mem.Allocator, hz: f32, n: usize) ![]const u8 {
+    const x = try a.alloc(f32, n);
+    for (x, 0..) |*v, i| {
+        const at = 2 * std.math.pi * @as(f32, @floatFromInt(i)) / 24000.0;
+        v.* = 0.4 * @sin(hz * at) * (0.6 + 0.4 * @sin(3 * at));
+    }
+    const bytes = try wav.encodePcm16Mono(a, x, 24000);
+    const out = try a.alloc(u8, std.base64.standard.Encoder.calcSize(bytes.len));
+    return std.base64.standard.Encoder.encode(out, bytes);
+}
+
+/// `{` + the clip + `rest` + `}`.
+fn clipBody(a: std.mem.Allocator, b64: []const u8, rest: []const u8) ![]const u8 {
+    return std.fmt.allocPrint(a, "{{\"ref_audio\":\"{s}\"{s}}}", .{ b64, rest });
+}
+
+test "qwen3_tts plugin: a transcript conditions the clone; warming the clip changes no byte" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    const clip = try clipB64(al, 160, 12000);
+    const said = try clipBody(al, clip, ",\"input\":\"hi there\",\"ref_text\":\"good morning\"");
+    var cold = try MediaPack.openFixture(al, try tinyPack(al, .{ .speaker = true, .codes = true }));
+    defer cold.close();
+    const first = try wavOf(al, &cold, said);
+    try testing.expect(first.len > 44);
+    try testing.expectEqualSlices(u8, first, try wavOf(al, &cold, said));
+    const voice_only = try clipBody(al, clip, ",\"input\":\"hi there\"");
+    try testing.expect(!std.mem.eql(u8, first, try wavOf(al, &cold, voice_only)));
+    try testing.expectEqualSlices(u8, try wavOf(al, &cold, voice_only), try wavOf(al, &cold, try clipBody(al, clip, ",\"input\":\"hi there\",\"ref_text\":\"\"")));
+    try testing.expect(!std.mem.eql(u8, first, try wavOf(al, &cold, try clipBody(al, clip, ",\"input\":\"hi there\",\"ref_text\":\"go away\""))));
+
+    var warmed = try MediaPack.openFixture(al, cold.fx);
+    defer warmed.close();
+    try testing.expectEqualStrings(miss, (try warmed.run(try clipBody(al, clip, ",\"warm_only\":true"))).ok);
+    // The voice alone was warm: the transcript still needs the clip's codes.
+    const warm_said = try clipBody(al, clip, ",\"warm_only\":true,\"ref_text\":\"good morning\"");
+    try testing.expectEqualStrings(miss, (try warmed.run(warm_said)).ok);
+    try testing.expectEqualStrings(hit, (try warmed.run(warm_said)).ok);
+    try testing.expectEqualSlices(u8, first, try wavOf(al, &warmed, said));
+}
+
+test "qwen3_tts plugin: eight warmed clips all stay warm" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var pack = try MediaPack.openFixture(al, try tinyPack(al, .{ .speaker = true, .codes = true }));
+    defer pack.close();
+    var bodies: [8][]const u8 = undefined;
+    for (&bodies, 1..) |*b, i| b.* = try clipBody(al, try clipB64(al, 100 * @as(f32, @floatFromInt(i)), 4000), ",\"warm_only\":true,\"ref_text\":\"so\"");
+    for ([_][]const u8{ miss, hit }) |want| for (bodies) |b| try testing.expectEqualStrings(want, (try pack.run(b)).ok);
+}
+
+test "qwen3_tts plugin: a transcript or clip that cannot clone is refused by name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    const clip = try clipB64(al, 160, 12000);
+    var pack = try MediaPack.openFixture(al, try tinyPack(al, .{ .speaker = true }));
+    defer pack.close();
+    const cases = [_]struct { []const u8, []const u8, []const u8 }{
+        .{ "", ",\"ref_text\":\"so\"", "'ref_text' is what 'ref_audio' says: send both" },
+        .{ clip, ",\"ref_text\":7", "'ref_text' must be a string" },
+        .{ clip, ",\"ref_text\":\"so\"", no_encoder },
+        .{ try clipB64(al, 160, min_clip - 1), "", "ref_audio is too short to hold a voice" },
+        .{ try clipB64(al, 160, max_clip_s * 24000 + 1), ",\"ref_text\":\"so\"", "ref_audio with 'ref_text' is longer than the 30 s limit" },
+    };
+    for (cases) |c| for ([_][]const u8{ ",\"input\":\"hi\"", ",\"warm_only\":true" }) |job_kind|
+        try testing.expectEqualStrings(c[2], try whyOf(&pack, try clipBody(al, c[0], try std.mem.concat(al, u8, &.{ c[1], job_kind }))));
+    _ = try wavOf(al, &pack, try clipBody(al, try clipB64(al, 160, min_clip), ",\"input\":\"hi\""));
+}
+
+test "qwen3_tts encoder: a frame per 1920 samples begun, each blind to what follows it" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const al = arena.allocator();
+    var pack = try MediaPack.openFixture(al, try tinyPack(al, .{ .codes = true }));
+    defer pack.close();
+    const synth = &@as(*Engine, @ptrCast(@alignCast(pack.engine))).synth;
+    var samples: [4 * 1920 + 1]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(3);
+    for (&samples) |*x| x.* = prng.random().floatNorm(f32) * 0.2;
+    var codes: [2][]const u32 = undefined;
+    for (&codes, [_]usize{ 3 * 1920, samples.len }, [_]usize{ 3, 5 }) |*out, n, frames| {
+        const arr = try @import("encoder.zig").encode(testing.io, testing.allocator, synth.model.s, synth.model_dir, samples[0..n]);
+        defer _ = mlx.mlx_array_free(arr);
+        try testing.expectEqualSlices(c_int, &.{ @intCast(frames), 16 }, mlx.getShape(arr));
+        out.* = try al.dupe(u32, mlx.mlx_array_data_uint32(arr).?[0 .. frames * 16]);
+    }
+    try testing.expectEqualSlices(u32, codes[0], codes[1][0 .. 3 * 16]);
+    try testing.expect(!std.mem.eql(u32, codes[0][0..16], codes[0][16..32]));
 }
 
 const MediaPack = @import("../../sdk/testing/media_pack.zig").MediaPack(@This());

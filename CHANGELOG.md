@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Qwen3-TTS Base clones a clip's delivery, not just its voice**: send `ref_text`, the transcript of `ref_audio`, and speech continues the recording; `warm_only` readies up to 8 clips to switch between.
+
 - **Requests that arrive together with the same prompt read it once** for models that own their cache (DeepSeek-V4.1, outside plugins): the prompt is saved when it has been read, not when its answer ends.
 
 - **A multi-Mac server whose model failed to load now exits on SIGTERM** instead of hanging until killed.
