@@ -202,15 +202,20 @@ pub fn release(arrs: []const *mlx.mlx_array) void {
 /// The int8 copy of a loader's linear, which REPLACES its arrays; null when the shape is off the route.
 /// A null `scales` marks a dense weight stored `[in, out]`; a packed one is `[out, in*bits/32]`.
 pub fn takeLinear(w: *mlx.mlx_array, scales: *mlx.mlx_array, biases: *mlx.mlx_array, bits: u32, group_size: u32, s: mlx.mlx_stream) !?Weight {
+    return takeLinearAs(Weight, eligible, w, scales, biases, bits, group_size, s);
+}
+
+/// `takeLinear` for another route's `Copy` and its `takes(k, n)`.
+pub fn takeLinearAs(comptime Copy: type, takes: *const fn (u32, u32) bool, w: *mlx.mlx_array, scales: *mlx.mlx_array, biases: *mlx.mlx_array, bits: u32, group_size: u32, s: mlx.mlx_stream) !?Copy {
     const packed_w = scales.ctx != null;
     const wsh = mlx.getShape(w.*);
     const k: c_int = if (packed_w) mlx.getShape(scales.*)[1] * @as(c_int, @intCast(group_size)) else wsh[0];
-    if (!eligible(@intCast(k), @intCast(wsh[if (packed_w) 0 else 1]))) return null;
-    const q = if (packed_w) try Weight.fromAffine(w.*, scales.*, biases.*, bits, group_size, s) else blk: {
+    if (!takes(@intCast(k), @intCast(wsh[if (packed_w) 0 else 1]))) return null;
+    const q = if (packed_w) try Copy.fromAffine(w.*, scales.*, biases.*, bits, group_size, s) else blk: {
         var t = mlx.mlx_array_new();
         defer _ = mlx.mlx_array_free(t);
         try mlx.check(mlx.mlx_transpose(&t, w.*, s));
-        break :blk try Weight.fromDense(t, s);
+        break :blk try Copy.fromDense(t, s);
     };
     release(&.{ w, scales, biases });
     return q;

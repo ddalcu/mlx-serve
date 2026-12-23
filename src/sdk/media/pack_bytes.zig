@@ -104,6 +104,12 @@ pub fn residentWeights(dir: *const PackDir, m: *const abi.Machine, converts: boo
     return sum -| ditBytes(dir, false) + ditBytes(dir, true);
 }
 
+/// Whether a DiT's block linears load as MXFP8 copies, about twice a 4-bit pack's bytes: only where they leave a
+/// quarter of the GPU's memory to the forward, so a 16 GB card keeps a 9B DiT packed.
+pub fn fitsMxfp8(dir: *const PackDir, m: *const abi.Machine) bool {
+    return m.takesMxfp8() and residentMxfp8(dir) <= m.gpu_working_set / 4 * 3;
+}
+
 /// The pack's weights with the DiT's converted linears as MXFP8 copies.
 pub fn residentMxfp8(dir: *const PackDir) u64 {
     return bill.safetensorsIn(dir, "") -| ditBytes(dir, false) + ditBytesAs(dir, .mxfp8);

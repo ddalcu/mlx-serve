@@ -27,6 +27,7 @@ const stb = @import("stb");
 const qvis = @import("../../sdk/vision/qwen_vision.zig");
 const sse = @import("../../sdk/media/progress.zig");
 const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
+const mxfp8 = @import("../../sdk/blocks/linear/mxfp8_cuda.zig");
 const int8_attn = @import("../../sdk/blocks/dit/int8_attn.zig");
 const ops = @import("../../mlx/ops.zig");
 const graph_call = @import("../../sdk/media/graph_call.zig").call;
@@ -506,6 +507,8 @@ pub const MfLinear = struct {
     group_size: u32 = 0,
     /// The int8 copy that REPLACES `w`/`scales`/`biases` (`--w8a8`), built by `toW8a8`.
     w8: ?w8a8.Weight = null,
+    /// The MXFP8 copy that replaces them on CUDA, built by `toMxfp8`.
+    mx8: ?mxfp8.Weight = null,
 
     /// `in_features` is the module's input dim, known at every call site from
     /// `Config`; it is what makes the packed geometry solvable.
@@ -558,6 +561,7 @@ pub const MfLinear = struct {
 
     pub fn deinit(self: *MfLinear) void {
         if (self.w8) |*q| q.deinit();
+        if (self.mx8) |*q| q.deinit();
         _ = mlx.mlx_array_free(self.w);
         if (self.quantized) {
             _ = mlx.mlx_array_free(self.scales);
@@ -572,8 +576,8 @@ pub const MfLinear = struct {
         // dense path keeps the exact arithmetic the bf16 fixtures were pinned on.
         const xc = try astype(x, self.dtype, s);
         defer _ = mlx.mlx_array_free(xc);
-        if (self.w8) |*q| {
-            const y = try w8a8.forward(xc, q, s);
+        if (self.w8 != null or self.mx8 != null) {
+            const y = if (self.w8) |*q| try w8a8.forward(xc, q, s) else try mxfp8.forward(xc, &self.mx8.?, s);
             const b = bias orelse return y;
             defer _ = mlx.mlx_array_free(y);
             return addA(y, b, s);
@@ -603,12 +607,18 @@ pub const MfLinear = struct {
 
     pub fn outFeatures(self: *const MfLinear) u32 {
         if (self.w8) |q| return @intCast(q.n);
+        if (self.mx8) |q| return @intCast(mlx.getShape(q.w)[0]);
         return @intCast(if (self.quantized) mlx.getShape(self.w)[0] else mlx.getShape(self.w)[1]);
     }
 
     /// Replace the weights with their int8 copy when the route takes this shape.
     pub fn toW8a8(self: *MfLinear, s: S) !void {
         self.w8 = try w8a8.takeLinear(&self.w, &self.scales, &self.biases, self.bits, self.group_size, s);
+    }
+
+    /// Replace the weights with their MXFP8 copy when the CUDA route takes this shape.
+    pub fn toMxfp8(self: *MfLinear, s: S) !void {
+        self.mx8 = try mxfp8.takeLinear(&self.w, &self.scales, &self.biases, self.bits, self.group_size, s);
     }
 
     /// The wide-M dequant+GEMM route; null when the call must stay on qmm.

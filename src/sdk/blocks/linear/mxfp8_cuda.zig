@@ -4,6 +4,7 @@
 //! an RTX 5060 Ti at DiT shapes (750..1500 rows), at ~3.8% relative rms error per linear against bf16.
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
+const ops = @import("../../../mlx/ops.zig");
 const w8a8 = @import("../dit/w8a8.zig");
 const log = @import("../../util/log.zig");
 
@@ -55,7 +56,34 @@ pub const Weight = struct {
         try mlx.check(mlx.mlx_array_eval(out.scales));
         return out;
     }
+
+    /// `a`'s rows, then `b`'s, in one weight; `a` and `b` become views of their rows, so nothing is held twice.
+    pub fn stack(a: *Weight, b: *Weight, s: mlx.mlx_stream) !Weight {
+        var g = ops.Graph.init(std.heap.c_allocator, s);
+        defer g.deinit();
+        const n = mlx.getShape(a.w)[0];
+        const end = n + mlx.getShape(b.w)[0];
+        const w = try g.concat(&.{ a.w, b.w }, 0);
+        const sc = try g.concat(&.{ a.scales, b.scales }, 0);
+        const all = [_]ops.Array{ w, sc, try g.sliceAxis(w, 0, 0, n), try g.sliceAxis(sc, 0, 0, n), try g.sliceAxis(w, 0, n, end), try g.sliceAxis(sc, 0, n, end) };
+        try ops.evalMany(&all);
+        a.deinit();
+        b.deinit();
+        a.* = .{ .w = g.escape(all[2]), .scales = g.escape(all[3]) };
+        b.* = .{ .w = g.escape(all[4]), .scales = g.escape(all[5]) };
+        return .{ .w = g.escape(w), .scales = g.escape(sc) };
+    }
 };
+
+/// `w8a8.takeLinear` for the MXFP8 copy.
+pub fn takeLinear(w: *mlx.mlx_array, scales: *mlx.mlx_array, biases: *mlx.mlx_array, bits: u32, group_size: u32, s: mlx.mlx_stream) !?Weight {
+    const takes = struct {
+        fn f(k: u32, n: u32) bool {
+            return eligible(n, k);
+        }
+    }.f;
+    return w8a8.takeLinearAs(Weight, takes, w, scales, biases, bits, group_size, s);
+}
 
 var engaged_logged = false;
 
@@ -133,7 +161,6 @@ test "mxfp8_cuda: within its error bar of the bf16 product at a DiT shape" {
 
 test "mxfp8_cuda: a transposed view quantizes to its row-major copy's bytes" {
     if (!mlx.cudaAvailable() or mlx.cudaComputeCapability(.major) < 10) return error.SkipZigTest;
-    const ops = @import("../../../mlx/ops.zig");
     var g = ops.Graph.init(std.testing.allocator, mlx.gpuStream());
     defer g.deinit();
     const view = try g.transpose(try @import("../dit/testkit.zig").randn(&g, &.{ 512, 256 }, 5, .bfloat16, 0.05), &.{ 1, 0 });
