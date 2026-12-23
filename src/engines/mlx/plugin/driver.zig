@@ -2352,8 +2352,10 @@ fn forwardEncoderBatch(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids
 }
 
 /// The prompt tokens a served model's own conversation state already holds (`CacheHooks.resume_prompt`), at most all
-/// but the last (a resumed prefill still forwards a token); null when the model keeps no such state.
-pub fn resumePrompt(xfm: *const Transformer, ctx: *ForwardCtx, prompt: []const u32, media: ?Array) ?u64 {
+/// but the last (a resumed prefill still forwards a token); null when the model keeps no such state. That state names
+/// no cache variant and only this call arms it for a later prompt, so a request under one never resumes or leaves rows.
+pub fn resumePrompt(xfm: *const Transformer, ctx: *ForwardCtx, variant: u64, prompt: []const u32, media: ?Array) ?u64 {
+    if (variant != 0) return null;
     const b = xfm.plugin orelse return null;
     // A worker starts each generation at zero, even if rank zero could resume locally.
     if (b.dist_peer) |p| if (p.tensor_slots != 0) return null;
@@ -2977,7 +2979,7 @@ test "tensor prefix requires worker agreement before binding" {
     try std.testing.expect(!cache.HotPrefixCache.shouldUseInstance(&x.config, false, &x));
     var ctx: ForwardCtx = undefined;
     ctx.plugin_slot = 1;
-    try std.testing.expect(resumePrompt(&x, &ctx, &fake.ids, null) == null);
+    try std.testing.expect(resumePrompt(&x, &ctx, 0, &fake.ids, null) == null);
     try std.testing.expect(nativeDrafter(&x) == null);
     peer.remotes[2].prefix_capable = true;
     peer.mirror_prefix = peer.workersSupportPrefix();
@@ -2988,7 +2990,7 @@ test "tensor prefix requires worker agreement before binding" {
     try std.testing.expect(cache.ModuleBinding.init(&x).?.peer == null);
     try std.testing.expect(!cache.HotPrefixCache.shouldUseInstance(&x.config, false, &x));
     bound.dist_peer = null;
-    try std.testing.expectEqual(2, resumePrompt(&x, &ctx, &fake.ids, null).?);
+    try std.testing.expectEqual(2, resumePrompt(&x, &ctx, 0, &fake.ids, null).?);
     try std.testing.expect(nativeDrafter(&x) != null);
     fake.on = false;
     try std.testing.expect(!tensorPrefixCapable(&x));

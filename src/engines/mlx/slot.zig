@@ -26,6 +26,7 @@ const DflashModel = dflash_mod.DflashModel;
 
 const SubmitParams = @import("scheduler/params.zig").SubmitParams;
 const assistantSidecarEnabledForRequest = @import("spec/wiring.zig").assistantSidecarEnabledForRequest;
+const ablation_req = @import("../../sdk/request/ablation.zig");
 
 pub const SlotState = enum { pending_prefill, decoding, finished, errored };
 
@@ -401,7 +402,7 @@ pub const Slot = struct {
             .prompt_logprobs = params.prompt_logprobs,
             .prompt_logprobs_buf = .empty,
             .skip_prefix_cache = params.prompt_logprobs,
-            .cache_variant = (if (params.ablation) |a| a.key else params.adapter_id) ^ (if (params.glp) glp.cache_variant else 0) ^ params.cache_group,
+            .cache_variant = ablation_req.cacheVariant(params),
             .priority = params.priority,
         };
 
@@ -833,4 +834,10 @@ test "a request's X-Cache-Group salts its prefix-cache variant; two groups never
     const grouped_adapter = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
     defer grouped_adapter.deinit();
     try testing.expectEqual(@as(u64, 9) ^ 77, grouped_adapter.cache_variant);
+    // An ablation keys its own entries, inside the group and `+glp`.
+    params.glp = true;
+    params.ablation = .{ .direction = &.{ 1, 0 }, .strength = 1, .key = 5 };
+    const ablated = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer ablated.deinit();
+    try testing.expectEqual(@as(u64, 5) ^ 77 ^ glp.cache_variant, ablated.cache_variant);
 }
