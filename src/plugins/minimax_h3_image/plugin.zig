@@ -222,7 +222,8 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .sizes = .{ .te = dir.fileBytes("text_encoder.safetensors"), .dit_file = dit, .video_vae = dir.fileBytes("image_vae.safetensors"), .audio_vae = 0, .turbo_lora = loras },
         .precompute = false,
         .turbo = true,
-        .may_keep = h3_bill.residentEnabled(),
+        // On Metal the steps dwarf the loads: a kept set would cost its memory and save next to nothing.
+        .may_keep = mlx.cudaAvailable() and h3_bill.residentEnabled(),
         .cache_now = e.resident.bytes,
         .host_avail = mem.host_avail,
         .total_ram = mem.total,
@@ -436,7 +437,7 @@ test "minimax_h3_image: live preview emits one JPEG per denoise step when opted 
     try pack.expectLivePreview(pack.fx.body);
 }
 
-test "minimax_h3_image plugin: a kept set draws the staged image, reloads for other adapters, and leaves when memory is short" {
+test "minimax_h3_image plugin: CUDA keeps the set: it draws the staged image, reloads for other adapters, and leaves when memory is short" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !h3_bill.residentEnabled()) return error.SkipZigTest;
     if (mlx.maxRecommendedWorkingSet() < 12 << 30) return error.SkipZigTest; // the plan's margin alone is 10 GiB
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
@@ -466,11 +467,13 @@ test "minimax_h3_image plugin: a kept set draws the staged image, reloads for ot
     const req: abi.Request = .{ .body = .of(pack.fx.body), .machine = &m, .dir = &dir };
     try testing.expect(table.step(e, &req, &progress).isOk());
     try testing.expectEqualStrings(staged, e.png);
+    try testing.expectEqual(mlx.cudaAvailable(), e.resident.held());
+    if (!e.resident.held()) return;
     const encoder = e.resident.te.?.layers.ptr;
     const dit = e.resident.dit.?.blocks.ptr;
     const decoder = e.resident.video_decoder.?.blocks.ptr;
     try testing.expect(e.resident.bytes > 0);
-    try testing.expectEqual(mlx.cudaAvailable(), during > bill);
+    try testing.expect(during > bill);
     try testing.expectEqual(@as(usize, bill), pool.Limit.now());
     try testing.expect(table.step(e, &req, &progress).isOk());
     try testing.expectEqualStrings(staged, e.png);
@@ -508,7 +511,7 @@ test "minimax_h3_image plugin: a kept set draws the staged image, reloads for ot
     during = 0;
     try testing.expect(table.step(e, &req, &progress).isOk());
     try testing.expect(!e.resident.held());
-    try testing.expectEqual(mlx.cudaAvailable(), during >= 8 << 30);
+    try testing.expect(during >= 8 << 30);
 }
 
 fn writeFixtureLora(a: std.mem.Allocator, dir: std.Io.Dir, name: []const u8, seed: u64, specs: []const struct { []const u8, []const u8, u64, u64 }) ![]u8 {

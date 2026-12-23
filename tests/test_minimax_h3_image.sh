@@ -207,15 +207,17 @@ else
   echo "FAIL: runtime LoRA check (d0=$d0 d1=$d1)"; rc=1
 fi
 
-# [8] the same request twice in a row: the second loads neither the text encoder nor the DiT and draws the same picture.
+# [8] the same request twice in a row draws the same picture; on CUDA the second loads neither the text encoder nor the DiT.
 B='{"prompt":"a lighthouse on a cliff","size":"512x384","seed":3,"min_generation_area":196608}'
 k1=$(post "$B" "$OUT/keep1.png")
 n=$(grep -c "resident hit" "$LOG")
 k2=$(post "$B" "$OUT/keep2.png")
+hits=$(($(grep -c "resident hit" "$LOG") - n))
 free=$(grep -o 'available [0-9]*' "$LOG" | head -1 | tr -dc 0-9)
 if [ "$k1$k2" != 512x384512x384 ] || ! cmp -s "$OUT/keep1.png" "$OUT/keep2.png"; then echo "FAIL: a request failed or the second drew another picture ($k1, $k2)"; rc=1
+elif [ "$(uname)" = Darwin ]; then [ $hits = 0 ] && echo "PASS: a Mac frees every stage, same picture" || { echo "FAIL: a Mac kept the model"; rc=1; }
 elif [ "${free:-0}" -lt 60 ]; then echo "SKIP: the set, a request and the margin need up to 60 GB free, ${free:-?} GB were"
-elif [ $(($(grep -c "resident hit" "$LOG") - n)) = 2 ]; then echo "PASS: the second request hit the text encoder and the DiT, same picture"
+elif [ $hits = 2 ]; then echo "PASS: the second request hit the text encoder and the DiT, same picture"
 else echo "FAIL: the second request loaded the model again"; rc=1; fi
 
 echo "outputs: $OUT"

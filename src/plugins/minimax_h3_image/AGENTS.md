@@ -27,8 +27,8 @@ Pack: `ddalcu/MiniMax-H3-Image-MLX-Serve-4bit`, converter `tests/convert_minimax
   top-left to whole VAE cells, its latent to whole patches; its posterior is SAMPLED and rounded through f16.
 - A request smaller than `min_generation_area` is generated on a larger canvas at its aspect and resized back as the
   release does: truncated to u8, then Pillow Lanczos (`qwen_vision.resizeInterleavedPil`).
-- A request is priced on its own rows (`requestRows`) before any stage loads, by H3's `Resident.plan`: the set stays loaded
-  while it, the request and a margin fit (`MLX_SERVE_H3_RESIDENT=0`: never), else every stage is freed after its use.
+- A request is priced on its own rows (`requestRows`) before any stage loads, by H3's `Resident.plan`: on CUDA the set
+  stays loaded while it, the request and a margin fit (`MLX_SERVE_H3_RESIDENT=0`: never), else each stage is freed after use.
   The kept set is larger than the load bill a CUDA job runs under, so the job lifts MLX's memory limit (`liftLimit`).
 - The pack has one schedule, so a kept DiT still frees its modulation weights: `scheduleTs` holds the steps and the
   references' clock, and other adapters reload the DiT. A load that fails releases the whole set.
