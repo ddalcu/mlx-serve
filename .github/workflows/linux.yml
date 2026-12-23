@@ -37,7 +37,7 @@ on:
 
 concurrency:
   group: linux-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   APT_PACKAGES: cmake liblapacke-dev libopenblas-dev libavahi-compat-libdnssd-dev
