@@ -36,7 +36,8 @@ pub fn converted(name: []const u8) bool {
     return false;
 }
 
-fn tensorBytes(v: std.json.Value) u64 {
+/// A header entry's stored bytes; 0 for an entry without `data_offsets`.
+pub fn tensorBytes(v: std.json.Value) u64 {
     const off = (if (v == .object) v.object.get("data_offsets") else null) orelse return 0;
     if (off != .array or off.array.items.len != 2 or off.array.items[0] != .integer or off.array.items[1] != .integer) return 0;
     return @intCast(@max(off.array.items[1].integer - off.array.items[0].integer, 0));
