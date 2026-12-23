@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **`X-Ablation` works on DeepSeek-V4.1 under `--dist tensor`**: every Mac runs the request's ablation.
+
 - **NemoChonk takes images on `--dist tensor`**, with or without batched decode, and a plugin that cannot is refused by name instead of giving its ranks different rows.
 
 - **A request under a cache variant starts cold on a model that keeps its own conversation state** (DeepSeek-V4.1 streamed or split): `+glp`, adapter and `X-Cache-Group` requests no longer resume another request's rows.

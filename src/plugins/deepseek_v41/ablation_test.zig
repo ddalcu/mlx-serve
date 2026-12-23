@@ -124,6 +124,25 @@ test "deepseek_v41 ablation: a batch reads each slot's own row, strength and key
     try testing.expectError(error.AblationStrength, ablation.ofSlot(&f, 0));
 }
 
+test "deepseek_v41 ablation: what crosses to a tensor rank ablates as the original" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    var sc = Scope.init(testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    const y = try f32s(&sc, &.{ 1, 2, 3, 4 }, &.{ 1, 4 });
+    var ab = try along(&sc, &.{ 0.5, 0.5, 0.5, 0.5 }, 0.5);
+    ab.key = 0xfeed;
+    const w = try ablation.toWire(ab, sc.s);
+    defer _ = mlx.mlx_array_free(w.r);
+    const back = try ablation.fromWire(w, 4, sc.s);
+    defer back.deinit();
+    try testing.expectEqual(ab.key, back.key);
+    const want = try dsv41.hostF32(try ablation.ablateWith(&sc, ab, y));
+    defer testing.allocator.free(want);
+    const got = try dsv41.hostF32(try ablation.ablateWith(&sc, back, y));
+    defer testing.allocator.free(got);
+    try expectClose(want, got);
+}
+
 test "deepseek_v41 ablation: a write loses s times its component along r, in its own dtype" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var sc = Scope.init(testing.allocator, mlx.gpuStream());
