@@ -271,6 +271,9 @@ pub const ReasoningGate = struct {
     trail_ws_buf: std.ArrayList(u8) = .empty,
     lead_ws_buf: std.ArrayList(u8) = .empty,
     content_scratch: std.ArrayList(u8) = .empty,
+    /// A tools stream's trailing whitespace, unsent until more text or a call decides it: the finished
+    /// reply trims it off ahead of a call, and a model copies what history carries back.
+    content_ws: std.ArrayList(u8) = .empty,
 
     // Text-mode state (used iff `!atomic.active()`)
     in_think_block: bool,
@@ -325,6 +328,7 @@ pub const ReasoningGate = struct {
         self.trail_ws_buf.deinit(allocator);
         self.lead_ws_buf.deinit(allocator);
         self.content_scratch.deinit(allocator);
+        self.content_ws.deinit(allocator);
         self.think_buf.deinit(allocator);
         self.muse_head.deinit(allocator);
         self.emit_buf.deinit(allocator);
@@ -448,7 +452,20 @@ pub const ReasoningGate = struct {
 
     /// End-of-stream tail flush for a gated stream when no tool calls were parsed: returns any
     /// remaining reasoning and whether/how buffered content may be emitted.
-    pub fn endTail(self: *const ReasoningGate, allocator: std.mem.Allocator) !EndTail {
+    pub fn endTail(self: *ReasoningGate, allocator: std.mem.Allocator) !EndTail {
+        var tail = try self.slabTail(allocator);
+        errdefer tail.deinit(allocator);
+        // A call cut short takes the held whitespace with it, as the finished reply's trim does.
+        const slab = self.token_slab.items;
+        const cut_short = tail.content.len == 0 and trimLeakedToolMarkup(slab).len < slab.len;
+        if (self.content_ws.items.len > 0 and !cut_short) {
+            try self.content_ws.appendSlice(allocator, tail.content);
+            tail.content = self.content_ws.items;
+        }
+        return tail;
+    }
+
+    fn slabTail(self: *const ReasoningGate, allocator: std.mem.Allocator) !EndTail {
         const is_bare = isBareThinkDialect(self.dialect);
         if (self.atomic.active() or (is_bare and self.think_closed)) {
             const can_emit = if (self.atomic.active()) !self.router.inThink() else true;
@@ -495,9 +512,15 @@ pub const ReasoningGate = struct {
     }
 
     fn pushContent(self: *ReasoningGate, allocator: std.mem.Allocator, bytes: []const u8) !void {
-        if (bytes.len == 0) return;
-        const sp = try self.appendBytes(allocator, bytes);
+        var out = bytes;
+        if (self.has_tools) {
+            try self.content_ws.appendSlice(allocator, bytes);
+            out = std.mem.trimEnd(u8, self.content_ws.items, " \t\r\n");
+        }
+        if (out.len == 0) return;
+        const sp = try self.appendBytes(allocator, out);
         try self.raw_events.append(allocator, .{ .content = sp });
+        if (self.has_tools) consumePrefix(&self.content_ws, sp.len);
     }
 
     fn materializeEvents(self: *ReasoningGate, allocator: std.mem.Allocator) ![]const Event {
@@ -1222,6 +1245,46 @@ test "ReasoningGate atomic: lead_ws, tool-markup trim, budget=0, trailing newlin
         try testing.expectEqualStrings("hi</think>!", out.content);
         try testing.expectEqualStrings("ST", g.matched_stop.?);
     }
+}
+
+// A tools stream delivers the finished reply's bytes: whitespace ahead of a call never leaves.
+test "ReasoningGate: a tools stream holds trailing whitespace until more text or a call decides it" {
+    const a = testing.allocator;
+    const Case = struct { tokens: []const []const u8, called: bool, want: []const u8 };
+    const cases = [_]Case{
+        .{ .tokens = &.{ "Next.", "\n\n", "<｜DSML｜ calls>" }, .called = true, .want = "Next." },
+        .{ .tokens = &.{ "Next.\n\n", "<｜DSML｜ calls>" }, .called = true, .want = "Next." },
+        .{ .tokens = &.{ "a", "\n\n", "b", " \n" }, .called = false, .want = "a\n\nb \n" },
+        // A call cut short parses as nothing and takes its whitespace with it.
+        .{ .tokens = &.{ "Next.", "\n\n", "<｜DSML｜ calls>" }, .called = false, .want = "Next." },
+    };
+    for (cases) |case| for ([_]bool{ true, false }) |atomic| {
+        var g = ReasoningGate.init(.{
+            .dialect = .bare_think,
+            .atomic = if (atomic) .{ .opener = OPENER, .closer = CLOSER } else .{},
+            .prompt_opened_think = atomic,
+            .gated = true,
+            .has_tools = true,
+        });
+        defer g.deinit(a);
+        var sent: std.ArrayList(u8) = .empty;
+        defer sent.deinit(a);
+        if (atomic) _ = try g.step(a, CLOSER, "</think>", &.{}, 0);
+        for (case.tokens) |t| for (try g.step(a, 1, t, &.{}, 0)) |ev| switch (ev) {
+            .content => |c| try sent.appendSlice(a, c),
+            else => {},
+        };
+        for (try g.finish(a)) |ev| switch (ev) {
+            .content => |c| try sent.appendSlice(a, c),
+            else => {},
+        };
+        if (!case.called) {
+            const tail = try g.endTail(a);
+            defer tail.deinit(a);
+            try sent.appendSlice(a, tail.content);
+        }
+        try testing.expectEqualStrings(case.want, sent.items);
+    };
 }
 
 test "ReasoningGate text mode: Gemma mid-turn re-open, bare_think foreign immunity, and endTail" {
