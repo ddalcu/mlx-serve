@@ -274,6 +274,7 @@ test {
     _ = @import("engines/mlx/spec/dspine2/manifest.zig");
     _ = @import("engines/mlx/spec/dspine2/weights.zig");
     _ = @import("engines/mlx/spec/dspine2/graph.zig");
+    _ = @import("engines/mlx/spec/dspine2/taps.zig");
     _ = @import("sdk/spec/mtp/mtp.zig");
     _ = @import("engines/mlx/spec/mtp_test.zig");
     _ = @import("engines/mlx/spec/round_cost.zig");
