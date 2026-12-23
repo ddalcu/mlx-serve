@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A chat request to an embedding model is refused** with a pointer to `/v1/embeddings`, instead of answering with repeated noise, and such a model is no longer picked as the default.
+
 - **A long DeepSeek-V4.1 turn that only fits once its cached prefix is evicted now restores that prefix by move** instead of re-reading the whole conversation cold (#1217).
 
 - **A MiniMax-H3 video request that names no `width`/`height` now generates at the model's trained 1344×768 canvas** instead of a 256×256 one (#1581). A body that gives one axis still takes it; the other fills from the trained canvas.

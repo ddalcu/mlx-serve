@@ -14,7 +14,8 @@ const PluginEngine = @import("../media_jobs/plugin/engine.zig").Engine;
 /// from a LoadedModel by `textGenTargetOf`; kept as plain facts so the
 /// decision is hermetically testable.
 pub const TextGenTarget = struct {
-    is_encoder_only: bool = false,
+    /// An embedding model, encoder or pooled decoder: what its chat would return is noise.
+    embeds_only: bool = false,
     arch_hint: []const u8 = "",
     has_image_engine: bool = false,
     has_audio_engine: bool = false,
@@ -92,7 +93,7 @@ pub fn imageUrlOfPart(part: std.json.ObjectMap) ?[]const u8 {
 }
 
 pub fn textGenRejectReason(t: TextGenTarget) ?[]const u8 {
-    if (t.is_encoder_only) return "Encoder-only models do not support text generation. Use /v1/embeddings instead.";
+    if (t.embeds_only) return "Embedding models do not support text generation. Use /v1/embeddings instead.";
     if (std.mem.eql(u8, t.arch_hint, "qwen3_forced_aligner")) return "This is a forced aligner: it times the words of a transcript and serves no request itself. Target a Qwen3-ASR model on /v1/audio/transcriptions; verbose_json, srt and vtt use the aligner.";
     const modality: ?media_mod.Modality = blk: {
         if (t.has_image_engine) break :blk .image;
@@ -120,7 +121,7 @@ pub fn textGenTargetOf(lm: *LoadedModel) TextGenTarget {
     // `text_gen_reject` is the authoritative barrier either way.
     const cpu_state_stable = lm.state != .loading;
     return .{
-        .is_encoder_only = cpu_state_stable and lm.config != null and lm.config.?.is_encoder_only,
+        .embeds_only = cpu_state_stable and lm.config != null and lm.config.?.hasEmbeddingCapability(),
         .arch_hint = lm.arch_hint,
         .has_image_engine = PluginEngine.serves(lm.media_plugin, media_mod.Modality.image),
         .has_audio_engine = PluginEngine.serves(lm.media_plugin, media_mod.Modality.audio),
@@ -135,7 +136,7 @@ pub fn textGenTargetOf(lm: *LoadedModel) TextGenTarget {
 
 test "textGenTargetOf: reads config unless the entry is mid-load" {
     // Bar: a `.loading` entry's retained CPU state can be freed off-mutex, so
-    // the encoder-only flag must not come from `config` in that state.
+    // the embedding flag must not come from `config` in that state.
     const io = std.Io.Threaded.global_single_threaded.io();
     var reg = try model_registry_mod.ModelRegistry.init(std.testing.allocator, io, null, 3, 0, null);
     defer reg.deinit();
@@ -151,15 +152,15 @@ test "textGenTargetOf: reads config unless the entry is mid-load" {
 
     // Resident, and retained across an unload: the pre-load 400 still fires.
     e.state = .ready;
-    try std.testing.expect(textGenTargetOf(e).is_encoder_only);
+    try std.testing.expect(textGenTargetOf(e).embeds_only);
     e.state = .unloaded;
-    try std.testing.expect(textGenTargetOf(e).is_encoder_only);
+    try std.testing.expect(textGenTargetOf(e).embeds_only);
     try std.testing.expect(textGenRejectReason(textGenTargetOf(e)) != null);
 
     // Mid-load: no config read at all, so the route falls through to
     // `ensureLoaded` and the authoritative post-load check.
     e.state = .loading;
-    try std.testing.expect(!textGenTargetOf(e).is_encoder_only);
+    try std.testing.expect(!textGenTargetOf(e).embeds_only);
     try std.testing.expect(textGenRejectReason(textGenTargetOf(e)) == null);
 }
 
@@ -258,9 +259,8 @@ test "textGenRejectReason: media + encoder models rejected, chat models pass (SI
     try std.testing.expect(std.mem.indexOf(u8, textGenRejectReason(.{ .arch_hint = "AudioVideo" }).?, "/v1/video/generations") != null);
     try std.testing.expect(std.mem.indexOf(u8, textGenRejectReason(.{ .has_mesh_engine = true }).?, "/v1/3d/generations") != null);
 
-    // Encoder-only keeps its dedicated message (pre-existing guard, now
-    // routed through the same decision).
-    try std.testing.expect(std.mem.indexOf(u8, textGenRejectReason(.{ .is_encoder_only = true }).?, "/v1/embeddings") != null);
+    // An embedding model names its own route.
+    try std.testing.expect(std.mem.indexOf(u8, textGenRejectReason(.{ .embeds_only = true }).?, "/v1/embeddings") != null);
     // The forced aligner serves nothing itself: it points at the ASR that uses it.
     try std.testing.expect(std.mem.indexOf(u8, textGenRejectReason(.{ .arch_hint = "qwen3_forced_aligner" }).?, "Qwen3-ASR") != null);
 
