@@ -339,7 +339,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         publishHotCacheResidency(sch);
     } else {
         // DeepSeek-V4.1 keeps its own state: a prompt that extends its last one resumes there.
-        const resume_at = if (slot.ctx.ablation == null) plugin_driver.resumePrompt(xfm_ptr, &slot.ctx, slot.full_prompt, slot.vision_embeddings) else null;
+        const resume_at = plugin_driver.resumePrompt(xfm_ptr, &slot.ctx, slot.cache_variant, slot.full_prompt, slot.vision_embeddings);
         const resumed: u64 = resume_at orelse 0;
         if (resumed > 0) {
             hot_matched = @intCast(resumed);

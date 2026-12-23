@@ -583,8 +583,8 @@ test "formatChat: an image keeps its place after text that spells a control toke
         .chat_template = "{% for m in messages %}{{ m.content }}{% endfor %}",
         .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a, .image_placeholder = "<image>", .media_ids = .{ 1000, 0, 0 },
     };
-    const images = [_]ImageData{.{ .pixels = "", .width = 32, .height = 32, .text_lines = 2 }};
-    const ids = try formatChat(a, &tok, &.{.{ .role = "user", .content = "The <image> tag\nmarks this:\nWhat is it?", .images = &images }}, &config, null, null, true, null, false);
+    const images = [_]ImageData{.{ .pixels = "", .width = 32, .height = 32, .text_lines = 3 }};
+    const ids = try formatChat(a, &tok, &.{.{ .role = "user", .content = "The <image> tag\nmarks this:\n\nWhat is it?", .images = &images }}, &config, null, null, true, null, false);
     defer a.free(ids);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u32, ids, &.{1000}));
     const text = try tok.decode(a, ids, false);
