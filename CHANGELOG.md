@@ -4,6 +4,8 @@
 
 - **`--lora` adapts Qwen4's attention**: an adapter on the full-attention layers' q/k/v/o projections now loads on Qwen4 and Qwen3.8-Flash-Next packs, beside `lm_head`.
 
+- **Qwen3-TTS Base clones a clip's delivery, not just its voice**: send `ref_text`, the transcript of `ref_audio`, and speech continues the recording; `warm_only` readies up to 8 clips to switch between.
+
 - **Requests that arrive together with the same prompt read it once** for models that own their cache (DeepSeek-V4.1, outside plugins): the prompt is saved when it has been read, not when its answer ends.
 
 - **A multi-Mac server whose model failed to load now exits on SIGTERM** instead of hanging until killed.
@@ -28,7 +30,7 @@
 
 - **`--lora` and `--glp` are refused where nothing would apply them** (llama.cpp GGUFs and the other engines beside MLX) instead of being silently ignored; a pack on the Neural Engine falls back to the GPU (#2013).
 
-- **Live facial and head motion from speech**: `stella_gnm_motion` packs (15 or 30 fps) serve `POST /v1/audio/motion` in chunks or whole clips, and `/v1/audio/conversation?motion_model=` streams the listener's motion.
+- **Live facial, head and body motion from speech**: `stella_gnm_motion` packs (15 or 30 fps, body channels where the pack has them) serve `POST /v1/audio/motion` in chunks or whole clips, and `/v1/audio/conversation?motion_model=` streams the listener's motion.
 
 - **A chat request to an embedding model is refused** with a pointer to `/v1/embeddings`, instead of answering with repeated noise, and such a model is no longer picked as the default.
 

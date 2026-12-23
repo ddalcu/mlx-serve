@@ -32,7 +32,27 @@ pub fn billLoad(dir: *const abi.PackDir, m: *const abi.Machine) callconv(.c) u64
     return bill.safetensorsIn(dir, "");
 }
 
+/// What encoding a clip takes at its peak, a byte of the body (base64 PCM16, 3/8 of a sample): ~62 MB a second of clip.
+const clip_peak_per_byte = 970;
+
+/// The load bill covers a job, but for a transcript clone: that one may encode its clip.
 pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str) callconv(.c) u64 {
-    _ = .{ dir, m, body };
-    return 0;
+    if (std.mem.indexOf(u8, body.slice(), "\"ref_text\"") == null) return 0;
+    // 30 s of clip, the most a job encodes.
+    const clip: u64 = @min(body.slice().len, 30 * 64000);
+    return billLoad(dir, m) + clip * clip_peak_per_byte;
+}
+
+const fixture = @import("../../sdk/testing/fixture.zig");
+
+test "qwen3_tts bills: a transcript clone adds its clip's encode, up to the longest clip" {
+    const none: fixture.MemDir = .{ .files = &.{} };
+    const dir = none.packDir();
+    const m: abi.Machine = .{};
+    const load = billLoad(&dir, &m);
+    try std.testing.expectEqual(0, billRequest(&dir, &m, .of("{\"input\":\"hi\",\"ref_audio\":\"AAAA\"}")));
+    const body = "{\"input\":\"hi\",\"ref_audio\":\"AAAA\",\"ref_text\":\"so\"}";
+    try std.testing.expectEqual(load + body.len * clip_peak_per_byte, billRequest(&dir, &m, .of(body)));
+    const long = body ++ @as([1 << 21]u8, @splat(' '));
+    try std.testing.expectEqual(load + 30 * 64000 * clip_peak_per_byte, billRequest(&dir, &m, .of(long)));
 }
