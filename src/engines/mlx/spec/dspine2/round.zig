@@ -174,7 +174,8 @@ fn buildInputs(
     // anc_tok [1] i32, anc_pos [1] i32, valid_prev [1] bool.
     const anc_tok_v: i32 = @intCast(gen.next_token_id);
     const anc_tok = try self.track(allocator, i32Arr(&anc_tok_v, &[_]c_int{1}));
-    const anc_pos_i: i64 = @as(i64, @intCast(anchor_pos)) + @as(i64, gen.ctx.mrope_delta);
+    const anc_pos_delta: i64 = if (gen.ctx.mrope_pos != null) gen.ctx.mrope_delta else 0;
+    const anc_pos_i: i64 = @as(i64, @intCast(anchor_pos)) + anc_pos_delta;
     const anc_pos_v: i32 = @intCast(anc_pos_i);
     const anc_pos_a = try self.track(allocator, i32Arr(&anc_pos_v, &[_]c_int{1}));
     const vp_v: bool = anchor_pos > 0;
@@ -253,11 +254,18 @@ fn buildInputs(
     }
     const gdn_bnd_valid = try self.track(allocator, boolArr(&bv, &[_]c_int{ 1, 3 }));
 
+    // The tap context keeps the rolling hidden as [1,1,H] (commit slices a
+    // row of the [1,S,H] capture); the draft graph's `h_prev` is [c,H].
+    var hp = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(hp);
+    try mlx.check(mlx.mlx_reshape(&hp, tap.h_last, &[_]c_int{ 1, @intCast(model.cfg.hidden_size) }, 2, s));
+    const h_prev = try self.track(allocator, hp);
+
     self.inp = .{
         .anc_tok = anc_tok,
         .anc_pos = anc_pos_a,
         .valid_prev = valid_prev,
-        .h_prev = tap.h_last,
+        .h_prev = h_prev,
         .aux_prev = aux_prev,
         .qsa_k = qsa_k,
         .qsa_v = qsa_v,
