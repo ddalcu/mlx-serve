@@ -544,9 +544,22 @@ check("steps.mlxcache.outputs.cache-hit != 'true'" in str(zsteps.get("Build mlx 
       "zig-stage skips redundant xcrun/build-mlx.sh on mlx-stage cache hit")
 
 lsteps = cache_steps(linux["jobs"]["cuda"])
+l_r_tc = lsteps.get("Restore Zig toolchain", {})
+l_s_tc = lsteps.get("Save Zig toolchain", {})
+l_tk = l_r_tc.get("with", {}).get("key", "")
+ptsteps = cache_steps(linux["jobs"]["plugin-trust"])
+pt_r_tc = ptsteps.get("Restore Zig toolchain", {})
+pt_r_glb = ptsteps.get("Restore Zig global cache", {})
 l_r_glb = lsteps.get("Restore Zig global cache", {})
 l_s_glb = lsteps.get("Save Zig global cache", {})
 l_gk = l_r_glb.get("with", {}).get("key", "")
+check(pt_r_tc.get("with", {}).get("path", "").strip() == ".zig-toolchain"
+      and pt_r_tc.get("with", {}).get("key", "") == l_tk
+      and l_s_tc.get("with", {}).get("key", "") == l_tk,
+      "linux.yml: plugin-trust restores the cached .zig-toolchain saved by cuda")
+check(pt_r_glb.get("with", {}).get("path", "").strip() == "~/.cache/zig"
+      and pt_r_glb.get("with", {}).get("key", "") == l_gk,
+      "linux.yml: plugin-trust restores the cached ~/.cache/zig saved by cuda")
 check(l_r_glb.get("with", {}).get("path", "").strip() == "~/.cache/zig"
       and l_s_glb.get("with", {}).get("path", "").strip() == "~/.cache/zig",
       "linux.yml: Zig global cache targets ~/.cache/zig")
