@@ -55,9 +55,16 @@ pub fn caps(dir: *const abi.PackDir, out: *abi.MediaCaps) callconv(.c) void {
     };
 }
 
+/// Whether the DiT's block linears load as MXFP8 copies, about twice a 4-bit pack's bytes: only where they leave a
+/// quarter of the GPU's memory to the forward, so a 16 GB card keeps the 9B packed.
+pub fn fp8(dir: *const abi.PackDir, m: *const abi.Machine) bool {
+    return m.takesMxfp8() and pack_bytes.residentMxfp8(dir) <= m.gpu_working_set / 4 * 3;
+}
+
 /// Everything stays resident (the text encoder too, except in low-memory mode); the DiT at its int8 copy under
-/// `--w8a8`.
+/// `--w8a8`, at its MXFP8 one where `fp8` says so.
 pub fn billLoad(dir: *const abi.PackDir, m: *const abi.Machine) callconv(.c) u64 {
+    if (fp8(dir, m)) return pack_bytes.residentMxfp8(dir);
     return pack_bytes.residentWeights(dir, m, true);
 }
 
@@ -73,6 +80,7 @@ pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str
 
 const testing = std.testing;
 const fixture = @import("../../sdk/testing/fixture.zig");
+const tensors = @import("../../sdk/testing/tensors.zig");
 
 test "flux2 config: claimed by type, or configless by its DiT marker" {
     const mem: fixture.MemDir = .{ .files = &.{.{ .name = "transformer/model.safetensors.index.json", .bytes = "{\"weight_map\":{\"double_stream_modulation_img.linear.weight\":\"0.safetensors\"}}" }} };
@@ -86,4 +94,22 @@ test "flux2 config: claimed by type, or configless by its DiT marker" {
     var c: abi.MediaCaps = .{};
     caps(&none, &c);
     try testing.expect(!c.img2img and !c.edit and c.guidance and c.max_dim == 1536);
+}
+
+test "flux2 config: MXFP8 copies load, and are billed, only where they leave a quarter of the GPU's memory" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var dit = tensors.Tensors.init(arena.allocator(), 1);
+    try dit.rand("transformer_blocks.0.attn.to_q.weight", .{}, &.{ 64, 256 }, .BF16, 1);
+    const mem: fixture.MemDir = .{ .files = &.{.{ .name = "transformer/0.safetensors", .bytes = try dit.bytes() }} };
+    const dir = mem.packDir();
+    const copies = pack_bytes.residentMxfp8(&dir);
+    const packed_bytes = pack_bytes.residentWeights(&dir, &.{}, true);
+    try testing.expect(copies != packed_bytes);
+    for ([_]struct { m: abi.Machine, want: u64 }{
+        .{ .m = .{ .mxfp8 = true, .gpu_working_set = copies * 2 }, .want = copies },
+        .{ .m = .{ .mxfp8 = true, .gpu_working_set = copies }, .want = packed_bytes },
+        .{ .m = .{ .gpu_working_set = copies * 2 }, .want = packed_bytes },
+        .{ .m = .{ .size = @offsetOf(abi.Machine, "mxfp8"), .mxfp8 = true, .gpu_working_set = copies * 2 }, .want = packed_bytes },
+    }) |c| try testing.expectEqual(c.want, billLoad(&dir, &c.m));
 }

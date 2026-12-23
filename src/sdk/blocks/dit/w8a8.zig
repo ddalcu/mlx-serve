@@ -86,7 +86,7 @@ pub fn residentBytes(io: std.Io, dir: std.Io.Dir, name: []const u8) ?u64 {
     if (len > 64 << 20) return null;
     const hdr = a.alloc(u8, @intCast(len)) catch return null;
     rs.interface.readSliceAll(hdr) catch return null;
-    return bill.residentFromHeader(a, hdr, eligible);
+    return bill.residentFromHeader(a, hdr, .int8, eligible);
 }
 
 pub const Weight = struct {

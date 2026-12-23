@@ -63,7 +63,8 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         out.* = Verdict.refuse(.failed, "flux2: out of memory");
         return null;
     };
-    const f = engine_mod.Engine.loadOn(io, gpa, ctx.model_dir.slice(), .{ .ctx = ctx.stream.ctx }, if (ctx.machine) |m| m.low_mem else false) catch |err| {
+    const m = ctx.machine orelse &abi.Machine{};
+    const f = engine_mod.Engine.loadOn(io, gpa, ctx.model_dir.slice(), .{ .ctx = ctx.stream.ctx }, m.low_mem, config.fp8(ctx.dir, m)) catch |err| {
         gpa.destroy(e);
         out.* = job.failure(err, "flux2: the pack does not load");
         return null;
