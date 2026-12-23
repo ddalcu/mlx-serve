@@ -11,7 +11,8 @@ fp8g::gemm<BM_, BN_, WARPS_M_, WARPS_N_, STAGES_, GROUP_N_>({x, xs}, {w, ws}, si
     const auto* src = reinterpret_cast<const __nv_bfloat16*>(g_smem + row * fp8g::ROW<BN_>) + c % PER * 128;
     auto* dst = y + ((size_t)head * M + l) * 128;
     if (head < QN_ + KN_) {
-      norm_rope<HALF_>(dst, src, head < QN_ ? qn : kn, cs + l * 64, sn + l * 64, eps[0]);
+      constexpr int ANGLES = HALF_ ? HALF_ : 64;
+      norm_rope<HALF_>(dst, src, head < QN_ ? qn : kn, cs + l * ANGLES, sn + l * ANGLES, eps[0]);
     } else {
       reinterpret_cast<uint2*>(dst)[threadIdx.x & 31] = reinterpret_cast<const uint2*>(src)[threadIdx.x & 31];
     }

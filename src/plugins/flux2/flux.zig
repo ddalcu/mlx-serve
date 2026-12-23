@@ -707,7 +707,7 @@ fn doubleBlock(parent: *Graph, b: *const DoubleBlock, x: Array, ctx: StepCtx) !A
 
 /// `res` + `gate` · (rows @ W^T), the output half of a residual branch.
 fn residualFp8(g: *Graph, x: gemm_fp8.Rows, x2: ?gemm_fp8.Rows, w: *const mxfp8.Weight, res: Array, gate: Array) !?Array {
-    return gemm_fp8.matmulAdd(g, x, x2, w, res, try g.reshape(gate, &.{ops.shape(res)[2]}));
+    return gemm_fp8.matmulAdd(g, x, x2, w, res, gate, null);
 }
 
 /// x @ W^T with its q (RMS norm `nq`), k (`nk`) and v rows as SDPA reads them, over rope rows lo..hi: `parts` says which
@@ -733,7 +733,7 @@ fn singleFp8(parent: *Graph, b: *const SingleBlock, x: Array, ctx: StepCtx) !?Ar
     var g = parent.scope();
     defer g.deinit();
     const m = ctx.ms;
-    const p = (try headsFp8(&g, (try gemm_fp8.adaNorm(&g, x, .layer, m[1], m[0])) orelse return null, wi, @splat(true), 0, ctx.nj, b.nq, b.nk, ctx)) orelse return null;
+    const p = (try headsFp8(&g, (try gemm_fp8.adaNorm(&g, x, .layer, m[1], m[0], null)) orelse return null, wi, @splat(true), 0, ctx.nj, b.nq, b.nk, ctx)) orelse return null;
     const at = (try gemm_fp8.quantizeHeads(&g, try g.sdpa(p.y[0], p.y[1], p.y[2], attnScale(ctx), .none), null, 0, ctx.nj)) orelse return null;
     return try parent.keep((try residualFp8(&g, at, p.act, wo, x, m[2])) orelse return null);
 }
@@ -755,7 +755,7 @@ fn doubleFp8(parent: *Graph, b: *const DoubleBlock, x: Array, ctx: StepCtx) !?Ar
     var h: [3][2]Array = undefined;
     for (0..2) |i| {
         xs[i] = try g.sliceAxis(x, 1, span[i], span[i + 1]);
-        const r = (try gemm_fp8.adaNorm(&g, xs[i], .layer, mods[i][1], mods[i][0])) orelse return null;
+        const r = (try gemm_fp8.adaNorm(&g, xs[i], .layer, mods[i][1], mods[i][0], null)) orelse return null;
         const norms = if (i == 0) .{ b.naq, b.nak } else .{ b.nq, b.nk };
         for (&h, w[i][0..3], 0..) |*o, wt, j| {
             var part: [3]bool = @splat(false);
@@ -767,7 +767,7 @@ fn doubleFp8(parent: *Graph, b: *const DoubleBlock, x: Array, ctx: StepCtx) !?Ar
     for (&xs, 0..) |*o, i| {
         const rows = (try gemm_fp8.quantizeHeads(&g, at, null, span[i], span[i + 1])) orelse return null;
         const x1 = (try residualFp8(&g, rows, null, w[i][3], o.*, mods[i][2])) orelse return null;
-        const p = (try gemm_fp8.glu(&g, (try gemm_fp8.adaNorm(&g, x1, .layer, mods[i][4], mods[i][3])) orelse return null, w[i][4], .silu)) orelse return null;
+        const p = (try gemm_fp8.glu(&g, (try gemm_fp8.adaNorm(&g, x1, .layer, mods[i][4], mods[i][3], null)) orelse return null, w[i][4], .silu)) orelse return null;
         o.* = (try residualFp8(&g, p, null, w[i][5], x1, mods[i][5])) orelse return null;
     }
     return try parent.keep(try g.concat(&xs, 1));
