@@ -127,7 +127,7 @@ pub const Pack = struct {
     tail_hn: A,
     tail_en: A,
     tail_ln: A,
-    tail_gu: A, // [2*2048, H]
+    tail_gu: A, // [2*2048, 6144]
     tail_down: A, // [H, 2048]
     tail_pfx_norm: A,
     tail_qkv: A, // [3H, H]
@@ -162,7 +162,10 @@ pub const Pack = struct {
     /// Retain a raw checkpoint tensor for the lifetime of the pack.
     fn own(self: *Pack, raw: A) !A {
         var o = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_array_set(&o, raw));
+        if (mlx.mlx_array_set(&o, raw) != 0) {
+            _ = mlx.mlx_array_free(o);
+            return error.MlxError;
+        }
         return self.keep(o);
     }
 
@@ -200,13 +203,17 @@ pub const Pack = struct {
     }
 
     fn addScalar(self: *Pack, x: A, v: f32) !A {
+        const c = mlx.mlx_array_new_float(v);
+        defer _ = mlx.mlx_array_free(c);
         var o = mlx.mlx_array_new();
-        return self.res(mlx.mlx_add(&o, x, mlx.mlx_array_new_float(v), self.s), &o);
+        return self.res(mlx.mlx_add(&o, x, c, self.s), &o);
     }
 
     fn mulScalar(self: *Pack, x: A, v: f32) !A {
+        const c = mlx.mlx_array_new_float(v);
+        defer _ = mlx.mlx_array_free(c);
         var o = mlx.mlx_array_new();
-        return self.res(mlx.mlx_multiply(&o, x, mlx.mlx_array_new_float(v), self.s), &o);
+        return self.res(mlx.mlx_multiply(&o, x, c, self.s), &o);
     }
 
     fn sliceAxis(self: *Pack, x: A, axis: usize, start: c_int, stop: c_int) !A {
@@ -221,9 +228,15 @@ pub const Pack = struct {
         return self.res(mlx.mlx_slice(&o, x, &lo, sh.len, &hi, sh.len, &st, sh.len, self.s), &o);
     }
 
-    fn clip(self: *Pack, x: A, lo: f32, hi: f32) !A {
+    /// Integral clamp. Bounds must be int arrays: float scalars would promote
+    /// the result to float32 (and the gathered token ids must stay int32).
+    fn clipInt(self: *Pack, x: A, lo: c_int, hi: c_int) !A {
+        const l = mlx.mlx_array_new_int(lo);
+        defer _ = mlx.mlx_array_free(l);
+        const h = mlx.mlx_array_new_int(hi);
+        defer _ = mlx.mlx_array_free(h);
         var o = mlx.mlx_array_new();
-        return self.res(mlx.mlx_clip(&o, x, mlx.mlx_array_new_float(lo), mlx.mlx_array_new_float(hi), self.s), &o);
+        return self.res(mlx.mlx_clip(&o, x, l, h, self.s), &o);
     }
 
     /// Rows of a target vocabulary table at `ids` (gather axis 0).
@@ -264,6 +277,9 @@ fn f32HostData(raw: A) ![*]const f32 {
 }
 
 fn alibiTable(p: *Pack, nh: usize, b: usize) !A {
+    // graph.zig fixes SLOTS = 7 and head counts <= 16; refuse anything larger
+    // rather than overflowing this stack buffer.
+    if (nh > 64 or b > 7) return error.Dspine2GeometryMismatch;
     var buf: [64 * 7 * 7]f32 = undefined;
     const denom: f64 = @floatFromInt(@max(1, nh - 1));
     var i: usize = 0;
@@ -458,13 +474,16 @@ pub fn load(io: std.Io, allocator: std.mem.Allocator, s: S, model_dir: []const u
     p.core_ids = try p.astype(try rawTensor(&w, "bridge.core_ids"), .int32);
     {
         const cti = try rawTensor(&w, "bridge.cluster_token_ids");
-        p.cluster_token_ids = try p.clip(try p.astype(cti, .int32), 0, @floatFromInt(cfg.vocab_size - 1));
+        p.cluster_token_ids = try p.clipInt(try p.astype(cti, .int32), 0, @intCast(cfg.vocab_size - 1));
     }
     p.cluster_is_novel = try p.own(try rawTensor(&w, "bridge.cluster_is_novel"));
     p.qsp_alibi = try alibiTable(&p, cfg.qsp_num_heads, cfg.num_proposals);
     p.tail_alibi = try alibiTable(&p, cfg.tail_num_heads, cfg.num_proposals);
     {
-        const raw_inv_temp = try f32HostData(try rawTensor(&w, "bridge.raw_inv_temp"));
+        var sig_arr = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(sig_arr);
+        try mlx.check(mlx.mlx_sigmoid(&sig_arr, try rawTensor(&w, "bridge.raw_inv_temp"), p.s));
+        const sig_inv = try f32HostData(sig_arr); // MLX's own f32 sigmoid, as in the reference
         const write_scales = try f32HostData(try rawTensor(&w, "bridge.write_scales"));
         const steer_scales = try f32HostData(try rawTensor(&w, "bridge.steer_scales"));
         const pfx_q = try rawBf16(&p, &w, "bridge.pfx_q.weight", .{});
@@ -476,7 +495,6 @@ pub fn load(io: std.Io, allocator: std.mem.Allocator, s: S, model_dir: []const u
         const gate_biases = try rawF32(&p, &w, "bridge.gate_biases", .{});
         const rec_biases = try rawF32(&p, &w, "bridge.rec_gate_biases", .{});
         for (0..NUM_HOPS) |hop| {
-            const sig_inv = 1.0 / (1.0 + @exp(-raw_inv_temp[hop]));
             const steer_scale = steer_scales[hop];
             const steer_out_f32 = try rawF32(&p, &w, "bridge.steer_out_projs.{d}.weight", .{hop});
             const steer_out_scaled = try p.mulScalar(steer_out_f32, steer_scale);
@@ -489,7 +507,7 @@ pub fn load(io: std.Io, allocator: std.mem.Allocator, s: S, model_dir: []const u
                     break :blk try p.astype(try p.mulScalar(ru, rs[hop]), .bfloat16);
                 },
                 .router = try rawBf16(&p, &w, "bridge.cluster_routers.{d}.weight", .{hop}),
-                .beta = @floatCast(0.5 + 11.5 * sig_inv),
+                .beta = 0.5 + 11.5 * sig_inv[hop],
                 .emb_norm = try rawBf16(&p, &w, "bridge.emb_norms.{d}.weight", .{hop}),
                 .state_norm = try rawBf16(&p, &w, "bridge.state_norms.{d}.weight", .{hop}),
                 .w_hn_all = try p.concat(&.{ pfx_q, gate_q, try rawBf16(&p, &w, "bridge.ctx_mods.{d}.weight", .{hop}) }, 0),
@@ -562,6 +580,10 @@ test "dspine2 weights: packs the shipped checkpoint when it is on disk" {
     try std.testing.expectEqual(@as(c_int, 6144), mlx.getShape(p.tail_qkv)[0]);
     try std.testing.expectEqual(@as(c_int, 4096), mlx.getShape(p.tail_gu)[0]);
     try std.testing.expectEqual(@as(c_int, 5), mlx.getShape(p.probs_5x6)[0]);
+    try std.testing.expect(mlx.mlx_array_dtype(p.cluster_token_ids) == .int32);
+    try std.testing.expect(mlx.mlx_array_dtype(p.core_ids) == .int32);
+    try std.testing.expectEqual(@as(c_int, 1024), mlx.getShape(p.cluster_token_ids)[0]);
+    try std.testing.expectEqual(@as(c_int, 256), mlx.getShape(p.cluster_token_ids)[1]);
     try std.testing.expect(p.layers[2].gdn != null);
     try std.testing.expect(p.layers[2].gdn.?.mode == .readonly);
     try std.testing.expect(p.layers[3].gdn.?.mode == .inblock_wy);

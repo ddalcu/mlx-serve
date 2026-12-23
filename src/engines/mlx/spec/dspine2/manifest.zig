@@ -349,6 +349,12 @@ pub fn validateConfig(cfg: *const config_mod.Config) !void {
     if (cfg.qsp_top_clusters != 2) return error.Dspine2GeometryMismatch;
     if (cfg.tail_intermediate_size != cfg.hidden_size) return error.Dspine2GeometryMismatch;
     if (cfg.tail_num_heads != cfg.qsa_num_heads) return error.Dspine2GeometryMismatch;
+    // Geometry the draft graph hard-codes (SLOTS=7, 4-tap conv grouped by 16,
+    // top-k shortlist sizes).
+    if (cfg.block_size != 8 or cfg.num_proposals != 7) return error.Dspine2GeometryMismatch;
+    if (cfg.conv_kernel_size != 2 or cfg.conv_group_size != 16) return error.Dspine2GeometryMismatch;
+    if (cfg.k_sel != 2048 or cfg.w_loc != 512 or cfg.pass1_topk_cand != 1024) return error.Dspine2GeometryMismatch;
+    if (cfg.tail_num_heads != 16) return error.Dspine2GeometryMismatch;
     // Shapes that the checkpoint fixes and no config field names.
     const conv_rank: u32 = tensors[find("layers.0.attn_conv.kernel_projection.weight").?].shape[0];
     if (conv_rank != cfg.hidden_size / 4) return error.Dspine2GeometryMismatch;
