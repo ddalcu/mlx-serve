@@ -188,13 +188,13 @@ Connect a WebSocket to `/v1/audio/conversation?model=mlx-community/Qwen3-ASR-0.6
 
 The WebSocket handles input, speech detection and transcription. The client owns the conversation history, response requests, cancellation and playback. The file transcription API is unchanged.
 
-Add `&motion_model=<id>` for the listener's motion from a [motion model](#live-motion): the playback reference is the face's own voice, the microphone its partner's. Outside a reply the server sends binary messages about every 200 ms: u32 `0x4D4F0000 | flags` (flag bit 0: these frames start a new timeline), u32 frame count `K`, then `K × D` f32, all little-endian (`D` = 126 or 129, as [below](#live-motion)). The timeline restarts after `speech.started` and `response.stop`. A failure sends `{"type":"error","source":"motion",...}` and the conversation goes on; a motion model that cannot load turns motion off until the next connection. Recognition, chat, speech and motion are four models: start the server with `--max-resident-models 4` or more, or one is unloaded and loaded again each turn.
+Add `&motion_model=<id>` for the listener's motion from a [motion model](#live-motion): the playback reference is the face's own voice, the microphone its partner's. Outside a reply the server sends binary messages about every 200 ms: u32 `0x4D4F0000 | flags` (flag bit 0: these frames start a new timeline), u32 frame count `K`, then `K × D` f32, all little-endian (`D` as [below](#live-motion)). The timeline restarts after `speech.started` and `response.stop`. A failure sends `{"type":"error","source":"motion",...}` and the conversation goes on; a motion model that cannot load turns motion off until the next connection. Recognition, chat, speech and motion are four models: start the server with `--max-resident-models 4` or more, or one is unloaded and loaded again each turn.
 
 ### Live motion
 
 The Stella model itself is not published; this is the serving code only.
 
-`POST /v1/audio/motion?model=<id>` on a `stella_gnm_motion` pack: the body is raw little-endian f32 mono PCM of the face's own voice; the response is raw f32 `[frames][126]`, or `[frames][129]` when the pack has head translation (`has_translation`: x, y, z after the expressions), at the pack's rate, 15 or 30 Hz (head rotation vector, gaze, 121 expression values in the pack's `exp_indices` order), with `X-Motion-Start` (first frame's index), `X-Motion-Frames` and `X-Motion-Fps` headers.
+`POST /v1/audio/motion?model=<id>` on a `stella_gnm_motion` pack: the body is raw little-endian f32 mono PCM of the face's own voice; the response is raw f32 `[frames][D]` at the pack's rate, 15 or 30 Hz, with `X-Motion-Start` (first frame's index), `X-Motion-Frames` and `X-Motion-Fps` headers. A frame is the head rotation vector (3), gaze (2) and 121 expression values in the pack's `exp_indices` order, then what the pack's `config.json` declares: head translation x, y, z (`has_translation`) and 20 body values (`has_body`). So `D` is 126, 129 with translation, 149 with both.
 
 | Query | Meaning |
 |---|---|
