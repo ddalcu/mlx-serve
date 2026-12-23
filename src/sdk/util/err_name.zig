@@ -21,6 +21,7 @@ pub const Known = error{
     NotLoaded,
     OutOfMemory,
     PrefillDoesNotFit,
+    KVAnchorUnsupported,
     PromptLogprobsUnavailable,
     Shutdown,
     UnknownModelId,

@@ -132,6 +132,15 @@ pub fn mapGenerationError(err: anyerror, buf: []u8) GenErrorWire {
             .anthropic_type = "invalid_request_error",
             .message = PROMPT_LOGPROBS_UNAVAILABLE_MSG,
         },
+        // --kv-anchor: an override, transfer or tier that cannot carry per-layer
+        // formats is refused by name — the request's ask, a 400.
+        error.KVAnchorUnsupported => .{
+            .status_line = "400 Bad Request",
+            .code = 400,
+            .openai_type = "invalid_request_error",
+            .anthropic_type = "invalid_request_error",
+            .message = "this model runs a per-layer KV-anchor policy the requested operation cannot carry",
+        },
         // What the model's engine does not declare: refused by name, not silently ignored.
         error.EngineUnsupported => .{
             .status_line = "400 Bad Request",
@@ -847,4 +856,12 @@ test "sendEnsureLoadedError returns HTTP 400 for unsupported quant errors across
         try testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 400 Bad Request\r\n"));
         try testing.expect(std.mem.indexOf(u8, resp, "\"invalid_request_error\"") != null);
     }
+}
+
+test "an anchor refusal maps to a 400 invalid-request wire error" {
+    const t = std.testing;
+    var buf: [256]u8 = undefined;
+    const wire = mapGenerationError(error.KVAnchorUnsupported, &buf);
+    try t.expectEqual(@as(u32, 400), wire.code);
+    try t.expectEqualStrings("400 Bad Request", wire.status_line);
 }

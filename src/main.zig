@@ -385,6 +385,12 @@ fn printUsage(io: std.Io) void {
         \\                        off (default), 4, 8     — affine group quant.
         \\                          Per-request override via the `kv_quant`
         \\                          body field.
+        \\  --kv-anchor <b>:<n>   Allotrope anchor policy (arXiv:2612.14202):
+        \\                        the first and last <n> attention layers store
+        \\                        <b> bits (0 = dense), the middle keeps the
+        \\                        --kv-quant base. Requires --kv-quant 4|8.
+        \\                        Refused with --prefix-cache-disk, --cache-transfer
+        \\                        and --mtp-head-kv-quant (one-scheme boundaries).
         \\  --ablation-profiles <dir> --ablation-key-file <path>
         \\                      Per-request directional ablation (docs/api.md);
         \\                        the key file is 0600, at least 32 bytes.
@@ -1309,7 +1315,6 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, args[i], "--llama-ubatch") and i + 1 < args.len) {
             i += 1;
             server_mod.llama_settings.ubatch = parseLlamaInt(args[i], "--llama-ubatch", 0, 8192);
-
         } else if (std.mem.eql(u8, args[i], "--ssm-checkpoint-stride") and i + 1 < args.len) {
             // Phase 1 (perf-plan): per-position SSM/conv state snapshots during
             // chunked prefill enable multi-turn warm reuse on hybrid SSM
@@ -1418,6 +1423,14 @@ pub fn main(init: std.process.Init) !void {
                 log.err("--kv-quant: expected one of {{off, 4, 8}}; got '{s}'\n", .{args[i]});
                 std.process.exit(1);
             }
+        } else if (std.mem.eql(u8, args[i], "--kv-anchor") and i + 1 < args.len) {
+            i += 1;
+            const spec = parseKvAnchorSpec(args[i]) orelse {
+                log.err("--kv-anchor: expected <bits>:<layers> with bits in {{0, 4, 8}} and layers > 0; got '{s}'\n", .{args[i]});
+                std.process.exit(1);
+            };
+            kv_quant_config.anchor_bits = spec.bits;
+            kv_quant_config.anchor_layers = spec.layers;
         } else if (std.mem.eql(u8, args[i], "--engine") and i + 1 < args.len) {
             i += 1;
             if (std.mem.eql(u8, args[i], "auto")) {
@@ -1807,6 +1820,34 @@ pub fn main(init: std.process.Init) !void {
     switch (kv_quant_config.scheme) {
         .off => log.info("[args] kv-quant: off\n", .{}),
         .affine => log.info("[args] kv-quant: affine {d}-bit (group={d})\n", .{ kv_quant_config.bits, kv_quant_config.group_size }),
+    }
+    if (kv_quant_config.anchor_layers > 0) {
+        if (kv_quant_config.scheme != .affine) {
+            log.err("--kv-anchor requires an affine --kv-quant base (4 or 8)\n", .{});
+            std.process.exit(1);
+        }
+        // Every boundary that still treats the cache as ONE scheme refuses the
+        // anchor policy by name until it carries per-layer formats.
+        if (server_mod.launch().prefix_cache_disk_bytes > 0) {
+            log.err("--kv-anchor is unsupported with --prefix-cache-disk: the SSD tier serializes one scheme per cache\n", .{});
+            std.process.exit(1);
+        }
+        if (cache_transfer_loopback or cache_transfer_key_file != null) {
+            log.err("--kv-anchor is unsupported with --cache-transfer: the peer wire encodes one scheme per cache\n", .{});
+            std.process.exit(1);
+        }
+        if (mtp_head_kv_quant) {
+            log.err("--kv-anchor is unsupported with --mtp-head-kv-quant: the head KV would inherit a per-layer policy it cannot serve\n", .{});
+            std.process.exit(1);
+        }
+        if (dist_mode != null) {
+            log.err("--kv-anchor is unsupported with --dist: each pipeline stage rebuilds its cache from the shared config, so every stage would anchor its own first and last layers instead of the model's\n", .{});
+            std.process.exit(1);
+        }
+        log.info("[args] kv-anchor: first+last {d} layers at {s} (Allotrope anchor policy)\n", .{
+            kv_quant_config.anchor_layers,
+            if (kv_quant_config.anchor_bits == 0) "dense" else if (kv_quant_config.anchor_bits == 4) "affine 4-bit" else "affine 8-bit",
+        });
     }
     log.info("[args] kv-attn-mode: {s}\n", .{@tagName(kv_attn_mode)});
     server_mod.g_ablation = ablation_api.launch(allocator, io, ablation_profiles, ablation_key_file) catch std.process.exit(1);
@@ -2332,6 +2373,32 @@ fn runHeadlessServe(
         .default_pld_key_len = pld.key_len,
         .kv_attn_mode = .auto,
     });
+}
+
+pub const KvAnchorSpec = struct { bits: u8, layers: u16 };
+
+/// `--kv-anchor <bits>:<layers>` — Allotrope (arXiv:2612.14202): the first and
+/// last <layers> attention layers store <bits> (0 = dense) while the middle
+/// keeps the --kv-quant base. Null for anything else.
+pub fn parseKvAnchorSpec(raw: []const u8) ?KvAnchorSpec {
+    const sep = std.mem.indexOfScalar(u8, raw, ':') orelse return null;
+    const bits = std.fmt.parseInt(u8, raw[0..sep], 10) catch return null;
+    const layers = std.fmt.parseInt(u16, raw[sep + 1 ..], 10) catch return null;
+    if ((bits != 0 and bits != 4 and bits != 8) or layers == 0) return null;
+    return .{ .bits = bits, .layers = layers };
+}
+
+test "kv-anchor spec: the documented forms parse, everything else is refused" {
+    const t = std.testing;
+    try t.expectEqual(KvAnchorSpec{ .bits = 8, .layers = 2 }, parseKvAnchorSpec("8:2").?);
+    try t.expectEqual(KvAnchorSpec{ .bits = 0, .layers = 1 }, parseKvAnchorSpec("0:1").?);
+    try t.expectEqual(KvAnchorSpec{ .bits = 4, .layers = 16 }, parseKvAnchorSpec("4:16").?);
+    try t.expect(parseKvAnchorSpec("3:4") == null); // bits outside {0, 4, 8}
+    try t.expect(parseKvAnchorSpec("8:0") == null); // layers must be > 0
+    try t.expect(parseKvAnchorSpec("8") == null); // missing :<layers>
+    try t.expect(parseKvAnchorSpec("") == null);
+    try t.expect(parseKvAnchorSpec("x:2") == null);
+    try t.expect(parseKvAnchorSpec("8:2:1") == null); // "2:1" after the first colon is not a number
 }
 
 /// A `--llama-*` integer in [lo, hi]; anything else exits naming the flag.

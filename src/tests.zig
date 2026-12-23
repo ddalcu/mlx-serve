@@ -22,6 +22,7 @@ export fn msv_test_process_init() void {
 }
 
 test {
+    _ = @import("main.zig");
     _ = @import("engines/mlx/spec/recall.zig");
     _ = @import("test_process.zig");
     _ = @import("sdk/blocks/hc/hc_cuda_test.zig");

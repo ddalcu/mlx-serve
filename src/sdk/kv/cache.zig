@@ -242,7 +242,7 @@ pub const KVCache = struct {
                 }
                 if (src.keys.ctx != null) try mlx.check(mlx.mlx_array_set(&out[i].keys, src.keys));
                 if (src.values.ctx != null) try mlx.check(mlx.mlx_array_set(&out[i].values, src.values));
-                if (self.config.scheme != .off) {
+                if (src.keys_scales.ctx != null) {
                     try mlx.check(mlx.mlx_array_set(&out[i].keys_scales, src.keys_scales));
                     try mlx.check(mlx.mlx_array_set(&out[i].keys_biases, src.keys_biases));
                     try mlx.check(mlx.mlx_array_set(&out[i].values_scales, src.values_scales));
@@ -274,7 +274,7 @@ pub const KVCache = struct {
                 }
                 if (src.keys.ctx != null) try mlx.check(mlx.mlx_array_set(&dst.keys, src.keys));
                 if (src.values.ctx != null) try mlx.check(mlx.mlx_array_set(&dst.values, src.values));
-                if (self.config.scheme != .off) {
+                if (src.keys_scales.ctx != null) {
                     try mlx.check(mlx.mlx_array_set(&dst.keys_scales, src.keys_scales));
                     try mlx.check(mlx.mlx_array_set(&dst.keys_biases, src.keys_biases));
                     try mlx.check(mlx.mlx_array_set(&dst.values_scales, src.values_scales));
@@ -314,7 +314,7 @@ pub const KVCache = struct {
             const a = from - src.base;
             const b = pos - src.base;
             inline for (.{ "keys", "values", "keys_scales", "keys_biases", "values_scales", "values_biases" }, 0..) |f, k| {
-                if (k < 2 or self.config.scheme != .off) {
+                if (k < 2 or @field(src, f).ctx != null) {
                     const copy = try sliceRowsOwned(@field(src, f), a, b, s);
                     _ = mlx.mlx_array_free(@field(dst.*, f));
                     @field(dst.*, f) = copy;
@@ -353,7 +353,7 @@ pub const KVCache = struct {
             dst.window = src.window;
             try mlx.check(mlx.mlx_array_set(&dst.keys, src.keys));
             try mlx.check(mlx.mlx_array_set(&dst.values, src.values));
-            if (self.config.scheme != .off) {
+            if (src.keys_scales.ctx != null) {
                 try mlx.check(mlx.mlx_array_set(&dst.keys_scales, src.keys_scales));
                 try mlx.check(mlx.mlx_array_set(&dst.keys_biases, src.keys_biases));
                 try mlx.check(mlx.mlx_array_set(&dst.values_scales, src.values_scales));
@@ -453,8 +453,16 @@ pub const KVCache = struct {
         return shared_rows > limitedCapacity(nextCapacity(kept, needed), needed, limit);
     }
 
+    /// The format `layer` stores KV in under an Allotrope anchor policy
+    /// (arXiv:2612.14202): the first and last `config.anchor_layers` layers
+    /// keep `anchor_bits` (0 = dense) while the middle serves the base
+    /// scheme. Applies only to an affine base — a dense cache stays uniform.
+    pub fn layerConfig(self: *const KVCache, layer: u32) KVQuantConfig {
+        return self.config.layerConfig(layer, @intCast(self.entries.len));
+    }
+
     pub fn update(self: *KVCache, layer: u32, new_k: mlx.mlx_array, new_v: mlx.mlx_array, s: mlx.mlx_stream, max_seq: u32) !DenseKVView {
-        switch (self.config.scheme) {
+        switch (self.layerConfig(layer).scheme) {
             .off => return self.updateDense(layer, new_k, new_v, s, max_seq),
             .affine => return self.updateAffine(layer, new_k, new_v, s, max_seq),
         }
@@ -493,7 +501,7 @@ pub const KVCache = struct {
         use_batched: bool,
     ) !void {
         if (use_batched and caches.len > 0) {
-            try appendBatched(stacked_k, stacked_v, caches, layer, s, max_seq, caches[0].config);
+            try appendBatched(stacked_k, stacked_v, caches, layer, s, max_seq, caches[0].layerConfig(layer));
             return;
         }
         try appendBatchedPerSlot(stacked_k, stacked_v, caches, layer, s, max_seq);
@@ -555,11 +563,12 @@ pub const KVCache = struct {
         s: mlx.mlx_stream,
     ) !void {
         if (caches.len == 0) return;
-        const first = caches[0].config;
+        const first = caches[0].layerConfig(layer);
         var all_affine = first.scheme == .affine and (first.bits == 4 or first.bits == 8);
         if (all_affine) {
             for (caches[1..]) |cache| {
-                if (cache.config.scheme != .affine or cache.config.bits != first.bits or cache.config.group_size != first.group_size) {
+                const lcfg = cache.layerConfig(layer);
+                if (lcfg.scheme != .affine or lcfg.bits != first.bits or lcfg.group_size != first.group_size) {
                     all_affine = false;
                     break;
                 }
@@ -660,7 +669,7 @@ pub const KVCache = struct {
 
     fn updateAffine(self: *KVCache, layer: u32, new_k: mlx.mlx_array, new_v: mlx.mlx_array, s: mlx.mlx_stream, max_seq: u32) !DenseKVView {
         const entry = &self.entries[layer];
-        const cfg = self.config;
+        const cfg = self.layerConfig(layer);
         const group_size: u32 = cfg.group_size;
         const bits: u8 = cfg.bits;
 
@@ -1100,19 +1109,20 @@ pub const KVCache = struct {
     /// SDPA call sites use this so they don't have to know the scheme.
     pub fn denseView(self: *KVCache, layer: u32, s: mlx.mlx_stream) !DenseKVView {
         const entry = &self.entries[layer];
-        if (self.config.scheme == .off and entry.initialized and entry.prefix_len > 0) {
+        const cfg = self.layerConfig(layer);
+        if (cfg.scheme == .off and entry.initialized and entry.prefix_len > 0) {
             return buildSplitDenseView(entry, s);
         }
         if (entry.initialized and entry.key_view.ctx == null) try self.rebuildViews(entry, s);
-        switch (self.config.scheme) {
+        switch (cfg.scheme) {
             .off => return .{ .k = entry.key_view, .v = entry.value_view, .owned = false, .kv_cap = if (entry.initialized) @intCast(bufferCapacity(entry.keys)) else 0 },
             .affine => {
                 if (!entry.initialized) {
                     return .{ .k = entry.key_view, .v = entry.value_view, .owned = false };
                 }
-                const dense_k = try kv_quant.dequantizeAffine(s, entry.key_view, entry.key_scales_view, entry.key_biases_view, self.config.group_size, self.config.bits);
+                const dense_k = try kv_quant.dequantizeAffine(s, entry.key_view, entry.key_scales_view, entry.key_biases_view, cfg.group_size, cfg.bits);
                 errdefer _ = mlx.mlx_array_free(dense_k);
-                const dense_v = try kv_quant.dequantizeAffine(s, entry.value_view, entry.value_scales_view, entry.value_biases_view, self.config.group_size, self.config.bits);
+                const dense_v = try kv_quant.dequantizeAffine(s, entry.value_view, entry.value_scales_view, entry.value_biases_view, cfg.group_size, cfg.bits);
                 return .{
                     .k = dense_k,
                     .v = dense_v,
@@ -1128,8 +1138,8 @@ pub const KVCache = struct {
                     .v_triple_scales = entry.value_scales_view,
                     .v_triple_biases = entry.value_biases_view,
                     .has_quant_triple = true,
-                    .bits = self.config.bits,
-                    .group_size = self.config.group_size,
+                    .bits = cfg.bits,
+                    .group_size = cfg.group_size,
                     .kv_cap = @intCast(bufferCapacity(entry.keys)),
                 };
             },
@@ -1256,9 +1266,9 @@ pub const KVCache = struct {
     }
 
     pub fn appendEvalArrays(self: *const KVCache, vec: mlx.mlx_vector_array) void {
-        const affine = self.config.scheme != .off;
         for (self.entries) |*entry| {
             if (!entry.initialized) continue;
+            const affine = entry.keys_scales.ctx != null;
             if (entry.prefix_len > 0) {
                 if (entry.prefix_keys.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, entry.prefix_keys);
                 if (entry.prefix_values.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, entry.prefix_values);
@@ -1352,7 +1362,7 @@ pub const KVCache = struct {
             defer _ = mlx.mlx_array_free(idx);
             // A quantized row's scales and biases move with it (groups run along head_dim).
             const bufs = [_]*mlx.mlx_array{ &entry.keys, &entry.values, &entry.keys_scales, &entry.keys_biases, &entry.values_scales, &entry.values_biases };
-            for (bufs[0..if (self.config.scheme == .off) 2 else bufs.len]) |buf| {
+            for (bufs[0..if (entry.keys_scales.ctx == null) 2 else bufs.len]) |buf| {
                 const sh = mlx.getShape(buf.*);
                 var picked = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(picked);
@@ -1384,7 +1394,7 @@ pub const KVCache = struct {
             _ = mlx.mlx_array_free(entry.value_view);
             entry.key_view = mlx.mlx_array_new();
             entry.value_view = mlx.mlx_array_new();
-            if (self.config.scheme != .off) {
+            if (entry.key_scales_view.ctx != null) {
                 _ = mlx.mlx_array_free(entry.key_scales_view);
                 _ = mlx.mlx_array_free(entry.key_biases_view);
                 _ = mlx.mlx_array_free(entry.value_scales_view);
@@ -1411,7 +1421,7 @@ pub const KVCache = struct {
                 entry.prefix_len = 0;
                 entry.shared_view = false;
                 entry.shared_rows = 0;
-                if (self.config.scheme != .off) {
+                if (entry.keys_scales.ctx != null) {
                     _ = mlx.mlx_array_free(entry.keys_scales);
                     _ = mlx.mlx_array_free(entry.keys_biases);
                     _ = mlx.mlx_array_free(entry.values_scales);
@@ -1479,7 +1489,7 @@ pub const KVCache = struct {
     /// Slice the entry's buffers to its live rows `[0, offset - base)` as the read views. `truncate` needs
     /// them after a rewind, and so does a RESTORED entry, whose views start empty: a layer that reads the
     /// cache before it first appends (GLM's DSA pools the previous indexer rows) would otherwise read nothing.
-    fn rebuildViews(self: *const KVCache, entry: *KVCacheEntry, s: mlx.mlx_stream) !void {
+    fn rebuildViews(_: *const KVCache, entry: *KVCacheEntry, s: mlx.mlx_stream) !void {
         // Each buffer is sliced against its OWN shape — an MLA cache's V is narrower than its K.
         const shape = mlx.getShape(entry.keys);
         if (shape.len < 4) return;
@@ -1491,7 +1501,7 @@ pub const KVCache = struct {
         const val_shape = mlx.getShape(entry.values);
         const val_stop = [_]c_int{ val_shape[0], val_shape[1], seq_end, val_shape[3] };
         try mlx.check(mlx.mlx_slice(&entry.value_view, entry.values, &v_start, 4, &val_stop, 4, &v_strides, 4, s));
-        if (self.config.scheme != .off) {
+        if (entry.keys_scales.ctx != null) {
             // K and V scale/bias groups are as wide as their OWN payload —
             // an MLA cache's V is narrower than its K, so the value views
             // cannot be sliced against the key scales' shape.
@@ -1532,7 +1542,7 @@ pub const KVCacheSnapshot = struct {
                 total += arrayBytes(e.prefix_keys) + arrayBytes(e.prefix_values);
             }
             const arrays = [_]mlx.mlx_array{ e.keys, e.values, e.keys_scales, e.keys_biases, e.values_scales, e.values_biases };
-            for (arrays[0..if (self.config.scheme != .off) 6 else 2]) |arr| {
+            for (arrays[0..if (e.keys_scales.ctx != null) 6 else 2]) |arr| {
                 total += arrayBytes(arr);
             }
         }
@@ -1600,7 +1610,7 @@ pub const KVCacheSnapshot = struct {
                     out[i].keys = try trimRowsOwned(src.keys, keep, s);
                     out[i].values = try trimRowsOwned(src.values, keep, s);
                 }
-                if (self.config.scheme != .off) {
+                if (src.keys_scales.ctx != null) {
                     out[i].keys_scales = try trimRowsOwned(src.keys_scales, keep, s);
                     out[i].keys_biases = try trimRowsOwned(src.keys_biases, keep, s);
                     out[i].values_scales = try trimRowsOwned(src.values_scales, keep, s);
@@ -1768,4 +1778,67 @@ test "split prefix: a non-NAX GPU keeps a 6.7K-token shared prefix contiguous an
     try std.testing.expect(KVCache.splitPrefixMin(true) <= 6725);
     try std.testing.expect(KVCache.splitPrefixMin(false) > 6725);
     try std.testing.expect(KVCache.splitPrefixMin(false) <= 13437);
+}
+
+test "Allotrope anchor policy: per-layer mixed precision resolves and stores" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const ops = @import("../../mlx/ops.zig");
+    const testing = std.testing;
+    const s = mlx.gpuStream();
+    var g = ops.Graph.init(testing.allocator, s);
+    defer g.deinit();
+
+    // Base q4, anchors: first+last layer at q8.
+    var cfg = KVQuantConfig.affine(4);
+    cfg.anchor_bits = 8;
+    cfg.anchor_layers = 1;
+    var cache = try KVCache.initWithConfig(testing.allocator, 6, cfg);
+    defer cache.deinit();
+
+    try testing.expectEqual(@as(u8, 8), cache.layerConfig(0).bits);
+    try testing.expectEqual(@as(u8, 4), cache.layerConfig(1).bits);
+    try testing.expectEqual(@as(u8, 4), cache.layerConfig(4).bits);
+    try testing.expectEqual(@as(u8, 8), cache.layerConfig(5).bits);
+
+    const hd: c_int = 128;
+    const shape = [_]c_int{ 1, 8, 32, hd };
+    var buf: [8 * 32 * hd]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0xA110);
+    const rng = prng.random();
+    for (&buf) |*x| x.* = (rng.float(f32) * 2.0 - 1.0) * 0.5;
+    const k = try g.astype(try g.fromSlice(f32, &buf, &shape), .bfloat16);
+    const v = try g.astype(try g.fromSlice(f32, &buf, &shape), .bfloat16);
+
+    var views: [3]DenseKVView = undefined;
+    views[0] = try cache.update(0, k, v, s, 0); // anchor: q8
+    views[1] = try cache.update(2, k, v, s, 0); // middle: q4
+    views[2] = try cache.update(5, k, v, s, 0); // anchor: q8
+    defer for (&views) |*vv| vv.deinit();
+
+    // The packed bank width proves the stored precision: u32s per head_dim
+    // = hd * bits / 32 — q8 stores 32, q4 stores 16.
+    const anchor_w = mlx.getShape(cache.entries[0].keys)[3];
+    const middle_w = mlx.getShape(cache.entries[2].keys)[3];
+    try testing.expectEqual(anchor_w, middle_w * 2);
+    try testing.expectEqual(@as(u8, 8), views[0].bits);
+    try testing.expectEqual(@as(u8, 4), views[1].bits);
+    try testing.expectEqual(@as(u8, 8), views[2].bits);
+
+    // denseView dequantizes per-layer and returns equal token counts.
+    var d0 = try cache.denseView(0, s);
+    defer d0.deinit();
+    var d2 = try cache.denseView(2, s);
+    defer d2.deinit();
+    try testing.expectEqual(mlx.getShape(d0.k)[2], mlx.getShape(d2.k)[2]);
+
+    // Anchor path is exactly what a uniform q8 cache stores.
+    var ref8 = try KVCache.initWithConfig(testing.allocator, 1, KVQuantConfig.affine(8));
+    defer ref8.deinit();
+    var rv = try ref8.update(0, k, v, s, 0);
+    defer rv.deinit();
+    try ops.evalMany(&.{ ref8.entries[0].keys, cache.entries[0].keys });
+    const n_el = mlx.mlx_array_size(ref8.entries[0].keys);
+    const rp = mlx.mlx_array_data_uint32(ref8.entries[0].keys).?;
+    const ap = mlx.mlx_array_data_uint32(cache.entries[0].keys).?;
+    for (0..n_el) |i| try testing.expectEqual(rp[i], ap[i]);
 }

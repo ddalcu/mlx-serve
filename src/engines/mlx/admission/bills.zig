@@ -21,7 +21,7 @@ const qsaMaskBytes = @import("../../../plugins/qwen4_exp/bill.zig").qsaMaskBytes
 /// Through `configuredKvQuant`, so a load-time bill gets the boot's `--kv-quant`, not the dense fallback.
 pub fn defaultKvBits(config: *const model_mod.ModelConfig) u64 {
     const cfg: transformer_mod.KVQuantConfig = configuredKvQuantFor(config);
-    return if (cfg.scheme == .off) 16 else cfg.bits;
+    return cfg.billBits(config.attnCacheLayerCount());
 }
 
 /// The prefill working set that is NOT the KV cache: score scratch, the
@@ -174,7 +174,6 @@ pub const PREFILL_RUNTIME_FLOOR_BYTES = sdk_bill.PREFILL_RUNTIME_FLOOR_BYTES;
 pub const PrefillRequestTerms = sdk_bill.PrefillRequestTerms;
 pub const prefillMemoryNeeded = sdk_bill.prefillMemoryNeeded;
 
-
 /// How many MoE layers' gather-sort expansions coexist between eval points.
 /// Mirrors `Transformer.MOE_EVAL_EVERY_N_LAYERS` — the MoE prefill loop evals
 /// every 4th layer, so 4 layers' worth is what the peak holds.
@@ -252,13 +251,11 @@ fn growCoexistBytes(config: *const model_mod.ModelConfig, warm: WarmPrefix, seq:
     return warm.capacity_tokens *| kv_per_tok / attn *| window;
 }
 
-
 /// `glmDsaWith` reads the old indexer tail before append, then the new latent + indexer.
 /// The unused old latent is lazy and never materialized. Both indexer views may coexist.
 pub fn glm5DequantWidth(config: *const model_mod.ModelConfig) u64 {
     return (@as(u64, config.dsa_kv_lora_rank) + 4 * @as(u64, config.dsa_index_head_dim)) * 2;
 }
-
 
 /// Per-TOKEN bytes of prefill working set that live OUTSIDE the MLP envelope,
 /// because the arch runs streams the envelope does not model. MEASURED as the
@@ -405,7 +402,7 @@ pub fn mtpHeadKvBytesPerToken(config: *const model_mod.ModelConfig) u64 {
     const n = config.attnCacheLayerCount();
     if (n == 0) return 0;
     const head_cfg = transformer_mod.Transformer.qwen4MtpHeadKvConfig(configuredKvQuantFor(config));
-    const bits: u64 = if (head_cfg.scheme == .off) 16 else head_cfg.bits;
+    const bits: u64 = head_cfg.billBits(config.attnCacheLayerCount());
     return kvBytesPerTokenAtBits(config.kvBytesPerToken() / n, bits);
 }
 

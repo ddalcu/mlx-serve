@@ -71,6 +71,9 @@ pub fn batchedTickAction(cancelled: bool) BatchedTickAction {
 pub fn slotMtpGroupable(slot: *const Slot) bool {
     if (!slot.allow_batch_mtp) return false;
     const gen = if (slot.legacy_gen) |*g| g else return false;
+    // --kv-anchor: group costs and the shared trunk key on ONE cache format;
+    // an anchored slot keeps solo MTP rounds.
+    if (slot.cache.config.anchored()) return false;
     if (!slot.enable_mtp or gen.mtp == null or gen.mtp_cache == null or !gen.has_last_hidden) return false;
     if (gen.mtp.?.moduleOwned()) return false;
     if (gen.spec_disabled_runtime or gen.mtp_serial_left > 0 or gen.mtp_serial_exit != .none) return false;
@@ -556,7 +559,6 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
     if (zn > 0) try runBatchedDecodeTick(sch, plains[0..zn]);
     return true;
 }
-
 
 fn mtpRoundsStaySolo(slot: *const Slot) bool {
     const t = slot.model.transformer orelse return true;
