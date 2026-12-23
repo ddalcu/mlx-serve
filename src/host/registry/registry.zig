@@ -2631,6 +2631,7 @@ test "ModelRegistry: first chat-capable ready load becomes the default on a head
     // registry deinit tries to free entry-owned configs.
     mesh.config = null;
     bge.config = null;
+    emb.config = null;
     asr.config = null;
     chat.config = null;
     chat2.config = null;
