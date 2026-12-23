@@ -199,12 +199,18 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
     // tick wrapper reads the latch: an unread latch means the KV under this commit may be garbage.
     if (mlx.errorPending()) return;
     if (slot.model.transformer) |xfm| if (prefix_cache_mod.ModuleBinding.forVariant(xfm, slot.cache_variant)) |binding| {
-        if (slot.cancelled.load(.acquire)) return commitCancelledModule(sch, slot, xfm, binding, hc);
+        if (slot.cancelled.load(.acquire)) {
+            if (binding.peer == null) commitCancelledModule(sch, slot, xfm, binding, hc);
+            return;
+        }
+        if (binding.peer != null and !slot.tensorPrefixEligible()) return;
         const gen = if (slot.legacy_gen) |*g| g else return;
+        if (binding.peer) |p| if (p.prefix_owner != gen.ctx.plugin_slot) return;
         if (commitDeclinesPadOnly(gen.generated_ids.items.len, slot.was_pad_only)) return;
         const snap = plugin_driver.auxSnapshot(xfm, gen.ctx.plugin_slot) orelse return;
         var info: plugin_abi.AuxSnapshotInfo = .{};
         if (!plugin_driver.auxDescribe(xfm, snap, &info).isOk() or
+            (binding.peer != null and info.n != slot.full_prompt.len - 1) or
             info.n == 0 or info.n != info.ids.len or info.n > slot.full_prompt.len or
             !std.mem.eql(u32, info.ids.slice(), slot.full_prompt[0..@intCast(info.n)]) or mlx.errorPending())
         {
@@ -216,7 +222,7 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
             log.warn("[hot-cache] module commit failed: {s}\n", .{@errorName(err)});
             return;
         };
-        commitModuleDecodeEnd(sch, slot, gen, binding, hc, if (boundary == .ok) boundary.ok.seq else 0);
+        if (binding.peer == null) commitModuleDecodeEnd(sch, slot, gen, binding, hc, if (boundary == .ok) boundary.ok.seq else 0);
         publishHotCacheResidency(sch);
         return;
     };

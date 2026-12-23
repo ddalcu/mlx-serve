@@ -25,6 +25,7 @@ const abi = @import("../../../abi/plugin.zig");
 const cache_ops = @import("../kv/cache_ops.zig");
 const plugin_config = @import("../plugin/config.zig");
 const plugin_driver = @import("../plugin/driver.zig");
+const tensor_prefix = @import("tensor_prefix.zig");
 
 pub const Mode = enum {
     /// Each rank owns a contiguous range of layers; the hidden stream hops at the seams.
@@ -244,7 +245,7 @@ pub const Link = struct {
                 link.deinit();
                 return error.DistNoBell;
             }
-            if (missing.len > 0) log.warn("[dist] no bell connection: the worker waits on the RDMA link, one core busy\n", .{});
+            if (missing.len > 0) log.warn("[dist] no bell connection: the worker waits on the RDMA link, one core busy. A link failure may require restarting both ranks manually.\n", .{});
         }
         log.info("[dist] joined: rank {d} of {d}\n", .{ link.rank, link.size });
         return link;
@@ -582,6 +583,7 @@ pub const OP_DSV41_TP_DRAFT = wire.op("dsv41_tp_draft");
 pub const OP_DSV41_TP_PIPE = wire.op("dsv41_tp_pipe");
 /// Tensor parallel for a `ModelTable.dist` plugin: one lockstep forward step (rows, pos, mode, logits, tok0/ids).
 pub const OP_PLUGIN_TP = wire.op("plugin_tp");
+pub const OP_PLUGIN_PREFIX = wire.op("plugin_prefix");
 pub const OP_PLUGIN_TP_BATCH = wire.op("plugin_tp_batch");
 pub const OP_PLUGIN_TP_SELECT = wire.op("plugin_tp_select");
 pub const OP_PLUGIN_TP_FREE = wire.op("plugin_tp_free");
@@ -900,6 +902,7 @@ const Remote = struct {
     name_buf: [64]u8 = undefined,
     name_len: usize = 0,
     resident_mib: u32 = 0,
+    prefix_capable: bool = false,
     /// Rows mode: this worker's time for one calibration pass.
     calib_us: u64 = 0,
 
@@ -943,6 +946,28 @@ pub const Peer = struct {
     selected: u32 = 0,
     /// Control and payload link for rows jobs and tensor plugins.
     split_link: wire.Link = undefined,
+    mirror_prefix: bool = false,
+    prefix_owner: u32 = 0,
+    prefix_serial: u64 = 0,
+
+    pub fn workersSupportPrefix(self: *const Peer) bool {
+        if (!self.ready or self.tensor_slots != 0 or self.link.size < 2) return false;
+        for (self.remotes[1..self.link.size]) |r| if (!r.prefix_capable) return false;
+        return true;
+    }
+
+    /// A worker may still be waiting for a payload or collective. End the group through its bells.
+    pub fn breakTensorLink(self: *Peer) void {
+        self.prefix_owner = 0;
+        self.failed = true;
+        self.ready = false;
+        log.err("[dist] tensor protocol failed, restart the group\n", .{});
+        if (comptime builtin.os.tag == .macos) {
+            for (self.link.bells) |bell| if (bell.open()) {
+                _ = std.c.shutdown(bell.fd, 2);
+            };
+        }
+    }
 
     /// A pair's worker (rank 1).
     fn worker(self: *const Peer) *const Remote {
@@ -1020,7 +1045,7 @@ pub const Peer = struct {
     }
 
     /// Every worker's READY, in rank order.
-    fn awaitReady(self: *Peer) !void {
+    pub fn awaitReady(self: *Peer) !void {
         if (self.failed) return error.DistWorkerLoadFailed;
         for (1..self.link.size) |k| {
             const m = try recvMsg(&self.link, @intCast(k));
@@ -1034,6 +1059,7 @@ pub const Peer = struct {
                 return error.DistWorkerLoadFailed;
             }
             self.remotes[k].resident_mib = @intCast(@max(m[2], 0));
+            self.remotes[k].prefix_capable = m[4] == 1;
             switch (self.mode) {
                 .pipeline => if (self.remote) |r|
                     log.info("[dist] worker rank {d} ready: layers {d}..{d} resident, {d} MiB\n", .{ k, r.start, r.end, m[2] })
@@ -1255,6 +1281,8 @@ fn noteJob(split: [2]u32, line: []const u8) void {
 pub fn shutdown() void {
     const p = peer() orelse return;
     if (cluster().stopping.swap(true, .acq_rel)) return;
+    p.prefix_owner = 0;
+    if (p.mirror_prefix and p.failed) return;
     // The stopped workers post no more receives: a later message (the model's unload) would wait forever.
     p.ready = false;
     // Every worker gets its stop, even past one it did not reach.
@@ -1273,6 +1301,7 @@ const LinkStop = struct {
 /// part too and waits for the next plan, which the model's next load sends.
 pub fn release() void {
     const p = peer() orelse return;
+    p.prefix_owner = 0;
     if (!p.ready) return;
     // Cleared first, and kept cleared past a worker the release missed: the ranks it did reach wait for a plan, and a
     // control message sent as if the model were still loaded would meet that plan's magic word.
@@ -1282,6 +1311,7 @@ pub fn release() void {
     p.shard = null;
     p.spans = @splat(.{ .start = 0, .end = 0, .total = 0 });
     p.peer_pos = 0;
+    p.mirror_prefix = false;
     const released = sendEach(p.link.size, LinkRelease{ .link = &p.link });
     log.info("[dist] {s} unloaded: {d} of {d} workers released their part\n", .{ std.fs.path.basename(p.model), released, p.link.size - 1 });
 }
@@ -2772,6 +2802,7 @@ pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
         f.capture_layers.len != 0 or f.want_hidden != (f.logits == .none) or
         f.embeds.ctx != null or f.mask_add.ctx != null or f.ablation != null or f.adapter_id != 0 or f.glp))
         return error.PluginForwardUnsupported;
+    if (self.mirror_prefix and f.positions.slice()[0] != self.peer_pos) return error.DistPeerDiverged;
     if (f.mode == .batched_rows) {
         if (n > self.tensor_slots or n > max_tensor_batch or f.rows != 1) return error.DistBadMessage;
     } else if (n != 1) return error.DistBadMessage;
@@ -2780,7 +2811,9 @@ pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
         self.failed = true;
         self.ready = false;
     }
-    const flags: i32 = if (self.tensor_slots == 0) 0 else @as(i32, @intFromBool(f.prefill)) | (@as(i32, @intFromBool(f.row_exact)) << 1);
+    // A one-token prompt suffix runs in decode mode but still belongs to prefill.
+    const flags: i32 = if (self.tensor_slots == 0 and !self.mirror_prefix) 0 else @as(i32, @intFromBool(f.prefill)) |
+        (@as(i32, @intFromBool(f.row_exact)) << 1) | (@as(i32, @intFromBool(self.mirror_prefix)) << 2);
     if (f.mode == .batched_rows) {
         var gens: [max_tensor_batch]u64 = undefined;
         var starts: [max_tensor_batch]usize = undefined;
@@ -2807,6 +2840,7 @@ pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
             @backingInt(f.mode), tok0, @backingInt(f.logits),      flags,
         }, if (rows == 1) &.{} else @ptrCast(tokens));
     }
+    if (self.mirror_prefix) self.peer_pos = @as(usize, f.positions.slice()[0]) + f.rows;
     self.exchanges += 1;
 }
 
@@ -2820,6 +2854,8 @@ const TensorWorker = struct {
     selected: u32 = 0,
     newest: u32 = 0,
     legacy_pos: usize = 0,
+    /// Set on a rank that mirrors prompts, which only the one-request path (`limit == 0`) can.
+    prefix: ?*tensor_prefix.Worker = null,
     states: std.AutoHashMapUnmanaged(u32, State) = .empty,
 
     const State = struct {
@@ -2906,7 +2942,14 @@ const TensorWorker = struct {
             slot = st.slot();
             off = &st.pos;
             if (pos != off.* and gen != ForwardCtx.shell_slot) return error.DistPeerDiverged;
-        }
+        } else if (self.prefix) |p| {
+            off = &p.off;
+            if (m[7] & 4 != 0) {
+                if (pos != off.*) return error.DistPeerDiverged;
+                if (m[7] & 1 != 0) p.width = @max(p.width, rows);
+                p.active = true;
+            } else if (p.active) return error.DistBadMessage;
+        } else if (m[7] & 4 != 0) return error.DistBadMessage;
         if (pos == 0 and (self.limit == 0 or off.* != 0)) {
             try slot.kv.reinit(@intCast(slot.kv.entries.len), slot.kv.config);
             for (slot.ssm) |*e| {
@@ -2976,6 +3019,26 @@ const TensorWorker = struct {
     }
 };
 
+fn servePrefix(link: *const Link, config: *const model_mod.ModelConfig, p: *tensor_prefix.Worker, m: Msg) !Msg {
+    if (m[1] == @backingInt(tensor_prefix.Op.begin)) {
+        if (m[5] <= 0) return error.DistBadMessage;
+        const arr = try recvNow(link, &.{m[5]}, .int32, 0);
+        defer _ = mlx.mlx_array_free(arr);
+        const ids = mlx.mlx_array_data_int32(arr) orelse return error.DistBadMessage;
+        try p.prompt.resize(p.allocator, @intCast(m[5]));
+        for (p.prompt.items, 0..) |*id, i| id.* = std.math.cast(u32, ids[i]) orelse return error.DistBadMessage;
+    }
+    var room: u64 = 0;
+    var active: usize = 0;
+    if (m[1] == @backingInt(tensor_prefix.Op.store) and mlx.mlx_get_active_memory(&active) == 0) {
+        // Keep room for another chunk at the widest prefill this rank has served.
+        const bills = @import("../admission/bills.zig");
+        const ceiling = @import("../../../host/registry/memory_ceiling.zig").idleCacheGpuMemoryCeiling(config, active);
+        room = ceiling -| active -| bills.prefillTransientReserve(config, bills.defaultKvBits(config), p.width);
+    }
+    return p.accept(m, room);
+}
+
 /// Worker (`rank > 0`): loads a tensor-sharded `ModelTable.dist` plugin and runs lockstep forwards.
 fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: []const u8, config: *model_mod.ModelConfig, pl: Plan) !bool {
     const fail = struct {
@@ -3017,9 +3080,12 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
 
     var active: usize = 0;
     _ = mlx.mlx_get_active_memory(&active);
-    try sendMsg(link, .{ MAGIC, 0, mib(active), 0, 0, 0, 0, 0 }, 0);
+    const capable = pl.tensor_slots == 0 and plugin_driver.tensorPrefixCapable(&xfm);
+    try sendMsg(link, .{ MAGIC, 0, mib(active), 0, @intFromBool(capable), 0, 0, 0 }, 0);
     log.info("[dist] worker rank {d} ready ({d} MiB resident, tensor 1/{d})\n", .{ link.rank, active >> 20, link.size });
 
+    var prefix: tensor_prefix.Worker = .{ .xfm = &xfm, .allocator = allocator };
+    defer prefix.deinit();
     var worker: TensorWorker = .{
         .allocator = allocator,
         .config = config,
@@ -3027,6 +3093,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
         .s = s,
         .base = .{ .kv = &xfm.cache, .ssm = xfm.ssm_entries orelse &.{} },
         .limit = pl.tensor_slots,
+        .prefix = if (capable) &prefix else null,
     };
     defer worker.deinit();
     var forwards: u64 = 0;
@@ -3034,6 +3101,10 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
         const m = try recvMsg(link, 0);
         if (m[0] == OP_STOP) break;
         if (m[0] == OP_RELEASE) return true;
+        if (m[0] == OP_PLUGIN_PREFIX) {
+            try sendMsg(link, try servePrefix(link, config, worker.prefix orelse return error.DistBadMessage, m), 0);
+            continue;
+        }
         const len = try worker.payloadLen(m);
         if (len == 0) {
             try worker.handle(m, &.{});
@@ -4937,4 +5008,57 @@ test "dist: plugin tensor batch refuses layer capture before rank one waits in a
     try plugin_driver.callTensor(&bound, &host, &f, &out, &.{});
     try pair.worker.handle(pair.step.?, &.{});
     try std.testing.expectEqual(1, pair.worker.states.get(1).?.pos);
+}
+
+test "tensor prefix one-token suffix preserves prefill and row exact in decode mode" {
+    const t = std.testing;
+    const Ranks = struct {
+        worker: TensorWorker = undefined,
+        prefill: bool = false,
+        row_exact: bool = false,
+
+        const vt: wire.Link.VTable = .{ .send_op = send, .send_now = undefined, .recv_op = undefined, .recv_now = undefined };
+        fn send(ctx: *const anyopaque, m: Msg, _: u32) !void {
+            const r: *@This() = @ptrCast(@alignCast(@constCast(ctx)));
+            try r.worker.handle(m, &.{});
+        }
+        fn forward(ctx: *anyopaque, f: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            r.prefill = f.prefill;
+            r.row_exact = f.row_exact;
+            return if (f.mode == .decode and f.slots.slice()[0] == tensor_prefix.worker_slot) .ok else .refuse(.failed, "wrong step");
+        }
+    };
+    var ranks: Ranks = .{};
+    var table: abi.ModelTable = undefined;
+    table.forward = &Ranks.forward;
+    table.release_slot = null;
+    table.name = .of("mirror");
+    const bound: plugin_driver.Bound = .{ .table = &table, .model = &ranks };
+    var kv = try KVCache.init(t.allocator, 1);
+    defer kv.deinit();
+    var prefix: tensor_prefix.Worker = .{ .xfm = undefined, .allocator = t.allocator, .off = 3 };
+    ranks.worker = .{ .allocator = t.allocator, .config = &.{}, .bound = &bound, .s = mlx.mlx_default_cpu_stream_new(), .base = .{ .kv = &kv }, .limit = 0, .prefix = &prefix };
+    defer _ = mlx.mlx_stream_free(ranks.worker.s);
+    var host: Peer = .{ .mode = .tensor, .link = undefined, .model = "", .split = null, .ready = true, .mirror_prefix = true, .peer_pos = 3, .split_link = .{ .vt = &Ranks.vt, .ctx = &ranks, .rank = 0, .size = 2 } };
+    var f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(&.{16}), .slots = .of(&.{7}), .positions = .of(&.{3}), .prefill = true };
+    try broadcastPluginTpStep(&host, &f);
+    try t.expect(ranks.prefill and !ranks.row_exact and prefix.active and prefix.off == 4 and host.peer_pos == 4);
+    f.prefill = false;
+    f.row_exact = true;
+    f.positions = .of(&.{4});
+    try broadcastPluginTpStep(&host, &f);
+    try t.expect(!ranks.prefill and ranks.row_exact and prefix.off == 5);
+    // Both ends refuse a step beside the restored position, and a mirrored rank refuses an unmirrored one.
+    try t.expectError(error.DistPeerDiverged, broadcastPluginTpStep(&host, &f));
+    try t.expectError(error.DistPeerDiverged, ranks.worker.handle(.{ OP_PLUGIN_TP, 1, 4, 0, @backingInt(abi.Mode.decode), 16, 0, 4 }, &.{}));
+    try t.expectError(error.DistBadMessage, ranks.worker.handle(.{ OP_PLUGIN_TP, 1, 5, 0, @backingInt(abi.Mode.decode), 16, 0, 0 }, &.{}));
+    ranks.worker.prefix = null;
+    try t.expectError(error.DistBadMessage, ranks.worker.handle(.{ OP_PLUGIN_TP, 1, 0, 0, @backingInt(abi.Mode.decode), 16, 0, 4 }, &.{}));
+    host.link.size = 2;
+    host.remotes[1].prefix_capable = true;
+    try t.expect(host.workersSupportPrefix());
+    host.tensor_slots = 1;
+    try t.expect(!host.workersSupportPrefix());
+    prefix.active = false;
 }

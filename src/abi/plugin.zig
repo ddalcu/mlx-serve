@@ -1460,6 +1460,11 @@ pub const DistOps = extern struct {
 /// between singletons and batches. Follow `Forward.slots` order and use `LoadCtx.dist` for matching collectives.
 /// Return logits or a hidden result that depends on the last collective so the host can evaluate it before the next
 /// step. This protocol covers plain text prefill and decode. Prompt resume and speculative verification stay off.
+///
+/// A group without batched slots can cache complete text prompts in RAM when every rank sets `Caps.owns_decode_state`
+/// and `Caps.prefix_cache`, provides `release_slot` and enables `CacheHooks.aux`. Each rank keeps its snapshot at
+/// `prompt.len - 1` across slot releases. IDs and prefix keys must agree. Hooks run locally without collectives. A
+/// refused restore or prompt setup restarts every rank at zero. Slot numbers are local to each rank.
 pub const DistHooks = extern struct {
     /// The smallest table the loader admits: `size`, `plan`, and `serve`. Trailing capability predicates
     /// (`supports_tensor`, `supports_pipeline`) default to false / true respectively on older structs.

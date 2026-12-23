@@ -13,6 +13,7 @@ const kv_disk_cache = @import("cache/ssd/disk_tier.zig");
 const log = @import("../../sdk/util/log.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const plugin_driver = @import("plugin/driver.zig");
+const tensor_prefix = @import("cluster/tensor_prefix.zig");
 const plugin_abi = @import("../../abi/plugin.zig");
 const plugin_settle = @import("plugin/settle.zig");
 const Transformer = transformer_mod.Transformer;
@@ -49,18 +50,27 @@ const intree = @import("plugin/intree.zig");
 
 fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, n: usize) !void {
     const id = plugin_settle.slotId(slot.model.transformer.?.plugin.?, &slot.ctx);
-    const capture = if (slot.prefix_cache) |hc| hc.ram_enabled and hc.max_entries > 0 else false;
+    const capture = if (slot.prefix_cache) |hc|
+        hc.ram_enabled and hc.max_entries > 0 and (binding.peer == null or slot.tensorPrefixEligible())
+    else
+        false;
     const v = plugin_driver.auxBeginPrompt(binding.xfm, id, slot.full_prompt, slot.vision_embeddings, n, capture);
     if (!v.isOk()) {
         log.err("[hot-cache] module prompt setup failed: {s}\n", .{v.why.slice()});
         return error.PluginForwardFailed;
     }
+    if (binding.peer) |p| {
+        if (mlx.errorPending() or !try tensor_prefix.begin(p, slot.full_prompt, n, capture))
+            return error.PluginForwardFailed;
+    }
     slot.cache.step = n;
     slot.moe_seq_offset = n;
 }
 
-fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding) !usize {
+/// Even a cache bypass must reset every rank's live prompt, including a retry on the same slot.
+pub fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding) !usize {
     const id = plugin_settle.slotId(slot.model.transformer.?.plugin.?, &slot.ctx);
+    if (binding.peer) |p| try tensor_prefix.claim(p, id);
     // Only a RAM restore names its entry; a disk restore or a miss must not inherit the previous request's.
     if (slot.prefix_cache) |hc| hc.last_restored_used = null;
     var selected = modulePromptMatch(slot, binding, true);
@@ -75,6 +85,7 @@ fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.M
     const had_error = mlx.errorPending();
     beginModulePrompt(slot, binding, n) catch |err| {
         if (n == 0) return err;
+        if (binding.peer) |p| if (p.failed) return err;
         mlx.dropLatchedErrorUnless(had_error);
         if (selected) |match| if (match.source == .disk) slot.prefix_cache.?.disk.?.retireModule(match.disk_id);
         n = 0;
@@ -87,7 +98,7 @@ fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.M
 }
 
 fn modulePromptMatch(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, cuts: bool) ?prefix_cache_mod.ModuleMatch {
-    if (slot.skip_prefix_cache) return null;
+    if (slot.skip_prefix_cache or (binding.peer != null and !slot.tensorPrefixEligible())) return null;
     const hc = slot.prefix_cache orelse return null;
     if (!hc.ram_enabled or hc.max_entries == 0) return null;
     if (!cuts) return hc.findWholeModuleMatch(binding, slot.full_prompt, slot.has_tools, slot.media, slot.vision_embeddings, slot.cache.config);
