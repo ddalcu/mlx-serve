@@ -168,7 +168,8 @@ pub fn engineInput(
     else
         .null_literal;
     const extra_json = try serializeExtraContext(arena, chat_config, enable_thinking, effort);
-    if (hasExtraSystemMessages(effective_messages)) {
+    // DeepSeek-V4.1 (`image_placeholder`) gives every system message its own turn, a leading run too.
+    if (chat_config.image_placeholder == null and hasExtraSystemMessages(effective_messages)) {
         var prepared = std.ArrayList(Message).empty;
         try prepared.appendSlice(arena, effective_messages);
         const preserve = try templatePreservesMidSystem(arena, effective_messages, chat_config, effective_tools_json, extra_json, empty_content);
@@ -2534,6 +2535,18 @@ test "chat: the embedded V4.1 template renders byte-exact with DeepSeek's encode
             return e;
         };
     }
+}
+
+test "chat: DeepSeek-V4.1 gives every system message its own turn, a leading run included" {
+    const cfg = ChatConfig{ .chat_template = @embedFile("../../fixtures/dsv41_chat_template.jinja"), .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = testing.allocator, .image_placeholder = "<｜deepseek_image｜>" };
+    const messages = [_]Message{
+        .{ .role = "system", .content = "You are a helpful assistant." },
+        .{ .role = "system", .content = "Today is Monday." },
+        .{ .role = "user", .content = "What day is it?" },
+    };
+    const out = try renderChatTemplate(testing.allocator, &messages, &cfg, null, null, false, null, false);
+    defer testing.allocator.free(out);
+    try testing.expectEqualStrings("<｜begin▁of▁sentence｜><｜System｜>You are a helpful assistant.<｜System｜>Today is Monday.<｜User｜>What day is it?<｜Assistant｜></think>", out);
 }
 
 test "chat: the embedded Nemotron Transcribe template renders byte-exact with NVIDIA's" {

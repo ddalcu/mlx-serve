@@ -92,7 +92,7 @@ def reference(enc, messages, tools, mode, effort):
 
 
 def joined(m):
-    # The template gets one string. No two texts are neighbours here: the server joins those with a single newline.
+    # The template gets one string, its parts joined by blank lines as the server joins them.
     if isinstance(m.get("content"), list):
         m = dict(m, content="\n\n".join(p.get("text", "<｜deepseek_image｜>") for p in m["content"]))
     return m
