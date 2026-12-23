@@ -2573,6 +2573,17 @@ test "ModelRegistry: first chat-capable ready load becomes the default on a head
     reg.mutex.unlock(reg.io);
     try testing.expectEqualStrings("", reg.default_id);
 
+    // Nor a decoder embedder (Qwen3-Embedding): its pooling contract says what it is for.
+    const emb = try reg.registerStub("emb", "/m/emb", 64);
+    var emb_cfg = model_mod.ModelConfig{};
+    emb_cfg.model_type = "qwen3";
+    emb_cfg.pooling_mode = .last_token;
+    emb.config = &emb_cfg;
+    reg.mutex.lockUncancelable(reg.io);
+    reg.markReadyLocked(emb, 64);
+    reg.mutex.unlock(reg.io);
+    try testing.expectEqualStrings("", reg.default_id);
+
     // Nor a qwen3 trunk behind an audio tower (Qwen3-ASR, its forced aligner).
     const asr = try reg.registerStub("asr", "/m/asr", 64);
     var asr_cfg = model_mod.ModelConfig{};

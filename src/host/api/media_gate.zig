@@ -163,6 +163,25 @@ test "textGenTargetOf: reads config unless the entry is mid-load" {
     try std.testing.expect(textGenRejectReason(textGenTargetOf(e)) == null);
 }
 
+test "textGenRejectReason: a decoder embedder is sent to /v1/embeddings" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var reg = try model_registry_mod.ModelRegistry.init(std.testing.allocator, io, null, 3, 0, null);
+    defer reg.deinit();
+    const e = try reg.registerStubWithArch("m", "/path/to/m", 1024, "");
+
+    var cfg = model_mod.ModelConfig{};
+    cfg.model_type = "qwen3";
+    cfg.pooling_mode = .last_token;
+    e.config = &cfg;
+    defer {
+        e.config = null;
+        e.state = .unloaded;
+    }
+    e.state = .ready;
+    const reason = textGenRejectReason(textGenTargetOf(e)) orelse return error.TestExpectedEqual;
+    try std.testing.expect(std.mem.indexOf(u8, reason, "/v1/embeddings") != null);
+}
+
 test "mediaRejectReason: media on a tower-less model is refused by name, text passes" {
     const t = std.testing;
     const text = [_]chat_mod.Message{.{ .role = "user", .content = "hi" }};
