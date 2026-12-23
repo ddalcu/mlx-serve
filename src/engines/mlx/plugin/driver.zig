@@ -3098,6 +3098,7 @@ const PrefixRanks = struct {
         slot.ctx.plugin_slot = 0;
         slot.full_prompt = @constCast(&ids);
         slot.skip_prefix_cache = false;
+        slot.module_boundary = null;
         slot.cache_variant = 0;
         slot.media = &.{};
         slot.mrope_pos = null;
