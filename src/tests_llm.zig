@@ -89,4 +89,8 @@ test {
     _ = @import("plugins/qwen4_exp/ple_gpu.zig");
     _ = @import("plugins/clef/clef.zig");
     _ = @import("plugins/clef/http_test.zig");
+    _ = @import("engines/mlx/spec/dspine2/config.zig");
+    _ = @import("engines/mlx/spec/dspine2/manifest.zig");
+    _ = @import("engines/mlx/spec/dspine2/weights.zig");
+    _ = @import("engines/mlx/spec/dspine2/graph.zig");
 }
