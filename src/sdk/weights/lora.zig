@@ -383,15 +383,22 @@ const qwen3_5_table = blk: {
     break :blk rows;
 };
 
-// Qwen 3.8-Flash-Next / Qwen4 (`qwen4_exp`): only the output projection is a target — the launch
-// attach serves an `lm_head` adapter unfused over the affine-quantized head (#1774's adapter is
-// lm_head-only). Trunk projections are not targets: an adapter naming one fails `tableHasCanonical`.
-const qwen4_exp_table = [_]AliasRow{
-    t("lm_head", "lm_head"),                        // self row
-    t("lm_head", "model.lm_head"),                  // Hugging Face transformers
-    t("lm_head", "language_model.lm_head"),         // mlx-vlm text tower
-    t("lm_head", "language_model.model.lm_head"),   // mlx-lm VLM
-    t("lm_head", "model.language_model.lm_head"),   // Hugging Face VLM
+// Qwen 3.8-Flash-Next / Qwen4 (`qwen4_exp`): the output projection and the full-attention layers' q/k/v/o. The
+// prefixes are the bare name, Hugging Face's, mlx-vlm's text tower, mlx-lm's VLM and Hugging Face's VLM. GDN, QSA
+// indexer, MLP, expert and MTP projections are not targets: an adapter naming one fails `tableHasCanonical`.
+const qwen4_exp_table = blk: {
+    const modules = .{
+        "lm_head",                    "layers.{}.self_attn.q_proj", "layers.{}.self_attn.k_proj",
+        "layers.{}.self_attn.v_proj", "layers.{}.self_attn.o_proj",
+    };
+    const prefixes = .{ "", "model.", "language_model.", "language_model.model.", "model.language_model." };
+    var rows: [modules.len * prefixes.len]AliasRow = undefined;
+    var n = 0;
+    for (modules) |m| for (prefixes) |pfx| {
+        rows[n] = t(m, pfx ++ m);
+        n += 1;
+    };
+    break :blk rows;
 };
 
 // Ling 3.0 (`bailing_hybrid`): mlx-lm's module paths under `layers.{}` (`model.layers.N` in its adapter files).
@@ -3356,6 +3363,25 @@ test "inkling2 table maps the release's PEFT keys, mlx-lm's, and refuses no othe
     const mlp = parseKey("base_model.model.model.llm.layers.3.mlp.experts.0.gate_up_proj.lora_A.weight").?;
     try testing.expect(!tableHasCanonical(mlp.module, .inkling2));
     try testing.expect(tableHasCanonical("layers.3.attn.q", .inkling2));
+}
+
+test "qwen4_exp table maps lm_head and the attention q/k/v/o under every wrapper, and nothing else" {
+    const a = testing.allocator;
+    for ([_][]const u8{ "", "model.", "language_model.", "language_model.model.", "model.language_model." }) |pfx| {
+        for ([_][]const u8{ "lm_head", "layers.39.self_attn.q_proj", "layers.39.self_attn.k_proj", "layers.39.self_attn.v_proj", "layers.39.self_attn.o_proj" }) |want| {
+            const full = try std.mem.concat(a, u8, &.{ "base_model.model.", pfx, want, ".lora_A.weight" });
+            defer a.free(full);
+            const info = parseKey(full).?;
+            var bufs: [MAX_FANOUT]CanonBuf = undefined;
+            var outs: [MAX_FANOUT]CanonMatch = undefined;
+            const matches = canonicalize(info.module, info.flat, .qwen4_exp, &bufs, &outs);
+            try testing.expectEqual(@as(usize, 1), matches.len);
+            try testing.expectEqualStrings(want, matches[0].canon);
+        }
+    }
+    for ([_][]const u8{ "layers.0.linear_attn.out_proj", "layers.3.self_attn.indexer.index_qk_proj", "layers.3.mlp.shared_expert.up_proj", "mtp.layers.0.self_attn.q_proj" }) |module| {
+        try testing.expect(!tableHasCanonical(module, .qwen4_exp));
+    }
 }
 
 test "loadPeft: a PEFT inkling2 adapter loads strict; an unmapped target refuses by name" {

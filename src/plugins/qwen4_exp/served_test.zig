@@ -31,6 +31,8 @@ const ple_gpu = @import("ple_gpu.zig");
 const fixture = @import("fixture.zig");
 const lora = @import("../../sdk/weights/lora.zig");
 const Oracle = @import("oracle_test.zig").Oracle;
+const Trunk = @import("trunk.zig").Trunk;
+const AttnLora = @import("trunk/linear.zig").AttnLora;
 
 const testing = std.testing;
 const Array = mlx.mlx_array;
@@ -1248,6 +1250,265 @@ test "qwen4_exp served: --lora on lm_head — a zero B keeps every logit, a real
     if (Pair.openAdapted(.q4, 43, adapter_dir)) |_| return error.TestUnexpectedResult else |_| {}
 }
 
+/// q/k/v/o of the fixture's two full-attention layers.
+const attn_targets = [_]Target{
+    .{ .module = "model.layers.1.self_attn.q_proj", .in = 64, .out = 256 },
+    .{ .module = "model.layers.1.self_attn.k_proj", .in = 64, .out = 64 },
+    .{ .module = "model.layers.1.self_attn.v_proj", .in = 64, .out = 64 },
+    .{ .module = "model.layers.1.self_attn.o_proj", .in = 128, .out = 64 },
+    .{ .module = "model.layers.3.self_attn.q_proj", .in = 64, .out = 256 },
+    .{ .module = "model.layers.3.self_attn.k_proj", .in = 64, .out = 64 },
+    .{ .module = "model.layers.3.self_attn.v_proj", .in = 64, .out = 64 },
+    .{ .module = "model.layers.3.self_attn.o_proj", .in = 128, .out = 64 },
+};
+
+test "qwen4_exp served: --lora on q/k/v/o — a zero B keeps every logit bit, and each projection adds exactly alpha/r*(x.A).B" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    defer lora.setLaunch("", null, &.{});
+    var adir = testing.tmpDir(.{});
+    defer adir.cleanup();
+    var dirbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const adapter_dir = dirbuf[0..try adir.dir.realPath(testing.io, &dirbuf)];
+
+    for ([_]fixture.Opts{ .{}, .{ .dense_attn = true } }) |opts| {
+        var bare: std.ArrayList(f32) = .empty;
+        defer bare.deinit(a);
+        {
+            const p = try Pair.openWith(.q4, 43, opts);
+            defer p.close();
+            try attnLogits(p, &bare);
+        }
+        try writeAdapters(adir.dir, adapter_dir, &attn_targets, 6, .zero_b);
+        {
+            const p = try Pair.openInner(.q4, 43, opts, adapter_dir, null);
+            defer p.close();
+            var zero: std.ArrayList(f32) = .empty;
+            defer zero.deinit(a);
+            try attnLogits(p, &zero);
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(bare.items), std.mem.sliceAsBytes(zero.items));
+        }
+        try writeAdapters(adir.dir, adapter_dir, &attn_targets, 6, .dyadic);
+        const p = try Pair.openInner(.q4, 43, opts, adapter_dir, null);
+        defer p.close();
+        const trunk = p.served.qwen4Trunk().?;
+        for ([_]u32{ 1, 3 }) |li| try expectAttnDelta(trunk, li, adapter_dir);
+    }
+}
+
+/// A prompt past 16 rows and the QSA budget, then two decode steps: every step's logits as f32, appended to `out`.
+fn attnLogits(p: *Pair, out: *std.ArrayList(f32)) !void {
+    const x = &p.served;
+    var slot: Slot = undefined;
+    try slot.init(p.scfg.num_hidden_layers);
+    defer slot.deinit(x);
+    const prompt = [_]i32{ 4, 8, 15, 16, 23, 42, 7, 1, 9, 10, 11, 12, 13, 14, 3, 17, 50, 66, 31, 2 };
+    for ([_][]const i32{ &prompt, &.{88}, &.{12} }) |step| {
+        var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
+        defer g.deinit();
+        const y = try g.astype(try g.adopt(try x.forwardWith(&slot.ctx, try tokens(&g, step))), .float32);
+        try mlx.check(mlx.mlx_array_eval(y));
+        try out.appendSlice(testing.allocator, mlx.mlx_array_data_float32(y).?[0..@intCast(mlx.mlx_array_size(y))]);
+        slot.off += step.len;
+    }
+}
+
+/// Layer `li`'s q, k, v, o and joined q|k|v each equal their bare output plus the file's own delta, rounded once.
+fn expectAttnDelta(trunk: *Trunk, li: u32, adapter_dir: []const u8) !void {
+    const a = testing.allocator;
+    var g = ops.Graph.init(a, mlx.gpuStream());
+    defer g.deinit();
+    const file = try std.fmt.allocPrintSentinel(a, "{s}/adapter_model.safetensors", .{adapter_dir}, 0);
+    defer a.free(file);
+    var tensors = mlx.mlx_map_string_to_array_new();
+    defer _ = mlx.mlx_map_string_to_array_free(tensors);
+    var meta = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(meta);
+    const ls = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(ls);
+    try mlx.check(mlx.mlx_load_safetensors(&tensors, &meta, file.ptr, ls));
+
+    const fa = &trunk.moe_layers[li].attn.full;
+    const mtp_layer: u32 = @intCast(trunk.moe_layers.len);
+    var wants: [4]Array = undefined;
+    inline for (.{ "q", "k", "v", "o" }, .{ 64, 64, 64, 128 }, 0..) |name, in, i| {
+        const slot = @field(AttnLora.Slot, name);
+        const w, const sc, const b = .{ @field(fa, name ++ "_w"), @field(fa, name ++ "_s"), @field(fa, name ++ "_b") };
+        const x = try dyadicInput(&g, in);
+        const adapted = try g.adopt(try trunk.attnProj(x, w, sc, b, false, li, slot));
+        const bare = try g.adopt(try trunk.qmatmul(x, w, sc, b));
+        var ab: [2]Array = undefined;
+        for (&ab, [_][]const u8{ "lora_A", "lora_B" }) |*v, side| {
+            const key = try std.fmt.allocPrintSentinel(a, "base_model.model.model.layers.{d}.self_attn.{s}_proj.{s}.weight", .{ li, name, side }, 0);
+            defer a.free(key);
+            var raw = mlx.mlx_array_new();
+            const rc = mlx.mlx_map_string_to_array_get(&raw, tensors, key.ptr);
+            const held = try g.adopt(raw);
+            try mlx.check(rc);
+            v.* = try g.transpose(held, &.{ 1, 0 });
+        }
+        const xa = try g.matmul(try g.astype(x, .float32), ab[0]);
+        wants[i] = try g.mulScalar(try g.matmul(xa, ab[1]), 6.0 / 4.0);
+        try expectRoundedSum(&g, adapted, bare, wants[i]);
+        try testing.expect((try maxAbs(&g, wants[i])) > 1);
+        try ops.expectBitEqual(try g.adopt(try trunk.attnProj(x, w, sc, b, false, mtp_layer, slot)), bare);
+    }
+    if (fa.qkv.w.ctx == null) return;
+    const x = try dyadicInput(&g, 64);
+    const bare = try g.adopt(try trunk.qmatmul(x, fa.qkv.w, fa.qkv.s, fa.qkv.b));
+    const adapted = try g.adopt(try trunk.addAttnLora(try copyArr(bare), x, li, .qkv));
+    try expectRoundedSum(&g, adapted, bare, try g.concat(wants[0..3], 2));
+}
+
+/// `[1, 3, in]` bf16, every value in {-0.5, 0, 0.5}.
+fn dyadicInput(g: *ops.Graph, comptime in: c_int) !Array {
+    var buf: [3 * in]f32 = undefined;
+    var prng = std.Random.DefaultPrng.init(0x33);
+    for (&buf) |*v| v.* = @as(f32, @floatFromInt(prng.random().intRangeAtMost(i32, -1, 1))) / 2;
+    return g.astype(try g.adopt(mlx.mlx_array_new_data(&buf, &[_]c_int{ 1, 3, in }, 3, .float32)), .bfloat16);
+}
+
+fn expectRoundedSum(g: *ops.Graph, got: Array, base: Array, delta: Array) !void {
+    try ops.expectBitEqual(got, try g.astype(try g.add(try g.astype(base, .float32), delta), .bfloat16));
+}
+
+fn maxAbs(g: *ops.Graph, x: Array) !f32 {
+    const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
+    return maxDiff(x, try g.mulScalar(x, 0), mlx.gpuStream());
+}
+
+test "qwen4_exp served: an adapter on q, k, v or o alone reaches grouped prefill, merged verify and ragged verify as it does a solo forward" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
+    const s = mlx.gpuStream();
+    defer lora.setLaunch("", null, &.{});
+    var adir = testing.tmpDir(.{});
+    defer adir.cleanup();
+    var dirbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const adapter_dir = dirbuf[0..try adir.dir.realPath(testing.io, &dirbuf)];
+    const prompts = [2][]const i32{ &.{ 4, 8, 15, 16, 23, 42, 7, 1, 9, 10, 11, 12 }, &.{ 3, 17, 42, 50, 1, 8, 66, 31, 2, 18 } };
+    const drafts = [3]i32{ 5, 6, 7 };
+
+    for (0..4) |k| {
+        try writeAdapters(adir.dir, adapter_dir, &.{ attn_targets[k], attn_targets[k + 4] }, 32, .normal);
+        const p = try Pair.openAdapted(.q4, 43, adapter_dir);
+        defer p.close();
+        const x = &p.served;
+        const trunk = x.qwen4Trunk().?;
+        // Equal widths take the merged verify, unequal ones the grouped one.
+        for ([_][2]usize{ .{ 3, 3 }, .{ 2, 3 } }) |widths| {
+            var g = ops.Graph.init(testing.allocator, s);
+            defer g.deinit();
+            var slots: [5]Slot = undefined;
+            for (&slots) |*sl| try sl.init(p.scfg.num_hidden_layers);
+            defer for (&slots) |*sl| sl.deinit(x);
+            const solo = slots[0..2];
+            const grouped = slots[2..4];
+            var toks: [2]Array = undefined;
+            var rows: [2]Array = undefined;
+            var ctxs: [2]*ForwardCtx = undefined;
+            var last: [2]Array = undefined;
+            for (0..2) |i| {
+                toks[i] = try tokens(&g, prompts[i]);
+                rows[i] = try tokens(&g, drafts[0..widths[i]]);
+                ctxs[i] = &grouped[i].ctx;
+                last[i] = try lastRow(&g, try g.adopt(try x.forwardWith(&solo[i].ctx, toks[i])));
+                solo[i].off = prompts[i].len;
+            }
+            {
+                const refs = trunk.attn_lora;
+                trunk.attn_lora = &.{};
+                defer trunk.attn_lora = refs;
+                const stock = try lastRow(&g, try g.adopt(try x.forwardWith(&slots[4].ctx, toks[0])));
+                try testing.expect((try maxDiff(stock, last[0], s)) > 0.5);
+            }
+            var pre: [2]Array = undefined;
+            try trunk.forwardQwen4PrefillRows(&toks, &ctxs, &pre);
+            for (0..2) |i| {
+                try testing.expect((try maxDiff(last[i], try g.adopt(pre[i]), s)) <= 0.125);
+                grouped[i].off = prompts[i].len;
+            }
+            var logits: [2]Array = undefined;
+            var vlast: [2]Array = undefined;
+            var vall: [2]Array = undefined;
+            try trunk.forwardRowAxisVerify(&rows, &ctxs, &logits, &vlast, &vall, null, null);
+            for (0..2) |i| {
+                for ([_]Array{ logits[i], vlast[i], vall[i] }) |v| _ = try g.adopt(v);
+                solo[i].ctx.capture_ssm_seq = true;
+                solo[i].ctx.spec_verify = true;
+                defer {
+                    solo[i].ctx.capture_ssm_seq = false;
+                    solo[i].ctx.spec_verify = false;
+                }
+                var s_last = mlx.mlx_array_new();
+                var s_all = mlx.mlx_array_new();
+                const want = try g.adopt(try x.forwardWithCaptureAll(&solo[i].ctx, rows[i], &s_last, &s_all));
+                _ = try g.adopt(s_last);
+                _ = try g.adopt(s_all);
+                try testing.expect((try maxDiff(want, logits[i], s)) <= 0.125);
+            }
+        }
+    }
+}
+
+fn lastRow(g: *ops.Graph, y: Array) !Array {
+    const n = mlx.getShape(y)[1];
+    return g.sliceAxis(y, 1, n - 1, n);
+}
+
+test "qwen4_exp served: --lora refuses a module it does not serve, a shape that does not fit, and attention on a split" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const io = testing.io;
+    defer lora.setLaunch("", null, &.{});
+    var adir = testing.tmpDir(.{});
+    defer adir.cleanup();
+    var abuf: [std.fs.max_path_bytes]u8 = undefined;
+    const adapter_dir = abuf[0..try adir.dir.realPath(io, &abuf)];
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const files = try fixture.filesWith(arena.allocator(), 43, .q4, .{});
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (files) |f| try tmp.dir.writeFile(io, .{ .sub_path = f.name, .data = f.bytes });
+    var dbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = dbuf[0..try tmp.dir.realPath(io, &dbuf)];
+    const mem: sdk.fixture.MemDir = .{ .files = files };
+    const pd = mem.packDir();
+    var parsed: abi.Parsed = .{};
+    try testing.expect(qwen4.table.parse(&pd, .of(files[0].bytes), .{}, null, false, &parsed).isOk());
+    defer qwen4.table.free_parsed(&parsed);
+    lora.setLaunch(dir, .{ .path = adapter_dir }, &.{});
+
+    const cases = [_]struct { t: Target, tp_size: u32 = 1, want: ?[]const u8 }{
+        .{ .t = attn_targets[0], .want = null },
+        .{ .t = .{ .module = "lm_head", .in = 64, .out = 128 }, .tp_size = 2, .want = null },
+        .{ .t = attn_targets[0], .tp_size = 2, .want = "LoraOnPair" },
+        .{ .t = .{ .module = attn_targets[0].module, .in = 64, .out = 128 }, .want = "LoraShape" },
+        // Layer 0 is a GDN layer.
+        .{ .t = .{ .module = "model.layers.0.self_attn.q_proj", .in = 64, .out = 256 }, .want = "LoraUnmatched" },
+        .{ .t = .{ .module = "model.layers.0.linear_attn.out_proj", .in = 128, .out = 64 }, .want = "UnknownAdapterModule" },
+        .{ .t = .{ .module = "model.layers.1.self_attn.indexer.index_qk_proj", .in = 64, .out = 48 }, .want = "UnknownAdapterModule" },
+        .{ .t = .{ .module = "language_model.mtp.layers.0.self_attn.q_proj", .in = 64, .out = 256 }, .want = "UnknownAdapterModule" },
+    };
+    for (cases) |c| {
+        try writeAdapters(adir.dir, adapter_dir, &.{c.t}, 8, .normal);
+        const ctx: abi.LoadCtx = .{
+            .model_dir = .of(dir),
+            .dir = &pd,
+            .parsed = &parsed,
+            .stream = .{ .ctx = mlx.gpuStream().ctx },
+            .tp_rank = 0,
+            .tp_size = c.tp_size,
+        };
+        var why: abi.Verdict = .{};
+        const loaded = qwen4.table.load(&ctx, &why);
+        if (loaded) |mp| qwen4.table.unload(mp);
+        try testing.expectEqual(c.want == null, loaded != null);
+        if (c.want) |name| try testing.expect(std.mem.indexOf(u8, why.why.slice(), name) != null);
+    }
+}
+
 /// Prompt chunk then two decode steps on `p`'s shell: every step's logits as f32, appended to `out`.
 fn lmHeadLogits(p: *Pair, out: *std.ArrayList(f32)) !void {
     const a = testing.allocator;
@@ -1268,29 +1529,45 @@ fn lmHeadLogits(p: *Pair, out: *std.ArrayList(f32)) !void {
 /// A rank-4, alpha-8 (net scale 2) PEFT adapter on `module` (the release's own key spelling,
 /// `base_model.model.<module>.lora_{A,B}.weight`), A random, B zero or random.
 fn writeAdapter(tmp: std.Io.Dir, dir: []const u8, module: []const u8, in: c_int, out: c_int, zero_b: bool) !void {
+    return writeAdapters(tmp, dir, &.{.{ .module = module, .in = in, .out = out }}, 8, if (zero_b) .zero_b else .normal);
+}
+
+const Target = struct { module: []const u8, in: c_int, out: c_int };
+
+/// `dyadic`: A in {-1, 0, 1} and B in eighths up to 1, so a delta on a dyadic input is exact in bf16 and f32.
+const AdapterValues = enum { zero_b, normal, dyadic };
+
+/// `writeAdapter` over several modules, `lora_alpha` = `alpha`.
+fn writeAdapters(tmp: std.Io.Dir, dir: []const u8, targets: []const Target, alpha: u32, values: AdapterValues) !void {
     const a = testing.allocator;
     const r = 4;
     var prng = std.Random.DefaultPrng.init(0x1a04);
+    const rnd = prng.random();
     const map = mlx.mlx_map_string_to_array_new();
     defer _ = mlx.mlx_map_string_to_array_free(map);
-    for ([_][2]c_int{ .{ r, in }, .{ out, r } }, [_][]const u8{ "lora_A.weight", "lora_B.weight" }) |sh, suffix| {
+    for (targets) |target| for ([_][2]c_int{ .{ r, target.in }, .{ target.out, r } }, [_][]const u8{ "lora_A.weight", "lora_B.weight" }) |sh, suffix| {
         const buf = try a.alloc(f32, @intCast(sh[0] * sh[1]));
         defer a.free(buf);
-        const zero = zero_b and std.mem.eql(u8, suffix, "lora_B.weight");
-        for (buf) |*v| v.* = if (zero) 0 else prng.random().floatNorm(f32) * 0.15;
+        const is_b = std.mem.eql(u8, suffix, "lora_B.weight");
+        for (buf) |*v| v.* = switch (values) {
+            .zero_b => if (is_b) 0 else rnd.floatNorm(f32) * 0.15,
+            .normal => rnd.floatNorm(f32) * 0.15,
+            .dyadic => if (is_b) @as(f32, @floatFromInt(rnd.intRangeAtMost(i32, -8, 8))) / 8 else @floatFromInt(rnd.intRangeAtMost(i32, -1, 1)),
+        };
         const arr = mlx.mlx_array_new_data(buf.ptr, &sh, 2, .float32);
         defer _ = mlx.mlx_array_free(arr);
-        const key = try std.fmt.allocPrintSentinel(a, "base_model.model.{s}.{s}", .{ module, suffix }, 0);
+        const key = try std.fmt.allocPrintSentinel(a, "base_model.model.{s}.{s}", .{ target.module, suffix }, 0);
         defer a.free(key);
         try mlx.check(mlx.mlx_map_string_to_array_insert(map, key.ptr, arr));
-    }
+    };
     const meta = mlx.mlx_map_string_to_string_new();
     defer _ = mlx.mlx_map_string_to_string_free(meta);
     const file = try std.fmt.allocPrintSentinel(a, "{s}/adapter_model.safetensors", .{dir}, 0);
     defer a.free(file);
     try mlx.check(mlx.mlx_save_safetensors(file.ptr, map, meta));
+    const module = targets[0].module;
     const leaf = if (std.mem.lastIndexOfScalar(u8, module, '.')) |i| module[i + 1 ..] else module;
-    const cfg = try std.fmt.allocPrint(a, "{{\"peft_type\":\"LORA\",\"r\":4,\"lora_alpha\":8,\"target_modules\":[\"{s}\"]}}", .{leaf});
+    const cfg = try std.fmt.allocPrint(a, "{{\"peft_type\":\"LORA\",\"r\":{d},\"lora_alpha\":{d},\"target_modules\":[\"{s}\"]}}", .{ r, alpha, leaf });
     defer a.free(cfg);
     try tmp.writeFile(testing.io, .{ .sub_path = "adapter_config.json", .data = cfg });
 }

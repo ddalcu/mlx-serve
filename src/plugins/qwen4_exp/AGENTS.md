@@ -19,10 +19,10 @@ attention past `indexer_budget`, an in-checkpoint MTP layer, a Qwen3-VL tower. P
   `oracle_test.zig`; ModelOpt/combined-GDN/ternary arms have their own tests (fixture layouts the tapes lack).
 - `--qwen4-w8a8` and `--qwen4-w8a8=experts` keep the original weights for decode. Bill the copies, honor a declined accelerator and
   keep the two lossy prompt modes in separate SSD and peer-cache namespaces.
-- `--lora` serves an `lm_head` adapter unfused (`trunk.lm_head_lora`): the delta applies at every head
-  site (`lmHeadProject`, the joined vocabulary verify, the draft's row projection), so the MTP draft
-  reads the same adjusted logits. Trunk projections are not targets — an adapter naming one is refused
-  at load (`UnknownAdapterModule`); `--lora-module` is refused as on `qwen3_5`.
+- `--lora` serves `lm_head` (`trunk.lm_head_lora`, the MTP draft's head included) and the full-attention q/k/v/o
+  (`trunk.attn_lora`) unfused; every other module is refused at load, as is `--lora-module`.
+- A new site that reads a full-attention `q_w`/`k_w`/`v_w`/`o_w` or the joined `qkv` goes through `attnProj` or
+  `addAttnLora`, or it serves the bare weight. A split model refuses attention adapters: its worker loads none.
 - P8 DEBT, `engines/mlx/plugin/intree.zig` (in-tree only, delete when the ABI carries these): the MTP head, group
   lanes and the grouped verify run on the plugin's `Trunk` through `MtpHeadRef.qwen4`; the cluster worker runs a
   bare `Trunk` and the plugin reads the Thunderbolt plan (`distributed.planFor`). An ABI-clean head needs:

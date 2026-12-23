@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **`--lora` adapts Qwen4's attention**: an adapter on the full-attention layers' q/k/v/o projections now loads on Qwen4 and Qwen3.8-Flash-Next packs, beside `lm_head`.
+
 - **A model can run an ablation from its settings**: `model-settings.json` takes `"ablation": {"profile", "strength", "prefix_cache"}` for requests that name none, and a strength now goes up to 30.
 
 - **NemoChonk reads long prompts faster**: on Metal, sparse attention picks its positions with a radix select instead of sorting them all (about 6% more prompt tok/s at 53k tokens on an M4 Max).
