@@ -132,6 +132,29 @@ pub fn logSpecStats(self: *const Generator) void {
         });
         if (self.dflash == null or self.dflash_attempted + self.dflash_plain == 0) return;
     }
+    if (self.dspine2 != null and self.dspine2_attempted > 0) {
+        const avg_per_round: f64 = @as(f64, @floatFromInt(self.dspine2_accepted_tokens)) /
+            @as(f64, @floatFromInt(self.dspine2_attempted));
+        const drafts_per_round: u32 = if (self.dspine2_block_size >= 1) self.dspine2_block_size - 1 else 0;
+        const drafts_proposed: u64 = self.dspine2_attempted * @as(u64, drafts_per_round);
+        const per_draft_pct: f64 = if (drafts_proposed > 0)
+            100.0 * @as(f64, @floatFromInt(self.dspine2_accepted_tokens)) /
+                @as(f64, @floatFromInt(drafts_proposed))
+        else
+            0.0;
+        log.info(
+            "  [spec-stats] mode=dspine2 attempts={d} accepts={d} avg_per_round={d:.2} per_draft_pct={d:.1}% block_size={d} runtime_disabled={s}\n",
+            .{
+                self.dspine2_attempted,
+                self.dspine2_accepted_tokens,
+                avg_per_round,
+                per_draft_pct,
+                self.dspine2_block_size,
+                if (self.spec_disabled_runtime) "true" else "false",
+            },
+        );
+        return;
+    }
     if (self.dflash != null and self.dflash_attempted + self.dflash_plain > 0) {
         const avg_per_round: f64 = @as(f64, @floatFromInt(self.dflash_accepted_tokens)) /
             @as(f64, @floatFromInt(@max(self.dflash_attempted, 1)));

@@ -292,6 +292,9 @@ pub const Generator = struct {
     forwarded_stop_len: u32 = 0,
     /// Stats: cumulative draft tokens accepted (excluding always-accepted t1).
     dflash_accepted_tokens: u64 = 0,
+    /// Stats: DSpine2 rounds (verify forwards) and drafted tokens accepted (`[spec-stats] mode=dspine2`).
+    dspine2_attempted: u64 = 0,
+    dspine2_accepted_tokens: u64 = 0,
     /// Per-phase wall-time trace (diag dflash-trace; else untouched).
     /// Unlike the MTP trace this one INSERTS eval barriers to attribute a
     /// fully-lazy round — a traced round is slower than a real one by

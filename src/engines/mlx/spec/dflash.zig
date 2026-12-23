@@ -761,7 +761,7 @@ fn verifyRoundImpl(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn, 
     defer if (self.ctx.ssm_entries) |entries| {
         for (entries) |*entry| transformer_mod.ssmFreeSpecCapture(entry);
     };
-    if (!is_dspine2) self.dflash_attempted += 1;
+    if (is_dspine2) self.dspine2_attempted += 1 else self.dflash_attempted += 1;
     if (tracing) {
         // Captures ride the same forward — eval them here or their cost
         // is billed to `append`.
@@ -1038,7 +1038,9 @@ fn verifyRoundImpl(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn, 
 
     self.next_token_id = next_pending;
     self.advanceStep(@intCast(n_commit));
-    if (!is_dspine2) {
+    if (is_dspine2) {
+        self.dspine2_accepted_tokens += accepted;
+    } else {
         self.dflash_accepted_tokens += accepted;
         self.dflash_stats.record(m, accepted);
     }
