@@ -675,6 +675,8 @@ pub const Sink = struct {
     inner_is_sse: bool = false,
     /// Status line after "HTTP/1.1 " (owned), e.g. "400 Bad Request".
     inner_status: ?[]u8 = null,
+    /// The inner response's `X-Ablation` line (owned, CRLF-terminated), which either outer head repeats.
+    ablation: ?[]u8 = null,
     started: bool = false,
     failed: bool = false,
     finish_reason: ?[]u8 = null,
@@ -706,6 +708,7 @@ pub const Sink = struct {
         self.thinking.deinit(self.allocator);
         self.tool_calls.deinit(self.allocator);
         if (self.inner_status) |s| self.allocator.free(s);
+        if (self.ablation) |s| self.allocator.free(s);
         if (self.finish_reason) |f| self.allocator.free(f);
     }
 
@@ -726,6 +729,10 @@ pub const Sink = struct {
                 self.inner_status = try self.allocator.dupe(u8, "500 Internal Server Error");
             }
             self.inner_is_sse = std.ascii.findIgnoreCase(head, "text/event-stream") != null;
+            if (std.ascii.findIgnoreCase(self.buf.items[0 .. he + 2], "\r\nX-Ablation: ")) |at| {
+                const line = self.buf.items[at + 2 .. he + 2];
+                self.ablation = try self.allocator.dupe(u8, line[0 .. std.mem.indexOf(u8, line, "\r\n").? + 2]);
+            }
             self.consume(he + 4);
             self.headers_done = true;
         }
@@ -893,7 +900,9 @@ pub const Sink = struct {
             "Access-Control-Allow-Origin: *\r\n" ++
             "Access-Control-Allow-Methods: POST, GET, OPTIONS\r\n" ++
             "Access-Control-Allow-Headers: " ++ ALLOW_HEADERS ++ "\r\n" ++
-            "\r\n");
+            "Access-Control-Expose-Headers: X-Ablation\r\n");
+        if (self.ablation) |line| try self.outFn(self.out_impl, line);
+        try self.outFn(self.out_impl, "\r\n");
     }
 
     fn emitLine(self: *Sink, content: []const u8, thinking: []const u8, tool_items: ?[]const u8, final: bool) !void {
@@ -1049,7 +1058,9 @@ pub const Sink = struct {
         try w.writeAll(status);
         try w.writeAll("\r\nContent-Type: application/json\r\n");
         try w.print("Content-Length: {d}\r\n", .{body.len});
-        try w.writeAll("Connection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n");
+        try w.writeAll("Connection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Expose-Headers: X-Ablation\r\n");
+        if (self.ablation) |line| try w.writeAll(line);
+        try w.writeAll("\r\n");
         try w.writeAll(body);
         try self.outFn(self.out_impl, out.written());
         self.length_framed = true;
@@ -1480,6 +1491,23 @@ test "ollama: sink aggregates non-stream chat" {
     try testing.expect(root.get("done").?.bool);
     try testing.expectEqualStrings("Hello", root.get("message").?.object.get("content").?.string);
     try testing.expectEqual(@as(i64, 5), root.get("eval_count").?.integer);
+}
+
+test "ollama: either reply head repeats the inner response's X-Ablation line, and none when there was none" {
+    const line = "X-Ablation: profile=p; strength=4.000; hash=00000000000000aa\r\n";
+    for ([_]bool{ true, false }) |streams| for ([_][]const u8{ line, "" }) |inner| {
+        var out = TestOut{ .allocator = testing.allocator };
+        defer out.deinit();
+        var sink = makeTestSink(&out, .chat, streams);
+        defer sink.deinit();
+        try sink.feed("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nAccess-Control-Expose-Headers: X-Ablation\r\n");
+        try sink.feed(inner);
+        try sink.feed("\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
+        try sink.finish();
+        const head = out.buf.items[0 .. std.mem.indexOf(u8, out.buf.items, "\r\n\r\n").? + 2];
+        try testing.expect(std.mem.indexOf(u8, head, "\r\nAccess-Control-Expose-Headers: X-Ablation\r\n") != null);
+        try testing.expectEqual(inner.len > 0, std.mem.indexOf(u8, head, "\r\n" ++ line) != null);
+    };
 }
 
 test "ollama: sink translates tool calls to objects" {

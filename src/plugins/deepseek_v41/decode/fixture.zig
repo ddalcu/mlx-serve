@@ -8,6 +8,7 @@ const resident = @import("../../../sdk/weights/resident.zig");
 const sdk_fixture = @import("../../../sdk/testing/fixture.zig");
 const config = @import("../config.zig");
 const dsv41 = @import("../deepseek_v41.zig");
+const abl = @import("../ablation.zig");
 const decode = @import("decode.zig");
 const device = @import("../../../mlx/device.zig");
 const Shard = @import("../../../sdk/weights/shard.zig").Shard;
@@ -579,7 +580,7 @@ test "dsv41 tensor parallel: two ranks on half the heads and experts, summing ea
         defer in.deinit();
         const want = try streamOf(gpa, whole, in);
         defer gpa.free(want);
-        const got = try tpStream(gpa, base, in, 2);
+        const got = try tpStream(gpa, base, in, 2, null);
         defer gpa.free(got);
         var peak: f32 = 0;
         for (want) |v| peak = @max(peak, @abs(v));
@@ -607,7 +608,7 @@ test "dist N-rank: four ranks on a quarter of the heads and experts, summing eac
         defer in.deinit();
         const want = try streamOf(gpa, whole, in);
         defer gpa.free(want);
-        const got = try tpStream(gpa, base, in, 4);
+        const got = try tpStream(gpa, base, in, 4, null);
         defer gpa.free(got);
         var peak: f32 = 0;
         for (want) |v| peak = @max(peak, @abs(v));
@@ -713,6 +714,45 @@ test "dsv41 dec batch: 1, 2, 5 and 16 states at their own positions decode the l
     try std.testing.expect(try sameWords(want, got));
 }
 
+test "dsv41 tensor parallel: two ranks under an ablation give the whole ablated model's stream, ablated where it parts from the plain one" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const base: Opts = .{ .lo = 20, .hi = 22, .experts = 8, .ctx = 0, .act = .float32, .experts_fp4 = true };
+    const whole = try Fixture.init(gpa, base);
+    defer whole.deinit();
+    defer disarmPass(whole.m);
+    const hidden = whole.m.cfg.hidden_size;
+    const col = 3;
+    const dir = try oneHot(gpa, hidden, col);
+    defer _ = mlx.mlx_array_free(dir);
+    const tol: f32 = if (device.naxAvailable()) 1e-2 else 1e-3;
+    for ([_]usize{ 1, 6, dsv41.region_rows + 9, 2 * dsv41.SPAN + 8 }) |rows| {
+        const in = try Input.of(whole, rows);
+        defer in.deinit();
+        const plain = try streamOf(gpa, whole, in);
+        defer gpa.free(plain);
+        try armPass(whole.m, dir);
+        const want = try streamOf(gpa, whole, in);
+        defer gpa.free(want);
+        disarmPass(whole.m);
+        const got = try tpStream(gpa, base, in, 2, dir);
+        defer gpa.free(got);
+        var peak: f32 = 0;
+        for (want) |v| peak = @max(peak, @abs(v));
+        for (want, got) |u, v| try std.testing.expect(@abs(u - v) <= tol * peak);
+        // Column `col` is where the ablation acts: a write a split path left unablated lands there.
+        var moved: f32 = 0;
+        var off: f32 = 0;
+        var i: usize = col;
+        while (i < want.len) : (i += hidden) {
+            moved = @max(moved, @abs(plain[i] - want[i]));
+            off = @max(off, @abs(got[i] - want[i]));
+        }
+        try std.testing.expect(moved > 0);
+        try std.testing.expect(off <= moved / 8);
+    }
+}
+
 test "dsv41 tensor parallel: the ranks on the fused decode kernels decode no further from an f32 model than one model's chain" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const gpa = std.testing.allocator;
@@ -737,12 +777,12 @@ test "dsv41 tensor parallel: the ranks on the fused decode kernels decode no fur
             defer gpa.free(c);
             o = base;
             o.fused = true;
-            const g = try tpStream(gpa, o, in, 2);
+            const g = try tpStream(gpa, o, in, 2, null);
             defer gpa.free(g);
             if (seed == 1 and rows <= dsv41.tpMoeRowsWanted()) {
                 // The kernels ran where the group's cap takes the rows (all of them with NAX, 8 without): the ranks on
                 // the chain alone land elsewhere.
-                const g_chain = try tpStream(gpa, base, in, 2);
+                const g_chain = try tpStream(gpa, base, in, 2, null);
                 defer gpa.free(g_chain);
                 try std.testing.expect(!std.mem.eql(f32, g, g_chain));
             }
@@ -1034,6 +1074,40 @@ const Input = struct {
     }
 };
 
+/// A one-hot `[1, hidden]` f32 direction at column `col`: an ablation table's one row (caller frees).
+fn oneHot(gpa: std.mem.Allocator, hidden: usize, col: usize) !A {
+    const v = try gpa.alloc(f32, hidden);
+    defer gpa.free(v);
+    @memset(v, 0);
+    v[col] = 1;
+    const shape = [_]c_int{ 1, @intCast(hidden) };
+    return mlx.mlx_array_new_data(v.ptr, &shape, shape.len, .float32);
+}
+
+/// `v` as a direction to ablate: `[1, v.len]` f32 of length 1 (caller frees).
+pub fn unitDir(v: []f32) A {
+    var n: f64 = 0;
+    for (v) |x| n += @as(f64, x) * x;
+    const scale: f32 = @floatCast(1 / @sqrt(n));
+    for (v) |*x| x.* *= scale;
+    const shape = [_]c_int{ 1, @intCast(v.len) };
+    return mlx.mlx_array_new_data(v.ptr, &shape, shape.len, .float32);
+}
+
+pub fn ablationSpec(dir: A) abl.Spec {
+    return .{ .directions = .{ .ctx = dir.ctx }, .strength = 1, .key = 0x5eed };
+}
+
+/// `m`'s passes under `dir`'s ablation at strength 1 (`Dsv41Model.ablation`), until `disarmPass`.
+fn armPass(m: *dsv41.Dsv41Model, dir: A) !void {
+    m.ablation = try abl.armed(ablationSpec(dir), m.cfg.hidden_size, mlx.gpuStream());
+}
+
+fn disarmPass(m: *dsv41.Dsv41Model) void {
+    if (m.ablation) |ab| ab.deinit();
+    m.ablation = null;
+}
+
 /// `fx`'s stream after its layers over `in`, from position 0 (caller frees).
 fn streamOf(gpa: std.mem.Allocator, fx: *Fixture, in: Input) ![]f32 {
     const out = try in.step(gpa, fx.m);
@@ -1044,16 +1118,18 @@ fn streamOf(gpa: std.mem.Allocator, fx: *Fixture, in: Input) ![]f32 {
 }
 
 /// The stream `n` tensor ranks built from `base` reach over `in`, each on its 1/n of the heads and experts (caller
-/// frees), their sums met by `Group`'s fixed point.
-fn tpStream(gpa: std.mem.Allocator, base: Opts, in: Input, n: usize) ![]f32 {
+/// frees), their sums met by `Group`'s fixed point; every rank's pass under `dir`'s ablation when there is one.
+fn tpStream(gpa: std.mem.Allocator, base: Opts, in: Input, n: usize, dir: ?A) ![]f32 {
     var ranks: [Group.max]*Fixture = undefined;
     var made: usize = 0;
     defer for (ranks[0..made]) |r| r.deinit();
+    defer for (ranks[0..made]) |r| disarmPass(r.m);
     for (ranks[0..n], 0..) |*r, i| {
         var o = base;
         o.tp = .{ .rank = @intCast(i), .size = @intCast(n) };
         r.* = try Fixture.init(gpa, o);
         made += 1;
+        if (dir) |d| try armPass(r.*.m, d);
     }
     Group.join(n);
     defer Group.leave();
@@ -1261,7 +1337,9 @@ pub const Group = struct {
 /// they last stepped as distributed.zig keeps it (`TpLive`).
 const Ops = struct {
     const Step = struct { ids: []u32, p0: usize, snap: bool, all: bool, verify: bool, gen: u64 };
-    const Op = union(enum) { step: Step, pipe };
+    const Arm = struct { gen: u64, wire: ?abl.Wire };
+    const Batch = struct { gens: [2]u64, p0s: [2]usize, ids: [2][1]u32 };
+    const Op = union(enum) { step: Step, pipe, arm: Arm, batch: Batch };
     var list: std.ArrayList(Op) = .empty;
     var live: ?struct { gen: u64, n: usize } = null;
 
@@ -1281,6 +1359,28 @@ const Ops = struct {
         return true;
     }
 
+    /// Its own handle on the wire's row (`tpArm` frees its own); any message but a step clears the pipe, as `sendMsg` does.
+    fn arm(gen: u64, w: ?*const abl.Wire) anyerror!void {
+        var own: ?abl.Wire = null;
+        if (w) |x| {
+            var r = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&r, x.r));
+            own = .{ .r = r, .strength = x.strength, .key = x.key };
+        }
+        errdefer if (own) |o| {
+            _ = mlx.mlx_array_free(o.r);
+        };
+        try list.append(std.testing.allocator, .{ .arm = .{ .gen = gen, .wire = own } });
+        live = null;
+    }
+
+    /// One token for each of two states.
+    fn batch(gens: []const u64, p0s: []const usize, chunks: []const []const u32, verify: bool) anyerror!void {
+        if (gens.len != 2 or verify) return error.TestUnexpectedResult;
+        try list.append(std.testing.allocator, .{ .batch = .{ .gens = gens[0..2].*, .p0s = p0s[0..2].*, .ids = .{ chunks[0][0..1].*, chunks[1][0..1].* } } });
+        live = null;
+    }
+
     fn count(tag: std.meta.Tag(Op)) usize {
         var c: usize = 0;
         for (list.items) |op| c += @intFromBool(op == tag);
@@ -1288,12 +1388,33 @@ const Ops = struct {
     }
 
     fn reset() void {
-        for (list.items) |op| if (op == .step) std.testing.allocator.free(op.step.ids);
+        for (list.items) |op| switch (op) {
+            .step => |st| std.testing.allocator.free(st.ids),
+            .arm => |a| if (a.wire) |w| {
+                _ = mlx.mlx_array_free(w.r);
+            },
+            .pipe, .batch => {},
+        };
         list.clearRetainingCapacity();
         live = null;
     }
 
-    fn deinit() void {
+    fn join(ranks: usize, pipes: bool) void {
+        const h = dsv41.clusterHooks();
+        h.tp_step = &step;
+        h.tp_pipe = if (pipes) &pipe else null;
+        h.tp_arm = &arm;
+        h.tp_batch = &batch;
+        Group.join(ranks);
+    }
+
+    fn leave() void {
+        const h = dsv41.clusterHooks();
+        h.tp_step = null;
+        h.tp_pipe = null;
+        h.tp_arm = null;
+        h.tp_batch = null;
+        Group.leave();
         reset();
         list.deinit(std.testing.allocator);
         list = .empty;
@@ -1321,9 +1442,11 @@ fn asyncEval(xs: []const A) !void {
 /// Rank 0 as the engine's pipelined greedy decode drives it (`generate/step.zig` `next`): each step's forward is built
 /// on the still-lazy argmax of the last logits before the token before it is read, so a stop (`eos`, the last of `max`
 /// tokens) leaves the forwards already built. `snap_after`: a snapshot armed that many tokens past the prompt.
-fn leadDecode(m: *dsv41.Dsv41Model, prompt: []const u32, max: usize, eos: ?u32, snap_after: ?usize, out: *std.ArrayList(u32)) !void {
+fn leadDecode(m: *dsv41.Dsv41Model, prompt: []const u32, max: usize, eos: ?u32, snap_after: ?usize, dir: ?A, out: *std.ArrayList(u32)) !void {
     const gpa = std.testing.allocator;
+    out.clearRetainingCapacity();
     try dsv41.reset(m, gpa);
+    if (dir) |d| try abl.stateArm(&m.dec_state.?, ablationSpec(d), m.cfg.hidden_size, m.s);
     m.dec_state.?.snap_at = if (snap_after) |k| prompt.len + k else null;
     const first = try dsv41.extendResumable(m, gpa, prompt, null);
     defer _ = mlx.mlx_array_free(first);
@@ -1358,6 +1481,53 @@ fn leadDecode(m: *dsv41.Dsv41Model, prompt: []const u32, max: usize, eos: ?u32, 
     if (eos == null or next != eos.?) try out.append(gpa, next);
 }
 
+/// Rank 0's `lead` over `args` and each worker's replay of what it handed them, over and over until the group settles.
+fn settle(ranks: []const *Fixture, lead: anytype, args: anytype) !void {
+    var pass: usize = 0;
+    while (true) : (pass += 1) {
+        if (pass == 300) return error.TestNoFixedPoint;
+        for (ranks, 0..) |r, i| {
+            Group.begin(i);
+            if (i == 0) {
+                Ops.reset();
+                try @call(.auto, lead, args);
+            } else try followDecode(r.m);
+        }
+        if (pass > 0 and try Group.settled()) break;
+    }
+    try Group.expectSettled();
+}
+
+/// Rank 0 over two states, both under `dir`'s ablation when there is one: their prompts, a step of the second alone,
+/// then a step of both as one batch. `out` is `token`'s logit after the step alone and in the batch's two rows.
+fn leadBatch(m: *dsv41.Dsv41Model, dir: ?A, token: usize, out: *[3]f32) !void {
+    const gpa = std.testing.allocator;
+    const prompts = [2][3]u32{ .{ 11, 400, 7 }, .{ 901, 55, 23 } };
+    var gens: [2]u64 = undefined;
+    var first: ?dsv41.State = null;
+    defer if (first) |*st| st.deinit();
+    for (&prompts, &gens, 0..) |*prompt, *gen, k| {
+        if (k == 1) {
+            first = m.dec_state;
+            m.dec_state = null;
+        }
+        try dsv41.reset(m, gpa);
+        if (dir) |d| try abl.stateArm(&m.dec_state.?, ablationSpec(d), m.cfg.hidden_size, m.s);
+        gen.* = m.state_gen;
+        _ = mlx.mlx_array_free(try dsv41.extendResumable(m, gpa, prompt, null));
+    }
+    const alone = try dsv41.extendResumable(m, gpa, &.{5}, null);
+    defer _ = mlx.mlx_array_free(alone);
+    const both = try dsv41.extendBatched(m, gpa, &.{ &first.?, &m.dec_state.? }, &gens, &.{ &.{9}, &.{14} }, false);
+    defer _ = mlx.mlx_array_free(both);
+    const u = try dsv41.hostF32(alone);
+    defer gpa.free(u);
+    const v = try dsv41.hostF32(both);
+    defer gpa.free(v);
+    try std.testing.expectEqual(2 * m.vocab, v.len);
+    out.* = .{ @abs(u[token]), @abs(v[token]), @abs(v[m.vocab + token]) };
+}
+
 /// A worker replaying what rank 0 handed it, from a fresh state.
 fn followDecode(m: *dsv41.Dsv41Model) !void {
     const gpa = std.testing.allocator;
@@ -1368,6 +1538,8 @@ fn followDecode(m: *dsv41.Dsv41Model) !void {
     for (Ops.list.items) |op| switch (op) {
         .step => |s| try dsv41.tpWorkerStep(m, gpa, &parked, s.gen, s.ids, s.p0, s.snap, @as(dsv41.Want, if (s.all) .all else .last), s.verify, null),
         .pipe => try dsv41.tpWorkerPipe(m, gpa),
+        .arm => |a| try dsv41.tpWorkerArm(m, a.gen, if (a.wire) |*w| w else null),
+        .batch => |b| try dsv41.tpWorkerBatch(m, gpa, &parked, &b.gens, &b.p0s, &.{ &b.ids[0], &b.ids[1] }, false),
     };
 }
 
@@ -1375,9 +1547,10 @@ const Decoded = struct {
     tokens: []u32,
     /// Where every rank's state ends.
     n: usize,
-    /// Rank 0's steps with their header, and those it piped.
+    /// Rank 0's steps with their header, those it piped, and its ablation arms.
     steps: usize,
     pipes: usize,
+    arms: usize,
     /// Rank 0's caches at the end.
     caches: [][]f32,
 
@@ -1387,35 +1560,16 @@ const Decoded = struct {
     }
 };
 
-/// `ranks` (rank 0 first) decoding `prompt` as one tensor group, rank 0 piping its steps when `pipes` lets it; every
-/// rank meets every collective in the same order and shape, and ends where rank 0 does with its caches.
-fn decodeGroup(ranks: []const *Fixture, prompt: []const u32, max: usize, eos: ?u32, snap_after: ?usize, pipes: bool) !Decoded {
+/// `ranks` (rank 0 first) decoding `prompt` as one tensor group, rank 0 piping its steps when `pipes` lets it, its state
+/// under `dir`'s ablation when there is one; every rank meets every collective in the same order and shape, and ends
+/// where rank 0 does with its caches.
+fn decodeGroup(ranks: []const *Fixture, prompt: []const u32, max: usize, eos: ?u32, snap_after: ?usize, pipes: bool, dir: ?A) !Decoded {
     const gpa = std.testing.allocator;
-    dsv41.clusterHooks().tp_step = &Ops.step;
-    dsv41.clusterHooks().tp_pipe = if (pipes) &Ops.pipe else null;
-    Group.join(ranks.len);
-    defer {
-        dsv41.clusterHooks().tp_step = null;
-        dsv41.clusterHooks().tp_pipe = null;
-        Group.leave();
-        Ops.deinit();
-    }
+    Ops.join(ranks.len, pipes);
+    defer Ops.leave();
     var tokens: std.ArrayList(u32) = .empty;
     defer tokens.deinit(gpa);
-    var pass: usize = 0;
-    while (true) : (pass += 1) {
-        if (pass == 300) return error.TestNoFixedPoint;
-        for (ranks, 0..) |r, i| {
-            Group.begin(i);
-            if (i == 0) {
-                Ops.reset();
-                tokens.clearRetainingCapacity();
-                try leadDecode(r.m, prompt, max, eos, snap_after, &tokens);
-            } else try followDecode(r.m);
-        }
-        if (pass > 0 and try Group.settled()) break;
-    }
-    try Group.expectSettled();
+    try settle(ranks, leadDecode, .{ ranks[0].m, prompt, max, eos, snap_after, dir, &tokens });
     const lead = ranks[0].m;
     for (ranks[1..]) |r| {
         try std.testing.expectEqual(lead.dec_state.?.n, r.m.dec_state.?.n);
@@ -1423,7 +1577,7 @@ fn decodeGroup(ranks: []const *Fixture, prompt: []const u32, max: usize, eos: ?u
     }
     const caches = try cachesOf(gpa, lead);
     errdefer freeF32s(gpa, caches);
-    return .{ .tokens = try gpa.dupe(u32, tokens.items), .n = lead.dec_state.?.n, .steps = Ops.count(.step), .pipes = Ops.count(.pipe), .caches = caches };
+    return .{ .tokens = try gpa.dupe(u32, tokens.items), .n = lead.dec_state.?.n, .steps = Ops.count(.step), .pipes = Ops.count(.pipe), .arms = Ops.count(.arm), .caches = caches };
 }
 
 test "dist N-rank: four ranks decode with the token on the GPU as with its id in a header each step, bit for bit, and end where rank 0 stops" {
@@ -1438,12 +1592,12 @@ test "dist N-rank: four ranks decode with the token on the GPU as with its id in
     }
     const prompt = [_]u32{ 11, 400, 7, 901, 55 };
     const max = 6;
-    const ref = try decodeGroup(&ranks, &prompt, max, null, null, false);
+    const ref = try decodeGroup(&ranks, &prompt, max, null, null, false, null);
     defer ref.deinit(gpa);
     try std.testing.expectEqual(@as(usize, max), ref.tokens.len);
     try std.testing.expectEqual(@as(usize, 0), ref.pipes);
     // The last of `max` tokens: every decode step after the prompt's goes by bell alone.
-    const piped = try decodeGroup(&ranks, &prompt, max, null, null, true);
+    const piped = try decodeGroup(&ranks, &prompt, max, null, null, true, null);
     defer piped.deinit(gpa);
     try std.testing.expectEqualSlices(u32, ref.tokens, piped.tokens);
     try std.testing.expectEqual(ref.n, piped.n);
@@ -1454,14 +1608,91 @@ test "dist N-rank: four ranks decode with the token on the GPU as with its id in
     const k = for (ref.tokens[1..], 1..) |t, i| {
         if (std.mem.indexOfScalar(u32, ref.tokens[0..i], t) == null) break i;
     } else return error.TestUnexpectedResult;
-    const ref_eos = try decodeGroup(&ranks, &prompt, k + 4, ref.tokens[k], null, false);
+    const ref_eos = try decodeGroup(&ranks, &prompt, k + 4, ref.tokens[k], null, false, null);
     defer ref_eos.deinit(gpa);
     try std.testing.expectEqualSlices(u32, ref.tokens[0..k], ref_eos.tokens);
-    const piped_eos = try decodeGroup(&ranks, &prompt, k + 4, ref.tokens[k], 2, true);
+    const piped_eos = try decodeGroup(&ranks, &prompt, k + 4, ref.tokens[k], 2, true, null);
     defer piped_eos.deinit(gpa);
     try std.testing.expectEqualSlices(u32, ref_eos.tokens, piped_eos.tokens);
     try std.testing.expectEqual(ref_eos.n, piped_eos.n);
     try std.testing.expectEqual(@as(usize, 2), piped_eos.steps);
     try std.testing.expectEqual(ref_eos.steps - 2, piped_eos.pipes);
     try expectSameF32s(ref_eos.caches, piped_eos.caches);
+}
+
+test "dist N-rank: an ablated state decodes on every rank as one, rank 0 arming its workers once, piped or not" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var ranks: [2]*Fixture = undefined;
+    var made: usize = 0;
+    defer for (ranks[0..made]) |r| r.deinit();
+    for (&ranks, 0..) |*r, i| {
+        r.* = try Fixture.initWhole(gpa, .{ .rank = @intCast(i), .size = 2 });
+        made += 1;
+    }
+    const dir = try oneHot(gpa, ranks[0].m.cfg.hidden_size, 3);
+    defer _ = mlx.mlx_array_free(dir);
+    const prompt = [_]u32{ 11, 400, 7, 901, 55 };
+    const max = 6;
+    const plain = try decodeGroup(&ranks, &prompt, max, null, null, false, null);
+    defer plain.deinit(gpa);
+    // A worker that skipped the arm would part from rank 0's stream: `decodeGroup` holds every rank to its caches.
+    const ablated = try decodeGroup(&ranks, &prompt, max, null, null, false, dir);
+    defer ablated.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 0), plain.arms);
+    try std.testing.expectEqual(@as(usize, 1), ablated.arms);
+    var parts = false;
+    for (plain.caches, ablated.caches) |u, v| parts = parts or !std.mem.eql(u8, std.mem.sliceAsBytes(u), std.mem.sliceAsBytes(v));
+    try std.testing.expect(parts);
+    // Once armed, the decode steps go by bell alone and the workers keep wearing it.
+    const piped = try decodeGroup(&ranks, &prompt, max, null, null, true, dir);
+    defer piped.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 1), piped.arms);
+    try std.testing.expect(piped.pipes > 0);
+    try std.testing.expectEqualSlices(u32, ablated.tokens, piped.tokens);
+    try expectSameF32s(ablated.caches, piped.caches);
+}
+
+test "dist N-rank: every attention and MoE write of a group's decode step is ablated, a state alone and two as a batch" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var ranks: [2]*Fixture = undefined;
+    var made: usize = 0;
+    defer for (ranks[0..made]) |r| r.deinit();
+    for (&ranks, 0..) |*r, i| {
+        r.* = try Fixture.initWhole(gpa, .{ .rank = @intCast(i), .size = 2 });
+        made += 1;
+    }
+    // `token`'s logit reads the final stream along its head row times the final norm. Ablated along that direction the
+    // logit is 0, unless a write kept its part of it.
+    const token = 17;
+    const m = ranks[0].m;
+    const dim = m.cfg.hidden_size;
+    const head = try dsv41.hostF32(m.head.w);
+    defer gpa.free(head);
+    const norm = try dsv41.hostF32(m.norm);
+    defer gpa.free(norm);
+    const read = head[token * dim ..][0..dim];
+    for (read, norm) |*x, n| x.* *= n;
+    const dir = unitDir(read);
+    defer _ = mlx.mlx_array_free(dir);
+    // With the attention kernel (a NAX load's) the batch runs `batchedLayer`, without it `batchedFused`.
+    const attn = [_]@TypeOf(m.dec.attn){ ranks[0].m.dec.attn, ranks[1].m.dec.attn };
+    defer for (ranks, attn) |r, k| {
+        r.m.dec.attn = k;
+    };
+    for (0..2) |k| {
+        if (k == 1) for (ranks) |r| {
+            r.m.dec.attn = null;
+        };
+        var plain: [3]f32 = undefined;
+        var ablated: [3]f32 = undefined;
+        Ops.join(ranks.len, false);
+        defer Ops.leave();
+        try settle(&ranks, leadBatch, .{ m, null, token, &plain });
+        try settle(&ranks, leadBatch, .{ m, dir, token, &ablated });
+        try std.testing.expectEqual(@as(usize, 1), Ops.count(.batch));
+        std.debug.print("[abl] plain {any}, ablated {any}\n", .{ plain, ablated });
+        for (plain, ablated) |p, a| try std.testing.expect(a <= p / 32);
+    }
 }

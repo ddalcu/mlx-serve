@@ -162,7 +162,7 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `verify_truncates` | `bool` | `false` | A rejected draft rolls back by truncating the KV cache (an attention trunk): no snapshot, no re-forward. |
 | `merged_state` | `bool` | `false` | A batch's recurrent state is read and written only through `CacheOps.state_rows` / `set_state_rows`, so the engine may keep it merged across batched ticks instead of re-stacking every layer each tick. |
 | `slot_state` | `bool` | `false` | Module-owned state (`owns_decode_state`) kept per slot (`Forward.slots`, `release_slot`, `activate_slot`): requests interleave and batch instead of running single-flight. |
-| `ablation` | `bool` | `false` | The forward honours `Forward.ablation` on every pass that writes the residual stream (a native drafter's rounds included). A plugin that resumes its own state across requests (`CacheHooks.resume_prompt`) resumes only under the same `Ablation.keys` entry. |
+| `ablation` | `bool` | `false` | The forward honours `Forward.ablation` on every pass that writes the residual stream (a native drafter's rounds included). A plugin that resumes its own state across requests (`CacheHooks.resume_prompt`) resumes only under the same `Ablation.keys` entry, or plain state for a slot that is plain or `Ablation.shared`. |
 | `prompt_last_row` | `bool` | `false` | A prompt forward asked for `Logits.last_row` returns its last row's logits alone, bit-identical to that row of its `.all_rows` result, and still every hidden and captured row it is asked for. The host asks for it on the prefill's prompt forwards unless the request echoes prompt logprobs. |
 | `experts_stream` | `bool` | `false` | The load streams an MLX pack's routed experts on the `stream_experts` setting (`sdk/weights/streamed.zig`): the preflight bills their slot rows, not the experts. Without it the setting is refused by name. |
 | `served_context` | `bool` | `false` | The load reports the context it serves (`LoadCtx.reportGrant`), and the host holds it to that. A model that streams its weights should: one that does not serves the context it was asked for, and the host warns. |
@@ -173,7 +173,8 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `dflash_whole_block` | `bool` | `false` | With `dflash_policy` and a DFlash2 assistant (a v1 block drafter keeps the fixed block): a round that drafts verifies the whole block (a dense target's rows cost next to nothing on a wide verify lane) and takes a context copy only as a quoted span, so the policy only decides whether to draft. |
 | `tensor_batched` | `bool` | `false` | On a tensor group, opt in alongside `batches_decode` to interleaved text requests and `Mode.batched_rows`. See `DistHooks` for the per-rank contract. Older plugins keep one live request. |
 | `dflash_flat_verify` | `bool` | `false` | With `dflash_policy`: verify cost scales flatly with row count (~1.0x..1.7x across 1..16 rows for dense trunk + narrow MXFP4 MoE vs GLM's ~1.0x..3.9x), so EVICT prices rows with the flat verify ladder (`VerifyLadder.nemochonk`). |
-| `_` | `u23` | `0` |  |
+| `tensor_media` | `bool` | `false` | Take a prompt step's encoded media rows on every tensor rank (see `DistHooks`). Without it the host refuses media for a `ModelTable.dist` plugin on a tensor group. |
+| `_` | `u22` | `0` |  |
 
 ### `ThinkingDefault` (enum(u8))
 
@@ -660,8 +661,9 @@ Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i
 |---|---|---|---|
 | `size` | `u32` | `@sizeOf(Ablation)` |  |
 | `directions` | `Array` | `.{}` | Unit directions `[slots, hidden]` f32, one row per `Forward.slots` entry. |
-| `strengths` | `Span(f32)` | `.{}` | One per slot, in [0, 1]; 0 = that slot is not ablated. |
+| `strengths` | `Span(f32)` | `.{}` | One per slot, in [0, 30]; 0 = that slot is not ablated. |
 | `keys` | `Span(u64)` | `.{}` | One per slot: the profile's identity with the strength folded in (equal keys ablate identically); 0 = none. |
+| `shared` | `Span(u8)` | `.{}` | One per slot: 1 when it shares the unablated requests' cache. It continues plain rows, never an isolated slot's, and its own rows count as plain. Empty or 0 = isolated. |
 
 ### `Offload` (extern struct)
 
@@ -1081,7 +1083,7 @@ Collective operations handed to a `ModelTable.dist` plugin loaded on a `--dist t
 
 ### `DistHooks` (extern struct)
 
-For batched text decode under `--dist tensor`, supply `ModelTable.dist`, return true from `supports_tensor` for the group size and set both `Caps.batches_decode` and `Caps.tensor_batched` on every rank. Streamed weights stay single-flight. For plugin-owned decode state also declare `Caps.slot_state` and implement `ModelTable.release_slot`.  Rank zero admits up to `--max-concurrent` requests (one with `--no-batched-decode`). Each starts at position zero unless every rank restored its prompt. The host calls `ModelTable.forward` on every rank with the same mode, tokens, slots and positions. It can switch between singletons and batches. Follow `Forward.slots` order and use `LoadCtx.dist` for matching collectives. Return logits or a hidden result that depends on the last collective so the host can evaluate it before the next step. This protocol covers plain text prefill and decode. `resume_prompt` and speculative verification stay off.  Tensor ranks can cache complete text prompts in RAM when every rank sets `Caps.owns_decode_state` and `Caps.prefix_cache`, provides `release_slot` and enables `CacheHooks.aux`, with or without `Caps.tensor_batched`. Each rank keeps its snapshot at `prompt.len - 1` across slot releases. IDs and prefix keys must agree. Hooks run locally without collectives and name one slot, by the same number on every rank: the other live slots keep their state. A refused restore, or a refused prompt setup after one, restarts that slot at zero on every rank.
+For batched text decode under `--dist tensor`, supply `ModelTable.dist`, return true from `supports_tensor` for the group size and set both `Caps.batches_decode` and `Caps.tensor_batched` on every rank. Streamed weights stay single-flight. For plugin-owned decode state also declare `Caps.slot_state` and implement `ModelTable.release_slot`.  Rank zero admits up to `--max-concurrent` requests (one with `--no-batched-decode`). Each starts at position zero unless every rank restored its prompt. The host calls `ModelTable.forward` on every rank with the same mode, tokens, slots and positions. It can switch between singletons and batches. Follow `Forward.slots` order and use `LoadCtx.dist` for matching collectives. Return logits or a hidden result that depends on the last collective so the host can evaluate it before the next step. This protocol covers plain text prefill and decode. `resume_prompt` and speculative verification stay off.  Tensor ranks can cache complete text prompts in RAM when every rank sets `Caps.owns_decode_state` and `Caps.prefix_cache`, provides `release_slot` and enables `CacheHooks.aux`, with or without `Caps.tensor_batched`. Each rank keeps its snapshot at `prompt.len - 1` across slot releases. IDs and prefix keys must agree. Hooks run locally without collectives and name one slot, by the same number on every rank: the other live slots keep their state. A refused restore, or a refused prompt setup after one, restarts that slot at zero on every rank.  With `Caps.tensor_media`, a prompt step whose tokens hold `Parsed.placeholder_ids` brings `Forward.media` on every rank: `[1, k, hidden]`, that step's k rows alone, with `media_offset` zero. Every other step's `media` is null. `MediaHooks` run on rank zero alone. A model with M-RoPE axes (`Parsed.mrope`) is still refused media.
 
 | Field | Type | Default | |
 |---|---|---|---|
