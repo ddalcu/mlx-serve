@@ -680,6 +680,9 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
             .images = c.vision != null,
             .tensor_media = c.vision != null,
             .prompt_last_row = true,
+            // Prompt lookup asks the first layer for its states. Without them it replays from before the verify, which
+            // a worker cannot follow.
+            .tensor_follows_verify = c.blocks[0].mixer == .gdp,
         },
         .placeholder_ids = .{
             .image = if (c.vision) |v| v.image_token_id else 0,
@@ -844,6 +847,20 @@ test "nemochonk config: sizes past what the forward can cast to c_int are refuse
         var p: abi.Parsed = .{};
         try testing.expect(!parseJson(bad, false, &p).isOk());
     }
+}
+
+test "nemochonk config: a tensor group follows a verify only where the first layer files its states" {
+    const raw = @embedFile("../../fixtures/model-configs/nemochonk.json");
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(raw, false, &p).isOk());
+    try testing.expect(p.caps.tensor_follows_verify);
+    const pattern = try std.mem.replaceOwned(u8, testing.allocator, raw, "\"M-M-M*EM", "\"*-M-M*EM");
+    defer testing.allocator.free(pattern);
+    const dsa_first = try std.mem.replaceOwned(u8, testing.allocator, pattern, "\"sharing\": \"off,", "\"sharing\": \"full,");
+    defer testing.allocator.free(dsa_first);
+    p = .{};
+    try testing.expect(parseJson(dsa_first, false, &p).isOk());
+    try testing.expect(of(&p).blocks[0].mixer == .dsa and !p.caps.tensor_follows_verify);
 }
 
 test "nemochonk config: real Nano 95B-A7B params.json parses all 72 sublayers into 40 blocks" {

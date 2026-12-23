@@ -16,6 +16,7 @@ const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
 const KVCache = @import("../kv/cache.zig").KVCache;
 const SSMCacheEntry = @import("../ssm/entry.zig").SSMCacheEntry;
 const ssmFreeSpecCapture = @import("../ssm/entry.zig").ssmFreeSpecCapture;
+const ssmRollbackFromCapture = @import("../ssm/entry.zig").ssmRollbackFromCapture;
 const ssmFreeQsaState = @import("../../../plugins/qwen4_exp/qsa/history.zig").ssmFreeQsaState;
 const h3_split = @import("../../../plugins/minimax_h3/cluster.zig");
 const wire = @import("../../../sdk/util/wire.zig");
@@ -2881,6 +2882,8 @@ pub const TensorWorker = struct {
     selected: u32 = 0,
     newest: u32 = 0,
     legacy_pos: usize = 0,
+    /// Rows of the last step when it was a verify: its recurrent layers hold the state after each of them.
+    verified: u32 = 0,
     /// Set on a rank that can mirror prompts. Without slots (`limit == 0`) it then holds one named generation.
     prefix: ?*tensor_prefix.Worker = null,
     states: std.AutoHashMapUnmanaged(u32, State) = .empty,
@@ -3009,8 +3012,11 @@ pub const TensorWorker = struct {
                 e.* = .{ .conv_state = mlx.mlx_array_new(), .ssm_state = mlx.mlx_array_new(), .initialized = false };
             }
         } else if (pos < off.*) {
+            try self.rewind(slot, off.* - pos);
             try slot.kv.truncate(pos, self.s);
         } else if (pos > off.*) return error.DistPeerDiverged;
+        if (self.verified != 0) for (slot.ssm) |*e| ssmFreeSpecCapture(e);
+        self.verified = if (mode == .verify) rows else 0;
         const end = @as(usize, pos) + rows;
         const tok = [_]u32{@intCast(m[5])};
         try self.call(&.{
@@ -3029,6 +3035,18 @@ pub const TensorWorker = struct {
             .eval_every = plugin_driver.evalEvery(self.config, self.bound.positions, rows, end, slot.kv.config.scheme != .off),
         });
         off.* = end;
+    }
+
+    /// Takes the recurrent layers back `dropped` rows. Only a verify files the states that allows.
+    fn rewind(self: *TensorWorker, slot: cache_ops.Slot, dropped: usize) !void {
+        for (slot.ssm) |*e| {
+            if (e.ssm_state.ctx == null and e.conv_state.ctx == null) continue;
+            if (dropped >= self.verified or e.spec_state_seq.ctx == null or e.spec_conv_input.ctx == null) {
+                log.err("[dist] a recurrent layer cannot go back {d} rows: the last verify filed {d}\n", .{ dropped, self.verified });
+                return error.DistPeerDiverged;
+            }
+            try ssmRollbackFromCapture(e, @intCast(self.verified - dropped - 1), self.verified, self.s);
+        }
     }
 
     fn batch(self: *TensorWorker, m: Msg, body: []const i32) !void {
