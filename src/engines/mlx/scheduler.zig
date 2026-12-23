@@ -1350,6 +1350,14 @@ fn batchable(self: *const Scheduler, slot: *const Slot) bool {
     return batchVerdict(self, slot) == .ok;
 }
 
+/// A grammar-constrained slot rides the batched tick once its schema governs every token it samples: no reasoning
+/// protocol, or past it into the JSON body. The protocol's phases sample and forward inside their own serial steps.
+fn constraintRides(slot: *const Slot) bool {
+    const gen = if (slot.legacy_gen) |*g| g else return false;
+    const c = gen.sampling.constraint orelse return false;
+    return !gen.hasPrePayloadConstraint() and !c.pstate.recovering;
+}
+
 /// Why a slot does or does not ride the batched kernel. `.ok` batches; every
 /// other arm decodes serial this tick and is what the `[batched] serial` line
 /// and `decode_serial_total{reason}` name.
@@ -1361,7 +1369,7 @@ pub fn batchVerdict(self: *const Scheduler, slot: *const Slot) BatchVerdict {
     if (!slotTicksRegular(slot)) return .spec_active;
     // A slot whose module-head release is armed but not landed still holds the head.
     if (slotReleasePending(slot)) return .head_release_pending;
-    if (slot.sampling.constraint != null) return .grammar;
+    if (slot.sampling.constraint != null and !constraintRides(slot)) return .grammar;
     if (slot.logprobs_n > 0) return .logprobs;
     // A penalized slot batches: the tick penalizes its row from its own `PenaltyCounts` before `sampleRows`
     // (batching/tick.zig). `.penalty` stays in the enum so `decode_serial_total{reason="penalty"}` keeps its series.

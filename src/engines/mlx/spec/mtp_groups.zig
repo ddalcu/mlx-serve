@@ -447,7 +447,7 @@ pub fn tryPlannerTick(sch: *Scheduler, active: []*Slot) anyerror!bool {
         // separate plain batched forward and evicting the active speculative `ssm_group`.
         if (gen.completion_tokens + 1 >= gen.max_tokens and gen.step + 1 >= gen.max_tokens and
             !gen.has_pending_logits and !gen.has_pending_token and gen.logprobs_n == 0 and
-            gen.sampling.think_bound == null and !slot.cancelled.load(.acquire))
+            gen.sampling.think_bound == null and gen.unforwarded_tail == 0 and !slot.cancelled.load(.acquire))
         {
             const emit = gen.next_token_id;
             gen.generated_ids.append(slot.allocator, emit) catch |err| {

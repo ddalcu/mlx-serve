@@ -12,6 +12,7 @@ const group_cost_mod = @import("../spec/mtp_group_cost.zig");
 
 const MAX_BATCH_GROUP = @import("verdict.zig").MAX_BATCH_GROUP;
 const runSingleDecodeTick = @import("../decode.zig").runSingleDecodeTick;
+const publishDecoded = @import("../decode.zig").publishDecoded;
 const finishSlot = @import("../finish.zig").finishSlot;
 const finishSlotWithCommit = @import("../finish.zig").finishSlotWithCommit;
 const Scheduler = @import("../scheduler.zig").Scheduler;
@@ -93,7 +94,23 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
             finishSlot(sch, slot, if (gen.done) gen.finish_reason else "length");
             continue;
         }
-        if (gen.has_pending_logits or gen.has_pending_token) {
+        if (gen.sampling.constraint != null and gen.has_pending_logits) {
+            // A constrained slot from the serial step: the token its pending logits hold is sampled and emitted now.
+            const emitted = gen.drainConstrainedForBatch(slot.allocator) catch |err| {
+                slot.markError(@errorName(err));
+                continue;
+            };
+            const tok = emitted orelse {
+                slot.completion_tokens = gen.completion_tokens;
+                finishSlot(sch, slot, gen.finish_reason);
+                continue;
+            };
+            publishDecoded(slot, gen, tok, null);
+            if (gen.done) {
+                finishSlot(sch, slot, gen.finish_reason);
+                continue;
+            }
+        } else if (gen.has_pending_logits or gen.has_pending_token) {
             const emitted = gen.drainPipelineForBatch(slot.allocator) catch |err| {
                 slot.markError(@errorName(err));
                 continue;
@@ -215,7 +232,10 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     var committed: [MAX_BATCH_GROUP]bool = @splat(false);
     for (batch, 0..) |slot, i| {
         const gen = &slot.legacy_gen.?;
-        gen.generated_ids.append(slot.allocator, gen.next_token_id) catch |err| {
+        if (gen.sampling.constraint != null) {
+            // Its fed token went out, and into the history, when it was sampled.
+            gen.unforwarded_tail = 0;
+        } else gen.generated_ids.append(slot.allocator, gen.next_token_id) catch |err| {
             slot.markError(@errorName(err));
             continue;
         };
@@ -227,10 +247,28 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
     defer for (pen_rows[0..live_n]) |a| {
         if (a.ctx != null) _ = mlx.mlx_array_free(a);
     };
+    var masked: [MAX_BATCH_GROUP]mlx.mlx_array = undefined;
+    var masked_n: usize = 0;
+    defer for (masked[0..masked_n]) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    // The forward runs while the masks are built, as on the serial step.
+    for (batch) |slot| if (slot.legacy_gen.?.sampling.constraint != null) {
+        const vec = mlx.mlx_vector_array_new_data(logits_arr.ptr, logits_arr.len);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        _ = mlx.mlx_async_eval(vec);
+        break;
+    };
     for (batch, 0..) |slot, i| {
         const gen = &slot.legacy_gen.?;
         sample_params[i] = gen.sampling;
-        sample_rows[i] = if (committed[i]) gen.penalizedLogits(&pen_rows[i], logits_arr[i]) else logits_arr[i];
+        var row = logits_arr[i];
+        if (gen.sampling.constraint != null) {
+            row = try gen.constrainedRowLogits(allocator, row);
+            masked[masked_n] = row;
+            masked_n += 1;
+        }
+        sample_rows[i] = if (committed[i]) gen.penalizedLogits(&pen_rows[i], row) else row;
     }
     if (live_n > 0) {
         try generate_mod.sampleRows(sample_ids[0..live_n], sample_rows[0..live_n], sample_params[0..live_n], xfm_ptr.s);
@@ -244,6 +282,28 @@ fn runBatchedDecodeTickInner(sch: *Scheduler, active: []*Slot) !void {
         const gen = &slot.legacy_gen.?;
         const act = batchedTickAction(slot.cancelled.load(.acquire));
         const sampled: ?i32 = if (act.publish) sample_ids[i] else null;
+        if (gen.sampling.constraint != null) {
+            // A constrained row emits what it sampled at once, as its serial step does; this tick forwarded the token
+            // it emitted last.
+            const val = sampled orelse continue;
+            const taken = gen.commitConstrainedRow(slot.allocator, @intCast(val)) catch |err| {
+                slot.markError(@errorName(err));
+                continue;
+            };
+            if (Planner.enabled()) plannerOutputClock(slot, gen);
+            const tok = taken orelse {
+                slot.completion_tokens = gen.completion_tokens;
+                finishers[n_fin] = .{ .slot = slot, .reason = gen.finish_reason };
+                n_fin += 1;
+                continue;
+            };
+            publishDecoded(slot, gen, tok, null);
+            if (gen.done or slot.completion_tokens >= slot.max_tokens) {
+                finishers[n_fin] = .{ .slot = slot, .reason = "length" };
+                n_fin += 1;
+            }
+            continue;
+        }
 
         // Already in `generated_ids` (committed above, before the draw).
         if (!committed[i]) continue;
@@ -368,4 +428,86 @@ test "selectSameTickCommits: sizes each slot individually so a large final finis
     var out_inel: [3]bool = undefined;
     selectSameTickCommits(2, 500, &.{ 200, 900, 100 }, &.{ true, true, false }, &out_inel);
     try std.testing.expectEqualSlices(bool, &.{ false, true, false }, &out_inel);
+}
+
+// Bar: json-schema rows of a batched tick keep what the prefix cache keys on (prompt + emitted - unforwarded) level with
+// their KV rows, also on a cancel and at the token limit, and draw their solo tokens (one row under a penalty).
+test "batched tick: constrained rows stay level with their KV and draw their solo tokens" {
+    const a = std.testing.allocator;
+    const proof = @import("../plugin/proof.zig");
+    const Generator = generate_mod.Generator;
+    const SchemaConstraint = @import("../../../sdk/grammar/constraint.zig").SchemaConstraint;
+    const token_mask = @import("../../../sdk/grammar/token_mask.zig");
+    var sv: proof.Served = undefined;
+    try sv.open(.{}, 0x5c4e);
+    defer sv.close();
+
+    // A string's opening quote, then any of eight letters: the string never closes, so only `max_tokens` ends it.
+    var bytes: [256]?[]const u8 = @splat(null);
+    bytes[10] = "\"";
+    for ("abcdefgh", 20..) |*c, id| bytes[id] = c[0..1];
+    var tb = try token_mask.TokenBytes.init(.init(a), &bytes, 2);
+    defer tb.deinit();
+    var schema = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"string\"}", .{});
+    defer schema.deinit();
+
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var reg = try @import("../../../host/registry/registry.zig").ModelRegistry.init(a, io, null, 1, 0, null);
+    defer reg.deinit();
+    const entry = try reg.registerStub("fixture", "/fixture", 1);
+    entry.config = &sv.cfg;
+    entry.transformer = &sv.xfm;
+    defer entry.config = null;
+    defer entry.transformer = null;
+    var sch: Scheduler = undefined;
+    sch.allocator = a;
+    sch.io = io;
+
+    const prompts = [2][]const u32{ &.{ 3, 7, 1, 12, 30, 5 }, &.{ 9, 4, 44, 8 } };
+    const max_tokens = 10;
+    var tok: @import("../../../sdk/tokenizer/tokenizer.zig").Tokenizer = undefined; // never read by the Generator
+    var alone: [2][max_tokens]u32 = undefined;
+    // Alone, then together for five ticks, then together with a cancel in the sixth.
+    for ([_]usize{ 0, 5, 6 }) |ticks| {
+        var scs: [2]SchemaConstraint = undefined;
+        var slots: [2]*Slot = undefined;
+        var made: usize = 0;
+        defer for (slots[0..made], scs[0..made]) |slot, *sc| {
+            slot.deinit();
+            sc.deinit();
+        };
+        for (&slots, &scs, prompts, [2]f32{ 0, 50 }) |*slot, *sc, prompt, penalty| {
+            try sc.initFromValue(a, schema.value, &tb);
+            errdefer sc.deinit();
+            const law: generate_mod.SamplingParams = .{ .temperature = 0, .presence_penalty = penalty, .constraint = &sc.constraint };
+            slot.* = try Slot.init(a, io, &sv.cfg, .{ .model = entry, .prompt_ids = prompt, .sampling = law, .eos_token_ids = &.{2}, .max_tokens = max_tokens }, .dense);
+            errdefer slot.*.deinit();
+            slot.*.legacy_gen = try Generator.initWithOptions(io, a, &sv.xfm, &tok, prompt, max_tokens, law, &.{2}, .{ .ctx = slot.*.ctx });
+            made += 1;
+        }
+        for (0..ticks) |t| {
+            if (t == 5) for (slots) |slot| slot.cancelled.store(true, .release);
+            try runBatchedDecodeTickInner(&sch, &slots);
+            for (slots) |slot| {
+                try std.testing.expect(slot.error_code == null and !slot.finished);
+                try expectKeyLevel(slot);
+            }
+        }
+        if (ticks == 6) break;
+        for (slots, &alone) |slot, *want| {
+            const gen = &slot.legacy_gen.?;
+            while (try gen.next(a)) |_| try expectKeyLevel(slot);
+            try expectKeyLevel(slot);
+            try std.testing.expectEqualStrings("length", gen.finish_reason);
+            if (ticks > 0) try std.testing.expectEqualSlices(u32, want, gen.generated_ids.items) else want.* = gen.generated_ids.items[0..max_tokens].*;
+        }
+    }
+    // The penalty reaches the draw: after the quote, each of the eight letters comes once.
+    for (alone[1][1..9], 1..) |id, i| try std.testing.expect(std.mem.findScalar(u32, alone[1][1..i], id) == null);
+}
+
+/// The tokens a commit of `slot` would name are the ones its KV rows hold.
+fn expectKeyLevel(slot: *const Slot) !void {
+    const gen = &slot.legacy_gen.?;
+    try std.testing.expectEqual(slot.cache.step, slot.prompt_ids.len + gen.generated_ids.items.len - gen.unforwarded_tail);
 }
