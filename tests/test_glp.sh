@@ -161,6 +161,8 @@ fi
 # A model an engine beside MLX serves takes no vector: refused by name, never served unsteered.
 echo "not a gguf" >"$WORK/junk.gguf"
 refuses "$WORK/engine.log" "applies no GLP vector" --model "$WORK/junk.gguf" --glp "$VECTOR" || fails=$((fails + 1))
+mkdir "$WORK/ggdir" && cp "$WORK/junk.gguf" "$WORK/ggdir/"
+refuses "$WORK/engine-dir.log" "applies no GLP vector" --model "$WORK/ggdir" --glp "$VECTOR" || fails=$((fails + 1))
 
 # [3][4] /props and the log name what is armed; alpha 0 is the stock model.
 start "$WORK/stock.log" || { echo "[fail] stock server did not start"; tail -5 "$WORK/stock.log"; exit 1; }
