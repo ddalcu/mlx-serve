@@ -23,6 +23,7 @@ const lan = @import("../../../host/lan/lan.zig");
 const dsv41_mod = @import("../../../plugins/deepseek_v41/deepseek_v41.zig");
 const abi = @import("../../../abi/plugin.zig");
 const ablation_req = @import("../../../sdk/request/ablation.zig");
+const max_strength = ablation_req.max_strength;
 const cache_ops = @import("../kv/cache_ops.zig");
 const plugin_config = @import("../plugin/config.zig");
 const plugin_driver = @import("../plugin/driver.zig");
@@ -1730,7 +1731,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
 /// DeepSeek-V4.1 tensor: what rank 0 tells every worker, its choices for the group as its own load makes them.
 fn dsv41TensorPlan(config: *const model_mod.ModelConfig, stages: bool) !Plan {
     const n = config.num_hidden_layers;
-    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .sum = @intFromEnum(try dsv41_mod.tpSumWanted()), .head8 = dsv41_mod.head8Wanted(), .moe_rows = @intCast(dsv41_mod.tpMoeRowsWanted()) };
+    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .sum = @backingInt(try dsv41_mod.tpSumWanted()), .head8 = dsv41_mod.head8Wanted(), .moe_rows = @intCast(dsv41_mod.tpMoeRowsWanted()) };
 }
 
 /// DeepSeek-V4.1: the worker takes a run of layers its share of the memory holds, cut where
@@ -1938,7 +1939,7 @@ fn tpArmScalars(m: Msg) !?dsv41_mod.AblationWire {
     if (m[3] == -1) return null;
     const sites = abi.ablation_site_embed | abi.ablation_site_attn | abi.ablation_site_ffn | abi.ablation_site_engram;
     const strength: f32 = @bitCast(m[5]);
-    if (m[3] < 0 or m[3] > ablation_req.max_rows or m[4] < 0 or m[4] > sites or !(strength >= 0 and strength <= 1)) return error.DistBadMessage;
+    if (m[3] < 0 or m[3] > ablation_req.max_rows or m[4] < 0 or m[4] > sites or !(strength >= 0 and strength <= max_strength)) return error.DistBadMessage;
     const key_lo: u32 = @bitCast(m[6]);
     const key_hi: u32 = @bitCast(m[7]);
     return .{ .rows = @intCast(m[3]), .sites = @intCast(m[4]), .strength = strength, .key = @as(u64, key_hi) << 32 | key_lo, .r = .{ .ctx = null }, .q = .{ .ctx = null } };
@@ -1973,7 +1974,7 @@ fn dsv41TpLoad(id: u64, ids: []const u32, tensors: []const mlx.mlx_array) anyerr
 fn dsv41TpSnap(op: dsv41_mod.SnapOp, a: u64, b: u64) void {
     const self = peer() orelse return;
     if (!self.ready) return;
-    sendAll(&self.link, .{ OP_DSV41_TP_SNAP, @intFromEnum(op), @intCast(a & 0x7fffffff), @intCast(a >> 31), @intCast(b & 0x7fffffff), @intCast(b >> 31), 0, 0 });
+    sendAll(&self.link, .{ OP_DSV41_TP_SNAP, @backingInt(op), @intCast(a & 0x7fffffff), @intCast(a >> 31), @intCast(b & 0x7fffffff), @intCast(b >> 31), 0, 0 });
 }
 
 /// A tensor step's header: its rows, position, flags, the state it advances and, for one row, the id itself.
@@ -2016,14 +2017,14 @@ test "dist: a lost worker ends a tensor pair at once, a pipeline pair at its nex
 }
 
 test "tensor arm header: what rank 0 sends reads back; rows, sites or a strength it cannot send are refused" {
-    const w: dsv41_mod.AblationWire = .{ .rows = 79, .sites = abi.ablation_site_ffn, .r = .{ .ctx = null }, .q = .{ .ctx = null }, .strength = 0.75, .key = (1 << 40) + 3 };
+    const w: dsv41_mod.AblationWire = .{ .rows = 79, .sites = abi.ablation_site_ffn, .r = .{ .ctx = null }, .q = .{ .ctx = null }, .strength = max_strength, .key = (1 << 40) + 3 };
     const m = tpArmHeader((1 << 33) + 5, &w);
     try std.testing.expectEqual(@as(u64, (1 << 33) + 5), joined(m[1], m[2]));
     const got = (try tpArmScalars(m)) orelse return error.TestExpectedArm;
     try std.testing.expectEqual(w, got);
     try std.testing.expect(try tpArmScalars(tpArmHeader(7, null)) == null);
     const nan: i32 = @bitCast(std.math.nan(f32));
-    const over: i32 = @bitCast(@as(f32, 1.5));
+    const over: i32 = @bitCast(max_strength + 0.5);
     for ([_][2]i32{ .{ 3, -2 }, .{ 3, ablation_req.max_rows + 1 }, .{ 4, -1 }, .{ 4, 16 }, .{ 5, nan }, .{ 5, over } }) |bad| {
         var b = m;
         b[@intCast(bad[0])] = bad[1];
@@ -2093,7 +2094,7 @@ fn noteRoundTrip(us: i64) void {
 
 /// What a worker loads DeepSeek-V4.1 with: its part (`config`), and rank 0's choices for the group from its plan.
 fn dsv41WorkerOpts(config: *const model_mod.ModelConfig, pl: Plan, dir: []const u8) dsv41_mod.InitOpts {
-    return .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tp_sum = @enumFromInt(pl.sum), .head_8bit = pl.head8, .tp_moe_rows = pl.moe_rows, .pack_dir = if (pl.mode == .tensor) dir else null };
+    return .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tp_sum = @fromBackingInt(@intCast(pl.sum)), .head_8bit = pl.head8, .tp_moe_rows = pl.moe_rows, .pack_dir = if (pl.mode == .tensor) dir else null };
 }
 
 /// Worker, DeepSeek-V4.1: its run of layers (`pl.span`) and one step per OP_DSV41, or the whole model on its half of

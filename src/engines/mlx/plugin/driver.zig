@@ -1398,12 +1398,14 @@ fn roundServes(xfm: *const Transformer, b: *Bound, ctx: *const ForwardCtx) !void
     }
 }
 
-/// What an ablated forward hands the plugin (`abi.Forward.ablation`): a direction row, strength, key and sites per slot,
-/// a layered slot's rows and read rows in a `[slots, R, hidden]` table; a slot without one gets zeros at strength 0.
+/// What an ablated forward hands the plugin (`abi.Forward.ablation`): a direction row, strength, key, cache share
+/// and sites per slot, a layered slot's rows and read rows in a `[slots, R, hidden]` table; a slot without one gets
+/// zeros at strength 0.
 const Ablated = struct {
     abl: abi.Ablation = .{},
     strengths: [MAX_BATCH_ROWS]f32 = undefined,
     keys: [MAX_BATCH_ROWS]u64 = undefined,
+    shared: [MAX_BATCH_ROWS]u8 = undefined,
     rows: [MAX_BATCH_ROWS]u32 = undefined,
     sites: [MAX_BATCH_ROWS]u8 = undefined,
 
@@ -1432,6 +1434,7 @@ const Ablated = struct {
             const a = c.ablation orelse {
                 self.strengths[i] = 0;
                 self.keys[i] = 0;
+                self.shared[i] = 0;
                 self.rows[i] = 0;
                 self.sites[i] = 0;
                 continue;
@@ -1441,6 +1444,7 @@ const Ablated = struct {
             if (depth > 0) @memcpy(q[i * per ..][0..a.direction.len], if (a.rows > 0) a.read else a.direction);
             self.strengths[i] = a.strength;
             self.keys[i] = a.key;
+            self.shared[i] = @intFromBool(a.prefix == .shared);
             self.rows[i] = a.rows;
             self.sites[i] = a.sites;
         }
@@ -1452,6 +1456,7 @@ const Ablated = struct {
             .directions = .{ .ctx = dirs.ctx },
             .strengths = .of(self.strengths[0..n]),
             .keys = .of(self.keys[0..n]),
+            .shared = .of(self.shared[0..n]),
             .sites = .of(self.sites[0..n]),
         };
         if (depth > 0) {

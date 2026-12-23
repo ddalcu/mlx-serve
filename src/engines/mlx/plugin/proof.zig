@@ -1074,7 +1074,7 @@ test "plugin load: the shed hook reports what the model holds under its shards, 
 
 test "plugin forward: an ablated request hands every forward and draft round its direction, a plain one none, a plugin without the cap refuses" {
     const T = struct {
-        var seen: ?struct { rows: c_int, cols: c_int, strength: f32, key: u64, first: f32, dims: usize = 2, depth: u32 = 0, reads: bool = false, sites: u8 = 0 } = null;
+        var seen: ?struct { rows: c_int, cols: c_int, strength: f32, key: u64, first: f32, dims: usize = 2, depth: u32 = 0, reads: bool = false, sites: u8 = 0, shared: u8 = 0 } = null;
         var calls: u32 = 0;
         fn note(f: *const abi.Forward) void {
             calls += 1;
@@ -1085,7 +1085,7 @@ test "plugin forward: an ablated request hands every forward and draft round its
             const d: Array = .{ .ctx = a.directions.ctx };
             _ = mlx.mlx_array_eval(d);
             const sh = ops.shape(d);
-            seen = .{ .rows = sh[0], .cols = sh[sh.len - 1], .strength = a.strengths.slice()[0], .key = a.keys.slice()[0], .first = mlx.mlx_array_data_float32(d).?[0], .dims = sh.len, .depth = if (a.rows.len > 0) a.rows.slice()[0] else 0, .reads = a.reads.ctx != null, .sites = if (a.sites.len > 0) a.sites.slice()[0] else 0 };
+            seen = .{ .rows = sh[0], .cols = sh[sh.len - 1], .strength = a.strengths.slice()[0], .key = a.keys.slice()[0], .first = mlx.mlx_array_data_float32(d).?[0], .dims = sh.len, .depth = if (a.rows.len > 0) a.rows.slice()[0] else 0, .reads = a.reads.ctx != null, .sites = if (a.sites.len > 0) a.sites.slice()[0] else 0, .shared = a.shared.slice()[0] };
         }
         fn forward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
             note(f);
@@ -1137,11 +1137,14 @@ test "plugin forward: an ablated request hands every forward and draft round its
     try testing.expectEqual(@as(f32, 0.5), seen.strength);
     try testing.expectEqual(@as(u64, 0x5eed), seen.key);
     try testing.expectEqual(@as(f32, 1), seen.first);
+    try testing.expectEqual(@as(u8, 0), seen.shared);
     T.seen = null;
+    s.ctx.ablation.?.prefix = .shared;
     _ = try driver.nativeRound(&b.xfm, &s.ctx, 9, .{ .cap = 4 });
-    try testing.expect(T.seen != null);
-    try testing.expectEqual(@as(usize, 2), seen.dims);
-    try testing.expect(!seen.reads);
+    const round = T.seen orelse return error.TestExpectedAblation;
+    try testing.expect(round.key == 0x5eed and round.shared == 1);
+    try testing.expectEqual(@as(usize, 2), round.dims);
+    try testing.expect(!round.reads);
     // A layered profile: a `[slots, rows, hidden]` table with its read rows, row count and sites.
     const layered = try testing.allocator.alloc(f32, 2 * hidden);
     defer testing.allocator.free(layered);
@@ -1192,4 +1195,3 @@ test {
     _ = plugin_config;
     _ = driver;
 }
-

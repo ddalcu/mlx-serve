@@ -49,7 +49,8 @@ OpensourceWTF's EXL3 streaming repacks through the `turboexl3_ds41` quant plugin
   state, the rest over the batch on a NAX GPU: `dec_batch`) and `dsparkDraftBatched`. Each State owns its pending capture.
 - `ablation`: a request's `Forward.ablation` is armed on the slot's state (`stateArm`) and freed with it; embedding,
   attention, FFN/MoE, Engram value, rewind replays and DSpark rounds ablate; a tensor split arms every rank (`tpArm`)
-  and ablates after `tpSum`, a layer pair refuses; a snapshot resumes its variant, an unkeyed one never continues rows.
+  and ablates after `tpSum`, a layer pair refuses; a snapshot resumes its variant, an unkeyed one never continues rows,
+  and a `shared` slot's rows count as plain: it continues plain state, and plain requests continue its own.
 - `engramGateAbl` fuses one unit row, read and written; a layered or Engram-less ablation runs the op chain (`abl.oneRowAt`).
 - `prefix_cache` for unpaired instances whose bank holds every expert; a streaming bank (fewer prompt or decode slot
   rows than `num_experts`, `bankStreams`) and a Thunderbolt pair keep legacy resume.
