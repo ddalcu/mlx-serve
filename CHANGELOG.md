@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Qwen3-TTS Base clones a clip's delivery, not just its voice**: send `ref_text`, the transcript of `ref_audio`, and speech continues the recording; `warm_only` readies up to 8 clips to switch between.
+
+- **Requests that arrive together with the same prompt read it once** for models that own their cache (DeepSeek-V4.1, outside plugins): the prompt is saved when it has been read, not when its answer ends.
+
+- **A multi-Mac server whose model failed to load now exits on SIGTERM** instead of hanging until killed.
+
+- **`--ctx-size` above 262144 now applies to a DeepSeek-V4.1 pack running with `stream_experts`**, and a streamed model advertises the context it actually serves instead of the one it was asked for (#2037).
+
 - **A full prefix cache keeps answers again** for models that own their cache (DeepSeek-V4.1, outside plugins): a finished answer and a prompt now make room by age.
 
 - **Ablation profiles can hold a row per layer**: a version 2 profile gives each layer its own write and read direction, and `sites` picks which writes to ablate (DeepSeek-V4.1, on one Mac and a tensor split).
@@ -22,7 +30,7 @@
 
 - **`--lora` and `--glp` are refused where nothing would apply them** (llama.cpp GGUFs and the other engines beside MLX) instead of being silently ignored; a pack on the Neural Engine falls back to the GPU (#2013).
 
-- **Live facial and head motion from speech**: `stella_gnm_motion` packs (15 or 30 fps) serve `POST /v1/audio/motion` in chunks or whole clips, and `/v1/audio/conversation?motion_model=` streams the listener's motion.
+- **Live facial, head and body motion from speech**: `stella_gnm_motion` packs (15 or 30 fps, body channels where the pack has them) serve `POST /v1/audio/motion` in chunks or whole clips, and `/v1/audio/conversation?motion_model=` streams the listener's motion.
 
 - **A chat request to an embedding model is refused** with a pointer to `/v1/embeddings`, instead of answering with repeated noise, and such a model is no longer picked as the default.
 

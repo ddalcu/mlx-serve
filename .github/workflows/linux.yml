@@ -37,7 +37,7 @@ on:
 
 concurrency:
   group: linux-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   APT_PACKAGES: cmake liblapacke-dev libopenblas-dev libavahi-compat-libdnssd-dev
@@ -77,6 +77,12 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+      # `cuda (x64)` saves this on main.
+      - name: Restore Zig toolchain
+        uses: actions/cache/restore@v4
+        with:
+          path: .zig-toolchain
+          key: zig-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-zig.sh') }}
       - run: ./scripts/fetch-zig.sh
       - run: bash tests/test_plugin_trust_linux.sh
 
