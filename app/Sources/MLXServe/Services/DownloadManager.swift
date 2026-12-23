@@ -788,9 +788,13 @@ class DownloadManager: ObservableObject {
         // Must have config.json
         guard fm.fileExists(atPath: (modelDir as NSString).appendingPathComponent("config.json")) else { return false }
 
-        // Must have tokenizer (tokenizer.json or tokenizer.model)
-        let hasTokenizer = fm.fileExists(atPath: (modelDir as NSString).appendingPathComponent("tokenizer.json"))
-            || fm.fileExists(atPath: (modelDir as NSString).appendingPathComponent("tokenizer.model"))
+        // Must have a tokenizer the server can load. A tiktoken pack (Qwen4) keeps its
+        // split regex and specials in `tokenizer_config.json` (`loadTiktokenPack`).
+        let hasFile = { (name: String) in
+            fm.fileExists(atPath: (modelDir as NSString).appendingPathComponent(name))
+        }
+        let hasTokenizer = hasFile("tokenizer.json") || hasFile("tokenizer.model")
+            || (hasFile("tiktoken.model") && hasFile("tokenizer_config.json"))
         guard hasTokenizer else { return false }
 
         guard let entries = try? fm.contentsOfDirectory(atPath: modelDir) else { return false }

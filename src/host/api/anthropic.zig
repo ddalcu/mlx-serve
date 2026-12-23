@@ -251,6 +251,7 @@ pub fn handleAnthropicMessages(
     // transformer; the only gate below uses `config.has_hybrid_layers`.
     const tok = lm.tokenizer.?;
     const chat_config = lm.chat_config.?;
+    const part_sep = chat_config.partSeparator();
     const config = lm.config.?;
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch {
         log.warn("POST /v1/messages -> 400 (invalid JSON)\n", .{});
@@ -328,7 +329,7 @@ pub fn handleAnthropicMessages(
         const sys_text: []const u8 = switch (sys_val) {
             .string => |s| s,
             .array => |arr| blk: {
-                const joined = try joinedTextParts(allocator, arr.items);
+                const joined = try joinedTextParts(allocator, arr.items, part_sep);
                 if (joined.owned) try content_allocs.append(allocator, joined.text);
                 break :blk joined.text;
             },
@@ -366,13 +367,13 @@ pub fn handleAnthropicMessages(
                         if (block.object.get("content")) |rc| switch (rc) {
                             .string => |s| result_text = s,
                             .array => |result_arr| {
-                                const joined = try joinedTextParts(allocator, result_arr.items);
+                                const joined = try joinedTextParts(allocator, result_arr.items, part_sep);
                                 if (joined.owned) try content_allocs.append(allocator, joined.text);
                                 result_text = joined.text;
                                 // Claude Code's Read tool returns an image as a block here.
                                 var lines: usize = 0;
                                 for (result_arr.items) |part| {
-                                    lines += partLines(part, &.{"text"});
+                                    lines += partLines(part, &.{"text"}, part_sep);
                                     const n = media.images(result_imgs).items.len;
                                     if (!try appendAnthropicImageBlock(allocator, media.images(result_imgs), part, visionPreprocFromConfig(config))) image_decode_failed = true;
                                     for (media.images(result_imgs).items[n..]) |*img| img.text_lines = lines;
@@ -391,13 +392,13 @@ pub fn handleAnthropicMessages(
                     var lines: usize = 0;
                     for (arr.items) |block| {
                         if (block != .object) continue;
-                        lines += partLines(block, &.{"text"});
+                        lines += partLines(block, &.{"text"}, part_sep);
                         const n = media.images(img_slot).items.len;
                         const btype = if (block.object.get("type")) |t| (if (t == .string) t.string else "") else "";
                         if (std.mem.eql(u8, btype, "text")) {
                             const text = if (block.object.get("text")) |t| (if (t == .string) t.string else "") else "";
                             if (text.len > 0) {
-                                if (msg_text.items.len > 0) try msg_text.append(allocator, '\n');
+                                if (msg_text.items.len > 0) try msg_text.appendSlice(allocator, part_sep);
                                 try msg_text.appendSlice(allocator, text);
                             }
                         } else if (!try appendAnthropicImageBlock(allocator, media.images(img_slot), block, visionPreprocFromConfig(config))) {
@@ -497,7 +498,7 @@ pub fn handleAnthropicMessages(
             const sys_text: []const u8 = if (content_val) |cv| switch (cv) {
                 .string => |s| s,
                 .array => |arr| blk: {
-                    const joined = try joinedTextParts(allocator, arr.items);
+                    const joined = try joinedTextParts(allocator, arr.items, part_sep);
                     if (joined.owned) try content_allocs.append(allocator, joined.text);
                     break :blk joined.text;
                 },

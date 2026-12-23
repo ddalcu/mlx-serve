@@ -205,7 +205,6 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
         }
         if (binding.peer != null and !slot.tensorPrefixEligible()) return;
         const gen = if (slot.legacy_gen) |*g| g else return;
-        if (binding.peer) |p| if (p.prefix_owner != gen.ctx.plugin_slot) return;
         if (commitDeclinesPadOnly(gen.generated_ids.items.len, slot.was_pad_only)) return;
         const snap = plugin_driver.auxSnapshot(xfm, gen.ctx.plugin_slot) orelse return;
         var info: plugin_abi.AuxSnapshotInfo = .{};
@@ -218,7 +217,9 @@ pub fn commitSlotIfApplicable(sch: *Scheduler, slot: *Slot) void {
             return;
         }
         // The snapshot describes its own forwarded prompt boundary, excluding the generated tail.
-        const boundary = hc.commitModule(binding, snap, info.ids.slice(), info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key, slot.session) catch |err| {
+        var from = binding;
+        from.slot = gen.ctx.plugin_slot;
+        const boundary = hc.commitModule(from, snap, info.ids.slice(), info.prefix_key, slot.media, slot.has_tools, slot.cache.config, slot.cache_key, slot.session) catch |err| {
             log.warn("[hot-cache] module commit failed: {s}\n", .{@errorName(err)});
             return;
         };

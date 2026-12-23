@@ -189,6 +189,11 @@ pub const ChatConfig = struct {
     /// The `qwenLateSystemTemplate` adaptation, parsed once at load when it adapts at all.
     compiled_adapted: ?template_mod.Template = null,
 
+    /// The join of a message's text parts: DeepSeek-V4.1's encoder leaves a blank line.
+    pub fn partSeparator(self: *const ChatConfig) []const u8 {
+        return if (self.image_placeholder != null) "\n\n" else "\n";
+    }
+
     pub fn deinit(self: *ChatConfig) void {
         if (self.compiled_template) |*t| t.deinit();
         if (self.compiled_adapted) |*t| t.deinit();

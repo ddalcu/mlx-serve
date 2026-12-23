@@ -211,6 +211,7 @@ pub fn handleChatCompletions(
         content_allocs.deinit(allocator);
     }
 
+    const part_sep = chat_config.partSeparator();
     for (messages_val.array.items) |msg_val| {
         // A non-object array element (e.g. `messages:[1,2,3]`) would panic on
         // `.object`. Skip it rather than crash — consistent with how malformed
@@ -234,7 +235,7 @@ pub fn handleChatCompletions(
                 var lines: usize = 0;
                 for (arr.items) |part| {
                     if (part != .object) continue;
-                    lines += partLines(part, &.{"text"});
+                    lines += partLines(part, &.{"text"}, part_sep);
                     const ptype = part.object.get("type") orelse continue;
                     if (ptype != .string) continue;
                     if (export_mode and (std.mem.eql(u8, ptype.string, "image_url") or std.mem.eql(u8, ptype.string, "video_url") or std.mem.eql(u8, ptype.string, "input_audio"))) {
@@ -292,7 +293,7 @@ pub fn handleChatCompletions(
                 msg_images = media.imagesSlice(img_slot);
                 msg_videos = media.videosSlice(vid_slot);
                 msg_audio = media.audioSlice(aud_slot);
-                const joined = try joinedTextParts(allocator, arr.items);
+                const joined = try joinedTextParts(allocator, arr.items, part_sep);
                 if (joined.owned) try content_allocs.append(allocator, joined.text);
                 break :blk joined.text;
             },

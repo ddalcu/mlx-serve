@@ -39,7 +39,6 @@ const rht = @import("../../../sdk/quant/hadamard/rht.zig");
 const hadamard = @import("../../../sdk/quant/hadamard/format.zig");
 const intree = @import("intree.zig");
 const distributed = @import("../cluster/distributed.zig");
-const tensor_prefix = @import("../cluster/tensor_prefix.zig");
 const weights_load = @import("../../../sdk/weights/load.zig");
 const decodeBilled = @import("../admission/glm5_bill.zig").decodeBilled;
 const outside_model = @import("../../../sdk/quant/outside_model.zig");
@@ -1254,7 +1253,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     errdefer xfm.plugin = null;
     if (tp_peer) |p| {
         p.mirror_prefix = false;
-        if (p.tensor_slots == 0 and tensorPrefixCapable(&xfm)) {
+        if (tensorPrefixCapable(&xfm)) {
             if (!p.ready) try p.awaitReady();
             p.mirror_prefix = p.workersSupportPrefix();
         }
@@ -1568,19 +1567,13 @@ fn forwardDistTensor(
     // The drain below evaluates the step at once: host work deferred past it would land after its reads.
     f_tp.defer_host = false;
     if (f_tp.logits == .none) f_tp.want_hidden = true;
-    // Warmup and cache bypasses can reach the first forward without a prompt hook.
-    if (peer.mirror_prefix) {
-        const slot = f.slots.slice()[0];
-        if (f.positions.slice()[0] != 0 and slot != peer.prefix_owner) return error.DistPeerDiverged;
-        try tensor_prefix.claim(peer, slot);
-    }
-    // Once a worker enters this forward a failure here can strand it in a collective.
-    errdefer if (peer.mirror_prefix) peer.breakTensorLink();
     try callTensor(b, peer, &f_tp, out, captured);
 }
 
 pub fn callTensor(b: *const Bound, peer: ?*distributed.Peer, f: *const abi.Forward, out: *abi.ForwardOut, captured: []abi.Array) !void {
     if (peer) |p| try distributed.broadcastPluginTpStep(p, f);
+    // The workers are in this step now: a failure here can strand them in a collective.
+    errdefer if (peer) |p| if (p.mirror_prefix) p.breakTensorLink();
     const v = b.table.forward(b.model, f, out);
     if (!v.isOk()) {
         freeOut(out, captured);
@@ -2412,7 +2405,7 @@ pub fn tensorPrefixCapable(xfm: *const Transformer) bool {
 
 pub fn auxEnabled(xfm: *const Transformer) bool {
     const b = auxBinding(xfm) orelse return false;
-    // With batched slots rank zero keeps its own prompt hook. It has no cache there (`shouldUseInstance`).
+    // With batched slots rank zero keeps its prompt hook where a worker declined, without a cache (`shouldUseInstance`).
     if (tensorPeer(xfm)) |p| if (p.tensor_slots == 0) return p.mirror_prefix;
     return b.hooks.enabled(b.model);
 }
@@ -2813,6 +2806,11 @@ const AuxFake = struct {
     captured: bool = true,
     fail_snapshot: bool = false,
     fail_restore: bool = false,
+    /// Prompt setup fails at a restored position.
+    fail_warm: bool = false,
+    fail_step: bool = false,
+    /// Where each slot stands.
+    at: [16]u64 = @splat(0),
     calls: usize = 0,
     restores: usize = 0,
     frees: usize = 0,
@@ -2863,6 +2861,9 @@ const AuxFake = struct {
         f.media = media.ctx;
         f.restored_at = restored_at;
         f.capture = capture;
+        // A warm start stands where its restore put it.
+        if (restored_at == 0) f.at[slot % f.at.len] = 0;
+        if (f.fail_warm and restored_at != 0) return abi.Verdict.refuse(.failed, "fake setup failed");
         if (prompt.len != 4 or prompt.slice()[3] != 16) return abi.Verdict.refuse(.failed, "unexpected prompt");
         return .ok;
     }
@@ -2873,6 +2874,21 @@ const AuxFake = struct {
         f.slot = slot;
         if (f.fail_restore) return abi.Verdict.refuse(.failed, "fake restore failed");
         if (snap != m or pos != f.ids.len) return abi.Verdict.refuse(.failed, "invalid restore");
+        f.at[slot % f.at.len] = pos;
+        return .ok;
+    }
+    fn releaseSlot(m: *anyopaque, slot: u32) callconv(.c) void {
+        const f = get(m);
+        f.at[slot % f.at.len] = 0;
+    }
+    fn forward(m: *anyopaque, step: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+        const f = get(m);
+        if (f.fail_step) return .refuse(.failed, "fake step failed");
+        for (step.slots.slice(), step.positions.slice()) |slot, pos| {
+            const at = &f.at[slot % f.at.len];
+            if (at.* != pos) return .refuse(.failed, "the slot stands elsewhere");
+            at.* += step.rows;
+        }
         return .ok;
     }
     fn bytes(m: *anyopaque, snap: abi.Handle) callconv(.c) u64 {
@@ -2965,7 +2981,7 @@ test "tensor prefix requires worker agreement before binding" {
     var table = AuxFake.table(&.{ .aux = &AuxFake.hooks, .resume_prompt = &Local.resumeLocal });
     table.spec = &.{ .native_drafter = &Local.drafter };
     table.dist = &.{ .plan = undefined, .serve = undefined };
-    table.release_slot = &PrefixRanks.releaseSlot;
+    table.release_slot = &AuxFake.releaseSlot;
     var plugin: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .owns_decode_state = true } } };
     var peer: distributed.Peer = .{ .link = .{ .group = undefined, .rank = 0, .size = 3 }, .mode = .tensor, .model = "", .split = null, .ready = true };
     var bound: Bound = .{ .table = &table, .model = &fake, .dist_peer = &peer };
@@ -2987,6 +3003,9 @@ test "tensor prefix requires worker agreement before binding" {
     try std.testing.expect(cache.ModuleBinding.init(&x).?.peer == &peer);
     peer.tensor_slots = 2;
     peer.mirror_prefix = peer.workersSupportPrefix();
+    try std.testing.expect(cache.ModuleBinding.init(&x).?.peer == &peer);
+    peer.remotes[1].prefix_capable = false;
+    peer.mirror_prefix = peer.workersSupportPrefix();
     try std.testing.expect(cache.ModuleBinding.init(&x).?.peer == null);
     try std.testing.expect(!cache.HotPrefixCache.shouldUseInstance(&x.config, false, &x));
     bound.dist_peer = null;
@@ -2999,194 +3018,329 @@ test "tensor prefix requires worker agreement before binding" {
     try std.testing.expect(!tensorPrefixCapable(&x));
 }
 
+/// Rank zero and two workers in one process: the workers' bookkeeping is the served one, every rank's plugin a fake.
 const PrefixRanks = struct {
-    const prefix = tensor_prefix;
+    const prefix = @import("../cluster/tensor_prefix.zig");
+    const prefix_cache = @import("../cache/prefix_cache.zig");
+    const prefill = @import("../prefill.zig");
     const wire = @import("../../../sdk/util/wire.zig");
-    workers: [2]prefix.Worker = undefined,
+    const Slot = @import("../slot.zig").Slot;
+    const ids = [_]u32{ 4, 8, 15, 16 };
+
+    table: abi.ModelTable,
+    models: [3]AuxFake = @splat(.{}),
+    bounds: [3]Bound = undefined,
+    xs: [3]Transformer = undefined,
+    loaded: @import("../../../host/registry/registry.zig").LoadedModel = undefined,
+    peer: distributed.Peer = undefined,
+    kv: KVCache,
+    held: [2]prefix.Worker = undefined,
+    live: [2]distributed.TensorWorker = undefined,
     room: [2]u64 = @splat(std.math.maxInt(u64)),
+    sent: wire.Msg = undefined,
     ack: ?wire.Msg = null,
     corrupt: bool = false,
 
-    fn releaseSlot(m: *anyopaque, slot: u32) callconv(.c) void {
-        std.debug.assert(slot == prefix.worker_slot);
-        AuxFake.get(m).capture = false;
+    fn init(r: *PrefixRanks, slots: u32) !void {
+        const a = std.testing.allocator;
+        r.* = .{ .table = AuxFake.table(&.{ .aux = &AuxFake.hooks }), .kv = try KVCache.init(a, 1) };
+        r.table.release_slot = &AuxFake.releaseSlot;
+        r.table.forward = &AuxFake.forward;
+        for (&r.bounds, &r.xs, &r.models) |*b, *x, *m| {
+            b.* = .{ .table = &r.table, .model = m };
+            x.plugin = b;
+        }
+        r.loaded.transformer = &r.xs[0];
+        r.bounds[0].dist_peer = &r.peer;
+        r.peer = .{ .link = .{ .group = undefined, .rank = 0, .size = 3 }, .mode = .tensor, .model = "", .split = null, .ready = true, .mirror_prefix = true, .tensor_slots = slots, .split_link = .{ .ctx = r, .rank = 0, .size = 3, .vt = &.{ .send_op = send, .send_now = sendBody, .recv_op = recv, .recv_now = undefined } } };
+        for (&r.held, &r.live, 1..) |*h, *w, i| {
+            h.* = .{ .xfm = &r.xs[i], .allocator = a };
+            w.* = .{ .allocator = a, .config = &.{}, .bound = &r.bounds[i], .s = .{ .ctx = null }, .base = .{ .kv = &r.kv }, .limit = slots, .prefix = h };
+        }
+    }
+    fn deinit(r: *PrefixRanks) void {
+        for (&r.held, &r.live) |*h, *w| {
+            w.deinit();
+            h.deinit();
+        }
+        r.kv.deinit();
+    }
+
+    fn get(ctx: *const anyopaque) *PrefixRanks {
+        return @ptrCast(@alignCast(@constCast(ctx)));
+    }
+    fn deliver(r: *PrefixRanks, rank: u32, body: []const i32) !void {
+        const w = &r.live[rank - 1];
+        if (r.sent[0] != distributed.OP_PLUGIN_PREFIX) return w.handle(r.sent, body);
+        r.ack = try r.held[rank - 1].accept(w, r.sent, body, r.room[rank - 1]);
     }
     fn send(ctx: *const anyopaque, m: wire.Msg, rank: u32) !void {
-        const self: *PrefixRanks = @ptrCast(@alignCast(@constCast(ctx)));
-        try std.testing.expect(self.ack == null);
-        self.ack = if (m[1] == @backingInt(prefix.Op.begin)) m else try self.workers[rank - 1].accept(m, self.room[rank - 1]);
+        const r = get(ctx);
+        try std.testing.expect(r.ack == null);
+        r.sent = m;
+        const begins = m[0] == distributed.OP_PLUGIN_PREFIX and m[1] == @backingInt(prefix.Op.begin);
+        if (!begins and try r.live[rank - 1].payloadLen(m) == 0) try r.deliver(rank, &.{});
     }
-    fn sendPrompt(ctx: *const anyopaque, a: mlx.mlx_array, rank: u32) !void {
-        const self: *PrefixRanks = @ptrCast(@alignCast(@constCast(ctx)));
-        const m = self.ack.?;
-        const w = &self.workers[rank - 1];
-        const ids = mlx.mlx_array_data_int32(a) orelse return error.DistBadMessage;
-        try w.prompt.resize(w.allocator, @intCast(m[5]));
-        for (w.prompt.items, 0..) |*id, i| id.* = @intCast(ids[i]);
-        self.ack = try w.accept(m, 0);
+    fn sendBody(ctx: *const anyopaque, a: mlx.mlx_array, rank: u32) !void {
+        try get(ctx).deliver(rank, mlx.mlx_array_data_int32(a).?[0..mlx.mlx_array_size(a)]);
     }
     fn recv(ctx: *const anyopaque, _: u32) !wire.Msg {
-        const self: *PrefixRanks = @ptrCast(@alignCast(@constCast(ctx)));
-        defer self.ack = null;
-        var m = self.ack.?;
-        if (self.corrupt) m[4] += 1;
+        const r = get(ctx);
+        defer r.ack = null;
+        var m = r.ack.?;
+        if (r.corrupt) m[4] += 1;
         return m;
     }
-    fn link(self: *PrefixRanks) wire.Link {
-        return .{ .ctx = self, .rank = 0, .size = 3, .vt = &.{ .send_op = send, .recv_op = recv, .send_now = sendPrompt, .recv_now = undefined } };
+
+    fn request(r: *PrefixRanks, slot: *Slot, hc: *prefix_cache.HotPrefixCache) !usize {
+        slot.model = &r.loaded;
+        slot.prefix_cache = hc;
+        slot.ctx.plugin_slot = 0;
+        slot.full_prompt = @constCast(&ids);
+        slot.skip_prefix_cache = false;
+        slot.cache_variant = 0;
+        slot.media = &.{};
+        slot.mrope_pos = null;
+        slot.vision_embeddings = null;
+        slot.has_tools = false;
+        slot.cache.config = .dense;
+        return prefill.restoreModulePrompt(undefined, slot, prefix_cache.ModuleBinding.init(&r.xs[0]).?);
+    }
+    /// Ends `slot` up to its release. True when its prompt was kept, which every rank then holds.
+    fn commit(r: *PrefixRanks, slot: *Slot) !bool {
+        for (&r.models) |*m| m.captured = true;
+        var sch: @import("../scheduler.zig").Scheduler = undefined;
+        sch.hot_prefix_cache = null;
+        sch.metrics = null;
+        sch.io = std.testing.io;
+        sch.digest_mu = .init;
+        sch.hot_cache_digests = &.{};
+        var gen: @import("../generate.zig").Generator = undefined;
+        gen.ctx.plugin_slot = slot.ctx.plugin_slot;
+        gen.generated_ids = .empty;
+        slot.legacy_gen = gen;
+        slot.error_code = null;
+        slot.was_pad_only = false;
+        slot.cancelled = .init(false);
+        slot.cache_key = 0;
+        slot.session = 0;
+        const before = slot.prefix_cache.?.entries.items.len;
+        @import("../commit.zig").commitSlotIfApplicable(&sch, slot);
+        const after = slot.prefix_cache.?.entries.items.len;
+        for (&r.held) |*h| try std.testing.expectEqual(after, h.held.count());
+        return after > before;
+    }
+    /// One step of the generations in `gens`, each at its position, through rank zero's own driver.
+    fn step(r: *PrefixRanks, gens: []const u32, at: []const u32, tokens: []const u32) !void {
+        var out: abi.ForwardOut = .{};
+        try callTensor(&r.bounds[0], &r.peer, &.{ .mode = if (gens.len > 1) .batched_rows else if (tokens.len > 1) .prefill else .decode, .rows = @intCast(tokens.len / gens.len), .tokens = .of(tokens), .slots = .of(gens), .positions = .of(at) }, &out, &.{});
+    }
+    /// Every rank's plugin and both workers' own counts have `gen` at `pos`.
+    fn expectAt(r: *PrefixRanks, gen: u32, pos: usize) !void {
+        for (&r.models) |*m| try std.testing.expectEqual(pos, m.at[gen % m.at.len]);
+        for (&r.live) |*w| try std.testing.expectEqual(pos, w.states.get(gen).?.pos);
     }
 };
 
 test "tensor prefix bypass resets a restored prompt on every rank without capture" {
     const t = std.testing;
-    const cache = @import("../cache/prefix_cache.zig");
-    var ranks: PrefixRanks = .{};
-    var peer: distributed.Peer = .{ .link = .{ .group = undefined, .rank = 0, .size = 2 }, .mode = .tensor, .model = "", .split = null, .ready = true, .split_link = ranks.link(), .mirror_prefix = true, .prefix_owner = 7, .peer_pos = 3 };
-    peer.split_link.size = 2;
-    var table = AuxFake.table(&.{ .aux = &AuxFake.hooks });
-    table.release_slot = &PrefixRanks.releaseSlot;
-    var local: AuxFake = .{ .restored_at = 3, .capture = true };
-    var remote = local;
-    var host: Bound = .{ .table = &table, .model = &local, .dist_peer = &peer };
-    var worker: Bound = .{ .table = &table, .model = &remote };
-    var x: Transformer = undefined;
-    x.plugin = &host;
-    var y: Transformer = undefined;
-    y.plugin = &worker;
-    const w = &ranks.workers[0];
-    w.* = .{ .xfm = &y, .allocator = t.allocator, .active = true, .off = 3 };
-    defer w.deinit();
-
-    var loaded: @import("../../../host/registry/registry.zig").LoadedModel = undefined;
-    loaded.transformer = &x;
-    var hc = cache.HotPrefixCache.init(t.allocator, 2);
+    var r: PrefixRanks = undefined;
+    try r.init(0);
+    defer r.deinit();
+    var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 2);
     defer hc.deinit();
-    var ids = [_]u32{ 4, 8, 15, 16 };
-    var slot: @import("../slot.zig").Slot = undefined;
-    slot.model = &loaded;
-    slot.prefix_cache = &hc;
-    slot.ctx.plugin_slot = 7;
-    slot.full_prompt = &ids;
+    var slot: PrefixRanks.Slot = undefined;
+    _ = try r.request(&slot, &hc);
+    try r.step(&.{1}, &.{0}, &PrefixRanks.ids);
+    try t.expect(try r.commit(&slot));
+    try t.expectEqual(3, try r.request(&slot, &hc));
+    try r.expectAt(2, 3);
     slot.skip_prefix_cache = true;
-    slot.vision_embeddings = null;
-    slot.cache.step = 3;
-    slot.moe_seq_offset = 3;
     slot.cached_tokens = 3;
     slot.restored_entry = 1;
-    const binding = cache.ModuleBinding.init(&x).?;
-    try t.expectEqual(0, try @import("../prefill.zig").restoreModulePrompt(undefined, &slot, binding));
-    try t.expect(local.slot == 7 and remote.slot == PrefixRanks.prefix.worker_slot);
-    try t.expect(local.restored_at == 0 and remote.restored_at == 0 and !local.capture and !remote.capture);
-    try t.expect(peer.peer_pos == 0 and w.off == 0 and slot.cache.step == 0 and slot.moe_seq_offset == 0);
-    try t.expect(slot.cached_tokens == 0 and slot.restored_entry == 0);
-    try t.expectEqualSlices(u32, &ids, w.prompt.items);
+    try t.expectEqual(0, try PrefixRanks.prefill.restoreModulePrompt(undefined, &slot, PrefixRanks.prefix_cache.ModuleBinding.init(&r.xs[0]).?));
+    try r.expectAt(2, 0);
+    for (&r.models) |*m| try t.expect(m.slot == 2 and !m.capture);
+    try t.expect(slot.cache.step == 0 and slot.moe_seq_offset == 0 and slot.cached_tokens == 0 and slot.restored_entry == 0);
+    for (&r.live) |*w| try t.expectEqualSlices(u32, &PrefixRanks.ids, w.states.get(2).?.prompt.items);
 }
 
 test "tensor prefix delayed cancellation cleanup leaves the queued request active" {
     const t = std.testing;
-    const prefix = PrefixRanks.prefix;
-    var ranks: PrefixRanks = .{};
-    var peer: distributed.Peer = .{ .link = .{ .group = undefined, .rank = 0, .size = 2 }, .mode = .tensor, .model = "", .split = null, .ready = true, .split_link = ranks.link(), .mirror_prefix = true };
-    peer.split_link.size = 2;
-    var fake: AuxFake = .{};
-    const table = AuxFake.table(&.{});
-    var host: Bound = .{ .table = &table, .model = &fake, .dist_peer = &peer };
-    var x: Transformer = undefined;
-    x.plugin = &host;
-    var worker_table = table;
-    worker_table.release_slot = &PrefixRanks.releaseSlot;
-    var worker: Bound = .{ .table = &worker_table, .model = &fake };
-    var remote: Transformer = undefined;
-    remote.plugin = &worker;
-    const w = &ranks.workers[0];
-    w.* = .{ .xfm = &remote, .allocator = t.allocator };
-    defer w.deinit();
-
-    var cancelled: ForwardCtx = undefined;
-    cancelled.plugin_slot = 1;
-    try prefix.claim(&peer, cancelled.plugin_slot);
-    w.active = true;
-    w.off = 9;
-    peer.peer_pos = 9;
-    try prefix.claim(&peer, 2);
-    try t.expect(!w.active and w.off == 0 and peer.peer_pos == 0);
-    w.active = true;
-    w.off = 4;
-    peer.peer_pos = 4;
-    settle.release(&x, &cancelled);
+    var r: PrefixRanks = undefined;
+    try r.init(0);
+    defer r.deinit();
+    var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 2);
+    defer hc.deinit();
+    var cancelled: PrefixRanks.Slot = undefined;
+    _ = try r.request(&cancelled, &hc);
+    try r.step(&.{1}, &.{0}, &PrefixRanks.ids);
+    // Warmup and embeddings step without a prompt hook.
+    try r.step(&.{2}, &.{0}, &.{ 4, 8 });
+    for (&r.live, r.models[1..]) |*w, m| try t.expect(w.states.count() == 1 and w.states.get(2).?.pos == 2 and m.at[1] == 0);
+    try t.expect(!try r.commit(&cancelled));
+    try t.expectError(error.DistPeerDiverged, r.step(&.{1}, &.{4}, &.{23}));
+    settle.release(&r.xs[0], &cancelled.ctx);
     var shell: ForwardCtx = undefined;
     shell.plugin_slot = ForwardCtx.shell_slot;
-    settle.release(&x, &shell);
-    try t.expect(w.active and w.off == 4 and peer.peer_pos == 4 and peer.prefix_owner == 2);
-    prefix.release(&peer, 2);
-    try t.expect(!w.active and w.off == 0 and peer.peer_pos == 0);
+    settle.release(&r.xs[0], &shell);
+    try t.expect(r.peer.ready and r.peer.selected == 2);
+    try r.step(&.{2}, &.{2}, &.{15});
+    try r.expectAt(2, 3);
 }
 
 test "tensor prefix mirrors whole boundaries, drains refusals and rejects a wrong acknowledgement" {
     const t = std.testing;
     const prefix = PrefixRanks.prefix;
-    var ranks: PrefixRanks = .{};
-    var peer: distributed.Peer = .{ .link = .{ .group = undefined, .rank = 0, .size = 3 }, .mode = .tensor, .model = "", .split = null, .ready = true, .split_link = ranks.link(), .mirror_prefix = true };
-    var table = AuxFake.table(&.{ .aux = &AuxFake.hooks });
-    table.release_slot = &PrefixRanks.releaseSlot;
-    var models = [_]AuxFake{ .{ .key = 70 }, .{ .resident = 8192 } };
-    var xs: [2]Transformer = undefined;
-    var bs: [2]Bound = undefined;
-    const cold = [_]i32{ distributed.OP_PLUGIN_PREFIX, @backingInt(prefix.Op.begin), 0, 0, 0, 4, 1, 0 };
-    for (&ranks.workers, &xs, &bs, &models) |*w, *x, *b, *f| {
-        b.* = .{ .table = &table, .model = f };
-        x.plugin = b;
-        w.* = .{ .xfm = x, .allocator = t.allocator };
-        try w.prompt.appendSlice(t.allocator, &.{ 4, 8, 15, 16 });
-        try t.expectEqual(0, (try w.accept(cold, 0))[7]);
-        w.off = 4;
-    }
-    defer for (&ranks.workers) |*w| w.deinit();
-    try prefix.claim(&peer, 1);
+    var r: PrefixRanks = undefined;
+    try r.init(0);
+    defer r.deinit();
+    const workers = r.models[1..];
+    try t.expect(try prefix.begin(&r.peer, 1, &PrefixRanks.ids, 0, true));
+    try r.step(&.{1}, &.{0}, &PrefixRanks.ids);
     var bytes: u64 = 256;
-    try t.expect(try prefix.store(&peer, 3, 71, &bytes) == null);
-    for (&models) |*f| {
+    workers[0].key = 70;
+    workers[1].resident = 8192;
+    try t.expect(try prefix.store(&r.peer, 1, 3, 71, &bytes) == null);
+    for (workers) |*f| {
         try t.expectEqual(1, f.frees);
         f.key = 71;
         f.captured = true;
     }
-    ranks.room[1] = 8191;
-    try t.expect(try prefix.store(&peer, 3, 71, &bytes) == null);
-    for (&models, &ranks.workers) |*f, *w| {
+    r.room[1] = 8191;
+    try t.expect(try prefix.store(&r.peer, 1, 3, 71, &bytes) == null);
+    for (workers, &r.held) |*f, *w| {
         try t.expectEqual(0, w.held.count());
         try t.expectEqual(2, f.frees);
         f.captured = true;
     }
-    ranks.room[1] = 8192;
-    const id = (try prefix.store(&peer, 3, 71, &bytes)).?;
+    r.room[1] = 8192;
+    const id = (try prefix.store(&r.peer, 1, 3, 71, &bytes)).?;
     try t.expectEqual(8192, bytes);
-    prefix.release(&peer, 1);
-    for (models) |f| try t.expect(!f.capture);
-    try prefix.claim(&peer, 2);
-    try t.expect(prefix.restore(&peer, id, 3));
-    for (&ranks.workers, models) |*w, f| {
-        try t.expectEqual(3, w.off);
-        try t.expectEqual(prefix.worker_slot, f.slot);
-        try w.prompt.appendSlice(t.allocator, &.{ 4, 8, 15, 16 });
-        var warm = cold;
-        warm[4] = 3;
-        try t.expectEqual(0, (try w.accept(warm, 0))[7]);
-        w.off += 1;
+    try t.expect(prefix.restore(&r.peer, 2, id, 3));
+    try t.expect(try prefix.begin(&r.peer, 2, &PrefixRanks.ids, 3, true));
+    for (&r.live, workers) |*w, *f| {
+        try t.expect(w.states.count() == 1 and w.states.get(2).?.pos == 3 and f.slot == 2);
+        f.captured = true;
     }
-    for (&models) |*f| f.captured = true;
-    const other = (try prefix.store(&peer, 3, 71, &bytes)).?;
+    // The prompt's last token has to run before its boundary can be kept.
+    try t.expect(try prefix.store(&r.peer, 2, 3, 71, &bytes) == null);
+    r.models[0].at[2] = 3;
+    try r.step(&.{2}, &.{3}, &.{16});
+    const other = (try prefix.store(&r.peer, 2, 3, 71, &bytes)).?;
     try t.expect(other > id);
-    prefix.drop(&peer, other);
-    models[0].fail_restore = true;
-    try t.expect(!prefix.restore(&peer, id, 3));
-    for (&ranks.workers, models) |*w, f| {
-        try t.expectEqual(2, f.restores);
-        try t.expectEqual(0, (try w.accept(cold, 0))[7]);
-        try t.expectEqual(0, w.off);
+    prefix.drop(&r.peer, other);
+    workers[0].fail_restore = true;
+    try t.expect(!prefix.restore(&r.peer, 3, id, 3));
+    for (workers) |f| try t.expectEqual(2, f.restores);
+    try t.expect(try prefix.begin(&r.peer, 3, &PrefixRanks.ids, 0, true));
+    try r.expectAt(3, 0);
+    r.corrupt = true;
+    try t.expect(!prefix.restore(&r.peer, 3, id, 3));
+    try t.expect(r.peer.failed and !r.peer.ready);
+}
+
+test "tensor prefix restores one generation on every rank between another's steps" {
+    const t = std.testing;
+    var r: PrefixRanks = undefined;
+    try r.init(2);
+    defer r.deinit();
+    var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 2);
+    defer hc.deinit();
+    var a: PrefixRanks.Slot = undefined;
+    var b: PrefixRanks.Slot = undefined;
+    // Warmup's shell holds one of the two places until the first request takes it.
+    try r.step(&.{ForwardCtx.shell_slot}, &.{0}, &.{ 1, 2 });
+    try t.expectEqual(0, try r.request(&a, &hc));
+    try t.expectEqual(0, try r.request(&b, &hc));
+    try r.step(&.{1}, &.{0}, &.{ 4, 8, 15 });
+    try r.step(&.{2}, &.{0}, &.{ 4, 8 });
+    try r.step(&.{1}, &.{3}, &.{16});
+    try r.step(&.{2}, &.{2}, &.{15});
+    // The snapshot is of the generation that ends, whichever stepped last. 2 has not passed its boundary.
+    try t.expect(!try r.commit(&b));
+    try t.expect(try r.commit(&a));
+    for (r.models) |m| try t.expectEqual(1, m.slot);
+    settle.release(&r.xs[0], &a.ctx);
+    try r.step(&.{2}, &.{3}, &.{16});
+
+    try t.expectEqual(3, try r.request(&a, &hc));
+    try t.expectEqual(3, a.ctx.plugin_slot);
+    try r.expectAt(3, 3);
+    try r.expectAt(2, 4);
+    try r.step(&.{2}, &.{4}, &.{23});
+    try r.step(&.{3}, &.{3}, &.{16});
+    try r.step(&.{ 3, 2 }, &.{ 4, 5 }, &.{ 23, 42 });
+    try r.expectAt(3, 5);
+    try r.expectAt(2, 6);
+    settle.release(&r.xs[0], &b.ctx);
+    try r.step(&.{3}, &.{5}, &.{42});
+    settle.release(&r.xs[0], &a.ctx);
+    for (&r.live, &r.held) |*w, *h| try t.expect(w.states.count() == 0 and h.held.count() == 1);
+    try t.expect(r.bounds[0].tensor_live == 0 and r.peer.ready);
+}
+
+test "tensor prefix refused by the last of three ranks starts that generation at zero on all" {
+    const t = std.testing;
+    inline for (.{ "fail_restore", "fail_warm" }) |refusal| {
+        var r: PrefixRanks = undefined;
+        try r.init(2);
+        defer r.deinit();
+        var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 2);
+        defer hc.deinit();
+        var a: PrefixRanks.Slot = undefined;
+        var b: PrefixRanks.Slot = undefined;
+        _ = try r.request(&a, &hc);
+        try r.step(&.{1}, &.{0}, &PrefixRanks.ids);
+        try t.expect(try r.commit(&a));
+        @field(r.models[2], refusal) = true;
+        try t.expectEqual(0, try r.request(&b, &hc));
+        try r.expectAt(2, 0);
+        try r.expectAt(1, 4);
+        try r.step(&.{2}, &.{0}, &PrefixRanks.ids);
+        try r.step(&.{ 1, 2 }, &.{ 4, 4 }, &.{ 23, 42 });
+        try t.expect(r.peer.ready and b.cache.step == 0);
     }
-    ranks.corrupt = true;
-    try t.expect(!prefix.restore(&peer, id, 3));
-    try t.expect(peer.failed and !peer.ready);
+}
+
+test "tensor prefix cancelled generation is not reopened by a delayed message once its place is reused" {
+    const t = std.testing;
+    var r: PrefixRanks = undefined;
+    try r.init(1);
+    defer r.deinit();
+    var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 2);
+    defer hc.deinit();
+    var a: PrefixRanks.Slot = undefined;
+    _ = try r.request(&a, &hc);
+    try r.step(&.{1}, &.{0}, &.{ 4, 8 });
+    settle.release(&r.xs[0], &a.ctx);
+    try t.expectEqual(0, try r.request(&a, &hc));
+    try r.expectAt(2, 0);
+    settle.release(&r.xs[0], &a.ctx);
+    const begin: PrefixRanks.wire.Msg = .{ distributed.OP_PLUGIN_PREFIX, @backingInt(PrefixRanks.prefix.Op.begin), 0, 0, 0, 4, 0, 1 };
+    for (&r.held, &r.live) |*h, *w| {
+        try t.expectError(error.DistBadMessage, h.accept(w, begin, &.{ 4, 8, 15, 16 }, 0));
+        try w.handle(.{ distributed.OP_PLUGIN_TP_SELECT, 1, 0, 0, 0, 0, 0, 0 }, &.{});
+        for ([_]i32{ 0, 2 }) |pos|
+            try t.expectError(error.DistBadMessage, w.handle(.{ distributed.OP_PLUGIN_TP, 1, pos, 0, @backingInt(abi.Mode.decode), 15, 0, 0 }, &.{}));
+    }
+    try t.expect(r.peer.ready);
+}
+
+test "tensor prefix failure on rank zero inside a batched step ends the group, a refusal before it does not" {
+    const t = std.testing;
+    var r: PrefixRanks = undefined;
+    try r.init(2);
+    defer r.deinit();
+    try r.step(&.{1}, &.{0}, &.{4});
+    try r.step(&.{2}, &.{0}, &.{4});
+    try t.expectError(error.DistBadMessage, r.step(&.{ 1, 2, 3 }, &.{ 1, 1, 0 }, &.{ 8, 8, 8 }));
+    try t.expect(r.peer.ready);
+    try r.step(&.{ 1, 2 }, &.{ 1, 1 }, &.{ 8, 8 });
+    for (r.held) |h| try t.expectEqual(2, h.width);
+    r.models[0].fail_step = true;
+    try t.expectError(error.PluginForwardFailed, r.step(&.{ 1, 2 }, &.{ 2, 2 }, &.{ 15, 15 }));
+    try t.expect(r.peer.failed and !r.peer.ready);
 }
 
 test "absent and short auxiliary tables refuse without calling hooks" {
