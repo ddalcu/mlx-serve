@@ -581,6 +581,9 @@ pub const OP_DSV41_TP_LOAD = wire.op("dsv41_tp_load");
 pub const OP_DSV41_TP_DRAFT = wire.op("dsv41_tp_draft");
 /// Never sent: what a worker's `recvMsg` returns for a `Bell.pipe_byte` (`dsv41.tpWorkerPipe`).
 pub const OP_DSV41_TP_PIPE = wire.op("dsv41_tp_pipe");
+/// Tensor parallel: the ablation a state runs under (`dsv41.tpWorkerArm`): has (0 = none), its strength's bits and key,
+/// then its direction `[1, hidden]`.
+pub const OP_DSV41_TP_ARM = wire.op("dsv41_tp_arm");
 /// Tensor parallel for a `ModelTable.dist` plugin: one lockstep forward step (rows, pos, mode, logits, tok0/ids).
 pub const OP_PLUGIN_TP = wire.op("plugin_tp");
 pub const OP_PLUGIN_PREFIX = wire.op("plugin_prefix");
@@ -1732,6 +1735,7 @@ fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []con
             dsv41_mod.clusterHooks().tp_batch = &dsv41TpBatch;
             dsv41_mod.clusterHooks().tp_draft = &dsv41TpDraft;
             dsv41_mod.clusterHooks().tp_free = &dsv41TpFree;
+            dsv41_mod.clusterHooks().tp_arm = &dsv41TpArm;
             dsv41_mod.clusterHooks().tp_snap = &dsv41TpSnap;
             dsv41_mod.clusterHooks().tp_load = &dsv41TpLoad;
             return;
@@ -1888,6 +1892,37 @@ fn dsv41TpFree(gen: u64) void {
     sendAll(&self.link, .{ OP_DSV41_TP_FREE, @intCast(gen & 0x7fffffff), @intCast(gen >> 31), 0, 0, 0, 0, 0 });
 }
 
+/// Host: the state `gen` runs under `w`'s ablation (null: none); every worker arms its copy before the state's next step.
+fn dsv41TpArm(gen: u64, w: ?*const dsv41_mod.AblationWire) anyerror!void {
+    const self = peer() orelse return error.DistWorkerNotJoined;
+    if (!self.ready) try self.awaitReady();
+    for (1..self.link.size) |k| {
+        try sendMsg(&self.link, tpArmHeader(gen, w), @intCast(k));
+        if (w) |x| try sendNow(&self.link, x.r, @intCast(k));
+    }
+}
+
+/// The `OP_DSV41_TP_ARM` header for state `gen` under `w` (null: none).
+fn tpArmHeader(gen: u64, w: ?*const dsv41_mod.AblationWire) Msg {
+    const lo: i32 = @intCast(gen & 0x7fffffff);
+    const hi: i32 = @intCast(gen >> 31);
+    const x = w orelse return .{ OP_DSV41_TP_ARM, lo, hi, 0, 0, 0, 0, 0 };
+    const key_lo: u32 = @truncate(x.key);
+    const key_hi: u32 = @truncate(x.key >> 32);
+    return .{ OP_DSV41_TP_ARM, lo, hi, 1, @bitCast(x.strength), @bitCast(key_lo), @bitCast(key_hi), 0 };
+}
+
+/// A received `tpArmHeader`'s strength and key (its direction follows; null: none). Rank 0 sends no other flag and no
+/// strength outside [0, 1], so either is refused before the direction is received.
+fn tpArmScalars(m: Msg) !?dsv41_mod.AblationWire {
+    if (m[3] == 0) return null;
+    const strength: f32 = @bitCast(m[4]);
+    if (m[3] != 1 or !(strength >= 0 and strength <= 1)) return error.DistBadMessage;
+    const key_lo: u32 = @bitCast(m[5]);
+    const key_hi: u32 = @bitCast(m[6]);
+    return .{ .r = .{ .ctx = null }, .strength = strength, .key = @as(u64, key_hi) << 32 | key_lo };
+}
+
 /// A control message with no payload to every worker. Best effort, like the pair's: a worker it misses has left,
 /// and the bell's watcher ends the group.
 fn sendAll(link: *const Link, m: Msg) void {
@@ -1957,6 +1992,23 @@ test "dist: a lost worker ends a tensor pair at once, a pipeline pair at its nex
     try std.testing.expect(exitWaitsForRecv(2, .rows));
     try std.testing.expect(!exitWaitsForRecv(2, .tensor));
     try std.testing.expect(!exitWaitsForRecv(3, .pipeline));
+}
+
+test "tensor arm header: what rank 0 sends reads back; a flag or a strength it cannot send is refused" {
+    const w: dsv41_mod.AblationWire = .{ .r = .{ .ctx = null }, .strength = 0.75, .key = (1 << 40) + 3 };
+    const m = tpArmHeader((1 << 33) + 5, &w);
+    try std.testing.expectEqual(@as(u64, (1 << 33) + 5), joined(m[1], m[2]));
+    const got = (try tpArmScalars(m)) orelse return error.TestExpectedArm;
+    try std.testing.expectEqual(w.key, got.key);
+    try std.testing.expectEqual(w.strength, got.strength);
+    try std.testing.expect(try tpArmScalars(tpArmHeader(7, null)) == null);
+    const nan: i32 = @bitCast(std.math.nan(f32));
+    const over: i32 = @bitCast(@as(f32, 1.5));
+    for ([_][2]i32{ .{ 3, 2 }, .{ 3, -1 }, .{ 4, nan }, .{ 4, over } }) |bad| {
+        var b = m;
+        b[@intCast(bad[0])] = bad[1];
+        try std.testing.expectError(error.DistBadMessage, tpArmScalars(b));
+    }
 }
 
 test "tensor step header: one id and the state's gen ride in it" {
@@ -2165,6 +2217,16 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
                 try dsv41_mod.tpWorkerDraft(m, allocator, &parked, gens[0..n], p0s[0..n], t1s[0..n]);
             },
             OP_DSV41_TP_FREE => dsv41_mod.tpWorkerFree(m, &parked, joined(msg[1], msg[2])),
+            OP_DSV41_TP_ARM => {
+                const gen = joined(msg[1], msg[2]);
+                var arm = try tpArmScalars(msg) orelse {
+                    try dsv41_mod.tpWorkerArm(m, gen, null);
+                    continue;
+                };
+                arm.r = try queuedRecv(link, &[_]c_int{ 1, @intCast(m.cfg.hidden_size) }, .float32, 0);
+                defer _ = mlx.mlx_array_free(arm.r);
+                try dsv41_mod.tpWorkerArm(m, gen, &arm);
+            },
             OP_DSV41_TP_SNAP => {
                 const op = std.enums.fromInt(dsv41_mod.SnapOp, msg[1]) orelse return error.DistBadMessage;
                 try dsv41_mod.tpWorkerSnap(m, allocator, &parked, &snaps, op, joined(msg[2], msg[3]), joined(msg[4], msg[5]));
