@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **DeepSeek-V4.1 prompts match DeepSeek's encoder for multi-part messages**: text parts are joined by a blank line, and chat completions gives each system message its own turn instead of merging them (#2020).
+
 - **A downloaded Qwen4 tiktoken pack shows as downloaded** in Recommended and Discover instead of keeping its Download button (#2018).
 
 - **`--lora` and `--glp` are refused where nothing would apply them** (llama.cpp GGUFs and the other engines beside MLX) instead of being silently ignored; a pack on the Neural Engine falls back to the GPU (#2013).

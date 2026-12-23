@@ -503,6 +503,8 @@ pub const ParsedInput = struct {
     owned_images: std.ArrayList([]chat_mod.ImageData),
     allocator: std.mem.Allocator,
     image_decode_failed: bool = false,
+    /// The join of one item's text parts (`ChatConfig.partSeparator`).
+    part_sep: []const u8,
 
     pub fn deinit(self: *ParsedInput) void {
         for (self.owned_strings.items) |s| self.allocator.free(s);
@@ -549,8 +551,10 @@ pub fn parseInput(
     namespace_aliases: ?*const NamespaceAliases,
     image_decoder: ?ImageUrlDecoder,
     vp: chat_mod.VisionPreproc,
+    part_sep: []const u8,
 ) !ParsedInput {
     var pi: ParsedInput = .{
+        .part_sep = part_sep,
         .messages = std.ArrayList(chat_mod.Message).empty,
         .owned_strings = std.ArrayList([]const u8).empty,
         .owned_tool_calls = std.ArrayList([]chat_mod.ToolCall).empty,
@@ -728,16 +732,17 @@ fn joinReasoningTurn(
 const text_kinds = [_][]const u8{ "input_text", "text", "output_text" };
 
 /// Join the text parts (`input_text`/`text`/`output_text`) of a Responses
-/// content array into `dest` in order, newline-separated; empty parts are
+/// content array into `dest` in order, joined by `sep`; empty parts are
 /// skipped, matching the `joinedTextParts` convention in server.zig.
 fn appendTextParts(
     allocator: std.mem.Allocator,
     dest: *std.ArrayList(u8),
     parts: []const std.json.Value,
+    sep: []const u8,
 ) !void {
     for (parts) |part| {
         const text = request_text.partText(part, &text_kinds) orelse continue;
-        if (dest.items.len > 0) try dest.append(allocator, '\n');
+        if (dest.items.len > 0) try dest.appendSlice(allocator, sep);
         try dest.appendSlice(allocator, text);
     }
 }
@@ -757,7 +762,7 @@ fn appendImageParts(
     }
     var lines: usize = 0;
     for (parts) |part| {
-        lines += request_text.partLines(part, &text_kinds);
+        lines += request_text.partLines(part, &text_kinds, pi.part_sep);
         if (part != .object) continue;
         const pt_val = part.object.get("type") orelse continue;
         if (pt_val != .string) continue;
@@ -807,7 +812,7 @@ fn appendMessageItem(
         .array => |arr| {
             var text_parts = std.ArrayList(u8).empty;
             defer text_parts.deinit(allocator);
-            try appendTextParts(allocator, &text_parts, arr.items);
+            try appendTextParts(allocator, &text_parts, arr.items, pi.part_sep);
             if (text_parts.items.len > 0) {
                 const owned = try allocator.dupe(u8, text_parts.items);
                 try pi.owned_strings.append(allocator, owned);
@@ -875,7 +880,7 @@ fn appendFunctionCallOutputItem(
             .array => |arr| {
                 var parts = std.ArrayList(u8).empty;
                 defer parts.deinit(allocator);
-                try appendTextParts(allocator, &parts, arr.items);
+                try appendTextParts(allocator, &parts, arr.items, pi.part_sep);
                 if (parts.items.len > 0) {
                     const owned = try allocator.dupe(u8, parts.items);
                     try pi.owned_strings.append(allocator, owned);
@@ -1480,7 +1485,7 @@ test "parseInput rewrites a namespaced function_call echo to its declared wire n
     ;
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, input, .{});
     defer parsed.deinit();
-    var pi = try parseInput(testing.allocator, parsed.value, null, null, &aliases, null, .{});
+    var pi = try parseInput(testing.allocator, parsed.value, null, null, &aliases, null, .{}, "\n");
     defer pi.deinit();
     // History must echo the name the model was shown this turn (the wire name),
     // so the next call spells the declared name — not the bare child name.
@@ -1503,7 +1508,7 @@ test "parseInput rewrites a colliding echo to its suffixed declared name" {
     ;
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, input, .{});
     defer parsed.deinit();
-    var pi = try parseInput(testing.allocator, parsed.value, null, null, &aliases, null, .{});
+    var pi = try parseInput(testing.allocator, parsed.value, null, null, &aliases, null, .{}, "\n");
     defer pi.deinit();
     // The bare join belongs to the FLAT tool; the member's declared name is
     // the suffixed one, so the echo must carry `..._2`.
@@ -1526,7 +1531,7 @@ test "parseInput resolves an echo declared past a multi-suffix collision" {
     ;
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, input, .{});
     defer parsed.deinit();
-    var pi = try parseInput(testing.allocator, parsed.value, null, null, &aliases, null, .{});
+    var pi = try parseInput(testing.allocator, parsed.value, null, null, &aliases, null, .{}, "\n");
     defer pi.deinit();
     // Flat holds base and _2, so the member's declared name is the _3 suffix;
     // the echo must resolve to it, not stop at the absent _2.
@@ -1554,7 +1559,7 @@ test "parseInput resolves echoes of two groups that share one join" {
     ;
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, input, .{});
     defer parsed.deinit();
-    var pi = try parseInput(testing.allocator, parsed.value, null, null, &aliases, null, .{});
+    var pi = try parseInput(testing.allocator, parsed.value, null, null, &aliases, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqualStrings("a__b__c", pi.messages.items[0].tool_calls.?[0].name);
     try testing.expectEqualStrings("a__b__c_2", pi.messages.items[1].tool_calls.?[0].name);
@@ -1587,7 +1592,7 @@ test "appendFunctionCallItem serializes namespace only when set" {
 
 test "parseInput string becomes single user message" {
     const v: std.json.Value = .{ .string = "hello" };
-    var pi = try parseInput(testing.allocator, v, null, null, null, null, .{});
+    var pi = try parseInput(testing.allocator, v, null, null, null, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqual(@as(usize, 1), pi.messages.items.len);
     try testing.expectEqualStrings("user", pi.messages.items[0].role);
@@ -1599,7 +1604,7 @@ test "parseInput reads a developer item as the system turn" {
         \\[{"role":"developer","content":"You are S."},{"role":"user","content":"hi"}]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(testing.allocator, parsed.value, null, null, null, null, .{});
+    var pi = try parseInput(testing.allocator, parsed.value, null, null, null, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqual(@as(usize, 2), pi.messages.items.len);
     try testing.expectEqualStrings("system", pi.messages.items[0].role);
@@ -1625,7 +1630,7 @@ test "parseInput keeps a function_call_output input_image" {
         \\[{"type":"function_call_output","call_id":"call_1","output":[{"type":"input_text","text":"Read image file [image/png]"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(allocator, parsed.value, null, null, null, testAcceptingDecoder, .{});
+    var pi = try parseInput(allocator, parsed.value, null, null, null, testAcceptingDecoder, .{}, "\n");
     defer pi.deinit();
     try std.testing.expect(!pi.image_decode_failed);
     try std.testing.expectEqual(@as(usize, 1), pi.messages.items.len);
@@ -1643,7 +1648,7 @@ test "parseInput keeps a user message input_image" {
         \\[{"role":"user","content":[{"type":"input_text","text":"what is this"},{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]}]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(allocator, parsed.value, null, null, null, testAcceptingDecoder, .{});
+    var pi = try parseInput(allocator, parsed.value, null, null, null, testAcceptingDecoder, .{}, "\n");
     defer pi.deinit();
     try std.testing.expect(!pi.image_decode_failed);
     try std.testing.expectEqual(@as(usize, 1), pi.messages.items.len);
@@ -1659,9 +1664,9 @@ test "parseInput: an image keeps its place between the text parts, as DeepSeek's
         \\ {"type":"function_call_output","call_id":"call_1","output":[{"type":"input_image","image_url":"data:,"},{"type":"input_text","text":"page 1"},{"type":"input_image","image_url":"data:,"}]}]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(allocator, parsed.value, null, null, null, testAcceptingDecoder, .{});
-    defer pi.deinit();
     const cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = allocator, .image_placeholder = "<｜deepseek_image｜>" };
+    var pi = try parseInput(allocator, parsed.value, null, null, null, testAcceptingDecoder, .{}, cfg.partSeparator());
+    defer pi.deinit();
     const json = try chat_mod.serializeMessagesJsonFor(allocator, pi.messages.items, .null_literal, &cfg);
     defer allocator.free(json);
     const out = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
@@ -1681,13 +1686,27 @@ test "parseInput: an image keeps its place between the text parts, as DeepSeek's
     return error.CaseMissing;
 }
 
+test "parseInput: DeepSeek-V4.1 joins a message's parts with blank lines, as its encoder does" {
+    const allocator = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator,
+        \\[{"role":"user","content":[{"type":"input_text","text":"first"},{"type":"input_text","text":"second\n"},{"type":"input_image","image_url":"data:,"},{"type":"input_text","text":"third"}]}]
+    , .{});
+    defer parsed.deinit();
+    const cfg = chat_mod.ChatConfig{ .chat_template = "", .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = allocator, .image_placeholder = "<IMG>" };
+    var pi = try parseInput(allocator, parsed.value, null, null, null, testAcceptingDecoder, .{}, cfg.partSeparator());
+    defer pi.deinit();
+    const json = try chat_mod.serializeMessagesJsonFor(allocator, pi.messages.items, .null_literal, &cfg);
+    defer allocator.free(json);
+    try std.testing.expectEqualStrings("[{\"role\":\"user\",\"content\":\"first\\n\\nsecond\\n\\n\\n<IMG>\\n\\nthird\"}]", json);
+}
+
 test "parseInput records a function_call_output image the decoder could not read" {
     const allocator = std.testing.allocator;
     var parsed = try std.json.parseFromSlice(std.json.Value, allocator,
         \\[{"type":"function_call_output","call_id":"call_1","output":[{"type":"input_image","image_url":"http://example.invalid/x.png"}]}]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(allocator, parsed.value, null, null, null, testRejectingDecoder, .{});
+    var pi = try parseInput(allocator, parsed.value, null, null, null, testRejectingDecoder, .{}, "\n");
     defer pi.deinit();
     try std.testing.expect(pi.image_decode_failed);
     try std.testing.expectEqual(@as(usize, 1), pi.messages.items.len);
@@ -1699,7 +1718,7 @@ test "parseInput records an input_image the decoder could not read" {
         \\[{"role":"user","content":[{"type":"input_text","text":"what is this"},{"type":"input_image","image_url":"http://example.invalid/x.png"}]}]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(allocator, parsed.value, null, null, null, testRejectingDecoder, .{});
+    var pi = try parseInput(allocator, parsed.value, null, null, null, testRejectingDecoder, .{}, "\n");
     defer pi.deinit();
     try std.testing.expect(pi.image_decode_failed);
     try std.testing.expectEqual(@as(usize, 1), pi.messages.items.len);
@@ -1707,7 +1726,7 @@ test "parseInput records an input_image the decoder could not read" {
 
 test "parseInput with instructions prepends system" {
     const v: std.json.Value = .{ .string = "hi" };
-    var pi = try parseInput(testing.allocator, v, "You are a pirate", null, null, null, .{});
+    var pi = try parseInput(testing.allocator, v, "You are a pirate", null, null, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqual(@as(usize, 2), pi.messages.items.len);
     try testing.expectEqualStrings("system", pi.messages.items[0].role);
@@ -1721,7 +1740,7 @@ test "mid-system: fresh Responses instructions retain historical late notes" {
         .{ .role = "system", .content = "historical note" },
         .{ .role = "assistant", .content = "answer" },
     };
-    var pi = try parseInput(testing.allocator, .{ .string = "next" }, "new instructions", &prev, null, null, .{});
+    var pi = try parseInput(testing.allocator, .{ .string = "next" }, "new instructions", &prev, null, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqual(@as(usize, 5), pi.messages.items.len);
     try testing.expectEqualStrings("new instructions", pi.messages.items[0].content);
@@ -1735,7 +1754,7 @@ test "parseInput replaces stored system when fresh instructions are provided" {
         .{ .role = "user", .content = "first" },
         .{ .role = "assistant", .content = "answer" },
     };
-    var pi = try parseInput(testing.allocator, v, "new instructions", &prev, null, null, .{});
+    var pi = try parseInput(testing.allocator, v, "new instructions", &prev, null, null, .{}, "\n");
     defer pi.deinit();
 
     try testing.expectEqual(@as(usize, 4), pi.messages.items.len);
@@ -1755,7 +1774,7 @@ test "parseInput preserves late system messages for template-aware rendering" {
         \\  {"role":"system","content":"runtime note"}, {"role":"user","content":"next"} ]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(testing.allocator, parsed.value, "stable instructions", null, null, null, .{});
+    var pi = try parseInput(testing.allocator, parsed.value, "stable instructions", null, null, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqual(@as(usize, 5), pi.messages.items.len);
     try testing.expectEqualStrings("stable instructions", pi.messages.items[0].content);
@@ -1769,7 +1788,7 @@ test "parseInput folds a non-leading system into the leading one" {
         \\[{"role":"system","content":"mid"},{"role":"user","content":"hi"}]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(allocator, parsed.value, "You are S.", null, null, null, .{});
+    var pi = try parseInput(allocator, parsed.value, "You are S.", null, null, null, .{}, "\n");
     defer pi.deinit();
     // Qwen's own template raises on a system that is not first, so a second
     // system must fold into the leading one instead of reaching the render.
@@ -1792,7 +1811,7 @@ test "parseInput function_call + function_call_output round-trip" {
     ;
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
     defer parsed.deinit();
-    var pi = try parseInput(testing.allocator, parsed.value, null, null, null, null, .{});
+    var pi = try parseInput(testing.allocator, parsed.value, null, null, null, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqual(@as(usize, 3), pi.messages.items.len);
     try testing.expectEqualStrings("user", pi.messages.items[0].role);
@@ -1812,7 +1831,7 @@ test "parseInput joins content-parts function_call_output in order" {
     ;
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, json, .{});
     defer parsed.deinit();
-    var pi = try parseInput(testing.allocator, parsed.value, null, null, null, null, .{});
+    var pi = try parseInput(testing.allocator, parsed.value, null, null, null, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqual(@as(usize, 1), pi.messages.items.len);
     try testing.expectEqualStrings("tool", pi.messages.items[0].role);
@@ -1836,7 +1855,7 @@ test "compaction blob round-trips through encode + parseInput" {
     const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, input_json, .{});
     defer parsed.deinit();
 
-    var pi = try parseInput(testing.allocator, parsed.value, null, null, null, null, .{});
+    var pi = try parseInput(testing.allocator, parsed.value, null, null, null, null, .{}, "\n");
     defer pi.deinit();
 
     try testing.expectEqual(@as(usize, 2), pi.messages.items.len);
@@ -1857,7 +1876,7 @@ test "compaction with malformed envelope is silently skipped" {
     for (inputs) |body| {
         const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
         defer parsed.deinit();
-        var pi = try parseInput(testing.allocator, parsed.value, null, null, null, null, .{});
+        var pi = try parseInput(testing.allocator, parsed.value, null, null, null, null, .{}, "\n");
         defer pi.deinit();
         try testing.expectEqual(@as(usize, 0), pi.messages.items.len);
     }
@@ -1976,7 +1995,7 @@ test "reasoning replay: parallel calls match the Qwen template" {
         \\ {"role":"user","content":"continue"}]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(a, parsed.value, null, null, null, null, .{});
+    var pi = try parseInput(a, parsed.value, null, null, null, null, .{}, "\n");
     defer pi.deinit();
     const calls = [_]chat_mod.ToolCall{
         .{ .id = "c1", .name = "lookup", .arguments = "{\"id\":1}" },
@@ -2007,7 +2026,7 @@ test "reasoning replay: reasoning-only history stays before the next user" {
         \\ {"role":"assistant","content":"answer"}]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(a, parsed.value, null, null, null, null, .{});
+    var pi = try parseInput(a, parsed.value, null, null, null, null, .{}, "\n");
     defer pi.deinit();
     const expected = [_]chat_mod.Message{
         .{ .role = "user", .content = "first" },
@@ -2037,7 +2056,7 @@ test "reasoning replay: an opaque or malformed reasoning item is dropped, the re
         defer a.free(json);
         const parsed = try std.json.parseFromSlice(std.json.Value, a, json, .{});
         defer parsed.deinit();
-        var pi = try parseInput(a, parsed.value, null, null, null, null, .{});
+        var pi = try parseInput(a, parsed.value, null, null, null, null, .{}, "\n");
         defer pi.deinit();
         try testing.expectEqual(@as(usize, 2), pi.messages.items.len);
         try testing.expectEqualStrings("hello", pi.messages.items[1].content);
@@ -2054,7 +2073,7 @@ test "reasoning replay: emitted plaintext round trips without changing bytes" {
     try buffer.append(a, ']');
     const parsed = try std.json.parseFromSlice(std.json.Value, a, buffer.items, .{});
     defer parsed.deinit();
-    var pi = try parseInput(a, parsed.value, null, null, null, null, .{});
+    var pi = try parseInput(a, parsed.value, null, null, null, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqual(@as(usize, 1), pi.messages.items.len);
     try testing.expectEqualStrings("line one\nline \"two\"\n", pi.messages.items[0].reasoning_content.?);
@@ -2067,7 +2086,7 @@ test "reasoning replay: native history null content retains plaintext summary" {
         \\ {"role":"assistant","content":"answer"}]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(a, parsed.value, null, null, null, null, .{});
+    var pi = try parseInput(a, parsed.value, null, null, null, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqual(@as(usize, 1), pi.messages.items.len);
     try testing.expectEqualStrings("native retained thought", pi.messages.items[0].reasoning_content.?);
@@ -2081,7 +2100,7 @@ test "reasoning replay: explicit plaintext content takes precedence over summary
         \\ {"role":"assistant","content":"answer"}]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(a, parsed.value, null, null, null, null, .{});
+    var pi = try parseInput(a, parsed.value, null, null, null, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqual(@as(usize, 1), pi.messages.items.len);
     try testing.expectEqualStrings("full reasoning", pi.messages.items[0].reasoning_content.?);
@@ -2100,7 +2119,7 @@ test "reasoning replay: empty and consecutive reasoning never cross a boundary" 
         \\ {"role":"assistant","content":"final"}]
     , .{});
     defer parsed.deinit();
-    var pi = try parseInput(a, parsed.value, null, null, null, null, .{});
+    var pi = try parseInput(a, parsed.value, null, null, null, null, .{}, "\n");
     defer pi.deinit();
     try testing.expectEqual(@as(usize, 6), pi.messages.items.len);
     try testing.expectEqualStrings("", pi.messages.items[1].reasoning_content.?);

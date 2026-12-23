@@ -64,15 +64,18 @@ pub fn isImageItemStart(img: ImageData) bool {
 /// Walks a message's text from image to image.
 const TextCut = struct {
     text: []const u8,
+    /// Newlines the parts were joined with (`ChatConfig.partSeparator`).
+    sep_len: usize = 1,
     at: usize = 0,
     lines: usize = 0,
 
-    /// The text since the last cut that stands before `img` (`text_lines`), without the newline at the cut.
+    /// The text since the last cut that stands before `img` (`text_lines`), without the join at the cut.
     fn before(self: *TextCut, img: ImageData) []const u8 {
         const from = self.at;
         while (self.lines < img.text_lines and self.at <= self.text.len) : (self.lines += 1)
             self.at = (std.mem.indexOfScalarPos(u8, self.text, self.at, '\n') orelse self.text.len) + 1;
-        return if (self.at > from) self.text[from .. self.at - 1] else "";
+        if (self.at > self.text.len) return self.text[@min(from, self.text.len)..];
+        return self.text[from..@max(from, self.at -| self.sep_len)];
     }
 
     fn rest(self: TextCut) []const u8 {
@@ -85,7 +88,7 @@ const TextCut = struct {
 fn appendImageAtomsText(allocator: std.mem.Allocator, buf: *std.ArrayList(u8), msg: Message, atom: []const u8) !void {
     var text = std.ArrayList(u8).empty;
     defer text.deinit(allocator);
-    var cut = TextCut{ .text = msg.content };
+    var cut = TextCut{ .text = msg.content, .sep_len = 2 };
     for (msg.images orelse &[_]ImageData{}) |img| {
         if (!isImageItemStart(img)) continue;
         try appendBlock(allocator, &text, cut.before(img));
