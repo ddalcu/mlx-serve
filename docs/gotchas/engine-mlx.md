@@ -1586,8 +1586,8 @@ prompt started cold, and a long conversation whose last message changed prefille
 Cause: a module snapshot restored only at its exact length, and the only one a request left was at its prompt's
 boundary. Fix: the plugin cuts a snapshot to a shorter prefix and rebuilds its windows by replaying the last one (the
 tech report's SWA bounded replay, `deepseek_v41.rewind`); the cache restores an entry at what the prompt shares with
-it (`restoreModuleCut`) and also commits where decode stopped (`commitModuleDecodeEnd`), an entry that only fills
-spare budget. A cut restore differs from a cold prompt as much as another prefill chunk width does. Guards:
+it (`restoreModuleCut`) and also commits where decode stopped (`commitModuleDecodeEnd`), an entry that leaves a
+full cache before its own prompt. A cut restore differs from a cold prompt as much as another prefill chunk width does. Guards:
 `deepseek_v41 aux: a snapshot sliced short of its end restores there by replaying its window`, `HotPrefixCache
 module: an entry that outruns the prompt or leaves it is restored at what the plugin cuts it to`, `tests/test_dsv41.sh`
 [7c].
