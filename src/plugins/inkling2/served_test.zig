@@ -173,6 +173,7 @@ test "inkling2 served: a greedy prompt that does not fit is refused as a sampled
     sch.boundary_outer = null;
     sch.decode_tick = null;
     sch.hot_prefix_cache = null;
+    sch.valkey_tier = null;
     sch.digest_mu = .init;
     sch.hot_cache_digests = &.{};
     sch.digest_residency = 0;

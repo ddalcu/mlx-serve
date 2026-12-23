@@ -3179,6 +3179,7 @@ const PrefixRanks = struct {
         for (&r.models) |*m| m.captured = true;
         var sch: @import("../scheduler.zig").Scheduler = undefined;
         sch.hot_prefix_cache = null;
+        sch.valkey_tier = null;
         sch.metrics = null;
         sch.io = std.testing.io;
         sch.digest_mu = .init;

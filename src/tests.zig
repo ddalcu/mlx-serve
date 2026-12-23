@@ -105,6 +105,8 @@ test {
     _ = @import("sdk/util/crt.zig");
     _ = @import("sdk/util/large_page_allocator.zig");
     _ = @import("sdk/util/rtfmt.zig");
+    _ = @import("sdk/util/valkey_url.zig");
+    _ = @import("engines/mlx/cache/valkey_tier.zig");
     _ = @import("env.zig");
     _ = @import("sdk/util/win_io.zig");
     _ = @import("sdk/quant/gguf/claim.zig");

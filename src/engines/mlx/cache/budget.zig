@@ -189,16 +189,18 @@ fn publishCachedSessions(sch: *Scheduler) void {
 /// An allocation failure keeps the previous snapshot: a stale digest is a hint, an empty one
 /// credits bytes that exist.
 fn publishHotCacheDigests(sch: *Scheduler) void {
-    const fresh: []prefix_cache_mod.HotPrefixCache.EntryDigest = if (sch.hot_prefix_cache) |hc|
-        (hc.digestsAlloc(sch.allocator) catch return)
+    const cache = sch.hot_prefix_cache;
+    const fresh: []prefix_cache_mod.HotPrefixCache.EntryDigest = if (cache) |hc|
+        (hc.digestsAlloc(sch.allocator, sch.valkey_tier != null) catch return)
     else
         &.{};
-    const residency: u64 = if (sch.hot_prefix_cache) |hc| hc.residentBytes() else 0;
+    const residency: u64 = if (cache) |hc| hc.residentBytes() else 0;
     sch.digest_mu.lockUncancelable(sch.io);
     const old = sch.hot_cache_digests;
     sch.hot_cache_digests = fresh;
     // Published under the same lock as the digests it describes.
     sch.digest_residency = residency;
+    sch.digest_cache = cache;
     sch.digest_mu.unlock(sch.io);
     if (old.len > 0) sch.allocator.free(old);
 }
@@ -238,7 +240,8 @@ pub fn flushOwedDiskSlices(sch: *Scheduler) prefix_cache_mod.FlushResult {
 
 /// Staged CPU bytes share the unified-memory ceiling with every resident binding's tensors.
 pub fn stagedHostBytes(sch: *Scheduler) u64 {
-    var bytes: u64 = http_server.cacheTransferReservedBytes();
+    const remote_staged: u64 = if (sch.valkey_tier) |vt| vt.stagedBytes() else 0;
+    var bytes: u64 = http_server.cacheTransferReservedBytes() +| remote_staged;
     sch.registry.mutex.lockUncancelable(sch.io);
     defer sch.registry.mutex.unlock(sch.io);
     var it = sch.registry.entries.valueIterator();
@@ -393,6 +396,7 @@ test "staged host bytes include every ready model writer regardless of the curre
     sch.registry = reg;
     sch.io = testing.io;
     sch.hot_prefix_cache = b.prefix_cache;
+    sch.valkey_tier = null;
     try testing.expectEqual(@as(u64, 9), stagedHostBytes(&sch));
     a.state = .unloaded;
     try testing.expectEqual(@as(u64, 6), stagedHostBytes(&sch));
@@ -405,6 +409,7 @@ test "staged host bytes include inbound and outbound cache transfer reservations
     var sch: Scheduler = undefined;
     sch.registry = reg;
     sch.io = testing.io;
+    sch.valkey_tier = null;
 
     try testing.expect(http_server.reserveCacheImportBytes(11));
     defer http_server.releaseCacheImportBytes(11);
@@ -457,6 +462,7 @@ test "idle flush reports busy while submitted module files await their writer" {
     var sch: Scheduler = undefined;
     sch.registry = reg;
     sch.io = testing.io;
+    sch.valkey_tier = null;
     try testing.expectEqual(.busy, flushOwedDiskSlices(&sch));
     try testing.expectEqual(.busy, flushOwedDiskSlices(&sch));
     try testing.expectEqual(disk.module_record.State.submitted, d.moduleState(id).?);
@@ -544,6 +550,7 @@ test "hot-cache view: a revise that follows an unload raises a budget but never 
     sch.allocator = testing.allocator;
     sch.current_model = null;
     sch.hot_prefix_cache = null;
+    sch.valkey_tier = null;
     sch.prefix_cache_mem_resolver = budget200Mb;
     sch.prefix_cache_mem_bytes = 0;
     sch.metrics = null;
@@ -591,6 +598,7 @@ test "a squeezed hot cache takes its room back from an idle media model, never a
     sch.allocator = testing.allocator;
     sch.current_model = null;
     sch.hot_prefix_cache = hc;
+    sch.valkey_tier = null;
     sch.prefix_cache_mem_resolver = budget200Mb;
     sch.prefix_cache_mem_bytes = 0;
     sch.metrics = null;
@@ -665,6 +673,7 @@ test "module live residency is counted once per model and cannot be credited as 
     sch.allocator = testing.allocator;
     sch.metrics = null;
     sch.hot_prefix_cache = null;
+    sch.valkey_tier = null;
     sch.hot_cache_digests = &.{};
     sch.digest_mu = .init;
     sch.queue_mu = .init;
@@ -710,6 +719,7 @@ fn initPressureTestScheduler(sch: *Scheduler, reg: *ModelRegistry) void {
     sch.allocator = testing.allocator;
     sch.current_model = null;
     sch.hot_prefix_cache = null;
+    sch.valkey_tier = null;
     sch.prefix_cache_mem_resolver = budget200Mb;
     sch.prefix_cache_mem_bytes = 0;
     sch.memory_pressure = memoryPressureGauge();

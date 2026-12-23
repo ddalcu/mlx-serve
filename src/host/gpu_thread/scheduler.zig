@@ -136,6 +136,11 @@ pub const HotCacheDigest = struct {
     fingerprint: u64,
     len: u32,
     kv_bytes: u64,
+    restorable_len: u32 = 0,
+    prefix_hash: u64 = 0,
+    variant: u64 = 0,
+    has_tools: bool = false,
+    quant: KVQuantConfig = .dense,
 };
 
 /// One per server. Created by the engine (`mlx.start`), which spawns the GPU thread that drains these queues.
@@ -223,6 +228,7 @@ pub const Scheduler = struct {
     /// current model's cache (or null when the cache isn't applicable for
     /// the model, e.g. hybrid SSM archs).
     hot_prefix_cache: ?*handles.HotPrefixCache,
+    valkey_tier: ?*handles.ValkeyTier = null,
     /// Resident hot-cache bytes, published for the connection thread: `hot_prefix_cache` is
     /// inference-thread state, freed on every model switch, so the guard reads this number
     /// and never the pointer.
@@ -270,6 +276,7 @@ pub const Scheduler = struct {
     hot_cache_digests: []HotCacheDigest = &.{},
     /// The residency the digests describe, published in the same critical section.
     digest_residency: u64 = 0,
+    digest_cache: ?*const handles.HotPrefixCache = null,
     digest_mu: std.Io.Mutex = .init,
 
     max_concurrent: u32,

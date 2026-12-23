@@ -527,6 +527,9 @@ const Entry = struct {
     checkout_donated: bool = false,
     /// A module state larger than the byte budget, resident only until the SSD tier has it (`dropWrittenOverBudget`).
     over_budget: bool = false,
+    /// Memoized restorable-prefix Wyhash for remote-tier digests (populated lazily only when a remote tier is armed).
+    digest_hash_len: u32 = 0,
+    digest_prefix_hash: u64 = 0,
 };
 
 /// What a spec-snap adoption may do, decided before any mlx call.
@@ -3858,6 +3861,8 @@ pub const HotPrefixCache = struct {
                 for (cps) |*cp| merged_ssm_bytes += ssmCheckpointBytes(cp);
             }
             e.tokens = tokens_owned;
+            e.digest_hash_len = 0;
+            e.digest_prefix_hash = 0;
             e.snapshot = new_snap;
             e.has_tools = has_tools;
             e.media = media_owned;
@@ -5232,17 +5237,56 @@ pub const HotPrefixCache = struct {
         return h;
     }
 
+    /// Wyhash over a restorable prefix slice so connection threads can verify a digest match.
+    pub fn prefixContentHash(tokens: []const u32) u64 {
+        return std.hash.Wyhash.hash(0x7072_6566_6978_3634, std.mem.sliceAsBytes(tokens));
+    }
+
     /// Snapshot the resident entries for publication. Caller owns the slice.
-    pub fn digestsAlloc(self: *const HotPrefixCache, allocator: std.mem.Allocator) ![]EntryDigest {
+    /// `hash_prefixes` is only true when a remote tier is armed, and each entry's hash is memoized by restorable length.
+    pub fn digestsAlloc(self: *HotPrefixCache, allocator: std.mem.Allocator, hash_prefixes: bool) ![]EntryDigest {
         var out = std.ArrayList(EntryDigest).empty;
         errdefer out.deinit(allocator);
         for (self.entries.items) |*e| {
             if (e.checked_out_by != null) continue;
             const fp = prefixFingerprint(e.tokens) orelse continue;
+            var capped_restorable: u32 = 0;
+            var content_hash: u64 = 0;
+            if (hash_prefixes) {
+                var restorable_n: usize = 0;
+                if (e.media.len == 0) {
+                    if (e.module) |m| {
+                        if (m.tail_from == 0 and m.n <= e.tokens.len) restorable_n = m.n;
+                    } else if (self.hybrid) {
+                        if (e.ssm_checkpoints) |cps| {
+                            for (cps) |cp| {
+                                if (cp.layers.len > 0 and cp.pos <= e.tokens.len) {
+                                    restorable_n = @max(restorable_n, cp.pos);
+                                }
+                            }
+                        }
+                    } else {
+                        restorable_n = e.tokens.len;
+                    }
+                }
+                capped_restorable = @intCast(@min(restorable_n, std.math.maxInt(u32)));
+                if (capped_restorable >= DIGEST_PREFIX_TOKENS) {
+                    if (e.digest_hash_len != capped_restorable) {
+                        e.digest_prefix_hash = prefixContentHash(e.tokens[0..capped_restorable]);
+                        e.digest_hash_len = capped_restorable;
+                    }
+                    content_hash = e.digest_prefix_hash;
+                }
+            }
             try out.append(allocator, .{
                 .fingerprint = fp,
                 .len = @intCast(@min(e.tokens.len, std.math.maxInt(u32))),
                 .kv_bytes = e.kv_bytes,
+                .restorable_len = capped_restorable,
+                .prefix_hash = content_hash,
+                .variant = if (e.module) |m| m.binding.variant else 0,
+                .has_tools = e.has_tools,
+                .quant = e.quant_config,
             });
         }
         return out.toOwnedSlice(allocator);
@@ -11709,11 +11753,12 @@ test "EntryDigest: the published snapshot answers the reclaimable question witho
     const resident = hc.residentBytes();
 
     // Publish, then replace: the superseded slice is the caller's to free.
-    var d1 = try hc.digestsAlloc(A);
+    var d1 = try hc.digestsAlloc(A, false);
     try testing.expectEqual(@as(usize, 1), d1.len);
     try testing.expectEqual(resident, d1[0].kv_bytes);
+    try testing.expectEqual(@as(u64, 0), d1[0].prefix_hash);
     _ = try hc.commit(&cache, &tokens_b, false);
-    const d2 = try hc.digestsAlloc(A);
+    const d2 = try hc.digestsAlloc(A, false);
     A.free(d1);
     d1 = d2;
     defer A.free(d1);
@@ -12752,7 +12797,7 @@ test "restore by move: a checked-out entry is invisible to a second slot, to evi
     try testing.expectEqual(@as(?usize, 42), hc.entries.items[0].checked_out_by);
 
     // (d) nothing to reclaim, no digest to publish.
-    const digests = try hc.digestsAlloc(testing.allocator);
+    const digests = try hc.digestsAlloc(testing.allocator, false);
     defer testing.allocator.free(digests);
     try testing.expectEqual(@as(usize, 0), digests.len);
     try testing.expectEqual(@as(u64, 0), hc.reclaimableBytes());
@@ -15953,6 +15998,7 @@ test "failed and cancelled requests keep the restored module entry and its expor
         slot.ctx.plugin_slot = 1;
         slot.cached_tokens = 512;
         var scheduler: @import("../../../host/gpu_thread/scheduler.zig").Scheduler = undefined;
+        scheduler.valkey_tier = null;
         @import("server_root").mlx_scheduler.commit.commitSlotIfApplicable(&scheduler, &slot);
         try testing.expectEqual(@as(usize, 0), snap.frees);
         const cpu = mlx.weightLoadStream();
