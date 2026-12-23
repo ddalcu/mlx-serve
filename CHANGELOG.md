@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **A full prefix cache keeps answers again** for models that own their cache (DeepSeek-V4.1, outside plugins): a finished answer and a prompt now make room by age.
+
 - **A model can run an ablation from its settings**: `model-settings.json` takes `"ablation": {"profile", "strength", "prefix_cache"}` for requests that name none, and a strength now goes up to 30.
 
 - **NemoChonk reads long prompts faster**: on Metal, sparse attention picks its positions with a radix select instead of sorting them all (about 6% more prompt tok/s at 53k tokens on an M4 Max).
