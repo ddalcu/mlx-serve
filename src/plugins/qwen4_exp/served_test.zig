@@ -1487,7 +1487,53 @@ fn lastRow(g: *ops.Graph, y: Array) !Array {
     return g.sliceAxis(y, 1, n - 1, n);
 }
 
-test "qwen4_exp served: --lora refuses a module it does not serve, a shape that does not fit, and attention on a split" {
+test "qwen4_exp served: --lora adapters swapped across loads, or resident on models side by side, each keep their own logits" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    defer lora.setLaunch("", null, &.{});
+    var dirs = [_]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var bufs: [2][std.fs.max_path_bytes]u8 = undefined;
+    var adapters: [3]?[]const u8 = @splat(null);
+    for (&dirs, &bufs, adapters[0..2]) |*d, *buf, *path| path.* = buf[0..try d.dir.realPath(testing.io, buf)];
+    // The second leaves q, k and v alone and adds the head, so a ref left over from the first shows.
+    try writeAdapters(dirs[0].dir, adapters[0].?, &attn_targets, 128, .normal);
+    try writeAdapters(dirs[1].dir, adapters[1].?, &.{ attn_targets[3], attn_targets[7], .{ .module = "lm_head", .in = 64, .out = 128 } }, 32, .normal);
+
+    var want: [3]std.ArrayList(f32) = @splat(.empty);
+    defer for (&want) |*w| w.deinit(a);
+    // Every load follows a different one: none, second, first, second, none, first.
+    for ([_]usize{ 2, 1, 0, 1, 2, 0 }) |i| {
+        lora.setLaunch("", null, &.{});
+        const p = try Pair.openInner(.q4, 43, .{}, adapters[i], null);
+        defer p.close();
+        try expectOwnLogits(p, &want[i]);
+    }
+    for ([_][2]usize{ .{ 0, 1 }, .{ 0, 2 }, .{ 1, 2 } }) |pair| {
+        try testing.expect(!std.mem.eql(f32, want[pair[0]].items, want[pair[1]].items));
+    }
+
+    var resident: [3]*Pair = undefined;
+    var open: usize = 0;
+    defer for (resident[0..open]) |p| p.close();
+    for (adapters) |adapter| {
+        lora.setLaunch("", null, &.{});
+        resident[open] = try Pair.openInner(.q4, 43, .{}, adapter, null);
+        open += 1;
+    }
+    for ([_]usize{ 0, 1, 2, 0 }) |i| try expectOwnLogits(resident[i], &want[i]);
+}
+
+/// `p`'s logits are the bytes in `want`, or become them when it is empty.
+fn expectOwnLogits(p: *Pair, want: *std.ArrayList(f32)) !void {
+    if (want.items.len == 0) return attnLogits(p, want);
+    var got: std.ArrayList(f32) = .empty;
+    defer got.deinit(testing.allocator);
+    try attnLogits(p, &got);
+    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want.items), std.mem.sliceAsBytes(got.items));
+}
+
+test "qwen4_exp served: --lora refuses a module it does not serve, a shape that does not fit, attention on a split, and --lora-module" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
     const io = testing.io;
@@ -1509,14 +1555,15 @@ test "qwen4_exp served: --lora refuses a module it does not serve, a shape that 
     var parsed: abi.Parsed = .{};
     try testing.expect(qwen4.table.parse(&pd, .of(files[0].bytes), .{}, null, false, &parsed).isOk());
     defer qwen4.table.free_parsed(&parsed);
-    lora.setLaunch(dir, .{ .path = adapter_dir }, &.{});
+    const named = [_]lora.LaunchModule{.{ .alias = "pi", .path = adapter_dir, .id = 42 }};
 
     const half: abi.LayerSpan = .{ .first = 0, .count = 2 };
-    const cases = [_]struct { t: Target, tp_size: u32 = 1, span: ?*const abi.LayerSpan = null, want: ?[]const u8 }{
+    const cases = [_]struct { t: Target, tp_size: u32 = 1, span: ?*const abi.LayerSpan = null, as_module: bool = false, want: ?[]const u8 }{
         .{ .t = attn_targets[0], .want = null },
         .{ .t = .{ .module = "lm_head", .in = 64, .out = 128 }, .tp_size = 2, .want = null },
         .{ .t = attn_targets[0], .tp_size = 2, .want = "LoraOnPair" },
         .{ .t = attn_targets[0], .span = &half, .want = "LoraOnPair" },
+        .{ .t = attn_targets[0], .as_module = true, .want = "LoraModules" },
         .{ .t = .{ .module = attn_targets[0].module, .in = 64, .out = 128 }, .want = "LoraShape" },
         // Layer 0 is a GDN layer.
         .{ .t = .{ .module = "model.layers.0.self_attn.q_proj", .in = 64, .out = 256 }, .want = "LoraUnmatched" },
@@ -1526,6 +1573,7 @@ test "qwen4_exp served: --lora refuses a module it does not serve, a shape that 
     };
     for (cases) |c| {
         try writeAdapters(adir.dir, adapter_dir, &.{c.t}, 8, .normal);
+        lora.setLaunch(dir, if (c.as_module) null else .{ .path = adapter_dir }, if (c.as_module) &named else &.{});
         const ctx: abi.LoadCtx = .{
             .model_dir = .of(dir),
             .dir = &pd,
