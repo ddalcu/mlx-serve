@@ -182,7 +182,11 @@ pub const Caps = packed struct(u64) {
     /// With `dflash_policy`: verify cost scales flatly with row count (~1.0x..1.7x across 1..16 rows for dense trunk +
     /// narrow MXFP4 MoE vs GLM's ~1.0x..3.9x), so EVICT prices rows with the flat verify ladder (`VerifyLadder.nemochonk`).
     dflash_flat_verify: bool = false,
-    _: u23 = 0,
+    /// The load's `NativeDrafter` runs on every rank of a tensor group, one request a round (see `DistHooks`). A rank
+    /// without it, or with other stages or another block, leaves the whole group on plain decode. Without
+    /// `tensor_batched` the group then holds one live text request.
+    tensor_native_drafter: bool = false,
+    _: u22 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -1465,6 +1469,12 @@ pub const DistOps = extern struct {
 /// and `Caps.prefix_cache`, provides `release_slot` and enables `CacheHooks.aux`. Each rank keeps its snapshot at
 /// `prompt.len - 1` across slot releases. IDs and prefix keys must agree. Hooks run locally without collectives. A
 /// refused restore or prompt setup restarts every rank at zero. Slot numbers are local to each rank.
+///
+/// `Caps.tensor_native_drafter` adds the load's native drafter: every rank gets the same `NativeDrafter.step`, or the
+/// same `verify` and then `finish` with the count rank zero accepted, and rewinds its own state. Each rank must return
+/// the same round. A round's collectives end inside `step` and `finish`; the host evaluates what `verify` returns. The
+/// host calls no group hook. A round that fails on any rank ends the group, so refuse none that could decode plain. A
+/// request drafts while it decodes alone and joins `Mode.batched_rows` while it has company.
 pub const DistHooks = extern struct {
     /// The smallest table the loader admits: `size`, `plan`, and `serve`. Trailing capability predicates
     /// (`supports_tensor`, `supports_pipeline`) default to false / true respectively on older structs.
@@ -1642,9 +1652,15 @@ test "abi plugin: an older plugin's caps word ends at glp, and reads dflash_whol
 
 test "abi plugin: an older plugin's caps word ends at tensor_batched, and reads dflash_flat_verify unset" {
     try testing.expectEqual(@bitOffsetOf(Caps, "tensor_batched") + 1, @bitOffsetOf(Caps, "dflash_flat_verify"));
-    try testing.expectEqual(@bitOffsetOf(Caps, "dflash_flat_verify") + 1, @bitOffsetOf(Caps, "_"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "dflash_flat_verify") + 1, @bitOffsetOf(Caps, "tensor_native_drafter"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "dflash_flat_verify")) - 1);
     try testing.expect(older.tensor_batched and !older.dflash_flat_verify);
+}
+
+test "abi plugin: an older plugin's caps word ends at dflash_flat_verify, and reads tensor_native_drafter unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_native_drafter") + 1, @bitOffsetOf(Caps, "_"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_native_drafter")) - 1);
+    try testing.expect(older.dflash_flat_verify and !older.tensor_native_drafter);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {

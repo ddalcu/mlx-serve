@@ -83,10 +83,12 @@ fn groupRoundSlot(slot: *const Slot) bool {
 }
 
 /// The first request of a burst was admitted alone, so it armed speculation and ticks
-/// serial beside the group; once company is steady it yields.
-pub fn specYieldTick(active: []const *Slot) void {
+/// serial beside the group; once company is steady it yields. Ticks between another prompt's chunks count for a
+/// tensor group's drafter only.
+pub fn specYieldTick(active: []const *Slot, tick: enum { main, interleaved }) void {
     for (active) |s| {
         const gen = if (s.legacy_gen) |*g| g else continue;
+        if (tick == .interleaved and !plugin_driver.tensorDrafts(gen.xfm)) continue;
         const mode = slotSpecMode(s, gen);
         // An exact-solo model batches no decode (`dspark_group.exactSolo`): its DSpark slots keep drafting beside company.
         if (mode == .dspark) if (s.model.transformer) |t| if (dspark_group.exactSolo(t)) {
@@ -619,6 +621,7 @@ pub fn interleaveDecodeTick(sch: *Scheduler) u64 {
     };
     if (n == 0) return 0;
     invalidateDecodeClocks(buf[0..n]);
+    specYieldTick(buf[0..n], .interleaved);
     var sw = io_util.Stopwatch.init(sch.io);
     const outer_tick = sch.decode_tick;
     sch.decode_tick = sw;

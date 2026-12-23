@@ -63,16 +63,16 @@ test "specYieldTick: a company-yielded DFlash slot re-arms on a fresh window onc
     sibling.model = &model;
 
     var pair = [_]*Slot{ &slot, &sibling };
-    specYieldTick(&pair);
+    specYieldTick(&pair, .main);
     try testing.expect(!slot.legacy_gen.?.spec_disabled_runtime);
     try testing.expectEqual(@as(u8, 1), slot.company_ticks);
-    specYieldTick(&pair);
+    specYieldTick(&pair, .main);
     try testing.expect(slot.legacy_gen.?.spec_disabled_runtime);
     try testing.expectEqual(generate_mod.SpecDisableReason.company, slot.legacy_gen.?.spec_disable_reason);
 
     // Company leaves: the stale window re-seeds at the live position, drafting resumes.
     var solo = [_]*Slot{&slot};
-    specYieldTick(&solo);
+    specYieldTick(&solo, .main);
     try testing.expect(!slot.legacy_gen.?.spec_disabled_runtime);
     try testing.expectEqual(generate_mod.SpecDisableReason.none, slot.legacy_gen.?.spec_disable_reason);
     try testing.expectEqual(@as(u8, 0), slot.company_ticks);
@@ -82,16 +82,16 @@ test "specYieldTick: a company-yielded DFlash slot re-arms on a fresh window onc
     // Still-yielding company, a non-company reason and a non-DFlash mode all stay disabled.
     slot.legacy_gen.?.spec_disabled_runtime = true;
     slot.legacy_gen.?.spec_disable_reason = .company;
-    specYieldTick(&pair);
+    specYieldTick(&pair, .main);
     try testing.expect(slot.legacy_gen.?.spec_disabled_runtime);
     slot.legacy_gen.?.spec_disable_reason = .acceptance;
-    specYieldTick(&solo);
+    specYieldTick(&solo, .main);
     try testing.expect(slot.legacy_gen.?.spec_disabled_runtime);
     slot.legacy_gen.?.spec_disable_reason = .company;
     slot.legacy_gen.?.dflash = null;
     slot.legacy_gen.?.pld_enabled = true;
     slot.enable_drafter = false;
     slot.enable_pld = true;
-    specYieldTick(&solo);
+    specYieldTick(&solo, .main);
     try testing.expect(slot.legacy_gen.?.spec_disabled_runtime);
 }

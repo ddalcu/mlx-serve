@@ -11,6 +11,7 @@ const std = @import("std");
 const abi = @import("../../../abi/plugin.zig");
 const env = @import("../../../env.zig");
 const driver = @import("driver.zig");
+const distributed = @import("../cluster/distributed.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const ops = @import("../../../mlx/ops.zig");
 const fixture = @import("../../../sdk/bases/proof/fixture.zig");
@@ -19,6 +20,13 @@ const proof = @import("proof.zig");
 const rounds = @import("../../../sdk/spec/rounds.zig");
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
 const Generator = @import("../generate/generator.zig").Generator;
+const SamplingParams = @import("../sampling/params.zig").SamplingParams;
+const Slot = @import("../slot.zig").Slot;
+const Scheduler = @import("../scheduler.zig").Scheduler;
+const LoadedModel = @import("../../../host/registry/registry.zig").LoadedModel;
+const interleave = @import("../prefill_interleave.zig");
+const runDecodeTick = @import("../decode.zig").runDecodeTick;
+const releasePluginSlot = @import("../finish.zig").releasePluginSlot;
 const Tokenizer = @import("../../../sdk/tokenizer/tokenizer.zig").Tokenizer;
 const Transformer = @import("../transformer.zig").Transformer;
 
@@ -257,6 +265,209 @@ const short_hooks: abi.SpecHooks = .{ .native_drafter = &short, .trunk_weight = 
 const short_table: abi.ModelTable = blk: {
     var t = llama.table;
     t.spec = &short_hooks;
+    break :blk t;
+};
+
+const Kind = enum { forward, batched, step, verify, finish, release };
+
+/// A tensor pair on one thread: `b[0]` is rank zero, `b[1]` the worker. The worker runs a step when rank zero sends
+/// it, so a call rank zero makes first, or with other inputs, is one whose collectives would not have met.
+const Pair = struct {
+    b: [2]proof.Served = undefined,
+    opened: usize = 0,
+    loop: distributed.TensorLoopback = undefined,
+    peer: distributed.Peer = undefined,
+    calls: [2]std.ArrayList(struct { kind: Kind, asked: u64 }) = @splat(.empty),
+    /// What a verify returned, until its finish: every rank must have evaluated it by then.
+    logits: [2]mlx.mlx_array = @splat(.{ .ctx = null }),
+    /// The rank whose next round fails, and the one whose next round keeps nothing.
+    fails: ?usize = null,
+    strays: ?usize = null,
+    model: LoadedModel = undefined,
+    sch: Scheduler = undefined,
+
+    const prompt = [_]u32{ 3, 7, 1, 12, 30, 5 };
+    const io = std.Io.Threaded.global_single_threaded.io();
+
+    /// `stages`: what each rank's load drafts with; 0 = its plugin does not set `Caps.tensor_native_drafter`.
+    fn open(p: *Pair, stages: [2]u32) !void {
+        p.* = .{};
+        errdefer p.close();
+        for (&p.b, stages) |*b, n| {
+            try b.open(.{ .quantized = true }, 0x9a7e);
+            p.opened += 1;
+            const parsed = &b.xfm.config.plugin.?.parsed;
+            parsed.caps.tensor_batched = true;
+            parsed.caps.batches_decode = true;
+            parsed.caps.tensor_native_drafter = n != 0;
+            parsed.spec.native_stages = n;
+            parsed.spec.native_block = 4;
+            b.xfm.plugin.?.table = &paired_table;
+            b.xfm.plugin.?.ladder = cheapLadder();
+        }
+        const x = &p.b[0].xfm;
+        const slots = distributed.tensorSlots(x.config.caps(), 4);
+        x.config.dist_tensor_slots = slots;
+        p.peer = p.loop.open(&p.b[1].xfm, slots);
+        driver.joinGroup(x, &p.peer);
+        p.model.engine = null;
+        p.model.prefix_cache = null;
+        p.model.mtp = null;
+        p.model.transformer = x;
+        p.model.config = &x.config;
+        p.sch.io = io;
+        p.sch.allocator = testing.allocator;
+        p.sch.metrics = null;
+        p.sch.force_batched = false;
+        p.sch.queue_mu = .init;
+        p.sch.decoding = .empty;
+        p.sch.decode_tick = null;
+        p.sch.inflight_generated_tokens = .init(0);
+        pair = p;
+        trunk = .{ .x = x };
+        open_verify = .{ .drafts = 3 };
+    }
+
+    fn close(p: *Pair) void {
+        if (p.opened == 2) {
+            p.loop.close();
+            p.sch.decoding.deinit(testing.allocator);
+        }
+        for (&p.calls, p.logits) |*c, l| {
+            c.deinit(testing.allocator);
+            if (l.ctx != null) _ = mlx.mlx_array_free(l);
+        }
+        for (p.b[0..p.opened]) |*b| b.close();
+        oracle = .{};
+    }
+
+    fn rankOf(p: *const Pair, m: *anyopaque) usize {
+        return @intFromBool(m == p.b[1].xfm.plugin.?.model);
+    }
+
+    fn note(p: *Pair, m: *anyopaque, kind: Kind, f: *const abi.Forward, arg: u32) !usize {
+        const rank = p.rankOf(m);
+        var h = std.hash.Wyhash.init(arg);
+        inline for (.{ f.tokens, f.slots, f.positions, f.stop_ids, f.draft_ids, f.round_ms }) |s| h.update(std.mem.sliceAsBytes(s.slice()));
+        inline for (.{ f.accept_cap, f.draft_temperature, f.draft_seed }) |v| h.update(std.mem.asBytes(&v));
+        if (f.suppress_mask.ctx != null) h.update(std.mem.sliceAsBytes(mlx.mlx_array_data_bool(.{ .ctx = f.suppress_mask.ctx }).?[0..256]));
+        const at = p.calls[rank].items.len;
+        try p.calls[rank].append(testing.allocator, .{ .kind = kind, .asked = h.final() });
+        if (rank == 0 and (p.calls[1].items.len <= at or !std.meta.eql(p.calls[0].items[at], p.calls[1].items[at]))) return error.RanksDiffer;
+        return rank;
+    }
+
+    fn count(p: *const Pair, kind: Kind) usize {
+        var n: usize = 0;
+        for (p.calls[0].items) |c| n += @intFromBool(c.kind == kind);
+        return n;
+    }
+
+    fn start(p: *Pair, native: bool, sampling: SamplingParams, stops: []const u32) !*Slot {
+        const a = testing.allocator;
+        const s = try Slot.init(a, io, &p.b[0].cfg, .{ .model = &p.model, .prompt_ids = &prompt, .sampling = sampling, .eos_token_ids = stops, .max_tokens = 64, .enable_mtp = native }, .dense);
+        errdefer s.deinit();
+        var tok: Tokenizer = undefined; // never read by the Generator
+        s.legacy_gen = try Generator.initWithOptions(io, a, &p.b[0].xfm, &tok, &prompt, 64, sampling, stops, .{ .mtp_enabled = native, .ctx = s.ctx });
+        s.legacy_gen.?.dspark_pol = null;
+        s.state = .decoding;
+        try p.sch.decoding.append(a, s);
+        return s;
+    }
+
+    /// The request leaves on both ranks, as `finishSlot` ends it.
+    fn end(p: *Pair, s: *Slot) !void {
+        const id = s.legacy_gen.?.ctx.plugin_slot;
+        _ = p.sch.decoding.orderedRemove(std.mem.indexOfScalar(*Slot, p.sch.decoding.items, s).?);
+        driver.noteSequenceWith(&p.b[0].xfm, id, &prompt, s.legacy_gen.?.generated_ids.items, true);
+        releasePluginSlot(s);
+        s.deinit();
+        try testing.expect(!p.loop.worker.states.contains(id));
+        try testing.expectEqualSlices(@TypeOf(p.calls[0].items[0]), p.calls[0].items, p.calls[1].items);
+    }
+
+    fn tick(p: *Pair, kind: enum { main, interleaved }) !void {
+        switch (kind) {
+            .main => {
+                interleave.specYieldTick(p.sch.decoding.items, .main);
+                try runDecodeTick(&p.sch, p.sch.decoding.items);
+            },
+            .interleaved => _ = interleave.interleaveDecodeTick(&p.sch),
+        }
+        for (p.sch.decoding.items) |s| {
+            if (s.error_code) |e| {
+                std.debug.print("request failed: {s}\n", .{e});
+                return error.RequestFailed;
+            }
+            try p.expectInStep(&s.legacy_gen.?.ctx);
+        }
+    }
+
+    /// Both ranks hold the request's committed positions and no more.
+    fn expectInStep(p: *Pair, ctx: *const ForwardCtx) !void {
+        try expectSettled(ctx);
+        const st = p.loop.worker.states.getPtr(ctx.plugin_slot).?;
+        try testing.expectEqual(ctx.cache.step, st.pos);
+        for (st.kv.entries) |e| try testing.expectEqual(ctx.cache.step, e.offset);
+    }
+
+    /// The direct decode's tokens, which the test drafters copy from.
+    fn direct(p: *Pair, want: []u32) !void {
+        const s = try p.start(false, .{ .temperature = 0 }, &.{});
+        while (s.legacy_gen.?.generated_ids.items.len < want.len) try p.tick(.main);
+        @memcpy(want, s.legacy_gen.?.generated_ids.items[0..want.len]);
+        try p.end(s);
+        oracle = .{ .want = want, .prompt_len = prompt.len };
+    }
+
+    fn expectTokens(want: []const u32, s: *const Slot) !void {
+        const got = s.legacy_gen.?.generated_ids.items;
+        try testing.expectEqualSlices(u32, want[0..got.len], got);
+    }
+};
+
+var pair: *Pair = undefined;
+
+fn pForward(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+    _ = pair.note(m, if (f.mode == .batched_rows) .batched else .forward, f, @backingInt(f.logits)) catch return .refuse(.failed, "the ranks' calls differ");
+    return llama.table.forward(m, f, out);
+}
+
+fn pStep(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+    const rank = pair.note(m, .step, f, 0) catch return .refuse(.failed, "the ranks' calls differ");
+    if (pair.fails == rank) return .refuse(.failed, "test round");
+    var asked = f.*;
+    if (pair.strays == rank) asked.accept_cap = 0;
+    return dStep(m, &asked, out);
+}
+
+fn pVerify(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+    const rank = pair.note(m, .verify, f, 0) catch return .refuse(.failed, "the ranks' calls differ");
+    if (pair.fails == rank) return .refuse(.failed, "test verify");
+    const v = sVerify(m, f, out);
+    if (pair.logits[rank].ctx == null) pair.logits[rank] = mlx.mlx_array_new();
+    _ = mlx.mlx_array_set(&pair.logits[rank], .{ .ctx = out.logits.ctx });
+    return v;
+}
+
+fn pFinish(m: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+    const rank = pair.note(m, .finish, &.{ .mode = .verify, .rows = 0, .tokens = .{} }, accepted) catch return .refuse(.failed, "the ranks' calls differ");
+    if (!mlx.arrayIsAvailable(pair.logits[rank])) return .refuse(.failed, "a verify's collectives are still open");
+    return sFinish(m, accepted, out);
+}
+
+fn pRelease(m: *anyopaque, slot: u32) callconv(.c) void {
+    _ = pair.note(m, .release, &.{ .mode = .decode, .rows = 0, .tokens = .{} }, slot) catch {};
+}
+
+/// The group hooks run on rank zero alone: a call of one is a round the worker never sees.
+const paired: abi.NativeDrafter = .{ .step = &pStep, .verify = &pVerify, .finish = &pFinish, .verify_group = &gVerifyGroup, .finish_group = &gFinishGroup, .step_group = &gStepGroup };
+const paired_hooks: abi.SpecHooks = .{ .native_drafter = &paired, .trunk_weight = llama.table.spec.?.trunk_weight };
+const paired_table: abi.ModelTable = blk: {
+    var t = llama.table;
+    t.spec = &paired_hooks;
+    t.forward = &pForward;
+    t.release_slot = &pRelease;
     break :blk t;
 };
 
@@ -769,4 +980,204 @@ test "plugin native drafter: an every-round drafter runs no plain tick and decod
         try testing.expectEqualSlices(u32, &want, &got);
         if (every) try testing.expectEqual(@as(u64, 0), plain) else try testing.expect(plain > 0);
     }
+}
+
+// Bar: a request alone on a tensor pair drafts on both ranks and decodes the direct decode's tokens; a wrong draft leaves
+// both ranks' caches, and plain steps between two rounds keep the ranks at one position.
+test "plugin native drafter: a tensor pair's drafted tokens are the direct decode's" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    var p: Pair = undefined;
+    try p.open(.{ 1, 1 });
+    defer p.close();
+    var want: [28]u32 = undefined;
+    try p.direct(&want);
+    try testing.expectEqual(0, p.count(.step));
+    for ([_]bool{ false, true }) |forced| {
+        const s = try p.start(true, .{ .temperature = 0 }, &.{});
+        const gen = &s.legacy_gen.?;
+        const plain = p.count(.forward);
+        try p.tick(.main);
+        // A forced commit runs plain, and leaves its last token for the next round to publish.
+        if (forced) {
+            testing.allocator.free((try gen.commitForcedTokens(testing.allocator, want[gen.generated_ids.items.len..][0..2])).emitted);
+            s.completion_tokens = gen.completion_tokens;
+        }
+        while (gen.generated_ids.items.len < 16) try p.tick(.main);
+        // A model that owns its state leaves the worker's cache counter where the request began.
+        p.loop.worker.states.getPtr(gen.ctx.plugin_slot).?.kv.step = 0;
+        try p.tick(.main);
+        try Pair.expectTokens(&want, s);
+        const st = gen.dspark_stats;
+        try testing.expect(st.accepted[0] > 0 and st.accepted[1] < st.reached[1]);
+        try testing.expectEqual(forced, p.count(.forward) > plain);
+        try p.end(s);
+    }
+}
+
+// Bar: a sampled round is drafted by both ranks from one seed and settled by rank zero's count, also where a stop id cuts
+// the block or the accept gives up; whatever way a request ends, both ranks free it and the next one starts clean.
+test "plugin native drafter: a tensor pair's sampled rounds end at rank zero's count on both ranks" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    var p: Pair = undefined;
+    try p.open(.{ 1, 1 });
+    defer p.close();
+    var want: [28]u32 = undefined;
+    try p.direct(&want);
+    // Sampled, but from the likeliest token alone: the stream is the direct one.
+    const top: SamplingParams = .{ .temperature = 1, .top_p = 1e-6, .seed = 5 };
+    {
+        const s = try p.start(true, top, &.{});
+        while (s.legacy_gen.?.generated_ids.items.len < 16) try p.tick(.main);
+        try Pair.expectTokens(&want, s);
+        try testing.expect(p.count(.finish) > 0 and p.count(.finish) == p.count(.verify) and p.count(.step) == 0);
+        try p.end(s);
+    }
+    {
+        // A round's first draft is right wherever it starts: the stop id is one, past the first round.
+        const at = for (3..want.len) |i| {
+            if (i % 2 == 1 and std.mem.indexOfScalar(u32, want[0..i], want[i]) == null) break i;
+        } else return error.NoStopInStream;
+        const s = try p.start(true, top, &.{want[at]});
+        const gen = &s.legacy_gen.?;
+        while (try gen.nextDspark(testing.allocator)) |r| {
+            testing.allocator.free(r.tokens);
+            try p.expectInStep(&gen.ctx);
+        }
+        try testing.expectEqualStrings("stop", gen.finish_reason);
+        try testing.expectEqualSlices(u32, want[0..at], gen.generated_ids.items);
+        try p.end(s);
+    }
+    {
+        const s = try p.start(true, top, &.{});
+        const ctx = &s.legacy_gen.?.ctx;
+        // Nothing of rank zero's verify is left to run: the finish below meets no unread collective.
+        (try driver.nativeVerify(&p.b[0].xfm, ctx, want[0], .{ .cap = 3 })).free();
+        try testing.expectEqual(Pair.prompt.len + 1, try driver.nativeFinish(&p.b[0].xfm, ctx, 0));
+        try p.expectInStep(ctx);
+        try p.end(s);
+        try testing.expect(p.peer.ready);
+    }
+    const next = try p.start(true, .{ .temperature = 0 }, &.{});
+    while (next.legacy_gen.?.generated_ids.items.len < 8) try p.tick(.main);
+    try Pair.expectTokens(&want, next);
+    try p.end(next);
+}
+
+// Bar: a request drafts alone, joins the batched decode on its second tick beside another, in the main loop and between
+// another prompt's chunks, and drafts again once alone; both streams stay the direct decode's across the switches. A
+// drafter on one device keeps its rounds between chunks.
+test "plugin native drafter: a tensor pair's drafter yields to batched decode and comes back" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    var p: Pair = undefined;
+    try p.open(.{ 1, 1 });
+    defer p.close();
+    var want: [40]u32 = undefined;
+    try p.direct(&want);
+    const x = &p.b[0].xfm;
+    inline for (.{ .main, .interleaved }) |kind| {
+        const first = try p.start(true, .{ .temperature = 0 }, &.{});
+        for (0..2) |_| try p.tick(.main);
+        const second = try p.start(true, .{ .temperature = 0 }, &.{});
+        x.plugin.?.dist_peer = null;
+        x.plugin.?.table = &sampled_table;
+        for (0..3) |_| interleave.specYieldTick(p.sch.decoding.items, .interleaved);
+        try testing.expect(!first.legacy_gen.?.spec_disabled_runtime);
+        x.plugin.?.table = &paired_table;
+        x.plugin.?.dist_peer = &p.peer;
+        const steps = p.count(.step);
+        const batched = p.count(.batched);
+        try p.tick(kind);
+        try testing.expectEqual(steps + 2, p.count(.step));
+        for (0..4) |_| try p.tick(kind);
+        try testing.expectEqual(steps + 2, p.count(.step));
+        try testing.expectEqual(batched + 4, p.count(.batched));
+        try Pair.expectTokens(&want, second);
+        try p.end(second);
+        for (0..3) |_| try p.tick(kind);
+        try testing.expectEqual(steps + 5, p.count(.step));
+        try Pair.expectTokens(&want, first);
+        try p.end(first);
+    }
+}
+
+// Bar: a rank whose load does not draft, or drafts otherwise, leaves the whole group on plain decode.
+test "plugin native drafter: a tensor pair whose ranks do not draft alike decodes plain" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    for ([_][2]u32{ .{ 1, 0 }, .{ 0, 1 }, .{ 1, 2 } }) |stages| {
+        var p: Pair = undefined;
+        try p.open(stages);
+        defer p.close();
+        try testing.expect(driver.nativeDrafter(&p.b[0].xfm) == null);
+        // Another block with the same stages is another drafter too.
+        const word = distributed.draftWord(&p.b[1].xfm);
+        const block = &p.b[1].xfm.config.plugin.?.parsed.spec.native_block;
+        block.* += 1;
+        try testing.expect((stages[1] == 0) == (word == distributed.draftWord(&p.b[1].xfm)));
+        block.* -= 1;
+        const s = try p.start(true, .{ .temperature = 0 }, &.{});
+        try testing.expect(!s.legacy_gen.?.dspark_enabled);
+        while (s.legacy_gen.?.generated_ids.items.len < 6) try p.tick(.main);
+        try testing.expectEqual(0, p.count(.step));
+        try p.end(s);
+    }
+}
+
+// Bar: a rank that fails a round, keeps another count, stands elsewhere or loses the request mid-round ends the group: no
+// later step is sent to a worker that would pair it with the wrong collectives.
+test "plugin native drafter: a tensor pair whose ranks part in a round takes no further step" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    const Case = struct { fails: ?usize = null, strays: ?usize = null, split: bool = false, ahead: bool = false };
+    for ([_]Case{ .{ .fails = 0 }, .{ .fails = 1 }, .{ .strays = 1 }, .{ .ahead = true }, .{ .fails = 0, .split = true }, .{ .split = true } }) |c| {
+        var p: Pair = undefined;
+        try p.open(.{ 1, 1 });
+        defer p.close();
+        var want: [8]u32 = undefined;
+        try p.direct(&want);
+        const s = try p.start(true, .{ .temperature = 0 }, &.{});
+        const x = &p.b[0].xfm;
+        const ctx = &s.legacy_gen.?.ctx;
+        const before = p.calls[1].items.len;
+        p.fails = c.fails;
+        p.strays = c.strays;
+        if (c.ahead) p.loop.worker.states.getPtr(ctx.plugin_slot).?.pos += 1;
+        if (c.split) {
+            if (driver.nativeVerify(x, ctx, want[0], .{ .cap = 3 })) |v| {
+                v.free();
+                distributed.broadcastPluginTpFree(&p.peer, ctx.plugin_slot);
+            } else |_| {}
+        } else if (driver.nativeRound(x, ctx, want[0], .{ .cap = 3 })) |_| return error.TestExpectedError else |_| {}
+        if (c.ahead) try testing.expectEqual(before, p.calls[1].items.len);
+        try testing.expect(p.peer.failed and !p.peer.ready);
+        const sent = p.calls[1].items.len;
+        try testing.expectError(error.DistWorkerLoadFailed, driver.nativeRound(x, ctx, want[0], .{ .cap = 3 }));
+        try testing.expectEqual(sent, p.calls[1].items.len);
+        _ = p.sch.decoding.pop();
+        releasePluginSlot(s);
+        s.deinit();
+    }
+}
+
+// Bar: the worker has no tokenizer: rank zero's suppress mask reaches its drafter with the first round.
+test "plugin native drafter: a tensor pair's worker drafts under rank zero's suppress mask" {
+    const saved = env.override(.MLX_SERVE_DSV4_DSPARK, null);
+    defer saved.restore();
+    var p: Pair = undefined;
+    try p.open(.{ 1, 1 });
+    defer p.close();
+    var want: [8]u32 = undefined;
+    try p.direct(&want);
+    var masked: [256]bool = @splat(false);
+    masked[7] = true;
+    masked[255] = true;
+    const x = &p.b[0].xfm;
+    x.suppress_mask = mlx.mlx_array_new_data(&masked, &.{masked.len}, 1, .bool_);
+    const s = try p.start(true, .{ .temperature = 0 }, &.{});
+    for (0..2) |_| try p.tick(.main);
+    try testing.expectEqualSlices(bool, &masked, mlx.mlx_array_data_bool(p.b[1].xfm.suppress_mask.?).?[0..masked.len]);
+    try p.end(s);
 }

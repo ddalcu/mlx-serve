@@ -12,6 +12,7 @@ const dist_cut = @import("../../../sdk/weights/dist_cut.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const status = @import("../../../host/status.zig");
 const Qwen4Trunk = @import("../../../plugins/qwen4_exp/trunk.zig").Trunk;
+const Transformer = @import("../transformer.zig").Transformer;
 const ForwardCtx = @import("../forward_ctx.zig").ForwardCtx;
 const KVCache = @import("../kv/cache.zig").KVCache;
 const SSMCacheEntry = @import("../ssm/entry.zig").SSMCacheEntry;
@@ -25,6 +26,7 @@ const abi = @import("../../../abi/plugin.zig");
 const cache_ops = @import("../kv/cache_ops.zig");
 const plugin_config = @import("../plugin/config.zig");
 const plugin_driver = @import("../plugin/driver.zig");
+const plugin_settle = @import("../plugin/settle.zig");
 const tensor_prefix = @import("tensor_prefix.zig");
 
 pub const Mode = enum {
@@ -587,6 +589,12 @@ pub const OP_PLUGIN_PREFIX = wire.op("plugin_prefix");
 pub const OP_PLUGIN_TP_BATCH = wire.op("plugin_tp_batch");
 pub const OP_PLUGIN_TP_SELECT = wire.op("plugin_tp_select");
 pub const OP_PLUGIN_TP_FREE = wire.op("plugin_tp_free");
+/// A native drafter's round on one generation: `NativeDrafter.step`, or `verify`, then the count rank 0 accepted.
+pub const OP_PLUGIN_TP_DRAFT = wire.op("plugin_tp_draft");
+pub const OP_PLUGIN_TP_VERIFY = wire.op("plugin_tp_verify");
+pub const OP_PLUGIN_TP_COMMIT = wire.op("plugin_tp_commit");
+/// The load's suppress mask, once: a worker has no tokenizer to derive it from.
+pub const OP_PLUGIN_TP_MASK = wire.op("plugin_tp_mask");
 pub const OP_RELEASE = wire.OP_RELEASE;
 
 comptime {
@@ -905,6 +913,15 @@ const Remote = struct {
     prefix_capable: bool = false,
     /// Rows mode: this worker's time for one calibration pass.
     calib_us: u64 = 0,
+    /// Tensor plugins: what the worker drafts with (`draftWord`).
+    draft: i32 = 0,
+
+    /// A worker's READY (`readyMsg`).
+    fn takeReady(r: *Remote, m: Msg) void {
+        r.resident_mib = @intCast(@max(m[2], 0));
+        r.prefix_capable = m[4] == 1;
+        r.draft = m[6];
+    }
 
     fn name(r: *const Remote) []const u8 {
         return r.name_buf[0..r.name_len];
@@ -944,6 +961,9 @@ pub const Peer = struct {
     link_bytes_per_us: f64 = 0,
     tensor_slots: u32 = 0,
     selected: u32 = 0,
+    draft_mask_sent: bool = false,
+    /// The draft round whose verify every rank holds open.
+    verified: abi.Round = .{},
     /// Control and payload link for rows jobs and tensor plugins.
     split_link: wire.Link = undefined,
     mirror_prefix: bool = false,
@@ -1044,6 +1064,12 @@ pub const Peer = struct {
         return error.DistModelMismatch;
     }
 
+    /// Whether every worker drafts with what rank 0 does (`draftWord`).
+    pub fn draftsAlike(self: *const Peer, word: i32) bool {
+        for (self.remotes[1..self.link.size]) |*r| if (r.draft != word) return false;
+        return word != 0;
+    }
+
     /// Every worker's READY, in rank order.
     pub fn awaitReady(self: *Peer) !void {
         if (self.failed) return error.DistWorkerLoadFailed;
@@ -1058,8 +1084,7 @@ pub const Peer = struct {
                 }
                 return error.DistWorkerLoadFailed;
             }
-            self.remotes[k].resident_mib = @intCast(@max(m[2], 0));
-            self.remotes[k].prefix_capable = m[4] == 1;
+            self.remotes[k].takeReady(m);
             switch (self.mode) {
                 .pipeline => if (self.remote) |r|
                     log.info("[dist] worker rank {d} ready: layers {d}..{d} resident, {d} MiB\n", .{ k, r.start, r.end, m[2] })
@@ -1362,9 +1387,10 @@ pub fn planFor(model_dir: []const u8, config: *const model_mod.ModelConfig) !?Pa
 }
 
 pub fn tensorSlots(caps: abi.Caps, limit: u32) u32 {
-    if (!caps.tensor_batched or !caps.batches_decode or caps.streamed_weights) return 0;
-    if (caps.owns_decode_state and !caps.slot_state) return 0;
-    return @min(limit, std.math.maxInt(i32));
+    if (caps.tensor_batched and caps.batches_decode and !caps.streamed_weights and (!caps.owns_decode_state or caps.slot_state))
+        return @min(limit, std.math.maxInt(i32));
+    // A draft round names its generation, even where only one is live.
+    return @intFromBool(caps.tensor_native_drafter);
 }
 
 pub fn planForSlots(model_dir: []const u8, config: *const model_mod.ModelConfig, limit: u32) !?Part {
@@ -1667,6 +1693,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
             self.prefill_overlap = pl.prefill_overlap;
             self.split_link = wireOf(&self.link);
             self.selected = 0;
+            self.draft_mask_sent = false;
             self.tensor_slots = if (pluginSupportsTensor(config, self.link.size)) tensorSlots(config.caps(), limit) else 0;
             pl.tensor_slots = self.tensor_slots;
             log.info("[dist] tensor plugin: {d} live text slot(s)\n", .{@max(1, pl.tensor_slots)});
@@ -2518,8 +2545,9 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
         fail.send(link, MISMATCH);
         return error.DistModelMismatch;
     }
+    // Any plugin holds one live generation: a worker whose plugin does not draft still serves it plain.
     if (pl.tensor_slots != 0 and (pl.mode != .tensor or !pluginSupportsTensor(&config, link.size) or
-        tensorSlots(config.caps(), pl.tensor_slots) != pl.tensor_slots))
+        (pl.tensor_slots != 1 and tensorSlots(config.caps(), pl.tensor_slots) != pl.tensor_slots)))
     {
         fail.send(link, MISMATCH);
         return error.DistArchUnsupported;
@@ -2844,6 +2872,72 @@ pub fn broadcastPluginTpStep(self: *Peer, f: *const abi.Forward) !void {
     self.exchanges += 1;
 }
 
+/// What a tensor rank drafts with, for its READY: the native drafter's stages, its block, and whether it splits a round
+/// into `verify` and `finish`. 0 = plain decode.
+pub fn draftWord(xfm: *const Transformer) i32 {
+    if (!xfm.config.caps().tensor_native_drafter) return 0;
+    const stages = plugin_driver.nativeStages(xfm);
+    if (stages == 0) return 0;
+    const block: u8 = @truncate(xfm.config.plugin.?.parsed.spec.native_block);
+    return @intCast(stages << 9 | @as(u32, block) << 1 | @intFromBool(plugin_driver.nativeSplit(xfm)));
+}
+
+fn readyMsg(active: usize, prefix: bool, draft: i32) Msg {
+    return .{ MAGIC, 0, mib(active), 0, @intFromBool(prefix), 0, draft, 0 };
+}
+
+/// Rank zero sends a round's inputs before any rank enters the drafter's collectives.
+pub fn broadcastPluginTpDraft(self: *Peer, f: *const abi.Forward) !void {
+    if (!self.ready) try self.awaitReady();
+    const stops = f.stop_ids.slice();
+    const copy = f.draft_ids.slice();
+    const ms = f.round_ms.slice();
+    const body = try std.heap.c_allocator.alloc(i32, 3 + stops.len + copy.len + ms.len);
+    defer std.heap.c_allocator.free(body);
+    body[0] = @bitCast(f.draft_temperature);
+    body[1..3].* = @bitCast(f.draft_seed);
+    @memcpy(body[3..][0..stops.len], @as([]const i32, @ptrCast(stops)));
+    @memcpy(body[3 + stops.len ..][0..copy.len], @as([]const i32, @ptrCast(copy)));
+    @memcpy(body[3 + stops.len + copy.len ..], @as([]const i32, @ptrCast(ms)));
+    errdefer self.breakTensorLink();
+    if (f.suppress_mask.ctx != null and !self.draft_mask_sent) try sendDraftMask(self, .{ .ctx = f.suppress_mask.ctx });
+    try sendPluginStep(self.split_link, .{
+        if (f.mode == .verify) OP_PLUGIN_TP_VERIFY else OP_PLUGIN_TP_DRAFT,
+        @bitCast(f.slots.slice()[0]),
+        @bitCast(f.positions.slice()[0]),
+        @bitCast(f.tokens.slice()[0]),
+        @intCast(f.accept_cap),
+        @intCast(stops.len),
+        @intCast(copy.len),
+        @intCast(ms.len),
+    }, body);
+    self.exchanges += 1;
+}
+
+fn sendDraftMask(self: *Peer, mask: mlx.mlx_array) !void {
+    const n = mlx.mlx_array_size(mask);
+    const data = mlx.mlx_array_data_bool(mask) orelse return error.DistBadMessage;
+    const words = try std.heap.c_allocator.alloc(i32, (n + 3) / 4);
+    defer std.heap.c_allocator.free(words);
+    @memset(words, 0);
+    @memcpy(std.mem.sliceAsBytes(words)[0..n], std.mem.sliceAsBytes(data[0..n]));
+    try sendPluginStep(self.split_link, .{ OP_PLUGIN_TP_MASK, @intCast(n), 0, 0, 0, 0, 0, 0 }, words);
+    self.draft_mask_sent = true;
+}
+
+/// Round `r` with `accepted` drafts kept: a worker whose own round reads differently has left lockstep.
+fn commitMsg(r: *const abi.Round, accepted: u32) Msg {
+    const ids = std.hash.Crc32.hash(std.mem.sliceAsBytes(r.tokens[0..r.n]));
+    return .{ OP_PLUGIN_TP_COMMIT, @bitCast(accepted), @bitCast(r.n), @bitCast(r.rows), @bitCast(r.next_token), @bitCast(ids), 0, 0 };
+}
+
+/// Closes the round every rank ran: a verify keeps `accepted` drafts, a step has already kept them.
+pub fn broadcastPluginTpCommit(self: *Peer, r: *const abi.Round, accepted: u32) !void {
+    errdefer self.breakTensorLink();
+    try self.split_link.sendOpAll(commitMsg(r, accepted));
+    self.exchanges += 1;
+}
+
 const TensorWorker = struct {
     allocator: std.mem.Allocator,
     config: *const model_mod.ModelConfig,
@@ -2856,7 +2950,15 @@ const TensorWorker = struct {
     legacy_pos: usize = 0,
     /// Set on a rank that mirrors prompts, which only the one-request path (`limit == 0`) can.
     prefix: ?*tensor_prefix.Worker = null,
+    /// The load, for its native drafter.
+    xfm: ?*Transformer = null,
+    open: ?Open = null,
+    /// The open round's: a verify keeps its cache handle until the finish.
+    draft_ctx: ForwardCtx = undefined,
     states: std.AutoHashMapUnmanaged(u32, State) = .empty,
+
+    /// A round this rank ran, until rank zero's commit. Nothing else may arrive before it.
+    const Open = struct { round: abi.Round, split: bool };
 
     const State = struct {
         kv: KVCache,
@@ -2899,6 +3001,11 @@ const TensorWorker = struct {
 
     fn payloadLen(self: *const TensorWorker, m: Msg) !c_int {
         if (m[0] == OP_PLUGIN_TP) return if (m[1] > 1) m[1] else 0;
+        if (m[0] == OP_PLUGIN_TP_MASK) return if (m[1] > 0) @divFloor(m[1] - 1, 4) + 1 else error.DistBadMessage;
+        if (m[0] == OP_PLUGIN_TP_DRAFT or m[0] == OP_PLUGIN_TP_VERIFY) {
+            for (m[4..]) |n| if (n < 0) return error.DistBadMessage;
+            return std.math.cast(c_int, 3 + @as(i64, m[5]) + m[6] + m[7]) orelse error.DistBadMessage;
+        }
         if (m[0] != OP_PLUGIN_TP_BATCH) return 0;
         if (m[1] <= 0 or m[1] > max_tensor_batch or m[1] > self.limit or m[2] != m[1] or
             m[4] != @backingInt(abi.Mode.batched_rows)) return error.DistBadMessage;
@@ -2907,7 +3014,15 @@ const TensorWorker = struct {
 
     fn handle(self: *TensorWorker, m: Msg, body: []const i32) !void {
         if (body.len != try self.payloadLen(m)) return error.DistBadMessage;
+        if (self.open != null and m[0] != OP_PLUGIN_TP_COMMIT) return error.DistPeerDiverged;
         switch (m[0]) {
+            OP_PLUGIN_TP_MASK => {
+                const xfm = self.xfm orelse return error.DistBadMessage;
+                if (xfm.suppress_mask) |old| _ = mlx.mlx_array_free(old);
+                xfm.suppress_mask = mlx.mlx_array_new_data(body.ptr, &.{m[1]}, 1, .bool_);
+            },
+            OP_PLUGIN_TP_DRAFT, OP_PLUGIN_TP_VERIFY => try self.draft(m, body),
+            OP_PLUGIN_TP_COMMIT => try self.commit(m),
             OP_PLUGIN_TP_SELECT, OP_PLUGIN_TP_FREE => {
                 if (self.limit == 0 or m[1] == 0) return error.DistBadMessage;
                 const gen: u32 = @bitCast(m[1]);
@@ -2925,6 +3040,43 @@ const TensorWorker = struct {
             OP_PLUGIN_TP => try self.single(m, body),
             else => return error.DistBadMessage,
         }
+    }
+
+    fn draft(self: *TensorWorker, m: Msg, body: []const i32) !void {
+        const xfm = self.xfm orelse return error.DistBadMessage;
+        const gen: u32 = @bitCast(m[1]);
+        const st = self.states.getPtr(gen) orelse return error.DistBadMessage;
+        if (st.pos != @as(u32, @bitCast(m[2]))) return error.DistPeerDiverged;
+        // The round reads its start off the cache, which a model that owns its state never appended to.
+        st.kv.step = st.pos;
+        self.draft_ctx = .{ .cache = &st.kv, .moe_seq_offset = &st.pos, .ssm_entries = st.ssm, .capture_hidden = null, .vision_embeddings = null, .plugin_slot = gen };
+        const copy_at = 3 + @as(usize, @intCast(m[5]));
+        const ms_at = copy_at + @as(usize, @intCast(m[6]));
+        const t1: u32 = @bitCast(m[3]);
+        const ask: plugin_driver.RoundAsk = .{
+            .cap = @intCast(m[4]),
+            .stops = @ptrCast(body[3..copy_at]),
+            .copy = @ptrCast(body[copy_at..ms_at]),
+            .round_ms = @ptrCast(body[ms_at..]),
+            .law = .{ .temperature = @bitCast(body[0]), .seed = @bitCast(body[1..3].*) },
+        };
+        try plugin_settle.activate(xfm, &self.draft_ctx);
+        if (m[0] == OP_PLUGIN_TP_DRAFT) {
+            self.open = .{ .round = try plugin_driver.nativeRound(xfm, &self.draft_ctx, t1, ask), .split = false };
+            return;
+        }
+        const v = try plugin_driver.nativeVerify(xfm, &self.draft_ctx, t1, ask);
+        defer v.free();
+        try v.eval();
+        self.open = .{ .round = v.round, .split = true };
+    }
+
+    fn commit(self: *TensorWorker, m: Msg) !void {
+        const o = self.open orelse return error.DistBadMessage;
+        const kept: u32 = if (o.split) @bitCast(m[1]) else o.round.accepted;
+        if (kept >= o.round.n or !std.mem.eql(i32, &m, &commitMsg(&o.round, kept))) return error.DistPeerDiverged;
+        if (o.split) _ = try plugin_driver.nativeFinish(self.xfm.?, &self.draft_ctx, kept);
+        self.open = null;
     }
 
     fn single(self: *TensorWorker, m: Msg, body: []const i32) !void {
@@ -3081,7 +3233,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
     var active: usize = 0;
     _ = mlx.mlx_get_active_memory(&active);
     const capable = pl.tensor_slots == 0 and plugin_driver.tensorPrefixCapable(&xfm);
-    try sendMsg(link, .{ MAGIC, 0, mib(active), 0, @intFromBool(capable), 0, 0, 0 }, 0);
+    try sendMsg(link, readyMsg(active, capable, draftWord(&xfm)), 0);
     log.info("[dist] worker rank {d} ready ({d} MiB resident, tensor 1/{d})\n", .{ link.rank, active >> 20, link.size });
 
     var prefix: tensor_prefix.Worker = .{ .xfm = &xfm, .allocator = allocator };
@@ -3094,6 +3246,7 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
         .base = .{ .kv = &xfm.cache, .ssm = xfm.ssm_entries orelse &.{} },
         .limit = pl.tensor_slots,
         .prefix = if (capable) &prefix else null,
+        .xfm = &xfm,
     };
     defer worker.deinit();
     var forwards: u64 = 0;
@@ -4837,25 +4990,53 @@ test "dist: prefill overlap follows rank zero's tensor pair plan" {
     }
 }
 
+/// A tensor worker on rank zero's own thread, for tests: it runs each message as rank zero sends it.
+pub const TensorLoopback = struct {
+    worker: TensorWorker,
+    msg: Msg = undefined,
+
+    const vt: wire.Link.VTable = .{ .send_op = send, .send_now = body, .recv_op = undefined, .recv_now = undefined };
+
+    /// Serves `xfm` as rank one of a pair and returns rank zero's peer, the worker's READY taken.
+    pub fn open(self: *TensorLoopback, xfm: *Transformer, slots: u32) Peer {
+        self.* = .{ .worker = .{ .allocator = std.testing.allocator, .config = &xfm.config, .bound = xfm.plugin.?, .s = xfm.s, .base = .{ .kv = &xfm.cache }, .limit = slots, .xfm = xfm } };
+        var p: Peer = .{ .mode = .tensor, .link = .{ .group = undefined, .rank = 0, .size = 2 }, .model = "", .split = null, .ready = true, .tensor_slots = slots, .split_link = self.link() };
+        p.remotes[1].takeReady(readyMsg(0, false, draftWord(xfm)));
+        return p;
+    }
+
+    pub fn close(self: *TensorLoopback) void {
+        self.worker.deinit();
+    }
+
+    fn link(self: *TensorLoopback) wire.Link {
+        return .{ .vt = &vt, .ctx = self, .rank = 0, .size = 2 };
+    }
+
+    fn get(ctx: *const anyopaque) *TensorLoopback {
+        return @ptrCast(@alignCast(@constCast(ctx)));
+    }
+
+    fn send(ctx: *const anyopaque, m: Msg, _: u32) !void {
+        const self = get(ctx);
+        self.msg = m;
+        if (try self.worker.payloadLen(m) == 0) try self.worker.handle(m, &.{});
+    }
+
+    fn body(ctx: *const anyopaque, a: mlx.mlx_array, _: u32) !void {
+        const self = get(ctx);
+        try self.worker.handle(self.msg, mlx.mlx_array_data_int32(a).?[0..mlx.mlx_array_size(a)]);
+    }
+};
+
 test "dist: plugin tensor batch preserves slot order and frees each generation before reuse" {
     const settle = @import("../plugin/settle.zig");
     const Fixture = struct {
-        worker: TensorWorker,
-        msg: Msg = undefined,
+        loop: TensorLoopback,
         batches: usize = 0,
         freed: usize = 0,
-        const vt: wire.Link.VTable = .{ .send_op = send, .send_now = body, .recv_op = undefined, .recv_now = undefined };
         fn get(ctx: *const anyopaque) *@This() {
             return @ptrCast(@alignCast(@constCast(ctx)));
-        }
-        fn send(ctx: *const anyopaque, m: Msg, _: u32) !void {
-            const f = get(ctx);
-            f.msg = m;
-            if (try f.worker.payloadLen(m) == 0) try f.worker.handle(m, &.{});
-        }
-        fn body(ctx: *const anyopaque, a: mlx.mlx_array, _: u32) !void {
-            const f = get(ctx);
-            try f.worker.handle(f.msg, mlx.mlx_array_data_int32(a).?[0..mlx.mlx_array_size(a)]);
         }
         fn release(ctx: *anyopaque, _: u32) callconv(.c) void {
             get(ctx).freed += 1;
@@ -4868,7 +5049,8 @@ test "dist: plugin tensor batch preserves slot order and frees each generation b
                     !std.mem.eql(u32, f.tokens.slice(), &.{ 9, 7, 8 })) return .refuse(.failed, "wrong row order");
                 for (f.slots.slice(), f.caches.slice()) |id, h| {
                     const slot: *cache_ops.Slot = @ptrCast(@alignCast(h.?));
-                    if (slot.kv != get(ctx).worker.base.kv and slot.kv != &get(ctx).worker.states.getPtr(id).?.kv) return .refuse(.failed, "wrong cache");
+                    const worker = &get(ctx).loop.worker;
+                    if (slot.kv != worker.base.kv and slot.kv != &worker.states.getPtr(id).?.kv) return .refuse(.failed, "wrong cache");
                 }
                 get(ctx).batches += 1;
             }
@@ -4894,11 +5076,11 @@ test "dist: plugin tensor batch preserves slot order and frees each generation b
     _ = try received.takeIdMsg(sent.idMsg(7));
     var ssm: [1]SSMCacheEntry = undefined;
     var fixture: Fixture = undefined;
-    var host_peer: Peer = .{ .mode = .tensor, .link = undefined, .model = "", .split = null, .ready = true, .tensor_slots = sent.tensor_slots, .split_link = .{ .vt = &Fixture.vt, .ctx = &fixture, .rank = 0, .size = 2 } };
+    var host_peer: Peer = .{ .mode = .tensor, .link = undefined, .model = "", .split = null, .ready = true, .tensor_slots = sent.tensor_slots, .split_link = fixture.loop.link() };
     var bound: plugin_driver.Bound = .{ .table = &table, .model = &fixture, .dist_peer = &host_peer };
     xfm.plugin = &bound;
-    fixture = .{ .worker = .{ .allocator = std.testing.allocator, .config = &xfm.config, .bound = &bound, .s = xfm.s, .base = .{ .kv = &kv, .ssm = &ssm }, .limit = received.tensor_slots } };
-    defer fixture.worker.deinit();
+    fixture = .{ .loop = .{ .worker = .{ .allocator = std.testing.allocator, .config = &xfm.config, .bound = &bound, .s = xfm.s, .base = .{ .kv = &kv, .ssm = &ssm }, .limit = received.tensor_slots } } };
+    defer fixture.loop.worker.deinit();
     try broadcastPluginTpStep(&host_peer, &.{ .mode = .prefill, .rows = 1, .tokens = .of(&.{5}), .slots = .of(&.{ForwardCtx.shell_slot}), .positions = .of(&.{0}) });
     var ctx: [3]ForwardCtx = @splat(.{ .cache = &kv, .moe_seq_offset = undefined, .capture_hidden = null, .vision_embeddings = null, .ssm_entries = null });
     for (0..16) |cycle| {
@@ -4907,7 +5089,7 @@ test "dist: plugin tensor batch preserves slot order and frees each generation b
             const tokens = ([_]u32{ 5, 6, 7 })[i..];
             try broadcastPluginTpStep(&host_peer, &.{ .mode = if (i == 2) .decode else .prefill, .prefill = true, .rows = @intCast(tokens.len), .tokens = .of(tokens), .slots = .of(&.{id}), .positions = .of(&.{0}) });
         }
-        try std.testing.expectEqual(3, fixture.worker.states.count());
+        try std.testing.expectEqual(3, fixture.loop.worker.states.count());
         if (cycle == 0) {
             const order = [_]*ForwardCtx{ &ctx[2], &ctx[0], &ctx[1] };
             var hidden: ?[]mlx.mlx_array = null;
@@ -4921,11 +5103,11 @@ test "dist: plugin tensor batch preserves slot order and frees each generation b
             try std.testing.expectEqual(2, fixture.batches);
         }
         for (&ctx) |*c| settle.release(&xfm, c);
-        try std.testing.expectEqual(0, fixture.worker.states.count());
+        try std.testing.expectEqual(0, fixture.loop.worker.states.count());
         try std.testing.expectEqual(0, bound.tensor_live);
     }
     try std.testing.expectEqual(2 + 16 * 3 * 2, fixture.freed);
-    try std.testing.expectError(error.DistBadMessage, fixture.worker.state(1, 0));
+    try std.testing.expectError(error.DistBadMessage, fixture.loop.worker.state(1, 0));
 }
 
 test "dist: plugin tensor batch refuses layer capture before rank one waits in a sum" {

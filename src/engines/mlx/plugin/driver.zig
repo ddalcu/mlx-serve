@@ -7,6 +7,7 @@ const std = @import("std");
 const abi = @import("../../../abi/plugin.zig");
 const quant_abi = @import("../../../abi/quant.zig");
 const mlx = @import("../../../mlx/ffi.zig");
+const evalMany = @import("../../../mlx/ops.zig").evalMany;
 const log = @import("../../../sdk/util/log.zig");
 const model = @import("../../../sdk/config/model.zig");
 const served = @import("served.zig");
@@ -82,6 +83,8 @@ pub const Bound = struct {
     tensor_live: u32 = 0,
     /// Rank 0's handle on its workers (`ModelTable.dist`), null when standalone or on a worker.
     dist_peer: ?*distributed.Peer = null,
+    /// Every rank of the tensor group loaded the same native drafter (`Caps.tensor_native_drafter`).
+    tensor_drafts: bool = false,
 
     /// True while `slot`'s plugin GPU state is retained in `seqs` for `adoptFor`.
     pub fn isRetainedSlot(b: *const Bound, slot: u32) bool {
@@ -1246,12 +1249,15 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
             if (distributed.peer()) |p| (if (p.mode == .pipeline) p else null) else null
         else
             null;
+    // Whether the group drafts is settled here: the drafter's setup and the first request read it before any forward.
+    if (tp_peer) |p| if (caps.tensor_native_drafter and !p.ready) try p.awaitReady();
     const bound = try a.create(Bound);
     errdefer a.destroy(bound);
-    bound.* = .{ .table = b.table, .model = m, .drafters = caps.dflash_capture and trunk, .trunk = trunk, .dist_peer = dist_peer };
+    bound.* = .{ .table = b.table, .model = m, .drafters = caps.dflash_capture and trunk, .trunk = trunk };
     bind(bound, &b.parsed);
     xfm.plugin = bound;
     errdefer xfm.plugin = null;
+    if (dist_peer) |p| joinGroup(&xfm, p);
     if (tp_peer) |p| {
         p.mirror_prefix = false;
         if (p.tensor_slots == 0 and tensorPrefixCapable(&xfm)) {
@@ -1261,6 +1267,13 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     }
     log.info("[plugin] {s} serves {s} ({d} layers)\n", .{ b.table.name.slice(), config.model_type, config.num_hidden_layers });
     return xfm;
+}
+
+/// Rank zero's load joins `p`'s workers, whose READY says what each drafts with.
+pub fn joinGroup(xfm: *const Transformer, p: *distributed.Peer) void {
+    const b = xfm.plugin.?;
+    b.tensor_drafts = p.draftsAlike(distributed.draftWord(xfm));
+    b.dist_peer = p;
 }
 
 /// Pooled embedding rows through the plugin's projection head (`EmbedHooks.project`), f32; a new reference.
@@ -1872,14 +1885,26 @@ pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_i
     for (results[0..n], 0..) |r, k| logits_out[k] = r;
 }
 
-/// The served model's own block drafter (`SpecHooks.native_drafter`), null without one.
+/// Rank zero's peer when this model's rounds run on every rank of a tensor group.
+fn boundPeer(b: *const Bound) ?*distributed.Peer {
+    const p = b.dist_peer orelse return null;
+    return if (p.mode == .tensor) p else null;
+}
+
+/// The served model's own block drafter (`SpecHooks.native_drafter`), null without one, or where a rank of its tensor
+/// group does not draft alike.
 pub fn nativeDrafter(xfm: *const Transformer) ?*const abi.NativeDrafter {
     const b = xfm.plugin orelse return null;
-    if (b.dist_peer) |p| if (p.tensor_slots != 0) return null;
+    if (boundPeer(b) != null and !b.tensor_drafts) return null;
     const spec = b.table.spec orelse return null;
     if (spec.size < @offsetOf(abi.SpecHooks, "native_drafter") + @sizeOf(?*const abi.NativeDrafter)) return null;
-    if (spec.native_drafter != null and tensorAux(xfm)) return null;
     return spec.native_drafter;
+}
+
+/// Whether the native drafter runs on every rank of a tensor group.
+pub fn tensorDrafts(xfm: *const Transformer) bool {
+    const b = xfm.plugin orelse return false;
+    return boundPeer(b) != null and nativeDrafter(xfm) != null;
 }
 
 /// Tells the served model its load is ready (`ModelTable.ready`): after the load's own requests, before it serves.
@@ -1928,6 +1953,7 @@ pub fn nativeEveryRound(xfm: *const Transformer) bool {
 /// `ctx.cache.step` and `ctx.moe_seq_offset` move to the round's position.
 pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) !abi.Round {
     const b = xfm.plugin.?;
+    const peer = boundPeer(b);
     if (ctx.ablation != null) try roundServes(xfm, b, ctx);
     const nd = nativeDrafter(xfm).?;
     const tokens = [_]u32{t1};
@@ -1957,6 +1983,8 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
         .settles_round = true,
     };
     var out: abi.ForwardOut = .{};
+    if (peer) |p| try distributed.broadcastPluginTpDraft(p, &f);
+    errdefer if (peer) |p| p.breakTensorLink();
     intree.enter(ctx);
     const v = nd.step(b.model, &f, &out);
     intree.leave();
@@ -1966,6 +1994,7 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
     }
     if (out.round.n == 0 or out.round.n > abi.max_round_tokens) return error.PluginForwardFailed;
     try settleNativeRound(xfm, ctx, pos[0], out.round.n, out.round.position);
+    if (peer) |p| try distributed.broadcastPluginTpCommit(p, &out.round, out.round.accepted);
     return out.round;
 }
 
@@ -2000,7 +2029,8 @@ pub fn noteSequenceWith(xfm: *Transformer, slot: u32, prompt: []const u32, gener
     b.clock += 1;
     q.slot = slot;
     q.at = b.clock;
-    q.retained = retain_slot;
+    // The workers free the generation with its request, so rank zero keeps no state to adopt.
+    q.retained = retain_slot and boundPeer(b) == null;
 }
 
 /// A recorded slot and the positions its sequence shares with a prompt. `tail`: the record past them (a repeated
@@ -2069,7 +2099,20 @@ pub fn nativeSplit(xfm: *const Transformer) bool {
 }
 
 /// `law`: the drafts' law `[drafts, vocab]` f32 when the drafter drew them (`ForwardOut.draft_probs`), else unset.
-pub const Verified = struct { round: abi.Round, logits: Array, law: Array = .{} };
+pub const Verified = struct {
+    round: abi.Round,
+    logits: Array,
+    law: Array = .{},
+
+    pub fn eval(v: Verified) !void {
+        try evalMany((&[_]Array{ v.logits, v.law })[0..if (v.law.ctx != null) 2 else 1]);
+    }
+
+    pub fn free(v: Verified) void {
+        _ = mlx.mlx_array_free(v.logits);
+        if (v.law.ctx != null) _ = mlx.mlx_array_free(v.law);
+    }
+};
 
 /// A sampled round's drafter law: drafts drawn at `temperature`, keyed by `seed` (`Forward.draft_temperature`).
 pub const DraftLaw = struct { temperature: f32, seed: u64 };
@@ -2078,6 +2121,7 @@ pub const DraftLaw = struct { temperature: f32, seed: u64 };
 /// verify left open until `nativeFinish`. The caller frees `logits` and `law`.
 pub fn nativeVerify(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) !Verified {
     const b = xfm.plugin.?;
+    const peer = boundPeer(b);
     if (ctx.ablation != null) try roundServes(xfm, b, ctx);
     const nd = nativeDrafter(xfm).?;
     const tokens = [_]u32{t1};
@@ -2110,6 +2154,8 @@ pub fn nativeVerify(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk)
         .settles_round = true,
     };
     var out: abi.ForwardOut = .{};
+    if (peer) |p| try distributed.broadcastPluginTpDraft(p, &f);
+    errdefer if (peer) |p| p.breakTensorLink();
     intree.enter(ctx);
     const v = nd.verify.?(b.model, &f, &out);
     intree.leave();
@@ -2122,7 +2168,14 @@ pub fn nativeVerify(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk)
         freeOut(&out, &.{});
         return error.PluginForwardFailed;
     }
-    return .{ .round = out.round, .logits = .{ .ctx = out.logits.ctx }, .law = .{ .ctx = out.draft_probs.ctx } };
+    const verified: Verified = .{ .round = out.round, .logits = .{ .ctx = out.logits.ctx }, .law = .{ .ctx = out.draft_probs.ctx } };
+    if (peer) |p| {
+        errdefer verified.free();
+        // The accept can give up before it reads these, and a finish must meet no open collective.
+        try verified.eval();
+        p.verified = out.round;
+    }
+    return verified;
 }
 
 /// The second half (`NativeDrafter.finish`): keeps `accepted` drafts; the caches settle from the verify's start.
@@ -2130,6 +2183,9 @@ pub fn nativeFinish(xfm: *Transformer, ctx: *ForwardCtx, accepted: u32) !u64 {
     const b = xfm.plugin.?;
     const nd = nativeDrafter(xfm).?;
     var out: abi.ForwardOut = .{};
+    const peer = boundPeer(b);
+    if (peer) |p| try distributed.broadcastPluginTpCommit(p, &p.verified, accepted);
+    errdefer if (peer) |p| p.breakTensorLink();
     const v = nd.finish.?(b.model, accepted, &out);
     if (!v.isOk()) {
         log.err("[plugin] {s}: draft finish failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
@@ -2154,8 +2210,10 @@ pub fn nativeDefaultTypical(xfm: *const Transformer) ?@import("../../../sdk/spec
 }
 
 /// Whether the served drafter supports fused single-call draft+verify+accept+commit (`NativeDrafter.step_group`).
+/// A tensor group drafts one request a round, through `step` or `verify` and `finish`.
 pub fn nativeStepGroupAvail(xfm: *const Transformer) bool {
     const nd = nativeDrafter(xfm) orelse return false;
+    if (tensorPeer(xfm) != null) return false;
     return nd.size >= @offsetOf(abi.NativeDrafter, "step_group") + @sizeOf(@FieldType(abi.NativeDrafter, "step_group")) and nd.step_group != null;
 }
 
@@ -2230,6 +2288,7 @@ pub const max_native_group = 64;
 /// load: a drafter whose group carries one slot (`group_width` 1: a load whose module batches no verify) runs solo rounds.
 pub fn nativeGroups(xfm: *const Transformer) bool {
     const nd = nativeDrafter(xfm) orelse return false;
+    if (tensorPeer(xfm) != null) return false;
     return nd.verify_group != null and nd.finish_group != null and nativeGroupWidth(xfm) > 1;
 }
 
@@ -2979,6 +3038,8 @@ test "tensor prefix requires worker agreement before binding" {
     ctx.plugin_slot = 1;
     try std.testing.expect(resumePrompt(&x, &ctx, &fake.ids, null) == null);
     try std.testing.expect(nativeDrafter(&x) == null);
+    bound.tensor_drafts = true;
+    try std.testing.expect(nativeDrafter(&x) != null);
     peer.remotes[2].prefix_capable = true;
     peer.mirror_prefix = peer.workersSupportPrefix();
     try std.testing.expect(cache.HotPrefixCache.shouldUseInstance(&x.config, false, &x));
