@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # bash tests/test_tensor_prefix.sh http://127.0.0.1:11234 [model] [batched]
-# Running --dist tensor group with an AuxHooks plugin, RAM enabled and --prefix-cache-entries >= 2.
+# Running --dist tensor group with an AuxHooks plugin or a model whose caches the host keeps (llama, qwen3, nemochonk
+# without its MTP head), RAM enabled and --prefix-cache-entries >= 2. The host's own hooks keep a prompt up to 31 tokens
+# before its end.
 # `batched` for a plugin with batched slots (server with --metrics): the restored prompt must also share a step with
 # another request.
 set -euo pipefail
@@ -30,7 +32,7 @@ for pass in cold warm; do
             cold[$i]=$result
         else
             jq -e --argjson first "${cold[$i]}" '
-                .cached == .prompt - 1 and . == ($first | .cached = .prompt - 1)' <<<"$result" >/dev/null
+                .cached > 0 and .cached >= .prompt - 31 and (.cached as $c | . == ($first | .cached = $c))' <<<"$result" >/dev/null
         fi
     done
 done
@@ -46,7 +48,7 @@ beside=$(cat <&3)
 echo "beside $beside"
 echo "warm 0 $warm"
 jq -e '.cached == 0 and .count > 0' <<<"$beside" >/dev/null
-jq -e --argjson first "${cold[0]}" '.cached == .prompt - 1 and (.text | startswith($first.tokens[0]))' <<<"$warm" >/dev/null
+jq -e --argjson first "${cold[0]}" '.cached > 0 and .cached >= .prompt - 31 and (.text | startswith($first.tokens[0]))' <<<"$warm" >/dev/null
 if [[ ${3:-} == batched ]] && ! grep -qx '[2-9]' "$peak"; then
     [[ -s $peak ]] && echo "FAIL: no step held both requests" || echo "FAIL: no /metrics: start the server with --metrics"
     exit 1
