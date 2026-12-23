@@ -552,8 +552,8 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     if (two_time != null and e.lora_n > 0) return bad("'lora_paths' targets the base model's blocks — a two-time pack has dropped and factored some of them");
     if (turbo and dir.fileBytes("turbo_lora.safetensors") == 0) return bad("this pack has no turbo_lora.safetensors — download minimax_h3_turbo_4step_ema_ckpt850.safetensors from hf.co/larryvrh/MiniMax-H3-Turbo-Lora (Apache-2.0) into the model folder as turbo_lora.safetensors");
 
-    const width = u32Field(&b, "width", h3.geometry.DEFAULT_SIDE);
-    const height = u32Field(&b, "height", h3.geometry.DEFAULT_SIDE);
+    const width = u32Field(&b, "width", h3.geometry.DEFAULT_CANVAS.w);
+    const height = u32Field(&b, "height", h3.geometry.DEFAULT_CANVAS.h);
     const steps = if (e.realita)
         stepsIn(&b, 4, 2, 4) orelse return bad("Realita supports 2, 3 or 4 steps (default 4)")
     else if (e.pdd) |p| blk: {
@@ -997,6 +997,15 @@ fn fixtureVaeEncoder(vae: *sdk.tensors.Tensors) !void {
 // ── tests ──
 
 const testing = std.testing;
+
+test "minimax_h3 plugin: a request that names no canvas runs the pack's trained canvas, not a toy one" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack.open(arena.allocator());
+    defer pack.close();
+    const got = (try pack.run("{\"prompt\":\"a red ball rolls\",\"num_frames\":5,\"steps\":2,\"seed\":3,\"fast\":false}")).ok;
+    try testing.expect(std.mem.startsWith(u8, got, "\"frames\":5,\"height\":768,\"width\":1344,"));
+}
 
 test "minimax_h3 plugin: a seeded clip on the tiny pack is deterministic JSON members; bad fields are refused by name" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
