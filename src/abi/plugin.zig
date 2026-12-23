@@ -185,7 +185,10 @@ pub const Caps = packed struct(u64) {
     /// Take a prompt step's encoded media rows on every tensor rank (see `DistHooks`). Without it the host refuses media
     /// for a `ModelTable.dist` plugin on a tensor group.
     tensor_media: bool = false,
-    _: u22 = 0,
+    /// With `ablation`: the plugin reads `Ablation.rows`, `reads` and `sites`. Without it the host refuses a profile that
+    /// has layers or names its writes.
+    ablation_layers: bool = false,
+    _: u21 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -913,16 +916,31 @@ pub const Forward = extern struct {
 
 /// Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i]` times the component along its
 /// unit direction from everything it writes to the residual stream (the embedding and each sublayer's output), so
-/// `y <- y - s (y . r) r`. The arrays are the host's, valid for the call.
+/// `y <- y - s (y . r) r`; a layered table gives each layer its own write `r` and read `q`. The arrays are the host's,
+/// valid for the call.
 pub const Ablation = extern struct {
     size: u32 = @sizeOf(Ablation),
-    /// Unit directions `[slots, hidden]` f32, one row per `Forward.slots` entry.
+    /// Unit directions `[slots, hidden]` f32, one row per `Forward.slots` entry, or `[slots, R, hidden]` as given with
+    /// `rows`.
     directions: Array = .{},
     /// One per slot, in [0, 1]; 0 = that slot is not ablated.
     strengths: Span(f32) = .{},
     /// One per slot: the profile's identity with the strength folded in (equal keys ablate identically); 0 = none.
     keys: Span(u64) = .{},
+    /// Layered tables: one per slot, the rows of `directions` (`[slots, R, hidden]`) it uses, row 0 the embedding and
+    /// row `l + 1` layer `l`'s writes (a layer past them is not ablated); 0 = its row 0 for every write. A layered
+    /// row is used as given (its norm scales that layer); empty = the `[slots, hidden]` table of unit rows.
+    rows: Span(u32) = .{},
+    /// With `rows`: the unit read directions, the shape of `directions`, so a write loses `s (y . q) r`.
+    reads: Array = .{},
+    /// One per slot: the writes it ablates (`ablation_site_*` bits); empty or 0 = every write.
+    sites: Span(u8) = .{},
 };
+
+pub const ablation_site_embed: u8 = 1;
+pub const ablation_site_attn: u8 = 2;
+pub const ablation_site_ffn: u8 = 4;
+pub const ablation_site_engram: u8 = 8;
 
 /// The engine's calls a forward makes at a layer's projections: each returns true with new references in its outputs
 /// when it computed them from input `x` (`[1, rows, hidden]`), false to leave them to the model.
@@ -1658,7 +1676,8 @@ test "abi plugin: an older plugin's caps word ends at tensor_batched, and reads 
 }
 
 test "abi plugin: an older plugin's caps word ends at dflash_flat_verify, and reads tensor_media unset" {
-    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_media") + 1, @bitOffsetOf(Caps, "_"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_media") + 1, @bitOffsetOf(Caps, "ablation_layers"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "ablation_layers") + 1, @bitOffsetOf(Caps, "_"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_media")) - 1);
     try testing.expect(older.dflash_flat_verify and !older.tensor_media);
 }
