@@ -373,6 +373,10 @@ fn handleResponsesInner(
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", msg, 400);
         return;
     }
+    if (ablation.forModelSetting(stream, lm)) |r| {
+        try sendErrorResponse(allocator, stream, r.status, "server_error", r.msg, r.code);
+        return;
+    }
 
     // ── input (required) ──
     const input_val = root.get("input") orelse {
@@ -952,6 +956,7 @@ fn handleResponsesInner(
             .cache_group = stream.cache_group,
             .client = stream.client,
             .priority = stream.priority,
+            .ablation = stream.ablation,
             .mrope_pos = slot_mrope.pos,
             .mrope_total = slot_mrope.total,
             .mrope_delta = slot_mrope.delta,
