@@ -348,6 +348,8 @@ test "mxfp8 gemm: no worse than MLX's qqmm, and each fused step is its op chain 
         const res = try randn(&g, &.{ 1, l, 512 }, 6, .float32, 1);
         const t = try randn(&g, &.{512}, 7, .bfloat16, 1);
         try ops.expectBitEqual((try matmulAdd(&g, hq, got, &w2, res, t)).?, try g.add(res, try g.mul(t, o)));
+        const res16 = try g.astype(res, .bfloat16);
+        try ops.expectBitEqual((try matmulAdd(&g, hq, got, &w2, res16, t)).?, try g.astype(try g.add(try g.astype(res16, .float32), try g.mul(t, o)), .bfloat16));
         // 544 columns end inside a load of scales.
         var odd = try Weight.fromDense(try randn(&g, &.{ 512, 544 }, 4, .bfloat16, 0.03), s);
         defer odd.deinit();
@@ -376,6 +378,9 @@ test "mxfp8 ada norm: no worse than the modulated LayerNorm and RMSNorm chains" 
             };
             const chain = try mlxRows(&g, try g.astype(truth, .bfloat16), k);
             try expectNoWorse(&g, try dense(&g, got.q, got.scales), try dense(&g, chain.q, chain.scales), truth);
+            // A bf16 stream of the same width, after the f32 one.
+            const x16 = try g.astype(x, .bfloat16);
+            try expectRows((try adaNorm(&g, x16, norm, scale, shift)).?, (try adaNorm(&g, try g.astype(x16, .float32), norm, scale, shift)).?);
         }
     }
 }
