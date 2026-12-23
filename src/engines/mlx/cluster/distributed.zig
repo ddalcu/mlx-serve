@@ -22,6 +22,7 @@ const wire = @import("../../../sdk/util/wire.zig");
 const lan = @import("../../../host/lan/lan.zig");
 const dsv41_mod = @import("../../../plugins/deepseek_v41/deepseek_v41.zig");
 const abi = @import("../../../abi/plugin.zig");
+const max_strength = @import("../../../sdk/request/ablation.zig").max_strength;
 const cache_ops = @import("../kv/cache_ops.zig");
 const plugin_config = @import("../plugin/config.zig");
 const plugin_driver = @import("../plugin/driver.zig");
@@ -1932,11 +1933,11 @@ fn tpArmHeader(gen: u64, w: ?*const dsv41_mod.AblationWire) Msg {
 }
 
 /// A received `tpArmHeader`'s strength and key (its direction follows; null: none). Rank 0 sends no other flag and no
-/// strength outside [0, 1], so either is refused before the direction is received.
+/// strength outside [0, `max_strength`], so either is refused before the direction is received.
 fn tpArmScalars(m: Msg) !?dsv41_mod.AblationWire {
     if (m[3] == 0) return null;
     const strength: f32 = @bitCast(m[4]);
-    if (m[3] != 1 or !(strength >= 0 and strength <= 1)) return error.DistBadMessage;
+    if (m[3] != 1 or !(strength >= 0 and strength <= max_strength)) return error.DistBadMessage;
     const key_lo: u32 = @bitCast(m[5]);
     const key_hi: u32 = @bitCast(m[6]);
     return .{ .r = .{ .ctx = null }, .strength = strength, .key = @as(u64, key_hi) << 32 | key_lo };
@@ -2014,7 +2015,7 @@ test "dist: a lost worker ends a tensor pair at once, a pipeline pair at its nex
 }
 
 test "tensor arm header: what rank 0 sends reads back; a flag or a strength it cannot send is refused" {
-    const w: dsv41_mod.AblationWire = .{ .r = .{ .ctx = null }, .strength = 0.75, .key = (1 << 40) + 3 };
+    const w: dsv41_mod.AblationWire = .{ .r = .{ .ctx = null }, .strength = max_strength, .key = (1 << 40) + 3 };
     const m = tpArmHeader((1 << 33) + 5, &w);
     try std.testing.expectEqual(@as(u64, (1 << 33) + 5), joined(m[1], m[2]));
     const got = (try tpArmScalars(m)) orelse return error.TestExpectedArm;
@@ -2022,7 +2023,7 @@ test "tensor arm header: what rank 0 sends reads back; a flag or a strength it c
     try std.testing.expectEqual(w.strength, got.strength);
     try std.testing.expect(try tpArmScalars(tpArmHeader(7, null)) == null);
     const nan: i32 = @bitCast(std.math.nan(f32));
-    const over: i32 = @bitCast(@as(f32, 1.5));
+    const over: i32 = @bitCast(max_strength + 0.5);
     for ([_][2]i32{ .{ 3, 2 }, .{ 3, -1 }, .{ 4, nan }, .{ 4, over } }) |bad| {
         var b = m;
         b[@intCast(bad[0])] = bad[1];
