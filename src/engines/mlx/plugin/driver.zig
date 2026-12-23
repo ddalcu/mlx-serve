@@ -2366,8 +2366,10 @@ fn forwardEncoderBatch(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids
 }
 
 /// The prompt tokens a served model's own conversation state already holds (`CacheHooks.resume_prompt`), at most all
-/// but the last (a resumed prefill still forwards a token); null when the model keeps no such state.
-pub fn resumePrompt(xfm: *const Transformer, ctx: *ForwardCtx, prompt: []const u32, media: ?Array) ?u64 {
+/// but the last (a resumed prefill still forwards a token); null when the model keeps no such state. That state names
+/// no cache variant and only this call arms it for a later prompt, so a request under one never resumes or leaves rows.
+pub fn resumePrompt(xfm: *const Transformer, ctx: *ForwardCtx, variant: u64, prompt: []const u32, media: ?Array) ?u64 {
+    if (variant != 0) return null;
     const b = xfm.plugin orelse return null;
     // A worker starts each generation at zero, even if rank zero could resume locally.
     if (b.dist_peer) |p| if (p.tensor_slots != 0) return null;

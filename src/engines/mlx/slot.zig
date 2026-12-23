@@ -403,7 +403,7 @@ pub const Slot = struct {
             .prompt_logprobs = params.prompt_logprobs,
             .prompt_logprobs_buf = .empty,
             .skip_prefix_cache = params.prompt_logprobs,
-            .cache_variant = ablation_req.cacheVariant(params.ablation, params.adapter_id) ^ (if (params.glp) glp.cache_variant else 0) ^ params.cache_group,
+            .cache_variant = ablation_req.cacheVariant(params),
             .priority = params.priority,
         };
 

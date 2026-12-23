@@ -1217,7 +1217,8 @@ pub const CacheHooks = extern struct {
     /// Module-owned conversation state (`Caps.owns_decode_state`): called before slot `slot`'s prefill with the whole
     /// prompt and its media rows (empty = none); returns the prompt tokens the slot's state already holds, from which
     /// the engine prefills and which it reports as cached. 0 = none held: the plugin has reset that state for a cold
-    /// prefill.
+    /// prefill. Not called for a request under a cache variant (an isolated ablation, `+glp`, an adapter, a cache
+    /// group): its forward at position 0 starts the state.
     resume_prompt: ?*const fn (m: *anyopaque, slot: u32, prompt: Span(u32), media_rows: Array) callconv(.c) u64 = null,
     /// Bytes that module-owned state holds now (the cache budget's resident figures).
     state_bytes: ?*const fn (m: *anyopaque) callconv(.c) u64 = null,

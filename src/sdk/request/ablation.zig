@@ -1,6 +1,7 @@
 //! A request's directional ablation (`abi.Ablation`), resolved by the host from a profile the server loaded at launch.
 
 const std = @import("std");
+const glp = @import("../weights/glp.zig");
 
 pub const Request = struct {
     /// The profile's unit direction `[hidden]`, or with `rows` its write rows `[rows, hidden]` as given (a row's norm
@@ -42,16 +43,14 @@ pub const Field = struct { profile: []const u8, strength: f32 = 1, prefix: ?Pref
 
 pub const Parsed = union(enum) { ok: Field, bad: []const u8 };
 
-/// Whether a request reads and writes the state an unablated one leaves: no ablation, or a `shared` one.
-pub fn continuesPlain(ablation: ?Request) bool {
-    const a = ablation orelse return true;
-    return a.prefix == .shared;
-}
-
-/// The prefix-cache variant a request runs under: an isolated ablation's key, else its adapter's variant, the one a
-/// `shared` ablation joins. The engine keys a slot by it and a cache export looks it up.
-pub fn cacheVariant(ablation: ?Request, adapter_id: u64) u64 {
-    return if (continuesPlain(ablation)) adapter_id else ablation.?.key;
+/// The prefix-cache variant a request runs under: an isolated ablation's key, else its adapter's id (a `shared`
+/// ablation joins it), salted by `+glp` and the cache group; 0 = plain rows. `of` is the request as its holder has
+/// it (`SubmitParams`, `Conn`), so a slot and a cache export key by the same fields.
+pub fn cacheVariant(of: anytype) u64 {
+    const ablation: ?Request = of.ablation;
+    const isolated = if (ablation) |a| a.prefix == .isolated else false;
+    const own: u64 = if (isolated) ablation.?.key else of.adapter_id;
+    return own ^ (if (of.glp) glp.cache_variant else 0) ^ of.cache_group;
 }
 
 /// The bytes a slot under `ablation` holds beyond its prompt's bill, on each rank: its write and read tables (f32),
@@ -144,14 +143,19 @@ test "ablation bill: a slot bills its write and read tables twice; none bills no
     try std.testing.expectEqual(@as(u64, 2 * (12 + 12) * 4), billBytes(layered));
 }
 
-test "ablation cache variant: an isolated ablation keys the cache by its key, a shared one joins its adapter's" {
-    const dir = [_]f32{ 1, 0 };
-    try std.testing.expectEqual(@as(u64, 0), cacheVariant(null, 0));
-    try std.testing.expectEqual(@as(u64, 5), cacheVariant(null, 5));
-    try std.testing.expect(continuesPlain(null));
-    inline for (.{ .{ .isolated, 9, false }, .{ .shared, 5, true } }) |c| {
-        const r: Request = .{ .direction = &dir, .strength = 1, .key = 9, .prefix = c[0] };
-        try std.testing.expectEqual(@as(u64, c[1]), cacheVariant(r, 5));
-        try std.testing.expectEqual(c[2], continuesPlain(r));
+test "ablation cache variant: an isolated ablation's key or the adapter's id, salted by +glp and the cache group" {
+    const Holder = struct { ablation: ?Request = null, adapter_id: u64 = 0, glp: bool = false, cache_group: u64 = 0 };
+    const isolated: Request = .{ .direction = &.{ 1, 0 }, .strength = 1, .key = 9 };
+    var shared = isolated;
+    shared.prefix = .shared;
+    try std.testing.expectEqual(@as(u64, 0), cacheVariant(Holder{}));
+    try std.testing.expectEqual(@as(u64, 0), cacheVariant(Holder{ .ablation = shared }));
+    for ([_]?Request{ null, shared, isolated }, [_]u64{ 5, 5, 9 }) |ablation, own| {
+        var r: Holder = .{ .ablation = ablation, .adapter_id = 5 };
+        try std.testing.expectEqual(own, cacheVariant(r));
+        r.glp = true;
+        try std.testing.expectEqual(own ^ glp.cache_variant, cacheVariant(r));
+        r.cache_group = 77;
+        try std.testing.expectEqual(own ^ glp.cache_variant ^ 77, cacheVariant(&r));
     }
 }
