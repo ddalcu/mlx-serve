@@ -5104,7 +5104,7 @@ fn generateOne(
     };
     const codecs = req.resident orelse &local;
     const dec = try codecs.videoDecoder(paths.vae, req.geometry.vae, s);
-    const pixels = try vae_mod.decode(dec, zlat, req.fast_decode, allocator, s);
+    const pixels = try vae_mod.decode(dec, zlat, req.fast_decode, allocator, progress, s);
     errdefer _ = mlx.mlx_array_free(pixels);
     try mlx.check(mlx.mlx_array_eval(pixels));
     _ = mlx.mlx_clear_cache();

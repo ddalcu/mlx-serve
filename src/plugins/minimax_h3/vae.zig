@@ -36,6 +36,7 @@ const MfLinear = @import("../mage_flow/mage_flow.zig").MfLinear;
 const geometry = @import("geometry.zig");
 pub const DecCfg = geometry.DecCfg;
 const preview = @import("../../sdk/media/preview.zig");
+const Progress = @import("../../sdk/media/progress.zig").Progress;
 
 const Weights = model_mod.Weights;
 const S = mlx.mlx_stream;
@@ -944,8 +945,8 @@ pub fn decodeImage(dec: *const Decoder, z_norm: mlx.mlx_array, alloc: std.mem.Al
 }
 
 /// Full decode: normalized latents [1,24,T,H,W] -> pixels [1,3,frames,H*16,W*16]
-/// in [-1, 1].
-pub fn decode(dec: *const Decoder, z_norm: mlx.mlx_array, fast: bool, alloc: std.mem.Allocator, s: S) !mlx.mlx_array {
+/// in [-1, 1]. Polls `progress` after each temporal clip.
+pub fn decode(dec: *const Decoder, z_norm: mlx.mlx_array, fast: bool, alloc: std.mem.Allocator, progress: ?Progress, s: S) !mlx.mlx_array {
     const latent_t: u32 = @intCast(mlx.getShape(z_norm)[2]);
     var z = try decoderInput(dec, z_norm, s);
     defer _ = mlx.mlx_array_free(z);
@@ -1016,6 +1017,11 @@ pub fn decode(dec: *const Decoder, z_norm: mlx.mlx_array, fast: bool, alloc: std
                 try parts.append(alloc, o);
                 overlap = null;
             }
+        }
+        if (progress) |p| {
+            // MLX is lazy: an unevaluated clip would run after the loop, past every poll.
+            if (parts.getLastOrNull()) |part| try mlx.check(mlx.mlx_array_eval(part));
+            if (p.boundary()) return error.Cancelled;
         }
     }
     if (parts.items.len == 0) return error.EmptyDecode;
@@ -1137,7 +1143,7 @@ test "minimax h3 realita video: chunked decoder matches full H3 on the tiny pack
     var g = ops.Graph.init(a, s);
     defer g.deinit();
     const z = try g.reshape(try g.arange(0, 288, 1, .float32), &.{ 1, 24, 12, 1, 1 });
-    const full = try g.adopt(try decode(&dec, z, false, a, s));
+    const full = try g.adopt(try decode(&dec, z, false, a, null, s));
     const start = try g.sliceAxis(z, 2, 0, 5);
     try testing.expectError(error.BadVideoChunk, stream.push(&dec, start, true, a, s));
     try testing.expect(try stream.push(&dec, start, false, a, s) == null);
@@ -1152,7 +1158,7 @@ test "minimax h3 realita video: chunked decoder matches full H3 on the tiny pack
 
     // Regular H3 and a live stream use the same fast spatial layout.
     const wide = try g.adopt(try h3.randomNormal(&.{ 1, 24, 7, 1, 18 }, 91, .float32, s));
-    const clip = try g.adopt(try decode(&dec, wide, true, a, s));
+    const clip = try g.adopt(try decode(&dec, wide, true, a, null, s));
     stream.fast = true;
     try testing.expect(try stream.push(&dec, try g.sliceAxis(wide, 2, 0, 5), false, a, s) == null);
     const live = try g.adopt((try stream.push(&dec, try g.sliceAxis(wide, 2, 5, 7), true, a, s)).?);
@@ -1160,6 +1166,43 @@ test "minimax h3 realita video: chunked decoder matches full H3 on the tiny pack
     try ops.evalMany(&.{ clip, live });
     const values = mlx.mlx_array_size(clip);
     for (mlx.mlx_array_data_float32(clip).?[0..values], mlx.mlx_array_data_float32(live).?[0..values]) |x, y| try testing.expectApproxEqAbs(x, y, 1e-4);
+}
+
+test "minimax h3 video decode: a client that left stops it after the clip in hand" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try @import("../../sdk/testing/media_pack.zig").MediaPack(@import("plugin.zig")).open(a);
+    defer pack.close();
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path[0..try pack.tmp.dir.realPath(testing.io, &path)];
+    var w = try model_mod.loadWeightsSingleFile(a, try std.fs.path.join(a, &.{ dir, "video_vae.safetensors" }));
+    defer w.deinit();
+    const s = pack.stream;
+    var dec = try Decoder.load(a, &w, .{ .layers = 1, .heads = 2, .head_dim = 16 }, .float32, s);
+    defer dec.deinit();
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    const z = try g.reshape(try g.arange(0, 408, 1, .float32), &.{ 1, 24, 17, 1, 1 }); // three clips
+
+    const Client = struct {
+        polls: u32 = 0,
+        held: usize = 0,
+        fn emit(_: *anyopaque, _: []const u8, _: u32, _: u32) void {}
+        fn left(ptr: *anyopaque) bool {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.polls += 1;
+            _ = mlx.mlx_get_active_memory(&self.held);
+            return self.polls == 2;
+        }
+    };
+    var client: Client = .{};
+    var before: usize = 0;
+    try mlx.check(mlx.mlx_get_active_memory(&before));
+    try testing.expectError(error.Cancelled, decode(&dec, z, false, a, .{ .ctx = &client, .cb = Client.emit, .cancelled_cb = Client.left }, s));
+    try testing.expectEqual(2, client.polls);
+    // Two clips of 17 frames are real pixels by the second poll, not a graph still to run.
+    try testing.expect(client.held >= before + 2 * 17 * 3 * 16 * 16 * @sizeOf(f32));
 }
 
 test "minimax h3 realita video: emit 17 frames, blend five and flush the final tail" {
@@ -1370,7 +1413,7 @@ test "minimax h3 vae live: tiled decode seam energy stays at ambient level" {
     const z = mlx.mlx_array_new_data(buf.ptr, &zshape, 5, mlx.mlx_dtype.float32);
     defer _ = mlx.mlx_array_free(z);
 
-    const pixels = try decode(&dec, z, false, a, s);
+    const pixels = try decode(&dec, z, false, a, null, s);
     defer _ = mlx.mlx_array_free(pixels);
     const pf = try astype(pixels, mlx.mlx_dtype.float32, s);
     defer _ = mlx.mlx_array_free(pf);
@@ -2242,7 +2285,7 @@ test "minimax h3 vae live: encode->decode round trip preserves orientation" {
 
     const lat = try enc.encodeImage(img, 0, a, s);
     defer _ = mlx.mlx_array_free(lat);
-    const pixels = try decode(&dec, lat, false, a, s);
+    const pixels = try decode(&dec, lat, false, a, null, s);
     defer _ = mlx.mlx_array_free(pixels);
     const pf = try astype(pixels, mlx.mlx_dtype.float32, s);
     defer _ = mlx.mlx_array_free(pf);
@@ -2347,7 +2390,7 @@ test "minimax h3 vae live: the Latent2RGB preview resembles the decoded frame" {
     preview.latentSliceToRgb(ctrl_map, lat_host, lt, lh, lw, 0, ctrl);
 
     // What the user eventually gets: the same latent through the real decoder.
-    const pixels = try decode(&dec, lat, false, a, s);
+    const pixels = try decode(&dec, lat, false, a, null, s);
     defer _ = mlx.mlx_array_free(pixels);
     const pf = try astype(pixels, mlx.mlx_dtype.float32, s);
     defer _ = mlx.mlx_array_free(pf);

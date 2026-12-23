@@ -40,6 +40,7 @@ client that wants it bit-for-bit muxes it back over the output.
 - A resident DiT keeps its modulation weights. Realita projects its four-step reference schedule at its original width, then the additional clocks, before releasing those weights.
 - A Realita clean history pass excludes the motion prompt. Cache rotated keys only while their temporal positions remain fixed.
 - Check the vision tower in both portrait-size orders. MLX caches configuration defaults, including ones derived from a grid.
+- The video decode evaluates each clip before it polls: MLX is lazy, so a poll beside an unevaluated graph stops nothing.
 - Two reuse levers never stack: a forward after a step-cache skip recomputes attention (`attnBroadcastRefresh`).
 - The converted layouts BAKE OUT per-head interleaves; a sparse-attention pattern cannot be tuned into correctness.
 - A two-time DiT keys modulation rows by the PAIR (t, r): at step 0 video and audio share t = 0 but aim at different r.
