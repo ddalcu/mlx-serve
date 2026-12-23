@@ -269,7 +269,8 @@ pub const Generator = struct {
     dflash_copy_misses: u8 = 0,
     dflash_copy_silent: u8 = 0,
     /// Emitted tokens past the KV cache: the last one, when the budget ended on
-    /// a token the previous verify already decided. Commits key on the rest.
+    /// a token the previous verify already decided, or when a constrained row of a
+    /// batched tick sampled it (its next step forwards it). Commits key on the rest.
     unforwarded_tail: u32 = 0,
     /// A plain pipelined step forwards the stop token and one lookahead before it sees the stop,
     /// and recurrent state cannot be rewound: the state at the last two such steps, shared by
@@ -1093,6 +1094,12 @@ pub const Generator = struct {
     pub const nextChoiceStep = @import("step.zig").nextChoiceStep;
     pub const nextConstrained = @import("step.zig").nextConstrained;
     pub const nextConstrainedToken = @import("step.zig").nextConstrainedToken;
+    pub const constrainedMask = @import("step.zig").constrainedMask;
+    pub const acceptConstrained = @import("step.zig").acceptConstrained;
+    pub const constrainedRowLogits = @import("step.zig").constrainedRowLogits;
+    pub const commitConstrainedRow = @import("step.zig").commitConstrainedRow;
+    pub const drainConstrainedForBatch = @import("step.zig").drainConstrainedForBatch;
+    pub const forwardOwed = @import("step.zig").forwardOwed;
     pub const checkStop = @import("step.zig").checkStop;
     pub const startAsyncForward = @import("step.zig").startAsyncForward;
 
