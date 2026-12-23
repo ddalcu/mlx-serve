@@ -5,13 +5,14 @@
 //!
 //! The ablation lives on the state, not on the call: the engine runs a slot's DSpark rounds on the module between its
 //! forwards, and they ablate too. A state's `variant` names the ablation its rows were computed under, so no forward
-//! continues rows that another ablation (or none) wrote.
+//! continues rows that another ablation (or none) wrote; a `shared` ablation's rows count as plain (`variantOf`).
 
 const std = @import("std");
 const builtin = @import("builtin");
 const abi = @import("../../abi/plugin.zig");
 const mlx = @import("../../mlx/ffi.zig");
 const dsv41 = @import("deepseek_v41.zig");
+pub const max_strength = @import("../../sdk/request/ablation.zig").max_strength;
 
 const A = mlx.mlx_array;
 const S = mlx.mlx_stream;
@@ -25,23 +26,25 @@ pub const Refusal = error{ AblationStrength, AblationSlots };
 pub const supported = @hasField(abi.Forward, "ablation");
 
 /// One slot's ablation as the forward hands it: the directions table `[slots, hidden]` f32, the slot's row of it, its
-/// strength and the host's key (equal keys ablate identically; 0 = none given).
-pub const Spec = struct { directions: abi.Array, row: usize = 0, strength: f32, key: u64 = 0 };
+/// strength, the host's key (equal keys ablate identically; 0 = none given) and whether it shares the unablated requests'
+/// cache (`abi.Ablation.shared`).
+pub const Spec = struct { directions: abi.Array, row: usize = 0, strength: f32, key: u64 = 0, shared: bool = false };
 
 /// Slot `k`'s ablation, or null: a host whose `Forward` ends before `ablation`, a forward without one, or a strength of
-/// 0 (that slot runs plain). A table without one strength per slot, or with a strength outside [0, 1], refuses whichever
-/// slot asks, so a batch refuses whole.
+/// 0 (that slot runs plain). A table without one strength per slot, or with a strength outside [0, `max_strength`],
+/// refuses whichever slot asks, so a batch refuses whole.
 pub fn ofSlot(f: *const abi.Forward, k: usize) Refusal!?Spec {
     if (comptime !supported) return null else {
         if (f.size < @offsetOf(abi.Forward, "ablation") + @sizeOf(?*const abi.Ablation)) return null;
         const a = f.ablation orelse return null;
         const strengths = a.strengths.slice();
         if (strengths.len == 0 or strengths.len != f.slots.len or k >= strengths.len) return error.AblationSlots;
-        for (strengths) |v| if (!(v >= 0 and v <= 1)) return error.AblationStrength;
+        for (strengths) |v| if (!(v >= 0 and v <= max_strength)) return error.AblationStrength;
         const strength = strengths[k];
         if (strength == 0) return null;
         const keyed = a.size >= @offsetOf(abi.Ablation, "keys") + @sizeOf(abi.Span(u64)) and a.keys.len == strengths.len;
-        return .{ .directions = a.directions, .row = k, .strength = strength, .key = if (keyed) a.keys.slice()[k] else 0 };
+        const shares = a.size >= @offsetOf(abi.Ablation, "shared") + @sizeOf(abi.Span(u8)) and a.shared.len == strengths.len;
+        return .{ .directions = a.directions, .row = k, .strength = strength, .key = if (keyed) a.keys.slice()[k] else 0, .shared = shares and a.shared.slice()[k] != 0 };
     }
 }
 
@@ -146,9 +149,11 @@ pub fn same(a: ?Ablation, b: ?Ablation) bool {
 /// may hand out (`abi.Ablation.keys` reserves only 0), so any magic value would sit inside the input domain.
 pub const Variant = union(enum) { none, unkeyed, keyed: u64 };
 
-/// The variant a forward under `a` computes its state's rows in (`State.variant`).
+/// The variant a forward under `a` computes its state's rows in (`State.variant`): plain for a shared ablation, as the
+/// host keys its cache entries.
 pub fn variantOf(a: ?Spec) Variant {
     const x = a orelse return .none;
+    if (x.shared) return .none;
     return if (x.key != 0) .{ .keyed = x.key } else .unkeyed;
 }
 

@@ -1398,12 +1398,13 @@ fn roundServes(xfm: *const Transformer, b: *Bound, ctx: *const ForwardCtx) !void
     }
 }
 
-/// What an ablated forward hands the plugin (`abi.Forward.ablation`): a direction row, strength and key per slot; a
-/// slot without one gets a zero row at strength 0.
+/// What an ablated forward hands the plugin (`abi.Forward.ablation`): a direction row, strength, key and cache
+/// share per slot; a slot without one gets a zero row at strength 0.
 const Ablated = struct {
     abl: abi.Ablation = .{},
     strengths: [MAX_BATCH_ROWS]f32 = undefined,
     keys: [MAX_BATCH_ROWS]u64 = undefined,
+    shared: [MAX_BATCH_ROWS]u8 = undefined,
 
     /// Null when no slot of the forward is ablated; else the table, valid until `deinit`.
     fn init(self: *Ablated, ctxs: []const *const ForwardCtx) !?*const abi.Ablation {
@@ -1421,12 +1422,14 @@ const Ablated = struct {
                 @memset(dst, 0);
                 self.strengths[i] = 0;
                 self.keys[i] = 0;
+                self.shared[i] = 0;
                 continue;
             };
             if (a.direction.len != hidden) return error.PluginForwardUnsupported;
             @memcpy(dst, a.direction);
             self.strengths[i] = a.strength;
             self.keys[i] = a.key;
+            self.shared[i] = @intFromBool(a.prefix == .shared);
         }
         const dirs = mlx.mlx_array_new_data(rows.ptr, &[_]c_int{ @intCast(n), @intCast(hidden) }, 2, .float32);
         if (dirs.ctx == null) return error.OutOfMemory;
@@ -1434,6 +1437,7 @@ const Ablated = struct {
             .directions = .{ .ctx = dirs.ctx },
             .strengths = .of(self.strengths[0..n]),
             .keys = .of(self.keys[0..n]),
+            .shared = .of(self.shared[0..n]),
         };
         return &self.abl;
     }
