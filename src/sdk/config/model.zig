@@ -4940,7 +4940,10 @@ pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
     const keep_f16 = config.actDtype() == .float16 or @import("../quant/outside.zig").claimsPack(io, allocator, model_dir);
     const plugin_dist = plugin_config.hasDist(config);
     const shard_experts = config.dist_shard != null and !plugin_dist and !config.modelopt and config.dist_span == null and config.dist_dsv41 == null;
-    var weights = try loadWeightsOpt(io, allocator, model_dir, .{ .vision = load_vision, .audio_tower = config.qwen_audio != null or config.pluginHears(), .keep_f16 = keep_f16, .skip = if (config.isQwen4() and config.embedded_ple_payload_bytes != null) qwen4_exp.embeddedTensorName else null, .keep_key = plugin_keep, .defer_qwen4_norms = config.isQwen4(), .dsv41 = config.isDsv41(), .nocache = pluginTensorNocache(config), .modelopt = config.modelopt, .shard_experts = shard_experts });
+    // Scope MTP skipping to non-ModelOpt Qwen4: other families load configured stages unconditionally, and ModelOpt
+    // packs can reload MTP expert banks independently of the safetensors key filter.
+    const skip_mtp = config.isQwen4() and config.mtp_override == false and !config.modelopt;
+    var weights = try loadWeightsOpt(io, allocator, model_dir, .{ .vision = load_vision, .audio_tower = config.qwen_audio != null or config.pluginHears(), .keep_f16 = keep_f16, .skip = if (config.isQwen4() and config.embedded_ple_payload_bytes != null) qwen4_exp.embeddedTensorName else null, .skip_mtp = skip_mtp, .keep_key = plugin_keep, .defer_qwen4_norms = config.isQwen4(), .dsv41 = config.isDsv41(), .nocache = pluginTensorNocache(config), .modelopt = config.modelopt, .shard_experts = shard_experts });
     errdefer weights.deinit();
     // Still lazy here, so the other ranks' tensors are dropped before any byte is read.
     // A `ModelTable.dist` plugin keeps global checkpoint layer names filtered by `keep_key`, without renumbering,
@@ -10494,4 +10497,49 @@ test "dist-cut --out loads only as the requested tensor rank without slicing twi
     try testing.expectEqualSlices(f32, &.{ 3, 4 }, (mlx.mlx_array_data_float32(arr) orelse return error.NoData)[0..2]);
     cfg.dist_shard.?.rank = 0;
     try testing.expectError(error.DistTensorPartMismatch, loadModelWeights(io, a, dst, &cfg, false));
+}
+
+test "loadModelWeights skips embedded MTP weights only for non-ModelOpt Qwen4 with mtp_override false" {
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+
+    const header = "{\"model.embed_tokens.weight\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"language_model.model.mtp.fc_hidden.weight\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[4,8]}}";
+    var shard_buf: [8 + header.len + 8]u8 = @splat(0);
+    std.mem.writeInt(u64, shard_buf[0..8], header.len, .little);
+    @memcpy(shard_buf[8..][0..header.len], header);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &shard_buf });
+    // Same index for every arm proves false skips opening the corrupt MTP-only shard while null/true attempt it.
+    try tmp.dir.writeFile(io, .{ .sub_path = "mtp-only.safetensors", .data = "NOT-SAFETENSORS" });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"model.embed_tokens.weight\":\"model.safetensors\",\"language_model.model.mtp.fc_hidden.weight\":\"model.safetensors\",\"mtp_norm.weight\":\"mtp-only.safetensors\"}}",
+    });
+
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+
+    var off_cfg = ModelConfig{ .model_type = "qwen4_exp", .qwen4_norm_convention = .folded, .mtp_override = false };
+    var w_off = try loadModelWeights(io, a, dir_path, &off_cfg, false);
+    defer w_off.deinit();
+    try testing.expect(w_off.get("model.embed_tokens.weight") != null);
+    try testing.expect(w_off.get("language_model.model.mtp.fc_hidden.weight") == null);
+    try testing.expect(w_off.get("mtp_norm.weight") == null);
+
+    // Null (DFlash2 fallback without --no-mtp) and explicit true both attempt to open the MTP-only shard.
+    for ([_]?bool{ null, true }) |ov| {
+        var cfg = ModelConfig{ .model_type = "qwen4_exp", .qwen4_norm_convention = .folded, .mtp_override = ov };
+        try testing.expectError(error.MlxError, loadModelWeights(io, a, dir_path, &cfg, false));
+        try testing.expect(mlx.takeErrorIf("[load_safetensors]"));
+    }
+    // Non-Qwen4 and ModelOpt retain MTP keys even when mtp_override is false.
+    for ([_]ModelConfig{
+        .{ .mtp_override = false },
+        .{ .model_type = "qwen4_exp", .qwen4_norm_convention = .folded, .modelopt = true, .mtp_override = false },
+    }) |base| {
+        var cfg = base;
+        try testing.expectError(error.MlxError, loadModelWeights(io, a, dir_path, &cfg, false));
+        try testing.expect(mlx.takeErrorIf("[load_safetensors]"));
+    }
 }
