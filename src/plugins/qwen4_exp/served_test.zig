@@ -1321,15 +1321,8 @@ fn expectAttnDelta(trunk: *Trunk, li: u32, adapter_dir: []const u8) !void {
     const a = testing.allocator;
     var g = ops.Graph.init(a, mlx.gpuStream());
     defer g.deinit();
-    const file = try std.fmt.allocPrintSentinel(a, "{s}/adapter_model.safetensors", .{adapter_dir}, 0);
-    defer a.free(file);
-    var tensors = mlx.mlx_map_string_to_array_new();
+    const tensors = try readAdapter(adapter_dir);
     defer _ = mlx.mlx_map_string_to_array_free(tensors);
-    var meta = mlx.mlx_map_string_to_string_new();
-    defer _ = mlx.mlx_map_string_to_string_free(meta);
-    const ls = mlx.weightLoadStream();
-    defer _ = mlx.mlx_stream_free(ls);
-    try mlx.check(mlx.mlx_load_safetensors(&tensors, &meta, file.ptr, ls));
 
     const fa = &trunk.moe_layers[li].attn.full;
     const mtp_layer: u32 = @intCast(trunk.moe_layers.len);
@@ -1340,16 +1333,9 @@ fn expectAttnDelta(trunk: *Trunk, li: u32, adapter_dir: []const u8) !void {
         const x = try dyadicInput(&g, in);
         const adapted = try g.adopt(try trunk.attnProj(x, w, sc, b, false, li, slot));
         const bare = try g.adopt(try trunk.qmatmul(x, w, sc, b));
-        var ab: [2]Array = undefined;
-        for (&ab, [_][]const u8{ "lora_A", "lora_B" }) |*v, side| {
-            const key = try std.fmt.allocPrintSentinel(a, "base_model.model.model.layers.{d}.self_attn.{s}_proj.{s}.weight", .{ li, name, side }, 0);
-            defer a.free(key);
-            var raw = mlx.mlx_array_new();
-            const rc = mlx.mlx_map_string_to_array_get(&raw, tensors, key.ptr);
-            const held = try g.adopt(raw);
-            try mlx.check(rc);
-            v.* = try g.transpose(held, &.{ 1, 0 });
-        }
+        const module = try std.fmt.allocPrint(a, "model.layers.{d}.self_attn.{s}_proj", .{ li, name });
+        defer a.free(module);
+        const ab = try adapterFactors(&g, tensors, module);
         const xa = try g.matmul(try g.astype(x, .float32), ab[0]);
         wants[i] = try g.mulScalar(try g.matmul(xa, ab[1]), 6.0 / 4.0);
         try expectRoundedSum(&g, adapted, bare, wants[i]);
@@ -1361,6 +1347,35 @@ fn expectAttnDelta(trunk: *Trunk, li: u32, adapter_dir: []const u8) !void {
     const bare = try g.adopt(try trunk.qmatmul(x, fa.qkv.w, fa.qkv.s, fa.qkv.b));
     const adapted = try g.adopt(try trunk.addAttnLora(try copyArr(bare), x, li, .qkv));
     try expectRoundedSum(&g, adapted, bare, try g.concat(wants[0..3], 2));
+}
+
+/// The raw tensors of the adapter file in `dir`.
+fn readAdapter(dir: []const u8) !mlx.mlx_map_string_to_array {
+    const file = try std.fmt.allocPrintSentinel(testing.allocator, "{s}/adapter_model.safetensors", .{dir}, 0);
+    defer testing.allocator.free(file);
+    var tensors = mlx.mlx_map_string_to_array_new();
+    errdefer _ = mlx.mlx_map_string_to_array_free(tensors);
+    var meta = mlx.mlx_map_string_to_string_new();
+    defer _ = mlx.mlx_map_string_to_string_free(meta);
+    const ls = mlx.weightLoadStream();
+    defer _ = mlx.mlx_stream_free(ls);
+    try mlx.check(mlx.mlx_load_safetensors(&tensors, &meta, file.ptr, ls));
+    return tensors;
+}
+
+/// `module`'s A as `[in, r]` and B as `[r, out]`.
+fn adapterFactors(g: *ops.Graph, tensors: mlx.mlx_map_string_to_array, module: []const u8) ![2]Array {
+    var ab: [2]Array = undefined;
+    for (&ab, [_][]const u8{ "lora_A", "lora_B" }) |*v, side| {
+        const key = try std.fmt.allocPrintSentinel(testing.allocator, "base_model.model.{s}.{s}.weight", .{ module, side }, 0);
+        defer testing.allocator.free(key);
+        var raw = mlx.mlx_array_new();
+        const rc = mlx.mlx_map_string_to_array_get(&raw, tensors, key.ptr);
+        const held = try g.adopt(raw);
+        try mlx.check(rc);
+        v.* = try g.transpose(held, &.{ 1, 0 });
+    }
+    return ab;
 }
 
 /// `[1, 3, in]` bf16, every value in {-0.5, 0, 0.5}.
@@ -1531,6 +1546,80 @@ fn expectOwnLogits(p: *Pair, want: *std.ArrayList(f32)) !void {
     defer got.deinit(testing.allocator);
     try attnLogits(p, &got);
     try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want.items), std.mem.sliceAsBytes(got.items));
+}
+
+test "qwen4_exp served: --lora adapters swapped across loads each match the pack with alpha/r*B.A merged into its weights" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    // The decode-only int8 copy rounds a merged weight and a bare one differently.
+    const requant = &@import("../../sdk/blocks/attention/decode_attn_quant.zig").decode_attn_quant_override;
+    const was = requant.*;
+    defer requant.* = was;
+    requant.* = false;
+    defer lora.setLaunch("", null, &.{});
+    const opts: fixture.Opts = .{ .dense_attn = true };
+    const sets = [_]struct { targets: []const Target, alpha: u32 }{
+        .{ .targets = &attn_targets, .alpha = 6 },
+        .{ .targets = &.{ attn_targets[0], attn_targets[2], attn_targets[4], attn_targets[6] }, .alpha = 32 },
+        .{ .targets = &.{}, .alpha = 0 },
+    };
+    var dirs = [_]testing.TmpDir{ testing.tmpDir(.{}), testing.tmpDir(.{}) };
+    defer for (&dirs) |*d| d.cleanup();
+    var bufs: [2][std.fs.max_path_bytes]u8 = undefined;
+    var adapters: [3]?[]const u8 = @splat(null);
+    for (&dirs, &bufs, adapters[0..2], sets[0..2]) |*d, *buf, *path, set| {
+        path.* = buf[0..try d.dir.realPath(testing.io, buf)];
+        try writeAdapters(d.dir, path.*.?, set.targets, set.alpha, .normal);
+    }
+    var merged: [3]std.ArrayList(f32) = @splat(.empty);
+    defer for (&merged) |*m| m.deinit(a);
+    for (sets, adapters, &merged) |set, path, *m| {
+        const p = try Pair.openWith(.q4, 43, opts);
+        defer p.close();
+        try mergedLogits(p, path, set.targets, set.alpha, m);
+    }
+    for ([_]usize{ 0, 1, 0, 2, 1 }) |i| {
+        lora.setLaunch("", null, &.{});
+        const p = try Pair.openInner(.q4, 43, opts, adapters[i], null);
+        defer p.close();
+        var got: std.ArrayList(f32) = .empty;
+        defer got.deinit(a);
+        try attnLogits(p, &got);
+        for (merged, 0..) |m, j| {
+            var gap: f32 = 0;
+            for (m.items, got.items) |x, y| gap = @max(gap, @abs(x - y));
+            try testing.expect(if (i == j) gap <= 0.0625 else gap > 0.25);
+        }
+    }
+}
+
+/// `attnLogits` of a bare dense-attention `p` with `alpha`/4*B.A of the adapter in `dir` added to its weights.
+fn mergedLogits(p: *Pair, dir: ?[]const u8, targets: []const Target, alpha: u32, out: *std.ArrayList(f32)) !void {
+    const layers = p.served.qwen4Trunk().?.moe_layers;
+    const bare = .{ layers[1].attn.full, layers[3].attn.full };
+    defer {
+        layers[1].attn.full = bare[0];
+        layers[3].attn.full = bare[1];
+    }
+    var g = ops.Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    if (dir) |d| {
+        const tensors = try readAdapter(d);
+        defer _ = mlx.mlx_map_string_to_array_free(tensors);
+        for (targets) |t| {
+            const fa = &layers[t.module["model.layers.".len] - '0'].attn.full;
+            const w = switch (t.module[t.module.len - "q_proj".len]) {
+                'q' => &fa.q_w,
+                'k' => &fa.k_w,
+                'v' => &fa.v_w,
+                else => &fa.o_w,
+            };
+            const ab = try adapterFactors(&g, tensors, t.module);
+            const delta = try g.mulScalar(try g.matmul(ab[0], ab[1]), @as(f32, @floatFromInt(alpha)) / 4);
+            w.* = try g.astype(try g.add(try g.astype(w.*, .float32), delta), .bfloat16);
+        }
+    }
+    try attnLogits(p, out);
 }
 
 test "qwen4_exp served: --lora refuses a module it does not serve, a shape that does not fit, attention on a split, and --lora-module" {
