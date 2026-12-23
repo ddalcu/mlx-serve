@@ -1264,6 +1264,15 @@ pub fn computeEmbeddings(self: *Scheduler, req: *EmbedRequest) ![][]f32 {
     return req.results orelse error.EmbedFailed;
 }
 
+/// Whether every rank that runs `model` gets its media: a tensor group's workers do only from a plugin that asks for
+/// the rows, and never M-RoPE axes.
+fn ranksTakeMedia(model: *const LoadedModel) bool {
+    const config = model.config orelse return true;
+    if (config.dist_tensor_slots == null or !@import("plugin/config.zig").hasDist(config)) return true;
+    const p = &config.plugin.?.parsed;
+    return p.caps.tensor_media and p.mrope.rope_dims == 0;
+}
+
 /// Phase A4: synchronously encode one or more images and return the
 /// embedding tensor. Conn thread fills `req.images` (CHW float32 pixel
 /// buffers, decoded by stb_image / the WebP decoder on the conn thread); this
@@ -1277,6 +1286,7 @@ pub fn computeEmbeddings(self: *Scheduler, req: *EmbedRequest) ![][]f32 {
 /// The request struct must outlive this call, but since the call blocks,
 /// a stack allocation in the caller works.
 pub fn encodeVision(self: *Scheduler, req: *VisionEncodeRequest) !mlx.mlx_array {
+    if (!ranksTakeMedia(req.model)) return error.DistTensorMediaUnsupported;
     // Post + wake.
     self.queue_mu.lockUncancelable(self.io);
     self.vision_queue.append(self.allocator, req) catch |err| {
@@ -1605,4 +1615,39 @@ test "batchVerdict: a +glp slot decodes serial even with speculation armed, so n
     var sch: Scheduler = undefined;
     try testing.expectEqual(BatchVerdict.spec_active, batchVerdict(&sch, plain));
     try testing.expectEqual(BatchVerdict.glp, batchVerdict(&sch, steered));
+}
+
+test "encodeVision: a tensor group whose workers never get the rows refuses media before the tower" {
+    var table = @import("../../plugins/llama/plugin.zig").table;
+    var binding: @import("plugin/config.zig").Binding = .{ .table = &table };
+    var cfg: ModelConfig = .{ .plugin = &binding };
+    var lm: LoadedModel = undefined;
+    lm.config = &cfg;
+    var sch: Scheduler = undefined;
+    sch.allocator = testing.allocator;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.queue_cond = .init;
+    sch.vision_queue = .empty;
+    defer sch.vision_queue.deinit(testing.allocator);
+    const Case = struct { slots: ?u32, bit: bool = false, rope_dims: u32 = 0, dist: bool = true, refused: bool };
+    for ([_]Case{
+        .{ .slots = null, .refused = false },
+        .{ .slots = 0, .dist = false, .refused = false },
+        .{ .slots = 0, .refused = true },
+        .{ .slots = 0, .bit = true, .refused = false },
+        .{ .slots = 2, .refused = true },
+        .{ .slots = 2, .bit = true, .rope_dims = 8, .refused = true },
+        .{ .slots = 2, .bit = true, .refused = false },
+    }) |case| {
+        cfg.dist_tensor_slots = case.slots;
+        table.dist = if (case.dist) @import("../../plugins/llama/plugin.zig").table.dist else null;
+        binding.parsed.caps.tensor_media = case.bit;
+        binding.parsed.mrope.rope_dims = case.rope_dims;
+        // Already done, so a request that is queued returns at once, without the result no tower wrote.
+        var req: VisionEncodeRequest = .{ .model = &lm, .allocator = testing.allocator, .items = &.{}, .item_keys = &.{}, .item_tokens = &.{}, .done = true };
+        try testing.expectError(if (case.refused) error.DistTensorMediaUnsupported else error.VisionEncodeFailed, encodeVision(&sch, &req));
+        try testing.expectEqual(@intFromBool(!case.refused), sch.vision_queue.items.len);
+        sch.vision_queue.clearRetainingCapacity();
+    }
 }

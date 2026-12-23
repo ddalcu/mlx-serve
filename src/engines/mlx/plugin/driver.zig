@@ -1537,6 +1537,7 @@ fn forwardDistPipeline(
 /// `table.forward` in lockstep over the group's JACCL collectives (capturing rank 0's `capture_layers` for DFlash/DSpark).
 fn forwardDistTensor(
     a: std.mem.Allocator,
+    config: *const ModelConfig,
     b: *Bound,
     f: *const abi.Forward,
     token_ids: Array,
@@ -1567,7 +1568,28 @@ fn forwardDistTensor(
     // The drain below evaluates the step at once: host work deferred past it would land after its reads.
     f_tp.defer_host = false;
     if (f_tp.logits == .none) f_tp.want_hidden = true;
+    var media: Array = .{};
+    defer if (media.ctx != null) {
+        _ = mlx.mlx_array_free(media);
+    };
+    if (f.media.ctx != null) {
+        if (!config.caps().tensor_media) return error.PluginForwardUnsupported;
+        // A slot keeps its request's rows through decode, where no token takes one.
+        if (f.prefill) media = try stepMediaRows(config, toks, .{ .ctx = f.media.ctx }, f.media_offset, s);
+        f_tp.media = .{ .ctx = media.ctx };
+        f_tp.media_offset = 0;
+    }
     try callTensor(b, peer, &f_tp, out, captured);
+}
+
+/// The rows of the request's `[1, n, hidden]` media from `offset` on that this step's placeholders take, `[1, k, hidden]`
+/// (the caller frees); null without a placeholder. Evaluated here: a tower that fails does so before a worker has the step.
+fn stepMediaRows(config: *const ModelConfig, toks: []const u32, media: Array, offset: usize, s: mlx.mlx_stream) !Array {
+    const k = @import("../generate.zig").countSpliceRows(@ptrCast(toks), config.image_token_id, config.audio_token_id, config.video_token_id);
+    if (k == 0) return .{};
+    const sh = mlx.getShape(media);
+    if (sh.len != 3 or sh[0] != 1 or sh[2] != config.hidden_size or offset + k > sh[1]) return error.PluginForwardUnsupported;
+    return @import("../../../sdk/bases/tp.zig").sliceAxisMaterialized(media, 1, @intCast(offset), @intCast(offset + k), s);
 }
 
 pub fn callTensor(b: *const Bound, peer: ?*distributed.Peer, f: *const abi.Forward, out: *abi.ForwardOut, captured: []abi.Array) !void {
@@ -1777,7 +1799,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         intree.enter(ctx);
         defer intree.leave();
         if (peer.mode == .tensor) {
-            try forwardDistTensor(xfm.allocator, b, &row.f, token_ids, peer, &out, row.captured[0..row.n_captured], xfm.s);
+            try forwardDistTensor(xfm.allocator, &xfm.config, b, &row.f, token_ids, peer, &out, row.captured[0..row.n_captured], xfm.s);
         } else if (plugin_config.tableDist(b.table)) |dist| {
             try forwardDistPipeline(b.table, b.model, dist, &row.f, row.base, peer, &out, row.captured[0..row.n_captured]);
         } else {
