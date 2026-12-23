@@ -686,9 +686,15 @@ pub const KVCache = struct {
         //    actually reads `.k`/`.v`. (Engagement bug class: the decode
         //    forward calls update(), not denseView() — omitting the triples
         //    here made `--kv-attn-mode fused` a silent no-op.)
-        const dense_k = try kv_quant.dequantizeAffine(s, entry.key_view, entry.key_scales_view, entry.key_biases_view, group_size, bits);
+        return self.affineView(entry, s);
+    }
+
+    /// An affine entry's rows dequantized (`dequantizedRows`) beside the borrowed triples they came from.
+    fn affineView(self: *const KVCache, entry: *const KVCacheEntry, s: mlx.mlx_stream) !DenseKVView {
+        const held = entry.offset - entry.base;
+        const dense_k = try self.dequantizedRows(.{ entry.keys, entry.keys_scales, entry.keys_biases }, .{ entry.key_view, entry.key_scales_view, entry.key_biases_view }, held, s);
         errdefer _ = mlx.mlx_array_free(dense_k);
-        const dense_v = try kv_quant.dequantizeAffine(s, entry.value_view, entry.value_scales_view, entry.value_biases_view, group_size, bits);
+        const dense_v = try self.dequantizedRows(.{ entry.values, entry.values_scales, entry.values_biases }, .{ entry.value_view, entry.value_scales_view, entry.value_biases_view }, held, s);
         return .{
             .k = dense_k,
             .v = dense_v,
@@ -700,10 +706,26 @@ pub const KVCache = struct {
             .v_triple_scales = entry.value_scales_view,
             .v_triple_biases = entry.value_biases_view,
             .has_quant_triple = true,
-            .bits = bits,
-            .group_size = group_size,
+            .bits = self.config.bits,
+            .group_size = self.config.group_size,
             .kv_cap = @intCast(bufferCapacity(entry.keys)),
         };
+    }
+
+    /// `view` (a buffer triple cut on axis 2) as dense rows. MLX copies each array of a view with rows behind it before
+    /// it dequantizes, so a view of all `held` rows that fill two thirds of the buffer is dequantized with the rest of
+    /// the buffer and cut after. Same bytes.
+    fn dequantizedRows(self: *const KVCache, buf: [3]mlx.mlx_array, view: [3]mlx.mlx_array, held: usize, s: mlx.mlx_stream) !mlx.mlx_array {
+        const cap = bufferCapacity(buf[0]);
+        const sh = mlx.getShape(buf[0]);
+        const whole = held == bufferCapacity(view[0]) and held < cap and 3 * held >= 2 * cap and sh[0] * sh[1] > 1;
+        if (!whole) return kv_quant.dequantizeAffine(s, view[0], view[1], view[2], self.config.group_size, self.config.bits);
+        const all = try kv_quant.dequantizeAffine(s, buf[0], buf[1], buf[2], self.config.group_size, self.config.bits);
+        defer _ = mlx.mlx_array_free(all);
+        var out = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(out);
+        try buildSliceView(s, &out, all, @intCast(held), 0);
+        return out;
     }
 
     fn writeAffineChunk(
@@ -1110,28 +1132,7 @@ pub const KVCache = struct {
                 if (!entry.initialized) {
                     return .{ .k = entry.key_view, .v = entry.value_view, .owned = false };
                 }
-                const dense_k = try kv_quant.dequantizeAffine(s, entry.key_view, entry.key_scales_view, entry.key_biases_view, self.config.group_size, self.config.bits);
-                errdefer _ = mlx.mlx_array_free(dense_k);
-                const dense_v = try kv_quant.dequantizeAffine(s, entry.value_view, entry.value_scales_view, entry.value_biases_view, self.config.group_size, self.config.bits);
-                return .{
-                    .k = dense_k,
-                    .v = dense_v,
-                    .owned = true,
-                    // Borrow the cache's quant triples so fused-attn call
-                    // sites can skip the dense materialization above (the
-                    // dequant arrays still get computed — mlx is lazy, so
-                    // the cost is only paid if SDPA actually reads them).
-                    .k_triple_q = entry.key_view,
-                    .k_triple_scales = entry.key_scales_view,
-                    .k_triple_biases = entry.key_biases_view,
-                    .v_triple_q = entry.value_view,
-                    .v_triple_scales = entry.value_scales_view,
-                    .v_triple_biases = entry.value_biases_view,
-                    .has_quant_triple = true,
-                    .bits = self.config.bits,
-                    .group_size = self.config.group_size,
-                    .kv_cap = @intCast(bufferCapacity(entry.keys)),
-                };
+                return self.affineView(entry, s);
             },
         }
     }
