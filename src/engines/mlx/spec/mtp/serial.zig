@@ -150,6 +150,12 @@ pub fn mtpResumeAfterForced(self: *Generator, allocator: std.mem.Allocator) !boo
             r.t.qwen4MtpActivate(r.st);
             try r.t.qwen4MtpReset();
         },
+        // The workers of a group no longer hold the trunk rows the stash reads: the history goes on without them.
+        .plugin => if (self.mtp.?.plugin.onRanks()) if (self.mtp_hist_stash) |*st| {
+            try self.mtp_cache.?.truncate(st.off0, self.xfm.s);
+            st.deinit();
+            self.mtp_hist_stash = null;
+        },
         else => {},
     }
     self.spec_disabled_runtime = false;
@@ -297,6 +303,7 @@ pub fn mtpSerialCaptureTick(self: *Generator, allocator: std.mem.Allocator) !?Dr
     self.has_last_hidden = true;
     self.advanceStep(1);
     try self.generated_ids.append(allocator, token);
+    if (self.mtp_cache) |*mc| mc.bindTrunk(self.mtpKvLen() - 1);
 
     // Both checks below return on a Metal abort instead of ending the process, so the
     // handle needs an owner on the error path; a scoped `defer`, not errdefer + manual free.

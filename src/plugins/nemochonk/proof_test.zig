@@ -1943,7 +1943,7 @@ fn reorderGdp(a: std.mem.Allocator, b: []const u8, rows: usize, heads: usize, kh
 /// MTP head named as the mlx-lm packs on Hugging Face name it (`mtp.layer.*`).
 fn mlxLmFixture(a: std.mem.Allocator, mtp: bool) !sdk_fixture.Fixture {
     var raw = try plugin_mod.fixtureTensors(a);
-    if (mtp) try addRawMtp(&raw);
+    if (mtp) try plugin_mod.addFixtureMtp(&raw, false, .random);
     var t = Tensors.init(a, 0);
     const H = 2;
     const KHH = 3;
@@ -2013,7 +2013,7 @@ fn mlxLmFixture(a: std.mem.Allocator, mtp: bool) !sdk_fixture.Fixture {
     if (mtp) {
         inline for (.{ .{ "mtp_linear.weight", "mtp.linear.weight" }, .{ "mtp_norm_e.weight", "mtp.norm_e.weight" }, .{ "mtp_norm_h.weight", "mtp.norm_h.weight" }, .{ "mtp_norm.weight", "mtp.out_norm.weight" } }) |n|
             try ren(&t, &raw, n[0], n[1]);
-        inline for (mtp_layer_names) |n| try ren(&t, &raw, "mtp_layers.0." ++ n[0], "mtp.layer." ++ n[1]);
+        inline for (plugin_mod.fixture_mtp_names) |n| try ren(&t, &raw, "mtp_layers.0." ++ n[0], "mtp.layer." ++ n[1]);
         inline for (.{ "w1", "w2" }) |p| {
             var parts: [E][]const u8 = undefined;
             for (&parts, 0..) |*part, e| part.* = try rawF32(&raw, try std.fmt.allocPrint(a, "mtp_layers.0.experts.{d}." ++ p ++ ".weight", .{e}));
@@ -2023,7 +2023,7 @@ fn mlxLmFixture(a: std.mem.Allocator, mtp: bool) !sdk_fixture.Fixture {
     }
 
     return .{ .files = try a.dupe(sdk_fixture.File, &.{
-        .{ .name = "config.json", .bytes = if (mtp) mtp_config ++ layout_cfg[1..] else layout_cfg },
+        .{ .name = "config.json", .bytes = if (mtp) plugin_mod.fixture_mtp_config ++ layout_cfg[1..] else layout_cfg },
         .{ .name = "model.safetensors", .bytes = try t.bytes() },
     }) };
 }
@@ -2075,9 +2075,9 @@ fn putOqDsaMoe(a: std.mem.Allocator, t: *Tensors, raw: *const Tensors, comptime 
     }
 }
 
-/// `mtp_config` for the head an oQ pack stores: no shortcut pre-norm tensor.
+/// `fixture_mtp_config` for the head an oQ pack stores: no shortcut pre-norm tensor.
 fn mtpConfigNoShortcut(a: std.mem.Allocator) ![]u8 {
-    return std.mem.replaceOwned(u8, a, mtp_config, "\"shortcut_moe\":true", "\"shortcut_moe\":false");
+    return std.mem.replaceOwned(u8, a, plugin_mod.fixture_mtp_config, "\"shortcut_moe\":true", "\"shortcut_moe\":false");
 }
 
 /// The conformance pack as oMLX's oQ export (`omlx/patches/mistral_large5/oq.py`) writes it: `language_model.` names,
@@ -2085,7 +2085,7 @@ fn mtpConfigNoShortcut(a: std.mem.Allocator) ![]u8 {
 /// in release order; with `mtp`, plus the head as `language_model.mtp.*`.
 fn oqFixture(a: std.mem.Allocator, mtp: bool) !sdk_fixture.Fixture {
     var raw = try plugin_mod.fixtureTensors(a);
-    if (mtp) try addRawMtp(&raw);
+    if (mtp) try plugin_mod.addFixtureMtp(&raw, false, .random);
     var t = Tensors.init(a, 0);
     const put = oqPut;
     const b0 = "language_model.model.layers.0.";
@@ -2130,49 +2130,6 @@ fn oqFixture(a: std.mem.Allocator, mtp: bool) !sdk_fixture.Fixture {
         .{ .name = "config.json", .bytes = if (mtp) try std.mem.concat(a, u8, &.{ try mtpConfigNoShortcut(a), layout_cfg[1..] }) else layout_cfg },
         .{ .name = "model.safetensors", .bytes = try t.bytes() },
     }) };
-}
-
-const mtp_config =
-    \\{"mtp":{"n_layers":1,"depth":3,"norm_strategy":"megatron","is_moe":true,"shortcut_moe":true,"nope":"nope",
-    \\"dsa":{"topk":4,"n_heads":2,"head_dim":32,"norm_eps":1e-6,"sharing":null}},
-;
-
-/// The MTP layer's tensors, consolidated name -> mlx-lm name (experts aside).
-const mtp_layer_names = .{
-    .{ "attention_norm.weight", "input_layernorm.weight" },
-    .{ "attention.wq.weight", "self_attn.q_proj.weight" },
-    .{ "attention.wk.weight", "self_attn.k_proj.weight" },
-    .{ "attention.wv.weight", "self_attn.v_proj.weight" },
-    .{ "attention.wo.weight", "self_attn.o_proj.weight" },
-    .{ "attention.indexer.q_input_norm.weight", "self_attn.indexer.q_input_norm.weight" },
-    .{ "attention.indexer.q_input_norm.bias", "self_attn.indexer.q_input_norm.bias" },
-    .{ "attention.indexer.k_norm.weight", "self_attn.indexer.k_norm.weight" },
-    .{ "attention.indexer.k_norm.bias", "self_attn.indexer.k_norm.bias" },
-    .{ "attention.indexer.wq_b.weight", "self_attn.indexer.wq_b.weight" },
-    .{ "attention.indexer.wk.weight", "self_attn.indexer.wk.weight" },
-    .{ "attention.indexer.weights_proj.weight", "self_attn.indexer.weights_proj.weight" },
-    .{ "ffn_norm.weight", "post_attention_layernorm.weight" },
-    .{ "shortcut_moe_pre_norm.weight", "shortcut_pre_norm.weight" },
-    .{ "gate.weight", "mlp.gate.weight" },
-    .{ "router_biases", "mlp.router_biases" },
-    .{ "routed_expert_down_proj.weight", "mlp.routed_expert_down_proj.weight" },
-    .{ "routed_expert_norm.weight", "mlp.routed_expert_norm.weight" },
-    .{ "routed_expert_up_proj.weight", "mlp.routed_expert_up_proj.weight" },
-    .{ "shared_experts.w1.weight", "mlp.shared_experts.w1.weight" },
-    .{ "shared_experts.w2.weight", "mlp.shared_experts.w2.weight" },
-};
-
-/// A consolidated MTP head on the fixture: its layer reuses block 1's weights, its projection and norms are its own.
-fn addRawMtp(t: *Tensors) !void {
-    try t.rand("mtp_linear.weight", .{}, &.{ 64, 128 }, .F32, 0.1);
-    try t.rand("mtp_norm_e.weight", .{}, &.{64}, .F32, 0.3);
-    try t.rand("mtp_norm_h.weight", .{}, &.{64}, .F32, 0.3);
-    try t.rand("mtp_norm.weight", .{}, &.{64}, .F32, 0.3);
-    inline for (mtp_layer_names) |n| try t.alias("mtp_layers.0." ++ n[0], .{}, "layers.2." ++ n[0]);
-    for (0..4) |e| inline for (.{ "w1", "w2" }) |p| {
-        var src_buf: [64]u8 = undefined;
-        try t.alias("mtp_layers.0.experts.{d}." ++ p ++ ".weight", .{e}, try std.fmt.bufPrint(&src_buf, "layers.2.experts.{d}." ++ p ++ ".weight", .{e}));
-    };
 }
 
 /// The MTP head's normed output for `ids` over a fixed `hidden_in`, from a pack opened with its weights.
@@ -2222,13 +2179,7 @@ test "nemochonk mlx-lm layout: an MTP head named `mtp.layer.*` drafts as the con
     defer arena.deinit();
     const a = arena.allocator();
 
-    var raw = try plugin_mod.fixtureTensors(a);
-    try addRawMtp(&raw);
-    const ref_fx: sdk_fixture.Fixture = .{ .files = try a.dupe(sdk_fixture.File, &.{
-        .{ .name = "config.json", .bytes = try std.mem.concat(a, u8, &.{ mtp_config, (try plugin_mod.fixtureConfig(a, 1))[1..] }) },
-        .{ .name = "model.safetensors", .bytes = try raw.bytes() },
-    }) };
-    var ref = try conformance.Loaded.open(testing.io, a, plugin_mod.plugin.name, &plugin_mod.table, ref_fx);
+    var ref = try conformance.Loaded.open(testing.io, a, plugin_mod.plugin.name, &plugin_mod.table, try plugin_mod.fixtureMtp(a, .dense, .random));
     defer ref.close();
     var mlx_lm = try conformance.Loaded.open(testing.io, a, plugin_mod.plugin.name, &plugin_mod.table, try mlxLmFixture(a, true));
     defer mlx_lm.close();
@@ -2245,6 +2196,10 @@ fn prefillLogits(a: std.mem.Allocator, model: *anyopaque, nblocks: u32, tokens: 
 }
 
 fn stepOutputs(a: std.mem.Allocator, model: *anyopaque, nblocks: u32, mode: abi.Mode, tokens: []const u32, hidden: ?*[]f32) ![]f32 {
+    return stepOutputsWith(a, model, nblocks, mode, tokens, .{}, hidden);
+}
+
+fn stepOutputsWith(a: std.mem.Allocator, model: *anyopaque, nblocks: u32, mode: abi.Mode, tokens: []const u32, media: Array, hidden: ?*[]f32) ![]f32 {
     var c = try test_cache.TestCache.init(a, nblocks);
     defer c.deinit();
     var out: abi.ForwardOut = .{};
@@ -2257,6 +2212,7 @@ fn stepOutputs(a: std.mem.Allocator, model: *anyopaque, nblocks: u32, mode: abi.
         .slots = .of(&.{1}),
         .positions = .of(&.{0}),
         .caches = .of(&.{c.handle()}),
+        .media = .{ .ctx = media.ctx },
         .cache_ops = &test_cache.ops,
     }, &out).isOk());
     if (hidden) |dst| dst.* = try conformance.consumeF32(a, out.hidden);
@@ -2296,7 +2252,7 @@ test "nemochonk oQ layout: an MTP head named `language_model.mtp.*` drafts as th
     const a = arena.allocator();
 
     var raw = try plugin_mod.fixtureTensors(a);
-    try addRawMtp(&raw);
+    try plugin_mod.addFixtureMtp(&raw, false, .random);
     const ref_fx: sdk_fixture.Fixture = .{ .files = try a.dupe(sdk_fixture.File, &.{
         .{ .name = "config.json", .bytes = try std.mem.concat(a, u8, &.{ try mtpConfigNoShortcut(a), (try plugin_mod.fixtureConfig(a, 1))[1..] }) },
         .{ .name = "model.safetensors", .bytes = try raw.bytes() },
@@ -3056,6 +3012,24 @@ fn tensorLoad(pack: *const conformance.Loaded, ops: *const abi.DistOps, fused: ?
     var res = Resident.adopt(try loadWeightsOpt(testing.io, testing.allocator, pack.staged.path, .{}));
     defer res.deinit();
     if (fused) |key| try res.weights.put(key, mlx.mlx_array_new_int(1));
+    if (config.of(&pack.parsed).vision) |v| {
+        const d: c_int = @intCast(v.hidden_size);
+        const h: c_int = @intCast(config.of(&pack.parsed).hidden_size);
+        const Key = struct { []const u8, []const c_int };
+        for ([_]Key{
+            .{ "vision_encoder.patch_conv.weight", &.{ d, 3, 1, 1 } },
+            .{ "vision_encoder.ln_pre.weight", &.{d} },
+            .{ "pre_mm_projector_norm.weight", &.{d} },
+            .{ "patch_merger.merging_layer.weight", &.{ d, 4 * d } },
+            .{ "vision_language_adapter.w_in.weight", &.{ h, d } },
+            .{ "vision_language_adapter.w_out.weight", &.{ h, h } },
+        }) |key| {
+            var x = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_ones(&x, key[1].ptr, key[1].len, .float32, pack.stream));
+            try res.weights.put(key[0], x);
+        }
+    }
     var ctx: abi.LoadCtx = .{ .model_dir = .of(pack.staged.path), .dir = &pack.staged.dir, .parsed = &pack.parsed, .stream_kind = .cpu };
     ctx.stream.ctx = pack.stream.ctx;
     ctx.weights = &res.source();
@@ -3150,16 +3124,20 @@ fn expectTensorSlices(comptime format: plugin_mod.FixtureFormat) !void {
 }
 
 fn tensorStep(a: std.mem.Allocator, pack: *const conformance.Loaded, comptime n: u32, comptime ids: []const u32) ![2][]f32 {
+    return tensorStepWith(a, pack, n, ids, .{});
+}
+
+fn tensorStepWith(a: std.mem.Allocator, pack: *const conformance.Loaded, comptime n: u32, comptime ids: []const u32, media: Array) ![2][]f32 {
     try testing.expect(plugin_mod.table.dist != null);
     const Step = struct {
-        fn run(group: *MockGroup, rank: u32, model: *plugin_mod.Model, alloc: std.mem.Allocator, result: *[2][]f32) void {
+        fn run(group: *MockGroup, rank: u32, model: *plugin_mod.Model, alloc: std.mem.Allocator, rows: Array, result: *[2][]f32) void {
             if (!group.enter(rank)) return;
             defer group.leave(rank);
             const saved = model.s;
             model.s = mlx.mlx_default_cpu_stream_new();
             defer model.s = saved;
             defer _ = mlx.mlx_stream_free(model.s);
-            result[0] = stepOutputs(alloc, model, model.cfg.num_blocks, if (ids.len == 1) .decode else .prefill, ids, &result[1]) catch return group.abort();
+            result[0] = stepOutputsWith(alloc, model, model.cfg.num_blocks, if (ids.len == 1) .decode else .prefill, ids, rows, &result[1]) catch return group.abort();
         }
     };
     var group: MockGroup = undefined;
@@ -3173,7 +3151,7 @@ fn tensorStep(a: std.mem.Allocator, pack: *const conformance.Loaded, comptime n:
     var outputs: [n][2][]f32 = undefined;
     var threads: [n]std.Thread = undefined;
     for (models, 0..) |m, r| {
-        threads[r] = std.Thread.spawn(.{}, Step.run, .{ &group, @as(u32, @intCast(r)), m.?, a, &outputs[r] }) catch |err| {
+        threads[r] = std.Thread.spawn(.{}, Step.run, .{ &group, @as(u32, @intCast(r)), m.?, a, media, &outputs[r] }) catch |err| {
             group.abort();
             for (threads[0..r]) |th| th.join();
             return err;
@@ -3201,6 +3179,41 @@ test "nemochonk tensor: four ranks agree bit for bit and match one device" {
         const stats = try cosineAndMaxDiff(first, whole);
         try testing.expect(stats.max_diff <= 1e-4 and stats.rel_l2 <= 1e-6);
     }
+}
+
+test "nemochonk tensor: rank zero alone loads the image tower, and image rows give every rank one device's output" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try tensorPack(a, .mxfp4);
+    defer pack.close();
+    const ids = &[_]u32{ 3, 10, 10, 42, 9 };
+    const vision: config.VisionConfig = .{ .hidden_size = 4, .num_hidden_layers = 0, .num_attention_heads = 1, .patch_size = 1 };
+    const whole: *plugin_mod.Model = @ptrCast(@alignCast(pack.model));
+    whole.cfg.vision = vision;
+    @constCast(config.of(&pack.parsed)).vision = vision;
+
+    var group: MockGroup = undefined;
+    group.init(2, pack.stream);
+    defer group.deinit();
+    for (0..2) |r| {
+        const m = try tensorLoad(&pack, &group.distOps(@intCast(r)), null);
+        defer plugin_mod.table.unload(m);
+        try testing.expectEqual(r == 0, m.vision != null);
+    }
+
+    var values: [2 * 64]f32 = undefined;
+    for (&values, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 7)) * 0.2 - 0.5;
+    const rows = mlx.mlx_array_new_data(&values, &.{ 1, 2, 64 }, 3, .float32);
+    defer _ = mlx.mlx_array_free(rows);
+    var want: [2][]f32 = undefined;
+    want[0] = try stepOutputsWith(a, whole, whole.cfg.num_blocks, .prefill, ids, rows, &want[1]);
+    inline for (.{ 2, 4 }) |n| for (try tensorStepWith(a, &pack, n, ids, rows), want) |first, one| {
+        const stats = try cosineAndMaxDiff(first, one);
+        try testing.expect(stats.max_diff <= 1e-4 and stats.rel_l2 <= 1e-6);
+    };
+    const text = try stepOutputs(a, whole, whole.cfg.num_blocks, .prefill, ids, null);
+    try testing.expect((try cosineAndMaxDiff(text, want[0])).max_diff > 1e-2);
 }
 
 test "nemochonk tensor: BF16 decode rounds after summing 2 and 4 ranks" {

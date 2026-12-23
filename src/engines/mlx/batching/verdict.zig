@@ -831,9 +831,11 @@ test "dist: tensor batch admission and startup require opt-in and pipelines stay
 
     // A drafter without batched decode names its one generation and stays single-flight.
     binding.parsed.caps = .{ .batches_decode = true };
-    try testing.expectEqual(0, dist.tensorSlots(binding.parsed.caps, 3));
-    binding.parsed.caps.tensor_native_drafter = true;
-    peer.tensor_slots = dist.tensorSlots(binding.parsed.caps, 3);
+    try testing.expectEqual(0, dist.liveSlots(&xfm.config, 3));
+    binding.parsed.caps.tensor_drafts = true;
+    try testing.expectEqual(0, dist.liveSlots(&xfm.config, 3));
+    binding.parsed.spec.native_stages = 1;
+    peer.tensor_slots = dist.liveSlots(&xfm.config, 3);
     try testing.expect(peer.tensor_slots == 1 and slotExclusiveDecode(slot));
 }
 

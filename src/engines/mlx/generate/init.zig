@@ -357,6 +357,7 @@ pub fn initWithOptions(
             // cache-relative, so continuation is self-consistent).
             std.debug.assert(restored.base + restored.cache.step() == ssm_cp_offset);
             mtp_cache = restored.cache;
+            mtp_cache.?.bindTrunk(ssm_cp_offset);
             mtp_position_base = restored.base;
             mtp_history_started = true;
         } else {
@@ -592,6 +593,7 @@ pub fn initWithOptions(
                     std.debug.assert(mtp_cache.?.step() == 0);
                     mtp_position_base = ssm_cp_offset + pos;
                     mtp_history_started = true;
+                    mtp_cache.?.bindTrunk(mtp_position_base);
                 }
                 const mtp_mrope_ctx: ?mtp_mod.MropeContext = if (ctx.mrope_pos) |positions| .{
                     .pos = positions,
@@ -953,6 +955,7 @@ pub fn initWithOptions(
                 std.debug.assert(mtp_cache.?.step() == 0);
                 mtp_position_base = ssm_cp_offset + lo;
                 mtp_history_started = true;
+                mtp_cache.?.bindTrunk(mtp_position_base);
             }
             var span_hidden = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(span_hidden);

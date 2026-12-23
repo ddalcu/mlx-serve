@@ -289,7 +289,7 @@ const Pair = struct {
     const prompt = [_]u32{ 3, 7, 1, 12, 30, 5 };
     const io = std.Io.Threaded.global_single_threaded.io();
 
-    /// `stages`: what each rank's load drafts with; 0 = its plugin does not set `Caps.tensor_native_drafter`.
+    /// `stages`: what each rank's load drafts with; 0 = its plugin has none.
     fn open(p: *Pair, stages: [2]u32) !void {
         p.* = .{};
         errdefer p.close();
@@ -299,14 +299,14 @@ const Pair = struct {
             const parsed = &b.xfm.config.plugin.?.parsed;
             parsed.caps.tensor_batched = true;
             parsed.caps.batches_decode = true;
-            parsed.caps.tensor_native_drafter = n != 0;
+            parsed.caps.tensor_drafts = n != 0;
             parsed.spec.native_stages = n;
             parsed.spec.native_block = 4;
             b.xfm.plugin.?.table = &paired_table;
             b.xfm.plugin.?.ladder = cheapLadder();
         }
         const x = &p.b[0].xfm;
-        const slots = distributed.tensorSlots(x.config.caps(), 4);
+        const slots = distributed.liveSlots(&x.config, 4);
         x.config.dist_tensor_slots = slots;
         p.peer = p.loop.open(&p.b[1].xfm, slots);
         driver.joinGroup(x, &p.peer);

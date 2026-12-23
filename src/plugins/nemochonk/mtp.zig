@@ -15,6 +15,7 @@ const config = @import("config.zig");
 const weights = @import("weights.zig");
 const dsa = @import("dsa.zig");
 const moe = @import("moe.zig");
+const tp = @import("tp.zig");
 
 const MAX_LANES = @import("../../sdk/spec/mtp/mtp.zig").MAX_LANES;
 const gpa = std.heap.c_allocator;
@@ -60,11 +61,13 @@ pub const MtpHead = struct {
 
     /// Load in-checkpoint `mtp_*` weights when `cfg.mtp` is present and weights exist in `ctx.weights`.
     /// Returns `null` cleanly when the pack has no MTP config or no MTP tensors.
-    pub fn load(ctx: *const abi.LoadCtx, cfg: *const config.Config) !?MtpHead {
+    /// `cfg` is the whole model's; an active `rank` keeps its part of every split weight.
+    pub fn load(ctx: *const abi.LoadCtx, cfg: *const config.Config, rank: tp.Rank) !?MtpHead {
         const mcfg = cfg.mtp orelse return null;
         const src = ctx.weights orelse return null;
         const s: mlx.mlx_stream = .{ .ctx = ctx.stream.ctx };
-        const r = weights.Reader.init(src, cfg, s);
+        var r = weights.Reader.init(src, cfg, s);
+        r.rank = rank;
 
         const lin_base: []const u8 = blk: {
             inline for (.{ "mtp_linear", "model.mtp_linear", "mtp.linear", "language_model.mtp.eagle_linear" }) |cand| {
@@ -74,6 +77,10 @@ pub const MtpHead = struct {
         };
 
         var dsa_cfg = cfg.*;
+        if (rank.active()) {
+            if (cfg.num_attention_heads % rank.world_size != 0) return error.DistShardUneven;
+            dsa_cfg.num_attention_heads /= rank.world_size;
+        }
         dsa_cfg.dsa_topk = mcfg.dsa_topk;
         dsa_cfg.dsa_index_heads = mcfg.dsa_index_heads;
         dsa_cfg.dsa_index_head_dim = mcfg.dsa_index_head_dim;
@@ -154,6 +161,7 @@ pub const MtpHead = struct {
                         errdefer sh.deinit();
                         sh.w1 = r.loadLinearAny(&lp, "shared_experts.w1", cfg.hidden_size) catch try r.loadLinearAny(&lp, "mlp.shared_experts.w1", cfg.hidden_size);
                         sh.w2 = r.loadLinearAny(&lp, "shared_experts.w2", shared_inter) catch try r.loadLinearAny(&lp, "mlp.shared_experts.w2", shared_inter);
+                        try r.sliceFfn(&sh, shared_inter);
                         break :sblk sh;
                     };
                 }
@@ -171,6 +179,7 @@ pub const MtpHead = struct {
                 df.w2 = r.loadLinearAny(&lp, "feed_forward.w2", cfg.intermediate_size) catch
                     r.loadLinearAny(&lp, "ffn.ffn.w2", cfg.intermediate_size) catch
                     try r.loadLinearAny(&lp, "mlp.w2", cfg.intermediate_size);
+                try r.sliceFfn(&df, cfg.intermediate_size);
                 break :dblk df;
             } };
         }
@@ -251,14 +260,16 @@ pub fn forwardRows(
     // NoPE DSA causal mask indexes the head's own KV cache length.
     for (caches, 0..) |cache, i| offsets[i] = @intCast(ops.len(cache, 0));
     const spec: config.BlockSpec = .{ .mixer = .dsa, .dsa_sharing = .full };
-    const attn_out = try dsa.forward(sc, &h.dsa_cfg, spec, &h.dsa_w, normed_attn, ops, caches, 0, offsets, topk, parts, false);
+    const f32_parts = tp.f32Parts(m.rank, x);
+    const attn_part = try dsa.forward(sc, &h.dsa_cfg, spec, &h.dsa_w, normed_attn, ops, caches, 0, offsets, topk, parts, f32_parts);
+    const attn_out = try tp.sum(m.rank, sc, attn_part, if (f32_parts) normed_attn else null);
     if (trace) |tr| tr.attn_out = sc.out(attn_out);
 
     const x1 = try sc.add(x, attn_out);
     const normed_ffn = try sc.rms(x1, h.ffn_norm, cfg.rms_norm_eps);
     const ffn_out = switch (h.ffn) {
-        .moe => |*mw| try moe.forwardMoe(sc, cfg, mw, shortcut_in orelse normed_ffn, normed_ffn),
-        .dense => |*df| try moe.forwardDense(sc, df, normed_ffn, cfg.activation_tanh_clamp_scale, false),
+        .moe => |*mw| try moe.forwardMoeRank(sc, cfg, mw, shortcut_in orelse normed_ffn, normed_ffn, m.rank),
+        .dense => |*df| try tp.sum(m.rank, sc, try moe.forwardDense(sc, df, normed_ffn, cfg.activation_tanh_clamp_scale, f32_parts), if (f32_parts) normed_ffn else null),
         .none => unreachable,
     };
     if (trace) |tr| tr.ffn_out = sc.out(ffn_out);
@@ -270,9 +281,9 @@ pub fn forwardRows(
 
 fn loadHook(mp: *anyopaque, ctx: *const abi.LoadCtx) callconv(.c) Verdict {
     const m: *@import("plugin.zig").Model = @ptrCast(@alignCast(mp));
-    if (m.rank.active()) return Verdict.refuse(.unsupported, "MissingMtpWeight");
-    if (m.mtp == null and ctx.weights != null) {
-        m.mtp = MtpHead.load(ctx, &m.cfg) catch |e| return Verdict.named(.failed, @errorName(e));
+    // A rank cuts its part of the head while the trunk loads.
+    if (m.mtp == null and ctx.weights != null and !m.rank.active()) {
+        m.mtp = MtpHead.load(ctx, &m.cfg, .{}) catch |e| return Verdict.named(.failed, @errorName(e));
     }
     // Engine treats "MissingMtpWeight" as benign "no MTP head in this pack" and disables MTP cleanly.
     if (m.mtp == null) return Verdict.refuse(.unsupported, "MissingMtpWeight");

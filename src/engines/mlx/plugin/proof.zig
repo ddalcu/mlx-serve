@@ -462,8 +462,10 @@ test "plugin driver: a load is handed the kind of the stream it loads on (LoadCt
 test "plugin cache: a module-owned state's resume point and resident bytes come from the table" {
     const T = struct {
         var media_seen = false;
+        var asked: u32 = 0;
         fn resumeAt(_: *anyopaque, _: u32, prompt: abi.Span(u32), media: abi.Array) callconv(.c) u64 {
             media_seen = media.ctx != null;
+            asked += 1;
             return prompt.len; // all of it: the engine keeps the last token to forward
         }
         fn bytes(_: *anyopaque) callconv(.c) u64 {
@@ -482,10 +484,12 @@ test "plugin cache: a module-owned state's resume point and resident bytes come 
     const prompt = [_]u32{ 4, 8, 15, 16 };
     var ctx: ForwardCtx = undefined;
     ctx.plugin_slot = 0;
-    try testing.expectEqual(@as(?u64, null), driver.resumePrompt(&b.xfm, &ctx, &prompt, null));
+    try testing.expectEqual(@as(?u64, null), driver.resumePrompt(&b.xfm, &ctx, 0, &prompt, null));
     try testing.expectEqual(@as(u64, 0), driver.stateBytes(&b.xfm));
     b.xfm.plugin.?.table = &T.table;
-    try testing.expectEqual(@as(?u64, 3), driver.resumePrompt(&b.xfm, &ctx, &prompt, null));
+    try testing.expectEqual(@as(?u64, 3), driver.resumePrompt(&b.xfm, &ctx, 0, &prompt, null));
+    try testing.expectEqual(@as(?u64, null), driver.resumePrompt(&b.xfm, &ctx, 77, &prompt, null));
+    try testing.expectEqual(@as(u32, 1), T.asked);
     try testing.expect(!T.media_seen);
     try testing.expectEqual(@as(u64, 4096), driver.stateBytes(&b.xfm));
 }
@@ -1167,6 +1171,7 @@ test {
     _ = @import("served.zig");
     _ = @import("proof_mtp.zig");
     _ = @import("proof_native.zig");
+    _ = @import("proof_nemochonk_verify.zig");
     _ = @import("proof_settle.zig");
     _ = @import("mlx_lm_configs_test.zig");
     _ = @import("media.zig");
