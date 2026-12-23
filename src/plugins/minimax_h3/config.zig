@@ -373,7 +373,7 @@ pub fn plan(in: PlanIn) Plan {
     return .{ .lift = encodeLift(in.billed_lift, in.total_ram, avail -| margin, sz.video_vae + in.encode_held) };
 }
 
-const InitCanvas = struct { width: u32 = h3.DEFAULT_SIDE, height: u32 = h3.DEFAULT_SIDE, frames: u32 = h3.DEFAULT_FRAMES };
+const InitCanvas = struct { width: u32 = h3.DEFAULT_CANVAS.w, height: u32 = h3.DEFAULT_CANVAS.h, frames: u32 = h3.DEFAULT_FRAMES };
 
 /// The canvas of a body that carries `init_video`, read without copying its frames; null without one.
 fn initCanvas(body: []const u8) ?InitCanvas {
@@ -585,7 +585,7 @@ test "h3 init_video bill: a request with a clip reserves its encode stage and th
     // A small-RAM Mac, or RAM the host could not read, bills no pool lift: it never gets one.
     try std.testing.expectEqual(8 + held, billRequest(&d, &.{ .ram_total = 16 * GB, .ram_available = 15 * GB }, .of(body)));
     try std.testing.expectEqual(8 + held, billRequest(&d, &.{ .ram_total = 256 * GB }, .of(body)));
-    const default_held = encodeHeldBytes(h3.DEFAULT_SIDE, h3.DEFAULT_SIDE, h3.DEFAULT_FRAMES);
+    const default_held = encodeHeldBytes(h3.DEFAULT_CANVAS.w, h3.DEFAULT_CANVAS.h, h3.DEFAULT_FRAMES);
     try std.testing.expectEqual(8 + default_held + 2 * h3.encodePassBytes(), billRequest(&d, &.{ .ram_total = 256 * GB, .ram_available = 240 * GB }, .of("{\"init_video\":{\"frames\":[]}}")));
     try std.testing.expectEqual(@as(u64, 0), billRequest(&d, &.{ .ram_total = 256 * GB, .ram_available = 240 * GB }, .of("{\"width\":1344,\"init_video\":null}")));
     try std.testing.expectEqual(@as(u64, 0), billRequest(&d, &.{ .ram_total = 256 * GB, .ram_available = 240 * GB }, .of("{\"width\":1344,\"height\":768}")));
