@@ -42,6 +42,7 @@ const handleModelsRescan = @import("../api/models.zig").handleModelsRescan;
 const handleLoadModelStrict = @import("../api/models.zig").handleLoadModelStrict;
 const handleTranscriptions = @import("../api/audio.zig").handleTranscriptions;
 const handleSpeech = @import("../api/audio.zig").handleSpeech;
+const motion_api = @import("../api/audio/motion.zig");
 const handleGen = @import("../media_jobs/http.zig").handleGen;
 const handleUnloadModelStrict = @import("../api/models.zig").handleUnloadModelStrict;
 const handleProps = @import("../api/props.zig").handleProps;
@@ -180,6 +181,11 @@ fn sendKeyRefusal(stream: *Conn, method: []const u8, path: []const u8, raw_heade
 /// The login form's POST carries a key of at most 512 encoded bytes.
 const LOGIN_FORM_MAX_BYTES = 4096;
 
+/// Routes whose body is raw bytes: nothing in it is JSON to measure or to read a `model` from.
+fn isBinaryBodyRoute(path: []const u8) bool {
+    return isRoute(path, "/v1/cache/import") or isRoute(path, "/v1/audio/motion");
+}
+
 fn isCacheRoute(path: []const u8) bool {
     return isRoute(path, "/v1/cache/export") or isRoute(path, "/v1/cache/import");
 }
@@ -247,7 +253,7 @@ pub fn handleConnection(
     const scope = log.beginRequest(if (polling) 0 else log.nextRequestId(), polling);
     defer log.endRequest(scope);
     logHttpRequest(method, logSafePath(raw_path), logSafeBody(method, path, request_content_type, request_body));
-    if (!isRoute(path, "/v1/cache/import") and multipart.boundaryFromContentType(request_content_type) == null and jsonNestingDepth(request_body) > MAX_JSON_DEPTH) {
+    if (!isBinaryBodyRoute(path) and multipart.boundaryFromContentType(request_content_type) == null and jsonNestingDepth(request_body) > MAX_JSON_DEPTH) {
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", "Request JSON nests deeper than 4096 levels", 400);
         return;
     }
@@ -502,7 +508,7 @@ pub fn handleConnection(
     var model_id_buf: [512]u8 = undefined;
     var query_model_buf: [512]u8 = undefined;
     // The proxies splice over the value as written, so they also get the raw slice.
-    const body_model = if (isRoute(path, "/v1/cache/import")) null else parseModelFromRequest(request_body, request_content_type);
+    const body_model = if (isBinaryBodyRoute(path)) null else parseModelFromRequest(request_body, request_content_type);
     const query_model = if (body_model == null) queryModel(&query_model_buf, raw_path) else null;
     var requested_model_id = lan_mod.unescapeJsonSlashes(&model_id_buf, body_model orelse query_model orelse "");
     // ── LAN-discovered remote model (`<id>@<peer>`) → proxy the request to
@@ -642,7 +648,9 @@ pub fn handleConnection(
             return sendAdmissionError(allocator, stream, path, 503, "server_shutting_down", "The server is shutting down.");
         const lang = if (queryParamValue(raw_path, "language")) |code| @import("../api/audio/transcription.zig").languageName(code) orelse
             return sendBadRequest(allocator, stream, path, "Unsupported recognition language") else null;
-        return @import("../api/audio/conversation.zig").handle(stream, request[0..header_end_pos], scheduler, requested_model_id, lang);
+        var motion_buf: [512]u8 = undefined;
+        const motion_model = request_model.queryDecoded(&motion_buf, raw_path, "motion_model");
+        return @import("../api/audio/conversation.zig").handle(stream, request[0..header_end_pos], scheduler, requested_model_id, lang, motion_model);
     }
     const status_read = isStatusRoute(method, path);
     if (!status_read and requested_model_id.len == 0)
@@ -775,6 +783,8 @@ pub fn handleConnection(
         const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
         const ct = findHeaderValue(request[0..header_end], "content-type") orelse "";
         try handleTranscriptions(allocator, stream, request[header_end + 4 .. total_read], ct, lm);
+    } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/audio/motion")) {
+        try motion_api.handle(allocator, stream, raw_path, request_body, scheduler, lm);
     } else if (std.mem.eql(u8, method, "POST") and isRoute(path, "/v1/audio/speech")) {
         const header_end = std.mem.indexOf(u8, request, "\r\n\r\n") orelse return;
         const body = request[header_end + 4 .. total_read];

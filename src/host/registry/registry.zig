@@ -1200,10 +1200,10 @@ pub const ModelRegistry = struct {
 
     /// Can this READY entry serve chat/completions? Media models (image/
     /// audio/video/mesh — identified by model_type, so no engine pointers
-    /// are needed), embedding encoders and audio-tower trunks cannot.
+    /// are needed), embedding models and audio-tower trunks cannot.
     pub fn chatCapable(entry: *const LoadedModel) bool {
         const cfg = entry.config orelse return false;
-        if (cfg.is_encoder_only or cfg.qwen_audio != null) return false;
+        if (cfg.hasEmbeddingCapability() or cfg.qwen_audio != null) return false;
         if (model_discovery.isMediaModelType(cfg.model_type)) return false;
         return true;
     }
@@ -2573,6 +2573,17 @@ test "ModelRegistry: first chat-capable ready load becomes the default on a head
     reg.mutex.unlock(reg.io);
     try testing.expectEqualStrings("", reg.default_id);
 
+    // Nor a decoder embedder (Qwen3-Embedding): its pooling contract says what it is for.
+    const emb = try reg.registerStub("emb", "/m/emb", 64);
+    var emb_cfg = model_mod.ModelConfig{};
+    emb_cfg.model_type = "qwen3";
+    emb_cfg.pooling_mode = .last_token;
+    emb.config = &emb_cfg;
+    reg.mutex.lockUncancelable(reg.io);
+    reg.markReadyLocked(emb, 64);
+    reg.mutex.unlock(reg.io);
+    try testing.expectEqualStrings("", reg.default_id);
+
     // Nor a qwen3 trunk behind an audio tower (Qwen3-ASR, its forced aligner).
     const asr = try reg.registerStub("asr", "/m/asr", 64);
     var asr_cfg = model_mod.ModelConfig{};
@@ -2620,6 +2631,7 @@ test "ModelRegistry: first chat-capable ready load becomes the default on a head
     // registry deinit tries to free entry-owned configs.
     mesh.config = null;
     bge.config = null;
+    emb.config = null;
     asr.config = null;
     chat.config = null;
     chat2.config = null;

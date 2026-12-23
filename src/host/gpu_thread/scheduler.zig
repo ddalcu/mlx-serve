@@ -318,6 +318,8 @@ pub const Scheduler = struct {
     /// A long gen stalls chat decode for its duration; accepted tradeoff
     /// (single GPU, gen is the user's foreground action).
     gen_queue: std.ArrayList(*GenRequest),
+    /// When a live job last ran (`io_util.nowMsMonotonic`): a prefill narrows while a live stream is active.
+    live_gen_ms: i64 = 0,
     /// Pending model-unload jobs. Conn threads post here via `unloadModel`
     /// after marking the entry `.evicting` + draining its refcount; the
     /// inference thread frees the mlx state (stream-bound, like cleanup).

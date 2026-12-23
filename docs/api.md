@@ -164,6 +164,7 @@ Stateful chains via `previous_response_id`, full streaming SSE with per-event `s
 - `POST /v1/models/rescan` — pick up models downloaded while the server runs (the app calls it after every download)
 - `POST /tokenize`, `POST /detokenize`, `GET /props` — tokenizer round-trip and llama.cpp-style server props
 - `GET /metrics`, `GET /metrics.json` — Prometheus + JSON (needs `--metrics`)
+- `POST /v1/audio/motion` — speech to facial and head motion ([below](#live-motion))
 - `GET /v1/responses/{id}`, `DELETE /v1/responses/{id}` — fetch / delete stored responses
 - `POST /v1/cache/export`, `POST /v1/cache/import`, `GET /v1/cache/rdma/info`, `POST /v1/cache/rdma/{offer,accept,pull,quiesce}`, `DELETE /v1/cache/rdma/offer/{id}` — opt-in peer KV-cache transfer ([below](#kv-cache-transfer))
 
@@ -190,6 +191,23 @@ Connect a WebSocket to `/v1/audio/conversation?model=mlx-community/Qwen3-ASR-0.6
 5. Handle `type:"error"` or an API `error` object and release the microphone when closing the socket. Malformed audio or controls close the socket with code 1002. A full queue of committed turns closes it with 1013.
 
 The WebSocket handles input, speech detection and transcription. The client owns the conversation history, response requests, cancellation and playback. The file transcription API is unchanged.
+
+Add `&motion_model=<id>` for the listener's motion from a [motion model](#live-motion): the playback reference is the face's own voice, the microphone its partner's. Outside a reply the server sends binary messages about every 200 ms: u32 `0x4D4F0000 | flags` (flag bit 0: these frames start a new timeline), u32 frame count `K`, then `K × D` f32, all little-endian (`D` = 126 or 129, as [below](#live-motion)). The timeline restarts after `speech.started` and `response.stop`. A failure sends `{"type":"error","source":"motion",...}` and the conversation goes on; a motion model that cannot load turns motion off until the next connection. Recognition, chat, speech and motion are four models: start the server with `--max-resident-models 4` or more, or one is unloaded and loaded again each turn.
+
+### Live motion
+
+The Stella model itself is not published; this is the serving code only.
+
+`POST /v1/audio/motion?model=<id>` on a `stella_gnm_motion` pack: the body is raw little-endian f32 mono PCM of the face's own voice; the response is raw f32 `[frames][126]`, or `[frames][129]` when the pack has head translation (`has_translation`: x, y, z after the expressions), at the pack's rate, 15 or 30 Hz (head rotation vector, gaze, 121 expression values in the pack's `exp_indices` order), with `X-Motion-Start` (first frame's index), `X-Motion-Frames` and `X-Motion-Fps` headers.
+
+| Query | Meaning |
+|---|---|
+| `sample_rate` | `16000` (default) or `24000` |
+| `session` | Up to 64 characters: chunks of one session continue one timeline. Without it the body is a whole clip. The server keeps the 16 most recently used |
+| `reset=1` | Start the session over |
+| `final=1` | Emit every frame the audio covers. Otherwise a session holds back the pack's `lookahead` (2 frames at 15 fps, 4 at 30) until it has heard past them |
+| `cfg`, `steps` | Guidance 0 to 10 (default 2) and sampler steps 1 to 32 (default 6) |
+| `affect` | Six comma-separated values |
 
 ### Phonon speech
 

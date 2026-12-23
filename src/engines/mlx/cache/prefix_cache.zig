@@ -32,6 +32,7 @@ const token_scan = @import("../../../sdk/util/token_scan.zig");
 const crt = @import("../../../sdk/util/crt.zig");
 const restore_dump = @import("restore_dump.zig");
 const plugin_driver = @import("../plugin/driver.zig");
+const tensor_prefix = @import("../cluster/tensor_prefix.zig");
 const plugin_abi = @import("../../../abi/plugin.zig");
 const Array = @import("../../../mlx/ops.zig").Array;
 
@@ -252,6 +253,7 @@ pub const LookupResult = struct {
 pub const ModuleBinding = struct {
     xfm: *const transformer_mod.Transformer,
     aux: plugin_driver.AuxBinding,
+    peer: ?*@import("../cluster/distributed.zig").Peer = null,
     /// What the request changes about the model's state (a directional ablation's key; 0 = nothing): folded into every
     /// prefix key it stores and looks up (`variantKey`), so an entry is restored only by a request of the same variant.
     variant: u64 = 0,
@@ -260,7 +262,8 @@ pub const ModuleBinding = struct {
     pub fn init(xfm: *const transformer_mod.Transformer) ?ModuleBinding {
         const aux = plugin_driver.auxBinding(xfm) orelse return null;
         if (!plugin_driver.auxEnabled(xfm)) return null;
-        return .{ .xfm = xfm, .aux = aux };
+        const peer = plugin_driver.tensorPeer(xfm);
+        return .{ .xfm = xfm, .aux = aux, .peer = if (peer) |p| (if (p.mirror_prefix) p else null) else null };
     }
 
     pub fn forVariant(xfm: *const transformer_mod.Transformer, variant: u64) ?ModuleBinding {
@@ -305,6 +308,7 @@ pub const ModulePayload = struct {
     n: usize,
     prefix_key: u64,
     aux_bytes: u64,
+    mirror_id: u64 = 0,
     disk_id: ?u64 = null,
     /// Past 0, a decode-end entry: the length of the prompt its generated tail follows. RAM only: the SSD keeps a
     /// conversation's prompt boundary, which every later turn extends whatever its template makes of the tail.
@@ -989,6 +993,7 @@ pub const HotPrefixCache = struct {
     /// they don't drift apart.
     fn freeEntryOwnedState(allocator: std.mem.Allocator, e: *Entry) void {
         if (e.module) |m| {
+            if (m.binding.peer) |p| tensor_prefix.drop(p, m.mirror_id);
             plugin_driver.auxFree(m.binding.xfm, m.snapshot);
             e.module = null;
         }
@@ -1213,13 +1218,8 @@ pub const HotPrefixCache = struct {
     /// Load-time gate after the plugin has loaded. Auxiliary-only caches use the module
     /// commit/restore functions; their disk tier, if any, is a module tier (`DiskTier.initWithModule`).
     pub fn shouldUseInstance(config: *const model_mod.ModelConfig, enable_ssm_checkpoints: bool, xfm: *const transformer_mod.Transformer) bool {
-        // Generic `ModelTable.dist` tensor workers hold only their live KV cache at the current step (not
-        // mirrored snapshots): restoring a hot prefix-cache entry on rank 0 would advance `cache.step` past
-        // the workers' offset and diverge on the next forward.
-        if (xfm.plugin) |b| if (b.dist_peer) |p| if (p.mode == .tensor) return false;
-        // A module snapshot holds this rank's state only: a pipeline worker holds the rest at the live position, and a
-        // tensor split's plugin says through its enabled hook whether its workers keep their halves of each snapshot.
-        // Other models keep `shouldUse` exactly (a tensor-parallel rank 0 keeps its KV cache: the worker is stateless).
+        // A lockstep worker can restore only its own module snapshot, never rank zero's KV.
+        if (plugin_driver.tensorPeer(xfm)) |p| return p.mirror_prefix;
         if (plugin_driver.auxBinding(xfm) != null) {
             if (config.dist_span != null) return false;
             // The plugin's eligibility hook also excludes paired and streamed loaded instances.
@@ -1610,7 +1610,7 @@ pub const HotPrefixCache = struct {
         media_rows: ?Array,
         quant_config: kv_quant.KVQuantConfig,
     ) ?ModuleMatch {
-        return self.moduleMatch(.{ .binding = binding, .media_rows = media_rows }, prompt_ids, has_tools, media, quant_config);
+        return self.moduleMatch(.{ .binding = binding, .media_rows = media_rows, .cuts = binding.peer == null }, prompt_ids, has_tools, media, quant_config);
     }
 
     /// `findModuleMatch` among the entries that restore whole: what is left when the plugin holds no cut.
@@ -1629,6 +1629,7 @@ pub const HotPrefixCache = struct {
     fn moduleMatch(self: *HotPrefixCache, request: ModuleRequest, prompt_ids: []const u32, has_tools: bool, media: []const MediaSpan, quant_config: kv_quant.KVQuantConfig) ?ModuleMatch {
         const binding = request.binding;
         const media_rows = request.media_rows;
+        if (binding.peer != null and (media_rows != null or media.len != 0 or binding.variant != 0)) return null;
         var best: ?ModuleMatch = null;
         if (self.findBestRestorableMatchWithModule(prompt_ids, has_tools, media, quant_config, false, null, request)) |m| {
             const e = &self.entries.items[m.idx];
@@ -2146,7 +2147,9 @@ pub const HotPrefixCache = struct {
             const payload = e.module orelse return 0;
             if (!ModuleBinding.same(payload.binding, binding)) return 0;
             const had_error = mlx.errorPending();
-            if (!plugin_driver.auxRestoreAt(binding.xfm, slot, payload.snapshot, payload.n).isOk()) {
+            if (!plugin_driver.auxRestoreAt(binding.xfm, slot, payload.snapshot, payload.n).isOk() or
+                (binding.peer != null and (mlx.errorPending() or !tensor_prefix.restore(binding.peer.?, payload.mirror_id, payload.n))))
+            {
                 mlx.dropLatchedErrorUnless(had_error);
                 self.evictAt(i, "module restore failed");
                 return 0;
@@ -2194,6 +2197,7 @@ pub const HotPrefixCache = struct {
     /// tokens off the entry's, the slot is restored from that, and the entry stays as it was. Returns where the slot
     /// stands; zero when the plugin holds no such prefix, with nothing restored and no entry lost.
     pub fn restoreModuleCut(self: *HotPrefixCache, binding: ModuleBinding, entry_id: u64, slot: u32, cut: usize) usize {
+        if (binding.peer != null) return 0;
         self.last_restored_used = null;
         self.last_restored_shared = 0;
         self.last_restored_disk_id = null;
@@ -2865,7 +2869,16 @@ pub const HotPrefixCache = struct {
         var info: plugin_abi.AuxSnapshotInfo = .{};
         if (!plugin_driver.auxDescribe(binding.xfm, snapshot, &info).isOk()) return .declined;
         if (info.n != ids.len or info.prefix_key != prefix_key or !std.mem.eql(u32, info.ids.slice(), ids)) return .declined;
-        const aux_bytes = plugin_driver.auxBytes(binding.xfm, snapshot);
+        var aux_bytes = plugin_driver.auxBytes(binding.xfm, snapshot);
+        var mirror_id: u64 = 0;
+        if (binding.peer) |p| {
+            if (tail_from != 0 or media.len != 0 or binding.variant != 0 or self.disk != null or info.size < @sizeOf(plugin_abi.AuxSnapshotInfo)) return .declined;
+            var key: u64 = 0;
+            if (!plugin_driver.auxPrefixKey(binding.xfm, ids, null, &key).isOk() or key != prefix_key or mlx.errorPending()) return .declined;
+            mirror_id = try tensor_prefix.store(p, ids.len, key, &aux_bytes) orelse return .declined;
+        }
+        defer if (!retained and mirror_id != 0) tensor_prefix.drop(binding.peer.?, mirror_id);
+        if (aux_bytes > std.math.maxInt(u64) - self.current_kv_bytes) return .declined;
         // A state over the budget is kept whole or lost: with an SSD tier to write it to, it is held past the budget
         // until the writer has it, so the next turn restores instead of prefilling the conversation cold.
         const over = self.max_kv_bytes > 0 and aux_bytes > self.max_kv_bytes;
@@ -2934,7 +2947,7 @@ pub const HotPrefixCache = struct {
             .last_used = self.bumpCounter(),
             .touched_ms = crt.monotonicMs(),
             .snapshot = .{ .entries = &.{}, .step = 0, .allocator = self.allocator, .config = quant_config },
-            .module = .{ .binding = binding, .snapshot = snapshot, .n = ids.len, .prefix_key = variantKey(prefix_key, binding.variant), .aux_bytes = aux_bytes, .tail_from = tail_from, .session = if (tail_from > 0) session else 0, .boundary_seq = if (tail_from > 0) boundary_seq else 0 },
+            .module = .{ .binding = binding, .snapshot = snapshot, .n = ids.len, .prefix_key = variantKey(prefix_key, binding.variant), .aux_bytes = aux_bytes, .mirror_id = mirror_id, .tail_from = tail_from, .session = if (tail_from > 0) session else 0, .boundary_seq = if (tail_from > 0) boundary_seq else 0 },
             .kv_bytes = aux_bytes,
         });
         retained = true;
@@ -14077,13 +14090,12 @@ test "HotPrefixCache module: loaded instance gate keeps pipeline and streamed pa
     cfg.dist_shard = null;
 }
 
-test "HotPrefixCache: shouldUseInstance disables hot cache for tensor-parallel plugins with dist_peer" {
+test "HotPrefixCache: shouldUseInstance disables hot cache for tensor-parallel plugins without mirrored state" {
     const distributed = @import("../cluster/distributed.zig");
     var cfg = model_mod.ModelConfig{};
     cfg.legacy.caps.prefix_cache = true;
     cfg.dist_shard = .{ .rank = 0, .size = 4 };
-    var fake_peer: distributed.Peer = undefined;
-    fake_peer.mode = .tensor;
+    var fake_peer: distributed.Peer = .{ .link = undefined, .mode = .tensor, .model = "", .split = null };
     const cache_hooks: plugin_abi.CacheHooks = .{};
     const weights: plugin_abi.WeightHooks = .{};
     const table: plugin_abi.ModelTable = .{
@@ -14110,7 +14122,6 @@ test "HotPrefixCache: shouldUseInstance disables hot cache for tensor-parallel p
     // Single-node plugin (`dist_peer == null`) keeps hot prefix cache enabled.
     bound.dist_peer = null;
     try testing.expect(HotPrefixCache.shouldUseInstance(&cfg, false, &xfm));
-    // Aux-cache plugin bound to a generic tensor peer is also disabled.
     var fake: ModuleFake = .{};
     _ = fake.bind(&bound, &xfm);
     bound.dist_peer = &fake_peer;

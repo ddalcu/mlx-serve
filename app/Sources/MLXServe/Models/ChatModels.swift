@@ -552,7 +552,7 @@ struct ModelInfo {
     /// computes it (`src/host/launch/budget.zig`). nil on a non-chat row or an older server.
     var agentBudget: AgentBudget.Budget? = nil
     /// `modality`: a media row's create pane ("image", "speech", "music", "sound",
-    /// "video", "3d", "decisions", "diarization"); nil for a language model.
+    /// "video", "3d", "decisions", "diarization", "motion"); nil for a language model.
     var modality: String? = nil
     /// `engines`: what can serve this pack ("mlx", "ane", "llama") — the
     /// Model Settings engine picker's choices. Empty on older servers.

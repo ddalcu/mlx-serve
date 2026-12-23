@@ -42,6 +42,7 @@ const signalStarted = @import("thread.zig").signalStarted;
 const recordLoadError = @import("thread.zig").recordLoadError;
 const runGenRequests = @import("media_runner.zig").runGenRequests;
 const takeGenBatchLocked = @import("media_runner.zig").takeGenBatchLocked;
+const runQueuedLive = @import("media_runner.zig").runQueuedLive;
 
 pub fn hasWorkPendingLocked(sch: *const Scheduler) bool {
     return sch.pending.items.len > 0 or
@@ -115,6 +116,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
         var gen_batch: [MAX_MERGED_WEIGHT]*GenRequest = undefined;
         var gen_n: usize = 0;
         var unload_req: ?*UnloadRequest = null;
+        runQueuedLive(sch);
         {
             sch.queue_mu.lockUncancelable(sch.io);
             defer sch.queue_mu.unlock(sch.io);

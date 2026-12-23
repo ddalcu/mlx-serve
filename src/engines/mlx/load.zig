@@ -914,8 +914,9 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     const ram_prefix_cache = params.prefix_cache_ram_enabled;
     const disk_prefix_cache = params.prefix_cache_disk_bytes > 0;
     const module_binding = prefix_cache_mod.ModuleBinding.init(xfm_ptr);
+    const mirrored = if (module_binding) |b| b.peer != null else false;
     if (plugin_driver.auxBinding(xfm_ptr) != null and !plugin_driver.auxEnabled(xfm_ptr)) {
-        log.info("[hot-cache] module auxiliary retention is disabled for this loaded instance; using legacy resume\n", .{});
+        log.info("[hot-cache] module auxiliary retention is disabled for this loaded instance\n", .{});
     }
     // Such a model keeps no conversation of its own any more: without a RAM prefix cache every turn prefills cold.
     if (module_binding != null and (params.prefix_cache_capacity == 0 or !ram_prefix_cache)) {
@@ -963,7 +964,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const has_ssm_layers = params.config.hasSsmLayers();
         entry.prefix_cache.?.hybrid = has_ssm_layers;
         const disk_ok = module_binding != null or !has_ssm_layers or enable_ssm_cps;
-        if (params.prefix_cache_disk_bytes > 0 and disk_ok) attach: {
+        if (params.prefix_cache_disk_bytes > 0 and disk_ok and !mirrored) attach: {
             var ns_buf: [128]u8 = undefined;
             var compose_buf: [224]u8 = undefined;
             var ids_buf: [64]u8 = undefined;
@@ -1081,7 +1082,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     warm_requests.owe(sch, entry, warm_marker, verify_rows, chat);
     publishHotCacheResidency(sch);
     // A full read of the pack: only a launch that transfers its cache pays it.
-    if (sch.cache_transfer and entry.prefix_cache != null) {
+    if (sch.cache_transfer and entry.prefix_cache != null and !mirrored) {
         pack_identity.start(sch.io, entry.allocator, &entry.pack_identity, entry.path) catch |err| {
             log.warn("[hot-cache] pack identity not started: {s}\n", .{@errorName(err)});
         };

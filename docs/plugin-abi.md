@@ -1089,7 +1089,7 @@ Collective operations handed to a `ModelTable.dist` plugin loaded on a `--dist t
 
 ### `DistHooks` (extern struct)
 
-For batched text decode under `--dist tensor`, supply `ModelTable.dist`, return true from `supports_tensor` for the group size and set both `Caps.batches_decode` and `Caps.tensor_batched` on every rank. Streamed weights stay single-flight. For plugin-owned decode state also declare `Caps.slot_state` and implement `ModelTable.release_slot`.  Rank zero admits up to `--max-concurrent` requests (one with `--no-batched-decode`). Each starts at position zero. The host calls `ModelTable.forward` on every rank with the same mode, tokens, slots and positions. It can switch between singletons and batches. Follow `Forward.slots` order and use `LoadCtx.dist` for matching collectives. Return logits or a hidden result that depends on the last collective so the host can evaluate it before the next step. This protocol covers plain text prefill and decode. Prompt resume and speculative verification stay off.
+For batched text decode under `--dist tensor`, supply `ModelTable.dist`, return true from `supports_tensor` for the group size and set both `Caps.batches_decode` and `Caps.tensor_batched` on every rank. Streamed weights stay single-flight. For plugin-owned decode state also declare `Caps.slot_state` and implement `ModelTable.release_slot`.  Rank zero admits up to `--max-concurrent` requests (one with `--no-batched-decode`). Each starts at position zero. The host calls `ModelTable.forward` on every rank with the same mode, tokens, slots and positions. It can switch between singletons and batches. Follow `Forward.slots` order and use `LoadCtx.dist` for matching collectives. Return logits or a hidden result that depends on the last collective so the host can evaluate it before the next step. This protocol covers plain text prefill and decode. Prompt resume and speculative verification stay off.  A group without batched slots can cache complete text prompts in RAM when every rank sets `Caps.owns_decode_state` and `Caps.prefix_cache`, provides `release_slot` and enables `CacheHooks.aux`. Each rank keeps its snapshot at `prompt.len - 1` across slot releases. IDs and prefix keys must agree. Hooks run locally without collectives. A refused restore or prompt setup restarts every rank at zero. Slot numbers are local to each rank.
 
 | Field | Type | Default | |
 |---|---|---|---|
@@ -1181,6 +1181,7 @@ The media plugin table (`MediaTable`): image, audio, video and mesh backends, an
 | `mesh` | |  |
 | `decision` | |  |
 | `diarization` | |  |
+| `motion` | |  |
 
 ### `Routes` (extern struct)
 
@@ -1264,7 +1265,7 @@ Host memory a plugin writes a refusal text into when the text is composed at run
 
 ### `Request` (extern struct)
 
-One job. `inputs` by modality, in body order: image = `image` then each `ref_images` entry, mesh = `image` or each `images` entry (base64-decoded; a WebP arrives as a PNG of the same pixels), diarization = the clip as f32 mono PCM at 16 kHz (native byte order); audio, video and decision jobs read their uploads from `body`.
+One job. `inputs` by modality, in body order: image = `image` then each `ref_images` entry, mesh = `image` or each `images` entry (base64-decoded; a WebP arrives as a PNG of the same pixels), diarization = the clip as f32 mono PCM at 16 kHz (native byte order), motion = the speaker's f32 mono PCM then optionally the partner's (`samples` in `body` is a long clip's length); audio, video and decision jobs read their uploads from `body`.
 
 | Field | Type | Default | |
 |---|---|---|---|
@@ -1332,7 +1333,7 @@ A media plugin's table, exported as `exportName(name, version)`. `claims`, `caps
 | `unload` | `*const fn (e: *anyopaque) callconv(.c) void` |  |  |
 | `set_loras` | `?*const fn (e: *anyopaque, loras: Span(Lora)) callconv(.c) Verdict` | `null` | Installs the stack for the next job (summed, never merged); an empty span clears it. |
 | `step` | `*const fn (e: *anyopaque, req: *const Request, progress: *const Progress) callconv(.c) Verdict` |  | Runs one job to its result, calling `progress` at every step boundary. |
-| `encode` | `*const fn (e: *anyopaque, out: *Str) callconv(.c) Verdict` |  | The last job's result, in memory the plugin owns until its next `step` or `unload`: image = PNG, audio = WAV, mesh = GLB, video = the response's JSON members (`"frames":…,"data":"…"`, no braces), decision = the response JSON, diarization = the speaker count (u32 little-endian) then f32 probabilities [frames][speakers]. |
+| `encode` | `*const fn (e: *anyopaque, out: *Str) callconv(.c) Verdict` |  | The last job's result, in memory the plugin owns until its next `step` or `unload`: image = PNG, audio = WAV, mesh = GLB, video = the response's JSON members (`"frames":…,"data":"…"`, no braces), decision = the response JSON, diarization = the speaker count (u32 little-endian) then f32 probabilities [frames][speakers], motion = the frame rate, the first frame's index and the frame count (u32 little-endian) then f32 [frames][dimensions]. |
 | `step_batch` | `?*const fn (e: *anyopaque, reqs: Span(Request), out: [*]Verdict, results: [*]Str, progress: *const Progress) callconv(.c) void` | `null` | Several queued jobs in one pass (cross-request merging): `out[i]` is job i's verdict, `results[i]` its result (as `encode`'s). Null: the host runs `step` and `encode` per job. |
 | `extras` | `?*const fn (e: *anyopaque, out: *Str) callconv(.c) void` | `null` | The last job's extra response members (`,"key":value`, valid as `encode`'s result) that a streamed audio result's `complete` event carries beside the WAV; null or empty = none. |
 | `pcm_tick` | `?*const fn (*anyopaque, *const Request, *const Progress, *?*anyopaque) callconv(.c) Verdict` | `null` | Raw PCM only. Advance one frame on the inference thread. Null state starts a stream. Release and clear it at EOS, cancellation or error. |

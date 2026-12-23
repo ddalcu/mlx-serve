@@ -140,6 +140,14 @@ For voice apps: `ws://.../v1/audio/conversation?model=<a transcription model>&la
 mic + playback pairs for echo removal). Events: `speech.started` (`turn`, `interrupt`: stop your reply),
 `transcript.partial`, `speech.stopped`, `transcript.final`. Send `{"type":"response.start","turn":N}` before
 playing a reply and `response.stop` after; `{"type":"commit"}` ends a turn early. Chat and speech are your calls.
+`&motion_model=<a motion model>` also sends the listener's motion as binary frames: u32 `0x4D4F0000` (bit 0 = new
+timeline), u32 frame count, then the frames' f32 values (126 or 129 a frame, as below).
+
+## Face and head motion: `POST /v1/audio/motion`
+
+For animating a face from its own speech: `?model=<a motion model>`, the body raw f32 mono PCM (`sample_rate=16000`
+or `24000`), the response raw f32 frames of 126 values (129 when the pack has head translation: x, y, z last) at the pack's rate (`X-Motion-Fps`, 15 or 30). Send chunks under one `session=<id>` for one
+continuous timeline (`reset=1` restarts it, `final=1` flushes the last frames); no `session` = one whole clip.
 
 ## Speech to text: `POST /v1/audio/transcriptions`
 

@@ -2,9 +2,15 @@
 
 ## Unreleased
 
+- **Live facial and head motion from speech**: `stella_gnm_motion` packs (15 or 30 fps) serve `POST /v1/audio/motion` in chunks or whole clips, and `/v1/audio/conversation?motion_model=` streams the listener's motion.
+
+- **A chat request to an embedding model is refused** with a pointer to `/v1/embeddings`, instead of answering with repeated noise, and such a model is no longer picked as the default.
+
 - **A long DeepSeek-V4.1 turn that only fits once its cached prefix is evicted now restores that prefix by move** instead of re-reading the whole conversation cold (#1217).
 
 - **A MiniMax-H3 video request that names no `width`/`height` now generates at the model's trained 1344×768 canvas** instead of a 256×256 one (#1581). A body that gives one axis still takes it; the other fills from the trained canvas.
+
+- **A streamed reply no longer ends its text with blank lines before a tool call**, as a non-streamed one never did. DeepSeek V4.1 copied them from the history, so agent loops grew two more every turn (#2003).
 
 - **A prompt keeps each image where the request put it** between the message's text parts, on every vision model, so a caption or "the picture above" points at the right image. A request that sends its text first now gets the image after the text. Beside video or audio, all media still come before the text.
 

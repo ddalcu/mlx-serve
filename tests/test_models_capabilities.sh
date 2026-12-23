@@ -239,7 +239,7 @@ run_test "chat rows carry agent_budget from their advertised context" \
 MODALITY=$(echo "$RESULT" | python3 -c '
 import sys, json
 r = json.loads(sys.stdin.read())
-media = {"image", "speech", "music", "sound", "video", "3d", "decisions", "diarization"}
+media = {"image", "speech", "music", "sound", "video", "3d", "decisions", "diarization", "motion"}
 for m in r["data"]:
     if m.get("lan_peer") or m.get("provider"):
         continue

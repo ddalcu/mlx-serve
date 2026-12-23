@@ -102,4 +102,8 @@ test {
     _ = @import("sdk/mesh/rasterize.zig");
     _ = @import("sdk/mesh/texinpaint.zig");
     _ = @import("sdk/mesh/bake.zig");
+    _ = @import("plugins/stella_gnm_motion/frontend.zig");
+    _ = @import("plugins/stella_gnm_motion/wavlm.zig");
+    _ = @import("plugins/stella_gnm_motion/flow.zig");
+    _ = @import("plugins/stella_gnm_motion/stream.zig");
 }

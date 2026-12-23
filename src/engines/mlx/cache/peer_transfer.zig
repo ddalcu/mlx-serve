@@ -345,6 +345,7 @@ fn exportWireModuleOnce(
     defer mlx.dropLatchedErrorUnless(had_error);
 
     const xfm = lm.transformer orelse return .unsupported_model;
+    if (plugin_driver.tensorPeer(xfm) != null) return .unsupported_model;
     const cfg = lm.config orelse return .unsupported_model;
     const hc = lm.prefix_cache orelse return .unsupported_model;
     const kv_owned = engineOwnsCache(cfg, xfm);
@@ -662,6 +663,7 @@ fn importEnvelope(
     defer mlx.dropLatchedErrorUnless(had_error);
 
     const xfm = lm.transformer orelse return refuseUnsupportedModel();
+    if (plugin_driver.tensorPeer(xfm) != null) return refuseUnsupportedModel();
     const cfg = lm.config orelse return refuseUnsupportedModel();
     const hc = lm.prefix_cache orelse return refuseUnsupportedModel();
     const kv_owned = engineOwnsCache(cfg, xfm);

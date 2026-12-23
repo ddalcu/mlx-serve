@@ -39,6 +39,7 @@ const rht = @import("../../../sdk/quant/hadamard/rht.zig");
 const hadamard = @import("../../../sdk/quant/hadamard/format.zig");
 const intree = @import("intree.zig");
 const distributed = @import("../cluster/distributed.zig");
+const tensor_prefix = @import("../cluster/tensor_prefix.zig");
 const weights_load = @import("../../../sdk/weights/load.zig");
 const decodeBilled = @import("../admission/glm5_bill.zig").decodeBilled;
 const outside_model = @import("../../../sdk/quant/outside_model.zig");
@@ -1246,9 +1247,18 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         else
             null;
     const bound = try a.create(Bound);
+    errdefer a.destroy(bound);
     bound.* = .{ .table = b.table, .model = m, .drafters = caps.dflash_capture and trunk, .trunk = trunk, .dist_peer = dist_peer };
     bind(bound, &b.parsed);
     xfm.plugin = bound;
+    errdefer xfm.plugin = null;
+    if (tp_peer) |p| {
+        p.mirror_prefix = false;
+        if (p.tensor_slots == 0 and tensorPrefixCapable(&xfm)) {
+            if (!p.ready) try p.awaitReady();
+            p.mirror_prefix = p.workersSupportPrefix();
+        }
+    }
     log.info("[plugin] {s} serves {s} ({d} layers)\n", .{ b.table.name.slice(), config.model_type, config.num_hidden_layers });
     return xfm;
 }
@@ -1591,6 +1601,14 @@ fn forwardDistTensor(
     // The drain below evaluates the step at once: host work deferred past it would land after its reads.
     f_tp.defer_host = false;
     if (f_tp.logits == .none) f_tp.want_hidden = true;
+    // Warmup and cache bypasses can reach the first forward without a prompt hook.
+    if (peer.mirror_prefix) {
+        const slot = f.slots.slice()[0];
+        if (f.positions.slice()[0] != 0 and slot != peer.prefix_owner) return error.DistPeerDiverged;
+        try tensor_prefix.claim(peer, slot);
+    }
+    // Once a worker enters this forward a failure here can strand it in a collective.
+    errdefer if (peer.mirror_prefix) peer.breakTensorLink();
     try callTensor(b, peer, &f_tp, out, captured);
 }
 
@@ -1893,6 +1911,7 @@ pub fn nativeDrafter(xfm: *const Transformer) ?*const abi.NativeDrafter {
     if (b.dist_peer) |p| if (p.tensor_slots != 0) return null;
     const spec = b.table.spec orelse return null;
     if (spec.size < @offsetOf(abi.SpecHooks, "native_drafter") + @sizeOf(?*const abi.NativeDrafter)) return null;
+    if (spec.native_drafter != null and tensorAux(xfm)) return null;
     return spec.native_drafter;
 }
 
@@ -2374,6 +2393,7 @@ pub fn resumePrompt(xfm: *const Transformer, ctx: *ForwardCtx, variant: u64, pro
     // A worker starts each generation at zero, even if rank zero could resume locally.
     if (b.dist_peer) |p| if (p.tensor_slots != 0) return null;
     const f = b.table.cache.resume_prompt orelse return null;
+    if (tensorAux(xfm)) return null;
     const n = f(b.model, settle.slotId(b, ctx), .of(prompt), .{ .ctx = if (media) |m| m.ctx else null });
     return @min(n, prompt.len -| 1);
 }
@@ -2401,8 +2421,32 @@ pub fn auxBinding(xfm: *const Transformer) ?AuxBinding {
     return .{ .model = b.model, .hooks = hooks };
 }
 
+pub fn tensorPeer(xfm: *const Transformer) ?*distributed.Peer {
+    const b = xfm.plugin orelse return null;
+    const peer = b.dist_peer orelse return null;
+    return if (peer.mode == .tensor) peer else null;
+}
+
+// Even if a worker declined mirroring, rank zero cannot resume or draft from its own state alone.
+fn tensorAux(xfm: *const Transformer) bool {
+    const peer = tensorPeer(xfm) orelse return false;
+    if (peer.mirror_prefix) return true;
+    const b = auxBinding(xfm) orelse return false;
+    return b.hooks.enabled(b.model);
+}
+
+pub fn tensorPrefixCapable(xfm: *const Transformer) bool {
+    const b = auxBinding(xfm) orelse return false;
+    const plugin = xfm.config.plugin orelse return false;
+    const caps = plugin.parsed.caps;
+    return caps.owns_decode_state and caps.prefix_cache and plugin.table.release_slot != null and
+        plugin_config.tableDist(plugin.table) != null and b.hooks.enabled(b.model);
+}
+
 pub fn auxEnabled(xfm: *const Transformer) bool {
     const b = auxBinding(xfm) orelse return false;
+    // With batched slots rank zero keeps its own prompt hook. It has no cache there (`shouldUseInstance`).
+    if (tensorPeer(xfm)) |p| if (p.tensor_slots == 0) return p.mirror_prefix;
     return b.hooks.enabled(b.model);
 }
 
@@ -2411,7 +2455,10 @@ pub fn auxSnapshot(xfm: *const Transformer, slot: u32) abi.Handle {
     const b = auxBinding(xfm) orelse return null;
     var snap: abi.Handle = null;
     const v = b.hooks.snapshot(b.model, slot, &snap);
-    if (!v.isOk()) return null;
+    if (!v.isOk()) {
+        if (snap != null) b.hooks.free(b.model, snap);
+        return null;
+    }
     return snap;
 }
 
@@ -2938,6 +2985,242 @@ const AuxFake = struct {
         return .{ .name = .of("aux_fixture"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = cache, .weights = &weights };
     }
 };
+
+test "tensor prefix requires worker agreement before binding" {
+    const cache = @import("../cache/prefix_cache.zig");
+    const Local = struct {
+        fn resumeLocal(_: *anyopaque, _: u32, _: abi.Span(u32), _: abi.Array) callconv(.c) u64 {
+            return 2;
+        }
+        const drafter: abi.NativeDrafter = undefined;
+    };
+    var fake: AuxFake = .{};
+    var table = AuxFake.table(&.{ .aux = &AuxFake.hooks, .resume_prompt = &Local.resumeLocal });
+    table.spec = &.{ .native_drafter = &Local.drafter };
+    table.dist = &.{ .plan = undefined, .serve = undefined };
+    table.release_slot = &PrefixRanks.releaseSlot;
+    var plugin: plugin_config.Binding = .{ .table = &table, .parsed = .{ .caps = .{ .owns_decode_state = true } } };
+    var peer: distributed.Peer = .{ .link = .{ .group = undefined, .rank = 0, .size = 3 }, .mode = .tensor, .model = "", .split = null, .ready = true };
+    var bound: Bound = .{ .table = &table, .model = &fake, .dist_peer = &peer };
+    var x: Transformer = undefined;
+    x.plugin = &bound;
+    x.config = .{ .plugin = &plugin };
+    try std.testing.expect(tensorPrefixCapable(&x));
+    peer.remotes[1].prefix_capable = true;
+    peer.mirror_prefix = peer.workersSupportPrefix();
+    try std.testing.expect(cache.ModuleBinding.init(&x) == null);
+    try std.testing.expect(!cache.HotPrefixCache.shouldUseInstance(&x.config, false, &x));
+    var ctx: ForwardCtx = undefined;
+    ctx.plugin_slot = 1;
+    try std.testing.expect(resumePrompt(&x, &ctx, 0, &fake.ids, null) == null);
+    try std.testing.expect(nativeDrafter(&x) == null);
+    peer.remotes[2].prefix_capable = true;
+    peer.mirror_prefix = peer.workersSupportPrefix();
+    try std.testing.expect(cache.HotPrefixCache.shouldUseInstance(&x.config, false, &x));
+    try std.testing.expect(cache.ModuleBinding.init(&x).?.peer == &peer);
+    peer.tensor_slots = 2;
+    peer.mirror_prefix = peer.workersSupportPrefix();
+    try std.testing.expect(cache.ModuleBinding.init(&x).?.peer == null);
+    try std.testing.expect(!cache.HotPrefixCache.shouldUseInstance(&x.config, false, &x));
+    bound.dist_peer = null;
+    try std.testing.expectEqual(2, resumePrompt(&x, &ctx, 0, &fake.ids, null).?);
+    try std.testing.expect(nativeDrafter(&x) != null);
+    fake.on = false;
+    try std.testing.expect(!tensorPrefixCapable(&x));
+    fake.on = true;
+    plugin.parsed.caps.prefix_cache = false;
+    try std.testing.expect(!tensorPrefixCapable(&x));
+}
+
+const PrefixRanks = struct {
+    const prefix = tensor_prefix;
+    const wire = @import("../../../sdk/util/wire.zig");
+    workers: [2]prefix.Worker = undefined,
+    room: [2]u64 = @splat(std.math.maxInt(u64)),
+    ack: ?wire.Msg = null,
+    corrupt: bool = false,
+
+    fn releaseSlot(m: *anyopaque, slot: u32) callconv(.c) void {
+        std.debug.assert(slot == prefix.worker_slot);
+        AuxFake.get(m).capture = false;
+    }
+    fn send(ctx: *const anyopaque, m: wire.Msg, rank: u32) !void {
+        const self: *PrefixRanks = @ptrCast(@alignCast(@constCast(ctx)));
+        try std.testing.expect(self.ack == null);
+        self.ack = if (m[1] == @backingInt(prefix.Op.begin)) m else try self.workers[rank - 1].accept(m, self.room[rank - 1]);
+    }
+    fn sendPrompt(ctx: *const anyopaque, a: mlx.mlx_array, rank: u32) !void {
+        const self: *PrefixRanks = @ptrCast(@alignCast(@constCast(ctx)));
+        const m = self.ack.?;
+        const w = &self.workers[rank - 1];
+        const ids = mlx.mlx_array_data_int32(a) orelse return error.DistBadMessage;
+        try w.prompt.resize(w.allocator, @intCast(m[5]));
+        for (w.prompt.items, 0..) |*id, i| id.* = @intCast(ids[i]);
+        self.ack = try w.accept(m, 0);
+    }
+    fn recv(ctx: *const anyopaque, _: u32) !wire.Msg {
+        const self: *PrefixRanks = @ptrCast(@alignCast(@constCast(ctx)));
+        defer self.ack = null;
+        var m = self.ack.?;
+        if (self.corrupt) m[4] += 1;
+        return m;
+    }
+    fn link(self: *PrefixRanks) wire.Link {
+        return .{ .ctx = self, .rank = 0, .size = 3, .vt = &.{ .send_op = send, .recv_op = recv, .send_now = sendPrompt, .recv_now = undefined } };
+    }
+};
+
+test "tensor prefix bypass resets a restored prompt on every rank without capture" {
+    const t = std.testing;
+    const cache = @import("../cache/prefix_cache.zig");
+    var ranks: PrefixRanks = .{};
+    var peer: distributed.Peer = .{ .link = .{ .group = undefined, .rank = 0, .size = 2 }, .mode = .tensor, .model = "", .split = null, .ready = true, .split_link = ranks.link(), .mirror_prefix = true, .prefix_owner = 7, .peer_pos = 3 };
+    peer.split_link.size = 2;
+    var table = AuxFake.table(&.{ .aux = &AuxFake.hooks });
+    table.release_slot = &PrefixRanks.releaseSlot;
+    var local: AuxFake = .{ .restored_at = 3, .capture = true };
+    var remote = local;
+    var host: Bound = .{ .table = &table, .model = &local, .dist_peer = &peer };
+    var worker: Bound = .{ .table = &table, .model = &remote };
+    var x: Transformer = undefined;
+    x.plugin = &host;
+    var y: Transformer = undefined;
+    y.plugin = &worker;
+    const w = &ranks.workers[0];
+    w.* = .{ .xfm = &y, .allocator = t.allocator, .active = true, .off = 3 };
+    defer w.deinit();
+
+    var loaded: @import("../../../host/registry/registry.zig").LoadedModel = undefined;
+    loaded.transformer = &x;
+    var hc = cache.HotPrefixCache.init(t.allocator, 2);
+    defer hc.deinit();
+    var ids = [_]u32{ 4, 8, 15, 16 };
+    var slot: @import("../slot.zig").Slot = undefined;
+    slot.model = &loaded;
+    slot.prefix_cache = &hc;
+    slot.ctx.plugin_slot = 7;
+    slot.full_prompt = &ids;
+    slot.skip_prefix_cache = true;
+    slot.vision_embeddings = null;
+    slot.cache.step = 3;
+    slot.moe_seq_offset = 3;
+    slot.cached_tokens = 3;
+    slot.restored_entry = 1;
+    const binding = cache.ModuleBinding.init(&x).?;
+    try t.expectEqual(0, try @import("../prefill.zig").restoreModulePrompt(undefined, &slot, binding));
+    try t.expect(local.slot == 7 and remote.slot == PrefixRanks.prefix.worker_slot);
+    try t.expect(local.restored_at == 0 and remote.restored_at == 0 and !local.capture and !remote.capture);
+    try t.expect(peer.peer_pos == 0 and w.off == 0 and slot.cache.step == 0 and slot.moe_seq_offset == 0);
+    try t.expect(slot.cached_tokens == 0 and slot.restored_entry == 0);
+    try t.expectEqualSlices(u32, &ids, w.prompt.items);
+}
+
+test "tensor prefix delayed cancellation cleanup leaves the queued request active" {
+    const t = std.testing;
+    const prefix = PrefixRanks.prefix;
+    var ranks: PrefixRanks = .{};
+    var peer: distributed.Peer = .{ .link = .{ .group = undefined, .rank = 0, .size = 2 }, .mode = .tensor, .model = "", .split = null, .ready = true, .split_link = ranks.link(), .mirror_prefix = true };
+    peer.split_link.size = 2;
+    var fake: AuxFake = .{};
+    const table = AuxFake.table(&.{});
+    var host: Bound = .{ .table = &table, .model = &fake, .dist_peer = &peer };
+    var x: Transformer = undefined;
+    x.plugin = &host;
+    var worker_table = table;
+    worker_table.release_slot = &PrefixRanks.releaseSlot;
+    var worker: Bound = .{ .table = &worker_table, .model = &fake };
+    var remote: Transformer = undefined;
+    remote.plugin = &worker;
+    const w = &ranks.workers[0];
+    w.* = .{ .xfm = &remote, .allocator = t.allocator };
+    defer w.deinit();
+
+    var cancelled: ForwardCtx = undefined;
+    cancelled.plugin_slot = 1;
+    try prefix.claim(&peer, cancelled.plugin_slot);
+    w.active = true;
+    w.off = 9;
+    peer.peer_pos = 9;
+    try prefix.claim(&peer, 2);
+    try t.expect(!w.active and w.off == 0 and peer.peer_pos == 0);
+    w.active = true;
+    w.off = 4;
+    peer.peer_pos = 4;
+    settle.release(&x, &cancelled);
+    var shell: ForwardCtx = undefined;
+    shell.plugin_slot = ForwardCtx.shell_slot;
+    settle.release(&x, &shell);
+    try t.expect(w.active and w.off == 4 and peer.peer_pos == 4 and peer.prefix_owner == 2);
+    prefix.release(&peer, 2);
+    try t.expect(!w.active and w.off == 0 and peer.peer_pos == 0);
+}
+
+test "tensor prefix mirrors whole boundaries, drains refusals and rejects a wrong acknowledgement" {
+    const t = std.testing;
+    const prefix = PrefixRanks.prefix;
+    var ranks: PrefixRanks = .{};
+    var peer: distributed.Peer = .{ .link = .{ .group = undefined, .rank = 0, .size = 3 }, .mode = .tensor, .model = "", .split = null, .ready = true, .split_link = ranks.link(), .mirror_prefix = true };
+    var table = AuxFake.table(&.{ .aux = &AuxFake.hooks });
+    table.release_slot = &PrefixRanks.releaseSlot;
+    var models = [_]AuxFake{ .{ .key = 70 }, .{ .resident = 8192 } };
+    var xs: [2]Transformer = undefined;
+    var bs: [2]Bound = undefined;
+    const cold = [_]i32{ distributed.OP_PLUGIN_PREFIX, @backingInt(prefix.Op.begin), 0, 0, 0, 4, 1, 0 };
+    for (&ranks.workers, &xs, &bs, &models) |*w, *x, *b, *f| {
+        b.* = .{ .table = &table, .model = f };
+        x.plugin = b;
+        w.* = .{ .xfm = x, .allocator = t.allocator };
+        try w.prompt.appendSlice(t.allocator, &.{ 4, 8, 15, 16 });
+        try t.expectEqual(0, (try w.accept(cold, 0))[7]);
+        w.off = 4;
+    }
+    defer for (&ranks.workers) |*w| w.deinit();
+    try prefix.claim(&peer, 1);
+    var bytes: u64 = 256;
+    try t.expect(try prefix.store(&peer, 3, 71, &bytes) == null);
+    for (&models) |*f| {
+        try t.expectEqual(1, f.frees);
+        f.key = 71;
+        f.captured = true;
+    }
+    ranks.room[1] = 8191;
+    try t.expect(try prefix.store(&peer, 3, 71, &bytes) == null);
+    for (&models, &ranks.workers) |*f, *w| {
+        try t.expectEqual(0, w.held.count());
+        try t.expectEqual(2, f.frees);
+        f.captured = true;
+    }
+    ranks.room[1] = 8192;
+    const id = (try prefix.store(&peer, 3, 71, &bytes)).?;
+    try t.expectEqual(8192, bytes);
+    prefix.release(&peer, 1);
+    for (models) |f| try t.expect(!f.capture);
+    try prefix.claim(&peer, 2);
+    try t.expect(prefix.restore(&peer, id, 3));
+    for (&ranks.workers, models) |*w, f| {
+        try t.expectEqual(3, w.off);
+        try t.expectEqual(prefix.worker_slot, f.slot);
+        try w.prompt.appendSlice(t.allocator, &.{ 4, 8, 15, 16 });
+        var warm = cold;
+        warm[4] = 3;
+        try t.expectEqual(0, (try w.accept(warm, 0))[7]);
+        w.off += 1;
+    }
+    for (&models) |*f| f.captured = true;
+    const other = (try prefix.store(&peer, 3, 71, &bytes)).?;
+    try t.expect(other > id);
+    prefix.drop(&peer, other);
+    models[0].fail_restore = true;
+    try t.expect(!prefix.restore(&peer, id, 3));
+    for (&ranks.workers, models) |*w, f| {
+        try t.expectEqual(2, f.restores);
+        try t.expectEqual(0, (try w.accept(cold, 0))[7]);
+        try t.expectEqual(0, w.off);
+    }
+    ranks.corrupt = true;
+    try t.expect(!prefix.restore(&peer, id, 3));
+    try t.expect(peer.failed and !peer.ready);
+}
 
 test "absent and short auxiliary tables refuse without calling hooks" {
     const t = std.testing;

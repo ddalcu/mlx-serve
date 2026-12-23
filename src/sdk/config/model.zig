@@ -1381,7 +1381,7 @@ pub const ModelConfig = struct {
 
     /// Whether this model serves /v1/embeddings meaningfully: encoder-only
     /// (BERT, EmbeddingGemma) or a decoder with a declared pooling contract
-    /// (Qwen3-Embedding). Drives capability advertising, never dispatch.
+    /// (Qwen3-Embedding). Such a model is listed as embeddings only and refuses text generation.
     pub fn hasEmbeddingCapability(self: *const ModelConfig) bool {
         return self.is_encoder_only or self.pooling_mode != null;
     }
