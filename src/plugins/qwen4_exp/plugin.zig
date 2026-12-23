@@ -26,6 +26,7 @@ const ple = @import("ple.zig");
 const prompt_int8 = @import("w8a8.zig");
 const lane_qmm = @import("../../sdk/blocks/qmm/lane_qmm.zig");
 const Resident = @import("../../sdk/weights/resident.zig").Resident;
+const weights_load = @import("../../sdk/weights/load.zig");
 const streamed = @import("../../sdk/weights/streamed.zig");
 const glp_stack = @import("../../sdk/weights/glp.zig");
 const MAX_BATCH_ROWS = @import("../../engines/mlx/batched/layered.zig").MAX_BATCH_ROWS;
@@ -233,14 +234,13 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     };
 }
 
-/// `lm_head_mxfp8` as the load settings state it; null = the default (on for a quantized pack on an integrated CUDA
-/// GPU).
-fn headMxfp8Setting(settings_json: []const u8) ?bool {
-    if (settings_json.len == 0) return null;
-    const S = struct { lm_head_mxfp8: ?bool = null };
-    const parsed = std.json.parseFromSlice(S, gpa, settings_json, .{ .ignore_unknown_fields = true }) catch return null;
+const LoadFlags = struct { lm_head_mxfp8: ?bool = null, mtp: ?bool = null };
+
+fn parseLoadFlags(settings_json: []const u8) LoadFlags {
+    if (settings_json.len == 0) return .{};
+    const parsed = std.json.parseFromSlice(LoadFlags, gpa, settings_json, .{ .ignore_unknown_fields = true }) catch return .{};
     defer parsed.deinit();
-    return parsed.value.lm_head_mxfp8;
+    return parsed.value;
 }
 
 fn kvBitsSetting(settings_json: []const u8) u64 {
@@ -262,6 +262,8 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     errdefer m.scratch.deinit();
     m.cfg = try toModelConfig(gpa, config.of(ctx.parsed), ctx.model_dir.slice());
     errdefer m.cfg.deinit(gpa);
+    const flags = parseLoadFlags(ctx.settings_json.slice());
+    if (flags.mtp == false) m.cfg.mtp_override = false;
     const taken = if (ctx.weights) |src| Resident.take(src) else null;
     m.weights = taken orelse try model.loadModelWeights(io, gpa, ctx.model_dir.slice(), &m.cfg, false);
     errdefer m.weights.deinit();
@@ -302,7 +304,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     const w8a8_wanted = prompt_int8.requested(config.of(ctx.parsed), ctx.settings_json.slice());
     const requested: prompt_int8.Mode = if (m.experts != null) .off else w8a8_wanted;
     m.trunk = try trunk_load.load(io, gpa, &m.cfg, &m.weights, .{
-        .head_mxfp8 = lmHeadMxfp8On(headMxfp8Setting(ctx.settings_json.slice()), null, mlx.cudaIntegrated(), true, m.cfg.quant_bits),
+        .head_mxfp8 = lmHeadMxfp8On(flags.lm_head_mxfp8, null, mlx.cudaIntegrated(), true, m.cfg.quant_bits),
         .ctx = ctx,
         .trunk_quant = config.of(ctx.parsed).trunk_quant,
         .expert_quant = config.of(ctx.parsed).expert_quant,
@@ -768,19 +770,32 @@ fn meters(mp: *anyopaque, slot: u32, out: *abi.Str) callconv(.c) void {
 fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
     const c = config.of(p);
     const streaming = streamed.Setting.parse(settings.slice()) != null;
-    out.* = shards +| if (streaming) @as(u64, 0) else prompt_int8.resident(prompt_int8.requested(c, settings.slice()));
+    const mtp_bytes: u64 = if (!c.modelopt and parseLoadFlags(settings.slice()).mtp == false)
+        weights_load.mtpWeightBytes(std.Io.Threaded.global_single_threaded.io(), gpa, model_dir.slice())
+    else
+        0;
+    var ngram_bytes: u64 = 0;
+    if (c.embedded_ngram) {
+        var mc = toModelConfig(gpa, c, null) catch |e| return Verdict.named(.failed, @errorName(e));
+        defer mc.deinit(gpa);
+        const spec = model.qwen4EmbeddedSpec(&mc) catch |e| return Verdict.named(.failed, @errorName(e));
+        if (tryInspectEmbedded(model_dir.slice(), spec)) |bytes| {
+            ngram_bytes = bytes;
+        } else |e| return Verdict.named(.failed, @errorName(e));
+    }
+    const skip_bytes = ngram_bytes +| mtp_bytes;
+    if (skip_bytes > shards) return Verdict.named(.failed, if (ngram_bytes > 0) "InvalidEmbeddedNgramTable" else "InvalidMtpPayload");
+    out.* = (shards - skip_bytes) +| if (streaming) @as(u64, 0) else prompt_int8.resident(prompt_int8.requested(c, settings.slice()));
     if (glp_stack.launchFor(model_dir.slice())) |armed| {
         defer glp_stack.releaseVector(armed.vector);
-        out.* += @import("glp.zig").residentBytes(armed);
+        out.* +|= @import("glp.zig").residentBytes(armed);
     }
-    if (!c.embedded_ngram) return .ok;
-    var mc = toModelConfig(gpa, c, null) catch |e| return Verdict.named(.failed, @errorName(e));
-    defer mc.deinit(gpa);
-    const spec = model.qwen4EmbeddedSpec(&mc) catch |e| return Verdict.named(.failed, @errorName(e));
-    const info = (@import("qwen4_exp.zig").inspectEmbedded(model_dir.slice(), spec) catch |e| return Verdict.named(.failed, @errorName(e))) orelse return .ok;
-    if (info.payload_bytes > shards) return Verdict.named(.failed, "InvalidEmbeddedNgramTable");
-    out.* -= info.payload_bytes;
     return .ok;
+}
+
+fn tryInspectEmbedded(model_dir: []const u8, spec: anytype) !u64 {
+    const info = (try @import("qwen4_exp.zig").inspectEmbedded(model_dir, spec)) orelse return 0;
+    return info.payload_bytes;
 }
 
 /// The tiny pack the conformance suite runs: four layers (GDN and QSA attention), the PLE, bf16 weights.
@@ -805,6 +820,42 @@ test "qwen4_exp resident bill: an embedded n-gram table's payload is not residen
     c.embedded_ngram = false;
     try std.testing.expect(residentBytes(&.{ .private = &c }, .of(dir), .{}, 1000, &out).isOk());
     try std.testing.expectEqual(@as(u64, 1000), out);
+}
+
+test "qwen4_exp resident bill subtracts embedded MTP payload only for non-ModelOpt when mtp is false" {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = std.testing.tmpDir(.{ .iterate = true });
+    defer td.cleanup();
+    try @import("ple_table.zig").writeFixture(&td, .valid);
+    const prev_idx = try td.dir.readFileAlloc(io, "model.safetensors.index.json", std.testing.allocator, .limited(64 << 10));
+    defer std.testing.allocator.free(prev_idx);
+    const merged_idx = try std.fmt.allocPrint(std.testing.allocator, "{s},\"language_model.model.mtp.fc_hidden.weight\":\"model.safetensors\"}}}}", .{prev_idx[0 .. prev_idx.len - 2]});
+    defer std.testing.allocator.free(merged_idx);
+    try td.dir.writeFile(io, .{ .sub_path = "model.safetensors.index.json", .data = merged_idx });
+    const header = "{\"model.embed_tokens.weight\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"language_model.model.mtp.fc_hidden.weight\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[4,12]}}";
+    var shard_buf: [8 + header.len + 12]u8 = @splat(0);
+    std.mem.writeInt(u64, shard_buf[0..8], header.len, .little);
+    @memcpy(shard_buf[8..][0..header.len], header);
+    try td.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &shard_buf });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path[0..try td.dir.realPath(io, &path)];
+    var c: config.Config = .{};
+    var out: u64 = 0;
+    for ([_]abi.Str{ .{}, .of("{\"mtp\":true}") }) |s| {
+        try std.testing.expect(residentBytes(&.{ .private = &c }, .of(dir), s, 1000, &out).isOk());
+        try std.testing.expectEqual(@as(u64, 1000), out);
+    }
+    try std.testing.expect(residentBytes(&.{ .private = &c }, .of(dir), .of("{\"mtp\":false}"), 1000, &out).isOk());
+    try std.testing.expectEqual(@as(u64, 992), out);
+    // ModelOpt packs can reload MTP expert banks independently, so do not subtract.
+    c.modelopt = true;
+    try std.testing.expect(residentBytes(&.{ .private = &c }, .of(dir), .of("{\"mtp\":false}"), 1000, &out).isOk());
+    try std.testing.expectEqual(@as(u64, 1000), out);
+    // Combined embedded n-gram (120) + MTP (8) validates against shards before subtracting.
+    c = .{ .vocab_size = 1, .ngram_size = 3, .heads_per_ngram = 1, .ngram_vocab_base = 2, .ngram_vocab_divisor = 6, .ple_embed_dim = 64, .split_ngram_parts = 3, .ple_layer_idx = 1, .embedded_ngram = true };
+    try std.testing.expect(residentBytes(&.{ .private = &c }, .of(dir), .of("{\"mtp\":false}"), 1000, &out).isOk());
+    try std.testing.expectEqual(@as(u64, 1000 - 120 - 8), out);
+    try std.testing.expect(!residentBytes(&.{ .private = &c }, .of(dir), .of("{\"mtp\":false}"), 125, &out).isOk());
 }
 
 test "qwen4_exp tokenArray: a tensor rank's host ids for a prompt chunk wider than 4096 rows are one [1, n] array" {

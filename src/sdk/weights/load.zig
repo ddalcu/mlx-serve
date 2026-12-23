@@ -9,6 +9,7 @@ const resident = @import("resident.zig");
 const shard_mod = @import("shard.zig");
 const pd = @import("../util/pack_dir.zig");
 const modelopt_pack = @import("../quant/nvfp4/modelopt_pack.zig");
+const mlx_gguf = @import("../quant/gguf/claim.zig");
 const system = @import("../util/system.zig");
 const affineParamsFromGeometry = @import("../quant/params.zig").affineParamsFromGeometry;
 pub const Weights = resident.Weights;
@@ -41,6 +42,7 @@ pub const LoadOpts = struct {
     audio_tower: bool = false,
     keep_f16: bool = false,
     skip: ?*const fn (key: []const u8) bool = null,
+    skip_mtp: bool = false,
     keep_key: ?KeepKey = null,
     defer_qwen4_norms: bool = false,
     dsv41: bool = false,
@@ -646,9 +648,128 @@ fn keepsShardKey(key: []const u8, opts: LoadOpts, plugin_filtered: *bool) bool {
 
 /// `shouldKeepWeightKey`, plus Qwen3-ASR's `audio_tower.*` under the same media gate.
 pub fn keepsTensor(key: []const u8, opts: LoadOpts) bool {
+    if (opts.skip_mtp and isMtpWeightKey(key)) return false;
     if (opts.modelopt and modelopt_pack.skipsAtLoad(key)) return false;
     if (opts.audio_tower and opts.vision and std.mem.startsWith(u8, key, "audio_tower.")) return true;
     return shouldKeepWeightKey(key, opts.vision);
+}
+
+/// True for embedded in-checkpoint MTP head tensors across supported checkpoint layouts.
+pub fn isMtpWeightKey(key: []const u8) bool {
+    inline for (.{ "mtp_", "mtp.", "model.mtp_", "model.mtp.", "language_model.mtp.", "language_model.model.mtp." }) |head| {
+        if (std.mem.startsWith(u8, key, head)) return true;
+    }
+    return false;
+}
+
+/// Sum the stored payload bytes of embedded MTP tensors (`isMtpWeightKey`) from safetensors
+/// headers alone, without reading tensor data. Bounds offsets to each shard's payload, merges
+/// overlaps, and drops ranges aliasing retained tensors; returns 0 for GGUF-served packs or
+/// when no readable safetensors headers exist.
+pub fn mtpWeightBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) u64 {
+    if (mlx_gguf.weightBytes(io, model_dir) != null) return 0;
+    var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true }) catch return 0;
+    defer dir.close(io);
+    var referenced = resident.indexShardSet(io, dir);
+    defer if (referenced) |*r| resident.freeShardSet(r);
+
+    var index_arena = std.heap.ArenaAllocator.init(allocator);
+    defer index_arena.deinit();
+    const owners: ?Owners = indexOwners(io, index_arena.allocator(), dir);
+
+    var shards: std.ArrayList([]const u8) = .empty;
+    if (owners) |o| {
+        var seen: std.StringHashMapUnmanaged(void) = .empty;
+        var vit = o.valueIterator();
+        while (vit.next()) |name| {
+            if (!std.mem.endsWith(u8, name.*, ".safetensors")) continue;
+            if (std.mem.indexOf(u8, name.*, "..") != null) continue;
+            if (seen.contains(name.*)) continue;
+            seen.put(index_arena.allocator(), name.*, {}) catch return 0;
+            shards.append(index_arena.allocator(), name.*) catch return 0;
+        }
+    } else {
+        var it = dir.iterate();
+        while (it.next(io) catch null) |entry| {
+            if (entry.kind != .file and entry.kind != .sym_link) continue;
+            if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
+            if (referenced) |r| if (!r.contains(entry.name)) continue;
+            const dup = index_arena.allocator().dupe(u8, entry.name) catch return 0;
+            shards.append(index_arena.allocator(), dup) catch return 0;
+        }
+    }
+
+    const Range = struct {
+        start: u64,
+        end: u64,
+        fn lessThan(_: void, a: @This(), b: @This()) bool {
+            return a.start < b.start;
+        }
+    };
+    var shard_arena = std.heap.ArenaAllocator.init(allocator);
+    defer shard_arena.deinit();
+    var total: u64 = 0;
+    for (shards.items) |shard_name| {
+        _ = shard_arena.reset(.retain_capacity);
+        const sa = shard_arena.allocator();
+        const f = dir.openFile(io, shard_name, .{}) catch continue;
+        defer f.close(io);
+        const st = f.stat(io) catch continue;
+        if (st.size < 8) continue;
+        var len_buf: [8]u8 = undefined;
+        if ((f.readPositionalAll(io, &len_buf, 0) catch continue) != 8) continue;
+        const hlen = std.mem.readInt(u64, &len_buf, .little);
+        if (hlen == 0 or hlen > (64 << 20) or st.size - 8 < hlen) continue;
+        const data_bytes = st.size - 8 - hlen;
+        const hdr = sa.alloc(u8, @intCast(hlen)) catch continue;
+        if ((f.readPositionalAll(io, hdr, 8) catch continue) != hdr.len) continue;
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, sa, hdr, .{}) catch continue;
+        if (parsed != .object) continue;
+
+        var ranges: std.ArrayList(Range) = .empty;
+        var kept: std.ArrayList(Range) = .empty;
+        var kit = parsed.object.iterator();
+        while (kit.next()) |e| {
+            const k = e.key_ptr.*;
+            if (e.value_ptr.* != .object) continue;
+            const offs = e.value_ptr.object.get("data_offsets") orelse continue;
+            if (offs != .array or offs.array.items.len != 2) continue;
+            if (offs.array.items[0] != .integer or offs.array.items[1] != .integer) continue;
+            const start_i = offs.array.items[0].integer;
+            const end_i = offs.array.items[1].integer;
+            if (start_i < 0 or end_i <= start_i) continue;
+            const start: u64 = @intCast(start_i);
+            const end: u64 = @intCast(end_i);
+            if (end > data_bytes) continue;
+            if (isMtpWeightKey(k)) {
+                if (owners) |o| {
+                    const owner = o.get(k) orelse continue;
+                    if (!std.mem.eql(u8, owner, shard_name)) continue;
+                }
+                ranges.append(sa, .{ .start = start, .end = end }) catch continue;
+            } else {
+                kept.append(sa, .{ .start = start, .end = end }) catch continue;
+            }
+        }
+        if (ranges.items.len == 0) continue;
+        std.mem.sort(Range, ranges.items, {}, Range.lessThan);
+        var cur_s: ?u64 = null;
+        var cur_e: u64 = 0;
+        outer: for (ranges.items) |r| {
+            for (kept.items) |kr| if (r.start < kr.end and kr.start < r.end) continue :outer;
+            if (cur_s) |cs| {
+                if (r.start <= cur_e) {
+                    cur_e = @max(cur_e, r.end);
+                    continue;
+                }
+                total +|= cur_e - cs;
+            }
+            cur_s = r.start;
+            cur_e = r.end;
+        }
+        if (cur_s) |cs| total +|= cur_e - cs;
+    }
+    return total;
 }
 
 /// True if the safetensors weight `key` should be retained for the text
@@ -838,4 +959,69 @@ test "loadWeightsFromOpenDir skips vision-only shards completely when vision is 
     try testing.expect(!mlx.errorPending());
     try testing.expectError(error.MlxError, loadWeightsOpt(io, a, dir_path, .{ .vision = true }));
     try testing.expect(mlx.takeErrorIf("[load_safetensors]"));
+}
+
+test "isMtpWeightKey and mtpWeightBytes cover embedded MTP layouts, subdirs, overlaps, and bounds" {
+    const testing = std.testing;
+    inline for (.{
+        "mtp_norm.weight",
+        "mtp.fc_hidden.weight",
+        "model.mtp_linear.weight",
+        "model.mtp.layers.0.self_attn.k_proj.weight",
+        "language_model.mtp.layers.0.self_attn.k_proj.weight",
+        "language_model.model.mtp.layers.0.mlp.experts.down_proj",
+    }) |k| try testing.expect(isMtpWeightKey(k));
+    inline for (.{
+        "model.embed_tokens.weight",
+        "language_model.model.layers.0.mlp.experts.down_proj",
+        "model.layers.0.self_attn.q_proj.weight",
+    }) |k| try testing.expect(!isMtpWeightKey(k));
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "sub");
+    const h1 = "{\"model.embed_tokens.weight\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"mtp.alias.weight\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},\"language_model.model.mtp.fc_hidden.weight\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[4,12]}}";
+    // Overlapping range [0,8] + [4,10] merges to 10 bytes; out-of-bounds [0,999] is ignored.
+    const h2 = "{\"language_model.model.mtp.fc_hidden.weight\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]},\"mtp_norm.weight\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]},\"mtp.overlap.weight\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[4,10]},\"mtp.oob.weight\":{\"dtype\":\"F32\",\"shape\":[9],\"data_offsets\":[0,999]}}";
+    const h3 = "{\"model.mtp.sub.weight\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
+    var s1: [8 + h1.len + 12]u8 = @splat(0);
+    std.mem.writeInt(u64, s1[0..8], h1.len, .little);
+    @memcpy(s1[8..][0..h1.len], h1);
+    var s2: [8 + h2.len + 12]u8 = @splat(0);
+    std.mem.writeInt(u64, s2[0..8], h2.len, .little);
+    @memcpy(s2[8..][0..h2.len], h2);
+    var s3: [8 + h3.len + 4]u8 = @splat(0);
+    std.mem.writeInt(u64, s3[0..8], h3.len, .little);
+    @memcpy(s3[8..][0..h3.len], h3);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.safetensors", .data = &s1 });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "b.safetensors", .data = &s2 });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "sub/c.safetensors", .data = &s3 });
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"model.embed_tokens.weight\":\"a.safetensors\",\"mtp.alias.weight\":\"a.safetensors\",\"language_model.model.mtp.fc_hidden.weight\":\"a.safetensors\",\"mtp_norm.weight\":\"b.safetensors\",\"mtp.overlap.weight\":\"b.safetensors\",\"mtp.oob.weight\":\"b.safetensors\",\"model.mtp.sub.weight\":\"sub/c.safetensors\"}}",
+    });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = pbuf[0..try tmp.dir.realPath(testing.io, &pbuf)];
+    // Duplicate fc_hidden in b.safetensors skipped; overlap [0,8]U[4,10]=10; oob skipped; sub/c=4 => 8+10+4=22.
+    try testing.expectEqual(@as(u64, 22), mtpWeightBytes(testing.io, testing.allocator, dir_path));
+}
+
+test "loadWeightsFromOpenDir skip_mtp keeps NoWeightFiles guard on MTP-only checkpoints" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const h = "{\"language_model.model.mtp.fc_hidden.weight\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
+    var s: [8 + h.len + 4]u8 = @splat(0);
+    std.mem.writeInt(u64, s[0..8], h.len, .little);
+    @memcpy(s[8..][0..h.len], h);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &s });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"language_model.model.mtp.fc_hidden.weight\":\"model.safetensors\"}}",
+    });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    try testing.expectError(error.NoWeightFiles, loadWeightsOpt(io, a, dir_path, .{ .skip_mtp = true }));
 }
