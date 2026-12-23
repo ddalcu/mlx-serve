@@ -2253,6 +2253,13 @@ pub const HotPrefixCache = struct {
         return cp.pos;
     }
 
+    /// `peekMatchedTokens` among the entries a plugin owns, those that restore whole.
+    pub fn peekModuleTokens(self: *const HotPrefixCache, binding: ModuleBinding, prompt_ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig) usize {
+        if (!self.ram_enabled or self.max_entries == 0) return 0;
+        const m = self.findBestRestorableMatchWithModule(prompt_ids, has_tools, &.{}, quant_config, false, null, .{ .binding = binding, .media_rows = null, .cuts = false }) orelse return 0;
+        return m.shared;
+    }
+
     pub const KvExportMatch = struct { entry: *const Entry, n: usize, checkpoints: []const SSMCheckpoint };
 
     /// The text entry restoring the most of `prompt_ids`, cut to that length: what a peer export of a model whose
@@ -13572,6 +13579,27 @@ test "HotPrefixCache module: longest exact checkpoint wins and KV lookup cannot 
     try testing.expectEqual(@as(usize, 4), cache.restoreModule(binding, hit.entry_id, 17));
     try testing.expectEqual(@as(?*ModuleFake.Snap, &long), fake.restored);
     try testing.expectEqual(@as(u32, 17), fake.slot);
+}
+
+test "HotPrefixCache module: peekModuleTokens reads a whole restore's length and changes nothing" {
+    const dense = kv_quant.KVQuantConfig.dense;
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 4);
+    defer cache.deinit();
+    var entry: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    _ = try entry.put(&cache, binding, &.{});
+    const used = cache.entries.items[0].last_used;
+    try testing.expectEqual(@as(usize, 4), cache.peekModuleTokens(binding, &.{ 1, 2, 3, 4, 5 }, false, dense));
+    try testing.expectEqual(@as(usize, 0), cache.peekMatchedTokens(&.{ 1, 2, 3, 4, 5 }, false, dense, false));
+    try testing.expectEqual(@as(usize, 0), cache.peekModuleTokens(binding, &.{ 1, 2, 3, 4 }, false, dense)); // nothing left to forward
+    try testing.expectEqual(@as(usize, 0), cache.peekModuleTokens(binding, &.{ 1, 2, 3, 9, 9 }, false, dense)); // only a cut serves it
+    var keyed = binding;
+    keyed.variant = 7;
+    try testing.expectEqual(@as(usize, 0), cache.peekModuleTokens(keyed, &.{ 1, 2, 3, 4, 5 }, false, dense));
+    try testing.expect(fake.restored == null and fake.n_cuts == 0 and cache.entries.items[0].last_used == used);
 }
 
 test "HotPrefixCache module: an entry that outruns the prompt or leaves it is restored at what the plugin cuts it to" {
