@@ -1,4 +1,4 @@
-//! W8A8 in FP8 for music DiT linears on CUDA (LOSSY; on by default, `--no-w8a8` off, the int8 NAX route's switch).
+//! W8A8 in FP8 for DiT linears (music, FLUX.2) on CUDA (LOSSY; on by default, `--no-w8a8` off, the int8 NAX route's switch).
 //! The weight is requantized at load to MXFP8 (e4m3, one e8m0 scale per 32 along K) and each call quantizes x
 //! the same way, so the GEMM runs on the FP8 tensor cores through MLX's cuBLASLt `qqmm`: ~2.8x the bf16 rate on
 //! an RTX 5060 Ti at DiT shapes (750..1500 rows), at ~3.8% relative rms error per linear against bf16.
@@ -18,7 +18,7 @@ pub fn enabled() bool {
 
 /// Whether an [N, K] linear takes the route.
 pub fn eligible(n: u32, k: u32) bool {
-    return enabled() and k % 32 == 0 and n % 32 == 0;
+    return enabled() and @import("../dit/w8a8_bill.zig").mxfp8Eligible(k, n);
 }
 
 pub const Weight = struct {
@@ -40,9 +40,13 @@ pub const Weight = struct {
 
     /// From a dense `[N, K]` weight.
     pub fn fromDense(w: mlx.mlx_array, s: mlx.mlx_stream) !Weight {
+        // MLX's quantizer for a transposed view leaves its outputs unwritten on CUDA: always hand it rows.
+        var rows = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(rows);
+        try mlx.check(mlx.mlx_contiguous(&rows, w, false, s));
         var qv = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(qv);
-        try mlx.check(mlx.mlx_quantize(&qv, w, mlx.mlx_optional_int.some(GROUP), mlx.mlx_optional_int.some(8), "mxfp8", .{ .ctx = null }, s));
+        try mlx.check(mlx.mlx_quantize(&qv, rows, mlx.mlx_optional_int.some(GROUP), mlx.mlx_optional_int.some(8), "mxfp8", .{ .ctx = null }, s));
         var out = Weight{ .w = mlx.mlx_array_new(), .scales = mlx.mlx_array_new() };
         errdefer out.deinit();
         try mlx.check(mlx.mlx_vector_array_get(&out.w, qv, 0));
@@ -125,6 +129,20 @@ test "mxfp8_cuda: within its error bar of the bf16 product at a DiT shape" {
     try mlx.check(mlx.mlx_array_item_float32(&b, den));
     // MXFP8 on both operands: a few percent of the signal, never a broken GEMM.
     try std.testing.expect(@sqrt(a / b) < 0.06);
+}
+
+test "mxfp8_cuda: a transposed view quantizes to its row-major copy's bytes" {
+    if (!mlx.cudaAvailable() or mlx.cudaComputeCapability(.major) < 10) return error.SkipZigTest;
+    const ops = @import("../../../mlx/ops.zig");
+    var g = ops.Graph.init(std.testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const view = try g.transpose(try @import("../dit/testkit.zig").randn(&g, &.{ 512, 256 }, 5, .bfloat16, 0.05), &.{ 1, 0 });
+    var got = try Weight.fromDense(view, g.s);
+    defer got.deinit();
+    var want = try Weight.fromDense(try g.contiguous(view), g.s);
+    defer want.deinit();
+    try ops.expectBitEqual(got.w, want.w);
+    try ops.expectBitEqual(got.scales, want.scales);
 }
 
 fn sq(x: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {

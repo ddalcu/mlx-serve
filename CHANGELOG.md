@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Edits are written faster when the reply repeats a file with small changes**: a draft copied from the prompt goes on past a single changed token, and later copies carry the new one (Qwen3.6-27B with MTP: 28% more tok/s over five file edits on an M5 Ultra).
+
 - **Nemotron Labs Dory 2.0 4B** runs on Apple Silicon with one to four passes through its recurrent layers. Set `n_recurrent_loops` in Model Settings → Config overrides and reload to change the checkpoint’s default.
 
 - **Control-token spellings in chat content stay text in two more cases**: a sanitize marker (U+F0000/U+F0001) inside a spelling no longer unmarks it, and DeepSeek's fullwidth-bar tags count as control tokens on every model even when not flagged special (DeepSeek-V4.1's task and reminder tokens, the FIM tags of DeepSeek V3/R1).

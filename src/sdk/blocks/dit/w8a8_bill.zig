@@ -17,6 +17,24 @@ pub fn shapeEligible(k: u32, n: u32) bool {
     return k % block_k == 0 and n % tile_n == 0;
 }
 
+/// The weight shape the CUDA MXFP8 route takes (`linear/mxfp8_cuda.zig`).
+pub fn mxfp8Eligible(k: u32, n: u32) bool {
+    return k % 32 == 0 and n % 32 == 0;
+}
+
+/// What a loader leaves of a converted [N, K] linear: int8 with a scale per row, or e4m3 with a scale byte per 32 of K.
+pub const Copy = enum {
+    int8,
+    mxfp8,
+
+    fn bytes(self: Copy, n: u64, k: u64) u64 {
+        return n * k + switch (self) {
+            .int8 => 4 * n,
+            .mxfp8 => n * k / 32,
+        };
+    }
+};
+
 /// The block attention and MLP linears of every DiT the loaders convert (Krea `blocks.N.attn.wq`,
 /// Qwen-Image and MageFlow `transformer_blocks.N.img_mlp...`, H3 `blocks.N.mlp.fc1` and its token
 /// refiner, FLUX.2 `transformer_blocks.N.ff.linear_in` and `single_transformer_blocks.N.attn.to_out`,
@@ -50,8 +68,8 @@ fn shape2(v: std.json.Value) ?[2]u64 {
     return .{ @intCast(sh.array.items[0].integer), @intCast(sh.array.items[1].integer) };
 }
 
-/// The int8 copy's bytes for the 2-D weight `wkey` when the loaders would convert it.
-fn int8Bytes(h: std.json.ObjectMap, wkey: []const u8, a: std.mem.Allocator, eligible: *const fn (u32, u32) bool) ?u64 {
+/// The copy's bytes for the 2-D weight `wkey` when the loaders would convert it.
+fn copyBytes(h: std.json.ObjectMap, wkey: []const u8, a: std.mem.Allocator, copy: Copy, eligible: *const fn (u32, u32) bool) ?u64 {
     if (!converted(wkey)) return null;
     const w = h.get(wkey) orelse return null;
     const wsh = shape2(w) orelse return null;
@@ -62,13 +80,13 @@ fn int8Bytes(h: std.json.ObjectMap, wkey: []const u8, a: std.mem.Allocator, elig
         break :blk wsh[1];
     };
     if (!eligible(@intCast(k), @intCast(wsh[0]))) return null;
-    return wsh[0] * k + 4 * wsh[0];
+    return copy.bytes(wsh[0], k);
 }
 
 /// A shard's resident bytes from its JSON header (`header_len` = the header's byte length): 8 + header + every
-/// tensor, a converted linear at its int8 copy. `eligible(k, n)` is the route's per-linear answer. Null when the
+/// tensor, a converted linear at its `copy`. `eligible(k, n)` is the route's per-linear answer. Null when the
 /// header does not parse.
-pub fn residentFromHeader(a: std.mem.Allocator, header: []const u8, eligible: *const fn (u32, u32) bool) ?u64 {
+pub fn residentFromHeader(a: std.mem.Allocator, header: []const u8, copy: Copy, eligible: *const fn (u32, u32) bool) ?u64 {
     const h = std.json.parseFromSliceLeaky(std.json.Value, a, header, .{}) catch return null;
     if (h != .object) return null;
     var total: u64 = 8 + header.len;
@@ -77,10 +95,10 @@ pub fn residentFromHeader(a: std.mem.Allocator, header: []const u8, eligible: *c
         const key = e.key_ptr.*;
         if (std.mem.eql(u8, key, "__metadata__")) continue;
         if (std.mem.endsWith(u8, key, ".weight")) {
-            total += int8Bytes(h.object, key, a, eligible) orelse tensorBytes(e.value_ptr.*);
+            total += copyBytes(h.object, key, a, copy, eligible) orelse tensorBytes(e.value_ptr.*);
         } else if (std.mem.endsWith(u8, key, ".scales") or std.mem.endsWith(u8, key, ".biases")) {
             const base = std.fmt.allocPrint(a, "{s}.weight", .{key[0 .. key.len - 7]}) catch return null;
-            if (int8Bytes(h.object, base, a, eligible) == null) total += tensorBytes(e.value_ptr.*);
+            if (copyBytes(h.object, base, a, copy, eligible) == null) total += tensorBytes(e.value_ptr.*);
         } else total += tensorBytes(e.value_ptr.*);
     }
     return total;

@@ -262,25 +262,25 @@ pub fn prefillKeepsCudaGraphs() bool {
     return !cudaIntegrated();
 }
 
-var cuda_graphs_on = true;
-var cuda_graphs_fn: ?*const fn (bool) callconv(.c) void = null;
-var cuda_graphs_looked = false;
+const CudaGraphs = struct { on: bool = true, looked: bool = false, set: ?*const fn (bool) callconv(.c) void = null };
+pub const cuda_graphs_shared = @import("../sdk/util/shared.zig").Shared(CudaGraphs, "mlx_cuda_graphs", .{}, @This());
 
 /// Turns MLX's CUDA graphs on or off (`mlx_cuda_set_graphs` in the patched libmlx; a libmlx
 /// without it keeps them on) and returns the previous state. Inference thread only.
 pub fn setCudaGraphs(on: bool) bool {
-    const was = cuda_graphs_on;
+    const st = cuda_graphs_shared.get();
+    const was = st.on;
     if (comptime builtin.os.tag != .linux) return was;
     if (on == was) return was;
-    if (!cuda_graphs_looked) {
-        cuda_graphs_looked = true;
+    if (!st.looked) {
+        st.looked = true;
         if (std.c.dlopen(null, .{ .LAZY = true })) |self| {
-            if (std.c.dlsym(self, "mlx_cuda_set_graphs")) |f| cuda_graphs_fn = @ptrCast(@alignCast(f));
+            if (std.c.dlsym(self, "mlx_cuda_set_graphs")) |f| st.set = @ptrCast(@alignCast(f));
         }
     }
-    const f = cuda_graphs_fn orelse return was;
+    const f = st.set orelse return was;
     f(on);
-    cuda_graphs_on = on;
+    st.on = on;
     return was;
 }
 

@@ -8,6 +8,7 @@ const ops = @import("../../../mlx/ops.zig");
 const log = @import("../../util/log.zig");
 const lora_mod = @import("../../weights/lora.zig");
 const w8a8 = @import("w8a8.zig");
+const mxfp8 = @import("../linear/mxfp8_cuda.zig");
 const Weights = @import("../../weights/load.zig").Weights;
 
 const Graph = ops.Graph;
@@ -59,6 +60,8 @@ pub fn MixedLinear(comptime bf16_input: bool) type {
         lora_count: u8 = 0,
         /// The int8 copy that REPLACES `w`/`scales`/`biases` (`--w8a8`), built by `toW8a8`.
         w8: ?w8a8.Weight = null,
+        /// The MXFP8 copy that replaces them on CUDA with FP8 tensor cores (`mxfp8_cuda`), built by `toMxfp8`.
+        mx8: ?mxfp8.Weight = null,
 
         const Self = @This();
 
@@ -102,6 +105,7 @@ pub fn MixedLinear(comptime bf16_input: bool) type {
 
         pub fn deinit(self: *Self) void {
             if (self.w8) |*q| q.deinit();
+            if (self.mx8) |*q| q.deinit();
             _ = mlx.mlx_array_free(self.w);
             if (self.quantized) {
                 _ = mlx.mlx_array_free(self.scales);
@@ -114,9 +118,20 @@ pub fn MixedLinear(comptime bf16_input: bool) type {
             var g = parent.scope();
             defer g.deinit();
             const xin = if (bf16_input) try g.astype(x, .bfloat16) else x;
-            var o = if (self.w8) |*q| try g.adopt(try w8a8.forward(try g.astype(xin, .bfloat16), q, g.s)) else try self.matmul(&g, xin);
+            var o = if (self.w8) |*q|
+                try g.adopt(try w8a8.forward(try g.astype(xin, .bfloat16), q, g.s))
+            else if (self.mx8) |*q|
+                try g.adopt(try mxfp8.forward(xin, q, g.s))
+            else
+                try self.matmul(&g, xin);
             if (self.add_bias) |b| o = try g.add(o, b);
             return parent.keep(try self.addLora(&g, o, xin));
+        }
+
+        /// The MXFP8 weight when the product alone is this linear: no additive bias, no adapter.
+        pub fn fp8(self: *const Self) ?*const mxfp8.Weight {
+            if (self.mx8 == null or self.add_bias != null or self.lora_count != 0) return null;
+            return &self.mx8.?;
         }
 
         /// `o` plus every attached adapter's delta on `x`.
@@ -135,12 +150,28 @@ pub fn MixedLinear(comptime bf16_input: bool) type {
 
         pub fn outFeatures(self: *const Self) u32 {
             if (self.w8) |q| return @intCast(q.n);
+            if (self.mx8) |q| return @intCast(mlx.getShape(q.w)[0]);
             return @intCast(if (self.quantized) mlx.getShape(self.w)[0] else mlx.getShape(self.w)[1]);
         }
 
         /// Replace the weights with their int8 copy when the route takes this shape.
         pub fn toW8a8(self: *Self, s: S) !void {
             self.w8 = try w8a8.takeLinear(&self.w, &self.scales, &self.biases, self.bits, self.group_size, s);
+        }
+
+        /// Replace the weights with their MXFP8 copy when the CUDA route takes this shape.
+        pub fn toMxfp8(self: *Self, s: S) !void {
+            const in: c_int = if (self.quantized) mlx.getShape(self.scales)[1] * @as(c_int, @intCast(self.group_size)) else mlx.getShape(self.w)[0];
+            if (!mxfp8.eligible(self.outFeatures(), @intCast(in))) return;
+            self.mx8 = if (self.quantized)
+                try mxfp8.Weight.fromAffine(self.w, self.scales, self.biases, self.bits, self.group_size, s)
+            else blk: {
+                var t = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(t);
+                try mlx.check(mlx.mlx_transpose_axes(&t, self.w, &[_]c_int{ 1, 0 }, 2, s));
+                break :blk try mxfp8.Weight.fromDense(t, s);
+            };
+            w8a8.release(&.{ &self.w, &self.scales, &self.biases });
         }
 
         /// Install the stacked adapter Refs for this linear (from `Stack.findAll`).
