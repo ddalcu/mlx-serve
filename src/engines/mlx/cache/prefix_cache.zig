@@ -2954,13 +2954,12 @@ pub const HotPrefixCache = struct {
         var is_start = false;
         var resident_shared: usize = 0;
         for (self.entries.items) |*e| {
-            if (e.cache_key != cache_key) continue;
             const m = e.module orelse continue;
-            if (moduleRungOf(e, binding, ids, eff_media, has_tools, quant_config)) {
-                reused = true;
-                // The same checkpoint, saved again by a prompt that ends where several start.
-                is_start = is_start or (m.shared and m.n == ids.len);
-            }
+            const rung = moduleRungOf(e, binding, ids, eff_media, has_tools, quant_config);
+            // The same checkpoint, saved again by a prompt that ends where several start, whatever workload it is of.
+            is_start = is_start or (rung and m.shared and m.n == ids.len);
+            if (e.cache_key != cache_key) continue;
+            reused = reused or rung;
             if (m.prefix_key != variantKey(prefix_key, binding.variant) or !ModuleBinding.same(m.binding, binding)) continue;
             if (e.has_tools != has_tools or !std.meta.eql(e.quant_config, quant_config) or e.media.len != eff_media.len) continue;
             resident_shared = @max(resident_shared, std.mem.indexOfDiff(u32, e.tokens, ids) orelse @min(e.tokens.len, ids.len));
@@ -13954,9 +13953,9 @@ test "HotPrefixCache module: a prompt whose request still answers is not taken o
     try testing.expect(cache.restoredModuleCapacity(binding, 2) != null);
     cache.holdSharedStart(id);
     try testing.expect(cache.restoredModuleCapacity(binding, 2) == null);
-    // Nor after a prompt that ends there saved it again.
+    // Nor after a prompt of another workload that ends there saved it again.
     var again: ModuleFake.Snap = .{ .owner = &fake, .ids = others[3].ids, .key = others[3].key, .capacity = 8 };
-    const b2 = (try again.put(&cache, binding, &.{})).ok;
+    const b2 = (try cache.commitModule(binding, &again, again.ids, again.key, &.{}, false, kv_quant.KVQuantConfig.dense, 7, 0)).ok;
     try testing.expectEqual(@as(usize, 2), cache.restoreModule(binding, b2.entry_id, 0));
     try testing.expect(cache.restoredModuleCapacity(binding, 2) == null);
 }

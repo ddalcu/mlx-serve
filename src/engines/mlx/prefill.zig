@@ -130,14 +130,15 @@ pub fn sharedCut(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleB
     // Where the cache declines the start, the state stands one token past it, and the prompt's own boundary needs
     // another before its last.
     const cut = @min(shared, slot.full_prompt.len -| 3) / SHARED_GRID * SHARED_GRID;
-    return if (cut >= restored + SHARED_MIN) cut else null;
+    return if (cut >= restored + SHARED_MIN and fitsBesideStart(slot, cut)) cut else null;
 }
 
-/// Whether the rest of `slot`'s prompt fits beside a saved state of its first `n` tokens.
+/// Whether `slot`'s prompt fits with a second state of its first `n` tokens: the saved one, or the copy its cache makes
+/// when it grows past them.
 fn fitsBesideStart(slot: *const Slot, n: usize) bool {
     const fits = scheduler_mod.prefill_admission_fits orelse return true;
     const cfg = slot.model.config orelse return true;
-    return fits(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, n, 0, false, slot.enable_mtp);
+    return fits(cfg, slot.full_prompt.len + n, slot.max_tokens, slot.cache.config, 0, 0, false, slot.enable_mtp);
 }
 
 /// One forward over `ids`, for a plugin that chunks its own prompts.
@@ -183,10 +184,6 @@ pub fn readSharedStart(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.M
         try plugin_driver.bindHostPrefix(xfm, &slot.ctx);
         at = hc.restoreModule(binding, saved.entry_id, id);
         log.info("[hot-cache] saved the first {d} of {d} prompt tokens for the prompts that share them\n", .{ at, slot.full_prompt.len });
-        if (!fitsBesideStart(slot, at)) {
-            hc.dropModuleBoundary(saved, "the rest of its prompt does not fit beside it");
-            slot.module_start = null;
-        }
     };
     const had_error = mlx.errorPending();
     beginModulePrompt(slot, binding, slot.full_prompt, at) catch |err| {
@@ -1048,8 +1045,8 @@ const SharedFake = struct {
     fn bytes(_: *anyopaque, _: plugin_abi.Handle) callconv(.c) u64 {
         return 64;
     }
-    fn fitsNothing(_: *const model_mod.ModelConfig, _: usize, _: u32, _: transformer_mod.KVQuantConfig, _: u64, _: u64, _: bool, _: bool) bool {
-        return false;
+    fn fitsOnePrompt(_: *const model_mod.ModelConfig, prompt_len: usize, _: u32, _: transformer_mod.KVQuantConfig, _: u64, _: u64, _: bool, _: bool) bool {
+        return prompt_len <= 9005;
     }
     const hooks: plugin_abi.AuxHooks = .{ .enabled = &on, .reserve = undefined, .commit = undefined, .begin_prompt = &beginPrompt, .prefix_key = &prefixKey, .snapshot = &snapshot, .describe = &describe, .restore_at = &restoreAt, .slice = undefined, .handoff = undefined, .free = &free, .bytes = &bytes, .import_plan = undefined, .export_arrays = undefined, .import_arrays = undefined };
     const cache_hooks: plugin_abi.CacheHooks = .{ .aux = &hooks };
@@ -1140,7 +1137,7 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
         lm.config = &xfm.config;
         const fits_before = scheduler_mod.prefill_admission_fits;
         defer scheduler_mod.prefill_admission_fits = fits_before;
-        scheduler_mod.prefill_admission_fits = if (case == .tight) &SharedFake.fitsNothing else null;
+        scheduler_mod.prefill_admission_fits = if (case == .tight) &SharedFake.fitsOnePrompt else null;
         var slots: [3]Slot = undefined;
         for (&slots, &prompts) |*slot, *p| {
             slot.model = &lm;
@@ -1164,7 +1161,7 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
         defer for (&slots) |*slot| slot.cache.deinit();
         if (case == .waiting) try sch.pending.appendSlice(a, &.{ &slots[1], &slots[2] });
 
-        const cuts = [3]?usize{ if (case == .waiting) 8960 else null, if (case == .waiting) null else 8960, if (case == .tight) 8960 else null };
+        const cuts = [3]?usize{ if (case == .waiting) 8960 else null, if (case == .waiting or case == .tight) null else 8960, null };
         const took = [3]usize{ 0, if (case == .waiting) 8960 else 0, if (case == .whole or case == .tight) 0 else 8960 };
         const held: usize = switch (case) {
             .saved, .waiting, .hiccup => 4,
