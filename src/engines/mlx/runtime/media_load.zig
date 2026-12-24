@@ -3,6 +3,7 @@
 const mlx = @import("../../../mlx/ffi.zig");
 const gen_mod = @import("../../../host/media_jobs/gen.zig");
 const log = @import("../../../sdk/util/log.zig");
+const system = @import("../../../sdk/util/system.zig");
 const served = @import("../../../host/media_jobs/plugin/served.zig");
 const plugin_engine = @import("../../../host/media_jobs/plugin/engine.zig");
 
@@ -82,6 +83,7 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
         log.err("[gen] no media plugin claims the {s} pack at {s}\n", .{ @tagName(modality), params.model_dir });
         return error.UnsupportedMediaPack;
     };
+    const active_before = system.memoryNow().active;
     entry.media_plugin = try plugin_engine.Engine.load(sch.io, sch.allocator, params.model_dir, t, mlx.mlx_default_gpu_stream_new());
 
     // Install stub CPU state (infallible from here).
@@ -121,6 +123,7 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
     sch.registry.mutex.lockUncancelable(sch.io);
     sch.registry.markReadyLocked(entry, bytes_resident);
     sch.registry.mutex.unlock(sch.io);
+    if (mlx.cudaAvailable()) sch.registry.noteMediaBytes(sch.io, entry, active_before, system.memoryNow().active);
 
     sch.current_model = entry;
     sch.xfm = null;
