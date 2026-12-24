@@ -17,13 +17,15 @@ pub const required_file = "model.safetensors";
 pub const model_types = [_][]const u8{"stella_gnm_motion"};
 pub const claims = sdk.mediaClaimsByType(&model_types);
 
-/// Frames of one head rotation (3), gaze (2), the pack's expression subset, and optional 3D translation (tx, ty, tz).
+/// A frame: head rotation (3), gaze (2), the pack's expression subset, then what the pack has of head translation
+/// (tx, ty, tz) and body channels.
 pub const head_dims = 5;
 pub const trans_dims = 3;
+pub const body_dims = 20;
 /// Rate of the frontend's mel rows: a frame holds `mel_hz / fps` of them.
 pub const mel_hz = 60;
-pub const max_layers = 8;
-const default_dilations = [max_layers]u32{ 1, 2, 4, 1, 2, 4, 1, 2 };
+pub const max_layers = 16;
+const default_dilations = [max_layers]u32{ 1, 2, 4, 1, 2, 4, 1, 2, 1, 2, 4, 8, 1, 2, 4, 8 };
 /// Affect values a request may pass: mode_sing, smile, brow_furrow, brow_raise, expr_energy, head_energy.
 pub const max_affect = 6;
 
@@ -80,6 +82,7 @@ pub const Pack = struct {
     heads: u32,
     motion_dim: u32,
     has_translation: bool = false,
+    has_body: bool = false,
     wavlm_dim: u32,
     affect_dim: u32,
     rho_head: f32 = 0,
@@ -90,6 +93,10 @@ pub const Pack = struct {
     /// Self then partner prosody.
     p_mean: [8]f32,
     p_std: [8]f32,
+
+    pub fn extraDims(p: Pack) usize {
+        return @as(usize, if (p.has_translation) trans_dims else 0) + @as(usize, if (p.has_body) body_dims else 0);
+    }
 
     pub fn deinit(p: Pack, a: std.mem.Allocator) void {
         a.free(p.y_mean);
@@ -114,6 +121,7 @@ pub fn parsePack(a: std.mem.Allocator, json: []const u8) !Pack {
         heads: u32,
         motion_dim: u32,
         has_translation: bool = false,
+        has_body: bool = false,
         wavlm_dim: u32,
         affect_dim: u32,
         rho_head: f32 = 0,
@@ -143,7 +151,7 @@ pub fn parsePack(a: std.mem.Allocator, json: []const u8) !Pack {
         if (!(std.math.isFinite(v) and (if (comptime std.mem.endsWith(u8, name, "beta")) v >= 0 else v > 0))) return error.BadPackConfig;
     };
     if (j.lookahead > 8 or j.affect_dim > max_affect or j.wavlm_dim == 0 or j.wavlm_dim % 2 != 0) return error.BadPackConfig;
-    const extra_dims: usize = if (j.has_translation) trans_dims else 0;
+    const extra_dims: usize = @as(usize, if (j.has_translation) trans_dims else 0) + @as(usize, if (j.has_body) body_dims else 0);
     if (j.motion_dim != j.exp_indices.len + head_dims + extra_dims or j.y_mean.len != j.motion_dim or j.y_std.len != j.motion_dim) return error.BadPackConfig;
     if (j.p_mean.len != 8 or j.p_std.len != 8) return error.BadPackConfig;
     for (j.p_std) |v| if (!(v > 0)) return error.BadPackConfig;
@@ -162,6 +170,7 @@ pub fn parsePack(a: std.mem.Allocator, json: []const u8) !Pack {
         .heads = j.heads,
         .motion_dim = j.motion_dim,
         .has_translation = j.has_translation,
+        .has_body = j.has_body,
         .wavlm_dim = j.wavlm_dim,
         .affect_dim = j.affect_dim,
         .rho_head = j.rho_head,
@@ -293,6 +302,30 @@ test "stella config: a pack's numbers, and a geometry this plugin does not serve
     try testing.expect(q.fps == 30 and q.attn_window == 192 and q.temp_head == 0.7 and q.temp_expr == 0.9);
     try testing.expectEqualSlices(u32, &.{ 4, 8 }, q.dilations[0..q.layers]);
     try testing.expect(q.one_euro.?.lower_fc == 7.5 and q.one_euro.?.d_cutoff == 1);
+
+    // Channels past the expressions: 3 of head translation, 20 of body, as the pack declares them.
+    for ([_]struct { []const u8, usize }{
+        .{ "\"has_translation\":true", 3 },
+        .{ "\"has_body\":true", 20 },
+        .{ "\"has_translation\":true,\"has_body\":true", 23 },
+    }) |case| {
+        const stat: [29]f32 = @splat(1);
+        for ([_]usize{ 6 + case[1], 7 + case[1] }) |dim| {
+            const wide = try std.fmt.allocPrint(testing.allocator,
+                \\{{"fps":15,"subframes":4,"n_mels":64,"lookahead":2,"width":16,"layers":2,"heads":2,"motion_dim":{d},{s},
+                \\"wavlm_dim":8,"affect_dim":6,"exp_indices":[3],"y_mean":{f},"y_std":{f},
+                \\"p_mean":[0,0,0,0,0,0,0,0],"p_std":[1,1,1,1,1,1,1,1]}}
+            , .{ dim, case[0], std.json.fmt(stat[0..@min(dim, 29)], .{}), std.json.fmt(stat[0..@min(dim, 29)], .{}) });
+            defer testing.allocator.free(wide);
+            if (dim != 6 + case[1]) {
+                try testing.expectError(error.BadPackConfig, parsePack(testing.allocator, wide));
+                continue;
+            }
+            const w = try parsePack(testing.allocator, wide);
+            defer w.deinit(testing.allocator);
+            try testing.expectEqual(case[1], w.extraDims());
+        }
+    }
 
     // A rate that is not 60 Hz mel, one dilation too few, a window of nothing, a filter that cannot run.
     for ([_][2][]const u8{

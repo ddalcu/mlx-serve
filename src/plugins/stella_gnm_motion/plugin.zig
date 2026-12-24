@@ -529,9 +529,11 @@ test "stella parity: the frontend, WavLM, the flow and the sampler match the ref
     var heard: stream.Track = .{};
     defer heard.deinit(gpa);
     try heard.push(gpa, pcm, 16000, true);
-    var wavlm: [60 * 128]f32 = undefined;
-    try stream.wavlmFeatures(&g, a, m, &heard, false, 0, wavlm[0 .. n * 128], null);
-    try expectClose("wavlm", try values(&g, try get(&fx, "wavlm_proj")), wavlm[0 .. n * 128], 2e-2);
+    const wdim: usize = e.pack.wavlm_dim;
+    const wavlm = try a.alloc(f32, n * wdim);
+    defer a.free(wavlm);
+    try stream.wavlmFeatures(&g, a, m, &heard, false, 0, wavlm, null);
+    try expectClose("wavlm", try values(&g, try get(&fx, "wavlm_proj")), wavlm, 2e-2);
 
     // The velocity at t = 0.5, conditional and unconditional.
     const mel = try get(&fx, "self_mel");
@@ -543,7 +545,7 @@ test "stella parity: the frontend, WavLM, the flow and the sampler match the ref
         partner_stem,
         try g.expandDims(try get(&fx, "prosody_norm"), 0),
         try g.expandDims(try get(&fx, "wavlm_proj"), 0),
-        try g.zeros(&.{ 1, frames_i, 128 + 6 }, .float32),
+        try g.zeros(&.{ 1, frames_i, @intCast(wdim + e.pack.affect_dim) }, .float32),
     }, 2);
     const cond = try m.flow.condition(&g, features);
     const uncond = try m.flow.condition(&g, try g.zeros(&.{ 1, frames_i, ops.shape(features)[2] }, .float32));
@@ -576,7 +578,7 @@ test "stella parity: the frontend, WavLM, the flow and the sampler match the ref
         @memcpy(want, try values(&g, try get(&fx, "y_out_raw")));
         const state = try a.alloc(f32, 2 * dim);
         defer a.free(state);
-        stream.oneEuro(e.pack.one_euro.?, e.pack.has_translation, e.pack.fps, state, true, want);
+        stream.oneEuro(e.pack.one_euro.?, e.pack.extraDims(), e.pack.fps, state, true, want);
         try expectClose("one-euro", try values(&g, try get(&fx, "y_out_filtered")), want, 1e-6);
     } else {
         for (want, y_norm, 0..) |*w, v, i| w.* = v * e.pack.y_std[i % dim] + e.pack.y_mean[i % dim];

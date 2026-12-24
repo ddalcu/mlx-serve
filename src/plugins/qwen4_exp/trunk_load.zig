@@ -349,7 +349,7 @@ pub fn load(io: std.Io, a: std.mem.Allocator, config: *const model.ModelConfig, 
     }
     // A pipeline split's head would read the last layer's stream, which lives on the worker; a tensor worker's
     // recurrent state follows rank 0 only forward, so a rejected draft would leave it past rank 0's.
-    var head = if (config.dist_span != null or config.dist_shard != null) null else try loadQwen4Mtp(a, config.*, weights, &name_buf, s);
+    var head = if (config.mtp_override == false or config.dist_span != null or config.dist_shard != null) null else try loadQwen4Mtp(a, config.*, weights, &name_buf, s);
     errdefer if (head) |*h| h.deinit(a);
     if (ext) |o| {
         if (head) |*h| if (h.layer.mlp == .moe) {
