@@ -967,7 +967,13 @@ test "segmented NAX sorted gather matches stock across Flash Next and quantizati
         .{ .rows = 2048, .experts = 32, .n = 96, .k = 160, .bits = 3, .group = 32 },
         .{ .rows = 2048, .experts = 32, .n = 96, .k = 160, .bits = 2, .group = 32 },
     };
-    for (cases) |case| try testCase(case.rows, case.experts, case.n, case.k, case.bits, case.group, false, s);
+    // A bank is drawn in f32: one past a Metal buffer cannot be built on this Mac.
+    const max_buffer = mlx.maxBufferLength();
+    for (cases) |case| {
+        const drawn = @as(usize, @intCast(case.experts * case.n)) * @as(usize, @intCast(case.k)) * @sizeOf(f32);
+        if (max_buffer != 0 and drawn > max_buffer) continue;
+        try testCase(case.rows, case.experts, case.n, case.k, case.bits, case.group, false, s);
+    }
 }
 
 test "segmented NAX sorted gather matches stock bit for bit on FP4 banks (MXFP4 MiMo shapes, NVFP4 Flash Next shapes)" {

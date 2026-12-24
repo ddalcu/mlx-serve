@@ -297,7 +297,7 @@ fn hostF32(s: mlx.mlx_stream, a: mlx.mlx_array) !struct { arr: mlx.mlx_array, da
 }
 
 test "qsa decode: the one-token kernel is no worse than the masked SDPA against the f64 truth" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const mask_mod = @import("mask.zig");
     const s = mlx.gpuStream();
     const hq: usize = 24;
@@ -406,7 +406,7 @@ test "qsa decode: the one-token kernel is no worse than the masked SDPA against 
 }
 
 test "qsa decode: lazy strided q and blocks views match contiguous reference" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const hq: usize = 24;
     const hk: usize = 2;
@@ -458,7 +458,7 @@ test "qsa decode: lazy strided q and blocks views match contiguous reference" {
 }
 
 test "qsa decode placed: matches float64 truth over live blocks and live tail, excluding dead range" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const hq: usize = 16;
     const hk: usize = 2;
@@ -548,7 +548,7 @@ test "qsa decode placed: matches float64 truth over live blocks and live tail, e
 // Bar: two-segment single-slot decode, placed decode, and shared-prefix batched decode (including N > 11 chunking)
 // are bit-identical to contiguous single-buffer decode across non-aligned prefix/tail boundaries.
 test "qsa decode: two-segment slots are bit-identical to contiguous attend" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const hq: usize = 16;
     const hk: usize = 2;

@@ -731,7 +731,7 @@ test "qsa batched gather S=1: N=1 is byte-identical to solo, N=2 matches per-slo
 }
 
 test "qsa batched gather S=1: two or more slots take the fused kernel exactly as solo fused launches; one slot keeps the decode gather" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = std.testing.allocator;
     try std.testing.expectEqual(@as(c_int, 2), qsaAttnMinS());
@@ -1263,7 +1263,7 @@ test "qsa decode cuda: the one-token kernel is no worse than the gathered SDPA a
 }
 
 test "qsa batched gather S=1 dense bf16: slot-batched kernel matches solo dsplit bit-for-bit across n=2,4,12 and chunked n=16" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0xd51075);

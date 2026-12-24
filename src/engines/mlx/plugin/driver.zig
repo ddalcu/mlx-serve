@@ -41,6 +41,7 @@ const hadamard = @import("../../../sdk/quant/hadamard/format.zig");
 const intree = @import("intree.zig");
 const distributed = @import("../cluster/distributed.zig");
 const weights_load = @import("../../../sdk/weights/load.zig");
+const cold_load = @import("../runtime/cold_load.zig");
 const decodeBilled = @import("../admission/glm5_bill.zig").decodeBilled;
 const outside_model = @import("../../../sdk/quant/outside_model.zig");
 const group = @import("../ssm/group.zig");
@@ -168,6 +169,9 @@ pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
     if (config.int8_prefill_override) |on| w.print("{s}\"int8_prefill\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.qwen4_w8a8_override) |mode| w.print("{s}\"qwen4_w8a8\":\"{s}\"", .{ if (w.end > 1) "," else "", @tagName(mode) }) catch unreachable;
     if (config.accel_declined) w.print("{s}\"accel\":false", .{if (w.end > 1) "," else ""}) catch unreachable;
+    if (config.has_vision and !cold_load.coldLoadVision(config.has_vision)) {
+        w.print("{s}\"vision\":false", .{if (w.end > 1) "," else ""}) catch unreachable;
+    }
     if (config.stream_experts_override) |st| {
         if (w.end > 1) w.writeByte(',') catch unreachable;
         switch (st) {
@@ -1108,7 +1112,8 @@ pub fn loadWith(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_di
     return loadTensors(io, a, config, model_dir, s, try loadSplit(io, a, model_dir, config, tower), true, null);
 }
 
-/// Whether `b`'s table keeps a tensor the pack's index names (`WeightHooks.keep_key`); no hook or no index: it does.
+/// Whether `b`'s table keeps a tensor the pack's index names (`WeightHooks.keep_key`); no hook, no index or a stale
+/// one (it names no shard on disk): it does.
 fn keepsAny(io: std.Io, a: std.mem.Allocator, b: *const plugin_config.Binding, model_dir: []const u8) bool {
     const keep = plugin_config.tableKeepKey(b.table) orelse return true;
     var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return true;
@@ -1116,6 +1121,7 @@ fn keepsAny(io: std.Io, a: std.mem.Allocator, b: *const plugin_config.Binding, m
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const owners = weights_load.indexOwners(io, arena.allocator(), dir) orelse return true;
+    if (owners.count() == 0) return true;
     var it = owners.keyIterator();
     while (it.next()) |k| if (keep(&b.parsed, .of(k.*))) return true;
     return false;
@@ -2840,6 +2846,16 @@ test "plugin driver: the load settings carry the model's lm_head_mxfp8 and mtp" 
     // A plugin that sizes memory for a request reads the context the model is set to.
     c.ctx_override = 262144;
     try std.testing.expectEqualStrings("{\"lm_head_mxfp8\":false,\"mtp\":false,\"ctx_size\":262144}", loadSettings(&buf, &c));
+    const scheduler_mod = @import("../scheduler.zig");
+    const saved = scheduler_mod.no_vision_global;
+    defer scheduler_mod.no_vision_global = saved;
+    scheduler_mod.no_vision_global = false;
+    c = .{ .has_vision = true };
+    try std.testing.expectEqualStrings("{}", loadSettings(&buf, &c));
+    scheduler_mod.no_vision_global = true;
+    try std.testing.expectEqualStrings("{\"vision\":false}", loadSettings(&buf, &c));
+    c.has_vision = false;
+    try std.testing.expectEqualStrings("{}", loadSettings(&buf, &c));
 }
 
 test "plugin driver: the load settings decline a plugin's accelerators only where the load declined them" {
@@ -3249,9 +3265,21 @@ const HostRanks = struct {
             for (held, 1..) |v, i| self.answer += v * @as(f32, @floatFromInt(i % 7));
             const slot: *cache_ops.Slot = @ptrCast(@alignCast(at.?));
             if (slot.ssm.len == 0) return;
-            const old = cache_ops.ops.state(at, 0, .ssm);
-            var state: f32 = if (old.ctx == null) 0 else mlx.mlx_array_data_float32(.{ .ctx = old.ctx }).?[0];
-            for (rows[0..f.rows]) |v| state += v;
+            const old: mlx.mlx_array = .{ .ctx = cache_ops.ops.state(at, 0, .ssm).ctx };
+            if (old.ctx != null) try mlx.check(mlx.mlx_array_eval(old));
+            var state: f32 = if (old.ctx == null) 0 else mlx.mlx_array_data_float32(old).?[0];
+            for (rows[0..f.rows]) |*v| {
+                state += v.*;
+                v.* = state;
+            }
+            if (f.mode == .verify) {
+                const seq = mlx.mlx_array_new_data(&rows, &.{ @intCast(f.rows), 1, 1, 1, 1 }, 5, .float32);
+                defer _ = mlx.mlx_array_free(seq);
+                if (!cache_ops.ops.set_state(at, 0, .state_seq, .{ .ctx = seq.ctx }).isOk()) return error.State;
+                const window = mlx.mlx_array_new_data(&rows, &.{ 1, @intCast(f.rows + 1), 1 }, 3, .float32);
+                defer _ = mlx.mlx_array_free(window);
+                if (!cache_ops.ops.set_state(at, 0, .conv_input, .{ .ctx = window.ctx }).isOk()) return error.State;
+            }
             const next = mlx.mlx_array_new_data(&state, &.{1}, 1, .float32);
             defer _ = mlx.mlx_array_free(next);
             if (!cache_ops.ops.set_state(at, 0, .ssm, .{ .ctx = next.ctx }).isOk()) return error.State;
@@ -3321,10 +3349,22 @@ const HostRanks = struct {
     }
     fn step(h: *HostRanks, pos: usize, tokens: []const u32) !void {
         const id = h.slot.ctx.plugin_slot;
+        const reads = pos < h.r.prompt.len;
         var at = slotFor(&h.r.xs[0], &h.slot.ctx);
         var out: abi.ForwardOut = .{};
         defer _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
-        try callTensor(&h.r.bounds[0], &h.r.peer, &.{ .mode = if (tokens.len > 1) .prefill else .decode, .prefill = tokens.len > 1, .logits = .last_row, .rows = @intCast(tokens.len), .tokens = .of(tokens), .slots = .of(&.{id}), .positions = .of(&.{@as(u32, @intCast(pos))}), .caches = .of(&.{at.handle()}), .cache_ops = &cache_ops.ops }, &out, &.{});
+        try callTensor(&h.r.bounds[0], &h.r.peer, &.{ .mode = if (tokens.len == 1) .decode else if (reads) .prefill else .verify, .prefill = tokens.len > 1 and reads, .logits = .last_row, .rows = @intCast(tokens.len), .tokens = .of(tokens), .slots = .of(&.{id}), .positions = .of(&.{@as(u32, @intCast(pos))}), .caches = .of(&.{at.handle()}), .cache_ops = &cache_ops.ops }, &out, &.{});
+    }
+    /// The token at `pos`, or with it two drafts that both miss. The workers go back at their next step.
+    fn reply(h: *HostRanks, pos: usize, token: u32, drafts: bool) !void {
+        if (!drafts) return h.step(pos, &.{token});
+        const s = mlx.gpuStream();
+        try h.step(pos, &.{ token, 40, 41 });
+        try h.slot.cache.truncate(pos + 1, s);
+        h.kv = h.slot.cache;
+        if (!h.recurrent) return;
+        try entry_mod.ssmRollbackFromCapture(&h.ssm[0], 0, 3, s);
+        entry_mod.ssmFreeSpecCapture(&h.ssm[0]);
     }
     fn answers(h: *const HostRanks) [3]f32 {
         return .{ h.models[0].answer, h.models[1].answer, h.models[2].answer };
@@ -3528,24 +3568,30 @@ test "tensor prefix saves the start two prompts share for a recurrent host model
 
 test "tensor prefix lets a host model's one live request step back over drafts that missed" {
     const t = std.testing;
-    const prompt = [_]u32{ 5, 9, 2, 14 };
-    var answers: [2][3]f32 = undefined;
-    for (&answers, [_]bool{ false, true }) |*answer, drafts| {
-        var h: HostRanks = .{ .recurrent = false };
-        try h.init(0);
-        defer h.deinit();
-        var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 2);
-        defer hc.deinit();
-        _ = try h.read(&prompt, &hc);
-        if (drafts) {
-            try h.step(4, &.{ 6, 40, 41 });
-            try h.kv.truncate(5, mlx.gpuStream());
-        } else try h.step(4, &.{6});
-        try h.step(5, &.{7});
-        answer.* = h.answers();
-        settle.release(&h.r.xs[0], &h.slot.ctx);
+    var prompt: [50]u32 = undefined;
+    for (&prompt, 0..) |*id, i| id.* = @intCast(3 + i * 5 % 97);
+    for ([_]bool{ false, true }) |recurrent| {
+        var answers: [2][2][3]f32 = undefined;
+        for (&answers, [_]bool{ false, true }) |*answer, drafts| {
+            var h: HostRanks = .{ .recurrent = recurrent };
+            try h.init(0);
+            defer h.deinit();
+            var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 2);
+            defer hc.deinit();
+            _ = try h.read(&prompt, &hc);
+            try h.reply(50, 6, drafts);
+            try h.step(51, &.{7});
+            answer[0] = h.answers();
+            // The reply ends on a miss: the workers are past rank zero when the prompt is saved, and the next turn starts.
+            try h.reply(52, 8, drafts);
+            try t.expect(try h.r.commit(&h.slot));
+            settle.release(&h.r.xs[0], &h.slot.ctx);
+            try t.expectEqual(prompt.len - 31, try h.read(&prompt, &hc));
+            answer[1] = h.answers();
+            settle.release(&h.r.xs[0], &h.slot.ctx);
+        }
+        try t.expectEqual(answers[0], answers[1]);
     }
-    try t.expectEqual(answers[0], answers[1]);
 }
 
 test "tensor prefix bypass resets a restored prompt on every rank without capture" {
@@ -4641,4 +4687,29 @@ test "plugin driver forward routes through DistHooks.serve when dist_peer is set
     defer _ = mlx.mlx_array_free(logits);
     try t.expectEqual(@as(u32, 1), rm.dist_stage1_calls);
     try t.expectEqual(@as(u32, 1), rm.direct_calls);
+}
+
+test "plugin driver: a stale shard index cannot suppress resident weights" {
+    const t = std.testing;
+    const Filter = struct {
+        fn keep(_: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
+            return std.mem.eql(u8, key.slice(), "w");
+        }
+    };
+    var table = AuxFake.table(&.{});
+    table.weights = &.{ .keep_key = &Filter.keep };
+    const binding: plugin_config.Binding = .{ .table = &table };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "model.safetensors", .data = "" });
+    const index = "model.safetensors.index.json";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = index, .data = "{\"weight_map\":{\"w\":\"old.safetensors\"}}" });
+    try t.expect(keepsAny(t.io, t.allocator, &binding, dir));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = index, .data = "{\"weight_map\":{\"unused\":\"model.safetensors\"}}" });
+    try t.expect(!keepsAny(t.io, t.allocator, &binding, dir));
+    // One named shard on disk makes the index valid, whatever else it names.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = index, .data = "{\"weight_map\":{\"w\":\"old.safetensors\",\"unused\":\"model.safetensors\"}}" });
+    try t.expect(!keepsAny(t.io, t.allocator, &binding, dir));
 }

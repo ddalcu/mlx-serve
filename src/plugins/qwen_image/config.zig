@@ -87,12 +87,15 @@ pub fn stagesTextEncoder(weights: u64, working_set: u64) bool {
     return (weights + GEN_TRANSIENT_BYTES) / 3 > working_set / 4;
 }
 
+/// Whether the DiT's block linears load as MXFP8 copies.
+pub const fp8 = pack_bytes.fitsMxfp8;
+
 const Split = struct { te: u64, rest: u64 };
 
-/// The pack's text encoder and everything else, as `--w8a8` leaves them resident.
+/// The pack's text encoder and everything else, as `fp8` or `--w8a8` leaves them resident.
 fn split(dir: *const abi.PackDir, m: *const abi.Machine) Split {
     const te = bill.safetensorsIn(dir, "text_encoder");
-    return .{ .te = te, .rest = pack_bytes.residentWeights(dir, m, true) -| te };
+    return .{ .te = te, .rest = (if (fp8(dir, m)) pack_bytes.residentMxfp8(dir) else pack_bytes.residentWeights(dir, m, true)) -| te };
 }
 
 /// Whether this pack stages its text encoder on this machine.

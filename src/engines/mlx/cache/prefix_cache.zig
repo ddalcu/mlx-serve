@@ -104,14 +104,15 @@ pub fn missKind(candidates: usize, best_raw: usize) MissKind {
 /// The most tokens either side of one respelled span may take.
 const RESPELL_MAX_TOKENS = 64;
 
-/// A prompt `respell` changed, with its media items where the new spelling puts them. Caller owns both.
-pub const Respelled = struct { ids: []u32, media: []MediaSpan };
+/// A prompt `respell` changed, with its media items and M-RoPE positions where the new spelling puts them. Caller owns all.
+pub const Respelled = struct { ids: []u32, media: []MediaSpan, mrope: ?[]i32 };
 
 /// `prompt` spelled as `entry` spells the bytes they share, or null when nothing changes. A sampled answer need not
 /// use the tokenizer's canonical tokens (" ----" "--------" where encoding the text gives " " "--------" "----"), so its
 /// re-rendered turn left the cache inside that answer. `spelling.tokenSpelling(id)` is a token's text, null for a
 /// special token, which never respells; a media item (`media`, the prompt's) moves with the run it sits in.
-pub fn respell(allocator: std.mem.Allocator, entry: []const u32, prompt: []const u32, media: []const MediaSpan, spelling: anytype) !?Respelled {
+/// `mrope` is the prompt's flat `[3 x len]` position table, if it has one; its decode delta still holds.
+pub fn respell(allocator: std.mem.Allocator, entry: []const u32, prompt: []const u32, media: []const MediaSpan, mrope: ?[]const i32, spelling: anytype) !?Respelled {
     var i = std.mem.indexOfDiff(u32, entry, prompt) orelse return null;
     var span = sameBytes(entry[i..], prompt[i..], spelling) orelse return null;
     var out: std.ArrayList(u32) = .empty;
@@ -119,34 +120,49 @@ pub fn respell(allocator: std.mem.Allocator, entry: []const u32, prompt: []const
     const moved = try allocator.alloc(MediaSpan, media.len);
     errdefer allocator.free(moved);
     for (moved, media) |*m, src| m.* = .{ .start = std.math.maxInt(u32), .key = src.key };
-    try copyRun(allocator, &out, prompt, 0, i, media, moved);
+    // The prompt token each output token stands for: all of a respelled run stands for the run's first.
+    var from: std.ArrayList(u32) = .empty;
+    defer from.deinit(allocator);
+    try copyRun(allocator, &out, &from, prompt, 0, i, media, moved);
     var j = i;
     while (true) {
         try out.appendSlice(allocator, entry[i..][0..span[0]]);
+        try from.appendNTimes(allocator, @intCast(j), span[0]);
         i += span[0];
         j += span[1];
         const k = std.mem.indexOfDiff(u32, entry[i..], prompt[j..]) orelse break;
-        try copyRun(allocator, &out, prompt, j, k, media, moved);
+        try copyRun(allocator, &out, &from, prompt, j, k, media, moved);
         i += k;
         j += k;
         span = sameBytes(entry[i..], prompt[j..], spelling) orelse break;
     }
-    try copyRun(allocator, &out, prompt, j, prompt.len - j, media, moved);
+    try copyRun(allocator, &out, &from, prompt, j, prompt.len - j, media, moved);
     // An item that starts inside a respelled run has no place in the new spelling.
     for (moved) |m| if (m.start == std.math.maxInt(u32)) {
         allocator.free(moved);
         out.deinit(allocator);
         return null;
     };
-    return .{ .ids = try out.toOwnedSlice(allocator), .media = moved };
+    // A position moves with its token; a respelled run is plain text, so it counts on from where it started.
+    const table: ?[]i32 = if (mrope) |sent| table: {
+        const n = from.items.len;
+        const t = try allocator.alloc(i32, 3 * n);
+        for (from.items, 0..) |f, at| for (0..3) |axis| {
+            t[axis * n + at] = sent[axis * prompt.len + f] + @as(i32, @intCast(at)) - @as(i32, @intCast(f));
+        };
+        break :table t;
+    } else null;
+    errdefer if (table) |t| allocator.free(t);
+    return .{ .ids = try out.toOwnedSlice(allocator), .media = moved, .mrope = table };
 }
 
 /// Appends `prompt[from..][0..len]` to `out`; an item of `media` starting in it lands at its new place in `moved`.
-fn copyRun(allocator: std.mem.Allocator, out: *std.ArrayList(u32), prompt: []const u32, from: usize, len: usize, media: []const MediaSpan, moved: []MediaSpan) !void {
+fn copyRun(allocator: std.mem.Allocator, out: *std.ArrayList(u32), sources: *std.ArrayList(u32), prompt: []const u32, from: usize, len: usize, media: []const MediaSpan, moved: []MediaSpan) !void {
     for (media, moved) |m, *to| if (m.start >= from and m.start < from + len) {
         to.start = @intCast(m.start - from + out.items.len);
     };
     try out.appendSlice(allocator, prompt[from..][0..len]);
+    for (from..from + len) |f| try sources.append(allocator, @intCast(f));
 }
 
 /// The shortest token runs at the head of `a` and `b` that spell the same bytes, as their lengths.
@@ -2357,7 +2373,7 @@ pub const HotPrefixCache = struct {
     }
 
     /// `respell` the prompt against the RAM entry it follows furthest, when it leaves that entry inside it.
-    pub fn respellPrompt(self: *const HotPrefixCache, allocator: std.mem.Allocator, prompt_ids: []const u32, media: []const MediaSpan, has_tools: bool, quant_config: kv_quant.KVQuantConfig, spelling: anytype) !?Respelled {
+    pub fn respellPrompt(self: *const HotPrefixCache, allocator: std.mem.Allocator, prompt_ids: []const u32, media: []const MediaSpan, mrope: ?[]const i32, has_tools: bool, quant_config: kv_quant.KVQuantConfig, spelling: anytype) !?Respelled {
         var best: ?*const Entry = null;
         var best_shared: usize = 0;
         for (self.entries.items) |*e| {
@@ -2370,7 +2386,7 @@ pub const HotPrefixCache = struct {
                 best_shared = shared;
             }
         }
-        return respell(allocator, (best orelse return null).tokens, prompt_ids, media, spelling);
+        return respell(allocator, (best orelse return null).tokens, prompt_ids, media, mrope, spelling);
     }
 
     /// Try to restore a matching entry into `target_cache`. On success, returns
@@ -5575,13 +5591,14 @@ const TestSpelling = struct {
 fn freeRespelled(r: Respelled) void {
     testing.allocator.free(r.ids);
     testing.allocator.free(r.media);
+    if (r.mrope) |m| testing.allocator.free(m);
 }
 
 test "respell: a prompt takes the entry's spelling of the bytes they share, to the entry's end" {
     // " ----" "--------" "--" and " " "--------" "------" are the same 15 bytes.
     const entry = [_]u32{ 0, 1, 2, 3, 6 };
     const prompt = [_]u32{ 0, 4, 2, 5, 6, 8 };
-    const got = (try respell(testing.allocator, &entry, &prompt, &.{}, TestSpelling{})).?;
+    const got = (try respell(testing.allocator, &entry, &prompt, &.{}, null, TestSpelling{})).?;
     defer freeRespelled(got);
     try testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 6, 8 }, got.ids);
 }
@@ -5589,7 +5606,7 @@ test "respell: a prompt takes the entry's spelling of the bytes they share, to t
 test "respell: two respelled runs in one answer, with plain tokens between them" {
     const entry = [_]u32{ 0, 1, 2, 3, 6, 0, 1, 2, 3, 6 };
     const prompt = [_]u32{ 0, 4, 2, 5, 6, 0, 4, 2, 5, 6, 8 };
-    const got = (try respell(testing.allocator, &entry, &prompt, &.{}, TestSpelling{})).?;
+    const got = (try respell(testing.allocator, &entry, &prompt, &.{}, null, TestSpelling{})).?;
     defer freeRespelled(got);
     try testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 6, 0, 1, 2, 3, 6, 8 }, got.ids);
 }
@@ -5599,19 +5616,42 @@ test "respell: an image after a respelled answer moves by the tokens the respell
     const entry = [_]u32{ 0, 7, 7, 0, 1, 2, 3, 6 };
     const prompt = [_]u32{ 0, 7, 7, 0, 4, 5, 5, 3, 6, 0, 7, 7, 8 };
     const media = [_]MediaSpan{ .{ .start = 1, .key = 9 }, .{ .start = 10, .key = 11 } };
-    const got = (try respell(testing.allocator, &entry, &prompt, &media, TestSpelling{})).?;
+    const got = (try respell(testing.allocator, &entry, &prompt, &media, null, TestSpelling{})).?;
     defer freeRespelled(got);
     try testing.expectEqualSlices(u32, &.{ 0, 7, 7, 0, 1, 2, 3, 6, 0, 7, 7, 8 }, got.ids);
     try testing.expectEqualSlices(MediaSpan, &.{ .{ .start = 1, .key = 9 }, .{ .start = 9, .key = 11 } }, got.media);
 }
 
+test "respell: an M-RoPE prompt's positions are those of the respelled ids" {
+    const mrope = @import("../../../sdk/vision/mrope.zig");
+    const a = testing.allocator;
+    // 9 7 7 7 7 10 is an image; the answer starts where its positions jump, and a second image follows.
+    const entry = [_]u32{ 0, 9, 7, 7, 7, 7, 10, 1, 2, 3, 6 };
+    const prompt = [_]u32{ 0, 9, 7, 7, 7, 7, 10, 4, 5, 5, 3, 6, 9, 7, 7, 7, 7, 10, 8 };
+    const media = [_]MediaSpan{ .{ .start = 2, .key = 9 }, .{ .start = 13, .key = 11 } };
+    const grids: [2]mrope.ImageGrid = @splat(.{ .t = 1, .h = 4, .w = 4 });
+    var sent = try mrope.getRopeIndex(a, &prompt, &grids, &.{}, 7, 11, 9, 2);
+    defer sent.deinit();
+    const table = try std.mem.concat(a, i32, &sent.pos);
+    defer a.free(table);
+
+    const got = (try respell(a, &entry, &prompt, &media, table, TestSpelling{})).?;
+    defer freeRespelled(got);
+    var want = try mrope.getRopeIndex(a, got.ids, &grids, &.{}, 7, 11, 9, 2);
+    defer want.deinit();
+    const n = got.ids.len;
+    for (want.pos, 0..) |row, axis| try testing.expectEqualSlices(i32, row, got.mrope.?[axis * n ..][0..n]);
+    // The server keeps the decode offset it computed for the prompt as sent.
+    try testing.expectEqual(want.delta, sent.delta);
+}
+
 test "respell: different bytes, a special token, an identical prompt or an item inside the run leave the prompt" {
     const entry = [_]u32{ 0, 1, 2, 3, 6 };
-    try testing.expectEqual(null, try respell(testing.allocator, &entry, &.{ 0, 4, 2, 6 }, &.{}, TestSpelling{}));
-    try testing.expectEqual(null, try respell(testing.allocator, &.{ 0, 7, 6 }, &.{ 0, 4, 6 }, &.{}, TestSpelling{}));
-    try testing.expectEqual(null, try respell(testing.allocator, &entry, &.{ 0, 1, 2, 3, 6, 8 }, &.{}, TestSpelling{}));
+    try testing.expectEqual(null, try respell(testing.allocator, &entry, &.{ 0, 4, 2, 6 }, &.{}, null, TestSpelling{}));
+    try testing.expectEqual(null, try respell(testing.allocator, &.{ 0, 7, 6 }, &.{ 0, 4, 6 }, &.{}, null, TestSpelling{}));
+    try testing.expectEqual(null, try respell(testing.allocator, &entry, &.{ 0, 1, 2, 3, 6, 8 }, &.{}, null, TestSpelling{}));
     const inside = [_]MediaSpan{.{ .start = 2, .key = 9 }};
-    try testing.expectEqual(null, try respell(testing.allocator, &entry, &.{ 0, 4, 2, 5, 6 }, &inside, TestSpelling{}));
+    try testing.expectEqual(null, try respell(testing.allocator, &entry, &.{ 0, 4, 2, 5, 6 }, &inside, null, TestSpelling{}));
 }
 
 test "HotPrefixCache: shouldUse gates hybrid by enable_ssm_checkpoints" {

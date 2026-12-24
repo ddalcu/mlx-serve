@@ -296,13 +296,14 @@ fn importModuleSnapshot(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, ma
 /// takes nothing an earlier request left.
 fn respellPrompt(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, xfm: *Transformer) bool {
     const tok = slot.model.tokenizer orelse return false;
-    const p = (hc.respellPrompt(slot.allocator, slot.full_prompt, slot.media, slot.has_tools, slot.cache.config, tok) catch null) orelse return false;
+    const p = (hc.respellPrompt(slot.allocator, slot.full_prompt, slot.media, slot.mrope_pos, slot.has_tools, slot.cache.config, tok) catch null) orelse return false;
     // Admission billed the prompt as sent plus `max_tokens` and checked the context: the respelling stays inside both.
     const billed = slot.full_prompt.len + slot.max_tokens;
     const context: usize = @import("admission/context.zig").getEffectiveContextLength(&xfm.config);
     if (p.ids.len >= @min(billed, context)) {
         slot.allocator.free(p.ids);
         slot.allocator.free(p.media);
+        if (p.mrope) |m| slot.allocator.free(m);
         return false;
     }
     log.info("  [hot-cache] respelled the prompt as the cache spells its answers ({d} -> {d} tokens)\n", .{ slot.full_prompt.len, p.ids.len });
@@ -310,6 +311,13 @@ fn respellPrompt(slot: *Slot, hc: *prefix_cache_mod.HotPrefixCache, xfm: *Transf
     slot.allocator.free(slot.media);
     slot.full_prompt = p.ids;
     slot.media = p.media;
+    if (p.mrope) |m| {
+        slot.allocator.free(slot.mrope_pos.?);
+        slot.mrope_pos = m;
+        slot.mrope_total = p.ids.len;
+        slot.ctx.mrope_pos = m;
+        slot.ctx.mrope_total = p.ids.len;
+    }
     slot.max_tokens = @intCast(@min(slot.max_tokens, billed - p.ids.len, context - p.ids.len));
     return true;
 }
@@ -462,7 +470,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         }
     }
     if (module_binding == null) if (slot.prefix_cache) |hc| {
-        if (hot_matched == 0 and !slot.sampling.repeats() and !slot.skip_prefix_cache and slot.cache_variant == 0 and slot.mrope_pos == null and respellPrompt(slot, hc, xfm_ptr))
+        if (hot_matched == 0 and !slot.sampling.repeats() and !slot.skip_prefix_cache and slot.cache_variant == 0 and respellPrompt(slot, hc, xfm_ptr))
             prefill_tokens = slot.full_prompt;
         {
             // Only build a restore target when this request will actually

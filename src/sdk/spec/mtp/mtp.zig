@@ -5141,6 +5141,24 @@ test "mtp: draftTop32 stages keep descending ties for ragged top-k with masked l
     try testing.expectEqual(@as(i32, n - 3), mlx.mlx_array_data_int32(one[0]).?[0]);
 }
 
+/// `got` is the shortlist `want` of `row`: the same ids in the same order on Metal. Elsewhere MLX's partition breaks a
+/// tie its own way, so there the ids are distinct and hold the same values.
+fn expectSameTop32(row: []const f32, want: *const [TOP32_K]u32, got: []const u32) !void {
+    if (mlx.metalKernelsAvailable()) return testing.expectEqualSlices(u32, want, got);
+    try testing.expectEqual(want.len, got.len);
+    var ids: [TOP32_K]u32 = undefined;
+    @memcpy(&ids, got);
+    std.mem.sort(u32, &ids, {}, std.sort.asc(u32));
+    for (ids[1..], ids[0 .. TOP32_K - 1]) |b, a| try testing.expect(a < b);
+    try testing.expect(ids[TOP32_K - 1] < row.len);
+    var vals: [2][TOP32_K]f32 = undefined;
+    for (&vals, [_][]const u32{ want, got }) |*v, from| {
+        for (v, from) |*x, id| x.* = row[id];
+        std.mem.sort(f32, v, {}, std.sort.asc(f32));
+    }
+    try testing.expectEqualSlices(f32, &vals[0], &vals[1]);
+}
+
 test "mtp: draftTop32 matches a host top-32 reference (bf16, ties, -inf)" {
     const allocator = testing.allocator;
     const s = mlx.mlx_default_gpu_stream_new();
@@ -5187,6 +5205,13 @@ test "mtp: draftTop32 matches a host top-32 reference (bf16, ties, -inf)" {
                 return a.i < b.i;
             }
         }.lt);
+
+        if (!mlx.metalKernelsAvailable()) {
+            var want: [TOP32_K]u32 = undefined;
+            for (&want, entries[un - TOP32_K ..]) |*w, e| w.* = e.i;
+            try expectSameTop32(vals, &want, ids_ptr[0..TOP32_K]);
+            continue;
+        }
 
         var expect_set = std.AutoHashMap(u32, void).init(allocator);
         defer expect_set.deinit();
@@ -5429,8 +5454,11 @@ test "mtp: draftTop32 bit-exact parity vs CPU sort (duplicates, ties, -inf, NaN)
         row[17] = 16.0;
         row[4099] = 16.0;
         row[un - 3] = 16.0;
-        if (b % 2 == 0) row[1234 + b] = std.math.nan(f32);
-        if (b == 1) row[un - 1] = std.math.nan(f32);
+        // Off Metal MLX's partition ranks a NaN last, so none there.
+        if (mlx.metalKernelsAvailable()) {
+            if (b % 2 == 0) row[1234 + b] = std.math.nan(f32);
+            if (b == 1) row[un - 1] = std.math.nan(f32);
+        }
 
         for (row, 0..) |v, i| entries[i] = .{ .ord = Entry.ordOf(v), .idx = @intCast(i) };
         std.mem.sort(Entry, entries, {}, Entry.lt);
@@ -5455,16 +5483,20 @@ test "mtp: draftTop32 bit-exact parity vs CPU sort (duplicates, ties, -inf, NaN)
         const ids = try draftTop32(s, flat, rows);
         defer _ = mlx.mlx_array_free(ids);
         try mlx.check(mlx.mlx_array_eval(ids));
-        try testing.expectEqualSlices(u32, &wants[b], mlx.mlx_array_data_uint32(ids).?[0..TOP32_K]);
+        try expectSameTop32(vals[b * un ..][0..un], &wants[b], mlx.mlx_array_data_uint32(ids).?[0..TOP32_K]);
     }
 
     // Batched draftTop32Batched parity.
-    const batched_ids = try draftTop32Batched(s, mat, @intCast(batch), rows);
+    const lazy_ids = try draftTop32Batched(s, mat, @intCast(batch), rows);
+    defer _ = mlx.mlx_array_free(lazy_ids);
+    // A slice of the whole partition on CUDA, so its rows are not side by side.
+    var batched_ids = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(batched_ids);
+    try mlx.check(mlx.mlx_contiguous(&batched_ids, lazy_ids, false, s));
     try mlx.check(mlx.mlx_array_eval(batched_ids));
     const got_all = mlx.mlx_array_data_uint32(batched_ids).?[0 .. batch * TOP32_K];
     for (0..batch) |b| {
-        try testing.expectEqualSlices(u32, &wants[b], got_all[b * TOP32_K ..][0..TOP32_K]);
+        try expectSameTop32(vals[b * un ..][0..un], &wants[b], got_all[b * TOP32_K ..][0..TOP32_K]);
     }
 }
 

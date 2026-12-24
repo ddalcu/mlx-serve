@@ -17,7 +17,7 @@ Loading + residency:
 - **A test that a peak stays bounded sets `mlx_set_memory_limit(0)` while it measures**: under the limit up to ten command
   buffers run behind the encoder and hold their arrays, so the peak follows the pace of the GPU, not what the code holds.
 - **No GPU command buffer waits on a file read** (`patches/mlx-gpu-waits-for-reads.patch`): a read past Metal's ~5 s watchdog lost the GPU on slow disks (#1398); `eval` waits for reads on the host first. Never eager-load every tensor to dodge it: lazy loads are how unused heads cost nothing.
-- **`modelDiskBytes` bills the shards the INDEX names** (#274); an index naming NO shard on disk is STALE, not a filter (`indexShardSet` → null).
+- **`modelDiskBytes` bills the shards the INDEX names** (#274); an index naming NO shard on disk is STALE, not a filter (`indexShardSet` → null, `keepsAny` → true).
 - **Tokenizer-derived config is set in ONE place for both load paths** (`ModelConfig.applyTokenizer`: EOS merges, LFM2 image tokens).
 - **A launch flag that shapes a LOAD is retained on the Scheduler** (`ensureLoaded`'s cold-load `LoadRequest` is a second site; `--drafter` via `coldLoadDrafterDir`). Guard: `tests/test_cold_load_launch_flags.sh`. An arg loop needs an else branch (`classifyUnparsedArg`); guard `tests/test_headless_spec_flags.sh`.
 - **Per-model settings** (`model-settings.json`, #269) are stamped at BOTH load sites (`applyModelSettings`); read `context.manualServed(config)` / `configuredKvQuantFor(config)`, never the raw flags. Guard: `tests/test_model_settings.sh`.
@@ -158,7 +158,7 @@ Attention + KV:
 - **Hybrid prefix candidates rank by RESTORABLE SSM position** (`findBestRestorableMatch`). The always-on SSM snapshot sits `SSM_SNAPSHOT_BACKOFF` (30) tokens BEFORE prompt end.
 - **A re-rendered answer re-tokenizes, and a sampled answer need not be canonical** (`" ----" "--------"` against
   `" " "--------" "----"`): the prompt takes the cache's spelling where the bytes agree (`respell`), never across an
-  added token, never for a greedy or seeded request; its media items move with it. Without it a miss re-read it all.
+  added token, never for a greedy or seeded request; media items and M-RoPE positions move with it.
 - **A sliding-ring entry keeps only checkpoints its ring can restore** (`mergeCheckpointLists` drops those below
   `ringFloor` before the cap thins): spread over 440K, the cap thinned away the one turn-end checkpoint inside the ring.
 - **An entry keeps its rings' window at the prompt's end** (`Entry.ring_tail` from `KVCache.ringTail`; a hybrid's ends
@@ -296,7 +296,8 @@ Kernels + numerics:
 - **A fused kernel gated on ONE model's shape leaves the others on the composed chain**: gate on the kernel's arithmetic, test each served shape; re-sweep planners after an mlx bump.
 - **verifyQmm lanes** (`vqmmLaneForTile`): split-K M 2–7 / wide tile / NAX m16 M 8–16 / shader matmul2d on G16 (4-bit, M 8–24); plain-SIMD tiles BITS-templated and SHAPE-gated (`mixedPlainShapeEnabled`; NAX by width, shape AND rows, `mixedNaxShapeEnabled`). M=8 is the plain-SIMD cliff; with neither tile, 8–16 rows go to `simd_qmm` (`simdQmmDecodeMinRows`).
 - **A verify lane is never byte-identical to stock**; parity = fp32-dequant truth per width, RMS ratio vs stock ≤ 3.0x, never cosine (`VerifyQmmParity`). 2-bit GEMV accumulates in f32 from exact products (`qmv2.zig`, M 1..8; unmeasured GPU generations keep the old M 1..3 dispatch).
-- **MLX keys a compiled `cuda_kernel` by NAME + TEMPLATE ARGS, not by its arrays' dtypes**: a launch with other dtypes runs the first's code. A kernel with no dtype template per input passes them as template ints (`inkling2` `launchCuda`).
+- **MLX keys a compiled `cuda_kernel` by NAME + TEMPLATE ARGS, not by its arrays' dtypes**: a launch with other dtypes runs the first's code.
+  `sdk/blocks/cuda_launch.zig` passes them as one argument; a kernel launched without it passes its own.
 - **A `metal_kernel` config cache is keyed by FULL SHAPE** (`ShapeKey`); a borrowed-handle cache evicts LRU (`vqmmScalarEvictIndex`). A bandwidth bench smaller than a real step measures CACHE.
 - **Metal caps threads per threadgroup PER COMPILED KERNEL, by register use** (M1/M2 can be below 1024): a kernel above 256 threads probes on its first eval and shrinks simdgroups in the same summation order (`mma_sg`); under test a latched MLX error is invisible and poisons the next tests, so a kernel test drops its own latch.
 - **A diagnostic is a token of `MLX_SERVE_DIAG`, never a variable of its own** (`env.zig` kind `diag`; absent or `0` = off). A default belongs to the engine that MEASURED it.
