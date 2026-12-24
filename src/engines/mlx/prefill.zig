@@ -16,6 +16,7 @@ const plugin_driver = @import("plugin/driver.zig");
 const tensor_prefix = @import("cluster/tensor_prefix.zig");
 const plugin_abi = @import("../../abi/plugin.zig");
 const plugin_settle = @import("plugin/settle.zig");
+const HostPrefix = @import("plugin/host_prefix.zig");
 const Transformer = transformer_mod.Transformer;
 const KVCache = transformer_mod.KVCache;
 const Generator = generate_mod.Generator;
@@ -127,6 +128,8 @@ pub fn sharedCut(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleB
             shared = @max(shared, prefix_cache_mod.sharedStart(s.full_prompt, slot.full_prompt));
         };
     }
+    // The host saves this prompt that far itself.
+    if (binding.xfm.plugin.?.host_prefix != null and shared >= HostPrefix.target(slot.full_prompt.len)) return null;
     // Where the cache declines the start, the state stands one token past it, and the prompt's own boundary needs
     // another before its last.
     const cut = @min(shared, slot.full_prompt.len -| 3) / SHARED_GRID * SHARED_GRID;

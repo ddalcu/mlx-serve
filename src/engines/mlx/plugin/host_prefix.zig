@@ -87,7 +87,7 @@ pub fn release(h: *HostPrefix, slot: u32) void {
 
 /// Where a prompt's state is wanted: as far before its end as the generator holds a recurrent model's checkpoint, since
 /// the next turn often leaves the prompt within its last tokens.
-fn target(prompt_len: usize) usize {
+pub fn target(prompt_len: usize) usize {
     return prompt_len - 1 - ssmSnapshotBackoff(true, prompt_len - 1, false);
 }
 

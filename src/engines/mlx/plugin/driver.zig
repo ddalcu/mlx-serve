@@ -3508,6 +3508,22 @@ test "tensor prefix saves the start two prompts share for a recurrent host model
         settle.release(&h.r.xs[0], &h.slot.ctx);
         try t.expectEqual(0, h.r.bounds[0].tensor_live);
     }
+    // Waiting prompts that part within their last tokens go on from the boundary the first one saves at its end.
+    var none = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 2);
+    defer none.deinit();
+    defer h.kv = h.slot.cache;
+    try t.expectEqual(0, try h.open(&prompts[2], &none));
+    defer settle.release(&h.r.xs[0], &h.slot.ctx);
+    var late = prompts[2];
+    late[4490] = late[4490] % 5 + 1;
+    var waits = h.slot;
+    var queue = [_]*@TypeOf(waits){&waits};
+    sch.pending.items = &queue;
+    const binding = PrefixRanks.prefix_cache.ModuleBinding.init(&h.r.xs[0]).?;
+    for ([_][]u32{ &prompts[1], &late }, [_]?usize{ 4352, null }) |prompt, want| {
+        waits.full_prompt = prompt;
+        try t.expectEqual(want, PrefixRanks.prefill.sharedCut(&sch, &h.slot, binding, 0));
+    }
 }
 
 test "tensor prefix lets a host model's one live request step back over drafts that missed" {
