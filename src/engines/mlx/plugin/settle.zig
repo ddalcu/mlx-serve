@@ -100,6 +100,7 @@ fn releaseId(b: *Bound, id: u32) void {
         if (p.namesSlots()) @import("../cluster/distributed.zig").broadcastPluginTpFree(p, id);
         if (p.tensor_slots != 0 and id != ForwardCtx.shell_slot) b.tensor_live -= 1;
     }
+    if (b.host_prefix) |h| h.release(id);
     if (!b.isRetainedSlot(id)) {
         if (b.table.release_slot) |f| f(b.model, id);
     }

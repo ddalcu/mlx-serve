@@ -279,6 +279,12 @@ pub const ModuleBinding = struct {
         return b;
     }
 
+    /// Whether an entry may serve a prompt that leaves it. A group has no message for the cut a plugin makes; the
+    /// host's KV is cut by the restore itself.
+    fn cuts(b: ModuleBinding) bool {
+        return b.peer == null or b.xfm.plugin.?.host_prefix != null;
+    }
+
     fn same(a: ModuleBinding, b: ModuleBinding) bool {
         return a.xfm == b.xfm and a.aux.model == b.aux.model and a.aux.hooks == b.aux.hooks and a.variant == b.variant;
     }
@@ -1572,7 +1578,7 @@ pub const HotPrefixCache = struct {
                 // request takes none: an imported entry holds no direction, so a cut would replay its window plain.
                 const whole = shared == m.n and m.n < prompt_ids.len;
                 const cut = if (whole or !request.cuts or request.binding.variant != 0 or e.media.len > 0 or spansBelow(media, shared).len > 0) 0 else @min(shared, prompt_ids.len -| 1);
-                const worth = if (whole) m.n else cut -| MODULE_CUT_COST;
+                const worth = if (whole) m.n else if (request.binding.peer != null) cut else cut -| MODULE_CUT_COST;
                 if (worth <= best_effective) continue;
                 var key: u64 = 0;
                 const had_error = mlx.errorPending();
@@ -1619,7 +1625,7 @@ pub const HotPrefixCache = struct {
         media_rows: ?Array,
         quant_config: kv_quant.KVQuantConfig,
     ) ?ModuleMatch {
-        return self.moduleMatch(.{ .binding = binding, .media_rows = media_rows, .cuts = binding.peer == null }, prompt_ids, has_tools, media, quant_config);
+        return self.moduleMatch(.{ .binding = binding, .media_rows = media_rows, .cuts = binding.cuts() }, prompt_ids, has_tools, media, quant_config);
     }
 
     /// `findModuleMatch` among the entries that restore whole: what is left when the plugin holds no cut.
@@ -2204,23 +2210,28 @@ pub const HotPrefixCache = struct {
     }
 
     /// `restoreModule` of an entry that outruns the prompt or leaves it: the plugin cuts a snapshot of at most `cut`
-    /// tokens off the entry's, the slot is restored from that, and the entry stays as it was. Returns where the slot
-    /// stands; zero when the plugin holds no such prefix, with nothing restored and no entry lost.
+    /// tokens off the entry's, the slot is restored from that, and the entry stays as it was. On a tensor group every
+    /// rank cuts the host's rows itself. Returns where the slot stands; zero when no such prefix is held. The ranks may
+    /// then stand apart until the caller begins the prompt again, and an entry a worker refused is gone.
     pub fn restoreModuleCut(self: *HotPrefixCache, binding: ModuleBinding, entry_id: u64, slot: u32, cut: usize) usize {
-        if (binding.peer != null) return 0;
         self.last_restored_used = null;
         self.last_restored_shared = 0;
         self.last_restored_disk_id = null;
-        for (self.entries.items) |*e| {
+        for (self.entries.items, 0..) |*e, i| {
             if (e.id != entry_id) continue;
             const payload = e.module orelse return 0;
             if (!ModuleBinding.same(payload.binding, binding)) return 0;
             const had_error = mlx.errorPending();
-            const n = restoreCut(binding, payload.snapshot, slot, cut);
+            const n = if (binding.peer != null) restoreRankCut(binding, payload.snapshot, slot, cut) else restoreCut(binding, payload.snapshot, slot, cut);
             if (n == 0) {
                 mlx.dropLatchedErrorUnless(had_error);
                 return 0;
             }
+            if (binding.peer) |p| if (!tensor_prefix.restore(p, slot, payload.mirror_id, n)) {
+                mlx.dropLatchedErrorUnless(had_error);
+                self.evictAt(i, "module restore failed");
+                return 0;
+            };
             e.last_used = self.bumpCounter();
             e.touched_ms = crt.monotonicMs();
             if (arcReuse(n, e.tokens.len)) {
@@ -2231,6 +2242,10 @@ pub const HotPrefixCache = struct {
             return n;
         }
         return 0;
+    }
+
+    fn restoreRankCut(binding: ModuleBinding, snapshot: plugin_abi.Handle, slot: u32, cut: usize) usize {
+        return if (plugin_driver.auxRestoreAt(binding.xfm, slot, snapshot, cut).isOk() and !mlx.errorPending()) cut else 0;
     }
 
     fn restoreCut(binding: ModuleBinding, snapshot: plugin_abi.Handle, slot: u32, cut: usize) usize {
