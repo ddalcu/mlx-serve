@@ -115,4 +115,38 @@ final class ThroughputStatsTests: XCTestCase {
         XCTAssertEqual(ThroughputSnapshot.formatTPS(62.44), "62.4")
         XCTAssertEqual(ThroughputSnapshot.formatTPS(301.6), "302")
     }
+
+    func testValkeyStatsParseOnlyWhenTierIsEnabled() {
+        XCTAssertNil(ThroughputSnapshot.parse(feed, at: 0).valkey)
+        XCTAssertNil(ThroughputSnapshot.parse(["gauges": ["valkey_cache_enabled": 0]], at: 0).valkey)
+
+        let armed: [String: Any] = [
+            "counters": [
+                "valkey_cache_hits_total": 9,
+                "valkey_cache_misses_total": 3,
+                "valkey_cache_stores_total": 6,
+                "valkey_cache_errors_total": 0,
+                "valkey_cache_tokens_restored_total": 192_000,
+                "valkey_cache_bytes_restored_total": 402_653_184,
+                "valkey_cache_bytes_stored_total": 268_435_456,
+            ],
+            "gauges": [
+                "valkey_cache_enabled": 1,
+                "valkey_cache_healthy": 1,
+                "valkey_cache_staged_bytes": 8192,
+            ],
+        ]
+        let vk = ThroughputSnapshot.parse(armed, at: 0).valkey
+        XCTAssertNotNil(vk)
+        XCTAssertEqual(vk?.healthy, true)
+        XCTAssertEqual(vk?.hits, 9)
+        XCTAssertEqual(vk?.misses, 3)
+        XCTAssertEqual(vk?.stores, 6)
+        XCTAssertEqual(vk?.lookups, 12)
+        XCTAssertEqual(vk?.hitRatePercent, 75)
+        XCTAssertEqual(vk?.tokensRestored, 192_000)
+        XCTAssertEqual(vk?.bytesRestored, 402_653_184)
+        XCTAssertEqual(vk?.bytesStored, 268_435_456)
+        XCTAssertEqual(vk?.stagedBytes, 8192)
+    }
 }

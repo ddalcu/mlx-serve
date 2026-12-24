@@ -228,6 +228,120 @@ struct ServerOptions: Codable, Equatable {
     var enablePrefixCacheDisk: Bool = false
     /// Disk budget when `enablePrefixCacheDisk` is on. `10GB`, `2GB`, etc.
     var prefixCacheDisk: String = "10GB"
+    /// `--prefix-cache-valkey`: remote Valkey/Redis tier for the prefix cache.
+    var enablePrefixCacheValkey: Bool = false
+    /// Endpoint (`host[:port]` or `valkey://[[user]:pass@]host[:port][?ttl=<secs>]`) when `enablePrefixCacheValkey` is on.
+    var prefixCacheValkey: String = ""
+    /// `--prefix-cache-valkey-namespace`: key prefix in Valkey (empty = server default `mlx-serve`).
+    var prefixCacheValkeyNamespace: String = ""
+    static let defaultValkeyNamespace = "mlx-serve"
+    static let valkeyPasswordEnv = "MLX_SERVE_VALKEY_PASSWORD"
+
+    struct SanitizedValkeyLaunch: Equatable {
+        let endpoint: String
+        let namespace: String?
+        let password: String?
+    }
+
+    static func isValidValkeyNamespace(_ raw: String) -> Bool {
+        let bytes = Array(raw.utf8)
+        guard !bytes.isEmpty, bytes.count <= 64, bytes.first != 0x3a, bytes.last != 0x3a else { return false }
+        for (i, b) in bytes.enumerated() {
+            if b == 0x3a {
+                if i > 0 && bytes[i - 1] == 0x3a { return false }
+            } else {
+                let isAlnum = (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x5a) || (b >= 0x61 && b <= 0x7a)
+                if !isAlnum && b != 0x2e && b != 0x5f && b != 0x2d { return false }
+            }
+        }
+        return true
+    }
+
+    /// Validates the Valkey endpoint and strips any inline password out of argv into `MLX_SERVE_VALKEY_PASSWORD`.
+    static func sanitizeValkeyEndpoint(_ raw: String, namespace rawNamespace: String = "") -> SanitizedValkeyLaunch? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.lowercased() != "off",
+              trimmed != "0",
+              trimmed.utf8.allSatisfy({ $0 > 0x20 && $0 < 0x7f }) else { return nil }
+
+        var rest = trimmed[...]
+        var schemePrefix = ""
+        if let schemeRange = rest.range(of: "://") {
+            let scheme = String(rest[..<schemeRange.lowerBound]).lowercased()
+            guard scheme == "valkey" || scheme == "redis" else { return nil }
+            schemePrefix = "\(scheme)://"
+            rest = rest[schemeRange.upperBound...]
+        }
+
+        var querySuffix = ""
+        if let qIdx = rest.firstIndex(of: "?") {
+            let query = String(rest[rest.index(after: qIdx)...])
+            guard query.hasPrefix("ttl="),
+                  let ttlStr = query.dropFirst(4).isEmpty ? nil : String(query.dropFirst(4)),
+                  ttlStr.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+                  UInt32(ttlStr) != nil else { return nil }
+            querySuffix = "?\(query)"
+            rest = rest[..<qIdx]
+        }
+
+        var userPrefix = ""
+        var extractedPassword: String? = nil
+        if let atIdx = rest.lastIndex(of: "@") {
+            let auth = String(rest[..<atIdx])
+            guard !auth.isEmpty else { return nil }
+            if let colonIdx = auth.firstIndex(of: ":") {
+                let user = String(auth[..<colonIdx])
+                let pw = String(auth[auth.index(after: colonIdx)...])
+                guard !pw.isEmpty else { return nil }
+                extractedPassword = pw
+                if !user.isEmpty { userPrefix = "\(user)@" }
+            } else {
+                userPrefix = "\(auth)@"
+            }
+            rest = rest[rest.index(after: atIdx)...]
+        }
+
+        guard !rest.isEmpty else { return nil }
+        let hostPort = String(rest)
+        if hostPort.hasPrefix("[") {
+            guard let closeIdx = hostPort.firstIndex(of: "]") else { return nil }
+            let host = hostPort[hostPort.index(after: hostPort.startIndex)..<closeIdx]
+            guard !host.isEmpty, !host.contains(where: { "[]/@".contains($0) }) else { return nil }
+            let tail = hostPort[hostPort.index(after: closeIdx)...]
+            if !tail.isEmpty {
+                let portSlice = tail.dropFirst()
+                guard tail.first == ":", !portSlice.isEmpty,
+                      portSlice.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+                      let p = UInt16(portSlice), p > 0 else { return nil }
+            }
+        } else {
+            let parts = hostPort.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count <= 2, !parts[0].isEmpty,
+                  !parts[0].contains(where: { "[]/@".contains($0) }) else { return nil }
+            if parts.count == 2 {
+                guard !parts[1].isEmpty,
+                      parts[1].utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+                      let p = UInt16(parts[1]), p > 0 else { return nil }
+            }
+        }
+
+        let trimmedNs = rawNamespace.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cliNs: String? = (!trimmedNs.isEmpty && trimmedNs != defaultValkeyNamespace && isValidValkeyNamespace(trimmedNs))
+            ? trimmedNs
+            : nil
+
+        return SanitizedValkeyLaunch(
+            endpoint: "\(schemePrefix)\(userPrefix)\(hostPort)\(querySuffix)",
+            namespace: cliNs,
+            password: extractedPassword
+        )
+    }
+
+    var effectiveValkeyLaunch: SanitizedValkeyLaunch? {
+        guard enablePrefixCacheValkey, hotPrefixCacheEnabled, prefixCacheEntries > 0 else { return nil }
+        return Self.sanitizeValkeyEndpoint(prefixCacheValkey, namespace: prefixCacheValkeyNamespace)
+    }
     /// Registry residency cap (`--max-resident-mem`), in GiB. 0 = Auto, the
     /// server's own default (the GPU working-set limit). This is the
     /// gate that decides whether a cold load is admitted AT ALL, and it runs
@@ -647,6 +761,7 @@ struct ServerOptions: Codable, Equatable {
         pleGather == other.pleGather &&
         enablePrefixCacheDisk == other.enablePrefixCacheDisk &&
         prefixCacheDisk == other.prefixCacheDisk &&
+        effectiveValkeyLaunch == other.effectiveValkeyLaunch &&
         maxResidentMemGB == other.maxResidentMemGB &&
         maxResidentModels == other.maxResidentModels &&
         idleEvictSecs == other.idleEvictSecs &&
@@ -897,6 +1012,12 @@ struct ServerOptions: Codable, Equatable {
         } else {
             args += ["--prefix-cache-disk", "off"]
         }
+        if let valkey = effectiveValkeyLaunch {
+            args += ["--prefix-cache-valkey", valkey.endpoint]
+            if let ns = valkey.namespace {
+                args += ["--prefix-cache-valkey-namespace", ns]
+            }
+        }
         // The registry residency cap. Emitted only when the user set a value
         // the server can parse: `main.zig` EXITS on a bad one, and bricking
         // the launch over a typo in a text field is worse than falling back
@@ -1134,6 +1255,9 @@ extension ServerOptions {
         if let v = try c.decodeIfPresent(Bool.self, forKey: .enablePrefixCacheDisk) { enablePrefixCacheDisk = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .prefixCacheDisk) { prefixCacheDisk = v }
         if !c.contains(.hotPrefixCacheEnabled) && storedPrefixEntries == 0 { enablePrefixCacheDisk = false }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .enablePrefixCacheValkey) { enablePrefixCacheValkey = v }
+        if let v = try c.decodeIfPresent(String.self, forKey: .prefixCacheValkey) { prefixCacheValkey = v }
+        if let v = try c.decodeIfPresent(String.self, forKey: .prefixCacheValkeyNamespace) { prefixCacheValkeyNamespace = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .maxResidentMemGB) { maxResidentMemGB = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .maxResidentModels) { maxResidentModels = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .idleEvictSecs) { idleEvictSecs = v }
@@ -1453,6 +1577,18 @@ extension ServerOptions {
         "prefixCacheDisk": .init(
             title: "SSD cache size",
             explainer: "The most disk space the SSD cache may use.",
+            needsRestart: true),
+        "enablePrefixCacheValkey": .init(
+            title: "Valkey remote prefix cache",
+            explainer: "Share conversation prefixes across hosts via a trusted Valkey or Redis server. Plain TCP sends passwords, token IDs, and K/V state in the clear, and anyone with write access to that server controls imported K/V state (checksums catch corruption, not forgery).",
+            needsRestart: true),
+        "prefixCacheValkey": .init(
+            title: "Valkey endpoint",
+            explainer: "Host and port of your Valkey or Redis server (for example 192.168.1.50:6379 or valkey://192.168.1.50:6379?ttl=86400). Plain TCP only (no rediss://, /db, or ?ns=). Prefer MLX_SERVE_VALKEY_PASSWORD over inline :password@ credentials.",
+            needsRestart: true),
+        "prefixCacheValkeyNamespace": .init(
+            title: "Valkey namespace",
+            explainer: "Key prefix used to isolate this server or cluster on a shared Valkey instance; leave blank for mlx-serve.",
             needsRestart: true),
         "maxResidentMemGB": .init(
             title: "Model memory cap",

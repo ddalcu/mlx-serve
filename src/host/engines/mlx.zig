@@ -147,6 +147,9 @@ pub const Gauges = struct {
     ane_int8_bytes: u64 = 0,
     ane_layers: u64 = 0,
     ngram_warm_bytes: u64 = 0,
+    valkey_cache_enabled: u64 = 0,
+    valkey_cache_healthy: u64 = 0,
+    valkey_cache_staged_bytes: u64 = 0,
 };
 
 /// A loaded model's serving settings as `/props` reports them.

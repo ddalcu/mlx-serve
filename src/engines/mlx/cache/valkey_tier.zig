@@ -15,6 +15,7 @@ const peer_transfer = @import("peer_transfer.zig");
 const prefix_cache_mod = @import("prefix_cache.zig");
 const requests = @import("../../../host/gpu_thread/requests.zig");
 const HotCacheDigest = @import("../../../host/gpu_thread/scheduler.zig").HotCacheDigest;
+const Metrics = @import("../../../host/metrics/metrics.zig").Metrics;
 const LoadedModel = @import("../../../host/registry/registry.zig").LoadedModel;
 const Scheduler = @import("../scheduler.zig").Scheduler;
 const Slot = @import("../slot.zig").Slot;
@@ -464,6 +465,28 @@ fn publishedLocalBest(sch: *Scheduler, slot: *const Slot) usize {
     );
 }
 
+pub const LiveGauges = struct {
+    enabled: u64 = 0,
+    healthy: u64 = 0,
+    staged_bytes: u64 = 0,
+};
+
+var live_tiers: std.atomic.Value(u32) = .init(0);
+var live_staged_bytes: std.atomic.Value(u64) = .init(0);
+var live_cooldown_until_ms: std.atomic.Value(i64) = .init(0);
+
+pub fn liveGauges() LiveGauges {
+    const enabled = live_tiers.load(.acquire);
+    if (enabled == 0) return .{};
+    const until = live_cooldown_until_ms.load(.acquire);
+    const healthy: u64 = if (until != 0 and crt.monotonicMs() < until) 0 else 1;
+    return .{
+        .enabled = 1,
+        .healthy = healthy,
+        .staged_bytes = live_staged_bytes.load(.acquire),
+    };
+}
+
 pub const ValkeyTier = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -471,6 +494,8 @@ pub const ValkeyTier = struct {
     key_namespace: []const u8,
     env_password: ?[]const u8 = null,
     endpoint: valkey_url.Endpoint,
+    metrics: ?*Metrics = null,
+    registered_live: bool = false,
     cooldown_until_ms: std.atomic.Value(i64) = .init(0),
     /// The largest entry worth sending, lowered once the server refuses a larger one.
     max_value_bytes: std.atomic.Value(u64) = .init(MAX_QUEUED_BYTES),
@@ -492,6 +517,7 @@ pub const ValkeyTier = struct {
         raw_endpoint: []const u8,
         explicit_namespace: []const u8,
         cache_capacity: usize,
+        metrics: ?*Metrics,
     ) !?*ValkeyTier {
         if (comptime is_windows) return null;
         if (raw_endpoint.len == 0) return null;
@@ -520,9 +546,12 @@ pub const ValkeyTier = struct {
             .key_namespace = ns_copy,
             .env_password = env_pw,
             .endpoint = ep,
+            .metrics = metrics,
+            .registered_live = true,
             .exported_cap = @max(1, @min(cache_capacity *| 2, 256)),
         };
         self.writer_thread = try std.Thread.spawn(.{}, writerMain, .{self});
+        _ = live_tiers.fetchAdd(1, .acq_rel);
         log.info(
             "[valkey-cache] remote prefix tier armed: host={s}:{d} ns={s}\n",
             .{ ep.host, ep.port, ns_copy },
@@ -536,7 +565,13 @@ pub const ValkeyTier = struct {
         self.queue_cond.broadcast(self.io);
         self.queue_mu.unlock(self.io);
         if (self.writer_thread) |t| t.join();
-        for (self.queue.items) |job| self.allocator.free(job.bytes);
+        for (self.queue.items) |job| {
+            _ = live_staged_bytes.fetchSub(@intCast(job.bytes.len), .acq_rel);
+            self.allocator.free(job.bytes);
+        }
+        if (self.registered_live and live_tiers.fetchSub(1, .acq_rel) == 1) {
+            live_cooldown_until_ms.store(0, .release);
+        }
         self.queue.deinit(self.allocator);
         if (self.cfg_arena) |*ca| ca.deinit();
         self.allocator.destroy(self);
@@ -552,8 +587,11 @@ pub const ValkeyTier = struct {
     }
 
     fn tripCooldown(self: *ValkeyTier, reason: []const u8) void {
+        if (self.metrics) |m| m.valkey_cache_errors_total.inc();
         const now = crt.monotonicMs();
-        const prev = self.cooldown_until_ms.swap(now + COOLDOWN_MS, .acq_rel);
+        const until = now + COOLDOWN_MS;
+        live_cooldown_until_ms.store(until, .release);
+        const prev = self.cooldown_until_ms.swap(until, .acq_rel);
         if (now >= prev) {
             log.warn(
                 "[valkey-cache] {s}:{d} unreachable ({s}); backing off {d} ms\n",
@@ -669,10 +707,15 @@ pub const ValkeyTier = struct {
 
         const t0 = crt.monotonicMs();
         const anchor = anchorHash(slot.full_prompt);
-        const hit = (self.fetchBestSnapshot(sch.allocator, ns, anchor, slot.full_prompt, local_best) catch return) orelse return;
+        const hit = (self.fetchBestSnapshot(sch.allocator, ns, anchor, slot.full_prompt, local_best) catch return) orelse {
+            if (self.metrics) |m| m.valkey_cache_misses_total.inc();
+            return;
+        };
         _ = self.staged_bytes.fetchAdd(@intCast(hit.bytes.len), .acq_rel);
+        _ = live_staged_bytes.fetchAdd(@intCast(hit.bytes.len), .acq_rel);
         defer {
             _ = self.staged_bytes.fetchSub(@intCast(hit.bytes.len), .acq_rel);
+            _ = live_staged_bytes.fetchSub(@intCast(hit.bytes.len), .acq_rel);
             sch.allocator.free(hit.bytes);
         }
         if (sch.shutdown.load(.acquire)) return;
@@ -691,6 +734,11 @@ pub const ValkeyTier = struct {
                 if (stats.n >= MIN_REMOTE_TOKENS and stats.n <= slot.full_prompt.len) {
                     self.markExported(ns, stats.n, prefixHash(slot.full_prompt[0..stats.n]));
                 }
+                if (self.metrics) |m| {
+                    m.valkey_cache_hits_total.inc();
+                    m.valkey_cache_tokens_restored_total.add(stats.n);
+                    m.valkey_cache_bytes_restored_total.add(stats.bytes);
+                }
                 log.info(
                     "[valkey-cache] restored n={d} bytes={d} ({d} ms)\n",
                     .{ stats.n, stats.bytes, @max(crt.monotonicMs() - t0, 0) },
@@ -698,6 +746,7 @@ pub const ValkeyTier = struct {
             },
             .refused => |reason| {
                 if (reason == .stale) self.markExported(ns, hit.n, hit.hash);
+                if (self.metrics) |m| m.valkey_cache_misses_total.inc();
             },
         }
     }
@@ -764,6 +813,7 @@ pub const ValkeyTier = struct {
         if (ok) {
             self.queued_bytes += job.bytes.len;
             _ = self.staged_bytes.fetchAdd(@intCast(job.bytes.len), .acq_rel);
+            _ = live_staged_bytes.fetchAdd(@intCast(job.bytes.len), .acq_rel);
             self.queue_cond.signal(self.io);
         }
         self.queue_mu.unlock(self.io);
@@ -803,6 +853,7 @@ pub const ValkeyTier = struct {
                 }
             }
             _ = self.staged_bytes.fetchSub(@intCast(job.bytes.len), .acq_rel);
+            _ = live_staged_bytes.fetchSub(@intCast(job.bytes.len), .acq_rel);
             self.allocator.free(job.bytes);
         }
     }
@@ -863,6 +914,10 @@ pub const ValkeyTier = struct {
             const ttl_str = try std.fmt.bufPrint(&ttl_buf, "{d}", .{self.endpoint.ttl_secs});
             try conn.writeAll(try writeRespCommand(&cmd_buf, &.{ "EXPIRE", idx_key, ttl_str }), deadline);
             _ = try conn.readInteger(deadline);
+        }
+        if (self.metrics) |m| {
+            m.valkey_cache_stores_total.inc();
+            m.valkey_cache_bytes_stored_total.add(job.bytes.len);
         }
         log.info("[valkey-cache] stored n={d} bytes={d} ({d} ms)\n", .{ job.n, job.bytes.len, @max(crt.monotonicMs() - t0, 0) });
     }
@@ -1089,4 +1144,26 @@ test "valkey_tier: a value past the server's limit is dropped, not an outage" {
     });
     try std.testing.expect(!client.isOpen());
     try std.testing.expectEqual(@as(u64, DEFAULT_MAX_VALUE_BYTES), tier.max_value_bytes.load(.monotonic));
+}
+
+test "valkey_tier: liveGauges and error counter track arming and cooldown" {
+    const base_tiers = live_tiers.load(.acquire);
+    var m = Metrics.init();
+    const tier = (try ValkeyTier.init(std.testing.allocator, std.testing.io, "127.0.0.1:6379", "test-ns", 4, &m)).?;
+    var defer_deinit = true;
+    defer if (defer_deinit) tier.deinit();
+
+    const armed = liveGauges();
+    try std.testing.expectEqual(@as(u64, 1), armed.enabled);
+    try std.testing.expectEqual(@as(u64, 1), armed.healthy);
+
+    tier.tripCooldown("test");
+    try std.testing.expectEqual(@as(u64, 1), m.valkey_cache_errors_total.load());
+    try std.testing.expectEqual(@as(u64, 0), liveGauges().healthy);
+
+    defer_deinit = false;
+    tier.deinit();
+    if (base_tiers == 0) {
+        try std.testing.expectEqual(@as(u64, 0), liveGauges().enabled);
+    }
 }

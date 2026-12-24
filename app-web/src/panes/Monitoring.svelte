@@ -12,7 +12,7 @@
   const ws = $derived(app.monitor);
   const connection = $derived(app.connection);
 
-  const cards = [
+  const baseCards = [
     ["decode", N("Decode"), "tok/s"],
     ["prefill", N("Prefill"), "tok/s"],
     ["running", N("Running requests"), ""],
@@ -25,6 +25,11 @@
 
   const c = $derived(ws.feed?.counters ?? {});
   const g = $derived(ws.feed?.gauges ?? {});
+  const cards = $derived(
+    (g.valkey_cache_enabled ?? 0) > 0
+      ? [...baseCards.slice(0, 5), ["valkey", N("Valkey cache"), N("restored")] as const, ...baseCards.slice(5)]
+      : baseCards,
+  );
   const h = $derived(ws.feed?.histograms ?? {});
   const rates = $derived(ws.rates);
   const avg = (key: string) => {
@@ -39,6 +44,7 @@
     running: g.requests_running,
     ttft: avg("time_to_first_token_seconds"),
     cache,
+    valkey: c.valkey_cache_hits_total,
     gpu: g.gpu_utilization_pct,
     memory: g.memory_mb,
     generated: rates?.live,
@@ -53,6 +59,15 @@
     running: t("%@ waiting · %@ req/s%@ · %@ cancelled", [fmt(g.requests_waiting), fmt(rates?.requests), (g.batched_group_size ?? 0) > 1 ? t(" · batch of ") + g.batched_group_size : "", fmt(c.requests_cancelled_total)]),
     ttft: t("%@ ms end-to-end avg · since startup", [fmt(avg("e2e_request_latency_seconds"))]),
     cache: t("%@ / %@ queries · %@% tokens reused", [fmt(c.prefix_cache_hits_total), fmt(c.prefix_cache_queries_total), fmt(reuse)]),
+    valkey:
+      (g.valkey_cache_healthy ?? 0) > 0
+        ? t("%@ stored · %@ tokens · %@ in / %@ out", [
+            fmt(c.valkey_cache_stores_total),
+            fmt(c.valkey_cache_tokens_restored_total),
+            bytes(c.valkey_cache_bytes_restored_total),
+            bytes(c.valkey_cache_bytes_stored_total),
+          ])
+        : t("Backing off · %@ errors", [fmt(c.valkey_cache_errors_total)]),
     gpu: values.gpu == null ? t("Current utilization unavailable") : level(values.gpu) === "normal" ? t("Current utilization") : level(values.gpu) === "critical" ? t("Critical (≥90%)") : t("High (≥70%)"),
     memory: t("Physical footprint · MLX %@ active · %@ pool", [bytes(g.mlx_active_bytes), bytes(g.mlx_cache_bytes)]),
     generated: t("%@ successful requests", [fmt(c.requests_success_total)]),
@@ -130,7 +145,7 @@
   <p id="monitor-status" role="status">{t(ws.status)}</p>
   <div id="monitor-dashboard">
     <div class="monitor-grid">
-      {#each cards as [id, label, unit]}
+      {#each cards as [id, label, unit] (id)}
         <section class="metric-card">
           <h2>{t(label)}</h2>
           <p class="metric-reading"><strong id="metric-{id}">{fmt(values[id])}</strong> <span>{t(unit)}</span></p>

@@ -1372,6 +1372,11 @@ private struct TrayThroughputRows: View {
                 statRow("Tokens generated", ThroughputSnapshot.formatTokens(t.displayedTokens))
                 statRow("Decode", L10n.format("%@ now · %@ avg tok/s", ThroughputSnapshot.formatTPS(usage.decodeTPS), ThroughputSnapshot.formatTPS(t.avgDecodeTPS)))
                 statRow("Prefill", L10n.format("%@ now · %@ avg tok/s", ThroughputSnapshot.formatTPS(usage.prefillTPS), ThroughputSnapshot.formatTPS(t.avgPrefillTPS)))
+                if let vk = t.valkey {
+                    statRow("Valkey cache", vk.healthy
+                        ? L10n.format("%lld restored · %lld stored", vk.hits, vk.stores)
+                        : L10n.text("Backing off"))
+                }
             }
         }
     }

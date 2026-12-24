@@ -50,6 +50,37 @@ describe("Monitoring pane", () => {
     expect(text(ui.q("#detail-running"))).toBe("2 waiting · 1 req/s · 2 cancelled");
     expect(text(ui.q("#detail-cache"))).toBe("4 / 10 queries · 25% tokens reused");
     expect(text(ui.q("#detail-memory"))).toBe("Physical footprint · MLX 3 GiB active · 512 MiB pool");
+    expect(ui.q("#metric-valkey")).toBeNull();
+  });
+
+  it("shows the Valkey cache card only when the remote tier is enabled", async () => {
+    const ui = await monitoring();
+    expect(ui.q("#metric-valkey")).toBeNull();
+    vi.setSystemTime(START + 4000);
+    const base = feed(4);
+    ui.app.monitor.accept({
+      ...base,
+      counters: {
+        ...base.counters,
+        valkey_cache_hits_total: 9,
+        valkey_cache_stores_total: 6,
+        valkey_cache_tokens_restored_total: 56172,
+        valkey_cache_bytes_restored_total: 256 * 1024 ** 2,
+        valkey_cache_bytes_stored_total: 128 * 1024 ** 2,
+        valkey_cache_errors_total: 0,
+      },
+      gauges: { ...base.gauges, valkey_cache_enabled: 1, valkey_cache_healthy: 1 },
+    });
+    flushSync();
+    expect(text(ui.q("#metric-valkey"))).toBe("9");
+    expect(text(ui.q("#detail-valkey"))).toBe("6 stored · 56,172 tokens · 256 MiB in / 128 MiB out");
+    ui.app.monitor.accept({
+      ...base,
+      counters: { ...base.counters, valkey_cache_hits_total: 9, valkey_cache_errors_total: 2 },
+      gauges: { ...base.gauges, valkey_cache_enabled: 1, valkey_cache_healthy: 0 },
+    });
+    flushSync();
+    expect(text(ui.q("#detail-valkey"))).toBe("Backing off · 2 errors");
   });
 
   it("colors the GPU meter by how loaded it is", async () => {

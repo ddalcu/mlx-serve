@@ -1360,6 +1360,10 @@ const ZH: Record<string, string> = {
   "Earlier": "更早",
   "Seek": "跳转",
   "Progress": "进度",
+  "Valkey cache": "Valkey 缓存",
+  "restored": "次恢复",
+  "%@ stored · %@ tokens · %@ in / %@ out": "已存 %@ · %@ token · 读 %@ / 写 %@",
+  "Backing off · %@ errors": "退避等待中 · %@ 次错误",
 };
 
 export { ZH };

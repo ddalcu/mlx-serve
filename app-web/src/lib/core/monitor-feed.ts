@@ -18,6 +18,18 @@ const GAUGES = [
   "mlx_cache_bytes",
   "batched_group_size",
 ];
+const OPTIONAL_COUNTERS = [
+  "valkey_cache_hits_total",
+  "valkey_cache_stores_total",
+  "valkey_cache_tokens_restored_total",
+  "valkey_cache_bytes_restored_total",
+  "valkey_cache_bytes_stored_total",
+  "valkey_cache_errors_total",
+];
+const OPTIONAL_GAUGES = [
+  "valkey_cache_enabled",
+  "valkey_cache_healthy",
+];
 const HISTOGRAMS = [
   "time_to_first_token_seconds",
   "e2e_request_latency_seconds",
@@ -58,11 +70,13 @@ async function fetchMonitorFeed(client: Client, signal?: AbortSignal): Promise<F
       t("Metrics are disabled or unavailable on this server."),
     );
   }
+  const rawCounters = record(raw.counters),
+    rawGauges = record(raw.gauges);
   const counters = Object.fromEntries(
-      HISTORY_KEYS.map((k) => [k, number(record(raw.counters)[k])]),
+      HISTORY_KEYS.map((k) => [k, number(rawCounters[k])]),
     ),
     gauges = Object.fromEntries(
-      GAUGES.map((k) => [k, number(record(raw.gauges)[k])]),
+      GAUGES.map((k) => [k, number(rawGauges[k])]),
     );
   const histograms = Object.fromEntries(
     HISTOGRAMS.map((k) => {
@@ -70,13 +84,14 @@ async function fetchMonitorFeed(client: Client, signal?: AbortSignal): Promise<F
       return [k, { sum: number(h.sum), count: number(h.count) }];
     }),
   );
-  if (
-    [
-      ...Object.values(counters),
-      ...Object.values(gauges),
-      ...Object.values(histograms).flatMap((h) => [h.sum, h.count]),
-    ].some((v) => v === null)
-  ) {
+  const needsFallback = [
+    ...Object.values(counters),
+    ...Object.values(gauges),
+    ...Object.values(histograms).flatMap((h) => [h.sum, h.count]),
+  ].some((v) => v === null);
+  for (const k of OPTIONAL_COUNTERS) counters[k] = number(rawCounters[k]);
+  for (const k of OPTIONAL_GAUGES) gauges[k] = number(rawGauges[k]);
+  if (needsFallback) {
     try {
       const text = await fetchMetrics(client, signal);
       for (const group of [counters, gauges])

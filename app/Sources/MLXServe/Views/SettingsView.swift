@@ -808,13 +808,14 @@ private struct SettingsRow<Control: View>: View {
     /// The setting's memory/disk cost; orange and bold while it is switched on.
     var cost: String? = nil
     var costActive: Bool = false
+    var warning: String? = nil
     /// A row drawn inside a card's own sub-stack passes that stack's spacing
     /// instead; nil leaves the line off (a row that draws its own).
     var separatorGap: CGFloat? = SettingsCardMetrics.gap
     @ViewBuilder var control: Control
 
     var body: some View {
-        SearchableRow(searchText: [title, explainer] + [cost].compactMap { $0 },
+        SearchableRow(searchText: [title, explainer] + [cost, warning].compactMap { $0 },
                       separatorGap: separatorGap) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(alignment: .firstTextBaseline) {
@@ -841,6 +842,12 @@ private struct SettingsRow<Control: View>: View {
                         .font(.app(.value))
                         .fontWeight(costActive ? .semibold : .regular)
                         .foregroundStyle(costActive ? Color.orange : Color.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let warning {
+                    Text(L10n.text(warning))
+                        .font(.app(.caption))
+                        .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
@@ -2833,6 +2840,59 @@ private struct PerformanceSectionContent: View {
                 TextField("", text: opts.prefixCacheDisk, prompt: Text("10GB"))
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 110)
+            }
+        }
+        if let m = meta["enablePrefixCacheValkey"] {
+            let ramOffWarning: String? = (appState.serverOptions.enablePrefixCacheValkey
+                && (!appState.serverOptions.hotPrefixCacheEnabled || appState.serverOptions.prefixCacheEntries <= 0))
+                ? "Valkey requires the RAM prefix cache to be enabled with entries > 0."
+                : nil
+            SettingsRow(
+                title: m.title,
+                explainer: m.explainer,
+                isDirty: dirty.dirty(\.effectiveValkeyLaunch),
+                warning: ramOffWarning
+            ) {
+                Toggle("", isOn: opts.enablePrefixCacheValkey)
+                    .labelsHidden()
+                    .toggleStyle(.switch).font(.app(.body))
+            }
+        }
+        if let m = meta["prefixCacheValkey"], appState.serverOptions.enablePrefixCacheValkey {
+            let rawEp = appState.serverOptions.prefixCacheValkey.trimmingCharacters(in: .whitespacesAndNewlines)
+            let parsedEp = ServerOptions.sanitizeValkeyEndpoint(rawEp)
+            let epWarning: String? = if !rawEp.isEmpty && parsedEp == nil {
+                "Invalid endpoint. Use host[:port] or valkey://host[:port][?ttl=secs] (no rediss://, /db, or ?ns=)."
+            } else if parsedEp?.password != nil {
+                "Inline passwords are stored in plaintext preferences; prefer MLX_SERVE_VALKEY_PASSWORD."
+            } else {
+                nil
+            }
+            SettingsRow(
+                title: m.title,
+                explainer: m.explainer,
+                isDirty: dirty.dirty(\.effectiveValkeyLaunch),
+                warning: epWarning
+            ) {
+                TextField("", text: opts.prefixCacheValkey, prompt: Text("127.0.0.1:6379"))
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 210)
+            }
+        }
+        if let m = meta["prefixCacheValkeyNamespace"], appState.serverOptions.enablePrefixCacheValkey {
+            let rawNs = appState.serverOptions.prefixCacheValkeyNamespace.trimmingCharacters(in: .whitespacesAndNewlines)
+            let nsWarning: String? = (!rawNs.isEmpty && !ServerOptions.isValidValkeyNamespace(rawNs))
+                ? "Invalid namespace — falls back to mlx-serve until fixed."
+                : nil
+            SettingsRow(
+                title: m.title,
+                explainer: m.explainer,
+                isDirty: dirty.dirty(\.effectiveValkeyLaunch),
+                warning: nsWarning
+            ) {
+                TextField("", text: opts.prefixCacheValkeyNamespace, prompt: Text("mlx-serve"))
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 150)
             }
         }
     }
