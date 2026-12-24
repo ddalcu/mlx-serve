@@ -30,6 +30,10 @@ const KVCache = @import("../../engines/mlx/kv/cache.zig").KVCache;
 const testing = @import("../../engines/mlx/kv/cache.zig").testing;
 const glp = @import("glp.zig");
 const SSMCacheEntry = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
+const CheckpointSink = @import("../../sdk/kv/cache_ops.zig").CheckpointSink;
+const SSMCacheEntrySnapshot = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntrySnapshot;
+const ssmSnapshotDeinit = @import("../../engines/mlx/ssm/entry.zig").ssmSnapshotDeinit;
+const snapshotSsmLayer = @import("../../engines/mlx/ssm/checkpoint.zig").snapshotSsmLayer;
 const ssmFreeSpecCapture = @import("../../engines/mlx/ssm/entry.zig").ssmFreeSpecCapture;
 const ssmRollbackFromCapture = @import("../../engines/mlx/ssm/entry.zig").ssmRollbackFromCapture;
 const nextSsmMemberGen = @import("../../engines/mlx/ssm/group.zig").nextSsmMemberGen;
@@ -845,6 +849,391 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     const logits = try self.lmHeadProject(final);
     _ = mlx.mlx_array_free(final);
     return logits;
+}
+
+/// Budget for live residual stream chunks plus estimated streamed MoE routed-output/concat transients in one
+/// layer-major super-chunk pass. 2 GiB holds ~17K tokens on Qwen4-35B (hc=4, top_k=10, H=2560, bf16) in a single
+/// expert-read sweep while splitting 32K+ prompts into bounded passes.
+const LAYER_MAJOR_SUPER_BUDGET: u64 = 2 * 1024 * 1024 * 1024;
+/// Rows fed to `hcReadPending` + `lmHeadProject` for a last-row prompt, matching `kda_hybrid.head_tail_rows` so the
+/// quantized head takes its prompt (`qmm`) kernel rather than single-row `qmv`.
+const LAYER_MAJOR_HEAD_TAIL_ROWS: c_int = 32;
+
+/// Layer-major multi-chunk prefill for streamed MoE prompts: runs each layer across all chunks in a super-chunk
+/// before advancing to the next layer. PLE, GDN, and QSA attention execute sequentially per chunk (preserving exact
+/// state order and KV positions); the stateless MoE/dense MLP runs once per layer over all chunks concatenated so
+/// every routed expert is fetched from SSD once per super-chunk instead of once per chunk.
+pub fn forwardQwen4LayerMajor(
+    self: *Trunk,
+    ctx: *ForwardCtx,
+    token_ids: mlx.mlx_array,
+    span_ends: []const u64,
+    progress: ?*std.atomic.Value(u64),
+    cp_positions: []const u64,
+    cp_sink: ?*const CheckpointSink,
+) !mlx.mlx_array {
+    const a = self.allocator;
+    const cfg = &self.config;
+    const ml = self.moe_layers;
+    const entries = ctx.ssm_entries orelse return error.MissingSsmEntries;
+    const n_layers = layerCap(cfg.num_hidden_layers);
+    const hc: c_int = @intCast(cfg.hc_count);
+    const base_offset: u64 = ctx.moe_seq_offset.*;
+    const total_len_u64: u64 = @intCast(mlx.getShape(token_ids)[1]);
+    const use_f32 = self.qwen4_stream_f32 or env.onCached(&qwen4_stream_f32_env, .QWEN4_STREAM_F32);
+    const elem_bytes: u64 = if (use_f32) 4 else 2;
+    const h_bytes_per_tok: u64 = @max(1, @as(u64, cfg.hc_count) * @as(u64, cfg.hidden_size) * elem_bytes);
+    // Estimate routed MoE expert-group output plus concat copy alongside live hyper-connection streams.
+    const moe_bytes_per_tok: u64 = if (cfg.num_experts > 0)
+        @as(u64, @max(1, cfg.num_experts_per_tok)) * @as(u64, cfg.hidden_size) * elem_bytes * 2
+    else
+        0;
+    const max_super_toks: u64 = @max(1, LAYER_MAJOR_SUPER_BUDGET / (h_bytes_per_tok + moe_bytes_per_tok));
+
+    // Build contiguous relative chunk boundaries `[start, end)` from absolute `span_ends`.
+    var c_starts: std.ArrayList(u64) = .empty;
+    defer c_starts.deinit(a);
+    var c_ends: std.ArrayList(u64) = .empty;
+    defer c_ends.deinit(a);
+    {
+        var rel: u64 = 0;
+        for (span_ends) |abs_end| {
+            if (abs_end <= base_offset + rel) continue;
+            const end = @min(total_len_u64, abs_end - base_offset);
+            if (end <= rel) continue;
+            try c_starts.append(a, rel);
+            try c_ends.append(a, end);
+            rel = end;
+            if (rel >= total_len_u64) break;
+        }
+        if (rel < total_len_u64) {
+            try c_starts.append(a, rel);
+            try c_ends.append(a, total_len_u64);
+        }
+    }
+    const total_chunks = c_starts.items.len;
+    const need_all_h = ctx.capture_stream_all != null or ctx.capture_hidden_all != null or ctx.skip_lm_head;
+    var kept_h: std.ArrayList(mlx.mlx_array) = .empty;
+    defer {
+        for (kept_h.items) |arr| _ = mlx.mlx_array_free(arr);
+        kept_h.deinit(a);
+    }
+    var last_h: mlx.mlx_array = .{ .ctx = null };
+    defer if (last_h.ctx != null) {
+        _ = mlx.mlx_array_free(last_h);
+    };
+
+    var sc_lo: usize = 0;
+    while (sc_lo < total_chunks) {
+        try mlx.checkError();
+        const super_start = c_starts.items[sc_lo];
+        var sc_hi = sc_lo + 1;
+        // Always advance at least one chunk; only merge further chunks while inside the super-chunk memory budget.
+        while (sc_hi < total_chunks and c_ends.items[sc_hi] - super_start <= max_super_toks) : (sc_hi += 1) {}
+        const nc = sc_hi - sc_lo;
+        const super_end = c_ends.items[sc_hi - 1];
+        const super_len = super_end - super_start;
+        const is_last_super = sc_hi == total_chunks;
+
+        const id_chunks = try a.alloc(mlx.mlx_array, nc);
+        @memset(id_chunks, .{ .ctx = null });
+        defer {
+            for (id_chunks) |x| if (x.ctx != null) {
+                _ = mlx.mlx_array_free(x);
+            };
+            a.free(id_chunks);
+        }
+        const h_chunks = try a.alloc(mlx.mlx_array, nc);
+        @memset(h_chunks, .{ .ctx = null });
+        defer {
+            for (h_chunks) |x| if (x.ctx != null) {
+                _ = mlx.mlx_array_free(x);
+            };
+            a.free(h_chunks);
+        }
+        const pending_chunks = try a.alloc(?HcPending, nc);
+        @memset(pending_chunks, null);
+        defer {
+            for (pending_chunks) |*pd| if (pd.*) |*p| p.deinit();
+            a.free(pending_chunks);
+        }
+        const lens = try a.alloc(c_int, nc);
+        defer a.free(lens);
+        const rel_starts = try a.alloc(c_int, nc);
+        defer a.free(rel_starts);
+        const abs_starts = try a.alloc(u64, nc);
+        defer a.free(abs_starts);
+        const gens = try a.alloc(u64, nc);
+        defer a.free(gens);
+        const pre2_mixed = try a.alloc(mlx.mlx_array, nc);
+        @memset(pre2_mixed, .{ .ctx = null });
+        defer {
+            for (pre2_mixed) |x| if (x.ctx != null) {
+                _ = mlx.mlx_array_free(x);
+            };
+            a.free(pre2_mixed);
+        }
+        const pre2_inj = try a.alloc(mlx.mlx_array, nc);
+        @memset(pre2_inj, .{ .ctx = null });
+        defer {
+            for (pre2_inj) |x| if (x.ctx != null) {
+                _ = mlx.mlx_array_free(x);
+            };
+            a.free(pre2_inj);
+        }
+        const cp_for_chunk = try a.alloc(?usize, nc);
+        @memset(cp_for_chunk, null);
+        defer a.free(cp_for_chunk);
+
+        var cp_pos_list: std.ArrayList(u64) = .empty;
+        defer cp_pos_list.deinit(a);
+        if (cp_sink) |sk| if (sk.file_full != null) {
+            for (0..nc) |ci| {
+                const abs_end = base_offset + c_ends.items[sc_lo + ci];
+                if (std.mem.indexOfScalar(u64, cp_positions, abs_end) != null) {
+                    cp_for_chunk[ci] = cp_pos_list.items.len;
+                    try cp_pos_list.append(a, abs_end);
+                }
+            }
+        };
+        const n_cps = cp_pos_list.items.len;
+        const cp_snaps = try a.alloc([]SSMCacheEntrySnapshot, n_cps);
+        const cp_filed = a.alloc(bool, n_cps) catch |e| {
+            a.free(cp_snaps);
+            return e;
+        };
+        @memset(cp_filed, false);
+        var cp_allocd: usize = 0;
+        defer {
+            for (cp_snaps[0..cp_allocd], cp_filed[0..cp_allocd]) |sn, filed| {
+                if (!filed) for (sn) |*l| ssmSnapshotDeinit(l);
+                a.free(sn);
+            }
+            a.free(cp_filed);
+            a.free(cp_snaps);
+        }
+        for (0..n_cps) |ci| {
+            const sn = try a.alloc(SSMCacheEntrySnapshot, n_layers);
+            for (sn) |*l| l.* = .{ .conv_state = .{ .ctx = null }, .ssm_state = .{ .ctx = null }, .initialized = false };
+            cp_snaps[ci] = sn;
+            cp_allocd = ci + 1;
+        }
+
+        var max_chunk_len: c_int = 0;
+        var rel_acc: c_int = 0;
+        for (0..nc) |ci| {
+            const s_rel = c_starts.items[sc_lo + ci];
+            const e_rel = c_ends.items[sc_lo + ci];
+            const len_c: c_int = @intCast(e_rel - s_rel);
+            lens[ci] = len_c;
+            rel_starts[ci] = rel_acc;
+            rel_acc += len_c;
+            abs_starts[ci] = base_offset + s_rel;
+            max_chunk_len = @max(max_chunk_len, len_c);
+            self.fwd_gen +%= 1;
+            gens[ci] = self.fwd_gen;
+            var id_c = mlx.mlx_array_new();
+            errdefer if (id_c.ctx != null) {
+                _ = mlx.mlx_array_free(id_c);
+            };
+            const s_i: c_int = @intCast(s_rel);
+            try mlx.check(mlx.mlx_slice(&id_c, token_ids, &.{ 0, s_i }, 2, &.{ 1, s_i + len_c }, 2, &.{ 1, 1 }, 2, self.s));
+            id_chunks[ci] = id_c;
+            id_c = .{ .ctx = null };
+            const emb = try self.embedding(id_chunks[ci]);
+            defer _ = mlx.mlx_array_free(emb);
+            var tiled = mlx.mlx_array_new();
+            errdefer if (tiled.ctx != null) {
+                _ = mlx.mlx_array_free(tiled);
+            };
+            const reps = [_]c_int{ 1, 1, hc };
+            try mlx.check(mlx.mlx_tile(&tiled, emb, &reps, 3, self.s));
+            if (use_f32) {
+                var h32 = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(h32);
+                try mlx.check(mlx.mlx_astype(&h32, tiled, .float32, self.s));
+                _ = mlx.mlx_array_free(tiled);
+                tiled = .{ .ctx = null };
+                h_chunks[ci] = h32;
+            } else {
+                h_chunks[ci] = tiled;
+                tiled = .{ .ctx = null };
+            }
+        }
+        const eval_cadence = prefillEvalCadenceFor(
+            PREFILL_EVAL_CADENCE_DEFAULT,
+            cfg,
+            @intCast(max_chunk_len),
+            base_offset + super_end,
+            ctx.cache.config.scheme != .off,
+        );
+
+        for (0..n_layers) |layer_idx| {
+            const li: u32 = @intCast(layer_idx);
+            const lw = &ml[layer_idx];
+            const entry = &entries[layer_idx];
+
+            // Sequential per-chunk pass for stateful ops (PLE, GDN, QSA attention), then read pre-MLP mix.
+            for (0..nc) |ci| {
+                const len_c = lens[ci];
+                self.fwd_gen = gens[ci];
+                ctx.moe_seq_offset.* = @intCast(abs_starts[ci]);
+
+                if (lw.ple) |*pw| {
+                    try self.hcFlush(&h_chunks[ci], 1, len_c, &pending_chunks[ci]);
+                    const add = try self.pleForward(ctx, h_chunks[ci], id_chunks[ci], pw, entry, layer_idx, 1, len_c);
+                    defer _ = mlx.mlx_array_free(add);
+                    var h_ple = mlx.mlx_array_new();
+                    try mlx.check(mlx.mlx_add(&h_ple, h_chunks[ci], add, self.s));
+                    _ = mlx.mlx_array_free(h_chunks[ci]);
+                    h_chunks[ci] = h_ple;
+                }
+
+                var pre = try self.hcReadPending(&h_chunks[ci], &lw.hc_attn.?, 1, len_c, &pending_chunks[ci]);
+                defer pre.deinit();
+                const is_prefill_c = len_c > 1;
+                const attn_out = switch (lw.attn) {
+                    .linear => |la| try self.gatedDeltaNet(pre.mixed, &la, entry, layer_idx, 1, len_c, is_prefill_c),
+                    .full => |fa| try self.qwen4AttnWith(ctx, pre.mixed, &fa, entry, li, @intCast(abs_starts[ci]), 0, 1, len_c, is_prefill_c),
+                };
+                defer _ = mlx.mlx_array_free(attn_out);
+                try self.hcWriteOrDefer(&h_chunks[ci], attn_out, pre.inj, 1, len_c, lw.hc_mlp.?.inject_flat, &pending_chunks[ci]);
+
+                if (cp_for_chunk[ci]) |cp_idx| {
+                    cp_snaps[cp_idx][layer_idx] = try snapshotSsmLayer(self.s, entry, @intCast(abs_starts[ci] + @as(u64, @intCast(len_c))));
+                }
+
+                const pre2 = try self.hcReadPending(&h_chunks[ci], &lw.hc_mlp.?, 1, len_c, &pending_chunks[ci]);
+                pre2_mixed[ci] = pre2.mixed;
+                pre2_inj[ci] = pre2.inj;
+                // Commit each full-attention (QSA) chunk separately so macOS's GPU watchdog never sees multiple wide
+                // QSA passes batched in one command buffer, and QSA temporaries release before the next chunk runs.
+                if (nc > 1 and lw.attn == .full) {
+                    const ev = mlx.mlx_vector_array_new();
+                    defer _ = mlx.mlx_vector_array_free(ev);
+                    _ = mlx.mlx_vector_array_append_value(ev, h_chunks[ci]);
+                    _ = mlx.mlx_vector_array_append_value(ev, pre2.mixed);
+                    _ = mlx.mlx_vector_array_append_value(ev, pre2.inj);
+                    try mlx.check(mlx.mlx_eval(ev));
+                }
+            }
+
+            // Stateless MoE / dense MLP once per layer across all chunks so each expert is read from SSD once.
+            const all_mixed = if (nc == 1) pre2_mixed[0] else try concatTokens(self.s, pre2_mixed[0..nc]);
+            defer if (nc > 1) {
+                _ = mlx.mlx_array_free(all_mixed);
+            };
+            const all_mlp = switch (lw.mlp) {
+                .moe => |*mw| try self.moeMLP(all_mixed, mw),
+                .dense => |*dw| try self.denseMLP(all_mixed, dw),
+            };
+            defer _ = mlx.mlx_array_free(all_mlp);
+            // Materialize and settle streamed slot reads immediately so the next layer's fetch cannot overwrite lazy views.
+            if (self.hasStreamedExperts()) try self.evalAndSettleStreamed(&.{all_mlp});
+
+            const next_inject: mlx.mlx_array = if (layer_idx + 1 < n_layers) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null };
+            for (0..nc) |ci| {
+                const len_c = lens[ci];
+                const mlp_c = if (nc == 1) all_mlp else try tokenSlice(self.s, all_mlp, rel_starts[ci], len_c);
+                defer if (nc > 1) {
+                    _ = mlx.mlx_array_free(mlp_c);
+                };
+                try self.hcWriteOrDefer(&h_chunks[ci], mlp_c, pre2_inj[ci], 1, len_c, next_inject, &pending_chunks[ci]);
+                try glp.steer(self, layer_idx, &h_chunks[ci], 1, len_c, &pending_chunks[ci]);
+                _ = mlx.mlx_array_free(pre2_mixed[ci]);
+                pre2_mixed[ci] = .{ .ctx = null };
+                _ = mlx.mlx_array_free(pre2_inj[ci]);
+                pre2_inj[ci] = .{ .ctx = null };
+            }
+
+            if (prefillEvalCadenceApplies(@intCast(super_len)) and ((layer_idx + 1) % eval_cadence == 0 or layer_idx + 1 == n_layers)) {
+                const vec = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(vec);
+                for (h_chunks[0..nc]) |hc_arr| _ = mlx.mlx_vector_array_append_value(vec, hc_arr);
+                for (entries[0 .. layer_idx + 1]) |*e| {
+                    if (e.initialized and e.conv_state.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, e.conv_state);
+                }
+                try mlx.check(mlx.mlx_eval(vec));
+            }
+            if (progress) |p| {
+                const done = super_start + ((@as(u64, layer_idx) + 1) * super_len) / @as(u64, n_layers);
+                p.store(done, .monotonic);
+            }
+        }
+
+        for (0..nc) |ci| try self.hcFlush(&h_chunks[ci], 1, lens[ci], &pending_chunks[ci]);
+        if (self.hasStreamedExperts()) try self.evalAndSettleStreamed(h_chunks[0..nc]);
+        try mlx.checkError();
+        if (cp_sink) |sk| if (sk.file_full) |ff| {
+            for (0..n_cps) |ci| {
+                try ff(sk.ctx, cp_pos_list.items[ci], @ptrCast(cp_snaps[ci].ptr), n_layers);
+                cp_filed[ci] = true;
+            }
+        };
+
+        if (need_all_h) {
+            for (0..nc) |ci| {
+                var owned = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(owned);
+                _ = mlx.mlx_array_set(&owned, h_chunks[ci]);
+                try kept_h.append(a, owned);
+            }
+        } else if (is_last_super) {
+            const tail = h_chunks[nc - 1];
+            const tail_len = lens[nc - 1];
+            const keep_rows = @min(tail_len, LAYER_MAJOR_HEAD_TAIL_ROWS);
+            last_h = try tokenSlice(self.s, tail, tail_len - keep_rows, keep_rows);
+        }
+        sc_lo = sc_hi;
+    }
+
+    ctx.moe_seq_offset.* = @intCast(base_offset + total_len_u64);
+    var h: mlx.mlx_array = blk: {
+        if (need_all_h) {
+            if (kept_h.items.len == 1) {
+                const one = kept_h.items[0];
+                kept_h.items[0] = .{ .ctx = null };
+                break :blk one;
+            }
+            break :blk try concatTokens(self.s, kept_h.items);
+        }
+        const one = last_h;
+        last_h = .{ .ctx = null };
+        break :blk one;
+    };
+    errdefer if (h.ctx != null) {
+        _ = mlx.mlx_array_free(h);
+    };
+    const h_len: c_int = mlx.getShape(h)[1];
+    if (ctx.capture_stream_all) |target| _ = mlx.mlx_array_set(target, h);
+    if (ctx.capture_hidden) |target| {
+        const last = if (h_len > 1) try tokenSlice(self.s, h, h_len - 1, 1) else blk: {
+            var ref = mlx.mlx_array_new();
+            _ = mlx.mlx_array_set(&ref, h);
+            break :blk ref;
+        };
+        defer _ = mlx.mlx_array_free(last);
+        _ = mlx.mlx_array_set(target, last);
+    }
+    if (ctx.capture_hidden_all) |target_all| _ = mlx.mlx_array_set(target_all, h);
+    if (!ctx.skip_lm_head and h_len > LAYER_MAJOR_HEAD_TAIL_ROWS) {
+        const tail = try tokenSlice(self.s, h, h_len - LAYER_MAJOR_HEAD_TAIL_ROWS, LAYER_MAJOR_HEAD_TAIL_ROWS);
+        _ = mlx.mlx_array_free(h);
+        h = tail;
+    }
+    const mix_len: c_int = mlx.getShape(h)[1];
+    var no_pending: ?HcPending = null;
+    const mix = try self.hcReadPending(&h, &self.qwen4_mixer, 1, mix_len, &no_pending);
+    _ = mlx.mlx_array_free(h);
+    h = .{ .ctx = null };
+    if (mix.inj.ctx != null) _ = mlx.mlx_array_free(mix.inj);
+    const final = mix.mixed;
+    if (ctx.skip_lm_head) return final;
+    defer _ = mlx.mlx_array_free(final);
+    const logits = try self.lmHeadProject(final);
+    if (mix_len == 1) return logits;
+    defer _ = mlx.mlx_array_free(logits);
+    return try tokenSlice(self.s, logits, mix_len - 1, 1);
 }
 
 /// Forward-pass diagnostics for qwen4_exp. QWEN4_PROFILE_FWD=1 (S 2..16) or

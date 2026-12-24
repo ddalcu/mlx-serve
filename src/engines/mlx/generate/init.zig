@@ -394,7 +394,17 @@ pub fn initWithOptions(
     // where the next turn's prefix match can actually reach it (see
     // ssmSnapshotBackoff), and the final forward covers the held-back
     // tail + the last token in the same weight sweep.
-    var final_start: usize = if (xfm.prefillsWholePrompt()) 0 else prompt_ids.len - 1;
+    // Qwen4 layer-major prefill runs its own inner chunk loop, so requests relying on the engine chunk loop (vision
+    // splicing, streaming echo logprobs, DFlash sliding-window capture, MTP full-hidden retention, write-through, or
+    // short batched-prefill rows) stay on the engine loop. Other whole-prompt models keep their existing dispatch.
+    const qwen4_whole_gated = xfm.qwen4Trunk() != null and
+        (has_vision or
+            options.prompt_logprobs != null or
+            dflash_active or
+            mtp_active or
+            options.write_through_hook != null or
+            (options.prefill_rows != null and prompt_ids.len <= PREFILL_CHUNK + 1));
+    var final_start: usize = if (xfm.prefillsWholePrompt() and !qwen4_whole_gated) 0 else prompt_ids.len - 1;
     // A `Caps.folds_prompt_tail` model forwards the loop's last chunk with the final span, and files the backoff
     // checkpoint from inside that forward.
     const fold_tail = xfm.foldsPromptTail();
@@ -892,8 +902,15 @@ pub fn initWithOptions(
             .low_anchors = options.ssm_low_anchors,
         });
         ctx.prompt_spans = whole_plan.?.spans;
-        // The cache capacity the chunk loop reserves: a model that appends span by span grows it no more often.
-        ctx.cache.reserve(@intCast(reservedPrefillTokens(&xfm.config, total_ctx_for_chunk, max_tokens, PREFILL_CHUNK)));
+        // The cache capacity and QSA history rings the chunk loop reserves: a model that appends span by span grows them no more often.
+        const whole_reserved = reservedPrefillTokens(&xfm.config, total_ctx_for_chunk, max_tokens, PREFILL_CHUNK);
+        ctx.cache.reserve(@intCast(whole_reserved));
+        if (mtp_cache) |*mc| mc.activate();
+        transformer_mod.reserveQsaHistoryWithHead(
+            ctx.ssm_entries,
+            if (xfm.qwen4Trunk()) |t| if (t.qwen4_mtp) |*m| &m.entry else null else null,
+            @intCast(whole_reserved),
+        );
         if (whole_plan.?.checkpoints.len > 0) {
             prompt_cps = .{
                 .allocator = allocator,
@@ -910,6 +927,10 @@ pub fn initWithOptions(
             ctx.cp_sink = &prompt_cp_sink;
         }
     }
+    // Register before invoking the forward: a failing capture forward can still populate `captured_hidden`.
+    errdefer if (has_captured_hidden and captured_hidden.ctx != null) {
+        _ = mlx.mlx_array_free(captured_hidden);
+    };
     const raw_logits = if (tail_mtp_capture) blk: {
         has_captured_hidden = true;
         break :blk try xfm.forwardWithCaptureAll(&ctx, last_input, &captured_hidden, &tail_hidden_all);
@@ -917,8 +938,15 @@ pub fn initWithOptions(
         has_captured_hidden = true;
         break :blk try xfm.forwardWithCapture(&ctx, last_input, &captured_hidden);
     } else try xfm.forwardWith(&ctx, last_input);
+    var raw_logits_owned = true;
+    errdefer if (raw_logits_owned) {
+        _ = mlx.mlx_array_free(raw_logits);
+    };
     if (folded_at > 0 and want_ssm_cp and prompt_cps.next == 0)
         log.warn("[prefill] {s} filed no checkpoint at {d}: the next turn re-forwards past it\n", .{ xfm.config.model_type, fold_spans[0] });
+    if (final_start == 0 and tail_len > 1 and ssm_checkpoints.items.len > 0 and !transformer_mod.qsaHistoryShareEnabled()) {
+        try transformer_mod.attachQsaHistoryToLatest(ssm_checkpoints.items, ctx.ssm_entries.?, xfm.s);
+    }
     // The progress the chunk loop publishes at its end.
     if (folded_at > 0) if (options.prefill_progress) |p| p.store(@intCast(folded_at), .monotonic);
     // The plan, the sink and the last-row read are the prompt's: the generator below keeps a copy of `ctx`.
@@ -982,6 +1010,15 @@ pub fn initWithOptions(
                 mtp_cache.?.appendEvalArrays(eval_vec);
                 try mlx.check(mlx.mlx_eval(eval_vec));
             }
+            if (whole_plan) |wp| {
+                const abs_hi = ssm_cp_offset + hi;
+                if (std.mem.indexOfScalar(u64, wp.checkpoints, abs_hi) != null) {
+                    mtp_cache.?.activate();
+                    if (xfm.qwen4Trunk()) |t| t.qwen4MtpMarkQsaLeftover(abs_hi -| mtp_position_base) catch |e| {
+                        log.debug("[qwen4] MTP head leftover mark failed: {s}\n", .{@errorName(e)});
+                    };
+                }
+            }
         }
     }
     if (dflash_active) {
@@ -993,13 +1030,16 @@ pub fn initWithOptions(
         }
     }
     if (options.prompt_logprobs) |out| {
-        errdefer _ = mlx.mlx_array_free(raw_logits);
         try promptLogprobs(allocator, raw_logits, prompt_ids[final_start + 1 ..], options.logprobs_n, xfm.s, out);
         if (out.items.len != prompt_ids.len - 1) return error.PromptLogprobsUnavailable;
     }
     // Slice to the last position when the span is longer than one token,
     // so downstream sampling/grammar paths see the classic shape.
-    const logits = if (tail_len == 1) raw_logits else blk: {
+    const logits = if (tail_len == 1) blk: {
+        raw_logits_owned = false;
+        break :blk raw_logits;
+    } else blk: {
+        raw_logits_owned = false;
         defer _ = mlx.mlx_array_free(raw_logits);
         const lshape = mlx.getShape(raw_logits);
         var sliced = mlx.mlx_array_new();
@@ -1031,9 +1071,7 @@ pub fn initWithOptions(
             },
         );
     }
-    errdefer if (has_captured_hidden) {
-        _ = mlx.mlx_array_free(captured_hidden);
-    };
+    // `captured_hidden` is already covered by the `errdefer` registered immediately after `raw_logits`.
 
     // The rows a restore at the prompt's end reads from the sliding rings: decode moves the rings past them. A hybrid
     // restores at a checkpoint, so its rows end at the last one.
