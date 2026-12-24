@@ -801,6 +801,7 @@ test "qsa route: dense bf16 verify at kv 20000 takes the fused kernel through th
     // the dense-variant seam's false must restore the mask route.
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
+    // CUDA serves these rows from its own per-row kernel (`qsa_decode_cuda.attend`).
     const fused_arm: u8 = if (mlx.cudaAvailable()) 4 else 1;
     const ta = std.testing.allocator;
     const ratio: c_int = 4;

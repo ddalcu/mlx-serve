@@ -1102,7 +1102,8 @@ fn checkVocoderWindows(w: *const Weights, ends: []const u32, s: S) !void {
 }
 
 test "minimax h3 realita audio: pre-block projection preserves sub-TF32 input bits" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    // MLX's CUDA convolution rounds to TF32 as its matmul does.
+    if (mlx.cudaAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var g = Graph.init(testing.allocator, s);
     defer g.deinit();

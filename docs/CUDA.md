@@ -171,7 +171,6 @@ mlx-serve on NVIDIA GPUs: MLX's CUDA backend on Linux (x86_64 and aarch64) and W
 ## Tests
 
 - **A Metal-kernel test skips on CUDA** (`!mlx.metalKernelsAvailable()` in its guard). Judge a change by its failure LIST against main's on the same box, never by the count.
-- **Two rollback tests flake inside the full suite** (`verify rollback permits in-place KV append…`, `offset rollback preserves dense affine growth…`): they share a buffer-identity check that the CUDA pool breaks depending on test order. Each passes alone.
 
 ## Gotchas
 
