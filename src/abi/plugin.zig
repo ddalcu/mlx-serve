@@ -188,10 +188,14 @@ pub const Caps = packed struct(u64) {
     /// Opts into double-buffered next-group SSD prefetch on `Streamed.openPack` / `packBytes` (used by `moe.zig`
     /// `sortedGroups`). Plugins with their own streamed loop leave this unset so they keep one transient window.
     experts_stream_prefetch: bool = false,
+    /// On a tensor group with one live request, rank zero may check drafts with `Mode.verify`. Its next position tells
+    /// each worker how many of the first rows stay, at least one: the host cuts the worker's KV and restores its
+    /// recurrent state from `StateSlot.state_seq` and `.conv_input`, so every recurrent layer files both.
+    tensor_follows_verify: bool = false,
     /// With `ablation`: the plugin reads `Ablation.rows`, `reads` and `sites`. Without it the host refuses a profile that
     /// has layers or names its writes.
     ablation_layers: bool = false,
-    _: u20 = 0,
+    _: u19 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -1683,12 +1687,18 @@ test "abi plugin: an older plugin's caps word ends at tensor_batched, and reads 
 
 test "abi plugin: an older plugin's caps word ends at dflash_flat_verify, and reads tensor_media unset" {
     try testing.expectEqual(@bitOffsetOf(Caps, "tensor_media") + 1, @bitOffsetOf(Caps, "experts_stream_prefetch"));
-    try testing.expectEqual(@bitOffsetOf(Caps, "experts_stream_prefetch") + 1, @bitOffsetOf(Caps, "ablation_layers"));
-    try testing.expectEqual(@bitOffsetOf(Caps, "ablation_layers") + 1, @bitOffsetOf(Caps, "_"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "experts_stream_prefetch") + 1, @bitOffsetOf(Caps, "tensor_follows_verify"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_media")) - 1);
     try testing.expect(older.dflash_flat_verify and !older.tensor_media and !older.experts_stream_prefetch);
     const pre_prefetch: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "experts_stream_prefetch")) - 1);
     try testing.expect(pre_prefetch.tensor_media and !pre_prefetch.experts_stream_prefetch);
+}
+
+test "abi plugin: an older plugin's caps word ends at experts_stream_prefetch, and reads tensor_follows_verify unset" {
+    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_follows_verify") + 1, @bitOffsetOf(Caps, "ablation_layers"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "ablation_layers") + 1, @bitOffsetOf(Caps, "_"));
+    const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_follows_verify")) - 1);
+    try testing.expect(older.experts_stream_prefetch and !older.tensor_follows_verify);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {

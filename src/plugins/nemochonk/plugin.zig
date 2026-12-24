@@ -340,7 +340,7 @@ pub fn forwardRows(
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
     if (m.rank.active()) {
-        if (f.mode == .verify or (f.mode == .batched_rows and f.rows > 1)) return Verdict.refuse(.unsupported, "nemochonk tensor: verify unsupported");
+        if (f.mode == .batched_rows and f.rows > 1) return Verdict.refuse(.unsupported, "nemochonk tensor: batched verify unsupported");
         if (f.caches.len > 1 or f.slots.len > 1) return Verdict.refuse(.unsupported, "nemochonk tensor: multiple slots unsupported");
     }
     if (!abi.declaresMode(m.caps, f.mode)) return Verdict.refuse(.unsupported, "nemochonk: forward mode not declared");
