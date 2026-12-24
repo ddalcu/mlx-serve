@@ -83,7 +83,7 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
         log.err("[gen] no media plugin claims the {s} pack at {s}\n", .{ @tagName(modality), params.model_dir });
         return error.UnsupportedMediaPack;
     };
-    const active_before = system.memoryNow().active;
+    const active_before = if (mlx.cudaAvailable()) system.memoryNow().active else 0;
     entry.media_plugin = try plugin_engine.Engine.load(sch.io, sch.allocator, params.model_dir, t, mlx.mlx_default_gpu_stream_new());
 
     // Install stub CPU state (infallible from here).
