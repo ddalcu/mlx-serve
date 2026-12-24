@@ -11,9 +11,10 @@ const io_util = @import("../../../sdk/util/io_util.zig");
 const system = @import("../../../sdk/util/system.zig");
 const currentGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").currentGpuMemoryCeiling;
 const admissionFits = @import("../batching/verdict.zig").admissionFits;
-const status = @import("../../../host/status.zig");
-const gen_mod = @import("../../../host/media_jobs/gen.zig");
 const preflight = @import("preflight.zig");
+const loadRequirementBytes = preflight.loadRequirementBytes;
+const gen_mod = @import("../../../host/media_jobs/gen.zig");
+const status = @import("../../../host/status.zig");
 const testing = std.testing;
 
 const decodeShareBudgetNs = @import("../prefill_interleave.zig").decodeShareBudgetNs;
@@ -250,7 +251,12 @@ fn runGenRequestsIn(sch: *Scheduler, reqs: []*GenRequest, decode_only: bool) voi
     // On larger Macs, return any parked warm SSM pool buffers before the media job allocates.
     if (pool.warmPoolReserveBytes() > 0) _ = mlx.mlx_clear_cache();
     const pool_cap = pool.forMediaJob(status.getTotalMemBytes());
-    const memory = JobMemory.begin(req.model, sch.gen_reserve_bytes, preflight.loadAvail(sch.io));
+    const gen_mem_limit = genMemoryLimit(mlx.cudaAvailable(), sch.gen_reserve_bytes);
+    var mem_limit: pool.Limit = .{};
+    if (gen_mem_limit) |est| {
+        releaseSetsFor(sch, req.model, est, preflight.loadAvail(sch.io));
+        mem_limit = .set(@intCast(jobRoom(sch, req.model, est, pool.Limit.base()).limit()));
+    }
     var active_before: usize = 0;
     _ = mlx.mlx_get_active_memory(&active_before);
     if (req.pcm_slot != null) {
@@ -258,7 +264,7 @@ fn runGenRequestsIn(sch: *Scheduler, reqs: []*GenRequest, decode_only: bool) voi
         // request can already be gone, so only use the returned owner.
         reqs[0] = runPcmStreams(sch, req, if (scheduler_mod.gen_yield_enabled) &gy else null);
     } else runGenJobs(reqs);
-    memory.end(!gy.engaged);
+    mem_limit.restore();
     pool_cap.restore();
     reqs[0].model.gen_busy = false;
     // Return the generation's transients to the OS. MLX parks freed buffers
@@ -269,6 +275,7 @@ fn runGenRequestsIn(sch: *Scheduler, reqs: []*GenRequest, decode_only: bool) voi
     var cached: usize = 0;
     if (reqs[0].decision) _ = mlx.mlx_get_cache_memory(&cached);
     if (shouldClearCache(reqs[0].decision, cached)) _ = mlx.mlx_clear_cache();
+    if (gen_mem_limit != null) sch.registry.noteMediaBytes(sch.io, reqs[0].model, active_before, system.memoryNow().active);
     for (reqs) |r| finishRequest(sch, r);
     // A media model's weights become resident at its first job, after its load's re-check.
     var active_after: usize = 0;
@@ -348,37 +355,58 @@ fn runGenJobs(reqs: []*GenRequest) void {
     }
 }
 
-/// A media job's memory beside the other models: what it holds itself is in its bill.
-const JobMemory = struct {
-    model: *model_registry_mod.LoadedModel,
-    others: u64,
-    limit: pool.Limit = .{},
+/// What a CUDA media job's memory limit is made of. MLX counts the whole process against it, the estimate only this
+/// job's model.
+const JobRoom = struct {
+    est: u64,
+    /// What the server counts for the other models and the paused chats: 0 with one model, else it can be too much.
+    beside: u64,
+    active: u64,
+    /// The job model's part of `active`.
+    own: u64,
+    mlx_limit: u64,
+    device: u64,
+    /// What this process holds of the device and can still get.
+    reachable: u64,
+    /// What a load wants free above the estimate: a job's peak and its buffer pool pass the limit.
+    headroom: u64,
 
-    /// Another engine's idle kept set goes when `avail` is short of what the job still needs.
-    fn begin(model: *model_registry_mod.LoadedModel, bill: u64, avail: u64) JobMemory {
-        const handle: ?*const anyopaque = if (model.media_plugin) |p| p.handle else null;
-        const set = if (handle) |h| gen_mod.residentSetBytes(h) else null;
-        const held = set orelse model.gen_held;
-        if (preflight.memInsufficientForLoad(bill -| held, avail)) _ = gen_mod.releaseMediaResidency(handle);
-        const others = preflight.mlxActiveBytes() -| held;
-        const lim = genMemoryLimit(mlx.cudaAvailable(), bill, others, pool.Limit.base());
-        return .{ .model = model, .others = others, .limit = if (lim) |l| .set(l) else .{} };
-    }
-
-    /// `alone`: no chat ran between the job's steps. Else what active memory gained may be the chat's, not the model's.
-    fn end(self: JobMemory, alone: bool) void {
-        self.limit.restore();
-        const held = preflight.mlxActiveBytes() -| self.others;
-        self.model.gen_held = if (alone) held else @min(held, self.model.gen_held);
+    fn limit(r: JobRoom) u64 {
+        const held = @min(r.beside, r.active -| r.own);
+        // MLX sets its own limit from the device's size, and a failed CUDA allocation throws with the buffer pool full.
+        const cap = r.mlx_limit -| (r.device -| r.reachable) -| r.headroom;
+        return @max(r.est, @min(cap, r.est +| held));
     }
 };
+
+/// Read when the job starts: on CUDA no chat, load or unload runs beside it.
+fn jobRoom(sch: *Scheduler, model: *const model_registry_mod.LoadedModel, est: u64, mlx_limit: u64) JobRoom {
+    const now = system.memoryNow();
+    var reachable = currentGpuMemoryCeiling(null, now.active);
+    if (!mlx.cudaIntegrated()) reachable = @min(reachable, now.active +| now.pool +| mlx.freeDeviceMemory());
+    return .{
+        .est = est,
+        .beside = sch.registry.bytesBeside(sch.io, model) +| sch.resident_live_kv_bytes.load(.monotonic),
+        .active = now.active,
+        .own = model.bytes_live,
+        .mlx_limit = mlx_limit,
+        .device = mlx.maxRecommendedWorkingSet(),
+        .reachable = reachable,
+        .headroom = loadRequirementBytes(est) - est,
+    };
+}
+
+/// Another model's idle kept set goes when `avail` is short of what the job still needs.
+fn releaseSetsFor(sch: *Scheduler, model: *const model_registry_mod.LoadedModel, est: u64, avail: u64) void {
+    if (!preflight.memInsufficientForLoad(est -| model.bytes_live, avail)) return;
+    _ = sch.registry.releaseMediaSets(sch.io, if (model.media_plugin) |p| p.handle else null);
+}
 
 /// MLX memory limit for a media job, null = keep MLX's own. MLX only waits on
 /// in-flight work (whose graphs pin their inputs) once active memory passes this
 /// limit; CUDA's default is 95% of VRAM, so a diffusion step fills the card.
-/// Active memory counts the other models' bytes too: they lift the limit, up to MLX's `own`.
-fn genMemoryLimit(cuda: bool, est_peak: u64, others: u64, own: u64) ?usize {
-    return if (cuda and est_peak > 0) pool.Limit.beside(est_peak, others, own) else null;
+fn genMemoryLimit(cuda: bool, est_peak: u64) ?usize {
+    return if (cuda and est_peak > 0) @intCast(est_peak) else null;
 }
 
 /// Clear MLX's allocator cache after a job holding `cached` bytes: always for
@@ -389,70 +417,122 @@ fn shouldClearCache(decision: bool, cached: usize) bool {
 
 // ── tests ──
 
-test "a media job on CUDA throttles MLX at its estimated peak beside the other models; Metal keeps MLX's limit" {
-    const gb = 1 << 30;
-    try testing.expectEqual(@as(?usize, 4 * gb), genMemoryLimit(true, 4 * gb, 0, 15 * gb));
-    try testing.expectEqual(@as(?usize, 12 * gb), genMemoryLimit(true, 4 * gb, 8 * gb, 15 * gb));
-    try testing.expectEqual(@as(?usize, 15 * gb), genMemoryLimit(true, 4 * gb, 14 * gb, 15 * gb));
-    // A pack that pages to RAM is billed past the card's own limit.
-    try testing.expectEqual(@as(?usize, 20 * gb), genMemoryLimit(true, 20 * gb, 3 * gb, 15 * gb));
+test "a media job on CUDA throttles MLX at its estimated peak; Metal keeps MLX's limit" {
+    try testing.expectEqual(@as(?usize, 4 << 30), genMemoryLimit(true, 4 << 30));
     // No estimate (the forced aligner's pass) keeps MLX's limit: 0 would throttle every allocation.
-    try testing.expectEqual(@as(?usize, null), genMemoryLimit(true, 0, 8 * gb, 15 * gb));
-    try testing.expectEqual(@as(?usize, null), genMemoryLimit(false, 4 * gb, 0, 15 * gb));
+    try testing.expectEqual(@as(?usize, null), genMemoryLimit(true, 0));
+    try testing.expectEqual(@as(?usize, null), genMemoryLimit(false, 4 << 30));
 }
 
-test "a media job's limit leaves room for what other models hold, never twice for its own weights" {
-    const gb = 1 << 30;
-    defer system.memoryOverrides().mlx = null;
-    var m: model_registry_mod.LoadedModel = undefined;
-    m.media_plugin = null;
-    m.gen_held = 0;
-    const own_limit = pool.Limit.now();
-    system.memoryOverrides().mlx = .{ .active = gb, .pool = 0 };
-    const first = JobMemory.begin(&m, 2 * gb, 1 << 40);
-    try testing.expectEqual(@as(u64, gb), first.others);
-    if (mlx.cudaAvailable()) try testing.expectEqual(@min(3 * gb, own_limit), pool.Limit.now());
-    // The job's weights stay loaded behind it.
-    system.memoryOverrides().mlx = .{ .active = 4 * gb, .pool = 0 };
-    first.end(true);
-    try testing.expectEqual(own_limit, pool.Limit.now());
-    try testing.expectEqual(@as(u64, 3 * gb), m.gen_held);
-    const second = JobMemory.begin(&m, 2 * gb, 1 << 40);
-    try testing.expectEqual(@as(u64, gb), second.others);
-    // A chat between the steps still holds its KV when the job ends.
-    system.memoryOverrides().mlx = .{ .active = 10 * gb, .pool = 0 };
-    second.end(false);
-    try testing.expectEqual(@as(u64, 3 * gb), m.gen_held);
+test "a media job's memory limit is its estimate plus what the others really hold, within reach" {
+    // In GB: a job estimated at 5 whose model holds 4, beside a model that holds 8, on a device of 100.
+    const two: JobRoom = .{ .est = 5, .beside = 8, .active = 12, .own = 4, .mlx_limit = 95, .device = 100, .reachable = 100, .headroom = 2 };
+    const Case = struct { want: u64, room: JobRoom };
+    const with = struct {
+        fn f(comptime field: []const u8, v: u64) JobRoom {
+            var r = two;
+            @field(r, field) = v;
+            return r;
+        }
+    }.f;
+    for ([_]Case{
+        .{ .want = 13, .room = two },
+        .{ .want = 5, .room = with("beside", 0) }, // alone: the estimate, whatever else is active
+        .{ .want = 13, .room = with("beside", 8 + 6) }, // an idle image model's bill holds request scratch
+        .{ .want = 13, .room = with("beside", 8 + 2) }, // a checked-out prefix is in the cache's bill and the chat's
+        .{ .want = 13, .room = with("beside", 8 + 3) }, // a cancelled chat's KV is still in the gauge
+        .{ .want = 8, .room = with("active", 4 + 3) }, // the other model has read 3 of its 8 so far
+        .{ .want = 8, .room = with("mlx_limit", 10) },
+        .{ .want = 5, .room = with("mlx_limit", 3) }, // an estimate above MLX's limit stays, as with one model
+        .{ .want = 9, .room = with("reachable", 16) }, // other processes hold 84
+        .{ .want = 5, .room = with("reachable", 0) },
+        // In MB, FLUX.2 klein and a small embedding model on 16 GiB: at 14811 the process outgrew the card.
+        .{ .want = 13619, .room = .{ .est = 13619, .beside = 1192, .active = 14661, .own = 13469, .mlx_limit = 16320, .device = 17179, .reachable = 16550, .headroom = 2776 } },
+    }) |c| try testing.expectEqual(c.want, c.room.limit());
 }
 
-test "a media job short of memory releases the other H3 set, keeps its own and asks its engine for the size" {
+test "a CUDA media job runs under a limit with room for the other loaded models, then MLX's own is back" {
+    if (!mlx.cudaAvailable()) return error.SkipZigTest;
+    const gib = 1 << 30;
+    const registry = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 4, 100 * gib, null);
+    defer registry.deinit();
+    const job_model = try registry.registerStub("media", "media", 0);
+    const other = try registry.registerStub("chat", "chat", 0);
+    registry.mutex.lockUncancelable(testing.io);
+    registry.markReadyLocked(job_model, 1 * gib);
+    registry.markReadyLocked(other, 1 * gib);
+    registry.mutex.unlock(testing.io);
+    job_model.bytes_live = 1 * gib;
+    const saved = system.memoryOverrides().mlx;
+    defer system.memoryOverrides().mlx = saved;
+    system.memoryOverrides().mlx = .{ .active = 2 * gib, .pool = 0 };
+
+    var sch: Scheduler = undefined;
+    sch.io = testing.io;
+    sch.registry = registry;
+    sch.queue_mu = .init;
+    sch.decoding = .empty;
+    sch.resident_live_kv_bytes = .init(0);
+    const Job = struct {
+        fn limitNow() usize {
+            var now: usize = 0;
+            var tmp: usize = 0;
+            _ = mlx.mlx_set_memory_limit(&now, 0);
+            _ = mlx.mlx_set_memory_limit(&tmp, now);
+            return now;
+        }
+        fn run(ctx: *anyopaque) void {
+            @as(*usize, @ptrCast(@alignCast(ctx))).* = limitNow();
+        }
+    };
+    const before = Job.limitNow();
+    var seen: usize = 0;
+    var req: GenRequest = .{ .ctx = &seen, .run = Job.run, .model = job_model, .peak_bytes = 2 * gib };
+    var reqs = [_]*GenRequest{&req};
+    runGenRequests(&sch, &reqs);
+    try testing.expectEqual(@as(usize, 3 * gib), seen);
+    try testing.expectEqual(before, Job.limitNow());
+}
+
+test "a media job short of memory releases the other H3 set and keeps its own, and a released set no longer counts" {
     const gb = 1 << 30;
     const h3 = @import("../../../plugins/minimax_h3/h3.zig");
-    var own = h3.Resident.init(testing.allocator);
-    var other = h3.Resident.init(testing.allocator);
-    own.owner = &own;
-    other.owner = &other;
-    h3.registerResident(&own);
-    defer h3.unregisterResident(&own);
-    h3.registerResident(&other);
-    defer h3.unregisterResident(&other);
-    var engine: @import("../../../host/media_jobs/plugin/engine.zig").Engine = undefined;
-    engine.handle = &own;
-    var m: model_registry_mod.LoadedModel = undefined;
-    m.media_plugin = &engine;
-    defer system.memoryOverrides().mlx = null;
-    system.memoryOverrides().mlx = .{ .active = 10 * gb, .pool = 0 };
-
-    own.bytes = gb;
-    other.bytes = gb;
-    for ([_]u64{ 20 * gb, 2 * gb }, [_]u64{ gb, 0 }) |avail, left| {
-        m.gen_held = 1 << 50; // measured before the set was last released
-        const job = JobMemory.begin(&m, 8 * gb, avail);
-        defer job.end(true);
-        try testing.expectEqual(@as(u64, 9 * gb), job.others);
-        try testing.expectEqual(left, other.bytes);
-        try testing.expectEqual(@as(u64, gb), own.bytes);
+    const Engine = @import("../../../host/media_jobs/plugin/engine.zig").Engine;
+    var sets = [_]h3.Resident{ .init(testing.allocator), .init(testing.allocator) };
+    var engines: [2]Engine = undefined;
+    const registry = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 4, 100 * gb, null);
+    defer registry.deinit();
+    var models: [2]*model_registry_mod.LoadedModel = undefined;
+    defer for (&sets, models) |*set, m| {
+        m.media_plugin = null;
+        h3.unregisterResident(set);
+    };
+    for (&sets, &engines, &models, [_][]const u8{ "image", "video" }) |*set, *engine, *m, name| {
+        set.owner = set;
+        engine.handle = set;
+        h3.registerResident(set);
+        m.* = try registry.registerStub(name, name, 0);
+        m.*.media_plugin = engine;
+        set.bytes = 3 * gb;
+        // The set is the measure, not what else moved during the job.
+        registry.noteMediaBytes(testing.io, m.*, 0, 5 * gb);
+        try testing.expectEqual(@as(u64, 3 * gb), m.*.bytes_live);
     }
+    var sch: Scheduler = undefined;
+    sch.io = testing.io;
+    sch.registry = registry;
+    for ([_]u64{ 20 * gb, 2 * gb }, [_]u64{ 3 * gb, 0 }) |avail, left| {
+        releaseSetsFor(&sch, models[0], 8 * gb, avail);
+        try testing.expectEqual(left, sets[1].bytes);
+        try testing.expectEqual(left, models[1].bytes_live);
+        try testing.expectEqual(@as(u64, 3 * gb), models[0].bytes_live);
+    }
+    // The next job loads its set again and counts it once. A load that needs the memory takes both.
+    sets[1].bytes = 3 * gb;
+    registry.noteMediaBytes(testing.io, models[1], 0, 3 * gb);
+    try testing.expectEqual(@as(u64, 3 * gb), models[1].bytes_live);
+    try testing.expectEqual(@as(u64, 6 * gb), registry.releaseMediaSets(testing.io, null));
+    for (models) |m| try testing.expectEqual(@as(u64, 0), m.bytes_live);
 }
 
 test "a media job always clears the allocator cache, a decision job only from 256 MiB" {

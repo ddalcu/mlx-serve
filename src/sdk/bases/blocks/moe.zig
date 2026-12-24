@@ -30,6 +30,7 @@ const down_reduce = @import("../../blocks/moe/down_reduce.zig");
 const verify_kernels = @import("../../blocks/moe/verify_kernels.zig");
 const gatherExpertMm = @import("../../blocks/moe/experts.zig").gatherExpertMm;
 const verifyQmmNaxAvailable = @import("../../blocks/linear/verify_qmm_nax.zig").verifyQmmNaxAvailable;
+const prefillComputeDtype = @import("../../blocks/linear/prefill_dq_gemm.zig").prefillComputeDtype;
 const fused_act = @import("../../blocks/mlp/fused_activations.zig");
 const clampedSwiGLU = @import("../../blocks/mlp/activations.zig").clampedSwiGLU;
 const sigmoidTable = @import("../../blocks/hc/hc_prefill.zig").sigmoidTable;
@@ -1232,6 +1233,18 @@ fn rowChunks(w: *const Moe.Weights, st: *const Streamed, g: *Graph, x: Array, r:
     return .{ .out = try g.reshape(try g.concat(outs.items, 0), &.{ B, S, D }), .reduced = true };
 }
 
+/// True when prefill would cast or promote any slot bank's full scales/biases tensor (unsafe with concurrent prefetch).
+fn bankCastsPrefill(xd: mlx.mlx_dtype, banks: [3]?[3]Bank) bool {
+    for (banks) |mb| if (mb) |bk| {
+        for (bk) |proj| {
+            if (prefillComputeDtype(xd, proj.qp.mode, proj.b.ctx != null) != xd) return true;
+            if (proj.s.ctx != null and ops.dtype(proj.s) != xd) return true;
+            if (proj.b.ctx != null and ops.dtype(proj.b) != xd) return true;
+        }
+    };
+    return false;
+}
+
 /// `sorted` on a streamed bank: the call's distinct experts a fetch's worth at a time, each group's pairs gathered on its
 /// slot banks in the class of the whole call (`slotDown`) and evaluated before the next group's fetch, the rows put back
 /// in the router's order and weighted and summed as `sorted` does.
@@ -1249,27 +1262,25 @@ fn sortedGroups(w: *const Moe.Weights, st: *const Streamed, g: *Graph, x: Array,
     defer a.free(g_row);
     const slot_idx = try a.alloc(u8, 1 << 16);
     defer a.free(slot_idx);
+    const distinct_all = try a.alloc(u16, experts.count());
+    defer a.free(distinct_all);
+    var it = experts.iterator(.{});
+    var d_len: usize = 0;
+    while (it.next()) |e| : (d_len += 1) distinct_all[d_len] = @intCast(e);
     var parts: std.ArrayList(Array) = .empty;
     defer parts.deinit(a);
     var at: usize = 0;
-    var it = experts.iterator(.{});
-    var group = std.StaticBitSet(1 << 16).empty;
-    var distinct: [routed.max_call_experts]u16 = undefined;
-    var more = true;
-    while (more) {
-        group = std.StaticBitSet(1 << 16).empty;
-        var count: usize = 0;
-        while (count < routed.max_call_experts) : (count += 1) {
-            const e = it.next() orelse {
-                more = false;
-                break;
-            };
+    errdefer st.routed.settle() catch {};
+    var g_off: usize = 0;
+    while (g_off < d_len) : (g_off += routed.max_call_experts) {
+        const g_end = @min(g_off + routed.max_call_experts, d_len);
+        const cur_ids = distinct_all[g_off..g_end];
+        var group = std.StaticBitSet(1 << 16).empty;
+        for (cur_ids, 0..) |e, di| {
             group.set(e);
-            distinct[count] = @intCast(e);
-            slot_idx[e] = @intCast(count);
+            slot_idx[e] = @intCast(di);
         }
-        if (count == 0) break;
-        const f = try fetchSlots(w, st, distinct[0..count]);
+        const f = try fetchSlots(w, st, cur_ids);
         const first = at;
         for (ids, 0..) |e, i| if (group.isSet(e)) {
             const di = slot_idx[e];
@@ -1283,6 +1294,11 @@ fn sortedGroups(w: *const Moe.Weights, st: *const Streamed, g: *Graph, x: Array,
         var t = g.scope();
         defer t.deinit();
         const d = try slotDown(w, &t, x_flat, &sl, order[first..at], n, K);
+        // Overlap the next expert group's SSD reads with this group's GPU matmuls.
+        if (g_end < d_len and !bankCastsPrefill(ops.dtype(x), f.banks)) if (st.routed.prefetch_fn) |pf| {
+            const next_end = @min(g_end + routed.max_call_experts, d_len);
+            try pf(st.routed.ctx, st.layer, distinct_all[g_end..next_end]).get();
+        };
         try mlx.check(mlx.mlx_array_eval(d));
         try parts.append(a, try g.adopt(t.escape(d)));
     }
@@ -1337,7 +1353,8 @@ fn sortedSlots(w: *const Moe.Weights, g: *Graph, x: Array, r: Routed, sl: *const
 /// `sl.row[i]`), in `pairs`' order, each gather in the kernel class `sorted` takes for the whole call of `n` pairs. MLX
 /// and the NAX gathers choose it by rows per expert, `n / E` over a bank of `E` rows, and within a class a row's sums are
 /// its own. In the row-block class (`q = n / experts` >= 4) a bank's pairs run, sorted by row, in calls of `B` pairs
-/// with `B / E` = q (padded with row 0's); below it, unsorted (the per-pair kernel, as MLX runs a sorted call there).
+/// with `B / E` = q (padded with an active pinned row from the bank); below it, unsorted (the per-pair kernel, as MLX
+/// runs a sorted call there).
 fn slotDown(w: *const Moe.Weights, g: *Graph, x_flat: Array, sl: *const Slots, pairs: []const u32, n: usize, K: c_int) !Array {
     const a = g.a;
     const m = pairs.len;
@@ -1378,6 +1395,8 @@ fn slotDown(w: *const Moe.Weights, g: *Graph, x_flat: Array, sl: *const Slots, p
             const tok_rows = try a.alloc(u32, 2 * calls);
             defer a.free(tok_rows);
             @memset(tok_rows, 0);
+            // Pad with an active, pinned row from this bank (avoiding unconditional row-0 padding during prefetch).
+            if (pad > 0) @memset(tok_rows[calls..][0..pad], sl.row[own[off]]);
             for (own[off..][0..take_n], pad..) |i, j| {
                 tok_rows[j] = pairs[i] / @as(u32, @intCast(K));
                 tok_rows[calls + j] = sl.row[i];
@@ -2017,6 +2036,9 @@ test "moe: wide streamed sorted call fetches each distinct expert group once and
         down: Bank,
         calls: usize = 0,
         max_distinct: usize = 0,
+        prefetches: usize = 0,
+        last_prefetch_len: usize = 0,
+        prefetch_before_second: bool = false,
         kind: [routed.max_call_ids]u8 = @splat(0),
         row: [routed.max_call_ids]u32 = undefined,
 
@@ -2035,6 +2057,13 @@ test "moe: wide streamed sorted call fetches each distinct expert group once and
                 .down = .{ .w = self.down.w, .scales = self.down.s, .biases = self.down.b },
             };
             return .of(.{ .kind = self.kind[0..ids.len], .row = self.row[0..ids.len], .banks = banks });
+        }
+        fn prefetch(ctx: *anyopaque, _: u32, ids: []const u16) routed.Ret(void) {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.prefetch_before_second = self.calls == 1;
+            self.prefetches += 1;
+            self.last_prefetch_len = ids.len;
+            return .of({});
         }
         fn settle(_: *anyopaque) routed.Ret(void) {
             return .of({});
@@ -2069,17 +2098,40 @@ test "moe: wide streamed sorted call fetches each distinct expert group once and
         .inds = try g.fromSlice(i32, &inds_buf, &.{ 1, S, K }),
         .scores = try g.astype(try g.fromSlice(f32, &sc_buf, &.{ 1, S, K }), .bfloat16),
     };
+    const prefill_dq_gemm = @import("../../blocks/linear/prefill_dq_gemm.zig");
+    const saved_f16 = prefill_dq_gemm.f16_prefill_override;
+    defer prefill_dq_gemm.f16_prefill_override = saved_f16;
+    prefill_dq_gemm.f16_prefill_override = false;
     const ref = (try routedExperts(&w, &g, x, r, null, null, null)).sum;
     const st: Streamed = .{
-        .routed = .{ .ctx = &mock, .math = .{ .trunk = Mock.fetch }, .settle_fn = Mock.settle },
+        .routed = .{ .ctx = &mock, .math = .{ .trunk = Mock.fetch }, .settle_fn = Mock.settle, .prefetch_fn = Mock.prefetch },
         .layer = 0,
     };
     w.streamed = st;
     const got = (try routedExperts(&w, &g, x, r, null, null, null)).sum;
-    // 64 experts in groups of 48 => exactly 2 fetches (48 + 16), not 4 from wideCall's 2 pieces.
+    // 64 experts in groups of 48 => 2 fetches (48 + 16), 1 prefetch for the trailing 16.
     try testing.expectEqual(@as(usize, 2), mock.calls);
     try testing.expectEqual(@as(usize, routed.max_call_experts), mock.max_distinct);
+    try testing.expectEqual(@as(usize, 1), mock.prefetches);
+    try testing.expect(mock.prefetch_before_second);
+    try testing.expectEqual(@as(usize, E - routed.max_call_experts), mock.last_prefetch_len);
     try ops.expectBitEqual(got, ref);
+    // When f16_prefill casts full-bank scales/biases, concurrent prefetch is skipped.
+    mock.calls = 0;
+    mock.prefetches = 0;
+    prefill_dq_gemm.f16_prefill_override = true;
+    _ = (try routedExperts(&w, &g, x, r, null, null, null)).sum;
+    try testing.expectEqual(@as(usize, 2), mock.calls);
+    try testing.expectEqual(@as(usize, 0), mock.prefetches);
+    // FP32 activations implicitly promote BF16 scales/biases in MLX gather even with f16_prefill off: skip prefetch.
+    mock.calls = 0;
+    mock.prefetches = 0;
+    prefill_dq_gemm.f16_prefill_override = false;
+    const x_f32 = try g.astype(x, .float32);
+    _ = (try routedExperts(&w, &g, x_f32, r, null, null, null)).sum;
+    try testing.expectEqual(@as(usize, 2), mock.calls);
+    try testing.expectEqual(@as(usize, 0), mock.prefetches);
+    prefill_dq_gemm.f16_prefill_override = saved_f16;
 
     // Tiny bank regression guard: E=2, q=256 (S=64, K=8), sparse bank 0 (cnt=6) must keep lo=16 <= hi=17.
     const SplitMock = struct {

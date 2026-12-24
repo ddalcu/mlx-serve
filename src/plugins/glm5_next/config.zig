@@ -145,6 +145,7 @@ fn glmFacts(c: *const Config, p: *abi.Parsed) void {
         .batch_pads_kv = false,
         .moe = c.num_experts > 0,
         .experts_stream = c.num_experts > 0,
+        .experts_stream_prefetch = c.num_experts > 0,
         .dflash_capture = true,
         .dflash_policy = true,
         .images = c.advertises_images,

@@ -360,9 +360,10 @@ exit".
 
 ### The disk bill and the shard index (#274)
 Defect: unreferenced shards doubled a pack's bill; later a re-sharded Hub repo with a stale index failed
-`NoWeightFiles`. Fix: `indexShardSet` bills only named shards, and returns null (all shards count) when none it names
-exists. Guard: `modelDiskBytes bills only the shards the index names`, `loadWeights ignores an index that names no
-shard on disk`.
+`NoWeightFiles`, or `NoWeightSource` when a plugin's `keepsAny` read the empty owner map as "keeps nothing". Fix:
+`indexShardSet` bills only named shards, and returns null (all shards count) when none it names exists; `keepsAny` then
+says yes. Guard: `modelDiskBytes bills only the shards the index names`, `loadWeights ignores an index that names no
+shard on disk`, `a stale shard index cannot suppress resident weights`.
 
 ## Memory bills and admission
 

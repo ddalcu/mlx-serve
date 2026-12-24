@@ -3,6 +3,7 @@
 const mlx = @import("../../../mlx/ffi.zig");
 const gen_mod = @import("../../../host/media_jobs/gen.zig");
 const log = @import("../../../sdk/util/log.zig");
+const system = @import("../../../sdk/util/system.zig");
 const served = @import("../../../host/media_jobs/plugin/served.zig");
 const plugin_engine = @import("../../../host/media_jobs/plugin/engine.zig");
 
@@ -13,7 +14,6 @@ const genLoadResidentBytes = @import("preflight.zig").genLoadResidentBytes;
 const availForLoad = @import("preflight.zig").availForLoad;
 const memInsufficientForLoad = @import("preflight.zig").memInsufficientForLoad;
 const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
-const mlxActiveBytes = @import("preflight.zig").mlxActiveBytes;
 const scheduler_mod = @import("../scheduler.zig");
 
 /// Media-gen load on the inference thread:
@@ -42,7 +42,7 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
         const peak = gen_mod.estimatePeakResidentBytes(sch.io, params.model_dir, backend_type);
         const page = mlx.weightsPage();
         const bill = mediaBill(peak, if (page) gen_mod.sumSafetensorsAt(sch.io, params.model_dir) else 0, page);
-        const avail = availForLoad(sch.io, bill.ram);
+        const avail = availForLoad(sch.registry, sch.io, bill.ram);
         const gb = 1024.0 * 1024.0 * 1024.0;
         log.info("[preflight] media peak ~{d:.2} GB (staged residency), available {d:.2} GB\n", .{
             @as(f64, @floatFromInt(peak)) / gb,
@@ -83,9 +83,8 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
         log.err("[gen] no media plugin claims the {s} pack at {s}\n", .{ @tagName(modality), params.model_dir });
         return error.UnsupportedMediaPack;
     };
-    const active_before = mlxActiveBytes();
+    const active_before = if (mlx.cudaAvailable()) system.memoryNow().active else 0;
     entry.media_plugin = try plugin_engine.Engine.load(sch.io, sch.allocator, params.model_dir, t, mlx.mlx_default_gpu_stream_new());
-    entry.gen_held = mlxActiveBytes() -| active_before;
 
     // Install stub CPU state (infallible from here).
     entry.releaseRetainedCpuState();
@@ -124,6 +123,7 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
     sch.registry.mutex.lockUncancelable(sch.io);
     sch.registry.markReadyLocked(entry, bytes_resident);
     sch.registry.mutex.unlock(sch.io);
+    if (mlx.cudaAvailable()) sch.registry.noteMediaBytes(sch.io, entry, active_before, system.memoryNow().active);
 
     sch.current_model = entry;
     sch.xfm = null;

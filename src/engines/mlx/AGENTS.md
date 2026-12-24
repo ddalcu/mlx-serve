@@ -17,7 +17,7 @@ Loading + residency:
 - **A test that a peak stays bounded sets `mlx_set_memory_limit(0)` while it measures**: under the limit up to ten command
   buffers run behind the encoder and hold their arrays, so the peak follows the pace of the GPU, not what the code holds.
 - **No GPU command buffer waits on a file read** (`patches/mlx-gpu-waits-for-reads.patch`): a read past Metal's ~5 s watchdog lost the GPU on slow disks (#1398); `eval` waits for reads on the host first. Never eager-load every tensor to dodge it: lazy loads are how unused heads cost nothing.
-- **`modelDiskBytes` bills the shards the INDEX names** (#274); an index naming NO shard on disk is STALE, not a filter (`indexShardSet` → null).
+- **`modelDiskBytes` bills the shards the INDEX names** (#274); an index naming NO shard on disk is STALE, not a filter (`indexShardSet` → null, `keepsAny` → true).
 - **Tokenizer-derived config is set in ONE place for both load paths** (`ModelConfig.applyTokenizer`: EOS merges, LFM2 image tokens).
 - **A launch flag that shapes a LOAD is retained on the Scheduler** (`ensureLoaded`'s cold-load `LoadRequest` is a second site; `--drafter` via `coldLoadDrafterDir`). Guard: `tests/test_cold_load_launch_flags.sh`. An arg loop needs an else branch (`classifyUnparsedArg`); guard `tests/test_headless_spec_flags.sh`.
 - **Per-model settings** (`model-settings.json`, #269) are stamped at BOTH load sites (`applyModelSettings`); read `context.manualServed(config)` / `configuredKvQuantFor(config)`, never the raw flags. Guard: `tests/test_model_settings.sh`.
@@ -65,8 +65,8 @@ Memory bills + admission:
 - **A hot cache a revise cut by over a quarter unloads ONE idle media model before its model's next prefill**
   (`reclaimSqueezedCache`, `squeezed_from`); a media job that grew active memory re-checks the budgets, since a media
   model's weights land at its first job, after its load's re-check. Idle ACE-Step held DeepSeek-V4.1's budget at 0.
-- **A CUDA media job runs under an MLX memory limit of its bill beside the other models' bytes** (`JobMemory`):
-  MLX counts everything loaded, and past the limit it gives up its pool at every allocation. A kept set lifts it (`liftLimit`).
+- **A CUDA media job runs under an MLX memory limit of its bill beside the other models' bytes** (`JobRoom`): a kept set
+  lifts it (`liftLimit`). A kept set can go outside its own job, so release it through `releaseMediaSets`: it lowers `bytes_live`.
 - **A multi-chunk prompt RESERVES its KV up front** (`reservedPrefillTokens`: a grow copies the cache); qwen4_exp past 32k pre-buys generation headroom (`KVCache.reservedTokens`); `max_tokens` clamped FIRST. A decode-billed bill that sets `reserves_request` (streamed Ling) reserves its whole request to the context, and its decode bill prices that KV once.
 - **Long-context mechanisms of #363 gate on ONE predicate** (`ModelConfig.longCtxGated()`, qwen4_exp).
 - **A plugin's optional accelerators ride its `resident_bytes` and are declined, never the load** (`declineAccel`): a bill

@@ -4009,8 +4009,10 @@ pub const Resident = struct {
         return retry;
     }
 
-    /// Lifts the load bill a CUDA media job runs under to this plan's own, beside what the other models hold.
+    /// Lifts the limit a CUDA media job runs under to a kept set's plan, beside what the other models hold: the plan
+    /// checked that this fits with its margin. A staged plan stays under the job's limit.
     pub fn liftLimit(self: *const Resident, p: config.Plan) pool.Limit {
+        if (p.resident == null) return .{};
         return .raise(pool.Limit.beside(p.ceiling, system.memoryNow().active -| self.bytes, pool.Limit.base()));
     }
 
@@ -9470,10 +9472,12 @@ test "minimax_h3: beside other models a kept set lifts the job's limit to MLX's 
     r.bytes = gb;
     const job = pool.Limit.set(20 * gb);
     for ([_]u64{ 30, 50, 62 }, [_]usize{ 42, 60, 62 }) |ceiling, want| {
-        const lift = r.liftLimit(.{ .ceiling = ceiling * gb });
+        const lift = r.liftLimit(.{ .resident = gb, .ceiling = ceiling * gb });
         try testing.expectEqual(if (mlx.cudaAvailable()) want * gb else 20 * gb, pool.Limit.now());
         lift.restore();
     }
+    r.liftLimit(.{ .ceiling = 30 * gb }).restore();
+    try testing.expectEqual(@as(usize, 20 * gb), pool.Limit.now());
     job.restore();
     try testing.expectEqual(@as(usize, 60 * gb), pool.Limit.base());
 }
