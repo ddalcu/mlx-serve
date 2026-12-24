@@ -762,8 +762,8 @@ Guards: `an unloaded catalog row exposes the trained context`, `tests/test_gguf_
 ### MiniMax-H3 admitted a canvas it could not hold (#764)
 Defect: a 1536x672 x 124f run died in an uncatchable Metal OOM on its first step; every request printed the same peak.
 Fix: `h3RequestRows` x per-row bytes (+ the fast recipe's per-block attention cache) bills each request before any
-stage loads, prices the resident set too, and `handleVideoH3` refuses the staged plan by name; on CUDA the DiT bills
-to RAM. Guard: `h3 request bill`, `h3CanvasBill`.
+stage loads, prices the resident set too, and `handleVideoH3` refuses the staged plan by name; where weights page
+(`mlx.weightsPage`) the DiT bills to RAM. Guard: `h3 request bill`, `h3CanvasBill`.
 
 ### A loop-stop inside the thought ended the agent's turn
 Defect: Flash Next looping `?!?!` in its thought was cut with `stop` and no tool call; omp stopped. Fix:

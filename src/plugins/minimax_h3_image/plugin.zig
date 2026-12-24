@@ -207,7 +207,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
     const activations = h3_bill.activationBytes(rows, 0);
     const mem = h3_plugin.memNow(req);
     const dit = h3_bill.ditResidentBytes(h3_bill.ditFileBytes(dir, &e.machine), true);
-    const bill = h3_bill.canvasBill(dit, activations, mem.host_avail, mem.gpu_limit, mem.gpu_active, mlx.cudaAvailable());
+    const bill = h3_bill.canvasBill(dit, activations, mem.host_avail, mem.gpu_limit, mem.gpu_active, mlx.weightsPage());
     if (dit > 0 and bill.avail > 0 and bill.need > bill.avail) {
         const gb = 1024.0 * 1024.0 * 1024.0;
         return req.refuseFmt(.too_large, "the canvas does not fit in memory: use a smaller size or fewer references", "a {d}x{d} canvas with {d} reference(s) needs ~{d:.1} GB ({d:.1} GB DiT + {d:.1} GB for {d} sequence rows) but {d:.1} GB is available: use a smaller size, a lower 'min_generation_area' or fewer references", .{
@@ -374,7 +374,7 @@ test "minimax_h3_image plugin: a canvas past live memory is refused as too_large
     defer arena.deinit();
     var pack = try MediaPack.open(arena.allocator());
     defer pack.close();
-    const m: abi.Machine = .{ .ram_total = 1 << 30, .ram_available = 1024 };
+    const m: abi.Machine = .{ .ram_total = 1 << 30, .ram_available = h3_plugin.noRoom() };
     var buf: [512]u8 = undefined;
     var len: usize = 0;
     const dir = pack.mem.packDir();

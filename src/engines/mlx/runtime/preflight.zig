@@ -61,8 +61,8 @@ pub fn gateEstimateBytes(media_peak: u64, bytes_on_disk: ?u64, num_hidden_layers
     return base + @min(base / 10, TEXT_GATE_MARGIN_CAP_BYTES);
 }
 
-/// Where a media peak lives. Unified memory holds it in one pool. CUDA keeps file-loaded
-/// weights in managed memory backed by host RAM and the engine's working buffers on the GPU,
+/// Where a media peak lives. Unified memory holds it in one pool. Where file-loaded weights page
+/// to host RAM (`mlx.weightsPage`) the engine's working buffers are on the GPU,
 /// so there the weights (capped by the peak: a staged pack never holds its whole sum) are
 /// RAM's and only the rest of the peak is the GPU's.
 pub fn mediaBill(peak: u64, weights_on_disk: u64, weights_page: bool) struct { ram: u64, gpu: u64 } {
