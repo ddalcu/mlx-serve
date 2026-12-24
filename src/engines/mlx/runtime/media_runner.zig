@@ -13,7 +13,6 @@ const currentGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.z
 const admissionFits = @import("../batching/verdict.zig").admissionFits;
 const preflight = @import("preflight.zig");
 const loadRequirementBytes = preflight.loadRequirementBytes;
-const gen_mod = @import("../../../host/media_jobs/gen.zig");
 const status = @import("../../../host/status.zig");
 const testing = std.testing;
 

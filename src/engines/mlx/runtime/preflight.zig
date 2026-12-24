@@ -4,7 +4,6 @@ const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const system = @import("../../../sdk/util/system.zig");
 const ple_gpu = @import("../../../plugins/qwen4_exp/ple_gpu.zig");
-const gen_mod = @import("../../../host/media_jobs/gen.zig");
 const mtp_mod = @import("../../../sdk/spec/mtp/mtp.zig");
 const model_mod = @import("../../../sdk/config/model.zig");
 const plugin_driver = @import("../plugin/driver.zig");
