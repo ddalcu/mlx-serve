@@ -843,3 +843,27 @@ test "expert policy: tally: the file round-trips its rates; a missing file, anot
     defer testing.allocator.free(key);
     try testing.expectEqualStrings("glm_moe_dsa-pack-exl3-3.42bpw", key);
 }
+
+test "expert policy: decode planWith never evicts held slots in transitionAdmissions or admitPast" {
+    const a = testing.allocator;
+    var p = try LayerPolicy.init(a, 16, 4);
+    defer p.deinit(a);
+    // Force `admitPast` to run when more than 1 miss is declined.
+    p.decode_window = 1;
+    var out: Plan = .{};
+    // Fill all 4 persistent slots in prefill, then enter decode with every slot held.
+    p.plan(&.{ 0, 1, 2, 3 }, .prefill, &out);
+    const held_all = [_]u32{ 0, 1, 2, 3 };
+    p.planWith(&.{ 4, 5, 6, 7 }, .decode, &out, .{ .held = &held_all });
+    // All 4 misses must stay transient (never evict a held persistent slot).
+    try testing.expectEqual(@as(u32, 0), out.n_persistent);
+    try testing.expectEqual(@as(u32, 4), out.n_loads);
+    for (held_all, 0..) |slot, e| try testing.expectEqual(@as(u16, @intCast(e)), p.slot_to_expert[slot]);
+    // With only slot 3 (the weakest tied resident under rankLess) held, decode must preserve slot 3
+    // and only evict slots 0..2 through transitionAdmissions/admitPast.
+    const held_weak = [_]u32{3};
+    p.planWith(&.{ 8, 9, 10, 11 }, .decode, &out, .{ .held = &held_weak });
+    try testing.expectEqual(@as(u16, 3), p.slot_to_expert[3]);
+    try testing.expect(out.n_persistent >= 1);
+    for (out.loadsOf()) |l| if (l.persistent) try testing.expect(l.slot != 3);
+}

@@ -29,6 +29,9 @@ is assembled: `transformer_*.safetensors` + `text_encoder/` + `vae/` + `tokenize
   the epilogue; an adapter at a nonzero scale takes the projections apart. `--ane-image` keeps a QUANTIZED DiT packed (the
   ANE seam reads it; a bf16 DiT never qualifies and converts as without it), and the bill follows
   (`converts = !ane_image or !ditQuantized`).
+- With FP8 tensor cores (`config.fp8`, LOSSY, `--no-w8a8` off) the block linears load as MXFP8, gate/up joined,
+  and a block runs FP8 end to end (`blockFp8`), its residual bf16 as in the op chain. A mask, or a linear with
+  an adapter, sends the block to the op chain.
 - The ANE seam calls the SwiGLU through `forwardRaw` (it owns no graph); a LoRA-attached block declines.
 
 ## Proofs

@@ -270,15 +270,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     const resident_delta = mlxActiveBytes() -| live_before;
     params.config.measured_resident = measuredResident(params.config.caps().streamed_weights, resident_delta, model_bytes, plugin_driver.shedBytes(xfm_ptr));
     params.config.pinned_prefill_chunk = 0;
-    // The served bound re-decides only when this load decided it: a remembered record keeps
-    // its number — a reload's context never moves with the memory of that moment (#1365).
-    const served_remembered = served_prior.key != 0 and served_prior.state == .decided and
-        served_prior.key == params.entry.served.key;
-    if (!served_remembered) {
-        const epoch = params.entry.served.epoch;
-        params.entry.served = .{ .epoch = epoch };
-    }
-    try decideServedContext(params, model_bytes, declined);
+    try settleServedContext(params, served_prior, model_bytes, declined);
 
     served_context.logDecided(params.entry.id, &params.entry.served);
 
@@ -1138,6 +1130,18 @@ fn decideServedContext(params: anytype, model_bytes: u64, declined: bool) !void 
     }
 }
 
+/// `decideServedContext` again, on the measured residency. The bound re-decides only when this load decided it: a
+/// remembered record keeps its number — a reload's context never moves with the memory of that moment (#1365) —
+/// and a streamed bank's is the grant this load confirmed.
+fn settleServedContext(params: anytype, prior: served_context.ServedContext, model_bytes: u64, declined: bool) !void {
+    const remembered = prior.key != 0 and prior.state == .decided and prior.key == params.entry.served.key;
+    if (!remembered and !params.config.caps().streamed_weights) {
+        const epoch = params.entry.served.epoch;
+        params.entry.served = .{ .epoch = epoch };
+    }
+    try decideServedContext(params, model_bytes, declined);
+}
+
 /// A module tier borrows its loaded transformer and keeps its compatibility identity in its own root.
 pub fn initPrefixDisk(a: std.mem.Allocator, io: std.Io, base: []const u8, fingerprint: []const u8, cap: u64, chunk: u32, binding: ?prefix_cache_mod.ModuleBinding, path: []const u8) !kv_disk_cache.DiskTier {
     const b = binding orelse return kv_disk_cache.DiskTier.init(a, io, base, fingerprint, cap, chunk);
@@ -1447,6 +1451,33 @@ test "fitAccel: a load whose accelerators do not fit declines them, and no idle 
     try testing.expectEqual(@as(u64, 10), try fitAccel(&sch, params, billed));
     try testing.expect(config.accel_declined);
     try testing.expectEqual(model_registry_mod.LoadState.ready, idle.state);
+}
+
+// Bar: a streamed bank's served context is the grant its load confirmed; the post-load sizing never takes it back.
+test "settleServedContext: a streamed bank keeps the grant its load confirmed" {
+    const flag = &@import("../../host/http/server.zig").serverState().server_config.max_context_size;
+    const saved = flag.*;
+    defer flag.* = saved;
+    flag.* = 1_048_576;
+    const abi = @import("../../abi/plugin.zig");
+    const T = struct {
+        fn bill(_: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
+            out.* = .{};
+        }
+    };
+    const table: abi.ModelTable = .{ .name = .of("t"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = &T.bill, .load = undefined, .unload = undefined, .forward = undefined, .cache = &.{}, .weights = &.{} };
+    var binding: @import("plugin/config.zig").Binding = .{ .table = &table };
+    binding.parsed.caps.streamed_weights = true;
+    binding.parsed.shell.context_cap = 1_048_576;
+    var config: model_mod.ModelConfig = .{ .num_hidden_layers = 2, .hidden_size = 64, .plugin = &binding };
+    var entry: struct { served: served_context.ServedContext = .{}, path: []const u8 = "/m/bank", id: []const u8 = "bank" } = .{};
+    const params = .{ .config = &config, .entry = &entry };
+
+    const prior = entry.served;
+    try decideServedContext(params, 0, false);
+    entry.served = served_context.confirm(entry.served, 262_144, "bank rows");
+    try settleServedContext(params, prior, 0, false);
+    try testing.expectEqual(@as(?u32, 262_144), entry.served.advertised());
 }
 
 // Bar: the resident a load sizes from is its delta floored at the shards less what the plugin shed; a streamed bank has no floor.

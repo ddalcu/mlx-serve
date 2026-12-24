@@ -2950,6 +2950,11 @@ test "nemochonk vision: Pixtral peak memory stays bounded as layers repeat" {
     var prev_cache: usize = 0;
     try mlx.check(mlx.mlx_set_cache_limit(&prev_cache, 0));
     defer _ = mlx.mlx_set_cache_limit(&prev_cache, prev_cache);
+    // Over its memory limit MLX waits for the GPU after each command buffer. Under it, up to ten run behind the encoder
+    // and hold their buffers, and the peak follows the GPU's pace.
+    var prev_limit: usize = 0;
+    try mlx.check(mlx.mlx_set_memory_limit(&prev_limit, 0));
+    defer _ = mlx.mlx_set_memory_limit(&prev_limit, prev_limit);
     var peaks: [2]usize = undefined;
     for ([_]usize{ 4, layers.len }, &peaks) |depth, *peak| {
         tower.layers = layers[0..depth];

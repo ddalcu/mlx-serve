@@ -162,26 +162,6 @@ pub fn handleResponsesDelete(allocator: std.mem.Allocator, stream: *Conn, id: []
     }
 }
 
-fn responsesToolExists(
-    tools_val: ?std.json.Value,
-    name: []const u8,
-    aliases: ?*const responses_mod.NamespaceAliases,
-) bool {
-    // A wire name we synthesized by expanding a namespace group is declared.
-    if (responses_mod.splitNamespaceToolName(aliases, name)) |_| return true;
-    const v = tools_val orelse return false;
-    if (v != .array) return false;
-    for (v.array.items) |tool_val| {
-        if (tool_val != .object) continue;
-        const tool = tool_val.object;
-        const t = if (tool.get("type")) |tv| (if (tv == .string) tv.string else "") else "";
-        if (!std.mem.eql(u8, t, "function")) continue;
-        const tool_name = if (tool.get("name")) |nv| (if (nv == .string) nv.string else "") else "";
-        if (std.mem.eql(u8, tool_name, name)) return true;
-    }
-    return false;
-}
-
 fn buildResponsesJsonInstruction(allocator: std.mem.Allocator, schema_val: ?std.json.Value, tools_active: bool) ![]const u8 {
     var instruction_buf = std.ArrayList(u8).empty;
     defer instruction_buf.deinit(allocator);
@@ -371,6 +351,10 @@ fn handleResponsesInner(
     if (parseSuppressCjk(root, lm, &suppress_cjk)) |msg| {
         log.warn("POST /v1/responses -> 400 ({s})\n", .{msg});
         try sendErrorResponse(allocator, stream, "400 Bad Request", "invalid_request_error", msg, 400);
+        return;
+    }
+    if (ablation.forModelSetting(stream, lm)) |r| {
+        try sendErrorResponse(allocator, stream, r.status, "server_error", r.msg, r.code);
         return;
     }
 
@@ -952,6 +936,7 @@ fn handleResponsesInner(
             .cache_group = stream.cache_group,
             .client = stream.client,
             .priority = stream.priority,
+            .ablation = stream.ablation,
             .mrope_pos = slot_mrope.pos,
             .mrope_total = slot_mrope.total,
             .mrope_delta = slot_mrope.delta,
@@ -1189,7 +1174,6 @@ fn handleResponsesInner(
 
     const has_any_tool_call = blk_tc: {
         if (tool_calls) |tcs| for (tcs) |tc| {
-            if (!responsesToolExists(root.get("tools"), tc.name, &namespace_aliases)) continue;
             if (!isJsonObjectString(allocator, tc.arguments)) continue;
             break :blk_tc true;
         };
@@ -1228,10 +1212,6 @@ fn handleResponsesInner(
 
     if (tool_calls) |tcs| if (tcs.len > 0) {
         for (tcs) |tc| {
-            if (!responsesToolExists(root.get("tools"), tc.name, &namespace_aliases)) {
-                log.warn("[responses] dropping undeclared tool call: {s}\n", .{tc.name});
-                continue;
-            }
             if (!isJsonObjectString(allocator, tc.arguments)) {
                 log.warn("[responses] dropping tool call with non-object arguments: {s}\n", .{tc.name});
                 continue;
@@ -1392,31 +1372,6 @@ test "responsesRequestTools: null or [] tools leave tool mode off, a function to
         if (c.has_tools) try testing.expect(std.mem.indexOf(u8, got.json.?, "\"f\"") != null);
     }
     try testing.expect(!(try responsesRequestTools(a, null, true, &aliases)).has_tools);
-}
-
-test "responsesToolExists validates Responses function tool names" {
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator,
-        \\[{"type":"function","name":"smartSearch","parameters":{}},{"type":"web_search"}]
-    , .{});
-    defer parsed.deinit();
-
-    try testing.expect(responsesToolExists(parsed.value, "smartSearch", null));
-    try testing.expect(!responsesToolExists(parsed.value, "cruise_cards", null));
-}
-
-test "responsesToolExists accepts an expanded namespace wire name" {
-    const parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator,
-        \\[{"type":"namespace","name":"mcp__demo__","tools":[{"type":"function","name":"get_weather"}]}]
-    , .{});
-    defer parsed.deinit();
-    var aliases = responses_mod.NamespaceAliases.init(testing.allocator);
-    defer responses_mod.freeNamespaceAliases(testing.allocator, &aliases);
-    const reshaped = try responses_mod.buildToolsJson(testing.allocator, parsed.value.array, &aliases);
-    defer testing.allocator.free(reshaped);
-    try testing.expect(responsesToolExists(parsed.value, "mcp__demo__get_weather", &aliases));
-    // A unique bare member name resolves too, and splits back to its namespace.
-    try testing.expect(responsesToolExists(parsed.value, "get_weather", &aliases));
-    try testing.expectEqualStrings("mcp__demo__", responses_mod.splitNamespaceToolName(&aliases, "get_weather").?.namespace);
 }
 
 test "buildResponsesJsonInstruction scopes schema prompt when tools are active" {

@@ -23,6 +23,7 @@ const wire = @import("../../../sdk/util/wire.zig");
 const lan = @import("../../../host/lan/lan.zig");
 const dsv41_mod = @import("../../../plugins/deepseek_v41/deepseek_v41.zig");
 const abi = @import("../../../abi/plugin.zig");
+const max_strength = @import("../../../sdk/request/ablation.zig").max_strength;
 const cache_ops = @import("../kv/cache_ops.zig");
 const plugin_config = @import("../plugin/config.zig");
 const plugin_driver = @import("../plugin/driver.zig");
@@ -583,6 +584,9 @@ pub const OP_DSV41_TP_LOAD = wire.op("dsv41_tp_load");
 pub const OP_DSV41_TP_DRAFT = wire.op("dsv41_tp_draft");
 /// Never sent: what a worker's `recvMsg` returns for a `Bell.pipe_byte` (`dsv41.tpWorkerPipe`).
 pub const OP_DSV41_TP_PIPE = wire.op("dsv41_tp_pipe");
+/// Tensor parallel: the ablation a state runs under (`dsv41.tpWorkerArm`): has (0 = none), its strength's bits and key,
+/// then its direction `[1, hidden]`.
+pub const OP_DSV41_TP_ARM = wire.op("dsv41_tp_arm");
 /// Tensor parallel for a `ModelTable.dist` plugin: one lockstep forward step (rows, pos, mode, logits, tok0/ids), then
 /// a prompt step's media rows (`mediaFlags`).
 pub const OP_PLUGIN_TP = wire.op("plugin_tp");
@@ -1309,18 +1313,30 @@ fn noteJob(split: [2]u32, line: []const u8) void {
 pub fn shutdown() void {
     const p = peer() orelse return;
     if (cluster().stopping.swap(true, .acq_rel)) return;
-    if (p.endsByBell() and p.failed) return;
+    stopWorkers(p, LinkStop{ .peer = p });
+}
+
+fn stopWorkers(p: *Peer, group: anytype) void {
+    // A worker blocked sending its reply to the plan takes no stop, so that reply is read first. One that refused or
+    // left gets none: the rest leave when this server's bells close.
+    if (p.planned and !p.ready) {
+        if (p.failed or cluster().lost_rank.load(.acquire) != 0) return;
+        group.awaitReady() catch return;
+    }
     // The stopped workers post no more receives: a later message (the model's unload) would wait forever.
     p.ready = false;
     // Every worker gets its stop, even past one it did not reach.
-    const stopped = sendEach(p.link.size, LinkStop{ .link = &p.link });
+    const stopped = sendEach(p.link.size, group);
     if (stopped > 0) log.info("[dist] {d} of {d} workers released\n", .{ stopped, p.link.size - 1 });
 }
 
 const LinkStop = struct {
-    link: *const Link,
+    peer: *Peer,
+    fn awaitReady(self: LinkStop) !void {
+        return self.peer.awaitReady();
+    }
     fn send(self: LinkStop, rank: u32) !void {
-        return sendMsg(self.link, .{ OP_STOP, 0, 0, 0, 0, 0, 0, 0 }, rank);
+        return sendMsg(&self.peer.link, .{ OP_STOP, 0, 0, 0, 0, 0, 0, 0 }, rank);
     }
 };
 
@@ -1777,6 +1793,7 @@ fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []con
             dsv41_mod.clusterHooks().tp_batch = &dsv41TpBatch;
             dsv41_mod.clusterHooks().tp_draft = &dsv41TpDraft;
             dsv41_mod.clusterHooks().tp_free = &dsv41TpFree;
+            dsv41_mod.clusterHooks().tp_arm = &dsv41TpArm;
             dsv41_mod.clusterHooks().tp_snap = &dsv41TpSnap;
             dsv41_mod.clusterHooks().tp_load = &dsv41TpLoad;
             return;
@@ -1933,6 +1950,37 @@ fn dsv41TpFree(gen: u64) void {
     sendAll(&self.link, .{ OP_DSV41_TP_FREE, @intCast(gen & 0x7fffffff), @intCast(gen >> 31), 0, 0, 0, 0, 0 });
 }
 
+/// Host: the state `gen` runs under `w`'s ablation (null: none); every worker arms its copy before the state's next step.
+fn dsv41TpArm(gen: u64, w: ?*const dsv41_mod.AblationWire) anyerror!void {
+    const self = peer() orelse return error.DistWorkerNotJoined;
+    if (!self.ready) try self.awaitReady();
+    for (1..self.link.size) |k| {
+        try sendMsg(&self.link, tpArmHeader(gen, w), @intCast(k));
+        if (w) |x| try sendNow(&self.link, x.r, @intCast(k));
+    }
+}
+
+/// The `OP_DSV41_TP_ARM` header for state `gen` under `w` (null: none).
+fn tpArmHeader(gen: u64, w: ?*const dsv41_mod.AblationWire) Msg {
+    const lo: i32 = @intCast(gen & 0x7fffffff);
+    const hi: i32 = @intCast(gen >> 31);
+    const x = w orelse return .{ OP_DSV41_TP_ARM, lo, hi, 0, 0, 0, 0, 0 };
+    const key_lo: u32 = @truncate(x.key);
+    const key_hi: u32 = @truncate(x.key >> 32);
+    return .{ OP_DSV41_TP_ARM, lo, hi, 1, @bitCast(x.strength), @bitCast(key_lo), @bitCast(key_hi), 0 };
+}
+
+/// A received `tpArmHeader`'s strength and key (its direction follows; null: none). Rank 0 sends no other flag and no
+/// strength outside [0, `max_strength`], so either is refused before the direction is received.
+fn tpArmScalars(m: Msg) !?dsv41_mod.AblationWire {
+    if (m[3] == 0) return null;
+    const strength: f32 = @bitCast(m[4]);
+    if (m[3] != 1 or !(strength >= 0 and strength <= max_strength)) return error.DistBadMessage;
+    const key_lo: u32 = @bitCast(m[5]);
+    const key_hi: u32 = @bitCast(m[6]);
+    return .{ .r = .{ .ctx = null }, .strength = strength, .key = @as(u64, key_hi) << 32 | key_lo };
+}
+
 /// A control message with no payload to every worker. Best effort, like the pair's: a worker it misses has left,
 /// and the bell's watcher ends the group.
 fn sendAll(link: *const Link, m: Msg) void {
@@ -2002,6 +2050,23 @@ test "dist: a lost worker ends a tensor pair at once, a pipeline pair at its nex
     try std.testing.expect(exitWaitsForRecv(2, .rows));
     try std.testing.expect(!exitWaitsForRecv(2, .tensor));
     try std.testing.expect(!exitWaitsForRecv(3, .pipeline));
+}
+
+test "tensor arm header: what rank 0 sends reads back; a flag or a strength it cannot send is refused" {
+    const w: dsv41_mod.AblationWire = .{ .r = .{ .ctx = null }, .strength = max_strength, .key = (1 << 40) + 3 };
+    const m = tpArmHeader((1 << 33) + 5, &w);
+    try std.testing.expectEqual(@as(u64, (1 << 33) + 5), joined(m[1], m[2]));
+    const got = (try tpArmScalars(m)) orelse return error.TestExpectedArm;
+    try std.testing.expectEqual(w.key, got.key);
+    try std.testing.expectEqual(w.strength, got.strength);
+    try std.testing.expect(try tpArmScalars(tpArmHeader(7, null)) == null);
+    const nan: i32 = @bitCast(std.math.nan(f32));
+    const over: i32 = @bitCast(max_strength + 0.5);
+    for ([_][2]i32{ .{ 3, 2 }, .{ 3, -1 }, .{ 4, nan }, .{ 4, over } }) |bad| {
+        var b = m;
+        b[@intCast(bad[0])] = bad[1];
+        try std.testing.expectError(error.DistBadMessage, tpArmScalars(b));
+    }
 }
 
 test "tensor step header: one id and the state's gen ride in it" {
@@ -2210,6 +2275,16 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
                 try dsv41_mod.tpWorkerDraft(m, allocator, &parked, gens[0..n], p0s[0..n], t1s[0..n]);
             },
             OP_DSV41_TP_FREE => dsv41_mod.tpWorkerFree(m, &parked, joined(msg[1], msg[2])),
+            OP_DSV41_TP_ARM => {
+                const gen = joined(msg[1], msg[2]);
+                var arm = try tpArmScalars(msg) orelse {
+                    try dsv41_mod.tpWorkerArm(m, gen, null);
+                    continue;
+                };
+                arm.r = try queuedRecv(link, &[_]c_int{ 1, @intCast(m.cfg.hidden_size) }, .float32, 0);
+                defer _ = mlx.mlx_array_free(arm.r);
+                try dsv41_mod.tpWorkerArm(m, gen, &arm);
+            },
             OP_DSV41_TP_SNAP => {
                 const op = std.enums.fromInt(dsv41_mod.SnapOp, msg[1]) orelse return error.DistBadMessage;
                 try dsv41_mod.tpWorkerSnap(m, allocator, &parked, &snaps, op, joined(msg[2], msg[3]), joined(msg[4], msg[5]));
@@ -2924,7 +2999,7 @@ pub const TensorWorker = struct {
         /// What a snapshot of this generation has to match (`tensor_prefix`).
         prompt: std.ArrayList(u32) = .empty,
 
-        fn slot(st: *State) cache_ops.Slot {
+        pub fn slot(st: *State) cache_ops.Slot {
             return .{ .kv = &st.kv, .ssm = st.ssm };
         }
     };
@@ -2937,6 +3012,7 @@ pub const TensorWorker = struct {
 
     fn drop(self: *TensorWorker, gen: u32, st: *State) void {
         if (self.bound.table.release_slot) |release_slot| release_slot(self.bound.model, gen);
+        if (self.bound.host_prefix) |h| h.release(gen);
         for (st.ssm) |*e| Loaded.freeEntry(e);
         self.allocator.free(st.ssm);
         st.kv.deinit();
@@ -3031,7 +3107,9 @@ pub const TensorWorker = struct {
             const st = try self.state(gen, pos);
             slot = st.slot();
             off = &st.pos;
-            if (pos != off.* and gen != ForwardCtx.shell_slot) return error.DistPeerDiverged;
+            // Where the host keeps the caches of the one live request, a verify that missed steps back.
+            const rewinds = self.limit == 0 and self.bound.host_prefix != null and pos < off.*;
+            if (pos != off.* and gen != ForwardCtx.shell_slot and !rewinds) return error.DistPeerDiverged;
         }
         if (pos == 0 and (self.limit == 0 or off.* != 0)) {
             try slot.kv.reinit(@intCast(slot.kv.entries.len), slot.kv.config);
@@ -4557,6 +4635,30 @@ test "after the stop message rank 0 sends the worker nothing more" {
     shutdown();
     try std.testing.expect(!peer().?.ready); // the model's unload at teardown must not message a stopped worker
     try std.testing.expect(cluster().stopping.load(.acquire));
+}
+
+test "shutdown reads a worker's reply to the plan before its stop, and sends none to one that refused" {
+    const Workers = struct {
+        refuses: bool,
+        owed: bool = true,
+        stops: u32 = 0,
+        // A worker blocked sending its reply takes no message: a stop sent first would wait forever.
+        blocked_stops: u32 = 0,
+        fn awaitReady(w: *@This()) !void {
+            w.owed = false;
+            if (w.refuses) return error.DistWorkerLoadFailed;
+        }
+        fn send(w: *@This(), _: u32) !void {
+            if (w.owed) w.blocked_stops += 1 else w.stops += 1;
+        }
+    };
+    for ([_]bool{ false, true }) |refuses| {
+        var p: Peer = .{ .link = .{ .group = undefined, .rank = 0, .size = 2 }, .mode = .tensor, .model = "/m/N", .split = null, .planned = true };
+        var w: Workers = .{ .refuses = refuses };
+        stopWorkers(&p, &w);
+        try std.testing.expectEqual(@as(u32, 0), w.blocked_stops);
+        try std.testing.expectEqual(@as(u32, @intFromBool(!refuses)), w.stops);
+    }
 }
 
 test "dist N-rank: ring next and prev peer indexing forms a single cycle for N = 2, 3, 4, 8" {

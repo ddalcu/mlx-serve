@@ -289,6 +289,7 @@ fn matrixCase(sh: Shape, v: Variant, seed: u64) !void {
 }
 
 test "gqmv fp4 matrix: every kernel x {NVFP4, NVFP4 scaled, clamped} equals MLX's composed ops bit for bit" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (skip()) return error.SkipZigTest;
     for (shapes, 0..) |sh, si| for (variants, 0..) |v, vi| {
         try matrixCase(sh, v, 0x6F40 + si * 16 + vi);
@@ -415,6 +416,7 @@ fn edgeCase(f: fp4.Format) !void {
 }
 
 test "gqmv fp4 edges: every e4m3 code (subnormals, -0, NaN 0x7f / 0xff) reads as MLX reads it through every kernel" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (skip()) return error.SkipZigTest;
     try edgeCase(.nvfp4);
 }
@@ -430,6 +432,7 @@ fn oneScale(_: AllCodes, _: usize, _: usize, _: usize) u8 {
 }
 
 test "gqmv fp4 edges: all 16 e2m1 codes, -0 kept, as MLX reads them" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (skip()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var g = ops.Graph.init(testing.allocator, s);
@@ -445,6 +448,7 @@ test "gqmv fp4 edges: all 16 e2m1 codes, -0 kept, as MLX reads them" {
 }
 
 test "gqmv fp4: MXFP4 banks decline these kernels; NVFP4 serves" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (skip()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var g = ops.Graph.init(testing.allocator, s);

@@ -71,9 +71,9 @@ pub fn qsaSelectTgFor(rows: c_int) c_int {
 
 /// Long-context NAX compact sheets (nb >= QSA_SELECT_COMPACT_MIN_NB, 64..1023 rows) use 512
 /// threads so DRAM walks stay saturated; shorter contexts and non-NAX chips keep `qsaSelectTgFor`.
-pub fn qsaSelectTgForSheet(rows: c_int, nb: c_int, nax: bool) c_int {
+pub fn qsaSelectTgForSheet(rows: c_int, nb: c_int, kb: c_int, nax: bool) c_int {
     if (qsa_select_tg_override) |forced| return forced;
-    if (qsaSelectCompactFor(rows, nb, nax) != 0 and rows >= 64 and rows < 1024) return 512;
+    if (qsaSelectCompactFor(rows, nb, kb, nax) != 0 and rows >= 64 and rows < 1024) return 512;
     return qsaSelectTgFor(rows);
 }
 
@@ -105,8 +105,9 @@ fn getQsaSelectKernel() !mlx.mlx_fast_metal_kernel {
 /// prefill sheets (~98K context at block size 4, where the f32 score sheet spills L2).
 pub const QSA_SELECT_COMPACT_MIN_NB: c_int = 24576;
 
-pub fn qsaSelectCompactFor(rows: c_int, nb: c_int, nax: bool) c_int {
-    return if (nax and qsaSelectDigitBits(rows) != 8 and nb >= QSA_SELECT_COMPACT_MIN_NB) 1 else 0;
+/// The compaction holds 2048 candidates and only runs while more than `kb` are left, so at `kb` 2048 it never would.
+pub fn qsaSelectCompactFor(rows: c_int, nb: c_int, kb: c_int, nax: bool) c_int {
+    return if (nax and qsaSelectDigitBits(rows) != 8 and nb >= QSA_SELECT_COMPACT_MIN_NB and kb < 2048) 1 else 0;
 }
 
 /// Keyed on what the config reads: output `[1, rows, kb]`, grid `(tg, rows, 1)`, templates
@@ -154,9 +155,9 @@ pub fn qsaSelectTopBlocks(
 
     const kernel = getQsaSelectKernel() catch return null;
     const nax = naxAvailable();
-    const tg = qsaSelectTgForSheet(rows, nb, nax);
+    const tg = qsaSelectTgForSheet(rows, nb, kb, nax);
     const digits = qsaSelectDigitBits(rows);
-    const compact = qsaSelectCompactFor(rows, nb, nax);
+    const compact = qsaSelectCompactFor(rows, nb, kb, nax);
     const key = QsaSelectCfgKey{ .rows = rows, .k = kb, .tg = tg, .digits = digits, .compact = compact };
     const sel_cfgs: [1]mlx.mlx_fast_metal_kernel_config = qsa_select_cfgs.get(key) orelse blk: {
         const config = mlx.mlx_fast_metal_kernel_config_new();
@@ -617,8 +618,10 @@ test "qsa select kernel: the fused radix-select IS the exact top-k, and so is th
 
             const bounds = mlx.mlx_array_new_data(bounds_host.ptr, &[_]c_int{c.rows}, 1, .int32);
             defer _ = mlx.mlx_array_free(bounds);
-            const got = (try qsaSelectTopBlocks(s, scores, bounds, k)) orelse return error.SelectKernelDeclined;
-            defer _ = mlx.mlx_array_free(got);
+            const got = (try qsaSelectTopBlocks(s, scores, bounds, k)) orelse if (mlx.metalKernelsAvailable()) return error.SelectKernelDeclined else mlx.mlx_array{ .ctx = null };
+            defer if (got.ctx != null) {
+                _ = mlx.mlx_array_free(got);
+            };
 
             var vis3 = mlx.mlx_array{ .ctx = null };
             defer if (vis3.ctx != null) {
@@ -630,7 +633,7 @@ test "qsa select kernel: the fused radix-select IS the exact top-k, and so is th
             const chain = try qsaSelectComposedOps(s, scores, vis3, bias, c.rows, c.nb, k, k, all_vis);
             defer _ = mlx.mlx_array_free(chain);
 
-            qsaExpectMatchesHost(got, want, c.rows, k, "the fused kernel") catch |e| {
+            if (got.ctx != null) qsaExpectMatchesHost(got, want, c.rows, k, "the fused kernel") catch |e| {
                 std.debug.print("[qsa-select] case nb={d} rows={d} row0={d} all_vis={}\n", .{ c.nb, c.rows, row0, all_vis });
                 return e;
             };
@@ -700,9 +703,11 @@ test "qsa select kernel: past the bias's f32 resolution the chain's tie rule is 
     defer _ = mlx.mlx_array_free(bounds);
 
     // The kernel is the reference at production magnitude.
-    const got = (try qsaSelectTopBlocks(s, scores, bounds, k)) orelse return error.SelectKernelDeclined;
-    defer _ = mlx.mlx_array_free(got);
-    try qsaExpectMatchesHost(got, want, rows, k, "the fused kernel");
+    if (mlx.metalKernelsAvailable()) {
+        const got = (try qsaSelectTopBlocks(s, scores, bounds, k)) orelse return error.SelectKernelDeclined;
+        defer _ = mlx.mlx_array_free(got);
+        try qsaExpectMatchesHost(got, want, rows, k, "the fused kernel");
+    }
 
     // The chain may only ever be wrong about a tie: the bar is the selected score multiset per row.
     const none = mlx.mlx_array{ .ctx = null };
@@ -762,16 +767,8 @@ test "qsa select kernel: on a near-tie the exact rule and the bias trick DISAGRE
     const chain = try qsaSelectComposedOps(s, scores, none, bias, 1, nb, k, k, true);
     defer _ = mlx.mlx_array_free(chain);
 
-    var bounds_host = [_]i32{nb};
-    const bounds = mlx.mlx_array_new_data(&bounds_host, &[_]c_int{1}, 1, .int32);
-    defer _ = mlx.mlx_array_free(bounds);
-    const fused = (try qsaSelectTopBlocks(s, scores, bounds, k)) orelse return error.SelectKernelDeclined;
-    defer _ = mlx.mlx_array_free(fused);
-
     try mlx.check(mlx.mlx_array_eval(chain));
-    try mlx.check(mlx.mlx_array_eval(fused));
     const ch = mlx.mlx_array_data_int32(chain).?;
-    const fu = mlx.mlx_array_data_int32(fused).?;
     const H = struct {
         fn has(row: [*]const i32, n: usize, v: i32) bool {
             for (0..n) |i| if (row[i] == v) return true;
@@ -779,15 +776,24 @@ test "qsa select kernel: on a near-tie the exact rule and the bias trick DISAGRE
         }
     };
     const ku: usize = @intCast(k);
-    try testing.expect(H.has(fu, ku, @intCast(winner)));
-    try testing.expect(!H.has(fu, ku, 0));
     try testing.expect(H.has(ch, ku, 0));
     try testing.expect(!H.has(ch, ku, @intCast(winner)));
+    if (!mlx.metalKernelsAvailable()) return;
+
+    var bounds_host = [_]i32{nb};
+    const bounds = mlx.mlx_array_new_data(&bounds_host, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(bounds);
+    const fused = (try qsaSelectTopBlocks(s, scores, bounds, k)) orelse return error.SelectKernelDeclined;
+    defer _ = mlx.mlx_array_free(fused);
+    try mlx.check(mlx.mlx_array_eval(fused));
+    const fu = mlx.mlx_array_data_int32(fused).?;
+    try testing.expect(H.has(fu, ku, @intCast(winner)));
+    try testing.expect(!H.has(fu, ku, 0));
     for (1..ku) |i| try testing.expect(fu[i] > fu[i - 1]);
 }
 
 test "qsa select kernel: the config is cached per FULL shape and rebuilt when rows or nb change" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const k: c_int = 8;
@@ -865,7 +871,7 @@ fn qsaSelectMakeSheet(kind: u8, buf: []f32, rnd: std.Random) void {
 }
 
 test "qsa select split: ids are identical to the single-threadgroup kernel" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const k: c_int = 512;
@@ -956,7 +962,7 @@ test "qsa select split: declines above the width floor and below the nb floor" {
     try testing.expect(qsaSelectSplitServes(15, 65536, k));
     try testing.expect(qsaSelectSplitServes(7, 215000, k));
 
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const prev = qsa_select_split_override;
@@ -995,7 +1001,7 @@ test "qsa select split: declines above the width floor and below the nb floor" {
 }
 
 test "qsa select split: the fused radix-select IS the exact top-k" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const ratio: c_int = 4;
@@ -1054,7 +1060,7 @@ test "qsa select split: the fused radix-select IS the exact top-k" {
 }
 
 test "qsa select split: kill switch off uses the single-threadgroup kernel" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const prev = qsa_select_split_override;
@@ -1089,7 +1095,7 @@ test "qsa select split: kill switch off uses the single-threadgroup kernel" {
 }
 
 test "qsa select split: the config is cached per FULL shape and rebuilt when rows change" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const prev = qsa_select_split_override;
@@ -1145,7 +1151,7 @@ test "qsa select: the digit scheme is a pure function of rows" {
     try testing.expectEqual(@as(c_int, 11), qsaSelectDigitBits(1));
     qsa_select_digits_override = null;
 
-    if (mlx.noGpuBackend()) return;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const prev_split = qsa_select_split_override;
@@ -1187,7 +1193,7 @@ test "qsa select: the digit scheme is a pure function of rows" {
 }
 
 test "qsa select: 8-bit digits are the exact top-k" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const saved_digits = qsa_select_digits_override;
@@ -1298,16 +1304,18 @@ test "qsa select tg policy: a pure function of rows, forced width wins" {
     try testing.expectEqual(@as(c_int, 512), qsaSelectTgFor(255));
     try testing.expectEqual(@as(c_int, 512), qsaSelectTgFor(64));
     // Compact mode and 512-thread long-context width require both NAX and nb >= QSA_SELECT_COMPACT_MIN_NB.
-    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(256, QSA_SELECT_COMPACT_MIN_NB - 1, true));
-    try testing.expectEqual(@as(c_int, 1), qsaSelectCompactFor(256, QSA_SELECT_COMPACT_MIN_NB, true));
-    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(256, QSA_SELECT_COMPACT_MIN_NB, false));
-    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(8, 65536, true));
-    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(256, QSA_SELECT_COMPACT_MIN_NB - 1, true));
-    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(512, QSA_SELECT_COMPACT_MIN_NB - 1, true));
-    try testing.expectEqual(@as(c_int, 512), qsaSelectTgForSheet(256, QSA_SELECT_COMPACT_MIN_NB, true));
-    try testing.expectEqual(@as(c_int, 512), qsaSelectTgForSheet(512, QSA_SELECT_COMPACT_MIN_NB, true));
-    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(1024, QSA_SELECT_COMPACT_MIN_NB, true));
-    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(256, QSA_SELECT_COMPACT_MIN_NB, false));
+    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(256, QSA_SELECT_COMPACT_MIN_NB - 1, 512, true));
+    try testing.expectEqual(@as(c_int, 1), qsaSelectCompactFor(256, QSA_SELECT_COMPACT_MIN_NB, 512, true));
+    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(256, QSA_SELECT_COMPACT_MIN_NB, 512, false));
+    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(8, 65536, 512, true));
+    try testing.expectEqual(@as(c_int, 0), qsaSelectCompactFor(512, QSA_SELECT_COMPACT_MIN_NB, 2048, true));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(256, QSA_SELECT_COMPACT_MIN_NB - 1, 512, true));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(512, QSA_SELECT_COMPACT_MIN_NB - 1, 512, true));
+    try testing.expectEqual(@as(c_int, 512), qsaSelectTgForSheet(256, QSA_SELECT_COMPACT_MIN_NB, 512, true));
+    try testing.expectEqual(@as(c_int, 512), qsaSelectTgForSheet(512, QSA_SELECT_COMPACT_MIN_NB, 512, true));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(512, QSA_SELECT_COMPACT_MIN_NB, 2048, true));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(1024, QSA_SELECT_COMPACT_MIN_NB, 512, true));
+    try testing.expectEqual(@as(c_int, 256), qsaSelectTgForSheet(256, QSA_SELECT_COMPACT_MIN_NB, 512, false));
     try testing.expectEqual(@as(c_int, 1024), qsaSelectTgFor(63));
     try testing.expectEqual(@as(c_int, 1024), qsaSelectTgFor(16));
     try testing.expectEqual(@as(c_int, 1024), qsaSelectTgFor(1));

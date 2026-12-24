@@ -81,8 +81,11 @@ pub const Slot = struct {
     /// Hot-cache entry this request restored from (`LookupResult.entry_id`).
     restored_entry: u64 = 0,
     skip_prefix_cache: bool = false,
+    /// The module prompt boundary this request committed when its prompt was read (`commit.commitPromptBoundary`).
+    module_boundary: ?prefix_cache_mod.ModuleBoundary = null,
     /// What the request changes about the model's state (`ModuleBinding.variant`; a directional ablation's key): a
-    /// module-owned cache keys its entries by it, the KV prefix cache is neither read nor written.
+    /// module-owned cache keys its entries by it, the KV prefix cache is neither read nor written. A `shared` ablation
+    /// adds nothing to it (`ablation.cacheVariant`).
     cache_variant: u64 = 0,
     /// Set while the slot is prefilled at another prefill's chunk boundary: the most uncached tokens it
     /// may forward there. A restore that covers less than the pre-filter peeked hands the request back.
@@ -840,4 +843,9 @@ test "a request's X-Cache-Group salts its prefix-cache variant; two groups never
     const ablated = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
     defer ablated.deinit();
     try testing.expectEqual(@as(u64, 5) ^ 77 ^ glp.cache_variant, ablated.cache_variant);
+    // A shared one takes the entries of its adapter, group and `+glp`.
+    params.ablation.?.prefix = .shared;
+    const shared = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer shared.deinit();
+    try testing.expectEqual(@as(u64, 9) ^ 77 ^ glp.cache_variant, shared.cache_variant);
 }
