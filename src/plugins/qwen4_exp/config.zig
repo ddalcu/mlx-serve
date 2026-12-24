@@ -986,8 +986,8 @@ pub const tiny_dense =
 
 test "qwen4_exp config: dense Qwen4 parses with no PLE, its period from layer_types and transformers' QSA defaults" {
     const c = try parseOk(tiny_dense);
-    defer if (c.scaling_overrides) |doc| gpa.free(doc);
     defer gpa.destroy(c);
+    defer if (c.scaling_overrides) |doc| gpa.free(doc);
     try testing.expectEqual(@as(i32, -1), c.ple_layer_idx);
     try testing.expectEqual(@as(u32, 2), c.full_attention_interval);
     try testing.expect(!c.isFullLayer(0) and c.isFullLayer(1) and c.attnLayers() == 2);
@@ -998,8 +998,8 @@ test "qwen4_exp config: dense Qwen4 parses with no PLE, its period from layer_ty
     // Qwen4-MoE defaults four indexer heads; a key the config spells wins over the default.
     const text_cfg = tiny_dense["{\"model_type\":\"qwen4\",\"text_config\":{".len..];
     const moe = try parseOk("{\"model_type\":\"qwen4_moe\",\"text_config\":{\"indexer_budget\":64," ++ text_cfg);
-    defer if (moe.scaling_overrides) |doc| gpa.free(doc);
     defer gpa.destroy(moe);
+    defer if (moe.scaling_overrides) |doc| gpa.free(doc);
     try testing.expectEqual(@as(u32, 4), moe.indexer_n_heads);
     try testing.expectEqual(@as(u32, 64), moe.indexer_budget);
 }
@@ -1027,8 +1027,8 @@ test "qwen4_exp config: layer types, output gate and top-k norm the trunk cannot
     // A matching list, a sigmoid gate beside a SiLU hidden_act, and renormalized top-k all parse.
     const ok = try parseOk("{\"model_type\":\"qwen4_exp_text\",\"layer_types\":[\"linear_attention\",\"indexed_attention\",\"linear_attention\",\"full_attention\"]," ++
         "\"hidden_act\":\"silu\",\"output_gate_type\":\"sigmoid\",\"norm_topk_prob\":true," ++ tail);
-    defer if (ok.scaling_overrides) |doc| gpa.free(doc);
     defer gpa.destroy(ok);
+    defer if (ok.scaling_overrides) |doc| gpa.free(doc);
     try testing.expectEqual(@as(u32, 2), ok.full_attention_interval);
 }
 
@@ -1049,8 +1049,8 @@ test "qwen4_exp config: the flat text pack parses with the family defaults and i
 
 test "qwen4_exp config: the recipe scales an unscaled rope, and a scaled one is offered nothing" {
     const c = try parseOk(tiny_text);
-    defer if (c.scaling_overrides) |d| gpa.free(d);
     defer gpa.destroy(c);
+    defer if (c.scaling_overrides) |d| gpa.free(d);
     const orig = c.max_position_embeddings;
     try testing.expect(!c.rope_yarn);
     try testing.expect(orig > 0 and c.scaling_window > orig and c.scaling_window <= yarn_ceiling);
