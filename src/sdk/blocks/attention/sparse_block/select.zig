@@ -618,8 +618,10 @@ test "qsa select kernel: the fused radix-select IS the exact top-k, and so is th
 
             const bounds = mlx.mlx_array_new_data(bounds_host.ptr, &[_]c_int{c.rows}, 1, .int32);
             defer _ = mlx.mlx_array_free(bounds);
-            const got = (try qsaSelectTopBlocks(s, scores, bounds, k)) orelse return error.SelectKernelDeclined;
-            defer _ = mlx.mlx_array_free(got);
+            const got = (try qsaSelectTopBlocks(s, scores, bounds, k)) orelse if (mlx.metalKernelsAvailable()) return error.SelectKernelDeclined else mlx.mlx_array{ .ctx = null };
+            defer if (got.ctx != null) {
+                _ = mlx.mlx_array_free(got);
+            };
 
             var vis3 = mlx.mlx_array{ .ctx = null };
             defer if (vis3.ctx != null) {
@@ -631,7 +633,7 @@ test "qsa select kernel: the fused radix-select IS the exact top-k, and so is th
             const chain = try qsaSelectComposedOps(s, scores, vis3, bias, c.rows, c.nb, k, k, all_vis);
             defer _ = mlx.mlx_array_free(chain);
 
-            qsaExpectMatchesHost(got, want, c.rows, k, "the fused kernel") catch |e| {
+            if (got.ctx != null) qsaExpectMatchesHost(got, want, c.rows, k, "the fused kernel") catch |e| {
                 std.debug.print("[qsa-select] case nb={d} rows={d} row0={d} all_vis={}\n", .{ c.nb, c.rows, row0, all_vis });
                 return e;
             };
@@ -701,9 +703,11 @@ test "qsa select kernel: past the bias's f32 resolution the chain's tie rule is 
     defer _ = mlx.mlx_array_free(bounds);
 
     // The kernel is the reference at production magnitude.
-    const got = (try qsaSelectTopBlocks(s, scores, bounds, k)) orelse return error.SelectKernelDeclined;
-    defer _ = mlx.mlx_array_free(got);
-    try qsaExpectMatchesHost(got, want, rows, k, "the fused kernel");
+    if (mlx.metalKernelsAvailable()) {
+        const got = (try qsaSelectTopBlocks(s, scores, bounds, k)) orelse return error.SelectKernelDeclined;
+        defer _ = mlx.mlx_array_free(got);
+        try qsaExpectMatchesHost(got, want, rows, k, "the fused kernel");
+    }
 
     // The chain may only ever be wrong about a tie: the bar is the selected score multiset per row.
     const none = mlx.mlx_array{ .ctx = null };
@@ -763,16 +767,8 @@ test "qsa select kernel: on a near-tie the exact rule and the bias trick DISAGRE
     const chain = try qsaSelectComposedOps(s, scores, none, bias, 1, nb, k, k, true);
     defer _ = mlx.mlx_array_free(chain);
 
-    var bounds_host = [_]i32{nb};
-    const bounds = mlx.mlx_array_new_data(&bounds_host, &[_]c_int{1}, 1, .int32);
-    defer _ = mlx.mlx_array_free(bounds);
-    const fused = (try qsaSelectTopBlocks(s, scores, bounds, k)) orelse return error.SelectKernelDeclined;
-    defer _ = mlx.mlx_array_free(fused);
-
     try mlx.check(mlx.mlx_array_eval(chain));
-    try mlx.check(mlx.mlx_array_eval(fused));
     const ch = mlx.mlx_array_data_int32(chain).?;
-    const fu = mlx.mlx_array_data_int32(fused).?;
     const H = struct {
         fn has(row: [*]const i32, n: usize, v: i32) bool {
             for (0..n) |i| if (row[i] == v) return true;
@@ -780,15 +776,24 @@ test "qsa select kernel: on a near-tie the exact rule and the bias trick DISAGRE
         }
     };
     const ku: usize = @intCast(k);
-    try testing.expect(H.has(fu, ku, @intCast(winner)));
-    try testing.expect(!H.has(fu, ku, 0));
     try testing.expect(H.has(ch, ku, 0));
     try testing.expect(!H.has(ch, ku, @intCast(winner)));
+    if (!mlx.metalKernelsAvailable()) return;
+
+    var bounds_host = [_]i32{nb};
+    const bounds = mlx.mlx_array_new_data(&bounds_host, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(bounds);
+    const fused = (try qsaSelectTopBlocks(s, scores, bounds, k)) orelse return error.SelectKernelDeclined;
+    defer _ = mlx.mlx_array_free(fused);
+    try mlx.check(mlx.mlx_array_eval(fused));
+    const fu = mlx.mlx_array_data_int32(fused).?;
+    try testing.expect(H.has(fu, ku, @intCast(winner)));
+    try testing.expect(!H.has(fu, ku, 0));
     for (1..ku) |i| try testing.expect(fu[i] > fu[i - 1]);
 }
 
 test "qsa select kernel: the config is cached per FULL shape and rebuilt when rows or nb change" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const k: c_int = 8;
@@ -866,7 +871,7 @@ fn qsaSelectMakeSheet(kind: u8, buf: []f32, rnd: std.Random) void {
 }
 
 test "qsa select split: ids are identical to the single-threadgroup kernel" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const k: c_int = 512;
@@ -957,7 +962,7 @@ test "qsa select split: declines above the width floor and below the nb floor" {
     try testing.expect(qsaSelectSplitServes(15, 65536, k));
     try testing.expect(qsaSelectSplitServes(7, 215000, k));
 
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const prev = qsa_select_split_override;
@@ -996,7 +1001,7 @@ test "qsa select split: declines above the width floor and below the nb floor" {
 }
 
 test "qsa select split: the fused radix-select IS the exact top-k" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const ratio: c_int = 4;
@@ -1055,7 +1060,7 @@ test "qsa select split: the fused radix-select IS the exact top-k" {
 }
 
 test "qsa select split: kill switch off uses the single-threadgroup kernel" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const prev = qsa_select_split_override;
@@ -1090,7 +1095,7 @@ test "qsa select split: kill switch off uses the single-threadgroup kernel" {
 }
 
 test "qsa select split: the config is cached per FULL shape and rebuilt when rows change" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const prev = qsa_select_split_override;
@@ -1146,7 +1151,7 @@ test "qsa select: the digit scheme is a pure function of rows" {
     try testing.expectEqual(@as(c_int, 11), qsaSelectDigitBits(1));
     qsa_select_digits_override = null;
 
-    if (mlx.noGpuBackend()) return;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const prev_split = qsa_select_split_override;
@@ -1188,7 +1193,7 @@ test "qsa select: the digit scheme is a pure function of rows" {
 }
 
 test "qsa select: 8-bit digits are the exact top-k" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = testing.allocator;
     const saved_digits = qsa_select_digits_override;

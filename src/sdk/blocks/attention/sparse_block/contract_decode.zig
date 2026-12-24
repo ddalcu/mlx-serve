@@ -883,7 +883,7 @@ test "kernel contract sparse_block: qsa_decode 2seg matches its wrapper byte-for
 }
 
 test "kernel contract sparse_block: qsa_decode placed passes all 4 device gates and its planted control fails" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
     var set = kc.Set.init(a);
     defer set.deinit();

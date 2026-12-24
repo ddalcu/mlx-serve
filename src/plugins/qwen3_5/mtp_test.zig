@@ -523,6 +523,8 @@ test "qwen3_5 MTP head: forwardLanes with dynamic NTK matches N solo steps at di
     const hs: c_int = @intCast(width);
     const row0 = try g.slice(laned, &.{ 0, 0, 0 }, &.{ 1, 1, hs });
     const row1 = try g.slice(laned, &.{ 0, 1, 0 }, &.{ 1, 2, hs });
-    try expectCloseArrays(row0, solo0.hidden_next, 1e-3);
-    try expectCloseArrays(row1, solo1.hidden_next, 1e-3);
+    // On CUDA a two-row and a one-row forward round a bf16 step or two apart.
+    const tol: f32 = if (mlx.cudaAvailable()) 0.06 else 1e-3;
+    try expectCloseArrays(row0, solo0.hidden_next, tol);
+    try expectCloseArrays(row1, solo1.hidden_next, tol);
 }

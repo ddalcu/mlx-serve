@@ -41,6 +41,7 @@ const hadamard = @import("../../../sdk/quant/hadamard/format.zig");
 const intree = @import("intree.zig");
 const distributed = @import("../cluster/distributed.zig");
 const weights_load = @import("../../../sdk/weights/load.zig");
+const cold_load = @import("../runtime/cold_load.zig");
 const decodeBilled = @import("../admission/glm5_bill.zig").decodeBilled;
 const outside_model = @import("../../../sdk/quant/outside_model.zig");
 const group = @import("../ssm/group.zig");
@@ -168,6 +169,9 @@ pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
     if (config.int8_prefill_override) |on| w.print("{s}\"int8_prefill\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.qwen4_w8a8_override) |mode| w.print("{s}\"qwen4_w8a8\":\"{s}\"", .{ if (w.end > 1) "," else "", @tagName(mode) }) catch unreachable;
     if (config.accel_declined) w.print("{s}\"accel\":false", .{if (w.end > 1) "," else ""}) catch unreachable;
+    if (config.has_vision and !cold_load.coldLoadVision(config.has_vision)) {
+        w.print("{s}\"vision\":false", .{if (w.end > 1) "," else ""}) catch unreachable;
+    }
     if (config.stream_experts_override) |st| {
         if (w.end > 1) w.writeByte(',') catch unreachable;
         switch (st) {
@@ -1108,7 +1112,8 @@ pub fn loadWith(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_di
     return loadTensors(io, a, config, model_dir, s, try loadSplit(io, a, model_dir, config, tower), true, null);
 }
 
-/// Whether `b`'s table keeps a tensor the pack's index names (`WeightHooks.keep_key`); no hook or no index: it does.
+/// Whether `b`'s table keeps a tensor the pack's index names (`WeightHooks.keep_key`); no hook, no index or a stale
+/// one (it names no shard on disk): it does.
 fn keepsAny(io: std.Io, a: std.mem.Allocator, b: *const plugin_config.Binding, model_dir: []const u8) bool {
     const keep = plugin_config.tableKeepKey(b.table) orelse return true;
     var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{}) catch return true;
@@ -1116,6 +1121,7 @@ fn keepsAny(io: std.Io, a: std.mem.Allocator, b: *const plugin_config.Binding, m
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const owners = weights_load.indexOwners(io, arena.allocator(), dir) orelse return true;
+    if (owners.count() == 0) return true;
     var it = owners.keyIterator();
     while (it.next()) |k| if (keep(&b.parsed, .of(k.*))) return true;
     return false;
@@ -2840,6 +2846,16 @@ test "plugin driver: the load settings carry the model's lm_head_mxfp8 and mtp" 
     // A plugin that sizes memory for a request reads the context the model is set to.
     c.ctx_override = 262144;
     try std.testing.expectEqualStrings("{\"lm_head_mxfp8\":false,\"mtp\":false,\"ctx_size\":262144}", loadSettings(&buf, &c));
+    const scheduler_mod = @import("../scheduler.zig");
+    const saved = scheduler_mod.no_vision_global;
+    defer scheduler_mod.no_vision_global = saved;
+    scheduler_mod.no_vision_global = false;
+    c = .{ .has_vision = true };
+    try std.testing.expectEqualStrings("{}", loadSettings(&buf, &c));
+    scheduler_mod.no_vision_global = true;
+    try std.testing.expectEqualStrings("{\"vision\":false}", loadSettings(&buf, &c));
+    c.has_vision = false;
+    try std.testing.expectEqualStrings("{}", loadSettings(&buf, &c));
 }
 
 test "plugin driver: the load settings decline a plugin's accelerators only where the load declined them" {
@@ -4520,4 +4536,29 @@ test "plugin driver forward routes through DistHooks.serve when dist_peer is set
     defer _ = mlx.mlx_array_free(logits);
     try t.expectEqual(@as(u32, 1), rm.dist_stage1_calls);
     try t.expectEqual(@as(u32, 1), rm.direct_calls);
+}
+
+test "plugin driver: a stale shard index cannot suppress resident weights" {
+    const t = std.testing;
+    const Filter = struct {
+        fn keep(_: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
+            return std.mem.eql(u8, key.slice(), "w");
+        }
+    };
+    var table = AuxFake.table(&.{});
+    table.weights = &.{ .keep_key = &Filter.keep };
+    const binding: plugin_config.Binding = .{ .table = &table };
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(t.io, &buf)];
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "model.safetensors", .data = "" });
+    const index = "model.safetensors.index.json";
+    try tmp.dir.writeFile(t.io, .{ .sub_path = index, .data = "{\"weight_map\":{\"w\":\"old.safetensors\"}}" });
+    try t.expect(keepsAny(t.io, t.allocator, &binding, dir));
+    try tmp.dir.writeFile(t.io, .{ .sub_path = index, .data = "{\"weight_map\":{\"unused\":\"model.safetensors\"}}" });
+    try t.expect(!keepsAny(t.io, t.allocator, &binding, dir));
+    // One named shard on disk makes the index valid, whatever else it names.
+    try tmp.dir.writeFile(t.io, .{ .sub_path = index, .data = "{\"weight_map\":{\"w\":\"old.safetensors\",\"unused\":\"model.safetensors\"}}" });
+    try t.expect(!keepsAny(t.io, t.allocator, &binding, dir));
 }

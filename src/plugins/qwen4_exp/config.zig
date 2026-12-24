@@ -822,6 +822,7 @@ pub fn facts(c: *Config) abi.Parsed {
         .long_ctx = true,
         .moe = c.num_experts > 0,
         .experts_stream = c.num_experts > 0 and !c.expert_quant,
+        .experts_stream_prefetch = c.num_experts > 0 and !c.expert_quant,
         .spec_rollback = true,
         .images = c.qwen_vision,
         .video = c.qwen_vision,

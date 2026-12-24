@@ -149,6 +149,7 @@ pub fn fusedSigmoidGateMul(s: mlx.mlx_stream, x: mlx.mlx_array, g: mlx.mlx_array
 // ── tests ──
 
 test "strided sigmoid gate is bit-identical to mlx_sigmoid + multiply over a transposed output and a split gate" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x6A7E);
     const rnd = prng.random();
@@ -182,6 +183,7 @@ test "strided sigmoid gate is bit-identical to mlx_sigmoid + multiply over a tra
 }
 
 test "fused sigmoid gate is bit-identical to mlx_sigmoid + broadcast multiply, per-head and elementwise" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     fused_activations.swiglu_fused_override = true;
     defer fused_activations.swiglu_fused_override = null;

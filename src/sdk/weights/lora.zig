@@ -3892,7 +3892,7 @@ test "joinRefs: a joined group's delta slices into each part's own delta, zeros 
 }
 
 test "addTo over a row split's share: every row comes out as the whole sequence's do" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const parity = @import("../testing/parity.zig");
     // MiniMax-H3's 832x480 sequence and Turbo qkv adapter over a pair: on an M5 a plain rank-64 x@A over either share
