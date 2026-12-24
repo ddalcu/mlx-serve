@@ -31,7 +31,7 @@ Pack: `ddalcu/MiniMax-H3-Image-MLX-Serve-4bit`, converter `tests/convert_minimax
   stays loaded while it, the request and a margin fit (`MLX_SERVE_H3_RESIDENT=0`: never), else each stage is freed after use.
   The kept set is larger than the load bill a CUDA job runs under, so the job lifts MLX's memory limit (`liftLimit`).
 - The pack has one schedule, so a kept DiT still frees its modulation weights: `scheduleTs` holds the steps and the
-  references' clock, and other adapters reload the DiT. A load that fails releases the whole set.
+  references' clock, and other adapters reload the DiT. A load that fails before the DiT is in releases the whole set.
 
 ## Fixtures
 - `conformanceFixture`: H3's tiny DiT without audio and two PDD heads, H3's tiny text encoder, a one-block image VAE

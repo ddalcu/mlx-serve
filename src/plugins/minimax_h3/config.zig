@@ -355,7 +355,10 @@ pub fn plan(in: PlanIn) Plan {
     const host = if (in.host_avail == 0) 0 else in.host_avail +| in.cache_now;
     const gpu = in.gpu_active -| in.cache_now;
     const avail = availBytes(host, in.gpu_limit, gpu);
-    const full = !in.weights_page and in.gpu_limit != 0 and gpu >= in.gpu_limit;
+    const full = in.gpu_limit != 0 and gpu >= in.gpu_limit;
+    // A card full of weights that page to RAM still has its whole size for a stage's own buffers.
+    const stage_gpu = if (full and in.weights_page) 0 else gpu;
+    const stage_avail = availBytes(host, in.gpu_limit, stage_gpu);
     const init_held = if (in.init) in.encode_held else 0;
     const need = residentBytes(sz.te, sz.dit_file, sz.video_vae + sz.audio_vae, sz.turbo_lora, @max(in.activations, init_held));
     const margin = residentMargin(in.total_ram);
@@ -366,11 +369,11 @@ pub fn plan(in: PlanIn) Plan {
         // a Realita resident releases the AdaLN matrices after precomputation.
         return .{ .resident = sz.te + ditResidentBytes(sz.dit_file, in.streaming), .ceiling = need + margin, .lift = lift };
     }
-    if (in.init and (avail > 0 or full) and sz.video_vae + in.encode_held > avail)
-        return .{ .refused = .{ .what = .encode, .need = sz.video_vae + in.encode_held, .avail = avail } };
+    if (in.init and (stage_avail > 0 or full) and sz.video_vae + in.encode_held > stage_avail)
+        return .{ .refused = .{ .what = .encode, .need = sz.video_vae + in.encode_held, .avail = stage_avail } };
     const codecs = if (in.streaming) sz.video_vae + sz.audio_vae else 0;
     const dit = ditResidentBytes(sz.dit_file, in.precompute) + (if (in.turbo) sz.turbo_lora else 0);
-    const bill = canvasBill(dit, in.activations + codecs, host, in.gpu_limit, gpu, in.weights_page);
+    const bill = canvasBill(dit, in.activations + codecs, host, in.gpu_limit, stage_gpu, in.weights_page);
     if (dit > 0 and (bill.avail > 0 or full) and bill.need > bill.avail)
         return .{ .refused = .{ .what = .canvas, .need = bill.need, .avail = bill.avail, .dit = dit } };
     return .{
@@ -674,12 +677,14 @@ test "h3 plan: exhausted GPU room is distinct from an unknown limit" {
     try std.testing.expect(plan(req).refused != null);
     req.gpu_limit = 0;
     try std.testing.expect(plan(req).refused == null);
-    // Weights that page to RAM can fill the card and still run.
+    // Weights that page to RAM can fill the card and still run, but not beside buffers larger than the card.
     req.host_avail = 60 * GB;
     req.gpu_limit = 48 * GB;
     req.gpu_active = req.gpu_limit;
     req.weights_page = true;
-    try std.testing.expect(plan(req).refused == null);
+    try std.testing.expect(plan(req).refused == null and plan(req).resident == null);
+    req.activations = 49 * GB;
+    try std.testing.expect(plan(req).refused != null);
 }
 
 test "h3 plan: Realita stages both codecs beside the streaming DiT" {

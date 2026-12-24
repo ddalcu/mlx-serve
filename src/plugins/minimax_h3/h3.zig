@@ -4009,11 +4009,11 @@ pub const Resident = struct {
         return retry;
     }
 
-    /// Lifts the limit a CUDA media job runs under to this plan's own, which the plan found free, and beside it to what
-    /// the other models hold, within the job's reach.
+    /// Lifts the limit a CUDA media job runs under to this plan's own beside what the other models hold, never past the
+    /// job's reach: the plan does not see what other processes hold of the card.
     pub fn liftLimit(self: *const Resident, p: config.Plan) pool.Limit {
         const others = system.memoryNow().active -| self.bytes;
-        return .raise(@intCast(@max(p.ceiling, @min(p.ceiling +| others, pool.Limit.reach()))));
+        return .raise(@intCast(@min(p.ceiling +| others, pool.Limit.reach())));
     }
 
     /// Frees everything held; returns the bytes it was holding.
@@ -9471,7 +9471,7 @@ test "minimax_h3: a plan lifts the job's limit to its own beside other models, n
     var r = Resident.init(testing.allocator);
     r.bytes = gb;
     const job = pool.Limit.setWithin(20 * gb, 40 * gb);
-    for ([_]u64{ 5, 25, 30, 50 }, [_]usize{ 20, 37, 40, 50 }) |ceiling, want| {
+    for ([_]u64{ 5, 25, 30, 50 }, [_]usize{ 20, 37, 40, 40 }) |ceiling, want| {
         const lift = r.liftLimit(.{ .ceiling = ceiling * gb });
         try testing.expectEqual(if (mlx.cudaAvailable()) want * gb else 20 * gb, pool.Limit.now());
         lift.restore();

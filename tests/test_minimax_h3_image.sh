@@ -213,7 +213,8 @@ k1=$(post "$B" "$OUT/keep1.png")
 n=$(grep -c "resident hit" "$LOG")
 k2=$(post "$B" "$OUT/keep2.png")
 hits=$(($(grep -c "resident hit" "$LOG") - n))
-free=$(grep -o 'available [0-9]*' "$LOG" | head -1 | tr -dc 0-9)
+# RAM, and on a card of its own the GPU memory too.
+free=$({ grep -o 'available [0-9]*' "$LOG" | head -1; grep -o 'on the GPU, [0-9]*' "$LOG" | head -1; } | tr -dc '0-9\n' | sort -n | head -1)
 if [ "$k1$k2" != 512x384512x384 ] || ! cmp -s "$OUT/keep1.png" "$OUT/keep2.png"; then echo "FAIL: a request failed or the second drew another picture ($k1, $k2)"; rc=1
 elif [ "$(uname)" = Darwin ]; then [ $hits = 0 ] && echo "PASS: a Mac frees every stage, same picture" || { echo "FAIL: a Mac kept the model"; rc=1; }
 elif [ "${free:-0}" -lt 60 ]; then echo "SKIP: the set, a request and the margin need up to 60 GB free, ${free:-?} GB were"

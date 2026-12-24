@@ -517,24 +517,28 @@ test "a media job short of memory releases the other H3 set and keeps its own, a
         m.* = try registry.registerStub(name, name, 0);
         m.*.media_plugin = engine;
         set.bytes = 3 * gb;
-        // The set is the measure, not what else moved during the job.
-        registry.noteMediaBytes(testing.io, m.*, 0, 5 * gb);
-        try testing.expectEqual(@as(u64, 3 * gb), m.*.bytes_live);
+        registry.noteMediaBytes(testing.io, m.*, 0, 4 * gb); // the set and its decoder
+        try testing.expectEqual(@as(u64, 4 * gb), m.*.bytes_live);
     }
     var sch: Scheduler = undefined;
     sch.io = testing.io;
     sch.registry = registry;
-    for ([_]u64{ 20 * gb, 2 * gb }, [_]u64{ 3 * gb, 0 }) |avail, left| {
-        releaseSetsFor(&sch, models[0], 8 * gb, avail);
-        try testing.expectEqual(left, sets[1].bytes);
-        try testing.expectEqual(left, models[1].bytes_live);
-        try testing.expectEqual(@as(u64, 3 * gb), models[0].bytes_live);
+    for ([_]u64{ 20 * gb, 2 * gb }, [_]u64{ 3 * gb, 0 }, [_]u64{ 4 * gb, 0 }) |avail, set, live| {
+        releaseSetsFor(&sch, models[0], 9 * gb, avail);
+        try testing.expectEqual(set, sets[1].bytes);
+        try testing.expectEqual(live, models[1].bytes_live);
+        try testing.expectEqual(@as(u64, 4 * gb), models[0].bytes_live);
     }
-    // The next job loads its set again and counts it once. A load that needs the memory takes both.
+    // The next job loads its set again and counts it once.
     sets[1].bytes = 3 * gb;
-    registry.noteMediaBytes(testing.io, models[1], 0, 3 * gb);
-    try testing.expectEqual(@as(u64, 3 * gb), models[1].bytes_live);
-    try testing.expectEqual(@as(u64, 6 * gb), registry.releaseMediaSets(testing.io, null));
+    registry.noteMediaBytes(testing.io, models[1], 0, 4 * gb);
+    try testing.expectEqual(@as(u64, 4 * gb), models[1].bytes_live);
+    // A job that releases the other's set gains less than it keeps.
+    _ = sets[1].release();
+    registry.noteMediaBytes(testing.io, models[0], 8 * gb, 4 * gb);
+    try testing.expectEqual(@as(u64, 3 * gb), models[0].bytes_live);
+    try testing.expectEqual(@as(u64, 0), models[1].bytes_live);
+    try testing.expectEqual(@as(u64, 3 * gb), registry.releaseMediaSets(testing.io, null));
     for (models) |m| try testing.expectEqual(@as(u64, 0), m.bytes_live);
 }
 
