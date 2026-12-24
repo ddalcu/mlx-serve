@@ -11,6 +11,7 @@ const dsv41_mod = @import("../../../plugins/deepseek_v41/deepseek_v41.zig");
 const dflash_policy = @import("dflash/policy.zig");
 const intree = @import("../plugin/intree.zig");
 const modules = @import("../modules/call.zig");
+const mtp_lookup = @import("mtp_lookup.zig");
 const dspark = @import("dspark.zig");
 const Generator = @import("../generate/generator.zig").Generator;
 const DrafterStepResult = @import("drafter.zig").DrafterStepResult;
@@ -176,7 +177,7 @@ pub fn moduleGroupRound(gens: []const *Generator, allocs: []const std.mem.Alloca
         const t1 = gen.next_token_id;
         caps[k] = capAcceptedForTokenBudget(std.math.maxInt(u32), gen.completion_tokens, gen.max_tokens);
         const idx = try gen.mtpLookupIndex(allocs[k]);
-        const found = idx.matchBest(t1, @intCast(dsv41_mod.maxVerifyDrafts(mdl)));
+        const found = idx.copyAfter(t1, @intCast(dsv41_mod.maxVerifyDrafts(mdl)), mtp_lookup.STRONG_SUFFIX);
         const copy = dsparkCopyLen(found, gen.max_tokens -| gen.completion_tokens -| 1, mdl.ds_block);
         // A group with no row to spare verifies no stage draft: it drafts none.
         eligible[k] = copy == 0 and n < dflash_policy.MAX_GROUP_ROWS;
