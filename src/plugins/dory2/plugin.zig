@@ -291,7 +291,6 @@ const Model = struct {
     owned: Graph,
     owns_stream: bool,
     kernels: Kernels,
-    overlap_prefill: bool,
     cfg: config.Config,
     caps: abi.Caps,
     embedding: Linear,
@@ -306,8 +305,6 @@ const Model = struct {
 
     fn init(m: *Model, src: *const quant.Source) !void {
         const r = Reader{ .src = src, .owned = &m.owned, .quantized = m.cfg.quantized };
-        const gpu = @import("../../mlx/device.zig").device();
-        m.overlap_prefill = m.cfg.quantized and gpu.nax and gpu.dies == 2 and gpu.ram_bytes >= 128 << 30;
         try m.kernels.init(m.owned.s);
         m.embedding = try r.proj("model.embed_tokens", 3072, m.cfg.vocab, false);
         m.head = try r.proj("lm_head", 3072, m.cfg.vocab, false);
@@ -378,29 +375,6 @@ const Model = struct {
         const y = try l.apply(g, c);
         return r.owned.keep(if (plus_one) try g.addScalar(y, 1) else y);
     }
-    // Queue the graph and its convolution tails together. Limit the number of
-    // outstanding submissions even if the CPU gets far ahead of the GPU.
-    fn checkpoint(m: *const Model, run: *const base.Run, i: u32, depth: u32, h: A) !void {
-        const stride = run.eval_every;
-        if (!m.overlap_prefill or run.mode != .prefill or stride <= 1 or stride > 4 or i + 1 == depth)
-            return run.cadence(i, depth, h);
-        if ((i + 1) % stride != 0) return;
-        if ((i + 1) % (4 * stride) == 0) return run.cadence(i, depth, h);
-
-        var pending: [5]A = undefined;
-        pending[0] = h;
-        var n: usize = 1;
-        for (i + 1 - stride..i + 1) |layer| {
-            if (config.pattern[config.Config.physical(@intCast(layer), m.cfg.loops)] != 'l') continue;
-            const state = run.cache_ops.?.state(run.caches[0], @intCast(layer), .conv);
-            if (state.ctx != null) {
-                pending[n] = .{ .ctx = state.ctx };
-                n += 1;
-            }
-        }
-        try ops.asyncMany(pending[0..n]);
-    }
-
     fn block(m: *const Model, g: *Graph, run: *const base.Run, x: A, start: u32, end: u32) !A {
         var h = x;
         var ready: ?A = null;
@@ -430,7 +404,7 @@ const Model = struct {
                 h = try g.add(h, if (vec) |c| try step.mul(c.gate, y) else y);
             }
             if (i != start) g.drop(prev_h);
-            try m.checkpoint(run, i, outputDepth(m.cfg.depth(), run), h);
+            try run.cadence(i, outputDepth(m.cfg.depth(), run), h);
         }
         return h;
     }
