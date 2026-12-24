@@ -1527,7 +1527,7 @@ test "custom Metal kernels run on the Metal backend only" {
 }
 
 test "two Metal kernels under one name with different texts each run their own text" {
-    if (noGpuBackend() or virtualGpu()) return error.SkipZigTest;
+    if (!metalKernelsAvailable() or noGpuBackend() or virtualGpu()) return error.SkipZigTest;
     const s = gpuStream();
     const ins = [_][*:0]const u8{"x"};
     const outs = [_][*:0]const u8{"y"};

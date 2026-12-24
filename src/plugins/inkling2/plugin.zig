@@ -1744,6 +1744,7 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const m: *Loaded = @ptrCast(@alignCast(mp));
+    if (!abi.declaresMode(.{ .batches_decode = config.fusedOn() }, f.mode)) return abi.Verdict.refuse(.unsupported, "forward mode not declared");
     kernels.setHost(m.host);
     // The request's adapter (`--lora-module` alias, the engine stamps `Forward.adapter_id`): its
     // 1-based position on the layers' refs (0 = none), read once here. An unknown id refuses — it

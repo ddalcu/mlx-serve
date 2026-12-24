@@ -1235,7 +1235,7 @@ test "kernel contract qwen4_exp: the qsa_attn launches, chained over strided cac
 }
 
 test "kernel contract qwen4_exp: qsa_attn dense slots passes gates 1-4" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
     var set = kc.Set.init(a);
     defer set.deinit();
