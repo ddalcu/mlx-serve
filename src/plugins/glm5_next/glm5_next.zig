@@ -2350,6 +2350,7 @@ test "glm5 a deferred expand over R rows rebuilds the materialized stream and fe
 }
 
 test "hcRowsServes: a width the kernel's pairs cannot split stays on the composed path" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     const zeros: [16]u16 = @splat(0);

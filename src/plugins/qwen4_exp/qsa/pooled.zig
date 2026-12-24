@@ -341,7 +341,7 @@ fn qsaIdxRopeTestXfm(s: mlx.mlx_stream) Trunk {
 // Bar: the fused pooled-key kernel is bit-identical to the composed chain at every
 // block count, position, table scale and key dynamic range the indexer can hand it.
 test "qsa pooled keys: fused mean+norm+rope kernel is bit-identical to the composed chain" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var xfm = qsaIdxRopeTestXfm(s);
     var prng = std.Random.DefaultPrng.init(0x1D8_0BE5);
@@ -376,7 +376,7 @@ test "qsa pooled keys: fused mean+norm+rope kernel is bit-identical to the compo
 // Bar: a strided kb4 view (the live k_raw slice of the [S, (n+1)*128] indexer
 // projection, and the leftover+chunk concat) gives the same bits as a packed one.
 test "qsa pooled keys: fused kernel reads a strided raw-key view bit-identically" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var xfm = qsaIdxRopeTestXfm(s);
     var prng = std.Random.DefaultPrng.init(0x5171_DE);
@@ -396,7 +396,7 @@ test "qsa pooled keys: fused kernel reads a strided raw-key view bit-identically
 
 // Bar: shapes the kernel does not mirror decline (null) so the caller keeps the chain.
 test "qsa pooled keys: fused kernel declines non-bf16 weights and non-128 heads" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var xfm = qsaIdxRopeTestXfm(s);
     var prng = std.Random.DefaultPrng.init(0xDEC1);
@@ -462,7 +462,7 @@ test "qsa pooled keys: fused kernel matches order-sensitive sums at ratios 1..8,
     const rnd = prng.random();
     const norm_w = try testRandUniformBf16(rnd, &[_]c_int{128}, 0.25, 1.75, s);
     defer _ = mlx.mlx_array_free(norm_w);
-    for ([_]c_int{ 1, 2, 3, 4, 8 }) |ratio| {
+    if (mlx.metalKernelsAvailable()) for ([_]c_int{ 1, 2, 3, 4, 8 }) |ratio| {
         const kb4 = try qsaIdxCancelKeys(rnd, 9, ratio, s);
         defer _ = mlx.mlx_array_free(kb4);
         const bad = try qsaIdxRopeCase(&xfm, kb4, norm_w, 4096, null);
@@ -471,7 +471,7 @@ test "qsa pooled keys: fused kernel matches order-sensitive sums at ratios 1..8,
         const rk = try qsaIdxTestKeys(rnd, 1, 5, ratio, -3, 4, s);
         defer _ = mlx.mlx_array_free(rk);
         try std.testing.expectEqual(@as(usize, 0), try qsaIdxRopeCase(&xfm, rk, norm_w, 8192, null));
-    }
+    };
     for ([_]c_int{ 9, 16, 32 }) |ratio| {
         const kb4 = try qsaIdxCancelKeys(rnd, 3, ratio, s);
         defer _ = mlx.mlx_array_free(kb4);
@@ -492,7 +492,7 @@ test "qsa pooled keys: fused kernel matches order-sensitive sums at ratios 1..8,
 // Bar: the block count is a runtime input, so decode (1 block), verify (2) and a
 // prefill chunk (512) share ONE pipeline and stay bit-identical.
 test "qsa pooled keys: block counts 1, 2, 7, 512 share one fused pipeline" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var xfm = qsaIdxRopeTestXfm(s);
     var prng = std.Random.DefaultPrng.init(0x919E);

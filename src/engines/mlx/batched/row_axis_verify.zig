@@ -1036,6 +1036,8 @@ fn verifyRollbackEvalStorage(entry: *const KVCacheEntry) !void {
         if (value.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, value);
     }
     try mlx.check(mlx.mlx_eval(vec));
+    // As in the test above: an append donates only once the eval's own references are gone.
+    try mlx.check(mlx.mlx_synchronize(mlx.gpuStream()));
 }
 
 fn verifyRollbackStorageAddress(value: mlx.mlx_array) !usize {

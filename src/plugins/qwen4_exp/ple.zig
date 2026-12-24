@@ -1355,7 +1355,7 @@ pub fn expectPleHistoryEqual(want: *const SSMCacheEntry, got: *const SSMCacheEnt
 }
 
 test "qwen4 PLE gpu arm: prefill chunks and decode steps embed and advance history like the host gather" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest;
     var fx: PleArmFixture = undefined;
     try fx.init(null);
     defer fx.deinit();
@@ -1384,7 +1384,7 @@ test "qwen4 PLE gpu arm: prefill chunks and decode steps embed and advance histo
 }
 
 test "qwen4 PLE gpu arm: MTP rounds with partial accepts leave the host gather's history" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest;
     var fx: PleArmFixture = undefined;
     try fx.init(null);
     defer fx.deinit();
@@ -1448,7 +1448,7 @@ test "qwen4 PLE gpu arm: MTP rounds with partial accepts leave the host gather's
 }
 
 test "qwen4 PLE gpu arm: batched and serial forwards dispatch the kernel bit-equal to host gather" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var fx: PleArmFixture = undefined;
     try fx.init(null);
     defer fx.deinit();
@@ -1509,7 +1509,7 @@ test "qwen4 PLE gpu arm: batched and serial forwards dispatch the kernel bit-equ
 }
 
 test "qwen4 PLE gpu arm: deferred batched forward settles history and spec capture bit-equal to host gather" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var fx: PleArmFixture = undefined;
     try fx.init(null);
     defer fx.deinit();
@@ -1590,6 +1590,7 @@ test "qwen4 PLE gpu arm: with --no-ple-gpu the load wraps no table buffer and a 
     defer testing.allocator.free(got);
     try testing.expectEqual(d0, ple_gpu.dispatches);
 
+    if (!mlx.metalKernelsAvailable()) return;
     var on: PleArmFixture = undefined;
     try on.init(null);
     defer on.deinit();
@@ -1597,7 +1598,7 @@ test "qwen4 PLE gpu arm: with --no-ple-gpu the load wraps no table buffer and a 
 }
 
 test "qwen4 decode optimization: batched GPU PLE settles from known ids without an eval" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var fx: PleArmFixture = undefined;
     try fx.init(null);
     defer fx.deinit();

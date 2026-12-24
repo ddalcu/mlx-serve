@@ -779,7 +779,7 @@ test "kernel contract qwen4_exp: the f8_e4m3 fixture's host gather matches its f
 }
 
 test "kernel contract qwen4_exp: ple_gather f16-affine passes gates 1-4 at 4 and 6 bits and catches bf16-scale control" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = std.testing.allocator;
     var set = kc.Set.init(a);
     defer set.deinit();

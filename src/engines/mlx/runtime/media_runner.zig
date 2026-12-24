@@ -526,6 +526,8 @@ test "genYieldEnabled: off on CUDA, on elsewhere" {
 }
 
 test "runQueuedGen: a queued job runs at a prefill chunk boundary, once, and never nested" {
+    // On CUDA chat does not run beside a job, so there it stays queued.
+    const runs: usize = @intFromBool(genYieldEnabled(mlx.cudaAvailable()));
     const Fake = struct {
         var ran: usize = 0;
         fn run(_: *Scheduler, reqs: []*GenRequest) void {
@@ -556,11 +558,11 @@ test "runQueuedGen: a queued job runs at a prefill chunk boundary, once, and nev
 
     sch.boundary_depth = 0;
     runQueuedGen(&sch, Fake.run);
-    try testing.expectEqual(@as(usize, 1), Fake.ran);
-    try testing.expectEqual(@as(usize, 0), sch.gen_queue.items.len);
+    try testing.expectEqual(runs, Fake.ran);
+    try testing.expectEqual(1 - runs, sch.gen_queue.items.len);
 
     runQueuedGen(&sch, Fake.run);
-    try testing.expectEqual(@as(usize, 1), Fake.ran);
+    try testing.expectEqual(runs, Fake.ran);
 }
 
 test "runQueuedLive: a live job queued meanwhile waits, and never holds back the media job behind it" {

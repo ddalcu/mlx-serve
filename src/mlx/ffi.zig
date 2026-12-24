@@ -208,6 +208,12 @@ pub fn weightLoadOnGpu(cuda: bool, limited_um: bool, integrated: bool) bool {
     return cuda and (limited_um or integrated);
 }
 
+/// Whether loaded weights page out to host RAM, so a memory bill counts them apart from the GPU's buffers.
+/// Only CUDA managed memory pages; the GPU's own pool does not.
+pub fn weightsPage() bool {
+    return cudaAvailable() and !weightsInGpuPool();
+}
+
 var cuda_integrated_cache: ?bool = null;
 
 /// The default CUDA device shares the host's memory (DGX Spark, Jetson).
@@ -1521,7 +1527,7 @@ test "custom Metal kernels run on the Metal backend only" {
 }
 
 test "two Metal kernels under one name with different texts each run their own text" {
-    if (noGpuBackend() or virtualGpu()) return error.SkipZigTest;
+    if (!metalKernelsAvailable() or noGpuBackend() or virtualGpu()) return error.SkipZigTest;
     const s = gpuStream();
     const ins = [_][*:0]const u8{"x"};
     const outs = [_][*:0]const u8{"y"};

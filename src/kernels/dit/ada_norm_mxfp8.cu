@@ -1,7 +1,7 @@
-// w * LayerNorm(x) + b of f32 rows [L, K], straight to MXFP8. One row per block; a thread owns whole 32-column scales.
+// w * norm(x) + b of f32 or bf16 rows [L, K], straight to MXFP8: RMSNorm (eps RMS_ millionths) with RMS_, else LayerNorm (1e-6). One row per block; a thread owns whole 32-column scales.
 constexpr int B = K_ / 32, G = (B + 127) / 128;
 const int t = threadIdx.x;
-const auto* row = reinterpret_cast<const float4*>(x + (size_t)blockIdx.x * K_);
+const auto* row = x + (size_t)blockIdx.x * K_;
 __shared__ float part[4];
 auto total = [&](float a) {
 #pragma unroll
@@ -18,11 +18,11 @@ for (int g = 0; g < G; ++g)
 #pragma unroll
   for (int i = 0; i < 32; i += 4) {
     const int c = (g * 128 + t) * 8 + i / 4;
-    const float4 f = c < K_ / 4 ? row[c] : make_float4(0, 0, 0, 0);
+    const float4 f = c < K_ / 4 ? fp8g::load4(row + c * 4) : make_float4(0, 0, 0, 0);
     v[g][i] = f.x, v[g][i + 1] = f.y, v[g][i + 2] = f.z, v[g][i + 3] = f.w;
     sum += f.x + f.y + f.z + f.w;
   }
-const float mean = total(sum) / K_;
+const float mean = RMS_ ? 0.0f : total(sum) / K_;
 #pragma unroll
 for (int g = 0; g < G; ++g)
 #pragma unroll
@@ -30,7 +30,7 @@ for (int g = 0; g < G; ++g)
     v[g][i] -= mean;
     if (g * 128 + t < B) sq += v[g][i] * v[g][i];
   }
-const float inv = rsqrtf(total(sq) / K_ + 1e-6f);
+const float inv = rsqrtf(total(sq) / K_ + (RMS_ ? RMS_ * 1e-6f : 1e-6f));
 #pragma unroll
 for (int g = 0; g < G; ++g) {
   const int s = g * 128 + t;

@@ -604,16 +604,6 @@ pub fn modulated(g: *Graph, x: Array, scale: Array, shift: Array) !Array {
     return g.keep(try c.astype(try c.layerNorm(try c.astype(x, .float32), w, b, 1e-6), .bfloat16));
 }
 
-/// `modulated` as the FP8 rows a GEMM reads.
-fn modulatedFp8(g: *Graph, x: Array, scale: Array, shift: Array) !?gemm_fp8.Rows {
-    var c = g.scope();
-    defer c.deinit();
-    const row = [_]c_int{ops.shape(x)[2]};
-    const w = try c.reshape(try c.add(scale, try c.scalar(1.0, .float32)), &row);
-    const r = (try gemm_fp8.adaNorm(&c, x, w, try c.astype(try c.reshape(shift, &row), .float32))) orelse return null;
-    return .{ .q = try g.keep(r.q), .scales = try g.keep(r.scales) };
-}
-
 /// [1, seq, heads·hd] → [1, heads, seq, hd], RMS-normed over hd in f32, back to bf16.
 fn headsNormed(parent: *Graph, x: Array, seq: c_int, ctx: StepCtx, norm: Array) !Array {
     var g = parent.scope();
@@ -743,8 +733,8 @@ fn singleFp8(parent: *Graph, b: *const SingleBlock, x: Array, ctx: StepCtx) !?Ar
     var g = parent.scope();
     defer g.deinit();
     const m = ctx.ms;
-    const p = (try headsFp8(&g, (try modulatedFp8(&g, x, m[1], m[0])) orelse return null, wi, @splat(true), 0, ctx.nj, b.nq, b.nk, ctx)) orelse return null;
-    const at = (try gemm_fp8.quantizeHeads(&g, try g.sdpa(p.y[0], p.y[1], p.y[2], attnScale(ctx), .none), 0, ctx.nj)) orelse return null;
+    const p = (try headsFp8(&g, (try gemm_fp8.adaNorm(&g, x, .layer, m[1], m[0])) orelse return null, wi, @splat(true), 0, ctx.nj, b.nq, b.nk, ctx)) orelse return null;
+    const at = (try gemm_fp8.quantizeHeads(&g, try g.sdpa(p.y[0], p.y[1], p.y[2], attnScale(ctx), .none), null, 0, ctx.nj)) orelse return null;
     return try parent.keep((try residualFp8(&g, at, p.act, wo, x, m[2])) orelse return null);
 }
 
@@ -765,7 +755,7 @@ fn doubleFp8(parent: *Graph, b: *const DoubleBlock, x: Array, ctx: StepCtx) !?Ar
     var h: [3][2]Array = undefined;
     for (0..2) |i| {
         xs[i] = try g.sliceAxis(x, 1, span[i], span[i + 1]);
-        const r = (try modulatedFp8(&g, xs[i], mods[i][1], mods[i][0])) orelse return null;
+        const r = (try gemm_fp8.adaNorm(&g, xs[i], .layer, mods[i][1], mods[i][0])) orelse return null;
         const norms = if (i == 0) .{ b.naq, b.nak } else .{ b.nq, b.nk };
         for (&h, w[i][0..3], 0..) |*o, wt, j| {
             var part: [3]bool = @splat(false);
@@ -775,9 +765,9 @@ fn doubleFp8(parent: *Graph, b: *const DoubleBlock, x: Array, ctx: StepCtx) !?Ar
     }
     const at = try g.sdpa(try g.concat(&h[0], 2), try g.concat(&h[1], 2), try g.concat(&h[2], 2), attnScale(ctx), .none);
     for (&xs, 0..) |*o, i| {
-        const rows = (try gemm_fp8.quantizeHeads(&g, at, span[i], span[i + 1])) orelse return null;
+        const rows = (try gemm_fp8.quantizeHeads(&g, at, null, span[i], span[i + 1])) orelse return null;
         const x1 = (try residualFp8(&g, rows, null, w[i][3], o.*, mods[i][2])) orelse return null;
-        const p = (try gemm_fp8.swiglu(&g, (try modulatedFp8(&g, x1, mods[i][4], mods[i][3])) orelse return null, w[i][4])) orelse return null;
+        const p = (try gemm_fp8.glu(&g, (try gemm_fp8.adaNorm(&g, x1, .layer, mods[i][4], mods[i][3])) orelse return null, w[i][4], .silu)) orelse return null;
         o.* = (try residualFp8(&g, p, null, w[i][5], x1, mods[i][5])) orelse return null;
     }
     return try parent.keep(try g.concat(&xs, 1));
@@ -2346,16 +2336,17 @@ test "flux2: a CUDA FP8 block is no further from its bf16 self than the FP8 op c
     inline for (.{ "nq", "nk", "naq", "nak" }, 64..) |f, seed| @field(double, f) = try mk.norm(&g, seed);
     defer double.deinit();
 
-    const x_bf = try randn(&g, &.{ 1, nj, inner }, 70, .bfloat16, 1);
-    const x = try g.astype(x_bf, .float32);
+    const x = try randn(&g, &.{ 1, nj, inner }, 70, .float32, 1);
     const want = [2]Array{ try singleBlock(&g, &single, x, ctx), try doubleBlock(&g, &double, x, ctx) };
     try ops.evalMany(&want);
     inline for (.{ "qkv_mlp", "o" }) |f| try @field(single, f).toMxfp8(g.s);
     inline for (.{ "q", "k", "v", "o", "add_q", "add_k", "add_v", "add_o", "ff_in", "ff_out", "ffc_in", "ffc_out" }) |f| try @field(double, f).toMxfp8(g.s);
     const fused = [2]Array{ (try singleFp8(&g, &single, x, ctx)).?, (try doubleFp8(&g, &double, x, ctx)).? };
-    // A bf16 residual stream keeps the op chain.
-    try testing.expect(try singleFp8(&g, &single, x_bf, ctx) == null and try doubleFp8(&g, &double, x_bf, ctx) == null);
-    const chain = [2]Array{ try singleBlock(&g, &single, x_bf, ctx), try doubleBlock(&g, &double, x_bf, ctx) };
+    // A linear with a bias keeps the op chain.
+    single.o.add_bias = g.escape(try g.zeros(&.{inner}, .float32));
+    double.o.add_bias = g.escape(try g.zeros(&.{inner}, .float32));
+    try testing.expect(try singleFp8(&g, &single, x, ctx) == null and try doubleFp8(&g, &double, x, ctx) == null);
+    const chain = [2]Array{ try singleBlock(&g, &single, x, ctx), try doubleBlock(&g, &double, x, ctx) };
     for (want, fused, chain) |w, f, c| {
         const ours = try w8a8.agreement(f, w, g.s);
         const theirs = try w8a8.agreement(c, w, g.s);

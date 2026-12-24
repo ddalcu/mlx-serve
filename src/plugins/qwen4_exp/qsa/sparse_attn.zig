@@ -943,7 +943,7 @@ pub fn qsaAttnCacheFixture(
 test "qsa sparse attn: one fused dispatch equals the union gather at verify widths (affine-8 strided cache; dense served)" {
     // The bar is two bf16 ulps at the reference's own scale (an ulp is relative, so a constant
     // bar only works at one output scale), plus cosine against a wrong key set.
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = std.testing.allocator;
     const ratio: c_int = 4;
@@ -1047,7 +1047,7 @@ test "qsa sparse attn: one fused dispatch equals the union gather at verify widt
 test "qsa sparse attn: the split-K merge is invariant in the split count (1, 8, 64)" {
     // Splitting a row's key range and recombining the per-split online-softmax states must be
     // exact: a wrong merge would move the answer with NSPLIT. NSPLIT = 1 is the control.
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = std.testing.allocator;
     const ratio: c_int = 4;
@@ -1200,7 +1200,7 @@ test "qsa dispatch: a DENSE KV cache at a verify width takes the split-K verify 
 test "qsa sparse attn: gqa tile reuse is invariant — one kv head serving 12 q heads equals 12 serving one each" {
     // The kernel dequantizes each K/V element once per threadgroup and feeds it to all `gqa`
     // rows: gqa 12 (tile reuse) vs gqa 1 (12 identical kv heads) must agree exactly.
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = std.testing.allocator;
     const ratio: c_int = 4;
@@ -1255,7 +1255,7 @@ test "qsa sparse attn: gqa tile reuse is invariant — one kv head serving 12 q 
 
 test "qsa sparse attn: one fused dispatch replaces the arm's op chain (>= 100 ops over 12 layers)" {
     // A dispatch-count bar: twelve calls stand in for qwen4's twelve full-attention layers.
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = std.testing.allocator;
     const ratio: c_int = 4;
@@ -1309,7 +1309,7 @@ test "qsa sparse attn dense: bf16 cache views at decode and verify widths equal 
     // The dense arm must attend exactly the mask arm's key set (each row's own blocks + its own
     // causal tail) through any view the cache hands it: the cache's capacity-strided view, a
     // hand-built slice of a wider buffer, and a head slice with a non-zero data offset.
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = std.testing.allocator;
     const ratio: c_int = 4;
@@ -1409,7 +1409,7 @@ test "qsa sparse attn dense: bf16 cache views at decode and verify widths equal 
 }
 
 test "qsa sparse attn dense: S=1, S=16 and tiny block lists decline; a non-unit innermost stride is served exactly" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = std.testing.allocator;
     const ratio: c_int = 4;
@@ -1481,7 +1481,7 @@ test "qsa sparse attn dense: a last-axis slice with an unaligned data offset rea
     // 256-wide view whose strides look aligned but whose base is not 16-byte aligned. The
     // host cannot see the offset, so the kernel checks the bound pointer and falls back to
     // element loads. Lazy and evaluated views, K and V both offset.
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = std.testing.allocator;
     const ratio: c_int = 4;
@@ -1555,7 +1555,7 @@ test "qsa sparse attn dense: a last-axis slice with an unaligned data offset rea
 test "qsa sparse attn dense: one fused dispatch replaces the mask arm's op chain (12 layers, bf16 KV)" {
     // Today a dense cache at kv <= 32768 builds the [S, kv] mask once per forward and then runs
     // the split masked sdpa on every layer. Twelve calls stand in for the full-attention layers.
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = std.testing.allocator;
     const ratio: c_int = 4;
@@ -1620,7 +1620,7 @@ test "qsa sparse attn: the quantized kernel source is pinned" {
 }
 
 test "qsa sparse attn: the width gate, the kill switch and the quant preconditions all decline cleanly" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = std.testing.allocator;
     const ratio: c_int = 4;
@@ -1716,7 +1716,7 @@ test "qsa sparse attn: the width gate, the kill switch and the quant preconditio
 test "qsa sparse attn: the config key is kv- and kb-INDEPENDENT (one build per width)" {
     // Nothing in the config reads kv or kb (the kernel takes them at runtime), and kv grows
     // every decode round: same width, any kv, any kb => exactly one build.
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = std.testing.allocator;
     const ratio: c_int = 4;
@@ -1777,7 +1777,7 @@ test "qsa sparse attn: the config key is kv- and kb-INDEPENDENT (one build per w
 }
 
 test "qsa sparse attn: lazy transposed q_rope and strided blocks match contiguous reference" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const ta = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(0x5A12_1403);
@@ -1831,7 +1831,7 @@ test "qsa sparse attn: lazy transposed q_rope and strided blocks match contiguou
 }
 
 test "qsaSlotAttnWithPlace: scratch_active placed draft arm matches cache-append arm across 3 draft steps" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x1654_D4AF);
     const rnd = prng.random();

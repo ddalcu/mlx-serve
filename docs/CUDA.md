@@ -51,7 +51,7 @@ mlx-serve on NVIDIA GPUs: MLX's CUDA backend on Linux (x86_64 and aarch64) and W
   - Other devices stay on MLX's `qmm_sm80`.
   - `qmv_cuda` declines unless the weight is 4- or 8-bit affine, group 32/64/128, bf16/f16, and `k % 128 == 0`.
 - **Music DiT linears (ACE-Step, the YuE2 NAR, HeartMuLa's codec) run MXFP8 on sm_100 and later** (LOSSY, on by default, `--no-w8a8` off): `sdk/blocks/linear/mxfp8_cuda.zig` requantizes them at load, replacing the packed weights, and runs MLX's cuBLASLt `qqmm`.
-- **FLUX.2's block linears run MXFP8 there too** (same switch), on sm_120 and sm_121 through a GEMM of our own (`sdk/blocks/linear/gemm_mxfp8_cuda.zig`): the norm hands it FP8 rows, and it writes the heads, the SwiGLU rows or the residual sum itself, so no bf16 copy of a stream is made. The FP8 copy is about twice a 4-bit pack's bytes, so `config.fp8` keeps the pack where the copy leaves less than a quarter of the GPU's memory.
+- **The block linears of FLUX.2, Krea, Qwen-Image and MOSS-Image run MXFP8 there too** (same switch), on sm_120 and sm_121 through a GEMM of our own (`sdk/blocks/linear/gemm_mxfp8_cuda.zig`): the norm hands it FP8 rows, and it writes the heads, the gated activation's rows or the residual sum itself, so no bf16 copy of a stream is made. The FP8 copy is about twice a 4-bit pack's bytes, so `config.fp8` keeps the pack where the copy leaves less than a quarter of the GPU's memory.
 
 ## Memory
 
@@ -170,8 +170,7 @@ mlx-serve on NVIDIA GPUs: MLX's CUDA backend on Linux (x86_64 and aarch64) and W
 
 ## Tests
 
-- **The Metal-kernel tests fail on CUDA by design** (~150 names). Judge a change by its failure LIST against main's on the same box, never by the count.
-- **Two rollback tests flake inside the full suite** (`verify rollback permits in-place KV append…`, `offset rollback preserves dense affine growth…`): they share a buffer-identity check that the CUDA pool breaks depending on test order. Each passes alone.
+- **A Metal-kernel test skips on CUDA** (`!mlx.metalKernelsAvailable()` in its guard). Judge a change by its failure LIST against main's on the same box, never by the count.
 
 ## Gotchas
 
@@ -224,6 +223,13 @@ Defect: on a GB10 the Flash Next server took 100 s to report healthy against 64 
 Cause: MLX writes its own JIT kernels to the disk kernel cache but never a `cuda_kernel` (`use_disk_cache = false`), so NVRTC compiled each of ours again in every process, about a second apiece; the hc read also took its row count as a template, one more compile per width.
 Fix: `mlx-cuda-custom-kernel-disk-cache.patch` writes them to the cache (the module name hashes the generated source; the directory is keyed by the MLX stamp), and the hc read takes its row count from the input's shape. A second start: warmup 1.3 s, verify warmup 1.6 s, healthy after 58 s.
 Guard: `a custom CUDA kernel is written to MLX's kernel cache, so the next process loads it instead of compiling it`.
+
+### Every new prompt length compiled another SwiGLU kernel
+
+Defect: on a GB10 the first request of each prompt length took 0.7 s (a 530-token decision) to 1.5 s (a 35B chat model) longer than the next one.
+Cause: `swiglu.cu` took its element count as a template argument, so NVRTC compiled one module per token count.
+Fix: the last block reads the count from the input's shape, as `swiglu_joined.cu` does.
+Guard: `tests/test_cuda_swiglu.sh` (many counts, one module per dtype).
 
 ### Every weight on a DGX Spark read at two thirds of the bandwidth
 

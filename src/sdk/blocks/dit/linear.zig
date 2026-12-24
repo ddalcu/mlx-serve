@@ -5,6 +5,7 @@
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
 const ops = @import("../../../mlx/ops.zig");
+const mxfp8 = @import("../linear/mxfp8_cuda.zig");
 
 const Graph = ops.Graph;
 const Array = ops.Array;
@@ -17,11 +18,15 @@ pub const Linear = struct {
     bias: ?Array = null,
     bits: u32 = 0,
     group_size: u32 = 0,
+    /// The MXFP8 copy that replaces the weight on CUDA; its owner is whoever converted it.
+    mx8: ?mxfp8.Weight = null,
 
     pub fn forward(self: *const Linear, parent: *Graph, x: Array) !Array {
         var g = parent.scope();
         defer g.deinit();
-        const y = if (self.scales) |sca|
+        const y = if (self.mx8) |*q|
+            try g.adopt(try mxfp8.forward(x, q, g.s))
+        else if (self.scales) |sca|
             try g.qmm(x, self.w, sca, self.biases, @intCast(self.group_size), @intCast(self.bits))
         else
             try g.matmul(x, try g.transpose(self.w, &.{ 1, 0 }));

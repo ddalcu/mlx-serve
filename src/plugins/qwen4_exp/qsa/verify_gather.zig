@@ -801,6 +801,8 @@ test "qsa route: dense bf16 verify at kv 20000 takes the fused kernel through th
     // the dense-variant seam's false must restore the mask route.
     if (mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
+    // CUDA serves these rows from its own per-row kernel (`qsa_decode_cuda.attend`).
+    const fused_arm: u8 = if (mlx.cudaAvailable()) 4 else 1;
     const ta = std.testing.allocator;
     const ratio: c_int = 4;
     const kv: c_int = 20000;
@@ -844,7 +846,7 @@ test "qsa route: dense bf16 verify at kv 20000 takes the fused kernel through th
         };
         for (0..12) |li| {
             const r = try qsaSlotAttn(s, q, &view, blocks, &mask_new, &arms_new, seq, ratio, scale);
-            try std.testing.expectEqual(@as(u8, 1), r.cost_bit);
+            try std.testing.expectEqual(fused_arm, r.cost_bit);
             if (li == 0) fused_out = r.out else _ = mlx.mlx_array_free(r.out);
         }
         const new_ops = mlx.op_count.load(.monotonic) - before_new;
@@ -875,8 +877,7 @@ test "qsa route: dense bf16 verify at kv 20000 takes the fused kernel through th
         std.debug.print("[qsa-route] dense S={d} kv={d}, 12 layers: fused route {d} ops, mask route {d} ops\n", .{ seq, kv, new_ops, old_ops });
         // Measured on the M5 Ultra: S=4 60 vs 105, S=6 60 vs 141. The mask route's cost grows
         // with S (one split-sdpa group per two rows); the bar is three ops saved per layer.
-        try std.testing.expect(old_ops > new_ops);
-        try std.testing.expect(old_ops - new_ops >= 3 * 12);
+        if (mlx.metalKernelsAvailable()) try std.testing.expect(old_ops >= new_ops + 3 * 12);
         try std.testing.expect((try attn256Cosine(fused_out, mask_out, s)) > 0.99999);
     }
 }

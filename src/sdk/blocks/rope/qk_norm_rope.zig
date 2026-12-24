@@ -664,6 +664,7 @@ fn qkComposedRef(
 }
 
 test "qk norm rope fused: bit-identical at the qwen geometry (rd=32, strided post-split q)" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     qk_fused_override = true;
     defer qk_fused_override = null;
@@ -729,6 +730,7 @@ test "qk norm rope fused: bit-identical at the qwen geometry (rd=32, strided pos
 }
 
 test "qk norm rope fused hd-256: bit-identical at qwen 24q/4kv rd=64, S 1..16 incl. strided q, bf16 and f16" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     qk_fused_override = true;
     defer qk_fused_override = null;
@@ -795,6 +797,7 @@ test "qk norm rope fused hd-256: bit-identical at qwen 24q/4kv rd=64, S 1..16 in
 }
 
 test "qk norm rope fused hd-256 with v rows: bit-identical at gemma 8q/2kv, rd 256 and 64, scaled rope" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     qk_fused_override = true;
     defer qk_fused_override = null;
@@ -858,6 +861,7 @@ test "qk norm rope fused hd-256 with v rows: bit-identical at gemma 8q/2kv, rd 2
 }
 
 test "qk norm rope fused: bit-identical to the composed chain (sliding, rd=128)" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     qk_fused_override = true;
     defer qk_fused_override = null;
@@ -902,6 +906,7 @@ test "qk norm rope fused: bit-identical to the composed chain (sliding, rd=128)"
 }
 
 test "qk norm rope fused: rd=0 is the per-head norm alone, bit-identical to rms_norm + transpose (Flint's NoPE layers, 32q/4kv)" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     qk_fused_override = true;
     defer qk_fused_override = null;
@@ -939,6 +944,7 @@ test "qk norm rope fused: rd=0 is the per-head norm alone, bit-identical to rms_
 }
 
 test "qk norm rope fused: bit-identical incl. YaRN freqs + mscale (rd=64)" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     qk_fused_override = true;
     defer qk_fused_override = null;
@@ -1047,7 +1053,7 @@ test "ropeAngleRows hands back every array it builds, success path included" {
 }
 
 test "qk norm rope fused hd-128 wide: bit-identical at qwen3 32q/8kv, rd 32/64/128, S 1..32" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     qk_fused_override = true;
     defer qk_fused_override = null;
@@ -1103,7 +1109,7 @@ test "qk norm rope fused hd-128 wide: bit-identical at qwen3 32q/8kv, rd 32/64/1
 }
 
 test "qk norm rope fused hd-256 batched: B=1,4,16,64 S=1,2,4 heterogeneous offsets, mscale 1.0 and 1.12" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     qk_fused_override = true;
     defer qk_fused_override = null;
@@ -1247,7 +1253,7 @@ test "qk norm rope fused hd-256 batched: B=1,4,16,64 S=1,2,4 heterogeneous offse
 }
 
 test "qk norm rope fused hd-256 batched with v rows: B=4 S=2 bit-identical on q, k, v" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     qk_fused_override = true;
     defer qk_fused_override = null;

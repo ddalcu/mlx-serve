@@ -116,6 +116,8 @@ test "configure: the n-gram gather follows the launch choice both ways and defau
     try testing.expectEqual(host.PleGpuChoice.auto, (host.Flags{}).ple_gpu);
     const was = ple_gpu_mod.pleGpu().mode;
     defer ple_gpu_mod.pleGpu().mode = was;
+    const cli = generate_mod.prefillCli().*;
+    defer generate_mod.prefillCli().* = cli; // `apply` writes CUDA's chunk cap into it
     ple_gpu_mod.pleGpu().mode = .off;
     apply(&host.Flags{});
     try testing.expectEqual(ple_gpu_mod.Mode.auto, ple_gpu_mod.pleGpu().mode);

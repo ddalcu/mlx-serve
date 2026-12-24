@@ -90,6 +90,7 @@ pub fn fusedGatedConvStep(s: mlx.mlx_stream, proj: mlx.mlx_array, state: mlx.mlx
 // ── tests ──
 
 test "fused gated conv step is bit-identical to multiply -> concat -> conv1d -> multiply" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const allocator = testing.allocator;
     var prng = std.Random.DefaultPrng.init(0xC0AF);

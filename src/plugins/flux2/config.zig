@@ -55,11 +55,8 @@ pub fn caps(dir: *const abi.PackDir, out: *abi.MediaCaps) callconv(.c) void {
     };
 }
 
-/// Whether the DiT's block linears load as MXFP8 copies, about twice a 4-bit pack's bytes: only where they leave a
-/// quarter of the GPU's memory to the forward, so a 16 GB card keeps the 9B packed.
-pub fn fp8(dir: *const abi.PackDir, m: *const abi.Machine) bool {
-    return m.takesMxfp8() and pack_bytes.residentMxfp8(dir) <= m.gpu_working_set / 4 * 3;
-}
+/// Whether the DiT's block linears load as MXFP8 copies.
+pub const fp8 = pack_bytes.fitsMxfp8;
 
 /// Everything stays resident (the text encoder too, except in low-memory mode); the DiT at its int8 copy under
 /// `--w8a8`, at its MXFP8 one where `fp8` says so.

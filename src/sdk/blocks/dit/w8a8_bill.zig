@@ -39,8 +39,12 @@ pub const Copy = enum {
 /// Qwen-Image and MageFlow `transformer_blocks.N.img_mlp...`, H3 `blocks.N.mlp.fc1` and its token
 /// refiner, FLUX.2 `transformer_blocks.N.ff.linear_in` and `single_transformer_blocks.N.attn.to_out`,
 /// LTX `transformer.transformer_blocks.N.audio_attn1.to_q`, HeartMuLa `flow_matching.estimator.transformer_blocks.N.attn.q_proj`);
-/// modulation, embedders and Krea's text-fusion stack stay packed.
+/// modulation, embedders and Krea's text-fusion stack stay packed. MOSS-Image's `layers.N.proj.q` convert to MXFP8 only.
 pub fn converted(name: []const u8) bool {
+    if (std.mem.startsWith(u8, name, "layers.")) {
+        const at = std.mem.indexOfScalarPos(u8, name, "layers.".len, '.') orelse return false;
+        return std.mem.startsWith(u8, name[at..], ".proj.");
+    }
     if (std.mem.startsWith(u8, name, "model.layers.")) {
         return std.mem.indexOf(u8, name, ".nar_self_attn.") != null or std.mem.indexOf(u8, name, ".nar_mlp.") != null;
     }
