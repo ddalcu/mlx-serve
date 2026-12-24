@@ -31,6 +31,10 @@ const testing = @import("../../engines/mlx/kv/cache.zig").testing;
 const glp = @import("glp.zig");
 const SSMCacheEntry = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntry;
 const CheckpointSink = @import("../../sdk/kv/cache_ops.zig").CheckpointSink;
+const MoeMlpWeights = @import("../../sdk/blocks/moe/weights.zig").MoeMlpWeights;
+const moe_block = @import("../../sdk/bases/blocks/moe.zig");
+const QuantParams = @import("../../sdk/quant/params.zig").QuantParams;
+const routed_weights = @import("../../sdk/weights/routed.zig");
 const SSMCacheEntrySnapshot = @import("../../engines/mlx/ssm/entry.zig").SSMCacheEntrySnapshot;
 const ssmSnapshotDeinit = @import("../../engines/mlx/ssm/entry.zig").ssmSnapshotDeinit;
 const snapshotSsmLayer = @import("../../engines/mlx/ssm/checkpoint.zig").snapshotSsmLayer;
@@ -795,6 +799,7 @@ const LayerPassOpts = struct {
     entries: []SSMCacheEntry,
     is_prefill: bool,
     layer_major: bool = false,
+    prefetch_group0: bool = false,
     eval_cadence: u32,
     super_start: u64 = 0,
     super_len: u64 = 0,
@@ -810,6 +815,20 @@ const LayerPassOpts = struct {
     pre2_mixed: []mlx.mlx_array,
     pre2_inj: []mlx.mlx_array,
 };
+
+/// Prefetch group 0 (`0..min(max_call_experts, num_experts)`) for streamed MoE layers ahead of attention.
+/// Returns the `Routed` handle when a prefetch was queued so the caller settles it on early error.
+fn prefetchGroup0(self: *const Trunk, mw: *const MoeMlpWeights, num_experts: usize) !?routed_weights.Routed {
+    if (!self.hasStreamedExperts()) return null;
+    const sm = (try self.streamedMoeOf(mw)) orelse return null;
+    const st = sm.streamed orelse return null;
+    const pf = st.routed.prefetch_fn orelse return null;
+    const k0: usize = @min(routed_weights.max_call_experts, num_experts);
+    var g0: [routed_weights.max_call_experts]u16 = undefined;
+    for (0..k0) |ei| g0[ei] = @intCast(ei);
+    try pf(st.routed.ctx, st.layer, g0[0..k0]).get();
+    return st.routed;
+}
 
 /// Single shared layer loop for both chunked (`nc == 1`) and layer-major multi-chunk (`nc >= 1`) forwards.
 /// Stateful ops (`PLE`, `GDN`, `QSA`) execute sequentially per chunk; the stateless MLP runs once per layer across
@@ -838,6 +857,13 @@ fn runQwen4LayerPass(
         const li: u32 = @intCast(layer_idx);
         const lw = &ml[layer_idx];
         const entry = &opts.entries[layer_idx];
+
+        // Overlap group 0 (`0..min(max_call_experts, num_experts)`) SSD reads with PLE/GDN/QSA attention.
+        var prefetched_routed: ?routed_weights.Routed = null;
+        errdefer if (prefetched_routed) |sr| sr.settle() catch {};
+        if (multi and opts.prefetch_group0 and lw.mlp == .moe) {
+            prefetched_routed = try prefetchGroup0(self, &lw.mlp.moe, cfg.num_experts);
+        }
 
         for (0..nc) |ci| {
             const len_c = lens[ci];
@@ -925,6 +951,7 @@ fn runQwen4LayerPass(
         defer _ = mlx.mlx_array_free(all_mlp);
         // Materialize and settle streamed slot reads immediately so the next layer's fetch cannot overwrite lazy views.
         if (multi and self.hasStreamedExperts()) try self.evalAndSettleStreamed(&.{all_mlp});
+        prefetched_routed = null;
         if (opts.prof) |pr| try pr.lap(all_mlp, .mlp);
         if (!multi and layer_idx == 0) if (Trunk.qwen4_trace) |tr| {
             Qwen4Trace.set(&tr.mixed_mlp, opts.pre2_mixed[0]);
@@ -1001,6 +1028,9 @@ const LAYER_MAJOR_SUPER_BUDGET: u64 = 2 * 1024 * 1024 * 1024;
 /// Rows fed to `hcReadPending` + `lmHeadProject` for a last-row prompt, matching `kda_hybrid.head_tail_rows` so the
 /// quantized head takes its prompt (`qmm`) kernel rather than single-row `qmv`.
 const LAYER_MAJOR_HEAD_TAIL_ROWS: c_int = 32;
+/// Minimum super-chunk width to prefetch group 0 (`0..max_call_experts`) ahead of PLE/GDN/QSA: wide chunks touch
+/// nearly every expert so the prefetched group matches `sortedGroups`' first fetch directly.
+const LAYER_MAJOR_PREFETCH_MIN_TOKS: u64 = 4096;
 
 /// Layer-major multi-chunk prefill for streamed MoE prompts: runs each layer across all chunks in a super-chunk
 /// before advancing to the next layer. PLE, GDN, and QSA attention execute sequentially per chunk (preserving exact
@@ -1215,6 +1245,7 @@ pub fn forwardQwen4LayerMajor(
             .entries = entries,
             .is_prefill = true,
             .layer_major = true,
+            .prefetch_group0 = !use_f32 and super_len >= LAYER_MAJOR_PREFETCH_MIN_TOKS,
             .eval_cadence = eval_cadence,
             .super_start = super_start,
             .super_len = super_len,
@@ -3103,4 +3134,79 @@ test "qwen4 prefill submits intermediate checkpoints but waits at the last layer
     try std.testing.expectEqual(CadenceAction.wait, prefillCheckpoint(4096, 4, 40, 4, false));
     try std.testing.expectEqual(CadenceAction.wait, prefillCheckpoint(4096, 39, 39, 4, true));
     try std.testing.expectEqual(CadenceAction.submit, prefillCheckpoint(4096, 4, 40, 4, true));
+}
+
+test "qwen4 layer-major: group-0 prefetch caps IDs, skips depth-1/resident trunks, and propagates errors" {
+    // Bar: prefetchGroup0 queues 0..min(max_call_experts, num_experts) only when streamed and prefetch-capable, returning the handle to settle on error.
+    const Mock = struct {
+        calls: usize = 0,
+        last_layer: u32 = 0,
+        last_ids: [routed_weights.max_call_experts]u16 = undefined,
+        last_len: usize = 0,
+        fail: bool = false,
+        fn fetch(_: *anyopaque, _: u32, _: []const u16, _: []const f32) routed_weights.Ret(routed_weights.Fetched) {
+            return routed_weights.Ret(routed_weights.Fetched).of(error.UnexpectedFetch);
+        }
+        fn settle(_: *anyopaque) routed_weights.Ret(void) {
+            return routed_weights.Ret(void).of({});
+        }
+        fn prefetch(ctx: *anyopaque, layer: u32, ids: []const u16) routed_weights.Ret(void) {
+            const m: *@This() = @ptrCast(@alignCast(ctx));
+            m.calls += 1;
+            m.last_layer = layer;
+            m.last_len = ids.len;
+            @memcpy(m.last_ids[0..ids.len], ids);
+            if (m.fail) return routed_weights.Ret(void).of(error.PrefetchFailed);
+            return routed_weights.Ret(void).of({});
+        }
+    };
+    var mock: Mock = .{};
+    const none: mlx.mlx_array = .{ .ctx = null };
+    const qp: QuantParams = .{ .bits = 4, .group_size = 64 };
+    var slots: [1]?moe_block.Moe.Weights = .{.{
+        .router = .{},
+        .route = .softmax,
+        .gate = .{ .w = none, .qp = qp },
+        .up = .{ .w = none, .qp = qp },
+        .down = .{ .w = none, .qp = qp },
+        .top_k = 2,
+        .experts = 256,
+        .streamed = .{
+            .routed = .{ .ctx = &mock, .math = .{ .trunk = Mock.fetch }, .settle_fn = Mock.settle, .prefetch_fn = Mock.prefetch },
+            .layer = 7,
+        },
+    }};
+    var t: Trunk = undefined;
+    t.outside = null;
+    t.streamed_moes = &slots;
+    t.streamed_routed = slots[0].?.streamed.?.routed;
+    var mw = std.mem.zeroes(MoeMlpWeights);
+    mw.streamed_layer = 0;
+
+    // num_experts > max_call_experts caps at max_call_experts and returns the handle for errdefer cleanup.
+    try std.testing.expect((try prefetchGroup0(&t, &mw, 256)) != null);
+    try std.testing.expectEqual(@as(usize, 1), mock.calls);
+    try std.testing.expectEqual(@as(u32, 7), mock.last_layer);
+    try std.testing.expectEqual(routed_weights.max_call_experts, mock.last_len);
+    for (0..routed_weights.max_call_experts) |i| try std.testing.expectEqual(@as(u16, @intCast(i)), mock.last_ids[i]);
+
+    // num_experts < max_call_experts prefetches only 0..num_experts-1.
+    try std.testing.expect((try prefetchGroup0(&t, &mw, 8)) != null);
+    try std.testing.expectEqual(@as(usize, 8), mock.last_len);
+    try std.testing.expectEqual(@as(u16, 7), mock.last_ids[7]);
+
+    // Failure propagates cleanly without returning a handle.
+    mock.fail = true;
+    try std.testing.expectError(error.EngineFailed, prefetchGroup0(&t, &mw, 8));
+    mock.fail = false;
+
+    // Depth-1 backend (no prefetch_fn) and resident trunks return null without calling prefetch.
+    const calls_before = mock.calls;
+    const saved_pf = slots[0].?.streamed.?.routed.prefetch_fn;
+    slots[0].?.streamed.?.routed.prefetch_fn = null;
+    try std.testing.expect((try prefetchGroup0(&t, &mw, 256)) == null);
+    slots[0].?.streamed.?.routed.prefetch_fn = saved_pf;
+    t.streamed_moes = &.{};
+    try std.testing.expect((try prefetchGroup0(&t, &mw, 256)) == null);
+    try std.testing.expectEqual(calls_before, mock.calls);
 }
