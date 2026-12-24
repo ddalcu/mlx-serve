@@ -3079,7 +3079,11 @@ pub const TensorWorker = struct {
                 if (m[0] == OP_PLUGIN_TP_SELECT) {
                     self.selected = gen;
                 } else {
-                    if (self.selected == gen) self.selected = 0;
+                    // A late release of an older request leaves the running one's head history alone.
+                    if (self.selected == gen) {
+                        self.selected = 0;
+                        if (self.head) |h| try h.reset();
+                    }
                     if (self.states.fetchRemove(gen)) |e| {
                         var st = e.value;
                         self.drop(gen, &st);

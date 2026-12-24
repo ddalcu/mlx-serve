@@ -7,6 +7,7 @@ const abi = @import("../../../abi/plugin.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const dist = @import("../cluster/distributed.zig");
 const tensor_head = @import("../cluster/tensor_head.zig");
+const tensor_prefix = @import("../cluster/tensor_prefix.zig");
 const wire = @import("../../../sdk/util/wire.zig");
 const parity = @import("../../../sdk/testing/parity.zig");
 const MockGroup = @import("../../../sdk/bases/tp_test.zig").MockGroup;
@@ -40,6 +41,8 @@ const Cluster = struct {
     dir: []const u8,
     /// The pack has an MTP head and every rank loads its part of it.
     heads: bool,
+    /// Every rank keeps prompts for later requests.
+    prompts: bool = false,
     s: mlx.mlx_stream,
     gpu: bool,
     n: u32,
@@ -50,6 +53,8 @@ const Cluster = struct {
     /// Rank zero's messages to every worker. `MockGroup` runs one rank at a time, so no worker outruns them.
     steps: std.ArrayList(Step),
     failure: ?anyerror,
+    /// Each worker's answer to the last prompt cache message.
+    acks: [max_ranks]wire.Msg,
     /// Rows a worker's head history held at the end of the last run.
     head_rows: usize,
 
@@ -65,6 +70,7 @@ const Cluster = struct {
         const dir = try self.tmp.dir.realPathFileAlloc(testing.io, ".", a);
         self.dir = dir;
         self.heads = heads;
+        self.prompts = false;
         self.s = stream(gpu);
         self.gpu = gpu;
         self.n = n;
@@ -106,6 +112,22 @@ const Cluster = struct {
         if (dst == 1) self.steps.items[self.steps.items.len - 1].body = try self.arena.allocator().dupe(i32, mlx.mlx_array_data_int32(x).?[0..mlx.mlx_array_size(x)]);
     }
 
+    fn recv(ctx: *const anyopaque, src: u32) !wire.Msg {
+        const self: *Cluster = @ptrCast(@alignCast(@constCast(ctx)));
+        if (src == 1) try self.meet(0);
+        return self.acks[src];
+    }
+
+    /// Returns once every worker has answered the last prompt cache message.
+    fn meet(self: *Cluster, rank: u32) !void {
+        const x = mlx.mlx_array_new_float(0);
+        defer _ = mlx.mlx_array_free(x);
+        const ops = self.group.distOps(rank);
+        var out: abi.Array = .{};
+        if (!ops.all_sum(ops.ctx, .{ .ctx = x.ctx }, &out).isOk()) return error.DistPeerGone;
+        _ = mlx.mlx_array_free(.{ .ctx = out.ctx });
+    }
+
     fn worker(self: *Cluster, rank: u32) void {
         if (!self.group.enter(rank)) return;
         defer self.group.leave(rank);
@@ -127,6 +149,9 @@ const Cluster = struct {
         var h = try tensor_head.Worker.load(testing.io, testing.allocator, r.xfm.plugin.?, &r.cfg.plugin.?.parsed, self.dir, m.s);
         defer if (h) |*x| x.deinit();
         if ((h != null) != self.heads) return error.TestUnexpectedHead;
+        r.xfm.plugin.?.host_prefix.?.s = m.s;
+        var prefix: tensor_prefix.Worker = .{ .allocator = testing.allocator, .xfm = &r.xfm };
+        defer prefix.deinit();
         var w: dist.TensorWorker = .{
             .allocator = testing.allocator,
             .config = &r.cfg,
@@ -134,11 +159,18 @@ const Cluster = struct {
             .s = m.s,
             .base = .{ .kv = &r.xfm.cache, .ssm = r.xfm.ssm_entries orelse &.{} },
             .limit = 0,
+            .prefix = if (self.prompts) &prefix else null,
             .head = if (h) |*x| x else null,
         };
         defer w.deinit();
         var at: usize = 0;
-        while (self.steps.items[at].msg[0] != wire.OP_RELEASE) : (at += 1) try w.handle(self.steps.items[at].msg, self.steps.items[at].body);
+        while (self.steps.items[at].msg[0] != wire.OP_RELEASE) : (at += 1) {
+            const st = self.steps.items[at];
+            if (st.msg[0] == dist.OP_PLUGIN_PREFIX) {
+                self.acks[rank] = try prefix.accept(&w, st.msg, st.body, std.math.maxInt(u64));
+                try self.meet(rank);
+            } else try w.handle(st.msg, st.body);
+        }
         if (h) |*x| _ = @atomicRmw(usize, &self.head_rows, .Max, x.ref.kv.seqLen(0), .monotonic);
     }
 
@@ -155,7 +187,8 @@ const Cluster = struct {
             .split = null,
             .ready = true,
             .head_steps = self.heads,
-            .split_link = .{ .ctx = self, .rank = 0, .size = self.n, .vt = &.{ .send_op = send, .send_now = put, .recv_op = undefined, .recv_now = undefined } },
+            .mirror_prefix = self.prompts,
+            .split_link = .{ .ctx = self, .rank = 0, .size = self.n, .vt = &.{ .send_op = send, .send_now = put, .recv_op = recv, .recv_now = undefined } },
         };
         const xfm = &self.ranks[0].xfm;
         if (self.n == 1) return ctx.play(xfm);
@@ -439,6 +472,9 @@ const MtpGreedy = struct {
 
     a: std.mem.Allocator,
     dir: []const u8,
+    prompt: []const u32 = &Greedy.prompt,
+    /// The chat this request is a turn of.
+    chat: ?*Chat = null,
     mtp: bool = true,
     gap: Gap = .none,
     /// Drafts built at a round's end take the pending history with them. Without them a gap finds it pending.
@@ -459,8 +495,11 @@ const MtpGreedy = struct {
         var live: Live = undefined;
         try live.open(xfm);
         defer live.close();
+        const from = if (self.chat) |c| try c.start(self.a, &live, self.prompt) else 0;
         var tok: @import("../../../sdk/tokenizer/tokenizer.zig").Tokenizer = undefined; // only token ids enter the generator
-        var gen = try Generator.initWithOptions(testing.io, self.a, xfm, &tok, &Greedy.prompt, @intCast(self.out.len), .{ .temperature = 0 }, &.{}, .{
+        var gen = try Generator.initWithOptions(testing.io, self.a, xfm, &tok, self.prompt[from..], @intCast(self.out.len), .{ .temperature = 0 }, &.{}, .{
+            .ssm_checkpoint_stride = if (self.chat != null) 4096 else 0,
+            .ssm_checkpoint_pos_offset = from,
             .ctx = live.ctx,
             .mtp_enabled = self.mtp,
             .mtp = if (h) |x| .{ .plugin = x } else null,
@@ -468,6 +507,8 @@ const MtpGreedy = struct {
             .mtp_depth = 3,
         });
         defer gen.deinit(self.a);
+        // An older request's release can arrive this late.
+        if (self.chat != null) if (xfm.plugin.?.dist_peer) |p| dist.broadcastPluginTpFree(p, live.ctx.plugin_slot + 100);
         trace.mtp_predraft_override = self.early;
         defer trace.mtp_predraft_override = null;
         var n: usize = 0;
@@ -494,6 +535,7 @@ const MtpGreedy = struct {
             if (gap != self.gap) self.resumed += r.accepted_tokens;
         }
         try testing.expectEqual(self.out.len, n);
+        if (self.chat) |c| try c.keep(&live, self.prompt);
     }
 };
 
@@ -550,6 +592,60 @@ fn mtpGreedy(comptime format: plugin.FixtureFormat, gpu: bool) !void {
         try testing.expectEqual(0, c.head_rows);
     }
 }
+
+/// The state of a chat's last prompt, where its next turn starts: kept on every rank of a group, read again on one Mac.
+const Chat = struct {
+    n: usize = 0,
+    id: u64 = 0,
+    snap: abi.Handle = null,
+
+    /// The rows of `prompt` that `live` then holds.
+    fn start(c: *const Chat, a: std.mem.Allocator, live: *Live, prompt: []const u32) !usize {
+        const b = live.xfm.plugin.?;
+        const peer = b.dist_peer orelse {
+            if (c.n != 0) _ = try live.forward(a, prompt[0..c.n], false);
+            return c.n;
+        };
+        const slot = settle.slotId(b, &live.ctx);
+        try driver.bindHostPrefix(live.xfm, &live.ctx);
+        if (c.n != 0) try testing.expect(driver.auxRestoreAt(live.xfm, slot, c.snap, c.n).isOk() and tensor_prefix.restore(peer, slot, c.id, c.n));
+        try testing.expect(driver.auxBeginPrompt(live.xfm, slot, prompt, null, c.n, true).isOk() and try tensor_prefix.begin(peer, slot, prompt, c.n, true));
+        live.pos = c.n;
+        return c.n;
+    }
+
+    fn keep(c: *Chat, live: *Live, prompt: []const u32) !void {
+        c.n = prompt.len - 31; // where the generator cuts a recurrent model's prompt
+        const peer = live.xfm.plugin.?.dist_peer orelse return;
+        driver.auxFree(live.xfm, c.snap);
+        c.snap = driver.auxSnapshot(live.xfm, live.ctx.plugin_slot);
+        var info: abi.AuxSnapshotInfo = .{};
+        try testing.expect(driver.auxDescribe(live.xfm, c.snap, &info).isOk() and info.n == c.n);
+        var bytes = driver.auxBytes(live.xfm, c.snap);
+        c.id = (try tensor_prefix.store(peer, live.ctx.plugin_slot, c.n, info.prefix_key, &bytes)) orelse return error.TestPromptNotKept;
+    }
+};
+
+/// Two chats take turns on the same workers. The last turn of each repeats the one before without the head.
+const Chats = struct {
+    chats: [2]Chat = .{ .{}, .{} },
+    turns: [8]MtpGreedy = undefined,
+
+    fn run(self: *Chats, c: *Cluster) !void {
+        const a = c.arena.allocator();
+        for (&self.turns, [_]usize{ 50, 50, 70, 50, 90, 60, 90, 60 }, 0..) |*t, len, i| {
+            const prompt = try a.alloc(u32, len);
+            for (prompt, 0..) |*id, at| id.* = @intCast(3 + (at * 5 + at / 11 + i % 2 * 7) % 57);
+            t.* = .{ .a = a, .dir = c.dir, .prompt = prompt, .chat = &self.chats[i % 2], .out = try a.alloc(u32, 32), .mtp = i < 6 };
+        }
+        try c.run(self);
+    }
+
+    fn play(self: *Chats, xfm: *Transformer) !void {
+        defer for (self.chats) |c| driver.auxFree(xfm, c.snap);
+        for (&self.turns) |*t| try t.play(xfm);
+    }
+};
 
 /// A prompt, then a step that fails on rank zero after the workers entered it.
 const Failing = struct {
@@ -616,4 +712,30 @@ test "nemochonk tensor: the split MTP head drafts what the whole one drafts, and
 test "nemochonk tensor: Metal, the split MTP head drafts what the whole one drafts, and the reply equals plain decode" {
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     try mtpGreedy(.mxfp4, true);
+}
+
+test "nemochonk tensor: two chats in turn draft from their kept prompts as one Mac does, and answer as plain decode" {
+    depth_bounds.active = .{ .min = 3, .max = 3 };
+    defer depth_bounds.active = .{};
+    var one: Cluster = undefined;
+    try one.open(1, .mxfp4, false, true);
+    defer one.close();
+    var alone: Chats = .{};
+    try alone.run(&one);
+    for ([_]u32{ 2, 4 }) |n| {
+        var c: Cluster = undefined;
+        try c.open(n, .mxfp4, false, true);
+        defer c.close();
+        c.prompts = true;
+        var ranks: Chats = .{};
+        try ranks.run(&c);
+        for (&ranks.turns, &alone.turns) |*r, *whole| {
+            try testing.expectEqualSlices(u32, whole.out, r.out);
+            try testing.expectEqualSlices(i32, whole.checks, r.checks);
+            if (r.mtp) try testing.expect(std.mem.findNone(u32, r.accepted.items, &.{0}) != null);
+        }
+        for (ranks.turns[4..6], ranks.turns[6..8]) |drafted, plain| try testing.expectEqualSlices(u32, plain.out, drafted.out);
+        // No worker holds an ended request's history, also where the next one starts from a kept prompt.
+        try testing.expectEqual(0, c.head_rows);
+    }
 }
