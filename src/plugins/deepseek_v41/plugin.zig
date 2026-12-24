@@ -482,7 +482,7 @@ fn openPackBank(m: *Model, dir: []const u8, ask: BankAsk, settings_json: []const
     if (comptime !streamed.built) return error.StreamedWeightsUnsupported;
     const rows = (streamed.Setting.parse(settings_json) orelse return error.StreamedWeightsUnsupported).slotRows(m.cfg.num_experts);
     _ = mlx.mlx_synchronize(m.s);
-    var st = try streamed.Streamed.openPack(gpa, dir, m.s, rows, false);
+    var st = try streamed.Streamed.openPack(gpa, dir, m.s, rows, false, false);
     errdefer st.close();
     m.bank = .{ .pack = st };
     m.bank_context = packBankContext(ask);

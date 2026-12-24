@@ -185,7 +185,10 @@ pub const Caps = packed struct(u64) {
     /// Take a prompt step's encoded media rows on every tensor rank (see `DistHooks`). Without it the host refuses media
     /// for a `ModelTable.dist` plugin on a tensor group.
     tensor_media: bool = false,
-    _: u22 = 0,
+    /// Opts into double-buffered next-group SSD prefetch on `Streamed.openPack` / `packBytes` (used by `moe.zig`
+    /// `sortedGroups`). Plugins with their own streamed loop leave this unset so they keep one transient window.
+    experts_stream_prefetch: bool = false,
+    _: u21 = 0,
 };
 
 pub const ThinkingDefault = enum(u8) { unset, off, on, on_with_tools };
@@ -1661,9 +1664,12 @@ test "abi plugin: an older plugin's caps word ends at tensor_batched, and reads 
 }
 
 test "abi plugin: an older plugin's caps word ends at dflash_flat_verify, and reads tensor_media unset" {
-    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_media") + 1, @bitOffsetOf(Caps, "_"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "tensor_media") + 1, @bitOffsetOf(Caps, "experts_stream_prefetch"));
+    try testing.expectEqual(@bitOffsetOf(Caps, "experts_stream_prefetch") + 1, @bitOffsetOf(Caps, "_"));
     const older: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "tensor_media")) - 1);
-    try testing.expect(older.dflash_flat_verify and !older.tensor_media);
+    try testing.expect(older.dflash_flat_verify and !older.tensor_media and !older.experts_stream_prefetch);
+    const pre_prefetch: Caps = @bitCast((@as(u64, 1) << @bitOffsetOf(Caps, "experts_stream_prefetch")) - 1);
+    try testing.expect(pre_prefetch.tensor_media and !pre_prefetch.experts_stream_prefetch);
 }
 
 test "abi plugin: an older plugin's caps word ends before prompt_last_row, which it reads unset" {

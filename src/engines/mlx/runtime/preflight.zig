@@ -197,7 +197,7 @@ fn baseShardBytes(allocator: std.mem.Allocator, io: std.Io, model_dir: []const u
         const b = config.plugin orelse return streamRefused();
         if (!b.parsed.caps.experts_stream) return streamRefused();
         // The routed experts stay on disk; their slot rows are resident.
-        const s = try streamed.Streamed.packBytes(allocator, model_dir, st);
+        const s = try streamed.Streamed.packBytes(allocator, model_dir, st, b.parsed.caps.experts_stream_prefetch);
         shards = shards -| s.experts +| s.slots;
     }
     return shards;
@@ -981,12 +981,12 @@ test "residentModelDiskBytes: with stream_experts a pack whose plugin streams th
     config.plugin = &binding;
     try std.testing.expectError(error.StreamExpertsUnsupported, residentModelDiskBytes(std.testing.allocator, io, dir, &config));
     binding.parsed.caps.experts_stream = true;
-    const b = try streamed.Streamed.packBytes(std.testing.allocator, dir, .{ .rows = 2 });
+    const b = try streamed.Streamed.packBytes(std.testing.allocator, dir, .{ .rows = 2 }, false);
     try std.testing.expectEqual(modelDiskBytes(io, dir) - b.experts + b.slots, try residentModelDiskBytes(std.testing.allocator, io, dir, &config));
     // A plugin's adapted config names no expert count: the bank's own sizes the rows.
     config.num_experts = 0;
     config.stream_experts_override = .on;
-    const on = try streamed.Streamed.packBytes(std.testing.allocator, dir, .on);
+    const on = try streamed.Streamed.packBytes(std.testing.allocator, dir, .on, false);
     try std.testing.expect(on.slots > 0);
     try std.testing.expectEqual(modelDiskBytes(io, dir) - on.experts + on.slots, try residentModelDiskBytes(std.testing.allocator, io, dir, &config));
     config.stream_experts_override = null;
