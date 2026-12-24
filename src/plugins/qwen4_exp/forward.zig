@@ -932,7 +932,7 @@ fn runQwen4LayerPass(
             Qwen4Trace.set(&tr.mlp_out, all_mlp);
         };
 
-        const next_inject: mlx.mlx_array = if (layer_idx + 1 < n_layers) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null };
+        const next_inject: mlx.mlx_array = if (!(!multi and si.hc) and layer_idx + 1 < n_layers) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null };
         for (0..nc) |ci| {
             const len_c = lens[ci];
             const mlp_c = if (!concat_chunks) all_mlp else try tokenSlice(self.s, all_mlp, rel_starts[ci], len_c);
