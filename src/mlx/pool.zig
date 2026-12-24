@@ -13,8 +13,8 @@ const PoolCapState = struct {
     base_cap: usize = 0,
     base_valid: bool = false,
     persistent_raise: usize = 0,
-    /// MLX's own memory limit while a `Limit` scope holds another.
-    base_limit: ?usize = null,
+    /// The most a lift may set while a `Limit` scope holds another limit than MLX's own.
+    limit_reach: ?usize = null,
     /// Published lock-free so loads and media jobs know when to flush parked warm pool buffers.
     reserve_bytes: std.atomic.Value(u64) = .init(0),
 
@@ -161,22 +161,22 @@ pub const Limit = struct {
         return bytes;
     }
 
-    /// MLX's own limit, also inside a scope that moved it.
-    pub fn base() usize {
-        return capState().base_limit orelse now();
-    }
-
-    /// What a job billed at `bill` runs under beside `others` bytes of other models, which lift it no further than `own`.
-    pub fn beside(bill: u64, others: u64, own: u64) usize {
-        return @intCast(@max(bill, @min(bill +| others, own)));
+    /// The most a lift may set beside other models: the job's own reach, else MLX's own limit.
+    pub fn reach() usize {
+        return capState().limit_reach orelse now();
     }
 
     pub fn set(bytes: usize) Limit {
+        return setWithin(bytes, null);
+    }
+
+    /// `set` for a job whose lifts stay within `max`, null for MLX's own limit.
+    pub fn setWithin(bytes: usize, max: ?usize) Limit {
         var prev: usize = 0;
         if (mlx.mlx_set_memory_limit(&prev, bytes) != 0) return .{};
         const st = capState();
-        defer st.base_limit = st.base_limit orelse prev;
-        return .{ .prev = prev, .outermost = st.base_limit == null };
+        defer st.limit_reach = st.limit_reach orelse max orelse prev;
+        return .{ .prev = prev, .outermost = st.limit_reach == null };
     }
 
     /// `set` for a job that holds more than the bill it runs under on CUDA. A higher limit stays, as does Metal's.
@@ -187,7 +187,7 @@ pub const Limit = struct {
     pub fn restore(self: Limit) void {
         var t: usize = 0;
         if (self.prev) |p| _ = mlx.mlx_set_memory_limit(&t, p);
-        if (self.outermost) capState().base_limit = null;
+        if (self.outermost) capState().limit_reach = null;
     }
 };
 

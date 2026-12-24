@@ -254,7 +254,8 @@ fn runGenRequestsIn(sch: *Scheduler, reqs: []*GenRequest, decode_only: bool) voi
     var mem_limit: pool.Limit = .{};
     if (gen_mem_limit) |est| {
         releaseSetsFor(sch, req.model, est, preflight.loadAvail(sch.io));
-        mem_limit = .set(@intCast(jobRoom(sch, req.model, est, pool.Limit.base()).limit()));
+        const room = jobRoom(sch, req.model, est, pool.Limit.now());
+        mem_limit = .setWithin(@intCast(room.limit()), @intCast(room.cap()));
     }
     var active_before: usize = 0;
     _ = mlx.mlx_get_active_memory(&active_before);
@@ -372,9 +373,12 @@ const JobRoom = struct {
 
     fn limit(r: JobRoom) u64 {
         const held = @min(r.beside, r.active -| r.own);
-        // MLX sets its own limit from the device's size, and a failed CUDA allocation throws with the buffer pool full.
-        const cap = r.mlx_limit -| (r.device -| r.reachable) -| r.headroom;
-        return @max(r.est, @min(cap, r.est +| held));
+        return @max(r.est, @min(r.cap(), r.est +| held));
+    }
+
+    /// MLX sets its own limit from the device's size, and a failed CUDA allocation throws with the buffer pool full.
+    fn cap(r: JobRoom) u64 {
+        return r.mlx_limit -| (r.device -| r.reachable) -| r.headroom;
     }
 };
 
