@@ -816,7 +816,9 @@ fn bridgeHop(
     const gd = try o.lin(hq, hv.w_read_gd); // [c,6,768]
     const va = try o.swiglu(gd, 384); // [c,6,384]
     const h_q = try o.astype(try o.add(hq, try o.lin(va, hv.read_up)), .bfloat16); // [c,6,H]
-    const lm_core = try o.take0(lm_head, p.core_ids); // [8192,H]
+    // Cached shortlist rows of the target tables (`bind` pre-gathers these
+    // once); the plain gather stays for callers without a bound target.
+    const lm_core = p.lm_core orelse try o.take0(lm_head, p.core_ids); // [8192,H]
     const logits_core = try o.astype(try o.matmul(h_q, try o.swap(lm_core, 0, 1)), .float32);
     const c_logits = try o.astype(try o.lin(h_q, hv.router), .float32); // [c,6,1024]
     const part = try o.argpartition(try o.neg(c_logits), 1, 2); // top-2 (unsorted)
@@ -844,7 +846,7 @@ fn bridgeHop(
     const p_core = try o.astype(try o.sliceAxis(pv, 1, 0, 8192), .bfloat16);
     const p_dyn = try o.astype(try o.sliceAxis(pv, 1, 8192, 8704), .bfloat16);
 
-    const emb_core = try o.take0(emb, p.core_ids);
+    const emb_core = p.emb_core orelse try o.take0(emb, p.core_ids);
     const e_core = try o.astype(try o.matmul(p_core, emb_core), .float32);
     const dyn_emb = try o.astype(
         try o.reshape(try o.take0(emb, flat_ids), &[3]c_int{ c6, 512, H }),
@@ -1107,6 +1109,16 @@ pub fn draftTrace(a: std.mem.Allocator, s: S, p: *const Pack, inp: Inputs, tr: ?
     const part = try o.argpartition(try o.neg(p1), K_CAND - 1, 2);
     const cand = try o.sliceAxis(part, 2, 0, K_CAND); // [c,7,1024] i32
 
+    // Every step's 1024 candidate rows are known from pass-1: gather and
+    // cast them once up front instead of seven gathers inside the tail loop.
+    const cand_rows4 = try o.reshape(
+        try o.astype(
+            try o.take0(inp.lm_head, try o.reshape(cand, &[2]c_int{ c * 7, K_CAND })),
+            .float32,
+        ),
+        &[4]c_int{ c, 7, K_CAND, H },
+    );
+
     // ── 7-step causal tail corrector (greedy) ──
     var cur = inp.anc_tok; // [c] i32
     var toks: [7]A = undefined;
@@ -1194,10 +1206,13 @@ pub fn draftTrace(a: std.mem.Allocator, s: S, p: *const Pack, inp: Inputs, tr: ?
             try o.sliceAxis(cand, 1, s_i, s_i + 1),
             &[2]c_int{ c, K_CAND },
         ); // [c,1024] i32
-        const rows = try o.take0(inp.lm_head, cand_s); // [c,1024,H]
+        const rows = try o.reshape(
+            try o.sliceAxis(cand_rows4, 1, s_i, s_i + 1),
+            &[3]c_int{ c, K_CAND, H },
+        ); // [c,1024,H] f32
         const sc = try o.reshape(
             try o.matmul(
-                try o.astype(rows, .float32),
+                rows,
                 try o.expand(try o.astype(x, .float32), 2),
             ),
             &[2]c_int{ c, K_CAND },

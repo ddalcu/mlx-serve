@@ -82,13 +82,36 @@ pub fn nextDspine2(self: *Generator, allocator: std.mem.Allocator) !?DrafterStep
 
     var built = try buildInputs(allocator, model, tap_ctx, self, anchor_pos, s);
     defer built.deinit(allocator);
+    if (tracing) {
+        self.dflash_trace.add(.assist, ph.read());
+        ph.reset();
+    }
 
     var out = try graph.draft(allocator, s, &model.pack, built.inp);
     defer {
         _ = mlx.mlx_array_free(out.h_raw);
         _ = mlx.mlx_array_free(out.cand);
     }
-    try mlx.check(mlx.mlx_array_eval(out.tokens));
+    var draft_ns: u64 = 0;
+    if (tracing) {
+        // Stage split of the lazy draft graph: backbone (h_raw) → pass-1
+        // shortlist (cand) → causal tail corrector (tokens).
+        try mlx.check(mlx.mlx_array_eval(out.h_raw));
+        const t_backbone = ph.read();
+        ph.reset();
+        try mlx.check(mlx.mlx_array_eval(out.cand));
+        const t_short = ph.read();
+        ph.reset();
+        try mlx.check(mlx.mlx_array_eval(out.tokens));
+        const t_tail = ph.read();
+        ph.reset();
+        draft_ns = t_backbone + t_short + t_tail;
+        log.info("  [dspine2-trace] draft_ms backbone={d:.2} shortlist={d:.2} tail={d:.2}\n", .{
+            @as(f64, @floatFromInt(t_backbone)) / 1e6,
+            @as(f64, @floatFromInt(t_short)) / 1e6,
+            @as(f64, @floatFromInt(t_tail)) / 1e6,
+        });
+    } else try mlx.check(mlx.mlx_array_eval(out.tokens));
     const tshape = mlx.getShape(out.tokens);
     if (tshape.len != 2 or tshape[0] != 1 or tshape[1] != @as(c_int, @intCast(m))) {
         _ = mlx.mlx_array_free(out.tokens);
@@ -102,6 +125,7 @@ pub fn nextDspine2(self: *Generator, allocator: std.mem.Allocator) !?DrafterStep
     for (0..@intCast(m)) |i| draft_host[i] = tdata[i];
     _ = mlx.mlx_array_free(out.tokens);
     out.tokens = .{ .ctx = null };
+    if (tracing) self.dflash_trace.add(.head, draft_ns);
 
     // The draft ids array for the verify forward `[1, m]` i32.
     const draft_ids = mlx.mlx_array_new_data(&draft_host, &[_]c_int{ 1, @intCast(m) }, 2, .int32);

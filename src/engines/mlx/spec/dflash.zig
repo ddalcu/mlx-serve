@@ -1065,9 +1065,9 @@ fn verifyRoundImpl(self: *Generator, allocator: std.mem.Allocator, r: VerifyIn, 
         self.finish_reason = "length";
     }
 
-    if (tracing and !is_dspine2) {
+    if (tracing) {
         self.dflashTraceRoundEnd(accepted);
-        self.dflash_gap_watch = io_util.Stopwatch.init(self.timer.io);
+        if (!is_dspine2) self.dflash_gap_watch = io_util.Stopwatch.init(self.timer.io);
     }
 
     // Recall: the drafter's own realized yield sets the bar the record's
