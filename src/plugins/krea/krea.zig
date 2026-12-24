@@ -21,6 +21,8 @@ const tok_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const lora_mod = @import("../../sdk/weights/lora.zig");
 const ane = @import("../../sdk/ane/offload.zig");
 const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
+const mxfp8 = @import("../../sdk/blocks/linear/mxfp8_cuda.zig");
+const gemm_fp8 = @import("../../sdk/blocks/linear/gemm_mxfp8_cuda.zig");
 const dit_kernels = @import("../../sdk/blocks/dit/dit_kernels.zig");
 const int8_attn = @import("../../sdk/blocks/dit/int8_attn.zig");
 const qwen3 = @import("../../sdk/blocks/text_encoders/qwen3.zig");
@@ -601,8 +603,11 @@ const SwiGLU = struct {
     /// gate and up interleaved in one int8 weight, SwiGLU in its epilogue; it
     /// REPLACES both linears (`--w8a8`).
     gu: ?w8a8.Weight = null,
+    /// gate's rows, then up's, in one MXFP8 weight; both linears are views of it.
+    gu8: ?mxfp8.Weight = null,
     fn deinit(self: *SwiGLU) void {
         if (self.gu) |*q| q.deinit();
+        if (self.gu8) |*q| q.deinit();
         self.gate.deinit();
         self.up.deinit();
         self.down.deinit();
@@ -624,6 +629,9 @@ const SwiGLU = struct {
     fn fuseW8a8(self: *SwiGLU, s: S) !void {
         if (self.gate.add_bias != null or self.up.add_bias != null) return;
         self.gu = try w8a8.fuse(&.{ &self.gate.w8, &self.up.w8 }, .interleave, s);
+    }
+    fn fuseMxfp8(self: *SwiGLU, s: S) !void {
+        if (self.gate.mx8 != null and self.up.mx8 != null) self.gu8 = try mxfp8.Weight.stack(&self.gate.mx8.?, &self.up.mx8.?, s);
     }
 
     fn forward(self: *const SwiGLU, parent: *Graph, x: Array) !Array {
@@ -785,8 +793,7 @@ fn aneBuildMlpRest(m: *const SwiGLU, k: u32, s: S) !SwiGLU {
     // The ANE program carries no bias term, so a biased gate/up cannot split.
     if (m.gate.add_bias != null or m.up.add_bias != null) return error.AneBiasedProjection;
     const kk: c_int = @intCast(k);
-    var rest: SwiGLU = undefined;
-    rest.gate = try aneRestRows(&m.gate, kk, s);
+    var rest: SwiGLU = .{ .gate = try aneRestRows(&m.gate, kk, s), .up = undefined, .down = undefined };
     errdefer rest.gate.deinit();
     rest.up = try aneRestRows(&m.up, kk, s);
     errdefer rest.up.deinit();
@@ -1099,11 +1106,10 @@ const Hooks = struct {
     pub fn layers(m: *const Dit) usize {
         return m.blocks.len;
     }
-    pub fn layer(m: *const Dit, i: usize) *const Block {
-        return &m.blocks[i];
-    }
-    pub fn mods(ctx: StepCtx, i: usize) dit_base.Mods {
-        return ctx.mods[i];
+    pub fn block(g: *Graph, m: *const Dit, i: usize, x: Array, ctx: StepCtx) !Array {
+        const b = &m.blocks[i];
+        if (try blockFp8(g, b, x, ctx.mods[i], ctx)) |y| return y;
+        return dit_base.adaLnBlock(Hooks, g, b, x, ctx.mods[i], ctx);
     }
     pub fn norm1(g: *Graph, w: *const Block, x: Array) !Array {
         return g.rmsNorm(x, w.prenorm, 1e-5);
@@ -1132,6 +1138,26 @@ const Hooks = struct {
     }
 };
 
+/// `dit_base.adaLnBlock` in FP8 end to end. Null off CUDA's FP8 route, under a mask, and for a linear with a bias or an
+/// adapter.
+fn blockFp8(g: *Graph, b: *const Block, x: Array, m: dit_base.Mods, ctx: StepCtx) !?Array {
+    const at = &b.attn;
+    const gu = if (b.mlp.gu8) |*w| w else return null;
+    if (ctx.mask != null or at.head_dim != 128 or b.mlp.gate.fp8() == null or b.mlp.up.fp8() == null) return null;
+    var w: [6]*const mxfp8.Weight = undefined;
+    for (&w, [6]*const MixedLinear{ &at.wq, &at.wk, &at.wv, &at.wo, &at.gate, &b.mlp.down }) |*o, l| o.* = l.fp8() orelse return null;
+    const gate = w[4];
+    w[4] = gu;
+    return (gemm_fp8.Block{
+        .norms = .{ .{ .rms = .{ .w = b.prenorm, .eps = 1e-5 } }, .{ .rms = .{ .w = b.postnorm, .eps = 1e-5 } } },
+        .mods = .{ m.scale_a, m.shift_a.?, m.gate_a, m.scale_f, m.shift_f.?, m.gate_f },
+        .w = w,
+        .gate = gate,
+        .heads = .{ at.heads, at.kvheads },
+        .pos = .{ .qn = at.qnorm, .kn = at.knorm, .cos = ctx.cos, .sin = ctx.sin, .eps = 1e-5 },
+    }).forward(g, x);
+}
+
 /// Additive attention mask from a validity vector valid [L] (i32 0/1):
 /// [1,1,L,L] bf16, (1 - valid_i*valid_j) * -1e9.
 fn outerMask(parent: *Graph, valid: []const i32) !Array {
@@ -1147,7 +1173,8 @@ fn outerMask(parent: *Graph, valid: []const i32) !Array {
     return parent.keep(try g.astype(try g.reshape(add, &.{ 1, 1, L, L }), .bfloat16));
 }
 
-pub fn loadDit(io: std.Io, allocator: std.mem.Allocator, s: S, model_dir: []const u8) !Dit {
+/// `fp8` (`config.fp8`): the block linears load as MXFP8 copies.
+pub fn loadDit(io: std.Io, allocator: std.mem.Allocator, s: S, model_dir: []const u8, fp8: bool) !Dit {
     // The transformer weights live in a single safetensors file whose precision
     // is auto-detected by presence (mixed-4-8 → 8bit → bf16). loadWeights merges
     // every *.safetensors in the dir, so any single present file is read.
@@ -1189,7 +1216,11 @@ pub fn loadDit(io: std.Io, allocator: std.mem.Allocator, s: S, model_dir: []cons
             .mlp = try SwiGLU.load(&w, allocator, mlpk, feat, mlpdim, s),
         };
         // The ANE seam reads the packed weights, and takes only a quantized DiT: a bf16 one converts as without it.
-        if (!ane.aneState().media_offload.image or !b.mlp.gate.quantized) {
+        if (fp8) {
+            inline for (.{ &b.attn.wq, &b.attn.wk, &b.attn.wv, &b.attn.gate, &b.attn.wo, &b.mlp.gate, &b.mlp.up, &b.mlp.down }) |l| try l.toMxfp8(s);
+            try b.mlp.fuseMxfp8(s);
+            w.dropBlock("blocks.{d}.", i);
+        } else if (!ane.aneState().media_offload.image or !b.mlp.gate.quantized) {
             inline for (.{ &b.attn.wq, &b.attn.wk, &b.attn.wv, &b.attn.gate, &b.attn.wo, &b.mlp.gate, &b.mlp.up }) |l| try l.toW8a8(s);
             try b.mlp.down.toW8a8(s);
             try b.attn.fuseW8a8(s);
@@ -1492,14 +1523,14 @@ pub const Engine = struct {
     tok: tok_mod.Tokenizer,
 
     /// Every array of the engine lives and runs on `s`.
-    pub fn loadOn(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, s: S) !*Engine {
+    pub fn loadOn(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, s: S, fp8: bool) !*Engine {
         const self = try allocator.create(Engine);
         errdefer allocator.destroy(self);
         self.allocator = allocator;
         self.s = s;
         self.te = try loadConditioner(io, allocator, self.s, model_dir);
         errdefer self.te.deinit();
-        self.dit = try loadDit(io, allocator, self.s, model_dir);
+        self.dit = try loadDit(io, allocator, self.s, model_dir, fp8);
         errdefer self.dit.deinit();
         self.vae = try loadVae(io, allocator, self.s, model_dir);
         errdefer self.vae.deinit();
@@ -2048,7 +2079,7 @@ test "krea text encoder reproduces hidden states" {
 
 /// A bf16 SwiGLU of 256-wide linears whose weights follow `seed`, int8-converted.
 fn toySwiglu(seed: u64, s: S) !SwiGLU {
-    var g: SwiGLU = undefined;
+    var g: SwiGLU = .{ .gate = undefined, .up = undefined, .down = undefined };
     inline for (.{ "gate", "up", "down" }, 0..) |name, i| {
         const w = try w8a8.randn(&.{ 256, 256 }, seed + i, .bfloat16, s);
         defer _ = mlx.mlx_array_free(w);
@@ -2056,7 +2087,6 @@ fn toySwiglu(seed: u64, s: S) !SwiGLU {
         @field(g, name) = .{ .quantized = false, .w = small };
         try @field(g, name).toW8a8(s);
     }
-    g.gu = null;
     return g;
 }
 
@@ -2134,7 +2164,7 @@ test "krea DiT reproduces velocity" {
     defer _ = mlx.mlx_stream_free(s);
     var tg = Graph.init(testing.allocator, s);
     defer tg.deinit();
-    var dit = try loadDit(io, a, s, model_dir);
+    var dit = try loadDit(io, a, s, model_dir, false);
     defer dit.deinit();
 
     const img_len: c_int = @intCast(imgd.len / 64);
@@ -2169,7 +2199,7 @@ test "krea DiT reproduces velocity" {
 fn kreaProbe(io: std.Io, a: std.mem.Allocator, s: S, model_dir: []const u8, resident: *usize) !mlx.mlx_array {
     var before: usize = 0;
     _ = mlx.mlx_get_active_memory(&before);
-    var dit = try loadDit(io, a, s, model_dir);
+    var dit = try loadDit(io, a, s, model_dir, false);
     defer dit.deinit();
     var tg = Graph.init(a, s);
     defer tg.deinit();
@@ -2222,6 +2252,74 @@ test "krea DiT: the w8a8 route stays within its bar of the packed forward" {
     try testing.expect(g.cos < 0.99999); // the route engaged: a packed-numerics output would be identical
     try testing.expect(g.cos > 0.995);
     try testing.expectApproxEqAbs(@as(f64, 1.0), g.rms_ratio, 0.03);
+}
+
+test "krea: a CUDA FP8 block is no further from its bf16 self than the FP8 op chain" {
+    const state = w8a8.w8a8State();
+    const prev = state.cuda_fp8;
+    defer state.cuda_fp8 = prev;
+    state.cuda_fp8 = true;
+    if (!mxfp8.enabled() or mlx.cudaComputeCapability(.major) != 12) return error.SkipZigTest;
+    const randn = @import("../../sdk/blocks/dit/testkit.zig").randn;
+    var g = Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const feat, const hidden, const len = .{ 512, 3 * 512, 137 };
+    const mk = struct {
+        fn lin(gr: *Graph, in: c_int, out: c_int, seed: u64) !MixedLinear {
+            return .{ .quantized = false, .w = gr.escape(try randn(gr, &.{ in, out }, seed, .bfloat16, 1.0 / @sqrt(@as(f32, @floatFromInt(in))))) };
+        }
+        fn norm(gr: *Graph, n: c_int, seed: u64) !Array {
+            return gr.escape(try randn(gr, &.{n}, seed, .bfloat16, 1));
+        }
+    };
+    var b: Block = .{
+        .mod_lin = try mk.norm(&g, feat, 1),
+        .prenorm = try mk.norm(&g, feat, 2),
+        .postnorm = try mk.norm(&g, feat, 3),
+        .attn = .{
+            .wq = try mk.lin(&g, feat, feat, 4),
+            .wk = try mk.lin(&g, feat, feat / 2, 5),
+            .wv = try mk.lin(&g, feat, feat / 2, 6),
+            .gate = try mk.lin(&g, feat, feat, 7),
+            .wo = try mk.lin(&g, feat, feat, 8),
+            .qnorm = try mk.norm(&g, 128, 9),
+            .knorm = try mk.norm(&g, 128, 10),
+            .heads = 4,
+            .kvheads = 2,
+            .head_dim = 128,
+        },
+        .mlp = .{ .gate = try mk.lin(&g, feat, hidden, 11), .up = try mk.lin(&g, feat, hidden, 12), .down = try mk.lin(&g, hidden, feat, 13) },
+    };
+    defer b.deinit();
+    var dit: Dit = undefined;
+    dit.blocks = (&b)[0..1];
+    dit.ane_eng = null;
+    var row: [6]Array = undefined;
+    for (&row, 14..) |*r, seed| r.* = try randn(&g, &.{ 1, 1, feat }, seed, .bfloat16, 0.5);
+    const m: dit_base.Mods = .{ .scale_a = row[0], .shift_a = row[1], .gate_a = row[2], .scale_f = row[3], .shift_f = row[4], .gate_f = row[5] };
+    const angle = try randn(&g, &.{ len, 64 }, 20, .float32, 1);
+    const ctx: StepCtx = .{ .dit = &dit, .cos = try g.cos(angle), .sin = try g.sin(angle), .mask = null, .t_emb = angle, .mods = &.{m}, .txtlen = 0, .img_len = len };
+    const x = try randn(&g, &.{ 1, len, feat }, 21, .bfloat16, 1);
+
+    const want = try Hooks.block(&g, &dit, 0, x, ctx);
+    try ops.eval(want);
+    inline for (.{ &b.attn.wq, &b.attn.wk, &b.attn.wv, &b.attn.gate, &b.attn.wo, &b.mlp.gate, &b.mlp.up, &b.mlp.down }) |l| try l.toMxfp8(g.s);
+    // Without the joined gate and up the block is the op chain.
+    const chain = try Hooks.block(&g, &dit, 0, x, ctx);
+    try b.mlp.fuseMxfp8(g.s);
+    try ops.expectBitEqual(try dit_base.adaLnBlock(Hooks, &g, &b, x, m, ctx), chain);
+    const fused = (try blockFp8(&g, &b, x, m, ctx)).?;
+    try testing.expectEqual(mlx.mlx_dtype.bfloat16, ops.dtype(fused));
+    try ops.expectBitEqual(try Hooks.block(&g, &dit, 0, x, ctx), fused);
+    // An adapter at strength 0 keeps the fused bytes, any other leaves them.
+    b.attn.wq.setLoraRefs(&.{.{ .at = x, .bt = x, .scale = 0 }});
+    try ops.expectBitEqual((try blockFp8(&g, &b, x, m, ctx)).?, fused);
+    b.attn.wq.setLoraRefs(&.{.{ .at = x, .bt = x, .scale = 1 }});
+    try testing.expect(try blockFp8(&g, &b, x, m, ctx) == null);
+    const ours = try w8a8.agreement(fused, want, g.s);
+    const theirs = try w8a8.agreement(chain, want, g.s);
+    try testing.expect(ours.cos < 0.999999 and 1 - ours.cos <= (1 - theirs.cos) * 1.05);
+    try testing.expectApproxEqAbs(theirs.rms_ratio, ours.rms_ratio, 0.002);
 }
 
 // Stage 3: VAE decode. KREA_TEST_MODEL, KREA_VAE_LATENT, KREA_DECODED.
@@ -2287,7 +2385,7 @@ test "krea end-to-end pipeline matches reference image" {
     eng.s = s;
     eng.te = try loadConditioner(io, a, s, model_dir);
     defer eng.te.deinit();
-    eng.dit = try loadDit(io, a, s, model_dir);
+    eng.dit = try loadDit(io, a, s, model_dir, false);
     defer eng.dit.deinit();
     eng.vae = try loadVae(io, a, s, model_dir);
     defer eng.vae.deinit();

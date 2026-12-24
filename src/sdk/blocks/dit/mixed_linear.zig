@@ -128,9 +128,9 @@ pub fn MixedLinear(comptime bf16_input: bool) type {
             return parent.keep(try self.addLora(&g, o, xin));
         }
 
-        /// The MXFP8 weight when the product alone is this linear: no additive bias, no adapter.
+        /// The MXFP8 weight when the product alone is this linear: no additive bias, no adapter at a nonzero scale.
         pub fn fp8(self: *const Self) ?*const mxfp8.Weight {
-            if (self.mx8 == null or self.add_bias != null or self.lora_count != 0) return null;
+            if (self.mx8 == null or self.add_bias != null or lora_mod.anyActive(self.lora_refs[0..self.lora_count])) return null;
             return &self.mx8.?;
         }
 
@@ -161,17 +161,7 @@ pub fn MixedLinear(comptime bf16_input: bool) type {
 
         /// Replace the weights with their MXFP8 copy when the CUDA route takes this shape.
         pub fn toMxfp8(self: *Self, s: S) !void {
-            const in: c_int = if (self.quantized) mlx.getShape(self.scales)[1] * @as(c_int, @intCast(self.group_size)) else mlx.getShape(self.w)[0];
-            if (!mxfp8.eligible(self.outFeatures(), @intCast(in))) return;
-            self.mx8 = if (self.quantized)
-                try mxfp8.Weight.fromAffine(self.w, self.scales, self.biases, self.bits, self.group_size, s)
-            else blk: {
-                var t = mlx.mlx_array_new();
-                defer _ = mlx.mlx_array_free(t);
-                try mlx.check(mlx.mlx_transpose_axes(&t, self.w, &[_]c_int{ 1, 0 }, 2, s));
-                break :blk try mxfp8.Weight.fromDense(t, s);
-            };
-            w8a8.release(&.{ &self.w, &self.scales, &self.biases });
+            self.mx8 = try mxfp8.takeLinear(&self.w, &self.scales, &self.biases, self.bits, self.group_size, s);
         }
 
         /// Install the stacked adapter Refs for this linear (from `Stack.findAll`).

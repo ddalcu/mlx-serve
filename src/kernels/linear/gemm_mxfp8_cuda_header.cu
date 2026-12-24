@@ -144,6 +144,21 @@ __device__ __forceinline__ void tile(float (&acc)[FM][FN][4], const Rows &x, con
   __syncthreads();
 }
 
+// Four values of an f32 or bf16 stream.
+__device__ __forceinline__ float4 load4(const float *p) { return *reinterpret_cast<const float4 *>(p); }
+__device__ __forceinline__ float4 load4(const __nv_bfloat16 *p) {
+  const uint2 u = *reinterpret_cast<const uint2 *>(p);
+  const auto *b = reinterpret_cast<const __nv_bfloat16 *>(&u);
+  return make_float4(b[0], b[1], b[2], b[3]);
+}
+__device__ __forceinline__ void store4(float *p, float4 v) { *reinterpret_cast<float4 *>(p) = v; }
+__device__ __forceinline__ void store4(__nv_bfloat16 *p, float4 v) {
+  uint2 u;
+  auto *b = reinterpret_cast<__nv_bfloat162 *>(&u);
+  b[0] = __floats2bfloat162_rn(v.x, v.y), b[1] = __floats2bfloat162_rn(v.z, v.w);
+  *reinterpret_cast<uint2 *>(p) = u;
+}
+
 // f32 pair to e4m3 pair, and an amax to its block's ue8m0 scale, rounded as MLX's fp_quantize rounds them.
 __device__ __forceinline__ unsigned short e4m3x2(float lo, float hi) {
   unsigned short v;
@@ -173,7 +188,7 @@ template <class T> __device__ __forceinline__ unsigned quantize32(const T *v, un
 // GROUP_N column tiles run at a time over all rows, so their weights stay in L2.
 template <int BN> constexpr int ROW = BN * 2 + 16;
 
-template <int BM, int BN, int WARPS_M, int WARPS_N, int STAGES, int GROUP_N, class Emit>
+template <int BM, int BN, int WARPS_M, int WARPS_N, int STAGES, int GROUP_N, bool SITU = false, class Emit>
 __device__ __forceinline__ void gemm(const Rows &x, const Rows &w, const __nv_bfloat16 *sig,
                                      unsigned char *__restrict__ q8, unsigned char *__restrict__ qs, int M, int P, int F, int K, int K0, int block,
                                      unsigned char *smem, Emit emit) {
@@ -198,7 +213,8 @@ __device__ __forceinline__ void gemm(const Rows &x, const Rows &w, const __nv_bf
     emit(m0, n0);
     return;
   }
-  auto silu_mul = [&](float a, float b) {
+  auto act = [&](float a, float b) {
+    if (SITU) return __float2bfloat16(100.0f * tanhf(b * 0.25f) / (1.0f + expf(-b)) * tanhf(a * 0.04f));
     const __nv_bfloat16 t = __float2bfloat16(a);
     return __float2bfloat16(__bfloat162float(__float2bfloat16(__bfloat162float(t) * __bfloat162float(sig[*reinterpret_cast<const unsigned short *>(&t)]))) * __bfloat162float(__float2bfloat16(b)));
   };
@@ -209,8 +225,8 @@ __device__ __forceinline__ void gemm(const Rows &x, const Rows &w, const __nv_bf
 #pragma unroll
       for (int p = 0; p < 2; p++) {
         auto *o = reinterpret_cast<__nv_bfloat16 *>(smem + (wm * WM + i * 16 + (lane >> 2) + 8 * p) * ROW) + (wn * WN + j * 8) / 2 + (lane & 3) * 2;
-        o[0] = silu_mul(acc[i][j][2 * p], acc[i][j + 1][2 * p]);
-        o[1] = silu_mul(acc[i][j][2 * p + 1], acc[i][j + 1][2 * p + 1]);
+        o[0] = act(acc[i][j][2 * p], acc[i][j + 1][2 * p]);
+        o[1] = act(acc[i][j][2 * p + 1], acc[i][j + 1][2 * p + 1]);
       }
   __syncthreads();
   constexpr int BLK = BN / 64;  // scales per row
