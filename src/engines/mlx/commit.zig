@@ -183,7 +183,7 @@ fn commitModuleBoundary(slot: *Slot, id: u32, binding: prefix_cache_mod.ModuleBi
     const snap = plugin_driver.auxSnapshot(xfm, id) orelse return null;
     var info: plugin_abi.AuxSnapshotInfo = .{};
     if (!plugin_driver.auxDescribe(xfm, snap, &info).isOk() or
-        (binding.peer != null and info.n != slot.full_prompt.len - 1) or
+        (binding.peer != null and xfm.plugin.?.host_prefix == null and info.n != slot.full_prompt.len - 1) or
         info.n == 0 or info.n != info.ids.len or info.n > slot.full_prompt.len or
         !std.mem.eql(u32, info.ids.slice(), slot.full_prompt[0..@intCast(info.n)]) or mlx.errorPending())
     {
@@ -207,6 +207,11 @@ pub fn commitPromptBoundary(sch: *Scheduler, slot: *Slot) void {
     const binding = prefix_cache_mod.ModuleBinding.forVariant(slot.model.transformer orelse return, slot.cache_variant) orelse return;
     if (slot.error_code != null or mlx.errorPending()) return;
     if (binding.peer != null and !slot.tensorPrefixEligible()) return;
+    // The host's snapshot shares the live KV, so the next append copies it. Without room for both, the prompt is kept
+    // when its answer ends.
+    if (binding.xfm.plugin.?.host_prefix != null) if (@import("scheduler.zig").prefill_admission_fits) |fits| if (slot.model.config) |cfg| {
+        if (!fits(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, 0, 0, false, slot.enable_mtp)) return;
+    };
     slot.module_boundary = commitModuleBoundary(slot, gen.ctx.plugin_slot, binding, hc);
     if (slot.module_boundary) |b| {
         hc.holdModuleBoundary(b, true);
