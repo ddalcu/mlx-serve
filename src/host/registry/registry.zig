@@ -1370,6 +1370,18 @@ pub const ModelRegistry = struct {
         lm.bytes_live = (lm.bytes_live +| after) -| before;
     }
 
+    /// Frees every media model's idle kept set; returns the bytes released. No job measures this, so it lowers `bytes_live`.
+    pub fn releaseMediaSets(self: *ModelRegistry, io: std.Io) u64 {
+        const freed = gen_mod.releaseMediaResidency();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| if (e.*.media_plugin) |p| {
+            if (gen_mod.residentSetBytes(p.handle) == 0) e.*.bytes_live = 0;
+        };
+        return freed;
+    }
+
     /// MLX bytes reserved for the loaded models beside `job`. A lazy load's own measure can miss most of its weights.
     pub fn bytesBeside(self: *ModelRegistry, io: std.Io, job: *const LoadedModel) u64 {
         self.mutex.lockUncancelable(io);

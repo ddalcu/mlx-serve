@@ -4,7 +4,6 @@ const std = @import("std");
 const mlx = @import("../../mlx/ffi.zig");
 const transformer_mod = @import("transformer.zig");
 const generate_mod = @import("generate.zig");
-const gen_mod = @import("../../host/media_jobs/gen.zig");
 const repro = @import("repro.zig");
 const model_mod = @import("../../sdk/config/model.zig");
 const prefix_cache_mod = @import("cache/prefix_cache.zig");
@@ -495,7 +494,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 fits = Probe.call(&probe);
             };
             // A resident video pack is memory its next request can reload: give it back before refusing.
-            if (!fits) if (gen_mod.releaseMediaResidency() > 0) {
+            if (!fits) if (sch.registry.releaseMediaSets(sch.io) > 0) {
                 log.info("[scheduler] prefill does not fit: released the resident media cache\n", .{});
                 fits = Probe.call(&probe);
             };

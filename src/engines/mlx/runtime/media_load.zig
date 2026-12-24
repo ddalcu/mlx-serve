@@ -42,7 +42,7 @@ pub fn doLoadGenOnInferenceThread(sch: *Scheduler, params: anytype, modality: ge
         const peak = gen_mod.estimatePeakResidentBytes(sch.io, params.model_dir, backend_type);
         const page = mlx.weightsPage();
         const bill = mediaBill(peak, if (page) gen_mod.sumSafetensorsAt(sch.io, params.model_dir) else 0, page);
-        const avail = availForLoad(sch.io, bill.ram);
+        const avail = availForLoad(sch.registry, sch.io, bill.ram);
         const gb = 1024.0 * 1024.0 * 1024.0;
         log.info("[preflight] media peak ~{d:.2} GB (staged residency), available {d:.2} GB\n", .{
             @as(f64, @floatFromInt(peak)) / gb,
