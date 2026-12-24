@@ -64,6 +64,7 @@ pub fn rowMask(s: mlx.mlx_stream, blocks: mlx.mlx_array, kv: c_int, ratio: c_int
 const testing = std.testing;
 
 test "qsa mask: the one-row kernel equals the op chain for sorted selections with sentinels and tails" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     defer override = null;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x9A5C);

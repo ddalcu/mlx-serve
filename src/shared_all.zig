@@ -68,6 +68,7 @@ pub const cells = .{
     @import("mlx/pool.zig").poolCap_shared,
     @import("mlx/ffi.zig").wired_limit_shared,
     @import("mlx/ffi.zig").wired_line_shared,
+    @import("mlx/ffi.zig").cuda_graphs_shared,
     @import("mlx/ffi.zig").latch_shared,
     @import("mlx/ffi.zig").fault_chunk,
     @import("mlx/ffi.zig").fault_step,

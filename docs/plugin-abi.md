@@ -162,7 +162,7 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `verify_truncates` | `bool` | `false` | A rejected draft rolls back by truncating the KV cache (an attention trunk): no snapshot, no re-forward. |
 | `merged_state` | `bool` | `false` | A batch's recurrent state is read and written only through `CacheOps.state_rows` / `set_state_rows`, so the engine may keep it merged across batched ticks instead of re-stacking every layer each tick. |
 | `slot_state` | `bool` | `false` | Module-owned state (`owns_decode_state`) kept per slot (`Forward.slots`, `release_slot`, `activate_slot`): requests interleave and batch instead of running single-flight. |
-| `ablation` | `bool` | `false` | The forward honours `Forward.ablation` on every pass that writes the residual stream (a native drafter's rounds included). A plugin that resumes its own state across requests (`CacheHooks.resume_prompt`) resumes only under the same `Ablation.keys` entry. |
+| `ablation` | `bool` | `false` | The forward honours `Forward.ablation` on every pass that writes the residual stream (a native drafter's rounds included). A plugin that resumes its own state across requests (`CacheHooks.resume_prompt`) resumes only under the same `Ablation.keys` entry, or plain state for a slot that is plain or `Ablation.shared`. |
 | `prompt_last_row` | `bool` | `false` | A prompt forward asked for `Logits.last_row` returns its last row's logits alone, bit-identical to that row of its `.all_rows` result, and still every hidden and captured row it is asked for. The host asks for it on the prefill's prompt forwards unless the request echoes prompt logprobs. |
 | `experts_stream` | `bool` | `false` | The load streams an MLX pack's routed experts on the `stream_experts` setting (`sdk/weights/streamed.zig`): the preflight bills their slot rows, not the experts. Without it the setting is refused by name. |
 | `served_context` | `bool` | `false` | The load reports the context it serves (`LoadCtx.reportGrant`), and the host holds it to that. A model that streams its weights should: one that does not serves the context it was asked for, and the host warns. |
@@ -174,8 +174,9 @@ Model facts the host keeps once at load. Defaults are the generic model's.
 | `tensor_batched` | `bool` | `false` | On a tensor group, opt in alongside `batches_decode` to interleaved text requests and `Mode.batched_rows`. See `DistHooks` for the per-rank contract. Older plugins keep one live request. |
 | `dflash_flat_verify` | `bool` | `false` | With `dflash_policy`: verify cost scales flatly with row count (~1.0x..1.7x across 1..16 rows for dense trunk + narrow MXFP4 MoE vs GLM's ~1.0x..3.9x), so EVICT prices rows with the flat verify ladder (`VerifyLadder.nemochonk`). |
 | `tensor_media` | `bool` | `false` | Take a prompt step's encoded media rows on every tensor rank (see `DistHooks`). Without it the host refuses media for a `ModelTable.dist` plugin on a tensor group. |
+| `experts_stream_prefetch` | `bool` | `false` | Opts into double-buffered next-group SSD prefetch on `Streamed.openPack` / `packBytes` (used by `moe.zig` `sortedGroups`). Plugins with their own streamed loop leave this unset so they keep one transient window. |
 | `tensor_follows_verify` | `bool` | `false` | On a tensor group with one live request, rank zero may check drafts with `Mode.verify`. Its next position tells each worker how many of the first rows stay, at least one: the host cuts the worker's KV and restores its recurrent state from `StateSlot.state_seq` and `.conv_input`, so every recurrent layer files both. |
-| `_` | `u21` | `0` |  |
+| `_` | `u20` | `0` |  |
 
 ### `ThinkingDefault` (enum(u8))
 
@@ -662,8 +663,9 @@ Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i
 |---|---|---|---|
 | `size` | `u32` | `@sizeOf(Ablation)` |  |
 | `directions` | `Array` | `.{}` | Unit directions `[slots, hidden]` f32, one row per `Forward.slots` entry. |
-| `strengths` | `Span(f32)` | `.{}` | One per slot, in [0, 1]; 0 = that slot is not ablated. |
+| `strengths` | `Span(f32)` | `.{}` | One per slot, in [0, 30]; 0 = that slot is not ablated. |
 | `keys` | `Span(u64)` | `.{}` | One per slot: the profile's identity with the strength folded in (equal keys ablate identically); 0 = none. |
+| `shared` | `Span(u8)` | `.{}` | One per slot: 1 when it shares the unablated requests' cache. It continues plain rows, never an isolated slot's, and its own rows count as plain. Empty or 0 = isolated. |
 
 ### `Offload` (extern struct)
 
@@ -1223,6 +1225,7 @@ The machine and launch facts a bill reads (the host fills them; a bill never rea
 | `low_mem` | `bool` | `false` | iOS, `MLXSERVE_LOWMEM=1`, or RAM at most 17 GiB: stage the large encoders per request. |
 | `ram_total` | `u64` | `0` | Host RAM in bytes, total and what the OS will grant now (free + file-backed + purgeable); 0 = unknown. |
 | `ram_available` | `u64` | `0` |  |
+| `mxfp8` | `bool` | `false` | CUDA with FP8 tensor cores, and `--no-w8a8` not given: a media DiT may load as MXFP8 copies instead. Read it through `takesMxfp8`: an older host's `Machine` ends before it. |
 
 ### `LoadCtx` (extern struct)
 

@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- **Edits are written faster when the reply repeats a file with small changes**: a draft copied from the prompt goes on past a single changed token, and later copies carry the new one (Qwen3.6-27B with MTP: 28% more tok/s over five file edits on an M5 Ultra).
+
+- **Control-token spellings in chat content stay text in two more cases**: a sanitize marker (U+F0000/U+F0001) inside a spelling no longer unmarks it, and DeepSeek's fullwidth-bar tags count as control tokens on every model even when not flagged special (DeepSeek-V4.1's task and reminder tokens, the FIM tags of DeepSeek V3/R1).
+
+- **Qwen3-TTS Base clones a clip's delivery, not just its voice**: send `ref_text`, the transcript of `ref_audio`, and speech continues the recording; `warm_only` readies up to 8 clips to switch between.
+
+- **Requests that arrive together with the same prompt read it once** for models that own their cache (DeepSeek-V4.1, outside plugins): the prompt is saved when it has been read, not when its answer ends.
+
+- **A multi-Mac server whose model failed to load now exits on SIGTERM** instead of hanging until killed.
+
+- **`--ctx-size` above 262144 now applies to a DeepSeek-V4.1 pack running with `stream_experts`**, and a streamed model advertises the context it actually serves instead of the one it was asked for (#2037).
+
+- **A full prefix cache keeps answers again** for models that own their cache (DeepSeek-V4.1, outside plugins): a finished answer and a prompt now make room by age.
+
+- **A model can run an ablation from its settings**: `model-settings.json` takes `"ablation": {"profile", "strength", "prefix_cache"}` for requests that name none, and a strength now goes up to 30.
+
+- **NemoChonk reads long prompts faster**: on Metal, sparse attention picks its positions with a radix select instead of sorting them all (about 6% more prompt tok/s at 53k tokens on an M4 Max).
+
+- **`X-Ablation` works on DeepSeek-V4.1 under `--dist tensor`**: every Mac runs the request's ablation.
+
 - **NemoChonk takes images on `--dist tensor`**, with or without batched decode, and a plugin that cannot is refused by name instead of giving its ranks different rows.
 
 - **A request under a cache variant starts cold on a model that keeps its own conversation state** (DeepSeek-V4.1 streamed or split): `+glp`, adapter and `X-Cache-Group` requests no longer resume another request's rows.
@@ -14,7 +34,7 @@
 
 - **`--lora` and `--glp` are refused where nothing would apply them** (llama.cpp GGUFs and the other engines beside MLX) instead of being silently ignored; a pack on the Neural Engine falls back to the GPU (#2013).
 
-- **Live facial and head motion from speech**: `stella_gnm_motion` packs (15 or 30 fps) serve `POST /v1/audio/motion` in chunks or whole clips, and `/v1/audio/conversation?motion_model=` streams the listener's motion.
+- **Live facial, head and body motion from speech**: `stella_gnm_motion` packs (15 or 30 fps, body channels where the pack has them) serve `POST /v1/audio/motion` in chunks or whole clips, and `/v1/audio/conversation?motion_model=` streams the listener's motion.
 
 - **A chat request to an embedding model is refused** with a pointer to `/v1/embeddings`, instead of answering with repeated noise, and such a model is no longer picked as the default.
 

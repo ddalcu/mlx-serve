@@ -740,7 +740,10 @@ test "trellis2 sparse: a convolution split into blocks equals the one-block resu
     const want = try gpa.dupe(f32, try arrayF32(&sc, try conv.forwardRows(&sc, xa, nbr, n)));
     defer gpa.free(want);
     const got = try arrayF32(&sc, try conv.forwardRows(&sc, xa, nbr, 256));
-    try testing.expectEqualSlices(f32, want, got);
+    // CUDA's matmul rounds by its row count.
+    if (mlx.cudaAvailable()) {
+        for (want, got) |w, o| try testing.expectApproxEqAbs(w, o, 1e-2);
+    } else try testing.expectEqualSlices(f32, want, got);
 }
 
 test "trellis2 sparse: a null weight and bias is the non-affine LayerNorm" {

@@ -141,9 +141,7 @@ pub const LayerPolicy = struct {
     /// `max_route_ids`, the default: every declined miss stays transient, as before.
     decode_window: u32 = max_route_ids,
     /// A plan beside other live routes of the layer: their slots (`held`) are
-    /// never victims, and its transient loads take rows from `transient_base`.
-    /// `held` is a prefill plan's: a decode plan takes none (the stream's phase
-    /// change leaves decode one window and no held base).
+    /// never victims (in either prefill or decode), and its transient loads take rows from `transient_base`.
 
     /// `held_rows`, the route's window as the stream finds it (each row the expert whose
     /// record of this layer it holds, `no_expert` none): a transient miss takes the row that holds its record, the
@@ -568,7 +566,6 @@ pub const LayerPolicy = struct {
 
     pub fn planWith(p: *LayerPolicy, ids: []const u16, phase: Phase, out: *Plan, opts: PlanOpts) void {
         std.debug.assert(ids.len > 0 and ids.len <= max_route_ids);
-        std.debug.assert(phase == .prefill or opts.held.len == 0);
         for (opts.held) |s| p.held.set(s);
         defer for (opts.held) |s| p.held.unset(s);
         out.* = .{ .phase = phase, .n_ids = @intCast(ids.len) };
@@ -847,7 +844,7 @@ pub const LayerPolicy = struct {
     fn admitPast(p: *LayerPolicy, out: *Plan, transient: []u16, keep: u32) usize {
         var n_v: usize = 0;
         for (p.slot_to_expert[0..p.capacity], 0..) |e, s| {
-            if (e == no_expert or p.in_route.isSet(e)) continue;
+            if (e == no_expert or p.in_route.isSet(e) or p.held.isSet(s)) continue;
             p.victims[n_v] = @intCast(s);
             n_v += 1;
         }
@@ -879,8 +876,8 @@ pub const LayerPolicy = struct {
         const cap = p.capacity;
         var n_cand: usize = 0;
         var n_evictable: usize = 0;
-        for (p.slot_to_expert[0..cap]) |e| {
-            if (e == no_expert or p.in_route.isSet(e)) continue;
+        for (p.slot_to_expert[0..cap], 0..) |e, s| {
+            if (e == no_expert or p.in_route.isSet(e) or p.held.isSet(s)) continue;
             p.candidates[n_cand] = e;
             n_cand += 1;
             n_evictable += 1;
@@ -912,7 +909,7 @@ pub const LayerPolicy = struct {
 
         var n_victims: usize = 0;
         for (p.slot_to_expert[0..cap], 0..) |e, s| {
-            if (e == no_expert or p.in_route.isSet(e) or p.retained.isSet(e)) continue;
+            if (e == no_expert or p.in_route.isSet(e) or p.retained.isSet(e) or p.held.isSet(s)) continue;
             p.victims[n_victims] = @intCast(s);
             n_victims += 1;
         }

@@ -972,13 +972,11 @@ test "boundedPrefillChunk: DeepSeek-V4.1 attends a window plus its index picks, 
 }
 
 test "effectivePrefillChunk: an arch with no prefill score tensor defaults to the wide chunk, still under the pin and an explicit width" {
-    const saved = .{ generate_mod.prefillCli().override, generate_mod.prefillCli().explicit };
-    defer {
-        generate_mod.prefillCli().override = saved[0];
-        generate_mod.prefillCli().explicit = saved[1];
-    }
+    const saved = generate_mod.prefillCli().*;
+    defer generate_mod.prefillCli().* = saved;
     generate_mod.prefillCli().override = 8192;
     generate_mod.prefillCli().explicit = false;
+    generate_mod.prefillCli().machine_cap = std.math.maxInt(usize); // CUDA boxes cap it
     try testing.expectEqual(WIDE_PREFILL_CHUNK, effectivePrefillChunk(0, 64, 32768, true, true, false, 0));
     try testing.expectEqual(WIDE_PREFILL_CHUNK, effectivePrefillChunk(0, 64, 32768, true, true, false, WIDE_PREFILL_CHUNK));
     try testing.expectEqual(@as(usize, 8192), effectivePrefillChunk(0, 64, 32768, true, true, false, 8192));

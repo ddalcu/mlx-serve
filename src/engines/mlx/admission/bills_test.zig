@@ -20,6 +20,8 @@ const prefillTransientReserve = @import("bills.zig").prefillTransientReserve;
 const prefillTransientReserveAtKv = @import("bills.zig").prefillTransientReserveAtKv;
 const qsaMaskBytes = @import("../../../plugins/qwen4_exp/bill.zig").qsaMaskBytes;
 const aneGateHeadroom = @import("bills.zig").aneGateHeadroom;
+const autoPrefillChunkCap = @import("prefill_chunk.zig").autoPrefillChunkCap;
+const mlx = @import("../../../mlx/ffi.zig");
 const PREFILL_CHUNK_LADDER = @import("prefill_chunk.zig").PREFILL_CHUNK_LADDER;
 const PREFILL_RESERVE_BUDGET_SHARE = @import("prefill_chunk.zig").PREFILL_RESERVE_BUDGET_SHARE;
 const HOT_CACHE_FLOOR_BYTES = @import("prefill_chunk.zig").HOT_CACHE_FLOOR_BYTES;
@@ -215,6 +217,7 @@ test "planHotCache: an out-of-the-box boot gets the whole remaining headroom, ne
     const cap: u64 = @min(serving / PREFILL_RESERVE_BUDGET_SHARE, (serving -| sizer_ctx_kv) -| HOT_CACHE_FLOOR_BYTES);
     for (PREFILL_CHUNK_LADDER) |c| {
         if (c <= boot.chunk) break;
+        if (c > autoPrefillChunkCap(mlx.cudaAvailable())) continue;
         try t.expect(prefillTransientReserve(&cfg, kv_bits, c) > cap);
     }
 
@@ -913,6 +916,8 @@ test "prefillDequantWeightBytes: affine-quantized weights only, and it reads the
     cfg.intermediate_size_declared = true;
     cfg.quant_bits = 4;
     cfg.quant_mode = .affine;
+    defer prefill_dq_gemm.prefill_dq_gemm_override = null;
+    prefill_dq_gemm.prefill_dq_gemm_override = true; // off by default on CUDA
     try t.expectEqual(@as(u64, 3 * 19968 * 6656 * 2), prefillDequantWeightBytes(&cfg));
 
     // Dense bf16: the route never runs, and the measurement agrees — a bf16
@@ -929,7 +934,6 @@ test "prefillDequantWeightBytes: affine-quantized weights only, and it reads the
 
     // The estimator must not bill an allocation the kill switch removed.
     prefill_dq_gemm.prefill_dq_gemm_override = false;
-    defer prefill_dq_gemm.prefill_dq_gemm_override = null;
     try t.expectEqual(@as(u64, 0), prefillDequantWeightBytes(&cfg));
 }
 

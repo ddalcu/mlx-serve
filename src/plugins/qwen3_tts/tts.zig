@@ -40,6 +40,7 @@ const gelu_block = @import("../../sdk/blocks/mlp/gelu.zig");
 const snake_block = @import("../../sdk/blocks/vae/snake.zig");
 const oobleck = @import("../../sdk/blocks/vae/oobleck.zig");
 const fused_rows = @import("../../sdk/blocks/linear/fused_rows.zig");
+const encoder = @import("encoder.zig");
 
 const Weights = model_mod.Weights;
 
@@ -1107,8 +1108,13 @@ pub const TtsModel = struct {
         language: ?i32 = null,
         /// The instruct turn's token ids (`Synthesizer.buildInstructIds`).
         instruct_ids: ?[]const i32 = null,
+        /// The clip itself, beside its embedding: the talker continues it (Base).
+        clip: ?Clip = null,
         seed: u64 = 0,
     };
+
+    /// A reference clip as the talker reads it: its codes `[T, 16]` and its transcript's token ids.
+    pub const Clip = struct { codes: mlx.mlx_array, text_ids: []const i32 };
 
     /// The talker's first input and the text it still has to read.
     const Prefill = struct {
@@ -1119,8 +1125,8 @@ pub const TtsModel = struct {
     };
 
     /// The reference's input layout: `[instruct] role, codec prefix (+ voice) under tts_pad/tts_bos, text`. A Base
-    /// checkpoint streams its text (first token in the prefix, the rest a position a frame); VoiceDesign and
-    /// CustomVoice read all of it in the prefix, as the reference runs them.
+    /// checkpoint streams its text (first token in the prefix, the rest a position a frame; behind a clip,
+    /// `clipPrompt`); VoiceDesign and CustomVoice read all of it in the prefix, as the reference runs them.
     fn prefill(self: *const TtsModel, input_ids: []const i32, cond: Cond) !Prefill {
         const s = self.s;
         const cfg = &self.cfg;
@@ -1196,6 +1202,15 @@ pub const TtsModel = struct {
         parts[n..][0..2].* = .{ role, combined };
         n += 2;
 
+        if (cond.clip) |clip| {
+            const text = try sliceSeq(text_embed, 3, n_ids - 5, hc, s);
+            defer _ = mlx.mlx_array_free(text);
+            const p = try self.clipPrompt(clip, text, tts_eos, tts_pad, codec_bos);
+            defer _ = mlx.mlx_array_free(p.seq);
+            errdefer _ = mlx.mlx_array_free(p.trailing);
+            parts[n] = p.seq;
+            return .{ .seq = try concat(parts[0 .. n + 1], 1, s), .trailing = p.trailing, .tts_pad = tts_pad };
+        }
         if (cfg.kind == .base) {
             // first_text = text_embed[:, 3:4, :] + codec_bos; trailing = concat([text_embed[:, 4:-5, :], tts_eos])
             const text3 = try sliceSeq(text_embed, 3, 4, hc, s);
@@ -1224,6 +1239,30 @@ pub const TtsModel = struct {
         const seq = try concat(parts[0 .. n + 2], 1, s);
         errdefer _ = mlx.mlx_array_free(seq);
         return .{ .seq = seq, .trailing = try sliceSeq(text_embed, 0, 0, hc, s), .tts_pad = tts_pad };
+    }
+
+    /// The reference's `generate_icl_prompt`, streaming: the clip's transcript, the text and tts_eos, a position each
+    /// over codec_bos and the clip's frames. Text past the last frame trails; frames past the last word read tts_pad.
+    fn clipPrompt(self: *const TtsModel, clip: Clip, text: mlx.mlx_array, tts_eos: mlx.mlx_array, tts_pad: mlx.mlx_array, codec_bos: mlx.mlx_array) !struct { seq: mlx.mlx_array, trailing: mlx.mlx_array } {
+        var g = ops.Graph.init(self.allocator, self.s);
+        defer g.deinit();
+        const words = try g.concat(&.{ try g.adopt(try self.projectText(clip.text_ids)), text, tts_eos }, 1);
+        const frames = ops.shape(clip.codes)[0];
+        // The 16 codes of a frame are one position: the sum of their embeddings, in f32 as torch sums bf16.
+        var sum = try g.zeros(&.{ 1, 1 }, .float32);
+        for (0..self.cfg.num_code_groups) |q| {
+            const table = if (q == 0) self.codec_embedding else self.cp_codec_embedding[q - 1];
+            const ids = try g.reshape(try g.sliceAxis(clip.codes, 1, @intCast(q), @intCast(q + 1)), &.{frames});
+            sum = try g.add(sum, try g.take(table, ids, 0));
+        }
+        const heard = try g.expandDims(try g.astype(sum, ops.dtype(self.codec_embedding)), 0);
+        const codec = try g.concat(&.{ codec_bos, heard }, 1);
+        const n_words = ops.shape(words)[1];
+        const n_codec = frames + 1;
+        const read = @min(n_words, n_codec);
+        var over = try g.sliceAxis(words, 1, 0, read);
+        if (n_codec > read) over = try g.concat(&.{ over, try g.broadcast(tts_pad, &.{ 1, n_codec - read, ops.shape(words)[2] }) }, 1);
+        return .{ .seq = g.escape(try g.add(over, codec)), .trailing = g.escape(try g.sliceAxis(words, 1, read, n_words)) };
     }
 
     /// Generate the `[T, 16]` codebook matrix from text token ids under `cond`. Caller owns the returned slice.
@@ -2652,9 +2691,11 @@ fn freeSpkMap(map: *SpkMap) void {
 // the caller frees like any freshly-embedded array, so `synthesize`'s existing
 // defer stays correct on hit, miss, and cache-off paths alike. Touched only on
 // the inference thread (synthesize runs via the gen queue) — no locking.
+// A transcript clone also reads the clip's codes (`encoder.encode`), a pure function of the samples too: they join
+// the clip's entry, whatever transcript comes with it.
 const SpkEmbCache = struct {
-    const CAP = 4;
-    const Entry = struct { hash: u64, emb: mlx.mlx_array, last_use: u64 };
+    const CAP = 8;
+    const Entry = struct { hash: u64, emb: mlx.mlx_array, codes: ?mlx.mlx_array = null, last_use: u64 };
     entries: [CAP]?Entry = @splat(null),
     tick: u64 = 0,
 
@@ -2703,17 +2744,33 @@ const SpkEmbCache = struct {
                 victim_lu = e.last_use;
             }
         }
-        if (self.entries[victim]) |e| _ = mlx.mlx_array_free(e.emb);
+        if (self.entries[victim]) |e| free(e);
         self.entries[victim] = .{ .hash = hash, .emb = emb, .last_use = self.tick };
+    }
+
+    /// The codes slot of a cached clip; borrowed, until the clip is evicted.
+    fn codesOf(self: *SpkEmbCache, hash: u64) ?*?mlx.mlx_array {
+        for (&self.entries) |*slot| if (slot.*) |*e| if (e.hash == hash) return &e.codes;
+        return null;
+    }
+
+    fn free(e: Entry) void {
+        _ = mlx.mlx_array_free(e.emb);
+        if (e.codes) |c| _ = mlx.mlx_array_free(c);
     }
 
     fn deinit(self: *SpkEmbCache) void {
         for (&self.entries) |*slot| {
-            if (slot.*) |e| _ = mlx.mlx_array_free(e.emb);
+            if (slot.*) |e| free(e);
             slot.* = null;
         }
     }
 };
+
+/// The clip-cache key of `ref`.
+fn clipHash(ref: []const f32) u64 {
+    return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ref));
+}
 
 /// The cached clone path: hash the clip samples, serve a prior embedding on a
 /// hit, otherwise embed + materialize + eval + insert. Always returns an OWNED
@@ -2722,7 +2779,7 @@ const SpkEmbCache = struct {
 fn resolveSpeakerEmbedding(enc: *SpeakerEncoder, cache: *SpkEmbCache, ref: []const f32) !mlx.mlx_array {
     const io_t = std.Io.Threaded.global_single_threaded.io();
     const t0 = std.Io.Timestamp.now(io_t, .boot);
-    const hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ref));
+    const hash = clipHash(ref);
     if (cache.get(hash)) |hit| {
         const ns: u64 = @intCast(t0.untilNow(io_t, .boot).nanoseconds);
         log.info("[tts] speaker embedding: cache hit ({d:.2} ms)\n", .{@as(f64, @floatFromInt(ns)) / 1e6});
@@ -2755,18 +2812,23 @@ pub const Synthesizer = struct {
     /// Voice-clone speaker embeddings, keyed by clip content. Lives on the
     /// loaded model (not a global) so unload frees the arrays with it.
     spk_cache: SpkEmbCache = .{},
+    /// Where `clipCodes` finds the speech tokenizer's encoder; owned.
+    model_dir: []const u8,
 
     pub fn load(io: std.Io, allocator: std.mem.Allocator, s: S, model_dir: []const u8) !Synthesizer {
         var model = try loadModel(io, allocator, s, model_dir);
         errdefer model.deinit();
         var codec = try loadCodecDecoder(io, allocator, s, model_dir);
         errdefer codec.deinit();
+        const dir = try allocator.dupe(u8, model_dir);
+        errdefer allocator.free(dir);
         const tok = try tokenizer_mod.loadTokenizerAny(io, allocator, model_dir);
-        return .{ .model = model, .codec = codec, .tokenizer = tok, .allocator = allocator };
+        return .{ .model = model, .codec = codec, .tokenizer = tok, .allocator = allocator, .model_dir = dir };
     }
 
     pub fn deinit(self: *Synthesizer) void {
         self.spk_cache.deinit();
+        self.allocator.free(self.model_dir);
         self.model.deinit();
         self.codec.deinit();
         self.tokenizer.deinit();
@@ -2814,24 +2876,40 @@ pub const Synthesizer = struct {
     /// (docs/qwentts-cache.md "pre-warm" — the only lever for the FIRST
     /// sentence: the app fires this when voice mode starts / a clone-voiced
     /// agent is selected, so sentence 1 skips the cold ECAPA forward).
-    /// Returns true when the clip was already cached. Errors when the checkpoint cannot
+    /// `transcribed`: warm the clip's codes too, for requests that send its transcript.
+    /// Returns true when all of it was already cached. Errors when the checkpoint cannot
     /// clone (the caller turns that into a named 400, never a silent no-op).
-    pub fn warmSpeaker(self: *Synthesizer, ref: []const f32) !bool {
+    pub fn warmSpeaker(self: *Synthesizer, ref: []const f32, transcribed: bool) !bool {
         const sp = if (self.model.speaker) |*s_| s_ else return error.NoSpeakerEncoder;
-        const hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ref));
-        if (self.spk_cache.get(hash)) |hit| {
-            _ = mlx.mlx_array_free(hit); // get() hands back a +1 ref
-            return true;
-        }
+        const cached = if (self.spk_cache.codesOf(clipHash(ref))) |codes| !transcribed or codes.* != null else false;
         const emb = try resolveSpeakerEmbedding(sp, &self.spk_cache, ref);
         _ = mlx.mlx_array_free(emb);
-        return false;
+        if (transcribed) _ = try self.clipCodes(ref);
+        return cached;
+    }
+
+    /// The codes `[T, 16]` of a clip whose embedding is already in the cache; the cache keeps them.
+    fn clipCodes(self: *Synthesizer, ref: []const f32) !mlx.mlx_array {
+        const slot = self.spk_cache.codesOf(clipHash(ref)) orelse return error.SpkCacheMiss;
+        if (slot.*) |codes| {
+            log.info("[tts] reference codes: cache hit\n", .{});
+            return codes;
+        }
+        const io = std.Io.Threaded.global_single_threaded.io();
+        const t0 = std.Io.Timestamp.now(io, .boot);
+        const codes = try encoder.encode(io, self.allocator, self.model.s, self.model_dir, ref);
+        slot.* = codes;
+        const ns: u64 = @intCast(t0.untilNow(io, .boot).nanoseconds);
+        log.info("[tts] reference codes: {d} frames encoded in {d:.1} ms (cached for reuse)\n", .{ mlx.getShape(codes)[0], @as(f64, @floatFromInt(ns)) / 1e6 });
+        return codes;
     }
 
     /// What a request asks of the voice; the plugin has checked each field against the checkpoint's kind.
     pub const Request = struct {
         /// 24 kHz mono samples to clone (a checkpoint with a speaker encoder).
         ref_audio: ?[]const f32 = null,
+        /// What `ref_audio` says: the talker then continues the clip, delivery and all, not just its voice.
+        ref_text: ?[]const u8 = null,
         /// A built-in voice (CustomVoice).
         speaker: ?*const TtsConfig.Speaker = null,
         /// A voice description (VoiceDesign) or a style (1.7B CustomVoice).
@@ -2858,12 +2936,19 @@ pub const Synthesizer = struct {
                 spk_emb = try resolveSpeakerEmbedding(sp, &self.spk_cache, ref);
             }
         }
+        var clip: ?TtsModel.Clip = null;
+        defer if (clip) |c| self.allocator.free(c.text_ids);
+        if (req.ref_text) |said| {
+            const codes = try self.clipCodes(req.ref_audio orelse return error.NoReferenceClip);
+            clip = .{ .codes = codes, .text_ids = @ptrCast(try self.tokenizer.encode(self.allocator, said)) };
+        }
         const t1 = std.Io.Timestamp.now(io_t, .boot);
         const codes = try self.model.generateCodes(ids, max_frames, progress, .{
             .speaker_embed = spk_emb,
             .speaker_id = if (req.speaker) |sp| sp.id else null,
             .language = self.model.cfg.spokenLanguage(req.speaker, req.language),
             .instruct_ids = instruct_ids,
+            .clip = clip,
             .seed = req.seed,
         });
         const gen_ns: u64 = @intCast(t1.untilNow(io_t, .boot).nanoseconds);
@@ -2871,7 +2956,8 @@ pub const Synthesizer = struct {
         if (codes.len == 0) return self.allocator.alloc(f32, 0);
         if (progress) |p| p.emit("Decoding audio", 0, 0);
         const t2 = std.Io.Timestamp.now(io_t, .boot);
-        const wav = try self.codec.decode(codes);
+        const heard: []const [16]u32 = if (clip) |c| @ptrCast(mlx.mlx_array_data_uint32(c.codes).?[0..mlx.mlx_array_size(c.codes)]) else &.{};
+        const wav = try self.codec.decodeAfter(heard, codes);
         const dec_ns: u64 = @intCast(t2.untilNow(io_t, .boot).nanoseconds);
         log.info("[tts] generate {d:.1} ms ({d} frames), codec decode {d:.1} ms\n", .{ @as(f64, @floatFromInt(gen_ns)) / 1e6, codes.len, @as(f64, @floatFromInt(dec_ns)) / 1e6 });
         return wav;
@@ -3240,6 +3326,8 @@ pub const CodecDecoder = struct {
     s: S,
     /// The upsampling blocks' convs and activations; the Snake math stays f32 inside its kernels.
     dt: mlx.mlx_dtype,
+    /// The pack also ships the encoder a transcript clone needs (`encoder.zig`).
+    has_encoder: bool,
 
     rvq_first_cb: mlx.mlx_array, // [2048, 256]
     rvq_first_oproj: mlx.mlx_array, // conv [512,1,256]
@@ -3296,6 +3384,20 @@ pub const CodecDecoder = struct {
         _ = mlx.mlx_array_free(self.out_snake_b);
         _ = mlx.mlx_array_free(self.out_conv_w);
         _ = mlx.mlx_array_free(self.out_conv_b);
+    }
+
+    /// The frames the decoder's transformer looks back over.
+    const context_frames = 72;
+
+    /// `decode(codes)` as it sounds right after `heard`: the end of it is decoded too and cut off.
+    pub fn decodeAfter(self: *CodecDecoder, heard: []const [16]u32, codes: []const [16]u32) ![]f32 {
+        const context = heard[heard.len - @min(heard.len, context_frames) ..];
+        if (context.len == 0) return self.decode(codes);
+        const all = try std.mem.concat(self.allocator, [16]u32, &.{ context, codes });
+        defer self.allocator.free(all);
+        const wav = try self.decode(all);
+        defer self.allocator.free(wav);
+        return self.allocator.dupe(f32, wav[wav.len / all.len * context.len ..]);
     }
 
     /// Decode codes [T][16] → waveform samples (f32, owned).
@@ -3602,6 +3704,7 @@ pub fn loadCodecDecoder(io: std.Io, allocator: std.mem.Allocator, s: S, model_di
     d.allocator = allocator;
     d.s = s;
     d.dt = codec_dt_override orelse if (mlx.streamIsGpu(s)) .float16 else .float32;
+    d.has_encoder = encoder.ships(&w);
 
     // Quantizer.
     d.rvq_first_cb = try computeCodebook(&w, allocator, s, "decoder.quantizer.rvq_first.vq.layers.0._codebook", .{});
@@ -3968,6 +4071,94 @@ test "a voice prefix matches the reference" {
     try std.testing.expect(cos > 0.9999);
     try std.testing.expect(@abs(rms_ratio - 1) < 1e-3);
     for (codes[0], ref_codes[0..16]) |c, r| try std.testing.expectEqual(@as(u32, @intCast(r)), c);
+}
+
+/// Cosine and rms ratio of `got` against `want`.
+fn agreement(got: []const f32, want: []const f32) !struct { cos: f64, rms: f64 } {
+    try std.testing.expectEqual(want.len, got.len);
+    var dot: f64 = 0;
+    var gg: f64 = 0;
+    var ww: f64 = 0;
+    for (got, want) |g, w| {
+        dot += @as(f64, g) * w;
+        gg += @as(f64, g) * g;
+        ww += @as(f64, w) * w;
+    }
+    return .{ .cos = dot / @sqrt(gg * ww), .rms = @sqrt(gg / ww) };
+}
+
+// A transcript clone against Qwen's own package (tests/dump_qwen3_tts_icl_fixture.py, f32 on the CPU): the clip's codes,
+// the talker's first input and the text left to feed, frame 0 of a greedy run, and the decode behind the clip.
+//   TTS_ICL_MODEL = a Base pack of the dump's size; TTS_ICL_FIXTURE = the dump's folder
+test "a transcript clone matches the reference" {
+    const model_dir = std.mem.span(std.c.getenv("TTS_ICL_MODEL") orelse return error.SkipZigTest);
+    const fx = std.mem.span(std.c.getenv("TTS_ICL_FIXTURE") orelse return error.SkipZigTest);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var f32s: [4][]f32 = undefined;
+    inline for (.{ "ref", "prefill", "trailing", "audio" }, &f32s) |n, *x| x.* = try readF32File(io, a, try std.fmt.allocPrint(a, "{s}/" ++ n ++ ".f32", .{fx}));
+    const ref, const want_prefill, const want_trailing, const want_audio = f32s;
+    var texts: [2][]u8 = undefined;
+    inline for (.{ "ref_text", "text" }, &texts) |n, *x| x.* = try std.Io.Dir.cwd().readFileAlloc(io, try std.fmt.allocPrint(a, "{s}/" ++ n ++ ".txt", .{fx}), a, .limited(4096));
+    var want_codes: [2][]const [16]u32 = undefined;
+    inline for (.{ "ref_codes", "codes" }, &want_codes) |n, *x| x.* = @ptrCast(try readI32File(io, a, try std.fmt.allocPrint(a, "{s}/" ++ n ++ ".i32", .{fx})));
+
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var synth = try Synthesizer.load(io, std.testing.allocator, s, model_dir);
+    defer synth.deinit();
+    const m = &synth.model;
+    m.cfg.rep_penalty = 1.0;
+    m.cfg.temperature = 0.0;
+
+    _ = try synth.warmSpeaker(ref, true);
+    const codes = try synth.clipCodes(ref);
+    const got_codes = mlx.mlx_array_data_uint32(codes).?[0..mlx.mlx_array_size(codes)];
+    const flat: []const u32 = @ptrCast(want_codes[0]);
+    try std.testing.expectEqual(flat.len, got_codes.len);
+    var same: usize = 0;
+    for (got_codes, flat) |g, w| same += @intFromBool(g == w);
+
+    const ids = try synth.buildInputIds(texts[1]);
+    defer std.testing.allocator.free(ids);
+    const emb = synth.spk_cache.get(clipHash(ref)).?;
+    defer _ = mlx.mlx_array_free(emb);
+    const cond: TtsModel.Cond = .{ .speaker_embed = emb, .clip = .{ .codes = codes, .text_ids = @ptrCast(try synth.tokenizer.encode(a, texts[0])) } };
+    const pf = try m.prefill(ids, cond);
+    defer for ([_]mlx.mlx_array{ pf.seq, pf.trailing, pf.tts_pad }) |x| {
+        _ = mlx.mlx_array_free(x);
+    };
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    // With no text left the reference trails its padding row.
+    const left = if (mlx.getShape(pf.trailing)[1] == 0) pf.tts_pad else pf.trailing;
+    var got: [2][]const f32 = undefined;
+    for ([_]mlx.mlx_array{ pf.seq, left }, &got) |x, *out| {
+        const y = try g.astype(x, .float32);
+        try ops.eval(y);
+        out.* = mlx.mlx_array_data_float32(y).?[0..mlx.mlx_array_size(y)];
+    }
+    const prefix = try agreement(got[0], want_prefill);
+    const trailing = try agreement(got[1], want_trailing);
+
+    const frames = try m.generateCodes(ids, @intCast(want_codes[1].len), null, cond);
+    defer std.testing.allocator.free(frames);
+    var chain: usize = 0;
+    while (chain < frames.len and frames[chain][0] == want_codes[1][chain][0]) chain += 1;
+    const wav = try synth.codec.decodeAfter(want_codes[0], want_codes[1]);
+    defer std.testing.allocator.free(wav);
+    const audio = try agreement(wav, want_audio);
+    std.debug.print("[tts-icl] clip codes {d}/{d}; prefix {d:.6} rms {d:.5}; trailing {d:.6} rms {d:.5}; greedy code0 chain {d}/{d}; audio {d:.5} rms {d:.5}\n", .{ same, flat.len, prefix.cos, prefix.rms, trailing.cos, trailing.rms, chain, want_codes[1].len, audio.cos, audio.rms });
+    try std.testing.expect(same * 100 >= flat.len * 99);
+    for ([_]@TypeOf(prefix){ prefix, trailing }) |x| {
+        try std.testing.expect(x.cos > 0.999);
+        try std.testing.expect(@abs(x.rms - 1) < 5e-3);
+    }
+    try std.testing.expect(chain > 0);
+    try std.testing.expect(audio.cos > 0.99);
+    try std.testing.expect(@abs(audio.rms - 1) < 0.02);
 }
 
 // Codec decoder equivalence (oracle B): decode the EXACT reference codes and

@@ -387,6 +387,8 @@ test "row split: three and five simulated Macs, uneven shares, run two blocks ex
         }
         const got = try cat(outs[0..sh.n], 0, s);
         defer _ = mlx.mlx_array_free(got);
-        try testing.expect(try @import("../../testing/parity.zig").maxAbsDiffF32(got, want, s) < 1e-5);
+        // CUDA's f32 matmul keeps TF32 bits, and rounds a share and the whole apart.
+        const bar: f32 = if (mlx.cudaAvailable()) 1e-2 else 1e-5;
+        try testing.expect(try @import("../../testing/parity.zig").maxAbsDiffF32(got, want, s) < bar);
     }
 }
