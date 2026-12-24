@@ -291,6 +291,7 @@ const Model = struct {
     owned: Graph,
     owns_stream: bool,
     kernels: Kernels,
+    overlap_prefill: bool,
     cfg: config.Config,
     caps: abi.Caps,
     embedding: Linear,
@@ -305,6 +306,8 @@ const Model = struct {
 
     fn init(m: *Model, src: *const quant.Source) !void {
         const r = Reader{ .src = src, .owned = &m.owned, .quantized = m.cfg.quantized };
+        const gpu = @import("../../mlx/device.zig").device();
+        m.overlap_prefill = m.cfg.quantized and gpu.nax and gpu.dies == 2 and gpu.ram_bytes >= 128 << 30;
         try m.kernels.init(m.owned.s);
         m.embedding = try r.proj("model.embed_tokens", 3072, m.cfg.vocab, false);
         m.head = try r.proj("lm_head", 3072, m.cfg.vocab, false);
@@ -375,6 +378,29 @@ const Model = struct {
         const y = try l.apply(g, c);
         return r.owned.keep(if (plus_one) try g.addScalar(y, 1) else y);
     }
+    // Queue the graph and its convolution tails together. Limit the number of
+    // outstanding submissions even if the CPU gets far ahead of the GPU.
+    fn checkpoint(m: *const Model, run: *const base.Run, i: u32, depth: u32, h: A) !void {
+        const stride = run.eval_every;
+        if (!m.overlap_prefill or run.mode != .prefill or stride <= 1 or stride > 4 or i + 1 == depth)
+            return run.cadence(i, depth, h);
+        if ((i + 1) % stride != 0) return;
+        if ((i + 1) % (4 * stride) == 0) return run.cadence(i, depth, h);
+
+        var pending: [5]A = undefined;
+        pending[0] = h;
+        var n: usize = 1;
+        for (i + 1 - stride..i + 1) |layer| {
+            if (config.pattern[config.Config.physical(@intCast(layer), m.cfg.loops)] != 'l') continue;
+            const state = run.cache_ops.?.state(run.caches[0], @intCast(layer), .conv);
+            if (state.ctx != null) {
+                pending[n] = .{ .ctx = state.ctx };
+                n += 1;
+            }
+        }
+        try ops.asyncMany(pending[0..n]);
+    }
+
     fn block(m: *const Model, g: *Graph, run: *const base.Run, x: A, start: u32, end: u32) !A {
         var h = x;
         var ready: ?A = null;
@@ -404,7 +430,7 @@ const Model = struct {
                 h = try g.add(h, if (vec) |c| try step.mul(c.gate, y) else y);
             }
             if (i != start) g.drop(prev_h);
-            try run.cadence(i, m.cfg.depth(), h);
+            try m.checkpoint(run, i, outputDepth(m.cfg.depth(), run), h);
         }
         return h;
     }
@@ -428,10 +454,34 @@ const Model = struct {
             const logits = try m.update.project(&inner, input, &m.kernels, run.capture_spec);
             state = try m.kernels.blend(g, state, candidate, logits, m.alpha, s.exit);
         }
-        const y = try m.block(g, run, state, m.cfg.depth() - 14, m.cfg.depth());
+        const end = outputDepth(m.cfg.depth(), run);
+        const y = try m.block(g, run, state, m.cfg.depth() - 14, end);
+        if (end < m.cfg.depth()) return y;
         return g.rmsNorm(y, m.final_norm, 1e-5);
     }
 };
+
+// A cache-only prompt chunk ends at the final GDP. The trailing MLP and
+// final norm are pointwise and cannot contribute to any future token.
+fn outputDepth(depth: u32, run: *const base.Run) u32 {
+    comptime std.debug.assert(std.mem.endsWith(u8, config.pattern, "lm"));
+    return if (run.mode == .prefill and run.logits == .none and !run.want_hidden) depth - 1 else depth;
+}
+
+test "dory2: only cache-only prompt chunks can skip the final MLP" {
+    var run = base.Run{ .mode = .prefill, .positions = &.{0}, .rows = 8192, .logits = .none };
+    for ([_]u32{ 52, 76, 100, 124 }) |depth| {
+        try std.testing.expectEqual(depth - 1, outputDepth(depth, &run));
+        run.want_hidden = true;
+        try std.testing.expectEqual(depth, outputDepth(depth, &run));
+        run.want_hidden = false;
+        for ([_]abi.Logits{ .last_row, .all_rows }) |kind| {
+            run.logits = kind;
+            try std.testing.expectEqual(depth, outputDepth(depth, &run));
+        }
+        run.logits = .none;
+    }
+}
 
 fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) {
@@ -503,6 +553,8 @@ fn execute(m: *const Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
         const run = base.Run{
             .mode = f.mode,
             .capture_spec = verify,
+            .logits = f.logits,
+            .want_hidden = f.want_hidden,
             .rows = rows,
             .positions = f.positions.slice()[i..][0..1],
             .caches = f.caches.slice()[i..][0..1],

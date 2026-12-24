@@ -152,7 +152,7 @@ const Case = struct {
             .decode, .scan, .capture, .scan_wide => {
                 const wide = c.op == .decode or c.op == .scan_wide;
                 g.grid = .{ 32, if (wide) 768 else 3072, 1 };
-                g.tg = .{ 32, if (wide) 8 else 4, 1 };
+                g.tg = .{ 32, if (c.op == .decode) 8 else if (wide) 2 else 4, 1 };
                 g.out(&.{ 1, t, hidden }, bf);
                 g.out(&.{ 1, 96, 32, 64 }, .float32);
                 if (c.op == .capture) g.out(&.{ t, 96, 32, 64 }, .float32);

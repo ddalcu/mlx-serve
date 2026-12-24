@@ -208,7 +208,7 @@ pub const Kernels = struct {
         const scan_out = if (capture_rows)
             try dispatch(g, self.capture, &args, .{ 32, 3072 }, .{ 32, 4 }, 3, .{ readout, state, .{ .shape = &.{ t, 1, 96, 32, 64 }, .dtype = .float32 } })
         else
-            (try dispatch(g, if (wide) self.scan_wide else self.scan, &args, .{ 32, if (wide) 768 else 3072 }, .{ 32, if (wide) 8 else 4 }, 2, .{ readout, state })) ++ [_]A{.{}};
+            (try dispatch(g, if (wide) self.scan_wide else self.scan, &args, .{ 32, if (wide) 768 else 3072 }, .{ 32, if (wide) 2 else 4 }, 2, .{ readout, state })) ++ [_]A{.{}};
         const y = try dispatch(g, self.finish, &.{ scan_out[0], projection, norm }, .{ 768, t }, .{ 96, 1 }, 1, .{.{ .shape = &.{ 1, t, 3072 } }});
         return .{ .y = y[0], .history = prep[1], .state = scan_out[1], .states = scan_out[2] };
     }

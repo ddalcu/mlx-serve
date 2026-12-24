@@ -60,7 +60,7 @@ def test_gdp():
         )
         rows = 4 if t >= 128 else 1
         y, state = scans[rows](
-            inputs=[vkq, gates, prior], grid=(32, 3072 // rows, 1), threadgroup=(32, 8 if rows == 4 else 4, 1),
+            inputs=[vkq, gates, prior], grid=(32, 3072 // rows, 1), threadgroup=(32, 2 if rows == 4 else 4, 1),
             output_shapes=[(1, t, 3072), prior.shape], output_dtypes=[bf, mx.float32],
         )
         if t == 16:
@@ -93,6 +93,11 @@ def test_gdp():
         a = packed[:, :, 14336:14432].astype(mx.float32)
         decay = mx.exp(-mx.exp(log_a.astype(mx.float32)) * nn.softplus(a + dt))
         beta = mx.sigmoid(packed[:, :, 14432:]).reshape(1, t*3, 96)
+        if t >= 128:
+            serial_y, serial_state = scans[1](
+                inputs=[vkq, gates, prior], grid=(32, 3072, 1), threadgroup=(32, 4, 1),
+                output_shapes=[y.shape, prior.shape], output_dtypes=[bf, mx.float32])
+            assert mx.array_equal(serial_y, y).item() and mx.array_equal(serial_state, state).item()
         assert_close("history", new_history, window[:, -3:])
         assert_close("vkq", vkq, mx.concatenate([v, k.reshape(1, t, -1), q.reshape(1, t, -1)], -1))
         assert_close("gate", gates, mx.concatenate([decay, beta.reshape(1, t, -1)], -1))
