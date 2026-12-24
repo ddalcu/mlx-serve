@@ -41,6 +41,7 @@ const hadamard = @import("../../../sdk/quant/hadamard/format.zig");
 const intree = @import("intree.zig");
 const distributed = @import("../cluster/distributed.zig");
 const weights_load = @import("../../../sdk/weights/load.zig");
+const cold_load = @import("../runtime/cold_load.zig");
 const decodeBilled = @import("../admission/glm5_bill.zig").decodeBilled;
 const outside_model = @import("../../../sdk/quant/outside_model.zig");
 const group = @import("../ssm/group.zig");
@@ -168,6 +169,9 @@ pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
     if (config.int8_prefill_override) |on| w.print("{s}\"int8_prefill\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.qwen4_w8a8_override) |mode| w.print("{s}\"qwen4_w8a8\":\"{s}\"", .{ if (w.end > 1) "," else "", @tagName(mode) }) catch unreachable;
     if (config.accel_declined) w.print("{s}\"accel\":false", .{if (w.end > 1) "," else ""}) catch unreachable;
+    if (config.has_vision and !cold_load.coldLoadVision(config.has_vision)) {
+        w.print("{s}\"vision\":false", .{if (w.end > 1) "," else ""}) catch unreachable;
+    }
     if (config.stream_experts_override) |st| {
         if (w.end > 1) w.writeByte(',') catch unreachable;
         switch (st) {
@@ -2840,6 +2844,16 @@ test "plugin driver: the load settings carry the model's lm_head_mxfp8 and mtp" 
     // A plugin that sizes memory for a request reads the context the model is set to.
     c.ctx_override = 262144;
     try std.testing.expectEqualStrings("{\"lm_head_mxfp8\":false,\"mtp\":false,\"ctx_size\":262144}", loadSettings(&buf, &c));
+    const scheduler_mod = @import("../scheduler.zig");
+    const saved = scheduler_mod.no_vision_global;
+    defer scheduler_mod.no_vision_global = saved;
+    scheduler_mod.no_vision_global = false;
+    c = .{ .has_vision = true };
+    try std.testing.expectEqualStrings("{}", loadSettings(&buf, &c));
+    scheduler_mod.no_vision_global = true;
+    try std.testing.expectEqualStrings("{\"vision\":false}", loadSettings(&buf, &c));
+    c.has_vision = false;
+    try std.testing.expectEqualStrings("{}", loadSettings(&buf, &c));
 }
 
 test "plugin driver: the load settings decline a plugin's accelerators only where the load declined them" {
