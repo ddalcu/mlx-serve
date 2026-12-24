@@ -18,10 +18,11 @@ const mixed_linear = @import("../../sdk/blocks/dit/mixed_linear.zig");
 const int8_attn = @import("../../sdk/blocks/dit/int8_attn.zig");
 const qwen3 = @import("../../sdk/blocks/text_encoders/qwen3.zig");
 const rope_blk = @import("../../sdk/blocks/dit/rope.zig");
+const dit_kernels = @import("../../sdk/blocks/dit/dit_kernels.zig");
+const fused_act = @import("../../sdk/blocks/mlp/fused_activations.zig");
 const modulate_blk = @import("../../sdk/blocks/dit/modulate.zig");
 const timestep_blk = @import("../../sdk/blocks/dit/timestep.zig");
 const ln_blk = @import("../../sdk/blocks/norms/layer_norm_f32.zig");
-const gn_blk = @import("../../sdk/blocks/norms/group_norm.zig");
 const conv_blk = @import("../../sdk/blocks/vae/conv.zig");
 const resnet_blk = @import("../../sdk/blocks/vae/resnet.zig");
 const flow_match = @import("../../sdk/blocks/schedulers/flow_match.zig");
@@ -35,7 +36,8 @@ const Resnet = resnet_blk.Resnet;
 
 /// The VAE's GroupNorm: 32 groups, f32 statistics, bf16 out.
 const vae_norm: resnet_blk.Norm = .{ .flat = .{ .eps = 1e-6, .out = .bfloat16 } };
-/// The encoder's: GroupNorm + SiLU in one kernel pass, its top stages being 128 channels at full resolution.
+/// The encoder's, and the decoder's on CUDA: GroupNorm + SiLU in one kernel pass, the top stages being 128 channels at
+/// full resolution.
 const vae_enc_norm: resnet_blk.Norm = .{ .flat = .{ .eps = 1e-6, .out = .bfloat16, .fused = true } };
 
 // ── Weight loading ──
@@ -574,16 +576,28 @@ const Hooks = struct {
         const so = try m.norm_out_lin.forward(&g, try g.silu(ctx.temb));
         const scale = try g.sliceAxis(so, 2, 0, ctx.inner);
         const shift = try g.sliceAxis(so, 2, ctx.inner, 2 * ctx.inner);
-        const modded = try modulated(&g, img, scale, shift);
-        return parent.keep(try m.proj_out.forward(&g, modded));
+        // f32 on CUDA too: guidance takes the difference of two velocities, and this small matrix costs nothing there.
+        return parent.keep(try m.proj_out.forward(&g, try modulatedF32(&g, img, scale, shift)));
     }
 };
 
-/// LayerNorm without affine (f32 statistics, bf16 out), then x·(scale + 1) + shift.
-fn modulated(g: *Graph, x: Array, scale: Array, shift: Array) !Array {
+/// LayerNorm without affine (f32 statistics, bf16 out), then x·(scale + 1) + shift in f32.
+fn modulatedF32(g: *Graph, x: Array, scale: Array, shift: Array) !Array {
     var c = g.scope();
     defer c.deinit();
     return g.keep(try modulate_blk.modulate(&c, try ln_blk.layerNormF32(&c, x, null, null, 1e-6, .bfloat16), scale, shift, .float32));
+}
+
+/// What a block's linears read: `modulatedF32`. On CUDA one f32 LayerNorm takes the modulation as its affine and the
+/// result is rounded to bf16, because the tensor-core qmm and the fused SDPA there take no f32.
+pub fn modulated(g: *Graph, x: Array, scale: Array, shift: Array) !Array {
+    if (!mlx.cudaAvailable() or !mlx.streamOnGpuDevice(g.s)) return modulatedF32(g, x, scale, shift);
+    var c = g.scope();
+    defer c.deinit();
+    const row = [_]c_int{ops.shape(x)[ops.shape(x).len - 1]};
+    const w = try c.reshape(try c.add(scale, try c.scalar(1.0, .float32)), &row);
+    const b = try c.reshape(shift, &row);
+    return g.keep(try c.astype(try c.layerNorm(try c.astype(x, .float32), w, b, 1e-6), .bfloat16));
 }
 
 /// [1, seq, heads·hd] → [1, heads, seq, hd], RMS-normed over hd in f32, back to bf16.
@@ -600,14 +614,32 @@ fn heads(g: *Graph, x: Array, seq: c_int, ctx: StepCtx) !Array {
     return g.keep(try c.transpose(try c.reshape(x, &.{ 1, seq, ctx.heads, ctx.hd }), &.{ 0, 2, 1, 3 }));
 }
 
+/// q and k normed and roped, v split, from the projections `y` of the joint rows `lo`..`hi`: one kernel on CUDA, null
+/// elsewhere.
+fn fusedHeads(parent: *Graph, y: [3]Array, offs: [3]c_int, lo: c_int, hi: c_int, nq: Array, nk: Array, ctx: StepCtx) !?dit_kernels.QkvHeads {
+    if (ctx.hd != 128 or !mlx.cudaAvailable()) return null;
+    var g = parent.scope();
+    defer g.deinit();
+    const h = try dit_kernels.qkvHeadsCuda(&g, y, .{ .heads = ctx.heads, .kv_heads = ctx.heads, .q_off = offs[0], .k_off = offs[1], .v_off = offs[2] }, nq, nk, try g.sliceAxis(ctx.cos, 2, lo, hi), try g.sliceAxis(ctx.sin, 2, lo, hi), 1e-5) orelse return null;
+    return .{ .q = try parent.keep(h.q), .k = try parent.keep(h.k), .v = try parent.keep(h.v) };
+}
+
 /// Joint attention over [text, image] after RoPE → [1, Nj, heads·hd].
 fn attention(parent: *Graph, q: Array, k: Array, v: Array, ctx: StepCtx) !Array {
     var g = parent.scope();
     defer g.deinit();
-    const qr = try rope_blk.ropePairs(&g, q, ctx.cos, ctx.sin, .bfloat16);
-    const kr = try rope_blk.ropePairs(&g, k, ctx.cos, ctx.sin, .bfloat16);
+    return parent.keep(try ropedAttention(&g, try rope_blk.ropePairs(&g, q, ctx.cos, ctx.sin, .bfloat16), try rope_blk.ropePairs(&g, k, ctx.cos, ctx.sin, .bfloat16), v, ctx));
+}
+
+fn attnScale(ctx: StepCtx) f32 {
+    return 1.0 / std.math.sqrt(@as(f32, @floatFromInt(ctx.hd)));
+}
+
+fn ropedAttention(parent: *Graph, qr: Array, kr: Array, v: Array, ctx: StepCtx) !Array {
+    var g = parent.scope();
+    defer g.deinit();
     const out_sh = [_]c_int{ 1, ctx.nj, ctx.heads * ctx.hd };
-    const scale: f32 = 1.0 / std.math.sqrt(@as(f32, @floatFromInt(ctx.hd)));
+    const scale = attnScale(ctx);
     if (w8a8.w8a8State().enabled) if (try int8_attn.attention(qr, kr, v, scale, g.s)) |o|
         return parent.keep(try g.reshape(try g.adopt(o), &out_sh));
     const at = try g.transpose(try g.sdpa(qr, kr, v, scale, .none), &.{ 0, 2, 1, 3 });
@@ -620,8 +652,15 @@ fn feedForward(parent: *Graph, x: Array, lin_in: *const QLinear, lin_out: *const
     defer g.deinit();
     const proj = try lin_in.forward(&g, x);
     const half = @divExact(ops.shape(proj)[2], 2);
-    const act = try g.mul(try g.silu(try g.sliceAxis(proj, 2, 0, half)), try g.sliceAxis(proj, 2, half, 2 * half));
-    return parent.keep(try lin_out.forward(&g, act));
+    return parent.keep(try lin_out.forward(&g, try swiglu(&g, proj, half)));
+}
+
+/// silu(gate) · up of `both` = [.., gate | up], `half` columns each; one kernel with the same bits on CUDA.
+fn swiglu(g: *Graph, both: Array, half: c_int) !Array {
+    if (mlx.cudaAvailable()) if (try fused_act.swigluJoined(g.s, both)) |y| return g.adopt(y);
+    var c = g.scope();
+    defer c.deinit();
+    return g.keep(try c.mul(try c.silu(try c.sliceAxis(both, 2, 0, half)), try c.sliceAxis(both, 2, half, 2 * half)));
 }
 
 fn doubleBlock(parent: *Graph, b: *const DoubleBlock, x: Array, ctx: StepCtx) !Array {
@@ -634,13 +673,22 @@ fn doubleBlock(parent: *Graph, b: *const DoubleBlock, x: Array, ctx: StepCtx) !A
     const hs = try g.sliceAxis(x, 1, ctx.nt, ctx.nj);
     const nhm = try modulated(&g, hs, im[1], im[0]);
     const nem = try modulated(&g, ehs, tm[1], tm[0]);
-    const qh = try headsNormed(&g, try b.q.forward(&g, nhm), ni, ctx, b.nq);
-    const kh = try headsNormed(&g, try b.k.forward(&g, nhm), ni, ctx, b.nk);
-    const vh = try heads(&g, try b.v.forward(&g, nhm), ni, ctx);
-    const eqh = try headsNormed(&g, try b.add_q.forward(&g, nem), ctx.nt, ctx, b.naq);
-    const ekh = try headsNormed(&g, try b.add_k.forward(&g, nem), ctx.nt, ctx, b.nak);
-    const evh = try heads(&g, try b.add_v.forward(&g, nem), ctx.nt, ctx);
-    const attn = try attention(&g, try g.concat(&.{ eqh, qh }, 2), try g.concat(&.{ ekh, kh }, 2), try g.concat(&.{ evh, vh }, 2), ctx);
+    const y = [3]Array{ try b.q.forward(&g, nhm), try b.k.forward(&g, nhm), try b.v.forward(&g, nhm) };
+    const ey = [3]Array{ try b.add_q.forward(&g, nem), try b.add_k.forward(&g, nem), try b.add_v.forward(&g, nem) };
+    const txt = try fusedHeads(&g, ey, @splat(0), 0, ctx.nt, b.naq, b.nak, ctx);
+    const img = if (txt != null) try fusedHeads(&g, y, @splat(0), ctx.nt, ctx.nj, b.nq, b.nk, ctx) else null;
+    const attn = if (img) |h| blk: {
+        const e = txt.?;
+        break :blk try ropedAttention(&g, try g.concat(&.{ e.q, h.q }, 2), try g.concat(&.{ e.k, h.k }, 2), try g.concat(&.{ e.v, h.v }, 2), ctx);
+    } else blk: {
+        const qh = try headsNormed(&g, y[0], ni, ctx, b.nq);
+        const kh = try headsNormed(&g, y[1], ni, ctx, b.nk);
+        const vh = try heads(&g, y[2], ni, ctx);
+        const eqh = try headsNormed(&g, ey[0], ctx.nt, ctx, b.naq);
+        const ekh = try headsNormed(&g, ey[1], ctx.nt, ctx, b.nak);
+        const evh = try heads(&g, ey[2], ctx.nt, ctx);
+        break :blk try attention(&g, try g.concat(&.{ eqh, qh }, 2), try g.concat(&.{ ekh, kh }, 2), try g.concat(&.{ evh, vh }, 2), ctx);
+    };
     const ao_img = try b.o.forward(&g, try g.sliceAxis(attn, 1, ctx.nt, ctx.nj));
     const ao_txt = try b.add_o.forward(&g, try g.sliceAxis(attn, 1, 0, ctx.nt));
     const hs1 = try g.add(hs, try g.mul(im[2], ao_img));
@@ -659,13 +707,16 @@ fn singleBlock(parent: *Graph, b: *const SingleBlock, x: Array, ctx: StepCtx) !A
     const m = ctx.ms;
     const inner = ctx.inner;
     const proj = try b.qkv_mlp.forward(&g, try modulated(&g, x, m[1], m[0]));
-    const qkv = try g.sliceAxis(proj, 2, 0, 3 * inner);
+    if (try fusedHeads(&g, @splat(proj), .{ 0, inner, 2 * inner }, 0, ctx.nj, b.nq, b.nk, ctx)) |h|
+        if (try dit_kernels.attnSwigluCuda(&g, try g.sdpa(h.q, h.k, h.v, attnScale(ctx), .none), proj, 3 * inner, ctx.mlp_h)) |row|
+            return parent.keep(try g.add(x, try g.mul(m[2], try b.o.forward(&g, row))));
     const mlp = try g.sliceAxis(proj, 2, 3 * inner, 3 * inner + 2 * ctx.mlp_h);
+    const qkv = try g.sliceAxis(proj, 2, 0, 3 * inner);
     const qh = try headsNormed(&g, try g.sliceAxis(qkv, 2, 0, inner), ctx.nj, ctx, b.nq);
     const kh = try headsNormed(&g, try g.sliceAxis(qkv, 2, inner, 2 * inner), ctx.nj, ctx, b.nk);
     const vh = try heads(&g, try g.sliceAxis(qkv, 2, 2 * inner, 3 * inner), ctx.nj, ctx);
     const attn = try attention(&g, qh, kh, vh, ctx);
-    const mlp_act = try g.mul(try g.silu(try g.sliceAxis(mlp, 2, 0, ctx.mlp_h)), try g.sliceAxis(mlp, 2, ctx.mlp_h, 2 * ctx.mlp_h));
+    const mlp_act = try swiglu(&g, mlp, ctx.mlp_h);
     const ao = try b.o.forward(&g, try g.concat(&.{ attn, mlp_act }, 2));
     return parent.keep(try g.add(x, try g.mul(m[2], ao)));
 }
@@ -885,19 +936,20 @@ pub const Vae = struct {
     pub fn decode(self: *const Vae, parent: *Graph, packed_in: Array) !Array {
         var g = parent.scope();
         defer g.deinit();
+        const norm = if (mlx.cudaAvailable()) vae_enc_norm else vae_norm;
         const bn = try bnStats(&g, self.bn_mean, self.bn_var);
         const denorm = try g.add(try g.mul(try g.astype(packed_in, .float32), bn.std), bn.mean);
         const nhwc = try g.transpose(try g.astype(try unpatchify(&g, denorm), .bfloat16), &.{ 0, 2, 3, 1 });
         var h = try conv_blk.conv2d(&g, nhwc, self.pq_w, self.pq_b, 1, 0, 1);
         h = try conv_blk.conv2d(&g, h, self.conv_in_w, self.conv_in_b, 1, 1, 1);
-        h = try self.mid_r0.forward(&g, vae_norm, h);
-        h = try resnet_blk.midAttention(&g, vae_norm, h, self.mid_attn.gnw, self.mid_attn.gnb, &self.mid_attn);
-        h = try self.mid_r1.forward(&g, vae_norm, h);
+        h = try self.mid_r0.forward(&g, norm, h);
+        h = try resnet_blk.midAttention(&g, norm, h, self.mid_attn.gnw, self.mid_attn.gnb, &self.mid_attn);
+        h = try self.mid_r1.forward(&g, norm, h);
         for (0..4) |bi| {
-            for (&self.up_resnets[bi]) |*r| h = try r.forward(&g, vae_norm, h);
+            for (&self.up_resnets[bi]) |*r| h = try r.forward(&g, norm, h);
             if (bi < 3) h = try conv_blk.upsample2x(&g, h, self.up_conv_w[bi], self.up_conv_b[bi]);
         }
-        h = try g.silu(try gn_blk.groupNormFlat(&g, h, self.norm_out_w, self.norm_out_b, 32, 1e-6, .bfloat16));
+        h = try norm.applySilu(&g, h, self.norm_out_w, self.norm_out_b);
         h = try conv_blk.conv2d(&g, h, self.conv_out_w, self.conv_out_b, 1, 1, 1);
         // Materialized: a lazy transpose reads back in source order.
         return parent.keep(try g.contiguous(try g.transpose(h, &.{ 0, 3, 1, 2 })));
@@ -1262,7 +1314,7 @@ pub fn encodePrompt(te: *TextEncoder, ids: []const i32, mask: []const i32, opts:
     defer g.deinit();
     var enc = try te.encode(&g, ids, mask);
     if (opts.cond_gain != 1.0 or opts.cond_weights != null) enc = try applyCondRebalance(&g, enc, opts.cond_gain, opts.cond_weights);
-    try ops.eval(enc);
+    try ops.evalWide(enc);
     return g.escape(enc);
 }
 
@@ -1359,7 +1411,7 @@ pub fn generateFromCondWithOpts(dit: *Dit, vae: *Vae, enc_owned: mlx.mlx_array, 
         const next = try g.keep(try flow_match.eulerStep(&sg, latents, v, sched.sig[t + 1] - sched.sig[t], .float32));
         g.drop(latents);
         latents = next;
-        try ops.eval(latents);
+        try ops.evalWide(latents);
         if (progress) |p| {
             const step_n: u32 = @intCast(t + 1 - start_step);
             preview_mlx.step(
@@ -1385,6 +1437,7 @@ pub fn generateFromCondWithOpts(dit: *Dit, vae: *Vae, enc_owned: mlx.mlx_array, 
     const half = try g.scalar(0.5, .float32);
     const shifted = try g.add(try g.mul(decoded, half), half);
     const out = try g.minimum(try g.maximum(shifted, try g.scalar(0.0, .float32)), try g.scalar(1.0, .float32));
+    try ops.evalWide(out);
     return g.escape(out);
 }
 
@@ -2110,13 +2163,8 @@ test "flux QLinear with inferred sub-4-bit geometry matches the dequantized refe
     }
 }
 
-/// One DiT forward on seeded noise (32 x 32 latent tokens + 64 text rows), noise prediction as f32;
-/// `resident` receives the MLX bytes the loaded DiT holds.
-fn fluxProbe(io: std.Io, a: std.mem.Allocator, s: S, model_dir: []const u8, resident: *usize) !mlx.mlx_array {
-    var before: usize = 0;
-    _ = mlx.mlx_get_active_memory(&before);
-    var dit = try loadDit(io, a, s, model_dir);
-    defer dit.deinit();
+/// One DiT forward on seeded noise (32 x 32 latent tokens + 64 text rows) on `s`: the evaluated noise prediction.
+pub fn probeForward(a: std.mem.Allocator, dit: *const Dit, s: S) !mlx.mlx_array {
     const img = try w8a8.randn(&.{ 1, 1024, @intCast(dit.cfg.in_channels) }, 1, .bfloat16, s);
     defer _ = mlx.mlx_array_free(img);
     const enc = try w8a8.randn(&.{ 1, 64, @intCast(dit.cfg.joint_dim) }, 2, .bfloat16, s);
@@ -2128,6 +2176,18 @@ fn fluxProbe(io: std.Io, a: std.mem.Allocator, s: S, model_dir: []const u8, resi
     var tg = Graph.init(a, s);
     defer tg.deinit();
     const out = tg.escape(try dit.forward(&tg, img, enc, 0.5, img_ids, txt_ids));
+    errdefer _ = mlx.mlx_array_free(out);
+    try mlx.check(mlx.mlx_array_eval(out));
+    return out;
+}
+
+/// `probeForward` on the pack at `model_dir`, as f32; `resident` receives the MLX bytes the loaded DiT holds.
+fn fluxProbe(io: std.Io, a: std.mem.Allocator, s: S, model_dir: []const u8, resident: *usize) !mlx.mlx_array {
+    var before: usize = 0;
+    _ = mlx.mlx_get_active_memory(&before);
+    var dit = try loadDit(io, a, s, model_dir);
+    defer dit.deinit();
+    const out = try probeForward(a, &dit, s);
     defer _ = mlx.mlx_array_free(out);
     const f = try astype(out, .float32, s);
     try mlx.check(mlx.mlx_array_eval(f));

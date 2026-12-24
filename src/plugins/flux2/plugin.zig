@@ -406,3 +406,38 @@ test "flux2: live preview emits one JPEG per denoise step when opted in" {
     defer pack.close();
     try pack.expectLivePreview(pack.fx.body);
 }
+
+test "flux2: on CUDA the DiT blocks compute in bf16, within their bar of the f32 forward" {
+    if (mlx.metalKernelsAvailable() or !mlx.cudaAvailable()) return error.SkipZigTest;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var pack = try MediaPack(@This()).open(a);
+    defer pack.close();
+    const e: *Engine = @ptrCast(@alignCast(pack.engine));
+    // The CPU stream keeps f32, so it is the reference.
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    const gpu = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(gpu);
+    const want = try flux.probeForward(a, &e.f.dit, cpu);
+    defer _ = mlx.mlx_array_free(want);
+    const got = try flux.probeForward(a, &e.f.dit, gpu);
+    defer _ = mlx.mlx_array_free(got);
+    // Guidance and the Euler step need the velocity in f32 on both.
+    for ([_]mlx.mlx_array{ want, got }) |v| try testing.expectEqual(mlx.mlx_dtype.float32, mlx.mlx_array_dtype(v));
+    var g = @import("../../mlx/ops.zig").Graph.init(testing.allocator, gpu);
+    defer g.deinit();
+    const row = try g.ones(&.{ 1, 1, 128 }, .bfloat16);
+    try testing.expectEqual(mlx.mlx_dtype.bfloat16, mlx.mlx_array_dtype(try flux.modulated(&g, row, row, row)));
+    const ag = try @import("../../sdk/blocks/dit/w8a8.zig").agreement(got, want, cpu);
+    std.debug.print("flux2 bf16 blocks on CUDA: cos={d:.6} rms_ratio={d:.6}\n", .{ ag.cos, ag.rms_ratio });
+    try testing.expect(ag.cos > 0.9999);
+    try testing.expectApproxEqAbs(@as(f64, 1.0), ag.rms_ratio, 0.005);
+    // Image norms the fused heads kernel takes and a text norm it declines: the block keeps the op chain.
+    const naq = &e.f.dit.doubles[0].naq;
+    try mlx.check(mlx.mlx_astype(naq, naq.*, .float32, gpu));
+    const mixed = try flux.probeForward(a, &e.f.dit, gpu);
+    defer _ = mlx.mlx_array_free(mixed);
+    try testing.expect((try @import("../../sdk/blocks/dit/w8a8.zig").agreement(mixed, want, cpu)).cos > 0.9999);
+}
