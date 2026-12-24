@@ -63,6 +63,13 @@ pub const Machine = extern struct {
     /// Host RAM in bytes, total and what the OS will grant now (free + file-backed + purgeable); 0 = unknown.
     ram_total: u64 = 0,
     ram_available: u64 = 0,
+    /// CUDA with FP8 tensor cores, and `--no-w8a8` not given: a media DiT may load as MXFP8 copies instead. Read it
+    /// through `takesMxfp8`: an older host's `Machine` ends before it.
+    mxfp8: bool = false,
+
+    pub fn takesMxfp8(m: *const Machine) bool {
+        return m.size >= @offsetOf(Machine, "mxfp8") + @sizeOf(bool) and m.mxfp8;
+    }
 };
 
 /// Valid during `load` only.

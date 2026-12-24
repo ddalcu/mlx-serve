@@ -68,6 +68,7 @@ pub fn qkvHeads(y: mlx.mlx_array, lay: QkvLayout, qn: mlx.mlx_array, kn: mlx.mlx
 pub const qkv_cuda: cuda.Kernel = .{
     .name = "msv_dit_qkv_heads",
     .body = kernelSource("kernels/dit/dit_qkv.cu"),
+    .header = kernelSource("kernels/dit/dit_qkv_header.cu"),
     .inputs = &.{ "yq", "yk", "yv", "qn", "kn", "cs", "sn", "eps" },
     .outputs = &.{ "q", "k", "vo" },
 };

@@ -14,6 +14,8 @@ const preview = @import("../../sdk/media/preview.zig");
 const preview_mlx = @import("../../sdk/media/preview_mlx.zig");
 const lora_mod = @import("../../sdk/weights/lora.zig");
 const w8a8 = @import("../../sdk/blocks/dit/w8a8.zig");
+const gemm_fp8 = @import("../../sdk/blocks/linear/gemm_mxfp8_cuda.zig");
+const mxfp8 = @import("../../sdk/blocks/linear/mxfp8_cuda.zig");
 const mixed_linear = @import("../../sdk/blocks/dit/mixed_linear.zig");
 const int8_attn = @import("../../sdk/blocks/dit/int8_attn.zig");
 const qwen3 = @import("../../sdk/blocks/text_encoders/qwen3.zig");
@@ -556,7 +558,9 @@ const Hooks = struct {
         defer g.deinit();
         const hs = try m.x_embedder.forward(&g, in.latents);
         const ehs = try m.context_embedder.forward(&g, in.enc);
-        return parent.keep(try g.concat(&.{ ehs, hs }, 1));
+        const x = try g.concat(&.{ ehs, hs }, 1);
+        // The first step's latents are bf16, the later ones f32; the FP8 blocks keep their residual in f32.
+        return parent.keep(if (m.singles[0].o.mx8 != null) try g.astype(x, .float32) else x);
     }
 
     pub fn layers(m: *const Dit) usize {
@@ -598,6 +602,16 @@ pub fn modulated(g: *Graph, x: Array, scale: Array, shift: Array) !Array {
     const w = try c.reshape(try c.add(scale, try c.scalar(1.0, .float32)), &row);
     const b = try c.reshape(shift, &row);
     return g.keep(try c.astype(try c.layerNorm(try c.astype(x, .float32), w, b, 1e-6), .bfloat16));
+}
+
+/// `modulated` as the FP8 rows a GEMM reads.
+fn modulatedFp8(g: *Graph, x: Array, scale: Array, shift: Array) !?gemm_fp8.Rows {
+    var c = g.scope();
+    defer c.deinit();
+    const row = [_]c_int{ops.shape(x)[2]};
+    const w = try c.reshape(try c.add(scale, try c.scalar(1.0, .float32)), &row);
+    const r = (try gemm_fp8.adaNorm(&c, x, w, try c.astype(try c.reshape(shift, &row), .float32))) orelse return null;
+    return .{ .q = try g.keep(r.q), .scales = try g.keep(r.scales) };
 }
 
 /// [1, seq, heads·hd] → [1, heads, seq, hd], RMS-normed over hd in f32, back to bf16.
@@ -666,6 +680,7 @@ fn swiglu(g: *Graph, both: Array, half: c_int) !Array {
 fn doubleBlock(parent: *Graph, b: *const DoubleBlock, x: Array, ctx: StepCtx) !Array {
     var g = parent.scope();
     defer g.deinit();
+    if (try doubleFp8(&g, b, x, ctx)) |y| return parent.keep(y);
     const ni = ctx.nj - ctx.nt;
     const im = ctx.mi;
     const tm = ctx.mt;
@@ -700,12 +715,81 @@ fn doubleBlock(parent: *Graph, b: *const DoubleBlock, x: Array, ctx: StepCtx) !A
     return parent.keep(try g.concat(&.{ txt_out, img_out }, 1));
 }
 
+/// `res` + `gate` · (rows @ W^T), the output half of a residual branch.
+fn residualFp8(g: *Graph, x: gemm_fp8.Rows, x2: ?gemm_fp8.Rows, w: *const mxfp8.Weight, res: Array, gate: Array) !?Array {
+    return gemm_fp8.matmulAdd(g, x, x2, w, res, try g.reshape(gate, &.{ops.shape(res)[2]}));
+}
+
+/// x @ W^T with its q (RMS norm `nq`), k (`nk`) and v rows as SDPA reads them, over rope rows lo..hi: `parts` says which
+/// of the three W holds, one [1, heads, L, 128] each, before the MLP's activation.
+fn headsFp8(g: *Graph, x: gemm_fp8.Rows, w: *const mxfp8.Weight, parts: [3]bool, lo: c_int, hi: c_int, nq: Array, nk: Array, ctx: StepCtx) !?struct { y: [3]Array, act: gemm_fp8.Rows } {
+    if (ctx.hd != 128) return null;
+    const n: [3]c_int = .{ if (parts[0]) ctx.heads else 0, if (parts[1]) ctx.heads else 0, if (parts[2]) ctx.heads else 0 };
+    const o = (try gemm_fp8.matmulHeads(g, x, w, .{ .q = n[0], .k = n[1], .v = n[2], .qn = nq, .kn = nk, .cos = try g.sliceAxis(ctx.cos, 2, lo, hi), .sin = try g.sliceAxis(ctx.sin, 2, lo, hi), .eps = 1e-5 })) orelse return null;
+    var y: [3]Array = undefined;
+    var at: c_int = 0;
+    for (&y, n) |*a, c| {
+        a.* = if (c > 0) try g.expandDims(try g.sliceAxis(o.y, 0, at, at + c), 0) else o.y;
+        at += c;
+    }
+    return .{ .y = y, .act = o.act };
+}
+
+/// `singleBlock` in FP8 end to end: the activation and the merged attention reach the output GEMM as the FP8 rows it
+/// reads. Null off CUDA's FP8 route, and for a linear with an adapter.
+fn singleFp8(parent: *Graph, b: *const SingleBlock, x: Array, ctx: StepCtx) !?Array {
+    const wi = b.qkv_mlp.fp8() orelse return null;
+    const wo = b.o.fp8() orelse return null;
+    var g = parent.scope();
+    defer g.deinit();
+    const m = ctx.ms;
+    const p = (try headsFp8(&g, (try modulatedFp8(&g, x, m[1], m[0])) orelse return null, wi, @splat(true), 0, ctx.nj, b.nq, b.nk, ctx)) orelse return null;
+    const at = (try gemm_fp8.quantizeHeads(&g, try g.sdpa(p.y[0], p.y[1], p.y[2], attnScale(ctx), .none), 0, ctx.nj)) orelse return null;
+    return try parent.keep((try residualFp8(&g, at, p.act, wo, x, m[2])) orelse return null);
+}
+
+/// `doubleBlock` in FP8 end to end, on the same terms.
+fn doubleFp8(parent: *Graph, b: *const DoubleBlock, x: Array, ctx: StepCtx) !?Array {
+    var w: [2][6]*const mxfp8.Weight = undefined;
+    for (&w, [2][6]*const QLinear{
+        .{ &b.add_q, &b.add_k, &b.add_v, &b.add_o, &b.ffc_in, &b.ffc_out },
+        .{ &b.q, &b.k, &b.v, &b.o, &b.ff_in, &b.ff_out },
+    }) |*ws, ls| for (ws, ls) |*o, l| {
+        o.* = l.fp8() orelse return null;
+    };
+    var g = parent.scope();
+    defer g.deinit();
+    const span = [3]c_int{ 0, ctx.nt, ctx.nj };
+    const mods = [2][6]Array{ ctx.mt, ctx.mi };
+    var xs: [2]Array = undefined;
+    var h: [3][2]Array = undefined;
+    for (0..2) |i| {
+        xs[i] = try g.sliceAxis(x, 1, span[i], span[i + 1]);
+        const r = (try modulatedFp8(&g, xs[i], mods[i][1], mods[i][0])) orelse return null;
+        const norms = if (i == 0) .{ b.naq, b.nak } else .{ b.nq, b.nk };
+        for (&h, w[i][0..3], 0..) |*o, wt, j| {
+            var part: [3]bool = @splat(false);
+            part[j] = true;
+            o[i] = ((try headsFp8(&g, r, wt, part, span[i], span[i + 1], norms[0], norms[1], ctx)) orelse return null).y[j];
+        }
+    }
+    const at = try g.sdpa(try g.concat(&h[0], 2), try g.concat(&h[1], 2), try g.concat(&h[2], 2), attnScale(ctx), .none);
+    for (&xs, 0..) |*o, i| {
+        const rows = (try gemm_fp8.quantizeHeads(&g, at, span[i], span[i + 1])) orelse return null;
+        const x1 = (try residualFp8(&g, rows, null, w[i][3], o.*, mods[i][2])) orelse return null;
+        const p = (try gemm_fp8.swiglu(&g, (try modulatedFp8(&g, x1, mods[i][4], mods[i][3])) orelse return null, w[i][4])) orelse return null;
+        o.* = (try residualFp8(&g, p, null, w[i][5], x1, mods[i][5])) orelse return null;
+    }
+    return try parent.keep(try g.concat(&xs, 1));
+}
+
 /// Parallel attention + SwiGLU from one fused projection.
 fn singleBlock(parent: *Graph, b: *const SingleBlock, x: Array, ctx: StepCtx) !Array {
     var g = parent.scope();
     defer g.deinit();
     const m = ctx.ms;
     const inner = ctx.inner;
+    if (try singleFp8(&g, b, x, ctx)) |y| return parent.keep(y);
     const proj = try b.qkv_mlp.forward(&g, try modulated(&g, x, m[1], m[0]));
     if (try fusedHeads(&g, @splat(proj), .{ 0, inner, 2 * inner }, 0, ctx.nj, b.nq, b.nk, ctx)) |h|
         if (try dit_kernels.attnSwigluCuda(&g, try g.sdpa(h.q, h.k, h.v, attnScale(ctx), .none), proj, 3 * inner, ctx.mlp_h)) |row|
@@ -721,7 +805,12 @@ fn singleBlock(parent: *Graph, b: *const SingleBlock, x: Array, ctx: StepCtx) !A
     return parent.keep(try g.add(x, try g.mul(m[2], ao)));
 }
 
-pub fn loadDit(io: std.Io, allocator: std.mem.Allocator, s: S, model_dir: []const u8) !Dit {
+fn convert(l: *QLinear, fp8: bool, s: S) !void {
+    return if (fp8) l.toMxfp8(s) else l.toW8a8(s);
+}
+
+/// `fp8` (`config.fp8`): the block linears load as MXFP8 copies.
+pub fn loadDit(io: std.Io, allocator: std.mem.Allocator, s: S, model_dir: []const u8, fp8: bool) !Dit {
     const dir = try fmtKey(allocator, "{s}/transformer", .{model_dir});
     defer allocator.free(dir);
     var w = try model_mod.loadWeights(io, allocator, dir);
@@ -755,9 +844,9 @@ pub fn loadDit(io: std.Io, allocator: std.mem.Allocator, s: S, model_dir: []cons
         const pfx = try fmtKey(allocator, "transformer_blocks.{d}", .{i});
         defer allocator.free(pfx);
         b.* = try loadDouble(&w, allocator, pfx, s);
-        // The token-GEMM linears go int8 (`--w8a8`); modulation and embedders see one row or run once.
-        inline for (.{ "q", "k", "v", "o", "add_q", "add_k", "add_v", "add_o", "ff_in", "ff_out", "ffc_in", "ffc_out" }) |f| try @field(b, f).toW8a8(s);
-        if (w8a8.w8a8State().enabled) w.dropBlock("transformer_blocks.{d}.", i);
+        // The token-GEMM linears go int8 (`--w8a8`) or MXFP8; modulation and embedders see one row or run once.
+        inline for (.{ "q", "k", "v", "o", "add_q", "add_k", "add_v", "add_o", "ff_in", "ff_out", "ffc_in", "ffc_out" }) |f| try convert(&@field(b, f), fp8, s);
+        if (w8a8.w8a8State().enabled or fp8) w.dropBlock("transformer_blocks.{d}.", i);
     }
     d.singles = try allocator.alloc(SingleBlock, d.cfg.single_layers);
     for (d.singles, 0..) |*b, i| {
@@ -772,9 +861,9 @@ pub fn loadDit(io: std.Io, allocator: std.mem.Allocator, s: S, model_dir: []cons
         const nk = try fmtKey(allocator, "{s}.attn.norm_k.weight", .{pfx});
         defer allocator.free(nk);
         b.* = .{ .qkv_mlp = try QLinear.load(&w, allocator, qp, 0, s), .o = try QLinear.load(&w, allocator, op, 0, s), .nq = try ownWeight(&w, nq), .nk = try ownWeight(&w, nk) };
-        try b.qkv_mlp.toW8a8(s);
-        try b.o.toW8a8(s);
-        if (w8a8.w8a8State().enabled) w.dropBlock("single_transformer_blocks.{d}.", i);
+        try convert(&b.qkv_mlp, fp8, s);
+        try convert(&b.o, fp8, s);
+        if (w8a8.w8a8State().enabled or fp8) w.dropBlock("single_transformer_blocks.{d}.", i);
     }
     return d;
 }
@@ -1520,7 +1609,7 @@ test "flux DiT reproduces noise_step0" {
 
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
-    var dit = try loadDit(io, a, s, model_dir);
+    var dit = try loadDit(io, a, s, model_dir, false);
     defer dit.deinit();
 
     // upload latents [1,4096,128] and pe [1,512,7680] as bf16
@@ -1791,7 +1880,7 @@ test "flux reference-image conditioning engages and changes the output" {
     defer _ = mlx.mlx_stream_free(s);
     var te = try loadTextEncoder(io, a, s, model_dir);
     defer te.deinit();
-    var dit = try loadDit(io, a, s, model_dir);
+    var dit = try loadDit(io, a, s, model_dir, false);
     defer dit.deinit();
     var vae = try loadVae(io, a, s, model_dir);
     defer vae.deinit();
@@ -1897,7 +1986,7 @@ test "flux end-to-end pipeline matches reference image" {
     defer _ = mlx.mlx_stream_free(s);
     var te = try loadTextEncoder(io, a, s, model_dir);
     defer te.deinit();
-    var dit = try loadDit(io, a, s, model_dir);
+    var dit = try loadDit(io, a, s, model_dir, false);
     defer dit.deinit();
     var vae = try loadVae(io, a, s, model_dir);
     defer vae.deinit();
@@ -2185,7 +2274,7 @@ pub fn probeForward(a: std.mem.Allocator, dit: *const Dit, s: S) !mlx.mlx_array 
 fn fluxProbe(io: std.Io, a: std.mem.Allocator, s: S, model_dir: []const u8, resident: *usize) !mlx.mlx_array {
     var before: usize = 0;
     _ = mlx.mlx_get_active_memory(&before);
-    var dit = try loadDit(io, a, s, model_dir);
+    var dit = try loadDit(io, a, s, model_dir, false);
     defer dit.deinit();
     const out = try probeForward(a, &dit, s);
     defer _ = mlx.mlx_array_free(out);
@@ -2223,4 +2312,54 @@ test "FLUX DiT: the w8a8 route stays within its bar of the packed forward" {
     try testing.expect(g.cos > 0.998);
     try testing.expectApproxEqAbs(@as(f64, 1.0), g.rms_ratio, 0.02);
     try w8a8.expectBilled(packed_bytes, int8_bytes, try w8a8.billedDelta(io, model_dir, &.{ "transformer/0.safetensors", "transformer/1.safetensors" }));
+}
+
+test "flux2: a CUDA FP8 block is no further from its bf16 self than the FP8 op chain" {
+    const state = w8a8.w8a8State();
+    const prev = state.cuda_fp8;
+    defer state.cuda_fp8 = prev;
+    state.cuda_fp8 = true;
+    if (!mxfp8.enabled() or mlx.cudaComputeCapability(.major) != 12) return error.SkipZigTest;
+    const randn = @import("../../sdk/blocks/dit/testkit.zig").randn;
+    var g = Graph.init(testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const inner, const mlp, const nt, const nj = .{ 512, 3 * 512, 37, 137 };
+    const mk = struct {
+        fn lin(gr: *Graph, in: c_int, out: c_int, seed: u64) !QLinear {
+            return .{ .quantized = false, .w = gr.escape(try randn(gr, &.{ in, out }, seed, .bfloat16, 1.0 / @sqrt(@as(f32, @floatFromInt(in))))) };
+        }
+        fn norm(gr: *Graph, seed: u64) !Array {
+            return gr.escape(try randn(gr, &.{128}, seed, .bfloat16, 1));
+        }
+    };
+    const angle = try randn(&g, &.{ 1, 1, nj, 64 }, 1, .float32, 1);
+    var ctx: StepCtx = .{ .nt = nt, .nj = nj, .inner = inner, .heads = 4, .hd = 128, .mlp_h = mlp, .cos = try g.cos(angle), .sin = try g.sin(angle), .temb = angle };
+    for ([_][]Array{ &ctx.mi, &ctx.mt, &ctx.ms }, 0..) |rows, i| for (rows, 0..) |*m, j| {
+        m.* = try randn(&g, &.{ 1, 1, inner }, 10 * i + j + 2, .bfloat16, 0.5);
+    };
+    var single: SingleBlock = .{ .qkv_mlp = try mk.lin(&g, inner, 3 * inner + 2 * mlp, 40), .o = try mk.lin(&g, inner + mlp, inner, 41), .nq = try mk.norm(&g, 42), .nk = try mk.norm(&g, 43) };
+    defer single.deinit();
+    var double: DoubleBlock = undefined;
+    inline for (.{ "q", "k", "v", "o", "add_q", "add_k", "add_v", "add_o" }, 50..) |f, seed| @field(double, f) = try mk.lin(&g, inner, inner, seed);
+    inline for (.{ "ff_in", "ffc_in" }, 60..) |f, seed| @field(double, f) = try mk.lin(&g, inner, 2 * mlp, seed);
+    inline for (.{ "ff_out", "ffc_out" }, 62..) |f, seed| @field(double, f) = try mk.lin(&g, mlp, inner, seed);
+    inline for (.{ "nq", "nk", "naq", "nak" }, 64..) |f, seed| @field(double, f) = try mk.norm(&g, seed);
+    defer double.deinit();
+
+    const x_bf = try randn(&g, &.{ 1, nj, inner }, 70, .bfloat16, 1);
+    const x = try g.astype(x_bf, .float32);
+    const want = [2]Array{ try singleBlock(&g, &single, x, ctx), try doubleBlock(&g, &double, x, ctx) };
+    try ops.evalMany(&want);
+    inline for (.{ "qkv_mlp", "o" }) |f| try @field(single, f).toMxfp8(g.s);
+    inline for (.{ "q", "k", "v", "o", "add_q", "add_k", "add_v", "add_o", "ff_in", "ff_out", "ffc_in", "ffc_out" }) |f| try @field(double, f).toMxfp8(g.s);
+    const fused = [2]Array{ (try singleFp8(&g, &single, x, ctx)).?, (try doubleFp8(&g, &double, x, ctx)).? };
+    // A bf16 residual stream keeps the op chain.
+    try testing.expect(try singleFp8(&g, &single, x_bf, ctx) == null and try doubleFp8(&g, &double, x_bf, ctx) == null);
+    const chain = [2]Array{ try singleBlock(&g, &single, x_bf, ctx), try doubleBlock(&g, &double, x_bf, ctx) };
+    for (want, fused, chain) |w, f, c| {
+        const ours = try w8a8.agreement(f, w, g.s);
+        const theirs = try w8a8.agreement(c, w, g.s);
+        try testing.expect(ours.cos < 0.999999 and 1 - ours.cos <= (1 - theirs.cos) * 1.05);
+        try testing.expectApproxEqAbs(theirs.rms_ratio, ours.rms_ratio, 0.002);
+    }
 }
