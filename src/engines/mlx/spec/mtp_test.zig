@@ -1108,7 +1108,7 @@ test "mtp: row-axis coarse logits equal each solo readout" {
                 try testing.expectEqual(@as(u64, 1), pair_delta);
                 try testing.expectEqual(@as(usize, 0), row_delta);
             } else {
-                try testing.expectEqual(@as(usize, if (n <= 16) 1 else 0), row_delta);
+                try testing.expectEqual(@as(usize, if (n <= 16 and mlx.metalKernelsAvailable()) 1 else 0), row_delta);
                 try testing.expectEqual(@as(u64, 0), pair_delta);
             }
             for (parts[0..n], 0..) |input, i| {
@@ -1118,7 +1118,7 @@ test "mtp: row-axis coarse logits equal each solo readout" {
                 var row = mlx.mlx_array_new();
                 defer _ = mlx.mlx_array_free(row);
                 try mlx.check(mlx.mlx_slice(&row, got, &[_]c_int{ @intCast(i), 0, 0 }, 3, &[_]c_int{ @intCast(i + 1), 1, rc.rows }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-                if (n <= 16) {
+                if (n <= 16 and mlx.metalKernelsAvailable()) {
                     var same = mlx.mlx_array_new();
                     defer _ = mlx.mlx_array_free(same);
                     try mlx.check(mlx.mlx_array_equal(&same, row, want, false, s));
@@ -1128,7 +1128,8 @@ test "mtp: row-axis coarse logits equal each solo readout" {
                     if (!equal) std.debug.print("coarse logits differ: N={d} row={d}\n", .{ n, i });
                     try testing.expect(equal);
                 } else {
-                    // n > 16 uses batched quantized_matmul (qmm) instead of per-row qmv.
+                    // n > 16, or no Metal: batched quantized_matmul (qmm) instead of per-row qmv. On CUDA a bf16 step
+                    // apart, 0.5 for the largest logits here.
                     var rf = mlx.mlx_array_new();
                     defer _ = mlx.mlx_array_free(rf);
                     var wf = mlx.mlx_array_new();
@@ -1147,7 +1148,7 @@ test "mtp: row-axis coarse logits equal each solo readout" {
                     try mlx.check(mlx.mlx_array_eval(mx));
                     var max_diff: f32 = 0;
                     try mlx.check(mlx.mlx_array_item_float32(&max_diff, mx));
-                    try testing.expect(max_diff <= 0.25);
+                    try testing.expect(max_diff <= @as(f32, if (mlx.metalKernelsAvailable()) 0.25 else 0.5));
                 }
             }
         }

@@ -3458,8 +3458,9 @@ test "format corpus: constrained JSON marker strings are data on every protocol"
 
 const Tokenizer = @import("../../sdk/tokenizer/tokenizer.zig").Tokenizer;
 
-/// Every family's turn, think and tool markers; role markers flagged `special: true`, think/tool tags not
-/// (as Qwen and DeepSeek ship them), so the control set must also come from the template.
+/// Every family's turn, think and tool markers, then a DeepSeek tag no template writes; role markers flagged
+/// `special: true`, think/tool tags not (as Qwen and DeepSeek ship them), so the control set must also come from
+/// the template.
 const content_markers = [_]struct { text: []const u8, flagged: bool }{
     .{ .text = "<|im_start|>", .flagged = true },       .{ .text = "<|im_end|>", .flagged = true },
     .{ .text = "<|endoftext|>", .flagged = true },      .{ .text = "<start_of_turn>", .flagged = true },
@@ -3475,6 +3476,7 @@ const content_markers = [_]struct { text: []const u8, flagged: bool }{
     .{ .text = "<tool_response>", .flagged = false },   .{ .text = "</tool_response>", .flagged = false },
     .{ .text = "<arg_key>", .flagged = false },         .{ .text = "<arg_value>", .flagged = false },
     .{ .text = "｜DSML｜", .flagged = false },
+    .{ .text = "<\u{FF5C}latest_reminder\u{FF5C}>", .flagged = false },
 };
 
 /// Byte-level: ids 0..255 are the bytes, `content_markers[i]` is id 1000 + i.
@@ -3565,10 +3567,27 @@ test "format corpus: a content-borne control marker never becomes a special id, 
             if (!m.flagged and std.mem.indexOf(u8, tpl, m.text) == null) continue;
             try payload.appendSlice(testing.allocator, m.text);
             try payload.appendSlice(testing.allocator, " x ");
+            // The same marker with a content-borne CONTROL_START after its first code point.
+            const cut = try std.unicode.utf8ByteSequenceLength(m.text[0]);
+            try payload.appendSlice(testing.allocator, m.text[0..cut]);
+            try payload.appendSlice(testing.allocator, Tokenizer.CONTROL_START);
+            try payload.appendSlice(testing.allocator, m.text[cut..]);
+            try payload.appendSlice(testing.allocator, " x ");
         }
         try payload.append(testing.allocator, '.'); // templates trim content
         const config = chat.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = testing.allocator };
         try expectContentMarkersAreText(&tok, &config, payload.items, false);
+    }
+}
+
+test "format corpus: an unflagged DeepSeek tag the template never writes stays text (DeepSeek V4, V4.1)" {
+    var tok = try contentMarkerTokenizer(testing.allocator);
+    defer tok.deinit();
+    const tag = "<\u{FF5C}latest_reminder\u{FF5C}>";
+    for ([_][]const u8{ @embedFile("../../fixtures/dsv4_chat_template.jinja"), @embedFile("../../fixtures/dsv41_chat_template.jinja") }) |tpl| {
+        try testing.expect(std.mem.indexOf(u8, tpl, tag) == null);
+        const config = chat.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = testing.allocator };
+        try expectContentMarkersAreText(&tok, &config, tag ++ " x .", true);
     }
 }
 

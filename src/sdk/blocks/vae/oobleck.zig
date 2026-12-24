@@ -281,7 +281,7 @@ const ops = @import("../../../mlx/ops.zig");
 const snake_mod = @import("snake.zig");
 
 test "oobleck convT1Overlap: even and odd strides (including stride 5) match mlx_conv_transpose1d" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.mlx_default_gpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     var g = ops.Graph.init(testing.allocator, s);

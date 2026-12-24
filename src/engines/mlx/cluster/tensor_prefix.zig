@@ -97,8 +97,11 @@ pub const Worker = struct {
         w.held.deinit(w.allocator);
     }
 
-    fn save(w: *Worker, gen: u32, st: *const dist.TensorWorker.State, id: u64, n: usize, key: u64, room: u64) ?u64 {
-        if (st.prompt.items.len != n + 1 or st.pos <= n) return null;
+    fn save(w: *Worker, gen: u32, st: *dist.TensorWorker.State, id: u64, n: usize, key: u64, room: u64) ?u64 {
+        // A module's prompt is taken before its last token, the host's where `HostPrefix.reach` took it.
+        const whole = w.xfm.plugin.?.host_prefix == null;
+        if (w.xfm.plugin.?.host_prefix) |h| h.bind(gen, st.slot()) catch return null;
+        if (st.prompt.items.len <= n or (whole and st.prompt.items.len != n + 1) or st.pos <= n) return null;
         const snap = driver.auxSnapshot(w.xfm, gen) orelse return null;
         var retained = false;
         defer if (!retained) driver.auxFree(w.xfm, snap);
@@ -131,6 +134,7 @@ pub const Worker = struct {
                 if (n != 0 and st.pos != n) return error.DistBadMessage;
                 try st.prompt.resize(live.allocator, ids.len);
                 for (st.prompt.items, ids) |*t, v| t.* = std.math.cast(u32, v) orelse return error.DistBadMessage;
+                if (w.xfm.plugin.?.host_prefix) |h| try h.bind(gen, st.slot());
                 const v = driver.auxBeginPrompt(w.xfm, gen, st.prompt.items, null, n, m[6] == 1);
                 if (v.isOk() and !mlx.errorPending()) st.pos = n else ack[7] = 1;
             },
@@ -142,6 +146,7 @@ pub const Worker = struct {
             .restore => {
                 if (id == 0 or n == 0) return error.DistBadMessage;
                 const st = try live.state(gen, 0);
+                if (w.xfm.plugin.?.host_prefix) |h| try h.bind(gen, st.slot());
                 const snap = w.held.get(id);
                 if (snap != null and driver.auxRestoreAt(w.xfm, gen, snap.?, n).isOk() and !mlx.errorPending()) {
                     st.pos = n;

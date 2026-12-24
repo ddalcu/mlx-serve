@@ -663,8 +663,22 @@ pub fn isMtpWeightKey(key: []const u8) bool {
     return false;
 }
 
+/// True for tensors dropped solely when `load_vision` is false (excludes always-dropped audio towers).
+pub fn isVisionWeightKey(key: []const u8) bool {
+    return shouldKeepWeightKey(key, true) and !shouldKeepWeightKey(key, false);
+}
+
 /// Stored bytes of the embedded MTP tensors, from shard headers alone; a tensor counts in the shard the index gives it.
 pub fn mtpWeightBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) u64 {
+    return matchingTensorBytes(io, allocator, model_dir, isMtpWeightKey);
+}
+
+/// Stored bytes of the vision tensors gated by `load_vision`, from shard headers alone.
+pub fn visionWeightBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) u64 {
+    return matchingTensorBytes(io, allocator, model_dir, isVisionWeightKey);
+}
+
+fn matchingTensorBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, pred: *const fn ([]const u8) bool) u64 {
     if (mlx_gguf.weightBytes(io, model_dir) != null) return 0;
     var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true }) catch return 0;
     defer dir.close(io);
@@ -692,7 +706,7 @@ pub fn mtpWeightBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []con
         if (header != .object) continue;
         var it = header.object.iterator();
         while (it.next()) |e| {
-            if (!isMtpWeightKey(e.key_ptr.*)) continue;
+            if (!pred(e.key_ptr.*)) continue;
             if (owners) |o| if (!std.mem.eql(u8, o.get(e.key_ptr.*) orelse continue, shard)) continue;
             total +|= w8a8_bill.tensorBytes(e.value_ptr.*);
         }
@@ -933,4 +947,36 @@ test "loadWeightsFromOpenDir skip_mtp keeps NoWeightFiles guard on MTP-only chec
     var pbuf: [std.fs.max_path_bytes]u8 = undefined;
     const dir_path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
     try testing.expectError(error.NoWeightFiles, loadWeightsOpt(io, a, dir_path, .{ .skip_mtp = true }));
+}
+
+test "visionWeightBytes sums only load_vision-gated tensors from owning shards" {
+    const testing = std.testing;
+    try testing.expect(isVisionWeightKey("vision_tower.blocks.0.attn.qkv.weight"));
+    try testing.expect(isVisionWeightKey("vision_adapter.fc1.weight"));
+    try testing.expect(isVisionWeightKey("vision_projection.weight"));
+    try testing.expect(isVisionWeightKey("model.vision_tower.ln_pre.weight"));
+    try testing.expect(isVisionWeightKey("mm_embeddings.vision_encoder.conv.weight"));
+    try testing.expect(!isVisionWeightKey("audio_tower.layers.0.weight"));
+    try testing.expect(!isVisionWeightKey("model.embed_tokens.weight"));
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const shards = [_]struct { name: []const u8, header: []const u8 }{
+        .{ .name = "a.safetensors", .header = "{\"model.embed_tokens.weight\":{\"data_offsets\":[0,4]},\"vision_tower.ln_pre.weight\":{\"data_offsets\":[4,12]},\"audio_tower.x.weight\":{\"data_offsets\":[12,20]}}" },
+        .{ .name = "b.safetensors", .header = "{\"vision_tower.ln_pre.weight\":{\"data_offsets\":[0,64]},\"vision_projection.weight\":{\"data_offsets\":[64,70]}}" },
+    };
+    for (shards) |shard| {
+        const bytes = try testing.allocator.alloc(u8, 8 + shard.header.len);
+        defer testing.allocator.free(bytes);
+        std.mem.writeInt(u64, bytes[0..8], shard.header.len, .little);
+        @memcpy(bytes[8..], shard.header);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = shard.name, .data = bytes });
+    }
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"model.embed_tokens.weight\":\"a.safetensors\",\"vision_tower.ln_pre.weight\":\"a.safetensors\",\"audio_tower.x.weight\":\"a.safetensors\",\"vision_projection.weight\":\"b.safetensors\"}}",
+    });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = pbuf[0..try tmp.dir.realPath(testing.io, &pbuf)];
+    try testing.expectEqual(@as(u64, 8 + 6), visionWeightBytes(testing.io, testing.allocator, dir_path));
 }

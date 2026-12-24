@@ -1377,7 +1377,7 @@ test "pinPrefillChunk bills the pin's measured live resident, not the static bil
 
     var cfg = longCtxTestConfig();
     const ceiling = contextCeiling();
-    cfg.resident_bill = ceiling * 15 / 16;
+    cfg.resident_bill = ceiling / 32 * 31;
     cfg.measured_resident = ceiling / 2;
 
     const kv_bits: u64 = defaultKvBits(&cfg);
@@ -1385,8 +1385,10 @@ test "pinPrefillChunk bills the pin's measured live resident, not the static bil
     const hot_cache_ask = resolvedPrefixCacheMem();
     const measured_width = billedPrefillChunk(&cfg, kv_bits, ceiling, cfg.measured_resident, ctx_kv, hot_cache_ask, 0);
     const static_width = billedPrefillChunk(&cfg, kv_bits, ceiling, cfg.resident_bill, ctx_kv, hot_cache_ask, 0);
-    // The fixture must separate the two bills, or the pin's choice is unobservable.
+    // The fixture must separate the two bills, under CUDA's chunk cap too, or the pin's choice is unobservable; and
+    // the static one from a full ceiling, or the clamp below is.
     try t.expect(measured_width != static_width);
+    try t.expect(static_width > PREFILL_CHUNK_LADDER[PREFILL_CHUNK_LADDER.len - 1]);
     // The pin takes the measured width (fails on main, where only `resident_bill` sizes the pin).
     try t.expectEqual(measured_width, pinPrefillChunk(&cfg));
     // 0 `measured_resident` — a test, a headless path, the pre-weights pin — falls back to the static bill.
@@ -1871,6 +1873,9 @@ test "the live 364k session's admission numbers reproduce, to the megabyte" {
     const t = std.testing;
     sparse_score.qsa_score_fused_override = false;
     defer sparse_score.qsa_score_fused_override = null;
+    const prefill_dq_gemm = @import("../../../sdk/blocks/linear/prefill_dq_gemm.zig");
+    prefill_dq_gemm.prefill_dq_gemm_override = true; // the incident's Mac: off by default on CUDA
+    defer prefill_dq_gemm.prefill_dq_gemm_override = null;
     const cfg = qwen4ExpLive364kConfig();
     const mb: u64 = 1024 * 1024;
     const kv_bits: u64 = 8;

@@ -48,9 +48,13 @@ pub fn genTransientBytes(width: u32, height: u32) u64 {
     return @max(GEN_PROMPT_BYTES, GEN_BASE_BYTES + latents * GEN_TOKEN_BYTES);
 }
 
-/// Everything stays resident (the Qwen3.5 encoder too) and nothing converts, plus a default-size request.
+/// Whether the DiT's block linears load as MXFP8 copies.
+pub const fp8 = pack_bytes.fitsMxfp8;
+
+/// Everything stays resident (the Qwen3.5 encoder too), the DiT at its MXFP8 copy where `fp8` says so (`--w8a8` leaves
+/// it packed), plus a default-size request.
 pub fn billLoad(dir: *const abi.PackDir, m: *const abi.Machine) callconv(.c) u64 {
-    const sum = pack_bytes.residentWeights(dir, m, false);
+    const sum = if (fp8(dir, m)) pack_bytes.residentMxfp8(dir) else pack_bytes.residentWeights(dir, m, false);
     if (sum == 0) return 0; // unknown pack: never block
     return sum + genTransientBytes(1024, 1024);
 }
@@ -90,3 +94,17 @@ test "moss_image config: the text-to-image transient covers the measured peak at
     }
 }
 
+test "moss_image config: the bill is the MXFP8 copies' where they load" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var dit = @import("../../sdk/testing/tensors.zig").Tensors.init(arena.allocator(), 1);
+    try dit.rand("layers.0.proj.q.weight", .{}, &.{ 64, 256 }, .BF16, 1);
+    try dit.rand("text_embedder.proj.weight", .{}, &.{ 64, 256 }, .BF16, 2);
+    const mem: fixture.MemDir = .{ .files = &.{.{ .name = "transformer/diffusion_pytorch_model.safetensors", .bytes = try dit.bytes() }} };
+    const dir = mem.packDir();
+    const files = pack_bytes.residentWeights(&dir, &.{}, false);
+    const copies = files - 64 * 256 * 2 + 64 * 256 + 64 * 256 / 32; // the block linear alone converts
+    const transient = genTransientBytes(1024, 1024);
+    try testing.expectEqual(copies + transient, billLoad(&dir, &.{ .mxfp8 = true, .gpu_working_set = copies * 2 }));
+    try testing.expectEqual(files + transient, billLoad(&dir, &.{ .w8a8 = true }));
+}

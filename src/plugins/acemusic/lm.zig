@@ -873,7 +873,7 @@ test "acemusic lm: decode rows on the joined projections and the fused GDN step 
         want = w2;
     }
     m.fused = true;
-    try testing.expect(gdn_fused.gdn_decode_recur_engaged);
+    if (mlx.metalKernelsAvailable()) try testing.expect(gdn_fused.gdn_decode_recur_engaged);
 }
 
 test "acemusic lm: joined verify SwiGLU is bit exact at the pack widths" {

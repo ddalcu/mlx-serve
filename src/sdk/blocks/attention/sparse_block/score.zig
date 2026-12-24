@@ -911,7 +911,7 @@ test "qsa score fused: the argpartition decline arm consumes the fused sheet" {
 }
 
 test "qsa score narrow: pure-SIMD butterfly matches qsaScoreFused within 1e-3 across S=1..4" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0x5c0e);
     const rnd = prng.random();

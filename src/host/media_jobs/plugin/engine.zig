@@ -5,6 +5,7 @@ const std = @import("std");
 const abi = @import("../../../abi/media.zig");
 const mlx = @import("../../../mlx/ffi.zig");
 const w8a8 = @import("../../../sdk/blocks/dit/w8a8.zig");
+const mxfp8 = @import("../../../sdk/blocks/linear/mxfp8_cuda.zig");
 const ane = @import("../../../sdk/ane/offload.zig");
 const log = @import("../../../sdk/util/log.zig");
 const served = @import("served.zig");
@@ -26,6 +27,7 @@ pub fn machine() abi.Machine {
         .low_mem = low_mem.default(),
         .ram_total = status.getTotalMemBytes(),
         .ram_available = status.getAvailableMemBytes(),
+        .mxfp8 = mxfp8.enabled(),
     };
 }
 
