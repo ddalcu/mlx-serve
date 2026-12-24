@@ -47,7 +47,7 @@ pub fn continuationRejectReason(embedded_engine: bool) ?[]const u8 {
 const JoinedText = struct { text: []const u8, owned: bool };
 
 /// Collect every `{"type":"text"}` part of a content array into one string,
-/// in order, '\n'-joined. A single (or no) text part borrows the JSON's
+/// in order, joined by `sep` (`ChatConfig.partSeparator`). A single (or no) text part borrows the JSON's
 /// bytes (`owned=false`); 2+ parts allocate (`owned=true`, caller frees).
 ///
 /// Multiple text parts are real traffic: opencode plan mode appends its
@@ -55,7 +55,7 @@ const JoinedText = struct { text: []const u8, owned: bool };
 /// and last-wins here dropped the user's actual prompt — the model answered
 /// "What would you like to accomplish?" to every first plan-mode message
 /// (issue #195).
-pub fn joinedTextParts(allocator: std.mem.Allocator, parts: []const std.json.Value) !JoinedText {
+pub fn joinedTextParts(allocator: std.mem.Allocator, parts: []const std.json.Value, sep: []const u8) !JoinedText {
     var single: []const u8 = "";
     var buf = std.ArrayList(u8).empty;
     errdefer buf.deinit(allocator);
@@ -68,7 +68,7 @@ pub fn joinedTextParts(allocator: std.mem.Allocator, parts: []const std.json.Val
             continue;
         }
         if (n == 2) try buf.appendSlice(allocator, single);
-        try buf.append(allocator, '\n');
+        try buf.appendSlice(allocator, sep);
         try buf.appendSlice(allocator, text);
     }
     if (n <= 1) return .{ .text = single, .owned = false };
@@ -85,9 +85,9 @@ pub fn partText(part: std.json.Value, kinds: []const []const u8) ?[]const u8 {
     return null;
 }
 
-/// The lines `partText` adds to a text whose parts are joined with '\n'.
-pub fn partLines(part: std.json.Value, kinds: []const []const u8) usize {
-    return if (partText(part, kinds)) |text| 1 + std.mem.count(u8, text, "\n") else 0;
+/// The lines `partText` adds to a text whose parts are joined by `sep` (newlines only).
+pub fn partLines(part: std.json.Value, kinds: []const []const u8, sep: []const u8) usize {
+    return if (partText(part, kinds)) |text| sep.len + std.mem.count(u8, text, "\n") else 0;
 }
 
 /// Workload key for hot-cache eviction (#378): `prompt_cache_key` (OpenAI's own
@@ -169,7 +169,7 @@ test "content-array text parts JOIN in order — plan-mode's [prompt, reminder] 
     ;
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
-    const j = try joinedTextParts(testing.allocator, parsed.value.array.items);
+    const j = try joinedTextParts(testing.allocator, parsed.value.array.items, "\n");
     defer if (j.owned) testing.allocator.free(j.text);
     try testing.expect(j.owned);
     try testing.expectEqualStrings("analyze project\n<system-reminder>plan mode</system-reminder>", j.text);
@@ -181,11 +181,11 @@ test "joinedTextParts: single text part borrows; empty and non-text parts ignore
     ;
     var parsed = try std.json.parseFromSlice(std.json.Value, testing.allocator, body, .{});
     defer parsed.deinit();
-    const j = try joinedTextParts(testing.allocator, parsed.value.array.items);
+    const j = try joinedTextParts(testing.allocator, parsed.value.array.items, "\n");
     try testing.expect(!j.owned);
     try testing.expectEqualStrings("hello", j.text);
 
-    const none = try joinedTextParts(testing.allocator, &.{});
+    const none = try joinedTextParts(testing.allocator, &.{}, "\n");
     try testing.expect(!none.owned);
     try testing.expectEqualStrings("", none.text);
 }

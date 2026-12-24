@@ -87,7 +87,6 @@ fn groupRoundSlot(slot: *const Slot) bool {
 pub fn specYieldTick(active: []const *Slot) void {
     for (active) |s| {
         const gen = if (s.legacy_gen) |*g| g else continue;
-        if (gen.spec_disabled_runtime) continue;
         const mode = slotSpecMode(s, gen);
         // An exact-solo model batches no decode (`dspark_group.exactSolo`): its DSpark slots keep drafting beside company.
         if (mode == .dspark) if (s.model.transformer) |t| if (dspark_group.exactSolo(t)) {
@@ -99,7 +98,20 @@ pub fn specYieldTick(active: []const *Slot) void {
         if (s.model.transformer) |t| if (native_group.slotGroupable(s) and company.others + 1 > plugin_driver.nativeGroupWidth(t)) {
             company.dspark = false;
         };
-        if (!yieldsToCompany(mode, s.model.config.?.isMoe(), company.others, mtpCrowdThresholdFor(s), company.dspark)) {
+        const yields = yieldsToCompany(mode, s.model.config.?.isMoe(), company.others, mtpCrowdThresholdFor(s), company.dspark);
+        if (gen.spec_disabled_runtime) {
+            // A `.company` yield answered an overlap, not the request: once the slot stops
+            // yielding (solo, or below the crowd) a company-disabled DFlash slot re-arms on
+            // a fresh assistant window — plain rounds never extended `dflash_ctx`, so its
+            // pre-yield rows were stale by the overlap's length. Other disable reasons
+            // (acceptance, think/tool bounds, adaptive) stay sticky.
+            if (gen.spec_disable_reason == .company and mode == .dflash and !(yields and company.others > 0)) {
+                gen.rearmDflashAfterCompany(s.allocator) catch {};
+                if (!gen.spec_disabled_runtime) s.company_ticks = 0;
+            }
+            continue;
+        }
+        if (!yields) {
             s.company_ticks = 0;
             continue;
         }
@@ -110,6 +122,12 @@ pub fn specYieldTick(active: []const *Slot) void {
 
 /// Prefill width while other streams decode: a chunk boundary is their only yield point.
 const COMPANY_PREFILL_CHUNK: u32 = 2048;
+
+/// A live stream ran a job in the last two seconds: a prefill narrows as beside a decoding stream, since a chunk
+/// boundary is the only point its next job can run.
+pub fn liveStreams(sch: *const Scheduler) usize {
+    return @intFromBool(io_util.nowMsMonotonic(sch.io) -| sch.live_gen_ms < 2000);
+}
 
 pub fn companyPrefillChunk(chunk: u32, decoding: usize) u32 {
     if (decoding == 0) return chunk;
@@ -361,6 +379,29 @@ pub fn slotUncachedTail(slot: *Slot) usize {
     return total - @min(total, hc.peekMatchedTokens(slot.full_prompt, slot.has_tools, slot.cache.config, slot.ssm_entries != null));
 }
 
+/// `slotUncachedTail`, which knows only the server's own entries, for a slot whose plugin may own them.
+pub fn slotJoinTail(slot: *Slot) usize {
+    const xfm = slot.model.transformer orelse return slotUncachedTail(slot);
+    const binding = prefix_cache_mod.ModuleBinding.forVariant(xfm, slot.cache_variant) orelse return slotUncachedTail(slot);
+    const total = slot.full_prompt.len;
+    if (slot.skip_prefix_cache or slot.media.len > 0 or (binding.peer != null and !slot.tensorPrefixEligible())) return total;
+    const hc = slot.prefix_cache orelse return total;
+    return total - @min(total, hc.peekModuleTokens(binding, slot.full_prompt, slot.has_tools, slot.cache.config));
+}
+
+/// The most a request may have left to read to join the decoders without a tick before it.
+const JOIN_SMALL_TAIL: usize = 64;
+
+/// Whether the decoders get a tick before `next`, a request of an admitted batch, prefills. Not while `next` has little
+/// to read and the requests prefilled since the last tick (`joined_ns`) leave the decoders their share of the time: a
+/// tick before every cached prompt made the last of 32 wait for 31 rounds. `tick_ns`: that tick's time, null before any.
+/// A share of 0 leaves them the old schedule's quarter, as `interleaveTicksFor` does.
+pub fn joinTickOwed(share: f32, tick_ns: ?u64, joined_ns: u64, next: *Slot) bool {
+    const last = tick_ns orelse return true;
+    const owed_ns = if (share > 0) decodeShareBudgetNs(joined_ns, share) else joined_ns / 3;
+    return owed_ns >= last or slotJoinTail(next) > JOIN_SMALL_TAIL;
+}
+
 pub const OwedTicks = struct { ticks: u32, spent_ns: u64 };
 
 /// The ticks after a boundary's first one: run until none is owed or the decoders run out
@@ -512,7 +553,7 @@ pub fn chunkWidthCb(
     const next = pick(cfg, wc.kv_bits, pos, cur, cap, st, chunkWidthStagedBytes(wc));
     // Only a live adaptive width may move; elsewhere the admitted width stands.
     if (!adaptiveChunkWidthFor(cfg)) return next;
-    return decodeShareWidthCap(next, scheduler_mod.liveDecodingCount(wc.sch), prefillDecodeShare());
+    return decodeShareWidthCap(next, scheduler_mod.liveDecodingCount(wc.sch) + liveStreams(wc.sch), prefillDecodeShare());
 }
 
 /// A chunk boundary of `ic.slot`'s prefill after a chunk of `chunk_ns`: the chunk joins the outer's own time, and
@@ -761,6 +802,7 @@ const BoundaryFixture = struct {
         f.sch.boundary_outer = null;
         f.sch.boundary_slot = null;
         f.sch.max_concurrent = 8;
+        f.sch.no_batched_decode = false;
         f.sch.inflight_prefill_tokens = .init(0);
         f.sch.inflight_prefill_expected = .init(0);
         @memset(&f.prompt, 7);

@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const discovery = @import("discovery.zig");
+const model_mod = @import("../../sdk/config/model.zig");
 const StubMeta = discovery.StubMeta;
 
 pub const Cache = struct {
@@ -89,6 +90,13 @@ pub fn stubMeta(io: std.Io, scratch: std.mem.Allocator, abs_path: []const u8) St
 
 pub fn peek(io: std.Io, abs_path: []const u8) StubMeta {
     return shared.peek(io, abs_path);
+}
+
+/// An unloaded row serves embeddings: its files say so, or the load path's name rule
+/// (`poolingFromDirName`) will, for the metadata-less mlx-community conversions.
+pub fn servesEmbeddings(sm: StubMeta, abs_path: []const u8, arch_hint: []const u8) bool {
+    return std.mem.eql(u8, arch_hint, "bert") or (sm.found and sm.has_embedding) or
+        model_mod.poolingFromDirName(std.fs.path.basename(abs_path), arch_hint) != null;
 }
 
 /// Answers that went to the files (a test reads it to prove a render read none).

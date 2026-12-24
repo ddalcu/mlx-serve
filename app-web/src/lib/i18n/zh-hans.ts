@@ -1072,6 +1072,8 @@ const ZH: Record<string, string> = {
   Speed: "速度",
   "Speed (×)": "速度（×）",
   Square: "方形",
+  "Stella GNM · speech → face and head motion · raw f32 in and out":
+    "Stella GNM · 语音 → 面部与头部动作 · 原始 f32 进出",
   "Stable Audio 3 text-to-audio · sound effects · 44.1 kHz stereo WAV":
     "Stable Audio 3 文生音频 · 音效 · 44.1 kHz 立体声 WAV",
   "Stadium rock": "体育场摇滚",

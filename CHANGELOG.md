@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+- **Control-token spellings in chat content stay text in two more cases**: a sanitize marker (U+F0000/U+F0001) inside a spelling no longer unmarks it, and DeepSeek's fullwidth-bar tags count as control tokens on every model even when not flagged special (DeepSeek-V4.1's task and reminder tokens, the FIM tags of DeepSeek V3/R1).
+
+- **Qwen3-TTS Base clones a clip's delivery, not just its voice**: send `ref_text`, the transcript of `ref_audio`, and speech continues the recording; `warm_only` readies up to 8 clips to switch between.
+
+- **Requests that arrive together with the same prompt read it once** for models that own their cache (DeepSeek-V4.1, outside plugins): the prompt is saved when it has been read, not when its answer ends.
+
+- **A multi-Mac server whose model failed to load now exits on SIGTERM** instead of hanging until killed.
+
+- **`--ctx-size` above 262144 now applies to a DeepSeek-V4.1 pack running with `stream_experts`**, and a streamed model advertises the context it actually serves instead of the one it was asked for (#2037).
+
+- **A full prefix cache keeps answers again** for models that own their cache (DeepSeek-V4.1, outside plugins): a finished answer and a prompt now make room by age.
+
+- **A model can run an ablation from its settings**: `model-settings.json` takes `"ablation": {"profile", "strength", "prefix_cache"}` for requests that name none, and a strength now goes up to 30.
+
+- **NemoChonk reads long prompts faster**: on Metal, sparse attention picks its positions with a radix select instead of sorting them all (about 6% more prompt tok/s at 53k tokens on an M4 Max).
+
+- **`X-Ablation` works on DeepSeek-V4.1 under `--dist tensor`**: every Mac runs the request's ablation.
+
+- **NemoChonk takes images on `--dist tensor`**, with or without batched decode, and a plugin that cannot is refused by name instead of giving its ranks different rows.
+
+- **A request under a cache variant starts cold on a model that keeps its own conversation state** (DeepSeek-V4.1 streamed or split): `+glp`, adapter and `X-Cache-Group` requests no longer resume another request's rows.
+
+- **DeepSeek-V4.1 prompts match DeepSeek's encoder for multi-part messages**: text parts are joined by a blank line, and chat completions gives each system message its own turn instead of merging them (#2020).
+
+- **A downloaded Qwen4 tiktoken pack shows as downloaded** in Recommended and Discover instead of keeping its Download button (#2018).
+
+- **`--lora` and `--glp` are refused where nothing would apply them** (llama.cpp GGUFs and the other engines beside MLX) instead of being silently ignored; a pack on the Neural Engine falls back to the GPU (#2013).
+
+- **Live facial, head and body motion from speech**: `stella_gnm_motion` packs (15 or 30 fps, body channels where the pack has them) serve `POST /v1/audio/motion` in chunks or whole clips, and `/v1/audio/conversation?motion_model=` streams the listener's motion.
+
+- **A chat request to an embedding model is refused** with a pointer to `/v1/embeddings`, instead of answering with repeated noise, and such a model is no longer picked as the default.
+
+- **A long DeepSeek-V4.1 turn that only fits once its cached prefix is evicted now restores that prefix by move** instead of re-reading the whole conversation cold (#1217).
+
+- **A MiniMax-H3 video request that names no `width`/`height` now generates at the model's trained 1344×768 canvas** instead of a 256×256 one (#1581). A body that gives one axis still takes it; the other fills from the trained canvas.
+
+- **A streamed reply no longer ends its text with blank lines before a tool call**, as a non-streamed one never did. DeepSeek V4.1 copied them from the history, so agent loops grew two more every turn (#2003).
+
 - **A prompt keeps each image where the request put it** between the message's text parts, on every vision model, so a caption or "the picture above" points at the right image. A request that sends its text first now gets the image after the text. Beside video or audio, all media still come before the text.
 
 - **New speech models and a live microphone API**: Phonon (in the Voice pane and voice mode, with streaming audio) and Supertonic 3 on `/v1/audio/speech`, and a `/v1/audio/conversation` WebSocket with speech detection, interruption and live transcripts.
@@ -11,6 +49,8 @@
 - **An embedding request posted during a long chat prefill no longer waits for the whole prompt** (#1959): it runs at the next chunk boundary, as queued image encodes do.
 
 - **An unloaded Nemotron 3.5 Transcribe pack lists `transcription` in `/v1/models`** beside its chat capabilities, as the loaded row does (#1952).
+
+- **A decoder embedding model such as Qwen3-Embedding no longer lists `chat`, `tool_use`, `streaming`, `reasoning` or `json_schema` beside `embeddings` in `/v1/models`**, loaded or not, and Ollama `/api/show` no longer lists `completion`, `tools` or `thinking` for it, so clients that pick a chat model from either list skip it (#1952).
 
 - **A DSpine2 drafter passed to `--drafter` no longer stops the load**: the server warns and serves without a drafter until DSpine2 drafting lands (#1878).
 

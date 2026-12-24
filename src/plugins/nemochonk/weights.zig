@@ -11,6 +11,7 @@ const qmatmulProjected = @import("../../sdk/blocks/linear/qmatmul.zig").qmatmulP
 const takeContig = @import("../../mlx/array.zig").takeContig;
 const transposeBf16Weight = @import("../../mlx/array.zig").transposeBf16Weight;
 const log = @import("../../sdk/util/log.zig");
+const isMtpWeightKey = @import("../../sdk/weights/load.zig").isMtpWeightKey;
 const config = @import("config.zig");
 const Rank = @import("tp.zig").Rank;
 const Cut = @import("../../sdk/bases/tp.zig").Cut;
@@ -28,9 +29,7 @@ pub fn keepKey(p: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
     const k = key.slice();
     if (std.mem.indexOf(u8, k, ".image_tokens_fake_quantizer") != null) return false;
     if (std.mem.endsWith(u8, k, ".qscale_act")) return false;
-    if (p.spec.mtp_layout == .none) inline for (.{ "mtp_", "mtp.", "language_model.mtp." }) |head| {
-        if (std.mem.startsWith(u8, k, head)) return false;
-    };
+    if (p.spec.mtp_layout == .none and isMtpWeightKey(k)) return false;
     if (!p.caps.images) {
         inline for (.{
             "vision_encoder.",

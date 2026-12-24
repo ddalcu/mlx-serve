@@ -10,7 +10,7 @@ const testing = std.testing;
 
 const reviseHotCacheBudgets = @import("../scheduler.zig").reviseHotCacheBudgets;
 const persistAtShutdown = @import("../scheduler.zig").persistAtShutdown;
-const commitSlotIfApplicable = @import("../commit.zig").commitSlotIfApplicable;
+const settleSlotCache = @import("../commit.zig").settleSlotCache;
 const finish_mod = @import("../finish.zig");
 const recordSlotCleanup = finish_mod.recordSlotCleanup;
 const releasePluginSlot = finish_mod.releasePluginSlot;
@@ -42,6 +42,7 @@ const signalStarted = @import("thread.zig").signalStarted;
 const recordLoadError = @import("thread.zig").recordLoadError;
 const runGenRequests = @import("media_runner.zig").runGenRequests;
 const takeGenBatchLocked = @import("media_runner.zig").takeGenBatchLocked;
+const runQueuedLive = @import("media_runner.zig").runQueuedLive;
 
 pub fn hasWorkPendingLocked(sch: *const Scheduler) bool {
     return sch.pending.items.len > 0 or
@@ -115,6 +116,7 @@ pub fn inferenceLoop(ctx: ThreadCtx) void {
         var gen_batch: [MAX_MERGED_WEIGHT]*GenRequest = undefined;
         var gen_n: usize = 0;
         var unload_req: ?*UnloadRequest = null;
+        runQueuedLive(sch);
         {
             sch.queue_mu.lockUncancelable(sch.io);
             defer sch.queue_mu.unlock(sch.io);
@@ -190,11 +192,12 @@ pub fn drainSideQueues(sch: *Scheduler) bool {
         // empty all decline) — then flush what was committed to the
         // SSD tier, since no finishSlot will. Normally-finished slots
         // arrive here with `finished` already set (finishSlot committed
-        // them) and skip; errored slots decline via the error guard.
+        // them) and skip; an errored slot commits nothing.
         // Runs on the inference thread — the sole mlx caller — which is
         // what makes the refcount-sharing snapshot legal here.
-        if (s.cancelled.load(.acquire) and !s.finished and s.error_code == null) {
-            commitSlotIfApplicable(sch, s);
+        const commits = s.cancelled.load(.acquire) and s.error_code == null;
+        if (!s.finished) settleSlotCache(sch, s, commits);
+        if (!s.finished and commits) {
             if (s.prefix_cache) |hc| {
                 if (s.model.transformer) |xf| hc.flushPendingDisk(xf.s);
             }

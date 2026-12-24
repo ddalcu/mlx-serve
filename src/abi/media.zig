@@ -14,7 +14,7 @@ pub const PackDir = common.PackDir;
 
 pub const version: u32 = 1;
 
-pub const Modality = enum(u8) { image, audio, video, mesh, decision, diarization };
+pub const Modality = enum(u8) { image, audio, video, mesh, decision, diarization, motion };
 
 /// The audio routes a pack serves.
 pub const Routes = extern struct {
@@ -94,7 +94,8 @@ pub const Message = extern struct {
 
 /// One job. `inputs` by modality, in body order: image = `image` then each `ref_images` entry, mesh = `image` or each
 /// `images` entry (base64-decoded; a WebP arrives as a PNG of the same pixels), diarization = the clip as f32 mono
-/// PCM at 16 kHz (native byte order); audio, video and decision jobs read their uploads from `body`.
+/// PCM at 16 kHz (native byte order), motion = the speaker's f32 mono PCM then optionally the partner's (`samples` in
+/// `body` is a long clip's length); audio, video and decision jobs read their uploads from `body`.
 pub const Request = extern struct {
     size: u32 = @sizeOf(Request),
     body: Str,
@@ -186,7 +187,8 @@ pub const MediaTable = extern struct {
     step: *const fn (e: *anyopaque, req: *const Request, progress: *const Progress) callconv(.c) Verdict,
     /// The last job's result, in memory the plugin owns until its next `step` or `unload`: image = PNG, audio = WAV,
     /// mesh = GLB, video = the response's JSON members (`"frames":…,"data":"…"`, no braces), decision = the response
-    /// JSON, diarization = the speaker count (u32 little-endian) then f32 probabilities [frames][speakers].
+    /// JSON, diarization = the speaker count (u32 little-endian) then f32 probabilities [frames][speakers], motion = the
+    /// frame rate, the first frame's index and the frame count (u32 little-endian) then f32 [frames][dimensions].
     encode: *const fn (e: *anyopaque, out: *Str) callconv(.c) Verdict,
     /// Several queued jobs in one pass (cross-request merging): `out[i]` is job i's verdict, `results[i]` its result
     /// (as `encode`'s). Null: the host runs `step` and `encode` per job.

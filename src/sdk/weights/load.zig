@@ -9,6 +9,8 @@ const resident = @import("resident.zig");
 const shard_mod = @import("shard.zig");
 const pd = @import("../util/pack_dir.zig");
 const modelopt_pack = @import("../quant/nvfp4/modelopt_pack.zig");
+const mlx_gguf = @import("../quant/gguf/claim.zig");
+const w8a8_bill = @import("../blocks/dit/w8a8_bill.zig");
 const system = @import("../util/system.zig");
 const affineParamsFromGeometry = @import("../quant/params.zig").affineParamsFromGeometry;
 pub const Weights = resident.Weights;
@@ -41,6 +43,7 @@ pub const LoadOpts = struct {
     audio_tower: bool = false,
     keep_f16: bool = false,
     skip: ?*const fn (key: []const u8) bool = null,
+    skip_mtp: bool = false,
     keep_key: ?KeepKey = null,
     defer_qwen4_norms: bool = false,
     dsv41: bool = false,
@@ -646,9 +649,55 @@ fn keepsShardKey(key: []const u8, opts: LoadOpts, plugin_filtered: *bool) bool {
 
 /// `shouldKeepWeightKey`, plus Qwen3-ASR's `audio_tower.*` under the same media gate.
 pub fn keepsTensor(key: []const u8, opts: LoadOpts) bool {
+    if (opts.skip_mtp and isMtpWeightKey(key)) return false;
     if (opts.modelopt and modelopt_pack.skipsAtLoad(key)) return false;
     if (opts.audio_tower and opts.vision and std.mem.startsWith(u8, key, "audio_tower.")) return true;
     return shouldKeepWeightKey(key, opts.vision);
+}
+
+/// True for embedded in-checkpoint MTP head tensors across supported checkpoint layouts.
+pub fn isMtpWeightKey(key: []const u8) bool {
+    inline for (.{ "mtp_", "mtp.", "model.mtp_", "model.mtp.", "language_model.mtp.", "language_model.model.mtp." }) |head| {
+        if (std.mem.startsWith(u8, key, head)) return true;
+    }
+    return false;
+}
+
+/// Stored bytes of the embedded MTP tensors, from shard headers alone; a tensor counts in the shard the index gives it.
+pub fn mtpWeightBytes(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) u64 {
+    if (mlx_gguf.weightBytes(io, model_dir) != null) return 0;
+    var dir = std.Io.Dir.openDirAbsolute(io, model_dir, .{ .iterate = true }) catch return 0;
+    defer dir.close(io);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const owners = indexOwners(io, a, dir);
+    var shards: std.StringArrayHashMapUnmanaged(void) = .empty;
+    if (owners) |o| {
+        var it = o.valueIterator();
+        while (it.next()) |name| shards.put(a, name.*, {}) catch return 0;
+    } else {
+        var it = dir.iterate();
+        while (it.next(io) catch null) |e| {
+            if (std.mem.endsWith(u8, e.name, ".safetensors")) shards.put(a, a.dupe(u8, e.name) catch return 0, {}) catch return 0;
+        }
+    }
+    var pack = pd.FsPackDir{ .io = io, .root = dir };
+    const buf = a.alloc(u8, 1 << 20) catch return 0;
+    var total: u64 = 0;
+    for (shards.keys()) |shard| {
+        var len: usize = 0;
+        if (!pack.packDir().safetensors_header(pack.packDir().ctx, .of(shard), buf.ptr, buf.len, &len).isOk()) continue;
+        const header = std.json.parseFromSliceLeaky(std.json.Value, a, buf[0..len], .{}) catch continue;
+        if (header != .object) continue;
+        var it = header.object.iterator();
+        while (it.next()) |e| {
+            if (!isMtpWeightKey(e.key_ptr.*)) continue;
+            if (owners) |o| if (!std.mem.eql(u8, o.get(e.key_ptr.*) orelse continue, shard)) continue;
+            total +|= w8a8_bill.tensorBytes(e.value_ptr.*);
+        }
+    }
+    return total;
 }
 
 /// True if the safetensors weight `key` should be retained for the text
@@ -838,4 +887,50 @@ test "loadWeightsFromOpenDir skips vision-only shards completely when vision is 
     try testing.expect(!mlx.errorPending());
     try testing.expectError(error.MlxError, loadWeightsOpt(io, a, dir_path, .{ .vision = true }));
     try testing.expect(mlx.takeErrorIf("[load_safetensors]"));
+}
+
+test "mtpWeightBytes sums each embedded MTP tensor once, from the shard that owns it" {
+    const testing = std.testing;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "sub");
+    const shards = [_]struct { name: []const u8, header: []const u8 }{
+        .{ .name = "a.safetensors", .header = "{\"model.embed_tokens.weight\":{\"data_offsets\":[0,4]},\"language_model.model.mtp.fc.weight\":{\"data_offsets\":[4,12]}}" },
+        .{ .name = "b.safetensors", .header = "{\"language_model.model.mtp.fc.weight\":{\"data_offsets\":[0,64]},\"mtp_norm.weight\":{\"data_offsets\":[64,68]}}" },
+        .{ .name = "sub/c.safetensors", .header = "{\"model.mtp.sub.weight\":{\"data_offsets\":[0,2]}}" },
+    };
+    for (shards) |shard| {
+        const bytes = try testing.allocator.alloc(u8, 8 + shard.header.len);
+        defer testing.allocator.free(bytes);
+        std.mem.writeInt(u64, bytes[0..8], shard.header.len, .little);
+        @memcpy(bytes[8..], shard.header);
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = shard.name, .data = bytes });
+    }
+    try tmp.dir.writeFile(testing.io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"model.embed_tokens.weight\":\"a.safetensors\",\"language_model.model.mtp.fc.weight\":\"a.safetensors\",\"mtp_norm.weight\":\"b.safetensors\",\"model.mtp.sub.weight\":\"sub/c.safetensors\"}}",
+    });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = pbuf[0..try tmp.dir.realPath(testing.io, &pbuf)];
+    try testing.expectEqual(@as(u64, 8 + 4 + 2), mtpWeightBytes(testing.io, testing.allocator, dir_path));
+}
+
+test "loadWeightsFromOpenDir skip_mtp keeps NoWeightFiles guard on MTP-only checkpoints" {
+    const testing = std.testing;
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const h = "{\"language_model.model.mtp.fc_hidden.weight\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
+    var s: [8 + h.len + 4]u8 = @splat(0);
+    std.mem.writeInt(u64, s[0..8], h.len, .little);
+    @memcpy(s[8..][0..h.len], h);
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = &s });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "model.safetensors.index.json",
+        .data = "{\"weight_map\":{\"language_model.model.mtp.fc_hidden.weight\":\"model.safetensors\"}}",
+    });
+    var pbuf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = pbuf[0..try tmp.dir.realPath(io, &pbuf)];
+    try testing.expectError(error.NoWeightFiles, loadWeightsOpt(io, a, dir_path, .{ .skip_mtp = true }));
 }

@@ -131,8 +131,10 @@ pub fn specShouldReenable(committed: []const u32, generated_len: usize) bool {
     return frac >= SPEC_REENABLE_MIN_FRACTION;
 }
 
-/// Decode plain in the batched group. Sticky for DFlash (plain rounds do not extend the
-/// assistant context); PLD's periodic re-enable check resumes once the slot is solo.
+/// Decode plain in the batched group. Lifts for DFlash once the slot stops yielding —
+/// `specYieldTick` calls `rearmDflashAfterCompany` (plain rounds never extend the assistant
+/// context, so it re-seeds a fresh window); PLD's periodic re-enable check resumes on the
+/// serial path.
 pub fn yieldSpecToCompany(self: *Generator, mode: []const u8) void {
     if (self.spec_disabled_runtime) return;
     log.info("  {s}=disabled (company: decoding plain in the batched group)\n", .{mode});

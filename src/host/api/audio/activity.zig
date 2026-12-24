@@ -76,6 +76,9 @@ pub const Detector = struct {
     silence: usize = 0,
     floor: f32 = 0.0015,
     next_partial: usize = 0,
+    /// The last block: the echo-cancelled microphone and the playback reference.
+    near: Block = @splat(0),
+    far: Block = @splat(0),
 
     pub fn deinit(d: *Detector, a: std.mem.Allocator) void {
         d.pcm.deinit(a);
@@ -105,6 +108,8 @@ pub const Detector = struct {
             if (stride == 4) reference[j] = @as(f32, @floatFromInt(std.mem.readInt(i16, p[2..4], .little))) / 32768;
         }
         d.echo.cancel(&mic, &reference);
+        d.near = mic;
+        d.far = reference;
         const rms = @sqrt(power(&mic) / frame);
         const loud = rms > @max(if (d.speaking) @as(f32, 0.004) else 0.007, d.floor * 3);
         if (!loud and !d.speaking) d.floor += 0.03 * (@min(rms, 0.025) - d.floor);
@@ -178,4 +183,16 @@ test "conversation: delayed assistant echo is removed while independent speech s
     for (&mic, playback) |*v, p| v.* = 0.4 * p + 0.1 * (rng.random().float(f32) - 0.5);
     echo.cancel(&mic, &quiet);
     try std.testing.expect(power(&mic) > 0.1 and power(&mic) < 0.5);
+}
+test "conversation: a block leaves its microphone and playback reference behind for the listener" {
+    var d = Detector{};
+    defer d.deinit(std.testing.allocator);
+    var stereo: [frame * 4]u8 = undefined;
+    for (0..frame) |j| {
+        std.mem.writeInt(i16, stereo[j * 4 ..][0..2], 16384, .little);
+        std.mem.writeInt(i16, stereo[j * 4 + 2 ..][0..2], 0, .little);
+    }
+    _ = try d.push(std.testing.allocator, &stereo, false);
+    try std.testing.expectEqual(@as(f32, 0.5), d.near[7]);
+    try std.testing.expectEqual(@as(f32, 0), d.far[7]);
 }

@@ -657,8 +657,8 @@ const Adapted = struct {
     dir: []u8,
     cfg: model.ModelConfig,
     xfm: Transformer,
-    tables: [2]?mlx.mlx_array,
-    declined: [2]bool,
+    tables: [2][2]?mlx.mlx_array,
+    declined: [2][2]bool,
 
     fn open(p: *fixture.Pack, json: []const u8, single: ?lora.LaunchSingle, modules: []const lora.LaunchModule) !Adapted {
         const a = testing.allocator;
@@ -685,11 +685,13 @@ const Adapted = struct {
         s.cfg.deinit(testing.allocator);
         testing.allocator.free(s.dir);
         s.tmp.cleanup();
-        for (&fused_act.gelu_tanh_tables, s.tables) |*t, before| {
-            if (t.*) |now| if (before == null) {
-                _ = mlx.mlx_array_free(now);
-            };
-            t.* = before;
+        for (&fused_act.gelu_tanh_tables, s.tables) |*row, before_row| {
+            for (row, before_row) |*t, before| {
+                if (t.*) |now| if (before == null) {
+                    _ = mlx.mlx_array_free(now);
+                };
+                t.* = before;
+            }
         }
         fused_act.gelu_tanh_declined = s.declined;
     }

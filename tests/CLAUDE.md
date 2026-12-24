@@ -133,6 +133,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_kv_cache_poison.sh` pad-only gens · `test_kv_cache_sliding_window.sh` sliding reuse
 - `test_kv_quant_equivalence.sh`, `test_kv_quant_per_request.sh`, `test_kv_quant_fused_equivalence.sh` quantized KV · `measure_fused_kv.sh`
 - `test_prefix_cache_{hot,mem,disk,disabled,workloads,budget_revisit,pressure}.sh` RAM + SSD tiers · `test_prefix_inherit_qsa.sh`
+- `test_tensor_prefix.sh` two distinct RAM prompt hits against a running tensor plugin group, then one beside a cold prompt
 - `test_cache_reuses_generated_tokens.sh`, `test_hybrid_reuse_equivalence.sh`, `test_mid_system_cache.sh` reuse across turns · `test_late_system_fold_warning.sh` one fold warning per template
 - `test_tokenize_cache.sh`, `test_tokenize_ms_present.sh` tokenize cache · `diff_restore_dump.py` diff restore dumps
 
@@ -162,6 +163,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_qwen_vision_parity.sh`, `test_qwen_preprocessing_parity.sh` Qwen3-VL vs mlx-vlm · `test_muse_vision.sh` · `test_lfm2_vision.sh`
 - `test_dense_vision.sh` · `test_vision_moe_regression.sh` · `test_gemma4_unified_vision.sh`, `test_gemma4_unified_audio.sh`
 - `test_vision_chunked_prefill.sh` · `test_vision_prefix_cache.sh` · `test_multi_image_history.sh` · `test_decode_end_media_reuse.sh`
+- `test_tensor_plugin_media.sh` images on a plugin a tensor group serves: rows on every rank (NemoChonk Nano), or the named 400
 - `test_embeddings.sh` /v1/embeddings · `test_embed_boundary.sh` **E** an embed posted mid-prefill runs at the next chunk boundary · `test_transcriptions.sh` ASR + aligner + diarization
 - `test_lfm3.sh` **E** LFM3 text/VL/Audio/Omni: tools, images, speech out (chat audio, stream, TTS, ASR round trip)
 - `test_nemotron_transcribe.sh` **E** Nemotron 3.5 Transcribe: transcription, long clip, chat `input_audio`, translation, speaker tags, word times, `diarized_json` turn boundaries
@@ -174,6 +176,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_multi_lora.sh` stacked LoRAs · `test_real_loras.sh` Hub LoRAs (+ `lora_noise.py`) · `test_media_gen_memory.sh` · `test_media_eviction_gate.sh` **H**
 - `test_video_gen.sh` LTX · `test_video_preview.sh` (part **H**) · `test_minimax_h3.sh`, `test_h3_resident.sh`, `test_fasth3_omni.sh`, `test_hyperflow_h3_flash.sh` H3 · `test_minimax_h3_image.sh` H3-Image
 - `test_tts.sh`, `test_tts_quant.sh`, `test_tts_clone_cache.sh`, `test_tts_language.sh` Qwen3-TTS · `test_kokoro_tts.sh`
+- `test_stella_motion.mjs` **R** motion chunks over HTTP and the conversation socket's listener, with latency
 - `test_music_gen.sh` ACE-Step · `test_music3_gen.sh` · `test_yue2_gen.sh` · `test_heartmula_gen.sh` · `test_sound_gen.sh` Stable Audio 3
 - `test_3d_gen.sh`, `test_3d_paint.sh` Hunyuan3D · `test_trellis2_3d.sh` · `test_pixal3d_3d.sh` · `test_idol_3d.sh` · `test_flito_3d.sh` · `film_skill.test.mjs` **H**
 
@@ -205,7 +208,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
   laguna, latent_rgb_factors, lfm2_vision, lilicorr, ltx (audio, audio encoder, diffvae, upsampler, vae
   encoder), mageflow (dit, e2e, edit e2e, te, te edit, vae, vae encoder, vit), ming_image, minicpmv4_7_vision, minimax_h3
   (+ layout, vision, vision tower, vae encoder, audio encoder, flash), moss_image, muse_vision, music3, nemotron_diarization,
-  pixal3d, qwen3_aligner, qwen3_asr, qwen3_embedding, qwen3_tts (voice), qwen4_dense, qwen4_exp, qwen4_yarn, qwen_image21, radio (full, vision),
+  pixal3d, qwen3_aligner, qwen3_asr, qwen3_embedding, qwen3_tts (voice, icl), qwen4_dense, qwen4_exp, qwen4_yarn, qwen_image21, radio (full, vision),
   stable_audio, tokenizer_parity, trellis2, yue2, heartmula
 - `build_qwen_preprocess_fixture.py`, `build_qwen_vision_fixture.py` Qwen3-VL fixtures · `dsv4_mlx_ref.py` MLX reference
 - `jinja_conformance_ref.py` (+ `jinja_conformance_constructs.jsonl`) Python Jinja2 references for the `jinja conformance` test: every fixture template and the construct corpus

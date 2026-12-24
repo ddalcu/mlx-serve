@@ -1,5 +1,6 @@
 //! Duplex input for voice clients. Recognition runs off the microphone reader
 //! so even a cold ASR load can't delay the next speech-start notification.
+//! With `motion_model`, the listener's motion goes back too, outside a reply.
 const std = @import("std");
 const Conn = @import("../../http/conn.zig").Conn;
 const Scheduler = @import("../../gpu_thread/scheduler.zig").Scheduler;
@@ -9,6 +10,7 @@ const queue = @import("../../http/model_queue.zig");
 const audio = @import("../audio.zig");
 const gate = @import("../media_gate.zig");
 const vad = @import("activity.zig");
+const Listener = @import("motion.zig").Listener;
 const server = @import("../../http/server.zig");
 const a = std.heap.c_allocator;
 const Slice = []const u8;
@@ -25,6 +27,7 @@ const Session = struct {
     pending: [3]Clip = undefined,
     count: usize = 0,
     duplex: WsBridge.Duplex = .{},
+    motion: ?*Listener = null,
 
     fn send(s: *Session, event: anytype) !void {
         const json = try std.json.Stringify.valueAlloc(a, event, .{});
@@ -121,7 +124,12 @@ const Session = struct {
                     continue;
                 },
                 .pong => continue,
-                .binary => try detector.push(a, msg.payload, replying),
+                .binary => blk: {
+                    const heard = try detector.push(a, msg.payload, replying);
+                    // A reply's motion is the client's to ask for ahead of playback.
+                    if (s.motion) |m| if (!replying) try m.push(&detector.near, &detector.far);
+                    break :blk heard;
+                },
                 .text => blk: {
                     if (msg.payload.len > 128) return error.InvalidControl;
                     const Control = struct { type: enum { @"response.start", @"response.stop", commit }, turn: ?u32 = null };
@@ -129,7 +137,10 @@ const Session = struct {
                     defer parsed.deinit();
                     const control = parsed.value;
                     if (control.type == .commit) break :blk detector.finish();
-                    if (control.turn == turn and !detector.speaking) replying = control.type == .@"response.start";
+                    if (control.turn == turn and !detector.speaking) {
+                        replying = control.type == .@"response.start";
+                        if (!replying) if (s.motion) |m| m.restart();
+                    }
                     continue;
                 },
                 else => return error.WsProtocol,
@@ -140,6 +151,7 @@ const Session = struct {
                     turn += 1;
                     try s.send(.{ .type = "speech.started", .turn = turn, .interrupt = replying });
                     replying = false;
+                    if (s.motion) |m| m.restart();
                 },
                 .partial => try s.enqueue(turn, detector.pcm.items, false),
                 .final, .discarded => {
@@ -152,7 +164,7 @@ const Session = struct {
     }
 };
 
-pub fn handle(conn: *Conn, headers: Slice, scheduler: *Scheduler, model: Slice, language: ?Slice) !void {
+pub fn handle(conn: *Conn, headers: Slice, scheduler: *Scheduler, model: Slice, language: ?Slice, motion_model: ?Slice) !void {
     var s = Session{ .conn = conn, .scheduler = scheduler, .model = model, .lang = language };
     var socket = ws.WsConn(Conn).init(conn);
     defer socket.deinit(a);
@@ -161,6 +173,15 @@ pub fn handle(conn: *Conn, headers: Slice, scheduler: *Scheduler, model: Slice, 
     conn.ws_mode = &bridge;
     conn.length_framed = true;
     defer conn.ws_mode = null;
+    var listener: Listener = .{ .bridge = &bridge, .sch = scheduler, .model = motion_model orelse "" };
+    if (motion_model != null) {
+        try listener.start();
+        s.motion = &listener;
+    }
+    defer if (s.motion) |m| {
+        s.duplex.closed.store(true, .release);
+        m.stop();
+    };
     const t = try std.Thread.spawn(.{}, Session.work, .{&s});
     const result = s.listen(&socket);
     s.shutdown(t);

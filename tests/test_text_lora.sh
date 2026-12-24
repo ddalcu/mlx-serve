@@ -41,6 +41,13 @@ if [ $? -eq 1 ] && grep -q "need --model" "$LOG"; then ok "[0] --lora without --
 HOME="$TMP" "$BIN" --serve --model "$MODEL" --lora ./no-such-adapter --port "$PORT" >"$LOG" 2>&1
 if [ $? -eq 1 ] && grep -q "adapter not found" "$LOG"; then ok "[0b] a relative --lora spec resolves (cwd) then refuses by name"; else bad "[0b] relative --lora" "$(tail -2 "$LOG")"; fi
 
+# ── [0d] hermetic: llama.cpp takes no adapter, so a GGUF dir it would serve refuses the launch ──
+mkdir "$TMP/gguf"
+echo "not a gguf" >"$TMP/gguf/model.gguf"
+: >"$TMP/empty.safetensors"
+HOME="$TMP" "$BIN" --model "$TMP/gguf" --engine llama --lora "$TMP/empty.safetensors" --prompt hi >"$LOG" 2>&1
+if [ $? -eq 1 ] && grep -q "applies no LoRA adapter" "$LOG"; then ok "[0d] --lora on a llama.cpp GGUF refuses the launch"; else bad "[0d] --lora on a llama.cpp GGUF" "$(tail -2 "$LOG")"; fi
+
 # ── [Q] qwen3_5: an mlx-lm adapter through `--lora`, served unfused ──
 # Per pack (a plain qwen3_5 one, and a Prism one when TEXT_LORA_PRISM names it): a ZERO-B adapter on every target
 # attaches and changes no byte of greedy output; a random one changes it, and a second server over it gives the same

@@ -514,10 +514,9 @@ pub fn bankDecoding(m: *const Model) bool {
 }
 /// A plain pack's bank holds fixed slot rows: the asked context, else its top rung under the host's bound.
 pub fn packBankContext(ask: BankAsk) u64 {
-    if (ask.exact) |n| return n;
+    if (ask.exact orelse ask.at_most) |n| return n;
     const top = bill_mod.stream_context_rungs[0];
-    const cap = ask.at_most orelse ask.bound;
-    return if (cap > 0) @min(cap, top) else top;
+    return if (ask.bound > 0) @min(ask.bound, top) else top;
 }
 
 /// The per-model `ctx_size` setting: the prompt positions a streamed bank bills.
@@ -580,15 +579,17 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
 }
 
 /// Slot `k`'s ablation (`out`, null: none), or the refusal of a table this plugin does not run: a bad strength or slot
-/// count, directions that are not `[slots, hidden]` f32, or a model split across two Macs (the other Mac would run its
-/// layers unablated). Before any state moves.
+/// count, directions that are not `[slots, hidden]` f32, or a model split by layers across two Macs (the other Mac
+/// would run its layers unablated). Before any state moves.
 fn slotAblation(m: *const Model, f: *const abi.Forward, k: usize, out: *?ablation.Spec) ?Verdict {
     out.* = ablation.ofSlot(f, k) catch |e| return switch (e) {
-        error.AblationStrength => Verdict.refuse(.unsupported, "deepseek_v41: ablation strength is not in [0, 1]"),
+        error.AblationStrength => Verdict.refuse(.unsupported, "deepseek_v41: ablation strength is not in [0, 30]"),
         error.AblationSlots => Verdict.refuse(.unsupported, "deepseek_v41: one ablation entry per slot"),
     };
     const a = out.* orelse return null;
-    if (m.mdl.pair != null or m.mdl.tp != null) return Verdict.refuse(.unsupported, "deepseek_v41: ablation does not run split across two Macs (the other Mac's layers would run unablated)");
+    if (m.mdl.pair != null) return Verdict.refuse(.unsupported, "deepseek_v41: ablation does not run split by layers (the other Mac's layers would run unablated)");
+    // A tensor split arms the other ranks with each state's ablation before its step (`tpArm`).
+    if (m.mdl.tp) |t| if (t.rank == 0 and dsv41.clusterHooks().tp_arm == null) return Verdict.refuse(.unsupported, "deepseek_v41: ablation needs the tensor group's arm message, which this group has not set up");
     if (!ablation.shapeOk(a, f.slots.len, m.cfg.hidden_size)) return Verdict.refuse(.unsupported, "deepseek_v41: ablation directions are not [slots, hidden] f32");
     return null;
 }
@@ -896,11 +897,12 @@ fn snapOf(handle: abi.Handle) ?*dsv41.Snap {
     return @ptrCast(@alignCast(handle));
 }
 
-fn auxDescribe(_: *anyopaque, handle: abi.Handle, out: *abi.AuxSnapshotInfo) callconv(.c) Verdict {
+fn auxDescribe(mp: *anyopaque, handle: abi.Handle, out: *abi.AuxSnapshotInfo) callconv(.c) Verdict {
     const sn = snapOf(handle) orelse return Verdict.refuse(.unsupported, "deepseek_v41: no snapshot to describe");
     if (out.size < @sizeOf(abi.AuxSnapshotInfo)) return Verdict.refuse(.unsupported, "deepseek_v41: snapshot metadata is too short");
     if (sn.n != sn.ids.len) return Verdict.refuse(.failed, "deepseek_v41: snapshot boundary differs from its ids");
-    out.* = .{ .n = sn.n, .ids = .of(sn.ids), .prefix_key = sn.vision_key };
+    const m: *Model = @ptrCast(@alignCast(mp));
+    out.* = .{ .n = sn.n, .ids = .of(sn.ids), .prefix_key = sn.vision_key, .capacity = sn.capacity(m.mdl) };
     return .ok;
 }
 
@@ -1131,6 +1133,8 @@ test "deepseek_v41 bank: a plain pack's bank serves the asked context or its top
     try std.testing.expectEqual(@as(u64, 262_144), packBankContext(.{ .bound = 1_048_576 }));
     try std.testing.expectEqual(@as(u64, 131_072), packBankContext(.{ .bound = 131_072 }));
     try std.testing.expectEqual(@as(u64, 100_000), packBankContext(.{ .at_most = 100_000 }));
+    // `--ctx-size` past the top rung is an ask, not a bound: the pack's rows do not grow with it.
+    try std.testing.expectEqual(@as(u64, 1_048_576), packBankContext(.{ .at_most = 1_048_576 }));
     try std.testing.expectEqual(@as(u64, 500_000), packBankContext(.{ .exact = 500_000 }));
 }
 

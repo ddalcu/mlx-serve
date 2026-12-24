@@ -26,6 +26,7 @@ const DflashModel = dflash_mod.DflashModel;
 
 const SubmitParams = @import("scheduler/params.zig").SubmitParams;
 const assistantSidecarEnabledForRequest = @import("spec/wiring.zig").assistantSidecarEnabledForRequest;
+const ablation_req = @import("../../sdk/request/ablation.zig");
 
 pub const SlotState = enum { pending_prefill, decoding, finished, errored };
 
@@ -80,8 +81,11 @@ pub const Slot = struct {
     /// Hot-cache entry this request restored from (`LookupResult.entry_id`).
     restored_entry: u64 = 0,
     skip_prefix_cache: bool = false,
+    /// The module prompt boundary this request committed when its prompt was read (`commit.commitPromptBoundary`).
+    module_boundary: ?prefix_cache_mod.ModuleBoundary = null,
     /// What the request changes about the model's state (`ModuleBinding.variant`; a directional ablation's key): a
-    /// module-owned cache keys its entries by it, the KV prefix cache is neither read nor written.
+    /// module-owned cache keys its entries by it, the KV prefix cache is neither read nor written. A `shared` ablation
+    /// adds nothing to it (`ablation.cacheVariant`).
     cache_variant: u64 = 0,
     /// Set while the slot is prefilled at another prefill's chunk boundary: the most uncached tokens it
     /// may forward there. A restore that covers less than the pre-filter peeked hands the request back.
@@ -401,7 +405,7 @@ pub const Slot = struct {
             .prompt_logprobs = params.prompt_logprobs,
             .prompt_logprobs_buf = .empty,
             .skip_prefix_cache = params.prompt_logprobs,
-            .cache_variant = (if (params.ablation) |a| a.key else params.adapter_id) ^ (if (params.glp) glp.cache_variant else 0) ^ params.cache_group,
+            .cache_variant = ablation_req.cacheVariant(params),
             .priority = params.priority,
         };
 
@@ -468,6 +472,11 @@ pub const Slot = struct {
         self.prompt_logprobs_buf.deinit(self.allocator);
         self.out_buf.deinit(self.allocator);
         self.allocator.destroy(self);
+    }
+
+    pub fn tensorPrefixEligible(self: *const Slot) bool {
+        return !self.skip_prefix_cache and self.full_prompt.len > 1 and self.cache_variant == 0 and
+            self.media.len == 0 and self.vision_embeddings == null and self.mrope_pos == null;
     }
 
     /// Inference thread: the echo sink, emptied first, since a retried prefill starts over.
@@ -828,4 +837,15 @@ test "a request's X-Cache-Group salts its prefix-cache variant; two groups never
     const grouped_adapter = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
     defer grouped_adapter.deinit();
     try testing.expectEqual(@as(u64, 9) ^ 77, grouped_adapter.cache_variant);
+    // An ablation keys its own entries, inside the group and `+glp`.
+    params.glp = true;
+    params.ablation = .{ .direction = &.{ 1, 0 }, .strength = 1, .key = 5 };
+    const ablated = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer ablated.deinit();
+    try testing.expectEqual(@as(u64, 5) ^ 77 ^ glp.cache_variant, ablated.cache_variant);
+    // A shared one takes the entries of its adapter, group and `+glp`.
+    params.ablation.?.prefix = .shared;
+    const shared = try Slot.init(testing.allocator, testing.io, &cfg, params, .dense);
+    defer shared.deinit();
+    try testing.expectEqual(@as(u64, 9) ^ 77 ^ glp.cache_variant, shared.cache_variant);
 }

@@ -25,14 +25,16 @@ const followMemoryPressure = @import("cache/budget.zig").followMemoryPressure;
 const holdsSleepWhileParked = @import("cache/budget.zig").holdsSleepWhileParked;
 const runDecodeTick = @import("decode.zig").runDecodeTick;
 const finishSlot = @import("finish.zig").finishSlot;
+const commitPromptBoundary = @import("commit.zig").commitPromptBoundary;
 const runPrefill = @import("prefill.zig").runPrefill;
 const sumInflightGeneratedTokens = @import("prefill.zig").sumInflightGeneratedTokens;
 const prefillDecodeShare = @import("prefill_interleave.zig").prefillDecodeShare;
 const specYieldTick = @import("prefill_interleave.zig").specYieldTick;
 const orderByTail = @import("prefill_interleave.zig").orderByTail;
 const emptySlotCache = @import("prefill_interleave.zig").emptySlotCache;
-const slotUncachedTail = @import("prefill_interleave.zig").slotUncachedTail;
+const slotJoinTail = @import("prefill_interleave.zig").slotJoinTail;
 const interleaveDecodeTick = @import("prefill_interleave.zig").interleaveDecodeTick;
+const joinTickOwed = @import("prefill_interleave.zig").joinTickOwed;
 const Scheduler = @import("scheduler.zig").Scheduler;
 const promiseMaterialized = @import("scheduler/params.zig").promiseMaterialized;
 const Slot = @import("slot.zig").Slot;
@@ -169,6 +171,7 @@ fn admitAndPrefill(sch: *Scheduler, slot: *Slot) AdmitOutcome {
     // here rather than derived by subtraction in finishSlot, so a
     // slot that finishes mid-tick can't skew it (metrics TTFT fix).
     slot.first_token_ns = @intCast(slot.request_start_ts.untilNow(sch.io, .boot).nanoseconds);
+    commitPromptBoundary(sch, slot);
     sch.queue_mu.lockUncancelable(sch.io);
     sch.decoding.append(sch.allocator, slot) catch |err| {
         sch.queue_mu.unlock(sch.io);
@@ -243,6 +246,10 @@ const BatchRun = struct {
     next: usize = 0,
     n_held: usize = 0,
     ran: bool = false,
+    tick: *const fn (*Scheduler) u64 = interleaveDecodeTick,
+    /// The last tick between two of this batch's slots (null: none yet), and what has prefilled since.
+    tick_ns: ?u64 = null,
+    joined_ns: u64 = 0,
 
     fn resume_(p: *anyopaque) void {
         @as(*BatchRun, @ptrCast(@alignCast(p))).go();
@@ -302,8 +309,14 @@ const BatchRun = struct {
         // that just started decoding — a single-chunk prefill exposes
         // no chunk-boundary yield, so without this every slot's first
         // token waits for the LAST slot's prefill (the TTFT
-        // staircase collapse). A batched prefill's members forward together instead.
-        if (pi > 0 and pi >= run.n_group) _ = interleaveDecodeTick(sch);
+        // staircase collapse). A batched prefill's members forward together instead,
+        // and prompts with little left to read join several at a time.
+        if (pi > 0 and pi >= run.n_group and joinTickOwed(prefillDecodeShare(), run.tick_ns, run.joined_ns, slot)) {
+            run.tick_ns = run.tick(sch);
+            run.joined_ns = 0;
+        }
+        var sw = io_util.Stopwatch.init(sch.io);
+        defer run.joined_ns +|= sw.read();
         switch (run.prefill(sch, slot)) {
             .held => {
                 if (slot.held_sw == null) slot.held_sw = io_util.Stopwatch.init(sch.io);
@@ -450,7 +463,7 @@ pub fn chatPass(sch: *Scheduler, mode: ChatPassMode) ChatPassResult {
     if (n_prefill > 1 and prefillDecodeShare() > 0) {
         var tails: [to_prefill.len]usize = undefined;
         var order: [to_prefill.len]usize = undefined;
-        for (to_prefill[0..n_prefill], 0..) |s, i| tails[i] = slotUncachedTail(s);
+        for (to_prefill[0..n_prefill], 0..) |s, i| tails[i] = slotJoinTail(s);
         orderByTail(tails[0..n_prefill], order[0..n_prefill]);
         var sorted: [to_prefill.len]*Slot = undefined;
         for (order[0..n_prefill], 0..) |src, i| sorted[i] = to_prefill[src];
@@ -788,6 +801,47 @@ test "a slot held for memory does not hold back the rest of its batch" {
     try expectSlots(&.{ warm_a, warm_c, queued }, sch.pending.items);
     for (batch) |s| try testing.expectEqual(@as(u32, 0), s.in_pass.load(.acquire));
     try testing.expectEqual(@as(usize, 0), sch.n_prefilling);
+}
+
+test "requests with little to read join between two ticks while the decoders keep their share" {
+    const Stub = struct {
+        var ticks: usize = 0;
+        var tick_ns: u64 = 0;
+        fn tick(_: *Scheduler) u64 {
+            ticks += 1;
+            return tick_ns;
+        }
+        fn prefill(sch: *Scheduler, _: *Slot) AdmitOutcome {
+            std.Io.sleep(sch.io, .fromMilliseconds(1), .awake) catch {};
+            return .decoding;
+        }
+    };
+    const scheduler_mod = @import("server_root").mlx_scheduler;
+    const share = scheduler_mod.prefill_decode_share;
+    defer scheduler_mod.prefill_decode_share = share;
+    var prompt: [65]u32 = @splat(7);
+    var entry: @import("../../host/registry/registry.zig").LoadedModel = undefined;
+    entry.transformer = null;
+    var slots: [6]Slot = undefined;
+    var batch: [slots.len]*Slot = undefined;
+    // A prefill of 1 ms or more owes a tick of 0.1 ms, never one of an hour. The fifth prompt is one token too long to join.
+    for ([_]f32{ 0.25, 0.25, 0, 0 }, [_]u64{ std.time.ns_per_hour, std.time.ns_per_ms / 10, std.time.ns_per_hour, std.time.ns_per_ms / 10 }, [_]usize{ 2, 5, 2, 5 }) |s_live, tick_ns, want| {
+        scheduler_mod.prefill_decode_share = s_live;
+        for (&slots, &batch, 0..) |*s, *b, i| {
+            s.model = &entry;
+            s.full_prompt = prompt[0..if (i == 4) 65 else 64];
+            s.skip_prefix_cache = true;
+            s.in_pass = .init(1);
+            b.* = s;
+        }
+        var sch: Scheduler = undefined;
+        recruitTestScheduler(&sch, &batch);
+        Stub.ticks = 0;
+        Stub.tick_ns = tick_ns;
+        var run: BatchRun = .{ .sch = &sch, .buf = &batch, .len = batch.len, .prefill = Stub.prefill, .joins = joinsNone, .drain_after_ns = HELD_DRAIN_AFTER_NS, .n_group = 0, .end = batch.len, .tick = Stub.tick };
+        run.go();
+        try testing.expectEqual(want, Stub.ticks);
+    }
 }
 
 test "a batched prefill's members all reach the joint forward before any finishes, the rest after" {

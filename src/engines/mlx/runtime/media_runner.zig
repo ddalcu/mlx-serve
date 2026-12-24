@@ -23,6 +23,7 @@ const chatPass = @import("../step.zig").chatPass;
 const GenRequest = @import("../../../host/gpu_thread/requests.zig").GenRequest;
 const MAX_MERGED_WEIGHT = @import("../../../host/gpu_thread/requests.zig").MAX_MERGED_WEIGHT;
 const takeMergeable = @import("../../../host/gpu_thread/requests.zig").takeMergeable;
+const takeLive = @import("../../../host/gpu_thread/requests.zig").takeLive;
 const scheduler_mod = @import("../scheduler.zig");
 const VisionEncodeRequest = @import("../media_encode.zig").VisionEncodeRequest;
 const runVisionEncode = @import("../media_encode.zig").runVisionEncode;
@@ -61,6 +62,7 @@ const GenYield = struct {
 
     fn step(ctx: *anyopaque) void {
         const gy: *GenYield = @ptrCast(@alignCast(ctx));
+        runQueuedLive(gy.sch);
         // PCM checks cancellation at every frame, but shares chat time once per group.
         if (!gy.pcm) gy.share();
     }
@@ -87,6 +89,7 @@ const GenYield = struct {
         const gy: *GenYield = @ptrCast(@alignCast(ctx));
         const sch = gy.sch;
         while (!done.load(.acquire)) {
+            runQueuedLive(sch);
             if (gy.pass() == .ran) continue;
             // Idle: park until a submission or the worker wakes us. The timeout covers a
             // submission that landed between the pass and this lock.
@@ -107,11 +110,14 @@ const GenYield = struct {
     }
 };
 
-/// Pop the head of `gen_queue` plus the jobs that merge with it into `batch`; 0 when none
-/// is queued. Caller holds `queue_mu`.
+/// Pop the first job of `gen_queue` that is not live (`runQueuedLive` serves those first; the head when all are) plus
+/// the jobs that merge with it into `batch`; 0 when none is queued. Caller holds `queue_mu`.
 pub fn takeGenBatchLocked(sch: *Scheduler, batch: *[MAX_MERGED_WEIGHT]*GenRequest) usize {
     if (sch.gen_queue.items.len == 0) return 0;
-    batch[0] = sch.gen_queue.orderedRemove(0);
+    const at = for (sch.gen_queue.items, 0..) |r, i| {
+        if (!r.live) break i;
+    } else 0;
+    batch[0] = sch.gen_queue.orderedRemove(at);
     var n = takeMergeable(&sch.gen_queue, batch, 1);
     const window_us = if (batch[0].merge) |m| m.window_us else 0;
     if (window_us > 0 and n < batch.len) {
@@ -139,6 +145,7 @@ pub fn runQueuedGenAtBoundary(sch: *Scheduler) void {
 }
 
 fn runQueuedGen(sch: *Scheduler, comptime runBatch: fn (*Scheduler, []*GenRequest) void) void {
+    if (genYieldEnabled(mlx.cudaAvailable())) runQueuedLive(sch);
     if (sch.boundary_depth > 0 or media_progress.genYield().* != null or !genYieldEnabled(mlx.cudaAvailable())) return;
     var batch: [MAX_MERGED_WEIGHT]*GenRequest = undefined;
     var n: usize = 0;
@@ -148,6 +155,30 @@ fn runQueuedGen(sch: *Scheduler, comptime runBatch: fn (*Scheduler, []*GenReques
         n = takeGenBatchLocked(sch, &batch);
     }
     if (n > 0) runBatch(sch, batch[0..n]);
+}
+
+/// The live jobs waiting now, a few at most: one that arrives meanwhile waits for the next call, so clients sending
+/// back to back never hold off the job or prefill this runs inside.
+pub fn runQueuedLive(sch: *Scheduler) void {
+    var batch: [4]*GenRequest = undefined;
+    var n: usize = 0;
+    {
+        sch.queue_mu.lockUncancelable(sch.io);
+        defer sch.queue_mu.unlock(sch.io);
+        while (n < batch.len) : (n += 1) batch[n] = takeLive(&sch.gen_queue) orelse break;
+    }
+    for (batch[0..n]) |req| runLiveJob(sch, req);
+}
+
+/// A live job alone: no yield hook, pool cap or cache clear around it, so the next chunk finds its buffers warm.
+fn runLiveJob(sch: *Scheduler, req: *GenRequest) void {
+    {
+        const had_error = mlx.errorPending();
+        defer mlx.dropLatchedErrorUnless(had_error);
+        req.run(req.ctx);
+    }
+    sch.live_gen_ms = io_util.nowMsMonotonic(sch.io);
+    finishRequest(sch, req);
 }
 
 /// Encoder work (an image, a clip) queued behind a chat prefill runs at its chunk boundary too:
@@ -197,6 +228,7 @@ fn runGenAtBoundary(sch: *Scheduler, reqs: []*GenRequest) void {
 
 fn runGenRequestsIn(sch: *Scheduler, reqs: []*GenRequest, decode_only: bool) void {
     const req = reqs[0];
+    if (req.live) return runLiveJob(sch, req);
     req.model.gen_busy = true;
     var gy = GenYield{ .sch = sch, .step_sw = io_util.Stopwatch.init(sch.io), .decode_only = decode_only, .pcm = req.pcm_slot != null };
     const hook = gen_sse.Yield{ .ctx = &gy, .step = GenYield.step, .serve_until = GenYield.serveUntil, .wake = GenYield.wake };
@@ -263,6 +295,7 @@ fn runPcmStreams(sch: *Scheduler, first: *GenRequest, gy: ?*GenYield) *GenReques
     var admitted: usize = if (first.peak_bytes == 0) streams.len else 1;
     var rounds: usize = 0;
     while (n != 0) {
+        if (gy != null) runQueuedLive(sch);
         if (admitted < streams.len) {
             sch.queue_mu.lockUncancelable(sch.io);
             defer sch.queue_mu.unlock(sch.io);
@@ -411,6 +444,41 @@ test "runQueuedGen: a queued job runs at a prefill chunk boundary, once, and nev
 
     runQueuedGen(&sch, Fake.run);
     try testing.expectEqual(@as(usize, 1), Fake.ran);
+}
+
+test "runQueuedLive: a live job queued meanwhile waits, and never holds back the media job behind it" {
+    const Fake = struct {
+        sch: *Scheduler,
+        next: ?*GenRequest = null,
+        ran: usize = 0,
+        fn run(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.ran += 1;
+            if (self.next) |r| self.sch.gen_queue.insert(testing.allocator, 0, r) catch unreachable;
+        }
+    };
+    var sch: Scheduler = undefined;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.gen_queue = .empty;
+    defer sch.gen_queue.deinit(testing.allocator);
+    const m: *model_registry_mod.LoadedModel = @ptrFromInt(0x1000);
+    // A client that sends its next chunk the moment one is answered.
+    var eager: Fake = .{ .sch = &sch };
+    var live: GenRequest = .{ .ctx = &eager, .run = Fake.run, .model = m, .live = true };
+    eager.next = &live;
+    var slow: GenRequest = .{ .ctx = &eager, .run = Fake.run, .model = m };
+    try sch.gen_queue.appendSlice(testing.allocator, &.{ &live, &slow });
+
+    runQueuedLive(&sch);
+    try testing.expectEqual(@as(usize, 1), eager.ran);
+    try testing.expectEqualSlices(*GenRequest, &.{ &live, &slow }, sch.gen_queue.items);
+
+    var batch: [MAX_MERGED_WEIGHT]*GenRequest = undefined;
+    try testing.expectEqual(@as(usize, 1), takeGenBatchLocked(&sch, &batch));
+    try testing.expectEqual(&slow, batch[0]);
+    try testing.expectEqual(@as(usize, 1), takeGenBatchLocked(&sch, &batch));
+    try testing.expectEqual(&live, batch[0]);
 }
 
 test "runQueued: queued encodes and embeddings run at a prefill chunk boundary, oldest first, never nested" {

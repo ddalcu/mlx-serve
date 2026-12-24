@@ -128,18 +128,21 @@ pub fn all16BitPatterns(s: mlx.mlx_stream, dt: mlx.mlx_dtype, allocator: std.mem
     return vals;
 }
 
-var gelu_erf_tables: [2]?mlx.mlx_array = @splat(null);
+/// GELU-erf chains tabulated [CPU, GPU][bf16, f16]: the devices round apart,
+/// and a Metal kernel may not read a buffer the CPU stream materialized.
+var gelu_erf_tables: [2][2]?mlx.mlx_array = @splat(@splat(null));
 
-fn geluErfTable(s: mlx.mlx_stream, dt: mlx.mlx_dtype, one: mlx.mlx_array, half: mlx.mlx_array) !mlx.mlx_array {
+pub fn geluErfTable(s: mlx.mlx_stream, dt: mlx.mlx_dtype, one: mlx.mlx_array, half: mlx.mlx_array) !mlx.mlx_array {
     const slot: usize = if (dt == .bfloat16) 0 else 1;
-    if (gelu_erf_tables[slot]) |t| return t;
+    const cached = &gelu_erf_tables[@intFromBool(mlx.streamOnGpuDevice(s))][slot];
+    if (cached.*) |t| return t;
     const vals = try all16BitPatterns(s, dt, std.heap.c_allocator);
     defer _ = mlx.mlx_array_free(vals);
     const table = try geluErfChain(vals, one, half, s);
     errdefer _ = mlx.mlx_array_free(table);
     if (mlx.mlx_array_dtype(table) != dt) return error.GeluTableDtype;
     try mlx.check(mlx.mlx_array_eval(table));
-    gelu_erf_tables[slot] = table;
+    cached.* = table;
     return table;
 }
 
@@ -446,9 +449,9 @@ pub fn fusedClampedSwiGLU(s: mlx.mlx_stream, gate: mlx.mlx_array, up: mlx.mlx_ar
 }
 
 /// `gelu_tanh(x)` (whatever `Transformer.gelu` runs: compiled or the op
-/// chain) tabulated per dtype. Null when the chain does not return `dt`.
-pub var gelu_tanh_tables: [2]?mlx.mlx_array = @splat(null);
-pub var gelu_tanh_declined: [2]bool = @splat(false);
+/// chain) tabulated per dtype AND device. Null when the chain does not return `dt`.
+pub var gelu_tanh_tables: [2][2]?mlx.mlx_array = @splat(@splat(null));
+pub var gelu_tanh_declined: [2][2]bool = @splat(@splat(false));
 
 /// `gelu_erf(gate) * up` in one dispatch, the activation tabulated from the
 /// op chain itself (`geluErfTable`). Null → caller keeps the chain.

@@ -13,6 +13,7 @@ const kv_disk_cache = @import("cache/ssd/disk_tier.zig");
 const log = @import("../../sdk/util/log.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
 const plugin_driver = @import("plugin/driver.zig");
+const tensor_prefix = @import("cluster/tensor_prefix.zig");
 const plugin_abi = @import("../../abi/plugin.zig");
 const plugin_settle = @import("plugin/settle.zig");
 const Transformer = transformer_mod.Transformer;
@@ -25,6 +26,7 @@ const publishHotCacheResidency = @import("cache/budget.zig").publishHotCacheResi
 const prefillDecodeShare = @import("prefill_interleave.zig").prefillDecodeShare;
 const InterleaveCtx = @import("prefill_interleave.zig").InterleaveCtx;
 const companyPrefillChunk = @import("prefill_interleave.zig").companyPrefillChunk;
+const liveStreams = @import("prefill_interleave.zig").liveStreams;
 const promptLogprobsWidthCap = @import("prefill_interleave.zig").promptLogprobsWidthCap;
 const decodeShareAdmissionCap = @import("prefill_interleave.zig").decodeShareAdmissionCap;
 const resetRestoredSlot = @import("prefill_interleave.zig").resetRestoredSlot;
@@ -48,18 +50,29 @@ const intree = @import("plugin/intree.zig");
 
 fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, n: usize) !void {
     const id = plugin_settle.slotId(slot.model.transformer.?.plugin.?, &slot.ctx);
-    const capture = if (slot.prefix_cache) |hc| hc.ram_enabled and hc.max_entries > 0 else false;
+    const capture = if (slot.prefix_cache) |hc|
+        hc.ram_enabled and hc.max_entries > 0 and (binding.peer == null or slot.tensorPrefixEligible())
+    else
+        false;
     const v = plugin_driver.auxBeginPrompt(binding.xfm, id, slot.full_prompt, slot.vision_embeddings, n, capture);
     if (!v.isOk()) {
         log.err("[hot-cache] module prompt setup failed: {s}\n", .{v.why.slice()});
         return error.PluginForwardFailed;
     }
+    if (binding.peer) |p| {
+        if (mlx.errorPending() or !try tensor_prefix.begin(p, id, slot.full_prompt, n, capture))
+            return error.PluginForwardFailed;
+    }
     slot.cache.step = n;
     slot.moe_seq_offset = n;
 }
 
-fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding) !usize {
+/// Even a cache bypass must reset every rank's live prompt, including a retry on the same slot.
+pub fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding) !usize {
     const id = plugin_settle.slotId(slot.model.transformer.?.plugin.?, &slot.ctx);
+    try plugin_driver.bindHostPrefix(binding.xfm, &slot.ctx);
+    // Only a RAM restore names its entry; a disk restore or a miss must not inherit the previous request's.
+    if (slot.prefix_cache) |hc| hc.last_restored_used = null;
     var selected = modulePromptMatch(slot, binding, true);
     var n = if (selected) |match| restoreModuleMatch(sch, slot, binding, match, id) else 0;
     // The plugin holds no such cut: what an entry restores whole.
@@ -72,6 +85,7 @@ fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.M
     const had_error = mlx.errorPending();
     beginModulePrompt(slot, binding, n) catch |err| {
         if (n == 0) return err;
+        if (binding.peer) |p| if (p.failed) return err;
         mlx.dropLatchedErrorUnless(had_error);
         if (selected) |match| if (match.source == .disk) slot.prefix_cache.?.disk.?.retireModule(match.disk_id);
         n = 0;
@@ -84,7 +98,7 @@ fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.M
 }
 
 fn modulePromptMatch(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, cuts: bool) ?prefix_cache_mod.ModuleMatch {
-    if (slot.skip_prefix_cache) return null;
+    if (slot.skip_prefix_cache or (binding.peer != null and !slot.tensorPrefixEligible())) return null;
     const hc = slot.prefix_cache orelse return null;
     if (!hc.ram_enabled or hc.max_entries == 0) return null;
     if (!cuts) return hc.findWholeModuleMatch(binding, slot.full_prompt, slot.has_tools, slot.media, slot.vision_embeddings, slot.cache.config);
@@ -294,6 +308,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     var hot_matched: u32 = 0;
     // Are the restored rows the slot's own? A RAM checkout or a disk restore both credit them.
     var hot_checked_out: bool = false;
+    // Past 0, the restored module state took its entry over and holds this many tokens before it regrows.
+    var moved_capacity: u64 = 0;
     // The DFlash assistant's context rides the prefix cache: a restore
     // forwards no trunk layers, so without it the assistant starts every
     // reused turn blind and drafts against nothing. Measured on Muse 4-bit,
@@ -324,7 +340,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         publishHotCacheResidency(sch);
     } else {
         // DeepSeek-V4.1 keeps its own state: a prompt that extends its last one resumes there.
-        const resume_at = if (slot.ctx.ablation == null) plugin_driver.resumePrompt(xfm_ptr, &slot.ctx, slot.full_prompt, slot.vision_embeddings) else null;
+        const resume_at = plugin_driver.resumePrompt(xfm_ptr, &slot.ctx, slot.cache_variant, slot.full_prompt, slot.vision_embeddings);
         const resumed: u64 = resume_at orelse 0;
         if (resumed > 0) {
             hot_matched = @intCast(resumed);
@@ -507,6 +523,20 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
                 // What the allocator returned, not what the cache was billed for.
                 evicted_live_bytes = report.bytes;
                 fits = report.admitted;
+                // A shared module restore is billed a whole second copy; taking its entry over moves it instead.
+                // Billed before the entry goes (the pass above left nothing else to evict): while the slot shares
+                // it, dropping it frees nothing.
+                if (!fits and hot_matched > 0) if (module_binding) |binding| if (slot.prefix_cache.?.restoredModuleCapacity(binding, hot_matched)) |cap| if (cap >= slot.full_prompt.len) {
+                    probe.warm_capacity = cap;
+                    probe.warm_will_donate = true;
+                    fits = Probe.call(&probe);
+                    if (fits) fits = slot.prefix_cache.?.moveRestoredModule(binding, hot_matched);
+                    if (fits) {
+                        log.info("[hot-cache] module restore of {d} tokens took its entry over for admission (capacity {d})\n", .{ hot_matched, cap });
+                        moved_capacity = cap;
+                        publishHotCacheResidency(sch);
+                    }
+                };
                 if (!fits and hot_matched > 0) if (module_binding) |binding| {
                     log.info("[hot-cache] module restore of {d} tokens dropped for admission; prefilling {d} tokens cold\n", .{ hot_matched, slot.full_prompt.len });
                     // The live state pins the buffers it shares with its entry. Drop it once.
@@ -557,8 +587,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             slot.max_tokens,
             slot.cache.config,
             hot_matched,
-            if (will_split) @max(slot.cache.residentCapacityTokens(), slot.full_prompt.len) else slot.cache.residentCapacityTokens(),
-            hot_checked_out or will_split,
+            if (moved_capacity > 0) moved_capacity else if (will_split) @max(slot.cache.residentCapacityTokens(), slot.full_prompt.len) else slot.cache.residentCapacityTokens(),
+            moved_capacity > 0 or hot_checked_out or will_split,
             slot.enable_mtp,
         );
         const decision = postEvictionPrefillChunk(admitted_prefill_chunk, reasked);
@@ -578,7 +608,7 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // What this request's numerics read, and where live memory or another request moved its width off the pin.
     if (slot.model.config) |cfg| repro.logLine(cfg.repro_inputs, .{
         .planned = if (cfg.pinned_prefill_chunk > 0) cfg.pinned_prefill_chunk else req_prefill_chunk,
-        .width = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch)),
+        .width = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch) + liveStreams(sch)),
         .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
         .repeats = slot.sampling.repeats(),
         .seed = slot.sampling.seed,
@@ -669,8 +699,8 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
             else
                 0,
             // The width the admission guard billed for this request; the forward can never run wider.
-            .pinned_prefill_chunk = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch)),
-            .decode_share_width_cap = promptLogprobsWidthCap(slot.prompt_logprobs, decodeShareAdmissionCap(scheduler_mod.liveDecodingCount(sch), prefillDecodeShare())),
+            .pinned_prefill_chunk = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch) + liveStreams(sch)),
+            .decode_share_width_cap = promptLogprobsWidthCap(slot.prompt_logprobs, decodeShareAdmissionCap(scheduler_mod.liveDecodingCount(sch) + liveStreams(sch), prefillDecodeShare())),
             .dflash_ctx_restored = dflash_pass,
             .mtp_cache_restored = mtp_pass,
             // Abandoned-prefill abort: the conn thread sets slot.cancelled

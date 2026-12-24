@@ -90,9 +90,6 @@ classes the composed chain treats differently):
   are f16).
 - `mxfp8_qmv` and the NVFP4 kernels read e4m3 `0x7F`/`0xFF` (NaN) as 480; converters never write it.
 - `msv_keyed_sample` ignores the nucleus when a logit is NaN and `top_k` is 0.
-- The GELU tables (`gelu_erf_tables`, `gelu_tanh_tables` in `src/sdk/blocks/mlp/fused_activations.zig`) and the
-  hc_prefill sigmoid table are cached per dtype only: a CPU caller's table would reach GPU kernels (the SwiGLU table
-  was fixed per device).
 - Kernel-contract gates 1-4 have no CUDA rig, and gate 5 no nvcc register records.
 
 ## Memory and loading

@@ -132,6 +132,7 @@ const inferenceLoop = @import("runtime/loop.zig").inferenceLoop;
 pub const LoadRequest = @import("../../host/gpu_thread/requests.zig").LoadRequest;
 pub const GenRequest = @import("../../host/gpu_thread/requests.zig").GenRequest;
 pub const MAX_MERGED_WEIGHT = @import("../../host/gpu_thread/requests.zig").MAX_MERGED_WEIGHT;
+const enqueueGen = @import("../../host/gpu_thread/requests.zig").enqueueGen;
 pub const UnloadRequest = @import("../../host/gpu_thread/requests.zig").UnloadRequest;
 const ThreadCtx = @import("runtime/thread.zig").ThreadCtx;
 pub const genYieldEnabled = @import("runtime/media_runner.zig").genYieldEnabled;
@@ -1125,7 +1126,7 @@ pub fn runGeneration(self: *Scheduler, req: *GenRequest) !void {
         self.queue_mu.lockUncancelable(self.io);
         defer self.queue_mu.unlock(self.io);
         if (self.shutdown.load(.acquire)) return error.Shutdown;
-        try self.gen_queue.append(self.allocator, req);
+        try enqueueGen(&self.gen_queue, self.allocator, req);
         self.queue_cond.broadcast(self.io);
     }
     req.done_mu.lockUncancelable(self.io);
@@ -1263,6 +1264,15 @@ pub fn computeEmbeddings(self: *Scheduler, req: *EmbedRequest) ![][]f32 {
     return req.results orelse error.EmbedFailed;
 }
 
+/// Whether every rank that runs `model` gets its media: a tensor group's workers do only from a plugin that asks for
+/// the rows, and never M-RoPE axes.
+fn ranksTakeMedia(model: *const LoadedModel) bool {
+    const config = model.config orelse return true;
+    if (config.dist_tensor_slots == null or !@import("plugin/config.zig").hasDist(config)) return true;
+    const p = &config.plugin.?.parsed;
+    return p.caps.tensor_media and p.mrope.rope_dims == 0;
+}
+
 /// Phase A4: synchronously encode one or more images and return the
 /// embedding tensor. Conn thread fills `req.images` (CHW float32 pixel
 /// buffers, decoded by stb_image / the WebP decoder on the conn thread); this
@@ -1276,6 +1286,7 @@ pub fn computeEmbeddings(self: *Scheduler, req: *EmbedRequest) ![][]f32 {
 /// The request struct must outlive this call, but since the call blocks,
 /// a stack allocation in the caller works.
 pub fn encodeVision(self: *Scheduler, req: *VisionEncodeRequest) !mlx.mlx_array {
+    if (!ranksTakeMedia(req.model)) return error.DistTensorMediaUnsupported;
     // Post + wake.
     self.queue_mu.lockUncancelable(self.io);
     self.vision_queue.append(self.allocator, req) catch |err| {
@@ -1339,6 +1350,14 @@ fn batchable(self: *const Scheduler, slot: *const Slot) bool {
     return batchVerdict(self, slot) == .ok;
 }
 
+/// A grammar-constrained slot rides the batched tick once its schema governs every token it samples: no reasoning
+/// protocol, or past it into the JSON body. The protocol's phases sample and forward inside their own serial steps.
+fn constraintRides(slot: *const Slot) bool {
+    const gen = if (slot.legacy_gen) |*g| g else return false;
+    const c = gen.sampling.constraint orelse return false;
+    return !gen.hasPrePayloadConstraint() and !c.pstate.recovering;
+}
+
 /// Why a slot does or does not ride the batched kernel. `.ok` batches; every
 /// other arm decodes serial this tick and is what the `[batched] serial` line
 /// and `decode_serial_total{reason}` name.
@@ -1350,7 +1369,7 @@ pub fn batchVerdict(self: *const Scheduler, slot: *const Slot) BatchVerdict {
     if (!slotTicksRegular(slot)) return .spec_active;
     // A slot whose module-head release is armed but not landed still holds the head.
     if (slotReleasePending(slot)) return .head_release_pending;
-    if (slot.sampling.constraint != null) return .grammar;
+    if (slot.sampling.constraint != null and !constraintRides(slot)) return .grammar;
     if (slot.logprobs_n > 0) return .logprobs;
     // A penalized slot batches: the tick penalizes its row from its own `PenaltyCounts` before `sampleRows`
     // (batching/tick.zig). `.penalty` stays in the enum so `decode_serial_total{reason="penalty"}` keeps its series.
@@ -1596,4 +1615,39 @@ test "batchVerdict: a +glp slot decodes serial even with speculation armed, so n
     var sch: Scheduler = undefined;
     try testing.expectEqual(BatchVerdict.spec_active, batchVerdict(&sch, plain));
     try testing.expectEqual(BatchVerdict.glp, batchVerdict(&sch, steered));
+}
+
+test "encodeVision: a tensor group whose workers never get the rows refuses media before the tower" {
+    var table = @import("../../plugins/llama/plugin.zig").table;
+    var binding: @import("plugin/config.zig").Binding = .{ .table = &table };
+    var cfg: ModelConfig = .{ .plugin = &binding };
+    var lm: LoadedModel = undefined;
+    lm.config = &cfg;
+    var sch: Scheduler = undefined;
+    sch.allocator = testing.allocator;
+    sch.io = testing.io;
+    sch.queue_mu = .init;
+    sch.queue_cond = .init;
+    sch.vision_queue = .empty;
+    defer sch.vision_queue.deinit(testing.allocator);
+    const Case = struct { slots: ?u32, bit: bool = false, rope_dims: u32 = 0, dist: bool = true, refused: bool };
+    for ([_]Case{
+        .{ .slots = null, .refused = false },
+        .{ .slots = 0, .dist = false, .refused = false },
+        .{ .slots = 0, .refused = true },
+        .{ .slots = 0, .bit = true, .refused = false },
+        .{ .slots = 2, .refused = true },
+        .{ .slots = 2, .bit = true, .rope_dims = 8, .refused = true },
+        .{ .slots = 2, .bit = true, .refused = false },
+    }) |case| {
+        cfg.dist_tensor_slots = case.slots;
+        table.dist = if (case.dist) @import("../../plugins/llama/plugin.zig").table.dist else null;
+        binding.parsed.caps.tensor_media = case.bit;
+        binding.parsed.mrope.rope_dims = case.rope_dims;
+        // Already done, so a request that is queued returns at once, without the result no tower wrote.
+        var req: VisionEncodeRequest = .{ .model = &lm, .allocator = testing.allocator, .items = &.{}, .item_keys = &.{}, .item_tokens = &.{}, .done = true };
+        try testing.expectError(if (case.refused) error.DistTensorMediaUnsupported else error.VisionEncodeFailed, encodeVision(&sch, &req));
+        try testing.expectEqual(@intFromBool(!case.refused), sch.vision_queue.items.len);
+        sch.vision_queue.clearRetainingCapacity();
+    }
 }

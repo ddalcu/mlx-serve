@@ -1,0 +1,591 @@
+//! Stella GNM motion on the media table: speech in, facial and head motion at the pack's rate (15 or 30 Hz) out.
+//! `inputs[0]` is the speaker's mono f32 PCM, `inputs[1]` (optional) the partner's, either possibly empty; the body is
+//! `config.Params` as JSON. The result is the rate, the first frame's index and the frame count (u32 little-endian),
+//! then f32 [frames][motion_dim].
+
+const std = @import("std");
+const abi = @import("../../abi/media.zig");
+const sdk = @import("../../sdk/root.zig");
+const job = @import("../../sdk/media/job.zig");
+const mlx = @import("../../mlx/ffi.zig");
+const resident = @import("../../sdk/weights/resident.zig");
+const ops = @import("../../mlx/ops.zig");
+const env = @import("../../env.zig");
+const frontend = @import("frontend.zig");
+const stream = @import("stream.zig");
+const Wavlm = @import("wavlm.zig").Wavlm;
+pub const config = @import("config.zig");
+
+pub const plugin = config.plugin;
+
+pub const table = abi.MediaTable{
+    .name = abi.Str.of(plugin.name),
+    .claims = config.claims,
+    .required_file = abi.Str.of(config.required_file),
+    .modality = config.modality,
+    .caps = &config.caps,
+    .bill_load = &config.billLoad,
+    .bill_request = &config.billRequest,
+    .load = &load,
+    .unload = &unload,
+    .step = &step,
+    .encode = &encode,
+};
+
+const gpa = std.heap.c_allocator;
+const Verdict = abi.Verdict;
+/// Sessions kept at once; the one used longest ago goes first.
+const max_sessions = 16;
+
+const Slot = struct {
+    id_buf: [config.max_session_id]u8 = undefined,
+    id_len: u8 = 0,
+    used: u64 = 0,
+    session: stream.Session = .{},
+
+    fn id(s: *const Slot) []const u8 {
+        return s.id_buf[0..s.id_len];
+    }
+};
+
+const Engine = struct {
+    flow: resident.Weights,
+    wavlm_w: resident.Weights,
+    pack: config.Pack,
+    front: frontend.Frontend = undefined,
+    wavlm: Wavlm = undefined,
+    s: mlx.mlx_stream,
+    owns_stream: bool,
+    sessions: std.ArrayList(Slot) = .empty,
+    clock: u64 = 0,
+    result: []u8 = &.{},
+
+    fn model(e: *Engine) stream.Model {
+        return .{
+            .pack = e.pack,
+            .front = &e.front,
+            .wavlm = &e.wavlm,
+            .flow = .{
+                .w = &e.flow,
+                .heads = @intCast(e.pack.heads),
+                .dilations = e.pack.dilations[0..e.pack.layers],
+                .window = e.pack.attn_window,
+                .subframes = config.mel_hz / e.pack.fps,
+                .lookahead = @intCast(e.pack.lookahead),
+            },
+            .s = e.s,
+        };
+    }
+
+    /// The session named `id`, emptied when `reset`; a new name past the cap takes the oldest one's place.
+    fn session(e: *Engine, id: []const u8, reset: bool) !*stream.Session {
+        e.clock += 1;
+        var slot: ?*Slot = null;
+        for (e.sessions.items) |*s| if (std.mem.eql(u8, s.id(), id)) {
+            slot = s;
+            if (reset) {
+                s.session.deinit(gpa);
+                s.session = .{};
+            }
+        };
+        if (slot == null) {
+            if (e.sessions.items.len < max_sessions) {
+                slot = try e.sessions.addOne(gpa);
+                slot.?.* = .{};
+            } else {
+                slot = &e.sessions.items[0];
+                for (e.sessions.items[1..]) |*s| if (s.used < slot.?.used) {
+                    slot = s;
+                };
+                slot.?.session.deinit(gpa);
+                slot.?.session = .{};
+            }
+            @memcpy(slot.?.id_buf[0..id.len], id);
+            slot.?.id_len = @intCast(id.len);
+        }
+        slot.?.used = e.clock;
+        return &slot.?.session;
+    }
+};
+
+fn open(dir: []const u8, s: mlx.mlx_stream, owns: bool) !*Engine {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const path = try std.fmt.allocPrint(gpa, "{s}/config.json", .{dir});
+    defer gpa.free(path);
+    const json = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
+    defer gpa.free(json);
+    const pack = try config.parsePack(gpa, json);
+    errdefer pack.deinit(gpa);
+    var flow = try resident.loadWeightsFile(gpa, dir, "model.safetensors");
+    errdefer flow.deinit();
+    var wavlm_w = try resident.loadWeightsFile(gpa, dir, "wavlm.safetensors");
+    errdefer wavlm_w.deinit();
+    for ([_]*resident.Weights{ &flow, &wavlm_w }) |w| {
+        var it = w.map.valueIterator();
+        while (it.next()) |v| try mlx.check(mlx.mlx_array_eval(v.*));
+    }
+    // The config's widths against the tensors': a chunk indexes one by the other.
+    const get = @import("wavlm.zig").get;
+    const pca = ops.shape(try get(&flow, "wavlm_pca.w_mean"));
+    const width = ops.shape(try get(&flow, "x_in.bias"));
+    if (pca.len != 1 or pca[0] != pack.wavlm_dim or width.len != 1 or @mod(width[0], @as(c_int, @intCast(pack.heads))) != 0) return error.BadPackConfig;
+    const e = try gpa.create(Engine);
+    errdefer gpa.destroy(e);
+    e.* = .{ .flow = flow, .wavlm_w = wavlm_w, .pack = pack, .s = s, .owns_stream = owns };
+    e.front.init();
+    e.wavlm = try .init(gpa, &e.wavlm_w, &e.flow, s);
+    return e;
+}
+
+fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
+    const owns = ctx.stream.ctx == null;
+    const s: mlx.mlx_stream = if (owns) mlx.mlx_default_gpu_stream_new() else .{ .ctx = ctx.stream.ctx };
+    return open(ctx.model_dir.slice(), s, owns) catch |err| {
+        if (owns) _ = mlx.mlx_stream_free(s);
+        out.* = Verdict.named(.failed, @errorName(err));
+        return null;
+    };
+}
+
+fn unload(ep: *anyopaque) callconv(.c) void {
+    const e: *Engine = @ptrCast(@alignCast(ep));
+    for (e.sessions.items) |*s| s.session.deinit(gpa);
+    e.sessions.deinit(gpa);
+    e.wavlm.deinit();
+    e.wavlm_w.deinit();
+    e.flow.deinit();
+    e.pack.deinit(gpa);
+    if (e.owns_stream) _ = mlx.mlx_stream_free(e.s);
+    gpa.free(e.result);
+    gpa.destroy(e);
+}
+
+fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) callconv(.c) Verdict {
+    const e: *Engine = @ptrCast(@alignCast(ep));
+    const params = switch (config.parseParams(req.body.slice(), e.pack.affect_dim)) {
+        .ok => |p| p,
+        .bad => |why| return Verdict.named(.unsupported, why),
+    };
+    const inputs = req.inputs.slice();
+    const refusal = "motion takes the speaker's mono f32 PCM and optionally the partner's";
+    if (inputs.len < 1 or inputs.len > 2) return Verdict.refuse(.unsupported, refusal);
+    var pcm: [2][]f32 = .{ &.{}, &.{} };
+    defer for (pcm) |p| gpa.free(p);
+    for (inputs, pcm[0..inputs.len]) |in, *p| {
+        if (in.len % @sizeOf(f32) != 0) return Verdict.refuse(.unsupported, refusal);
+        if (in.len / @sizeOf(f32) > @as(u64, stream.max_samples) * params.sample_rate / frontend.sample_rate) return Verdict.refuse(.too_large, "motion takes at most five minutes of audio a request");
+        // The upload's bytes carry no alignment promise.
+        p.* = gpa.alloc(f32, in.len / @sizeOf(f32)) catch return Verdict.refuse(.busy, "out of memory");
+        @memcpy(std.mem.sliceAsBytes(p.*), in.slice());
+        for (p.*) |v| if (!std.math.isFinite(v)) return Verdict.refuse(.unsupported, "motion: the audio holds samples that are not finite numbers");
+    }
+    const live = params.session_len > 0;
+    if (!live and pcm[0].len == 0 and pcm[1].len == 0) return Verdict.refuse(.unsupported, "motion: no audio");
+    if (progress.boundary(progress.ctx)) return job.client_left;
+
+    var once: stream.Session = .{};
+    defer once.deinit(gpa);
+    const session = if (live) e.session(params.session(), params.reset) catch return Verdict.refuse(.busy, "out of memory") else &once;
+    const out = stream.chunk(gpa, e.model(), session, .{ .params = params, .self = pcm[0], .partner = pcm[1], .live = live, .turn = if (live) null else progress }) catch |err|
+        return if (err == error.ClientLeft) job.client_left else job.failure(err, "motion generation failed");
+    defer gpa.free(out.motion);
+    if (job.latched()) |v| return v;
+    progress.report(progress.ctx, .of("motion"), 1, 1);
+
+    const result = gpa.alloc(u8, 12 + out.motion.len * @sizeOf(f32)) catch return Verdict.refuse(.busy, "out of memory");
+    std.mem.writeInt(u32, result[0..4], e.pack.fps, .little);
+    std.mem.writeInt(u32, result[4..8], @truncate(out.start), .little);
+    std.mem.writeInt(u32, result[8..12], @intCast(out.motion.len / e.pack.motion_dim), .little);
+    @memcpy(result[12..], std.mem.sliceAsBytes(out.motion));
+    gpa.free(e.result);
+    e.result = result;
+    return .ok;
+}
+
+fn encode(ep: *anyopaque, out: *abi.Str) callconv(.c) Verdict {
+    const e: *Engine = @ptrCast(@alignCast(ep));
+    if (e.result.len == 0) return Verdict.refuse(.failed, "stella_gnm_motion: no finished job to encode");
+    out.* = .of(e.result);
+    return .ok;
+}
+
+/// A tiny random pack: a flow of two 16-wide blocks over an 11-layer 32-wide WavLM, six motion dimensions, and 200 ms
+/// of audio.
+pub fn conformanceFixture(a: std.mem.Allocator) !sdk.fixture.Fixture {
+    const width = 16;
+    const motion = 6;
+    const wavlm = 8;
+    const affect = 6;
+    const hidden = 32;
+    const heads = 2;
+    const feat = 2 * 128 + 8 + 2 * wavlm + affect;
+
+    var t = sdk.tensors.Tensors.init(a, 73);
+    const linear = struct {
+        fn add(tt: *sdk.tensors.Tensors, comptime fmt: []const u8, args: anytype, out: u64, in: u64) !void {
+            try tt.rand(fmt ++ ".weight", args, &.{ out, in }, .F32, 0.2);
+            try tt.rand(fmt ++ ".bias", args, &.{out}, .F32, 0.05);
+        }
+    }.add;
+    const norm = struct {
+        fn add(tt: *sdk.tensors.Tensors, comptime fmt: []const u8, args: anytype, n: u64) !void {
+            try tt.fill(fmt ++ ".weight", args, &.{n}, .F32, 1);
+            try tt.fill(fmt ++ ".bias", args, &.{n}, .F32, 0);
+        }
+    }.add;
+
+    try t.rand("audio_stem.conv1.weight", .{}, &.{ 8, 5, 64 }, .F32, 0.1);
+    try t.rand("audio_stem.conv1.bias", .{}, &.{8}, .F32, 0.05);
+    try norm(&t, "audio_stem.norm1", .{}, 8);
+    try t.rand("audio_stem.conv2.weight", .{}, &.{ 128, 5, 8 }, .F32, 0.1);
+    try t.rand("audio_stem.conv2.bias", .{}, &.{128}, .F32, 0.05);
+    try norm(&t, "audio_stem.norm2", .{}, 128);
+    try linear(&t, "audio_proj.layers.0", .{}, width, feat);
+    try linear(&t, "audio_proj.layers.3", .{}, width, width);
+    try linear(&t, "time_mlp.layers.0", .{}, width, 64);
+    try linear(&t, "time_mlp.layers.2", .{}, width, width);
+    try linear(&t, "x_in", .{}, width, motion);
+    for (0..2) |i| {
+        try linear(&t, "blocks.{d}.ada", .{i}, 9 * width, width);
+        try t.rand("blocks.{d}.dwconv.weight", .{i}, &.{ width, 3, 1 }, .F32, 0.3);
+        try t.rand("blocks.{d}.dwconv.bias", .{i}, &.{width}, .F32, 0.05);
+        try linear(&t, "blocks.{d}.pw", .{i}, width, width);
+        try linear(&t, "blocks.{d}.qkv", .{i}, 3 * width, width);
+        try linear(&t, "blocks.{d}.proj", .{i}, width, width);
+        try linear(&t, "blocks.{d}.gate_up", .{i}, 4 * width, width);
+        try linear(&t, "blocks.{d}.down", .{i}, width, 2 * width);
+    }
+    try norm(&t, "out_norm", .{}, width);
+    try linear(&t, "out_proj", .{}, motion, width);
+    try t.fill("wavlm_pca.ph_mean", .{}, &.{hidden}, .F32, 0);
+    try t.rand("wavlm_pca.ph_basis", .{}, &.{ hidden, wavlm / 2 }, .F32, 0.2);
+    try t.fill("wavlm_pca.em_mean", .{}, &.{hidden}, .F32, 0);
+    try t.rand("wavlm_pca.em_basis", .{}, &.{ hidden, wavlm / 2 }, .F32, 0.2);
+    try t.fill("wavlm_pca.w_mean", .{}, &.{wavlm}, .F32, 0);
+    try t.fill("wavlm_pca.w_std", .{}, &.{wavlm}, .F32, 1);
+
+    var v = sdk.tensors.Tensors.init(a, 74);
+    const strides = [_]u64{ 5, 2, 2, 2, 2, 2, 2 };
+    for (strides, 0..) |_, i| {
+        const kernel: u64 = if (i == 0) 10 else if (i < 5) 3 else 2;
+        const in: u64 = if (i == 0) 1 else hidden;
+        try v.rand("feature_extractor.conv_layers.{d}.conv.weight", .{i}, &.{ hidden, in, kernel }, .F32, 0.2);
+    }
+    try norm(&v, "feature_extractor.conv_layers.0.layer_norm", .{}, hidden);
+    try norm(&v, "feature_projection.layer_norm", .{}, hidden);
+    try linear(&v, "feature_projection.projection", .{}, hidden, hidden);
+    try v.rand("encoder.pos_conv_embed.conv.weight_v", .{}, &.{ hidden, hidden / 16, 4 }, .F32, 0.2);
+    try v.fill("encoder.pos_conv_embed.conv.weight_g", .{}, &.{ hidden, 1, 1 }, .F32, 0.5);
+    try v.fill("encoder.pos_conv_embed.conv.bias", .{}, &.{hidden}, .F32, 0);
+    try norm(&v, "encoder.layer_norm", .{}, hidden);
+    try v.rand("encoder.layers.0.attention.rel_attn_embed.weight", .{}, &.{ 320, heads }, .F32, 0.2);
+    for (0..11) |i| {
+        const at = "encoder.layers.{d}.attention.";
+        inline for (.{ "q_proj", "k_proj", "v_proj", "out_proj" }) |p| try linear(&v, at ++ p, .{i}, hidden, hidden);
+        try linear(&v, at ++ "gru_rel_pos_linear", .{i}, 8, hidden / heads);
+        try v.fill(at ++ "gru_rel_pos_const", .{i}, &.{ 1, heads, 1, 1 }, .F32, 1);
+        try norm(&v, "encoder.layers.{d}.layer_norm", .{i}, hidden);
+        try linear(&v, "encoder.layers.{d}.feed_forward.intermediate_dense", .{i}, 2 * hidden, hidden);
+        try linear(&v, "encoder.layers.{d}.feed_forward.output_dense", .{i}, hidden, 2 * hidden);
+        try norm(&v, "encoder.layers.{d}.final_layer_norm", .{i}, hidden);
+    }
+
+    const pcm = try a.alloc(f32, 3200);
+    for (pcm, 0..) |*x, i| x.* = 0.3 * @sin(@as(f32, @floatFromInt(i)) * 0.17);
+    return .{
+        .files = try a.dupe(sdk.fixture.File, &.{
+            .{ .name = "config.json", .bytes =
+            \\{"model_type":"stella_gnm_motion","fps":15,"subframes":4,"n_mels":64,"lookahead":2,"width":16,"layers":2,
+            \\"heads":2,"motion_dim":6,"wavlm_dim":8,"affect_dim":6,"exp_indices":[0],"y_mean":[0,0,0,0,0,0],
+            \\"y_std":[1,1,1,1,1,1],"p_mean":[0,0,0,0,0,0,0,0],"p_std":[1,1,1,1,1,1,1,1]}
+            },
+            .{ .name = "model.safetensors", .bytes = try t.bytes() },
+            .{ .name = "wavlm.safetensors", .bytes = try v.bytes() },
+        }),
+        .body = "{\"steps\":2}",
+        .inputs = try a.dupe([]const u8, &.{std.mem.sliceAsBytes(pcm)}),
+    };
+}
+
+// ── tests ──
+
+const testing = std.testing;
+const MediaPack = @import("../../sdk/testing/media_pack.zig").MediaPack(@This());
+
+fn frames(result: []const u8) struct { fps: u32, start: u32, count: u32, motion: []align(1) const f32 } {
+    return .{
+        .fps = std.mem.readInt(u32, result[0..4], .little),
+        .start = std.mem.readInt(u32, result[4..8], .little),
+        .count = std.mem.readInt(u32, result[8..12], .little),
+        .motion = std.mem.bytesAsSlice(f32, result[12..]),
+    };
+}
+
+test "stella plugin: a clip is its frames at 15 Hz, the same again, and bad input is refused by name" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack.open(arena.allocator());
+    defer pack.close();
+    const clip = [_]abi.Str{.of(pack.fx.inputs[0])};
+    const first = try arena.allocator().dupe(u8, (try pack.runInputs("{\"steps\":2}", &clip)).ok);
+    const f = frames(first);
+    try testing.expectEqual(@as(u32, 0), f.start);
+    try testing.expectEqual(@as(u32, 3), f.count);
+    try testing.expectEqual(@as(usize, 3 * 6), f.motion.len);
+    for (f.motion) |v| try testing.expect(std.math.isFinite(v));
+    try testing.expectEqualSlices(u8, first, (try pack.runInputs("{\"steps\":2}", &clip)).ok);
+    try testing.expectEqualStrings("motion: 'steps' is a whole number from 1 to 32", (try pack.runInputs("{\"steps\":99}", &clip)).refused.why.slice());
+    try testing.expect((try pack.run("{}")) == .refused);
+}
+
+test "stella plugin: a session's chunks continue one timeline, and reset starts it over" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack.open(arena.allocator());
+    defer pack.close();
+    const clip = [_]abi.Str{.of(pack.fx.inputs[0])};
+    // 200 ms is three frames; the two the lookahead still needs wait for more audio.
+    const a = frames((try pack.runInputs("{\"session\":\"s\",\"steps\":2}", &clip)).ok);
+    try testing.expectEqual(@as(u32, 1), a.count);
+    const b = frames((try pack.runInputs("{\"session\":\"s\",\"steps\":2}", &clip)).ok);
+    try testing.expectEqual(@as(u32, 1), b.start);
+    try testing.expectEqual(@as(u32, 3), b.count);
+    const c = frames((try pack.runInputs("{\"session\":\"s\",\"steps\":2,\"final\":true}", &clip)).ok);
+    try testing.expectEqual(@as(u32, 4), c.start);
+    try testing.expectEqual(@as(u32, 5), c.count);
+    const d = frames((try pack.runInputs("{\"session\":\"s\",\"steps\":2,\"reset\":true}", &clip)).ok);
+    try testing.expectEqual(@as(u32, 0), d.start);
+}
+
+test "stella plugin: a whole clip yields between its stages, also to its own engine, and stops when the client leaves" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try MediaPack.open(arena.allocator());
+    defer pack.close();
+    const clip = [_]abi.Str{.of(pack.fx.inputs[0])};
+    const Turn = struct {
+        pack: *MediaPack,
+        polls: u32 = 0,
+        leave_at: u32 = std.math.maxInt(u32),
+        fn report(_: ?*anyopaque, _: abi.Str, _: u32, _: u32) callconv(.c) void {}
+        fn boundary(ctx: ?*anyopaque) callconv(.c) bool {
+            const t: *@This() = @ptrCast(@alignCast(ctx.?));
+            t.polls += 1;
+            // What a live chunk of another client does here: a new session on this engine.
+            var body: [48]u8 = undefined;
+            const id = std.fmt.bufPrint(&body, "{{\"session\":\"n{d}\",\"steps\":1}}", .{t.polls}) catch unreachable;
+            _ = t.pack.runInputs(id, &.{.of(t.pack.fx.inputs[0])}) catch unreachable;
+            return t.polls >= t.leave_at;
+        }
+    };
+    const alone = try arena.allocator().dupe(u8, (try pack.runInputs("{\"steps\":2}", &clip)).ok);
+    var t: Turn = .{ .pack = &pack };
+    const progress: abi.Progress = .{ .ctx = &t, .report = Turn.report, .boundary = Turn.boundary };
+    try testing.expectEqualSlices(u8, alone, (try pack.runWithProgress("{\"steps\":2}", &clip, &progress)).ok);
+    // Before the work, after WavLM's one piece, after each of two steps.
+    try testing.expectEqual(@as(u32, 4), t.polls);
+
+    t = .{ .pack = &pack, .leave_at = 3 };
+    try testing.expectEqualStrings("the client left", (try pack.runWithProgress("{\"steps\":2}", &clip, &progress)).refused.why.slice());
+    try testing.expectEqual(@as(u32, 3), t.polls);
+
+    // A session's chunk polls before it takes its session and never while it holds it.
+    t = .{ .pack = &pack };
+    _ = (try pack.runWithProgress("{\"session\":\"s\",\"steps\":2}", &clip, &progress)).ok;
+    try testing.expectEqual(@as(u32, 1), t.polls);
+}
+
+test "stella plugin: a config that disagrees with its tensors is refused at load" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][2][]const u8{ .{ "\"wavlm_dim\":8", "\"wavlm_dim\":16" }, .{ "\"width\":16", "\"width\":15" } }) |swap| {
+        var fx = try conformanceFixture(a);
+        const files = try a.dupe(sdk.fixture.File, fx.files);
+        files[0].bytes = try std.mem.replaceOwned(u8, a, files[0].bytes, swap[0], swap[1]);
+        if (std.mem.eql(u8, swap[0], "\"width\":16")) files[0].bytes = try std.mem.replaceOwned(u8, a, files[0].bytes, "\"heads\":2", "\"heads\":3");
+        fx.files = files;
+        try testing.expectError(error.LoadFailed, MediaPack.openFixture(a, fx));
+    }
+}
+
+/// The conformance pack at 30 fps: two mel rows a frame, a lookahead of four, a four-frame attention window, and the
+/// output filter's cutoffs at `fc` Hz.
+fn fixture30(a: std.mem.Allocator, fc: ?f32) !sdk.fixture.Fixture {
+    var fx = try conformanceFixture(a);
+    const files = try a.dupe(sdk.fixture.File, fx.files);
+    const euro = if (fc) |c| try std.fmt.allocPrint(a, ",\"one_euro\":{{\"head_fc\":{[c]d},\"head_beta\":0,\"gaze_fc\":{[c]d}," ++
+        "\"gaze_beta\":0,\"eye_fc\":{[c]d},\"eye_beta\":0,\"lower_fc\":{[c]d},\"lower_beta\":0,\"d_cutoff\":1}}", .{ .c = c }) else "";
+    files[0].bytes = try std.fmt.allocPrint(a,
+        \\{{"model_type":"stella_gnm_motion","fps":30,"subframes":2,"n_mels":64,"lookahead":4,"attn_window":4,
+        \\"dilations":[4,8],"width":16,"layers":2,"heads":2,"motion_dim":6,"wavlm_dim":8,"affect_dim":6,"exp_indices":[0],
+        \\"y_mean":[0,0,0,0,0,0],"y_std":[1,1,1,1,1,1],"p_mean":[0,0,0,0,0,0,0,0],"p_std":[1,1,1,1,1,1,1,1],
+        \\"temp_head":0.7,"temp_expr":0.9{s}}}
+    , .{euro});
+    fx.files = files;
+    return fx;
+}
+
+/// The furthest any channel of any frame sits from the timeline's first frame.
+fn drift(first: *[6]f32, started: *bool, motion: []align(1) const f32) f32 {
+    var worst: f32 = 0;
+    for (motion, 0..) |v, i| {
+        if (!started.* and i < 6) {
+            first[i] = v;
+            continue;
+        }
+        worst = @max(worst, @abs(v - first[i % 6]));
+    }
+    started.* = started.* or motion.len >= 6;
+    return worst;
+}
+
+test "stella plugin: a 30 fps pack paces frames at its rate, and its filter carries across chunks" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var seen: [2]f32 = .{ 0, 0 };
+    // Unfiltered, then a filter so slow the output can barely leave the first frame.
+    for ([_]?f32{ null, 1e-5 }, &seen) |fc, *worst| {
+        var pack = try MediaPack.openFixture(a, try fixture30(a, fc));
+        defer pack.close();
+        const clip = [_]abi.Str{.of(pack.fx.inputs[0])};
+        const all = frames((try pack.runInputs("{\"steps\":2}", &clip)).ok);
+        try testing.expect(all.fps == 30 and all.count == 6);
+        var first: [6]f32 = undefined;
+        var started = false;
+        var next: u32 = 0;
+        // 200 ms is six frames, four of them held for the lookahead.
+        for ([_]u32{ 2, 6, 6 }) |want| {
+            const f = frames((try pack.runInputs("{\"session\":\"s\",\"steps\":2}", &clip)).ok);
+            try testing.expectEqual(next, f.start);
+            try testing.expectEqual(want, f.count);
+            next += f.count;
+            worst.* = @max(worst.*, drift(&first, &started, f.motion));
+        }
+    }
+    try testing.expect(seen[0] > 0.02);
+    try testing.expect(seen[1] < 1e-3);
+}
+
+/// A fixture tensor's values on the host, alive as long as `g`.
+fn values(g: *ops.Graph, a: ops.Array) ![]const f32 {
+    const c = try g.contiguous(try g.astype(a, .float32));
+    try ops.eval(c);
+    const data = mlx.mlx_array_data_float32(c) orelse return error.MlxFailure;
+    return data[0..mlx.mlx_array_size(c)];
+}
+
+fn expectClose(what: []const u8, want: []const f32, got: []const f32, tolerance: f32) !void {
+    try testing.expectEqual(want.len, got.len);
+    var worst: f32 = 0;
+    for (want, got) |w, g| worst = @max(worst, @abs(w - g));
+    std.debug.print("  stella parity {s}: max diff {d}\n", .{ what, worst });
+    try testing.expect(worst <= tolerance);
+}
+
+// The packs' fixtures ran MLX's TF32 matmuls (~1e-3 relative), so each bar past the frontend covers a run without
+// them. A fixture with `x0_scaled` also carries the filtered output and sampled six steps; the older one eight.
+test "stella parity: the frontend, WavLM, the flow and the sampler match the reference on 2 s of speech" {
+    const dir = std.mem.span(env.get(.STELLA_GNM_PACK) orelse return error.SkipZigTest);
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    const s = mlx.mlx_default_gpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const e = try open(dir, s, false);
+    defer unload(e);
+    var fx = try resident.loadWeightsFile(a, dir, "parity_fixture.safetensors");
+    defer fx.deinit();
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    const get = @import("wavlm.zig").get;
+    const m = e.model();
+    const newer = fx.map.contains("x0_scaled");
+    const steps: u32 = if (newer) 6 else 8;
+    const n: usize = 2 * e.pack.fps;
+    const frames_i: c_int = @intCast(n);
+    std.debug.print("  stella parity at {d} fps\n", .{e.pack.fps});
+
+    // Mel and prosody, from the WAV the reference read.
+    const wav_path = try std.fmt.allocPrint(a, "{s}/fixture_2s.wav", .{dir});
+    defer a.free(wav_path);
+    const wav = try std.Io.Dir.cwd().readFileAlloc(testing.io, wav_path, a, .limited(1 << 20));
+    defer a.free(wav);
+    const data = try @import("../../sdk/media/wav.zig").dataChunk(wav);
+    var speech: [32000]f32 = undefined;
+    for (&speech, 0..) |*x, i| x.* = @as(f32, @floatFromInt(std.mem.readInt(i16, data[2 * i ..][0..2], .little))) / 32768;
+    var track: stream.Track = .{};
+    defer track.deinit(gpa);
+    try track.push(gpa, &speech, 16000, true);
+    try track.finalize(gpa, &e.front, e.pack.fps);
+    var rows: [120][64]f32 = undefined;
+    var prosody: [60][4]f32 = undefined;
+    try stream.frontendFeatures(a, m, &track, false, 0, &rows, prosody[0..n]);
+    try expectClose("mel", try values(&g, try get(&fx, "self_mel")), std.mem.bytesAsSlice(f32, std.mem.asBytes(&rows)), 1e-4);
+    try expectClose("prosody", try values(&g, try get(&fx, "self_prosody")), std.mem.bytesAsSlice(f32, std.mem.sliceAsBytes(prosody[0..n])), 1e-5);
+
+    // WavLM, from the samples the reference gave it.
+    const pcm = try values(&g, try get(&fx, "pcm16"));
+    var heard: stream.Track = .{};
+    defer heard.deinit(gpa);
+    try heard.push(gpa, pcm, 16000, true);
+    const wdim: usize = e.pack.wavlm_dim;
+    const wavlm = try a.alloc(f32, n * wdim);
+    defer a.free(wavlm);
+    try stream.wavlmFeatures(&g, a, m, &heard, false, 0, wavlm, null);
+    try expectClose("wavlm", try values(&g, try get(&fx, "wavlm_proj")), wavlm, 2e-2);
+
+    // The velocity at t = 0.5, conditional and unconditional.
+    const mel = try get(&fx, "self_mel");
+    const self_stem = try m.flow.stem(&g, try g.expandDims(mel, 0));
+    const silent = try g.full(&.{ 1, 120, 64 }, try g.scalar(-2.5, .float32), .float32);
+    const partner_stem = try m.flow.stem(&g, silent);
+    const features = try g.concat(&.{
+        self_stem,
+        partner_stem,
+        try g.expandDims(try get(&fx, "prosody_norm"), 0),
+        try g.expandDims(try get(&fx, "wavlm_proj"), 0),
+        try g.zeros(&.{ 1, frames_i, @intCast(wdim + e.pack.affect_dim) }, .float32),
+    }, 2);
+    const cond = try m.flow.condition(&g, features);
+    const uncond = try m.flow.condition(&g, try g.zeros(&.{ 1, frames_i, ops.shape(features)[2] }, .float32));
+    const x_t = try get(&fx, "x_t");
+    try expectClose("v_cond", try values(&g, try get(&fx, "v_cond")), try values(&g, try m.flow.velocity(&g, x_t, cond, 0.5)), 2e-2);
+    try expectClose("v_uncond", try values(&g, try get(&fx, "v_uncond")), try values(&g, try m.flow.velocity(&g, x_t, uncond, 0.5)), 2.5e-2);
+
+    // Midpoint steps at guidance 2 from the reference's seeded, tempered noise.
+    const dim: usize = e.pack.motion_dim;
+    const dim_i: c_int = @intCast(dim);
+    const unit = try a.alloc(f32, n * dim);
+    defer a.free(unit);
+    const noise = try a.alloc(f32, n * dim);
+    defer a.free(noise);
+    try stream.drawNoise(&g, e.pack, 0, &.{}, unit);
+    stream.temper(e.pack, unit, noise);
+    if (newer) {
+        // Only this format's velocity input is the sampler's starting noise.
+        try expectClose("noise", try values(&g, x_t), unit, 1e-6);
+        try expectClose("tempered noise", try values(&g, try get(&fx, "x0_scaled")), noise, 1e-6);
+    }
+    const y = try m.flow.sample(&g, cond, uncond, try g.fromSlice(f32, noise, &.{ 1, frames_i, dim_i }), null, steps, 2, null);
+    const y_norm = try values(&g, try get(&fx, "y_out_norm"));
+    try expectClose("sample", y_norm, try values(&g, y), 3e-2);
+
+    // What the reference would hand a client: denormalized, and filtered when the pack asks.
+    const want = try a.alloc(f32, n * dim);
+    defer a.free(want);
+    if (newer) {
+        @memcpy(want, try values(&g, try get(&fx, "y_out_raw")));
+        const state = try a.alloc(f32, 2 * dim);
+        defer a.free(state);
+        stream.oneEuro(e.pack.one_euro.?, e.pack.extraDims(), e.pack.fps, state, true, want);
+        try expectClose("one-euro", try values(&g, try get(&fx, "y_out_filtered")), want, 1e-6);
+    } else {
+        for (want, y_norm, 0..) |*w, v, i| w.* = v * e.pack.y_std[i % dim] + e.pack.y_mean[i % dim];
+    }
+    var once: stream.Session = .{};
+    defer once.deinit(gpa);
+    const out = try stream.chunk(gpa, m, &once, .{ .params = .{ .steps = steps }, .self = pcm, .partner = &.{}, .live = false });
+    defer gpa.free(out.motion);
+    try expectClose("end to end", want, out.motion, 3e-2);
+}
