@@ -1754,6 +1754,7 @@ fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ab
         .adopt_len = if (ctx.prefill) ctx.adopt_len else 0,
         .adapter_id = ctx.adapter_id,
         .glp = ctx.glp,
+        .cancel = if (!progress_allowed or mode != .prefill) null else if (ctx.cancel_flag) |cf| @ptrCast(&cf.raw) else null,
     };
 }
 
@@ -1840,6 +1841,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         intree.leave();
         if (!v.isOk()) {
             freeOut(&out, row.captured[0..row.n_captured]);
+            if (std.mem.eql(u8, v.why.slice(), "Cancelled")) return error.Cancelled;
             log.err("[plugin] {s}: forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
             // A prompt past what the model serves is the request's to fix: the host answers it as the overflow 400.
             return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;

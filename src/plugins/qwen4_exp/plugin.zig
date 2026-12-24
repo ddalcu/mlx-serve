@@ -444,6 +444,7 @@ pub fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     m.split.follow(batched_decode);
     const r = if (f.mode == .batched_rows) runBatched(m, f, out) else runOne(m, f, out, axes);
     r catch |e| {
+        if (e == error.Cancelled) return Verdict.named(.failed, "Cancelled");
         if (e == error.ReleaseRequired) return Verdict.refuse(.unsupported, "qwen4_exp: release the slot after an axis-table prefill");
         const last = err_name.last();
         const cause = if (e == error.EngineFailed and last.len > 0) last else @errorName(e);
@@ -552,6 +553,8 @@ fn runOne(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut, axes: ?[]const
     const saved_dflash_bound = m.trunk.config.dflash_bound;
     m.trunk.config.dflash_bound = f.row_exact;
     defer m.trunk.config.dflash_bound = saved_dflash_bound;
+    ctx.cancel_flag = f.cancelFlag();
+    defer ctx.cancel_flag = null;
     const progress_ptr: ?*std.atomic.Value(u64) = if (f.size >= @offsetOf(abi.Forward, "progress") + @sizeOf(@FieldType(abi.Forward, "progress")))
         (if (f.progress) |p| @ptrCast(p) else null)
     else

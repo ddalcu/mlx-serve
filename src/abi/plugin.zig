@@ -904,6 +904,10 @@ pub const Forward = extern struct {
     /// The request named the model's `+glp` variant: steer with the GLP vector the load armed (`Caps.glp`); unset,
     /// the forward runs unsteered. Read it through `steered`: aligned past an older host's end, as `bidirectional` is.
     glp: bool align(8) = false,
+    /// Cooperative cancel pointer for whole-prompt prefills (`Caps.whole_prompt_prefill`): the host sets it true
+    /// when the client disconnects (`@atomicLoad(.acquire)`). Read it through `cancelFlag`: aligned past an older
+    /// host's end, as `glp` is.
+    cancel: ?*const u8 align(8) = null,
 
     pub fn maskAddGlobalOnly(f: *const Forward) bool {
         return f.size >= @offsetOf(Forward, "mask_add_global_only") + @sizeOf(bool) and f.mask_add_global_only;
@@ -911,6 +915,11 @@ pub const Forward = extern struct {
 
     pub fn steered(f: *const Forward) bool {
         return f.size >= @offsetOf(Forward, "glp") + @sizeOf(bool) and f.glp;
+    }
+
+    pub fn cancelFlag(f: *const Forward) ?*const std.atomic.Value(bool) {
+        if (f.size < @offsetOf(Forward, "cancel") + @sizeOf(?*const u8)) return null;
+        return if (f.cancel) |p| @ptrCast(p) else null;
     }
 };
 
@@ -1691,6 +1700,16 @@ test "abi plugin: a Forward of an older size ends before glp, which it reads uns
     try testing.expect(f.steered());
     f.size = @intCast(older);
     try testing.expect(!f.steered());
+}
+
+test "abi plugin: a Forward of an older size ends before cancel, which it reads null" {
+    const older = std.mem.alignForward(usize, @offsetOf(Forward, "glp") + 1, @alignOf(Forward));
+    try testing.expect(@offsetOf(Forward, "cancel") >= older);
+    var flag: std.atomic.Value(bool) = .init(true);
+    var f: Forward = .{ .mode = .prefill, .rows = 1, .tokens = .{}, .cancel = @ptrCast(&flag.raw) };
+    try testing.expect(f.cancelFlag() != null and f.cancelFlag().?.load(.acquire));
+    f.size = @intCast(older);
+    try testing.expect(f.cancelFlag() == null);
 }
 
 test "abi plugin: a Parsed of an older size ends before engine_config, which it reads unset" {

@@ -1679,6 +1679,14 @@ test "qwen4_exp served: forwardQwen4LayerMajor matches chunked forwardQwen4With 
         if (ref_ssm[i].ctx != null) try testing.expect((try maxDiff(le.ssm_state, ref_ssm[i], mlx.gpuStream())) <= 0.02);
         if (ref_aux[i].ctx != null) try testing.expect((try maxDiff(le.aux_state, ref_aux[i], mlx.gpuStream())) <= 0.02);
     }
+
+    // Cooperative cancel between layers returns error.Cancelled cleanly without advancing the offset.
+    var cancel: std.atomic.Value(bool) = .init(true);
+    const saved_off = lm_slot.off;
+    lm_slot.ctx.cancel_flag = &cancel;
+    defer lm_slot.ctx.cancel_flag = null;
+    try testing.expectError(error.Cancelled, lm.served.qwen4Trunk().?.forwardQwen4LayerMajor(&lm_slot.ctx, full_ids, &spans, null, &.{}, null));
+    try testing.expectEqual(saved_off, lm_slot.off);
 }
 
 test "qwen4_exp served: load refuses stream_experts on a tensor split" {

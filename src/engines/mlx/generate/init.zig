@@ -419,6 +419,22 @@ pub fn initWithOptions(
         .width_max = @intCast(PREFILL_CHUNK),
     };
 
+    const salvageCancelled = struct {
+        fn run(a: std.mem.Allocator, sink_opt: @TypeOf(options.cancelled_checkpoint_sink), list: *std.ArrayList(SSMCheckpoint), entries: ?[]transformer_mod.SSMCacheEntry, stream: mlx.mlx_stream, forwarded: usize) void {
+            const sink = sink_opt orelse return;
+            sink.forwarded = forwarded;
+            if (list.items.len > 0) {
+                if (entries) |ents| {
+                    transformer_mod.attachQsaHistoryOnHandoff(list.items, ents, stream) catch {};
+                }
+                if (list.toOwnedSlice(a)) |owned| {
+                    sink.checkpoints = owned;
+                    sink.alloc = a;
+                } else |_| {}
+            }
+        }
+    }.run;
+
     if (final_start > 0) {
         const prefix_len = prompt_ids.len - 1;
         const snapshot_backoff = if (options.prefill_rows != null and ssm_cp_offset > 0 and want_state_cp and prefix_len <= SSM_ROWS_ONE_SPAN_MAX)
@@ -492,18 +508,7 @@ pub fn initWithOptions(
                     // the items stay and the errdefer cleans up — the
                     // sink keeps the length, the commit declines the
                     // checkpoints only).
-                    if (options.cancelled_checkpoint_sink) |sink| {
-                        sink.forwarded = ssm_cp_offset + pos;
-                        if (ssm_checkpoints.items.len > 0) {
-                            if (ctx.ssm_entries) |ents| {
-                                transformer_mod.attachQsaHistoryOnHandoff(ssm_checkpoints.items, ents, xfm.s) catch {};
-                            }
-                            if (ssm_checkpoints.toOwnedSlice(allocator)) |owned| {
-                                sink.checkpoints = owned;
-                                sink.alloc = allocator;
-                            } else |_| {}
-                        }
-                    }
+                    salvageCancelled(allocator, options.cancelled_checkpoint_sink, &ssm_checkpoints, ctx.ssm_entries, xfm.s, ssm_cp_offset + pos);
                     return error.Cancelled;
                 }
             }
@@ -927,17 +932,25 @@ pub fn initWithOptions(
             ctx.cp_sink = &prompt_cp_sink;
         }
     }
+    ctx.cancel_flag = if (final_start == 0 and tail_len > 1 and folded_at == 0) options.cancel_flag else null;
+    defer ctx.cancel_flag = null;
     // Register before invoking the forward: a failing capture forward can still populate `captured_hidden`.
     errdefer if (has_captured_hidden and captured_hidden.ctx != null) {
         _ = mlx.mlx_array_free(captured_hidden);
     };
-    const raw_logits = if (tail_mtp_capture) blk: {
+    const raw_logits = (if (tail_mtp_capture) blk: {
         has_captured_hidden = true;
-        break :blk try xfm.forwardWithCaptureAll(&ctx, last_input, &captured_hidden, &tail_hidden_all);
+        break :blk xfm.forwardWithCaptureAll(&ctx, last_input, &captured_hidden, &tail_hidden_all);
     } else if (need_capture) blk: {
         has_captured_hidden = true;
-        break :blk try xfm.forwardWithCapture(&ctx, last_input, &captured_hidden);
-    } else try xfm.forwardWith(&ctx, last_input);
+        break :blk xfm.forwardWithCapture(&ctx, last_input, &captured_hidden);
+    } else xfm.forwardWith(&ctx, last_input)) catch |e| {
+        if (e == error.Cancelled and final_start == 0) {
+            const done = if (ssm_checkpoints.items.len > 0) ssm_checkpoints.items[ssm_checkpoints.items.len - 1].pos else ssm_cp_offset;
+            salvageCancelled(allocator, options.cancelled_checkpoint_sink, &ssm_checkpoints, ctx.ssm_entries, xfm.s, done);
+        }
+        return e;
+    };
     var raw_logits_owned = true;
     errdefer if (raw_logits_owned) {
         _ = mlx.mlx_array_free(raw_logits);
@@ -953,6 +966,7 @@ pub fn initWithOptions(
     ctx.prompt_spans = &.{};
     ctx.ssm_cp_positions = &.{};
     ctx.cp_sink = null;
+    ctx.cancel_flag = null;
     ctx.last_row_logits = false;
     ctx.no_logits = false;
     // The prompt is forwarded: from here on the generator's forwards are decode steps, and a plugin's prompt tap must
