@@ -57,6 +57,12 @@ Qwen-derived template outside the pinned revisions lost reuse every tool round w
 `mid-system:` tests, the corpus late-note invariant, `tests/test_mid_system_cache.sh`,
 `tests/test_late_system_fold_warning.sh`.
 
+### Late system messages on raw Mistral 5 packs were folded to the front
+Defect: every late system note re-read the whole conversation on a pack that uses our `MISTRAL_V15_CHAT_TEMPLATE`.
+Cause: the template rendered a system turn only at index 0, so the probe saw later ones dropped and folded them.
+Fix: the template renders them in place, as a system turn after a user or system turn (mistral-common's order rule) and
+as a user turn after a tool result or an assistant turn. Guard: `MISTRAL_V15_CHAT_TEMPLATE: a late system note stays`.
+
 ### A transcribed template's whitespace is a token-level contract (DeepSeek-V4)
 Defect: our transcription of the DSV4 encoder emitted `<bos>## Tools` where the model was trained on `<bos>\n\n##
 Tools` for every no-system tools request. Cause: the separator was conditional on a system turn; the reference renders
