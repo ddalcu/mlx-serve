@@ -2436,7 +2436,10 @@ pub fn auxBinding(xfm: *const Transformer) ?AuxBinding {
 }
 
 pub fn tensorPeer(xfm: *const Transformer) ?*distributed.Peer {
-    const b = xfm.plugin orelse return null;
+    return boundPeer(xfm.plugin orelse return null);
+}
+
+pub fn boundPeer(b: *const Bound) ?*distributed.Peer {
     const peer = b.dist_peer orelse return null;
     return if (peer.mode == .tensor) peer else null;
 }

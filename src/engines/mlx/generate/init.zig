@@ -357,12 +357,13 @@ pub fn initWithOptions(
             // cache-relative, so continuation is self-consistent).
             std.debug.assert(restored.base + restored.cache.step() == ssm_cp_offset);
             mtp_cache = restored.cache;
-            mtp_cache.?.bindTrunk(ssm_cp_offset);
             mtp_position_base = restored.base;
             mtp_history_started = true;
         } else {
             mtp_cache = try options.mtp.?.makeCache(allocator);
         }
+        // Also for a restored prompt with one token left, which appends no history here.
+        mtp_cache.?.bindTrunk(ssm_cp_offset);
     }
     errdefer if (mtp_cache) |*mc| mc.deinit();
 

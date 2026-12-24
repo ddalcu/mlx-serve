@@ -615,7 +615,8 @@ const Chat = struct {
     }
 
     fn keep(c: *Chat, live: *Live, prompt: []const u32) !void {
-        c.n = prompt.len - 31; // where the generator cuts a recurrent model's prompt
+        // Where the generator cuts a recurrent model's prompt. The same short one again then has one token left to read.
+        c.n = prompt.len - @as(usize, if (prompt.len > 31) 31 else 1);
         const peer = live.xfm.plugin.?.dist_peer orelse return;
         driver.auxFree(live.xfm, c.snap);
         c.snap = driver.auxSnapshot(live.xfm, live.ctx.plugin_slot);
@@ -633,7 +634,7 @@ const Chats = struct {
 
     fn run(self: *Chats, c: *Cluster) !void {
         const a = c.arena.allocator();
-        for (&self.turns, [_]usize{ 50, 50, 70, 50, 90, 60, 90, 60 }, 0..) |*t, len, i| {
+        for (&self.turns, [_]usize{ 50, 20, 50, 20, 90, 20, 90, 20 }, 0..) |*t, len, i| {
             const prompt = try a.alloc(u32, len);
             for (prompt, 0..) |*id, at| id.* = @intCast(3 + (at * 5 + at / 11 + i % 2 * 7) % 57);
             t.* = .{ .a = a, .dir = c.dir, .prompt = prompt, .chat = &self.chats[i % 2], .out = try a.alloc(u32, 32), .mtp = i < 6 };
