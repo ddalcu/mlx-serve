@@ -54,4 +54,13 @@ if [[ ${3:-} == batched ]] && ! grep -qx '[2-9]' "$peak"; then
     [[ -s $peak ]] && echo "FAIL: no step held both requests" || echo "FAIL: no /metrics: start the server with --metrics"
     exit 1
 fi
+# Three questions about one long log: the third is answered from the log the first two read. A model with recurrent
+# states saves it with the second.
+log="Log $run"
+for i in {1..600}; do log+=$'\n'"$i worker $((i * 7919 % 97)) took $((i * 104729 % 9973)) ms"; done
+for question in "Which worker is in the last line?" "How long did line 12 take?" "How many lines are there?"; do
+    shared=$(complete_prompt "$log"$'\n'"$question" 4)
+    echo "shared $shared"
+done
+jq -e '.prompt > 5000 and .cached >= 4096' <<<"$shared" >/dev/null || { echo "FAIL: the third prompt read the shared log again"; exit 1; }
 echo "PASS tensor prefix"
