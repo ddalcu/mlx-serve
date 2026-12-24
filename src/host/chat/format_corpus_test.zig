@@ -123,6 +123,7 @@ test "format corpus: late system notes never vanish or rewrite supported history
         .{ .source = @embedFile("../../fixtures/inkling2_chat_template.jinja"), .in_place = true },
         .{ .source = @embedFile("../../fixtures/muse_chat_template.jinja"), .in_place = true },
         .{ .source = @embedFile("../../fixtures/dsv4_chat_template.jinja"), .in_place = true },
+        .{ .source = @import("template_load.zig").MISTRAL_V15_CHAT_TEMPLATE, .in_place = true },
         .{ .source = "{% for m in messages %}{% if m.role == 'system' and not loop.first %}{{ raise_exception('system must be first') }}{% endif %}{{ m.role + ':' + (m.content or '') + ';' }}{% endfor %}", .in_place = false },
     };
     for (templates) |template| {
