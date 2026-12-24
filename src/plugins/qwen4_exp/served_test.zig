@@ -1555,6 +1555,132 @@ test "qwen4_exp served: stream_experts matches resident across greedy, MTP, grou
     try testing.expect(st.expert_cache_evictions > 0 and st.expert_cache_hits > 0);
 }
 
+test "qwen4_exp served: forwardQwen4LayerMajor matches chunked forwardQwen4With across logits, hidden and SSM state" {
+    // Bar: multi-chunk layer-major prefill reproduces chunked forwardQwen4With logits, hidden_all, and SSM/PLE/QSA state.
+    if (!streamed.built or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const a = testing.allocator;
+    // Only one streamed expert reader may be open at a time: run `ref` first, close it, then run `lm`.
+    const prompt = [_]i32{ 4, 8, 15, 16, 23, 42, 9, 10, 11, 12, 7, 1, 2, 3, 5, 6 };
+    const spans = [_]u64{ 4, 8, 12, 15, 16 };
+    var g = ops.Graph.init(a, mlx.gpuStream());
+    defer g.deinit();
+
+    var ref_logits: Array = .{ .ctx = null };
+    defer if (ref_logits.ctx != null) {
+        _ = mlx.mlx_array_free(ref_logits);
+    };
+    var ref_h_all: Array = .{ .ctx = null };
+    defer if (ref_h_all.ctx != null) {
+        _ = mlx.mlx_array_free(ref_h_all);
+    };
+    var ref_off: usize = 0;
+    const n_layers: usize = 4;
+    var ref_inited: [n_layers]bool = undefined;
+    var ref_ple_valid: [n_layers]bool = undefined;
+    var ref_ple_prev: [n_layers]@FieldType(SSMCacheEntry, "ple_prev") = undefined;
+    var ref_conv: [n_layers]Array = @splat(.{ .ctx = null });
+    var ref_ssm: [n_layers]Array = @splat(.{ .ctx = null });
+    var ref_aux: [n_layers]Array = @splat(.{ .ctx = null });
+    defer for (0..n_layers) |i| {
+        if (ref_conv[i].ctx != null) _ = mlx.mlx_array_free(ref_conv[i]);
+        if (ref_ssm[i].ctx != null) _ = mlx.mlx_array_free(ref_ssm[i]);
+        if (ref_aux[i].ctx != null) _ = mlx.mlx_array_free(ref_aux[i]);
+    };
+
+    {
+        const ref = try Pair.openStreamed(.q4, 43, .{ .sign_head = true }, .{ .rows = 3 });
+        defer ref.close();
+        try testing.expectEqual(n_layers, ref.scfg.num_hidden_layers);
+        var ref_slot: Slot = undefined;
+        try ref_slot.init(ref.scfg.num_hidden_layers);
+        defer ref_slot.deinit(&ref.served);
+
+        var ref_hidden_parts: [spans.len]Array = undefined;
+        var pos: usize = 0;
+        for (spans, 0..) |end_u64, ci| {
+            const end: usize = @intCast(end_u64);
+            const chunk = try tokens(&g, prompt[pos..end]);
+            var h_all = mlx.mlx_array_new();
+            ref_slot.ctx.capture_hidden_all = &h_all;
+            defer ref_slot.ctx.capture_hidden_all = null;
+            const out_l = try ref.served.qwen4Trunk().?.forwardQwen4With(&ref_slot.ctx, chunk);
+            if (ref.served.qwen4Trunk().?.hasStreamedExperts()) try ref.served.qwen4Trunk().?.evalAndSettleStreamed(&.{ out_l, h_all });
+            ref_hidden_parts[ci] = h_all;
+            if (ci + 1 == spans.len) {
+                ref_logits = out_l;
+            } else {
+                _ = mlx.mlx_array_free(out_l);
+            }
+            pos = end;
+        }
+        defer for (ref_hidden_parts) |x| {
+            _ = mlx.mlx_array_free(x);
+        };
+        const ref_h_vec = mlx.mlx_vector_array_new_data(&ref_hidden_parts, ref_hidden_parts.len);
+        defer _ = mlx.mlx_vector_array_free(ref_h_vec);
+        var joined = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_concatenate_axis(&joined, ref_h_vec, 1, mlx.gpuStream()));
+        try mlx.check(mlx.mlx_array_eval(joined));
+        ref_h_all = joined;
+        ref_off = ref_slot.off;
+        for (ref_slot.ssm, 0..) |re, i| {
+            ref_inited[i] = re.initialized;
+            ref_ple_valid[i] = re.ple_prev_valid;
+            ref_ple_prev[i] = re.ple_prev;
+            if (re.conv_state.ctx != null) {
+                var c = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_array_set(&c, re.conv_state));
+                try mlx.check(mlx.mlx_array_eval(c));
+                ref_conv[i] = c;
+            }
+            if (re.ssm_state.ctx != null) {
+                var c = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_array_set(&c, re.ssm_state));
+                try mlx.check(mlx.mlx_array_eval(c));
+                ref_ssm[i] = c;
+            }
+            if (re.aux_state.ctx != null) {
+                var c = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_array_set(&c, re.aux_state));
+                try mlx.check(mlx.mlx_array_eval(c));
+                ref_aux[i] = c;
+            }
+        }
+    }
+
+    const lm = try Pair.openStreamed(.q4, 43, .{ .sign_head = true }, .{ .rows = 3 });
+    defer lm.close();
+    var lm_slot: Slot = undefined;
+    try lm_slot.init(lm.scfg.num_hidden_layers);
+    defer lm_slot.deinit(&lm.served);
+
+    const full_ids = try tokens(&g, &prompt);
+    var lm_h_all = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(lm_h_all);
+    lm_slot.ctx.capture_hidden_all = &lm_h_all;
+    defer lm_slot.ctx.capture_hidden_all = null;
+    const lm_logits = try lm.served.qwen4Trunk().?.forwardQwen4LayerMajor(&lm_slot.ctx, full_ids, &spans, null, &.{}, null);
+    defer _ = mlx.mlx_array_free(lm_logits);
+    if (lm.served.qwen4Trunk().?.hasStreamedExperts()) try lm.served.qwen4Trunk().?.evalAndSettleStreamed(&.{ lm_logits, lm_h_all });
+
+    try testing.expectEqual(ref_off, lm_slot.off);
+    // Layer-major runs MoE once across all tokens (wider matmul/group reduction than per-chunk), so allow tiny bf16
+    // rounding (2-3 ULP) while proving exact position/PLE history and matching logits/hidden/SSM/QSA state.
+    const maxDiff = @import("../../sdk/blocks/attention/attn256.zig").attn256MaxDiff;
+    const logits_d = try maxDiff(lm_logits, ref_logits, mlx.gpuStream());
+    const h_all_d = try maxDiff(lm_h_all, ref_h_all, mlx.gpuStream());
+    try testing.expect(logits_d <= 0.005);
+    try testing.expect(h_all_d <= 0.05);
+    for (lm_slot.ssm, 0..) |le, i| {
+        try testing.expectEqual(ref_inited[i], le.initialized);
+        try testing.expectEqual(ref_ple_valid[i], le.ple_prev_valid);
+        try testing.expectEqualSlices(u32, &ref_ple_prev[i], &le.ple_prev);
+        if (ref_conv[i].ctx != null) try testing.expect((try maxDiff(le.conv_state, ref_conv[i], mlx.gpuStream())) <= 0.02);
+        if (ref_ssm[i].ctx != null) try testing.expect((try maxDiff(le.ssm_state, ref_ssm[i], mlx.gpuStream())) <= 0.02);
+        if (ref_aux[i].ctx != null) try testing.expect((try maxDiff(le.aux_state, ref_aux[i], mlx.gpuStream())) <= 0.02);
+    }
+}
+
 test "qwen4_exp served: load refuses stream_experts on a tensor split" {
     // Bar: tp_size > 1 or distOps() with stream_experts returns an unsupported verdict naming stream_experts.
     if (!streamed.built or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
