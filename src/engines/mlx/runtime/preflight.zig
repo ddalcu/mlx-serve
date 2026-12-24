@@ -948,14 +948,26 @@ test "availForLoad: only a load that would be refused makes media residency let 
     overrides.load_available = 64 << 30;
     var held = @import("../../../plugins/minimax_h3/h3.zig").Resident.init(std.testing.allocator);
     held.bytes = 1000;
+    held.owner = &held;
     @import("../../../plugins/minimax_h3/h3.zig").registerResident(&held);
     defer @import("../../../plugins/minimax_h3/h3.zig").unregisterResident(&held);
+    var engine: @import("../../../host/media_jobs/plugin/engine.zig").Engine = undefined;
+    engine.handle = &held;
     const registry = try model_registry_mod.ModelRegistry.init(testing.allocator, testing.io, null, 1, 0, null);
     defer registry.deinit();
+    const video = try registry.registerStub("video", "video", 0);
+    video.media_plugin = &engine;
+    defer video.media_plugin = null;
+    registry.noteMediaBytes(testing.io, video, 0, 1000);
     _ = availForLoad(registry, testing.io, 1); // fits anywhere: the cache stays
     try std.testing.expectEqual(@as(u64, 1000), held.bytes);
+    try std.testing.expectEqual(@as(u64, 1000), video.bytes_live);
     _ = availForLoad(registry, testing.io, 1 << 50); // can never fit: the cache is released before the refusal
     try std.testing.expectEqual(@as(u64, 0), held.bytes);
+    // The next job reads the set again and counts it once.
+    held.bytes = 1000;
+    registry.noteMediaBytes(testing.io, video, 0, 1000);
+    try std.testing.expectEqual(@as(u64, 1000), video.bytes_live);
 }
 
 test "a refusal right after a two-model eviction waits for the memory to come back" {
