@@ -104,11 +104,17 @@ const SHARED_GRID: usize = 256;
 /// The fewest rows a cut must save the next prompt: it costs this one a second forward.
 const SHARED_MIN: usize = 4096;
 
+/// Whether prompts that share a start need its state saved there. A pair's plugin cannot cut a saved state itself, and
+/// the host cuts its own KV rows but no recurrent state.
+fn startsServe(slot: *const Slot, binding: prefix_cache_mod.ModuleBinding) bool {
+    if (binding.xfm.plugin.?.host_prefix == null) return binding.xfm.prefillsWholePrompt();
+    return if (slot.ctx.ssm_entries) |states| states.len > 0 else false;
+}
+
 /// Where to cut `slot`'s prompt, of which `restored` tokens are held, to save the start it shares with a saved prompt or
-/// with one that waits; null where the next prompt gains too little. A pair's plugin cannot cut a saved state itself. The
-/// start is one forward, so only a plugin that chunks its own prompts gets one.
-fn sharedCut(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding, restored: usize) ?usize {
-    if (binding.peer == null or !binding.xfm.prefillsWholePrompt() or !slot.tensorPrefixEligible()) return null;
+/// with one that waits; null where the next prompt gains too little.
+pub fn sharedCut(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding, restored: usize) ?usize {
+    if (binding.peer == null or !startsServe(slot, binding) or !slot.tensorPrefixEligible()) return null;
     const hc = slot.prefix_cache orelse return null;
     if (!hc.ram_enabled or hc.max_entries == 0 or hc.whole_prompts) return null;
     var shared = hc.sharedModuleStart(binding, slot.full_prompt, slot.has_tools, slot.cache.config);
@@ -134,13 +140,9 @@ fn fitsBesideStart(slot: *const Slot, n: usize) bool {
     return fits(cfg, slot.full_prompt.len, slot.max_tokens, slot.cache.config, n, 0, false, slot.enable_mtp);
 }
 
-/// Reads `slot`'s prompt from `from` to `cut` as a prompt of its own, which saves the state at `cut` on every rank, and
-/// goes on from there with the whole prompt. Returns the tokens the plugin's state then holds, 0 where it starts over.
-fn readSharedStart(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding, from: usize, cut: usize) !usize {
-    const xfm = slot.model.transformer.?;
-    const ids = slot.full_prompt[0 .. cut + 1];
-    try beginModulePrompt(slot, binding, ids, from);
-    const input = mlx.mlx_array_new_data(ids[from..].ptr, &[_]c_int{ 1, @intCast(ids.len - from) }, 2, .int32);
+/// One forward over `ids`, for a plugin that chunks its own prompts.
+fn readWhole(slot: *Slot, ids: []const u32) !void {
+    const input = mlx.mlx_array_new_data(ids.ptr, &[_]c_int{ 1, @intCast(ids.len) }, 2, .int32);
     defer _ = mlx.mlx_array_free(input);
     slot.ctx.prefill = true;
     slot.ctx.no_logits = true;
@@ -148,8 +150,26 @@ fn readSharedStart(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.Modul
         slot.ctx.prefill = false;
         slot.ctx.no_logits = false;
     }
-    _ = mlx.mlx_array_free(try xfm.forwardWith(&slot.ctx, input));
+    _ = mlx.mlx_array_free(try slot.model.transformer.?.forwardWith(&slot.ctx, input));
     try mlx.checkError();
+}
+
+/// Reads `slot`'s prompt from `from` to `cut` as a prompt of its own, which saves the state at `cut` on every rank, and
+/// goes on from there with the whole prompt. Returns the tokens the plugin's state then holds, 0 where it starts over.
+pub fn readSharedStart(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding, from: usize, cut: usize, chunks: Generator.InitOptions) !usize {
+    const xfm = slot.model.transformer.?;
+    const ids = slot.full_prompt[0 .. cut + 1];
+    try beginModulePrompt(slot, binding, ids, from);
+    if (xfm.plugin.?.host_prefix != null) {
+        // In the chunks of any prompt, with the other requests' turns between them.
+        var read = try Generator.initWithOptions(sch.io, slot.allocator, xfm, slot.model.tokenizer.?, ids[from..], 1, .{ .temperature = 0 }, &.{}, chunks);
+        // The slot goes on with this state, and Recall records its whole prompt.
+        read.ctx.plugin_slot = 0;
+        if (read.prompt_ids_alloc) |a| a.free(read.prompt_ids_owned);
+        read.prompt_ids_alloc = null;
+        read.prompt_ids_owned = &.{};
+        read.deinit(slot.allocator);
+    } else try readWhole(slot, ids[from..]);
     const hc = slot.prefix_cache.?;
     // A prompt's last token runs too.
     var at = ids.len;
@@ -157,10 +177,12 @@ fn readSharedStart(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.Modul
     if (slot.module_start) |saved| if (saved.entry_id != 0) {
         hc.holdSharedStart(saved.entry_id);
         publishHotCacheResidency(sch);
-        log.info("[hot-cache] saved the first {d} of {d} prompt tokens for the prompts that share them\n", .{ cut, slot.full_prompt.len });
         // On from the saved state, as every later prompt: one token past the grid the same rows round otherwise.
         plugin_settle.release(xfm, &slot.ctx);
-        at = hc.restoreModule(binding, saved.entry_id, plugin_settle.slotId(xfm.plugin.?, &slot.ctx));
+        const id = plugin_settle.slotId(xfm.plugin.?, &slot.ctx);
+        try plugin_driver.bindHostPrefix(xfm, &slot.ctx);
+        at = hc.restoreModule(binding, saved.entry_id, id);
+        log.info("[hot-cache] saved the first {d} of {d} prompt tokens for the prompts that share them\n", .{ at, slot.full_prompt.len });
         if (!fitsBesideStart(slot, at)) {
             hc.dropModuleBoundary(saved, "the rest of its prompt does not fit beside it");
             slot.module_start = null;
@@ -179,6 +201,8 @@ fn readSharedStart(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.Modul
         }
         // The other ranks start no prompt over in a state that has run.
         plugin_settle.release(xfm, &slot.ctx);
+        _ = plugin_settle.slotId(xfm.plugin.?, &slot.ctx);
+        try plugin_driver.bindHostPrefix(xfm, &slot.ctx);
         try beginModulePrompt(slot, binding, slot.full_prompt, 0);
         return 0;
     };
@@ -696,11 +720,38 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         pc.processed.store(@intCast(hot_matched), .release);
         pc.start_ns.store(@intCast(std.Io.Timestamp.now(slot.io, .boot).nanoseconds), .release);
     }
+    // Chunk-boundary decode yields: the hook advances already-decoding
+    // streams between this prefill's chunks. Ticks hosted here are billed
+    // out of prefill_ns below (the decoding slots got the time).
+    var interleave_ctx = InterleaveCtx{ .sch = sch, .slot = slot, .chunk_sw = io_util.Stopwatch.init(sch.io) };
+    // Per-chunk prefill width context. Stack-scoped like `interleave_ctx`.
+    var width_ctx = ChunkWidthCtx{
+        .sch = sch,
+        .cfg = slot.model.config,
+        .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
+    };
+    const graphs_were = mlx.setCudaGraphs(mlx.prefillKeepsCudaGraphs());
+    defer _ = mlx.setCudaGraphs(graphs_were);
     // What the request took from the cache; `hot_matched` also counts a shared start it reads and saves here.
     const restored = hot_matched;
     // Not where admission had to evict for this prompt: it billed no other state.
     if (admitted_prefill_chunk == 0) if (module_binding) |binding| if (sharedCut(sch, slot, binding, hot_matched)) |cut| {
-        hot_matched = @intCast(try readSharedStart(sch, slot, binding, hot_matched, cut));
+        hot_matched = @intCast(try readSharedStart(sch, slot, binding, hot_matched, cut, .{
+            .ctx = slot.ctx,
+            .skip_lazy_preforward = true,
+            .ssm_checkpoint_stride = cp_stride,
+            .ssm_checkpoint_max = cp_max,
+            .ssm_checkpoint_pos_offset = hot_matched,
+            .pinned_prefill_chunk = companyPrefillChunk(req_prefill_chunk, scheduler_mod.decodingCount(sch) + liveStreams(sch)),
+            .decode_share_width_cap = decodeShareAdmissionCap(scheduler_mod.liveDecodingCount(sch) + liveStreams(sch), prefillDecodeShare()),
+            .chunk_width_hook = if (scheduler_mod.prefill_chunk_adapt != null) .{ .ctx = &width_ctx, .call = chunkWidthCb, .confirm = chunkWidenConfirmCb } else null,
+            .adaptive_chunk_width = adaptiveChunkWidthFor(width_ctx.cfg),
+            .cancel_flag = &slot.cancelled,
+            .prefill_progress = if (publish_progress) &sch.inflight_prefill_tokens else null,
+            .prefill_expected = if (publish_progress) &sch.inflight_prefill_expected else null,
+            .progress_cell = slot.progress,
+            .interleave_hook = .{ .ctx = &interleave_ctx, .call = interleaveDecodeTickCb },
+        }));
         prefill_tokens = slot.full_prompt[hot_matched..];
         if (slot.progress) |pc| {
             pc.cached.store(@intCast(@min(restored, hot_matched)), .release);
@@ -708,10 +759,6 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         }
     };
 
-    // Chunk-boundary decode yields: the hook advances already-decoding
-    // streams between this prefill's chunks. Ticks hosted here are billed
-    // out of prefill_ns below (the decoding slots got the time).
-    var interleave_ctx = InterleaveCtx{ .sch = sch, .slot = slot, .chunk_sw = io_util.Stopwatch.init(sch.io) };
     var write_through_ctx = WriteThroughCtx{ .slot = slot };
     // What this request's numerics read, and where live memory or another request moved its width off the pin.
     if (slot.model.config) |cfg| repro.logLine(cfg.repro_inputs, .{
@@ -723,13 +770,6 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
         .spec = if (use_dflash) .dflash else if (use_mtp) .mtp else if (use_drafter) .drafter else if (use_pld) .pld else .off,
         .solo_rounds = @import("batching/verdict.zig").slotSingleFlight(sch.no_batched_decode, slot),
     });
-    // Per-chunk prefill width context. Stack-scoped like `interleave_ctx`.
-    var width_ctx = ChunkWidthCtx{
-        .sch = sch,
-        .cfg = slot.model.config,
-        .kv_bits = if (slot.cache.config.scheme == .off) 16 else slot.cache.config.bits,
-    };
-
     // Ownership of the restored spec caches transfers AT THE CALL:
     // initWithOptions adopts them and frees them via its own errdefers on
     // any failure past adoption (a mid-prefill disconnect throws
@@ -744,8 +784,6 @@ pub fn runPrefill(sch: *Scheduler, slot: *Slot) !void {
     // Everything above can still refuse and `releaseCheckout` then hands the entry back whole;
     // nothing between here and `initWithOptions` may fail.
     if (slot.prefix_cache) |hc| hc.donateCheckout(@intFromPtr(slot));
-    const graphs_were = mlx.setCudaGraphs(mlx.prefillKeepsCudaGraphs());
-    defer _ = mlx.setCudaGraphs(graphs_were);
     var gen = Generator.initWithOptions(
         sch.io,
         slot.allocator,
@@ -1140,7 +1178,7 @@ test "readSharedStart: the first prompt to share a start saves it on both ranks,
             try testing.expectEqual(want_took, restored);
             const cut = sharedCut(&sch, slot, binding, restored);
             try testing.expectEqual(want_cut, cut);
-            const at = if (cut) |c| try readSharedStart(&sch, slot, binding, restored, c) else restored;
+            const at = if (cut) |c| try readSharedStart(&sch, slot, binding, restored, c, .{}) else restored;
             if (cut) |c| try testing.expectEqual(if (over) 0 else c, at);
             // The rest, as the generator reads it.
             const rest = mlx.mlx_array_new_data(slot.full_prompt[at..].ptr, &.{ 1, @intCast(len - at) }, 2, .int32);
