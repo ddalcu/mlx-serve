@@ -217,10 +217,17 @@ fn qwen4MergedVerifyPlan(self: *Trunk, token_rows: []const mlx.mlx_array, ctxs: 
     if (token_rows.len < 2 or token_rows.len > MAX_BATCH_ROWS or token_rows.len != ctxs.len) return null;
     var min_w: c_int = std.math.maxInt(c_int);
     var max_w: c_int = 0;
+    const cap0: ?[]const u32 = if (ctxs[0].capture_layers) |cl| cl.ids else null;
+    // Layer-tap capture in the merged path: one `[N,S,H]` per id lands in row 0's
+    // `CaptureLayers` and is sliced per row after the forward. Needs the `pre.mixed`
+    // capture sites (`dflash_bound`, synced by the caller) and identical ids on every row.
+    if (cap0 != null and !self.config.dflash_bound) return null;
     for (token_rows, ctxs) |row, ctx| {
         const sh = mlx.getShape(row);
         if (sh.len != 2 or sh[0] != 1 or sh[1] < 1) return null;
-        if (ctx.mrope_pos != null or ctx.vision_embeddings != null or ctx.capture_layers != null or ctx.capture_stream_all != null) return null;
+        if (ctx.mrope_pos != null or ctx.vision_embeddings != null or ctx.capture_stream_all != null) return null;
+        if ((ctx.capture_layers == null) != (cap0 == null)) return null;
+        if (ctx.capture_layers) |cl| if (!std.mem.eql(u32, cap0.?, cl.ids)) return null;
         min_w = @min(min_w, sh[1]);
         max_w = @max(max_w, sh[1]);
     }
@@ -250,6 +257,14 @@ pub fn forwardRowAxisVerify(
 ) !void {
     std.debug.assert(token_rows.len == ctxs.len);
     std.debug.assert(out_logits.len >= token_rows.len and out_last.len >= token_rows.len and out_all.len >= token_rows.len);
+    // DSpine2 group rounds (engine-side `spec/dspine2/group.zig`) reach the trunk without the plugin's
+    // `runOne` `row_exact` sync: a verify carrying layer taps needs the `pre.mixed`/final capture sites,
+    // which forward under `config.dflash_bound`. Sync it here for the duration of the verify.
+    const saved_dflash_bound = self.config.dflash_bound;
+    if (!saved_dflash_bound and ctxs.len > 0) {
+        if (ctxs[0].capture_layers != null) self.config.dflash_bound = true;
+    }
+    defer self.config.dflash_bound = saved_dflash_bound;
     const outer_group_rows = verify_projection.verify_group_rows;
     verify_projection.verify_group_rows = token_rows.len;
     defer verify_projection.verify_group_rows = outer_group_rows;
@@ -351,6 +366,38 @@ pub fn forwardRowAxisVerify(
         const l_rows = sliced.l_rows;
         const last_rows = sliced.last_rows;
         const all_rows = sliced.all_rows;
+        // Layer taps: `forwardMoeBatchedVerify` wrote one `[N,S,H]` per id into row 0's
+        // `CaptureLayers`. Slice each row's real positions `[1,w_i,H]` into that row's own
+        // `CaptureLayers` (when it carries one) and release the full handle.
+        if (ctxs[0].capture_layers) |cl0| for (cl0.out, 0..) |full, k| {
+            if (full.ctx == null) continue;
+            const fsh = mlx.getShape(full);
+            var slice_rows: [MAX_BATCH_ROWS]mlx.mlx_array = @splat(.{ .ctx = null });
+            var slice_n: usize = 0;
+            errdefer for (slice_rows[0..slice_n]) |x| if (x.ctx != null) {
+                _ = mlx.mlx_array_free(x);
+            };
+            for (0..n) |i| {
+                // `mlx_array` is a `{ctx}` handle: slice into the row itself, not a
+                // local copy stored before the call fills the pointer.
+                slice_rows[i] = mlx.mlx_array_new();
+                slice_n = i + 1;
+                const ic: c_int = @intCast(i);
+                try mlx.check(mlx.mlx_slice(&slice_rows[i], full, &[_]c_int{ ic, 0, 0 }, 3, &[_]c_int{ ic + 1, orig_widths[i], fsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
+            }
+            if (cl0.out[k].ctx != null) _ = mlx.mlx_array_free(cl0.out[k]);
+            cl0.out[k] = .{ .ctx = null };
+            for (slice_rows[0..n], 0..) |row, i| {
+                const cli = ctxs[i].capture_layers orelse continue;
+                if (k >= cli.out.len) continue;
+                if (cli.out[k].ctx != null) _ = mlx.mlx_array_free(cli.out[k]);
+                cli.out[k] = row;
+                slice_rows[i] = .{ .ctx = null };
+            }
+            for (slice_rows[0..slice_n]) |x| {
+                if (x.ctx != null) _ = mlx.mlx_array_free(x);
+            }
+        };
         var l_taken: usize = 0;
         errdefer for (l_rows[l_taken..]) |a| {
             _ = mlx.mlx_array_free(a);

@@ -36,9 +36,13 @@ pub const Fact = struct { model: usize, eligible: bool, tail: usize = 0 };
 pub fn factOf(slot: *Slot, no_batched_decode: bool) Fact {
     const xfm = slot.model.transformer orelse return .{ .model = 0, .eligible = false };
     const tail = slotUncachedTail(slot);
+    // DSpine2 taps ride `ctx.capture_layers`/`dspine2_qsa`/`dspine2_gdn`, which the joint
+    // prefill forward refuses: such a slot prefills through its own chunk loop so the
+    // prompt captures the tap state the draft rounds read.
+    const dspine2_req = if (slot.legacy_gen) |*g| g.dspine2 != null else false;
     const eligible = !no_batched_decode and (intree.inner(xfm) != null or pluginBatchesPrefill(xfm)) and !slot.warm and !slot.ctx.glp and
         slot.vision_embeddings == null and slot.mrope_pos == null and slot.media.len == 0 and
-        !slot.prompt_logprobs and slot.speech == null and slot.dflash == null and
+        !slot.prompt_logprobs and slot.speech == null and slot.dflash == null and !dspine2_req and
         !(slot.enable_drafter and slot.drafter != null) and tail <= GROUP_MAX_TAIL;
     return .{ .model = @intFromPtr(slot.model), .eligible = eligible, .tail = tail };
 }

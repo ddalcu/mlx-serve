@@ -31,6 +31,7 @@ const tryPlannerTick = @import("spec/mtp_groups.zig").tryPlannerTick;
 const mtpCrowdThresholdFor = @import("spec/mtp_groups.zig").mtpCrowdThresholdFor;
 const runMtpGroups = @import("spec/mtp_groups.zig").runMtpGroups;
 const dspark_group = @import("spec/dspark_group.zig");
+const dspine2_group = @import("spec/dspine2/group.zig");
 const native_group = @import("spec/native_group.zig");
 const SpecTickMode = @import("spec/wiring.zig").SpecTickMode;
 const specTickMode = @import("spec/wiring.zig").specTickMode;
@@ -113,6 +114,8 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     var mtp_n: usize = 0;
     var ds_buf: [MAX_BATCH_GROUP]*Slot = undefined;
     var ds_n: usize = 0;
+    var ds2_buf: [MAX_BATCH_GROUP]*Slot = undefined;
+    var ds2_n: usize = 0;
     var nat_buf: [MAX_BATCH_GROUP]*Slot = undefined;
     var nat_n: usize = 0;
     for (active) |s| {
@@ -128,11 +131,17 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
         } else if (why == .spec_active and dspark_group.slotGroupable(s) and ds_n < ds_buf.len) {
             ds_buf[ds_n] = s;
             ds_n += 1;
+        } else if (why == .spec_active and dspine2_group.slotGroupable(s) and ds2_n < ds2_buf.len) {
+            ds2_buf[ds2_n] = s;
+            ds2_n += 1;
         } else if (why == .spec_active and native_group.slotGroupable(s) and nat_n < nat_buf.len) {
             nat_buf[nat_n] = s;
             nat_n += 1;
         } else {
             // legacy single-slot for spec / grammar / overflow
+            if (why == .spec_active) if (s.legacy_gen) |*g| if (g.dspine2 != null and !g.spec_disabled_runtime) {
+                log.debug("[dspine2-group] slot not grouped: {s}\n", .{dspine2_group.slotRejectReason(s) orelse "?"});
+            };
             noteSerial(sch, s, why);
             try runSingleDecodeTick(sch, s);
         }
@@ -179,6 +188,7 @@ pub fn runDecodeTick(sch: *Scheduler, active: []*Slot) !void {
     }
     try runMtpGroups(sch, mtp_buf[0..mtp_group_n]);
     try dspark_group.runDsparkGroups(sch, ds_buf[0..ds_n]);
+    try dspine2_group.runDspine2Groups(sch, ds2_buf[0..ds2_n]);
     try native_group.runNativeGroups(sch, nat_buf[0..nat_n]);
     if (batchable_n == 0) {
         if (sch.metrics) |m| m.batched_group_size.set(0);

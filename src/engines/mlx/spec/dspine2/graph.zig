@@ -82,6 +82,10 @@ pub const Outputs = struct {
     h_raw: A,
     /// Pass-1 shortlist per step, `[c,7,1024]` int32 (diagnostics).
     cand: A,
+    /// Number of MLX ops (≈ kernels) emitted: total, and up to the end of the
+    /// 5-layer backbone (diagnostics for the launch-bound analysis).
+    n_ops: usize = 0,
+    n_ops_backbone: usize = 0,
 };
 
 // ── operation helpers: every intermediate is kept in `Ops` and freed together ──
@@ -90,6 +94,15 @@ const Ops = struct {
     a: std.mem.Allocator,
     s: S,
     items: std.ArrayList(A) = .empty,
+    n_ops: usize = 0,
+    // Lazy in-graph constants shared by every layer/step of one draft call
+    // (one kernel each instead of one per caller).
+    z16: ?A = null,
+    z32: ?A = null,
+    cm7: ?A = null,
+    ar2048: ?A = null,
+    gdn_strict: ?A = null,
+    gdn_eyeB: ?A = null,
 
     fn init(a: std.mem.Allocator, s: S) Ops {
         return .{ .a = a, .s = s };
@@ -108,6 +121,7 @@ const Ops = struct {
     }
     fn res(self: *Ops, rc: c_int, o: *A) !A {
         if (rc != 0) return error.MlxError;
+        self.n_ops += 1;
         return self.keep(o.*);
     }
 
@@ -356,9 +370,40 @@ const Ops = struct {
         defer _ = mlx.mlx_array_free(c);
         return self.where(cond, x, c);
     }
+    /// A 0-dim zero scalar of `dt` (host-created, no kernel; cached per call).
+    fn zeroOf(self: *Ops, dt: mlx.mlx_dtype) ?A {
+        if (dt == .bfloat16) {
+            if (self.z16 == null) {
+                const bits = [_]u16{0};
+                const z = mlx.mlx_array_new_data(&bits, &[_]c_int{}, 0, .bfloat16);
+                if (z.ctx == null) return null;
+                self.items.append(self.a, z) catch {
+                    _ = mlx.mlx_array_free(z);
+                    return null;
+                };
+                self.z16 = z;
+            }
+            return self.z16;
+        }
+        if (dt == .float32) {
+            if (self.z32 == null) {
+                const z = mlx.mlx_array_new_float(0.0);
+                if (z.ctx == null) return null;
+                self.items.append(self.a, z) catch {
+                    _ = mlx.mlx_array_free(z);
+                    return null;
+                };
+                self.z32 = z;
+            }
+            return self.z32;
+        }
+        return null;
+    }
     fn whereZero(self: *Ops, cond: A, x: A) !A {
-        // keep x's dtype: a bare f32 scalar would promote bf16 to f32 through where
-        const z = try self.astype(try self.mulConst(x, 0.0), mlx.mlx_array_dtype(x));
+        const dt = mlx.mlx_array_dtype(x);
+        // a typed zero keeps x's dtype through where (a bare f32 scalar promotes bf16 to f32)
+        if (self.zeroOf(dt)) |z| return self.where(cond, x, z);
+        const z = try self.astype(try self.mulConst(x, 0.0), dt);
         return self.where(cond, x, z);
     }
     fn greater(self: *Ops, x: A, y: A) !A {
@@ -396,6 +441,16 @@ const Ops = struct {
 
     // derived
     fn rmsNorm(self: *Ops, x: A, w: ?A, eps: f32) !A {
+        if (w) |ww| {
+            // One fused Metal kernel instead of the astype→square→mean→add→rsqrt→mul→mul→astype
+            // chain; same float accumulation, one rounding of x*inv to bf16 before the weight.
+            if (mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(ww) == .bfloat16) {
+                var o = mlx.mlx_array_new();
+                const rc = mlx.mlx_fast_rms_norm(&o, x, ww, eps, self.s);
+                if (rc == 0) return self.res(rc, &o);
+                _ = mlx.mlx_array_free(o);
+            }
+        }
         const xf = try self.astype(x, .float32);
         const sq = try self.square(xf);
         var v = try self.meanAxis(sq, -1, true);
@@ -434,6 +489,29 @@ fn shapeOf(x: A) []const c_int {
 }
 
 const NEG_INF: f32 = -std.math.inf(f32);
+
+/// Cached `causalMask(7)` for one draft call (the 7-slot block mask every reader uses).
+fn causalMask7(o: *Ops) !A {
+    if (o.cm7) |m| return m;
+    const m = try causalMask(o, 7);
+    o.cm7 = m;
+    return m;
+}
+
+/// Cached strict-lower / identity masks of the 7-slot GDN causal block.
+fn gdnMasks(o: *Ops) !struct { strict: A, eyeB: A } {
+    if (o.gdn_strict) |st| return .{ .strict = st, .eyeB = o.gdn_eyeB.? };
+    const ar = try o.arange(0, 7, 1, .int32);
+    const ai = try o.expand(ar, 1); // [7,1]
+    const aj = try o.expand(ar, 0); // [1,7]
+    const strict = try o.greater(ai, aj);
+    const eq = try o.equal(ai, aj);
+    const eye = try o.astype(eq, .float32);
+    const eyeB = try o.expand(try o.expand(eye, 0), 0); // [1,1,7,7]
+    o.gdn_strict = strict;
+    o.gdn_eyeB = eyeB;
+    return .{ .strict = strict, .eyeB = eyeB };
+}
 
 fn causalMask(o: *Ops, n: i64) !A {
     const ar = try o.arange(0, @floatFromInt(n), 1, .int32);
@@ -501,20 +579,32 @@ fn qsaReader(
     const kb = try o.astype(k_blk, .float32);
     const vb = try o.astype(v_blk, .float32);
     const s_blk0 = try o.mulConst(try o.einsum("cikgd,cjkd->ckgij", &[_]A{ qf, kb }), 0.0625);
-    const cm = try causalMask(o, 7);
+    const cm = try causalMask7(o);
     const s_blk = try o.whereConst(cm, s_blk0, NEG_INF);
     const lse_blk = try o.logsumexp(s_blk, -1, true); // [c,2,8,7,1]
     const wb = try o.exp(try o.sub(s_blk, lse_blk));
     const o_blk = try o.einsum("ckgij,cjkd->ckgid", &[_]A{ wb, vb });
 
     // prefix attention over the target's selected QSA KV rows
-    const kp4 = try o.take0(inp.qsa_k[li], inp.qsa_sel[li]); // [c,2048,2,256]
+    // Per-slot pre-gathered inputs are rank 4 (`[c,2048,2,256]`, c>1 groups);
+    // the single-request path carries one shared table `[L,2,256]` gathered with `qsa_sel`.
+    const kp4 = if (mlx.getShape(inp.qsa_k[li]).len == 4)
+        inp.qsa_k[li]
+    else
+        try o.take0(inp.qsa_k[li], inp.qsa_sel[li]); // [c,2048,2,256]
     const kp = try o.astype(try o.transpose(kp4, &[4]c_int{ 0, 2, 1, 3 }), .float32); // [c,2,2048,256]
-    const vp4 = try o.take0(inp.qsa_v[li], inp.qsa_sel[li]);
+    const vp4 = if (mlx.getShape(inp.qsa_v[li]).len == 4)
+        inp.qsa_v[li]
+    else
+        try o.take0(inp.qsa_v[li], inp.qsa_sel[li]);
     const vp = try o.astype(try o.transpose(vp4, &[4]c_int{ 0, 2, 1, 3 }), .float32);
     const qbs = try o.astype(try o.astype(try o.mulConst(qf, 0.0625), .bfloat16), .float32);
     const s_pre0 = try o.einsum("cikgd,cknd->ckgin", &[_]A{ qbs, kp }); // [c,2,8,7,2048]
-    const ar = try o.arange(0, 2048, 1, .int32);
+    const ar = o.ar2048 orelse blk: {
+        const a0 = try o.arange(0, 2048, 1, .int32);
+        o.ar2048 = a0;
+        break :blk a0;
+    };
     const cnt = inp.qsa_cnt[li]; // [c] i32
     const ar_r = try o.expand(ar, 0); // [1,2048]
     const cnt_c = try o.expand(cnt, 1); // [c,1]
@@ -628,8 +718,8 @@ fn gdnReadonlyEinsum(o: *Ops, q_f: A, Sb: A, c: c_int) !A {
         const out = try o.einsum("bhk,hvk->bhv", &[_]A{ q3, s3 });
         return o.reshape(out, &[4]c_int{ 1, 7, 32, 128 });
     }
-    if (nc > 8) return error.Unsupported;
-    var rows: [8]A = undefined;
+    if (nc > 16) return error.Unsupported;
+    var rows: [16]A = undefined;
     for (0..nc) |r| {
         const q1 = try o.sliceAxis(q_f, 0, @intCast(r), @intCast(r + 1)); // [1,7,32,128]
         const s1 = try o.sliceAxis(Sb, 0, @intCast(r), @intCast(r + 1)); // [1,32,128,128]
@@ -716,17 +806,12 @@ fn gdnReader(
         const gh = try o.transpose(gg, &[3]c_int{ 0, 2, 1 }); // [c,32,7]
         const bh = try o.transpose(beta, &[3]c_int{ 0, 2, 1 });
         const cg = try o.cumulativeSum(gh, -1);
-        const ar = try o.arange(0, 7, 1, .int32);
-        const ai = try o.expand(ar, 1); // [7,1]
-        const aj = try o.expand(ar, 0); // [1,7]
-        const strict = try o.greater(ai, aj);
-        const eq = try o.equal(ai, aj);
+        const gm = try gdnMasks(o);
         const cgi = try o.expand(cg, 3); // [c,32,7,1]
         const cgj = try o.expand(cg, 2); // [c,32,1,7]
         const ediff = try o.exp(try o.sub(cgi, cgj));
-        const pd = try o.where(strict, ediff, try o.mulConst(ediff, 0.0));
-        const eye = try o.astype(eq, .float32);
-        const eyeB = try o.expand(try o.expand(eye, 0), 0); // [1,1,7,7]
+        const pd = try o.where(gm.strict, ediff, try o.mulConst(ediff, 0.0));
+        const eyeB = gm.eyeB; // [1,1,7,7]
         const kkT = try o.matmul(kh, try o.swap(kh, 2, 3));
         const qkT = try o.matmul(try o.mulConst(qh, 0.08838834764831845), try o.swap(kh, 2, 3));
         const bhi = try o.expand(bh, 3); // [c,32,7,1]
@@ -875,7 +960,7 @@ fn bridgeHop(
     const vh = try o.transpose(try o.reshape(v_p, &[4]c_int{ c, 7, 8, 64 }), &[4]c_int{ 0, 2, 1, 3 });
     const sc0 = try o.mulConst(try o.matmul(qh, try o.swap(kh, 2, 3)), 0.125);
     const sc1 = try o.add(sc0, try o.expand(p.qsp_alibi, 0)); // [1,8,7,7]
-    const cm = try causalMask(o, 7);
+    const cm = try causalMask7(o);
     const sc = try o.whereConst(cm, sc1, NEG_INF);
     const agg = try o.matmul(try o.softmax(sc, -1), vh); // [c,8,7,64]
     const agg3 = try o.reshape(
@@ -1100,6 +1185,7 @@ pub fn draftTrace(a: std.mem.Allocator, s: S, p: *const Pack, inp: Inputs, tr: ?
     const h_raw = hn; // final-normed hidden [c,7,H]
     try tpush(a, tr, "h_raw", h_raw);
     try tpush(a, tr, "h_end", h);
+    const n_ops_backbone = o.n_ops;
 
     // ── pass-1 shortlist from the target LM head ──
     const p1 = try o.astype(
@@ -1177,9 +1263,9 @@ pub fn draftTrace(a: std.mem.Allocator, s: S, p: *const Pack, inp: Inputs, tr: ?
             alf = try o.sliceAxis(alf, 2, 0, @intCast(n)); // [16,1,n]
             alf = try o.reshape(alf, &[2]c_int{ 16, @intCast(n) }); // [16,n]
             // Reference shape: `hd,hjd->hj` then `hj,hjd->hd` per request.
-            var ao_rows: [8]A = undefined;
+            var ao_rows: [16]A = undefined;
             const nc: usize = @intCast(c);
-            if (nc > 8) return error.Unsupported;
+            if (nc > 16) return error.Unsupported;
             for (0..nc) |r| {
                 const q1 = try o.reshape(try o.sliceAxis(q, 0, @intCast(r), @intCast(r + 1)), &[2]c_int{ 16, 128 });
                 const k1 = try o.transpose(
@@ -1227,8 +1313,9 @@ pub fn draftTrace(a: std.mem.Allocator, s: S, p: *const Pack, inp: Inputs, tr: ?
     o.detach(h_raw);
     o.detach(cand);
     if (tr) |t| for (t.items) |e| o.detach(e.x);
+    const n_ops = o.n_ops;
     o.deinit();
-    return .{ .tokens = tokens, .h_raw = h_raw, .cand = cand };
+    return .{ .tokens = tokens, .h_raw = h_raw, .cand = cand, .n_ops = n_ops, .n_ops_backbone = n_ops_backbone };
 }
 
 fn blkF32(x: A) !A {
@@ -1324,6 +1411,8 @@ test "dspine2 graph: draft matches the dspine2-mlx reference case" {
     defer _ = mlx.mlx_array_free(out.tokens);
     defer _ = mlx.mlx_array_free(out.h_raw);
     defer _ = mlx.mlx_array_free(out.cand);
+    std.debug.print("dspine2 graph ops: backbone={d} total={d}\n", .{ out.n_ops_backbone, out.n_ops });
+    if (std.c.getenv("DSPINE2_OPS_ONLY") != null) return;
     try mlx.check(mlx.mlx_array_eval(out.tokens));
     const got = mlx.mlx_array_data_int32(out.tokens) orelse return error.MlxArrayDataNull;
     const ref = w.get("ref_tokens").?;
@@ -1401,4 +1490,444 @@ test "dspine2 graph: draft matches the dspine2-mlx reference case" {
         }
     }
     try std.testing.expectEqual(@as(usize, 0), bad);
+}
+
+test "dspine2 draft bench" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (std.c.getenv("DSPINE2_BENCH") == null) return error.SkipZigTest;
+    const io_util = @import("../../../../sdk/util/io_util.zig");
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const s = mlx.gpuStream();
+    const ckpt_dir = blk: {
+        var dir_buf: [512]u8 = undefined;
+        const home = std.c.getenv("HOME") orelse return error.SkipZigTest;
+        break :blk std.fmt.bufPrint(&dir_buf, "{s}/.cache/huggingface/hub/models--tencent--Qwen4-35B-A3B-DSpine2-b8/snapshots/52c91fbb36fb9e9e6de6300869b931fd9b18c97e", .{std.mem.span(home)}) catch return error.SkipZigTest;
+    };
+    const c: c_int = if (std.c.getenv("DSPINE2_BENCH_C")) |v| std.fmt.parseInt(c_int, std.mem.span(v), 10) catch 1 else 1;
+    const iters: usize = if (std.c.getenv("DSPINE2_BENCH_N")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch 15 else 15;
+    const nc: usize = @intCast(c);
+    const L: c_int = 64;
+
+    var p = try weights_mod.load(io, alloc, s, ckpt_dir);
+    defer p.deinit();
+
+    const mk = struct {
+        fn zeros(shape: []const c_int, dt: mlx.mlx_dtype, s_: S) !A {
+            var o = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_zeros(&o, shape.ptr, shape.len, dt, s_));
+            return o;
+        }
+        fn host(ptr: *const anyopaque, shape: []const c_int, dt: mlx.mlx_dtype) A {
+            return mlx.mlx_array_new_data(ptr, shape.ptr, @intCast(shape.len), dt);
+        }
+    };
+
+    var owned = std.ArrayList(A).empty;
+    defer {
+        for (owned.items) |x| _ = mlx.mlx_array_free(x);
+        owned.deinit(alloc);
+    }
+    // Fake target tables (production stamps these pre-gathered on `bind`).
+    const V: c_int = @intCast(p.cfg.vocab_size);
+    const emb = try mk.zeros(&[_]c_int{ V, H }, .bfloat16, s);
+    try owned.append(alloc, emb);
+    const lm_head = try mk.zeros(&[_]c_int{ V, H }, .bfloat16, s);
+    try owned.append(alloc, lm_head);
+    p.emb_core = try mk.zeros(&[_]c_int{ 8192, H }, .bfloat16, s);
+    try owned.append(alloc, p.emb_core.?);
+    p.lm_core = try mk.zeros(&[_]c_int{ 8192, H }, .bfloat16, s);
+    try owned.append(alloc, p.lm_core.?);
+
+    const anc_tok_h = try alloc.alloc(i32, nc);
+    defer alloc.free(anc_tok_h);
+    const anc_pos_h = try alloc.alloc(i32, nc);
+    defer alloc.free(anc_pos_h);
+    const valid_h = try alloc.alloc(bool, nc);
+    defer alloc.free(valid_h);
+    const slot_h = try alloc.alloc(i32, nc);
+    defer alloc.free(slot_h);
+    const sel_h = try alloc.alloc(i32, nc * 2048);
+    defer alloc.free(sel_h);
+    const cnt_h = try alloc.alloc(i32, nc);
+    defer alloc.free(cnt_h);
+    const bv_h = try alloc.alloc(bool, nc * 3);
+    defer alloc.free(bv_h);
+    for (0..nc) |r| {
+        anc_tok_h[r] = @intCast(100 + r * 37);
+        anc_pos_h[r] = 1000;
+        valid_h[r] = true;
+        slot_h[r] = @intCast(r % 8);
+        cnt_h[r] = 2048;
+        for (0..2048) |k| sel_h[r * 2048 + k] = @intCast((k * 7 + r) % @as(usize, @intCast(L)));
+        for (0..3) |j| bv_h[r * 3 + j] = true;
+    }
+    const anc_tok = mk.host(anc_tok_h.ptr, &[_]c_int{c}, .int32);
+    try owned.append(alloc, anc_tok);
+    const anc_pos = mk.host(anc_pos_h.ptr, &[_]c_int{c}, .int32);
+    try owned.append(alloc, anc_pos);
+    const valid_prev = mk.host(valid_h.ptr, &[_]c_int{c}, .bool_);
+    try owned.append(alloc, valid_prev);
+    const h_prev = try mk.zeros(&[_]c_int{ c, H }, .bfloat16, s);
+    try owned.append(alloc, h_prev);
+    const aux_prev = try mk.zeros(&[_]c_int{ c, 5, H }, .bfloat16, s);
+    try owned.append(alloc, aux_prev);
+    var qsa_k: [5]A = undefined;
+    var qsa_v: [5]A = undefined;
+    var qsa_sel: [5]A = undefined;
+    var qsa_cnt: [5]A = undefined;
+    for (0..5) |l| {
+        qsa_k[l] = try mk.zeros(&[_]c_int{ c, 2048, 2, 256 }, .bfloat16, s);
+        try owned.append(alloc, qsa_k[l]);
+        qsa_v[l] = try mk.zeros(&[_]c_int{ c, 2048, 2, 256 }, .bfloat16, s);
+        try owned.append(alloc, qsa_v[l]);
+        qsa_sel[l] = mk.host(sel_h.ptr, &[_]c_int{ c, 2048 }, .int32);
+        try owned.append(alloc, qsa_sel[l]);
+        qsa_cnt[l] = mk.host(cnt_h.ptr, &[_]c_int{c}, .int32);
+        try owned.append(alloc, qsa_cnt[l]);
+    }
+    var gdn_ssm: [2]A = undefined;
+    var gdn_bnd_x: [2]A = undefined;
+    for (0..2) |g| {
+        gdn_ssm[g] = try mk.zeros(&[_]c_int{ 8, 32, 128, 128 }, .float32, s);
+        try owned.append(alloc, gdn_ssm[g]);
+        gdn_bnd_x[g] = try mk.zeros(&[_]c_int{ c, 3, H }, .bfloat16, s);
+        try owned.append(alloc, gdn_bnd_x[g]);
+    }
+    const gdn_slot = mk.host(slot_h.ptr, &[_]c_int{c}, .int32);
+    try owned.append(alloc, gdn_slot);
+    const gdn_bnd_valid = mk.host(bv_h.ptr, &[_]c_int{ c, 3 }, .bool_);
+    try owned.append(alloc, gdn_bnd_valid);
+
+    const inp: Inputs = .{
+        .anc_tok = anc_tok,
+        .anc_pos = anc_pos,
+        .valid_prev = valid_prev,
+        .h_prev = h_prev,
+        .aux_prev = aux_prev,
+        .qsa_k = qsa_k,
+        .qsa_v = qsa_v,
+        .qsa_sel = qsa_sel,
+        .qsa_cnt = qsa_cnt,
+        .gdn_ssm = gdn_ssm,
+        .gdn_slot = gdn_slot,
+        .gdn_bnd_x = gdn_bnd_x,
+        .gdn_bnd_valid = gdn_bnd_valid,
+        .emb = emb,
+        .lm_head = lm_head,
+        .c = c,
+    };
+
+    // Warmup
+    for (0..3) |_| {
+        const out = try draft(alloc, s, &p, inp);
+        try mlx.check(mlx.mlx_array_eval(out.tokens));
+        _ = mlx.mlx_array_free(out.tokens);
+        _ = mlx.mlx_array_free(out.h_raw);
+        _ = mlx.mlx_array_free(out.cand);
+    }
+    var t_bb = try alloc.alloc(u64, iters);
+    defer alloc.free(t_bb);
+    var t_sh = try alloc.alloc(u64, iters);
+    defer alloc.free(t_sh);
+    var t_tl = try alloc.alloc(u64, iters);
+    defer alloc.free(t_tl);
+    var n_bb: usize = 0;
+    var n_all: usize = 0;
+    var ph = io_util.Stopwatch.init(io);
+    for (0..iters) |i| {
+        ph.reset();
+        const out = try draft(alloc, s, &p, inp);
+        n_bb = out.n_ops_backbone;
+        n_all = out.n_ops;
+        try mlx.check(mlx.mlx_array_eval(out.h_raw));
+        t_bb[i] = ph.read();
+        ph.reset();
+        try mlx.check(mlx.mlx_array_eval(out.cand));
+        t_sh[i] = ph.read();
+        ph.reset();
+        try mlx.check(mlx.mlx_array_eval(out.tokens));
+        t_tl[i] = ph.read();
+        _ = mlx.mlx_array_free(out.tokens);
+        _ = mlx.mlx_array_free(out.h_raw);
+        _ = mlx.mlx_array_free(out.cand);
+    }
+    std.mem.sort(u64, t_bb, {}, std.sort.asc(u64));
+    std.mem.sort(u64, t_sh, {}, std.sort.asc(u64));
+    std.mem.sort(u64, t_tl, {}, std.sort.asc(u64));
+    const mid = iters / 2;
+    const f = struct {
+        fn ms(ns: u64) f64 {
+            return @as(f64, @floatFromInt(ns)) / 1e6;
+        }
+    }.ms;
+    std.debug.print("dspine2 bench c={d} iters={d} ops backbone={d} total={d} | md_ms backbone={d:.2} shortlist={d:.2} tail={d:.2} sum={d:.2} (min backbone={d:.2} tail={d:.2})\n", .{
+        c, iters, n_bb, n_all, f(t_bb[mid]), f(t_sh[mid]), f(t_tl[mid]), f(t_bb[mid] + t_sh[mid] + t_tl[mid]), f(t_bb[0]), f(t_tl[0]),
+    });
+}
+
+test "dspine2 graph: rank-4 per-slot QSA tables match rank-3 shared tables (c=2 vs two c=1)" {
+    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    const case_dir = blk: {
+        if (std.c.getenv("DSPINE2_CASE")) |d| break :blk std.mem.span(d);
+        break :blk "/private/var/folders/dz/nm8fcym10f19kp7lh6xl9y2h0000gn/T/opencode/dspine2-num/case";
+    };
+    {
+        var buf: [512]u8 = undefined;
+        const path = std.fmt.bufPrint(&buf, "{s}/inputs.safetensors", .{case_dir}) catch return error.SkipZigTest;
+        const f = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return error.SkipZigTest;
+        f.close(io);
+    }
+    const ckpt_dir = blk: {
+        if (std.c.getenv("DSPINE2_CHECKPOINT")) |d| break :blk std.mem.span(d);
+        var dir_buf: [512]u8 = undefined;
+        const home = std.c.getenv("HOME") orelse return error.SkipZigTest;
+        break :blk std.fmt.bufPrint(&dir_buf, "{s}/.cache/huggingface/hub/models--tencent--Qwen4-35B-A3B-DSpine2-b8/snapshots/52c91fbb36fb9e9e6de6300869b931fd9b18c97e", .{std.mem.span(home)}) catch return error.SkipZigTest;
+    };
+
+    const s = mlx.gpuStream();
+    var p = try weights_mod.load(io, alloc, s, ckpt_dir);
+    defer p.deinit();
+    var w = try model_mod.loadWeights(io, alloc, case_dir);
+    defer w.deinit();
+    p.core_ids = w.get("bridge.core_ids").?;
+    p.cluster_token_ids = w.get("bridge.cluster_token_ids").?;
+    p.cluster_is_novel = w.get("bridge.cluster_is_novel").?;
+
+    var arena = Ops.init(alloc, s);
+    defer arena.deinit();
+
+    const sl = struct {
+        fn f(x: A, from: c_int, to: c_int, s_: S) !A {
+            const sh = mlx.getShape(x);
+            std.debug.assert(sh.len >= 1 and sh.len <= 8);
+            var lo = [8]c_int{ 0, 0, 0, 0, 0, 0, 0, 0 };
+            var hi = [8]c_int{ 0, 0, 0, 0, 0, 0, 0, 0 };
+            const st = [8]c_int{ 1, 1, 1, 1, 1, 1, 1, 1 };
+            for (0..sh.len) |i| hi[i] = sh[i];
+            lo[0] = from;
+            hi[0] = to;
+            var o = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_slice(&o, x, &lo, sh.len, &hi, sh.len, &st, sh.len, s_));
+            return o;
+        }
+    }.f;
+    const reg = struct {
+        fn f(list: *std.ArrayList(A), alloc_: std.mem.Allocator, a: A) !A {
+            try list.append(alloc_, a);
+            return a;
+        }
+    }.f;
+
+    // Per-slot QSA tables: slot 0 = the case table, slot 1 = the same table
+    // rolled by one row along the block axis (so cross-slot mixing shows up).
+    var tk: [2][5]A = undefined;
+    var tv: [2][5]A = undefined;
+    for (0..5) |l| {
+        var b0: [64]u8 = undefined;
+        const k0 = w.get(try std.fmt.bufPrint(&b0, "qsa_k.{d}", .{l})).?;
+        const v0 = w.get(try std.fmt.bufPrint(&b0, "qsa_v.{d}", .{l})).?;
+        tk[0][l] = k0;
+        tv[0][l] = v0;
+        tk[1][l] = try arena.concat(&[_]A{ try arena.sliceAxis(k0, 0, 1, 8), try arena.sliceAxis(k0, 0, 0, 1) }, 0);
+        tv[1][l] = try arena.concat(&[_]A{ try arena.sliceAxis(v0, 0, 1, 8), try arena.sliceAxis(v0, 0, 0, 1) }, 0);
+    }
+
+    var sliced = std.ArrayList(A).empty;
+    defer {
+        for (sliced.items) |a| _ = mlx.mlx_array_free(a);
+        sliced.deinit(alloc);
+    }
+
+    const Hn: usize = @intCast(H);
+    const Kc: usize = @intCast(K_CAND);
+    const single_tok = try alloc.alloc(i32, 2 * 7);
+    defer alloc.free(single_tok);
+    const single_h = try alloc.alloc(f32, 2 * 7 * Hn);
+    defer alloc.free(single_h);
+    const single_c = try alloc.alloc(i32, 2 * 7 * Kc);
+    defer alloc.free(single_c);
+
+    // ── two c=1 runs: row 0 = original slot 0, row 1 = the same inputs with
+    // the rolled QSA tables `tk[1]`/`tv[1]` (both carry qsa_cnt=5 so the table
+    // actually participates; a rank-4 slot mix-up would change row 1) ──
+    const dup2 = struct {
+        fn f(ar: *Ops, x: A) !A {
+            return ar.concat(&[_]A{ x, x }, 0);
+        }
+    }.f;
+    var inp_r1: Inputs = undefined;
+    for (0..2) |r| {
+        const rc: c_int = @intCast(r);
+        var inp: Inputs = undefined;
+        if (r == 0) {
+            inp.anc_tok = try reg(&sliced, alloc, try sl(w.get("anc_tok").?, rc, rc + 1, s));
+            inp.anc_pos = try reg(&sliced, alloc, try sl(w.get("anc_pos").?, rc, rc + 1, s));
+            inp.valid_prev = try reg(&sliced, alloc, try sl(w.get("valid_prev").?, rc, rc + 1, s));
+            inp.h_prev = try reg(&sliced, alloc, try sl(w.get("h_prev").?, rc, rc + 1, s));
+            inp.aux_prev = try reg(&sliced, alloc, try sl(w.get("aux_prev").?, rc, rc + 1, s));
+        } else {
+            inp.anc_tok = inp_r1.anc_tok;
+            inp.anc_pos = inp_r1.anc_pos;
+            inp.valid_prev = inp_r1.valid_prev;
+            inp.h_prev = inp_r1.h_prev;
+            inp.aux_prev = inp_r1.aux_prev;
+        }
+        inp.qsa_k = tk[r];
+        inp.qsa_v = tv[r];
+        for (0..5) |l| {
+            var b0: [64]u8 = undefined;
+            if (r == 0) {
+                inp.qsa_sel[l] = try reg(&sliced, alloc, try sl(w.get(try std.fmt.bufPrint(&b0, "qsa_sel.{d}", .{l})).?, rc, rc + 1, s));
+                inp.qsa_cnt[l] = try reg(&sliced, alloc, try sl(w.get(try std.fmt.bufPrint(&b0, "qsa_cnt.{d}", .{l})).?, rc, rc + 1, s));
+            } else {
+                inp.qsa_sel[l] = inp_r1.qsa_sel[l];
+                inp.qsa_cnt[l] = inp_r1.qsa_cnt[l];
+            }
+        }
+        for (0..2) |g| {
+            var b0: [64]u8 = undefined;
+            inp.gdn_ssm[g] = w.get(try std.fmt.bufPrint(&b0, "gdn_ssm.{d}", .{g})).?;
+            if (r == 0) {
+                inp.gdn_bnd_x[g] = try reg(&sliced, alloc, try sl(w.get(try std.fmt.bufPrint(&b0, "gdn_bnd_x.{d}", .{g})).?, rc, rc + 1, s));
+            } else {
+                inp.gdn_bnd_x[g] = inp_r1.gdn_bnd_x[g];
+            }
+        }
+        if (r == 0) {
+            inp.gdn_slot = try reg(&sliced, alloc, try sl(w.get("gdn_slot").?, rc, rc + 1, s));
+            inp.gdn_bnd_valid = try reg(&sliced, alloc, try sl(w.get("gdn_bnd_valid").?, rc, rc + 1, s));
+        } else {
+            inp.gdn_slot = inp_r1.gdn_slot;
+            inp.gdn_bnd_valid = inp_r1.gdn_bnd_valid;
+        }
+        inp.emb = w.get("t_emb").?;
+        inp.lm_head = w.get("t_lm_head").?;
+        inp.c = 1;
+        if (r == 0) inp_r1 = inp;
+
+        const o = try draft(alloc, s, &p, inp);
+        try mlx.check(mlx.mlx_array_eval(o.tokens));
+        try mlx.check(mlx.mlx_array_eval(o.h_raw));
+        try mlx.check(mlx.mlx_array_eval(o.cand));
+        const td = mlx.mlx_array_data_int32(o.tokens) orelse return error.MlxArrayDataNull;
+        @memcpy(single_tok[r * 7 ..][0..7], td[0..7]);
+        const hf = try blkF32(o.h_raw);
+        defer _ = mlx.mlx_array_free(hf);
+        const hd = mlx.mlx_array_data_float32(hf) orelse return error.MlxArrayDataNull;
+        @memcpy(single_h[r * 7 * Hn ..][0 .. 7 * Hn], hd[0 .. 7 * Hn]);
+        const cd = mlx.mlx_array_data_int32(o.cand) orelse return error.MlxArrayDataNull;
+        @memcpy(single_c[r * 7 * Kc ..][0 .. 7 * Kc], cd[0 .. 7 * Kc]);
+        _ = mlx.mlx_array_free(o.tokens);
+        _ = mlx.mlx_array_free(o.h_raw);
+        _ = mlx.mlx_array_free(o.cand);
+    }
+
+    // ── one c=2 run: per-slot pre-gathered rank-4 QSA rows ──
+    var inp2: Inputs = undefined;
+    inp2.anc_tok = try dup2(&arena, inp_r1.anc_tok);
+    inp2.anc_pos = try dup2(&arena, inp_r1.anc_pos);
+    inp2.valid_prev = try dup2(&arena, inp_r1.valid_prev);
+    inp2.h_prev = try dup2(&arena, inp_r1.h_prev);
+    inp2.aux_prev = try dup2(&arena, inp_r1.aux_prev);
+    for (0..5) |l| {
+        const sel_all = try dup2(&arena, inp_r1.qsa_sel[l]);
+        inp2.qsa_sel[l] = sel_all;
+        inp2.qsa_cnt[l] = try dup2(&arena, inp_r1.qsa_cnt[l]);
+        const sel0 = inp_r1.qsa_sel[l];
+        const g0k = try arena.take0(tk[0][l], sel0); // [1,2048,2,256]
+        const g1k = try arena.take0(tk[1][l], sel0);
+        inp2.qsa_k[l] = try arena.concat(&[_]A{ g0k, g1k }, 0); // [2,2048,2,256]
+        const g0v = try arena.take0(tv[0][l], sel0);
+        const g1v = try arena.take0(tv[1][l], sel0);
+        inp2.qsa_v[l] = try arena.concat(&[_]A{ g0v, g1v }, 0);
+    }
+    for (0..2) |g| {
+        var b0: [64]u8 = undefined;
+        inp2.gdn_ssm[g] = w.get(try std.fmt.bufPrint(&b0, "gdn_ssm.{d}", .{g})).?;
+        inp2.gdn_bnd_x[g] = try dup2(&arena, inp_r1.gdn_bnd_x[g]);
+    }
+    inp2.gdn_slot = try dup2(&arena, inp_r1.gdn_slot);
+    inp2.gdn_bnd_valid = try dup2(&arena, inp_r1.gdn_bnd_valid);
+    inp2.emb = w.get("t_emb").?;
+    inp2.lm_head = w.get("t_lm_head").?;
+    inp2.c = 2;
+
+    const o2 = try draft(alloc, s, &p, inp2);
+    defer _ = mlx.mlx_array_free(o2.tokens);
+    defer _ = mlx.mlx_array_free(o2.h_raw);
+    defer _ = mlx.mlx_array_free(o2.cand);
+    std.debug.print("dspine2 rank-4 test: ops backbone={d} total={d}\n", .{ o2.n_ops_backbone, o2.n_ops });
+    try mlx.check(mlx.mlx_array_eval(o2.tokens));
+    try mlx.check(mlx.mlx_array_eval(o2.h_raw));
+    try mlx.check(mlx.mlx_array_eval(o2.cand));
+
+    const btd = mlx.mlx_array_data_int32(o2.tokens) orelse return error.MlxArrayDataNull;
+    var tok_mism: usize = 0;
+    for (0..2 * 7) |i| {
+        if (btd[i] != single_tok[i]) {
+            std.debug.print("rank-4 test token mismatch slot {d} step {d}: batch {d} single {d}\n", .{ i / 7, i % 7, btd[i], single_tok[i] });
+            tok_mism += 1;
+        }
+    }
+
+    const bhf = try blkF32(o2.h_raw);
+    defer _ = mlx.mlx_array_free(bhf);
+    const bhd = mlx.mlx_array_data_float32(bhf) orelse return error.MlxArrayDataNull;
+    var max_d: [2]f32 = .{ 0, 0 };
+    for (0..2) |r| {
+        var mx: f32 = 0;
+        for (0..7 * Hn) |i| {
+            const d = @abs(bhd[r * 7 * Hn + i] - single_h[r * 7 * Hn + i]);
+            if (d > mx) mx = d;
+        }
+        max_d[r] = mx;
+    }
+
+    const bcd = mlx.mlx_array_data_int32(o2.cand) orelse return error.MlxArrayDataNull;
+    // The shortlist is a set; compare set overlap (a sorted rank-wise diff would
+    // report O(1024) mismatches for a single boundary candidate swapping).
+    var cand_diff: [2]usize = .{ 0, 0 };
+    var ab: [Kc]i32 = undefined;
+    var bb: [Kc]i32 = undefined;
+    for (0..2) |r| {
+        for (0..7) |si| {
+            @memcpy(ab[0..], bcd[(r * 7 + si) * Kc ..][0..Kc]);
+            @memcpy(bb[0..], single_c[(r * 7 + si) * Kc ..][0..Kc]);
+            std.mem.sort(i32, &ab, {}, std.sort.asc(i32));
+            std.mem.sort(i32, &bb, {}, std.sort.asc(i32));
+            var i: usize = 0;
+            var j: usize = 0;
+            var common: usize = 0;
+            while (i < Kc and j < Kc) {
+                if (ab[i] < bb[j]) {
+                    i += 1;
+                } else if (ab[i] > bb[j]) {
+                    j += 1;
+                } else {
+                    common += 1;
+                    i += 1;
+                    j += 1;
+                }
+            }
+            cand_diff[r] += Kc - common;
+        }
+    }
+    // Negative control: the rolled table must actually change slot 1's output,
+    // i.e. the c=2 row 1 is not silently reusing slot 0's table.
+    var roll_delta: f32 = 0;
+    for (0..7 * Hn) |i| {
+        const d = @abs(bhd[1 * 7 * Hn + i] - single_h[0 * 7 * Hn + i]);
+        if (d > roll_delta) roll_delta = d;
+    }
+    // The pass-1 shortlist is taken from bf16 logits: near the 1024th-largest
+    // boundary dense bf16 ties make the *set* sensitive to 1-ULP f32 GEMM
+    // accumulation differences between batched (M=c*7) and single (M=7) shapes
+    // (`cand_diff` is informational; tail tokens and h_raw are the invariants).
+    std.debug.print("dspine2 rank-4 test: token mismatches={d} max|dh| slot0={e:.3} slot1={e:.3} roll|dh| slot1-vs-slot0={e:.3} cand shortlist diff slot0={d} slot1={d}\n", .{ tok_mism, max_d[0], max_d[1], roll_delta, cand_diff[0], cand_diff[1] });
+    try std.testing.expectEqual(@as(usize, 0), tok_mism);
+    try std.testing.expect(max_d[0] < 0.05 and max_d[1] < 0.05);
+    try std.testing.expect(roll_delta > 0.01);
 }

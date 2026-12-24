@@ -47,9 +47,30 @@ pub fn qwen4AttnProjected(self: *Trunk, ctx: *ForwardCtx, x: mlx.mlx_array, fa: 
             try self.qsaMask(ctx, x, fa, entry, layer, cache_len, pos_base, batch, seq_len);
     }
     // DSpine2 drafter: retain this layer's QSA block picks for the round's target tap. Batched
-    // slots select against their own history (`sc.qsa_blocks`), so skip the tap (DSpine2 v1
-    // declines batched slots); null picks = dense/all-visible, synthesized at commit.
-    if (ctx.batch_slots == null) if (ctx.dspine2_qsa) |q| if (q.slotFor(layer)) |slot| {
+    // slots select against their own history: the picks live on each slot ctx (`sc.qsa_blocks`,
+    // written by `qsaMaskBatched` above and kept set on the gather path, freed+null on the dense
+    // fallback — read them after the mask call either way), so the tap copies them per slot;
+    // null picks = dense/all-visible, synthesized at commit.
+    if (ctx.batch_slots) |slots| {
+        const ratio: c_int = @intCast(self.config.indexer_compress_ratio);
+        for (slots) |sc| {
+            const q = sc.dspine2_qsa orelse continue;
+            const slot = q.slotFor(layer) orelse continue;
+            if (sc.qsa_blocks.ctx != null) {
+                if (q.blocks[slot].ctx != null) {
+                    _ = mlx.mlx_array_free(q.blocks[slot]);
+                    q.blocks[slot] = .{ .ctx = null };
+                }
+                _ = mlx.mlx_array_set(&q.blocks[slot], sc.qsa_blocks);
+            } else {
+                if (q.blocks[slot].ctx != null) _ = mlx.mlx_array_free(q.blocks[slot]);
+                q.blocks[slot] = .{ .ctx = null };
+            }
+            const vl: c_int = @as(c_int, @intCast(sc.moe_seq_offset.*)) + seq_len;
+            q.kv_len[slot] = vl;
+            q.complete_blocks[slot] = @divTrunc(vl, ratio);
+        }
+    } else if (ctx.dspine2_qsa) |q| if (q.slotFor(layer)) |slot| {
         if (ctx.qsa_blocks.ctx != null) {
             if (q.blocks[slot].ctx != null) {
                 _ = mlx.mlx_array_free(q.blocks[slot]);

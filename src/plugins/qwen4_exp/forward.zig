@@ -728,8 +728,26 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
                 if (cid + 1 == li) _ = mlx.mlx_array_set(slot, pre.mixed);
             }
         };
-        // DSpine2 drafter: retain the GDN boundary mixer input at the two GDN layers.
-        if (ctx.batch_slots == null) if (ctx.dspine2_gdn) |g| if (g.slotFor(li)) |slot| if (lw.attn == .linear) {
+        // DSpine2 drafter: retain the GDN boundary mixer input at the two GDN layers. Batched
+        // slots tap their own row of the `[N, S, H]` stream into their own round tap.
+        if (ctx.batch_slots) |slots| {
+            if (lw.attn == .linear) for (slots, 0..) |sc, bi| {
+                const g = sc.dspine2_gdn orelse continue;
+                const slot = g.slotFor(li) orelse continue;
+                if (g.rows[slot].ctx != null) {
+                    _ = mlx.mlx_array_free(g.rows[slot]);
+                    g.rows[slot] = .{ .ctx = null };
+                }
+                const psh = mlx.getShape(pre.mixed);
+                const ic: c_int = @intCast(bi);
+                var row = mlx.mlx_array_new();
+                errdefer _ = mlx.mlx_array_free(row);
+                try mlx.check(mlx.mlx_slice(&row, pre.mixed, &[_]c_int{ ic, 0, 0 }, 3, &[_]c_int{ ic + 1, psh[1], psh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, self.s));
+                _ = mlx.mlx_array_set(&g.rows[slot], row);
+                _ = mlx.mlx_array_free(row);
+                g.seq_len[slot] = psh[1];
+            };
+        } else if (ctx.dspine2_gdn) |g| if (g.slotFor(li)) |slot| if (lw.attn == .linear) {
             if (g.rows[slot].ctx != null) {
                 _ = mlx.mlx_array_free(g.rows[slot]);
                 g.rows[slot] = .{ .ctx = null };
