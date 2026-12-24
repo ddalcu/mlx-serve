@@ -1,6 +1,6 @@
 # mlx-serve — project context for AI
 
-Native Zig server running MLX-format LMs on Apple Silicon; OpenAI/Anthropic/Ollama-compatible HTTP APIs + native media generation. No Python. This file is the COMPRESSED layer; detail lives one hop away.
+Zig server for MLX models on Apple Silicon. OpenAI, Anthropic, Ollama and native media APIs. No Python.
 
 ## Detail map (read on demand)
 
@@ -145,6 +145,7 @@ the embedded llama.cpp engine.
 | `lfm3`, `lfm3_vl`, `lfm3_audio`, `lfm3_omni` | `lfm3` | Gated conv + full/sliding gated attention, sandwich norms, zero-tail partial RoPE; VL + speech towers via `MediaHooks`; speech OUT via `SpeechHooks` (OpenAI `modalities`, `/v1/audio/speech`) |
 | `laguna`, `flint` | same | Sliding + NoPE attention arms with sigmoid MoE and an UNGATED shared expert |
 | `gpt_oss`, `spark2_5`, `k2_horizon`, `muse_glimmer(_text)` | same | Sink attention / sliding dense / grouped-RMS Llama / Muse VL (Harmony channels, ATEM tools) |
+| `dory2` | `dory2` | Dory 2.0 4B, 1–4 passes with per-visit GDP and NoPE state |
 | `inkling2_loop` | `inkling2` | Inkling 2 Mini, as released or in mlx-lm's layout: 24 layers run as 48 visits (the middle 12 three times), depth attention in place of the residual; images, its bundled draft head, batched decode |
 | `deepseek_v4`, `deepseek_v41` | `deepseek_v4`, `deepseek_v41` | 1M ctx, module-owned state (V4 single-flight; V4.1 one state per slot, decode and DSpark rounds batched), DSML tools on our byte-pinned templates, DSpark; V4.1 images; EXL3 stream packs through a quant plugin's bank; `stream_experts` streams an MLX pack's experts |
 | `bailing_hybrid` | `bailing_hybrid` | Ling 3.0: KDA + MLA hybrid MoE |
