@@ -708,95 +708,35 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     self.solo_decode = solo and (!is_prefill or ladder != 0);
     defer self.solo_decode = false;
     var ladder_blocked = false;
-    for (0..layerCap(cfg.num_hidden_layers)) |layer_idx| {
-        const li: u32 = @intCast(layer_idx);
-        const lw = &ml[layer_idx];
-        const entry = &entries[layer_idx];
-
-        if (lw.ple) |*pw| {
-            try self.hcFlush(&h, batch, seq_len, &pending);
-            const add = try self.pleForward(ctx, h, token_ids, pw, entry, layer_idx, batch, seq_len);
-            defer _ = mlx.mlx_array_free(add);
-            var h_ple = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_add(&h_ple, h, add, self.s));
-            _ = mlx.mlx_array_free(h);
-            h = h_ple;
-            try prof.lap(h, .ple);
+    {
+        var h_one = [_]mlx.mlx_array{h};
+        var id_one = [_]mlx.mlx_array{token_ids};
+        var pending_one = [_]?HcPending{pending};
+        const len_one = [_]c_int{seq_len};
+        const rel_one = [_]c_int{0};
+        const abs_one = [_]u64{@intCast(offset)};
+        const gen_one = [_]u64{self.fwd_gen};
+        var pre2_mixed_one = [_]mlx.mlx_array{.{ .ctx = null }};
+        var pre2_inj_one = [_]mlx.mlx_array{.{ .ctx = null }};
+        defer {
+            h = h_one[0];
+            pending = pending_one[0];
+            if (pre2_mixed_one[0].ctx != null) _ = mlx.mlx_array_free(pre2_mixed_one[0]);
+            if (pre2_inj_one[0].ctx != null) _ = mlx.mlx_array_free(pre2_inj_one[0]);
         }
-
-        const si = qwen4Standin();
-        var pre: HcRead = if (si.hc) try self.hcReadStandin(h, batch, seq_len) else try self.hcReadPending(&h, &lw.hc_attn.?, batch, seq_len, &pending);
-        defer pre.deinit();
-        if (self.config.dflash_bound) if (ctx.capture_layers) |cl| {
-            for (cl.ids, cl.out) |cid, *slot| {
-                if (cid + 1 == li) _ = mlx.mlx_array_set(slot, pre.mixed);
-            }
-        };
-        try prof.lap(pre.mixed, .hc_read);
-        const attn_out = switch (lw.attn) {
-            .linear => |la| if (si.gdn) try standinRef(pre.mixed) else try self.gatedDeltaNet(pre.mixed, &la, entry, layer_idx, batch, seq_len, is_prefill),
-            .full => |fa| if (si.attn) try standinRef(pre.mixed) else try self.qwen4AttnWith(ctx, pre.mixed, &fa, entry, li, @intCast(offset), 0, batch, seq_len, is_prefill),
-        };
-        defer _ = mlx.mlx_array_free(attn_out);
-        try prof.lap(attn_out, if (lw.attn == .linear) .gdn else .attn);
-        if (layer_idx == 3) if (Trunk.qwen4_trace) |tr| Qwen4Trace.set(&tr.attn3_out, attn_out);
-        if (layer_idx == 0) if (Trunk.qwen4_trace) |tr| {
-            Qwen4Trace.set(&tr.mixed_attn, pre.mixed);
-            Qwen4Trace.set(&tr.inj_attn, pre.inj);
-            Qwen4Trace.set(&tr.attn_out, attn_out);
-        };
-        if (si.hc) h = try self.hcWrite(h, attn_out, pre.inj, batch, seq_len) else try self.hcWriteOrDefer(&h, attn_out, pre.inj, batch, seq_len, lw.hc_mlp.?.inject_flat, &pending);
-        if (prof.timing) try self.hcFlush(&h, batch, seq_len, &pending);
-        try prof.lap(h, .hc_write);
-
-        var pre2: HcRead = if (si.hc) try self.hcReadStandin(h, batch, seq_len) else try self.hcReadPending(&h, &lw.hc_mlp.?, batch, seq_len, &pending);
-        defer pre2.deinit();
-        try prof.lap(pre2.mixed, .hc_read);
-        const mlp_out = if (si.mlp) try standinRef(pre2.mixed) else switch (lw.mlp) {
-            .moe => |*mw| if (self.tp) |tp| try self.moeTensorParallel(tp, pre2.mixed, mw) else try self.moeMLP(pre2.mixed, mw),
-            .dense => |*dw| try self.denseMLP(pre2.mixed, dw),
-        };
-        defer _ = mlx.mlx_array_free(mlp_out);
-        try prof.lap(mlp_out, .mlp);
-        if (layer_idx == 0) if (Trunk.qwen4_trace) |tr| {
-            Qwen4Trace.set(&tr.mixed_mlp, pre2.mixed);
-            Qwen4Trace.set(&tr.inj_mlp, pre2.inj);
-            Qwen4Trace.set(&tr.mlp_out, mlp_out);
-        };
-        if (si.hc) h = try self.hcWrite(h, mlp_out, pre2.inj, batch, seq_len) else try self.hcWriteOrDefer(&h, mlp_out, pre2.inj, batch, seq_len, if (layer_idx + 1 < layerCap(cfg.num_hidden_layers)) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null }, &pending);
-        if (prof.timing) try self.hcFlush(&h, batch, seq_len, &pending);
-        try glp.steer(self, layer_idx, &h, batch, seq_len, &pending);
-        try prof.lap(h, .hc_write);
-        prof.endLayer(if (lw.ple != null) .ple else if (lw.attn == .linear) .gdn else .attn);
-        if (ladder != 0 and (layer_idx + 1) % ladder == 0 and !ladder_blocked) {
-            // A host-filled PLE leaf reads as zeros until `flushDeferredPle`, so fill it before the first early
-            // eval; while its ids are still a lazy sample, skip the ladder for this forward rather than sync.
-            if (ctx.ple_pending) |pp| if (!pp.gpu) {
-                var ids_avail = false;
-                if (mlx._mlx_array_is_available(&ids_avail, pp.token_ids) == 0 and ids_avail) try self.flushDeferredPle(ctx) else if (mlx.cudaAvailable() and ctx.spec_verify) {
-                    // The pre-draft chain is short: waiting for its ids costs less than the build overlap it buys.
-                    try mlx.check(mlx.mlx_array_eval(pp.token_ids));
-                    try self.flushDeferredPle(ctx);
-                } else ladder_blocked = true;
-            };
-            // `mlp_out` rides along: the HC write that folds it into `h` is deferred to the next read.
-            if (!ladder_blocked) submitLadder(&.{ h, mlp_out }, ladder);
-        }
-
-        if (!self.config.dflash_bound) if (ctx.capture_layers) |cl| {
-            for (cl.ids, cl.out) |cid, *slot| {
-                if (cid == li) {
-                    try self.hcFlush(&h, batch, seq_len, &pending);
-                    _ = mlx.mlx_array_set(slot, h);
-                }
-            }
-        };
-        if (is_prefill) switch (prefillCheckpoint(seq_len, layer_idx + 1, layerCap(cfg.num_hidden_layers), eval_cadence, dual_nax)) {
-            .skip => {},
-            .submit => try @import("../../engines/mlx/eval_cadence.zig").submitCadencePoint(h, ctx.ssm_entries, true),
-            .wait => try evalCadencePoint(h, ctx.ssm_entries),
-        };
-        dt.layer(h, layer_idx);
+        try runQwen4LayerPass(self, ctx, &h_one, &id_one, &pending_one, &len_one, &rel_one, &abs_one, &gen_one, .{
+            .entries = entries,
+            .is_prefill = is_prefill,
+            .eval_cadence = eval_cadence,
+            .dual_nax = dual_nax,
+            .ladder = ladder,
+            .ladder_blocked = &ladder_blocked,
+            .batch = batch,
+            .prof = &prof,
+            .dt = &dt,
+            .pre2_mixed = &pre2_mixed_one,
+            .pre2_inj = &pre2_inj_one,
+        });
     }
 
     if (stream_in != null or self.dist_peer != null) try self.hcFlush(&h, batch, seq_len, &pending);
@@ -851,6 +791,209 @@ pub fn forwardQwen4With(self: *Trunk, ctx: *ForwardCtx, token_ids: mlx.mlx_array
     return logits;
 }
 
+const LayerPassOpts = struct {
+    entries: []SSMCacheEntry,
+    is_prefill: bool,
+    layer_major: bool = false,
+    eval_cadence: u32,
+    super_start: u64 = 0,
+    super_len: u64 = 0,
+    dual_nax: bool = false,
+    ladder: u32 = 0,
+    ladder_blocked: *bool,
+    batch: c_int = 1,
+    prof: ?*Qwen4FwdProf = null,
+    dt: ?*mlx.DtypeTrace = null,
+    progress: ?*std.atomic.Value(u64) = null,
+    cp_for_chunk: []const ?usize = &.{},
+    cp_snaps: []const []SSMCacheEntrySnapshot = &.{},
+    pre2_mixed: []mlx.mlx_array,
+    pre2_inj: []mlx.mlx_array,
+};
+
+/// Single shared layer loop for both chunked (`nc == 1`) and layer-major multi-chunk (`nc >= 1`) forwards.
+/// Stateful ops (`PLE`, `GDN`, `QSA`) execute sequentially per chunk; the stateless MLP runs once per layer across
+/// all chunks concatenated so streamed experts are read from SSD once per super-chunk.
+fn runQwen4LayerPass(
+    self: *Trunk,
+    ctx: *ForwardCtx,
+    h_chunks: []mlx.mlx_array,
+    id_chunks: []const mlx.mlx_array,
+    pending_chunks: []?HcPending,
+    lens: []const c_int,
+    rel_starts: []const c_int,
+    abs_starts: []const u64,
+    gens: []const u64,
+    opts: LayerPassOpts,
+) !void {
+    const cfg = &self.config;
+    const ml = self.moe_layers;
+    const nc = h_chunks.len;
+    const n_layers = layerCap(cfg.num_hidden_layers);
+    const si = qwen4Standin();
+    const multi = opts.layer_major;
+    const concat_chunks = nc > 1;
+    for (0..n_layers) |layer_idx| {
+        if (ctx.cancel_flag) |cf| if (cf.load(.acquire)) return error.Cancelled;
+        const li: u32 = @intCast(layer_idx);
+        const lw = &ml[layer_idx];
+        const entry = &opts.entries[layer_idx];
+
+        for (0..nc) |ci| {
+            const len_c = lens[ci];
+            const is_prefill_c = if (multi) len_c > 1 else opts.is_prefill;
+            if (multi) {
+                self.fwd_gen = gens[ci];
+                ctx.moe_seq_offset.* = @intCast(abs_starts[ci]);
+            }
+            if (lw.ple) |*pw| {
+                try self.hcFlush(&h_chunks[ci], opts.batch, len_c, &pending_chunks[ci]);
+                const add = try self.pleForward(ctx, h_chunks[ci], id_chunks[ci], pw, entry, layer_idx, opts.batch, len_c);
+                defer _ = mlx.mlx_array_free(add);
+                var h_ple = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_add(&h_ple, h_chunks[ci], add, self.s));
+                _ = mlx.mlx_array_free(h_chunks[ci]);
+                h_chunks[ci] = h_ple;
+                if (opts.prof) |pr| try pr.lap(h_chunks[ci], .ple);
+            }
+
+            var pre: HcRead = if (!multi and si.hc)
+                try self.hcReadStandin(h_chunks[ci], opts.batch, len_c)
+            else
+                try self.hcReadPending(&h_chunks[ci], &lw.hc_attn.?, opts.batch, len_c, &pending_chunks[ci]);
+            defer pre.deinit();
+            if (!multi and self.config.dflash_bound) if (ctx.capture_layers) |cl| {
+                for (cl.ids, cl.out) |cid, *slot| {
+                    if (cid + 1 == li) _ = mlx.mlx_array_set(slot, pre.mixed);
+                }
+            };
+            if (opts.prof) |pr| try pr.lap(pre.mixed, .hc_read);
+            const attn_out = switch (lw.attn) {
+                .linear => |la| if (!multi and si.gdn) try standinRef(pre.mixed) else try self.gatedDeltaNet(pre.mixed, &la, entry, layer_idx, opts.batch, len_c, is_prefill_c),
+                .full => |fa| if (!multi and si.attn) try standinRef(pre.mixed) else try self.qwen4AttnWith(ctx, pre.mixed, &fa, entry, li, @intCast(abs_starts[ci]), 0, opts.batch, len_c, is_prefill_c),
+            };
+            defer _ = mlx.mlx_array_free(attn_out);
+            if (opts.prof) |pr| try pr.lap(attn_out, if (lw.attn == .linear) .gdn else .attn);
+            if (!multi) {
+                if (layer_idx == 3) if (Trunk.qwen4_trace) |tr| Qwen4Trace.set(&tr.attn3_out, attn_out);
+                if (layer_idx == 0) if (Trunk.qwen4_trace) |tr| {
+                    Qwen4Trace.set(&tr.mixed_attn, pre.mixed);
+                    Qwen4Trace.set(&tr.inj_attn, pre.inj);
+                    Qwen4Trace.set(&tr.attn_out, attn_out);
+                };
+            }
+            if (!multi and si.hc) {
+                h_chunks[ci] = try self.hcWrite(h_chunks[ci], attn_out, pre.inj, opts.batch, len_c);
+            } else {
+                try self.hcWriteOrDefer(&h_chunks[ci], attn_out, pre.inj, opts.batch, len_c, lw.hc_mlp.?.inject_flat, &pending_chunks[ci]);
+            }
+            if (opts.prof) |pr| {
+                if (pr.timing) try self.hcFlush(&h_chunks[ci], opts.batch, len_c, &pending_chunks[ci]);
+                try pr.lap(h_chunks[ci], .hc_write);
+            }
+            if (ci < opts.cp_for_chunk.len) if (opts.cp_for_chunk[ci]) |cp_idx| {
+                opts.cp_snaps[cp_idx][layer_idx] = try snapshotSsmLayer(self.s, entry, @intCast(abs_starts[ci] + @as(u64, @intCast(len_c))));
+            };
+
+            const pre2: HcRead = if (!multi and si.hc)
+                try self.hcReadStandin(h_chunks[ci], opts.batch, len_c)
+            else
+                try self.hcReadPending(&h_chunks[ci], &lw.hc_mlp.?, opts.batch, len_c, &pending_chunks[ci]);
+            opts.pre2_mixed[ci] = pre2.mixed;
+            opts.pre2_inj[ci] = pre2.inj;
+            if (opts.prof) |pr| try pr.lap(pre2.mixed, .hc_read);
+            // Commit each full-attention (QSA) chunk separately so macOS's GPU watchdog never sees multiple wide
+            // QSA passes batched in one command buffer, and QSA temporaries release before the next chunk runs.
+            if (concat_chunks and lw.attn == .full) {
+                const ev = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(ev);
+                _ = mlx.mlx_vector_array_append_value(ev, h_chunks[ci]);
+                _ = mlx.mlx_vector_array_append_value(ev, pre2.mixed);
+                _ = mlx.mlx_vector_array_append_value(ev, pre2.inj);
+                try mlx.check(mlx.mlx_eval(ev));
+            }
+        }
+
+        const all_mixed = if (!concat_chunks) opts.pre2_mixed[0] else try concatTokens(self.s, opts.pre2_mixed[0..nc]);
+        defer if (concat_chunks) {
+            _ = mlx.mlx_array_free(all_mixed);
+        };
+        const all_mlp = if (!multi and si.mlp) try standinRef(all_mixed) else switch (lw.mlp) {
+            .moe => |*mw| if (!multi and self.tp != null) try self.moeTensorParallel(self.tp.?, all_mixed, mw) else try self.moeMLP(all_mixed, mw),
+            .dense => |*dw| try self.denseMLP(all_mixed, dw),
+        };
+        defer _ = mlx.mlx_array_free(all_mlp);
+        // Materialize and settle streamed slot reads immediately so the next layer's fetch cannot overwrite lazy views.
+        if (multi and self.hasStreamedExperts()) try self.evalAndSettleStreamed(&.{all_mlp});
+        if (opts.prof) |pr| try pr.lap(all_mlp, .mlp);
+        if (!multi and layer_idx == 0) if (Trunk.qwen4_trace) |tr| {
+            Qwen4Trace.set(&tr.mixed_mlp, opts.pre2_mixed[0]);
+            Qwen4Trace.set(&tr.inj_mlp, opts.pre2_inj[0]);
+            Qwen4Trace.set(&tr.mlp_out, all_mlp);
+        };
+
+        const next_inject: mlx.mlx_array = if (layer_idx + 1 < n_layers) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null };
+        for (0..nc) |ci| {
+            const len_c = lens[ci];
+            const mlp_c = if (!concat_chunks) all_mlp else try tokenSlice(self.s, all_mlp, rel_starts[ci], len_c);
+            defer if (concat_chunks) {
+                _ = mlx.mlx_array_free(mlp_c);
+            };
+            if (!multi and si.hc) {
+                h_chunks[ci] = try self.hcWrite(h_chunks[ci], mlp_c, opts.pre2_inj[ci], opts.batch, len_c);
+            } else {
+                try self.hcWriteOrDefer(&h_chunks[ci], mlp_c, opts.pre2_inj[ci], opts.batch, len_c, next_inject, &pending_chunks[ci]);
+            }
+            if (opts.prof) |pr| if (pr.timing) try self.hcFlush(&h_chunks[ci], opts.batch, len_c, &pending_chunks[ci]);
+            try glp.steer(self, layer_idx, &h_chunks[ci], opts.batch, len_c, &pending_chunks[ci]);
+            if (opts.prof) |pr| try pr.lap(h_chunks[ci], .hc_write);
+            _ = mlx.mlx_array_free(opts.pre2_mixed[ci]);
+            opts.pre2_mixed[ci] = .{ .ctx = null };
+            _ = mlx.mlx_array_free(opts.pre2_inj[ci]);
+            opts.pre2_inj[ci] = .{ .ctx = null };
+        }
+        if (opts.prof) |pr| pr.endLayer(if (lw.ple != null) .ple else if (lw.attn == .linear) .gdn else .attn);
+        if (!multi and opts.ladder != 0 and (layer_idx + 1) % opts.ladder == 0 and !opts.ladder_blocked.*) {
+            if (ctx.ple_pending) |pp| if (!pp.gpu) {
+                var ids_avail = false;
+                if (mlx._mlx_array_is_available(&ids_avail, pp.token_ids) == 0 and ids_avail) try self.flushDeferredPle(ctx) else if (mlx.cudaAvailable() and ctx.spec_verify) {
+                    try mlx.check(mlx.mlx_array_eval(pp.token_ids));
+                    try self.flushDeferredPle(ctx);
+                } else opts.ladder_blocked.* = true;
+            };
+            if (!opts.ladder_blocked.*) submitLadder(&.{ h_chunks[0], all_mlp }, opts.ladder);
+        }
+        if (!multi and !self.config.dflash_bound) if (ctx.capture_layers) |cl| {
+            for (cl.ids, cl.out) |cid, *slot| {
+                if (cid == li) {
+                    try self.hcFlush(&h_chunks[0], opts.batch, lens[0], &pending_chunks[0]);
+                    _ = mlx.mlx_array_set(slot, h_chunks[0]);
+                }
+            }
+        };
+        if (multi) {
+            if (prefillEvalCadenceApplies(@intCast(opts.super_len)) and ((layer_idx + 1) % opts.eval_cadence == 0 or layer_idx + 1 == n_layers)) {
+                const vec = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(vec);
+                for (h_chunks[0..nc]) |hc_arr| _ = mlx.mlx_vector_array_append_value(vec, hc_arr);
+                for (opts.entries[0 .. layer_idx + 1]) |*e| {
+                    if (e.initialized and e.conv_state.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, e.conv_state);
+                }
+                try mlx.check(mlx.mlx_eval(vec));
+            }
+        } else if (opts.is_prefill) switch (prefillCheckpoint(lens[0], layer_idx + 1, n_layers, opts.eval_cadence, opts.dual_nax)) {
+            .skip => {},
+            .submit => try @import("../../engines/mlx/eval_cadence.zig").submitCadencePoint(h_chunks[0], ctx.ssm_entries, true),
+            .wait => try evalCadencePoint(h_chunks[0], ctx.ssm_entries),
+        };
+        if (opts.dt) |dt| dt.layer(h_chunks[0], layer_idx);
+        if (opts.progress) |p| {
+            const done = opts.super_start + ((@as(u64, layer_idx) + 1) * opts.super_len) / @as(u64, n_layers);
+            p.store(done, .monotonic);
+        }
+    }
+}
+
 /// Budget for live residual stream chunks plus estimated streamed MoE routed-output/concat transients in one
 /// layer-major super-chunk pass. 2 GiB holds ~17K tokens on Qwen4-35B (hc=4, top_k=10, H=2560, bf16) in a single
 /// expert-read sweep while splitting 32K+ prompts into bounded passes.
@@ -874,7 +1017,6 @@ pub fn forwardQwen4LayerMajor(
 ) !mlx.mlx_array {
     const a = self.allocator;
     const cfg = &self.config;
-    const ml = self.moe_layers;
     const entries = ctx.ssm_entries orelse return error.MissingSsmEntries;
     const n_layers = layerCap(cfg.num_hidden_layers);
     const hc: c_int = @intCast(cfg.hc_count);
@@ -1068,98 +1210,21 @@ pub fn forwardQwen4LayerMajor(
             ctx.cache.config.scheme != .off,
         );
 
-        for (0..n_layers) |layer_idx| {
-            const li: u32 = @intCast(layer_idx);
-            const lw = &ml[layer_idx];
-            const entry = &entries[layer_idx];
-
-            // Sequential per-chunk pass for stateful ops (PLE, GDN, QSA attention), then read pre-MLP mix.
-            for (0..nc) |ci| {
-                const len_c = lens[ci];
-                self.fwd_gen = gens[ci];
-                ctx.moe_seq_offset.* = @intCast(abs_starts[ci]);
-
-                if (lw.ple) |*pw| {
-                    try self.hcFlush(&h_chunks[ci], 1, len_c, &pending_chunks[ci]);
-                    const add = try self.pleForward(ctx, h_chunks[ci], id_chunks[ci], pw, entry, layer_idx, 1, len_c);
-                    defer _ = mlx.mlx_array_free(add);
-                    var h_ple = mlx.mlx_array_new();
-                    try mlx.check(mlx.mlx_add(&h_ple, h_chunks[ci], add, self.s));
-                    _ = mlx.mlx_array_free(h_chunks[ci]);
-                    h_chunks[ci] = h_ple;
-                }
-
-                var pre = try self.hcReadPending(&h_chunks[ci], &lw.hc_attn.?, 1, len_c, &pending_chunks[ci]);
-                defer pre.deinit();
-                const is_prefill_c = len_c > 1;
-                const attn_out = switch (lw.attn) {
-                    .linear => |la| try self.gatedDeltaNet(pre.mixed, &la, entry, layer_idx, 1, len_c, is_prefill_c),
-                    .full => |fa| try self.qwen4AttnWith(ctx, pre.mixed, &fa, entry, li, @intCast(abs_starts[ci]), 0, 1, len_c, is_prefill_c),
-                };
-                defer _ = mlx.mlx_array_free(attn_out);
-                try self.hcWriteOrDefer(&h_chunks[ci], attn_out, pre.inj, 1, len_c, lw.hc_mlp.?.inject_flat, &pending_chunks[ci]);
-
-                if (cp_for_chunk[ci]) |cp_idx| {
-                    cp_snaps[cp_idx][layer_idx] = try snapshotSsmLayer(self.s, entry, @intCast(abs_starts[ci] + @as(u64, @intCast(len_c))));
-                }
-
-                const pre2 = try self.hcReadPending(&h_chunks[ci], &lw.hc_mlp.?, 1, len_c, &pending_chunks[ci]);
-                pre2_mixed[ci] = pre2.mixed;
-                pre2_inj[ci] = pre2.inj;
-                // Commit each full-attention (QSA) chunk separately so macOS's GPU watchdog never sees multiple wide
-                // QSA passes batched in one command buffer, and QSA temporaries release before the next chunk runs.
-                if (nc > 1 and lw.attn == .full) {
-                    const ev = mlx.mlx_vector_array_new();
-                    defer _ = mlx.mlx_vector_array_free(ev);
-                    _ = mlx.mlx_vector_array_append_value(ev, h_chunks[ci]);
-                    _ = mlx.mlx_vector_array_append_value(ev, pre2.mixed);
-                    _ = mlx.mlx_vector_array_append_value(ev, pre2.inj);
-                    try mlx.check(mlx.mlx_eval(ev));
-                }
-            }
-
-            // Stateless MoE / dense MLP once per layer across all chunks so each expert is read from SSD once.
-            const all_mixed = if (nc == 1) pre2_mixed[0] else try concatTokens(self.s, pre2_mixed[0..nc]);
-            defer if (nc > 1) {
-                _ = mlx.mlx_array_free(all_mixed);
-            };
-            const all_mlp = switch (lw.mlp) {
-                .moe => |*mw| try self.moeMLP(all_mixed, mw),
-                .dense => |*dw| try self.denseMLP(all_mixed, dw),
-            };
-            defer _ = mlx.mlx_array_free(all_mlp);
-            // Materialize and settle streamed slot reads immediately so the next layer's fetch cannot overwrite lazy views.
-            if (self.hasStreamedExperts()) try self.evalAndSettleStreamed(&.{all_mlp});
-
-            const next_inject: mlx.mlx_array = if (layer_idx + 1 < n_layers) ml[layer_idx + 1].hc_attn.?.inject_flat else .{ .ctx = null };
-            for (0..nc) |ci| {
-                const len_c = lens[ci];
-                const mlp_c = if (nc == 1) all_mlp else try tokenSlice(self.s, all_mlp, rel_starts[ci], len_c);
-                defer if (nc > 1) {
-                    _ = mlx.mlx_array_free(mlp_c);
-                };
-                try self.hcWriteOrDefer(&h_chunks[ci], mlp_c, pre2_inj[ci], 1, len_c, next_inject, &pending_chunks[ci]);
-                try glp.steer(self, layer_idx, &h_chunks[ci], 1, len_c, &pending_chunks[ci]);
-                _ = mlx.mlx_array_free(pre2_mixed[ci]);
-                pre2_mixed[ci] = .{ .ctx = null };
-                _ = mlx.mlx_array_free(pre2_inj[ci]);
-                pre2_inj[ci] = .{ .ctx = null };
-            }
-
-            if (prefillEvalCadenceApplies(@intCast(super_len)) and ((layer_idx + 1) % eval_cadence == 0 or layer_idx + 1 == n_layers)) {
-                const vec = mlx.mlx_vector_array_new();
-                defer _ = mlx.mlx_vector_array_free(vec);
-                for (h_chunks[0..nc]) |hc_arr| _ = mlx.mlx_vector_array_append_value(vec, hc_arr);
-                for (entries[0 .. layer_idx + 1]) |*e| {
-                    if (e.initialized and e.conv_state.ctx != null) _ = mlx.mlx_vector_array_append_value(vec, e.conv_state);
-                }
-                try mlx.check(mlx.mlx_eval(vec));
-            }
-            if (progress) |p| {
-                const done = super_start + ((@as(u64, layer_idx) + 1) * super_len) / @as(u64, n_layers);
-                p.store(done, .monotonic);
-            }
-        }
+        var no_ladder = true;
+        try runQwen4LayerPass(self, ctx, h_chunks, id_chunks, pending_chunks, lens, rel_starts, abs_starts, gens, .{
+            .entries = entries,
+            .is_prefill = true,
+            .layer_major = true,
+            .eval_cadence = eval_cadence,
+            .super_start = super_start,
+            .super_len = super_len,
+            .ladder_blocked = &no_ladder,
+            .progress = progress,
+            .cp_for_chunk = cp_for_chunk,
+            .cp_snaps = cp_snaps,
+            .pre2_mixed = pre2_mixed,
+            .pre2_inj = pre2_inj,
+        });
 
         for (0..nc) |ci| try self.hcFlush(&h_chunks[ci], 1, lens[ci], &pending_chunks[ci]);
         if (self.hasStreamedExperts()) try self.evalAndSettleStreamed(h_chunks[0..nc]);
