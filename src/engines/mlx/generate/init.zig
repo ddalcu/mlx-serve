@@ -83,6 +83,28 @@ fn finishGen(gen: Generator, options: InitOptions) Generator {
     return g;
 }
 
+fn qwen4WholePromptGated(
+    is_qwen4: bool,
+    has_vision: bool,
+    has_prompt_logprobs: bool,
+    dflash_active: bool,
+    mtp_active: bool,
+    has_write_through: bool,
+    has_company: bool,
+    has_prefill_rows: bool,
+    prompt_len: usize,
+    chunk_size: usize,
+) bool {
+    return is_qwen4 and
+        (has_vision or
+            has_prompt_logprobs or
+            dflash_active or
+            mtp_active or
+            has_write_through or
+            has_company or
+            (has_prefill_rows and prompt_len <= chunk_size + 1));
+}
+
 pub fn initWithOptions(
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -395,15 +417,21 @@ pub fn initWithOptions(
     // ssmSnapshotBackoff), and the final forward covers the held-back
     // tail + the last token in the same weight sweep.
     // Qwen4 layer-major prefill runs its own inner chunk loop, so requests relying on the engine chunk loop (vision
-    // splicing, streaming echo logprobs, DFlash sliding-window capture, MTP full-hidden retention, write-through, or
-    // short batched-prefill rows) stay on the engine loop. Other whole-prompt models keep their existing dispatch.
-    const qwen4_whole_gated = xfm.qwen4Trunk() != null and
-        (has_vision or
-            options.prompt_logprobs != null or
-            dflash_active or
-            mtp_active or
-            options.write_through_hook != null or
-            (options.prefill_rows != null and prompt_ids.len <= PREFILL_CHUNK + 1));
+    // splicing, streaming echo logprobs, DFlash sliding-window capture, MTP full-hidden retention, write-through,
+    // concurrent decoding replies, or short batched-prefill rows) stay on the engine loop. Other whole-prompt
+    // models keep their existing dispatch.
+    const qwen4_whole_gated = qwen4WholePromptGated(
+        xfm.qwen4Trunk() != null,
+        has_vision,
+        options.prompt_logprobs != null,
+        dflash_active,
+        mtp_active,
+        options.write_through_hook != null,
+        options.has_company,
+        options.prefill_rows != null,
+        prompt_ids.len,
+        PREFILL_CHUNK,
+    );
     var final_start: usize = if (xfm.prefillsWholePrompt() and !qwen4_whole_gated) 0 else prompt_ids.len - 1;
     // A `Caps.folds_prompt_tail` model forwards the loop's last chunk with the final span, and files the backoff
     // checkpoint from inside that forward.
@@ -1438,4 +1466,18 @@ test "initWithOptions: suppress_cjk wires the CJK mask and fails without one" {
     var gen = try initWithOptions(io, a, &xfm, &tok, &prompt, 4, cjk, &.{}, .{ .skip_lazy_preforward = true });
     defer gen.deinit(a);
     try testing.expectEqual(xfm.suppress_mask_cjk.?.ctx, gen.sampling.suppress_mask.?.ctx);
+}
+
+test "qwen4WholePromptGated: concurrent decode, media, echo, spec, write-through, and short batched rows stay on the engine loop" {
+    try testing.expect(!qwen4WholePromptGated(true, false, false, false, false, false, false, false, 8192, 4096));
+    try testing.expect(!qwen4WholePromptGated(true, false, false, false, false, false, false, true, 8192, 4096));
+    try testing.expect(qwen4WholePromptGated(true, false, false, false, false, false, true, false, 8192, 4096));
+    try testing.expect(qwen4WholePromptGated(true, true, false, false, false, false, false, false, 8192, 4096));
+    try testing.expect(qwen4WholePromptGated(true, false, true, false, false, false, false, false, 8192, 4096));
+    try testing.expect(qwen4WholePromptGated(true, false, false, true, false, false, false, false, 8192, 4096));
+    try testing.expect(qwen4WholePromptGated(true, false, false, false, true, false, false, false, 8192, 4096));
+    try testing.expect(qwen4WholePromptGated(true, false, false, false, false, true, false, false, 8192, 4096));
+    try testing.expect(qwen4WholePromptGated(true, false, false, false, false, false, false, true, 4097, 4096));
+    // Non-Qwen4 whole-prompt models (e.g. deepseek_v41) keep their existing dispatch.
+    try testing.expect(!qwen4WholePromptGated(false, true, true, true, true, true, true, true, 16, 4096));
 }
