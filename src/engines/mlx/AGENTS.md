@@ -17,7 +17,7 @@ Loading + residency:
 - **A test that a peak stays bounded sets `mlx_set_memory_limit(0)` while it measures**: under the limit up to ten command
   buffers run behind the encoder and hold their arrays, so the peak follows the pace of the GPU, not what the code holds.
 - **No GPU command buffer waits on a file read** (`patches/mlx-gpu-waits-for-reads.patch`): a read past Metal's ~5 s watchdog lost the GPU on slow disks (#1398); `eval` waits for reads on the host first. Never eager-load every tensor to dodge it: lazy loads are how unused heads cost nothing.
-- **`modelDiskBytes` bills the shards the INDEX names** (#274); an index naming NO shard on disk is STALE, not a filter (`indexShardSet` → null).
+- **`modelDiskBytes` bills the shards the INDEX names** (#274); an index naming NO shard on disk is STALE, not a filter (`indexShardSet` → null, `keepsAny` → true).
 - **Tokenizer-derived config is set in ONE place for both load paths** (`ModelConfig.applyTokenizer`: EOS merges, LFM2 image tokens).
 - **A launch flag that shapes a LOAD is retained on the Scheduler** (`ensureLoaded`'s cold-load `LoadRequest` is a second site; `--drafter` via `coldLoadDrafterDir`). Guard: `tests/test_cold_load_launch_flags.sh`. An arg loop needs an else branch (`classifyUnparsedArg`); guard `tests/test_headless_spec_flags.sh`.
 - **Per-model settings** (`model-settings.json`, #269) are stamped at BOTH load sites (`applyModelSettings`); read `context.manualServed(config)` / `configuredKvQuantFor(config)`, never the raw flags. Guard: `tests/test_model_settings.sh`.
