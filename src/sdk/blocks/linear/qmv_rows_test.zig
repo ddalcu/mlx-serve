@@ -44,7 +44,7 @@ test "firstRowExactMiss: 4, 6 and 8-bit trunk projections are inside the row ker
 }
 
 test "msv_qmv_rows is mlx_equal per row to stock M=1 qmv at every head shape, width and group" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     std.debug.print("[msv_qmv_rows] hermetic start\n", .{});
     var prng = std.Random.DefaultPrng.init(0x51500A01);
@@ -159,6 +159,7 @@ test "row kernel declines scales and biases with another dtype" {
 }
 
 test "row kernel cache reuses alternating full-shape configurations" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var fx = try @import("../../../engines/mlx/spec/mtp_test.zig").RerankFixture.init(s, 512, 2560, 8, 64, 11);
     defer fx.deinit();

@@ -603,6 +603,8 @@ fn driveBatched(comptime B: type, w: *const B.Weights, x: Array, slots: c_int, r
 
 test "attention blocks: the fused qk-norm+rope arms are bit-equal to the composed chain" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    // Without Metal every arm is the composed chain.
+    const fused: u64 = @intFromBool(mlx.metalKernelsAvailable());
     const a = testing.allocator;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0xD0C4);
@@ -640,7 +642,7 @@ test "attention blocks: the fused qk-norm+rope arms are bit-equal to the compose
         try testing.expectEqual(@as(u64, 0), ref.fires);
         const got = try driveAttention(D, &dw, x, rows, true, false, a, s);
         defer a.free(got.out);
-        try testing.expectEqual(@as(u64, 1), got.fires);
+        try testing.expectEqual(fused, got.fires);
         try testing.expectEqualSlices(f64, ref.out, got.out);
     }
     // A draft tree keeps the composed chain (tree rows do not sit at offset+p);
@@ -677,7 +679,7 @@ test "attention blocks: the fused qk-norm+rope arms are bit-equal to the compose
             try testing.expectEqual(@as(u64, 0), ref.fires);
             const got = try driveAttention(D, &dw256, x, rows, true, false, a, s);
             defer a.free(got.out);
-            try testing.expectEqual(@as(u64, 1), got.fires);
+            try testing.expectEqual(fused, got.fires);
             try testing.expectEqualSlices(f64, ref.out, got.out);
         }
     }
@@ -705,13 +707,13 @@ test "attention blocks: the fused qk-norm+rope arms are bit-equal to the compose
         defer a.free(ref2.out);
         const got2 = try driveBatched(D, &dw, x2, 2, 1, &.{ 64, 200 }, true, a, s);
         defer a.free(got2.out);
-        try testing.expectEqual(@as(u64, 1), got2.fires);
+        try testing.expectEqual(fused, got2.fires);
         try testing.expectEqualSlices(f64, ref2.out, got2.out);
         const ref4 = try driveBatched(D, &dw, xb4, 4, 1, &.{ 5, 64, 1024, 4091 }, false, a, s);
         defer a.free(ref4.out);
         const got4 = try driveBatched(D, &dw, xb4, 4, 1, &.{ 5, 64, 1024, 4091 }, true, a, s);
         defer a.free(got4.out);
-        try testing.expectEqual(@as(u64, 1), got4.fires);
+        try testing.expectEqual(fused, got4.fires);
         try testing.expectEqualSlices(f64, ref4.out, got4.out);
         // A value-normed batch keeps the composed chain (the arm has no v stage).
         const DV2 = DecoderAttention(.{ .value_norm = true });
@@ -743,15 +745,15 @@ test "attention blocks: the fused qk-norm+rope arms are bit-equal to the compose
         try testing.expectEqual(@as(u64, 0), ref.fires);
         const got = try driveAttention(GA, &gw, x, rows, true, false, a, s);
         defer a.free(got.out);
-        try testing.expectEqual(@as(u64, 1), got.fires);
+        try testing.expectEqual(fused, got.fires);
         try testing.expectEqualSlices(f64, ref.out, got.out);
     }
-    {
+    if (fused == 1) {
         const ref = try driveAttention(GA, &gw, x4, 4, false, false, a, s);
         defer a.free(ref.out);
         const got = try driveAttention(GA, &gw, x4, 4, true, true, a, s);
         defer a.free(got.out);
-        try testing.expectEqual(@as(u64, 1), got.fires);
+        try testing.expectEqual(fused, got.fires);
         try testing.expectEqual(ref.out.len, got.out.len);
         // The tree sdpa kernel orders reductions differently from the chain's;
         // a chain tree gives the same positions and ancestors, so the rows
@@ -772,7 +774,7 @@ test "attention blocks: the fused qk-norm+rope arms are bit-equal to the compose
         try testing.expectEqual(@as(u64, 0), ref.fires);
         const got = try driveAttention(LA, &lw, x, rows, true, false, a, s);
         defer a.free(got.out);
-        try testing.expectEqual(@as(u64, 1), got.fires);
+        try testing.expectEqual(fused, got.fires);
         try testing.expectEqualSlices(f64, ref.out, got.out);
     }
     // n=2 batched rows at unequal offsets ride the shared dyn table — same
@@ -784,7 +786,7 @@ test "attention blocks: the fused qk-norm+rope arms are bit-equal to the compose
         defer a.free(ref.out);
         const got = try driveBatched(LA, &lw, x2, 2, 1, &.{ 64, 200 }, true, a, s);
         defer a.free(got.out);
-        try testing.expectEqual(@as(u64, 1), got.fires);
+        try testing.expectEqual(fused, got.fires);
         try testing.expectEqualSlices(f64, ref.out, got.out);
     }
     // A NoPE layer declines the wide arm past the solo row (fires == 0 at S=4)
@@ -803,7 +805,7 @@ test "attention blocks: the fused qk-norm+rope arms are bit-equal to the compose
         defer a.free(ref1.out);
         const got1 = try driveAttention(LA, &lnw, x1, 1, true, false, a, s);
         defer a.free(got1.out);
-        try testing.expectEqual(@as(u64, 1), got1.fires);
+        try testing.expectEqual(fused, got1.fires);
         try testing.expectEqualSlices(f64, ref1.out, got1.out);
     }
     // Past the wide dispatch's 4096-KV ceiling: the solo row keeps the narrow
@@ -814,7 +816,7 @@ test "attention blocks: the fused qk-norm+rope arms are bit-equal to the compose
         defer a.free(ref.out);
         const got = try driveAttentionAt(LA, &lw, x1, 1, 5000, true, false, a, s);
         defer a.free(got.out);
-        try testing.expectEqual(@as(u64, 1), got.fires);
+        try testing.expectEqual(fused, got.fires);
         try testing.expectEqualSlices(f64, ref.out, got.out);
         const ref4 = try driveAttentionAt(LA, &lw, x4, 4, 5000, false, false, a, s);
         defer a.free(ref4.out);

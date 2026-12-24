@@ -1629,7 +1629,7 @@ fn gdnDecodeParityCase(s: mlx.mlx_stream, dt: mlx.mlx_dtype, st: mlx.mlx_dtype, 
 
 test "gdn_decode.recur: batched B=4 matches B=1 per-slot bit-identically" {
     const s = mlx.gpuStream();
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     var prng = std.Random.DefaultPrng.init(0xB47C);
     const rnd = prng.random();
     const B: c_int = 4;
@@ -2283,7 +2283,7 @@ test "gdn_decode.recurSeqFold: B=32,64 T=2,4 matches B=1 per-slot with trimmed s
 }
 
 test "gdn_decode.recurSeq + gdnNormGateFused: B=4,32 T=2,4 matches B=1 per-slot with trimmed state_seq" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     const is_nax = @import("../../../mlx/device.zig").naxAvailable();
     var prng = std.Random.DefaultPrng.init(0x5E0B32);
