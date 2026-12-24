@@ -19,6 +19,8 @@ const weights_mod = @import("weights.zig");
 const gdp = @import("gdp.zig");
 const dsa = @import("dsa.zig");
 const moe = @import("moe.zig");
+const glp_stack = @import("../../sdk/weights/glp.zig");
+pub const glp_mod = @import("glp.zig");
 pub const vision = @import("vision.zig");
 pub const mtp = @import("mtp.zig");
 pub const kernels = @import("kernels.zig");
@@ -37,7 +39,7 @@ pub const table = abi.ModelTable{
     .forward = &forward,
     .cache = &.{ .layout = &config.layout },
     .media = &.{ .tower = &vision.tower, .prepare = &vision.prepare, .placeholder_rows = &vision.placeholderRows },
-    .weights = &.{ .keep_key = &weights_mod.keepKey },
+    .weights = &.{ .keep_key = &weights_mod.keepKey, .resident_bytes = &residentBytes },
     .spec = &.{ .trunk_weight = &trunkWeight, .head = &mtp.hooks },
     .shed_bytes = &shedBytes,
     .dist = &.{
@@ -71,8 +73,12 @@ pub const Model = struct {
     vision: ?vision.VisionTower = null,
     mtp: ?mtp.MtpHead = null,
     mtp_ready: bool = false,
+    glp: ?glp_mod.Glp = null,
+    /// Only a `+glp` request's forward steers; plain forwards and MTP draft rounds stay stock.
+    glp_on: bool = false,
 
     pub fn deinit(self: *Model) void {
+        if (self.glp) |*g| g.deinit();
         if (self.mtp) |*h| h.deinit();
         if (self.vision) |*v| v.deinit();
         if (self.lm_head_t.ctx != null) _ = mlx.mlx_array_free(self.lm_head_t);
@@ -91,6 +97,9 @@ pub fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     var cfg = config.of(ctx.parsed).*;
     const rank = try tp.fromLoadCtx(ctx);
     if (rank.active()) try config.checkTensor(&cfg, rank.world_size);
+    const armed = glp_stack.launchFor(ctx.model_dir.slice());
+    defer if (armed) |a| glp_stack.releaseVector(a.vector);
+    if (armed) |a| try glp_mod.validate(&cfg, a);
     const s: mlx.mlx_stream = .{ .ctx = ctx.stream.ctx };
     var tw = try weights_mod.loadTrunk(ctx, &cfg, rank);
     errdefer tw.deinit();
@@ -132,7 +141,10 @@ pub fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     errdefer if (mh) |*h| h.deinit();
 
     const m = try gpa.create(Model);
+    errdefer gpa.destroy(m);
     m.* = .{ .cfg = cfg, .rank = rank, .caps = ctx.parsed.caps, .s = s, .w = tw, .lm_head_t = lm_head_t, .vision = vt, .mtp = mh };
+    errdefer if (m.glp) |*g| g.deinit();
+    if (armed) |a| m.glp = try glp_mod.initArmed(gpa, &m.cfg, a);
     return m;
 }
 
@@ -145,6 +157,15 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 fn shedBytes(mp: *anyopaque) callconv(.c) u64 {
     const m: *const Model = @ptrCast(@alignCast(mp));
     return m.w.shed;
+}
+
+fn residentBytes(_: *const abi.Parsed, model_dir: abi.Str, _: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
+    out.* = shards;
+    if (glp_stack.launchFor(model_dir.slice())) |armed| {
+        defer glp_stack.releaseVector(armed.vector);
+        out.* += glp_mod.residentBytes(armed);
+    }
+    return .ok;
 }
 
 fn trunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *quant_abi.Weight) callconv(.c) Verdict {
@@ -260,9 +281,17 @@ pub fn forwardRows(
         const li: u32 = @intCast(bi);
 
         // 1. Pre-mixer read(s) from R (CRITICAL: Shortcut MoE reads pre-mixer R!).
-        const mixer_in = try wide.readNormed(sc, r_streams, &blk.attn_conn.readout, blk.attn_norm, cfg.rms_norm_eps);
+        // A steered block `bi - 1` projects its post-write readouts (`attn_conn` + MoE `shortcut_read`) before RMSNorm.
+        const steer_prev = if (bi > 0 and m.glp_on) if (m.glp) |*g| g.at(bi - 1) else null else null;
+        const mixer_in = if (steer_prev) |sl|
+            try glp_mod.readSteeredNormed(sc, r_streams, &blk.attn_conn.readout, blk.attn_norm, cfg.rms_norm_eps, sl, m.glp.?.rank)
+        else
+            try wide.readNormed(sc, r_streams, &blk.attn_conn.readout, blk.attn_norm, cfg.rms_norm_eps);
         const shortcut_in: ?Array = switch (blk.ffn) {
-            .moe => |*mw| try wide.readNormed(sc, r_streams, &mw.shortcut_read, mw.shortcut_norm, cfg.rms_norm_eps),
+            .moe => |*mw| if (steer_prev) |sl|
+                try glp_mod.readSteeredNormed(sc, r_streams, &mw.shortcut_read, mw.shortcut_norm, cfg.rms_norm_eps, sl, m.glp.?.rank)
+            else
+                try wide.readNormed(sc, r_streams, &mw.shortcut_read, mw.shortcut_norm, cfg.rms_norm_eps),
             else => null,
         };
 
@@ -334,11 +363,16 @@ pub fn forwardRows(
         }
     }
 
+    if (m.glp_on) if (m.glp) |*g| if (g.at(m.w.blocks.len - 1)) |sl| {
+        return glp_mod.readSteeredNormed(sc, r_streams, &m.w.final_read, m.w.final_norm, cfg.rms_norm_eps, sl, g.rank);
+    };
     return wide.readNormed(sc, r_streams, &m.w.final_read, m.w.final_norm, cfg.rms_norm_eps);
 }
 
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
+    m.glp_on = f.steered();
+    defer m.glp_on = false;
     if (m.rank.active()) {
         if (f.mode == .verify or (f.mode == .batched_rows and f.rows > 1)) return Verdict.refuse(.unsupported, "nemochonk tensor: verify unsupported");
         if (f.caches.len > 1 or f.slots.len > 1) return Verdict.refuse(.unsupported, "nemochonk tensor: multiple slots unsupported");
@@ -583,6 +617,7 @@ test "nemochonk: the table tells the engine what the load shed" {
 
 test {
     _ = config;
+    _ = glp_mod;
     _ = kernels;
     _ = @import("compact.zig");
     _ = @import("proof_test.zig");

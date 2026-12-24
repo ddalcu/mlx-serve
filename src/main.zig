@@ -1590,7 +1590,7 @@ pub fn main(init: std.process.Init) !void {
         };
         const alpha = glp_alpha orelse v.alpha_default;
         glp_stack.setLaunch(model_dir, .{ .vector = v, .alpha = alpha });
-        log.info("[glp] {s}: {d} layers {d}..{d}, width {d}, alpha {d}\n", .{ v.name, v.layers.len, v.layers[0], v.layers[v.layers.len - 1], v.width, alpha });
+        log.info("[glp] {s}: {d} layers {d}..{d}, rank {d}, width {d}, alpha {d}\n", .{ v.name, v.layers.len, v.layers[0], v.layers[v.layers.len - 1], v.rank, v.width, alpha });
     }
     if (use_default_models_root) serve_mode = true;
     // Offline mode is one --prompt; without one, serving is the default (--serve stays accepted).

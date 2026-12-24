@@ -1,7 +1,7 @@
 //! A GLP vector as a GGUF v3 file, for the tests of what reads one (`sdk/weights/glp.zig`, the saved-vector arm).
 const std = @import("std");
 
-pub const Value = union(enum) { str: []const u8, uint: u32, float: f32 };
+pub const Value = union(enum) { str: []const u8, uint: u32, float: f32, boolean: bool };
 pub const Kv = struct { key: []const u8, value: Value };
 /// A tensor directory entry: 1-D of `data` unless `dims` says otherwise.
 pub const Dir = struct { name: []const u8, data: []const f32, ty: u32 = 0, dims: []const u64 = &.{} };
@@ -44,6 +44,11 @@ pub fn bytes(a: std.mem.Allocator, kvs: []const Kv, dirs: []const Dir, version: 
                 std.mem.writeInt(u32, head[4..8], @bitCast(v), .little);
                 try out.appendSlice(a, &head);
             },
+            .boolean => |v| {
+                std.mem.writeInt(u32, head[0..4], 7, .little);
+                try out.appendSlice(a, head[0..4]);
+                try out.append(a, if (v) 1 else 0);
+            },
         }
     }
     var offset: u64 = 0;
@@ -73,15 +78,15 @@ pub fn bytes(a: std.mem.Allocator, kvs: []const Kv, dirs: []const Dir, version: 
 
 /// `glp.content_sha256` as the writer leaves it: the direction tensors' bytes in layer order.
 pub fn contentHash(dirs: []const Dir) ![64]u8 {
-    var raw: [65536]u8 = undefined;
-    var n: usize = 0;
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
     for (dirs) |d| for (d.data) |x| {
-        std.mem.writeInt(u32, raw[n..][0..4], @bitCast(x), .little);
-        n += 4;
+        var e: [4]u8 = undefined;
+        std.mem.writeInt(u32, &e, @bitCast(x), .little);
+        h.update(&e);
     };
-    var d: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(raw[0..n], &d, .{});
-    return std.fmt.bytesToHex(d, .lower);
+    var digest: [32]u8 = undefined;
+    h.final(&digest);
+    return std.fmt.bytesToHex(digest, .lower);
 }
 
 /// One rank-1 projective vector at `residual_stream_post_layer`: a unit direction `width` wide for each of

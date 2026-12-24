@@ -14,52 +14,8 @@ const dsv41 = @import("deepseek_v41.zig");
 const A = mlx.mlx_array;
 const Scope = dsv41.Scope;
 
-/// One steered layer's unit direction in f32: `[hidden, 1]` for the dot product and `[hidden]` for the subtraction.
-const Layer = struct { col: A, row: A };
-
-pub const Glp = struct {
-    allocator: std.mem.Allocator,
-    /// Per decoder layer; null where no direction steers it.
-    layers: []?Layer,
-    /// Steering strength, 0-d f32.
-    alpha: A,
-
-    /// Arms `v`'s directions at `alpha`. Alpha 0 leaves every layer null so passes add no ops.
-    pub fn init(a: std.mem.Allocator, v: *const glp_mod.Vector, n_layers: usize, alpha: f32) !Glp {
-        const layers = try a.alloc(?Layer, n_layers);
-        @memset(layers, null);
-        const g: Glp = .{ .allocator = a, .layers = layers, .alpha = mlx.mlx_array_new_float(alpha) };
-        if (alpha == 0) return g;
-        for (v.layers, 0..) |id, i| {
-            const d = v.directions[i * v.width ..][0..v.width];
-            const w: c_int = @intCast(v.width);
-            layers[id] = .{
-                .col = mlx.mlx_array_new_data(d.ptr, &[_]c_int{ w, 1 }, 2, .float32),
-                .row = mlx.mlx_array_new_data(d.ptr, &[_]c_int{w}, 1, .float32),
-            };
-        }
-        return g;
-    }
-
-    pub fn deinit(self: *Glp) void {
-        for (self.layers) |l| if (l) |x| {
-            _ = mlx.mlx_array_free(x.col);
-            _ = mlx.mlx_array_free(x.row);
-        };
-        _ = mlx.mlx_array_free(self.alpha);
-        self.allocator.free(self.layers);
-    }
-
-    pub fn has(self: *const Glp, layer: usize) bool {
-        return layer < self.layers.len and self.layers[layer] != null;
-    }
-};
-
-/// Resident bytes billed for an armed GLP vector: one column and one row per direction in f32.
-pub fn residentBytes(armed: glp_mod.Armed) u64 {
-    if (armed.alpha == 0) return 0;
-    return @as(u64, armed.vector.layers.len) * armed.vector.width * 2 * 4;
-}
+pub const Glp = project_out.GlpStack;
+pub const residentBytes = Glp.residentBytes;
 
 pub const FitError = error{ GlpHook, GlpWidth, GlpLayerRange };
 
@@ -84,7 +40,7 @@ pub fn arm(m: *dsv41.Dsv41Model, armed: glp_mod.Armed) !void {
         return e;
     };
     m.glp = try Glp.init(m.gpa, v, m.n_layers, armed.alpha);
-    log.info("[glp] deepseek_v41: {s} steers {d} of {d} layers at {s} (with o_proj companion), alpha {d}\n", .{ v.name, if (armed.alpha == 0) 0 else v.layers.len, n_layers, glp_mod.hook_hc_fold, armed.alpha });
+    log.info("[glp] deepseek_v41: {s} steers {d} of {d} layers (rank {d}) at {s} (with o_proj companion), alpha {d}\n", .{ v.name, if (armed.alpha == 0) 0 else v.layers.len, n_layers, v.rank, glp_mod.hook_hc_fold, armed.alpha });
 }
 
 pub fn has(m: *const dsv41.Dsv41Model, layer: usize) bool {
@@ -101,15 +57,15 @@ fn active(m: *const dsv41.Dsv41Model) ?*const Glp {
 /// Post-fold, pre-Engram steering for layer `layer` on multi-copy stream `x` `[T, C, H]`.
 pub fn steerFold(sc: *Scope, m: *const dsv41.Dsv41Model, layer: usize, x: A) !A {
     const g = active(m) orelse return x;
-    const l = (if (layer < g.layers.len) g.layers[layer] else null) orelse return x;
-    return sc.keep(try project_out.projectOutMean(x, l.col, g.alpha, l.row, sc.s));
+    const l = g.at(layer) orelse return x;
+    return sc.keep(try l.projectMean(x, g.rank, sc.s));
 }
 
 /// Companion attention output writer (`wo_b`) steering for layer `layer` on `ao` `[T, H]`.
 pub fn steerAttnOut(sc: *Scope, m: *const dsv41.Dsv41Model, layer: usize, ao: A) !A {
     const g = active(m) orelse return ao;
-    const l = (if (layer < g.layers.len) g.layers[layer] else null) orelse return ao;
-    return sc.keep(try project_out.projectOut(ao, l.col, g.alpha, l.row, sc.s));
+    const l = g.at(layer) orelse return ao;
+    return sc.keep(try l.project(ao, g.rank, sc.s));
 }
 
 // ── tests ──

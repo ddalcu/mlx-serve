@@ -388,7 +388,7 @@ pub fn glpPropsJson(allocator: std.mem.Allocator, armed: ?glp_stack.Armed) ![]u8
     const v = a.vector;
     const name = try jsonEscape(allocator, v.name);
     defer allocator.free(name);
-    return std.fmt.allocPrint(allocator, ",\"glp\":{{\"name\":{s},\"layers\":{d},\"first_layer\":{d},\"last_layer\":{d},\"alpha\":{d:.4}}}", .{ name, v.layers.len, v.layers[0], v.layers[v.layers.len - 1], a.alpha });
+    return std.fmt.allocPrint(allocator, ",\"glp\":{{\"name\":{s},\"layers\":{d},\"first_layer\":{d},\"last_layer\":{d},\"rank\":{d},\"alpha\":{d:.4}}}", .{ name, v.layers.len, v.layers[0], v.layers[v.layers.len - 1], v.rank, a.alpha });
 }
 
 fn propsSafeContext(lm: *const LoadedModel, config: *const model_mod.ModelConfig, ctx_len: u32) u32 {
@@ -667,6 +667,7 @@ test "glpPropsJson: the /props glp object names the vector, never its path" {
     try testing.expectEqual(@as(i64, 2), glp.object.get("layers").?.integer);
     try testing.expectEqual(@as(i64, 1), glp.object.get("first_layer").?.integer);
     try testing.expectEqual(@as(i64, 2), glp.object.get("last_layer").?.integer);
+    try testing.expectEqual(@as(i64, 1), glp.object.get("rank").?.integer);
     try testing.expectEqual(@as(f64, 4), glp.object.get("alpha").?.float);
     // Nothing armed: no object.
     const empty = try glpPropsJson(testing.allocator, null);

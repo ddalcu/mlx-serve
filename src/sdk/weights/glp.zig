@@ -33,11 +33,11 @@ pub const Hook = enum {
     }
 };
 
-/// A rank-1 projective vector, read and checked.
+/// A projective vector (rank >= 1), read and checked.
 pub const Vector = struct {
     /// `n_embd` of every direction: the width of the stream at the hook.
     width: usize,
-    /// Ascending; `directions[i * width ..]` is the unit direction of `layers[i]`.
+    /// Ascending; `directions[i * rank * width ..][0 .. rank * width]` is the orthonormal basis of `layers[i]`.
     layers: []const u32,
     directions: []const f32,
     /// The file's `glp.alpha_default`: 1.0 removes the component exactly.
@@ -46,6 +46,12 @@ pub const Vector = struct {
     name: []const u8,
     /// The hook site declared by `glp.hook_point`.
     hook: Hook = .residual_stream_post_layer,
+    /// Directions per layer (`glp.rank`).
+    rank: u32 = 1,
+    /// Per-direction alpha multipliers (`glp.dir_scales`, len `rank`); empty means 1.0 everywhere.
+    dir_scales: []const f32 = &.{},
+    /// Per-layer alpha multipliers (`glp.layer_scales`, len `layers.len`); empty means 1.0 everywhere.
+    layer_scales: []const f32 = &.{},
     allocator: ?std.mem.Allocator = null,
     refs: std.atomic.Value(usize) = .init(1),
 
@@ -53,6 +59,21 @@ pub const Vector = struct {
         a.free(self.layers);
         a.free(self.directions);
         a.free(self.name);
+        if (self.dir_scales.len > 0) a.free(self.dir_scales);
+        if (self.layer_scales.len > 0) a.free(self.layer_scales);
+    }
+
+    pub fn basis(self: *const Vector, layer_idx: usize) []const f32 {
+        const stride = @as(usize, self.rank) * self.width;
+        return self.directions[layer_idx * stride ..][0..stride];
+    }
+
+    pub fn dirScale(self: *const Vector, j: usize) f32 {
+        return if (self.dir_scales.len > 0) self.dir_scales[j] else 1.0;
+    }
+
+    pub fn layerScale(self: *const Vector, layer_idx: usize) f32 {
+        return if (self.layer_scales.len > 0) self.layer_scales[layer_idx] else 1.0;
     }
 };
 
@@ -93,15 +114,19 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, label: []const u8, why: []
     if (spec_version < 1 or spec_version > 3) return refuse(why, "{s}: glp.spec_version {d} is not implemented by this reader (1, 2 and 3 are)", .{ label, spec_version });
     if (parsed_hook == .hc_fold_pre_engram and spec_version < 3) return refuse(why, "{s}: glp.spec_version {d}: " ++ hook_hc_fold ++ " requires glp.spec_version 3", .{ label, spec_version });
     const rank = wholeMeta(&f, "glp.rank", 1) orelse return refuse(why, "{s}: glp.rank is not a whole number", .{label});
-    if (rank != 1) return refuse(why, "{s}: glp.rank {d}: this server applies rank-1 vectors only", .{ label, rank });
-    for ([_][2][]const u8{
-        .{ "glp.dir_scales", "per-direction alpha" },
-        .{ "glp.layer_scales", "per-layer alpha" },
-    }) |k| if (f.kv.contains(k[0])) return refuse(why, "{s}: {s} ({s}) is not served: one alpha for every steered layer", .{ label, k[0], k[1] });
+    if (rank == 0 or rank > 256) return refuse(why, "{s}: glp.rank {d} is out of range (1..256)", .{ label, rank });
+    if (rank > 1 and spec_version < 2) return refuse(why, "{s}: glp.rank {d} requires glp.spec_version >= 2", .{ label, rank });
+    for ([_][]const u8{ "glp.dir_scales", "glp.layer_scales" }) |k| {
+        if (f.kv.contains(k) and spec_version < 2) return refuse(why, "{s}: {s} requires glp.spec_version >= 2", .{ label, k });
+    }
+    if (rank > 1) {
+        const ortho = boolMeta(&f, "glp.orthonormal") orelse return refuse(why, "{s}: rank-{d} vector requires glp.orthonormal = true", .{ label, rank });
+        if (!ortho) return refuse(why, "{s}: rank-{d} vector has glp.orthonormal = false", .{ label, rank });
+    }
     const alpha_default: f32 = @floatCast(realMeta(&f, "glp.alpha_default", 1.0) orelse return refuse(why, "{s}: glp.alpha_default is not a finite number", .{label}));
     if (!std.math.isFinite(alpha_default)) return refuse(why, "{s}: glp.alpha_default is not a finite number", .{label});
 
-    const Row = struct { layer: u32, t: gguf.Tensor };
+    const Row = struct { layer: u32, dir: u32, t: gguf.Tensor };
     var rows: std.ArrayList(Row) = .empty;
     defer rows.deinit(a);
     var width: ?usize = null;
@@ -109,8 +134,18 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, label: []const u8, why: []
     while (it.next()) |e| {
         const name = e.key_ptr.*;
         if (!std.mem.startsWith(u8, name, "direction.")) continue;
-        if (std.mem.indexOfScalarPos(u8, name, "direction.".len, '.') != null) return refuse(why, "{s}: tensor '{s}': a rank-k basis is not served, this server applies rank 1 only", .{ label, clip(name) });
-        const layer = std.fmt.parseInt(u32, name["direction.".len..], 10) catch return refuse(why, "{s}: malformed tensor name '{s}' (direction.<N>)", .{ label, clip(name) });
+        const rest = name["direction.".len..];
+        const layer, const dir = blk: {
+            if (std.mem.indexOfScalar(u8, rest, '.')) |dot| {
+                const l = std.fmt.parseInt(u32, rest[0..dot], 10) catch return refuse(why, "{s}: malformed tensor name '{s}' (direction.<N>.<j>)", .{ label, clip(name) });
+                const j = std.fmt.parseInt(u32, rest[dot + 1 ..], 10) catch return refuse(why, "{s}: malformed tensor name '{s}' (direction.<N>.<j>)", .{ label, clip(name) });
+                if (j == 0) return refuse(why, "{s}: malformed tensor name '{s}' (direction 0 uses direction.<N>)", .{ label, clip(name) });
+                break :blk .{ l, j };
+            }
+            const l = std.fmt.parseInt(u32, rest, 10) catch return refuse(why, "{s}: malformed tensor name '{s}' (direction.<N>)", .{ label, clip(name) });
+            break :blk .{ l, @as(u32, 0) };
+        };
+        if (dir >= rank) return refuse(why, "{s}: tensor '{s}': direction index {d} exceeds glp.rank {d} (rank-k mismatch)", .{ label, clip(name), dir, rank });
         const t = e.value_ptr.*;
         if (t.n_dims != 1) return refuse(why, "{s}: {s} is not 1-D", .{ label, name });
         if (t.ty != .f32) return refuse(why, "{s}: {s} is not F32", .{ label, name });
@@ -118,16 +153,32 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, label: []const u8, why: []
         if (width) |first| {
             if (first != w) return refuse(why, "{s}: the directions' widths differ ({d} and {d})", .{ label, first, w });
         } else width = w;
-        try rows.append(a, .{ .layer = layer, .t = t });
+        try rows.append(a, .{ .layer = layer, .dir = dir, .t = t });
     }
     const n_width = width orelse return refuse(why, "{s}: no direction.<N> tensors", .{label});
     std.mem.sortUnstable(Row, rows.items, {}, struct {
         fn lt(_: void, x: Row, y: Row) bool {
-            return x.layer < y.layer;
+            return if (x.layer != y.layer) x.layer < y.layer else x.dir < y.dir;
         }
     }.lt);
-    for (rows.items[1..], rows.items[0 .. rows.items.len - 1]) |x, y| if (x.layer == y.layer) return refuse(why, "{s}: direction.{d} appears twice", .{ label, x.layer });
+    for (rows.items[1..], rows.items[0 .. rows.items.len - 1]) |x, y| {
+        if (x.layer == y.layer and x.dir == y.dir) return refuse(why, "{s}: direction.{d} appears twice", .{ label, x.layer });
+    }
+    if (rows.items.len % rank != 0) return refuse(why, "{s}: direction tensor count {d} is not a multiple of glp.rank {d}", .{ label, rows.items.len, rank });
+    const n_layers = rows.items.len / rank;
     if (parsed_hook == .hc_fold_pre_engram and rows.items[0].layer == 0) return refuse(why, "{s}: direction.0 is invalid at " ++ hook_hc_fold, .{label});
+
+    const layers = try a.alloc(u32, n_layers);
+    errdefer a.free(layers);
+    for (0..n_layers) |li| {
+        const layer = rows.items[li * rank].layer;
+        for (0..rank) |j| {
+            const r = rows.items[li * rank + j];
+            if (r.layer != layer or r.dir != j) return refuse(why, "{s}: layer {d} is missing direction index {d} of glp.rank {d}", .{ label, layer, j, rank });
+        }
+        layers[li] = layer;
+    }
+
     if (f.kv.get("glp.layer_ids_zero_based")) |v| {
         if (v != .string) return refuse(why, "{s}: glp.layer_ids_zero_based is not a comma list of layer ids", .{label});
         var listed = std.mem.splitScalar(u8, v.string, ',');
@@ -136,10 +187,10 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, label: []const u8, why: []
             const id = std.mem.trim(u8, tok, " \t\r\n");
             if (id.len == 0) continue;
             const want = std.fmt.parseInt(u32, id, 10) catch return refuse(why, "{s}: glp.layer_ids_zero_based is not a comma list of layer ids", .{label});
-            if (n == rows.items.len or rows.items[n].layer != want) return refuse(why, "{s}: glp.layer_ids_zero_based disagrees with the direction tensors; re-export it", .{label});
+            if (n == layers.len or layers[n] != want) return refuse(why, "{s}: glp.layer_ids_zero_based disagrees with the direction tensors; re-export it", .{label});
             n += 1;
         }
-        if (n != rows.items.len) return refuse(why, "{s}: glp.layer_ids_zero_based disagrees with the direction tensors; re-export it", .{label});
+        if (n != layers.len) return refuse(why, "{s}: glp.layer_ids_zero_based disagrees with the direction tensors; re-export it", .{label});
     }
 
     const directions = try a.alloc(f32, rows.items.len * n_width);
@@ -157,6 +208,20 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, label: []const u8, why: []
         if (!nonzero) return refuse(why, "{s}: direction.{d} is zero", .{ label, r.layer });
         if (@abs(@sqrt(norm) - 1) > unit_tol) return refuse(why, "{s}: direction.{d} is not a unit vector (norm {d:.6}); alpha is never folded into a direction", .{ label, r.layer, @sqrt(norm) });
     }
+    if (rank > 1) {
+        for (0..n_layers) |li| {
+            const base = directions[li * rank * n_width ..];
+            for (0..rank) |a_i| {
+                const da = base[a_i * n_width ..][0..n_width];
+                for (a_i + 1..rank) |b_i| {
+                    const db = base[b_i * n_width ..][0..n_width];
+                    var dot: f64 = 0;
+                    for (da, db) |va, vb| dot += @as(f64, va) * vb;
+                    if (@abs(dot) > unit_tol) return refuse(why, "{s}: direction.{d} basis is not orthonormal (dot({d},{d}) = {d:.6})", .{ label, layers[li], a_i, b_i, dot });
+                }
+            }
+        }
+    }
     if (f.kv.get("glp.content_sha256")) |v| {
         var digest: [32]u8 = undefined;
         var h = std.crypto.hash.sha2.Sha256.init(.{});
@@ -165,16 +230,87 @@ pub fn parse(a: std.mem.Allocator, bytes: []const u8, label: []const u8, why: []
         if (v != .string or !std.mem.eql(u8, v.string, &std.fmt.bytesToHex(digest, .lower))) return refuse(why, "{s}: glp.content_sha256 does not match the direction tensors", .{label});
     }
 
-    const layers = try a.alloc(u32, rows.items.len);
-    errdefer a.free(layers);
-    for (layers, rows.items) |*l, r| l.* = r.layer;
+    const dir_scales: []const f32 = if (f.kv.get("glp.dir_scales")) |v| blk: {
+        if (v != .string) return refuse(why, "{s}: glp.dir_scales must be a comma-separated list of {d} numbers", .{ label, rank });
+        const out = try a.alloc(f32, rank);
+        errdefer a.free(out);
+        var tok_it = std.mem.splitScalar(u8, v.string, ',');
+        var j: usize = 0;
+        while (tok_it.next()) |raw| {
+            const tok = std.mem.trim(u8, raw, " \t\r\n");
+            if (tok.len == 0 or j >= rank) {
+                return refuse(why, "{s}: glp.dir_scales count does not match glp.rank {d}", .{ label, rank });
+            }
+            const val = std.fmt.parseFloat(f32, tok) catch {
+                return refuse(why, "{s}: glp.dir_scales has invalid number '{s}'", .{ label, clip(tok) });
+            };
+            if (!std.math.isFinite(val)) {
+                return refuse(why, "{s}: glp.dir_scales is not finite", .{label});
+            }
+            out[j] = val;
+            j += 1;
+        }
+        if (j != rank) {
+            return refuse(why, "{s}: glp.dir_scales has {d} entries, expected glp.rank {d}", .{ label, j, rank });
+        }
+        break :blk out;
+    } else &.{};
+    errdefer if (dir_scales.len > 0) a.free(dir_scales);
+
+    const layer_scales: []const f32 = if (f.kv.get("glp.layer_scales")) |v| blk: {
+        if (v != .string) return refuse(why, "{s}: glp.layer_scales must be a comma-separated list of L:m pairs", .{label});
+        const out = try a.alloc(f32, n_layers);
+        errdefer a.free(out);
+        @memset(out, 1.0);
+        const seen = try a.alloc(bool, n_layers);
+        defer a.free(seen);
+        @memset(seen, false);
+        var tok_it = std.mem.splitScalar(u8, v.string, ',');
+        while (tok_it.next()) |raw| {
+            const tok = std.mem.trim(u8, raw, " \t\r\n");
+            if (tok.len == 0) {
+                return refuse(why, "{s}: glp.layer_scales has an empty entry", .{label});
+            }
+            const colon = std.mem.indexOfScalar(u8, tok, ':') orelse {
+                return refuse(why, "{s}: glp.layer_scales entry '{s}' must be L:m", .{ label, clip(tok) });
+            };
+            const lid = std.fmt.parseInt(u32, std.mem.trim(u8, tok[0..colon], " \t"), 10) catch {
+                return refuse(why, "{s}: glp.layer_scales has invalid layer id in '{s}'", .{ label, clip(tok) });
+            };
+            const mul = std.fmt.parseFloat(f32, std.mem.trim(u8, tok[colon + 1 ..], " \t")) catch {
+                return refuse(why, "{s}: glp.layer_scales has invalid scale in '{s}'", .{ label, clip(tok) });
+            };
+            if (!std.math.isFinite(mul)) {
+                return refuse(why, "{s}: glp.layer_scales is not finite", .{label});
+            }
+            const li = std.sort.binarySearch(u32, layers, lid, struct {
+                fn cmp(want: u32, have: u32) std.math.Order {
+                    return std.math.order(want, have);
+                }
+            }.cmp) orelse {
+                return refuse(why, "{s}: glp.layer_scales names unsteered layer {d}", .{ label, lid });
+            };
+            if (seen[li]) {
+                return refuse(why, "{s}: glp.layer_scales lists layer {d} twice", .{ label, lid });
+            }
+            seen[li] = true;
+            out[li] = mul;
+        }
+        break :blk out;
+    } else &.{};
+    errdefer if (layer_scales.len > 0) a.free(layer_scales);
+
+    const dup_name = try a.dupe(u8, f.getString("general.name") orelse label);
     return .{
         .width = n_width,
         .layers = layers,
         .directions = directions,
         .alpha_default = alpha_default,
-        .name = try a.dupe(u8, f.getString("general.name") orelse label),
+        .name = dup_name,
         .hook = parsed_hook,
+        .rank = rank,
+        .dir_scales = dir_scales,
+        .layer_scales = layer_scales,
     };
 }
 
@@ -204,6 +340,17 @@ fn realMeta(f: *const gguf.File, key: []const u8, absent: f64) ?f64 {
         .int => |x| @floatFromInt(x),
         .float => |x| x,
         .string => |s| std.fmt.parseFloat(f64, s) catch null,
+        else => null,
+    };
+}
+
+fn boolMeta(f: *const gguf.File, key: []const u8) ?bool {
+    const v = f.kv.get(key) orelse return null;
+    return switch (v) {
+        .bool => |b| b,
+        .uint => |x| if (x == 1) true else if (x == 0) false else null,
+        .int => |x| if (x == 1) true else if (x == 0) false else null,
+        .string => |s| if (std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "1")) true else if (std.mem.eql(u8, s, "false") or std.mem.eql(u8, s, "0")) false else null,
         else => null,
     };
 }
@@ -339,9 +486,12 @@ pub fn launchNamespace(buf: []u8, model_dir: []const u8) ?[]const u8 {
     defer releaseVector(armed.vector);
     var h = std.hash.Wyhash.init(0x676c_705f_6e73);
     h.update(&.{@intFromEnum(armed.vector.hook)});
+    h.update(&std.mem.toBytes(armed.vector.rank));
     h.update(&std.mem.toBytes(armed.alpha));
     h.update(std.mem.sliceAsBytes(armed.vector.layers));
     h.update(std.mem.sliceAsBytes(armed.vector.directions));
+    h.update(std.mem.sliceAsBytes(armed.vector.dir_scales));
+    h.update(std.mem.sliceAsBytes(armed.vector.layer_scales));
     return std.fmt.bufPrint(buf, "glp-{x:0>16}", .{h.final()}) catch null;
 }
 
@@ -450,6 +600,7 @@ test "glp reader: each off-spec file is refused by name" {
         .{ .says = "glp.spec_version", .kvs = try with(a, try with(a, good, "glp.hook_point", .{ .str = hook_hc_fold }), "glp.spec_version", .{ .uint = 2 }) },
         .{ .says = "glp.spec_version", .kvs = try without(a, try with(a, good, "glp.hook_point", .{ .str = hook_hc_fold }), "glp.spec_version") },
         .{ .says = "direction.0", .kvs = try with(a, try with(a, plain, "glp.hook_point", .{ .str = hook_hc_fold }), "glp.spec_version", .{ .uint = 3 }), .dirs = &.{ .{ .name = "direction.0", .data = &d1 }, good_dirs[0] } },
+        .{ .says = "glp.rank", .kvs = try with(a, good, "glp.rank", .{ .uint = 0 }) },
         .{ .says = "glp.rank", .kvs = try with(a, good, "glp.rank", .{ .uint = 2 }) },
         .{ .says = "glp.dir_scales", .kvs = try with(a, good, "glp.dir_scales", .{ .str = "1" }) },
         .{ .says = "glp.layer_scales", .kvs = try with(a, good, "glp.layer_scales", .{ .str = "1:0.5" }) },
@@ -475,6 +626,73 @@ test "glp reader: each off-spec file is refused by name" {
         const meta = if (c.kvs.len > 0) c.kvs else if (c.dirs.len == good_dirs.len) good else plain;
         const bytes = c.raw orelse try glp_file.bytes(a, meta, c.dirs, c.version);
         try testing.expectError(error.GlpRefused, parse(a, bytes, "v.gguf", &why_buf));
+        const msg = std.mem.sliceTo(&why_buf, 0);
+        if (std.mem.indexOf(u8, msg, c.says) == null) {
+            std.debug.print("wanted '{s}' in: {s}\n", .{ c.says, msg });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "glp reader: rank-k orthonormal basis with dir_scales and layer_scales parses and gates off-spec rank-k files" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Rank 3 orthonormal basis at layers 10 and 12 (shuffled tensor order, matching nemochonk-read-rank3-v3.gguf).
+    const b0 = [_]f32{ 1, 0, 0, 0 };
+    const b1 = [_]f32{ 0, 1, 0, 0 };
+    const b2 = [_]f32{ 0, 0, 0.6, 0.8 };
+    const rank3_dirs = [_]Dir{
+        .{ .name = "direction.10", .data = &b0 },
+        .{ .name = "direction.10.1", .data = &b1 },
+        .{ .name = "direction.10.2", .data = &b2 },
+        .{ .name = "direction.12", .data = &b2 },
+        .{ .name = "direction.12.1", .data = &b0 },
+        .{ .name = "direction.12.2", .data = &b1 },
+    };
+    const rank3_kvs = [_]Kv{
+        .{ .key = "general.name", .value = .{ .str = "rank3-test" } },
+        .{ .key = "glp.spec_version", .value = .{ .uint = 3 } },
+        .{ .key = "glp.mode", .value = .{ .str = "project" } },
+        .{ .key = "glp.alpha_default", .value = .{ .float = 1.0 } },
+        .{ .key = "glp.rank", .value = .{ .uint = 3 } },
+        .{ .key = "glp.orthonormal", .value = .{ .boolean = true } },
+        .{ .key = "glp.dir_scales", .value = .{ .str = "1, 0.5, 2" } },
+        .{ .key = "glp.layer_scales", .value = .{ .str = "12:0.25" } },
+        .{ .key = "glp.hook_point", .value = .{ .str = hook } },
+        .{ .key = "glp.layer_ids_zero_based", .value = .{ .str = "10,12" } },
+        .{ .key = "glp.content_sha256", .value = .{ .str = &try glp_file.contentHash(&rank3_dirs) } },
+    };
+    const shuffled = [_]Dir{ rank3_dirs[4], rank3_dirs[2], rank3_dirs[0], rank3_dirs[5], rank3_dirs[1], rank3_dirs[3] };
+    const v = try parse(a, try glp_file.bytes(a, &rank3_kvs, &shuffled, 3), "r3.gguf", &why_buf);
+    try testing.expectEqual(@as(u32, 3), v.rank);
+    try testing.expectEqual(@as(usize, 4), v.width);
+    try testing.expectEqualSlices(u32, &.{ 10, 12 }, v.layers);
+    try testing.expectEqualSlices(f32, &(b0 ++ b1 ++ b2), v.basis(0));
+    try testing.expectEqualSlices(f32, &(b2 ++ b0 ++ b1), v.basis(1));
+    try testing.expectEqualSlices(f32, &.{ 1.0, 0.5, 2.0 }, v.dir_scales);
+    try testing.expectEqualSlices(f32, &.{ 1.0, 0.25 }, v.layer_scales);
+
+    // Off-spec rank-k refusals: missing/false orthonormal, non-orthogonal basis, missing basis element, bad scales.
+    const bad_ortho_dirs = [_]Dir{
+        .{ .name = "direction.10", .data = &b0 },
+        .{ .name = "direction.10.1", .data = &[_]f32{ 0.1, @sqrt(0.99), 0, 0 } },
+        .{ .name = "direction.10.2", .data = &b2 },
+    };
+    const bad_cases = [_]struct { says: []const u8, kvs: []const Kv, dirs: []const Dir }{
+        .{ .says = "glp.orthonormal", .kvs = try without(a, &rank3_kvs, "glp.orthonormal"), .dirs = &rank3_dirs },
+        .{ .says = "glp.orthonormal", .kvs = try with(a, &rank3_kvs, "glp.orthonormal", .{ .boolean = false }), .dirs = &rank3_dirs },
+        .{ .says = "not orthonormal", .kvs = try without(a, try without(a, &rank3_kvs, "glp.layer_ids_zero_based"), "glp.content_sha256"), .dirs = &bad_ortho_dirs },
+        .{ .says = "missing direction index", .kvs = try without(a, try without(a, &rank3_kvs, "glp.layer_ids_zero_based"), "glp.content_sha256"), .dirs = &.{ rank3_dirs[0], rank3_dirs[2], rank3_dirs[3], rank3_dirs[4], rank3_dirs[5], .{ .name = "direction.14", .data = &b0 } } },
+        .{ .says = "not a multiple of glp.rank", .kvs = try without(a, try without(a, &rank3_kvs, "glp.layer_ids_zero_based"), "glp.content_sha256"), .dirs = &.{ rank3_dirs[0], rank3_dirs[1], rank3_dirs[3], rank3_dirs[4], rank3_dirs[5] } },
+        .{ .says = "direction 0", .kvs = &rank3_kvs, .dirs = &.{ rank3_dirs[0], .{ .name = "direction.10.0", .data = &b1 } } },
+        .{ .says = "glp.dir_scales", .kvs = try with(a, &rank3_kvs, "glp.dir_scales", .{ .str = "1,2" }), .dirs = &rank3_dirs },
+        .{ .says = "glp.layer_scales", .kvs = try with(a, &rank3_kvs, "glp.layer_scales", .{ .str = "99:1.0" }), .dirs = &rank3_dirs },
+    };
+    for (bad_cases) |c| {
+        // testing.allocator: a refusal frees what it allocated, and only once.
+        try testing.expectError(error.GlpRefused, parse(testing.allocator, try glp_file.bytes(a, c.kvs, c.dirs, 3), "bad.gguf", &why_buf));
         const msg = std.mem.sliceTo(&why_buf, 0);
         if (std.mem.indexOf(u8, msg, c.says) == null) {
             std.debug.print("wanted '{s}' in: {s}\n", .{ c.says, msg });

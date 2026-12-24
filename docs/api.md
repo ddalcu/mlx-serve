@@ -57,15 +57,17 @@ A profile is a directory: `manifest.json` (`"format": "mlx-serve-ablation"`, `"v
 ### GLP control vector
 
 `--glp <file>` arms a GLP control vector (the
-[GLP spec](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md)): a GGUF v3 file of per-layer unit
-directions, `direction.N` for layer `N`, applied in project mode. A request whose `model` is `<id>+glp` (or
-`<alias>+glp`; `GET /v1/models` lists the row) runs as `h <- h - alpha (h . d) d` at each steered layer; the plain id
-stays the stock model, so any client switches by model name. A `+glp` request for a model with no vector is a 400.
-Steered requests decode alone; DeepSeek-V4.1 keeps a prefix cache of their own, `qwen4_exp` reuses none for them.
-`--glp-alpha` overrides the file's `glp.alpha_default`; `0` is the stock model, bit for bit. Served on `qwen4_exp`
-packs (Qwen3.8-Flash-Next, Qwen4, Qwen4-MoE) at `residual_stream_post_layer`, a direction `hc_count x hidden_size`
-wide (the concatenated hyper-connection streams), and on DeepSeek-V4.1 at `hc_fold_pre_engram` (GLP v3), a direction
-`hidden_size` wide; it needs `--model`. `GET /props` reports what is armed: `"glp": {"name", "layers", "first_layer", "last_layer", "alpha"}`.
+[GLP spec](https://github.com/msuiche/weightless/blob/main/docs/spec/GLP.md)): a GGUF v3 file of per-layer orthonormal
+directions (`direction.N`, plus `direction.N.j` for rank-k bases with `glp.orthonormal = true`, optional
+`glp.dir_scales` and `glp.layer_scales`), applied in project mode. A request whose `model` is `<id>+glp` (or
+`<alias>+glp`; `GET /v1/models` lists the row) runs as `h <- h - sum_j alpha_j (h . d_j) d_j` at each steered layer;
+the plain id stays the stock model, so any client switches by model name. A `+glp` request for a model with no vector is
+a 400. Steered requests decode alone; DeepSeek-V4.1 and NemoChonk keep a prefix cache of their own, `qwen4_exp` reuses
+none for them. `--glp-alpha` overrides the file's `glp.alpha_default`; `0` is the stock model, bit for bit. Served on
+`qwen4_exp` packs (Qwen3.8-Flash-Next, Qwen4, Qwen4-MoE) at `residual_stream_post_layer` (`hc_count x hidden_size`
+wide), on DeepSeek-V4.1 at `hc_fold_pre_engram` (`hidden_size` wide), and on NemoChonk (`mistral_large5`, `nemochonk`)
+at `residual_stream_post_layer` (post-write learned wide-residual readouts before RMSNorm, `hidden_size` wide); it
+needs `--model`. `GET /props` reports what is armed: `"glp": {"name", "layers", "first_layer", "last_layer", "rank", "alpha"}`.
 
 A model can keep a vector in `~/.mlx-serve/model-settings.json`, keyed by its pack path:
 `"glp": {"path": "/vectors/qwen.gguf", "alpha": 1.0}` (`alpha` optional, the file's own by default). The app's Model

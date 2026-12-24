@@ -680,6 +680,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
             .images = c.vision != null,
             .tensor_media = c.vision != null,
             .prompt_last_row = true,
+            .glp = true,
         },
         .placeholder_ids = .{
             .image = if (c.vision) |v| v.image_token_id else 0,

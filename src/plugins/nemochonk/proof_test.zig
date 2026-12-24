@@ -3472,3 +3472,143 @@ test "nemochonk capture_layers: returns post-block wide-residual readouts across
         _ = mlx.mlx_array_free(.{ .ctx = c.ctx });
     }
 }
+
+test "nemochonk glp: alpha 0 and plain requests equal stock bit for bit; +glp steers rank-3 post-write readouts without altering hyperstreams" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const glp_stack = @import("../../sdk/weights/glp.zig");
+    const glp_file = @import("../../sdk/testing/glp_file.zig");
+    const wide = @import("wide_residual.zig");
+
+    var pack = try conformance.Pack(plugin_mod).open(a);
+    defer pack.close();
+    const m: *plugin_mod.Model = @ptrCast(@alignCast(pack.model));
+    const h: usize = m.cfg.hidden_size;
+    const n_blocks = m.cfg.num_blocks;
+    try testing.expectEqual(@as(u32, 2), n_blocks);
+
+    // Build a rank-3 orthonormal basis steering both blocks (0 -> block 1 attn + shortcut_read, 1 -> final_read)
+    // and parse it through the real GGUF reader (`glp_stack.parse`).
+    var b_raw: [2 * 3 * 64]f32 = @splat(0);
+    for (0..2) |li| {
+        for (0..3) |r_i| {
+            const dst = b_raw[(li * 3 + r_i) * h ..][0..h];
+            dst[r_i] = 0.6;
+            dst[r_i + 3] = 0.8;
+        }
+    }
+    const g_dirs = [_]glp_file.Dir{
+        .{ .name = "direction.0", .data = b_raw[0..h] },
+        .{ .name = "direction.0.1", .data = b_raw[h .. 2 * h] },
+        .{ .name = "direction.0.2", .data = b_raw[2 * h .. 3 * h] },
+        .{ .name = "direction.1", .data = b_raw[3 * h .. 4 * h] },
+        .{ .name = "direction.1.1", .data = b_raw[4 * h .. 5 * h] },
+        .{ .name = "direction.1.2", .data = b_raw[5 * h .. 6 * h] },
+    };
+    const kvs = [_]glp_file.Kv{
+        .{ .key = "general.name", .value = .{ .str = "nemochonk-rank3-test" } },
+        .{ .key = "glp.spec_version", .value = .{ .uint = 3 } },
+        .{ .key = "glp.mode", .value = .{ .str = "project" } },
+        .{ .key = "glp.alpha_default", .value = .{ .float = 1.5 } },
+        .{ .key = "glp.rank", .value = .{ .uint = 3 } },
+        .{ .key = "glp.orthonormal", .value = .{ .boolean = true } },
+        .{ .key = "glp.dir_scales", .value = .{ .str = "1,0.5,2" } },
+        .{ .key = "glp.layer_scales", .value = .{ .str = "1:0.5" } },
+        .{ .key = "glp.hook_point", .value = .{ .str = glp_stack.hook } },
+        .{ .key = "glp.layer_ids_zero_based", .value = .{ .str = "0,1" } },
+        .{ .key = "glp.content_sha256", .value = .{ .str = &try glp_file.contentHash(&g_dirs) } },
+    };
+    var why: [512]u8 = undefined;
+    var vec = try glp_stack.parse(a, try glp_file.bytes(a, &kvs, &g_dirs, 3), "nemo-r3.gguf", &why);
+    defer vec.deinit(a);
+
+    // Incompatible vectors are refused by name.
+    var bad_w = vec;
+    bad_w.width = h * 3;
+    try testing.expectError(error.GlpWidth, plugin_mod.glp_mod.validate(&m.cfg, .{ .vector = &bad_w, .alpha = 1 }));
+    var bad_h = vec;
+    bad_h.hook = .hc_fold_pre_engram;
+    try testing.expectError(error.GlpHook, plugin_mod.glp_mod.validate(&m.cfg, .{ .vector = &bad_h, .alpha = 1 }));
+    const over_layers = [_]u32{ 0, n_blocks };
+    var bad_l = vec;
+    bad_l.layers = &over_layers;
+    try testing.expectError(error.GlpLayerRange, plugin_mod.glp_mod.validate(&m.cfg, .{ .vector = &bad_l, .alpha = 1 }));
+
+    const toks = [_]u32{ 3, 17, 5, 42 };
+    const runFwd = struct {
+        fn call(a_in: std.mem.Allocator, mdl: *plugin_mod.Model, slot: u32, glp_flag: bool) ![]f32 {
+            var c = try test_cache.TestCache.init(a_in, mdl.cfg.num_blocks);
+            defer c.deinit();
+            var out: abi.ForwardOut = .{};
+            const v = plugin_mod.table.forward(mdl, &.{
+                .mode = .prefill,
+                .logits = .all_rows,
+                .rows = toks.len,
+                .tokens = .of(&toks),
+                .slots = .of(&.{slot}),
+                .positions = .of(&.{0}),
+                .caches = .of(&.{c.handle()}),
+                .cache_ops = &test_cache.ops,
+                .glp = glp_flag,
+            }, &out);
+            try testing.expect(v.isOk());
+            return conformance.consumeF32(a_in, out.logits);
+        }
+    }.call;
+
+    const stock_logits = try runFwd(a, m, 1, false);
+
+    // Alpha 0: +glp forward is bit-identical to stock.
+    m.glp = try plugin_mod.glp_mod.initArmed(std.heap.c_allocator, &m.cfg, .{ .vector = &vec, .alpha = 0 });
+    const zero_logits = try runFwd(a, m, 2, true);
+    try testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(stock_logits)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(zero_logits)));
+    m.glp.?.deinit();
+    m.glp = null;
+
+    // Non-zero alpha: plain request stays bit-identical to stock, +glp steers logits, and block 0's hyperstream
+    // stays untouched while final_read's pre-norm readout loses the steered basis components.
+    m.glp = try plugin_mod.glp_mod.initArmed(std.heap.c_allocator, &m.cfg, .{ .vector = &vec, .alpha = vec.alpha_default });
+    const plain_logits = try runFwd(a, m, 3, false);
+    try testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(stock_logits)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(plain_logits)));
+
+    const steered_logits = try runFwd(a, m, 4, true);
+    var max_diff: f32 = 0;
+    for (stock_logits, steered_logits) |s, g| max_diff = @max(max_diff, @abs(s - g));
+    try testing.expect(max_diff > 1e-2);
+
+    // Trace block 0 hyperstream on stock vs +glp: block 0's input and hyperstream buffer are unsteered.
+    var sc = Scope.init(a, m.s);
+    defer sc.deinit();
+    const ids_arr = try sc.keep(mlx.mlx_array_new_data(&toks, &[_]c_int{ 1, toks.len }, 2, .uint32));
+    var c_s = try test_cache.TestCache.init(a, n_blocks);
+    defer c_s.deinit();
+    var s_streams = [_]Array{ .{}, .{} };
+    var tr_s: plugin_mod.DebugTrace = .{ .streams = &s_streams };
+    m.glp_on = false;
+    _ = try plugin_mod.forwardRows(&sc, m, ids_arr, &test_cache.ops, &.{c_s.handle()}, &.{0}, 0, .{}, 0, false, .{}, &tr_s);
+
+    var c_g = try test_cache.TestCache.init(a, n_blocks);
+    defer c_g.deinit();
+    var g_streams = [_]Array{ .{}, .{} };
+    var tr_g: plugin_mod.DebugTrace = .{ .streams = &g_streams };
+    m.glp_on = true;
+    defer m.glp_on = false;
+    const final_g = try plugin_mod.forwardRows(&sc, m, ids_arr, &test_cache.ops, &.{c_g.handle()}, &.{0}, 0, .{}, 0, false, .{}, &tr_g);
+
+    const s0 = try conformance.consumeF32(a, .{ .ctx = s_streams[0].ctx });
+    const g0 = try conformance.consumeF32(a, .{ .ctx = g_streams[0].ctx });
+    try testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(s0)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(g0)));
+
+    // Verify block 1's final readout matches readMix -> projectOutBasis -> rmsNorm against stock r_streams[1].
+    // (Note: r_streams[1] differs between stock and steered because block 1's inputs were steered by direction.0,
+    // so verify final_g matches readMix(g_streams[1]) -> projectOutBasis(layer 1) -> rmsNorm(final_norm)!)
+    const g_mix = try wide.readMix(&sc, g_streams[1], &m.w.final_read, mlx.mlx_array_dtype(m.w.final_norm));
+    defer _ = mlx.mlx_array_free(g_streams[1]);
+    defer _ = mlx.mlx_array_free(s_streams[1]);
+    const g_proj = try sc.keep(try m.glp.?.at(1).?.project(g_mix, 3, m.s));
+    const want_final = try sc.rms(g_proj, m.w.final_norm, m.cfg.rms_norm_eps);
+    const got_f = try conformance.consumeF32(a, .{ .ctx = sc.out(final_g).ctx });
+    const want_f = try conformance.consumeF32(a, .{ .ctx = sc.out(want_final).ctx });
+    try testing.expectEqualSlices(u32, std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(want_f)), std.mem.bytesAsSlice(u32, std.mem.sliceAsBytes(got_f)));
+}
