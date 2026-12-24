@@ -1174,6 +1174,7 @@ test {
     _ = @import("served.zig");
     _ = @import("proof_mtp.zig");
     _ = @import("proof_native.zig");
+    _ = @import("proof_nemochonk_verify.zig");
     _ = @import("proof_settle.zig");
     _ = @import("mlx_lm_configs_test.zig");
     _ = @import("media.zig");

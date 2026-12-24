@@ -3258,9 +3258,21 @@ const HostRanks = struct {
             for (held, 1..) |v, i| self.answer += v * @as(f32, @floatFromInt(i % 7));
             const slot: *cache_ops.Slot = @ptrCast(@alignCast(at.?));
             if (slot.ssm.len == 0) return;
-            const old = cache_ops.ops.state(at, 0, .ssm);
-            var state: f32 = if (old.ctx == null) 0 else mlx.mlx_array_data_float32(.{ .ctx = old.ctx }).?[0];
-            for (rows[0..f.rows]) |v| state += v;
+            const old: mlx.mlx_array = .{ .ctx = cache_ops.ops.state(at, 0, .ssm).ctx };
+            if (old.ctx != null) try mlx.check(mlx.mlx_array_eval(old));
+            var state: f32 = if (old.ctx == null) 0 else mlx.mlx_array_data_float32(old).?[0];
+            for (rows[0..f.rows]) |*v| {
+                state += v.*;
+                v.* = state;
+            }
+            if (f.mode == .verify) {
+                const seq = mlx.mlx_array_new_data(&rows, &.{ @intCast(f.rows), 1, 1, 1, 1 }, 5, .float32);
+                defer _ = mlx.mlx_array_free(seq);
+                if (!cache_ops.ops.set_state(at, 0, .state_seq, .{ .ctx = seq.ctx }).isOk()) return error.State;
+                const window = mlx.mlx_array_new_data(&rows, &.{ 1, @intCast(f.rows + 1), 1 }, 3, .float32);
+                defer _ = mlx.mlx_array_free(window);
+                if (!cache_ops.ops.set_state(at, 0, .conv_input, .{ .ctx = window.ctx }).isOk()) return error.State;
+            }
             const next = mlx.mlx_array_new_data(&state, &.{1}, 1, .float32);
             defer _ = mlx.mlx_array_free(next);
             if (!cache_ops.ops.set_state(at, 0, .ssm, .{ .ctx = next.ctx }).isOk()) return error.State;
@@ -3320,9 +3332,21 @@ const HostRanks = struct {
     }
     fn step(h: *HostRanks, pos: usize, tokens: []const u32) !void {
         const id = h.slot.ctx.plugin_slot;
+        const reads = pos < h.r.prompt.len;
         var at = slotFor(&h.r.xs[0], &h.slot.ctx);
         var out: abi.ForwardOut = .{};
-        try callTensor(&h.r.bounds[0], &h.r.peer, &.{ .mode = if (tokens.len > 1) .prefill else .decode, .prefill = tokens.len > 1, .logits = .last_row, .rows = @intCast(tokens.len), .tokens = .of(tokens), .slots = .of(&.{id}), .positions = .of(&.{@as(u32, @intCast(pos))}), .caches = .of(&.{at.handle()}), .cache_ops = &cache_ops.ops }, &out, &.{});
+        try callTensor(&h.r.bounds[0], &h.r.peer, &.{ .mode = if (tokens.len == 1) .decode else if (reads) .prefill else .verify, .prefill = tokens.len > 1 and reads, .logits = .last_row, .rows = @intCast(tokens.len), .tokens = .of(tokens), .slots = .of(&.{id}), .positions = .of(&.{@as(u32, @intCast(pos))}), .caches = .of(&.{at.handle()}), .cache_ops = &cache_ops.ops }, &out, &.{});
+    }
+    /// The token at `pos`, or with it two drafts that both miss. The workers go back at their next step.
+    fn reply(h: *HostRanks, pos: usize, token: u32, drafts: bool) !void {
+        if (!drafts) return h.step(pos, &.{token});
+        const s = mlx.gpuStream();
+        try h.step(pos, &.{ token, 40, 41 });
+        try h.slot.cache.truncate(pos + 1, s);
+        h.kv = h.slot.cache;
+        if (!h.recurrent) return;
+        try entry_mod.ssmRollbackFromCapture(&h.ssm[0], 0, 3, s);
+        entry_mod.ssmFreeSpecCapture(&h.ssm[0]);
     }
     fn answers(h: *const HostRanks) [3]f32 {
         return .{ h.models[0].answer, h.models[1].answer, h.models[2].answer };
@@ -3423,24 +3447,30 @@ test "tensor prefix cuts a host model's saved prompt to what another one shares,
 
 test "tensor prefix lets a host model's one live request step back over drafts that missed" {
     const t = std.testing;
-    const prompt = [_]u32{ 5, 9, 2, 14 };
-    var answers: [2][3]f32 = undefined;
-    for (&answers, [_]bool{ false, true }) |*answer, drafts| {
-        var h: HostRanks = .{ .recurrent = false };
-        try h.init(0);
-        defer h.deinit();
-        var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 2);
-        defer hc.deinit();
-        _ = try h.read(&prompt, &hc);
-        if (drafts) {
-            try h.step(4, &.{ 6, 40, 41 });
-            try h.kv.truncate(5, mlx.gpuStream());
-        } else try h.step(4, &.{6});
-        try h.step(5, &.{7});
-        answer.* = h.answers();
-        settle.release(&h.r.xs[0], &h.slot.ctx);
+    var prompt: [50]u32 = undefined;
+    for (&prompt, 0..) |*id, i| id.* = @intCast(3 + i * 5 % 97);
+    for ([_]bool{ false, true }) |recurrent| {
+        var answers: [2][2][3]f32 = undefined;
+        for (&answers, [_]bool{ false, true }) |*answer, drafts| {
+            var h: HostRanks = .{ .recurrent = recurrent };
+            try h.init(0);
+            defer h.deinit();
+            var hc = PrefixRanks.prefix_cache.HotPrefixCache.init(t.allocator, 2);
+            defer hc.deinit();
+            _ = try h.read(&prompt, &hc);
+            try h.reply(50, 6, drafts);
+            try h.step(51, &.{7});
+            answer[0] = h.answers();
+            // The reply ends on a miss: the workers are past rank zero when the prompt is saved, and the next turn starts.
+            try h.reply(52, 8, drafts);
+            try t.expect(try h.r.commit(&h.slot));
+            settle.release(&h.r.xs[0], &h.slot.ctx);
+            try t.expectEqual(prompt.len - 31, try h.read(&prompt, &hc));
+            answer[1] = h.answers();
+            settle.release(&h.r.xs[0], &h.slot.ctx);
+        }
+        try t.expectEqual(answers[0], answers[1]);
     }
-    try t.expectEqual(answers[0], answers[1]);
 }
 
 test "tensor prefix bypass resets a restored prompt on every rank without capture" {
