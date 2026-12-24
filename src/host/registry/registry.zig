@@ -1362,6 +1362,19 @@ pub const ModelRegistry = struct {
         return @max(v.bytes_resident, v.bytes_live) +| mlx_engine.api().hot_cache_bytes(v);
     }
 
+    /// MLX bytes reserved for the loaded models beside `job`. A lazy load's own measure can miss most of its weights.
+    pub fn bytesBeside(self: *ModelRegistry, io: std.Io, job: *const LoadedModel) u64 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        var bytes: u64 = 0;
+        var it = self.entries.valueIterator();
+        while (it.next()) |e| {
+            if (e.* == job or e.*.servesGguf()) continue;
+            if (e.*.state == .ready or e.*.state == .evicting) bytes +|= liveBytesFreed(e.*);
+        }
+        return bytes;
+    }
+
     /// Idle models a load needing `need` bytes of RAM unloads with `room` free, oldest first: as few
     /// as make it fit, none when it already fits or when even all of them cannot. Marks each
     /// `.evicting` into `out`. Engines serving mmapped files (llama.cpp) are skipped: their
