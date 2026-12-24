@@ -74,7 +74,9 @@ pub fn quantizeHeads(g: *Graph, at: Array, gate: ?Array, lo: c_int, hi: c_int) !
     const l, const k = .{ hi - lo, sh[1] * 128 };
     const blocks = @divTrunc(@as(i64, l) * @divExact(k, 32) + 255, 256) * 256;
     if (blocks > std.math.maxInt(c_int)) return null;
-    const o = try cuda.launchGraph(g, quantize_kernel, .{ at, try g.fromSlice(i32, &.{ lo, hi }, &.{2}), gate orelse at }, .{
+    // Without a gate the slot takes a value of its own: `at` bound twice costs 7 ms a FLUX.2 step on an RTX 5060 Ti.
+    const t = gate orelse try g.zeros(&.{1}, .bfloat16);
+    const o = try cuda.launchGraph(g, quantize_kernel, .{ at, try g.fromSlice(i32, &.{ lo, hi }, &.{2}), t }, .{
         .{ .shape = &.{ l, k }, .dtype = .uint8 }, .{ .shape = &.{ l, @divExact(k, 32) }, .dtype = .uint8 },
     }, .{ @intCast(blocks), 1, 1 }, .{ 256, 1, 1 }, &.{ .{ "K_", k }, .{ "GATED_", @intFromBool(gate != null) } }, "[w8a8] FP8 rows engaged: K={d}\n", .{k});
     return .{ .q = o[0], .scales = o[1] };
