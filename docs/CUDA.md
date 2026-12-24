@@ -224,6 +224,13 @@ Cause: MLX writes its own JIT kernels to the disk kernel cache but never a `cuda
 Fix: `mlx-cuda-custom-kernel-disk-cache.patch` writes them to the cache (the module name hashes the generated source; the directory is keyed by the MLX stamp), and the hc read takes its row count from the input's shape. A second start: warmup 1.3 s, verify warmup 1.6 s, healthy after 58 s.
 Guard: `a custom CUDA kernel is written to MLX's kernel cache, so the next process loads it instead of compiling it`.
 
+### Every new prompt length compiled another SwiGLU kernel
+
+Defect: on a GB10 the first request of each prompt length took 0.7 s (a 530-token decision) to 1.5 s (a 35B chat model) longer than the next one.
+Cause: `swiglu.cu` took its element count as a template argument, so NVRTC compiled one module per token count.
+Fix: the last block reads the count from the input's shape, as `swiglu_joined.cu` does.
+Guard: `tests/test_cuda_swiglu.sh` (many counts, one module per dtype).
+
 ### Every weight on a DGX Spark read at two thirds of the bandwidth
 
 Defect: Flash Next FP4 decoded at 14 tok/s on a GB10; its `lm_head` gemv took 7.8 ms in the model and 5.3 ms in a microbench of the same shape.
