@@ -2994,6 +2994,8 @@
 "Let requests from other devices or with an API key use the record too; leave off on shared Macs so other clients can't tell by speed whether text was seen before." = "允许来自其他设备或携带 API 密钥的请求也使用该记录；在多人共用的 Mac 上请保持关闭，以免其他客户端通过响应速度推测某段文本是否出现过。";
 "Batched decode" = "批量解码";
 "Generate replies for simultaneous requests together; turn off to answer one at a time for deterministic greedy output and full single-request speculative speed." = "同时处理并发请求的回复生成；关闭后将逐个响应请求，以获得确定性的贪心输出和完整的单请求投机解码速度。";
+"Decode share during prefill" = "预填充期间的解码占比";
+"Share of wall time (0–90%, default 25%) kept for active replies while another request reads a long prompt. Off (0%) disables narrower prefill chunks and mid-prefill admission of small requests." = "当其他请求正在读取长提示词时，为正在生成的回复保留的时间占比（0–90%，默认 25%）。关闭（0%）会停用更窄的预填充块以及预填充期间对短请求的接纳。";
 "Phonon (English)" = "Phonon（英语）";
 "Preparing voice…" = "正在准备语音…";
 "Additional voices download on first use (~250 KB each)." = "其他语音会在首次使用时下载（每个约 250 KB）。";

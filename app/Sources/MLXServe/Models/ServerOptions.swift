@@ -188,6 +188,11 @@ struct ServerOptions: Codable, Equatable {
     static let concurrentRequestRange = 1...64
     /// `--no-batched-decode` when false: decode one request at a time per model.
     var batchedDecode: Bool = true
+    /// `--prefill-decode-share`: wall-time percentage (0..90, default 25 = 0.25) decoding streams keep during another request's prefill; 0 disables interleaving.
+    var prefillDecodeShare: Int = defaultPrefillDecodeShare
+    static let defaultPrefillDecodeShare = 25
+    static let prefillDecodeShareRange = 0...90
+    static let prefillDecodeShareStep = 5
     /// KV-cache quantization scheme. `off` = dense bf16. `int4` / `int8` apply
     /// affine quant.
     var kvQuant: KVQuant = .off
@@ -605,6 +610,7 @@ struct ServerOptions: Codable, Equatable {
         aneSlots == other.aneSlots &&
         maxConcurrent == other.maxConcurrent &&
         batchedDecode == other.batchedDecode &&
+        prefillDecodeShare == other.prefillDecodeShare &&
         kvQuant == other.kvQuant &&
         hotPrefixCacheEnabled == other.hotPrefixCacheEnabled &&
         prefixCacheEntries == other.prefixCacheEntries &&
@@ -831,6 +837,10 @@ struct ServerOptions: Codable, Equatable {
         if !batchedDecode {
             args += ["--no-batched-decode"]
         }
+        let clampedDecodeShare = min(max(prefillDecodeShare, Self.prefillDecodeShareRange.lowerBound), Self.prefillDecodeShareRange.upperBound)
+        if clampedDecodeShare != Self.defaultPrefillDecodeShare {
+            args += ["--prefill-decode-share", String(format: "%.2f", Double(clampedDecodeShare) / 100.0)]
+        }
         if kvQuant != .off {
             args += ["--kv-quant", kvQuant.cliValue]
         }
@@ -1052,6 +1062,9 @@ extension ServerOptions {
         if let v = try c.decodeIfPresent(Int.self, forKey: .aneSlots) { aneSlots = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .maxConcurrent) { maxConcurrent = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .batchedDecode) { batchedDecode = v }
+        if let v = try c.decodeIfPresent(Int.self, forKey: .prefillDecodeShare) {
+            prefillDecodeShare = min(max(v, Self.prefillDecodeShareRange.lowerBound), Self.prefillDecodeShareRange.upperBound)
+        }
         if let v = try c.decodeIfPresent(KVQuant.self, forKey: .kvQuant) { kvQuant = v }
         let storedPrefixEntries = try c.decodeIfPresent(Int.self, forKey: .prefixCacheEntries)
         if let v = try c.decodeIfPresent(Bool.self, forKey: .hotPrefixCacheEnabled) {
@@ -1345,6 +1358,10 @@ extension ServerOptions {
         "batchedDecode": .init(
             title: "Batched decode",
             explainer: "Generate replies for simultaneous requests together; turn off to answer one at a time for deterministic greedy output and full single-request speculative speed.",
+            needsRestart: true),
+        "prefillDecodeShare": .init(
+            title: "Decode share during prefill",
+            explainer: "Share of wall time (0–90%, default 25%) kept for active replies while another request reads a long prompt. Off (0%) disables narrower prefill chunks and mid-prefill admission of small requests.",
             needsRestart: true),
         "decodeAttnQuant": .init(
             title: "Fast decode for bf16-attention models (recommended)",

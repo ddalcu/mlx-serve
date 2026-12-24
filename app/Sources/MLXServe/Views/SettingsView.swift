@@ -2709,6 +2709,24 @@ private struct PerformanceSectionContent: View {
                     .toggleStyle(.switch).font(.app(.body))
             }
         }
+        if let m = meta["prefillDecodeShare"] {
+            SettingsRow(
+                title: m.title,
+                explainer: m.explainer,
+                isDirty: dirty.dirty(\.prefillDecodeShare)
+            ) {
+                Stepper(
+                    value: opts.prefillDecodeShare,
+                    in: ServerOptions.prefillDecodeShareRange,
+                    step: ServerOptions.prefillDecodeShareStep
+                ) {
+                    Text(appState.serverOptions.prefillDecodeShare == 0
+                        ? L10n.text("Off")
+                        : "\(appState.serverOptions.prefillDecodeShare)%")
+                        .font(.app(.body).monospacedDigit())
+                }
+            }
+        }
         if let m = meta["decodeAttnQuant"] {
             SettingsRow(
                 title: m.title,
