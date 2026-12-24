@@ -1294,6 +1294,7 @@ test "gatherQsa256: a last-axis slice with an unaligned base declines and reads 
     try std.testing.expect(try attn256MaxDiff(arm, ref, s) < 0.005);
 
     // An aligned twin keeps the stock (non-NAX) fast path.
+    if (!mlx.metalKernelsAvailable()) return;
     const k_al = try attn256SliceLastDim(k_pad, 0, s);
     defer _ = mlx.mlx_array_free(k_al);
     const v_al = try attn256SliceLastDim(v_pad, 0, s);
@@ -1663,7 +1664,7 @@ test "gatherQsa256 NAX: latch is consulted before NAX kernel construction" {
     try std.testing.expect(qsaNaxProbeFailed());
     try std.testing.expect(!qsaNaxEnabled());
     const builds = qsaNaxKernelBuilds();
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return;
     const s = mlx.gpuStream();
     transformer.qsa_gather_override = true;
     defer transformer.qsa_gather_override = null;
@@ -1747,7 +1748,7 @@ test "gatherQsa256: stock then NAX each fire one engaged line" {
 }
 
 test "gatherQsa256: block-gathered QSA parity vs composed 'array' SDPA over the expanded mask (gqa 12, sentinel rows, 16/32 key tiles)" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     transformer.qsa_gather_override = true;
     defer transformer.qsa_gather_override = null;
@@ -1803,7 +1804,7 @@ test "gatherQsa256: block-gathered QSA parity vs composed 'array' SDPA over the 
 }
 
 test "gatherQsa256: lazy transposed q and strided blocks match contiguous reference" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     transformer.qsa_gather_override = true;
     defer transformer.qsa_gather_override = null;

@@ -119,7 +119,7 @@ fn mlxAll(f: Format, s: mlx.mlx_stream) !mlx.mlx_array {
 }
 
 test "fp4 scale decode: every e4m3 and e8m0 code is MLX's fp8.h read, and times a run-time 1.0 MLX's dequant bit for bit" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     for ([_]Format{ .nvfp4, .mxfp4 }) |f| {
         const ours = try decodeAll(@intCast(f.group()), s);
@@ -148,7 +148,7 @@ fn sameValue(a: f32, b: f32) bool {
 }
 
 test "fp4 e2m1 read: every code (mlxserve_fp4_e2m1_value) is MLX's fp4 dequant at scale 1.0, bit for bit, -0 kept" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     // One mxfp4 group of 32 under e8m0 code 127 (1.0): codes 0..15 twice, low nibble first.
     var words = [_]u32{ 0x76543210, 0xFEDCBA98, 0x76543210, 0xFEDCBA98 };
@@ -190,7 +190,7 @@ test "fp4 e2m1 read: every code (mlxserve_fp4_e2m1_value) is MLX's fp4 dequant a
 }
 
 test "fp4 scale decode: the e4m3 pair read (mlxserve_e4m3x2_h) is MLX's read x 2^-8 for every code in both lanes" {
-    if (mlx.noGpuBackend()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     // Word w = code c at bits 0-7 and code 255 - c at bits 16-23; bytes 8-15 / 24-31 hold junk the read ignores.
     var words: [256]u32 = undefined;

@@ -25,7 +25,9 @@ layers), FLUX.2's small VAE decoder in f32. Port of the release's `pipeline_moss
 - Text to image only: an `image` (variation) or `mode:"edit"` is a named 400 (`caps` declares neither).
 - The VAE runs in f32; each up block's graph is released BEFORE its eval (holding it pinned every full-resolution
   intermediate: 25.5 GiB at 1024²).
-- `--w8a8` leaves this DiT packed (the loaders do not convert it; `converts = false` in the bill).
+- `--w8a8` leaves this DiT packed (the loaders do not convert it; `converts = false` in the bill). With FP8 tensor cores
+  (`config.fp8`, LOSSY, `--no-w8a8` off) the block linears load as MXFP8 and a block runs FP8 end to end (`blockFp8`); a
+  linear with an adapter sends its block to the op chain.
 - Bill: weights + `genTransientBytes(1024, 1024)` at load; the job refuses by name a canvas whose transient
   (`genTransientBytes(w, h)`: 1.5 MiB per latent token, at least a full prompt's 3 GiB) is past live headroom.
 

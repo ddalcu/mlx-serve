@@ -1223,6 +1223,7 @@ The machine and launch facts a bill reads (the host fills them; a bill never rea
 | `low_mem` | `bool` | `false` | iOS, `MLXSERVE_LOWMEM=1`, or RAM at most 17 GiB: stage the large encoders per request. |
 | `ram_total` | `u64` | `0` | Host RAM in bytes, total and what the OS will grant now (free + file-backed + purgeable); 0 = unknown. |
 | `ram_available` | `u64` | `0` |  |
+| `mxfp8` | `bool` | `false` | CUDA with FP8 tensor cores, and `--no-w8a8` not given: a media DiT may load as MXFP8 copies instead. Read it through `takesMxfp8`: an older host's `Machine` ends before it. |
 
 ### `LoadCtx` (extern struct)
 

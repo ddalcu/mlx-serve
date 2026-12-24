@@ -234,9 +234,8 @@ pub fn availBytes(host_avail: u64, gpu_limit: u64, gpu_active: u64) u64 {
     return @min(host_avail, gpu_limit -| gpu_active);
 }
 
-/// What a staged DiT run is checked against: the bytes it needs and the bytes that hold them. CUDA keeps file-loaded
-/// weights in managed memory that pages to host RAM, so there the DiT is billed to RAM and only the activations to
-/// the GPU.
+/// What a staged DiT run is checked against: the bytes it needs and the bytes that hold them. Where weights page to
+/// host RAM (`mlx.weightsPage`) the DiT is billed to RAM and only the activations to the GPU.
 pub fn canvasBill(dit: u64, activations: u64, host_avail: u64, gpu_limit: u64, gpu_active: u64, weights_page: bool) struct { need: u64, avail: u64 } {
     if (host_avail == 0 and gpu_limit != 0)
         return .{ .need = if (weights_page) activations else dit + activations, .avail = gpu_limit -| gpu_active };

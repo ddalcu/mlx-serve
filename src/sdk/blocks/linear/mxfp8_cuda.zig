@@ -1,9 +1,10 @@
-//! W8A8 in FP8 for music DiT linears on CUDA (LOSSY; on by default, `--no-w8a8` off, the int8 NAX route's switch).
+//! W8A8 in FP8 for DiT linears (music, FLUX.2) on CUDA (LOSSY; on by default, `--no-w8a8` off, the int8 NAX route's switch).
 //! The weight is requantized at load to MXFP8 (e4m3, one e8m0 scale per 32 along K) and each call quantizes x
 //! the same way, so the GEMM runs on the FP8 tensor cores through MLX's cuBLASLt `qqmm`: ~2.8x the bf16 rate on
 //! an RTX 5060 Ti at DiT shapes (750..1500 rows), at ~3.8% relative rms error per linear against bf16.
 const std = @import("std");
 const mlx = @import("../../../mlx/ffi.zig");
+const ops = @import("../../../mlx/ops.zig");
 const w8a8 = @import("../dit/w8a8.zig");
 const log = @import("../../util/log.zig");
 
@@ -18,7 +19,7 @@ pub fn enabled() bool {
 
 /// Whether an [N, K] linear takes the route.
 pub fn eligible(n: u32, k: u32) bool {
-    return enabled() and k % 32 == 0 and n % 32 == 0;
+    return enabled() and @import("../dit/w8a8_bill.zig").mxfp8Eligible(k, n);
 }
 
 pub const Weight = struct {
@@ -40,9 +41,13 @@ pub const Weight = struct {
 
     /// From a dense `[N, K]` weight.
     pub fn fromDense(w: mlx.mlx_array, s: mlx.mlx_stream) !Weight {
+        // MLX's quantizer for a transposed view leaves its outputs unwritten on CUDA: always hand it rows.
+        var rows = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(rows);
+        try mlx.check(mlx.mlx_contiguous(&rows, w, false, s));
         var qv = mlx.mlx_vector_array_new();
         defer _ = mlx.mlx_vector_array_free(qv);
-        try mlx.check(mlx.mlx_quantize(&qv, w, mlx.mlx_optional_int.some(GROUP), mlx.mlx_optional_int.some(8), "mxfp8", .{ .ctx = null }, s));
+        try mlx.check(mlx.mlx_quantize(&qv, rows, mlx.mlx_optional_int.some(GROUP), mlx.mlx_optional_int.some(8), "mxfp8", .{ .ctx = null }, s));
         var out = Weight{ .w = mlx.mlx_array_new(), .scales = mlx.mlx_array_new() };
         errdefer out.deinit();
         try mlx.check(mlx.mlx_vector_array_get(&out.w, qv, 0));
@@ -51,7 +56,34 @@ pub const Weight = struct {
         try mlx.check(mlx.mlx_array_eval(out.scales));
         return out;
     }
+
+    /// `a`'s rows, then `b`'s, in one weight; `a` and `b` become views of their rows, so nothing is held twice.
+    pub fn stack(a: *Weight, b: *Weight, s: mlx.mlx_stream) !Weight {
+        var g = ops.Graph.init(std.heap.c_allocator, s);
+        defer g.deinit();
+        const n = mlx.getShape(a.w)[0];
+        const end = n + mlx.getShape(b.w)[0];
+        const w = try g.concat(&.{ a.w, b.w }, 0);
+        const sc = try g.concat(&.{ a.scales, b.scales }, 0);
+        const all = [_]ops.Array{ w, sc, try g.sliceAxis(w, 0, 0, n), try g.sliceAxis(sc, 0, 0, n), try g.sliceAxis(w, 0, n, end), try g.sliceAxis(sc, 0, n, end) };
+        try ops.evalMany(&all);
+        a.deinit();
+        b.deinit();
+        a.* = .{ .w = g.escape(all[2]), .scales = g.escape(all[3]) };
+        b.* = .{ .w = g.escape(all[4]), .scales = g.escape(all[5]) };
+        return .{ .w = g.escape(w), .scales = g.escape(sc) };
+    }
 };
+
+/// `w8a8.takeLinear` for the MXFP8 copy.
+pub fn takeLinear(w: *mlx.mlx_array, scales: *mlx.mlx_array, biases: *mlx.mlx_array, bits: u32, group_size: u32, s: mlx.mlx_stream) !?Weight {
+    const takes = struct {
+        fn f(k: u32, n: u32) bool {
+            return eligible(n, k);
+        }
+    }.f;
+    return w8a8.takeLinearAs(Weight, takes, w, scales, biases, bits, group_size, s);
+}
 
 var engaged_logged = false;
 
@@ -125,6 +157,19 @@ test "mxfp8_cuda: within its error bar of the bf16 product at a DiT shape" {
     try mlx.check(mlx.mlx_array_item_float32(&b, den));
     // MXFP8 on both operands: a few percent of the signal, never a broken GEMM.
     try std.testing.expect(@sqrt(a / b) < 0.06);
+}
+
+test "mxfp8_cuda: a transposed view quantizes to its row-major copy's bytes" {
+    if (!mlx.cudaAvailable() or mlx.cudaComputeCapability(.major) < 10) return error.SkipZigTest;
+    var g = ops.Graph.init(std.testing.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const view = try g.transpose(try @import("../dit/testkit.zig").randn(&g, &.{ 512, 256 }, 5, .bfloat16, 0.05), &.{ 1, 0 });
+    var got = try Weight.fromDense(view, g.s);
+    defer got.deinit();
+    var want = try Weight.fromDense(try g.contiguous(view), g.s);
+    defer want.deinit();
+    try ops.expectBitEqual(got.w, want.w);
+    try ops.expectBitEqual(got.scales, want.scales);
 }
 
 fn sq(x: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {

@@ -289,7 +289,7 @@ test "down+reduce lanes per row: 16 on G17, 8 on every other generation and on p
 }
 
 test "moe down+reduce fused: no worse than gatherQmv + multiply + sum vs fp32 truth (nvfp4 + affine)" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0xD09E);
     const rnd = prng.random();
@@ -316,6 +316,7 @@ test "moe down+reduce fused: no worse than gatherQmv + multiply + sum vs fp32 tr
 // Bar: one process serving two expert widths at the same top-k and N (two models, or a trunk and its MTP head) gets
 // each width's own kernel, never the first width's.
 test "moe down+reduce fused: a second expert width at the same top-k and N runs its own width" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     var prng = std.Random.DefaultPrng.init(0xD0A1);
     downred_override = true;

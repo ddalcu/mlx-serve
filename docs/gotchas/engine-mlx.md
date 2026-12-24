@@ -1942,6 +1942,13 @@ kernels it actually dispatches to.
 reach the same dispatch arm — and never report a single-trial arm. The ubenches call `rampClocks`
 and run best-of-N for the same reason.
 
+## A shared CUDA kernel ran in the dtypes of the model before it
+Defect: the MXFP8 block tests of Krea, Qwen-Image and MOSS-Image failed in a process that had run FLUX.2's, and passed
+alone; a server that loads both has the same mix-up. Cause: MLX caches a custom CUDA kernel's generated source by the
+kernel's name and template arguments, not by its pointer types, so a bf16 stream was read through the f32 build.
+Fix: `sdk/blocks/cuda_launch.zig` passes the input and output dtypes as a template argument. Guard: `cuda launch: one
+kernel over two output dtypes is two builds`.
+
 ## A GEMM that wins 4x in the ubench and nothing end-to-end
 
 The same kernel wins 2-4x at 16-128 rows on the ubench's 2048x10752 gate and is neutral end-to-end on

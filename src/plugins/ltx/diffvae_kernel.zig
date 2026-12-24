@@ -263,6 +263,7 @@ fn naParityCase(d: Dims, kern: geom.Kernel) !void {
 test "diffvae NA kernel matches the f32 definition in the interior" {
     // Every axis clears its window with room to spare, so most queries sit in
     // the shift-free interior.
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     try naParityCase(.{ .t = 5, .h = 9, .w = 9, .nh = 2, .hd = 64 }, .{ 3, 7, 7 });
 }
 
@@ -270,6 +271,7 @@ test "diffvae NA kernel matches the f32 definition at the boundaries" {
     // T=3 against K_t=3 and H=7 against K_h=7 make EVERY position a boundary
     // position: the window has nowhere to centre, so a clamp-and-mask port
     // disagrees on the whole volume rather than in a frame around it.
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     try naParityCase(.{ .t = 3, .h = 7, .w = 8, .nh = 2, .hd = 64 }, .{ 3, 7, 7 });
     // Axes SHORTER than their kernel: NA degenerates to "attend everything".
     try naParityCase(.{ .t = 2, .h = 4, .w = 3, .nh = 3, .hd = 64 }, .{ 3, 7, 7 });

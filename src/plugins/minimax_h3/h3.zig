@@ -8414,7 +8414,7 @@ test "h3_glue: fused swiglu is bit-equal to silu(gate) * up at the real row coun
 }
 
 test "add_norm: fused gate + rmsnorm + modulation is bit-equal to modGate -> rmsNormLast -> modScaleShift" {
-    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
     const s = mlx.gpuStream();
     const cfg = Config{};

@@ -1040,7 +1040,7 @@ pub fn dflashCopyRound(self: *Generator, allocator: std.mem.Allocator, t1: u32, 
     // A whole-block target's assistant out-drafts a short match: it takes a copy only as a quoted span.
     const min_suffix = if (self.xfm.config.caps().dflash_whole_block) mtp_lookup.STRONG_SUFFIX else mtp_lookup.MIN_SUFFIX;
     const idx = try self.mtpLookupIndex(allocator);
-    var found = idx.matchBest(t1, DFLASH_COPY_MAX);
+    var found = idx.copyAfter(t1, DFLASH_COPY_MAX, min_suffix);
     var from_record = false;
     if (found == null or found.?.draft.len == 0 or found.?.suffix < min_suffix) {
         // Recall (sdk/recall): the persistent record's continuation when the

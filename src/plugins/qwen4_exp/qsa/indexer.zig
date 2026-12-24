@@ -1292,7 +1292,7 @@ test "qsa selection: the mask arm and the gather path use ONE tie rule" {
     defer _ = mlx.mlx_array_free(got);
     try mlx.check(mlx.mlx_array_eval(got));
     // A build, not a hit: this key is unique to this test, so the counter moving IS the dispatch.
-    try std.testing.expect(qsaSelectCfgBuilds() > before);
+    if (mlx.metalKernelsAvailable()) try std.testing.expect(qsaSelectCfgBuilds() > before);
 
     try std.testing.expectEqual(@as(usize, 4), @as(usize, @intCast(mlx.mlx_array_ndim(got))));
     const gsh = mlx.getShape(got);

@@ -25,19 +25,22 @@ fn isDitShardName(name: []const u8) bool {
     return std.mem.startsWith(u8, name, "transformer") or std.mem.eql(u8, name, "model.safetensors") or std.mem.eql(u8, name, "dit.safetensors");
 }
 
-fn eligible(k: u32, n: u32) bool {
-    return w8a8_bill.shapeEligible(k, n);
-}
-
 /// Shard `rel` resident under the int8 route; null when its header does not read.
 pub fn int8Resident(dir: *const PackDir, rel: []const u8) ?u64 {
+    return copyResident(dir, rel, .int8);
+}
+
+fn copyResident(dir: *const PackDir, rel: []const u8, copy: w8a8_bill.Copy) ?u64 {
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const hdr = a.alloc(u8, 64 << 20) catch return null;
     var len: usize = 0;
     if (!dir.safetensors_header(dir.ctx, .of(rel), hdr.ptr, hdr.len, &len).isOk()) return null;
-    return w8a8_bill.residentFromHeader(a, hdr[0..len], eligible);
+    return w8a8_bill.residentFromHeader(a, hdr[0..len], copy, switch (copy) {
+        .int8 => &w8a8_bill.shapeEligible,
+        .mxfp8 => &w8a8_bill.mxfp8Eligible,
+    });
 }
 
 /// The DiT's shards: `transformer/*.safetensors`, else the top-level ones `isDitShardName` names.
@@ -62,13 +65,17 @@ fn ditShards(dir: *const PackDir, buf: []u8) ?DitShards {
 
 /// The DiT's shards' file bytes, or resident under `w8a8`.
 pub fn ditBytes(dir: *const PackDir, w8a8: bool) u64 {
+    return ditBytesAs(dir, if (w8a8) .int8 else null);
+}
+
+fn ditBytesAs(dir: *const PackDir, copy: ?w8a8_bill.Copy) u64 {
     var buf: [list_cap]u8 = undefined;
     var shards = ditShards(dir, &buf) orelse return 0;
     var total: u64 = 0;
     while (shards.next()) |rel| {
         const size = dir.fileBytes(rel);
         if (size == 0) continue;
-        total += if (w8a8) int8Resident(dir, rel) orelse size else size;
+        total += if (copy) |c| copyResident(dir, rel, c) orelse size else size;
     }
     return total;
 }
@@ -95,6 +102,17 @@ pub fn residentWeights(dir: *const PackDir, m: *const abi.Machine, converts: boo
     const sum = bill.safetensorsIn(dir, "");
     if (!converts or !m.w8a8) return sum;
     return sum -| ditBytes(dir, false) + ditBytes(dir, true);
+}
+
+/// Whether a DiT's block linears load as MXFP8 copies, about twice a 4-bit pack's bytes: only where they leave a
+/// quarter of the GPU's memory to the forward, so a 16 GB card keeps a 9B DiT packed.
+pub fn fitsMxfp8(dir: *const PackDir, m: *const abi.Machine) bool {
+    return m.takesMxfp8() and residentMxfp8(dir) <= m.gpu_working_set / 4 * 3;
+}
+
+/// The pack's weights with the DiT's converted linears as MXFP8 copies.
+pub fn residentMxfp8(dir: *const PackDir) u64 {
+    return bill.safetensorsIn(dir, "") -| ditBytes(dir, false) + ditBytesAs(dir, .mxfp8);
 }
 
 // ── tests ──
@@ -129,6 +147,8 @@ test "pack bytes: a converted DiT bills its int8 copy, the rest of the pack its 
     // The 64x256 bf16 projection (32 KiB) becomes 64x256 int8 + 4 bytes per row.
     try testing.expectEqual(files - 64 * 256 * 2 + 64 * 256 + 4 * 64, residentWeights(&dir, &on, true));
     try testing.expectEqual(files, residentWeights(&dir, &on, false));
+    // As MXFP8: a byte per weight and a scale byte per 32.
+    try testing.expectEqual(files - 64 * 256 * 2 + 64 * 256 + 64 * 256 / 32, residentMxfp8(&dir));
     try testing.expect(!ditQuantized(&dir));
 }
 

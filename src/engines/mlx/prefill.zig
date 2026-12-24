@@ -70,6 +70,7 @@ fn beginModulePrompt(slot: *Slot, binding: prefix_cache_mod.ModuleBinding, n: us
 /// Even a cache bypass must reset every rank's live prompt, including a retry on the same slot.
 pub fn restoreModulePrompt(sch: *Scheduler, slot: *Slot, binding: prefix_cache_mod.ModuleBinding) !usize {
     const id = plugin_settle.slotId(slot.model.transformer.?.plugin.?, &slot.ctx);
+    try plugin_driver.bindHostPrefix(binding.xfm, &slot.ctx);
     // Only a RAM restore names its entry; a disk restore or a miss must not inherit the previous request's.
     if (slot.prefix_cache) |hc| hc.last_restored_used = null;
     var selected = modulePromptMatch(slot, binding, true);

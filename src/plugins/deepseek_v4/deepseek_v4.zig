@@ -9009,6 +9009,7 @@ test "dsv4: gpuRopeTail matches the host ropeRow" {
 }
 
 test "dsv4: fused emission kernel matches the composed emission graph (GPU)" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend()) return;
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
@@ -9149,6 +9150,7 @@ test "dsv4: fp4 midpoint acquittal accepts a rounding near-tie, rejects a real m
 }
 
 test "dsv4: fused decode-chain kernel matches the composed q/kv/idx/o chains (GPU)" {
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend()) return;
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);

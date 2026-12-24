@@ -279,6 +279,12 @@ pub const ModuleBinding = struct {
         return b;
     }
 
+    /// Whether an entry may serve a prompt that leaves it. A group has no message for the cut a plugin makes; the
+    /// host's KV is cut by the restore itself.
+    fn cuts(b: ModuleBinding) bool {
+        return b.peer == null or b.xfm.plugin.?.host_prefix != null;
+    }
+
     fn same(a: ModuleBinding, b: ModuleBinding) bool {
         return a.xfm == b.xfm and a.aux.model == b.aux.model and a.aux.hooks == b.aux.hooks and a.variant == b.variant;
     }
@@ -1572,7 +1578,7 @@ pub const HotPrefixCache = struct {
                 // request takes none: an imported entry holds no direction, so a cut would replay its window plain.
                 const whole = shared == m.n and m.n < prompt_ids.len;
                 const cut = if (whole or !request.cuts or request.binding.variant != 0 or e.media.len > 0 or spansBelow(media, shared).len > 0) 0 else @min(shared, prompt_ids.len -| 1);
-                const worth = if (whole) m.n else cut -| MODULE_CUT_COST;
+                const worth = if (whole) m.n else if (request.binding.peer != null) cut else cut -| MODULE_CUT_COST;
                 if (worth <= best_effective) continue;
                 var key: u64 = 0;
                 const had_error = mlx.errorPending();
@@ -1619,7 +1625,7 @@ pub const HotPrefixCache = struct {
         media_rows: ?Array,
         quant_config: kv_quant.KVQuantConfig,
     ) ?ModuleMatch {
-        return self.moduleMatch(.{ .binding = binding, .media_rows = media_rows, .cuts = binding.peer == null }, prompt_ids, has_tools, media, quant_config);
+        return self.moduleMatch(.{ .binding = binding, .media_rows = media_rows, .cuts = binding.cuts() }, prompt_ids, has_tools, media, quant_config);
     }
 
     /// `findModuleMatch` among the entries that restore whole: what is left when the plugin holds no cut.
@@ -2204,23 +2210,28 @@ pub const HotPrefixCache = struct {
     }
 
     /// `restoreModule` of an entry that outruns the prompt or leaves it: the plugin cuts a snapshot of at most `cut`
-    /// tokens off the entry's, the slot is restored from that, and the entry stays as it was. Returns where the slot
-    /// stands; zero when the plugin holds no such prefix, with nothing restored and no entry lost.
+    /// tokens off the entry's, the slot is restored from that, and the entry stays as it was. On a tensor group every
+    /// rank cuts the host's rows itself. Returns where the slot stands; zero when no such prefix is held. The ranks may
+    /// then stand apart until the caller begins the prompt again, and an entry a worker refused is gone.
     pub fn restoreModuleCut(self: *HotPrefixCache, binding: ModuleBinding, entry_id: u64, slot: u32, cut: usize) usize {
-        if (binding.peer != null) return 0;
         self.last_restored_used = null;
         self.last_restored_shared = 0;
         self.last_restored_disk_id = null;
-        for (self.entries.items) |*e| {
+        for (self.entries.items, 0..) |*e, i| {
             if (e.id != entry_id) continue;
             const payload = e.module orelse return 0;
             if (!ModuleBinding.same(payload.binding, binding)) return 0;
             const had_error = mlx.errorPending();
-            const n = restoreCut(binding, payload.snapshot, slot, cut);
+            const n = if (binding.peer != null) restoreRankCut(binding, payload.snapshot, slot, cut) else restoreCut(binding, payload.snapshot, slot, cut);
             if (n == 0) {
                 mlx.dropLatchedErrorUnless(had_error);
                 return 0;
             }
+            if (binding.peer) |p| if (!tensor_prefix.restore(p, slot, payload.mirror_id, n)) {
+                mlx.dropLatchedErrorUnless(had_error);
+                self.evictAt(i, "module restore failed");
+                return 0;
+            };
             e.last_used = self.bumpCounter();
             e.touched_ms = crt.monotonicMs();
             if (arcReuse(n, e.tokens.len)) {
@@ -2231,6 +2242,10 @@ pub const HotPrefixCache = struct {
             return n;
         }
         return 0;
+    }
+
+    fn restoreRankCut(binding: ModuleBinding, snapshot: plugin_abi.Handle, slot: u32, cut: usize) usize {
+        return if (plugin_driver.auxRestoreAt(binding.xfm, slot, snapshot, cut).isOk() and !mlx.errorPending()) cut else 0;
     }
 
     fn restoreCut(binding: ModuleBinding, snapshot: plugin_abi.Handle, slot: u32, cut: usize) usize {
@@ -2251,6 +2266,13 @@ pub const HotPrefixCache = struct {
         const cps = self.entries.items[m.idx].ssm_checkpoints orelse return 0;
         const cp = highestCheckpointAtOrBelow(cps, m.shared) orelse return 0;
         return cp.pos;
+    }
+
+    /// `peekMatchedTokens` among the entries a plugin owns, those that restore whole.
+    pub fn peekModuleTokens(self: *const HotPrefixCache, binding: ModuleBinding, prompt_ids: []const u32, has_tools: bool, quant_config: kv_quant.KVQuantConfig) usize {
+        if (!self.ram_enabled or self.max_entries == 0) return 0;
+        const m = self.findBestRestorableMatchWithModule(prompt_ids, has_tools, &.{}, quant_config, false, null, .{ .binding = binding, .media_rows = null, .cuts = false }) orelse return 0;
+        return m.shared;
     }
 
     pub const KvExportMatch = struct { entry: *const Entry, n: usize, checkpoints: []const SSMCheckpoint };
@@ -13572,6 +13594,27 @@ test "HotPrefixCache module: longest exact checkpoint wins and KV lookup cannot 
     try testing.expectEqual(@as(usize, 4), cache.restoreModule(binding, hit.entry_id, 17));
     try testing.expectEqual(@as(?*ModuleFake.Snap, &long), fake.restored);
     try testing.expectEqual(@as(u32, 17), fake.slot);
+}
+
+test "HotPrefixCache module: peekModuleTokens reads a whole restore's length and changes nothing" {
+    const dense = kv_quant.KVQuantConfig.dense;
+    var fake: ModuleFake = .{};
+    var bound: plugin_driver.Bound = undefined;
+    var xfm: transformer_mod.Transformer = undefined;
+    const binding = fake.bind(&bound, &xfm);
+    var cache = HotPrefixCache.init(testing.allocator, 4);
+    defer cache.deinit();
+    var entry: ModuleFake.Snap = .{ .owner = &fake, .ids = &.{ 1, 2, 3, 4 }, .key = 10 };
+    _ = try entry.put(&cache, binding, &.{});
+    const used = cache.entries.items[0].last_used;
+    try testing.expectEqual(@as(usize, 4), cache.peekModuleTokens(binding, &.{ 1, 2, 3, 4, 5 }, false, dense));
+    try testing.expectEqual(@as(usize, 0), cache.peekMatchedTokens(&.{ 1, 2, 3, 4, 5 }, false, dense, false));
+    try testing.expectEqual(@as(usize, 0), cache.peekModuleTokens(binding, &.{ 1, 2, 3, 4 }, false, dense)); // nothing left to forward
+    try testing.expectEqual(@as(usize, 0), cache.peekModuleTokens(binding, &.{ 1, 2, 3, 9, 9 }, false, dense)); // only a cut serves it
+    var keyed = binding;
+    keyed.variant = 7;
+    try testing.expectEqual(@as(usize, 0), cache.peekModuleTokens(keyed, &.{ 1, 2, 3, 4, 5 }, false, dense));
+    try testing.expect(fake.restored == null and fake.n_cuts == 0 and cache.entries.items[0].last_used == used);
 }
 
 test "HotPrefixCache module: an entry that outruns the prompt or leaves it is restored at what the plugin cuts it to" {

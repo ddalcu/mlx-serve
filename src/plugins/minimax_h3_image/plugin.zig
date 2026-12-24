@@ -229,7 +229,7 @@ fn step(ep: *anyopaque, req: *const abi.Request, progress: *const abi.Progress) 
         .total_ram = mem.total,
         .gpu_limit = mem.gpu_limit,
         .gpu_active = mem.gpu_active,
-        .weights_page = mlx.cudaAvailable(),
+        .weights_page = mlx.weightsPage(),
         .activations = activations,
         .encode_held = 0,
         .init = false,
@@ -413,7 +413,7 @@ test "minimax_h3_image plugin: a canvas past live memory is refused as too_large
     defer arena.deinit();
     var pack = try MediaPack.open(arena.allocator());
     defer pack.close();
-    const m: abi.Machine = .{ .ram_total = 1 << 30, .ram_available = 1024 };
+    const m: abi.Machine = .{ .ram_total = 1 << 30, .ram_available = h3_plugin.noRoom() };
     var buf: [512]u8 = undefined;
     var len: usize = 0;
     const dir = pack.mem.packDir();
