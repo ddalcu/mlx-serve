@@ -158,7 +158,7 @@ Attention + KV:
 - **Hybrid prefix candidates rank by RESTORABLE SSM position** (`findBestRestorableMatch`). The always-on SSM snapshot sits `SSM_SNAPSHOT_BACKOFF` (30) tokens BEFORE prompt end.
 - **A re-rendered answer re-tokenizes, and a sampled answer need not be canonical** (`" ----" "--------"` against
   `" " "--------" "----"`): the prompt takes the cache's spelling where the bytes agree (`respell`), never across an
-  added token, never for a greedy or seeded request; its media items move with it. Without it a miss re-read it all.
+  added token, never for a greedy or seeded request; media items and M-RoPE positions move with it.
 - **A sliding-ring entry keeps only checkpoints its ring can restore** (`mergeCheckpointLists` drops those below
   `ringFloor` before the cap thins): spread over 440K, the cap thinned away the one turn-end checkpoint inside the ring.
 - **An entry keeps its rings' window at the prompt's end** (`Entry.ring_tail` from `KVCache.ringTail`; a hybrid's ends
