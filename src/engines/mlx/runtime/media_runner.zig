@@ -11,6 +11,7 @@ const io_util = @import("../../../sdk/util/io_util.zig");
 const system = @import("../../../sdk/util/system.zig");
 const currentGpuMemoryCeiling = @import("../../../host/registry/memory_ceiling.zig").currentGpuMemoryCeiling;
 const admissionFits = @import("../batching/verdict.zig").admissionFits;
+const loadRequirementBytes = @import("preflight.zig").loadRequirementBytes;
 const status = @import("../../../host/status.zig");
 const testing = std.testing;
 
@@ -369,11 +370,13 @@ const JobRoom = struct {
     device: u64,
     /// What this process holds of the device and can still get.
     reachable: u64,
+    /// What a load wants free above the estimate: a job's peak and its buffer pool pass the limit.
+    headroom: u64,
 
     fn limit(r: JobRoom) u64 {
         const held = @min(r.beside, r.active -| r.own);
         // MLX sets its own limit from the device's size, and a failed CUDA allocation throws with the buffer pool full.
-        const cap = r.mlx_limit -| (r.device -| r.reachable);
+        const cap = r.mlx_limit -| (r.device -| r.reachable) -| r.headroom;
         return @max(r.est, @min(cap, r.est +| held));
     }
 };
@@ -391,6 +394,7 @@ fn jobRoom(sch: *Scheduler, model: *const model_registry_mod.LoadedModel, est: u
         .mlx_limit = mlx_limit,
         .device = mlx.maxRecommendedWorkingSet(),
         .reachable = reachable,
+        .headroom = loadRequirementBytes(est) - est,
     };
 }
 
@@ -418,7 +422,7 @@ test "a media job on CUDA throttles MLX at its estimated peak; Metal keeps MLX's
 
 test "a media job's memory limit is its estimate plus what the others really hold, within reach" {
     // In GB: a job estimated at 5 whose model holds 4, beside a model that holds 8, on a device of 100.
-    const two: JobRoom = .{ .est = 5, .beside = 8, .active = 12, .own = 4, .mlx_limit = 95, .device = 100, .reachable = 100 };
+    const two: JobRoom = .{ .est = 5, .beside = 8, .active = 12, .own = 4, .mlx_limit = 95, .device = 100, .reachable = 100, .headroom = 2 };
     const Case = struct { want: u64, room: JobRoom };
     const with = struct {
         fn f(comptime field: []const u8, v: u64) JobRoom {
@@ -434,10 +438,12 @@ test "a media job's memory limit is its estimate plus what the others really hol
         .{ .want = 13, .room = with("beside", 8 + 2) }, // a checked-out prefix is in the cache's bill and the chat's
         .{ .want = 13, .room = with("beside", 8 + 3) }, // a cancelled chat's KV is still in the gauge
         .{ .want = 8, .room = with("active", 4 + 3) }, // the other model has read 3 of its 8 so far
-        .{ .want = 10, .room = with("mlx_limit", 10) },
+        .{ .want = 8, .room = with("mlx_limit", 10) },
         .{ .want = 5, .room = with("mlx_limit", 3) }, // an estimate above MLX's limit stays, as with one model
-        .{ .want = 11, .room = with("reachable", 16) }, // other processes hold 84: 5 stay free, as on an empty device
+        .{ .want = 9, .room = with("reachable", 16) }, // other processes hold 84
         .{ .want = 5, .room = with("reachable", 0) },
+        // In MB, FLUX.2 klein and a small embedding model on 16 GiB: at 14811 the process outgrew the card.
+        .{ .want = 13619, .room = .{ .est = 13619, .beside = 1192, .active = 14661, .own = 13469, .mlx_limit = 16320, .device = 17179, .reachable = 16550, .headroom = 2776 } },
     }) |c| try testing.expectEqual(c.want, c.room.limit());
 }
 

@@ -243,7 +243,7 @@ Guard: `setCudaGraphs: work evaluated with the graphs off, on and off again is b
 
 Defect: on a GB10 a Krea image took 29.5 s instead of 26.0 s once an 8B embedding model was loaded beside it.
 Cause: MLX counts the whole process against its memory limit, and a media job set that to its own model's estimate. With more than that already active, MLX keeps almost no freed buffers for reuse and waits for running work.
-Fix: the limit adds what the other loaded models and paused chats really hold. It stays within MLX's own limit less what the process cannot get of the device, since a failed CUDA allocation throws without freeing the buffer pool (`JobRoom`).
+Fix: the limit adds what the other loaded models and paused chats really hold. It stays within MLX's own limit, less what the process cannot get of the device and the headroom a load wants, since a failed CUDA allocation throws without freeing the buffer pool (`JobRoom`). A card without that room keeps the estimate.
 Guard: `a media job's memory limit is its estimate plus what the others really hold, within reach`.
 
 ### ModelOpt's FP8 linears read from managed memory
