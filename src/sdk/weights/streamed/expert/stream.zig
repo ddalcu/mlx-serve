@@ -1862,7 +1862,39 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 if (self.prompt_stage and self.stage.layer != layer) try self.landStage();
                 if (self.n_free == 0) return self.fail(error.RoutesExhausted);
                 self.n_free -= 1;
-                const r = &self.routes[self.free[self.n_free]];
+                const route_idx = self.free[self.n_free];
+                const r = &self.routes[route_idx];
+                r.n_parts = 0;
+                r.plan.n_loads = 0;
+                var hits_pinned: u32 = 0;
+                var loads_pinned: u32 = 0;
+                errdefer {
+                    // Drain any already-submitted part tickets before unpinning so in-flight I/O never touches free slots.
+                    var io_drained = true;
+                    for (r.parts[0..r.n_parts]) |*p| {
+                        self.settle(r, p) catch |e| {
+                            if (e == error.Timeout) io_drained = false;
+                        };
+                    }
+                    if (io_drained) {
+                        for (r.hit_slots[0..hits_pinned]) |hs| self.locate(layer, hs).meta.pins -= 1;
+                        for (r.plan.loads[0..r.plan.n_loads], 0..) |l, i| {
+                            const m = self.locate(layer, l.slot).meta;
+                            if (i < loads_pinned) {
+                                if (m.state == .loading) {
+                                    m.state = .failed;
+                                    if (l.persistent) self.layers[layer].policy.invalidate(l.expert);
+                                }
+                                m.pins -= 1;
+                            } else if (l.persistent and !(m.state == .ready and m.layer == layer and m.expert == l.expert)) {
+                                self.layers[layer].policy.invalidate(l.expert);
+                            }
+                        }
+                        r.state = .free;
+                        self.free[self.n_free] = route_idx;
+                        self.n_free += 1;
+                    }
+                }
                 // A route beside live ones of its layer: their slots are held,
                 // its transient loads take the first window no route holds; so are the
                 // slots a deferred call still reads (`holdBase`).
@@ -1901,6 +1933,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                 for (plan.hitsOf(), r.hit_slots[0..plan.n_hits]) |e, *s| {
                     s.* = ls.policy.slotOf(e).?;
                     self.locate(layer, s.*).meta.pins += 1;
+                    hits_pinned += 1;
                 }
                 // a persistent load whose record a window row holds is filled from that row at its part's
                 // wait (no read); a pending copy whose row this route's transient reads overwrite is filled first.
@@ -1918,6 +1951,7 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                     if (staging and !l.persistent) self.noteStaged(layer, window, l.slot - ls.policy.capacity - @as(u32, window) * self.max_route_ids, l.expert, held);
                     if (!held) m.* = .{ .state = .loading, .layer = @intCast(layer), .expert = l.expert };
                     m.pins = 1;
+                    loads_pinned += 1;
                 }
                 if (comptime recording) if (self.recorder) |rec| if (self.phase == .decode) {
                     r.rec = rec.route(layer, ids, plan, r.reads[0..plan.n_loads]);
@@ -2245,9 +2279,9 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
             }
 
             fn settle(self: *Stream, r: *Route, p: *Part) Error!void {
-                // Staged-row copies: the part's loads its staged rows fill, filled first.
-                if (r.n_copy > 0) try self.copyPart(r, p);
-                if (p.settled) return;
+                // Staged-row copies: the part's loads its staged rows fill, filled first; still wait on demand tickets if copy fails.
+                const copy_res: Error!void = if (r.n_copy > 0) self.copyPart(r, p) else {};
+                if (p.settled) return copy_res;
                 const count = 2 * p.n_reads;
                 const waited = self.waitReads(p.ticket, count);
                 var ok = if (waited) |_| true else |_| false;
@@ -2277,7 +2311,13 @@ pub fn StreamOf(comptime B: type, comptime probed: bool) type {
                     };
                     i += mn;
                 }
-                if (!ok) return self.fail(if (waited) |_| error.ReadFailed else |e| e);
+                if (!ok) {
+                    if (waited) |_| {
+                        if (copy_res) |_| {} else |e| if (e == error.Timeout) return self.fail(e);
+                        return self.fail(error.ReadFailed);
+                    } else |e| return self.fail(e);
+                }
+                return copy_res;
             }
 
             /// P1: layer `layer`'s predicted seed (`experts`, hottest first) read into its persistent rows, no route, while its

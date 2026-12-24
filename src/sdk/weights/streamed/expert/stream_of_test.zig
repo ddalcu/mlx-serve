@@ -280,3 +280,85 @@ test "dsv41 bank contract: host slot rows of a bank of 4 records per routed id: 
     }
     try s.flush();
 }
+
+test "expert stream: routeWith rollback on window exhaustion and SlotStillPinned restores free list, pins, states, and policy" {
+    const a = testing.allocator;
+    var layers = [_]MxBank.Layer{ MxBank.layerOf(256, 128) };
+    const rec = layers[0].logical_bytes;
+    const n_experts: u32 = 12;
+    const image = try a.alloc(u8, rec * n_experts);
+    defer a.free(image);
+    for (image, 0..) |*b, k| b.* = @truncate(k *% 2654435761 >> 9);
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "experts.bin", .data = image });
+    var root: [512]u8 = undefined;
+    const path = try std.fmt.allocPrintSentinel(a, "{s}/experts.bin", .{root[0..try tmp.dir.realPath(testing.io, &root)]}, 0);
+    defer a.free(path);
+    const fd = try contract.openUncached(path.ptr, null);
+    defer fd.close();
+    const bank: MxBank.Bank = .{ .layers = &layers, .n_experts = n_experts, .sidecar = fd, .record_bytes = rec };
+
+    // Bar: window exhaustion on a recycled route restores n_free, keeps prior residents intact, and preserves free-list uniqueness.
+    {
+        const s = try MxStream.init(a, &bank, .{ .rows = &.{4}, .max_route_ids = 4, .transient_rows = 8, .wide_depth = 2, .pool = .{ .workers = 1, .staging_bytes = 65536, .tickets = 256 } });
+        defer s.deinit();
+        // Recycle routes so the failing route enters routeWith carrying stale plan.n_loads from a completed route.
+        const seed = try s.serve(0, &.{ 0, 1 });
+        s.release(seed);
+        try s.flush();
+        const r0 = try s.route(0, &.{0}, &.{});
+        const r1 = try s.route(0, &.{1}, &.{});
+        const free_before = s.n_free;
+        const route_idx = s.free[free_before - 1];
+        // Simulate a recycled route carrying stale plan.loads[0] pointing to empty slot 3 while expert 1 lives in slot 1.
+        s.routes[route_idx].plan.n_loads = 1;
+        s.routes[route_idx].plan.loads[0] = .{ .expert = 1, .slot = 3, .persistent = true };
+        try testing.expectError(error.RoutesExhausted, s.route(0, &.{2}, &.{}));
+        try testing.expectEqual(free_before, s.n_free);
+        try testing.expectEqual(route_idx, s.free[s.n_free - 1]);
+        try testing.expect(s.routes[route_idx].state == .free);
+        try testing.expectEqual(@as(?u32, 0), s.layers[0].policy.slotOf(0));
+        try testing.expectEqual(@as(?u32, 1), s.layers[0].policy.slotOf(1));
+        try testing.expectEqual(@as(u32, 2), s.layers[0].policy.occupancy);
+        s.release(r0);
+        s.release(r1);
+        try s.flush();
+        try testing.expectEqual(s.routes.len, s.n_free);
+        var seen: [6]bool = @splat(false);
+        for (s.free[0..s.n_free]) |idx| {
+            try testing.expect(!seen[idx]);
+            seen[idx] = true;
+        }
+    }
+
+    // Bar: SlotStillPinned after pinning a shared hit and flipping an earlier load unwinds every pin, state, and planned policy entry.
+    {
+        const s = try MxStream.init(a, &bank, .{ .rows = &.{4}, .max_route_ids = 4, .transient_rows = 4, .pool = .{ .workers = 1, .staging_bytes = 65536, .tickets = 256 } });
+        defer s.deinit();
+        const seed = try s.serve(0, &.{0});
+        s.release(seed);
+        try s.flush();
+        try testing.expectEqual(@as(?u32, 0), s.layers[0].policy.slotOf(0));
+        // Fault-inject a pre-existing pin on hit slot 0 and a leaked pin on empty slot 2 so expert 1 flips slot 1 before expert 2 fails.
+        s.layers[0].meta[0].pins = 1;
+        s.layers[0].meta[2].pins = 1;
+        const free_before = s.n_free;
+        const route_idx = s.free[free_before - 1];
+        try testing.expectError(error.SlotStillPinned, s.route(0, &.{ 0, 1, 2 }, &.{}));
+        try testing.expectEqual(free_before, s.n_free);
+        try testing.expectEqual(route_idx, s.free[s.n_free - 1]);
+        try testing.expect(s.routes[route_idx].state == .free);
+        try testing.expectEqual(@as(u16, 1), s.layers[0].meta[0].pins);
+        try testing.expect(s.layers[0].meta[0].state == .ready);
+        try testing.expectEqual(@as(?u32, 0), s.layers[0].policy.slotOf(0));
+        try testing.expectEqual(@as(u16, 0), s.layers[0].meta[1].pins);
+        try testing.expect(s.layers[0].meta[1].state == .failed);
+        try testing.expectEqual(@as(?u32, null), s.layers[0].policy.slotOf(1));
+        try testing.expectEqual(@as(u16, 1), s.layers[0].meta[2].pins);
+        try testing.expectEqual(@as(?u32, null), s.layers[0].policy.slotOf(2));
+        try testing.expectEqual(@as(u32, 1), s.layers[0].policy.occupancy);
+        s.layers[0].meta[0].pins = 0;
+        s.layers[0].meta[2].pins = 0;
+    }
+}
