@@ -1049,6 +1049,18 @@ How one frame samples (`SpeechFacts` holds the defaults). `order` empty = MaskGI
 | `key` | `u64` | `0` |  |
 | `order` | `Span(u32)` | `.{}` |  |
 
+### `SpeechFrame` (extern struct)
+
+Independent inputs and caller-owned code buffer for one speaker.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(SpeechFrame)` |  |
+| `hidden` | `Array` |  |  |
+| `how` | `SpeechSampling` |  |  |
+| `history` | `Span(u32)` |  |  |
+| `out` | `[*]u32` |  |  |
+
 ### `SpeechHooks` (extern struct)
 
 Speech output (`Parsed.speech`); every hook runs on the inference thread.
@@ -1061,6 +1073,7 @@ Speech output (`Parsed.speech`); every hook runs on the inference thread.
 | `codec_open` | `*const fn (m: *anyopaque, out: *Handle) callconv(.c) Verdict` |  | A streaming decode of frames into samples: `push` appends whole frames and writes the samples now final into `out` (`cap` at least `frame_samples` per frame pushed, plus one frame), `finish` true also the tail. |
 | `codec_push` | `*const fn (m: *anyopaque, h: Handle, codes: Span(u32), finish: bool, out: [*]f32, cap: usize, len: *usize) callconv(.c) Verdict` |  |  |
 | `codec_close` | `*const fn (m: *anyopaque, h: Handle) callconv(.c) void` |  |  |
+| `frames` | `?*const fn (m: *anyopaque, rows: Span(SpeechFrame)) callconv(.c) Verdict` | `null` | Like frame for up to max_frames speakers on this model, one row per speaker. |
 
 ### `EmbedHooks` (extern struct)
 
@@ -1166,6 +1179,7 @@ The media plugin table (`MediaTable`): image, audio, video and mesh backends, an
 | `Claim` | `common.Claim` |  |
 | `PackDir` | `common.PackDir` |  |
 | `version` | `u32 = 1` |  |
+| `max_speakers` | `8` |  |
 
 ### `Modality` (enum(u8))
 
@@ -1311,6 +1325,19 @@ The host's callbacks into a running job, on the GPU thread.
 | `preview` | `?*const fn (ctx: ?*anyopaque, stage: Str, step: u32, total: u32, frame: *const PreviewFrame) callconv(.c) void` | `null` | A step's progress with its preview; null (or `preview_opts.enabled` false) = previews are not wanted. |
 | `pcm` | `?*const fn (ctx: ?*anyopaque, bytes: Str) callconv(.c) bool` | `null` | Synchronous, little-endian PCM16. False stops the job. Check size on older hosts. |
 
+### `SpeechJob` (extern struct)
+
+Each speaker has its own cancellation and completion. The result is valid only during finish. The plugin sets state to resume the caller on the next tick. On completion it clears state and calls finish once.
+
+| Field | Type | Default | |
+|---|---|---|---|
+| `size` | `u32` | `@sizeOf(SpeechJob)` |  |
+| `request` | `*const Request` |  |  |
+| `state` | `*?*anyopaque` |  |  |
+| `progress` | `Progress` |  |  |
+| `ctx` | `*anyopaque` |  |  |
+| `finish` | `*const fn (*anyopaque, Verdict, Str) callconv(.c) void` |  |  |
+
 ### `MediaTable` (extern struct)
 
 A media plugin's table, exported as `exportName(name, version)`. `claims`, `caps` and the bills never reach MLX.
@@ -1334,6 +1361,8 @@ A media plugin's table, exported as `exportName(name, version)`. `claims`, `caps
 | `step_batch` | `?*const fn (e: *anyopaque, reqs: Span(Request), out: [*]Verdict, results: [*]Str, progress: *const Progress) callconv(.c) void` | `null` | Several queued jobs in one pass (cross-request merging): `out[i]` is job i's verdict, `results[i]` its result (as `encode`'s). Null: the host runs `step` and `encode` per job. |
 | `extras` | `?*const fn (e: *anyopaque, out: *Str) callconv(.c) void` | `null` | The last job's extra response members (`,"key":value`, valid as `encode`'s result) that a streamed audio result's `complete` event carries beside the WAV; null or empty = none. |
 | `pcm_tick` | `?*const fn (*anyopaque, *const Request, *const Progress, *?*anyopaque) callconv(.c) Verdict` | `null` | Raw PCM only. Advance one frame on the inference thread. Null state starts a stream. Release and clear it at EOS, cancellation or error. |
+| `speech_batch` | `?*const fn (*anyopaque, Span(SpeechJob)) callconv(.c) void` | `null` | Advance up to max_speakers WAV jobs on one model. Optional tail. |
+| `speech_join_bytes` | `?*const fn (*const anyopaque, body: Str) callconv(.c) u64` | `null` | What this request takes joining a running `speech_batch`, in bytes; 0 = it runs on its own. Asked before choosing the frame scheduler: read-only, no MLX calls. |
 
 ## `quant.zig`
 

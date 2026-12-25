@@ -104,6 +104,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         .vsa = contract,
         .resident = h3.Resident.init(gpa),
     };
+    e.resident.owner = e;
     h3.registerResident(&e.resident);
     return e;
 }

@@ -79,7 +79,7 @@ pub fn loadOutside(sch: *Scheduler, params: anytype, name: []const u8, kind: Kin
         return error.EngineProbeRefused;
     }
     makeRoomInRam(sch, params.entry.id, need);
-    if (!scheduler_mod.skip_mem_preflight and memInsufficientForLoad(need, availForLoad(sch.io, need))) return error.NotEnoughMemory;
+    if (!scheduler_mod.skip_mem_preflight and memInsufficientForLoad(need, availForLoad(sch.registry, sch.io, need))) return error.NotEnoughMemory;
     const spec: Served.Spec = .{ .model_dir = params.model_dir, .model_type = params.config.model_type, .max_concurrent = sch.queue_cap, .config_json = cfg };
     var at = spec;
     // The engine's own window is its to say: no model maximum of ours to check it against.
@@ -170,7 +170,7 @@ pub fn aneAdmit(sch: *Scheduler, params: anytype) bool {
     const need = aneBytes(sch.allocator, params.model_dir, params.ane_slots) orelse return false;
     makeRoomInRam(sch, params.entry.id, need);
     if (!scheduler_mod.skip_mem_preflight) {
-        const avail = availForLoad(sch.io, need);
+        const avail = availForLoad(sch.registry, sch.io, need);
         if (memInsufficientForLoad(need, avail)) {
             log.warn("[ane] {s} needs ~{d:.1} GB on the Neural Engine, {d:.1} GB available; serving it on the GPU\n", .{
                 params.model_dir,
