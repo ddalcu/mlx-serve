@@ -119,6 +119,20 @@ curl http://localhost:11234/v1/messages \
 
 Compatible with Claude Code (`ANTHROPIC_BASE_URL=http://localhost:11234 claude`) and Anthropic SDKs. Supports streaming, tool calling, and extended thinking. Usage always carries `output_tokens_details.thinking_tokens` (0 without thinking; streamed on `message_delta`).
 
+### Streaming long tool inputs
+
+With `"stream": true`, set `"eager_input_streaming": true` on a tool to receive
+`input_json_delta` events while the model writes a long string such as `Write.content`.
+For clients that cannot change tool definitions, start the server with
+`MLX_SERVE_EAGER_TOOL_INPUT=1`. An explicit `false` on a tool overrides that default.
+
+This applies to the first long string declared in the schema and detected within
+the first 4 KiB of a leading Qwen XML tool call. Other inputs and later calls
+retain the default single delta. Concatenate `partial_json` in block order.
+Wait for a successful message before executing a tool. If the final parser cannot
+confirm the name and the streamed prefix, the server sends an SSE `error` and
+ends the stream. Discard the partial input and retry with the option disabled.
+
 ## POST /v1/responses (OpenAI Responses API)
 
 ```bash
