@@ -148,7 +148,7 @@ struct VideoGenView: View {
             // pane unmounts, and no phase change follows: appearing is what
             // brings the player back for the clip you just made.
             syncPlayer(with: service.phase)
-            speechPreset = Self.resolveSpeechPreset()
+            speechPreset = Self.resolveSpeechPreset(models: server.allModels)
             // Freshen the network-model list so LAN entries are current in
             // the picker (discovery lands seconds after the server boots).
             if server.status == .running { Task { await server.refreshModels() } }
@@ -452,7 +452,7 @@ struct VideoGenView: View {
             downloads: downloads,
             onDownloadFinished: {
                 appState.refreshModels()
-                speechPreset = Self.resolveSpeechPreset()
+                speechPreset = Self.resolveSpeechPreset(models: server.allModels)
             },
             persist: persist,
             status: AnyView(residencyRow),
@@ -1817,8 +1817,11 @@ struct VideoGenView: View {
     /// Not the Voice pane's pick: this is a line of dialogue for a video, and
     /// the fast voice is the right default for it. Resolved on appear and
     /// after a download, not in `body`: it walks the model roots.
-    private static func resolveSpeechPreset() -> AudioModelPreset? {
-        AudioModelPreset.all.first { ServerManager.resolveModelDir(repo: $0.repo) != nil }
+    private static func resolveSpeechPreset(models: [ModelInfo] = []) -> AudioModelPreset? {
+        (AudioModelPreset.all + CustomMediaModels.audioPresets(from: models)).first { preset in
+            ServerManager.resolveModelDir(repo: preset.repo) != nil
+                || ServerManager.hasLocalModel(preset.id, in: models)
+        }
     }
 
     @ViewBuilder
