@@ -782,7 +782,7 @@ test "abi plugin: LoadCtx.distOps and DistHooks.supportsTensor return null/false
 
 test "abi plugin: dist rank_bytes follows supports_pipeline and requires the complete pointer" {
     const T = struct {
-        fn bill(_: *const Parsed, _: Str, _: u32, _: u32, _: *u64) callconv(.c) Verdict {
+        fn bill(_: *const Parsed, _: Str, _: u32, _: u32, _: *u64, _: Str) callconv(.c) Verdict {
             return .ok;
         }
     };
@@ -1542,8 +1542,9 @@ pub const DistHooks = extern struct {
     /// Null or absent on older structs = true (legacy pipeline plugins). Read through `supportsPipeline`.
     supports_pipeline: ?*const fn (p: *const Parsed, hosts: u32) callconv(.c) bool = null,
     /// Weight bytes tensor rank `rank` of `size` holds after its load, without KV and transients, read from the pack at
-    /// `model_dir`. Null = the host bills its share of the whole pack. Read through `rankBytes`.
-    rank_bytes: ?*const fn (p: *const Parsed, model_dir: Str, rank: u32, size: u32, out: *u64) callconv(.c) Verdict = null,
+    /// `model_dir`; `settings_json` is what this rank's load gets as `LoadCtx.settings_json`. Null = the host bills its
+    /// share of the whole pack. Read through `rankBytes`.
+    rank_bytes: ?*const fn (p: *const Parsed, model_dir: Str, rank: u32, size: u32, out: *u64, settings_json: Str) callconv(.c) Verdict = null,
 
     pub fn rankBytes(d: *const DistHooks) @FieldType(DistHooks, "rank_bytes") {
         if (d.size < @offsetOf(DistHooks, "rank_bytes") + @sizeOf(@FieldType(DistHooks, "rank_bytes"))) return null;

@@ -732,6 +732,8 @@ const Plan = struct {
     tensor_slots: u32 = 0,
     /// `Caps.tensor_media` of rank 0's plugin: a worker whose plugin says otherwise declines the plan.
     tensor_media: bool = false,
+    /// Rank 0 runs with `--skip-mem-preflight`: a worker loads whatever its own check would say.
+    skip_mem_preflight: bool = false,
 
     fn msg(p: Plan, name_len: usize) Msg {
         return .{ MAGIC, @backingInt(p.mode), @intCast(p.span.start), @intCast(p.span.end), @intCast(p.span.total), @intCast(name_len), p.hidden, p.experts };
@@ -751,7 +753,7 @@ const Plan = struct {
 
     /// The plan's second message: the model's identity, then rank 0's choices for the group.
     fn idMsg(p: Plan, id: u64) Msg {
-        const flags = (p.tensor_slots << 2) | (@as(u32, @intFromBool(p.tensor_media)) << 1) | @intFromBool(p.prefill_overlap);
+        const flags = (p.tensor_slots << 3) | (@as(u32, @intFromBool(p.skip_mem_preflight)) << 2) | (@as(u32, @intFromBool(p.tensor_media)) << 1) | @intFromBool(p.prefill_overlap);
         return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.sum, @intFromBool(p.head8), p.moe_rows, @bitCast(flags) };
     }
 
@@ -766,7 +768,8 @@ const Plan = struct {
         p.moe_rows = @intCast(idm[6]);
         p.prefill_overlap = idm[7] & 1 != 0;
         p.tensor_media = idm[7] & 2 != 0;
-        p.tensor_slots = @as(u32, @bitCast(idm[7])) >> 2;
+        p.skip_mem_preflight = idm[7] & 4 != 0;
+        p.tensor_slots = @as(u32, @bitCast(idm[7])) >> 3;
         return @as(u64, @as(u32, @bitCast(idm[1]))) | @as(u64, @as(u32, @bitCast(idm[2]))) << 32;
     }
 
@@ -1491,7 +1494,8 @@ fn pluginRankBytes(dir: []const u8, config: *const model_mod.ModelConfig, sh: Sh
     const d = plugin_config.tableDist(b.table) orelse return null;
     const bill = d.rankBytes() orelse return null;
     var bytes: u64 = 0;
-    const v = bill(&b.parsed, .of(dir), sh.rank, sh.size, &bytes);
+    var settings: [256]u8 = undefined;
+    const v = bill(&b.parsed, .of(dir), sh.rank, sh.size, &bytes, .of(plugin_driver.loadSettings(&settings, config)));
     if (!v.isOk()) {
         log.err("[preflight] {s} rank {d}/{d}: {s}\n", .{ b.table.name.slice(), sh.rank, sh.size, v.why.slice() });
         return error.ResidentBytesRefused;
@@ -1744,6 +1748,7 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
             self.tensor_slots = if (pluginSupportsTensor(config, self.link.size)) tensorSlots(config.caps(), limit) else 0;
             pl.tensor_slots = self.tensor_slots;
             pl.tensor_media = config.caps().tensor_media;
+            pl.skip_mem_preflight = @import("../scheduler.zig").skip_mem_preflight;
             self.head_steps = headSteps(config, self.tensor_slots, mtp);
             pl.stages = self.head_steps;
             log.info("[dist] tensor plugin: {d} live text slot(s)\n", .{@max(1, pl.tensor_slots)});
@@ -2586,9 +2591,31 @@ pub fn cmdWorker(io: std.Io, allocator: std.mem.Allocator, args: []const []const
     _ = try link.bells[0].wait();
     try sendMsg(&link, Hello.here(short.len).msg(), 0);
     if (short.len > 0) try sendBytes(&link, short, 0);
+    const Plans = struct {
+        io: std.Io,
+        allocator: std.mem.Allocator,
+        link: *const Link,
+        roots: []const []const u8,
+        fn serveNext(p: @This()) !bool {
+            const pmsg = try recvMsg(p.link, 0);
+            return pmsg[0] != OP_STOP and try servePlan(p.io, p.allocator, p.link, p.roots, pmsg);
+        }
+    };
+    try servePlans(Plans{ .io = io, .allocator = allocator, .link = &link, .roots = roots.items });
+}
+
+/// Serves plan after plan until rank 0 stops this worker. A released part's memory leaves MLX's pool and counts as
+/// just unloaded before the next plan's preflight reads what is free, as on the host.
+fn servePlans(plans: anytype) !void {
+    const system = @import("../../../sdk/util/system.zig");
+    const registry = @import("../../../host/registry/registry.zig");
     while (true) {
-        const pmsg = try recvMsg(&link, 0);
-        if (pmsg[0] == OP_STOP or !try servePlan(io, allocator, &link, roots.items, pmsg)) break;
+        _ = mlx.mlx_reset_peak_memory();
+        if (!try plans.serveNext()) return;
+        var peak: usize = 0;
+        _ = mlx.mlx_get_peak_memory(&peak);
+        _ = mlx.mlx_clear_cache();
+        registry.generations().last_unload.record(registry.monotonicMs(), peak -| system.memoryNow().active);
         log.info("[dist] worker: released its part, waiting for the host to load a model\n", .{});
     }
 }
@@ -3242,12 +3269,12 @@ fn servePrefix(link: *const Link, worker: *TensorWorker, m: Msg) !Msg {
     return p.accept(worker, m, &.{}, room);
 }
 
-fn workerTensorPreflight(io: std.Io, dir: []const u8, config: *model_mod.ModelConfig) !void {
+fn workerTensorPreflight(io: std.Io, dir: []const u8, config: *model_mod.ModelConfig, pl: Plan) !void {
     const preflight = @import("../runtime/preflight.zig");
     const sh = config.dist_shard.?;
     const bytes = try pluginRankBytes(dir, config, sh) orelse return;
     config.resident_bill = bytes;
-    if (@import("../scheduler.zig").skip_mem_preflight) return;
+    if (pl.skip_mem_preflight) return;
     const avail = preflight.availForLoad(null, io, bytes);
     if (preflight.memInsufficientForLoad(bytes, avail)) {
         log.err("[preflight] worker rank {d}/{d} needs {d} bytes including headroom, available {d}\n", .{ sh.rank, sh.size, preflight.loadRequirementBytes(bytes), avail });
@@ -3263,15 +3290,15 @@ fn servePluginTensor(io: std.Io, allocator: std.mem.Allocator, link: *const Link
         }
     };
     config.dist_shard = .{ .rank = link.rank, .size = link.size };
-    workerTensorPreflight(io, dir, config) catch |err| {
-        fail.send(link, LOAD_FAILED);
-        return err;
-    };
     const b_cfg = config.plugin orelse {
         fail.send(link, LOAD_FAILED);
         return error.NotPluginServed;
     };
     if (!pl.stages) dropHead(config);
+    workerTensorPreflight(io, dir, config, pl) catch |err| {
+        fail.send(link, LOAD_FAILED);
+        return err;
+    };
     const s = mlx.gpuStream();
     var dist_ops = tensorOps(link, pl.prefill_overlap);
     var xfm = plugin_driver.loadWithDist(io, allocator, config, dir, s, &dist_ops) catch |err| {
@@ -4664,15 +4691,15 @@ test "dist preflight: plugin rank bytes on the host before and after planning an
         fn supports(_: *const abi.Parsed, n: u32) callconv(.c) bool {
             return n == 2;
         }
-        fn bill(_: *const abi.Parsed, dir: abi.Str, rank: u32, size: u32, out: *u64) callconv(.c) abi.Verdict {
+        fn bill(_: *const abi.Parsed, dir: abi.Str, rank: u32, size: u32, out: *u64, settings: abi.Str) callconv(.c) abi.Verdict {
             if (!std.mem.eql(u8, dir.slice(), "/m/Toy") or size != 2) return abi.Verdict.refuse(.failed, "wrong pack or group");
-            out.* = 311 + rank;
+            out.* = (if (std.mem.indexOf(u8, settings.slice(), "\"accel\":false") != null) @as(u64, 211) else 311) + rank;
             return .ok;
         }
         fn whole(_: *const abi.Parsed, _: abi.Str, _: abi.Str, _: u64, _: *u64) callconv(.c) abi.Verdict {
             return abi.Verdict.refuse(.failed, "unexpected whole pack scan");
         }
-        fn refuse(_: *const abi.Parsed, _: abi.Str, _: u32, _: u32, _: *u64) callconv(.c) abi.Verdict {
+        fn refuse(_: *const abi.Parsed, _: abi.Str, _: u32, _: u32, _: *u64, _: abi.Str) callconv(.c) abi.Verdict {
             return abi.Verdict.refuse(.failed, "bad rank header");
         }
     };
@@ -4705,6 +4732,9 @@ test "dist preflight: plugin rank bytes on the host before and after planning an
     try std.testing.expectEqual(480, try hostShare(dir, &cfg, 800));
     hooks.rank_bytes = &T.bill;
     try std.testing.expectEqual(311, try hostShare(dir, &cfg, 800));
+    cfg.accel_declined = true;
+    try std.testing.expectEqual(211, try hostShare(dir, &cfg, 800));
+    cfg.accel_declined = false;
     try std.testing.expectEqual(311, try preflight.residentModelDiskBytes(a, io, dir, &cfg));
     cluster().peer_slot = .{ .link = undefined, .mode = .tensor, .model = dir, .split = null, .planned = true };
     defer cluster().peer_slot = null;
@@ -4715,16 +4745,54 @@ test "dist preflight: plugin rank bytes on the host before and after planning an
     const saved = mem.*;
     defer mem.* = saved;
     mem.load_available = preflight.loadRequirementBytes(312);
-    try workerTensorPreflight(io, dir, &cfg);
+    var pl: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = 8, .total = 8 }, .hidden = 0, .experts = 0 };
+    try workerTensorPreflight(io, dir, &cfg, pl);
     try std.testing.expectEqual(312, cfg.resident_bill);
     mem.load_available = preflight.loadRequirementBytes(312) - 1;
-    try std.testing.expectError(error.InsufficientMemory, workerTensorPreflight(io, dir, &cfg));
+    try std.testing.expectError(error.InsufficientMemory, workerTensorPreflight(io, dir, &cfg, pl));
+    pl.skip_mem_preflight = true;
+    try workerTensorPreflight(io, dir, &cfg, pl);
+    pl.skip_mem_preflight = false;
     hooks.rank_bytes = null;
-    try workerTensorPreflight(io, dir, &cfg);
+    try workerTensorPreflight(io, dir, &cfg, pl);
     hooks.rank_bytes = &T.refuse;
-    try std.testing.expectError(error.ResidentBytesRefused, workerTensorPreflight(io, dir, &cfg));
+    try std.testing.expectError(error.ResidentBytesRefused, workerTensorPreflight(io, dir, &cfg, pl));
     cfg.dist_shard = null;
     try std.testing.expectError(error.ResidentBytesRefused, preflight.residentModelDiskBytes(a, io, dir, &cfg));
+}
+
+test "dist: what a worker's released part held counts as just unloaded before its next plan" {
+    const registry = @import("../../../host/registry/registry.zig");
+    const mark = &registry.generations().last_unload;
+    const saved = mark.*;
+    defer mark.* = saved;
+    mark.* = .{};
+    const Plans = struct {
+        const held = 8 << 20;
+        served: u32 = 0,
+        freed: u64 = 0,
+        pool: usize = 0,
+        fn serveNext(p: *@This()) !bool {
+            p.served += 1;
+            if (p.served == 2) {
+                p.freed = registry.generations().last_unload.bytes;
+                _ = mlx.mlx_get_cache_memory(&p.pool);
+                return false;
+            }
+            const cpu = mlx.mlx_default_cpu_stream_new();
+            defer _ = mlx.mlx_stream_free(cpu);
+            var part = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(part);
+            try mlx.check(mlx.mlx_zeros(&part, &.{held}, 1, .uint8, cpu));
+            try evalOne(part);
+            return true;
+        }
+    };
+    var plans: Plans = .{};
+    try servePlans(&plans);
+    try std.testing.expectEqual(2, plans.served);
+    try std.testing.expect(plans.freed >= Plans.held);
+    try std.testing.expectEqual(0, plans.pool);
 }
 
 test "after the stop message rank 0 sends the worker nothing more" {
@@ -5170,13 +5238,15 @@ test "dist: prefill overlap follows rank zero's tensor pair plan" {
     for ([_]bool{ false, true }) |on| {
         const pl: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = 2, .total = 2 }, .hidden = 128, .experts = 0, .prefill_overlap = on };
         var got = try Plan.parse(pl.msg(4));
-        for ([_]u32{ 0, 1, 32, std.math.maxInt(u30) }) |slots| {
+        for ([_]u32{ 0, 1, 32, std.math.maxInt(u29) }) |slots| {
             var sent = pl;
             sent.tensor_slots = slots;
             sent.tensor_media = slots == 1;
+            sent.skip_mem_preflight = slots == 32;
             try std.testing.expectEqual(@as(u64, 42), try got.takeIdMsg(sent.idMsg(42)));
             try std.testing.expectEqual(slots, got.tensor_slots);
             try std.testing.expectEqual(slots == 1, got.tensor_media);
+            try std.testing.expectEqual(slots == 32, got.skip_mem_preflight);
             try std.testing.expectEqual(on, got.prefill_overlap);
         }
         for ([_]u32{ 2, 4 }) |n| {

@@ -418,7 +418,7 @@ pub fn preflightVerdict(weights_bytes: u64, drafter_bytes: u64, avail_bytes: u64
 pub fn loadRequirementBytes(weights_bytes: u64) u64 {
     const HEADROOM_CAP: u64 = 6 * 1024 * 1024 * 1024;
     const headroom: u64 = @min(weights_bytes / 8, HEADROOM_CAP) + 1024 * 1024 * 1024;
-    return weights_bytes + headroom;
+    return weights_bytes +| headroom;
 }
 
 /// The `iogpu.wired_limit_mb` that admits a load needing `need` bytes when Metal's working-set limit (`gpu_limit`)
@@ -722,6 +722,11 @@ test "settledAvail: a refused reading waits while freed memory still reaches the
     var fits = Seq{ .vals = &.{0} };
     try std.testing.expectEqual(200 * GB, settledAvail(10 * GB, 200 * GB, &fits, Seq.measure, Seq.pause));
     try std.testing.expectEqual(@as(usize, 0), fits.i);
+}
+
+test "loadRequirementBytes: a bill past every Mac's memory is refused, not wrapped" {
+    try std.testing.expectEqual(std.math.maxInt(u64), loadRequirementBytes(std.math.maxInt(u64)));
+    try std.testing.expect(memInsufficientForLoad(std.math.maxInt(u64) - 1, 512 << 30));
 }
 
 test "waitForUnload: only a load an unload just freed room for waits" {
