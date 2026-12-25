@@ -1582,7 +1582,7 @@ test "inkling2 kernels: at its narrowest group the mid kernel folds every sum" {
         const messages: ?ops.Array = if (case.messages) try randomRow(&g, a, seed + 4, &.{ 4, 1, hidden }, 1.0, .float32) else null;
         const st = try randomRow(&g, a, seed + 5, &.{ 1, taps - 1, 2 * @as(c_int, @intCast(cfg.kvDim())) + 2 * hidden }, 1.0, .float32);
         const got = try kernels.mid(&g, L, body, attn, null, h, normed, blocks, st, messages);
-        const want = try layers.mid(&g, L, body, attn, h, normed, blocks, st, if (messages) |m| try g.contiguous(try g.transpose(try g.reshape(m, &.{ 4, 1, 1, hidden }), &.{ 2, 1, 0, 3 })) else null);
+        const want = try layers.mid(&g, L, body, attn, h, normed, blocks, st, if (messages) |m| try g.contiguous(try g.transpose(try g.reshape(m, &.{ 4, 1, 1, hidden }), &.{ 2, 1, 0, 3 })) else null, body.cfg.top_k);
         try expectClose(got.residual, want.residual, 1e-4, "residual at 32 threads");
         try expectClose(got.x, want.x, 2e-2, "mlp input at 32 threads");
     }
@@ -1614,7 +1614,7 @@ test "inkling2 kernels: the mid kernels serve the values of the chain they repla
         const st = try randomRow(&g, a, seed + 5, &.{ 1, taps - 1, 2 * @as(c_int, @intCast(cfg.kvDim())) + 2 * hidden }, 1.0, .float32);
         const got = try kernels.mid(&g, L, body, attn, null, h, normed, blocks, st, messages);
         // The chain's messages are `[1, S, 4, D]`.
-        const want = try layers.mid(&g, L, body, attn, try g.astype(h, .float32), normed, blocks, st, if (messages) |m| try g.contiguous(try g.transpose(try g.reshape(m, &.{ 4, rows, 1, hidden }), &.{ 2, 1, 0, 3 })) else null);
+        const want = try layers.mid(&g, L, body, attn, try g.astype(h, .float32), normed, blocks, st, if (messages) |m| try g.contiguous(try g.transpose(try g.reshape(m, &.{ 4, rows, 1, hidden }), &.{ 2, 1, 0, 3 })) else null, body.cfg.top_k);
         const tol: f32 = if (dt == .float32) 1e-4 else 0.1;
         try expectClose(got.residual, want.residual, tol, "residual");
         try expectClose(got.x, want.x, @max(tol, 2e-2), "mlp input");
@@ -1678,7 +1678,7 @@ test "inkling2 kernels: wide prefill 1-TG stream kernels and looped router GEMM 
         const attn = try randomRow(&g, a, seed + 4, &.{ 1, rows, q_dim }, 1.0, .bfloat16);
         const st = try randomRow(&g, a, seed + 5, &.{ 1, taps - 1, 2 * @as(c_int, @intCast(cfg.kvDim())) + 2 * hidden }, 1.0, .float32);
         const got_mid = try kernels.mid(&g, L, body, attn, null, h, got_pre.normed, blocks, st, got_pre.messages);
-        const want_mid = try layers.mid(&g, L, body, attn, try g.astype(h, .float32), want_pre.normed, blocks, st, msgs_want);
+        const want_mid = try layers.mid(&g, L, body, attn, try g.astype(h, .float32), want_pre.normed, blocks, st, msgs_want, body.cfg.top_k);
         try expectClose(got_mid.residual, want_mid.residual, 0.1, "wide mid residual");
         try expectClose(got_mid.x, want_mid.x, 0.1, "wide mid x");
         const want_scores = try g.matmul(try g.astype(got_mid.x, .float32), try g.transpose(L.router, &.{ 1, 0 }));
@@ -1805,7 +1805,7 @@ test "inkling2 kernels: the expert tail kernels serve the stream and the conv st
         const op = try randomRow(&g, a, seed + 9, &.{ 1, rows, hidden }, 1.0, dt);
         const scores = try g.matmul(try g.astype(x, .float32), try g.transpose(L.router, &.{ 1, 0 }));
         const got = try kernels.experts(&g, &L, cfg, &.{ .x = x, .scores = scores, .residual = residual, .blocks = null, .op = op }, kp, vp, st, null);
-        const want = try layers.tail(&g, &L, &body, &.{ .x = x, .idx = r.idx, .weights = r.weights, .residual = residual, .blocks = null, .attn_state = x }, st);
+        const want = try layers.tail(&g, &L, &body, &.{ .x = x, .idx = r.idx, .weights = r.weights, .residual = residual, .blocks = null, .attn_state = x }, st, body.cfg.top_k);
         // The bf16 sums reach 20 and over, where one bf16 step is 0.125: a last-bit flip or two is not a miss.
         const tol: f32 = if (dt == .float32) 2e-3 else 0.3;
         var label: [96]u8 = undefined;
@@ -5986,5 +5986,127 @@ test "inkling2 depth stack: multi-pass forward bounds parent graph handles acros
         for (got) |v| try testing.expect(std.math.isFinite(v));
         try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(s.whole), std.mem.sliceAsBytes(got));
         try testing.expect(live_handles <= tc.max_handles);
+    }
+}
+
+test "inkling2 kernels: calibrated top-k and token_alpha agree across topK, ups, topKGroup, and layers.route" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const a = testing.allocator;
+    var s = try Stage.init(a);
+    defer s.deinit();
+    const k_train: u32 = 8;
+    const base_cfg = s.body.cfg;
+    const hidden: c_int = @intCast(base_cfg.hidden_size);
+    const inter: c_int = 64;
+    const num_experts: u32 = 32;
+
+    var g_setup = ops.Graph.init(a, fx_stream);
+    defer g_setup.deinit();
+    var L = s.body.layers[3];
+    L.router = try randomRow(&g_setup, a, 9980, &.{ @intCast(num_experts), hidden }, 0.3, .float32);
+    L.router_bias = try randomRow(&g_setup, a, 9981, &.{@intCast(num_experts)}, 0.05, .float32);
+    L.gate_up = try packedBank(&g_setup, a, 9982, &.{ @intCast(num_experts), 2 * inter, hidden }, 3, 64, .affine);
+    L.down = try packedBank(&g_setup, a, 9983, &.{ @intCast(num_experts), hidden, inter }, 3, 64, .affine);
+    L.gate_up_scale = .{};
+    L.down_scale = .{};
+
+    var stock_cfg = base_cfg;
+    stock_cfg.num_experts = num_experts;
+    stock_cfg.top_k = k_train;
+    stock_cfg.k_norm = k_train;
+    stock_cfg.moe_intermediate_size = @intCast(inter);
+    const x1 = try randomRow(&g_setup, a, 9984, &.{ 1, 1, hidden }, 0.5, .bfloat16);
+    const x3 = try randomRow(&g_setup, a, 9985, &.{ 1, 3, hidden }, 0.5, .bfloat16);
+    const r_stock = try layers.route(&g_setup, &L, &stock_cfg, x1);
+    try expectClose(r_stock.weights, r_stock.weights, 0, "eval stock");
+    const stock_idx_buf = try a.alloc(u32, k_train);
+    defer a.free(stock_idx_buf);
+    const stock_wts_buf = try a.alloc(f32, k_train);
+    defer a.free(stock_wts_buf);
+    @memcpy(stock_idx_buf, mlx.mlx_array_data_uint32(r_stock.idx).?[0..k_train]);
+    @memcpy(stock_wts_buf, mlx.mlx_array_data_float32(r_stock.weights).?[0..k_train]);
+
+    for ([_]u32{ 4, 6, 8, 12, 16 }) |k_out| {
+        var g = ops.Graph.init(a, fx_stream);
+        defer g.deinit();
+        var cfg = stock_cfg;
+        cfg.top_k = k_out;
+        cfg.k_norm = k_train;
+
+        const scale_arr = try g.fromSlice(f32, &.{cfg.route_scale}, &.{1});
+        const sc1 = try g.matmul(try g.astype(x1, .float32), try g.transpose(L.router, &.{ 1, 0 }));
+        const sc3 = try g.matmul(try g.astype(x3, .float32), try g.transpose(L.router, &.{ 1, 0 }));
+
+        const tk1 = try kernels.topKCalibrated(&g, sc1, L.router_bias, scale_arr, @intCast(k_out), @intCast(k_train));
+        const lay1 = try layers.route(&g, &L, &cfg, x1);
+        try expectClose(try g.astype(tk1[0], .float32), try g.astype(lay1.idx, .float32), 0, "topK idx vs layers.route");
+        try expectClose(tk1[1], lay1.weights, 1e-5, "topK wts vs layers.route");
+
+        const ups1 = try kernels.ups(&g, &L, &cfg, x1, .{ .scores = sc1 });
+        try expectClose(try g.astype(ups1[1], .float32), try g.astype(tk1[0], .float32), 0, "ups ROUTE idx vs topK");
+        try expectClose(ups1[2], tk1[1], 1e-6, "ups ROUTE wts vs topK");
+
+        const tkg3 = try kernels.topKGroupCalibrated(&g, sc3, L.router_bias, scale_arr, @intCast(k_out), @intCast(k_train), num_experts);
+        const tk3 = try kernels.topKCalibrated(&g, sc3, L.router_bias, scale_arr, @intCast(k_out), @intCast(k_train));
+        try expectClose(try g.astype(tkg3[0], .float32), try g.astype(tk3[0], .float32), 0, "topKGroup idx vs topK");
+        try expectClose(tkg3[1], tk3[1], 0, "topKGroup wts vs topK");
+
+        const got_wts = mlx.mlx_array_data_float32(tk1[1]).?[0..k_out];
+        var w_sum: f64 = 0;
+        for (got_wts) |v| w_sum += @floatCast(v);
+        if (k_out < k_train) try testing.expect(w_sum < @as(f64, cfg.route_scale) - 0.1);
+        if (k_out > k_train) {
+            try testing.expect(w_sum > @as(f64, cfg.route_scale) + 0.1);
+            const got_idx = mlx.mlx_array_data_uint32(tk1[0]).?[0..k_out];
+            for (0..k_train) |j| {
+                var found = false;
+                for (0..k_train) |m| {
+                    if (got_idx[j] == stock_idx_buf[m]) {
+                        try testing.expectApproxEqAbs(stock_wts_buf[m], got_wts[j], 1e-5);
+                        found = true;
+                        break;
+                    }
+                }
+                try testing.expect(found);
+            }
+        }
+
+        const kp = try randomRow(&g, a, 9986, &.{ 1, 1, @intCast(cfg.kvDim()) }, 0.2, .bfloat16);
+        const vp = try randomRow(&g, a, 9987, &.{ 1, 1, @intCast(cfg.kvDim()) }, 0.2, .bfloat16);
+        const op = try randomRow(&g, a, 9988, &.{ 1, 1, hidden }, 0.2, .bfloat16);
+        const sw: c_int = @intCast(2 * cfg.kvDim() + 2 * cfg.hidden_size);
+        const st = try randomRow(&g, a, 9989, &.{ 1, @intCast(cfg.sconv_kernel - 1), sw }, 0.2, .float32);
+        const mid: kernels.Middle = .{
+            .x = x1,
+            .scores = sc1,
+            .residual = try g.astype(x1, .float32),
+            .blocks = null,
+            .op = op,
+        };
+        const tail = try kernels.experts(&g, &L, &cfg, &mid, kp, vp, st, null);
+        // Compare full experts() output against uncalibrated routing (k_norm = k_out) to pin k_norm propagation.
+        var uncal_cfg = cfg;
+        uncal_cfg.k_norm = k_out;
+        const tail_uncal = try kernels.experts(&g, &L, &uncal_cfg, &mid, kp, vp, st, null);
+        if (k_out == k_train) {
+            try expectClose(tail.h, tail_uncal.h, 0, "k_out == k_train matches uncalibrated");
+        } else {
+            const diff = try parity.maxAbsDiffF32(tail.h, tail_uncal.h, fx_stream);
+            try testing.expect(diff > 1e-4);
+        }
+        // Also compare against independent calibrated layer reference chain using route() + tail().
+        const r_ref = try layers.route(&g, &L, &cfg, x1);
+        var ref_body = s.body.*;
+        ref_body.cfg = cfg;
+        const ref_mid: layers.Mid = .{
+            .x = x1,
+            .idx = r_ref.idx,
+            .weights = r_ref.weights,
+            .residual = mid.residual,
+            .blocks = null,
+            .attn_state = op,
+        };
+        const ref_tail = try layers.tail(&g, &L, &ref_body, &ref_mid, st, ref_body.cfg.top_k);
+        try expectClose(tail.h, ref_tail.h, 5e-2, "calibrated experts() matches layer reference");
     }
 }

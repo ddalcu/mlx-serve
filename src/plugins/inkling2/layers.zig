@@ -598,11 +598,23 @@ pub const Route = struct { idx: Array, weights: Array };
 
 pub fn route(g: *Graph, L: *const Layer, cfg: *const Config, x: Array) !Route {
     const top_k: c_int = @intCast(cfg.top_k);
+    const k_norm: c_int = @intCast(cfg.routeNormK());
     const scores = try g.sigmoid(try g.matmul(try g.astype(x, .float32), try g.transpose(L.router, &.{ 1, 0 })));
-    const picked = try g.argpartition(try g.neg(try g.add(scores, L.router_bias)), top_k - 1, -1);
-    const idx = try g.astype(try g.sliceAxis(picked, 2, 0, top_k), .uint32);
-    const raw = try g.takeAlong(scores, idx, -1);
-    return .{ .idx = idx, .weights = try g.mulScalar(try g.div(raw, try g.addScalar(try g.sum(raw, -1, true), 1e-20)), cfg.route_scale) };
+    const key = try g.add(scores, L.router_bias);
+    if (k_norm == top_k) {
+        const picked = try g.argpartition(try g.neg(key), top_k - 1, -1);
+        const idx = try g.astype(try g.sliceAxis(picked, 2, 0, top_k), .uint32);
+        const raw = try g.takeAlong(scores, idx, -1);
+        return .{ .idx = idx, .weights = try g.mulScalar(try g.div(raw, try g.addScalar(try g.sum(raw, -1, true), 1e-20)), cfg.route_scale) };
+    }
+    const k_rank = @max(top_k, k_norm);
+    const ordered = try g.argsort(try g.neg(key), -1);
+    const idx_rank = try g.astype(try g.sliceAxis(ordered, 2, 0, k_rank), .uint32);
+    const raw_rank = try g.takeAlong(scores, idx_rank, -1);
+    const denom = try g.addScalar(try g.sum(try g.sliceAxis(raw_rank, 2, 0, k_norm), -1, true), 1e-20);
+    const idx = if (top_k == k_rank) idx_rank else try g.sliceAxis(idx_rank, 2, 0, top_k);
+    const raw = if (top_k == k_rank) raw_rank else try g.sliceAxis(raw_rank, 2, 0, top_k);
+    return .{ .idx = idx, .weights = try g.mulScalar(try g.div(raw, denom), cfg.route_scale) };
 }
 
 /// A call's (row, pick) pairs as the banks read them: `rows` `[N, 1, D]` (or one row broadcast over its picks) and
@@ -669,7 +681,7 @@ pub fn oProj(g: *Graph, L: *const Layer, w: *const Body, attn: Array) !Array {
 
 /// The gated attention rows to the MLP's input: the output projection and its conv, the block boundary or the
 /// residual, depth attention, the loop's message gate, the norm and the router. Pure: no cache call.
-pub fn mid(g: *Graph, L: *const Layer, w: *const Body, attn: Array, stream: Array, normed: Array, blocks: ?Array, st: ?Array, messages: ?Array) !Mid {
+pub fn mid(g: *Graph, L: *const Layer, w: *const Body, attn: Array, stream: Array, normed: Array, blocks: ?Array, st: ?Array, messages: ?Array, visit_top_k: u32) !Mid {
     const cfg = &w.cfg;
     const dt = ops.dtype(attn);
     const kv_dim: c_int = @intCast(cfg.kvDim());
@@ -688,7 +700,8 @@ pub fn mid(g: *Graph, L: *const Layer, w: *const Body, attn: Array, stream: Arra
     var m = try row(g, try depthAttention(g, stack, try plainNorm(g, residual, w.ones), L.mlp_query), 0);
     if (messages) |msg| m = try messageGate(g, w, &(L.gates orelse return error.Inkling2NoMessageGate), 3, m, try row(g, msg, 3));
     const x = try g.astype(try g.rmsNorm(m, L.post_norm, cfg.rms_norm_eps), dt);
-    const r = try route(g, L, cfg, x);
+    var vcfg: Config = undefined;
+    const r = try route(g, L, cfg.withTopK(visit_top_k, &vcfg), x);
     return .{ .x = x, .idx = r.idx, .weights = r.weights, .residual = residual, .blocks = opened, .attn_state = ac.state };
 }
 
@@ -696,11 +709,12 @@ pub fn mid(g: *Graph, L: *const Layer, w: *const Body, attn: Array, stream: Arra
 pub const Tail = struct { h: Array, mlp_state: Array };
 
 /// The experts, the MLP's conv and the final add. Pure: no cache call.
-pub fn tail(g: *Graph, L: *const Layer, w: *const Body, m: *const Mid, st: ?Array) !Tail {
+pub fn tail(g: *Graph, L: *const Layer, w: *const Body, m: *const Mid, st: ?Array, visit_top_k: u32) !Tail {
     const cfg = &w.cfg;
     const kv_dim: c_int = @intCast(cfg.kvDim());
     const hidden: c_int = @intCast(cfg.hidden_size);
-    const y = try expertSum(g, L, cfg, m.x, .{ .idx = m.idx, .weights = m.weights });
+    var vcfg: Config = undefined;
+    const y = try expertSum(g, L, cfg.withTopK(visit_top_k, &vcfg), m.x, .{ .idx = m.idx, .weights = m.weights });
     const mc = try shortConv(g, y, L.mlp_conv, try stateColumns(g, st, 2 * kv_dim + hidden, hidden));
     return .{ .h = try g.astype(try g.add(m.residual, try g.astype(mc.out, .float32)), ops.dtype(m.x)), .mlp_state = mc.state };
 }
@@ -710,12 +724,12 @@ pub const Post = struct { h: Array, blocks: ?Array };
 
 /// One layer visit. `blocks` `[1, S, N, D]` are the depth blocks open so far (null = none); `messages`
 /// `[1, S, 4, D]` on a later loop pass. Returns the new stream and, on a boundary layer, the stack it leaves.
-pub fn layerForward(L: *const Layer, w: *const Body, c: *Ctx, h: Array, blocks: ?Array, messages: ?Array) !Post {
+pub fn layerForward(L: *const Layer, w: *const Body, c: *Ctx, h: Array, blocks: ?Array, messages: ?Array, visit_top_k: u32) !Post {
     const g = c.g;
     const st = try kv.state(c, .conv);
     const p = try prepare(g, L, w, &try project(g, L, w, h, blocks, messages), st);
-    const m = try mid(g, L, w, try attend(c, L, w, &p), p.stream, p.normed, blocks, st, messages);
-    const t = try tail(g, L, w, &m, st);
+    const m = try mid(g, L, w, try attend(c, L, w, &p), p.stream, p.normed, blocks, st, messages, visit_top_k);
+    const t = try tail(g, L, w, &m, st, visit_top_k);
     try kv.setState(c, .conv, try g.concat(&.{ p.k_state, p.v_state, m.attn_state, t.mlp_state }, 2));
     return .{ .h = t.h, .blocks = m.blocks };
 }

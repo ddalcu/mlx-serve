@@ -153,6 +153,7 @@ fn parseSettingsOf(a: std.mem.Allocator, o: model_settings.Override) ![]const u8
         .rows => |n| try w.writer.print(",\"stream_experts\":{d}", .{n}),
     };
     if (o.loopcd) |l| try w.writer.print(",\"loopcd\":{s}", .{l});
+    if (o.pass_topk) |p| try w.writer.print(",\"pass_topk\":{s}", .{p});
     const body = w.written();
     if (body.len == 0) return a.dupe(u8, "");
     return std.fmt.allocPrint(a, "{{{s}}}", .{body[1..]});
@@ -527,6 +528,8 @@ test "plugin parse settings: the pack's stream_experts and loopcd, as the plugin
         .{ .o = .{ .stream_experts = .{ .rows = 32 } }, .want = "{\"stream_experts\":32}" },
         .{ .o = .{ .loopcd = "\"hidden\"" }, .want = "{\"loopcd\":\"hidden\"}" },
         .{ .o = .{ .stream_experts = .on, .loopcd = "{\"mode\":\"logits\"}" }, .want = "{\"stream_experts\":true,\"loopcd\":{\"mode\":\"logits\"}}" },
+        .{ .o = .{ .pass_topk = "[8,4,8,12,8]" }, .want = "{\"pass_topk\":[8,4,8,12,8]}" },
+        .{ .o = .{ .loopcd = "\"hidden\"", .pass_topk = "{\"widths\":[8,4,8,12,8],\"token_alpha\":true}" }, .want = "{\"loopcd\":\"hidden\",\"pass_topk\":{\"widths\":[8,4,8,12,8],\"token_alpha\":true}}" },
     }) |k| {
         const got = try parseSettingsOf(a, k.o);
         defer a.free(got);

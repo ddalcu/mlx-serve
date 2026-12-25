@@ -1093,7 +1093,7 @@ fn rankDepth(_: Shape) usize {
     return RANK;
 }
 
-const topk_launch = metal.Launch{ .name = "msv_inkling2_topk", .inputs = &.{ "SC", "RB", "PR" }, .outputs = &.{ "IDX", "WTS" }, .source = source("plugins/inkling2/kernels/topk.metal"), .tg_bytes = 4 * EXPERTS + 8 * PICKS, .m1 = 928, .m2 = 928 };
+const topk_launch = metal.Launch{ .name = "msv_inkling2_topk", .inputs = &.{ "SC", "RB", "PR" }, .outputs = &.{ "IDX", "WTS" }, .source = source("plugins/inkling2/kernels/topk.metal"), .tg_bytes = 4 * EXPERTS + 8 * 16, .m1 = 928, .m2 = 928 };
 
 /// The router's picks: `rows` x PICKS x EXPERTS. A row's indices, then its weights.
 const TopK = struct {
@@ -1101,6 +1101,7 @@ const TopK = struct {
     launch: *const metal.Launch = &topk_launch,
     arena: std.heap.ArenaAllocator,
     shape: Shape = undefined,
+    k_norm: usize = 0,
     sc: []f64 = &.{},
     rb: []f64 = &.{},
     pr: f64 = 0,
@@ -1111,19 +1112,32 @@ const TopK = struct {
         return .{ .rig = metal.Rig.init(a), .arena = .init(a) };
     }
 
+    fn initCal(a: std.mem.Allocator, k_norm: usize) TopK {
+        return .{ .rig = metal.Rig.init(a), .arena = .init(a), .k_norm = k_norm };
+    }
+
+    fn normK(self: *const TopK) usize {
+        return if (self.k_norm > 0) self.k_norm else self.shape.n;
+    }
+
     pub fn deinit(self: *TopK) void {
         self.rig.deinit();
         self.arena.deinit();
     }
 
-    pub fn geometry(_: *const TopK, shape: Shape) ?metal.Geometry {
-        if (shape.rows == 0 or shape.n != PICKS or shape.k != EXPERTS) return null;
-        const out: []const c_int = &.{ 1, @intCast(shape.rows), PICKS };
+    pub fn geometry(self: *const TopK, shape: Shape) ?metal.Geometry {
+        if (shape.rows == 0 or shape.n == 0 or shape.n > 16 or shape.k != EXPERTS) return null;
+        if (self.k_norm == 0 and shape.n != PICKS) return null;
+        const k: c_int = @intCast(shape.n);
+        const kn: c_int = if (self.k_norm > 0) @intCast(self.k_norm) else k;
+        const out: []const c_int = &.{ 1, @intCast(shape.rows), k };
         var g = metal.Geometry{ .grid = .{ EXPERTS, @intCast(shape.rows), 1 }, .tg = .{ EXPERTS, 1, 1 } };
         g.out(out, .uint32);
         g.out(out, .float32);
         g.int("E", @as(c_int, EXPERTS));
-        g.int("K", @as(c_int, PICKS));
+        g.int("K", k);
+        g.int("KNORM", kn);
+        g.int("KRANK", @max(k, kn));
         return g;
     }
 
@@ -1178,11 +1192,11 @@ const TopK = struct {
     }
 
     pub fn count(self: *const TopK) usize {
-        return 2 * self.shape.rows * PICKS;
+        return 2 * self.shape.rows * self.shape.n;
     }
 
     fn half(shape: Shape) usize {
-        return shape.rows * PICKS;
+        return shape.rows * shape.n;
     }
 
     fn sigmoid(x: f64) f64 {
@@ -1190,7 +1204,7 @@ const TopK = struct {
     }
 
     /// Row `r`'s picks by rank in float64 (ties to the lower index; a NaN ranks nowhere), and how many ranked.
-    fn rank(self: *const TopK, r: usize, sel: *[PICKS]usize) usize {
+    fn rank(self: *const TopK, r: usize, sel: []usize) usize {
         var keys: [EXPERTS]f64 = undefined;
         for (&keys, 0..) |*k, e| k.* = sigmoid(self.sc[r * EXPERTS + e]) + self.rb[e];
         var used: [EXPERTS]bool = @splat(false);
@@ -1214,12 +1228,15 @@ const TopK = struct {
 
     /// The weights of row `r`'s picks, their sum run by `ctx`.
     fn weights(self: *const TopK, r: usize, ctx: anytype, idx: []f64, wts: []f64) void {
-        var sel: [PICKS]usize = undefined;
-        const ranked = self.rank(r, &sel);
-        var raw: [PICKS]f64 = @splat(0);
-        for (sel[0..ranked], raw[0..ranked]) |e, *v| v.* = sigmoid(self.sc[r * EXPERTS + e]);
-        const total = ctx.add(&raw);
-        for (idx, wts, sel, raw) |*i, *w, e, v| {
+        const k = self.shape.n;
+        const kn = self.normK();
+        const kr = @max(k, kn);
+        var sel_buf: [16]usize = undefined;
+        const ranked = self.rank(r, sel_buf[0..kr]);
+        var raw_buf: [16]f64 = @splat(0);
+        for (sel_buf[0..ranked], raw_buf[0..ranked]) |e, *v| v.* = sigmoid(self.sc[r * EXPERTS + e]);
+        const total = ctx.add(raw_buf[0..kn]);
+        for (idx, wts, sel_buf[0..k], raw_buf[0..k]) |*i, *w, e, v| {
             i.* = @floatFromInt(e);
             w.* = v / (total + 1e-20) * self.pr;
         }
@@ -1233,8 +1250,9 @@ const TopK = struct {
                 return x;
             }
         };
+        const k = self.shape.n;
         const n = half(self.shape);
-        for (0..self.shape.rows) |r| self.weights(r, exact{}, want[r * PICKS ..][0..PICKS], want[n + r * PICKS ..][0..PICKS]);
+        for (0..self.shape.rows) |r| self.weights(r, exact{}, want[r * k ..][0..k], want[n + r * k ..][0..k]);
         @memcpy(mag, want);
     }
 
@@ -1246,8 +1264,9 @@ const TopK = struct {
                 return spec.sumIn(x.acc, x.order, t);
             }
         };
+        const k = self.shape.n;
         const n = half(self.shape);
-        for (0..self.shape.rows) |r| self.weights(r, In{ .acc = acc, .order = order }, out[r * PICKS ..][0..PICKS], out[n + r * PICKS ..][0..PICKS]);
+        for (0..self.shape.rows) |r| self.weights(r, In{ .acc = acc, .order = order }, out[r * k ..][0..k], out[n + r * k ..][0..k]);
     }
 
     fn fail(self: *TopK, comptime fmt: []const u8, args: anytype) []const u8 {
@@ -1256,33 +1275,35 @@ const TopK = struct {
 
     /// The stated rule on the device's picks: each ranked slot holds an expert whose key is the float64 key of that
     /// rank (two keys fp32 cannot tell apart may swap), never a NaN one; a slot past the ranked keeps its own index
-    /// at weight zero; the weights are the picks' sigmoids over their sum.
+    /// at weight zero; the weights are the picks' sigmoids over the top-`k_norm` sum.
     pub fn check(self: *TopK, _: spec.Gate) !?[]const u8 {
         const bytes = self.rig.outputBytes();
+        const k_out = self.shape.n;
+        const kn = self.normK();
+        const kr = @max(k_out, kn);
         const n = half(self.shape);
         for (0..self.shape.rows) |r| {
-            var want: [PICKS]usize = undefined;
-            const ranked = self.rank(r, &want);
+            var want: [16]usize = undefined;
+            const ranked = self.rank(r, want[0..kr]);
             var total: f64 = 0;
-            var sig: [PICKS]f64 = @splat(0);
-            for (0..PICKS) |k| {
-                const e: usize = @intFromFloat(spec.read(.u32, bytes, r * PICKS + k));
+            var sig: [16]f64 = @splat(0);
+            for (0..kr) |k| {
+                const e: usize = if (k < k_out) @intFromFloat(spec.read(.u32, bytes, r * k_out + k)) else want[k];
                 if (e >= EXPERTS) return self.fail("row {d} slot {d} holds expert {d} of {d}", .{ r, k, e, EXPERTS });
                 if (k >= ranked) {
-                    if (e != k) return self.fail("row {d} slot {d} past its {d} ranked keys holds {d}", .{ r, k, ranked, e });
+                    if (k < k_out and e != k) return self.fail("row {d} slot {d} past its {d} ranked keys holds {d}", .{ r, k, ranked, e });
                     continue;
                 }
                 const key = sigmoid(self.sc[r * EXPERTS + e]) + self.rb[e];
                 const best = sigmoid(self.sc[r * EXPERTS + want[k]]) + self.rb[want[k]];
                 if (!(@abs(key - best) <= 0x1p-21 * @max(1, @abs(best)))) return self.fail("row {d} rank {d}: expert {d} (key {d}) where {d} ranks ({d})", .{ r, k, e, key, want[k], best });
                 sig[k] = sigmoid(self.sc[r * EXPERTS + e]);
-                total += sig[k];
+                if (k < kn) total += sig[k];
             }
-            for (0..PICKS) |k| {
-                const got = spec.read(.f32, bytes[4 * n ..], r * PICKS + k);
+            for (0..k_out) |k| {
+                const got = spec.read(.f32, bytes[4 * n ..], r * k_out + k);
                 const w = sig[k] / (total + 1e-20) * self.pr;
-                // The sum's eight adds, the sigmoids' exp, add and divide, the divide and the scale.
-                if (!(@abs(got - w) <= (PICKS + 8) * 0x1p-24 * @abs(w) + 0x1p-149)) return self.fail("row {d} slot {d}: weight {e} where float64 gives {e}", .{ r, k, got, w });
+                if (!(@abs(got - w) <= @as(f64, @floatFromInt(kn + 8)) * 0x1p-24 * @abs(w) + 0x1p-149)) return self.fail("row {d} slot {d}: weight {e} where float64 gives {e}", .{ r, k, got, w });
             }
         }
         return null;
@@ -1291,7 +1312,7 @@ const TopK = struct {
     fn wrapper(self: *TopK) ![]const u8 {
         var g = ops.Graph.init(self.rig.a, self.rig.stream());
         defer g.deinit();
-        const o = try kernels.topK(&g, self.args[0], self.args[1], self.args[2], PICKS);
+        const o = try kernels.topKCalibrated(&g, self.args[0], self.args[1], self.args[2], @intCast(self.shape.n), @intCast(self.normK()));
         return self.rig.bytesOf(&o);
     }
 };
@@ -4149,7 +4170,7 @@ fn one(_: Shape) usize {
 }
 
 fn picksOf(shape: Shape) usize {
-    return shape.rows * PICKS;
+    return shape.rows * shape.n;
 }
 
 fn picksDepth(_: Shape) usize {
@@ -5093,6 +5114,17 @@ pub fn register(set: *kc.Set) !void {
         .served = &.{ .{ .rows = 1, .n = PICKS, .k = EXPERTS }, .{ .rows = 8, .n = PICKS, .k = EXPERTS }, .{ .rows = 2048, .n = PICKS, .k = EXPERTS } },
         .sums = .{ .f16 = 100, .bf16 = 100, .exact = false },
     }, null);
+    try set.add(TopK, .initCal(set.a, PICKS), .{
+        .name = "inkling2 topk (calibrated k=4,12 / k_norm=8)",
+        .accum = .f32,
+        .depth = picksDepth,
+        .ops = 6,
+        .out = .f32,
+        .outs = &.{ .{ .elem = .u32, .count = picksOf }, .{ .elem = .f32, .count = picksOf } },
+        .nan = .{ .stated = "a NaN logit ranks nowhere; a slot past the ranked keys keeps its own index at weight zero" },
+        .served = &.{ .{ .rows = 1, .n = 4, .k = EXPERTS }, .{ .rows = 8, .n = 12, .k = EXPERTS } },
+        .sums = .{ .f16 = 100, .bf16 = 100, .exact = false },
+    }, null);
     try set.add(Gate, .init(set.a, .float32), .{
         .name = "inkling2 gate (one row, f32 projections)",
         .accum = .f32,
@@ -5551,7 +5583,7 @@ test "kernel contract inkling2: each declared launch is the shipped wrapper's, b
     var set = kc.Set.init(a);
     defer set.deinit();
     try register(&set);
-    inline for (.{ Act, Sum, Sum, TopK, Gate }, 0..) |T, i| {
+    inline for (.{ Act, Sum, Sum, TopK, TopK, Gate }, 0..) |T, i| {
         const k = set.kernels.items[i];
         const p: *T = @ptrCast(@alignCast(k.ctx));
         for (k.spec.served) |shape| {
@@ -5562,7 +5594,7 @@ test "kernel contract inkling2: each declared launch is the shipped wrapper's, b
             try std.testing.expectEqualSlices(u8, try p.wrapper(), ours);
         }
     }
-    var at: usize = 5;
+    var at: usize = 6;
     inline for (dtypes) |dt| inline for (.{ Gated(dt), State(dt), Mask(dt) }) |T| {
         const k = set.kernels.items[at];
         at += 1;

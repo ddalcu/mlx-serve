@@ -67,6 +67,7 @@ const VmoeGroup = struct {
     launch: *const metal.Launch = &vmoe_group_launch,
     arena: std.heap.ArenaAllocator,
     shape: Shape = undefined,
+    k_norm: usize = 0,
     sc: []f64 = &.{},
     rb: []f64 = &.{},
     scale: f64 = 8.0,
@@ -79,12 +80,20 @@ const VmoeGroup = struct {
         return .{ .rig = metal.Rig.init(a), .arena = .init(a) };
     }
 
+    fn initCal(a: std.mem.Allocator, k_norm: usize) Self {
+        return .{ .rig = metal.Rig.init(a), .arena = .init(a), .k_norm = k_norm };
+    }
+
+    fn normK(self: *const Self) usize {
+        return if (self.k_norm > 0) self.k_norm else self.shape.k;
+    }
+
     pub fn deinit(self: *Self) void {
         self.rig.deinit();
         self.arena.deinit();
     }
 
-    pub fn geometry(_: *const Self, shape: Shape) ?metal.Geometry {
+    pub fn geometry(self: *const Self, shape: Shape) ?metal.Geometry {
         const s: c_int = @intCast(shape.rows);
         const e: c_int = @intCast(shape.n);
         const k: c_int = @intCast(shape.k);
@@ -104,6 +113,9 @@ const VmoeGroup = struct {
         g.unread = 1 << 4; // trailing unused pick slots beyond TCNT[tile] are unread by design
         g.int("E", e);
         g.int("KSEL", k);
+        const kn: c_int = if (self.k_norm > 0) @intCast(self.k_norm) else k;
+        g.int("KNORM", kn);
+        g.int("KRANK", @max(k, kn));
         g.int("MAXN", maxn);
         g.int("TG", tg);
         return g;
@@ -142,6 +154,8 @@ const VmoeGroup = struct {
         const s = self.shape.rows;
         const e = self.shape.n;
         const k = self.shape.k;
+        const k_norm = self.normK();
+        const k_rank = @max(k, k_norm);
         for (0..s) |r| {
             var keys: [128]f64 = undefined;
             var sigs: [128]f64 = undefined;
@@ -157,10 +171,10 @@ const VmoeGroup = struct {
                 for (0..e) |f| {
                     if (keys[f] > mine or (keys[f] == mine and f < j)) rank += 1;
                 }
-                if (rank < k) raw_top[rank] = sigs[j];
+                if (rank < k_rank) raw_top[rank] = sigs[j];
             }
             var tot: f64 = 0.0;
-            for (0..k) |j| tot += raw_top[j];
+            for (0..k_norm) |j| tot += raw_top[j];
             for (0..k) |j| {
                 const w = raw_top[j] / (tot + 1e-20) * self.scale;
                 want[r * k + j] = w;
@@ -192,7 +206,7 @@ const VmoeGroup = struct {
     fn wrapper(self: *Self) ![]const u8 {
         var g = ops.Graph.init(self.rig.a, self.rig.stream());
         defer g.deinit();
-        const out = try moe_nax.topKGroup16(&g, self.args[0], self.args[1], self.args[2], @intCast(self.shape.k), @intCast(self.shape.n));
+        const out = try moe_nax.topKGroup16Calibrated(&g, self.args[0], self.args[1], self.args[2], @intCast(self.shape.k), @intCast(self.normK()), @intCast(self.shape.n));
         return self.rig.bytesOf(&.{ out[0], out[1], out[2], out[3] });
     }
 };
@@ -455,6 +469,15 @@ pub fn register(set: *kc.Set) !void {
         .nan = .{ .stated = "NaN router score is excluded from top-k selection; remaining weights stay finite" },
         .tiles = .{ .{}, .{}, .{} },
         .served = &.{ .{ .rows = 8, .n = 32, .k = 8 }, .{ .rows = 48, .n = 128, .k = 8 }, .{ .rows = 96, .n = 128, .k = 8 } },
+    }, null);
+    try set.add(VmoeGroup, .initCal(set.a, 8), .{
+        .name = "inkling2 vmoe_group calibrated (k=4,12 / k_norm=8)",
+        .accum = .none,
+        .depth = host.depthOne,
+        .out = .f32,
+        .nan = .{ .stated = "NaN router score is excluded from top-k selection; remaining weights stay finite" },
+        .tiles = .{ .{}, .{}, .{} },
+        .served = &.{ .{ .rows = 8, .n = 32, .k = 4 }, .{ .rows = 8, .n = 32, .k = 12 } },
     }, null);
 
     const nax_served = [_]Shape{ .{ .rows = 8, .n = 128, .k = 256 }, .{ .rows = 32, .n = 128, .k = 256 } };

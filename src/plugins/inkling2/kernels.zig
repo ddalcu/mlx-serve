@@ -1773,13 +1773,25 @@ pub fn routerRows(g: *Graph, x: Array, router: Array) !Array {
 /// sigmoid plus `bias` `[E]`, by rank, `[1, S, k]` uint32, and their sigmoids over their sum times `scale` (`[1]`),
 /// `[1, S, k]` f32.
 pub fn topK(g: *Graph, scores: Array, bias: Array, scale: Array, k: c_int) ![2]Array {
+    return topKCalibrated(g, scores, bias, scale, k, k);
+}
+
+/// Top-`k` picks `[1, S, k]` u32 ranked over `k_rank = max(k, k_norm)` candidates, normalized by the
+/// top-`k_norm` sigmoid sum times `scale` (`[1]`), `[1, S, k]` f32 (`arXiv:2612.13386` Eq. 4).
+pub fn topKCalibrated(g: *Graph, scores: Array, bias: Array, scale: Array, k: c_int, k_norm: c_int) ![2]Array {
     const sh = ops.shape(scores);
     const s = sh[sh.len - 2];
     const e = sh[sh.len - 1];
+    const k_rank = @max(k, k_norm);
     return launchGrid(g, &topk_kernel, &.{ scores, bias, scale }, 2, .{
         .{ .shape = &.{ 1, s, k }, .dtype = .uint32 },
         .{ .shape = &.{ 1, s, k }, .dtype = .float32 },
-    }, .{ e, s, 1 }, .{ e, 1, 1 }, &.{ .{ "E", .{ .int = e } }, .{ "K", .{ .int = k } } });
+    }, .{ e, s, 1 }, .{ e, 1, 1 }, &.{
+        .{ "E", .{ .int = e } },
+        .{ "K", .{ .int = k } },
+        .{ "KNORM", .{ .int = k_norm } },
+        .{ "KRANK", .{ .int = k_rank } },
+    });
 }
 
 /// Batched slots at once (`batched_rows`, one row a slot).
@@ -2346,6 +2358,8 @@ fn upsWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*const
     const dt = ops.dtype(x);
     const s = ops.shape(x)[1];
     const top_k: c_int = @intCast(cfg.top_k);
+    const k_norm: c_int = @intCast(cfg.routeNormK());
+    const k_rank: c_int = @max(top_k, k_norm);
     const inter: c_int = @intCast(cfg.moe_intermediate_size);
     const hidden: c_int = @intCast(cfg.hidden_size);
     const fmt = packedFormat(&L.gate_up, hidden) orelse return error.Inkling2ExpertLayout;
@@ -2364,7 +2378,8 @@ fn upsWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*const
         .{ "T", .{ .dtype = dt } },                               .{ "K", .{ .int = hidden } },                            .{ "I", .{ .int = inter } },
         .{ "GS", .{ .int = @intCast(L.gate_up.qp.group_size) } }, .{ "FMT", .{ .int = fmt } },                             .{ "ROWS", .{ .int = upRows(inter) } },
         .{ "BITS", .{ .int = @intCast(L.gate_up.qp.bits) } },     .{ "S", .{ .dtype = ops.dtype(L.gate_up.s) } },          .{ "SCALED", .{ .int = @intFromBool(scaled) } },
-        .{ "KSEL", .{ .int = top_k } },                           .{ "E", .{ .int = if (ranked) sh[sh.len - 1] else 1 } }, .{ "SGS", .{ .int = bank_groups } },
+        .{ "KSEL", .{ .int = top_k } },                           .{ "KNORM", .{ .int = k_norm } },                          .{ "KRANK", .{ .int = k_rank } },
+        .{ "E", .{ .int = if (ranked) sh[sh.len - 1] else 1 } }, .{ "SGS", .{ .int = bank_groups } },
         .{ "ROUTE", .{ .int = @intFromBool(ranked) } },       .{ "FAST3", .{ .int = fast3() } },
     });
 }
@@ -2537,6 +2552,11 @@ pub fn moeWide(g: *Graph, x: Array, bank: anytype, scale: Array, tiles: ExpertTi
 /// Fused `topK` + `groupPicks` for verify widths (`s * k <= 512`, `E <= 128`, `E % 32 == 0`), bit-identical to running
 /// both kernels in sequence. Returns `{ idx [1, S, k], wts [1, S, k], texp [max_tiles], tcnt [max_tiles], tpick [max_tiles * bm] }`.
 pub fn topKGroup(g: *Graph, scores: Array, bias: Array, scale: Array, k: c_int, num_experts: u32) ![5]Array {
+    return topKGroupCalibrated(g, scores, bias, scale, k, k, num_experts);
+}
+
+/// Fused `topKCalibrated` + `groupPicks` for verify widths (`s * k <= 512`, `E <= 128`, `E % 32 == 0`).
+pub fn topKGroupCalibrated(g: *Graph, scores: Array, bias: Array, scale: Array, k: c_int, k_norm: c_int, num_experts: u32) ![5]Array {
     const sh = ops.shape(scores);
     const s = sh[sh.len - 2];
     const e: c_int = @intCast(num_experts);
@@ -2547,6 +2567,7 @@ pub fn topKGroup(g: *Graph, scores: Array, bias: Array, scale: Array, k: c_int, 
     const max_tiles: c_int = @min(n, e + @divTrunc(n - 1, bm));
     const rpar: c_int = @min(s, @divTrunc(512, e));
     const tg: c_int = rpar * e;
+    const k_rank = @max(k, k_norm);
     return launch(g, &topk_group_kernel, &.{ sc2, bias, scale }, 5, .{
         .{ .shape = &.{ 1, s, k }, .dtype = .uint32 },
         .{ .shape = &.{ 1, s, k }, .dtype = .float32 },
@@ -2554,7 +2575,8 @@ pub fn topKGroup(g: *Graph, scores: Array, bias: Array, scale: Array, k: c_int, 
         .{ .shape = &.{max_tiles}, .dtype = .uint32 },
         .{ .shape = &.{max_tiles * bm}, .dtype = .uint32 },
     }, tg, tg, &.{
-        .{ "E", .{ .int = e } }, .{ "KSEL", .{ .int = k } }, .{ "MAXN", .{ .int = if (wide) 512 else 8 * k } }, .{ "TG", .{ .int = tg } }, .{ "BM", .{ .int = bm } },
+        .{ "E", .{ .int = e } }, .{ "KSEL", .{ .int = k } }, .{ "KNORM", .{ .int = k_norm } }, .{ "KRANK", .{ .int = k_rank } },
+        .{ "MAXN", .{ .int = if (wide) 512 else 8 * k } }, .{ "TG", .{ .int = tg } }, .{ "BM", .{ .int = bm } },
     });
 }
 
@@ -2618,6 +2640,7 @@ fn expertsWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*c
     const dt = ops.dtype(m.x);
     const s = ops.shape(m.x)[1];
     const top_k: c_int = @intCast(cfg.top_k);
+    const k_norm: c_int = @intCast(cfg.routeNormK());
     const inter: c_int = @intCast(cfg.moe_intermediate_size);
     const hidden: c_int = @intCast(cfg.hidden_size);
     const kt: c_int = @intCast(cfg.sconv_kernel);
@@ -2628,10 +2651,10 @@ fn expertsWithConsts(g: *Graph, L: *const Layer, cfg: *const Config, consts: ?*c
     const few = s > 1 and s <= packed_rows and n <= 512 and gu_fmt != null and dn_fmt != null;
     const fused_tkg = few and cfg.num_experts <= 128 and @rem(cfg.num_experts, 32) == 0 and (is_nax or (s <= 8 and groupTileWidth(n) == 4));
     const route_scale = if (consts != null and consts.?.route_scale.ctx != null) consts.?.route_scale else try g.fromSlice(f32, &.{cfg.route_scale}, &.{1});
-    const tkg: ?[5]Array = if (fused_tkg) try topKGroup(g, m.scores, L.router_bias, route_scale, top_k, cfg.num_experts) else null;
-    const once: ?[2]Array = if (s == 1 and gu_fmt != null and ranksOnce()) try topK(g, m.scores, L.router_bias, route_scale, top_k) else null;
+    const tkg: ?[5]Array = if (fused_tkg) try topKGroupCalibrated(g, m.scores, L.router_bias, route_scale, top_k, k_norm, cfg.num_experts) else null;
+    const once: ?[2]Array = if (s == 1 and gu_fmt != null and ranksOnce()) try topKCalibrated(g, m.scores, L.router_bias, route_scale, top_k, k_norm) else null;
     const up = if (s == 1 and gu_fmt != null) try upsWithConsts(g, L, cfg, consts, m.x, if (once) |o| .{ .picks = o[0] } else .{ .scores = m.scores }) else null;
-    const picks: [2]Array = if (tkg) |tk| .{ tk[0], tk[1] } else if (once) |o| o else if (up) |u| .{ u[1], u[2] } else try topK(g, m.scores, L.router_bias, route_scale, top_k);
+    const picks: [2]Array = if (tkg) |tk| .{ tk[0], tk[1] } else if (once) |o| o else if (up) |u| .{ u[1], u[2] } else try topKCalibrated(g, m.scores, L.router_bias, route_scale, top_k, k_norm);
     const weights = picks[1];
     const caps = if (consts != null and consts.?.caps.ctx != null) consts.?.caps else try g.fromSlice(f32, &.{ 1.0 / cfg.gate_softcap, cfg.gate_softcap, 1.0 / cfg.up_softcap, cfg.up_softcap }, &.{4});
     const conv_scale = if (consts != null and consts.?.conv_scale.ctx != null) consts.?.conv_scale else try g.fromSlice(f32, &.{1.0 / @sqrt(@as(f32, @floatFromInt(kt + 1)))}, &.{1});
@@ -2745,7 +2768,7 @@ pub fn convState(g: *Graph, st: Array, kp: Array, vp: Array, op: Array, xm: Arra
 /// One visit of one sequence's rows `[1, S, D]`: `layers.layerForward`, or null where the kernels do not run (nothing
 /// is appended then). `bank` is the last pass's bank and normed output on a later loop pass; `open` a draft verify's
 /// visit. Batched slots (`c.slots` > 1) are the rows, each a sequence of its own with its own cache and conv state.
-pub fn visit(c: *block.Ctx, L: *const Layer, w: *const Body, h: Array, blocks: ?Array, bank: ?[2]Array, open: ?*Open) !?layers.Post {
+pub fn visit(c: *block.Ctx, L: *const Layer, w: *const Body, h: Array, blocks: ?Array, bank: ?[2]Array, open: ?*Open, visit_top_k: u32) !?layers.Post {
     const g = c.g;
     const cfg = &w.cfg;
     if (!runs(g, L, cfg, h)) return null;
@@ -2763,7 +2786,8 @@ pub fn visit(c: *block.Ctx, L: *const Layer, w: *const Body, h: Array, blocks: ?
     const fuse = one and !long_one and open == null and oFormat(&L.o, ops.dtype(h)) != null;
     const read = if (batch or long_one) try attendSlots(c, L, cfg, &w.consts, &p, f.proj[3]) else try attend(c, L, cfg, &w.consts, &p, f.proj[3], open, fuse);
     const m = try midWith(g, L, w, read, if (fuse) p.gate else null, h, f.normed, blocks, st, f.messages, tree_parent);
-    const t = try expertsWithConsts(g, L, cfg, &w.consts, &m, f.proj[4], f.proj[5], st, open);
+    var vcfg: Config = undefined;
+    const t = try expertsWithConsts(g, L, cfg.withTopK(visit_top_k, &vcfg), &w.consts, &m, f.proj[4], f.proj[5], st, open);
     if (open == null) {
         if (batch) try slot_state.put(c, .conv, t.state) else try kv.setState(c, .conv, t.state);
     }

@@ -48,6 +48,8 @@ pub const Override = struct {
     drafter: ?[]const u8 = null,
     /// A looped model's LoopCD decoding, as its plugin's parse reads it: the entry's JSON value. Owned.
     loopcd: ?[]const u8 = null,
+    /// A looped model's per-phase MoE top-k schedule, as its plugin's parse reads it: the entry's JSON value. Owned.
+    pass_topk: ?[]const u8 = null,
     /// A model's GLP vector as a JSON `{path, alpha?}` object, armed at load. Owned.
     glp: ?[]const u8 = null,
     /// Never picked by automatic eviction once loaded (resident caps, idle sweep, RAM preflight).
@@ -55,7 +57,7 @@ pub const Override = struct {
 
     pub fn isEmpty(o: Override) bool {
         return o.keep_resident == null and o.ctx_size == null and o.kv_quant == null and o.mtp == null and o.mtp_acceptance == null and
-            o.mtp_greedy_tail == null and o.int8_prefill == null and o.qwen4_w8a8 == null and o.lm_head_mxfp8 == null and o.ane == null and o.stream_experts == null and o.engine == null and o.chat_template_kwargs == null and o.config_overrides == null and o.drafter == null and o.loopcd == null and o.glp == null;
+            o.mtp_greedy_tail == null and o.int8_prefill == null and o.qwen4_w8a8 == null and o.lm_head_mxfp8 == null and o.ane == null and o.stream_experts == null and o.engine == null and o.chat_template_kwargs == null and o.config_overrides == null and o.drafter == null and o.loopcd == null and o.pass_topk == null and o.glp == null;
     }
 
     /// Whether the model runs on the Neural Engine: the engine setting's choice, else the `ane` switch.
@@ -80,12 +82,14 @@ pub const Override = struct {
         if (o.config_overrides) |c| alloc.free(c);
         if (o.drafter) |d| alloc.free(d);
         if (o.loopcd) |l| alloc.free(l);
+        if (o.pass_topk) |p| alloc.free(p);
         if (o.glp) |g| alloc.free(g);
         o.glp = null;
         o.chat_template_kwargs = null;
         o.config_overrides = null;
         o.drafter = null;
         o.loopcd = null;
+        o.pass_topk = null;
     }
 };
 
@@ -311,6 +315,7 @@ fn fromValue(alloc: std.mem.Allocator, v: std.json.Value) Override {
         o.config_overrides = std.json.Stringify.valueAlloc(alloc, c, .{}) catch null;
     };
     if (obj.get("loopcd")) |l| o.loopcd = std.json.Stringify.valueAlloc(alloc, l, .{}) catch null;
+    if (obj.get("pass_topk")) |p| o.pass_topk = std.json.Stringify.valueAlloc(alloc, p, .{}) catch null;
     if (obj.get("glp")) |value| {
         if (value == .object) o.glp = std.json.Stringify.valueAlloc(alloc, value, .{}) catch null;
     }
@@ -592,7 +597,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         };
     };
     var rows_buf: [16]u8 = undefined;
-    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} accept={s} greedy_tail={s} int8={s} lm_head_mxfp8={s} ane={s} stream_experts={s} engine={s} drafter={s} kwargs={s} cfg={s} loopcd={s} keep_resident={s}\n", .{
+    if (!o.isEmpty()) log.info("[model-settings] {s}: ctx={d} kv={s} mtp={s} accept={s} greedy_tail={s} int8={s} lm_head_mxfp8={s} ane={s} stream_experts={s} engine={s} drafter={s} kwargs={s} cfg={s} loopcd={s} pass_topk={s} keep_resident={s}\n", .{
         model_path,
         o.ctx_size orelse 0,
         if (o.kv_quant) |k| k.wireName() else "default",
@@ -611,6 +616,7 @@ pub fn overrideFor(alloc: std.mem.Allocator, io: std.Io, model_path: []const u8)
         o.chat_template_kwargs orelse "none",
         o.config_overrides orelse "none",
         o.loopcd orelse "off",
+        o.pass_topk orelse "off",
         if (o.keep_resident orelse false) "on" else "off",
     });
     return o;
@@ -977,6 +983,21 @@ test "model_settings: loopcd is kept as its JSON for the plugin's parse" {
     var b = s.lookup(t, "/m/b");
     defer b.deinit(t);
     try std.testing.expectEqualStrings("{\"mode\":\"logits\",\"omega\":0.4}", b.loopcd.?);
+    try std.testing.expect(!b.isEmpty());
+}
+
+test "model_settings: pass_topk is kept as its JSON for the plugin's parse" {
+    var s = try parse(std.testing.allocator,
+        \\{"/m/a": {"pass_topk": [8, 4, 8, 12, 8]}, "/m/b": {"pass_topk": {"widths": [8, 4, 8, 12, 8], "token_alpha": true}}}
+    );
+    defer s.deinit();
+    const t = std.testing.allocator;
+    var a = s.lookup(t, "/m/a");
+    defer a.deinit(t);
+    try std.testing.expectEqualStrings("[8,4,8,12,8]", a.pass_topk.?);
+    var b = s.lookup(t, "/m/b");
+    defer b.deinit(t);
+    try std.testing.expectEqualStrings("{\"widths\":[8,4,8,12,8],\"token_alpha\":true}", b.pass_topk.?);
     try std.testing.expect(!b.isEmpty());
 }
 

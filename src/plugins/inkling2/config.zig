@@ -9,6 +9,7 @@ const sdk = @import("../../sdk/root.zig");
 const generation = @import("../../sdk/config/generation.zig");
 const sliding_ring = @import("../../sdk/config/sliding_ring.zig");
 const quant_config = @import("../../sdk/config/quantization_config.zig");
+const env = @import("../../env.zig");
 const llama = @import("../llama/config.zig");
 
 const field = llama.field;
@@ -173,6 +174,11 @@ pub const Config = struct {
     block_every: u32,
     num_experts: u32,
     top_k: u32,
+    /// Calibration denominator width for overridden top-k (0 defaults to `top_k`).
+    k_norm: u32 = 0,
+    token_alpha: bool = false,
+    /// Optional per-phase top-k schedule: [prelude, pass0, pass1, pass2, coda]; all zeros = uniform `top_k`.
+    pass_top_k: [5]u32 = @splat(0),
     moe_intermediate_size: u32,
     gate_softcap: f32,
     up_softcap: f32,
@@ -234,13 +240,48 @@ pub const Config = struct {
     pub fn kvDim(c: *const Config) u32 {
         return c.num_key_value_heads * c.head_dim;
     }
+
+    pub fn routeNormK(c: *const Config) u32 {
+        return if (c.k_norm > 0) c.k_norm else c.top_k;
+    }
+
+    pub fn hasPassTopK(c: *const Config) bool {
+        return c.pass_top_k[0] > 0;
+    }
+
+    pub fn hasNonStockPassTopK(c: *const Config) bool {
+        if (!c.hasPassTopK()) return false;
+        for (activePassTopK(&c.pass_top_k, c.coda() > 0)) |k| if (k != c.top_k) return true;
+        return false;
+    }
+
+    pub fn maxPassTopK(c: *const Config) u32 {
+        if (!c.hasPassTopK()) return c.top_k;
+        var m: u32 = 0;
+        for (activePassTopK(&c.pass_top_k, c.coda() > 0)) |k| m = @max(m, k);
+        return m;
+    }
+
+    pub fn withTopK(c: *const Config, visit_top_k: u32, buf: *Config) *const Config {
+        if (visit_top_k == c.top_k) return c;
+        buf.* = c.*;
+        buf.top_k = visit_top_k;
+        return buf;
+    }
+
+    pub fn topKForLayer(c: *const Config, layer: u32, pass: u32) u32 {
+        if (!c.hasPassTopK() or c.core() == 0) return c.top_k;
+        if (layer < c.core_start) return c.pass_top_k[0];
+        if (layer >= c.core_end) return c.pass_top_k[4];
+        return c.pass_top_k[1 + @min(pass, 2)];
+    }
 };
 
 /// The one-row step kernels: Metal only (as `mlx.metalKernelsAvailable`), on unless `MLX_SERVE_INKLING2_FUSED=0`. Only
 /// they serve a verified or a batched visit, so without them (CUDA, the switch off) the pack loads no drafter and
 /// batches no slots.
 pub fn fusedOn() bool {
-    return kernelsServe(@import("builtin").os.tag.isDarwin(), @import("../../env.zig").span(.MLX_SERVE_INKLING2_FUSED));
+    return kernelsServe(@import("builtin").os.tag.isDarwin(), env.span(.MLX_SERVE_INKLING2_FUSED));
 }
 
 fn kernelsServe(metal: bool, raw: ?[]const u8) bool {
@@ -429,6 +470,82 @@ fn readSettingsLoopCd(a: std.mem.Allocator, settings_json: []const u8) !?LoopCd 
     return out;
 }
 
+fn parsePassTopKWidths(items: []const std.json.Value, num_experts: u32) ![5]u32 {
+    if (items.len != 5) return error.InvalidPassTopK;
+    var out: [5]u32 = @splat(0);
+    for (items, &out) |item, *slot| {
+        const val = int(item) orelse return error.InvalidPassTopK;
+        if (val == 0 or val > 16 or val > num_experts) return error.InvalidPassTopK;
+        slot.* = val;
+    }
+    return out;
+}
+
+fn activePassTopK(widths: *const [5]u32, has_coda: bool) []const u32 {
+    return widths[0..if (has_coda) 5 else 4];
+}
+
+const PassTopK = struct {
+    widths: [5]u32 = @splat(0),
+    token_alpha: bool = false,
+};
+
+/// The model setting `pass_topk`: `[p,p0,p1,p2,c]` or `{"widths":[p,p0,p1,p2,c],"token_alpha":bool}`; null when absent.
+fn readSettingsPassTopK(a: std.mem.Allocator, settings_json: []const u8, num_experts: u32, k_train: u32, has_coda: bool) !?PassTopK {
+    if (settings_json.len == 0) return null;
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, settings_json, .{});
+    if (doc != .object) return error.InvalidPassTopK;
+    const v = doc.object.get("pass_topk") orelse return null;
+    var out: PassTopK = .{};
+    switch (v) {
+        .array => |arr| out.widths = try parsePassTopKWidths(arr.items, num_experts),
+        .object => |o| {
+            var it = o.iterator();
+            while (it.next()) |e| {
+                const k = e.key_ptr.*;
+                if (!std.mem.eql(u8, k, "widths") and !std.mem.eql(u8, k, "token_alpha")) return error.InvalidPassTopK;
+            }
+            const wv = o.get("widths") orelse return error.InvalidPassTopK;
+            if (wv != .array) return error.InvalidPassTopK;
+            out.widths = try parsePassTopKWidths(wv.array.items, num_experts);
+            if (o.get("token_alpha")) |av| {
+                if (av != .bool) return error.InvalidPassTopK;
+                out.token_alpha = av.bool;
+            }
+        },
+        else => return error.InvalidPassTopK,
+    }
+    var non_stock = false;
+    for (activePassTopK(&out.widths, has_coda)) |w| if (w != k_train) {
+        non_stock = true;
+        break;
+    };
+    if (out.token_alpha and !non_stock) return error.InvalidPassTopK;
+    return out;
+}
+
+fn buildCacheNs(a: std.mem.Allocator, c: *const Config) ![]const u8 {
+    const has_lc = c.loopcd.mode != .off;
+    const has_pk = c.hasNonStockPassTopK();
+    if (!has_lc and !has_pk) return "";
+    const alpha_bit: u8 = if (c.token_alpha) 1 else 0;
+    if (has_lc and has_pk) {
+        return std.fmt.allocPrint(a, "loopcd-{s}-r{d}-w{d:.4}-pk{d}_{d}_{d}_{d}_{d}-a{d}", .{
+            @tagName(c.loopcd.mode), c.loopcd.ref_pass, c.loopcd.omega,
+            c.pass_top_k[0],         c.pass_top_k[1],   c.pass_top_k[2],
+            c.pass_top_k[3],         c.pass_top_k[4],   alpha_bit,
+        });
+    }
+    if (has_lc) {
+        return std.fmt.allocPrint(a, "loopcd-{s}-r{d}-w{d:.4}", .{
+            @tagName(c.loopcd.mode), c.loopcd.ref_pass, c.loopcd.omega,
+        });
+    }
+    return std.fmt.allocPrint(a, "pk{d}_{d}_{d}_{d}_{d}-a{d}", .{
+        c.pass_top_k[0], c.pass_top_k[1], c.pass_top_k[2], c.pass_top_k[3], c.pass_top_k[4], alpha_bit,
+    });
+}
+
 /// The `loopcd` setting the model runs: `ref_pass` names a pass before the checkpoint's last.
 fn loopCdFor(a: std.mem.Allocator, settings_json: []const u8, c: *const Config) !LoopCd {
     const lc = (try readSettingsLoopCd(a, settings_json)) orelse return .{};
@@ -483,6 +600,9 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     c.passes = 1;
     c.gate_rank = 0;
     c.loopcd = .{};
+    c.k_norm = 0;
+    c.token_alpha = false;
+    c.pass_top_k = @splat(0);
     c.cache_ns = "";
     c.quant = .{};
     c.block_json = "{}";
@@ -539,6 +659,14 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         error.LoopCdRefPassOutOfRange => unsupported("the loopcd model setting's ref_pass is not a pass before the last"),
         else => unsupported("the loopcd model setting is not a mode or {mode, omega, ref_pass}"),
     };
+    const pass_pk = readSettingsPassTopK(arena.allocator(), settings_json.slice(), c.num_experts, c.top_k, c.coda() > 0) catch
+        return unsupported("the pass_topk model setting is not [p,p0,p1,p2,c] or {widths, token_alpha} with non-stock widths in 1..min(16,num_experts)");
+    if (pass_pk) |pk| {
+        if (c.core() == 0 or c.passes != 3) return unsupported("the pass_topk model setting requires a 3-pass looped model");
+        c.pass_top_k = pk.widths;
+        c.token_alpha = pk.token_alpha;
+        if (c.token_alpha) c.k_norm = c.top_k;
+    }
     if (c.cacheEntries() > max_visits) return unsupported("too many layer visits");
 
     if (field(root, "vision_config")) |vc| if (vc == .object) {
@@ -574,7 +702,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         .num_attention_heads = c.num_attention_heads,
         .num_key_value_heads = c.num_key_value_heads,
         .head_dim = c.head_dim,
-        .num_experts_per_tok = c.top_k,
+        .num_experts_per_tok = if (c.hasPassTopK()) c.maxPassTopK() else c.top_k,
         .moe_intermediate_size = c.moe_intermediate_size,
         .act_dtype = .bf16,
         .model_type = abi.Str.of(model_types[0]),
@@ -597,11 +725,9 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         gpa.destroy(cfg_out);
         return abi.Verdict.refuse(.failed, "inkling2_loop: out of memory");
     };
-    // LoopCD changes the logits the cached rows were served with and adds the coda's entries: a fresh SSD root.
-    if (c.loopcd.mode != .off) {
-        cfg_out.cache_ns = std.fmt.allocPrint(gpa, "loopcd-{s}-r{d}-w{d:.4}", .{
-            @tagName(c.loopcd.mode), c.loopcd.ref_pass, c.loopcd.omega,
-        }) catch {
+    // LoopCD or a non-stock pass top-k schedule changes the logits cached rows were served with: a fresh SSD root.
+    if (c.loopcd.mode != .off or c.hasNonStockPassTopK()) {
+        cfg_out.cache_ns = buildCacheNs(gpa, &c) catch {
             gpa.free(cfg_out.block_json);
             gpa.destroy(cfg_out);
             return abi.Verdict.refuse(.failed, "inkling2_loop: out of memory");
@@ -996,5 +1122,97 @@ test "inkling2 config: LoopCD sizes reference coda caches, namespaces SSD state 
         const v = parseWith(fixture_config, bad, &p);
         try testing.expect(!v.isOk() and p.private == null);
         try testing.expect(std.mem.indexOf(u8, v.why.slice(), "loopcd") != null);
+    }
+}
+
+test "inkling2 config: pass_topk model setting parsing, validation, billing and cache_ns stability" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const ar = arena.allocator();
+
+    try testing.expectEqual(@as(?PassTopK, null), try readSettingsPassTopK(ar, "", 128, 8, true));
+    try testing.expectEqual(@as(?PassTopK, null), try readSettingsPassTopK(ar, "{\"loopcd\":\"hidden\"}", 128, 8, true));
+    try testing.expectEqual(PassTopK{ .widths = .{ 8, 4, 8, 12, 8 }, .token_alpha = false }, (try readSettingsPassTopK(ar, "{\"pass_topk\":[8,4,8,12,8]}", 128, 8, true)).?);
+    try testing.expectEqual(PassTopK{ .widths = .{ 8, 4, 8, 12, 8 }, .token_alpha = true }, (try readSettingsPassTopK(ar, "{\"pass_topk\":{\"widths\":[8,4,8,12,8],\"token_alpha\":true}}", 128, 8, true)).?);
+    try testing.expectError(error.InvalidPassTopK, readSettingsPassTopK(ar, "{\"pass_topk\":{\"widths\":[8,8,8,8,12],\"token_alpha\":true}}", 128, 8, false));
+    for ([_][]const u8{
+        "{\"pass_topk\":[8,4,8,12]}",
+        "{\"pass_topk\":[0,4,8,12,8]}",
+        "{\"pass_topk\":[17,4,8,12,8]}",
+        "{\"pass_topk\":{\"token_alpha\":true}}",
+        "{\"pass_topk\":{\"widths\":[8,4,8,12,8],\"extra\":1}}",
+        "{\"pass_topk\":{\"widths\":[8,8,8,8,8],\"token_alpha\":true}}",
+        "{\"pass_topk\":\"8,4,8,12,8\"}",
+    }) |bad| try testing.expectError(error.InvalidPassTopK, readSettingsPassTopK(ar, bad, 128, 8, true));
+
+    var c: Config = undefined;
+    c.num_hidden_layers = 8;
+    c.core_start = 2;
+    c.core_end = 6;
+    c.passes = 3;
+    c.top_k = 8;
+    c.k_norm = 0;
+    c.token_alpha = true;
+    c.pass_top_k = .{ 8, 4, 8, 12, 8 };
+    c.loopcd = .{ .mode = .hidden, .omega = 0.3, .ref_pass = 1 };
+    try testing.expect(c.hasPassTopK());
+    try testing.expect(c.hasNonStockPassTopK());
+    try testing.expectEqual(@as(u32, 12), c.maxPassTopK());
+    try testing.expectEqual(@as(u32, 8), c.topKForLayer(0, 0));
+    try testing.expectEqual(@as(u32, 4), c.topKForLayer(2, 0));
+    try testing.expectEqual(@as(u32, 8), c.topKForLayer(3, 1));
+    try testing.expectEqual(@as(u32, 12), c.topKForLayer(5, 2));
+    try testing.expectEqual(@as(u32, 8), c.topKForLayer(6, 0));
+    const ns = try buildCacheNs(testing.allocator, &c);
+    defer testing.allocator.free(ns);
+    try testing.expectEqualStrings("loopcd-hidden-r1-w0.3000-pk8_4_8_12_8-a1", ns);
+
+    // LoopCD without pass_topk keeps its existing cache namespace verbatim.
+    c.pass_top_k = .{ 8, 8, 8, 8, 8 };
+    c.token_alpha = false;
+    try testing.expect(!c.hasNonStockPassTopK());
+    const ns_lc = try buildCacheNs(testing.allocator, &c);
+    defer testing.allocator.free(ns_lc);
+    try testing.expectEqualStrings("loopcd-hidden-r1-w0.3000", ns_lc);
+
+    // Reduced-only schedule bills its max scheduled width (4 < 8).
+    c.pass_top_k = .{ 4, 4, 4, 4, 4 };
+    try testing.expectEqual(@as(u32, 4), c.maxPassTopK());
+    c.loopcd = .{};
+    const ns_pk = try buildCacheNs(testing.allocator, &c);
+    defer testing.allocator.free(ns_pk);
+    try testing.expectEqualStrings("pk4_4_4_4_4-a0", ns_pk);
+
+    c.pass_top_k = .{ 8, 8, 8, 8, 8 };
+    try testing.expectEqualStrings("", try buildCacheNs(testing.allocator, &c));
+}
+
+test "inkling2 config: pass_topk model setting integrates with parse, billing, cache_ns and refuses bad values" {
+    const parseWith = struct {
+        fn run(json: []const u8, settings: []const u8, out: *abi.Parsed) abi.Verdict {
+            const mem: fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = json }} };
+            const dir = mem.packDir();
+            return parse(&dir, abi.Str.of(json), abi.Str.of(settings), null, true, out);
+        }
+    }.run;
+
+    var p: abi.Parsed = .{};
+    try testing.expect(parseWith(fixture_config, "{\"loopcd\":\"hidden\",\"pass_topk\":{\"widths\":[2,1,2,4,2],\"token_alpha\":true}}", &p).isOk());
+    defer freeParsed(&p);
+    const c = of(&p);
+    try testing.expect(c.loopcd.mode == .hidden);
+    try testing.expectEqual(@as(u32, 4), p.shell.num_experts_per_tok);
+    try testing.expectEqual(c.top_k, c.k_norm);
+    try testing.expectEqualStrings("loopcd-hidden-r1-w0.3000-pk2_1_2_4_2-a1", p.cache.layout_namespace.slice());
+
+    for ([_][]const u8{
+        "{\"pass_topk\":{\"widths\":[2,2,2,2,2],\"token_alpha\":true}}",
+        "{\"pass_topk\":[9,1,2,2,2]}",
+        "{\"pass_topk\":\"bad\"}",
+    }) |bad| {
+        var bad_p: abi.Parsed = .{};
+        const v = parseWith(fixture_config, bad, &bad_p);
+        try testing.expect(!v.isOk() and bad_p.private == null);
+        try testing.expect(std.mem.indexOf(u8, v.why.slice(), "pass_topk") != null);
     }
 }

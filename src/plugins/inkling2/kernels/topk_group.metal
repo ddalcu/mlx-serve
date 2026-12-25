@@ -7,8 +7,8 @@ constexpr uint RPAR = TG / E;
 constexpr uint BM_SHIFT = (BM == 8) ? 3u : 2u;
 constexpr uint BM_MASK = uint(BM) - 1u;
 threadgroup float key[RPAR * E];
-threadgroup float raw[RPAR * KSEL];
-threadgroup uint sel_r[RPAR * KSEL];
+threadgroup float raw[RPAR * KRANK];
+threadgroup uint sel_r[RPAR * KRANK];
 threadgroup uint idx_s[MAXN];
 threadgroup uint sg_sums[NSG];
 const uint tid = thread_position_in_threadgroup.x;
@@ -26,7 +26,7 @@ for (uint r0 = 0; r0 < S; r0 += RPAR) {
     if (r < S) {
         sig = 1.0f / (1.0f + exp(-SC[r * E + e]));
         key[slot_r * E + e] = sig + rb_e;
-        if (e < KSEL) { sel_r[slot_r * KSEL + e] = e; raw[slot_r * KSEL + e] = 0.0f; }
+        if (e < KRANK) { sel_r[slot_r * KRANK + e] = e; raw[slot_r * KRANK + e] = 0.0f; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (r < S) {
@@ -34,16 +34,16 @@ for (uint r0 = 0; r0 < S; r0 += RPAR) {
         uint rank = 0;
         const uint kb = slot_r * E;
         for (uint f = 0; f < E; ++f) rank += (key[kb + f] > mine || (key[kb + f] == mine && f < e)) ? 1u : 0u;
-        if (rank < KSEL && mine == mine) { sel_r[slot_r * KSEL + rank] = e; raw[slot_r * KSEL + rank] = sig; }
+        if (rank < KRANK && mine == mine) { sel_r[slot_r * KRANK + rank] = e; raw[slot_r * KRANK + rank] = sig; }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (r < S && e < KSEL) {
         float tot = 0.0f;
-        for (uint k = 0; k < KSEL; ++k) tot += raw[slot_r * KSEL + k];
-        const uint ex = sel_r[slot_r * KSEL + e];
+        for (uint k = 0; k < KNORM; ++k) tot += raw[slot_r * KRANK + k];
+        const uint ex = sel_r[slot_r * KRANK + e];
         idx_s[r * KSEL + e] = ex;
         IDX[r * KSEL + e] = ex;
-        WTS[r * KSEL + e] = raw[slot_r * KSEL + e] / (tot + 1e-20f) * PR[0];
+        WTS[r * KSEL + e] = raw[slot_r * KRANK + e] / (tot + 1e-20f) * PR[0];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 }
