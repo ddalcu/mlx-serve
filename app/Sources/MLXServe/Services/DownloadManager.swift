@@ -789,12 +789,12 @@ class DownloadManager: ObservableObject {
             // through to the safetensors gate (which also fails) → false.
         }
 
-        // 原生 Mistral 模型使用 params.json 标识架构。
+        // Native Mistral models specify their architecture in params.json.
         let hasConfig = fm.fileExists(atPath: (modelDir as NSString).appendingPathComponent("config.json"))
             || Self.markerModelType(inDir: modelDir) != nil
         guard hasConfig else { return false }
 
-        // Qwen4 的 tiktoken 还依赖 tokenizer_config.json 中的分词规则和特殊词元。
+        // Qwen4's tiktoken tokenizer also needs the rules and special tokens in tokenizer_config.json.
         let hasFile = { (name: String) in
             fm.fileExists(atPath: (modelDir as NSString).appendingPathComponent(name))
         }

@@ -74,7 +74,7 @@ enum CustomMediaModels {
         }
     }
 
-    // speech 只表示能合成语音，参考音频仅交给已知支持克隆的模型族。
+    // Speech support alone does not imply voice cloning. Send reference audio only to known cloning families.
     static func isSpeechModel(_ info: ModelInfo) -> Bool {
         audioFamily(for: info) != nil
     }

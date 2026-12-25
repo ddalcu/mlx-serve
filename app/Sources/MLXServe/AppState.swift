@@ -30,7 +30,7 @@ class AppState: ObservableObject {
             UserDefaults.standard.set(selectedModelPath, forKey: "selectedModelPath")
             guard oldValue != selectedModelPath else { return }
             server.chatGLP = nil
-            // 模型库刷新只修正并保存选中项，不能触发热加载或重启。
+            // Library refreshes must save the corrected selection without triggering a hot load or restart.
             guard !repairingSelection, !selectedModelPath.isEmpty else { return }
             // The drafter follows the model: the server reads its `drafter`
             // entry in model-settings.json at every load, hot switch included.

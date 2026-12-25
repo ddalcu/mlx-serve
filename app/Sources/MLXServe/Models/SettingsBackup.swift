@@ -40,7 +40,7 @@ struct SettingsBackup: Codable {
         guard header.version == 1 else { throw Failure.version }
         guard let backup = try? decoder.decode(Self.self, from: data) else { throw Failure.invalid }
         let incoming = backup.portableOptions
-        // 本机迁移会修正过期枚举和缓存数量，导入时要拒绝被静默修正的值。
+        // Reject stale enum values and cache counts that local migration would silently correct.
         guard let decoded = try? decodeOptions(incoming),
               decoded.validBackupRanges,
               let canonical = try? portableValues(decoded),
@@ -52,7 +52,7 @@ struct SettingsBackup: Codable {
                path: String = GenerationDefaultsFile.defaultPath) throws -> ServerOptions {
         let merged = try Self.values(current).merging(portableOptions) { _, incoming in incoming }
         let result = try Self.decodeOptions(merged)
-        // 先原子写入可能失败的文件，再更新偏好，避免只恢复一部分。
+        // Write the file atomically before changing preferences so a failed write leaves them intact.
         try GenerationDefaultsFile.save(generation, path: path)
         interface.apply(to: defaults)
         return result
@@ -78,7 +78,7 @@ struct SettingsBackup: Codable {
 
     private static func portableValues(_ options: ServerOptions) throws -> [String: JSONValue] {
         let all = try values(options)
-        // 缺键沿用本机值，显式 null 才能把可选项恢复为自动。
+        // Missing keys keep local values. Only an explicit null resets an optional setting to automatic.
         return Dictionary(uniqueKeysWithValues: portableKeys.map { ($0, all[$0] ?? .null) })
     }
 
@@ -125,7 +125,7 @@ struct SettingsBackup: Codable {
 
 private extension ServerOptions {
     var validBackupRanges: Bool {
-        // 旧配置可能保留滑块预设之外的上下文长度和空闲秒数。
+        // Older settings may use context lengths and idle timeouts outside the slider presets.
         let nonnegativeInt32 = 0...Int(Int32.max)
         return nonnegativeInt32.contains(ctxSize) && nonnegativeInt32.contains(idleEvictSecs) &&
             Self.pldDraftLenRange.contains(pldDraftLen) && Self.pldKeyLenRange.contains(pldKeyLen) &&
