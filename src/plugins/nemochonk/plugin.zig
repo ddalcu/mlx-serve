@@ -128,8 +128,12 @@ pub fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     var vt = if (rank.rank != 0) null else try vision.VisionTower.load(ctx, &cfg);
     errdefer if (vt) |*v| v.deinit();
 
-    var mh = if (rank.active()) null else try mtp.MtpHead.load(ctx, &cfg);
+    var mh = if (rank.active() and !config.rankHead(ctx.parsed)) null else try mtp.MtpHead.load(ctx, config.of(ctx.parsed), rank);
     errdefer if (mh) |*h| h.deinit();
+    if (mh == null) {
+        tw.draft_head.deinit();
+        tw.draft_head = .{};
+    }
 
     const m = try gpa.create(Model);
     m.* = .{ .cfg = cfg, .rank = rank, .caps = ctx.parsed.caps, .s = s, .w = tw, .lm_head_t = lm_head_t, .vision = vt, .mtp = mh };
@@ -149,10 +153,11 @@ fn shedBytes(mp: *anyopaque) callconv(.c) u64 {
 
 fn trunkWeight(mp: *anyopaque, which: abi.TrunkWeight, out: *quant_abi.Weight) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
-    if (m.rank.active()) return Verdict.refuse(.unsupported, "nemochonk tensor: drafters unsupported");
+    const head = if (m.rank.active()) &m.w.draft_head else &m.w.lm_head;
+    if (m.rank.active() and head.w.ctx == null) return Verdict.refuse(.unsupported, "nemochonk tensor: drafters unsupported");
     const l = switch (which) {
         .embed => &m.w.embed,
-        .head => &m.w.lm_head,
+        .head => head,
     };
     if (l.w.ctx == null) return Verdict.refuse(.unsupported, "nemochonk: missing trunk weight");
     out.* = .{ .w = .{ .ctx = l.w.ctx }, .scales = .{ .ctx = l.s.ctx }, .biases = .{ .ctx = l.b.ctx } };
@@ -420,8 +425,21 @@ pub fn fixtureReps(a: std.mem.Allocator, reps: u32) !sdk.fixture.Fixture {
 pub const FixtureFormat = enum { dense, mxfp4, bf16_mxfp4 };
 
 pub fn fixtureWith(a: std.mem.Allocator, reps: u32, comptime format: FixtureFormat) !sdk.fixture.Fixture {
+    return fixtureFiles(a, reps, format, .none);
+}
+
+/// `hits`: the head adds the token's embedding to the trunk's row, so the trunk takes some of its drafts.
+pub const FixtureHead = enum { none, random, hits };
+
+/// The conformance pack with an MTP head.
+pub fn fixtureMtp(a: std.mem.Allocator, comptime format: FixtureFormat, head: FixtureHead) !sdk.fixture.Fixture {
+    return fixtureFiles(a, 1, format, head);
+}
+
+fn fixtureFiles(a: std.mem.Allocator, reps: u32, comptime format: FixtureFormat, head: FixtureHead) !sdk.fixture.Fixture {
     const mxfp4 = format != .dense;
-    const t = try fixtureTensorsReps(a, reps, mxfp4);
+    var t = try fixtureTensorsReps(a, reps, mxfp4);
+    if (head != .none) try addFixtureMtp(&t, mxfp4, head);
     if (format == .bf16_mxfp4) for (t.list.items) |*e| {
         if (e.dtype != .F32) continue;
         const words = try a.alloc(u16, e.bytes.len / 4);
@@ -429,8 +447,9 @@ pub fn fixtureWith(a: std.mem.Allocator, reps: u32, comptime format: FixtureForm
         e.dtype = .BF16;
         e.bytes = std.mem.sliceAsBytes(words);
     };
+    const cfg = try fixtureConfigFor(a, reps, mxfp4);
     return .{ .files = try a.dupe(sdk.fixture.File, &.{
-        .{ .name = "config.json", .bytes = try fixtureConfigFor(a, reps, mxfp4) },
+        .{ .name = "config.json", .bytes = if (head != .none) try std.mem.concat(a, u8, &.{ fixture_mtp_config, cfg[1..] }) else cfg },
         .{ .name = "model.safetensors", .bytes = try t.bytes() },
     }) };
 }
@@ -542,6 +561,53 @@ fn fixtureTensorsReps(a: std.mem.Allocator, reps: u32, comptime mxfp4: bool) !sd
     }
 
     return t;
+}
+
+pub const fixture_mtp_config =
+    \\{"mtp":{"n_layers":1,"depth":3,"norm_strategy":"megatron","is_moe":true,"shortcut_moe":true,"nope":"nope",
+    \\"dsa":{"topk":4,"n_heads":2,"head_dim":32,"norm_eps":1e-6,"sharing":null}},
+;
+
+/// The MTP layer's tensors, consolidated name -> mlx-lm name (experts aside).
+pub const fixture_mtp_names = .{
+    .{ "attention_norm.weight", "input_layernorm.weight" },
+    .{ "attention.wq.weight", "self_attn.q_proj.weight" },
+    .{ "attention.wk.weight", "self_attn.k_proj.weight" },
+    .{ "attention.wv.weight", "self_attn.v_proj.weight" },
+    .{ "attention.wo.weight", "self_attn.o_proj.weight" },
+    .{ "attention.indexer.q_input_norm.weight", "self_attn.indexer.q_input_norm.weight" },
+    .{ "attention.indexer.q_input_norm.bias", "self_attn.indexer.q_input_norm.bias" },
+    .{ "attention.indexer.k_norm.weight", "self_attn.indexer.k_norm.weight" },
+    .{ "attention.indexer.k_norm.bias", "self_attn.indexer.k_norm.bias" },
+    .{ "attention.indexer.wq_b.weight", "self_attn.indexer.wq_b.weight" },
+    .{ "attention.indexer.wk.weight", "self_attn.indexer.wk.weight" },
+    .{ "attention.indexer.weights_proj.weight", "self_attn.indexer.weights_proj.weight" },
+    .{ "ffn_norm.weight", "post_attention_layernorm.weight" },
+    .{ "shortcut_moe_pre_norm.weight", "shortcut_pre_norm.weight" },
+    .{ "gate.weight", "mlp.gate.weight" },
+    .{ "router_biases", "mlp.router_biases" },
+    .{ "routed_expert_down_proj.weight", "mlp.routed_expert_down_proj.weight" },
+    .{ "routed_expert_norm.weight", "mlp.routed_expert_norm.weight" },
+    .{ "routed_expert_up_proj.weight", "mlp.routed_expert_up_proj.weight" },
+    .{ "shared_experts.w1.weight", "mlp.shared_experts.w1.weight" },
+    .{ "shared_experts.w2.weight", "mlp.shared_experts.w2.weight" },
+};
+
+/// A consolidated MTP head on the fixture: its layer reuses block 1's weights, its projection and norms are its own.
+pub fn addFixtureMtp(t: *sdk.tensors.Tensors, mxfp4: bool, head: FixtureHead) !void {
+    if (head == .hits) {
+        const w = try t.a.alloc(f32, 64 * 128);
+        for (w, 0..) |*v, i| v.* = if (i % 64 == i / 128) 1 else 0;
+        try t.values("mtp_linear.weight", .{}, &.{ 64, 128 }, .F32, w);
+    } else try t.rand("mtp_linear.weight", .{}, &.{ 64, 128 }, .F32, 0.1);
+    inline for (.{ "mtp_norm_e.weight", "mtp_norm_h.weight", "mtp_norm.weight" }) |name| {
+        if (head == .hits) try t.fill(name, .{}, &.{64}, .F32, 1) else try t.rand(name, .{}, &.{64}, .F32, 0.3);
+    }
+    inline for (fixture_mtp_names) |n| try t.alias("mtp_layers.0." ++ n[0], .{}, "layers.2." ++ n[0]);
+    for (0..4) |e| inline for (.{ "w1", "w2" }) |p| inline for (.{ "weight", "weight_scale" }, .{ true, mxfp4 }) |leaf, stored| if (stored) {
+        var src_buf: [64]u8 = undefined;
+        try t.alias("mtp_layers.0.experts.{d}." ++ p ++ "." ++ leaf, .{e}, try std.fmt.bufPrint(&src_buf, "layers.2.experts.{d}." ++ p ++ "." ++ leaf, .{e}));
+    };
 }
 
 /// The fixture config with `hybrid_layer_pattern = "M-*E"` and its indexer sharing repeated
